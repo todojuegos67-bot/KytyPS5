@@ -33,7 +33,17 @@ uint64_t PielPuraFotogramaRender();
 // de la cache que la cubre (ObtainBuffer como el draw del juego si murio), lo mismo que ResolverPedidas kObtener pero
 // en este fotograma. Cerrojo del render acotado a max_ns. true: publicada.
 bool PielPuraObtenerSalida(uint64_t base, uint64_t bytes, uint64_t max_ns);
+// (12-10zd) true si ya hay hilo de render conocido (PielPuraResolverEnRender puede servir).
+bool PielPuraRenderListo();
+// (12-10zd, SOLO HILO DE RENDER, al ejecutar la lista de sombras en su ancla de la DCB) lo que leeria AHI el draw del juego:
+// ObtainBuffer(base, bytes) (sube lo que la CPU tenga modificado, como el draw) y el bufer REGISTRADO de la cache que cubre
+// el rango, donde el compute de skinning de ESTE fotograma (antes en la DCB) ya escribio la pose. Lo publica en
+// piel-sombras (Alta: los fotogramas siguientes lo encuentra el hilo del juego) y lo FIJA (ficha = handle; Soltar al
+// reciclar la lista). true: buf/off listos. Sin cerrojo de otro hilo: lo toma el dueno (este hilo) de forma recursiva.
+bool PielPuraResolverEnRender(uint64_t base, uint64_t bytes, uint64_t* buf, uint64_t* off);
 } // namespace Libs::Graphics
 using Libs::Graphics::PielPuraFotogramaRender;
 using Libs::Graphics::PielPuraHecho;
 using Libs::Graphics::PielPuraObtenerSalida;
+using Libs::Graphics::PielPuraRenderListo;
+using Libs::Graphics::PielPuraResolverEnRender;

@@ -261,6 +261,14 @@ inline void Cercanas(uint64_t base, uint64_t& lo, uint64_t& lo_bytes, uint64_t& 
 	if (it != g.t.end()) hi = it->first, hi_fot = it->second.fot;
 	if (it != g.t.begin()) --it, lo = it->first, lo_bytes = it->second.bytes, lo_fot = it->second.fot;
 }
+// (12-10zd, hilo de render) fija un VkBuffer resuelto al ejecutar la lista (Soltar(H(buf)) al reciclarla).
+inline uint64_t Fijar(VkBuffer buf) {
+	Tabla&          g = G();
+	std::lock_guard lk(g.mx);
+	++g.fijas[H(buf)];
+	g.hay_fijas.store(true, std::memory_order_release);
+	return H(buf);
+}
 inline void Soltar(uint64_t ficha) {
 	Tabla&          g = G();
 	std::lock_guard lk(g.mx);

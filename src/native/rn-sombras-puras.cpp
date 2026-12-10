@@ -103,7 +103,7 @@
 
 // (12-10zc) PielPuraObtenerSalida desde el hilo del juego: APAGADO por defecto (crash 20261210-100838-930: ObtainBuffer ->
 // CreateBuffer -> Buffer::CopyFrom graba en el command buffer del render desde otro hilo). KYTY_SOMBRAS_OBTENER=1 lo enciende.
-static bool SombrasObtenerOn() {
+[[maybe_unused]] static bool SombrasObtenerOn() {
 	static const bool on = [] { const char* v = std::getenv("KYTY_SOMBRAS_OBTENER"); return v != nullptr && v[0] == '1'; }();
 	return on;
 }
@@ -1113,6 +1113,10 @@ struct Dib {
 	VkBuffer     v2b[RnVs2::MaxV] {};
 	VkDeviceSize v2o[RnVs2::MaxV] {};
 	int          v2t[RnVs2::MaxT] {-1, -1, -1, -1}; // (12-09p) texturas del VS: indices en Cas::tex (enlace 12 + k)
+	// (12-10zd) salida de skinning aun no publicada: el VkBuffer lo resuelve el HILO DE RENDER al ejecutar la lista en su
+	// ancla (PielPuraResolverEnRender), no el juego. vb queda nulo hasta entonces.
+	bool         tarde = false;
+	uint64_t     t_base = 0, t_bytes = 0;
 };
 // (12-09h) Una textura (T# + S#) que muestrea algun draw de la cascada: buscada una vez por cascada, FIJADA en la cache
 // (SombrasTex::Buscar) hasta que la lista se recicla; su vista se crea al grabar.
@@ -1223,7 +1227,10 @@ thread_local uint32_t t_fot = 0;
 constexpr uint32_t    kEspCupo = 4;
 constexpr uint64_t    kEspNs   = 500000u;
 std::atomic<uint64_t> g_esp_cupo {0};      // (fotograma << 8) | esperas usadas
-std::atomic<uint64_t> g_esp_skin[2] {};    // [0] conseguida, [1] no
+std::atomic<uint64_t> g_esp_skin[2] {};
+// (12-10zd) skin_gpu DIFERIDAS: anotadas (hilo del juego), dibujadas con el bufer resuelto en el render, y PERDIDAS (no se
+// pudo resolver en el render: el juego ya no las emite; tiene que ser 0)
+std::atomic<uint64_t> g_tarde_anot {0}, g_tarde_ok {0}, g_tarde_perdidas {0};    // [0] conseguida, [1] no
 std::atomic<uint64_t> g_esp_malla[2] {};
 std::atomic<uint64_t> g_esp_sin_cupo {0};
 std::atomic<uint64_t> g_malla_era_nat[6] {}; // (diagnostico) sin_malla de un draw que era nativo, por MallaNativa::EstadoRango
@@ -1921,24 +1928,28 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 		// rango = el que leera el draw del juego, y donde el compute de este fotograma escribira la pose antes del ancla),
 		// con el cerrojo del render acotado a 200 us. Sin esto la clave quedaba fija al juego para siempre (122 claves,
 		// ~13 draws por pase en c2).
-		bool obt = false;
-		if (!Reintenta(
-		        [&] {
-			        if (PielSombras::Buscar(vbase, fr, vbytes, d.vb, d.vo, clave, ~uint64_t {0} >> 1u, &por)) return true;
-			        if (obt || !t_era_nat || por != PielSombras::Por::Tabla || !SombrasObtenerOn()) return false;
-			        obt = true;
-			        return PielPuraObtenerSalida(vbase, vbytes, 200000u) &&
-			               PielSombras::Buscar(vbase, PielPuraFotogramaRender(), vbytes, d.vb, d.vo, clave, ~uint64_t {0} >> 1u, &por);
-		        },
-		        g_esp_skin)) {
-			const SkinMot sm = por == PielSombras::Por::Bytes ? SkBytes : por == PielSombras::Por::Vieja ? SkVieja : por == PielSombras::Por::Alinea ? SkAlinea : SkTabla;
-			g_skin_mot[sm].fetch_add(1, std::memory_order_relaxed);
-			t_asitio = AsSkin0 + static_cast<uint32_t>(sm);
-		if (sm == SkTabla) MuestraClave(vbase, vbytes, anim, kcop, fr);
-			return mal(MSkinGpu);
+		// (12-10zd) Sin salida publicada (Por::Tabla): ya NO se espera ni se cae al juego, ni se toca la cache desde este hilo
+		// (25e18b28e lo hacia con ObtainBuffer y colgo: 20261210-100838-930). El draw va a la lista como DIFERIDO: el hilo de
+		// render, al ejecutar la lista en su ancla de la DCB (despues del compute de skinning de ESTE fotograma, sea nativo o
+		// del emulador), resuelve el rango con ObtainBuffer + bufer registrado = lo que leeria ahi el draw del juego (misma
+		// pose, mismo fotograma) y lo graba en un secundario propio tras la lista (profundidad GREATER_OR_EQUAL con escritura:
+		// el orden no cambia el resultado). Asi un draw nativo nunca cae por skin_gpu 'sin salida'.
+		if (!PielSombras::Buscar(vbase, fr, vbytes, d.vb, d.vo, clave, ~uint64_t {0} >> 1u, &por)) {
+			if (por == PielSombras::Por::Tabla && PielPuraRenderListo()) {
+				d.vb = VK_NULL_HANDLE, d.vo = 0;
+				d.tarde = true, d.t_base = vbase, d.t_bytes = vbytes;
+				g_tarde_anot.fetch_add(1, std::memory_order_relaxed);
+			} else {
+				const SkinMot sm = por == PielSombras::Por::Bytes ? SkBytes : por == PielSombras::Por::Vieja ? SkVieja : por == PielSombras::Por::Alinea ? SkAlinea : SkTabla;
+				g_skin_mot[sm].fetch_add(1, std::memory_order_relaxed);
+				t_asitio = AsSkin0 + static_cast<uint32_t>(sm);
+				if (sm == SkTabla) MuestraClave(vbase, vbytes, anim, kcop, fr);
+				return mal(MSkinGpu);
+			}
+		} else {
+			s.pieles.push_back(clave);
 		}
 		g_skin_nat_ok.fetch_add(1, std::memory_order_relaxed);
-		s.pieles.push_back(clave);
 		PielPuraHechoInfo pi;
 		if (PielPuraHecho(vbase, &pi) && pi.fotograma != 0 && pi.nverts != 0 && pi.nverts < v[2]) { // (dispatch con menos vertices)
 			g_skin_mot[SkNverts].fetch_add(1, std::memory_order_relaxed);
@@ -1979,7 +1990,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 			PielSombras::Asegurar(vbase, vbytes); // (12-10z) la via de la cache lista para el fotograma en que falte la fuente
 		}
 	}
-	if (d.vb == VK_NULL_HANDLE || d.ib == VK_NULL_HANDLE) return mal(MMalla);
+	if ((d.vb == VK_NULL_HANDLE && !d.tarde) || d.ib == VK_NULL_HANDLE) return mal(MMalla);
 	if (tx >= 0) {
 		// (12-09h) Lo que el PS lee, como cada uno lo lee (ver kPsTex): [1] = pk[1] (bufer de camara de la GPU: el T# del
 		// ruido en +0xa00 lo escribe la CPU ahi), [2] = pk[2], [3] = pk[3], [5] = pk[5]; camara[0x6ac] del bloque de la
@@ -2088,6 +2099,11 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 			std::memcpy(&d.push[16], f, sizeof(f));
 			d.clase = 1u + static_cast<uint32_t>(tx);
 		}
+	}
+	if (d.tarde && d.v2 >= 0) { // (12-10zd: el VS2 no se graba diferido; no pasa con skin_gpu, por si acaso)
+		g_skin_mot[SkTabla].fetch_add(1, std::memory_order_relaxed);
+		t_asitio = AsSkin0 + SkTabla;
+		return mal(MSkinGpu);
 	}
 	g_nat_clase[d.clase].fetch_add(1, std::memory_order_relaxed);
 	if (v2 >= 0 || vh == 0x0e82b5e2d42d908bull || vh == 0x4898d9a2e7a51604ull || vh == 0xb25135658f777dccull) NotaDesc(g_nat_vs, vh, vdw); // (12-09k)
@@ -2232,6 +2248,109 @@ void SoltarTodas(Cas& s) {
 void PielSoltar(void* p) { PielSombras::Soltar(reinterpret_cast<uint64_t>(p)); }
 void TexSoltar(void* p) { SombrasTex::Soltar(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p))); }
 
+// (12-10zd) Draws de skin_gpu cuya salida resuelve el HILO DE RENDER al ejecutar la lista (RnEnvio::Llamada).
+struct Tarde {
+	std::vector<Dib>                   dib;
+	std::vector<VkDescriptorImageInfo> ii; // (2 por draw: ruido y alfa, si muestrea)
+	std::vector<uint64_t>              fichas; // (VkBuffer fijados en el render: Soltar al reciclar)
+	VkDescriptorBufferInfo             cbi {};
+	VkImageView                        vista = VK_NULL_HANDLE;
+	uint32_t                           ancho = 0, alto = 0;
+};
+void TardeSoltar(void* p) {
+	auto* t = static_cast<Tarde*>(p);
+	for (uint64_t f: t->fichas) PielSombras::Soltar(f);
+	delete t;
+}
+// Hilo de render, en el ancla de la lista (tras el compute de skinning de este fotograma en la DCB). true: grabo draws.
+bool GrabarTarde(void* p, VkCommandBuffer cb) {
+	auto*       t = static_cast<Tarde*>(p);
+	const auto& D = RnEnvio::D();
+	bool        hay = false;
+	for (Dib& d: t->dib) {
+		uint64_t b = 0, o = 0;
+		if (!PielPuraResolverEnRender(d.t_base, d.t_bytes, &b, &o)) {
+			d.vb = VK_NULL_HANDLE;
+			g_tarde_perdidas.fetch_add(1, std::memory_order_relaxed);
+			continue;
+		}
+		t->fichas.push_back(b);
+		d.vb = reinterpret_cast<VkBuffer>(b), d.vo = o;
+		hay  = true;
+	}
+	if (!hay) return false;
+	{
+		VkMemoryBarrier2 mb {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+		mb.srcStageMask  = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+		                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+		mb.srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+		mb.dstStageMask  = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT;
+		mb.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT;
+		VkDependencyInfo di {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+		di.memoryBarrierCount = 1;
+		di.pMemoryBarriers    = &mb;
+		D.vkCmdPipelineBarrier2(cb, &di);
+	}
+	VkRenderingAttachmentInfo dep {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+	dep.imageView   = t->vista;
+	dep.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	dep.loadOp      = VK_ATTACHMENT_LOAD_OP_LOAD;
+	dep.storeOp     = VK_ATTACHMENT_STORE_OP_STORE;
+	VkRenderingInfo ri {VK_STRUCTURE_TYPE_RENDERING_INFO};
+	ri.renderArea.extent = {t->ancho, t->alto};
+	ri.layerCount        = 1;
+	ri.pDepthAttachment  = &dep;
+	D.vkCmdBeginRendering(cb, &ri);
+	const VkViewport vp {0.0f, static_cast<float>(t->alto), static_cast<float>(t->ancho), -static_cast<float>(t->alto), 0.0f, 1.0f};
+	const VkRect2D   sc {{0, 0}, {t->ancho, t->alto}};
+	D.vkCmdSetViewport(cb, 0, 1, &vp);
+	D.vkCmdSetScissor(cb, 0, 1, &sc);
+	D.vkCmdSetDepthTestEnable(cb, VK_TRUE);
+	D.vkCmdSetDepthWriteEnable(cb, VK_TRUE);
+	D.vkCmdSetDepthCompareOp(cb, VK_COMPARE_OP_GREATER_OR_EQUAL);
+	VkWriteDescriptorSet w {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+	w.dstBinding      = 0;
+	w.descriptorCount = 1;
+	w.descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+	w.pBufferInfo     = &t->cbi;
+	for (size_t i = 0; i < t->dib.size(); ++i) {
+		const Dib& d = t->dib[i];
+		if (d.vb == VK_NULL_HANDLE) continue;
+		D.vkCmdSetCullMode(cb, d.cull);
+		D.vkCmdSetFrontFace(cb, static_cast<VkFrontFace>(d.cara));
+		D.vkCmdSetDepthBiasEnable(cb, d.bias != 0 ? VK_TRUE : VK_FALSE);
+		D.vkCmdSetDepthBias(cb, d.cte, 0.0f, d.pend);
+		if (d.pipe_t < 0) {
+			D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.pipe);
+			D.vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.layout, 0, 1, &w);
+			D.vkCmdBindVertexBuffers(cb, 0, 1, &d.vb, &d.vo);
+			D.vkCmdBindIndexBuffer(cb, d.ib, d.io, d.isz == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+			D.vkCmdPushConstants(cb, g_vk.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 64, d.push);
+		} else {
+			D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.pipe_t[d.pipe_t]);
+			VkWriteDescriptorSet wt[3] {};
+			wt[0] = w;
+			for (uint32_t q = 1; q < 3; ++q) {
+				wt[q].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+				wt[q].dstBinding      = q;
+				wt[q].descriptorCount = 1;
+				wt[q].descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+				wt[q].pImageInfo      = &t->ii[2 * i + (q - 1)];
+			}
+			D.vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.layout_t, 0, 3, wt);
+			const VkBuffer     bufs[2] = {d.vb, d.uvb};
+			const VkDeviceSize offs[2] = {d.vo, d.uvo}, pasos[2] = {12, d.uvs};
+			D.vkCmdBindVertexBuffers2(cb, 0, 2, bufs, offs, nullptr, pasos);
+			D.vkCmdBindIndexBuffer(cb, d.ib, d.io, d.isz == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+			D.vkCmdPushConstants(cb, g_vk.layout_t, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 112, d.push);
+		}
+		D.vkCmdDrawIndexed(cb, d.cuenta, 1, d.inicio, 0, 0);
+		g_tarde_ok.fetch_add(1, std::memory_order_relaxed);
+	}
+	D.vkCmdEndRendering(cb);
+	return true;
+}
+
 // Graba la lista ENTERA de un tiron (como el hibrido en OnClose). nullptr: no se pudo (nada grabado; lo dibuja el juego).
 RnEnvio::Lista* GrabarLista(Cas& s) {
 	if (s.dib.empty() || !IniciarVk() || g_vk.pipe == VK_NULL_HANDLE || g_vk.layout == VK_NULL_HANDLE) return nullptr;
@@ -2356,7 +2475,7 @@ RnEnvio::Lista* GrabarLista(Cas& s) {
 	D.vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.layout, 0, 1, &w);
 	uint64_t ras = ~0ull;
 	for (const Dib& d: s.dib) {
-		if (d.pipe_t >= 0 || d.v2 >= 0) continue; // (12-09h: los que muestrean, despues: solo profundidad, el orden no cambia el resultado)
+		if (d.pipe_t >= 0 || d.v2 >= 0 || d.tarde) continue; // (12-09h: los que muestrean, despues: solo profundidad, el orden no cambia el resultado)
 		uint32_t ct = 0, pd = 0;
 		std::memcpy(&ct, &d.cte, 4);
 		std::memcpy(&pd, &d.pend, 4);
@@ -2377,7 +2496,7 @@ RnEnvio::Lista* GrabarLista(Cas& s) {
 	// escritura: el valor final de cada texel es el maximo de lo que pasa, igual en cualquier orden.
 	int pipe_puesto = -1, tr_puesta = -2, ta_puesta = -2;
 	for (const Dib& d: s.dib) {
-		if (d.pipe_t < 0 || d.v2 >= 0) continue;
+		if (d.pipe_t < 0 || d.v2 >= 0 || d.tarde) continue;
 		if (d.pipe_t != pipe_puesto) {
 			pipe_puesto = d.pipe_t;
 			D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.pipe_t[d.pipe_t]);
@@ -2473,6 +2592,32 @@ RnEnvio::Lista* GrabarLista(Cas& s) {
 		D.vkCmdDrawIndexed(cb, d.cuenta, 1, d.inicio, 0, 0);
 	}
 	D.vkCmdEndRendering(cb);
+	// (12-10zd) los skin_gpu DIFERIDOS: un paso Llamada que el hilo de render ejecuta en el ancla, detras de esta lista
+	Tarde* ta = nullptr;
+	for (const Dib& d: s.dib) {
+		if (!d.tarde) continue;
+		if (ta == nullptr) {
+			ta        = new Tarde;
+			ta->cbi   = cbi;
+			ta->vista = vista;
+			ta->ancho = dst.ancho, ta->alto = dst.alto;
+		}
+		ta->dib.push_back(d);
+		VkDescriptorImageInfo ii[2] {};
+		if (d.pipe_t >= 0) {
+			const int     tr = d.t_ruido >= 0 ? d.t_ruido : d.t_alfa, tb = d.t_alfa >= 0 ? d.t_alfa : d.t_ruido;
+			const TexCas& xr = s.tex[static_cast<size_t>(tr)];
+			const TexCas& xa = s.tex[static_cast<size_t>(tb)];
+			ii[0]            = {reinterpret_cast<VkSampler>(xr.sampler), xr.vista, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+			ii[1]            = {reinterpret_cast<VkSampler>(xa.sampler), xa.vista, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+		}
+		ta->ii.push_back(ii[0]);
+		ta->ii.push_back(ii[1]);
+	}
+	if (ta != nullptr) {
+		RnEnvio::AlReciclar(l, &TardeSoltar, ta); // (suelta los VkBuffer fijados en el render y libera; tambien si se descarta)
+		RnEnvio::Llamada(l, &GrabarTarde, ta);
+	}
 	RnEnvio::Cerrar(l);
 	return l;
 }
@@ -2729,6 +2874,10 @@ void Informe() {
 		            sk, static_cast<unsigned long long>(g_skin_nat_sello_viejo.load()),
 		            static_cast<unsigned long long>(PielSombras::G().sustituidos.load(std::memory_order_relaxed)),
 		            static_cast<unsigned long long>(g_skin_nat_ok.load()));
+		std::printf("[sombras-puras] (12-10zd) skin_gpu DIFERIDAS al hilo de render (salida resuelta en el ancla): anotadas %llu, "
+		            "dibujadas %llu, PERDIDAS %llu (tiene que ser 0)\n",
+		            static_cast<unsigned long long>(g_tarde_anot.load()), static_cast<unsigned long long>(g_tarde_ok.load()),
+		            static_cast<unsigned long long>(g_tarde_perdidas.load()));
 	}
 	std::fflush(stdout);
 }

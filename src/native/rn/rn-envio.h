@@ -513,7 +513,9 @@ struct AltaCache {
 // ======================================================================================================================
 // Listas (una por job / pase) y sus pasos
 // ======================================================================================================================
-enum class TipoPaso : uint8_t { Comandos, Etiqueta, Escribir, Esperar };
+// (12-10zd) Llamada: en el hilo que ENVIA (hibrido: el de render, en el sitio de la lista en la DCB) se graba un secundario
+// nuevo con fn(arg, cb) y se ejecuta ahi (true = grabo algo). Para lo que solo el hilo de render puede resolver (cache).
+enum class TipoPaso : uint8_t { Comandos, Etiqueta, Escribir, Esperar, Llamada };
 struct Paso {
 	TipoPaso        tipo = TipoPaso::Comandos;
 	uint32_t        size = 4, func = 3;
@@ -765,6 +767,15 @@ inline void CerrarTramo(Lista* l) {
 		(void)D().vkEndCommandBuffer(l->abierto);
 		l->abierto = VK_NULL_HANDLE;
 	}
+}
+// (12-10zd) paso Llamada (ver TipoPaso): fn(arg, cb) en el hilo que envia, en este punto de la lista.
+using FnLlamada = bool (*)(void* arg, VkCommandBuffer cb);
+inline void Llamada(Lista* l, FnLlamada fn, void* arg) {
+	if (l == nullptr || fn == nullptr) return;
+	CerrarTramo(l);
+	Paso p;
+	p.tipo = TipoPaso::Llamada, p.addr = reinterpret_cast<uint64_t>(fn), p.valor = reinterpret_cast<uint64_t>(arg);
+	l->pasos.push_back(p);
 }
 // RELEASE_MEM del juego (etiqueta de fin de pipe) en este punto de la lista.
 inline void Etiqueta(Lista* l, uint64_t addr, uint64_t valor, uint32_t size) {
@@ -1116,6 +1127,22 @@ inline bool Enviar(Lista* l) {
 					Perdida(l); // (12-09m: un tramo sin ejecutar de una lista con garantia)
 				}
 				break;
+			case TipoPaso::Llamada: {
+				// (12-10zd) secundario del que envia (su ranura, como Barreras), grabado y ejecutado aqui mismo
+				Ranura* yo = MiRanura();
+				if (yo == nullptr) break;
+				uint32_t        idx = 0;
+				PorFot&         f   = Trozo(*yo, &idx);
+				VkCommandBuffer cb  = NuevoCb(f, Hibrido());
+				if (cb == VK_NULL_HANDLE) break;
+				const bool hay = reinterpret_cast<FnLlamada>(p.addr)(reinterpret_cast<void*>(p.valor), cb);
+				(void)D().vkEndCommandBuffer(cb);
+				if (hay) {
+					Ejecutar(cb);
+					f.marca_gpu.store(std::max(f.marca_gpu.load(std::memory_order_relaxed), MarcaEjecutado()), std::memory_order_release);
+				}
+				break;
+			}
 			case TipoPaso::Etiqueta:
 				Suma(CEtiquetas);
 				if (g_g.etiqueta != nullptr) {

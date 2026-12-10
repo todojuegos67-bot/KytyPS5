@@ -589,6 +589,28 @@ bool PielPuraObtenerSalida(uint64_t base, uint64_t bytes, uint64_t max_ns) {
 	P::g_obt_ahora[ok ? 0 : 2].fetch_add(1, std::memory_order_relaxed);
 	return ok;
 }
+bool PielPuraRenderListo() { return PielPuraNat::g_ctx.load(std::memory_order_acquire) != nullptr; }
+bool PielPuraResolverEnRender(uint64_t base, uint64_t bytes, uint64_t* buf, uint64_t* off) {
+	namespace P = PielPuraNat;
+	RenderContext* const ctx = P::g_ctx.load(std::memory_order_acquire);
+	if (ctx == nullptr || base == 0 || bytes == 0 || buf == nullptr || off == nullptr) return false;
+	auto& mx = ctx->GetMutex();
+	mx.Lock(); // (hilo de render = dueno: recursivo, sin espera)
+	auto& cache = ctx->GetBufferCache();
+	(void)cache.ObtainBuffer(base, bytes, false, false); // (lo mismo que el draw del juego en este punto de la DCB)
+	Buffer*    b  = cache.GetBufferIfLive(cache.RegisteredBuffer(base, bytes));
+	const bool ok = b != nullptr && base >= b->CpuAddress() && base - b->CpuAddress() + bytes <= b->Size() && !cache.IsRegionCpuModified(base, bytes) &&
+	                (base - b->CpuAddress()) % 4 == 0;
+	if (ok) {
+		const VkBuffer vb = static_cast<VkBuffer>(b->Handle());
+		PielSombras::Alta(base, ctx->FrameNumber() + 1u, vb, base - b->CpuAddress(), bytes, 12u);
+		(void)PielSombras::Fijar(vb);
+		*buf = reinterpret_cast<uint64_t>(vb);
+		*off = base - b->CpuAddress();
+	}
+	mx.Unlock();
+	return ok;
+}
 uint64_t PielPuraFotogramaRender() { return PielPuraNat::g_fot.load(std::memory_order_relaxed); }
 bool PielPuraHecho(uint64_t base_pos_salida, PielPuraHechoInfo* out) {
 	namespace P = PielPuraNat;
