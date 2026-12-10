@@ -802,8 +802,31 @@ bool TextureCache::NatTexturaBuscar(const uint32_t* t, void* out_v, uint32_t* fa
 	// Varias (alias de otra forma): la de max_mip + 1 niveles y 1 capa; si aun hay mas de una, nada (el draw al juego).
 	ImageId elegida {};
 	int     prio = -1, empate = 0;
+	// (12-10c, diagnostico de "no-casa": 554.048 draws, log 20261210-020700; todas las clases de PS con recorte alfa a 0
+	// nativos) primera condicion que falla en cada candidata; muestra del T# y de la candidata cada 65536 no-casa
+	static constexpr const char* kNc[] = {"direccion", "sin registrar/depth/fallo", "sin backing/sparse", "no GuestTexture",
+	                                      "rebind/general", "volumen", "formato", "ancho/alto", "niveles", "tile"};
+	static std::atomic<uint64_t> nc[10] {}, nc_total {0};
+	int nc_ult = -1;
+	const Image* nc_im = nullptr;
+	const auto nc_mot = [&](const Image* im) -> int {
+		if (im->info.data.address != address) return 0;
+		if (!im->registered || im->depth_id || im->CreateFailed()) return 1;
+		if (im->backing.image == nullptr || im->backing.sparse != nullptr) return 2;
+		if (!GuestTexture(*im)) return 3;
+		if (im->binding.needs_rebind || im->binding.force_general) return 4;
+		if (im->info.IsVolume() != vol || (vol && im->info.extent.depth != prof)) return 5;
+		if (im->info.guest_format != format) return 6;
+		if (im->info.extent.width != width || im->info.extent.height != height) return 7;
+		if (im->info.resources.levels <= last) return 8;
+		return 9;
+	};
 	for (const auto id: FindImagesInRegion(address, 1, false)) {
 		auto* im = m_slot_images.try_get(id);
+		if (im != nullptr) {
+			const int m = nc_mot(im);
+			if (m < 9 || im->info.tile_mode != tile) nc_ult = m, nc_im = im;
+		}
 		if (im == nullptr || im->info.data.address != address || !im->registered || im->depth_id || im->CreateFailed() ||
 		    im->backing.image == nullptr || im->backing.sparse != nullptr || !GuestTexture(*im) || im->binding.needs_rebind ||
 		    im->binding.force_general || im->info.IsVolume() != vol || (vol && im->info.extent.depth != prof) ||
@@ -815,7 +838,22 @@ bool TextureCache::NatTexturaBuscar(const uint32_t* t, void* out_v, uint32_t* fa
 		if (p > prio) prio = p, elegida = id, empate = 0;
 		else if (p == prio) ++empate;
 	}
-	if (prio < 0) return no(::SombrasTex::FNoCasa);
+	if (prio < 0) {
+		if (nc_ult >= 0) nc[nc_ult].fetch_add(1, std::memory_order_relaxed);
+		if ((nc_total.fetch_add(1, std::memory_order_relaxed) & 0xffffu) == 0) {
+			std::printf("[sombras-tex] (12-10c) no-casa %llu, ultima condicion que falla:", static_cast<unsigned long long>(nc_total.load()));
+			for (int i = 0; i < 10; ++i) std::printf(" %s %llu", kNc[i], static_cast<unsigned long long>(nc[i].load()));
+			std::printf(" | T# %ux%u fmt %u tile %u niveles %u..%u (max %u) addr %010llx", width, height, static_cast<uint32_t>(format),
+			            static_cast<uint32_t>(tile), base, last, max_mip, static_cast<unsigned long long>(address));
+			if (nc_im != nullptr)
+				std::printf(" | imagen %ux%u fmt %u tile %u niveles %u capas %u addr %010llx guest %d", nc_im->info.extent.width,
+				            nc_im->info.extent.height, static_cast<uint32_t>(nc_im->info.guest_format), static_cast<uint32_t>(nc_im->info.tile_mode),
+				            nc_im->info.resources.levels, nc_im->info.resources.layers, static_cast<unsigned long long>(nc_im->info.data.address),
+				            GuestTexture(*nc_im) ? 1 : 0);
+			std::printf("\n");
+		}
+		return no(::SombrasTex::FNoCasa);
+	}
 	if (empate != 0) return no(::SombrasTex::FAmbigua);
 	auto* im = m_slot_images.try_get(elegida);
 	if (im->backing.format != surface.vk_format) return no(::SombrasTex::FFormato);
