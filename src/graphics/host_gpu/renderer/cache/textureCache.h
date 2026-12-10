@@ -385,6 +385,12 @@ private:
 	bool                                  m_trim_only = false;
 	uint64_t                              m_trim_freed_bytes_run = 0;
 	std::chrono::steady_clock::time_point m_trim_backoff_until {};
+	// v1a4165: hysteresis and rate of the trim (KYTY_VRAM_HYST).
+	bool                                  m_trim_active       = false;
+	uint32_t                              m_trim_log_count    = 0;
+	uint64_t                              m_trim_freed_second = 0;
+	uint64_t                              m_trim_freed_total  = 0;
+	std::chrono::steady_clock::time_point m_trim_second_start {};
 	size_t           m_gc_freed_images_frame  = 0;
 	uint64_t         m_gc_written_back_bytes_frame = 0;
 	// Two-phase eviction of GPU-written images: the write-back is deferred until the GPU is done,

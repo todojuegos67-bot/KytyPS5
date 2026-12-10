@@ -293,6 +293,52 @@ static uint64_t VramTargetBytes() {
 	return target;
 }
 
+// v1a4165: KYTY_VRAM_HYST (default 1) = trim/shortfall marks from the budget with a fixed
+// headroom and with hysteresis, instead of fixed percentages (see textureCache.cpp VramTrimMark).
+bool VramHysteresis() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_VRAM_HYST");
+		return value == nullptr || value[0] != '0';
+	}();
+	return on;
+}
+
+uint64_t GraphicContext::DeviceExcessOverBytes(uint64_t mark) const {
+	if (!CanReportMemoryUsage() || mark == 0) {
+		return 0;
+	}
+	static std::atomic<int64_t>  next_ms {0};
+	static std::atomic<uint64_t> excess {0};
+	static std::atomic<uint64_t> cached_mark {0};
+	const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+	                     std::chrono::steady_clock::now().time_since_epoch())
+	                     .count();
+	auto next = next_ms.load(std::memory_order_relaxed);
+	if ((now >= next || cached_mark.load(std::memory_order_relaxed) != mark) &&
+	    next_ms.compare_exchange_strong(next, now + 250, std::memory_order_relaxed)) {
+		auto usage = GetDeviceMemoryUsage();
+		if (allocator != nullptr) {
+			// As DeviceExcessOver (v393): free space inside the allocator's blocks is not pressure.
+			VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
+			vmaGetHeapBudgets(allocator, budgets);
+			const bool discrete = physical_device_properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu;
+			uint64_t   slack    = 0;
+			for (uint32_t heap = 0; heap < physical_device_memory_properties.memoryHeapCount; heap++) {
+				const bool device_local = static_cast<bool>(physical_device_memory_properties.memoryHeaps[heap].flags &
+				                                            vk::MemoryHeapFlagBits::eDeviceLocal);
+				const auto& statistics  = budgets[heap].statistics;
+				if ((!discrete || device_local) && statistics.blockBytes > statistics.allocationBytes) {
+					slack += statistics.blockBytes - statistics.allocationBytes;
+				}
+			}
+			usage -= std::min(usage, slack);
+		}
+		excess.store(usage > mark ? usage - mark : 0, std::memory_order_relaxed);
+		cached_mark.store(mark, std::memory_order_relaxed);
+	}
+	return excess.load(std::memory_order_relaxed);
+}
+
 uint64_t GraphicContext::DeviceExcessOver(uint32_t percent) const {
 	if (!CanReportMemoryUsage() || percent == 0 || percent >= 100) {
 		return 0;
@@ -367,8 +413,15 @@ uint64_t GraphicContext::MemoryShortfall() const {
 		if (CanReportMemoryUsage()) {
 			const auto budget = GetTotalMemoryBudget();
 			const auto usage  = GetDeviceMemoryUsage();
-			const auto mark   = budget / 10 * 9;
-			device            = budget != 0 && usage > mark ? usage - mark : 0;
+			// v1a4165 (KYTY_VRAM_HYST=1, default): GetTotalMemoryBudget already keeps 1 GB (or
+			// 1/8) below the driver's budget, so 90 % of it left another 1.3 GB unused on a 16 GB
+			// card (Wolverine 4K: the shortfall/trim started at 11.2-11.9 GB of a 14.3 GB driver
+			// budget). The mark is now the larger of 90 % and the budget less 512 MB.
+			auto mark = budget / 10 * 9;
+			if (VramHysteresis() && budget > (1024ull << 20u)) {
+				mark = std::max<uint64_t>(mark, budget - (512ull << 20u));
+			}
+			device = budget != 0 && usage > mark ? usage - mark : 0;
 		}
 		const uint64_t value    = std::max(commit, device);
 		const auto     previous = shortfall.exchange(value, std::memory_order_relaxed);

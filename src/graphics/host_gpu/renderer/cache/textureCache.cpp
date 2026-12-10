@@ -2874,6 +2874,42 @@ uint32_t VramTrimPercent() {
 	}();
 	return percent;
 }
+
+// v1a4165 (KYTY_VRAM_HYST=1, default): the trim's marks. The budget (GetTotalMemoryBudget) is
+// already the driver's budget less 1 GB (or 1/8); 85 % of it started the trim at 11.26 GB of a
+// 14.27 GB driver budget on a 16 GB card (Wolverine, PS5 Calidad 1440p -> FSR4 4K: 18,772 trim
+// passes in 70 s, textures used 4 frames before freed and made again, frames of 300-365 ms).
+// Start past budget - KYTY_VRAM_TRIM_HEADROOM_MB (default 1024), stop below that less
+// KYTY_VRAM_TRIM_HYST_MB (default 256); never an image used in the last KYTY_VRAM_TRIM_MIN_AGE
+// frames (default 120); at most KYTY_VRAM_TRIM_MB_PER_S (default 256) freed per second.
+// KYTY_VRAM_TRIM_PERCENT, when set, restores the old percentage mark.
+uint64_t EnvMb(const char* name, uint64_t fallback) {
+	const char* value = std::getenv(name);
+	return (value != nullptr ? std::strtoull(value, nullptr, 10) : fallback) << 20u;
+}
+uint64_t TrimHeadroom() {
+	static const uint64_t v = EnvMb("KYTY_VRAM_TRIM_HEADROOM_MB", 1024);
+	return v;
+}
+uint64_t TrimHystBytes() {
+	static const uint64_t v = EnvMb("KYTY_VRAM_TRIM_HYST_MB", 256);
+	return v;
+}
+uint64_t TrimMinAgeFrames() {
+	static const uint64_t v = [] {
+		const char* value = std::getenv("KYTY_VRAM_TRIM_MIN_AGE");
+		return value != nullptr ? std::strtoull(value, nullptr, 10) : uint64_t {120};
+	}();
+	return v;
+}
+uint64_t TrimBytesPerSecond() {
+	static const uint64_t v = EnvMb("KYTY_VRAM_TRIM_MB_PER_S", 256);
+	return v;
+}
+bool TrimUsesMarks() {
+	static const bool v = Libs::Graphics::VramHysteresis() && std::getenv("KYTY_VRAM_TRIM_PERCENT") == nullptr;
+	return v;
+}
 } // namespace
 
 void TextureCache::ReleaseDroppedByGuest(ImageId id) {
@@ -2921,7 +2957,38 @@ void TextureCache::RunGarbageCollector() {
 	}
 	const auto shared_shortfall = m_graphics.MemoryShortfall();
 	const auto now_steady       = std::chrono::steady_clock::now();
-	auto       trim_excess      = m_graphics.DeviceExcessOver(VramTrimPercent());
+	uint64_t   trim_excess      = 0;
+	if (TrimUsesMarks()) {
+		// v1a4165: hysteresis. Start past the high mark; once trimming, go on to the low mark;
+		// below it, stop. Logged at each change ([vram-trim]).
+		const auto budget = m_graphics.GetTotalMemoryBudget();
+		const auto high   = budget > TrimHeadroom() ? budget - TrimHeadroom() : 0;
+		const auto low    = high > TrimHystBytes() ? high - TrimHystBytes() : 0;
+		const auto over_low = high != 0 ? m_graphics.DeviceExcessOverBytes(low) : 0;
+		const bool was    = m_trim_active;
+		m_trim_active     = high != 0 && (m_trim_active ? over_low != 0 : over_low > TrimHystBytes());
+		trim_excess       = m_trim_active ? over_low : 0;
+		if (was != m_trim_active && m_trim_log_count < 200) {
+			m_trim_log_count++;
+			std::fprintf(stderr,
+			             "[vram-trim] %s: device %" PRIu64 " MB, budget %" PRIu64 " MB, start at %" PRIu64
+			             " MB, stop below %" PRIu64 " MB (min age %" PRIu64 " frames, max %" PRIu64
+			             " MB/s); freed by the trim so far %" PRIu64 " MB\n",
+			             m_trim_active ? "start" : "stop", m_graphics.GetDeviceMemoryUsage() >> 20u, budget >> 20u,
+			             high >> 20u, low >> 20u, TrimMinAgeFrames(), TrimBytesPerSecond() >> 20u,
+			             m_trim_freed_total >> 20u);
+		}
+	} else {
+		trim_excess = m_graphics.DeviceExcessOver(VramTrimPercent());
+	}
+	if (trim_excess != 0 && shared_shortfall == 0 && now_steady >= m_trim_second_start + std::chrono::seconds(1)) {
+		m_trim_second_start = now_steady;
+		m_trim_freed_second = 0;
+	}
+	if (trim_excess != 0 && shared_shortfall == 0 && TrimUsesMarks() &&
+	    m_trim_freed_second >= TrimBytesPerSecond()) {
+		trim_excess = 0; // v1a4165: this second's trim allowance is spent
+	}
 	if (trim_excess != 0 && shared_shortfall == 0 && now_steady < m_trim_backoff_until) {
 		trim_excess = 0; // v388: the last trim pass freed nothing; wait before trying again
 	}
@@ -3034,7 +3101,12 @@ void TextureCache::RunGarbageCollector() {
 		// the frame that used them, to recreate them the next (11 000 images a second at the
 		// title menu). An image used in the frame being recorded is never a candidate, at any
 		// pressure; over budget the collector reaches back only as far as the previous frame.
-		const uint64_t age = std::min<uint64_t>(aggressive ? 1 : pressured ? 4 : 16, clock);
+		uint64_t age = std::min<uint64_t>(aggressive ? 1 : pressured ? 4 : 16, clock);
+		if (m_trim_only && TrimUsesMarks()) {
+			// v1a4165: the trim frees only what has not been used for a while; an image used 4
+			// frames ago is one the game draws again, freed and made again in a loop (thrash).
+			age = std::min<uint64_t>(std::max<uint64_t>(age, TrimMinAgeFrames()), clock);
+		}
 		// Under pressure the work is budgeted per frame, in bytes actually freed, and in
 		// proportion to the excess, so the cache converges on its threshold instead of either
 		// churning (a per-run budget: 7 600 submissions a frame) or growing without bound (a
@@ -3173,7 +3245,14 @@ void TextureCache::RunGarbageCollector() {
 			g_gc_skip.freed++;
 			g_gc_skip.freed_mb += freed >> 20u;
 			m_trim_freed_bytes_run += freed;
+			if (m_trim_only) {
+				m_trim_freed_second += freed;
+				m_trim_freed_total += freed;
+			}
 			FreeImage(id);
+			if (m_trim_only && TrimUsesMarks() && m_trim_freed_second >= TrimBytesPerSecond()) {
+				break; // v1a4165: at most KYTY_VRAM_TRIM_MB_PER_S a second
+			}
 			if (pressured || aggressive) {
 				--deletions;
 				m_gc_freed_images_frame++;

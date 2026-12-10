@@ -33,6 +33,8 @@ struct DiagnosticCheckpoint {
 };
 
 struct GraphicContext;
+// v1a4165: KYTY_VRAM_HYST (default 1): VRAM trim/shortfall marks with headroom and hysteresis (vma.cpp).
+bool VramHysteresis();
 
 // Returns a stable marker for vkCmdSetCheckpointNV.
 [[nodiscard]] const DiagnosticCheckpoint*
@@ -243,6 +245,8 @@ struct GraphicContext {
 	// stays clear of the budget, past which the driver moves allocations to system memory (fps ~6
 	// after ~20 min of play, 2026-11-11).
 	[[nodiscard]] uint64_t DeviceExcessOver(uint32_t percent) const;
+	// v1a4165: the same, past an absolute mark in bytes (the trim's hysteresis marks).
+	[[nodiscard]] uint64_t DeviceExcessOverBytes(uint64_t mark) const;
 	// Whether everything the device holds (images, buffers, the driver's own) has reached percent
 	// of the device-local budget, or memory is short (MemoryShortfall). False when the driver
 	// cannot report usage and nothing is short.
