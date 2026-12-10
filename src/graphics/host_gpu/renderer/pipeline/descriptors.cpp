@@ -4775,8 +4775,58 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 		ReportDrawDelta();
 		return;
 	}
+	// KYTY_DRAW_DELTA (default on; =0 off): the dispatch delta's buffer take-over for draws. A draw
+	// stage running the program the same stage of the previous draw ran, in the same command buffer
+	// and under the same unregister epoch, keeps that draw's read-only slots whose source (address,
+	// size, cache buffer, host buffer) is unchanged and CPU-clean (DeltaSlotReusable, the check the
+	// dispatch path uses); every other slot resolves as before. medir-todo-2: ~19 buffer obtains per
+	// draw (499 k/s), 34 ms/s of Rebind::Obtain on DrawIndexAuto alone.
+	static const bool draw_delta = [] {
+		const char* value = std::getenv("KYTY_DRAW_DELTA");
+		return value == nullptr || value[0] != '0';
+	}();
+	if (!draw_delta || !m_context.GetCommandScheduler().Threaded()) {
+		for (auto* stage: stages) {
+			RebindBuffers(*stage);
+		}
+		return;
+	}
+	auto&    scheduler = m_context.GetCommandScheduler();
+	uint32_t position  = 0;
 	for (auto* stage: stages) {
+		const auto tick   = scheduler.CurrentTick();
+		const auto serial = scheduler.CommandSerial();
+		const auto epoch  = m_context.GetBufferCache().UnregisterEpoch();
+		if (position >= m_draw_delta.size() || stage->runtime == nullptr || !*stage->runtime) {
+			RebindBuffers(*stage);
+			position++;
+			continue;
+		}
+		auto&       base    = m_draw_delta[position];
+		const auto& program = *stage->runtime->program;
+		const auto  count   = program.bindings.memory_offset_count;
+		const bool  usable  = base.valid && base.program == static_cast<const void*>(&program) &&
+		                    base.program_id == program.shader_hash && base.tick == tick &&
+		                    base.command_serial == serial && base.unregister_epoch == epoch &&
+		                    base.sources.size() == count && base.buffers.size() == count &&
+		                    stage->buffer_sources.size() == count;
+		m_delta_reuse = usable ? &base : nullptr;
 		RebindBuffers(*stage);
+		m_delta_reuse = nullptr;
+		base.program          = static_cast<const void*>(&program);
+		base.program_id       = program.shader_hash;
+		base.tick             = tick;
+		base.command_serial   = serial;
+		base.unregister_epoch = epoch;
+		// Re-check after the rebind: an obtain can flush (new command buffer) or join buffers.
+		base.valid = scheduler.CurrentTick() == tick && scheduler.CommandSerial() == serial &&
+		             m_context.GetBufferCache().UnregisterEpoch() == epoch;
+		if (base.valid) {
+			base.sources     = stage->buffer_sources;
+			base.buffers     = stage->buffers;
+			base.shader_data = stage->shader_data;
+		}
+		position++;
 	}
 }
 

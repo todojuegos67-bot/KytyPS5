@@ -440,6 +440,10 @@ private:
 	// KYTY_RENDER_STATS census ([draw-delta], descriptors.cpp): what the previous draw's stage at
 	// each position resolved. Nothing is bound from it.
 	std::array<DispatchDelta, 4> m_draw_census;
+	// KYTY_DRAW_DELTA (descriptors.cpp, PrepareGraphicsBindings): what the previous draw's stage at
+	// each position resolved; the next draw's stage of the same program, in the same command buffer,
+	// takes over its unchanged, CPU-clean read-only buffer slots (DeltaSlotReusable).
+	std::array<DispatchDelta, 4> m_draw_delta;
 	void NoteDrawDeltaBefore(uint32_t stage, const PreparedBindings& prepared);
 	void NoteDrawDeltaAfter(uint32_t stage, const PreparedBindings& prepared);
 	std::vector<vk::WriteDescriptorSet> m_delta_changed; // PushDescriptorsDelta scratch
