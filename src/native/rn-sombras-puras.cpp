@@ -220,7 +220,10 @@ enum Clase : int8_t { CNo = 0, CMatriz = 1, CCuat = 2, CPsNulo = 3, CPsFObj28 = 
 // (llvm-mc del log 130829: v_subrev camara 0x2d0/0x2d4/0x2d8, UV buffer_load_format_xy de lista[0]+0x40). El PS mapea por
 // semantica (AgcCreateInterpolantMapping): attr0.yzw y attr1.x (la instancia, flat) salen los dos de param0.
 enum LayVs : uint8_t { LNada = 0, LRelUv = 1, LIdxUv = 2, LUv = 3, LIRelUv = 4 };
-enum TipoTex : uint8_t { TA, TAm, TS, TSg, TL, TLA, TAi };
+// (12-10) TAiL: fundido por instancia (TAi) + tramado de LOD (TL), sin alfa; `umbral` = desplazamiento de la UV del
+// fundido en [3] (+0x28 / +0x2c). TAL: fundido por objeto (TA) + tramado de LOD, sin alfa. [ISA llvm-mc gfx1013 de los
+// .csdr: bb2e200a / 3ceb3e22 / 5595b3bc (orden LOD primero, mismo resultado: OR de los dos descartes), bf67d4b0]
+enum TipoTex : uint8_t { TA, TAm, TS, TSg, TL, TLA, TAi, TAiL, TAL };
 struct PsTex {
 	uint64_t    h;
 	uint32_t    dw;
@@ -237,7 +240,9 @@ constexpr PsTex kPsTex[] = {
     {0x81857665af3942b3ull, 49, TS, 0x90, 0x18, "81857665"},   {0x1ee6d4706d3426cfull, 49, TS, 0x40, 0x14, "1ee6d470"},
     {0x1082e1105cacffbfull, 49, TS, 0xa0, 0x24, "1082e110"},   {0xead6f2482701774cull, 44, TSg, 0x40, 0x10, "ead6f248"},
     {0x3d2033921df47dc2ull, 73, TL, 0, 0, "3d203392"},         {0x9697a2ad0e9761beull, 79, TL, 0, 0, "9697a2ad"},
-    {0x18cd27fb87462cf1ull, 87, TLA, 0x40, 0x14, "18cd27fb"}, {0x8b353840aabdbc0bull, 136, TAi, 0x140, 0x34, "8b353840"}};
+    {0x18cd27fb87462cf1ull, 87, TLA, 0x40, 0x14, "18cd27fb"}, {0x8b353840aabdbc0bull, 136, TAi, 0x140, 0x34, "8b353840"},
+    {0xbb2e200a70a8bb34ull, 153, TAiL, 0, 0x28, "bb2e200a"}, {0x3ceb3e22e196de60ull, 153, TAiL, 0, 0x2c, "3ceb3e22"},
+    {0x5595b3bc28256940ull, 154, TAiL, 0, 0x2c, "5595b3bc"}, {0xbf67d4b0dccdde7aull, 156, TAL, 0, 0, "bf67d4b0"}};
 constexpr uint32_t kPsTexN = sizeof(kPsTex) / sizeof(kPsTex[0]);
 int TexDe(uint64_t h, uint32_t dw) {
 	for (uint32_t i = 0; i < kPsTexN; ++i)
@@ -258,7 +263,7 @@ LayVs LayDe(uint64_t vh) {
 		default: return LNada; // (12-09h) variantes de VS: aqui su export cuando haya su codigo ("VS codigo" del log)
 	}
 }
-LayVs LayDeTipo(TipoTex t) { return t == TA || t == TAm ? LRelUv : t == TAi ? LIRelUv : t == TL || t == TLA ? LIdxUv : LUv; }
+LayVs LayDeTipo(TipoTex t) { return t == TA || t == TAm ? LRelUv : t == TAi || t == TAiL || t == TAL ? LIRelUv : t == TL || t == TLA ? LIdxUv : LUv; }
 // Contadores globales (12-09h): NATIVOS por clase de PS (0 nulo / fundido apagado, 1 .. kPsTexN los que muestrean) y fallos.
 std::atomic<uint64_t> g_nat_clase[1 + kPsTexN] {};
 std::atomic<uint64_t> g_tex_fallo[SombrasTex::FallosN] {};
@@ -1764,7 +1769,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 		float    f[12] {};
 		uint32_t flags = 0;
 		bool     ruido = false, alfa = false;
-		if (pt.tipo == TA || pt.tipo == TAm) {
+		if (pt.tipo == TA || pt.tipo == TAm || pt.tipo == TAL) {
 			uint32_t g = 0;
 			if (!Lee(g, pk[3] + 0x28)) return sin_datos();
 			if (g != 0) { // (fundido por objeto encendido)
@@ -1777,7 +1782,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 				ruido = true;
 			}
 		}
-		if (pt.tipo == TAi) {
+		if (pt.tipo == TAi || pt.tipo == TAiL) {
 			// (12-09k) fila de la instancia 0 (s10 = 0, como las filas del VS): V# de [2]+0x10, +128..+152
 			uint32_t pv[4] {}, g = 0;
 			if (!LeeN(pv, pk[2] + 0x10, sizeof(pv)) || ((pv[1] >> 16u) & 0x3fffu) < 156u || pv[2] == 0) return sin_datos();
@@ -1785,13 +1790,13 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 			if (!Lee(g, fila + 152u)) return sin_datos();
 			if (g != 0) {
 				float r5[5] {}, uvp[2] {};
-				if (!LeeN(r5, fila + 128u, sizeof(r5)) || !LeeN(uvp, pk[3] + 0x28, sizeof(uvp))) return sin_datos();
+				if (!LeeN(r5, fila + 128u, sizeof(r5)) || !LeeN(uvp, pk[3] + (pt.tipo == TAiL ? pt.umbral : 0x28u), sizeof(uvp))) return sin_datos();
 				flags |= 1u;
 				f[0] = r5[0], f[1] = r5[1], f[2] = r5[2], f[3] = r5[3], f[4] = r5[4], f[5] = uvp[0], f[6] = uvp[1];
 				ruido = true;
 			}
 		}
-		if (pt.tipo == TL || pt.tipo == TLA) {
+		if (pt.tipo == TL || pt.tipo == TLA || pt.tipo == TAiL || pt.tipo == TAL) {
 			uint32_t pv[8] {}, sel = 0;
 			float    umbral = 0.0f, c0[3] {};
 			if (!LeeN(pv, pk[2] + 0x10, sizeof(pv))) return sin_datos();

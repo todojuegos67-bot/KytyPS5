@@ -4697,6 +4697,9 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
 	                    overlap.CpuAddress() - new_buffer.CpuAddress(), overlap.Size());
 	// The new owner holds these bytes only once the copy ran.
 	NoteGpuWrite(overlap.CpuAddress(), overlap.Size());
+	// (12-10) salidas de skinning que leen las sombras: al nuevo VkBuffer (contenido copiado arriba), no se pierden
+	PielSombras::Traspasa(static_cast<VkBuffer>(overlap.Handle()), static_cast<VkBuffer>(new_buffer.Handle()),
+	                      overlap.CpuAddress() - new_buffer.CpuAddress());
 	DeleteBuffer(overlap_id);
 }
 

@@ -116,6 +116,24 @@ inline void Muere(VkBuffer buf) {
 	}
 	if (g.fijas.find(H(buf)) != g.fijas.end()) g.sustituidos.fetch_add(1, std::memory_order_relaxed);
 }
+// (12-10, BufferCache::JoinOverlap, hilo de render) el rango de `viejo` pasa a `nuevo` (desplazado `delta` bytes) con
+// su contenido COPIADO (CopyFrom antes de DeleteBuffer): las salidas siguen validas en el nuevo VkBuffer, con la misma
+// pose. Antes Muere las borraba y las submallas sin nuevo dispatch (seleccion de 0xabbc90) iban al juego para siempre.
+inline std::atomic<uint64_t> g_traspasadas {0};
+inline void Traspasa(VkBuffer viejo, VkBuffer nuevo, uint64_t delta) {
+	Tabla&          g = G();
+	std::lock_guard lk(g.mx);
+	const auto      u = g.usos.find(H(viejo));
+	if (u == g.usos.end() || nuevo == VK_NULL_HANDLE || nuevo == viejo) return;
+	const uint32_t n = u->second;
+	g.usos.erase(u);
+	for (auto& [base, sal]: g.t)
+		if (sal.buf == viejo) {
+			sal.buf = nuevo, sal.offset += delta;
+			g_traspasadas.fetch_add(1, std::memory_order_relaxed);
+		}
+	g.usos[H(nuevo)] += n;
+}
 // (BufferCache: EraseRetired / defrag / spill) true: una lista de sombras en vuelo aun lo lee; no destruir ni mover.
 inline bool Fijado(VkBuffer buf) {
 	Tabla& g = G();

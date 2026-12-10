@@ -410,8 +410,9 @@ void Sondear(CommandScheduler& scheduler, GraphicContext& g) {
 std::atomic<uint64_t> g_alta_emu {0}, g_alta_emu_fallo {0}; // (12-10) salidas publicadas tras un dispatch del emulador
 void Informe() {
 	auto& s = g_s;
-	std::printf("[piel-pura-nat] (12-10) salidas del EMULADOR publicadas en piel-sombras %llu (sin bufer %llu)\n",
-	            static_cast<unsigned long long>(g_alta_emu.load()), static_cast<unsigned long long>(g_alta_emu_fallo.load()));
+	std::printf("[piel-pura-nat] (12-10) salidas del EMULADOR publicadas en piel-sombras %llu (sin bufer %llu) | traspasadas al unir "
+	            "buferes %llu\n", static_cast<unsigned long long>(g_alta_emu.load()), static_cast<unsigned long long>(g_alta_emu_fallo.load()),
+	            static_cast<unsigned long long>(PielSombras::g_traspasadas.load()));
 	std::printf("[piel-pura-nat] dispatches %llu: NATIVOS %llu (vertices %llu) | al emulador: tabla ud %llu, grupos %llu, formato "
 	            "%llu, alineacion %llu, sin VkBuffer %llu | verificacion: saltadas %llu, comparadas %llu, vertices %llu, "
 	            "DISTINTOS posicion %llu (err rel max %.2e) marco %llu (max %u pasos del formato: 10 bits en 10_10_10_2), signo equivalente %llu\n",
