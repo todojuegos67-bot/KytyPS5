@@ -28,6 +28,7 @@
 #include <string>
 #include <vector>
 #include <utility>
+#include <thread>
 
 namespace Libs::Graphics {
 
@@ -800,6 +801,25 @@ void RenderContext::RunGarbageCollector() {
 		             graphics.DescribeDeviceMemory().c_str(), m_texture_cache.EvictableBytes() >> 20u,
 		             m_buffer_cache.BdaTableCommittedBytes() >> 20u, m_buffer_cache.BdaTableSparse() ? "sparse" : "whole",
 		             Common::DescribeProcessMemory().c_str());
+		// [ram-census]: where the process's RAM is (guest memory vs emulator copies), on its own thread so
+		// the address-space walk never stalls the render thread (no hitch every 10 s).
+		{
+			static std::atomic_bool busy {false};
+			if (!busy.exchange(true)) {
+				const double t = std::chrono::duration<double>(now - start).count();
+				std::thread([t] {
+					const auto g = LibKernel::Memory::GetGuestRamCensus();
+					const auto h = Common::DescribeHostRam(0x40000ull, 0xfc00000000ull);
+					std::fprintf(stderr,
+					             "[ram-census] t=%.0f guest backing committed %llu of %llu MB (mapped direct %llu MB, flexible %llu MB) | %s\n",
+					             t, static_cast<unsigned long long>(g.backing_committed >> 20u),
+					             static_cast<unsigned long long>(g.backing_size >> 20u),
+					             static_cast<unsigned long long>(g.mapped_backing >> 20u),
+					             static_cast<unsigned long long>(g.mapped_private >> 20u), h.c_str());
+					busy = false;
+				}).detach();
+			}
+		}
 		// [tex-real]: the census's "textures" counts the sparse images by guest size; the levels the game
 		// has unmapped (streamed-out mips behind the LOD clamp) are already left without memory
 		// (KYTY_TEX_SPARSE), so they hold no VRAM. Real = guest size minus those levels.

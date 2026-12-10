@@ -189,6 +189,11 @@ public:
 	}
 
 	[[nodiscard]] uint64_t GetBackingSize() const { return m_size; }
+	// [ram-census]: backing pages committed so far (system commit; not in the process's private bytes).
+	[[nodiscard]] uint64_t CommittedBytes() {
+		std::lock_guard lock(m_commit_mutex);
+		return m_lazy_commit ? m_committed_bytes : m_size;
+	}
 
 	bool ZeroRange(uint64_t backing_offset, uint64_t size) {
 		if (!IsAvailable() || !RangeOk(backing_offset, size)) {
@@ -921,6 +926,15 @@ public:
 	[[nodiscard]] uint64_t GetGranularity() const { return m_granularity; }
 	[[nodiscard]] uint64_t GetBackingBase() const { return m_backing->GetBackingBase(); }
 	[[nodiscard]] uint64_t GetBackingSize() const { return m_backing->GetBackingSize(); }
+	[[nodiscard]] uint64_t BackingCommittedBytes() { return m_backing->CommittedBytes(); }
+	// [ram-census]: guest ranges mapped (backing views / private flexible memory).
+	void MappedTotals(uint64_t* backing, uint64_t* priv) {
+		DiagSharedLockGuard lock(m_mutex, __func__);
+		*backing = *priv = 0;
+		for (const auto& [k, r]: m_mapped) {
+			(r.type == MappingType::Private ? *priv : *backing) += r.size;
+		}
+	}
 
 	bool ZeroBacking(uint64_t backing_offset, uint64_t size) {
 		return m_backing->ZeroRange(backing_offset, size);

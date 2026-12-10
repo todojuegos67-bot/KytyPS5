@@ -7,7 +7,10 @@
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
+#include <algorithm>
 #include <mutex>
+#include <string>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -71,6 +74,72 @@ IDXGIAdapter3* VideoAdapter() {
 	return adapter;
 }
 } // namespace
+
+std::string DescribeHostRam(uint64_t guest_lo, uint64_t guest_hi) {
+	constexpr uint64_t MB = 1024ull * 1024;
+	uint64_t guest_priv = 0, host_priv = 0, mapped = 0, image = 0, host_small = 0;
+	std::vector<std::pair<uint64_t, uint64_t>> allocs; // allocation base -> committed private, outside the guest
+	uint64_t addr = 0x10000;
+	MEMORY_BASIC_INFORMATION mbi {};
+	while (VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof(mbi)) == sizeof(mbi)) {
+		const auto base = reinterpret_cast<uint64_t>(mbi.BaseAddress);
+		const auto size = static_cast<uint64_t>(mbi.RegionSize);
+		if (mbi.State == MEM_COMMIT) {
+			if (mbi.Type == MEM_MAPPED) {
+				mapped += size;
+			} else if (mbi.Type == MEM_IMAGE) {
+				image += size;
+			} else if (base >= guest_lo && base < guest_hi) {
+				guest_priv += size;
+			} else {
+				host_priv += size;
+				const auto ab = reinterpret_cast<uint64_t>(mbi.AllocationBase);
+				if (!allocs.empty() && allocs.back().first == ab) {
+					allocs.back().second += size;
+				} else {
+					allocs.emplace_back(ab, size);
+				}
+			}
+		}
+		if (base + size <= addr) {
+			break;
+		}
+		addr = base + size;
+	}
+	std::sort(allocs.begin(), allocs.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+	uint64_t big = 0;
+	size_t   big_n = 0;
+	for (const auto& [ab, sz]: allocs) {
+		if (sz >= 16 * MB) {
+			big += sz;
+			big_n++;
+		} else {
+			host_small += sz;
+		}
+	}
+	std::string text = "host private " + std::to_string(host_priv / MB) + " MB (" + std::to_string(big_n) +
+	                   " allocations >=16 MB hold " + std::to_string(big / MB) + " MB, " + std::to_string(allocs.size() - big_n) +
+	                   " small hold " + std::to_string(host_small / MB) + " MB) | guest private " + std::to_string(guest_priv / MB) +
+	                   " MB | mapped views " + std::to_string(mapped / MB) + " MB | images " + std::to_string(image / MB) + " MB";
+	HANDLE heaps[256];
+	const DWORD heap_count = GetProcessHeaps(256, heaps);
+	uint64_t heap_committed = 0;
+	for (DWORD i = 0; i < heap_count && i < 256; i++) {
+		HEAP_SUMMARY hs {};
+		hs.cb = sizeof(hs);
+		if (HeapSummary(heaps[i], 0, &hs)) {
+			heap_committed += hs.cbCommitted;
+		}
+	}
+	text += " | heaps " + std::to_string(heap_count) + " committed " + std::to_string(heap_committed / MB) + " MB | top:";
+	for (size_t i = 0; i < allocs.size() && i < 8; i++) {
+		char item[48];
+		std::snprintf(item, sizeof(item), " %llx=%llu", static_cast<unsigned long long>(allocs[i].first),
+		              static_cast<unsigned long long>(allocs[i].second / MB));
+		text += item;
+	}
+	return text;
+}
 
 std::string DescribeProcessMemory() {
 	constexpr uint64_t MB = 1024ull * 1024;

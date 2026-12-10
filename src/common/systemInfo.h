@@ -15,6 +15,9 @@ struct SystemInfo {
 // call), the system's commit and load, whether memory is under pressure, and the video memory DXGI
 // says this process uses (local and non-local, against their budgets). Empty off Windows.
 [[nodiscard]] std::string DescribeProcessMemory();
+// [ram-census]: the process's committed memory by kind (VirtualQuery walk; call off the render thread).
+// guest_lo/guest_hi: the guest's reserved range; private there is guest memory, outside it the emulator's.
+[[nodiscard]] std::string DescribeHostRam(uint64_t guest_lo, uint64_t guest_hi);
 
 } // namespace Common
 

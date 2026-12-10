@@ -1562,6 +1562,16 @@ static uint64_t FindGuestFreeRange(uint64_t search_addr, uint64_t size, uint64_t
 	return addr;
 }
 
+GuestRamCensus GetGuestRamCensus() {
+	GuestRamCensus c;
+	if (g_guest_address_space) {
+		c.backing_size      = g_guest_address_space->GetBackingSize();
+		c.backing_committed = g_guest_address_space->BackingCommittedBytes();
+		g_guest_address_space->MappedTotals(&c.mapped_backing, &c.mapped_private);
+	}
+	return c;
+}
+
 bool TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size) {
 	Graphics::DrainProtectionHelper(Graphics::ProtectDrainReason::GuestWrite);
 	return g_guest_address_space != nullptr &&
