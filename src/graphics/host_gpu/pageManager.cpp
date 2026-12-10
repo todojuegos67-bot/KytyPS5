@@ -50,6 +50,24 @@ constexpr uint64_t REGION_COUNT = ADDRESS_SIZE / REGION_SIZE;
 
 constexpr uint64_t REGION_PAGES = REGION_SIZE / PAGE_SIZE;
 
+// KYTY_NATIVE_MEMORY: one bit per tracker region wholly inside a native (write-watched) mapping.
+std::array<std::atomic<uint64_t>, REGION_COUNT / 64> g_native_regions {};
+bool NativeRegion(uint64_t region_index) noexcept {
+	return (g_native_regions[region_index / 64].load(std::memory_order_relaxed) >> (region_index % 64) & 1u) != 0;
+}
+// Native regions whose CPU-clean pages stay writable (not with VERIFY: the faults still decide there).
+bool NativeUnprotected(uint64_t region_index) noexcept {
+	static const bool on = Libs::LibKernel::Memory::NativeMemoryEnabled();
+	return on && NativeRegion(region_index);
+}
+std::atomic<uint64_t> g_native_write_faults {0};      // CPU write faults on tracked pages
+std::atomic<uint64_t> g_native_invalidated_pages {0}; // pages the sweeps handed to the caches
+std::atomic<uint64_t> g_native_sweeps {0};
+std::atomic<uint64_t> g_native_verify_missed {0};     // VERIFY: a write fault the write watch did not see
+std::atomic<uint64_t> g_native_verify_checked {0};
+std::mutex            g_native_verify_mutex;
+std::vector<uint64_t> g_native_verify_faults;          // VERIFY: native pages a write fault hit since the last sweep
+
 [[noreturn]] void FailFast(const char* reason = nullptr) noexcept {
 	std::fputs("PageManager fail-fast: ", stderr);
 	std::fputs(reason != nullptr ? reason : "invalid page state", stderr);
@@ -355,11 +373,11 @@ struct PageManager::Impl {
 		uint8_t write_watchers  : 7 = 0;
 		uint8_t access_watchers : 1 = 0;
 
-		[[nodiscard]] Common::VirtualMemory::Mode Perms() const noexcept {
+		[[nodiscard]] Common::VirtualMemory::Mode Perms(bool native = false) const noexcept {
 			if (access_watchers != 0) {
 				return Common::VirtualMemory::Mode::NoAccess;
 			}
-			if (write_watchers != 0) {
+			if (write_watchers != 0 && !native) {
 				return Common::VirtualMemory::Mode::Read;
 			}
 			return Common::VirtualMemory::Mode::ReadWrite;
@@ -411,10 +429,16 @@ struct PageManager::Impl {
 		// until the fault is retried or a mapping/protection change replaces the host permission.
 		RegionBits                          helper_release;
 		std::atomic<uint32_t>               stale_count {0}; // read unlocked as a hint
+		uint64_t                            base = 0;        // KYTY_NATIVE_MEMORY
+		std::atomic<uint32_t>               write_watched {0}; // pages with write watchers
+
+		[[nodiscard]] Common::VirtualMemory::Mode Perms(size_t index) const noexcept {
+			return pages[index].Perms(NativeUnprotected(base / REGION_SIZE));
+		}
 
 		[[nodiscard]] Common::VirtualMemory::Mode HostPerms(size_t index) const noexcept {
 			return stale_count.load(std::memory_order_relaxed) != 0 && stale.Get(index) ? Common::VirtualMemory::Mode::NoAccess
-			                                            : pages[index].Perms();
+			                                            : Perms(index);
 		}
 		void SetStale(size_t index) noexcept {
 			if (!stale.Get(index)) {
@@ -478,6 +502,7 @@ struct PageManager::Impl {
 			return region;
 		}
 		auto  region = std::make_unique<Region>();
+		region->base = index * REGION_SIZE;
 		auto* ptr    = region.get();
 		region_storage.push_back(std::move(region));
 		regions[index].store(ptr, std::memory_order_release);
@@ -906,6 +931,13 @@ struct PageManager::Impl {
 				continue;
 			}
 			loop_updated++;
+			if constexpr (!is_read) {
+				if (track && new_count == 1) {
+					region.write_watched.fetch_add(1, std::memory_order_relaxed);
+				} else if (!track && new_count == 0) {
+					region.write_watched.fetch_sub(1, std::memory_order_relaxed);
+				}
+			}
 
 			const bool watcher_edge = (track && new_count == 1) || (!track && new_count == 0);
 			if (watcher_edge && old_perms != new_perms) {
@@ -979,16 +1011,16 @@ struct PageManager::Impl {
 		if (helper_release) {
 			region->helper_release.Unset(index);
 		}
-		const auto perms = region->pages[index].Perms();
+		const auto perms = region->Perms(index);
 		size_t     begin = index;
 		size_t     end   = index + 1;
 		if (stale) {
 			while (begin > 0 && region->stale.Get(begin - 1) &&
-			       region->pages[begin - 1].Perms() == perms) {
+			       region->Perms(begin - 1) == perms) {
 				begin--;
 			}
 			while (end < REGION_PAGES && region->stale.Get(end) &&
-			       region->pages[end].Perms() == perms) {
+			       region->Perms(end) == perms) {
 				end++;
 			}
 			for (size_t i = begin; i < end; i++) {
@@ -1039,9 +1071,9 @@ struct PageManager::Impl {
 					page++;
 					continue;
 				}
-				const auto perms = region->pages[page].Perms();
+				const auto perms = region->Perms(page);
 				size_t     run   = page;
-				while (run < last && region->stale.Get(run) && region->pages[run].Perms() == perms) {
+				while (run < last && region->stale.Get(run) && region->Perms(run) == perms) {
 					region->ClearStale(run);
 					run++;
 				}
@@ -1630,5 +1662,147 @@ template void PageManager::UpdatePageWatchersForRegion<true, true>(uint64_t, Reg
 template void PageManager::UpdatePageWatchersForRegion<true, false>(uint64_t, RegionBits&);
 template void PageManager::UpdatePageWatchersForRegion<false, true>(uint64_t, RegionBits&);
 template void PageManager::UpdatePageWatchersForRegion<false, false>(uint64_t, RegionBits&);
+
+} // namespace Libs::Graphics
+
+namespace Libs::Graphics {
+
+void PageManager::SetNativeRange(uint64_t vaddr, uint64_t size, bool on) noexcept {
+	const uint64_t first = Common::AlignUp(vaddr, REGION_SIZE);
+	const uint64_t end   = std::min(Common::AlignDown(vaddr + size, REGION_SIZE), ADDRESS_SIZE);
+	for (uint64_t base = first; base < end; base += REGION_SIZE) {
+		const uint64_t index = base / REGION_SIZE;
+		const uint64_t bit   = uint64_t {1} << (index % 64);
+		if (on) {
+			g_native_regions[index / 64].fetch_or(bit, std::memory_order_acq_rel);
+		} else {
+			g_native_regions[index / 64].fetch_and(~bit, std::memory_order_acq_rel);
+		}
+	}
+}
+
+void PageManager::NoteWriteFault(uint64_t vaddr) noexcept {
+	static const bool stats  = LibKernel::Memory::NativeMemoryStats();
+	static const bool verify = LibKernel::Memory::NativeMemoryVerify();
+	if (!stats) {
+		return;
+	}
+	g_native_write_faults.fetch_add(1, std::memory_order_relaxed);
+	if (verify && vaddr < ADDRESS_SIZE && NativeRegion(vaddr / REGION_SIZE)) {
+		std::lock_guard lock(g_native_verify_mutex);
+		g_native_verify_faults.push_back(Common::AlignDown(vaddr, uint64_t {0x1000}));
+	}
+}
+
+void PageManager::SweepNativeWrites(std::vector<std::pair<uint64_t, uint64_t>>* runs) {
+	runs->clear();
+	static const bool enabled = LibKernel::Memory::NativeMemoryEnabled();
+	static const bool verify  = LibKernel::Memory::NativeMemoryVerify();
+	static const bool stats   = LibKernel::Memory::NativeMemoryStats();
+	if (stats) {
+		static auto last = std::chrono::steady_clock::now();
+		const auto  now  = std::chrono::steady_clock::now();
+		const auto  s    = std::chrono::duration<double>(now - last).count();
+		if (s >= 5.0) {
+			last = now;
+			char extra[256];
+			std::snprintf(extra, sizeof(extra),
+			              "tracked CPU write faults %.0f/s | sweeps %.0f/s, pages invalidated %.0f/s | verify: missed %llu "
+			              "of %llu",
+			              static_cast<double>(g_native_write_faults.exchange(0)) / s,
+			              static_cast<double>(g_native_sweeps.exchange(0)) / s,
+			              static_cast<double>(g_native_invalidated_pages.exchange(0)) / s,
+			              static_cast<unsigned long long>(g_native_verify_missed.load()),
+			              static_cast<unsigned long long>(g_native_verify_checked.load()));
+			LibKernel::Memory::NativeMemoryReport(s, extra);
+		}
+	}
+	if (!enabled && !verify) {
+		return;
+	}
+	g_native_sweeps.fetch_add(1, std::memory_order_relaxed);
+	thread_local std::vector<std::pair<uint64_t, uint64_t>> ranges;
+	thread_local std::vector<uint64_t>                      written;
+	thread_local std::vector<std::pair<uint64_t, uint32_t>> verify_pending; // page, sweeps seen unmatched
+	std::vector<uint64_t>                                   faults;
+	if (verify) {
+		std::lock_guard lock(g_native_verify_mutex);
+		faults.swap(g_native_verify_faults);
+	}
+	LibKernel::Memory::NativeMemoryRanges(&ranges);
+	written.clear();
+	for (const auto& [vaddr, size]: ranges) {
+		const uint64_t ab = Common::AlignUp(vaddr, REGION_SIZE);
+		const uint64_t ae = std::min(Common::AlignDown(vaddr + size, REGION_SIZE), ADDRESS_SIZE);
+		if (ab >= ae) {
+			continue;
+		}
+		bool watched = verify;
+		for (uint64_t base = ab; !watched && base < ae; base += REGION_SIZE) {
+			const auto* region = m_impl->FindRegion(base);
+			watched = region != nullptr && region->write_watched.load(std::memory_order_relaxed) != 0;
+		}
+		if (!watched) {
+			continue; // the bits stay; a page watched later may get one spurious invalidation
+		}
+		(void)LibKernel::Memory::NativeTakeWritten(ab, ae - ab, &written);
+	}
+	if (verify) {
+		std::sort(written.begin(), written.end());
+		std::vector<std::pair<uint64_t, uint32_t>> next;
+		for (const auto page: faults) {
+			verify_pending.emplace_back(page, 0u);
+		}
+		for (const auto& [page, age]: verify_pending) {
+			if (std::binary_search(written.begin(), written.end(), page)) {
+				g_native_verify_checked.fetch_add(1, std::memory_order_relaxed);
+			} else if (age >= 1) {
+				// The fault's write retried after the next sweep too: the write watch did not see it.
+				g_native_verify_checked.fetch_add(1, std::memory_order_relaxed);
+				if (g_native_verify_missed.fetch_add(1, std::memory_order_relaxed) < 16) {
+					std::fprintf(stderr, "[native-memory] VERIFY: write fault on 0x%012llx not seen by the write watch\n",
+					             static_cast<unsigned long long>(page));
+				}
+			} else {
+				next.emplace_back(page, age + 1);
+			}
+		}
+		verify_pending.swap(next);
+		return; // the faults invalidated already
+	}
+	// Written pages (4 KB, ascending) whose tracker page still has a write watcher: CPU writes the
+	// caches have not seen. Whole tracker pages, merged into runs.
+	Impl::Region* region      = nullptr;
+	uint64_t      region_base = UINT64_MAX;
+	uint64_t      pages       = 0;
+	for (const auto host_page: written) {
+		const uint64_t base = Common::AlignDown(host_page, REGION_SIZE);
+		if (base != region_base) {
+			region_base = base;
+			region      = m_impl->FindRegion(base);
+		}
+		if (region == nullptr) {
+			continue;
+		}
+		const auto index = static_cast<size_t>((host_page - base) / PAGE_SIZE);
+		bool       watched;
+		{
+			SpinGuard lock(region->lock);
+			watched = region->pages[index].write_watchers != 0;
+		}
+		if (!watched) {
+			continue;
+		}
+		const uint64_t page = base + index * PAGE_SIZE;
+		if (!runs->empty() && runs->back().first + runs->back().second >= page) {
+			auto& last  = runs->back();
+			last.second = std::max(last.first + last.second, page + PAGE_SIZE) - last.first;
+		} else {
+			runs->emplace_back(page, PAGE_SIZE);
+		}
+		pages++;
+	}
+	g_native_invalidated_pages.fetch_add(pages, std::memory_order_relaxed);
+}
 
 } // namespace Libs::Graphics

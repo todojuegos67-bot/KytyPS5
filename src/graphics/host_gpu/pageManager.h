@@ -6,6 +6,8 @@
 
 #include <cstddef>
 #include <memory>
+#include <utility>
+#include <vector>
 
 namespace Libs::Graphics {
 
@@ -111,6 +113,18 @@ public:
 	void ForgetStale(uint64_t vaddr, uint64_t size) noexcept;
 	// A guest mapping or permission change makes any delayed-release fault marker obsolete.
 	void ForgetProtectionFaults(uint64_t vaddr, uint64_t size) noexcept;
+
+	// KYTY_NATIVE_MEMORY (kernel/memoryAddressSpace.inc, NativeMem): [vaddr, vaddr + size) is (on) or
+	// stops being (off) private write-watched guest memory. The tracker regions wholly inside it leave
+	// their CPU-clean pages writable: no read-only protection, no write fault (VERIFY: kept).
+	static void SetNativeRange(uint64_t vaddr, uint64_t size, bool on) noexcept;
+	// KYTY_NATIVE_MEMORY, the GPU thread at each submission slice: the CPU-clean pages of native
+	// regions the game wrote since the last sweep (GetWriteWatch + reset), as runs of whole pages,
+	// for the caches to invalidate (as their write faults did). VERIFY: nothing is returned; the
+	// sweep checks that the write watch saw every page a write fault saw (NoteVerifyWriteFault).
+	void SweepNativeWrites(std::vector<std::pair<uint64_t, uint64_t>>* runs);
+	// KYTY_NATIVE_MEMORY_VERIFY / stats: a CPU write fault on a tracked page (RenderContext::HandleFault).
+	void NoteWriteFault(uint64_t vaddr) noexcept;
 
 private:
 	struct Impl;

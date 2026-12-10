@@ -123,6 +123,10 @@ public:
 	// is compared; 0: the caller emulates the load as before.
 	[[nodiscard]] int TryLiftCleanReadPage(uint64_t fault_vaddr) noexcept;
 	[[nodiscard]] bool InvalidateMemory(uint64_t vaddr, uint64_t size);
+	// KYTY_NATIVE_MEMORY: what the game wrote in write-watched guest memory since the last sweep
+	// reaches the caches (as its write faults did without it). The GPU thread, with the renderer, at
+	// each submission slice and each satisfied WAIT_REG_MEM. Static: the current render context.
+	static void SweepNativeWrites();
 	[[nodiscard]] bool IsMapped(uint64_t vaddr, uint64_t size) const noexcept;
 	void               MapMemory(uint64_t vaddr, uint64_t size);
 	void               UnmapMemory(uint64_t vaddr, uint64_t size);

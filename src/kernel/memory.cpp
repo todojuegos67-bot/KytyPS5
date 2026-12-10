@@ -5201,6 +5201,69 @@ bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size, VirtualMemory::Mode m
 	       g_guest_address_space->ProtectTransient(vaddr, size, mode);
 }
 
+bool NativeMemoryEnabled() noexcept {
+	return NativeMem::Requested() && !NativeMem::Verify();
+}
+bool NativeMemoryVerify() noexcept {
+	return NativeMem::Verify();
+}
+bool NativeMemoryStats() noexcept {
+	return NativeMem::Stats();
+}
+void NativeMemoryRanges(std::vector<std::pair<uint64_t, uint64_t>>* out) {
+	out->clear();
+	std::shared_lock lock(NativeMem::g_ranges_mutex);
+	for (const auto& [v, s]: NativeMem::g_ranges) out->emplace_back(v, s);
+}
+bool NativeTakeWritten([[maybe_unused]] uint64_t vaddr, [[maybe_unused]] uint64_t size,
+                       [[maybe_unused]] std::vector<uint64_t>* pages) noexcept {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	constexpr ULONG_PTR             Batch = 4096;
+	thread_local std::vector<void*> found(Batch);
+	const auto                      t0  = CostNowNs();
+	const uint64_t                  end = vaddr + size;
+	bool                            ok  = true;
+	for (uint64_t from = vaddr; from < end;) {
+		ULONG_PTR count       = Batch;
+		DWORD     granularity = 0;
+		NativeMem::g_counters.watch_calls.fetch_add(1, std::memory_order_relaxed);
+		if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, reinterpret_cast<void*>(from), end - from, found.data(), &count,
+		                  &granularity) != 0) {
+			ok = false;
+			break;
+		}
+		for (ULONG_PTR i = 0; i < count; ++i) pages->push_back(reinterpret_cast<uint64_t>(found[i]));
+		NativeMem::g_counters.watch_pages.fetch_add(count, std::memory_order_relaxed);
+		if (count < Batch) break;
+		from = reinterpret_cast<uint64_t>(found[count - 1]) + 0x1000u;
+	}
+	NativeMem::g_counters.watch_ns.fetch_add(CostNowNs() - t0, std::memory_order_relaxed);
+	return ok;
+#else
+	return false;
+#endif
+}
+void NativeMemoryReport(double seconds, const char* extra) {
+	auto&      c  = NativeMem::g_counters;
+	const auto s  = seconds > 0 ? seconds : 1.0;
+	const auto pc = c.protect_calls.exchange(0);
+	const auto pn = c.protect_ns.exchange(0);
+	const auto wc = c.watch_calls.exchange(0);
+	const auto wn = c.watch_ns.exchange(0);
+	const auto wp = c.watch_pages.exchange(0);
+	std::fprintf(stderr,
+	             "[native-memory] %s | VirtualProtect (tracker) %.0f/s %.2f ms/s | GetWriteWatch %.0f/s %.2f ms/s, "
+	             "pages written %.0f/s | native maps %llu (%llu MB) refused %llu unmapped %llu to-view %llu, copies %.1f ms "
+	             "| guarded copies %llu (opened %llu) | %s\n",
+	             NativeMemoryEnabled() ? "ON" : (NativeMemoryVerify() ? "VERIFY" : "off (stats)"), static_cast<double>(pc) / s,
+	             static_cast<double>(pn) / 1e6 / s, static_cast<double>(wc) / s, static_cast<double>(wn) / 1e6 / s,
+	             static_cast<double>(wp) / s, static_cast<unsigned long long>(c.maps.load()),
+	             static_cast<unsigned long long>(c.map_bytes.load() >> 20u), static_cast<unsigned long long>(c.fallbacks.load()),
+	             static_cast<unsigned long long>(c.unmaps.load()), static_cast<unsigned long long>(c.demotes.load()),
+	             static_cast<double>(c.copy_ns.load()) / 1e6, static_cast<unsigned long long>(c.guarded.exchange(0)),
+	             static_cast<unsigned long long>(c.guarded_opened.exchange(0)), extra != nullptr ? extra : "");
+}
+
 bool FreeGuestMemory(uint64_t vaddr, uint64_t size) {
 	MemoryOperationLock memory_operation_lock(__func__);
 

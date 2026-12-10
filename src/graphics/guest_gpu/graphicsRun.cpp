@@ -1177,6 +1177,9 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 		SuspendPm4();
 	} else {
 		g_bda_resync_seq.fetch_add(1, std::memory_order_relaxed);
+		// KYTY_NATIVE_MEMORY: what the game wrote before the value it waited for, seen before the
+		// packets after the wait read it.
+		RenderContext::SweepNativeWrites();
 	}
 }
 
@@ -2222,6 +2225,8 @@ bool GuestGpu::Process(Submission& submission) {
 		const CpuCost::Phase begin_phase_("Process::Begin");
 		RendererScope renderer_scope(m_renderer);
 		g_bda_submission_cpu_epoch.store(submission.cpu_epoch, std::memory_order_relaxed);
+		// KYTY_NATIVE_MEMORY: what the game wrote before this slice reaches the caches first.
+		RenderContext::SweepNativeWrites();
 		if (first_slice) {
 			g_guest_submission_seq.fetch_add(1, std::memory_order_relaxed);
 			// Texture-heap entries the guest wrote before submitting are visible to all of this

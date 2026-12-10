@@ -282,6 +282,19 @@ bool     ProtectGuestMemory(uint64_t vaddr, uint64_t size, Common::VirtualMemory
 bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size, Common::VirtualMemory::Mode mode);
 bool FreeGuestMemory(uint64_t vaddr, uint64_t size);
 
+// KYTY_NATIVE_MEMORY=1 (Windows; off by default): see NativeMem in memoryAddressSpace.inc.
+[[nodiscard]] bool NativeMemoryEnabled() noexcept; // requested, and not VERIFY
+[[nodiscard]] bool NativeMemoryVerify() noexcept;  // KYTY_NATIVE_MEMORY_VERIFY=1 with it
+[[nodiscard]] bool NativeMemoryStats() noexcept;   // either, or KYTY_NATIVE_MEMORY_STATS=1
+// The native mappings now, (guest address, size), each one allocation.
+void NativeMemoryRanges(std::vector<std::pair<uint64_t, uint64_t>>* out);
+// The 4 KB pages of [vaddr, vaddr + size) (inside one native mapping) written since the last call,
+// appended to `pages`; the write watch is reset. False: not write-watched.
+bool NativeTakeWritten(uint64_t vaddr, uint64_t size, std::vector<uint64_t>* pages) noexcept;
+// [native-memory] counters since the last call, printed as one line on stderr (any thread; seconds:
+// the time they cover). `extra`: the page tracker's part of the line.
+void NativeMemoryReport(double seconds, const char* extra);
+
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
 void     TestBeforeNextBackingMap(callback_func_t callback);
 void     TestFailNextPhysicalMemoryUnmap();

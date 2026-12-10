@@ -47,6 +47,164 @@ static bool CoalescePlaceholders(uint64_t vaddr, uint64_t size) {
 }
 #endif
 
+// KYTY_NATIVE_MEMORY=1 (Windows; OFF by default; ported from Demon's Souls' tj/tirones-gpu): a guest
+// mapping of direct/flexible memory of at least KYTY_NATIVE_MEMORY_MIN_MB (default 256: the game's big
+// heap) is private memory at its guest address (VirtualAlloc2 over the placeholder, MEM_WRITE_WATCH)
+// instead of a view of the page-file section. The page tracker then leaves its CPU-clean pages
+// writable (no read-only protection, no write fault, no VirtualProtect) and reads what the game wrote
+// with GetWriteWatch + reset at each GPU submission slice (PageManager::SweepNativeWrites). Pages the
+// GPU wrote keep their no-access protection and fault as before. The emulator's backing accessors
+// reach such a mapping at its guest address (NativeMem::GuardedTransfer opens protected pages for the
+// copy); the bytes go back to the section when the mapping goes (alias, unmap).
+// KYTY_NATIVE_MEMORY_VERIFY=1: the read-only protection stays (the faults decide, as without native
+// memory) and each sweep checks that the write watch saw every page a write fault saw ([native-memory]
+// "missed" must stay 0). KYTY_NATIVE_MEMORY_STATS=1 (without native memory): the same [native-memory]
+// line, for the comparison (faults/s, VirtualProtect ms/s).
+namespace NativeMem {
+static bool EnvOn(const char* name) {
+	const char* v = std::getenv(name);
+	return v != nullptr && v[0] == '1';
+}
+[[maybe_unused]] static bool Requested() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	static const bool on = [] {
+		const bool r = EnvOn("KYTY_NATIVE_MEMORY");
+		if (r) {
+			std::printf("[native-memory] KYTY_NATIVE_MEMORY=1: big guest mappings are private + MEM_WRITE_WATCH%s\n",
+			            EnvOn("KYTY_NATIVE_MEMORY_VERIFY") ? " (VERIFY: protection kept, write watch audited)" : "");
+			std::fflush(stdout);
+		}
+		return r;
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
+[[maybe_unused]] static bool Verify() {
+	static const bool on = Requested() && EnvOn("KYTY_NATIVE_MEMORY_VERIFY");
+	return on;
+}
+[[maybe_unused]] static bool Stats() {
+	static const bool on = Requested() || EnvOn("KYTY_NATIVE_MEMORY_STATS");
+	return on;
+}
+[[maybe_unused]] static uint64_t MinBytes() {
+	static const uint64_t bytes = [] {
+		const char* s  = std::getenv("KYTY_NATIVE_MEMORY_MIN_MB");
+		uint64_t    mb = s != nullptr ? std::strtoull(s, nullptr, 10) : 256u;
+		return (mb == 0 ? 1u : mb) << 20u;
+	}();
+	return bytes;
+}
+
+struct Counters {
+	std::atomic<uint64_t> protect_calls {0}, protect_ns {0};
+	std::atomic<uint64_t> watch_calls {0}, watch_ns {0}, watch_pages {0};
+	std::atomic<uint64_t> maps {0}, map_bytes {0}, fallbacks {0}, unmaps {0}, demotes {0}, copy_ns {0};
+	std::atomic<uint64_t> guarded {0}, guarded_opened {0};
+};
+static Counters g_counters;
+
+// The native mappings (guest address -> size), each one allocation.
+static std::shared_mutex                g_ranges_mutex;
+static std::map<uint64_t, uint64_t>     g_ranges;
+[[maybe_unused]] static void AddRange(uint64_t vaddr, uint64_t size) {
+	std::unique_lock lock(g_ranges_mutex);
+	g_ranges[vaddr] = size;
+}
+[[maybe_unused]] static void RemoveRange(uint64_t vaddr) {
+	std::unique_lock lock(g_ranges_mutex);
+	g_ranges.erase(vaddr);
+}
+
+// Protection changes of guest memory take it shared; a guarded copy (and a native mapping's teardown)
+// alone, so no protection changes under a copy that opened pages. Re-entry on the same thread (a
+// fault inside a copy) does not take it again.
+static std::shared_mutex& Gate() {
+	static std::shared_mutex gate;
+	return gate;
+}
+thread_local int t_gate_depth = 0;
+struct ProtectGate {
+	bool taken;
+	ProtectGate(): taken(Requested() && t_gate_depth == 0) {
+		if (taken) Gate().lock_shared();
+	}
+	~ProtectGate() {
+		if (taken) Gate().unlock_shared();
+	}
+	ProtectGate(const ProtectGate&)            = delete;
+	ProtectGate& operator=(const ProtectGate&) = delete;
+};
+struct ExclusiveGate {
+	bool taken;
+	ExclusiveGate(): taken(t_gate_depth == 0) {
+		if (taken) Gate().lock();
+		t_gate_depth++;
+	}
+	~ExclusiveGate() {
+		t_gate_depth--;
+		if (taken) Gate().unlock();
+	}
+	ExclusiveGate(const ExclusiveGate&)            = delete;
+	ExclusiveGate& operator=(const ExclusiveGate&) = delete;
+};
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+// `copy()` reads (write = false) or writes [p, p + size) of a native mapping. Pages the trackers
+// protected are opened for the copy and get their protection back; written ones get their write
+// watch reset (the game could not write them: the bit is the emulator's own write, which must not
+// come back as a CPU write). Returns false (nothing copied) when the range is not committed any more
+// (the mapping went meanwhile): the caller uses the section.
+template <typename F>
+static bool GuardedTransfer(uint8_t* p, uint64_t size, bool write, F&& copy) {
+	struct Run {
+		uint8_t* base;
+		SIZE_T   size;
+		DWORD    protect;
+	};
+	thread_local std::vector<Run> runs;
+	runs.clear();
+	ExclusiveGate gate;
+	g_counters.guarded.fetch_add(1, std::memory_order_relaxed);
+	const auto  page  = [](uint64_t a) { return a & ~uint64_t {0xfff}; };
+	uint8_t*    begin = reinterpret_cast<uint8_t*>(page(reinterpret_cast<uint64_t>(p)));
+	uint8_t*    end   = reinterpret_cast<uint8_t*>(page(reinterpret_cast<uint64_t>(p) + size + 0xfffu));
+	for (uint8_t* cur = begin; cur < end;) {
+		MEMORY_BASIC_INFORMATION mbi {};
+		if (VirtualQuery(cur, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT) {
+			return false;
+		}
+		uint8_t*    run_end = std::min(end, static_cast<uint8_t*>(mbi.BaseAddress) + mbi.RegionSize);
+		const DWORD prot    = mbi.Protect & 0xffu;
+		const bool  ok      = write ? (prot == PAGE_READWRITE || prot == PAGE_EXECUTE_READWRITE)
+		                            : (prot != PAGE_NOACCESS && prot != PAGE_EXECUTE && prot != 0);
+		if (!ok) {
+			runs.push_back({cur, static_cast<SIZE_T>(run_end - cur), mbi.Protect});
+		}
+		cur = run_end;
+	}
+	for (const auto& run: runs) {
+		DWORD old = 0;
+		EXIT_IF(VirtualProtect(run.base, run.size, PAGE_READWRITE, &old) == 0);
+	}
+	if (!runs.empty()) {
+		g_counters.guarded_opened.fetch_add(1, std::memory_order_relaxed);
+	}
+	copy();
+	for (const auto& run: runs) {
+		if (write) {
+			(void)ResetWriteWatch(run.base, run.size);
+		}
+		DWORD old = 0;
+		EXIT_IF(VirtualProtect(run.base, run.size, run.protect, &old) == 0);
+	}
+	return true;
+}
+#endif
+} // namespace NativeMem
+
 class GuestBackingStore {
 public:
 	enum class FailureReason {
@@ -132,7 +290,11 @@ public:
 	~GuestBackingStore() {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		for (const auto& [_, entry]: m_maps) {
-			UnmapViewPreservePlaceholder(reinterpret_cast<void*>(entry.vaddr), entry.size);
+			if (entry.native) {
+				VirtualFree(reinterpret_cast<void*>(entry.vaddr), entry.size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+			} else {
+				UnmapViewPreservePlaceholder(reinterpret_cast<void*>(entry.vaddr), entry.size);
+			}
 		}
 		m_maps_generation.fetch_add(1, std::memory_order_acq_rel);
 		m_maps.clear();
@@ -200,6 +362,25 @@ public:
 			return false;
 		}
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		// (KYTY_NATIVE_MEMORY) The bytes of a native mapping live at its guest address.
+		if (m_native_count.load(std::memory_order_acquire) != 0) {
+			std::vector<std::pair<uint64_t, uint64_t>> native;
+			{
+				DiagLockGuard lock(m_mutex, __func__);
+				for (const auto& [_, e]: m_maps) {
+					if (!e.native) continue;
+					const auto b = std::max(backing_offset, e.backing_offset);
+					const auto t = std::min(backing_offset + size, e.backing_offset + e.size);
+					if (b < t) native.emplace_back(e.vaddr + (b - e.backing_offset), t - b);
+				}
+			}
+			for (const auto& [va, bytes]: native) {
+				auto* p = reinterpret_cast<uint8_t*>(va);
+				(void)NativeMem::GuardedTransfer(p, bytes, true, [&] { std::memset(p, 0, bytes); });
+			}
+		}
+#endif
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		if (m_lazy_commit) {
 			// Pages not committed yet are zero when they are; touching them would fault.
 			std::lock_guard lock(m_commit_mutex);
@@ -224,7 +405,7 @@ public:
 			return false;
 		}
 		const auto* source = static_cast<const uint8_t*>(data);
-		return TryTransferBacking(vaddr, size,
+		return TryTransferBacking<true>(vaddr, size,
 		                          [source](uint8_t* backing, uint64_t data_offset, size_t bytes) {
 			                          std::memcpy(backing, source + data_offset, bytes);
 		                          });
@@ -235,7 +416,7 @@ public:
 			return false;
 		}
 		auto* destination = static_cast<uint8_t*>(data);
-		return TryTransferBacking(
+		return TryTransferBacking<false>(
 		    vaddr, size, [destination](uint8_t* backing, uint64_t data_offset, size_t bytes) {
 			    std::memcpy(destination + data_offset, backing, bytes);
 		    });
@@ -278,6 +459,10 @@ public:
 		if (!FindContainingUnlocked(vaddr, size, &entry)) {
 			return nullptr;
 		}
+		if (entry.native) {
+			// (KYTY_NATIVE_MEMORY) No second view of it: callers copy (TryReadBacking) instead.
+			return nullptr;
+		}
 		if (cache_enabled) {
 			cache[cache_next++ % cache.size()] = {this,
 			                                      m_maps_generation.load(std::memory_order_acquire),
@@ -300,6 +485,7 @@ public:
 			uint64_t       start;
 			uint64_t       bytes;
 			const uint8_t* source;
+			uint8_t*       native = nullptr; // (KYTY_NATIVE_MEMORY) the guest address holds the bytes
 		};
 		thread_local std::vector<Segment> segments;
 		segments.clear();
@@ -322,7 +508,8 @@ public:
 				if (!RangeOk(offset, bytes)) {
 					return false;
 				}
-				segments.push_back({start, bytes, m_backing_base + offset});
+				segments.push_back({start, bytes, m_backing_base + offset,
+				                    entry.native ? reinterpret_cast<uint8_t*>(start) : nullptr});
 			}
 		}
 
@@ -332,7 +519,12 @@ public:
 			if (cursor < segment.start) {
 				std::memset(destination + (cursor - vaddr), 0, segment.start - cursor);
 			}
-			std::memcpy(destination + (segment.start - vaddr), segment.source, segment.bytes);
+			uint8_t* out = destination + (segment.start - vaddr);
+			if (segment.native == nullptr || !NativeCopy(segment.native, segment.bytes, false, [&] {
+				    std::memcpy(out, segment.native, segment.bytes);
+			    })) {
+				std::memcpy(out, segment.source, segment.bytes);
+			}
 			cursor = segment.start + segment.bytes;
 		}
 		if (cursor < end) {
@@ -350,6 +542,16 @@ public:
 		}
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		if (NativeMem::Requested()) {
+			// A physical range is at one guest address while native: an alias of it takes the
+			// native mapping back to a view first.
+			DemoteNativeAliases(backing_offset, size);
+			if (size >= NativeMem::MinBytes() && !BackingMappedElsewhere(backing_offset, size) &&
+			    MapNative(vaddr, size, backing_offset, mode)) {
+				SetFailure(failure_reason, FailureReason::None);
+				return true;
+			}
+		}
 		EnsureCommitted(backing_offset, size);
 		void* mapped = ReplacePlaceholderView(vaddr, size, backing_offset, mode, failure_reason);
 		if (mapped == nullptr || reinterpret_cast<uint64_t>(mapped) != vaddr) {
@@ -481,8 +683,7 @@ public:
 		const uint64_t right_size = old.vaddr + old.size - right_addr;
 		const bool exact_unmap = (vaddr == old.vaddr && size == old.size);
 		if (exact_unmap) {
-			const bool unmapped =
-			    UnmapViewPreservePlaceholder(reinterpret_cast<void*>(old.vaddr), old.size);
+			const bool unmapped = ReleaseEntry(old);
 			if (!unmapped) {
 				DiagLockGuard lock(m_mutex, __func__);
 				m_maps_generation.fetch_add(1, std::memory_order_acq_rel);
@@ -507,7 +708,7 @@ public:
 				t_splits++;
 			}
 		} split_cost {split_begin, left_size + right_size};
-		if (UnmapViewPreservePlaceholder(reinterpret_cast<void*>(old.vaddr), old.size)) {
+		if (ReleaseEntry(old)) {
 			bool ok = true;
 			if (left_size != 0 && left_size != old.size) {
 				ok = SplitPlaceholder(old.vaddr, left_size) && ok;
@@ -595,7 +796,19 @@ public:
 	}
 
 private:
-	template <typename Transfer>
+	// (KYTY_NATIVE_MEMORY) A guarded copy at the guest address of a native mapping; false: not native
+	// any more (the section holds the bytes).
+	template <typename F>
+	static bool NativeCopy([[maybe_unused]] uint8_t* p, [[maybe_unused]] uint64_t size, [[maybe_unused]] bool write,
+	                       [[maybe_unused]] F&& copy) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		return NativeMem::GuardedTransfer(p, size, write, std::forward<F>(copy));
+#else
+		return false;
+#endif
+	}
+
+	template <bool is_write, typename Transfer>
 	bool TryTransferBacking(uint64_t vaddr, uint64_t size, Transfer transfer) {
 		if (!IsAvailable() || size == 0 || UINT64_MAX - vaddr < size) {
 			return false;
@@ -606,6 +819,8 @@ private:
 			uint64_t data_offset;
 			uint64_t bytes;
 			uint8_t* backing;
+			uint8_t* native; // (KYTY_NATIVE_MEMORY) the guest address holds the bytes
+			uint64_t offset;
 		};
 		thread_local std::vector<Segment> segments;
 		segments.clear();
@@ -623,11 +838,23 @@ private:
 				if (!RangeOk(offset, bytes)) {
 					return false;
 				}
-				segments.push_back({current - vaddr, bytes, m_backing_base + offset});
+				segments.push_back({current - vaddr, bytes, m_backing_base + offset,
+				                    entry.native ? reinterpret_cast<uint8_t*>(current) : nullptr, offset});
 				current += bytes;
 			}
 		}
 		for (const auto& segment: segments) {
+			if (segment.native != nullptr &&
+			    NativeCopy(segment.native, segment.bytes, is_write, [&] {
+				    transfer(segment.native, segment.data_offset, static_cast<size_t>(segment.bytes));
+			    })) {
+				continue;
+			}
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+			if (segment.native != nullptr) {
+				EnsureCommitted(segment.offset, segment.bytes); // went native -> section meanwhile
+			}
+#endif
 			transfer(segment.backing, segment.data_offset, static_cast<size_t>(segment.bytes));
 		}
 		return true;
@@ -638,6 +865,7 @@ private:
 		uint64_t            size           = 0;
 		uint64_t            backing_offset = 0;
 		VirtualMemory::Mode mode           = VirtualMemory::Mode::NoAccess;
+		bool                native         = false; // KYTY_NATIVE_MEMORY: private + MEM_WRITE_WATCH
 	};
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
@@ -738,6 +966,170 @@ private:
 			for (; granule < run_end; granule++) {
 				m_committed[granule / 64u] |= uint64_t {1} << (granule % 64u);
 			}
+		}
+	}
+#endif
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	// ---- KYTY_NATIVE_MEMORY (see NativeMem) ----
+	std::atomic<uint32_t> m_native_count {0};
+
+	// Whether another mapping (view or native) holds part of [backing_offset, +size).
+	bool BackingMappedElsewhere(uint64_t backing_offset, uint64_t size) {
+		DiagLockGuard lock(m_mutex, __func__);
+		for (const auto& [_, e]: m_maps) {
+			if (e.backing_offset < backing_offset + size && backing_offset < e.backing_offset + e.size) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// [vaddr, +size) (a placeholder) becomes private write-watched memory holding the section's bytes.
+	bool MapNative(uint64_t vaddr, uint64_t size, uint64_t backing_offset, VirtualMemory::Mode mode) {
+		const auto t0  = CostNowNs();
+		void*      ptr = VirtualAlloc2(GetCurrentProcess(), reinterpret_cast<void*>(vaddr), size,
+		                               MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER | MEM_WRITE_WATCH,
+		                               PAGE_READWRITE, nullptr, 0);
+		if (ptr == nullptr || reinterpret_cast<uint64_t>(ptr) != vaddr) {
+			const auto err = static_cast<uint32_t>(GetLastError());
+			if (ptr != nullptr) {
+				VirtualFree(ptr, 0, MEM_RELEASE);
+			}
+			if (NativeMem::g_counters.fallbacks.fetch_add(1, std::memory_order_relaxed) < 4) {
+				std::printf("[native-memory] 0x%016" PRIx64 "+%" PRIu64 " MB: VirtualAlloc2(MEM_WRITE_WATCH over the "
+				            "placeholder) refused (0x%08" PRIx32 "): mapped as a view, as before\n",
+				            vaddr, size >> 20u, err);
+				std::fflush(stdout);
+			}
+			return false;
+		}
+		// The section's committed granules hold the range's bytes (uncommitted ones are zero).
+		{
+			std::unique_lock lock(m_commit_mutex);
+			for (uint64_t off = 0; off < size;) {
+				const auto granule = (backing_offset + off) / CommitGranule;
+				const auto g_end   = std::min(size, (granule + 1u) * CommitGranule - backing_offset);
+				if (!m_lazy_commit || IsCommittedUnlocked(granule)) {
+					std::memcpy(reinterpret_cast<uint8_t*>(vaddr) + off, m_backing_base + backing_offset + off, g_end - off);
+				}
+				off = g_end;
+			}
+		}
+		(void)ResetWriteWatch(ptr, size);
+		if (mode != VirtualMemory::Mode::ReadWrite) {
+			DWORD old = 0;
+			if (VirtualProtect(ptr, size, GetProtect(mode), &old) == 0) {
+				VirtualFree(ptr, size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+				return false;
+			}
+		}
+		{
+			DiagLockGuard lock(m_mutex, __func__);
+			m_maps_generation.fetch_add(1, std::memory_order_acq_rel);
+			MapEntry e {vaddr, size, backing_offset, mode};
+			e.native = true;
+			EXIT_IF(!m_maps.emplace(vaddr, e).second);
+		}
+		m_native_count.fetch_add(1, std::memory_order_acq_rel);
+		NativeMem::AddRange(vaddr, size);
+		Graphics::PageManager::SetNativeRange(vaddr, size, true);
+		NativeMem::g_counters.maps.fetch_add(1, std::memory_order_relaxed);
+		NativeMem::g_counters.map_bytes.fetch_add(size, std::memory_order_relaxed);
+		NativeMem::g_counters.copy_ns.fetch_add(CostNowNs() - t0, std::memory_order_relaxed);
+		static std::atomic<uint32_t> said {0};
+		if (said.fetch_add(1) < 8) {
+			std::printf("[native-memory] native mapping 0x%016" PRIx64 "+%" PRIu64 " MB (write watch) in %.1f ms\n", vaddr,
+			            size >> 20u, static_cast<double>(CostNowNs() - t0) / 1e6);
+			std::fflush(stdout);
+		}
+		return true;
+	}
+
+	// The bytes of a native mapping go back to the section; the allocation becomes a placeholder.
+	// `entry` is out of m_maps already.
+	bool ReleaseNative(const MapEntry& entry) {
+		const auto t0 = CostNowNs();
+		Graphics::PageManager::SetNativeRange(entry.vaddr, entry.size, false);
+		NativeMem::RemoveRange(entry.vaddr);
+		NativeMem::ExclusiveGate gate; // no protection change and no guarded copy meanwhile
+		DWORD old = 0;
+		EXIT_IF(VirtualProtect(reinterpret_cast<void*>(entry.vaddr), entry.size, PAGE_READWRITE, &old) == 0);
+		const auto* src = reinterpret_cast<const uint8_t*>(entry.vaddr);
+		for (uint64_t off = 0; off < entry.size;) {
+			const auto granule = (entry.backing_offset + off) / CommitGranule;
+			const auto g_end   = std::min(entry.size, (granule + 1u) * CommitGranule - entry.backing_offset);
+			const auto bytes   = g_end - off;
+			bool committed = true;
+			if (m_lazy_commit) {
+				std::unique_lock lock(m_commit_mutex);
+				committed = IsCommittedUnlocked(granule);
+			}
+			bool zero = !committed;
+			if (zero) {
+				for (uint64_t i = 0; i < bytes; i += 8) {
+					uint64_t w = 0;
+					std::memcpy(&w, src + off + i, std::min<uint64_t>(8, bytes - i));
+					if (w != 0) {
+						zero = false;
+						break;
+					}
+				}
+			}
+			if (!zero) {
+				EnsureCommitted(entry.backing_offset + off, bytes);
+				std::memcpy(m_backing_base + entry.backing_offset + off, src + off, bytes);
+			}
+			off = g_end;
+		}
+		const bool ok = VirtualFree(reinterpret_cast<void*>(entry.vaddr), entry.size,
+		                            MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != 0;
+		m_native_count.fetch_sub(1, std::memory_order_acq_rel);
+		NativeMem::g_counters.unmaps.fetch_add(1, std::memory_order_relaxed);
+		NativeMem::g_counters.copy_ns.fetch_add(CostNowNs() - t0, std::memory_order_relaxed);
+		return ok;
+	}
+
+	bool ReleaseEntry(const MapEntry& entry) {
+		return entry.native ? ReleaseNative(entry)
+		                    : UnmapViewPreservePlaceholder(reinterpret_cast<void*>(entry.vaddr), entry.size);
+	}
+
+	// Native mappings holding part of [backing_offset, +size) become views (a second guest address
+	// of the same physical memory needs the section). Brief window: the range is a placeholder.
+	void DemoteNativeAliases(uint64_t backing_offset, uint64_t size) {
+		if (m_native_count.load(std::memory_order_acquire) == 0) {
+			return;
+		}
+		std::vector<MapEntry> found;
+		{
+			DiagLockGuard lock(m_mutex, __func__);
+			for (auto it = m_maps.begin(); it != m_maps.end();) {
+				const auto& e = it->second;
+				if (e.native && e.backing_offset < backing_offset + size && backing_offset < e.backing_offset + e.size) {
+					found.push_back(e);
+					m_maps_generation.fetch_add(1, std::memory_order_acq_rel);
+					it = m_maps.erase(it);
+				} else {
+					++it;
+				}
+			}
+		}
+		for (const auto& e: found) {
+			EXIT_IF(!ReleaseNative(e));
+			EnsureCommitted(e.backing_offset, e.size);
+			void* mapped = ReplacePlaceholderView(e.vaddr, e.size, e.backing_offset, e.mode, nullptr);
+			EXIT_IF(mapped == nullptr || reinterpret_cast<uint64_t>(mapped) != e.vaddr);
+			{
+				DiagLockGuard lock(m_mutex, __func__);
+				m_maps_generation.fetch_add(1, std::memory_order_acq_rel);
+				EXIT_IF(!m_maps.emplace(e.vaddr, MapEntry {e.vaddr, e.size, e.backing_offset, e.mode}).second);
+			}
+			g_remapped_views.emplace_back(e.vaddr, e.size);
+			NativeMem::g_counters.demotes.fetch_add(1, std::memory_order_relaxed);
+			std::printf("[native-memory] 0x%016" PRIx64 "+%" PRIu64 " MB back to a view (physical alias)\n", e.vaddr,
+			            e.size >> 20u);
+			std::fflush(stdout);
 		}
 	}
 #endif
@@ -1000,6 +1392,7 @@ public:
 			return false;
 		}
 		DiagLockGuard lock(m_mutex, __func__);
+		NativeMem::ProtectGate gate; // after m_mutex: a native unmap holds m_mutex, then the gate
 		return ProtectMappedUnlocked(vaddr, size, mode);
 	}
 
@@ -1009,7 +1402,16 @@ public:
 		}
 
 		DiagSharedLockGuard lock(m_mutex, __func__);
-		return ProtectMappedUnlocked(vaddr, size, mode);
+		NativeMem::ProtectGate gate; // (order: m_mutex, then the gate)
+		if (!NativeMem::Stats()) {
+			return ProtectMappedUnlocked(vaddr, size, mode);
+		}
+		// [native-memory]: the trackers' host protection changes (VirtualProtect), count and time.
+		const auto t0 = CostNowNs();
+		const bool ok = ProtectMappedUnlocked(vaddr, size, mode);
+		NativeMem::g_counters.protect_ns.fetch_add(CostNowNs() - t0, std::memory_order_relaxed);
+		NativeMem::g_counters.protect_calls.fetch_add(1, std::memory_order_relaxed);
+		return ok;
 	}
 
 	bool MapBacking(uint64_t vaddr, uint64_t size, uint64_t backing_offset,

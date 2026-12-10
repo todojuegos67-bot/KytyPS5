@@ -340,6 +340,7 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 	// which needs the renderer.
 	const ReacquireScope reacquire(*this);
 	if (access == PageFaultAccess::Write) {
+		m_page_manager.NoteWriteFault(fault_vaddr); // [native-memory] counts (KYTY_NATIVE_MEMORY*)
 		// Diagnostics: KYTY_TRACE_WRITERS=<hex address>:<hex size>: guest CPU write faults in that
 		// range ([cpu-write], first 200), with whether the page holds GPU-written bytes.
 		static const std::pair<uint64_t, uint64_t> trace = [] {
@@ -434,6 +435,22 @@ int RenderContext::TryLiftCleanReadPage(uint64_t fault_vaddr) noexcept {
 		return 0;
 	}
 	return result;
+}
+
+void RenderContext::SweepNativeWrites() {
+	auto* self = g_render_context;
+	if (self == nullptr) {
+		return;
+	}
+	thread_local std::vector<std::pair<uint64_t, uint64_t>> runs;
+	self->m_page_manager.SweepNativeWrites(&runs);
+	if (runs.empty()) {
+		return;
+	}
+	const ReacquireScope reacquire(*self); // as HandleFault: an off-lock window needs the renderer
+	for (const auto& [vaddr, size]: runs) {
+		(void)self->InvalidateMemory(vaddr, size);
+	}
 }
 
 bool RenderContext::InvalidateMemory(uint64_t vaddr, uint64_t size) {
