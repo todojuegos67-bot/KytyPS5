@@ -1,3 +1,5 @@
+#include "kernel/res3dGuard.h"
+#include <cstdio>
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
@@ -83,6 +85,8 @@ struct SystemServiceHdrToneMapLuminance {
 
 static int KYTY_SYSV_ABI SystemServiceHideSplashScreen() {
 	PRINT_NAME();
+	// Ghidra: unica llamada 0x3cc57f0 (FUN_03cc5350, init del render); despues 0x3cc5e5f -> FUN_03ec4100 crea Mfsr2.
+	::Kernel::Res3dGuard::SetProFlag(1, "init render: antes de FUN_03ec4100");
 
 	return OK;
 }

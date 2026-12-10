@@ -1,5 +1,7 @@
 #include "kernel/res3dGuard.h"
 
+#include "loader/systemContent.h"
+
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -221,8 +223,31 @@ int SetDisplaySize(uint32_t w, uint32_t h) {
 	return done;
 }
 
+std::atomic<uint64_t> g_eboot_base_any {0};
+
+bool ProMinimal() {
+	static const bool on = [] {
+		const char* e = std::getenv("KYTY_WOLV_PRO_MINIMAL");
+		return Loader::SystemContentIsTrinityMode() && !(e != nullptr && e[0] == '0');
+	}();
+	return on;
+}
+
+void SetProFlag(uint8_t v, const char* phase) {
+	if (!ProMinimal()) return;
+	const uint64_t base = g_eboot_base_any.load();
+	if (base == 0) return;
+	constexpr uint64_t kProFlag = 0x0ad13be5; // escrita en 0x39dc5d5 si GetOperationMode == 3
+	uint8_t cur = 0xff;
+	Read(base + kProFlag, &cur, 1);
+	if (cur == v) return;
+	const bool ok = Write(base + kProFlag, &v, 1);
+	std::fprintf(stderr, "[pro-min] marca Pro 0xad13be5 %u -> %u (%s)%s\n", cur, v, phase, ok ? "" : " ERROR escritura");
+}
+
 void OnModuleLoaded(const char* name, uint64_t base) {
 	if (name == nullptr || std::strcmp(name, "eboot.bin") != 0) return;
+	g_eboot_base_any.store(base);
 	if (std::getenv("KYTY_WOLV_TARGET_WH") != nullptr) g_eboot_base.store(base);
 	const char* wh = std::getenv("KYTY_WOLV_RES3D_WH");
 	if (wh == nullptr || std::sscanf(wh, "%dx%d", &g_w, &g_h) != 2 || g_w <= 0 || g_h <= 0) return;

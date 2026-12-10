@@ -1,3 +1,4 @@
+#include "kernel/res3dGuard.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/guest_gpu/pssr.h"
 #include "graphics/shader/shaderBindings.h"
@@ -638,6 +639,7 @@ int KYTY_SYSV_ABI Initialize() {
 
 int KYTY_SYSV_ABI GetSharedRequirements(MemoryRequirements* out, const SharedParameters* params) {
 	std::lock_guard lock(g_mutex);
+	::Kernel::Res3dGuard::SetProFlag(0, "Mfsr2 GetSharedRequirements: resto del juego en base");
 	if (!g_initialized) {
 		return NOT_INITIALIZED;
 	}
@@ -690,6 +692,7 @@ int KYTY_SYSV_ABI GetContextRequirements(MemoryRequirements* out, const ContextP
 
 int KYTY_SYSV_ABI CreateContext(Context** out, const ContextParameters* params) {
 	std::lock_guard lock(g_mutex);
+	::Kernel::Res3dGuard::SetProFlag(0, "Mfsr2 CreateContext: resto del juego en base");
 	if (!g_initialized) {
 		return NOT_INITIALIZED;
 	}

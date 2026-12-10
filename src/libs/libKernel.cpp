@@ -1,3 +1,4 @@
+#include "kernel/res3dGuard.h"
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
@@ -1329,6 +1330,12 @@ static int KYTY_SYSV_ABI KernelIsTrinityMode() {
 static int KYTY_SYSV_ABI KernelGetOperationMode(int* mode, int* submode) {
 	*mode    = Loader::SystemContentIsTrinityMode() ? 3 : 2;
 	*submode = 0; // None
+	if (::Kernel::Res3dGuard::ProMinimal()) {
+		// Pro minimo: el juego entero en modo base (0x39dc5cc: mode != 3 -> 0xad13be5 queda 0); la marca solo se
+		// pone durante la creacion de Mfsr2 (libSystemService HideSplashScreen / libPsml Mfsr2).
+		*mode = 2;
+		std::fprintf(stderr, "[pro-min] GetOperationMode -> 2 (base); reescalador por Mfsr2 con marca temporal\n");
+	}
 	return OK;
 }
 
