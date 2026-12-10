@@ -590,27 +590,52 @@ bool PielPuraObtenerSalida(uint64_t base, uint64_t bytes, uint64_t max_ns) {
 	return ok;
 }
 bool PielPuraRenderListo() { return PielPuraNat::g_ctx.load(std::memory_order_acquire) != nullptr; }
+// (12-10zf) motivo de cada diferida no resuelta en el ancla: [0] sin contexto/argumentos, [1] ObtainBuffer sin bufer,
+// [2] el bufer no cubre el rango, [3] sin alinear a 4. (Contadores informativos: [4] resueltas con el bufer que DEVUELVE
+// ObtainBuffer y no es el registrado de la pagina; [5] rango aun con bytes de la CPU tras ObtainBuffer, se usa igual.)
+std::atomic<uint64_t> g_resolver_mot[6] {};
 bool PielPuraResolverEnRender(uint64_t base, uint64_t bytes, uint64_t* buf, uint64_t* off) {
 	namespace P = PielPuraNat;
 	RenderContext* const ctx = P::g_ctx.load(std::memory_order_acquire);
-	if (ctx == nullptr || base == 0 || bytes == 0 || buf == nullptr || off == nullptr) return false;
+	if (ctx == nullptr || base == 0 || bytes == 0 || buf == nullptr || off == nullptr) {
+		g_resolver_mot[0].fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
 	auto& mx = ctx->GetMutex();
 	mx.Lock(); // (hilo de render = dueno: recursivo, sin espera)
 	auto& cache = ctx->GetBufferCache();
-	(void)cache.ObtainBuffer(base, bytes, false, false); // (lo mismo que el draw del juego en este punto de la DCB)
-	Buffer*    b  = cache.GetBufferIfLive(cache.RegisteredBuffer(base, bytes));
-	const bool ok = b != nullptr && base >= b->CpuAddress() && base - b->CpuAddress() + bytes <= b->Size() && !cache.IsRegionCpuModified(base, bytes) &&
-	                (base - b->CpuAddress()) % 4 == 0;
-	if (ok) {
+	// (12-10zf) CAUSA de las PERDIDAS (log 20261210-213146-462, 265): antes se descartaba lo que devuelve ObtainBuffer y se
+	// pedia RegisteredBuffer(base, bytes), que es nulo cuando el rango no cae entero en el bufer registrado de su primera
+	// pagina (rango partido entre dos bufferes / union en curso: ObtainBuffer da entonces OTRO bufer que si lo cubre), y se
+	// exigia ademas que la CPU no tuviera bytes en el rango. El draw del juego lee justo lo que devuelve ObtainBuffer en este
+	// punto de la DCB: eso es lo que se usa ahora (misma pose, mismo VkBuffer que el juego).
+	auto [ob, ooff] = cache.ObtainBuffer(base, bytes, false, false);
+	Buffer*  b  = ob;
+	uint64_t o  = ooff;
+	int      mot = -1;
+	if (b == nullptr) {
+		b = cache.GetBufferIfLive(cache.RegisteredBuffer(base, bytes));
+		o = b != nullptr && base >= b->CpuAddress() ? base - b->CpuAddress() : 0;
+	} else if (!cache.RegisteredBuffer(base, bytes)) {
+		g_resolver_mot[4].fetch_add(1, std::memory_order_relaxed);
+	}
+	if (b == nullptr) mot = 1;
+	else if (o + bytes > b->Size()) mot = 2;
+	else if (o % 4 != 0) mot = 3;
+	if (mot < 0) {
+		if (cache.IsRegionCpuModified(base, bytes)) g_resolver_mot[5].fetch_add(1, std::memory_order_relaxed);
 		const VkBuffer vb = static_cast<VkBuffer>(b->Handle());
-		PielSombras::Alta(base, ctx->FrameNumber() + 1u, vb, base - b->CpuAddress(), bytes, 12u);
+		PielSombras::Alta(base, ctx->FrameNumber() + 1u, vb, o, bytes, 12u);
 		(void)PielSombras::Fijar(vb);
 		*buf = reinterpret_cast<uint64_t>(vb);
-		*off = base - b->CpuAddress();
+		*off = o;
+	} else {
+		g_resolver_mot[mot].fetch_add(1, std::memory_order_relaxed);
 	}
 	mx.Unlock();
-	return ok;
+	return mot < 0;
 }
+uint64_t PielPuraResolverMotivo(int i) { return i >= 0 && i < 6 ? g_resolver_mot[i].load(std::memory_order_relaxed) : 0; }
 uint64_t PielPuraFotogramaRender() { return PielPuraNat::g_fot.load(std::memory_order_relaxed); }
 bool PielPuraHecho(uint64_t base_pos_salida, PielPuraHechoInfo* out) {
 	namespace P = PielPuraNat;

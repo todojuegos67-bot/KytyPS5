@@ -1149,12 +1149,13 @@ struct Cas {
 thread_local Cas* t_cas = nullptr; // (la cascada en curso de este hilo; las anidadas se apilan por prev)
 
 // Destino de la cascada desde el RT que 0xa13650 pasa a 0x912080 [Ghidra 0xa13650 / 0x912080].
+std::atomic<uint64_t> g_dst_mot[5] {}; // (12-10zf) Destino fallido: objeto, registros, sin 0x12, imagen no registrada, capa/formato
 bool Destino(const Cas& s, SombrasPurasDestino::Destino& d, uint32_t& capa) {
 	uint64_t       robj = 0;
 	const uint64_t rt   = static_cast<uint64_t>(s.rc[7]) + 0x758 + static_cast<uint64_t>(s.c + 0x29) * 0x50;
-	if (!Lee(robj, rt + 8 * 8) || robj == 0) return false;
+	if (!Lee(robj, rt + 8 * 8) || robj == 0) return g_dst_mot[0].fetch_add(1, std::memory_order_relaxed), false;
 	uint32_t regs[34] {};
-	if (!LeeN(regs, robj + 0x1dc, sizeof(regs))) return false;
+	if (!LeeN(regs, robj + 0x1dc, sizeof(regs))) return g_dst_mot[1].fetch_add(1, std::memory_order_relaxed), false;
 	uint64_t lo = 0, hi = 0;
 	uint32_t vista = 0;
 	bool     hay_lo = false;
@@ -1164,11 +1165,13 @@ bool Destino(const Cas& s, SombrasPurasDestino::Destino& d, uint32_t& capa) {
 		else if (r == 0x1a) hi = v & 0xffu;
 		else if (r == 0x02) vista = v;
 	}
-	if (!hay_lo) return false;
+	if (!hay_lo) return g_dst_mot[2].fetch_add(1, std::memory_order_relaxed), false;
 	const uint64_t dir = (lo << 8u) | (hi << 40u);
 	capa               = (vista & 0x7ffu) + (((vista >> 11u) & 3u) << 11u);
-	return SombrasPurasDestino::Buscar(dir, &d) && capa < d.capas && d.formato == static_cast<uint32_t>(VK_FORMAT_D32_SFLOAT) &&
-	       d.ancho != 0 && d.alto != 0 && d.imagen != 0;
+	if (!SombrasPurasDestino::Buscar(dir, &d)) return g_dst_mot[3].fetch_add(1, std::memory_order_relaxed), false;
+	const bool ok = capa < d.capas && d.formato == static_cast<uint32_t>(VK_FORMAT_D32_SFLOAT) && d.ancho != 0 && d.alto != 0 && d.imagen != 0;
+	if (!ok) g_dst_mot[4].fetch_add(1, std::memory_order_relaxed);
+	return ok;
 }
 
 // Rasterizado del material (bloque ctx+0x1d8/+0x1e8/+0x1f8 segun mat+0x3e0) [Ghidra 0xa84de0 / 0x911900 / 0x902350].
@@ -2880,9 +2883,16 @@ void Informe() {
 		            static_cast<unsigned long long>(PielSombras::G().sustituidos.load(std::memory_order_relaxed)),
 		            static_cast<unsigned long long>(g_skin_nat_ok.load()));
 		std::printf("[sombras-puras] (12-10zd) skin_gpu DIFERIDAS al hilo de render (salida resuelta en el ancla): anotadas %llu, "
-		            "dibujadas %llu, PERDIDAS %llu (tiene que ser 0)\n",
+		            "dibujadas %llu, PERDIDAS %llu (tiene que ser 0) | (12-10zf) perdidas por motivo: sin contexto %llu, sin bufer %llu, "
+		            "no cubre %llu, sin alinear %llu | resueltas con el bufer de ObtainBuffer no registrado %llu, con bytes de la CPU %llu | "
+		            "sin destino por motivo: objeto %llu, registros %llu, sin direccion %llu, imagen no encontrada %llu, capa/formato %llu\n",
 		            static_cast<unsigned long long>(g_tarde_anot.load()), static_cast<unsigned long long>(g_tarde_ok.load()),
-		            static_cast<unsigned long long>(g_tarde_perdidas.load()));
+		            static_cast<unsigned long long>(g_tarde_perdidas.load()), static_cast<unsigned long long>(PielPuraResolverMotivo(0)),
+		            static_cast<unsigned long long>(PielPuraResolverMotivo(1)), static_cast<unsigned long long>(PielPuraResolverMotivo(2)),
+		            static_cast<unsigned long long>(PielPuraResolverMotivo(3)), static_cast<unsigned long long>(PielPuraResolverMotivo(4)),
+		            static_cast<unsigned long long>(PielPuraResolverMotivo(5)), static_cast<unsigned long long>(g_dst_mot[0].load()),
+		            static_cast<unsigned long long>(g_dst_mot[1].load()), static_cast<unsigned long long>(g_dst_mot[2].load()),
+		            static_cast<unsigned long long>(g_dst_mot[3].load()), static_cast<unsigned long long>(g_dst_mot[4].load()));
 	}
 	std::fflush(stdout);
 }

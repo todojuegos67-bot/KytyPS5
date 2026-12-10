@@ -41,9 +41,13 @@ bool PielPuraRenderListo();
 // piel-sombras (Alta: los fotogramas siguientes lo encuentra el hilo del juego) y lo FIJA (ficha = handle; Soltar al
 // reciclar la lista). true: buf/off listos. Sin cerrojo de otro hilo: lo toma el dueno (este hilo) de forma recursiva.
 bool PielPuraResolverEnRender(uint64_t base, uint64_t bytes, uint64_t* buf, uint64_t* off);
+// (12-10zf) contadores de PielPuraResolverEnRender: 0 sin contexto, 1 sin bufer, 2 no cubre, 3 sin alinear, 4 (ok) bufer de
+// ObtainBuffer no registrado, 5 (ok) rango con bytes de la CPU.
+uint64_t PielPuraResolverMotivo(int i);
 } // namespace Libs::Graphics
 using Libs::Graphics::PielPuraFotogramaRender;
 using Libs::Graphics::PielPuraHecho;
 using Libs::Graphics::PielPuraObtenerSalida;
 using Libs::Graphics::PielPuraRenderListo;
 using Libs::Graphics::PielPuraResolverEnRender;
+using Libs::Graphics::PielPuraResolverMotivo;
