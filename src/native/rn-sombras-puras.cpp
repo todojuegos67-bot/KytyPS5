@@ -52,6 +52,7 @@
 #include "local/mallas-puras.h"
 #include "local/piel-sombras.h"
 #include "native/piel-pura-hecho.h"
+#include "native/rn/rn-cola-fuentes.h"
 #include "native/rn/rn-envio.h"
 #include "native/rn/rn-sombras-puras.h"
 #include "native/rn/rn-sombras-tex.h"
@@ -1341,7 +1342,12 @@ VsDesc                g_alt_psh[16]; // (hash del PS -> alternancias)
 std::atomic<uint32_t> g_muestra_clave {0};
 std::atomic<uint64_t> g_skin_nat_ok {0};
 void MuestraClave(uint64_t vbase, uint64_t vbytes, uint64_t anim, uint32_t k, uint64_t fr) {
-	if (g_muestra_clave.fetch_add(1, std::memory_order_relaxed) >= 24) return;
+	// (12-10) solo con la tabla ya poblada (las 24 del arranque salian todas con "registradas 0": no decian nada)
+	if (g_muestra_clave.load(std::memory_order_relaxed) >= 24) return;
+	uint64_t lo = 0, lob = 0, lof = 0, hi = 0, hif = 0;
+	size_t   n = 0;
+	PielSombras::Cercanas(vbase, lo, lob, lof, hi, hif, n);
+	if (n == 0 || g_muestra_clave.fetch_add(1, std::memory_order_relaxed) >= 24) return;
 	uint64_t ck[2] {};
 	for (uint32_t i = 0; i < 2; ++i) {
 		uint64_t pv = 0;
@@ -1349,9 +1355,6 @@ void MuestraClave(uint64_t vbase, uint64_t vbytes, uint64_t anim, uint32_t k, ui
 		if (anim != 0 && Lee(pv, anim + 0x30 + uint64_t {k ^ i} * 0x60u) && pv != 0 && LeeN(vv, pv & M48, sizeof(vv)))
 			ck[i] = vv[0] | (uint64_t {vv[1] & 0xffffu} << 32u);
 	}
-	uint64_t lo = 0, lob = 0, lof = 0, hi = 0, hif = 0;
-	size_t   n = 0;
-	PielSombras::Cercanas(vbase, lo, lob, lof, hi, hif, n);
 	std::printf("[sombras-puras] (12-09l) clave skin_gpu: busca %012llx (%llu B) k=%u | compute k %012llx k^1 %012llx | registradas %zu: "
 	            "debajo %012llx (%llu B, fot %llu, desfase %lld) encima %012llx (fot %llu) | fot render %llu\n",
 	            static_cast<unsigned long long>(vbase), static_cast<unsigned long long>(vbytes), k, static_cast<unsigned long long>(ck[0]),
@@ -2598,9 +2601,11 @@ void Instalar() {
 	}
 	if (g_modo == 2) { // (12-09g) la cola 0xabe120 leida en su entrada: fuentes de los vertices por fotograma
 		void* tc = nullptr;
-		if (Parchear(kCola, kColaCod, sizeof(kColaCod), kColaMov, reinterpret_cast<void*>(&GanchoCola), &tc))
+		if (Parchear(kCola, kColaCod, sizeof(kColaCod), kColaMov, reinterpret_cast<void*>(&GanchoCola), &tc)) {
 			g_original_cola = reinterpret_cast<OriginalCola>(tc);
-		else
+			// (12-10, rn-cola-fuentes.h) las fuentes de la cola tambien para escena-pura (animadas de CPU en nativo)
+			RnColaFuentes::g_fuente.store(&FuenteDe, std::memory_order_release);
+		} else
 			std::printf("[sombras-puras] 0xabe120: bytes distintos (otro gancho ahi?): sin fuentes, las animadas siguen al juego\n");
 	}
 	void* t = nullptr;

@@ -407,8 +407,11 @@ void Sondear(CommandScheduler& scheduler, GraphicContext& g) {
 	}
 }
 
+std::atomic<uint64_t> g_alta_emu {0}, g_alta_emu_fallo {0}; // (12-10) salidas publicadas tras un dispatch del emulador
 void Informe() {
 	auto& s = g_s;
+	std::printf("[piel-pura-nat] (12-10) salidas del EMULADOR publicadas en piel-sombras %llu (sin bufer %llu)\n",
+	            static_cast<unsigned long long>(g_alta_emu.load()), static_cast<unsigned long long>(g_alta_emu_fallo.load()));
 	std::printf("[piel-pura-nat] dispatches %llu: NATIVOS %llu (vertices %llu) | al emulador: tabla ud %llu, grupos %llu, formato "
 	            "%llu, alineacion %llu, sin VkBuffer %llu | verificacion: saltadas %llu, comparadas %llu, vertices %llu, "
 	            "DISTINTOS posicion %llu (err rel max %.2e) marco %llu (max %u pasos del formato: 10 bits en 10_10_10_2), signo equivalente %llu\n",
@@ -468,7 +471,17 @@ struct Pendiente {
 	CommandBuffer*   buf  = nullptr;
 	Estado::Ranura*  r    = nullptr;
 	uint64_t         base[2] {}, size[2] {}; // (rangos del juego de las dos salidas: V# b5/b6 enteros)
+	// (12-10, piel-sombras) Dispatch de skinning que acaba en el EMULADOR (calentamiento de submalla nueva, muestra de
+	// verificacion, lista negra, ranuras...): su salida de posicion se publica igual en piel-sombras, DESPUES del dispatch
+	// del juego, con el VkBuffer de la cache que ese dispatch acaba de escribir (ObtainBuffer como ESCRITO, igual que la
+	// referencia de la verificacion). Antes solo publicaba el nativo: las submallas cuyo unico recalculo fue por el
+	// emulador (las de la seleccion de 0xabbc90 que no se recalculan cada fotograma) no estaban NUNCA en la tabla y su
+	// sombra iba al juego todos los fotogramas ("sin salida en piel-sombras", log 20261210-012219: 134.479 draws).
+	uint64_t         alta_base = 0, alta_size = 0, alta_escritos = 0, alta_fot = 0, alta_tan = 0;
+	uint32_t         alta_stride = 0, alta_nverts = 0;
+	void             AltaEmu();
 	~Pendiente() {
+		if (alta_base != 0 && ctx != nullptr) AltaEmu();
 		if (r == nullptr) return;
 		const RenderLockGuard lock(ctx->GetMutex()); // (el del dispatch ya se solto: Pendiente se declara antes)
 		// (12-09g) La referencia del juego se busca AHORA, despues de su DISPATCH, y como ESCRITA: el mismo bufer que su
@@ -632,6 +645,17 @@ std::pair<Buffer*, uint64_t> Obtener(BufferCache& cache, uint64_t base, uint64_t
 	}
 	return {b, off};
 }
+void Pendiente::AltaEmu() {
+	const RenderLockGuard lock(ctx->GetMutex());
+	auto [b, off] = Obtener(ctx->GetBufferCache(), alta_base, alta_size, true); // (el bufer que el juego acaba de escribir)
+	if (b == nullptr || off + alta_escritos > b->Size()) {
+		g_alta_emu_fallo.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	MarcaHecho(alta_base, alta_tan, alta_fot, alta_nverts);
+	PielSombras::Alta(alta_base, alta_fot, static_cast<VkBuffer>(b->Handle()), off, alta_escritos, alta_stride);
+	g_alta_emu.fetch_add(1, std::memory_order_relaxed);
+}
 // Tiempo de una fase (solo en los dispatches muestreados).
 struct Cronofase {
 	bool                                  on;
@@ -731,6 +755,14 @@ static bool PielPuraDispatchImpl(RenderContext& context, CommandBuffer& buffer, 
 	if (!(ftan == 50 || ftan == 56 || ftan == 65 || ftan == 71 || ftan == 77)) return rech(6);
 	if (v[5].Stride() == 0) return rech(5);
 	if (v[6].Stride() == 0) return rech(6);
+	{ // (12-10) si este dispatch acaba en el emulador, su salida se publica tras el (Pendiente::AltaEmu)
+		const uint64_t sz5 = uint64_t {v[5].NumRecords()} * v[5].Stride(), esc = uint64_t {nverts} * v[5].Stride();
+		if (v[5].Base48() != 0 && sz5 != 0) {
+			pend.ctx = &context, pend.alta_base = v[5].Base48(), pend.alta_size = sz5, pend.alta_escritos = esc < sz5 ? esc : sz5;
+			pend.alta_fot = context.FrameNumber() + 1u, pend.alta_tan = v[6].Base48(), pend.alta_stride = v[5].Stride();
+			pend.alta_nverts = nverts;
+		}
+	}
 	for (int i = 0; i < nb; ++i)
 		if (v[i].SwizzleEnabled() || v[i].AddTid()) return rech(i);
 	// (12-09b) Alineacion: solo lo que se ESCRIBE (b5/b6, palabras enteras) y lo que se lee por dwords crudos con
@@ -910,6 +942,7 @@ static bool PielPuraDispatchImpl(RenderContext& context, CommandBuffer& buffer, 
 		ShaderAccessBarrier(cmd, vk::PipelineStageFlagBits::eComputeShader);
 	crono.Fin(P::FGrabar);
 	if (muestra) return false;
+	pend.alta_base = 0; // (nativo: publica abajo con su propio destino)
 	++s.n[P::MNativo];
 	s.verts += nverts;
 	if (morph) ++s.nat_morph, s.verts_morph += nverts;
