@@ -406,6 +406,27 @@ void TestLaunch() {
 			CHECK(EnvOf(p, "KYTY_FLIP_FPS") == (std::string(mode) == "equilibrado" ? "45" : "30"));
 		}
 	}
+	// (12-10 b) Cada Modo grafico: 3D y salida del reescalador, con pantalla 1440 y con DSR 4K; Ultra 1440p y PS5 Rendimiento
+	// nunca a 2160, aunque el settings.ini traiga una 3D vieja de 2160.
+	for (const char* scr: {"2560x1440", "3840x2160"}) {
+		struct M { const char* id; int h; };
+		for (const M m: {M {"extremo", 2160}, M {"ultra-1440", 1440}, M {"calidad", 2160}, M {"rendimiento", 1440}, M {"optimizado", 1080},
+		                 M {"bajos-recursos", 720}}) {
+			Port::Settings x = s;
+			x.fullscreen = true, x.resolution = scr, x.res = "nativo", x.souls_mode = "ninguno";
+			x.render3d = 2160;
+			Port::ApplyPs5Mode(&x, m.id, "test");
+			CHECK(x.render3d == m.h);
+			CHECK(Port::Ps5Fixed3D(m.id) == m.h);
+			CHECK(Port::Ps5RenderHeight(m.id, 2160) == m.h);
+			p = Port::BuildLaunch(x, "PPSA01341", pc);
+			CHECK(EnvOf(p, "KYTY_OUTPUT_HEIGHT") == std::to_string(m.h));
+			CHECK(EnvOf(p, "KYTY_DISPLAY_HEIGHT") == std::to_string(m.h));
+			CHECK(EnvOf(p, "KYTY_DS_FORCE_MODE") == "performance");
+			EnvOf(p, "KYTY_RENDER_HEIGHT", &has);
+			if (has) CHECK(std::atoi(EnvOf(p, "KYTY_RENDER_HEIGHT").c_str()) <= m.h);
+		}
+	}
 	// No DLSS on an AMD card.
 	Port::PcInfo amd;
 	amd.gpu    = "AMD Radeon RX 9070 XT";

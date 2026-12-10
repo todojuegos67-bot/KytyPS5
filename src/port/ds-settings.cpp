@@ -340,11 +340,19 @@ bool LoadSettings(const std::string& path, Settings* s) {
 		const int h = std::atoi(it->second.c_str());
 		s->render3d = h >= 720 && h <= 2160 ? h : 0;
 	}
-	if (s->ps5_mode == "ultra") s->ps5_mode = "extremo"; // (12-10, el usuario) el Ultra 2160p de antes se llama ahora Extremo
+	// (12-10 b, el usuario: "que no me lances el ultra en 4k") Un "ultra" guardado es el Ultra que el jugador eligio: ahora
+	// Ultra 1440p (antes pasaba a Extremo y arrancaba en 4K).
+	if (s->ps5_mode == "ultra") s->ps5_mode = "ultra-1440";
 	{
 		bool known = false;
 		for (int i = 0; i < kPs5ModeCount; i++) known = known || s->ps5_mode == kPs5Modes[i].id;
 		if (!known) s->ps5_mode = "personalizado";
+	}
+	// (12-10 b) La 3D fija la manda el modo, no un resolucion_3d_fija viejo del settings.ini (2160 guardado con Ultra 2160p
+	// lanzaba Ultra 1440p / PS5 Rendimiento en 4K).
+	if (const int f = Ps5Fixed3D(s->ps5_mode); f > 0 && s->render3d != f) {
+		std::printf("[modo-ps5] settings.ini: modo %s con 3D guardada %d -> %d (la del modo)\n", s->ps5_mode.c_str(), s->render3d, f);
+		s->render3d = f;
 	}
 	boo("equipo_modesto", s->equipo_modesto);
 	s->equipo_modesto = false; // ("Equipo modesto" quitado del lanzador: un valor guardado ya no lo enciende)
@@ -1797,6 +1805,13 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		// Iluminacion IBL / Teselado (4K defaults: Completa + Alto), first in KYTY_GAME_CONVARS_EXTRA below.
 		env.Set("KYTY_DS_FORCE_MODE", "performance");
 		cine4k = out_h >= 2160;
+		// (12-10 b) Una linea con todo lo que sale de verdad: modo, 3D, salida del reescalador, modo del juego y pantalla.
+		const int r3d_log = fixed_3d > 0 ? (upscaler.empty() || ratio <= 0 ? fixed_3d : static_cast<int>(std::lround(res_out_h / ratio)))
+		                                 : (upscaler.empty() ? res_out_h : static_cast<int>(std::lround(res_out_h / std::max(1.0, ratio))));
+		std::printf("[modo-arranque] modo %s | 3D %d | salida del reescalador %d (%s) | modo del juego: rendimiento (KYTY_DS_FORCE_MODE=performance, "
+		            "nunca display mode 4) | pantalla/swapchain %d\n",
+		            s.ps5_mode.c_str(), r3d_log, res_out_h, upscaler.empty() ? "TAA del juego" : upscaler.c_str(), screen_h);
+		std::fflush(stdout);
 	}
 	if (demons) { // (reescalado-vivo 5) la tabla unica de niveles (LevelConvarsMain), la misma que el menu del juego
 		if (const std::string m = LevelConvarsMain(s); !m.empty()) env.AppendConvars(m);
@@ -2421,6 +2436,8 @@ const int    kPs5ModeCount = 7;
 
 int Ps5RenderHeight(const std::string& mode, int out_h) {
 	if (out_h <= 0) out_h = 2160;
+	// (12-10 b) Los modos con 3D fija (Ultra 1440p, Rendimiento 1440, ...) nunca por encima de la suya.
+	if (const int f = Ps5Fixed3D(mode); f > 0) return std::min(out_h, f);
 	if (mode != "rendimiento") return out_h; // (Calidad: display mode 4, the 3D at the output's size)
 	// 2160 / 1.5 = 1440 (display mode 3); the game's render size takes 720 lines at least (demonsSoulsRenderSize.cpp).
 	return std::clamp(static_cast<int>(std::lround(out_h / 1.5)), std::min(720, out_h), out_h);
