@@ -172,6 +172,13 @@ struct Settings {
 	// launcher's general quality list (ApplyQualityPreset). equipo_modesto: graphics of 4 GB and CPUs of 4 cores / 8
 	// threads (the 4-core waits, a 4 GB video memory budget, Muy bajo, 30 fps with frame generation x2 fixed).
 	std::string calidad = "rendimiento";
+	// (modo-ps5) modo_ps5: personalizado, rendimiento (PS5 Rendimiento), calidad (PS5 Calidad). ApplyPs5Mode pone todos los
+	// ajustes con los valores de la PS5 en ese modo; Ps5ModeOf da "personalizado" en cuanto
+	// cualquier ajuste suelto deja de coincidir (lo que se guarda en settings.ini y lo que muestran los menus).
+	std::string ps5_mode = "personalizado";
+	// (modo-ps5 3d) resolucion_3d_fija: la 3D fija del modo grafico (Ultra/Calidad 2160, Rendimiento 1440, Optimizado 1080, bajos 720; 0 = la de la calidad del
+	// reescalador). El reescalador sigue siendo el del jugador: trabaja de esta 3D a la salida (si es igual, de AA nativo).
+	int         render3d = 0;
 	bool        equipo_modesto = false;
 	[[nodiscard]] bool SimActive() const { return sim_cpu != "real" || sim_ram != "real" || simulate_vram6 || sim_cpu_vieja; }
 	bool        all_ccds = false;
@@ -389,7 +396,28 @@ void ApplyQualityPreset(Settings* settings, const std::string& level);
 // Rendimiento = display mode 3 (3D 2560x1440 for a 3840x2160 output, ratio 1.5, the game's TAA upsample, 60 fps, IBL
 // HalfResX, tessellation 8 / 0.04 / 12 / 3); Calidad = display mode 4 (3D = output, TAA, 30 fps, IBL Full, tessellation
 // 18 / 0.02 / 15 / 3). Both: 2 cascades, the game's own shadows / LOD / reflections / fade / AA, no emulator extras.
+extern const Choice kPs5Modes[];
+extern const int    kPs5ModeCount;
+// Sets every field of that mode (mode "personalizado": only ps5_mode) and logs "[aplicar-resumen]" with the preset and
+// every value before -> after. where: who applied it (lanzador, F2, menu del juego), for the log.
+void        ApplyPs5Mode(Settings* settings, const std::string& mode, const char* where);
+std::string Ps5ModeOf(const Settings& settings);
+// (modo-grafico manda) Llamar una vez por fotograma / lectura donde el jugador edita filas: una fila de calidad cambiada
+// a mano que ya no casa con el modo lo pasa a Personalizado (reescalador, calidad del reescalado y salida no cuentan).
+void Ps5TrackEdits(Settings* settings, const char* where);   // "rendimiento" / "calidad" while every field matches, else "personalizado"
 int         Ps5RenderHeight(const std::string& mode, int out_h); // the PS5's 3D height for that mode at this output
+// (modo-grafico 3d) La 3D fija del modo: ultra/calidad 2160, rendimiento 1440, optimizado 1080, bajos-recursos 720, otro 0.
+int         Ps5Fixed3D(const std::string& mode);
+// (modo-grafico pantalla, 12-10) La resolucion base del Modo grafico ("3840x2160", "2560x1440", "1920x1080", "1280x720");
+// "" en Personalizado. Lo que muestra la fila Resolucion de pantalla (menu del juego, lanzador, F2) con un modo puesto.
+std::string Ps5BaseResolution(const std::string& mode);
+std::string Ps5ModeLabel(const std::string& mode); // "" en Personalizado
+// La 3D fija en uso a esta salida (0: ninguna). Por encima de la salida se limita a la salida (los reescaladores no
+// aceptan una entrada mayor que su salida); *limited dice si se limito.
+int         Fixed3DAt(const Settings& settings, int out_h, bool* limited = nullptr);
+// El jugador cambio el Reescalado (old_res -> settings->res): reescalador y calidad no tocan la 3D del modo; una altura 3D
+// propia (juego-*, ps5-rendimiento) es la 3D a mano (quita la 3D fija: el modo pasa a Personalizado).
+void        Res3DChosen(Settings* settings, const std::string& old_res, const char* where);
 // (10-26) Choosing any Souls mode: every ray tracing row to No.
 void RtAllOff(Settings* settings);
 // Souls ligero / equilibrado / PC low profile: frame generation fixed at AMD x2, the game at 30 / 45 / 30.

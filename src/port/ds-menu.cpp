@@ -3501,6 +3501,9 @@ void ResolutionRow(Settings& s) {
 		// (10-29) A 4K output: Iluminacion IBL Completa + Teselado Alto; any other: Mitad + Medio (changeable after).
 		SetQualityForOutput(&s, OutputHeight(s, g_rt.pc));
 	}
+	// (modo-grafico pantalla, 12-10) Con un Modo grafico puesto: su resolucion base (la salida sigue siendo la elegida arriba).
+	if (const std::string base = Ps5BaseResolution(Ps5ModeOf(s)); !base.empty())
+		ImGui::TextColored(kDim, "%s: %s", I18n::T("Resolución base del modo gráfico"), ResLabel(base).c_str());
 	// (10-29) The game always starts in its performance mode (no 30 cap); at 4K with the cinematic quality.
 	ImGui::TextColored(kDim, "%s", I18n::T(OutputHeight(s, g_rt.pc) >= 2160 ? "Cinemático sin tope 30" : "Modo rendimiento"));
 }
@@ -3744,9 +3747,11 @@ void Draw(float width, float height) {
 						if (std::strcmp(kResModes[i].upscaler, "fsr4") == 0 && out_h / kResModes[i].value < 359 && s.res != kResModes[i].id) continue;
 						shown.push_back(kResModes[i]);
 					}
+					const std::string res_was = s.res; // (modo-grafico 3d)
 					ComboRow("Reescalado", true, static_cast<int>(shown.size()), shown.data(), s.res, [](const ResMode& m) { return m.id; },
 					         [](const ResMode& m) { return m.label; },
 					         "Reescalado: dibuja el 3D a menos resolución y lo sube a la de la pantalla (más fps). DLSS: NVIDIA RTX. XeSS, FSR 3.1 y FSR 4: todas las gráficas (FSR 4: modelo de AMD con INT8, RTX 20 / RX 6000 o más nuevas; el 3D a 360 lineas como mínimo).");
+					Res3DChosen(&s, res_was, g_start_mode ? "lanzador" : "menu F2");
 					ImGui::BeginDisabled(!nvidia);
 					ChoiceRow("Preset DLSS", true, kDlssPresets, kDlssPresetCount, s.dlss_preset,
 					          "Modelo de DLSS: auto (el de NVIDIA), K = DLSS 4, L y M = DLSS 4.5 (más nitidos, algo más lentos)");
@@ -3813,6 +3818,15 @@ void Draw(float width, float height) {
 					break;
 				}
 				case 2: { // Calidad grafica (the launcher's group, in its order)
+					{ // (modo-ps5) the PS5's two modes: every setting at once (Ps5ModeOf: Personalizado once any differs)
+						Ps5TrackEdits(&s, g_start_mode ? "lanzador" : "menu F2");
+						std::string ps5 = Ps5ModeOf(s);
+						if (ChoiceRow("Modo gráfico", true, kPs5Modes, kPs5ModeCount, ps5, "Ultra y PS5 Calidad: 3D 4K. Rendimiento 1440p, Optimizado 1080p, bajos 720p. El reescalador lo eliges tú.")) {
+							std::printf("[modo-ps5] %s: fila Modo PS5 -> %s (antes %s, detalle %s, reflejos %s)\n", g_start_mode ? "lanzador" : "menu F2", ps5.c_str(),
+							            Ps5ModeOf(s).c_str(), s.detail.c_str(), s.reflections.c_str());
+							ApplyPs5Mode(&s, ps5, g_start_mode ? "lanzador" : "menu F2"); // (las filas de abajo se pintan despues: ya con los valores nuevos)
+						}
+					}
 					ChoiceRow("Texturas", true, kTextureReduce, kTextureReduceCount, s.texture_reduce, "Tamaño de las texturas: Medio = la mitad, Bajo = un cuarto. Lo que más VRAM ahorra.");
 					ChoiceRow("Distancia de dibujado cercana", true, kQualities, kQualityCount, s.quality, "Distancia de dibujado cercana: el detalle de los modelos (LOD). A menos nivel pasan antes a modelos más simples. Más FPS si va justo el procesador. Lo lejano: Distancia de dibujado lejana.");
 					ChoiceRow("Distancia de dibujado lejana", true, kFarLevels, kFarLevelCount, s.draw_far, "Distancia de dibujado lejana: cuánto tardan en desaparecer los objetos lejanos (franja de fundido). De serie = la del juego (15 m). Extremo 60, Ultra 35, Alto 15, Medio 10, Bajo 6: menos objetos lejanos, más FPS. No cambia el detalle de cerca. Manda sobre Desvanecimiento.");
@@ -4944,6 +4958,13 @@ void LauncherImage(Settings& s) {
 		}
 		// (10-29) The game's mode that is applied, next to it.
 		RowEnd(y);
+		// (modo-grafico pantalla, 12-10) Con un Modo grafico puesto: su resolucion base, al momento al cambiar de modo.
+		if (const std::string base = Ps5BaseResolution(Ps5ModeOf(s)); !base.empty()) {
+			const float by = RowY();
+			ImGui::SetCursorScreenPos({g_lbox.at.x + U(148), by});
+			ImGui::TextColored(kDim, "%s: %s", I18n::T("Resolución base del modo gráfico"), ResLabel(base).c_str());
+			RowEnd(by);
+		}
 		// (The game mode that is applied, under it.)
 		const float my = RowY();
 		ImGui::SetCursorScreenPos({g_lbox.at.x + U(148), my});
@@ -4962,10 +4983,12 @@ void LauncherImage(Settings& s) {
 			if (std::strcmp(kResModes[i].upscaler, "fsr4") == 0 && out_h / kResModes[i].value < 359 && s.res != kResModes[i].id) continue;
 			shown.push_back(kResModes[i]);
 		}
+		const std::string res_was = s.res; // (modo-grafico 3d)
 		LRow("Reescalado", static_cast<int>(shown.size()), shown.data(), s.res, [](const ResMode& m) { return m.id; },
 		     [](const ResMode& m) { return m.label; },
 		     "Reescalado: dibuja el 3D a menos resolución y lo sube a la de la pantalla (más fps). DLSS: NVIDIA RTX. XeSS, FSR 3.1 y FSR 4: todas las gráficas (FSR 4: modelo de AMD con INT8, RTX 20 / RX 6000 o más nuevas; el 3D a 360 lineas como mínimo).",
 		     146, 260, true);
+		Res3DChosen(&s, res_was, "lanzador");
 	}
 	ImGui::BeginDisabled(!nvidia);
 	LChoice("Preset DLSS", kDlssPresets, kDlssPresetCount, s.dlss_preset,
@@ -5025,6 +5048,15 @@ void LauncherVolume(Settings& s) {
 
 void LauncherQuality(Settings& s) {
 	BoxBegin("Calidad gráfica");
+	{ // (modo-ps5) PS5 Rendimiento / PS5 Calidad: every setting (3D and upscaling too); Personalizado once any differs
+		Ps5TrackEdits(&s, "lanzador");
+		std::string ps5 = Ps5ModeOf(s);
+		if (LChoice("Modo gráfico", kPs5Modes, kPs5ModeCount, ps5, "Ultra y PS5 Calidad: 3D 4K. Rendimiento 1440p, Optimizado 1080p, bajos 720p. El reescalador lo eliges tú.")) {
+			std::printf("[modo-ps5] lanzador: fila Modo PS5 -> %s (antes %s, detalle %s, reflejos %s)\n", ps5.c_str(), Ps5ModeOf(s).c_str(),
+			            s.detail.c_str(), s.reflections.c_str());
+			ApplyPs5Mode(&s, ps5, "lanzador"); // (las filas de abajo se pintan despues: ya con los valores nuevos)
+		}
+	}
 	LChoice("Texturas", kTextureReduce, kTextureReduceCount, s.texture_reduce, "Tamaño de las texturas: Medio = la mitad, Bajo = un cuarto. Lo que más VRAM ahorra.");
 	LChoice("Distancia cercana", kQualities, kQualityCount, s.quality, "Distancia de dibujado cercana: el detalle de los modelos (LOD). A menos nivel pasan antes a modelos más simples. Más FPS si va justo el procesador. Lo lejano: Distancia de dibujado lejana.");
 	LChoice("Distancia lejana", kFarLevels, kFarLevelCount, s.draw_far, "Distancia de dibujado lejana: cuánto tardan en desaparecer los objetos lejanos (franja de fundido). De serie = la del juego (15 m). Extremo 60, Ultra 35, Alto 15, Medio 10, Bajo 6: menos objetos lejanos, más FPS. No cambia el detalle de cerca. Manda sobre Desvanecimiento.");
@@ -8792,9 +8824,10 @@ void Sample(LogState& L,
 	const Settings&  s    = live != nullptr ? *live : g_rt.launched;
 	// The launcher.ini values (StartMetricsWindow's): scalelabel, fglabel, antilagon, soulsmodo, dlsspreset.
 	const std::string souls  = s.souls_mode;
+	const std::string ps5lab = Ps5ModeLabel(s.ps5_mode); // (modo-grafico manda) el overlay con el nombre del modo
 	const std::string modo  = I18n::T(souls == "ligero" ? "Modo Souls ligero" : souls == "ligero-plus" ? "Modo Souls ligero +" : souls == "equilibrado" ? "Modo Souls equilibrado"
 	                        : souls == "ultra" ? "Modo Souls ultra" : souls == "extremo" ? "Modo Souls extremo"
-	                        : souls == "low" ? "Modo Souls PC low profile" : souls == "sin-tirones" ? "Optimizado 16 GB / 8 GB" : "Personalizado");
+	                        : souls == "low" ? "Modo Souls PC low profile" : souls == "sin-tirones" ? "Optimizado 16 GB / 8 GB" : !ps5lab.empty() ? ps5lab.c_str() : "Personalizado");
 	const bool  fixed = FixedFg(s); // (11-22) the optimizado mode too
 	std::string fg_label = fixed ? modo : FrameGenLabel(s.framegen);
 	std::string al       = I18n::T("No");
