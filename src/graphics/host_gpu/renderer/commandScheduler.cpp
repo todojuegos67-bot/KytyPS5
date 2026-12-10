@@ -1145,7 +1145,18 @@ void CommandScheduler::QueueSubmit(SubmitJob& job) {
 	// KYTY_UPLOAD_WORKER: the staging bytes this submission's copies read are written.
 	WaitUploadWorker(job.upload_reads);
 	// v438zv (KYTY_TEX_SPARSE): the sparse binds asked for so far are done before this runs.
-	m_graphics.WaitSparseBinds();
+	// KYTY_SPARSE_BIND_GATE: sparse buffer binds are waited for on the GPU (a gate semaphore this
+	// submission waits), not on this thread; sparse image binds still by their fences.
+	m_graphics.WaitSparseFences();
+	vk::Semaphore sparse_gate = nullptr;
+	if (job.submit.num_wait_semaphores < SubmitInfo::MaxSemaphores) {
+		sparse_gate = m_graphics.GateSparseBinds(true);
+		if (sparse_gate) {
+			job.submit.AddWait(sparse_gate, 1, vk::PipelineStageFlagBits::eAllCommands);
+		}
+	} else {
+		m_graphics.DrainSparseGates();
+	}
 	// Every guarded write recorded in this command buffer must be protected before it can execute.
 	DrainProtectionHelper(ProtectDrainReason::Submit);
 	auto&      graphics = m_graphics;
@@ -1180,6 +1191,19 @@ void CommandScheduler::QueueSubmit(SubmitJob& job) {
 		}
 	}
 	Timeline::Mark("vk-submit", job.tick);
+	{
+		// Gate semaphores of finished submissions.
+		static std::mutex                                       gate_mutex;
+		static std::deque<std::pair<vk::Semaphore, uint64_t>>   gates;
+		std::lock_guard                                         lock(gate_mutex);
+		while (!gates.empty() && m_master.IsFree(gates.front().second)) {
+			m_graphics.device.destroySemaphore(gates.front().first, nullptr);
+			gates.pop_front();
+		}
+		if (sparse_gate) {
+			gates.emplace_back(sparse_gate, job.tick);
+		}
+	}
 
 	if (result == vk::Result::eErrorDeviceLost) {
 		DumpDeviceLossDiagnostics(graphics);

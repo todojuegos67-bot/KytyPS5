@@ -214,6 +214,14 @@ struct GraphicContext {
 	// submits): a command buffer recorded after a bind is submitted after it, so it still runs
 	// with the memory bound. KYTY_TEX_SPARSE_WAIT=1: wait at the bind, as v438zr did.
 	void               WaitSparseBinds();
+	// Only the fences (sparse images and KYTY_SPARSE_BIND_GATE=0 buffer binds).
+	void               WaitSparseFences();
+	// KYTY_SPARSE_BIND_GATE: sparse buffer binds not yet waited for are gated by one empty submission;
+	// with want_semaphore it signals the returned binary semaphore (the caller's next submission waits
+	// for it and destroys it when that submission is done). Null when nothing was pending.
+	[[nodiscard]] vk::Semaphore GateSparseBinds(bool want_semaphore);
+	// Gates and waits on the CPU for every sparse buffer bind (before destroying a buffer).
+	void               DrainSparseGates();
 	std::mutex             sparse_fence_mutex;
 	std::vector<vk::Fence> sparse_fences;
 	// The sparse features are enabled on the device (set at device creation).

@@ -3536,6 +3536,7 @@ uint64_t BufferCache::BufferWindowBytes() {
 }
 
 BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
+	Common::FloorStats::ScopedNs create_ns_(Common::FloorStats::Get().buf_create_ns);
 	const CpuCost::Phase cpu_phase_("Buffer::Create");
 	KYTY_PROFILER_FUNCTION();
 	m_gc_stats.created++;
@@ -4001,6 +4002,13 @@ uint64_t BufferCache::BufferSparseBytes() {
 	return bytes;
 }
 
+struct SparsePiece {
+	uint64_t address;
+	uint64_t bytes;
+	uint8_t  state;
+};
+void ResolveSparsePieces(const Buffer& buffer, std::vector<SparsePiece>& pieces);
+
 static std::atomic<uint64_t> g_sparse_zero_skipped {0};
 
 uint64_t BufferCache::SparseZeroSkippedBytes() {
@@ -4035,6 +4043,52 @@ static bool GuestRangeIsZero(uint64_t address, uint64_t size) {
 	return true;
 }
 
+// KYTY_SPARSE_ZERO_THREADS (default 4; 1 = on the calling thread only): a sync of a sparse
+// buffer scans the guest bytes of its pieces in chunks without memory for zeros (only those not
+// all zero get memory). Entering a zone scanned ~200 MB in one frame on the GPU thread
+// (medir-todo-4 t=115.9-117.1); over 8 MB the pieces are split among threads.
+// Pieces: state 1 = chunk resident (upload), 0 = to scan; after: 2 = all zero, 3 = not.
+void ResolveSparsePieces(const Buffer& buffer, std::vector<SparsePiece>& pieces) {
+	(void)buffer;
+	static const unsigned threads = [] {
+		const char* v = std::getenv("KYTY_SPARSE_ZERO_THREADS");
+		const auto  n = v != nullptr ? std::strtoul(v, nullptr, 10) : 4ul;
+		return static_cast<unsigned>(std::clamp<unsigned long>(n, 1ul, 16ul));
+	}();
+	uint64_t scan_bytes = 0;
+	for (const auto& piece: pieces) {
+		if (piece.state == 0) {
+			scan_bytes += piece.bytes;
+		}
+	}
+	if (scan_bytes == 0) {
+		return;
+	}
+	Common::FloorStats::ScopedNs scan_ns_(Common::FloorStats::Get().zero_scan_ns);
+	Common::FloorStats::Add(Common::FloorStats::Get().zero_scan_bytes, scan_bytes);
+	const auto scan = [&](size_t first, size_t step) {
+		for (size_t i = first; i < pieces.size(); i += step) {
+			if (pieces[i].state == 0) {
+				pieces[i].state = GuestRangeIsZero(pieces[i].address, pieces[i].bytes) ? uint8_t {2} : uint8_t {3};
+			}
+		}
+	};
+	const auto workers = scan_bytes >= (8ull << 20u) ? std::min<size_t>(threads, pieces.size()) : size_t {1};
+	if (workers <= 1) {
+		scan(0, 1);
+		return;
+	}
+	std::vector<std::thread> helpers;
+	helpers.reserve(workers - 1);
+	for (size_t w = 1; w < workers; w++) {
+		helpers.emplace_back(scan, w, workers);
+	}
+	scan(0, workers);
+	for (auto& helper: helpers) {
+		helper.join();
+	}
+}
+
 // A sparse game buffer: [vaddr, vaddr + size) (clamped to the buffer) gets memory.
 void BufferCache::CommitSparse(Buffer& buffer, uint64_t vaddr, uint64_t size) {
 	if (!buffer.IsSparse() || size == 0) {
@@ -4042,6 +4096,15 @@ void BufferCache::CommitSparse(Buffer& buffer, uint64_t vaddr, uint64_t size) {
 	}
 	const auto lo = std::max(vaddr, buffer.CpuAddress());
 	const auto hi = std::min(vaddr + size, buffer.CpuAddress() + buffer.Size());
+	Common::FloorStats::ScopedNs commit_ns_(Common::FloorStats::Get().sparse_commit_ns);
+	const auto committed_before = buffer.CommittedBytes();
+	struct AddCommitted {
+		const Buffer& b;
+		uint64_t      before;
+		~AddCommitted() {
+			Common::FloorStats::Add(Common::FloorStats::Get().sparse_commit_bytes, b.CommittedBytes() - before);
+		}
+	} add_committed_ {buffer, committed_before};
 	if (lo < hi && !buffer.MakeResident(lo - buffer.CpuAddress(), hi - lo)) {
 		static std::atomic<uint32_t> reported {0};
 		if (reported.fetch_add(1) < 16) {
@@ -4372,6 +4435,7 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 		// Sparse buffer: pieces in chunks without memory whose guest bytes are all zero are not
 		// uploaded (the chunk reads zeros); the others' chunks get memory before the copy.
 		std::vector<std::pair<uint64_t, uint64_t>> commit_runs;
+		std::vector<SparsePiece>                   sparse_pieces;
 		const auto emit = [&](uint64_t address, uint64_t bytes) {
 			const auto offset = buffer.Offset(address);
 			if (sparse && !copies.empty() && copies.back().dstOffset + copies.back().size == offset &&
@@ -4389,31 +4453,41 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 				    emit(address, bytes);
 				    return;
 			    }
+			    // Split at chunk edges; decided in the upload callback (the zero scans run
+			    // together there, on several threads when they are many).
 			    const auto chunk = buffer.SparseChunkBytes();
 			    const auto end   = address + bytes;
 			    for (auto at = address; at < end;) {
 				    const auto offset = buffer.Offset(at);
 				    const auto next   = std::min(end, buffer.CpuAddress() + (offset / chunk + 1) * chunk);
-				    const auto chunk_begin = offset / chunk * chunk;
-				    const bool queued = !commit_runs.empty() && commit_runs.back().first <= chunk_begin &&
-				                        chunk_begin < commit_runs.back().first + commit_runs.back().second;
-				    if (buffer.IsChunkResident(offset) || queued) {
-					    emit(at, next - at);
-				    } else if (!GuestRangeIsZero(at, next - at)) {
-					    if (!commit_runs.empty() && commit_runs.back().first + commit_runs.back().second == chunk_begin) {
-						    commit_runs.back().second += chunk;
-					    } else {
-						    commit_runs.emplace_back(chunk_begin, chunk);
-					    }
-					    emit(at, next - at);
-				    } else {
-					    g_sparse_zero_skipped.fetch_add(next - at, std::memory_order_relaxed);
-				    }
+				    sparse_pieces.push_back({at, next - at, buffer.IsChunkResident(offset) ? uint8_t {1} : uint8_t {0}});
 				    at = next;
 			    }
 		    },
 		    [&]() noexcept {
 			    KYTY_PROFILER_BLOCK("Sync::Upload");
+			    if (!sparse_pieces.empty()) {
+				    ResolveSparsePieces(buffer, sparse_pieces);
+				    const auto chunk = buffer.SparseChunkBytes();
+				    for (const auto& piece: sparse_pieces) {
+					    const auto offset      = buffer.Offset(piece.address);
+					    const auto chunk_begin = offset / chunk * chunk;
+					    const bool queued = !commit_runs.empty() && commit_runs.back().first <= chunk_begin &&
+					                        chunk_begin < commit_runs.back().first + commit_runs.back().second;
+					    if (piece.state == 1 || queued) {
+						    emit(piece.address, piece.bytes);
+					    } else if (piece.state == 3) {
+						    if (!commit_runs.empty() && commit_runs.back().first + commit_runs.back().second == chunk_begin) {
+							    commit_runs.back().second += chunk;
+						    } else {
+							    commit_runs.emplace_back(chunk_begin, chunk);
+						    }
+						    emit(piece.address, piece.bytes);
+					    } else {
+						    g_sparse_zero_skipped.fetch_add(piece.bytes, std::memory_order_relaxed);
+					    }
+				    }
+			    }
 			    for (const auto& [offset, bytes]: commit_runs) {
 				    CommitSparse(buffer, buffer.CpuAddress() + offset, bytes);
 			    }

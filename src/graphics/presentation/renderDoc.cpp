@@ -207,7 +207,7 @@ static void ReportFloor() {
 		frame_times.push_back(static_cast<float>(frame_ms));
 	}
 	{
-		constexpr int                N = 40;
+		constexpr int                N = 47;
 		const std::atomic<uint64_t>* f[N] = {
 		    &c.thread_process_ns, &c.thread_empty_ns, &c.thread_blocked_ns, &c.gpu_wait_ns, &c.gpu_waits,
 		    &c.ring_wait_ns, &c.pipe_wait_ns, &c.pipe_waits, &c.pipe_built, &c.compiles, &c.compile_ns,
@@ -219,7 +219,10 @@ static void ReportFloor() {
 		    &c.flip_requests, &c.flip_replaced, &c.flip_refused, &c.flip_cancelled, &c.flip_held,
 		    &c.tex_again, &c.tex_same_bytes,
 		    // v438zl: 38-39 compute lookups that expanded their functions.
-		    &c.expand_ns, &c.expand_slow};
+		    &c.expand_ns, &c.expand_slow,
+		    // 12-10: 40-46 the phases of a zone entry.
+		    &c.tex_upload_ns, &c.tex_create_ns, &c.buf_create_ns, &c.sparse_commit_ns, &c.sparse_commit_bytes,
+		    &c.zero_scan_ns, &c.zero_scan_bytes};
 		static uint64_t frame_before[N] {};
 		static bool     have_before = false;
 		uint64_t        v[N];
@@ -241,12 +244,13 @@ static void ReportFloor() {
 			             "unmaps %llu, amm %llu batches %.0f ms (waits %.0f ms) | readback %.0f/%.0f ms | "
 			             "draws %llu dispatches %llu cb %llu | flips asked %llu replaced %llu refused %llu "
 			             "cancelled %llu held %llu | textures again %llu (%.0f MB unchanged) | function "
-			             "expansions %.0f ms (%llu slow)\n",
+			             "expansions %.0f ms (%llu slow) | phases: tex-upload %.0f ms tex-create %.0f ms "
+			             "buf-create %.0f ms sparse-commit %.0f ms (%.0f MB) zero-scan %.0f ms (%.0f MB)\n",
 			             std::chrono::duration<double>(now - run_start).count(), frame_ms, ms(0), ms(1), ms(2),
 			             ms(3), n(4), ms(5), ms(6), n(7), ms(29), n(8), n(9), ms(10), n(11), mb(12), n(13),
 			             mb(14), n(15), n(16), n(17), mb(18), n(19), ms(30), n(20), n(21), ms(22), ms(23),
 			             ms(24), ms(25), n(26), n(27), n(28), n(31), n(32), n(33), n(34), n(35), n(36), mb(37),
-			             ms(38), n(39));
+			             ms(38), n(39), ms(40), ms(41), ms(42), ms(43), mb(44), ms(45), mb(46));
 		}
 		have_before = true;
 	}

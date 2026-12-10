@@ -464,6 +464,7 @@ void MarkTextureOp(CommandScheduler& scheduler, uint32_t op, const Image& image,
 
 ImageId TextureCache::InsertImage(const ImageInfo& info) {
 	const CpuCost::Phase cpu_phase_("Texture::Insert");
+	Common::FloorStats::ScopedNs create_ns_(Common::FloorStats::Get().tex_create_ns);
 	const auto id = m_slot_images.insert(m_graphics, m_scheduler, info);
 	if (ImgTrace::Overlaps(info.data.address, info.data.size)) {
 		ImgTrace::Log("create id=%u 0x%llx+0x%llx %ux%u fmt%u", static_cast<uint32_t>(id.index),
@@ -1476,6 +1477,7 @@ void TextureCache::InitializeImage(ImageId id) {
 	}
 	const bool upload = image.IsBufferModified() || image.IsCpuDirty();
 	if (upload) {
+		Common::FloorStats::ScopedNs upload_ns_(Common::FloorStats::Get().tex_upload_ns);
 		Buffer*  source        = nullptr;
 		uint64_t source_offset = 0;
 		{

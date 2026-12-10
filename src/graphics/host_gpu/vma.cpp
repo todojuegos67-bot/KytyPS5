@@ -1181,6 +1181,11 @@ bool GraphicContext::BindSparseLevels(VulkanImage& image, SparseImageState& stat
 }
 
 void GraphicContext::WaitSparseBinds() {
+	WaitSparseFences();
+	DrainSparseGates();
+}
+
+void GraphicContext::WaitSparseFences() {
 	std::vector<vk::Fence> fences;
 	{
 		std::scoped_lock lock(sparse_fence_mutex);
@@ -1261,6 +1266,50 @@ void DestroyZeroFill(vk::Device device, const SparseZeroFill& fill) {
 	if (fill.alias) device.destroyBuffer(fill.alias, nullptr);
 	if (fill.pool) device.destroyCommandPool(fill.pool, nullptr);
 }
+// KYTY_SPARSE_BIND_GATE (default 1; 0 = as before). Picos de 100-250 ms al entrar en zonas
+// (medir-todo-4 t=115.9/116.8/117.1: 738 MB de commits en un fotograma): cada commit esperaba en la
+// CPU a que el device terminara el bind anterior (WaitSparseBinds + la valla del relleno), y un
+// bind va detras de todo el trabajo ya enviado a la cola: cada commit era un vaciado entero de la
+// GPU. Ahora el bind senala un semaforo; el siguiente envio de la cola espera en la GPU (una
+// "compuerta": envio vacio que espera esos semaforos y senala uno solo, que espera el envio del
+// fotograma). Los rellenos y semaforos se liberan sin bloquear cuando la valla de la compuerta
+// esta senalada.
+struct SparseGatePending {
+	SparseZeroFill fill;
+	vk::Semaphore  bound = nullptr; // the bind signals it; the gate waits it
+};
+struct SparseGateBatch {
+	vk::Fence                      fence = nullptr;
+	std::vector<SparseGatePending> items;
+};
+std::vector<SparseGatePending> g_gate_pending;   // under g_zero_fill_mutex
+std::deque<SparseGateBatch>    g_gate_batches;   // under g_zero_fill_mutex
+
+bool SparseBindGateEnabled() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_SPARSE_BIND_GATE");
+		return v == nullptr || v[0] != '0';
+	}();
+	return on;
+}
+
+void DestroyGateBatch(vk::Device device, SparseGateBatch& batch) {
+	for (auto& item: batch.items) {
+		DestroyZeroFill(device, item.fill);
+		if (item.bound) device.destroySemaphore(item.bound, nullptr);
+	}
+	if (batch.fence) device.destroyFence(batch.fence, nullptr);
+	batch.items.clear();
+}
+
+// Under g_zero_fill_mutex: frees the batches the device has finished (no wait).
+void ReclaimGateBatches(vk::Device device) {
+	while (!g_gate_batches.empty() && device.getFenceStatus(g_gate_batches.front().fence) == vk::Result::eSuccess) {
+		DestroyGateBatch(device, g_gate_batches.front());
+		g_gate_batches.pop_front();
+	}
+}
+
 } // namespace
 
 bool GraphicContext::BindSparseBufferZeroed(vk::Buffer buffer, uint64_t offset, uint64_t size,
@@ -1268,7 +1317,10 @@ bool GraphicContext::BindSparseBufferZeroed(vk::Buffer buffer, uint64_t offset, 
                                             std::vector<VmaAllocation>& allocations) {
 	EXIT_IF(buffer == nullptr || granularity == 0 || size == 0 || offset % granularity != 0 || size % granularity != 0);
 	// Earlier fills: their binds are done once WaitSparseBinds returns (each bind waited its fill).
-	{
+	if (SparseBindGateEnabled()) {
+		std::scoped_lock lock(g_zero_fill_mutex);
+		ReclaimGateBatches(device);
+	} else {
 		std::scoped_lock lock(g_zero_fill_mutex);
 		if (!g_zero_fills.empty()) {
 			WaitSparseBinds();
@@ -1336,8 +1388,13 @@ bool GraphicContext::BindSparseBufferZeroed(vk::Buffer buffer, uint64_t offset, 
 			ok = command.end() == vk::Result::eSuccess;
 		}
 	}
-	vk::Fence bind_fence = nullptr;
-	if (ok) {
+	vk::Fence     bind_fence = nullptr;
+	vk::Semaphore bound      = nullptr;
+	const bool    gated      = SparseBindGateEnabled();
+	if (ok && gated) {
+		const vk::SemaphoreCreateInfo semaphore_info {};
+		ok = device.createSemaphore(&semaphore_info, nullptr, &bound) == vk::Result::eSuccess;
+	} else if (ok) {
 		const vk::FenceCreateInfo fence_info {};
 		ok = device.createFence(&fence_info, nullptr, &bind_fence) == vk::Result::eSuccess;
 	}
@@ -1361,6 +1418,10 @@ bool GraphicContext::BindSparseBufferZeroed(vk::Buffer buffer, uint64_t offset, 
 		bind_info.pWaitSemaphores    = &fill.semaphore;
 		bind_info.bufferBindCount    = 1;
 		bind_info.pBufferBinds       = &buffer_bind;
+		if (bound) {
+			bind_info.signalSemaphoreCount = 1;
+			bind_info.pSignalSemaphores    = &bound;
+		}
 		Common::LockGuard lock(queue_mutex);
 		ok = queue.submit(1, &submit, fill.fence) == vk::Result::eSuccess;
 		if (ok) {
@@ -1373,9 +1434,17 @@ bool GraphicContext::BindSparseBufferZeroed(vk::Buffer buffer, uint64_t offset, 
 	}
 	if (!ok) {
 		if (bind_fence) device.destroyFence(bind_fence, nullptr);
+		if (bound) device.destroySemaphore(bound, nullptr);
 		DestroyZeroFill(device, fill);
 		if (allocation != nullptr) vmaFreeMemory(allocator, allocation);
 		return false;
+	}
+	if (gated) {
+		// The next queue submission waits for it on the GPU (GateSparseBinds).
+		std::scoped_lock lock(g_zero_fill_mutex);
+		g_gate_pending.push_back({fill, bound});
+		allocations.push_back(allocation);
+		return true;
 	}
 	{
 		std::scoped_lock lock(sparse_fence_mutex);
@@ -1387,6 +1456,62 @@ bool GraphicContext::BindSparseBufferZeroed(vk::Buffer buffer, uint64_t offset, 
 	}
 	allocations.push_back(allocation);
 	return true;
+}
+
+vk::Semaphore GraphicContext::GateSparseBinds(bool want_semaphore) {
+	std::scoped_lock lock(g_zero_fill_mutex);
+	ReclaimGateBatches(device);
+	if (g_gate_pending.empty()) {
+		return nullptr;
+	}
+	SparseGateBatch batch;
+	batch.items.swap(g_gate_pending);
+	std::vector<vk::Semaphore>          waits;
+	std::vector<vk::PipelineStageFlags> stages;
+	for (const auto& item: batch.items) {
+		waits.push_back(item.bound);
+		stages.push_back(vk::PipelineStageFlagBits::eAllCommands);
+	}
+	vk::Semaphore gate = nullptr;
+	const vk::SemaphoreCreateInfo semaphore_info {};
+	const vk::FenceCreateInfo     fence_info {};
+	bool ok = device.createFence(&fence_info, nullptr, &batch.fence) == vk::Result::eSuccess;
+	if (ok && want_semaphore) {
+		ok = device.createSemaphore(&semaphore_info, nullptr, &gate) == vk::Result::eSuccess;
+	}
+	if (ok) {
+		vk::SubmitInfo submit {};
+		submit.waitSemaphoreCount = static_cast<uint32_t>(waits.size());
+		submit.pWaitSemaphores    = waits.data();
+		submit.pWaitDstStageMask  = stages.data();
+		if (gate) {
+			submit.signalSemaphoreCount = 1;
+			submit.pSignalSemaphores    = &gate;
+		}
+		Common::LockGuard qlock(queue_mutex);
+		ok = queue.submit(1, &submit, batch.fence) == vk::Result::eSuccess;
+	}
+	if (!ok) {
+		EXIT("sparse bind gate: vkQueueSubmit failed (%zu binds)\n", batch.items.size());
+	}
+	g_gate_batches.push_back(std::move(batch));
+	return gate;
+}
+
+void GraphicContext::DrainSparseGates() {
+	(void)GateSparseBinds(false);
+	std::scoped_lock lock(g_zero_fill_mutex);
+	for (auto& batch: g_gate_batches) {
+		auto result = device.waitForFences(1, &batch.fence, VK_TRUE, UINT64_C(20'000'000'000));
+		if (result != vk::Result::eSuccess) {
+			if (result == vk::Result::eErrorDeviceLost) {
+				DumpDeviceLossDiagnostics(*this);
+			}
+			EXIT("sparse buffer memory was not bound: %s\n", vk::to_string(result).c_str());
+		}
+		DestroyGateBatch(device, batch);
+	}
+	g_gate_batches.clear();
 }
 
 void GraphicContext::DeleteSparseImage(VulkanImage& image, SparseImageState& state) {

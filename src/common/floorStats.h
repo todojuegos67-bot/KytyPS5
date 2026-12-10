@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_COMMON_FLOORSTATS_H_
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 
@@ -83,6 +84,14 @@ struct Counters {
 	std::atomic<uint64_t> tex_same_bytes {0};    //   of their bytes: unchanged since that upload
 	std::atomic<uint64_t> expand_ns {0};         // v438zl: compute lookups that expanded their functions: time
 	std::atomic<uint64_t> expand_slow {0};       //   of them, the ones over KYTY_EXPAND_SLOW_MS (5 ms)
+	// Picos al entrar en zonas (12-10): el tiempo de cada fase en [long-frame].
+	std::atomic<uint64_t> tex_upload_ns {0};     // texture uploads: guest read to staging, detile, copy recorded
+	std::atomic<uint64_t> tex_create_ns {0};     // images made (InsertImage: VkImage + memory)
+	std::atomic<uint64_t> buf_create_ns {0};     // guest buffers made (CreateBuffer: VkBuffer + memory + absorbs)
+	std::atomic<uint64_t> sparse_commit_ns {0};  // sparse buffer commits (allocate, zero fill, bind)
+	std::atomic<uint64_t> sparse_commit_bytes {0};
+	std::atomic<uint64_t> zero_scan_ns {0};      // scanning guest bytes for zeros before a sparse commit
+	std::atomic<uint64_t> zero_scan_bytes {0};
 };
 
 inline Counters& Get() {
@@ -93,6 +102,24 @@ inline Counters& Get() {
 inline void Add(std::atomic<uint64_t>& counter, uint64_t value) {
 	counter.fetch_add(value, std::memory_order_relaxed);
 }
+
+// Adds the scope's wall time to a counter (nested scopes both count theirs).
+class ScopedNs {
+public:
+	explicit ScopedNs(std::atomic<uint64_t>& counter) noexcept: m_counter(counter), m_start(Now()) {}
+	~ScopedNs() { Add(m_counter, Now() - m_start); }
+	ScopedNs(const ScopedNs&)            = delete;
+	ScopedNs& operator=(const ScopedNs&) = delete;
+	static uint64_t Now() noexcept {
+		return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                                 std::chrono::steady_clock::now().time_since_epoch())
+		                                 .count());
+	}
+
+private:
+	std::atomic<uint64_t>& m_counter;
+	uint64_t               m_start;
+};
 
 } // namespace Common::FloorStats
 
