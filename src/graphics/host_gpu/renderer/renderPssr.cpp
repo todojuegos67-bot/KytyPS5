@@ -867,6 +867,11 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 		ShaderRecompiler::IR::DescriptorValue value {};
 		std::copy_n(words, 8, value.dwords.begin());
 		value.dword_count = 8;
+		if (!output) { // la clase numerica sale del formato (vista stencil k8UInt de la profundidad -> Uint)
+			ShaderTextureResource d {};
+			std::copy_n(words, 8, d.fields);
+			resource.numeric_class = Prospero::SampledTextureNumericClass(d.Format());
+		}
 		auto binding = ResolveTexture(resource, value);
 		binding.desc.view_info.level_count = 1;
 		binding.desc.view_info.min_lod = 0;
@@ -1360,6 +1365,11 @@ void RenderExecutor::TaaEncodeSample(CommandBuffer& buffer, const uint32_t* colo
 		ShaderRecompiler::IR::DescriptorValue value {};
 		std::copy_n(words, 8, value.dwords.begin());
 		value.dword_count = 8;
+		{
+			ShaderTextureResource d {};
+			std::copy_n(words, 8, d.fields);
+			resource.numeric_class = Prospero::SampledTextureNumericClass(d.Format());
+		}
 		auto binding = ResolveTexture(resource, value);
 		binding.desc.view_info.level_count = 1;
 		binding.desc.view_info.min_lod     = 0;
