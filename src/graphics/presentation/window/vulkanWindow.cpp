@@ -63,6 +63,7 @@
 #include <vulkan/vk_platform.h>
 
 #include "graphics/host_gpu/renderer/passCost.h"
+#include "graphics/host_gpu/ringNative.h"
 
 // IWYU pragma: no_include <intrin.h>
 
@@ -1089,6 +1090,27 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 		create_info.pNext                             = &pipeline_robustness_enable;
 	}
 	std::printf("Vulkan pipeline robustness: %s\n", graphics.pipeline_robustness_enabled ? "true" : "false");
+	VkPhysicalDeviceMapMemoryPlacedFeaturesEXT placed_enable {};
+	placed_enable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT;
+	if (graphics.map_memory_placed_ext) {
+		VkPhysicalDeviceMapMemoryPlacedFeaturesEXT supported_placed {};
+		supported_placed.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT;
+		vk::PhysicalDeviceFeatures2 placed_query {};
+		placed_query.pNext = &supported_placed;
+		physical_device.getFeatures2(&placed_query);
+		VkPhysicalDeviceMapMemoryPlacedPropertiesEXT placed_props {};
+		placed_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_PROPERTIES_EXT;
+		vk::PhysicalDeviceProperties2 placed_props2 {};
+		placed_props2.pNext = &placed_props;
+		physical_device.getProperties2(&placed_props2);
+		if (supported_placed.memoryMapPlaced == VK_TRUE) {
+			placed_enable.memoryMapPlaced  = VK_TRUE;
+			placed_enable.pNext            = const_cast<void*>(create_info.pNext);
+			create_info.pNext              = &placed_enable;
+			graphics.map_memory_placed_enabled       = true;
+			graphics.min_placed_memory_map_alignment = placed_props.minPlacedMemoryMapAlignment;
+		}
+	}
 	if (graphics.shader_image_int64_atomics_enabled) {
 		image_atomic_int64.pNext = const_cast<void*>(create_info.pNext);
 		image_atomic_int64.sparseImageInt64Atomics = VK_FALSE;
@@ -1860,6 +1882,14 @@ void WindowContext::CreateVulkan() {
 			device_extensions.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
 			graphic_ctx.external_memory_host_enabled = true;
 		}
+		// KYTY_WOLV_RING_NATIVE: the game's per-frame GPU memory placed in video memory at its guest
+		// address (graphics/host_gpu/ringNative.h).
+		if (RingNative::Enabled() && HasExtension(available_extensions, VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME) &&
+		    HasExtension(available_extensions, VK_KHR_MAP_MEMORY_2_EXTENSION_NAME)) {
+			device_extensions.push_back(VK_KHR_MAP_MEMORY_2_EXTENSION_NAME);
+			device_extensions.push_back(VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME);
+			graphic_ctx.map_memory_placed_ext = true;
+		}
 		// A checkpoint is recorded before every draw and dispatch to name the work a lost device was
 		// running. KYTY_NV_CHECKPOINTS=0 leaves them out (they may keep the GPU from overlapping
 		// back-to-back dispatches).
@@ -2010,6 +2040,7 @@ void WindowContext::CreateVulkan() {
 		EXIT("Could not create device");
 	}
 	VULKAN_HPP_DEFAULT_DISPATCHER.init(graphic_ctx.device);
+	RingNative::SetGraphics(&graphic_ctx);
 	graphic_ctx.device.getQueue(graphic_ctx.queue_family, 0, &graphic_ctx.queue);
 	EXIT_IF(graphic_ctx.queue == nullptr);
 	// Before the barrier and stale hooks: frame generation's swapchain copies the driver's own pointers,

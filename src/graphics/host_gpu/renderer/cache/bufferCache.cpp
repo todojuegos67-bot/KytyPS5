@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/ringNative.h"
 #include "common/hostException.h"
 #include "graphics/host_gpu/renderer/reuseProbe.h"
 #include "common/floorStats.h"
@@ -944,7 +945,43 @@ bool BufferCache::HostZonesInWindows() {
 	return enabled;
 }
 
+// KYTY_WOLV_RING_NATIVE: each placed range is a zone over its own video memory (no import).
+void BufferCache::SyncRingZones() {
+	const auto generation = Graphics::RingNative::Generation();
+	if (generation == m_ring_generation) {
+		return;
+	}
+	m_ring_generation = generation;
+	for (auto& zone: m_host_zones) {
+		if (!zone.placed || zone.failed) {
+			continue;
+		}
+		Graphics::RingNative::Placement p {};
+		if (!Graphics::RingNative::Find(zone.begin, zone.size, &p) || p.vaddr != zone.begin || p.size != zone.size ||
+		    p.memory != zone.memory) {
+			// Unmapped (UnmapShared deleted its buffer first): the zone goes.
+			zone.failed = true;
+			zone.has_id = false;
+		}
+	}
+}
+
 BufferCache::HostZone* BufferCache::FindHostZone(uint64_t vaddr, uint64_t size) {
+	if (Graphics::RingNative::Enabled()) {
+		SyncRingZones();
+		Graphics::RingNative::Placement p {};
+		if (Graphics::RingNative::Find(vaddr, size, &p)) {
+			for (auto& zone: m_host_zones) {
+				if (zone.placed && !zone.failed && zone.begin == p.vaddr && zone.memory == p.memory) {
+					return &zone;
+				}
+			}
+			m_host_zones.push_back({.begin = p.vaddr, .size = p.size, .placed = true, .memory = p.memory});
+			std::fprintf(stderr, "[ring-native] zone 0x%llx+0x%llx: one buffer over the placed memory\n",
+			             static_cast<unsigned long long>(p.vaddr), static_cast<unsigned long long>(p.size));
+			return &m_host_zones.back();
+		}
+	}
 	if (!HostZonesEnabled()) {
 		return nullptr;
 	}
@@ -1097,7 +1134,8 @@ bool BufferCache::CreateHostZoneBuffer(HostZone& zone) {
 			return false; // try again at the next request
 		}
 	}
-	const auto* backing = Libs::LibKernel::Memory::FindGpuCleanBacking(zone.begin, zone.size);
+	const auto* backing = zone.placed ? reinterpret_cast<const uint8_t*>(zone.begin)
+	                                  : Libs::LibKernel::Memory::FindGpuCleanBacking(zone.begin, zone.size);
 	if (backing == nullptr || reinterpret_cast<uint64_t>(backing) % 4096u != 0) {
 		if (zone.waits++ % 256 == 0) {
 			std::fprintf(stderr, "[host-zone] 0x%llx+0x%llx: not in one mapping yet\n",
@@ -1132,9 +1170,14 @@ bool BufferCache::CreateHostZoneBuffer(HostZone& zone) {
 		}
 		inside.push_back(it->second);
 	}
-	const auto id = m_slot_buffers.insert(
-	    m_graphics, m_scheduler, zone.begin, const_cast<uint8_t*>(backing),
-	    AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, zone.size, Buffer::ImportHostMemory {});
+	const auto id = zone.placed
+	                    ? m_slot_buffers.insert(m_graphics, m_scheduler, zone.begin,
+	                                            static_cast<VkDeviceMemory>(zone.memory),
+	                                            AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, zone.size,
+	                                            Buffer::BorrowedMemory {})
+	                    : m_slot_buffers.insert(m_graphics, m_scheduler, zone.begin, const_cast<uint8_t*>(backing),
+	                                            AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, zone.size,
+	                                            Buffer::ImportHostMemory {});
 	if (!m_slot_buffers[id].Handle()) {
 		m_slot_buffers.erase(id);
 		DropHostZone(zone, "the driver refused the import");
@@ -7193,6 +7236,7 @@ uint64_t BufferCache::LruClock() const noexcept {
 void BufferCache::RunGarbageCollector() {
 	KYTY_PROFILER_FUNCTION();
 	ShareRewrittenBuffers();
+	Graphics::RingNative::Report();
 	TakeLoopGuardReport();
 	if (BdaAuditEnabled()) {
 		BdaAuditStep(m_graphics, m_scheduler, m_bda_pagetable_buffer);

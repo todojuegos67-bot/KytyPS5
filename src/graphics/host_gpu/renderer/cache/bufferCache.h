@@ -346,8 +346,12 @@ private:
 		bool     has_id = false;
 		bool     failed = false;
 		uint32_t waits  = 0; // not mapped (or not in one mapping) yet
+		bool     placed = false; // KYTY_WOLV_RING_NATIVE: over placed video memory
+		void*    memory = nullptr; // its VkDeviceMemory
 	};
 	std::vector<HostZone> m_host_zones;
+	uint64_t              m_ring_generation = 0; // RingNative::Generation() the zones reflect
+	void                  SyncRingZones();
 	HostZone*             FindHostZone(uint64_t vaddr, uint64_t size);
 	static bool           HostZonesInWindows();
 	bool                  CreateHostZoneBuffer(HostZone& zone);

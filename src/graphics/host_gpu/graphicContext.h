@@ -58,6 +58,10 @@ struct GraphicContext {
 	VmaAllocator                       allocator                             = nullptr;
 	bool                               memory_budget_ext_enabled             = false;
 	bool                               external_memory_host_enabled          = false;
+	// KYTY_WOLV_RING_NATIVE: VK_EXT_map_memory_placed (+ VK_KHR_map_memory2) with memoryMapPlaced.
+	bool                               map_memory_placed_ext                 = false;
+	bool                               map_memory_placed_enabled             = false;
+	uint64_t                           min_placed_memory_map_alignment       = 0;
 	bool                               diagnostic_checkpoints_enabled        = false;
 	// v438w: what a diagnostic run adds to the device (a normal play start has none): bit 0 the NV
 	// checkpoint extension, bit 1 the NV diagnostics config, bit 2 pipeline statistics queries.

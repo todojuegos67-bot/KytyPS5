@@ -158,6 +158,28 @@ static void ReportStackOverflow(const CONTEXT* context) noexcept {
 	          nullptr);
 }
 
+namespace {
+std::atomic<uint64_t> g_watch_begin {0}, g_watch_end {0}, g_watch_faults {0}, g_write_faults {0};
+inline void NoteWatchedWrite(uint64_t vaddr) noexcept {
+	g_write_faults.fetch_add(1, std::memory_order_relaxed);
+	if (vaddr >= g_watch_begin.load(std::memory_order_relaxed) && vaddr < g_watch_end.load(std::memory_order_relaxed)) {
+		g_watch_faults.fetch_add(1, std::memory_order_relaxed);
+	}
+}
+} // namespace
+
+void SetWatchRange(uint64_t begin, uint64_t end) noexcept {
+	g_watch_end.store(0);
+	g_watch_begin.store(begin);
+	g_watch_end.store(end);
+}
+std::pair<uint64_t, uint64_t> WatchRangeFaults() noexcept {
+	return {g_watch_faults.load(), g_write_faults.load()};
+}
+uint64_t TakeWriteFaults() noexcept {
+	return g_write_faults.exchange(0);
+}
+
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 // KYTY_FAULT_PCS=1 (off by default): which guest instructions cause the write faults.
 // Lock-free open-addressing table keyed by the faulting PC; [fault-pcs] top 20 every 5 s.
@@ -331,6 +353,7 @@ static LONG WINAPI ExceptionFilter(PEXCEPTION_POINTERS exception) noexcept {
 	const auto handler = g_handler.load(std::memory_order_acquire);
 	if (handler != nullptr && handler(info)) {
 		if (info.access_violation_type == AccessViolationType::Write) {
+			NoteWatchedWrite(info.access_violation_vaddr);
 			FaultPcs::Record(info.exception_address, info.access_violation_vaddr);
 		}
 		return EXCEPTION_CONTINUE_EXECUTION;

@@ -308,7 +308,9 @@ public:
 	~GuestBackingStore() {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		for (const auto& [_, entry]: m_maps) {
-			if (entry.native) {
+			if (entry.placed) {
+				(void)Graphics::RingNative::UnmapPlaced(entry.vaddr, entry.size, nullptr);
+			} else if (entry.native) {
 				VirtualFree(reinterpret_cast<void*>(entry.vaddr), entry.size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
 			} else {
 				UnmapViewPreservePlaceholder(reinterpret_cast<void*>(entry.vaddr), entry.size);
@@ -560,11 +562,20 @@ public:
 		}
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-		if (NativeMem::Requested()) {
+		// KYTY_WOLV_RING_NATIVE: the game's per-frame GPU memory is video memory at its guest address.
+		if (Graphics::RingNative::Wanted(vaddr, size)) {
+			DemoteNativeAliases(backing_offset, size);
+			if (!BackingMappedElsewhere(backing_offset, size) &&
+			    MapRingPlaced(vaddr, size, backing_offset, mode)) {
+				SetFailure(failure_reason, FailureReason::None);
+				return true;
+			}
+		}
+		if (NativeMem::Requested() || m_native_count.load(std::memory_order_acquire) != 0) {
 			// A physical range is at one guest address while native: an alias of it takes the
 			// native mapping back to a view first.
 			DemoteNativeAliases(backing_offset, size);
-			if (size >= NativeMem::MinBytes() && NativeMem::InHotRange(vaddr, size) && !BackingMappedElsewhere(backing_offset, size) &&
+			if (NativeMem::Requested() && size >= NativeMem::MinBytes() && NativeMem::InHotRange(vaddr, size) && !BackingMappedElsewhere(backing_offset, size) &&
 			    MapNative(vaddr, size, backing_offset, mode)) {
 				SetFailure(failure_reason, FailureReason::None);
 				return true;
@@ -884,6 +895,7 @@ private:
 		uint64_t            backing_offset = 0;
 		VirtualMemory::Mode mode           = VirtualMemory::Mode::NoAccess;
 		bool                native         = false; // KYTY_NATIVE_MEMORY: private + MEM_WRITE_WATCH
+		bool                placed         = false; // KYTY_WOLV_RING_NATIVE: placed video memory
 	};
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
@@ -1084,9 +1096,56 @@ private:
 		return true;
 	}
 
+	// KYTY_WOLV_RING_NATIVE: [vaddr, +size) (a placeholder) becomes placed video memory holding the
+	// section's bytes. No write watch, no protection: the GPU reads it in place.
+	bool MapRingPlaced(uint64_t vaddr, uint64_t size, uint64_t backing_offset, VirtualMemory::Mode mode) {
+		std::vector<uint8_t> init(size, 0);
+		{
+			std::unique_lock lock(m_commit_mutex);
+			for (uint64_t off = 0; off < size;) {
+				const auto granule = (backing_offset + off) / CommitGranule;
+				const auto g_end   = std::min(size, (granule + 1u) * CommitGranule - backing_offset);
+				if (!m_lazy_commit || IsCommittedUnlocked(granule)) {
+					std::memcpy(init.data() + off, m_backing_base + backing_offset + off, g_end - off);
+				}
+				off = g_end;
+			}
+		}
+		if (!Graphics::RingNative::MapPlaced(vaddr, size, init.data())) {
+			return false;
+		}
+		if (mode != VirtualMemory::Mode::ReadWrite) {
+			DWORD old_protect = 0;
+			if (VirtualProtect(reinterpret_cast<void*>(vaddr), size, GetProtect(mode), &old_protect) == 0) {
+				EXIT_IF(!Graphics::RingNative::UnmapPlaced(vaddr, size, nullptr));
+				return false;
+			}
+		}
+		{
+			DiagLockGuard lock(m_mutex, __func__);
+			m_maps_generation.fetch_add(1, std::memory_order_acq_rel);
+			MapEntry e {vaddr, size, backing_offset, mode};
+			e.native = true;
+			e.placed = true;
+			EXIT_IF(!m_maps.emplace(vaddr, e).second);
+		}
+		m_native_count.fetch_add(1, std::memory_order_acq_rel);
+		return true;
+	}
+
 	// The bytes of a native mapping go back to the section; the allocation becomes a placeholder.
 	// `entry` is out of m_maps already.
 	bool ReleaseNative(const MapEntry& entry) {
+		if (entry.placed) {
+			std::vector<uint8_t> bytes(entry.size);
+			if (!Graphics::RingNative::UnmapPlaced(entry.vaddr, entry.size, bytes.data())) {
+				return false;
+			}
+			EnsureCommitted(entry.backing_offset, entry.size);
+			std::memcpy(m_backing_base + entry.backing_offset, bytes.data(), entry.size);
+			m_native_count.fetch_sub(1, std::memory_order_acq_rel);
+			return true;
+		}
 		const auto t0 = CostNowNs();
 		Graphics::PageManager::SetNativeRange(entry.vaddr, entry.size, false);
 		NativeMem::RemoveRange(entry.vaddr);

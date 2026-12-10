@@ -48,6 +48,11 @@ public:
 	       void* host_pointer, vk::BufferUsageFlags flags, uint64_t size, ImportHostMemory);
 	// KYTY_BDA_TABLE_SPARSE: adopts a sparse residency buffer made by GraphicContext::CreateSparseBuffer,
 	// with no memory yet; MakeResident gives parts of it zeroed memory.
+	// KYTY_WOLV_RING_NATIVE: a buffer bound to placed video memory the guest maps at cpu_address
+	// (graphics/host_gpu/ringNative.h). Shared like an import; the memory is not the buffer's.
+	struct BorrowedMemory {};
+	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t cpu_address, VkDeviceMemory memory,
+	       vk::BufferUsageFlags flags, uint64_t size, BorrowedMemory);
 	struct SparseResidency {};
 	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, vk::Buffer sparse_buffer, uint64_t size,
 	       uint64_t granularity, uint32_t memory_type_bits, SparseResidency);
@@ -139,6 +144,7 @@ private:
 	vk::Buffer                    m_buffer     = nullptr;
 	VmaAllocation                 m_allocation = nullptr;
 	VkDeviceMemory                m_imported   = VK_NULL_HANDLE;
+	bool                          m_borrowed   = false; // m_imported is not ours (BorrowedMemory)
 	uint64_t                      m_size;
 	bool                          m_coherent = false;
 	std::span<uint8_t>            m_mapped;

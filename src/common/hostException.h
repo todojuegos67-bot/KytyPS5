@@ -3,6 +3,8 @@
 
 #include "common/common.h"
 
+#include <utility>
+
 namespace Common::HostException {
 
 enum class ExceptionType { Unknown, AccessViolation, IllegalInstruction };
@@ -42,6 +44,12 @@ bool InstallHandler(Handler handler);
 // KYTY_READBACK_CAUSE: the instruction address of this thread's last access violation (the game's
 // code that touched a watched page), read once: TakeLastFaultPc returns it and clears it (0: none).
 [[nodiscard]] uint64_t TakeLastFaultPc() noexcept;
+
+// KYTY_WOLV_RING_NATIVE ([ring-native]): write faults inside [begin, end) are counted (first: total
+// so far); TakeWriteFaults returns all handled write faults since its last call.
+void                                       SetWatchRange(uint64_t begin, uint64_t end) noexcept;
+[[nodiscard]] std::pair<uint64_t, uint64_t> WatchRangeFaults() noexcept;
+[[nodiscard]] uint64_t                     TakeWriteFaults() noexcept;
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 bool InitializeThreadSignalStack();

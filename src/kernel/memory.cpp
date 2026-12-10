@@ -10,6 +10,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/drawPipe.h"
+#include "graphics/host_gpu/ringNative.h"
 #include "kernel/guestWait.h"
 #include "kernel/pthread.h"
 #include "libs/errno.h"

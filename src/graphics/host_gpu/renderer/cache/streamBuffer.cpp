@@ -858,6 +858,44 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t c
 	}
 }
 
+Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t cpu_address, VkDeviceMemory memory,
+               vk::BufferUsageFlags flags, uint64_t size, BorrowedMemory)
+    : m_graphics(&graphics), m_scheduler(&scheduler), m_usage(MemoryUsage::DeviceLocal),
+      m_cpu_address(cpu_address), m_size(size) {
+	const auto& d      = VULKAN_HPP_DEFAULT_DISPATCHER;
+	const auto  device = static_cast<VkDevice>(graphics.device);
+	if (memory == VK_NULL_HANDLE || size == 0) {
+		return;
+	}
+	VkBufferCreateInfo info {};
+	info.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	info.size        = size;
+	info.usage       = static_cast<VkBufferUsageFlags>(flags);
+	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	VkBuffer buffer  = VK_NULL_HANDLE;
+	if (d.vkCreateBuffer(device, &info, nullptr, &buffer) != VK_SUCCESS) {
+		return;
+	}
+	VkMemoryRequirements requirements {};
+	d.vkGetBufferMemoryRequirements(device, buffer, &requirements);
+	if (requirements.size > size || d.vkBindBufferMemory(device, buffer, memory, 0) != VK_SUCCESS) {
+		d.vkDestroyBuffer(device, buffer, nullptr);
+		return;
+	}
+	m_buffer   = vk::Buffer(buffer);
+	m_imported = memory;
+	m_borrowed = true;
+	m_coherent = true;
+	if (flags & vk::BufferUsageFlagBits::eShaderDeviceAddress) {
+		vk::BufferDeviceAddressInfo address_info {};
+		address_info.buffer = m_buffer;
+		m_device_address    = graphics.device.getBufferAddress(address_info);
+		BdaNoteCreated(m_device_address, size, cpu_address, MemoryUsage::DeviceLocal, true,
+		               scheduler.CurrentTick());
+		FaultMapNoteHandle(static_cast<VkBuffer>(m_buffer), nullptr, m_device_address);
+	}
+}
+
 void Buffer::ReleaseImport() noexcept {
 	if (m_imported == VK_NULL_HANDLE) {
 		return;
@@ -869,7 +907,9 @@ void Buffer::ReleaseImport() noexcept {
 	if (m_buffer != nullptr) {
 		d.vkDestroyBuffer(device, static_cast<VkBuffer>(m_buffer), nullptr);
 	}
-	d.vkFreeMemory(device, m_imported, nullptr);
+	if (!m_borrowed) {
+		d.vkFreeMemory(device, m_imported, nullptr);
+	}
 	m_buffer         = nullptr;
 	m_imported       = VK_NULL_HANDLE;
 	m_device_address = 0;
@@ -1008,7 +1048,9 @@ Buffer::~Buffer() {
 		if (m_buffer != nullptr) {
 			d.vkDestroyBuffer(device, static_cast<VkBuffer>(m_buffer), nullptr);
 		}
-		d.vkFreeMemory(device, m_imported, nullptr);
+		if (!m_borrowed) {
+			d.vkFreeMemory(device, m_imported, nullptr);
+		}
 		return;
 	}
 	if (m_buffer != nullptr) {
