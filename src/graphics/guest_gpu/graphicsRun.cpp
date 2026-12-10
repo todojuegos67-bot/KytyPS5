@@ -1132,6 +1132,21 @@ static bool NoteLabelRead(uint64_t address, uint64_t value) {
 template <typename T>
 T CommandProcessor::ReadLabel(const volatile T* addr) const {
 	const T value = GuestGpu::LabelsDeferred() ? m_renderer.GetGpu().ReadLabel(addr) : *addr;
+	if (SyncBigMemoBytes() != 0) {
+		// KYTY_SYNC_BIG_MEMO: a label that changed value may announce data the game finished
+		// writing; the next bind of a big range walks again. Same value as last read: no news.
+		struct LabelSeen {
+			uint64_t address = 0;
+			uint64_t value   = 0;
+		};
+		static thread_local std::array<LabelSeen, 64> seen {};
+		const auto address = reinterpret_cast<uint64_t>(addr);
+		auto&      entry   = seen[(address >> 2u) & 63u];
+		if (entry.address != address || entry.value != static_cast<uint64_t>(value)) {
+			entry = LabelSeen {address, static_cast<uint64_t>(value)};
+			BumpSyncGeneration();
+		}
+	}
 	// A label the CPU wrote (its page is CPU-dirty) may follow data it wrote (KYTY_HOT_PAGES);
 	// the GPU's own labels (end-of-pipe writes) do not start a generation.
 	if (HotPagesEnabled()) {
@@ -2148,11 +2163,13 @@ static bool CoalesceSubmits() {
 // KYTY_HOT_PAGES: a new generation when a submission starts (the game submits after writing);
 // every 60 s every hot page goes back to faulting once (KYTY_FPS_LOG prints [hot-pages]).
 static void HotPagesSlice(bool first_slice) {
+	t_sync_gpu_thread = true;
+	if (first_slice) {
+		// KYTY_SYNC_BIG_MEMO: a submission starts a sync generation (and a hot one).
+		BumpHotGeneration();
+	}
 	if (!HotPagesEnabled()) {
 		return;
-	}
-	if (first_slice) {
-		BumpHotGeneration();
 	}
 	static auto last       = std::chrono::steady_clock::now();
 	static auto last_epoch = std::chrono::steady_clock::now();

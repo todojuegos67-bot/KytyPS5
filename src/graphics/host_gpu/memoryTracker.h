@@ -201,6 +201,7 @@ public:
 	// Removes protection from a range and flushes GPU-owned data when required.
 	template <typename Flush>
 	void InvalidateRegion(uint64_t vaddr, uint64_t size, Flush&& on_flush) noexcept {
+		BumpSyncGeneration();
 		static_assert(std::is_invocable_v<Flush&>);
 		CheckNotInUploadCallback();
 

@@ -158,8 +158,37 @@ struct HotPageStats {
 	std::atomic<uint64_t> label_bumps {0}, label_skips {0};
 };
 inline HotPageStats g_hot_stats;
+
+// KYTY_SYNC_BIG_MEMO_MB (default 64; 0 = off, as before): a read-only sync of a buffer range of at
+// least this size (Wolverine binds its 2736-2800 MB GPU heap V# ~1,400 times a frame, one per
+// dispatch) is done once per sync generation per (buffer, range): a repeat in the same generation
+// returns at once, without the tracker walk, the uploads and the re-protection. A new generation
+// starts where the game may have written guest memory the GPU must see: a submission's first
+// slice, a label that changed value (WAIT_REG_MEM / predication / conditional packets: the game
+// signals finished writes that way), a guest page the GPU thread itself made CPU-dirty (packets,
+// DMA, unmaps) and any explicit MarkRegionAsCpuModified / InvalidateRegion. Writes the game makes
+// on its own threads while the GPU thread is inside a submission belong to a later submission
+// (on the PS5 the GPU reads memory after the submit, and the game must not race it).
+inline uint64_t SyncBigMemoBytes() {
+	static const uint64_t bytes = [] {
+		const char* value = std::getenv("KYTY_SYNC_BIG_MEMO_MB");
+		const auto  mb    = value != nullptr ? std::strtoull(value, nullptr, 10) : 64ull;
+		return mb << 20u;
+	}();
+	return bytes;
+}
+inline std::atomic<uint64_t> g_sync_generation {1};
+// Set on the GPU thread (the thread that processes guest submissions, HotPagesSlice).
+inline thread_local bool t_sync_gpu_thread = false;
+inline void BumpSyncGeneration() {
+	if (SyncBigMemoBytes() != 0) {
+		g_sync_generation.fetch_add(1, std::memory_order_acq_rel);
+	}
+}
+
 // GPU thread: the game may have written guest memory since the last bump.
 inline void BumpHotGeneration() {
+	BumpSyncGeneration();
 	if (HotPagesEnabled()) {
 		g_hot_generation.fetch_add(1, std::memory_order_relaxed);
 	}
@@ -301,6 +330,10 @@ public:
 				}
 				g_cpu_dirty_epoch.fetch_add(1, std::memory_order_release);
 				m_version.fetch_add(1, std::memory_order_release);
+				if (t_sync_gpu_thread) {
+					// The GPU thread wrote guest memory (a packet, a DMA): later binds must see it.
+					BumpSyncGeneration();
+				}
 			}
 		} else {
 			bits.UnsetRange(start, end);

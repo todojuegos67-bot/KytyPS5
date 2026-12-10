@@ -3916,6 +3916,44 @@ void BufferCache::CommitSparse(Buffer& buffer, uint64_t vaddr, uint64_t size) {
 	}
 }
 
+// KYTY_SYNC_BIG_MEMO: what the big-range memo did, every 2 s ([sync-big]): binds of ranges of at
+// least KYTY_SYNC_BIG_MEMO_MB, those it answered (hit), those walked and their time (walk+upload).
+struct BigSyncStats {
+	std::atomic<uint64_t> hits {0}, walks {0}, uploads {0}, ns {0}, gen_start {0};
+	std::atomic<int64_t>  window_start {0};
+};
+static BigSyncStats g_big_sync;
+
+static void ReportBigSync() {
+	const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+	                        std::chrono::steady_clock::now().time_since_epoch())
+	                        .count();
+	int64_t start = g_big_sync.window_start.load(std::memory_order_relaxed);
+	if (start == 0) {
+		g_big_sync.window_start.compare_exchange_strong(start, now);
+		g_big_sync.gen_start.store(g_sync_generation.load(std::memory_order_relaxed));
+		return;
+	}
+	if (now - start < 2000 || !g_big_sync.window_start.compare_exchange_strong(start, now)) {
+		return;
+	}
+	const double s       = static_cast<double>(now - start) / 1000.0;
+	const auto   hits    = g_big_sync.hits.exchange(0);
+	const auto   walks   = g_big_sync.walks.exchange(0);
+	const auto   uploads = g_big_sync.uploads.exchange(0);
+	const auto   ns      = g_big_sync.ns.exchange(0);
+	const auto   gen     = g_sync_generation.load(std::memory_order_relaxed);
+	const auto   gens    = gen - g_big_sync.gen_start.exchange(gen);
+	std::fprintf(stderr,
+	             "[sync-big] binds>=%lluMB %.0f/s hit %.0f/s (%.0f%%) walked %.0f/s uploads %.0f/s walkms %.1f/s"
+	             " generations %.0f/s\n",
+	             static_cast<unsigned long long>(SyncBigMemoBytes() >> 20u), static_cast<double>(hits + walks) / s,
+	             static_cast<double>(hits) / s,
+	             hits + walks != 0 ? 100.0 * static_cast<double>(hits) / static_cast<double>(hits + walks) : 0.0,
+	             static_cast<double>(walks) / s, static_cast<double>(uploads) / s, static_cast<double>(ns) / 1e6 / s,
+	             static_cast<double>(gens) / s);
+}
+
 bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
                                     bool is_texel_buffer) {
 	KYTY_PROFILER_FUNCTION();
@@ -3926,6 +3964,28 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	if (buffer.lazy_resident) {
 		(void)EnsureResident(buffer, vaddr, size);
 	}
+	// KYTY_SYNC_BIG_MEMO_MB (regionManager.h): a big read-only range synced already in this sync
+	// generation has nothing the GPU may see yet: no walk, no upload, no re-protection.
+	struct BigMemo {
+		const Buffer* buffer = nullptr;
+		uint64_t      vaddr = 0, size = 0, generation = 0, buffer_epoch = 0;
+	};
+	static thread_local std::array<BigMemo, 64> big_memo {};
+	BigMemo*                                    big_slot = nullptr;
+	BigMemo                                     big_key {};
+	const bool big_read = !is_written && !is_texel_buffer && SyncBigMemoBytes() != 0 && size >= SyncBigMemoBytes();
+	if (big_read) {
+		big_key  = {&buffer, vaddr, size, g_sync_generation.load(std::memory_order_acquire),
+		            g_buffer_epoch.load(std::memory_order_acquire)};
+		big_slot = &big_memo[((vaddr >> 20u) ^ (size >> 16u) ^ (reinterpret_cast<uintptr_t>(&buffer) >> 6u)) & 63u];
+		if (big_slot->buffer == big_key.buffer && big_slot->vaddr == vaddr && big_slot->size == size &&
+		    big_slot->generation == big_key.generation && big_slot->buffer_epoch == big_key.buffer_epoch) {
+			g_big_sync.hits.fetch_add(1, std::memory_order_relaxed);
+			ReportBigSync();
+			return false;
+		}
+	}
+	const auto big_start = big_read ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 	const bool sparse = buffer.IsSparse();
 	if (sparse && (is_written || size <= 64ull * MiB)) {
 		// GPU writes need memory under them; small bindings are what shaders also reach by pointer.
@@ -4132,6 +4192,17 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	}
 	RecordSync(size, is_written, static_cast<bool>(source),
 	           timed ? walk_timer.GetTimeS() * (path_stats ? 1.0 : 16.0) : 0.0);
+	if (big_read) {
+		// The key as it was before the walk: a generation that started during it walks again.
+		*big_slot = big_key;
+		g_big_sync.walks.fetch_add(1, std::memory_order_relaxed);
+		g_big_sync.uploads.fetch_add(source ? 1u : 0u, std::memory_order_relaxed);
+		g_big_sync.ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                                                  std::chrono::steady_clock::now() - big_start)
+		                                                  .count()),
+		                        std::memory_order_relaxed);
+		ReportBigSync();
+	}
 	if (site != nullptr) {
 		site->ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 		                                             std::chrono::steady_clock::now() - site_start)
