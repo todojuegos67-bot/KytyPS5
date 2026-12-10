@@ -2408,6 +2408,16 @@ int Ps5Fixed3D(const std::string& mode) {
 	return mode == "ultra" || mode == "calidad" ? 2160 : mode == "rendimiento" ? 1440 : mode == "optimizado" ? 1080 : mode == "bajos-recursos" ? 720 : 0;
 }
 
+std::string Ps5BaseResolution(const std::string& mode) {
+	switch (Ps5Fixed3D(mode)) {
+		case 2160: return "3840x2160";
+		case 1440: return "2560x1440";
+		case 1080: return "1920x1080";
+		case 720: return "1280x720";
+		default: return {};
+	}
+}
+
 int Fixed3DAt(const Settings& s, int out_h, bool* limited) {
 	if (limited != nullptr) *limited = false;
 	if (s.render3d <= 0) return 0;

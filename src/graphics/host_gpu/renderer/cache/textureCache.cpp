@@ -9985,6 +9985,14 @@ void TextureCache::RntVerify() {
 // mitad de un uso); (3) poco a poco: como mucho PasoBytes por pasada, pasadas a +10, +60, +180, +300 y +420; (4) del
 // +180 al +420, el pool de imagenes (lo de >= 2 s alli: tamanos que nadie pide ya) a 32 MiB por fotograma; (5) al +420
 // una linea [vram-cambio] con la VRAM antes, el pico y despues, lo liberado por tipo y lo que queda (con por que).
+struct ResVivoBarridoEstado { // (fuga-reescalado) ver ResVivoPass
+	uint64_t viejos[16] {};
+	int      nv = 0;
+	uint64_t actual[2] {};
+	uint64_t bytes = 0, n = 0, pool = 0, vram0 = 0, ram0 = 0, imgs0 = 0, t_ultimo = 0;
+	bool     abierto = false;
+};
+
 void TextureCache::ResVivoPass(uint64_t tick) {
 	if (!ResVivoGc::On()) return;
 	struct Estado {
@@ -9997,6 +10005,13 @@ void TextureCache::ResVivoPass(uint64_t tick) {
 	constexpr uint64_t PasoBytes = uint64_t {192} << 20u; // por pasada (sin tirones: DeleteImage es diferido igualmente)
 	constexpr uint64_t Fin       = 420;
 	static Estado estados[ResVivoGc::kCanales];
+	// (fuga-reescalado, 12-10) Log 20261210-012219-459: cada cambio en vivo dejaba "tocados desde el cambio (se quedan)
+	// 24 (199 MiB)" y el pool de imagenes 443 MiB; pasado el +420 nadie los volvia a mirar (sin presion de VRAM el
+	// recolector no saca RT/profundidad) y la VRAM del proceso subio 10522 -> 13916 MiB en 4 cambios. Ahora todos los
+	// tamanos viejos de la sesion quedan apuntados y, cada 60 fotogramas, se borra (sin descarga: contenido del tamano
+	// viejo) todo RT/profundidad no cuadrado de un tamano viejo / k que NO es del tamano actual / k y lleva >= 120
+	// fotogramas sin usarse (ni las tablas, que tocan cada 8); y el pool de imagenes de >= 2 s, 32 MiB por pasada.
+	static ResVivoBarridoEstado barrido;
 	const auto    uso = [&]() -> uint64_t { return m_graphics.CanReportMemoryUsage() ? m_graphics.GetDeviceMemoryUsage() : m_total_used_memory; };
 	// (pantalla-vivo) canal 0: el 3D; canal 1: el fotograma del juego tras el reescalador (Resolucion de pantalla);
 	// (vram-reescalador) canal 2: cambio de reescalador (sin RT que buscar).
@@ -10023,6 +10038,26 @@ void TextureCache::ResVivoPass(uint64_t tick) {
 		}
 		sig.activo = true;
 		e          = sig;
+		if (canal != 2) {
+			const uint64_t v = ResVivoGc::g_viejo[canal].load(std::memory_order_relaxed);
+			barrido.actual[canal] = sig.nuevo;
+			bool ya = v == sig.nuevo;
+			for (int i = 0; i < barrido.nv; i++) ya = ya || barrido.viejos[i] == v;
+			if (!ya) {
+				if (barrido.nv == 16) std::memmove(barrido.viejos, barrido.viejos + 1, sizeof(uint64_t) * 15), barrido.nv = 15;
+				barrido.viejos[barrido.nv++] = v;
+			}
+			// (el tamano al que se vuelve ya no es viejo)
+			for (int i = 0; i < barrido.nv; i++)
+				if (barrido.viejos[i] == sig.nuevo) barrido.viejos[i] = barrido.viejos[--barrido.nv], i--;
+		}
+		if (!barrido.abierto) {
+			barrido.abierto = true, barrido.bytes = 0, barrido.n = 0, barrido.pool = 0;
+			barrido.vram0 = sig.antes != 0 ? sig.antes : uso();
+			barrido.ram0  = FrameGen::ProcessPrivateBytes();
+			barrido.imgs0 = ResVivoImagenesVivas();
+		}
+		barrido.t_ultimo = tick;
 		continue;
 	}
 	if (!e.activo) continue;
@@ -10141,6 +10176,88 @@ void TextureCache::ResVivoPass(uint64_t tick) {
 	            static_cast<unsigned long long>(e.quedan_n), static_cast<unsigned long long>(huecos >> 20u));
 	std::fflush(stdout);
 	e.activo = false;
+	}
+	ResVivoBarrido(tick, &barrido);
+}
+
+// (fuga-reescalado) Imagenes registradas en la cache (para la linea del cambio).
+uint64_t TextureCache::ResVivoImagenesVivas() {
+	uint64_t n = 0;
+	m_lru_cache.ForEachItemBelow(UINT64_MAX, [&](ImageId id) {
+		const auto* im = m_slot_images.try_get(id);
+		if (im != nullptr && im->registered) n++;
+		return false;
+	});
+	return n;
+}
+
+// (fuga-reescalado) Ver ResVivoPass. Con m_lock tomado.
+void TextureCache::ResVivoBarrido(uint64_t tick, void* estado) {
+	auto& b = *static_cast<ResVivoBarridoEstado*>(estado);
+	if (b.nv == 0 || tick < b.t_ultimo + 60 || (tick - b.t_ultimo) % 60 != 0) return;
+	constexpr uint64_t Paso = uint64_t {192} << 20u, SinUso = 120;
+	const auto de = [](uint32_t w, uint32_t h, uint64_t s) {
+		return s != 0 && ResVivoGc::Divisor(w, h, static_cast<uint32_t>(s >> 32u), static_cast<uint32_t>(s)) != 0;
+	};
+	// La salida (lo que va a VideoOut) y sus divisiones no son del 3D: un RT de pantalla / 2 puede tener el tamano de
+	// un 3D viejo (3840x2160 / 2 = 1920x1080) y no se toca.
+	std::vector<uint64_t> salidas;
+	m_lru_cache.ForEachItemBelow(UINT64_MAX, [&](ImageId id) {
+		const auto* im = m_slot_images.try_get(id);
+		if (im != nullptr && im->registered && im->usage.video_out)
+			salidas.push_back(uint64_t {im->info.extent.width} << 32u | im->info.extent.height);
+		return false;
+	});
+	std::vector<ImageId> borrar;
+	uint64_t             quedan = 0, bytes = 0;
+	m_lru_cache.ForEachItemBelow(UINT64_MAX, [&](ImageId id) {
+		const auto* im = m_slot_images.try_get(id);
+		if (im == nullptr || !im->registered || im->IsSparse() || im->usage.video_out) return false;
+		for (const auto o: salidas)
+			if (de(im->info.extent.width, im->info.extent.height, o)) return false;
+		const auto& u = im->usage;
+		if (!(u.render_target || u.depth_target || im->info.IsDepth())) return false;
+		const uint32_t w = im->info.extent.width, h = im->info.extent.height;
+		if (w == h || de(w, h, b.actual[0]) || de(w, h, b.actual[1])) return false;
+		bool vieja = false;
+		for (int i = 0; i < b.nv && !vieja; i++) vieja = de(w, h, b.viejos[i]);
+		if (!vieja) return false;
+		if (m_lru_cache.TickOf(im->lru_id) + SinUso >= tick || TexNativa::AnyOwned(im->info.data.address, im->info.data.End())) {
+			quedan++;
+			return false;
+		}
+		if (bytes < Paso) borrar.push_back(id), bytes += im->info.data.size;
+		else quedan++;
+		return false;
+	});
+	for (const auto id: borrar) {
+		auto* im = m_slot_images.try_get(id);
+		if (im == nullptr || !im->registered) continue;
+		b.n++, b.bytes += im->info.data.size;
+		VramReparto::Evicted(im->info, im->info.data.size);
+		if (im->IsGpuModified()) im->ClearGpuModified(); // (contenido del tamano viejo: sin descarga)
+		DeleteImage(id);
+		LiveCounters::Add(LiveCounters::GcImageDeletes);
+	}
+	b.pool += ImagePoolTrim(uint64_t {32} << 20u, 2000);
+	// Cerrado: nada viejo en la cache (o 60 s desde el ultimo cambio): una linea por cambio con lo liberado.
+	if ((quedan == 0 && borrar.empty()) || tick >= b.t_ultimo + 3600) {
+		if (b.abierto) {
+			const uint64_t vram = m_graphics.CanReportMemoryUsage() ? m_graphics.GetDeviceMemoryUsage() : m_total_used_memory;
+			const uint64_t ram  = FrameGen::ProcessPrivateBytes();
+			std::printf("[reescalado-vivo] liberado %llu MiB VRAM / %lld MiB RAM (RT viejos %llu, %llu MiB; pool %llu MiB; imagenes vivas "
+			            "%llu -> %llu; VRAM %llu -> %llu MiB, RAM privada %llu -> %llu MiB; quedan en uso %llu)\n",
+			            static_cast<unsigned long long>((b.bytes + b.pool) >> 20u),
+			            (static_cast<long long>(b.ram0 >> 20u) - static_cast<long long>(ram >> 20u)), static_cast<unsigned long long>(b.n),
+			            static_cast<unsigned long long>(b.bytes >> 20u), static_cast<unsigned long long>(b.pool >> 20u),
+			            static_cast<unsigned long long>(b.imgs0), static_cast<unsigned long long>(ResVivoImagenesVivas()),
+			            static_cast<unsigned long long>(b.vram0 >> 20u), static_cast<unsigned long long>(vram >> 20u),
+			            static_cast<unsigned long long>(b.ram0 >> 20u), static_cast<unsigned long long>(ram >> 20u),
+			            static_cast<unsigned long long>(quedan));
+			std::fflush(stdout);
+			b.abierto = false;
+		}
+		if (quedan == 0) b.nv = 0; // (nada de ningun tamano viejo: nada que mirar hasta el proximo cambio)
 	}
 }
 

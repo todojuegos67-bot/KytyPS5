@@ -288,6 +288,7 @@ void               SetUpscalerLive(int kind);
 void               SetDlssPresetLive(const char* preset);
 // (vram-reescalador) Bytes freed so far from upscalers no longer in use (FSR 4, XeSS, their display-size output).
 uint64_t           UpscalerFreedBytes();
+uint64_t           ProcessPrivateBytes(); // (fuga-reescalado) commit privado del proceso (PrivateUsage), 0 si no se sabe
 // (reescalado-vivo 3) The game menu's frame generation off / on live (as launched: DLSS-G or FSR 3 FG; their resources kept).
 void               SetFrameGenUserOff(bool off);
 [[nodiscard]] bool FrameGenUserOff();

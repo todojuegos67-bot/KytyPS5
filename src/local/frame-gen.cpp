@@ -77,6 +77,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <psapi.h>
 #include <intrin.h>
 #undef min
 #undef max
@@ -10539,6 +10540,13 @@ void ReleaseIdleUpscalers() {
 	}
 }
 } // namespace
+
+uint64_t ProcessPrivateBytes() { // (fuga-reescalado)
+	PROCESS_MEMORY_COUNTERS_EX pmc {};
+	pmc.cb = sizeof(pmc);
+	if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc)) == 0) return 0;
+	return pmc.PrivateUsage;
+}
 
 uint64_t UpscalerFreedBytes() {
 	return g_sr_freed_bytes.load(std::memory_order_relaxed);

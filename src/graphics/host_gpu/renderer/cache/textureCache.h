@@ -469,6 +469,8 @@ private:
 	bool               NativeRestoreBeforeDelete(Image& image, bool keep_on_fail = false, uint64_t desde = ~uint64_t {0});
 	void               RamSpillPass(uint64_t tick); // (VRAM-RAM-SPILL) KYTY_VRAM_RAM_SPILL=1, tarjetas <= 8 GB
 	void               BossRushSoltarPass(uint64_t tick); // (BOSSRUSH-SOLTAR) el mundo dejado en el Boss Rush, de una vez
+	void               ResVivoBarrido(uint64_t tick, void* estado); // (fuga-reescalado) los tamanos viejos de toda la sesion
+	uint64_t           ResVivoImagenesVivas();
 	void               ResVivoPass(uint64_t tick);  // (reescalado-vivo 3) los RT del tamano viejo tras un cambio de resolucion en vivo
 	static constexpr size_t NativeEvictMax = 2; // (N2+N3g) expulsiones con descarga sincrona por pasada
 	// The dirty subresources over [window_begin, window_end) only (a whole one where it crosses an end).

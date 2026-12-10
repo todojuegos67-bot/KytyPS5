@@ -1064,6 +1064,10 @@ int NIndex(const NRow& r, const Settings& s) {
 		return 1;
 	}
 	if (r.live == 's') { // (pantalla 1) Resolución de pantalla: settings.ini's
+		// (modo-grafico pantalla, 12-10) Con un Modo grafico: su resolucion base (la salida no cambia: se muestra).
+		if (const std::string base = Ps5BaseResolution(Ps5ModeOf(s)); !base.empty())
+			for (int i = 0; i < r.count; i++)
+				if (base == r.choices[i].id) return i;
 		const std::string v = ScreenValue(s);
 		for (int i = 0; i < r.count; i++)
 			if (v == r.choices[i].id) return i;
@@ -1123,6 +1127,17 @@ void InstallNative() {
 				if (r.live == 's') r.choices = g_screen_choices.empty() ? nullptr : g_screen_choices.data(), r.count = g_screen_choices.empty() ? 0 : 1;
 			std::printf("[menu-nativo] Resolucion de pantalla: BLOQUEADA en la que esta en uso (%s; se cambia en el lanzador; "
 			            "KYTY_PANTALLA_VIVO=1 la cambia en vivo hasta la del arranque)\n", in_use.c_str());
+		}
+		{ // (modo-grafico pantalla, 12-10) las bases de los Modos graficos en la lista (se muestran con el modo; no se aplican)
+			for (const char* m: {"calidad", "rendimiento", "optimizado", "bajos-recursos"}) {
+				const std::string base = Ps5BaseResolution(m);
+				if (std::find(g_screen_ids.begin(), g_screen_ids.end(), base) == g_screen_ids.end())
+					g_screen_ids.push_back(base), g_screen_labels.push_back(ResLabel(base));
+			}
+			g_screen_choices.clear();
+			for (size_t i = 0; i < g_screen_ids.size(); i++) g_screen_choices.push_back({g_screen_ids[i].c_str(), g_screen_labels[i].c_str()});
+			for (auto& r: g_nrows)
+				if (r.live == 's') r.choices = g_screen_choices.data(), r.count = static_cast<int>(g_screen_choices.size());
 		}
 		std::fflush(stdout);
 	}
@@ -1565,6 +1580,15 @@ void PreviewPs5Rows(const NRow& self, const std::string& mode) {
 		if (want != used) moved++;
 		const auto lab = [&](int v) { return v < 0 ? std::string("?") : o.choices != nullptr && v < o.count ? std::string(o.choices[v].id) : std::to_string(v); };
 		shown += " " + std::string(o.id) + " " + lab(before) + "->" + lab(after) + (after == want ? "" : "(!)") + ";";
+	}
+	NRow* o = nullptr;
+	for (auto& x: g_nrows)
+		if (x.live == 's') o = &x;
+	if (o != nullptr && o->choices != nullptr) { // (modo-grafico pantalla) la base del modo, al momento
+		const int want = NIndex(*o, ps5 ? view : g_edit);
+		if (WriteRowInS(o->id, want)) o->last = want;
+		o->pending = -1;
+		shown += " " + std::string(o->id) + " -> " + o->choices[want].id + ";";
 	}
 	std::printf("[menu-nativo] MODOGRAFICO %s: mostrado antes->despues (widget, %zu fuentes):%s\n", mode.c_str(), Widget::g_found.size(), shown.c_str());
 	std::printf("[menu-nativo] MODOPS5 %s: %d filas cambiadas al momento en el menu%s%s\n", mode.c_str(), moved,
@@ -2107,7 +2131,11 @@ void NativeTick() {
 			std::string diff;
 			for (const auto& [k, val]: b)
 				if (const auto it = a.find(k); it == a.end() || it->second != val) diff += " " + k + ": " + (it == a.end() ? "-" : it->second) + " -> " + val + ";";
-			const uint32_t ow = Loader::DemonsSoulsRenderSize::GameOutputWidth(), oh = Loader::DemonsSoulsRenderSize::GameOutputHeight();
+			// (fuga-reescalado, log 20261210-012219-459: "salida 0x0; ratio 0.000") Sin salida puesta por el lanzador
+			// GameOutput* es 0: la de la pantalla (SrDisplayHeight / OutputText), como el aviso. Solo el log; no era fuga.
+			const uint32_t oh = SrDisplayHeight();
+			const uint32_t ow = Loader::DemonsSoulsRenderSize::GameOutputWidth() != 0 ? Loader::DemonsSoulsRenderSize::GameOutputWidth()
+			                                                                          : static_cast<uint32_t>(std::lround(oh * 16.0 / 9.0));
 			const uint32_t nw = Loader::DemonsSoulsRenderSize::RenderWidthNow(), nh = Loader::DemonsSoulsRenderSize::RenderHeightNow();
 			std::printf("[aplicar-resumen] modo PS5 %s; reescalador %s -> %s; 3D %ux%u -> %ux%u; salida %ux%u; ratio %.3f; recursos recreados: %s; "
 			            "LOD de modelos: sin cambio (el del arranque); reinicio: %s; ajustes cambiados:%s\n",

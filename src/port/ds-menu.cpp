@@ -3501,6 +3501,9 @@ void ResolutionRow(Settings& s) {
 		// (10-29) A 4K output: Iluminacion IBL Completa + Teselado Alto; any other: Mitad + Medio (changeable after).
 		SetQualityForOutput(&s, OutputHeight(s, g_rt.pc));
 	}
+	// (modo-grafico pantalla, 12-10) Con un Modo grafico puesto: su resolucion base (la salida sigue siendo la elegida arriba).
+	if (const std::string base = Ps5BaseResolution(Ps5ModeOf(s)); !base.empty())
+		ImGui::TextColored(kDim, "%s: %s", I18n::T("Resolución base del modo gráfico"), ResLabel(base).c_str());
 	// (10-29) The game always starts in its performance mode (no 30 cap); at 4K with the cinematic quality.
 	ImGui::TextColored(kDim, "%s", I18n::T(OutputHeight(s, g_rt.pc) >= 2160 ? "Cinemático sin tope 30" : "Modo rendimiento"));
 }
@@ -4954,6 +4957,13 @@ void LauncherImage(Settings& s) {
 		}
 		// (10-29) The game's mode that is applied, next to it.
 		RowEnd(y);
+		// (modo-grafico pantalla, 12-10) Con un Modo grafico puesto: su resolucion base, al momento al cambiar de modo.
+		if (const std::string base = Ps5BaseResolution(Ps5ModeOf(s)); !base.empty()) {
+			const float by = RowY();
+			ImGui::SetCursorScreenPos({g_lbox.at.x + U(148), by});
+			ImGui::TextColored(kDim, "%s: %s", I18n::T("Resolución base del modo gráfico"), ResLabel(base).c_str());
+			RowEnd(by);
+		}
 		// (The game mode that is applied, under it.)
 		const float my = RowY();
 		ImGui::SetCursorScreenPos({g_lbox.at.x + U(148), my});

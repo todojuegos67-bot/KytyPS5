@@ -405,6 +405,9 @@ std::string Ps5ModeOf(const Settings& settings);   // "rendimiento" / "calidad" 
 int         Ps5RenderHeight(const std::string& mode, int out_h); // the PS5's 3D height for that mode at this output
 // (modo-grafico 3d) La 3D fija del modo: ultra/calidad 2160, rendimiento 1440, optimizado 1080, bajos-recursos 720, otro 0.
 int         Ps5Fixed3D(const std::string& mode);
+// (modo-grafico pantalla, 12-10) La resolucion base del Modo grafico ("3840x2160", "2560x1440", "1920x1080", "1280x720");
+// "" en Personalizado. Lo que muestra la fila Resolucion de pantalla (menu del juego, lanzador, F2) con un modo puesto.
+std::string Ps5BaseResolution(const std::string& mode);
 // La 3D fija en uso a esta salida (0: ninguna). Por encima de la salida se limita a la salida (los reescaladores no
 // aceptan una entrada mayor que su salida); *limited dice si se limito.
 int         Fixed3DAt(const Settings& settings, int out_h, bool* limited = nullptr);
