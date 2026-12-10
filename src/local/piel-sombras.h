@@ -107,6 +107,7 @@ inline void Alta(uint64_t base, uint64_t fot, VkBuffer buf, VkDeviceSize offset,
 		}
 	}
 }
+inline std::atomic<uint64_t> g_repedidas {0}; // (12-10n) salidas re-pedidas al morir su VkBuffer
 // (BufferCache::DeleteBuffer, hilo de render) el VkBuffer deja de ser el de su rango: nadie mas lo coge.
 inline void Muere(VkBuffer buf) {
 	Tabla&          g = G();
@@ -115,6 +116,14 @@ inline void Muere(VkBuffer buf) {
 	g.usos.erase(H(buf));
 	for (auto it = g.t.begin(); it != g.t.end();) {
 		if (it->second.buf == buf) {
+			// (12-10n) el rango sigue siendo la salida de skinning: se vuelve a pedir YA (ResolverPedidas, en el proximo
+			// dispatch del hilo de render, publica el bufer de la cache que lo cubre ahora = el que lee el draw del juego).
+			// Antes la sombra lo descubria al fallar ("sin salida en piel-sombras") y caia al juego 1-2 fotogramas: alternancia.
+			if (g.pedidas.size() < 4096) {
+				g.pedidas[it->first] = it->second.bytes;
+				g.hay_pedidas.store(true, std::memory_order_release);
+				g_repedidas.fetch_add(1, std::memory_order_relaxed);
+			}
 			it = g.t.erase(it);
 		} else {
 			++it;

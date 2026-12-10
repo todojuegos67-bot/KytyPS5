@@ -181,6 +181,10 @@ constexpr const char* kSkinMot[SkinMotN] = {"sello de otro contador", "sin salid
                                             "sin alinear", "salida vieja"};
 std::atomic<uint64_t> g_skin_mot[SkinMotN] {};
 std::atomic<uint64_t> g_skin_nat_sello_viejo {0}, g_skin_nat_por_tabla {0}; // (nativas: sin dispatch este fotograma / sin bit de mascara)
+// (12-10n) SITIO exacto de cada caida animada / skin_gpu que ALTERNA (desde nativo): para ver el motivo en el log
+enum ASitio : uint32_t { AsSello, AsVs2, AsSinFuente, AsSinSitio, AsSkin0, AsN = AsSkin0 + SkinMotN };
+thread_local uint32_t t_asitio = AsN;
+std::atomic<uint64_t> g_alt_sitio[AsN + 1] {};
 std::atomic<uint64_t> g_skin_por_sel {0}; // (12-09p) animadas que son submallas de skinning por la seleccion de 0xabbc90
 constexpr uint64_t    kPielVentana = 120; // (fotogramas de render: solo acota entradas muy viejas; la validez la da Muere)
 // (12-09j) animada: por que FuenteDe no tiene la fuente (todas las cascadas)
@@ -1550,6 +1554,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 			}
 			if (ult > fot) { // (sello de otro contador: al juego)
 				if (modo_v == 3) g_skin_mot[SkSelloOtro].fetch_add(1, std::memory_order_relaxed);
+				t_asitio = AsSello;
 				return mal(modo_v == 3 ? MSkinGpu : MAnimada);
 			}
 			uint64_t copias = 0;
@@ -1730,7 +1735,10 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 	if (v2 >= 0) {
 		// (12-09k) VS2: sus flujos (lista[0] = la tabla de vertices ESTATICA, la camara, la fila de la instancia) los describe
 		// la tabla del traductor; solo la malla estatica (las animadas leen otra tabla: al juego como antes, por su motivo)
-		if (modo_v != 0) return mal(modo_v == 3 ? MSkinGpu : MAnimada);
+		if (modo_v != 0) {
+			t_asitio = AsVs2;
+			return mal(modo_v == 3 ? MSkinGpu : MAnimada);
+		}
 		if (!Vs2Draw(s, v2, bits, vt, cmesh, mesh, mat, sub, itab, d)) return mal(MVs);
 	} else if (vstride != 12 || ((v[3] >> 12u) & 0x7fu) != 74u || (v[3] & 0x1ffu) != (4u | 5u << 3u | 6u << 6u) || v[2] == 0) return mal(MVert);
 	uint32_t o[4] {};
@@ -1847,7 +1855,8 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 		if (!PielSombras::Buscar(vbase, fr, vbytes, d.vb, d.vo, clave, ~uint64_t {0} >> 1u, &por)) {
 			const SkinMot sm = por == PielSombras::Por::Bytes ? SkBytes : por == PielSombras::Por::Vieja ? SkVieja : por == PielSombras::Por::Alinea ? SkAlinea : SkTabla;
 			g_skin_mot[sm].fetch_add(1, std::memory_order_relaxed);
-			if (sm == SkTabla) MuestraClave(vbase, vbytes, anim, kcop, fr);
+			t_asitio = AsSkin0 + static_cast<uint32_t>(sm);
+		if (sm == SkTabla) MuestraClave(vbase, vbytes, anim, kcop, fr);
 			return mal(MSkinGpu);
 		}
 		g_skin_nat_ok.fetch_add(1, std::memory_order_relaxed);
@@ -1855,6 +1864,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 		PielPuraHechoInfo pi;
 		if (PielPuraHecho(vbase, &pi) && pi.fotograma != 0 && pi.nverts != 0 && pi.nverts < v[2]) { // (dispatch con menos vertices)
 			g_skin_mot[SkNverts].fetch_add(1, std::memory_order_relaxed);
+			t_asitio = AsSkin0 + SkNverts;
 			return mal(MSkinGpu);
 		}
 	} else { // (12-09c) vieja o reciente: Copia propia subida desde la FUENTE de la cola (nunca del destino en la RAM)
@@ -1867,6 +1877,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 			if (src != 0) k.parpadeo[PSinSitio].fetch_add(1, std::memory_order_relaxed);
 			k.anim_sin_fuente.fetch_add(1, std::memory_order_relaxed);
 			if (src == 0) k.parpadeo[PVieja].fetch_add(1, std::memory_order_relaxed);
+			t_asitio = src == 0 ? AsSinFuente : AsSinSitio;
 			return mal(MAnimada);
 		}
 		s.copias.push_back(cp2);
@@ -2045,12 +2056,14 @@ bool Anotar(Cas& s, uint64_t e) {
 		}
 	}
 	t_mot          = MOtro;
+	t_asitio       = AsN;
 	const bool nat = AnotarDraw(s, e);
 	const bool seguido = ant.fot != 0 && ant.fot != fot && ant.fot + 1u >= fot;
 	std::lock_guard lk(g_es.mx);
 	Estab&          st = g_es.m[clave];
 	if (seguido && ant.nat != nat) {
 		g_es.alt[nat ? MotivosN : t_mot].fetch_add(1, std::memory_order_relaxed);
+		if (!nat && (t_mot == MAnimada || t_mot == MSkinGpu)) g_alt_sitio[t_asitio < AsN ? t_asitio : AsN].fetch_add(1, std::memory_order_relaxed);
 		if (!nat && t_mot == MPs) { // (12-09k) alternancias de PS por motivo y por hash
 			g_alt_ps[t_psmot].fetch_add(1, std::memory_order_relaxed);
 			NotaDesc(g_alt_psh, t_psh, 0);
@@ -2497,6 +2510,14 @@ void Informe() {
 			            "por motivo:%s | caidas retenidas en el juego %llu (draws retenidos %llu) | textura ocupada reusada %llu\n",
 			            static_cast<unsigned long long>(g_es.alt[MotivosN].load()), al, static_cast<unsigned long long>(g_es.caidas.load()),
 			            static_cast<unsigned long long>(g_es.retenidos.load()), static_cast<unsigned long long>(g_tex_reusada.load()));
+			// (12-10n) animada / skin_gpu que alternan, por SITIO exacto de la caida
+			std::printf("[sombras-puras] (12-10n) ALTERNANCIAS animada/skin_gpu por sitio: animada sello de otro contador %llu, VS2 %llu, "
+			            "sin fuente en la cola %llu, sin sitio para la copia %llu | skin_gpu:",
+			            static_cast<unsigned long long>(g_alt_sitio[AsSello].load()), static_cast<unsigned long long>(g_alt_sitio[AsVs2].load()),
+			            static_cast<unsigned long long>(g_alt_sitio[AsSinFuente].load()), static_cast<unsigned long long>(g_alt_sitio[AsSinSitio].load()));
+			for (uint32_t m = 0; m < SkinMotN; ++m)
+				std::printf(" %s %llu,", kSkinMot[m], static_cast<unsigned long long>(g_alt_sitio[AsSkin0 + m].load()));
+			std::printf(" otro %llu\n", static_cast<unsigned long long>(g_alt_sitio[AsN].load()));
 			// (12-10e) las de PS por su motivo y por PS (antes se contaban y no salian al log)
 			a3 = 0, al[0] = 0;
 			for (uint32_t m = 0; m < PsMotN && a3 < sizeof(al) - 40; ++m)

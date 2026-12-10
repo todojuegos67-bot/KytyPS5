@@ -413,8 +413,9 @@ void Informe() {
 	std::printf("[piel-pura-nat] (12-10) salidas del EMULADOR publicadas en piel-sombras %llu (sin bufer %llu) | traspasadas al unir "
 	            "buferes %llu\n", static_cast<unsigned long long>(g_alta_emu.load()), static_cast<unsigned long long>(g_alta_emu_fallo.load()),
 	            static_cast<unsigned long long>(PielSombras::g_traspasadas.load()));
-	std::printf("[piel-pura-nat] (12-10b) copias pedidas por las sombras resueltas con el bufer de la cache %llu, sin resolver %llu\n",
-	            static_cast<unsigned long long>(PielSombras::G().resueltas.load()), static_cast<unsigned long long>(PielSombras::G().no_resueltas.load()));
+	std::printf("[piel-pura-nat] (12-10b) copias pedidas por las sombras resueltas con el bufer de la cache %llu, sin resolver %llu | (12-10n) re-pedidas al morir su VkBuffer %llu\n",
+	            static_cast<unsigned long long>(PielSombras::G().resueltas.load()), static_cast<unsigned long long>(PielSombras::G().no_resueltas.load()),
+	            static_cast<unsigned long long>(PielSombras::g_repedidas.load()));
 	std::printf("[piel-pura-nat] dispatches %llu: NATIVOS %llu (vertices %llu) | al emulador: tabla ud %llu, grupos %llu, formato "
 	            "%llu, alineacion %llu, sin VkBuffer %llu | verificacion: saltadas %llu, comparadas %llu, vertices %llu, "
 	            "DISTINTOS posicion %llu (err rel max %.2e) marco %llu (max %u pasos del formato: 10 bits en 10_10_10_2), signo equivalente %llu\n",
