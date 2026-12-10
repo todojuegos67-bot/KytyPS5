@@ -200,8 +200,30 @@ void Loop() {
 
 } // namespace
 
+std::atomic<uint64_t> g_eboot_base {0};
+
+int SetDisplaySize(uint32_t w, uint32_t h) {
+	const uint64_t base = g_eboot_base.load();
+	if (base == 0 || w == 0 || h == 0) return 0;
+	constexpr uint64_t kStates = 0x0bea3d50, kStride = 0xe50, kVtable = 0x092610c0;
+	int done = 0;
+	for (uint64_t k = 0; k < 8; k++) {
+		const uint64_t e  = base + kStates + k * kStride;
+		uint64_t       vt = 0;
+		uint32_t       wh[2] {};
+		if (!Read(e, &vt, sizeof(vt)) || vt != base + kVtable) continue;
+		if (!Read(e + 0x14, wh, sizeof(wh))) continue;
+		if (wh[0] == w && wh[1] == h) { done++; continue; } // already rewritten (a later SetBufferAttribute2)
+		if (wh[0] != 3840 || wh[1] != 2160) continue;
+		const uint32_t nw[2] = {w, h};
+		if (Write(e + 0x14, nw, sizeof(nw))) done++;
+	}
+	return done;
+}
+
 void OnModuleLoaded(const char* name, uint64_t base) {
 	if (name == nullptr || std::strcmp(name, "eboot.bin") != 0) return;
+	if (std::getenv("KYTY_WOLV_TARGET_WH") != nullptr) g_eboot_base.store(base);
 	const char* wh = std::getenv("KYTY_WOLV_RES3D_WH");
 	if (wh == nullptr || std::sscanf(wh, "%dx%d", &g_w, &g_h) != 2 || g_w <= 0 || g_h <= 0) return;
 	if (g_started.exchange(true)) return;

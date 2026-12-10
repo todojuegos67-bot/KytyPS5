@@ -47,6 +47,10 @@
 
 // Frank's frame generation switch (graphics/host_gpu/renderer/fsr3FrameGen.h; declared here to keep FidelityFX's
 // headers out of the port).
+namespace Libs::VideoOut {
+uint32_t WolvContentCrop(); // videoOut.cpp: the game's display size (Resolución interna del juego), 0 = 3840x2160
+} // namespace Libs::VideoOut
+
 namespace Libs::Graphics::Fsr3::FrameGen {
 bool Active();
 bool Enabled();
@@ -176,6 +180,10 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc, bool in_game, const La
 		                [&s] { s.graphics_mode = ModeOf(s); });
 		r3.restart = in_game;
 		t.rows.push_back(r3);
+		Row ri = StrRow(T("Resolución interna del juego"), T("Tamaño al que el juego hace efectos, HUD y composición. Más baja = más FPS."),
+		                Items(kInternalRes, kInternalResCount), &s.internal_res);
+		ri.restart = in_game;
+		t.rows.push_back(ri);
 		Row rt = BoolRow(T("Ray tracing"), T("Ray tracing del juego. No: lo quita entero (reflejos, sombras, AO y BVH); usa SSR y sombras normales."), &s.raytracing);
 		rt.restart = in_game;
 		t.rows.push_back(rt);
@@ -304,6 +312,10 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc, bool in_game, const La
 		                [&s] { s.graphics_mode = ModeOf(s); });
 		r3.restart = in_game;
 		t.rows.push_back(r3);
+		Row ri = StrRow(T("Resolución interna del juego"), T("Tamaño al que el juego hace efectos, HUD y composición. Más baja = más FPS."),
+		                Items(kInternalRes, kInternalResCount), &s.internal_res);
+		ri.restart = in_game;
+		t.rows.push_back(ri);
 		tabs.push_back(std::move(t));
 	}
 	(void)in_game;
@@ -1822,6 +1834,11 @@ void Sample(SamplerState& st, const Settings& s, const PcInfo& pc
 			rows.push_back({"Resol.", Fmt("%dx%d %s %dx%d (x%.3g)", in_w, in_h, arrow, out_w, out_h, out_h / static_cast<double>(in_h)), col});
 		else if (out_h > 0)
 			rows.push_back({"Resol.", Fmt("%s %dx%d", arrow, out_w, out_h), col});
+		{
+			// Resolución interna del juego: the size of its display state (effects, HUD, composition; videoOut).
+			const uint32_t crop = Libs::VideoOut::WolvContentCrop();
+			rows.push_back({"Interna", crop != 0 ? Fmt("%ux%u", crop >> 16u, crop & 0xffffu) : std::string("3840x2160"), kKhaki});
+		}
 		if (pro && rk == "dlss") {
 			const char* p = LabelOf(kDlssPresets, kDlssPresetCount, s.dlss_preset);
 			rows.push_back({"Modelo", p != nullptr ? p : s.dlss_preset, col});

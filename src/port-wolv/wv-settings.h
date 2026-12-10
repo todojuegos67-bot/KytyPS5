@@ -81,6 +81,8 @@ extern const Choice kWindowSizes[];
 extern const int    kWindowSizeCount;
 extern const Choice kRes3d[]; // resolucion_3d
 extern const int    kRes3dCount;
+extern const Choice kInternalRes[]; // resolucion_interna
+extern const int    kInternalResCount;
 extern const Choice kOutputRes[];
 extern const int    kOutputResCount;
 extern const Choice kVblank[];
@@ -114,6 +116,7 @@ struct Settings {
 	bool        pro_mode      = false;   // modo_ps5_pro: --trinity
 	bool        raytracing    = true;    // ray_tracing: the game's option 80 (VisualAdvancedRayTracingEnabled)
 	std::string output_res    = "auto";  // resolucion_salida: --output-resolution
+	std::string internal_res  = "auto";  // resolucion_interna ([Imagen]): the game's display buffers (KYTY_WOLV_DISPLAY_WH); auto = the mode's target
 	std::string vblank        = "120";   // vblank: --vblank-frequency
 	// [Reescalado]
 	std::string upscaler    = "lineal";  // reescalador (kUpscalers)

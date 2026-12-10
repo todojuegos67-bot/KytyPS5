@@ -1291,8 +1291,15 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 	                           vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlags {}, 0,
 	                           nullptr, 0, nullptr, 1, &to_transfer);
 
-	t_present_rect = source != nullptr ? PresentRect(m_extent, source->image.extent.width,
-	                                                 source->image.extent.height)
+	// Wolverine: the game composes into the top-left WxH of its 4K display buffers (videoOut WolvContentCrop).
+	uint32_t src_w = source != nullptr ? source->image.extent.width : 0;
+	uint32_t src_h = source != nullptr ? source->image.extent.height : 0;
+	if (const uint32_t crop = Libs::VideoOut::WolvContentCrop();
+	    crop != 0 && src_w == 3840 && src_h == 2160) {
+		src_w = crop >> 16u;
+		src_h = crop & 0xffffu;
+	}
+	t_present_rect = source != nullptr ? PresentRect(m_extent, src_w, src_h)
 	                                   : vk::Rect2D {{0, 0}, m_extent};
 	const auto& rect = t_present_rect;
 	m_game_rect      = rect;
@@ -1317,8 +1324,8 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 		region.srcSubresource.mipLevel       = 0;
 		region.srcSubresource.baseArrayLayer = 0;
 		region.srcSubresource.layerCount     = 1;
-		region.srcOffsets[1].x               = static_cast<int>(source->image.extent.width);
-		region.srcOffsets[1].y               = static_cast<int>(source->image.extent.height);
+		region.srcOffsets[1].x               = static_cast<int>(src_w);
+		region.srcOffsets[1].y               = static_cast<int>(src_h);
 		region.srcOffsets[1].z               = 1;
 		region.dstSubresource.aspectMask     = vk::ImageAspectFlagBits::eColor;
 		region.dstSubresource.mipLevel       = 0;

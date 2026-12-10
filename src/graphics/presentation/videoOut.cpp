@@ -23,6 +23,7 @@
 #include "graphics/presentation/renderDoc.h"
 #include "kernel/guestWait.h"
 #include "kernel/pthread.h"
+#include "kernel/res3dGuard.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 #include "loader/systemContent.h"
@@ -32,6 +33,8 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
+#include <utility>
 #include <string>
 #include <atomic>
 #include <fmt/format.h>
@@ -1455,6 +1458,35 @@ KYTY_SYSV_ABI int VideoOutClose(int handle) {
 	return DriverState().Close(handle) ? OK : VIDEO_OUT_ERROR_INVALID_HANDLE;
 }
 
+// Wolverine output target (see VideoOutSetBufferAttribute2). KYTY_WOLV_OUTPUT_TARGET=0 turns it off.
+static std::atomic<uint32_t> g_wolv_crop {0}; // w << 16 | h: the part of the game's 4K display buffers it draws into
+
+static bool WolvOutputTargetOn() {
+	static const bool on = [] {
+		const char* e = std::getenv("KYTY_WOLV_OUTPUT_TARGET");
+		return e == nullptr || std::strcmp(e, "0") != 0;
+	}();
+	return on;
+}
+
+static std::pair<uint32_t, uint32_t> WolvDisplayTargetWanted() {
+	static const std::pair<uint32_t, uint32_t> wh = [] {
+		for (const char* name : {"KYTY_WOLV_DISPLAY_WH", "KYTY_WOLV_TARGET_WH"}) {
+			const char* v = std::getenv(name);
+			unsigned    w = 0, h = 0;
+			if (v != nullptr && std::sscanf(v, "%ux%u", &w, &h) == 2 && w >= 640 && h >= 360 && w <= 3840 && h <= 2160) {
+				return std::pair<uint32_t, uint32_t> {w, h};
+			}
+		}
+		return std::pair<uint32_t, uint32_t> {0u, 0u};
+	}();
+	return wh;
+}
+
+uint32_t WolvContentCrop() {
+	return g_wolv_crop.load(std::memory_order_relaxed);
+}
+
 KYTY_SYSV_ABI void VideoOutSetBufferAttribute2(VideoOutBufferAttribute2* attribute,
                                                uint64_t pixel_format, uint32_t tiling_mode,
                                                uint32_t width, uint32_t height, uint64_t option,
@@ -1475,12 +1507,29 @@ KYTY_SYSV_ABI void VideoOutSetBufferAttribute2(VideoOutBufferAttribute2* attribu
 	     dcc_cb_register_clear_color);
 
 	{
-		// The size the game picked for its display buffers (it follows the reported output).
+		// Wolverine: its display buffers are always 3840x2160 (a constant in FUN_03b0d1c0, whatever the output status
+		// says); its HUD / post-process / composition follow the size in its display state, rewritten here to the
+		// graphics mode's resolution (KYTY_WOLV_DISPLAY_WH, Resolución interna del juego) before it is read. The game
+		// then composes into the top-left WxH of its 4K buffers and the presenter shows that rectangle.
+		uint32_t target_w = 0, target_h = 0;
+		if (width == 3840 && height == 2160 && WolvOutputTargetOn()) {
+			const auto t = WolvDisplayTargetWanted();
+			if (t.first != 0 && (t.first < width || t.second < height) &&
+			    Kernel::Res3dGuard::SetDisplaySize(t.first, t.second) > 0) {
+				target_w = t.first;
+				target_h = t.second;
+			}
+		}
+		if (width == 3840 && height == 2160) {
+			g_wolv_crop.store(target_w != 0 ? (target_w << 16u) | target_h : 0u);
+		}
 		static std::atomic<uint64_t> last {0};
 		const uint64_t size = (static_cast<uint64_t>(width) << 32u) | height;
-		if (last.exchange(size) != size) {
-			std::fprintf(stderr, "[video-out] game display buffers %" PRIu32 "x%" PRIu32 "\n", width,
-			             height);
+		if (last.exchange(size) != size || target_w != 0) {
+			const uint32_t crop = g_wolv_crop.load();
+			std::fprintf(stderr, "[video-out] búferes del juego %" PRIu32 "x%" PRIu32 " (objetivo %ux%u)%s\n", width,
+			             height, crop != 0 ? crop >> 16u : width, crop != 0 ? crop & 0xffffu : height,
+			             target_w != 0 ? " - estado de pantalla del juego reescrito" : "");
 		}
 	}
 

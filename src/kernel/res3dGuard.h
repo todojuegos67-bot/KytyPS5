@@ -26,6 +26,16 @@ namespace Kernel::Res3dGuard {
 
 void OnModuleLoaded(const char* name, uint64_t base);
 
+// Display size of the game (Ghidra: FUN_03b0d1c0 writes the constant 3840x2160 (movabs 0x87000000f00) to its display
+// state +0x14/+0x18 (and +0x60/+0x64, the display buffers' real size), then calls FUN_03f0b740(..., 0xf00, 0x870) that
+// creates the display buffers (FUN_03f60a40 -> FUN_05e723a0 -> sceVideoOutSetBufferAttribute2 / RegisterBuffers2).
+// The display states are 8 entries of 0xe50 bytes at 0x0bea3d50 (current index 0x0bea3d48, vtable 0x092610c0, static
+// init FUN_03f2f820); +0x14/+0x18 (0x0bea3d64) sizes the Mfsr2 output (FUN_03ec4100), the 2/3 target made right after
+// (FUN_03b0d1c0 at 0x03b0d3d4) and the view constants (0x03fb1317). Called from sceVideoOutSetBufferAttribute2, i.e.
+// after the constant is written and before anything reads it: rewrites +0x14/+0x18 of every entry that holds 3840x2160
+// to w x h (the display buffers themselves keep their 4K memory, +0x60). Returns the entries at w x h afterwards.
+int SetDisplaySize(uint32_t w, uint32_t h);
+
 } // namespace Kernel::Res3dGuard
 
 #endif
