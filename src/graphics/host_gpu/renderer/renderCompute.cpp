@@ -635,13 +635,13 @@ static bool ResolveComputePatternFill(const ShaderComputeInputInfo& input, uint3
 	return true;
 }
 
-// (clear-rapido) KYTY_CLEAR_RAPIDO: 1 (default) on, 0 off, 2 verify (the fast decision is only compared with the
+// (clear-rapido) KYTY_CLEAR_RAPIDO: 0 (default, apagado: imagen rojiza 10-12) off, 1 on, 2 verify (the fast decision is only compared with the
 // normal path's, which still clears).
 namespace ClearRapido {
 inline int Mode() {
 	static const int mode = [] {
 		const char* v = std::getenv("KYTY_CLEAR_RAPIDO");
-		const int   m = v == nullptr ? 1 : std::atoi(v);
+		const int   m = v == nullptr ? 0 : std::atoi(v);
 		std::printf("[clear-rapido] modo=%d (KYTY_CLEAR_RAPIDO): %s\n", m,
 		            m == 0 ? "off: cada limpieza por patron prepara su programa (como antes)"
 		            : m == 2 ? "verificacion: decide desde los registros y lo compara con la ruta normal"
