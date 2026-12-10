@@ -24,7 +24,7 @@ void esc_main() {
 	// 18: s_load_dword s46, s[34:35], 0x150
 	s46 = ubo(10);
 	m32 = ex; // 19: s_mov_b64 s[32:33], exec
-	ex = true; // 20: s_wqm_b64 exec, exec
+	ex = esc_exec_vivo(); // 20: s_wqm_b64 exec, exec
 	if (ex) v32 = imov(1, 2, 2); // 22: v_interp_mov_f32_e32 v32, p0, attr1.z
 	if (ex) v34 = imov(1, 2, 0); // 23: v_interp_mov_f32_e32 v34, p10, attr1.z
 	if (ex) v4 = imov(1, 3, 2); // 24: v_interp_mov_f32_e32 v4, p0, attr1.w

@@ -35,3 +35,17 @@ uint cvt_pk_u8(float v, uint sel, uint base) {
 	return (base & ~(0xffu << sh)) | (b << sh);
 }
 uint pknorm_u16(float a, float b) { return packUnorm2x16(vec2(a, b)); }
+
+// (12-10g, bit-exacto) EXEC como lo tiene el emulador tras escribirlo desde exec_lo/hi (Translate.cpp: exec_lo/hi = Ballot(true)
+// en la entrada; s_wqm_b64 -> WqmU64 -> ThreadBit): un valor de la GPU, no la constante true. Con true constante el
+// compilador quitaba los Select(exec, nuevo, viejo) y FUSIONABA v_mul + v_add en fma donde el emulador no puede (sus
+// Select en medio lo impiden): diferencias de 1-2 LSB en el G-buffer (VERIFICAR) y posiciones del VS distintas (EQUAL).
+bool esc_exec_vivo() {
+	uvec4 b  = subgroupBallot(true);
+	uint  id = gl_SubgroupInvocationID;
+	uint  w  = b[id >> 5u];
+	uint  q  = w | (w >> 1u);
+	q        = q | (q >> 2u);
+	q        = (q & 0x11111111u) * 0x0fu;
+	return ((q >> (id & 31u)) & 1u) != 0u;
+}

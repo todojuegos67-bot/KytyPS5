@@ -30,7 +30,7 @@ void esc_main() {
 	s53 = ubo(12);
 	s54 = ubo(13);
 	m58 = ex; // 19: s_mov_b64 s[58:59], exec
-	ex = true; // 20: s_wqm_b64 exec, exec
+	ex = esc_exec_vivo(); // 20: s_wqm_b64 exec, exec
 	if (ex) v31 = imov(1, 2, 2); // 23: v_interp_mov_f32_e32 v31, p0, attr1.z
 	if (ex) v34 = imov(1, 2, 0); // 24: v_interp_mov_f32_e32 v34, p10, attr1.z
 	if (ex) v5 = imov(3, 1, 2); // 25: v_interp_mov_f32_e32 v5, p0, attr3.y

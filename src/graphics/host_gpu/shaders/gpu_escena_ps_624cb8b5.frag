@@ -1,9 +1,10 @@
 #version 450
-// GENERADO por tools/rn/escena/gen.py (NO EDITAR A MANO) desde el codigo volcado por KYTY_ESCENA_PURA=1 (log 20261209-111926-104.out.log,20261209-113849-693.out.log,20261209-124112-177.out.log,20261209-130829-348.out.log,20261209-132025-404.out.log,20261209-202452-679.out.log,20261209-204827-290.out.log,20261209-220012-713.out.log,20261209-223126-014.out.log,20261210-012219-459.out.log,20261210-015554-218.out.log,20261210-020700-042.out.log,20261210-025755-668.out.log),
+// GENERADO por tools/rn/escena/gen.py (NO EDITAR A MANO) desde el codigo volcado por KYTY_ESCENA_PURA=1 (log 20261209-111926-104.out.log,20261209-113849-693.out.log,20261209-124112-177.out.log,20261209-130829-348.out.log,20261209-132025-404.out.log,20261209-202452-679.out.log,20261209-204827-290.out.log,20261209-220012-713.out.log,20261209-223126-014.out.log,20261210-012219-459.out.log,20261210-015554-218.out.log,20261210-020700-042.out.log,20261210-025755-668.out.log,20261210-044324-770.out.log),
 // desensamblado con llvm-mc --mcpu=gfx1013 y traducido operacion por operacion (tools/rn/escena/tre.py).
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_spirv_intrinsics : require
 #extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_EXT_fragment_shader_barycentric : require
 // (como el emulador, spirvEmitterModule.cpp: SignedZeroInfNanPreserve 32)
 spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
@@ -58,11 +59,11 @@ uint imov(int a, int c, int mode) {
 uint iattr(int a, int c) {
 	if (!apv(a)) return U(asmooth(a, c)); // (entrada interpolada normal, como el emulador)
 	if (aflat(a)) return U(aval(a, 0, c));
-	precise float s0 = aval(a, 0, c) * gl_BaryCoordEXT.x;
-	precise float s1 = aval(a, 1, c) * gl_BaryCoordEXT.y;
-	precise float s01 = s0 + s1;
-	precise float s2 = aval(a, 2, c) * gl_BaryCoordEXT.z;
-	precise float r = s01 + s2;
+	float s0 = aval(a, 0, c) * gl_BaryCoordEXT.x;
+	float s1 = aval(a, 1, c) * gl_BaryCoordEXT.y;
+	float s01 = s0 + s1;
+	float s2 = aval(a, 2, c) * gl_BaryCoordEXT.z;
+	float r = s01 + s2;
 	return U(r);
 }
 #include "escena_ps_624cb8b5.glsl"

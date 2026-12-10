@@ -10,7 +10,7 @@ void esc_main() {
 	// 5: s_load_dword s44, s[16:17], 0x80
 	s44 = ubo(1);
 	m36 = ex; // 6: s_mov_b64 s[36:37], exec
-	ex = true; // 7: s_wqm_b64 exec, exec
+	ex = esc_exec_vivo(); // 7: s_wqm_b64 exec, exec
 	s24 = 0x00000000u; // 8: s_mov_b32 s24, 0
 	m106 = ex && (F(s44) > F(s12)); // 10: v_cmp_gt_f32_sdwa vcc, s44, s12 src0_sel:DWORD src1_sel:DWORD
 	s25 = 0x00000000u; // 11: s_mov_b32 s25, 0

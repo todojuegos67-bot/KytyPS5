@@ -172,6 +172,7 @@ struct Par {
 };
 Par g_par[64];
 std::atomic<uint64_t> g_par_fuera {0}, g_prog_fuera {0};
+std::atomic<bool> g_faltan {false}; // (12-10g) DIBUJO: hay pares sin traducir apuntados (Informe los vuelca)
 // (lista 6) pares de TODAS sus entradas, con su clase: la 6 es casi entera animada/piel, y gen.py necesita su codigo
 // aunque no sea candidata (el DIBUJO nativo de la 6 usa el mismo camino que la 5: Anotar decide entrada por entrada).
 enum Clase6 : uint32_t { C6Estatica = 0, C6Piel, C6Animada, C6Teselado, C6N };
@@ -1275,7 +1276,15 @@ bool Anotar(const int64_t* rc, int32_t pase, int32_t lista, const Pase& ps, uint
 	uint32_t par = EscenaPuraT::ParesN;
 	for (uint32_t i = 0; i < EscenaPuraT::ParesN; ++i)
 		if (EscenaPuraT::kPares[i].vs == vh && EscenaPuraT::kPares[i].ps == ph) par = i;
-	if (par == EscenaPuraT::ParesN) return m = NPar, false;
+	if (par == EscenaPuraT::ParesN) {
+		// (12-10g) el DIBUJO apunta los pares que le faltan, con su codigo (como la LECTURA): el log de una partida normal
+		// basta para que tools/rn/escena/gen.py los traduzca (linea "pares VS/PS de los CANDIDATOS" + "VS/PS codigo").
+		NotaProg(g_vs, vh, vdw, vc, vs);
+		NotaProg(g_ps, ph, pdw, pc, psh);
+		NotaPar(vh, ph, bits);
+		g_faltan.store(true, std::memory_order_relaxed);
+		return m = NPar, false;
+	}
 	const auto& PV = EscenaPuraT::kProgs[EscenaPuraT::kPares[par].vi];
 	const auto& PP = EscenaPuraT::kProgs[EscenaPuraT::kPares[par].pi];
 	if (PV.dw != vdw || PP.dw != pdw) return m = NPar, false;
@@ -1365,6 +1374,15 @@ bool Anotar(const int64_t* rc, int32_t pase, int32_t lista, const Pase& ps, uint
 	}
 	if (!Describir(PV, pk, npk, d.uv, d.nuv, d, true, fj, m, hay_an ? &an : nullptr, cmesh)) return false;
 	if (!Describir(PP, pk, npk, d.up, d.nup, d, false, fj, m, hay_an ? &an : nullptr, cmesh)) return false;
+	// (12-10g, CRASH del log 20261210-053926-396: lectura de 0x1c8 dentro del driver desde GrabarDraws) ningun handle nulo
+	// llega a vkCmdPushDescriptorSetKHR: BufferHandle de un bloque sin VkBuffer (o liberado) da 0 y los flujos con hueco
+	// (flujo 2 sin flujo 1) dejaban {VK_NULL_HANDLE} en medio. Un draw asi va al juego (malla) en vez de grabarse.
+	for (uint32_t k = 0; k < d.nfl; ++k)
+		if ((d.fl[k].b == VK_NULL_HANDLE && d.fl[k].src == 0) || d.fl[k].n == 0) return m = NMalla, false;
+	for (uint32_t k = 0; k < d.nflp; ++k)
+		if (d.flp[k].b == VK_NULL_HANDLE || d.flp[k].n == 0) return m = NMalla, false;
+	for (uint32_t k = 0; k < d.ntx; ++k)
+		if (d.tx[k].vista == VK_NULL_HANDLE || d.tx[k].mu == VK_NULL_HANDLE) return m = NTextura, false;
 	d.pipe = Pipeline(par, wmask, ps);
 	if (d.pipe == VK_NULL_HANDLE) return m = NPipeline, false;
 	return true;
@@ -1664,6 +1682,7 @@ bool GrabarDraws(RnEnvio::Lista* l, const Pase& p, const Vistas& vs, const Dib* 
 	for (size_t q = 0; q < n; ++q) {
 		const Dib& d = dib[q];
 		if (d.cuenta == 0) continue; // (DrawIndexOffset de 0 indices: nada que dibujar)
+		if (d.pipe == VK_NULL_HANDLE || d.ib == VK_NULL_HANDLE) continue; // (12-10g: nunca un handle nulo al driver)
 		if (d.pipe != pipe) {
 			D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, d.pipe);
 			pipe     = d.pipe;
@@ -1749,7 +1768,15 @@ RnEnvio::Lista* Grabar(const Pase& p, const Dib* dib, size_t n, Fijadas& fj, Ver
 	RnEnvio::Lista* l = AbrirLista(fj);
 	if (l == nullptr) return nullptr;
 	Vistas vs;
-	if (!CrearVistas(l, p, vs) || !GrabarDraws(l, p, vs, dib, n)) {
+	if (!CrearVistas(l, p, vs)) {
+		RnEnvio::Descartar(l);
+		return nullptr;
+	}
+	// (12-10g) con verificacion la lista va DETRAS del tramo que dibujo el emulador: copia lo suyo (b[1]), dibuja lo nativo
+	// encima (EQUAL contra el prepaso: los mismos pixeles) y copia lo nativo (b[0]). Lo visible es siempre lo nativo, como en
+	// los pases sin verificar: VERIFICAR ya no hace alternar la imagen 1 de cada N pases (parpadeo).
+	if (verif != nullptr) CopiarMuestras(RnEnvio::Comandos(l), p, verif->b[1]);
+	if (!GrabarDraws(l, p, vs, dib, n)) {
 		RnEnvio::Descartar(l);
 		return nullptr;
 	}
@@ -1789,32 +1816,8 @@ RnEnvio::Lista* GrabarVarios(const Pase& p, const Dib* dib, const std::vector<Co
 }
 
 
-// (verificacion) La lista B: detras de lo que el emulador dibujo del mismo tramo, copia las mismas muestras.
-RnEnvio::Lista* GrabarCopia(const Pase& p, Verif* v) {
-	RnEnvio::Lista* l = RnEnvio::Abrir("escena-pura", true);
-	if (l == nullptr) return nullptr;
-	const VkCommandBuffer cb = RnEnvio::Comandos(l);
-	if (cb == VK_NULL_HANDLE) {
-		RnEnvio::Descartar(l);
-		return nullptr;
-	}
-	VkMemoryBarrier2 mb {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-	mb.srcStageMask  = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-	mb.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
-	mb.dstStageMask  = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-	mb.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT;
-	VkDependencyInfo di {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-	di.memoryBarrierCount = 1;
-	di.pMemoryBarriers    = &mb;
-	RnEnvio::D().vkCmdPipelineBarrier2(cb, &di);
-	CopiarMuestras(cb, p, v->b[1]);
-	v->refs.fetch_add(1, std::memory_order_acq_rel);
-	RnEnvio::AlReciclar(l, &VerifComparar, v);
-	RnEnvio::Cerrar(l);
-	return l;
-}
-
 void InformeN() {
+	if (g_faltan.exchange(false, std::memory_order_relaxed)) Informe(); // (12-10g: pares sin traducir + su codigo, para gen.py)
 	const CuentaN& q = g_n;
 	const double   L = q.pases.load() == 0 ? 1.0 : static_cast<double>(q.pases.load());
 	char           mot[900];
@@ -1992,19 +1995,11 @@ uint64_t Dibujar(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, i
 					asociado = RnEnvio::AsociarTramo(l, ini, dw);
 					if (!asociado) EscenaPuraReg::Quitar(ini);
 				} else {
-					// (verificacion) A antes del tramo (el emulador lo dibuja despues, encima: la imagen es la suya), B en el
-					// cursor de detras: copia lo del emulador. Se comparan al reciclar B.
-					auto in2 = std::make_unique<EscenaPuraReg::Info>();
-					Destinos(ps, *in2);
-					EscenaPuraReg::Registrar(ini, std::move(in));
-					const bool a = RnEnvio::AsociarPunto(l, ini);
-					if (!a) EscenaPuraReg::Quitar(ini);
-					RnEnvio::Lista* l2 = a ? GrabarCopia(ps, v) : nullptr;
-					if (l2 != nullptr) {
-						EscenaPuraReg::Registrar(fin, std::move(in2));
-						if (RnEnvio::AsociarAncla(l2, fin)) v->b_ok.store(true, std::memory_order_release);
-						else EscenaPuraReg::Quitar(fin);
-					}
+					// (12-10g, verificacion) la lista en el cursor de DETRAS del tramo (el emulador lo dibuja, despues lo nativo
+					// encima): se compara al reciclarla.
+					EscenaPuraReg::Registrar(fin, std::move(in));
+					if (RnEnvio::AsociarAncla(l, fin)) v->b_ok.store(true, std::memory_order_release);
+					else EscenaPuraReg::Quitar(fin);
 					asociado = false; // (lo dibuja tambien el emulador)
 				}
 			} else if (v != nullptr) {

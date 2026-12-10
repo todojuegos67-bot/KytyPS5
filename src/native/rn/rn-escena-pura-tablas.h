@@ -1,5 +1,5 @@
 #pragma once
-// GENERADO por tools/rn/escena/gen.py (NO EDITAR A MANO) desde el log 20261209-111926-104.out.log,20261209-113849-693.out.log,20261209-124112-177.out.log,20261209-130829-348.out.log,20261209-132025-404.out.log,20261209-202452-679.out.log,20261209-204827-290.out.log,20261209-220012-713.out.log,20261209-223126-014.out.log,20261210-012219-459.out.log,20261210-015554-218.out.log,20261210-020700-042.out.log,20261210-025755-668.out.log.
+// GENERADO por tools/rn/escena/gen.py (NO EDITAR A MANO) desde el log 20261209-111926-104.out.log,20261209-113849-693.out.log,20261209-124112-177.out.log,20261209-130829-348.out.log,20261209-132025-404.out.log,20261209-202452-679.out.log,20261209-204827-290.out.log,20261209-220012-713.out.log,20261209-223126-014.out.log,20261210-012219-459.out.log,20261210-015554-218.out.log,20261210-020700-042.out.log,20261210-025755-668.out.log,20261210-044324-770.out.log.
 // Por programa: punteros (0 = la tabla de usuario del draw), datos al UBO, V# (fila / flujo), T#/S#. Ver rn-escena-pura.cpp.
 #include <cstdint>
 #if __has_include("gpu_blit_shaders/gpu_escena_vs_02141df2_spv.h")
@@ -73,10 +73,12 @@
 #include "gpu_blit_shaders/gpu_escena_ps_c039a48e_spv.h"
 #include "gpu_blit_shaders/gpu_escena_ps_c345553b_spv.h"
 #include "gpu_blit_shaders/gpu_escena_ps_c5d109b9_spv.h"
+#include "gpu_blit_shaders/gpu_escena_ps_cabd8595_spv.h"
 #include "gpu_blit_shaders/gpu_escena_ps_cbe32b14_spv.h"
 #include "gpu_blit_shaders/gpu_escena_ps_d13d086f_spv.h"
 #include "gpu_blit_shaders/gpu_escena_ps_d648c075_spv.h"
 #include "gpu_blit_shaders/gpu_escena_ps_dd82a136_spv.h"
+#include "gpu_blit_shaders/gpu_escena_ps_e26290c4_spv.h"
 #include "gpu_blit_shaders/gpu_escena_ps_e34eb189_spv.h"
 #include "gpu_blit_shaders/gpu_escena_ps_e6e4a358_spv.h"
 #include "gpu_blit_shaders/gpu_escena_ps_e951a81a_spv.h"
@@ -468,6 +470,11 @@ inline constexpr Ptr kP_ps_c5d109b9[] = {{0, 0x8}, {0, 0x28}, {0, 0x18}};
 inline constexpr Dato kD_ps_c5d109b9[] = {{1, 0x2d0, 0}, {1, 0x2d4, 1}, {1, 0x2d8, 2}, {3, 0x10, 3}, {3, 0x14, 4}, {3, 0x18, 5}, {3, 0x1c, 6}, {3, 0x20, 7}, {3, 0x24, 8}, {3, 0x28, 9}, {3, 0x2c, 10}, {3, 0x34, 11}, {3, 0x38, 12}, {3, 0x3c, 13}, {3, 0x40, 14}, {3, 0x44, 15}, {3, 0x48, 16}, {3, 0x4c, 17}, {3, 0xf8, 18}, {3, 0xfc, 19}, {3, 0x100, 20}, {3, 0x104, 21}, {3, 0x88, 22}, {3, 0x8c, 23}, {3, 0x70, 24}, {3, 0x74, 25}, {3, 0x90, 26}, {3, 0xcc, 27}, {3, 0xd0, 28}, {3, 0xc0, 29}, {3, 0xdc, 30}, {3, 0x118, 31}, {3, 0x11c, 32}, {3, 0x54, 33}, {3, 0x108, 34}, {3, 0x60, 35}, {3, 0x64, 36}, {3, 0x68, 37}, {1, 0x660, 38}, {1, 0x664, 39}, {1, 0x668, 40}, {1, 0x66c, 41}, {1, 0x640, 42}, {1, 0x644, 43}, {1, 0x648, 44}, {1, 0x64c, 45}, {3, 0xc4, 46}, {3, 0xc8, 47}, {3, 0xb0, 48}, {3, 0xb4, 49}, {3, 0xb8, 50}, {3, 0xd8, 51}, {3, 0xe0, 52}, {3, 0x10c, 53}, {3, 0x50, 54}, {1, 0x2a8, 55}, {1, 0x2ac, 56}};
 inline constexpr Vsh kV_ps_c5d109b9[] = {{0, 0, 0, 0, 0, 0, 0, 0}};
 inline constexpr Tsh kT_ps_c5d109b9[] = {{3, 0x210, 2, 0x160, 2}, {3, 0x1b0, 2, 0x160, 2}, {3, 0x270, 2, 0x160, 2}, {3, 0x130, 2, 0xc0, 2}, {3, 0x170, 2, 0xb0, 2}, {3, 0x190, 2, 0xb0, 2}, {3, 0x1d0, 2, 0xb0, 2}, {3, 0x1f0, 2, 0xb0, 2}, {1, 0xb60, 2, 0xc0, 2}, {3, 0x230, 2, 0xb0, 2}, {3, 0x250, 2, 0xb0, 2}};
+// PS cabd8595c1990a77
+inline constexpr Ptr kP_ps_cabd8595[] = {{0, 0x18}, {0, 0x28}, {0, 0x8}};
+inline constexpr Dato kD_ps_cabd8595[] = {{1, 0x38, 0}, {1, 0x1a0, 1}, {1, 0x250, 2}, {1, 0x254, 3}, {1, 0x174, 4}, {1, 0x178, 5}, {1, 0x1d8, 6}, {1, 0x1dc, 7}, {1, 0x138, 8}, {1, 0x13c, 9}, {1, 0x88, 10}, {1, 0x8c, 11}, {3, 0x6b4, 12}, {3, 0x6b8, 13}, {3, 0x2d0, 14}, {3, 0x2d4, 15}, {1, 0x23c, 16}, {1, 0xe8, 17}, {1, 0xd8, 18}, {1, 0x128, 19}, {1, 0x168, 20}, {1, 0x1c8, 21}, {1, 0xa0, 22}, {1, 0xa4, 23}, {1, 0x90, 24}, {1, 0xa8, 25}, {3, 0x2d8, 26}, {1, 0x60, 27}, {1, 0x64, 28}, {1, 0x68, 29}, {1, 0x70, 30}, {1, 0x74, 31}, {1, 0x78, 32}, {1, 0xc0, 33}, {1, 0xc4, 34}, {1, 0xc8, 35}, {1, 0xdc, 36}, {1, 0x100, 37}, {1, 0x104, 38}, {1, 0x12c, 39}, {1, 0x110, 40}, {1, 0x114, 41}, {1, 0x118, 42}, {1, 0x150, 43}, {1, 0x154, 44}, {1, 0x158, 45}, {3, 0x300, 46}, {3, 0x970, 47}, {1, 0x198, 48}, {1, 0x19c, 49}, {1, 0x190, 50}, {1, 0x1cc, 51}, {1, 0x1b0, 52}, {1, 0x1b4, 53}, {1, 0x1b8, 54}, {1, 0x240, 55}, {1, 0x244, 56}, {1, 0x220, 57}, {1, 0x224, 58}, {1, 0x210, 59}, {1, 0x214, 60}, {1, 0x218, 61}, {1, 0x200, 62}, {1, 0x204, 63}, {1, 0x208, 64}, {1, 0x230, 65}, {1, 0x20, 66}, {3, 0x2a8, 67}, {3, 0x2ac, 68}};
+inline constexpr Vsh kV_ps_cabd8595[] = {{0, 0, 0, 0, 0, 0, 0, 0}};
+inline constexpr Tsh kT_ps_cabd8595[] = {{1, 0x280, 2, 0x170, 2}, {1, 0x260, 2, 0xb0, 2}, {1, 0x2a0, 2, 0xb0, 2}, {1, 0x300, 2, 0x160, 2}, {1, 0x320, 2, 0xb0, 2}, {1, 0x2e0, 2, 0xb0, 2}, {1, 0x340, 2, 0xb0, 2}, {1, 0x360, 2, 0xb0, 2}, {1, 0x380, 2, 0x170, 2}, {1, 0x3a0, 2, 0xb0, 2}};
 // PS cbe32b144e402536
 inline constexpr Ptr kP_ps_cbe32b14[] = {{0, 0x28}, {0, 0x18}, {0, 0x10}, {0, 0x8}};
 inline constexpr Dato kD_ps_cbe32b14[] = {{2, 0x2c, 0}, {4, 0x300, 1}, {2, 0x20, 2}, {2, 0x24, 3}, {4, 0x2a8, 4}, {4, 0x2ac, 5}, {2, 0x10, 6}, {2, 0x14, 7}, {2, 0x18, 8}, {2, 0x28, 9}};
@@ -488,6 +495,11 @@ inline constexpr Ptr kP_ps_dd82a136[] = {{0, 0x28}, {0, 0x18}, {0, 0x8}};
 inline constexpr Dato kD_ps_dd82a136[] = {{3, 0x2a8, 0}, {3, 0x2ac, 1}};
 inline constexpr Vsh kV_ps_dd82a136[] = {{0, 0, 0, 0, 0, 0, 0, 0}};
 inline constexpr Tsh kT_ps_dd82a136[] = {{2, 0x30, 1, 0xb0, 2}, {2, 0x10, 1, 0xb0, 2}, {2, 0x50, 1, 0x160, 2}};
+// PS e26290c499bf27e5
+inline constexpr Ptr kP_ps_e26290c4[] = {{0, 0x18}, {0, 0x28}, {0, 0x8}};
+inline constexpr Dato kD_ps_e26290c4[] = {{1, 0x38, 0}, {1, 0x60, 1}, {1, 0x150, 2}, {1, 0x200, 3}, {1, 0x204, 4}, {1, 0x124, 5}, {1, 0x128, 6}, {1, 0x188, 7}, {1, 0x18c, 8}, {1, 0xe8, 9}, {1, 0xec, 10}, {3, 0x6b4, 11}, {3, 0x6b8, 12}, {1, 0x1ec, 13}, {1, 0x98, 14}, {1, 0x88, 15}, {1, 0xd8, 16}, {1, 0x118, 17}, {1, 0x178, 18}, {1, 0x70, 19}, {1, 0x74, 20}, {1, 0x78, 21}, {1, 0x8c, 22}, {1, 0xb0, 23}, {1, 0xb4, 24}, {1, 0xdc, 25}, {1, 0xc0, 26}, {1, 0xc4, 27}, {1, 0xc8, 28}, {1, 0x100, 29}, {1, 0x104, 30}, {1, 0x108, 31}, {3, 0x300, 32}, {3, 0x970, 33}, {1, 0x148, 34}, {1, 0x14c, 35}, {1, 0x140, 36}, {1, 0x17c, 37}, {1, 0x160, 38}, {1, 0x164, 39}, {1, 0x168, 40}, {1, 0x1f0, 41}, {1, 0x1f4, 42}, {3, 0x2d8, 43}, {1, 0x1d0, 44}, {1, 0x1d4, 45}, {3, 0x2d0, 46}, {3, 0x2d4, 47}, {1, 0x1c0, 48}, {1, 0x1c4, 49}, {1, 0x1c8, 50}, {1, 0x1b0, 51}, {1, 0x1b4, 52}, {1, 0x1b8, 53}, {1, 0x1e0, 54}, {1, 0x20, 55}, {3, 0x2a8, 56}, {3, 0x2ac, 57}};
+inline constexpr Vsh kV_ps_e26290c4[] = {{0, 0, 0, 0, 0, 0, 0, 0}};
+inline constexpr Tsh kT_ps_e26290c4[] = {{1, 0x230, 2, 0x170, 2}, {1, 0x210, 2, 0xb0, 2}, {1, 0x270, 2, 0xb0, 2}, {1, 0x250, 2, 0xb0, 2}, {1, 0x290, 2, 0x160, 2}, {1, 0x2b0, 2, 0xb0, 2}, {1, 0x2d0, 2, 0xb0, 2}, {1, 0x2f0, 2, 0xb0, 2}, {1, 0x310, 2, 0x170, 2}, {1, 0x330, 2, 0xb0, 2}};
 // PS e34eb189ce3af4c5
 inline constexpr Ptr kP_ps_e34eb189[] = {{0, 0x28}, {0, 0x18}, {0, 0x10}, {0, 0x8}};
 inline constexpr Dato kD_ps_e34eb189[] = {{2, 0x40, 0}, {4, 0x300, 1}, {2, 0x38, 2}, {2, 0x44, 3}, {2, 0x48, 4}, {2, 0x4c, 5}, {2, 0x50, 6}, {2, 0x54, 7}, {2, 0xa8, 8}, {2, 0x70, 9}, {2, 0x74, 10}, {2, 0x78, 11}, {2, 0x80, 12}, {2, 0x84, 13}, {2, 0x88, 14}, {2, 0x8c, 15}, {2, 0xac, 16}, {2, 0xb0, 17}, {2, 0x98, 18}, {2, 0x9c, 19}, {2, 0xa0, 20}, {2, 0xa4, 21}, {4, 0x970, 22}, {2, 0xd8, 23}, {4, 0x2a8, 24}, {4, 0x2ac, 25}};
@@ -731,10 +743,12 @@ inline constexpr Prog kProgs[] = {
     {0xc039a48e10a4e023ull, 593, kP_ps_c039a48e, 4, kD_ps_c039a48e, 26, kV_ps_c039a48e, 1, kT_ps_c039a48e, 12, 60, 58, 0, SPV_(GPU_ESCENA_PS_C039A48E_SPV), SPVB_(GPU_ESCENA_PS_C039A48E_SPV), 0x3f}, // ps c039a48e10a4e023
     {0xc345553b8e046eacull, 852, kP_ps_c345553b, 3, kD_ps_c345553b, 63, kV_ps_c345553b, 0, kT_ps_c345553b, 9, 64, 63, 0, SPV_(GPU_ESCENA_PS_C345553B_SPV), SPVB_(GPU_ESCENA_PS_C345553B_SPV), 0x3f}, // ps c345553b8e046eac
     {0xc5d109b9c4fdd76aull, 1016, kP_ps_c5d109b9, 3, kD_ps_c5d109b9, 57, kV_ps_c5d109b9, 0, kT_ps_c5d109b9, 11, 60, 57, 0, SPV_(GPU_ESCENA_PS_C5D109B9_SPV), SPVB_(GPU_ESCENA_PS_C5D109B9_SPV), 0x1f}, // ps c5d109b9c4fdd76a
+    {0xcabd8595c1990a77ull, 974, kP_ps_cabd8595, 3, kD_ps_cabd8595, 69, kV_ps_cabd8595, 0, kT_ps_cabd8595, 10, 72, 69, 0, SPV_(GPU_ESCENA_PS_CABD8595_SPV), SPVB_(GPU_ESCENA_PS_CABD8595_SPV), 0x3f}, // ps cabd8595c1990a77
     {0xcbe32b144e402536ull, 402, kP_ps_cbe32b14, 4, kD_ps_cbe32b14, 10, kV_ps_cbe32b14, 1, kT_ps_cbe32b14, 6, 24, 22, 0, SPV_(GPU_ESCENA_PS_CBE32B14_SPV), SPVB_(GPU_ESCENA_PS_CBE32B14_SPV), 0x3f}, // ps cbe32b144e402536
     {0xd13d086f9764624cull, 880, kP_ps_d13d086f, 3, kD_ps_d13d086f, 57, kV_ps_d13d086f, 0, kT_ps_d13d086f, 9, 60, 57, 0, SPV_(GPU_ESCENA_PS_D13D086F_SPV), SPVB_(GPU_ESCENA_PS_D13D086F_SPV), 0x3f}, // ps d13d086f9764624c
     {0xd648c07528912fffull, 486, kP_ps_d648c075, 3, kD_ps_d648c075, 31, kV_ps_d648c075, 0, kT_ps_d648c075, 9, 32, 31, 0, SPV_(GPU_ESCENA_PS_D648C075_SPV), SPVB_(GPU_ESCENA_PS_D648C075_SPV), 0x3f}, // ps d648c07528912fff
     {0xdd82a13689526371ull, 324, kP_ps_dd82a136, 3, kD_ps_dd82a136, 2, kV_ps_dd82a136, 0, kT_ps_dd82a136, 3, 4, 2, 0, SPV_(GPU_ESCENA_PS_DD82A136_SPV), SPVB_(GPU_ESCENA_PS_DD82A136_SPV), 0x1f}, // ps dd82a13689526371
+    {0xe26290c499bf27e5ull, 931, kP_ps_e26290c4, 3, kD_ps_e26290c4, 58, kV_ps_e26290c4, 0, kT_ps_e26290c4, 10, 60, 58, 0, SPV_(GPU_ESCENA_PS_E26290C4_SPV), SPVB_(GPU_ESCENA_PS_E26290C4_SPV), 0x3f}, // ps e26290c499bf27e5
     {0xe34eb189ce3af4c5ull, 582, kP_ps_e34eb189, 4, kD_ps_e34eb189, 26, kV_ps_e34eb189, 1, kT_ps_e34eb189, 12, 60, 58, 0, SPV_(GPU_ESCENA_PS_E34EB189_SPV), SPVB_(GPU_ESCENA_PS_E34EB189_SPV), 0x3f}, // ps e34eb189ce3af4c5
     {0xe6e4a35883df6036ull, 788, kP_ps_e6e4a358, 3, kD_ps_e6e4a358, 55, kV_ps_e6e4a358, 0, kT_ps_e6e4a358, 8, 56, 55, 0, SPV_(GPU_ESCENA_PS_E6E4A358_SPV), SPVB_(GPU_ESCENA_PS_E6E4A358_SPV), 0x3f}, // ps e6e4a35883df6036
     {0xe951a81af977f43eull, 744, kP_ps_e951a81a, 3, kD_ps_e951a81a, 44, kV_ps_e951a81a, 0, kT_ps_e951a81a, 4, 48, 44, 0, SPV_(GPU_ESCENA_PS_E951A81A_SPV), SPVB_(GPU_ESCENA_PS_E951A81A_SPV), 0x3f}, // ps e951a81af977f43e
@@ -769,111 +783,113 @@ inline constexpr Prog kProgs[] = {
     {0xf6ff8800b0cdfc76ull, 510, kP_vs_f6ff8800, 4, kD_vs_f6ff8800, 31, kV_vs_f6ff8800, 7, kT_vs_f6ff8800, 0, 84, 80, 6, SPV_(GPU_ESCENA_VS_F6FF8800_SPV), SPVB_(GPU_ESCENA_VS_F6FF8800_SPV), 0x0}, // vs f6ff8800b0cdfc76
     {0xfab38ae6cd9122eaull, 250, kP_vs_fab38ae6, 4, kD_vs_fab38ae6, 31, kV_vs_fab38ae6, 6, kT_vs_fab38ae6, 0, 80, 76, 5, SPV_(GPU_ESCENA_VS_FAB38AE6_SPV), SPVB_(GPU_ESCENA_VS_FAB38AE6_SPV), 0x0}, // vs fab38ae6cd9122ea
 };
-inline constexpr uint32_t ProgsN = 107;
+inline constexpr uint32_t ProgsN = 109;
 struct Par { uint64_t vs, ps; uint8_t vi, pi; };
 inline constexpr Par kPares[] = {
-    {0x02141df2d7095667ull, 0x3ab9aab6c6e453a8ull, 83, 19}, // b15b, 3020880 draws en el log
-    {0x701c81c76d68a772ull, 0x8a91c79862ab7cf9ull, 94, 46}, // b15b, 2144451 draws en el log
-    {0x02141df2d7095667ull, 0x7060f8c0688bc6cdull, 83, 39}, // b15b, 2042220 draws en el log
-    {0x02141df2d7095667ull, 0xbdbb42aa8adcf8b3ull, 83, 64}, // b35b, 1270785 draws en el log
-    {0x6f21e0295b16db87ull, 0x693771979822e702ull, 93, 37}, // b35b, 1207995 draws en el log
-    {0xf19b3abebdceb91full, 0x5ce352f6230a9c09ull, 104, 29}, // b15b, 1114574 draws en el log
-    {0xbd5db1a6f2fda561ull, 0x8c1465c85a4e7707ull, 101, 47}, // b15b, 1002543 draws en el log
-    {0x1ce3a015332382b6ull, 0xdd82a13689526371ull, 85, 73}, // b15b, 997130 draws en el log
-    {0x701c81c76d68a772ull, 0xb4dfa3ee6cfb710dull, 94, 61}, // b15b, 936033 draws en el log
-    {0xab2ce2e6bbd6cd81ull, 0xeb05d697a9a397baull, 100, 79}, // b15b, 902551 draws en el log
-    {0x02141df2d7095667ull, 0x2d6edca10f0add46ull, 83, 11}, // b15b, 820985 draws en el log
-    {0x701c81c76d68a772ull, 0xd13d086f9764624cull, 94, 71}, // b15b, 776465 draws en el log
-    {0x3d54893fd90d18eeull, 0x8a91c79862ab7cf9ull, 88, 46}, // b15b, 709829 draws en el log
-    {0x02141df2d7095667ull, 0x81e7fa2d8b2d5cc3ull, 83, 45}, // b35b, 688681 draws en el log
-    {0x02141df2d7095667ull, 0x81e7fa2d8b2d5cc3ull, 83, 45}, // b15b, 578591 draws en el log
-    {0x1ce3a015332382b6ull, 0x97ff5cd58c1114e1ull, 85, 50}, // b35b, 532933 draws en el log
-    {0x02141df2d7095667ull, 0xe34eb189ce3af4c5ull, 83, 74}, // b15b, 447191 draws en el log
-    {0x1ce3a015332382b6ull, 0xbefcd0c98a006ddaull, 85, 66}, // b35b, 426198 draws en el log
-    {0x1ce3a015332382b6ull, 0x97ff5cd58c1114e1ull, 85, 50}, // b15b, 353646 draws en el log
-    {0x02141df2d7095667ull, 0xa117a07b1ea0c651ull, 83, 55}, // b15b, 334597 draws en el log
-    {0x701c81c76d68a772ull, 0x0fa76dcdd446b76dull, 94, 4}, // b15b, 324021 draws en el log
-    {0xf19b3abebdceb91full, 0x3fa7a31c4ecd9f62ull, 104, 20}, // b15b, 303243 draws en el log
-    {0x247091cbd6abf5acull, 0x7750b0ace46d81e3ull, 86, 40}, // b15b, 274920 draws en el log
-    {0x82dabad5b4c5c05full, 0xaf91c3027c8274c0ull, 97, 59}, // b15b, 274920 draws en el log
-    {0x1ce3a015332382b6ull, 0xec65ab85897233d0ull, 85, 81}, // b15b, 256085 draws en el log
-    {0x650171125f72a8b8ull, 0xbe19ab578e431d63ull, 91, 65}, // b15b, 223631 draws en el log
-    {0x247091cbd6abf5acull, 0x8c1465c85a4e7707ull, 86, 47}, // b15b, 206038 draws en el log
-    {0x1ce3a015332382b6ull, 0xb5d856ab6804285bull, 85, 62}, // b15b, 189000 draws en el log
-    {0x82dabad5b4c5c05full, 0x5d8eb752206f6fbdull, 97, 30}, // b15b, 188522 draws en el log
-    {0x687892241b441c48ull, 0x8027de8779211db4ull, 92, 44}, // b15b, 187261 draws en el log
-    {0x02141df2d7095667ull, 0x9cb2f0666bb11bc3ull, 83, 52}, // b15b, 186307 draws en el log
-    {0x650171125f72a8b8ull, 0x9cec60315478b655ull, 91, 53}, // b35b, 183403 draws en el log
-    {0x7c09bd10c9429f02ull, 0x43169f2c2550ccd7ull, 96, 21}, // b35b, 160910 draws en el log
-    {0x687892241b441c48ull, 0x7811cd55ff656e70ull, 92, 41}, // b15b, 160122 draws en el log
-    {0x247091cbd6abf5acull, 0x624cb8b59c63953bull, 86, 33}, // b15b, 160122 draws en el log
-    {0x650171125f72a8b8ull, 0x7060f8c0688bc6cdull, 91, 39}, // b15b, 159718 draws en el log
-    {0x7c09bd10c9429f02ull, 0x2ec6fb6b79e0fd33ull, 96, 12}, // b35b, 127362 draws en el log
-    {0x1ce3a015332382b6ull, 0xbefcd0c98a006ddaull, 85, 66}, // b15b, 117142 draws en el log
-    {0xfab38ae6cd9122eaull, 0x8c3b18ff89876b38ull, 106, 48}, // b15b, 103315 draws en el log
-    {0xf6ff8800b0cdfc76ull, 0x4ecdc9e367e9a07aull, 105, 25}, // b35b, 99599 draws en el log
-    {0xab2ce2e6bbd6cd81ull, 0xc345553b8e046eacull, 100, 68}, // b15b, 99368 draws en el log
-    {0x82dabad5b4c5c05full, 0x693771979822e702ull, 97, 37}, // b35b, 96403 draws en el log
-    {0xd9084c294d5e79cfull, 0x022fef50e55ad48bull, 103, 0}, // b15b, 93480 draws en el log
-    {0x247091cbd6abf5acull, 0x2aeba283bac38704ull, 86, 10}, // b15b, 89972 draws en el log
-    {0x701c81c76d68a772ull, 0x4961813ef7eac284ull, 94, 23}, // b15b, 89963 draws en el log
-    {0x650171125f72a8b8ull, 0xcbe32b144e402536ull, 91, 70}, // b15b, 88039 draws en el log
-    {0x1ce3a015332382b6ull, 0xec30e150854ffa60ull, 85, 80}, // b15b, 78573 draws en el log
-    {0x1ce3a015332382b6ull, 0x6149f4b7d4592cfeull, 85, 32}, // b15b, 73666 draws en el log
-    {0x1ce3a015332382b6ull, 0xb1ece3612feb0188ull, 85, 60}, // b15b, 71495 draws en el log
-    {0x3c6eb0639ace5768ull, 0x78a2a08b044c7d8aull, 87, 42}, // b15b, 68481 draws en el log
-    {0x82dabad5b4c5c05full, 0x693771979822e702ull, 97, 37}, // b15b, 64066 draws en el log
-    {0x247091cbd6abf5acull, 0x0c6fa3b2c1f412b4ull, 86, 2}, // b15b, 62965 draws en el log
-    {0x650171125f72a8b8ull, 0xc039a48e10a4e023ull, 91, 67}, // b15b, 61757 draws en el log
-    {0x650171125f72a8b8ull, 0x3ab9aab6c6e453a8ull, 91, 19}, // b15b, 59872 draws en el log
-    {0x1ce3a015332382b6ull, 0x339fb3e23b7f47c9ull, 85, 17}, // b15b, 57012 draws en el log
-    {0x247091cbd6abf5acull, 0xea80755d93bde018ull, 86, 78}, // b15b, 54828 draws en el log
-    {0x9ded19b588540a3aull, 0xd648c07528912fffull, 99, 72}, // b15b, 54324 draws en el log
-    {0x247091cbd6abf5acull, 0x653a4617bbef3587ull, 86, 35}, // b15b, 45728 draws en el log
-    {0xab2ce2e6bbd6cd81ull, 0xa0e0c6606da95f57ull, 100, 54}, // b15b, 44849 draws en el log
-    {0x71d8248c241bff8aull, 0x63c585b3e739c989ull, 95, 34}, // b15b, 39288 draws en el log
-    {0x6f21e0295b16db87ull, 0x693771979822e702ull, 93, 37}, // b15b, 38550 draws en el log
-    {0xab2ce2e6bbd6cd81ull, 0x101cebb271aafb5aull, 100, 5}, // b15b, 38525 draws en el log
-    {0x650171125f72a8b8ull, 0xe34eb189ce3af4c5ull, 91, 74}, // b15b, 36042 draws en el log
-    {0x247091cbd6abf5acull, 0x1bd3f3bddd8f484eull, 86, 7}, // b15b, 27414 draws en el log
-    {0x247091cbd6abf5acull, 0xa8e4594efb9fe991ull, 86, 57}, // b15b, 27414 draws en el log
-    {0x247091cbd6abf5acull, 0x479feb8210f1c377ull, 86, 22}, // b15b, 27414 draws en el log
-    {0xbe23667464373085ull, 0xe951a81af977f43eull, 102, 76}, // b15b, 26640 draws en el log
-    {0x247091cbd6abf5acull, 0x5e60be4edcf58ef6ull, 86, 31}, // b15b, 23639 draws en el log
-    {0x247091cbd6abf5acull, 0x7f471ab792dae9caull, 86, 43}, // b15b, 23362 draws en el log
-    {0xbd5db1a6f2fda561ull, 0xffbad51ea327aa8cull, 101, 82}, // b35b, 22795 draws en el log
-    {0x247091cbd6abf5acull, 0x66f1a46c0bb360a0ull, 86, 36}, // b15b, 20916 draws en el log
-    {0x247091cbd6abf5acull, 0x334448030809eedfull, 86, 16}, // b15b, 20916 draws en el log
-    {0x247091cbd6abf5acull, 0x4b763fb69c05e319ull, 86, 24}, // b15b, 20409 draws en el log
-    {0xfab38ae6cd9122eaull, 0x3262ecb0b5cecbf6ull, 106, 15}, // b15b, 19644 draws en el log
-    {0xfab38ae6cd9122eaull, 0x18f4d81108c7d018ull, 106, 6}, // b15b, 19644 draws en el log
-    {0x050c22b24fb78c6aull, 0x35aa8b863dbcae32ull, 84, 18}, // b15b, 19644 draws en el log
-    {0x02141df2d7095667ull, 0xcbe32b144e402536ull, 83, 70}, // b15b, 19362 draws en el log
-    {0x1ce3a015332382b6ull, 0x3225f6de71cc1991ull, 85, 14}, // b15b, 18704 draws en el log
-    {0x9bac8ec6d8970cabull, 0x6e9b9bdf94525063ull, 98, 38}, // b35b, 17539 draws en el log
-    {0xfab38ae6cd9122eaull, 0xbefcd0c98a006ddaull, 106, 66}, // b15b, 16201 draws en el log
-    {0x701c81c76d68a772ull, 0x5906ba4566e7bc03ull, 94, 27}, // b15b, 15583 draws en el log
-    {0x560fab281faf231eull, 0x1c56111301df75c3ull, 89, 8}, // b15b, 10460 draws en el log
-    {0x650171125f72a8b8ull, 0x81e7fa2d8b2d5cc3ull, 91, 45}, // b35b, 10241 draws en el log
-    {0xfab38ae6cd9122eaull, 0xb7248bb99186a495ull, 106, 63}, // b15b, 10128 draws en el log
-    {0x701c81c76d68a772ull, 0x9b2a02de28b618dfull, 94, 51}, // b15b, 10058 draws en el log
-    {0x701c81c76d68a772ull, 0xa459a5082d2a8df8ull, 94, 56}, // b15b, 9979 draws en el log
-    {0x701c81c76d68a772ull, 0xe9aab451080b1551ull, 94, 77}, // b15b, 9335 draws en el log
-    {0x650171125f72a8b8ull, 0xa117a07b1ea0c651ull, 91, 55}, // b15b, 7395 draws en el log
-    {0x82dabad5b4c5c05full, 0xe6e4a35883df6036ull, 97, 75}, // b15b, 7322 draws en el log
-    {0xfab38ae6cd9122eaull, 0xbefcd0c98a006ddaull, 106, 66}, // b35b, 7100 draws en el log
-    {0x1ce3a015332382b6ull, 0x0c4ed83f78366139ull, 85, 1}, // b15b, 3356 draws en el log
-    {0x6155fbf8b60e3f9aull, 0xc5d109b9c4fdd76aull, 90, 69}, // b35b, 3174 draws en el log
-    {0x701c81c76d68a772ull, 0x537c5d761c203972ull, 94, 26}, // b15b, 2826 draws en el log
-    {0x247091cbd6abf5acull, 0x8cf9ce26d7042fcaull, 86, 49}, // b15b, 2609 draws en el log
-    {0x247091cbd6abf5acull, 0x0eb99f974a2da25aull, 86, 3}, // b15b, 2608 draws en el log
-    {0x650171125f72a8b8ull, 0x81e7fa2d8b2d5cc3ull, 91, 45}, // b15b, 2296 draws en el log
-    {0xfab38ae6cd9122eaull, 0x30fdab2ffc3f5920ull, 106, 13}, // b15b, 1310 draws en el log
-    {0x560fab281faf231eull, 0x1f3cea5fa3e08920ull, 89, 9}, // b15b, 1213 draws en el log
-    {0x247091cbd6abf5acull, 0x5a3a134f0603384dull, 86, 28}, // b15b, 612 draws en el log
-    {0x701c81c76d68a772ull, 0xaa6b374ea5200de5ull, 94, 58}, // b15b, 420 draws en el log
+    {0x02141df2d7095667ull, 0x3ab9aab6c6e453a8ull, 85, 19}, // b15b, 3116529 draws en el log
+    {0x701c81c76d68a772ull, 0x8a91c79862ab7cf9ull, 96, 46}, // b15b, 2408408 draws en el log
+    {0x02141df2d7095667ull, 0x7060f8c0688bc6cdull, 85, 39}, // b15b, 2150347 draws en el log
+    {0x02141df2d7095667ull, 0xbdbb42aa8adcf8b3ull, 85, 64}, // b35b, 1365123 draws en el log
+    {0xf19b3abebdceb91full, 0x5ce352f6230a9c09ull, 106, 29}, // b15b, 1268410 draws en el log
+    {0x6f21e0295b16db87ull, 0x693771979822e702ull, 95, 37}, // b35b, 1246954 draws en el log
+    {0x701c81c76d68a772ull, 0xb4dfa3ee6cfb710dull, 96, 61}, // b15b, 1111310 draws en el log
+    {0xbd5db1a6f2fda561ull, 0x8c1465c85a4e7707ull, 103, 47}, // b15b, 1084931 draws en el log
+    {0xab2ce2e6bbd6cd81ull, 0xeb05d697a9a397baull, 102, 81}, // b15b, 1076048 draws en el log
+    {0x1ce3a015332382b6ull, 0xdd82a13689526371ull, 87, 74}, // b15b, 1055603 draws en el log
+    {0x02141df2d7095667ull, 0x2d6edca10f0add46ull, 85, 11}, // b15b, 835650 draws en el log
+    {0x701c81c76d68a772ull, 0xd13d086f9764624cull, 96, 72}, // b15b, 834806 draws en el log
+    {0x3d54893fd90d18eeull, 0x8a91c79862ab7cf9ull, 90, 46}, // b15b, 760438 draws en el log
+    {0x02141df2d7095667ull, 0x81e7fa2d8b2d5cc3ull, 85, 45}, // b35b, 688681 draws en el log
+    {0x02141df2d7095667ull, 0x81e7fa2d8b2d5cc3ull, 85, 45}, // b15b, 648477 draws en el log
+    {0x1ce3a015332382b6ull, 0x97ff5cd58c1114e1ull, 87, 50}, // b35b, 532933 draws en el log
+    {0x02141df2d7095667ull, 0xe34eb189ce3af4c5ull, 85, 76}, // b15b, 487717 draws en el log
+    {0x1ce3a015332382b6ull, 0xbefcd0c98a006ddaull, 87, 66}, // b35b, 458835 draws en el log
+    {0x1ce3a015332382b6ull, 0x97ff5cd58c1114e1ull, 87, 50}, // b15b, 399051 draws en el log
+    {0x247091cbd6abf5acull, 0x7750b0ace46d81e3ull, 88, 40}, // b15b, 363250 draws en el log
+    {0x82dabad5b4c5c05full, 0xaf91c3027c8274c0ull, 99, 59}, // b15b, 363250 draws en el log
+    {0x701c81c76d68a772ull, 0x0fa76dcdd446b76dull, 96, 4}, // b15b, 354327 draws en el log
+    {0x02141df2d7095667ull, 0xa117a07b1ea0c651ull, 85, 55}, // b15b, 339376 draws en el log
+    {0xf19b3abebdceb91full, 0x3fa7a31c4ecd9f62ull, 106, 20}, // b15b, 319940 draws en el log
+    {0x650171125f72a8b8ull, 0xbe19ab578e431d63ull, 93, 65}, // b15b, 287997 draws en el log
+    {0x1ce3a015332382b6ull, 0xec65ab85897233d0ull, 87, 83}, // b15b, 256085 draws en el log
+    {0x247091cbd6abf5acull, 0x8c1465c85a4e7707ull, 88, 47}, // b15b, 243015 draws en el log
+    {0x82dabad5b4c5c05full, 0x5d8eb752206f6fbdull, 99, 30}, // b15b, 241881 draws en el log
+    {0x650171125f72a8b8ull, 0x9cec60315478b655ull, 93, 53}, // b35b, 236762 draws en el log
+    {0x687892241b441c48ull, 0x8027de8779211db4ull, 94, 44}, // b15b, 210232 draws en el log
+    {0x650171125f72a8b8ull, 0x7060f8c0688bc6cdull, 93, 39}, // b15b, 207186 draws en el log
+    {0x1ce3a015332382b6ull, 0xb5d856ab6804285bull, 87, 62}, // b15b, 189000 draws en el log
+    {0x02141df2d7095667ull, 0x9cb2f0666bb11bc3ull, 85, 52}, // b15b, 186307 draws en el log
+    {0x687892241b441c48ull, 0x7811cd55ff656e70ull, 94, 41}, // b15b, 179940 draws en el log
+    {0x247091cbd6abf5acull, 0x624cb8b59c63953bull, 88, 33}, // b15b, 179940 draws en el log
+    {0x7c09bd10c9429f02ull, 0x43169f2c2550ccd7ull, 98, 21}, // b35b, 175152 draws en el log
+    {0xfab38ae6cd9122eaull, 0x8c3b18ff89876b38ull, 108, 48}, // b15b, 136948 draws en el log
+    {0x7c09bd10c9429f02ull, 0x2ec6fb6b79e0fd33ull, 98, 12}, // b35b, 127362 draws en el log
+    {0x82dabad5b4c5c05full, 0x693771979822e702ull, 99, 37}, // b35b, 124517 draws en el log
+    {0x650171125f72a8b8ull, 0xcbe32b144e402536ull, 93, 71}, // b15b, 121672 draws en el log
+    {0x1ce3a015332382b6ull, 0xbefcd0c98a006ddaull, 87, 66}, // b15b, 117142 draws en el log
+    {0xab2ce2e6bbd6cd81ull, 0xc345553b8e046eacull, 102, 68}, // b15b, 114875 draws en el log
+    {0xd9084c294d5e79cfull, 0x022fef50e55ad48bull, 105, 0}, // b15b, 110166 draws en el log
+    {0x247091cbd6abf5acull, 0x2aeba283bac38704ull, 88, 10}, // b15b, 105423 draws en el log
+    {0x701c81c76d68a772ull, 0x4961813ef7eac284ull, 96, 23}, // b15b, 105420 draws en el log
+    {0xf6ff8800b0cdfc76ull, 0x4ecdc9e367e9a07aull, 107, 25}, // b35b, 99599 draws en el log
+    {0x1ce3a015332382b6ull, 0xec30e150854ffa60ull, 87, 82}, // b15b, 88949 draws en el log
+    {0x1ce3a015332382b6ull, 0x6149f4b7d4592cfeull, 87, 32}, // b15b, 84007 draws en el log
+    {0x3c6eb0639ace5768ull, 0x78a2a08b044c7d8aull, 89, 42}, // b15b, 82683 draws en el log
+    {0x1ce3a015332382b6ull, 0xb1ece3612feb0188ull, 87, 60}, // b15b, 71495 draws en el log
+    {0x247091cbd6abf5acull, 0xea80755d93bde018ull, 88, 80}, // b15b, 70152 draws en el log
+    {0x247091cbd6abf5acull, 0x0c6fa3b2c1f412b4ull, 88, 2}, // b15b, 68932 draws en el log
+    {0x82dabad5b4c5c05full, 0x693771979822e702ull, 99, 37}, // b15b, 64066 draws en el log
+    {0x9ded19b588540a3aull, 0xd648c07528912fffull, 101, 73}, // b15b, 62992 draws en el log
+    {0x650171125f72a8b8ull, 0xc039a48e10a4e023ull, 93, 67}, // b15b, 61757 draws en el log
+    {0x650171125f72a8b8ull, 0x3ab9aab6c6e453a8ull, 93, 19}, // b15b, 59872 draws en el log
+    {0x1ce3a015332382b6ull, 0x339fb3e23b7f47c9ull, 87, 17}, // b15b, 57012 draws en el log
+    {0x71d8248c241bff8aull, 0x63c585b3e739c989ull, 97, 34}, // b15b, 54778 draws en el log
+    {0xab2ce2e6bbd6cd81ull, 0xa0e0c6606da95f57ull, 102, 54}, // b15b, 50791 draws en el log
+    {0x650171125f72a8b8ull, 0xe34eb189ce3af4c5ull, 93, 76}, // b15b, 47579 draws en el log
+    {0x247091cbd6abf5acull, 0x653a4617bbef3587ull, 88, 35}, // b15b, 45728 draws en el log
+    {0x6f21e0295b16db87ull, 0x693771979822e702ull, 95, 37}, // b15b, 38550 draws en el log
+    {0xab2ce2e6bbd6cd81ull, 0x101cebb271aafb5aull, 102, 5}, // b15b, 38525 draws en el log
+    {0x247091cbd6abf5acull, 0x1bd3f3bddd8f484eull, 88, 7}, // b15b, 35076 draws en el log
+    {0x247091cbd6abf5acull, 0xa8e4594efb9fe991ull, 88, 57}, // b15b, 35076 draws en el log
+    {0x247091cbd6abf5acull, 0x479feb8210f1c377ull, 88, 22}, // b15b, 35076 draws en el log
+    {0x247091cbd6abf5acull, 0x5e60be4edcf58ef6ull, 88, 31}, // b15b, 31301 draws en el log
+    {0x247091cbd6abf5acull, 0x7f471ab792dae9caull, 88, 43}, // b15b, 28934 draws en el log
+    {0x9bac8ec6d8970cabull, 0x6e9b9bdf94525063ull, 100, 38}, // b35b, 28625 draws en el log
+    {0xbd5db1a6f2fda561ull, 0xffbad51ea327aa8cull, 103, 84}, // b35b, 28572 draws en el log
+    {0xfab38ae6cd9122eaull, 0x3262ecb0b5cecbf6ull, 108, 15}, // b15b, 27389 draws en el log
+    {0xfab38ae6cd9122eaull, 0x18f4d81108c7d018ull, 108, 6}, // b15b, 27389 draws en el log
+    {0x050c22b24fb78c6aull, 0x35aa8b863dbcae32ull, 86, 18}, // b15b, 27389 draws en el log
+    {0xbe23667464373085ull, 0xe951a81af977f43eull, 104, 78}, // b15b, 26640 draws en el log
+    {0x247091cbd6abf5acull, 0x66f1a46c0bb360a0ull, 88, 36}, // b15b, 26106 draws en el log
+    {0x247091cbd6abf5acull, 0x334448030809eedfull, 88, 16}, // b15b, 26106 draws en el log
+    {0x247091cbd6abf5acull, 0x4b763fb69c05e319ull, 88, 24}, // b15b, 20409 draws en el log
+    {0x701c81c76d68a772ull, 0x5906ba4566e7bc03ull, 96, 27}, // b15b, 19732 draws en el log
+    {0x02141df2d7095667ull, 0xcbe32b144e402536ull, 85, 71}, // b15b, 19362 draws en el log
+    {0x1ce3a015332382b6ull, 0x3225f6de71cc1991ull, 87, 14}, // b15b, 18704 draws en el log
+    {0xfab38ae6cd9122eaull, 0xbefcd0c98a006ddaull, 108, 66}, // b15b, 16201 draws en el log
+    {0x650171125f72a8b8ull, 0x81e7fa2d8b2d5cc3ull, 93, 45}, // b35b, 15819 draws en el log
+    {0x701c81c76d68a772ull, 0xa459a5082d2a8df8ull, 96, 56}, // b15b, 14092 draws en el log
+    {0x701c81c76d68a772ull, 0xe9aab451080b1551ull, 96, 79}, // b15b, 13817 draws en el log
+    {0x1ce3a015332382b6ull, 0x0c4ed83f78366139ull, 87, 1}, // b15b, 11457 draws en el log
+    {0x560fab281faf231eull, 0x1c56111301df75c3ull, 91, 8}, // b15b, 10460 draws en el log
+    {0xfab38ae6cd9122eaull, 0xb7248bb99186a495ull, 108, 63}, // b15b, 10128 draws en el log
+    {0x701c81c76d68a772ull, 0x9b2a02de28b618dfull, 96, 51}, // b15b, 10058 draws en el log
+    {0x6155fbf8b60e3f9aull, 0xc5d109b9c4fdd76aull, 92, 69}, // b35b, 8744 draws en el log
+    {0x650171125f72a8b8ull, 0xa117a07b1ea0c651ull, 93, 55}, // b15b, 7395 draws en el log
+    {0x82dabad5b4c5c05full, 0xe6e4a35883df6036ull, 99, 77}, // b15b, 7322 draws en el log
+    {0xfab38ae6cd9122eaull, 0xbefcd0c98a006ddaull, 108, 66}, // b35b, 7100 draws en el log
+    {0xf19b3abebdceb91full, 0xe26290c499bf27e5ull, 106, 75}, // b15b, 5054 draws en el log
+    {0xf19b3abebdceb91full, 0xcabd8595c1990a77ull, 106, 70}, // b15b, 3918 draws en el log
+    {0x701c81c76d68a772ull, 0x537c5d761c203972ull, 96, 26}, // b15b, 2826 draws en el log
+    {0x247091cbd6abf5acull, 0x8cf9ce26d7042fcaull, 88, 49}, // b15b, 2609 draws en el log
+    {0x247091cbd6abf5acull, 0x0eb99f974a2da25aull, 88, 3}, // b15b, 2608 draws en el log
+    {0x650171125f72a8b8ull, 0x81e7fa2d8b2d5cc3ull, 93, 45}, // b15b, 2296 draws en el log
+    {0xfab38ae6cd9122eaull, 0x30fdab2ffc3f5920ull, 108, 13}, // b15b, 1310 draws en el log
+    {0x560fab281faf231eull, 0x1f3cea5fa3e08920ull, 91, 9}, // b15b, 1213 draws en el log
+    {0x247091cbd6abf5acull, 0x5a3a134f0603384dull, 88, 28}, // b15b, 612 draws en el log
+    {0x701c81c76d68a772ull, 0xaa6b374ea5200de5ull, 96, 58}, // b15b, 420 draws en el log
 };
-inline constexpr uint32_t ParesN = 100;
+inline constexpr uint32_t ParesN = 102;
 #undef SPV_
 #undef SPVB_
 } // namespace EscenaPuraT

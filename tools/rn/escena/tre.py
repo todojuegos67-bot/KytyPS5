@@ -420,7 +420,7 @@ class TrE:
         w('void %s() {' % fn)
         w('\tuint ' + ', '.join('v%d = 0u' % k for k in range(80)) + ';')
         w('\tuint ' + ', '.join('s%d = 0u' % k for k in range(108)) + ';')
-        w('\tbool ex = true;')
+        w('\tbool ex = esc_exec_vivo();' if s.stage == 'vs' else '\tbool ex = true;')
         w('\tbool ' + ', '.join('m%d = false' % k for k in range(0, 108, 2)) + ';')
         if s.stage == 'vs':
             w('\tv5 = uint(gl_VertexIndex);')
@@ -528,7 +528,7 @@ class TrE:
             return ['%s = %s; %s' % (s.mask_name(o[0]), s.mask_name(o[1]), cm)]
         if op == 's_wqm_b64':
             assert o[0] == 'exec' and o[1] == 'exec'
-            return ['ex = true; %s' % cm]
+            return ['ex = esc_exec_vivo(); %s' % cm]
         if op == 's_and_saveexec_b64':
             return ['%s = ex; ex = ex && %s; %s' % (s.mask_name(o[0]), s.mask_name(o[1]), cm)]
         if op == 's_andn2_b64':

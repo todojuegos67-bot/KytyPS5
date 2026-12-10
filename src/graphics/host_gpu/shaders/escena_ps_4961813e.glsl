@@ -33,7 +33,7 @@ void esc_main() {
 	// 22: s_load_dword s80, s[62:63], 0x140
 	s80 = ubo(15);
 	m64 = ex; // 23: s_mov_b64 s[64:65], exec
-	ex = true; // 24: s_wqm_b64 exec, exec
+	ex = esc_exec_vivo(); // 24: s_wqm_b64 exec, exec
 	if (ex) v6 = imov(1, 1, 2); // 25: v_interp_mov_f32_e32 v6, p0, attr1.y
 	if (ex) v8 = imov(1, 1, 0); // 26: v_interp_mov_f32_e32 v8, p10, attr1.y
 	if (ex) v5 = imov(1, 2, 2); // 27: v_interp_mov_f32_e32 v5, p0, attr1.z

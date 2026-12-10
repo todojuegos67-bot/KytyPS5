@@ -7,7 +7,7 @@ void esc_main() {
 	v0 = U(gl_BaryCoordEXT.x); v1 = U(gl_BaryCoordEXT.y); v2 = U(gl_FragCoord.x); v3 = U(gl_FragCoord.y);
 	v4 = gl_FrontFacing ? 1u : 0u;
 	m24 = ex; // 5: s_mov_b64 s[24:25], exec
-	ex = true; // 6: s_wqm_b64 exec, exec
+	ex = esc_exec_vivo(); // 6: s_wqm_b64 exec, exec
 	if (ex) v9 = imov(4, 0, 2); // 9: v_interp_mov_f32_e32 v9, p0, attr4.x
 	if (ex) v8 = imov(4, 0, 0); // 10: v_interp_mov_f32_e32 v8, p10, attr4.x
 	if (ex) v10 = imov(4, 1, 2); // 11: v_interp_mov_f32_e32 v10, p0, attr4.y

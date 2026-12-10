@@ -35,7 +35,7 @@ void esc_main() {
 	// 23: s_load_dword s57, s[44:45], 0x140
 	s57 = ubo(15);
 	m46 = ex; // 24: s_mov_b64 s[46:47], exec
-	ex = true; // 25: s_wqm_b64 exec, exec
+	ex = esc_exec_vivo(); // 25: s_wqm_b64 exec, exec
 	// 27: s_load_dwordx2 s[0:1], s[48:49], 0x6b4
 	s0 = ubo(16);
 	s1 = ubo(17);

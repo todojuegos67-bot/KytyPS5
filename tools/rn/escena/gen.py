@@ -153,6 +153,7 @@ cabecera = '''#version 450
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_spirv_intrinsics : require
 #extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_ballot : require
 %s
 // (como el emulador, spirvEmitterModule.cpp: SignedZeroInfNanPreserve 32)
 spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
@@ -233,11 +234,11 @@ uint imov(int a, int c, int mode) {
 uint iattr(int a, int c) {
 	if (!apv(a)) return U(asmooth(a, c)); // (entrada interpolada normal, como el emulador)
 	if (aflat(a)) return U(aval(a, 0, c));
-	precise float s0 = aval(a, 0, c) * gl_BaryCoordEXT.x;
-	precise float s1 = aval(a, 1, c) * gl_BaryCoordEXT.y;
-	precise float s01 = s0 + s1;
-	precise float s2 = aval(a, 2, c) * gl_BaryCoordEXT.z;
-	precise float r = s01 + s2;
+	float s0 = aval(a, 0, c) * gl_BaryCoordEXT.x;
+	float s1 = aval(a, 1, c) * gl_BaryCoordEXT.y;
+	float s01 = s0 + s1;
+	float s2 = aval(a, 2, c) * gl_BaryCoordEXT.z;
+	float r = s01 + s2;
 	return U(r);
 }''' % ('\n'.join(cases_v), '\n'.join(cases_s), ' || '.join('a == %d' % a for a in sorted(tp.attr_use) if EP[a] in pv) or 'false',
          ' || '.join('a == %d' % a for a in custom) or 'false', ' || '.join('a == %d' % a for a in flat) or 'false')

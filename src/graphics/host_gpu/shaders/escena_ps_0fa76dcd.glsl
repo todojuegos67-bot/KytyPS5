@@ -6,7 +6,7 @@ void esc_main() {
 	bool m0 = false, m2 = false, m4 = false, m6 = false, m8 = false, m10 = false, m12 = false, m14 = false, m16 = false, m18 = false, m20 = false, m22 = false, m24 = false, m26 = false, m28 = false, m30 = false, m32 = false, m34 = false, m36 = false, m38 = false, m40 = false, m42 = false, m44 = false, m46 = false, m48 = false, m50 = false, m52 = false, m54 = false, m56 = false, m58 = false, m60 = false, m62 = false, m64 = false, m66 = false, m68 = false, m70 = false, m72 = false, m74 = false, m76 = false, m78 = false, m80 = false, m82 = false, m84 = false, m86 = false, m88 = false, m90 = false, m92 = false, m94 = false, m96 = false, m98 = false, m100 = false, m102 = false, m104 = false, m106 = false;
 	v0 = U(gl_BaryCoordEXT.x); v1 = U(gl_BaryCoordEXT.y); v2 = U(gl_FragCoord.x); v3 = U(gl_FragCoord.y);
 	m52 = ex; // 6: s_mov_b64 s[52:53], exec
-	ex = true; // 7: s_wqm_b64 exec, exec
+	ex = esc_exec_vivo(); // 7: s_wqm_b64 exec, exec
 	if (ex) v12 = imov(1, 3, 2); // 10: v_interp_mov_f32_e32 v12, p0, attr1.w
 	if (ex) v5 = imov(1, 3, 1); // 11: v_interp_mov_f32_e32 v5, p20, attr1.w
 	if (ex) v31 = imov(1, 2, 2); // 12: v_interp_mov_f32_e32 v31, p0, attr1.z

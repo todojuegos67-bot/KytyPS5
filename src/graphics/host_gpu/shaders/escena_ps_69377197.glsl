@@ -19,7 +19,7 @@ void esc_main() {
 	// 17: s_load_dword s58, s[50:51], 0xc8
 	s58 = ubo(6);
 	m60 = ex; // 18: s_mov_b64 s[60:61], exec
-	ex = true; // 19: s_wqm_b64 exec, exec
+	ex = esc_exec_vivo(); // 19: s_wqm_b64 exec, exec
 	// 20: s_load_dword s56, s[32:33], 0x300
 	s56 = ubo(7);
 	if (ex) v12 = imov(1, 2, 1); // 21: v_interp_mov_f32_e32 v12, p20, attr1.z

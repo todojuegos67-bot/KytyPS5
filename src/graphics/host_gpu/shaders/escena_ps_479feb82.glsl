@@ -13,7 +13,7 @@ void esc_main() {
 	// 6: s_load_dword s36, s[40:41], 0x3c
 	s36 = ubo(3);
 	m42 = ex; // 7: s_mov_b64 s[42:43], exec
-	ex = true; // 8: s_wqm_b64 exec, exec
+	ex = esc_exec_vivo(); // 8: s_wqm_b64 exec, exec
 	s24 = 0x00000000u; // 9: s_mov_b32 s24, 0
 	// 11: v_rcp_f32_e32 v4, vcc_lo
 	if (ex) { v4 = U((1.0 / flush(F(s106)))); }

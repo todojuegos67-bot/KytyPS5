@@ -29,7 +29,7 @@ void esc_main() {
 	// 20: s_load_dword s59, s[46:47], 0x120
 	s59 = ubo(12);
 	m44 = ex; // 21: s_mov_b64 s[44:45], exec
-	ex = true; // 22: s_wqm_b64 exec, exec
+	ex = esc_exec_vivo(); // 22: s_wqm_b64 exec, exec
 	// 24: s_load_dword vcc_lo, s[48:49], 0x6b4
 	s106 = ubo(13);
 	if (ex) v31 = imov(1, 2, 2); // 25: v_interp_mov_f32_e32 v31, p0, attr1.z

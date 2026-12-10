@@ -8,7 +8,7 @@ void esc_main() {
 	// 8: s_load_dword s16, s[12:13], 0x20
 	s16 = ubo(0);
 	m2 = ex; // 9: s_mov_b64 s[2:3], exec
-	ex = true; // 10: s_wqm_b64 exec, exec
+	ex = esc_exec_vivo(); // 10: s_wqm_b64 exec, exec
 	if (ex) v8 = imov(1, 1, 2); // 11: v_interp_mov_f32_e32 v8, p0, attr1.y
 	if (ex) v5 = imov(1, 1, 0); // 12: v_interp_mov_f32_e32 v5, p10, attr1.y
 	if (ex) v6 = imov(1, 1, 1); // 13: v_interp_mov_f32_e32 v6, p20, attr1.y
