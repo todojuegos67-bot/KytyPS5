@@ -634,20 +634,20 @@ int g_res_measure = 0; // frames left to time after a render size change (Native
 std::chrono::steady_clock::time_point g_res_last {};
 double g_res_worst = 0.0;
 NRow g_nrows[] = {
-    {"APLICAR", "< APLICAR CAMBIOS > (pulsa izquierda/derecha)", "Pulsa izquierda o derecha en esta fila: aplica de una vez los cambios de esta pestaña, en el orden del lanzador. (Este menú del juego no deja hacer un botón de pulsar X: el juego no avisa al port de esa pulsación.)", kAplicar, 2, nullptr, nullptr, -1, 'a'},
+    {"APLICAR", "< APLICAR CAMBIOS > (pulsa izquierda/derecha)", "Pulsa izquierda o derecha aquí: aplica de una vez los cambios de esta pestaña, en el orden del lanzador.", kAplicar, 2, nullptr, nullptr, -1, 'a'},
     // (modo-ps5) First after APLICAR, so the rows applied after it (the player's own changes) win: then Personalizado.
     {"MODOPS5", "Modo gráfico", "Extremo y PS5 Calidad: 3D 4K. Ultra y Rendimiento 1440p, Optimizado 1080p, bajos 720p. El reescalador lo eliges tú.", kPs5Modes, kPs5ModeCount, &Settings::ps5_mode, nullptr, -1, 'v'},
     {"PANTALLA", "Resolución de pantalla", "Resolución de salida en uso. Se cambia en el lanzador del juego (aquí solo se ve).", nullptr, 0, nullptr, nullptr, -1, 's'},
-    {"REESCALADOR", "Reescalador", "DLSS (NVIDIA RTX), FSR 4, FSR 3.1, XeSS o sin reescalador (TAA del juego). Al momento. SOLO GPU: si el procesador va al límite, casi no sube FPS.", kUpscalers, 5, nullptr, nullptr, -1, 'u'},
+    {"REESCALADOR", "Reescalador", "DLSS (NVIDIA RTX), FSR 4, FSR 3.1, XeSS o sin reescalador (TAA del juego). Al momento. SOLO GPU: con el procesador al límite casi no sube FPS.", kUpscalers, 5, nullptr, nullptr, -1, 'u'},
     {"MODELODLSS", "Modelo DLSS", "auto, K = DLSS 4, L y M = DLSS 4.5 (solo con DLSS). Al momento. SOLO IMAGEN (GPU): no sube FPS.", kDlssPresets, kDlssPresetCount, &Settings::dlss_preset, nullptr, -1, 'p'},
-    {"FRAMEGEN", "Frame generation", "Apagar / encender la generación de fotogramas y su multiplicador, al momento. Si el juego arrancó sin frame generation, se elige en el lanzador (aquí solo se ve). Sube los FPS que ves aunque el procesador vaya al límite, no los del juego.", kFgOnOff, 2, nullptr, nullptr, -1, 'g'},
-    {"SRCALIDAD", "Calidad del reescalado", "Cuánto reescala DLSS, FSR o XeSS: fija la resolución 3D sobre tu Resolución de pantalla. Al momento. SOLO GPU: si el procesador va al límite, casi no sube FPS.", kSrQuality, 6, nullptr, nullptr, -1, 'q'},
+    {"FRAMEGEN", "Frame generation", "Enciende o apaga la generación de fotogramas y su multiplicador, al momento. Si el juego arrancó sin ella, se elige en el lanzador.", kFgOnOff, 2, nullptr, nullptr, -1, 'g'},
+    {"SRCALIDAD", "Calidad del reescalado", "Cuánto reescala DLSS, FSR o XeSS (la resolución 3D sobre la de pantalla). Al momento. SOLO GPU: con el procesador al límite casi no sube FPS.", kSrQuality, 6, nullptr, nullptr, -1, 'q'},
     {"TEXTURAS", "Texturas", "Tamaño de las texturas. Al momento (las de la zona se rehacen poco a poco). SOLO IMAGEN / memoria de vídeo: no sube FPS.", kTextureReduce, kTextureReduceCount, &Settings::texture_reduce, nullptr, -1, 'e'},
-    {"SOMBRAS", "Sombras cercanas", "Las 2 cascadas cercanas del sol (Máximo = las del juego: hasta 6,5 y 20 m; Bajo: 4 y 12 m, sin sombras de focos ni de ambiente; Muy bajo: casi sin sombras). Al momento. Lo lejano va en Sombras lejanas.", kShadows, kShadowCount, &Settings::shadows, nullptr, -1, 'c'},
-    {"SOMBRASLEJ", "Sombras lejanas", "Hasta dónde llegan las sombras del sol (cascadas 2 y 3). De serie: 60 y 250 m. Extremo 160 / 700 m, Ultra 100 / 400, Alto 60 / 250, Medio 45 / 160, Bajo 35 / 100, Muy bajo 30 / 60 (más FPS: menos objetos en las cascadas lejanas). Al momento.", kShadowFarLevels, kShadowFarLevelCount, &Settings::shadows_far, nullptr, -1, 'c'},
-    {"DISTANCIA", "Distancia de dibujado cercana", "SUBE FPS si el procesador va justo. Al momento: el detalle de los modelos (LOD); a menos nivel pasan antes a versiones simples (Bajo = como una imagen de 480 líneas). Lo lejano va en Distancia de dibujado lejana.", kQualities, kQualityCount, &Settings::quality, nullptr, -1, 'c'},
-    {"DISTANCIALEJ", "Distancia de dibujado lejana", "Cuánto tardan en desaparecer los objetos lejanos (franja de fundido). De serie: 15 m. Extremo 60, Ultra 35, Alto 15, Medio 10, Bajo 6 (más FPS: menos objetos lejanos). Al momento. Manda sobre Desvanecimiento.", kFarLevels, kFarLevelCount, &Settings::draw_far, nullptr, -1, 'c'},
-    {"DETALLE", "Detalle", "SUBE FPS (cascadas de sombra). Al momento: cascadas, iluminación de entorno y relieve. El alcance de las sombras va en Sombras cercanas y lejanas.", kDetails, kDetailCount, &Settings::detail, nullptr, -1, 'c'},
+    {"SOMBRAS", "Sombras cercanas", "Cascadas cercanas del sol. Máximo: 6,5 y 20 m; Bajo: 4 y 12 m, sin focos ni ambiente; Muy bajo: casi sin sombras. Al momento.", kShadows, kShadowCount, &Settings::shadows, nullptr, -1, 'c'},
+    {"SOMBRASLEJ", "Sombras lejanas", "Alcance de las sombras lejanas del sol. De serie y Alto 60/250 m, Extremo 160/700, Ultra 100/400, Medio 45/160, Bajo 35/100, Muy bajo 30/60.", kShadowFarLevels, kShadowFarLevelCount, &Settings::shadows_far, nullptr, -1, 'c'},
+    {"DISTANCIA", "Distancia de dibujado cercana", "Detalle de los modelos (LOD): a menos nivel pasan antes a versiones simples. SUBE FPS si el procesador va justo. Al momento.", kQualities, kQualityCount, &Settings::quality, nullptr, -1, 'c'},
+    {"DISTANCIALEJ", "Distancia de dibujado lejana", "Fundido de objetos lejanos. De serie y Alto 15 m, Extremo 60, Ultra 35, Medio 10, Bajo 6 (más FPS). Al momento. Manda sobre Desvanecimiento.", kFarLevels, kFarLevelCount, &Settings::draw_far, nullptr, -1, 'c'},
+    {"DETALLE", "Detalle", "SUBE FPS. Al momento: cascadas de sombra, iluminación de entorno y relieve. El alcance de las sombras va en Sombras cercanas y lejanas.", kDetails, kDetailCount, &Settings::detail, nullptr, -1, 'c'},
     {"REFLEJOS", "Reflejos", "Reflejos del propio juego. Al momento. SOLO IMAGEN (GPU): no sube FPS si el procesador va al límite.", kReflections, kReflectionCount, &Settings::reflections, nullptr, -1, 'c'},
     {"IBL", "Iluminación IBL", "Resolución de la iluminación de entorno. Al momento. SOLO IMAGEN (GPU): no sube FPS si el procesador va al límite.", kIbl, kIblCount, &Settings::ibl, nullptr, -1, 'c'},
     {"TESELADO", "Teselado", "Relieve por teselado de suelos y muros. Al momento. SOLO IMAGEN (GPU): no sube FPS si el procesador va al límite.", kTess, kTessCount, &Settings::tess, nullptr, -1, 'c'},
@@ -1178,7 +1178,21 @@ void InstallNative() {
 		I18n::SetLanguage("en");
 		x.en     = I18n::T(r.es);
 		x.tip_en = I18n::T(r.tip);
-		for (int i = 0; i < r.count; i++) x.opts.emplace_back(es_opts[static_cast<size_t>(i)], label(i));
+		std::vector<std::string> en_opts;
+		for (int i = 0; i < r.count; i++) en_opts.emplace_back(label(i));
+		if (r.live != 's') { // (menu-nativo-cabe, 12-10) solo el nombre corto: sin la coletilla " (...)" (no cabe), salvo si repetiria otro
+			const auto shorten = [](std::vector<std::string>& v) {
+				std::vector<std::string> c = v;
+				for (auto& s: c)
+					if (const size_t p = s.find(" ("); p != std::string::npos && p > 0 && s.back() == ')') s.resize(p);
+				for (size_t a = 0; a < c.size(); a++)
+					if (c[a] != v[a] && std::count(c.begin(), c.end(), c[a]) > 1) return; // (p. ej. DLSS 4.5 (L) / (M))
+				v = std::move(c);
+			};
+			shorten(es_opts);
+			shorten(en_opts);
+		}
+		for (int i = 0; i < r.count; i++) x.opts.emplace_back(es_opts[static_cast<size_t>(i)], en_opts[static_cast<size_t>(i)]);
 		if (r.choices == nullptr) x.opts = {{"No", "Off"}, {"Sí", "On"}};
 		// (menu-tab, reescalado-vivo 9) REESCALADO (0): Resolucion de pantalla, Reescalador, Modelo DLSS, Frame generation, Calidad;
 		// AJUSTES (1): Texturas .. Desvanecimiento; EFECTOS (2): filtrado, nitidez y efectos. "Aplicar cambios" arriba en las tres.
