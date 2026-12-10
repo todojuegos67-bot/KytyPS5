@@ -680,6 +680,7 @@ bool TextureCache::NatEscenaBuscar(uint64_t address, bool depth, void* out_v) {
 	if (elegida == nullptr) return out->fallo = peor, false;
 	out->fallo   = ::EscenaPuraReg::BOk;
 	out->imagen  = reinterpret_cast<uint64_t>(static_cast<VkImage>(elegida->backing.image));
+	out->serial  = elegida->serial;
 	out->formato = static_cast<uint32_t>(elegida->backing.format);
 	out->ancho   = elegida->backing.extent.width;
 	out->alto    = elegida->backing.extent.height;

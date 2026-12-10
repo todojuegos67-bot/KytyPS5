@@ -1,5 +1,5 @@
 #version 450
-// GENERADO por tools/rn/escena/gen.py (NO EDITAR A MANO) desde el codigo volcado por KYTY_ESCENA_PURA=1 (log 20261209-113849-693.out.log,20261209-202452-679.out.log,20261209-204827-290.out.log,20261209-111926-104.out.log,20261209-130829-348.out.log,20261209-132025-404.out.log,20261209-124112-177.out.log),
+// GENERADO por tools/rn/escena/gen.py (NO EDITAR A MANO) desde el codigo volcado por KYTY_ESCENA_PURA=1 (log 20261209-111926-104.out.log,20261209-113849-693.out.log,20261209-124112-177.out.log,20261209-130829-348.out.log,20261209-132025-404.out.log,20261209-202452-679.out.log,20261209-204827-290.out.log,20261209-220012-713.out.log,20261209-223126-014.out.log,20261210-012219-459.out.log,20261210-015554-218.out.log,20261210-020700-042.out.log,20261210-025755-668.out.log),
 // desensamblado con llvm-mc --mcpu=gfx1013 y traducido operacion por operacion (tools/rn/escena/tre.py).
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_spirv_intrinsics : require

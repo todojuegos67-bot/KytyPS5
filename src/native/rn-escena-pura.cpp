@@ -460,6 +460,7 @@ struct CuentaN {
 	std::atomic<uint64_t> pases {0}, entradas {0}, nativos {0}, juego {0}, ns {0}, tramos {0}, tramos_mal {0}, sin_cero {0};
 	// (coste por fases, ns: lectura del pase, anotar entradas, grabar listas, asociar/registrar)
 	std::atomic<uint64_t> f_pase {0}, f_anotar {0}, f_grabar {0}, f_asociar {0};
+	std::atomic<uint64_t> f_verif {0}, verif_pases {0}; // (12-10) coste de los pases VERIFICAR (desarrollo), aparte
 	std::atomic<uint64_t> listas {0}; // (10) listas de Vulkan (una por pase con varias corridas: un segmento por corrida)
 	// ("malla" por que: [0] indices, [1] flujo del VS; por MallaNativa::EstadoRango: 0 fuera de bloque, 1 rango mas largo
 	// que el bloque, 2 sin VkBuffer aun, 3 fallido/sin presupuesto, 4 liberado en RAM, 5 listo; [6] ranura sin extern/0 B,
@@ -648,7 +649,7 @@ struct Vk {
 	VkPipelineLayout      layout = VK_NULL_HANDLE;
 	// pipelines: clave (par, mascara de escritura, estado del pase) -> pipeline (0 pidiendose, 1 fallido)
 	std::mutex                              pmx;
-	std::vector<std::pair<uint64_t, uint64_t>> pipes;
+	std::unordered_map<uint64_t, uint64_t>  pipes; // (12-10) mapa: busqueda O(1) por draw (antes lineal con 100 pares)
 	std::deque<std::pair<uint64_t, Pase>>   cola;
 	std::condition_variable                 cv;
 	std::thread                             hilo;
@@ -811,17 +812,15 @@ void HiloPipes() {
 		const VkPipeline pp = CrearPipeline(static_cast<uint32_t>(t.first & 0xffu), static_cast<uint32_t>((t.first >> 8u) & 0xffffffu), t.second);
 		(pp != VK_NULL_HANDLE ? g_vk.creados : g_vk.fallidos).fetch_add(1, std::memory_order_relaxed);
 		std::lock_guard lk(g_vk.pmx);
-		for (auto& e: g_vk.pipes)
-			if (e.first == t.first) e.second = pp != VK_NULL_HANDLE ? reinterpret_cast<uint64_t>(pp) : 1u;
+		g_vk.pipes[t.first] = pp != VK_NULL_HANDLE ? reinterpret_cast<uint64_t>(pp) : 1u;
 	}
 }
 // El pipeline listo (o nulo: pedido / fallido).
 VkPipeline Pipeline(uint32_t par, uint32_t wmask, const Pase& p) {
 	const uint64_t k = ClavePipe(par, wmask, p.clave);
 	std::lock_guard lk(g_vk.pmx);
-	for (const auto& e: g_vk.pipes)
-		if (e.first == k) return e.second > 1u ? reinterpret_cast<VkPipeline>(e.second) : VK_NULL_HANDLE;
-	g_vk.pipes.push_back({k, 0});
+	if (const auto it = g_vk.pipes.find(k); it != g_vk.pipes.end()) return it->second > 1u ? reinterpret_cast<VkPipeline>(it->second) : VK_NULL_HANDLE;
+	g_vk.pipes.emplace(k, 0);
 	g_vk.cola.push_back({k, p});
 	if (!g_vk.hilo.joinable()) {
 		g_vk.hilo = std::thread(HiloPipes);
@@ -1019,8 +1018,13 @@ bool FlujoAnim(const Anim& an, int ri, uint64_t base, uint64_t bytes, Flujo& f, 
 	g_an.cpu_bytes.fetch_add(bytes, std::memory_order_relaxed);
 	return true;
 }
+// (12-10) flujos "fuera de bloque" / "sin VkBuffer aun" de la escena: dados de alta como bloque de la malla (ranura o tabla
+// de V# de la CMesh) / adelantados en su cola; y el primero que sigue sin resolver, para el log.
+std::atomic<uint64_t> g_m_alta {0}, g_m_urgente {0}, g_m_pedido {0};
+std::atomic<bool>     g_m_dicho {false};
+char                  g_m_txt[200] {};
 bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, uint32_t* ubo, uint16_t& nubo, Dib& d, bool vs,
-               Fijadas& fj, MotivoN& m, const Anim* an) {
+               Fijadas& fj, MotivoN& m, const Anim* an, uint64_t cmesh) {
 	if (pr.np > 12 || pr.ubo_dw > kMaxUbo || pr.nt > kMaxTex || pr.flujos > kMaxFlujos) return m = NOtro, false;
 	uint64_t ptr[13] {};
 	const auto leer = [&](uint32_t p, uint32_t off, void* out, uint32_t n) -> bool {
@@ -1094,8 +1098,22 @@ bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, ui
 		if (bytes > kMaxFlujoBytes) return g_n.malla[1][7].fetch_add(1, std::memory_order_relaxed), m = NMalla, false;
 		const MallasPuras::Vista vv = MallasPuras::Buscar(base, bytes);
 		if (!vv) {
-			g_n.malla[1][MallaNativa::EstadoRango(base, bytes)].fetch_add(1, std::memory_order_relaxed);
-			MallasPuras::Pedir(base, bytes);
+			const uint32_t er = MallaNativa::EstadoRango(base, bytes);
+			g_n.malla[1][er].fetch_add(1, std::memory_order_relaxed);
+			// (como sombras-puras 12-09n/o) fuera de bloque: alta como bloque de la malla si empieza en una de sus ranuras o
+			// en su tabla de V#; sin VkBuffer aun: delante en su cola (en el fotograma siguiente ya esta).
+			if (er == 0) {
+				if (MallaNativa::RegistrarAlias(cmesh, base, bytes, true)) g_m_alta.fetch_add(1, std::memory_order_relaxed);
+				else if (!g_m_dicho.exchange(true))
+					std::snprintf(g_m_txt, sizeof(g_m_txt), "%s flujo %u V# %08x %08x %08x %08x -> base 0x%llx bytes %llu (cmesh 0x%llx)",
+					              vs ? "VS" : "PS", v.flujo, w[0], w[1], w[2], w[3], static_cast<unsigned long long>(base),
+					              static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(cmesh));
+			} else if (er == 2 && MallaNativa::Urgente(base)) {
+				g_m_urgente.fetch_add(1, std::memory_order_relaxed);
+			} else {
+				MallasPuras::Pedir(base, bytes);
+				g_m_pedido.fetch_add(1, std::memory_order_relaxed);
+			}
 			return m = NMalla, false;
 		}
 		fj.b.push_back(vv.buffer);
@@ -1331,6 +1349,10 @@ bool Anotar(const int64_t* rc, int32_t pase, int32_t lista, const Pase& ps, uint
 				const uint32_t er = Lee(fl, sl + 0x18) && Lee(nb, sl + 0x20) && (fl & MallaNativa::ExternFlag) != 0 && nb != 0
 				                        ? MallaNativa::EstadoRango(MallaNativa::VsharpBase(sl), nb) : 6u;
 				g_n.malla[0][er].fetch_add(1, std::memory_order_relaxed);
+				if (er == 0 && (fl & MallaNativa::ExternFlag) != 0 && MallaNativa::RegistrarAlias(cmesh, MallaNativa::VsharpBase(sl), nb, true))
+					g_m_alta.fetch_add(1, std::memory_order_relaxed);
+				else if (er == 2 && MallaNativa::Urgente(MallaNativa::VsharpBase(sl)))
+					g_m_urgente.fetch_add(1, std::memory_order_relaxed);
 			}
 			MallasPuras::PedirRanura(cmesh, 0);
 			return m = NMalla, false;
@@ -1341,8 +1363,8 @@ bool Anotar(const int64_t* rc, int32_t pase, int32_t lista, const Pase& ps, uint
 		d.io = vi.offset;
 		if (d.ib == VK_NULL_HANDLE) return m = NMalla, false;
 	}
-	if (!Describir(PV, pk, npk, d.uv, d.nuv, d, true, fj, m, hay_an ? &an : nullptr)) return false;
-	if (!Describir(PP, pk, npk, d.up, d.nup, d, false, fj, m, hay_an ? &an : nullptr)) return false;
+	if (!Describir(PV, pk, npk, d.uv, d.nuv, d, true, fj, m, hay_an ? &an : nullptr, cmesh)) return false;
+	if (!Describir(PP, pk, npk, d.up, d.nup, d, false, fj, m, hay_an ? &an : nullptr, cmesh)) return false;
 	d.pipe = Pipeline(par, wmask, ps);
 	if (d.pipe == VK_NULL_HANDLE) return m = NPipeline, false;
 	return true;
@@ -1362,6 +1384,53 @@ VkImageView Vista(RnEnvio::Lista* l, uint64_t imagen, VkFormat f, uint32_t capa,
 	VkImageView v       = VK_NULL_HANDLE;
 	if (RnEnvio::D().vkCreateImageView(RnEnvio::g_dev.device, &ci, nullptr, &v) != VK_SUCCESS) return VK_NULL_HANDLE;
 	RnEnvio::AlReciclar(l, &DestruirVista, reinterpret_cast<void*>(v));
+	return v;
+}
+
+// (12-10) Cache de vistas de los destinos: antes 7 vkCreateImageView (+ 7 vkDestroyImageView al reciclar) por LISTA, el
+// grueso de los 42.7 us por draw nativo del log 20261210-030728-406 (1.2 draws por lista). La clave lleva Image::serial
+// del emulador (unico por objeto imagen: un VkImage destruido y otro con el mismo valor tienen serial distinto) y lo que
+// define la vista; la imagen esta viva al grabar (la acaba de dar NatEscenaBuscar). Se crean una vez por destino del
+// G-buffer (y por recreacion: cambio de resolucion); las expulsadas (LRU, > 48) se destruyen al reciclar esta lista.
+struct VistaCache {
+	struct E {
+		uint64_t    serial = 0, imagen = 0, uso = 0;
+		uint32_t    formato = 0, capa = 0, asp = 0, ancho = 0, alto = 0, capas = 0;
+		VkImageView v = VK_NULL_HANDLE;
+	};
+	std::mutex     mx;
+	std::vector<E> e;
+	uint64_t       reloj = 0;
+	std::atomic<uint64_t> creadas {0}, reusadas {0};
+};
+VistaCache& g_vc = *new VistaCache;
+VkImageView VistaDe(RnEnvio::Lista* l, const EscenaPuraReg::Imagen& im, VkFormat f, uint32_t capa, VkImageAspectFlags asp) {
+	if (im.serial == 0) return Vista(l, im.imagen, f, capa, asp); // (sin serial: por lista, como antes)
+	std::lock_guard lk(g_vc.mx);
+	++g_vc.reloj;
+	for (auto& x: g_vc.e)
+		if (x.serial == im.serial && x.imagen == im.imagen && x.formato == static_cast<uint32_t>(f) && x.capa == capa && x.asp == asp &&
+		    x.ancho == im.ancho && x.alto == im.alto && x.capas == im.capas) {
+			x.uso = g_vc.reloj;
+			g_vc.reusadas.fetch_add(1, std::memory_order_relaxed);
+			return x.v;
+		}
+	VkImageViewCreateInfo ci {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+	ci.image            = reinterpret_cast<VkImage>(im.imagen);
+	ci.viewType         = VK_IMAGE_VIEW_TYPE_2D;
+	ci.format           = f;
+	ci.subresourceRange = {asp, 0, 1, capa, 1};
+	VkImageView v       = VK_NULL_HANDLE;
+	if (RnEnvio::D().vkCreateImageView(RnEnvio::g_dev.device, &ci, nullptr, &v) != VK_SUCCESS) return VK_NULL_HANDLE;
+	g_vc.creadas.fetch_add(1, std::memory_order_relaxed);
+	if (g_vc.e.size() >= 48) {
+		size_t viejo = 0;
+		for (size_t i = 1; i < g_vc.e.size(); ++i)
+			if (g_vc.e[i].uso < g_vc.e[viejo].uso) viejo = i;
+		RnEnvio::AlReciclar(l, &DestruirVista, reinterpret_cast<void*>(g_vc.e[viejo].v));
+		g_vc.e.erase(g_vc.e.begin() + static_cast<std::ptrdiff_t>(viejo));
+	}
+	g_vc.e.push_back({im.serial, im.imagen, g_vc.reloj, static_cast<uint32_t>(f), capa, static_cast<uint32_t>(asp), im.ancho, im.alto, im.capas, v});
 	return v;
 }
 
@@ -1518,14 +1587,14 @@ struct Vistas {
 	bool        sten = false;
 };
 bool CrearVistas(RnEnvio::Lista* l, const Pase& p, Vistas& v) {
-	v.cv[0] = Vista(l, p.rt[0].imagen, VK_FORMAT_R32_UINT, 0, VK_IMAGE_ASPECT_COLOR_BIT);
-	v.cv[1] = Vista(l, p.rt[0].imagen, VK_FORMAT_R32_UINT, 1, VK_IMAGE_ASPECT_COLOR_BIT);
-	v.cv[2] = Vista(l, p.rt[0].imagen, VK_FORMAT_R32_UINT, 2, VK_IMAGE_ASPECT_COLOR_BIT);
-	v.cv[3] = Vista(l, p.rt[0].imagen, VK_FORMAT_R32_UINT, 3, VK_IMAGE_ASPECT_COLOR_BIT);
-	v.cv[4] = Vista(l, p.rt[1].imagen, static_cast<VkFormat>(p.rt[1].formato), 0, VK_IMAGE_ASPECT_COLOR_BIT);
-	v.cv[5] = Vista(l, p.rt[2].imagen, static_cast<VkFormat>(p.rt[2].formato), 0, VK_IMAGE_ASPECT_COLOR_BIT);
+	v.cv[0] = VistaDe(l, p.rt[0], VK_FORMAT_R32_UINT, 0, VK_IMAGE_ASPECT_COLOR_BIT);
+	v.cv[1] = VistaDe(l, p.rt[0], VK_FORMAT_R32_UINT, 1, VK_IMAGE_ASPECT_COLOR_BIT);
+	v.cv[2] = VistaDe(l, p.rt[0], VK_FORMAT_R32_UINT, 2, VK_IMAGE_ASPECT_COLOR_BIT);
+	v.cv[3] = VistaDe(l, p.rt[0], VK_FORMAT_R32_UINT, 3, VK_IMAGE_ASPECT_COLOR_BIT);
+	v.cv[4] = VistaDe(l, p.rt[1], static_cast<VkFormat>(p.rt[1].formato), 0, VK_IMAGE_ASPECT_COLOR_BIT);
+	v.cv[5] = VistaDe(l, p.rt[2], static_cast<VkFormat>(p.rt[2].formato), 0, VK_IMAGE_ASPECT_COLOR_BIT);
 	v.sten  = p.prof.formato == VK_FORMAT_D32_SFLOAT_S8_UINT;
-	v.dv    = Vista(l, p.prof.imagen, static_cast<VkFormat>(p.prof.formato), 0, VK_IMAGE_ASPECT_DEPTH_BIT | (v.sten ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u));
+	v.dv    = VistaDe(l, p.prof, static_cast<VkFormat>(p.prof.formato), 0, VK_IMAGE_ASPECT_DEPTH_BIT | (v.sten ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u));
 	bool ok = v.dv != VK_NULL_HANDLE;
 	for (VkImageView x: v.cv) ok = ok && x != VK_NULL_HANDLE;
 	return ok;
@@ -1758,7 +1827,9 @@ void InformeN() {
 	std::printf("[escena-pura] DIBUJO lista 5 (pase 2) pases %llu | draws por pase %.1f: NATIVOS %.1f, al juego %.1f | motivo:%s | us del "
 	            "gancho por pase %.1f (%.2f por nativo) frente al emulador %.1f (nativos x 1.4 us) | tramos %llu, sin tramo (traducidos por "
 	            "el emulador) %llu | pipelines %llu (fallidos %llu) | CB regs 0x%x/0x%x val 0x%x | antes: ok %llu, textura %llu, destino %llu, "
-	            "ahora no %llu\n",
+	            "ahora no %llu | fases us por pase: pase %.1f anotar %.1f grabar %.1f asociar %.1f (%.2f por tramo) | malla por que "
+	            "[fuera de bloque / mas largo / sin VkBuffer aun / fallido / liberado / listo / sin ranura / grande]: indices "
+	            "%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu flujos %llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu\n",
 	            static_cast<unsigned long long>(q.pases.load()), static_cast<double>(q.entradas.load()) / L, nat,
 	            static_cast<double>(q.juego.load()) / L, at == 0 ? " ninguno" : mot, us, nat > 0 ? us / nat : 0.0, nat * 1.4,
 	            static_cast<unsigned long long>(q.tramos.load()), static_cast<unsigned long long>(q.tramos_mal.load()),
@@ -1772,6 +1843,12 @@ void InformeN() {
 	                : static_cast<double>(q.f_grabar.load() + q.f_asociar.load()) / 1e3 / static_cast<double>(q.tramos.load() + q.tramos_mal.load()),
 	            MN(0, 0), MN(0, 1), MN(0, 2), MN(0, 3), MN(0, 4), MN(0, 5), MN(0, 6), MN(0, 7), MN(1, 0), MN(1, 1), MN(1, 2), MN(1, 3),
 	            MN(1, 4), MN(1, 5), MN(1, 6), MN(1, 7));
+	std::printf("[escena-pura] (12-10) MALLA: altas como bloque de la malla %llu, adelantados en su cola %llu, pedidos %llu | "
+	            "VERIFICAR (coste aparte) us por pase verificado %.1f en %llu pases | primero sin resolver: %s\n",
+	            static_cast<unsigned long long>(g_m_alta.load()), static_cast<unsigned long long>(g_m_urgente.load()),
+	            static_cast<unsigned long long>(g_m_pedido.load()),
+	            q.verif_pases.load() == 0 ? 0.0 : static_cast<double>(q.f_verif.load()) / 1e3 / static_cast<double>(q.verif_pases.load()),
+	            static_cast<unsigned long long>(q.verif_pases.load()), g_m_dicho.load() ? g_m_txt : "-");
 	if (q.motivo[NDestino].load() != 0) {
 		char pa[256];
 		size_t pt = 0;
@@ -1786,10 +1863,11 @@ void InformeN() {
 		const auto A = [](const std::atomic<uint64_t>& x) { return static_cast<unsigned long long>(x.load()); };
 		const double nn = static_cast<double>(q.nativos.load());
 		std::printf("[escena-pura] (10) VARIOS TRAMOS POR LISTA: listas por pase %.2f, tramos por lista %.2f | grabar+asociar por draw "
-		            "nativo %.3f us (objetivo < 1.4)\n",
+		            "nativo %.3f us (objetivo < 1.4) | vistas de destino creadas %llu, reusadas %llu\n",
 		            static_cast<double>(q.listas.load()) / L,
 		            q.listas.load() == 0 ? 0.0 : static_cast<double>(q.tramos.load() + q.tramos_mal.load()) / static_cast<double>(q.listas.load()),
-		            nn == 0 ? 0.0 : static_cast<double>(q.f_grabar.load() + q.f_asociar.load()) / 1e3 / nn);
+		            nn == 0 ? 0.0 : static_cast<double>(q.f_grabar.load() + q.f_asociar.load()) / 1e3 / nn,
+		            A(g_vc.creadas), A(g_vc.reusadas));
 		std::printf("[escena-pura] (6) ANIMADAS flujos por fotograma: skinning GPU %llu, fuente de la cola %llu (%.1f KB/pase) | al juego: "
 		            "skinning sin salida %llu, sin fuente %llu (cola %s), otro flujo %llu | retenidas %llu, caidas %llu | tabla k = "
 		            "estatica %llu\n",
@@ -1988,7 +2066,12 @@ uint64_t Dibujar(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, i
 	g_n.nativos.fetch_add(hechos, std::memory_order_relaxed);
 	g_n.juego.fetch_add(n - hechos, std::memory_order_relaxed);
 	g_n.ns.fetch_add(AhoraNs() - t0 - t_juego, std::memory_order_relaxed);
-	g_n.f_grabar.fetch_add(t_grabar, std::memory_order_relaxed), g_n.f_asociar.fetch_add(t_asociar, std::memory_order_relaxed);
+	if (verif) { // (12-10) la verificacion (dos listas + copias por tramo) no es coste del dibujo nativo: aparte
+		g_n.f_verif.fetch_add(t_grabar + t_asociar, std::memory_order_relaxed);
+		g_n.verif_pases.fetch_add(1, std::memory_order_relaxed);
+	} else {
+		g_n.f_grabar.fetch_add(t_grabar, std::memory_order_relaxed), g_n.f_asociar.fetch_add(t_asociar, std::memory_order_relaxed);
+	}
 	if (np == 30 || np % 600 == 0) InformeN();
 	return n;
 }

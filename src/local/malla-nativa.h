@@ -915,7 +915,11 @@ inline bool Urgente(uint64_t vaddr) {
 // lo use. Si [vaddr, vaddr+size) es EXACTAMENTE el de una ranura 0x800|0x400 de `mesh` y no pisa ningun bloque, se da de
 // alta como bloque propio de la malla (OnFree(mesh) lo quita) y va ya al Preparer. Su RAM no se suelta (alias = true):
 // los datos son de otro objeto. Devuelve true si lo dio de alta.
-inline bool RegistrarAlias(uint64_t mesh, uint64_t vaddr, uint64_t size) {
+// (12-10, escena-pura) `cualquiera`: tambien una ranura de la malla SIN 0x800|0x400 (cualquier CBuffer de la malla cuyo
+// V# empiece justo en vaddr y cubra size bytes) o una entrada de su tabla de V# (cmesh+0x290 -> 11 V# de 16 B, Ghidra
+// 0xaa06a0: copia de las ranuras 0..10). Mismo alta (alias: su RAM no se toca). Para "fuera de bloque" de los flujos
+// estaticos de la escena; un rango por fotograma (anillo) nunca empieza en una ranura de la malla.
+inline bool RegistrarAlias(uint64_t mesh, uint64_t vaddr, uint64_t size, bool cualquiera = false) {
 	auto& r = Get();
 	if (!PurasOn() || mesh == 0 || vaddr == 0 || size == 0 || size > MaxBlock) return false;
 	bool ranura = false;
@@ -923,7 +927,18 @@ inline bool RegistrarAlias(uint64_t mesh, uint64_t vaddr, uint64_t size) {
 		const uint64_t slot  = mesh + SlotFirst + i * SlotStride;
 		const uint32_t flags = *reinterpret_cast<const uint32_t*>(slot + 0x18);
 		const uint32_t n     = *reinterpret_cast<const uint32_t*>(slot + 0x20);
-		ranura = (flags & (ExternFlag | AliasFlag)) == (ExternFlag | AliasFlag) && VsharpBase(slot) == vaddr && size <= n;
+		ranura = (cualquiera ? n != 0 : (flags & (ExternFlag | AliasFlag)) == (ExternFlag | AliasFlag)) && VsharpBase(slot) == vaddr && size <= n;
+	}
+	if (!ranura && cualquiera) {
+		uint64_t tabla = 0;
+		uint32_t t[44] {};
+		if (ReadGuest(mesh + 0x290, &tabla, 8) && (tabla &= 0xffffffffffffull) != 0 && ReadGuest(tabla, t, sizeof(t)))
+			for (uint64_t k = 0; k < 11 && !ranura; k++) {
+				const uint32_t* w      = t + 4 * k;
+				const uint32_t  stride = (w[1] >> 16u) & 0x3fffu, nrec = w[2];
+				const uint64_t  n      = stride == 0 ? uint64_t {nrec} : uint64_t {nrec} * stride;
+				ranura = (uint64_t {w[0]} | (uint64_t {w[1] & 0xffffu} << 32u)) == vaddr && n != 0 && size <= n + 16u;
+			}
 	}
 	if (!ranura) return false;
 	const uint64_t   end = vaddr + size;

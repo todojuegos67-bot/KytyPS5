@@ -18,7 +18,7 @@ LOGS = sys.argv[2].split(',')  # (uno o varios logs separados por comas: codigo 
 LOG = ','.join(os.path.basename(x) for x in LOGS)
 WORK = sys.argv[3] if len(sys.argv) > 3 else '/tmp/escena-se'
 ENLACE = {0: 0, 1: 1, 2: 1, 3: 2}
-MAX_PARES = 48
+MAX_PARES = int(os.environ.get("MAX_PARES", "48"))
 os.makedirs(WORK, exist_ok=True)
 SH = os.path.join(REPO, 'src/graphics/host_gpu/shaders')
 

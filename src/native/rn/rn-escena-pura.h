@@ -23,6 +23,7 @@ namespace EscenaPuraReg {
 
 struct Imagen {
 	uint64_t imagen  = 0; // (VkImage)
+	uint64_t serial  = 0; // (12-10) Image::serial del emulador: unico por objeto imagen (cache de vistas por imagen viva)
 	uint32_t formato = 0, ancho = 0, alto = 0, capas = 0, mips = 0;
 	// (entrada) lo que pide el pase, de sus registros: formato de Vulkan (0: profundidad D32 o D32S8), capas minimas (las
 	// vistas por capa del G-buffer -RT0..3, SLICE_START 0..3- son UNA imagen array de 4) y el area de dibujo (ATTRIB2 / la
