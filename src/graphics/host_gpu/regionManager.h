@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_REGIONMANAGER_H_
 
 #include "local/prot-crece.h" // (prot-crece)
+#include "local/live-census.h" // (prot-hilo: LiveCensus::g_render)
 #include "local/pingpong-rip.h" // (pingpong-rip)
 #include "local/espera-giro.h" // (espera-giro)
 #include "common/assert.h"
@@ -206,6 +207,8 @@ public:
 	void ApplyDeferredProtection(uint64_t vaddr, uint64_t size) {
 		{
 			const ProtCrece::OriginScope pc_origin(ProtCrece::OrigSubida); // (prot-crece)
+			const ProtCrece::HiloScope   pc_hilo(ProtCrece::g_hilo[LiveCensus::g_render ? 0 : 1].reap_n,
+			                                     ProtCrece::g_hilo[LiveCensus::g_render ? 0 : 1].reap_t); // (prot-hilo)
 			m_page_manager.ReapplyProtection(vaddr, size);
 		}
 		PingpongRip::NoteReapplySubida(vaddr, size); // (pingpong-rip)

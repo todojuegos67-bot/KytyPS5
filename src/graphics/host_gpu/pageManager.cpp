@@ -947,14 +947,18 @@ struct PageManager::Impl {
 			if (Techo::On()) vp_t0 = __rdtsc();
 		}
 		if (Techo::On() && LiveCensus::g_render) ProtegerJunto::Note(vaddr, size, protection); // (proteger-junto)
-		const int64_t pc_t0 = ProtCrece::On() ? ProtCrece::NowNs() : 0; // (prot-crece)
+		const int64_t  pc_t0   = ProtCrece::On() ? ProtCrece::NowNs() : 0; // (prot-crece)
+		const uint64_t pc_tsc0 = pc_t0 != 0 ? __rdtsc() : 0;               // (prot-hilo)
 		if (!Libs::LibKernel::Memory::ProtectGuestHostMemory(vaddr, size,
 		                                                     ToMemoryMode(protection))) {
 			Fatal("address-space protection failed at 0x%016" PRIx64 ", new=0x%08" PRIx32, vaddr,
 			      protection);
 		}
 		if (vp_t0 != 0) VpRender::NoteProtect(__rdtsc() - vp_t0);
-		if (pc_t0 != 0) { // (prot-crece)
+		if (pc_t0 != 0) { // (prot-crece; prot-hilo por hilo)
+			auto& hilo = ProtCrece::g_hilo[LiveCensus::g_render ? 0 : 1];
+			hilo.vp_n.fetch_add(1, std::memory_order_relaxed);
+			hilo.vp_t.fetch_add(__rdtsc() - pc_tsc0, std::memory_order_relaxed);
 			ProtCrece::g_vp_calls.fetch_add(1, std::memory_order_relaxed);
 			ProtCrece::g_vp_ns.fetch_add(static_cast<uint64_t>(ProtCrece::NowNs() - pc_t0), std::memory_order_relaxed);
 		}
@@ -1163,7 +1167,7 @@ struct PageManager::Impl {
 	// cola los aplica el propio render (lo mismo que hacia antes de PROT-LOTE); solo espera los que ese hilo ya tiene en
 	// marcha. Orden: rangos de cada lote y luego su etiqueta (etiq-lote), y una etiqueta solo despues de que el hilo aparte
 	// haya terminado los lotes anteriores (seq < el primero cogido). `done` sube solo cuando todo lo anterior esta hecho.
-	static inline std::atomic<uint64_t> g_ayuda_lotes {0}, g_ayuda_rangos {0}, g_ayuda_ns {0};
+	static inline std::atomic<uint64_t> g_ayuda_lotes {0}, g_ayuda_rangos {0}, g_ayuda_ns {0}, g_ayuda_vp {0};
 	static bool LoteAyudaOn() noexcept {
 		static const bool on = [] {
 			const char* v  = std::getenv("KYTY_LOTE_AYUDA");
@@ -1185,14 +1189,32 @@ struct PageManager::Impl {
 		const auto     start  = std::chrono::steady_clock::now();
 		const uint64_t before = stolen.front().seq - 1; // (the worker's own items, in progress: all below this)
 		bool           prev   = false;
-		uint64_t       ranges = 0;
-		for (auto& item: stolen) {
-			{
-				const Raiz::OriginScope origin(Raiz::ProtReadFlush);
-				for (const auto& range: item.ranges) ProtectHost(range.begin, range.end - range.begin, NO_ACCESS_PROTECTION);
+		uint64_t       ranges = 0, calls = 0;
+		// (prot-junta) Los rangos de los lotes robados se juntan hasta la siguiente etiqueta: ordenados y unidos los que se
+		// tocan, un VirtualProtect por tramo contiguo (antes uno por rango y lote: 1399 rangos en 1116 lotes/s, log
+		// 20261210-080628). Mismo resultado: todos son NO_ACCESS de lotes ya entregados (su trabajo de GPU ya grabado),
+		// ninguno visible para el juego hasta la etiqueta siguiente o el final, y cada etiqueta sigue escrita despues de
+		// TODOS los rangos de su lote y de los anteriores (el orden entre rangos disjuntos no importa: Protect, PROT-LOTE).
+		thread_local std::vector<PendingRange> junta;
+		const auto aplicar = [&]() {
+			if (junta.empty()) return;
+			std::sort(junta.begin(), junta.end(), [](const auto& a, const auto& b) { return a.begin < b.begin; });
+			size_t w = 0;
+			for (size_t i = 1; i < junta.size(); ++i) {
+				if (junta[i].begin <= junta[w].end) junta[w].end = std::max(junta[w].end, junta[i].end);
+				else junta[++w] = junta[i];
 			}
+			junta.resize(w + 1);
+			const Raiz::OriginScope origin(Raiz::ProtReadFlush);
+			for (const auto& range: junta) ProtectHost(range.begin, range.end - range.begin, NO_ACCESS_PROTECTION);
+			calls += junta.size();
+			junta.clear();
+		};
+		for (auto& item: stolen) {
+			junta.insert(junta.end(), item.ranges.begin(), item.ranges.end());
 			ranges += item.ranges.size();
 			if (item.label_size != 0) {
+				aplicar();
 				if (!prev) {
 					LoteWaitSeq(f, before); // (the ranges of every earlier batch in effect before the label)
 					prev = true;
@@ -1200,6 +1222,7 @@ struct PageManager::Impl {
 				std::memcpy(reinterpret_cast<void*>(item.label_at), &item.label_value, item.label_size);
 			}
 		}
+		aplicar();
 		// The worker took nothing after our swap (only this thread pushes): once it reaches `before` it is idle, and
 		// `done` only moves forward.
 		LoteWaitSeq(f, before);
@@ -1207,6 +1230,7 @@ struct PageManager::Impl {
 		f.done.notify_all();
 		g_ayuda_lotes.fetch_add(stolen.size(), std::memory_order_relaxed);
 		g_ayuda_rangos.fetch_add(ranges, std::memory_order_relaxed);
+		g_ayuda_vp.fetch_add(calls, std::memory_order_relaxed); // (prot-junta)
 		g_ayuda_ns.fetch_add(ElapsedNs(start), std::memory_order_relaxed);
 	}
 	// A sync point: the pending ranges applied here (as before) after every batch in flight (order kept).
@@ -1277,9 +1301,9 @@ struct PageManager::Impl {
 		}
 		std::printf("\n");
 		if (LoteAyudaOn())
-			std::printf("[lote-ayuda] por segundo: lotes aplicados por el render en vez de esperar %.0f (%.0f rangos, %.2f ms); "
-			            "esperas que quedan: ver 'en puntos de sincronia' arriba\n",
-			            x(g_ayuda_lotes), x(g_ayuda_rangos), x(g_ayuda_ns) / 1e6);
+			std::printf("[lote-ayuda] por segundo: lotes aplicados por el render en vez de esperar %.0f (%.0f rangos -> %.0f "
+			            "VirtualProtect tras juntar tramos contiguos, prot-junta; %.2f ms); esperas que quedan: ver 'en puntos de sincronia' arriba\n",
+			            x(g_ayuda_lotes), x(g_ayuda_rangos), x(g_ayuda_vp), x(g_ayuda_ns) / 1e6);
 		std::fflush(stdout);
 		EtiqLote::Informe(); // (etiq-lote)
 	}

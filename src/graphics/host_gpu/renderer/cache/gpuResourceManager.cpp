@@ -389,6 +389,8 @@ bool PageManagerOnGpuThread() noexcept {
 
 bool GpuResourceManager::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept {
 	const Techo::CohScope techo_scope(Techo::CFault, LiveCensus::g_render); // (techo, KYTY_TECHO)
+	const ::ProtCrece::HiloScope pc_hilo(::ProtCrece::g_hilo[LiveCensus::g_render ? 0 : 1].fallo_n,
+	                                     ::ProtCrece::g_hilo[LiveCensus::g_render ? 0 : 1].fallo_t); // (prot-hilo)
 	// The host reports the faulting byte, not the instruction's access width. Both caches
 	// resolve its page; guessing a width can cross the end of a valid guest mapping.
 	constexpr uint64_t fault_size = 1;

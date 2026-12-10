@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <x86intrin.h>
 
 namespace ProtCrece {
 
@@ -44,6 +45,25 @@ inline std::atomic<uint64_t> g_reapply_calls[OrigCount];
 inline std::atomic<uint64_t> g_reapply_bytes[OrigCount];
 inline std::atomic<uint64_t> g_vp_calls {0}, g_vp_ns {0};
 inline std::atomic<uint64_t> g_fault_us {0}; // liberaciones aplicadas por un fallo o por el hilo del juego (raiz8)
+
+// (prot-hilo) Lo mismo por hilo: [0] hilo de render (LiveCensus::g_render), [1] el resto. VirtualProtect del gestor de
+// paginas (ProtectHost), fallos de pagina atendidos (GpuResourceManager::HandleFault, todo el manejador) y
+// re-protecciones tras subir (RegionManager::ApplyDeferredProtection). Un rdtsc y dos add relajados por evento; el
+// paso a ms se calibra en cada ventana de 5 s (rdtsc / steady_clock). Linea [prot-hilo] junto a [picos].
+struct alignas(64) Hilo {
+	std::atomic<uint64_t> vp_n {0}, vp_t {0}, fallo_n {0}, fallo_t {0}, reap_n {0}, reap_t {0};
+};
+inline Hilo g_hilo[2];
+struct HiloScope { // (fallos y re-protecciones)
+	std::atomic<uint64_t>* n;
+	std::atomic<uint64_t>* t;
+	uint64_t               t0;
+	HiloScope(std::atomic<uint64_t>& n_, std::atomic<uint64_t>& t_) noexcept: n(&n_), t(&t_), t0(__rdtsc()) {}
+	~HiloScope() {
+		n->fetch_add(1, std::memory_order_relaxed);
+		t->fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
+	}
+};
 
 inline thread_local uint32_t t_origin = OrigOtros;
 struct OriginScope {
@@ -127,6 +147,38 @@ inline void NoteFrame(double ms, std::chrono::steady_clock::time_point now) {
 		            static_cast<double>(fault_us - win_fault0) / 1e3 / secs, static_cast<double>(vetadas - vetadas0) / secs, frames,
 		            over25, over33, worst_ms);
 		vetadas0 = vetadas;
+	}
+	{ // (prot-hilo) por hilo; render por fotograma, resto por segundo
+		static uint64_t tsc0 = 0, prev[2][6] {};
+		static std::chrono::steady_clock::time_point at0 {};
+		const uint64_t tsc = __rdtsc();
+		if (tsc0 != 0) {
+			const double ns_tick = std::chrono::duration<double, std::nano>(now - at0).count() / static_cast<double>(tsc - tsc0);
+			double       d[2][6];
+			for (int h = 0; h < 2; ++h) {
+				std::atomic<uint64_t>* c[6] = {&g_hilo[h].vp_n, &g_hilo[h].vp_t, &g_hilo[h].fallo_n, &g_hilo[h].fallo_t,
+				                               &g_hilo[h].reap_n, &g_hilo[h].reap_t};
+				for (int k = 0; k < 6; ++k) {
+					const uint64_t v = c[k]->load(std::memory_order_relaxed);
+					d[h][k]          = static_cast<double>(v - prev[h][k]) * ((k & 1) != 0 ? ns_tick / 1e6 : 1.0);
+					prev[h][k]       = v;
+				}
+			}
+			const double f = frames != 0 ? static_cast<double>(frames) : 1.0;
+			std::printf("[prot-hilo] %.1f s: HILO DE RENDER por fotograma: VirtualProtect %.1f (%.3f ms), fallos atendidos %.1f (%.3f "
+			            "ms), re-protecciones tras subir %.1f (%.3f ms), total %.3f ms | RESTO por segundo: VirtualProtect %.0f (%.1f "
+			            "ms), fallos %.0f (%.1f ms), re-protecciones %.0f (%.1f ms)\n",
+			            secs, d[0][0] / f, d[0][1] / f, d[0][2] / f, d[0][3] / f, d[0][4] / f, d[0][5] / f,
+			            (d[0][1] + d[0][3] + d[0][5]) / f, d[1][0] / secs, d[1][1] / secs, d[1][2] / secs, d[1][3] / secs,
+			            d[1][4] / secs, d[1][5] / secs);
+		} else {
+			for (int h = 0; h < 2; ++h) {
+				prev[h][0] = g_hilo[h].vp_n.load(); prev[h][1] = g_hilo[h].vp_t.load(); prev[h][2] = g_hilo[h].fallo_n.load();
+				prev[h][3] = g_hilo[h].fallo_t.load(); prev[h][4] = g_hilo[h].reap_n.load(); prev[h][5] = g_hilo[h].reap_t.load();
+			}
+		}
+		tsc0 = tsc;
+		at0  = now;
 	}
 	std::fflush(stdout);
 	start         = now;
