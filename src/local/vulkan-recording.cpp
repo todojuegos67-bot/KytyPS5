@@ -251,13 +251,28 @@ public:
                 chunk.last = writer.command;
                 chunk.used = writer.used;
                 ++chunk.count;
-                if (chunk.count >= 128 || chunk.used >= ChunkBytes * 3 / 4) Publish();
+                if (chunk.count >= PublishCount() || chunk.used >= ChunkBytes * 3 / 4) Publish();
                 return true;
             }
             if (!writer.overflow || chunk.count == 0) break;
             Publish();
         }
         return false;
+    }
+    // (notify-grabador, 12-10) Commands a chunk holds before it is published. Perfil 20261210-100025-451 (9fe4a20):
+    // __std_atomic_notify_one_direct + NtAlertThreadByThreadIdEx 5-6% of the render thread, ~half of it from this
+    // Publish (Wrapped_vkCmdPushConstants/BindDescriptorSets/DrawIndexedIndirect/BindIndexBuffer/BindPipeline ->
+    // Enqueue -> Publish): the worker replays a 128-command chunk and goes to sleep (spin 4000) before the next one
+    // is full, so nearly every publish is a wake-up system call. 256: half the publishes, half the wakes. The GPU sees
+    // nothing later (a submit publishes at once: Flush / Drain), only the replay starts one chunk later.
+    // KYTY_RECORD_CHUNK=128: the old size (16..1024).
+    static uint32_t PublishCount() {
+        static const uint32_t n = [] {
+            const char* v = std::getenv("KYTY_RECORD_CHUNK");
+            const long  x = v != nullptr ? std::strtol(v, nullptr, 10) : 256;
+            return static_cast<uint32_t>(x < 16 ? 16 : x > 1024 ? 1024 : x);
+        }();
+        return n;
     }
     void Flush() { Publish(); }
     // Packets recorded or published and not yet replayed (a direct call would wait for them).
