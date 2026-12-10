@@ -86,7 +86,9 @@ template <class T>
 bool Lee(T& out, uint64_t addr) {
 	return LeeN(&out, addr, sizeof(T));
 }
+thread_local uint32_t t_lect_g = 0; // (12-10m) LeeG de la entrada en curso (para el log)
 bool LeeG(void* out, uint64_t addr, uint64_t n) {
+	++t_lect_g;
 	return addr != 0 && Libs::LibKernel::Memory::NativeGuardedRead(out, reinterpret_cast<const void*>(addr), n);
 }
 uint64_t AhoraNs() {
@@ -474,6 +476,11 @@ struct CuentaN {
 	std::atomic<uint64_t> motivo[MotivosNN] {};
 	std::atomic<uint64_t> verif_n {0}, verif_px {0}, verif_mal[7] {};
 	std::atomic<uint32_t> cb_reg0 {0}, cb_reg1 {0}, cb_val1 {0};
+	// (12-10m, coste por draw) lecturas guardadas (LeeG) de las tablas por entrada nativa; fijaciones de malla pedidas /
+	// ahorradas (misma malla ya fijada en el pase); grabar desglosado: abrir+vistas, fijo por segmento (barrera, inicio /
+	// fin del render, fin del buffer), bucle de draws; draws grabados
+	std::atomic<uint64_t> lect_g {0}, lect_n {0}, fij_pedidas {0}, fij_ahorradas {0};
+	std::atomic<uint64_t> g_abrir {0}, g_seg {0}, g_draws_ns {0}, g_draws {0}, g_segs {0};
 };
 CuentaN g_n;
 // (verificacion) Lista negra por par: un tramo cuyas muestras nativas salen distintas de las del emulador manda TODOS sus
@@ -823,8 +830,21 @@ void HiloPipes() {
 // El pipeline listo (o nulo: pedido / fallido).
 VkPipeline Pipeline(uint32_t par, uint32_t wmask, const Pase& p) {
 	const uint64_t k = ClavePipe(par, wmask, p.clave);
+	// (12-10m) cache directa del hilo: un pipeline creado no se destruye nunca (g_vk.pipes solo crece), asi que el handle
+	// visto una vez vale siempre; sin cerrojo ni unordered_map por draw.
+	struct PC {
+		uint64_t   k = 0;
+		VkPipeline v = VK_NULL_HANDLE;
+	};
+	thread_local PC pc_[256];
+	PC&             c = pc_[(k * 0x9E3779B97F4A7C15ull) >> 56u];
+	if (c.k == k && c.v != VK_NULL_HANDLE) return c.v;
 	std::lock_guard lk(g_vk.pmx);
-	if (const auto it = g_vk.pipes.find(k); it != g_vk.pipes.end()) return it->second > 1u ? reinterpret_cast<VkPipeline>(it->second) : VK_NULL_HANDLE;
+	if (const auto it = g_vk.pipes.find(k); it != g_vk.pipes.end()) {
+		if (it->second <= 1u) return VK_NULL_HANDLE;
+		c = {k, reinterpret_cast<VkPipeline>(it->second)};
+		return c.v;
+	}
 	g_vk.pipes.emplace(k, 0);
 	g_vk.cola.push_back({k, p});
 	if (!g_vk.hilo.joinable()) {
@@ -867,7 +887,7 @@ struct Dib {
 
 // Rasterizado del material (bloque ctx+0x1d8/+0x1e8/+0x1f8 segun mat+0x3e0) [Ghidra 0xa84de0 / 0x911900 / 0x902350]
 // (igual que rn-sombras-puras.cpp; la constante y la pendiente del sesgo como renderDraw.cpp para formatos float).
-bool Rasterizado(const int64_t* rc, uint32_t sel, Dib& d) {
+bool RasterizadoLee(const int64_t* rc, uint32_t sel, Dib& d) {
 	uint32_t       blk[4] {};
 	const uint64_t ctx = static_cast<uint64_t>(rc[0]);
 	uint32_t       p0 = 0, p1 = 0;
@@ -917,6 +937,136 @@ struct Fijadas {
 		o.holds.clear();
 	}
 };
+
+// ---- (12-10m) CONTEXTO DEL PASE: lo que es igual para todas las entradas de una llamada a 0xab57d0 ----
+// Fijaciones de malla del pase en UN paquete con cuenta de referencias: la misma malla (vertices / indices de una CMesh,
+// que comparten todas sus submallas) se busca y fija UNA vez por pase (antes: LeerListo -candado compartido + mapa + candado
+// de fijaciones- por flujo y por draw, y un AlReciclar con su candado por fijacion). Cada lista grabada toma una
+// referencia (se suelta al reciclarla: la GPU acabo); la del pase se suelta al salir de Dibujar. Las fijaciones de entradas
+// que acaban en el juego viven hasta el final del pase (antes se soltaban al momento): sin efecto en la RAM.
+struct Pins {
+	std::atomic<int>   refs {1};
+	std::vector<void*> b;
+};
+void PinsSoltar(void* p) {
+	auto* x = static_cast<Pins*>(p);
+	if (x->refs.fetch_sub(1, std::memory_order_acq_rel) > 1) return;
+	for (void* b: x->b) MallasPuras::Soltar(b);
+	delete x;
+}
+struct Ctx {
+	Pins* pins = new Pins;
+	struct M {
+		uint64_t a = 0, n = 0, off = 0;
+		void*    g = nullptr;
+	};
+	M m[64];
+	struct R {
+		uint64_t cmesh = 0, off = 0, bytes = 0;
+		void*    g     = nullptr;
+	};
+	R r[32];
+	struct Ras {
+		int8_t   st = -1; // (-1 sin leer, 0 no vale, 1 vale)
+		uint32_t cull = 0, cara = 0, bias = 0;
+		float    cte = 0, pend = 0;
+	};
+	Ras      ras[3];
+	int8_t   cb_st = -1;
+	uint32_t rb = 0, rc1 = 0;
+	uint32_t pedidas = 0, ahorradas = 0;
+	Ctx() { pins->b.reserve(64); }
+	~Ctx() { PinsSoltar(pins); }
+	Ctx(const Ctx&)            = delete;
+	Ctx& operator=(const Ctx&) = delete;
+	// MallasPuras::Buscar con la fijacion del pase (una por (base, bytes) distinto)
+	MallasPuras::Vista Malla(uint64_t a, uint64_t n) {
+		M& e = m[((a >> 4u) * 0x9E3779B97F4A7C15ull ^ n) >> 58u];
+		if (e.g != nullptr && e.a == a && e.n == n) return ++ahorradas, MallasPuras::Vista {e.g, e.off};
+		const MallasPuras::Vista v = MallasPuras::Buscar(a, n);
+		if (!v) return v;
+		++pedidas;
+		pins->b.push_back(v.buffer);
+		e = {a, n, v.offset, v.buffer};
+		return v;
+	}
+	MallasPuras::Vista Ranura0(uint64_t cmesh, uint64_t* bytes) {
+		R& e = r[(cmesh * 0x9E3779B97F4A7C15ull) >> 59u];
+		if (e.g != nullptr && e.cmesh == cmesh) return *bytes = e.bytes, ++ahorradas, MallasPuras::Vista {e.g, e.off};
+		const MallasPuras::Vista v = MallasPuras::BuscarRanura(cmesh, 0, bytes);
+		if (!v) return v;
+		++pedidas;
+		pins->b.push_back(v.buffer);
+		e = {cmesh, v.offset, *bytes, v.buffer};
+		return v;
+	}
+};
+
+// Rasterizado del material por pase: ctx+0x1d8.. y los registros DAT_ no cambian entre entradas de la misma llamada (se
+// anota antes de que 0xab57d0 emita nada): se lee una vez por seleccion (0..2) en vez de 4 lecturas por entrada.
+bool Rasterizado(Ctx& cx, const int64_t* rc, uint32_t sel, Dib& d) {
+	Ctx::Ras& r = cx.ras[sel];
+	if (r.st < 0) {
+		Dib t;
+		r.st = RasterizadoLee(rc, sel, t) ? 1 : 0;
+		r.cull = t.cull, r.cara = t.cara, r.bias = t.bias, r.cte = t.cte, r.pend = t.pend;
+	}
+	if (r.st == 0) return false;
+	d.cull = r.cull, d.cara = r.cara, d.bias = r.bias, d.cte = r.cte, d.pend = r.pend;
+	return true;
+}
+
+// (12-10m) LECTURA DE TABLAS POR TRAMO: cada puntero de un programa se lee UNA vez, el tramo [lo, hi) que cubre todo lo que
+// el programa lee de el (punteros derivados, datos escalares, V#, T#, S#), unido al del otro programa del par cuando es el
+// mismo puntero (VS y PS leen casi siempre las mismas tablas de la tabla de usuario). Antes: una LeeG (lectura guardada
+// con ticket de la raiz) por puntero derivado, por tramo de escalares, por V# y por tramo de T#: ~20 por entrada nativa.
+// Mismos bytes (misma funcion de lectura); si el tramo no se deja leer, cada campo se lee por separado como antes.
+struct Span {
+	uint32_t lo = ~0u, hi = 0;
+	void     Con(uint32_t a, uint32_t b) { lo = std::min(lo, a), hi = std::max(hi, b); }
+};
+struct SpansProg {
+	Span s[13];
+};
+const SpansProg& SpansDe(const EscenaPuraT::Prog& pr) {
+	static const std::vector<SpansProg> t = [] {
+		std::vector<SpansProg> v(EscenaPuraT::ProgsN);
+		for (uint32_t i = 0; i < EscenaPuraT::ProgsN; ++i) {
+			const auto& q = EscenaPuraT::kProgs[i];
+			auto&       x = v[i].s;
+			for (uint32_t k = 0; k < q.np && k < 12; ++k)
+				if (q.p[k].base < 13) x[q.p[k].base].Con(q.p[k].off, q.p[k].off + 8u);
+			for (uint32_t k = 0; k < q.nd; ++k)
+				if (q.d[k].ptr < 13) x[q.d[k].ptr].Con(q.d[k].off, q.d[k].off + 4u);
+			for (uint32_t k = 0; k < q.nv; ++k)
+				if (q.v[k].ptr < 13) x[q.v[k].ptr].Con(q.v[k].off, q.v[k].off + 16u);
+			for (uint32_t k = 0; k < q.nt; ++k) {
+				if (q.t[k].tptr < 13) x[q.t[k].tptr].Con(q.t[k].toff, q.t[k].toff + 32u);
+				if (q.t[k].sptr < 13) x[q.t[k].sptr].Con(q.t[k].soff, q.t[k].soff + 16u);
+			}
+		}
+		return v;
+	}();
+	const auto i = static_cast<size_t>(&pr - EscenaPuraT::kProgs);
+	static const SpansProg vacio {};
+	return i < t.size() ? t[i] : vacio;
+}
+// Tramos leidos de la entrada en curso (VS y PS los comparten). Por hilo y en el monton (no en la TLS estatica de todos
+// los hilos); Anotar no vuelve a entrar en el juego, asi que no se pisa.
+constexpr uint32_t kTramoMax = 4096, kTramosN = 12;
+struct TramoLeido {
+	uint64_t a = 0;
+	uint32_t lo = 0, hi = 0;
+	alignas(16) uint8_t d[kTramoMax];
+};
+struct Lecturas {
+	TramoLeido t[kTramosN];
+	uint32_t   n = 0;
+};
+Lecturas& MisLecturas() {
+	thread_local Lecturas* l = new Lecturas;
+	return *l;
+}
 
 // ---- (6) ANIMADAS: vertices por fotograma de la submalla ----
 // [Ghidra 0x9f80a0(sub, rc)] la tabla de V# del draw (rc+0xb0 = rc[0x16] = b0 de la tabla de usuario):
@@ -1031,14 +1181,49 @@ std::atomic<uint64_t> g_m_alta {0}, g_m_urgente {0}, g_m_pedido {0};
 std::atomic<bool>     g_m_dicho {false};
 char                  g_m_txt[200] {};
 bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, uint32_t* ubo, uint16_t& nubo, Dib& d, bool vs,
-               Fijadas& fj, MotivoN& m, const Anim* an, uint64_t cmesh) {
+               Fijadas& fj, MotivoN& m, const Anim* an, uint64_t cmesh, Ctx& cx, const EscenaPuraT::Prog* otro) {
 	if (pr.np > 12 || pr.ubo_dw > kMaxUbo || pr.nt > kMaxTex || pr.flujos > (vs ? kMaxFlujos : kMaxFlujosPs)) return m = NOtro, false;
-	uint64_t ptr[13] {};
+	uint64_t         ptr[13] {};
+	int8_t           tr[13];
+	std::memset(tr, -2, sizeof(tr)); // (-2 sin intentar, -1 sin tramo, >= 0 tramo leido)
+	const SpansProg& sp = SpansDe(pr);
+	Lecturas&        le = MisLecturas();
+	const auto tramo = [&](uint32_t p) -> int {
+		if (tr[p] != -2) return tr[p];
+		tr[p]  = -1;
+		Span s = sp.s[p];
+		if (s.lo >= s.hi) return -1;
+		// (mismo puntero en el otro programa del par: derivado de la tabla de usuario con el mismo desplazamiento)
+		if (otro != nullptr && p >= 1 && pr.p[p - 1].base == 0) {
+			const SpansProg& so = SpansDe(*otro);
+			for (uint32_t q = 0; q < otro->np && q < 12; ++q)
+				if (otro->p[q].base == 0 && otro->p[q].off == pr.p[p - 1].off && so.s[q + 1].lo < so.s[q + 1].hi) {
+					Span u = s;
+					u.Con(so.s[q + 1].lo, so.s[q + 1].hi);
+					if (u.hi - u.lo <= kTramoMax) s = u;
+				}
+		}
+		const uint64_t a = ptr[p];
+		for (uint32_t i = 0; i < le.n; ++i)
+			if (le.t[i].a == a && le.t[i].lo <= s.lo && le.t[i].hi >= s.hi) return tr[p] = static_cast<int8_t>(i);
+		if (s.hi - s.lo > kTramoMax || le.n >= kTramosN) return -1;
+		TramoLeido& t = le.t[le.n];
+		if (!LeeG(t.d, a + s.lo, s.hi - s.lo)) return -1;
+		t.a = a, t.lo = s.lo, t.hi = s.hi;
+		return tr[p] = static_cast<int8_t>(le.n++);
+	};
 	const auto leer = [&](uint32_t p, uint32_t off, void* out, uint32_t n) -> bool {
 		if (p == 0) {
 			if (off + n > npk * 8u) return false;
 			std::memcpy(out, reinterpret_cast<const uint8_t*>(pk) + off, n);
 			return true;
+		}
+		if (const int i = tramo(p); i >= 0) {
+			const TramoLeido& t = le.t[i];
+			if (off >= t.lo && uint64_t {off} + n <= t.hi) {
+				std::memcpy(out, t.d + (off - t.lo), n);
+				return true;
+			}
 		}
 		return LeeG(out, ptr[p] + off, n);
 	};
@@ -1103,7 +1288,7 @@ bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, ui
 			continue;
 		}
 		if (bytes > kMaxFlujoBytes) return g_n.malla[1][7].fetch_add(1, std::memory_order_relaxed), m = NMalla, false;
-		const MallasPuras::Vista vv = MallasPuras::Buscar(base, bytes);
+		const MallasPuras::Vista vv = cx.Malla(base, bytes);
 		if (!vv) {
 			const uint32_t er = MallaNativa::EstadoRango(base, bytes);
 			g_n.malla[1][er].fetch_add(1, std::memory_order_relaxed);
@@ -1123,7 +1308,6 @@ bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, ui
 			}
 			return m = NMalla, false;
 		}
-		fj.b.push_back(vv.buffer);
 		const VkDeviceSize al = vv.offset & ~VkDeviceSize {255};
 		(vs ? d.fl : d.flp)[v.flujo] = {reinterpret_cast<VkBuffer>(RnSombras::BufferHandle(vv.buffer)), al, (vv.offset - al) + bytes};
 		uint8_t& nf = vs ? d.nfl : d.nflp;
@@ -1228,15 +1412,26 @@ void DecNota(uint64_t k, bool ok, uint32_t m, bool tex_pend) {
 struct Arrastre {
 	uint64_t r1a = 0, r1f = 0;
 	bool     ok1a = true, ok1f = true;
+	// (12-10m) cabecera de la entrada que acaba de pasar (Anotar la usa en vez de leerla otra vez): e+8 item, e+0x14 sub,
+	// e+0x18 flags; item[0..5]; mat = *(obj+0x20)
+	uint64_t e_cab[3] {}, e_it[6] {}, e_mat = 0;
+	bool     e_ok = false, e_mat_ok = false;
 	void Paso(uint64_t e) {
-		uint64_t item = 0, it[6] {}, mat = 0, x = 0;
+		uint64_t item = 0, mat = 0, x = 0;
+		uint64_t (&it)[6] = e_it;
 		int32_t  m510 = 0;
-		if (!Lee(item, e + 8) || !LeeN(it, item, sizeof(it))) return void(ok1a = ok1f = false);
+		e_ok = e_mat_ok = false;
+		if (!LeeN(e_cab, e + 8, 0x14)) return void(ok1a = ok1f = false);
+		item = e_cab[0];
+		if (!LeeN(it, item, sizeof(it))) return void(ok1a = ok1f = false);
+		e_ok = true;
 		if (it[5] != 0) {
 			if (Lee(x, it[5] + 8)) r1f = x & M48, ok1f = true;
 			else ok1f = false;
 		}
-		if (!Lee(mat, it[0] + 0x20) || !Lee(m510, mat + 0x510)) return void(ok1a = false);
+		if (!Lee(mat, it[0] + 0x20)) return void(ok1a = false);
+		e_mat = mat, e_mat_ok = true;
+		if (!Lee(m510, mat + 0x510)) return void(ok1a = false);
 		if (m510 != 0) {
 			if (Lee(x, mat + 0x4e8)) r1a = x & M48, ok1a = true;
 			else ok1a = false;
@@ -1244,15 +1439,30 @@ struct Arrastre {
 	}
 };
 
-bool Anotar(const int64_t* rc, int32_t pase, int32_t lista, const Pase& ps, uint64_t e, Dib& d, Fijadas& fj, MotivoN& m, const Arrastre& ar) {
-	uint64_t item = 0, it[6] {};
-	int32_t  sub_i = 0;
-	uint32_t flags = 0;
+// (12-10m) Lecturas en bloque de las estructuras de CPU del juego (los mismos campos, una copia por estructura en vez de
+// una por campo): obj [+0x20, +0x70), malla [+0xa8, +0x1a0), submalla [+0x20, +0x48), programas del pase [+0, +0x28),
+// material [+0x3d8, +0x4c4). Una estructura que no se deja leer entera -nunca visto- manda la entrada al juego.
+template <class T>
+T Campo(const uint8_t* b, uint32_t off) {
+	T v;
+	std::memcpy(&v, b + off, sizeof(T));
+	return v;
+}
+bool Anotar(const int64_t* rc, int32_t pase, int32_t lista, const Pase& ps, uint64_t e, Dib& d, Fijadas& fj, MotivoN& m, const Arrastre& ar,
+            Ctx& cx) {
+	(void)e;
 	m = NOtro;
-	if (!Lee(item, e + 8) || !LeeN(it, item, sizeof(it)) || !Lee(sub_i, e + 0x14) || !Lee(flags, e + 0x18)) return false;
+	Lecturas& le = MisLecturas();
+	le.n         = 0;
+	if (!ar.e_ok || !ar.e_mat_ok) return false;
+	const uint64_t* it    = ar.e_it;
+	const int32_t   sub_i = static_cast<int32_t>(static_cast<uint32_t>(ar.e_cab[1] >> 32u)); // (e+0x14)
+	const uint32_t  flags = static_cast<uint32_t>(ar.e_cab[2]);                               // (e+0x18)
 	const uint64_t obj = it[0], mesh = it[2], drw = it[4];
-	uint64_t       mat = 0, mflags = 0, subs = 0;
-	if (!Lee(mat, obj + 0x20) || !Lee(mflags, mesh + 0x198) || !Lee(subs, mesh + 0x130)) return false;
+	const uint64_t mat = ar.e_mat;
+	uint8_t        mb[0xf8], ob[0x50];
+	if (!LeeN(mb, mesh + 0xa8, sizeof(mb))) return false;
+	const uint64_t mflags = Campo<uint64_t>(mb, 0x198 - 0xa8), subs = Campo<uint64_t>(mb, 0x130 - 0xa8);
 	if ((mflags & 0x10u) != 0) return m = NPiel, false;
 	if ((flags & 8u) != 0) return m = NTeselado, false;
 	{ // (12-10i) retenida en el juego: salto inmediato
@@ -1266,8 +1476,11 @@ bool Anotar(const int64_t* rc, int32_t pase, int32_t lista, const Pase& ps, uint
 	}
 	if (sub_i < 0) return false;
 	const uint64_t sub = subs + static_cast<uint64_t>(sub_i) * 0x48;
-	uint64_t       anim = 0, part = 0, cmesh = 0;
-	if (!Lee(anim, sub + 0x38) || !Lee(part, sub + 0x20) || !Lee(cmesh, part + 0x70) || cmesh == 0) return false;
+	uint64_t       sb[5] {}; // (sub+0x20 part, +0x28, +0x30 copias, +0x38 anim, +0x40)
+	uint64_t       cmesh = 0;
+	if (!LeeN(sb, sub + 0x20, sizeof(sb))) return false;
+	const uint64_t anim = sb[3], part = sb[0];
+	if (!Lee(cmesh, part + 0x70) || cmesh == 0) return false;
 	uint64_t vtab = cmesh + 0x238; // (tabla de V# del draw: 0x9f80a0)
 	Anim     an;
 	bool     hay_an = false;
@@ -1334,16 +1547,19 @@ bool Anotar(const int64_t* rc, int32_t pase, int32_t lista, const Pase& ps, uint
 			}
 		}
 	}
-	uint8_t est6c = 0;
-	int32_t est68 = 0;
-	if (!Lee(est6c, obj + 0x6c) || !Lee(est68, obj + 0x68)) return false;
+	if (!LeeN(ob, obj + 0x20, sizeof(ob))) return false;
+	const uint8_t est6c = Campo<uint8_t>(ob, 0x6c - 0x20);
+	const int32_t est68 = Campo<int32_t>(ob, 0x68 - 0x20);
 	if (est6c != 0x0b && est68 == 0) return m = NCarga, false;
 	// programas -> par traducido
 	const uint64_t prog = mat + 0x78 + static_cast<uint64_t>(static_cast<uint32_t>(pase)) * 0x38;
-	uint64_t       vs = 0, psh = 0, vh = 0, ph = 0, vc = 0, pc = 0;
-	uint32_t       vdw = 0, pdw = 0, bits = 0;
-	if (!Lee(vs, prog) || !Lee(psh, prog + 0x20) || !Programa(vs, vh, vdw, vc) || !Programa(psh, ph, pdw, pc) || !Lee(bits, mat + 0x3f4))
-		return m = NPrograma, false;
+	uint64_t       pg[5] {}, vh = 0, ph = 0, vc = 0, pc = 0;
+	uint8_t        tb_mat[0x4c4 - 0x3d8];
+	uint32_t       vdw = 0, pdw = 0;
+	if (!LeeN(pg, prog, sizeof(pg)) || !LeeN(tb_mat, mat + 0x3d8, sizeof(tb_mat))) return m = NPrograma, false;
+	const uint64_t vs = pg[0], psh = pg[4];
+	uint32_t       bits = Campo<uint32_t>(tb_mat, 0x3f4 - 0x3d8);
+	if (!Programa(vs, vh, vdw, vc) || !Programa(psh, ph, pdw, pc)) return m = NPrograma, false;
 	// (12-10h) par por (VS, PS) en una cache directa del hilo (antes: 102 comparaciones por entrada)
 	uint32_t par = EscenaPuraT::ParesN;
 	{
@@ -1373,12 +1589,13 @@ bool Anotar(const int64_t* rc, int32_t pase, int32_t lista, const Pase& ps, uint
 	if (((g_negra[par >> 6u].load(std::memory_order_relaxed) >> (par & 63u)) & 1u) != 0) return m = NDistinto, false;
 	d.par = static_cast<uint8_t>(par);
 	// CB del material [Ghidra 0xa84de0 -> 0x9113a0(ctx, mat+0x4b8)]: sin mezcla y el registro de DAT_02783000 conocido
-	int32_t m3e4 = 0, m3d8 = 0, m3e0 = 0;
-	if (!Lee(m3e4, mat + 0x3e4) || !Lee(m3d8, mat + 0x3d8) || !Lee(m3e0, mat + 0x3e0)) return false;
+	const int32_t m3e4 = Campo<int32_t>(tb_mat, 0x3e4 - 0x3d8), m3d8 = Campo<int32_t>(tb_mat, 0x3d8 - 0x3d8), m3e0 = Campo<int32_t>(tb_mat, 0x3e0 - 0x3d8);
 	if (m3e4 == 7 || m3d8 == 7) return m = NCb, false;
-	uint64_t cb0 = 0;
-	uint32_t cb1 = 0, rb = 0, rc1 = 0;
-	if (!Lee(cb0, mat + 0x4b8) || !Lee(cb1, mat + 0x4c0) || !Lee(rb, kEb + kDatBlend) || !Lee(rc1, kEb + kDatCbB)) return m = NCb, false;
+	const uint64_t cb0 = Campo<uint64_t>(tb_mat, 0x4b8 - 0x3d8);
+	const uint32_t cb1 = Campo<uint32_t>(tb_mat, 0x4c0 - 0x3d8);
+	if (cx.cb_st < 0) cx.cb_st = Lee(cx.rb, kEb + kDatBlend) && Lee(cx.rc1, kEb + kDatCbB) ? 1 : 0; // (registros DAT_: por pase)
+	if (cx.cb_st == 0) return m = NCb, false;
+	const uint32_t rb = cx.rb, rc1 = cx.rc1;
 	g_n.cb_reg0.store(rb, std::memory_order_relaxed), g_n.cb_reg1.store(rc1, std::memory_order_relaxed), g_n.cb_val1.store(cb1, std::memory_order_relaxed);
 	const uint32_t blend = static_cast<uint32_t>(cb0 >> 32u);
 	if (((rb & 0x3ffu) < 0x1e0u || (rb & 0x3ffu) > 0x1e7u) || ((blend >> 30u) & 1u) != 0) return m = NCb, false; // (CB_BLENDk_CONTROL.ENABLE)
@@ -1397,7 +1614,7 @@ bool Anotar(const int64_t* rc, int32_t pase, int32_t lista, const Pase& ps, uint
 			return m = NCb, false;
 		}
 	}
-	if (!Rasterizado(rc, m3e0 == 2 ? 2u : m3e0 == 1 ? 1u : 0u, d)) return m = NRas, false;
+	if (!Rasterizado(cx, rc, m3e0 == 2 ? 2u : m3e0 == 1 ? 1u : 0u, d)) return m = NRas, false;
 	// tabla de usuario empaquetada [Ghidra 0xab57d0 + 0xabc4b0/0x9f80a0/0xa2c160/0xa84ee0 como rn-sombras-puras.cpp]
 	uint64_t       pk[10] {};
 	uint32_t       npk = 0;
@@ -1409,13 +1626,12 @@ bool Anotar(const int64_t* rc, int32_t pase, int32_t lista, const Pase& ps, uint
 		uint64_t x = static_cast<uint64_t>(rc[0x16 + b]);
 		if (b == 0) x = vt;
 		else if (b == 3) {
-			if (!Lee(x, mesh + 0xa8)) return m = NBits, false;
+			x = Campo<uint64_t>(mb, 0);
 		} else if (b == 4) {
 			if (!ar.ok1a) return m = NBits, false;
 			x = ar.r1a; // (mat+0x4e8 si mat+0x510 != 0; si no, el arrastrado: 0xa84ee0)
 		} else if (b == 6) {
-			uint64_t p40 = 0, glob = 0;
-			if (!Lee(p40, sub + 0x40)) return m = NBits, false;
+			uint64_t p40 = sb[4], glob = 0;
 			if (p40 == 0 && (!Lee(glob, kEb + kGlob) || !Lee(p40, glob + 0x580))) return m = NBits, false;
 			if (!Lee(x, p40 + 8)) return m = NBits, false;
 		} else if (b == 9) {
@@ -1427,12 +1643,13 @@ bool Anotar(const int64_t* rc, int32_t pase, int32_t lista, const Pase& ps, uint
 		pk[npk++] = x & M48;
 	}
 	// indices [Ghidra 0xaba900 -> 0x914360; 0xaa1e20: 32 bits si (dword +4 & 0x3fff0000) == 0x40000]
-	uint32_t iv1 = 0;
-	if (!Lee(iv1, cmesh + 8 + 4) || !Lee(d.inicio, drw + 0x38) || !Lee(d.cuenta, drw + 0x3c)) return m = NIndices, false;
+	uint32_t iv1 = 0, dr[2] {};
+	if (!Lee(iv1, cmesh + 8 + 4) || !LeeN(dr, drw + 0x38, 8)) return m = NIndices, false;
+	d.inicio = dr[0], d.cuenta = dr[1];
 	d.isz = (iv1 & 0x3fff0000u) == 0x40000u ? 4u : 2u;
 	if (d.cuenta != 0) {
 		uint64_t                 ibytes = 0;
-		const MallasPuras::Vista vi     = MallasPuras::BuscarRanura(cmesh, 0, &ibytes);
+		const MallasPuras::Vista vi     = cx.Ranura0(cmesh, &ibytes);
 		if (!vi) {
 			{
 				const uint64_t sl = cmesh + MallaNativa::SlotFirst;
@@ -1448,14 +1665,13 @@ bool Anotar(const int64_t* rc, int32_t pase, int32_t lista, const Pase& ps, uint
 			MallasPuras::PedirRanura(cmesh, 0);
 			return m = NMalla, false;
 		}
-		fj.b.push_back(vi.buffer);
 		if ((uint64_t {d.inicio} + d.cuenta) * d.isz > ibytes || vi.offset % d.isz != 0) return m = NIndices, false;
 		d.ib = reinterpret_cast<VkBuffer>(RnSombras::BufferHandle(vi.buffer));
 		d.io = vi.offset;
 		if (d.ib == VK_NULL_HANDLE) return m = NMalla, false;
 	}
-	if (!Describir(PV, pk, npk, d.uv, d.nuv, d, true, fj, m, hay_an ? &an : nullptr, cmesh)) return false;
-	if (!Describir(PP, pk, npk, d.up, d.nup, d, false, fj, m, hay_an ? &an : nullptr, cmesh)) return false;
+	if (!Describir(PV, pk, npk, d.uv, d.nuv, d, true, fj, m, hay_an ? &an : nullptr, cmesh, cx, &PP)) return false;
+	if (!Describir(PP, pk, npk, d.up, d.nup, d, false, fj, m, hay_an ? &an : nullptr, cmesh, cx, &PV)) return false;
 	// (12-10g, CRASH del log 20261210-053926-396: lectura de 0x1c8 dentro del driver desde GrabarDraws) ningun handle nulo
 	// llega a vkCmdPushDescriptorSetKHR: BufferHandle de un bloque sin VkBuffer (o liberado) da 0 y los flujos con hueco
 	// (flujo 2 sin flujo 1) dejaban {VK_NULL_HANDLE} en medio. Un draw asi va al juego (malla) en vez de grabarse.
@@ -1671,11 +1887,15 @@ void Destinos(const Pase& p, EscenaPuraReg::Info& in) {
 }
 
 // (lista nueva) Fijaciones de la entrada a la lista: se sueltan cuando la GPU acabo con ella (AlReciclar).
-RnEnvio::Lista* AbrirLista(Fijadas& fj) {
+RnEnvio::Lista* AbrirLista(Fijadas& fj, Pins* pins) {
 	RnEnvio::Lista* l = RnEnvio::Abrir("escena-pura", true);
 	if (l == nullptr) return nullptr;
 	for (void* b: fj.b) RnEnvio::AlReciclar(l, &MallasPuras::SoltarCb, b);
 	fj.b.clear();
+	if (pins != nullptr) { // (12-10m) las fijaciones de malla del pase: UNA referencia por lista (un solo AlReciclar)
+		pins->refs.fetch_add(1, std::memory_order_acq_rel);
+		RnEnvio::AlReciclar(l, &PinsSoltar, pins);
+	}
 	for (uint64_t c: fj.pieles) RnEnvio::AlReciclar(l, &PielSoltarCb, reinterpret_cast<void*>(c)); // (cuando la GPU acabo)
 	fj.pieles.clear();
 	return l;
@@ -1706,6 +1926,7 @@ bool GrabarDraws(RnEnvio::Lista* l, const Pase& p, const Vistas& vs, const Dib* 
 	const VkImageView* cv   = vs.cv;
 	const VkImageView  dv   = vs.dv;
 	const bool         sten = vs.sten;
+	const uint64_t        tg0 = AhoraNs();
 	const VkCommandBuffer cb = RnEnvio::Comandos(l);
 	if (cb == VK_NULL_HANDLE) return false;
 	{
@@ -1753,6 +1974,8 @@ bool GrabarDraws(RnEnvio::Lista* l, const Pase& p, const Vistas& vs, const Dib* 
 	const VkRect2D   sc {{0, 0}, {p.ancho, p.alto}};
 	D.vkCmdSetViewport(cb, 0, 1, &vp);
 	D.vkCmdSetScissor(cb, 0, 1, &sc);
+	const uint64_t tg1 = AhoraNs();
+	uint64_t       ndraws = 0;
 	VkPipeline pipe = VK_NULL_HANDLE;
 	uint64_t   ras  = ~0ull;
 	// lo ultimo empujado por enlace (los descriptores empujados se conservan entre draws: solo se empuja lo que cambia)
@@ -1761,6 +1984,9 @@ bool GrabarDraws(RnEnvio::Lista* l, const Pase& p, const Vistas& vs, const Dib* 
 	VkDescriptorBufferInfo prev_b[2 + kMaxFlujos] {}, prev_p[kMaxFlujos] {};
 	VkDescriptorImageInfo  prev_i[kMaxTex] {};
 	bool                   hay_prev = false;
+	VkBuffer               ib_ult   = VK_NULL_HANDLE;
+	VkDeviceSize           io_ult   = 0;
+	uint32_t               isz_ult  = 0;
 	for (size_t q = 0; q < n; ++q) {
 		const Dib& d = dib[q];
 		if (d.cuenta == 0) continue; // (DrawIndexOffset de 0 indices: nada que dibujar)
@@ -1838,16 +2064,25 @@ bool GrabarDraws(RnEnvio::Lista* l, const Pase& p, const Vistas& vs, const Dib* 
 		}
 		hay_prev = true;
 		D.vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.layout, 0, nw, w);
-		D.vkCmdBindIndexBuffer(cb, d.ib, d.io, d.isz == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+		if (d.ib != ib_ult || d.io != io_ult || d.isz != isz_ult) { // (12-10m) indices solo si cambian (submallas de una CMesh)
+			D.vkCmdBindIndexBuffer(cb, d.ib, d.io, d.isz == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+			ib_ult = d.ib, io_ult = d.io, isz_ult = d.isz;
+		}
 		D.vkCmdDrawIndexed(cb, d.cuenta, 1, d.inicio, 0, 0);
+		++ndraws;
 	}
+	const uint64_t tg2 = AhoraNs();
 	D.vkCmdEndRendering(cb);
+	g_n.g_seg.fetch_add((tg1 - tg0) + (AhoraNs() - tg2), std::memory_order_relaxed);
+	g_n.g_draws_ns.fetch_add(tg2 - tg1, std::memory_order_relaxed);
+	g_n.g_draws.fetch_add(ndraws, std::memory_order_relaxed);
+	g_n.g_segs.fetch_add(1, std::memory_order_relaxed);
 	return true;
 }
 
 // Graba los draws [ini, fin) en una lista nueva. nullptr: no se pudo (nada grabado: el emulador traduce su PM4).
-RnEnvio::Lista* Grabar(const Pase& p, const Dib* dib, size_t n, Fijadas& fj, Verif* verif) {
-	RnEnvio::Lista* l = AbrirLista(fj);
+RnEnvio::Lista* Grabar(const Pase& p, const Dib* dib, size_t n, Fijadas& fj, Verif* verif, Pins* pins) {
+	RnEnvio::Lista* l = AbrirLista(fj, pins);
 	if (l == nullptr) return nullptr;
 	Vistas vs;
 	if (!CrearVistas(l, p, vs)) {
@@ -1880,14 +2115,18 @@ struct Corrida {
 	uint32_t* ini = nullptr;
 	uint32_t  dw  = 0;
 };
-RnEnvio::Lista* GrabarVarios(const Pase& p, const Dib* dib, const std::vector<Corrida>& cor, Fijadas& fj) {
-	RnEnvio::Lista* l = AbrirLista(fj);
+RnEnvio::Lista* GrabarVarios(const Pase& p, const Dib* dib, const std::vector<Corrida>& cor, Fijadas& fj, Pins* pins) {
+	const uint64_t  t0 = AhoraNs();
+	RnEnvio::Lista* l  = AbrirLista(fj, pins);
 	if (l == nullptr) return nullptr;
 	Vistas vs;
 	bool   ok = CrearVistas(l, p, vs);
+	g_n.g_abrir.fetch_add(AhoraNs() - t0, std::memory_order_relaxed);
 	for (size_t c = 0; ok && c < cor.size(); ++c) {
 		ok = GrabarDraws(l, p, vs, dib + cor[c].i, cor[c].j - cor[c].i);
+		const uint64_t ts = AhoraNs();
 		(void)RnEnvio::Segmento(l);
+		g_n.g_seg.fetch_add(AhoraNs() - ts, std::memory_order_relaxed); // (fin del buffer del segmento: fijo por segmento)
 	}
 	if (!ok) {
 		RnEnvio::Descartar(l);
@@ -1959,6 +2198,15 @@ void InformeN() {
 		std::printf("[escena-pura] (12-10i) RETENIDAS al juego sin anotar %.1f por pase | (12-10l) nativas que cayeron al juego (cambio unico) %llu\n", static_cast<double>(g_dec_saltos.load()) / L, static_cast<unsigned long long>(g_dec_alterna.load()));
 		std::printf("[escena-pura] (12-10h) ANOTAR us por entrada: nativa %.2f, al juego %.2f (el 'por nativo' de DIBUJO reparte el gancho "
 		            "ENTERO -tambien las entradas que van al juego- entre los nativos)\n", pe(1), pe(0));
+		{
+			const auto   U  = [](const std::atomic<uint64_t>& x) { return static_cast<double>(x.load()); };
+			const double dn = std::max(1.0, U(q.g_draws)), sn = std::max(1.0, U(q.g_segs)), ln = std::max(1.0, U(q.listas));
+			std::printf("[escena-pura] (12-10m) COSTE POR DRAW: anotar nativa %.2f us (LeeG por entrada nativa %.1f, antes ~20) | grabar: "
+			            "bucle de draws %.3f us por draw, fijo por segmento %.2f us (%.2f draws por segmento -> %.3f us por draw), abrir+vistas "
+			            "%.2f us por lista | fijaciones de malla pedidas %llu, ahorradas (misma malla en el pase) %llu\n",
+			            pe(1), q.lect_n.load() == 0 ? 0.0 : U(q.lect_g) / U(q.lect_n), U(q.g_draws_ns) / 1e3 / dn, U(q.g_seg) / 1e3 / sn,
+			            dn / sn, U(q.g_seg) / 1e3 / dn, U(q.g_abrir) / 1e3 / ln, A(q.fij_pedidas), A(q.fij_ahorradas));
+		}
 	}
 	std::printf("[escena-pura] (10) VARIOS TRAMOS POR LISTA: listas por pase %.2f, tramos por lista %.2f | grabar+asociar por draw "
 		            "nativo %.3f us (objetivo < 1.4) | vistas de destino creadas %llu, reusadas %llu\n",
@@ -2025,6 +2273,7 @@ uint64_t Dibujar(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, i
 	std::vector<Dib>     dib(n);
 	std::vector<char>    si(n, 0);
 	std::vector<Fijadas> fj(n);
+	Ctx                  cx; // (12-10m) fijaciones de malla, rasterizado y registros del pase (una vez por pase)
 	uint64_t nat = 0;
 	Arrastre ar;
 	ar.r1a = static_cast<uint64_t>(rc[0x1a]) & M48, ar.r1f = static_cast<uint64_t>(rc[0x1f]) & M48;
@@ -2033,8 +2282,10 @@ uint64_t Dibujar(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, i
 		fj[i].b.clear();
 		ar.Paso(b + i * 0x20);
 		const uint64_t ta0 = AhoraNs();
-		const bool ok = Anotar(rc, pase, lista, ps, b + i * 0x20, dib[i], fj[i], m, ar);
+		t_lect_g      = 0;
+		const bool ok = Anotar(rc, pase, lista, ps, b + i * 0x20, dib[i], fj[i], m, ar, cx);
 		g_n.an_ns[ok ? 1 : 0].fetch_add(AhoraNs() - ta0, std::memory_order_relaxed);
+		if (ok) g_n.lect_g.fetch_add(t_lect_g, std::memory_order_relaxed), g_n.lect_n.fetch_add(1, std::memory_order_relaxed);
 		g_n.an_n[ok ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
 		if (dib[i].anim_clave != 0) NotaAnim(dib[i].anim_clave, dib[i].anim_fot, ok, m == NAnimada);
 		// (12-10i) solo lo anotado de verdad cambia la retencion (un salto por retencion no la alarga)
@@ -2087,7 +2338,7 @@ uint64_t Dibujar(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, i
 				for (uint64_t k = i; k < j; ++k) v->pares[dib[k].par >> 6u] |= uint64_t {1} << (dib[k].par & 63u);
 			}
 			const uint64_t tg = AhoraNs();
-			RnEnvio::Lista* l = Grabar(ps, dib.data() + i, j - i, todo, v);
+			RnEnvio::Lista* l = Grabar(ps, dib.data() + i, j - i, todo, v, cx.pins);
 			if (l != nullptr && !grabando.Vale()) { // (12-10j: una vista de textura murio mientras se grababa)
 				RnEnvio::Descartar(l);
 				l = nullptr;
@@ -2137,7 +2388,7 @@ uint64_t Dibujar(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, i
 		for (const Corrida& c: cor)
 			for (uint64_t k = c.i; k < c.j; ++k) todo.Mover(fj[k]);
 		const uint64_t  tg = AhoraNs();
-		RnEnvio::Lista* l  = GrabarVarios(ps, dib.data(), cor, todo);
+		RnEnvio::Lista* l  = GrabarVarios(ps, dib.data(), cor, todo, cx.pins);
 		if (l != nullptr && !grabando.Vale()) { // (12-10j: una vista de textura murio mientras se grababa)
 			RnEnvio::Descartar(l);
 			l = nullptr;
@@ -2174,6 +2425,7 @@ uint64_t Dibujar(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, i
 		t_asociar += AhoraNs() - ta;
 	}
 	be[0] = b, be[1] = e;
+	g_n.fij_pedidas.fetch_add(cx.pedidas, std::memory_order_relaxed), g_n.fij_ahorradas.fetch_add(cx.ahorradas, std::memory_order_relaxed);
 	g_n.nativos.fetch_add(hechos, std::memory_order_relaxed);
 	g_n.juego.fetch_add(n - hechos, std::memory_order_relaxed);
 	g_n.ns.fetch_add(AhoraNs() - t0 - t_juego, std::memory_order_relaxed);
