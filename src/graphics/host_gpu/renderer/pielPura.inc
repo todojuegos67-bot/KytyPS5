@@ -408,8 +408,13 @@ void Sondear(CommandScheduler& scheduler, GraphicContext& g) {
 }
 
 std::atomic<uint64_t> g_alta_emu {0}, g_alta_emu_fallo {0}; // (12-10) salidas publicadas tras un dispatch del emulador
+std::atomic<RenderContext*> g_ctx {nullptr};   // (12-10zb) el del hilo de render, para PielPuraObtenerSalida
+std::atomic<uint64_t>       g_obt_ahora[3] {}; // (12-10zb) publicadas / sin cerrojo a tiempo / sin bufer valido
 void Informe() {
 	auto& s = g_s;
+	std::printf("[piel-pura-nat] (12-10zb) salidas obtenidas EN EL FOTOGRAMA por las sombras (hilo del juego): publicadas %llu, sin cerrojo a "
+	            "tiempo %llu, sin bufer valido %llu\n", static_cast<unsigned long long>(g_obt_ahora[0].load()),
+	            static_cast<unsigned long long>(g_obt_ahora[1].load()), static_cast<unsigned long long>(g_obt_ahora[2].load()));
 	std::printf("[piel-pura-nat] (12-10) salidas del EMULADOR publicadas en piel-sombras %llu (sin bufer %llu) | traspasadas al unir "
 	            "buferes %llu\n", static_cast<unsigned long long>(g_alta_emu.load()), static_cast<unsigned long long>(g_alta_emu_fallo.load()),
 	            static_cast<unsigned long long>(PielSombras::g_traspasadas.load()));
@@ -563,6 +568,27 @@ void MarcaHecho(uint64_t pos, uint64_t tan, uint64_t fot, uint32_t nverts) {
 } // namespace PielPuraNat
 
 // --- API publica (native/piel-pura-hecho.h) ---
+bool PielPuraObtenerSalida(uint64_t base, uint64_t bytes, uint64_t max_ns) {
+	namespace P = PielPuraNat;
+	RenderContext* const ctx = P::g_ctx.load(std::memory_order_acquire);
+	if (ctx == nullptr || base == 0 || bytes == 0) return false;
+	auto& mx = ctx->GetMutex();
+	if (!mx.TryRequesterLock(max_ns)) {
+		P::g_obt_ahora[1].fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	auto&   cache = ctx->GetBufferCache();
+	Buffer* b     = cache.GetBufferIfLive(cache.RegisteredBuffer(base, bytes));
+	if (b == nullptr) {
+		(void)cache.ObtainBuffer(base, bytes, false, false);
+		b = cache.GetBufferIfLive(cache.RegisteredBuffer(base, bytes));
+	}
+	const bool ok = b != nullptr && base >= b->CpuAddress() && base - b->CpuAddress() + bytes <= b->Size() && !cache.IsRegionCpuModified(base, bytes);
+	if (ok) PielSombras::Alta(base, ctx->FrameNumber() + 1u, static_cast<VkBuffer>(b->Handle()), base - b->CpuAddress(), bytes, 12u);
+	mx.Unlock();
+	P::g_obt_ahora[ok ? 0 : 2].fetch_add(1, std::memory_order_relaxed);
+	return ok;
+}
 uint64_t PielPuraFotogramaRender() { return PielPuraNat::g_fot.load(std::memory_order_relaxed); }
 bool PielPuraHecho(uint64_t base_pos_salida, PielPuraHechoInfo* out) {
 	namespace P = PielPuraNat;
@@ -746,6 +772,7 @@ static bool PielPuraDispatchImpl(RenderContext& context, CommandBuffer& buffer, 
 		return false;
 	};
 	if (!P::Init(g)) return no(P::MInit);
+	P::g_ctx.store(&context, std::memory_order_release); // (12-10zb)
 	P::ResolverPedidas(context); // (12-10b)
 	const bool  mide = (++s.fase_cont & 15u) == 0; // (fases: 1 de cada 16)
 	P::Cronofase crono(mide);

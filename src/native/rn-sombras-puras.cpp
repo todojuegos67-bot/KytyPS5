@@ -1908,7 +1908,22 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 		(void)piel_sel;
 		// (12-10za) era nativa y su salida murio (Muere -> re-pedida): espera corta a que el hilo de render la publique
 		// (ResolverPedidas, ahora con ObtainBuffer como el draw del juego), en vez de fijarla al juego para siempre.
-		if (!Reintenta([&] { return PielSombras::Buscar(vbase, fr, vbytes, d.vb, d.vo, clave, ~uint64_t {0} >> 1u, &por); }, g_esp_skin)) {
+		// (12-10zb) la espera corta no conseguia NUNCA la salida (0 de 12 en el log 20261210-094952-537): ResolverPedidas
+		// solo corre en el hilo de render al llegar al siguiente dispatch de skinning, que va DETRAS del juego. Ahora el
+		// propio hilo del juego hace lo mismo que ResolverPedidas kObtener (ObtainBuffer + bufer registrado que cubre el
+		// rango = el que leera el draw del juego, y donde el compute de este fotograma escribira la pose antes del ancla),
+		// con el cerrojo del render acotado a 200 us. Sin esto la clave quedaba fija al juego para siempre (122 claves,
+		// ~13 draws por pase en c2).
+		bool obt = false;
+		if (!Reintenta(
+		        [&] {
+			        if (PielSombras::Buscar(vbase, fr, vbytes, d.vb, d.vo, clave, ~uint64_t {0} >> 1u, &por)) return true;
+			        if (obt || !t_era_nat || por != PielSombras::Por::Tabla) return false;
+			        obt = true;
+			        return PielPuraObtenerSalida(vbase, vbytes, 200000u) &&
+			               PielSombras::Buscar(vbase, PielPuraFotogramaRender(), vbytes, d.vb, d.vo, clave, ~uint64_t {0} >> 1u, &por);
+		        },
+		        g_esp_skin)) {
 			const SkinMot sm = por == PielSombras::Por::Bytes ? SkBytes : por == PielSombras::Por::Vieja ? SkVieja : por == PielSombras::Por::Alinea ? SkAlinea : SkTabla;
 			g_skin_mot[sm].fetch_add(1, std::memory_order_relaxed);
 			t_asitio = AsSkin0 + static_cast<uint32_t>(sm);

@@ -29,6 +29,11 @@ namespace Libs::Graphics {
 bool PielPuraHecho(uint64_t base_pos_salida, PielPuraHechoInfo* out);
 // Fotograma actual del render (+1), el mismo reloj que PielPuraHechoInfo::fotograma.
 uint64_t PielPuraFotogramaRender();
+// (12-10zb, hilo del juego) publica YA en piel-sombras la salida de skinning [base, base+bytes) con el bufer REGISTRADO
+// de la cache que la cubre (ObtainBuffer como el draw del juego si murio), lo mismo que ResolverPedidas kObtener pero
+// en este fotograma. Cerrojo del render acotado a max_ns. true: publicada.
+bool PielPuraObtenerSalida(uint64_t base, uint64_t bytes, uint64_t max_ns);
 } // namespace Libs::Graphics
 using Libs::Graphics::PielPuraFotogramaRender;
 using Libs::Graphics::PielPuraHecho;
+using Libs::Graphics::PielPuraObtenerSalida;

@@ -44,6 +44,9 @@ public:
 	void BecomeOwner();
 	void ResignOwner();
 
+	// (12-10zb) Como RequesterLock pero acotado: false si en `max_ns` no se consigue (hilo del juego: sin tirones ni
+	// riesgo de esperar a un render que espera al juego). Se suelta con Unlock().
+	bool TryRequesterLock(uint64_t max_ns);
 	void Lock() {
 		if (!t_owner) return RequesterLock();
 		if (m_owner_depth++ != 0) return;

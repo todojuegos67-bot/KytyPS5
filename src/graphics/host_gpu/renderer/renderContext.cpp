@@ -10,6 +10,8 @@
 #include "local/tej-lag.h" // (tej-var)
 
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include <cstdlib>
 #include <thread>
 
@@ -81,6 +83,32 @@ void RenderMutex::RequesterLock() {
 		TejLag::g_acc[TejLag::RmReq].n.fetch_add(1, std::memory_order_relaxed);
 		TejLag::g_acc[TejLag::RmReq].ticks.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
 	}
+}
+
+bool RenderMutex::TryRequesterLock(uint64_t max_ns) {
+	if (t_owner) return false;
+	if (t_requester_depth != 0) {
+		++t_requester_depth;
+		return true;
+	}
+	const auto fin = std::chrono::steady_clock::now() + std::chrono::nanoseconds(max_ns);
+	while (!m_mutex.TryLock()) {
+		if (std::chrono::steady_clock::now() >= fin) return false;
+		std::this_thread::yield();
+	}
+	t_requester_depth = 1;
+	if (!m_owner_exists || !m_asymmetric) return true;
+	m_requested.store(1, std::memory_order_relaxed);
+	std::atomic_thread_fence(std::memory_order_seq_cst);
+	(void)LocalPlatform::FlushProcessWriteBuffers();
+	while (m_busy.load(std::memory_order_acquire) != 0) {
+		if (std::chrono::steady_clock::now() >= fin) {
+			RequesterUnlock();
+			return false;
+		}
+		std::this_thread::yield();
+	}
+	return true;
 }
 
 void RenderMutex::RequesterUnlock() {
