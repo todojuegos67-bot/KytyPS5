@@ -1453,13 +1453,8 @@ bool Screen(Settings& s, ImVec2 o, ImVec2 size, float unit, bool page, bool* clo
 	// or used (local/iconos-botones.h): never PlayStation by default with an Xbox / XInput pad around.
 	// (iconos-xbox3) The choice being edited in this menu (s.button_icons) counts at once, before it reaches the env; with
 	// no pad known yet the Xbox drawing (the PC's usual pad), PlayStation only when a PlayStation pad was seen.
-	const int       forced  = s.button_icons == "playstation" ? ButtonIcons::kPs
-	                          : s.button_icons == "xbox"      ? ButtonIcons::kXbox
-	                                                          : ButtonIcons::Forced();
-	const bool      ps      = forced == ButtonIcons::kPs     ? true
-	                          : forced == ButtonIcons::kXbox ? false
-	                          : pad != nullptr               ? IsPlayStation(pad)
-	                                                         : ButtonIcons::g_pad_kind.load() == ButtonIcons::kPs;
+	// (iconos-xbox4) Xbox fijo siempre: ni el mando detectado ni el ajuste guardado ponen PlayStation.
+	const bool      ps      = false;
 	const bool      xb_art  = !ps;
 	const double    now     = Anim::Now();
 	// Shown again after a pause (opened, or the page changed): its entrance plays again.

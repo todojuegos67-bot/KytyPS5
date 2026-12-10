@@ -160,9 +160,9 @@ const Choice kDlss5Strengths[] = {{"baja", "Baja"}, {"media", "Media"}, {"alta",
 const int    kDlss5StrengthCount = 3;
 const Choice kYesNo[] = {{"0", "No"}, {"1", "Sí"}};
 const int    kYesNoCount = 2;
-const Choice kButtonIcons[] = {{"auto", "Autom\xC3\xA1tico (\xC3\xBAltimo dispositivo usado)"}, {"playstation", "PlayStation"}, {"xbox", "Xbox"},
+const Choice kButtonIcons[] = {{"auto", "Xbox"},
                                {"teclado", "Teclado y rat\xC3\xB3n"}}; // (iconos-xbox, iconos-teclado)
-const int    kButtonIconCount = 4;
+const int    kButtonIconCount = 2; // (iconos-xbox4) sin PlayStation: Xbox fijo
 const Choice kSoulsModes[] = {{"ninguno", "Personalizado (ningun modo)"},
                               {"ligero", "Modo Souls ligero"},
                               {"ligero-plus", "Modo Souls ligero +"},
@@ -291,7 +291,7 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	str("aviso_version_ignorada", s->version_warn_skip); // (version-juego)
 	boo("continuar_f1", s->continue_f1);
 	str("iconos_botones", s->button_icons); // (iconos-xbox)
-	if (s->button_icons != "playstation" && s->button_icons != "xbox" && s->button_icons != "teclado") s->button_icons = "auto";
+	if (s->button_icons != "teclado") s->button_icons = "auto"; // (iconos-xbox4) "playstation"/"ps" viejo -> Xbox
 	boo("pantalla_completa", s->fullscreen);
 	// (lanzador-ventana) F2 of the launcher has its own key now; bc96edb0 wrote it into pantalla_completa: a file without
 	// lanzador_ventana and pantalla_completa=0 is that, so the game goes back to full screen (once: the key is then written).

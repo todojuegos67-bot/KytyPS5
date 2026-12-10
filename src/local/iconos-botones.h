@@ -64,7 +64,7 @@ inline int ParseStyle(const char* v) {
 	if (v == nullptr) return 0;
 	const std::string s(v);
 	if (s == "xbox") return kXbox;
-	if (s == "playstation" || s == "ps") return kPs;
+	// (iconos-xbox4) PlayStation ya no existe: un valor viejo "playstation"/"ps" es Xbox.
 	if (s == "teclado" || s == "kbm") return kKbm;
 	return 0;
 }
@@ -74,14 +74,10 @@ inline bool KbmOn() {
 	const char* v = std::getenv("KYTY_KBM");
 	return v != nullptr && v[0] == '1';
 }
-// The style the last device asks for (Automatico).
-inline int DeviceStyle() {
-	const int d = g_device.load(std::memory_order_relaxed);
-	if (d != 0) return d;
-	const int pad = g_pad_kind.load(std::memory_order_relaxed);
-	if (pad != 0) return pad;
-	return KbmOn() ? kKbm : kPs;
-}
+// (iconos-xbox4) Automatico = Xbox siempre (decision del usuario: "dejalo ya siempre asi"); no depende del mando
+// detectado ni del ultimo dispositivo tocado (antes: teclado si KYTY_KBM y se tocaba una tecla, PlayStation sin mando).
+// Solo "teclado" elegido a mano en el lanzador cambia el estilo; PlayStation ya no existe.
+inline int DeviceStyle() { return kXbox; }
 inline int TargetStyle() {
 	const int f = Forced();
 	return f != 0 ? f : DeviceStyle();
@@ -786,9 +782,10 @@ inline std::filesystem::path RedirectRead(const std::filesystem::path& real) {
 		const int forced = Forced();
 		g_shown          = TargetStyle();
 		g_active         = forced == 0;
-		std::printf("[iconos-botones] estilo %s (%s; ultimo dispositivo: %s)\n", Detail::StyleName(g_shown.load()),
-		            forced != 0 ? "elegido en el lanzador" : "automatico, cambia en caliente",
-		            g_device.load() == kKbm ? "teclado / raton" : g_device.load() != 0 || g_pad_kind.load() != 0 ? "mando" : "ninguno aun");
+		const int pad = g_pad_kind.load();
+		std::printf("[iconos] mando detectado %s | iconos del juego: %s (%s)\n",
+		            pad == kPs ? "PlayStation" : pad == kXbox ? "Xbox/XInput" : "ninguno aun", Detail::StyleName(g_shown.load()),
+		            forced != 0 ? "elegido a mano en el lanzador" : "por defecto Xbox siempre");
 		std::fflush(stdout);
 	}
 	if (Forced() == kPs) return {}; // nothing to change, ever
