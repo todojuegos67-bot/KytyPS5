@@ -732,21 +732,91 @@ uint32_t SharedBufferVotes() {
 }
 } // namespace
 
-bool BufferCache::VoteShared(BufferId id) {
+// KYTY_SHARE_WRITE_FAULTS=0 turns it off. Wolverine (medir-todo-2, build 6d094e6): 670 ms of
+// game-thread waits every 5 s, 84 % by game WRITES (eboot 0x3d9a453, vmovups store in the
+// virtual 0x3d99ba0 that fills 128-byte and 48-byte per-instance matrix entries into a GPU
+// buffer, address = descriptor [+0x40]/[+0x44] << 8) to pages the dispatch f2f81fa4e946c837 is
+// still writing. On PS5 both write the same unified memory without waiting; the emulator waited
+// for the dispatch and downloaded the page (avg 4 ms, 13 ticks behind). Shared (imported guest
+// memory), the CPU stores land directly and the dispatch writes the same memory: no fault, no
+// wait, no copy. Up to KYTY_SHARE_WRITE_MAX_KB (default 4096) per buffer; a buffer that then
+// makes the GPU thread wait (> 30 ms per 120 frames) goes back to video memory for good.
+static bool ShareWriteFaultsEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_SHARE_WRITE_FAULTS");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled;
+}
+static uint64_t ShareWriteMaxBytes() {
+	static const uint64_t bytes = [] {
+		const char* value = std::getenv("KYTY_SHARE_WRITE_MAX_KB");
+		return (value != nullptr ? std::strtoull(value, nullptr, 10) : uint64_t {4096}) * 1024u;
+	}();
+	return bytes;
+}
+
+bool BufferCache::VoteShared(BufferId id, bool is_write) {
 	if (!SharedBuffersEnabled() || IsBufferInvalid(id) || id == NULL_BUFFER_ID) {
 		return false;
 	}
 	auto&      old   = m_slot_buffers[id];
 	const auto begin = old.CpuAddress();
 	const auto size  = old.Size();
-	if (old.IsShared() || size > SharedBufferMaxBytes() || begin % 4096u != 0 || size % 4096u != 0) {
+	const bool write_vote = is_write && ShareWriteFaultsEnabled() && size <= ShareWriteMaxBytes();
+	if (old.IsShared() || (size > SharedBufferMaxBytes() && !write_vote) || begin % 4096u != 0 ||
+	    size % 4096u != 0) {
 		return false;
 	}
-	if (++m_shared_votes[begin] < SharedBufferVotes() || m_shared_attempts[begin] >= 3) {
+	// A write vote may retry more: its failures are mostly transient (a download in flight).
+	const uint32_t max_attempts = write_vote ? 8u : 3u;
+	if (++m_shared_votes[begin] < SharedBufferVotes() || m_shared_attempts[begin] >= max_attempts) {
 		return false;
 	}
 	m_shared_votes[begin] = 0;
-	return ShareBuffer(id, "readback");
+	if (!ShareBuffer(id, write_vote ? "game writes to GPU-written pages" : "readback")) {
+		return false;
+	}
+	if (write_vote) {
+		m_write_shared_wait_us[begin] = 0;
+	}
+	return true;
+}
+
+void BufferCache::NoteWriteSharedWait(uint64_t begin, uint64_t us) {
+	if (const auto found = m_write_shared_wait_us.find(begin); found != m_write_shared_wait_us.end()) {
+		found->second += us;
+	}
+}
+
+void BufferCache::DropSlowWriteShared() {
+	if (m_write_shared_wait_us.empty()) {
+		return;
+	}
+	const uint64_t frame = m_graphics.presented_frames.load(std::memory_order_relaxed);
+	if (frame < m_write_shared_window + 120u) {
+		return;
+	}
+	m_write_shared_window = frame;
+	std::vector<uint64_t> drop;
+	for (auto& [begin, us]: m_write_shared_wait_us) {
+		if (us > 30000u) {
+			drop.push_back(begin);
+		}
+		us = 0;
+	}
+	for (const auto begin: drop) {
+		m_write_shared_wait_us.erase(begin);
+		m_shared_attempts[begin] = 100; // never again
+		if (const auto found = m_buffers.find(begin); found != m_buffers.end()) {
+			const auto id = found->second;
+			if (!IsBufferInvalid(id) && id != NULL_BUFFER_ID && m_slot_buffers[id].IsShared()) {
+				std::fprintf(stderr, "[share-write] 0x%llx: the GPU thread waited for it, back to video memory\n",
+				             static_cast<unsigned long long>(begin));
+				DeleteBuffer(id);
+			}
+		}
+	}
 }
 
 bool BufferCache::ShareBuffer(BufferId id, const char* reason) {
@@ -857,6 +927,7 @@ void BufferCache::NoteCpuUpload(const Buffer& buffer, bool uploaded, bool gpu_wr
 }
 
 void BufferCache::ShareRewrittenBuffers() {
+	DropSlowWriteShared();
 	if (!ShareWrittenEnabled()) {
 		return;
 	}
@@ -2706,7 +2777,7 @@ uint64_t BufferCache::ReadMemoryStep(uint64_t vaddr, uint64_t size, bool is_writ
 		return 0;
 	}
 	if (!from_gpu_thread && SharedBuffersEnabled()) {
-		if (const auto id = FindBuffer(vaddr, size); VoteShared(id)) {
+		if (const auto id = FindBuffer(vaddr, size); VoteShared(id, is_write)) {
 			t_rm_path = RmPathVote;
 			return 0;
 		}
@@ -2720,7 +2791,11 @@ uint64_t BufferCache::ReadMemoryStep(uint64_t vaddr, uint64_t size, bool is_writ
 		if (const auto found = m_shared_write_ticks.find(begin); found != m_shared_write_ticks.end()) {
 			const auto tick = found->second;
 			if (from_gpu_thread && !m_scheduler.IsFree(tick)) {
+				const auto wait_start = std::chrono::steady_clock::now();
 				m_scheduler.Wait(tick);
+				NoteWriteSharedWait(begin, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+				                               std::chrono::steady_clock::now() - wait_start)
+				                               .count()));
 			}
 			if (from_gpu_thread || m_scheduler.IsFree(tick)) {
 				m_shared_write_ticks.erase(begin);
@@ -6884,10 +6959,23 @@ void BufferCache::WaitSharedWrites(uint64_t vaddr, uint64_t size) {
 		return;
 	}
 	KYTY_PROFILER_BLOCK("BufferCache::WaitSharedWrites");
+	const auto wait_start = std::chrono::steady_clock::now();
 	if (tick >= m_scheduler.CurrentTick()) {
 		(KYTY_SUBMIT_REASON(), m_scheduler.Flush());
 	}
 	m_scheduler.Wait(tick);
+	if (!m_write_shared_wait_us.empty()) {
+		const auto us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+		                                          std::chrono::steady_clock::now() - wait_start)
+		                                          .count());
+		auto it2 = m_buffers.upper_bound(vaddr);
+		if (it2 != m_buffers.begin()) {
+			--it2;
+		}
+		for (; it2 != m_buffers.end() && it2->first < vaddr + size; ++it2) {
+			NoteWriteSharedWait(it2->first, us);
+		}
+	}
 }
 
 bool BufferCache::PeekBdaEntry(uint64_t vaddr, uint64_t& entry, uint64_t& expected) {

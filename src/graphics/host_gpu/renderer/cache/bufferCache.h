@@ -318,7 +318,14 @@ private:
 	}
 	// A game-thread readback of this buffer: votes for sharing it, and shares it at enough votes.
 	// True when the buffer is shared now and the read may proceed.
-	bool VoteShared(BufferId id);
+	bool VoteShared(BufferId id, bool is_write = false);
+	// KYTY_SHARE_WRITE_FAULTS (on by default with KYTY_SHARED_BUFFERS): buffers shared because
+	// game-thread WRITES waited for a GPU writer, and the GPU thread's waits on them (us), to
+	// drop one that makes the GPU thread wait (once per frame, ShareRewrittenBuffers).
+	std::unordered_map<uint64_t, uint64_t> m_write_shared_wait_us;
+	uint64_t                               m_write_shared_window = 0;
+	void NoteWriteSharedWait(uint64_t begin, uint64_t us);
+	void DropSlowWriteShared();
 	uint64_t m_unregister_epoch = 0; // UnregisterEpoch()
 	// Replaces the buffer with one over guest memory (the core of VoteShared).
 	bool ShareBuffer(BufferId id, const char* reason);
