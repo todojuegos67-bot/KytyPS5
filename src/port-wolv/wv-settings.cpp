@@ -419,6 +419,9 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 		arg(pct(s.vibration, 100));
 		arg("--controller-volume");
 		arg(pct(s.pad_volume, 50));
+		// Volumen del juego: gain on the game's main audio ports with a soft limiter (audio.cpp MainGain).
+		arg("--audio-gain");
+		arg(std::to_string(s.game_volume.empty() ? 150 : std::clamp(std::atoi(s.game_volume.c_str()), 100, 300)));
 	}
 	arg("--vblank-frequency");
 	arg(s.vblank == "60" ? "60" : "120");
@@ -625,6 +628,11 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	if (!mult.empty()) s->framegen_mult = std::atoi(mult.c_str());
 	str("vibracion", &s->vibration);
 	str("volumen_mando", &s->pad_volume);
+	str("volumen_juego", &s->game_volume);
+	{
+		const int v = s->game_volume.empty() ? 150 : std::clamp(std::atoi(s->game_volume.c_str()), 100, 300);
+		s->game_volume = std::to_string(v - v % 5);
+	}
 	str("extra", &s->extra);
 	str("argumentos_extra", &s->extra_args);
 	return true;
@@ -646,7 +654,7 @@ bool SaveSettings(const std::string& path, const Settings& s) {
 	for (int i = 0; i < kImageRowCount; i++) o << kImageRows[i].key << "=" << s.image[i] << "\n";
 	o << "[Reescalado]\nreescalador=" << s.upscaler << "\ncalidad_reescalado=" << s.upscale_quality << "\ndlss_preset=" << s.dlss_preset << "\nnitidez=" << s.sharpness << "\n";
 	o << "[FrameGeneration]\nframegen=" << s.framegen << "\nframegen_multiplicador=" << s.framegen_mult << "\n";
-	o << "[Mandos]\nvibracion=" << s.vibration << "\nvolumen_mando=" << s.pad_volume << "\n";
+	o << "[Mandos]\nvibracion=" << s.vibration << "\nvolumen_mando=" << s.pad_volume << "\nvolumen_juego=" << s.game_volume << "\n";
 	o << "[Avanzado]\nextra=" << s.extra << "\nargumentos_extra=" << s.extra_args << "\n";
 	const auto target = std::filesystem::path(reinterpret_cast<const char8_t*>((path).c_str()));
 	auto       tmp    = target;

@@ -14,6 +14,9 @@
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -307,6 +310,35 @@ void Audio::CloseSdlDevice(PortOut* port) {
 	port->stream = nullptr;
 }
 
+// Game volume (port launcher / F1 "Volumen del juego", --audio-gain, KYTY_AUDIO_GAIN): a gain on the main audio out
+// ports only (MAIN / BGM / VOICE / PERSONAL / AUDIO3D / AUX; not the pad speaker nor the pad vibration port), with a
+// soft limiter so the louder mix does not clip. Wolverine (Ghidra) only uses sceAudioOut2 (JK2wamZPzwM port create,
+// aII9h5nli9U push), whose final mix comes here through AudioOutOutputs.
+static float MainGain() {
+	static const int env = [] {
+		const char* e = std::getenv("KYTY_AUDIO_GAIN");
+		return e != nullptr ? std::clamp(std::atoi(e), 100, 300) : 0;
+	}();
+	const uint32_t pct = env != 0 ? static_cast<uint32_t>(env) : Config::GetAudioGainPercent();
+	static std::atomic<uint32_t> logged {0};
+	if (logged.exchange(pct) != pct) {
+		std::printf("[audio] ganancia %u %% (limitador)\n", pct);
+		std::fflush(stdout);
+	}
+	return static_cast<float>(pct) / 100.0f;
+}
+
+// Linear below the knee, then a tanh curve that reaches 1.0 only asymptotically (no hard clipping).
+static inline float SoftLimit(float x) {
+	constexpr float KNEE = 0.80f;
+	const float     a    = std::fabs(x);
+	if (a <= KNEE) {
+		return x;
+	}
+	const float y = KNEE + (1.0f - KNEE) * std::tanh((a - KNEE) / (1.0f - KNEE));
+	return x < 0.0f ? -y : y;
+}
+
 const void* Audio::PrepareOutputBuffer(const PortOut& port, const void* data,
                                        std::vector<uint8_t>* buffer, float gain) {
 	EXIT_IF(data == nullptr);
@@ -357,6 +389,11 @@ const void* Audio::PrepareOutputBuffer(const PortOut& port, const void* data,
 				}
 			}
 		}
+		if (gain > 1.0f) {
+			for (uint32_t i = 0; i < frames * output_channels; i++) {
+				dst[i] = SoftLimit(dst[i]);
+			}
+		}
 	} else {
 		auto*       dst = reinterpret_cast<int16_t*>(buffer->data());
 		const auto* src = static_cast<const int16_t*>(data);
@@ -366,7 +403,12 @@ const void* Audio::PrepareOutputBuffer(const PortOut& port, const void* data,
 				const auto src_ch = reorder ? SDL_8CH_MAP[ch] : ch;
 				int64_t sample =
 				    static_cast<int64_t>(src[frame * channels + src_ch]) * port.volume[src_ch] / 32768;
-				sample = static_cast<int64_t>(sample * static_cast<double>(gain));
+				if (gain > 1.0f) {
+					sample = static_cast<int64_t>(std::lrint(
+					    SoftLimit(static_cast<float>(sample) * gain / 32768.0f) * 32767.0f));
+				} else {
+					sample = static_cast<int64_t>(sample * static_cast<double>(gain));
+				}
 				if (sample > std::numeric_limits<int16_t>::max()) {
 					sample = std::numeric_limits<int16_t>::max();
 				} else if (sample < std::numeric_limits<int16_t>::min()) {
@@ -585,7 +627,7 @@ uint32_t Audio::AudioOutOutputs(OutputParam* params, uint32_t num, bool blocking
 		        ? Controller::GetSettingScale(Controller::Setting::SpeakerVolume)
 		    : port.type == AUDIO_OUT_PORT_TYPE_VIBRATION
 		        ? Controller::GetSettingScale(Controller::Setting::VibrationIntensity)
-		        : 1.0f;
+		        : MainGain();
 
 		uint64_t controller_queued_us = 0;
 		bool controller_uses_bluetooth = false;

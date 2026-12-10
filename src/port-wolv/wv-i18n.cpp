@@ -201,6 +201,8 @@ const Row kRows[] = {
 	{{"VOLVER", "BACK", "VOLTAR", "RETOUR", "INDIETRO", "ZURÜCK"}},
 	{{"Ventana sin bordes a pantalla completa. F11 o Alt+Intro la cambian en el juego.", "Borderless full-screen window. F11 or Alt+Enter switch it in game.", "Janela sem bordas em ecrã inteiro. F11 ou Alt+Enter mudam no jogo.", "Fenêtre sans bordure en plein écran. F11 ou Alt+Entrée en jeu.", "Finestra senza bordi a schermo intero. F11 o Alt+Invio in gioco.", "Randloses Vollbildfenster. F11 oder Alt+Enter im Spiel."}},
 	{{"Vibración del mando", "Controller vibration", "Vibração do comando", "Vibration de la manette", "Vibrazione del controller", "Controller-Vibration"}},
+	{{"Volumen del juego", "Game volume", "Volume do jogo", "Volume du jeu", "Volume del gioco", "Spiellautstärke"}},
+	{{"Sube el sonido del juego por encima del máximo, con limitador para que no distorsione.", "Raises the game's sound above its maximum, with a limiter so it does not distort.", "Sobe o som do jogo acima do máximo, com limitador para não distorcer.", "Monte le son du jeu au-delà du maximum, avec un limiteur pour éviter la distorsion.", "Alza l'audio del gioco oltre il massimo, con un limitatore per non distorcere.", "Hebt den Spielton über das Maximum, mit Begrenzer gegen Verzerrung."}},
 	{{"Volumen del altavoz del mando", "Controller speaker volume", "Volume do altifalante do comando", "Volume du haut-parleur de la manette", "Volume altoparlante del controller", "Lautstärke Controller-Lautsprecher"}},
 	{{"Volver", "Back", "Voltar", "Retour", "Indietro", "Zurück"}},
 	{{"Volver al juego", "Back to the game", "Voltar ao jogo", "Retour au jeu", "Torna al gioco", "Zurück zum Spiel"}},

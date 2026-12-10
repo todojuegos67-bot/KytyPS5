@@ -73,6 +73,16 @@ void SetControllerVibrationIntensity(uint32_t v) {
 	}
 }
 
+uint32_t GetAudioGainPercent() {
+	return g_config != nullptr ? g_config->audio_gain_percent : 100;
+}
+
+void SetAudioGainPercent(uint32_t v) {
+	if (g_config != nullptr) {
+		g_config->audio_gain_percent = std::clamp<uint32_t>(v, 100, 300);
+	}
+}
+
 PresentMode GetPresentMode() {
 	return g_config->present_mode;
 }

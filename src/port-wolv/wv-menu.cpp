@@ -92,6 +92,7 @@ struct Row {
 	bool                                    restart = false; // F1: "se aplica al reiniciar el juego" under the label
 	bool                                    brand   = false; // values in the makers' colours (DLSS / XeSS / FSR)
 	std::string                             value;           // action rows: the text shown on the right
+	bool                                    slider  = false; // a slider over ordered items: no wrap, drag with the mouse
 };
 
 struct Tab {
@@ -116,6 +117,26 @@ Row StrRow(const char* label, const char* tip, std::vector<Item> items, std::str
         if (after) after();
 	};
 	return r;
+}
+
+// A slider row (generic): `field` holds a number from lo to hi in steps of `step`, shown as "<n> <unit>". Left / right
+// (keys, d-pad, stick) move one step without wrapping; the mouse drags the knob (launcher and F1).
+Row SliderRow(const char* label, const char* tip, std::string* field, int lo, int hi, int step, const char* unit, std::function<void()> after = {}) {
+	std::vector<Item> items;
+	for (int v = lo; v <= hi; v += step) items.push_back({std::to_string(v), std::to_string(v) + " " + unit, true});
+	Row r    = StrRow(label, tip, std::move(items), field, std::move(after));
+	r.slider = true;
+	return r;
+}
+
+// Slider: the item at fraction f (0..1) of the track; true when the value changed.
+bool SliderSetFraction(Row& r, float f) {
+	if (!r.slider || r.items.empty() || !r.enabled) return false;
+	const int n   = static_cast<int>(r.items.size());
+	const int idx = std::clamp(static_cast<int>(std::lround(std::clamp(f, 0.0f, 1.0f) * static_cast<float>(n - 1))), 0, n - 1);
+	if (r.items[idx].id == r.get()) return false;
+	r.set(r.items[idx].id);
+	return true;
 }
 
 Row BoolRow(const char* label, const char* tip, bool* field, std::function<void()> after = {}) {
@@ -261,6 +282,7 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc, bool in_game, const La
 		Tab t {T("Mandos"), {}};
 		t.rows.push_back(StrRow(T("Vibración del mando"), T("La fuerza de la vibración. Select (o Tab) = panel táctil."), Items(kPercent, kPercentCount), &s.vibration));
 		t.rows.push_back(StrRow(T("Volumen del altavoz del mando"), T("El altavoz del DualSense."), Items(kPercent, kPercentCount), &s.pad_volume));
+		t.rows.push_back(SliderRow(T("Volumen del juego"), T("Sube el sonido del juego por encima del máximo, con limitador para que no distorsione."), &s.game_volume, 100, 300, 5, "%"));
 		tabs.push_back(std::move(t));
 	}
 	// Ajustes
@@ -333,6 +355,11 @@ void Step(Row& r, int dir) {
 	if (r.items.empty() || !r.enabled) return;
 	const int n = static_cast<int>(r.items.size());
 	int       i = IndexOf(r);
+	if (r.slider) {
+		const int j = std::clamp(i + dir, 0, n - 1);
+		if (j != i && r.items[j].enabled) r.set(r.items[j].id);
+		return;
+	}
 	for (int k = 0; k < n; k++) {
 		i = (i + dir + n) % n;
 		if (r.items[i].enabled) {
@@ -761,7 +788,9 @@ bool ValueRow(Row& r, ImVec2 at, float w, float a, bool focus_me, bool* hot) {
 	*hot = focused || hovered;
 	const float  vw = std::min(U(360), w * 0.46f);
 	const ImVec2 v0 {at.x + w - vw - U(12), at.y + U(8)}, v1 {at.x + w - U(12), at.y + rh - U(8)};
-	const bool   list_row = !r.items.empty() && !IsBool(r);
+	const bool   list_row = !r.items.empty() && !IsBool(r) && !r.slider;
+	// slider: the track in the value box, the number on its right
+	const float  sl0 = v0.x + U(18), sl1 = v1.x - U(84);
 	int          step     = 0;
 	bool         changed  = false;
 	if (focused && !r.items.empty()) {
@@ -771,7 +800,19 @@ bool ValueRow(Row& r, ImVec2 at, float w, float a, bool focus_me, bool* hot) {
 		if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow) || ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft) || ImGui::IsKeyPressed(ImGuiKey_GamepadLStickLeft)) step = -1;
 		if (ImGui::IsKeyPressed(ImGuiKey_RightArrow) || ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight) || ImGui::IsKeyPressed(ImGuiKey_GamepadLStickRight)) step = +1;
 	}
-	if (clicked && r.enabled) {
+	bool slider_drag = false;
+	if (r.slider && r.enabled && ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+		const ImVec2 mp = ImGui::GetIO().MousePos;
+		static ImGuiID grabbed = 0;
+		if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) grabbed = mp.x >= v0.x && mp.x <= v1.x ? id : 0;
+		if (grabbed == id) {
+			slider_drag = true;
+			if (SliderSetFraction(r, (mp.x - sl0) / std::max(1.0f, sl1 - sl0))) changed = true;
+		}
+	}
+	if (clicked && r.enabled && r.slider) {
+		// a click outside the track: nothing (the keys / pad move it)
+	} else if (clicked && r.enabled) {
 		const float mx = ImGui::GetIO().MousePos.x;
 		const bool  by_mouse = ImGui::IsMouseReleased(ImGuiMouseButton_Left);
 		if (r.action) r.action();
@@ -836,6 +877,22 @@ bool ValueRow(Row& r, ImVec2 at, float w, float a, bool focus_me, bool* hot) {
 		dl->PathLineTo(ImVec2(cx + U(3), cy));
 		dl->PathLineTo(ImVec2(cx - U(4), cy + U(7)));
 		dl->PathStroke(C(Mix(Style::kTextDim, Style::kAmber, h), al), 0, std::max(1.5f, U(2.2f)));
+	} else if (r.slider && !r.items.empty()) {
+		const int   cur  = IndexOf(r);
+		const int   n    = static_cast<int>(r.items.size());
+		const float frac = n > 1 ? static_cast<float>(cur) / static_cast<float>(n - 1) : 0.0f;
+		const float fk   = Anim(id ^ 0x51D3u, frac, 18.0f);
+		const float cy   = (v0.y + v1.y) * 0.5f;
+		const float kx   = sl0 + (sl1 - sl0) * fk;
+		dl->AddRectFilled(ImVec2(sl0, cy - U(2)), ImVec2(sl1, cy + U(2)), C(Style::kSteelDark, al), U(2));
+		dl->AddRectFilledMultiColor(ImVec2(sl0, cy - U(2)), ImVec2(kx, cy + U(2)), C(Style::kRed, al), C(Style::kAmber, al), C(Style::kAmber, al), C(Style::kRed, al));
+		const float b = focused || slider_drag ? (0.5f + 0.5f * std::sin(g_time * 5.0f)) * U(1.5f) : 0.0f;
+		dl->AddCircleFilled(ImVec2(kx, cy), U(8) + h * U(2) + b, C(Mix(Style::kText, Style::kAmber, h), al), 20);
+		dl->AddCircle(ImVec2(kx, cy), U(8) + h * U(2) + b, C(Style::kBlack, 0.6f * al), 20, std::max(1.0f, U(1.2f)));
+		const std::string& text = r.items[cur].label;
+		const float        fs   = Px(18);
+		const ImVec2       ts   = TextSize(g_fonts.semi, fs, text.c_str());
+		Text(dl, g_fonts.semi, fs, ImVec2(v1.x - U(14) - ts.x, cy - ts.y * 0.5f), C(Mix(Style::kText, Style::kAmber, h), al), text.c_str());
 	} else if (!r.items.empty()) {
 		const int cur = IndexOf(r);
 		RowAnim&  ra  = g_row_anim[id];
@@ -1542,6 +1599,13 @@ bool                  g_quit_armed = false;
 bool                  g_drop = false; // the selected row's drop-down list is open
 int                   g_drop_idx = 0;
 uint64_t              g_drop_ms = 0, g_tab_ms = 0, g_flash_ms = 0;
+// F1 sliders drawn last frame (window fractions) for the mouse; g_slider_drag: the row being dragged (-1 none).
+struct SliderHit {
+	int   tab, row;
+	float x0, t0, t1, y0, y1;
+};
+std::vector<SliderHit> g_slider_hits;
+int                    g_slider_drag = -1;
 std::string           g_flash;
 bool                  g_fonts_tried = false;
 Ui::Fonts             g_f1_fonts;
@@ -2041,6 +2105,7 @@ void Saved() {
 	// Mandos: vibration and pad speaker at once (the rumble / haptics read the config on every buffer).
 	Config::SetControllerVibrationIntensity(static_cast<uint32_t>(std::clamp(std::atoi(g_settings.vibration.c_str()), 0, 100)));
 	Config::SetControllerSpeakerVolume(static_cast<uint32_t>(std::clamp(std::atoi(g_settings.pad_volume.c_str()), 0, 100)));
+	Config::SetAudioGainPercent(static_cast<uint32_t>(std::clamp(std::atoi(g_settings.game_volume.c_str()), 100, 300))); // audio.cpp reads it every buffer
 	Libs::Controller::ReapplyVibration();
 	g_flash    = T("Guardado. Se aplica al reiniciar el juego.");
 	g_flash_ms = SDL_GetTicks();
@@ -2106,7 +2171,7 @@ void Apply(Nav nav) {
 			break;
 		case Nav::Accept:
 			if (nr > 0 && rows[g_row].action) rows[g_row].action();
-			else if (nr > 0 && rows[g_row].enabled && !rows[g_row].items.empty()) {
+			else if (nr > 0 && rows[g_row].enabled && !rows[g_row].items.empty() && !rows[g_row].slider) {
 				if (IsBool(rows[g_row])) {
 					Step(rows[g_row], 1);
 					Saved();
@@ -2181,7 +2246,39 @@ bool OnEvent(const SDL_Event& e) {
 		case SDL_EVENT_GAMEPAD_AXIS_MOTION:
 		case SDL_EVENT_MOUSE_MOTION:
 		case SDL_EVENT_MOUSE_BUTTON_DOWN:
-		case SDL_EVENT_MOUSE_BUTTON_UP:
+		case SDL_EVENT_MOUSE_BUTTON_UP: {
+			// sliders: click on the field and drag (left button)
+			const bool down = e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_LEFT;
+			const bool up   = e.type == SDL_EVENT_MOUSE_BUTTON_UP && e.button.button == SDL_BUTTON_LEFT;
+			if (up) {
+				if (g_slider_drag >= 0) Saved();
+				g_slider_drag = -1;
+				return true;
+			}
+			if (!down && !(e.type == SDL_EVENT_MOUSE_MOTION && g_slider_drag >= 0)) return true;
+			int ww = 0, wh = 0;
+			SDL_Window* win = SDL_GetWindowFromID(e.type == SDL_EVENT_MOUSE_MOTION ? e.motion.windowID : e.button.windowID);
+			if (win == nullptr || !SDL_GetWindowSize(win, &ww, &wh) || ww <= 0 || wh <= 0) return true;
+			const float fx = (e.type == SDL_EVENT_MOUSE_MOTION ? e.motion.x : e.button.x) / static_cast<float>(ww);
+			const float fy = (e.type == SDL_EVENT_MOUSE_MOTION ? e.motion.y : e.button.y) / static_cast<float>(wh);
+			for (const auto& hit: g_slider_hits) {
+				if (hit.tab != g_tab) continue;
+				const bool on = fx >= hit.x0 && fy >= hit.y0 && fy < hit.y1;
+				if (down ? !on : hit.row != g_slider_drag) continue;
+				std::vector<Tab> tabs = InGameTabs();
+				if (g_tab >= static_cast<int>(tabs.size()) || hit.row >= static_cast<int>(tabs[g_tab].rows.size())) break;
+				if (down) {
+					g_slider_drag = hit.row;
+					g_row         = hit.row;
+					g_drop        = false;
+				}
+				if (SliderSetFraction(tabs[g_tab].rows[hit.row], (fx - hit.t0) / std::max(0.0001f, hit.t1 - hit.t0)))
+					Config::SetAudioGainPercent(static_cast<uint32_t>(std::clamp(std::atoi(g_settings.game_volume.c_str()), 100, 300))); // heard while dragging; saved on release
+				Touch();
+				break;
+			}
+			return true;
+		}
 		case SDL_EVENT_MOUSE_WHEEL: return true; // the game gets no input while the menu is open
 		default: return false;
 	}
@@ -2347,6 +2444,7 @@ void Draw(float width, float height, bool precompile_panel) {
 	}
 	const float vw = std::min(U(400), rw * 0.44f);
 	float drop_y = 0.0f;
+	g_slider_hits.clear();
 	for (int i = 0; i < static_cast<int>(rows.size()); i++) {
 		const Row&  r   = rows[i];
 		const bool  sel = i == g_row;
@@ -2368,7 +2466,22 @@ void Draw(float width, float height, bool precompile_panel) {
 			const float  fa = ra * (r.enabled ? 1.0f : 0.4f);
 			Style::ChamferFill(dl, f0, f1, U(7), C(sel ? ImVec4(0.13f, 0.115f, 0.08f, 0.97f) : ImVec4(0.055f, 0.057f, 0.065f, 0.95f), fa));
 			Style::ChamferStroke(dl, f0, f1, U(7), C(sel ? Style::kAmber : Style::kSteelDark, fa), std::max(1.0f, U(1.5f)));
-			if (IsBool(r)) {
+			if (r.slider) {
+				const int   n    = static_cast<int>(r.items.size());
+				const int   cur  = IndexOf(r);
+				const float t0   = f0.x + U(18), t1 = f1.x - U(88), cy = (f0.y + f1.y) * 0.5f;
+				const float fk   = anim("slider_" + std::string(r.label), n > 1 ? static_cast<float>(cur) / static_cast<float>(n - 1) : 0.0f, 18.0f);
+				const float kx   = t0 + (t1 - t0) * fk;
+				dl->AddRectFilled(ImVec2(t0, cy - U(2)), ImVec2(t1, cy + U(2)), C(Style::kSteelDark, fa), U(2));
+				dl->AddRectFilledMultiColor(ImVec2(t0, cy - U(2)), ImVec2(kx, cy + U(2)), C(Style::kRed, fa), C(Style::kAmber, fa), C(Style::kAmber, fa), C(Style::kRed, fa));
+				const float bb = sel ? (0.5f + 0.5f * std::sin(Ui::g_time * 5.0f)) * U(1.5f) : 0.0f;
+				dl->AddCircleFilled(ImVec2(kx, cy), U(8) + (sel ? U(2) : 0.0f) + bb, C(sel ? Style::kAmber : Style::kText, fa), 20);
+				const char*  v  = r.items[cur].label.c_str();
+				const ImVec2 vs = Ui::TextSize(g_f1_fonts.semi, Px(18), v);
+				Ui::Text(dl, g_f1_fonts.semi, Px(18), ImVec2(f1.x - U(14) - vs.x, cy - vs.y * 0.5f), C(sel ? Style::kAmber : Style::kText, fa), v);
+				// the mouse drags it (OnEvent): the track in window fractions
+				g_slider_hits.push_back({g_tab, i, (f0.x) / width, (t0) / width, (t1) / width, y / height, (y + rh) / height});
+			} else if (IsBool(r)) {
 				const bool  on = r.get && r.get() == "1";
 				const float kk = anim("bool_" + std::string(r.label), on ? 1.0f : 0.0f, 16.0f);
 				const char* t  = T(on ? "Sí" : "No");

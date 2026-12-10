@@ -128,6 +128,7 @@ struct Settings {
 	// [Mandos]
 	std::string vibration = "100";       // vibracion: --controller-vibration
 	std::string pad_volume = "50";       // volumen_mando: --controller-volume
+	std::string game_volume = "150";     // volumen_juego: --audio-gain (100..300 %, slider in steps of 5)
 	// [Avanzado]
 	std::string extra;                   // KEY=VALUE;KEY=VALUE environment switches
 	std::string extra_args;              // more emulator arguments, separated by spaces
