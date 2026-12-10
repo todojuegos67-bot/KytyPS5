@@ -8,7 +8,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <mutex>
+#include <source_location>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -276,10 +278,20 @@ private:
 		VULKAN_HPP_DEFAULT_DISPATCHER.vkResetQueryPool(m_device, m_pool, slot * 2u, 2u);
 		m_state[slot] = StateOpen;
 		m_cat[slot]   = cat;
-		m_site[slot]  = site;
+		m_site[slot]  = Intern(site);
 		m_scale[slot] = static_cast<uint16_t>(scale);
 		m_age[slot]   = NowS();
 		return static_cast<int32_t>(slot);
+	}
+	// The site is the address of a CommandRecorder parameter (std::source_location on its stack,
+	// commandRecorder.h SetBarrierSite(&site)): gone once the call returns, and Report reads it
+	// seconds later (strrchr on a dead file_name, crash 0x400000c1e). Copied into a stable node.
+	// m_mutex held.
+	const void* Intern(const void* site) {
+		if (site == nullptr) return nullptr;
+		const auto* loc = static_cast<const std::source_location*>(site);
+		const auto  it  = m_sites.try_emplace({loc->file_name(), loc->line()}, *loc).first;
+		return &it->second;
 	}
 	void Free(uint32_t slot) {
 		m_state[slot] = StateFree;
@@ -342,6 +354,7 @@ private:
 	std::array<uint64_t, CatCount>                    m_cat_ns {};
 	std::array<uint64_t, CatCount>                    m_cat_n {};
 	std::unordered_map<const void*, uint64_t>         m_site_ns;
+	std::map<std::pair<const char*, uint32_t>, std::source_location> m_sites;
 	uint64_t                                          m_spans_done = 0, m_dropped = 0;
 };
 
