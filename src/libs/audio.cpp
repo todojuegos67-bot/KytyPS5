@@ -32,6 +32,15 @@ constexpr int AUDIO_OUT_PORT_TYPE_BGM       = 1;
 constexpr int AUDIO_OUT_PORT_TYPE_VOICE     = 2;
 constexpr int AUDIO_OUT_PORT_TYPE_PERSONAL  = 3;
 constexpr int AUDIO_OUT_PORT_TYPE_PADSPK    = 4;
+
+static bool PadSpeakerMuted() {
+	static const bool muted = [] {
+		const char* v = std::getenv("KYTY_PAD_SPEAKER");
+		return v == nullptr || v[0] != '1';
+	}();
+	return muted;
+}
+
 constexpr int AUDIO_OUT_PORT_TYPE_VIBRATION = 10;
 constexpr int AUDIO_OUT_PORT_TYPE_AUDIO3D   = 126;
 constexpr int AUDIO_OUT_PORT_TYPE_AUX       = 127;
@@ -511,10 +520,12 @@ Audio::Id Audio::AudioOutOpen(int type, uint32_t samples_num, uint32_t freq, For
 			}
 
 			// Pad speaker ports keep the main output too; it plays them whenever no DualSense does.
-			if (type != AUDIO_OUT_PORT_TYPE_VIBRATION) {
+			// KYTY_PAD_SPEAKER=0 (default): the pad speaker port is accepted but never played (no SDL device, no DualSense).
+			const bool pad_mute = type == AUDIO_OUT_PORT_TYPE_PADSPK && PadSpeakerMuted();
+			if (type != AUDIO_OUT_PORT_TYPE_VIBRATION && !pad_mute) {
 				OpenSdlDevice(&port);
 			}
-			if (type == AUDIO_OUT_PORT_TYPE_VIBRATION || type == AUDIO_OUT_PORT_TYPE_PADSPK) {
+			if (type == AUDIO_OUT_PORT_TYPE_VIBRATION || (type == AUDIO_OUT_PORT_TYPE_PADSPK && !pad_mute)) {
 				port.haptics =
 				    Controller::DualSenseHaptics::Open(freq, type == AUDIO_OUT_PORT_TYPE_PADSPK);
 			}
@@ -622,6 +633,16 @@ uint32_t Audio::AudioOutOutputs(OutputParam* params, uint32_t num, bool blocking
 
 	for (uint32_t i = 0; i < num; i++) {
 		auto& port = m_out_ports[params[i].handle.GetId()];
+		if (port.type == AUDIO_OUT_PORT_TYPE_PADSPK &&
+		    (PadSpeakerMuted() || Controller::GetSettingScale(Controller::Setting::SpeakerVolume) <= 0.0f)) {
+			// Pad speaker: the game's block is accepted and dropped (paced by the sample clock below).
+			static std::atomic<uint64_t> dropped {0};
+			const uint64_t n = ++dropped;
+			if (n == 1 || (n & (n - 1)) == 0) {
+				printf("[audio] altavoz del mando: descartado (%llu bloques)\n", static_cast<unsigned long long>(n));
+			}
+			continue;
+		}
 		const float gain =
 		    port.type == AUDIO_OUT_PORT_TYPE_PADSPK
 		        ? Controller::GetSettingScale(Controller::Setting::SpeakerVolume)
