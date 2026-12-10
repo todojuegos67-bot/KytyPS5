@@ -223,7 +223,15 @@ enum LayVs : uint8_t { LNada = 0, LRelUv = 1, LIdxUv = 2, LUv = 3, LIRelUv = 4 }
 // (12-10) TAiL: fundido por instancia (TAi) + tramado de LOD (TL), sin alfa; `umbral` = desplazamiento de la UV del
 // fundido en [3] (+0x28 / +0x2c). TAL: fundido por objeto (TA) + tramado de LOD, sin alfa. [ISA llvm-mc gfx1013 de los
 // .csdr: bb2e200a / 3ceb3e22 / 5595b3bc (orden LOD primero, mismo resultado: OR de los dos descartes), bf67d4b0]
-enum TipoTex : uint8_t { TA, TAm, TS, TSg, TL, TLA, TAi, TAiL, TAL };
+// (12-10m) TF: SOLO el fundido por objeto (c490792e / 7273dd4b / a6f0b136 / 7b39ef45, 118 dwords) con el interruptor
+// ENCENDIDO (antes "fundido activo" -> al juego, 0.8 por pase en c0 y c1 y 71 alternancias): el bloque 1 de TA sin recorte,
+// mismo VS (LRelUv) que render-nativo.h PsFundidoObjeto. TALA: fundido por objeto (TA) + tramado de LOD y recorte
+// COMBINADOS (TLA, bit 16), layout de instancia (attr0.y/.z/.w + attr1.x): 70b66f5b / 572e972a / a749e7ae (168, llvm-mc
+// gfx1013 del "PS codigo" del log 20261210-070015-658: interruptor [3]+0x28, centro +0x10, lo/hi +0x2c, s/o +0x3c,
+// ruido [1]+0xa00 / [5]+0xb0; luego attr1.x, filas [2]+0x10, umbral [2]+0x20 por camara[0x6ac], T# [3]+0x280 / 0x1c0 /
+// 0x210, S# [5]+0x170, v_cmp_lt ruido, umbral ; v_cndmask ; v_cmp_ge [3]+0x54, a2). TAiLA: lo mismo con el fundido por
+// INSTANCIA (TAi: +152 de la fila, v_cmpx_ne_u32) y la UV del fundido en [3]+0x28: 1268716f (164, T# [3]+0x140, [3]+0x34).
+enum TipoTex : uint8_t { TA, TAm, TS, TSg, TL, TLA, TAi, TAiL, TAL, TF, TALA, TAiLA };
 struct PsTex {
 	uint64_t    h;
 	uint32_t    dw;
@@ -249,7 +257,13 @@ constexpr PsTex kPsTex[] = {
     // de su "PS codigo" = 4161e213 (TAm) instruccion por instruccion; solo cambian 5 desplazamientos de [3] (s[12:13]):
     // interruptor, UV del fundido (dwordx2), lo/hi (dwordx2), T# del recorte (dwordx8) y umbral. Centro +0x10/+0x18 igual.
     {0xaa8408a0028232a9ull, 137, TAm, 0x310, 0xa0, "aa8408a0", 0x30, 0x34, 0x44},
-    {0x4129b8361ac486cdull, 137, TAm, 0x330, 0xc0, "4129b836", 0x40, 0x44, 0x60}};
+    {0x4129b8361ac486cdull, 137, TAm, 0x330, 0xc0, "4129b836", 0x40, 0x44, 0x60},
+    // (12-10m) ver TF / TALA / TAiLA arriba. bb5cc62f (156) = bf67d4b0 (TAL) con interruptor [3]+0x2c, lo/hi +0x30, s/o +0x40.
+    {0xc490792e53f3dbacull, 118, TF, 0, 0, "c490792e"}, {0x7273dd4b0a1a7aacull, 118, TF, 0, 0, "7273dd4b"},
+    {0xa6f0b1369dcd5a88ull, 118, TF, 0, 0, "a6f0b136", 0x2c, 0x30, 0x40}, {0x7b39ef45baff6cf8ull, 118, TF, 0, 0, "7b39ef45", 0x2c, 0x34, 0x44},
+    {0x70b66f5b0f295363ull, 168, TALA, 0x280, 0x54, "70b66f5b"}, {0x572e972a592e866eull, 168, TALA, 0x1c0, 0x54, "572e972a"},
+    {0xa749e7ae7f7735f3ull, 168, TALA, 0x210, 0x54, "a749e7ae"}, {0x1268716f49cff6abull, 164, TAiLA, 0x140, 0x34, "1268716f"},
+    {0xbb5cc62fbe696e1eull, 156, TAL, 0, 0, "bb5cc62f", 0x2c, 0x30, 0x40}};
 constexpr uint32_t kPsTexN = sizeof(kPsTex) / sizeof(kPsTex[0]);
 int TexDe(uint64_t h, uint32_t dw) {
 	for (uint32_t i = 0; i < kPsTexN; ++i)
@@ -270,7 +284,7 @@ LayVs LayDe(uint64_t vh) {
 		default: return LNada; // (12-09h) variantes de VS: aqui su export cuando haya su codigo ("VS codigo" del log)
 	}
 }
-LayVs LayDeTipo(TipoTex t) { return t == TA || t == TAm ? LRelUv : t == TAi || t == TAiL || t == TAL ? LIRelUv : t == TL || t == TLA ? LIdxUv : LUv; }
+LayVs LayDeTipo(TipoTex t) { return t == TA || t == TAm || t == TF ? LRelUv : t == TAi || t == TAiL || t == TAL || t == TALA || t == TAiLA ? LIRelUv : t == TL || t == TLA ? LIdxUv : LUv; }
 // (12-10f) e4c165dcd83b4abc con los PS de instancia (TAi / TAiL / TAL): su ISA real (pbr/20c30948/_ps5/
 // bundledshaders_275440366.csdr, dword 82, 93 dwords, llvm-mc gfx1013) termina en `exp param0 v17, v1, v0, v2` con
 // v17 = (s10 & 0xffff) + instance_id (v_add_nc_u32_sdwa, el mismo indice de las filas de lista[2]+0x10), v1 = pk(rel x,
@@ -1646,7 +1660,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 		// mat+0x510 != 0 (0xa84ee0; si es 0, rc[0x1a] es el de otro draw: al juego), b6 = *(u48)(*(sub+0x40 o
 		// *(0x2f0a5f8)+0x580)+8) (0x9f80a0 -> 0x9f6c10), b9 = *(item[5]+8) (0xa2c160); b1 b2 b5 b7 b8 no los toca ningun
 		// draw (0xab57d0/0xabc4b0/0xa84ee0): los del pase, ya en rc.
-		const uint32_t np_max = tx >= 0 ? 6u : 4u; // (12-09h: los que muestrean leen hasta [5], el S#)
+		const uint32_t np_max = tx >= 0 || cp == CPsFObj28 || cp == CPsFObj2C ? 6u : 4u; // (12-09h: los que muestrean leen hasta [5], el S#; 12-10m: TF)
 		for (uint32_t b = 0; b < 10 && np < np_max; ++b) {
 			if (((bits >> b) & 1u) == 0) continue;
 			uint64_t x = static_cast<uint64_t>(s.rc[0x16 + b]);
@@ -1693,6 +1707,11 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 				return malps(PmDatos);
 			}
 			activo = g != 0 || (cp == CPsFTope && 1.0f <= tope) || (cp == CPsFTope2 && tope >= 2.0f); // (todo muerto: al juego)
+		}
+		if (activo && tx < 0 && v2 < 0 && (cp == CPsFObj28 || cp == CPsFObj2C)) {
+			// (12-10m) fundido por objeto ENCENDIDO: gpu_rn_sombras_ps.frag bit 1 (TF), con su VS de rel y UV; si no, al juego
+			const int tf = TexDe(ph, pdw);
+			if (tf >= 0 && np >= 6 && ParCompatible(vh, kPsTex[tf].tipo)) tx = tf, activo = false;
 		}
 		if (activo) {
 			k.ps_fundido_activo.fetch_add(1, std::memory_order_relaxed);
@@ -1815,7 +1834,12 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 		PielSombras::Por por   = PielSombras::Por::Ok;
 		// (12-09p) piel_sel: la copia k no se reescribe hasta el proximo recalculo; el ultimo Alta de esa base es el de su
 		// ultimo dispatch y el VkBuffer vale mientras no Muera: sin plazo (si no, al juego tras 120 fotogramas quieta = alterna)
-		if (!PielSombras::Buscar(vbase, fr, vbytes, d.vb, d.vo, clave, piel_sel ? ~uint64_t {0} >> 1u : kPielVentana, &por)) {
+		// (12-10m) SIN PLAZO tambien por la mascara: "salida vieja" era el 98 % de skin_gpu al juego (24899 de 25448 en el log
+		// 20261210-070015-658, ~1 draw por pase en c0 y c1, 223 alternancias). El ultimo Alta de la base tiene mas de
+		// kPielVentana fotogramas cuando el dispatch de este fotograma no pasa por Alta, pero escribe el MISMO rango de la GPU:
+		// mientras Muere no lo saque, el VkBuffer de la tabla es el que lee el draw del juego (misma pose, 12-09j).
+		(void)piel_sel;
+		if (!PielSombras::Buscar(vbase, fr, vbytes, d.vb, d.vo, clave, ~uint64_t {0} >> 1u, &por)) {
 			const SkinMot sm = por == PielSombras::Por::Bytes ? SkBytes : por == PielSombras::Por::Vieja ? SkVieja : por == PielSombras::Por::Alinea ? SkAlinea : SkTabla;
 			g_skin_mot[sm].fetch_add(1, std::memory_order_relaxed);
 			if (sm == SkTabla) MuestraClave(vbase, vbytes, anim, kcop, fr);
@@ -1858,7 +1882,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 		float    f[12] {};
 		uint32_t flags = 0;
 		bool     ruido = false, alfa = false;
-		if (pt.tipo == TA || pt.tipo == TAm || pt.tipo == TAL) {
+		if (pt.tipo == TA || pt.tipo == TAm || pt.tipo == TAL || pt.tipo == TF || pt.tipo == TALA) {
 			uint32_t g = 0;
 			if (!Lee(g, pk[3] + pt.og)) return sin_datos();
 			if (g != 0) { // (fundido por objeto encendido)
@@ -1871,7 +1895,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 				ruido = true;
 			}
 		}
-		if (pt.tipo == TAi || pt.tipo == TAiL) {
+		if (pt.tipo == TAi || pt.tipo == TAiL || pt.tipo == TAiLA) {
 			// (12-09k) fila de la instancia 0 (s10 = 0, como las filas del VS): V# de [2]+0x10, +128..+152
 			uint32_t pv[4] {}, g = 0;
 			if (!LeeN(pv, pk[2] + 0x10, sizeof(pv)) || ((pv[1] >> 16u) & 0x3fffu) < 156u || pv[2] == 0) return sin_datos();
@@ -1879,13 +1903,13 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 			if (!Lee(g, fila + 152u)) return sin_datos();
 			if (g != 0) {
 				float r5[5] {}, uvp[2] {};
-				if (!LeeN(r5, fila + 128u, sizeof(r5)) || !LeeN(uvp, pk[3] + (pt.tipo == TAiL ? pt.umbral : 0x28u), sizeof(uvp))) return sin_datos();
+				if (!LeeN(r5, fila + 128u, sizeof(r5)) || !LeeN(uvp, pk[3] + (pt.tipo == TAiL ? pt.umbral : 0x28u), sizeof(uvp))) return sin_datos(); // (TAiLA: +0x28)
 				flags |= 1u;
 				f[0] = r5[0], f[1] = r5[1], f[2] = r5[2], f[3] = r5[3], f[4] = r5[4], f[5] = uvp[0], f[6] = uvp[1];
 				ruido = true;
 			}
 		}
-		if (pt.tipo == TL || pt.tipo == TLA || pt.tipo == TAiL || pt.tipo == TAL) {
+		if (pt.tipo == TL || pt.tipo == TLA || pt.tipo == TAiL || pt.tipo == TAL || pt.tipo == TALA || pt.tipo == TAiLA) {
 			uint32_t pv[8] {}, sel = 0;
 			float    umbral = 0.0f, c0[3] {};
 			if (!LeeN(pv, pk[2] + 0x10, sizeof(pv))) return sin_datos();
@@ -1902,7 +1926,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 			e2                = e2 + e3;
 			f[7]              = umbral;
 			f[8]              = std::sqrt(static_cast<float>(e2));
-			if (pt.tipo == TLA) {
+			if (pt.tipo == TLA || pt.tipo == TALA || pt.tipo == TAiLA) {
 				flags |= 16u, ruido = alfa = true;
 			} else if (umbral > 1.0f) {
 				g_tex_lod_sin.fetch_add(1, std::memory_order_relaxed); // (ruido UNORM <= 1 < umbral: no descarta nada)
