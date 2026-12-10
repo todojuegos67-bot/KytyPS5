@@ -507,8 +507,10 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 		env(kEnvFgCount, std::to_string(mult - 1));
 		if (std::strcmp(fg->id, "fsr") == 0) env("KYTY_FSR3_FG", "1");
 		// Frank's FSR frame generation runs inside its FSR 3.1 upscaler (the PSSR call): with another upscaler it stays off.
+		// In the TAA route (base mode, KYTY_WOLV_UPSCALE_TAA) it takes the TAA's depth and motion with any upscaler
+		// (DLSS + FSR FG as before); only the Mfsr2 route (--trinity) still needs the FSR 3.1 upscaler.
 		if (std::strcmp(fg->id, "fsr") == 0 && std::strcmp(up->id, "fsr") != 0)
-			p.notes.push_back("frame generation FSR: solo funciona con el reescalador FSR 3.1");
+			p.notes.push_back(std::string("frame generation FSR con ") + up->id + ": alimentada desde el TAA del juego (profundidad + movimiento)");
 	}
 
 	// Streamline (DLSS / DLSS frame generation) + third-party overlays that hook Vulkan (RivaTuner/RTSS layer,

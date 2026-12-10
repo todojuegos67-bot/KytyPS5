@@ -718,6 +718,38 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 			Dlssg::Prepare(m_context.GetGraphics(), command, request, shared_inputs, (request.flags & Pssr::kReset) != 0);
 			NoteUnhookedCommands(command);
 		}
+		// FSR 3.1 frame generation with another upscaler (DLSS / XeSS / FSR 4 / linear) in the TAA route: the same
+		// depth and motion vectors the upscaler took (the built-in FSR 3.1 prepares it itself, UpscaleFsr).
+		if (!fsr && have_inputs && Config::TaaUpscaleEnabled() && Fsr3::FrameGen::Enabled()) {
+			const auto img = [&](const TextureBinding& binding, uint32_t w, uint32_t h) {
+				const auto& image = cache.GetImage(binding.image_id);
+				const bool  depth = image.info.IsDepth();
+				return Fsr3::Image {
+				    .image   = static_cast<VkImage>(image.backing.image),
+				    .format  = static_cast<VkFormat>(depth ? image.backing.format : binding.desc.view_info.format),
+				    .width   = w != 0 ? w : image.backing.extent.width,
+				    .height  = h != 0 ? h : image.backing.extent.height,
+				    .depth   = depth,
+				    .stencil = depth && image.backing.format != vk::Format::eD32Sfloat &&
+				               image.backing.format != vk::Format::eD16Unorm};
+			};
+			for (const auto& binding: dlss_bindings) {
+				if (binding) {
+					cache.GetImage(binding->image_id)
+					    .Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead, std::nullopt, command);
+				}
+			}
+			const Fsr3::Inputs fg_inputs {img(input, request.width, request.height), img(*dlss_bindings[0], 0, 0),
+			                              img(*dlss_bindings[1], 0, 0), nullptr,
+			                              img(output, parameters.output_size[0], parameters.output_size[1])};
+			NoteUnhookedCommands(command);
+			Fsr3::FrameGen::Prepare(command, request, fg_inputs, (request.flags & Pssr::kReset) != 0);
+			NoteUnhookedCommands(command);
+			static std::atomic<bool> once {false};
+			if (!once.exchange(true))
+				std::fprintf(stderr, "[fg] FSR 3.1 frame generation alimentada desde el TAA (profundidad + movimiento %ux%u, reescalador %d)\n",
+				     request.width, request.height, static_cast<int>(Config::GetPssrUpscaler()));
+		}
 	};
 	if (have_inputs && (xess || fsr4 || dlss_sl)) {
 		MemoryBarrier(command);
@@ -986,40 +1018,98 @@ bool RenderExecutor::TryTaaUpscale(CommandBuffer& buffer, const HW::ComputeShade
 			         static_cast<unsigned long long>(program.shader_hash), static_cast<unsigned long long>(code), slot, why);
 		return false;
 	};
-	// The game's level set and its inputs (guest memory, see Taa above).
-	uint64_t view = 0, set = 0;
-	if (!Taa::Get(Taa::kView, &view) || view == 0 || !Taa::At(view + 0x25a0, &set) || set == 0) return fail("sin vista/nivel");
-	uint8_t motion_on = 0;
-	Taa::Get(Taa::kMotionOn, &motion_on);
-	std::array<uint32_t, 8> color_w {}, depth_w {}, motion_w {};
-	int16_t                 wh[2] {};
-	if (!Taa::At(set + 0x4668, &color_w) || !Taa::At(set + 0x41c8, &depth_w) || !Taa::At(set + 0x479c, &wh))
-		return fail("lectura del nivel");
-	if (motion_on == 0 || !Taa::At(set + 0x60c8, &motion_w)) return fail("sin vectores de movimiento (0x0bea33cf = 0)");
-	const auto base_of = [](const std::array<uint32_t, 8>& w) {
-		ShaderTextureResource d {};
-		std::copy_n(w.data(), 8, d.fields);
-		return d.Base40();
+	// Inputs from the dispatch's own descriptors (Ghidra FUN_03ec6e00: SRV0 colour, SRV1 history, SRV2 motion, SRV4 depth,
+	// UAV0 output). The view [0x0bea3050] / level set [view+0x25a0] are CPU-side state the game rewrites for the next
+	// frame (and clears between jobs) while this GPU command buffer runs later: read here they belonged to another
+	// frame / DRS level (log fg-1e54: "sin vista/nivel", "no ligados"). They are only a cross-check for the 3D size.
+	struct In {
+		const ShaderRecompiler::IR::DescriptorValue* v;
+		ShaderTextureResource                        d;
+		uint32_t                                     source, w, h;
 	};
-	// Each guest input must be one this dispatch reads (the same frame's), and the output its one written image.
-	const ShaderRecompiler::IR::DescriptorValue* color = nullptr, *depth = nullptr, *motion = nullptr, *output = nullptr;
+	std::vector<In> reads;
+	const ShaderRecompiler::IR::DescriptorValue* output = nullptr;
+	ShaderTextureResource out_d {};
 	uint32_t written = 0;
 	for (uint32_t k = 0; k < program.info.images.size() && k < resources.images.size(); ++k) {
 		const auto& v = resources.images[k];
 		if (v.dword_count < 8) continue;
 		const auto d = DecodeNativeDescriptor<ShaderTextureResource>(v);
+		if (d.IsNull()) continue;
 		if (program.info.images[k].written) {
 			written++;
 			output = &v;
+			out_d  = d;
 			continue;
 		}
-		if (d.Base40() == base_of(color_w)) color = &v;
-		else if (d.Base40() == base_of(depth_w)) depth = &v;
-		else if (d.Base40() == base_of(motion_w)) motion = &v;
+		reads.push_back({&v, d, program.info.images[k].source, d.Width5() + 1u, d.Height5() + 1u});
 	}
-	if (written != 1 || output == nullptr) return fail("salida no unica");
-	if (color == nullptr || depth == nullptr || motion == nullptr) return fail("color/profundidad/movimiento no ligados (otro nivel DRS)");
-	ShaderTextureResource in_d {}, out_d {};
+	std::stable_sort(reads.begin(), reads.end(), [](const In& x, const In& y) { return x.source < y.source; });
+	static std::atomic<bool> dumped {false};
+	const auto dump = [&](const char* why) {
+		if (dumped.exchange(true)) return;
+		uint64_t view = 0, set = 0;
+		std::array<uint32_t, 8> cw {}, dw {}, mw {};
+		Taa::Get(Taa::kView, &view);
+		if (view != 0) Taa::At(view + 0x25a0, &set);
+		if (set != 0) {
+			Taa::At(set + 0x4668, &cw);
+			Taa::At(set + 0x41c8, &dw);
+			Taa::At(set + 0x60c8, &mw);
+		}
+		const auto b40 = [](const std::array<uint32_t, 8>& w) {
+			ShaderTextureResource d {};
+			std::copy_n(w.data(), 8, d.fields);
+			return static_cast<unsigned long long>(d.Base40());
+		};
+		Taa::Log("motivo '%s': vista %llx nivel %llx (esperado por el juego: color %llx prof %llx mov %llx); salida %llx %ux%u fmt %u; "
+		         "%zu SRV del dispatch:\n", why, static_cast<unsigned long long>(view), static_cast<unsigned long long>(set),
+		         b40(cw), b40(dw), b40(mw), static_cast<unsigned long long>(out_d.Base40()), out_d.Width5() + 1u,
+		         out_d.Height5() + 1u, static_cast<uint32_t>(out_d.Format()), reads.size());
+		for (const auto& r: reads)
+			Taa::Log("  srt %u: %llx %ux%u fmt %u tesela %u\n", r.source, static_cast<unsigned long long>(r.d.Base40()), r.w, r.h,
+			         static_cast<uint32_t>(r.d.Format()), static_cast<uint32_t>(r.d.TileMode()));
+	};
+	const auto fail_dump = [&](const char* why) {
+		dump(why);
+		return fail(why);
+	};
+	if (written != 1 || output == nullptr) return fail_dump("salida no unica");
+	const uint32_t out_w = out_d.Width5() + 1u;
+	// Colour: SRV0 = the first colour-format read below the output size (the history, SRV1, is output-sized); else the first one.
+	const In* color_in = nullptr;
+	for (const auto& r: reads) {
+		if (!Pssr::IsColorFormat(r.d.Format()) || r.d.Base40() == out_d.Base40()) continue;
+		if (r.w < out_w) { color_in = &r; break; }
+		if (color_in == nullptr) color_in = &r;
+	}
+	if (color_in == nullptr) return fail_dump("sin color en los SRV del dispatch");
+	const In* depth_in = nullptr, *motion_in = nullptr;
+	for (const auto& r: reads) {
+		if (&r == color_in || r.w != color_in->w || r.h != color_in->h) continue;
+		const auto f = r.d.Format();
+		if (depth_in == nullptr && (f == Prospero::BufferFormat::k32Float || r.d.TileMode() == Prospero::TileMode::kDepth)) depth_in = &r;
+		else if (motion_in == nullptr && f == Prospero::BufferFormat::k16_16Float) motion_in = &r;
+	}
+	if (depth_in == nullptr) return fail_dump("sin profundidad en los SRV del dispatch");
+	if (motion_in == nullptr) return fail_dump("sin vectores de movimiento en los SRV del dispatch (0x0bea33cf = 0: textura nula)");
+	const ShaderRecompiler::IR::DescriptorValue* color = color_in->v, *depth = depth_in->v, *motion = motion_in->v;
+	// 3D size: the level set's [set+0x479c] only when that set is this dispatch's (its colour is our SRV0).
+	int16_t wh[2] {};
+	{
+		uint64_t view = 0, set = 0;
+		std::array<uint32_t, 8> cw {};
+		if (Taa::Get(Taa::kView, &view) && view != 0 && Taa::At(view + 0x25a0, &set) && set != 0 && Taa::At(set + 0x4668, &cw)) {
+			ShaderTextureResource d {};
+			std::copy_n(cw.data(), 8, d.fields);
+			if (d.Base40() != color_in->d.Base40() || !Taa::At(set + 0x479c, &wh)) wh[0] = wh[1] = 0;
+		}
+	}
+	const auto base_of = [](const ShaderTextureResource& d) { return d.Base40(); };
+	const auto depth_base = base_of(depth_in->d), motion_base = base_of(motion_in->d);
+	uint64_t view = 0;
+	Taa::Get(Taa::kView, &view);
+	ShaderTextureResource in_d {};
 	std::copy_n(color->dwords.data(), 8, in_d.fields);
 	std::copy_n(output->dwords.data(), 8, out_d.fields);
 	if (!Pssr::IsColorFormat(in_d.Format())) return fail("formato de color no soportado");
@@ -1044,7 +1134,7 @@ bool RenderExecutor::TryTaaUpscale(CommandBuffer& buffer, const HW::ComputeShade
 	}
 	if (!from_cb) {
 		float j[2] {};
-		Taa::At(view + 0x428, &j);
+		if (view != 0) Taa::At(view + 0x428, &j);
 		jitter[0] = static_cast<float>(w) * 0.5f * j[0];
 		jitter[1] = static_cast<float>(h) * -0.5f * j[1];
 	}
@@ -1076,7 +1166,7 @@ bool RenderExecutor::TryTaaUpscale(CommandBuffer& buffer, const HW::ComputeShade
 		         "salida %llx %ux%u fmt %u tesela %u, jitter %.3f,%.3f (%s), mv x%.2f,%.2f, flags %u, reescalador %d\n",
 		         static_cast<unsigned long long>(program.shader_hash), static_cast<unsigned long long>(code), slot,
 		         static_cast<unsigned long long>(in_d.Base40()), in_w, in_h, w, h, static_cast<uint32_t>(in_d.Format()),
-		         static_cast<unsigned long long>(base_of(depth_w)), static_cast<unsigned long long>(base_of(motion_w)),
+		         static_cast<unsigned long long>(depth_base), static_cast<unsigned long long>(motion_base),
 		         static_cast<unsigned long long>(out_d.Base40()), out_d.Width5() + 1u, out_d.Height5() + 1u,
 		         static_cast<uint32_t>(out_d.Format()), static_cast<uint32_t>(out_d.TileMode()), request.jitter[0],
 		         request.jitter[1], from_cb ? "constantes +0xb8" : "vista +0x428", request.motion_scale[0],

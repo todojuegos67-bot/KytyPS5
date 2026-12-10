@@ -19,6 +19,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <cstdio>
 #include <mutex>
 #include <memory>
 #include <optional>
@@ -426,7 +427,11 @@ bool Requested() {
 		const char* fsr = std::getenv("KYTY_FSR3"); // fsr3.cpp's switch: 0 is linear PSSR, no frames to generate from
 		// The built-in FSR 3.1 only: DLSS, linear PSSR and AMD's DLLs (--fsr-folder) give it no frames.
 		const bool built_in = Config::GetPssrUpscaler() == Config::PssrUpscaler::FSR && Config::GetFsrFolder().empty();
-		return built_in && (fsr == nullptr || std::string_view(fsr) != "0");
+		// TAA route (KYTY_WOLV_UPSCALE_TAA, any upscaler): the renderer feeds it the TAA's depth and motion (renderPssr.cpp).
+		const bool ok = (built_in || Config::TaaUpscaleEnabled()) && (fsr == nullptr || std::string_view(fsr) != "0");
+		std::fprintf(stderr, "[fg] FSR 3.1 frame generation: %s (reescalador %d, ruta TAA %d)\n", ok ? "pedida" : "no disponible con este reescalador",
+		     static_cast<int>(Config::GetPssrUpscaler()), Config::TaaUpscaleEnabled() ? 1 : 0);
+		return ok;
 	}();
 	return requested;
 #else
