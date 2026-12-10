@@ -180,6 +180,7 @@ struct RtField {
 	bool        backup; // also in the saved copy 0x0bec3ac8
 	const char* name;
 	bool        write = true; // false: only logged (Ghidra: redundant or not proven safe)
+	int         level = 1;    // written from this KYTY_WOLV_RT_OFF_ALL level up (1 = Ray tracing = No, 2 = aggressive)
 };
 constexpr uint64_t kViewSettings = 0x0beab428, kViewSettingsSaved = 0x0bec3ac8;
 constexpr RtField  kRtFields[] = {
@@ -187,27 +188,52 @@ constexpr RtField  kRtFields[] = {
     {0x3f3, 1, false, "SinRayTracing2 (vista +0x3f3, solo lectura)", false},
     {0x3d0, 0, true, "RTAO (+0x3d0; GenerateRTAO 0x3cdda70)"},
     {0x421, 0, true, "ReflejosRT (+0x421; SSR 0x3d18650 en su lugar)"},
-    {0x44e, 0, true, "EfectoRT +0x44e"},
-    {0x464, 0, true, "EfectoRT +0x464"},
+    {0x44e, 0, true, "EfectoRT +0x44e (solo nivel 2)", true, 2},
+    {0x464, 0, true, "EfectoRT +0x464 (solo nivel 2)", true, 2},
     {0x501, 0, true, "+0x501 (no es RT probado, solo lectura)", false},
     {0x3ef, 1, false, "SombrasRT apagadas (+0x3ef, solo lectura)", false},
 };
 constexpr size_t kRtCount = sizeof(kRtFields) / sizeof(kRtFields[0]);
-int      g_rt_off = -1; // -1 not asked, 1 off, 0 back to the game's values
+// Black 3D image with level "everything" (user logs negro-rtoff-1440 / negro-d55418f, both RT.ApagarTodo=1; RT on with
+// the same FSR4/1440p = image OK): the only bytes that really changed were +0x421 1->0, +0x44e 1->0 (+0x3d0, +0x464
+// were already 0 in Performance) and RayTracingSettings.DisableModelInstances*. +0x44e (render copy 0xbea2d8e, 8 readers:
+// 0x3b2876d, 0x3d173bc, 0x3edbb00/bd3d, 0x3eff3df/faf9, 0x41437f6, 0x4145eae) gates, together with +0x421, the RT
+// lighting jobs of FUN_03d17380 / FUN_03edbaa0 / FUN_03efe300 / FUN_04142a90 (needs TLAS ready 0x0bea339e) and an
+// extra constant of FUN_03b27ed0 (0x77e5bd4): no game fallback found for it (the PS5 never runs without RT).
+// Level 1 (Ray tracing = No, default): only RT reflections +0x421 (the game's SSR 0x3d18650 takes over) and RTAO
+// +0x3d0 (SSAO); +0x44e/+0x464 and the BVH stay as the game has them. Level 2 = the old "everything" (black image).
+int      g_rt_off = -1; // -1 not asked, 0 back to the game's values, 1 RT = No (safe set), 2 aggressive
 uint8_t  g_rt_orig[kRtCount][2] {};
 bool     g_rt_saved = false;
 uint32_t g_rt_fixes = 0;
 
 // "RT.ApagarTodo=1/0" is not a section of the game: taken out of the targets.
+// Test switches (one .cmd, no rebuild): KYTY_WOLV_PERFSPEC=0 drops the PerfSpec.* writes, KYTY_WOLV_GAME_SETTINGS=0
+// drops every other game setting (Render.*, RayTracingSettings.* ...); RT.ApagarTodo stays (KYTY_WOLV_RT_OFF_ALL).
+bool EnvOff(const char* n) {
+	const char* e = std::getenv(n);
+	return e != nullptr && e[0] == '0';
+}
 void TakeRt(std::vector<Target>* v) {
+	const bool no_perf = EnvOff("KYTY_WOLV_PERFSPEC"), no_game = EnvOff("KYTY_WOLV_GAME_SETTINGS");
+	size_t     dropped = 0;
 	for (auto it = v->begin(); it != v->end();) {
+		const bool perf = it->name.rfind("PerfSpec.", 0) == 0;
+		if (it->name != "RT.ApagarTodo" && ((perf && no_perf) || (!perf && no_game))) {
+			it = v->erase(it);
+			dropped++;
+			continue;
+		}
 		if (it->name == "RT.ApagarTodo") {
-			g_rt_off = BoolValue(it->value);
+			g_rt_off = it->value == "2" ? 2 : BoolValue(it->value);
 			it       = v->erase(it);
 		} else {
 			++it;
 		}
 	}
+	if (no_perf || no_game)
+		std::fprintf(stderr, "[ajustes-juego] interruptores de prueba: PerfSpec %s, ajustes del juego %s (%zu quitados)\n",
+		             no_perf ? "NO (KYTY_WOLV_PERFSPEC=0)" : "si", no_game ? "NO (KYTY_WOLV_GAME_SETTINGS=0)" : "si", dropped);
 }
 
 void ImposeRt(double t, bool enforce, bool snapshot) {
@@ -225,7 +251,8 @@ void ImposeRt(double t, bool enforce, bool snapshot) {
 		const auto&   f    = kRtFields[i];
 		uint8_t       now  = 0;
 		if (!Get(g + f.off, &now)) continue;
-		const uint8_t want = !f.write ? now : g_rt_off == 1 ? f.value : g_rt_orig[i][0];
+		const bool    mine = f.write && (g_rt_off == 0 || g_rt_off >= f.level);
+		const uint8_t want = !mine ? now : g_rt_off >= 1 ? f.value : g_rt_orig[i][0];
 		char item[128];
 		std::snprintf(item, sizeof(item), "%s%s=%u", all.empty() ? "" : "; ", f.name, want);
 		all += item;
@@ -234,8 +261,8 @@ void ImposeRt(double t, bool enforce, bool snapshot) {
 			std::snprintf(item, sizeof(item), "%s%s=%u (era %u)", changed.empty() ? "" : "; ", f.name, want, now);
 			changed += item;
 		}
-		if (f.backup && f.write && enforce) {
-			const uint8_t wb  = g_rt_off == 1 ? f.value : g_rt_orig[i][1];
+		if (f.backup && mine && enforce) {
+			const uint8_t wb  = g_rt_off >= 1 ? f.value : g_rt_orig[i][1];
 			uint8_t       nb  = 0;
 			if (Get(b + f.off, &nb) && nb != wb) Write(b + f.off, &wb, 1);
 		}
@@ -250,9 +277,12 @@ void ImposeRt(double t, bool enforce, bool snapshot) {
 		             needs ? "si" : "no", v[0], v[1], v[2], v[3], v[4], v[5]);
 	}
 	if (snapshot)
-		std::fprintf(stderr, "[rt] %s: %s (t=%.0f)\n", g_rt_off == 1 ? "apagado (entero, KYTY_WOLV_RT_OFF_ALL=1)" : "encendido (valores del juego)", all.c_str(), t);
+		std::fprintf(stderr, "[rt] %s: %s (t=%.0f)\n",
+		             g_rt_off == 2   ? "apagado AGRESIVO (KYTY_WOLV_RT_OFF_ALL=2: +0x421 +0x44e +0x464 +0x3d0 y sin instancias BVH)"
+		             : g_rt_off == 1 ? "apagado seguro (KYTY_WOLV_RT_OFF_ALL=1: reflejos RT +0x421 -> SSR, RTAO +0x3d0 -> SSAO; resto del juego)"
+		                             : "encendido (valores del juego)", all.c_str(), t);
 	if (!changed.empty() && (g_rt_fixes++ < 20 || (g_rt_fixes & 1023) == 0))
-		std::fprintf(stderr, "[rt] t=%.1f %s: %s (vez %u)\n", t, g_rt_off == 1 ? "apagado" : "devuelto al juego", changed.c_str(), g_rt_fixes);
+		std::fprintf(stderr, "[rt] t=%.1f %s: %s (vez %u)\n", t, g_rt_off >= 1 ? "apagado" : "devuelto al juego", changed.c_str(), g_rt_fixes);
 	if (g_rt_off == 0 && changed.empty()) g_rt_off = -1; // back to the game's values: stop touching them
 }
 
