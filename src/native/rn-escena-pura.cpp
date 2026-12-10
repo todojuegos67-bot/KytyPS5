@@ -461,6 +461,7 @@ struct CuentaN {
 	std::atomic<uint64_t> pases {0}, entradas {0}, nativos {0}, juego {0}, ns {0}, tramos {0}, tramos_mal {0}, sin_cero {0};
 	// (coste por fases, ns: lectura del pase, anotar entradas, grabar listas, asociar/registrar)
 	std::atomic<uint64_t> f_pase {0}, f_anotar {0}, f_grabar {0}, f_asociar {0};
+	std::atomic<uint64_t> an_ns[2] {}, an_n[2] {}; // (12-10h) anotar: ns y entradas [0] al juego [1] nativas
 	std::atomic<uint64_t> f_verif {0}, verif_pases {0}; // (12-10) coste de los pases VERIFICAR (desarrollo), aparte
 	std::atomic<uint64_t> listas {0}; // (10) listas de Vulkan (una por pase con varias corridas: un segmento por corrida)
 	// ("malla" por que: [0] indices, [1] flujo del VS; por MallaNativa::EstadoRango: 0 fuera de bloque, 1 rango mas largo
@@ -1273,9 +1274,20 @@ bool Anotar(const int64_t* rc, int32_t pase, int32_t lista, const Pase& ps, uint
 	uint32_t       vdw = 0, pdw = 0, bits = 0;
 	if (!Lee(vs, prog) || !Lee(psh, prog + 0x20) || !Programa(vs, vh, vdw, vc) || !Programa(psh, ph, pdw, pc) || !Lee(bits, mat + 0x3f4))
 		return m = NPrograma, false;
+	// (12-10h) par por (VS, PS) en una cache directa del hilo (antes: 102 comparaciones por entrada)
 	uint32_t par = EscenaPuraT::ParesN;
-	for (uint32_t i = 0; i < EscenaPuraT::ParesN; ++i)
-		if (EscenaPuraT::kPares[i].vs == vh && EscenaPuraT::kPares[i].ps == ph) par = i;
+	{
+		struct PC { uint64_t v = 0, p = 0; uint32_t par = 0; };
+		thread_local PC pc_[512];
+		PC& c = pc_[((vh * 0x9E3779B97F4A7C15ull) ^ ph) >> 55u];
+		if (c.v == vh && c.p == ph && (vh | ph) != 0) {
+			par = c.par;
+		} else {
+			for (uint32_t i = 0; i < EscenaPuraT::ParesN; ++i)
+				if (EscenaPuraT::kPares[i].vs == vh && EscenaPuraT::kPares[i].ps == ph) par = i;
+			c = {vh, ph, par};
+		}
+	}
 	if (par == EscenaPuraT::ParesN) {
 		// (12-10g) el DIBUJO apunta los pares que le faltan, con su codigo (como la LECTURA): el log de una partida normal
 		// basta para que tools/rn/escena/gen.py los traduzca (linea "pares VS/PS de los CANDIDATOS" + "VS/PS codigo").
@@ -1865,7 +1877,12 @@ void InformeN() {
 	{
 		const auto A = [](const std::atomic<uint64_t>& x) { return static_cast<unsigned long long>(x.load()); };
 		const double nn = static_cast<double>(q.nativos.load());
-		std::printf("[escena-pura] (10) VARIOS TRAMOS POR LISTA: listas por pase %.2f, tramos por lista %.2f | grabar+asociar por draw "
+		{
+		const auto pe = [&q](int k) { const uint64_t n = q.an_n[k].load(); return n == 0 ? 0.0 : static_cast<double>(q.an_ns[k].load()) / 1e3 / static_cast<double>(n); };
+		std::printf("[escena-pura] (12-10h) ANOTAR us por entrada: nativa %.2f, al juego %.2f (el 'por nativo' de DIBUJO reparte el gancho "
+		            "ENTERO -tambien las entradas que van al juego- entre los nativos)\n", pe(1), pe(0));
+	}
+	std::printf("[escena-pura] (10) VARIOS TRAMOS POR LISTA: listas por pase %.2f, tramos por lista %.2f | grabar+asociar por draw "
 		            "nativo %.3f us (objetivo < 1.4) | vistas de destino creadas %llu, reusadas %llu\n",
 		            static_cast<double>(q.listas.load()) / L,
 		            q.listas.load() == 0 ? 0.0 : static_cast<double>(q.tramos.load() + q.tramos_mal.load()) / static_cast<double>(q.listas.load()),
@@ -1929,7 +1946,10 @@ uint64_t Dibujar(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, i
 		MotivoN m = NOtro;
 		fj[i].b.clear();
 		ar.Paso(b + i * 0x20);
+		const uint64_t ta0 = AhoraNs();
 		const bool ok = Anotar(rc, pase, lista, ps, b + i * 0x20, dib[i], fj[i], m, ar);
+		g_n.an_ns[ok ? 1 : 0].fetch_add(AhoraNs() - ta0, std::memory_order_relaxed);
+		g_n.an_n[ok ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
 		if (dib[i].anim_clave != 0) NotaAnim(dib[i].anim_clave, dib[i].anim_fot, ok, m == NAnimada);
 		if (ok) {
 			si[i] = 1;
