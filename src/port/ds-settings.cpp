@@ -2130,6 +2130,10 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		// (pico 1970) + VMA 3770 (bufferes del juego 1110, imagenes/RT/FSR4/FG 2346, hueco 252) + plain 292 + driver 699; el
 		// recolector siguio ACTIVO (10548 expulsadas, re-subidas 12-36/s). Las nativas son lo unico que el juego baja solo
 		// (Ghidra 0xac9d80: pasada 1, mips lejanos primero): -512 MiB de pool deja el uso bajo el tope.
+		// (VRAM-VACIADO, 12-10) Optimizado 16 GB / 8 GB: log 20261210-222213-168 (8 GB simulados, pool 2048): lo que crece
+		// "fuera de las caches" son las texturas nativas del pool del juego (930 -> 1654 MiB, pico 1718) y el driver
+		// (598 -> 1078); uso 7410 sobre 6942. Pool 1536: el juego (0xac9d80, pasada 1) baja antes los mips lejanos.
+		if (pool_mb.empty() && vram_gb > 0 && vram_gb <= 8 && s.souls_mode == "sin-tirones") pool_mb = "1536";
 		if (pool_mb.empty() && vram_gb > 0 && vram_gb <= 8) pool_mb = "2048"; // (POOL8) por defecto en <= 8 GB
 		// (POOL8) A/B 20261127-104731 (pool 2560, SPILL apagado): >50 ms 3 en 3375 fotogramas; nativas 955-1284 MiB (antes
 		// 2130, pico 2418, con 8192). El emulador lo apunta en su log: [texpool] (textureCache.cpp, primer fotograma).
@@ -2164,6 +2168,11 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		};
 		// (sintirones) Demon's Souls optimizado: the projected decals (blood, dirt) off, last so it wins.
 		if (s.souls_mode == "sin-tirones") last_cv("r_projectedDecalEnable=false");
+		// (VRAM-VACIADO, 12-10) Optimizado 16 GB / 8 GB: vaciado periodico de la VRAM (textureCache.cpp); KYTY_VRAM_VACIADO=0 a mano lo apaga.
+		if (s.souls_mode == "sin-tirones" && !env.Has("KYTY_VRAM_VACIADO")) {
+			const char* vv = std::getenv("KYTY_VRAM_VACIADO");
+			env.Set("KYTY_VRAM_VACIADO", vv != nullptr && vv[0] == '0' ? "0" : "1");
+		}
 		const auto rt_refl_on = [&] {
 			const std::string r = env.Get("KYTY_RT_REFLECTIONS");
 			return !r.empty() && r != "0";

@@ -11357,10 +11357,60 @@ void TextureCache::RunGarbageCollector() {
 	                                ? VramTope::g_mundo_tick.load(std::memory_order_relaxed)
 	                                : 0;
 	const bool     mundo      = mundo_tick != 0 && tick > mundo_tick + VramDrv::InUseTicks;
+	// (VRAM-VACIADO, 12-10; KYTY_VRAM_VACIADO=1, lo pone el lanzador en Optimizado 16 GB / 8 GB = sin-tirones) Log
+	// 20261210-215814-622 (8 GB simulados): uso 6684 sobre el presupuesto 6434 hasta el final, con 5042696 expulsiones
+	// saltadas por "re-subida reciente (<60 s)": el recolector no podia bajar. Souls ligero no tenia nada propio (mismos
+	// ajustes de texturas "o", el mismo recolector). Ahora, vaciado periodico: cada VaciadoCadaMs o al pasar el 90 % del
+	// presupuesto de [vram], una tanda que suelta lo no usado en >= 600 fotogramas (300 si se pasa del presupuesto) hasta
+	// el 85 %, en pasadas pequenas (40 por fotograma, VaciadoMiBps), nunca lo protegido (sombras/destinos/profundidad/GPU,
+	// GcProtegida) ni lo del fotograma actual. Sobre el presupuesto, lo re-subido hace < 60 s tambien puede salir.
+	static const bool vaciado_on = [] { const char* v = std::getenv("KYTY_VRAM_VACIADO"); return v != nullptr && v[0] == '1'; }();
+	constexpr uint64_t VaciadoCadaMs = 45000, VaciadoMiBps = 64, VaciadoMaxMs = 8000;
+	static uint64_t vac_ultimo_ms = 0, vac_inicio_ms = 0, vac_uso0 = 0, vac_ev0 = 0, vac_n = 0, vac_total = 0, vac_last_tok_ms = 0;
+	static double   vac_tokens = 0.0;
+	static bool     vac_activo = false;
+	bool            vaciado = false, vac_sobre = false;
+	uint64_t        vac_need = 0;
+	if (vaciado_on && !mundo && m_graphics.CanReportMemoryUsage()) {
+		const uint64_t ms  = VramReparto::NowMs();
+		const uint64_t uso = m_graphics.GetDeviceMemoryUsage();
+		const uint64_t bud = m_graphics.GetTotalMemoryBudget(false);
+		const uint64_t meta = bud / 100 * 85;
+		vac_sobre = uso > bud;
+		if (!vac_activo && bud != 0 && (uso >= bud / 100 * 90 || (vac_ultimo_ms != 0 && ms - vac_ultimo_ms >= VaciadoCadaMs))) {
+			vac_activo = true, vac_inicio_ms = ms, vac_uso0 = uso, vac_ev0 = VramSaverGet(VramEvictedBytes), vac_last_tok_ms = ms;
+			vac_tokens = static_cast<double>(VaciadoMiBps << 20u) / 4.0;
+		}
+		if (vac_ultimo_ms == 0) vac_ultimo_ms = ms;
+		if (vac_activo) {
+			const uint64_t lib = VramSaverGet(VramEvictedBytes) - vac_ev0;
+			// Periodico bajo el 85 %: como mucho 256 MiB de lo frio por tanda.
+			const uint64_t falta = uso > meta ? uso - meta : (vac_uso0 >= meta ? 0 : (lib < (uint64_t {256} << 20u) ? (uint64_t {256} << 20u) - lib : 0));
+			if (falta == 0 || ms - vac_inicio_ms >= VaciadoMaxMs) {
+				vac_activo = false, vac_ultimo_ms = ms, vac_n++, vac_total += lib;
+				std::printf("[vram-modo] sin-tirones: vaciado %llu: liberado %llu MiB en %llu ms, uso %llu -> %llu MiB (presupuesto %llu); "
+				            "total liberado %llu MiB\n",
+				            static_cast<unsigned long long>(vac_n), static_cast<unsigned long long>(lib >> 20u),
+				            static_cast<unsigned long long>(ms - vac_inicio_ms), static_cast<unsigned long long>(vac_uso0 >> 20u),
+				            static_cast<unsigned long long>(uso >> 20u), static_cast<unsigned long long>(bud >> 20u),
+				            static_cast<unsigned long long>(vac_total >> 20u));
+				std::fflush(stdout);
+			} else {
+				vac_tokens += static_cast<double>(ms - vac_last_tok_ms) * static_cast<double>(VaciadoMiBps << 20u) / 1000.0;
+				vac_last_tok_ms = ms;
+				vac_tokens      = std::min(vac_tokens, static_cast<double>(VaciadoMiBps << 20u) / 4.0);
+				if (vac_tokens >= static_cast<double>(uint64_t {1} << 20u)) vaciado = true, vac_need = falta;
+			}
+		}
+	}
 	if (mundo) {
 		vram8_need = UINT64_MAX / 4;
 		desg_stale = tick - mundo_tick; // ForEachItemBelow(tick - desg_stale) = lo no usado desde el cambio
 		over       = 2 * GiB;           // MaxDeletions 160
+	} else if (vaciado) { // (VRAM-VACIADO)
+		vram8_need = vac_need;
+		desg_stale = vac_sobre ? 300 : 600;
+		over       = 0; // MaxDeletions 40
 	} else if (vram8_gc && desg_on) {
 		// (VRAM-DESG) Con histeresis: empieza con menos de DesgReserve de hueco bajo el presupuesto del driver (mas el
 		// libre de los bloques de imagenes de VMA) y sigue, pasada a pasada, hasta DesgReserve + DesgHyst. Solo lo que
@@ -11501,7 +11551,7 @@ void TextureCache::RunGarbageCollector() {
 		}
 	}
 	if (VramTope::On() && !mundo && !failing) stale_ticks = std::max<uint64_t>(stale_ticks, 300);
-	if ((!mundo && !vram8_gc && m_total_used_memory < collect_above) || tick < stale_ticks) {
+	if ((!mundo && !vaciado && !vram8_gc && m_total_used_memory < collect_above) || tick < stale_ticks) {
 		return;
 	}
 	// An image the collector keeps (a depth image with its stencil association; one the GPU wrote, tiled: no download
@@ -11529,7 +11579,7 @@ void TextureCache::RunGarbageCollector() {
 	std::vector<ImageId> offloaded_later;
 	std::vector<ImageId> native_later; // (P1) con rangos "solo en la GPU": despues de las demas
 	uint64_t   prot_bytes = 0; // (N3-REAL)
-	const bool proteger   = VramTope::On();
+	const bool proteger   = VramTope::On() || vaciado; // (VRAM-VACIADO) nunca sombras/destinos/profundidad/GPU
 	std::vector<ImageId> rtg_ids; // (RT-GRANDE-VIEJO)
 	m_lru_cache.ForEachItemBelow(tick - stale_ticks, [&](ImageId id) {
 		const auto* owner = m_slot_images.try_get(id);
@@ -11555,19 +11605,19 @@ void TextureCache::RunGarbageCollector() {
 		// queda en cualquier modo (antes solo el modo del techo miraba las re-subidas y la edad era 300 fotogramas, ~5 s).
 		if (VramTope::On() && !mundo &&
 		    (owner->IsSparse() || TexNativa::AnyOwned(owner->info.data.address, owner->info.data.End()))) {
-			if (m_lru_cache.TickOf(owner->lru_id) + VramTope::NatUsoTicks > tick) return false;
-			if (VramReparto::ReupReciente(owner->info.data.address, drv_now_ms != 0 ? drv_now_ms : VramReparto::NowMs())) {
+			if (!(vaciado && vac_sobre) && m_lru_cache.TickOf(owner->lru_id) + VramTope::NatUsoTicks > tick) return false; // (VRAM-VACIADO) sobre el presupuesto: tambien nativas de >= 5 s
+			if (!(vaciado && vac_sobre) && VramReparto::ReupReciente(owner->info.data.address, drv_now_ms != 0 ? drv_now_ms : VramReparto::NowMs())) {
 				VramDrv::g_skip_reup.fetch_add(1, std::memory_order_relaxed);
 				return false;
 			}
 		}
-		if ((drv_mode || reup_siempre) && VramReparto::ReupReciente(owner->info.data.address, drv_now_ms != 0 ? drv_now_ms : VramReparto::NowMs())) { // (VRAM-DRV2; VRAM8-REUP en todo camino)
+		if ((drv_mode || reup_siempre) && !(vaciado && vac_sobre) && VramReparto::ReupReciente(owner->info.data.address, drv_now_ms != 0 ? drv_now_ms : VramReparto::NowMs())) { // (VRAM-DRV2; VRAM8-REUP en todo camino)
 			VramDrv::g_skip_reup.fetch_add(1, std::memory_order_relaxed);
 			return false;
 		}
 		// (N2+N3) Sus bytes "solo en la GPU" no estan en la RAM emulada. (P1) Va al final, como mucho 2 por pasada.
 		if (TexNativa::AnyOwned(owner->info.data.address, owner->info.data.End())) {
-			if (native_later.size() < NativeEvictCap(pres ? 8u : 2u)) native_later.push_back(id); // (VRAM-PRES) 8 con presupuesto
+			if (native_later.size() < NativeEvictCap(pres || vaciado ? 8u : 2u)) native_later.push_back(id); // (VRAM-VACIADO) 8 en el vaciado // (VRAM-PRES) 8 con presupuesto
 			return false;
 		}
 		// (TEX-STREAM) Una sola copia: si VRAM_UNICA ya solto su RAM, la VRAM es la unica copia y no se expulsa (fuera de
@@ -11630,7 +11680,11 @@ void TextureCache::RunGarbageCollector() {
 		}
 		++gc_tope_hechas;
 		auto owner = m_slot_images.try_get(id);
-		if (!mundo && (vram8_gc ? vram8_freed >= vram8_need : m_total_used_memory < collect_above)) {
+		if (!mundo && ((vram8_gc || vaciado) ? vram8_freed >= vram8_need : m_total_used_memory < collect_above)) {
+			break;
+		}
+		if (vaciado && static_cast<double>(vram8_freed) >= vac_tokens) { // (VRAM-VACIADO) VaciadoMiBps
+			VramDrv::g_cut_rate.fetch_add(1, std::memory_order_relaxed);
 			break;
 		}
 		if (drv_mode && static_cast<double>(vram8_freed) >= drv_tokens) { // (VRAM-DRV2) MaxMiBps
