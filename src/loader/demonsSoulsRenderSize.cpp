@@ -510,11 +510,7 @@ static void InstallOutputSize(Program* program) {
 	// (pantalla-vivo 3) the largest the live menu offers: the display's height (its 16:9 width), at most 2160.
 	uint32_t max_h = height, max_w = width;
 	if (PantallaVivoOn()) {
-		// (modo-grafico, 09/12) KYTY_OUTPUT_MAX_HEIGHT (the launcher with a graphics mode: 2160): the live maximum at least
-		// that, so a mode chosen in game can take the upscaler's output up to 4K.
-		uint32_t want_max = LocalPlatform::DisplayHeight(nullptr);
-		if (const char* mx = std::getenv("KYTY_OUTPUT_MAX_HEIGHT"); mx != nullptr) want_max = std::max(want_max, static_cast<uint32_t>(std::strtoul(mx, nullptr, 10)));
-		const uint32_t display_h = std::min(want_max, OutputHeight);
+		const uint32_t display_h = std::min(LocalPlatform::DisplayHeight(nullptr), OutputHeight);
 		if (display_h > height) {
 			const uint32_t w = static_cast<uint32_t>(std::lround(display_h * 16.0 / 9.0 / 2.0)) * 2u;
 			if (PantallaMax::Install()) {

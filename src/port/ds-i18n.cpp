@@ -31,6 +31,18 @@ struct Row {
 
 // clang-format off
 const Row kRows[] = {
+	// (12-10, el usuario) valores cortos de las filas (menu del juego, F2, lanzador): sin textos explicativos que no caben
+	{{"Muy alto", "Very high", "Muito alto", "Tr\xC3\xA8s \xC3\xA9lev\xC3\xA9", "Molto alto", "Sehr hoch"}},
+	{{"Nativa", "Native", "Nativa", "Native", "Nativa", "Nativ"}},
+	{{"Oficial", "Official", "Oficial", "Officiel", "Ufficiale", "Offiziell"}},
+	{{"No oficial", "Unofficial", "N\xC3\xA3o oficial", "Non officiel", "Non ufficiale", "Inoffiziell"}},
+	{{"Reflex", "Reflex", "Reflex", "Reflex", "Reflex", "Reflex"}},
+	{{"Normales", "Normal", "Normais", "Normales", "Normali", "Normal"}},
+	{{"Nítidas", "Sharp", "Nítidas", "Nettes", "Nitide", "Scharf"}},
+	{{"Extra nítidas", "Extra sharp", "Extra nítidas", "Extra nettes", "Extra nitide", "Extra scharf"}},
+	{{"Auto", "Auto", "Auto", "Auto", "Auto", "Auto"}},
+	{{"Cine", "Cinematic", "Cinema", "Cin\xC3\xA9ma", "Cinema", "Kino"}},
+	{{"x2 fija", "Fixed x2", "x2 fixa", "x2 fixe", "x2 fissa", "x2 fest"}},
 	// Tabs and titles
 	{{"Traducir chat", "Translate chat", "Traduzir chat", "Traduire le chat", "Traduci chat", "Chat \xC3\xBC" "bersetzen"}},
 	{{"Traduce al idioma del men\xC3\xBA los mensajes que recibes (Google / MyMemory, gratis). Pasa el rat\xC3\xB3n por un mensaje para ver el original.", "Translates the messages you receive into the menu language (Google / MyMemory, free). Hover a message to see the original.", "Traduz para o idioma do menu as mensagens que voc\xC3\xAA recebe (Google / MyMemory, gr\xC3\xA1tis). Passe o mouse sobre uma mensagem para ver o original.", "Traduit dans la langue du menu les messages re\xC3\xA7us (Google / MyMemory, gratuit). Survolez un message pour voir l'original.", "Traduce nella lingua del men\xC3\xB9 i messaggi ricevuti (Google / MyMemory, gratis). Passa il mouse su un messaggio per vedere l'originale.", "\xC3\x9C" "bersetzt empfangene Nachrichten in die Men\xC3\xBCsprache (Google / MyMemory, kostenlos). Maus \xC3\xBC" "ber eine Nachricht: Original."}},
@@ -1380,7 +1392,6 @@ const Row kRows[] = {
 	{{"Calidad del reescalado", "Upscaling quality", "Qualidade do upscaling", "Qualité de l'upscaling", "Qualità dell'upscaling", "Upscaling-Qualität"}},
 	{{"Cuánto reescala DLSS, FSR o XeSS: fija la resolución 3D sobre tu Resolución de pantalla. Al momento. SOLO GPU: si el procesador va al límite, casi no sube FPS.", "How much DLSS, FSR or XeSS upscale: it sets the 3D resolution from your Screen resolution. Applied at once. GPU ONLY: if the processor is at its limit, FPS barely rise.", "Quanto o DLSS, FSR ou XeSS reescala: define a resolução 3D a partir da Resolução de ecrã. Aplicado na hora. SÓ GPU: se o processador está no limite, o FPS quase não sobe.", "Combien DLSS, FSR ou XeSS mettent à l'échelle : fixe la résolution 3D d'après la Résolution d'écran. Appliqué aussitôt. GPU SEULEMENT : si le processeur est à sa limite, les FPS montent à peine.", "Quanto scalano DLSS, FSR o XeSS: fissa la risoluzione 3D dalla Risoluzione dello schermo. Applicato subito. SOLO GPU: se il processore è al limite, gli FPS salgono appena.", "Wie stark DLSS, FSR oder XeSS hochskalieren: legt die 3D-Auflösung aus der Bildschirmauflösung fest. Sofort. NUR GPU: ist der Prozessor am Limit, steigen die FPS kaum."}},
 	{{"Resolución de pantalla", "Screen resolution", "Resolução de ecrã", "Résolution d'écran", "Risoluzione dello schermo", "Bildschirmauflösung"}},
-	{{"Resolución base del modo gráfico", "Graphics mode base resolution", "Resolução base do modo gráfico", "Résolution de base du mode graphique", "Risoluzione base della modalità grafica", "Basisauflösung des Grafikmodus"}},
 	{{"Resolución de salida en uso. Se cambia en el lanzador del juego (aquí solo se ve).", "Output resolution in use. Changed in the game's launcher (only shown here).", "Resolução de saída em uso. Muda-se no lançador do jogo (aqui só se vê).", "Résolution de sortie utilisée. Se change dans le lanceur du jeu (affichée ici seulement).", "Risoluzione di uscita in uso. Si cambia nel launcher del gioco (qui solo visibile).", "Verwendete Ausgabeauflösung. Wird im Launcher des Spiels geändert (hier nur angezeigt)."}},
 	{{"3D", "3D", "3D", "3D", "3D", "3D"}},
 	{{"Resolución de pantalla: se aplica al reiniciar", "Screen resolution: applied when the game restarts", "Resolução de ecrã: aplica-se ao reiniciar", "Résolution d'écran : appliquée au redémarrage", "Risoluzione dello schermo: si applica al riavvio", "Bildschirmauflösung: gilt nach dem Neustart"}},
@@ -1396,15 +1407,9 @@ const Row kRows[] = {
 	{{"Modo gráfico", "Graphics mode", "Modo gráfico", "Mode graphique", "Modalità grafica", "Grafikmodus"}},
 	{{"PC bajos recursos", "Low-end PC", "PC de poucos recursos", "PC modeste", "PC poco potente", "Schwacher PC"}},
 	{{"Ultra (completas)", "Ultra (full)", "Ultra (completas)", "Ultra (complètes)", "Ultra (complete)", "Ultra (vollständig)"}},
-	{{"Ultra y PS5 Calidad: 3D 4K. Rendimiento 1440p, Optimizado 1080p, bajos 720p. El reescalador lo eliges tú.", "Ultra and PS5 Quality: 3D 4K. Performance 1440p, Optimized 1080p, low-end 720p. You choose the upscaler.", "Ultra e PS5 Qualidade: 3D 4K. Desempenho 1440p, Otimizado 1080p, baixo 720p. O upscaler você escolhe.", "Ultra et PS5 Qualité : 3D 4K. Performance 1440p, Optimisé 1080p, faible 720p. L'upscaler, c'est vous.", "Ultra e PS5 Qualità: 3D 4K. Prestazioni 1440p, Ottimizzato 1080p, basso 720p. L'upscaler lo scegli tu.", "Ultra und PS5 Qualität: 3D 4K. Leistung 1440p, Optimiert 1080p, schwach 720p. Den Upscaler wählst du."}},
 	// (modo-ps5)
 	{{"Modo PS5", "PS5 mode", "Modo PS5", "Mode PS5", "Modalità PS5", "PS5-Modus"}},
 	{{"PS5 Rendimiento", "PS5 Performance", "PS5 Desempenho", "PS5 Performance", "PS5 Prestazioni", "PS5 Leistung"}},
-	{{"Ultra 2160p", "Ultra 2160p", "Ultra 2160p", "Ultra 2160p", "Ultra 2160p", "Ultra 2160p"}},
-	{{"PS5 Calidad 2160p", "PS5 Quality 2160p", "PS5 Qualidade 2160p", "PS5 Qualit\xC3\xA9 2160p", "PS5 Qualit\xC3\xA0 2160p", "PS5 Qualit\xC3\xA4t 2160p"}},
-	{{"PS5 Rendimiento 1440p", "PS5 Performance 1440p", "PS5 Desempenho 1440p", "PS5 Performance 1440p", "PS5 Prestazioni 1440p", "PS5 Leistung 1440p"}},
-	{{"Optimizado 1080p", "Optimized 1080p", "Otimizado 1080p", "Optimis\xC3\xA9 1080p", "Ottimizzato 1080p", "Optimiert 1080p"}},
-	{{"PC bajos recursos 720p", "Low-end PC 720p", "PC de poucos recursos 720p", "PC modeste 720p", "PC poco potente 720p", "Schwacher PC 720p"}},
 	{{"PS5 Calidad", "PS5 Quality", "PS5 Qualidade", "PS5 Qualité", "PS5 Qualità", "PS5 Qualität"}},
 	{{"PS5 Rendimiento (TAA del juego, 3D / 1,5)", "PS5 Performance (game's TAA, 3D / 1.5)", "PS5 Desempenho (TAA do jogo, 3D / 1,5)", "PS5 Performance (TAA du jeu, 3D / 1,5)", "PS5 Prestazioni (TAA del gioco, 3D / 1,5)", "PS5 Leistung (TAA des Spiels, 3D / 1,5)"}},
 	{{"Modo PS5: quitar el Modo Souls y su frame generation fija se aplica al reiniciar", "PS5 mode: removing the Souls mode and its fixed frame generation applies after a restart", "Modo PS5: remover o Modo Souls e sua frame generation fixa vale ao reiniciar", "Mode PS5 : retirer le mode Souls et sa frame generation fixe s'applique au redémarrage", "Modalità PS5: togliere la modalità Souls e la sua frame generation fissa vale al riavvio", "PS5-Modus: Souls-Modus und feste Frame Generation entfernen gilt nach Neustart"}},

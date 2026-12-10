@@ -397,12 +397,7 @@ void Change(const Row& r, int dir) {
 			if (s.fullscreen) s.resolution = id;
 			else if (int w = 0, h = 0; std::sscanf(id.c_str(), "%dx%d", &w, &h) == 2) s.width = w, s.height = h;
 			break;
-		case 1: {
-			const std::string was = s.res;
-			s.res                 = id;
-			Res3DChosen(&s, was, "menu del port"); // (modo-grafico 3d)
-			break;
-		}
+		case 1: s.res = id; break;
 		case 2:
 			s.dlss_preset = id;
 			Libs::Graphics::FrameGen::SetDlssPresetLive(id.c_str()); // (reescalado-vivo 3) al momento
@@ -551,13 +546,8 @@ std::string              g_screen_pending; // (the resolution saved for the next
 // height over it, through the same live render size change (XeSS remakes its context when the render size changes,
 // xess-sr.cpp; FSR 4 its depth target, fsr4-sr.cpp; DLSS takes the sizes every frame through Streamline).
 // (pantalla 1) Calidad alone sets the 3D (no "Personalizada": a saved index 6 is clamped to the last choice).
-const Choice kSrQuality[] = {{"1.0", "Nativa (AA)"}, {"1.3", "Ultra calidad"}, {"1.5", "Calidad"}, {"1.72", "Equilibrado"},
+const Choice kSrQuality[] = {{"1.0", "Nativa"}, {"1.3", "Ultra calidad"}, {"1.5", "Calidad"}, {"1.72", "Equilibrado"},
                              {"2.0", "Rendimiento"}, {"3.0", "Ultra rendimiento"}};
-uint32_t SrDisplayHeight();
-// (modo-grafico final, 09/12) With a graphics mode: 3D = the mode's height / the chosen quality's ratio (DLAA / native:
-// the mode's), the upscaler always from it to the output (the chosen screen, 4K by DSR). DLSS: the nearest height
-// NGX takes at that output (LauncherRenderHeight). No mode: `fallback`.
-uint32_t ModeRender3D(const std::string& up, double ratio, uint32_t fallback);
 uint32_t SrDisplayHeight() {
 	// (pantalla-vivo) the game's frame after its upscaler when the launcher set it (and as the menu changed it live)
 	if (const uint32_t g = Loader::DemonsSoulsRenderSize::GameOutputHeight(); g != 0) return g;
@@ -580,18 +570,6 @@ std::string ResFamily(const std::string& res) {
 	const std::string f = res.substr(0, res.find('-'));
 	return f == "dlss" || f == "fsr4" || f == "fsr" || f == "xess" ? f : std::string("nativo");
 }
-uint32_t ModeRender3D(const std::string& up, double ratio, uint32_t fallback) {
-	if (g_edit.render3d <= 0) return fallback;
-	const int target = std::min(2160, g_edit.render3d);
-	const int out    = static_cast<int>(SrDisplayHeight());
-	const double r   = up.empty() || up == "nativo" || ratio < 1.0 ? 1.0 : ratio;
-	// (modo-grafico final) 3D = modo / ratio; DLSS: la altura valida mas cercana a esta salida (logueado si cambia)
-	const int want = static_cast<int>(std::lround(target / r / 2.0)) * 2;
-	int       h    = want;
-	if (up == "dlss" && out > 0 && h > 0) h = LauncherRenderHeight("dlss", static_cast<double>(out) / h, out, true);
-	if (h != want) std::printf("[modo-ps5] 3D %d fuera del rango de DLSS a salida %d -> %d\n", want, out, h);
-	return static_cast<uint32_t>(std::max(360, std::min(out > 0 ? out : 2160, h)));
-}
 // DLSS (Streamline) and a live 3D size: log 20261130-010116-240 (856x480 in no DLSS mode's range, 29-83 ms frames).
 // (reescalado-vivo) Now live with DLSS too: Calidad del reescalado asks frame-gen.cpp for NGX's optimal render size of
 // that quality's mode at its output (DlssLiveRenderSize), SetRenderHeightLive makes the game rebuild its targets at it,
@@ -605,7 +583,7 @@ bool DlssSession() { // (reescalado-vivo) the upscaler in use now (the menu can 
 // frame-gen.cpp SetFrameGenUserOff) y su multiplicador DLSS x2..x4 al momento (PortLive::fg_generate, hasta lo lanzado);
 // sin FG lanzada, encenderla queda para el proximo inicio (su swapchain y su contexto se crean al arrancar). Equipo
 // modesto / Modo Souls (FixedFg): x2 fija, la fila sin mas opcion.
-const Choice kFgFija[]  = {{"fija", "x2 (fija: Equipo modesto)"}};
+const Choice kFgFija[]  = {{"fija", "x2 fija"}};
 const Choice kFgDlss[]  = {{"0", "Apagada"}, {"1", "DLSS x2"}, {"2", "DLSS x3"}, {"3", "DLSS x4"}};
 const Choice kFgOnOff[] = {{"0", "Apagada"}, {"1", "Encendida"}};
 // (reescalado-vivo 4) Sin FG lanzada: el tipo y modo para el proximo inicio (framegen= de settings.ini, las claves del lanzador).
@@ -635,8 +613,6 @@ std::chrono::steady_clock::time_point g_res_last {};
 double g_res_worst = 0.0;
 NRow g_nrows[] = {
     {"APLICAR", "< APLICAR CAMBIOS > (pulsa izquierda/derecha)", "Pulsa izquierda o derecha en esta fila: aplica de una vez los cambios de esta pestaña, en el orden del lanzador. (Este menú del juego no deja hacer un botón de pulsar X: el juego no avisa al port de esa pulsación.)", kAplicar, 2, nullptr, nullptr, -1, 'a'},
-    // (modo-ps5) First after APLICAR, so the rows applied after it (the player's own changes) win: then Personalizado.
-    {"MODOPS5", "Modo gráfico", "Ultra y PS5 Calidad: 3D 4K. Rendimiento 1440p, Optimizado 1080p, bajos 720p. El reescalador lo eliges tú.", kPs5Modes, kPs5ModeCount, &Settings::ps5_mode, nullptr, -1, 'v'},
     {"PANTALLA", "Resolución de pantalla", "Resolución de salida en uso. Se cambia en el lanzador del juego (aquí solo se ve).", nullptr, 0, nullptr, nullptr, -1, 's'},
     {"REESCALADOR", "Reescalador", "DLSS (NVIDIA RTX), FSR 4, FSR 3.1, XeSS o sin reescalador (TAA del juego). Al momento. SOLO GPU: si el procesador va al límite, casi no sube FPS.", kUpscalers, 5, nullptr, nullptr, -1, 'u'},
     {"MODELODLSS", "Modelo DLSS", "auto, K = DLSS 4, L y M = DLSS 4.5 (solo con DLSS). Al momento. SOLO IMAGEN (GPU): no sube FPS.", kDlssPresets, kDlssPresetCount, &Settings::dlss_preset, nullptr, -1, 'p'},
@@ -1050,12 +1026,6 @@ int NIndex(const NRow& r, const Settings& s) {
 		return r.count - 1;
 	}
 	if (r.live == 'a') return 0; // (Aplicar)
-	if (r.live == 'v') { // (modo-ps5) the mode every setting matches now, else Personalizado
-		const std::string m = Ps5ModeOf(s);
-		for (int i = 0; i < r.count; i++)
-			if (m == r.choices[i].id) return i;
-		return 0;
-	}
 	if (r.live == 'g') { // (Frame generation: lo que corre ahora)
 		if (r.choices == kFgFija) return 0;
 		if (r.choices == kFgNueva) {
@@ -1068,10 +1038,6 @@ int NIndex(const NRow& r, const Settings& s) {
 		return 1;
 	}
 	if (r.live == 's') { // (pantalla 1) Resolución de pantalla: settings.ini's
-		// (modo-grafico pantalla, 12-10) Con un Modo grafico: su resolucion base (la salida no cambia: se muestra).
-		if (const std::string base = Ps5BaseResolution(Ps5ModeOf(s)); !base.empty())
-			for (int i = 0; i < r.count; i++)
-				if (base == r.choices[i].id) return i;
 		const std::string v = ScreenValue(s);
 		for (int i = 0; i < r.count; i++)
 			if (v == r.choices[i].id) return i;
@@ -1131,17 +1097,6 @@ void InstallNative() {
 				if (r.live == 's') r.choices = g_screen_choices.empty() ? nullptr : g_screen_choices.data(), r.count = g_screen_choices.empty() ? 0 : 1;
 			std::printf("[menu-nativo] Resolucion de pantalla: BLOQUEADA en la que esta en uso (%s; se cambia en el lanzador; "
 			            "KYTY_PANTALLA_VIVO=1 la cambia en vivo hasta la del arranque)\n", in_use.c_str());
-		}
-		{ // (modo-grafico pantalla, 12-10) las bases de los Modos graficos en la lista (se muestran con el modo; no se aplican)
-			for (const char* m: {"calidad", "rendimiento", "optimizado", "bajos-recursos"}) {
-				const std::string base = Ps5BaseResolution(m);
-				if (std::find(g_screen_ids.begin(), g_screen_ids.end(), base) == g_screen_ids.end())
-					g_screen_ids.push_back(base), g_screen_labels.push_back(ResLabel(base));
-			}
-			g_screen_choices.clear();
-			for (size_t i = 0; i < g_screen_ids.size(); i++) g_screen_choices.push_back({g_screen_ids[i].c_str(), g_screen_labels[i].c_str()});
-			for (auto& r: g_nrows)
-				if (r.live == 's') r.choices = g_screen_choices.data(), r.count = static_cast<int>(g_screen_choices.size());
 		}
 		std::fflush(stdout);
 	}
@@ -1519,88 +1474,6 @@ bool WidgetSync() {
 	return true;
 }
 
-// (modo-ps5 5) Al elegir PS5 Rendimiento / Calidad las demas filas pasan en ese momento (S escrito, mismo fotograma) a los
-// valores del modo y quedan pendientes como si el jugador las hubiera movido; APLICAR aplica el modo (y ellas, ya en uso, se
-// saltan). Personalizado: las filas vuelven a lo que hay en uso, sin pendientes.
-// (modo-grafico base, 10/12) Lo que dibujara el juego con el modo y la calidad PENDIENTES (o en uso), antes de APLICAR:
-// "base 2160p -> dibuja 1440p (DLSS Calidad)", en el aviso del menu y en el log; al mover cualquiera de las dos filas.
-void PreviewModeMath() {
-	Settings v = g_edit;
-	for (auto& o: g_nrows) {
-		if (o.pending < 0 || o.choices == nullptr || o.pending >= o.count) continue;
-		if (o.live == 'v') ApplyPs5Mode(&v, o.choices[o.pending].id, "menu del juego (cuenta)");
-	}
-	std::string up    = ResFamily(v.res);
-	double      ratio = 1.0;
-	for (int i = 0; i < kResModeCount; i++)
-		if (v.res == kResModes[i].id && kResModes[i].upscaler[0] != '\0') ratio = kResModes[i].value;
-	std::string qname;
-	for (auto& o: g_nrows) {
-		if (o.pending < 0 || o.choices == nullptr || o.pending >= o.count) continue;
-		if (std::strcmp(o.id, "REESCALADOR") == 0) up = o.choices[o.pending].id;
-		if (std::strcmp(o.id, "SRCALIDAD") == 0) ratio = std::atof(o.choices[o.pending].id), qname = I18n::T(o.choices[o.pending].label);
-	}
-	if (qname.empty())
-		for (const auto& c: kSrQuality)
-			if (std::fabs(std::atof(c.id) - ratio) < 0.01) qname = I18n::T(c.label);
-	const bool native = up.empty() || up == "nativo" || up == "none" || up == "0";
-	if (native) ratio = 1.0;
-	std::string upn = up;
-	for (auto& ch: upn) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-	const std::string qtext = native ? std::string("TAA del juego") : upn + " " + qname;
-	std::string line;
-	if (v.render3d > 0) {
-		const int base = std::min(2160, v.render3d);
-		const int h    = static_cast<int>(std::lround(base / std::max(1.0, ratio) / 2.0)) * 2;
-		line = "base " + std::to_string(base) + "p -> dibuja " + std::to_string(h) + "p (" + qtext + ")";
-	} else {
-		line = std::string("Personalizado: 3D = salida / calidad (") + qtext + ")";
-	}
-	std::printf("[modo-ps5] cuenta (antes de APLICAR): %s\n", line.c_str());
-	std::fflush(stdout);
-	Notice(I18n::T("Modo gr\xC3\xA1" "fico"), {line});
-}
-
-void PreviewPs5Rows(const NRow& self, const std::string& mode) {
-	Settings view = g_edit;
-	const bool ps5 = mode != "personalizado";
-	if (ps5) {
-		view.ps5_mode = mode;
-		ApplyPs5Mode(&view, mode, "menu del juego (vista previa, se aplica con APLICAR)");
-	}
-	RescanWidgets();
-	int         moved = 0, unwritten = 0;
-	std::string shown;
-	for (auto& o: g_nrows) {
-		if (&o == &self || o.live == 'a' || o.live == 's' || o.live == 'q' || o.live == 'v' || (o.choices == nullptr && o.flag == nullptr)) continue;
-		const int want = NIndex(o, ps5 ? view : g_edit);
-		const int used = NIndex(o, g_edit);
-		if (!ps5 && o.pending < 0) continue; // (Personalizado: solo se deshace lo que puso la vista previa)
-		const int before = ShownValue(o.id);
-		if (WriteRowInS(o.id, want)) o.last = want;
-		else unwritten++;
-		const int after = ShownValue(o.id);
-		o.pending = ps5 && want != used ? want : -1;
-		if (want != used) moved++;
-		const auto lab = [&](int v) { return v < 0 ? std::string("?") : o.choices != nullptr && v < o.count ? std::string(o.choices[v].id) : std::to_string(v); };
-		shown += " " + std::string(o.id) + " " + lab(before) + "->" + lab(after) + (after == want ? "" : "(!)") + ";";
-	}
-	NRow* o = nullptr;
-	for (auto& x: g_nrows)
-		if (x.live == 's') o = &x;
-	if (o != nullptr && o->choices != nullptr) { // (modo-grafico pantalla) la base del modo, al momento
-		const int want = NIndex(*o, ps5 ? view : g_edit);
-		if (WriteRowInS(o->id, want)) o->last = want;
-		o->pending = -1;
-		shown += " " + std::string(o->id) + " -> " + o->choices[want].id + ";";
-	}
-	std::printf("[menu-nativo] MODOGRAFICO %s: mostrado antes->despues (widget, %zu fuentes):%s\n", mode.c_str(), Widget::g_found.size(), shown.c_str());
-	std::printf("[menu-nativo] MODOPS5 %s: %d filas cambiadas al momento en el menu%s%s\n", mode.c_str(), moved,
-	            ps5 ? " (pendientes: el juego las usa al pulsar APLICAR CAMBIOS)" : " (vuelven a lo que hay en uso)",
-	            unwritten != 0 ? (", " + std::to_string(unwritten) + " sin escribir en S").c_str() : "");
-	std::fflush(stdout);
-}
-
 NRow* RowOf(char live) {
 	for (auto& r: g_nrows)
 		if (r.live == live) return &r;
@@ -1796,10 +1669,7 @@ void NativeTick() {
 			continue;
 		}
 		r.pending = v;
-		if (r.live == 'v') PreviewPs5Rows(r, r.choices[v].id);
-		if (r.live == 'v' || r.live == 'q' || r.live == 'u') PreviewModeMath(); // (modo-grafico base) la cuenta antes de APLICAR
-		// (modo-ps5 4) Modo PS5: pendiente como las demas filas; se aplica (y reescribe las filas) al pulsar APLICAR CAMBIOS
-		std::printf("[menu-nativo] %s: %s elegido%s\n", r.id, name, r.live == 'v' ? " (pendiente: se aplica con APLICAR CAMBIOS)" : "");
+		std::printf("[menu-nativo] %s: %s elegido\n", r.id, name);
 		std::fflush(stdout);
 	}
 	if (apply_now) {
@@ -1867,7 +1737,6 @@ void NativeTick() {
 			double            ratio = 1.5;
 			for (int i = 0; i < kResModeCount; i++)
 				if (g_edit.res == kResModes[i].id && kResModes[i].upscaler[0] != '\0') ratio = kResModes[i].value;
-			const std::string res_was = g_edit.res; // (modo-grafico 3d)
 			if (want == "nativo") {
 				g_edit.res = "nativo";
 			} else {
@@ -1878,7 +1747,6 @@ void NativeTick() {
 						if (d < best) best = d, g_edit.res = kResModes[i].id;
 					}
 			}
-			Res3DChosen(&g_edit, res_was, "menu del juego");
 			changed_any = true;
 			// (reescalado-vivo) Live: "Sin reescalador" = the game's TAA from its next render job; an upscaler = the PS5 Pro
 			// path's upscaler on again and that upscaler from the next upscale (history reset). DLSS: the 3D at NGX's
@@ -1894,7 +1762,6 @@ void NativeTick() {
 				uint32_t       w = 0, hh = 0;
 				// (reescalado-vivo 6) The launcher's 3D for that ratio (ds-settings.cpp LauncherRenderHeight), not NGX's table.
 				hh = static_cast<uint32_t>(LauncherRenderHeight("dlss", std::max(1.0, ratio), static_cast<int>(SrDisplayHeight()), true));
-				hh = ModeRender3D("dlss", ratio, hh); // (modo-grafico final) modo / ratio
 				std::printf("[reescalado-vivo] DLSS como el lanzador: ratio %.2f, salida %u -> 3D %u\n", std::max(1.0, ratio), SrDisplayHeight(), hh);
 				// (pantalla 1) NGX's width for that height (856x480 was outside ultra performance's range: no DLSS).
 				if (uint32_t dw = 0, dh = 0; Libs::Graphics::FrameGen::DlssLiveRenderSize(std::max(1.0, ratio), &dw, &dh, Loader::DemonsSoulsRenderSize::GameOutputWidth(),
@@ -1910,9 +1777,8 @@ void NativeTick() {
 				double r2 = 1.0;
 				for (int i = 0; i < kResModeCount; i++)
 					if (g_edit.res == kResModes[i].id && kResModes[i].upscaler[0] != '\0') r2 = kResModes[i].value;
-				const uint32_t hh0 = kind == 0 ? SrDisplayHeight()
-				                               : static_cast<uint32_t>(LauncherRenderHeight(want, std::max(1.0, r2), static_cast<int>(SrDisplayHeight()), g_rt.pc.nvidia));
-				const uint32_t hh  = ModeRender3D(kind == 0 ? std::string() : want, kind == 0 ? 1.0 : r2, hh0); // (modo-grafico final)
+				const uint32_t hh = kind == 0 ? SrDisplayHeight()
+				                              : static_cast<uint32_t>(LauncherRenderHeight(want, std::max(1.0, r2), static_cast<int>(SrDisplayHeight()), g_rt.pc.nvidia));
 				if (hh != 0 && hh != Loader::DemonsSoulsRenderSize::RenderHeightNow() && Loader::DemonsSoulsRenderSize::SetRenderHeightLive(hh, 0)) {
 					size_note = hh;
 					g_res_measure = 8, g_res_worst = 0.0, g_res_last = std::chrono::steady_clock::now();
@@ -1923,75 +1789,6 @@ void NativeTick() {
 			            : kind == 0 ? "TAA del juego desde su proximo trabajo de render (como sin reescalador en el lanzador)"
 			                        : "ruta PS5 Pro del juego con ese reescalador desde la proxima llamada, historia reiniciada",
 			            size_note != 0 ? (", 3D a " + std::to_string(size_note) + (kind == 1 ? " (tamano optimo de DLSS)" : " (la salida)")).c_str() : "", g_edit.res.c_str());
-			std::fflush(stdout);
-			continue;
-		}
-		if (r.live == 'v') { // (modo-ps5) every setting of the PS5's mode, live where the port can
-			const std::string mode = r.choices[v].id;
-			ApplyPs5Mode(&g_edit, mode, "menu del juego");
-			changed_any = true;
-			if (mode != "personalizado") {
-				g_cv_active = g_cv_dirty = true; // the game's render convars (detail, IBL, tessellation, shadows, LOD...)
-				EmuApply(g_edit);                // filtering, texture sharpness, texture size
-				for (auto& o: g_nrows)           // the game's post-processing switches
-					if (o.live_bool >= 0 && o.flag != nullptr) g_bools[static_cast<size_t>(o.live_bool)].want = g_edit.*(o.flag) ? 1 : 0;
-				// (reescalado del jugador) ni reescalador, ni 3D, ni frame generation, ni tope de FPS, ni Modo Souls: los del jugador.
-				PortLive::rt_off = LiveRtOff(g_rt.launched, g_edit); // (modo-ps5 2) RT sin equivalente en PS5: apagado al momento
-				// The other rows of the menu show the new values (S written, not taken for the player's change).
-				for (auto& o: g_nrows) {
-					// (a row the player also moved in this press keeps its pending value: applied after this one, it wins)
-					if (&o == &r || o.pending >= 0 || o.live == 'a' || o.live == 's' || o.live == 'q' || (o.choices == nullptr && o.flag == nullptr)) continue;
-					const int  want = NIndex(o, g_edit);
-					const bool ok   = WriteRowInS(o.id, want);
-					if (ok) o.last = want;
-				}
-				{ // (modo-grafico 4k, 09/12) la 3D fija del modo, en vivo, sin recortarla a la pantalla: el frame del juego tras su
-					// reescalador sube a 3840x2160 (como el lanzador) si el arranque lo permite (SetOutputSizeLive llega hasta
-					// la altura del arranque); si no, en el proximo inicio (el lanzador ya lo pone a 2160 con modo).
-					namespace RS = Loader::DemonsSoulsRenderSize;
-					// (modo-grafico base, 10/12) salida del reescalador = la base del modo, al momento
-					// (SetOutputSizeLive; KYTY_PANTALLA_VIVO=1 por defecto desde el lanzador, maximo 2160 con modo).
-					const char*    why_out = "";
-					const uint32_t scr     = RS::g_swapchain_height.load();
-					const uint32_t tgt     = static_cast<uint32_t>(std::min(2160, g_edit.render3d));
-					const uint32_t out0    = SrDisplayHeight();
-					if (g_edit.render3d > 0 && tgt != out0) {
-						why_out = RS::SetOutputSizeLive(tgt);
-						std::printf("[reescalado-vivo] salida del reescalador %u -> %u (modo %s, pantalla %u): %s\n", out0, tgt, mode.c_str(), scr,
-						            why_out == nullptr ? "aplicada" : why_out);
-					}
-					bool           lim = false;
-					const uint32_t out = SrDisplayHeight();
-					const int      f   = Fixed3DAt(g_edit, static_cast<int>(out), &lim);
-					const std::string fam0 = ResFamily(g_edit.res);
-					double         rq  = 1.0;
-					for (int i = 0; i < kResModeCount; i++)
-						if (g_edit.res == kResModes[i].id && kResModes[i].upscaler[0] != '\0') rq = kResModes[i].value;
-					uint32_t       hh  = f > 0 ? ModeRender3D(fam0 == "nativo" ? std::string() : fam0, rq, 0) : 0, w = 0;
-					const uint32_t r0  = Loader::DemonsSoulsRenderSize::RenderHeightNow();
-					if (hh != 0 && DlssSession()) {
-						if (uint32_t dw = 0, dh = 0; Libs::Graphics::FrameGen::DlssLiveRenderSize(static_cast<double>(out) / hh, &dw, &dh, Loader::DemonsSoulsRenderSize::GameOutputWidth(),
-						                                                                          Loader::DemonsSoulsRenderSize::GameOutputHeight()) && dh == hh) w = dw;
-					}
-					const bool ok = hh != 0 && (hh != r0 || why_out == nullptr) && Loader::DemonsSoulsRenderSize::SetRenderHeightLive(hh, w);
-					if (ok) g_res_measure = 8, g_res_worst = 0.0, g_res_last = std::chrono::steady_clock::now(), res_changed = true;
-					std::printf("[reescalado-vivo] MODOPS5 %s: base %d, salida %u -> %u, 3D %u -> %u%s (%s)\n", mode.c_str(), g_edit.render3d, out0, out, r0, hh,
-					            lim ? ": por encima de 4K, a 2160" : "", hh == 0 ? "el modo no fija 3D" : ok ? "aplicada" : hh == r0 ? "ya en uso" : "NO aplicada");
-					if (hh != 0) {
-						const auto sh = static_cast<int>(RS::g_swapchain_height.load());
-						const std::string fam = ResFamily(g_edit.res);
-						std::printf("[modo-ps5] 3D %ux%u -> reescalador %s -> %ux%u (salida) -> pantalla %dx%d\n",
-						            static_cast<uint32_t>(std::lround(hh * 16.0 / 9.0 / 2.0)) * 2u, hh,
-						            fam == "nativo" ? "TAA del juego" : (fam + (hh >= out ? " (DLAA/AA nativo)" : "")).c_str(),
-						            static_cast<uint32_t>(std::lround(out * 16.0 / 9.0 / 2.0)) * 2u, out,
-						            static_cast<int>(std::lround(sh * 16.0 / 9.0 / 2.0)) * 2, sh);
-					}
-				}
-				std::printf("[menu-nativo] MODOPS5 %s: convars, efectos, 3D del modo y filas con APLICAR (rt_off=%d); reescalador, FG, tope de FPS y Modo Souls los del "
-				            "jugador; reinicio: nada\n", mode.c_str(), PortLive::rt_off.load());
-			} else {
-				std::printf("[menu-nativo] MODOPS5 personalizado: los ajustes se quedan como estan\n");
-			}
 			std::fflush(stdout);
 			continue;
 		}
@@ -2050,11 +1847,6 @@ void NativeTick() {
 			const double      ratio    = std::atof(r.choices[v].id);
 			const uint32_t    before_h = Loader::DemonsSoulsRenderSize::RenderHeightNow();
 			uint32_t          w = 0, hh = static_cast<uint32_t>(LauncherRenderHeight(up, ratio, static_cast<int>(SrDisplayHeight()), g_rt.pc.nvidia));
-			// (modo-grafico 3d) Con un modo puesto la calidad del reescalador no cambia la 3D: manda la del modo.
-			if (g_edit.render3d > 0) {
-				hh = ModeRender3D(up, ratio, hh); // (modo-grafico final) modo / ratio
-				std::printf("[modo-ps5] SRCALIDAD con modo %s: %d / ratio %.4g -> 3D %u\n", g_edit.ps5_mode.c_str(), g_edit.render3d, ratio, hh);
-			}
 			std::printf("[reescalado-vivo] SRCALIDAD %s como el lanzador (%s): salida %u -> 3D %u\n", r.choices[v].id, up.c_str(), SrDisplayHeight(), hh);
 			// (pantalla 1, log 20261130-060315-726) Ultra rendimiento with DLSS: 3D 480 of 1440, the game's aspect gave
 			// 856x480, outside NGX's range for ultra performance ("outside what DLSS takes in this mode": the image
@@ -2093,10 +1885,6 @@ void NativeTick() {
 	}
 	if (apply_now) { // (menu-aplicar 3) the rows of the 3D show what is in use; the notice says what was done
 		if (res_changed) SyncQualityRow();
-		if (NRow* m = RowOf('v'); m != nullptr && m->pending < 0) { // (modo-ps5 2) Modo PS5 = Ps5ModeOf: Personalizado si algo difiere
-			const int want = NIndex(*m, g_edit);
-			if (WriteRowInS(m->id, want)) m->last = want;
-		}
 		// (pantalla 1) Always first: Pantalla WxH, 3D WxH and the upscaler (in use now; the next start's when the screen
 		// resolution was changed), then what this press changed.
 		if (notes.empty()) notes.push_back(I18n::T("Nada que aplicar: lo elegido ya está en uso."));
@@ -2141,9 +1929,9 @@ void NativeTick() {
 			const uint32_t ow = Loader::DemonsSoulsRenderSize::GameOutputWidth() != 0 ? Loader::DemonsSoulsRenderSize::GameOutputWidth()
 			                                                                          : static_cast<uint32_t>(std::lround(oh * 16.0 / 9.0));
 			const uint32_t nw = Loader::DemonsSoulsRenderSize::RenderWidthNow(), nh = Loader::DemonsSoulsRenderSize::RenderHeightNow();
-			std::printf("[aplicar-resumen] modo PS5 %s; reescalador %s -> %s; 3D %ux%u -> %ux%u; salida %ux%u; ratio %.3f; recursos recreados: %s; "
+			std::printf("[aplicar-resumen] reescalador %s -> %s; 3D %ux%u -> %ux%u; salida %ux%u; ratio %.3f; recursos recreados: %s; "
 			            "LOD de modelos: sin cambio (el del arranque); reinicio: %s; ajustes cambiados:%s\n",
-			            Ps5ModeOf(g_edit).c_str(), up_before.c_str(), up.c_str(), res_before_w, res_before_h, nw, nh, ow, oh, nh != 0 ? static_cast<double>(oh) / nh : 0.0,
+			            up_before.c_str(), up.c_str(), res_before_w, res_before_h, nw, nh, ow, oh, nh != 0 ? static_cast<double>(oh) / nh : 0.0,
 			            res_changed ? "si (render targets del juego en el proximo fotograma, historia del reescalador reiniciada)" : "no",
 			            g_screen_pending.empty() ? "nada" : "resolucion de pantalla", diff.empty() ? " ninguno" : diff.c_str());
 			std::fflush(stdout);
@@ -2153,8 +1941,7 @@ void NativeTick() {
 		std::printf("[menu-nativo] aviso en pantalla (%d s): %zu linea(s)\n", static_cast<int>(kNoticeSeconds), notes.size());
 		std::fflush(stdout);
 	}
-	Ps5TrackEdits(&g_edit, "menu del juego");
-	if (apply_now) g_live_applied = true; // (overlay-vivo) // (modo-grafico manda) solo una fila de calidad cambiada a mano lo saca del modo
+	if (apply_now) g_live_applied = true; // (overlay-vivo)
 	CvApply(changed_any);
 	for (const auto& b: g_bools) // (a live switch the game resets at an area load is written again)
 		if (b.want >= 0) {

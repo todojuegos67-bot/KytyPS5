@@ -1107,7 +1107,7 @@ void StartMetricsWindow(const fs::path& root, const Port::Settings& s, const Por
 	const std::string souls = s.souls_mode;
 	const std::string modo  = souls == "ligero" ? "Modo Souls ligero" : souls == "ligero-plus" ? "Modo Souls ligero +" : souls == "equilibrado" ? "Modo Souls equilibrado"
 	                        : souls == "ultra" ? "Modo Souls ultra" : souls == "extremo" ? "Modo Souls extremo"
-	                        : souls == "low" ? "Modo Souls PC low profile" : souls == "sin-tirones" ? "Optimizado 16 GB / 8 GB" : !Port::Ps5ModeLabel(s.ps5_mode).empty() ? Port::Ps5ModeLabel(s.ps5_mode).c_str() : "Personalizado";
+	                        : souls == "low" ? "Modo Souls PC low profile" : souls == "sin-tirones" ? "Optimizado 16 GB / 8 GB" : "Personalizado";
 	const bool  fixed = Port::FixedFg(s); // (11-22) the optimizado mode too: its x2 counted as generated
 	std::string fg    = fixed ? modo : Port::FrameGenLabel(s.framegen);
 	std::string al    = "No";
