@@ -1053,7 +1053,12 @@ const SpansProg& SpansDe(const EscenaPuraT::Prog& pr) {
 }
 // Tramos leidos de la entrada en curso (VS y PS los comparten). Por hilo y en el monton (no en la TLS estatica de todos
 // los hilos); Anotar no vuelve a entrar en el juego, asi que no se pisa.
-constexpr uint32_t kTramoMax = 4096, kTramosN = 12;
+// (12-10o) Los tramos leidos valen para TODO el pase (antes se tiraban en cada entrada): las tablas del pase (camara, luces:
+// punteros de la tabla de usuario b2/b5/b7, iguales en todas las entradas) y las del material compartido se leian otra vez
+// en cada entrada nativa ('LeeG por entrada nativa 7.1' del log 20261210-080233-151, cada una con ticket de la raiz). Todas
+// las entradas se anotan seguidas ANTES de que el juego emita nada (Dibujar), en microsegundos: mismos bytes que leer otra
+// vez. 48 tramos por hilo en anillo (una entrada usa como mucho 26: VS + PS), vaciados al empezar cada pase.
+constexpr uint32_t kTramoMax = 4096, kTramosN = 48;
 struct TramoLeido {
 	uint64_t a = 0;
 	uint32_t lo = 0, hi = 0;
@@ -1061,7 +1066,7 @@ struct TramoLeido {
 };
 struct Lecturas {
 	TramoLeido t[kTramosN];
-	uint32_t   n = 0;
+	uint32_t   n = 0, sig = 0; // (n usados; sig: el siguiente a pisar con el anillo lleno)
 };
 Lecturas& MisLecturas() {
 	thread_local Lecturas* l = new Lecturas;
@@ -1238,11 +1243,14 @@ bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, ui
 		const uint64_t a = ptr[p];
 		for (uint32_t i = 0; i < le.n; ++i)
 			if (le.t[i].a == a && le.t[i].lo <= s.lo && le.t[i].hi >= s.hi) return tr[p] = static_cast<int8_t>(i);
-		if (s.hi - s.lo > kTramoMax || le.n >= kTramosN) return -1;
-		TramoLeido& t = le.t[le.n];
+		if (s.hi - s.lo > kTramoMax) return -1;
+		const uint32_t ti = le.n < kTramosN ? le.n : (le.sig++ % kTramosN);
+		TramoLeido&    t  = le.t[ti];
+		t.a = 0; // (pisado: invalido hasta leerlo entero)
 		if (!LeeG(t.d, a + s.lo, s.hi - s.lo)) return -1;
 		t.a = a, t.lo = s.lo, t.hi = s.hi;
-		return tr[p] = static_cast<int8_t>(le.n++);
+		if (le.n < kTramosN) ++le.n;
+		return tr[p] = static_cast<int8_t>(ti);
 	};
 	const auto leer = [&](uint32_t p, uint32_t off, void* out, uint32_t n) -> bool {
 		if (p == 0) {
@@ -1493,8 +1501,6 @@ bool Anotar(const int64_t* rc, int32_t pase, int32_t lista, const Pase& ps, uint
             Ctx& cx) {
 	(void)e;
 	m = NOtro;
-	Lecturas& le = MisLecturas();
-	le.n         = 0;
 	if (!ar.e_ok || !ar.e_mat_ok) return false;
 	const uint64_t* it    = ar.e_it;
 	const int32_t   sub_i = static_cast<int32_t>(static_cast<uint32_t>(ar.e_cab[1] >> 32u)); // (e+0x14)
@@ -2365,6 +2371,7 @@ uint64_t Dibujar(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, i
 	Ctx                  cx; // (12-10m) fijaciones de malla, rasterizado y registros del pase (una vez por pase)
 	uint64_t nat = 0;
 	Arrastre ar;
+	MisLecturas().n = 0, MisLecturas().sig = 0; // (12-10o) tramos leidos: validos durante este pase
 	ar.r1a = static_cast<uint64_t>(rc[0x1a]) & M48, ar.r1f = static_cast<uint64_t>(rc[0x1f]) & M48;
 	for (uint64_t i = 0; i < n; ++i) {
 		MotivoN m = NOtro;
