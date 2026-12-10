@@ -136,6 +136,7 @@
 #include <optional>
 #include <thread>
 #include <unordered_map>
+#include "local/render-mt.h" // (render-mt: paso 1 del reparto del hilo de render)
 #include "local/pm4-ops.h" // (pm4-ops: [pm4-ops])
 #include <string>
 #include <vector>
@@ -553,11 +554,28 @@ void GuestGpu::SendCommandSync(Common::UniqueFunction<void>&& command) {
 			TechoFaltas::g_sync_run.fetch_add(run1 - run0, std::memory_order_relaxed);
 			TechoFaltas::g_sync_n.fetch_add(1, std::memory_order_relaxed);
 		}
-		if (state.exchange(1, std::memory_order_acq_rel) == 2) state.notify_one();
+		if (state.exchange(1, std::memory_order_acq_rel) == 2) {
+			if (RenderMt::On()) { // (render-mt) the wake-ups still paid by the GPU thread, and their cost
+				const int64_t t0 = RenderMt::NowNs();
+				state.notify_one();
+				RenderMt::Add(RenderMt::g_t.wake_sync);
+				RenderMt::Add(RenderMt::g_t.wake_sync_ns, static_cast<uint64_t>(RenderMt::NowNs() - t0));
+			} else state.notify_one();
+		}
 	});
-	for (uint32_t spin = 0; spin < Spins; ++spin) {
-		if (state.load(std::memory_order_acquire) == 1) return;
-		_mm_pause();
+	if (RenderMt::On()) {
+		// (render-mt) spin by TIME (KYTY_RENDER_MT_SYNC_US, 150 us) instead of 500 pauses (~5..20 us by CPU): each
+		// caller that sleeps costs the GPU thread a wake-up system call (profile 20261210-100025: ~1.8 % of its samples).
+		RenderMt::Add(RenderMt::g_t.sync_total);
+		if (RenderMt::SpinFor(RenderMt::SyncUs(), [&] { return state.load(std::memory_order_acquire) == 1; })) {
+			RenderMt::Add(RenderMt::g_t.sync_spun);
+			return;
+		}
+	} else {
+		for (uint32_t spin = 0; spin < Spins; ++spin) {
+			if (state.load(std::memory_order_acquire) == 1) return;
+			_mm_pause();
+		}
 	}
 	uint32_t expected = 0;
 	if (!state.compare_exchange_strong(expected, 2, std::memory_order_acq_rel)) return; // (done meanwhile)
@@ -2328,7 +2346,20 @@ void GuestGpu::ThreadRun(void* data) {
 			ParQueues::WorkScope work; // (par1: the queue lock for the slice; nothing unless KYTY_PAR_QUEUES=1)
 			LiveCensus::Scope census(LiveCensus::Submission, submission.queue_id);
 			RenderFases::Scope rf_proc_(RenderFases::ProcesoResto); // (render-fases)
-			return gpu->Process(submission);
+			if (!RenderMt::On()) return gpu->Process(submission);
+			// (render-mt) the GPU thread's translation time per queue: graphics (DCB) vs compute (ACB), for step 2
+			const int64_t rm0 = RenderMt::NowNs();
+			const bool    r   = gpu->Process(submission);
+			const auto    rmd = static_cast<uint64_t>(RenderMt::NowNs() - rm0);
+			if (submission.type == SubmissionType::FrameBoundary) {
+				RenderMt::Add(RenderMt::g_t.frames);
+				RenderMt::Print();
+			} else if (submission.queue_id == 0) {
+				RenderMt::Add(RenderMt::g_t.ns_graf, rmd), RenderMt::Add(RenderMt::g_t.n_graf);
+			} else {
+				RenderMt::Add(RenderMt::g_t.ns_acb, rmd), RenderMt::Add(RenderMt::g_t.n_acb);
+			}
+			return r;
 		}();
 		NativeRender::SliceEnd(); // (f5)
 		F0Measure::SliceEnd(); // (f0)

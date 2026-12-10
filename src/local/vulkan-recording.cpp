@@ -7,6 +7,7 @@
 #include "par-audit.h"  // (A0b) diagnostic only: KYTY_AUDIT off by default
 #include "par-queues.h" // (A0b) ParQueues::t_side: which translating thread encodes (0 DCB, 1 ACB)
 #include "time-census.h"
+#include "render-mt.h"    // (render-mt: giro por tiempo, despertares contados)
 #include "espera-hilos.h" // (espera-hilos) the waits for the worker, annotated
 #include "tej-coser-sonda.h" // (tej-coser: sonda de llamadas por hilo, KYTY_TEJ=3)
 #include "tej-repro.h"       // (tej-repro: captura y reproduccion en sombra, KYTY_TEJ=3)
@@ -317,7 +318,14 @@ private:
         published.store(++sequence, std::memory_order_seq_cst);
         // Wake the worker only when it said it blocks (both sides seq_cst): a wake-up is a
         // system call on Windows, and the worker is usually busy or still spinning.
-        if (sleeping.load(std::memory_order_seq_cst)) published.notify_one();
+        if (sleeping.load(std::memory_order_seq_cst)) {
+            if (RenderMt::On()) { // (render-mt) the wake-ups still paid, and their cost
+                const int64_t t0 = RenderMt::NowNs();
+                published.notify_one();
+                RenderMt::Add(RenderMt::g_t.wake_rec);
+                RenderMt::Add(RenderMt::g_t.wake_rec_ns, static_cast<uint64_t>(RenderMt::NowNs() - t0));
+            } else published.notify_one();
+        }
     }
     // The replay thread must not land on an efficiency core: every GPU wait includes its
     // latency.  KYTY_RECORDING_CPUS (e.g. "1,2,3,6,7") restricts it; re-applied now and
@@ -337,12 +345,20 @@ private:
                 ParAudit::Idle audit_idle(published.load(std::memory_order_acquire) == current); // (A0b) worker idle
                 for (auto ready = published.load(std::memory_order_acquire); current == ready;
                      ready = published.load(std::memory_order_acquire)) {
-                    const uint32_t spins = kyty_local_recording_spin.load(std::memory_order_relaxed);
-                    for (uint32_t spin = 0; spin < spins && ready == current; ++spin) {
-                        _mm_pause();
-                        ready = published.load(std::memory_order_acquire);
+                    if (const uint32_t us = RenderMt::GrabadorUs(); us != 0) {
+                        // (render-mt) poll by TIME, not by a pause count whose length depends on the CPU (4000 pauses:
+                        // ~10..120 us); while it polls the render thread publishes with no wake-up system call.
+                        if (RenderMt::SpinFor(us, [&] { return published.load(std::memory_order_acquire) != current; }))
+                            break;
+                    } else {
+                        const uint32_t spins = kyty_local_recording_spin.load(std::memory_order_relaxed);
+                        for (uint32_t spin = 0; spin < spins && ready == current; ++spin) {
+                            _mm_pause();
+                            ready = published.load(std::memory_order_acquire);
+                        }
+                        if (ready != current) break;
                     }
-                    if (ready != current) break;
+                    if (RenderMt::On()) RenderMt::Add(RenderMt::g_t.rec_sleeps);
                     sleeping.store(true, std::memory_order_seq_cst);
                     if (published.load(std::memory_order_seq_cst) == current)
                         published.wait(current, std::memory_order_seq_cst);
