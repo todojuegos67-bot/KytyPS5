@@ -410,8 +410,47 @@ const char* PlayerName(int i) {
 	}
 }
 
+// ---- Game clock: real time instead of a locked step (Ghidra, eboot PPSA03671 v01.001.005, image base 0) ----
+// Clock object 0x0bee5ee8 (FUN_040992f0 init, called at 0x3cc5e55 with EngineSettings.UseLockedTimeStep 0x0bf698d0
+// (forced to 1 on PS5 by FUN_00e1e1bf) -> clock +0x71, TimeSmoothing 0x0bf698d4 -> +0x74, and the locked step
+// FUN_03cc6710(&0x0bea3d48) = 1 / target rate of the frame mode (table 0x9b7c068: 60 fps -> 1/60 s) -> +0x78).
+// Per frame FUN_03a1d6f0 (via FUN_04099420): with +0x71 == 1 the step is max(locked, min(real, locked)) = exactly
+// 1/60 s per game frame, whatever the real time; with +0x71 == 0 it is the real TSC time clamped to [1/120, 1/15] s.
+// With the pacer off (mode 0, KYTY_WOLV_UNCAP) the game no longer holds 60 fps, so a locked step runs the world at
+// fps/60 speed: 63-83 fps with frame generation -> 1.05-1.4x ("todo va deprisa"), 45 fps -> 0.75x, and an uneven
+// step per shown frame (judder that frame generation cannot smooth). KYTY_WOLV_REAL_DT=0 keeps the locked step.
+constexpr uint64_t kClockLocked = 0x0bee5ee8 + 0x71, kClockLockedDt = 0x0bee5ee8 + 0x78;
+uint32_t           g_clock_fixes = 0;
+
+void ImposeRealClock(double t, bool enforce) {
+	static const bool on = [] {
+		const char* e = std::getenv("KYTY_WOLV_REAL_DT");
+		return e == nullptr || e[0] != '0';
+	}();
+	static bool told = false;
+	if (!told) {
+		told = true;
+		std::fprintf(stderr, "[reloj] tiempo del juego: %s\n",
+		             on ? "real (KYTY_WOLV_REAL_DT=1: paso bloqueado del juego quitado con FPS desbloqueados)"
+		                : "paso bloqueado del juego (KYTY_WOLV_REAL_DT=0)");
+	}
+	if (!on || !enforce) return;
+	uint8_t locked = 0;
+	double  step   = 0.0;
+	if (!Get(g_base + kClockLocked, &locked) || !Get(g_base + kClockLockedDt, &step)) return;
+	if (locked == 0 || !(step > 0.0)) return; // not built yet, or already real time
+	const uint8_t zero = 0;
+	const bool    w    = Write(g_base + kClockLocked, &zero, 1);
+	if (g_clock_fixes++ < 8 || (g_clock_fixes & 1023) == 0)
+		std::fprintf(stderr,
+		             "[reloj] t=%.1f el juego avanzaba %.2f ms fijos por fotograma (%.0f fps) aunque el fotograma real dure otra cosa: "
+		             "-> tiempo real (reloj 0x0bee5f59 1 -> 0)%s (vez %u)\n",
+		             t, step * 1000.0, 1.0 / step, w ? "" : " FALLO", g_clock_fixes);
+}
+
 // The game's modes and player options: what the launcher says, every pass.
 void ImposeModes(double t, bool enforce, bool snapshot) {
+	if (g_uncap) ImposeRealClock(t, enforce);
 	if (g_uncap) {
 		uint32_t req = 0, eff = 0, cur = 0;
 		if (Get(g_base + kFrameModeReq, &req) && Get(g_base + kFrameModeEff, &eff) && Get(g_base + kFrameModeCur, &cur)) {
