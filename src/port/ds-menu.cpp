@@ -3821,7 +3821,7 @@ void Draw(float width, float height) {
 					{ // (modo-ps5) the PS5's two modes: every setting at once (Ps5ModeOf: Personalizado once any differs)
 						Ps5TrackEdits(&s, g_start_mode ? "lanzador" : "menu F2");
 						std::string ps5 = Ps5ModeOf(s);
-						if (ChoiceRow("Modo gráfico", true, kPs5Modes, kPs5ModeCount, ps5, "Ultra y PS5 Calidad: 3D 4K. Rendimiento 1440p, Optimizado 1080p, bajos 720p. El reescalador lo eliges tú.")) {
+						if (ChoiceRow("Modo gráfico", true, kPs5Modes, kPs5ModeCount, ps5, "Extremo y PS5 Calidad: 3D 4K. Ultra y Rendimiento 1440p, Optimizado 1080p, bajos 720p. El reescalador lo eliges tú.")) {
 							std::printf("[modo-ps5] %s: fila Modo PS5 -> %s (antes %s, detalle %s, reflejos %s)\n", g_start_mode ? "lanzador" : "menu F2", ps5.c_str(),
 							            Ps5ModeOf(s).c_str(), s.detail.c_str(), s.reflections.c_str());
 							ApplyPs5Mode(&s, ps5, g_start_mode ? "lanzador" : "menu F2"); // (las filas de abajo se pintan despues: ya con los valores nuevos)
@@ -5050,11 +5050,38 @@ void LauncherQuality(Settings& s) {
 	BoxBegin("Calidad gráfica");
 	{ // (modo-ps5) PS5 Rendimiento / PS5 Calidad: every setting (3D and upscaling too); Personalizado once any differs
 		Ps5TrackEdits(&s, "lanzador");
-		std::string ps5 = Ps5ModeOf(s);
-		if (LChoice("Modo gráfico", kPs5Modes, kPs5ModeCount, ps5, "Ultra y PS5 Calidad: 3D 4K. Rendimiento 1440p, Optimizado 1080p, bajos 720p. El reescalador lo eliges tú.")) {
-			std::printf("[modo-ps5] lanzador: fila Modo PS5 -> %s (antes %s, detalle %s, reflejos %s)\n", ps5.c_str(), Ps5ModeOf(s).c_str(),
-			            s.detail.c_str(), s.reflections.c_str());
-			ApplyPs5Mode(&s, ps5, "lanzador"); // (las filas de abajo se pintan despues: ya con los valores nuevos)
+		// (12-10, el usuario) Los Modos Souls ligero / equilibrado y Optimizado 16 GB / 8 GB, dentro del Modo grafico (antes
+		// casillas arriba): elegirlos hace lo mismo que su casilla (ApplyPreset + modo_souls); un modo grafico los quita.
+		static std::vector<Choice> modes;
+		if (modes.empty()) {
+			modes.assign(kPs5Modes, kPs5Modes + kPs5ModeCount);
+			modes.push_back({"souls:equilibrado", "Modo Souls equilibrado"});
+			modes.push_back({"souls:ligero", "Modo Souls ligero"});
+			modes.push_back({"souls:sin-tirones", "Optimizado 16 GB / 8 GB"});
+		}
+		const bool  souls_in = s.souls_mode == "ligero" || s.souls_mode == "equilibrado" || s.souls_mode == "sin-tirones";
+		std::string ps5      = souls_in ? "souls:" + s.souls_mode : Ps5ModeOf(s);
+		if (LChoice("Modo gráfico", modes.data(), static_cast<int>(modes.size()), ps5, "Extremo y PS5 Calidad: 3D 4K. Ultra y Rendimiento 1440p, Optimizado 1080p, bajos 720p. El reescalador lo eliges tú.")) {
+			std::printf("[modo-ps5] lanzador: fila Modo grafico -> %s (antes %s / souls %s, detalle %s, reflejos %s)\n", ps5.c_str(),
+			            Ps5ModeOf(s).c_str(), s.souls_mode.c_str(), s.detail.c_str(), s.reflections.c_str());
+			if (ps5.rfind("souls:", 0) == 0) {
+				const std::string id = ps5.substr(6);
+				ApplyPreset(&s, id);
+				s.souls_mode = id;
+				s.ps5_mode   = "personalizado";
+			} else {
+				if (s.souls_mode != "ninguno") { // (como al quitar la casilla: vuelta a Maximo y FPS / FG libres)
+					ApplyPreset(&s, "ninguno");
+					s.souls_mode = "ninguno";
+				}
+				ApplyPs5Mode(&s, ps5, "lanzador"); // (las filas de abajo se pintan despues: ya con los valores nuevos)
+			}
+		}
+		if (FixedFg(s)) {
+			const float y = RowY();
+			ImGui::SetCursorScreenPos({g_lbox.at.x + U(14), y + U(4)});
+			ImGui::TextColored(kGoldL, "%s", I18n::T(s.souls_mode == "equilibrado" ? "Frame generation fija: AMD x2 (45 reales, 90 en pantalla)." : (s.souls_mode == "ligero-plus" || s.souls_mode == "sin-tirones") ? "Frame generation fija: AMD x2 (40 reales, 80 en pantalla)." : "Frame generation fija: AMD x2 (30 reales, 60 en pantalla)."));
+			RowEnd(y, 28);
 		}
 	}
 	LChoice("Texturas", kTextureReduce, kTextureReduceCount, s.texture_reduce, "Tamaño de las texturas: Medio = la mitad, Bajo = un cuarto. Lo que más VRAM ahorra.");
@@ -5487,7 +5514,7 @@ void LauncherControls(Settings& s) {
 
 // (ds-pc-port9) Modos Souls (Launcher-souls.ps1's group): one at most; choosing one applies its preset (ApplyPreset:
 // the graphics, the upscaler and every ray tracing row to No); unticking it goes back to Maximo.
-void LauncherSoulsModes(Settings& s) {
+[[maybe_unused]] void LauncherSoulsModes(Settings& s) {
 	BoxBegin("Gráficas de 12 y 16 GB");
 	struct Mode {
 		const char* id;
@@ -7887,7 +7914,7 @@ void DrawLauncher(float width, float height) {
 			}
 		}
 		// LauncherCalidad(s); // (calidad-general) quitado del lanzador: el usuario no la quiere
-		LauncherSoulsModes(s);
+		// LauncherSoulsModes(s); // (12-10, el usuario) sus modos van en el Modo grafico: espacio libre arriba
 		LauncherImage(s);
 		LauncherFrameGen(s);
 		LauncherQuality(s);

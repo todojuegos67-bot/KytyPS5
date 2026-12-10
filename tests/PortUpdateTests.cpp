@@ -425,7 +425,7 @@ void TestLaunch() {
 	Port::PcInfo t;
 	t.gpu = "NVIDIA GeForce RTX 5080";
 	Port::RecommendFor(&t);
-	CHECK(t.recommended == "Modo Souls extremo");
+	CHECK(t.recommended == "Extremo 2160p");
 	t.gpu = "AMD Radeon RX 6600";
 	Port::RecommendFor(&t);
 	CHECK(t.recommended == "Modo Souls ligero");

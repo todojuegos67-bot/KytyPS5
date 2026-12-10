@@ -636,7 +636,7 @@ double g_res_worst = 0.0;
 NRow g_nrows[] = {
     {"APLICAR", "< APLICAR CAMBIOS > (pulsa izquierda/derecha)", "Pulsa izquierda o derecha en esta fila: aplica de una vez los cambios de esta pestaña, en el orden del lanzador. (Este menú del juego no deja hacer un botón de pulsar X: el juego no avisa al port de esa pulsación.)", kAplicar, 2, nullptr, nullptr, -1, 'a'},
     // (modo-ps5) First after APLICAR, so the rows applied after it (the player's own changes) win: then Personalizado.
-    {"MODOPS5", "Modo gráfico", "Ultra y PS5 Calidad: 3D 4K. Rendimiento 1440p, Optimizado 1080p, bajos 720p. El reescalador lo eliges tú.", kPs5Modes, kPs5ModeCount, &Settings::ps5_mode, nullptr, -1, 'v'},
+    {"MODOPS5", "Modo gráfico", "Extremo y PS5 Calidad: 3D 4K. Ultra y Rendimiento 1440p, Optimizado 1080p, bajos 720p. El reescalador lo eliges tú.", kPs5Modes, kPs5ModeCount, &Settings::ps5_mode, nullptr, -1, 'v'},
     {"PANTALLA", "Resolución de pantalla", "Resolución de salida en uso. Se cambia en el lanzador del juego (aquí solo se ve).", nullptr, 0, nullptr, nullptr, -1, 's'},
     {"REESCALADOR", "Reescalador", "DLSS (NVIDIA RTX), FSR 4, FSR 3.1, XeSS o sin reescalador (TAA del juego). Al momento. SOLO GPU: si el procesador va al límite, casi no sube FPS.", kUpscalers, 5, nullptr, nullptr, -1, 'u'},
     {"MODELODLSS", "Modelo DLSS", "auto, K = DLSS 4, L y M = DLSS 4.5 (solo con DLSS). Al momento. SOLO IMAGEN (GPU): no sube FPS.", kDlssPresets, kDlssPresetCount, &Settings::dlss_preset, nullptr, -1, 'p'},

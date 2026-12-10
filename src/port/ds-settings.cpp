@@ -167,11 +167,8 @@ const Choice kSoulsModes[] = {{"ninguno", "Personalizado (ningun modo)"},
                               {"ligero", "Modo Souls ligero"},
                               {"ligero-plus", "Modo Souls ligero +"},
                               {"equilibrado", "Modo Souls equilibrado"},
-                              {"ultra", "Modo Souls ultra"},
-                              {"extremo", "Modo Souls extremo"},
-                              {"low", "Modo Souls PC low profile (900p, todo en bajo)"},
                               {"sin-tirones", "Optimizado 16 GB RAM / 8 GB VRAM"}};
-const int    kSoulsModeCount = 8;
+const int    kSoulsModeCount = 5; // (12-10, el usuario) Modo Souls ultra, extremo y PC low profile quitados (LoadSettings los migra)
 const Choice kMetrics[] = {{"0", "No"}, {"1", "FPS"}, {"2", "FPS + detalle"}};
 const int    kMetricsCount = 3;
 const Choice kLanguages[] = {{"3", "Español (Espana)"}, {"20", "Español (Latinoamerica)"}, {"1", "English (US)"},
@@ -343,6 +340,7 @@ bool LoadSettings(const std::string& path, Settings* s) {
 		const int h = std::atoi(it->second.c_str());
 		s->render3d = h >= 720 && h <= 2160 ? h : 0;
 	}
+	if (s->ps5_mode == "ultra") s->ps5_mode = "extremo"; // (12-10, el usuario) el Ultra 2160p de antes se llama ahora Extremo
 	{
 		bool known = false;
 		for (int i = 0; i < kPs5ModeCount; i++) known = known || s->ps5_mode == kPs5Modes[i].id;
@@ -522,6 +520,19 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	clamp_level(s->torch, 4);
 	clamp_level(s->dlss5, 3);
 	// (ds-pc-port9) The Modos Souls are back (Launcher-souls.ps1's): an unknown modo_souls is none.
+	// (12-10, el usuario) Modo Souls extremo quitado: pasa al Modo grafico Extremo 2160p. PC low profile quitado: pasa al
+	// Optimizado 16 GB RAM / 8 GB VRAM (el mas parecido: FG fija AMD x2, ajustes de 8 GB), con su preset.
+	if (s->souls_mode == "ultra") { // (12-10) la casilla Modo Souls ultra es ahora el Modo grafico Ultra 1440p
+		s->souls_mode = "ninguno";
+		ApplyPs5Mode(s, "ultra-1440", "migracion settings.ini (Modo Souls ultra)");
+	} else if (s->souls_mode == "extremo") {
+		s->souls_mode = "ninguno";
+		ApplyPs5Mode(s, "extremo", "migracion settings.ini (Modo Souls extremo)");
+	} else if (s->souls_mode == "low") {
+		ApplyPreset(s, "sin-tirones");
+		s->souls_mode = "sin-tirones";
+		std::printf("[modo-souls] migracion settings.ini: PC low profile -> Optimizado 16 GB RAM / 8 GB VRAM\n");
+	}
 	{
 		bool known = false;
 		for (int i = 0; i < kSoulsModeCount; i++) known = known || s->souls_mode == kSoulsModes[i].id;
@@ -1121,19 +1132,19 @@ void RecommendFor(PcInfo* pc) {
 	};
 	static const Row rows[] = {
 	    // (pascal-compat) GTX 9xx / 10xx: no fragmentShaderBarycentric, the emulator's fallback (normal interpolation); no DLSS.
-	    {{"GTX 9", "GTX 10", "GTX TITAN"}, "Modo Souls PC low profile",
+	    {{"GTX 9", "GTX 10", "GTX TITAN"}, "Optimizado 16 GB RAM / 8 GB VRAM",
 	     "EXPERIMENTAL: sin fragmentShaderBarycentric (respaldo del emulador) ni DLSS (FSR). 900p: ~30 FPS; puede no ir fluido"},
 	    {{"RX 4", "RX 5", "VEGA", "RADEON VII"}, "NO COMPATIBLE",
 	     "tu gráfica no tiene fragmentShaderBarycentric (hace falta NVIDIA RTX 20 / GTX 16 o AMD RX 6000 o más nuevas)"},
-	    {{"RTX 509", "RTX 508", "RTX 409", "RTX 408", "RX 7900 XTX"}, "Modo Souls extremo",
+	    {{"RTX 509", "RTX 508", "RTX 409", "RTX 408", "RX 7900 XTX"}, "Extremo 2160p",
 	     "4K cine: ~40-50 FPS reales (150-224 en pantalla con FG). 1440p: 60-75 reales"},
 	    {{"RTX 507", "RTX 4070 TI", "RTX 4070 SUPER", "RTX 309", "RTX 3080 TI", "RX 907", "RX 7900 XT", "RX 7900 GRE", "RX 6950"},
-	     "Modo Souls ultra", "1440p: ~50-65 FPS reales (150-224 en pantalla con FG)"},
+	     "Ultra 1440p", "1440p: ~50-65 FPS reales (150-224 en pantalla con FG)"},
 	    {{"RTX 4070", "RTX 4060 TI 16", "RTX 3080", "RTX 506", "RX 6800", "RX 6900", "RX 7800", "RX 7700", "B580", "B570"},
 	     "Modo Souls equilibrado", "1440p: 45 FPS reales fijos (90 en pantalla con AMD x2)"},
 	    {{"RTX 4060", "RTX 3070", "RTX 3060", "RTX 207", "RTX 208", "RTX 2060", "RX 66", "RX 7600", "RX 6700", "ARC A7"},
 	     "Modo Souls ligero", "1080p: 30 FPS reales fijos (60 en pantalla con AMD x2); 8 GB de VRAM justos"},
-	    {{"GTX", "RX 6500", "RX 6400", "ARC A3", "ARC A5", "RADEON(TM) GRAPHICS", "IRIS", "UHD"}, "Modo Souls PC low profile",
+	    {{"GTX", "RX 6500", "RX 6400", "ARC A3", "ARC A5", "RADEON(TM) GRAPHICS", "IRIS", "UHD"}, "Optimizado 16 GB RAM / 8 GB VRAM",
 	     "900p: 30 FPS reales fijos (60 con AMD x2); puede no ir fluido"},
 	};
 	std::string up = pc->gpu;
@@ -2402,9 +2413,11 @@ void ApplyQualityPreset(Settings* s, const std::string& level) {
 // (modo-grafico) Modo grafico: Personalizado + 5 modos (las dos de la PS5 y tres del port). Cada uno fija la 3D (Ps5Fixed3D); ninguno toca reescalador,
 // salida, FPS, FG ni Modo Souls.
 // (modo-grafico base, 10/12) Cada modo muestra su base (la salida del reescalador): 3D = base / ratio de la calidad.
-const Choice kPs5Modes[] = {{"personalizado", "Personalizado"}, {"ultra", "Ultra 2160p"}, {"calidad", "PS5 Calidad 2160p"}, {"rendimiento", "PS5 Rendimiento 1440p"},
-                            {"optimizado", "Optimizado 1080p"}, {"bajos-recursos", "PC bajos recursos 720p"}};
-const int    kPs5ModeCount = 6;
+// (12-10, el usuario) Extremo = el Ultra 2160p de antes (id "ultra" guardado -> "extremo"); Ultra 1440p nuevo = el preset
+// del Modo Souls ultra con IBL y teselado en Alto, 3D a 1440.
+const Choice kPs5Modes[] = {{"personalizado", "Personalizado"}, {"extremo", "Extremo 2160p"}, {"ultra-1440", "Ultra 1440p"}, {"calidad", "PS5 Calidad 2160p"},
+                            {"rendimiento", "PS5 Rendimiento 1440p"}, {"optimizado", "Optimizado 1080p"}, {"bajos-recursos", "PC bajos recursos 720p"}};
+const int    kPs5ModeCount = 7;
 
 int Ps5RenderHeight(const std::string& mode, int out_h) {
 	if (out_h <= 0) out_h = 2160;
@@ -2416,7 +2429,7 @@ int Ps5RenderHeight(const std::string& mode, int out_h) {
 int Ps5Fixed3D(const std::string& mode) {
 	// (modo-grafico 3d, el usuario) Ultra 4K (nunca por debajo de PS5 Calidad), Calidad 4K, Rendimiento 1440, Optimizado 1080,
 	// PC bajos recursos 720. Los recursos del juego estan hechos para 3840x2160 (MaxRenderHeight): 2160 es el techo.
-	return mode == "ultra" || mode == "calidad" ? 2160 : mode == "rendimiento" ? 1440 : mode == "optimizado" ? 1080 : mode == "bajos-recursos" ? 720 : 0;
+	return mode == "extremo" || mode == "calidad" ? 2160 : mode == "rendimiento" || mode == "ultra-1440" ? 1440 : mode == "optimizado" ? 1080 : mode == "bajos-recursos" ? 720 : 0;
 }
 
 std::string Ps5ModeLabel(const std::string& mode) { // (modo-grafico manda) el nombre del modo para overlay / metricas
@@ -2477,7 +2490,11 @@ struct Ps5Values {
 	bool        ps5;      // PS5 Calidad / Rendimiento: ademas lo de la PS5 (AA, filtrado y los extras sin equivalente apagados)
 };
 constexpr Ps5Values kPs5[] = {
-    {"ultra", "completo", "maximo", "extremo", "ultra", "extremo", "ultra", "ultra", "completa", "extremo", "ultra", true, true, false},
+    {"extremo", "completo", "maximo", "extremo", "ultra", "extremo", "ultra", "ultra", "completa", "extremo", "ultra", true, true, false},
+    // (12-10, el usuario) Ultra 1440p = el preset del Modo Souls ultra (ApplyPreset "ultra": texturas Maximo, distancia
+    // standard, sombras maximo, detalle muy alto, reflejos y desvanecimiento alto; alli IBL "mitad" y teselado "medio")
+    // con IBL y teselado en Alto. Sin tocar reescalador ni resolucion de pantalla.
+    {"ultra-1440", "0", "maximo", "", "standard", "", "muy-alto", "alto", "completa", "alto", "alto", true, true, false},
     {"calidad", "0", "maximo", "", "standard", "", "muy-alto", "alto", "completa", "alto", "alto", true, false, true},
     {"rendimiento", "0", "maximo", "", "standard", "", "alto", "alto", "mitad", "medio", "alto", true, false, true},
     {"optimizado", "h", "maximo", "medio", "high", "medio", "normal", "normal", "mitad", "bajo", "normal", true, false, false},
