@@ -165,13 +165,18 @@ private:
 
 static GameController* g_controller = nullptr;
 
+// Buttons OR'ed into every pad read by the emulator itself (Wolverine "Saltar intro": a short Cross/Options press only
+// while the boot movie object is playing; set from kernel/gameSettingsGuard.cpp, 0 otherwise).
+static std::atomic<uint32_t> g_injected_buttons {0};
+void InjectButtons(uint32_t buttons) { g_injected_buttons.store(buttons, std::memory_order_relaxed); }
+
 static void pad_fill_data(PadData* data, const ControllerState& state, bool connected,
                           int connected_count) {
 	EXIT_IF(data == nullptr);
 
 	std::memset(data, 0, sizeof(*data));
 
-	data->buttons           = state.buttons;
+	data->buttons           = state.buttons | g_injected_buttons.load(std::memory_order_relaxed);
 	data->left_stick_x      = state.axes[static_cast<int>(Axis::LeftX)];
 	data->left_stick_y      = state.axes[static_cast<int>(Axis::LeftY)];
 	data->right_stick_x     = state.axes[static_cast<int>(Axis::RightX)];

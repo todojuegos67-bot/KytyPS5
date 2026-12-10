@@ -2,6 +2,7 @@
 
 #include "common/emulatorConfig.h"
 #include "common/gameStarted.h"
+#include "libs/controller.h"
 
 #include <atomic>
 #include <chrono>
@@ -619,54 +620,86 @@ void Loop() {
 //  the old check compared pair[1] with 0x09d251d8 and never matched. Update clears +0xd after handling it (0x0229ffb2).
 //  So the emulator does what the skip button does: while that callback pair is the live one, this+0xd = 1 (once per
 //  run, only before the first mode change; no game code touched).
+//  v3 (log of ab013b9: never "en marcha"): FUN_0229f920 is the only writer of the pair 0x0a1aa510 and of MENU_BTN_SKIP,
+//  and it never runs during the logos: 0x09d25608 (vtable 0x091058c8) is the in-game movie mode (its Update FUN_0229fea0
+//  works on the local player entity 0x0a18a600 / entity table 0x0b0b7c20), not the boot movie. The boot movie is
+//  0x09d251d8 (vtable 0x09105828): generic Update FUN_04904f40 = state machine on byte this+0x14 (1..5, set by
+//  FUN_04b8cc60), state 2 queues the movie path (slot +0x88 FUN_0229f560 -> BootSequence.movie) into the fullscreen movie
+//  player 0x0c140218 (busy flag 0x0c140248 = 1, path 0x0c140258); it has no skip pair of its own.
+//  So the skip is now the player's own press: while 0x09d251d8 is the live boot object (vtable checked) and the movie
+//  player is busy, the emulator presses Cross+Options (80 ms every 300 ms) through every pad read; it stops at once when
+//  the player goes idle or the object reaches state 4 (movie done), never in a game (GameStarted), at most 90 s. The v2
+//  write of 0x09d25608+0xd is removed: it would skip the in-game story movies. Diagnostic dump every second for the first 60 s: [intro] t=...
 constexpr uint64_t kIntroMode = 0x09d25608, kIntroSkipCb = 0x0229fd10, kIntroCbPair = 0x0a1aa510;
 constexpr uint64_t kModeCur = 0x09d251a8, kModeReq = 0x09d251b0;
+constexpr uint64_t kBootObj = 0x09d251d8, kBootVtbl = 0x09105828, kMoviePlayerBusy = 0x0c140248, kMoviePlayerPath = 0x0c140258;
+constexpr uint32_t kSkipButtons = 0x00004000 /* Cross */ | 0x00000008 /* Options */;
 
 void IntroLoop() {
 	const auto start = std::chrono::steady_clock::now();
 	auto       secs  = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(); };
-	double     seen_at = -1;
-	int32_t    mode_at = -1, req_at = -1;
-	uint32_t   writes  = 0;
-	bool       warned  = false;
+	std::fprintf(stderr, "[intro] hilo de saltar intro en marcha (juego en 0x%llx)\n", (unsigned long long)g_base);
+	double   next_dump = 0, movie_at = -1;
+	uint32_t presses = 0;
+	bool     pressing = false;
+	uint8_t  state_at = 0, last_state = 0;
 	for (;;) {
 		const double t = secs();
-		if (seen_at < 0 && t > 600) {
+		uint64_t pair[2] {}, vt = 0, path = 0;
+		int32_t  mode = -1, req = -1, busy = 0;
+		uint8_t  state = 0, skipb = 0;
+		const bool rd = Read(g_base + kIntroCbPair, pair, sizeof(pair));
+		Get(g_base + kModeCur, &mode);
+		Get(g_base + kModeReq, &req);
+		Get(g_base + kBootObj, &vt);
+		Get(g_base + kBootObj + 0x14, &state);
+		Get(g_base + kMoviePlayerBusy, &busy);
+		Get(g_base + kMoviePlayerPath, &path);
+		Get(g_base + kIntroMode + 0xd, &skipb);
+		char name[64] {};
+		if (path > 0x10000) Read(path, name, sizeof(name) - 1);
+		if (t >= next_dump && t < 60) {
+			next_dump = t + 1.0;
+			std::fprintf(stderr,
+			             "[intro] t=%.1f lectura %s par {0x%llx, 0x%llx} modo %d pedido %d | arranque: vtable %s estado %u | "
+			             "reproductor de video ocupado %d \"%s\" | byte salto %u | pulsaciones %u\n",
+			             t, rd ? "ok" : "FALLO", (unsigned long long)pair[0], (unsigned long long)pair[1], mode, req,
+			             vt == g_base + kBootVtbl ? "ok" : "no", state, busy, name, skipb, presses);
+		}
+		// (a) the boot movie: the player's press.
+		const bool boot_live = vt == g_base + kBootVtbl && busy != 0 && std::strstr(name, "BootSequence") != nullptr &&
+		                       !Common::GameStarted::Started();
+		if (boot_live && movie_at < 0) {
+			movie_at = t;
+			state_at = last_state = state;
+			std::fprintf(stderr, "[intro] t=%.1f video de arranque en marcha (%s, estado %u): se pulsa Cruz+Options\n", t, name, state);
+		}
+		if (movie_at >= 0) {
+			if (state != last_state) {
+				std::fprintf(stderr, "[intro] t=%.1f estado del video de arranque %u -> %u (reproductor %d)\n", t, last_state, state, busy);
+				last_state = state;
+			}
+			if (!boot_live || state >= 4) {
+				Libs::Controller::InjectButtons(0);
+				std::fprintf(stderr, "[intro] saltado: video de arranque terminado en %.1f s (estado %u -> %u, reproductor %d, %u pulsaciones)\n",
+				             t - movie_at, state_at, state, busy, presses);
+				return;
+			}
+			if (t - movie_at > 90) {
+				Libs::Controller::InjectButtons(0);
+				std::fprintf(stderr, "[intro] el video de arranque no se dejo saltar en 90 s (%u pulsaciones): se deja seguir\n", presses);
+				return;
+			}
+			const bool on = std::fmod(t - movie_at, 0.3) < 0.08;
+			if (on && !pressing) presses++;
+			pressing = on;
+			Libs::Controller::InjectButtons(on ? kSkipButtons : 0);
+		}
+		if (movie_at < 0 && t > 600) {
 			std::fprintf(stderr, "[intro] el video de arranque no aparecio en 10 min: nada que saltar\n");
 			return;
 		}
-		uint64_t pair[2] {};
-		int32_t  mode = -1, req = -1;
-		const bool live = Read(g_base + kIntroCbPair, pair, sizeof(pair)) && pair[0] == g_base + kIntroSkipCb && pair[1] == g_base + kIntroMode;
-		Get(g_base + kModeCur, &mode);
-		Get(g_base + kModeReq, &req);
-		if (pair[0] == g_base + kIntroSkipCb && pair[1] != g_base + kIntroMode && !warned) {
-			warned = true;
-			std::fprintf(stderr, "[intro] aviso: salto del juego activo con otro objeto 0x%llx (esperado juego+0x%llx)\n", (unsigned long long)pair[1],
-			             (unsigned long long)kIntroMode);
-		}
-		if (live && seen_at < 0) {
-			seen_at = t;
-			mode_at = mode;
-			req_at  = req;
-			std::fprintf(stderr, "[intro] t=%.1f video de arranque en marcha (BootSequence.movie, modo %d): se salta\n", t, mode);
-		}
-		if (seen_at >= 0) {
-			// Done: the movie mode asked for the next mode (FUN_0229fea0 writes 4), or the mode changed after the skip.
-			if (writes > 0 && ((req == 4 && req_at != 4) || (mode != mode_at && t - seen_at > 1.0))) {
-				std::fprintf(stderr, "[intro] saltado: BootSequence.movie (logos y avisos) en %.1f s, modo %d -> %d, pedido %d (%u escrituras del salto del juego)\n",
-				             t - seen_at, mode_at, mode, req, writes);
-				return;
-			}
-			if (t - seen_at > 20) {
-				std::fprintf(stderr, "[intro] el juego no cambio de modo en 20 s tras el salto (modo %d): se deja seguir\n", mode);
-				return;
-			}
-			const uint8_t one = 1;
-			uint8_t       cur = 0;
-			if (Get(g_base + kIntroMode + 0xd, &cur) && cur == 0 && Write(g_base + kIntroMode + 0xd, &one, 1)) writes++;
-		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(seen_at >= 0 ? 16 : 50));
+		std::this_thread::sleep_for(std::chrono::milliseconds(movie_at >= 0 ? 16 : 50));
 	}
 }
 
