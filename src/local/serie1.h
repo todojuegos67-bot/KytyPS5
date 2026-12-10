@@ -64,6 +64,19 @@ namespace Serie1 {
 				            "KYTY_CONVAR_AB con KYTY_SERIE1_AB=1 (las demas, como antes). Linea [serie1] cada 5 s con A y B.\n");
 				std::fflush(stdout);
 			}
+			// (culling-lat, 12-10) ENCENDIDO por defecto (KYTY_SERIE1=0 lo apaga). Log 20261210-070015-658: con cull-envio +
+			// cull-bits la copia de los bits ya espera SOLO al tick del cull (cola de transferencia; "libres" = escritor ya
+			// acabado: 0,05 ms), pero [rb-compartida] pone ~660 ms/s de los hilos del juego en la fase "cola" (~1,1-1,5 ms
+			// por lectura, la mitad con el cull aun en curso): el tick del cull corre en la GPU DETRAS de todo el trabajo
+			// grafico enviado antes en la misma VkQueue (cola del fotograma anterior / pases ya traducidos). En la 2a cola
+			// el cull solo espera (semaforo) a los ticks que escribieron lo que lee; la cola grafica le espera a el (seguro).
+			if (m == 0) {
+				m = 1;
+				std::printf("[serie1] encendido por defecto (KYTY_SERIE1=0 lo apaga): el cull del XPR corre en la segunda cola "
+				            "de la GPU (no espera al trabajo grafico enviado antes que no le toca). Antes/despues: espera "
+				            "media de [cull-bits] y fase 'cola' de [rb-compartida]; [serie1] dice cuantos culls adelantaron.\n");
+				std::fflush(stdout);
+			}
 			return m;
 		}
 		if (v[1] != '\0') return 0;

@@ -2597,6 +2597,9 @@ bool GuestGpu::Process(Submission& submission) {
 	if (serie1_cull && first_slice) submission.serie1_lane1 = Serie1::LaneNow();
 	const bool serie1_lane = serie1_cull && submission.serie1_lane1 && !ParQueues::On() &&
 	                         m_renderer.GetCommandScheduler().GetMasterSemaphore().LanesOn();
+	// (culling-lat) Con serie1 encendido por defecto: si el cull NO va a la segunda cola (sin lanes en esta GPU, par1, A/B),
+	// sigue yendo a la GPU al traducirlo como con cull-envio (antes, con serie1 != 0, cull-envio quedaba apagado).
+	if (serie1_cull && !serie1_lane && CullBits::Envio()) envio_cull = true;
 	if (serie1_cull && first_slice) {
 		++(serie1_lane ? Serie1::g_c.culls_lane1 : Serie1::g_c.no_lane);
 		Serie1::g_ultimo = serie1_lane || Serie1::PrisaNow() ? 1 : 0; // (prisa1: en mode 2, B = ventana de prisa)
