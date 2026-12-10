@@ -636,7 +636,7 @@ double g_res_worst = 0.0;
 NRow g_nrows[] = {
     {"APLICAR", "< APLICAR CAMBIOS > (pulsa izquierda/derecha)", "Pulsa izquierda o derecha aquí: aplica de una vez los cambios de esta pestaña, en el orden del lanzador.", kAplicar, 2, nullptr, nullptr, -1, 'a'},
     // (modo-ps5) First after APLICAR, so the rows applied after it (the player's own changes) win: then Personalizado.
-    {"MODOPS5", "Modo gráfico", "Extremo y PS5 Calidad: 3D 4K. Ultra y Rendimiento 1440p, Optimizado 1080p, bajos 720p. El reescalador lo eliges tú.", kPs5Modes, kPs5ModeCount, &Settings::ps5_mode, nullptr, -1, 'v'},
+    {"MODOPS5", "Modo gráfico", "Extremo y PS5 Calidad: 4K. Ultra y Rendimiento: 1440p. Optimizado y bajos recursos: tu resolución. Con APLICAR CAMBIOS.", kPs5Modes, kPs5ModeCount, &Settings::ps5_mode, nullptr, -1, 'v'},
     {"PANTALLA", "Resolución de pantalla", "Resolución de salida en uso. Se cambia en el lanzador del juego (aquí solo se ve).", nullptr, 0, nullptr, nullptr, -1, 's'},
     {"REESCALADOR", "Reescalador", "DLSS (NVIDIA RTX), FSR 4, FSR 3.1, XeSS o sin reescalador (TAA del juego). Al momento. SOLO GPU: con el procesador al límite casi no sube FPS.", kUpscalers, 5, nullptr, nullptr, -1, 'u'},
     {"MODELODLSS", "Modelo DLSS", "auto, K = DLSS 4, L y M = DLSS 4.5 (solo con DLSS). Al momento. SOLO IMAGEN (GPU): no sube FPS.", kDlssPresets, kDlssPresetCount, &Settings::dlss_preset, nullptr, -1, 'p'},
@@ -1068,10 +1068,13 @@ int NIndex(const NRow& r, const Settings& s) {
 		return 1;
 	}
 	if (r.live == 's') { // (pantalla 1) Resolución de pantalla: settings.ini's
-		// (modo-grafico pantalla, 12-10) Con un Modo grafico: su resolucion base (la salida no cambia: se muestra).
-		if (const std::string base = Ps5BaseResolution(Ps5ModeOf(s)); !base.empty())
+		// (12-10 c, el usuario: "solo pone en las metricas que si pero no es verdad") La fila muestra la salida REAL del juego
+		// (la de uso ahora), nunca la base de un modo elegido sin aplicar.
+		if (const uint32_t gh = Loader::DemonsSoulsRenderSize::GameOutputHeight(); gh != 0 && &s == &g_edit) {
+			const std::string real = std::to_string(Loader::DemonsSoulsRenderSize::GameOutputWidth()) + "x" + std::to_string(gh);
 			for (int i = 0; i < r.count; i++)
-				if (base == r.choices[i].id) return i;
+				if (real == r.choices[i].id) return i;
+		}
 		const std::string v = ScreenValue(s);
 		for (int i = 0; i < r.count; i++)
 			if (v == r.choices[i].id) return i;
@@ -1133,7 +1136,7 @@ void InstallNative() {
 			            "KYTY_PANTALLA_VIVO=1 la cambia en vivo hasta la del arranque)\n", in_use.c_str());
 		}
 		{ // (modo-grafico pantalla, 12-10) las bases de los Modos graficos en la lista (se muestran con el modo; no se aplican)
-			for (const char* m: {"calidad", "rendimiento", "optimizado", "bajos-recursos"}) {
+			for (const char* m: {"calidad", "rendimiento"}) {
 				const std::string base = Ps5BaseResolution(m);
 				if (std::find(g_screen_ids.begin(), g_screen_ids.end(), base) == g_screen_ids.end())
 					g_screen_ids.push_back(base), g_screen_labels.push_back(ResLabel(base));
@@ -1603,7 +1606,7 @@ void PreviewPs5Rows(const NRow& self, const std::string& mode) {
 	for (auto& x: g_nrows)
 		if (x.live == 's') o = &x;
 	if (o != nullptr && o->choices != nullptr) { // (modo-grafico pantalla) la base del modo, al momento
-		const int want = NIndex(*o, ps5 ? view : g_edit);
+		const int want = NIndex(*o, g_edit); // (12-10 c) la salida real, no la base del modo sin aplicar
 		if (WriteRowInS(o->id, want)) o->last = want;
 		o->pending = -1;
 		shown += " " + std::string(o->id) + " -> " + o->choices[want].id + ";";
@@ -2000,6 +2003,21 @@ void NativeTick() {
 						            static_cast<uint32_t>(std::lround(out * 16.0 / 9.0 / 2.0)) * 2u, out,
 						            static_cast<int>(std::lround(sh * 16.0 / 9.0 / 2.0)) * 2, sh);
 					}
+				}
+				{ // (12-10 c) lo REAL tras el cambio, leido del renderizador (no del modo); la fila Pantalla a la salida real
+					namespace RS = Loader::DemonsSoulsRenderSize;
+					const uint32_t ow = RS::GameOutputWidth(), oh = SrDisplayHeight();
+					if (g_edit.render3d > 0 && ow != 0 && RS::GameOutputHeight() != 0) {
+						if (g_rt.launched.fullscreen) g_edit.resolution = std::to_string(ow) + "x" + std::to_string(RS::GameOutputHeight());
+						else g_edit.width = static_cast<int>(ow), g_edit.height = static_cast<int>(RS::GameOutputHeight());
+					}
+					if (NRow* ps = RowOf('s'); ps != nullptr && ps->choices != nullptr) {
+						const int want = NIndex(*ps, g_edit);
+						if (WriteRowInS(ps->id, want)) ps->last = want;
+						ps->pending = -1;
+					}
+					std::printf("[modo-vivo] modo %s -> 3D real %ux%u, salida reescalador %ux%u%s\n", mode.c_str(), RS::RenderWidthNow(), RS::RenderHeightNow(), ow, oh,
+					            g_edit.render3d > 0 ? "" : " (este modo no toca la resolucion: la del jugador)");
 				}
 				std::printf("[menu-nativo] MODOPS5 %s: convars, efectos, 3D del modo y filas con APLICAR (rt_off=%d); reescalador, FG, tope de FPS y Modo Souls los del "
 				            "jugador; reinicio: nada\n", mode.c_str(), PortLive::rt_off.load());

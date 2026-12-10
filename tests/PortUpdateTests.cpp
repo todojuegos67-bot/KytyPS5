@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -410,22 +411,38 @@ void TestLaunch() {
 	// nunca a 2160, aunque el settings.ini traiga una 3D vieja de 2160.
 	for (const char* scr: {"2560x1440", "3840x2160"}) {
 		struct M { const char* id; int h; };
-		for (const M m: {M {"extremo", 2160}, M {"ultra-1440", 1440}, M {"calidad", 2160}, M {"rendimiento", 1440}, M {"optimizado", 1080},
-		                 M {"bajos-recursos", 720}}) {
+		for (const M m: {M {"extremo", 2160}, M {"ultra-1440", 1440}, M {"calidad", 2160}, M {"rendimiento", 1440}, M {"optimizado", 0},
+		                 M {"bajos-recursos", 0}}) {
 			Port::Settings x = s;
 			x.fullscreen = true, x.resolution = scr, x.res = "nativo", x.souls_mode = "ninguno";
 			x.render3d = 2160;
 			Port::ApplyPs5Mode(&x, m.id, "test");
 			CHECK(x.render3d == m.h);
 			CHECK(Port::Ps5Fixed3D(m.id) == m.h);
-			CHECK(Port::Ps5RenderHeight(m.id, 2160) == m.h);
+			// (12-10 c) Optimizado / PC bajos recursos: sin resolucion propia (3D 0, salida = la pantalla del jugador), sin cifra en el nombre
+			const int want = m.h != 0 ? m.h : (std::string(scr) == "3840x2160" ? 2160 : 1440);
+			CHECK(Port::Ps5RenderHeight(m.id, 2160) == (m.h != 0 ? m.h : 2160));
+			if (m.h == 0) CHECK(Port::Ps5BaseResolution(m.id).empty() && Port::Ps5ModeLabel(m.id).find("0p") == std::string::npos);
 			p = Port::BuildLaunch(x, "PPSA01341", pc);
-			CHECK(EnvOf(p, "KYTY_OUTPUT_HEIGHT") == std::to_string(m.h));
-			CHECK(EnvOf(p, "KYTY_DISPLAY_HEIGHT") == std::to_string(m.h));
+			CHECK(EnvOf(p, "KYTY_OUTPUT_HEIGHT") == std::to_string(want));
+			CHECK(EnvOf(p, "KYTY_DISPLAY_HEIGHT") == std::to_string(want));
+			CHECK(EnvOf(p, "KYTY_OUTPUT_MAX_HEIGHT") == "2160");
 			CHECK(EnvOf(p, "KYTY_DS_FORCE_MODE") == "performance");
 			EnvOf(p, "KYTY_RENDER_HEIGHT", &has);
-			if (has) CHECK(std::atoi(EnvOf(p, "KYTY_RENDER_HEIGHT").c_str()) <= m.h);
+			if (has) CHECK(std::atoi(EnvOf(p, "KYTY_RENDER_HEIGHT").c_str()) <= want);
 		}
+	}
+	// (12-10 c) settings.ini viejo: Optimizado con 1080 / PC bajos recursos con 720 guardados -> 3D 0 (no se fuerza)
+	for (const char* m: {"optimizado", "bajos-recursos"}) {
+		const std::string path = (std::filesystem::temp_directory_path() / "kyty-modo-c.ini").string();
+		{
+			std::ofstream f(path);
+			f << "[x]\nmodo_grafico=" << m << "\nresolucion_3d_fija=" << (std::string(m) == "optimizado" ? 1080 : 720) << "\n";
+		}
+		Port::Settings y;
+		CHECK(Port::LoadSettings(path, &y));
+		CHECK(y.ps5_mode == m && y.render3d == 0);
+		std::filesystem::remove(path);
 	}
 	// No DLSS on an AMD card.
 	Port::PcInfo amd;

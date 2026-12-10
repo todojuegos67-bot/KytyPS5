@@ -3821,7 +3821,7 @@ void Draw(float width, float height) {
 					{ // (modo-ps5) the PS5's two modes: every setting at once (Ps5ModeOf: Personalizado once any differs)
 						Ps5TrackEdits(&s, g_start_mode ? "lanzador" : "menu F2");
 						std::string ps5 = Ps5ModeOf(s);
-						if (ChoiceRow("Modo gráfico", true, kPs5Modes, kPs5ModeCount, ps5, "Extremo y PS5 Calidad: 3D 4K. Ultra y Rendimiento 1440p, Optimizado 1080p, bajos 720p. El reescalador lo eliges tú.")) {
+						if (ChoiceRow("Modo gráfico", true, kPs5Modes, kPs5ModeCount, ps5, "Extremo y PS5 Calidad: 4K. Ultra y Rendimiento: 1440p. Optimizado y bajos recursos: tu resolución. Con APLICAR CAMBIOS.")) {
 							std::printf("[modo-ps5] %s: fila Modo PS5 -> %s (antes %s, detalle %s, reflejos %s)\n", g_start_mode ? "lanzador" : "menu F2", ps5.c_str(),
 							            Ps5ModeOf(s).c_str(), s.detail.c_str(), s.reflections.c_str());
 							ApplyPs5Mode(&s, ps5, g_start_mode ? "lanzador" : "menu F2"); // (las filas de abajo se pintan despues: ya con los valores nuevos)
@@ -5061,7 +5061,7 @@ void LauncherQuality(Settings& s) {
 		}
 		const bool  souls_in = s.souls_mode == "ligero" || s.souls_mode == "equilibrado" || s.souls_mode == "sin-tirones";
 		std::string ps5      = souls_in ? "souls:" + s.souls_mode : Ps5ModeOf(s);
-		if (LChoice("Modo gráfico", modes.data(), static_cast<int>(modes.size()), ps5, "Extremo y PS5 Calidad: 3D 4K. Ultra y Rendimiento 1440p, Optimizado 1080p, bajos 720p. El reescalador lo eliges tú.")) {
+		if (LChoice("Modo gráfico", modes.data(), static_cast<int>(modes.size()), ps5, "Extremo y PS5 Calidad: 4K. Ultra y Rendimiento: 1440p. Optimizado y bajos recursos: tu resolución. Con APLICAR CAMBIOS.")) {
 			std::printf("[modo-ps5] lanzador: fila Modo grafico -> %s (antes %s / souls %s, detalle %s, reflejos %s)\n", ps5.c_str(),
 			            Ps5ModeOf(s).c_str(), s.souls_mode.c_str(), s.detail.c_str(), s.reflections.c_str());
 			if (ps5.rfind("souls:", 0) == 0) {

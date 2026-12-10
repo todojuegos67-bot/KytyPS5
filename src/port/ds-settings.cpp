@@ -350,6 +350,12 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	}
 	// (12-10 b) La 3D fija la manda el modo, no un resolucion_3d_fija viejo del settings.ini (2160 guardado con Ultra 2160p
 	// lanzaba Ultra 1440p / PS5 Rendimiento en 4K).
+	// (12-10 c) Optimizado / PC bajos recursos (y Personalizado no) sin 3D fija: un resolucion_3d_fija guardado (1080 / 720
+	// de antes) no se fuerza; la resolucion es la del jugador.
+	if (s->ps5_mode != "personalizado" && Ps5Fixed3D(s->ps5_mode) == 0 && s->render3d != 0) {
+		std::printf("[modo-ps5] settings.ini: modo %s sin resolucion fija: 3D guardada %d -> 0 (la del jugador)\n", s->ps5_mode.c_str(), s->render3d);
+		s->render3d = 0;
+	}
 	if (const int f = Ps5Fixed3D(s->ps5_mode); f > 0 && s->render3d != f) {
 		std::printf("[modo-ps5] settings.ini: modo %s con 3D guardada %d -> %d (la del modo)\n", s->ps5_mode.c_str(), s->render3d, f);
 		s->render3d = f;
@@ -648,7 +654,7 @@ std::string SettingsText(const Settings& s) {
 	  << "calidad_general=" << s.calidad << "\n"
 	  << "; Modo PS5: personalizado, rendimiento (PS5 Rendimiento: 3D 1440p fija), calidad (PS5 Calidad: 3D 4K fija); sin tope de FPS\n"
 	  << "modo_grafico=" << Ps5ModeOf(s) << "\n"
-	  << "; 3D fija de los modos PS5 (Ultra/Calidad 2160, Rendimiento 1440, Optimizado 1080, bajos recursos 720; 0 = la de la calidad del reescalador)\n"
+	  << "; 3D fija de los modos (Extremo/Calidad 2160, Ultra/Rendimiento 1440; Optimizado y bajos recursos: ninguna; 0 = la de la calidad del reescalador)\n"
 	  << "resolucion_3d_fija=" << s.render3d << "\n"
 	  << "equipo_modesto=" << b(s.equipo_modesto) << "\n"
 	  << "sim_ram=" << s.sim_ram << "\n"
@@ -1787,7 +1793,8 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		// (modo-grafico vivo, 10/12) Cambiar modo / calidad en el juego cambia la salida del reescalador al momento
 		// (SetOutputSizeLive): encendido por defecto (KYTY_PANTALLA_VIVO=0 a mano lo apaga); con modo, maximo 2160.
 		if (const char* pv = std::getenv("KYTY_PANTALLA_VIVO"); !(pv != nullptr && pv[0] == '0') && !env.Has("KYTY_PANTALLA_VIVO")) env.Set("KYTY_PANTALLA_VIVO", "1");
-		if (s.render3d > 0) env.Set("KYTY_OUTPUT_MAX_HEIGHT", "2160"); // (modo-grafico 4k) la pantalla elegida (window.cpp)
+		// (12-10 c) Siempre: un Modo grafico elegido en el juego (Extremo / Calidad 2160) sube la salida en vivo aunque se lanzara sin modo.
+		env.Set("KYTY_OUTPUT_MAX_HEIGHT", "2160");
 		env.Set("KYTY_DISPLAY_HEIGHT", std::to_string(res_out_h));
 		env.Set("KYTY_RES_UPSCALER", upscaler.empty() ? std::string("none") : std::string(res->id));
 	}
@@ -2431,7 +2438,7 @@ void ApplyQualityPreset(Settings* s, const std::string& level) {
 // (12-10, el usuario) Extremo = el Ultra 2160p de antes (id "ultra" guardado -> "extremo"); Ultra 1440p nuevo = el preset
 // del Modo Souls ultra con IBL y teselado en Alto, 3D a 1440.
 const Choice kPs5Modes[] = {{"personalizado", "Personalizado"}, {"extremo", "Extremo 2160p"}, {"ultra-1440", "Ultra 1440p"}, {"calidad", "PS5 Calidad 2160p"},
-                            {"rendimiento", "PS5 Rendimiento 1440p"}, {"optimizado", "Optimizado 1080p"}, {"bajos-recursos", "PC bajos recursos 720p"}};
+                            {"rendimiento", "PS5 Rendimiento 1440p"}, {"optimizado", "Optimizado"}, {"bajos-recursos", "PC bajos recursos"}};
 const int    kPs5ModeCount = 7;
 
 int Ps5RenderHeight(const std::string& mode, int out_h) {
@@ -2446,7 +2453,8 @@ int Ps5RenderHeight(const std::string& mode, int out_h) {
 int Ps5Fixed3D(const std::string& mode) {
 	// (modo-grafico 3d, el usuario) Ultra 4K (nunca por debajo de PS5 Calidad), Calidad 4K, Rendimiento 1440, Optimizado 1080,
 	// PC bajos recursos 720. Los recursos del juego estan hechos para 3840x2160 (MaxRenderHeight): 2160 es el techo.
-	return mode == "extremo" || mode == "calidad" ? 2160 : mode == "rendimiento" || mode == "ultra-1440" ? 1440 : mode == "optimizado" ? 1080 : mode == "bajos-recursos" ? 720 : 0;
+	return mode == "extremo" || mode == "calidad" ? 2160 : mode == "rendimiento" || mode == "ultra-1440" ? 1440 : 0;
+	// (12-10 c, el usuario) Optimizado y PC bajos recursos NO tocan la resolucion (3D 0: la elige el jugador en el lanzador o en el menu).
 }
 
 std::string Ps5ModeLabel(const std::string& mode) { // (modo-grafico manda) el nombre del modo para overlay / metricas
