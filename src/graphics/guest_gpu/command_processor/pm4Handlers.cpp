@@ -1450,10 +1450,10 @@ KYTY_CP_OP_PARSER(CpOpDispatchDirect) {
 	uint32_t thread_group_z = buffer[2];
 	uint32_t mode           = buffer[3];
 
-	// (compute-puro, KYTY_COMPUTE_PURO=1) El CS de argumentos indirectos y los suyos que siguen, en un lote nativo.
+	// (compute-puro, por defecto; KYTY_COMPUTE_PURO=0 lo apaga) El CS de argumentos indirectos y los suyos que siguen, en un lote nativo.
 	static const bool cpuro = [] {
 		const char* v = std::getenv("KYTY_COMPUTE_PURO");
-		return v != nullptr && v[0] == '1';
+		return !(v != nullptr && v[0] == '0'); // (12-10: encendido por defecto, con sombra y apagado automatico)
 	}();
 	if (cpuro && thread_group_x == 1 && thread_group_y == 1 && thread_group_z == 1 && KYTY_PM4_LEN(cmd_id) == 5u) {
 		const uint32_t usados = cp.ComputePuroRun(buffer - 1, dw, mode, &CpOpSetShaderReg);

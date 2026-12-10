@@ -17,7 +17,11 @@
 // (ComputePuroLanzar), en ese punto del envio, con las mismas barreras que el camino normal tras un dispatch.
 // Lo que no encaja (formato, alineacion, fuera de rango, solape, otro VkBuffer de salida) va al emulador, por motivo.
 //
-// KYTY_COMPUTE_PURO=1 lo enciende (apagado por defecto). KYTY_COMPUTE_PURO_VERIFICAR=1 (desarrollo): 1 de cada 64
+// (12-10) ENCENDIDO por defecto (KYTY_COMPUTE_PURO=0 lo apaga) con fase de SOMBRA al empezar: mientras no haya
+// kSombra comparaciones iguales, el EMULADOR hace todos los dispatches de verdad y el nativo solo escribe en un bufer
+// propio que se compara (nada nativo llega al juego); a la primera diferencia el nativo se apaga para siempre (todo al
+// emulador, linea [compute-puro] APAGADO). Pasada la sombra, los lotes nativos escriben la salida del juego.
+// Antes: KYTY_COMPUTE_PURO=1 lo encendia (apagado por defecto). KYTY_COMPUTE_PURO_VERIFICAR=1 (desarrollo): 1 de cada 64
 // dispatches lo hace el EMULADOR y el nativo escribe la misma cuenta en un bufer propio; se comparan los 5 dwords.
 // Linea [compute-puro] cada 5000 dispatches.
 #include "gpu_blit_shaders/gpu_compute_puro_args_spv.h"
@@ -26,11 +30,12 @@ namespace ComputePuroNat {
 
 constexpr uint64_t kHashArgs = 0xfe938d3a2d22b5c2ull; // (cs_fe938d3a2d22b5c2, 0x269ec7300 en 01.007.000)
 constexpr uint32_t kMaxLote  = 1024;                  // (registros de 32 B: 32 KiB, por debajo de vkCmdUpdateBuffer)
-constexpr uint32_t kVerifRanuras = 4;
+constexpr uint32_t kVerifRanuras = 16;
+constexpr uint64_t kSombra       = 256; // (comparaciones iguales antes de dejar escribir al nativo)
 
-enum Motivo { MNativo, MUd, MFormato, MAlinea, MRango, MBufer, MSolape, MOtroBufer, MInit, MCount };
+enum Motivo { MNativo, MUd, MFormato, MAlinea, MRango, MBufer, MSolape, MOtroBufer, MInit, MSombra, MCount };
 const char* const kMotivo[MCount] = {"nativo", "tabla ud ilegible", "formato", "alineacion", "fuera de rango",
-                                     "sin VkBuffer", "solape con entradas", "otro bufer (corta el lote)", "init"};
+                                     "sin VkBuffer", "solape con entradas", "otro bufer (corta el lote)", "init", "sombra"};
 
 struct Reg {
 	uint32_t p[4];
@@ -72,6 +77,7 @@ struct Estado {
 	Ranura        v[kVerifRanuras];
 	uint32_t      cada = 0;
 	uint64_t      comparadas = 0, distintas = 0;
+	bool          apagado = false; // (una diferencia: todo al emulador para siempre)
 	uint32_t      dist_ej[10] {};
 	// Verificacion pendiente: el emulador despacha este, despues se copia su salida
 	Ranura*       pend = nullptr;
@@ -85,11 +91,12 @@ int Modo() {
 	static const int m = [] {
 		const char* v = std::getenv("KYTY_COMPUTE_PURO");
 		const char* f = std::getenv("KYTY_COMPUTE_PURO_VERIFICAR");
-		const int   r = (v != nullptr && v[0] == '1') ? ((f != nullptr && f[0] == '1') ? 2 : 1) : 0;
+		const int   r = (v != nullptr && v[0] == '0') ? 0 : ((f != nullptr && f[0] == '1') ? 2 : 1);
 		if (r != 0) {
 			std::printf("[compute-puro] %s: CS cs_%016llx (argumentos indirectos, 1 grupo por objeto) en nativo, los "
 			            "dispatches seguidos en uno solo; linea [compute-puro] cada 5000 dispatches\n",
-			            r == 2 ? "VERIFICACION (1 de cada 64 lo hace el emulador y se compara con el nativo)" : "ENCENDIDO",
+			            r == 2 ? "VERIFICACION (1 de cada 64 lo hace el emulador y se compara con el nativo)"
+			                   : "ENCENDIDO (primero en sombra: el emulador hace el trabajo y se compara; a la primera diferencia, apagado)",
 			            static_cast<unsigned long long>(kHashArgs));
 			std::fflush(stdout);
 		}
@@ -141,7 +148,7 @@ bool Init(GraphicContext& g) {
 		a.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
 		if (vmaCreateBuffer(g.allocator, &c, &a, &s.regs, &s.regs_mem, nullptr) != VK_SUCCESS) return false;
 	}
-	if (Modo() == 2) {
+	{
 		VkBufferCreateInfo c {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
 		c.size        = 4096;
 		c.usage       = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
@@ -174,6 +181,14 @@ void Sondear(CommandScheduler& scheduler, GraphicContext& g) {
 		if (std::memcmp(r.map, r.map + 8, 5 * 4) != 0) {
 			if (s.distintas == 0) std::memcpy(s.dist_ej, r.map, 5 * 4), std::memcpy(s.dist_ej + 5, r.map + 8, 5 * 4);
 			++s.distintas;
+			if (!s.apagado) {
+				s.apagado = true;
+				std::printf("[compute-puro] APAGADO: el nativo no coincide con el emulador (nativo %u %u %u %u %u / emulador %u "
+				            "%u %u %u %u); todo este CS vuelve al emulador\n",
+				            s.dist_ej[0], s.dist_ej[1], s.dist_ej[2], s.dist_ej[3], s.dist_ej[4], s.dist_ej[5], s.dist_ej[6],
+				            s.dist_ej[7], s.dist_ej[8], s.dist_ej[9]);
+				std::fflush(stdout);
+			}
 		}
 	}
 }
@@ -196,8 +211,9 @@ void Informe() {
 	            static_cast<unsigned long long>(s.n_m[MAlinea]), static_cast<unsigned long long>(s.n_m[MRango]),
 	            static_cast<unsigned long long>(s.n_m[MBufer]), static_cast<unsigned long long>(s.n_m[MSolape]),
 	            static_cast<unsigned long long>(s.n_m[MInit]), cortes.c_str());
-	if (Modo() == 2)
-		std::printf("[compute-puro] verificacion: comparadas %llu, DISTINTAS %llu (primera: nativo %u %u %u %u %u / emulador %u %u "
+	std::printf("[compute-puro] %s, sombra al emulador %llu | ", s.apagado ? "APAGADO" : (s.comparadas < kSombra ? "en SOMBRA" : "nativo"),
+	            static_cast<unsigned long long>(s.n_m[MSombra]));
+	std::printf("verificacion: comparadas %llu, DISTINTAS %llu (primera: nativo %u %u %u %u %u / emulador %u %u "
 		            "%u %u %u)\n",
 		            static_cast<unsigned long long>(s.comparadas), static_cast<unsigned long long>(s.distintas), s.dist_ej[0],
 		            s.dist_ej[1], s.dist_ej[2], s.dist_ej[3], s.dist_ej[4], s.dist_ej[5], s.dist_ej[6], s.dist_ej[7],
@@ -213,7 +229,7 @@ void RenderExecutor::ComputePuroCorte(uint32_t opcode) {
 }
 
 bool RenderExecutor::ComputePuroEs(uint64_t cs_addr) {
-	if (ComputePuroNat::Modo() == 0 || Role() != 0 || Spec::Current() != nullptr || FrameCapture::Active()) return false;
+	if (ComputePuroNat::Modo() == 0 || ComputePuroNat::g_s.apagado || Role() != 0 || Spec::Current() != nullptr || FrameCapture::Active()) return false;
 	return cs_addr != 0 && ShaderAddressValid(cs_addr) && ShaderHashAt(cs_addr) == ComputePuroNat::kHashArgs;
 }
 
@@ -290,7 +306,9 @@ bool RenderExecutor::ComputePuroAnadir(CommandBuffer& buffer, uint64_t ud) {
 	if (ooff % 4 != 0) return no(P::MAlinea);
 
 	// Verificacion: este lo despacha el emulador; el nativo escribe la misma cuenta en el bufer propio y se compara.
-	if (P::Modo() == 2 && s.pend == nullptr && vo.Stride() <= 1020u && (++s.cada & 63u) == 0) {
+	const bool sombra = s.apagado || s.comparadas < P::kSombra;
+	if (sombra && (s.pend != nullptr || vo.Stride() > 1020u)) return no(P::MSombra);
+	if ((sombra || (P::Modo() == 2 && (++s.cada & 63u) == 0)) && s.pend == nullptr && vo.Stride() <= 1020u) {
 		P::Estado::Ranura* r = nullptr;
 		for (auto& x: s.v)
 			if (!x.busy) r = &x;
@@ -307,6 +325,7 @@ bool RenderExecutor::ComputePuroAnadir(CommandBuffer& buffer, uint64_t ud) {
 			s.pend_buf = o_real, s.pend_off = ooff, s.pend_st = vo.Stride();
 			return false; // (el emulador despacha; ComputePuroTras copia despues su salida y la nativa)
 		}
+		if (sombra) return no(P::MSombra); // (sin ranura libre: al emulador, sin comparar)
 	}
 
 	P::Reg& rg = s.r[s.n];
