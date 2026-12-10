@@ -1458,13 +1458,14 @@ KYTY_SYSV_ABI int VideoOutClose(int handle) {
 	return DriverState().Close(handle) ? OK : VIDEO_OUT_ERROR_INVALID_HANDLE;
 }
 
-// Wolverine output target (see VideoOutSetBufferAttribute2). KYTY_WOLV_OUTPUT_TARGET=0 turns it off.
+// Wolverine output target (see VideoOutSetBufferAttribute2). Off by default (the game fills its whole 4K buffers, so
+// cropping showed everything enlarged); KYTY_WOLV_OUTPUT_TARGET=1 turns the experiment on.
 static std::atomic<uint32_t> g_wolv_crop {0}; // w << 16 | h: the part of the game's 4K display buffers it draws into
 
 static bool WolvOutputTargetOn() {
 	static const bool on = [] {
 		const char* e = std::getenv("KYTY_WOLV_OUTPUT_TARGET");
-		return e == nullptr || std::strcmp(e, "0") != 0;
+		return e != nullptr && std::strcmp(e, "1") == 0;
 	}();
 	return on;
 }
