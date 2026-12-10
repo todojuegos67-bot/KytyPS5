@@ -100,6 +100,8 @@ private:
 		bool                      serie1_lane1      = false; // (cpu2) the culling goes to lane 1 (decided at its first slice)
 		uint8_t                   cola1_kind        = 0;     // (cola1, KYTY_COLA1) Serie1::Kind (first slice)
 		uint16_t                  cola1_waits       = 0;     // (cola1) WAIT_REG_MEM of a culling's DCB
+		uint8_t                   prio_kind         = 0xff;  // (cull-prio) Serie1::Kind of a queue-0 head (0xff: not yet)
+		bool                      prio_pick         = false; // (cull-prio) taken before the compute queues
 		int                       cola1_gpu         = -1;    // (cola1) its GPU stamps' entry
 		uint8_t                   medir_cull        = 0;     // (medir-cull) 0 sin clasificar, 1 cull con marca de inicio, 2 otra, 3 cull acabado
 		// KYTY_SPECULATE=4: the chunk committed next; whether the one it is in is translated the normal way, up to where

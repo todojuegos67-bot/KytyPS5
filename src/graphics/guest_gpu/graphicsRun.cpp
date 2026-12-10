@@ -77,6 +77,7 @@
 #include "local/ds-sombras-ab.h" // (T43: tiempo de los cubos del sol) // (F5 pase 2, KYTY_NATIVO_PASE_SOMBRAS=2: volcado del VS de sombras)
 #include "local/ds-censo-dcb.h" // (w7, KYTY_CENSO_DCB: [censo-dcb])
 #include "local/gpu-tiempo.h" // (gpu-tiempo)
+#include "local/cull-prio.h" // (cull-prio, KYTY_CULL_PRIO)
 #include "local/cola1.h" // (cola1, KYTY_COLA1: que tiene delante el cull)
 #include "local/perfil.h"       // (KYTY_PERFIL)
 #include "local/ds-censo-escena.h" // (F5 pase 3, KYTY_NATIVO_PASE_ESCENA=2: censo por pase)
@@ -1993,7 +1994,7 @@ void GuestGpu::Enqueue(Submission submission) {
 	if (!PageManager::WatchPolled() && Libs::Graphics::BufferCache::NativeAllOn())
 		submission.sweep_stamp = Libs::Graphics::GpuResourceManager::NativeSweepStamp();
 	// (serie1) KYTY_SERIE1: when the game queued it (the culling's: its passes wait for its label from about now).
-	if (Serie1::Mode() != 0 || Cola1::On()) submission.enqueue_ns = Serie1::NowNs(); // (cola1 tambien)
+	if (Serie1::Mode() != 0 || Cola1::On() || CullPrio::On()) submission.enqueue_ns = Serie1::NowNs(); // (cola1 tambien)
 	// (KYTY_SPECULATE=4: the graphics queue's, translated ahead from now on.)
 	// (par-render: with KYTY_PAR_RENDER_AB only while the render thread has a B window latched, ParRender::PushNow; the
 	// counters say which share of the graphics ones went, for the report.)
@@ -2232,6 +2233,24 @@ void GuestGpu::ThreadRun(void* data) {
 						break;
 					}
 				}
+				// (cull-prio, KYTY_CULL_PRIO=1) La cola 0 tiene en cabeza la DCB del cull y el turno iba a otra cola (ACB):
+				// se toma la cola 0 si esta lista (sin bloquear, frontera permitida); si no, no se adelanta (dependencia).
+				// Nunca cambia el orden dentro de una cola.
+				bool prio_pick = false;
+				if (!par && selected_queue > 0 && CullPrio::On() && !gpu->m_queues[0].empty()) {
+					auto& head = gpu->m_queues[0].front();
+					if (head.type == SubmissionType::Graphics && head.queue_id == 0 && head.constant_commands.empty()) {
+						if (head.prio_kind == 0xff) head.prio_kind = head.started ? 0 : Serie1::Classify(head.commands);
+						if (head.prio_kind == Serie1::Cull) {
+							const bool ready = !head.blocked && gpu->CanProcessSubmission(head);
+							if (!ready) CullPrio::NoteDep();
+							else {
+								CullPrio::NoteAhead();
+								if (CullPrio::Active()) selected_queue = 0, prio_pick = true;
+							}
+						}
+					}
+				}
 				if (selected_queue < 0) {
 					if (par) {
 						gpu->m_queue_mutex.Unlock();
@@ -2290,6 +2309,10 @@ void GuestGpu::ThreadRun(void* data) {
 				queue.pop_front();
 				gpu->m_submission_count--;
 				gpu->m_next_queue = (static_cast<uint32_t>(selected_queue) + 1) % QueueCount;
+				if (CullPrio::On()) {
+					submission.prio_pick = prio_pick;
+					if (selected_queue == 0) CullPrio::NoteQ0Pop(submission.serial);
+				}
 				gpu->m_processing = true;
 				has_submission    = true;
 				ParRender::Latch(); // (par-render: the A/B window and whether this slice is armed, under the queue mutex)
@@ -2385,6 +2408,11 @@ void GuestGpu::ThreadRun(void* data) {
 
 		Common::LockGuard lock(gpu->m_queue_mutex);
 		LiveCounters::Add(LiveCounters::Submissions);
+		if (CullPrio::On()) { // (cull-prio)
+			if (!complete && submission.prio_pick) CullPrio::NoteTriedBlocked();
+			submission.prio_pick = false;
+			if (complete && submission.queue_id == 0 && submission.prio_kind == Serie1::Cull) CullPrio::NoteCull(submission.enqueue_ns);
+		}
 		if (!complete) {
 			LiveCounters::Add(LiveCounters::SubmissionRequeues);
 			// (orden-acb) Suspended at a barrier: not blocked by anything outside; the compute heads (handed, blocked
@@ -2556,6 +2584,7 @@ bool GuestGpu::Process(Submission& submission) {
 		EXIT_IF(submission.frame_epoch != m_consumed_frame);
 		++m_done_num;
 		++m_consumed_frame;
+		CullPrio::OnFrame(LiveControl::g_render_idle_ns); // (cull-prio: A/B por fotograma)
 		FrameNativo2::g_guest_consumed.fetch_add(1, std::memory_order_acq_rel); // (FRAME-NATIVO2 v13: fotograma traducido)
 		if (::CensoCoh::On()) ::CensoCoh::g_frame.fetch_add(1, std::memory_order_relaxed); // (censo-coh)
 		m_idle.SignalAll();
