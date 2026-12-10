@@ -442,6 +442,18 @@ void RenderContext::SweepNativeWrites() {
 	if (self == nullptr) {
 		return;
 	}
+	// One sweep per presented frame (a GetWriteWatch over the 2.7 GB heap cost ~1.25 ms, 589/s in
+	// nativa-8fps). KYTY_NATIVE_MEMORY_SWEEP=submit: every submission (exact, slower).
+	static const bool per_submit = [] {
+		const char* v = std::getenv("KYTY_NATIVE_MEMORY_SWEEP");
+		return v != nullptr && std::strcmp(v, "submit") == 0;
+	}();
+	static uint64_t last_frame = UINT64_MAX;
+	const uint64_t  frame      = self->GetGraphics().presented_frames.load(std::memory_order_relaxed);
+	if (!per_submit && frame == last_frame) {
+		return;
+	}
+	last_frame = frame;
 	thread_local std::vector<std::pair<uint64_t, uint64_t>> runs;
 	self->m_page_manager.SweepNativeWrites(&runs);
 	if (runs.empty()) {

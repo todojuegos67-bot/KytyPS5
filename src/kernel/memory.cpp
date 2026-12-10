@@ -5230,6 +5230,12 @@ bool NativeTakeWritten([[maybe_unused]] uint64_t vaddr, [[maybe_unused]] uint64_
 		if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, reinterpret_cast<void*>(from), end - from, found.data(), &count,
 		                  &granularity) != 0) {
 			ok = false;
+			static std::atomic<uint32_t> said {0};
+			if (said.fetch_add(1) < 4) {
+				std::fprintf(stderr, "[native-memory] GetWriteWatch 0x%016llx+0x%llx failed: 0x%08x\n",
+				             static_cast<unsigned long long>(from), static_cast<unsigned long long>(end - from),
+				             static_cast<unsigned>(GetLastError()));
+			}
 			break;
 		}
 		for (ULONG_PTR i = 0; i < count; ++i) pages->push_back(reinterpret_cast<uint64_t>(found[i]));

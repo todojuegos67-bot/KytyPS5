@@ -1035,6 +1035,26 @@ private:
 			}
 		}
 		(void)ResetWriteWatch(ptr, size);
+		{
+			// Self-test (nativa-8fps: "pages written 0/s"): one write must show in the write watch.
+			auto* probe = static_cast<volatile uint8_t*>(ptr);
+			probe[0]    = probe[0];
+			void*     found[4] {};
+			ULONG_PTR count = 4;
+			DWORD     gran  = 0;
+			const UINT r    = GetWriteWatch(WRITE_WATCH_FLAG_RESET, ptr, size, found, &count, &gran);
+			const auto err  = static_cast<uint32_t>(GetLastError());
+			std::printf("[native-memory] self-test 0x%016" PRIx64 ": GetWriteWatch %s (error 0x%08" PRIx32
+			            "), pages seen %llu (expected 1)\n",
+			            vaddr, r == 0 ? "ok" : "FAILED", r == 0 ? 0u : err, static_cast<unsigned long long>(r == 0 ? count : 0));
+			std::fflush(stdout);
+			if (r != 0 || count != 1) {
+				// No write watch on this allocation: native would lose the game's writes. Back to a view.
+				VirtualFree(ptr, size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+				NativeMem::g_counters.fallbacks.fetch_add(1, std::memory_order_relaxed);
+				return false;
+			}
+		}
 		if (mode != VirtualMemory::Mode::ReadWrite) {
 			DWORD old = 0;
 			if (VirtualProtect(ptr, size, GetProtect(mode), &old) == 0) {
