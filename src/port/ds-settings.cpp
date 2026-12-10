@@ -2850,7 +2850,7 @@ void ApplyPreset(Settings* s, const std::string& preset) {
 		s->sharpness         = "0.75";
 		s->ibl               = "mitad";
 		s->tess              = "optimizado";
-		s->texture_reduce    = "o";
+		s->texture_reduce    = "0"; // (12-11, el usuario) "o" (Optimizado) dejaba borrosas las texturas de cerca: Maximo (las del juego)
 		s->quality           = "low";
 		s->shadows           = "optimizado";
 		s->detail            = "optimizado";
