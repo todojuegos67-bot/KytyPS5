@@ -2393,9 +2393,11 @@ void Informe() {
 	            static_cast<unsigned long long>(g_v2_sinbuf[f][4].load()), static_cast<unsigned long long>(g_v2_sinbuf[f][5].load())
 				            V2SB(0), V2SB(1), V2SB(2), V2SB(3));
 #undef V2SB
-				std::printf("[sombras-puras] (12-09n) VS2 flujos de ranura alias (0x400) dados de alta como bloque: %llu | (12-09o) "
+				std::printf("[sombras-puras] (12-09n) VS2 flujos de ranura alias (0x400) dados de alta como bloque: %llu (12-10f: de ellos "
+				            "bufer POR DEFECTO global *(0x2f0a5f8)+0x600/+0x628, dueno 0, en toda la sesion: %llu) | (12-09o) "
 				            "sin VkBuffer aun adelantados en su cola: %llu\n",
-				            static_cast<unsigned long long>(g_v2_alias.load()), static_cast<unsigned long long>(g_v2_urgente.load()));
+				            static_cast<unsigned long long>(g_v2_alias.load()),
+				            static_cast<unsigned long long>(MallaNativa::g_alias_global.load()), static_cast<unsigned long long>(g_v2_urgente.load()));
 				{ // (12-09o) pares "par VS/PS distinto": VS, PS, via (0 VS2 + PS que muestrea, 1 param0 distinto), lo que exporta el
 				  // VS (LayDe) y lo que lee el PS (LayDeTipo), draws
 					std::string l;

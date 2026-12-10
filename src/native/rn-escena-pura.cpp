@@ -1843,10 +1843,10 @@ void InformeN() {
 	                : static_cast<double>(q.f_grabar.load() + q.f_asociar.load()) / 1e3 / static_cast<double>(q.tramos.load() + q.tramos_mal.load()),
 	            MN(0, 0), MN(0, 1), MN(0, 2), MN(0, 3), MN(0, 4), MN(0, 5), MN(0, 6), MN(0, 7), MN(1, 0), MN(1, 1), MN(1, 2), MN(1, 3),
 	            MN(1, 4), MN(1, 5), MN(1, 6), MN(1, 7));
-	std::printf("[escena-pura] (12-10) MALLA: altas como bloque de la malla %llu, adelantados en su cola %llu, pedidos %llu | "
+	std::printf("[escena-pura] (12-10) MALLA: altas como bloque de la malla %llu (12-10f: bufer por defecto global, dueno 0, total %llu), adelantados en su cola %llu, pedidos %llu | "
 	            "VERIFICAR (coste aparte) us por pase verificado %.1f en %llu pases | primero sin resolver: %s\n",
-	            static_cast<unsigned long long>(g_m_alta.load()), static_cast<unsigned long long>(g_m_urgente.load()),
-	            static_cast<unsigned long long>(g_m_pedido.load()),
+	            static_cast<unsigned long long>(g_m_alta.load()), static_cast<unsigned long long>(MallaNativa::g_alias_global.load()),
+	            static_cast<unsigned long long>(g_m_urgente.load()), static_cast<unsigned long long>(g_m_pedido.load()),
 	            q.verif_pases.load() == 0 ? 0.0 : static_cast<double>(q.f_verif.load()) / 1e3 / static_cast<double>(q.verif_pases.load()),
 	            static_cast<unsigned long long>(q.verif_pases.load()), g_m_dicho.load() ? g_m_txt : "-");
 	if (q.motivo[NDestino].load() != 0) {

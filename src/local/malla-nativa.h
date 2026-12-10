@@ -919,15 +919,24 @@ inline bool Urgente(uint64_t vaddr) {
 // V# empiece justo en vaddr y cubra size bytes) o una entrada de su tabla de V# (cmesh+0x290 -> 11 V# de 16 B, Ghidra
 // 0xaa06a0: copia de las ranuras 0..10). Mismo alta (alias: su RAM no se toca). Para "fuera de bloque" de los flujos
 // estaticos de la escena; un rango por fotograma (anillo) nunca empieza en una ranura de la malla.
+inline std::atomic<uint64_t> g_alias_global {0}; // (12-10f) bloques del bufer por defecto global dados de alta (dueno 0)
 inline bool RegistrarAlias(uint64_t mesh, uint64_t vaddr, uint64_t size, bool cualquiera = false) {
 	auto& r = Get();
 	if (!PurasOn() || mesh == 0 || vaddr == 0 || size == 0 || size > MaxBlock) return false;
-	bool ranura = false;
+	// (12-10f) CAUSA de "alta 0" en sombras (log 20261210-044324-770: f3+ fuera de bloque 46.619, alta 0): [Ghidra
+	// 0xaa06a0] la ranura sin datos propios copia el CBuffer POR DEFECTO global *(0x2f0a5f8)+0x600 (kCol1/kTex*/kBasis0/
+	// kBlend*/kSummedAreaTable) o +0x628 (kCol0/kCol2) con flags = (flags de ESE bufer) | 0x400; el bufer global no se
+	// crea con 0x800 (0x909460 con flags 0/2/4, no de malla), asi que la ranura lleva 0x400 SIN 0x800 y la condicion
+	// 0x800|0x400 no casaba nunca. Ahora vale cualquier ranura con 0x400. Ese rango es de un objeto global (compartido por
+	// todas las mallas que no tienen ese flujo, vive todo el juego): se da de alta con dueno 0 (OnFree de una malla no lo
+	// quita; antes, con dueno = la malla, cada malla destruida lo tiraba y la siguiente lo volvia a subir).
+	bool ranura = false, global = false;
 	for (uint64_t i = 0; i < SlotCount && !ranura; i++) {
 		const uint64_t slot  = mesh + SlotFirst + i * SlotStride;
 		const uint32_t flags = *reinterpret_cast<const uint32_t*>(slot + 0x18);
 		const uint32_t n     = *reinterpret_cast<const uint32_t*>(slot + 0x20);
-		ranura = (cualquiera ? n != 0 : (flags & (ExternFlag | AliasFlag)) == (ExternFlag | AliasFlag)) && VsharpBase(slot) == vaddr && size <= n;
+		ranura = (cualquiera ? n != 0 : (flags & AliasFlag) != 0) && VsharpBase(slot) == vaddr && size <= n + 16u;
+		global = ranura && (flags & AliasFlag) != 0;
 	}
 	if (!ranura && cualquiera) {
 		uint64_t tabla = 0;
@@ -941,7 +950,13 @@ inline bool RegistrarAlias(uint64_t mesh, uint64_t vaddr, uint64_t size, bool cu
 			}
 	}
 	if (!ranura) return false;
-	const uint64_t   end = vaddr + size;
+	if (!global) // (entrada de la tabla: si alguna ranura 0x400 de la malla tiene esa base, es el bufer global)
+		for (uint64_t i = 0; i < SlotCount && !global; i++) {
+			const uint64_t slot = mesh + SlotFirst + i * SlotStride;
+			global = (*reinterpret_cast<const uint32_t*>(slot + 0x18) & AliasFlag) != 0 && VsharpBase(slot) == vaddr;
+		}
+	const uint64_t   owner = global ? 0u : mesh;
+	const uint64_t   end   = vaddr + size;
 	std::unique_lock ram(r.ram_mutex, std::try_to_lock);
 	if (!ram.owns_lock()) return false;
 	std::unique_lock lock(r.mutex);
@@ -950,7 +965,7 @@ inline bool RegistrarAlias(uint64_t mesh, uint64_t vaddr, uint64_t size, bool cu
 	if (it != r.blocks.end() && it->first < end) return false;
 	Block b;
 	b.end       = end;
-	b.owner     = mesh;
+	b.owner     = owner;
 	b.gen       = r.gen.fetch_add(1, std::memory_order_relaxed) + 1;
 	b.page_lo   = vaddr & ~(Page - 1);
 	b.page_hi   = (end + Page - 1) & ~(Page - 1);
@@ -965,7 +980,8 @@ inline bool RegistrarAlias(uint64_t mesh, uint64_t vaddr, uint64_t size, bool cu
 	r.queue_cv.notify_one();
 	r.requested.fetch_add(1, std::memory_order_relaxed);
 	r.ins_epoch.fetch_add(1, std::memory_order_release);
-	r.by_owner[mesh].push_back(vaddr);
+	if (owner != 0) r.by_owner[owner].push_back(vaddr);
+	else g_alias_global.fetch_add(1, std::memory_order_relaxed);
 	r.count.store(r.blocks.size(), std::memory_order_relaxed);
 	if (vaddr < r.lo.load(std::memory_order_relaxed)) r.lo.store(vaddr, std::memory_order_relaxed);
 	if (end > r.hi.load(std::memory_order_relaxed)) r.hi.store(end, std::memory_order_relaxed);
