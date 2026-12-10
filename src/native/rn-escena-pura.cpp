@@ -435,7 +435,8 @@ void Clasificar(Cuenta& k, uint64_t e, int32_t pase, bool l6) {
 constexpr uint32_t kRefStencil = 0x40; // (0xa05430 -> 0x911ab0(ctx, *(0x2f0a5f8)+0x298, 0x40))
 constexpr uint64_t kDatBlend = 0x27832d0, kDatCbB = 0x2783000;     // (0x9113a0)
 constexpr uint64_t kDatPar0  = 0x27834f0, kDatPar1 = 0x27834f8, kDatK = 0x237e4e4; // (0x911900)
-constexpr uint32_t kMaxUbo = 128, kMaxFlujos = 6, kMaxTex = 16;
+// (12-10m) VS hasta 8 flujos (enlaces 2..9); PS hasta kMaxFlujosPs = 6 (26..31): 2 + 8 + 16 + 6 = 32 descriptores empujados
+constexpr uint32_t kMaxUbo = 128, kMaxFlujos = 8, kMaxFlujosPs = 6, kMaxTex = 16;
 constexpr uint64_t kMaxFlujoBytes = uint64_t {16} << 20u;
 
 struct AgcCommandBuffer { // (sce::Agc::CommandBuffer, como demonsSoulsCopy.cpp)
@@ -693,7 +694,7 @@ bool IniciarVk() {
 	for (uint32_t k = 0; k < kMaxFlujos; ++k) b.push_back({2 + k, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr});
 	for (uint32_t k = 0; k < kMaxTex; ++k)
 		b.push_back({10 + k, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr});
-	for (uint32_t k = 0; k < kMaxFlujos; ++k) b.push_back({26 + k, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr});
+	for (uint32_t k = 0; k < kMaxFlujosPs; ++k) b.push_back({26 + k, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr});
 	VkDescriptorSetLayoutCreateInfo si {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
 	si.flags        = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
 	si.bindingCount = static_cast<uint32_t>(b.size());
@@ -1031,7 +1032,7 @@ std::atomic<bool>     g_m_dicho {false};
 char                  g_m_txt[200] {};
 bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, uint32_t* ubo, uint16_t& nubo, Dib& d, bool vs,
                Fijadas& fj, MotivoN& m, const Anim* an, uint64_t cmesh) {
-	if (pr.np > 12 || pr.ubo_dw > kMaxUbo || pr.nt > kMaxTex || pr.flujos > kMaxFlujos) return m = NOtro, false;
+	if (pr.np > 12 || pr.ubo_dw > kMaxUbo || pr.nt > kMaxTex || pr.flujos > (vs ? kMaxFlujos : kMaxFlujosPs)) return m = NOtro, false;
 	uint64_t ptr[13] {};
 	const auto leer = [&](uint32_t p, uint32_t off, void* out, uint32_t n) -> bool {
 		if (p == 0) {

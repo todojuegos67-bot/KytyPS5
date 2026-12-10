@@ -18,7 +18,7 @@ LOGS = sys.argv[2].split(',')  # (uno o varios logs separados por comas: codigo 
 LOG = ','.join(os.path.basename(x) for x in LOGS)
 WORK = sys.argv[3] if len(sys.argv) > 3 else '/tmp/escena-se'
 ENLACE = {0: 0, 1: 1, 2: 1, 3: 2}
-MAX_PARES = int(os.environ.get("MAX_PARES", "48"))
+MAX_PARES = int(os.environ.get("MAX_PARES", "1000"))  # (12-10m: todos los que se traducen)
 os.makedirs(WORK, exist_ok=True)
 SH = os.path.join(REPO, 'src/graphics/host_gpu/shaders')
 
@@ -132,7 +132,12 @@ for vs, ps, bits, n in pares:
     # PS con lectura de fila: el VS tiene que exportar el indice de fila en param1.x
     if any(v['kind'] == 'row' for v in tp.vs) and not ra: bad = 'fila sin indice del VS'
     if set(tp.mrts) - set(range(6)): bad = 'MRT fuera de 0..5'
-    if len(tp.tex) > 16 or len(tv.streams) > 6 or len(tp.streams) > 6 or tv.tex: bad = bad or 'recursos'
+    # (12-10m) VS hasta 8 flujos (enlaces 2..9, rn-escena-pura.cpp kMaxFlujos); PS hasta 6 (26..31): 2 + 8 + 16 + 6 = 32
+    # descriptores empujados (maxPushDescriptors minimo). Texturas en el VS: sin enlace (al juego).
+    if len(tp.tex) > 16: bad = bad or 'recursos: %d texturas en el PS' % len(tp.tex)
+    if len(tv.streams) > 8: bad = bad or 'recursos: %d flujos en el VS' % len(tv.streams)
+    if len(tp.streams) > 6: bad = bad or 'recursos: %d flujos en el PS' % len(tp.streams)
+    if tv.tex: bad = bad or 'recursos: texturas en el VS (%s)' % ','.join('%dD' % t[4] for t in tv.tex)
     if not tp.entradas_v() <= {0, 1, 2, 3, 4}: bad = bad or 'entradas del PS %r' % sorted(tp.entradas_v())
     # entradas del PS: solo baricentricas (v0/v1) y FragCoord x/y (v2/v3)
     usados_ps = {a: ENL[a] for a in tp.attr_use if a in ENL}

@@ -49,3 +49,14 @@ bool esc_exec_vivo() {
 	q        = (q & 0x11111111u) * 0x0fu;
 	return ((q >> (id & 31u)) & 1u) != 0u;
 }
+// (12-10m) s_wqm_b64 exec, exec con el exec ya cambiado (region execz tras un v_cmpx): el emulador hace exec_lo/hi = Ballot
+// del exec vigente (v_cmpx -> BallotMask), WqmU64 (cada quad entero si tiene algun carril) y ThreadBit.
+bool esc_wqm(bool e) {
+	uvec4 b  = subgroupBallot(e);
+	uint  id = gl_SubgroupInvocationID;
+	uint  w  = b[id >> 5u];
+	uint  q  = w | (w >> 1u);
+	q        = q | (q >> 2u);
+	q        = (q & 0x11111111u) * 0x0fu;
+	return ((q >> (id & 31u)) & 1u) != 0u;
+}

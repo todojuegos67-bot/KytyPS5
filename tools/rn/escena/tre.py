@@ -32,6 +32,7 @@ class TrE:
         s.params, s.mrts, s.attr_use = set(), {}, {}
         s.analyze()
         s.lee_v4 = stage == 'ps' and 4 in s.entradas_v()
+        s.mata = stage == 'ps' and s.vm_puede_matar()
 
     # ---------------------------------------------------------------- estructura
     def analyze(s):
@@ -58,10 +59,22 @@ class TrE:
             elif x.op == 's_cbranch_vccz':
                 t = branch_target(I, i)
                 k = i - 1
-                while k >= 0 and not (I[k].op.startswith('v_cmp') and not I[k].op.startswith('v_cmpx') and reg(I[k].ops[0]) and reg(I[k].ops[0])[1] == 106):
-                    if reg(I[k].ops[0]) and reg(I[k].ops[0])[0] == 's' and reg(I[k].ops[0])[1] in (106, 107) and not I[k].op.startswith('s_load'):
+                mreg = 106
+                while k >= 0 and not (I[k].op.startswith('v_cmp') and not I[k].op.startswith('v_cmpx') and reg(I[k].ops[0]) and reg(I[k].ops[0])[1] == mreg):
+                    d_ = reg(I[k].ops[0]) if I[k].ops else None
+                    if mreg == 106 and I[k].op == 's_mov_b64' and d_ and d_[1] == 106 and reg(I[k].ops[1]) and reg(I[k].ops[1])[0] == 's' \
+                            and reg(I[k].ops[1])[1] < 106 and reg(I[k].ops[1])[1] % 2 == 0:
+                        # (12-10m) vcc = copia de la mascara de un v_cmp (s_mov_b64 vcc, s[a:a+1]): la condicion es la de ese
+                        # v_cmp; en la traduccion m106 = mA (s_mov_b64) y la rama lee m106 como el emulador (AnyLane(vcc))
+                        mreg = reg(I[k].ops[1])[1]
+                        k -= 1
+                        continue
+                    if mreg == 106 and d_ and d_[0] == 's' and d_[1] in (106, 107) and not I[k].op.startswith('s_load'):
+                        raise Exception('vcc tocado antes de vccz %r' % I[k])
+                    if mreg != 106 and d_ and d_[0] == 's' and d_[1] in (mreg, mreg + 1):
                         raise Exception('vcc tocado antes de vccz %r' % I[k])
                     k -= 1
+                assert k >= 0, 'vccz sin v_cmp %r' % x
                 c = I[k]
                 for q in c.ops[1:]:
                     q2 = q.replace('-', '').replace('|', '')
@@ -88,6 +101,10 @@ class TrE:
                 if not x.op.startswith('s_') or x.op.startswith('s_load') or x.op in SALU_DATA or x.op in SKIP_OPS or x.op == 's_cbranch_execz':
                     if x.op.startswith('v_cmp') and not x.op.startswith('v_cmpx'):
                         dentro.add(reg(x.ops[0])[1])
+                    continue
+                if x.op == 's_wqm_b64' and x.ops[0] == 'exec' and x.ops[1] == 'exec':
+                    # (12-10m) WQM del exec de la region: solo enciende carriles de un quad con algun carril vivo DE LA
+                    # REGION; sin ninguno (lo que el hardware salta) wqm(0) = 0: igual que saltar
                     continue
                 if x.op in ('s_mov_b64', 's_and_saveexec_b64', 's_andn2_b64', 's_or_b64', 's_and_b64', 's_nor_b64'):
                     d = reg(x.ops[0])
@@ -486,6 +503,38 @@ class TrE:
             lines.append('v%d = %s | ((%s & 0x%xu) << %du);' % (D, keep, val, (1 << bits) - 1, sh))
         return cms + ['if (ex) { ' + ' '.join(lines) + ' }']
 
+    def _escribe_exec(s, x):
+        if x.op.startswith('v_cmpx'): return True
+        if x.op.startswith('s_') and x.ops and x.ops[0] == 'exec' and not x.op.startswith('s_cbranch'): return True
+        return False
+
+    def vm_puede_matar(s):
+        """(12-10m) PS: el exec del exp con 'vm' (valid mask) puede no ser el de la entrada -> el emulador mata esos pixeles
+        (pixel_valid_mask = exec en el exp vm, OpKill al volver: spirvEmitterFlow.cpp EmitExport / spirvEmitterProgram.cpp
+        EmitReturn). Probado igual a la entrada solo si el ultimo que escribe exec es s_mov_b64 exec, s[a:b] con s[a:b] =
+        copia del exec de la entrada (s_mov_b64 s[a:b], exec antes de tocarlo) sin reescribir."""
+        I = s.ins
+        vm = [i for i, x in enumerate(I) if x.op == 'exp' and x.mod('vm') is not None]
+        if not vm: return False
+        i = vm[0]
+        k = i - 1
+        while k >= 0 and not s._escribe_exec(I[k]): k -= 1
+        if k < 0: return False
+        x = I[k]
+        if x.op == 's_wqm_b64':
+            return True  # (helper de WQM vivo en el exp: puede no ser la entrada)
+        if x.op != 's_mov_b64' or not reg(x.ops[1]) or reg(x.ops[1])[0] != 's': return True
+        a = reg(x.ops[1])[1]
+        # copia de la entrada: s_mov_b64 s[a:a+1], exec sin ningun exec escrito antes, y s[a:a+1] sin escribir despues
+        for j in range(k - 1, -1, -1):
+            y = I[j]
+            d = reg(y.ops[0]) if y.ops else None
+            if d and d[0] == 's' and (d[1] in (a, a + 1) or (d[2] == 2 and d[1] + 1 == a)) and not y.op.startswith('s_cbranch'):
+                if y.op == 's_mov_b64' and y.ops[1] == 'exec' and d[1] == a:
+                    return any(s._escribe_exec(z) for z in I[:j])
+                return True
+        return True
+
     def mask_name(s, o):
         r = reg(o)
         assert r and r[0] == 's', o
@@ -528,6 +577,10 @@ class TrE:
             return ['%s = %s; %s' % (s.mask_name(o[0]), s.mask_name(o[1]), cm)]
         if op == 's_wqm_b64':
             assert o[0] == 'exec' and o[1] == 'exec'
+            # (12-10m) emulador: exec = ThreadBit(WqmU64(exec_lo/hi)), exec_lo/hi = Ballot del exec vigente. Antes de tocar el
+            # exec es Ballot(true) (esc_exec_vivo, igual que antes); despues (region execz tras v_cmpx) el exec de ese momento.
+            if any(s._escribe_exec(I_) for I_ in s.ins[s.start:i]):
+                return ['ex = esc_wqm(ex); %s' % cm]
             return ['ex = esc_exec_vivo(); %s' % cm]
         if op == 's_and_saveexec_b64':
             return ['%s = ex; ex = ex && %s; %s' % (s.mask_name(o[0]), s.mask_name(o[1]), cm)]
@@ -551,15 +604,18 @@ class TrE:
                 vals = ['0u' if q == 'off' else s.usrc(q) for q in srcs[:4]]
                 s.params.add(p)
                 return ['par[%d] = uvec4(%s); %s' % (p, ', '.join(vals), cm)]
+            pre_vm = []
+            if s.stage == 'ps' and x.mod('vm') is not None and s.mata:
+                pre_vm = ['pvm = ex; // (valid mask: el emulador mata el pixel si exec es 0 aqui)']
             if tgt.startswith('mrt') and tgt != 'mrtz':
                 t = int(tgt[3:])
                 s.mrts[t] = dict(compr=comp, en=[q != 'off' for q in srcs[:4]])
                 if comp:
                     a = s.usrc(srcs[0]) if srcs[0] != 'off' else '0u'
                     b = s.usrc(srcs[2]) if srcs[2] != 'off' else '0u'
-                    return ['if (ex) mrt%d = uvec4(%s, %s, 0u, 0u); %s' % (t, a, b, cm)]
+                    return pre_vm + ['if (ex) mrt%d = uvec4(%s, %s, 0u, 0u); %s' % (t, a, b, cm)]
                 vals = ['0u' if q == 'off' else s.usrc(q) for q in srcs[:4]]
-                return ['if (ex) mrt%d = uvec4(%s); %s' % (t, ', '.join(vals), cm)]
+                return pre_vm + ['if (ex) mrt%d = uvec4(%s); %s' % (t, ', '.join(vals), cm)]
             raise Exception('exp %r' % x)
         if op.startswith('v_interp'):
             d = reg(o[0])[1]
