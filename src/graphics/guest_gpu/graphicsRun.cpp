@@ -138,6 +138,7 @@
 #include <unordered_map>
 #include "local/render-mt.h" // (render-mt: paso 1 del reparto del hilo de render)
 #include "local/pm4-ops.h" // (pm4-ops: [pm4-ops])
+#include "local/prep-mt.h" // (prep-mt, KYTY_PREP_MT)
 #include <string>
 #include <vector>
 
@@ -2562,12 +2563,14 @@ bool GuestGpu::Process(Submission& submission) {
 		if (ParQueues::On()) m_work_available.SignalAll(); // (par1: the ACB thread waits for the next frame's)
 		if (DsCensoDcb::On()) DsCensoDcb::OnFrameBoundary(); // (w7: [censo-dcb] cada 5 s)
 		Envio1::NoteFrame(); // (envio1, KYTY_ENVIO1=1)
+		PrepMt::OnFrame();   // (prep-mt: [prep-mt] cada 5 s)
 		CensoPm4::OnFrame(); // (w18)
 		CullFlush::OnFrame(); // (cull-flush: the per-frame cap restarts here; FlipPreparation never comes in a game session)
 		if (const double frames = Envio2::NoteFrame(); frames > 0) Envio3::Print(frames); // (envio2/envio3)
 		return true;
 	}
 	const bool first_slice = !submission.started;
+	const PrepMt::ProcessTimer prep_timer; // (prep-mt: ms/fot del render en Process, A/B)
 	// (cola1, KYTY_COLA1=1: solo mide) el trozo, con su tipo; un cull de la cola 0 lleva sus marcas de GPU.
 	const bool cola1_q0 = Cola1::On() && submission.queue_id == 0 && submission.type == SubmissionType::Graphics &&
 	                      submission.constant_commands.empty();
@@ -2678,6 +2681,15 @@ bool GuestGpu::Process(Submission& submission) {
 		cp.SetSubmitId(++m_submit_id);
 		cp.ResetDeCe();
 		cp.SetFlip({});
+	}
+	// (prep-mt, KYTY_PREP_MT) Una DCB de la cola grafica traducida por el camino normal: el trabajador la pasa con el estado
+	// de ahora (despues del barrido de lo que escribio la CPU) y prepara la evaluacion de las tablas de sus draws.
+	const bool prep_dcb = PrepMt::g_mode && submission.queue_id == 0 && submission.type == SubmissionType::Graphics &&
+	                      submission.constant_commands.empty() && kyty_local_speculate_mode.load(std::memory_order_relaxed) == 0 &&
+	                      Tej::Mode() == 0;
+	if (prep_dcb && first_slice) {
+		if (PrepMt::g_worker == nullptr) PrepMt::g_worker = new PrepMt::Worker();
+		PrepMt::g_worker->Begin(m_renderer, cp, submission.commands);
 	}
 
 	// The graphics queue's command buffers, speculation on: speculatively first (speculation.h).
@@ -3114,6 +3126,7 @@ bool GuestGpu::Process(Submission& submission) {
 	if (complete && submission.queue_id == 0) Tej::GpuDone(submission.serial, cp); // (tej)
 
 	par2_dcb.Done(complete); // (par2)
+	if (prep_dcb && complete && PrepMt::g_worker != nullptr) PrepMt::g_worker->End(); // (prep-mt: suelta la DCB)
 	return complete;
 }
 
@@ -3937,6 +3950,9 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 			}
 		}
 
+		// (prep-mt, KYTY_PREP_MT) El paquete del draw que el render traduce: su resultado preparado se busca por el.
+		if (PrepMt::g_mode && !m_state_only && spec == nullptr && Pm4ClassOf(opcode) == LiveCensus::Pm4Draw) PrepMt::t_packet = packet;
+
 		// (render1 F2, KYTY_RENDER1=2) A packet that is not state (nor a draw, decided when paired) ends the native batch
 		// first: it is drawn and compared as the pass left the depth.
 		if (rare && Render1::Mode() == 2 && spec == nullptr && !m_state_only) {
@@ -4205,6 +4221,24 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 		}
 		// A state pass: what changes the processor's state only (a run of indirect draws ends within its packets).
 		if (m_state_only) {
+			// (prep-mt) La pasada del trabajador: se para si el render acabo la DCB o en un WAIT_REG_MEM (lo de despues puede
+			// leer lo que la CPU escribe antes de la etiqueta); en un draw, la evaluacion de sus tablas.
+			if (PrepMt::t_worker) {
+				if (PrepMt::g_worker->Cancelled()) {
+					PrepMt::WAdd(PrepMt::WCancel);
+					execution.m_suspended = true;
+					return;
+				}
+				if (opcode == Pm4::IT_WAIT_REG_MEM || opcode == Pm4::IT_WAIT_REG_MEM_64) {
+					PrepMt::WAdd(PrepMt::WWaitStop);
+					execution.m_suspended = true;
+					return;
+				}
+				if (Pm4ClassOf(opcode) == LiveCensus::Pm4Draw) {
+					PrepMt::WAdd(PrepMt::WDraws);
+					RenderExecutor::PrepEvaluate(m_renderer.DefaultRenderExecutor(), m_sh_ctx, packet, *PrepMt::g_worker);
+				}
+			}
 			if (opcode != Pm4::IT_DRAW_INDEX_INDIRECT) m_draw_run_skip = 0;
 			if (!StatePassRuns(opcode, packet_header)) {
 				const auto packet_dw = KYTY_PM4_LEN(packet_header);
@@ -6910,4 +6944,88 @@ void GuestGpu::SetOfflineGpuThread(bool gpu_thread) noexcept {
 	g_gpu_thread = gpu_thread;
 }
 
+
+// (prep-mt, KYTY_PREP_MT) El trabajador de la preparacion (src/local/prep-mt.h).
+} // namespace Libs::Graphics
+
+void PrepMt::Worker::Begin(Libs::Graphics::RenderContext& r, const Libs::Graphics::CommandProcessor& start,
+                           std::span<const uint32_t> commands) {
+	using namespace Libs::Graphics;
+	const uint64_t t0 = NowNs();
+	if (!m_thread.joinable()) {
+		m_r    = &r;
+		m_pass = std::make_unique<CommandProcessor>(r, 0);
+		m_pass->SetStateOnly(true);
+		m_shadow = new Speculation(r, Speculation::ShadowTag {}, 6, 1, 1); // (aqui, en el hilo de render, como tej)
+		PrepMtNotas::g_on.store(1, std::memory_order_release); // (desde aqui se anotan las escrituras del emulador)
+		m_thread = std::thread([this] { Run(); });
+	}
+	if (m_active) End();
+	// (El trabajador esta fuera: End lo espero. Su procesador toma el estado del render al empezar la DCB.)
+	m_pass->CopyStateFrom(start, false);
+	m_job.commands = commands;
+	m_job.cancel.store(0, std::memory_order_release);
+	m_job.gen.fetch_add(1, std::memory_order_release);
+	m_active = true;
+	m_wake.fetch_add(1, std::memory_order_release);
+	m_wake.notify_one();
+	g_r.c[RBeginNs] += NowNs() - t0;
+}
+
+void PrepMt::Worker::End() {
+	if (!m_active) return;
+	const uint64_t t0 = NowNs();
+	m_job.cancel.store(1, std::memory_order_seq_cst);
+	if (m_job.busy.load(std::memory_order_seq_cst) != 0) {
+		++g_r.c[REndWaits];
+		for (uint32_t i = 0; m_job.busy.load(std::memory_order_seq_cst) != 0; ++i) {
+			if (i < 2048) _mm_pause();
+			else std::this_thread::yield();
+		}
+	}
+	m_active = false;
+	g_r.c[REndNs] += NowNs() - t0;
+}
+
+void PrepMt::Worker::Run() {
+	using namespace Libs::Graphics;
+	LocalPlatform::SetThreadName("Kyty.Prep");
+	t_worker = true;
+	// (Como el lector de tej: ejecutores y ranura propios, la pasada sin predecir dispatches, escrituras a un registro
+	// propio que nadie lee.)
+	m_shadow->ShadowThreadInit();
+	Tej::t_no_predict = true;
+	Spec::State record;
+	uint64_t    seen_wake = 0, done_gen = 0;
+	for (;;) {
+		m_wake.wait(seen_wake, std::memory_order_acquire);
+		seen_wake = m_wake.load(std::memory_order_acquire);
+		// (Dekker con End: dentro, y la DCB sigue dada.)
+		m_job.busy.store(1, std::memory_order_seq_cst);
+		const uint64_t gen = m_job.gen.load(std::memory_order_acquire);
+		if (m_job.cancel.load(std::memory_order_seq_cst) != 0 || gen == done_gen) {
+			m_job.busy.store(0, std::memory_order_seq_cst);
+			continue;
+		}
+		done_gen = gen;
+		const uint64_t t0 = NowNs();
+		WAdd(WJobs);
+		for (auto& e: m_job.index) e.store(0, std::memory_order_relaxed);
+		m_job.used_slots = 0;
+		m_job.used_pool  = 0;
+		m_job.ready_gen.store(gen, std::memory_order_release);
+		m_pass->SetChunking(0);
+		m_pass->SetFlip({});
+		record.Clear();
+		Spec::t_record = &record;
+		Pm4Execution execution;
+		(void)m_pass->Process(execution, m_job.commands);
+		Spec::t_record = nullptr;
+		Spec::LeavePackets();
+		WAdd(WPassNs, NowNs() - t0);
+		m_job.busy.store(0, std::memory_order_seq_cst);
+	}
+}
+
+namespace Libs::Graphics {
 } // namespace Libs::Graphics

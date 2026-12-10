@@ -655,6 +655,7 @@ static void LogGpuWriteWatch(uint64_t vaddr, uint64_t size) {
 // current tick, so its tick is only set at the next point between commands. Every GPU write
 // into a guest buffer is noted: shader writes, uploads, image copies and buffer joins.
 void BufferCache::NoteGpuWrite(uint64_t vaddr, uint64_t size, uint64_t caller) {
+	PrepMtNotas::NoteWrite(vaddr, size); // (prep-mt, KYTY_PREP_MT: lo preparado sobre estas paginas se rehace; apagado: una carga)
 	Juego3::NoteWrite(vaddr, size); // (juego3: what a dispatch writes, by its shader; off: one load)
 	// (mascara-cull) What the dispatch being translated writes (the render thread's own translation only).
 	if (MascaraCull::t_cs != 0 && Spec::Current() == nullptr && GuestGpu::IsGpuThread()) MascaraCull::NoteWrite(vaddr, size);

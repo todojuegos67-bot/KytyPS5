@@ -1,3 +1,4 @@
+#include "local/prep-mt.h" // (prep-mt, KYTY_PREP_MT)
 #include "local/dispatch-camino.h"
 #include "local/bloques-nativo.h" // (bloques-nativo: table-xpr.inc, KYTY_BLOQUES_NATIVO_AB)
 #include "local/decal-tabla.h" // (decal-tabla: native-xpr.inc)
@@ -2326,9 +2327,13 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 #include "local/render-desglose.h" // (render-desglose)
 #include <optional>
 #include "table-xpr.inc"
+#include "prep-mt.inc" // (prep-mt: el trabajador evalua las tablas de los draws por adelantado)
 #include "render1-native.inc" // (render1 F2, KYTY_RENDER1=2)
 #endif
 #ifndef KYTY_LOCAL_VULKAN_RECORDING
+// (prep-mt: without the table path there is nothing to prepare)
+void RenderExecutor::PrepEvaluate(RenderExecutor& /*owner*/, const HW::Shader& /*sh*/, const uint32_t* /*packet*/,
+                                  PrepMt::Worker& /*worker*/) {}
 // (render1 F2: without the native paths there is no batch)
 bool RenderExecutor::Render1BatchOpen() const noexcept { return false; }
 void RenderExecutor::Render1EndBatch(CommandBuffer& /*buffer*/, uint32_t /*why*/) {}

@@ -33,6 +33,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include "local/prep-mt-notas.h" // (prep-mt: escrituras del emulador por pagina)
 
 namespace Libs::Graphics {
 class Image;
@@ -683,9 +684,11 @@ using PacketMarks = std::array<uint64_t, MaxPacketSlots>;
 }
 
 inline void NoteGpuWrite(uint64_t address, uint64_t size) {
+	PrepMtNotas::NoteWrite(address, size); // (prep-mt; apagado: una carga)
 	if (t_effects != nullptr && size != 0) t_effects->Add(EffectsLog::Kind::GpuWrite, address, size);
 }
 inline void NoteHostWrite(uint64_t address, uint64_t size) {
+	PrepMtNotas::NoteWrite(address, size); // (prep-mt; apagado: una carga)
 	if (t_effects != nullptr && size != 0) t_effects->Add(EffectsLog::Kind::HostWrite, address, size);
 }
 inline void NoteRetiredSet(uint64_t set) {

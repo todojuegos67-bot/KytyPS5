@@ -3445,7 +3445,9 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		                      !Techo::On();
 		if (lotes) MedirLotes::NoteEval(MedirLotes::KDraw);
 		const uint64_t lotes_t0 = lotes_fr ? __rdtsc() : 0;
-		const bool evaluated          = TableEvaluate(pair, user_data);
+		// (prep-mt, KYTY_PREP_MT: src/local/prep-mt.h) the worker's evaluation of this draw when still valid.
+		const int  prepared           = PrepMt::g_mode && !lotes_fr ? PrepTry(pair, user_data) : -1;
+		const bool evaluated          = prepared >= 0 ? prepared != 0 : TableEvaluate(pair, user_data);
 		TrustedDepth::t_capture.on = false;
 		if (lotes_fr && evaluated) LotesTemplado(pair, user_data, stages, MedirLotes::KDraw, lotes_t0);
 		if (!evaluated)

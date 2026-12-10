@@ -25,6 +25,9 @@
 namespace DsNativoSombras {
 struct NatSlot; // (ALFA-a: local/ds-nativo-sombras.h)
 } // namespace DsNativoSombras
+namespace PrepMt {
+class Worker; // (prep-mt, KYTY_PREP_MT: src/local/prep-mt.h)
+} // namespace PrepMt
 namespace RnEscena {
 struct Pase; // (ESCENA NATIVA: native/rn/rn-escena.h)
 } // namespace RnEscena
@@ -565,6 +568,10 @@ public:
 		owner.m_catalog_readers.fetch_add(1, std::memory_order_relaxed);
 	}
 	static constexpr uint32_t Roles = 9;
+	// (prep-mt, KYTY_PREP_MT, src/local/prep-mt.h / prep-mt.inc) On the preparation worker's thread, from its state pass at a
+	// draw (`sh`: the registers there): the table evaluation of that draw with `owner`'s catalog (read shared), stored in
+	// the worker's slot for `packet`. Reads only guest pages without read watchers; changes nothing shared.
+	static void PrepEvaluate(RenderExecutor& owner, const HW::Shader& sh, const uint32_t* packet, PrepMt::Worker& worker);
 
 private:
 	// Table draws (src/local/table-xpr.inc).
@@ -646,6 +653,9 @@ private:
 	void                         TableRuns(TablePair& pair);
 	void                         TableReset(TablePair& pair);
 	[[nodiscard]] bool           TableEvaluate(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data);
+	// (prep-mt) The worker's evaluation of the current draw when still valid (1/0: TableEvaluate's result), else -1 (the
+	// caller evaluates). KYTY_PREP_VERIFICA: a sample evaluated here too and compared.
+	[[nodiscard]] int            PrepTry(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data);
 	void LotesTemplado(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data, uint32_t stages, uint32_t kind,
 	                   uint64_t t0); // (medir-lotes, KYTY_MEDIR_LOTES: solo mide)
 	void                         TableGather(const TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data);

@@ -3259,6 +3259,11 @@ bool PrintWriteBacksOverlapping(uint64_t vaddr, uint64_t size) {
 }
 
 void WriteBacking(uint64_t vaddr, const void* data, uint64_t size, const char* source) noexcept {
+	// (prep-mt, KYTY_PREP_MT) Anotada al salir (despues de escribir): lo preparado que leyo estas paginas se rehace.
+	struct PrepNote {
+		uint64_t vaddr, size;
+		~PrepNote() { PrepMtNotas::NoteWrite(vaddr, size); }
+	} prep_note {vaddr, size};
 	Raiz::SiteScope site(Raiz::SiteOf(source)); // (raiz2: the "[raiz]" line's write windows by source)
 	const auto index = g_write_back_count.fetch_add(1, std::memory_order_relaxed);
 	g_write_backs[index % WriteBackRecords] = {std::chrono::steady_clock::now().time_since_epoch().count(),
