@@ -2367,14 +2367,16 @@ void ApplyQualityPreset(Settings* s, const std::string& level) {
 	s->texture_sharpness = p->texsharp;
 	s->bloom = s->vignette = s->eye_adapt = true;
 	s->motion_blur = s->dof = p->effects;
+	if (level == "ultra") s->vignette = false; // (11-30 / 12-01, el usuario) Ultra: viñeta quitada
+	// (12-10, el usuario) en TODOS los presets: desenfoque de movimiento, filtrado x16 y texturas extra nitidas siempre
+	s->motion_blur = true, s->af16 = true, s->texture_sharpness = "2";
 	if (level == "extremo") s->vignette = false; // (12-01, el usuario) Extremo: viñeta quitada (profundidad de campo y adaptación de la vista puestas, IBL Alta, Teselado Extremo)
-	if (level == "ultra") s->motion_blur = s->vignette = false; // (11-30 / 12-01, el usuario) Ultra: desenfoque de movimiento y viñeta quitados; bloom, profundidad de campo y adaptación de la vista puestos
 	s->game_settings = "gs_spot=1"; // (as every preset: the game's settings at their defaults, torch shadows off)
 	// (11-30, el usuario) La calidad general NO toca el reescalador (DLSS/FSR/XeSS) ni su calidad ni la resolucion 3D:
 	// eso lo elige el jugador libremente.
 	std::printf("[calidad] %s: texturas %s, distancia %s, sombras %s, detalle %s, reflejos %s, desvanecimiento %s, AA %s, IBL %s, "
 	            "teselado %s, filtrado x16 %s, texturas nitidas %s, reescalado %s (sin tocar), efectos %s\n",
-	            p->id, p->tex, p->dist, p->sha, p->det, p->refl, p->fade, p->aa, p->ibl, p->tess, p->af16 ? "si" : "no", p->texsharp,
+	            p->id, p->tex, p->dist, p->sha, p->det, p->refl, p->fade, p->aa, p->ibl, p->tess, "si", "2 (extra nitidas)",
 	            s->res.c_str(), p->effects ? "todos" : "sin desenfoque ni profundidad de campo");
 	std::fflush(stdout);
 }
@@ -2481,11 +2483,12 @@ bool Ps5Matches(const Settings& s, const Ps5Values& p) {
 	const auto z = [](const std::string& v) { return v.empty() || v == "0"; };
 	const bool base = s.ibl == p.ibl && s.tess == p.tess && s.texture_reduce == p.tex && s.quality == p.quality && s.shadows == p.shadows &&
 	                  s.shadows_far == p.shadows_far && s.draw_far == p.draw_far && s.detail == p.detail && s.reflections == p.reflections &&
-	                  s.object_fade == p.fade && s.motion_blur == p.blur_dof && s.dof == p.blur_dof && s.vignette && s.bloom && s.eye_adapt;
+	                  s.object_fade == p.fade && s.motion_blur && s.dof == p.blur_dof && s.vignette && s.bloom && s.eye_adapt &&
+	                  s.af16 && s.texture_sharpness == "2"; // (12-10, el usuario) en todos los modos: desenfoque, x16, extra nitidas
 	if (!base) return false;
-	if (p.ultra) return s.af16 && s.texture_sharpness == "1" && s.aa_sharp == "alto";
+	if (p.ultra) return s.aa_sharp == "alto";
 	if (!p.ps5) return true;
-	return s.aa_sharp == "normal" && !s.af16 && s.texture_sharpness == "0" && !s.rt_reflections && z(s.rt_ss_refl) && !s.rt_particles &&
+	return s.aa_sharp == "normal" && !s.rt_reflections && z(s.rt_ss_refl) && !s.rt_particles &&
 	       z(s.rt_lamps) && z(s.godrays) && z(s.ao) && z(s.torch) && !s.lens_flare; // (modo-ps5 2) solo lo que el menu apaga al momento (LiveRtOff)
 }
 } // namespace
@@ -2551,13 +2554,13 @@ void ApplyPs5Mode(Settings* s, const std::string& mode, const char* where) {
 		s->ibl            = p->ibl;
 		s->tess           = p->tess;
 		s->object_fade    = p->fade;
-		s->motion_blur = s->dof = p->blur_dof;
+		s->dof         = p->blur_dof;
+		// (12-10, el usuario) en TODOS los modos: desenfoque de movimiento, filtrado x16 y texturas extra nitidas siempre
+		s->motion_blur = true, s->af16 = true, s->texture_sharpness = "2";
 		s->vignette = s->bloom = s->eye_adapt = true;
-		if (p->ultra) s->af16 = true, s->texture_sharpness = "1", s->aa_sharp = "alto"; // (Nitidez AA "alto": "ultra" da halos en bordes)
+		if (p->ultra) s->aa_sharp = "alto"; // (Nitidez AA "alto": "ultra" da halos en bordes)
 		if (p->ps5) {
 			s->aa_sharp          = "normal"; // de serie (the game's TAA sharpening)
-			s->af16              = false;    // the game's filtering
-			s->texture_sharpness = "0";      // normales (no LOD bias of the port)
 			// (modo-ps5 2) sin equivalente en la PS5 y apagados al momento (PortLive::rt_off, LiveRtOff): solo en los modos PS5;
 			// en Ultra, Optimizado y PC bajos recursos los extras se quedan como los tenga el jugador.
 			s->rt_reflections = s->rt_particles = s->lens_flare = false;
