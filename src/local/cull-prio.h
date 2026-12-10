@@ -1,5 +1,5 @@
 #pragma once
-// (cull-prio) KYTY_CULL_PRIO=1 (apagado por defecto; solo via cmd): el hilo de render atiende la DCB del cull del XPR
+// (cull-prio) KYTY_CULL_PRIO (encendido por defecto desde 12-10; =0 lo apaga): el hilo de render atiende la DCB del cull del XPR
 // (cola 0, forma Serie1::Cull: dispatches + etiqueta, sin draws/IB/flip) ANTES que las colas de computo (ACB) pendientes
 // cuando la cola 0 la tiene en cabeza. Una sola cola de GPU; el orden DENTRO de cada cola no cambia nunca (FIFO de la
 // cola 0 intacto: no adelanta a ninguna DCB del fotograma anterior). Entre colas distintas el PS5 no garantiza orden
@@ -34,7 +34,10 @@ namespace CullPrio {
 }
 [[nodiscard]] inline bool On() noexcept {
 	static const bool on = [] {
-		const bool r = Env1("KYTY_CULL_PRIO");
+		// (12-10, A/B en vivo log 20261210-205526-983: B-A -0.73/-0.94 ms, p99 26.3->23.4, orden violado 0) encendido por
+		// defecto; KYTY_CULL_PRIO=0 lo apaga sin compilar.
+		const char* v = std::getenv("KYTY_CULL_PRIO");
+		const bool  r = v == nullptr || v[0] != '0';
 		if (r) {
 			std::printf("[cull-prio] KYTY_CULL_PRIO=1: la DCB del cull (cola 0, en cabeza) va antes que las colas de computo "
 			            "pendientes; el orden dentro de cada cola no cambia. A/B=%d\n",
