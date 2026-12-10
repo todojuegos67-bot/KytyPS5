@@ -1701,6 +1701,8 @@ public:
 	void NoteCpu(uint64_t hash, uint64_t ns, bool trace, uint64_t frame) {
 		std::lock_guard lock(m_mutex);
 		m_cpu_ns += ns;
+		RtCost::g_total_cpu_ns.fetch_add(ns, std::memory_order_relaxed);
+		RtCost::g_total_passes.fetch_add(1, std::memory_order_relaxed);
 		m_count++;
 		m_traces += trace ? 1u : 0u;
 		m_shaders[hash].cpu_ns += ns;
@@ -1757,6 +1759,7 @@ private:
 			if (values[2] >= values[0]) {
 				const auto ns = static_cast<uint64_t>(static_cast<double>(values[2] - values[0]) * m_period_ns);
 				m_gpu_ns += ns;
+				RtCost::g_total_gpu_ns.fetch_add(ns, std::memory_order_relaxed);
 				m_shaders[m_hash[m_first]].gpu_ns += ns;
 				m_timed++;
 			}

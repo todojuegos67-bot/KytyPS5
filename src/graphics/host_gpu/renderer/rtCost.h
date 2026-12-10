@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
 #include <mutex>
 #include <span>
 #include <unordered_set>
@@ -24,6 +25,9 @@ inline bool Enabled() {
 	}();
 	return enabled;
 }
+
+// Running totals (never reset) for the port's live profiler panel (F10 in Wolverine).
+inline std::atomic<uint64_t> g_total_cpu_ns {0}, g_total_gpu_ns {0}, g_total_passes {0};
 
 namespace Detail {
 inline std::mutex                   g_bvh_mutex;

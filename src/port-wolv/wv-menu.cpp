@@ -1,6 +1,8 @@
 // Marvel's Wolverine PC port: the launcher before the game and the in-game options menu (F1), both built from the
 // same option rows (BuildTabs), so they offer exactly the same settings.
 #include "kernel/gameSettingsGuard.h"
+#include "common/floorStats.h"
+#include "graphics/host_gpu/renderer/rtCost.h"
 #include "common/emulatorConfig.h"
 #include "libs/controller.h"
 #include "common/portHooks.h"
@@ -43,6 +45,7 @@
 #include <windows.h>
 
 #include <dxgi1_4.h>
+#include <psapi.h>
 #endif
 
 // Frank's frame generation switch (graphics/host_gpu/renderer/fsr3FrameGen.h; declared here to keep FidelityFX's
@@ -268,7 +271,7 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc, bool in_game, const La
 	// Pantalla
 	{
 		Tab t {T("Pantalla"), {}};
-		t.rows.push_back(BoolRow(T("Pantalla completa"), T("Ventana sin bordes a pantalla completa. F11 o Alt+Intro la cambian en el juego."), &s.fullscreen));
+		t.rows.push_back(BoolRow(T("Pantalla completa"), T("Ventana sin bordes a pantalla completa. F11 o Alt+Intro la cambian en el juego. Teclas: F1 menú, F8 métricas, F10 perfilador."), &s.fullscreen));
 		t.rows.push_back(StrRow(T("Resolución de la ventana"), T("El tamaño en modo ventana."), Items(kWindowSizes, kWindowSizeCount), &s.window_size));
 		t.rows.push_back(StrRow(T("Sincronización vertical"), T("Sí: sin cortes de imagen, algo más de retraso. Sin límite: el menor retraso, con cortes."),
 		                        Items(kPresentModes, kPresentModeCount), &s.present_mode));
@@ -2058,6 +2061,193 @@ void Draw(float width, float height) {
 }
 } // namespace MetricsPanel
 
+// ---- F10: the live profiler (the Demon's Souls port's F8 "Metricas" + the emulator's own counters, drawn in Wolverine's
+// style). What it reads is what the log already keeps: Common::FloorStats (the [floor] line: GPU thread proc / empty /
+// blocked, rec-thread, the GPU's busy time with KYTY_GPU_TIME, waits, draws / dispatches), RtCost's running totals (the
+// [rt-cost] passes) and the process's RAM / page faults (the [mem-census] source). A sampler thread runs only while the
+// panel is shown (4 times a second, deltas of counters that are kept anyway); closed, the cost is one relaxed load per
+// overlay draw. Per frame = per flip the game asked for (FlipQueue::Reserve), so the numbers match the log's ms/f.
+namespace ProfPanel {
+using Clock = std::chrono::steady_clock;
+constexpr int   kHist = 240; // 60 s at 4 samples a second
+struct Line {
+	std::string name, value;
+	ImU32       color;
+};
+std::mutex         g_pm;
+std::vector<Line>  g_lines;
+std::vector<float> g_h_game, g_h_gput, g_h_rec, g_h_gpu; // ms per frame, oldest first
+std::atomic<bool>  g_shown {false}, g_started {false};
+
+std::string Fmt(const char* f, ...) {
+	char    text[256];
+	va_list args;
+	va_start(args, f);
+	std::vsnprintf(text, sizeof(text), f, args);
+	va_end(args);
+	return text;
+}
+void Push(std::vector<float>& h, float v) {
+	if (h.size() >= kHist) h.erase(h.begin());
+	h.push_back(v);
+}
+ImU32 MsColor(double ms) {
+	return ms < 12.0 ? IM_COL32(50, 205, 50, 255) : ms < 16.7 ? IM_COL32(255, 215, 0, 255) : ms < 33.3 ? IM_COL32(255, 165, 0, 255) : IM_COL32(255, 60, 40, 255);
+}
+
+void Sampler() {
+	auto& c = Common::FloorStats::Get();
+	enum { kFlips, kGpu, kProc, kEmpty, kBlocked, kCmd, kRec, kDrain, kGwait, kRing, kPwait, kPsync, kRbGpu, kRbGame, kSync,
+	       kAmmWait, kExpand, kCompMs, kDraws, kDisp, kCb, kHeld, kRtCpu, kRtGpu, kRtN, kN };
+	const auto read = [&](uint64_t* v) {
+		const std::atomic<uint64_t>* f[] = {&c.flip_requests, &c.gpu_busy_ns, &c.thread_process_ns, &c.thread_empty_ns, &c.thread_blocked_ns,
+		                                    &c.thread_command_ns, &c.record_busy_ns, &c.record_drain_ns, &c.gpu_wait_ns, &c.ring_wait_ns,
+		                                    &c.pipe_wait_ns, &c.pipe_sync_ns, &c.readback_gpu_ns, &c.readback_game_ns, &c.sync_ns,
+		                                    &c.amm_wait_ns, &c.expand_ns, &c.compile_ns, &c.draws, &c.dispatches, &c.cmd_buffers,
+		                                    &c.flip_held, &Libs::Graphics::RtCost::g_total_cpu_ns, &Libs::Graphics::RtCost::g_total_gpu_ns,
+		                                    &Libs::Graphics::RtCost::g_total_passes};
+		static_assert(std::size(f) == kN);
+		for (int i = 0; i < kN; i++) v[i] = f[i]->load(std::memory_order_relaxed);
+	};
+	uint64_t   before[kN] {};
+	bool       have = false;
+	Clock::time_point at {};
+	uint64_t   faults_before = 0;
+	for (;;) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(250));
+		if (!g_shown.load(std::memory_order_relaxed)) {
+			have = false;
+			continue;
+		}
+		uint64_t v[kN], d[kN];
+		read(v);
+		const auto now = Clock::now();
+		for (int i = 0; i < kN; i++) d[i] = v[i] - before[i], before[i] = v[i];
+		const double secs = std::chrono::duration<double>(now - at).count();
+		at = now;
+		uint64_t faults = 0;
+		double   ws_mb = 0, priv_mb = 0, ram_used = 0, ram_total = 0;
+#if defined(_WIN32)
+		PROCESS_MEMORY_COUNTERS_EX pmc {};
+		if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc)) != 0) {
+			faults = pmc.PageFaultCount, ws_mb = pmc.WorkingSetSize / 1048576.0, priv_mb = pmc.PrivateUsage / 1048576.0;
+		}
+		MEMORYSTATUSEX ms {};
+		ms.dwLength = sizeof(ms);
+		if (GlobalMemoryStatusEx(&ms) != 0) ram_total = ms.ullTotalPhys / 1073741824.0, ram_used = (ms.ullTotalPhys - ms.ullAvailPhys) / 1073741824.0;
+#endif
+		const uint64_t dfaults = faults - faults_before;
+		faults_before          = faults;
+		if (!have) {
+			have = true;
+			continue;
+		}
+		const double fr  = d[kFlips] != 0 ? static_cast<double>(d[kFlips]) : 0.0;
+		const auto   pf  = [&](int i) { return fr > 0 ? static_cast<double>(d[i]) * 1e-6 / fr : 0.0; }; // ns -> ms per frame
+		const auto   nf  = [&](int i) { return fr > 0 ? static_cast<double>(d[i]) / fr : 0.0; };
+		const double game = fr > 0 ? secs * 1000.0 / fr : 0.0;
+		const double gput = pf(kProc), rec = pf(kRec), gpu = pf(kGpu);
+		std::vector<Line> L;
+		const ImU32 name = IM_COL32(150, 150, 150, 255), white = IM_COL32(235, 235, 235, 255), dim = IM_COL32(160, 165, 170, 255);
+		L.push_back({"Juego", fr > 0 ? Fmt("%.2f ms/f  (%.0f fps)", game, fr / secs) : std::string(I18n::T("sin fotogramas")), MsColor(game)});
+		L.push_back({"Hilo GPU", Fmt("%.2f ms/f  vacio %.2f  bloq %.2f", gput, pf(kEmpty), pf(kBlocked)), MsColor(gput)});
+		// The GPU thread's top phases (all inside proc): the four biggest.
+		struct Ph { const char* n; double ms; };
+		Ph ph[] = {{"gpu-wait", pf(kGwait)}, {"drain", pf(kDrain)}, {"pipe-wait", pf(kPwait)}, {"pipe-sync", pf(kPsync)},
+		           {"readback", pf(kRbGpu)}, {"syncwalk", pf(kSync)}, {"ring", pf(kRing)}, {"expand", pf(kExpand)}, {"cmd", pf(kCmd)}};
+		std::sort(std::begin(ph), std::end(ph), [](const Ph& a, const Ph& b) { return a.ms > b.ms; });
+		std::string top;
+		for (int i = 0; i < 4; i++) if (ph[i].ms >= 0.01) top += Fmt("%s%s %.2f", top.empty() ? "" : "  ", ph[i].n, ph[i].ms);
+		L.push_back({"  fases", top.empty() ? std::string("-") : top, dim});
+		L.push_back({"Rec-thread", Fmt("%.2f ms/f", rec), MsColor(rec)});
+		L.push_back({"GPU", d[kGpu] != 0 ? Fmt("%.2f ms/f", gpu) : std::string("n/d (KYTY_GPU_TIME=1)"), d[kGpu] != 0 ? MsColor(gpu) : dim});
+		if (d[kRtN] != 0) L.push_back({"RT", Fmt("%.1f pases/f  CPU %.2f  GPU %.2f ms/f", nf(kRtN), pf(kRtCpu), pf(kRtGpu)), white});
+		L.push_back({"Esperas", Fmt("juego-readback %.2f  amm %.2f  retenidos %.1f/f", pf(kRbGame), pf(kAmmWait), nf(kHeld)), white});
+		L.push_back({"Trabajo", Fmt("draws %.0f  dispatch %.0f  cb %.0f /f", nf(kDraws), nf(kDisp), nf(kCb)), white});
+		if (d[kCompMs] != 0) L.push_back({"Shaders", Fmt("%.0f ms compilando", d[kCompMs] * 1e-6), IM_COL32(255, 165, 0, 255)});
+		L.push_back({"RAM", Fmt("proc %.0f MB (privada %.0f)  sistema %.1f/%.1f GB", ws_mb, priv_mb, ram_used, ram_total), white});
+		L.push_back({"Fallos pag.", Fmt("%.0f/s", secs > 0 ? dfaults / secs : 0.0), dfaults / std::max(secs, 0.001) > 20000 ? IM_COL32(255, 165, 0, 255) : white});
+		(void)name;
+		std::scoped_lock lock(g_pm);
+		g_lines = std::move(L);
+		if (fr > 0) Push(g_h_game, static_cast<float>(game)), Push(g_h_gput, static_cast<float>(gput)), Push(g_h_rec, static_cast<float>(rec)),
+		            Push(g_h_gpu, static_cast<float>(gpu));
+	}
+}
+
+bool Shown() {
+	return g_shown.load(std::memory_order_relaxed);
+}
+void Toggle() {
+	const bool on = !g_shown.load();
+	if (on) {
+		std::scoped_lock lock(g_pm);
+		g_lines.clear(), g_h_game.clear(), g_h_gput.clear(), g_h_rec.clear(), g_h_gpu.clear();
+	}
+	g_shown = on;
+	if (on && !g_started.exchange(true)) std::thread(Sampler).detach();
+}
+
+void Draw(float width, float height) {
+	if (!g_shown.load(std::memory_order_relaxed)) return;
+	std::vector<Line>  L;
+	std::vector<float> hg, ht, hr, hp;
+	{
+		std::scoped_lock lock(g_pm);
+		L = g_lines, hg = g_h_game, ht = g_h_gput, hr = g_h_rec, hp = g_h_gpu;
+	}
+	if (L.empty()) L.push_back({"", I18n::T("Cargando..."), IM_COL32(255, 165, 0, 255)});
+	const float S = std::clamp(height / 1080.0f, 1.0f, 2.5f);
+	ImFont*     f = ImGui::GetFont();
+	const float px = std::round(15 * S), title_px = std::round(17 * S), small_px = std::round(11 * S), pad = std::round(10 * S);
+	const float row_h = std::ceil(px * 1.2f), name_w = std::round(96 * S);
+	float       val_w = std::round(300 * S);
+	for (const auto& l: L) val_w = std::max(val_w, f->CalcTextSizeA(px, FLT_MAX, 0, l.value.c_str()).x);
+	const float W = std::min(name_w + val_w + 2 * pad, width * 0.45f), graph_h = std::round(110 * S);
+	const float x0 = std::round(14 * S), y0 = std::round(14 * S);
+	const float H  = pad + title_px * 1.5f + row_h * static_cast<float>(L.size()) + pad + graph_h + small_px * 1.6f + pad;
+	auto*       dl = ImGui::GetForegroundDrawList();
+	dl->AddRectFilled({x0, y0}, {x0 + W, y0 + H}, Style::Col(Style::kPanel), 6 * S);
+	dl->AddRectFilled({x0, y0}, {x0 + 4 * S, y0 + H}, Style::Col(Style::kAmber), 6 * S, ImDrawFlags_RoundCornersLeft);
+	dl->AddRect({x0, y0}, {x0 + W, y0 + H}, Style::Col(Style::kSteelDark), 6 * S);
+	float y = y0 + pad;
+	dl->AddText(f, title_px, {x0 + pad + 4 * S, y}, Style::Col(Style::kAmber), I18n::T("PERFILADOR (F10)"));
+	y += title_px * 1.5f;
+	const ImVec4 clip {x0, y0, x0 + W - pad * 0.5f, y0 + H};
+	for (const auto& l: L) {
+		dl->AddText(f, px, {x0 + pad + 4 * S, y}, Style::Col(Style::kTextDim), I18n::T(l.name.c_str()), nullptr, 0, &clip);
+		dl->AddText(f, px, {x0 + pad + 4 * S + name_w, y}, l.color, l.value.c_str(), nullptr, 0, &clip);
+		y += row_h;
+	}
+	y += pad * 0.5f;
+	// The graph: ms per frame of the last 60 s, 40 ms at the top, 8.3 / 16.7 / 33.3 lines.
+	const float gx = x0 + pad + 4 * S, gw = W - 2 * pad - 4 * S, gy = y, top = 40.0f;
+	dl->AddRectFilled({gx, gy}, {gx + gw, gy + graph_h}, Style::Col(Style::kBlack, 0.6f));
+	for (float ms: {8.3f, 16.7f, 33.3f}) {
+		const float ly = gy + graph_h - ms / top * graph_h;
+		dl->AddLine({gx, ly}, {gx + gw, ly}, IM_COL32(70, 70, 70, 255));
+		dl->AddText(f, small_px, {gx + 2, ly - small_px}, IM_COL32(120, 120, 120, 255), Fmt("%.1f", ms).c_str());
+	}
+	const auto line = [&](const std::vector<float>& h, ImU32 col) {
+		if (h.size() < 2) return;
+		const float step = gw / static_cast<float>(kHist - 1), xs = gx + gw - static_cast<float>(h.size() - 1) * step;
+		for (size_t i = 1; i < h.size(); i++) {
+			const float y1 = gy + graph_h - std::min(h[i - 1], top) / top * graph_h, y2 = gy + graph_h - std::min(h[i], top) / top * graph_h;
+			dl->AddLine({xs + static_cast<float>(i - 1) * step, y1}, {xs + static_cast<float>(i) * step, y2}, col, 1.6f * S);
+		}
+	};
+	const ImU32 cg = IM_COL32(235, 235, 235, 255), ct = Style::Col(Style::kAmber), cr = IM_COL32(0, 191, 255, 255), cp = IM_COL32(220, 60, 50, 255);
+	line(hp, cp), line(hr, cr), line(ht, ct), line(hg, cg);
+	y = gy + graph_h + small_px * 0.3f;
+	float lx = gx;
+	for (auto [t, col]: {std::pair {I18n::T("Juego"), cg}, {I18n::T("Hilo GPU"), ct}, {"Rec-thread", cr}, {"GPU", cp}}) {
+		dl->AddRectFilled({lx, y + small_px * 0.3f}, {lx + small_px * 0.8f, y + small_px}, col);
+		dl->AddText(f, small_px, {lx + small_px, y}, IM_COL32(170, 170, 170, 255), t);
+		lx += small_px + f->CalcTextSizeA(small_px, FLT_MAX, 0, t).x + small_px;
+	}
+}
+} // namespace ProfPanel
+
 // Rows of the in-game menu: the shared options + the menu's own actions (last tab "Juego").
 std::vector<Tab> InGameTabs() {
 	std::vector<Tab> tabs = BuildTabs(g_settings, g_rt.pc, true);
@@ -2074,6 +2264,11 @@ std::vector<Tab> InGameTabs() {
 	metrics.tip    = T("Muestra u oculta el panel de métricas: FPS, frametime, CPU, GPU, RAM, VRAM y resolución.");
 	metrics.action = [] { MetricsPanel::Toggle(g_launched, g_rt.pc); };
 	game.rows.push_back(metrics);
+	Row prof;
+	prof.label  = T("Perfilador (F10)");
+	prof.tip    = T("Muestra u oculta el perfilador: ms por fotograma del juego, del hilo GPU (y sus fases), del rec-thread y de la GPU, esperas, RAM y una gráfica.");
+	prof.action = [] { ProfPanel::Toggle(); };
+	game.rows.push_back(prof);
 	Row back;
 	back.label  = T("Volver al juego");
 	back.action = [] { SetOpen(false); };
@@ -2201,6 +2396,13 @@ bool OnEvent(const SDL_Event& e) {
 		return true;
 	}
 	if (e.type == SDL_EVENT_KEY_UP && e.key.key == SDLK_F8) return true;
+	// F10: the live profiler (ProfPanel); on the pad, L3 + R3 held is the menu, so the pad toggles it from F1 > Juego.
+	if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_F10) {
+		if (!e.key.repeat) ProfPanel::Toggle();
+		Touch();
+		return true;
+	}
+	if (e.type == SDL_EVENT_KEY_UP && e.key.key == SDLK_F10) return true;
 	if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
 		const bool down = e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
 		if (e.gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_STICK) g_l3 = down;
@@ -2299,7 +2501,7 @@ bool MenuVisible() {
 
 // The menu, or the metrics panel alone (the overlay then draws over every game frame; it does not re-present).
 bool Visible() {
-	return MenuVisible() || MetricsPanel::Shown();
+	return MenuVisible() || MetricsPanel::Shown() || ProfPanel::Shown();
 }
 
 // While open (or closing) the picture moves every frame (sparks, slides): a new revision per ~16 ms makes the overlay
@@ -2328,6 +2530,7 @@ float F1Anim(const std::string& key, float target, float speed, float dt) {
 void Draw(float width, float height, bool precompile_panel) {
 	if (precompile_panel) Precompile::DrawPanel(width, height);
 	MetricsPanel::Draw(width, height);
+	ProfPanel::Draw(width, height);
 	{
 		// [dlss] plan B (wv-main.cpp --sin-dlss): the first 20 s of the game, why DLSS is not on in this run.
 		static const bool     no_dlss = std::getenv("KYTY_WOLV_SIN_DLSS") != nullptr;
