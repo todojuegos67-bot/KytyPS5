@@ -89,6 +89,21 @@ inline bool Enabled() {
 }
 bool OnGpuThread();
 
+// v-gput (12-10): KYTY_GPU_COST=<N> (default 16; 0: off): with KYTY_CPU_COST off, the same phase
+// and scope timers run for one guest frame in every N (switched at the guest flip, on the GPU
+// thread) and every 5 s one [gpu-thread-cost] line prints the heaviest phases' self time in ms per
+// sampled frame. The other N-1 frames pay one relaxed load and a branch per phase, as before.
+inline uint32_t SampleEvery() {
+	static const uint32_t every = [] {
+		if (Enabled()) {
+			return 0u;
+		}
+		const char* value = std::getenv("KYTY_GPU_COST");
+		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 16u;
+	}();
+	return every;
+}
+
 namespace Detail {
 
 [[nodiscard]] inline uint64_t Ticks() noexcept {
@@ -139,12 +154,16 @@ struct ThreadTable {
 	uint64_t  window_cpu_ns[2] {}; // the thread's user and kernel time at the window's start
 	uint64_t  frame_seen = 0;      // the guest frame count this thread last reported (hitch cost)
 	bool      gpu_thread = false;
+	uint64_t  window_live_frames = 0; // g_live_frames at the window's start (KYTY_GPU_COST)
 };
 // v445o (KYTY_TIMERS_CUT, toggle mode "timers"): true while the cut is on and KYTY_CPU_COST is
 // off: Phase's constructor then tests this one byte instead of Enabled()'s guarded static. Set at
 // every guest flip (sync.cpp, PrepareVideoOutFlip); false until the first one. A phase is inactive
 // either way: Enabled() is false whenever this is true.
 inline std::atomic<bool> g_phase_off {false};
+// v-gput: the timers run now (KYTY_CPU_COST=1: always, unless cut; KYTY_GPU_COST: sampled frames).
+inline std::atomic<bool>     g_live {false};
+inline std::atomic<uint64_t> g_live_frames {0}; // sampled guest frames so far
 inline thread_local ThreadTable* t_table          = nullptr;
 inline thread_local uint64_t     t_child_ticks    = 0; // of the phases nested in the open one
 ThreadTable*                     CreateTable();      // timeline.cpp
@@ -212,7 +231,7 @@ inline constexpr const char* ScopeSelfName = "(draw/dispatch own)";
 
 class Scope {
 public:
-	explicit Scope(char kind): m_kind(kind), m_active(Enabled()) {
+	explicit Scope(char kind): m_kind(kind), m_active(Detail::g_live.load(std::memory_order_relaxed)) {
 		if (m_active) {
 			t_hash  = 0;
 			t_kind  = kind;
@@ -251,6 +270,9 @@ private:
 // thread: the GPU thread prints the frame at its next draw or dispatch.)
 void FrameEnd(double frame_ms);
 
+// v-gput: at every guest flip, on the GPU thread: sets g_live for the next frame.
+void AtGuestFlip(bool timers_cut);
+
 // KYTY_CPU_COST=1: GPU-thread time of named phases by the kind of draw or dispatch running ('.':
 // outside any): inclusive ([cpu-phase]) and self time, the phase minus the phases nested in it
 // ([cpu-self]). The inclusive table double counts nested phases; the self times sum to the time
@@ -259,7 +281,7 @@ class Phase {
 public:
 	KYTY_CPU_COST_INLINE explicit Phase(const char* name)
 	    : m_name(name),
-	      m_active(!Detail::g_phase_off.load(std::memory_order_relaxed) && Enabled() && OnGpuThread()) {
+	      m_active(Detail::g_live.load(std::memory_order_relaxed) && OnGpuThread()) {
 		if (m_active) {
 			m_saved_child_ticks   = Detail::t_child_ticks;
 			Detail::t_child_ticks = 0;

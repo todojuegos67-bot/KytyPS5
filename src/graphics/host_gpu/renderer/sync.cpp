@@ -303,6 +303,7 @@ uint64_t PrepareVideoOutFlip(CommandBuffer& buffer, int handle, int index, int f
 	// v445o: the cuts that keep a per-flip state (KYTY_TIMERS_CUT, KYTY_SYNC_STATS_LOCAL).
 	CpuCost::Detail::g_phase_off.store(SyncToggle::TimersCut() && !CpuCost::Enabled(),
 	                                   std::memory_order_relaxed);
+	CpuCost::AtGuestFlip(SyncToggle::TimersCut()); // v-gput: KYTY_GPU_COST sampled frames
 	FoldSyncCounters(); // this thread's per-sync [floor] counts
 	ReportCutHits();
 	QueueShare::FrameEnd();  // KYTY_QUEUE_STATS, [queue-share]: the frame's counts end here

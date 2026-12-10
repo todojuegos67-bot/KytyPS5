@@ -452,11 +452,13 @@ inline bool AsyncWindow() {
 // "hotpath" (v358): KYTY_HOTPATH's exact cuts of per-draw/per-dispatch work that changes no output:
 // no clock reads for stats that are off, no second image pass per dispatch, no driver poll for an
 // operation of the unsubmitted command buffer, no gave-up lookup after a fast-program hit.
-// KYTY_HOTPATH=1: always on; =0 or unset: off (in-run A/B with KYTY_SYNC_TOGGLE_MODE=hotpath).
+// KYTY_HOTPATH=1 or unset: always on (v-gput 12-10: default on; the GPU thread is the wall at
+// ~2,800 dispatches a frame and these cuts change no output); =0: off (in-run A/B with
+// KYTY_SYNC_TOGGLE_MODE=hotpath).
 inline bool HotPath() {
 	static const bool always = [] {
 		const char* value = std::getenv("KYTY_HOTPATH");
-		return value != nullptr && value[0] == '1';
+		return value == nullptr || value[0] != '0';
 	}();
 	return always || (PeriodSeconds() != 0 && (ModeMask() & ModeHotPath) != 0 &&
 	                  State().load(std::memory_order_relaxed));

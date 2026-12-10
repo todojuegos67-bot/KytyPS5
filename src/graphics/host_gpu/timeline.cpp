@@ -302,12 +302,82 @@ ThreadTable* CreateTable() {
 	table->window_ticks = Ticks();
 	table->gpu_thread   = OnGpuThread();
 	table->frame_seen   = g_frame_count.load(std::memory_order_relaxed);
+	table->window_live_frames = g_live_frames.load(std::memory_order_relaxed);
 	ThreadCpuNs(table->window_cpu_ns);
 	t_table = table;
 	return table;
 }
 
+// v-gput: KYTY_GPU_COST's line: self time per sampled frame, heaviest first, then clears the
+// window (phases, costs, kinds) as Report does.
+void SampledReport(ThreadTable& table, std::chrono::steady_clock::time_point now, uint64_t ticks_now) {
+	const double s           = std::chrono::duration<double>(now - table.window_time).count();
+	const double ns_per_tick = NsPerTick(table, now, ticks_now);
+	const auto   live_now    = g_live_frames.load(std::memory_order_relaxed);
+	const auto   frames      = live_now - table.window_live_frames;
+	std::map<RowKey, Row> merged;
+	for (auto& slot: table.phases) {
+		if (slot.name != nullptr && slot.count != 0) {
+			auto& m = merged[{slot.kind != 0 ? slot.kind : '?', std::string_view(slot.name)}];
+			m.count += slot.count;
+			m.self  += slot.self_ticks;
+		}
+		slot.count = slot.ticks = slot.self_ticks = 0;
+	}
+	table.phase_overflow.count = table.phase_overflow.ticks = table.phase_overflow.self_ticks = 0;
+	for (auto& slot: table.costs) {
+		slot = {};
+	}
+	table.cost_overflow = {};
+	table.costs_used    = 0;
+	uint64_t kinds_n = 0;
+	for (size_t i = 0; i < 128; i++) {
+		kinds_n += table.kind_count[i];
+		table.kind_count[i] = table.kind_ticks[i] = 0;
+	}
+	std::vector<std::pair<RowKey, Row>> rows(merged.begin(), merged.end());
+	std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.self > b.second.self; });
+	uint64_t total = 0, wait = 0;
+	for (const auto& [key, row]: rows) {
+		total += row.self;
+		if (key.second.substr(0, 12) == "Thread::Wait") {
+			wait += row.self;
+		}
+	}
+	const double f      = frames != 0 ? static_cast<double>(frames) : 1.0;
+	const double per_f  = ns_per_tick / 1e6 / f; // ticks -> ms per sampled frame
+	std::string  text;
+	char         line[200];
+	std::snprintf(line, sizeof(line),
+	              "[gpu-thread-cost] %.1f s, %llu sampled frames: work %.2f ms/f (waits %.2f), items %.0f/f, "
+	              "records %.0f/f | top self ms/f (kind: D draw, X/I dispatch, '.' outside):",
+	              s, static_cast<unsigned long long>(frames), static_cast<double>(total - wait) * per_f,
+	              static_cast<double>(wait) * per_f, static_cast<double>(kinds_n) / f,
+	              static_cast<double>(table.records) / f);
+	text += line;
+	for (size_t i = 0, shown = 0; i < rows.size() && shown < 14; i++) {
+		if (rows[i].first.second.substr(0, 12) == "Thread::Wait") {
+			continue;
+		}
+		std::snprintf(line, sizeof(line), " %c %.*s %.2f x%.0f |", rows[i].first.first,
+		              static_cast<int>(rows[i].first.second.size()), rows[i].first.second.data(),
+		              static_cast<double>(rows[i].second.self) * per_f, static_cast<double>(rows[i].second.count) / f);
+		text += line;
+		shown++;
+	}
+	text += "\n";
+	table.records            = 0;
+	table.window_time        = now;
+	table.window_ticks       = ticks_now;
+	table.window_live_frames = live_now;
+	std::fputs(text.c_str(), stderr);
+}
+
 void Report(ThreadTable& table) {
+	if (!Enabled()) {
+		SampledReport(table, std::chrono::steady_clock::now(), Ticks());
+		return;
+	}
 	const auto   now       = std::chrono::steady_clock::now();
 	const auto   ticks_now = Ticks();
 	const double s         = std::chrono::duration<double>(now - table.window_time).count();
@@ -452,6 +522,23 @@ void FrameEnd(double frame_ms) {
 	}
 	g_frame_us.store(static_cast<uint64_t>(frame_ms * 1e3), std::memory_order_relaxed);
 	g_frame_count.fetch_add(1, std::memory_order_relaxed);
+}
+
+void AtGuestFlip(bool /*timers_cut*/) {
+	if (Enabled()) {
+		Detail::g_live.store(true, std::memory_order_relaxed); // as before: the cut never applied with KYTY_CPU_COST=1
+		return;
+	}
+	const auto every = SampleEvery();
+	if (every == 0) {
+		return;
+	}
+	static uint64_t flips = 0;
+	const bool      live  = (++flips % every) == 0;
+	if (live) {
+		Detail::g_live_frames.fetch_add(1, std::memory_order_relaxed);
+	}
+	Detail::g_live.store(live, std::memory_order_relaxed);
 }
 
 bool OnGpuThread() {
