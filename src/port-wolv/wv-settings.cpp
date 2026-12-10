@@ -265,6 +265,15 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 	auto env = [&](const std::string& k, const std::string& v) { p.env.emplace_back(k, v); };
 
 	env("KYTY_GAME_SETTINGS", GameSettingsSpec(s));
+	// Saltar intro: the boot movie (movies/BootSequence/BootSequence.movie: logos and notices) ends as soon as it starts,
+	// through the game's own skip (kernel/gameSettingsGuard.cpp, Ghidra notes there). KYTY_WOLV_SKIP_INTRO set before
+	// starting wins over settings.ini.
+	{
+		const char* e    = std::getenv("KYTY_WOLV_SKIP_INTRO");
+		const bool  skip = e != nullptr && *e != 0 ? e[0] != '0' : s.skip_intro;
+		env("KYTY_WOLV_SKIP_INTRO", skip ? "1" : "0");
+		p.notes.push_back(skip ? "Intro saltada (video de arranque del juego)" : "Intro del juego completa (saltar_intro=0)");
+	}
 	env("KYTY_WOLV_RT_OFF_ALL", std::to_string(RtOffLevel())); // with ray_tracing=0: the game's whole RT off (gameSettingsGuard.cpp)
 	if (!s.raytracing)
 		p.notes.push_back(RtOffLevel() == 2 ? "Ray tracing apagado AGRESIVO (KYTY_WOLV_RT_OFF_ALL=2): sin BVH ni pases RT"
@@ -526,6 +535,7 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	str("idioma_juego", &s->game_language);
 	str("idioma_menu", &s->menu_language);
 	boolean("saltar_lanzador", &s->skip_launcher);
+	boolean("saltar_intro", &s->skip_intro);
 	boolean("pantalla_completa", &s->fullscreen);
 	str("tamano_ventana", &s->window_size);
 	str("sincronizacion", &s->present_mode);
@@ -570,7 +580,7 @@ bool SaveSettings(const std::string& path, const Settings& s) {
 	auto b = [](bool x) { return x ? "1" : "0"; };
 	o << "; Marvel's Wolverine PC - ajustes (Wolverine.exe los lee al arrancar)\n";
 	o << "[Juego]\ncarpeta_juego=" << s.game << "\nidioma_juego=" << s.game_language << "\nidioma_menu=" << s.menu_language
-	  << "\nsaltar_lanzador=" << b(s.skip_launcher) << "\n";
+	  << "\nsaltar_lanzador=" << b(s.skip_launcher) << "\nsaltar_intro=" << b(s.skip_intro) << "\n";
 	o << "[Pantalla]\npantalla_completa=" << b(s.fullscreen) << "\ntamano_ventana=" << s.window_size
 	  << "\nsincronizacion=" << s.present_mode << "\nocultar_cursor=" << b(s.hide_cursor) << "\n";
 	o << "[Graficos]\nmodo_grafico=" << s.graphics_mode << "\nmodo_ps5_pro=" << b(s.pro_mode) << "\nray_tracing=" << b(s.raytracing) << "\nresolucion_salida=" << s.output_res

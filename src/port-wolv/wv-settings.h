@@ -100,6 +100,7 @@ struct Settings {
 	std::string game_language = "auto"; // idioma_juego: --console-language (auto: the Windows language)
 	std::string menu_language;         // idioma_menu: es, en (empty: the Windows language)
 	bool        skip_launcher = false; // saltar_lanzador: Wolverine.exe goes straight to the game
+	bool        skip_intro    = true;  // saltar_intro: the game's boot movie skipped (KYTY_WOLV_SKIP_INTRO, gameSettingsGuard.cpp)
 	// [Pantalla]
 	bool        fullscreen   = true;     // pantalla_completa: --fullscreen
 	std::string window_size  = "1920x1080"; // tamano_ventana: --screen-width / --screen-height

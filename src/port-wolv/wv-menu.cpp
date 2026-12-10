@@ -288,6 +288,11 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc, bool in_game, const La
 			t.rows.push_back(r);
 		}
 		t.rows.push_back(BoolRow(T("Saltar el lanzador"), T("Wolverine.exe va directo al juego. Para volver: saltar_lanzador=0 en settings.ini."), &s.skip_launcher));
+		{
+			Row r   = BoolRow(T("Saltar intro"), T("Sin los vídeos de logos y avisos del arranque: directo al menú principal."), &s.skip_intro);
+			r.restart = in_game;
+			t.rows.push_back(r);
+		}
 		if (la != nullptr && la->reset) {
 			Row r;
 			r.label  = T("Restablecer ajustes");

@@ -526,6 +526,71 @@ void Loop() {
 	}
 }
 
+
+// ---- Saltar intro (KYTY_WOLV_SKIP_INTRO=1; launcher "Saltar intro", default yes) ----
+// Ghidra, eboot PPSA03671 v01.001.005 (image base 0):
+//  The boot movie mode is the static object 0x09d251d8 (vtable 0x09105828, built at 0x00e22f56; ModeFullscreenMovie,
+//  string 0x075c8423). Its slot +0x88 (FUN_0229f560) returns "movies/BootSequence/BootSequence.movie" (0x076e963f):
+//  the only movie this mode plays (logos and startup notices); the story cinematics go through Cinematic2 /
+//  FullScreenMovieAction, not through this object.
+//  OnEnter FUN_0229f920 shows the "MENU_BTN_SKIP" prompt (0x076484d1) of the prompt system 0x0a1aa208 with the callback
+//  pair {FUN_0229fd10, this} at 0x0a1aa510 / 0x0a1aa518 and clears this+0xd. FUN_0229fd10 = the player's skip:
+//  `mov byte [rdi+0xd],1`. Update FUN_0229fea0: this+0xd set -> movie entity state (+0x170) = 2 -> stops the prompt
+//  (FUN_0383b580) and asks the next mode (_DAT_09d251b0 = 4). Current mode: _DAT_09d251a8.
+//  So the emulator does what the skip button does: while that callback pair is the live one, this+0xd = 1 (once per
+//  run, only before the first mode change; no game code touched).
+constexpr uint64_t kIntroMode = 0x09d251d8, kIntroSkipCb = 0x0229fd10, kIntroCbPair = 0x0a1aa510;
+constexpr uint64_t kModeCur = 0x09d251a8, kModeReq = 0x09d251b0;
+
+void IntroLoop() {
+	const auto start = std::chrono::steady_clock::now();
+	auto       secs  = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(); };
+	double     seen_at = -1;
+	int32_t    mode_at = -1, req_at = -1;
+	uint32_t   writes  = 0;
+	for (;;) {
+		const double t = secs();
+		if (seen_at < 0 && t > 600) {
+			std::fprintf(stderr, "[intro] el video de arranque no aparecio en 10 min: nada que saltar\n");
+			return;
+		}
+		uint64_t pair[2] {};
+		int32_t  mode = -1, req = -1;
+		const bool live = Read(g_base + kIntroCbPair, pair, sizeof(pair)) && pair[0] == g_base + kIntroSkipCb && pair[1] == g_base + kIntroMode;
+		Get(g_base + kModeCur, &mode);
+		Get(g_base + kModeReq, &req);
+		if (live && seen_at < 0) {
+			seen_at = t;
+			mode_at = mode;
+			req_at  = req;
+			std::fprintf(stderr, "[intro] t=%.1f video de arranque en marcha (BootSequence.movie, modo %d): se salta\n", t, mode);
+		}
+		if (seen_at >= 0) {
+			// Done: the movie mode asked for the next mode (FUN_0229fea0 writes 4), or the mode changed after the skip.
+			if (writes > 0 && ((req == 4 && req_at != 4) || (mode != mode_at && t - seen_at > 1.0))) {
+				std::fprintf(stderr, "[intro] saltado: BootSequence.movie (logos y avisos) en %.1f s, modo %d -> %d, pedido %d (%u escrituras del salto del juego)\n",
+				             t - seen_at, mode_at, mode, req, writes);
+				return;
+			}
+			if (t - seen_at > 20) {
+				std::fprintf(stderr, "[intro] el juego no cambio de modo en 20 s tras el salto (modo %d): se deja seguir\n", mode);
+				return;
+			}
+			const uint8_t one = 1;
+			uint8_t       cur = 0;
+			if (Get(g_base + kIntroMode + 0xd, &cur) && cur == 0 && Write(g_base + kIntroMode + 0xd, &one, 1)) writes++;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(seen_at >= 0 ? 16 : 50));
+	}
+}
+
+void StartIntroSkip() {
+	const char* e = std::getenv("KYTY_WOLV_SKIP_INTRO");
+	const bool  on = e != nullptr && e[0] == '1';
+	std::fprintf(stderr, "[intro] saltar intro: %s\n", on ? "si (KYTY_WOLV_SKIP_INTRO=1)" : "no");
+	if (on) std::thread(IntroLoop).detach();
+}
+
 } // namespace
 
 void SetTargets(const std::string& spec) {
@@ -538,6 +603,13 @@ void SetTargets(const std::string& spec) {
 
 void OnModuleLoaded(const char* name, uint64_t base) {
 	if (name == nullptr || std::strcmp(name, "eboot.bin") != 0) return;
+	{
+		static std::atomic<bool> intro {false};
+		if (!intro.exchange(true)) {
+			g_base = base;
+			StartIntroSkip();
+		}
+	}
 	const char* spec   = std::getenv("KYTY_GAME_SETTINGS");
 	const char* uncap  = std::getenv("KYTY_WOLV_UNCAP");
 	const char* player = std::getenv("KYTY_WOLV_PLAYER");
