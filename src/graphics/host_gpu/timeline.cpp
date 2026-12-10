@@ -355,6 +355,20 @@ void SampledReport(ThreadTable& table, std::chrono::steady_clock::time_point now
 	              static_cast<double>(wait) * per_f, static_cast<double>(kinds_n) / f,
 	              static_cast<double>(table.records) / f);
 	text += line;
+	// v-waits (12-10): the waits broken down by cause (graphicsRun.cpp): WaitEmpty = no guest
+	// submission queued (the guest CPU is the limit), WaitBlocked = every queue's front waits on
+	// a guest label/WAIT_REG_MEM, WaitSrtDownload = a dispatch waits for the host GPU to land SRT
+	// bytes. MasterSemaphore::WaitFor (host GPU fences inside work) stays in the work list.
+	text += " waits:";
+	for (const auto& [key, row]: rows) {
+		if (key.second.substr(0, 12) == "Thread::Wait") {
+			std::snprintf(line, sizeof(line), " %.*s %.2f x%.1f", static_cast<int>(key.second.size() - 12),
+			              key.second.data() + 12, static_cast<double>(row.self) * per_f,
+			              static_cast<double>(row.count) / f);
+			text += line;
+		}
+	}
+	text += " |";
 	for (size_t i = 0, shown = 0; i < rows.size() && shown < 14; i++) {
 		if (rows[i].first.second.substr(0, 12) == "Thread::Wait") {
 			continue;

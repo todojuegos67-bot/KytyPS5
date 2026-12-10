@@ -468,8 +468,9 @@ inline bool HotPath() {
 // KYTY_OBTAIN_MEMO=1: always on.
 inline bool ObtainMemo() {
 	static const bool always = [] {
+		// v-waits (12-10): on by default (KYTY_OBTAIN_MEMO=0: off, then the toggle as before).
 		const char* value = std::getenv("KYTY_OBTAIN_MEMO");
-		return value != nullptr && value[0] == '1';
+		return value == nullptr || value[0] != '0';
 	}();
 	return always || (PeriodSeconds() != 0 && (ModeMask() & ModeObtainMemo) != 0 &&
 	                  State().load(std::memory_order_relaxed));
