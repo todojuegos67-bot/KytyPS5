@@ -310,6 +310,8 @@ public:
 		// v440 M3 (KYTY_RT_CALLABLES): a ray-tracing pipeline of a callable split, traced instead of
 		// dispatched (ray generation group 0, callable i group i + 1), with its shader binding table.
 		bool                              ray_tracing = false;
+		// KYTY_RT_COST (rtCost.h): -1 not looked at yet, 0 not an RT pass, 1 an RT pass (in memory only).
+		int8_t                            rt_cost_kind = -1;
 		vk::StridedDeviceAddressRegionKHR rt_raygen_region {};
 		vk::StridedDeviceAddressRegionKHR rt_callable_region {};
 		vk::Buffer                        rt_sbt_buffer = nullptr;

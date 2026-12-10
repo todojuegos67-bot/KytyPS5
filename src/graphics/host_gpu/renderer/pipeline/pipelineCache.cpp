@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineStats.h"
+#include "graphics/host_gpu/renderer/rtCost.h"
 #include "graphics/host_gpu/renderer/paintDraws.h"
 #include "common/floorStats.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineRecipe.h"
@@ -3258,6 +3259,7 @@ struct PipelineCache::ProgramCache {
 			LOGF("%s SPIR-V words=%" PRIu64 " wave_size=%u\n", options.dump_label,
 			     static_cast<uint64_t>(spirv.size()), options.wave_size);
 		}
+		RtCost::NoteSpirv(options.shader_hash, spirv); // KYTY_RT_COST: BVH-using shaders
 		source.permutations.push_back({
 		    // v425: the specialization the module was made for (a null-buffer match keeps the
 		    // matched permutation's, so a later real buffer of that stride cannot pick it wrongly).

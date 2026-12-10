@@ -19,6 +19,7 @@
 #include "graphics/host_gpu/renderer/syncToggle.h"
 #include "graphics/host_gpu/renderer/gpuProfiler.h"
 #include "graphics/host_gpu/renderer/gpuTiming.h"
+#include "graphics/host_gpu/renderer/rtCost.h"
 #include "graphics/host_gpu/timeline.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
@@ -1651,6 +1652,131 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	                     thread_group_y, thread_group_z, mode);
 }
 
+namespace {
+// KYTY_RT_COST (rtCost.h): CPU and GPU time of the game's RT passes, "[rt-cost]" every 5 s.
+// GPU: a timestamp pair per RT dispatch in a ring of query slots, each reset in the command buffer
+// that writes it and read back later without waiting (a slot still in flight is left for the next
+// look; a full ring skips timing that dispatch, counted as "untimed").
+class RtCostMeter {
+public:
+	static RtCostMeter& Get() {
+		static RtCostMeter meter;
+		return meter;
+	}
+	// Before the dispatch/trace: reserves a slot and writes its first timestamp (-1: not timed).
+	int32_t Begin(GraphicContext& graphics, const CommandRecorder& cmd) {
+		std::lock_guard lock(m_mutex);
+		Poll();
+		if (!m_pool) {
+			if (m_failed) return -1;
+			vk::QueryPoolCreateInfo info {};
+			info.queryType  = vk::QueryType::eTimestamp;
+			info.queryCount = Slots * 2u;
+			m_device        = graphics.device;
+			m_period_ns     = graphics.physical_device_properties.limits.timestampPeriod;
+			if (m_device.createQueryPool(&info, nullptr, &m_pool) != vk::Result::eSuccess) {
+				m_failed = true;
+				return -1;
+			}
+		}
+		if (m_pending == Slots) {
+			m_untimed++;
+			return -1;
+		}
+		const uint32_t slot = (m_first + m_pending) % Slots;
+		m_pending++;
+		m_hash[slot] = 0;
+		cmd.resetQueryPool(m_pool, slot * 2u, 2u);
+		cmd.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, m_pool, slot * 2u);
+		return static_cast<int32_t>(slot);
+	}
+	void End(const CommandRecorder& cmd, int32_t slot, uint64_t hash) {
+		if (slot < 0) return;
+		std::lock_guard lock(m_mutex);
+		m_hash[slot] = hash;
+		cmd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_pool, static_cast<uint32_t>(slot) * 2u + 1u);
+	}
+	void NoteCpu(uint64_t hash, uint64_t ns, bool trace, uint64_t frame) {
+		std::lock_guard lock(m_mutex);
+		m_cpu_ns += ns;
+		m_count++;
+		m_traces += trace ? 1u : 0u;
+		m_shaders[hash].cpu_ns += ns;
+		m_shaders[hash].count++;
+		const auto now = std::chrono::steady_clock::now();
+		if (m_start_frame == 0) {
+			m_start_frame = frame;
+			m_start       = now;
+			std::fprintf(stderr, "[rt-cost] on (KYTY_RT_COST=0 off): first RT pass %016llx (%s)\n",
+			             static_cast<unsigned long long>(hash), trace ? "ray-tracing pipeline" : "compute with BVH");
+			return;
+		}
+		if (now - m_start < std::chrono::seconds(5)) return;
+		Poll();
+		const double seconds = std::chrono::duration<double>(now - m_start).count();
+		const double frames  = static_cast<double>(std::max<uint64_t>(frame - m_start_frame, 1u));
+		std::vector<std::pair<uint64_t, Shader>> top(m_shaders.begin(), m_shaders.end());
+		std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) {
+			return a.second.gpu_ns + a.second.cpu_ns > b.second.gpu_ns + b.second.cpu_ns;
+		});
+		std::string list;
+		for (size_t i = 0; i < top.size() && i < 6u; i++) {
+			list += fmt::format(" {:016x}:n={:.1f},cpu={:.2f}ms,gpu={:.2f}ms", top[i].first, top[i].second.count / frames,
+			                    top[i].second.cpu_ns / 1e6 / frames, top[i].second.gpu_ns / 1e6 / frames);
+		}
+		std::fprintf(stderr,
+		             "[rt-cost] %.1f s, %.0f frames (%.1f fps): per frame RT passes %.1f (traces %.1f), CPU recording %.2f ms, "
+		             "GPU %.2f ms (%llu timed, %llu untimed) | top:%s\n",
+		             seconds, frames, frames / seconds, m_count / frames, m_traces / frames, m_cpu_ns / 1e6 / frames,
+		             m_gpu_ns / 1e6 / frames, static_cast<unsigned long long>(m_timed),
+		             static_cast<unsigned long long>(m_untimed), list.c_str());
+		m_start_frame = frame;
+		m_start       = now;
+		m_cpu_ns = m_gpu_ns = m_count = m_traces = m_timed = m_untimed = 0;
+		m_shaders.clear();
+	}
+
+private:
+	static constexpr uint32_t Slots = 1024;
+	struct Shader {
+		uint64_t count = 0, cpu_ns = 0, gpu_ns = 0;
+	};
+	// Takes the finished slots in order (under m_mutex).
+	void Poll() {
+		while (m_pending != 0 && m_hash[m_first] != 0) {
+			uint64_t   values[4] {};
+			const auto result = m_device.getQueryPoolResults(m_pool, m_first * 2u, 2u, sizeof(values), values,
+			                                                 2u * sizeof(uint64_t),
+			                                                 vk::QueryResultFlagBits::e64 |
+			                                                     vk::QueryResultFlagBits::eWithAvailability);
+			if (result != vk::Result::eSuccess || values[1] == 0 || values[3] == 0) {
+				break; // still in flight
+			}
+			if (values[2] >= values[0]) {
+				const auto ns = static_cast<uint64_t>(static_cast<double>(values[2] - values[0]) * m_period_ns);
+				m_gpu_ns += ns;
+				m_shaders[m_hash[m_first]].gpu_ns += ns;
+				m_timed++;
+			}
+			m_hash[m_first] = 0;
+			m_first         = (m_first + 1u) % Slots;
+			m_pending--;
+		}
+	}
+	std::mutex                             m_mutex;
+	vk::Device                             m_device;
+	vk::QueryPool                          m_pool;
+	bool                                   m_failed    = false;
+	float                                  m_period_ns = 1.0f;
+	uint32_t                               m_first = 0, m_pending = 0;
+	std::array<uint64_t, Slots>            m_hash {};
+	uint64_t                               m_cpu_ns = 0, m_gpu_ns = 0, m_count = 0, m_traces = 0;
+	uint64_t                               m_timed = 0, m_untimed = 0, m_start_frame = 0;
+	std::chrono::steady_clock::time_point  m_start {};
+	std::unordered_map<uint64_t, Shader>   m_shaders;
+};
+} // namespace
+
 void RenderExecutor::DispatchDirectRecord(uint64_t submit_id, CommandBuffer& buffer,
                                           const HW::ComputeShaderInfo& cs_regs,
                                           ShaderComputeInputInfo&      input_info,
@@ -1660,6 +1786,20 @@ void RenderExecutor::DispatchDirectRecord(uint64_t submit_id, CommandBuffer& buf
 	(void)submit_id;
 	const bool use_thread_dimensions = input_info.dispatch_thread_dimensions;
 	const auto& program   = *input_info.stage.program;
+	// KYTY_RT_COST: the recording time of an RT pass (decided after the pipeline lookup).
+	struct RtCostCpu {
+		RenderContext*                        context = nullptr;
+		uint64_t                              hash    = 0;
+		bool                                  rt = false, trace = false;
+		std::chrono::steady_clock::time_point begin = std::chrono::steady_clock::now();
+		~RtCostCpu() {
+			if (!rt) return;
+			const auto ns = static_cast<uint64_t>(
+			    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin).count());
+			RtCostMeter::Get().NoteCpu(hash, ns, trace,
+			                           context->GetGraphics().presented_frames.load(std::memory_order_relaxed));
+		}
+	} rt_cost_cpu;
 	{
 		const CpuCost::Phase notes_phase_("Dispatch::Notes");
 		NoteRunShader(cs_regs.cs_regs.data_addr, program.shader_hash);
@@ -1751,6 +1891,15 @@ void RenderExecutor::DispatchDirectRecord(uint64_t submit_id, CommandBuffer& buf
 	                     ? *static_cast<ComputePipeline*>(delta->pipeline)
 	                     : m_context.GetPipelineCache().GetComputePipeline(input_info, compute_program);
 	pipeline_phase_.reset();
+	if (RtCost::Enabled()) {
+		if (pipeline.rt_cost_kind < 0) {
+			pipeline.rt_cost_kind = static_cast<int8_t>(pipeline.ray_tracing || RtCost::UsesBvh(program.shader_hash) ? 1 : 0);
+		}
+		rt_cost_cpu.rt      = pipeline.rt_cost_kind > 0;
+		rt_cost_cpu.trace   = pipeline.ray_tracing;
+		rt_cost_cpu.hash    = program.shader_hash;
+		rt_cost_cpu.context = &m_context;
+	}
 	if (delta != nullptr && delta->pipeline != static_cast<void*>(&pipeline)) {
 		// KYTY_DISPATCH_DELTA_VERIFY: the lookup the delta path leaves out gave another pipeline.
 		std::fprintf(stderr, "[dispatch-delta-verify] %016llx: the base's pipeline is not the lookup's\n",
@@ -2010,6 +2159,7 @@ void RenderExecutor::DispatchDirectRecord(uint64_t submit_id, CommandBuffer& buf
 				             static_cast<uint64_t>(cs_regs.cs_regs.data_addr), program.shader_hash);
 			}
 		}
+		const int32_t rt_cost_slot = rt_cost_cpu.rt ? RtCostMeter::Get().Begin(m_context.GetGraphics(), vk_buffer) : -1;
 		if (pipeline.ray_tracing) {
 			const uint64_t threads = uint64_t {std::max(input_info.threads_num[0], 1u)} *
 			                         std::max(input_info.threads_num[1], 1u) * std::max(input_info.threads_num[2], 1u);
@@ -2122,6 +2272,7 @@ void RenderExecutor::DispatchDirectRecord(uint64_t submit_id, CommandBuffer& buf
 		} else {
 			vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
 		}
+		RtCostMeter::Get().End(vk_buffer, rt_cost_slot, program.shader_hash);
 		RtSnap::BufferProbeAfterDispatch(m_context, program.shader_hash, bindings, cs_regs.cs_user_sgpr.value,
 		                                 cs_regs.cs_user_sgpr.count);
 		if (RtSnap::Enabled()) {
