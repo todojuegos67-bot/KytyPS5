@@ -1328,16 +1328,65 @@ private:
 	}
 #endif
 
+	// [dlss] Streamline (DLSS super resolution --pssr-upscaler DLSS, or DLSS frame generation KYTY_FRAMEGEN_BACKEND=dlssg):
+	// NVIDIA's NGX / optical-flow interop reserves ~44 GiB of host address space BELOW 1 TiB while vkCreateDevice runs.
+	// The guest reservation took 0x10_0000_0000..0xfc_0000_0000 whole, so the driver returned VK_ERROR_INITIALIZATION_FAILED
+	// (Streamline wrapper.cpp:969, RTX 5080, log dlss-createdevice-fail.log; the same device without Streamline: ok).
+	// Demon's Souls' fix (tj/tirones-gpu memoryAddressSpace.inc, issues #32/#45): the guest's user range stops at
+	// 0x80_0000_0000 and 64 GiB right above it stay free until the device is made (ReleaseFrameGenAddressHole).
+	// KYTY_RESERVE_CEILING=<hex> overrides the ceiling (0 = none).
+	static bool StreamlineWanted() {
+		if (Config::Ps5ProEnabled() && Config::GetPssrUpscaler() == Config::PssrUpscaler::DLSS) return true;
+		const char* backend = std::getenv("KYTY_FRAMEGEN_BACKEND");
+		return backend != nullptr && std::strcmp(backend, "dlssg") == 0;
+	}
+
+public:
+	static constexpr uint64_t FrameGenHoleSize = 64ull << 30u;
+	void*                     m_frame_gen_hole = nullptr;
+	void                      ReleaseFrameGenHole() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		if (m_frame_gen_hole != nullptr) {
+			VirtualFree(m_frame_gen_hole, 0, MEM_RELEASE);
+			std::fprintf(stderr, "[dlss] hueco de direcciones para Streamline/NGX liberado: 0x%016" PRIx64 " (+64 GiB)\n",
+			             reinterpret_cast<uint64_t>(m_frame_gen_hole));
+			m_frame_gen_hole = nullptr;
+		}
+#endif
+	}
+
+private:
 	void ReserveGuestRegions() {
+		uint64_t user_end = HOST_USER_MAX + 1u;
+		uint64_t ceiling  = 0;
+		if (const char* value = std::getenv("KYTY_RESERVE_CEILING"); value != nullptr && *value != '\0') {
+			ceiling = std::strtoull(value, nullptr, 16);
+		} else if (StreamlineWanted()) {
+			ceiling = 0x8000000000ull;
+		}
+		if (ceiling != 0) user_end = std::clamp<uint64_t>(ceiling, HOST_USER_MIN + 0x1000000000ull, user_end);
 		const std::array<std::pair<uint64_t, uint64_t>, 3> regions {{
 		    {HOST_SYSTEM_MANAGED_MIN, HOST_SYSTEM_RESERVED_MAX + 1u},
-		    {HOST_USER_MIN, HOST_USER_MAX + 1u},
+		    {HOST_USER_MIN, user_end},
 		    {kExtendedMemoryBase, kExtendedMemoryBase + kExtendedMemorySize},
 		}};
+		if (ceiling != 0) {
+			std::fprintf(stderr, "[dlss] espacio del invitado: rango de usuario hasta 0x%016" PRIx64
+			                     " (techo para Streamline/NGX%s), el resto bajo 1 TiB queda libre para el driver\n",
+			             user_end, StreamlineWanted() ? "" : ", KYTY_RESERVE_CEILING");
+		}
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		constexpr uint64_t MinimumRegionSize = 0x1000000;
 		const auto         process           = GetCurrentProcess();
+		if (StreamlineWanted() && user_end <= (uint64_t {1} << 40u) - FrameGenHoleSize) {
+			const char* hole = std::getenv("KYTY_FG_ADDRESS_HOLE");
+			if (hole == nullptr || *hole != '0') {
+				m_frame_gen_hole = VirtualAlloc(reinterpret_cast<void*>(user_end), FrameGenHoleSize, MEM_RESERVE, PAGE_NOACCESS);
+				std::fprintf(stderr, "[dlss] hueco de 64 GiB sobre el invitado reservado hasta vkCreateDevice: %s\n",
+				             m_frame_gen_hole != nullptr ? "si" : "no (ocupado)");
+			}
+		}
 		for (const auto& [guest_start, guest_end]: regions) {
 			auto next_addr = guest_start;
 			while (next_addr < guest_end) {

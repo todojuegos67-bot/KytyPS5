@@ -2190,8 +2190,15 @@ bool Visible() {
 
 // While open (or closing) the picture moves every frame (sparks, slides): a new revision per ~16 ms makes the overlay
 // redraw even when the game itself is not presenting. Closed: the plain counter (nothing changes).
+// [dlss] plan B notice: shown until this tick (Draw sets it at its first call; Revision redraws meanwhile).
+static std::atomic<uint64_t> g_no_dlss_notice_until {
+    std::getenv("KYTY_WOLV_SIN_DLSS") != nullptr ? ~uint64_t {0} / 2u : 0u};
+
 uint64_t Revision() {
 	const uint64_t r = g_revision.load(std::memory_order_relaxed);
+	// [dlss] plan B notice (Draw): redrawn once a second for its 21 s so it appears and goes away.
+	if (!MenuVisible() && g_no_dlss_notice_until.load(std::memory_order_relaxed) + 1000u > SDL_GetTicks())
+		return r + (SDL_GetTicks() / 1000u) * 2u + 1u;
 	if (!MenuVisible()) return r; // the metrics panel alone: redrawn with the game's own frames, no extra presents
 	return r + (SDL_GetTicks() / 16u) * 2u + 1u;
 }
@@ -2207,6 +2214,24 @@ float F1Anim(const std::string& key, float target, float speed, float dt) {
 void Draw(float width, float height, bool precompile_panel) {
 	if (precompile_panel) Precompile::DrawPanel(width, height);
 	MetricsPanel::Draw(width, height);
+	{
+		// [dlss] plan B (wv-main.cpp --sin-dlss): the first 20 s of the game, why DLSS is not on in this run.
+		static const bool     no_dlss = std::getenv("KYTY_WOLV_SIN_DLSS") != nullptr;
+		static const uint64_t since   = SDL_GetTicks();
+		static const bool     armed   = no_dlss && (g_no_dlss_notice_until.store(since + 20000u), true);
+		(void)armed;
+		if (no_dlss && SDL_GetTicks() - since < 20000u) {
+			ImDrawList* dl   = ImGui::GetForegroundDrawList();
+			const float px   = std::max(18.0f, height / 45.0f);
+			const char* line = "DLSS no se pudo iniciar (el driver rechazo el dispositivo Vulkan con Streamline). "
+			                   "Esta partida usa FSR 4 / PSSR lineal. Detalles en wolverine.log ([dlss]).";
+			const ImVec2 at(px, px);
+			const ImVec2 sz = ImGui::GetFont()->CalcTextSizeA(px, width - 2.0f * px, width - 2.0f * px, line);
+			dl->AddRectFilled(ImVec2(at.x - 10.0f, at.y - 8.0f), ImVec2(at.x + sz.x + 10.0f, at.y + sz.y + 8.0f),
+			                  IM_COL32(20, 0, 0, 210), 6.0f);
+			dl->AddText(ImGui::GetFont(), px, at, IM_COL32(255, 190, 60, 255), line, nullptr, width - 2.0f * px);
+		}
+	}
 	const uint64_t now  = SDL_GetTicks();
 	const bool     open = g_open.load();
 	if (!open && !Closing(now)) return; // closed: nothing at all

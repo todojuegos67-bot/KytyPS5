@@ -18,6 +18,9 @@ namespace Libs::LibKernel::Memory {
 
 void Initialize();
 void Shutdown();
+// [dlss] With Streamline: the 64 GiB held free above the guest since start-up, released right before the Vulkan
+// device is made (NGX/optical flow reserve there). Nothing without it.
+void ReleaseFrameGenAddressHole();
 
 struct Lifecycle {
 	static constexpr const char* name       = "Memory";

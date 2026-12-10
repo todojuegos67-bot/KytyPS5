@@ -112,6 +112,44 @@ static bool StreamlineLoaderLoaded() {
 #endif
 }
 
+// [dlss] vkCreateDevice refused under Streamline: the instance and the window's surface already belong to
+// sl.interposer.dll, so the device cannot be made again without it in this process. Never hang: the port's exe is
+// started again with --directo --sin-dlss (wv-main.cpp: this run's upscaler DLSS -> FSR 4 / lineal, DLSS frame
+// generation -> off, settings.ini untouched, notice on screen) and this process ends at once. Without the port's
+// relaunch (KYTY_WOLV_DLSS_FALLBACK=0) it ends with the error box as before.
+static void StreamlineDeviceFallback() {
+	std::fprintf(stderr, "[dlss] 5/6 FALLO: vkCreateDevice rechazado bajo Streamline (sl.interposer.dll). Causa habitual: "
+	                     "espacio de direcciones bajo 1 TiB que NGX/flujo optico reservan, o el driver. Plan B: el juego se "
+	                     "relanza SIN Streamline (FSR 4 o PSSR lineal) con aviso en pantalla\n");
+	std::fflush(stderr);
+	std::printf("[dlss] 5/6 FALLO vkCreateDevice con Streamline: relanzando sin DLSS\n");
+	std::fflush(stdout);
+#ifdef _WIN32
+	const char* sw = std::getenv("KYTY_WOLV_DLSS_FALLBACK");
+	if (sw != nullptr && sw[0] == '0') return;
+	if (std::getenv("KYTY_WOLV_SIN_DLSS") != nullptr) return; // already the fallback run: no loop
+	if (std::getenv("KYTY_WOLV_PORT_EXE") == nullptr) return;  // not the port's Wolverine.exe (its own arguments)
+	wchar_t exe[MAX_PATH] {};
+	if (GetModuleFileNameW(nullptr, exe, MAX_PATH) == 0) return;
+	std::wstring dir = exe;
+	if (const auto slash = dir.find_last_of(L"\\/"); slash != std::wstring::npos) dir.resize(slash);
+	std::wstring        command = L"\"" + std::wstring(exe) + L"\" --directo --sin-dlss";
+	STARTUPINFOW        si {};
+	PROCESS_INFORMATION pi {};
+	si.cb = sizeof(si);
+	if (CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, 0, nullptr, dir.c_str(), &si, &pi)) {
+		CloseHandle(pi.hThread);
+		CloseHandle(pi.hProcess);
+		std::fprintf(stderr, "[dlss] plan B: proceso nuevo sin Streamline lanzado; este termina (codigo 3)\n");
+		std::fflush(stderr);
+		Sleep(400); // the port's log pipe copies the last lines
+		TerminateProcess(GetCurrentProcess(), 3);
+	}
+	std::fprintf(stderr, "[dlss] plan B: CreateProcess fallo (%lu)\n", GetLastError());
+	std::fflush(stderr);
+#endif
+}
+
 static bool HasExtension(const std::vector<vk::ExtensionProperties>& extensions, const char* name) {
 	return std::any_of(extensions.begin(), extensions.end(),
 	                   [name](const auto& ext) { return strcmp(ext.extensionName, name) == 0; });
@@ -1305,6 +1343,8 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 		std::fprintf(stderr, "[device] vkCreateDevice: calling\n");
 		std::fflush(stderr);
 	}
+	// [dlss] The address space NGX / optical flow reserve below 1 TiB as the device is made (memoryAddressSpace.inc).
+	if (StreamlineLoaderLoaded()) LibKernel::Memory::ReleaseFrameGenAddressHole();
 	auto result = physical_device.createDevice(&create_info, nullptr, &device);
 	std::fprintf(stderr, "[device] vkCreateDevice: returned %s\n", vk::to_string(result).c_str());
 	std::fflush(stderr);
@@ -1919,6 +1959,7 @@ void WindowContext::CreateVulkan() {
 	}
 
 	graphic_ctx.device = VulkanCreateDevice(graphic_ctx, device_extensions, surface);
+	if (graphic_ctx.device == nullptr && StreamlineLoaderLoaded()) StreamlineDeviceFallback();
 	if (graphic_ctx.device == nullptr) {
 		EXIT("Could not create device");
 	}

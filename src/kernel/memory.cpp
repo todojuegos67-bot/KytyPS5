@@ -2,6 +2,7 @@
 #include "loader/systemContent.h"
 
 #include "common/assert.h"
+#include "common/proConfig.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
@@ -1990,6 +1991,10 @@ static bool SelfTestSub64SharedPlaceholderAlias() {
 }
 
 static bool ReplaceFixedRangeWithReserved(uint64_t start, uint64_t size);
+
+void ReleaseFrameGenAddressHole() {
+	if (g_guest_address_space != nullptr) g_guest_address_space->ReleaseFrameGenHole();
+}
 
 void Initialize() {
 	g_flexible_memory_size_frozen = true;

@@ -340,9 +340,11 @@ int wmain(int argc, wchar_t* argv[]) {
 
 	bool direct      = settings.skip_launcher;
 	bool sl_relaunch = false; // this process is the fresh one started for Streamline (below)
+	bool no_dlss     = false; // [dlss] plan B: the device was refused under Streamline (vulkanWindow.cpp)
 	for (int i = 1; i < argc; i++) {
 		if (std::wcscmp(argv[i], L"--directo") == 0) direct = true;
 		if (std::wcscmp(argv[i], L"--sl-relanzado") == 0) sl_relaunch = true;
+		if (std::wcscmp(argv[i], L"--sin-dlss") == 0) no_dlss = true;
 	}
 	bool launcher_shown = false;
 	if (!direct || !WvIsGame(settings.game)) {
@@ -351,6 +353,20 @@ int wmain(int argc, wchar_t* argv[]) {
 	}
 	if (!WvIsGame(settings.game)) return 1;
 	Port::SaveSettings(rt.ini_path, settings);
+	if (no_dlss) {
+		// [dlss] plan B, this run only (settings.ini keeps DLSS): the previous process could not make the Vulkan device
+		// under Streamline. Upscaler DLSS -> FSR 4 (BuildLaunch drops to PSSR lineal where FSR 4 is not available),
+		// DLSS frame generation -> off. No Streamline in this process, the notice on screen (wv-menu.cpp).
+		const std::string before_up = settings.upscaler, before_fg = settings.framegen;
+		if (settings.upscaler == "dlss") settings.upscaler = "fsr4";
+		if (settings.framegen == "dlss") settings.framegen = "no";
+		WvSetEnv("KYTY_WOLV_SIN_DLSS", "1");
+		std::ofstream log(exe_dir / L"wolverine-dlss.txt", std::ios::app);
+		log << "[dlss] plan B (--sin-dlss): vkCreateDevice fallo con Streamline; reescalador " << before_up << " -> "
+		    << settings.upscaler << ", generacion de fotogramas " << before_fg << " -> " << settings.framegen
+		    << " (solo esta partida; settings.ini sin cambios)\n";
+	}
+	WvSetEnv("KYTY_WOLV_PORT_EXE", "1");
 	{
 		// [dlss] Demon's Souls' ds-main.cpp (ds-pc-port29/38): Streamline (sl.interposer as the Vulkan loader, its nvapi
 		// redirect, Reflex, NGX) must be the FIRST graphics in its process. The launcher's SDL renderer (SDL_CreateRenderer:
