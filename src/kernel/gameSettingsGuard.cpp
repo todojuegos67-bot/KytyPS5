@@ -200,9 +200,14 @@ constexpr size_t kRtCount = sizeof(kRtFields) / sizeof(kRtFields[0]);
 // 0x3b2876d, 0x3d173bc, 0x3edbb00/bd3d, 0x3eff3df/faf9, 0x41437f6, 0x4145eae) gates, together with +0x421, the RT
 // lighting jobs of FUN_03d17380 / FUN_03edbaa0 / FUN_03efe300 / FUN_04142a90 (needs TLAS ready 0x0bea339e) and an
 // extra constant of FUN_03b27ed0 (0x77e5bd4): no game fallback found for it (the PS5 never runs without RT).
+// 10/12 Ghidra: all 8 render readers of +0x44e test (+0x44e | +0x421) [render copy 0xbea2d8e | 0xbea2d61], then
+// !+0x0e5 (0xbea2a25) and !0x9b7c258[+0x58]: +0x44e is a second RT-reflection enable (blended/gloss surfaces next to
+// SSR 0x3d18650 / BlendedRayTracing 0x3d18700), not GI. Sky/probe pick 0x3cc4131: +0x0e5/+0x3f3 give exactly the same
+// branch as the four enables at 0 (0x30/0x38, no TLAS); the 0x2a40/0x2a48 set is chosen by +0x261 bit 0 (0xbeab689),
+// not by RT: there is no hidden "probes instead of RT" path. Level 3 = level 2 without DisableModelInstances* (A/B).
 // Level 1 (Ray tracing = No, default): only RT reflections +0x421 (the game's SSR 0x3d18650 takes over) and RTAO
 // +0x3d0 (SSAO); +0x44e/+0x464 and the BVH stay as the game has them. Level 2 = the old "everything" (black image).
-int      g_rt_off = -1; // -1 not asked, 0 back to the game's values, 1 RT = No (safe set), 2 aggressive
+int      g_rt_off = -1; // -1 not asked, 0 back to the game's values, 1 RT = No (safe set), 2 aggressive, 3 = 2 without DisableModelInstances
 uint8_t  g_rt_orig[kRtCount][2] {};
 bool     g_rt_saved = false;
 uint32_t g_rt_fixes = 0;
@@ -239,7 +244,7 @@ void TakeRt(std::vector<Target>* v) {
 			}
 		}
 		if (it->name == "RT.ApagarTodo") {
-			g_rt_off = it->value == "2" ? 2 : BoolValue(it->value);
+			g_rt_off = it->value == "3" ? 3 : it->value == "2" ? 2 : BoolValue(it->value);
 			it       = v->erase(it);
 		} else {
 			++it;
@@ -292,7 +297,8 @@ void ImposeRt(double t, bool enforce, bool snapshot) {
 	}
 	if (snapshot)
 		std::fprintf(stderr, "[rt] %s: %s (t=%.0f)\n",
-		             g_rt_off == 2   ? "apagado AGRESIVO (KYTY_WOLV_RT_OFF_ALL=2: +0x421 +0x44e +0x464 +0x3d0 y sin instancias BVH)"
+		             g_rt_off == 3   ? "apagado NIVEL 3 (KYTY_WOLV_RT_OFF_ALL=3: +0x421 +0x44e +0x464 +0x3d0 a 0 -> sin BVH/TLAS ni pases RT; instancias BVH SIN tocar)"
+		             : g_rt_off == 2 ? "apagado AGRESIVO (KYTY_WOLV_RT_OFF_ALL=2: +0x421 +0x44e +0x464 +0x3d0 y sin instancias BVH)"
 		             : g_rt_off == 1 ? "apagado seguro (KYTY_WOLV_RT_OFF_ALL=1: reflejos RT +0x421 -> SSR, RTAO +0x3d0 -> SSAO; resto del juego)"
 		                             : "encendido (valores del juego)", all.c_str(), t);
 	if (!changed.empty() && (g_rt_fixes++ < 20 || (g_rt_fixes & 1023) == 0))

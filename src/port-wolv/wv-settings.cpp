@@ -77,6 +77,7 @@ static const char* const kEnvSharpness = "KYTY_UPSCALE_SHARPNESS";
 //  - Types (all_defaults.txt): 08 float (written with a decimal point), 06 int32 / 02 uint32 (whole numbers):
 //    GeometryStreamingBudget uint32, ModelGeomLodStreamInstPercent and MaxInstDestructableShadowCast int32, the rest float.
 // Levels:             Ultra      Alto (PS5 Calidad)  Medio (PS5 Rendimiento)  Bajo (Optimizado)  Minimo (bajos recursos)
+static const char* const kRtQualityImpostor[kLevelCount] = {"1024.0", "1024.0", "768.0", "512.0", "384.0"};
 const char* const kLevelIds[kLevelCount]   = {"ultra", "alto", "medio", "bajo", "minimo"};
 const char* const kLevelNames[kLevelCount] = {"Ultra", "Alto", "Medio", "Bajo", "Mínimo"};
 const ImageRow    kImageRows[kImageRowCount] = {
@@ -116,6 +117,12 @@ const ImageRow    kImageRows[kImageRowCount] = {
     {"alcance_rt_escenario", "Alcance RT del escenario", "Hasta dónde entra el escenario en el ray tracing del juego. Más alto: más detalle, más GPU.",
      {"RayTracingSettings.HibernateRadiusScale", nullptr},
      {"750.0", "500.0", "500.0", "500.0", "500.0"}, {"750", "500", "500", "500", "500"}}, // min = game's 500 (same reason)
+    // Calidad del ray tracing: RayTracingSettings.GlossThreshold (game 0.44; surfaces less glossy than it get no RT reflection
+    // ray: higher = fewer traced pixels) + ImpostorBVHStreamDist (game 1024: distant impostors kept in the BVH) from the
+    // table kRtQualityImpostor (GameSettingsSpec). Never below the BVH minimums (ModelRadiusScale 300 / Hibernate 500).
+    {"calidad_rt", "Calidad del ray tracing", "Cuántas superficies y cuánta distancia traza el RT del juego. Más bajo: menos coste de RT, más FPS.",
+     {"RayTracingSettings.GlossThreshold", nullptr},
+     {"0.40", "0.44", "0.50", "0.58", "0.68"}, {"Ultra", "Alto", "Medio", "Bajo", "Mínimo"}},
     // ---- PerfSpec: the values the game itself changes between Fidelity and Performance ----
     // configs/system/system_PerfSpecs.config (asset 0x813f05645a095881, d/0/config +10238940, 628 bytes, DAT1 51bbb8a5):
     //  kPS5_30 (Fidelity) sets nothing (every field at its default), kPS5_60 (Performance) only GeometryLodScaleMultiplier=0.75.
@@ -218,7 +225,7 @@ const int    kYesNoCount = 2;
 // (every RT enable + models out of the BVH: black 3D image in the user's logs), 0 = only the game's option 80.
 static int RtOffLevel() {
 	const char* e = std::getenv("KYTY_WOLV_RT_OFF_ALL");
-	return e == nullptr ? 1 : e[0] == '0' ? 0 : e[0] == '2' ? 2 : 1;
+	return e == nullptr ? 1 : e[0] == '0' ? 0 : e[0] == '2' ? 2 : e[0] == '3' ? 3 : 1;
 }
 static bool RtOffAll() { return RtOffLevel() != 0; }
 
@@ -243,6 +250,8 @@ std::string GameSettingsSpec(const Settings& s) {
 		const int lv = RowLevel(s, i);
 		for (const char* f: kImageRows[i].fields)
 			if (f != nullptr) out += std::string(out.empty() ? "" : ";") + f + "=" + kImageRows[i].values[lv];
+		if (std::string(kImageRows[i].key) == "calidad_rt")
+			out += std::string(";RayTracingSettings.ImpostorBVHStreamDist=") + kRtQualityImpostor[lv];
 	}
 	// Ray tracing = No takes the game's whole RT out (KYTY_WOLV_RT_OFF_ALL, default 1; 0 = only option 80 as before):
 	// "RT.ApagarTodo" = the RT enables of the game's global view settings (kernel/gameSettingsGuard.cpp, Ghidra notes
@@ -250,7 +259,9 @@ std::string GameSettingsSpec(const Settings& s) {
 	// RayTracingSettings switches that keep the models out of the BVH.
 	if (RtOffAll()) {
 		const bool  agg = RtOffLevel() == 2 && !s.raytracing;
-		const char* v   = s.raytracing ? "0" : agg ? "2" : "1";
+		// Level 3: every RT enable at 0 like level 2 (no BVH/TLAS, no RT pass) but the models stay in the BVH config
+		// (DisableModelInstances* untouched): isolates the black image of level 2.
+		const char* v   = s.raytracing ? "0" : agg ? "2" : RtOffLevel() == 3 ? "3" : "1";
 		out += std::string(out.empty() ? "" : ";") + "RT.ApagarTodo=" + v;
 		// Models out of the BVH only in the aggressive level (with level 1 the game's own value, 0).
 		if (RtOffLevel() == 2) {
@@ -278,7 +289,8 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 	}
 	env("KYTY_WOLV_RT_OFF_ALL", std::to_string(RtOffLevel())); // with ray_tracing=0: the game's whole RT off (gameSettingsGuard.cpp)
 	if (!s.raytracing)
-		p.notes.push_back(RtOffLevel() == 2 ? "Ray tracing apagado AGRESIVO (KYTY_WOLV_RT_OFF_ALL=2): sin BVH ni pases RT"
+		p.notes.push_back(RtOffLevel() == 3 ? "Ray tracing apagado NIVEL 3 (KYTY_WOLV_RT_OFF_ALL=3): sin BVH ni pases RT, modelos sin tocar"
+		                 : RtOffLevel() == 2 ? "Ray tracing apagado AGRESIVO (KYTY_WOLV_RT_OFF_ALL=2): sin BVH ni pases RT"
 		                 : RtOffAll() ? "Ray tracing No: reflejos RT -> SSR y RTAO -> SSAO del juego (resto del RT del juego intacto)"
 		                             : "Ray tracing: solo la opcion 80 del juego (KYTY_WOLV_RT_OFF_ALL=0)");
 	// The game's own modes off: the launcher decides (kernel/gameSettingsGuard.cpp, Ghidra notes there).
