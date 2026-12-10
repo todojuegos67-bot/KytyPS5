@@ -462,6 +462,7 @@ struct Tex {
 	uint32_t              dim = 2;   // (sombras16) 2 o 3 (texturas 3D de los VS2)
 	std::atomic<uint32_t> estado {0}; // 0 nada, 1 pedida, 2 lista, 3 no se puede (nula, formato, ...)
 	std::atomic<uint64_t> vista {0}, muestreador {0};
+	std::atomic<uint32_t> reintento {0}; // (12-10k) busquedas con estado 3: cada 512 se vuelve a pedir
 };
 inline Tex           g_tex[TexN];
 inline std::atomic<uint32_t> g_tex_pedidas {0};
@@ -495,9 +496,12 @@ inline std::atomic<uint64_t> g_tex_rechazadas {0};
 	return w <= 8192u && h <= 8192u;
 }
 // (hilo del juego) La entrada de (T#, S#) si esta lista (vista, muestreador); -1 si no (queda pedida) o no se puede.
-[[nodiscard]] inline int BuscarTex(const uint32_t t[8], const uint32_t s[4], uint64_t& vista, uint64_t& mu, uint32_t dim = 2) {
+// (12-10k) por que -1 (por != nullptr): 1 T#/S# no sano, 2 recien pedida, 3 pedida aun sin resolver, 4 no se puede (el
+// hilo de render no la resolvio: formato, profundidad, sin imagen), 5 tabla llena
+[[nodiscard]] inline int BuscarTex(const uint32_t t[8], const uint32_t s[4], uint64_t& vista, uint64_t& mu, uint32_t dim = 2, int* por = nullptr) {
 	if (!TexSana(t, dim) || ((s[0] >> 9u) & 7u) > 4u) { // (S#: MaxAnisoRatio > 4 hace EXIT en SamplerCache)
 		g_tex_rechazadas.fetch_add(1, std::memory_order_relaxed);
+		if (por != nullptr) *por = 1;
 		return -1;
 	}
 	const uint64_t k = TexClave(t, s, dim);
@@ -514,16 +518,27 @@ inline std::atomic<uint64_t> g_tex_rechazadas {0};
 				e.estado.store(1, std::memory_order_relaxed);
 				e.clave.store(k, std::memory_order_release);
 				g_tex_pedidas.fetch_add(1, std::memory_order_release);
+				if (por != nullptr) *por = 2;
 				return -1;
 			}
 		}
 		if (c != k || std::memcmp(e.t, t, sizeof(e.t)) != 0 || std::memcmp(e.s, s, sizeof(e.s)) != 0 || e.dim != dim) continue;
-		if (e.estado.load(std::memory_order_acquire) != 2) return -1;
+		if (const uint32_t es = e.estado.load(std::memory_order_acquire); es != 2) {
+			if (por != nullptr) *por = es == 3 ? 4 : 3;
+			// (12-10k) 'no se puede' no es para siempre: la imagen puede no estar aun en la cache del emulador cuando se
+			// resolvio (primer uso de la textura en este fotograma) -> cada 512 busquedas se vuelve a pedir.
+			if (es == 3 && (e.reintento.fetch_add(1, std::memory_order_relaxed) & 511u) == 511u) {
+				uint32_t tres = 3;
+				if (e.estado.compare_exchange_strong(tres, 1u, std::memory_order_acq_rel)) g_tex_pedidas.fetch_add(1, std::memory_order_release);
+			}
+			return -1;
+		}
 		vista = e.vista.load(std::memory_order_relaxed);
 		mu    = e.muestreador.load(std::memory_order_relaxed);
 		return static_cast<int>(i);
 	}
 	g_tex_llena.fetch_add(1, std::memory_order_relaxed);
+	if (por != nullptr) *por = 5;
 	return -1;
 }
 

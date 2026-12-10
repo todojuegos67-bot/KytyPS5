@@ -172,7 +172,9 @@ struct Par {
 };
 Par g_par[64];
 std::atomic<uint64_t> g_par_fuera {0}, g_prog_fuera {0};
-std::atomic<bool> g_faltan {false}; // (12-10g) DIBUJO: hay pares sin traducir apuntados (Informe los vuelca)
+std::atomic<bool> g_faltan {false};
+// (12-10k) 'textura' desglosado: 0 dimension no 2D, 1 T#/S# no sano, 2 recien pedida, 3 pedida sin resolver, 4 no se puede, 5 tabla llena, 6 lectura del T#/S#
+std::atomic<uint64_t> g_tex_por[7] {}; // (12-10g) DIBUJO: hay pares sin traducir apuntados (Informe los vuelca)
 // (lista 6) pares de TODAS sus entradas, con su clase: la 6 es casi entera animada/piel, y gen.py necesita su codigo
 // aunque no sea candidata (el DIBUJO nativo de la 6 usa el mismo camino que la 5: Anotar decide entrada por entrada).
 enum Clase6 : uint32_t { C6Estatica = 0, C6Piel, C6Animada, C6Teselado, C6N };
@@ -1141,16 +1143,19 @@ bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, ui
 		tlo[t.sptr] = std::min<uint32_t>(tlo[t.sptr], t.soff), thi[t.sptr] = std::max<uint32_t>(thi[t.sptr], t.soff + 16u);
 	}
 	for (uint32_t p = 0; p <= pr.np; ++p)
-		if (tlo[p] < thi[p] && (thi[p] - tlo[p] > sizeof(tb[p]) || !leer(p, tlo[p], tb[p], thi[p] - tlo[p]))) return m = NTextura, false;
+		if (tlo[p] < thi[p] && (thi[p] - tlo[p] > sizeof(tb[p]) || !leer(p, tlo[p], tb[p], thi[p] - tlo[p])))
+			return g_tex_por[6].fetch_add(1, std::memory_order_relaxed), m = NTextura, false;
 	for (uint32_t k = 0; k < pr.nt; ++k) {
 		const auto& t = pr.t[k];
 		uint32_t    tw[8], sw[4];
-		if (t.dim != 2) return m = NTextura, false;
+		if (t.dim != 2) return g_tex_por[0].fetch_add(1, std::memory_order_relaxed), m = NTextura, false;
 		std::memcpy(tw, tb[t.tptr] + (t.toff - tlo[t.tptr]), sizeof(tw));
 		std::memcpy(sw, tb[t.sptr] + (t.soff - tlo[t.sptr]), sizeof(sw));
 		uint64_t vista = 0, mu = 0;
-		const int i = RnSombras::BuscarTex(tw, sw, vista, mu, 2);
+		int       por = 0;
+		const int i   = RnSombras::BuscarTex(tw, sw, vista, mu, 2, &por);
 		if (i < 0 || vista == 0 || mu == 0) {
+			g_tex_por[i < 0 ? por : 4].fetch_add(1, std::memory_order_relaxed);
 			EscenaPuraReg::g_servir.store(1, std::memory_order_release);
 			return m = NTextura, false;
 		}
@@ -1929,6 +1934,13 @@ void InformeN() {
 		const double nn = static_cast<double>(q.nativos.load());
 		{
 		const auto pe = [&q](int k) { const uint64_t n = q.an_n[k].load(); return n == 0 ? 0.0 : static_cast<double>(q.an_ns[k].load()) / 1e3 / static_cast<double>(n); };
+		std::printf("[escena-pura] (12-10k) TEXTURA por que: no 2D %llu, T#/S# no sano %llu, recien pedida %llu, pedida sin resolver %llu, "
+		            "no se puede %llu, tabla llena %llu, lectura %llu | vistas muertas (imagen destruida, vueltas a pedir) %llu, espera agotada %llu\n",
+		            static_cast<unsigned long long>(g_tex_por[0].load()), static_cast<unsigned long long>(g_tex_por[1].load()),
+		            static_cast<unsigned long long>(g_tex_por[2].load()), static_cast<unsigned long long>(g_tex_por[3].load()),
+		            static_cast<unsigned long long>(g_tex_por[4].load()), static_cast<unsigned long long>(g_tex_por[5].load()),
+		            static_cast<unsigned long long>(g_tex_por[6].load()), static_cast<unsigned long long>(RnSombras::g_vistas_muertas.load()),
+		            static_cast<unsigned long long>(RnSombras::g_vistas_espera_agotada.load()));
 		std::printf("[escena-pura] (12-10i) RETENIDAS al juego sin anotar %.1f por pase\n", static_cast<double>(g_dec_saltos.load()) / L);
 		std::printf("[escena-pura] (12-10h) ANOTAR us por entrada: nativa %.2f, al juego %.2f (el 'por nativo' de DIBUJO reparte el gancho "
 		            "ENTERO -tambien las entradas que van al juego- entre los nativos)\n", pe(1), pe(0));
