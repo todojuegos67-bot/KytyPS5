@@ -75,8 +75,15 @@ inline void Alta(uint64_t base, uint64_t fot, VkBuffer buf, VkDeviceSize offset,
 	std::lock_guard lk(g.mx);
 	// (12-09l) entradas de OTRA base que pisan este rango: alias viejos de la misma memoria; fuera (la busqueda por rango
 	// solo mira la anterior a la base pedida y no debe dar un VkBuffer de otra escritura)
+	// (12-10z) un alias COHERENTE (mismo VkBuffer y mismo desplazamiento relativo: las mismas direcciones de la GPU en el
+	// mismo sitio del mismo bufer) no es viejo: se queda. Antes se borraba y la pedida de otra base (escena: otro flujo;
+	// sombras: la clave del V# de la tabla) y el Alta del compute se borraban una a otra cada fotograma -> 'sin salida en
+	// piel-sombras' a ratos = alternancia skin_gpu.
+	const auto coherente = [&](const std::map<uint64_t, Salida>::iterator& it) {
+		return it->second.buf == buf && static_cast<int64_t>(it->first - base) == static_cast<int64_t>(it->second.offset - offset);
+	};
 	for (auto it = g.t.lower_bound(base); it != g.t.end() && it->first < base + bytes;) {
-		if (it->first == base) {
+		if (it->first == base || coherente(it)) {
 			++it;
 			continue;
 		}
@@ -85,7 +92,7 @@ inline void Alta(uint64_t base, uint64_t fot, VkBuffer buf, VkDeviceSize offset,
 	}
 	if (auto it = g.t.lower_bound(base); it != g.t.begin()) {
 		--it;
-		if (it->first + it->second.bytes > base) {
+		if (it->first + it->second.bytes > base && !coherente(it)) {
 			QuitaUso(g, it->second.buf);
 			g.t.erase(it);
 		}
@@ -107,6 +114,9 @@ inline void Alta(uint64_t base, uint64_t fot, VkBuffer buf, VkDeviceSize offset,
 		}
 	}
 }
+// kSoloGpu (bit 63 de los bytes de la pedida): solo si el rango esta ESCRITO POR LA GPU en la cache (destino de la copia
+// de la cola: con la rama de CPU de CopyLinear el bufer quedaria viejo frente a la RAM y el nativo no lo sube).
+inline constexpr uint64_t kSoloGpu = uint64_t {1} << 63u;
 inline std::atomic<uint64_t> g_repedidas {0}; // (12-10n) salidas re-pedidas al morir su VkBuffer
 // (BufferCache::DeleteBuffer, hilo de render) el VkBuffer deja de ser el de su rango: nadie mas lo coge.
 inline void Muere(VkBuffer buf) {
@@ -120,7 +130,7 @@ inline void Muere(VkBuffer buf) {
 			// dispatch del hilo de render, publica el bufer de la cache que lo cubre ahora = el que lee el draw del juego).
 			// Antes la sombra lo descubria al fallar ("sin salida en piel-sombras") y caia al juego 1-2 fotogramas: alternancia.
 			if (g.pedidas.size() < 4096) {
-				g.pedidas[it->first] = it->second.bytes;
+				g.pedidas[it->first] = it->second.bytes | kSoloGpu; // (12-10z: solo escrito por la GPU)
 				g.hay_pedidas.store(true, std::memory_order_release);
 				g_repedidas.fetch_add(1, std::memory_order_relaxed);
 			}
@@ -218,6 +228,16 @@ inline bool Buscar(uint64_t base, uint64_t fr, uint64_t bytes, VkBuffer& b, VkDe
 	++g.fijas[ficha];
 	g.hay_fijas.store(true, std::memory_order_release);
 	return true;
+}
+// (12-10z, sombras, hilo del juego) que el rango quede publicado (bufer registrado de la cache que lo cubre, el que lee el
+// draw del juego) aunque hoy se sirva de otra forma: el dia que falte esa otra via, ya esta en la tabla (sin un fotograma
+// al juego). Solo pide si no esta.
+inline void Asegurar(uint64_t base, uint64_t bytes) {
+	Tabla&          g = G();
+	std::lock_guard lk(g.mx);
+	if (Contiene(g, base, bytes) != g.t.end() || g.pedidas.size() >= 4096) return;
+	g.pedidas[base] = bytes | kSoloGpu;
+	g.hay_pedidas.store(true, std::memory_order_release);
 }
 // (12-09j) true si `base` es salida de un compute de skinning conocida (para clasificar submallas sin bit de mascara).
 // (12-09l) por rango, como Buscar.

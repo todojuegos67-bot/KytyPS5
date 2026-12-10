@@ -665,21 +665,42 @@ void Pendiente::AltaEmu() {
 // aqui (otro CS). Lo que el draw del juego lee es el bufer REGISTRADO de la cache que cubre ese rango, en el mismo punto
 // de la DCB que el ancla de la sombra: se publica ese (sin copia, misma pose que el juego), solo si la CPU no tiene el
 // rango modificado (el draw del juego lo subiria antes; el nativo no). Muere / Traspasa lo siguen como a los demas.
+// (12-10z) las no resueltas se REINTENTAN en cada ResolverPedidas durante kReintento fotogramas (antes se perdian hasta
+// que una sombra volvia a fallar = un fotograma al juego por cada intento).
 void ResolverPedidas(RenderContext& context) {
 	static std::unordered_map<uint64_t, uint64_t> m;
+	struct Reint {
+		uint64_t bytes = 0, desde = 0;
+	};
+	static std::unordered_map<uint64_t, Reint> reint;
+	constexpr uint64_t                         kReintento = 8;
+	static uint64_t                            ult_fot = 0;
 	m.clear();
 	PielSombras::TomarPedidas(m);
-	if (m.empty()) return;
-	auto&          cache = context.GetBufferCache();
-	auto&          g     = PielSombras::G();
-	const uint64_t fot   = context.FrameNumber() + 1u;
-	for (const auto& [base, bytes]: m) {
+	const uint64_t fot = context.FrameNumber() + 1u;
+	if (m.empty() && (reint.empty() || ult_fot == fot)) return; // (reintentos: una vez por fotograma)
+	ult_fot     = fot;
+	auto& cache = context.GetBufferCache();
+	auto& g     = PielSombras::G();
+	for (const auto& [base, bf]: m) {
+		if (auto r = reint.find(base); r != reint.end()) r->second.bytes = bf;
+		else reint.emplace(base, Reint {bf, fot});
+	}
+	for (auto ri = reint.begin(); ri != reint.end();) {
+		const uint64_t base = ri->first, bf = ri->second.bytes, bytes = bf & ~PielSombras::kSoloGpu;
 		Buffer* b = nullptr;
 		if (base != 0 && bytes != 0) b = cache.GetBufferIfLive(cache.RegisteredBuffer(base, bytes));
-		if (b == nullptr || base < b->CpuAddress() || base - b->CpuAddress() + bytes > b->Size() || cache.IsRegionCpuModified(base, bytes)) {
-			g.no_resueltas.fetch_add(1, std::memory_order_relaxed);
+		if (b == nullptr || base < b->CpuAddress() || base - b->CpuAddress() + bytes > b->Size() || cache.IsRegionCpuModified(base, bytes) ||
+		    ((bf & PielSombras::kSoloGpu) != 0 && !cache.IsRegionGpuModified(base, bytes))) {
+			if (ri->second.desde + kReintento <= fot) {
+				g.no_resueltas.fetch_add(1, std::memory_order_relaxed);
+				ri = reint.erase(ri);
+			} else {
+				++ri;
+			}
 			continue;
 		}
+		ri = reint.erase(ri);
 		PielSombras::Alta(base, fot, static_cast<VkBuffer>(b->Handle()), base - b->CpuAddress(), bytes, 12u);
 		g.resueltas.fetch_add(1, std::memory_order_relaxed);
 	}

@@ -972,9 +972,19 @@ bool TextureCache::NatTexturaTransitar(uint32_t id_index, uint32_t gen, uint64_t
 bool TextureCache::NatDestinoSombras(uint64_t address, void* out_v) {
 	auto* out = static_cast<::SombrasPurasDestino::Destino*>(out_v);
 	if (out == nullptr || !GuestRange {address, 1}.Valid()) return false;
-	// (sin esperar nunca: lo llama un hilo del juego dentro de 0xa13e60; ocupado -> la cascada la dibuja el juego)
+	// (12-10z) espera ACOTADA (try_lock + yield, hasta 2 ms; nunca un bloqueo: sin riesgo de interbloqueo con el hilo de
+	// render). Antes, ocupado -> la cascada ENTERA al juego un fotograma ("sin destino" 98..232 por cascada en 12600 pases,
+	// log 20261210-080628-220): todos sus draws nativos alternaban a la vez.
 	std::unique_lock lock {m_lock, std::try_to_lock};
-	if (!lock.owns_lock()) return false;
+	if (!lock.owns_lock()) {
+		const auto fin = std::chrono::steady_clock::now() + std::chrono::microseconds(2000);
+		do {
+			std::this_thread::yield();
+			(void)lock.try_lock();
+		} while (!lock.owns_lock() && std::chrono::steady_clock::now() < fin);
+		::SombrasPurasDestino::g_espera[lock.owns_lock() ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
+		if (!lock.owns_lock()) return false;
+	}
 	if (!MayStartAt(address) || !m_image_starts.contains(address)) return false;
 	// Solo la imagen VIVA del mapa: registrada, sin depth_id (no es un alias), creada, densa, D32 de 1 muestra, usada
 	// como destino de profundidad y con uso de adjunto. Si hay mas de una candidata (ambigua) -> nada (lo dibuja el juego).

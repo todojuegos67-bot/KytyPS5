@@ -14,6 +14,7 @@ struct Destino {
 using Fn = bool (*)(void* tc, uint64_t direccion, Destino* out);
 inline std::atomic<Fn>    g_fn {nullptr};
 inline std::atomic<void*> g_tc {nullptr};
+inline std::atomic<uint64_t> g_espera[2] {}; // (12-10z) cerrojo ocupado: [0] conseguido esperando, [1] no (cascada al juego)
 [[nodiscard]] inline bool Buscar(uint64_t direccion, Destino* out) {
 	const Fn f  = g_fn.load(std::memory_order_acquire);
 	void*    tc = g_tc.load(std::memory_order_acquire);

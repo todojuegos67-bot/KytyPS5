@@ -89,6 +89,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -1206,9 +1207,12 @@ struct TexUlts {
 	std::unordered_map<uint64_t, TexUlt> m;
 };
 TexUlts               g_tex_ult;
+thread_local bool t_era_nat = false; // (12-10z) el draw en curso fue nativo en el fotograma anterior (espera acotada)
 constexpr uint32_t    kTexUltFot = 4; // (K=3 en vuelo + 1: aun fijada por alguna lista)
 constexpr uint32_t    kTexBusca  = 30; // (12-09k) cada cuantos fotogramas se rehace la busqueda aunque la ultima siga viva
 std::atomic<uint64_t> g_tex_reusada {0};
+std::atomic<uint64_t> g_anim_por_cache {0}; // (12-10z) animadas sin fuente servidas con el bufer de la cache (destino)
+std::atomic<uint64_t> g_tex_espera[2] {}; // (12-10z) textura ocupada para un draw nativo: resuelta esperando / no
 // (12-09h) La textura (T# + S#) de un PS que muestrea: la ya fijada en esta cascada, o buscada y fijada ahora. -1: no se
 // puede (cada draw que la pide cuenta su motivo y va al juego).
 int TexCasDe(Cas& s, const uint32_t* t, const uint32_t* smp, bool vol = false) {
@@ -1256,7 +1260,19 @@ int TexCasDe(Cas& s, const uint32_t* t, const uint32_t* smp, bool vol = false) {
 			return static_cast<int>(s.tex.size() - 1);
 		}
 	}
-	if (SombrasTex::Buscar(t, &tc.x, &f)) {
+	bool hallada = SombrasTex::Buscar(t, &tc.x, &f);
+	if (!hallada && f == SombrasTex::FOcupada && t_era_nat) {
+		// (12-10z) BuscarTex SINCRONO para un draw que ya era nativo: m_lock solo estaba ocupado; se reintenta hasta 1 ms
+		// (sin bloquear: try_lock + yield) para no mandarlo al juego un fotograma por una espera ajena (PS 'ocupada' 103-108
+		// en el log 20261210-080628-220, todas alternancias de PS por 'textura').
+		const uint64_t t_fin = RnEnvio::AhoraNs() + 1000000u;
+		do {
+			std::this_thread::yield();
+			hallada = SombrasTex::Buscar(t, &tc.x, &f);
+		} while (!hallada && f == SombrasTex::FOcupada && RnEnvio::AhoraNs() < t_fin);
+		g_tex_espera[hallada ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
+	}
+	if (hallada) {
 		tc.sampler = SombrasTex::Sampler(smp, tc.x.lod_ok);
 		if (tc.sampler != 0) {
 			{
@@ -1874,15 +1890,32 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 		const uint64_t src = FuenteDe(sub, sello, fot, vbytes, hold);
 		Copia* const   cp2 = CopiaDe(vbase, vbytes, anim, sello, fot, src, hold != nullptr);
 		if (cp2 == nullptr) {
-			if (src != 0) k.parpadeo[PSinSitio].fetch_add(1, std::memory_order_relaxed);
-			k.anim_sin_fuente.fetch_add(1, std::memory_order_relaxed);
-			if (src == 0) k.parpadeo[PVieja].fetch_add(1, std::memory_order_relaxed);
-			t_asitio = src == 0 ? AsSinFuente : AsSinSitio;
-			return mal(MAnimada);
+			// (12-10z) SIN FUENTE de ESTE fotograma (bytes distintos 3438 en el log 20261210-080628-220 = las 377
+			// alternancias 'animada', 'sin sitio', otro hilo a la vez): el draw del juego lee el DESTINO de la copia de la
+			// cola (vbase) en el bufer REGISTRADO de la cache, escrito por la GPU (CopyLinear, entrada 0xb de 0xabe120
+			// [Ghidra 0xa16a20: 0xabe120 se llama antes de los jobs de las cascadas]) en la DCB ANTES del ancla de la
+			// cascada: ese mismo VkBuffer, en el mismo punto, tiene la MISMA pose que dibuja el juego. Lo publica
+			// ResolverPedidas (pielPura.inc) en piel-sombras; Asegurar (abajo, en cada animada nativa) lo deja pedido
+			// desde el primer fotograma, asi que cuando falta la fuente ya esta en la tabla (sin plazo: vale mientras
+			// la cache no Muera / Traspase el VkBuffer).
+			uint64_t clave = 0;
+			PielSombras::Asegurar(vbase, vbytes); // (si no esta: pedida con kSoloGpu, que Buscar no pisa)
+			if (PielSombras::Buscar(vbase, PielPuraFotogramaRender(), vbytes, d.vb, d.vo, clave, ~uint64_t {0} >> 1u)) {
+				s.pieles.push_back(clave);
+				g_anim_por_cache.fetch_add(1, std::memory_order_relaxed);
+			} else {
+				if (src != 0) k.parpadeo[PSinSitio].fetch_add(1, std::memory_order_relaxed);
+				k.anim_sin_fuente.fetch_add(1, std::memory_order_relaxed);
+				if (src == 0) k.parpadeo[PVieja].fetch_add(1, std::memory_order_relaxed);
+				t_asitio = src == 0 ? AsSinFuente : AsSinSitio;
+				return mal(MAnimada);
+			}
+		} else {
+			s.copias.push_back(cp2);
+			d.vb = cp2->buf;
+			d.vo = 0;
+			PielSombras::Asegurar(vbase, vbytes); // (12-10z) la via de la cache lista para el fotograma en que falte la fuente
 		}
-		s.copias.push_back(cp2);
-		d.vb = cp2->buf;
-		d.vo = 0;
 	}
 	if (d.vb == VK_NULL_HANDLE || d.ib == VK_NULL_HANDLE) return mal(MMalla);
 	if (tx >= 0) {
@@ -2012,7 +2045,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 // alternar a saltos. Contador de ALTERNANCIAS por motivo (cambios respecto al fotograma anterior) para el log.
 struct Estab {
 	uint32_t fot = 0, juego_hasta = 0;
-	uint8_t  caidas = 0;
+	uint8_t  caidas = 0, cambios = 0; // (12-10z) cambios nativo <-> juego en fotogramas seguidos (vida de la clave)
 	bool     nat    = false;
 };
 struct Estabs {
@@ -2021,6 +2054,10 @@ struct Estabs {
 	uint32_t                            poda = 0;
 	std::atomic<uint64_t>               alt[MotivosN + 1] {}; // ([MotivosN] = de juego a nativo)
 	std::atomic<uint64_t>               retenidos {0}, caidas {0};
+	std::atomic<uint64_t>               fijadas[MotivosN + 1] {}; // (12-10z) claves fijadas al juego por su motivo
+	std::atomic<uint64_t>               vueltas {0};
+	std::atomic<uint64_t>               estable {0}; // (12-10z) tercer cambio o mas de una misma clave (tiene que ser 0)              // (12-10z) vuelta a nativo de una clave que cayo (0)
+	std::atomic<uint64_t>               cascada_draws {0}, cascada_n {0}; // (12-10z) devueltas enteras al juego
 };
 Estabs             g_es;
 // (12-09j) RETENCION CORTA y solo donde el resultado puede ser distinto. Log 130829: 30..960 fotogramas doblando en cada
@@ -2028,8 +2065,6 @@ Estabs             g_es;
 // fotograma); si el nativo da lo mismo que el juego (posicion exacta, mismo PS), alternar no se ve. Retienen solo las caidas
 // cuya causa es la POSE (animada: fuente de otro fotograma; skin_gpu: salida no localizable), 8 fotogramas fijos, sin
 // doblar. Las caidas transitorias (textura ocupada, malla aun subiendose, PS/VS, carga...) no retienen.
-constexpr uint32_t kPegajoso = 8;
-inline bool        Retiene(Motivo m) { return m == MAnimada || m == MSkinGpu || m == MPs; } // (12-09k: + PS, 8 fijos)
 
 bool Anotar(Cas& s, uint64_t e) {
 	uint64_t item = 0, it[3] {};
@@ -2057,11 +2092,15 @@ bool Anotar(Cas& s, uint64_t e) {
 	}
 	t_mot          = MOtro;
 	t_asitio       = AsN;
+	t_era_nat      = ant.nat && ant.fot != 0 && ant.fot != fot && ant.fot + 1u >= fot;
 	const bool nat = AnotarDraw(s, e);
+	t_era_nat      = false;
 	const bool seguido = ant.fot != 0 && ant.fot != fot && ant.fot + 1u >= fot;
 	std::lock_guard lk(g_es.mx);
 	Estab&          st = g_es.m[clave];
 	if (seguido && ant.nat != nat) {
+		st.cambios = static_cast<uint8_t>(st.cambios < 255 ? st.cambios + 1 : 255);
+		if (st.cambios > 2) g_es.estable.fetch_add(1, std::memory_order_relaxed); // (juego -> nativo al cargar, nativo -> juego fijo: 2)
 		g_es.alt[nat ? MotivosN : t_mot].fetch_add(1, std::memory_order_relaxed);
 		if (!nat && (t_mot == MAnimada || t_mot == MSkinGpu)) g_alt_sitio[t_asitio < AsN ? t_asitio : AsN].fetch_add(1, std::memory_order_relaxed);
 		if (!nat && t_mot == MPs) { // (12-09k) alternancias de PS por motivo y por hash
@@ -2069,19 +2108,19 @@ bool Anotar(Cas& s, uint64_t e) {
 			NotaDesc(g_alt_psh, t_psh, 0);
 		}
 	}
-	if (!nat && st.nat && st.fot + 1u >= fot && Retiene(t_mot)) { // (caida desde nativo por la pose: al juego 8 fotogramas)
-		st.caidas = static_cast<uint8_t>(st.caidas < 255 ? st.caidas + 1 : 255);
-		// (12-09l) POSE (skin_gpu / animada): retencion CONTINUA. 8 fijos dejaban un reintento cada 9 fotogramas y cada
-		// reintento fallido era un parpadeo (log 202452: 4237 alternancias skin_gpu, 256 animada). Ahora se dobla en cada
-		// recaida (8, 16, 32 ... 4096 fotogramas): la submalla que cae a menudo se queda en el juego, sin alternar; la que
-		// cayo una vez vuelve a nativo en 8. El PS sigue con 8 fijos.
-		// (12-10e, log 20261210-044324: PS 1261 alternancias, antes 82-120) el PS tambien se dobla en cada recaida: al
-		// aceptar las texturas dispersas, draws que antes se quedaban SIEMPRE en el juego (no-casa) pasan las texturas y
-		// caen a ratos por el fundido / datos / textura ocupada; con 8 fijos reintentaban cada 9 fotogramas = parpadeo.
-		const uint32_t sh = std::min<uint32_t>(st.caidas - 1u, 9u);
-		st.juego_hasta    = fot + (kPegajoso << sh);
+	if (!nat && st.nat && st.fot + 1u >= fot) {
+		// (12-10z, PARPADEO = 0) REGLA: un draw que ya fue nativo SE QUEDA nativo; si aun asi cae (todos los caminos de abajo
+		// tienen ya su via de ESTE fotograma: bufer de la cache que lee el draw del juego, espera acotada del cerrojo, ...),
+		// el caso es imposible en nativo para ESTE draw y queda en el juego DE FORMA PERMANENTE (mientras la clave viva; la
+		// poda la quita tras 600 fotogramas sin dibujarse). Antes: retencion de 8..4096 fotogramas y vuelta a nativo = una
+		// alternancia por cada reintento (log 20261210-080628-220: animada 377, skin_gpu 214, PS 107, sin_malla 63, VS 8).
+		// Asi cada draw cambia como mucho UNA vez en toda su vida: 0 alternancias en estado estable.
+		st.caidas      = static_cast<uint8_t>(st.caidas < 255 ? st.caidas + 1 : 255);
+		st.juego_hasta = ~uint32_t {0};
 		g_es.caidas.fetch_add(1, std::memory_order_relaxed);
+		g_es.fijadas[t_mot].fetch_add(1, std::memory_order_relaxed);
 	}
+	if (nat && !ant.nat && ant.caidas != 0) g_es.vueltas.fetch_add(1, std::memory_order_relaxed); // (tiene que ser 0)
 	st.fot = fot, st.nat = nat;
 	return nat;
 }
@@ -2529,6 +2568,22 @@ void Informe() {
 					                                        static_cast<unsigned long long>(g_alt_psh[q].n.load())));
 			std::printf("[sombras-puras] (12-10e) ALTERNANCIAS de PS por motivo:%s | dispersas con huecos (al juego) %llu\n", al,
 			            static_cast<unsigned long long>(SombrasTex::g_huecos.load(std::memory_order_relaxed)));
+			// (12-10z) PARPADEO = 0: cada clave cambia como mucho una vez desde nativo (y queda en el juego); vueltas y
+			// cambios en estado estable tienen que ser 0; las cascadas devueltas enteras al juego tambien alternan (todas
+			// sus draws): con la espera acotada del cerrojo del destino deben quedar en 0.
+			a3 = 0, al[0] = 0;
+			for (uint32_t m = 0; m < MotivosN && a3 < sizeof(al) - 40; ++m)
+				if (g_es.fijadas[m].load() != 0)
+					a3 += static_cast<size_t>(std::snprintf(al + a3, sizeof(al) - a3, " %s %llu", kMotivo[m], static_cast<unsigned long long>(g_es.fijadas[m].load())));
+			const auto U = [](const std::atomic<uint64_t>& x) { return static_cast<unsigned long long>(x.load(std::memory_order_relaxed)); };
+			std::printf("[sombras-puras] (12-10z) PARPADEO: ALTERNANCIAS EN ESTADO ESTABLE %llu (tiene que ser 0) | vueltas a nativo tras caer %llu "
+			            "(0) | claves caidas desde nativo, fijas al juego (una vez en su vida) por motivo:%s | CASCADAS devueltas enteras al juego "
+			            "%llu (draws %llu) | cerrojo del destino ocupado: esperado y conseguido %llu, no %llu | textura ocupada de un draw nativo: "
+			            "esperada y conseguida %llu, no %llu | animadas sin fuente servidas con el bufer de la cache %llu | piel-sombras "
+			            "repedidas al morir el bufer %llu\n",
+			            U(g_es.estable), U(g_es.vueltas), a3 == 0 ? " ninguna" : al, U(g_es.cascada_n), U(g_es.cascada_draws),
+			            U(SombrasPurasDestino::g_espera[0]), U(SombrasPurasDestino::g_espera[1]), U(g_tex_espera[0]), U(g_tex_espera[1]),
+			            U(g_anim_por_cache), U(PielSombras::g_repedidas));
 		}
 		std::printf("[sombras-puras] PS desconocidos (motivo PS, FNV hasta s_endpgm (dwords)=draws acumulados; buscar en E:\\dsdump):%s\n",
 		            at == 0 ? " ninguno" : vsl);
@@ -2705,6 +2760,8 @@ KYTY_SYSV_ABI void Gancho(int64_t* rc) {
 			k.anclas.fetch_add(1, std::memory_order_relaxed);
 		} else {
 			k.anclas_mal.fetch_add(1, std::memory_order_relaxed);
+			g_es.cascada_n.fetch_add(1, std::memory_order_relaxed);
+			g_es.cascada_draws.fetch_add(s.dib.size(), std::memory_order_relaxed);
 			const uint64_t td = RnEnvio::AhoraNs();
 			DevolverAlJuego(s, rc, c);
 			k.devolver_ns.fetch_add(RnEnvio::AhoraNs() - td, std::memory_order_relaxed);
