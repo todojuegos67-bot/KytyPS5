@@ -5218,7 +5218,7 @@ void NativeMemoryRanges(std::vector<std::pair<uint64_t, uint64_t>>* out) {
 bool NativeTakeWritten([[maybe_unused]] uint64_t vaddr, [[maybe_unused]] uint64_t size,
                        [[maybe_unused]] std::vector<uint64_t>* pages) noexcept {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	constexpr ULONG_PTR             Batch = 4096;
+	constexpr ULONG_PTR             Batch = 65536;
 	thread_local std::vector<void*> found(Batch);
 	const auto                      t0  = CostNowNs();
 	const uint64_t                  end = vaddr + size;

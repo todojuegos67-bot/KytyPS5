@@ -1737,15 +1737,19 @@ void PageManager::SweepNativeWrites(std::vector<std::pair<uint64_t, uint64_t>>* 
 		if (ab >= ae) {
 			continue;
 		}
-		bool watched = verify;
-		for (uint64_t base = ab; !watched && base < ae; base += REGION_SIZE) {
-			const auto* region = m_impl->FindRegion(base);
-			watched = region != nullptr && region->write_watched.load(std::memory_order_relaxed) != 0;
+		// Only the runs of regions holding write-watched pages (what the caches would upload); the
+		// bits elsewhere stay (a page watched later may get one spurious invalidation).
+		uint64_t span = 0;
+		for (uint64_t base = ab; base <= ae; base += REGION_SIZE) {
+			const auto* region  = base < ae ? m_impl->FindRegion(base) : nullptr;
+			const bool  watched = region != nullptr && region->write_watched.load(std::memory_order_relaxed) != 0;
+			if (watched && span == 0) {
+				span = base + 1; // +1: 0 means none
+			} else if (!watched && span != 0) {
+				(void)LibKernel::Memory::NativeTakeWritten(span - 1, base - (span - 1), &written);
+				span = 0;
+			}
 		}
-		if (!watched) {
-			continue; // the bits stay; a page watched later may get one spurious invalidation
-		}
-		(void)LibKernel::Memory::NativeTakeWritten(ab, ae - ab, &written);
 	}
 	if (verify) {
 		std::sort(written.begin(), written.end());

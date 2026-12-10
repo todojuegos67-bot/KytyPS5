@@ -89,6 +89,21 @@ static bool EnvOn(const char* name) {
 	static const bool on = Requested() || EnvOn("KYTY_NATIVE_MEMORY_STATS");
 	return on;
 }
+// KYTY_NATIVE_MEMORY_RANGE=<hex begin>-<hex end> (default 1210000000-12df000000, the [large-mirror]
+// heap the game writes every frame): only mappings inside it go native; other big mappings stay views
+// (their pages were swept for nothing: 7 maps, 8 GB, 976 ms/s of GetWriteWatch in nativa-4fps).
+[[maybe_unused]] static bool InHotRange(uint64_t vaddr, uint64_t size) {
+	static const std::pair<uint64_t, uint64_t> range = [] {
+		std::pair<uint64_t, uint64_t> r {0x1210000000ull, 0x12df000000ull};
+		if (const char* s = std::getenv("KYTY_NATIVE_MEMORY_RANGE"); s != nullptr) {
+			char* end = nullptr;
+			r.first   = std::strtoull(s, &end, 16);
+			r.second  = (end != nullptr && *end == '-') ? std::strtoull(end + 1, nullptr, 16) : UINT64_MAX;
+		}
+		return r;
+	}();
+	return vaddr >= range.first && vaddr + size <= range.second;
+}
 [[maybe_unused]] static uint64_t MinBytes() {
 	static const uint64_t bytes = [] {
 		const char* s  = std::getenv("KYTY_NATIVE_MEMORY_MIN_MB");
@@ -194,7 +209,10 @@ static bool GuardedTransfer(uint8_t* p, uint64_t size, bool write, F&& copy) {
 	}
 	copy();
 	for (const auto& run: runs) {
-		if (write) {
+		// Only pages the game could not even read (GPU-written, no-access): a read-only page is a CPU-
+		// clean one the protection-based tracker watches (VERIFY, partial regions), whose write must
+		// still count as written (the faults' audit missed those resets).
+		if (write && (run.protect & 0xffu) == PAGE_NOACCESS) {
 			(void)ResetWriteWatch(run.base, run.size);
 		}
 		DWORD old = 0;
@@ -546,7 +564,7 @@ public:
 			// A physical range is at one guest address while native: an alias of it takes the
 			// native mapping back to a view first.
 			DemoteNativeAliases(backing_offset, size);
-			if (size >= NativeMem::MinBytes() && !BackingMappedElsewhere(backing_offset, size) &&
+			if (size >= NativeMem::MinBytes() && NativeMem::InHotRange(vaddr, size) && !BackingMappedElsewhere(backing_offset, size) &&
 			    MapNative(vaddr, size, backing_offset, mode)) {
 				SetFailure(failure_reason, FailureReason::None);
 				return true;
