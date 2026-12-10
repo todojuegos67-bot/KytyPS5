@@ -268,6 +268,7 @@ public:
 			CloseHandle(m_handle);
 			m_handle = nullptr;
 		}
+		StartCommitAhead();
 #elif KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 #if defined(__APPLE__)
 		{
@@ -307,6 +308,10 @@ public:
 
 	~GuestBackingStore() {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		m_commit_ahead_stop.store(true);
+		if (m_commit_ahead.joinable()) {
+			m_commit_ahead.join();
+		}
 		for (const auto& [_, entry]: m_maps) {
 			if (entry.placed) {
 				(void)Graphics::RingNative::UnmapPlaced(entry.vaddr, entry.size, nullptr);
@@ -1001,6 +1006,87 @@ private:
 #endif
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	// KYTY_COMMIT_AHEAD (on by default; =0 off). Wolverine picos t=49.8 (97 ms) and others: an
+	// AMM map batch run inline on the game's thread spent 45-97 ms in one VirtualAlloc(MEM_COMMIT)
+	// of 0.1-18 MB of the lazily committed backing ([amm-batch] host: commit 96.7 ms (0.9 MB)):
+	// the cost is the system (commit charge / address-space lock), not the size. A background
+	// thread commits the granules not committed yet, in small chunks, only while the system keeps
+	// a wide commit margin (never grows the page file, ISSUES #21 stays fixed), so a later map
+	// finds its pages committed and VirtualAlloc leaves the game's path. Committed pages that are
+	// never written take no RAM (demand-zero); they read zero, as uncommitted ones are treated.
+	void StartCommitAhead() {
+		if (!m_lazy_commit || m_backing_base == nullptr) {
+			return;
+		}
+		if (const char* v = std::getenv("KYTY_COMMIT_AHEAD"); v != nullptr && v[0] == '0') {
+			return;
+		}
+		m_commit_ahead = std::thread([this] { CommitAheadRun(); });
+	}
+
+	void CommitAheadRun() {
+		constexpr uint64_t ChunkGranules = 64; // 4 MB
+		constexpr uint64_t MarginBytes   = 6ull << 30u;
+		const uint64_t     granules      = (m_size + CommitGranule - 1u) / CommitGranule;
+		// Let boot's own allocations go first.
+		for (int i = 0; i < 100 && !m_commit_ahead_stop.load(); i++) {
+			Sleep(50);
+		}
+		uint64_t done_bytes = 0;
+		uint64_t worst_ns   = 0;
+		for (uint64_t g = 0; g < granules && !m_commit_ahead_stop.load();) {
+			MEMORYSTATUSEX status {};
+			status.dwLength = sizeof(status);
+			if (GlobalMemoryStatusEx(&status) == 0 ||
+			    status.ullAvailPageFile < MarginBytes + ChunkGranules * CommitGranule) {
+				Sleep(1000); // too little commit left: wait, never push the page file
+				continue;
+			}
+			uint64_t first = g;
+			uint64_t end   = 0;
+			{
+				std::lock_guard lock(m_commit_mutex);
+				while (first < granules && IsCommittedUnlocked(first)) {
+					first++;
+				}
+				end = first;
+				while (end < granules && end - first < ChunkGranules && !IsCommittedUnlocked(end)) {
+					end++;
+				}
+			}
+			if (first >= granules) {
+				break;
+			}
+			const auto offset = first * CommitGranule;
+			const auto bytes  = std::min(end * CommitGranule, m_size) - offset;
+			// Outside m_commit_mutex: a slow commit here must not hold a map's EnsureCommitted.
+			// Committing pages already committed (a racing EnsureCommitted) is harmless.
+			const auto t0 = CostNowNs();
+			if (VirtualAlloc(m_backing_base + offset, bytes, MEM_COMMIT, PAGE_READWRITE) == nullptr) {
+				Sleep(1000);
+				g = first;
+				continue;
+			}
+			worst_ns = std::max<uint64_t>(worst_ns, CostNowNs() - t0);
+			{
+				std::lock_guard lock(m_commit_mutex);
+				for (auto k = first; k < end; k++) {
+					if (!IsCommittedUnlocked(k)) {
+						m_committed[k / 64u] |= uint64_t {1} << (k % 64u);
+						m_committed_bytes += std::min((k + 1u) * CommitGranule, m_size) - k * CommitGranule;
+						done_bytes += std::min((k + 1u) * CommitGranule, m_size) - k * CommitGranule;
+					}
+				}
+			}
+			g = end;
+			Sleep(1); // small chunks, spread out: no burst on the system's address-space lock
+		}
+		std::printf("[commit-ahead] %llu MB of the direct-memory backing committed ahead of the game's maps "
+		            "(slowest chunk %.1f ms)\n",
+		            static_cast<unsigned long long>(done_bytes >> 20u), static_cast<double>(worst_ns) / 1e6);
+		std::fflush(stdout);
+	}
+
 	// ---- KYTY_NATIVE_MEMORY (see NativeMem) ----
 	std::atomic<uint32_t> m_native_count {0};
 
@@ -1354,6 +1440,8 @@ private:
 	std::mutex            m_commit_mutex;
 	std::vector<uint64_t> m_committed; // one bit per CommitGranule of the backing
 	uint64_t              m_committed_bytes = 0;
+	std::atomic<bool>     m_commit_ahead_stop {false};
+	std::thread           m_commit_ahead;
 #endif
 };
 
