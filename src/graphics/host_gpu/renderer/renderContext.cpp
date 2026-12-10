@@ -800,6 +800,21 @@ void RenderContext::RunGarbageCollector() {
 		             graphics.DescribeDeviceMemory().c_str(), m_texture_cache.EvictableBytes() >> 20u,
 		             m_buffer_cache.BdaTableCommittedBytes() >> 20u, m_buffer_cache.BdaTableSparse() ? "sparse" : "whole",
 		             Common::DescribeProcessMemory().c_str());
+		// [tex-real]: the census's "textures" counts the sparse images by guest size; the levels the game
+		// has unmapped (streamed-out mips behind the LOD clamp) are already left without memory
+		// (KYTY_TEX_SPARSE), so they hold no VRAM. Real = guest size minus those levels.
+		if (TexSparseMode() != 0 && graphics.sparse_images) {
+			const auto sc    = m_texture_cache.GetSparseCensus();
+			const auto total = m_texture_cache.TotalUsedMemory();
+			const auto real  = total > sc.unbound_bytes ? total - sc.unbound_bytes : 0;
+			std::fprintf(stderr,
+			             "[tex-real] t=%.0f textures real %llu MB of %llu MB by guest size: %llu MB in %llu sparse "
+			             "images is unmapped by the game and already holds no memory\n",
+			             std::chrono::duration<double>(now - start).count(),
+			             static_cast<unsigned long long>(real >> 20u), static_cast<unsigned long long>(total >> 20u),
+			             static_cast<unsigned long long>(sc.unbound_bytes >> 20u),
+			             static_cast<unsigned long long>(sc.partly_images));
+		}
 		// KYTY_BUFFER_SPARSE_MB: the census's "buffers" counts the sparse buffers whole; real = with memory.
 		if (const auto sp = Buffer::GetGameSparseStats(); sp.buffers != 0) {
 			std::fprintf(stderr,
