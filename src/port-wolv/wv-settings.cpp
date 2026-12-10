@@ -308,7 +308,7 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 	// 3D audio) always off: a new game puts the profile defaults back (on), the guard puts it back to 0 every 200 ms.
 	{
 		const bool perf = s.graphics_mode == "ps5-rendimiento" || s.graphics_mode == "optimizado" || s.graphics_mode == "bajos-recursos";
-		env("KYTY_WOLV_PLAYER", std::string("12=0;61=") + (perf ? "2" : "1") + ";79=0;80=" + (s.raytracing ? "1" : "0") + ";81=0;85=0");
+		env("KYTY_WOLV_PLAYER", std::string("51=0;61=") + (perf ? "2" : "1") + ";79=0;80=" + (s.raytracing ? "1" : "0") + ";81=0;85=0");
 	}
 	arg("--game");
 	arg(s.game);

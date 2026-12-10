@@ -399,6 +399,7 @@ const char* ModeName(uint32_t m) { return m < sizeof(kModeNames) / sizeof(kModeN
 const char* PlayerName(int i) {
 	switch (i) {
 		case 12: return "Audio3DEnabled";
+		case 51: return "ControllerSpeakerMode";
 		case 61: return "PerfSpecType";
 		case 79: return "PowerSaverModeEnabled";
 		case 80: return "VisualAdvancedRayTracingEnabled";
