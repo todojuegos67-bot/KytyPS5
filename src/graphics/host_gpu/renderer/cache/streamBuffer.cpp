@@ -875,10 +875,43 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, vk::Buffer
 	m_sparse_chunks.assign(static_cast<size_t>((size + chunk - 1) / chunk), false);
 }
 
+namespace {
+std::atomic<uint64_t> g_game_sparse_buffers {0};
+std::atomic<uint64_t> g_game_sparse_virtual {0};
+std::atomic<uint64_t> g_game_sparse_committed {0};
+} // namespace
+
+Buffer::GameSparseStats Buffer::GetGameSparseStats() noexcept {
+	return {g_game_sparse_buffers.load(std::memory_order_relaxed), g_game_sparse_virtual.load(std::memory_order_relaxed),
+	        g_game_sparse_committed.load(std::memory_order_relaxed)};
+}
+
+void Buffer::AdoptGameAddress(uint64_t cpu_address) {
+	EXIT_IF(!IsSparse() || m_game_sparse);
+	m_cpu_address = cpu_address;
+	m_game_sparse = true;
+	vk::BufferDeviceAddressInfo address_info {};
+	address_info.buffer = m_buffer;
+	m_device_address    = m_graphics->device.getBufferAddress(address_info);
+	EXIT_IF(m_device_address == 0);
+	BdaNoteCreated(m_device_address, m_size, cpu_address, MemoryUsage::DeviceLocal, false, m_scheduler->CurrentTick());
+	FaultMapNoteHandle(static_cast<VkBuffer>(m_buffer), this, m_device_address);
+	StaleHooksNoteBuffer(static_cast<VkBuffer>(m_buffer), m_size, "sparse, BDA", true);
+	g_game_sparse_buffers.fetch_add(1, std::memory_order_relaxed);
+	g_game_sparse_virtual.fetch_add(m_size, std::memory_order_relaxed);
+	g_game_sparse_committed.fetch_add(m_sparse_committed, std::memory_order_relaxed);
+}
+
 bool Buffer::MakeResident(uint64_t offset, uint64_t size) {
 	EXIT_IF(!IsSparse() || offset > m_size || size > m_size - offset);
 	if (size == 0) {
 		return true;
+	}
+	// Game buffers are synced from more than one thread (GPU thread, scanner).
+	static std::mutex commit_mutex;
+	std::unique_lock  lock(commit_mutex, std::defer_lock);
+	if (m_game_sparse) {
+		lock.lock();
 	}
 	const auto chunk = std::max(kSparseChunk, m_sparse_granularity);
 	const auto first = offset / chunk;
@@ -902,8 +935,22 @@ bool Buffer::MakeResident(uint64_t offset, uint64_t size) {
 				m_sparse_chunks[i] = true;
 			}
 			m_sparse_committed += end - begin;
-			std::fprintf(stderr, "[bda-table] sparse: +%" PRIu64 " KB at table 0x%" PRIx64 ", %" PRIu64 " MB committed\n",
-			             (end - begin) >> 10u, begin, m_sparse_committed >> 20u);
+			if (m_game_sparse) {
+				// [buf-sparse]: the first commits of each 64 MB of growth, not every chunk.
+				const auto total = g_game_sparse_committed.fetch_add(end - begin, std::memory_order_relaxed) + (end - begin);
+				static std::atomic<uint64_t> printed_mb {0};
+				if (const auto seen = printed_mb.load(std::memory_order_relaxed); (total >> 26u) != (seen >> 26u)) {
+					printed_mb.store(total, std::memory_order_relaxed);
+					std::fprintf(stderr,
+					             "[buf-sparse] +%" PRIu64 " KB at guest 0x%016" PRIx64 ": this buffer %" PRIu64 " of %" PRIu64
+					             " MB with memory, all sparse buffers %" PRIu64 " MB\n",
+					             (end - begin) >> 10u, m_cpu_address + begin, m_sparse_committed >> 20u, m_size >> 20u,
+					             total >> 20u);
+				}
+			} else {
+				std::fprintf(stderr, "[bda-table] sparse: +%" PRIu64 " KB at table 0x%" PRIx64 ", %" PRIu64 " MB committed\n",
+				             (end - begin) >> 10u, begin, m_sparse_committed >> 20u);
+			}
 		} else {
 			ok = false;
 		}
@@ -914,6 +961,16 @@ bool Buffer::MakeResident(uint64_t offset, uint64_t size) {
 
 Buffer::~Buffer() {
 	if (IsSparse()) {
+		if (m_game_sparse) {
+			g_game_sparse_buffers.fetch_sub(1, std::memory_order_relaxed);
+			g_game_sparse_virtual.fetch_sub(m_size, std::memory_order_relaxed);
+			g_game_sparse_committed.fetch_sub(m_sparse_committed, std::memory_order_relaxed);
+			FaultMapForgetHandle(static_cast<VkBuffer>(m_buffer));
+			StaleHooksNoteBuffer(static_cast<VkBuffer>(m_buffer), m_size, nullptr, false);
+			if (m_device_address != 0 && m_scheduler != nullptr) {
+				BdaNoteReleased(m_device_address, m_scheduler->CurrentTick());
+			}
+		}
 		m_graphics->WaitSparseBinds();
 		if (m_buffer != nullptr) {
 			m_graphics->device.destroyBuffer(m_buffer, nullptr);
@@ -1006,6 +1063,10 @@ void Buffer::CopyFrom(CommandBuffer& command, const Buffer& source, uint64_t sou
 	if (source.Handle() == Handle() && source_offset < destination_offset + size &&
 	    destination_offset < source_offset + size) {
 		EXIT("Buffer: overlapping self-copy\n");
+	}
+	if (m_game_sparse) {
+		// The copy's bytes need memory (a sparse chunk without it would drop them).
+		(void)MakeResident(destination_offset, size);
 	}
 	command.EndRendering();
 	const vk::BufferMemoryBarrier before[] = {

@@ -800,6 +800,18 @@ void RenderContext::RunGarbageCollector() {
 		             graphics.DescribeDeviceMemory().c_str(), m_texture_cache.EvictableBytes() >> 20u,
 		             m_buffer_cache.BdaTableCommittedBytes() >> 20u, m_buffer_cache.BdaTableSparse() ? "sparse" : "whole",
 		             Common::DescribeProcessMemory().c_str());
+		// KYTY_BUFFER_SPARSE_MB: the census's "buffers" counts the sparse buffers whole; real = with memory.
+		if (const auto sp = Buffer::GetGameSparseStats(); sp.buffers != 0) {
+			std::fprintf(stderr,
+			             "[buf-sparse] t=%.0f %llu sparse buffers: %llu MB with memory of %llu MB (saved %llu MB); buffers "
+			             "real %llu MB; all-zero guest bytes not uploaded %llu MB\n",
+			             std::chrono::duration<double>(now - start).count(), static_cast<unsigned long long>(sp.buffers),
+			             static_cast<unsigned long long>(sp.committed >> 20u),
+			             static_cast<unsigned long long>(sp.virtual_ >> 20u),
+			             static_cast<unsigned long long>((sp.virtual_ - sp.committed) >> 20u),
+			             static_cast<unsigned long long>((m_buffer_cache.TotalUsedMemory() - (sp.virtual_ - sp.committed)) >> 20u),
+			             static_cast<unsigned long long>(BufferCache::SparseZeroSkippedBytes() >> 20u));
+		}
 		// v438zn: every third census (30 s), how much of the texture memory is in levels no view
 		// asks for (TextureCache::LevelCensus). KYTY_TEX_LEVELS=0 turns it off.
 		static const bool levels_on = [] {

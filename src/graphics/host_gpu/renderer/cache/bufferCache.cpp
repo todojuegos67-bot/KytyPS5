@@ -3366,8 +3366,27 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
 	if (accumulate_stream_score) {
 		new_buffer.IncreaseStreamScore(overlap.StreamScore() + 1);
 	}
-	new_buffer.CopyFrom(m_scheduler.Current(), overlap, 0,
-	                    overlap.CpuAddress() - new_buffer.CpuAddress(), overlap.Size());
+	if (overlap.IsSparse()) {
+		// Only the chunks with memory hold bytes; the rest reads zeros in the new buffer too.
+		const auto chunk = overlap.SparseChunkBytes();
+		for (uint64_t at = 0; at < overlap.Size();) {
+			if (!overlap.IsChunkResident(at)) {
+				at += chunk;
+				continue;
+			}
+			auto end = at + chunk;
+			while (end < overlap.Size() && overlap.IsChunkResident(end)) {
+				end += chunk;
+			}
+			end = std::min(end, overlap.Size());
+			new_buffer.CopyFrom(m_scheduler.Current(), overlap, at,
+			                    overlap.CpuAddress() - new_buffer.CpuAddress() + at, end - at);
+			at = end;
+		}
+	} else {
+		new_buffer.CopyFrom(m_scheduler.Current(), overlap, 0,
+		                    overlap.CpuAddress() - new_buffer.CpuAddress(), overlap.Size());
+	}
 	DeleteBuffer(overlap_id);
 }
 
@@ -3508,9 +3527,42 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 			std::fflush(stderr);
 		}
 	}
-	const auto id = m_slot_buffers.insert(
-	    m_graphics, m_scheduler, MemoryUsage::DeviceLocal, overlap.begin,
-	    AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, overlap.end - overlap.begin);
+	BufferId id {};
+	bool     made_sparse = false;
+	if (const auto threshold = BufferSparseBytes();
+	    threshold != 0 && BufferWindowBytes() == 0 && m_graphics.sparse_buffers &&
+	    overlap.end - overlap.begin >= threshold) {
+		vk::BufferCreateInfo info {};
+		info.size  = overlap.end - overlap.begin;
+		info.usage = AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress;
+		const std::array<uint32_t, 2> families {m_graphics.queue_family, m_graphics.transfer_family};
+		if (m_graphics.transfer_family != static_cast<uint32_t>(-1)) {
+			info.sharingMode           = vk::SharingMode::eConcurrent;
+			info.queueFamilyIndexCount = 2;
+			info.pQueueFamilyIndices   = families.data();
+		}
+		vk::Buffer native      = nullptr;
+		uint64_t   granularity = 0;
+		uint32_t   type_bits   = 0;
+		if (m_graphics.CreateSparseBuffer(info, native, granularity, type_bits)) {
+			id = m_slot_buffers.insert(m_graphics, m_scheduler, native, info.size, granularity, type_bits,
+			                           Buffer::SparseResidency {});
+			m_slot_buffers[id].AdoptGameAddress(overlap.begin);
+			made_sparse = true;
+			std::fprintf(stderr,
+			             "[buf-sparse] guest 0x%016" PRIx64 "-0x%016" PRIx64 " (%" PRIu64
+			             " MB): sparse buffer, memory only where bytes go (granularity %" PRIu64 " KB)\n",
+			             overlap.begin, overlap.end, info.size >> 20u, granularity >> 10u);
+		} else {
+			std::fprintf(stderr, "[buf-sparse] the device made no sparse buffer for %" PRIu64 " MB: whole, as before\n",
+			             info.size >> 20u);
+		}
+	}
+	if (!made_sparse) {
+		id = m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, overlap.begin,
+		                           AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress,
+		                           overlap.end - overlap.begin);
+	}
 	auto& buffer = m_slot_buffers[id];
 	if (Common::FloorStats::Enabled()) {
 		auto& floor = Common::FloorStats::Get();
@@ -3800,6 +3852,70 @@ void ReportSyncSites() {
 }
 } // namespace
 
+// KYTY_BUFFER_SPARSE_MB (default 256; 0 = as before): a game buffer of at least this size is a
+// sparse buffer whose 1 MB chunks get video memory only when bytes go into them: a CPU upload of
+// guest bytes that are not all zero, a binding the GPU writes, a binding of at most 64 MB, a copy.
+// A chunk that never got memory reads as zeros (residencyNonResidentStrict, required for sparse
+// buffers), which is what the guest holds there. Wolverine binds one 2736-2800 MB raw buffer over
+// its whole GPU heap (0x1210000000/0x1230000000, [large-mirror]); before this it took all of it.
+uint64_t BufferCache::BufferSparseBytes() {
+	static const uint64_t bytes = [] {
+		const char* value = std::getenv("KYTY_BUFFER_SPARSE_MB");
+		const auto  mb    = value != nullptr ? std::strtoull(value, nullptr, 10) : 256ull;
+		return mb << 20u;
+	}();
+	return bytes;
+}
+
+static std::atomic<uint64_t> g_sparse_zero_skipped {0};
+
+uint64_t BufferCache::SparseZeroSkippedBytes() {
+	return g_sparse_zero_skipped.load(std::memory_order_relaxed);
+}
+
+// Whether the guest's bytes are all zero (unmapped memory reads as zero, as the upload does).
+static bool GuestRangeIsZero(uint64_t address, uint64_t size) {
+	constexpr uint64_t      Piece = 64 * 1024;
+	thread_local std::vector<uint64_t> scratch(Piece / sizeof(uint64_t));
+	while (size != 0) {
+		const auto bytes = std::min(size, Piece);
+		auto*      data  = scratch.data();
+		if (Libs::LibKernel::Memory::TryReadBacking(address, data, bytes) ||
+		    Libs::LibKernel::Memory::TryReadSparseBacking(address, data, bytes)) {
+			uint64_t any = 0;
+			const auto words = bytes / sizeof(uint64_t);
+			for (uint64_t i = 0; i < words; i++) {
+				any |= data[i];
+			}
+			const auto* tail = reinterpret_cast<const uint8_t*>(data) + words * sizeof(uint64_t);
+			for (uint64_t i = 0; i < bytes % sizeof(uint64_t); i++) {
+				any |= tail[i];
+			}
+			if (any != 0) {
+				return false;
+			}
+		}
+		address += bytes;
+		size -= bytes;
+	}
+	return true;
+}
+
+// A sparse game buffer: [vaddr, vaddr + size) (clamped to the buffer) gets memory.
+void BufferCache::CommitSparse(Buffer& buffer, uint64_t vaddr, uint64_t size) {
+	if (!buffer.IsSparse() || size == 0) {
+		return;
+	}
+	const auto lo = std::max(vaddr, buffer.CpuAddress());
+	const auto hi = std::min(vaddr + size, buffer.CpuAddress() + buffer.Size());
+	if (lo < hi && !buffer.MakeResident(lo - buffer.CpuAddress(), hi - lo)) {
+		static std::atomic<uint32_t> reported {0};
+		if (reported.fetch_add(1) < 16) {
+			std::fprintf(stderr, "[buf-sparse] no video memory for 0x%016" PRIx64 "+0x%" PRIx64 "\n", lo, hi - lo);
+		}
+	}
+}
+
 bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
                                     bool is_texel_buffer) {
 	KYTY_PROFILER_FUNCTION();
@@ -3809,6 +3925,11 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	}
 	if (buffer.lazy_resident) {
 		(void)EnsureResident(buffer, vaddr, size);
+	}
+	const bool sparse = buffer.IsSparse();
+	if (sparse && (is_written || size <= 64ull * MiB)) {
+		// GPU writes need memory under them; small bindings are what shaders also reach by pointer.
+		CommitSparse(buffer, vaddr, size);
 	}
 	SyncSite* site = nullptr;
 	if (SyncSitesEnabled()) {
@@ -3917,18 +4038,60 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	{
 		KYTY_PROFILER_BLOCK("Sync::Tracker");
 	ProtectReasonScope protect_reason_sync {"sync"};
+		// Sparse buffer: pieces in chunks without memory whose guest bytes are all zero are not
+		// uploaded (the chunk reads zeros); the others' chunks get memory before the copy.
+		std::vector<std::pair<uint64_t, uint64_t>> commit_runs;
+		const auto emit = [&](uint64_t address, uint64_t bytes) {
+			const auto offset = buffer.Offset(address);
+			if (sparse && !copies.empty() && copies.back().dstOffset + copies.back().size == offset &&
+			    copies.back().srcOffset + copies.back().size == total_size) {
+				copies.back().size += bytes;
+			} else {
+				copies.emplace_back(total_size, offset, bytes);
+			}
+			total_size += bytes;
+		};
 		m_memory_tracker.ForEachUploadRange(
 		    vaddr, size, is_written,
 		    [&](uint64_t address, uint64_t bytes) noexcept {
-			    copies.emplace_back(total_size, buffer.Offset(address), bytes);
-			    total_size += bytes;
+			    if (!sparse) {
+				    emit(address, bytes);
+				    return;
+			    }
+			    const auto chunk = buffer.SparseChunkBytes();
+			    const auto end   = address + bytes;
+			    for (auto at = address; at < end;) {
+				    const auto offset = buffer.Offset(at);
+				    const auto next   = std::min(end, buffer.CpuAddress() + (offset / chunk + 1) * chunk);
+				    const auto chunk_begin = offset / chunk * chunk;
+				    const bool queued = !commit_runs.empty() && commit_runs.back().first <= chunk_begin &&
+				                        chunk_begin < commit_runs.back().first + commit_runs.back().second;
+				    if (buffer.IsChunkResident(offset) || queued) {
+					    emit(at, next - at);
+				    } else if (!GuestRangeIsZero(at, next - at)) {
+					    if (!commit_runs.empty() && commit_runs.back().first + commit_runs.back().second == chunk_begin) {
+						    commit_runs.back().second += chunk;
+					    } else {
+						    commit_runs.emplace_back(chunk_begin, chunk);
+					    }
+					    emit(at, next - at);
+				    } else {
+					    g_sparse_zero_skipped.fetch_add(next - at, std::memory_order_relaxed);
+				    }
+				    at = next;
+			    }
 		    },
 		    [&]() noexcept {
 			    KYTY_PROFILER_BLOCK("Sync::Upload");
-			    source = UploadCopies(buffer, copies, total_size);
+			    for (const auto& [offset, bytes]: commit_runs) {
+				    CommitSparse(buffer, buffer.CpuAddress() + offset, bytes);
+			    }
+			    if (!copies.empty()) {
+				    source = UploadCopies(buffer, copies, total_size);
+			    }
 		    });
 	}
-	if (timed) {
+	if (path_stats) {
 		// Per path: calls, time and bytes, every 5 s (GPU thread and scanner together).
 		struct PathStats {
 			uint64_t calls = 0;
@@ -5905,6 +6068,9 @@ static void WatchGpuWriteDiag(uint64_t vaddr, uint64_t size, bool shared) {
 
 void BufferCache::SynchronizeAndMarkWritten(
     Buffer& buffer, std::span<const std::pair<uint64_t, uint64_t>> ranges) {
+	if (buffer.IsSparse()) {
+		for (const auto [from, to]: ranges) CommitSparse(buffer, from, to - from);
+	}
 	std::lock_guard write_lock(m_gpu_write_state_mutex);
 	if (buffer.IsShared()) {
 		for (const auto [from, to]: ranges) MarkGpuWritten(from, to - from, true);
@@ -5969,6 +6135,9 @@ void BufferCache::SynchronizeAndMarkWritten(
 		native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
 		                       vk::PipelineStageFlagBits::eTransfer,
 		                       vk::DependencyFlagBits::eByRegion, 0, nullptr, 1, &before, 0, nullptr);
+		if (buffer.IsSparse()) {
+			for (const auto& copy: copies) CommitSparse(buffer, buffer.CpuAddress() + copy.dstOffset, copy.size);
+		}
 		native.copyBuffer(source, buffer.Handle(), static_cast<uint32_t>(copies.size()), copies.data());
 		auto after = before;
 		after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;

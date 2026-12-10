@@ -5,6 +5,7 @@
 #include "common/common.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -60,6 +61,21 @@ public:
 	// runs (chunks of kSparseChunk). False if the device gave no memory.
 	bool MakeResident(uint64_t offset, uint64_t size);
 	static constexpr uint64_t kSparseChunk = uint64_t {1} << 20u;
+	// Sparse only: the chunk holding byte `offset` has memory.
+	[[nodiscard]] bool IsChunkResident(uint64_t offset) const noexcept {
+		const auto chunk = std::max(kSparseChunk, m_sparse_granularity);
+		return offset < m_size && m_sparse_chunks[static_cast<size_t>(offset / chunk)];
+	}
+	[[nodiscard]] uint64_t SparseChunkBytes() const noexcept { return std::max(kSparseChunk, m_sparse_granularity); }
+	// KYTY_BUFFER_SPARSE_MB: a sparse game buffer gets its guest address and device address (BDA),
+	// as the plain constructor gives them; its bytes counted in GameSparseStats.
+	void AdoptGameAddress(uint64_t cpu_address);
+	struct GameSparseStats {
+		uint64_t buffers   = 0;
+		uint64_t virtual_  = 0;
+		uint64_t committed = 0;
+	};
+	static GameSparseStats GetGameSparseStats() noexcept;
 
 	[[nodiscard]] bool IsShared() const noexcept { return m_imported != VK_NULL_HANDLE; }
 	// Frees the import now (its host memory is about to go away); the GPU must be idle.
@@ -131,6 +147,7 @@ private:
 	uint64_t                      m_sparse_committed   = 0;
 	std::vector<bool>             m_sparse_chunks;
 	std::vector<VmaAllocation>    m_sparse_allocations;
+	bool                          m_game_sparse = false;
 };
 
 class StreamBuffer final: public Buffer {

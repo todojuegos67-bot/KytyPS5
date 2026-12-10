@@ -96,6 +96,11 @@ public:
 	[[nodiscard]] Buffer&  GetBuffer(BufferId id) { return m_slot_buffers[id]; }
 	// v386 [mem-census]: what the cache holds.
 	[[nodiscard]] uint64_t TotalUsedMemory() const noexcept { return m_total_used_memory; }
+	// KYTY_BUFFER_SPARSE_MB: the size from which game buffers are sparse (0: never), and the bytes of
+	// all-zero guest memory not uploaded into them so far.
+	static uint64_t BufferSparseBytes();
+	static uint64_t SparseZeroSkippedBytes();
+	void            CommitSparse(Buffer& buffer, uint64_t vaddr, uint64_t size);
 	[[nodiscard]] size_t   BufferCount() const noexcept { return m_slot_buffers.size(); }
 	// v0.5b: true when [vaddr, vaddr+size) overlaps a live host zone without fitting inside it
 	// (KYTY_ZONE_CROSS_SNAPSHOT=0: always false).
