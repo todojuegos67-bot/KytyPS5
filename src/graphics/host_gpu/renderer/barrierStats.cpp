@@ -316,6 +316,10 @@ void SetBarrierSite(const std::source_location* site) noexcept {
 	t_site = site;
 }
 
+const std::source_location* CurrentBarrierSite() noexcept {
+	return t_site;
+}
+
 void InstallBarrierStats() {
 	if (std::getenv("KYTY_BARRIER_STATS") == nullptr) {
 		return;

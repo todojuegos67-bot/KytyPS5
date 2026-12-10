@@ -10,6 +10,8 @@ namespace Libs::Graphics {
 // caller through SetBarrierSite; direct vk::CommandBuffer calls are named by their host stack.
 void InstallBarrierStats();
 void SetBarrierSite(const std::source_location* site) noexcept;
+// The CommandRecorder call site of the barrier being recorded on this thread (nullptr: none).
+const std::source_location* CurrentBarrierSite() noexcept;
 
 } // namespace Libs::Graphics
 

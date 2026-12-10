@@ -1,6 +1,8 @@
 #include "graphics/host_gpu/renderer/barrierMerge.h"
 
 #include "graphics/host_gpu/renderer/barrierSink.h"
+#include "graphics/host_gpu/renderer/barrierStats.h"
+#include "graphics/host_gpu/renderer/passCost.h"
 
 #include "graphics/host_gpu/renderer/syncToggle.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -147,6 +149,48 @@ PFN_vkCmdPipelineBarrier  g_barrier      = nullptr;
 PFN_vkCmdPipelineBarrier2 g_barrier2     = nullptr;
 PFN_vkCmdPipelineBarrier2 g_barrier2_khr = nullptr;
 
+
+// ---- KYTY_PASS_COST "[gpu-gap]" (passCost.h): the emulator's own commands, timed ----
+
+inline bool GapOn() {
+	return PassCost::Enabled() && PassCost::Gap::Meter::Get().Ready();
+}
+
+template <typename F>
+inline void GapTimed(VkCommandBuffer command, uint32_t cat, const void* site, F&& record) {
+	if (!GapOn()) {
+		record();
+		return;
+	}
+	auto&         meter = PassCost::Gap::Meter::Get();
+	const int32_t slot  = meter.Open(command, cat, site);
+	record();
+	meter.Close(command, slot);
+}
+
+uint32_t BarrierCat2(const VkDependencyInfo* info) {
+	if (info->imageMemoryBarrierCount != 0) return PassCost::Gap::BarrierImage;
+	for (uint32_t i = 0; i < info->memoryBarrierCount; i++) {
+		const auto& m = info->pMemoryBarriers[i];
+		if (FullMemory(m.srcStageMask, m.srcAccessMask, m.dstStageMask, m.dstAccessMask)) return PassCost::Gap::BarrierFull;
+	}
+	return PassCost::Gap::BarrierPart;
+}
+
+// Hook id -> category (passCost.h Gap::Cat); CatCount: not timed here.
+constexpr uint32_t GapCatOf(int id) {
+	using namespace PassCost::Gap;
+	if ((id >= 17 && id <= 28) || id == 77 || id == 81 || id == 82) return Copy;
+	if (id >= 29 && id <= 31) return Blit;
+	if (id >= 32 && id <= 34) return Resolve;
+	if (id == 35 || id == 36) return Fill;
+	if (id >= 37 && id <= 39) return Clear;
+	if (id == 40 || id == 41 || id == 44 || id == 45) return RpBegin;
+	if ((id >= 42 && id <= 43) || (id >= 46 && id <= 49)) return RpEnd;
+	if (id == 75 || id == 76) return AsBuild;
+	return CatCount;
+}
+
 // ---- Coalescing (barrierMerge.h) ----
 
 bool CoalesceConfigured() {
@@ -230,7 +274,8 @@ void RecordGroup(PendingGroup& group) {
 	info.pMemoryBarriers         = group.has_memory ? &memory : nullptr;
 	info.imageMemoryBarrierCount = group.image_count;
 	info.pImageMemoryBarriers    = group.image_count != 0 ? group.images.data() : nullptr;
-	(g_barrier2 != nullptr ? g_barrier2 : g_barrier2_khr)(group.command, &info);
+	GapTimed(group.command, BarrierCat2(&info), nullptr,
+	         [&] { (g_barrier2 != nullptr ? g_barrier2 : g_barrier2_khr)(group.command, &info); });
 	if (group.calls > 1) {
 		g_coalesced.fetch_add(group.calls - 1u, std::memory_order_relaxed);
 	}
@@ -436,8 +481,12 @@ VKAPI_ATTR void VKAPI_CALL HookBarrier(VkCommandBuffer command, VkPipelineStageF
 	g_full.fetch_add(full ? 1 : 0, std::memory_order_relaxed);
 	if (!CoalesceConfigured() || !Coalesce1(command, src, dst, flags, memory_count, memory, buffer_count,
 	                                        buffers, image_count, images)) {
-		g_barrier(command, src, dst, flags, memory_count, memory, buffer_count, buffers, image_count,
-		          images);
+		const uint32_t cat = image_count != 0 ? PassCost::Gap::BarrierImage
+		                     : full          ? PassCost::Gap::BarrierFull
+		                                     : PassCost::Gap::BarrierPart;
+		GapTimed(command, cat, CurrentBarrierSite(), [&] {
+			g_barrier(command, src, dst, flags, memory_count, memory, buffer_count, buffers, image_count, images);
+		});
 	}
 	NoteBarrier(command, full);
 	Report();
@@ -462,7 +511,7 @@ VKAPI_ATTR void VKAPI_CALL HookBarrier2(VkCommandBuffer command, const VkDepende
 	}
 	g_full.fetch_add(full ? 1 : 0, std::memory_order_relaxed);
 	if (!CoalesceConfigured() || !Coalesce2(command, info)) {
-		(*Original)(command, info);
+		GapTimed(command, BarrierCat2(info), CurrentBarrierSite(), [&] { (*Original)(command, info); });
 	}
 	NoteBarrier(command, full);
 	Report();
@@ -480,6 +529,24 @@ struct Hook<Id, R(VKAPI_PTR*)(VkCommandBuffer, A...)> {
 		// (hooks 0 and 2, begin and reset: the command buffer starts over, nothing to record).
 		RecordPendingBefore(command, Id == 0 || Id == 2);
 		NoteCommand(command);
+		if constexpr (Id == 0 || Id == 1 || GapCatOf(Id) != PassCost::Gap::CatCount) {
+			if (GapOn()) {
+				auto& meter = PassCost::Gap::Meter::Get();
+				if constexpr (Id == 0) {
+					const R result = original(command, args...);
+					if (result == VK_SUCCESS) meter.SpanBegin(command);
+					return result;
+				} else if constexpr (Id == 1) {
+					meter.SpanEnd(command);
+					return original(command, args...);
+				} else {
+					const int32_t slot = meter.Open(command, GapCatOf(Id), nullptr);
+					original(command, args...);
+					meter.Close(command, slot);
+					return;
+				}
+			}
+		}
 		return original(command, args...);
 	}
 	static void Install(Fn& slot) {
@@ -507,6 +574,7 @@ void InstallBarrierMerge() {
 		return;
 	}
 	auto& d = VULKAN_HPP_DEFAULT_DISPATCHER;
+	PassCost::Gap::g_raw_write_timestamp.store(d.vkCmdWriteTimestamp); // KYTY_PASS_COST [gpu-gap]
 	if (d.vkCmdPipelineBarrier == nullptr || d.vkCmdPipelineBarrier2 == nullptr) {
 		std::fprintf(stderr, "[barrier-merge] missing entry points: off\n");
 		return;

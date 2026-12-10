@@ -83,6 +83,272 @@ inline uint64_t Key(uint32_t kind, uint64_t shader_hash) {
 	return (shader_hash & 0x3fffffffffffffffull) | (static_cast<uint64_t>(kind) << 61u);
 }
 
+
+// KYTY_PASS_COST=1, second line "[gpu-gap]" (same 5 s window as "[pass-cost]"): where the GPU frame
+// goes OUTSIDE the game's draws and dispatches, so that the parts add up to the frametime.
+//  busy/idle: every primary command buffer gets a timestamp at its start and its end (all of them,
+//    not sampled); the union of those spans is the time the GPU had emulator work queued, the rest
+//    of the window is idle (the GPU waited for the CPU: submission, present, fences).
+//  categories (barrierMerge.cpp hooks, one call in KYTY_PASS_COST_SAMPLE timed, scaled up):
+//    barriers: TOP_OF_PIPE before and after, i.e. how long the command processor was held at the
+//      barrier waiting for the work in front of it (an upper bound of the bubble it makes), split
+//      in full (ALL_COMMANDS->ALL_COMMANDS memory), image (layout transitions) and partial;
+//    copies, blits, resolves, clears, fills, render pass begin (load) and end (store), AS builds:
+//      BOTTOM_OF_PIPE before and after, the time the command adds once the work before it is done.
+//  top barrier sites by wait (CommandRecorder call sites; "coalesced" = a KYTY_BARRIER_COALESCE group).
+namespace Gap {
+// KYTY_PASS_COST_GAP_SAMPLE (default 16): one emulator command in that many is timed.
+inline uint32_t GapSampleEvery() {
+	static const uint32_t every = [] {
+		const char* value = std::getenv("KYTY_PASS_COST_GAP_SAMPLE");
+		const long  n     = value != nullptr ? std::strtol(value, nullptr, 10) : 16;
+		return static_cast<uint32_t>(std::clamp(n, 1L, 256L));
+	}();
+	return every;
+}
+enum Cat : uint32_t {
+	BarrierFull, BarrierImage, BarrierPart, Copy, Blit, Resolve, Clear, Fill, RpBegin, RpEnd, AsBuild, CatCount,
+	Span = 31,
+};
+inline const char* CatName(uint32_t c) {
+	static const char* const Names[] = {"barrier-full", "barrier-image", "barrier-part", "copy",  "blit",   "resolve",
+	                                    "clear",        "fill",          "rp-begin",     "rp-end", "as-build"};
+	return c < CatCount ? Names[c] : "?";
+}
+
+class Meter {
+public:
+	static Meter& Get() {
+		static Meter meter;
+		return meter;
+	}
+	[[nodiscard]] bool Ready() const { return m_ready.load(std::memory_order_acquire); }
+	void Init(vk::Device device, float period_ns, PFN_vkCmdWriteTimestamp write) {
+		std::lock_guard lock(m_mutex);
+		if (m_ready.load(std::memory_order_relaxed) || m_failed || write == nullptr) return;
+		VkQueryPoolCreateInfo info {};
+		info.sType      = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+		info.queryType  = VK_QUERY_TYPE_TIMESTAMP;
+		info.queryCount = Slots * 2u;
+		VkQueryPool pool = VK_NULL_HANDLE;
+		if (VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateQueryPool(device, &info, nullptr, &pool) != VK_SUCCESS) {
+			m_failed = true;
+			return;
+		}
+		m_device    = device;
+		m_pool      = pool;
+		m_period_ns = period_ns;
+		m_write     = write;
+		m_free.reserve(Slots);
+		for (uint32_t i = Slots; i > 0; i--) m_free.push_back(i - 1u);
+		m_ready.store(true, std::memory_order_release);
+	}
+	// A timed command: Open before it, Close after it (slot -1: not timed).
+	int32_t Open(VkCommandBuffer command, uint32_t cat, const void* site) {
+		static std::atomic<uint32_t> counter {0};
+		if (counter.fetch_add(1, std::memory_order_relaxed) % GapSampleEvery() != 0) return -1;
+		std::lock_guard lock(m_mutex);
+		const int32_t slot = Take(cat, site, GapSampleEvery());
+		if (slot >= 0) {
+			m_write(command, cat <= BarrierPart ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+			        m_pool, static_cast<uint32_t>(slot) * 2u);
+		}
+		return slot;
+	}
+	void Close(VkCommandBuffer command, int32_t slot) {
+		if (slot < 0) return;
+		const uint32_t cat = m_cat[slot];
+		m_write(command, cat <= BarrierPart ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+		        m_pool, static_cast<uint32_t>(slot) * 2u + 1u);
+		std::lock_guard lock(m_mutex);
+		m_state[slot] = StateRecorded;
+	}
+	// Primary command buffers: after vkBeginCommandBuffer and before vkEndCommandBuffer.
+	void SpanBegin(VkCommandBuffer command) {
+		std::lock_guard lock(m_mutex);
+		const auto it = m_spans.find(command);
+		if (it != m_spans.end()) { // begun again without an end: the old span is dropped
+			Free(it->second);
+			m_spans.erase(it);
+		}
+		const int32_t slot = Take(Span, nullptr, 1);
+		if (slot < 0) return;
+		m_spans.emplace(command, slot);
+		m_write(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, m_pool, static_cast<uint32_t>(slot) * 2u);
+	}
+	void SpanEnd(VkCommandBuffer command) {
+		std::lock_guard lock(m_mutex);
+		const auto it = m_spans.find(command);
+		if (it == m_spans.end()) return;
+		const int32_t slot = it->second;
+		m_spans.erase(it);
+		m_write(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_pool, static_cast<uint32_t>(slot) * 2u + 1u);
+		m_state[slot] = StateRecorded;
+	}
+	// From PassCost::Meter::Report (its window). draw_gpu_ms: [pass-cost] GPU ms per frame.
+	void Report(double seconds, double frames, double draw_gpu_ms) {
+		std::lock_guard lock(m_mutex);
+		Harvest();
+		// Union of the spans.
+		std::sort(m_intervals.begin(), m_intervals.end());
+		double busy = 0.0, first = 0.0, last = 0.0;
+		uint64_t cur_b = 0, cur_e = 0;
+		bool open = false;
+		for (const auto& [b, e] : m_intervals) {
+			if (!open) {
+				cur_b = b, cur_e = e, open = true;
+				first = static_cast<double>(b);
+				continue;
+			}
+			if (b > cur_e) {
+				busy += static_cast<double>(cur_e - cur_b);
+				cur_b = b;
+			}
+			cur_e = std::max(cur_e, e);
+		}
+		if (open) {
+			busy += static_cast<double>(cur_e - cur_b);
+			last = static_cast<double>(cur_e);
+		}
+		const double busy_ms  = busy * m_period_ns / 1e6 / frames;
+		const double frame_ms = seconds * 1000.0 / frames;
+		double       cat_sum  = 0.0;
+		std::string  cats;
+		for (uint32_t c = 0; c < CatCount; c++) {
+			const double ms = static_cast<double>(m_cat_ns[c]) / 1e6 / frames;
+			if (c > BarrierPart) cat_sum += ms;
+			char text[80];
+			std::snprintf(text, sizeof(text), " %s=%.2fms(n%.0f)", CatName(c), ms, static_cast<double>(m_cat_n[c]) / frames);
+			cats += text;
+		}
+		std::vector<std::pair<const void*, uint64_t>> sites(m_site_ns.begin(), m_site_ns.end());
+		std::sort(sites.begin(), sites.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+		std::string top;
+		for (size_t i = 0; i < sites.size() && i < 10u; i++) {
+			const auto* site = static_cast<const std::source_location*>(sites[i].first);
+			char        text[200];
+			if (site == nullptr) {
+				std::snprintf(text, sizeof(text), " direct/coalesced=%.2fms", static_cast<double>(sites[i].second) / 1e6 / frames);
+			} else {
+				const char* file = site->file_name();
+				const char* base = std::strrchr(file, '/');
+				const char* base2 = std::strrchr(file, '\\');
+				if (base2 != nullptr && (base == nullptr || base2 > base)) base = base2;
+				std::snprintf(text, sizeof(text), " %s:%u=%.2fms", base != nullptr ? base + 1 : file,
+				              static_cast<unsigned>(site->line()), static_cast<double>(sites[i].second) / 1e6 / frames);
+			}
+			top += text;
+		}
+		const double barrier_wait = static_cast<double>(m_cat_ns[BarrierFull] + m_cat_ns[BarrierImage] + m_cat_ns[BarrierPart]) / 1e6 / frames;
+		std::fprintf(stderr,
+		             "[gpu-gap] %.1f s, %.0f frames: frame %.2f ms = GPU busy %.2f (%.0f cmdbufs/f, window %.2f) + idle %.2f | "
+		             "busy = draws/dispatches %.2f + emulator cmds %.2f + rest %.2f (drain/ramp, untimed) | barrier wait %.2f "
+		             "(upper bound) |%s | barrier wait by site:%s%s\n",
+		             seconds, frames, frame_ms, busy_ms, static_cast<double>(m_spans_done) / frames,
+		             open ? (last - first) * m_period_ns / 1e6 / frames : 0.0, std::max(0.0, frame_ms - busy_ms),
+		             draw_gpu_ms, cat_sum, busy_ms - draw_gpu_ms - cat_sum, barrier_wait, cats.c_str(), top.c_str(),
+		             m_dropped != 0 ? " (some samples dropped: ring full)" : "");
+		m_intervals.clear();
+		m_cat_ns.fill(0);
+		m_cat_n.fill(0);
+		m_site_ns.clear();
+		m_spans_done = 0;
+		m_dropped    = 0;
+	}
+
+private:
+	static constexpr uint32_t Slots          = 16384;
+	static constexpr uint8_t  StateFree      = 0;
+	static constexpr uint8_t  StateOpen      = 1;
+	static constexpr uint8_t  StateRecorded  = 2;
+	// m_mutex held.
+	int32_t Take(uint32_t cat, const void* site, uint32_t scale) {
+		if (m_free.size() < Slots / 2u) Harvest(1024u);
+		if (m_free.empty()) {
+			Harvest(Slots);
+			if (m_free.empty()) {
+				m_dropped++;
+				return -1;
+			}
+		}
+		const uint32_t slot = m_free.back();
+		m_free.pop_back();
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkResetQueryPool(m_device, m_pool, slot * 2u, 2u);
+		m_state[slot] = StateOpen;
+		m_cat[slot]   = cat;
+		m_site[slot]  = site;
+		m_scale[slot] = static_cast<uint16_t>(scale);
+		m_age[slot]   = NowS();
+		return static_cast<int32_t>(slot);
+	}
+	void Free(uint32_t slot) {
+		m_state[slot] = StateFree;
+		m_free.push_back(slot);
+	}
+	// Reads every recorded slot whose two timestamps are there; slots never submitted age out.
+	static uint32_t NowS() {
+		return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::seconds>(
+		                                 std::chrono::steady_clock::now().time_since_epoch())
+		                                 .count());
+	}
+	void Harvest(uint32_t limit = Slots) {
+		const uint32_t now = NowS();
+		for (uint32_t n = 0; n < limit; n++) {
+			const uint32_t slot = m_cursor;
+			m_cursor            = (m_cursor + 1u) % Slots;
+			if (m_state[slot] == StateOpen && m_cat[slot] != Span && now - m_age[slot] > 3u) {
+				Free(slot); // its command was never closed (the command buffer was reset)
+				continue;
+			}
+			if (m_state[slot] != StateRecorded) continue;
+			uint64_t   v[4] {};
+			const auto r = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetQueryPoolResults(
+			    m_device, m_pool, slot * 2u, 2u, sizeof(v), v, 2u * sizeof(uint64_t),
+			    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+			if (r != VK_SUCCESS || v[1] == 0 || v[3] == 0) {
+				if (now - m_age[slot] > 3u) Free(slot); // recorded, never submitted (or reset)
+				continue;
+			}
+			if (v[2] >= v[0]) {
+				if (m_cat[slot] == Span) {
+					m_intervals.emplace_back(v[0], v[2]);
+					m_spans_done++;
+				} else {
+					const auto ns = static_cast<uint64_t>(static_cast<double>(v[2] - v[0]) * m_period_ns) * m_scale[slot];
+					m_cat_ns[m_cat[slot]] += ns;
+					m_cat_n[m_cat[slot]] += m_scale[slot];
+					if (m_cat[slot] <= BarrierPart) m_site_ns[m_site[slot]] += ns;
+				}
+			}
+			Free(slot);
+		}
+	}
+	std::mutex                                        m_mutex;
+	std::atomic<bool>                                 m_ready {false};
+	bool                                              m_failed = false;
+	VkDevice                                          m_device = VK_NULL_HANDLE;
+	VkQueryPool                                       m_pool   = VK_NULL_HANDLE;
+	PFN_vkCmdWriteTimestamp                           m_write  = nullptr;
+	float                                             m_period_ns = 1.0f;
+	std::vector<uint32_t>                             m_free;
+	std::array<uint8_t, Slots>                        m_state {};
+	std::array<uint32_t, Slots>                       m_age {};
+	uint32_t                                          m_cursor = 0;
+	std::array<uint32_t, Slots>                       m_cat {};
+	std::array<uint16_t, Slots>                       m_scale {};
+	std::array<const void*, Slots>                    m_site {};
+	std::unordered_map<VkCommandBuffer, int32_t>      m_spans;
+	std::vector<std::pair<uint64_t, uint64_t>>        m_intervals;
+	std::array<uint64_t, CatCount>                    m_cat_ns {};
+	std::array<uint64_t, CatCount>                    m_cat_n {};
+	std::unordered_map<const void*, uint64_t>         m_site_ns;
+	uint64_t                                          m_spans_done = 0, m_dropped = 0;
+};
+
+// The raw vkCmdWriteTimestamp (barrierMerge.cpp, before its hook), for Gap::Meter::Init.
+inline std::atomic<PFN_vkCmdWriteTimestamp> g_raw_write_timestamp {nullptr};
+} // namespace Gap
+
 class Meter {
 public:
 	static Meter& Get() {
@@ -109,6 +375,7 @@ public:
 				m_failed = true;
 				return -1;
 			}
+			Gap::Meter::Get().Init(device, period_ns, Gap::g_raw_write_timestamp.load());
 		}
 		if (m_pending == Slots) {
 			m_untimed++;
@@ -188,6 +455,7 @@ private:
 		             m_gpu_ns / 1e6 / frames, static_cast<unsigned long long>(m_timed),
 		             static_cast<unsigned long long>(m_untimed), m_cpu_ns / 1e6 / frames, gpu_top.c_str(),
 		             cpu_top.c_str());
+		Gap::Meter::Get().Report(seconds, frames, m_gpu_ns / 1e6 / frames);
 		m_start_frame = frame;
 		m_start       = now;
 		m_cpu_ns = m_gpu_ns = m_timed = m_untimed = 0;
