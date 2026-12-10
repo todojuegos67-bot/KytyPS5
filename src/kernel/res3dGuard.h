@@ -36,13 +36,16 @@ void OnModuleLoaded(const char* name, uint64_t base);
 // to w x h (the display buffers themselves keep their 4K memory, +0x60). Returns the entries at w x h afterwards.
 int SetDisplaySize(uint32_t w, uint32_t h);
 
-// Pro minimo (KYTY_WOLV_PRO_MINIMAL, 1 por defecto, solo con --trinity): el juego arranca en modo base
+// Pro minimo (KYTY_WOLV_PRO_MINIMAL=1 para activarlo, APAGADO por defecto, solo con --trinity): el juego arranca en modo base
 // (GetOperationMode = 2) y la marca Pro 0xad13be5 vale 1 solo entre sceSystemServiceHideSplashScreen
 // (0x3cc57f0, unica llamada, init del render) y la primera llamada Mfsr2 tras Initialize (despues de los
 // dos lectores de FUN_03ec4100: 0x3ec4125 y 0x3ec417c). El dispatch (FUN_03ec4720, 0x3ec4742) solo mira
 // 0xbdfa6e0 (contexto creado), no la marca.
 bool ProMinimal();
 void SetProFlag(uint8_t v, const char* phase);
+// Agranda el presupuesto de RenderGpuWcLarge (tabla 0xaddf468) antes de que se cree el heap (0x3cc5929).
+// KYTY_WOLV_PRO_WC_EXTRA_MB (512 por defecto).
+void GrowWcLargeBudget(const char* phase);
 
 } // namespace Kernel::Res3dGuard
 

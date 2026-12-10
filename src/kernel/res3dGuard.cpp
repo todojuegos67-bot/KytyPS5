@@ -245,6 +245,43 @@ void SetProFlag(uint8_t v, const char* phase) {
 	std::fprintf(stderr, "[pro-min] marca Pro 0xad13be5 %u -> %u (%s)%s\n", cur, v, phase, ok ? "" : " ERROR escritura");
 }
 
+// Ghidra: el heap RenderGpuWcLarge (0xbeb0830) se crea en 0x3f76f19 (FUN_03f76ef0 <- 0x3f0b061 <- 0x3f28e09
+// <- 0x3cc5929, DESPUES de HideSplashScreen 0x3cc57f0) con el presupuesto de la tabla 0xaddf468 (entradas de
+// 0x20: +0xc crc del nombre, +0x10 bytes; FUN_039ff960 0x39ffceb). La tabla se carga con las etiquetas de
+// config de 0xaddbf40; "trinity" (crc 0x67a1cde1) solo se anade si 0xad13be5==1 en 0x39dc5df, y con
+// GetOperationMode=2 no se anade: el heap sale con el presupuesto base y los buffers Pro (marca=1) no caben
+// (0x3f77eb7 -> NULL -> ud2 0x3f77f3c). Aqui se agranda solo esa entrada, justo antes de crear el heap.
+void GrowWcLargeBudget(const char* phase) {
+	if (!ProMinimal()) return;
+	const uint64_t base = g_eboot_base_any.load();
+	if (base == 0) return;
+	constexpr uint64_t kTable = 0x0addf468, kCount = 0x0addf470;
+	constexpr uint32_t kCrcWcLarge = 0x45905c5eu; // crc("RenderGpuWcLarge"), semilla 0xedb88320, tabla 0x7e1e0d0
+	uint64_t mb = 512;
+	if (const char* e = std::getenv("KYTY_WOLV_PRO_WC_EXTRA_MB"); e != nullptr) mb = std::strtoull(e, nullptr, 10);
+	int64_t q = 0;
+	int32_t n = 0;
+	if (!Read(base + kTable, &q, 8) || !Read(base + kCount, &n, 4) || n <= 0 || n > 100000) {
+		std::fprintf(stderr, "[pro-min] presupuestos 0xaddf468 no legibles (%s)\n", phase);
+		return;
+	}
+	const uint64_t arr = q >= 0 ? static_cast<uint64_t>(q) : base + kTable + static_cast<int64_t>(static_cast<int32_t>(q));
+	for (int32_t i = 0; i < n; i++) {
+		uint32_t crc = 0;
+		if (!Read(arr + i * 0x20ull + 0xc, &crc, 4)) break;
+		if (crc != kCrcWcLarge) continue;
+		uint64_t cur = 0;
+		Read(arr + i * 0x20ull + 0x10, &cur, 8);
+		const uint64_t nv = cur + (mb << 20);
+		const bool ok = mb == 0 || Write(arr + i * 0x20ull + 0x10, &nv, 8);
+		std::fprintf(stderr, "[pro-min] presupuesto RenderGpuWcLarge (entrada %d) %llu MB -> %llu MB (+%llu MB, %s)%s\n", i,
+		             (unsigned long long)(cur >> 20), (unsigned long long)((mb == 0 ? cur : nv) >> 20), (unsigned long long)mb, phase,
+		             ok ? "" : " ERROR escritura");
+		return;
+	}
+	std::fprintf(stderr, "[pro-min] RenderGpuWcLarge no esta en la tabla de presupuestos (%d entradas)\n", n);
+}
+
 void OnModuleLoaded(const char* name, uint64_t base) {
 	if (name == nullptr || std::strcmp(name, "eboot.bin") != 0) return;
 	g_eboot_base_any.store(base);

@@ -86,6 +86,7 @@ struct SystemServiceHdrToneMapLuminance {
 static int KYTY_SYSV_ABI SystemServiceHideSplashScreen() {
 	PRINT_NAME();
 	// Ghidra: unica llamada 0x3cc57f0 (FUN_03cc5350, init del render); despues 0x3cc5e5f -> FUN_03ec4100 crea Mfsr2.
+	::Kernel::Res3dGuard::GrowWcLargeBudget("HideSplashScreen, antes de crear el heap en 0x3cc5929");
 	::Kernel::Res3dGuard::SetProFlag(1, "init render: antes de FUN_03ec4100");
 
 	return OK;
