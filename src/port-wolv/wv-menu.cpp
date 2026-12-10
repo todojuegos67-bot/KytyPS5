@@ -180,10 +180,8 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc, bool in_game, const La
 		                [&s] { s.graphics_mode = ModeOf(s); });
 		r3.restart = in_game;
 		t.rows.push_back(r3);
-		Row ri = StrRow(T("Resolución interna del juego"), T("Tamaño al que el juego hace efectos, HUD y composición. Más baja = más FPS."),
-		                Items(kInternalRes, kInternalResCount), &s.internal_res);
-		ri.restart = in_game;
-		t.rows.push_back(ri);
+		// "Resolución interna del juego": hidden. The game fills its 3840x2160 display buffers whatever
+		// the display state says (FUN_03b0d1c0), so the row had no real effect (videoOut KYTY_WOLV_OUTPUT_TARGET off).
 		Row rt = BoolRow(T("Ray tracing"), T("Ray tracing del juego. No: lo quita entero (reflejos, sombras, AO y BVH); usa SSR y sombras normales."), &s.raytracing);
 		rt.restart = in_game;
 		t.rows.push_back(rt);
@@ -306,10 +304,8 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc, bool in_game, const La
 		                [&s] { s.graphics_mode = ModeOf(s); });
 		r3.restart = in_game;
 		t.rows.push_back(r3);
-		Row ri = StrRow(T("Resolución interna del juego"), T("Tamaño al que el juego hace efectos, HUD y composición. Más baja = más FPS."),
-		                Items(kInternalRes, kInternalResCount), &s.internal_res);
-		ri.restart = in_game;
-		t.rows.push_back(ri);
+		// "Resolución interna del juego": hidden. The game fills its 3840x2160 display buffers whatever
+		// the display state says (FUN_03b0d1c0), so the row had no real effect (videoOut KYTY_WOLV_OUTPUT_TARGET off).
 		tabs.push_back(std::move(t));
 	}
 	(void)in_game;
