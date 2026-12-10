@@ -464,10 +464,12 @@ struct Tex {
 	std::atomic<uint32_t> estado {0}; // 0 nada, 1 pedida, 2 lista, 3 no se puede (nula, formato, ...)
 	std::atomic<uint64_t> vista {0}, muestreador {0};
 	std::atomic<uint32_t> reintento {0}; // (12-10k) busquedas con estado 3: cada 512 se vuelve a pedir
+	std::atomic<uint64_t> uso {0};       // (12-10n) __rdtsc del ultimo uso (reemplazo de las que llevan ~10 s sin usarse)
 };
 inline Tex           g_tex[TexN];
 inline std::atomic<uint32_t> g_tex_pedidas {0};
 inline std::atomic<uint64_t> g_tex_llena {0}; // (sombras17) BuscarTex sin hueco libre (64 sondeos ocupados): pide un vaciado
+inline std::atomic<uint64_t> g_tex_reemplazos {0}; // (12-10n) entradas viejas (sin uso ~10 s) reutilizadas con la tabla llena
 [[nodiscard]] inline uint64_t TexClave(const uint32_t t[8], const uint32_t s[4], uint32_t dim = 2) {
 	uint64_t h = 0xcbf29ce484222325ull;
 	for (int i = 0; i < 8; ++i) h = (h ^ t[i]) * 0x100000001b3ull;
@@ -502,7 +504,7 @@ inline std::atomic<uint64_t> g_tex_rechazadas {0};
 // en VistasMuertas; aqui se publica en g_tex y DESPUES se comprueba que el hueco de la tabla sigue igual (seq_cst): o el
 // barrido ve la entrada en estado 2 y la vuelve a pedir, o aqui se ve el hueco cambiado y se deshace.
 inline std::atomic<uint64_t> g_tex_al_momento {0}, g_tex_al_momento_no {0};
-[[nodiscard]] inline bool TexAlMomento(Tex& e, const uint32_t t[8], const uint32_t s[4], uint32_t dim) {
+[[nodiscard]] inline bool TexAlMomento(Tex& e, const uint32_t t[8], const uint32_t s[4], uint32_t dim, uint64_t k) {
 	if (dim != 2) return false;
 	uint32_t hueco = 0;
 	uint64_t seq   = 0;
@@ -515,12 +517,64 @@ inline std::atomic<uint64_t> g_tex_al_momento {0}, g_tex_al_momento_no {0};
 	e.vista.store(v, std::memory_order_relaxed);
 	e.muestreador.store(mu, std::memory_order_relaxed);
 	if (!e.estado.compare_exchange_strong(es, 2u, std::memory_order_seq_cst)) return e.estado.load(std::memory_order_acquire) == 2;
-	if (!SombrasTex::VistaSigue(hueco, seq)) {
+	// (12-10n) la entrada pudo reemplazarse (TexReemplazar) entre la busqueda y aqui: si ya no es la de esta clave, se deshace
+	if (!SombrasTex::VistaSigue(hueco, seq) || e.clave.load(std::memory_order_seq_cst) != k) {
 		uint32_t dos = 2;
 		if (e.estado.compare_exchange_strong(dos, 1u, std::memory_order_seq_cst)) g_tex_pedidas.fetch_add(1, std::memory_order_release);
 		return false;
 	}
 	g_tex_al_momento.fetch_add(1, std::memory_order_relaxed);
+	return true;
+}
+// (12-10n) marca de uso (solo si la anterior tiene mas de ~30 ms: una escritura de vez en cuando, no por draw)
+inline void TexUsada(Tex& e) {
+	const uint64_t ahora = __rdtsc();
+	if (ahora - e.uso.load(std::memory_order_relaxed) > 100'000'000ull) e.uso.store(ahora, std::memory_order_relaxed);
+}
+// (12-10n) Reemplazo con la tabla llena: de los 64 sondeos de `k`, la entrada mas vieja sin uso desde hace ~10 s (3e10 ciclos
+// del TSC) y que no este PEDIDA (estado 1: el hilo de render podria estar leyendo su T#) pasa a ser la de (T#, S#). Orden:
+// clave vieja -> 1 (nadie la encuentra), estado 2/3 -> 0 (el hilo de render no la vuelve a resolver ni la da por buena al
+// ejecutar), T#/S#, estado 1, clave nueva. TexAlMomento comprueba la clave despues de dar la entrada por lista.
+[[nodiscard]] inline bool TexReemplazar(const uint32_t t[8], const uint32_t s[4], uint32_t dim, uint64_t k, uint64_t& vista, uint64_t& mu,
+                                        int* por, uint32_t i0, int& i_out) {
+	const uint64_t ahora = __rdtsc();
+	uint32_t       mejor = ~0u;
+	uint64_t       viejo = ahora;
+	for (uint32_t n = 0, i = i0; n < 64; ++n, i = (i + 1) & (TexN - 1)) {
+		Tex&           e = g_tex[i];
+		const uint64_t c = e.clave.load(std::memory_order_acquire), u = e.uso.load(std::memory_order_relaxed);
+		const uint32_t es = e.estado.load(std::memory_order_acquire);
+		if (c < 2 || es == 1 || ahora - u < 30'000'000'000ull || u >= viejo) continue;
+		mejor = i, viejo = u;
+	}
+	if (mejor == ~0u) return false;
+	Tex&     e = g_tex[mejor];
+	uint64_t c = e.clave.load(std::memory_order_acquire);
+	if (c < 2 || !e.clave.compare_exchange_strong(c, 1, std::memory_order_seq_cst)) return false;
+	uint32_t es = e.estado.load(std::memory_order_acquire);
+	if (es == 1 || !e.estado.compare_exchange_strong(es, 0u, std::memory_order_seq_cst)) {
+		e.clave.store(c, std::memory_order_release); // (la acaban de pedir: se queda como estaba)
+		return false;
+	}
+	std::memcpy(e.t, t, sizeof(e.t));
+	std::memcpy(e.s, s, sizeof(e.s));
+	e.dim = dim;
+	e.vista.store(0, std::memory_order_relaxed);
+	e.muestreador.store(0, std::memory_order_relaxed);
+	e.reintento.store(0, std::memory_order_relaxed);
+	e.uso.store(ahora, std::memory_order_relaxed);
+	e.estado.store(1, std::memory_order_seq_cst);
+	e.clave.store(k, std::memory_order_seq_cst);
+	g_tex_reemplazos.fetch_add(1, std::memory_order_relaxed);
+	if (TexAlMomento(e, t, s, dim, k)) {
+		vista = e.vista.load(std::memory_order_relaxed);
+		mu    = e.muestreador.load(std::memory_order_relaxed);
+		i_out = static_cast<int>(mejor);
+		return true;
+	}
+	g_tex_pedidas.fetch_add(1, std::memory_order_release);
+	if (por != nullptr) *por = 2;
+	i_out = -1;
 	return true;
 }
 // (hilo del juego) La entrada de (T#, S#) si esta lista (vista, muestreador); -1 si no (queda pedida) o no se puede.
@@ -533,6 +587,7 @@ inline std::atomic<uint64_t> g_tex_al_momento {0}, g_tex_al_momento_no {0};
 		return -1;
 	}
 	const uint64_t k = TexClave(t, s, dim);
+	int            i_out = -1;
 	for (uint32_t n = 0, i = static_cast<uint32_t>(k >> 40u) & (TexN - 1); n < 64; ++n, i = (i + 1) & (TexN - 1)) { // (sombras17: 13+ bits; >> 53 solo daba 2048 sitios)
 		Tex&     e = g_tex[i];
 		uint64_t c = e.clave.load(std::memory_order_acquire);
@@ -544,8 +599,9 @@ inline std::atomic<uint64_t> g_tex_al_momento {0}, g_tex_al_momento_no {0};
 				std::memcpy(e.s, s, sizeof(e.s));
 				e.dim = dim;
 				e.estado.store(1, std::memory_order_relaxed);
+				TexUsada(e);
 				e.clave.store(k, std::memory_order_release);
-				if (TexAlMomento(e, t, s, dim)) { // (12-10m) resuelta en el mismo fotograma
+				if (TexAlMomento(e, t, s, dim, k)) { // (12-10m) resuelta en el mismo fotograma
 					vista = e.vista.load(std::memory_order_relaxed);
 					mu    = e.muestreador.load(std::memory_order_relaxed);
 					return static_cast<int>(i);
@@ -556,8 +612,9 @@ inline std::atomic<uint64_t> g_tex_al_momento {0}, g_tex_al_momento_no {0};
 			}
 		}
 		if (c != k || std::memcmp(e.t, t, sizeof(e.t)) != 0 || std::memcmp(e.s, s, sizeof(e.s)) != 0 || e.dim != dim) continue;
-		if (const uint32_t es = e.estado.load(std::memory_order_acquire); es != 2 && !TexAlMomento(e, t, s, dim)) {
+		if (const uint32_t es = e.estado.load(std::memory_order_acquire); es != 2 && !TexAlMomento(e, t, s, dim, k)) {
 			if (por != nullptr) *por = es == 3 ? 4 : 3;
+			TexUsada(e);
 			// (12-10k) 'no se puede' no es para siempre: la imagen puede no estar aun en la cache del emulador cuando se
 			// resolvio (primer uso de la textura en este fotograma) -> cada 512 busquedas se vuelve a pedir.
 			if (es == 3 && (e.reintento.fetch_add(1, std::memory_order_relaxed) & 511u) == 511u) {
@@ -568,8 +625,14 @@ inline std::atomic<uint64_t> g_tex_al_momento {0}, g_tex_al_momento_no {0};
 		}
 		vista = e.vista.load(std::memory_order_relaxed);
 		mu    = e.muestreador.load(std::memory_order_relaxed);
+		TexUsada(e);
 		return static_cast<int>(i);
 	}
+	// (12-10n) TABLA LLENA: log 20261210-080233-151 'tabla llena 63517' (88 de 110 draws por pase al juego): las entradas no
+	// se soltaban nunca (sin cambio de mundo no hay vaciado) y la tabla de 16384 se llenaba con (T#, S#) de hace minutos
+	// (16347 resueltas para 3794 vistas). Ahora la mas vieja de los 64 sondeos que lleve ~10 s sin usarse (ninguna lista en
+	// vuelo la nombra: se ejecutan en pocos fotogramas) se reutiliza para esta clave.
+	if (TexReemplazar(t, s, dim, k, vista, mu, por, static_cast<uint32_t>(k >> 40u) & (TexN - 1), i_out)) return i_out;
 	g_tex_llena.fetch_add(1, std::memory_order_relaxed);
 	if (por != nullptr) *por = 5;
 	return -1;

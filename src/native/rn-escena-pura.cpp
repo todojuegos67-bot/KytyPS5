@@ -1379,7 +1379,7 @@ bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, ui
 		const int i   = RnSombras::BuscarTex(tw, sw, vista, mu, 2, &por);
 		if (i < 0 || vista == 0 || mu == 0) {
 			g_tex_por[i < 0 ? por : 4].fetch_add(1, std::memory_order_relaxed);
-			d.tex_pend = i < 0 && (por == 2 || por == 3);
+			d.tex_pend = i < 0 && (por == 2 || por == 3 || por == 5); // (12-10n: tabla llena tambien es pasajera)
 			EscenaPuraReg::g_servir.store(1, std::memory_order_release);
 			return m = NTextura, false;
 		}
@@ -1418,7 +1418,7 @@ inline bool DecPasajero(uint32_t m) {
 //  - nunca nativa + textura recien pedida / sin resolver: SIN retencion (se reintenta en el pase siguiente: ya resuelta);
 //  - ya fue nativa y cae por cualquier motivo: al juego con plazo estructural (64..4096 pases): como mucho UN cambio, nunca
 //    una alternancia periodica visible.
-std::atomic<uint64_t> g_dec_alterna {0};
+std::atomic<uint64_t> g_dec_alterna {0}, g_dec_tex_pasa {0};
 void DecNota(uint64_t k, bool ok, uint32_t m, bool tex_pend) {
 	if (k == 0) return;
 	DecE&          de  = g_dec(static_cast<uint32_t>(k >> 50u) & (kDecN - 1u));
@@ -1433,7 +1433,11 @@ void DecNota(uint64_t k, bool ok, uint32_t m, bool tex_pend) {
 	const bool fue_nativa = mio && de.mot.load(std::memory_order_relaxed) == 0xffffffffu;
 	if (!fue_nativa && tex_pend) return;
 	if (fue_nativa) g_dec_alterna.fetch_add(1, std::memory_order_relaxed);
-	const bool     pas = DecPasajero(m) && !fue_nativa;
+	// (12-10n) una nativa que cae por TEXTURA PASAJERA (recien pedida, sin resolver, tabla llena: se resuelve en el pase
+	// siguiente) no se queda 64..4096 pases en el juego: plazo pasajero (2, doblando hasta 256 si recae), sin alternancia
+	// periodica porque cada recaida dobla el plazo.
+	if (fue_nativa && tex_pend) g_dec_tex_pasa.fetch_add(1, std::memory_order_relaxed);
+	const bool     pas = DecPasajero(m) && (!fue_nativa || tex_pend);
 	const uint32_t lo = pas ? 2u : 64u, hi = pas ? 256u : 4096u;
 	uint32_t       pl = mio ? de.plazo.load(std::memory_order_relaxed) : 0u;
 	pl                = pl == 0 ? lo : std::min(hi, std::max(lo, pl * 2u));
@@ -1757,6 +1761,8 @@ struct VistaCache {
 	std::vector<E> e;
 	uint64_t       reloj = 0;
 	std::atomic<uint64_t> creadas {0}, reusadas {0};
+	std::atomic<uint64_t> expulsiones {0}; // (12-10n) vistas expulsadas (LRU): invalida el juego de vistas recordado por hilo
+	std::atomic<uint64_t> juego_reusado {0};
 };
 VistaCache& g_vc = *new VistaCache;
 VkImageView VistaDe(RnEnvio::Lista* l, const EscenaPuraReg::Imagen& im, VkFormat f, uint32_t capa, VkImageAspectFlags asp) {
@@ -1782,6 +1788,7 @@ VkImageView VistaDe(RnEnvio::Lista* l, const EscenaPuraReg::Imagen& im, VkFormat
 		size_t viejo = 0;
 		for (size_t i = 1; i < g_vc.e.size(); ++i)
 			if (g_vc.e[i].uso < g_vc.e[viejo].uso) viejo = i;
+		g_vc.expulsiones.fetch_add(1, std::memory_order_release);
 		RnEnvio::AlReciclar(l, &DestruirVista, reinterpret_cast<void*>(g_vc.e[viejo].v));
 		g_vc.e.erase(g_vc.e.begin() + static_cast<std::ptrdiff_t>(viejo));
 	}
@@ -1945,7 +1952,39 @@ struct Vistas {
 	VkImageView dv   = VK_NULL_HANDLE;
 	bool        sten = false;
 };
+// (12-10n) 'abrir+vistas 9.56 us por lista' (log 20261210-080233-151): 7 VistaDe (cerrojo + busqueda en la cache) por lista,
+// con los mismos destinos del G-buffer en todos los pases. El hilo recuerda el ultimo juego de vistas con la identidad de sus
+// 4 imagenes (serial del emulador: unico por objeto imagen vivo, imagen, formato, tamano, capas); vale mientras la cache no
+// haya expulsado ninguna vista (expulsiones sin cambiar: ninguna de esas vistas se ha destruido ni va a destruirse).
+struct VistasRec {
+	uint64_t id[4][4] {};
+	uint64_t expulsiones = ~0ull;
+	Vistas   v;
+};
+inline void VistasId(const Pase& p, uint64_t id[4][4]) {
+	const EscenaPuraReg::Imagen* im[4] = {&p.rt[0], &p.rt[1], &p.rt[2], &p.prof};
+	for (uint32_t i = 0; i < 4; ++i)
+		id[i][0] = im[i]->serial, id[i][1] = im[i]->imagen, id[i][2] = uint64_t {im[i]->formato} | uint64_t {im[i]->capas} << 32u,
+		id[i][3] = uint64_t {im[i]->ancho} | uint64_t {im[i]->alto} << 32u;
+}
+bool CrearVistasLento(RnEnvio::Lista* l, const Pase& p, Vistas& v);
 bool CrearVistas(RnEnvio::Lista* l, const Pase& p, Vistas& v) {
+	thread_local VistasRec r;
+	uint64_t               id[4][4];
+	VistasId(p, id);
+	const bool con_serial = id[0][0] != 0 && id[1][0] != 0 && id[2][0] != 0 && id[3][0] != 0;
+	const uint64_t ex = g_vc.expulsiones.load(std::memory_order_acquire);
+	if (con_serial && r.expulsiones == ex && std::memcmp(r.id, id, sizeof(id)) == 0) {
+		v = r.v;
+		g_vc.juego_reusado.fetch_add(1, std::memory_order_relaxed);
+		return true;
+	}
+	if (!CrearVistasLento(l, p, v)) return false;
+	if (con_serial) std::memcpy(r.id, id, sizeof(id)), r.expulsiones = ex, r.v = v;
+	else r.expulsiones = ~0ull;
+	return true;
+}
+bool CrearVistasLento(RnEnvio::Lista* l, const Pase& p, Vistas& v) {
 	v.cv[0] = VistaDe(l, p.rt[0], VK_FORMAT_R32_UINT, 0, VK_IMAGE_ASPECT_COLOR_BIT);
 	v.cv[1] = VistaDe(l, p.rt[0], VK_FORMAT_R32_UINT, 1, VK_IMAGE_ASPECT_COLOR_BIT);
 	v.cv[2] = VistaDe(l, p.rt[0], VK_FORMAT_R32_UINT, 2, VK_IMAGE_ASPECT_COLOR_BIT);
@@ -2228,12 +2267,14 @@ void InformeN() {
 		{
 		const auto pe = [&q](int k) { const uint64_t n = q.an_n[k].load(); return n == 0 ? 0.0 : static_cast<double>(q.an_ns[k].load()) / 1e3 / static_cast<double>(n); };
 		std::printf("[escena-pura] (12-10k) TEXTURA por que: no 2D %llu, T#/S# no sano %llu, recien pedida %llu, pedida sin resolver %llu, "
-		            "no se puede %llu, tabla llena %llu, lectura %llu | vistas muertas (imagen destruida, vueltas a pedir) %llu, espera agotada %llu\n",
+		            "no se puede %llu, tabla llena %llu, lectura %llu | vistas muertas (imagen destruida, vueltas a pedir) %llu, espera agotada %llu | "
+		            "(12-10n) entradas viejas reutilizadas %llu, nativas con textura pasajera (plazo corto) %llu\n",
 		            static_cast<unsigned long long>(g_tex_por[0].load()), static_cast<unsigned long long>(g_tex_por[1].load()),
 		            static_cast<unsigned long long>(g_tex_por[2].load()), static_cast<unsigned long long>(g_tex_por[3].load()),
 		            static_cast<unsigned long long>(g_tex_por[4].load()), static_cast<unsigned long long>(g_tex_por[5].load()),
 		            static_cast<unsigned long long>(g_tex_por[6].load()), static_cast<unsigned long long>(RnSombras::g_vistas_muertas.load()),
-		            static_cast<unsigned long long>(RnSombras::g_vistas_espera_agotada.load()));
+		            static_cast<unsigned long long>(RnSombras::g_vistas_espera_agotada.load()),
+		            static_cast<unsigned long long>(RnSombras::g_tex_reemplazos.load()), static_cast<unsigned long long>(g_dec_tex_pasa.load()));
 		std::printf("[escena-pura] (12-10m) TEXTURAS AL MOMENTO (tabla sin cerrojo de la cache, mismo fotograma): resueltas %llu, "
 		            "sin muestreador aun %llu | tabla: publicadas %llu, aciertos %llu, fallos %llu, quitadas (imagen destruida) %llu\n",
 		            static_cast<unsigned long long>(RnSombras::g_tex_al_momento.load()), static_cast<unsigned long long>(RnSombras::g_tex_al_momento_no.load()),
@@ -2253,11 +2294,11 @@ void InformeN() {
 		}
 	}
 	std::printf("[escena-pura] (10) VARIOS TRAMOS POR LISTA: listas por pase %.2f, tramos por lista %.2f | grabar+asociar por draw "
-		            "nativo %.3f us (objetivo < 1.4) | vistas de destino creadas %llu, reusadas %llu\n",
+		            "nativo %.3f us (objetivo < 1.4) | vistas de destino creadas %llu, reusadas %llu, (12-10n) juego entero reusado %llu\n",
 		            static_cast<double>(q.listas.load()) / L,
 		            q.listas.load() == 0 ? 0.0 : static_cast<double>(q.tramos.load() + q.tramos_mal.load()) / static_cast<double>(q.listas.load()),
 		            nn == 0 ? 0.0 : static_cast<double>(q.f_grabar.load() + q.f_asociar.load()) / 1e3 / nn,
-		            A(g_vc.creadas), A(g_vc.reusadas));
+		            A(g_vc.creadas), A(g_vc.reusadas), A(g_vc.juego_reusado));
 		std::printf("[escena-pura] (6) ANIMADAS flujos por fotograma: skinning GPU %llu, fuente de la cola %llu (%.1f KB/pase) | al juego: "
 		            "skinning sin salida %llu, sin fuente %llu (cola %s), otro flujo %llu | retenidas %llu, caidas %llu | tabla k = "
 		            "estatica %llu\n",
