@@ -58,7 +58,7 @@ bool NativeRegion(uint64_t region_index) noexcept {
 // Native regions whose CPU-clean pages stay writable (not with VERIFY: the faults still decide there).
 bool NativeUnprotected(uint64_t region_index) noexcept {
 	static const bool on = Libs::LibKernel::Memory::NativeMemoryEnabled();
-	return on && NativeRegion(region_index);
+	return on && NativeRegion(region_index); // a fallback clears the regions' bits
 }
 std::atomic<uint64_t> g_native_write_faults {0};      // CPU write faults on tracked pages
 std::atomic<uint64_t> g_native_invalidated_pages {0}; // pages the sweeps handed to the caches
@@ -67,6 +67,20 @@ std::atomic<uint64_t> g_native_verify_missed {0};     // VERIFY: a write fault t
 std::atomic<uint64_t> g_native_verify_checked {0};
 std::mutex            g_native_verify_mutex;
 std::vector<uint64_t> g_native_verify_faults;          // VERIFY: native pages a write fault hit since the last sweep
+// [fault-ranges]: tracked CPU write faults per 64 MB of guest address (stats only), top 8 every 5 s.
+constexpr uint64_t                                         FAULT_BUCKET_SHIFT = 26u;
+std::array<std::atomic<uint32_t>, (ADDRESS_SIZE >> 26u)>   g_fault_buckets {};
+// KYTY_NATIVE_MEMORY self-fallback: the write watch saw nothing in watched regions for this many
+// sweeps in a row (KYTY_NATIVE_MEMORY_FALLBACK=<sweeps>, default 600, 0: never) -> the native
+// regions get the read-only protection back (the faults decide again, as without native memory).
+std::atomic<bool> g_native_fallen {false};
+uint32_t          NativeFallbackSweeps() {
+	static const uint32_t n = [] {
+		const char* v = std::getenv("KYTY_NATIVE_MEMORY_FALLBACK");
+		return v != nullptr ? static_cast<uint32_t>(std::strtoul(v, nullptr, 10)) : 600u;
+	}();
+	return n;
+}
 
 [[noreturn]] void FailFast(const char* reason = nullptr) noexcept {
 	std::fputs("PageManager fail-fast: ", stderr);
@@ -1688,6 +1702,9 @@ void PageManager::NoteWriteFault(uint64_t vaddr) noexcept {
 		return;
 	}
 	g_native_write_faults.fetch_add(1, std::memory_order_relaxed);
+	if (vaddr < ADDRESS_SIZE) {
+		g_fault_buckets[vaddr >> FAULT_BUCKET_SHIFT].fetch_add(1, std::memory_order_relaxed);
+	}
 	if (verify && vaddr < ADDRESS_SIZE && NativeRegion(vaddr / REGION_SIZE)) {
 		std::lock_guard lock(g_native_verify_mutex);
 		g_native_verify_faults.push_back(Common::AlignDown(vaddr, uint64_t {0x1000}));
@@ -1715,7 +1732,42 @@ void PageManager::SweepNativeWrites(std::vector<std::pair<uint64_t, uint64_t>>* 
 			              static_cast<unsigned long long>(g_native_verify_missed.load()),
 			              static_cast<unsigned long long>(g_native_verify_checked.load()));
 			LibKernel::Memory::NativeMemoryReport(s, extra);
+			// [fault-ranges]: where the write faults are (decides whether to widen the native range).
+			std::vector<std::pair<uint32_t, uint64_t>> top;
+			uint64_t                                   total = 0;
+			for (uint64_t b = 0; b < g_fault_buckets.size(); b++) {
+				const auto n = g_fault_buckets[b].exchange(0, std::memory_order_relaxed);
+				if (n != 0) {
+					total += n;
+					top.emplace_back(n, b);
+				}
+			}
+			std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+			std::vector<std::pair<uint64_t, uint64_t>> nranges;
+			LibKernel::Memory::NativeMemoryRanges(&nranges);
+			std::string line;
+			for (size_t i = 0; i < top.size() && i < 8; i++) {
+				const uint64_t base = top[i].second << FAULT_BUCKET_SHIFT;
+				const uint64_t ri   = base / REGION_SIZE;
+				bool           in_native_map = false;
+				for (const auto& [v, z]: nranges) {
+					in_native_map = in_native_map || (base < v + z && base + (uint64_t {1} << FAULT_BUCKET_SHIFT) > v);
+				}
+				const char* what = NativeRegion(ri) ? "native (unprotected)"
+				                   : in_native_map  ? "native map, protected (fallback/partial)"
+				                                    : "outside native";
+				char item[160];
+				std::snprintf(item, sizeof(item), "%s0x%010llx+64MB %.0f/s %s", i == 0 ? "" : " | ",
+				              static_cast<unsigned long long>(base), static_cast<double>(top[i].first) / s, what);
+				line += item;
+			}
+			std::printf("[fault-ranges] write faults %.0f/s in %zu x 64 MB: %s\n", static_cast<double>(total) / s,
+			            top.size(), line.c_str());
+			std::fflush(stdout);
 		}
+	}
+	if (g_native_fallen.load(std::memory_order_acquire)) {
+		return;
 	}
 	if (!enabled && !verify) {
 		return;
@@ -1731,6 +1783,7 @@ void PageManager::SweepNativeWrites(std::vector<std::pair<uint64_t, uint64_t>>* 
 	}
 	LibKernel::Memory::NativeMemoryRanges(&ranges);
 	written.clear();
+	uint32_t scanned = 0; // watched spans swept
 	for (const auto& [vaddr, size]: ranges) {
 		const uint64_t ab = Common::AlignUp(vaddr, REGION_SIZE);
 		const uint64_t ae = std::min(Common::AlignDown(vaddr + size, REGION_SIZE), ADDRESS_SIZE);
@@ -1747,6 +1800,7 @@ void PageManager::SweepNativeWrites(std::vector<std::pair<uint64_t, uint64_t>>* 
 				span = base + 1; // +1: 0 means none
 			} else if (!watched && span != 0) {
 				(void)LibKernel::Memory::NativeTakeWritten(span - 1, base - (span - 1), &written);
+				scanned++;
 				span = 0;
 			}
 		}
@@ -1807,6 +1861,21 @@ void PageManager::SweepNativeWrites(std::vector<std::pair<uint64_t, uint64_t>>* 
 		pages++;
 	}
 	g_native_invalidated_pages.fetch_add(pages, std::memory_order_relaxed);
+	// Self-fallback: watched regions swept, nothing seen written, many sweeps in a row.
+	static uint32_t blind = 0;
+	blind                 = (scanned != 0 && written.empty()) ? blind + 1 : 0;
+	if (const auto limit = NativeFallbackSweeps(); limit != 0 && blind >= limit) {
+		g_native_fallen.store(true, std::memory_order_release);
+		for (const auto& [vaddr, size]: ranges) {
+			SetNativeRange(vaddr, size, false);
+			ResyncHostProtection(vaddr, size); // CPU-clean pages read-only again: the faults decide
+		}
+		std::printf("[native-memory] FALLBACK: %u sweeps in a row over watched regions saw 0 written pages: "
+		            "native regions protected again (write faults as without native memory; the bytes stay "
+		            "at the guest address)\n",
+		            blind);
+		std::fflush(stdout);
+	}
 }
 
 } // namespace Libs::Graphics
