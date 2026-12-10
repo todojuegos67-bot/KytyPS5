@@ -866,8 +866,18 @@ void RenderContext::RunGarbageCollector() {
 			if (!busy.exchange(true)) {
 				const double t = std::chrono::duration<double>(now - start).count();
 				std::thread([t] {
+					// v-picos: DescribeHostRam walks the whole address space with VirtualQuery and
+					// QueryWorkingSetEx; that holds the process's address-space lock, so every
+					// VirtualProtect of the render/game threads waits behind it (medir-todo-4: 7 of
+					// the 100-160 ms frames at t=200/220/240/250/290/300/380, each right after this
+					// line). Only with KYTY_RAM_CENSUS=1; the guest totals stay (a counter walk).
+					static const bool walk = [] {
+						const char* value = std::getenv("KYTY_RAM_CENSUS");
+						return value != nullptr && value[0] == '1';
+					}();
 					const auto g = LibKernel::Memory::GetGuestRamCensus();
-					const auto h = Common::DescribeHostRam(0x40000ull, 0xfc00000000ull);
+					const auto h = walk ? Common::DescribeHostRam(0x40000ull, 0xfc00000000ull)
+					                    : std::string("host walk off (KYTY_RAM_CENSUS=1 on)");
 					std::fprintf(stderr,
 					             "[ram-census] t=%.0f guest backing committed %llu of %llu MB (mapped direct %llu MB, flexible %llu MB) | %s\n",
 					             t, static_cast<unsigned long long>(g.backing_committed >> 20u),
