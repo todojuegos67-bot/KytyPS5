@@ -261,7 +261,7 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc, bool in_game, const La
 	// Mandos
 	{
 		Tab t {T("Mandos"), {}};
-		t.rows.push_back(StrRow(T("Vibración del mando"), T("La fuerza de la vibración."), Items(kPercent, kPercentCount), &s.vibration));
+		t.rows.push_back(StrRow(T("Vibración del mando"), T("La fuerza de la vibración. Select (o Tab) = panel táctil."), Items(kPercent, kPercentCount), &s.vibration));
 		t.rows.push_back(StrRow(T("Volumen del altavoz del mando"), T("El altavoz del DualSense."), Items(kPercent, kPercentCount), &s.pad_volume));
 		tabs.push_back(std::move(t));
 	}

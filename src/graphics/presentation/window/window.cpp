@@ -389,6 +389,24 @@ static void GameEventController([[maybe_unused]] const EventController& f) {
 		}
 	}
 
+	if ((f.down || f.up) && f.button == SDL_GAMEPAD_BUTTON_BACK) {
+		// Select/Back/View (Xbox) or Share/Create: the PS5 touch pad click ("Pulsa [panel tactil]").
+		static const bool select_as_touch = [] {
+			const char* e = std::getenv("KYTY_SELECT_AS_TOUCHPAD");
+			return e == nullptr || e[0] != '0';
+		}();
+		if (select_as_touch) {
+			static bool logged = false;
+			if (f.down && !logged) {
+				logged = true;
+				LOGF("[mando] Select -> panel tactil (KYTY_SELECT_AS_TOUCHPAD=0 lo quita)\n");
+			}
+			Controller::SetTouchPad(f.id, 0, f.down, 0.5f, 0.5f); // central touch in ScePadData
+			Controller::SetButton(f.id, Controller::PAD_BUTTON_TOUCH_PAD, f.down);
+			return;
+		}
+	}
+
 	if (f.down || f.up) {
 		const auto button = ControllerButtonToPadButton(f.button);
 		if (button != 0) {
