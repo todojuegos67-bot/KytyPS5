@@ -684,7 +684,35 @@ struct ReleaseQueue {
 	std::atomic<PageManager*> owner {nullptr};
 	std::mutex                apply_mutex;
 	size_t                    max_ranges = 0;
+	// (despertar) The thread sleeps only after a short spin (DespertarSpin); a producer wakes it only when it said it
+	// sleeps (`sleeping`, under `mutex`): the profile 20261210-094952 had the render thread in NtAlertThreadByThreadId
+	// waking it from DeferRelease (2.1 %) - a system call per queued range while it slept between them.
+	std::atomic<bool>         pending {false};
+	bool                      sleeping = false;
 };
+// (despertar, 12-10) KYTY_DESPERTAR_SPIN_US (default 200; 0 = sleep at once, as before): how long the page manager's
+// worker threads (release thread, PROT-LOTE) poll for more work before sleeping on their condition variable. While they
+// poll, the render thread hands work over with no wake-up (a Windows wake is a system call on the render thread).
+uint32_t DespertarSpinUs() noexcept {
+	static const uint32_t us = [] {
+		const char*    v = std::getenv("KYTY_DESPERTAR_SPIN_US");
+		const uint32_t r = v != nullptr ? static_cast<uint32_t>(std::strtoul(v, nullptr, 10)) : 200u;
+		std::printf("[despertar] page manager workers poll %u us before sleeping (KYTY_DESPERTAR_SPIN_US; 0 = as before)\n", r);
+		std::fflush(stdout);
+		return r;
+	}();
+	return us;
+}
+void DespertarSpin(const std::atomic<bool>& pending) noexcept {
+	const uint32_t us = DespertarSpinUs();
+	if (us == 0) return;
+	const auto end = std::chrono::steady_clock::now() + std::chrono::microseconds(us);
+	for (uint32_t i = 0;; ++i) {
+		if (pending.load(std::memory_order_acquire)) return;
+		_mm_pause();
+		if ((i & 63u) == 63u && std::chrono::steady_clock::now() >= end) return;
+	}
+}
 ReleaseQueue& GetReleaseQueue() {
 	static auto* queue = new ReleaseQueue(); // (never destroyed: its thread may outlive static destructors)
 	return *queue;
@@ -700,9 +728,11 @@ void QueueRelease(uint64_t begin, uint64_t end) {
 		if (!q.ranges.empty() && q.ranges.back().end == begin) {
 			q.ranges.back().end = end;
 		} else {
-			wake = q.ranges.empty();
 			q.ranges.push_back({begin, end});
 		}
+		q.pending.store(true, std::memory_order_release);
+		wake       = q.sleeping; // (despertar: only a sleeping thread is woken, once)
+		q.sleeping = false;
 		q.max_ranges = std::max(q.max_ranges, q.ranges.size());
 		if (!q.started) {
 			q.started = true;
@@ -1014,6 +1044,8 @@ struct PageManager::Impl {
 		std::condition_variable                                      cv;
 		std::vector<LoteItem>                                        queue;
 		std::atomic<uint64_t>                                        done {0};
+		std::atomic<bool>                                            pending {false}; // (despertar)
+		bool                                                         sleeping = false; // (despertar, under mutex)
 		// (producer only)
 		uint64_t                                         issued = 0;
 		std::vector<std::pair<PendingRange, uint64_t>> inflight;
@@ -1021,10 +1053,14 @@ struct PageManager::Impl {
 			std::thread([this] {
 				for (;;) {
 					std::vector<LoteItem> work;
+					DespertarSpin(pending); // (despertar)
 					{
 						std::unique_lock lock(mutex);
+						sleeping = true;
 						cv.wait(lock, [&] { return !queue.empty(); });
+						sleeping = false;
 						work.swap(queue);
+						pending.store(false, std::memory_order_relaxed);
 					}
 					for (auto& item: work) {
 						const auto start = std::chrono::steady_clock::now();
@@ -1117,11 +1153,15 @@ struct PageManager::Impl {
 		g_lote_batches.fetch_add(1, std::memory_order_relaxed);
 		g_lote_ranges.fetch_add(g_read_protects.size(), std::memory_order_relaxed);
 		ProtLoteAb::NoteHandOff(g_read_protects.size());
+		bool wake = false;
 		{
 			std::lock_guard lock(f.mutex);
 			f.queue.push_back(LoteItem {.seq = seq, .ranges = std::move(g_read_protects)});
+			f.pending.store(true, std::memory_order_release);
+			wake       = f.sleeping; // (despertar: only a sleeping worker is woken)
+			f.sleeping = false;
 		}
-		f.cv.notify_one();
+		if (wake) f.cv.notify_one();
 		g_read_protects.clear();
 	}
 	// (etiq-lote) The label [at, at + size) = value, written by the worker after every batch in flight and the ranges
@@ -1152,11 +1192,15 @@ struct PageManager::Impl {
 		ProtLoteAb::NoteHandOff(g_read_protects.size());
 		LoteItem item {.seq = seq, .ranges = std::move(g_read_protects), .label_at = at, .label_value = 0, .label_size = size};
 		std::memcpy(&item.label_value, value, size);
+		bool wake = false;
 		{
 			std::lock_guard lock(f.mutex);
 			f.queue.push_back(std::move(item));
+			f.pending.store(true, std::memory_order_release);
+			wake       = f.sleeping; // (despertar)
+			f.sleeping = false;
 		}
-		f.cv.notify_one();
+		if (wake) f.cv.notify_one();
 		g_read_protects.clear();
 		return PageManager::LabelDefer::Deferred;
 	}
@@ -2352,10 +2396,14 @@ void ReleaseThreadLoop() {
 	auto&                     q = GetReleaseQueue();
 	std::vector<PendingRange> batch;
 	for (;;) {
+		DespertarSpin(q.pending); // (despertar)
 		{
 			std::unique_lock lock(q.mutex);
+			q.sleeping = true;
 			q.ready.wait(lock, [&q] { return !q.ranges.empty(); });
+			q.sleeping = false;
 			batch.swap(q.ranges);
+			q.pending.store(false, std::memory_order_relaxed);
 		}
 		std::sort(batch.begin(), batch.end(), [](const PendingRange& a, const PendingRange& b) { return a.begin < b.begin; });
 		size_t out = 0;
