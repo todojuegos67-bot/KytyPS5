@@ -27,6 +27,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include "graphics/host_gpu/renderer/passCost.h"
 #include <vector>
 #include <mutex>
 #include <cstdlib>
@@ -2425,6 +2426,7 @@ KYTY_CP_OP_PARSER(CpOpPopMarker) {
 	if (pop_marker_log_count.fetch_add(1) < 64) {
 		LOGF("Pop marker\n");
 	}
+	PassCost::PopMarker(); // KYTY_PASS_COST: the pass ends
 
 	return dw_num + 1;
 }
@@ -2440,6 +2442,7 @@ KYTY_CP_OP_PARSER(CpOpPushMarker) {
 	if (push_marker_log_count.fetch_add(1) < 128) {
 		LOGF("Push marker: %s\n", str);
 	}
+	PassCost::PushMarker(str, dw_num * 4u); // KYTY_PASS_COST: the game's pass name
 
 	return dw_num + 1;
 }

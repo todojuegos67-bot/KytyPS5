@@ -55,6 +55,7 @@
 #include "graphics/host_gpu/renderer/paintDraws.h"
 #include "graphics/host_gpu/renderer/renderStats.h"
 #include "graphics/shader/shaderCompiler.h"
+#include "graphics/host_gpu/renderer/passCost.h"
 #include "kernel/eventQueue.h"
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
@@ -2768,6 +2769,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
                                          vk::PrimitiveTopology topology, const DrawEmitInfo& emit,
                                          const DrawIndexBufferSource& index_source,
 	                                     bool primitive_restart_enable) {
+	const PassCost::CpuScope pass_cost_(&m_context.GetGraphics().presented_frames, 0u,
+	                                    state.ps_active && state.ps_input_info.stage.program != nullptr
+	                                        ? state.ps_input_info.stage.program->shader_hash : 0u);
 	const CpuCost::Phase cpu_phase_("ExecutePreparedDraw");
 	KYTY_PROFILER_FUNCTION();
 	auto& ucfg = buffer.GetUserConfig();
@@ -3905,6 +3909,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			note_split(skipped != nullptr ? skipped : "split");
 			split = skipped == nullptr;
 		}
+		const int32_t pass_slot_ = pass_cost_.on ? PassCost::Meter::Get().Begin(m_context.GetGraphics().device, m_context.GetGraphics().physical_device_properties.limits.timestampPeriod, m_context.GetGraphics().host_query_reset_enabled, vk_buffer) : -1;
 		if (split) {
 			// The rendering instance to resume: the same attachments, loaded (a clear ran once).
 			auto resume = buffer.CurrentRenderState();
@@ -3935,6 +3940,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		} else {
 			EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
 		}
+		PassCost::Meter::Get().End(vk_buffer, pass_slot_, pass_cost_.key);
 	}
 	Occlusion::End(m_context, buffer);
 	if (DrawStats::Enabled()) {
@@ -4700,6 +4706,7 @@ bool RenderExecutor::ReplayIndirectDraw(uint64_t submit_id, CommandBuffer& buffe
                                         uint64_t gpu_args_address, uint32_t start_instance_sgpr,
                                         const uint32_t* packet) {
 	const CpuCost::Phase cpu_phase_("Replay::IndirectDraw");
+	const PassCost::CpuScope pass_cost_(&m_context.GetGraphics().presented_frames, 2u, 1u);
 	auto& base = m_replay;
 	if (!base.valid || !base.indirect) {
 		const auto reason = base.indirect_invalid_reason <
@@ -4858,6 +4865,7 @@ bool RenderExecutor::ReplayMultiDraw(uint64_t submit_id, CommandBuffer& buffer,
                                      uint32_t vertex_count, uint32_t instance_count,
                                      uint32_t first_vertex, uint32_t first_instance) {
 	const CpuCost::Phase cpu_phase_("Replay::MultiDraw");
+	const PassCost::CpuScope pass_cost_(&m_context.GetGraphics().presented_frames, 2u, 2u);
 	auto& base = m_replay;
 	if (!base.active || !base.valid) {
 		RenderStats::NoteReplay(RenderStats::ReplayNote::NoBase);

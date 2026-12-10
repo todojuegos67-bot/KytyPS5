@@ -4200,7 +4200,13 @@ uint32_t* KYTY_SYSV_ABI AgcDcbPushMarker(CommandBuffer* buf, const char* str, ui
 }
 
 uint32_t* KYTY_SYSV_ABI AgcDcbSetMarker(CommandBuffer* buf, const char* str, uint32_t color) {
-	return AgcDcbPushMarker(buf, str, color);
+	// A point marker: push and pop at once, so it does not stay open (KYTY_PASS_COST names passes
+	// by the open marker).
+	auto* cmd = AgcDcbPushMarker(buf, str, color);
+	if (cmd != nullptr) {
+		AgcDcbPopMarker(buf);
+	}
+	return cmd;
 }
 
 uint32_t* KYTY_SYSV_ABI AgcAcbSetMarker(CommandBuffer* buf, const char* str, uint32_t color) {

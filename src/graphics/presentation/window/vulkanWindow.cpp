@@ -62,6 +62,8 @@
 #include <vector>
 #include <vulkan/vk_platform.h>
 
+#include "graphics/host_gpu/renderer/passCost.h"
+
 // IWYU pragma: no_include <intrin.h>
 
 #define KYTY_ENABLE_DEBUG_PRINTF
@@ -675,8 +677,8 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 
 	auto features12 = WindowContext::RequiredVulkan12Features();
 	features12.shaderSharedInt64Atomics = supported_features12.shaderSharedInt64Atomics;
-	if (Config::ProfilerEnabled() && supported_features12.hostQueryReset == VK_TRUE) {
-		// The host GPU timeline resets its timestamp queries from the host.
+	if ((Config::ProfilerEnabled() || PassCost::Enabled()) && supported_features12.hostQueryReset == VK_TRUE) {
+		// The host GPU timeline (and KYTY_PASS_COST) resets its timestamp queries from the host.
 		features12.hostQueryReset         = VK_TRUE;
 		graphics.host_query_reset_enabled = true;
 	}
