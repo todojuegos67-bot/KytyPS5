@@ -93,6 +93,8 @@ struct GraphicContext {
 	uint32_t                           rt_group_base_alignment               = 0;
 	uint32_t                           rt_max_group_stride                   = 0; // maxShaderGroupStride
 	bool                               rt_pipeline_library_enabled           = false; // VK_KHR_pipeline_library
+	// KYTY_RT_NATIVE: VK_KHR_acceleration_structure + VK_KHR_ray_query enabled (RT cores).
+	bool                               rt_native_enabled                     = false;
 	bool                               rt_trace_indirect_enabled             = false; // rayTracingPipelineTraceRaysIndirect
 	// v442: descriptorBindingPartiallyBound is enabled (a callable split's fixed set layout).
 	bool                               partially_bound_enabled               = false;

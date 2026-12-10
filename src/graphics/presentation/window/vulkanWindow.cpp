@@ -1129,6 +1129,31 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 		             graphics.rt_group_handle_size, graphics.rt_group_handle_alignment,
 		             graphics.rt_group_base_alignment);
 	}
+	// KYTY_RT_NATIVE: acceleration structure + ray query features (extensions added above).
+	vk::PhysicalDeviceAccelerationStructureFeaturesKHR rt_native_as {};
+	vk::PhysicalDeviceRayQueryFeaturesKHR              rt_native_rq {};
+	if (HasExtension(device_extensions, VK_KHR_RAY_QUERY_EXTENSION_NAME) &&
+	    HasExtension(device_extensions, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME)) {
+		vk::PhysicalDeviceAccelerationStructureFeaturesKHR supported_as {};
+		vk::PhysicalDeviceRayQueryFeaturesKHR              supported_rq {};
+		vk::PhysicalDeviceFeatures2                        q {};
+		supported_rq.pNext = &supported_as;
+		q.pNext            = &supported_rq;
+		physical_device.getFeatures2(&q);
+		if (supported_as.accelerationStructure && supported_rq.rayQuery) {
+			rt_native_as.accelerationStructure = VK_TRUE;
+			rt_native_rq.rayQuery              = VK_TRUE;
+			// The pipeline feature struct above may already enable accelerationStructure via the
+			// KYTY_RT_CALLABLES path only through extensions, never this struct: no duplicate.
+			rt_native_rq.pNext    = &rt_native_as;
+			rt_native_as.pNext    = const_cast<void*>(create_info.pNext);
+			create_info.pNext     = &rt_native_rq;
+			graphics.rt_native_enabled = true;
+		}
+		std::fprintf(stderr, "[rt-native] device features accelerationStructure=%d rayQuery=%d -> %s\n",
+		             int(supported_as.accelerationStructure), int(supported_rq.rayQuery),
+		             graphics.rt_native_enabled ? "enabled" : "off");
+	}
 	// v441a: maximal reconvergence for the ray-tracing modules (spirvEmitterRt.cpp).
 	vk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR uniform_control_flow_enable {};
 	vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR        maximal_reconvergence_enable {};
@@ -1910,6 +1935,25 @@ void WindowContext::CreateVulkan() {
 			device_extensions.push_back(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
 			device_extensions.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
 			device_extensions.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+		}
+		// KYTY_RT_NATIVE=1: hardware ray tracing (RT cores) through acceleration structures and
+		// ray queries. Fase 1 of the native path: only the device side; with it off nothing changes.
+		if (const char* rn = std::getenv("KYTY_RT_NATIVE");
+		    rn != nullptr && rn[0] == '1') {
+			const bool ok = HasExtension(available_extensions, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
+			                HasExtension(available_extensions, VK_KHR_RAY_QUERY_EXTENSION_NAME) &&
+			                HasExtension(available_extensions, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+			if (ok) {
+				for (const char* e: {VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
+				                     VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
+				                     VK_KHR_RAY_QUERY_EXTENSION_NAME}) {
+					if (!HasExtension(device_extensions, e)) {
+						device_extensions.push_back(e);
+					}
+				}
+			}
+			std::fprintf(stderr, "[rt-native] extensions acceleration_structure+ray_query: %s\n",
+			             ok ? "available, requested" : "not available, emulated BVH kept");
 		}
 		// v441a: ...with maximal reconvergence (guest wave code after a callable call assumes the
 		// lanes are back together). v443g: off unless KYTY_RT_RECONVERGE=1. With it, NVIDIA's driver
