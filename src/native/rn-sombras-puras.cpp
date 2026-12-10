@@ -230,6 +230,8 @@ struct PsTex {
 	TipoTex     tipo;
 	uint16_t    tex, umbral;
 	const char* nombre;
+	// (12-10f) fundido por objeto (TA / TAm / TAL): interruptor, lo/hi y desplazamiento de la UV en [3] (centro siempre +0x10)
+	uint16_t og = 0x28, orango = 0x2c, ouv = 0x3c;
 };
 constexpr PsTex kPsTex[] = {
     {0xb88074623c07e164ull, 134, TA, 0x280, 0x54, "b8807462"}, {0x91cb6489222a7504ull, 134, TA, 0x260, 0x54, "91cb6489"},
@@ -242,7 +244,12 @@ constexpr PsTex kPsTex[] = {
     {0x3d2033921df47dc2ull, 73, TL, 0, 0, "3d203392"},         {0x9697a2ad0e9761beull, 79, TL, 0, 0, "9697a2ad"},
     {0x18cd27fb87462cf1ull, 87, TLA, 0x40, 0x14, "18cd27fb"}, {0x8b353840aabdbc0bull, 136, TAi, 0x140, 0x34, "8b353840"},
     {0xbb2e200a70a8bb34ull, 153, TAiL, 0, 0x28, "bb2e200a"}, {0x3ceb3e22e196de60ull, 153, TAiL, 0, 0x2c, "3ceb3e22"},
-    {0x5595b3bc28256940ull, 154, TAiL, 0, 0x2c, "5595b3bc"}, {0xbf67d4b0dccdde7aull, 156, TAL, 0, 0, "bf67d4b0"}};
+    {0x5595b3bc28256940ull, 154, TAiL, 0, 0x2c, "5595b3bc"}, {0xbf67d4b0dccdde7aull, 156, TAL, 0, 0, "bf67d4b0"},
+    // (12-10f) PS desconocidos mas vistos del log 20261210-054430-611 (aa8408a0 34917, 4129b836 9244 draws): llvm-mc gfx1013
+    // de su "PS codigo" = 4161e213 (TAm) instruccion por instruccion; solo cambian 5 desplazamientos de [3] (s[12:13]):
+    // interruptor, UV del fundido (dwordx2), lo/hi (dwordx2), T# del recorte (dwordx8) y umbral. Centro +0x10/+0x18 igual.
+    {0xaa8408a0028232a9ull, 137, TAm, 0x310, 0xa0, "aa8408a0", 0x30, 0x34, 0x44},
+    {0x4129b8361ac486cdull, 137, TAm, 0x330, 0xc0, "4129b836", 0x40, 0x44, 0x60}};
 constexpr uint32_t kPsTexN = sizeof(kPsTex) / sizeof(kPsTex[0]);
 int TexDe(uint64_t h, uint32_t dw) {
 	for (uint32_t i = 0; i < kPsTexN; ++i)
@@ -264,6 +271,18 @@ LayVs LayDe(uint64_t vh) {
 	}
 }
 LayVs LayDeTipo(TipoTex t) { return t == TA || t == TAm ? LRelUv : t == TAi || t == TAiL || t == TAL ? LIRelUv : t == TL || t == TLA ? LIdxUv : LUv; }
+// (12-10f) e4c165dcd83b4abc con los PS de instancia (TAi / TAiL / TAL): su ISA real (pbr/20c30948/_ps5/
+// bundledshaders_275440366.csdr, dword 82, 93 dwords, llvm-mc gfx1013) termina en `exp param0 v17, v1, v0, v2` con
+// v17 = (s10 & 0xffff) + instance_id (v_add_nc_u32_sdwa, el mismo indice de las filas de lista[2]+0x10), v1 = pk(rel x,
+// rel y), v0 = pk(rel z, u), v2 = pk(v, 0): el param0 de LIRelUv. El mapeo de interpolantes real del log
+// 20261210-054430-611 (12-10e) da attr0 <- param0 y attr1 (flat) <- param0: attr1.x = v17 = la instancia de las filas
+// del VS (0 aqui, como la posicion), attr0.y/.z/.w = rel y UV. Es lo que replica la rama TAi/TAiL/TAL. (Los TA leen
+// attr0.x como rel: con ellos se queda como estaba.)
+bool ParCompatible(uint64_t vh, TipoTex t) {
+	const LayVs l = LayDe(vh);
+	if (l == LayDeTipo(t)) return true;
+	return vh == 0xe4c165dcd83b4abcull && LayDeTipo(t) == LIRelUv;
+}
 // Contadores globales (12-09h): NATIVOS por clase de PS (0 nulo / fundido apagado, 1 .. kPsTexN los que muestrean) y fallos.
 std::atomic<uint64_t> g_nat_clase[1 + kPsTexN] {};
 std::atomic<uint64_t> g_tex_fallo[SombrasTex::FallosN] {};
@@ -1614,7 +1633,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 				k.ps_desconocido.fetch_add(1, std::memory_order_relaxed);
 				return malps(PmDesconocido);
 			}
-			if (LayDe(vh) != LayDeTipo(kPsTex[tx].tipo)) { // (lo que el PS lee de param0 no es lo que exporta este VS)
+			if (!ParCompatible(vh, kPsTex[tx].tipo)) { // (lo que el PS lee de param0 no es lo que exporta este VS)
 				g_tex_par.fetch_add(1, std::memory_order_relaxed);
 				NotaPar(vh, ph, 1);
 				NotaSemanticas(vs, ps, vh, ph);
@@ -1841,11 +1860,11 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 		bool     ruido = false, alfa = false;
 		if (pt.tipo == TA || pt.tipo == TAm || pt.tipo == TAL) {
 			uint32_t g = 0;
-			if (!Lee(g, pk[3] + 0x28)) return sin_datos();
+			if (!Lee(g, pk[3] + pt.og)) return sin_datos();
 			if (g != 0) { // (fundido por objeto encendido)
 				float centro[3] {}, rango[2] {}, uvp[2] {};
-				if (!LeeN(centro, pk[3] + 0x10, sizeof(centro)) || !LeeN(rango, pk[3] + 0x2c, sizeof(rango)) ||
-				    !LeeN(uvp, pk[3] + 0x3c, sizeof(uvp)))
+				if (!LeeN(centro, pk[3] + 0x10, sizeof(centro)) || !LeeN(rango, pk[3] + pt.orango, sizeof(rango)) ||
+				    !LeeN(uvp, pk[3] + pt.ouv, sizeof(uvp)))
 					return sin_datos();
 				flags |= 1u;
 				f[0] = rango[0], f[1] = rango[1], f[2] = centro[0], f[3] = centro[1], f[4] = centro[2], f[5] = uvp[0], f[6] = uvp[1];

@@ -1666,6 +1666,15 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		// (mallas-puras-on, 09/12) Mallas nativas puras ENCENDIDAS por defecto (aprobado por el usuario: logs 054711/061111,
 		// VRAM 9,7 frente a 10,3 GB y 0 tirones jugando). KYTY_MALLAS_PURAS=0 las apaga; sin malla nativa no hacen nada.
 		env.Default("KYTY_MALLAS_PURAS", (apagada("KYTY_MALLAS_PURAS") || apagada("KYTY_MALLA_NATIVA")) ? "0" : "1");
+		// (sombras-puras-on, 10/12) Sombras nativas PURAS (=2 dibujo nativo de las cascadas) y piel pura (=2 skinning con
+		// compute propio) ENCENDIDAS por defecto en todos los modos (normal, online, Boss Rush, randomizer): log del usuario
+		// 20261210-054430-611, 87,6 % nativo, 0 perdidos. Necesitan las capturas de render-nativo (KYTY_RENDER_NATIVO=1:
+		// RnSombras::OnOpen instala los ganchos). KYTY_SOMBRAS_PURAS=0 / KYTY_PIEL_PURA=0 las apagan. Diagnosticos
+		// (_VERIFICAR, _DOBLE, SHADER_DUMP) siguen apagados.
+		const bool sp_on = !apagada("KYTY_SOMBRAS_PURAS");
+		env.Default("KYTY_SOMBRAS_PURAS", sp_on ? "2" : "0");
+		env.Default("KYTY_PIEL_PURA", apagada("KYTY_PIEL_PURA") ? "0" : "2");
+		if (sp_on && !apagada("KYTY_RENDER_NATIVO")) env.Default("KYTY_RENDER_NATIVO", "1");
 	}
 	if (demons && !apagada("KYTY_SOMBRAS_NATIVAS") && (env.Has("KYTY_SOMBRAS_NATIVAS") ? env.Get("KYTY_SOMBRAS_NATIVAS").rfind('1', 0) == 0 : false)) {
 		env.Default("KYTY_RENDER_NATIVO", "1");
