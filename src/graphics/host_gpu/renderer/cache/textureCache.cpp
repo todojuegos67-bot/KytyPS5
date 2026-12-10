@@ -119,6 +119,7 @@ std::atomic<uint64_t>& H1TexVmBytes() { // (H1, KYTY_H1_TEX_VM) bytes tomados po
 }()};
 
 namespace Libs::Graphics {
+static bool NatVistaClaveT(const uint32_t* t, uint64_t* out); // (12-10m) texturas al momento
 
 void VramDrvReport(const GraphicContext& g); // vma.cpp (VRAM-DRV)
 uint64_t VramCardBytes(); // vma.cpp (VRAM-TOPE)
@@ -624,6 +625,45 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
 		return static_cast<TextureCache*>(tc)->NatEscenaBuscar(a, z, static_cast<void*>(o));
 	}, std::memory_order_relaxed);
 	::EscenaPuraReg::g_tc.store(this, std::memory_order_release);
+	::SombrasTex::g_clave.store(&NatVistaClaveT, std::memory_order_release); // (12-10m) texturas al momento
+}
+
+// (12-10m, TEXTURAS AL MOMENTO, native/rn/rn-sombras-tex.h) La clave de una vista 2D muestreada: lo que ResolveTexture +
+// TextureViewInfo (descriptors.cpp) sacan de un T# y lo que FindTexture ve en su ImageDesc: misma clave = misma vista
+// (Image::FindView por ImageViewInfo) de la misma imagen (direccion, formato, tamano y teselado).
+static uint64_t NatVistaClave(uint64_t address, uint32_t gfmt, uint32_t w, uint32_t h, uint32_t tile, uint32_t base, uint32_t n,
+                              uint32_t vkfmt, const vk::ComponentMapping& m) {
+	uint64_t c = 0xcbf29ce484222325ull;
+	for (const uint64_t x: {address, uint64_t {gfmt} | uint64_t {tile} << 32u, uint64_t {w} | uint64_t {h} << 32u,
+	                        uint64_t {base} | uint64_t {n} << 32u, uint64_t {vkfmt},
+	                        uint64_t {static_cast<uint32_t>(m.r)} | uint64_t {static_cast<uint32_t>(m.g)} << 16u |
+	                            uint64_t {static_cast<uint32_t>(m.b)} << 32u | uint64_t {static_cast<uint32_t>(m.a)} << 48u})
+		c = (c ^ x) * 0x100000001b3ull;
+	return c | 1u;
+}
+// (hilo del juego, sin cerrojo) la clave del T# 2D muestreado, como la resolveria un draw (sin comparacion de profundidad)
+static bool NatVistaClaveT(const uint32_t* t, uint64_t* out) {
+	ShaderTextureResource d;
+	std::memcpy(d.fields, t, sizeof(d.fields));
+	const uint64_t address = d.Base40();
+	if (address == 0 || address >= TRACKER_ADDRESS_SIZE) return false;
+	const auto tile = d.TileMode();
+	if (d.Type() != Prospero::ImageType::kColor2D || d.BaseArray5() != 0 || tile == Prospero::TileMode::kDepth) return false;
+	const uint32_t max_mip = d.MaxMip(), base = d.BaseLevel(), last = std::min<uint32_t>(d.LastLevel(), max_mip);
+	if (base > last) return false;
+	const auto format = d.Format();
+	if (!TextureFormatSupported(format)) return false;
+	const auto surface = TextureGetSurfaceFormatInfo(format);
+	if (surface.vk_format == vk::Format::eUndefined) return false;
+	vk::ComponentMapping m {};
+	if (surface.conversion_format == Prospero::BufferFormat::kInvalid) {
+		if (!IsValidImageSwizzle(d.DstSelXYZW())) return false;
+		m = TextureGetComponentMapping(d.DstSelXYZW(), surface.host_to_storage);
+	}
+	*out = NatVistaClave(address, static_cast<uint32_t>(format), static_cast<uint32_t>(d.Width5()) + 1u,
+	                     static_cast<uint32_t>(d.Height5()) + 1u, static_cast<uint32_t>(tile), base, last - base + 1u,
+	                     static_cast<uint32_t>(surface.vk_format), m);
+	return true;
 }
 
 bool TextureCache::NatEscenaBuscar(uint64_t address, bool depth, void* out_v) {
@@ -6275,6 +6315,17 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 	}
 	const auto view = image.FindView(desc.view_info);
 	NameImageBinding(m_graphics, image, view, desc.type, desc.view_info);
+	// (12-10m) TEXTURAS AL MOMENTO: la vista 2D muestreada queda publicada sin cerrojo para el hilo del juego (escena / sombras)
+	if (view && desc.type == BindingType::Texture && desc.view_info.type == vk::ImageViewType::e2D && desc.view_info.base_layer == 0 &&
+	    desc.view_info.layer_count == 1 && desc.view_info.usage == vk::ImageUsageFlagBits::eSampled &&
+	    desc.view_info.aspect == vk::ImageAspectFlagBits::eColor && !image.info.IsDepth() && !image.info.data.Empty() &&
+	    image.info.samples == 1 && desc.info.data.address == image.info.data.address)
+		::SombrasTex::VistaPublicar(NatVistaClave(desc.info.data.address, static_cast<uint32_t>(desc.info.guest_format),
+		                                          desc.info.extent.width, desc.info.extent.height,
+		                                          static_cast<uint32_t>(desc.info.tile_mode), desc.view_info.base_level,
+		                                          desc.view_info.level_count, static_cast<uint32_t>(desc.view_info.format),
+		                                          desc.view_info.mapping),
+		                            reinterpret_cast<uint64_t>(static_cast<VkImageView>(view)));
 	return view;
 }
 

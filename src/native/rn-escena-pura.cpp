@@ -1105,6 +1105,24 @@ struct CuentaAnim {
 	    estaticas {0};
 };
 CuentaAnim g_an;
+// (12-10m) MOTIVO EXACTO de cada animada que cae al juego (linea "(12-10m) ANIMADAS por que" del log). Log 065741: 'animada'
+// 24.8 por pase pero solo 3406 caidas contadas (sin salida 3091, otro flujo 315) en 9000 pases: el resto era la RETENCION de
+// la decision (12-10i: pasajera 2..256 pases por cada caida). Ahora cada salida de Anotar/FlujoAnim con NAnimada suma aqui.
+enum AnimPor : uint32_t {
+	AFot = 0, ARetPose, ASello, ACopias, AX150, ATablaV, APiel, AFuera, ASinVs, ATablaPos, ATablaOtro, AViejaPos, AViejaOtro,
+	ABytes, AAlinea, ANverts, AOff4, ASinFuente, ANoPosCpu, ARetDec, AnimPorN
+};
+constexpr const char* kAnimPor[AnimPorN] = {"fotograma ilegible", "retenida por pose", "sello de otro contador", "copias k ilegibles",
+                                            "x150 ilegible", "tabla de V# k ilegible", "piel ilegible", "flujo fuera del rango k",
+                                            "sin VS", "skin: posicion sin salida (pedida)", "skin: otro flujo sin salida (pedido)",
+                                            "skin: posicion vieja (pedida)", "skin: otro flujo viejo (pedido)", "skin: salida corta",
+                                            "skin: offset desalineado", "skin: dispatch con menos vertices", "skin: offset %4",
+                                            "CPU: sin fuente de la cola", "CPU: flujo que no es posicion", "decision retenida (pases)"};
+std::atomic<uint64_t> g_anm[AnimPorN] {};
+inline MotivoN AnM(AnimPor a) {
+	g_anm[a].fetch_add(1, std::memory_order_relaxed);
+	return NAnimada;
+}
 // (6) retencion: una submalla que cae de nativo al juego por la POSE se queda en el juego 8, 16, ... 4096 fotogramas
 // (se dobla en cada recaida, como skin_gpu en rn-sombras-puras): nunca alterna fotograma a fotograma.
 struct EstAnim {
@@ -1148,27 +1166,41 @@ void NotaAnim(uint64_t clave, uint32_t fot, bool nat, bool por_pose) {
 	st.fot = fot, st.nat = nat;
 }
 // Un flujo [base, base+bytes) dentro del rango por fotograma r[ri]: su VkBuffer (skinning) o su fuente (CPU).
-bool FlujoAnim(const Anim& an, int ri, uint64_t base, uint64_t bytes, Flujo& f, Fijadas& fj) {
+bool FlujoAnim(const Anim& an, int ri, uint64_t base, uint64_t bytes, Flujo& f, Fijadas& fj, AnimPor& por, bool& pend) {
 	const Anim::R& r = an.r[ri];
-	if (base < r.base || base + bytes > r.base + r.bytes) return g_an.otro_flujo.fetch_add(1, std::memory_order_relaxed), false;
+	if (base < r.base || base + bytes > r.base + r.bytes) return por = AFuera, g_an.otro_flujo.fetch_add(1, std::memory_order_relaxed), false;
 	if (an.skin) {
 		VkBuffer     b = VK_NULL_HANDLE;
 		VkDeviceSize o = 0;
 		uint64_t     ficha = 0;
-		if (!PielSombras::Buscar(base, an.fr, bytes, b, o, ficha, an.sin_plazo ? ~uint64_t {0} >> 1u : kPielVentana)) return g_an.sin_skin.fetch_add(1, std::memory_order_relaxed), false;
+		PielSombras::Por pp = PielSombras::Por::Ok;
+		// (12-10m) Solo la POSICION la registra el compute (Alta de v[5]); los demas flujos por fotograma de una submalla con
+		// skinning (tangente v[6], y lo que la tabla k cambie) entran por la pedida (ResolverPedidas: bufer registrado de la
+		// cache que lee el draw del juego) y nadie les renueva el fotograma: con la ventana de 120 caian como "viejos" para
+		// siempre. Su validez la da el VkBuffer (Muere / Traspasa), como sin_plazo en sombras-puras: sin plazo. Posicion: igual
+		// con la seleccion de 0xabbc90; si no, la ventana.
+		const uint64_t ventana = (an.sin_plazo || !r.pos) ? ~uint64_t {0} >> 1u : kPielVentana;
+		if (!PielSombras::Buscar(base, an.fr, bytes, b, o, ficha, ventana, &pp)) {
+			pend = pp == PielSombras::Por::Tabla || pp == PielSombras::Por::Vieja; // (pedida: el hilo de render la resuelve ya)
+			por  = pp == PielSombras::Por::Bytes    ? ABytes
+			       : pp == PielSombras::Por::Alinea ? AAlinea
+			       : pp == PielSombras::Por::Vieja  ? (r.pos ? AViejaPos : AViejaOtro)
+			                                        : (r.pos ? ATablaPos : ATablaOtro);
+			return g_an.sin_skin.fetch_add(1, std::memory_order_relaxed), false;
+		}
 		fj.pieles.push_back(ficha);
 		PielPuraHechoInfo pi;
 		if (r.pos && PielPuraHecho(r.base, &pi) && pi.fotograma != 0 && pi.nverts != 0 && pi.nverts < r.nrec) // (dispatch con menos vertices)
-			return g_an.sin_skin.fetch_add(1, std::memory_order_relaxed), false;
-		if (o % 4 != 0) return g_an.sin_skin.fetch_add(1, std::memory_order_relaxed), false;
+			return por = ANverts, g_an.sin_skin.fetch_add(1, std::memory_order_relaxed), false;
+		if (o % 4 != 0) return por = AOff4, g_an.sin_skin.fetch_add(1, std::memory_order_relaxed), false;
 		f.b = b, f.o = o, f.n = bytes, f.src = 0;
 		g_an.skin.fetch_add(1, std::memory_order_relaxed);
 		return true;
 	}
-	if (!r.pos) return g_an.otro_flujo.fetch_add(1, std::memory_order_relaxed), false;
+	if (!r.pos) return por = ANoPosCpu, g_an.otro_flujo.fetch_add(1, std::memory_order_relaxed), false;
 	std::shared_ptr<std::vector<uint8_t>> hold;
 	const uint64_t src = RnColaFuentes::FuenteCola(an.sub, an.sello, an.fot, r.bytes, hold);
-	if (src == 0) return g_an.sin_fuente.fetch_add(1, std::memory_order_relaxed), false;
+	if (src == 0) return por = ASinFuente, g_an.sin_fuente.fetch_add(1, std::memory_order_relaxed), false;
 	if (hold) fj.holds.push_back(std::move(hold));
 	f.b = VK_NULL_HANDLE, f.o = 0, f.n = bytes, f.src = src + (base - r.base);
 	g_an.cpu.fetch_add(1, std::memory_order_relaxed);
@@ -1277,7 +1309,12 @@ bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, ui
 		const uint64_t bytes = nrec == 0 ? 4u : (stride == 0 ? uint64_t {nrec} : uint64_t {nrec - 1u} * stride + ext);
 		if (const int ri = an != nullptr ? an->Toca(base, bytes) : -1; ri >= 0) { // (6) flujo por fotograma
 			Flujo f;
-			if (!vs || !FlujoAnim(*an, ri, base, bytes, f, fj)) return m = NAnimada, false;
+			AnimPor ap   = ASinVs;
+			bool    pend = false;
+			if (!vs || !FlujoAnim(*an, ri, base, bytes, f, fj, ap, pend)) {
+				if (pend) d.tex_pend = true; // (12-10m) salida pedida: se reintenta el pase siguiente, sin retencion
+				return m = AnM(ap), false;
+			}
 			const VkDeviceSize al = f.o & ~VkDeviceSize {255};
 			d.fl[v.flujo] = {f.b, al, (f.o - al) + bytes, f.src};
 			d.nfl          = std::max<uint8_t>(d.nfl, static_cast<uint8_t>(v.flujo + 1u));
@@ -1470,7 +1507,9 @@ bool Anotar(const int64_t* rc, int32_t pase, int32_t lista, const Pase& ps, uint
 		DecE&          de = g_dec(static_cast<uint32_t>(k >> 50u) & (kDecN - 1u));
 		if (de.k.load(std::memory_order_relaxed) == k && g_dec_pase.load(std::memory_order_relaxed) < de.hasta.load(std::memory_order_relaxed)) {
 			g_dec_saltos.fetch_add(1, std::memory_order_relaxed);
-			return m = static_cast<MotivoN>(de.mot.load(std::memory_order_relaxed)), false;
+			m = static_cast<MotivoN>(de.mot.load(std::memory_order_relaxed));
+			if (m == NAnimada) g_anm[ARetDec].fetch_add(1, std::memory_order_relaxed); // (12-10m)
+			return false;
 		}
 		d.dec_k = k; // (anotada entera: su resultado decide la retencion)
 	}
@@ -1490,18 +1529,18 @@ bool Anotar(const int64_t* rc, int32_t pase, int32_t lista, const Pase& ps, uint
 		const uint32_t b = st[0] < st[1] ? 1u : 0u, ult = st[b];
 		if (ult != 0) { // (vertices por fotograma: 0x9f80a0)
 			uint32_t fot = 0;
-			if (!Lee(fot, static_cast<uint64_t>(rc[2]) + 0x78) || fot == 0) return m = NAnimada, false;
+			if (!Lee(fot, static_cast<uint64_t>(rc[2]) + 0x78) || fot == 0) return m = AnM(AFot), false;
 			const uint64_t clave = ClaveAnim(obj, mesh, sub_i, lista);
-			if (Retenida(clave, fot)) return m = NAnimada, false;
+			if (Retenida(clave, fot)) return m = AnM(ARetPose), false;
 			d.anim_clave = clave, d.anim_fot = fot;
-			if (ult > fot) return m = NAnimada, false; // (sello de otro contador)
+			if (ult > fot) return m = AnM(ASello), false; // (sello de otro contador)
 			uint64_t x28 = 0, copias = 0;
 			int32_t  n120 = 0;
-			if (!Lee(x28, sub + 0x28) || !Lee(n120, x28 + 0x120) || !Lee(copias, sub + 0x30) || copias == 0) return m = NAnimada, false;
+			if (!Lee(x28, sub + 0x28) || !Lee(n120, x28 + 0x120) || !Lee(copias, sub + 0x30) || copias == 0) return m = AnM(ACopias), false;
 			uint32_t k = b;
 			if (n120 != 0 && ult == fot) {
 				int32_t x150 = 0;
-				if (!Lee(x150, x28 + 0x150 + static_cast<uint64_t>(static_cast<int64_t>(n120)))) return m = NAnimada, false;
+				if (!Lee(x150, x28 + 0x150 + static_cast<uint64_t>(static_cast<int64_t>(n120)))) return m = AnM(AX150), false;
 				if (static_cast<uint32_t>(x150) != fot && st[b ^ 1u] == fot - 1u) k |= 2u;
 			}
 			vtab = copias + uint64_t {k} * 0x60u;
@@ -1509,7 +1548,7 @@ bool Anotar(const int64_t* rc, int32_t pase, int32_t lista, const Pase& ps, uint
 			uint64_t ta = 0, te = 0;
 			uint32_t va[44] {}, ve[44] {};
 			if (!Lee(ta, vtab + 0x58) || !Lee(te, cmesh + 0x238 + 0x58) || !LeeN(va, ta & M48, sizeof(va)) || !LeeN(ve, te & M48, sizeof(ve)))
-				return m = NAnimada, false;
+				return m = AnM(ATablaV), false;
 			an.sub = sub, an.sello = ult, an.fot = fot, an.fr = PielPuraFotogramaRender();
 			for (uint32_t i = 0; i < 11; ++i) {
 				const uint32_t* x  = va + 4u * i;
@@ -1523,10 +1562,10 @@ bool Anotar(const int64_t* rc, int32_t pase, int32_t lista, const Pase& ps, uint
 			} else {
 				hay_an = true;
 				uint64_t piel = 0;
-				if (!Lee(piel, mesh + 0x150)) return m = NAnimada, false;
+				if (!Lee(piel, mesh + 0x150)) return m = AnM(APiel), false;
 				if (piel != 0) {
 					uint32_t mk[2] {};
-					if (!LeeN(mk, piel + 8, 8)) return m = NAnimada, false;
+					if (!LeeN(mk, piel + 8, 8)) return m = AnM(APiel), false;
 					an.skin = (((mk[0] | mk[1]) >> (static_cast<uint32_t>(sub_i) & 31u)) & 1u) != 0;
 					// [Ghidra 0xabbbf0 / 0xabbc90, como sombras-puras 12-09p] la mascara solo marca las que se RECALCULAN este
 					// fotograma; las de skinning son siempre las de la seleccion (con *(mesh+0x150) != 0). Entre recalculos la
@@ -2195,6 +2234,11 @@ void InformeN() {
 		            static_cast<unsigned long long>(g_tex_por[4].load()), static_cast<unsigned long long>(g_tex_por[5].load()),
 		            static_cast<unsigned long long>(g_tex_por[6].load()), static_cast<unsigned long long>(RnSombras::g_vistas_muertas.load()),
 		            static_cast<unsigned long long>(RnSombras::g_vistas_espera_agotada.load()));
+		std::printf("[escena-pura] (12-10m) TEXTURAS AL MOMENTO (tabla sin cerrojo de la cache, mismo fotograma): resueltas %llu, "
+		            "sin muestreador aun %llu | tabla: publicadas %llu, aciertos %llu, fallos %llu, quitadas (imagen destruida) %llu\n",
+		            static_cast<unsigned long long>(RnSombras::g_tex_al_momento.load()), static_cast<unsigned long long>(RnSombras::g_tex_al_momento_no.load()),
+		            static_cast<unsigned long long>(SombrasTex::g_vistas_pub.load()), static_cast<unsigned long long>(SombrasTex::g_vistas_ok.load()),
+		            static_cast<unsigned long long>(SombrasTex::g_vistas_no.load()), static_cast<unsigned long long>(SombrasTex::g_vistas_quitadas.load()));
 		std::printf("[escena-pura] (12-10i) RETENIDAS al juego sin anotar %.1f por pase | (12-10l) nativas que cayeron al juego (cambio unico) %llu\n", static_cast<double>(g_dec_saltos.load()) / L, static_cast<unsigned long long>(g_dec_alterna.load()));
 		std::printf("[escena-pura] (12-10h) ANOTAR us por entrada: nativa %.2f, al juego %.2f (el 'por nativo' de DIBUJO reparte el gancho "
 		            "ENTERO -tambien las entradas que van al juego- entre los nativos)\n", pe(1), pe(0));
@@ -2220,6 +2264,10 @@ void InformeN() {
 		            A(g_an.skin), A(g_an.cpu), static_cast<double>(g_an.cpu_bytes.load()) / 1024.0 / L, A(g_an.sin_skin), A(g_an.sin_fuente),
 		            RnColaFuentes::g_fuente.load() != nullptr ? "viva" : "SIN PUBLICAR", A(g_an.otro_flujo), A(g_an.retenidas),
 		            A(g_an.caidas), A(g_an.estaticas));
+		std::printf("[escena-pura] (12-10m) ANIMADAS por que (por pase):");
+		for (uint32_t i = 0; i < AnimPorN; ++i)
+			if (g_anm[i].load(std::memory_order_relaxed) != 0) std::printf(" %s %.2f |", kAnimPor[i], static_cast<double>(g_anm[i].load()) / L);
+		std::printf(" piel-sombras pedidas resueltas %llu, sin resolver %llu\n", A(PielSombras::G().resueltas), A(PielSombras::G().no_resueltas));
 	}
 	if (g_verif_on)
 		std::printf("[escena-pura] VERIFICAR comparaciones %llu (%llu pixeles por destino): DISTINTOS RT0 %llu RT1 %llu RT2 %llu RT3 %llu RT4 %llu "

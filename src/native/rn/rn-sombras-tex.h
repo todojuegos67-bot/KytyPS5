@@ -14,6 +14,7 @@
 // Lo publican TextureCache y SamplerCache al construirse.
 #include <atomic>
 #include <cstdint>
+#include <cstddef>
 
 namespace SombrasTex {
 enum Fallo : uint32_t {
@@ -84,5 +85,97 @@ inline void Soltar(uint32_t id) {
 	const FnSampler f  = g_sampler.load(std::memory_order_acquire);
 	void*           sc = g_sc.load(std::memory_order_acquire);
 	return f != nullptr && sc != nullptr ? f(sc, s, lod_ok) : 0;
+}
+// ---- (12-10m) TEXTURAS AL MOMENTO: tabla de lectura SIN cerrojo de las vistas muestreadas que ya existen ----
+// Log 20261210-065741 (escena): 'textura' recien pedida 8678 / pedida sin resolver 7025: el hilo del juego pedia la vista a
+// RnSombras::g_tex y la resolvia el hilo de render (ResolveTexture + FindTexture bajo su cerrojo) en un tramo POSTERIOR. La
+// imagen ya existe en la cache: el draw del juego la muestrea en ese mismo fotograma (o el anterior). TextureCache::FindTexture
+// (hilo de render, m_lock tomado) publica aqui cada vista 2D muestreada: clave (direccion, formato del juego, ancho, alto,
+// teselado, niveles de la vista, formato y mapeo de la vista: lo que ResolveTexture + TextureViewInfo sacan del T#) ->
+// VkImageView. El hilo del juego calcula la misma clave del T# (g_clave, sin cerrojo) y la lee aqui (par secuencial por hueco)
+// en el mismo fotograma. ~Image -> RnSombras::VistasMuertas -> VistasQuitar ANTES de destruir sus vistas. Al ejecutar la
+// lista el hilo de render sigue comprobando vista == la que resuelve el emulador (RnSombrasTexturas): una distinta, descartada.
+constexpr uint32_t VistasN = 8192;
+struct VistaPub {
+	std::atomic<uint64_t> seq {0}; // (impar: escribiendose)
+	std::atomic<uint64_t> clave {0}, vista {0};
+};
+inline VistaPub              g_vistas[VistasN];
+inline std::atomic<uint64_t> g_vistas_pub {0}, g_vistas_ok {0}, g_vistas_no {0}, g_vistas_quitadas {0};
+using FnClave = bool (*)(const uint32_t* t, uint64_t* clave);
+inline std::atomic<FnClave> g_clave {nullptr};
+[[nodiscard]] inline uint32_t VistaHueco(uint64_t c) { return static_cast<uint32_t>((c * 0x9E3779B97F4A7C15ull) >> 51u) & (VistasN - 1u); }
+inline bool VistaEscribir(VistaPub& e, uint64_t clave, uint64_t vista) {
+	uint64_t q = e.seq.load(std::memory_order_acquire);
+	if ((q & 1u) != 0 || !e.seq.compare_exchange_strong(q, q + 1u, std::memory_order_acq_rel)) return false;
+	e.clave.store(clave, std::memory_order_relaxed);
+	e.vista.store(vista, std::memory_order_relaxed);
+	e.seq.store(q + 2u, std::memory_order_release);
+	return true;
+}
+// (hilo de render, FindTexture) publica; 4 huecos por clave (el primero libre, el suyo o el mas viejo: el de la clave)
+inline void VistaPublicar(uint64_t clave, uint64_t vista) {
+	if (clave == 0 || vista == 0) return;
+	const uint32_t h = VistaHueco(clave);
+	for (uint32_t k = 0; k < 4; ++k) {
+		VistaPub& e = g_vistas[(h + k) & (VistasN - 1u)];
+		const uint64_t c = e.clave.load(std::memory_order_relaxed);
+		if (c == clave && e.vista.load(std::memory_order_relaxed) == vista) return;
+		if (c == clave || c == 0) {
+			if (VistaEscribir(e, clave, vista)) g_vistas_pub.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+	}
+	if (VistaEscribir(g_vistas[(h + (static_cast<uint32_t>(clave) & 3u)) & (VistasN - 1u)], clave, vista))
+		g_vistas_pub.fetch_add(1, std::memory_order_relaxed);
+}
+// (cualquier hilo, sin cerrojo) la vista de `clave`; `hueco`/`seq` para VistaSigue
+[[nodiscard]] inline uint64_t VistaLeer(uint64_t clave, uint32_t* hueco, uint64_t* seq) {
+	const uint32_t h = VistaHueco(clave);
+	for (uint32_t k = 0; k < 4; ++k) {
+		const uint32_t i = (h + k) & (VistasN - 1u);
+		VistaPub&      e = g_vistas[i];
+		const uint64_t q = e.seq.load(std::memory_order_acquire);
+		if ((q & 1u) != 0) continue;
+		const uint64_t c = e.clave.load(std::memory_order_relaxed), v = e.vista.load(std::memory_order_relaxed);
+		std::atomic_thread_fence(std::memory_order_acquire);
+		if (e.seq.load(std::memory_order_relaxed) != q || c != clave || v == 0) continue;
+		*hueco = i, *seq = q;
+		return v;
+	}
+	return 0;
+}
+// true: el hueco no se ha tocado desde VistaLeer (la vista no se ha quitado)
+[[nodiscard]] inline bool VistaSigue(uint32_t hueco, uint64_t seq) {
+	return g_vistas[hueco & (VistasN - 1u)].seq.load(std::memory_order_seq_cst) == seq;
+}
+// (~Image, via RnSombras::VistasMuertas) las vistas que se van a destruir salen de la tabla
+inline void VistasQuitar(const uint64_t* v, size_t n) {
+	for (auto& e: g_vistas) {
+		const uint64_t x = e.vista.load(std::memory_order_relaxed);
+		if (x == 0) continue;
+		for (size_t i = 0; i < n; ++i)
+			if (v[i] == x) {
+				for (uint32_t r = 0; r < 1000000u; ++r) {
+					uint64_t q = e.seq.load(std::memory_order_acquire);
+					if ((q & 1u) == 0 && e.seq.compare_exchange_strong(q, q + 1u, std::memory_order_seq_cst)) {
+						if (e.vista.load(std::memory_order_relaxed) == x) e.clave.store(0, std::memory_order_relaxed), e.vista.store(0, std::memory_order_relaxed);
+						e.seq.store(q + 2u, std::memory_order_seq_cst);
+						break;
+					}
+				}
+				g_vistas_quitadas.fetch_add(1, std::memory_order_relaxed);
+				break;
+			}
+	}
+}
+// (hilo del juego) la VkImageView viva del T# (2D muestreado) sin cerrojo; 0 si no esta publicada
+[[nodiscard]] inline uint64_t VistaYa(const uint32_t* t, uint32_t* hueco, uint64_t* seq) {
+	const FnClave f = g_clave.load(std::memory_order_acquire);
+	uint64_t      c = 0;
+	if (f == nullptr || !f(t, &c) || c == 0) return 0;
+	const uint64_t v = VistaLeer(c, hueco, seq);
+	(v != 0 ? g_vistas_ok : g_vistas_no).fetch_add(1, std::memory_order_relaxed);
+	return v;
 }
 } // namespace SombrasTex

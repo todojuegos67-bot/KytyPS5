@@ -26,6 +26,7 @@
 //    rango); Muere cuenta esos casos en `sustituidos` (log) para verlo.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -193,6 +194,14 @@ inline bool Buscar(uint64_t base, uint64_t fr, uint64_t bytes, VkBuffer& b, VkDe
 	if (por != nullptr) *por = r;
 	if (r == Por::Tabla && it == g.t.end() && g.pedidas.size() < 4096) { // (12-10b) que el hilo de render la resuelva
 		g.pedidas.emplace(base, bytes);
+		g.hay_pedidas.store(true, std::memory_order_release);
+	}
+	// (12-10m) VIEJA: la entrada existe pero su ultimo Alta es de hace mas de `ventana` fotogramas (submalla quieta sin dispatch,
+	// o un flujo que no es la posicion -tangente- que solo entro por una pedida y nadie renueva). Se vuelve a pedir el rango
+	// ENTERO de la entrada (misma base y bytes: Alta no la recorta ni pisa a otras): el hilo de render la publica con el bufer
+	// REGISTRADO de la cache que cubre el rango -el que lee el draw del juego, misma pose- y el fotograma de ahora.
+	if (r == Por::Vieja && g.pedidas.size() < 4096) {
+		g.pedidas[it->first] = std::max<uint64_t>(it->second.bytes, d + bytes);
 		g.hay_pedidas.store(true, std::memory_order_release);
 	}
 	if (r != Por::Ok) return false;

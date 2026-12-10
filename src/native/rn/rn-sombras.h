@@ -2,6 +2,7 @@
 #include <chrono>
 #include <thread>
 #include "native/rn/rn-pre-dcb.h" // (sombras27)
+#include "native/rn/rn-sombras-tex.h" // (12-10m) texturas al momento
 #include <atomic>
 #include <cstdint>
 extern std::atomic<uint64_t> g_kyty_pof_tras_alpha;
@@ -495,6 +496,33 @@ inline std::atomic<uint64_t> g_tex_rechazadas {0};
 	const uint32_t w = (((t[1] >> 30u) & 0x3u) | ((t[2] & 0xFFFu) << 2u)) + 1u, h = ((t[2] >> 14u) & 0x3FFFu) + 1u;
 	return w <= 8192u && h <= 8192u;
 }
+// (12-10m) TEXTURA AL MOMENTO (hilo del juego): la entrada `e` (pedida, sin resolver o 'no se puede') se resuelve YA con la
+// vista que la cache del emulador publico sin cerrojo (SombrasTex::VistaYa) y el muestreador de su cache (solo acierto: el
+// mismo S# sin comparacion que RnSombrasTexturas). Orden frente a ~Image: VistasQuitar (tabla) va ANTES del barrido de g_tex
+// en VistasMuertas; aqui se publica en g_tex y DESPUES se comprueba que el hueco de la tabla sigue igual (seq_cst): o el
+// barrido ve la entrada en estado 2 y la vuelve a pedir, o aqui se ve el hueco cambiado y se deshace.
+inline std::atomic<uint64_t> g_tex_al_momento {0}, g_tex_al_momento_no {0};
+[[nodiscard]] inline bool TexAlMomento(Tex& e, const uint32_t t[8], const uint32_t s[4], uint32_t dim) {
+	if (dim != 2) return false;
+	uint32_t hueco = 0;
+	uint64_t seq   = 0;
+	const uint64_t v = SombrasTex::VistaYa(t, &hueco, &seq);
+	if (v == 0) return false;
+	const uint64_t mu = SombrasTex::Sampler(s, false);
+	if (mu == 0) return g_tex_al_momento_no.fetch_add(1, std::memory_order_relaxed), false;
+	uint32_t es = e.estado.load(std::memory_order_acquire);
+	if (es == 2) return true;
+	e.vista.store(v, std::memory_order_relaxed);
+	e.muestreador.store(mu, std::memory_order_relaxed);
+	if (!e.estado.compare_exchange_strong(es, 2u, std::memory_order_seq_cst)) return e.estado.load(std::memory_order_acquire) == 2;
+	if (!SombrasTex::VistaSigue(hueco, seq)) {
+		uint32_t dos = 2;
+		if (e.estado.compare_exchange_strong(dos, 1u, std::memory_order_seq_cst)) g_tex_pedidas.fetch_add(1, std::memory_order_release);
+		return false;
+	}
+	g_tex_al_momento.fetch_add(1, std::memory_order_relaxed);
+	return true;
+}
 // (hilo del juego) La entrada de (T#, S#) si esta lista (vista, muestreador); -1 si no (queda pedida) o no se puede.
 // (12-10k) por que -1 (por != nullptr): 1 T#/S# no sano, 2 recien pedida, 3 pedida aun sin resolver, 4 no se puede (el
 // hilo de render no la resolvio: formato, profundidad, sin imagen), 5 tabla llena
@@ -517,13 +545,18 @@ inline std::atomic<uint64_t> g_tex_rechazadas {0};
 				e.dim = dim;
 				e.estado.store(1, std::memory_order_relaxed);
 				e.clave.store(k, std::memory_order_release);
+				if (TexAlMomento(e, t, s, dim)) { // (12-10m) resuelta en el mismo fotograma
+					vista = e.vista.load(std::memory_order_relaxed);
+					mu    = e.muestreador.load(std::memory_order_relaxed);
+					return static_cast<int>(i);
+				}
 				g_tex_pedidas.fetch_add(1, std::memory_order_release);
 				if (por != nullptr) *por = 2;
 				return -1;
 			}
 		}
 		if (c != k || std::memcmp(e.t, t, sizeof(e.t)) != 0 || std::memcmp(e.s, s, sizeof(e.s)) != 0 || e.dim != dim) continue;
-		if (const uint32_t es = e.estado.load(std::memory_order_acquire); es != 2) {
+		if (const uint32_t es = e.estado.load(std::memory_order_acquire); es != 2 && !TexAlMomento(e, t, s, dim)) {
 			if (por != nullptr) *por = es == 3 ? 4 : 3;
 			// (12-10k) 'no se puede' no es para siempre: la imagen puede no estar aun en la cache del emulador cuando se
 			// resolvio (primer uso de la textura en este fotograma) -> cada 512 busquedas se vuelve a pedir.
@@ -553,6 +586,7 @@ inline std::atomic<uint32_t> g_grabando {0};
 inline std::atomic<uint64_t> g_tex_gen {0}, g_vistas_muertas {0}, g_vistas_espera_agotada {0};
 inline void VistasMuertas(const uint64_t* v, size_t n) {
 	if (n == 0) return;
+	SombrasTex::VistasQuitar(v, n); // (12-10m) primero fuera de la tabla al momento; luego g_tex (orden: ver TexAlMomento)
 	bool alguna = false;
 	for (auto& e: g_tex) {
 		if (e.estado.load(std::memory_order_acquire) != 2) continue;
