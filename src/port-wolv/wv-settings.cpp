@@ -174,6 +174,8 @@ const Choice kWindowSizes[] = {{"1280x720", "1280 x 720"}, {"1600x900", "1600 x 
 const int    kWindowSizeCount = 5;
 const Choice kRes3d[]     = {{"2160", "4K (3840 x 2160)"}, {"1440", "1440p (2560 x 1440)"}, {"1080", "1080p (1920 x 1080)"}, {"720", "720p (1280 x 720)"}};
 const int    kRes3dCount = 4;
+const Choice kInternalRes[] = {{"auto", "Automática"}, {"720", "720p (1280 x 720)"}, {"1080", "1080p (1920 x 1080)"}, {"1440", "1440p (2560 x 1440)"}, {"2160", "4K (3840 x 2160)"}};
+const int    kInternalResCount = 5;
 const Choice kOutputRes[] = {{"auto", "Automática"}, {"2160", "4K (2160p)"}, {"1080", "1080p"}};
 const int    kOutputResCount = 3;
 const Choice kVblank[] = {{"120", "120 Hz"}, {"60", "60 Hz"}};
@@ -306,6 +308,13 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 	arg("--skip-shaders");
 	arg(kSkipShaders);
 	for (const auto& [k, v]: kFixedEnv) env(k, v);
+	// Hilos del juego esperando a la GPU: un readback del juego cuya ventana de 4 MiB tiene un writer aun en marcha
+	// (aunque no escriba la pagina leida) se descargaba en la cola principal, detras de TODO lo grabado (logs 10/12:
+	// rt-off 9.462 de 27.895 readbacks, rt-on 18.167 de 118.520; narrow=0/0). Con rangos exactos la parte de la ventana
+	// que ningun write pendiente toca se copia por la cola de copia y el hilo del juego no espera al fotograma entero
+	// (Frank g450s: 60-66 % de esas esperas eran de un writer que no escribe la pagina). Un write a la pagina leida se
+	// espera como antes. Validacion: [exact-wait] cada 5 s y narrow=X/Y en [copy-readback]. KYTY_EXACT_WRITE_RANGES=0 lo quita.
+	if (std::getenv("KYTY_EXACT_WRITE_RANGES") == nullptr) env("KYTY_EXACT_WRITE_RANGES", "1");
 	{
 		const char* guard = std::getenv("KYTY_WOLV_LOOP_GUARD");
 		if ((guard == nullptr || guard[0] != '0') && std::getenv("KYTY_LOOP_GUARD_HASHES") == nullptr) {
@@ -359,6 +368,18 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 		// renderPssr: the upscaler's output is the target (not the game's display size, 1080p or 4K only), then
 		// scaled into the game's output so its HUD, drawn afterwards at the display size, stays sharp.
 		env("KYTY_WOLV_TARGET_WH", std::to_string(tw) + "x" + std::to_string(th));
+		// Resolucion interna del juego: the size of the game's display buffers (eboot FUN_03b0d1c0 hard-codes 3840x2160;
+		// videoOut rewrites it in its display state before the HUD / post-process targets are made). auto = the target.
+		{
+			int dw = tw, dh = th;
+			if (s.internal_res == "720") { dw = 1280; dh = 720; }
+			else if (s.internal_res == "1080") { dw = 1920; dh = 1080; }
+			else if (s.internal_res == "1440") { dw = 2560; dh = 1440; }
+			else if (s.internal_res == "2160") { dw = 3840; dh = 2160; }
+			env("KYTY_WOLV_DISPLAY_WH", std::to_string(dw) + "x" + std::to_string(dh));
+			p.notes.push_back("resolucion interna del juego (efectos/HUD) " + std::to_string(dw) + "x" + std::to_string(dh) +
+			                  (s.internal_res == "auto" ? " (automatica = objetivo)" : ""));
+		}
 		p.notes.push_back("objetivo " + std::to_string(tw) + "x" + std::to_string(th) + " (modo) -> dibuja " + std::to_string(rw) + "x" +
 		                  std::to_string(rh) + " (" + up_for_res->id + " " + (upscaling ? s.upscale_quality : std::string("sin reescalado")) +
 		                  ") -> reescalador " + std::to_string(tw) + "x" + std::to_string(th) + " -> tele dicha al juego " + tv + "p");
@@ -559,6 +580,8 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	boolean("modo_ps5_pro", &s->pro_mode);
 	boolean("ray_tracing", &s->raytracing);
 	str("resolucion_salida", &s->output_res);
+	str("resolucion_interna", &s->internal_res);
+	if (s->internal_res != "720" && s->internal_res != "1080" && s->internal_res != "1440" && s->internal_res != "2160") s->internal_res = "auto";
 	str("vblank", &s->vblank);
 	str("reescalador", &s->upscaler);
 	str("calidad_reescalado", &s->upscale_quality);
@@ -587,6 +610,7 @@ bool SaveSettings(const std::string& path, const Settings& s) {
 	  << "\nvblank=" << s.vblank << "\n";
 	o << "[Imagen]\n";
 	o << "resolucion_3d=" << s.res3d << "\n";
+	o << "resolucion_interna=" << s.internal_res << "\n";
 	for (int i = 0; i < kImageRowCount; i++) o << kImageRows[i].key << "=" << s.image[i] << "\n";
 	o << "[Reescalado]\nreescalador=" << s.upscaler << "\ncalidad_reescalado=" << s.upscale_quality << "\ndlss_preset=" << s.dlss_preset << "\nnitidez=" << s.sharpness << "\n";
 	o << "[FrameGeneration]\nframegen=" << s.framegen << "\nframegen_multiplicador=" << s.framegen_mult << "\n";
