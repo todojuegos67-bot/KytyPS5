@@ -2452,10 +2452,52 @@ static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffe
 	return prepared;
 }
 
-static void CommitVertexBuffers(const CommandRecorder&       vk_buffer,
+// KYTY_DRAW_BIND_SKIP (on by default, =0 off): vertex and index buffer bindings persist in a
+// command buffer across pipeline binds and render passes, and these two functions are the only
+// places that set them. A draw whose bindings equal the last ones recorded into the same command
+// buffer (same tick and command serial) does not record them again: in runs of shadow-caster
+// draws that is two deferred commands and four stashed arrays less per draw.
+static bool DrawBindSkipEnabled() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_DRAW_BIND_SKIP");
+		return value == nullptr || value[0] != '0';
+	}();
+	return on;
+}
+struct DrawBindKey {
+	uint64_t          tick   = ~uint64_t {0};
+	uint64_t          serial = ~uint64_t {0};
+	vk::CommandBuffer direct {};
+	bool operator==(const DrawBindKey&) const = default;
+};
+static DrawBindKey CurrentDrawBindKey(const CommandBuffer& buffer, const CommandRecorder& vk_buffer) {
+	const auto& scheduler = buffer.GetContext().GetCommandScheduler();
+	return {scheduler.CurrentTick(), scheduler.CommandSerial(), vk_buffer.Direct()};
+}
+static thread_local DrawBindKey           t_vb_key;
+static thread_local PreparedVertexBuffers t_vb_last;
+static thread_local DrawBindKey           t_ib_key;
+static thread_local vk::Buffer            t_ib_buffer;
+static thread_local vk::DeviceSize        t_ib_offset = 0;
+static thread_local vk::IndexType         t_ib_type   = vk::IndexType::eUint16;
+
+static void CommitVertexBuffers(const CommandBuffer& buffer, const CommandRecorder& vk_buffer,
                                 const PreparedVertexBuffers& prepared) {
 	for (uint32_t i = 0; i < prepared.count; i++) {
 		EXIT_IF(prepared.buffers[i] == nullptr);
+	}
+	if (prepared.count != 0 && DrawBindSkipEnabled()) {
+		const auto key  = CurrentDrawBindKey(buffer, vk_buffer);
+		const auto n    = prepared.count;
+		const bool same = key == t_vb_key && t_vb_last.count == n &&
+		                  std::equal(prepared.buffers.begin(), prepared.buffers.begin() + n, t_vb_last.buffers.begin()) &&
+		                  std::equal(prepared.offsets.begin(), prepared.offsets.begin() + n, t_vb_last.offsets.begin()) &&
+		                  std::equal(prepared.sizes.begin(), prepared.sizes.begin() + n, t_vb_last.sizes.begin());
+		if (same) {
+			return;
+		}
+		t_vb_key  = key;
+		t_vb_last = prepared;
 	}
 	if (prepared.count != 0) {
 		// Guest descriptor bounds must survive allocation merging in the cache.
@@ -2464,10 +2506,21 @@ static void CommitVertexBuffers(const CommandRecorder&       vk_buffer,
 	}
 }
 
-static void CommitIndexBuffer(const CommandRecorder&     vk_buffer,
+static void CommitIndexBuffer(const CommandBuffer& buffer, const CommandRecorder& vk_buffer,
                               const PreparedIndexBuffer& prepared) {
 	if (prepared.buffer == nullptr) {
 		return;
+	}
+	if (DrawBindSkipEnabled()) {
+		const auto key = CurrentDrawBindKey(buffer, vk_buffer);
+		if (key == t_ib_key && t_ib_buffer == prepared.buffer && t_ib_offset == prepared.offset &&
+		    t_ib_type == prepared.type) {
+			return;
+		}
+		t_ib_key    = key;
+		t_ib_buffer = prepared.buffer;
+		t_ib_offset = prepared.offset;
+		t_ib_type   = prepared.type;
 	}
 	vk_buffer.bindIndexBuffer(prepared.buffer, prepared.offset, prepared.type);
 }
@@ -3320,7 +3373,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	    (state.ps_active ? state.ps_input_info.stage.program->shader_hash & 0xffffffffull : 0ull);
 	SetDrawDebugPhase(buffer, submit_id, draw, draw.IsIndexed() ? 0x100u : 0x200u, debug_shaders);
 	if (!mesh_active) {
-		CommitVertexBuffers(vk_buffer, vertex_bindings);
+		CommitVertexBuffers(buffer, vk_buffer, vertex_bindings);
 	}
 	if (state.ps_active && !draw.IsIndexed()) {
 		SetDrawDebugPhase(buffer, submit_id, draw, 0x300u, debug_shaders);
@@ -3358,7 +3411,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		                                                   vk::ShaderStageFlagBits::eFragment,
 		                        0, sizeof(draw_data), draw_data);
 	} else {
-		CommitIndexBuffer(vk_buffer, index_binding);
+		CommitIndexBuffer(buffer, vk_buffer, index_binding);
 	}
 
 	SetGraphicsDynamicParams(buffer, vk_buffer, vertex_stages.back(), state.depth_info, rendering);

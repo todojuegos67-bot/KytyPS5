@@ -2140,9 +2140,30 @@ void RenderExecutor::DispatchDirectRecord(uint64_t submit_id, CommandBuffer& buf
 		vk::MemoryBarrier rt_barrier {};
 		rt_barrier.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
 		rt_barrier.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+		// KYTY_RT_BARRIER_NARROW (on by default, =0 restores ALL_COMMANDS on both sides). The
+		// barrier before only has to make the trace wait: its source stays every stage (the
+		// writers before it may be draws, copies, dispatches or other traces), but its
+		// destination is the ray-tracing stage plus the indirect read of traceRaysIndirect, so
+		// graphics and compute work recorded after it are not held behind earlier work by it.
+		// The barrier after has the trace as its only producer: its source is the ray-tracing
+		// stage (the only stage a vkCmdTraceRays* executes in), its destination stays every
+		// stage. Both sides keep MEMORY_WRITE -> MEMORY_READ|WRITE, so every hazard the
+		// ALL_COMMANDS pair covered (RAW, WAR, WAW, with anything before or after) is still
+		// covered: a COMPUTE->COMPUTE barrier would not be, since traces do not run in it.
+		static const bool rt_narrow = [] {
+			const char* value = std::getenv("KYTY_RT_BARRIER_NARROW");
+			return value == nullptr || value[0] != '0';
+		}();
+		const vk::PipelineStageFlags rt_pre_dst =
+		    rt_narrow ? vk::PipelineStageFlags(vk::PipelineStageFlagBits::eRayTracingShaderKHR |
+		                                       vk::PipelineStageFlagBits::eDrawIndirect)
+		              : vk::PipelineStageFlags(vk::PipelineStageFlagBits::eAllCommands);
+		const vk::PipelineStageFlags rt_post_src =
+		    rt_narrow ? vk::PipelineStageFlags(vk::PipelineStageFlagBits::eRayTracingShaderKHR)
+		              : vk::PipelineStageFlags(vk::PipelineStageFlagBits::eAllCommands);
 		if (pipeline.ray_tracing) {
 			const BarrierReason::Tag reason_tag_(BarrierReason::OwnRt);
-			vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eAllCommands,
+			vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, rt_pre_dst,
 			                          {}, 1, &rt_barrier, 0, nullptr, 0, nullptr);
 		}
 		if (!(delta_kept && DispatchDeltaStateKept(delta, &pipeline, pipeline.pipeline))) {
@@ -2275,7 +2296,7 @@ void RenderExecutor::DispatchDirectRecord(uint64_t submit_id, CommandBuffer& buf
 				    program.shader_hash, compute_program.rt_callables->generation, compute_program.id,
 				    scheduler.CurrentTick(), [&scheduler](uint64_t tick) { return scheduler.IsFree(tick); });
 			}
-			vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eAllCommands,
+			vk_buffer.pipelineBarrier(rt_post_src, vk::PipelineStageFlagBits::eAllCommands,
 			                          {}, 1, &rt_barrier, 0, nullptr, 0, nullptr);
 		} else {
 			vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);

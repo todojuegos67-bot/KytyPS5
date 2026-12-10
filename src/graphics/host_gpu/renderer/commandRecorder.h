@@ -32,6 +32,7 @@ public:
 	    : m_scheduler(&scheduler), m_direct(direct) {}
 
 	[[nodiscard]] bool Threaded() const noexcept { return m_direct == nullptr; }
+	[[nodiscard]] vk::CommandBuffer Direct() const noexcept { return m_direct; }
 	[[nodiscard]] bool operator==(std::nullptr_t) const noexcept {
 		return m_direct == nullptr && m_scheduler == nullptr;
 	}
