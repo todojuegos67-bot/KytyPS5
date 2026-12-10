@@ -34,6 +34,10 @@ public:
 	[[nodiscard]] uint64_t UnattributedFaults() const noexcept {
 		return m_unattributed_faults.load(std::memory_order_acquire);
 	}
+	// Faulting pages outside guest memory (null BDA page), dropped from reports.
+	[[nodiscard]] uint64_t UnbackableFaults() const noexcept {
+		return m_unbackable_faults.load(std::memory_order_relaxed);
+	}
 
 private:
 	void                                   ProcessFaultBufferImpl(ShaderFaultReport* report);
@@ -50,6 +54,7 @@ private:
 	vk::Pipeline                           m_fault_process_pipeline        = nullptr;
 	vk::PipelineLayout                     m_fault_process_pipeline_layout = nullptr;
 	std::atomic<uint64_t>                  m_unattributed_faults {0};
+	std::atomic<uint64_t>                  m_unbackable_faults {0};
 };
 
 } // namespace Libs::Graphics

@@ -287,6 +287,8 @@ struct DispatchRecoveryPolicy {
 	uint64_t                               trusted_dispatches   = 0;
 	uint64_t                               retries              = 0;
 	uint64_t                               rearms               = 0;
+	uint64_t                               unbackable           = 0; // FaultManager total
+	uint64_t                               window_unbackable    = 0;
 
 	uint64_t saved_bytes = 0, saved_buffers = 0;
 	double   drain_ms    = 0;
@@ -305,12 +307,14 @@ struct DispatchRecoveryPolicy {
 		std::fprintf(stderr,
 		             "[dispatch-recovery] %.0f s: protected %" PRIu64 " trusted %" PRIu64
 		             " rearms %" PRIu64 " retries %" PRIu64 " saved %" PRIu64 " buffers %" PRIu64
-		             " MB drain %.0f ms (unattributed faults so far %" PRIu64 ")\n",
+		             " MB drain %.0f ms (unattributed faults so far %" PRIu64
+		             ") null-page faults skipped %" PRIu64 " (KYTY_FAULT_SKIP_UNBACKABLE)\n",
 		             seconds, protected_dispatches - window_protected,
 		             trusted_dispatches - window_trusted, rearms - window_rearms,
 		             retries - window_retries, saved_buffers - window_saved_buffers,
 		             (saved_bytes - window_saved_bytes) >> 20u, drain_ms - window_drain_ms,
-		             seen_faults);
+		             seen_faults, unbackable - window_unbackable);
+		window_unbackable    = unbackable;
 		window_protected     = protected_dispatches;
 		window_trusted       = trusted_dispatches;
 		window_rearms        = rearms;
@@ -371,6 +375,7 @@ public:
 		auto& cache     = context.GetBufferCache();
 		auto& scheduler = context.GetCommandScheduler();
 		auto& policy    = RecoveryPolicy();
+		policy.unbackable = cache.UnbackableFaults();
 		if (!policy.always) {
 			if (const auto faults = cache.UnattributedFaults(); faults != policy.seen_faults) {
 				policy.seen_faults = faults;

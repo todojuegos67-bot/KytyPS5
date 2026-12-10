@@ -18,6 +18,7 @@
 #include <bit>
 #include <cinttypes>
 #include <cstring>
+#include <cstdlib>
 #include <limits>
 
 namespace Libs::Graphics {
@@ -206,12 +207,6 @@ void FaultManager::ProcessFaultBufferImpl(ShaderFaultReport* report) {
 		}
 		RangeSet    fault_ranges;
 		const auto* faults = std::bit_cast<const uint64_t*>(mapped);
-		if (report != nullptr) {
-			report->page_count = faults[0];
-			report->trap       = trap;
-		} else if (faults[0] != 0) {
-			m_unattributed_faults.fetch_add(1, std::memory_order_release);
-		}
 		// The parser's counter can exceed its bounded output array. Never consume
 		// unrecorded addresses as pages (or read beyond the mapped readback area).
 		const auto count = std::min<uint64_t>(faults[0], MaxPageFaults - 1);
@@ -219,10 +214,35 @@ void FaultManager::ProcessFaultBufferImpl(ShaderFaultReport* report) {
 			LOGF("GPU page-fault report truncated: %" PRIu64 " entries, %" PRIu64 " recorded\n",
 			     faults[0], count);
 		}
+		// KYTY_FAULT_SKIP_UNBACKABLE (1 by default): a page outside guest memory (the null
+		// page of a BDA pointer the game leaves 0, e.g. shader 0x44a465c51b09ad6f with RT on)
+		// can never be made resident. Counting it made DispatchBufferRecovery re-run the
+		// dispatch 16 times, each with a full GPU drain (Finish), on every frame. Such a
+		// page reads zero, as on the first attempt; it is no longer a missing page.
+		static const bool skip_unbackable = [] {
+			const char* value = std::getenv("KYTY_FAULT_SKIP_UNBACKABLE");
+			return value == nullptr || value[0] != '0';
+		}();
+		uint64_t unbackable = 0;
 		for (uint32_t index = 1; index <= count; ++index) {
 			const auto address = BufferCache::GuestAddress(faults[index]);
+			if (skip_unbackable && !GuestRange {address, BufferCache::CACHING_PAGESIZE}.Valid()) {
+				unbackable++;
+				continue;
+			}
 			fault_ranges.Add(address, BufferCache::CACHING_PAGESIZE);
 			LOGF("Accessed non-GPU cached memory at 0x%016" PRIx64 "\n", address);
+		}
+		if (unbackable != 0) {
+			m_unbackable_faults.fetch_add(unbackable, std::memory_order_relaxed);
+		}
+		// Only a fully recorded report can drop its unbackable pages from the count.
+		const uint64_t resolvable = faults[0] > count ? faults[0] : faults[0] - unbackable;
+		if (report != nullptr) {
+			report->page_count = resolvable;
+			report->trap       = trap;
+		} else if (resolvable != 0) {
+			m_unattributed_faults.fetch_add(1, std::memory_order_release);
 		}
 		fault_ranges.ForEach([this, report](uint64_t start, uint64_t end) {
 			EXIT_IF(end - start > std::numeric_limits<uint32_t>::max());

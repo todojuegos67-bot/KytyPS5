@@ -227,6 +227,9 @@ public:
 	[[nodiscard]] uint64_t          UnattributedFaults() const noexcept {
 		return m_fault_manager.UnattributedFaults();
 	}
+	[[nodiscard]] uint64_t UnbackableFaults() const noexcept {
+		return m_fault_manager.UnbackableFaults();
+	}
 	uint64_t                        SynchronizeBuffersInRange(uint64_t vaddr, uint64_t size);
 	// Same, but visits only the tracker regions that may hold CPU-dirty pages.
 	void                            SynchronizeCpuDirtyBuffersInRange(uint64_t vaddr, uint64_t size);
