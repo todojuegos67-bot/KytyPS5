@@ -2149,6 +2149,7 @@ void NativeTick() {
 		std::printf("[menu-nativo] aviso en pantalla (%d s): %zu linea(s)\n", static_cast<int>(kNoticeSeconds), notes.size());
 		std::fflush(stdout);
 	}
+	Ps5TrackEdits(&g_edit, "menu del juego"); // (modo-grafico manda) solo una fila de calidad cambiada a mano lo saca del modo
 	CvApply(changed_any);
 	for (const auto& b: g_bools) // (a live switch the game resets at an area load is written again)
 		if (b.want >= 0) {

@@ -401,13 +401,17 @@ extern const int    kPs5ModeCount;
 // Sets every field of that mode (mode "personalizado": only ps5_mode) and logs "[aplicar-resumen]" with the preset and
 // every value before -> after. where: who applied it (lanzador, F2, menu del juego), for the log.
 void        ApplyPs5Mode(Settings* settings, const std::string& mode, const char* where);
-std::string Ps5ModeOf(const Settings& settings);   // "rendimiento" / "calidad" while every field matches, else "personalizado"
+std::string Ps5ModeOf(const Settings& settings);
+// (modo-grafico manda) Llamar una vez por fotograma / lectura donde el jugador edita filas: una fila de calidad cambiada
+// a mano que ya no casa con el modo lo pasa a Personalizado (reescalador, calidad del reescalado y salida no cuentan).
+void Ps5TrackEdits(Settings* settings, const char* where);   // "rendimiento" / "calidad" while every field matches, else "personalizado"
 int         Ps5RenderHeight(const std::string& mode, int out_h); // the PS5's 3D height for that mode at this output
 // (modo-grafico 3d) La 3D fija del modo: ultra/calidad 2160, rendimiento 1440, optimizado 1080, bajos-recursos 720, otro 0.
 int         Ps5Fixed3D(const std::string& mode);
 // (modo-grafico pantalla, 12-10) La resolucion base del Modo grafico ("3840x2160", "2560x1440", "1920x1080", "1280x720");
 // "" en Personalizado. Lo que muestra la fila Resolucion de pantalla (menu del juego, lanzador, F2) con un modo puesto.
 std::string Ps5BaseResolution(const std::string& mode);
+std::string Ps5ModeLabel(const std::string& mode); // "" en Personalizado
 // La 3D fija en uso a esta salida (0: ninguna). Por encima de la salida se limita a la salida (los reescaladores no
 // aceptan una entrada mayor que su salida); *limited dice si se limito.
 int         Fixed3DAt(const Settings& settings, int out_h, bool* limited = nullptr);

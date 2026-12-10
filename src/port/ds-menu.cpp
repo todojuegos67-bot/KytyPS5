@@ -3819,6 +3819,7 @@ void Draw(float width, float height) {
 				}
 				case 2: { // Calidad grafica (the launcher's group, in its order)
 					{ // (modo-ps5) the PS5's two modes: every setting at once (Ps5ModeOf: Personalizado once any differs)
+						Ps5TrackEdits(&s, g_start_mode ? "lanzador" : "menu F2");
 						std::string ps5 = Ps5ModeOf(s);
 						if (ChoiceRow("Modo gráfico", true, kPs5Modes, kPs5ModeCount, ps5, "Ultra y PS5 Calidad: 3D 4K. Rendimiento 1440p, Optimizado 1080p, bajos 720p. El reescalador lo eliges tú.")) {
 							std::printf("[modo-ps5] %s: fila Modo PS5 -> %s (antes %s, detalle %s, reflejos %s)\n", g_start_mode ? "lanzador" : "menu F2", ps5.c_str(),
@@ -5048,6 +5049,7 @@ void LauncherVolume(Settings& s) {
 void LauncherQuality(Settings& s) {
 	BoxBegin("Calidad gráfica");
 	{ // (modo-ps5) PS5 Rendimiento / PS5 Calidad: every setting (3D and upscaling too); Personalizado once any differs
+		Ps5TrackEdits(&s, "lanzador");
 		std::string ps5 = Ps5ModeOf(s);
 		if (LChoice("Modo gráfico", kPs5Modes, kPs5ModeCount, ps5, "Ultra y PS5 Calidad: 3D 4K. Rendimiento 1440p, Optimizado 1080p, bajos 720p. El reescalador lo eliges tú.")) {
 			std::printf("[modo-ps5] lanzador: fila Modo PS5 -> %s (antes %s, detalle %s, reflejos %s)\n", ps5.c_str(), Ps5ModeOf(s).c_str(),
@@ -8818,10 +8820,11 @@ void Sample(LogState& L,
 	std::vector<Row> rows;
 	const Settings&  s = g_rt.launched;
 	// The launcher.ini values (StartMetricsWindow's): scalelabel, fglabel, antilagon, soulsmodo, dlsspreset.
-	const std::string souls = s.souls_mode;
+	const std::string souls  = s.souls_mode;
+	const std::string ps5lab = Ps5ModeLabel(s.ps5_mode); // (modo-grafico manda) el overlay con el nombre del modo
 	const std::string modo  = I18n::T(souls == "ligero" ? "Modo Souls ligero" : souls == "ligero-plus" ? "Modo Souls ligero +" : souls == "equilibrado" ? "Modo Souls equilibrado"
 	                        : souls == "ultra" ? "Modo Souls ultra" : souls == "extremo" ? "Modo Souls extremo"
-	                        : souls == "low" ? "Modo Souls PC low profile" : souls == "sin-tirones" ? "Optimizado 16 GB / 8 GB" : "Personalizado");
+	                        : souls == "low" ? "Modo Souls PC low profile" : souls == "sin-tirones" ? "Optimizado 16 GB / 8 GB" : !ps5lab.empty() ? ps5lab.c_str() : "Personalizado");
 	const bool  fixed = FixedFg(s); // (11-22) the optimizado mode too
 	std::string fg_label = fixed ? modo : FrameGenLabel(s.framegen);
 	std::string al       = I18n::T("No");

@@ -2408,6 +2408,12 @@ int Ps5Fixed3D(const std::string& mode) {
 	return mode == "ultra" || mode == "calidad" ? 2160 : mode == "rendimiento" ? 1440 : mode == "optimizado" ? 1080 : mode == "bajos-recursos" ? 720 : 0;
 }
 
+std::string Ps5ModeLabel(const std::string& mode) { // (modo-grafico manda) el nombre del modo para overlay / metricas
+	for (int i = 1; i < kPs5ModeCount; i++)
+		if (mode == kPs5Modes[i].id) return kPs5Modes[i].label;
+	return {};
+}
+
 std::string Ps5BaseResolution(const std::string& mode) {
 	switch (Ps5Fixed3D(mode)) {
 		case 2160: return "3840x2160";
@@ -2484,9 +2490,48 @@ bool Ps5Matches(const Settings& s, const Ps5Values& p) {
 }
 } // namespace
 
+// (modo-grafico manda, 12-10) Log 20261210-015554-218: lanzador "modo calidad (4K)" y en el juego Personalizado (overlay y
+// menu): Ps5Matches fallaba por un valor que el jugador no toco (IBL/teselado resueltos por la salida 1440, reescalador...).
+// Ahora el modo elegido (modo_grafico) manda: Ps5ModeOf lo devuelve tal cual; solo pasa a Personalizado cuando el jugador
+// cambia una fila de calidad grafica y ya no casa con el modo (Ps5TrackEdits). Reescalador / calidad / salida: libres.
 std::string Ps5ModeOf(const Settings& s) {
 	const Ps5Values* p = Ps5Find(s.ps5_mode);
-	return p != nullptr && Ps5Matches(s, *p) ? std::string(p->id) : std::string("personalizado");
+	return p != nullptr ? std::string(p->id) : std::string("personalizado");
+}
+
+namespace {
+std::string Ps5QualitySig(const Settings& s) {
+	std::string g;
+	for (const std::string* v: {&s.ibl, &s.tess, &s.texture_reduce, &s.quality, &s.shadows, &s.shadows_far, &s.draw_far, &s.detail,
+	                            &s.reflections, &s.object_fade, &s.texture_sharpness, &s.aa_sharp, &s.rt_ss_refl, &s.rt_lamps, &s.godrays,
+	                            &s.ao, &s.torch})
+		g += *v + "|";
+	for (const bool b: {s.motion_blur, s.dof, s.vignette, s.bloom, s.eye_adapt, s.af16, s.rt_reflections, s.rt_particles, s.lens_flare})
+		g += b ? '1' : '0';
+	return g;
+}
+} // namespace
+
+void Ps5TrackEdits(Settings* s, const char* where) {
+	struct Seen {
+		const Settings* who;
+		std::string     mode, sig;
+	};
+	static std::vector<Seen> seen;
+	const std::string        sig = Ps5QualitySig(*s);
+	Seen*                    e   = nullptr;
+	for (auto& x: seen)
+		if (x.who == s) e = &x;
+	if (e == nullptr) {
+		seen.push_back({s, s->ps5_mode, sig});
+		return;
+	}
+	if (e->mode == s->ps5_mode && e->sig != sig && Ps5Find(s->ps5_mode) != nullptr && !Ps5Matches(*s, *Ps5Find(s->ps5_mode))) {
+		std::printf("[modo-ps5] %s: fila de calidad grafica cambiada a mano: modo %s -> personalizado\n", where, s->ps5_mode.c_str());
+		std::fflush(stdout);
+		s->ps5_mode = "personalizado";
+	}
+	e->mode = s->ps5_mode, e->sig = sig;
 }
 
 void ApplyPs5Mode(Settings* s, const std::string& mode, const char* where) {
