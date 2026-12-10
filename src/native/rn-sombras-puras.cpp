@@ -1935,7 +1935,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 		// pose, mismo fotograma) y lo graba en un secundario propio tras la lista (profundidad GREATER_OR_EQUAL con escritura:
 		// el orden no cambia el resultado). Asi un draw nativo nunca cae por skin_gpu 'sin salida'.
 		if (!PielSombras::Buscar(vbase, fr, vbytes, d.vb, d.vo, clave, ~uint64_t {0} >> 1u, &por)) {
-			if (por == PielSombras::Por::Tabla && PielPuraRenderListo()) {
+			if (por == PielSombras::Por::Tabla && PielPuraRenderListo() && SombrasTardeOn()) {
 				d.vb = VK_NULL_HANDLE, d.vo = 0;
 				d.tarde = true, d.t_base = vbase, d.t_bytes = vbytes;
 				g_tarde_anot.fetch_add(1, std::memory_order_relaxed);
@@ -3100,3 +3100,8 @@ void Instalar() {
 }
 
 } // namespace SombrasPuras
+// (12-10ze) Diferidas al hilo de render (12-10zd): KYTY_SOMBRAS_TARDE=0 las apaga (vuelve a fijar al juego) sin compilar.
+static bool SombrasTardeOn() {
+	static const bool on = [] { const char* v = std::getenv("KYTY_SOMBRAS_TARDE"); return v == nullptr || v[0] != '0'; }();
+	return on;
+}
