@@ -1877,6 +1877,44 @@ static bool BindlessEngineVerify() {
 	return verify;
 }
 
+// KYTY_BINDLESS_FEEDBACK_MB (default 96, 0 = no limit): image bytes the feedback rounds may
+// upload per presented frame. A new area asked for ~130 heap textures (400-590 MB) in one round,
+// uploaded and detiled together: 105-170 ms frames ([long-frame] t=3.5, 288, 292, 460). Keys past
+// the limit stay pending exactly like keys past the 128-key budget: the next round asks again, so
+// no draw samples an image before its upload is recorded. The first key a frame always goes.
+static uint64_t BindlessFeedbackBudgetBytes() {
+	static const uint64_t bytes = [] {
+		const char* value = std::getenv("KYTY_BINDLESS_FEEDBACK_MB");
+		const auto  mb    = value != nullptr ? std::strtoull(value, nullptr, 10) : 96ull;
+		return mb == 0 ? UINT64_MAX : (mb << 20u);
+	}();
+	return bytes;
+}
+
+static uint64_t g_feedback_frame = UINT64_MAX;
+static uint64_t g_feedback_spent = 0;
+
+static void FeedbackFrame(uint64_t frame) {
+	if (frame != g_feedback_frame) {
+		g_feedback_frame = frame;
+		g_feedback_spent = 0;
+	}
+}
+
+bool RenderExecutor::FeedbackBytesSpent(uint64_t frame) {
+	FeedbackFrame(frame);
+	return g_feedback_spent >= BindlessFeedbackBudgetBytes();
+}
+
+bool RenderExecutor::FeedbackResolve(BindlessTable::Heap& heap, uint32_t key, uint64_t frame) {
+	FeedbackFrame(frame);
+	auto&      counter = m_context.GetTextureCache().uploaded_bytes_total;
+	const auto before  = counter.load(std::memory_order_relaxed);
+	const bool ok      = ResolveBindlessKey(heap, key);
+	g_feedback_spent += counter.load(std::memory_order_relaxed) - before;
+	return ok;
+}
+
 void RenderExecutor::ReleaseBindlessKey(BindlessTable::Heap& heap, uint32_t key) {
 	auto&      table         = m_context.GetBindlessTable();
 	auto&      texture_cache = m_context.GetTextureCache();
@@ -2552,8 +2590,8 @@ void RenderExecutor::ResolveBindlessRequests() {
 		auto& table_ref = m_context.GetBindlessTable();
 		table_ref.ProcessValueRequests(m_bindless_value_created);
 		for (const auto& [heap, key]: m_bindless_value_created) {
-			if (resolved < Budget) {
-				resolved += ResolveBindlessKey(*heap, key) ? 1u : 0u;
+			if (resolved < Budget && !FeedbackBytesSpent(frame)) {
+				resolved += FeedbackResolve(*heap, key, frame) ? 1u : 0u;
 			}
 		}
 		for (uint32_t binding = 0; binding < ShaderRecompiler::IR::BindlessValueBindings; binding++) {
@@ -2565,10 +2603,11 @@ void RenderExecutor::ResolveBindlessRequests() {
 			table_ref.TakeRequests(*heap, m_bindless_requests);
 			requested += static_cast<uint32_t>(m_bindless_requests.size());
 			for (const auto key: m_bindless_requests) {
-				if (heap->settled[key] != 0 || heap->descriptors[key][0] == 0u || resolved >= Budget) {
+				if (heap->settled[key] != 0 || heap->descriptors[key][0] == 0u || resolved >= Budget ||
+				    FeedbackBytesSpent(frame)) {
 					continue;
 				}
-				resolved += ResolveBindlessKey(*heap, key) ? 1u : 0u;
+				resolved += FeedbackResolve(*heap, key, frame) ? 1u : 0u;
 			}
 		}
 	}
@@ -2584,11 +2623,11 @@ void RenderExecutor::ResolveBindlessRequests() {
 			if (heap.settled[key] != 0) {
 				continue;
 			}
-			if (resolved >= Budget) {
+			if (resolved >= Budget || FeedbackBytesSpent(frame)) {
 				BindlessStat(StatBudgetHit);
 				break; // still pending: the next frame flags it again
 			}
-			resolved += ResolveBindlessKey(heap, key) ? 1u : 0u;
+			resolved += FeedbackResolve(heap, key, frame) ? 1u : 0u;
 		}
 	}
 	Profiler::Add(Profiler::Counter::BindlessResolved, resolved);

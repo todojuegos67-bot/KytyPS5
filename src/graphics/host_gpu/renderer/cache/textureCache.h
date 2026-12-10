@@ -37,6 +37,9 @@ struct TextureCacheTestAccess;
 
 class TextureCache {
 public:
+	// Bytes of every image upload so far (UploadImage); the bindless feedback round meters its
+	// per-frame streaming bandwidth with it (KYTY_BINDLESS_FEEDBACK_MB).
+	std::atomic<uint64_t> uploaded_bytes_total {0};
 	// Called before a bindless-pinned image is unregistered.
 	std::function<void(ImageId)> on_bindless_unregister;
 	// Called right before an image is destroyed; true keeps it one more GPU tick (a bindless slot

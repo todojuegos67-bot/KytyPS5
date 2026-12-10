@@ -1360,6 +1360,7 @@ TextureCache::ImageDownload TextureCache::BuildDownload(const Image& image) cons
 
 void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_offset) {
 	const CpuCost::Phase cpu_phase_("Texture::Upload");
+	uploaded_bytes_total.fetch_add(image.info.data.size, std::memory_order_relaxed);
 	if (Common::FloorStats::Enabled()) {
 		auto& floor = Common::FloorStats::Get();
 		Common::FloorStats::Add(floor.tex_uploads, 1);

@@ -245,6 +245,8 @@ public:
 	// E3: settle entries no draw has asked for yet, within the per-submission budget.
 	void SettleBindlessHeaps();
 	bool ResolveBindlessKey(BindlessTable::Heap& heap, uint32_t key);
+	bool FeedbackBytesSpent(uint64_t frame);
+	bool FeedbackResolve(BindlessTable::Heap& heap, uint32_t key, uint64_t frame);
 	// The key's T# changed: release what it was settled to and settle it again.
 	bool ResettleBindlessKey(BindlessTable::Heap& heap, uint32_t key);
 	// Release only: the key is pending again and its image unpinned when nothing else uses it.
