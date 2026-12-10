@@ -1,0 +1,32 @@
+#version 450
+// taa-upscale (renderPssr.cpp, Wolverine base mode): the game's TAA writes its output in 10:10:10:2 UNORM, encoded (its
+// colour input is linear HDR). The upscaler's own RGBA16F image (linear) is encoded in place with the curve measured
+// from the game's own TAA (TaaEncode calibration: its history against its colour input), then blitted into the
+// game's output. mode: 0 = power (e = (k x)^(1/p)), 1 = Reinhard per channel (e = k x / (1 + k x)),
+// 2 = Reinhard on the max channel (e = k x / (1 + k max(x))). swap: the measured channel order is B, G, R.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rgba16f) uniform image2D img;
+layout(push_constant) uniform Push {
+	uint  mode;
+	uint  swap;
+	float k;
+	float p;
+	uvec2 size;
+} push;
+
+void main() {
+	ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+	if (q.x >= int(push.size.x) || q.y >= int(push.size.y)) return;
+	vec3 x = max(imageLoad(img, q).rgb, vec3(0.0)) * push.k;
+	vec3 e;
+	if (push.mode == 1u) {
+		e = x / (1.0 + x);
+	} else if (push.mode == 2u) {
+		e = x / (1.0 + max(x.r, max(x.g, x.b)));
+	} else {
+		e = pow(x, vec3(1.0 / push.p));
+	}
+	e = clamp(e, vec3(0.0), vec3(1.0));
+	if (push.swap != 0u) e = e.bgr;
+	imageStore(img, q, vec4(e, 1.0));
+}

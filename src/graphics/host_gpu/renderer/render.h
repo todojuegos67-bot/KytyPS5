@@ -232,6 +232,10 @@ public:
 	// KYTY_WOLV_UPSCALE_TAA=1 (Wolverine base mode): the game's TAA dispatch replaced by the upscaler (renderPssr.cpp).
 	[[nodiscard]] bool TryTaaUpscale(CommandBuffer& buffer, const HW::ComputeShaderInfo& cs_regs,
 	                                 const ShaderComputeInputInfo& input_info);
+	// taa-upscale: one calibration sample of the game's TAA encoding (10:10:10:2 output): texels of its colour input and
+	// of its history (its previous output) copied to a host buffer, fitted when the next sample is taken.
+	void TaaEncodeSample(CommandBuffer& buffer, const uint32_t* color_words, const uint32_t* history_words, uint32_t width,
+	                     uint32_t height);
 
 	void PrepareBindings(const ShaderStageRuntime& runtime, PreparedBindings& prepared);
 	// Bindless heaps: register the draw's heaps, patch their regions, and once per frame resolve

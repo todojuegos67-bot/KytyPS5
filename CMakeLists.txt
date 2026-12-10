@@ -447,6 +447,7 @@ set(gpu_blit_shader_sources
 	"${gpu_tiler_shader_dir}/gpu_pssr_linear.comp"
 	"${gpu_tiler_shader_dir}/fsr4_prep.comp"
 	"${gpu_tiler_shader_dir}/upscale_sharpen.comp"
+	"${gpu_tiler_shader_dir}/taa_encode.comp"
 )
 foreach(shader_source IN LISTS gpu_blit_shader_sources)
 	get_filename_component(shader_name "${shader_source}" NAME_WE)
