@@ -101,6 +101,13 @@
 #define KYTY_SYSV_ABI __attribute__((sysv_abi))
 #endif
 
+// (12-10zc) PielPuraObtenerSalida desde el hilo del juego: APAGADO por defecto (crash 20261210-100838-930: ObtainBuffer ->
+// CreateBuffer -> Buffer::CopyFrom graba en el command buffer del render desde otro hilo). KYTY_SOMBRAS_OBTENER=1 lo enciende.
+static bool SombrasObtenerOn() {
+	static const bool on = [] { const char* v = std::getenv("KYTY_SOMBRAS_OBTENER"); return v != nullptr && v[0] == '1'; }();
+	return on;
+}
+
 namespace RnSombras {
 [[nodiscard]] uint64_t BufferHandle(void* gpu); // (dsSombrasNativas.inc: Buffer::Handle)
 }
@@ -1918,7 +1925,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 		if (!Reintenta(
 		        [&] {
 			        if (PielSombras::Buscar(vbase, fr, vbytes, d.vb, d.vo, clave, ~uint64_t {0} >> 1u, &por)) return true;
-			        if (obt || !t_era_nat || por != PielSombras::Por::Tabla) return false;
+			        if (obt || !t_era_nat || por != PielSombras::Por::Tabla || !SombrasObtenerOn()) return false;
 			        obt = true;
 			        return PielPuraObtenerSalida(vbase, vbytes, 200000u) &&
 			               PielSombras::Buscar(vbase, PielPuraFotogramaRender(), vbytes, d.vb, d.vo, clave, ~uint64_t {0} >> 1u, &por);
