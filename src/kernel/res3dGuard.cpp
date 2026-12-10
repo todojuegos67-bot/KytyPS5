@@ -228,7 +228,7 @@ std::atomic<uint64_t> g_eboot_base_any {0};
 bool ProMinimal() {
 	static const bool on = [] {
 		const char* e = std::getenv("KYTY_WOLV_PRO_MINIMAL");
-		return Loader::SystemContentIsTrinityMode() && !(e != nullptr && e[0] == '0');
+		return Loader::SystemContentIsTrinityMode() && e != nullptr && e[0] == '1'; // off by default: with DLSS the base-size heap RenderGpuWcLarge (0xbeb0830) runs out when Mfsr2 is created (ud2 at 0x3f77f3c)
 	}();
 	return on;
 }
