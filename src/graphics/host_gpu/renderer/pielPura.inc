@@ -413,6 +413,8 @@ void Informe() {
 	std::printf("[piel-pura-nat] (12-10) salidas del EMULADOR publicadas en piel-sombras %llu (sin bufer %llu) | traspasadas al unir "
 	            "buferes %llu\n", static_cast<unsigned long long>(g_alta_emu.load()), static_cast<unsigned long long>(g_alta_emu_fallo.load()),
 	            static_cast<unsigned long long>(PielSombras::g_traspasadas.load()));
+	std::printf("[piel-pura-nat] (12-10b) copias pedidas por las sombras resueltas con el bufer de la cache %llu, sin resolver %llu\n",
+	            static_cast<unsigned long long>(PielSombras::G().resueltas.load()), static_cast<unsigned long long>(PielSombras::G().no_resueltas.load()));
 	std::printf("[piel-pura-nat] dispatches %llu: NATIVOS %llu (vertices %llu) | al emulador: tabla ud %llu, grupos %llu, formato "
 	            "%llu, alineacion %llu, sin VkBuffer %llu | verificacion: saltadas %llu, comparadas %llu, vertices %llu, "
 	            "DISTINTOS posicion %llu (err rel max %.2e) marco %llu (max %u pasos del formato: 10 bits en 10_10_10_2), signo equivalente %llu\n",
@@ -657,6 +659,30 @@ void Pendiente::AltaEmu() {
 	PielSombras::Alta(alta_base, alta_fot, static_cast<VkBuffer>(b->Handle()), off, alta_escritos, alta_stride);
 	g_alta_emu.fetch_add(1, std::memory_order_relaxed);
 }
+// (12-10b, log 20261210-020700: "sin salida" 381.433 con la clave correcta) La sombra busca la copia k que dice el sello
+// de 0x9f80a0 (la que dibuja el juego) y la tabla solo tiene la k^1: la copia k la escribe un dispatch que no pasa por
+// aqui (otro CS). Lo que el draw del juego lee es el bufer REGISTRADO de la cache que cubre ese rango, en el mismo punto
+// de la DCB que el ancla de la sombra: se publica ese (sin copia, misma pose que el juego), solo si la CPU no tiene el
+// rango modificado (el draw del juego lo subiria antes; el nativo no). Muere / Traspasa lo siguen como a los demas.
+void ResolverPedidas(RenderContext& context) {
+	static std::unordered_map<uint64_t, uint64_t> m;
+	m.clear();
+	PielSombras::TomarPedidas(m);
+	if (m.empty()) return;
+	auto&          cache = context.GetBufferCache();
+	auto&          g     = PielSombras::G();
+	const uint64_t fot   = context.FrameNumber() + 1u;
+	for (const auto& [base, bytes]: m) {
+		Buffer* b = nullptr;
+		if (base != 0 && bytes != 0) b = cache.GetBufferIfLive(cache.RegisteredBuffer(base, bytes));
+		if (b == nullptr || base < b->CpuAddress() || base - b->CpuAddress() + bytes > b->Size() || cache.IsRegionCpuModified(base, bytes)) {
+			g.no_resueltas.fetch_add(1, std::memory_order_relaxed);
+			continue;
+		}
+		PielSombras::Alta(base, fot, static_cast<VkBuffer>(b->Handle()), base - b->CpuAddress(), bytes, 12u);
+		g.resueltas.fetch_add(1, std::memory_order_relaxed);
+	}
+}
 // Tiempo de una fase (solo en los dispatches muestreados).
 struct Cronofase {
 	bool                                  on;
@@ -691,6 +717,7 @@ static bool PielPuraDispatchImpl(RenderContext& context, CommandBuffer& buffer, 
 		return false;
 	};
 	if (!P::Init(g)) return no(P::MInit);
+	P::ResolverPedidas(context); // (12-10b)
 	const bool  mide = (++s.fase_cont & 15u) == 0; // (fases: 1 de cada 16)
 	P::Cronofase crono(mide);
 	const bool verif = P::Modo() == 3;

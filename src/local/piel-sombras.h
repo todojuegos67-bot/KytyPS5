@@ -53,6 +53,11 @@ struct Tabla {
 	std::unordered_map<uint64_t, uint32_t> usos;  // VkBuffer -> entradas de t que lo usan (Muere rapido)
 	std::atomic<uint64_t>                  sustituidos {0};
 	std::atomic<bool>                      hay_fijas {false};
+	// (12-10b) bases que una sombra busco sin encontrarlas (base -> bytes): el hilo de render las resuelve con el bufer
+	// REGISTRADO de la cache que cubre el rango (PielPuraNat::ResolverPedidas)
+	std::unordered_map<uint64_t, uint64_t> pedidas;
+	std::atomic<bool>                      hay_pedidas {false};
+	std::atomic<uint64_t>                  resueltas {0}, no_resueltas {0};
 };
 inline Tabla& G() {
 	static Tabla g;
@@ -134,6 +139,15 @@ inline void Traspasa(VkBuffer viejo, VkBuffer nuevo, uint64_t delta) {
 		}
 	g.usos[H(nuevo)] += n;
 }
+// (12-10b) saca las pedidas (hilo de render)
+inline void TomarPedidas(std::unordered_map<uint64_t, uint64_t>& out) {
+	Tabla& g = G();
+	if (!g.hay_pedidas.load(std::memory_order_acquire)) return;
+	std::lock_guard lk(g.mx);
+	out.swap(g.pedidas);
+	g.pedidas.clear();
+	g.hay_pedidas.store(false, std::memory_order_release);
+}
 // (BufferCache: EraseRetired / defrag / spill) true: una lista de sombras en vuelo aun lo lee; no destruir ni mover.
 inline bool Fijado(VkBuffer buf) {
 	Tabla& g = G();
@@ -177,6 +191,10 @@ inline bool Buscar(uint64_t base, uint64_t fr, uint64_t bytes, VkBuffer& b, VkDe
 	else if (it->second.bytes < d + bytes) r = Por::Bytes;
 	else if ((it->second.offset + d) % 4 != 0) r = Por::Alinea;
 	if (por != nullptr) *por = r;
+	if (r == Por::Tabla && it == g.t.end() && g.pedidas.size() < 4096) { // (12-10b) que el hilo de render la resuelva
+		g.pedidas.emplace(base, bytes);
+		g.hay_pedidas.store(true, std::memory_order_release);
+	}
 	if (r != Por::Ok) return false;
 	b = it->second.buf, o = it->second.offset + d, ficha = H(b);
 	++g.fijas[ficha];
