@@ -101,8 +101,13 @@ inline int64_t NowNs() noexcept {
 	return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+// (cpu-sombras, 12-10) us waited on GPU readbacks by THIS thread (settle with readback / put-in): rn-sombras-puras reads it
+// around 0xa13e60 to split its wall time into "waiting for the XPR bits from the GPU" and the rest.
+inline thread_local uint64_t t_espera_us = 0;
+
 // One call's settle (the game thread, in the hook): `flags` of its ranges ORed, `us` its time.
 inline void Note(uint32_t flags, uint32_t ranges, uint64_t us) noexcept {
+	if ((flags & (SettleReadback | SettleWaited)) != 0) t_espera_us += us;
 	auto& c = g_c;
 	c.calls.fetch_add(1, std::memory_order_relaxed);
 	c.ranges.fetch_add(ranges, std::memory_order_relaxed);

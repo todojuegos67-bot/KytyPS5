@@ -50,6 +50,7 @@
 // profundidad (si no estan, "sin destino": todo al juego).
 #include "kernel/memory.h"
 #include "local/mallas-puras.h"
+#include "local/parpadeo6.h"
 #include "local/piel-sombras.h"
 #include "native/piel-pura-hecho.h"
 #include "native/rn/rn-cola-fuentes.h"
@@ -159,6 +160,10 @@ struct Cuenta {
 	// desglose del tiempo del gancho entero (grab_ns): clasificar (Anotar), emision del juego de las listas 0/1/3
 	// (0xab57d0 original), grabado Vulkan, devolver al juego; el resto es el resto de 0xa13e60 (vista, clear, otras listas)
 	std::atomic<uint64_t> anot_ns {0}, lista_ns {0}, vk_ns {0}, devolver_ns {0};
+	// (cpu-sombras 12-10) de ese tiempo, el que el hilo paso esperando la lectura de vuelta de los bits del XPR de la GPU
+	// (0xab6080 -> 0xa1f290, asentado de parpadeo6): Ghidra, 0xa13e60 llama a 0xab6080 dos veces (listas +0 / +4); cada una
+	// espera la etiqueta del culling (0x8351b0, ayudando con otros jobs) y lee los bits que la GPU escribio
+	std::atomic<uint64_t> espera_gpu_us {0};
 	std::atomic<uint64_t> anim_vieja {0}, anim_vieja_nat {0}; // vertices por fotograma NO reescritos este fotograma ni el anterior
 	std::atomic<uint64_t> anim_rec {0}, anim_rec_nat {0};     // (12-09b) reescritos por la cola 0xabe120 hace < kMargen fotogramas
 	std::atomic<uint64_t> anim_sin_fuente {0};                // (12-09b) recientes sin su entrada 0xb en la cola (o fuera de tope)
@@ -2369,6 +2374,13 @@ void Informe() {
 		            static_cast<double>(q.anim_vieja_nat.load()) / L, q.bit_extra[0].load() / L, q.bit_extra[1].load() / L,
 		            q.bit_extra[2].load() / L, q.bit_extra[3].load() / L, q.bit_extra[4].load() / L, q.bit_extra[5].load() / L,
 		            q.bit_extra[6].load() / L, q.bit_extra[7].load() / L, q.bit_extra[8].load() / L, q.bit_extra[9].load() / L);
+		{
+			const double eg = static_cast<double>(q.espera_gpu_us.load()) / 1000.0 / L;
+			std::printf("[cpu-sombras] cascada %d ms por pase: total %.3f | esperando los bits del culling de la GPU (0xab6080 -> 0xa1f290, "
+			            "lectura de vuelta) %.3f | resto de 0xa13e60 sin esa espera %.3f (incluye la espera de la etiqueta 0x8351b0, que "
+			            "ejecuta otros jobs mientras tanto)\n",
+			            i, tot, eg, tot - an - li - vk - de - eg);
+		}
 		std::printf("[sombras-puras] cascada %d (12-09b) por pase: animadas recientes %.1f, nativas %.1f (sin fuente en la cola 0xb %.1f) | "
 		            "PS: nulo o fundido APAGADO (nativo) %.1f, fundido ACTIVO %.1f, sin datos %.1f, desconocido %.1f | indices: cuenta "
 		            "%.1f, fuera del IB %.1f, V# sin alinear %.1f\n",
@@ -2647,7 +2659,9 @@ KYTY_SYSV_ABI void Gancho(int64_t* rc) {
 	t_cas    = &s;
 	Cuenta& k = g_c[c];
 	k.llamadas.fetch_add(1, std::memory_order_relaxed);
+	const uint64_t esp0 = Parpadeo6::t_espera_us;
 	g_original(rc);
+	k.espera_gpu_us.fetch_add(Parpadeo6::t_espera_us - esp0, std::memory_order_relaxed);
 	t_cas = s.prev;
 	if (!s.dib.empty() && !g_doble) {
 		const uint64_t  tv = RnEnvio::AhoraNs();
