@@ -2521,7 +2521,9 @@ bool UboAnotar(const AnclaSeg* a) {
 // CB_COLOR_CONTROL (0x202). Tambien la lista de registros de contexto que pone el primer segmento (para leerla a mano).
 struct Pm4Aud {
 	std::atomic<uint64_t> segs {0}, draws {0}, draws_distinto_n {0}, mask_mal {0}, blend_on[8] {}, colctl_mal {0}, otros_paquetes {0};
-	std::atomic<bool>     dicho {false}, regs_dicho {false};
+	std::atomic<bool>     dicho {false}, regs_dicho {false}, seg_dicho {false};
+	std::atomic<uint64_t> rango_mal {0}, base_mal {0};
+	char                  seg[1600] {};
 	char                  txt[512] {};
 	char                  regs[2048] {};
 	std::atomic<uint32_t> opc[256] {};
@@ -2535,6 +2537,12 @@ void AuditarPm4(const AnclaSeg* a) {
 	size_t   nreg = 0;
 	char     rg[2048];
 	const bool listar = !g_pa.regs_dicho.load(std::memory_order_relaxed);
+	uint64_t   ibase  = 0;
+	char       lbuf[1400];
+	size_t     lt = 0;
+	uint32_t   lst = 0;
+	bool       hay_mal = false;
+	lbuf[0] = 0;
 	uint32_t   n      = 0;
 	for (uint32_t i = 0; i < a->dw;) {
 		uint32_t h = 0;
@@ -2556,10 +2564,25 @@ void AuditarPm4(const AnclaSeg* a) {
 				else if (r >= 0x1e0u && r <= 0x1e7u) blend[r - 0x1e0u] = v;
 				if (listar && nreg < sizeof(rg) - 24) nreg += static_cast<size_t>(std::snprintf(rg + nreg, sizeof(rg) - nreg, " %x=%08x", r, v));
 			}
-		} else if (op == 0x27u || op == 0x35u || op == 0x2du || op == 0x26u || op == 0x38u || op == 0x2eu) { // draws
+		} else if (op == 0x26u) { // (12-11p) INDEX_BASE (antes contado como draw por error: 'otro n de draws' falso)
+			uint32_t lo = 0, hi = 0;
+			if (Lee(lo, reinterpret_cast<uint64_t>(a->ini + i + 1)) && Lee(hi, reinterpret_cast<uint64_t>(a->ini + i + 2)))
+				ibase = uint64_t {lo} | (uint64_t {hi & 0xffffu} << 32u);
+		} else if (op == 0x35u || op == 0x27u) { // DRAW_INDEX_OFFSET_2 (el que emite el juego aqui) / DRAW_INDEX_2
 			g_pa.draws.fetch_add(1, std::memory_order_relaxed);
+			uint32_t b[3] {};
+			(void)LeeN(b, reinterpret_cast<uint64_t>(a->ini + i + 1), sizeof(b));
+			const uint32_t joff = op == 0x35u ? b[1] : 0u, jcnt = op == 0x35u ? b[2] : b[2];
 			if (n < a->dib.size()) {
-				const Dib& d = a->dib[n];
+				const Dib& d   = a->dib[n];
+				const bool ri  = joff != d.inicio || jcnt != d.cuenta;
+				const bool rb  = ibase != 0 && ibase != d.ib_a;
+				if (ri) g_pa.rango_mal.fetch_add(1, std::memory_order_relaxed);
+				if (rb) g_pa.base_mal.fetch_add(1, std::memory_order_relaxed);
+				if (lst < 12) lt += static_cast<size_t>(std::snprintf(lbuf + lt, sizeof(lbuf) - lt, " [%u juego %llx+%u x%u | nativo %llx+%u x%u par %u]", n,
+				                                                    static_cast<unsigned long long>(ibase), joff, jcnt,
+				                                                    static_cast<unsigned long long>(d.ib_a), d.inicio, d.cuenta, d.par)), ++lst;
+				if (ri || rb) hay_mal = true;
 				if (mask != ~0u && (mask & 0xffffffu) != (d.wmask & 0xffffffu)) {
 					g_pa.mask_mal.fetch_add(1, std::memory_order_relaxed);
 					if (!g_pa.dicho.exchange(true))
@@ -2575,7 +2598,9 @@ void AuditarPm4(const AnclaSeg* a) {
 		}
 		i += cnt + 1u;
 	}
-	if (n != a->dib.size()) g_pa.draws_distinto_n.fetch_add(1, std::memory_order_relaxed);
+	if (n != a->dib.size()) g_pa.draws_distinto_n.fetch_add(1, std::memory_order_relaxed), hay_mal = true;
+	if (hay_mal && !g_pa.seg_dicho.exchange(true))
+		std::snprintf(g_pa.seg, sizeof(g_pa.seg), "draws juego %u, nativo %zu:%s", n, a->dib.size(), lbuf);
 	if (listar && !g_pa.regs_dicho.exchange(true)) std::memcpy(g_pa.regs, rg, std::min(sizeof(rg), sizeof(g_pa.regs))), g_pa.regs[nreg < sizeof(g_pa.regs) ? nreg : sizeof(g_pa.regs) - 1] = 0;
 }
 // (hilo de render, EscenaPuraAntes) true: el segmento se ejecuta con lo releido; false: el emulador traduce el PM4.
@@ -3188,6 +3213,9 @@ void InformeN() {
 			for (uint32_t o = 0; o < 256; ++o)
 				if (g_pa.opc[o].load() != 0) std::printf(" %02x:%u", o, g_pa.opc[o].load());
 			std::printf(" | %s | registros del primer tramo:%s\n", g_pa.dicho.load() ? g_pa.txt : "-", g_pa.regs);
+			std::printf("[escena-pura] (12-11p) DRAWS juego/nativo (solo DRAW_INDEX_OFFSET_2/DRAW_INDEX_2; INDEX_BASE aparte): rango de indices "
+			            "distinto %llu, base de indices distinta %llu | primer segmento distinto: %s\n",
+			            U(g_pa.rango_mal), U(g_pa.base_mal), g_pa.seg_dicho.load() ? g_pa.seg : "-");
 			std::printf("[escena-pura] (12-11m) VERIFICAR por sesgo de LOD: con sesgo %llu (con diferencias %llu), sin sesgo %llu (con diferencias %llu) | "
 			            "por par [segmentos bien/con diferencias] (solo los que tuvieron alguna diferencia):",
 			            U(g_vl_sesgo_n[0]), U(g_vl_sesgo_mal[0]), U(g_vl_sesgo_n[1]), U(g_vl_sesgo_mal[1]));
