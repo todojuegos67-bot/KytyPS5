@@ -1647,6 +1647,18 @@ void InstallNativoSombrasHook(Program* program) {
 	if ((DsNativoSombras::Mode() == 0 && DsCensoEscena::Mode() == 0) || program == nullptr ||
 	    !Libs::Graphics::DemonsSouls::IsSupportedGame() || program->file_name.filename() != "eboot.bin")
 		return;
+	// (12-11 ab-puras) Solo el CENSO (KYTY_TECHO=1, KYTY_CENSO_NATIVO, KYTY_SOMBRAS_CASCADAS, KYTY_SOMBRAS_XPR_MEDIR) pedia este
+	// gancho y ocupaba 0xab57d0: las sombras PURAS (=2) se quedaban en LECTURA (logs 20261211-115549, 211314, 211603) y el
+	// A/B no media nada. Con PURAS=2 el censo no se instala (sin marcas CENS: [censo-pm4] por pase no sale; [convar-ab] y
+	// [ab-mem-gpu] si). KYTY_NATIVO_PASE_SOMBRAS puesto a mano sigue ganando.
+	if (DsNativoSombras::Mode() == 0) {
+		const char* sp = std::getenv("KYTY_SOMBRAS_PURAS");
+		if (sp != nullptr && sp[0] == '2') {
+			std::printf("[nativo-sombras] censo de escena NO instalado en eboot+0xab57d0: lo usan las sombras PURAS (=2)\n");
+			std::fflush(stdout);
+			return;
+		}
+	}
 	const auto refuse = [](const char* why) {
 		std::printf("[nativo-sombras] gancho NO instalado (KYTY_NATIVO_PASE_SOMBRAS): %s; nada cambia\n", why);
 		std::fflush(stdout);
