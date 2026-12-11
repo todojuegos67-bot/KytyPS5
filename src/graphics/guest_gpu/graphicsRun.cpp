@@ -6212,7 +6212,17 @@ uint32_t CommandProcessor::ComputePuroRun(const uint32_t* packet, uint32_t dw, u
 	auto& ex = m_renderer.GetComputeRenderExecutor();
 	if (std::exchange(m_cpuro_saltar, false)) return ex.ComputePuroPuerta(0u /*GSaltar*/), 0;
 	if (Spec::Current() != nullptr) return ex.ComputePuroPuerta(2u /*GEspec*/), 0;
-	if (m_state_only || m_stop_at != nullptr || m_chunk_every != 0) return ex.ComputePuroPuerta(1u /*GPasada*/), 0;
+	if (m_state_only || m_chunk_every != 0) return ex.ComputePuroPuerta(1u /*GPasada*/), 0;
+	// (12-11, log 20261211-031633-892: el lote no entro nunca en B) Con la especulacion por trozos (KYTY_SPECULATE=4) el
+	// camino normal del hilo de render corre SIEMPRE con m_stop_at puesto (graphicsRun.cpp, SetStopAt(spec_end): el
+	// principio del trozo siguiente, ya traducido por otro hilo), asi que esta puerta lo echaba todo al emulador. El lote
+	// solo tiene que no pasar de esa posicion: si el corte cae dentro de los paquetes que mira, el lote acaba antes.
+	if (m_stop_at != nullptr && !m_stop_at->m_buffer_stack.empty()) {
+		const auto&     c    = m_stop_at->m_buffer_stack.back();
+		const uint32_t* stop = c.commands.data() + c.offset_dw;
+		if (stop == packet) return ex.ComputePuroPuerta(1u /*GPasada*/), 0;
+		if (stop > packet && stop < packet + dw) dw = static_cast<uint32_t>(stop - packet);
+	}
 	if (!ex.ComputePuroEs(m_sh_ctx.GetCs().cs_regs.data_addr)) return 0;
 	if (m_sh_ctx.GetCs().cs_regs.user_sgpr < 2) return ex.ComputePuroPuerta(9u /*GSgpr*/), 0;
 	ex.ComputePuroPuerta(10u /*GEntra*/);

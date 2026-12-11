@@ -3,21 +3,45 @@
 // image already multiplied by it, which Sony's upscaler made and DLSS does not. In place: each invocation reads and
 // writes its own pixel (the image general, read through a sampled view, written through a storage view). The exposure
 // is the float the game's 1x1 exposure texture holds, read from its memory as a buffer.
+// (12-11, flasheo blanco) A frame whose value is not usable (0, NaN, Inf, out of range) or whose buffer could not be had
+// (index 0xffffffff) used to go out with scale 1.0 or without the pass: ~2.2x as bright as the frames around it (the
+// game's exposure is ~0.45), a white flash of one frame. Now it takes the last good value (state.last), counted.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform sampler2D source;
 layout(set = 0, binding = 1) writeonly uniform image2D target;
 layout(set = 0, binding = 2, std430) readonly buffer Exposure {
     float values[];
 } exposure;
+layout(set = 0, binding = 3, std430) buffer State {
+    float last;    // last good exposure (0: none yet)
+    uint  invalid; // frames with an unusable value
+    uint  missing; // frames without the game's buffer
+    uint  jumps;   // frames whose value is more than 1.5x away from the last good one (counted only)
+    float min_seen;
+    float max_seen;
+} state;
 layout(push_constant) uniform Parameters {
     uint width;
     uint height;
     uint index;
 } parameters;
 void main() {
-    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 p     = ivec2(gl_GlobalInvocationID.xy);
+    const bool  first = p.x == 0 && p.y == 0;
+    const float last  = state.last;
+    float scale       = parameters.index != 0xffffffffu ? exposure.values[parameters.index] : 0.0;
+    const bool good   = scale > 0.0 && scale < 65536.0;
+    if (!good) scale = last > 0.0 ? last : 1.0;
+    if (first) {
+        if (parameters.index == 0xffffffffu) state.missing += 1u;
+        else if (!good) state.invalid += 1u;
+        if (good) {
+            if (last > 0.0 && (scale > last * 1.5 || scale * 1.5 < last)) state.jumps += 1u;
+            state.min_seen = state.min_seen > 0.0 ? min(state.min_seen, scale) : scale;
+            state.max_seen = max(state.max_seen, scale);
+            state.last     = scale;
+        }
+    }
     if (p.x >= int(parameters.width) || p.y >= int(parameters.height)) return;
-    float scale = exposure.values[parameters.index];
-    if (!(scale > 0.0 && scale < 65536.0)) scale = 1.0;
     imageStore(target, p, vec4(texelFetch(source, p, 0).rgb * scale, 1.0));
 }
