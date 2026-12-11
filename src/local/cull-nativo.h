@@ -113,7 +113,7 @@ inline bool g_solo_cascadas = false; // (12-10 cascadas) lo fija Defecto()
 		const char* ve = std::getenv("KYTY_CULL_NATIVO_VERIFICAR");
 		const char* cc = std::getenv("KYTY_CULL_CPU");
 		const bool  diag = (ve != nullptr && ve[0] == '1') || (cc != nullptr && cc[0] == '2');
-		const bool  on = v != nullptr ? v[0] == '1' : !diag;
+		const bool  on = v != nullptr && v[0] == '1'; // (12-11) APAGADO por defecto: las cascadas nativas dejaban la etiqueta del render sin escribir 100 ms (picos de ~115 ms, log 20261211-092519)
 		g_solo_cascadas = on && v == nullptr;
 		std::printf(!on ? "[cull-nativo] apagado (KYTY_CULL_NATIVO=0 o diagnostico)\n"
 		            : g_solo_cascadas ? "[cull-nativo] encendido por defecto: SOLO CASCADAS de sombra (0xa20750) en la CPU; cull de camara "
