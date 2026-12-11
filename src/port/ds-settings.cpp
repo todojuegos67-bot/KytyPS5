@@ -2145,6 +2145,12 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 			env.AppendConvars("texturePoolSizeMiBs=" + pool_mb);
 			std::printf("[texpool] pool de texturas del juego %s MiB (texturePoolSizeMiBs, de fabrica 8192) para %d GB de VRAM\n", pool_mb.c_str(), vram_gb);
 		}
+		// (TEX-CERCA) KYTY_TEX_CERCA=1: cargas de texturas en vuelo 8 -> 16 (textureMaxLoadsInFlight, Ghidra 0xac9f5f lee
+		// *0x2f69d98; convar en FUN_00ad3070 0xad5046, de fabrica 8). Las cercanas van primero en la lista (tex-cerca.h).
+		if (env.Get("KYTY_TEX_CERCA") == "1") {
+			env.AppendConvars("textureMaxLoadsInFlight=16");
+			std::printf("[tex-cerca] textureMaxLoadsInFlight=16 (de fabrica 8)\n");
+		}
 	}
 	// (ibl0) KYTY_DS_IBL_TEMPORAL=0 in [Avanzado] extra: the game's IBL / SSR temporal off (convar r_enableIBLTemporal,
 	// render config +0x770). [G] RenderIBL FUN_009d66d0 reads it (with r_iblResolution +0x76c) to alternate the half-width

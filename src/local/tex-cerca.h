@@ -22,10 +22,15 @@
 //    cercanas al FINAL (se bajan antes las lejanas).
 //  Cercana = no fijada, muestreada este fotograma y lejania (maximo - deseado) < 2 trozos (la misma medida que usa
 //  tex-stream.h). Fijadas: el juego ya las deja enteras.
-// Linea [tex-cerca] cada 5 s.
+// Velocidad (Ghidra 0xac9ea0, 0xac9f5f lee textureMaxLoadsInFlight *0x2f69d98, convar en FUN_00ad3070 0xad5046, de
+// fabrica 8): huecos de carga = 8 - cargas en vuelo; se dan en el orden de la lista modo 1 y solo si caben en lo libre.
+// Con las cercanas primero en esa lista se llevan los huecos antes que las lejanas; ds-settings sube el limite a 16
+// con KYTY_TEX_CERCA=1. textureMinUnusedFramesForUnload (*0x2f69c98, 5) solo afecta a bajar.
+// Linea [tex-cerca] cada 5 s (incluye la espera media/maxima de las cercanas hasta tener su mip).
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -67,6 +72,16 @@ inline FnUpd  g_upd  = nullptr;
 inline FnSort g_sort = nullptr;
 
 inline thread_local uint8_t* t_mgr = nullptr;
+
+// Espera de las cercanas: desde que entran en la lista de subidas (0xacc070 modo 1) con menos trozos que el deseado
+// hasta que los tienen (+0 >= +0x12). Solo el hilo del streamer.
+inline uint32_t g_ini[0x10000];   // ms+1 del inicio por indice de peticion (0 = sin esperar)
+inline uint16_t g_pend[4096];
+inline uint32_t g_npend = 0;
+inline std::atomic<uint64_t> c_esp_n {0}, c_esp_suma {0}, c_esp_max {0};
+inline uint32_t AhoraMs() {
+	return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()) | 1u;
+}
 struct Guardada {
 	uint16_t idx;
 	uint8_t  deseado;
@@ -99,6 +114,11 @@ inline void KYTY_TEXSTREAM_SYSV GanchoSort(uint16_t* b, uint16_t* e, uint32_t mo
 	if (modo == 1) { // subidas: cercanas primero
 		auto* m = std::stable_partition(b, e, [&](uint16_t i) { return Cerca(Req(mgr, i)); });
 		c_cercas_primero.fetch_add(static_cast<uint64_t>(m - b), std::memory_order_relaxed);
+		const uint32_t ahora = AhoraMs();
+		for (uint16_t* p = b; p != m && g_npend < 4096; ++p) {
+			const uint8_t* r = Req(mgr, *p);
+			if (g_ini[*p] == 0 && *reinterpret_cast<const int32_t*>(r) < r[0x12]) g_ini[*p] = ahora, g_pend[g_npend++] = *p;
+		}
 	} else if (modo == 3) { // bajadas: lejanas primero
 		std::stable_partition(b, e, [&](uint16_t i) { return !Cerca(Req(mgr, i)); });
 		if (ret != kPasada1Ret) { // pasada 2: guarda el deseado de cada una para deshacerla al volver
@@ -141,6 +161,28 @@ inline void KYTY_TEXSTREAM_SYSV GanchoUpd(uint8_t* mgr) {
 		}
 		g_exceso_bytes.store(exceso, std::memory_order_relaxed);
 		t_p2n = 0;
+	}
+	if (g_npend != 0) { // cercanas que ya tienen su mip (o dejaron de ser cercanas)
+		const uint32_t ahora = AhoraMs();
+		uint32_t       w     = 0;
+		for (uint32_t k = 0; k < g_npend; k++) {
+			const uint16_t i = g_pend[k];
+			const uint8_t* r = Req(mgr, i);
+			const bool     ya = *reinterpret_cast<const int32_t*>(r) >= r[0x12];
+			if (ya || !Cerca(r) || ahora - g_ini[i] > 60000) {
+				if (ya) {
+					const uint64_t d = ahora - g_ini[i];
+					c_esp_n.fetch_add(1, std::memory_order_relaxed);
+					c_esp_suma.fetch_add(d, std::memory_order_relaxed);
+					uint64_t mx = c_esp_max.load(std::memory_order_relaxed);
+					while (d > mx && !c_esp_max.compare_exchange_weak(mx, d)) {}
+				}
+				g_ini[i] = 0;
+			} else {
+				g_pend[w++] = i;
+			}
+		}
+		g_npend = w;
 	}
 	t_mgr = nullptr;
 }
@@ -213,11 +255,14 @@ inline void Tick(uint64_t now_ms) {
 	if (last == 0) last = now_ms;
 	if (now_ms - last < 5000) return;
 	last = now_ms;
+	const uint64_t en = c_esp_n.exchange(0), es = c_esp_suma.exchange(0);
 	std::printf("[tex-cerca] 5 s: gancho %s; cercanas protegidas %llu (subidas primero %llu), lejanas bajadas 1 trozo %llu, "
-	            "pasadas 2 del juego %llu; exceso sobre el pool por las cercanas %llu MiB\n",
+	            "pasadas 2 del juego %llu; exceso sobre el pool por las cercanas %llu MiB; espera de las cercanas hasta su mip media %llu ms, max %llu ms (%llu, %u esperando)\n",
 	            g_instalado.load() ? "puesto" : "NO", static_cast<unsigned long long>(c_cercas_protegidas.exchange(0)),
 	            static_cast<unsigned long long>(c_cercas_primero.exchange(0)), static_cast<unsigned long long>(c_lejanas_bajadas.exchange(0)),
-	            static_cast<unsigned long long>(c_pasadas2.exchange(0)), static_cast<unsigned long long>(g_exceso_bytes.load() >> 20u));
+	            static_cast<unsigned long long>(c_pasadas2.exchange(0)), static_cast<unsigned long long>(g_exceso_bytes.load() >> 20u),
+	            static_cast<unsigned long long>(en != 0 ? es / en : 0), static_cast<unsigned long long>(c_esp_max.exchange(0)),
+	            static_cast<unsigned long long>(en), g_npend);
 	std::fflush(stdout);
 }
 
