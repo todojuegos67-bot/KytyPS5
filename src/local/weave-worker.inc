@@ -149,6 +149,10 @@ struct WeaveTurn {
 	const RenderExecutor*                      executor = nullptr;
 	std::array<WeaveWorker, Weave::MaxWorkers> workers;
 	uint32_t                                   worker_count = 0;
+	// KYTY_WEAVE_TURN_CUTS bit 1: a worker's Take found no room in its ring since the GPU thread last reclaimed (any
+	// worker sets it, the GPU thread clears it), and the GPU thread's draw packets since its last reclaim.
+	std::atomic<bool> slab_starved {false};
+	uint32_t          reclaim_calls = 0;
 	// What a parcel slot's worker notes beside its result (by the parcel's serial % ParcelSlots; written by the worker
 	// that makes the parcel, read by the GPU thread once it is Done): the epochs as it began that the result's clocks
 	// leave out (the mapping's, the images', the CPU-dirty images'), its slab's record, and by strand whether it began
@@ -225,6 +229,11 @@ struct WeaveTurn {
 		// KYTY_WEAVE_KEEP_DIRTY as the parcel opened (Weave::KeepDirty), and its counts.
 		uint32_t keep = 0;
 		uint64_t keep_uploads = 0, keep_pending = 0;
+		// KYTY_WEAVE_TURN_CUTS as the parcel opened (Weave::TurnCuts), the strand tests that walked a worker's list of
+		// CPU-index draws (bit 2), and the parts whose layouts pushed on the worker's marks (bit 4).
+		uint32_t cuts         = 0;
+		uint64_t index_lists  = 0;
+		uint64_t marked_parts = 0;
 		// The free log over the parcel's objects (Result::objects), read from the parcel's begin clock and each entry
 		// once: how far, the objects freed since the parcel began, and whether it turned over (none provably alive).
 		uint64_t                 freed_scanned = 0;
@@ -461,6 +470,34 @@ void WeaveLists(Weave::Result& r) {
 		}
 		std::reverse(lists.placed.begin() + static_cast<std::ptrdiff_t>(placed_begin), lists.placed.end());
 		strand.placed = range_of(lists.placed, placed_begin);
+		// KYTY_WEAVE_TURN_CUTS bit 4: each draw marked when it is the strand's first of its draw state, and of its (set,
+		// draw state); the turn's layouts push on the marks instead of searching what they placed.
+		if (r.firsts_marked) {
+			thread_local std::vector<const void*>                         states;
+			thread_local std::vector<std::pair<const void*, const void*>> sets;
+			states.clear();
+			seen.Clear();
+			for (auto i = first; i < last; ++i) {
+				auto& made       = r.made[i];
+				made.first_state = false;
+				if (made.state == nullptr) continue;
+				const auto before = states.size();
+				WeaveAddOnce(states, 0, made.state, WeaveHash({WeavePointer(made.state)}), seen, same_object);
+				made.first_state = states.size() != before;
+			}
+			sets.clear();
+			seen.Clear();
+			for (auto i = first; i < last; ++i) {
+				auto& made     = r.made[i];
+				made.first_set = false;
+				if (made.set == nullptr) continue;
+				const auto before = sets.size();
+				WeaveAddOnce(sets, 0, std::pair {made.set, made.state},
+				             WeaveHash({WeavePointer(made.set), WeavePointer(made.state)}), seen,
+				             [](const auto& x, const auto& y) { return x == y; });
+				made.first_set = sets.size() != before;
+			}
+		}
 	}
 	// The register log, when it holds every made draw: each block's next write of the same block id.
 	auto& log = r.log;
@@ -528,6 +565,9 @@ bool RenderExecutor::WeaveParcelBegin(uint32_t worker, Weave::Parcel& parcel, HW
 	if (r.chains) WeaveHere().ChainsBegin();
 	r.objects.clear();
 	r.copies_used.clear();
+	r.cpu_index_draws.clear();
+	r.cpu_index_listed = (Weave::TurnCuts() & 2u) != 0; // (KYTY_WEAVE_TURN_CUTS bit 2: once a make)
+	r.firsts_marked    = (Weave::TurnCuts() & 4u) != 0; // (bit 4: the same)
 	r.spoiled = r.lost = false;
 	// The clocks, before the parcel's first read: a host write after it is a later write clock, a moved epoch a later
 	// value, an object freed after it a later entry of the free log. The pipelines evicted, before any handle is read.
@@ -559,6 +599,7 @@ bool RenderExecutor::WeaveParcelBegin(uint32_t worker, Weave::Parcel& parcel, HW
 			w.slab_device = w.ring.address + at;
 		} else {
 			LiveCounters::Add(LiveCounters::WeaveSlabRefused);
+			t.slab_starved.store(true, std::memory_order_release); // (KYTY_WEAVE_TURN_CUTS bit 1: reclaim at once)
 		}
 	}
 	w.parcel = &parcel;
@@ -648,7 +689,8 @@ bool RenderExecutor::WeaveDraw(const uint32_t* packet, const uint32_t* packet_en
 	const auto     size_of      = [](const auto& vector) { return static_cast<uint32_t>(vector.size()); };
 	const uint32_t held_uses = size_of(r.held_uses), held_buffers = size_of(r.held_buffers),
 	               ring_uses = size_of(r.ring_uses), held_words = size_of(r.held_words), touched = size_of(r.touched),
-	               placed = size_of(r.placed), proofs = size_of(r.proofs), needs = size_of(r.needs);
+	               placed = size_of(r.placed), proofs = size_of(r.proofs), needs = size_of(r.needs),
+	               cpu_index_draws = size_of(r.cpu_index_draws);
 	w.draw_packet = packet;
 	w.miss        = Weave::Miss::Other;
 	w.pass_opened = false;
@@ -673,6 +715,7 @@ bool RenderExecutor::WeaveDraw(const uint32_t* packet, const uint32_t* packet_en
 		r.placed.resize(placed);
 		r.proofs.resize(proofs);
 		r.needs.resize(needs);
+		r.cpu_index_draws.resize(cpu_index_draws);
 		t_weave_keep_taken   = keep_taken;
 		t_weave_keep_pending = keep_pending;
 		WeaveHole(w.miss);

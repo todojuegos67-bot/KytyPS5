@@ -231,6 +231,16 @@ void WeaveCopiesForget();
 
 } // namespace
 
+// A live switch's start line (WeaveStart), as the register log's: its value, and whether it is the default (its
+// variable unset and no live `set` to another value before the start).
+static void WeaveSwitchLine(const char* variable, const char* name, const char* what) {
+	const char*   env = std::getenv(variable);
+	const int64_t now = LiveSwitch::Find(name, 0).load(std::memory_order_relaxed);
+	std::printf("Weave: %s=%lld%s; %s\n", variable, static_cast<long long>(now),
+	            (env == nullptr || *env == '\0') && now == 0 ? " (the default)" : "", what);
+	std::fflush(stdout);
+}
+
 // The GPU thread, at queue 0's first top-level draw packet woven: the reader's and the workers' processors, the
 // executor's state for them, the linear-copy records, and the threads. Once; false: the weave stood down (each reason
 // says so in one line, Weave::Start), and the run goes on in mode 0 as if it had never been asked (`undo`).
@@ -281,6 +291,9 @@ bool CommandProcessor::WeaveStart() {
 	            static_cast<long long>(LiveSwitch::Find("weave_touch_once", 0).load(std::memory_order_relaxed)));
 	std::printf("Weave: KYTY_WEAVE_REGION_EPOCHS=%lld; =1 reads each tracker region's CPU epoch once a strand test\n",
 	            static_cast<long long>(LiveSwitch::Find("weave_region_epochs", 0).load(std::memory_order_relaxed)));
+	WeaveSwitchLine("KYTY_WEAVE_TURN_CUTS", "weave_turn_cuts",
+	                "bits: 1 slabs reclaimed less often, 2 a worker's list of CPU-index draws, 4 firsts marked, "
+	                "8 a part's counts tallied");
 	return true;
 }
 
@@ -310,6 +323,8 @@ void CommandProcessor::WeaveSubmission(uint64_t sequence) {
 			Weave::Resume();
 			WeaveOutOfStep();
 		}
+		// (KYTY_WEAVE_TURN_CUTS bit 1: the draw packets reclaim only now and then; each submission reclaims.)
+		if ((Weave::TurnCuts() & 1u) != 0) g_weave->executor->WeaveReclaim();
 	}
 	g_weave_order.turns = this;
 }
@@ -411,7 +426,7 @@ int64_t CommandProcessor::WeaveFind(const Pm4Execution::BufferCursor& cursor) {
 	auto&       order  = g_weave_order;
 	const auto* base   = cursor.Position();
 	const auto* packet = base + cursor.offset_dw;
-	g_weave->executor->WeaveReclaim();
+	g_weave->executor->WeaveReclaim((Weave::TurnCuts() & 1u) != 0); // (KYTY_WEAVE_TURN_CUTS bit 1: sparing)
 	(void)WeaveCopiesPass(base, cursor.offset_dw, false);
 	const auto published = Weave::Published();
 	for (; order.cursor < published; ++order.cursor) {
@@ -485,15 +500,40 @@ void CommandProcessor::WeaveSkip(Pm4Execution& execution, const Weave::Parcel& p
 	const auto& log    = parcel.result->log;
 	WeaveLogApply(parcel, begin == 0 ? 0u : log.draws[begin - 1].blocks_end, log.draws[end - 1].blocks_end);
 	uint32_t packets = 0, draws = 0;
-	for (auto i = begin; i < end; ++i) {
-		const auto& draw = log.draws[i];
-		if (i > begin)
-			for (auto k = log.draws[i - 1].counts_end; k < draw.counts_end; ++k)
-				for (uint32_t n = 0; n < log.counts[k].count; ++n)
-					LiveCounters::AddPm4(log.counts[k].opcode);
-		LiveCounters::AddPm4(draw.opcode);
-		packets += draw.packets;
-		draws += draw.draws;
+	if ((Weave::TurnCuts() & 8u) != 0) {
+		// (KYTY_WEAVE_TURN_CUTS bit 8: the counts by opcode tallied, the log's run-length counts between the part's
+		// draws and each made draw's one, and added once an opcode; the packets and draws by the log's sums.)
+		thread_local std::array<uint32_t, 256> tally {};
+		thread_local std::vector<uint8_t>      used;
+		const auto                             add = [&](uint32_t opcode, uint32_t n) {
+			auto& count = tally[opcode & 0xffu];
+			if (count == 0) used.push_back(static_cast<uint8_t>(opcode & 0xffu));
+			count += n;
+		};
+		for (auto k = log.draws[begin].counts_end; k < log.draws[end - 1].counts_end; ++k)
+			add(log.counts[k].opcode, log.counts[k].count);
+		for (auto i = begin; i < end; ++i)
+			add(log.draws[i].opcode, 1);
+		for (const auto opcode: used) {
+			LiveCounters::AddPm4(opcode, tally[opcode]);
+			tally[opcode] = 0;
+		}
+		used.clear();
+		const auto* before = begin == 0 ? nullptr : &log.draws[begin - 1];
+		packets = log.draws[end - 1].packets_sum - (before != nullptr ? before->packets_sum : 0u);
+		draws   = log.draws[end - 1].draws_sum - (before != nullptr ? before->draws_sum : 0u);
+		LiveCounters::Add(LiveCounters::WeaveSkipTallies);
+	} else {
+		for (auto i = begin; i < end; ++i) {
+			const auto& draw = log.draws[i];
+			if (i > begin)
+				for (auto k = log.draws[i - 1].counts_end; k < draw.counts_end; ++k)
+					for (uint32_t n = 0; n < log.counts[k].count; ++n)
+						LiveCounters::AddPm4(log.counts[k].opcode);
+			LiveCounters::AddPm4(draw.opcode);
+			packets += draw.packets;
+			draws += draw.draws;
+		}
 	}
 	const auto& last   = log.draws[end - 1];
 	const auto* packet = cursor.commands.data() + (last.last - cursor.Position()); // (the view the loop reads)

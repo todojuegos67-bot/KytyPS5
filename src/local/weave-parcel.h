@@ -104,6 +104,9 @@ struct Made {
 	uint64_t                index_base = 0, index_bytes = 0;
 	bool                    cpu_indices = false; // its indices are a CPU-written range the turn uploads first
 	bool                    gbuffer     = false; // KYTY_FRAMEGEN: its vertex shader is a G-buffer one
+	// KYTY_WEAVE_TURN_CUTS bit 4 (Result::firsts_marked): the strand's first draw of its draw state, and of its (set,
+	// draw state) (WeaveLists).
+	bool first_state = false, first_set = false;
 };
 
 // What a worker left to the GPU thread instead of writing it: a set's validation, a draw state's targets, a set's
@@ -172,6 +175,8 @@ struct RegisterLog {
 		uint32_t        packets = 0, draws = 0;         // its draw packets, and the draws they make
 		uint32_t        opcode = 0;                     // its draw packets' opcode
 		const uint32_t* last   = nullptr;               // its last draw packet (the guest's)
+		// The draw packets and draws of the log's draws up to and including this one (KYTY_WEAVE_TURN_CUTS bit 8).
+		uint32_t packets_sum = 0, draws_sum = 0;
 	};
 	struct Count {
 		uint32_t opcode = 0, count = 0;
@@ -214,6 +219,12 @@ struct Result {
 	std::vector<std::pair<uint64_t, uint64_t>> pages;   // the byte ranges read, [begin, end), sorted and merged
 	std::vector<const void*>                   objects; // the made draws' pairs, sets and draw states, sorted, unique
 	std::vector<uint64_t>                      copies_used; // the linear copies read through (their records)
+	// KYTY_WEAVE_TURN_CUTS bit 2 as its worker began (`cpu_index_listed`): the made draws whose indices are a CPU-written
+	// range (Made::cpu_indices), ascending, each once. The strand test walks them instead of every draw.
+	std::vector<uint32_t> cpu_index_draws;
+	bool                  cpu_index_listed = false;
+	// KYTY_WEAVE_TURN_CUTS bit 4 as its worker began: its end marked each strand's firsts (Made::first_state, first_set).
+	bool firsts_marked = false;
 	// The form its worker noted in, set as it began (KYTY_WEAVE_PAGE_CHAINS) and followed by its end and the open:
 	// with `chains`, the bytes read are pieces chained by page, the pages sorted at the end, and `pages` holds their
 	// page-edge ranges, merged; without, `pages` holds the bytes read as above. `chains_fell_back`: its pages outgrew

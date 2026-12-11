@@ -89,6 +89,20 @@ extern std::atomic<int64_t>* g_keep_dirty;
 	const auto* keep = g_keep_dirty;
 	return keep != nullptr ? static_cast<uint32_t>(keep->load(std::memory_order_relaxed)) & 3u : 0u;
 }
+// KYTY_WEAVE_TURN_CUTS (live weave_turn_cuts, default 0), made by Start before the weave's threads: the turn's exact
+// cuts, by bit. Bit 1 (b1): the GPU thread reclaims the workers' released slabs at every 16th draw packet outside a
+// parcel, at each submission, and at once after a worker's Take found no room, not at every such packet. Bit 2 (b5): a
+// worker lists its draws of CPU-written indices (Result::cpu_index_draws), and the strand test walks the list instead
+// of every draw. Bit 4 (b6): a worker marks each strand's first draw of a draw state and of a (set, draw state)
+// (Made::first_state, first_set), and a part spliced from its strand's first draw finds what its layouts placed by the
+// marks. Bit 8 (b7): a spliced part's packet counts added once an opcode, and its packets and draws taken from the
+// register log's sums (RegisterLog::Draw::packets_sum, draws_sum). 0 (and before Start): today's path.
+extern std::atomic<int64_t>* g_turn_cuts;
+
+[[nodiscard]] inline uint32_t TurnCuts() noexcept {
+	const auto* cuts = g_turn_cuts;
+	return cuts != nullptr ? static_cast<uint32_t>(cuts->load(std::memory_order_relaxed)) & 15u : 0u;
+}
 // The GPU thread, between queue 0's submissions: Pause with KYTY_SPECULATE not 0, at the top of ThreadRun's loop right
 // after a live change set it (every parcel dropped, the reader stops cutting, every worker outside a draw and idle,
 // every slot and slab released, Active() false); Resume at a queue-0 graphics submission's first slice with it 0 again

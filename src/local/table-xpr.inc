@@ -4269,7 +4269,13 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			                          .address = address,
 			                          .size    = size});
 			note_buffer(args, address, address + size, clean ? (epoch != 0 ? epoch : Weave::UnprovenEpoch) : ~epoch);
-			if (!clean) result.made.back().cpu_indices = true;
+			if (!clean) {
+				result.made.back().cpu_indices = true;
+				// (KYTY_WEAVE_TURN_CUTS bit 2: the draw listed once for the strand test.)
+				if (const auto at = static_cast<uint32_t>(result.made.size() - 1);
+				    result.cpu_index_listed && (result.cpu_index_draws.empty() || result.cpu_index_draws.back() != at))
+					result.cpu_index_draws.push_back(at);
+			}
 			return {live, live->Offset(address)};
 		}
 		held = {};

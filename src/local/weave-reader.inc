@@ -651,7 +651,12 @@ void CommandProcessor::WeaveWalk(uint32_t worker, Weave::Parcel& parcel) {
 				draw.draws      = header == 0xc0083800u ? packet[5] : draw.packets;
 				draw.opcode     = opcode;
 				draw.last       = identity(packet + (row ? taken - 5u : 0u));
-				counts_from     = draw.counts_end;
+				// (Their sums, for KYTY_WEAVE_TURN_CUTS bit 8's skip: kept whatever the switch, so a live change finds
+				// them.)
+				const auto* before = log.draws.size() > 1 ? &log.draws[log.draws.size() - 2] : nullptr;
+				draw.packets_sum   = (before != nullptr ? before->packets_sum : 0u) + draw.packets;
+				draw.draws_sum     = (before != nullptr ? before->draws_sum : 0u) + draw.draws;
+				counts_from        = draw.counts_end;
 				if (log.draws.size() != executor.WeaveMadeCount()) log.on = false; // (one entry a made draw, or no log)
 			}
 			at += taken;

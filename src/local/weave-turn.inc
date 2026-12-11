@@ -231,6 +231,9 @@ bool RenderExecutor::WeaveOpen(Weave::Parcel& parcel, bool copies_matched,
 	o.keep            = Weave::KeepDirty(); // (KYTY_WEAVE_KEEP_DIRTY: once an open)
 	o.keep_uploads    = 0;
 	o.keep_pending    = 0;
+	o.cuts            = Weave::TurnCuts(); // (KYTY_WEAVE_TURN_CUTS: once an open)
+	o.index_lists     = 0;
+	o.marked_parts    = 0;
 	o.strands.assign(r.strands.size(), {});
 	o.refused.assign(r.stretches.size(), UINT32_MAX);
 	o.clear_later.clear();
@@ -710,12 +713,23 @@ void RenderExecutor::WeaveTest(uint32_t s) {
 				cut(i);
 		}
 	}
-	// The CPU-written indices the worker took as they are, uploaded first.
-	for (auto i = first; i < end; ++i)
+	// The CPU-written indices the worker took as they are, uploaded first. (KYTY_WEAVE_TURN_CUTS bit 2: from the
+	// worker's list of the draws that took them, when it made one; ascending, as the walk of every draw finds them.)
+	const auto upload_indices = [&](uint32_t i) {
 		if (const auto& draw = r.made[i];
 		    draw.cpu_indices && draw.index_bytes != 0 &&
 		    std::ranges::none_of(o.uploads, [&](const auto& upload) { return upload.made == i && !upload.held; }))
 			o.uploads.push_back({.made = i, .address = draw.index_base, .size = draw.index_bytes});
+	};
+	if ((o.cuts & 2u) != 0 && r.cpu_index_listed) {
+		for (auto it = std::ranges::lower_bound(r.cpu_index_draws, first); it != r.cpu_index_draws.end() && *it < end;
+		     ++it)
+			upload_indices(*it);
+		++o.index_lists;
+	} else {
+		for (auto i = first; i < end; ++i)
+			upload_indices(i);
+	}
 	std::ranges::sort(o.uploads, {}, &WeaveTurn::Upload::made);
 	std::ranges::sort(o.refreshes, {}, &WeaveTurn::Refresh::made);
 	// The depth clear its first draw's pass would make, where the turn can't make it.
@@ -982,6 +996,25 @@ bool RenderExecutor::WeaveTurnAt(const uint32_t* packet, const uint32_t*& until)
 		uint32_t   pass_first = begin, stretch_at = o.stretch_cursor;
 		// (How many of `states` and `sets` are in place, for the turn's notes below: all but one a refusal left.)
 		size_t placed_states = states.size(), placed_sets = sets.size();
+		// (KYTY_WEAVE_TURN_CUTS bit 4: a part from the strand's first draw finds a draw state or set the loop placed
+		// already by the worker's marks, a draw not its strand's first of it having been placed at an earlier draw of
+		// the part; it still searches the entries placed before the loop, the needs' and the depth clear's.)
+		const bool   marked = (o.cuts & 4u) != 0 && r.firsts_marked && begin == strand.first_made && !resume;
+		const size_t seeded_states = states.size(), seeded_sets = sets.size();
+		if (marked) ++o.marked_parts;
+		const auto known_state = [&](const Weave::Made& made) {
+			if (!marked) return std::ranges::find(states, made.state) != states.end();
+			if (!made.first_state) return true;
+			const auto seeded = states.begin() + static_cast<std::ptrdiff_t>(seeded_states);
+			return std::find(states.begin(), seeded, made.state) != seeded;
+		};
+		const auto known_set = [&](const Weave::Made& made) {
+			const std::pair<const void*, const void*> key {made.set, made.state};
+			if (!marked) return std::ranges::find(sets, key) != sets.end();
+			if (!made.first_set) return true;
+			const auto seeded = sets.begin() + static_cast<std::ptrdiff_t>(seeded_sets);
+			return std::find(sets.begin(), seeded, key) != seeded;
+		};
 		for (auto i = begin; i < end; ++i) {
 			const auto& made = r.made[i];
 			if (i > begin && made.pass_begin) {
@@ -998,7 +1031,7 @@ bool RenderExecutor::WeaveTurnAt(const uint32_t* packet, const uint32_t*& until)
 			if (!moved) continue;
 			const auto* state = static_cast<const NativeXprDrawState*>(made.state);
 			const auto* set   = static_cast<const TableImageSet*>(made.set);
-			if (state != nullptr && std::ranges::find(states, made.state) == states.end()) {
+			if (state != nullptr && !known_state(made)) {
 				states.push_back(made.state);
 				if (later && !NativeXprTargetsPlaced(*state)) {
 					end = resume_at = pass_first;
@@ -1013,7 +1046,7 @@ bool RenderExecutor::WeaveTurnAt(const uint32_t* packet, const uint32_t*& until)
 				}
 				placed_states = states.size();
 			}
-			if (set != nullptr && std::ranges::find(sets, std::pair {made.set, made.state}) == sets.end()) {
+			if (set != nullptr && !known_set(made)) {
 				sets.emplace_back(made.set, made.state);
 				if (later && !TableTransitPlaced(*set, state)) {
 					end = resume_at = pass_first;
@@ -1087,7 +1120,9 @@ bool RenderExecutor::WeaveTurnAt(const uint32_t* packet, const uint32_t*& until)
 	o.skip          = log.on && log.draws.size() == r.made.size();
 	o.skip_begin    = begin;
 	o.skip_end      = end;
-	if (o.skip)
+	if (o.skip && (o.cuts & 8u) != 0) // (KYTY_WEAVE_TURN_CUTS bit 8: by the log's sums)
+		o.spliced += log.draws[end - 1].packets_sum - (begin == 0 ? 0u : log.draws[begin - 1].packets_sum);
+	else if (o.skip)
 		for (auto i = begin; i < end; ++i)
 			o.spliced += log.draws[i].packets;
 	else
@@ -1116,6 +1151,8 @@ void RenderExecutor::WeaveClose() noexcept {
 	if (o.notes_skipped != 0) LiveCounters::Add(LiveCounters::WeavePlacementsSkipped, o.notes_skipped);
 	if (o.keep_uploads != 0) LiveCounters::Add(LiveCounters::WeaveKeepUploads, o.keep_uploads);
 	if (o.keep_pending != 0) LiveCounters::Add(LiveCounters::WeaveKeepPending, o.keep_pending);
+	if (o.index_lists != 0) LiveCounters::Add(LiveCounters::WeaveIndexLists, o.index_lists);
+	if (o.marked_parts != 0) LiveCounters::Add(LiveCounters::WeaveMarkedParts, o.marked_parts);
 	o.parcel = nullptr;
 	o.result = nullptr;
 	o.begun  = nullptr;
@@ -1134,8 +1171,18 @@ void RenderExecutor::WeaveRelease(Weave::Parcel& parcel, bool used) {
 	begun.slab = -1;
 }
 
-void RenderExecutor::WeaveReclaim() {
+void RenderExecutor::WeaveReclaim(bool sparing) {
 	if (!g_weave_turn) return;
+	// (KYTY_WEAVE_TURN_CUTS bit 1, `sparing`: at every 16th call, or at once after a worker's Take found no room. A slab
+	// reclaimed later only holds its ring's space longer.)
+	if (sparing) {
+		auto& t = *g_weave_turn;
+		if ((++t.reclaim_calls & 15u) != 0 &&
+		    !(t.slab_starved.load(std::memory_order_relaxed) && t.slab_starved.exchange(false, std::memory_order_acq_rel))) {
+			LiveCounters::Add(LiveCounters::WeaveReclaimsSkipped);
+			return;
+		}
+	}
 	auto& scheduler = m_context.GetCommandScheduler();
 	for (uint32_t i = 0; i < g_weave_turn->worker_count; ++i)
 		if (auto& ring = g_weave_turn->workers[i].ring; ring.mapped != nullptr) ring.Reclaim(scheduler);

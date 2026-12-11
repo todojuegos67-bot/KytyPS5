@@ -766,7 +766,8 @@ private:
 	// there (`until` the packet after it); false: the GPU thread makes the draw. WeaveSkip after a splice: the part's
 	// made draws, when its packets may be skipped by the parcel's register log. WeaveClose: the open parcel closed.
 	// WeaveRelease: a parcel's slab released once (`used`: by the GPU thread, with the tick of now). WeaveReclaim: the
-	// slabs whose tick is done freed.
+	// slabs whose tick is done freed (`sparing`, KYTY_WEAVE_TURN_CUTS bit 1: only at every 16th call, or at once after a
+	// worker found no room).
 	[[nodiscard]] bool WeaveStart(uint32_t workers, const void* processor,
 	                              bool (*same)(const void* processor, const Weave::Registers& start,
 	                                           const Weave::RegisterLog& log, uint32_t first, uint32_t index));
@@ -779,7 +780,7 @@ private:
 	[[nodiscard]] bool WeaveSkip(uint32_t& begin, uint32_t& end) noexcept;
 	void               WeaveClose() noexcept;
 	void               WeaveRelease(Weave::Parcel& parcel, bool used);
-	void               WeaveReclaim();
+	void               WeaveReclaim(bool sparing = false);
 	// KYTY_WEAVE_TURN_NOTES (weave_turn_notes), off by default: the turn emits a draw state's targets and transits a
 	// set only when TableDraw's note of their last placement no longer holds, and notes what it places. WeaveOpen
 	// reads it once a turn; the weave's start line gives it.

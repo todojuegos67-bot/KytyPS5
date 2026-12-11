@@ -182,13 +182,15 @@ struct RenderExecutor::WeaveScratch {
 	// full (its pages and copies stay: what it read).
 	struct Mark {
 		size_t held_uses = 0, held_words = 0, held_buffers = 0, ring_uses = 0, touched = 0, placed = 0, proofs = 0,
-		       needs = 0;
+		       needs = 0, cpu_index_draws = 0;
 	};
 	[[nodiscard]] static Mark Take(const Weave::Result& result) noexcept {
 		return {result.held_uses.size(), result.held_words.size(), result.held_buffers.size(), result.ring_uses.size(),
-		        result.touched.size(),   result.placed.size(),     result.proofs.size(),       result.needs.size()};
+		        result.touched.size(),   result.placed.size(),     result.proofs.size(),       result.needs.size(),
+		        result.cpu_index_draws.size()};
 	}
 	static void Restore(Weave::Result& result, const Mark& mark) {
+		result.cpu_index_draws.resize(mark.cpu_index_draws);
 		result.held_uses.resize(mark.held_uses);
 		result.held_words.resize(mark.held_words);
 		result.held_buffers.resize(mark.held_buffers);
