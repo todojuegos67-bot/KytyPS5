@@ -617,14 +617,14 @@ bool PielPuraResolverEnRender(uint64_t base, uint64_t bytes, uint64_t* buf, uint
 	if (b == nullptr) {
 		b = cache.GetBufferIfLive(cache.RegisteredBuffer(base, bytes));
 		o = b != nullptr && base >= b->CpuAddress() ? base - b->CpuAddress() : 0;
-	} else if (!cache.RegisteredBuffer(base, bytes)) {
-		g_resolver_mot[4].fetch_add(1, std::memory_order_relaxed);
+	} else if (P::Modo() == 3 && !cache.RegisteredBuffer(base, bytes)) { // (12-11b: solo diagnostico; fuera de verificacion
+		g_resolver_mot[4].fetch_add(1, std::memory_order_relaxed);    //  se ahorra la busqueda en cada draw diferido)
 	}
 	if (b == nullptr) mot = 1;
 	else if (o + bytes > b->Size()) mot = 2;
 	else if (o % 4 != 0) mot = 3;
 	if (mot < 0) {
-		if (cache.IsRegionCpuModified(base, bytes)) g_resolver_mot[5].fetch_add(1, std::memory_order_relaxed);
+		if (P::Modo() == 3 && cache.IsRegionCpuModified(base, bytes)) g_resolver_mot[5].fetch_add(1, std::memory_order_relaxed); // (12-11b)
 		const VkBuffer vb = static_cast<VkBuffer>(b->Handle());
 		PielSombras::Alta(base, ctx->FrameNumber() + 1u, vb, o, bytes, 12u);
 		(void)PielSombras::Fijar(vb);

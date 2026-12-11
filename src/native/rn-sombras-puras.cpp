@@ -2345,8 +2345,17 @@ namespace Ver {
 constexpr uint32_t kN = 32768;
 struct Info {
 	uint64_t vh;
-	uint8_t  via, clase, tarde;
+	uint8_t  via, clase, tarde, bias;
 };
+// (12-11b) desglose: por via (estatica/vieja/reciente/skinning) x (en la lista / diferido al ancla), por VS, y cuantas
+// muestras da cada draw distinto (pocas = bordes de triangulo por redondeo; miles = geometria de otra pose)
+struct Est {
+	uint64_t comp = 0, dist = 0, mues = 0, max = 0, dist_bias = 0;
+};
+Est                                g_via[4][2];
+std::unordered_map<uint64_t, Est>  g_vs;
+uint64_t                           g_hist[5] {}; // muestras por draw distinto: 1-4, 5-32, 33-256, 257-4096, >4096
+inline int Cubo(uint64_t m) { return m <= 4 ? 0 : m <= 32 ? 1 : m <= 256 ? 2 : m <= 4096 ? 3 : 4; }
 struct Pend {
 	uint32_t          base = 0, n = 0;
 	int               c    = 0;
@@ -2403,7 +2412,8 @@ uint32_t Reservar(VkCommandBuffer cb, const Dib* dib, size_t n, bool solo_tarde,
 	p.usado.assign(n, false);
 	p.info.resize(n);
 	for (size_t i = 0; i < n; ++i) {
-		p.info[i] = {dib[i].vh, dib[i].via, static_cast<uint8_t>(dib[i].clase), static_cast<uint8_t>(dib[i].tarde ? 1 : 0)};
+		p.info[i] = {dib[i].vh, dib[i].via, static_cast<uint8_t>(dib[i].clase), static_cast<uint8_t>(dib[i].tarde ? 1 : 0),
+		             static_cast<uint8_t>(dib[i].bias != 0 ? 1 : 0)};
 		p.usado[i] = (solo_tarde ? dib[i].tarde : !dib[i].tarde) && dib[i].vb != VK_NULL_HANDLE; // (los tarde los mide GrabarTarde, en su propio rango)
 	}
 	g_v.pend.push_back(std::move(p));
@@ -2446,7 +2456,15 @@ void Leer() {
 			for (uint32_t i = 0; i < p.n; ++i) {
 				if (!p.usado[i]) continue;
 				g_comp[p.c & 3].fetch_add(1, std::memory_order_relaxed);
+				Est& ev = g_via[p.info[i].via & 3][p.info[i].tarde & 1];
+				Est& es = g_vs[p.info[i].vh];
+				++ev.comp, ++es.comp;
 				if (r[2 * i] == 0) continue;
+				for (Est* e: {&ev, &es}) {
+					++e->dist, e->mues += r[2 * i], e->max = std::max<uint64_t>(e->max, r[2 * i]);
+					if (p.info[i].bias != 0) ++e->dist_bias;
+				}
+				++g_hist[Cubo(r[2 * i])];
 				g_dist[p.c & 3].fetch_add(1, std::memory_order_relaxed);
 				g_muestras[p.c & 3].fetch_add(r[2 * i], std::memory_order_relaxed);
 				if (g_primero_c.load(std::memory_order_relaxed) == 9) {
@@ -2476,6 +2494,33 @@ void Leer() {
 		            g_primero_tarde.load() != 0 ? " (diferido al ancla)" : "", g_primero_clase.load(),
 		            static_cast<unsigned long long>(g_primero_muestras.load()));
 	std::printf("[sombras-verifica] rangos perdidos sin leer %llu (no cuentan como iguales)\n", static_cast<unsigned long long>(g_perdidas.load()));
+	{
+		std::lock_guard lk(g_v.mx);
+		static const char* const kV[4] = {"estatica", "vieja", "reciente", "skinning"};
+		std::printf("[sombras-verifica] por via (comprobados / distintos / muestras / max por draw / distintos con sesgo):");
+		for (int v = 0; v < 4; ++v)
+			for (int t = 0; t < 2; ++t) {
+				const Est& e = g_via[v][t];
+				if (e.comp == 0) continue;
+				std::printf(" %s%s %llu/%llu/%llu/%llu/%llu |", kV[v], t != 0 ? "(ancla)" : "", static_cast<unsigned long long>(e.comp),
+				            static_cast<unsigned long long>(e.dist), static_cast<unsigned long long>(e.mues),
+				            static_cast<unsigned long long>(e.max), static_cast<unsigned long long>(e.dist_bias));
+			}
+		std::printf("\n[sombras-verifica] muestras por draw distinto: 1-4 %llu, 5-32 %llu, 33-256 %llu, 257-4096 %llu, >4096 %llu "
+		            "(pocas = bordes por redondeo del VS; muchas = otra pose / otra matriz)\n",
+		            static_cast<unsigned long long>(g_hist[0]), static_cast<unsigned long long>(g_hist[1]),
+		            static_cast<unsigned long long>(g_hist[2]), static_cast<unsigned long long>(g_hist[3]),
+		            static_cast<unsigned long long>(g_hist[4]));
+		std::vector<std::pair<uint64_t, Est>> top(g_vs.begin(), g_vs.end());
+		std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.second.dist > b.second.dist; });
+		std::printf("[sombras-verifica] por VS (los 12 con mas distintos; comprobados/distintos/muestras/max/con sesgo):");
+		for (size_t k = 0; k < top.size() && k < 12 && top[k].second.dist != 0; ++k)
+			std::printf(" 0x%016llx %llu/%llu/%llu/%llu/%llu |", static_cast<unsigned long long>(top[k].first),
+			            static_cast<unsigned long long>(top[k].second.comp), static_cast<unsigned long long>(top[k].second.dist),
+			            static_cast<unsigned long long>(top[k].second.mues), static_cast<unsigned long long>(top[k].second.max),
+			            static_cast<unsigned long long>(top[k].second.dist_bias));
+		std::printf("\n");
+	}
 	std::fflush(stdout);
 }
 } // namespace Ver
