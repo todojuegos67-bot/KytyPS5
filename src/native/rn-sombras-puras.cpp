@@ -2148,6 +2148,8 @@ struct Estabs {
 	std::atomic<uint64_t>               cascada_draws {0}, cascada_n {0}; // (12-10z) devueltas enteras al juego
 	std::atomic<uint64_t>               promos {0}, aplazados {0}; // (12-10za) promociones unicas juego -> nativo; draws listos aplazados
 	std::atomic<uint32_t>               muestras {0};               // (12-10za) muestras de ALTERNANCIA EN ESTADO ESTABLE
+	std::atomic<uint64_t>               tras_hueco {0};             // (12-10zg) caidas tras hueco fijadas al juego
+	std::atomic<uint32_t>               muestras_h {0};
 };
 // (12-10za) PROMOCION UNICA: una clave que aun no fue nativa empieza en el juego y pasa a nativo solo tras kListos
 // fotogramas SEGUIDOS con el nativo listo (salida de skinning publicada, malla subida, textura...). Asi lo que esta a medio
@@ -2225,7 +2227,21 @@ bool Anotar(Cas& s, uint64_t e) {
 			NotaDesc(g_alt_psh, t_psh, 0);
 		}
 	}
-	if (!nat && st.nat && st.fot + 1u >= fot) {
+	// (12-10zg) Tambien la caida TRAS UN HUECO (la clave no se dibujo uno o mas fotogramas y reaparece en el juego): antes
+	// no se fijaba (exigia fotograma seguido), volvia a nativo al siguiente y la caida seguida despues contaba como 3.er
+	// cambio (log 20261210-215814-622 l. 74229-74230: claves 1781dbd707e2254f c1 y 253dfda6eea9b522 c2, motivo VS, caidas 0).
+	const bool fue_nat = ant.nat || ant.promo;
+	if (!nat && fue_nat && st.juego_hasta != ~uint32_t {0} && !(ant.nat && seguido)) {
+		g_es.tras_hueco.fetch_add(1, std::memory_order_relaxed);
+		if (g_es.muestras_h.fetch_add(1, std::memory_order_relaxed) < 8u)
+			std::printf("[sombras-puras] (12-10zg) CAIDA TRAS HUECO fijada al juego: clave %016llx cascada %d motivo %s | ant fot %u nat %d "
+			            "promo %d cambios %u | fot %u\n", static_cast<unsigned long long>(clave), s.c, kMotivo[t_mot], ant.fot,
+			            ant.nat ? 1 : 0, ant.promo ? 1 : 0, st.cambios, fot);
+		st.caidas      = static_cast<uint8_t>(st.caidas < 255 ? st.caidas + 1 : 255);
+		st.juego_hasta = ~uint32_t {0};
+		g_es.caidas.fetch_add(1, std::memory_order_relaxed);
+		g_es.fijadas[t_mot].fetch_add(1, std::memory_order_relaxed);
+	} else if (!nat && st.nat && st.fot + 1u >= fot) {
 		// (12-10z, PARPADEO = 0) REGLA: un draw que ya fue nativo SE QUEDA nativo; si aun asi cae (todos los caminos de abajo
 		// tienen ya su via de ESTE fotograma: bufer de la cache que lee el draw del juego, espera acotada del cerrojo, ...),
 		// el caso es imposible en nativo para ESTE draw y queda en el juego DE FORMA PERMANENTE (mientras la clave viva; la
@@ -2826,10 +2842,10 @@ void Informe() {
 			            "(0) | claves caidas desde nativo, fijas al juego (una vez en su vida) por motivo:%s | CASCADAS devueltas enteras al juego "
 			            "%llu (draws %llu) | cerrojo del destino ocupado: esperado y conseguido %llu, no %llu | textura ocupada de un draw nativo: "
 			            "esperada y conseguida %llu, no %llu | animadas sin fuente servidas con el bufer de la cache %llu | piel-sombras "
-			            "repedidas al morir el bufer %llu\n",
+			            "repedidas al morir el bufer %llu | (12-10zg) caidas tras hueco fijadas al juego %llu\n",
 			            U(g_es.estable), U(g_es.vueltas), a3 == 0 ? " ninguna" : al, U(g_es.cascada_n), U(g_es.cascada_draws),
 			            U(SombrasPurasDestino::g_espera[0]), U(SombrasPurasDestino::g_espera[1]), U(g_tex_espera[0]), U(g_tex_espera[1]),
-			            U(g_anim_por_cache), U(PielSombras::g_repedidas));
+			            U(g_anim_por_cache), U(PielSombras::g_repedidas), U(g_es.tras_hueco));
 			// (12-10za) promocion unica y esperas cortas de los motivos pasajeros
 			std::printf("[sombras-puras] (12-10za) PROMOCIONES UNICAS juego -> nativo %llu (tras %u fotogramas seguidos listos; draws listos "
 			            "aplazados %llu) | espera corta de un draw nativo: skin_gpu conseguida %llu, no %llu | sin_malla conseguida %llu, no "
