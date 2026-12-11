@@ -2163,6 +2163,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	m_snap_verify = &LiveSwitch::Find("result_snapshots_verify", 0);
 	m_gpu_modified_ranges.AllowFastPath();
 	m_hot_switch = &LiveSwitch::Find("hot_constants", 0); // (KYTY_HOT_CONSTANTS: made here, so a `set` reaches it at once)
+	m_args_switch = &LiveSwitch::Find("args_upload", 0); // (KYTY_ARGS_UPLOAD: the same)
 	g_sync_cache = this;
 	LiveCounters::g_sync_report = [] {
 		if (g_sync_cache != nullptr) g_sync_cache->PrintSyncState();
@@ -3893,6 +3894,22 @@ void BufferCache::EnsureBufferContents(uint64_t vaddr, uint64_t size) {
 	auto&      buffer = m_slot_buffers[id];
 	TouchBuffer(buffer);
 	(void)SynchronizeBuffer(buffer, vaddr, size, false, false);
+}
+
+// KYTY_ARGS_UPLOAD (bufferCache.h). ObtainBuffer reads a small range the guest wrote and no GPU work did from a copy in
+// the shader upload ring and leaves its pages CPU-modified. For indirect draw arguments that state can last until the
+// next load when nothing else uploads their pages: the GPU thread reads them through the ring every frame, and a weave worker
+// refuses every draw whose arguments lie on CPU-modified pages (TableDraw's obtain), some hundreds a frame given back
+// to the GPU thread. Uploaded here into their buffer, as TableDraw's index preparation does, the pages are clean again
+// until the guest writes them. 0: today's path. Not under KYTY_SPECULATE (its own reads decide).
+void BufferCache::EnsureArgsContents(uint64_t vaddr, uint64_t size) {
+	if (m_args_switch->load(std::memory_order_relaxed) == 0) return;
+	if (::kyty_local_speculate_mode.load(std::memory_order_relaxed) != 0) return;
+	if (size == 0 || size > CACHING_PAGESIZE || !m_memory_tracker.IsRegionCpuModified(vaddr, size) ||
+	    m_memory_tracker.IsRegionGpuModified(vaddr, size))
+		return;
+	LiveCounters::Add(LiveCounters::ArgsUploads);
+	EnsureBufferContents(vaddr, size);
 }
 
 void BufferCache::SynchronizeAtTurn(uint64_t vaddr, uint64_t size) {

@@ -4328,7 +4328,8 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	for (size_t first = 0; first < commands.size();) {
 		size_t count = 1;
 		while (first + count < commands.size() && commands[first + count] == commands[first] + count * stride) ++count;
-		const auto [owner, offset] = obtain(table.args, commands[first], count * stride, [] {});
+		const auto [owner, offset] = obtain(table.args, commands[first], count * stride,
+		                                   [&] { buffer_cache.EnsureArgsContents(commands[first], count * stride); });
 		if (owner == nullptr) return TableResult::Native;
 		arguments[groups]   = {owner, offset};
 		group_sizes[groups] = static_cast<uint32_t>(count);

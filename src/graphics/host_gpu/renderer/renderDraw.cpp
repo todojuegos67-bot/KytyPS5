@@ -1656,8 +1656,9 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		}
 		if (emit.gpu_args != 0) {
 			const uint64_t size = emit.indexed ? sizeof(vk::DrawIndexedIndirectCommand) : sizeof(vk::DrawIndirectCommand);
-			gpu_args = buffer_cache.ObtainBuffer(
-			    emit.gpu_args, uint64_t {emit.gpu_args_count - 1u} * emit.gpu_args_stride + size, false);
+			const uint64_t bytes = uint64_t {emit.gpu_args_count - 1u} * emit.gpu_args_stride + size;
+			buffer_cache.EnsureArgsContents(emit.gpu_args, bytes); // (KYTY_ARGS_UPLOAD)
+			gpu_args = buffer_cache.ObtainBuffer(emit.gpu_args, bytes, false);
 			EXIT_IF(gpu_args.first == nullptr);
 		}
 	};

@@ -97,6 +97,9 @@ public:
 	// 0 none, 1 one does, 2 the log of the last 1,024 changes doesn't reach back. GPU thread, as every change is.
 	[[nodiscard]] uint32_t RegisteredOverSince(uint64_t epoch, uint64_t vaddr, uint64_t size) const;
 	void                   EnsureBufferContents(uint64_t vaddr, uint64_t size);
+	// KYTY_ARGS_UPLOAD (live args_upload, default 0): indirect draw arguments the GPU thread is about to read, a small
+	// range the guest wrote and no GPU work did, uploaded into their buffer first, as small CPU-written indices are.
+	void                   EnsureArgsContents(uint64_t vaddr, uint64_t size);
 	// As EnsureBufferContents, for a texel buffer: an image GPU work wrote over the range is copied in (SynchronizeBuffer).
 	void                   EnsureTexelContents(uint64_t vaddr, uint64_t size);
 	// The start of each range shaders read through pointers held by a buffer with the guest's bytes (see the definition).
@@ -489,6 +492,7 @@ private:
 	void HotReport();
 	HotConstants          m_hot;
 	std::atomic<int64_t>* m_hot_switch = nullptr; // (made in the constructor, so a `set` reaches it from the start)
+	std::atomic<int64_t>* m_args_switch = nullptr; // KYTY_ARGS_UPLOAD (made in the constructor, as m_hot_switch)
 	int64_t               m_hot_mode   = 0;
 	bool                  m_hot_scope  = false; // inside HotOpen's scope
 	[[nodiscard]] vk::Buffer UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> copies,
