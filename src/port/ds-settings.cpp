@@ -1755,7 +1755,12 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		env.Default("KYTY_SOMBRAS_PURAS", sp_on ? "2" : "0");
 		env.Default("KYTY_PIEL_PURA", apagada("KYTY_PIEL_PURA") ? "0" : "2"); // (12-11 12:00) ENCENDIDA por defecto (0 diferencias); =0 la apaga
 		if (sp_on && !apagada("KYTY_NATIVO_LIMPIO")) env.Default("KYTY_NATIVO_LIMPIO", "1"); // sin copias propias (obligatorio con lo nativo)
-		if (sp_on && !apagada("KYTY_RENDER_NATIVO")) env.Default("KYTY_RENDER_NATIVO", "1");
+		// (12-11 solo-gancho) Las sombras PURAS NO usan la captura de render-nativo: sus ganchos los pone
+		// demonsSoulsCopy.cpp al cargar el eboot (SombrasPuras::Instalar, antes de la primera captura; log 204256 linea 240
+		// frente a la 2696) y graban por RnEnvio, que se enciende solo con KYTY_SOMBRAS_PURAS=2 (rn-envio.h LeerModo).
+		// La captura (decodificar la DCB de cada cascada en el hilo del juego) y VERIFICAR (buscar cada draw en el render)
+		// eran trabajo duplicado: ya no se encienden con PURAS. KYTY_RN_SOLO_GANCHO=0 vuelve a lo de antes.
+		if (sp_on && apagada("KYTY_RN_SOLO_GANCHO") && !apagada("KYTY_RENDER_NATIVO")) env.Default("KYTY_RENDER_NATIVO", "1");
 	}
 	if (demons && !apagada("KYTY_SOMBRAS_NATIVAS") && (env.Has("KYTY_SOMBRAS_NATIVAS") ? env.Get("KYTY_SOMBRAS_NATIVAS").rfind('1', 0) == 0 : false)) {
 		env.Default("KYTY_RENDER_NATIVO", "1");

@@ -177,6 +177,14 @@ constexpr double PuNsDisp = 2400.0; // ns por dispatch (ejecutor tabla 2435 ns)
 			std::printf("\n");
 			std::fflush(stdout);
 		}
+		if (m == 0) { // (12-11 solo-gancho) con PURAS: ni captura en el hilo del juego ni VERIFICAR en el render
+			const char* sp = std::getenv("KYTY_SOMBRAS_PURAS");
+			if (sp != nullptr && sp[0] == '2')
+				std::printf("[rn-solo-gancho] KYTY_RENDER_NATIVO apagado con sombras PURAS: captura (hilo del juego) 0 us/fot, "
+				            "VERIFICAR (hilo de render) 0 us/fot; sin lineas [render-nativo] RenderShadowCascade "
+				            "(KYTY_RN_SOLO_GANCHO=0 = como antes)\n");
+			std::fflush(stdout);
+		}
 		return m;
 	}
 	return expected;
