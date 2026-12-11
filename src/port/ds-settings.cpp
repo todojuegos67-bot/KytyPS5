@@ -2608,7 +2608,7 @@ constexpr Ps5Values kPs5[] = {
     {"rendimiento", "0", "maximo", "", "standard", "", "alto", "alto", "mitad", "medio", "alto", true, false, true},
     // (12-11, el usuario) Optimizado = los ajustes de Souls ligero / Optimizado 16/8 (su captura): texturas Maximo, sombras
     // cercanas y lejanas Medio, distancia cercana Alto, lejana Ultra, detalle y reflejos Optimizado, IBL Media, teselado Bajo.
-    {"optimizado", "0", "medio", "medio", "high", "ultra", "optimizado", "optimizado", "mitad", "bajo", "normal", true, false, false},
+    {"optimizado", "0", "medio", "alto", "high", "ultra", "optimizado", "optimizado", "mitad", "bajo", "normal", true, false, false},
     {"bajos-recursos", "1", "bajo", "bajo", "low", "ultra", "bajo", "bajo", "baja", "no", "bajo", false, false, false},
 };
 const Ps5Values* Ps5Find(const std::string& id) {
@@ -2877,7 +2877,7 @@ void ApplyPreset(Settings* s, const std::string& preset) {
 		s->texture_reduce    = "0"; // (12-11, el usuario) "o" (Optimizado) dejaba borrosas las texturas de cerca: Maximo (las del juego)
 		s->quality           = "high"; // (12-11, el usuario) Distancia de dibujado cercana en Alto
 		s->shadows           = "medio"; // (12-11) Sombras cercanas Medio
-		s->shadows_far       = "medio"; // (12-11) Sombras lejanas Medio
+		s->shadows_far       = "alto"; // (12-11, el usuario) Sombras lejanas Alto (Medio: bandas de cascada en la muralla)
 		s->draw_far          = "ultra"; // (12-10) Distancia lejana Ultra
 		s->detail            = "optimizado";
 		s->reflections       = "optimizado";
