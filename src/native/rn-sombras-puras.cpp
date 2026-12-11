@@ -60,6 +60,7 @@
 #include "native/rn/rn-sombras-puras.h"
 #include "native/rn/rn-sombras-tex.h"
 #include "native/rn/rn-vs2.h"
+#include "graphics/shader/recompiler/frontend/translate/Translate.h" // (12-11c: TranslatorFeatureSet)
 
 #if __has_include("gpu_blit_shaders/gpu_rn_sombras_spv.h")
 #include "gpu_blit_shaders/gpu_rn_sombras_spv.h"
@@ -699,6 +700,14 @@ bool IniciarVk() {
 	st.stage  = VK_SHADER_STAGE_VERTEX_BIT;
 	st.module = vs;
 	st.pName  = "main";
+	// (12-11c) v_mad/v_mac como los traduce el emulador (spec 0 FUSED de gpu_rn_sombras*.vert): misma posicion bit a bit
+	static VkBool32 fused = 0;
+	fused = (Libs::Graphics::ShaderRecompiler::Frontend::TranslatorFeatureSet() &
+	         Libs::Graphics::ShaderRecompiler::Frontend::TranslatorFeatureUnfusedMad) == 0 ? VK_TRUE : VK_FALSE;
+	static const VkSpecializationMapEntry kSpecFused {0, 0, sizeof(VkBool32)};
+	static VkSpecializationInfo           spec_fused {1, &kSpecFused, sizeof(VkBool32), &fused};
+	st.pSpecializationInfo = &spec_fused;
+	std::printf("[sombras-puras] VS nativo con v_mad/v_mac %s (como la traduccion del emulador)\n", fused ? "FUSIONADOS (fma)" : "SIN FUSIONAR");
 	VkVertexInputBindingDescription      vb {0, 12, VK_VERTEX_INPUT_RATE_VERTEX};
 	VkVertexInputAttributeDescription    va {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0};
 	VkPipelineVertexInputStateCreateInfo vi {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
@@ -775,6 +784,7 @@ bool IniciarVk() {
 			sts[1]        = st;
 			sts[1].stage  = VK_SHADER_STAGE_FRAGMENT_BIT;
 			sts[1].module = fsp;
+			sts[1].pSpecializationInfo = nullptr;
 			const VkVertexInputBindingDescription vbt[2] = {{0, 12, VK_VERTEX_INPUT_RATE_VERTEX}, {1, 4, VK_VERTEX_INPUT_RATE_VERTEX}};
 			VkVertexInputAttributeDescription     vat[2] = {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0}, {1, 1, VK_FORMAT_R16G16_SFLOAT, 0}};
 			VkPipelineVertexInputStateCreateInfo  vit {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};

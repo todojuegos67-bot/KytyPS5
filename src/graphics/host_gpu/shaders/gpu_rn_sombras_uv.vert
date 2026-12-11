@@ -38,6 +38,20 @@ float RtzHalf(float x) {
 	return uintBitsToFloat(floatBitsToUint(x) & 0xFFFFE000u);
 }
 
+// (12-11c) v_mad/v_mac como los traduce el EMULADOR para el draw del juego: FUSED (spec 0) = la traduccion usa fma (almacen
+// de pipelines hecho sin TranslatorFeatureUnfusedMad); si no, producto redondeado y suma, sin fusionar. Asi la posicion
+// sale bit a bit igual que la del juego (verificacion: [sombras-verifica] 0 distintos).
+layout(constant_id = 0) const bool FUSED = false;
+float M(float a, float b, float c) {
+	if (FUSED) {
+		precise float f = fma(a, b, c);
+		return f;
+	}
+	precise float p = a * b;
+	precise float r = p + c;
+	return r;
+}
+
 float C(int byte_offset) {
 	int i = byte_offset >> 2;
 	return camera.c[i >> 2][i & 3];
@@ -55,10 +69,8 @@ void main() {
 		precise float qa = draw.r1.x, qb = draw.r1.y, qc = draw.r1.z;
 		precise float sx = draw.r2.x, sy = draw.r2.y, sz = draw.r2.z;
 		precise float n = qa * qa;           // v_mul v15, v12, v12
-		precise float m1 = qb * qb;          // v_mac v15, v13, v13
-		n = m1 + n;
-		precise float m2 = qc * qc;          // v_mac v15, v14, v14
-		n = m2 + n;
+		n = M(qb, qb, n);          // v_mac v15, v13, v13
+		n = M(qc, qc, n);          // v_mac v15, v14, v14
 		precise float d2 = 2.0 - n;          // v_sub v4, 2.0, v15
 		precise float a16 = 1.0 - n;         // v_sub v16, 1.0, v15
 		precise float r15 = sqrt(d2);        // v_sqrt v15, v4
@@ -75,78 +87,51 @@ void main() {
 		precise float a21 = a16 * a13;
 		precise float a23 = Z * a17;
 		precise float a26 = a16 * a15;
-		precise float p0 = a19 * (-Y);       // v_mac_e64 v24, v19, -v4
-		a24 = p0 + a24;
+		a24 = M(a19, (-Y), a24);       // v_mac_e64 v24, v19, -v4
 		precise float a14 = 2.0 * Z;
 		precise float a27 = a16 * a19;
-		precise float p1 = a17 * (-Y);       // v_mac_e64 v21, v17, -v4
-		a21 = p1 + a21;
-		precise float p2 = a19 * Z;          // v_mac v22, v19, v12
-		a22 = p2 + a22;
+		a21 = M(a17, (-Y), a21);       // v_mac_e64 v21, v17, -v4
+		a22 = M(a19, Z, a22);          // v_mac v22, v19, v12
 		precise float a25 = 1.0 + a24;
-		precise float p3 = a13 * (-X);       // v_mac_e64 v23, v13, -v9
-		a23 = p3 + a23;
+		a23 = M(a13, (-X), a23);       // v_mac_e64 v23, v13, -v9
 		precise float a20 = a16 * a14;
 		precise float b19 = a21 * sz;        // v_mul v19, v21, v11
 		a22 = a22 * sy;                      // v_mul v22, v22, v10
 		a25 = a25 * sz;                      // v_mul v25, v25, v11
 		a23 = 1.0 + a23;
 		precise float b16 = a16 * a17;       // v_mul v16, v16, v17
-		precise float p4 = a14 * X;          // v_mac v26, v14, v9
-		a26 = p4 + a26;
-		precise float p5 = a18 * (-Z);       // v_mac_e64 v27, v18, -v12
-		a27 = p5 + a27;
-		precise float t0 = a25 * z;          // v_mad v18, v25, v2, v8
-		wz = t0 + draw.r0.z;
+		a26 = M(a14, X, a26);          // v_mac v26, v14, v9
+		a27 = M(a18, (-Z), a27);       // v_mac_e64 v27, v18, -v12
+		wz = M(a25, z, draw.r0.z);          // v_mad v18, v25, v2, v8
 		precise float b8 = Y * a15;          // v_mul v8, v4, v15
 		precise float b17 = a23 * sy;        // v_mul v17, v23, v10
 		precise float b11 = a26 * sz;        // v_mul v11, v26, v11
-		precise float t1 = z * a22;          // v_mac v7, v2, v22
-		wy = t1 + draw.r0.y;
-		precise float t2 = y * b19;          // v_mac v18, v1, v19
-		wz = t2 + wz;
-		precise float p6 = a15 * (-X);       // v_mac_e64 v20, v15, -v9
-		a20 = p6 + a20;
+		wy = M(z, a22, draw.r0.y);          // v_mac v7, v2, v22
+		wz = M(y, b19, wz);          // v_mac v18, v1, v19
+		a20 = M(a15, (-X), a20);       // v_mac_e64 v20, v15, -v9
 		precise float b15 = a27 * sx;        // v_mul v15, v27, v5
-		precise float p7 = a13 * Y;          // v_mac v16, v13, v4
-		b16 = p7 + b16;
-		precise float p8 = a14 * (-Z);       // v_mac_e64 v8, v14, -v12
-		b8 = p8 + b8;
-		precise float t3 = b17 * y;          // v_mad v12, v17, v1, v7
-		wy = t3 + wy;
+		b16 = M(a13, Y, b16);          // v_mac v16, v13, v4
+		b8 = M(a14, (-Z), b8);       // v_mac_e64 v8, v14, -v12
+		wy = M(b17, y, wy);          // v_mad v12, v17, v1, v7
 		precise float b9 = a20 * sy;         // v_mul v9, v20, v10
-		precise float t4 = b15 * z;          // v_mad v2, v15, v2, v6
-		wx = t4 + draw.r0.x;
-		precise float t5 = x * b11;          // v_mac v18, v0, v11
-		wz = t5 + wz;
+		wx = M(b15, z, draw.r0.x);          // v_mad v2, v15, v2, v6
+		wz = M(x, b11, wz);          // v_mac v18, v0, v11
 		precise float c11 = b16 * sx;        // v_mul v11, v16, v5
 		b8 = 1.0 + b8;
-		precise float t6 = x * b9;           // v_mac v12, v0, v9
-		wy = t6 + wy;
+		wy = M(x, b9, wy);           // v_mac v12, v0, v9
 		precise float c9 = b8 * sx;          // v_mul v9, v8, v5
-		precise float t7 = y * c11;          // v_mac v2, v1, v11
-		wx = t7 + wx;
-		precise float t8 = c9 * x;           // v_mad v0, v9, v0, v2
-		wx = t8 + wx;
+		wx = M(y, c11, wx);          // v_mac v2, v1, v11
+		wx = M(c9, x, wx);           // v_mad v0, v9, v0, v2
 	} else {
-		wx = draw.r0.z * z;
-		wx = draw.r0.w + wx;
-		precise float t0 = draw.r0.y * y;
-		wx = wx + t0;
-		precise float t1 = draw.r0.x * x;
-		wx = wx + t1;
-		wy = draw.r1.z * z;
-		wy = draw.r1.w + wy;
-		precise float t2 = draw.r1.y * y;
-		wy = wy + t2;
-		precise float t3 = draw.r1.x * x;
-		wy = wy + t3;
-		wz = draw.r2.z * z;
-		wz = draw.r2.w + wz;
-		precise float t4 = draw.r2.y * y;
-		wz = wz + t4;
-		precise float t5 = draw.r2.x * x;
-		wz = wz + t5;
+		wx = M(draw.r0.z, z, draw.r0.w);
+		wx = M(draw.r0.y, y, wx);
+		wx = M(draw.r0.x, x, wx);
+		wy = M(draw.r1.z, z, draw.r1.w);
+		wy = M(draw.r1.y, y, wy);
+		wy = M(draw.r1.x, x, wy);
+		wz = M(draw.r2.z, z, draw.r2.w);
+		wz = M(draw.r2.y, y, wz);
+		wz = M(draw.r2.x, x, wz);
 	}
 	// Camara: s[0:15] = +0xc0, s16/s17 = +0x1c0.
 	float s0 = C(0xc0), s1 = C(0xc4), s2 = C(0xc8), s3 = C(0xcc);
@@ -155,35 +140,21 @@ void main() {
 	float s12 = C(0xf0), s13 = C(0xf4), s14 = C(0xf8), s15 = C(0xfc);
 	float k0 = C(0x1c0), k1 = C(0x1c4);
 	// X = ((s2*wz + s3) + s1*wy) + s0*wx ; W, Y, Z igual con s12..15, s4..7, s8..11
-	precise float X = s2 * wz;
-	X = X + s3;
-	precise float u0 = s1 * wy;
-	X = X + u0;
-	precise float u1 = s0 * wx;
-	X = X + u1;
-	precise float W = s14 * wz;
-	W = W + s15;
-	precise float u2 = s13 * wy;
-	W = W + u2;
-	precise float u3 = s12 * wx;
-	W = W + u3;
-	precise float Y = s6 * wz;
-	Y = Y + s7;
-	precise float u4 = s5 * wy;
-	Y = Y + u4;
-	precise float u5 = s4 * wx;
-	Y = Y + u5;
-	precise float Z = s10 * wz;
-	Z = Z + s11;
-	precise float u6 = s9 * wy;
-	Z = Z + u6;
-	precise float u7 = s8 * wx;
-	Z = Z + u7;
+	precise float X = M(s2, wz, s3);
+	X = M(s1, wy, X);
+	X = M(s0, wx, X);
+	precise float W = M(s14, wz, s15);
+	W = M(s13, wy, W);
+	W = M(s12, wx, W);
+	precise float Y = M(s6, wz, s7);
+	Y = M(s5, wy, Y);
+	Y = M(s4, wx, Y);
+	precise float Z = M(s10, wz, s11);
+	Z = M(s9, wy, Z);
+	Z = M(s8, wx, Z);
 	// v_mac X, k0, W ; v_mac Y, k1, W
-	precise float u8 = k0 * W;
-	X = X + u8;
-	precise float u9 = k1 * W;
-	Y = Y + u9;
+	X = M(k0, W, X);
+	Y = M(k1, W, Y);
 	gl_Position = vec4(X, Y, Z, W); // exp pos0 X, Y, Z, W
 	precise float rx = wx - C(0x2d0);
 	precise float ry = wy - C(0x2d4);
