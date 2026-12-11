@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
@@ -266,6 +267,9 @@ struct MeshPushConstants {
 	uint32_t max_x;
 	uint32_t max_y;
 	uint32_t max_total;
+	uint32_t params_low;
+	uint32_t params_high;
+	uint32_t count;
 };
 
 } // namespace
@@ -274,8 +278,13 @@ MeshIndirectArgs::MeshIndirectArgs(GraphicContext& graphics, CommandScheduler& s
     : m_graphics(graphics),
       m_commands(graphics, scheduler, MemoryUsage::DeviceLocal, 0,
                  vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eIndirectBuffer,
-                 Entries * EntryDwords * sizeof(uint32_t)) {
+                 Entries * EntryDwords * sizeof(uint32_t)),
+      m_params(graphics, scheduler, MemoryUsage::DeviceLocal, 0,
+               vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferDst |
+                   vk::BufferUsageFlagBits::eShaderDeviceAddress,
+               MaxRun * 4u * sizeof(uint32_t)) {
 	SetVulkanObjectNameF(graphics.device, m_commands.Handle(), "Mesh Indirect Commands");
+	SetVulkanObjectNameF(graphics.device, m_params.Handle(), "Mesh Indirect Run Params");
 
 	const vk::DescriptorSetLayoutBinding binding {0, vk::DescriptorType::eStorageBuffer, 1,
 	                                              vk::ShaderStageFlagBits::eCompute, nullptr};
@@ -348,7 +357,7 @@ MeshIndirectArgs::Result MeshIndirectArgs::Convert(const CommandRecorder& comman
 	const MeshPushConstants push {static_cast<uint32_t>(args), static_cast<uint32_t>(args >> 32u),
 	                              entry * EntryDwords, limits.maxMeshWorkGroupCount[0],
 	                              limits.maxMeshWorkGroupCount[1],
-	                              limits.maxMeshWorkGroupTotalCount};
+	                              limits.maxMeshWorkGroupTotalCount, 0u, 0u, 0u};
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_pipeline);
 	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pipeline_layout, 0, 1, &write);
 	command.pushConstants(m_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push),
@@ -364,6 +373,76 @@ MeshIndirectArgs::Result MeshIndirectArgs::Convert(const CommandRecorder& comman
 		                        nullptr, 0, nullptr);
 	}
 	return {m_commands.Handle(), offset};
+}
+
+bool MeshIndirectArgs::OneDispatchEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_MESH_ARGS_ONE_DISPATCH");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled;
+}
+
+uint32_t MeshIndirectArgs::ConvertRun(const CommandRecorder& command, const vk::DeviceAddress* args,
+                                      uint32_t count, Result* results) {
+	if (count == 0u || !m_params.HasDeviceAddress()) {
+		return 0u;
+	}
+	count = std::min(count, MaxRun);
+	// Parameters: source address and output dword per draw, in command order. The update is a
+	// transfer write ordered before the dispatch by the pre barrier (all commands -> compute,
+	// transfer writes included). The previous run's read of these parameters is ordered before
+	// this update by that run's post barrier (compute -> transfer).
+	uint32_t params[MaxRun * 4u];
+	for (uint32_t i = 0; i < count; i++) {
+		const auto entry = m_next;
+		m_next           = (m_next + 1u) % Entries;
+		params[i * 4u + 0u] = static_cast<uint32_t>(args[i]);
+		params[i * 4u + 1u] = static_cast<uint32_t>(args[i] >> 32u);
+		params[i * 4u + 2u] = entry * EntryDwords;
+		params[i * 4u + 3u] = 0u;
+		results[i] = {m_commands.Handle(), vk::DeviceSize {entry} * EntryDwords * sizeof(uint32_t)};
+	}
+	command.updateBuffer(m_params.Handle(), 0, vk::DeviceSize {count} * 4u * sizeof(uint32_t),
+	                     params);
+
+	vk::MemoryBarrier counts_ready {};
+	counts_ready.srcAccessMask = vk::AccessFlagBits::eShaderWrite |
+	                             vk::AccessFlagBits::eTransferWrite |
+	                             vk::AccessFlagBits::eIndirectCommandRead;
+	counts_ready.dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite;
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+	                        vk::PipelineStageFlagBits::eComputeShader, {}, 1, &counts_ready, 0,
+	                        nullptr, 0, nullptr);
+
+	const vk::DescriptorBufferInfo info {m_commands.Handle(), 0, VK_WHOLE_SIZE};
+	vk::WriteDescriptorSet         write {};
+	write.dstBinding      = 0;
+	write.descriptorCount = 1;
+	write.descriptorType  = vk::DescriptorType::eStorageBuffer;
+	write.pBufferInfo     = &info;
+	const auto& limits  = m_graphics.mesh_shader_properties;
+	const auto  address = m_params.BufferDeviceAddress();
+	const MeshPushConstants push {0u, 0u, 0u, limits.maxMeshWorkGroupCount[0],
+	                              limits.maxMeshWorkGroupCount[1],
+	                              limits.maxMeshWorkGroupTotalCount,
+	                              static_cast<uint32_t>(address),
+	                              static_cast<uint32_t>(address >> 32u), count};
+	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_pipeline);
+	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pipeline_layout, 0, 1, &write);
+	command.pushConstants(m_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push),
+	                      &push);
+	command.dispatch((count + 63u) / 64u, 1, 1);
+
+	vk::MemoryBarrier command_ready {};
+	command_ready.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eShaderRead;
+	command_ready.dstAccessMask =
+	    vk::AccessFlagBits::eIndirectCommandRead | vk::AccessFlagBits::eTransferWrite;
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+	                        vk::PipelineStageFlagBits::eDrawIndirect |
+	                            vk::PipelineStageFlagBits::eTransfer,
+	                        {}, 1, &command_ready, 0, nullptr, 0, nullptr);
+	return count;
 }
 
 } // namespace Libs::Graphics

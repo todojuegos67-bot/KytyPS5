@@ -107,12 +107,22 @@ public:
 	[[nodiscard]] Result Convert(const CommandRecorder& command, vk::DeviceAddress args,
 	                             bool pre_barrier = true, bool post_barrier = true);
 
+	// KYTY_MESH_ARGS_ONE_DISPATCH (on unless =0): converts the counts at args[0..count) with one
+	// dispatch (the run's sources and outputs go to a parameter buffer by vkCmdUpdateBuffer),
+	// between the same two barriers as a run of single conversions. Returns how many were
+	// converted (at most MaxRun; 0: the caller converts them one by one). Outside rendering only.
+	[[nodiscard]] uint32_t ConvertRun(const CommandRecorder& command, const vk::DeviceAddress* args,
+	                                  uint32_t count, Result* results);
+	[[nodiscard]] static bool OneDispatchEnabled();
+	static constexpr uint32_t MaxRun = 1024;
+
 private:
 	static constexpr uint32_t Entries     = 4096;
 	static constexpr uint32_t EntryDwords = 4;
 
 	GraphicContext&         m_graphics;
 	Buffer                  m_commands;
+	Buffer                  m_params; // MaxRun entries of 16 bytes (source address, output dword)
 	vk::DescriptorSetLayout m_set_layout      = nullptr;
 	vk::PipelineLayout      m_pipeline_layout = nullptr;
 	vk::Pipeline            m_pipeline        = nullptr;

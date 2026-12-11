@@ -7,7 +7,9 @@
 // command processor reading them (which drained the GPU for each draw). Counts the device cannot
 // run (guest memory not written yet, or stale) draw nothing instead of losing the device.
 
-layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+// KYTY_MESH_ARGS_ONE_DISPATCH: with count != 0, one dispatch converts a whole run: invocation i
+// reads entry i of the run's parameters (source address, output dword).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer DrawArgs {
     uint words[2]; // vertex count, instance count
@@ -23,17 +25,38 @@ layout(push_constant) uniform Push {
     uint  max_x;
     uint  max_y;
     uint  max_total;
+    uvec2 params_address; // run mode: RunEntry[count]
+    uint  count;          // 0: single conversion (invocation 0 only)
 } pc;
 
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer RunEntries {
+    uvec4 entries[]; // source address low/high, output dword, unused
+};
+
 void main() {
-    DrawArgs args = DrawArgs(pc.args_address);
+    uint  index   = gl_GlobalInvocationID.x;
+    uvec2 address = pc.args_address;
+    uint  output_dword = pc.output_dword;
+    if (pc.count == 0u) {
+        if (index != 0u) {
+            return;
+        }
+    } else {
+        if (index >= pc.count) {
+            return;
+        }
+        uvec4 entry  = RunEntries(pc.params_address).entries[index];
+        address      = entry.xy;
+        output_dword = entry.z;
+    }
+    DrawArgs args = DrawArgs(address);
     uint x = args.words[0];
     uint y = args.words[1];
     if (x > pc.max_x || y > pc.max_y || (x != 0u && y > pc.max_total / x)) {
         x = 0u;
         y = 0u;
     }
-    commands[pc.output_dword + 0u] = x;
-    commands[pc.output_dword + 1u] = y;
-    commands[pc.output_dword + 2u] = 1u;
+    commands[output_dword + 0u] = x;
+    commands[output_dword + 1u] = y;
+    commands[output_dword + 2u] = 1u;
 }

@@ -1305,6 +1305,27 @@ static bool ConvertMeshArgsRun(RenderContext& context, MeshIndirectArgs& convert
 	}
 	context.GetCommandScheduler().EndRendering();
 	const auto recorder = buffer.Recorder();
+	if (MeshIndirectArgs::OneDispatchEnabled()) {
+		// KYTY_MESH_ARGS_ONE_DISPATCH: the whole run in one dispatch, between the same barriers.
+		const auto count = static_cast<uint32_t>(
+		    std::min<size_t>(sources.size(), MeshIndirectArgs::MaxRun));
+		std::vector<vk::DeviceAddress> addresses(count);
+		std::vector<MeshIndirectArgs::Result> results(count);
+		for (uint32_t i = 0; i < count; i++) {
+			addresses[i] = sources[i].first->BufferDeviceAddress() + sources[i].second;
+		}
+		if (converter.ConvertRun(recorder, addresses.data(), count, results.data()) == count) {
+			run.converted.clear();
+			run.next = 0;
+			for (uint32_t i = 0; i < count; i++) {
+				run.converted.push_back({run.upcoming[i].packet, run.upcoming[i].args,
+				                         results[i].buffer, results[i].offset});
+			}
+			if (replay_configured) run.generation++;
+			goto run_converted;
+		}
+	}
+	{
 	vk::MemoryBarrier counts_ready {};
 	counts_ready.srcAccessMask = vk::AccessFlagBits::eShaderWrite |
 	                             vk::AccessFlagBits::eTransferWrite |
@@ -1328,6 +1349,8 @@ static bool ConvertMeshArgsRun(RenderContext& context, MeshIndirectArgs& convert
 	recorder.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
 	                         vk::PipelineStageFlagBits::eDrawIndirect, {}, 1, &command_ready, 0,
 	                         nullptr, 0, nullptr);
+	}
+run_converted:
 	run.batches++;
 	run.batched += run.converted.size();
 	run.upcoming.clear();
