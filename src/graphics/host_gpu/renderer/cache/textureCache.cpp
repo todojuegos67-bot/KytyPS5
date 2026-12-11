@@ -97,6 +97,7 @@ std::atomic<uint64_t>& H1TexVmBytes() { // (H1, KYTY_H1_TEX_VM) bytes tomados po
 #include "ram-guard.h"
 #include "native/rn/rn-sombras-puras.h"
 #include "native/rn/rn-limpieza-pura.h" // (limpieza-pura)
+#include "local/sombras-vram.h" // (SOMBRAS-VRAM)
 #include "native/rn/rn-sombras-tex.h"   // (sombras-puras: texturas de los PS de sombra)
 #include "native/rn/rn-escena-pura.h"   // (escena-pura =2)
 
@@ -821,6 +822,7 @@ bool TextureCache::NatTexturaBuscar(const uint32_t* t, void* out_v, uint32_t* fa
 	std::memcpy(d.fields, t, sizeof(d.fields));
 	const uint64_t address = d.Base40();
 	if (address == 0 || address >= TRACKER_ADDRESS_SIZE || !GuestRange {address, 1}.Valid()) return no(::SombrasTex::FNulo);
+	SombrasVram::Marcar(address); // (SOMBRAS-VRAM) la usa una sombra: ni recolector, ni vaciado, ni tex-stream
 	const auto tile = d.TileMode();
 	// (12-09p) 3D: las texturas de viento de los VS 01e5b430 / 51962496 (sombras-puras); la imagen, volumen de la misma
 	// profundidad (ImageInfo del T#: extent.depth = Depth + 1)
@@ -845,7 +847,10 @@ bool TextureCache::NatTexturaBuscar(const uint32_t* t, void* out_v, uint32_t* fa
 		lock.try_lock();
 	}
 	if (!lock.owns_lock()) return no(::SombrasTex::FOcupada);
-	if (!MayStartAt(address) || !m_image_starts.contains(address)) return no(::SombrasTex::FSinImagen);
+	if (!MayStartAt(address) || !m_image_starts.contains(address)) {
+		SombrasVram::c_sin_imagen.fetch_add(1, std::memory_order_relaxed); // (SOMBRAS-VRAM)
+		return no(::SombrasTex::FSinImagen);
+	}
 	// La imagen VIVA muestreada (GuestTexture: solo la lee la GPU), del mismo formato, tamano y con los niveles de la vista.
 	// Varias (alias de otra forma): la de max_mip + 1 niveles y 1 capa; si aun hay mas de una, nada (el draw al juego).
 	ImageId elegida {};
@@ -1165,7 +1170,8 @@ static void GcGpuSuciaPerdida(const Image& image) {
 // expulsable es lo que se puede rehacer igual: texturas subidas desde la RAM del juego.
 static bool GcProtegida(const Image& image) {
 	return image.IsGpuModified() || image.usage.render_target || image.usage.depth_target || image.usage.storage ||
-	       image.usage.video_out || image.info.IsDepth();
+	       image.usage.video_out || image.info.IsDepth() ||
+	       SombrasVram::Es(image.info.data.address); // (SOMBRAS-VRAM) muestreada por un draw de sombra en los ultimos 2 min
 }
 
 // (RT-GRANDE-VIEJO, 11-25) Log 20261125-105844: [vram-desg] RT de 3840x2160 f97 (63 MiB) en arena 0 (paginas GPU del
@@ -1480,6 +1486,7 @@ static uint64_t FlushRamGuard(int level) {
 
 ImageId TextureCache::InsertImage(const ImageInfo& info, bool may_fail) {
 	VramReparto::Created(info); // (VRAM-REPARTO; REUP-FIRMA: con su forma)
+	SombrasVram::Creada(info.data.address, info.data.size); // (SOMBRAS-VRAM) re-subida de una de sombras
 	const Envio1::Scope envio1_new(Envio1::TexNew); // (envio1)
 	auto id = m_slot_images.insert(m_graphics, m_scheduler, info, may_fail);
 	if (info.resources.layers > 1 && info.data.size >= (uint64_t {256} << 20u)) { // (vram8: the [vram8] line)
@@ -1577,6 +1584,7 @@ size_t TextureCache::ReclaimImageMemory(uint64_t bytes, bool all) {
 		m_lru_cache.ForEachItemBelow(m_gc_tick - UnusedTicks, [&](ImageId id) {
 			const auto* owner = m_slot_images.try_get(id);
 			if (owner == nullptr || !owner->registered || owner->depth_id) return false;
+			if (!all && SombrasVram::Protege(owner->info.data.address, owner->info.data.size)) return false; // (SOMBRAS-VRAM)
 			if (!all && VramTope::On() && GcProtegida(*owner)) return false; // (N3-REAL)
 			// (N3-BLOQ) Nativa usada en los ultimos ~30 s: se queda (volveria enseguida).
 			if (!all && VramTope::On() && (owner->IsSparse() || TexNativa::AnyOwned(owner->info.data.address, owner->info.data.End())) &&
@@ -1625,6 +1633,8 @@ size_t TextureCache::ReclaimImageMemory(uint64_t bytes, bool all) {
 	std::erase_if(victims, [&](ImageId id) { return !DetachImage(id); });
 	for (const auto id: twins) victims.push_back(id); // (parked: already out of every index)
 	if (!victims.empty()) {
+		for (const auto id: victims) // (SOMBRAS-VRAM) tiene que quedar en 0
+			if (const auto* v = m_slot_images.try_get(id)) SombrasVram::Expulsada(v->info.data.address, v->info.data.size);
 		m_scheduler.Wait(m_scheduler.CurrentTick());
 		// (Destroyed now, not after RetireImage's operation: the GPU is done with them.)
 		const auto packet = Spec::PacketNow();
@@ -2522,6 +2532,7 @@ void TextureCache::GestorPass(uint64_t tick) {
 		auto*         image = m_slot_images.try_get(id);
 		if (image == nullptr || !image->registered || image->gestor_id != c.id || image->IsSparse() || !GuestTexture(*image) ||
 		    image->SharedWithOthers() || m_lru_cache.TickOf(image->lru_id) + GestorMem::InUseFrames > tick ||
+		    SombrasVram::Protege(image->info.data.address, image->info.data.size) || // (SOMBRAS-VRAM)
 		    (TexNativa::On() && TexNativa::AnyOwned(image->info.data.address, image->info.data.End())) ||
 		    TextureOffload::Overlaps(image->info.data.address, image->info.data.size) ||
 		    HasPendingDownload(image->info.data.address, image->info.data.size)) {
@@ -2530,6 +2541,7 @@ void TextureCache::GestorPass(uint64_t tick) {
 		}
 		const uint64_t size = image->info.data.size;
 		VramReparto::Evicted(image->info, size); // (re-subidas: GestorMem::Resubido)
+		SombrasVram::Expulsada(image->info.data.address, image->info.data.size); // (SOMBRAS-VRAM) tiene que quedar en 0
 		VramSaverAdd(VramEvicted, 1);
 		VramSaverAdd(VramEvictedBytes, size);
 		DeleteImage(id);
@@ -8724,6 +8736,7 @@ void TextureCache::RamSpillPass(uint64_t tick) {
 		}
 		if (TexNativa::AnyOwned(base, end)) { c_violacion++; continue; } // no deberia pasar: se queda
 		VramReparto::Evicted(image->info, j.vram); // la vuelta cuenta como re-subida (VramDrv::g_reup_*; REUP-FIRMA: VRAM ligada)
+		SombrasVram::Expulsada(image->info.data.address, image->info.data.size); // (SOMBRAS-VRAM) tiene que quedar en 0
 		c_dem_n++;
 		c_dem_bytes += bytes;
 		c_dem_vram += j.vram;
@@ -10254,6 +10267,7 @@ void TextureCache::ResVivoPass(uint64_t tick) {
 		n++;
 		bytes += im->info.data.size;
 		VramReparto::Evicted(im->info, im->info.data.size);
+		SombrasVram::Expulsada(im->info.data.address, im->info.data.size); // (SOMBRAS-VRAM) tiene que quedar en 0
 		if (im->IsGpuModified()) im->ClearGpuModified(); // (contenido del tamano viejo: el juego ya lo rehizo; sin descarga)
 		DeleteImage(id);
 		LiveCounters::Add(LiveCounters::GcImageDeletes);
@@ -10356,6 +10370,7 @@ void TextureCache::ResVivoBarrido(uint64_t tick, void* estado) {
 		if (im == nullptr || !im->registered) continue;
 		b.n++, b.bytes += im->info.data.size;
 		VramReparto::Evicted(im->info, im->info.data.size);
+		SombrasVram::Expulsada(im->info.data.address, im->info.data.size); // (SOMBRAS-VRAM) tiene que quedar en 0
 		if (im->IsGpuModified()) im->ClearGpuModified(); // (contenido del tamano viejo: sin descarga)
 		DeleteImage(id);
 		LiveCounters::Add(LiveCounters::GcImageDeletes);
@@ -10436,6 +10451,7 @@ void TextureCache::BossRushSoltarPass(uint64_t tick) {
 		n++;
 		VramSaverAdd(VramEvicted, 1);
 		VramSaverAdd(VramEvictedBytes, img->info.data.size);
+		SombrasVram::Expulsada(img->info.data.address, img->info.data.size); // (SOMBRAS-VRAM) tiene que quedar en 0
 		DeleteImage(id);
 		LiveCounters::Add(LiveCounters::GcImageDeletes);
 	}
@@ -11391,20 +11407,36 @@ void TextureCache::RunGarbageCollector() {
 			const long  m = t != nullptr ? std::atol(t) : 0;
 			return m > 0 ? uint64_t(m) << 20u : ~uint64_t {0} >> 1;
 		}();
-		const uint64_t bud  = std::min(m_graphics.GetTotalMemoryBudget(false), Tope7168);
+		// (TARJETA-ENTERA, 12-11) Con el tope, GetTotalMemoryBudget ya da 7168 (o driver - 256) MENOS lo que usan los otros
+		// procesos en la tarjeta (vma.cpp VramTarjetaLimite): el limite es la tarjeta entera, no solo el proceso.
+		const uint64_t otros = Tope7168 != (~uint64_t {0} >> 1) ? VramTarjetaOtros() : 0;
+		const uint64_t bud  = std::min(m_graphics.GetTotalMemoryBudget(false), Tope7168 - std::min(Tope7168, otros));
 		const uint64_t meta = bud / 100 * 85;
-		vac_sobre = uso > bud || uso > Tope7168 - (uint64_t {256} << 20u);
+		vac_sobre = uso > bud || uso + otros > Tope7168 - (uint64_t {256} << 20u);
 		{
 			static uint64_t t7_ms = 0, t7_max = 0, t7_sobre = 0, t7_n = 0;
-			t7_max = std::max(t7_max, uso), t7_n++;
-			if (uso > Tope7168) t7_sobre++;
+			t7_max = std::max(t7_max, uso + otros), t7_n++;
+			if (uso + otros > Tope7168) t7_sobre++;
 			if (t7_ms == 0) t7_ms = ms;
 			if (ms - t7_ms >= 10000) {
-				std::printf("[vram-7168] uso total real %llu MiB vs 7168 (max 10 s %llu, muestras por encima de 7168 %llu de %llu; "
-				            "presupuesto efectivo %llu)\n",
-				            static_cast<unsigned long long>(uso >> 20u), static_cast<unsigned long long>(t7_max >> 20u),
+				std::printf("[vram-7168] tarjeta entera %llu MiB (proceso %llu + otros %llu) vs 7168 (max 10 s %llu, muestras de la "
+				            "tarjeta por encima de 7168 %llu de %llu; presupuesto efectivo del juego %llu)\n",
+				            static_cast<unsigned long long>((uso + otros) >> 20u), static_cast<unsigned long long>(uso >> 20u),
+				            static_cast<unsigned long long>(otros >> 20u), static_cast<unsigned long long>(t7_max >> 20u),
 				            static_cast<unsigned long long>(t7_sobre), static_cast<unsigned long long>(t7_n),
 				            static_cast<unsigned long long>(bud >> 20u));
+				// (SOMBRAS-VRAM) Lo de las sombras con la VRAM al limite: expulsadas y re-subidas tienen que ser 0.
+				std::printf("[sombras-vram] texturas de sombra vigiladas %llu; EXPULSADAS %llu (%llu MiB) y RE-SUBIDAS %llu (%llu MiB) "
+				            "(tienen que ser 0); protegidas del recolector/vaciado %llu veces (%llu MiB acumulados), de tex-stream %llu peticiones; "
+				            "T# de sombra sin imagen en la cache %llu\n",
+				            static_cast<unsigned long long>(SombrasVram::c_marcadas.load()), static_cast<unsigned long long>(SombrasVram::c_expulsadas.load()),
+				            static_cast<unsigned long long>(SombrasVram::c_expulsadas_bytes.load() >> 20u),
+				            static_cast<unsigned long long>(SombrasVram::c_resubidas.load()),
+				            static_cast<unsigned long long>(SombrasVram::c_resubidas_bytes.load() >> 20u),
+				            static_cast<unsigned long long>(SombrasVram::c_gc_protegidas.load()),
+				            static_cast<unsigned long long>(SombrasVram::c_gc_protegidas_bytes.load() >> 20u),
+				            static_cast<unsigned long long>(SombrasVram::c_ts_protegidas.load()),
+				            static_cast<unsigned long long>(SombrasVram::c_sin_imagen.load()));
 				std::fflush(stdout);
 				t7_ms = ms, t7_max = 0, t7_sobre = 0, t7_n = 0;
 			}
@@ -11622,6 +11654,9 @@ void TextureCache::RunGarbageCollector() {
 	std::vector<ImageId> rtg_ids; // (RT-GRANDE-VIEJO)
 	m_lru_cache.ForEachItemBelow(tick - stale_ticks, [&](ImageId id) {
 		const auto* owner = m_slot_images.try_get(id);
+		// (SOMBRAS-VRAM) Lo que muestrean las sombras no sale por ninguna ruta (con o sin tope; el cambio de mundo si)
+		if (!mundo && owner != nullptr && owner->registered && SombrasVram::Protege(owner->info.data.address, owner->info.data.size))
+			return false;
 		if (proteger && owner != nullptr && owner->registered && GcProtegida(*owner)) { // (N3-REAL) RT/profundidad/GPU
 			// (RT-GRANDE-VIEJO) Excepcion: un RT de color grande fuera de las arenas sin usar >= RtGrandeTicks sale CON su
 			// descarga a la RAM del juego (si se vuelve a usar se rehace con sus bytes exactos, no con datos viejos).
@@ -11777,6 +11812,7 @@ void TextureCache::RunGarbageCollector() {
 			}
 		}
 		VramReparto::Evicted(owner->info, (owner->IsSparse() && SparseIsPerLevel(owner->backing)) ? SparseBoundBytes(owner->backing) : owner->info.data.size); // (VRAM-REPARTO; REUP-FIRMA: lo ligado real)
+		SombrasVram::Expulsada(owner->info.data.address, owner->info.data.size); // (SOMBRAS-VRAM) tiene que quedar en 0
 		{ // (N3-REAL) que tipo se expulsa
 			const bool offl = evict_last && TextureOffload::Overlaps(owner->info.data.address, owner->info.data.size);
 			(ev_nativa ? VramDrv::g_ev_nat : offl ? VramDrv::g_ev_offl : VramDrv::g_ev_tex)
