@@ -89,6 +89,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -2638,19 +2639,28 @@ struct Tarde {
 	const uint32_t*                    ancla = nullptr;
 	std::atomic<bool>                  foto_hecha {false};
 	uint64_t                           foto_ns = 0;
+	std::atomic<int>                   prep {0}; // (12-11n) 0 libre, 1 el hilo de ayuda en ello, 2 listo, 3 tomado por el ancla
 };
 // (12-11k) KYTY_SOMBRAS_HILO=1 (apagado): PASO 1, medir. Al enviar la DCB se fotografia lo que el ancla relee; en el
 // ancla se compara (igual / cambiado). Si es definitivo al enviar, el PASO 2 (un hilo de ayuda que lo prepara y graba
 // entre el envio y el ancla) tiene sentido; si no, no.
-static bool HiloOn() {
-	static const bool on = [] { const char* v = std::getenv("KYTY_SOMBRAS_HILO"); return v != nullptr && v[0] == '1'; }();
-	return on;
+// (12-11n) =2: PASO 2, un hilo de ayuda lee (filas, PS, rango y base de indices) entre el envio y el ancla; en el envio
+// solo se encola (nada se lee en el hilo del juego). ObtainBuffer y la grabacion siguen en el ancla (la cache es del hilo
+// de render). Lo no listo o tomado se hace en el ancla como siempre.
+static int HiloModo() {
+	static const int m = [] { const char* v = std::getenv("KYTY_SOMBRAS_HILO"); return v == nullptr ? 0 : v[0] == '1' ? 1 : v[0] == '2' ? 2 : 0; }();
+	return m;
 }
+static bool HiloOn() { return HiloModo() != 0; }
 std::mutex               g_hilo_mx;
 std::vector<Tarde*>      g_hilo_pend; // (con ancla, aun sin fotografiar; se quitan al fotografiar o al soltar la Tarde)
 std::atomic<uint64_t>    g_hilo_c[4][2] {}; // [fila, ps, rango, ib][igual, cambiado] envio -> ancla
 std::atomic<uint64_t>    g_hilo_sin_envio {0}, g_hilo_con_envio {0}, g_hilo_us_envio_ancla {0};
 std::atomic<uint64_t>    g_hilo_ns_lectura {0};
+std::deque<Tarde*>       g_hilo_cola; // (=2) enviadas, para el hilo de ayuda
+std::condition_variable  g_hilo_cv;
+std::atomic<uint64_t>    g_hilo_listas[2] {}, g_hilo_ns[2] {}; // [en el momento, preparadas]
+std::atomic<uint64_t>    g_hilo_ns_ayuda {0};
 void LeerFoto(const Dib& d, Tarde::Foto& o) {
 	if (d.fila != 0) {
 		uint32_t raw[11] {};
@@ -2688,6 +2698,11 @@ void AlEnviarDcb(uint64_t addr, uint32_t dw) {
 			} else
 				++i;
 		}
+		if (HiloModo() == 2) { // (12-11n) solo encolar: nada se lee en el hilo del juego
+			for (Tarde* t: mias) g_hilo_cola.push_back(t);
+			if (!mias.empty()) g_hilo_cv.notify_one();
+			return;
+		}
 		const uint64_t t0 = RnEnvio::AhoraNs();
 		for (Tarde* t: mias) { // (bajo el cerrojo: TardeSoltar no la puede borrar mientras)
 			t->fotos.assign(t->dib.size(), {});
@@ -2716,34 +2731,54 @@ void CompararFoto(Tarde* t) {
 		if (a.ib && e.ib) g_hilo_c[3][a.ibase != e.ibase ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
 	}
 }
+void HiloAyuda() {
+	for (;;) {
+		Tarde* t = nullptr;
+		{
+			std::unique_lock lk(g_hilo_mx);
+			g_hilo_cv.wait(lk, [] { return !g_hilo_cola.empty(); });
+			t = g_hilo_cola.front();
+			g_hilo_cola.pop_front();
+			int e = 0;
+			if (!t->prep.compare_exchange_strong(e, 1)) continue; // (el ancla ya la tomo; bajo el cerrojo: viva)
+		}
+		const uint64_t t0 = RnEnvio::AhoraNs();
+		t->fotos.assign(t->dib.size(), {});
+		for (size_t i = 0; i < t->dib.size(); ++i) LeerFoto(t->dib[i], t->fotos[i]);
+		g_hilo_ns_ayuda.fetch_add(RnEnvio::AhoraNs() - t0, std::memory_order_relaxed);
+		t->prep.store(2, std::memory_order_release);
+	}
+}
 void TardeSoltar(void* p) {
 	auto* t = static_cast<Tarde*>(p);
 	if (HiloOn()) {
-		std::lock_guard lk(g_hilo_mx);
-		g_hilo_pend.erase(std::remove(g_hilo_pend.begin(), g_hilo_pend.end(), t), g_hilo_pend.end());
+		{
+			std::lock_guard lk(g_hilo_mx);
+			g_hilo_pend.erase(std::remove(g_hilo_pend.begin(), g_hilo_pend.end(), t), g_hilo_pend.end());
+			g_hilo_cola.erase(std::remove(g_hilo_cola.begin(), g_hilo_cola.end(), t), g_hilo_cola.end());
+		}
+		while (t->prep.load(std::memory_order_acquire) == 1) std::this_thread::yield(); // (el hilo de ayuda la esta leyendo)
 	}
 	for (uint64_t f: t->fichas) PielSombras::Soltar(f);
 	delete t;
 }
 // Hilo de render, en el ancla de la lista (tras el compute de skinning de este fotograma en la DCB). true: grabo draws.
-bool GrabarTarde(void* p, VkCommandBuffer cb) {
+bool GrabarTardeCuerpo(void* p, VkCommandBuffer cb, bool listo) {
 	auto*       t = static_cast<Tarde*>(p);
 	const auto& D = RnEnvio::D();
 	bool        hay = false;
-	if (HiloOn()) {
-		{
-			std::lock_guard lk(g_hilo_mx); // (si no se envio, ya no se espera la foto)
-			g_hilo_pend.erase(std::remove(g_hilo_pend.begin(), g_hilo_pend.end(), t), g_hilo_pend.end());
-		}
-		CompararFoto(t);
-	}
 	for (Dib& d: t->dib) {
-		uint64_t b = 0, o = 0;
+		uint64_t           b  = 0, o = 0;
+		const size_t       di = static_cast<size_t>(&d - t->dib.data());
+		const Tarde::Foto* pf = listo && di < t->fotos.size() ? &t->fotos[di] : nullptr; // (12-11n) preparado por el hilo de ayuda
 		if (d.fila != 0) { // (12-11d) la fila de instancia de AHORA (la que el emulador acaba de usar en el draw del juego)
 			float    f[12] {};
 			uint32_t raw[11] {};
 			bool     ok = false;
-			if (d.cuat) {
+			if (pf != nullptr) {
+				ok = pf->fila;
+				std::memcpy(f, pf->f, sizeof(f));
+			} else if (d.cuat) {
 				if ((ok = LeeN(raw, d.fila, sizeof(raw)))) {
 					std::memcpy(&f[0], &raw[0], 12);
 					for (uint32_t q = 0; q < 3; ++q) f[4 + q] = HalfAFloat(raw[4 + q]), f[8 + q] = HalfAFloat(raw[8 + q]);
@@ -2804,7 +2839,7 @@ bool GrabarTarde(void* p, VkCommandBuffer cb) {
 			float    f[12] {};
 			uint32_t fl = 0;
 			bool     ru = false, al = false;
-			if (PsParams(kPsTex[d.ps_tx], d.ps_pk, d.ps_cam, f, fl, ru, al)) {
+			if (pf != nullptr ? (pf->ps && (std::memcpy(f, pf->p, sizeof(f)), true)) : PsParams(kPsTex[d.ps_tx], d.ps_pk, d.ps_cam, f, fl, ru, al)) {
 				const bool cambio = std::memcmp(f, &d.push[16], sizeof(f)) != 0;
 				g_ps_ancla[cambio ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
 				std::memcpy(&d.push[16], f, sizeof(f));
@@ -2821,7 +2856,7 @@ bool GrabarTarde(void* p, VkCommandBuffer cb) {
 		}
 		if (d.drw != 0) { // (12-11g) rango de indices de AHORA
 			uint32_t ini = 0, cue = 0;
-			if (Lee(ini, d.drw + 0x38) && Lee(cue, d.drw + 0x3c)) {
+			if (pf != nullptr ? (pf->rango && (ini = pf->ini, cue = pf->cue, true)) : (Lee(ini, d.drw + 0x38) && Lee(cue, d.drw + 0x3c))) {
 				const bool cambio = ini != d.inicio || cue != d.cuenta;
 				g_rango_ancla[cambio ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
 				if (cambio && (uint64_t {ini} + cue) * d.isz > d.e_ibytes && d.e_ibytes != 0) {
@@ -2834,8 +2869,9 @@ bool GrabarTarde(void* p, VkCommandBuffer cb) {
 		}
 		if (d.cmesh != 0 && d.e_ib != 0) { // (12-11g) base de indices de AHORA
 			uint32_t i0 = 0, i1 = 0;
-			if (Lee(i0, d.cmesh + 8) && Lee(i1, d.cmesh + 12)) {
-				const uint64_t ib = uint64_t {i0} | (uint64_t {i1 & 0xffffu} << 32u);
+			const bool okb = pf != nullptr ? pf->ib : (Lee(i0, d.cmesh + 8) && Lee(i1, d.cmesh + 12));
+			if (okb) {
+				const uint64_t ib = pf != nullptr ? pf->ibase : (uint64_t {i0} | (uint64_t {i1 & 0xffffu} << 32u));
 				g_ib_ancla[ib != d.e_ib ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
 				d.e_ib = ib;
 			}
@@ -2942,6 +2978,34 @@ bool GrabarTarde(void* p, VkCommandBuffer cb) {
 	}
 	D.vkCmdEndRendering(cb);
 	return true;
+}
+
+// (12-11n) Llamada del ancla: con KYTY_SOMBRAS_HILO=2 usa lo que preparo el hilo de ayuda si ya esta (estado 2); si no
+// (0: nadie empezo -> 3, tomado aqui; 1: el hilo esta en ello -> no se espera), lo de siempre en el momento.
+bool GrabarTarde(void* p, VkCommandBuffer cb) {
+	auto*          t  = static_cast<Tarde*>(p);
+	const uint64_t t0 = RnEnvio::AhoraNs();
+	bool           listo = false;
+	if (HiloOn()) {
+		{
+			std::lock_guard lk(g_hilo_mx); // (si no se envio, ya no se espera)
+			g_hilo_pend.erase(std::remove(g_hilo_pend.begin(), g_hilo_pend.end(), t), g_hilo_pend.end());
+			g_hilo_cola.erase(std::remove(g_hilo_cola.begin(), g_hilo_cola.end(), t), g_hilo_cola.end());
+		}
+		if (HiloModo() == 1) {
+			CompararFoto(t);
+		} else {
+			int e = 0;
+			if (!t->prep.compare_exchange_strong(e, 3)) listo = e == 2;
+		}
+	}
+	const bool r  = GrabarTardeCuerpo(p, cb, listo);
+	const uint64_t ns = RnEnvio::AhoraNs() - t0;
+	if (HiloModo() == 2) {
+		g_hilo_listas[listo ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+		g_hilo_ns[listo ? 1 : 0].fetch_add(ns, std::memory_order_relaxed);
+	}
+	return r;
 }
 
 // Graba la lista ENTERA de un tiron (como el hibrido en OnClose). nullptr: no se pudo (nada grabado; lo dibuja el juego).
@@ -3496,7 +3560,16 @@ void Informe() {
 		std::printf("[sombras-puras] (12-11d) filas de instancia releidas en el ancla: iguales %llu, CAMBIADAS desde el gancho %llu "
 		            "(cambiadas = el juego reescribio la fila entre su job y el draw: antes el nativo usaba la vieja)\n",
 		            static_cast<unsigned long long>(g_filas_ancla[0].load()), static_cast<unsigned long long>(g_filas_ancla[1].load()));
-		if (HiloOn()) {
+		if (HiloModo() == 2) {
+			const uint64_t n0 = g_hilo_listas[0].load(), n1 = g_hilo_listas[1].load();
+			std::printf("[sombras-hilo] (12-11n) HILO DE AYUDA: listas del ancla ya PREPARADAS %llu, hechas en el MOMENTO %llu | ancla "
+			            "por lista: preparada %.1f us, en el momento %.1f us | lectura en el hilo de ayuda %.3f ms en total\n",
+			            static_cast<unsigned long long>(n1), static_cast<unsigned long long>(n0),
+			            n1 == 0 ? 0.0 : static_cast<double>(g_hilo_ns[1].load()) / 1e3 / static_cast<double>(n1),
+			            n0 == 0 ? 0.0 : static_cast<double>(g_hilo_ns[0].load()) / 1e3 / static_cast<double>(n0),
+			            static_cast<double>(g_hilo_ns_ayuda.load()) / 1e6);
+		}
+		if (HiloModo() == 1) {
 			const auto C = [](int k, int j) { return static_cast<unsigned long long>(g_hilo_c[k][j].load()); };
 			const uint64_t ce = g_hilo_con_envio.load();
 			std::printf("[sombras-hilo] (12-11k) ENVIO -> ANCLA: listas fotografiadas al enviar %llu, sin foto %llu | de media %.0f us "
@@ -3722,7 +3795,8 @@ void Instalar() {
 	int                     esperado = 0;
 	if (!hecho.compare_exchange_strong(esperado, 1)) return;
 	AbMemGpu::g_muestra.store(&MuestraMem, std::memory_order_release);
-	if (HiloOn()) SombrasPurasEnvio::g_fn.store(&AlEnviarDcb, std::memory_order_release); // (12-11k) // (12-11: RAM/VRAM por ventana de [convar-ab])
+	if (HiloOn()) SombrasPurasEnvio::g_fn.store(&AlEnviarDcb, std::memory_order_release); // (12-11k)
+	if (HiloModo() == 2) std::thread(&HiloAyuda).detach(); // (12-11n) // (12-11: RAM/VRAM por ventana de [convar-ab])
 	g_modo = LeerModo();
 	if (g_modo == 0) {
 		std::printf("[sombras-puras] apagado (KYTY_SOMBRAS_PURAS=1 lectura, =2 dibujo nativo)\n");
