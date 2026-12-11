@@ -389,7 +389,7 @@ void ApplyLowRamDefaults() {
 				SetDefault("KYTY_DRV_SIN_CACHE_TABLA", "1", &pp);
 				SetDefault("KYTY_PREFETCH_SOLTAR", "1", &pp);
 				SetDefault("KYTY_WARMUP_SOLTAR", "1", &pp);
-				if (vram_peq) { SetDefault("KYTY_VRAM_BUF_MIB", "16", &pp); SetDefault("KYTY_STAGING_VRAM_MIB", "16", &pp); SetDefault("KYTY_VRAM_BUF", "1", &pp); } // (12-11) anillos propios del emulador mas pequenos: -160..176 MiB
+				if (vram_peq) SetDefault("KYTY_VRAM_BUF_MIB", "16", &pp); // (12-11) staging 16 y VRAM_BUF=1 quitados por defecto: espera de subida de 120 ms en juego (log 080135)
 				std::printf("[pc-peq] PC pequeno (RAM %s, tarjeta simulada %llu MiB%s): ahorros de memoria encendidos: %s\n",
 				            LowRam() ? "<= 20 GB" : "> 20 GB", sv_mib, forzado != nullptr ? ", KYTY_PC_PEQ=1" : "",
 				            pp.empty() ? "todos ya fijados por el entorno" : pp.c_str());
