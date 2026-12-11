@@ -49,6 +49,7 @@ void KYTY_SYSV_ABI Hook(int pad, int stick, int ax, int ay, int mag, float x, fl
 	if (pad != g_pad || pad < 0 || pad >= 4 || ax < 0 || ay < 0 || mag < 0 || ax >= 0x30 || ay >= 0x30 || mag >= 0x30) {
 		return;
 	}
+	InputDevice::g_post_calls.fetch_add(1, std::memory_order_relaxed);
 	const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
 	                        std::chrono::steady_clock::now().time_since_epoch())
 	                        .count();
@@ -77,6 +78,7 @@ void KYTY_SYSV_ABI Hook(int pad, int stick, int ax, int ay, int mag, float x, fl
 	e[ax]   = sx;
 	e[ay]   = sy;
 	e[mag]  = std::min(m, g_max);
+	InputDevice::g_post_writes.fetch_add(1, std::memory_order_relaxed);
 }
 
 } // namespace
@@ -91,8 +93,10 @@ void OnModuleLoaded(const char* name, uint64_t base, uint64_t size) {
 void InstallOnce() {
 	if (g_tried.load(std::memory_order_relaxed) || g_tried.exchange(true)) return;
 	const char* on = std::getenv("KYTY_WOLV_MOUSE_POSTDZ");
-	if (on != nullptr && on[0] == '0') {
-		std::printf("[mouse-postdz] apagado (KYTY_WOLV_MOUSE_POSTDZ=0): raton como stick virtual\n");
+	// Off by default since 5ccbb63: with it on the camera did not move with the mouse on the user's PC (no data
+	// that the game reads these floats); KYTY_WOLV_MOUSE_POSTDZ=1 tries it again.
+	if (on == nullptr || on[0] != '1') {
+		std::printf("[mouse-postdz] apagado (por defecto; KYTY_WOLV_MOUSE_POSTDZ=1 lo prueba): raton como stick virtual\n");
 		return;
 	}
 	const char* kbm = std::getenv("KYTY_WOLV_KBM");

@@ -613,6 +613,35 @@ KbmMouse g_kbm;
 
 constexpr int KBM_SAMPLE_MS = 4;
 
+// [mouse] diagnostics: one line every 2 s while there is keyboard / mouse activity (or the capture is refused).
+struct KbmStats {
+	uint64_t next_ms = 0;
+	uint32_t motion = 0, motion_nz = 0, keys = 0, stick_out = 0;
+	float    last_sx = 0, last_sy = 0;
+	uint64_t calls0 = 0, writes0 = 0;
+};
+KbmStats g_kst;
+
+void KbmStatsTick(uint64_t now_ms, bool want) {
+	if (now_ms < g_kst.next_ms) return;
+	const bool any = g_kst.motion != 0 || g_kst.keys != 0;
+	if (g_kst.next_ms != 0 && any) {
+		const uint64_t c = InputDevice::g_post_calls.load(std::memory_order_relaxed);
+		const uint64_t w = InputDevice::g_post_writes.load(std::memory_order_relaxed);
+		std::printf("[mouse] capturado=%s quiere=%s eventos/s=%u (con movimiento %u) teclas/s=%u dispositivo=%d (3=teclado) "
+		            "stick virtual/s=%u ultimo=(%.2f,%.2f) gancho=%s llamadas/s=%llu escrituras/s=%llu\n",
+		            g_kbm.captured ? "si" : "no", want ? "si" : "no", g_kst.motion / 2, g_kst.motion_nz / 2, g_kst.keys / 2,
+		            InputDevice::Active(), g_kst.stick_out / 2, g_kst.last_sx, g_kst.last_sy,
+		            InputDevice::PostDzActive() ? "activo" : "no", static_cast<unsigned long long>((c - g_kst.calls0) / 2),
+		            static_cast<unsigned long long>((w - g_kst.writes0) / 2));
+		std::fflush(stdout);
+	}
+	g_kst.calls0  = InputDevice::g_post_calls.load(std::memory_order_relaxed);
+	g_kst.writes0 = InputDevice::g_post_writes.load(std::memory_order_relaxed);
+	g_kst.motion = g_kst.motion_nz = g_kst.keys = g_kst.stick_out = 0;
+	g_kst.next_ms = now_ms + 2000;
+}
+
 float KbmEnvF(const char* name, float def) {
 	const char* v = std::getenv(name);
 	if (v == nullptr || v[0] == '\0') return def;
@@ -663,6 +692,9 @@ void KbmSample(uint64_t now_ns) {
 	}
 	KbmStick(sx, sy);
 	g_kbm.output = true;
+	g_kst.stick_out++;
+	g_kst.last_sx = sx;
+	g_kst.last_sy = sy;
 }
 
 bool KbmWantCapture(SDL_Window* window) {
@@ -687,6 +719,11 @@ void KbmSetCapture(SDL_Window* window, bool on) {
 			g_kbm.output = false;
 		}
 		LOGF("(kbm) mouse %s\n", on ? "captured" : "released");
+		std::printf("[mouse] capturado=%s\n", on ? "si" : "no");
+		std::fflush(stdout);
+	} else {
+		static int fails = 0;
+		if (fails++ < 5) std::printf("[mouse] no se pudo %s el raton: %s\n", on ? "capturar" : "soltar", SDL_GetError());
 	}
 }
 
@@ -741,6 +778,7 @@ void HostInputKey(int key_code, bool down) {
 	if (InputDevice::g_rebinding.load(std::memory_order_relaxed)) return;
 	if (KbmOn()) {
 		if (down) InputDevice::SetActive(InputDevice::kKeyboard);
+		if (down) g_kst.keys++;
 		KbmPress(static_cast<SDL_Keycode>(key_code), 0, down);
 		return;
 	}
@@ -792,6 +830,10 @@ bool HostInputMouseWheel(int y) {
 }
 
 void HostInputMouseMotion(float dx, float dy) {
+	if (KbmOn()) {
+		g_kst.motion++;
+		if (dx != 0 || dy != 0) g_kst.motion_nz++;
+	}
 	if (!KbmOn() || !g_kbm.captured) return;
 	if (dx != 0 || dy != 0) InputDevice::SetActive(InputDevice::kKeyboard);
 	g_kbm.acc_x += dx;
@@ -804,7 +846,9 @@ void HostInputMouseMotion(float dx, float dy) {
 
 bool HostInputWaitEvent(SDL_Event* event) {
 	if (KbmOn() || g_kbm.captured) {
-		KbmSetCapture(g_mouse_window, KbmWantCapture(g_mouse_window) && !g_mouse.enabled);
+		const bool want = KbmWantCapture(g_mouse_window) && !g_mouse.enabled;
+		KbmSetCapture(g_mouse_window, want);
+		KbmStatsTick(SDL_GetTicks(), want);
 		int        timeout = -1;
 		const auto now     = SDL_GetTicks();
 		for (int i = 0; i < 2; i++) {

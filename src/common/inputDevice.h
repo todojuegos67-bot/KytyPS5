@@ -47,6 +47,9 @@ inline std::atomic<bool>  g_postdz_on {false};
 inline std::atomic<bool>  g_mouse_captured {false};
 inline std::atomic<float> g_post_dx {0.0f};
 inline std::atomic<float> g_post_dy {0.0f};
+// Diagnostics ([mouse] lines): hook calls for the player's pad and hook writes.
+inline std::atomic<uint64_t> g_post_calls {0};
+inline std::atomic<uint64_t> g_post_writes {0};
 inline void AddPost(std::atomic<float>& a, float v) {
 	float cur = a.load(std::memory_order_relaxed);
 	while (!a.compare_exchange_weak(cur, cur + v, std::memory_order_relaxed)) {
