@@ -2236,24 +2236,32 @@ void Parpadeo8Check(uint64_t table, uint64_t bits_at, uint64_t mask2_at, uint64_
 }
 // (cull-anterior, KYTY_CULL_ANTERIOR=1: local/cull-anterior.h) Ruta A de 0xa1f290: los bits de N-1 de esta clave en vez de
 // esperar a la GPU por los de N. True: servido (la fila apunta a la copia; el juego no espera). False: camino de hoy.
-bool CullAnteriorServir(CullAnterior::Entry& e, uint64_t row_slot, uint64_t bits_at, uint64_t table, uint64_t mesh, uint32_t words) {
+// (12-11 v2, PARPADEO) La v1 decidia "mismo fotograma" por la direccion del bloque de vista (view+0x58); el arena la REPITE
+// entre fotogramas: en el log 20261211-030532-338, 302344 llamadas - 58098 servidas - 161092 por el camino de hoy = ~83K
+// llamadas devolvieron "servido" SIN poner la copia y SIN asentar: el juego leyo bits de la GPU sin traer (bytes viejos)
+// => parpadeo. Ahora el fotograma se reconoce por lo que hay en la fila: nuestro puntero (ya servido en este fotograma)
+// o el del juego (fotograma nuevo). Y la captura ya no mira la fila de la tabla vieja (siempre reescrita: 55K "fila
+// cambiada" = sin cobertura): solo el tick de GPU de N y que ninguna pagina la reutilizara otro bufer despues.
+bool CullAnteriorServir(CullAnterior::Entry& e, uint64_t row_slot, uint64_t bits_at, uint64_t mesh, uint32_t words) {
 	namespace Mem = Libs::LibKernel::Memory;
 	auto& c = CullAnterior::C();
 	std::lock_guard lk(e.m);
-	if (e.table_now == table) return e.served_now; // (otra llamada de la misma clave en este fotograma: lo mismo)
-	e.table_now = table, e.served_now = false;
+	if (e.served_ptr != 0 && bits_at == e.served_ptr) { // (la fila ya apunta a nuestra copia: este fotograma, servido)
+		c.repeat.fetch_add(1, std::memory_order_relaxed);
+		return true;
+	}
+	if (e.served_ptr == 0 && e.seen_bits != 0 && bits_at == e.seen_bits) return false; // (mismo fotograma, camino de hoy)
+	// Fotograma nuevo para esta clave.
+	e.served_ptr = 0, e.seen_bits = bits_at;
+	const uint64_t ep = CullAnterior::g_epoch.load(std::memory_order_relaxed);
 	// 1) Captura de los bits del fotograma servido antes (sin esperar: solo si su GPU ya acabo).
 	if (e.p_at != 0) {
 		const uint64_t at = e.p_at;
 		e.p_at = 0;
-		uint64_t row_now = 0;
 		if (!CullAnterior::TickDone(e.p_tick)) {
 			c.not_done.fetch_add(1, std::memory_order_relaxed);
 			e.have = false;
-		} else if (!GuestRead(e.p_row, &row_now) || row_now != e.p_row_value) {
-			c.row_changed.fetch_add(1, std::memory_order_relaxed);
-			e.have = false;
-		} else if (at == bits_at || CullAnterior::PagesReused(at, uint64_t {words} * 8u, e.p_table)) {
+		} else if (at == bits_at || CullAnterior::PagesReused(at, uint64_t {words} * 8u, e.p_epoch)) {
 			c.reused.fetch_add(1, std::memory_order_relaxed);
 			e.have = false;
 		} else {
@@ -2261,7 +2269,7 @@ bool CullAnteriorServir(CullAnterior::Entry& e, uint64_t row_slot, uint64_t bits
 			(void)Mem::RaizSettleRange(at, uint64_t {words} * 8u, Raiz::SettleChunkBits, 1);
 			if (Mem::ReadFaults(at, uint64_t {words} * 8u)) (void)Mem::TryReadbackRange(at, uint64_t {words} * 8u);
 			if (!Mem::ReadFaults(at, uint64_t {words} * 8u) && Common::GuardedCopy(cap.data(), reinterpret_cast<const void*>(at), uint64_t {words} * 8u) == 0) {
-				CullAnterior::Store(e, c, cap.data(), words, mesh, e.p_table);
+				CullAnterior::Store(e, c, cap.data(), words, mesh, e.p_epoch);
 				c.captured.fetch_add(1, std::memory_order_relaxed);
 			} else {
 				c.cap_fail.fetch_add(1, std::memory_order_relaxed);
@@ -2269,13 +2277,14 @@ bool CullAnteriorServir(CullAnterior::Entry& e, uint64_t row_slot, uint64_t bits
 			}
 		}
 	}
-	// 2) Servir la copia (de un bloque de vista anterior, misma malla y trozos).
+	// 2) Servir la copia (misma malla y trozos).
 	if (!e.have) {
 		c.no_copy.fetch_add(1, std::memory_order_relaxed);
 		return false;
 	}
-	if (e.mesh != mesh || e.words != words || e.copy_table == table) {
+	if (e.mesh != mesh || e.words != words) {
 		c.mismatch.fetch_add(1, std::memory_order_relaxed);
+		e.have = false;
 		return false;
 	}
 	const uint64_t host = reinterpret_cast<uint64_t>(e.copy[e.cur].get());
@@ -2285,23 +2294,28 @@ bool CullAnteriorServir(CullAnterior::Entry& e, uint64_t row_slot, uint64_t bits
 		c.cap_fail.fetch_add(1, std::memory_order_relaxed);
 		return false;
 	}
-	e.p_at = bits_at, e.p_table = table, e.p_row = row_slot, e.p_row_value = host;
+	e.p_at = bits_at, e.p_epoch = ep;
 	e.p_tick = CullAnterior::g_tick.load(std::memory_order_acquire); // (>= el tick del cull de este fotograma: su etiqueta ya se tradujo)
-	e.served_now = true;
+	e.served_ptr = host;
+	CullAnterior::NoteShown(e, c, e.copy[e.cur].get(), words);
 	c.served.fetch_add(1, std::memory_order_relaxed);
 	return true;
 }
-// Tras el asentado del camino de hoy: los bits de N (ya legibles) como copia para N+1.
-void CullAnteriorGuardar(CullAnterior::Entry& e, uint64_t bits_at, uint64_t table, uint64_t mesh, uint32_t words) {
+// Tras el asentado del camino de hoy: los bits de N (ya legibles) como copia para N+1 (y lo que el juego vio).
+void CullAnteriorGuardar(CullAnterior::Entry& e, uint64_t bits_at, uint64_t mesh, uint32_t words) {
 	auto& c = CullAnterior::C();
 	thread_local std::array<uint64_t, CullAnterior::MaxWords> cur {};
 	if (Libs::LibKernel::Memory::ReadFaults(bits_at, uint64_t {words} * 8u) ||
 	    Common::GuardedCopy(cur.data(), reinterpret_cast<const void*>(bits_at), uint64_t {words} * 8u) != 0)
 		return;
 	std::lock_guard lk(e.m);
-	if (e.copy_table == table && e.have) return;
-	CullAnterior::Store(e, c, cur.data(), words, mesh, table);
-	e.table_now = table, e.served_now = false, e.p_at = 0;
+	if (e.served_ptr != 0) return; // (servido en este fotograma: el juego no leyo esto)
+	const uint64_t ep = CullAnterior::g_epoch.load(std::memory_order_relaxed);
+	if (e.seen_bits == bits_at && e.guard_epoch == ep) return; // (repeticion en el mismo fotograma)
+	e.guard_epoch = ep;
+	CullAnterior::NoteShown(e, c, cur.data(), words);
+	CullAnterior::Store(e, c, cur.data(), words, mesh, ep);
+	e.seen_bits = bits_at, e.p_at = 0;
 }
 void KYTY_SYSV_ABI OnChunkDraws(uint64_t section, uint64_t view, uint64_t pass) {
 	const int  level = Parpadeo5::Level();
@@ -2375,7 +2389,7 @@ void KYTY_SYSV_ABI OnChunkDraws(uint64_t section, uint64_t view, uint64_t pass) 
 				if (!GuestRead(view + 0x120, &vobj)) vobj = view;
 				ant = CullAnterior::Find(CullAnterior::Key(section, vobj, pass_idx, static_cast<uint32_t>(slot), pkind));
 				if (ant != nullptr && CullAnterior::ServeNow()) {
-					if (CullAnteriorServir(*ant, row + static_cast<uint64_t>(slot) * 8u, bits_at, table, mesh, static_cast<uint32_t>(words)))
+					if (CullAnteriorServir(*ant, row + static_cast<uint64_t>(slot) * 8u, bits_at, mesh, static_cast<uint32_t>(words)))
 						return; // (servido: sin asentado ni espera)
 					c.fallback.fetch_add(1, std::memory_order_relaxed);
 				}
@@ -2385,7 +2399,7 @@ void KYTY_SYSV_ABI OnChunkDraws(uint64_t section, uint64_t view, uint64_t pass) 
 		if (level == 0) {
 			const uint32_t settled = SettleChunkBitsFix(bits_at, path_a ? 0 : mask2_at, words * 8u, nullptr);
 			Parpadeo8Check(table, bits_at, path_a ? 0 : mask2_at, words * 8u, settled); // (parpadeo8)
-			if (ant != nullptr) CullAnteriorGuardar(*ant, bits_at, table, mesh, static_cast<uint32_t>(words));
+			if (ant != nullptr) CullAnteriorGuardar(*ant, bits_at, mesh, static_cast<uint32_t>(words));
 			return;
 		}
 		if (!path_a) call.flags |= Parpadeo5::FlagPathB;

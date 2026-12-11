@@ -107,35 +107,44 @@ inline std::atomic<uint64_t> g_parp_us {0};  // espera de [parpadeo6] (la suma p
 // Contadores por lado (hilos del juego).
 struct alignas(64) Cnt {
 	std::atomic<uint64_t> calls {0}, served {0}, fallback {0}, no_copy {0}, not_done {0}, row_changed {0}, reused {0},
-	    mismatch {0}, captured {0}, cap_fail {0}, diff_keys {0}, diff_chunks {0}, compared {0}, path_b {0}, descuadres {0};
+	    mismatch {0}, captured {0}, cap_fail {0}, diff_keys {0}, diff_chunks {0}, compared {0}, path_b {0}, descuadres {0},
+	    repeat {0}, alt_keys {0}, alt_chunks {0}, shown_n {0};
 };
 inline Cnt g_cnt[2];
 
 [[nodiscard]] inline bool ServeNow() noexcept { return On() && (!AbOn() || g_cur.load(std::memory_order_relaxed) == 1); }
 [[nodiscard]] inline Cnt& C() noexcept { return g_cnt[ServeNow() ? 1 : 0]; }
 
-// ---- Sello por pagina: el bloque de vista (fotograma) que vio por ultima vez cada pagina de bits ----
+// ---- Sello por pagina: (epoca de render, bufer de bits dueno) de la ultima llamada que vio cada pagina ----
+// (12-11 v2) Antes el sello era el bloque de vista (view+0x58): el arena REPITE esa direccion entre fotogramas, asi que
+// no distinguia fotogramas. Ahora: g_epoch (fronteras de fotograma del hilo de render, monotono) y el bufer dueno.
+inline std::atomic<uint64_t> g_epoch {1};
 inline constexpr uint32_t PageSlots = 1u << 15;
 inline std::atomic<uint64_t>* g_page_tag   = new std::atomic<uint64_t>[PageSlots]();
-inline std::atomic<uint64_t>* g_page_table = new std::atomic<uint64_t>[PageSlots]();
+inline std::atomic<uint64_t>* g_page_epoch = new std::atomic<uint64_t>[PageSlots]();
+inline std::atomic<uint64_t>* g_page_owner = new std::atomic<uint64_t>[PageSlots]();
 inline uint32_t Mix(uint64_t v) noexcept {
 	v ^= v >> 33;
 	v *= 0xff51afd7ed558ccdull;
 	v ^= v >> 33;
 	return static_cast<uint32_t>(v) & (PageSlots - 1u);
 }
-inline void StampPages(uint64_t at, uint64_t bytes, uint64_t table) noexcept {
+inline void StampPages(uint64_t at, uint64_t bytes, uint64_t /*table*/) noexcept {
+	const uint64_t ep = g_epoch.load(std::memory_order_relaxed);
 	for (uint64_t p = at >> 12, e = (at + bytes + 4095u) >> 12; p < e; ++p) {
 		const uint32_t i = Mix(p);
-		g_page_table[i].store(table, std::memory_order_relaxed);
+		g_page_epoch[i].store(ep, std::memory_order_relaxed);
+		g_page_owner[i].store(at, std::memory_order_relaxed);
 		g_page_tag[i].store(p, std::memory_order_release);
 	}
 }
-// Alguna pagina vista despues con OTRO bloque de vista (otro fotograma la reutilizo).
-[[nodiscard]] inline bool PagesReused(uint64_t at, uint64_t bytes, uint64_t table) noexcept {
+// Alguna pagina vista en una epoca posterior a `epoch` como parte de OTRO bufer de bits (el arena la reutilizo).
+[[nodiscard]] inline bool PagesReused(uint64_t at, uint64_t bytes, uint64_t epoch) noexcept {
 	for (uint64_t p = at >> 12, e = (at + bytes + 4095u) >> 12; p < e; ++p) {
 		const uint32_t i = Mix(p);
-		if (g_page_tag[i].load(std::memory_order_acquire) == p && g_page_table[i].load(std::memory_order_relaxed) != table) return true;
+		if (g_page_tag[i].load(std::memory_order_acquire) == p && g_page_epoch[i].load(std::memory_order_relaxed) > epoch &&
+		    g_page_owner[i].load(std::memory_order_relaxed) != at)
+			return true;
 	}
 	return false;
 }
@@ -148,12 +157,17 @@ struct Entry {
 	uint32_t   words = 0;
 	bool       have = false;                 // copy[cur] = bits de un fotograma anterior
 	uint32_t   cur = 0;
-	uint64_t   copy_table = 0;               // bloque de vista del que salio la copia
+	uint64_t   copy_epoch = 0;
 	std::unique_ptr<uint64_t[]> copy[Ring];
-	// Pendiente de capturar (bits de un fotograma servido sin leerlos):
-	uint64_t   p_at = 0, p_table = 0, p_row = 0, p_row_value = 0, p_tick = 0;
-	uint64_t   table_now = 0;                // ultimo bloque de vista en que se vio
-	bool       served_now = false;           // en table_now se sirvio la copia
+	// Pendiente de capturar (bits de un fotograma servido sin leerlos): su bufer, su epoca y el tick del cull.
+	uint64_t   p_at = 0, p_epoch = 0, p_tick = 0;
+	// Identidad del fotograma SIN direcciones del juego (el arena las repite): lo que habia en la fila al entrar.
+	uint64_t   served_ptr = 0;               // puntero propio puesto en la fila en el fotograma actual (0: no servido)
+	uint64_t   guard_epoch = 0;             // epoca de la ultima copia guardada por el camino de hoy
+	uint64_t   seen_bits = 0;                // puntero del juego visto en la fila en el fotograma actual
+	// (alternancias) lo que el juego vio en los dos fotogramas anteriores de esta clave.
+	std::unique_ptr<uint64_t[]> shown[2];
+	uint32_t   shown_n = 0, shown_words = 0;
 };
 inline std::mutex                                        g_map_m;
 inline std::unordered_map<uint64_t, std::unique_ptr<Entry>>* g_map = new std::unordered_map<uint64_t, std::unique_ptr<Entry>>;
@@ -179,7 +193,7 @@ inline std::atomic<uint64_t>                             g_full {0};
 	return k;
 }
 // Nueva copia en el anillo (no pisa la que el juego pueda estar leyendo) + pops contra la anterior.
-inline void Store(Entry& e, Cnt& c, const uint64_t* bits, uint32_t words, uint64_t mesh, uint64_t table) {
+inline void Store(Entry& e, Cnt& c, const uint64_t* bits, uint32_t words, uint64_t mesh, uint64_t epoch) {
 	if (e.have && e.words == words && e.mesh == mesh) {
 		uint64_t d = 0;
 		const uint64_t* o = e.copy[e.cur].get();
@@ -189,7 +203,25 @@ inline void Store(Entry& e, Cnt& c, const uint64_t* bits, uint32_t words, uint64
 	}
 	const uint32_t n = (e.cur + 1) % Ring;
 	std::memcpy(e.copy[n].get(), bits, words * 8u);
-	e.cur = n, e.words = words, e.mesh = mesh, e.copy_table = table, e.have = true;
+	e.cur = n, e.words = words, e.mesh = mesh, e.copy_epoch = epoch, e.have = true;
+}
+
+// (alternancias) Lo que el juego ve en este fotograma para la clave: un trozo que va 1->0->1 o 0->1->0 en tres
+// fotogramas seguidos es un parpadeo (una entrada/salida real de camara no vuelve atras al fotograma siguiente).
+inline void NoteShown(Entry& e, Cnt& c, const uint64_t* bits, uint32_t words) {
+	if (!e.shown[0]) e.shown[0] = std::make_unique<uint64_t[]>(MaxWords), e.shown[1] = std::make_unique<uint64_t[]>(MaxWords);
+	if (e.shown_words != words) e.shown_n = 0, e.shown_words = words;
+	c.shown_n.fetch_add(1, std::memory_order_relaxed);
+	if (e.shown_n >= 2) {
+		const uint64_t* s2 = e.shown[1].get(); // hace 2
+		const uint64_t* s1 = e.shown[0].get(); // anterior
+		uint64_t        alt = 0;
+		for (uint32_t w = 0; w < words; ++w) alt += static_cast<uint64_t>(std::popcount(~(s2[w] ^ bits[w]) & (s1[w] ^ bits[w])));
+		if (alt != 0) c.alt_keys.fetch_add(1, std::memory_order_relaxed), c.alt_chunks.fetch_add(alt, std::memory_order_relaxed);
+	}
+	std::swap(e.shown[0], e.shown[1]);
+	std::memcpy(e.shown[0].get(), bits, words * 8u);
+	if (e.shown_n < 2) ++e.shown_n;
 }
 
 // Hilo de render, cada frontera de fotograma. idle_ns = LiveControl::g_render_idle_ns.
@@ -208,6 +240,7 @@ inline void OnFrame(int64_t idle_ns) {
 	const double idle  = static_cast<double>(idle_ns - s.last_idle) / 1e6;
 	const double parp  = static_cast<double>(pu - s.last_parp_us) / 1000.0;
 	s.last = now, s.last_idle = idle_ns, s.last_parp_us = pu;
+	g_epoch.fetch_add(1, std::memory_order_relaxed);
 	const int cur = g_cur.load(std::memory_order_relaxed);
 	if (!s.skip && frame > 0 && frame < 1000) {
 		Side& x = s.side[cur];
@@ -242,13 +275,14 @@ inline void Report(int64_t now) {
 	std::printf("[cull-anterior] A/B acumulado (A = bits de N esperando a la GPU, B = bits de N-1): fotograma A %.2f | B %.2f ms "
 	            "(B-A %+.2f; %llu/%llu fot); render A %.2f | B %.2f ms; espera del juego parpadeo6 A %.2f | B %.2f ms/fot; p99 A %.1f | "
 	            "B %.1f ms; objetos distintos entre N y N-1 por fotograma A %.1f | B %.1f (trozos A %.1f | B %.1f; comparados/fot A %.1f "
-	            "| B %.1f) | B: llamadas %llu, servidos N-1 %llu, por el camino de hoy %llu (sin copia %llu, GPU de N-1 sin acabar %llu, "
-	            "fila cambiada %llu, reutilizadas %llu, malla/trozos distintos %llu, ruta B %llu), capturas %llu (fallidas %llu); "
+	            "| B %.1f) | B: llamadas %llu, servidos N-1 %llu (repetidos en el mismo fot %llu), por el camino de hoy %llu (sin copia %llu, GPU de N-1 sin acabar %llu, "
+	            "sin uso %llu, reutilizadas %llu, malla/trozos distintos %llu, ruta B %llu), capturas %llu (fallidas %llu); "
 	            "DESCUADRES %llu (debe ser 0); A: llamadas %llu, ruta B %llu; tabla llena %llu\n",
 	            fa, fb, fb - fa, static_cast<unsigned long long>(a.frames), static_cast<unsigned long long>(b.frames),
 	            avg(a.render_ms, a.frames), avg(b.render_ms, b.frames), avg(a.parp_ms, a.frames), avg(b.parp_ms, b.frames), p99(a), p99(b),
 	            pf(ca.diff_keys, a), pf(cb.diff_keys, b), pf(ca.diff_chunks, a), pf(cb.diff_chunks, b), pf(ca.compared, a),
-	            pf(cb.compared, b), L(cb.calls), L(cb.served), L(cb.fallback), L(cb.no_copy), L(cb.not_done), L(cb.row_changed),
+	            pf(cb.compared, b), pf(ca.alt_keys, a), pf(cb.alt_keys, b), pf(ca.alt_chunks, a), pf(cb.alt_chunks, b), L(cb.calls),
+	            L(cb.served), L(cb.repeat), L(cb.fallback), L(cb.no_copy), L(cb.not_done), L(cb.row_changed),
 	            L(cb.reused), L(cb.mismatch), L(cb.path_b), L(cb.captured), L(cb.cap_fail),
 	            static_cast<unsigned long long>(ca.descuadres.load(std::memory_order_relaxed) + cb.descuadres.load(std::memory_order_relaxed)),
 	            L(ca.calls), L(ca.path_b), static_cast<unsigned long long>(g_full.load(std::memory_order_relaxed)));
