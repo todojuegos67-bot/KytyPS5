@@ -29,6 +29,7 @@
 #if defined(_WIN32)
 #include <intrin.h>
 #endif
+#include "atasco-gpu.h"     // (atasco-gpu) GPU entera lenta -> lejanas -1
 #include "gestor-memoria.h" // (M7) el nivel lo decide la presion de VRAM del gestor central
 
 #if defined(_WIN32) && defined(__clang__)
@@ -202,6 +203,9 @@ inline void Tick(uint64_t used, uint64_t tope) {
 	                           std::chrono::steady_clock::now().time_since_epoch()).count());
 	static uint64_t espera_hasta = 0, ventana_desde = 0;
 	static uint64_t v_sol = 0, v_used = 0;
+	// (atasco-gpu) toda la GPU lenta (log 020052, 92423-95993): como si la VRAM pasara del presupuesto (nivel 2).
+	AtascoGpu::Tick(ahora, used, tope);
+	if (AtascoGpu::Activo() && pct < 100) pct = 100;
 	int n = g_nivel.load(std::memory_order_relaxed);
 	int u = g_umbral.load(std::memory_order_relaxed);
 	if (espera_hasta != 0) { // tras "inutil": 60 s sin limitar visibles
