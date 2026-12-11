@@ -113,6 +113,16 @@ static bool SombrasTardeOn() {
 	return on;
 }
 
+// (12-11) KYTY_NATIVO_LIMPIO=1 (con =2): las animadas/recientes y las de skinning NO usan Copia propia (CopiaDe) ni
+// salidas de fotogramas anteriores: todas van DIFERIDAS y se resuelven en el ancla de la DCB con ObtainBuffer del
+// BufferCache (el MISMO VkBuffer que lee el draw del juego, ya escrito por CopyLinear de 0xabe120 [Ghidra 0xa16a20] y por
+// el compute de skinning de ESTE fotograma). Si no se resuelve: perdida contada (no se dibuja vieja).
+static bool NativoLimpio() {
+	static const bool on = [] { const char* v = std::getenv("KYTY_NATIVO_LIMPIO"); return v != nullptr && v[0] == '1'; }();
+	return on;
+}
+static std::atomic<uint64_t> g_limpio_skin {0}, g_limpio_anim {0};
+
 namespace RnSombras {
 [[nodiscard]] uint64_t BufferHandle(void* gpu); // (dsSombrasNativas.inc: Buffer::Handle)
 }
@@ -1942,7 +1952,13 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 		// del emulador), resuelve el rango con ObtainBuffer + bufer registrado = lo que leeria ahi el draw del juego (misma
 		// pose, mismo fotograma) y lo graba en un secundario propio tras la lista (profundidad GREATER_OR_EQUAL con escritura:
 		// el orden no cambia el resultado). Asi un draw nativo nunca cae por skin_gpu 'sin salida'.
-		if (!PielSombras::Buscar(vbase, fr, vbytes, d.vb, d.vo, clave, ~uint64_t {0} >> 1u, &por)) {
+		if (NativoLimpio()) { // (12-11) sin tabla ni ventana: solo la salida de ESTE fotograma, en el ancla
+			if (!PielPuraRenderListo()) return mal(MSkinGpu);
+			d.vb = VK_NULL_HANDLE, d.vo = 0;
+			d.tarde = true, d.t_base = vbase, d.t_bytes = vbytes;
+			g_tarde_anot.fetch_add(1, std::memory_order_relaxed);
+			g_limpio_skin.fetch_add(1, std::memory_order_relaxed);
+		} else if (!PielSombras::Buscar(vbase, fr, vbytes, d.vb, d.vo, clave, ~uint64_t {0} >> 1u, &por)) {
 			if (por == PielSombras::Por::Tabla && PielPuraRenderListo() && SombrasTardeOn()) {
 				d.vb = VK_NULL_HANDLE, d.vo = 0;
 				d.tarde = true, d.t_base = vbase, d.t_bytes = vbytes;
@@ -1964,6 +1980,12 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 			t_asitio = AsSkin0 + SkNverts;
 			return mal(MSkinGpu);
 		}
+	} else if (NativoLimpio()) { // (12-11) vieja o reciente SIN Copia propia: diferida al ancla (ObtainBuffer)
+		if (!PielPuraRenderListo()) return mal(MAnimada);
+		d.vb = VK_NULL_HANDLE, d.vo = 0;
+		d.tarde = true, d.t_base = vbase, d.t_bytes = vbytes;
+		g_tarde_anot.fetch_add(1, std::memory_order_relaxed);
+		g_limpio_anim.fetch_add(1, std::memory_order_relaxed);
 	} else { // (12-09c) vieja o reciente: Copia propia subida desde la FUENTE de la cola (nunca del destino en la RAM)
 		// (12-09g) la fuente del fotograma `sello` anotada en GanchoCola (viva si es de este fotograma, o la copia propia
 		// hecha entonces si una cascada la habia pedido); nunca el destino
@@ -2909,6 +2931,10 @@ void Informe() {
 		            static_cast<unsigned long long>(PielPuraResolverMotivo(5)), static_cast<unsigned long long>(g_dst_mot[0].load()),
 		            static_cast<unsigned long long>(g_dst_mot[1].load()), static_cast<unsigned long long>(g_dst_mot[2].load()),
 		            static_cast<unsigned long long>(g_dst_mot[3].load()), static_cast<unsigned long long>(g_dst_mot[4].load()));
+		std::printf("[sombras-puras] (12-11) LIMPIO %s: diferidas sin copia (ObtainBuffer en el ancla) skinning %llu, animadas/recientes "
+		            "%llu | copias propias vivas %.1f MB (con LIMPIO tiene que ser 0.0)\n",
+		            NativoLimpio() ? "SI" : "no", static_cast<unsigned long long>(g_limpio_skin.load()),
+		            static_cast<unsigned long long>(g_limpio_anim.load()), static_cast<double>(g_cp.vivos) / 1048576.0);
 	}
 	std::fflush(stdout);
 }
@@ -3108,7 +3134,9 @@ void Instalar() {
 			g_modo = 1;
 		}
 	}
-	if (g_modo == 2) { // (12-09g) la cola 0xabe120 leida en su entrada: fuentes de los vertices por fotograma
+	if (g_modo == 2 && NativoLimpio())
+		std::printf("[sombras-puras] LIMPIO: sin gancho de la cola 0xabe120 ni copias propias de vertices (todo del BufferCache)\n");
+	if (g_modo == 2 && !NativoLimpio()) { // (12-09g) la cola 0xabe120 leida en su entrada: fuentes de los vertices por fotograma
 		void* tc = nullptr;
 		if (Parchear(kCola, kColaCod, sizeof(kColaCod), kColaMov, reinterpret_cast<void*>(&GanchoCola), &tc)) {
 			g_original_cola = reinterpret_cast<OriginalCola>(tc);
