@@ -2871,10 +2871,12 @@ void ApplyPreset(Settings* s, const std::string& preset) {
 		s->res               = "fsr4-calidad";
 		s->sharpness         = "0.75";
 		s->ibl               = "mitad";
-		s->tess              = "optimizado";
+		s->tess              = "bajo"; // (12-11, captura del usuario) Teselado Bajo
 		s->texture_reduce    = "0"; // (12-11, el usuario) "o" (Optimizado) dejaba borrosas las texturas de cerca: Maximo (las del juego)
 		s->quality           = "low";
-		s->shadows           = "optimizado";
+		s->shadows           = "medio"; // (12-11) Sombras cercanas Medio
+		s->shadows_far       = "medio"; // (12-11) Sombras lejanas Medio
+		s->draw_far          = "ultra"; // (12-10) Distancia lejana Ultra
 		s->detail            = "optimizado";
 		s->reflections       = "optimizado";
 		s->object_fade       = "normal";
