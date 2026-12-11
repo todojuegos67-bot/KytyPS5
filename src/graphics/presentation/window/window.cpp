@@ -531,7 +531,7 @@ static void OpenPadAt(int index) {
 	{ // (iconos-xbox) The last pad seen: PlayStation's (DualSense / DualShock) or another (XInput, Xbox...).
 		const auto type = SDL_GameControllerTypeForIndex(index);
 		if (type != SDL_CONTROLLER_TYPE_UNKNOWN || SDL_IsGameController(index) == SDL_TRUE)
-			ButtonIcons::g_pad_kind = type == SDL_CONTROLLER_TYPE_PS3 || type == SDL_CONTROLLER_TYPE_PS4 || type == SDL_CONTROLLER_TYPE_PS5
+			ButtonIcons::g_pad_kind = SDL_JoystickGetDeviceVendor(index) == 0x054C || type == SDL_CONTROLLER_TYPE_PS3 || type == SDL_CONTROLLER_TYPE_PS4 || type == SDL_CONTROLLER_TYPE_PS5
 			                              ? ButtonIcons::kPs
 			                              : ButtonIcons::kXbox;
 	}
@@ -903,7 +903,8 @@ static void NoteInputDevice(const SDL_Event* e) {
 	const auto        pad = [](SDL_JoystickID which) {
         auto*      gc   = SDL_GameControllerFromInstanceID(which);
         const auto  type = gc != nullptr ? SDL_GameControllerGetType(gc) : SDL_CONTROLLER_TYPE_UNKNOWN;
-        ButtonIcons::NoteDevice(type == SDL_CONTROLLER_TYPE_PS3 || type == SDL_CONTROLLER_TYPE_PS4 || type == SDL_CONTROLLER_TYPE_PS5
+        const bool  sony = gc != nullptr && SDL_GameControllerGetVendor(gc) == 0x054C; // (mando-ps) Sony: DS3/DS4/DualSense/Edge
+        ButtonIcons::NoteDevice(sony || type == SDL_CONTROLLER_TYPE_PS3 || type == SDL_CONTROLLER_TYPE_PS4 || type == SDL_CONTROLLER_TYPE_PS5
 		                                    ? ButtonIcons::kPs
 		                                    : ButtonIcons::kXbox);
 	};

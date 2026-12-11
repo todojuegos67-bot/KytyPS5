@@ -110,7 +110,9 @@ inline bool IsAtlas(const S& s) {
 // Is this read worth a look (cheap: the name first, then the style).
 template <class S>
 inline bool Wants(const S& name) {
-	return Detail::IsAtlas(name); // (12-11) SIEMPRE Xbox: con teclado (UseXbox()==false) el atlas se releia con el DualSense
+	// (12-11 mando-ps) Xbox salvo con un mando de PlayStation (el ultimo mando usado): entonces el DualSense original.
+	// Con teclado cuenta el mando (PadStyle), no el teclado: antes al releer el atlas con teclado salia el DualSense.
+	return Detail::IsAtlas(name) && ButtonIcons::PadStyle() != ButtonIcons::kPs;
 }
 
 // The bytes [offset, offset + n) of global_pages.ctxr just read into buf: the pixels of the three boxes replaced by the

@@ -78,7 +78,21 @@ inline bool KbmOn() {
 // detectado ni del ultimo dispositivo tocado (antes: teclado si KYTY_KBM y se tocaba una tecla, PlayStation sin mando).
 // Solo "teclado" elegido a mano en el lanzador cambia el estilo; PlayStation ya no existe.
 // (12-11, el usuario) Con teclado o raton, sus simbolos, en la misma partida (cambio en caliente); con mando, Xbox.
-inline int DeviceStyle() { return g_device.load(std::memory_order_relaxed) == kKbm ? kKbm : kXbox; }
+// (12-11 mando-ps, el usuario) Con un mando de PlayStation (DualShock 3/4, DualSense, Edge: tipo PS3/PS4/PS5 de SDL o
+// fabricante Sony 0x054C) los iconos originales del juego y el DualSense de Ajustes > Controles; con cualquier otro
+// mando, Xbox; con teclado o raton, teclado. En caliente: g_device / g_pad_kind cambian con el ultimo mando usado
+// (window.cpp NoteInputDevice, solo en eventos de entrada: nada en el hilo de render).
+inline int DeviceStyle() {
+	const int d = g_device.load(std::memory_order_relaxed);
+	if (d == kKbm) return kKbm;
+	if (d == kPs || d == kXbox) return d;
+	return g_pad_kind.load(std::memory_order_relaxed) == kPs ? kPs : kXbox; // nada usado aun: el mando conectado
+}
+// The pad's style (for a pad's own drawings even when the keyboard is the last device): kPs or kXbox.
+inline int PadStyle() {
+	const int f = std::getenv("KYTY_BUTTON_ICONS") != nullptr && std::string(std::getenv("KYTY_BUTTON_ICONS")) == "xbox" ? kXbox : 0;
+	return f == 0 && g_pad_kind.load(std::memory_order_relaxed) == kPs ? kPs : kXbox;
+}
 inline int TargetStyle() {
 	const int f = Forced();
 	return f != 0 ? f : DeviceStyle();
@@ -786,7 +800,7 @@ inline std::filesystem::path RedirectRead(const std::filesystem::path& real) {
 		const int pad = g_pad_kind.load();
 		std::printf("[iconos] mando detectado %s | iconos del juego: %s (%s)\n",
 		            pad == kPs ? "PlayStation" : pad == kXbox ? "Xbox/XInput" : "ninguno aun", Detail::StyleName(g_shown.load()),
-		            forced != 0 ? "elegido a mano en el lanzador" : "por defecto Xbox siempre");
+		            forced != 0 ? "elegido a mano en el lanzador" : "automatico: segun el mando usado");
 		std::fflush(stdout);
 	}
 	if (Forced() == kPs) return {}; // nothing to change, ever

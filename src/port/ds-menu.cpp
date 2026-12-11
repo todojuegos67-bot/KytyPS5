@@ -1035,8 +1035,8 @@ SDL_GameController* ActivePad() {
 bool IsPlayStation(SDL_GameController* pad) {
 	if (pad == nullptr) return false;
 	const auto t  = SDL_GameControllerGetType(pad);
-	const bool ps = t == SDL_CONTROLLER_TYPE_PS3 || t == SDL_CONTROLLER_TYPE_PS4 || t == SDL_CONTROLLER_TYPE_PS5;
-	if (ButtonIcons::g_pad_kind.load() == 0) ButtonIcons::g_pad_kind = ps ? ButtonIcons::kPs : ButtonIcons::kXbox; // (iconos-xbox2)
+	const bool ps = SDL_GameControllerGetVendor(pad) == 0x054C || t == SDL_CONTROLLER_TYPE_PS3 || t == SDL_CONTROLLER_TYPE_PS4 || t == SDL_CONTROLLER_TYPE_PS5;
+	ButtonIcons::g_pad_kind = ps ? ButtonIcons::kPs : ButtonIcons::kXbox; // (iconos-xbox2)
 	return ps;
 }
 
@@ -1454,7 +1454,7 @@ bool Screen(Settings& s, ImVec2 o, ImVec2 size, float unit, bool page, bool* clo
 	// (iconos-xbox3) The choice being edited in this menu (s.button_icons) counts at once, before it reaches the env; with
 	// no pad known yet the Xbox drawing (the PC's usual pad), PlayStation only when a PlayStation pad was seen.
 	// (iconos-xbox4) Xbox fijo siempre: ni el mando detectado ni el ajuste guardado ponen PlayStation.
-	const bool      ps      = false;
+	const bool      ps      = ButtonIcons::PadStyle() == ButtonIcons::kPs; // (12-11 mando-ps) DualSense con mando PlayStation
 	const bool      xb_art  = !ps;
 	const double    now     = Anim::Now();
 	// Shown again after a pause (opened, or the page changed): its entrance plays again.
