@@ -1597,6 +1597,7 @@ bool BoundableWriteOperand(const Program& program, Value value, Value predicate,
 namespace {
 bool GpuSizedWrittenEnabled(uint64_t shader_hash);
 bool GpuSizedDynamicEnabled();
+bool GpuSizedDynamicDefault();
 
 // KYTY_GPU_SIZED_ATOMIC_SHADERS=<hash>[,<hash>...] (hex): atomically updated buffers of the
 // listed shaders also bind a conservative record count when the GPU wrote theirs (with
@@ -1638,7 +1639,7 @@ bool ExtentsNoWaitShader(uint64_t shader_hash) {
 		// bytes only to narrow its write extent; the whole-buffer fallback needs no wait.
 		// KYTY_SRT_EXTENTS_NO_WAIT_SHADERS=0 turns the default off; a list replaces it.
 		const char* value = std::getenv("KYTY_SRT_EXTENTS_NO_WAIT_SHADERS");
-		if (value == nullptr) value = "06544f382c6b0850";
+		if (value == nullptr) value = "06544f382c6b0850,3378b4a64461d6ca";
 		if (value[0] == '0' && value[1] == '\0') return result;
 		const std::string list = value;
 		size_t            at   = 0;
@@ -2323,10 +2324,19 @@ uint32_t GpuSizedRecords(uint32_t dword1, bool written = false) {
 // device), with the exact bound they are dropped as on the console. Default shaders: the two whose
 // counts made the GPU thread wait for the GPU every frame in gameplay (fb5ee753d43f3f0b, an async
 // sort, and 380b6ffba703cef1); every shader unless KYTY_GPU_SIZED_WRITTEN_SHADERS lists some.
+// Default (unset, 2026-12-11, Wolverine medir-todo-10): on for CS fb5ee753d43f3f0b alone (its
+// count, s_buffer_load_dword s2 from a 1-record V# built from user data, becomes dword 2 of its
+// sorted buffer and bounds its loads/stores: 50 GPU waits/s of the render thread). =1 is the full
+// mode above (every shader), =0 off.
+bool GpuSizedDynamicDefault() {
+	static const bool on = std::getenv("KYTY_GPU_SIZED_DYNAMIC") == nullptr;
+	return on;
+}
+
 bool GpuSizedDynamicEnabled() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_GPU_SIZED_DYNAMIC");
-		return value != nullptr && value[0] == '1';
+		return value == nullptr || value[0] == '1';
 	}();
 	return enabled;
 }
@@ -2343,7 +2353,8 @@ bool GpuSizedWrittenEnabled(uint64_t shader_hash) {
 	// 380b6ffba703cef1 once fb5ee753d43f3f0b no longer waited, 2026-10-17).
 	static const bool all = [] {
 		const char* value = std::getenv("KYTY_GPU_SIZED_WRITTEN_SHADERS");
-		return value != nullptr ? std::string_view(value) == "all" : GpuSizedDynamicEnabled();
+		return value != nullptr ? std::string_view(value) == "all"
+		                        : GpuSizedDynamicEnabled() && !GpuSizedDynamicDefault();
 	}();
 	if (all) {
 		return enabled;
@@ -2351,6 +2362,7 @@ bool GpuSizedWrittenEnabled(uint64_t shader_hash) {
 	static const std::vector<uint64_t> shaders = [] {
 		const char* value = std::getenv("KYTY_GPU_SIZED_WRITTEN_SHADERS");
 		std::string list  = value != nullptr ? value
+		                    : GpuSizedDynamicDefault()  ? "fb5ee753d43f3f0b"
 		                    : GpuSizedDynamicEnabled() ? "fb5ee753d43f3f0b,2ea3957af2daf690"
 		                                               : "fb5ee753d43f3f0b";
 		std::vector<uint64_t> result;
