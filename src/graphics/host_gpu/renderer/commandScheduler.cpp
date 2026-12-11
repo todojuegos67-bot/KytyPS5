@@ -1028,6 +1028,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	if (!m_threaded) {
 		m_gpu_timer->End(m_command.Handle(), m_timer_slot);
 	}
+	FlushUploadBatch(); // KYTY_UPLOAD_BATCH: its barrier after belongs to this command buffer
 	m_command.End();
 	EXIT_IF(m_graphics.queue == nullptr);
 	Profiler::Add(Profiler::Counter::CommandBuffersSubmitted);
@@ -1317,6 +1318,7 @@ vk::CommandBuffer CommandScheduler::DrainRecording() {
 	if (!m_threaded) {
 		return m_command.m_buffer;
 	}
+	FlushUploadBatch(); // KYTY_UPLOAD_BATCH: raw recording follows
 	KYTY_PROFILER_FUNCTION();
 	DispatchChunk();
 	std::unique_lock lock(m_record_mutex);

@@ -4565,6 +4565,35 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 		auto& command = m_scheduler.Current();
 		command.EndRendering();
 		const auto native = command.Recorder();
+		// KYTY_UPLOAD_BATCH (default on; =0 off): with the recording thread, uploads recorded back
+		// to back (no other command between them) share one global barrier before, recorded when
+		// the batch opens, and one after, recorded by the scheduler right before the next command
+		// of any kind (draw, dispatch, barrier, copy), DrainRecording or Submit. Same order as two
+		// barriers per copy: nothing runs between the copies, and every later command sees them.
+		// A second upload to a buffer already in the batch closes it first (no write-after-write).
+		static const bool batch = [] {
+			const char* value = std::getenv("KYTY_UPLOAD_BATCH");
+			return value == nullptr || value[0] != '0';
+		}();
+		if (batch && m_scheduler.Threaded()) {
+			if (m_scheduler.UploadBatchOpen() && m_scheduler.UploadBatchHas(buffer.Handle())) {
+				m_scheduler.FlushUploadBatch();
+			}
+			m_scheduler.UploadBatchRecording(true);
+			if (!m_scheduler.UploadBatchOpen()) {
+				vk::MemoryBarrier open {};
+				open.srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+				open.dstAccessMask = vk::AccessFlagBits::eTransferWrite;
+				native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+				                       vk::PipelineStageFlagBits::eTransfer,
+				                       vk::DependencyFlagBits::eByRegion, 1, &open, 0, nullptr, 0,
+				                       nullptr);
+			}
+			native.copyBuffer(source, buffer.Handle(), static_cast<uint32_t>(copies.size()),
+			                  copies.data());
+			m_scheduler.UploadBatchAdd(buffer.Handle());
+			m_scheduler.UploadBatchRecording(false);
+		} else {
 		vk::BufferMemoryBarrier before {};
 		before.srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite |
 		                       vk::AccessFlagBits::eTransferRead |
@@ -4602,6 +4631,7 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 		native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
 		                       vk::PipelineStageFlagBits::eAllCommands,
 		                       vk::DependencyFlagBits::eByRegion, 0, nullptr, 1, &after, 0, nullptr);
+		}
 	}
 	if (is_texel_buffer && !is_written) {
 		KYTY_PROFILER_BLOCK("Sync::TexelImage");

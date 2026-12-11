@@ -166,6 +166,14 @@ public:
 	std::vector<CachedImageView> views;
 	ImageUsage       usage;
 	ImageBinding     binding;
+	// KYTY_TEX_SAME_SKIP (textureCache.cpp InitializeImage): XXH3 of the guest bytes of the last
+	// CPU upload; state 0 never uploaded, 1 uploaded once (no hash yet), 2 hash valid. Anything
+	// but a CPU upload writing the image (copy, clear, shader write) sets it back to 1.
+	uint64_t         same_upload_hash  = 0;
+	uint8_t          same_upload_state = 0;
+	void             InvalidateSameUpload() noexcept {
+		if (same_upload_state > 1) same_upload_state = 1;
+	}
 	bool             registered     = false;
 	// Referenced by a bindless table slot: the collector keeps it, and unregistering it tells the
 	// table (TextureCache::on_bindless_unregister) to repoint the slot.

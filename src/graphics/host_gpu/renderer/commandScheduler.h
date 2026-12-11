@@ -116,6 +116,43 @@ public:
 	// values; arrays go through Stash().
 	template <typename F>
 	void Record(F&& fn) {
+		if (m_upload_batch_open && !m_upload_batch_recording) {
+			FlushUploadBatch();
+		}
+		RecordRaw(std::forward<F>(fn));
+	}
+	// KYTY_UPLOAD_BATCH (bufferCache.cpp, threaded recording only): CPU->buffer uploads recorded
+	// back to back share one barrier before (when the batch opens) and one after, recorded here
+	// right before the first other command queued (or at DrainRecording / Submit).
+	[[nodiscard]] bool UploadBatchOpen() const noexcept { return m_upload_batch_open; }
+	[[nodiscard]] bool UploadBatchHas(vk::Buffer buffer) const noexcept {
+		for (const auto& b: m_upload_batch_buffers) {
+			if (b == buffer) return true;
+		}
+		return false;
+	}
+	void UploadBatchRecording(bool on) noexcept { m_upload_batch_recording = on; }
+	void UploadBatchAdd(vk::Buffer buffer) {
+		m_upload_batch_open = true;
+		m_upload_batch_buffers.push_back(buffer);
+	}
+	void FlushUploadBatch() {
+		if (!m_upload_batch_open) {
+			return;
+		}
+		m_upload_batch_open = false;
+		m_upload_batch_buffers.clear();
+		RecordRaw([](vk::CommandBuffer command) {
+			vk::MemoryBarrier after {};
+			after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+			after.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+			command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+			                        vk::PipelineStageFlagBits::eAllCommands,
+			                        vk::DependencyFlagBits::eByRegion, 1, &after, 0, nullptr, 0, nullptr);
+		});
+	}
+	template <typename F>
+	void RecordRaw(F&& fn) {
 		using Command = TypedCommand<std::decay_t<F>>;
 		void* memory  = Allocate(sizeof(Command), alignof(Command));
 		auto* command = new (memory) Command(std::forward<F>(fn));
@@ -293,6 +330,9 @@ private:
 	// the producer only after a drain).
 	bool                                m_threaded = false;
 	std::vector<std::unique_ptr<std::byte[]>> m_pending_big; // v441d: see Allocate
+	bool                                      m_upload_batch_open      = false;
+	bool                                      m_upload_batch_recording = false;
+	std::vector<vk::Buffer>                   m_upload_batch_buffers;
 	std::unique_ptr<Chunk>              m_chunk;
 	std::mutex                          m_record_mutex;
 	std::condition_variable_any         m_record_available;

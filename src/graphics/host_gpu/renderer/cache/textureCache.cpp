@@ -156,6 +156,30 @@ struct TexUploadStats {
 	}
 };
 
+// KYTY_TEX_SAME_SKIP (default on; =0 off). image.cpp:392 re-uploaded ~27 textures a frame
+// (15 M texels/f): the guest's pages were written (or shared a written page) but the bytes may be
+// the same. From an image's second CPU upload on, its guest bytes are hashed (XXH3, ~0.05 ms/MB,
+// less than the staging copy it saves) and an upload whose bytes hash as the last one's is
+// skipped. Only sampled-only images (never a render, depth or storage target, no stencil
+// association), only from guest memory (no shader-written source), up to 8 MB; any other write
+// to the image (copy, clear, shader) drops the hash. One-shot streaming uploads are not hashed.
+bool SameSkipEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_TEX_SAME_SKIP");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled;
+}
+
+struct SameSkipCounters {
+	std::atomic<uint64_t> skipped {0}, skipped_bytes {0}, hashed {0};
+	std::atomic<int64_t>  last_report_ns {0};
+};
+SameSkipCounters& GetSameSkip() {
+	static SameSkipCounters counters;
+	return counters;
+}
+
 TexUploadStats& GetTexUploadStats() {
 	static TexUploadStats stats;
 	return stats;
@@ -825,6 +849,7 @@ void TextureCache::ValidateImageDesc(const ImageDesc& desc) const {
 }
 
 void TextureCache::PrepareImageCopy(Image& image) {
+	image.InvalidateSameUpload();
 	if (image.IsCpuDirty()) {
 		image.RefreshComplete();
 	}
@@ -1460,6 +1485,52 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 	upload(copies, linear);
 }
 
+bool TextureCache::SameUploadSkip(Image& image) {
+	constexpr uint64_t MaxBytes = 8ull * 1024 * 1024;
+	const auto&        usage    = image.usage;
+	const auto         size     = image.info.data.size;
+	if (!SameSkipEnabled() || image.IsBufferModified() || image.depth_id || usage.render_target ||
+	    usage.depth_target || usage.storage || usage.video_out || image.info.IsDepth() ||
+	    size == 0 || size > MaxBytes ||
+	    m_buffer_cache.IsRegionGpuModified(image.info.data.address, size)) {
+		image.same_upload_state = 0;
+		return false;
+	}
+	if (image.same_upload_state == 0) {
+		image.same_upload_state = 1; // first upload: not hashed
+		return false;
+	}
+	thread_local std::vector<uint8_t> scratch;
+	scratch.resize(static_cast<size_t>(size));
+	if (!Libs::LibKernel::Memory::TryReadBacking(image.info.data.address, scratch.data(), size) &&
+	    !Libs::LibKernel::Memory::TryReadSparseBacking(image.info.data.address, scratch.data(), size)) {
+		image.same_upload_state = 1;
+		return false;
+	}
+	const auto hash = XXH3_64bits(scratch.data(), static_cast<size_t>(size));
+	auto&      counters = GetSameSkip();
+	counters.hashed.fetch_add(1, std::memory_order_relaxed);
+	const bool same = image.same_upload_state == 2 && image.same_upload_hash == hash;
+	image.same_upload_hash  = hash;
+	image.same_upload_state = 2;
+	if (same) {
+		counters.skipped.fetch_add(1, std::memory_order_relaxed);
+		counters.skipped_bytes.fetch_add(size, std::memory_order_relaxed);
+	}
+	const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                     std::chrono::steady_clock::now().time_since_epoch())
+	                     .count();
+	auto last = counters.last_report_ns.load(std::memory_order_relaxed);
+	if (now - last > 10'000'000'000LL &&
+	    counters.last_report_ns.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
+		std::fprintf(stderr, "[tex-same] KYTY_TEX_SAME_SKIP: hashed %llu, skipped %llu (%.1f MB) since start\n",
+		             static_cast<unsigned long long>(counters.hashed.load()),
+		             static_cast<unsigned long long>(counters.skipped.load()),
+		             static_cast<double>(counters.skipped_bytes.load()) / (1024.0 * 1024.0));
+	}
+	return same;
+}
+
 void TextureCache::InitializeImage(ImageId id) {
 	auto& image = m_slot_images[id];
 	if (image.info.data.Empty()) {
@@ -1475,7 +1546,10 @@ void TextureCache::InitializeImage(ImageId id) {
 	if (image.info.samples > 1) {
 		return;
 	}
-	const bool upload = image.IsBufferModified() || image.IsCpuDirty();
+	bool upload = image.IsBufferModified() || image.IsCpuDirty();
+	if (upload && SameUploadSkip(image)) {
+		upload = false;
+	}
 	if (upload) {
 		Common::FloorStats::ScopedNs upload_ns_(Common::FloorStats::Get().tex_upload_ns);
 		Buffer*  source        = nullptr;
@@ -2274,6 +2348,7 @@ void TextureCache::CommitGpuWrite(Image& image) {
 		EXIT("TextureCache: GPU writes require a native image or stencil association\n");
 	}
 	image.ClearBufferModified();
+	image.InvalidateSameUpload();
 	if (image.IsCpuDirty()) {
 		image.RefreshComplete();
 	}
@@ -2376,6 +2451,7 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format for
                               const vk::ImageSubresourceRange& range, const vk::ClearValue& clear) {
 	MarkTextureOp(m_scheduler, 13u, m_slot_images[id], 0);
 	auto& image = m_slot_images[id];
+	image.InvalidateSameUpload();
 	const auto aspects = image.info.IsDepth() ? ImageViewOps::DepthAspectMask(image.backing.format)
 	                                          : vk::ImageAspectFlagBits::eColor;
 	EXIT_IF(range.baseMipLevel >= image.info.resources.levels);
