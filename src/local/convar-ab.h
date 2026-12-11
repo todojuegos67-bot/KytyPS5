@@ -40,6 +40,7 @@
 #include "local/cull-bits.h"
 #include "local/local-platform.h"
 #include "local/medir-fases.h"
+#include "kernel/memory.h"
 
 namespace ConvarAb {
 
@@ -52,6 +53,76 @@ struct Switch {
 	int               value = 0;
 	std::string       name;
 };
+// (convar-bool, 12-12) Convars booleanas del juego (eboot 01.007.000, Ghidra/escaneo: lea objeto / mov edx,id /
+// add rdx,[0x26d22f0] / lea nombre / call 0x450a20): byte de valor = *(0x9026d22f0) + id. Sirven para que cada ventana
+// que NO nombra una convar que otra ventana si toca la devuelva al valor que tenia el juego al empezar el ciclo
+// (KYTY_CONVAR_AB_RESTAURAR=0 lo apaga): asi las bases son "base" a secas y nunca llevan un valor supuesto.
+struct BoolConvar {
+	const char* name;
+	uint32_t    id;
+};
+inline constexpr BoolConvar kBoolConvars[] = {
+{"r_allowTrinityFeaturesOnBaseKit",0x90}, {"r_contactShadowsEnabled",0x91}, {"rLD_mEnable",0xa0}, {"rLD_mLock_SelectActive",0xa1},
+{"rLD_mLock_Clear",0xa2}, {"rLD_mLock_PrintActive",0xa3}, {"rLD_mLock_LockCamera",0xa4}, {"rLD_mLock_UseLockedCamera",0xa5},
+{"rLD_mSF_PrintActive",0xa6}, {"rLD_mSF_Spot",0xa7}, {"rLD_mSF_Point",0xa8}, {"rLD_mSF_GI",0xa9},
+{"rLD_mSF_UseNameFilter",0xaa}, {"rLD_mDF_LockedItem2DText",0xbc}, {"rLD_mDF_SelectedItem2DText",0xbd}, {"rLD_mDF_3DText",0xbe},
+{"r_ShowMaxShadowFOVSoFar",0xcc}, {"r_enableCascadeShadows",0xcd}, {"r_EnableOptimizedFrustumCulling",0xce}, {"r_EnableShadowFadeout",0xcf},
+{"sunShadowPrintDebugInfo",0xd0}, {"sunShadowDebugDrawCascades",0xd1}, {"r_enableSpotShadows",0xf0}, {"r_ErrorIfExceedingShadowCastingSpotLights",0xf1},
+{"r_enableSkyOverride",0xf8}, {"r_enableAmbientShadowing",0x10c}, {"r_enableAmbientShadowingOcclusionCull",0x10d}, {"r_enableAmbientShadowingReflectionOcclusion",0x10e},
+{"r_enableAmbientShadowingLocalLightSource",0x10f}, {"r_showAmbientOccluders",0x110}, {"r_ambientShadowingUseGBuffer",0x135}, {"subsurfaceEnable",0x140},
+{"r_enableIBL",0x768}, {"r_iblDebugPixel",0x769}, {"r_enableIBLTemporal",0x770}, {"r_enableIBLOcclusion",0x771},
+{"r_enableIBLDebug",0x772}, {"r_debugDrawIBLLocal",0x774}, {"r_debugDrawIBLDistant",0x775}, {"r_debugDrawSuperShinyMode",0x780},
+{"r_ssrSinglePixelStep",0x78c}, {"r_ssrRoughnessConeEnable",0x78d}, {"r_ssrPlaneRejectEnable",0x78e}, {"r_ssrDebugRay",0x78f},
+{"r_ssrEnableOverrides",0x798}, {"GIEnable",0x7ac}, {"GIEnableAsync",0x7b8}, {"GIShowCameraCellLocator",0x7bc},
+{"GIShowImposters",0x7bd}, {"GIShowListeners",0x7be}, {"GIShowCaptureView",0x7bf}, {"GICaptureSkyEveryFrame",0x7c0},
+{"GIEnablePixelDebug",0x7c1}, {"GIEnableRender",0x7e8}, {"ShowOnlyGI",0x7e9}, {"GIEnableUpdates",0x7ec},
+{"GIEnableMultiBounce",0x7f8}, {"GIEnableSky",0x7f9}, {"GIEnableSun",0x7fa}, {"GIEnableLights",0x7fb},
+{"GIEnableBakeOnlyLights",0x7fc}, {"GIEnableEmissivePrim",0x7fd}, {"GIEnableProbeBlending",0x7fe}, {"GIEnableAreasOfInterest",0x7ff},
+{"GIEnableBackgroundAOI",0x800}, {"GIEnableDefaultCameraAOI",0x801}, {"GIEnableLightCutoff",0x818}, {"GIEnableLightMinAngle",0x819},
+{"wind_overrideEnable",0x830}, {"r_windSimEnable",0x85c}, {"r_windSimAsync",0x85d}, {"r_windSimShowStats",0x85e},
+{"r_windSimShowSim",0x85f}, {"r_windSimShowEmitters",0x860}, {"r_windSimShowFlowFields",0x861}, {"showParticle",0x870},
+{"showParticleGroup_Normal",0x871}, {"showParticleGroup_UltraLowRes",0x872}, {"showParticleGroup_BelowWater",0x873}, {"showParticleGroup_Distortion",0x876},
+{"showParticleGroup_MotionBlur",0x877}, {"showParticleGroup_Fog",0x878}, {"showParticleGroup_WaterDisplace",0x879}, {"showParticleGroup_WaterDisplaceMicro",0x87a},
+{"showParticleGroup_GroundDisplace",0x87b}, {"showParticleGroup_RainDisplace",0x87c}, {"showParticleGroup_ScreenOverlay",0x87d}, {"showParticleModels",0x882},
+{"showParticle_Wireframe",0x888}, {"showParticle_Overdraw",0x889}, {"showParticle_Lighting",0x88a}, {"showParticle_Displacement",0x88b},
+{"showParticle_Errors",0x88c}, {"showParticle_Name",0x88d}, {"showParticle_InstanceIdx",0x88e}, {"showParticle_Transform",0x88f},
+{"showParticle_Count",0x890}, {"showParticle_Range",0x891}, {"showParticle_Age",0x892}, {"showParticle_Lod",0x893},
+{"showParticle_Loop",0x894}, {"showParticle_TimeGroup",0x895}, {"filterParticle_ActiveLod",0x89c}, {"filterParticle_Ancient",0x89d},
+{"filterParticle_AncientInactive",0x89e}, {"filterParticle_EmitFromSkinnedMesh",0x89f}, {"particleEnableAsyncCompute",0x8b8}, {"showParticle_BasicStats",0x8dc},
+{"fog_enable",0x8e0}, {"fog_enableAsyncCompute",0x8e1}, {"fog_enableDitherXY",0x8e2}, {"fog_enableDitherZ",0x8e3},
+{"fog_enableParticles",0x8e4}, {"fog_apply",0x8e5}, {"fogAudit_enable",0x918}, {"fogAudit_sun",0x919},
+{"fogAudit_dir",0x91a}, {"fogAudit_point",0x91b}, {"fogAudit_spot",0x91c}, {"fogAudit_volume",0x91d},
+{"fogAudit_shadow",0x91e}, {"fogAudit_gobo",0x91f}, {"fogAudit_enableVisualizer",0x920}, {"r_waterEnableGeo",0x928},
+{"r_waterEnableSim",0x929}, {"r_waterEnableAsyncCompute",0x92a}, {"r_waterEnableCameraSnap",0x92b}, {"r_waterShowStats",0x92c},
+{"r_waterReset",0x92d}, {"r_waterEnableDebugWetAmount",0x92e}, {"r_waterEnableDebugDirtyAmount",0x92f}, {"r_tessellationEnable",0x968},
+{"r_tessellationEnableAsyncCompute",0x969}, {"r_tessellationEnableObjectOcclusion",0x96c}, {"r_tessellationEnableTriangleOcclusion",0x96d}, {"r_tessellationEnableBackfaceCulling",0x96e},
+{"r_tessellationForceMinDisplacement",0x96f}, {"r_tessellationForceMinTessellation",0x970}, {"r_tessellationShowVertexSharing",0x971}, {"r_tessellationShowOnlyTessellatedObjects",0x972},
+{"r_tessellationShowOnlyTessellatedObjectsInRange",0x973}, {"r_EnableRainBlockers",0x99c}, {"r_furEnable",0x9a4}, {"r_furEnableUndercoat",0x9a5},
+{"r_furEnableOvercoat",0x9a6}, {"r_furEnableOcclusion",0x9a7}, {"r_furShowPlayerCapsule",0x9a8}, {"r_furInteractiveDebug",0x9b0},
+{"r_furSimulateWhilePaused",0x9b1}, {"r_enableVirtualGeometry",0x9e0}, {"r_virtualGeometryWarnInactive",0x9e1}, {"r_showVirtualGeometrySoundEmitters",0x9f4},
+{"r_debugVirtualGeometrySoundEmitters",0x9f5}, {"r_enableVirtualGeometryOcclusion",0x9f6}, {"r_virtualGeometryDisplacement_Enable",0xa08}, {"r_virtualGeometryDisplacement_ShowDisplacers",0xa09},
+{"r_virtualGeometryDisplacement_ShowTexture",0xa0a}, {"anim_enableSkinning",0xa20}, {"anim_enableBlendshapes",0xa21}, {"anim_enableFollicles",0xa22},
+{"Ssao_DoTemporalBlur",0xa28}, {"Ssao_UseDirectionalAO",0xa29}, {"Ssao_UseReflectionAO",0xa2a}, {"r_bloomEnable",0xa50},
+{"r_bloomOverrideEnable",0xa58}, {"r_vignetteEnable",0xa70}, {"r_vignetteOverrideEnable",0xa74}, {"r_motionBlurEnable",0xa88},
+{"r_aaEnableTemporalProjectMatrixJitter",0xaa8}, {"r_aaEnableTemporalDitherBuffer",0xaa9}, {"r_exposureEnable",0xae0}, {"r_exposureInstant",0xae1},
+{"r_exposureEyeAdaptEnable",0xb00}, {"r_exposureOverride",0xb0c}, {"r_ignorePostBlendModeRenderSettings",0xb94}, {"r_renderSettingsDisableColorGrade",0xba0},
+{"r_colorGradeUseDefaultSettings",0xbb0}, {"r_colorGradeOverrideEnable",0xbb1}, {"r_dofEnable",0xc08}, {"r_dofShowValues",0xc09},
+{"r_dofOverrideEnable",0xc0c}, {"filmGrain_enable",0xc28}, {"filmGrain_enableOverride",0xc2c}, {"filmGrain_animate",0xc2d},
+{"lensDebris_enable",0xc38}, {"ShowPostGradient",0xc40}, {"r_skirtEnable",0xc44}, {"r_EnableTwoPassSkirtRendering",0xc45},
+{"r_projectedDecalEnable",0xc46}, {"r_decalEnableSortOrderError",0xc47}, {"r_forceShadowLOD",0xc5c}, {"r_pixelSizeOverrideEnable",0xc5d},
+{"r_ModelFadeOutOverrideEnable",0xc64}, {"r_tempBool0",0xc7c}, {"r_tempBool1",0xc7d}, {"r_DoRenderDocCapture",0xc90},
+{"profileEnableGpu",0xc94}, {"profileOutputMeshStats",0xc95}, {"profileGatherIndexCount",0xc96}, {"groupCulling",0xc9c},
+{"threadedCulling",0xc9d}, {"threadedRendering",0xc9e}, {"threadedSumbit",0xc9f}, {"enableAsyncCompute",0xca0},
+{"cullZeroIndexIndirectCalls",0xca8}, {"useSunShadowIndices",0xca9}, {"doIndexBufferCulling",0xcaa}, {"doSunShadowIndexBufferCulling",0xcab},
+{"forceUseLastIndexBufferCullingResults",0xcac}, {"r_gpuPickingPrintResults",0xccc}, {"r_gpuPicking_AddRemoveDebugCullGUID",0xccd}, {"r_gpuPicking_ClearAllDebugCullGUID",0xcce},
+{"enableForceClear",0xcd0}, {"enableRandomClearColor",0xcd1}, {"enableOccluderRandomClearColor",0xcd2}, {"enableOccluderRandomClearColorForceSingleColor",0xcd3},
+{"disableDynamicGeometry",0xcd4}, {"renderOnlyDefaultMaterials",0xcd5}, {"renderOnlySunShadowGroupCascade0",0xcd6}, {"renderOnlySunShadowGroupCascade1",0xcd7},
+{"renderOnlySunShadowGroupCascade2",0xcd8}, {"renderOnlySunShadowGroupCascade3",0xcd9}, {"renderOnlySpotShadowGroupDefault",0xcdb}, {"renderOnlySpotShadowGroupDynamic",0xcdc},
+{"renderOnlySpotShadowGroupCustomA",0xcdd}, {"renderOnlySpotShadowGroupCustomB",0xcde}, {"renderOnlySpotShadowGroupMainPlayer",0xcdf}, {"r_EnableRandomDebugFlashFeature",0xce0},
+{"r_showMainFOVY",0xce1}, {"r_disableXPRRendering",0xce2}, {"r_EnableToolOcclusionMaterial",0xce3}, {"r_ShowCoplanarGeometry",0xce4},
+{"r_ShowBoundingVolumes",0xce5}, {"r_ForceGpuWaitForPrevFrame",0xce6}, };
+constexpr uint64_t kConvarTablePointer = 0x900000000ull + 0x26d22f0ull; // eboot 01.007.000
+
 struct Window {
 	std::vector<std::string> cmds;
 	std::vector<Switch>      switches;
@@ -69,6 +140,12 @@ struct State {
 	std::vector<std::atomic<int>*>        all_switches;
 	int                                   seg = 10, asiento = 2, inicio = 30;
 	bool                                  started = false;
+	std::vector<std::string>              cv_names;    // (convar-bool) convares booleanas nombradas en alguna ventana
+	std::vector<uint32_t>                 cv_ids;
+	std::vector<int>                      cv_saved;    // valor del juego al empezar (-1: no leido)
+	bool                                  cv_captured = false;
+	bool                                  cv_restore  = true;
+	std::vector<std::string>              pending;     // ordenes de la ventana en curso (restauraciones + las suyas)
 	std::chrono::steady_clock::time_point t0 {}, window_start {}, last_flip {};
 	int                                   current = -1, cycle = 0;
 	size_t                                next    = 0; // la siguiente orden de la ventana actual
@@ -114,6 +191,7 @@ inline int EnvInt(const char* name, int def, int lo, int hi) {
 		s.seg     = EnvInt("KYTY_CONVAR_AB_SEG", rend_peq_ab ? 5 : 10, 4, 120);
 		s.asiento = EnvInt("KYTY_CONVAR_AB_ASIENTO", 2, 0, s.seg - 2);
 		s.inicio  = EnvInt("KYTY_CONVAR_AB_INICIO", 30, 0, 600);
+		s.cv_restore = EnvInt("KYTY_CONVAR_AB_RESTAURAR", 1, 0, 1) == 1;
 		while (at <= text.size() && static_cast<int>(s.windows.size()) < Windows) {
 			const size_t      end = std::min(text.find('|', at), text.size());
 			Window            w;
@@ -140,6 +218,13 @@ inline int EnvInt(const char* name, int def, int lo, int hi) {
 					}
 				} else if (const size_t c = item.find(':'); c != std::string::npos && c > 0) {
 					w.cmds.push_back("+" + item.substr(0, c) + " " + item.substr(c + 1));
+					const std::string nm = item.substr(0, c);
+					for (const auto& bc: kBoolConvars)
+						if (nm == bc.name && std::find(s.cv_names.begin(), s.cv_names.end(), nm) == s.cv_names.end()) {
+							s.cv_names.push_back(nm);
+							s.cv_ids.push_back(bc.id);
+							s.cv_saved.push_back(-1);
+						}
 				}
 			}
 			if (!w.cmds.empty() || !w.switches.empty() || w.base) s.windows.push_back(std::move(w));
@@ -173,6 +258,27 @@ inline double Percentile(const uint32_t* hist, uint32_t total, double q) {
 		if (sum >= want) return (i + 1) * 0.25;
 	}
 	return Bins * 0.25;
+}
+
+// (convar-bool) Lee una vez, antes de la primera orden, el valor que el juego tiene en cada convar booleana nombrada.
+inline void CaptureBools() {
+	auto& s = g_state;
+	if (s.cv_captured || s.cv_names.empty()) return;
+	s.cv_captured  = true;
+	uint64_t table = 0;
+	if (!Libs::LibKernel::Memory::NativeGuardedRead(&table, reinterpret_cast<const void*>(kConvarTablePointer), sizeof(table)) ||
+	    table == 0) {
+		std::printf("[convar-ab] convar-bool: no se pudo leer la tabla de convars (otra version?): sin restauracion\n");
+		return;
+	}
+	for (size_t i = 0; i < s.cv_names.size(); ++i) {
+		uint8_t v = 0xff;
+		if (Libs::LibKernel::Memory::NativeGuardedRead(&v, reinterpret_cast<const void*>(table + s.cv_ids[i]), 1) && v <= 1)
+			s.cv_saved[i] = v;
+		std::printf("[convar-ab] convar-bool: valor del juego %s = %s\n", s.cv_names[i].c_str(),
+		            s.cv_saved[i] < 0 ? "?? (no se restaura)" : (s.cv_saved[i] != 0 ? "true" : "false"));
+	}
+	std::fflush(stdout);
 }
 
 // Cierra la ventana en curso: su linea y su registro.
@@ -338,6 +444,16 @@ inline void OnFlip(int64_t idle_ns) {
 		s.counting = false;
 		s.window_start = now;
 		const auto& w  = s.windows[static_cast<size_t>(want)];
+		CaptureBools();
+		s.pending.clear();
+		if (s.cv_restore)
+			for (size_t i = 0; i < s.cv_names.size(); ++i) {
+				if (s.cv_saved[i] < 0) continue;
+				const std::string pre = "+" + s.cv_names[i] + " ";
+				if (std::none_of(w.cmds.begin(), w.cmds.end(), [&](const std::string& c) { return c.rfind(pre, 0) == 0; }))
+					s.pending.push_back(pre + (s.cv_saved[i] != 0 ? "true" : "false"));
+			}
+		s.pending.insert(s.pending.end(), w.cmds.begin(), w.cmds.end());
 		for (auto* slot: s.all_switches) {
 			int v = 0;
 			for (const auto& sw: w.switches)
@@ -349,7 +465,7 @@ inline void OnFlip(int64_t idle_ns) {
 		std::printf("[convar-ab] ventana %d (segundo %lld, ciclo %d)%s\n", want, static_cast<long long>(secs), cycle, w.base ? " BASE" : "");
 		std::fflush(stdout);
 	}
-	const auto& cmds = s.windows[static_cast<size_t>(s.current)].cmds;
+	const auto& cmds = s.pending;
 	if (s.next < cmds.size()) {
 		if ((s.flips++ % 3u) == 0) {
 			const bool ok = Loader::DemonsSoulsWarp::QueueCommand(cmds[s.next]);
