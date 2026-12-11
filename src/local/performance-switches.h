@@ -193,13 +193,15 @@ inline void InitializePerformanceSwitches() {
 #endif
 	    Switch {"KYTY_SPECULATE", &kyty_local_speculate_mode, 0, 4},
 	    Switch {"KYTY_SPECULATE_THREADS", &kyty_local_speculate_threads, 1, 12},
-	    // The weave (weave.h; off by default): its workers (0: as many as the performance cores spare, at most 8) and
-	    // the table calls a parcel.
+	    // The weave (weave.h; on by default where its start gates allow, 0 turns it off): its workers (0: as many as the
+	    // performance cores spare, at most 8) and the table calls a parcel.
 	    Switch {"KYTY_WEAVE", &kyty_local_weave_mode},
 	    Switch {"KYTY_WEAVE_WORKERS", &kyty_local_weave_workers, 0, 8},
 	    Switch {"KYTY_WEAVE_CALLS", &kyty_local_weave_calls, 16, 1024},
 	};
 	std::string enabled;
+	// (The weave's default, here and not before: KYTY_WEAVE below replaces it.)
+	kyty_local_weave_mode.store(Weave::DefaultMode, std::memory_order_relaxed);
 	for (const auto& setting: switches) {
 		const auto* text = std::getenv(setting.environment);
 		if (text == nullptr || *text == '\0') { // (an empty value keeps the default, as run_ds.sh's ${NAME:-default} did)

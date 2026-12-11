@@ -36,7 +36,9 @@ Copy-Item "$gen\kyty_emulator.exe", "$gen\libwinpthread-1.dll" $exe -Force
 # (1200 s: a cold instrumented executable translates every program inside the hold; a slower PC than ours needs room.)
 $hold = 1200
 $params = @{ Label = 'pgotrain'; Exe = "$exe\kyty_emulator.exe"; KeepRunning = $true; NoWalk = $true; ShotOnly = $true; StartupSeconds = 180 + $hold }
-$params['Set'] = @($Set) + @('KYTY_PREFETCH_WAIT=1', "KYTY_PREFETCH_WAIT_S=$hold")
+# KYTY_WEAVE=0: the profile is trained in mode 0 (the weave runs by default); a KYTY_WEAVE in -Set wins.
+$weave = if (@($Set | Where-Object { $_ -like 'KYTY_WEAVE=*' }).Count -eq 0) { @('KYTY_WEAVE=0') } else { @() }
+$params['Set'] = @($Set) + $weave + @('KYTY_PREFETCH_WAIT=1', "KYTY_PREFETCH_WAIT_S=$hold")
 if ($NoPrecompile) { $params['NoPrecompile'] = $true }
 # (The instrumented runtime's own file, default.profraw where it runs, made empty at start-up: under _Build instead.)
 $env:LLVM_PROFILE_FILE = "$root\_Build\pgo\windows\default-%p.profraw"

@@ -40,7 +40,7 @@ The two crossings:
 **Settings the driver uses:**
 - `KYTY_FPS_HUD=2`: bench-run finds the game by the HUD.
 - `--vblank-frequency 120` (bench-run's `-Vblank 120`).
-- Mode 4: `KYTY_SPECULATE=4` and `KYTY_SCOUT=0`. Mode 0: neither.
+- Mode 4: `KYTY_SPECULATE=4` and `KYTY_SCOUT=0`. Mode 0: `KYTY_WEAVE=0` (the weave runs by default).
 - Optional `-Key <name>`: a fixed shader-cache key, so the cache stays warm across builds.
 - Measuring starts only after "Shader prefetch: all" is in the log and the HUD is up.
 - Extra switches go in with `-Set`.

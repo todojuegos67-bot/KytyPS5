@@ -3,7 +3,8 @@
 # down the corridor, the camera reset, an 18 s run onto the bridge with the frame windows measured, the flips dumped; the
 # save restored at the end. Read the boots with tools/local/spike-walk-read.py.
 #   powershell -File tools\local\windows\spike-walk.ps1 -Label base1 [-Exe <exe>] [-Mode 4] [-TravelBack] [-Set K=V,...]
-# -Mode 4: KYTY_SPECULATE=4 KYTY_SCOUT=0; -Mode 0: neither. -Set: more launch switches (run-windows.ps1 -Set form).
+# -Mode 4: KYTY_SPECULATE=4 KYTY_SCOUT=0; -Mode 0: KYTY_WEAVE=0 (the weave runs by default). -Set: more launch switches
+# (run-windows.ps1 -Set form).
 # -TravelBack: before the walk, archstone travel to 1-1 and 70 s there, then back to 1-3 (the area's buffers and images
 #   aged out by then: the cold form). -Tail N: N s of standing windows after the run. -Baseline <dir>: the save to start
 #   from (bench-windows.py's KYTY_BENCH_BASELINE); it must have the 1-3 archstone (Boletarian Palace, Lord's Path).
@@ -23,7 +24,7 @@ if ($Baseline) { $env:KYTY_BENCH_BASELINE = $Baseline }
 python tools\local\bench-windows.py prepare
 if ($LASTEXITCODE -ne 0) { 'STOP: bench-windows.py prepare failed'; exit 1 }
 $sets = @('KYTY_FPS_HUD=2') + $(if ($Key) { @('KYTY_PREFETCH_CACHE=1', "KYTY_PREFETCH_CACHE_BUILD=$Key") } else { @() }) +
-        $(if ($Mode -eq 4) { @('KYTY_SPECULATE=4', 'KYTY_SCOUT=0') } else { @() }) + $(if ($Set) { $Set -split ',(?=[A-Z_]+=)' } else { @() })
+        $(if ($Mode -eq 4) { @('KYTY_SPECULATE=4', 'KYTY_SCOUT=0') } else { @('KYTY_WEAVE=0') }) + $(if ($Set) { $Set -split ',(?=[A-Z_]+=)' } else { @() })
 "== $Label (mode $Mode; $($sets -join ' ')) $(Get-Date -Format HH:mm:ss)"
 $lines = @()
 $bench = $null

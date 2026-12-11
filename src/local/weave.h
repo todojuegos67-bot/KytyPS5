@@ -16,7 +16,8 @@
 // and keeps a retired buffer or image slot until no worker that might have seen it is still in that draw (HoldsSlot). A
 // worker never waits for the GPU thread inside a draw.
 //
-// Off (the default) none of this runs: each check on a path the GPU thread takes is one relaxed load of a plain global.
+// Off (KYTY_WEAVE=0, or where its start gates stand it down) none of this runs: each check on a path the GPU thread takes
+// is one relaxed load of a plain global.
 // The weave runs only while KYTY_SPECULATE is 0 (one parallel path at a time).
 
 #include <atomic>
@@ -25,12 +26,20 @@
 #include <vector>
 
 extern "C" {
-extern volatile std::atomic_uint32_t kyty_local_weave_mode;    // KYTY_WEAVE: 0 off, 1 on
+extern volatile std::atomic_uint32_t kyty_local_weave_mode;    // KYTY_WEAVE: 0 off, 1 on (Weave::DefaultMode unset)
 extern volatile std::atomic_uint32_t kyty_local_weave_workers; // KYTY_WEAVE_WORKERS: 0 auto, 1-8
 extern volatile std::atomic_uint32_t kyty_local_weave_calls;   // KYTY_WEAVE_CALLS: 16-1024, default 128
 }
 
 namespace Weave {
+
+// KYTY_WEAVE unset: on where its start gates let it run (ApplyStartGates; elsewhere mode 0, as upstream's). The Steam
+// Deck build: off, as its scout is (under 10 logical CPUs it would stand down anyway).
+#if defined(KYTY_STEAM_DECK)
+inline constexpr uint32_t DefaultMode = 0;
+#else
+inline constexpr uint32_t DefaultMode = 1;
+#endif
 
 struct Registers;
 struct RegisterLog;

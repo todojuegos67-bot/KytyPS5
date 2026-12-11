@@ -59,6 +59,8 @@
 #endif
 
 extern "C" {
+// 0 until InitializePerformanceSwitches gives it its default (Weave::DefaultMode) or the variable's value: nothing
+// before the switches are read, and no program that never reads them (a test), counts the weave on.
 volatile std::atomic_uint32_t kyty_local_weave_mode {0};
 volatile std::atomic_uint32_t kyty_local_weave_workers {0};
 volatile std::atomic_uint32_t kyty_local_weave_calls {128};
@@ -484,7 +486,7 @@ bool Predicted() {
 		return text != nullptr && *text != '\0' ? std::strtoull(text, nullptr, 10) : fallback;
 	};
 	const auto now = [](const volatile std::atomic_uint32_t& value) { return value.load(std::memory_order_relaxed); };
-	if (value("KYTY_WEAVE", now(kyty_local_weave_mode)) == 0) return false;
+	if (value("KYTY_WEAVE", DefaultMode) == 0) return false;
 #if !defined(KYTY_LOCAL_VULKAN_RECORDING)
 	return false;
 #else
