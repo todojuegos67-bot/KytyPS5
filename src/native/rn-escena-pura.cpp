@@ -1272,7 +1272,7 @@ uint64_t TexClaveSinStats(const uint32_t* tw, const uint32_t* sw) {
 	t[5] &= ~(1u << 25u), t[6] &= ~0xffu;
 	return RnSombras::TexClave(t, sw, 2);
 }
-std::atomic<uint64_t> g_lod_mal {0}, g_lod_con[2] {}, g_vista_mal {0};
+std::atomic<uint64_t> g_lod_mal {0}, g_lod_con[2] {}, g_vista_mal {0}, g_lod_compartido {0};
 thread_local bool     t_sin_sesgo = false; // (12-11m) VERIFICAR: segmento sin sesgo de LOD (alterna con el sesgo del emulador)
 // (12-11l, hilo de render) lod_ok de la imagen del T# como lo decide textureCache (LodBiasImageReason); cache por segmento
 struct LodCache {
@@ -1488,6 +1488,27 @@ bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, ui
 	for (uint32_t p = 0; p <= pr.np; ++p)
 		if (tlo[p] < thi[p] && (thi[p] - tlo[p] > sizeof(tb[p]) || !leer(p, tlo[p], tb[p], thi[p] - tlo[p])))
 			return g_tex_por[6].fetch_add(1, std::memory_order_relaxed), m = NTextura, false;
+	// (12-11n) SESGO DE LOD POR MUESTREADOR, como el emulador (descriptors.cpp LodBiasForSampler): la decision es por S# del
+	// programa y vale solo si TODAS las imagenes que se muestrean con el (sampled_pairs) la admiten. El nativo la decidia por
+	// textura: un S# compartido (p. ej. +0xb0, comun a casi todos los PS de escena) con una imagen que no la admite daba
+	// sesgo a las demas en el nativo y a ninguna en el emulador = otro mip en segmentos de muchos PS distintos.
+	bool lod_s[kMaxTex] {};
+	if (lm == 2 && !t_sin_sesgo) {
+		bool lod_t[kMaxTex] {};
+		for (uint32_t k = 0; k < pr.nt && k < kMaxTex; ++k) {
+			const auto& t = pr.t[k];
+			uint32_t    tw[8], sw[4];
+			std::memcpy(tw, tb[t.tptr] + (t.toff - tlo[t.tptr]), sizeof(tw));
+			std::memcpy(sw, tb[t.sptr] + (t.soff - tlo[t.sptr]), sizeof(sw));
+			if (!LodOkAncla(tw, TexClaveSinStats(tw, sw), lod_t[k])) return g_lod_mal.fetch_add(1, std::memory_order_relaxed), m = NTextura, false;
+		}
+		for (uint32_t k = 0; k < pr.nt && k < kMaxTex; ++k) {
+			lod_s[k] = true;
+			for (uint32_t q = 0; q < pr.nt && q < kMaxTex; ++q)
+				if (pr.t[q].sptr == pr.t[k].sptr && pr.t[q].soff == pr.t[k].soff && !lod_t[q]) lod_s[k] = false;
+			if (lod_s[k] != lod_t[k]) g_lod_compartido.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
 	for (uint32_t k = 0; k < pr.nt; ++k) {
 		const auto& t = pr.t[k];
 		uint32_t    tw[8], sw[4];
@@ -1515,9 +1536,7 @@ bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, ui
 			vista = SombrasTex::VistaYa(tw, &hueco, &seq);
 			if (vista == 0) return g_vista_mal.fetch_add(1, std::memory_order_relaxed), m = NTextura, false;
 			i = d.txi[k]; // (solo para la mascara de transito ya registrada: misma clave = misma imagen)
-			bool lod = false;
-			if (t_sin_sesgo) lod = false;
-			else if (!LodOkAncla(tw, kn, lod)) return g_lod_mal.fetch_add(1, std::memory_order_relaxed), m = NTextura, false;
+			const bool lod = !t_sin_sesgo && lod_s[k];
 			mu = SombrasTex::Sampler(sw, lod);
 			if (mu == 0) return g_lod_mal.fetch_add(1, std::memory_order_relaxed), m = NTextura, false;
 			g_lod_con[lod ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
@@ -3071,8 +3090,8 @@ void InformeN() {
 			if (g_ac.mal[i].load() != 0) std::printf(" %s %llu", kMotivoN[i], U(g_ac.mal[i]));
 		std::printf(" | T# cambiado tras anotar %llu (palabras w0..7:", U(g_tex_por[7]));
 		for (uint32_t w = 0; w < 8; ++w) std::printf(" %llu", U(g_txw_mask[w]));
-		std::printf(") mismo T# en otro hueco de g_tex %llu | (12-11l) muestreador con sesgo de LOD %llu, sin %llu, sin resolver %llu, (12-11m) vista no publicada %llu%s%s\n",
-		            U(g_tex_hueco), U(g_lod_con[1]), U(g_lod_con[0]), U(g_lod_mal), U(g_vista_mal), g_txw_dicho.load() ? " | primero: " : "", g_txw_dicho.load() ? g_txw_txt : "");
+		std::printf(") mismo T# en otro hueco de g_tex %llu | (12-11l) muestreador con sesgo de LOD %llu, sin %llu, sin resolver %llu, (12-11m) vista no publicada %llu, (12-11n) sesgo cambiado por S# compartido %llu%s%s\n",
+		            U(g_tex_hueco), U(g_lod_con[1]), U(g_lod_con[0]), U(g_lod_mal), U(g_vista_mal), U(g_lod_compartido), g_txw_dicho.load() ? " | primero: " : "", g_txw_dicho.load() ? g_txw_txt : "");
 		std::printf("[escena-pura] (12-11k) COSTE del ancla por segmento: total %.1f us = ObtainBuffer (indices %.1f + flujos %.1f, solo hilo de "
 		            "render) + relectura/Describir/UBO %.1f | constantes CAMBIADAS: draws con VS %llu, con PS %llu | por dword (prog:dword "
 		            "origen[ptr/off] veces primero anotar->ancla):",
