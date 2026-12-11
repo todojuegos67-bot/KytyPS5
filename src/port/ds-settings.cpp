@@ -1751,9 +1751,16 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		// 20261210-054430-611, 87,6 % nativo, 0 perdidos. Necesitan las capturas de render-nativo (KYTY_RENDER_NATIVO=1:
 		// RnSombras::OnOpen instala los ganchos). KYTY_SOMBRAS_PURAS=0 / KYTY_PIEL_PURA=0 las apagan. Diagnosticos
 		// (_VERIFICAR, _DOBLE, SHADER_DUMP) siguen apagados.
-		const bool sp_on = !apagada("KYTY_SOMBRAS_PURAS"); // (12-11 12:00) ENCENDIDAS por defecto, LIMPIAS (sin copias; verificacion 0 diferencias y A/B: p99 -1,55 ms, CPU -229 ms/s, GPU/VRAM/RAM iguales, log 20261211-115549). KYTY_SOMBRAS_PURAS=0 las apaga
+		const auto puesta2 = [&env](const char* k) {
+			if (env.Has(k)) return env.Get(k).rfind('2', 0) == 0;
+			const char* v = std::getenv(k);
+			return v != nullptr && v[0] == '2';
+		};
+		// (12-11 21:55) APAGADAS por defecto: el A/B valido (log 20261211-215231-260, 9 ciclos) dio render +1,55 ms/fot,
+		// p99 +1,86, GPU +0,3 ms con nativo: cuestan mas que el emulador. Solo con KYTY_SOMBRAS_PURAS=2 a mano.
+		const bool sp_on = puesta2("KYTY_SOMBRAS_PURAS"); // (12-11 12:00) ENCENDIDAS por defecto, LIMPIAS (sin copias; verificacion 0 diferencias y A/B: p99 -1,55 ms, CPU -229 ms/s, GPU/VRAM/RAM iguales, log 20261211-115549). KYTY_SOMBRAS_PURAS=0 las apaga
 		env.Default("KYTY_SOMBRAS_PURAS", sp_on ? "2" : "0");
-		env.Default("KYTY_PIEL_PURA", apagada("KYTY_PIEL_PURA") ? "0" : "2"); // (12-11 12:00) ENCENDIDA por defecto (0 diferencias); =0 la apaga
+		env.Default("KYTY_PIEL_PURA", puesta2("KYTY_PIEL_PURA") ? "2" : "0"); // (12-11 21:55) apagada por defecto con las sombras // (12-11 12:00) ENCENDIDA por defecto (0 diferencias); =0 la apaga
 		if (sp_on && !apagada("KYTY_NATIVO_LIMPIO")) env.Default("KYTY_NATIVO_LIMPIO", "1"); // sin copias propias (obligatorio con lo nativo)
 		// (12-11 solo-gancho) Las sombras PURAS NO usan la captura de render-nativo: sus ganchos los pone
 		// demonsSoulsCopy.cpp al cargar el eboot (SombrasPuras::Instalar, antes de la primera captura; log 204256 linea 240
