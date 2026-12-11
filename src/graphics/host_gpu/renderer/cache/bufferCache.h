@@ -473,6 +473,7 @@ private:
 	// (BUF-RAM, local/vram-tope.h nivel 2) Bufferes frios de VRAM a memoria del sistema y vuelta si se usan. Cada flip.
 	void BufRamPass(uint64_t tick);
 	void BufMemCensus(); // (BUF-MEM) linea [buf-mem]
+	void NativoDupPass(); // (nativo-dup) KYTY_NATIVO_SIN_DUP
 	// The game buffers' pool compacted (GraphicContext::game_buffer_pool): a pass of moves at a time, every flip while
 	// one runs (RunGarbageCollector).
 	void Defragment(uint64_t tick);

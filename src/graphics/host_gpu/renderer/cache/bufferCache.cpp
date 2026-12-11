@@ -8046,6 +8046,55 @@ void BufferCache::BufMemCensus() {
 	BufMem::Log(c);
 }
 
+// (nativo-dup, 12-11) Bufferes de la cache del emulador cuyo rango entero ya es nativo (NativoCubierto: mallas en su
+// VkBuffer, texturas solo en la GPU): son la copia hecha mientras la malla se preparaba (usos "a la cache del emulador
+// (duplicado)" de [mallas-puras]) y ya no los usa nadie. RetireStaleBuffers solo los quita a los 30 s y nunca si son
+// bda_read. Siempre se cuentan (linea cada ~5 s); KYTY_NATIVO_SIN_DUP=1 (apagado por defecto) los borra si llevan
+// >=120 fotogramas sin uso real (uso_tick), sin bytes de la GPU: UntrackMemory + DeleteBuffer, como RetireStaleBuffers.
+// Si el emulador vuelve a pedir ese rango, ObtainBuffer lo crea otra vez desde la RAM del juego (intacta salvo
+// KYTY_MALLA_NATIVA_RAM=1, que restaura por sus accesores) y SeguridadUsoEmulador lo devuelve a la vigilancia.
+// Verificacion: "vueltos" = bufferes borrados aqui que el emulador ha vuelto a crear (debe quedarse en 0).
+void BufferCache::NativoDupPass() {
+	static const bool sin_dup = [] {
+		const char* v = std::getenv("KYTY_NATIVO_SIN_DUP");
+		return v != nullptr && v[0] == '1';
+	}();
+	static std::unordered_set<uint64_t> borrados; // direcciones borradas aqui (solo este hilo)
+	static uint64_t total_n = 0, total_bytes = 0, vueltos = 0;
+	if (!::NativoCubierto::On() && !MallaNativa::On()) return;
+	uint64_t n = 0, bytes = 0, bda = 0, gpu = 0, del_n = 0, del_bytes = 0;
+	thread_local std::vector<BufferId> quitar;
+	quitar.clear();
+	m_slot_buffers.ForEach([&](auto id, const Buffer& b) {
+		if (b.is_deleted.load(std::memory_order_relaxed) || b.Size() == 0 || b.Allocation() == nullptr) return;
+		// (vuelto: un buffer vivo en una direccion borrada aqui; cuenta aunque SeguridadUsoEmulador ya la descubriera)
+		if (!borrados.empty() && borrados.erase(b.CpuAddress()) != 0) vueltos++;
+		if (!::NativoCubierto::RangoCubierto(b.CpuAddress(), b.Size())) return;
+		n++;
+		bytes += b.Size();
+		if (b.bda_read) { bda++; return; }
+		if (m_memory_tracker.IsRegionGpuModified(b.CpuAddress(), b.Size())) { gpu++; return; }
+		if (sin_dup && b.uso_tick + 120 <= m_gc_tick) quitar.push_back(id);
+	});
+	for (const auto id: quitar) {
+		auto& buffer = m_slot_buffers[id];
+		del_n++;
+		del_bytes += buffer.Size();
+		borrados.insert(buffer.CpuAddress());
+		m_memory_tracker.UntrackMemory(buffer.CpuAddress(), buffer.Size());
+		DeleteBuffer(id);
+	}
+	total_n += del_n;
+	total_bytes += del_bytes;
+	std::printf("[nativo-dup] bufferes del emulador sobre rangos ya nativos %llu (%.1f MiB; bda %llu, con bytes de la GPU %llu); "
+	            "KYTY_NATIVO_SIN_DUP %s: borrados ahora %llu (%.1f MiB), total %llu (%.1f MiB VRAM devuelta, vigilancia quitada); "
+	            "vueltos a crear %llu (debe ser 0)\n",
+	            static_cast<unsigned long long>(n), static_cast<double>(bytes) / 1048576.0, static_cast<unsigned long long>(bda),
+	            static_cast<unsigned long long>(gpu), sin_dup ? "1" : "0 (apagado)", static_cast<unsigned long long>(del_n),
+	            static_cast<double>(del_bytes) / 1048576.0, static_cast<unsigned long long>(total_n),
+	            static_cast<double>(total_bytes) / 1048576.0, static_cast<unsigned long long>(vueltos));
+}
+
 void BufferCache::BufRamPass(uint64_t tick) {
 	const Par2::Immediate par2_now; // (par2 fase 2: drena la LRU diferida; aqui dentro todo al momento)
 	// (VG-AB, 11-25) 5 s -> 30 s: log 102943 migro 616 MiB en 30 s y volvieron ~540 (en RAM 73 MiB a los 60 s; el
@@ -8516,6 +8565,7 @@ void BufferCache::RunGarbageCollector(bool collect) {
 	const auto tick = m_gc_tick++;
 	RetireStaleBuffers(tick);
 	MundoRetiroPass(tick); // (mundo-retiro, KYTY_MUNDO_RETIRO)
+	if (tick % 300 == 150) NativoDupPass(); // (nativo-dup, ~5 s: copias del emulador sobre rangos ya nativos)
 	// (vigilancia-viva, KYTY_VIGILA_VIVA=1; diagnostico) Cada 5 s: paginas vetadas y sin vigilancia, bufferes bda_read y su
 	// edad real, MB/fotograma subidos por causa, paginas re-vetadas por la sincronia de region. local/vigila-viva.h.
 	if (VigilaViva::On()) {
