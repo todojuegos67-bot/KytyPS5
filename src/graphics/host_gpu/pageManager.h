@@ -92,8 +92,23 @@ public:
 	// Moves with each flush of the calling thread's deferred read protections: on the GPU thread, before each point at
 	// which the guest can learn that work it submitted ran (above). Until then the guest writes no memory that work
 	// reads: guest memory the GPU thread's translation reads twice in one epoch was not changed by the guest in
-	// between, unless the guest raced its own GPU work.
+	// between, unless the guest raced its own GPU work. A game thread's own serve of GPU results (S299,
+	// KYTY_SELF_SERVE) is such a point too: SelfServeObserved, before the serve gives its pages back, moves every
+	// thread's epoch (a count added to it).
 	[[nodiscard]] static uint64_t ObservationEpoch() noexcept;
+	static void                   SelfServeObserved() noexcept;
+	// S299 (KYTY_SELF_SERVE) guard 2: game threads' serves (BufferCache::SelfServe), armed by the GPU thread between
+	// packets. A serve gives GPU-written pages back on its own thread: their read watcher goes, under the page's region
+	// lock, while this thread may still hold a no access for them pending (DeferReadProtection), which its flush would
+	// apply after the give-back, unchecked, leaving a page the GPU no longer owns without access. Armed, the GPU thread
+	// applies each pending no access page by page under the region's lock, only where the page's state still gives it
+	// (as a handed range's job does). SelfServeArm (the GPU thread, between packets, never inside a buffer lookup): on or
+	// off as asked, a full flush first; off waits while a serve is inside (it stays armed, tried again at the next call).
+	// SelfServeEnter / SelfServeLeave (a game thread): around a serve, which goes ahead only when Enter returns true.
+	static void SelfServeArm(bool on) noexcept;
+	[[nodiscard]] static bool SelfServeArmed() noexcept;
+	[[nodiscard]] static bool SelfServeEnter() noexcept;
+	static void               SelfServeLeave() noexcept;
 	// A write fault on a page no watcher holds: its host protection is not the trackers'. Gives
 	// the page the guest's own protection back (writable if the guest's is) and returns true;
 	// false when the page is watched. Checked and changed under the page's lock, so a watcher

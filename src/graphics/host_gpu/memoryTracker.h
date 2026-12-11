@@ -53,6 +53,23 @@ public:
 		return manager != nullptr && manager->DeferredProtectionPending();
 	}
 	[[nodiscard]] bool IsRegionCpuModified(uint64_t vaddr, uint64_t size);
+	// S299 (KYTY_SELF_SERVE): `step(manager)` under the lock of the region holding `vaddr`, taken by a try (no wait, no
+	// recursion check: a thread that holds it gets `busy` too); `busy` as well when no manager is made there, or on a
+	// thread inside an upload's callback.
+	template <typename Result, typename Step>
+	Result TryUnderRegionLock(uint64_t vaddr, Result busy, Step&& step) {
+		if (s_upload_owner != nullptr || vaddr >= TRACKER_ADDRESS_SIZE) return busy;
+		auto* manager = m_regions[vaddr / TRACKER_REGION_SIZE].load(std::memory_order_acquire);
+		if (manager == nullptr || !manager->lock.try_lock()) return busy;
+		std::unique_lock<TrackingSpinLock> lock(manager->lock, std::adopt_lock);
+		return step(*manager);
+	}
+	// S299 (KYTY_SELF_SERVE, value 2): RegionManager::RawEpoch of the region holding `vaddr`; 0 when no manager is made.
+	[[nodiscard]] uint64_t RegionEpoch(uint64_t vaddr) const {
+		if (vaddr >= TRACKER_ADDRESS_SIZE) return 0;
+		const auto* manager = m_regions[vaddr / TRACKER_REGION_SIZE].load(std::memory_order_acquire);
+		return manager == nullptr ? 0 : manager->RawEpoch();
+	}
 	// The same answer with no region manager made (IsRegionCpuModified makes the missing ones, whose pages start
 	// CPU-dirty): a region with none was never tracked and answers CPU-dirty.
 	[[nodiscard]] bool IsRegionCpuModifiedNoCreate(uint64_t vaddr, uint64_t size) const;

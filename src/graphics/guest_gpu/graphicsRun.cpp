@@ -2343,6 +2343,8 @@ template <bool kWeave>
 void CommandProcessor::ProcessPm4Loop(Pm4Execution& execution, size_t stop_depth) {
 	while (execution.m_buffer_stack.size() > stop_depth) {
 		if (g_gpu_state != nullptr) {
+			// (KYTY_SELF_SERVE: game threads' serves armed as the switch says, before the guest commands.)
+			g_gpu_state->m_renderer.GetBufferCache().SelfServeBetweenPackets();
 			g_gpu_state->ProcessCommands();
 			// (KYTY_EAGER_FEEDBACK: completed copy-feedback snapshots written back between packets.)
 			g_gpu_state->m_renderer.GetBufferCache().WriteBackCompletedFeedback(true);
@@ -2722,6 +2724,7 @@ void CommandProcessor::ProcessPm4Spec(Pm4Execution& execution, size_t stop_depth
 		if (packet_light) spec->light_unmarked = false; // (a packet before this one is done with its Mark)
 		if (spec != nullptr && spec->refused != nullptr) return refuse(spec->refused);
 		if (g_gpu_state != nullptr && spec == nullptr) { // (a speculation's thread runs no guest commands)
+			g_gpu_state->m_renderer.GetBufferCache().SelfServeBetweenPackets(); // (KYTY_SELF_SERVE, as in ProcessPm4Loop)
 			g_gpu_state->ProcessCommands();
 			// (KYTY_EAGER_FEEDBACK: completed copy-feedback snapshots written back between packets; its verify's
 			// synchronous download only outside a recorder.)

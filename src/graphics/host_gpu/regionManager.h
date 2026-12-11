@@ -308,6 +308,9 @@ public:
 		if (m_deferred_protects.load(std::memory_order_acquire) != 0) return 0;
 		return m_cpu_epoch.load(std::memory_order_acquire);
 	}
+	// S299 (KYTY_SELF_SERVE, value 2): the epoch as it stands, whatever is queued (CpuModificationEpoch's 0 aside): it
+	// moves whenever a page becomes CPU-dirty, the emulator writes CPU-dirty pages, or GPU-written pages are given back.
+	[[nodiscard]] uint64_t RawEpoch() const noexcept { return m_cpu_epoch.load(std::memory_order_acquire); }
 	// KYTY_SPEC_BDA_CLEAN_SKIP (the caller holds `lock`): the region's CPU epoch when no page of [vaddr, vaddr + size) is
 	// CPU-dirty (m_cpu_dirty: the test SynchronizeBuffer makes before it uploads anything) and the epoch proves something
 	// (no write protection queued: CpuModificationEpoch); else 0.

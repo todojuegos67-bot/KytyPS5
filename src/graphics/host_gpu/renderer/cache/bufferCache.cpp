@@ -937,6 +937,33 @@ struct BufferCache::CopyFeedback {
 	};
 	Buffer download;
 	std::array<Slot, SlotCount> slots {};
+	// S299 (KYTY_SELF_SERVE): each slot's fields published for a game thread's probe, a seqlock each: the generation
+	// is odd while the GPU thread writes them. Written wherever `slots` change (Publish), and emptied the moment a slot
+	// is chosen for reuse, before the copy into it is recorded.
+	struct Published {
+		std::atomic<uint64_t> generation {0}, address {0}, size {0}, tick {0}, mapping_epoch {0};
+	};
+	std::array<Published, SlotCount> published {};
+	void Publish(size_t i) {
+		auto&       p = published[i];
+		const auto& s = slots[i];
+		const auto  g = p.generation.load(std::memory_order_relaxed);
+		p.generation.store(g + 1, std::memory_order_relaxed);
+		std::atomic_thread_fence(std::memory_order_release);
+		p.address.store(s.address, std::memory_order_relaxed);
+		p.size.store(s.size, std::memory_order_relaxed);
+		p.tick.store(s.tick, std::memory_order_relaxed);
+		p.mapping_epoch.store(s.mapping_epoch, std::memory_order_relaxed);
+		p.generation.store(g + 2, std::memory_order_release);
+	}
+	void PublishEmpty(size_t i) {
+		auto&      p = published[i];
+		const auto g = p.generation.load(std::memory_order_relaxed);
+		p.generation.store(g + 1, std::memory_order_relaxed);
+		std::atomic_thread_fence(std::memory_order_release);
+		p.address.store(0, std::memory_order_relaxed);
+		p.generation.store(g + 2, std::memory_order_release);
+	}
 	// Slot of each snapshot by its guest address, sorted by address (at most SlotCount entries:
 	// a search of one array, where a map walked cold tree nodes on every GPU write).
 	std::vector<std::pair<uint64_t, size_t>> index;
@@ -1000,6 +1027,7 @@ void BufferCache::InvalidateCopyFeedback(uint64_t vaddr, uint64_t size) {
 	for (; last != feedback.index.end() && last->first < vaddr + size; ++last) {
 		feedback.Count(feedback.slots[last->second], -1);
 		feedback.slots[last->second].address = 0;
+		feedback.PublishEmpty(last->second);
 	}
 	feedback.index.erase(it, last);
 }
@@ -1022,7 +1050,10 @@ void BufferCache::ScheduleCopyFeedback(uint64_t vaddr, uint64_t size) {
 	if (!owner || owner->is_deleted || !owner->IsInBounds(vaddr, size)) {
 		return;
 	}
-	if (!m_copy_feedback) m_copy_feedback = std::make_unique<CopyFeedback>(m_graphics, m_scheduler);
+	if (!m_copy_feedback) {
+		m_copy_feedback = std::make_unique<CopyFeedback>(m_graphics, m_scheduler);
+		m_copy_feedback_published.store(m_copy_feedback.get(), std::memory_order_release);
+	}
 	auto& feedback = *m_copy_feedback;
 	auto& master = m_scheduler.GetMasterSemaphore();
 	size_t selected = CopyFeedback::SlotCount;
@@ -1049,6 +1080,7 @@ void BufferCache::ScheduleCopyFeedback(uint64_t vaddr, uint64_t size) {
 	if (slot.address && feedback.Erase(slot.address)) {
 		feedback.Count(slot, -1);
 	}
+	feedback.PublishEmpty(selected);
 	InvalidateCopyFeedback(vaddr, size);
 	auto& command = m_scheduler.Current();
 	if (command.InCopyRun()) {
@@ -1075,6 +1107,7 @@ void BufferCache::ScheduleCopyFeedback(uint64_t vaddr, uint64_t size) {
 	}
 	slot = {vaddr, size, m_scheduler.CurrentTick(), mapping_epoch, owner->Handle()};
 	if (feedback.Insert(vaddr, selected)) feedback.Count(slot, 1);
+	feedback.Publish(selected);
 	feedback.cursor = (selected + 1) % CopyFeedback::SlotCount;
 	if (static auto& eager = LiveSwitch::Find("eager_feedback", 0);
 	    eager.load(std::memory_order_relaxed) != 0) {
@@ -1278,6 +1311,7 @@ bool BufferCache::TryReadCopyFeedback(Buffer& buffer, uint64_t vaddr, uint64_t s
 // for the reader; the whole snapshot then, whose other pages would fault one by one. Not while a
 // pending readback covers the pages: its copy would land later.
 bool BufferCache::TryGuestReadFromFeedback(uint64_t vaddr, uint64_t size, bool is_write) {
+	DrainSelfServed(); // (KYTY_SELF_SERVE: the ranges as the game threads' serves left them)
 	if (!m_copy_feedback || m_copy_feedback->index.empty()) return false;
 	auto& feedback = *m_copy_feedback;
 	if (!feedback.MayOverlap(vaddr, size) || !IsRegionRegistered(vaddr, size)) return false;
@@ -1845,7 +1879,28 @@ std::pair<uint64_t, uint64_t> BufferCache::DownloadEnvelope(const DownloadCopy& 
 // the CPU only after writing them, so a CPU-owned page here holds what the CPU wrote since the copy was
 // taken (or nothing the GPU ever wrote): the stale GPU bytes would overwrite newer game data, which shows
 // up much later as a broken game structure (a null pointer in a job worker while streaming). Logged.
+// S299 (KYTY_SELF_SERVE) guard 1: a write-back counted in flight over its range's regions for this scope, from before its
+// ownership check to after its write, the raise sequentially consistent and fenced. A game thread's serve, under the
+// region's lock, fences and reads the count: either it sees this one and declines, or this check comes after its
+// give-back and finds the pages CPU-owned (one of the two must see the other).
+struct BufferCache::WriteBackInFlight {
+	std::array<std::atomic<uint32_t>, SelfServeRegions>& counts;
+	uint64_t                                             first = 0, n = 0;
+	WriteBackInFlight(std::array<std::atomic<uint32_t>, SelfServeRegions>& c, uint64_t address, uint64_t size): counts(c) {
+		if (size == 0) return;
+		first = address / TRACKER_REGION_SIZE;
+		n     = std::min<uint64_t>((address + size - 1) / TRACKER_REGION_SIZE - first + 1, SelfServeRegions);
+		for (uint64_t k = 0; k < n; ++k) counts[(first + k) % SelfServeRegions].fetch_add(1, std::memory_order_seq_cst);
+		std::atomic_thread_fence(std::memory_order_seq_cst);
+	}
+	~WriteBackInFlight() {
+		for (uint64_t k = 0; k < n; ++k) counts[(first + k) % SelfServeRegions].fetch_sub(1, std::memory_order_release);
+	}
+	KYTY_CLASS_NO_COPY(WriteBackInFlight);
+};
+
 void BufferCache::WriteBackGpuOwned(uint64_t address, const uint8_t* data, uint64_t size, const char* source) {
+	const WriteBackInFlight in_flight(m_write_backs_in_flight, address, size); // (S299 guard 1)
 	if (m_memory_tracker.IsRegionFullyGpuModified(address, size)) {
 		LibKernel::Memory::WriteBacking(address, data, size, source);
 		if (Scout::Running()) Scout::NoteHostWrite(address, size, true);
@@ -2164,6 +2219,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	m_gpu_modified_ranges.AllowFastPath();
 	m_hot_switch = &LiveSwitch::Find("hot_constants", 0); // (KYTY_HOT_CONSTANTS: made here, so a `set` reaches it at once)
 	m_args_switch = &LiveSwitch::Find("args_upload", 0); // (KYTY_ARGS_UPLOAD: the same)
+	m_self_serve_switch = &LiveSwitch::Find("self_serve", 0); // (KYTY_SELF_SERVE: the same)
 	g_sync_cache = this;
 	LiveCounters::g_sync_report = [] {
 		if (g_sync_cache != nullptr) g_sync_cache->PrintSyncState();
@@ -2199,6 +2255,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 }
 
 BufferCache::~BufferCache() {
+	DrainSelfServed(/*marks=*/false); // (KYTY_SELF_SERVE: the served bytes out of the ranges checked below)
 	LiveCounters::g_buffer_report = nullptr;
 	LiveCounters::g_sync_report = nullptr;
 	g_sync_cache                = nullptr;
@@ -2810,6 +2867,8 @@ bool BufferCache::ServiceFreedReadback(FreeBlocksQuery free_blocks, FreeBlockSpl
 		skipped += (to - from) - fresh; // (`stale`'s, as the page gate counts them)
 	};
 	for (const auto& part: entry->parts) {
+		// (S299 guard 1: its page checks below, then LibKernel::Memory::WriteBacking, as WriteBackGpuOwned's.)
+		const WriteBackInFlight in_flight(m_write_backs_in_flight, part.address, part.size);
 		if (byte_gate) {
 			owned.clear();
 			owned_next = 0;
@@ -2878,6 +2937,258 @@ bool BufferCache::ServiceFreedReadback(FreeBlocksQuery free_blocks, FreeBlockSpl
 	return true;
 }
 
+// S299 (KYTY_SELF_SERVE): a serve as planned on the faulting thread (SelfServe): the slot, read consistently; its pages
+// [begin, end), one tracker region's; the GPU-written bytes there (all of them the slot's), as parts from `begin` and as
+// ranges; the slot's bytes for them, at the parts' offsets of `bytes`; the region's write-recording count read first.
+struct BufferCache::SelfServePlan {
+	size_t                                      slot       = 0;
+	uint64_t                                    generation = 0, address = 0, size = 0, begin = 0, end = 0, writes = 0;
+	std::vector<LibKernel::Memory::BackingPart> parts;
+	std::vector<RangeSet::Range>                ranges;
+	std::vector<uint8_t>                        bytes;
+};
+
+// S299 (KYTY_SELF_SERVE, stage 1b): on a game thread, before its guest read's command. The read served on this thread
+// from a completed copy-feedback slot that holds it, as the GPU thread's serve gives it (TryGuestReadFromFeedback,
+// TryReadCopyFeedback): the slot's page range, its GPU-written bytes written back from the slot and the pages given
+// back, under the region's lock (LOCKS.md 3). Every failure declines to today's command, counted by reason. `serve`
+// (value 1): served, true, and posted under the lock for the GPU thread to retire (DrainSelfServed), an observation
+// point first, as today's serve is (a guest command: ProcessCommands moves the observation epoch before it; else the
+// table path's ring copies shared on that epoch outlive what the game writes after learning the result).
+// Else (value 2): every check and lock, nothing written or given back; true when it would have served, the slot's bytes
+// then in `plan` for SelfServeCompare.
+bool BufferCache::SelfServe(uint64_t vaddr, uint64_t size, bool serve, SelfServePlan& plan) {
+	const auto decline = [](LiveCounters::Id reason) {
+		LiveCounters::Add(reason);
+		return false;
+	};
+	LiveCounters::Add(LiveCounters::SelfServeTried);
+	auto* feedback = m_copy_feedback_published.load(std::memory_order_acquire);
+	if (feedback == nullptr || size == 0 || m_resources == nullptr) return decline(LiveCounters::SelfServeNoSlot);
+	// One slot holding the whole read, read consistently (its seqlock: the generation even and unchanged across).
+	const uint64_t last = vaddr + size;
+	bool           torn = false, partial = false, found = false;
+	uint64_t       tick = 0, epoch = 0;
+	for (size_t i = 0; i < CopyFeedback::SlotCount && !found; ++i) {
+		const auto& p  = feedback->published[i];
+		const auto  g1 = p.generation.load(std::memory_order_acquire);
+		if ((g1 & 1u) != 0) {
+			torn = true;
+			continue;
+		}
+		const auto a = p.address.load(std::memory_order_relaxed);
+		const auto s = p.size.load(std::memory_order_relaxed);
+		const auto t = p.tick.load(std::memory_order_relaxed);
+		const auto e = p.mapping_epoch.load(std::memory_order_relaxed);
+		std::atomic_thread_fence(std::memory_order_acquire);
+		if (p.generation.load(std::memory_order_relaxed) != g1) {
+			torn = true;
+			continue;
+		}
+		if (a == 0 || a >= last || a + s <= vaddr) continue;
+		if (a <= vaddr && last <= a + s) {
+			found           = true;
+			plan.slot       = i;
+			plan.generation = g1;
+			plan.address    = a;
+			plan.size       = s;
+			tick            = t;
+			epoch           = e;
+		} else {
+			partial = true;
+		}
+	}
+	if (!found)
+		return decline(partial ? LiveCounters::SelfServePartial
+		                       : torn ? LiveCounters::SelfServeTorn : LiveCounters::SelfServeNoSlot);
+	// Its copy complete (no wait); the mapping epoch unchanged since it was made (stricter than UnmappedSince).
+	if (!m_scheduler.GetMasterSemaphore().IsFree(tick)) return decline(LiveCounters::SelfServeTick);
+	if (m_resources->MappingEpoch() != epoch) return decline(LiveCounters::SelfServeMapping);
+	LiveCounters::Add(LiveCounters::SelfServeWould);
+	// Armed (PageManager::SelfServeEnter): the GPU thread brackets its writes (guard 3) and checks its deferred no
+	// access (guard 2) until this leaves. The weave publishes the guest readbacks read below.
+	if (!Weave::Enabled() || !PageManager::SelfServeEnter()) return decline(LiveCounters::SelfServeUnarmed);
+	struct Leave {
+		~Leave() { PageManager::SelfServeLeave(); }
+	} leave;
+	plan.begin = plan.address & ~(TRACKER_PAGE_SIZE - 1);
+	plan.end   = (plan.address + plan.size + TRACKER_PAGE_SIZE - 1) & ~(TRACKER_PAGE_SIZE - 1);
+	if (plan.begin / TRACKER_REGION_SIZE != (plan.end - 1) / TRACKER_REGION_SIZE) return decline(LiveCounters::SelfServePartial);
+	const auto region = SelfServeRegion(plan.begin);
+	// No GPU write being recorded in the region now (guard 3): it may have marked pages whose bytes aren't in the ranges
+	// yet. One that begins later shows under the lock.
+	plan.writes = m_gpu_writes_recording[region].load(std::memory_order_seq_cst);
+	if ((plan.writes & 0xffffffffu) != 0) return decline(LiveCounters::SelfServeWriting);
+	// The GPU-written bytes of the pages, read under the ranges' lock: all of them the slot's (TryReadCopyFeedback needs
+	// a snapshot for each; this serve takes one slot).
+	plan.parts.clear();
+	plan.ranges.clear();
+	bool outside = false;
+	{
+		const std::shared_lock lock(m_gpu_modified_mutex);
+		m_gpu_modified_ranges.ForEachIntersection(plan.begin, plan.end - plan.begin, [&](RangeSet::Range range) {
+			if (range.address < plan.address || range.address + range.size > plan.address + plan.size) {
+				outside = true;
+				return;
+			}
+			plan.parts.push_back({range.address - plan.begin, range.size});
+			plan.ranges.push_back(range);
+		});
+	}
+	if (outside) return decline(LiveCounters::SelfServeRanges);
+	if (plan.parts.empty()) return decline(LiveCounters::SelfServeNotGpu);
+	// No image over the pages (TryReadCopyFeedback's test), the texture cache's lock taken only if free.
+	if (bool image = true; !m_texture_cache.TryTrackedDataOverlap(plan.begin, plan.end - plan.begin, &image) || image)
+		return decline(LiveCounters::SelfServeImage);
+	// The copy's priority operations run (the GPU thread's serve and CopyGuestReadback wait for them too); the slot's
+	// bytes copied out, then the slot read again: reused or invalidated since, declined.
+	m_scheduler.WaitPriorityOperations(tick);
+	plan.bytes.resize(plan.end - plan.begin);
+	const auto slot_base = plan.slot * CopyFeedback::SlotSize;
+	for (const auto& part: plan.parts) {
+		const auto offset = slot_base + (plan.begin + part.offset - plan.address);
+		feedback->download.Invalidate(offset, part.size);
+		std::memcpy(plan.bytes.data() + part.offset, feedback->download.Mapped().data() + offset, part.size);
+	}
+	std::atomic_thread_fence(std::memory_order_acquire);
+	if (feedback->published[plan.slot].generation.load(std::memory_order_relaxed) != plan.generation)
+		return decline(LiveCounters::SelfServeChanged);
+	// Write memos over the region spent before the check below (guard 3): a write that tests its memo after it marks
+	// its pages again.
+	m_self_serve_gives[region].fetch_add(1, std::memory_order_seq_cst);
+	// (Value 1: the retire's entry made before the lock, posted under it.)
+	SelfServed entry;
+	if (serve) entry = {vaddr, size, plan.ranges};
+	const auto outcome = m_memory_tracker.TryUnderRegionLock(
+	    plan.begin, LiveCounters::SelfServeRegionBusy, [&](RegionManager& manager) -> LiveCounters::Id {
+		    std::atomic_thread_fence(std::memory_order_seq_cst);
+		    if (m_gpu_writes_recording[region].load(std::memory_order_seq_cst) != plan.writes)
+			    return LiveCounters::SelfServeWriting;
+		    if (m_write_backs_in_flight[region].load(std::memory_order_seq_cst) != 0) return LiveCounters::SelfServeWriteBacks;
+		    if (feedback->published[plan.slot].generation.load(std::memory_order_acquire) != plan.generation ||
+		        m_resources->MappingEpoch() != epoch)
+			    return LiveCounters::SelfServeChanged;
+		    if (PublishedReadbackOver(plan.begin, plan.end - plan.begin)) return LiveCounters::SelfServeReadback;
+		    // The faulting page and every page with GPU-written bytes still GPU-owned (a page given back since may hold
+		    // what the game wrote there; the ranges lag a give-back until the GPU thread retires it).
+		    const auto base = manager.GetCpuAddr();
+		    if (!manager.IsModified<DirtySource::Gpu, true>((vaddr & ~(TRACKER_PAGE_SIZE - 1)) - base, TRACKER_PAGE_SIZE))
+			    return LiveCounters::SelfServeNotGpu;
+		    for (const auto& part: plan.parts)
+			    if (!manager.IsModified<DirtySource::Gpu, true>(plan.begin + part.offset - base, part.size))
+				    return LiveCounters::SelfServeNotGpu;
+		    if (!LibKernel::Memory::TryWriteBackingNoWait(plan.begin, plan.end - plan.begin, plan.bytes.data(), plan.parts.data(),
+		                                                  plan.parts.size(), /*dry=*/!serve))
+			    return LiveCounters::SelfServeBacking;
+		    if (!serve) return LiveCounters::SelfServeReady;
+		    // An observation point before anything reads the pages (S299's first serve, without it, gave wrong pictures).
+		    PageManager::SelfServeObserved();
+		    // Written back (the backing's locks already released); given back as the GPU thread's serve gives them, and
+		    // posted before the region's lock goes (see SelfServed).
+		    manager.ChangeState<DirtySource::Gpu, false>(plan.begin, plan.end - plan.begin);
+		    {
+			    const std::lock_guard lock(m_self_served_mutex);
+			    m_self_served.push_back(std::move(entry));
+			    m_self_served_any.store(true, std::memory_order_release);
+		    }
+		    return LiveCounters::SelfServed;
+	    });
+	LiveCounters::Add(outcome);
+	if (outcome != LiveCounters::SelfServed) return outcome == LiveCounters::SelfServeReady;
+	if (Scout::Running())
+		for (const auto& range: plan.ranges) Scout::NoteHostWrite(range.address, range.size, true);
+	return true;
+}
+
+// S299 (KYTY_SELF_SERVE, value 1): the GPU thread retires the serves posted (see SelfServed): their bytes out of the
+// ranges, whole (no GPU write since added any of them: each retires first), then the reads marked (`marks`; else held).
+void BufferCache::DrainSelfServed(bool marks) {
+	if (marks && !m_self_served_marks.empty()) [[unlikely]] {
+		if (m_snap_on) for (const auto& [read_vaddr, read_size]: m_self_served_marks) MarkResultRead(read_vaddr, read_size);
+		m_self_served_marks.clear();
+	}
+	if (!m_self_served_any.load(std::memory_order_acquire)) return;
+	thread_local std::vector<SelfServed> served;
+	{
+		const std::lock_guard lock(m_self_served_mutex);
+		served.swap(m_self_served);
+		m_self_served_any.store(false, std::memory_order_relaxed);
+	}
+	{
+		// (No move of m_gpu_coverage_epoch: it would spend every write memo; a serve already moved the gives of its
+		// region, which spend the memos over it, WriteMemo::gives.)
+		const std::unique_lock lock(m_gpu_modified_mutex);
+		for (const auto& entry: served) m_gpu_modified_ranges.SubtractSorted(entry.ranges);
+	}
+	LiveCounters::Add(LiveCounters::SelfServeRetired, served.size());
+	if (!marks) LiveCounters::Add(LiveCounters::SelfServeRetiredEarly, served.size());
+	for (const auto& entry: served) {
+		if (!m_snap_on) break;
+		if (marks) MarkResultRead(entry.read_vaddr, entry.read_size);
+		else m_self_served_marks.emplace_back(entry.read_vaddr, entry.read_size);
+	}
+	served.clear();
+}
+
+// S299 (KYTY_SELF_SERVE, value 2): after today's command, the bytes it left in guest memory against the slot's (`plan`,
+// a dry serve's). Compared only where settled: a part's pages neither GPU- nor CPU-dirty, the region's epoch (moved by
+// every page made CPU-dirty, every host write to one and every give-back) the same before and after the reads, the
+// slot unchanged. A read with a part that differs counts once (self_serve_mismatch); the first 16 are logged. `plant`
+// (value 3): every 64th compared read gets one byte of its first part changed first (self_serve_planted), so the
+// compare is seen to count a difference.
+void BufferCache::SelfServeCompare(SelfServePlan& plan, bool plant) {
+	auto*      feedback = m_copy_feedback_published.load(std::memory_order_acquire);
+	const auto epoch    = m_memory_tracker.RegionEpoch(plan.begin);
+	if (feedback == nullptr || epoch == 0) return void(LiveCounters::Add(LiveCounters::SelfServeUnsettled));
+	thread_local std::vector<uint8_t> now;
+	thread_local std::vector<size_t>  read;
+	now.resize(plan.end - plan.begin);
+	read.clear();
+	for (size_t i = 0; i < plan.parts.size(); ++i) {
+		const auto& part    = plan.parts[i];
+		const auto  address = plan.begin + part.offset;
+		if (m_memory_tracker.IsRegionGpuModified(address, part.size) ||
+		    m_memory_tracker.IsRegionCpuModifiedNoCreate(address, part.size))
+			continue;
+		if (LibKernel::Memory::TryReadBackingToHost(address, now.data() + part.offset, part.size)) read.push_back(i);
+	}
+	std::atomic_thread_fence(std::memory_order_acquire);
+	if (read.empty() || m_memory_tracker.RegionEpoch(plan.begin) != epoch ||
+	    feedback->published[plan.slot].generation.load(std::memory_order_acquire) != plan.generation)
+		return void(LiveCounters::Add(LiveCounters::SelfServeUnsettled));
+	LiveCounters::Add(LiveCounters::SelfServeCompared);
+	bool planted = false;
+	if (static std::atomic<uint64_t> compared {0}; plant && compared.fetch_add(1, std::memory_order_relaxed) % 64 == 0) {
+		plan.bytes[plan.parts[read.front()].offset] ^= 0x5au;
+		planted = true;
+		LiveCounters::Add(LiveCounters::SelfServePlanted);
+	}
+	for (const auto i: read) {
+		const auto& part = plan.parts[i];
+		if (std::memcmp(now.data() + part.offset, plan.bytes.data() + part.offset, part.size) == 0) continue;
+		LiveCounters::Add(LiveCounters::SelfServeMismatch);
+		// (Logged apart: the first 16 differences found with no plant, the first 4 of the planted reads.)
+		static std::atomic<uint32_t> logged {0}, logged_planted {0};
+		if ((planted ? logged_planted : logged).fetch_add(1, std::memory_order_relaxed) < (planted ? 4u : 16u)) {
+			uint64_t at = 0;
+			while (at < part.size && now[part.offset + at] == plan.bytes[part.offset + at]) ++at;
+			std::printf("S299 self_serve %s: 0x%016" PRIx64 "+0x%" PRIx64 " (slot %zu at 0x%016" PRIx64 "+0x%" PRIx64
+			            ", generation %" PRIu64 "), first at +0x%" PRIx64 ": slot 0x%02x, memory 0x%02x\n",
+			            planted ? "planted difference" : "mismatch", plan.begin + part.offset, part.size, plan.slot,
+			            plan.address, plan.size, plan.generation, at, plan.bytes[part.offset + at], now[part.offset + at]);
+			std::fflush(stdout);
+		}
+		return;
+	}
+}
+
+// S299 (KYTY_SELF_SERVE): see the declaration.
+void BufferCache::SelfServeBetweenPacketsSlow() {
+	m_self_serve_on = m_self_serve_switch->load(std::memory_order_relaxed) != 0;
+	if (m_self_serve_on != PageManager::SelfServeArmed()) [[unlikely]] PageManager::SelfServeArm(m_self_serve_on);
+	DrainSelfServed();
+}
+
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 	if (!GuestGpu::IsGpuThread() && CommandScheduler::InDeferredOperation()) {
 		EXIT("unsupported buffer readback from an asynchronous GPU completion, "
@@ -2903,6 +3214,16 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		            static_cast<unsigned long long>(size), is_write ? 1 : 0, guest ? "guest" : "render");
 	});
 	if ((!is_write || async_write) && !GuestGpu::IsGpuThread() && GuestReadbacksEnabled()) {
+		// S299 (KYTY_SELF_SERVE, live self_serve, 0 by default): 1 serves the read on this thread when a completed
+		// copy-feedback slot holds it (SelfServe), an observation point as today's serve is; 2 makes every check and
+		// lock of that serve, writes nothing, and compares the slot's bytes with what the command below leaves
+		// (SelfServeCompare; 3: with a planted difference now and then).
+		static auto&               self_serve = LiveSwitch::Find("self_serve", 0);
+		thread_local SelfServePlan plan;
+		const auto                 serve_mode = is_write ? 0 : self_serve.load(std::memory_order_relaxed);
+		const bool                 serving    = serve_mode == 1;
+		const bool planned = serve_mode != 0 && SelfServe(vaddr, size, serving, plan);
+		if (planned && serving) return;
 		std::shared_ptr<GuestReadback> request;
 		auto& gpu = m_scheduler.Context().GetGpu();
 		gpu.SendCommandSync([&] {
@@ -2926,6 +3247,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 				if (is_write) FinishWriteReadback(vaddr, size);
 			});
 		}
+		if (planned) SelfServeCompare(plan, serve_mode == 3);
 		return;
 	}
 	LiveCounters::Add(GuestGpu::IsGpuThread() ? LiveCounters::SyncReadsRender : LiveCounters::SyncReadsGuest);
@@ -3369,7 +3691,9 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	}
 	bool fully_gpu_modified = false;
 	if (is_written && kyty_local_buffer_residency_mode.load(std::memory_order_relaxed) != 0 &&
-	    native_buffer_download_depth == 0 && m_gpu_modified_ranges.Contains(vaddr, size)) {
+	    native_buffer_download_depth == 0 && !PageManager::SelfServeArmed() && m_gpu_modified_ranges.Contains(vaddr, size)) {
+		// (S299, KYTY_SELF_SERVE: not while game threads' serves are armed. A serve gives pages back before the GPU thread
+		// retires its bytes from the ranges; the page query below then decides, after the write's bracket.)
 		// Exact ranges are added only after SynchronizeBuffer marks their
 		// pages GPU-owned. Readback subtracts them before clearing page
 		// ownership; CPU writes and unmapping take that readback path.
@@ -4063,9 +4387,27 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	// light-loop chains write the same few shared blocks in every dispatch: ~2100 of ~3200 shader-written ranges a frame
 	// at Latria were repeats, each a page-table lookup, a coverage query and a range Add; ~57% of them hit, Stonefang
 	// standing 9.11 -> 8.91 ms render in the same process.)
+	// S299 (KYTY_SELF_SERVE) guard 3: while serves are armed, the write's recording bracketed in its regions (raised,
+	// sequentially consistent and fenced, before the memo's test; lowered after the Add).
+	struct Recording {
+		std::array<std::atomic<uint64_t>, SelfServeRegions>& counts;
+		uint64_t                                             first = 0, n = 0;
+		Recording(std::array<std::atomic<uint64_t>, SelfServeRegions>& c, bool on, uint64_t address, uint64_t size): counts(c) {
+			if (!on || size == 0) return;
+			first = address / TRACKER_REGION_SIZE;
+			n     = std::min<uint64_t>((address + size - 1) / TRACKER_REGION_SIZE - first + 1, SelfServeRegions);
+			for (uint64_t k = 0; k < n; ++k)
+				counts[(first + k) % SelfServeRegions].fetch_add((uint64_t {1} << 32u) | 1u, std::memory_order_seq_cst);
+			std::atomic_thread_fence(std::memory_order_seq_cst);
+		}
+		~Recording() {
+			for (uint64_t k = 0; k < n; ++k) counts[(first + k) % SelfServeRegions].fetch_sub(1, std::memory_order_release);
+		}
+	} recording(m_gpu_writes_recording, is_written && PageManager::SelfServeArmed(), vaddr, size);
 	auto& memo = m_write_memo[((vaddr >> 4u) ^ (size * 0x9e3779b97f4a7c15ull >> 40u)) % m_write_memo.size()];
 	if (is_written && memo.vaddr == vaddr && memo.size == size && memo.texel == is_texel_buffer &&
-	    memo.registration == RegistrationEpoch() && memo.coverage == m_gpu_coverage_epoch) {
+	    memo.registration == RegistrationEpoch() && memo.coverage == m_gpu_coverage_epoch &&
+	    memo.gives == SelfServeGivesOver(vaddr, size)) {
 		if (auto* buffer = m_slot_buffers.try_get(memo.id); buffer != nullptr && !buffer->is_deleted && buffer->IsInBounds(vaddr, size)) {
 			TouchBuffer(*buffer);
 			InvalidateCopyFeedback(vaddr, size);
@@ -4091,6 +4433,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		// (Not Buffer::written_serial: the write's pages were synchronized above, none of them is a CPU-dirty page an
 		// upload prologue copies later.)
 		InvalidateCopyFeedback(vaddr, size);
+		// (KYTY_SELF_SERVE: the serves posted by now retired before this write's bytes go in; see SelfServed.)
+		DrainSelfServed(/*marks=*/false);
 		{
 			const std::unique_lock lock(m_gpu_modified_mutex);
 			m_gpu_modified_ranges.Add(vaddr, size);
@@ -4103,7 +4447,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		if (Weave::Active() && Scout::Running()) Scout::NoteGpuMark(vaddr, size);
 		LiveCounters::AddGranule(vaddr, LiveCounters::GGpuWrites, 1);
 		LiveCounters::AddGranule(vaddr, LiveCounters::GGpuWriteBytes, size);
-		memo = {vaddr, size, RegistrationEpoch(), m_gpu_coverage_epoch, id, is_texel_buffer};
+		memo = {vaddr, size, RegistrationEpoch(), m_gpu_coverage_epoch, id, is_texel_buffer,
+		        SelfServeGivesOver(vaddr, size)};
 	}
 	return {buffer, buffer->Offset(vaddr)};
 }
@@ -4917,6 +5262,7 @@ void BufferCache::EndDefragmentation() {
 }
 
 void BufferCache::RunGarbageCollector(bool collect) {
+	DrainSelfServed(); // (KYTY_SELF_SERVE: ranges and pages agree for the debug build's ValidateGpuDirtyOwnership below)
 	EraseRetired();
 	const auto tick = m_gc_tick++;
 	if (m_hot_mode != 0 || m_hot_switch->load(std::memory_order_relaxed) != 0) [[unlikely]]
@@ -4950,8 +5296,11 @@ void BufferCache::RunGarbageCollector(bool collect) {
 	m_lru_cache.ForEachItemBelow(tick - age, [&](BufferId id) {
 		auto& buffer = m_slot_buffers[id];
 		EXIT_IF(buffer.is_deleted);
-		m_memory_tracker.ValidateGpuDirtyOwnership(m_gpu_modified_ranges, buffer.CpuAddress(),
-		                                           buffer.Size(), "garbage collection");
+		// (Not while game threads' serves are armed: one may give pages back during this walk, and the ranges hold their
+		// bytes until the next retire, so the two directions disagree for a moment. KYTY_SELF_SERVE, the debug build's.)
+		if (!PageManager::SelfServeArmed())
+			m_memory_tracker.ValidateGpuDirtyOwnership(m_gpu_modified_ranges, buffer.CpuAddress(), buffer.Size(),
+			                                           "garbage collection");
 		const bool dirty = m_memory_tracker.IsRegionGpuModified(buffer.CpuAddress(), buffer.Size());
 		if (dirty && !aggressive) {
 			return false;
@@ -4982,11 +5331,19 @@ void BufferCache::RunGarbageCollector(bool collect) {
 		return;
 	}
 
-	EXIT_IF(copies.empty());
-	DownloadBufferMemory(copies);
+	// (KYTY_SELF_SERVE: a game thread's serve can give all their GPU-owned pages back between the test above and the
+	// download's look at the pages: nothing left to download.)
+	EXIT_IF(copies.empty() && !PageManager::SelfServeArmed());
+	if (!copies.empty()) DownloadBufferMemory(copies);
+	// (KYTY_SELF_SERVE: the pages given back first, then the serves retired: one that gave pages back before the unmark
+	// posted under the region lock the unmark took after it, and none can give them back after it.)
+	for (const auto id: dirty_buffers) {
+		const auto& buffer = m_slot_buffers[id];
+		m_memory_tracker.UnmarkRegionAsGpuModified(buffer.CpuAddress(), buffer.Size());
+	}
+	DrainSelfServed(/*marks=*/false);
 	for (const auto id: dirty_buffers) {
 		auto& buffer = m_slot_buffers[id];
-		m_memory_tracker.UnmarkRegionAsGpuModified(buffer.CpuAddress(), buffer.Size());
 		if (m_memory_tracker.IsRegionGpuModified(buffer.CpuAddress(), buffer.Size()) ||
 		    m_gpu_modified_ranges.Intersects(buffer.CpuAddress(), buffer.Size())) {
 			EXIT("BufferCache: garbage collection retained GPU ownership\n");

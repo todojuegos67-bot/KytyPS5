@@ -45,6 +45,14 @@ struct PendingRange {
 };
 thread_local std::vector<PendingRange> g_read_protects;
 thread_local uint64_t                  g_observation_epoch = 0; // (PageManager::ObservationEpoch)
+// S299 (KYTY_SELF_SERVE) guard 2 (PageManager::SelfServeArm): armed for game threads' serves (set and cleared by the GPU
+// thread), the serves inside (SelfServeEnter / SelfServeLeave), and the GPU thread's own view: its pending no-access
+// ranges applied checked (Impl::ApplyPendingChecked), and kept within one tracker region each.
+std::atomic<bool>     g_self_serve_armed {false};
+std::atomic<uint32_t> g_self_serve_inside {0};
+// The game threads' serves of GPU results (PageManager::SelfServeObserved): a part of every thread's observation epoch.
+std::atomic<uint64_t> g_self_serve_observations {0};
+thread_local bool     g_self_serve_checked = false;
 
 // KYTY_SPEC_PROTECT_ASYNC (live spec_protect_async; on under KYTY_SPECULATE=4, off otherwise, mode-toggle.h; acts under
 // KYTY_SPECULATE=4 only): (1) the GPU thread's deferred no-access ranges pending at a submission handed to the upload worker
@@ -371,6 +379,7 @@ struct PageManager::Impl {
 	// made outside the lock, the marks cleared under it first; a reader of the marks then sees the mark and applies what
 	// it has before the call, or none and the state's no access: either way the call's no access is last.)
 	static void ApplyPending(const PendingRange& range, Region* held) noexcept {
+		if (g_self_serve_checked) [[unlikely]] return ApplyPendingChecked(range, held);
 		Region* region = g_track_pending && pending_owner != nullptr ? pending_owner->FindRegion(range.begin) : nullptr;
 		if (region == nullptr) return ProtectHost(range.begin, range.end - range.begin, NO_ACCESS_PROTECTION);
 		if (region != held && !TrackWanted()) {
@@ -384,6 +393,39 @@ struct PageManager::Impl {
 		if (region != held) lock.emplace(region->lock);
 		MarkPending(*region, range.begin, range.end, 0);
 		ProtectHost(range.begin, range.end - range.begin, NO_ACCESS_PROTECTION);
+	}
+
+	// S299 (KYTY_SELF_SERVE) guard 2: the page manager whose pages this thread's pending no-access ranges are (set as one
+	// joins, Protect).
+	static inline thread_local Impl* checked_owner = nullptr;
+
+	// S299 guard 2: a pending range applied page by page, each region's part under its lock (`held`: the caller's,
+	// not taken again): no access to the runs of pages whose state still gives it (PermsOf); the others keep the
+	// protection their last change gave them (a game thread's give-back). One call a run, ProtectHost's (zapped as
+	// the caller's scope says).
+	static void ApplyPendingChecked(const PendingRange& range, Region* held) noexcept {
+		auto* owner = checked_owner;
+		if (owner == nullptr) return ProtectHost(range.begin, range.end - range.begin, NO_ACCESS_PROTECTION);
+		for (auto chunk_begin = range.begin; chunk_begin < range.end;) {
+			const auto chunk_end   = std::min(range.end, (chunk_begin / REGION_SIZE + 1) * REGION_SIZE);
+			const auto region_base = chunk_begin / REGION_SIZE * REGION_SIZE;
+			if (auto* region = owner->FindRegion(chunk_begin); region != nullptr) {
+				std::optional<SpinGuard> lock;
+				if (region != held) lock.emplace(region->lock);
+				if (g_track_pending) MarkPending(*region, chunk_begin, chunk_end, 0);
+				const auto due  = [&](size_t page) { return PermsOf(*region, page) == NO_ACCESS_PROTECTION; };
+				const auto last = static_cast<size_t>((chunk_end - region_base + PAGE_SIZE - 1) / PAGE_SIZE);
+				for (auto first = static_cast<size_t>((chunk_begin - region_base) / PAGE_SIZE); first < last;) {
+					const bool apply = due(first);
+					auto       next  = first + 1;
+					while (next < last && due(next) == apply) next++;
+					if (apply) ProtectHost(region_base + first * PAGE_SIZE, (next - first) * PAGE_SIZE, NO_ACCESS_PROTECTION);
+					else LiveCounters::Add(LiveCounters::SelfServeNaSkipped, next - first);
+					first = next;
+				}
+			}
+			chunk_begin = chunk_end;
+		}
 	}
 
 	// KYTY_SPEC_PROTECT_ASYNC: a pending range handed to the upload worker at a submission (HandOff). Applied once, by
@@ -604,7 +646,7 @@ struct PageManager::Impl {
 		for (size_t i = 0; i < ranges.size();) {
 			// (With the marks kept, g_track_pending, only within one tracker region: ApplyPending takes its lock.)
 			if (ranges[i].begin <= end && begin <= ranges[i].end &&
-			    (!g_track_pending || ranges[i].begin / REGION_SIZE == begin / REGION_SIZE)) {
+			    ((!g_track_pending && !g_self_serve_checked) || ranges[i].begin / REGION_SIZE == begin / REGION_SIZE)) {
 				begin     = std::min(begin, ranges[i].begin);
 				end       = std::max(end, ranges[i].end);
 				ranges[i] = ranges.back();
@@ -639,12 +681,14 @@ struct PageManager::Impl {
 					if (!reapply)
 						if (auto* region = FindRegion(vaddr); region != nullptr) MarkPending(*region, vaddr, vaddr + size, 1);
 				}
+				checked_owner = this; // (S299 guard 2)
 				AddReadProtect(vaddr, vaddr + size);
 				return;
 			}
 			// (Another protection of the pages of a pending range comes after it; the other ranges stay pending:
 			// protections of disjoint pages do not depend on each other's order.)
-			FlushReadProtectOverlapping(vaddr, vaddr + size, true, g_track_pending ? FindRegion(vaddr) : nullptr);
+			FlushReadProtectOverlapping(vaddr, vaddr + size, true,
+			                            g_track_pending || g_self_serve_checked ? FindRegion(vaddr) : nullptr);
 		}
 		const auto end = vaddr + size;
 		if (protection == READ_WRITE_PROTECTION && g_unmapping_end > g_unmapping_begin &&
@@ -1098,7 +1142,47 @@ void PageManager::FlushDeferredProtection(uint64_t vaddr, uint64_t size) noexcep
 }
 
 uint64_t PageManager::ObservationEpoch() noexcept {
-	return g_observation_epoch;
+	return g_observation_epoch + g_self_serve_observations.load(std::memory_order_acquire);
+}
+
+void PageManager::SelfServeObserved() noexcept {
+	g_self_serve_observations.fetch_add(1, std::memory_order_seq_cst);
+}
+
+void PageManager::SelfServeArm(bool on) noexcept {
+	if (on == g_self_serve_checked) return;
+	// (Every no access pending now applied first, as it was made: none is left to apply the other way.)
+	FlushDeferredProtection();
+	if (on) {
+		g_self_serve_checked = true;
+		g_self_serve_armed.store(true, std::memory_order_seq_cst);
+		return;
+	}
+	// Off only with no serve inside: a serve raises its count, then reads the flag; this clears the flag, then reads the
+	// count (both sequentially consistent, fenced): one of the two sees the other.
+	g_self_serve_armed.store(false, std::memory_order_seq_cst);
+	std::atomic_thread_fence(std::memory_order_seq_cst);
+	if (g_self_serve_inside.load(std::memory_order_seq_cst) != 0) {
+		g_self_serve_armed.store(true, std::memory_order_seq_cst);
+		return;
+	}
+	g_self_serve_checked = false;
+}
+
+bool PageManager::SelfServeArmed() noexcept {
+	return g_self_serve_armed.load(std::memory_order_relaxed);
+}
+
+bool PageManager::SelfServeEnter() noexcept {
+	g_self_serve_inside.fetch_add(1, std::memory_order_seq_cst);
+	std::atomic_thread_fence(std::memory_order_seq_cst);
+	if (g_self_serve_armed.load(std::memory_order_seq_cst)) return true;
+	g_self_serve_inside.fetch_sub(1, std::memory_order_release);
+	return false;
+}
+
+void PageManager::SelfServeLeave() noexcept {
+	g_self_serve_inside.fetch_sub(1, std::memory_order_release);
 }
 
 template <bool track, bool is_read>

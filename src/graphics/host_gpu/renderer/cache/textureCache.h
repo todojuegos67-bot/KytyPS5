@@ -337,6 +337,9 @@ public:
 	void               InvalidateMemoryFromGPU(uint64_t address, uint64_t size, const char* source = "",
 	                                           const uint32_t* fill = nullptr);
 	[[nodiscard]] bool HasTrackedDataOverlap(uint64_t address, uint64_t size);
+	// S299 (KYTY_SELF_SERVE): HasTrackedDataOverlap for a thread that must not wait: false (`overlap` untouched) while
+	// the lock is held, else true with the answer in `overlap`.
+	[[nodiscard]] bool TryTrackedDataOverlap(uint64_t address, uint64_t size, bool* overlap);
 	// An image over the range holds data the GPU wrote to it (a download of the range must come
 	// from the image, not from the buffer).
 	[[nodiscard]] bool HasGpuWrittenImageOverlap(uint64_t address, uint64_t size);

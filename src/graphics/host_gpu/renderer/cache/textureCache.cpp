@@ -5962,6 +5962,17 @@ bool TextureCache::HasTrackedDataOverlap(uint64_t address, uint64_t size) {
 	return !FindImagesInRegion(address, size, false).empty();
 }
 
+bool TextureCache::TryTrackedDataOverlap(uint64_t address, uint64_t size, bool* overlap) {
+	if (!GuestRange {address, size}.Valid() || SpecVirtualOverlap(address, size)) {
+		*overlap = true;
+		return true;
+	}
+	if (!m_lock.try_lock()) return false;
+	std::unique_lock<TextureCacheLock> lock(m_lock, std::adopt_lock);
+	*overlap = !FindImagesInRegion(address, size, false).empty();
+	return true;
+}
+
 bool TextureCache::HasGpuWrittenImageOverlap(uint64_t address, uint64_t size) {
 	if (!GuestRange {address, size}.Valid()) return true;
 	// (Mode 4: a no-image target of the calling translation, GPU-written by its draw from it on in order.)

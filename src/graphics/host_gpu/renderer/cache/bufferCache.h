@@ -191,6 +191,14 @@ public:
 	// read would), before a guest read faults on them. `may_wait`: between guest packets, where a synchronous download
 	// may run (the verify's).
 	void WriteBackCompletedFeedback(bool may_wait);
+	// S299 (KYTY_SELF_SERVE): the GPU thread between packets, never inside a buffer lookup: the game threads' serves
+	// armed or not as live self_serve says (PageManager::SelfServeArm), and those made retired (DrainSelfServed).
+	// Off, and with nothing armed or posted, one load of the switch and one of the posted flag a packet.
+	void SelfServeBetweenPackets() {
+		if (m_self_serve_switch->load(std::memory_order_relaxed) != 0 || m_self_serve_on ||
+		    m_self_served_any.load(std::memory_order_relaxed) || !m_self_served_marks.empty()) [[unlikely]]
+			SelfServeBetweenPacketsSlow();
+	}
 	// KYTY_RESULT_SNAPSHOTS (live result_snapshots, default 0; src/local/result-snapshots.h), GPU thread. At each flip:
 	// the switch read for the next frame (a `set` takes effect there), the frame counted.
 	void SnapshotFrame() {
@@ -524,6 +532,64 @@ private:
 	[[nodiscard]] bool TryReadCopyFeedback(Buffer& buffer, uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool TryGuestReadFromFeedback(uint64_t vaddr, uint64_t size, bool is_write);
 	std::unique_ptr<CopyFeedback> m_copy_feedback;
+	// S299 (KYTY_SELF_SERVE): m_copy_feedback once made, for a game thread's probe (SelfServeProbe).
+	std::atomic<CopyFeedback*> m_copy_feedback_published {nullptr};
+	// S299 (KYTY_SELF_SERVE): a game thread's read served on its own thread (SelfServe; bufferCache.cpp), as planned
+	// there (SelfServePlan); value 2 compares the slot's bytes with what today's command leaves (SelfServeCompare).
+	struct SelfServePlan;
+	[[nodiscard]] bool SelfServe(uint64_t vaddr, uint64_t size, bool serve, SelfServePlan& plan);
+	void               SelfServeCompare(SelfServePlan& plan, bool plant);
+	// S299 (KYTY_SELF_SERVE, value 1): the serves made, posted under the region's lock, for the GPU thread to retire
+	// (DrainSelfServed): their bytes taken out of m_gpu_modified_ranges, then the reads marked for result snapshots
+	// (`marks` false: held for the next retire that marks, m_self_served_marks).
+	// - Until retired the ranges hold bytes of pages already given back. Code that takes "in the ranges" for "GPU-owned"
+	//   must not run meanwhile: SynchronizeBuffer's shortcut is off while armed, the collector retires after its unmark,
+	//   ~BufferCache retires first.
+	// - A GPU write retires them after it marks its pages and before it adds its bytes (ObtainBuffer). A serve that gave
+	//   back pages of the write's region before the mark posted under the lock the mark then took; one after it sees the
+	//   write's bracket and declines. So no retire takes a later write's bytes out.
+	struct SelfServed {
+		uint64_t                     read_vaddr = 0, read_size = 0;
+		std::vector<RangeSet::Range> ranges;
+	};
+	std::mutex                                     m_self_served_mutex;
+	std::vector<SelfServed>                        m_self_served;
+	std::atomic<bool>                              m_self_served_any {false};
+	std::vector<std::pair<uint64_t, uint64_t>>     m_self_served_marks; // (the GPU thread's)
+	void                                           DrainSelfServed(bool marks = true);
+	void                                           SelfServeBetweenPacketsSlow();
+	std::atomic<int64_t>*                          m_self_serve_switch = nullptr; // KYTY_SELF_SERVE (live self_serve)
+	bool                                           m_self_serve_on     = false;   // (armed by the last packet's look)
+	// S299 (KYTY_SELF_SERVE) guard 1: per tracker region (4 MiB, hashed into SelfServeRegions counters), the write-backs
+	// between their ownership check and their write (WriteBackGpuOwned, any thread; ServiceFreedReadback's). A game
+	// thread that gives pages back under the region's lock declines while its region's count isn't zero: a write-back
+	// that checked first and writes later would land GPU bytes over what the game writes once the pages are its own
+	// (LOCKS.md 4a). WriteBackInFlight raises the counts of a range's regions for its scope.
+	static constexpr size_t SelfServeRegions = 256;
+	[[nodiscard]] static size_t SelfServeRegion(uint64_t vaddr) noexcept {
+		return static_cast<size_t>(vaddr / TRACKER_REGION_SIZE % SelfServeRegions);
+	}
+	std::array<std::atomic<uint32_t>, SelfServeRegions> m_write_backs_in_flight {};
+	// S299 guard 3: per region, the GPU writes being recorded while serves are armed (ObtainBuffer's written path, from
+	// before the write memo's test to after the range's Add): the high half counts those begun, the low half those not
+	// yet ended. A write marks its pages (SynchronizeBuffer) before it adds its bytes to m_gpu_modified_ranges, and the
+	// memo's path marks nothing: a serve reads the count before its look at the ranges and declines when one was in
+	// progress then, or began by its check under the region's lock.
+	std::array<std::atomic<uint64_t>, SelfServeRegions> m_gpu_writes_recording {};
+	// Per region, moved by each serve before its check under the region's lock (sequentially consistent, as the
+	// bracket's raise): a write memo made before it over the region is spent (WriteMemo::gives, the sum over its
+	// regions), so a write recorded after a give-back marks its pages again instead of taking them as still GPU-owned.
+	// Of the serve's move-then-check and the write's raise-then-test, one sees the other.
+	std::array<std::atomic<uint64_t>, SelfServeRegions> m_self_serve_gives {};
+	[[nodiscard]] uint64_t SelfServeGivesOver(uint64_t vaddr, uint64_t size) const noexcept {
+		if (size == 0) return 0;
+		const uint64_t first = vaddr / TRACKER_REGION_SIZE;
+		const uint64_t n     = std::min<uint64_t>((vaddr + size - 1) / TRACKER_REGION_SIZE - first + 1, SelfServeRegions);
+		uint64_t       sum   = 0;
+		for (uint64_t k = 0; k < n; ++k) sum += m_self_serve_gives[(first + k) % SelfServeRegions].load(std::memory_order_seq_cst);
+		return sum;
+	}
+	struct WriteBackInFlight;
 	// KYTY_EAGER_FEEDBACK: the snapshots scheduled, in tick order.
 	struct EagerFeedback {
 		size_t   slot;
@@ -628,6 +694,7 @@ private:
 		uint64_t vaddr = 0, size = 0, registration = 0, coverage = 0;
 		BufferId id;
 		bool     texel = false;
+		uint64_t gives = 0; // (S299: m_self_serve_gives when made)
 	};
 	std::array<WriteMemo, 4096> m_write_memo {};
 	MemoryTracker                                     m_memory_tracker;
