@@ -2365,7 +2365,7 @@ bool GpuSizedWrittenEnabled(uint64_t shader_hash) {
 	static const std::vector<uint64_t> shaders = [] {
 		const char* value = std::getenv("KYTY_GPU_SIZED_WRITTEN_SHADERS");
 		std::string list  = value != nullptr ? value
-		                    : GpuSizedDynamicDefault()  ? "fb5ee753d43f3f0b,380b6ffba703cef1,4e71522e8bee1279"
+		                    : GpuSizedDynamicDefault()  ? "fb5ee753d43f3f0b"
 		                    : GpuSizedDynamicEnabled() ? "fb5ee753d43f3f0b,2ea3957af2daf690"
 		                                               : "fb5ee753d43f3f0b";
 		std::vector<uint64_t> result;

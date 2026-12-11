@@ -5826,7 +5826,7 @@ bool DrawPushDeltaEnabled() {
 		// era la lectura limpia (KYTY_CLEANREAD_LIFT, 0b13aa1), no esto. La base se invalida con cada
 		// pipeline de computo, grabacion en bruto, command buffer nuevo o layout distinto.
 		const char* value = std::getenv("KYTY_DRAW_PUSH_DELTA");
-		return value == nullptr || value[0] != '0';
+		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
 }
