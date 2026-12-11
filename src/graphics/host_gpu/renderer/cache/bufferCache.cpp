@@ -5026,7 +5026,7 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 		// A second upload to a buffer already in the batch closes it first (no write-after-write).
 		static const bool batch = [] {
 			const char* value = std::getenv("KYTY_UPLOAD_BATCH");
-			return value == nullptr || value[0] != '0';
+			return value != nullptr && value[0] == '1'; // apagado por defecto (errores graficos en VFX)
 		}();
 		if (batch && m_scheduler.Threaded()) {
 			if (m_scheduler.UploadBatchOpen() && m_scheduler.UploadBatchHas(buffer.Handle())) {

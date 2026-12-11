@@ -4833,7 +4833,7 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 static bool RebindAfterJoinEnabled() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_REBIND_AFTER_JOIN");
-		return value != nullptr && value[0] == '1';
+		return value == nullptr || value[0] != '0'; // encendido: un draw no lee un bufer ya fusionado
 	}();
 	return enabled;
 }

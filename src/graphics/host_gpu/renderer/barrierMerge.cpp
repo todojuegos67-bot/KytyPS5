@@ -253,7 +253,7 @@ inline bool Busy(const PendingGroup& group) {
 bool LazyDstEnabled() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_BARRIER_LAZY_DST");
-		const bool  on    = value == nullptr || value[0] != '0';
+		const bool  on    = value != nullptr && value[0] == '1'; // apagado por defecto (errores graficos en VFX)
 		if (on) std::fprintf(stderr, "[barrier-merge] lazy dst: dispatch-to-dispatch barriers name COMPUTE_SHADER only (KYTY_BARRIER_LAZY_DST)\n");
 		return on;
 	}();

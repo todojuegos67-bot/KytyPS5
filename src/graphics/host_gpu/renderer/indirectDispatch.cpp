@@ -378,7 +378,7 @@ MeshIndirectArgs::Result MeshIndirectArgs::Convert(const CommandRecorder& comman
 bool MeshIndirectArgs::OneDispatchEnabled() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_MESH_ARGS_ONE_DISPATCH");
-		return value == nullptr || value[0] != '0';
+		return value != nullptr && value[0] == '1'; // apagado por defecto (errores graficos en VFX)
 	}();
 	return enabled;
 }
