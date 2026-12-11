@@ -1751,10 +1751,10 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		// 20261210-054430-611, 87,6 % nativo, 0 perdidos. Necesitan las capturas de render-nativo (KYTY_RENDER_NATIVO=1:
 		// RnSombras::OnOpen instala los ganchos). KYTY_SOMBRAS_PURAS=0 / KYTY_PIEL_PURA=0 las apagan. Diagnosticos
 		// (_VERIFICAR, _DOBLE, SHADER_DUMP) siguen apagados.
-		const char* sp_env = std::getenv("KYTY_SOMBRAS_PURAS"); // (12-11) tambien del cmd (proceso), no solo del lanzador
-		const bool sp_on = (env.Has("KYTY_SOMBRAS_PURAS") && env.Get("KYTY_SOMBRAS_PURAS").rfind('2', 0) == 0) || (sp_env != nullptr && sp_env[0] == '2'); // (11/12) APAGADAS por defecto (el usuario); KYTY_SOMBRAS_PURAS=2 las enciende
+		const bool sp_on = !apagada("KYTY_SOMBRAS_PURAS"); // (12-11 12:00) ENCENDIDAS por defecto, LIMPIAS (sin copias; verificacion 0 diferencias y A/B: p99 -1,55 ms, CPU -229 ms/s, GPU/VRAM/RAM iguales, log 20261211-115549). KYTY_SOMBRAS_PURAS=0 las apaga
 		env.Default("KYTY_SOMBRAS_PURAS", sp_on ? "2" : "0");
-		{ const char* pp = std::getenv("KYTY_PIEL_PURA"); env.Default("KYTY_PIEL_PURA", ((env.Has("KYTY_PIEL_PURA") && env.Get("KYTY_PIEL_PURA").rfind('2', 0) == 0) || (pp != nullptr && pp[0] == '2')) ? "2" : "0"); } // (11/12) APAGADA por defecto: vertices rotos/parpadeo y no aporta (el usuario)
+		env.Default("KYTY_PIEL_PURA", apagada("KYTY_PIEL_PURA") ? "0" : "2"); // (12-11 12:00) ENCENDIDA por defecto (0 diferencias); =0 la apaga
+		if (sp_on && !apagada("KYTY_NATIVO_LIMPIO")) env.Default("KYTY_NATIVO_LIMPIO", "1"); // sin copias propias (obligatorio con lo nativo)
 		if (sp_on && !apagada("KYTY_RENDER_NATIVO")) env.Default("KYTY_RENDER_NATIVO", "1");
 	}
 	if (demons && !apagada("KYTY_SOMBRAS_NATIVAS") && (env.Has("KYTY_SOMBRAS_NATIVAS") ? env.Get("KYTY_SOMBRAS_NATIVAS").rfind('1', 0) == 0 : false)) {
