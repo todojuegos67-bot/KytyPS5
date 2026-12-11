@@ -2606,7 +2606,9 @@ constexpr Ps5Values kPs5[] = {
     {"ultra-1440", "0", "maximo", "", "standard", "", "muy-alto", "alto", "completa", "alto", "alto", true, true, false},
     {"calidad", "0", "maximo", "", "standard", "", "muy-alto", "alto", "completa", "alto", "alto", true, false, true},
     {"rendimiento", "0", "maximo", "", "standard", "", "alto", "alto", "mitad", "medio", "alto", true, false, true},
-    {"optimizado", "h", "maximo", "medio", "high", "ultra", "normal", "normal", "mitad", "bajo", "normal", true, false, false},
+    // (12-11, el usuario) Optimizado = los ajustes de Souls ligero / Optimizado 16/8 (su captura): texturas Maximo, sombras
+    // cercanas y lejanas Medio, distancia cercana Alto, lejana Ultra, detalle y reflejos Optimizado, IBL Media, teselado Bajo.
+    {"optimizado", "0", "medio", "medio", "high", "ultra", "optimizado", "optimizado", "mitad", "bajo", "normal", true, false, false},
     {"bajos-recursos", "1", "bajo", "bajo", "low", "ultra", "bajo", "bajo", "baja", "no", "bajo", false, false, false},
 };
 const Ps5Values* Ps5Find(const std::string& id) {
