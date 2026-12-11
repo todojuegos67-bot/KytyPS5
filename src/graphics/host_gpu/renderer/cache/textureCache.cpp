@@ -1152,8 +1152,30 @@ static bool GcGpuSuciaRetiene(const Image& image) {
 	g_gcs_ret_bytes.fetch_add(image.info.data.size, std::memory_order_relaxed);
 	return true;
 }
+// (VRAM-CORRECCION, 12-11) Log 20261211-034824-269 (8 GB, Optimizado 16/8, VRAM 7.7/8): manchas blancas y puntos
+// negros. [gc-gpu-sucia] "pintadas por la GPU borradas sin descarga 271 (655 MiB)" con KYTY_VRAM_TOPE apagado: la
+// proteccion GcProtegida solo valia dentro de una tanda de vaciado (proteger = VramTope::On() || vaciado); fuera de ella
+// el recolector (vram8/desg/normal) expulsaba destinos, profundidad, almacenamiento (historia TAA/FSR/SSR/bloom/
+// exposicion/reflejos) y lo pintado por la GPU, y lo no descargable se rehacia desde la RAM del juego vieja. Ahora
+// siempre protegido; lo pintado por la GPU sin copia valida no sale por ninguna ruta (ni con `all`). Linea
+// [vram-correccion] cada 30 s.
+namespace VramCorr {
+static std::atomic<uint64_t> sin_copia {0}, historia {0}, en_uso {0}, reup_gpu {0};
+static std::mutex                   mutex;
+static std::unordered_set<uint64_t> perdidas; // direcciones de imagenes pintadas por la GPU borradas sin copia
+static void Perdida(uint64_t addr) {
+	std::lock_guard lock(mutex);
+	if (perdidas.size() < 65536) perdidas.insert(addr);
+}
+static void Creada(uint64_t addr) {
+	std::lock_guard lock(mutex);
+	if (!perdidas.empty() && perdidas.erase(addr) != 0) reup_gpu.fetch_add(1, std::memory_order_relaxed);
+}
+} // namespace VramCorr
+
 // Una imagen pintada por la GPU borrada sin descarga: contada por su motivo.
 static void GcGpuSuciaPerdida(const Image& image) {
+	VramCorr::Perdida(image.info.data.address);
 	if (image.IsBufferModified()) {
 		g_gcs_buf.fetch_add(1, std::memory_order_relaxed);
 		g_gcs_buf_bytes.fetch_add(image.info.data.size, std::memory_order_relaxed);
@@ -1172,6 +1194,14 @@ static bool GcProtegida(const Image& image) {
 	return image.IsGpuModified() || image.usage.render_target || image.usage.depth_target || image.usage.storage ||
 	       image.usage.video_out || image.info.IsDepth() ||
 	       SombrasVram::Es(image.info.data.address); // (SOMBRAS-VRAM) muestreada por un draw de sombra en los ultimos 2 min
+}
+// (VRAM-CORRECCION) Motivo del rechazo de una protegida (para la linea [vram-correccion]).
+static void VramCorrRechazo(const Image& image, bool sin_copia) {
+	if (image.IsGpuModified() && sin_copia) VramCorr::sin_copia.fetch_add(1, std::memory_order_relaxed);
+	else if (image.IsGpuModified() || image.usage.render_target || image.usage.depth_target || image.usage.storage ||
+	         image.usage.video_out || image.info.IsDepth())
+		VramCorr::historia.fetch_add(1, std::memory_order_relaxed);
+	else VramCorr::en_uso.fetch_add(1, std::memory_order_relaxed);
 }
 
 // (RT-GRANDE-VIEJO, 11-25) Log 20261125-105844: [vram-desg] RT de 3840x2160 f97 (63 MiB) en arena 0 (paginas GPU del
@@ -1485,6 +1515,7 @@ static uint64_t FlushRamGuard(int level) {
 } // namespace GestorTex
 
 ImageId TextureCache::InsertImage(const ImageInfo& info, bool may_fail) {
+	VramCorr::Creada(info.data.address); // (VRAM-CORRECCION) re-subida de una pintada por la GPU borrada sin copia
 	VramReparto::Created(info); // (VRAM-REPARTO; REUP-FIRMA: con su forma)
 	SombrasVram::Creada(info.data.address, info.data.size); // (SOMBRAS-VRAM) re-subida de una de sombras
 	const Envio1::Scope envio1_new(Envio1::TexNew); // (envio1)
@@ -1585,7 +1616,10 @@ size_t TextureCache::ReclaimImageMemory(uint64_t bytes, bool all) {
 			const auto* owner = m_slot_images.try_get(id);
 			if (owner == nullptr || !owner->registered || owner->depth_id) return false;
 			if (!all && SombrasVram::Protege(owner->info.data.address, owner->info.data.size)) return false; // (SOMBRAS-VRAM)
-			if (!all && VramTope::On() && GcProtegida(*owner)) return false; // (N3-REAL)
+			if (!all && GcProtegida(*owner)) { // (N3-REAL; VRAM-CORRECCION: siempre, no solo con el tope)
+				VramCorrRechazo(*owner, !SafeToDownload(*owner));
+				return false;
+			}
 			// (N3-BLOQ) Nativa usada en los ultimos ~30 s: se queda (volveria enseguida).
 			if (!all && VramTope::On() && (owner->IsSparse() || TexNativa::AnyOwned(owner->info.data.address, owner->info.data.End())) &&
 			    m_lru_cache.TickOf(owner->lru_id) + VramTope::NatUsoTicks > m_gc_tick)
@@ -1620,7 +1654,12 @@ size_t TextureCache::ReclaimImageMemory(uint64_t bytes, bool all) {
 	std::erase_if(victims, [&](ImageId id) {
 		auto& owner = m_slot_images[id];
 		if (!owner.IsGpuModified()) return false;
-		if (SafeToDownload(owner) && !TryDownloadImage(id)) {
+		if (!SafeToDownload(owner)) { // (VRAM-CORRECCION) sin copia valida: no se suelta (ni con `all`)
+			VramCorr::sin_copia.fetch_add(1, std::memory_order_relaxed);
+			freed -= owner.AccountedSize();
+			return true;
+		}
+		if (!TryDownloadImage(id)) {
 			freed -= owner.AccountedSize();
 			return true;
 		}
@@ -10973,6 +11012,10 @@ void TextureCache::RunGarbageCollector() {
 			            static_cast<unsigned long long>(g_gcs_cpu_bytes.load() >> 20u), static_cast<unsigned long long>(g_gcs_buf.load()),
 			            static_cast<unsigned long long>(g_gcs_buf_bytes.load() >> 20u), static_cast<unsigned long long>(g_gcs_ret.load()),
 			            static_cast<unsigned long long>(g_gcs_ret_bytes.load() >> 20u));
+			std::printf("[vram-correccion] expulsiones rechazadas por: escrita por GPU sin copia %llu, historia %llu, en uso %llu | "
+			            "re-subidas de imagenes escritas por GPU %llu (debe ser 0)\n",
+			            static_cast<unsigned long long>(VramCorr::sin_copia.load()), static_cast<unsigned long long>(VramCorr::historia.load()),
+			            static_cast<unsigned long long>(VramCorr::en_uso.load()), static_cast<unsigned long long>(VramCorr::reup_gpu.load()));
 			std::fflush(stdout);
 		}
 		// (vram8) Every 60 s: the array images of 256 MiB or more made, the BC pool views kept to their layer bound
@@ -11650,18 +11693,21 @@ void TextureCache::RunGarbageCollector() {
 	std::vector<ImageId> offloaded_later;
 	std::vector<ImageId> native_later; // (P1) con rangos "solo en la GPU": despues de las demas
 	uint64_t   prot_bytes = 0; // (N3-REAL)
-	const bool proteger   = VramTope::On() || vaciado; // (VRAM-VACIADO) nunca sombras/destinos/profundidad/GPU
+	const bool proteger   = true; // (VRAM-CORRECCION) siempre: nunca sombras/destinos/profundidad/almacenamiento/GPU (antes solo con tope o en el vaciado)
 	std::vector<ImageId> rtg_ids; // (RT-GRANDE-VIEJO)
 	m_lru_cache.ForEachItemBelow(tick - stale_ticks, [&](ImageId id) {
 		const auto* owner = m_slot_images.try_get(id);
 		// (SOMBRAS-VRAM) Lo que muestrean las sombras no sale por ninguna ruta (con o sin tope; el cambio de mundo si)
-		if (!mundo && owner != nullptr && owner->registered && SombrasVram::Protege(owner->info.data.address, owner->info.data.size))
+		if (!mundo && owner != nullptr && owner->registered && SombrasVram::Protege(owner->info.data.address, owner->info.data.size)) {
+			VramCorr::en_uso.fetch_add(1, std::memory_order_relaxed);
 			return false;
+		}
 		if (proteger && owner != nullptr && owner->registered && GcProtegida(*owner)) { // (N3-REAL) RT/profundidad/GPU
 			// (RT-GRANDE-VIEJO) Excepcion: un RT de color grande fuera de las arenas sin usar >= RtGrandeTicks sale CON su
 			// descarga a la RAM del juego (si se vuelve a usar se rehace con sus bytes exactos, no con datos viejos).
 			if (!RtGrandeViejo(*owner, m_lru_cache.TickOf(owner->lru_id), tick) ||
 			    (owner->IsGpuModified() && (!SafeToDownload(*owner) || owner->info.data.size > RtGrandeDescargaMax))) {
+				VramCorrRechazo(*owner, !SafeToDownload(*owner));
 				prot_bytes += owner->info.data.size;
 				return false;
 			}
@@ -11778,7 +11824,12 @@ void TextureCache::RunGarbageCollector() {
 		if (owner->IsGpuModified()) {
 			const bool rtg = !rtg_ids.empty() && std::find(rtg_ids.begin(), rtg_ids.end(), id) != rtg_ids.end(); // (W14)
 			g_rtg_descarga_propia = rtg;
-			const bool bajada     = !SafeToDownload(*owner) || TryDownloadImage(id);
+			if (!SafeToDownload(*owner)) { // (VRAM-CORRECCION) sin copia valida: se queda (antes se borraba y volvia vieja)
+				g_rtg_descarga_propia = false;
+				VramCorr::sin_copia.fetch_add(1, std::memory_order_relaxed);
+				continue;
+			}
+			const bool bajada     = TryDownloadImage(id);
 			g_rtg_descarga_propia = false;
 			if (!bajada) {
 				continue;
