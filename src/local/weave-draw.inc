@@ -83,6 +83,15 @@ struct RenderExecutor::WeaveScratch {
 	// The last range noted at each of 64 page slots of the parcel's pages: a range inside one adds nothing to the union
 	// the parcel's end sorts and merges. (Cleared at the parcel's first note: its pages start empty.)
 	std::array<std::pair<uint64_t, uint64_t>, 64> pages_seen {};
+	// With page chains (Weave::Result::chains, ChainsBegin at the parcel's begin): the parcel's pages, open-addressed
+	// by page number. A slot holds chain_base + 1 + the page's index in Result::chain_pages; one at or below chain_base
+	// is empty (each parcel raises it by ChainPagesMax, so no fill). The page noted last and its index, so a read on it
+	// looks nothing up. The last range noted, which NoteRange keeps as the list's last.
+	static constexpr uint32_t        ChainSlots = 2048, ChainPagesMax = 1024;
+	std::array<uint32_t, ChainSlots> chain_slots {};
+	uint32_t                         chain_base = 0, chain_last = 0;
+	uint64_t                         chain_last_page = UINT64_MAX;
+	std::pair<uint64_t, uint64_t>    chain_back {};
 
 	// The linear copies listed before the worker's parcel and not yet run as it began (the reader's records): a range
 	// one writes is read from the copy's source instead (RenderExecutor::WeaveCopiesBegin, WeaveCopy, WeaveCopiesEnd
@@ -157,6 +166,15 @@ struct RenderExecutor::WeaveScratch {
 	// A range of guest memory the worker read (the parcel's pages, which the open tests against the scout's write
 	// ring).
 	void NoteRange(Weave::Result& result, uint64_t address, uint64_t bytes);
+	// With page chains: the parcel's notes begun; NoteRange's skip and extension, then the bytes it adds to the union
+	// [from, end) split at page edges into pieces on their pages' chains; a page's index in Result::chain_pages, added
+	// when new (UINT32_MAX: the table holds ChainPagesMax pages); and the fallback past that, the pieces and [from,
+	// end) made today's list, the parcel's later notes today's.
+	void                   ChainsBegin() noexcept;
+	void                   NoteChained(Weave::Result& result, uint64_t address, uint64_t bytes);
+	void                   ChainBytes(Weave::Result& result, uint64_t from, uint64_t end);
+	[[nodiscard]] uint32_t ChainPage(Weave::Result& result, uint64_t page);
+	static void            ChainsFallBack(Weave::Result& result, uint64_t from, uint64_t end);
 	// A need: the GPU thread's turn does it at the stretch's first draw (a set's validation, a draw state's targets, a
 	// set's transit under a draw state), once a stretch.
 	static void NoteNeed(Weave::NeedKind kind, const NativeXprDrawState* state, const TableImageSet* set,
@@ -260,6 +278,10 @@ RenderExecutor::WeaveScratch& RenderExecutor::WeaveHere() {
 }
 
 void RenderExecutor::WeaveScratch::NoteRange(Weave::Result& result, uint64_t address, uint64_t bytes) {
+	if (result.chains) {
+		NoteChained(result, address, bytes);
+		return;
+	}
 	auto& ranges = result.pages;
 	if (ranges.empty()) pages_seen.fill({0, 0});
 	if (bytes == 0) return;
@@ -274,6 +296,100 @@ void RenderExecutor::WeaveScratch::NoteRange(Weave::Result& result, uint64_t add
 	}
 	ranges.emplace_back(address, address + bytes);
 	pages_seen[(address >> 12u) & 63u] = ranges.back();
+}
+
+void RenderExecutor::WeaveScratch::ChainsBegin() noexcept {
+	pages_seen.fill({0, 0});
+	chain_back      = {0, 0};
+	chain_last_page = UINT64_MAX;
+	if (chain_base > UINT32_MAX - 2u * ChainPagesMax) {
+		chain_slots.fill(0);
+		chain_base = 0;
+	}
+	chain_base += ChainPagesMax;
+}
+
+// NoteRange's skip and extension, on the last range noted as NoteRange's list would hold it; then only the bytes the
+// union gains, chained by page. (So the pieces' union is the union NoteRange's list holds: every byte read.)
+void RenderExecutor::WeaveScratch::NoteChained(Weave::Result& result, uint64_t address, uint64_t bytes) {
+	if (bytes == 0) return;
+	const uint64_t end = address + bytes;
+	if (const auto& known = pages_seen[(address >> 12u) & 63u]; known.first <= address && end <= known.second) return;
+	auto& back = chain_back;
+	if (address >= back.first && address <= back.second) {
+		const uint64_t from                   = back.second;
+		back.second                           = std::max(back.second, end);
+		pages_seen[(back.first >> 12u) & 63u] = back;
+		if (end > from) ChainBytes(result, from, end);
+		return;
+	}
+	back                               = {address, end};
+	pages_seen[(address >> 12u) & 63u] = back;
+	ChainBytes(result, address, end);
+}
+
+// Each page's piece of [from, end) onto its chain: it extends the page's newest piece when it starts inside it or at
+// its end (reads mostly come in address order), else it is the chain's new head.
+void RenderExecutor::WeaveScratch::ChainBytes(Weave::Result& result, uint64_t from, uint64_t end) {
+	while (from < end) {
+		const uint64_t page = from >> 12u, base = page << 12u, stop = std::min(end, base + 4096u);
+		if (page != chain_last_page) {
+			const auto at = ChainPage(result, page);
+			if (at == UINT32_MAX) {
+				ChainsFallBack(result, from, end);
+				return;
+			}
+			chain_last_page = page;
+			chain_last      = at;
+		}
+		auto&      entry    = result.chain_pages[chain_last];
+		const auto begin_at = static_cast<uint16_t>(from - base), end_at = static_cast<uint16_t>(stop - base);
+		if (entry.head != UINT32_MAX) {
+			if (auto& piece = result.chain_pieces[entry.head]; begin_at >= piece.begin && begin_at <= piece.end) {
+				piece.end = std::max(piece.end, end_at);
+				from      = stop;
+				continue;
+			}
+		}
+		result.chain_pieces.push_back({.begin = begin_at, .end = end_at, .next = entry.head});
+		entry.head = static_cast<uint32_t>(result.chain_pieces.size() - 1u);
+		from       = stop;
+	}
+}
+
+// By linear probing from the page's hashed slot. The table holds at most half its slots, so a probe ends at an empty
+// one.
+uint32_t RenderExecutor::WeaveScratch::ChainPage(Weave::Result& result, uint64_t page) {
+	for (auto slot = static_cast<uint32_t>((page * 0x9E3779B97F4A7C15ull) >> 53u);;
+	     slot = (slot + 1u) & (ChainSlots - 1u)) {
+		if (const uint32_t held = chain_slots[slot]; held > chain_base) {
+			if (const uint32_t at = held - chain_base - 1u; result.chain_pages[at].page == page) return at;
+			continue;
+		}
+		const auto at = static_cast<uint32_t>(result.chain_pages.size());
+		if (at >= ChainPagesMax) return UINT32_MAX;
+		chain_slots[slot] = chain_base + at + 1u;
+		result.chain_pages.push_back({.page = page});
+		return at;
+	}
+}
+
+// (Its end sorts and merges the list, and the open tests it, as without page chains.)
+void RenderExecutor::WeaveScratch::ChainsFallBack(Weave::Result& result, uint64_t from, uint64_t end) {
+	auto& ranges = result.pages;
+	for (const auto& entry: result.chain_pages) {
+		const uint64_t base = entry.page << 12u;
+		for (auto at = entry.head; at != UINT32_MAX; at = result.chain_pieces[at].next)
+			ranges.emplace_back(base + result.chain_pieces[at].begin, base + result.chain_pieces[at].end);
+	}
+	ranges.emplace_back(from, end);
+	result.chains           = false;
+	result.chains_fell_back = true;
+}
+
+std::atomic<int64_t>& RenderExecutor::WeavePageChains() {
+	static auto& value = LiveSwitch::Find("weave_page_chains", 0);
+	return value;
 }
 
 void RenderExecutor::WeaveScratch::NoteNeed(Weave::NeedKind kind, const NativeXprDrawState* state,

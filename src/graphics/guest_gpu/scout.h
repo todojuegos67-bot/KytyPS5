@@ -175,6 +175,13 @@ static_assert(sizeof(Ticket) <= 4096);
 // `passed_over`'s write-clock windows (begin, end], sorted (the copies the parcel read through), is passed over.
 [[nodiscard]] uint32_t RangesWrittenSince(uint64_t clock, std::span<const std::pair<uint64_t, uint64_t>> ranges,
                                           std::span<const std::pair<uint64_t, uint64_t>> passed_over = {});
+// RangesWrittenSince for a parcel that kept its bytes by page: `pages` are the pages it read ([begin, end) on 4 KiB
+// edges, sorted, merged), and an entry over one of them is over the bytes read only when `meets(context, first, last)`
+// says a byte it read lies in [first, last]. The same answer as RangesWrittenSince over the bytes read.
+[[nodiscard]] uint32_t RangesWrittenSinceOnPages(uint64_t clock, std::span<const std::pair<uint64_t, uint64_t>> pages,
+                                                 bool (*meets)(const void* context, uint64_t first, uint64_t last),
+                                                 const void*                                    context,
+                                                 std::span<const std::pair<uint64_t, uint64_t>> passed_over = {});
 
 // Render thread, at TableDraw: the ticket of its current draw (tickets of earlier draws dropped), null when the scout
 // made none; and the draw's packet (the ticket's identity).

@@ -184,6 +184,17 @@ struct RegisterLog {
 	bool                  on = false;
 };
 
+// With page chains (KYTY_WEAVE_PAGE_CHAINS): a page a worker read, and the newest of the pieces it read there, each
+// piece [begin, end) within the page and chained to the page's piece before it (UINT32_MAX ends the chain).
+struct ChainPage {
+	uint64_t page = 0; // its number (address >> 12)
+	uint32_t head = UINT32_MAX;
+};
+struct ChainPiece {
+	uint16_t begin = 0, end = 0; // bytes within the page, end at most 4096
+	uint32_t next  = UINT32_MAX;
+};
+
 // What a worker made of a parcel (its slot's; the vectors kept allocated from parcel to parcel).
 struct Result {
 	std::vector<Made>                          made;
@@ -203,6 +214,13 @@ struct Result {
 	std::vector<std::pair<uint64_t, uint64_t>> pages;   // the byte ranges read, [begin, end), sorted and merged
 	std::vector<const void*>                   objects; // the made draws' pairs, sets and draw states, sorted, unique
 	std::vector<uint64_t>                      copies_used; // the linear copies read through (their records)
+	// The form its worker noted in, set as it began (KYTY_WEAVE_PAGE_CHAINS) and followed by its end and the open:
+	// with `chains`, the bytes read are pieces chained by page, the pages sorted at the end, and `pages` holds their
+	// page-edge ranges, merged; without, `pages` holds the bytes read as above. `chains_fell_back`: its pages outgrew
+	// the worker's page table, so from there it noted today's way (`chains` false; counted at the open).
+	std::vector<ChainPage>  chain_pages;
+	std::vector<ChainPiece> chain_pieces;
+	bool                    chains = false, chains_fell_back = false;
 	// The clocks as the worker began: the scout's write clock, the free log's, the shader map generation, the texture
 	// cache's image start epoch, the BDA table generation, the pipelines evicted.
 	uint64_t write_clock = 0, freed_clock = 0, shader_generation = 0, image_start_epoch = 0, bda_generation = 0;

@@ -974,6 +974,39 @@ uint32_t RangesWrittenSince(uint64_t clock, std::span<const std::pair<uint64_t, 
 	return 0;
 }
 
+// RangesWrittenSince's loop on the pages, each entry over a page read asked of `meets` before the copy rule and the
+// codes: so an entry decides as it would over the bytes read, at the same clock.
+uint32_t RangesWrittenSinceOnPages(uint64_t clock, std::span<const std::pair<uint64_t, uint64_t>> pages,
+                                   bool (*meets)(const void* context, uint64_t first, uint64_t last),
+                                   const void* context, std::span<const std::pair<uint64_t, uint64_t>> passed_over) {
+	const auto now = g_write_clock.load(std::memory_order_acquire);
+	if (now == clock || pages.empty()) return 0;
+	if (now - clock >= WriteEntries) return 4;
+	for (auto at = clock + 1; at <= now; ++at) {
+		const auto& entry = g_writes[at % WriteEntries];
+		if (entry.clock.load(std::memory_order_acquire) != at) return 4;
+		const auto marked = entry.first.load(std::memory_order_relaxed);
+		const auto last   = entry.last.load(std::memory_order_relaxed);
+		std::atomic_thread_fence(std::memory_order_acquire);
+		if (entry.clock.load(std::memory_order_relaxed) != at) return 4;
+		const auto first_byte = marked & HostWrite::Address, last_byte = last & HostWrite::Address;
+		if (last_byte < pages.front().first || first_byte >= pages.back().second) continue;
+		const auto after = std::upper_bound(pages.begin(), pages.end(), last_byte,
+		                                    [](uint64_t value, const auto& range) { return value < range.first; });
+		if (after == pages.begin() || std::prev(after)->second <= first_byte) continue;
+		// (On a page read: over the bytes read only when a piece of that page holds one of its bytes.)
+		if (!meets(context, first_byte, last_byte)) continue;
+		const bool gpu_mark = (marked & HostWrite::GpuMark) != 0;
+		if (!gpu_mark && (last & HostWrite::Copy) != 0 && !passed_over.empty()) {
+			const auto window = std::upper_bound(passed_over.begin(), passed_over.end(), at,
+			                                     [](uint64_t value, const auto& w) { return value <= w.first; });
+			if (window != passed_over.begin() && at <= std::prev(window)->second) continue;
+		}
+		return gpu_mark ? 3u : (last & HostWrite::WriteBack) != 0 ? 2u : 1u;
+	}
+	return 0;
+}
+
 Reason CurrentReason() {
 	const auto ordinal = g_render_count - 1;
 	const auto noted   = g_reasons[ordinal & (ReasonEntries - 1)].load(std::memory_order_relaxed);

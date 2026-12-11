@@ -27,6 +27,23 @@ static vk::Buffer WeaveBufferHandle(uint64_t bits) {
 	return vk::Buffer(std::bit_cast<VkBuffer>(bits));
 }
 
+// With page chains, the write-ring test's question of a parcel (`context`, its Weave::Result): whether a byte it read
+// lies in [first, last], by the pieces of the pages it read there.
+static bool WeaveChainsMeet(const void* context, uint64_t first, uint64_t last) {
+	const auto&    r         = *static_cast<const Weave::Result*>(context);
+	const uint64_t last_page = last >> 12u;
+	for (auto page = std::ranges::lower_bound(r.chain_pages, first >> 12u, {}, &Weave::ChainPage::page);
+	     page != r.chain_pages.end() && page->page <= last_page; ++page) {
+		const uint64_t base = page->page << 12u;
+		for (auto at = page->head; at != UINT32_MAX;) {
+			const auto& piece = r.chain_pieces[at];
+			if (base + piece.begin <= last && base + piece.end > first) return true;
+			at = piece.next;
+		}
+	}
+	return false;
+}
+
 bool RenderExecutor::WeaveStart(uint32_t workers, const void* processor,
                                 bool (*same)(const void* processor, const Weave::Registers& start,
                                              const Weave::RegisterLog& log, uint32_t first, uint32_t index)) {
@@ -146,6 +163,9 @@ bool RenderExecutor::WeaveOpen(Weave::Parcel& parcel, bool copies_matched,
 	if (r.spoiled || r.lost || r.made.empty() || r.slab.ring < 0 || begun.slab < 0 ||
 	    PipelineEvictionCount() != r.evictions)
 		return false;
+	// (Its worker's page chains filled its page table, so it noted the rest today's way: counted for each parcel
+	// tested.)
+	if (r.chains_fell_back) LiveCounters::Add(LiveCounters::WeavePageChainsFallbacks);
 	auto& resources = m_context.GetGpuResources();
 	auto& textures  = m_context.GetTextureCache();
 	// Each test asks only where its epoch moved since the worker began, and only over what the parcel read: the mapping
@@ -176,7 +196,10 @@ bool RenderExecutor::WeaveOpen(Weave::Parcel& parcel, bool copies_matched,
 	o.freed_hits.clear();
 	o.freed_lost = Weave::FreedHits(o.freed_scanned, r.objects, o.freed_hits) == 2;
 	if (o.freed_lost) return refuse(LiveCounters::WeaveParcelsRefusedFreed);
-	if (Scout::RangesWrittenSince(r.write_clock, r.pages, copies_passed) != 0)
+	// (With page chains, in the form its worker noted: `pages` are page-edge, and an entry on a page read is asked of
+	// the page's pieces.)
+	if ((r.chains ? Scout::RangesWrittenSinceOnPages(r.write_clock, r.pages, &WeaveChainsMeet, &r, copies_passed)
+	              : Scout::RangesWrittenSince(r.write_clock, r.pages, copies_passed)) != 0)
 		return refuse(LiveCounters::WeaveParcelsRefusedRing);
 	o.parcel          = &parcel;
 	o.result          = &r;

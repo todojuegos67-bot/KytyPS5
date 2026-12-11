@@ -784,6 +784,10 @@ private:
 	// set only when TableDraw's note of their last placement no longer holds, and notes what it places. WeaveOpen
 	// reads it once a turn; the weave's start line gives it.
 	[[nodiscard]] static std::atomic<int64_t>& WeaveTurnNotes();
+	// KYTY_WEAVE_PAGE_CHAINS (weave_page_chains), off by default: a worker keeps the bytes it reads as pieces chained
+	// by page, so the parcel's end sorts its pages, not its ranges, and the open's write-ring test walks the pieces of
+	// a page an entry lands on. WeaveParcelBegin reads it once a make; the weave's start line gives it.
+	[[nodiscard]] static std::atomic<int64_t>& WeavePageChains();
 	// Their parts: a worker's strand break and stretch; the turn's needs, strand test, depth clear plan, recopies,
 	// stamps and image-start test.
 	struct WeaveClear;

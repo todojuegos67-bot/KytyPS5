@@ -313,17 +313,30 @@ void WeaveAddOnce(std::vector<T>& list, size_t begin, const T& entry, uint64_t h
 // held index and argument ranges, slab copies), with their first draw too; its least epochs; its stamps (pairs, sets
 // and draw states once each, with the last draw that holds them, whose variant and proof the stamp takes; pipelines in
 // the order of their first bind; draw states whose targets were found in place, in the order of their last use). The
-// register log's links: each block's next write of the same block, so the skip applies only the last.
+// register log's links: each block's next write of the same block, so the skip applies only the last. (With page
+// chains, Result::chains: the pages read sorted, the bytes left in their chains, and the pages' ranges merged.)
 void WeaveLists(Weave::Result& r) {
-	std::sort(r.pages.begin(), r.pages.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
-	size_t kept = 0;
-	for (size_t i = 0; i < r.pages.size(); ++i) {
-		if (kept != 0 && r.pages[i].first <= r.pages[kept - 1].second)
-			r.pages[kept - 1].second = std::max(r.pages[kept - 1].second, r.pages[i].second);
-		else
-			r.pages[kept++] = r.pages[i];
+	if (r.chains) {
+		std::sort(r.chain_pages.begin(), r.chain_pages.end(),
+		          [](const auto& x, const auto& y) { return x.page < y.page; });
+		for (const auto& entry: r.chain_pages) {
+			const uint64_t begin = entry.page << 12u;
+			if (!r.pages.empty() && r.pages.back().second == begin)
+				r.pages.back().second = begin + 4096u;
+			else
+				r.pages.emplace_back(begin, begin + 4096u);
+		}
+	} else {
+		std::sort(r.pages.begin(), r.pages.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+		size_t kept = 0;
+		for (size_t i = 0; i < r.pages.size(); ++i) {
+			if (kept != 0 && r.pages[i].first <= r.pages[kept - 1].second)
+				r.pages[kept - 1].second = std::max(r.pages[kept - 1].second, r.pages[i].second);
+			else
+				r.pages[kept++] = r.pages[i];
+		}
+		r.pages.resize(kept);
 	}
-	r.pages.resize(kept);
 	r.objects.clear();
 	for (const auto& made: r.made)
 		for (const void* object: {made.pair, made.set, made.state})
@@ -500,6 +513,13 @@ bool RenderExecutor::WeaveParcelBegin(uint32_t worker, Weave::Parcel& parcel, HW
 	r.log.counts.clear();
 	r.log.on = false;
 	r.pages.clear();
+	// KYTY_WEAVE_PAGE_CHAINS (WeavePageChains), read once a make, before any read: the form of its notes, which its end
+	// and the open follow.
+	r.chains           = WeavePageChains().load(std::memory_order_relaxed) != 0;
+	r.chains_fell_back = false;
+	r.chain_pages.clear();
+	r.chain_pieces.clear();
+	if (r.chains) WeaveHere().ChainsBegin();
 	r.objects.clear();
 	r.copies_used.clear();
 	r.spoiled = r.lost = false;
