@@ -24,7 +24,7 @@ namespace Kyty::Graphics::PadIcons {
 // One icon of a texture: the whole texture (w == 0) or one rectangle of an atlas, in mip-0 texels.
 struct Entry {
 	uint32_t    x = 0, y = 0, w = 0, h = 0;
-	std::string name; // a b x y lb rb lt rt ls rs l r dpad dup ddown dleft dright menu view
+	std::string name; // a b x y lb rb lt rt ls rs l r dpad dup ddown dleft dright menu view slash pad (the pad picture)
 };
 
 [[nodiscard]] bool Enabled();

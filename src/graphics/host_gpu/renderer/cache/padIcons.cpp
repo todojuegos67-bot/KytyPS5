@@ -28,7 +28,34 @@ struct BuiltIn {
 	const char* name;
 };
 constexpr BuiltIn kBuiltIn[] = {
-    {0, 0, 0, 0, 0, nullptr}, // (empty until the dump: see the report)
+    // From the KYTY_WOLV_ICON_DUMP run (395 textures), identified by eye after decoding. 76x76 BC7 prompts:
+    {0xa3c0c25dd2eb2c04, 0, 0, 0, 0, "a"},      // cross
+    {0x89dd4a70e9e964d1, 0, 0, 0, 0, "b"},      // circle
+    {0xfa58464d2247cdf0, 0, 0, 0, 0, "x"},      // square
+    {0xd16f57c409132a9e, 0, 0, 0, 0, "y"},      // triangle
+    {0xf8f4e9134706dbbb, 0, 0, 0, 0, "y"},      // triangle (green-marked variant)
+    {0xb123fabeabd1ceb0, 0, 0, 0, 0, "l"},      // L (left stick)
+    {0x2b34bd0b8e72f3a1, 0, 0, 0, 0, "r"},      // R (right stick)
+    {0x72bf560035b635df, 0, 0, 0, 0, "ls"},     // L3
+    {0xa224083ffb164a7b, 0, 0, 0, 0, "rs"},     // R3
+    {0xca81bcd4489a7b00, 0, 0, 0, 0, "dup"},    // d-pad up
+    {0x1b5d0e80687fc77d, 0, 0, 0, 0, "ddown"},  // d-pad down
+    {0x569ed2835d375fb1, 0, 0, 0, 0, "dleft"},  // d-pad left
+    {0x93838bd0c0507b63, 0, 0, 0, 0, "dright"}, // d-pad right
+    {0xf3659701b02f4de9, 0, 0, 0, 0, "menu"},   // OPTIONS
+    // 88x56 BC7 shoulder tabs:
+    {0x192e545956b36616, 0, 0, 0, 0, "lb"}, // L1
+    {0x992e4a34d0df14a0, 0, 0, 0, 0, "rb"}, // R1
+    {0x4653e877608dd98b, 0, 0, 0, 0, "lt"}, // L2
+    {0x272497dff2315629, 0, 0, 0, 0, "rt"}, // R2
+    // Others:
+    {0x3bf9f1b21c0de920, 0, 0, 0, 0, "a"},      // 74x74 RGBA cross (accessibility prompt, blue mark)
+    {0xdb968364752c9a4c, 0, 0, 0, 0, "view"},   // 80x64 BC7 touch pad (pause menu)
+    {0xe0a06bd3b8afd5a8, 0, 0, 0, 0, "rs"},     // 128x128 BC7 R3 (large cap)
+    {0x087150601eb2b0ef, 0, 0, 86, 56, "lt"},   // 196x56 RGBA "L2 / R2" atlas
+    {0x087150601eb2b0ef, 86, 0, 24, 56, "slash"},
+    {0x087150601eb2b0ef, 110, 0, 86, 56, "rt"},
+    // The PS5 pad picture of the controls menu was not in the dump: add "<hash> pad" to iconos-xbox.txt.
 };
 
 std::once_flag                                      g_once;
@@ -146,14 +173,21 @@ struct Canvas {
 	}
 };
 
-constexpr Rgba kBody {0.13f, 0.13f, 0.14f, 1}, kRim {0.55f, 0.56f, 0.58f, 1}, kWhite {0.95f, 0.95f, 0.95f, 1};
-constexpr Rgba kGreen {0.36f, 0.78f, 0.25f, 1}, kRed {0.90f, 0.22f, 0.20f, 1}, kBlue {0.20f, 0.50f, 0.95f, 1},
-               kYellow {0.98f, 0.78f, 0.12f, 1};
+// Colours sampled from the game's own prompts (76x76 / 88x56 BC7 icons): navy body, warm beige ring and glyph,
+// grey-beige stick lip, muted outline. Stored as they are (the game keeps these bytes in UNORM textures).
+constexpr Rgba C8(int r, int g, int b, float a = 1) {
+	return {r / 255.0f, g / 255.0f, b / 255.0f, a};
+}
+constexpr Rgba kNavy = C8(3, 30, 43), kNavyA = C8(3, 30, 43, 0.82f), kBeige = C8(207, 201, 175),
+               kLip = C8(156, 158, 142), kArm = C8(80, 94, 93), kEdge = C8(104, 101, 89, 0.5f), kWhite = C8(255, 255, 255);
+// The face letters keep the usual Xbox hues, toned down to sit with the game's palette.
+constexpr Rgba kGreen = C8(132, 184, 108), kRed = C8(214, 112, 100), kBlue = C8(106, 154, 214), kYellow = C8(226, 194, 98);
 
 void Text(Canvas& cv, float rx, float ry, float rw, float rh, const char* text, Rgba c, float cx, float cy,
-          float size) {
+          float size, float weight = 0.12f) {
 	const size_t n   = std::strlen(text);
-	const float  gw  = size * 0.62f, gap = size * 0.18f;
+	const float  k   = rh / rw; // glyph widths in u, heights in v: keep the glyphs upright in non-square rects
+	const float  gw  = size * 0.62f * k, gap = size * 0.2f * k;
 	const float  tw  = n * gw + (n - 1) * gap;
 	const float  sx0 = cx - tw / 2, sy0 = cy - size / 2;
 	std::vector<Seg> segs;
@@ -165,78 +199,243 @@ void Text(Canvas& cv, float rx, float ry, float rw, float rh, const char* text, 
 			segs.push_back({ox + s.x0 * gw, sy0 + s.y0 * size, ox + s.x1 * gw, sy0 + s.y1 * size});
 		}
 	}
-	const float stroke = size * 0.11f;
+	// Strokes measured in pixels so non-square rects keep round strokes.
+	const float stroke = size * weight * std::min(rw, rh);
 	cv.Paint(rx, ry, rw, rh, c, [&](float u, float v) {
 		for (const auto& s: segs) {
-			if (SegDist(u, v, s) <= stroke) return true;
+			const Seg p {s.x0 * rw, s.y0 * rh, s.x1 * rw, s.y1 * rh};
+			if (SegDist(u * rw, v * rh, p) <= stroke) return true;
 		}
 		return false;
 	});
 }
 
-bool InCircle(float u, float v, float r) {
-	const float dx = u - 0.5f, dy = v - 0.5f;
+bool InCircle(float u, float v, float r, float cx = 0.5f, float cy = 0.5f) {
+	const float dx = u - cx, dy = v - cy;
 	return dx * dx + dy * dy <= r * r;
 }
-bool InRound(float u, float v, float x0, float y0, float x1, float y1, float rad) {
-	const float cx = std::clamp(u, x0 + rad, x1 - rad), cy = std::clamp(v, y0 + rad, y1 - rad);
-	return (u - cx) * (u - cx) + (v - cy) * (v - cy) <= rad * rad;
+// Rounded rectangle with its own radius per corner (tl, tr, br, bl), all in pixels.
+bool InCorners(float X, float Y, float x0, float y0, float x1, float y1, float tl, float tr, float br, float bl) {
+	if (X < x0 || X > x1 || Y < y0 || Y > y1) return false;
+	auto corner = [&](float cx, float cy, float r, bool left, bool top) {
+		const bool inBox = (left ? X < cx : X > cx) && (top ? Y < cy : Y > cy);
+		return !inBox || (X - cx) * (X - cx) + (Y - cy) * (Y - cy) <= r * r;
+	};
+	return corner(x0 + tl, y0 + tl, tl, true, true) && corner(x1 - tr, y0 + tr, tr, false, true) &&
+	       corner(x1 - br, y1 - br, br, false, false) && corner(x0 + bl, y1 - bl, bl, true, false);
+}
+
+// ---- Line drawing (the pad picture): coverage by 4x4 supersampling, each segment only over its own box. ----
+struct Lines {
+	uint32_t           w, h;
+	std::vector<float> cov;
+	Lines(uint32_t w_, uint32_t h_): w(w_), h(h_), cov(size_t {w_} * h_) {}
+	void Seg(float x0, float y0, float x1, float y1, float r) { // pixels
+		const int bx0 = std::max(0, static_cast<int>(std::floor(std::min(x0, x1) - r - 1)));
+		const int by0 = std::max(0, static_cast<int>(std::floor(std::min(y0, y1) - r - 1)));
+		const int bx1 = std::min<int>(w, static_cast<int>(std::ceil(std::max(x0, x1) + r + 1)));
+		const int by1 = std::min<int>(h, static_cast<int>(std::ceil(std::max(y0, y1) + r + 1)));
+		const Kyty::Graphics::PadIcons::Seg s {x0, y0, x1, y1};
+		for (int y = by0; y < by1; y++) {
+			for (int x = bx0; x < bx1; x++) {
+				int hit = 0;
+				for (int sy = 0; sy < 4; sy++) {
+					for (int sx = 0; sx < 4; sx++) {
+						if (SegDist(x + (sx + 0.5f) / 4, y + (sy + 0.5f) / 4, s) <= r) hit++;
+					}
+				}
+				float& c = cov[size_t {static_cast<uint32_t>(y)} * w + x];
+				c        = std::max(c, hit / 16.0f);
+			}
+		}
+	}
+};
+struct P2 {
+	float x, y;
+};
+// Smooth closed (or open) curve through the points: Catmull-Rom, 12 steps a span.
+std::vector<P2> Spline(const std::vector<P2>& p, bool closed) {
+	std::vector<P2> out;
+	const int       n     = static_cast<int>(p.size());
+	const int       spans = closed ? n : n - 1;
+	auto at = [&](int i) { return closed ? p[(i % n + n) % n] : p[std::clamp(i, 0, n - 1)]; };
+	for (int i = 0; i < spans; i++) {
+		const P2 a = at(i - 1), b = at(i), c = at(i + 1), d = at(i + 2);
+		for (int k = 0; k < 12; k++) {
+			const float t = k / 12.0f, t2 = t * t, t3 = t2 * t;
+			out.push_back({0.5f * (2 * b.x + (-a.x + c.x) * t + (2 * a.x - 5 * b.x + 4 * c.x - d.x) * t2 + (-a.x + 3 * b.x - 3 * c.x + d.x) * t3),
+			               0.5f * (2 * b.y + (-a.y + c.y) * t + (2 * a.y - 5 * b.y + 4 * c.y - d.y) * t2 + (-a.y + 3 * b.y - 3 * c.y + d.y) * t3)});
+		}
+	}
+	out.push_back(closed ? out.front() : p.back());
+	return out;
+}
+
+// Original front view of a pad with the Xbox layout (left stick high, d-pad low, right stick low, face buttons
+// high right, two centre buttons and one below them, bumpers and triggers), thin white lines on transparent, no logo.
+// Coordinates in a unit square; the shape is our own.
+void DrawPad(Canvas& cv, float rx, float ry, float rw, float rh) {
+	const float s = std::min(rw, rh), ox = rx + (rw - s) / 2, oy = ry + (rh - s) / 2;
+	Lines       ln(cv.w, cv.h);
+	const float lw = std::max(0.8f, s * 0.0024f);
+	auto poly = [&](const std::vector<P2>& q, float width) {
+		for (size_t i = 1; i < q.size(); i++) ln.Seg(ox + q[i - 1].x * s, oy + q[i - 1].y * s, ox + q[i].x * s, oy + q[i].y * s, width);
+	};
+	auto mirror = [](std::vector<P2> q) {
+		for (auto& p: q) p.x = 1 - p.x;
+		return q;
+	};
+	auto circle = [&](float cx, float cy, float r, float width) {
+		std::vector<P2> q;
+		for (int i = 0; i <= 64; i++) q.push_back({cx + r * std::cos(i * 6.2831853f / 64), cy + r * std::sin(i * 6.2831853f / 64)});
+		poly(q, width);
+	};
+	auto text = [&](const char* t, float cx, float cy, float size) {
+		const size_t n  = std::strlen(t);
+		const float  gw = size * 0.62f, gap = size * 0.22f, tw = n * gw + (n - 1) * gap;
+		for (size_t i = 0; i < n; i++) {
+			std::vector<Seg> g;
+			Glyph(t[i], g);
+			for (auto sg: g) {
+				const float x0 = cx - tw / 2 + i * (gw + gap);
+				poly({{x0 + sg.x0 * gw, cy - size / 2 + sg.y0 * size}, {x0 + sg.x1 * gw, cy - size / 2 + sg.y1 * size}}, lw);
+			}
+		}
+	};
+	// Body: left half from the top centre down the outer edge, round the grip and back along the bottom.
+	const std::vector<P2> half = {{0.50f, 0.352f}, {0.41f, 0.343f}, {0.31f, 0.332f}, {0.22f, 0.345f}, {0.155f, 0.388f},
+	                              {0.118f, 0.462f}, {0.104f, 0.560f}, {0.112f, 0.660f}, {0.140f, 0.748f}, {0.188f, 0.800f},
+	                              {0.242f, 0.800f}, {0.280f, 0.752f}, {0.318f, 0.684f}, {0.366f, 0.640f}, {0.432f, 0.622f}};
+	std::vector<P2> body = half;
+	body.push_back({0.50f, 0.618f});
+	for (int i = static_cast<int>(half.size()) - 1; i >= 1; i--) body.push_back({1 - half[i].x, half[i].y});
+	poly(Spline(body, true), lw * 1.3f);
+	// Bumpers (a band over each shoulder) and triggers (behind, above them).
+	const std::vector<P2> lb = {{0.150f, 0.383f}, {0.172f, 0.335f}, {0.225f, 0.302f}, {0.300f, 0.293f}, {0.352f, 0.303f},
+	                            {0.360f, 0.322f}, {0.346f, 0.336f}};
+	const std::vector<P2> lt = {{0.200f, 0.304f}, {0.196f, 0.252f}, {0.214f, 0.212f}, {0.256f, 0.196f}, {0.300f, 0.204f},
+	                            {0.322f, 0.240f}, {0.326f, 0.294f}};
+	for (const auto& q: {lb, lt}) {
+		poly(Spline(q, false), lw);
+		poly(Spline(mirror(q), false), lw);
+	}
+	text("LB", 0.262f, 0.315f, 0.018f);
+	text("RB", 0.738f, 0.315f, 0.018f);
+	text("LT", 0.262f, 0.245f, 0.022f);
+	text("RT", 0.738f, 0.245f, 0.022f);
+	// Left stick (high) and right stick (low): rim and cap.
+	circle(0.245f, 0.455f, 0.066f, lw);
+	circle(0.245f, 0.455f, 0.044f, lw);
+	circle(0.628f, 0.568f, 0.058f, lw);
+	circle(0.628f, 0.568f, 0.039f, lw);
+	// D-pad (low left): a rounded plus in a shallow well.
+	{
+		const float cx = 0.372f, cy = 0.568f, a = 0.019f, l = 0.050f;
+		circle(cx, cy, 0.064f, lw * 0.8f);
+		poly({{cx - a, cy - l}, {cx + a, cy - l}, {cx + a, cy - a}, {cx + l, cy - a}, {cx + l, cy + a}, {cx + a, cy + a},
+		      {cx + a, cy + l}, {cx - a, cy + l}, {cx - a, cy + a}, {cx - l, cy + a}, {cx - l, cy - a}, {cx - a, cy - a},
+		      {cx - a, cy - l}},
+		     lw);
+	}
+	// Face buttons in a diamond (Y top, B right, A bottom, X left), each with its letter.
+	{
+		const float cx = 0.755f, cy = 0.455f, d = 0.050f, r = 0.024f, t = 0.020f;
+		circle(cx, cy - d, r, lw); text("Y", cx, cy - d, t);
+		circle(cx + d, cy, r, lw); text("B", cx + d, cy, t);
+		circle(cx, cy + d, r, lw); text("A", cx, cy + d, t);
+		circle(cx - d, cy, r, lw); text("X", cx - d, cy, t);
+	}
+	// Centre: two small buttons (view, menu) and one below them; no logo button.
+	circle(0.438f, 0.430f, 0.015f, lw);
+	circle(0.562f, 0.430f, 0.015f, lw);
+	poly(Spline({{0.488f, 0.488f}, {0.512f, 0.488f}, {0.516f, 0.498f}, {0.512f, 0.508f}, {0.488f, 0.508f}, {0.484f, 0.498f}}, true), lw);
+	// Composite the coverage in white.
+	for (uint32_t y = 0; y < cv.h; y++) {
+		for (uint32_t x = 0; x < cv.w; x++) {
+			const float a = ln.cov[size_t {y} * cv.w + x];
+			if (a <= 0) continue;
+			auto&       d = cv.px[size_t {y} * cv.w + x];
+			const float o = a + d.a * (1 - a);
+			d.r = (kWhite.r * a + d.r * d.a * (1 - a)) / o;
+			d.g = (kWhite.g * a + d.g * d.a * (1 - a)) / o;
+			d.b = (kWhite.b * a + d.b * d.a * (1 - a)) / o;
+			d.a = o;
+		}
+	}
 }
 
 void DrawIcon(Canvas& cv, const std::string& name, float rx, float ry, float rw, float rh) {
-	// Square area centred in the rect.
+	if (name == "pad") {
+		DrawPad(cv, rx, ry, rw, rh);
+		return;
+	}
+	// Shoulder buttons use the whole rect (the game's are 88x56 tabs); the rest a centred square.
+	if (name == "lb" || name == "rb" || name == "lt" || name == "rt") {
+		const bool  trig = name[1] == 't', right = name[0] == 'r';
+		const float W = rw, H = rh, big = H * 0.42f, small = H * 0.16f, sweep = H * 0.85f;
+		auto shape = [&](float inset) {
+			return [=](float u, float v) {
+				const float X = u * W, Y = v * H, x0 = W * 0.04f + inset, y0 = H * 0.08f + inset, x1 = W * 0.96f - inset,
+				            y1 = H * 0.92f - inset;
+				if (!trig) return InCorners(X, Y, x0, y0, x1, y1, big - inset, big - inset, small, small);
+				return InCorners(X, Y, x0, y0, x1, y1, small, small, right ? sweep - inset : small, right ? small : sweep - inset);
+			};
+		};
+		cv.Paint(rx, ry, rw, rh, kEdge, shape(0));
+		cv.Paint(rx, ry, rw, rh, kNavy, shape(std::max(1.0f, H * 0.05f)));
+		const char* t = name == "lb" ? "LB" : name == "rb" ? "RB" : name == "lt" ? "LT" : "RT";
+		Text(cv, rx, ry, rw, rh, t, kBeige, trig ? (right ? 0.44f : 0.56f) : 0.5f, 0.52f, 0.42f, 0.11f);
+		return;
+	}
+	if (name == "slash") {
+		cv.Paint(rx, ry, rw, rh, kBeige, [&](float u, float v) {
+			const Seg s {0.62f * rw, 0.3f * rh, 0.38f * rw, 0.7f * rh};
+			return SegDist(u * rw, v * rh, s) <= std::max(1.0f, rh * 0.035f);
+		});
+		return;
+	}
 	const float s = std::min(rw, rh);
 	rx += (rw - s) / 2;
 	ry += (rh - s) / 2;
 	rw = rh = s;
-	auto disc = [&](Rgba c, float r) { cv.Paint(rx, ry, rw, rh, c, [r](float u, float v) { return InCircle(u, v, r); }); };
+	auto disc = [&](Rgba c, float r, float cx = 0.5f, float cy = 0.5f) {
+		cv.Paint(rx, ry, rw, rh, c, [=](float u, float v) { return InCircle(u, v, r, cx, cy); });
+	};
+	auto ring = [&](Rgba c, float r0, float r1) {
+		cv.Paint(rx, ry, rw, rh, c, [=](float u, float v) { return InCircle(u, v, r1) && !InCircle(u, v, r0); });
+	};
+	// Face button like the game's: dark disc, thin beige ring, the glyph in the middle.
 	auto face = [&](const char* letter, Rgba c) {
-		disc(kRim, 0.48f);
-		disc(kBody, 0.44f);
-		Text(cv, rx, ry, rw, rh, letter, c, 0.5f, 0.5f, 0.42f);
+		disc(kNavyA, 0.43f);
+		ring(kBeige, 0.405f, 0.445f);
+		Text(cv, rx, ry, rw, rh, letter, c, 0.5f, 0.5f, 0.40f, 0.13f);
 	};
-	auto bumper = [&](const char* t, bool trigger) {
-		cv.Paint(rx, ry, rw, rh, kRim, [trigger](float u, float v) {
-			return trigger ? InRound(u, v, 0.18f, 0.06f, 0.82f, 0.94f, 0.22f) : InRound(u, v, 0.02f, 0.24f, 0.98f, 0.76f, 0.16f);
-		});
-		cv.Paint(rx, ry, rw, rh, kBody, [trigger](float u, float v) {
-			return trigger ? InRound(u, v, 0.22f, 0.1f, 0.78f, 0.9f, 0.19f) : InRound(u, v, 0.06f, 0.28f, 0.94f, 0.72f, 0.13f);
-		});
-		Text(cv, rx, ry, rw, rh, t, kWhite, 0.5f, 0.5f, trigger ? 0.26f : 0.26f);
-	};
+	// Stick like the game's L/R/L3/R3: a dark cap over a grey-beige lip.
 	auto stick = [&](const char* t) {
-		disc(kRim, 0.48f);
-		disc(kBody, 0.44f);
-		cv.Paint(rx, ry, rw, rh, kRim, [](float u, float v) { return InCircle(u, v, 0.3f) && !InCircle(u, v, 0.26f); });
-		Text(cv, rx, ry, rw, rh, t, kWhite, 0.5f, 0.5f, t[1] != 0 ? 0.24f : 0.3f);
+		disc(kLip, 0.42f, 0.5f, 0.56f);
+		disc(kNavy, 0.40f, 0.5f, 0.47f);
+		Text(cv, rx, ry, rw, rh, t, kBeige, 0.5f, 0.47f, t[1] != 0 ? 0.26f : 0.32f, 0.14f);
 	};
 	auto dpad = [&](int lit) { // lit: 0 none, 1 up, 2 down, 3 left, 4 right
-		auto arm = [](float u, float v) {
-			return (u >= 0.36f && u <= 0.64f && v >= 0.06f && v <= 0.94f) || (v >= 0.36f && v <= 0.64f && u >= 0.06f && u <= 0.94f);
+		disc(kNavyA, 0.44f);
+		ring(kLip, 0.42f, 0.46f);
+		auto arm = [](int which, float u, float v) {
+			const float a = 0.12f;
+			switch (which) {
+				case 1: return InCorners(u, v, 0.5f - a, 0.12f, 0.5f + a, 0.5f, 0.04f, 0.04f, 0, 0);
+				case 2: return InCorners(u, v, 0.5f - a, 0.5f, 0.5f + a, 0.88f, 0, 0, 0.04f, 0.04f);
+				case 3: return InCorners(u, v, 0.12f, 0.5f - a, 0.5f, 0.5f + a, 0.04f, 0, 0, 0.04f);
+				default: return InCorners(u, v, 0.5f, 0.5f - a, 0.88f, 0.5f + a, 0, 0.04f, 0.04f, 0);
+			}
 		};
-		cv.Paint(rx, ry, rw, rh, kRim, arm);
-		cv.Paint(rx, ry, rw, rh, kBody, [](float u, float v) {
-			return (u >= 0.4f && u <= 0.6f && v >= 0.1f && v <= 0.9f) || (v >= 0.4f && v <= 0.6f && u >= 0.1f && u <= 0.9f);
-		});
-		if (lit != 0) {
-			cv.Paint(rx, ry, rw, rh, kWhite, [lit](float u, float v) {
-				switch (lit) {
-					case 1: return u >= 0.4f && u <= 0.6f && v >= 0.1f && v <= 0.36f;
-					case 2: return u >= 0.4f && u <= 0.6f && v >= 0.64f && v <= 0.9f;
-					case 3: return v >= 0.4f && v <= 0.6f && u >= 0.1f && u <= 0.36f;
-					default: return v >= 0.4f && v <= 0.6f && u >= 0.64f && u <= 0.9f;
-				}
-			});
+		for (int i = 1; i <= 4; i++) {
+			cv.Paint(rx, ry, rw, rh, i == lit ? kBeige : kArm, [=](float u, float v) { return arm(i, u, v); });
 		}
 	};
 	if (name == "a") face("A", kGreen);
 	else if (name == "b") face("B", kRed);
 	else if (name == "x") face("X", kBlue);
 	else if (name == "y") face("Y", kYellow);
-	else if (name == "lb") bumper("LB", false);
-	else if (name == "rb") bumper("RB", false);
-	else if (name == "lt") bumper("LT", true);
-	else if (name == "rt") bumper("RT", true);
 	else if (name == "ls" || name == "l3") stick("LS");
 	else if (name == "rs" || name == "r3") stick("RS");
 	else if (name == "l") stick("L");
@@ -247,21 +446,23 @@ void DrawIcon(Canvas& cv, const std::string& name, float rx, float ry, float rw,
 	else if (name == "dleft") dpad(3);
 	else if (name == "dright") dpad(4);
 	else if (name == "menu") {
-		disc(kRim, 0.48f);
-		disc(kBody, 0.44f);
-		cv.Paint(rx, ry, rw, rh, kWhite, [](float u, float v) {
-			return u >= 0.3f && u <= 0.7f && ((v >= 0.33f && v <= 0.39f) || (v >= 0.47f && v <= 0.53f) || (v >= 0.61f && v <= 0.67f));
+		disc(kNavyA, 0.43f);
+		ring(kBeige, 0.405f, 0.445f);
+		cv.Paint(rx, ry, rw, rh, kBeige, [](float u, float v) {
+			return InCorners(u, v, 0.31f, 0.33f, 0.69f, 0.39f, 0.03f, 0.03f, 0.03f, 0.03f) ||
+			       InCorners(u, v, 0.31f, 0.47f, 0.69f, 0.53f, 0.03f, 0.03f, 0.03f, 0.03f) ||
+			       InCorners(u, v, 0.31f, 0.61f, 0.69f, 0.67f, 0.03f, 0.03f, 0.03f, 0.03f);
 		});
 	} else if (name == "view") {
-		disc(kRim, 0.48f);
-		disc(kBody, 0.44f);
+		disc(kNavyA, 0.43f);
+		ring(kBeige, 0.405f, 0.445f);
 		auto box = [](float u, float v, float x0, float y0) {
 			const float x1 = x0 + 0.26f, y1 = y0 + 0.22f;
 			const bool  in = u >= x0 && u <= x1 && v >= y0 && v <= y1;
 			const bool  hole = u >= x0 + 0.05f && u <= x1 - 0.05f && v >= y0 + 0.05f && v <= y1 - 0.05f;
 			return in && !hole;
 		};
-		cv.Paint(rx, ry, rw, rh, kWhite, [box](float u, float v) { return box(u, v, 0.28f, 0.32f) || box(u, v, 0.44f, 0.46f); });
+		cv.Paint(rx, ry, rw, rh, kBeige, [box](float u, float v) { return box(u, v, 0.28f, 0.32f) || box(u, v, 0.44f, 0.46f); });
 	}
 }
 
@@ -272,7 +473,7 @@ struct Px8 {
 Px8 To8(const Rgba& c, bool srgb) {
 	auto ch = [srgb](float v) {
 		v = std::clamp(v, 0.0f, 1.0f);
-		if (!srgb) v = v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f); // drawn in sRGB
+		(void)srgb; // stored as drawn: the game keeps its UI colours as these bytes (UNORM and sRGB alike)
 		return static_cast<uint8_t>(std::lround(v * 255));
 	};
 	const uint8_t a = static_cast<uint8_t>(std::lround(std::clamp(c.a, 0.0f, 1.0f) * 255));
