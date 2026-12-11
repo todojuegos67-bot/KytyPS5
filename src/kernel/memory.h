@@ -111,6 +111,17 @@ static_assert(sizeof(KernelMemoryPoolBlockStats) == 16,
 void                   RegisterCallbacks(callback_func_t alloc_func, callback_func_t free_func);
 void                   SetFlexibleMemorySize(uint64_t size);
 bool                   TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size);
+// S299 (KYTY_SELF_SERVE): GPU results into GPU-owned pages from a game thread holding a tracker region's lock, never
+// waiting: `count` parts of [vaddr, vaddr + size) (offset from vaddr, size; within the range, ascending), their bytes at
+// the same offsets of `data`. One guest mapping (joined pieces as one, as TryWriteBacking's), no physical byte of it
+// mapped twice, no texture or file offload on. False at once with nothing written when the backing's map lock or data
+// mutex is held, a reader's slot is over its pages, or any of those fails. No OnHostAccess (it can wait for the GPU
+// thread). `dry`: every check and lock, nothing written (value 2). Every lock is released before it returns.
+struct BackingPart {
+	uint64_t offset = 0, size = 0;
+};
+bool                   TryWriteBackingNoWait(uint64_t vaddr, uint64_t size, const uint8_t* data, const BackingPart* parts,
+                                             size_t count, bool dry);
 // With frame generation: the address range held free above the guest since start-up, released right before the
 // Vulkan device is made (ReserveGuestRegions, issue #45). Nothing without it.
 void                   ReleaseFrameGenAddressHole();

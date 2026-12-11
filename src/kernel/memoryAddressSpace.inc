@@ -469,6 +469,48 @@ public:
 		                          });
 	}
 
+	// S299 (KYTY_SELF_SERVE, Memory::TryWriteBackingNoWait): TryTransferBacking<true>'s one-mapping write that never
+	// waits (its caller holds a tracker region's spin lock; LOCKS.md 3): the map lock shared and the data mutex each by
+	// a try; the range in one mapping (FindContainingUnlocked: no span write, no hull); no physical byte of it mapped twice
+	// (CoverageUnique: a write through an alias would show where no tracker lock is held); DataWriteFence's two-sided
+	// publication with the reader slots read once (one over the pages: false, the publication cleared). The fence, the
+	// data mutex and the map lock are released before it returns (the caller's unmark then takes no lock under them).
+	bool TryWriteBackingNoWait(uint64_t vaddr, uint64_t size, const uint8_t* data, const BackingPart* parts, size_t count,
+	                           bool dry) {
+		if (data == nullptr || parts == nullptr || count == 0 || !IsAvailable() || size == 0 || UINT64_MAX - vaddr < size)
+			return false;
+		for (size_t i = 0; i < count; ++i)
+			if (parts[i].size == 0 || parts[i].offset >= size || parts[i].size > size - parts[i].offset) return false;
+		std::shared_lock map(m_mutex, std::try_to_lock);
+		if (!map.owns_lock()) return false;
+		MapEntry entry {};
+		if (!FindContainingUnlocked(vaddr, size, &entry)) return false;
+		const auto begin = entry.backing_offset + vaddr - entry.vaddr;
+		if (!RangeOk(begin, size) || !CoverageUnique(begin, begin + size)) return false;
+		std::unique_lock data_lock(m_data_mutex, std::try_to_lock);
+		if (!data_lock.owns_lock()) return false;
+		const auto pages = PackPages(begin, begin + size);
+		m_data_write_pages.store(pages, std::memory_order_seq_cst);
+		bool clear = true;
+		for (const auto& slot: m_host_read_slots)
+			if (PagesOverlap(slot.pages.load(std::memory_order_seq_cst), pages)) {
+				clear = false;
+				break;
+			}
+		if (clear && !dry) {
+			// (Only a write moves the preparations' alias epoch: a decline or a dry run sends no direct draw to its
+			// fallback.)
+			GuestBackingMutation mutation;
+			for (size_t i = 0; i < count; ++i) {
+				auto* backing = m_backing_base + begin + parts[i].offset;
+				std::memcpy(backing, data + parts[i].offset, parts[i].size);
+				FreshMemory::MarkBacking(reinterpret_cast<uint64_t>(backing), parts[i].size);
+			}
+		}
+		m_data_write_pages.store(0, std::memory_order_release);
+		return clear;
+	}
+
 	// A write of bytes no data writer writes, such as a linear copy's into pages the CPU owns (TryWriteBacking's GPU
 	// results go to GPU-owned pages only: BufferCache::WriteBackGpuOwned): its own mutex and fence, so it never waits
 	// behind a data write (the render thread's linear copies waited there ~1.5 times a frame, 0.13 ms at Latria). A
@@ -2049,6 +2091,10 @@ public:
 
 	bool TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size) {
 		return m_backing->TryWriteBacking(vaddr, data, size);
+	}
+	bool TryWriteBackingNoWait(uint64_t vaddr, uint64_t size, const uint8_t* data, const BackingPart* parts, size_t count,
+	                           bool dry) {
+		return m_backing->TryWriteBackingNoWait(vaddr, size, data, parts, count, dry);
 	}
 	bool TryWriteCpuBacking(uint64_t vaddr, const void* data, uint64_t size) {
 		return m_backing->TryWriteCpuBacking(vaddr, data, size);

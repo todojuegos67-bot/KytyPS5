@@ -1446,6 +1446,13 @@ bool TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size) {
 	       g_guest_address_space->TryWriteBacking(vaddr, data, size);
 }
 
+bool TryWriteBackingNoWait(uint64_t vaddr, uint64_t size, const uint8_t* data, const BackingPart* parts, size_t count,
+                           bool dry) {
+	// (With an offload on, never: its ranges' backing views may have no access, and giving them back can wait.)
+	if (TextureOffload::AnyEnabled()) return false;
+	return g_guest_address_space != nullptr && g_guest_address_space->TryWriteBackingNoWait(vaddr, size, data, parts, count, dry);
+}
+
 bool TryWriteCpuBacking(uint64_t vaddr, const void* data, uint64_t size) {
 	TextureOffload::OnHostAccess(vaddr, size, false, true); // (TryWriteBacking)
 	return g_guest_address_space != nullptr &&
