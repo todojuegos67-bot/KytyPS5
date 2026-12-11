@@ -130,6 +130,7 @@ static bool NativoLimpio() {
 static std::atomic<uint64_t> g_limpio_skin {0}, g_limpio_anim {0};
 static std::atomic<uint64_t> g_tex_ancla[2][2] {}; // (12-11l) [ruido, recorte][igual, CAMBIADO]
 static std::atomic<bool>     g_tex_ancla_dicho {false};
+static std::atomic<uint64_t> g_rec_ancla[3] {}; // (12-11m) recorte cambiado: misma textura / vista de AHORA puesta / sin vista
 static std::atomic<uint64_t> g_filas_ancla[2] {}, g_ps_ancla[2] {}, g_est_cache[2] {};
 // (12-11f) KYTY_SOMBRAS_ESTATICA_CACHE (con LIMPIO; 1 por defecto): estaticas con vertices/indices de la cache del emulador
 static std::atomic<uint64_t> g_9c5f_al_juego {0}, g_fade_al_juego {0}, g_ilegible_ancla {0}, g_fade_ancla[2] {}, g_rango_ancla[2] {}, g_ib_ancla[2] {};
@@ -2771,8 +2772,33 @@ bool GrabarTarde(void* p, VkCommandBuffer cb) {
 					            d.t_ru[0], d.t_ru[1], d.t_ru[2], d.t_ru[3], d.t_ru[4], d.t_ru[5], d.t_ru[6], d.t_ru[7], t8[0], t8[1], t8[2],
 					            t8[3], t8[4], t8[5], t8[6], t8[7]);
 			}
-			if (d.t_al[3] != 0 && LeeN(t8, d.ps_pk[3] + pt.tex, 32))
-				g_tex_ancla[1][std::memcmp(t8, d.t_al, 32) != 0 ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+			if (d.t_al[3] != 0 && LeeN(t8, d.ps_pk[3] + pt.tex, 32)) {
+				const bool c = std::memcmp(t8, d.t_al, 32) != 0;
+				g_tex_ancla[1][c ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+				if (c) {
+					// (12-11m) T# del recorte cambiado entre anotar y ancla: si es OTRA textura (otra clave de la cache), la
+					// vista de AHORA, la que el emulador publico al muestrearla (SombrasTex::VistaLeer, sin cerrojo); si es la
+					// misma (solo cambian palabras que no eligen imagen), nada.
+					const SombrasTex::FnClave fc = SombrasTex::g_clave.load(std::memory_order_acquire);
+					uint64_t                  k0 = 0, k1 = 0;
+					if (fc != nullptr && fc(d.t_al, &k0) && fc(t8, &k1) && k0 == k1) {
+						g_rec_ancla[0].fetch_add(1, std::memory_order_relaxed);
+					} else {
+						uint32_t       hu = 0;
+						uint64_t       sq = 0;
+						const uint64_t v  = (fc != nullptr && k1 != 0) ? SombrasTex::VistaLeer(k1, &hu, &sq) : 0;
+						const size_t   i  = static_cast<size_t>(&d - t->dib.data());
+						if (v != 0 && 2 * i + 1 < t->ii.size()) {
+							t->ii[2 * i + 1].imageView = reinterpret_cast<VkImageView>(v);
+							if (d.t_ruido < 0 || d.t_ruido == d.t_alfa) t->ii[2 * i].imageView = reinterpret_cast<VkImageView>(v); // (sin ruido: el recorte en los dos)
+							std::memcpy(d.t_al, t8, 32);
+							g_rec_ancla[1].fetch_add(1, std::memory_order_relaxed);
+						} else {
+							g_rec_ancla[2].fetch_add(1, std::memory_order_relaxed);
+						}
+					}
+				}
+			}
 		}
 		if (d.ps_tx >= 0 && d.pipe_t >= 0) { // (12-11e) parametros del PS de AHORA (fundido / tramado de LOD)
 			float    f[12] {};
@@ -3482,6 +3508,10 @@ void Informe() {
 			            static_cast<double>(g_hilo_ns_lectura.load()) / 1e6, C(0, 0), C(0, 1), C(1, 0), C(1, 1), C(2, 0), C(2, 1), C(3, 0),
 			            C(3, 1));
 		}
+		std::printf("[sombras-puras] (12-11m) T# del recorte cambiado en el ancla: misma textura %llu | otra, con la vista de AHORA %llu | "
+		            "otra SIN vista publicada (queda la del anotar; tiene que ser ~0) %llu\n",
+		            static_cast<unsigned long long>(g_rec_ancla[0].load()), static_cast<unsigned long long>(g_rec_ancla[1].load()),
+		            static_cast<unsigned long long>(g_rec_ancla[2].load()));
 		std::printf("[sombras-puras] (12-11l) T# releidos en el ancla (igual/CAMBIADO): ruido camara+0xa00 %llu/%llu, recorte %llu/%llu "
 		            "(CAMBIADO = el nativo muestrea otra textura que el juego)\n",
 		            static_cast<unsigned long long>(g_tex_ancla[0][0].load()), static_cast<unsigned long long>(g_tex_ancla[0][1].load()),
