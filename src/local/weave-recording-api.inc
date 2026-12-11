@@ -33,7 +33,7 @@ void ReplayApartExecute(std::span<const Segment> segments, const vk::detail::Dis
 } // namespace
 void SetSecondaryDevice(bool enabled) { g_secondary_device = enabled; }
 bool SecondaryPasses() noexcept {
-    static std::atomic<int64_t>& live = LiveSwitch::Find("weave_secondaries", 0);
+    static std::atomic<int64_t>& live = LiveSwitch::FindBase("weave_secondaries");
     return g_secondary_device && live.load(std::memory_order_relaxed) == 1;
 }
 bool RecordApartSecondary(Apart& buffer, VkCommandBuffer_T* secondary, uint64_t end) {

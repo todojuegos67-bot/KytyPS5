@@ -17,6 +17,8 @@
 #include <utility>
 #include <vector>
 
+#include "weave.h"
+
 namespace LiveSwitch {
 
 struct Entry {
@@ -34,15 +36,20 @@ inline std::mutex& Mutex() {
 	return mutex;
 }
 
+// Switch `name`'s environment variable: KYTY_<NAME>.
+inline std::string Variable(const char* name) {
+	std::string variable = "KYTY_";
+	for (const char* c = name; *c != '\0'; ++c) variable += static_cast<char>(std::toupper(static_cast<unsigned char>(*c)));
+	return variable;
+}
+
 // The switch `name` (made with the environment's or `fallback`'s value the first time).
 inline std::atomic<int64_t>& Find(const char* name, int64_t fallback) {
 	std::lock_guard lock(Mutex());
 	for (auto& entry: Entries()) {
 		if (entry.name[0] == '\0') {
 			std::strncpy(entry.name, name, sizeof(entry.name) - 1);
-			std::string variable = "KYTY_";
-			for (const char* c = name; *c != '\0'; ++c) variable += static_cast<char>(std::toupper(static_cast<unsigned char>(*c)));
-			const char* env = std::getenv(variable.c_str());
+			const char* env = std::getenv(Variable(name).c_str());
 			entry.value.store(env != nullptr && *env != '\0' ? std::strtoll(env, nullptr, 10) : fallback,
 			                  std::memory_order_relaxed);
 			return entry.value;
@@ -69,6 +76,43 @@ inline bool Set(const char* name, int64_t value) {
 		}
 	}
 	return false;
+}
+
+// --- The weave's base (KytyPS5 v3 D297, D301) ---
+// Its switches and their values while the weave runs (Weave::Enabled). Unset in the environment, each is that value
+// with the weave and 0 without it, whoever makes it first (FindBase: its owner, a second reader, the weave's start
+// lines); FollowWeave sets those made already once the start gates have decided, and again after a start that failed.
+// Set in the environment, the value set holds either way.
+struct BaseValue {
+	const char* name;
+	int64_t     value;
+};
+inline constexpr BaseValue BaseValues[] = {
+    {"weave_log_blocks", 1},  {"weave_turn_notes", 1},    {"weave_page_chains", 1}, {"weave_keep_dirty", 3},
+    {"weave_touch_once", 1},  {"weave_region_epochs", 1}, {"weave_turn_cuts", 15},  {"weave_turn_lists", 2},
+    {"weave_draw_indirect", 1}, {"weave_contract", 1},    {"weave_secondaries", 1}, {"weave_lean_make", 5},
+    {"hot_constants", 1},     {"result_snapshots", 2},    {"args_upload", 1},       {"self_serve", 1},
+};
+
+// A base switch's value as the weave stands now (0 for any other name).
+inline int64_t BaseDefault(const char* name) noexcept {
+	if (!Weave::Enabled()) return 0;
+	for (const auto& base: BaseValues)
+		if (std::strcmp(base.name, name) == 0) return base.value;
+	return 0;
+}
+
+inline std::atomic<int64_t>& FindBase(const char* name) {
+	return Find(name, BaseDefault(name));
+}
+
+// Each base switch made already and unset in the environment set to BaseDefault (InitializePerformanceSwitches after
+// the start gates; Weave::StartFailed). One made before them took the weave's switch as it was then.
+inline void FollowWeave() {
+	for (const auto& base: BaseValues) {
+		const char* env = std::getenv(Variable(base.name).c_str());
+		if (env == nullptr || *env == '\0') (void)Set(base.name, BaseDefault(base.name));
+	}
 }
 
 } // namespace LiveSwitch

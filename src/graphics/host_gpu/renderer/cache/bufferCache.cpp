@@ -2212,14 +2212,14 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 		FlushFeedbackBatch(command);
 		if (m_snap_pending || m_snap_copied) [[unlikely]] CloseResultSnapshots(command); // (KYTY_RESULT_SNAPSHOTS)
 	});
-	// KYTY_RESULT_SNAPSHOTS (live result_snapshots, default 0) and its check (live result_snapshots_verify N, default 0),
+	// KYTY_RESULT_SNAPSHOTS (live result_snapshots, 2 with the weave) and its check (live result_snapshots_verify N, default 0),
 	// made here so a `set` reaches them from the first frame.
-	m_snap_switch = &LiveSwitch::Find("result_snapshots", 0);
+	m_snap_switch = &LiveSwitch::FindBase("result_snapshots");
 	m_snap_verify = &LiveSwitch::Find("result_snapshots_verify", 0);
 	m_gpu_modified_ranges.AllowFastPath();
-	m_hot_switch = &LiveSwitch::Find("hot_constants", 0); // (KYTY_HOT_CONSTANTS: made here, so a `set` reaches it at once)
-	m_args_switch = &LiveSwitch::Find("args_upload", 0); // (KYTY_ARGS_UPLOAD: the same)
-	m_self_serve_switch = &LiveSwitch::Find("self_serve", 0); // (KYTY_SELF_SERVE: the same)
+	m_hot_switch = &LiveSwitch::FindBase("hot_constants"); // (KYTY_HOT_CONSTANTS: made here, so a `set` reaches it at once)
+	m_args_switch = &LiveSwitch::FindBase("args_upload"); // (KYTY_ARGS_UPLOAD: the same)
+	m_self_serve_switch = &LiveSwitch::FindBase("self_serve"); // (KYTY_SELF_SERVE: the same)
 	g_sync_cache = this;
 	LiveCounters::g_sync_report = [] {
 		if (g_sync_cache != nullptr) g_sync_cache->PrintSyncState();
@@ -3214,11 +3214,11 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		            static_cast<unsigned long long>(size), is_write ? 1 : 0, guest ? "guest" : "render");
 	});
 	if ((!is_write || async_write) && !GuestGpu::IsGpuThread() && GuestReadbacksEnabled()) {
-		// S299 (KYTY_SELF_SERVE, live self_serve, 0 by default): 1 serves the read on this thread when a completed
+		// S299 (KYTY_SELF_SERVE, live self_serve, 1 with the weave): 1 serves the read on this thread when a completed
 		// copy-feedback slot holds it (SelfServe), an observation point as today's serve is; 2 makes every check and
 		// lock of that serve, writes nothing, and compares the slot's bytes with what the command below leaves
 		// (SelfServeCompare; 3: with a planted difference now and then).
-		static auto&               self_serve = LiveSwitch::Find("self_serve", 0);
+		static auto&               self_serve = LiveSwitch::FindBase("self_serve");
 		thread_local SelfServePlan plan;
 		const auto                 serve_mode = is_write ? 0 : self_serve.load(std::memory_order_relaxed);
 		const bool                 serving    = serve_mode == 1;

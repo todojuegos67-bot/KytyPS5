@@ -65,13 +65,13 @@ static bool TableRangeOwnClean(Cache& buffer_cache, uint64_t address, uint64_t s
 // the parcel (added at the parcel's end; a draw that becomes a hole gives its counts back, WeaveDraw).
 static thread_local uint32_t t_weave_keep = 0, t_weave_keep_taken = 0, t_weave_keep_pending = 0;
 
-// KYTY_WEAVE_LEAN_MAKE (live weave_lean_make), off by default: worker-only pieces of a make left out, by bit. Bit 1:
+// KYTY_WEAVE_LEAN_MAKE (live weave_lean_make; 5 with the weave): worker-only pieces of a make left out, by bit. Bit 1:
 // the parcel end's object and touch lists each deduplicated by a hash set before the sort, which then takes only
 // the entries left (the same lists, sorted and unique). Read once a parcel by its worker (WeaveParcelBegin); what
 // it counted is added at the parcel's end. Bit 4: the draw-state key from the observer's changes (WeaveTableDraw);
 // bit 8 with it, both keys compared (the verify value).
 static std::atomic<int64_t>& WeaveLeanMakeSwitch() {
-	static auto& value = LiveSwitch::Find("weave_lean_make", 0);
+	static auto& value = LiveSwitch::FindBase("weave_lean_make");
 	return value;
 }
 struct WeaveLeanCounts {
@@ -462,7 +462,7 @@ void RenderExecutor::WeaveScratch::ChainsFallBack(Weave::Result& result, uint64_
 }
 
 std::atomic<int64_t>& RenderExecutor::WeavePageChains() {
-	static auto& value = LiveSwitch::Find("weave_page_chains", 0);
+	static auto& value = LiveSwitch::FindBase("weave_page_chains");
 	return value;
 }
 

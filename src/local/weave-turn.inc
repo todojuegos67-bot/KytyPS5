@@ -27,16 +27,16 @@ static vk::Buffer WeaveBufferHandle(uint64_t bits) {
 	return vk::Buffer(std::bit_cast<VkBuffer>(bits));
 }
 
-// KYTY_WEAVE_TOUCH_ONCE (live weave_touch_once), off by default: at a parcel's open, one use a buffer it took.
+// KYTY_WEAVE_TOUCH_ONCE (live weave_touch_once; 1 with the weave): at a parcel's open, one use a buffer it took.
 static std::atomic<int64_t>& WeaveTouchOnceSwitch() {
-	static auto& value = LiveSwitch::Find("weave_touch_once", 0);
+	static auto& value = LiveSwitch::FindBase("weave_touch_once");
 	return value;
 }
 
-// KYTY_WEAVE_REGION_EPOCHS (live weave_region_epochs), off by default: the strand test reads a tracker region's CPU
+// KYTY_WEAVE_REGION_EPOCHS (live weave_region_epochs; 1 with the weave): the strand test reads a tracker region's CPU
 // epoch once.
 static std::atomic<int64_t>& WeaveRegionEpochsSwitch() {
-	static auto& value = LiveSwitch::Find("weave_region_epochs", 0);
+	static auto& value = LiveSwitch::FindBase("weave_region_epochs");
 	return value;
 }
 
@@ -818,7 +818,7 @@ void RenderExecutor::WeaveStamps(uint32_t s, uint32_t begin, uint32_t end) {
 }
 
 std::atomic<int64_t>& RenderExecutor::WeaveTurnNotes() {
-	static auto& value = LiveSwitch::Find("weave_turn_notes", 0);
+	static auto& value = LiveSwitch::FindBase("weave_turn_notes");
 	return value;
 }
 

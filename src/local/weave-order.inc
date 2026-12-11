@@ -41,13 +41,13 @@ struct WeaveOrder {
 };
 WeaveOrder g_weave_order;
 
-// KYTY_WEAVE_DRAW_INDIRECT (live weave_draw_indirect), off by default: 1, in the weave's loop the GPU thread offers a
+// KYTY_WEAVE_DRAW_INDIRECT (live weave_draw_indirect; 1 with the weave): 1, in the weave's loop the GPU thread offers a
 // DRAW_INDIRECT the normal path would draw from GPU-written arguments (TryGpuIndirectDraw's route) to the table path,
 // which draws it by vkCmdDrawIndirect of its one 16-byte record (WeaveIndirectDraw, TableDraw); 2, the same with the
 // record's buffer and offset checked against a fresh lookup at every such draw (a difference counted, that draw the
 // normal way). The packet stays an ender for the reader: workers never make it.
 static std::atomic<int64_t>& WeaveDrawIndirectSwitch() {
-	static auto& value = LiveSwitch::Find("weave_draw_indirect", 0);
+	static auto& value = LiveSwitch::FindBase("weave_draw_indirect");
 	return value;
 }
 
@@ -245,9 +245,9 @@ void WeaveCopiesForget();
 // variable unset and no live `set` to another value before the start).
 static void WeaveSwitchLine(const char* variable, const char* name, const char* what) {
 	const char*   env = std::getenv(variable);
-	const int64_t now = LiveSwitch::Find(name, 0).load(std::memory_order_relaxed);
+	const int64_t now = LiveSwitch::FindBase(name).load(std::memory_order_relaxed);
 	std::printf("Weave: %s=%lld%s; %s\n", variable, static_cast<long long>(now),
-	            (env == nullptr || *env == '\0') && now == 0 ? " (the default)" : "", what);
+	            (env == nullptr || *env == '\0') && now == LiveSwitch::BaseDefault(name) ? " (the default)" : "", what);
 	std::fflush(stdout);
 }
 
@@ -298,9 +298,9 @@ bool CommandProcessor::WeaveStart() {
 	WeaveTurnNotesLine(RenderExecutor::WeaveTurnNotes());
 	WeavePageChainsLine(RenderExecutor::WeavePageChains());
 	std::printf("Weave: KYTY_WEAVE_TOUCH_ONCE=%lld; =1 marks each buffer of a parcel used once\n",
-	            static_cast<long long>(LiveSwitch::Find("weave_touch_once", 0).load(std::memory_order_relaxed)));
+	            static_cast<long long>(LiveSwitch::FindBase("weave_touch_once").load(std::memory_order_relaxed)));
 	std::printf("Weave: KYTY_WEAVE_REGION_EPOCHS=%lld; =1 reads each tracker region's CPU epoch once a strand test\n",
-	            static_cast<long long>(LiveSwitch::Find("weave_region_epochs", 0).load(std::memory_order_relaxed)));
+	            static_cast<long long>(LiveSwitch::FindBase("weave_region_epochs").load(std::memory_order_relaxed)));
 	WeaveSwitchLine("KYTY_WEAVE_TURN_CUTS", "weave_turn_cuts",
 	                "bits: 1 slabs reclaimed less often, 2 a worker's list of CPU-index draws, 4 firsts marked, "
 	                "8 a part's counts tallied");

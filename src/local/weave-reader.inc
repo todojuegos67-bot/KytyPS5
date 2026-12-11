@@ -510,11 +510,11 @@ void WeaveReadsLine() {
 
 namespace {
 
-// The register log's compare (WeaveLogDelta): a live switch the walk reads once a make (WeaveWalk), off by default.
+// The register log's compare (WeaveLogDelta): a live switch the walk reads once a make (WeaveWalk), 1 with the weave.
 // KYTY_WEAVE_LOG_BLOCKS (weave_log_blocks) compares each object's whole blocks at a fixed 64 bytes and its tail at its
 // own fixed size, which the compiler compares in place, instead of a library call a block. The log is the same.
 std::atomic<int64_t>& WeaveLogBlocks() {
-	static auto& value = LiveSwitch::Find("weave_log_blocks", 0);
+	static auto& value = LiveSwitch::FindBase("weave_log_blocks");
 	return value;
 }
 
@@ -523,8 +523,8 @@ std::atomic<int64_t>& WeaveLogBlocks() {
 void WeaveLogBlocksLine() {
 	const char*   env = std::getenv("KYTY_WEAVE_LOG_BLOCKS");
 	const int64_t now = WeaveLogBlocks().load(std::memory_order_relaxed);
-	std::printf("Weave: KYTY_WEAVE_LOG_BLOCKS=%lld%s; =1 turns it on\n", static_cast<long long>(now),
-	            (env == nullptr || *env == '\0') && now == 0 ? " (the default)" : "");
+	std::printf("Weave: KYTY_WEAVE_LOG_BLOCKS=%lld%s; =0 turns it off\n", static_cast<long long>(now),
+	            (env == nullptr || *env == '\0') && now == LiveSwitch::BaseDefault("weave_log_blocks") ? " (the default)" : "");
 	std::fflush(stdout);
 }
 
@@ -533,8 +533,8 @@ void WeaveLogBlocksLine() {
 void WeaveTurnNotesLine(const std::atomic<int64_t>& value) {
 	const char*   env = std::getenv("KYTY_WEAVE_TURN_NOTES");
 	const int64_t now = value.load(std::memory_order_relaxed);
-	std::printf("Weave: KYTY_WEAVE_TURN_NOTES=%lld%s; =1 turns it on\n", static_cast<long long>(now),
-	            (env == nullptr || *env == '\0') && now == 0 ? " (the default)" : "");
+	std::printf("Weave: KYTY_WEAVE_TURN_NOTES=%lld%s; =0 turns it off\n", static_cast<long long>(now),
+	            (env == nullptr || *env == '\0') && now == LiveSwitch::BaseDefault("weave_turn_notes") ? " (the default)" : "");
 	std::fflush(stdout);
 }
 
@@ -543,8 +543,8 @@ void WeaveTurnNotesLine(const std::atomic<int64_t>& value) {
 void WeavePageChainsLine(const std::atomic<int64_t>& value) {
 	const char*   env = std::getenv("KYTY_WEAVE_PAGE_CHAINS");
 	const int64_t now = value.load(std::memory_order_relaxed);
-	std::printf("Weave: KYTY_WEAVE_PAGE_CHAINS=%lld%s; =1 turns it on\n", static_cast<long long>(now),
-	            (env == nullptr || *env == '\0') && now == 0 ? " (the default)" : "");
+	std::printf("Weave: KYTY_WEAVE_PAGE_CHAINS=%lld%s; =0 turns it off\n", static_cast<long long>(now),
+	            (env == nullptr || *env == '\0') && now == LiveSwitch::BaseDefault("weave_page_chains") ? " (the default)" : "");
 	std::fflush(stdout);
 }
 

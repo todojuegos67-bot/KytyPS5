@@ -97,7 +97,7 @@ public:
 	// 0 none, 1 one does, 2 the log of the last 1,024 changes doesn't reach back. GPU thread, as every change is.
 	[[nodiscard]] uint32_t RegisteredOverSince(uint64_t epoch, uint64_t vaddr, uint64_t size) const;
 	void                   EnsureBufferContents(uint64_t vaddr, uint64_t size);
-	// KYTY_ARGS_UPLOAD (live args_upload, default 0): indirect draw arguments the GPU thread is about to read, a small
+	// KYTY_ARGS_UPLOAD (live args_upload, 1 with the weave): indirect draw arguments the GPU thread is about to read, a small
 	// range the guest wrote and no GPU work did, uploaded into their buffer first, as small CPU-written indices are.
 	void                   EnsureArgsContents(uint64_t vaddr, uint64_t size);
 	// As EnsureBufferContents, for a texel buffer: an image GPU work wrote over the range is copied in (SynchronizeBuffer).
@@ -199,7 +199,7 @@ public:
 		    m_self_served_any.load(std::memory_order_relaxed) || !m_self_served_marks.empty()) [[unlikely]]
 			SelfServeBetweenPacketsSlow();
 	}
-	// KYTY_RESULT_SNAPSHOTS (live result_snapshots, default 0; src/local/result-snapshots.h), GPU thread. At each flip:
+	// KYTY_RESULT_SNAPSHOTS (live result_snapshots, 2 with the weave; src/local/result-snapshots.h), GPU thread. At each flip:
 	// the switch read for the next frame (a `set` takes effect there), the frame counted.
 	void SnapshotFrame() {
 		if (m_snap_on || m_snap_switch->load(std::memory_order_relaxed) != 0) [[unlikely]] SnapshotFrameSlow();
@@ -248,7 +248,7 @@ public:
 		uint64_t address = 0, size = 0, cpu_epoch = 0, registration_epoch = 0;
 	};
 	void SynchronizeRegionRequest(SyncRegionRequest& request);
-	// KYTY_HOT_CONSTANTS (live hot_constants, default 0; src/local/hot-constants.h), the GPU thread's BDA preparations.
+	// KYTY_HOT_CONSTANTS (live hot_constants, 1 with the weave; src/local/hot-constants.h), the GPU thread's BDA preparations.
 	// HotOpen: a bounded preparation's ranges (their heads banned); true when its syncs leave hot pages dirty or count them
 	// (value 1), HotClose after them. HotFull: an unbounded preparation's, before its syncs (regions with skipped pages
 	// given back). At 0: one relaxed load each.

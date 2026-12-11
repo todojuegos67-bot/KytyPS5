@@ -788,11 +788,11 @@ private:
 	void               WeaveClose() noexcept;
 	void               WeaveRelease(Weave::Parcel& parcel, bool used);
 	void               WeaveReclaim(bool sparing = false);
-	// KYTY_WEAVE_TURN_NOTES (weave_turn_notes), off by default: the turn emits a draw state's targets and transits a
+	// KYTY_WEAVE_TURN_NOTES (weave_turn_notes; 1 with the weave): the turn emits a draw state's targets and transits a
 	// set only when TableDraw's note of their last placement no longer holds, and notes what it places. WeaveOpen
 	// reads it once a turn; the weave's start line gives it.
 	[[nodiscard]] static std::atomic<int64_t>& WeaveTurnNotes();
-	// KYTY_WEAVE_PAGE_CHAINS (weave_page_chains), off by default: a worker keeps the bytes it reads as pieces chained
+	// KYTY_WEAVE_PAGE_CHAINS (weave_page_chains; 1 with the weave): a worker keeps the bytes it reads as pieces chained
 	// by page, so the parcel's end sorts its pages, not its ranges, and the open's write-ring test walks the pieces of
 	// a page an entry lands on. WeaveParcelBegin reads it once a make; the weave's start line gives it.
 	[[nodiscard]] static std::atomic<int64_t>& WeavePageChains();

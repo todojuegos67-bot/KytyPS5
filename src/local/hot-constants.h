@@ -1,6 +1,6 @@
 #ifndef EMULATOR_SRC_LOCAL_HOT_CONSTANTS_H_
 #define EMULATOR_SRC_LOCAL_HOT_CONSTANTS_H_
-// KYTY_HOT_CONSTANTS (live hot_constants, default 0; read as 0 under KYTY_SPECULATE=4): pages the pointer-read (BDA)
+// KYTY_HOT_CONSTANTS (live hot_constants, 1 with the weave, LiveSwitch::BaseValues; read as 0 under KYTY_SPECULATE=4): pages the pointer-read (BDA)
 // syncs upload frame after frame, left out of those syncs for a lease. The GPU thread's table: every caller runs there
 // (GpuResourceManager::PrepareBdaReadRanges and PrepareBda, the buffer collector at each flip, frees and unmaps).
 //

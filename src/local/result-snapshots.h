@@ -1,6 +1,6 @@
 #ifndef EMULATOR_SRC_LOCAL_RESULT_SNAPSHOTS_H_
 #define EMULATOR_SRC_LOCAL_RESULT_SNAPSHOTS_H_
-// KYTY_RESULT_SNAPSHOTS (live result_snapshots, default 0): small GPU results the game reads back, copied into a
+// KYTY_RESULT_SNAPSHOTS (live result_snapshots, 2 with the weave, LiveSwitch::BaseValues): small GPU results the game reads back, copied into a
 // host-visible ring right behind the game's own barriers, and handed over at the game's read fault. The tables are here;
 // BufferCache drives them (NoteResultWrite, FlushResultSnapshotsNow, CloseResultSnapshots, TryServeResultSnapshot).
 //   Mark:  a guest read fault marks its 64 KiB block with the frame.

@@ -4368,7 +4368,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			gpu_record            = obtain(table.args, record, sizeof(vk::DrawIndirectCommand),
 			                               [&] { buffer_cache.EnsureArgsContents(record, sizeof(vk::DrawIndirectCommand)); });
 			if (gpu_record.first == nullptr) return TableResult::Native;
-			static auto& draw_indirect = LiveSwitch::Find("weave_draw_indirect", 0); // (weave-order.inc's)
+			static auto& draw_indirect = LiveSwitch::FindBase("weave_draw_indirect"); // (weave-order.inc's)
 			if (draw_indirect.load(std::memory_order_relaxed) == 2) {
 				LiveCounters::Add(LiveCounters::WeaveIndirectVerified);
 				const auto fresh = buffer_cache.ObtainBuffer(record, sizeof(vk::DrawIndirectCommand), false);

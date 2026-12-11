@@ -577,10 +577,10 @@ bool Start(const Bodies& bodies) {
 	if (bodies.read == nullptr || bodies.make == nullptr || bodies.release == nullptr || g_workers == 0)
 		return decide(false);
 	// (KYTY_WEAVE_KEEP_DIRTY: made here, before the threads that read it, so a `set` reaches it from the start.)
-	g_keep_dirty = &LiveSwitch::Find("weave_keep_dirty", 0);
-	g_turn_cuts  = &LiveSwitch::Find("weave_turn_cuts", 0); // (KYTY_WEAVE_TURN_CUTS: the same)
-	g_turn_lists = &LiveSwitch::Find("weave_turn_lists", 0); // (KYTY_WEAVE_TURN_LISTS: the same)
-	g_contract   = &LiveSwitch::Find("weave_contract", 0);   // (KYTY_WEAVE_CONTRACT: the same)
+	g_keep_dirty = &LiveSwitch::FindBase("weave_keep_dirty");
+	g_turn_cuts  = &LiveSwitch::FindBase("weave_turn_cuts"); // (KYTY_WEAVE_TURN_CUTS: the same)
+	g_turn_lists = &LiveSwitch::FindBase("weave_turn_lists"); // (KYTY_WEAVE_TURN_LISTS: the same)
+	g_contract   = &LiveSwitch::FindBase("weave_contract");   // (KYTY_WEAVE_CONTRACT: the same)
 	auto* r    = new Runtime;
 	r->bodies  = bodies;
 	r->workers = g_workers;
@@ -614,6 +614,7 @@ void StartFailed() noexcept {
 	kyty_local_weave_mode.store(0, std::memory_order_relaxed);
 	g_workers = 0;
 	LocalPlatform::ReleaseRenderCore();
+	LiveSwitch::FollowWeave(); // (the base's switches 0 again for the run in mode 0)
 }
 
 bool Stopping() noexcept {

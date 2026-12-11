@@ -85,7 +85,7 @@ extern std::atomic<bool> g_active;
 [[nodiscard]] inline bool Active() noexcept {
 	return g_active.load(std::memory_order_relaxed);
 }
-// KYTY_WEAVE_KEEP_DIRTY (live weave_keep_dirty, default 0), made by Start before the weave's threads: bit 1 (E) a
+// KYTY_WEAVE_KEEP_DIRTY (live weave_keep_dirty, 3 with the weave), made by Start before the weave's threads: bit 1 (E) a
 // worker takes a V# over 16 KiB whose pages the guest wrote and the turn uploads it before the splice, and the turn
 // uploads a held V# the guest wrote since instead of cutting its strand; bit 2 (F) a buffer reference a worker takes or
 // the turn tests is judged by its own pages, not also by a write protection queued elsewhere in its tracker regions;
@@ -96,7 +96,7 @@ extern std::atomic<int64_t>* g_keep_dirty;
 	const auto* keep = g_keep_dirty;
 	return keep != nullptr ? static_cast<uint32_t>(keep->load(std::memory_order_relaxed)) & 3u : 0u;
 }
-// KYTY_WEAVE_TURN_CUTS (live weave_turn_cuts, default 0), made by Start before the weave's threads: the turn's exact
+// KYTY_WEAVE_TURN_CUTS (live weave_turn_cuts, 15 with the weave), made by Start before the weave's threads: the turn's exact
 // cuts, by bit. Bit 1 (b1): the GPU thread reclaims the workers' released slabs at every 16th draw packet outside a
 // parcel, at each submission, and at once after a worker's Take found no room, not at every such packet. Bit 2 (b5): a
 // worker lists its draws of CPU-written indices (Result::cpu_index_draws), and the strand test walks the list instead
@@ -110,7 +110,7 @@ extern std::atomic<int64_t>* g_turn_cuts;
 	const auto* cuts = g_turn_cuts;
 	return cuts != nullptr ? static_cast<uint32_t>(cuts->load(std::memory_order_relaxed)) & 15u : 0u;
 }
-// KYTY_WEAVE_TURN_LISTS (live weave_turn_lists, default 0), made by Start beside it. Bit 2: with bit 4's marks, a
+// KYTY_WEAVE_TURN_LISTS (live weave_turn_lists, 2 with the weave), made by Start beside it. Bit 2: with bit 4's marks, a
 // worker lists each strand's draws that are a first use (Made::first_state, first_set) or begin a pass
 // (Lists::events), and a part spliced from its strand's first draw walks only those in its layouts loop, the draws
 // between them doing nothing there. Bit 4 (verify): the list compared with the marks at each such part, a difference
@@ -121,7 +121,7 @@ extern std::atomic<int64_t>* g_turn_lists;
 	const auto* lists = g_turn_lists;
 	return lists != nullptr ? static_cast<uint32_t>(lists->load(std::memory_order_relaxed)) & 6u : 0u;
 }
-// KYTY_WEAVE_CONTRACT (live weave_contract, default 0), made by Start beside them; read once a parcel by its worker
+// KYTY_WEAVE_CONTRACT (live weave_contract, 1 with the weave), made by Start beside them; read once a parcel by its worker
 // (Result::contract). 1: a strand's draws are marked where they bring an image range its strand hasn't used
 // (Made::contract_state, contract_set), a range used at two layouts makes a hole, and the strand notes no target or
 // transit needs: the turn places its marked draws with today's functions and splices it only from its first draw.

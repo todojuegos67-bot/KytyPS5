@@ -5,6 +5,7 @@
 
 #include "native-buffer-residency.h"
 #include "local-platform.h"
+#include "live-switch.h"
 #include "mode-toggle.h"
 #include "native-resource-state.h"
 #include "speculation-ram-gate.h"
@@ -251,6 +252,8 @@ inline void InitializePerformanceSwitches() {
 	// KYTY_WEAVE=1: its stand-downs (KYTY_SPECULATE=4 on, too few performance cores, the scout or the table path off, a
 	// build without the Vulkan recording), each one line; the run then stays in mode 0.
 	Weave::ApplyStartGates();
+	// The weave's base switches made before the gates decided: on with the weave, 0 without (LiveSwitch::BaseValues).
+	LiveSwitch::FollowWeave();
 #if defined(KYTY_LOCAL_VULKAN_RECORDING)
 	// KYTY_TABLE_TARGET_READ, unset or empty: on under KYTY_SPECULATE=4 (every mode-4 measure ran with it; mode 0 measured
 	// neutral, 1 Nov).
