@@ -101,11 +101,15 @@ inline int EnvInt(const char* name, int def, int lo, int hi) {
 [[nodiscard]] inline bool On() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_CONVAR_AB");
+		// (rend-peq) KYTY_REND_PEQ_AB=1 sin KYTY_CONVAR_AB: base contra KYTY_REND_PEQ=1, ventanas de 5 s.
+		const char* rp = std::getenv("KYTY_REND_PEQ_AB");
+		const bool  rend_peq_ab = (v == nullptr || *v == '\0') && rp != nullptr && *rp == '1';
+		if (rend_peq_ab) v = "base|KYTY_REND_PEQ=1";
 		if (v == nullptr || *v == '\0') return false;
 		auto&       s = g_state;
 		std::string text(v);
 		size_t      at = 0;
-		s.seg     = EnvInt("KYTY_CONVAR_AB_SEG", 10, 4, 120);
+		s.seg     = EnvInt("KYTY_CONVAR_AB_SEG", rend_peq_ab ? 5 : 10, 4, 120);
 		s.asiento = EnvInt("KYTY_CONVAR_AB_ASIENTO", 2, 0, s.seg - 2);
 		s.inicio  = EnvInt("KYTY_CONVAR_AB_INICIO", 30, 0, 600);
 		while (at <= text.size() && static_cast<int>(s.windows.size()) < Windows) {

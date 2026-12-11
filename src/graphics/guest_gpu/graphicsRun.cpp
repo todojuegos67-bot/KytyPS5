@@ -1,3 +1,4 @@
+#include "local/rend-peq.h" // (rend-peq, KYTY_REND_PEQ / _AB)
 #include "local/lote-temprano.h" // (lote-temprano, KYTY_LOTE_TEMPRANO / _AB: medida por fotograma)
 #include "local/sync-pronto.h" // (sync-pronto, KYTY_SYNC_PRONTO)
 #include "local/medir-cull.h" // (medir-cull, KYTY_MEDIR_CULL=1: solo mide)
@@ -306,7 +307,7 @@ static bool KeepsDeferredProtection(uint32_t opcode) {
 }
 
 // (render3, KYTY_RENDER_STATS) A packet's class for the [render] line's "pm4" part (LiveCensus::Pm4Clock).
-static uint32_t Pm4ClassOf(uint32_t opcode) {
+static uint32_t Pm4ClassOfSwitch(uint32_t opcode) {
 	switch (opcode) {
 		case Pm4::IT_DRAW_INDIRECT:
 		case Pm4::IT_DRAW_INDEX_INDIRECT:
@@ -329,6 +330,28 @@ static uint32_t Pm4ClassOf(uint32_t opcode) {
 		case Pm4::IT_INDIRECT_BUFFER_CNST: return LiveCensus::Pm4IndirectBuffer;
 		default: return LiveCensus::Pm4Other;
 	}
+}
+// (rend-peq 1) La misma clasificacion como tabla de 256 bytes (opcode = 8 bits): una carga en vez de un switch fuera de
+// linea llamado hasta 3 veces por paquete. Comprobada contra el switch al arrancar (RendPeq::g_verify_ok).
+static const std::array<uint8_t, 256> Pm4ClassTable = [] {
+	std::array<uint8_t, 256> t {};
+	for (uint32_t op = 0; op < 256; ++op) t[op] = static_cast<uint8_t>(Pm4ClassOfSwitch(op));
+	return t;
+}();
+static const bool Pm4ClassTableVerified = [] {
+	uint32_t diff = 0;
+	for (uint32_t op = 0; op < 256; ++op) diff += Pm4ClassTable[op] != Pm4ClassOfSwitch(op) ? 1u : 0u;
+	RendPeq::g_verify_ok.store(diff == 0, std::memory_order_relaxed);
+	if (RendPeq::EnvOn() || RendPeq::AbPedido()) {
+		std::printf("[rend-peq] KYTY_REND_PEQ%s: VERIFY tabla Pm4ClassOf: %u diferencias de 256 (debe ser 0)%s\n",
+		            RendPeq::AbPedido() ? " (A/B)" : "", diff, diff == 0 ? "" : " -> recorte apagado");
+		std::fflush(stdout);
+	}
+	return diff == 0;
+}();
+static inline uint32_t Pm4ClassOf(uint32_t opcode) {
+	if (RendPeq::On()) [[likely]] return Pm4ClassTable[opcode & 0xffu];
+	return Pm4ClassOfSwitch(opcode);
 }
 
 // (render5) KYTY_REG_LANE (render5.h): the packets the register lane takes - register writes and index / instance /
