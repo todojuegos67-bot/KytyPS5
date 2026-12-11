@@ -57,7 +57,7 @@ Esta junto al exe y tiene comentarios en cada opcion. Equivalencias con el lanza
                      fsr4-aa, fsr4-calidad, fsr4-equilibrado, fsr4-rendimiento, fsr4-urendimiento, fsr4-dinamico =
                      AMD FSR 4 (modelo v07 INT8, carpeta fsr4_shaders; el 3D a 360 lineas como minimo).
                       DLSS/XeSS/FSR van por el camino PS5 Pro del juego, a la relacion de la altura del monitor.
-  nitidez           = Nitidez (auto, 0 ... 1).        preset_dlss = DLSS auto / K / L / M.
+  nitidez           = Nitidez (auto, 0 ... 1).        preset_dlss = K / L / M.
   dlss5             = DLSS 5 (Neural Rendering de NVIDIA, solo NVIDIA RTX): 0 no, 1 suave, 2 medio, 3 fuerte.
                       Suave / Medio / Fuerte bajan la resolucion en los bordes de la pantalla para ahorrar GPU; el
                       centro siempre a resolucion completa. Necesita TU PROPIO nvngx_dlssnr.dll de NVIDIA junto a

@@ -154,12 +154,11 @@ $resModes = @(
 	@('900p game',     900,  '',     0),
 	@('720p game',     720,  '',     0)
 )
-# Preset de DLSS: Auto (el de NVIDIA para cada modo), K (DLSS 4), L y M (DLSS 4.5).
+# Modelo de DLSS: solo K (DLSS 4), L y M (DLSS 4.5).
 $dlssPresets = @(
-	@('DLSS auto',    ''),
-	@('DLSS 4 (K)',   'K'),
-	@('DLSS 4.5 (L)', 'L'),
-	@('DLSS 4.5 (M)', 'M')
+	@('Model K', 'K'),
+	@('Model L', 'L'),
+	@('Model M', 'M')
 )
 function Get-FgIndex {
 	if (Test-Path -LiteralPath $iniFile) {
@@ -999,9 +998,10 @@ $cmbPreset.Size     = New-Object System.Drawing.Size(150, 26)
 foreach ($m in $dlssPresets) { [void]$cmbPreset.Items.Add($m[0]) }
 $presetIndex = 0
 [void][int]::TryParse((Get-IniValue 'dlsspreset' '0'), [ref]$presetIndex)
-$cmbPreset.SelectedIndex = [math]::Min([math]::Max(0, $presetIndex), $dlssPresets.Count - 1)
-$cmbPreset.Add_SelectedIndexChanged({ Set-IniValue 'dlsspreset' "$($cmbPreset.SelectedIndex)" })
-$tips.SetToolTip($cmbPreset, 'DLSS model: auto (NVIDIA default), K = DLSS 4, L and M = DLSS 4.5 (sharper, a bit slower)')
+# (12-11) dlsspreset del ini: 1=K, 2=L, 3=M (0/auto antiguo = K)
+$cmbPreset.SelectedIndex = [math]::Min([math]::Max(0, $presetIndex - 1), $dlssPresets.Count - 1)
+$cmbPreset.Add_SelectedIndexChanged({ Set-IniValue 'dlsspreset' "$($cmbPreset.SelectedIndex + 1)" })
+$tips.SetToolTip($cmbPreset, 'DLSS model: K = DLSS 4, L and M = DLSS 4.5 (sharper, a bit slower)')
 $panel.Controls.Add($cmbPreset)
 $cmbPreset.Enabled = $script:isNvidia  # (10-23) modos Souls: tambien con DLSS (solo NVIDIA)
 
@@ -1156,7 +1156,7 @@ function Update-ModeLabel { $lbMode.Text = if ($cmbOut.SelectedIndex -eq 1) { 'C
 Update-ModeLabel; $cmbOut.Add_SelectedIndexChanged({ Update-ModeLabel })
 $lbRes = New-Label 'Upscaling' $smallFont $ink 0 0 88 22; Move-To $lbRes $gImg 10 58 112
 Move-To $cmbRes $gImg 124 56 282
-$lbPreset = New-Label 'DLSS preset' $smallFont $ink 0 0 88 22; Move-To $lbPreset $gImg 10 90 112
+$lbPreset = New-Label 'DLSS model' $smallFont $ink 0 0 88 22; Move-To $lbPreset $gImg 10 90 112
 Move-To $cmbPreset $gImg 124 88 282
 $lbSharp = New-Label 'Sharpness' $smallFont $ink 0 0 88 22; Move-To $lbSharp $gImg 10 122 112
 Move-To $cmbSharp $gImg 124 120 282

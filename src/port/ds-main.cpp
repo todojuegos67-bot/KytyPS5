@@ -1117,7 +1117,7 @@ void StartMetricsWindow(const fs::path& root, const Port::Settings& s, const Por
 		const std::string m = s.antilag_mode.empty() || s.antilag_mode == "auto" ? (pc.amd ? "amd2" : "normal") : s.antilag_mode;
 		al = m == "amd2" ? "Anti-Lag 2 (AMD)" : m == "ultra" ? "Ultra" : m == "no" ? "No" : "Normal";
 	}
-	const int preset = s.dlss_preset == "K" ? 1 : s.dlss_preset == "L" ? 2 : s.dlss_preset == "M" ? 3 : 0;
+	const int preset = s.dlss_preset == "K" ? 1 : s.dlss_preset == "L" ? 2 : s.dlss_preset == "M" ? 3 : 1; // (12-11) solo K/L/M: 1..3
 	{
 		std::ofstream ini(root / L"launcher.ini", std::ios::binary | std::ios::trunc);
 		const char* scale = Port::kResModes[0].label;
