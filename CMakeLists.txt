@@ -907,17 +907,29 @@ endif()
 add_executable(kyty_emulator "${KYTY_SOURCE_DIR}/main.cpp" ${kyty_emulator_src})
 configure_macos_guest_address_space(kyty_emulator)
 
+# The core reservation's helper (tools/core-reserve/core-reserve.cpp; Windows): a small program of its own, which
+# run-windows.ps1 -ReserveCore (the launcher's Experimental page) starts with administrator rights. It shares src/local/core-reserve.h with the emulator
+# and nothing else. Built by name, as the precompile program (build-windows.cmd kyty_core_reserve).
+if(WIN32)
+	add_executable(kyty_core_reserve EXCLUDE_FROM_ALL "${CMAKE_CURRENT_SOURCE_DIR}/tools/core-reserve/core-reserve.cpp")
+	target_include_directories(kyty_core_reserve PRIVATE "${KYTY_SOURCE_DIR}/local")
+	target_link_libraries(kyty_core_reserve advapi32)
+endif()
+
 # Windows: the programs' version information (src/kyty.rc.in; a program without any looked more like a trojan to
 # antivirus programs' machine learning, issue #135).
 if(WIN32)
 	string(REPLACE "." "," KYTY_RC_VERSION_COMMAS "${KYTY_VERSION}.0")
-	foreach(program kyty_emulator kyty_shader_precompile)
+	foreach(program kyty_emulator kyty_shader_precompile kyty_core_reserve)
 		if(TARGET ${program})
 			# (The precompile program runs as the emulator, a link named kyty_emulator.exe - precompile-windows.ps1: AMD's
 			# driver keys its pipelines by the program's name -, so it is named the same here too.)
 			set(KYTY_RC_NAME kyty_emulator)
 			if(program STREQUAL "kyty_emulator")
 				set(KYTY_RC_DESCRIPTION "KytyPS5 PS5 emulator")
+			elseif(program STREQUAL "kyty_core_reserve")
+				set(KYTY_RC_NAME kyty_core_reserve)
+				set(KYTY_RC_DESCRIPTION "KytyPS5 core reservation")
 			else()
 				set(KYTY_RC_DESCRIPTION "KytyPS5 shader precompile")
 			endif()

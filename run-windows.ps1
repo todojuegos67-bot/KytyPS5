@@ -65,6 +65,9 @@
 #                                            shaders are not precompiled for this GPU (run.cmd)
 #   .\run-windows.ps1 -Follow                stay open showing the run log until the game exits, then its
 #                                            exit code (run.cmd)
+#   .\run-windows.ps1 -ReserveCore           kyty_core_reserve.exe (next to the emulator) started first, with Windows'
+#                                            administrator prompt: the weave's core kept from every other program
+#                                            while the game runs (the launcher's Experimental switch)
 #   .\run-windows.ps1 -DryRun                print environment and command only
 # A release package (.github/workflows/build.yml) has its kyty_emulator.exe and launch.json next to this
 # script: those are used instead of the build tree's. A build tree takes run-windows.json (the release
@@ -108,6 +111,7 @@ param(
 	[switch]$Fsr,
 	[string]$Affinity = '',
 	[string]$Gpu = '',
+	[switch]$ReserveCore,
 	[switch]$Prompt,
 	[switch]$Follow,
 	[switch]$DryRun
@@ -608,6 +612,41 @@ if ($shaders -and !$inputsReady) {
 	Write-Host 'shaders:  making the background shader preparation inputs for this graphics card (first run or after a driver update: about a minute)'
 	if ((Invoke-Tool @('--no-pipelines', '--static-inputs', '--threads', "$cpus")) -ne 0) {
 		Write-Host 'shaders:  making them failed; no background shader preparation this time'
+	}
+}
+
+# The core reservation (-ReserveCore): its helper first, so that the emulator finds it waiting (its section exists); it
+# ends with the game. Declined, missing, ended, or not waiting within 30 s: the game starts as without it.
+if ($ReserveCore -and !$Precompile) {
+	$helper = Join-Path (Split-Path $Exe) 'kyty_core_reserve.exe'
+	try {
+		$process = Start-Process -FilePath $helper -ArgumentList '--minutes', '10' -WorkingDirectory (Split-Path $helper) `
+			-Verb RunAs -WindowStyle Minimized -PassThru
+		# (Its section, made after its event, or its end: a first start of a new helper may be held by a scan for a few
+		# seconds. Its handle may not answer for an elevated process: then only the section counts.)
+		$ended = { try { $null -ne $process -and $process.HasExited } catch { $false } }
+		$waiting = $null
+		for ($i = 0; $i -lt 600; $i++) {
+			try {
+				$waiting = [System.IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting('Local\KytyCoreReserve',
+					[System.IO.MemoryMappedFiles.MemoryMappedFileRights]::ReadWrite)
+				break
+			} catch {}
+			if (& $ended) { break }
+			Start-Sleep -Milliseconds 50
+		}
+		if ($waiting) {
+			$waiting.Dispose()
+			Write-Host 'reserve:  the core reservation helper is waiting for the game'
+		} elseif (& $ended) {
+			# (2 not administrator, 3 no CPU partitions in this Windows, 4 another copy runs, 5 its names could not be made.)
+			$code = try { $process.ExitCode } catch { '?' }
+			Write-Host "reserve:  the core reservation helper ended (code $code); the game starts without it"
+		} else {
+			Write-Host 'reserve:  the core reservation helper is not waiting after 30 s; the game starts without it'
+		}
+	} catch {
+		Write-Host "reserve:  the core reservation helper was not started ($($_.Exception.Message)); the game starts without it"
 	}
 }
 

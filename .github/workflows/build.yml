@@ -97,6 +97,7 @@ jobs:
         run: |
           call build-windows.cmd kyty_emulator || exit /b 1
           call build-windows.cmd kyty_shader_precompile || exit /b 1
+          call build-windows.cmd kyty_core_reserve || exit /b 1
 
       # The settings window (launcher-windows: WPF on .NET Framework 4.7.2, part of Windows 10 and 11).
       - name: Build launcher
@@ -111,7 +112,7 @@ jobs:
           $build = '_Build\windows'
           $out = "_Build\package\$env:PACKAGE"
           New-Item -ItemType Directory -Force $out | Out-Null
-          Copy-Item "$build\kyty_emulator.exe", "$build\kyty_shader_precompile.exe", "$build\libwinpthread-1.dll",
+          Copy-Item "$build\kyty_emulator.exe", "$build\kyty_shader_precompile.exe", "$build\kyty_core_reserve.exe", "$build\libwinpthread-1.dll",
             _Build\launcher\KytyLauncher.exe, run-windows.ps1, precompile-windows.ps1, launcher.ps1, launcher.cmd, LICENSE $out
           Copy-Item LICENSES $out -Recurse
           Copy-Item run-windows.json "$out\launch.json"
