@@ -313,6 +313,9 @@ bool CommandProcessor::WeaveStart() {
 	WeaveSwitchLine("KYTY_WEAVE_DRAW_INDIRECT", "weave_draw_indirect",
 	                "=1 the GPU thread's DRAW_INDIRECT of GPU-written arguments a table draw, =2 its record's buffer "
 	                "checked");
+	WeaveSwitchLine("KYTY_WEAVE_LEAN_MAKE", "weave_lean_make",
+	                "=bits a worker's make leaner: 1 the parcel end's lists deduplicated by hash before the sort, 4 "
+	                "the draw-state key from the observer's changes, 8 with 4 both keys compared");
 	return true;
 }
 

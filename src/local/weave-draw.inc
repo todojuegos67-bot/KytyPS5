@@ -65,6 +65,21 @@ static bool TableRangeOwnClean(Cache& buffer_cache, uint64_t address, uint64_t s
 // the parcel (added at the parcel's end; a draw that becomes a hole gives its counts back, WeaveDraw).
 static thread_local uint32_t t_weave_keep = 0, t_weave_keep_taken = 0, t_weave_keep_pending = 0;
 
+// KYTY_WEAVE_LEAN_MAKE (live weave_lean_make), off by default: worker-only pieces of a make left out, by bit. Bit 1:
+// the parcel end's object and touch lists each deduplicated by a hash set before the sort, which then takes only
+// the entries left (the same lists, sorted and unique). Read once a parcel by its worker (WeaveParcelBegin); what
+// it counted is added at the parcel's end. Bit 4: the draw-state key from the observer's changes (WeaveTableDraw);
+// bit 8 with it, both keys compared (the verify value).
+static std::atomic<int64_t>& WeaveLeanMakeSwitch() {
+	static auto& value = LiveSwitch::Find("weave_lean_make", 0);
+	return value;
+}
+struct WeaveLeanCounts {
+	uint64_t lists = 0, lists_in = 0, lists_out = 0, keys = 0, keys_kept = 0, keys_verified = 0, key_mismatches = 0;
+};
+static thread_local uint32_t        t_weave_lean = 0;
+static thread_local WeaveLeanCounts t_weave_lean_counts;
+
 // A held entry's re-proof (TableBlocks): today's rule, or under P::worker with bit 2 the range's own pages (F).
 template <typename P, typename Cache>
 static bool TableRangeCleanFor(Cache& buffer_cache, uint64_t address, uint64_t size) {
@@ -796,9 +811,28 @@ RenderExecutor::TableResult RenderExecutor::WeaveTableDraw(CommandBuffer& view, 
 		WeaveScratch::Restore(result, mark);
 	}
 	if (!clean || !scratch.state_key_valid) {
-		// (The worker's registers are hashed in full: the draw state observer may not have seen this thread's packets.)
-		DrawStateObserver::g_shadow.key_changes |= 1u | 4u;
-		scratch.state_key       = NativeXprStateKey(view);
+		if ((t_weave_lean & 4u) == 0) {
+			// (The worker's registers are hashed in full: the draw state observer may not have seen this thread's
+			// packets.)
+			DrawStateObserver::g_shadow.key_changes |= 1u | 4u;
+			scratch.state_key = NativeXprStateKey(view);
+		} else {
+			// KYTY_WEAVE_LEAN_MAKE bit 4: the observer's changes, as the GPU thread's key takes them. The walk shows it
+			// every packet of the parcel (WeaveMake) and invalidates it where the registers were replaced (the
+			// parcel's begin, a cut, a hole), so the context and the configuration are hashed again only after a
+			// change of theirs. Bit 8 with it: the full key too, a difference counted, the full one kept.
+			auto& counts = t_weave_lean_counts;
+			++counts.keys;
+			if ((DrawStateObserver::g_shadow.key_changes & 5u) == 0) ++counts.keys_kept;
+			scratch.state_key = NativeXprStateKey(view);
+			if ((t_weave_lean & 8u) != 0) {
+				DrawStateObserver::g_shadow.key_changes |= 1u | 4u;
+				const auto full = NativeXprStateKey(view);
+				++counts.keys_verified;
+				if (full != scratch.state_key) ++counts.key_mismatches;
+				scratch.state_key = full;
+			}
+		}
 		scratch.state_key_valid = true;
 	}
 	return TableTry<Weave::Worker>(view, commands, index_base, index_bytes, index_type, direct);

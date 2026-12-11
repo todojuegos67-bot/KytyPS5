@@ -398,24 +398,51 @@ void WeaveLists(Weave::Result& r) {
 		}
 		r.pages.resize(kept);
 	}
-	r.objects.clear();
-	for (const auto& made: r.made)
-		for (const void* object: {made.pair, made.set, made.state})
-			if (object != nullptr) r.objects.push_back(object);
-	std::sort(r.objects.begin(), r.objects.end());
-	r.objects.erase(std::unique(r.objects.begin(), r.objects.end()), r.objects.end());
-	const auto touch_key = [](const Weave::Touch& touch) {
+	thread_local WeaveSeen seen;
+	const auto             touch_key = [](const Weave::Touch& touch) {
 		return std::tuple {touch.handle, touch.buffer, touch.address, touch.size};
 	};
-	r.touched_unique = r.touched;
-	std::sort(r.touched_unique.begin(), r.touched_unique.end(),
-	          [&](const auto& x, const auto& y) { return touch_key(x) < touch_key(y); });
-	r.touched_unique.erase(std::unique(r.touched_unique.begin(), r.touched_unique.end(),
-	                                   [&](const auto& x, const auto& y) { return touch_key(x) == touch_key(y); }),
-	                       r.touched_unique.end());
+	r.objects.clear();
+	if ((t_weave_lean & 1u) != 0) {
+		// KYTY_WEAVE_LEAN_MAKE bit 1: each object and each touch once by the hash set, then only those sorted. The
+		// same lists: the free log's test searches the objects, and the open's touch-once walk takes a buffer's
+		// touches side by side.
+		uint64_t objects_in = 0;
+		seen.Clear();
+		for (const auto& made: r.made)
+			for (const void* object: {made.pair, made.set, made.state})
+				if (object != nullptr) {
+					++objects_in;
+					WeaveAddOnce(r.objects, 0, object, WeaveHash({WeavePointer(object)}), seen,
+					             [](const void* x, const void* y) { return x == y; });
+				}
+		std::sort(r.objects.begin(), r.objects.end());
+		r.touched_unique.clear();
+		seen.Clear();
+		for (const auto& touch: r.touched)
+			WeaveAddOnce(r.touched_unique, 0, touch, WeaveHash({touch.handle, touch.buffer, touch.address, touch.size}),
+			             seen, [&](const Weave::Touch& x, const Weave::Touch& y) { return touch_key(x) == touch_key(y); });
+		std::sort(r.touched_unique.begin(), r.touched_unique.end(),
+		          [&](const auto& x, const auto& y) { return touch_key(x) < touch_key(y); });
+		auto& counts = t_weave_lean_counts;
+		++counts.lists;
+		counts.lists_in += objects_in + r.touched.size();
+		counts.lists_out += r.objects.size() + r.touched_unique.size();
+	} else {
+		for (const auto& made: r.made)
+			for (const void* object: {made.pair, made.set, made.state})
+				if (object != nullptr) r.objects.push_back(object);
+		std::sort(r.objects.begin(), r.objects.end());
+		r.objects.erase(std::unique(r.objects.begin(), r.objects.end()), r.objects.end());
+		r.touched_unique = r.touched;
+		std::sort(r.touched_unique.begin(), r.touched_unique.end(),
+		          [&](const auto& x, const auto& y) { return touch_key(x) < touch_key(y); });
+		r.touched_unique.erase(std::unique(r.touched_unique.begin(), r.touched_unique.end(),
+		                                   [&](const auto& x, const auto& y) { return touch_key(x) == touch_key(y); }),
+		                       r.touched_unique.end());
+	}
 
-	thread_local WeaveSeen seen;
-	auto&                  lists = r.lists;
+	auto& lists = r.lists;
 
 	const auto same_item = [](const Weave::ListItem& x, const Weave::ListItem& y) {
 		return x.pair == y.pair && x.state == y.state && x.set == y.set && x.pipeline == y.pipeline;
@@ -672,6 +699,7 @@ bool RenderExecutor::WeaveParcelBegin(uint32_t worker, Weave::Parcel& parcel, HW
 	w.hole = w.started = w.pass_known = w.pass_opened = false;
 	w.holes = w.holes_buffers = w.holes_ring = 0;
 	t_weave_keep         = Weave::KeepDirty(); // (KYTY_WEAVE_KEEP_DIRTY: once a parcel)
+	t_weave_lean = static_cast<uint32_t>(WeaveLeanMakeSwitch().load(std::memory_order_relaxed)); // (KYTY_WEAVE_LEAN_MAKE)
 	t_weave_keep_taken   = 0;
 	t_weave_keep_pending = 0;
 	++w.forget;
@@ -990,6 +1018,22 @@ void RenderExecutor::WeaveParcelEnd() {
 	if (t_weave_keep_taken != 0) LiveCounters::Add(LiveCounters::WeaveKeepTaken, t_weave_keep_taken);
 	if (t_weave_keep_pending != 0) LiveCounters::Add(LiveCounters::WeaveKeepPending, t_weave_keep_pending);
 	t_weave_keep_taken = t_weave_keep_pending = 0;
+	if (auto& counts = t_weave_lean_counts; counts.lists != 0 || counts.keys != 0) { // (KYTY_WEAVE_LEAN_MAKE)
+		if (counts.lists != 0) {
+			LiveCounters::Add(LiveCounters::WeaveLeanLists, counts.lists);
+			LiveCounters::Add(LiveCounters::WeaveLeanListsIn, counts.lists_in);
+			LiveCounters::Add(LiveCounters::WeaveLeanListsOut, counts.lists_out);
+		}
+		if (counts.keys != 0) {
+			LiveCounters::Add(LiveCounters::WeaveLeanKeys, counts.keys);
+			LiveCounters::Add(LiveCounters::WeaveLeanKeysKept, counts.keys_kept);
+		}
+		if (counts.keys_verified != 0) {
+			LiveCounters::Add(LiveCounters::WeaveLeanKeysVerified, counts.keys_verified);
+			LiveCounters::Add(LiveCounters::WeaveLeanKeyMismatches, counts.key_mismatches);
+		}
+		counts = {};
+	}
 	w.parcel = nullptr;
 	w.result = nullptr;
 	w.begun  = nullptr;
