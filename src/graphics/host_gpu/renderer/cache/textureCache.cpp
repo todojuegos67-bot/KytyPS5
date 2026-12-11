@@ -3053,8 +3053,9 @@ bool TextureCache::R32DepthCompareSupported() const {
 // exacta; unorm16 -> float igual; Dref se recorta a [0,1] igual por ser unorm) y no hay gemela D16.
 bool TextureCache::R16DepthCompareSupported() const {
 	static const bool supported = [this] {
+		// (12-11) Apagado por defecto hasta probarlo en pantalla (toca sombras de luces): KYTY_R16_SHADOW_POOL=1 lo enciende.
 		const char* value = std::getenv("KYTY_R16_SHADOW_POOL");
-		if (value != nullptr && value[0] == '0') return false;
+		if (value == nullptr || value[0] != '1') return false;
 		vk::FormatProperties3 properties3 {};
 		vk::FormatProperties2 properties2 {};
 		properties2.pNext = &properties3;
