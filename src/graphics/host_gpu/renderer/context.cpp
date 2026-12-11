@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
+#include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/renderStats.h"
@@ -140,6 +141,7 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
 
 void CommandBuffer::EndRendering(std::source_location site) const {
 	if (!m_rendering) {
+		FlushDrawWriteBarrier();
 		return;
 	}
 	Recorder().endRendering(site);
@@ -148,6 +150,20 @@ void CommandBuffer::EndRendering(std::source_location site) const {
 	}
 	m_rendering    = false;
 	m_render_state = {};
+	FlushDrawWriteBarrier();
+}
+
+// KYTY_DRAW_WRITE_DEFER: the buffer writes of the draws of the instance that just ended are made
+// visible to what follows (compute, transfer, later rendering instances), with the same barrier the
+// draws used to record one by one. Draws of the same instance were never ordered by it on the
+// console either (only the game's own sync packets order them, and those still end the instance).
+void CommandBuffer::FlushDrawWriteBarrier() const {
+	if (!m_pending_draw_writes || IsInvalid()) {
+		return;
+	}
+	const auto stages     = m_pending_draw_writes;
+	m_pending_draw_writes = {};
+	ShaderWriteBarrier(Recorder(), stages);
 }
 
 } // namespace Libs::Graphics

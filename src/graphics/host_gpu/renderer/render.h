@@ -141,6 +141,9 @@ public:
 	void EndRendering(std::source_location site = std::source_location::current()) const;
 	// Whether a dynamic-rendering instance is open, and with which attachments.
 	[[nodiscard]] bool IsRendering() const noexcept { return m_rendering; }
+	// KYTY_DRAW_WRITE_DEFER: the barrier after a draw that writes buffers, recorded when this
+	// rendering instance ends (or the command buffer does) instead of ending it after the draw.
+	void DeferDrawWriteBarrier(vk::PipelineStageFlags stages) const noexcept { m_pending_draw_writes |= stages; }
 	[[nodiscard]] const RenderState& CurrentRenderState() const noexcept { return m_render_state; }
 
 	// The raw command buffer. With the recording thread (CommandScheduler::EnableRecordingThread)
@@ -164,6 +167,7 @@ private:
 
 	void Begin();
 	void End() const;
+	void FlushDrawWriteBarrier() const;
 
 	RenderContext&      m_context;
 	GraphicContext&     m_graphics;
@@ -180,6 +184,7 @@ private:
 	uint64_t            m_debug_arg4      = 0;
 	mutable RenderState m_render_state;
 	mutable bool        m_rendering   = false;
+	mutable vk::PipelineStageFlags m_pending_draw_writes {};
 	HW::Context*        m_registers   = nullptr;
 	HW::UserConfig*     m_user_config = nullptr;
 	HW::Shader*         m_shaders     = nullptr;

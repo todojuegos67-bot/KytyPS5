@@ -136,6 +136,8 @@ struct ShaderProgram {
 	// (RenderExecutor::ExecutePreparedDraw). Flags: PopsTwinFlag.
 	vk::ShaderModule no_interlock_module = nullptr;
 	uint32_t         no_interlock_flags  = 0;
+	// KYTY_DRAW_WRITE_DEFER: the module has a fragment interlock execution mode (a POPS pixel shader).
+	bool             pixel_interlock     = false;
 	// KYTY_POPS_BUFFER_COHERENT=0 (v438zi): for a pixel shader with a fragment interlock that only
 	// reads its storage buffers, the same SPIR-V (interlock included) without the Coherent
 	// decoration on its storage buffer arrays (StripBufferCoherent); null otherwise.

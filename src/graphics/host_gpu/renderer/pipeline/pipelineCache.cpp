@@ -3154,6 +3154,20 @@ struct PipelineCache::ProgramCache {
 		// pipelines get no recipe (TryGetGraphicsPipeline). [pops-nointerlock]: each twin made.
 		vk::ShaderModule no_interlock_module = nullptr;
 		uint32_t         no_interlock_flags  = 0;
+		bool             pixel_interlock     = false;
+		if (options.stage == ShaderType::Pixel) {
+			// OpExecutionMode (16) with PixelInterlockOrdered..ShadingRateInterlockUnordered (5366-5371).
+			for (size_t i = 5; i < spirv.size();) {
+				const uint32_t words = spirv[i] >> 16u;
+				if (words == 0) break;
+				if ((spirv[i] & 0xffffu) == 16u && words >= 3 && i + 2 < spirv.size() && spirv[i + 2] >= 5366u &&
+				    spirv[i + 2] <= 5371u) {
+					pixel_interlock = true;
+					break;
+				}
+				i += words;
+			}
+		}
 		if (options.stage == ShaderType::Pixel && PopsNoInterlockEnabled()) {
 			std::vector<uint32_t> stripped;
 			uint32_t              removed = 0;
@@ -3307,6 +3321,7 @@ struct PipelineCache::ProgramCache {
 		                       .hash                = options.shader_hash,
 		                       .no_interlock_module  = no_interlock_module,
 		                       .no_interlock_flags   = no_interlock_flags,
+		                       .pixel_interlock      = pixel_interlock,
 		                       .plain_buffers_module = plain_buffers_module,
 		                       .rt_callables         = rt_callables.get()},
 		    .rt_callables   = rt_callables,

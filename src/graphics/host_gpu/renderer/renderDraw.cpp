@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/renderDraw.h"
 #include "graphics/host_gpu/renderer/drawPipe.h"
+#include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/shader/shaderBindings.h"
 #include "graphics/host_gpu/renderer/syncToggle.h"
@@ -4057,9 +4058,31 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		const char* value = std::getenv("KYTY_DRAW_WRITE_BARRIER");
 		return value == nullptr || value[0] != '0';
 	}();
+	// KYTY_DRAW_WRITE_DEFER (default on; =0: as before): the barrier is recorded when the rendering
+	// instance ends, not after every writing draw. [render-restart] (medir-todo-6, 3c08af4): this
+	// site ended and reopened an identical instance ~57 times a frame, each a fragment->all drain
+	// (shaderResourceBarrier.cpp:148, 3,199/s, 100 % after work).
+	// Only where POPS shaders carry a fragment interlock (the host has it and KYTY_POPS_INTERLOCK is
+	// not 0): there the interlock tells them apart; without it their ordering is this barrier.
+	static const bool draw_write_defer = [] {
+		const char* value     = std::getenv("KYTY_DRAW_WRITE_DEFER");
+		const char* interlock = std::getenv("KYTY_POPS_INTERLOCK");
+		return (value == nullptr || value[0] != '0') && (interlock == nullptr || interlock[0] != '0') &&
+		       ShaderRecompiler::Spirv::GetHostImageFeatures().pixel_interlock;
+	}();
 	if (shader_write_stages && draw_write_barrier && !SyncToggle::SkipDrawWriteBarrier()) {
-		m_context.GetCommandScheduler().EndRendering();
-		ShaderWriteBarrier(vk_buffer, shader_write_stages);
+		// Not for primitive-ordered pixel shaders (POPS): their barrier orders the next draw's
+		// overlapping pixels (and the no-interlock/split paths count on it); not with vertex-stage
+		// writes either (a later draw's vertex fetch is outside the console's pixel ordering, keep it).
+		const bool pops_ps = state.ps_active && state.programs.pixel.pixel_interlock;
+		if (draw_write_defer && !pops_ps && pops_triangles == 0 && !pops_plain_buffers &&
+		    shader_write_stages == vk::PipelineStageFlags(vk::PipelineStageFlagBits::eFragmentShader) &&
+		    &buffer == &m_context.GetCommandScheduler().Current() && buffer.IsRendering()) {
+			buffer.DeferDrawWriteBarrier(shader_write_stages);
+		} else {
+			m_context.GetCommandScheduler().EndRendering();
+			ShaderWriteBarrier(vk_buffer, shader_write_stages);
+		}
 	}
 	if (full_barrier) {
 		m_context.GetCommandScheduler().EndRendering();
