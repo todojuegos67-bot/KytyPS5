@@ -12,6 +12,7 @@
 #include "local/copia-libera.h"  // (copia-libera: KYTY_COPIA_LIBERA / _AB)
 #include "local/prot-lote-ab.h"   // (prot-lote-ab: KYTY_PROT_LOTE=1/2)
 #include "local/etiq-lote.h"      // (etiq-lote: KYTY_ETIQ_LOTE)
+#include "local/lote-temprano.h"  // (lote-temprano: KYTY_LOTE_TEMPRANO / _AB, apagado por defecto)
 #include "local/aplicar-reves.h"  // (aplicar-reves: KYTY_APLICAR_REVES / _AB)
 #include "local/ciclo-gpu.h"      // (ciclo-gpu: linea [ciclo-gpu], KYTY_CICLO_GPU=0 la apaga)
 
@@ -1062,6 +1063,10 @@ struct PageManager::Impl {
 						work.swap(queue);
 						pending.store(false, std::memory_order_relaxed);
 					}
+					if (LoteTemprano::Junta()) { // (lote-temprano: rangos juntados hasta cada etiqueta)
+						LoteJuntaAplica(*this, work);
+						continue;
+					}
 					for (auto& item: work) {
 						const auto start = std::chrono::steady_clock::now();
 						{
@@ -1080,6 +1085,49 @@ struct PageManager::Impl {
 			}).detach();
 		}
 	};
+	// (lote-temprano) The worker's batches with KYTY_LOTE_TEMPRANO: ranges of consecutive items sorted and joined (one
+	// VirtualProtect per contiguous run) until an item with a label; that label written after every range before it;
+	// `done` raised to an item's seq only after its ranges are in effect. All NO_ACCESS: their order does not matter.
+	static void LoteJuntaAplica(LoteFlusher& f, std::vector<LoteItem>& work) noexcept {
+		thread_local std::vector<PendingRange> junta;
+		junta.clear();
+		uint64_t   hasta = 0, rangos = 0, publicado = 0; // (last seq taken; last seq published in `done`)
+		const auto start = std::chrono::steady_clock::now();
+		const auto aplicar = [&]() {
+			if (!junta.empty()) {
+				std::sort(junta.begin(), junta.end(), [](const auto& x, const auto& y) { return x.begin < y.begin; });
+				size_t w = 0;
+				for (size_t i = 1; i < junta.size(); ++i) {
+					if (junta[i].begin <= junta[w].end) junta[w].end = std::max(junta[w].end, junta[i].end);
+					else junta[++w] = junta[i];
+				}
+				junta.resize(w + 1);
+				const Raiz::OriginScope origin(Raiz::ProtReadFlush);
+				for (const auto& range: junta) ProtectHost(range.begin, range.end - range.begin, NO_ACCESS_PROTECTION);
+				junta.clear();
+			}
+		};
+		for (auto& item: work) {
+			junta.insert(junta.end(), item.ranges.begin(), item.ranges.end());
+			rangos += item.ranges.size();
+			hasta = item.seq;
+			if (item.label_size != 0) {
+				aplicar();
+				std::memcpy(reinterpret_cast<void*>(item.label_at), &item.label_value, item.label_size);
+				f.done.store(hasta, std::memory_order_release);
+				f.done.notify_all();
+				publicado = hasta;
+			}
+		}
+		aplicar();
+		g_lote_apply_ns.fetch_add(ElapsedNs(start), std::memory_order_relaxed);
+		g_lote_applied_ranges.fetch_add(rangos, std::memory_order_relaxed);
+		// (Only if something is left to publish: LoteAyuda may have raised `done` past it once it reached `publicado`.)
+		if (hasta > publicado) {
+			f.done.store(hasta, std::memory_order_release);
+			f.done.notify_all();
+		}
+	}
 	static inline std::atomic<uint64_t> g_lote_apply_ns {0}, g_lote_applied_ranges {0}, g_lote_batches {0}, g_lote_ranges {0},
 	    g_lote_overlap_waits {0}, g_lote_overlap_ns {0}, g_lote_sync_waits {0}, g_lote_sync_ns {0}, g_lote_sync_flushes {0},
 	    g_lote_rt_calls {0}, g_lote_rt_ns {0};
@@ -1141,6 +1189,7 @@ struct PageManager::Impl {
 		g_lote_overlap_waits.fetch_add(1, std::memory_order_relaxed);
 		g_lote_overlap_ns.fetch_add(ns, std::memory_order_relaxed);
 		ProtLoteAb::NoteWait(true, ns);
+		LoteTemprano::NotaEspera(true, ns); // (lote-temprano)
 		LotePrune(f);
 	}
 	static void LoteHandOff() noexcept {
@@ -1293,6 +1342,7 @@ struct PageManager::Impl {
 			g_lote_site_waits[site].fetch_add(1, std::memory_order_relaxed);
 			g_lote_site_ns[site].fetch_add(ns, std::memory_order_relaxed);
 			ProtLoteAb::NoteWait(false, ns);
+			LoteTemprano::NotaEspera(false, ns); // (lote-temprano)
 			EtiqLote::NotaEspera(ns); // (etiq-lote: por lado del A/B)
 		}
 		if (t_lote != nullptr) t_lote->inflight.clear();
@@ -1301,6 +1351,7 @@ struct PageManager::Impl {
 			g_lote_site_flushes[site].fetch_add(1, std::memory_order_relaxed);
 		}
 		ProtLoteAb::NoteFlush(g_read_protects.size());
+		LoteTemprano::NotaFlushRender(g_read_protects.size()); // (lote-temprano)
 		{
 			const Raiz::OriginScope origin(Raiz::ProtReadFlush); // (raiz8)
 			for (const auto& range: g_read_protects) ProtectHost(range.begin, range.end - range.begin, NO_ACCESS_PROTECTION);
@@ -1521,6 +1572,12 @@ struct PageManager::Impl {
 			if (!LoteOn()) AsyncReadFlushJoin(); // (KYTY_FLUSH_ASYNC: a later protection of this thread comes after the batch)
 			if (protection == NO_ACCESS_PROTECTION) {
 				AddReadProtect(vaddr, vaddr + size);
+				// (lote-temprano, KYTY_LOTE_TEMPRANO=N: con PROT-LOTE, N rangos pendientes van ya al hilo aparte, que los
+				// aplica mientras el render sigue; el punto de sincronia los espera igual que los del envio.)
+				if (const uint32_t u = LoteTemprano::Umbral(); u != 0 && g_read_protects.size() >= u && LoteOn()) {
+					LoteTemprano::NotaEntrega(g_read_protects.size());
+					LoteHandOff();
+				}
 				return;
 			}
 			// (Another protection of the pages of a pending range comes after it; the other ranges stay pending:

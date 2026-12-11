@@ -1,3 +1,4 @@
+#include "local/lote-temprano.h" // (lote-temprano, KYTY_LOTE_TEMPRANO / _AB: medida por fotograma)
 #include "local/sync-pronto.h" // (sync-pronto, KYTY_SYNC_PRONTO)
 #include "local/medir-cull.h" // (medir-cull, KYTY_MEDIR_CULL=1: solo mide)
 #include "local/render-fases.h" // (render-fases, KYTY_RENDER_FASES)
@@ -2377,9 +2378,11 @@ void GuestGpu::ThreadRun(void* data) {
 			const int64_t rm0 = RenderMt::NowNs();
 			const bool    r   = gpu->Process(submission);
 			const auto    rmd = static_cast<uint64_t>(RenderMt::NowNs() - rm0);
+			if (submission.type != SubmissionType::FrameBoundary) LoteTemprano::NotaTrozo(rmd); // (lote-temprano)
 			if (submission.type == SubmissionType::FrameBoundary) {
 				RenderMt::Add(RenderMt::g_t.frames);
 				RenderMt::Print();
+				LoteTemprano::Fotograma(); // (lote-temprano: ventana A/B de 5 s)
 			} else if (submission.queue_id == 0) {
 				RenderMt::Add(RenderMt::g_t.ns_graf, rmd), RenderMt::Add(RenderMt::g_t.n_graf);
 			} else {
