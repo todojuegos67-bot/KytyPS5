@@ -2614,7 +2614,7 @@ constexpr Ps5Values kPs5[] = {
     {"rendimiento", "0", "maximo", "", "ultra", "ultra", "alto", "alto", "mitad", "medio", "alto", true, false, true},
     // (12-11, el usuario) Optimizado = los ajustes de Souls ligero / Optimizado 16/8 (su captura): texturas Maximo, sombras
     // cercanas y lejanas Medio, distancia cercana Alto, lejana Ultra, detalle y reflejos Optimizado, IBL Media, teselado Bajo.
-    {"optimizado", "1", "medio", "alto", "ultra", "ultra", "optimizado", "optimizado", "mitad", "bajo", "normal", true, false, false},
+    {"optimizado", "1", "medio", "alto", "ultra", "ultra", "optimizado", "optimizado", "mitad", "alto", "normal", true, false, false},
     {"bajos-recursos", "1", "bajo", "bajo", "low", "ultra", "bajo", "bajo", "baja", "no", "bajo", false, false, false},
 };
 const Ps5Values* Ps5Find(const std::string& id) {
@@ -2868,7 +2868,7 @@ void ApplyPreset(Settings* s, const std::string& preset) {
 		s->tess = "alto";
 	} else {
 		s->ibl  = "mitad";
-		s->tess = (preset == "ligero" || preset == "ligero-plus") ? "bajo" : "medio"; // (11-22) sin-tirones: Medio, the user's choice // (11-12) ligero / + : Teselado Bajo
+		s->tess = "alto"; // (12-11 08:48, el usuario) Teselado Alto en ligero / ligero+ / Optimizado 16-8: en Bajo o Medio el suelo se veia borroso
 	}
 	// (10-28, the emulator launcher's rule) Every mode / preset: every RT effect No (Reflejos RT, Luz RT, Luz volumetrica,
 	// Oclusion ambiental, Luz de antorchas RT, Destellos de lente, Sombras RT and the hardware rows); enabled by hand after.
