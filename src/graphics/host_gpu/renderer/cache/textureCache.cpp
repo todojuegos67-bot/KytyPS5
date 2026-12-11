@@ -166,7 +166,7 @@ struct TexUploadStats {
 bool SameSkipEnabled() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_TEX_SAME_SKIP");
-		return value == nullptr || value[0] != '0';
+		return value != nullptr && value[0] == '1'; // apagado mientras se aisla lo borroso
 	}();
 	return enabled;
 }
