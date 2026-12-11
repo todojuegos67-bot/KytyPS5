@@ -110,7 +110,7 @@ inline bool IsAtlas(const S& s) {
 // Is this read worth a look (cheap: the name first, then the style).
 template <class S>
 inline bool Wants(const S& name) {
-	return Detail::IsAtlas(name) && ButtonIcons::UseXbox();
+	return Detail::IsAtlas(name); // (12-11) SIEMPRE Xbox: con teclado (UseXbox()==false) el atlas se releia con el DualSense
 }
 
 // The bytes [offset, offset + n) of global_pages.ctxr just read into buf: the pixels of the three boxes replaced by the
