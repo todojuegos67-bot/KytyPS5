@@ -489,7 +489,7 @@ bool GraphicContext::CreateAllocator() {
 			// -034824: tras cada compactacion quedan 140-221 MiB libres con 264-373 bufferes que no se pueden mover y 0
 			// bloques liberados; cada uno retiene su bloque entero. Mitad de bloque, mitad de lo retenido.
 			// KYTY_BUFPOOL_BLOCK_MB=32 como antes.
-			uint64_t pool_mb = 16;
+			uint64_t pool_mb = 32; // (12-11) vuelta a 32: triangulos estirados en la captura del usuario tras los bloques de 16
 			if (const char* t = std::getenv("KYTY_BUFPOOL_BLOCK_MB"); t != nullptr && std::strtoull(t, nullptr, 10) > 0)
 				pool_mb = std::strtoull(t, nullptr, 10);
 			pool.blockSize = pool_mb << 20u;
