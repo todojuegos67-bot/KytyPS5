@@ -52,6 +52,33 @@ inline std::vector<uint64_t>                  g_marker_stack;
 inline std::unordered_map<uint64_t, std::string> g_names;
 inline std::atomic<uint64_t>                  g_markers_seen {0};
 inline std::atomic<uint64_t>                  g_marker_top {0};
+inline std::atomic<bool>                      g_marker_top_split {false};
+inline std::unordered_map<uint64_t, bool>     g_split; // marker key -> split by shader
+inline std::unordered_map<uint64_t, bool>     g_split_keys; // "<marker>/cs:<hash>" entries
+// KYTY_PASS_COST_SPLIT (default "Late Skinn"; "0" off): comma list of marker-name substrings whose
+// dispatches/draws are reported per shader ("<marker>/cs:<hash>") instead of as one pass, so the
+// shaders behind an expensive pass (hash, count per frame) show up in the same [pass-cost] run.
+inline bool SplitName(const std::string& name) {
+	static const std::vector<std::string> list = [] {
+		std::vector<std::string> out;
+		const char* value = std::getenv("KYTY_PASS_COST_SPLIT");
+		std::string text  = value != nullptr ? value : "Late Skinn";
+		if (text == "0") return out;
+		size_t start = 0;
+		while (start <= text.size()) {
+			const size_t comma = text.find(',', start);
+			const size_t end   = comma == std::string::npos ? text.size() : comma;
+			if (end > start) out.push_back(text.substr(start, end - start));
+			if (comma == std::string::npos) break;
+			start = comma + 1;
+		}
+		return out;
+	}();
+	for (const auto& part: list) {
+		if (name.find(part) != std::string::npos) return true;
+	}
+	return false;
+}
 inline uint64_t HashName(const char* s) {
 	uint64_t h = 1469598103934665603ull;
 	for (; *s != 0; s++) h = (h ^ static_cast<uint8_t>(*s)) * 1099511628211ull;
@@ -65,22 +92,41 @@ inline void PushMarker(const char* name, uint32_t max_chars) {
 	std::string text(name, strnlen(name, max_chars));
 	const uint64_t key = Detail::HashName(text.c_str());
 	std::lock_guard lock(Detail::g_marker_mutex);
+	const auto split = Detail::g_split.try_emplace(key, false);
+	if (split.second) split.first->second = Detail::SplitName(text);
 	Detail::g_names.try_emplace(key, std::move(text));
 	if (Detail::g_marker_stack.size() < 64u) Detail::g_marker_stack.push_back(key);
 	Detail::g_marker_top.store(key, std::memory_order_relaxed);
+	Detail::g_marker_top_split.store(split.first->second, std::memory_order_relaxed);
 	Detail::g_markers_seen.fetch_add(1, std::memory_order_relaxed);
 }
 inline void PopMarker() {
 	if (!Enabled()) return;
 	std::lock_guard lock(Detail::g_marker_mutex);
 	if (!Detail::g_marker_stack.empty()) Detail::g_marker_stack.pop_back();
-	Detail::g_marker_top.store(Detail::g_marker_stack.empty() ? 0 : Detail::g_marker_stack.back(),
-	                           std::memory_order_relaxed);
+	const uint64_t top = Detail::g_marker_stack.empty() ? 0 : Detail::g_marker_stack.back();
+	Detail::g_marker_top.store(top, std::memory_order_relaxed);
+	const auto split = Detail::g_split.find(top);
+	Detail::g_marker_top_split.store(split != Detail::g_split.end() && split->second, std::memory_order_relaxed);
 }
 
 // kind: 0 draw (ps), 1 dispatch (cs), 2 replay. The open marker wins over the shader.
 inline uint64_t Key(uint32_t kind, uint64_t shader_hash) {
 	const uint64_t marker = Detail::g_marker_top.load(std::memory_order_relaxed);
+	if (marker != 0 && Detail::g_marker_top_split.load(std::memory_order_relaxed)) {
+		// "<marker>/cs:<hash>": its own entry, named once.
+		static const char* const Kinds[] = {"ps", "cs", "replay", "?"};
+		const uint64_t key = (marker ^ (shader_hash * 0x9e3779b97f4a7c15ull) ^ kind) | (1ull << 63u);
+		std::lock_guard lock(Detail::g_marker_mutex);
+		if (Detail::g_names.find(key) == Detail::g_names.end()) {
+			const auto it = Detail::g_names.find(marker);
+			char text[48];
+			std::snprintf(text, sizeof(text), "/%s:%016llx", Kinds[kind & 3u], static_cast<unsigned long long>(shader_hash));
+			Detail::g_names.emplace(key, (it != Detail::g_names.end() ? it->second : std::string("?")) + text);
+			Detail::g_split_keys.emplace(key, true);
+		}
+		return key;
+	}
 	if (marker != 0) return marker;
 	return (shader_hash & 0x3fffffffffffffffull) | (static_cast<uint64_t>(kind) << 61u);
 }
@@ -460,6 +506,23 @@ private:
 		};
 		const std::string gpu_top = top(true);
 		const std::string cpu_top = top(false);
+		{
+			// Every per-shader entry of a split pass (KYTY_PASS_COST_SPLIT), by GPU ms.
+			std::string split;
+			for (const auto& e: list) {
+				bool is_split = false;
+				{
+					std::lock_guard lock(Detail::g_marker_mutex);
+					is_split = Detail::g_split_keys.count(e.first) != 0;
+				}
+				if (!is_split) continue;
+				char text[48];
+				std::snprintf(text, sizeof(text), "=%.3fms/cpu%.3fms(n%.1f)", e.second.gpu_ns / 1e6 / frames,
+				              e.second.cpu_ns / 1e6 / frames, static_cast<double>(e.second.count) / frames);
+				split += " " + Name(e.first) + text;
+			}
+			if (!split.empty()) std::fprintf(stderr, "[pass-split]%s\n", split.c_str());
+		}
 		std::fprintf(stderr,
 		             "[pass-cost] %.1f s, %.0f frames (%.1f fps), markers %.1f/f, passes %zu: GPU %.2f ms/f "
 		             "(%llu timed, %llu untimed), CPU %.2f ms/f | GPU top:%s | CPU top:%s\n",
