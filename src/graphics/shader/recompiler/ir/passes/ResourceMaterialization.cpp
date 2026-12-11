@@ -1639,7 +1639,10 @@ bool ExtentsNoWaitShader(uint64_t shader_hash) {
 		// bytes only to narrow its write extent; the whole-buffer fallback needs no wait.
 		// KYTY_SRT_EXTENTS_NO_WAIT_SHADERS=0 turns the default off; a list replaces it.
 		const char* value = std::getenv("KYTY_SRT_EXTENTS_NO_WAIT_SHADERS");
-		if (value == nullptr) value = "06544f382c6b0850,3378b4a64461d6ca";
+		// 2026-12-11 (vegetacion borrosa con DLSS desde d4e2be1): the whole-buffer fallback marks
+		// memory GPU-written that the CPU still updates per frame; default list EMPTY again (as in
+		// 0b13aa1). KYTY_SRT_EXTENTS_NO_WAIT_SHADERS=06544f382c6b0850,3378b4a64461d6ca turns it on.
+		if (value == nullptr) return result;
 		if (value[0] == '0' && value[1] == '\0') return result;
 		const std::string list = value;
 		size_t            at   = 0;
