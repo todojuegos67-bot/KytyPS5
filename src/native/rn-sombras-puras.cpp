@@ -49,6 +49,8 @@
 // 20261209-060417-412, [rn-sombras-px] "op 6 ... viewport 0 1024 1024 -1024"); pares {registro, valor} del objeto de
 // profundidad (si no estan, "sin destino": todo al juego).
 #include "kernel/memory.h"
+#include "local/ab-interruptores.h"
+#include "local/ab-mem-gpu.h"
 #include "local/mallas-puras.h"
 #include "local/parpadeo6.h"
 #include "local/piel-sombras.h"
@@ -87,6 +89,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -95,6 +98,8 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+// (psapi despues de windows.h)
+#include <psapi.h>
 #endif
 
 #ifndef KYTY_SYSV_ABI
@@ -122,6 +127,42 @@ static bool NativoLimpio() {
 	return on;
 }
 static std::atomic<uint64_t> g_limpio_skin {0}, g_limpio_anim {0};
+// (12-11) KYTY_NATIVO_LIMPIO_AB=1: A/B en la MISMA partida con KYTY_CONVAR_AB (p. ej. "base|KYTY_NATIVO_ON=1"): en las
+// ventanas sin KYTY_NATIVO_ON=1 el gancho deja pasar todo (= juego/emulador, como apagado); [convar-ab] + [ab-mem-gpu]
+// dan ms del render (media, p99, max), GPU (KYTY_TECHO=1), RAM y VRAM de cada ventana.
+static bool AbApagado() {
+	static const bool ab = [] { const char* v = std::getenv("KYTY_NATIVO_LIMPIO_AB"); return v != nullptr && v[0] == '1'; }();
+	if (!ab || !AbInterruptores::g_ready.load(std::memory_order_acquire)) return false;
+	static std::atomic<int>* const slot = AbInterruptores::Slot("KYTY_NATIVO_ON");
+	return slot->load(std::memory_order_relaxed) == 0;
+}
+// (12-11) KYTY_SOMBRAS_VERIFICA=1 (con =2): el juego emite TODO (como DOBLE) y la lista nativa se graba igual en su ancla,
+// SIN escribir profundidad: cada draw nativo con prueba GREATER (mas cerca que lo del juego) y sesgo de -2 (tolerancia ~2
+// ULP de D32), dentro de una consulta de oclusion PRECISA. Muestras > 0 = el nativo pone sombra donde el juego no (arcos,
+// vertices estirados). La imagen sigue siendo la del juego. Resultados leidos sin esperar (WITH_AVAILABILITY).
+static bool Verifica() {
+	static const bool on = [] { const char* v = std::getenv("KYTY_SOMBRAS_VERIFICA"); return v != nullptr && v[0] == '1'; }();
+	return on;
+}
+static void MuestraMem(uint64_t* ram_mib, uint64_t* vram_mib) {
+	*ram_mib = 0, *vram_mib = 0;
+#if defined(_WIN32)
+	PROCESS_MEMORY_COUNTERS_EX pmc {};
+	pmc.cb = sizeof(pmc);
+	if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc)) != 0)
+		*ram_mib = static_cast<uint64_t>(pmc.PrivateUsage) >> 20u;
+#endif
+	if (RnEnvio::g_dev.allocator == nullptr) return;
+	const VkPhysicalDeviceMemoryProperties* mp = nullptr;
+	vmaGetMemoryProperties(RnEnvio::g_dev.allocator, &mp);
+	if (mp == nullptr) return;
+	VmaBudget b[VK_MAX_MEMORY_HEAPS] {};
+	vmaGetHeapBudgets(RnEnvio::g_dev.allocator, b);
+	uint64_t v = 0;
+	for (uint32_t h = 0; h < mp->memoryHeapCount; ++h)
+		if ((mp->memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) v += b[h].usage;
+	*vram_mib = v >> 20u;
+}
 
 namespace RnSombras {
 [[nodiscard]] uint64_t BufferHandle(void* gpu); // (dsSombrasNativas.inc: Buffer::Handle)
@@ -1132,6 +1173,8 @@ struct Dib {
 	// ancla (PielPuraResolverEnRender), no el juego. vb queda nulo hasta entonces.
 	bool         tarde = false;
 	uint64_t     t_base = 0, t_bytes = 0;
+	uint64_t     vh    = 0; // (12-11, KYTY_SOMBRAS_VERIFICA) shader del juego de este draw y su via (0 estatica, 1 vieja,
+	uint8_t      via   = 0; //  2 reciente, 3 skinning): para decir cual es el primero que difiere
 };
 // (12-09h) Una textura (T# + S#) que muestrea algun draw de la cascada: buscada una vez por cascada, FIJADA en la cache
 // (SombrasTex::Buscar) hasta que la lista se recicla; su vista se crea al grabar.
@@ -2137,6 +2180,8 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 	}
 	g_nat_clase[d.clase].fetch_add(1, std::memory_order_relaxed);
 	if (v2 >= 0 || vh == 0x0e82b5e2d42d908bull || vh == 0x4898d9a2e7a51604ull || vh == 0xb25135658f777dccull) NotaDesc(g_nat_vs, vh, vdw); // (12-09k)
+	d.vh  = vh;
+	d.via = static_cast<uint8_t>(modo_v);
 	s.dib.push_back(d);
 	if (modo_v == 1) k.anim_vieja_nat.fetch_add(1, std::memory_order_relaxed);
 	if (modo_v == 2) k.anim_rec_nat.fetch_add(1, std::memory_order_relaxed);
@@ -2295,6 +2340,146 @@ void PielSoltar(void* p) { PielSombras::Soltar(reinterpret_cast<uint64_t>(p)); }
 void TexSoltar(void* p) { SombrasTex::Soltar(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p))); }
 
 // (12-10zd) Draws de skin_gpu cuya salida resuelve el HILO DE RENDER al ejecutar la lista (RnEnvio::Llamada).
+// ---- (12-11) KYTY_SOMBRAS_VERIFICA: consultas de oclusion por draw (ver Verifica()) ----
+namespace Ver {
+constexpr uint32_t kN = 32768;
+struct Info {
+	uint64_t vh;
+	uint8_t  via, clase, tarde;
+};
+struct Pend {
+	uint32_t          base = 0, n = 0;
+	int               c    = 0;
+	uint64_t          edad = 0;
+	std::vector<bool> usado;
+	std::vector<Info> info;
+};
+struct Estado {
+	std::mutex       mx;
+	bool             hecho = false;
+	VkQueryPool      pool  = VK_NULL_HANDLE;
+	uint32_t         next  = 0;
+	std::deque<Pend> pend;
+	uint64_t         vueltas = 0;
+};
+Estado                g_v;
+std::atomic<uint64_t> g_comp[4] {}, g_dist[4] {}, g_muestras[4] {}, g_perdidas {0}, g_primero_vh {0};
+std::atomic<uint32_t> g_primero_via {0}, g_primero_c {9}, g_primero_clase {0}, g_primero_tarde {0};
+std::atomic<uint64_t> g_primero_muestras {0};
+std::atomic<int64_t>  g_ult_ns {0};
+
+bool Pool() { // (con g_v.mx)
+	if (g_v.hecho) return g_v.pool != VK_NULL_HANDLE;
+	g_v.hecho     = true;
+	const auto& D = RnEnvio::D();
+	if (D.vkCreateQueryPool == nullptr || D.vkCmdBeginQuery == nullptr || D.vkCmdEndQuery == nullptr || D.vkCmdResetQueryPool == nullptr ||
+	    D.vkGetQueryPoolResults == nullptr) {
+		std::printf("[sombras-verifica] sin funciones de consultas en el dispatcher: verificacion APAGADA\n");
+		return false;
+	}
+	VkQueryPoolCreateInfo qi {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+	qi.queryType  = VK_QUERY_TYPE_OCCLUSION;
+	qi.queryCount = kN;
+	if (D.vkCreateQueryPool(RnEnvio::g_dev.device, &qi, nullptr, &g_v.pool) != VK_SUCCESS) g_v.pool = VK_NULL_HANDLE;
+	std::printf("[sombras-verifica] pool de %u consultas de oclusion: %s\n", kN, g_v.pool != VK_NULL_HANDLE ? "SI" : "NO");
+	return g_v.pool != VK_NULL_HANDLE;
+}
+// Reserva n consultas seguidas y graba su reset (FUERA del render pass). UINT32_MAX: sin verificacion para esta lista.
+uint32_t Reservar(VkCommandBuffer cb, const Dib* dib, size_t n, bool solo_tarde, int c) {
+	if (n == 0 || n > kN / 4) return UINT32_MAX;
+	std::lock_guard lk(g_v.mx);
+	if (!Pool()) return UINT32_MAX;
+	if (g_v.next + n > kN) g_v.next = 0, ++g_v.vueltas;
+	const uint32_t base = g_v.next;
+	g_v.next += static_cast<uint32_t>(n);
+	for (auto it = g_v.pend.begin(); it != g_v.pend.end();) // (pisadas sin leer: perdidas, nunca se leen mal)
+		if (it->base < base + n && base < it->base + it->n) {
+			g_perdidas.fetch_add(1, std::memory_order_relaxed);
+			it = g_v.pend.erase(it);
+		} else
+			++it;
+	Pend p;
+	p.base = base, p.n = static_cast<uint32_t>(n), p.c = c, p.edad = 0;
+	p.usado.assign(n, false);
+	p.info.resize(n);
+	for (size_t i = 0; i < n; ++i) {
+		p.info[i] = {dib[i].vh, dib[i].via, static_cast<uint8_t>(dib[i].clase), static_cast<uint8_t>(dib[i].tarde ? 1 : 0)};
+		p.usado[i] = (solo_tarde ? dib[i].tarde : !dib[i].tarde) && dib[i].vb != VK_NULL_HANDLE; // (los tarde los mide GrabarTarde, en su propio rango)
+	}
+	g_v.pend.push_back(std::move(p));
+	RnEnvio::D().vkCmdResetQueryPool(cb, g_v.pool, base, static_cast<uint32_t>(n));
+	return base;
+}
+// Alrededor de cada draw nativo en verificacion: sin escritura, GREATER y sesgo -2 (tolerancia), consulta PRECISA.
+void Antes(VkCommandBuffer cb, const Dib& d, uint32_t q) {
+	const auto& D = RnEnvio::D();
+	D.vkCmdSetDepthWriteEnable(cb, VK_FALSE);
+	D.vkCmdSetDepthCompareOp(cb, VK_COMPARE_OP_GREATER);
+	D.vkCmdSetDepthBiasEnable(cb, VK_TRUE);
+	D.vkCmdSetDepthBias(cb, (d.bias != 0 ? d.cte : 0.0f) - 2.0f, 0.0f, d.bias != 0 ? d.pend : 0.0f);
+	D.vkCmdBeginQuery(cb, g_v.pool, q, VK_QUERY_CONTROL_PRECISE_BIT);
+}
+void Despues(VkCommandBuffer cb, uint32_t q) { RnEnvio::D().vkCmdEndQuery(cb, g_v.pool, q); }
+// Hilo del juego, una vez por fotograma (cascada 0): lee lo disponible sin esperar; linea cada 5 s.
+void Leer() {
+	{
+		std::lock_guard lk(g_v.mx);
+		if (g_v.pool == VK_NULL_HANDLE) return;
+		const auto& D = RnEnvio::D();
+		std::vector<uint64_t> r;
+		for (auto it = g_v.pend.begin(); it != g_v.pend.end();) {
+			Pend& p = *it;
+			r.assign(size_t {p.n} * 2u, 0);
+			(void)D.vkGetQueryPoolResults(RnEnvio::g_dev.device, g_v.pool, p.base, p.n, r.size() * 8u, r.data(), 16,
+			                              VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+			bool listo = true;
+			for (uint32_t i = 0; i < p.n && listo; ++i)
+				if (p.usado[i] && r[2 * i + 1] == 0) listo = false;
+			if (!listo) {
+				if (++p.edad > 120) { // (lista descartada o draw sin vb: nunca disponible)
+					g_perdidas.fetch_add(1, std::memory_order_relaxed);
+					it = g_v.pend.erase(it);
+				} else
+					++it;
+				continue;
+			}
+			for (uint32_t i = 0; i < p.n; ++i) {
+				if (!p.usado[i]) continue;
+				g_comp[p.c & 3].fetch_add(1, std::memory_order_relaxed);
+				if (r[2 * i] == 0) continue;
+				g_dist[p.c & 3].fetch_add(1, std::memory_order_relaxed);
+				g_muestras[p.c & 3].fetch_add(r[2 * i], std::memory_order_relaxed);
+				if (g_primero_c.load(std::memory_order_relaxed) == 9) {
+					g_primero_c.store(static_cast<uint32_t>(p.c), std::memory_order_relaxed);
+					g_primero_vh.store(p.info[i].vh, std::memory_order_relaxed);
+					g_primero_via.store(p.info[i].via, std::memory_order_relaxed);
+					g_primero_clase.store(p.info[i].clase, std::memory_order_relaxed);
+					g_primero_tarde.store(p.info[i].tarde, std::memory_order_relaxed);
+					g_primero_muestras.store(r[2 * i], std::memory_order_relaxed);
+				}
+			}
+			it = g_v.pend.erase(it);
+		}
+	}
+	const int64_t ahora = static_cast<int64_t>(RnEnvio::AhoraNs());
+	if (ahora - g_ult_ns.load(std::memory_order_relaxed) < 5'000'000'000ll) return;
+	g_ult_ns.store(ahora, std::memory_order_relaxed);
+	static const char* const kVia[4] = {"estatica", "vieja", "reciente", "skinning"};
+	for (int c = 0; c < 4; ++c)
+		std::printf("[sombras-verifica] cascada %d: draws comprobados %llu, con pixeles distintos %llu (tiene que ser 0), muestras "
+		            "distintas %llu\n",
+		            c, static_cast<unsigned long long>(g_comp[c].load()), static_cast<unsigned long long>(g_dist[c].load()),
+		            static_cast<unsigned long long>(g_muestras[c].load()));
+	if (g_primero_c.load() != 9)
+		std::printf("[sombras-verifica] PRIMERO que difiere: cascada %u, VS 0x%016llx, via %s%s, clase PS %u, %llu muestras\n",
+		            g_primero_c.load(), static_cast<unsigned long long>(g_primero_vh.load()), kVia[g_primero_via.load() & 3],
+		            g_primero_tarde.load() != 0 ? " (diferido al ancla)" : "", g_primero_clase.load(),
+		            static_cast<unsigned long long>(g_primero_muestras.load()));
+	std::printf("[sombras-verifica] rangos perdidos sin leer %llu (no cuentan como iguales)\n", static_cast<unsigned long long>(g_perdidas.load()));
+	std::fflush(stdout);
+}
+} // namespace Ver
+
 struct Tarde {
 	std::vector<Dib>                   dib;
 	std::vector<VkDescriptorImageInfo> ii; // (2 por draw: ruido y alfa, si muestrea)
@@ -2302,6 +2487,7 @@ struct Tarde {
 	VkDescriptorBufferInfo             cbi {};
 	VkImageView                        vista = VK_NULL_HANDLE;
 	uint32_t                           ancho = 0, alto = 0;
+	int                                c     = 0;
 };
 void TardeSoltar(void* p) {
 	auto* t = static_cast<Tarde*>(p);
@@ -2346,6 +2532,7 @@ bool GrabarTarde(void* p, VkCommandBuffer cb) {
 	ri.renderArea.extent = {t->ancho, t->alto};
 	ri.layerCount        = 1;
 	ri.pDepthAttachment  = &dep;
+	const uint32_t vq = Verifica() ? Ver::Reservar(cb, t->dib.data(), t->dib.size(), true, t->c) : UINT32_MAX;
 	D.vkCmdBeginRendering(cb, &ri);
 	const VkViewport vp {0.0f, static_cast<float>(t->alto), static_cast<float>(t->ancho), -static_cast<float>(t->alto), 0.0f, 1.0f};
 	const VkRect2D   sc {{0, 0}, {t->ancho, t->alto}};
@@ -2390,7 +2577,9 @@ bool GrabarTarde(void* p, VkCommandBuffer cb) {
 			D.vkCmdBindIndexBuffer(cb, d.ib, d.io, d.isz == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
 			D.vkCmdPushConstants(cb, g_vk.layout_t, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 112, d.push);
 		}
+		if (vq != UINT32_MAX) Ver::Antes(cb, d, vq + static_cast<uint32_t>(i));
 		D.vkCmdDrawIndexed(cb, d.cuenta, 1, d.inicio, 0, 0);
+		if (vq != UINT32_MAX) Ver::Despues(cb, vq + static_cast<uint32_t>(i));
 		g_tarde_ok.fetch_add(1, std::memory_order_relaxed);
 	}
 	D.vkCmdEndRendering(cb);
@@ -2503,6 +2692,7 @@ RnEnvio::Lista* GrabarLista(Cas& s) {
 	ri.renderArea.extent = {dst.ancho, dst.alto};
 	ri.layerCount        = 1;
 	ri.pDepthAttachment  = &dep;
+	const uint32_t vq = Verifica() ? Ver::Reservar(cb, s.dib.data(), s.dib.size(), false, s.c) : UINT32_MAX;
 	D.vkCmdBeginRendering(cb, &ri);
 	D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.pipe);
 	const VkViewport vp {0.0f, static_cast<float>(dst.alto), static_cast<float>(dst.ancho), -static_cast<float>(dst.alto), 0.0f, 1.0f};
@@ -2536,7 +2726,9 @@ RnEnvio::Lista* GrabarLista(Cas& s) {
 		D.vkCmdBindVertexBuffers(cb, 0, 1, &d.vb, &d.vo);
 		D.vkCmdBindIndexBuffer(cb, d.ib, d.io, d.isz == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
 		D.vkCmdPushConstants(cb, g_vk.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 64, d.push);
+		if (vq != UINT32_MAX) Ver::Antes(cb, d, vq + static_cast<uint32_t>(&d - s.dib.data()));
 		D.vkCmdDrawIndexed(cb, d.cuenta, 1, d.inicio, 0, 0);
+		if (vq != UINT32_MAX) Ver::Despues(cb, vq + static_cast<uint32_t>(&d - s.dib.data()));
 	}
 	// (12-09h) Los que muestrean (gpu_rn_sombras_uv.vert + gpu_rn_sombras_ps.frag). Profundidad con GREATER_OR_EQUAL y
 	// escritura: el valor final de cada texel es el maximo de lo que pasa, igual en cualquier orden.
@@ -2581,7 +2773,9 @@ RnEnvio::Lista* GrabarLista(Cas& s) {
 		D.vkCmdBindVertexBuffers2(cb, 0, 2, bufs, offs, nullptr, pasos);
 		D.vkCmdBindIndexBuffer(cb, d.ib, d.io, d.isz == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
 		D.vkCmdPushConstants(cb, g_vk.layout_t, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 112, d.push);
+		if (vq != UINT32_MAX) Ver::Antes(cb, d, vq + static_cast<uint32_t>(&d - s.dib.data()));
 		D.vkCmdDrawIndexed(cb, d.cuenta, 1, d.inicio, 0, 0);
+		if (vq != UINT32_MAX) Ver::Despues(cb, vq + static_cast<uint32_t>(&d - s.dib.data()));
 	}
 	// (12-09k) VS2: su pipeline, camara + UBO por draw + un SSBO por flujo (la camara en los que no se leen: registros 0)
 	int    v2_puesto = -1;
@@ -2635,7 +2829,9 @@ RnEnvio::Lista* GrabarLista(Cas& s) {
 			D.vkCmdSetDepthBias(cb, d.cte, 0.0f, d.pend);
 		}
 		D.vkCmdBindIndexBuffer(cb, d.ib, d.io, d.isz == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+		if (vq != UINT32_MAX) Ver::Antes(cb, d, vq + static_cast<uint32_t>(&d - s.dib.data()));
 		D.vkCmdDrawIndexed(cb, d.cuenta, 1, d.inicio, 0, 0);
+		if (vq != UINT32_MAX) Ver::Despues(cb, vq + static_cast<uint32_t>(&d - s.dib.data()));
 	}
 	D.vkCmdEndRendering(cb);
 	// (12-10zd) los skin_gpu DIFERIDOS: un paso Llamada que el hilo de render ejecuta en el ancla, detras de esta lista
@@ -2647,6 +2843,7 @@ RnEnvio::Lista* GrabarLista(Cas& s) {
 			ta->cbi   = cbi;
 			ta->vista = vista;
 			ta->ancho = dst.ancho, ta->alto = dst.alto;
+			ta->c     = s.c;
 		}
 		ta->dib.push_back(d);
 		VkDescriptorImageInfo ii[2] {};
@@ -2984,7 +3181,7 @@ KYTY_SYSV_ABI uint64_t GanchoLista(uint64_t renderer, uint64_t cont, int64_t* rc
 	k.anot_ns.fetch_add(tb - ta, std::memory_order_relaxed);
 	k.nativos.fetch_add(nat, std::memory_order_relaxed);
 	k.juego.fetch_add(n - nat, std::memory_order_relaxed);
-	if (g_doble || nat == 0) {
+	if (g_doble || Verifica() || nat == 0) { // (VERIFICA: el juego emite todo; lo nativo solo se compara)
 		const uint64_t r = g_original_lista(renderer, cont, rc, lista, cascada);
 		k.lista_ns.fetch_add(RnEnvio::AhoraNs() - tb, std::memory_order_relaxed);
 		return r;
@@ -3029,6 +3226,10 @@ void DevolverAlJuego(Cas& s, int64_t* rc, int c) {
 }
 
 KYTY_SYSV_ABI void Gancho(int64_t* rc) {
+	if (AbApagado()) { // (ventana A/B sin nativo: juego/emulador tal cual, sin lectura)
+		g_original(rc);
+		return;
+	}
 	if (g_modo != 2 || g_original_lista == nullptr || Respaldo()) {
 		Leer(rc);
 		g_original(rc);
@@ -3048,7 +3249,8 @@ KYTY_SYSV_ABI void Gancho(int64_t* rc) {
 	g_original(rc);
 	k.espera_gpu_us.fetch_add(Parpadeo6::t_espera_us - esp0, std::memory_order_relaxed);
 	t_cas = s.prev;
-	if (!s.dib.empty() && !g_doble) {
+	if (Verifica() && c == 0) Ver::Leer();
+	if (!s.dib.empty() && (!g_doble || Verifica())) {
 		const uint64_t  tv = RnEnvio::AhoraNs();
 		RnEnvio::Lista* l  = GrabarLista(s); // (Vulkan solo aqui, de un tiron)
 		k.vk_ns.fetch_add(RnEnvio::AhoraNs() - tv, std::memory_order_relaxed);
@@ -3060,7 +3262,7 @@ KYTY_SYSV_ABI void Gancho(int64_t* rc) {
 			auto*      cmd  = reinterpret_cast<AgcCommandBuffer*>(*reinterpret_cast<uint64_t*>(rc[0]));
 			const bool cabe = cmd != nullptr && cmd->cursor_up != nullptr && cmd->cursor_down > cmd->cursor_up &&
 			                  static_cast<uint64_t>(cmd->cursor_down - cmd->cursor_up) > uint64_t {cmd->reserved_dw} + 1024u;
-			l->garantia = static_cast<uint32_t>(s.dib.size()); // (12-09m: el juego no los emite; si no se ejecutan, perdidos)
+			l->garantia = Verifica() ? 0u : static_cast<uint32_t>(s.dib.size()); // (12-09m: el juego no los emite; si no se ejecutan, perdidos)
 			ok = cabe && RnEnvio::AsociarAncla(l, cmd->cursor_up); // (si falla, AsociarTramo ya la descarto, sin perdida)
 			if (!cabe) l->garantia = 0;
 			if (!cabe) RnEnvio::Descartar(l);
@@ -3072,7 +3274,7 @@ KYTY_SYSV_ABI void Gancho(int64_t* rc) {
 			g_es.cascada_n.fetch_add(1, std::memory_order_relaxed);
 			g_es.cascada_draws.fetch_add(s.dib.size(), std::memory_order_relaxed);
 			const uint64_t td = RnEnvio::AhoraNs();
-			DevolverAlJuego(s, rc, c);
+			if (!Verifica()) DevolverAlJuego(s, rc, c); // (VERIFICA: el juego ya lo emitio todo)
 			k.devolver_ns.fetch_add(RnEnvio::AhoraNs() - td, std::memory_order_relaxed);
 		}
 	}
@@ -3115,6 +3317,7 @@ void Instalar() {
 	static std::atomic<int> hecho {0};
 	int                     esperado = 0;
 	if (!hecho.compare_exchange_strong(esperado, 1)) return;
+	AbMemGpu::g_muestra.store(&MuestraMem, std::memory_order_release); // (12-11: RAM/VRAM por ventana de [convar-ab])
 	g_modo = LeerModo();
 	if (g_modo == 0) {
 		std::printf("[sombras-puras] apagado (KYTY_SOMBRAS_PURAS=1 lectura, =2 dibujo nativo)\n");

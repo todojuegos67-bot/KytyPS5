@@ -23,6 +23,7 @@
 #include "gpu_blit_shaders/gpu_piel_pura_morph_spv.h"
 #include "native/piel-pura-hecho.h" // (ya incluida en ambito global por renderCompute.cpp: pragma once)
 #include "local/piel-sombras.h"
+#include "local/ab-interruptores.h" // (12-11: KYTY_NATIVO_LIMPIO_AB)
 
 namespace PielPuraNat {
 
@@ -1095,6 +1096,13 @@ static bool PielPuraDispatchImpl(RenderContext& context, CommandBuffer& buffer, 
 // (12-09b) Medida del coste en el hilo de render (us por dispatch nativo; el del emulador lo mide renderCompute.cpp).
 bool PielPuraDispatch(RenderContext& context, CommandBuffer& buffer, const HW::Shader& sh, uint32_t gx, uint32_t gy,
                       uint32_t gz, bool morph, PielPuraNat::Pendiente& pend) {
+	{ // (12-11) KYTY_NATIVO_LIMPIO_AB=1: en las ventanas de [convar-ab] sin KYTY_NATIVO_ON=1, el emulador tal cual
+		static const bool ab = [] { const char* v = std::getenv("KYTY_NATIVO_LIMPIO_AB"); return v != nullptr && v[0] == '1'; }();
+		if (ab && AbInterruptores::g_ready.load(std::memory_order_acquire)) {
+			static std::atomic<int>* const slot = AbInterruptores::Slot("KYTY_NATIVO_ON");
+			if (slot->load(std::memory_order_relaxed) == 0) return false;
+		}
+	}
 	const auto t0 = std::chrono::steady_clock::now();
 	const bool r  = PielPuraDispatchImpl(context, buffer, sh, gx, gy, gz, morph, pend);
 	if (r) {

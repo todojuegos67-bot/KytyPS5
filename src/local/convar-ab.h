@@ -35,6 +35,7 @@
 
 #include "loader/demonsSoulsWarp.h"
 #include "local/ab-interruptores.h"
+#include "local/ab-mem-gpu.h"
 #include "local/blackbox.h"
 #include "local/cull-bits.h"
 #include "local/local-platform.h"
@@ -81,6 +82,7 @@ struct State {
 	uint32_t frame_hist[Bins] {};    // (modesto1) fotograma en pasos de 0,25 ms
 	uint64_t calls0[MedirFases::Kinds] {};
 	double   proc0 = 0; // (aparcar1) ProcessCpuMs al empezar a contar
+	uint64_t gpu0_f = 0, gpu0_busy = 0, gpu0_g[AbMemGpu::Grupos] {}; // (12-11) GPU acumulada al empezar a contar
 	std::chrono::steady_clock::time_point count_start {};
 	uint64_t last_cycles = 0;
 	int64_t  last_idle   = 0;
@@ -203,6 +205,25 @@ inline void CloseWindow() {
 	            "%.1f ms, >33 ms %u; fotograma medio %.2f ms (p99 %.2f); draws %.0f/fot dispatches %.0f/fot; proceso %.0f ms CPU/s\n",
 	            s.current, s.cycle, s.windows[static_cast<size_t>(s.current)].base ? " (BASE)" : "", r.frames, r.cpu, r.busy, r.busy_p99,
 	            r.busy_max, r.frame_max, r.over33, r.frame, r.frame_p99, r.draws, r.dispatches, r.proc);
+	{ // (12-11) GPU (gpu-tiempo, KYTY_TECHO=1) y memoria de la misma ventana
+		const uint64_t gf = AbMemGpu::g_gpu_frames.load(std::memory_order_relaxed) - s.gpu0_f;
+		uint64_t       ram = 0, vram = 0;
+		if (const auto m = AbMemGpu::g_muestra.load(std::memory_order_acquire); m != nullptr) m(&ram, &vram);
+		std::printf("[ab-mem-gpu] ventana %d ciclo %d%s: RAM privada %llu MiB, VRAM en uso %llu MiB | ", s.current, s.cycle,
+		            s.windows[static_cast<size_t>(s.current)].base ? " (BASE)" : "", static_cast<unsigned long long>(ram),
+		            static_cast<unsigned long long>(vram));
+		if (gf == 0) {
+			std::printf("GPU sin dato (KYTY_TECHO=1)\n");
+		} else {
+			const double fd = static_cast<double>(gf);
+			std::printf("GPU ocupada %.3f ms/fot (%llu fot)", static_cast<double>(AbMemGpu::g_gpu_busy_us.load() - s.gpu0_busy) / 1000.0 / fd,
+			            static_cast<unsigned long long>(gf));
+			const int ng = AbMemGpu::g_ngrupos.load(std::memory_order_relaxed);
+			for (int g = 0; g < ng && AbMemGpu::g_nombres != nullptr; ++g)
+				std::printf("; %s %.3f", AbMemGpu::g_nombres[g], static_cast<double>(AbMemGpu::g_gpu_grupo_us[g].load() - s.gpu0_g[g]) / 1000.0 / fd);
+			std::printf("\n");
+		}
+	}
 	std::fflush(stdout);
 }
 
@@ -348,6 +369,9 @@ inline void OnFlip(int64_t idle_ns) {
 		s.calls0[0] = MedirFases::g_calls_total[MedirFases::KDraw].load(std::memory_order_relaxed);
 		s.calls0[1] = MedirFases::g_calls_total[MedirFases::KDispatch].load(std::memory_order_relaxed);
 		s.proc0       = LocalPlatform::ProcessCpuMs(); // (aparcar1)
+		s.gpu0_f      = AbMemGpu::g_gpu_frames.load(std::memory_order_relaxed);
+		s.gpu0_busy   = AbMemGpu::g_gpu_busy_us.load(std::memory_order_relaxed);
+		for (int g = 0; g < AbMemGpu::Grupos; ++g) s.gpu0_g[g] = AbMemGpu::g_gpu_grupo_us[g].load(std::memory_order_relaxed);
 		s.count_start = now;
 		MedirFases::g_bda_side.store(3 + s.current, std::memory_order_relaxed);
 		return; // (este fotograma empezo en el asiento)

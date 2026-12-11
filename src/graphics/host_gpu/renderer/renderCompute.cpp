@@ -1,3 +1,4 @@
+#include "local/ab-interruptores.h" // (12-11: KYTY_NATIVO_LIMPIO_AB en pielPura.inc; en ambito global)
 #include "local/esperas-render.h" // (esperas-render: [esperas-render])
 #include "local/scene-tags.h" // (esperas-render: retenciones antes del primer mapa)
 #include "local/sync-pronto.h" // (sync-pronto, KYTY_SYNC_PRONTO)

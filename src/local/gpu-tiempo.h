@@ -29,6 +29,7 @@
 
 #include <vulkan/vulkan_core.h>
 
+#include "local/ab-mem-gpu.h"
 #include "local/techo.h"
 
 namespace GpuTiempo {
@@ -305,6 +306,14 @@ inline bool ReadSlot(uint32_t si) {
 	g_s->sum_span += span;
 	for (uint32_t k = 0; k < Groups; ++k) g_s->sum_group[k] += group_ticks[k] * g_s->period / 1e6;
 	++g_s->frames_read;
+	{ // (12-11) acumulados para [convar-ab] por ventana
+		AbMemGpu::g_nombres = kGroupName;
+		AbMemGpu::g_ngrupos.store(static_cast<int>(Groups < AbMemGpu::Grupos ? Groups : AbMemGpu::Grupos), std::memory_order_relaxed);
+		AbMemGpu::g_gpu_busy_us.fetch_add(static_cast<uint64_t>(busy * 1000.0), std::memory_order_relaxed);
+		for (uint32_t k = 0; k < Groups && k < static_cast<uint32_t>(AbMemGpu::Grupos); ++k)
+			AbMemGpu::g_gpu_grupo_us[k].fetch_add(static_cast<uint64_t>(group_ticks[k] * g_s->period / 1e3), std::memory_order_relaxed);
+		AbMemGpu::g_gpu_frames.fetch_add(1, std::memory_order_relaxed);
+	}
 	return true;
 }
 inline void ReleaseSlot(uint32_t si) {
