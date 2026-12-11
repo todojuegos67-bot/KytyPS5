@@ -26,7 +26,10 @@ enum Device : int {
 inline std::atomic<int>      g_active {kNone};
 inline std::atomic<uint64_t> g_changes {0}; // bumps on every change of g_active (icon caches)
 
+inline std::atomic<int>      g_last_pad {kNone}; // the last pad actually used (kPadPs / kPadXbox), kNone if none yet
+
 inline void SetActive(int d) {
+	if (d == kPadPs || d == kPadXbox) g_last_pad.store(d, std::memory_order_relaxed);
 	if (g_active.exchange(d, std::memory_order_relaxed) != d) {
 		g_changes.fetch_add(1, std::memory_order_relaxed);
 	}

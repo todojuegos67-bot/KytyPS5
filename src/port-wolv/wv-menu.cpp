@@ -83,9 +83,22 @@ namespace {
 std::atomic<int> g_pad_forced {0};
 std::atomic<int> g_pad_seen {0};
 bool PadIsXbox();
-// (iconos-xbox) The game's own icons follow the same choice (texture cache, padIcons.cpp), in caliente.
+// (iconos-xbox) The game's own icons are replaced ONLY when an Xbox / compatible pad is detected (or Tipo de mando =
+// Xbox). A PlayStation pad, no pad yet, or Tipo de mando = PlayStation: the game's icons untouched. In caliente.
+bool GameIconsXbox() {
+	const int f = g_pad_forced.load();
+	if (f == 2) return true;
+	if (f == 1) return false;
+	const int a = InputDevice::Active();
+	if (a == InputDevice::kPadXbox) return true;
+	if (a == InputDevice::kPadPs) return false;
+	return g_pad_seen.load() == 2; // keyboard / nothing: the last pad actually seen, never a guess
+}
 void SyncPadXbox() {
-	PortHooks::g_pad_xbox.store(PadIsXbox() ? 1 : 0, std::memory_order_relaxed);
+	// 1 / 0 forced by Tipo de mando; 2 = Automático: padIcons decides live from the pad in use (InputDevice).
+	const int f = g_pad_forced.load();
+	PortHooks::g_pad_xbox.store(f == 2 ? 1 : (f == 1 || f == 3) ? 0 : 2, std::memory_order_relaxed);
+	(void)GameIconsXbox;
 }
 void ApplyPadType(const Settings& s) {
 	g_pad_forced = s.pad_type == "playstation" ? 1 : s.pad_type == "xbox" ? 2 : s.pad_type == "teclado" ? 3 : 0;

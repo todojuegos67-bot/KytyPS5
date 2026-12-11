@@ -1,4 +1,5 @@
 // (iconos-xbox) See padIcons.h.
+#include "common/inputDevice.h"
 #include "graphics/host_gpu/renderer/cache/padIcons.h"
 
 #include "common/portHooks.h"
@@ -632,7 +633,12 @@ bool DumpEnabled() {
 	return on;
 }
 bool WantXbox() {
-	return PortHooks::g_pad_xbox.load(std::memory_order_relaxed) == 1;
+	const int v = PortHooks::g_pad_xbox.load(std::memory_order_relaxed);
+	if (v != 2) return v == 1;
+	// Automático: Xbox icons ONLY with an Xbox / compatible pad detected; a PlayStation pad or no pad: the game's own.
+	const int a = InputDevice::Active();
+	if (a == InputDevice::kPadXbox || a == InputDevice::kPadPs) return a == InputDevice::kPadXbox;
+	return InputDevice::g_last_pad.load(std::memory_order_relaxed) == InputDevice::kPadXbox;
 }
 const std::vector<Entry>* Lookup(uint64_t hash) {
 	std::call_once(g_once, LoadTable);
