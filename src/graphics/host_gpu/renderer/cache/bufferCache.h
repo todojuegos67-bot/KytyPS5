@@ -182,6 +182,9 @@ public:
 	// Cache-index and exact dirty-range queries require GPU-thread serialization.
 	[[nodiscard]] bool              IsRegionRegistered(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool              HasGpuDirtyBytes(uint64_t vaddr, uint64_t size);
+	// KYTY_SRT_SKIP_UNCHANGED: the page is tracked, write-protected (CPU-clean, no hot page)
+	// and its version sum is `version`; false when any of that is not known.
+	[[nodiscard]] bool              CpuCleanPageVersion(uint64_t page, uint64_t& version);
 	// The same, under the dirty-range lock: for a GPU-read delegate (Memory::SetGpuReadDelegate).
 	[[nodiscard]] bool              HasGpuDirtyBytesShared(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] static bool       DirtyFilterConfigured();

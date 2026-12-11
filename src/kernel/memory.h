@@ -152,6 +152,10 @@ bool                   TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t
 // work has written any of them, else nullptr. Current until the GPU thread marks them
 // GPU-written or the guest remaps them.
 [[nodiscard]] const uint8_t* FindGpuCleanBacking(uint64_t vaddr, uint64_t size);
+// KYTY_SRT_SKIP_UNCHANGED (GPU thread): the 4 KB page holds no GPU-written or downloading byte,
+// is write-protected for the CPU (tracked, CPU-clean) and its tracker version is `version`. A
+// later equal answer means no byte of the page changed in between. False: not known.
+[[nodiscard]] bool StablePageVersion(uint64_t page, uint64_t& version);
 // Lets the calling thread make the GPU thread's clean-backing queries (FindGpuCleanBacking,
 // TryReadGpuCleanBacking) while the GPU thread waits for it and makes only the same read-only
 // queries itself: the stage-preparation helper (pipelineCache.cpp, StagePrepWorker).

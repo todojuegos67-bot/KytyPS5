@@ -7390,6 +7390,11 @@ static bool DirtyFilterActive() {
 	return always || SyncToggle::DirtyFilterWindow();
 }
 
+bool BufferCache::CpuCleanPageVersion(uint64_t page, uint64_t& version) {
+	return m_memory_tracker.RangeVersion(page, TRACKER_PAGE_SIZE, 1, version) &&
+	       !m_memory_tracker.IsRegionCpuModified(page, TRACKER_PAGE_SIZE);
+}
+
 bool BufferCache::HasGpuDirtyBytes(uint64_t vaddr, uint64_t size) {
 	if (DirtyFilterActive()) {
 		static uint64_t fast = 0, slow = 0;
