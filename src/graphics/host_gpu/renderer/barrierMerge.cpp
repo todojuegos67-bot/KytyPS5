@@ -655,7 +655,7 @@ struct Hook<Id, R(VKAPI_PTR*)(VkCommandBuffer, A...)> {
 					meter.SpanEnd(command);
 					return original(command, args...);
 				} else {
-					const int32_t slot = meter.Open(command, GapCatOf(Id), nullptr);
+					const int32_t slot = meter.Open(command, GapCatOf(Id), CurrentBarrierSite());
 					original(command, args...);
 					meter.Close(command, slot);
 					return;

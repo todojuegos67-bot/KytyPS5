@@ -331,12 +331,17 @@ public:
 		}
 		InternalWork(GpuTiming::WorkCopyBuffer, GpuTiming::GapCopyBuffer, bytes, site, [&] {
 			if (!Threaded()) {
+				SetBarrierSite(&site); // [gpu-gap] emulator cmds by site
 				m_direct.copyBuffer(source, destination, count, regions);
+				SetBarrierSite(nullptr);
 				return;
 			}
 			const auto* r = m_scheduler->Stash(regions, count);
-			m_scheduler->Record(
-			    [=](vk::CommandBuffer command) { command.copyBuffer(source, destination, count, r); });
+			m_scheduler->Record([=](vk::CommandBuffer command) {
+				SetBarrierSite(&site);
+				command.copyBuffer(source, destination, count, r);
+				SetBarrierSite(nullptr);
+			});
 		});
 	}
 	void copyBuffer(vk::Buffer source, vk::Buffer destination, const vk::BufferCopy& region,
@@ -379,12 +384,16 @@ public:
 	                       uint32_t count, const vk::BufferImageCopy* regions, std::source_location site = std::source_location::current()) const {
 		InternalWork(GpuTiming::WorkBufferToImage, GpuTiming::GapCopyImage, Texels(count, regions), site, [&] {
 			if (!Threaded()) {
+				SetBarrierSite(&site); // [gpu-gap] emulator cmds by site
 				m_direct.copyBufferToImage(source, destination, layout, count, regions);
+				SetBarrierSite(nullptr);
 				return;
 			}
 			const auto* r = m_scheduler->Stash(regions, count);
 			m_scheduler->Record([=](vk::CommandBuffer command) {
+				SetBarrierSite(&site);
 				command.copyBufferToImage(source, destination, layout, count, r);
+				SetBarrierSite(nullptr);
 			});
 		});
 	}
@@ -396,12 +405,16 @@ public:
 	                       uint32_t count, const vk::BufferImageCopy* regions, std::source_location site = std::source_location::current()) const {
 		InternalWork(GpuTiming::WorkImageToBuffer, GpuTiming::GapCopyImage, Texels(count, regions), site, [&] {
 			if (!Threaded()) {
+				SetBarrierSite(&site); // [gpu-gap] emulator cmds by site
 				m_direct.copyImageToBuffer(source, layout, destination, count, regions);
+				SetBarrierSite(nullptr);
 				return;
 			}
 			const auto* r = m_scheduler->Stash(regions, count);
 			m_scheduler->Record([=](vk::CommandBuffer command) {
+				SetBarrierSite(&site);
 				command.copyImageToBuffer(source, layout, destination, count, r);
+				SetBarrierSite(nullptr);
 			});
 		});
 	}

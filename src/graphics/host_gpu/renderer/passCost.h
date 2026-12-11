@@ -24,7 +24,8 @@
 // A pass is the innermost Agc marker (sceAgcDcbPushMarker/PopMarker, PM4 NOP R_PUSH_MARKER, its
 // name) when the game emits them, otherwise the pixel shader of a draw ("ps:<hash>"), the compute
 // shader of a dispatch ("cs:<hash>") or an indirect replay ("replay:<hash>").
-// Sampled: one draw/dispatch in KYTY_PASS_COST_SAMPLE (default 4) is timed (a timestamp pair on
+// Sampled: one draw/dispatch in KYTY_PASS_COST_SAMPLE (default 64: each timed draw is a
+// BOTTOM_OF_PIPE drain, 1 in 4 inflated the GPU frame it measured) is timed (a timestamp pair on
 // the GPU in a ring of query slots reset from the host (hostQueryReset) and read back without waiting; the CPU recording time on the GPU
 // thread) and counted that many times, so the per-frame figures are estimates of the full cost.
 namespace Libs::Graphics::PassCost {
@@ -40,7 +41,7 @@ inline bool Enabled() {
 inline uint32_t SampleEvery() {
 	static const uint32_t every = [] {
 		const char* value = std::getenv("KYTY_PASS_COST_SAMPLE");
-		const long  n     = value != nullptr ? std::strtol(value, nullptr, 10) : 4;
+		const long  n     = value != nullptr ? std::strtol(value, nullptr, 10) : 64;
 		return static_cast<uint32_t>(std::clamp(n, 1L, 64L));
 	}();
 	return every;
@@ -145,11 +146,11 @@ inline uint64_t Key(uint32_t kind, uint64_t shader_hash) {
 //      BOTTOM_OF_PIPE before and after, the time the command adds once the work before it is done.
 //  top barrier sites by wait (CommandRecorder call sites; "coalesced" = a KYTY_BARRIER_COALESCE group).
 namespace Gap {
-// KYTY_PASS_COST_GAP_SAMPLE (default 16): one emulator command in that many is timed.
+// KYTY_PASS_COST_GAP_SAMPLE (default 64): one emulator command in that many is timed.
 inline uint32_t GapSampleEvery() {
 	static const uint32_t every = [] {
 		const char* value = std::getenv("KYTY_PASS_COST_GAP_SAMPLE");
-		const long  n     = value != nullptr ? std::strtol(value, nullptr, 10) : 16;
+		const long  n     = value != nullptr ? std::strtol(value, nullptr, 10) : 64;
 		return static_cast<uint32_t>(std::clamp(n, 1L, 256L));
 	}();
 	return every;
@@ -287,6 +288,21 @@ public:
 			}
 			top += text;
 		}
+		std::vector<std::pair<std::pair<uint32_t, const void*>, uint64_t>> wsites(m_work_site_ns.begin(), m_work_site_ns.end());
+		std::sort(wsites.begin(), wsites.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+		std::string wtop;
+		for (size_t i = 0; i < wsites.size() && i < 10u; i++) {
+			const auto* site = static_cast<const std::source_location*>(wsites[i].first.second);
+			const char* file = site != nullptr ? site->file_name() : "direct";
+			const char* base = std::strrchr(file, '/');
+			const char* base2 = std::strrchr(file, '\\');
+			if (base2 != nullptr && (base == nullptr || base2 > base)) base = base2;
+			char text[200];
+			std::snprintf(text, sizeof(text), " %s@%s:%u=%.2fms", CatName(wsites[i].first.first), base != nullptr ? base + 1 : file,
+			              site != nullptr ? static_cast<unsigned>(site->line()) : 0u,
+			              static_cast<double>(wsites[i].second) / 1e6 / frames);
+			wtop += text;
+		}
 		const double barrier_wait = static_cast<double>(m_cat_ns[BarrierFull] + m_cat_ns[BarrierImage] + m_cat_ns[BarrierPart]) / 1e6 / frames;
 		std::fprintf(stderr,
 		             "[gpu-gap] %.1f s, %.0f frames: frame %.2f ms = GPU busy %.2f (%.0f cmdbufs/f, window %.2f) + idle %.2f | "
@@ -296,6 +312,8 @@ public:
 		             open ? (last - first) * m_period_ns / 1e6 / frames : 0.0, std::max(0.0, frame_ms - busy_ms),
 		             draw_gpu_ms, cat_sum, busy_ms - draw_gpu_ms - cat_sum, barrier_wait, cats.c_str(), top.c_str(),
 		             m_dropped != 0 ? " (some samples dropped: ring full)" : "");
+		std::fprintf(stderr, "[gpu-gap] emulator cmds by site (1/%u timed):%s\n", GapSampleEvery(), wtop.c_str());
+		m_work_site_ns.clear();
 		m_intervals.clear();
 		m_cat_ns.fill(0);
 		m_cat_n.fill(0);
@@ -376,6 +394,7 @@ private:
 					m_cat_ns[m_cat[slot]] += ns;
 					m_cat_n[m_cat[slot]] += m_scale[slot];
 					if (m_cat[slot] <= BarrierPart) m_site_ns[m_site[slot]] += ns;
+					else m_work_site_ns[{m_cat[slot], m_site[slot]}] += ns;
 				}
 			}
 			Free(slot);
@@ -397,6 +416,7 @@ private:
 	std::array<const void*, Slots>                    m_site {};
 	std::unordered_map<VkCommandBuffer, int32_t>      m_spans;
 	std::vector<std::pair<uint64_t, uint64_t>>        m_intervals;
+	std::map<std::pair<uint32_t, const void*>, uint64_t> m_work_site_ns;
 	std::array<uint64_t, CatCount>                    m_cat_ns {};
 	std::array<uint64_t, CatCount>                    m_cat_n {};
 	std::unordered_map<const void*, uint64_t>         m_site_ns;
