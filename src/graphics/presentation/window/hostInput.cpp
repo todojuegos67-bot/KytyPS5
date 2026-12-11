@@ -634,6 +634,15 @@ void KbmSample(uint64_t now_ns) {
 	g_kbm.last_ns = now_ns;
 	float dx = g_kbm.acc_x, dy = g_kbm.acc_y;
 	g_kbm.acc_x = g_kbm.acc_y = 0;
+	if (InputDevice::PostDzActive()) {
+		// KYTY_WOLV_MOUSE_POSTDZ: the game's hook writes the mouse after its dead zone (wolvMouseHook.cpp); the virtual
+		// stick stays centred (the old path below is the fallback when the hook is not installed).
+		if (g_kbm.output) {
+			KbmStick(0, 0);
+			g_kbm.output = false;
+		}
+		return;
+	}
 	if (dx == 0 && dy == 0) {
 		if (g_kbm.output) {
 			KbmStick(0, 0);
@@ -668,6 +677,9 @@ void KbmSetCapture(SDL_Window* window, bool on) {
 	if (on == g_kbm.captured) return;
 	if (SDL_SetWindowRelativeMouseMode(window, on)) {
 		g_kbm.captured = on;
+		InputDevice::g_mouse_captured.store(on, std::memory_order_relaxed);
+		InputDevice::g_post_dx.store(0.0f, std::memory_order_relaxed);
+		InputDevice::g_post_dy.store(0.0f, std::memory_order_relaxed);
 		g_kbm.acc_x = g_kbm.acc_y = 0;
 		g_kbm.last_ns = 0;
 		if (!on && g_kbm.output) {
@@ -784,6 +796,10 @@ void HostInputMouseMotion(float dx, float dy) {
 	if (dx != 0 || dy != 0) InputDevice::SetActive(InputDevice::kKeyboard);
 	g_kbm.acc_x += dx;
 	g_kbm.acc_y += dy;
+	if (InputDevice::g_postdz_on.load(std::memory_order_relaxed)) {
+		InputDevice::AddPost(InputDevice::g_post_dx, dx);
+		InputDevice::AddPost(InputDevice::g_post_dy, dy);
+	}
 }
 
 bool HostInputWaitEvent(SDL_Event* event) {

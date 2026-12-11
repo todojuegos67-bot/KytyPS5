@@ -12,6 +12,7 @@
 #include "libs/errno.h"
 #include "libs/libs.h"
 #include "libs/padData.h"
+#include "libs/wolvMouseHook.h"
 
 #include <algorithm>
 #include <array>
@@ -1001,6 +1002,7 @@ int KYTY_SYSV_ABI PadIsRemoteController(int handle, bool* is_remote) {
 
 int KYTY_SYSV_ABI PadReadState(int handle, PadData* data) {
 	PRINT_NAME();
+	Libs::WolvMouseHook::InstallOnce(); // Wolverine port: mouse after the game's dead zone (first call only)
 
 	if (handle != 1) {
 		return PAD_ERROR_INVALID_HANDLE;

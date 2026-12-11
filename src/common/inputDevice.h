@@ -40,6 +40,25 @@ inline std::atomic<bool>  g_mouse_invert_y {false};
 // The port's menu is taking keys to rebind one action: the game gets no keyboard / mouse input meanwhile.
 inline std::atomic<bool>  g_rebinding {false};
 
+// (kbm) Mouse camera after the game's dead zone (KYTY_WOLV_MOUSE_POSTDZ, src/libs/wolvMouseHook.cpp): the hook on the
+// game's right-stick conversion is installed (g_postdz_on), the window has the mouse captured (g_mouse_captured) and
+// the raw relative motion not yet taken by the hook (g_post_dx / g_post_dy, in mouse counts).
+inline std::atomic<bool>  g_postdz_on {false};
+inline std::atomic<bool>  g_mouse_captured {false};
+inline std::atomic<float> g_post_dx {0.0f};
+inline std::atomic<float> g_post_dy {0.0f};
+inline void AddPost(std::atomic<float>& a, float v) {
+	float cur = a.load(std::memory_order_relaxed);
+	while (!a.compare_exchange_weak(cur, cur + v, std::memory_order_relaxed)) {
+	}
+}
+// The post-dead-zone path drives the camera now (keyboard/mouse active, mouse captured, hook in place).
+[[nodiscard]] inline bool PostDzActive() {
+	return g_postdz_on.load(std::memory_order_relaxed) && g_mouse_captured.load(std::memory_order_relaxed) &&
+	       g_kbm_enabled.load(std::memory_order_relaxed) && !g_rebinding.load(std::memory_order_relaxed) &&
+	       Active() == kKeyboard;
+}
+
 // The key map, "Action=Key;Action=Key;..." (Action: Cross, Square, ..., LeftStickUp...; Key: an SDL key name or
 // Mouse:Left/Right/Middle/X1/X2/WheelUp/WheelDown). Empty = the defaults. g_map_rev bumps on each change.
 inline std::mutex            g_map_mutex;
