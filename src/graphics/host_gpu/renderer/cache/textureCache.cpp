@@ -67,6 +67,7 @@ std::atomic<uint64_t>& H1TexVmBytes() { // (H1, KYTY_H1_TEX_VM) bytes tomados po
 #include "bossrush-soltar.h" // (BOSSRUSH-SOLTAR)
 #include "vram-tope.h" // (VRAM-TOPE: tope unico por tarjeta, calidad proporcional, cambio de mundo)
 #include "port-live.h" // (pace15) [aplicar-vram]
+#include "tex-cerca.h"  // (TEX-CERCA: KYTY_TEX_CERCA, cercanas nunca bajan de mip)
 #include "tex-stream.h" // (TEX-STREAM: KYTY_TEX_STREAM, mips bajo demanda con el juego)
 #include "gestor-memoria.h" // (M7) gestor central de memoria: registro, uso y expulsion por prioridad
 #include "graphics/host_gpu/renderer/image/sparseImage.h" // (ram1b)
@@ -11568,6 +11569,10 @@ void TextureCache::RunGarbageCollector() {
 	// (N3-REAL) Con el tope, fuera del cambio de mundo: nunca lo usado en los ultimos ~5 s (300 fotogramas), en todo camino.
 	// (TEX-STREAM) Cada 200 ms: nivel de limite de mips segun la VRAM del dispositivo (incluye las texturas que vma.cpp
 	// manda a memoria "plain" y que NVIDIA deja en VRAM) contra el tope; linea [tex-stream] cada 5 s.
+	if (TexCerca::On()) { // (TEX-CERCA) ganchos 0xac9ea0/0xacc070 y linea [tex-cerca] cada 5 s
+		static const auto t0_tc = std::chrono::steady_clock::now();
+		TexCerca::Tick(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0_tc).count()) + 1);
+	}
 	if (TexStream::On() && m_graphics.CanReportMemoryUsage()) {
 		static auto       last_ts = std::chrono::steady_clock::now();
 		static const auto t0_ts   = last_ts;
