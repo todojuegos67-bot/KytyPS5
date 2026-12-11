@@ -11206,6 +11206,11 @@ void TextureCache::RunGarbageCollector() {
 			// MiB, y RT fuera de arenas 7 -> 11, +170 MiB, sin saber cuales): direccion, tamano, formato, capas, uso.
 			struct RtItem { uint64_t addr, bytes, age; uint32_t w, h, fmt, layers, levels; int arena; char use[6]; bool big; };
 			std::vector<RtItem> rt_items;
+			// (VRAM-TEX, 12-11) Censo de la cache de texturas: cada imagen registrada con su rango del juego, para separar
+			// solo lectura no nativa / doble con nativo (o con un RT) / RT-profundidad-almacenamiento.
+			struct VtItem { uint64_t b, e, bytes, age; uint32_t w, h, fmt, layers, levels; int cat; bool rt, st, gpu; };
+			std::vector<VtItem> vt_items;
+			vt_items.reserve(4096);
 			std::vector<std::pair<uint64_t, uint64_t>> arena_spans[2];
 			std::unordered_map<uint64_t, uint32_t> starts;
 			starts.reserve(4096);
@@ -11231,6 +11236,15 @@ void TextureCache::RunGarbageCollector() {
 				else if (u.storage || image.IsGpuModified()) cat = GpuImg;
 				bytes[cat] += b;
 				count[cat]++;
+				if (image.registered && b != 0 && !image.info.data.Empty()) { // (VRAM-TEX) censo
+					const auto& vu = image.usage;
+					vt_items.push_back({image.info.data.address, image.info.data.End(), b,
+					                    now_tick - std::min(now_tick, m_lru_cache.TickOf(image.lru_id)), image.info.extent.width,
+					                    image.info.extent.height, static_cast<uint32_t>(image.info.pixel_format),
+					                    image.info.resources.layers, image.info.resources.levels, cat,
+					                    vu.render_target || vu.depth_target || vu.video_out || image.info.IsDepth(), vu.storage,
+					                    image.IsGpuModified()});
+				}
 				if (image.registered) {
 					if (m_lru_cache.TickOf(image.lru_id) + 1800 < now_tick) stale[cat] += b;
 					if (!image.info.data.Empty() && starts[image.info.data.address]++ != 0) { dup_n++; dup_bytes += b; }
@@ -11300,6 +11314,67 @@ void TextureCache::RunGarbageCollector() {
 					            static_cast<unsigned long long>(it.bytes >> 20u), it.use, it.arena,
 					            static_cast<unsigned long long>(it.age));
 				std::printf("\n");
+			}
+			{ // (VRAM-TEX) censo. Doble = rango del juego que tambien cubre una imagen nativa (dispersa / TexNativa) o un
+			  // RT/profundidad (copia del RT para muestrear). Es diagnostico: no cambia nada.
+				std::vector<std::pair<uint64_t, uint64_t>> nat_r, rt_r;
+				for (const auto& it: vt_items) {
+					if (it.cat == Nat) nat_r.emplace_back(it.b, it.e);
+					else if (it.rt || it.st) rt_r.emplace_back(it.b, it.e);
+				}
+				const auto ordena = [](std::vector<std::pair<uint64_t, uint64_t>>& v) {
+					std::sort(v.begin(), v.end());
+					std::vector<std::pair<uint64_t, uint64_t>> m;
+					for (const auto& r: v) {
+						if (!m.empty() && r.first <= m.back().second) m.back().second = std::max(m.back().second, r.second);
+						else m.push_back(r);
+					}
+					v.swap(m);
+				};
+				ordena(nat_r);
+				ordena(rt_r);
+				const auto toca = [](const std::vector<std::pair<uint64_t, uint64_t>>& v, uint64_t b, uint64_t e) {
+					auto i = std::upper_bound(v.begin(), v.end(), std::make_pair(b, ~uint64_t {0}));
+					if (i != v.begin() && std::prev(i)->second > b) return true;
+					return i != v.end() && i->first < e;
+				};
+				uint64_t c_all = 0, c_ro = 0, c_dn = 0, c_drt = 0, c_rt = 0, c_nat = 0, c_gpu = 0, n_ro = 0, n_dn = 0, n_drt = 0;
+				std::vector<const VtItem*> big;
+				for (const auto& it: vt_items) {
+					if (it.cat == Nat) { c_nat += it.bytes; continue; }
+					c_all += it.bytes;
+					if (it.rt || it.st) { c_rt += it.bytes; continue; }
+					const bool dn = TexNativa::AnyOwned(it.b, it.e) || toca(nat_r, it.b, it.e);
+					const bool drt = !dn && toca(rt_r, it.b, it.e);
+					if (dn) c_dn += it.bytes, n_dn++;
+					else if (drt) c_drt += it.bytes, n_drt++;
+					else if (it.gpu) c_gpu += it.bytes;
+					else c_ro += it.bytes, n_ro++;
+					if (it.bytes >= (uint64_t {8} << 20u)) big.push_back(&it);
+				}
+				std::printf("[vram-tex] cache %llu MiB (solo lectura no nativa %llu en %llu, doble con nativo %llu en %llu, copia de "
+				            "un RT %llu en %llu, escritas por la GPU %llu, RT/profundidad/almacenamiento %llu) | nativas %llu | liberado "
+				            "ahora 0 MiB por: doble copia 0, a nativo 0, formato comprimido 0 (BCn ya va comprimido a la GPU, sin "
+				            "descomprimir)\n",
+				            static_cast<unsigned long long>(c_all >> 20u), static_cast<unsigned long long>(c_ro >> 20u),
+				            static_cast<unsigned long long>(n_ro), static_cast<unsigned long long>(c_dn >> 20u),
+				            static_cast<unsigned long long>(n_dn), static_cast<unsigned long long>(c_drt >> 20u),
+				            static_cast<unsigned long long>(n_drt), static_cast<unsigned long long>(c_gpu >> 20u),
+				            static_cast<unsigned long long>(c_rt >> 20u), static_cast<unsigned long long>(c_nat >> 20u));
+				std::sort(big.begin(), big.end(), [](const VtItem* x, const VtItem* y) { return x->bytes > y->bytes; });
+				if (!big.empty()) {
+					std::printf("[vram-tex] no RT >= 8 MiB (direccion WxH fmt capas/niveles MiB clase edad; N=doble con nativo, "
+					            "R=copia de RT, G=escrita GPU, L=solo lectura):");
+					for (size_t k = 0; k < big.size() && k < 16; k++) {
+						const auto& it = *big[k];
+						const bool dn  = TexNativa::AnyOwned(it.b, it.e) || toca(nat_r, it.b, it.e);
+						const char c   = dn ? 'N' : toca(rt_r, it.b, it.e) ? 'R' : it.gpu ? 'G' : 'L';
+						std::printf(" 0x%llx %ux%u f%u %u/%u %llu %c e%llu;", static_cast<unsigned long long>(it.b), it.w, it.h, it.fmt,
+						            it.layers, it.levels, static_cast<unsigned long long>(it.bytes >> 20u), c,
+						            static_cast<unsigned long long>(it.age));
+					}
+					std::printf("\n");
+				}
 			}
 			std::printf("[vram-desg] duplicadas (misma direccion que otra imagen) %llu, %llu MiB; render targets de mas de "
 			            "1920x1080 %llu, %llu MiB; bufferes de la cache %llu MiB\n",
