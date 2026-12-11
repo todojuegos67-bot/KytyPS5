@@ -2969,7 +2969,38 @@ void ReleaseRenderCore() {
 #if defined(__linux__)
 	const uint64_t core    = g_render_core.load(std::memory_order_relaxed);
 	const uint64_t allowed = std::exchange(g_render_core_fallback_allowed, 0);
-	if (allowed == 0 || core == 0) return;
+	if (allowed == 0 || core == 0) {
+		// (A core named by hand stays kept, with its keeper. The CPUs the unset default kept for a thread followed the
+		// weave, which has stood down: their threads get the process's CPUs less what is still kept.)
+		const std::lock_guard lock(g_kept_mutex);
+		const uint64_t kept     = g_kept_cpus.load(std::memory_order_relaxed);
+		const uint64_t released = kept & std::exchange(g_kept_by_default, 0);
+		if (released == 0) return;
+		g_kept_cpus.fetch_and(~released, std::memory_order_acq_rel);
+		const uint64_t others = g_affinity_at_load & ~core & ~(kept & ~released);
+		cpu_set_t      set;
+		if (!MaskToSet(others, &set)) return;
+		for (uint64_t rest = released; rest != 0; rest &= rest - 1) {
+			const auto owner = static_cast<pid_t>(g_kept_owner[std::countr_zero(rest)].exchange(0, std::memory_order_relaxed));
+			if (owner > 0) (void)sched_setaffinity(owner, sizeof(set), &set);
+		}
+		// (And each thread the keeper or AvoidCpuList kept off them, its mask the process's CPUs less the core and what
+		// was kept: the released CPUs back.)
+		if (DIR* tasks = opendir("/proc/self/task"); tasks != nullptr) {
+			const uint64_t narrowed = g_affinity_at_load & ~core & ~kept;
+			while (const dirent* entry = readdir(tasks)) {
+				const auto tid = static_cast<pid_t>(std::strtol(entry->d_name, nullptr, 10));
+				if (tid <= 0 || sched_getaffinity(tid, sizeof(set), &set) != 0) continue;
+				uint64_t mask = 0;
+				for (int c = 0; c < 64; ++c)
+					if (CPU_ISSET(c, &set)) mask |= uint64_t {1} << c;
+				if (mask != narrowed || !MaskToSet(others, &set)) continue;
+				(void)sched_setaffinity(tid, sizeof(set), &set);
+			}
+			closedir(tasks);
+		}
+		return;
+	}
 	auto& keeper = KeeperStop();
 	{
 		const std::lock_guard lock(keeper.mutex);
