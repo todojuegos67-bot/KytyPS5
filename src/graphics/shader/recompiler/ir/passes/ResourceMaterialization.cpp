@@ -2327,7 +2327,10 @@ uint32_t GpuSizedRecords(uint32_t dword1, bool written = false) {
 // Default (unset, 2026-12-11, Wolverine medir-todo-10): on for CS fb5ee753d43f3f0b alone (its
 // count, s_buffer_load_dword s2 from a 1-record V# built from user data, becomes dword 2 of its
 // sorted buffer and bounds its loads/stores: 50 GPU waits/s of the render thread). =1 is the full
-// mode above (every shader), =0 off.
+// mode above (every shader), =0 off. medir-1min-1 (4ea26b4): the wait moved to the next readers of
+// the same GPU-written counts, CS 380b6ffba703cef1 (flat phase, 48/s: count = flat + flat) and
+// 4e71522e8bee1279 (buffers phase, 26/s, the counter at 0x1187004c40 next to fb5ee753's): both
+// join the default list, their written buffers bound by the count in the flat SRT (or their own).
 bool GpuSizedDynamicDefault() {
 	static const bool on = std::getenv("KYTY_GPU_SIZED_DYNAMIC") == nullptr;
 	return on;
@@ -2362,7 +2365,7 @@ bool GpuSizedWrittenEnabled(uint64_t shader_hash) {
 	static const std::vector<uint64_t> shaders = [] {
 		const char* value = std::getenv("KYTY_GPU_SIZED_WRITTEN_SHADERS");
 		std::string list  = value != nullptr ? value
-		                    : GpuSizedDynamicDefault()  ? "fb5ee753d43f3f0b"
+		                    : GpuSizedDynamicDefault()  ? "fb5ee753d43f3f0b,380b6ffba703cef1,4e71522e8bee1279"
 		                    : GpuSizedDynamicEnabled() ? "fb5ee753d43f3f0b,2ea3957af2daf690"
 		                                               : "fb5ee753d43f3f0b";
 		std::vector<uint64_t> result;
