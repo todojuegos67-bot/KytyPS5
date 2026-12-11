@@ -32,6 +32,7 @@
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <numeric>
 #include <array>
 #include <map>
 #include <memory>
@@ -2715,9 +2716,37 @@ static bool SrtNarrowReadback() {
 namespace {
 struct SrtEarlyStats {
 	std::atomic<uint64_t> hits {0}, early_waits {0}, fallbacks {0}, registered {0}, copies {0};
-	std::atomic<uint64_t> verified {0}, mismatches {0}, ticks_ahead {0};
+	std::atomic<uint64_t> verified {0}, mismatches {0}, ticks_ahead {0}, ring_created {0}, gated {0};
+	std::atomic<uint64_t> cause[13] {};
 };
 SrtEarlyStats g_srt_early;
+// Why a read of GPU-written bytes fell back to the whole-queue wait ([srt-early] fallos por causa).
+enum SrtEarlyCause : uint32_t {
+	SrtECauseNotRegistered = 0, SrtECauseRingNew, SrtECauseSize, SrtECauseDisabled, SrtECauseWriterRecording, SrtECauseOtherThread,
+	SrtECauseNoWriter, SrtECauseWriteDuringPromotion, SrtECauseShared, SrtECauseNotReadRecently, SrtECauseWriteAfterCopy,
+	SrtECauseNoWaitAllowed, SrtECauseCopyNotSubmitted, SrtECauseCount
+};
+const char* const SrtEarlyCauseNames[SrtECauseCount] = {
+    "no-registrada", "anillo-nueva", "tamano", "desactivada", "escritor-grabando", "varios-hilos/async",
+    "sin-escritor-visto", "escritura-en-promocion", "bufer-compartido/fuera", "sin-lectura-reciente",
+    "escritura-posterior-a-copia", "sin-espera-permitida", "copia-sin-enviar"};
+enum SrtEarlySkip : uint8_t { SkipNone = 0, SkipWriteDuringPromotion, SkipShared, SkipNotReadRecently };
+constexpr int64_t  SrtEarlyReadWindowMs = 250;  // copies only for entries read in the last ~8 frames
+constexpr int64_t  SrtEarlyRingWindowMs = 1000; // ring predictions only while the ring is being read
+constexpr uint64_t SrtEarlyRingShift    = 20;   // 1 MB windows
+constexpr uint64_t SrtEarlyRingMinStride = 256;
+constexpr uint32_t SrtEarlyRingMaxPerWrite = 8;
+
+int64_t SrtEarlyNowMs() {
+	return std::chrono::duration_cast<std::chrono::milliseconds>(
+	           std::chrono::steady_clock::now().time_since_epoch())
+	    .count();
+}
+
+void SrtEarlyFallback(SrtEarlyCause cause) {
+	g_srt_early.fallbacks.fetch_add(1, std::memory_order_relaxed);
+	g_srt_early.cause[cause].fetch_add(1, std::memory_order_relaxed);
+}
 constexpr uint32_t SrtEarlySlots     = 256;
 constexpr uint64_t SrtEarlySlotBytes = 64;
 
@@ -2746,6 +2775,21 @@ void SrtEarlyReport() {
 	             static_cast<unsigned long long>(g_srt_early.registered.load()),
 	             static_cast<unsigned long long>(g_srt_early.verified.load()),
 	             static_cast<unsigned long long>(g_srt_early.mismatches.load()), saved_ms);
+	char   causes[640];
+	size_t used = 0;
+	causes[0]   = 0;
+	for (uint32_t i = 0; i < SrtECauseCount; i++) {
+		const auto n = g_srt_early.cause[i].exchange(0);
+		if (n != 0 && used < sizeof(causes)) {
+			const int w = std::snprintf(causes + used, sizeof(causes) - used, " %s %.1f/s", SrtEarlyCauseNames[i],
+			                            static_cast<double>(n) / seconds);
+			used += w > 0 ? static_cast<size_t>(w) : 0;
+		}
+	}
+	std::fprintf(stderr, "[srt-early] fallos por causa:%s | anillo creadas %llu | copias omitidas sin lectura %llu\n",
+	             used != 0 ? causes : " ninguno",
+	             static_cast<unsigned long long>(g_srt_early.ring_created.exchange(0)),
+	             static_cast<unsigned long long>(g_srt_early.gated.exchange(0)));
 }
 } // namespace
 
@@ -2773,13 +2817,33 @@ void BufferCache::SrtEarlyRegister(uint64_t vaddr, uint64_t size) {
 		m_scheduler.SetBeforeSubmit([](void* user) { static_cast<BufferCache*>(user)->SrtEarlyRecordCopies(); },
 		                            this);
 	}
+	const int64_t now = SrtEarlyNowMs();
 	if (auto found = m_srt_early.find(vaddr); found != m_srt_early.end()) {
+		found->second.last_read_ms = now;
 		if (found->second.size < size) {
 			found->second.size      = size;
 			found->second.write_seq = ++m_srt_early_seq; // the copy held fewer bytes
 		}
 		return;
 	}
+	// Ring learning: a waited read in a 1 MB window that already had one at another address of
+	// the same size. The stride is the gcd of the distances (0x6c00 for 380b6ffba703cef1); a
+	// distance that breaks it (another reader in the window) restarts it.
+	{
+		auto& ring = m_srt_early_rings[vaddr >> SrtEarlyRingShift];
+		if (ring.last_addr != 0 && ring.size == size && ring.last_addr != vaddr) {
+			const uint64_t d = ring.last_addr > vaddr ? ring.last_addr - vaddr : vaddr - ring.last_addr;
+			const uint64_t g = ring.stride != 0 ? std::gcd(ring.stride, d) : d;
+			ring.stride      = g >= SrtEarlyRingMinStride ? g : d;
+		}
+		ring.last_addr    = vaddr;
+		ring.size         = size;
+		ring.last_read_ms = now;
+	}
+	SrtEarlyAddLocked(vaddr, size, false, now);
+}
+
+void BufferCache::SrtEarlyAddLocked(uint64_t vaddr, uint64_t size, bool ring, int64_t now) {
 	// Overlaps an entry: left to the ordinary path.
 	if (auto next = m_srt_early.lower_bound(vaddr);
 	    (next != m_srt_early.end() && next->first < vaddr + size) ||
@@ -2805,8 +2869,10 @@ void BufferCache::SrtEarlyRegister(uint64_t vaddr, uint64_t size) {
 		m_srt_early.erase(victim);
 	}
 	SrtEarlyEntry entry;
-	entry.size     = size;
-	entry.slot     = m_srt_early_free_slots.back();
+	entry.size         = size;
+	entry.ring         = ring;
+	entry.last_read_ms = now;
+	entry.slot         = m_srt_early_free_slots.back();
 	entry.last_use = ++m_srt_early_clock;
 	m_srt_early_free_slots.pop_back();
 	m_srt_early.emplace(vaddr, entry);
@@ -2820,6 +2886,38 @@ void BufferCache::SrtEarlyNoteWrite(uint64_t vaddr, uint64_t size) {
 	}
 	std::lock_guard lock(m_srt_early_mutex);
 	const auto      end = vaddr + size;
+	if (!m_srt_early_rings.empty()) {
+		int64_t now = 0;
+		for (uint64_t w = vaddr >> SrtEarlyRingShift, last = (end - 1) >> SrtEarlyRingShift, n = 0; w <= last && n < 4;
+		     w++, n++) {
+			auto found = m_srt_early_rings.find(w);
+			if (found == m_srt_early_rings.end() || found->second.stride == 0) {
+				continue;
+			}
+			const auto& ring = found->second;
+			if (now == 0) {
+				now = SrtEarlyNowMs();
+			}
+			if (now - ring.last_read_ms > SrtEarlyRingWindowMs) {
+				continue;
+			}
+			// First phase + k * stride at or after vaddr, inside this window and the write.
+			const uint64_t phase = ring.last_addr % ring.stride;
+			uint64_t       p     = std::max(vaddr, w << SrtEarlyRingShift);
+			p += (phase + ring.stride - p % ring.stride) % ring.stride;
+			for (uint32_t k = 0; k < SrtEarlyRingMaxPerWrite && p + ring.size <= end &&
+			                     (p >> SrtEarlyRingShift) == w;
+			     k++, p += ring.stride) {
+				if (m_srt_early.find(p) == m_srt_early.end()) {
+					const auto before = m_srt_early.size();
+					SrtEarlyAddLocked(p, ring.size, true, now);
+					if (m_srt_early.size() != before) {
+						g_srt_early.ring_created.fetch_add(1, std::memory_order_relaxed);
+					}
+				}
+			}
+		}
+	}
 	auto            it  = m_srt_early.lower_bound(vaddr >= SrtEarlySlotBytes ? vaddr - SrtEarlySlotBytes : 0);
 	for (; it != m_srt_early.end() && it->first < end; ++it) {
 		auto& e = it->second;
@@ -2861,6 +2959,7 @@ void BufferCache::SrtEarlyRecordCopies() {
 		return;
 	}
 	std::lock_guard lock(m_srt_early_mutex);
+	const int64_t   now = SrtEarlyNowMs();
 	std::vector<std::pair<vk::Buffer, vk::BufferCopy>> copies;
 	for (auto& [vaddr, e]: m_srt_early) {
 		if (e.ready_seq <= e.copy_seq) {
@@ -2871,6 +2970,15 @@ void BufferCache::SrtEarlyRecordCopies() {
 		if (e.disabled || e.armed || e.ready_seq != e.write_seq) {
 			e.copy_seq  = e.ready_seq; // copy_seq != write_seq keeps it unused
 			e.copy_tick = 0;
+			e.skip      = SkipWriteDuringPromotion;
+			continue;
+		}
+		// Nobody read it lately: no copy (the next read falls back once and re-arms the copies).
+		if (now - e.last_read_ms > SrtEarlyReadWindowMs) {
+			e.copy_seq  = e.ready_seq;
+			e.copy_tick = 0;
+			e.skip      = SkipNotReadRecently;
+			g_srt_early.gated.fetch_add(1, std::memory_order_relaxed);
 			continue;
 		}
 		const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
@@ -2878,6 +2986,7 @@ void BufferCache::SrtEarlyRecordCopies() {
 		    m_slot_buffers[*owner].IsShared() || !m_slot_buffers[*owner].Handle()) {
 			e.copy_seq  = e.ready_seq;
 			e.copy_tick = 0;
+			e.skip      = SkipShared;
 			e.write_seq = ++m_srt_early_seq; // unusable until the next write
 			continue;
 		}
@@ -2886,6 +2995,7 @@ void BufferCache::SrtEarlyRecordCopies() {
 		                    vk::BufferCopy {source.Offset(vaddr), uint64_t {e.slot} * SrtEarlySlotBytes, e.size});
 		e.copy_seq  = e.ready_seq;
 		e.copy_tick = m_scheduler.CurrentTick();
+		e.skip      = SkipNone;
 	}
 	if (copies.empty()) {
 		return;
@@ -2898,8 +3008,21 @@ void BufferCache::SrtEarlyRecordCopies() {
 	before.dstAccessMask = vk::AccessFlagBits::eTransferRead;
 	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {}, 1,
 	                       &before, 0, nullptr, 0, nullptr);
-	for (const auto& [handle, copy]: copies) {
-		native.copyBuffer(handle, m_srt_early_buffer->Handle(), 1, &copy);
+	// One vkCmdCopyBuffer per source buffer, all its regions together.
+	std::sort(copies.begin(), copies.end(), [](const auto& a, const auto& b) {
+		return reinterpret_cast<uint64_t>(static_cast<VkBuffer>(a.first)) <
+		       reinterpret_cast<uint64_t>(static_cast<VkBuffer>(b.first));
+	});
+	std::vector<vk::BufferCopy> regions;
+	for (size_t i = 0; i < copies.size();) {
+		regions.clear();
+		size_t j = i;
+		for (; j < copies.size() && copies[j].first == copies[i].first; j++) {
+			regions.push_back(copies[j].second);
+		}
+		native.copyBuffer(copies[i].first, m_srt_early_buffer->Handle(), static_cast<uint32_t>(regions.size()),
+		                  regions.data());
+		i = j;
 	}
 	vk::MemoryBarrier after {};
 	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
@@ -2920,9 +3043,26 @@ int BufferCache::SrtEarlyRead(uint64_t vaddr, uint32_t* out, uint64_t size, uint
 	std::unique_lock lock(m_srt_early_mutex);
 	auto             found = m_srt_early.find(vaddr);
 	if (found == m_srt_early.end() || found->second.size < size) {
+		if (dirty) {
+			if (found != m_srt_early.end()) {
+				SrtEarlyFallback(SrtECauseSize);
+			} else {
+				auto ring = m_srt_early_rings.find(vaddr >> SrtEarlyRingShift);
+				SrtEarlyFallback(ring != m_srt_early_rings.end() && ring->second.stride != 0 ? SrtECauseRingNew
+				                                                                              : SrtECauseNotRegistered);
+			}
+		}
 		return 0;
 	}
 	auto& e = found->second;
+	e.last_read_ms = SrtEarlyNowMs();
+	SrtEarlyRing* ring = nullptr;
+	if (e.ring) {
+		if (auto r = m_srt_early_rings.find(vaddr >> SrtEarlyRingShift); r != m_srt_early_rings.end()) {
+			ring               = &r->second;
+			ring->last_read_ms = e.last_read_ms;
+		}
+	}
 	if (e.verify) {
 		// The ordinary path's bytes, once published, against what the copy held.
 		if (!dirty && e.write_seq == e.verify_seq && !downloading) {
@@ -2932,6 +3072,9 @@ int BufferCache::SrtEarlyRead(uint64_t vaddr, uint32_t* out, uint64_t size, uint
 				g_srt_early.verified.fetch_add(1, std::memory_order_relaxed);
 				if (std::memcmp(actual, e.expect, size) != 0) {
 					e.disabled = true;
+					if (ring != nullptr) {
+						ring->stride = 0; // a wrong ring prediction: no more predictions in this window
+					}
 					g_srt_early.mismatches.fetch_add(1, std::memory_order_relaxed);
 					std::fprintf(stderr, "[srt-early] 0x%llx: la copia adelantada (0x%08x) difiere de la lectura normal "
 					                     "(0x%08x): direccion desactivada\n",
@@ -2948,10 +3091,30 @@ int BufferCache::SrtEarlyRead(uint64_t vaddr, uint32_t* out, uint64_t size, uint
 		// never promoted. Unarmed without a copy (falls back); the next write arms it again.
 		e.armed = false;
 		m_srt_early_armed.fetch_sub(1, std::memory_order_relaxed);
+		if (dirty) {
+			SrtEarlyFallback(SrtECauseOtherThread);
+			return 0;
+		}
 	}
 	if (e.disabled || !dirty || e.copy_tick == 0 || e.copy_seq != e.write_seq || e.armed) {
-		if (dirty && !e.disabled) {
-			g_srt_early.fallbacks.fetch_add(1, std::memory_order_relaxed);
+		if (dirty) {
+			SrtEarlyCause cause = SrtECauseNoWriter;
+			if (e.disabled) {
+				cause = SrtECauseDisabled;
+			} else if (e.armed) {
+				cause = SrtECauseWriterRecording;
+			} else if (e.ready_seq > e.copy_seq && e.ready_seq == e.write_seq) {
+				cause = SrtECauseCopyNotSubmitted;
+			} else if (e.copy_tick != 0) {
+				cause = SrtECauseWriteAfterCopy;
+			} else if (e.skip == SkipWriteDuringPromotion) {
+				cause = SrtECauseWriteDuringPromotion;
+			} else if (e.skip == SkipShared) {
+				cause = SrtECauseShared;
+			} else if (e.skip == SkipNotReadRecently) {
+				cause = SrtECauseNotReadRecently;
+			}
+			SrtEarlyFallback(cause);
 		}
 		return 0;
 	}
@@ -2959,7 +3122,7 @@ int BufferCache::SrtEarlyRead(uint64_t vaddr, uint32_t* out, uint64_t size, uint
 	const auto current = m_scheduler.CurrentTick();
 	if (!m_scheduler.IsFree(e.copy_tick)) {
 		if (wait_tick == nullptr) {
-			g_srt_early.fallbacks.fetch_add(1, std::memory_order_relaxed);
+			SrtEarlyFallback(SrtECauseNoWaitAllowed);
 			return 0;
 		}
 		*wait_tick = e.copy_tick;
@@ -2970,8 +3133,10 @@ int BufferCache::SrtEarlyRead(uint64_t vaddr, uint32_t* out, uint64_t size, uint
 	}
 	const uint64_t offset = uint64_t {e.slot} * SrtEarlySlotBytes;
 	m_srt_early_buffer->Invalidate(offset, size);
-	const bool check = e.uses < 3 || (e.uses % 32u) == 0;
-	e.uses++;
+	// Ring entries are new every frame: verified per ring (first 3 uses, then 1 in 32).
+	uint32_t& uses  = ring != nullptr ? ring->uses : e.uses;
+	const bool check = uses < 3 || (uses % 32u) == 0;
+	uses++;
 	if (check) {
 		std::memcpy(e.expect, m_srt_early_buffer->Mapped().data() + offset, size);
 		e.verify     = true;

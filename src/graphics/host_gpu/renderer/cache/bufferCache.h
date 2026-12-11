@@ -212,6 +212,7 @@ public:
 	// Before a command buffer is submitted (CommandScheduler hook).
 	void        SrtEarlyRecordCopies();
 	void        SrtEarlyNoteWrite(uint64_t vaddr, uint64_t size);
+	void        SrtEarlyAddLocked(uint64_t vaddr, uint64_t size, bool ring, int64_t now);
 	// GPU thread (KYTY_GPU_SIZED_DYNAMIC): see Memory::PeekGpuDword.
 	[[nodiscard]] uint32_t PeekDword(uint64_t vaddr);
 	// Diagnostics: the write-tracking state of the page holding vaddr.
@@ -690,7 +691,21 @@ private:
 		uint64_t        verify_seq = 0;
 		uint32_t        expect[16] {};
 		uint64_t        last_use   = 0;
+		int64_t         last_read_ms = 0; // copies are recorded only for entries read recently
+		uint8_t         skip       = 0;   // why the last promotion made no copy (SrtEarlySkip)
+		bool            ring       = false; // created by a ring prediction (SrtEarlyRing)
 	};
+	// A guest ring (e.g. 380b6ffba703cef1: 4 B at 0x11870xxx9c, a new chunk of 0x6c00 every frame):
+	// reads of one 1 MB window at addresses that differ by multiples of `stride`. A write that
+	// covers phase + k * stride creates that entry before the read asks for it.
+	struct SrtEarlyRing {
+		uint64_t last_addr    = 0;
+		uint64_t stride       = 0;
+		uint64_t size         = 0;
+		int64_t  last_read_ms = 0;
+		uint32_t uses         = 0;
+	};
+	std::unordered_map<uint64_t, SrtEarlyRing>         m_srt_early_rings;
 	std::mutex                                         m_srt_early_mutex;
 	std::map<uint64_t, SrtEarlyEntry>                  m_srt_early;
 	std::atomic<uint32_t>                              m_srt_early_count {0};
