@@ -85,6 +85,8 @@ extern const Choice kInternalRes[]; // resolucion_interna
 extern const int    kInternalResCount;
 extern const Choice kOutputRes[];
 extern const int    kOutputResCount;
+extern const Choice kPadTypes[]; // tipo_mando
+extern const int    kPadTypeCount;
 extern const Choice kVblank[];
 extern const int    kVblankCount;
 extern const Choice kPercent[];
@@ -128,6 +130,7 @@ struct Settings {
 	// [Mandos]
 	std::string vibration = "100";       // vibracion: --controller-vibration
 	std::string pad_volume = "50";       // volumen_mando: --controller-volume
+	std::string pad_type = "auto";       // tipo_mando: auto (SDL_GetGamepadType), playstation, xbox: the buttons shown
 	std::string game_volume = "150";     // volumen_juego: --audio-gain (100..300 %, slider in steps of 5)
 	// [Avanzado]
 	std::string extra;                   // KEY=VALUE;KEY=VALUE environment switches

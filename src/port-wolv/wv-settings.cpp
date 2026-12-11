@@ -209,6 +209,8 @@ const Choice kInternalRes[] = {{"auto", "Automática"}, {"720", "720p (1280 x 72
 const int    kInternalResCount = 5;
 const Choice kOutputRes[] = {{"auto", "Automática"}, {"2160", "4K (2160p)"}, {"1080", "1080p"}};
 const int    kOutputResCount = 3;
+const Choice kPadTypes[] = {{"auto", "Automático"}, {"playstation", "PlayStation"}, {"xbox", "Xbox"}};
+const int    kPadTypeCount = 3;
 const Choice kVblank[] = {{"120", "120 Hz"}, {"60", "60 Hz"}};
 const int    kVblankCount = 2;
 const Choice kPercent[] = {{"0", "0 %"}, {"25", "25 %"}, {"50", "50 %"}, {"75", "75 %"}, {"100", "100 %"}};
@@ -386,8 +388,9 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 	// `-framebuffer` switch (FUN_03bd8a30 -> DAT_0beab444) is written but read nowhere, and its config has no
 	// resolution / DRS field (all_defaults.txt). 4K / 1440p -> 2160p TV, 1080p / 720p -> 1080p TV.
 	// resolucion_salida (Pantalla) set by hand still wins.
-	std::string tv = s.output_res;
-	if (tv != "1080" && tv != "2160") tv = (s.res3d == "1080" || s.res3d == "720") ? "1080" : "2160";
+	// (lanzador-ds) "Resolución de salida del juego" row removed: the output always follows Resolución (an old
+	// resolucion_salida in settings.ini is ignored, it could contradict it).
+	const std::string tv = (s.res3d == "1080" || s.res3d == "720") ? "1080" : "2160";
 	arg("--output-resolution");
 	arg(tv);
 	{
@@ -454,6 +457,7 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 		arg("--audio-gain");
 		arg(std::to_string(s.game_volume.empty() ? 150 : std::clamp(std::atoi(s.game_volume.c_str()), 100, 300)));
 	}
+	env("KYTY_WOLV_PAD_TYPE", s.pad_type); // Tipo de mando (port menus; the game's own icons: see wv-menu.cpp)
 	arg("--vblank-frequency");
 	arg(s.vblank == "60" ? "60" : "120");
 
@@ -676,6 +680,8 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	if (!mult.empty()) s->framegen_mult = std::atoi(mult.c_str());
 	str("vibracion", &s->vibration);
 	str("volumen_mando", &s->pad_volume);
+	str("tipo_mando", &s->pad_type);
+	if (s->pad_type != "playstation" && s->pad_type != "xbox") s->pad_type = "auto";
 	str("volumen_juego", &s->game_volume);
 	{
 		const int v = s->game_volume.empty() ? 150 : std::clamp(std::atoi(s->game_volume.c_str()), 100, 300);
@@ -702,7 +708,7 @@ bool SaveSettings(const std::string& path, const Settings& s) {
 	for (int i = 0; i < kImageRowCount; i++) o << kImageRows[i].key << "=" << s.image[i] << "\n";
 	o << "[Reescalado]\nreescalador=" << s.upscaler << "\ncalidad_reescalado=" << s.upscale_quality << "\ndlss_preset=" << s.dlss_preset << "\nnitidez=" << s.sharpness << "\n";
 	o << "[FrameGeneration]\nframegen=" << s.framegen << "\nframegen_multiplicador=" << s.framegen_mult << "\n";
-	o << "[Mandos]\nvibracion=" << s.vibration << "\nvolumen_mando=" << s.pad_volume << "\nvolumen_juego=" << s.game_volume << "\n";
+	o << "[Mandos]\nvibracion=" << s.vibration << "\nvolumen_mando=" << s.pad_volume << "\ntipo_mando=" << s.pad_type << "\nvolumen_juego=" << s.game_volume << "\n";
 	o << "[Avanzado]\nextra=" << s.extra << "\nargumentos_extra=" << s.extra_args << "\n";
 	const auto target = std::filesystem::path(reinterpret_cast<const char8_t*>((path).c_str()));
 	auto       tmp    = target;

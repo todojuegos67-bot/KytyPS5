@@ -77,6 +77,23 @@ using I18n::T;
 
 namespace {
 
+// (mandos-tipo) Tipo de mando: 0 Automático (the pad in use, SDL_GetGamepadType), 1 PlayStation, 2 Xbox. The launcher's
+// and the F1 menu's button hints follow it. g_pad_seen: the last pad used (1 PlayStation, 2 any other = Xbox layout).
+std::atomic<int> g_pad_forced {0};
+std::atomic<int> g_pad_seen {0};
+void ApplyPadType(const Settings& s) {
+	g_pad_forced = s.pad_type == "playstation" ? 1 : s.pad_type == "xbox" ? 2 : 0;
+}
+int PadKindOf(SDL_GamepadType type) {
+	return type == SDL_GAMEPAD_TYPE_PS3 || type == SDL_GAMEPAD_TYPE_PS4 || type == SDL_GAMEPAD_TYPE_PS5 ? 1 : 2;
+}
+// The layout to show for a pad: the forced one, else the one in use, else Xbox (a PC's usual pad).
+bool PadIsXbox() {
+	const int f = g_pad_forced.load();
+	if (f != 0) return f == 2;
+	return g_pad_seen.load() != 1;
+}
+
 struct Item {
 	std::string id;
 	std::string label;
@@ -101,6 +118,7 @@ struct Row {
 struct Tab {
 	const char*      name;
 	std::vector<Row> rows;
+	int              icon = 5; // SectionIcon: 0 Imagen, 1 Calidad gráfica, 3 Pantalla, 4 Controles, 5 Sistema, 6 Juego
 };
 
 std::vector<Item> Items(const Choice* c, int n) {
@@ -180,40 +198,16 @@ struct LauncherActions {
 std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc, bool in_game, const LauncherActions* la = nullptr) {
 	std::vector<Tab> tabs;
 
-	// Imagen: the graphics mode and the game's own settings (commandline.txt)
+	// (lanzador-ds) The Demon's Souls launcher's structure: Imagen (Resolución on top, then the upscaler and the frame
+	// generation, then the screen), Calidad gráfica (the mode and the game's rows), Controles, Sistema. "Resolución" is the
+	// only resolution row: the old "Resolución 3D" (target of the 3D and of the output, KYTY_WOLV_RES3D_WH /
+	// KYTY_WOLV_TARGET_WH, res3dGuard) under a clear name; the output told to the game follows it (BuildLaunch).
 	{
-		Tab               t {T("Imagen"), {}};
-		std::vector<Item> modes;
-		for (int i = 0; i < kGraphicsModeCount; i++) modes.push_back({kGraphicsModes[i].id, T(kGraphicsModes[i].label), true});
-		modes.push_back({"personalizado", T("Personalizado"), false});
-		Row mode = StrRow(T("Modo gráfico"), T("Pone las filas de Imagen y la resolución 3D de una vez. No toca el reescalador, FPS ni frame generation."), modes,
-		                  &s.graphics_mode);
-		mode.set     = [&s](const std::string& v) { ApplyGraphicsMode(&s, v); };
-		mode.get     = [&s] { return ModeOf(s); };
-		mode.restart = in_game;
-		t.rows.push_back(mode);
-		for (int i = 0; i < kImageRowCount; i++) {
-			std::vector<Item> lv;
-			for (int k = 0; k < kLevelCount; k++)
-				lv.push_back({kLevelIds[k], std::string(T(kLevelNames[k])) + "  \xC2\xB7  " + kImageRows[i].shown[k], true});
-			Row r     = StrRow(T(kImageRows[i].label), T(kImageRows[i].tip), lv, &s.image[i], [&s] { s.graphics_mode = ModeOf(s); });
-			r.restart = in_game;
-			t.rows.push_back(r);
-		}
-		Row r3 = StrRow(T("Resolución 3D"), T("La resolución a la que dibuja el juego. El reescalador la lleva a tu pantalla."), Items(kRes3d, kRes3dCount), &s.res3d,
-		                [&s] { s.graphics_mode = ModeOf(s); });
-		r3.restart = in_game;
-		t.rows.push_back(r3);
-		// "Resolución interna del juego": hidden. The game fills its 3840x2160 display buffers whatever
-		// the display state says (FUN_03b0d1c0), so the row had no real effect (videoOut KYTY_WOLV_OUTPUT_TARGET off).
-		Row rt = BoolRow(T("Ray tracing"), T("Ray tracing del juego. No: lo quita entero (reflejos, sombras, AO y BVH); usa SSR y sombras normales."), &s.raytracing);
-		rt.restart = in_game;
-		t.rows.push_back(rt);
-		tabs.push_back(std::move(t));
-	}
-	// Reescalado
-	{
-		Tab               t {T("Reescalado"), {}};
+		Tab t {T("Imagen"), {}, 0};
+		Row res = StrRow(T("Resolución"), T("La resolución del juego: la del 3D y la de salida. Con un reescalador, el 3D se dibuja por debajo y se sube a esta."),
+		                 Items(kRes3d, kRes3dCount), &s.res3d, [&s] { s.graphics_mode = ModeOf(s); });
+		res.restart = in_game;
+		t.rows.push_back(res);
 		std::vector<Item> ups;
 		for (int i = 0; i < kUpscalerCount; i++) {
 			const bool  ok   = UpscalerAvailable(kUpscalers[i], pc);
@@ -221,12 +215,12 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc, bool in_game, const La
 			if (!ok) name += std::string(" (") + T("solo NVIDIA") + ")";
 			ups.push_back({kUpscalers[i].id, name, ok});
 		}
-		Row up     = StrRow(T("Reescalador"), T("Sustituye al reescalador del juego."), ups, &s.upscaler);
-		up.brand   = true;
+		Row up   = StrRow(T("Reescalador"), T("Sustituye al reescalador del juego."), ups, &s.upscaler);
+		up.brand = true;
 		t.rows.push_back(up);
 		const bool q_ok = UpscalerUsesPro(s.upscaler);
-		Row q = StrRow(T("Calidad del reescalado"), T("Resolución a la que dibuja el juego bajo la del modo. Rendimiento: más FPS, menos nitidez."), Items(kUpscaleQualities, kUpscaleQualityCount),
-		               &s.upscale_quality);
+		Row q = StrRow(T("Calidad del reescalado"), T("Resolución a la que dibuja el juego bajo la elegida. Rendimiento: más FPS, menos nitidez."),
+		               Items(kUpscaleQualities, kUpscaleQualityCount), &s.upscale_quality);
 		q.enabled = q_ok;
 		if (!q_ok) q.note = T("Elige un reescalador");
 		t.rows.push_back(q);
@@ -236,14 +230,9 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc, bool in_game, const La
 		else if (s.upscaler != "dlss") preset.note = T("Solo con el reescalador NVIDIA DLSS");
 		t.rows.push_back(preset);
 		Row sharp     = StrRow(T("Nitidez"), T("La nitidez del reescalador."), Items(kSharpness, kSharpnessCount), &s.sharpness);
-		sharp.enabled = UpscalerUsesPro(s.upscaler);
+		sharp.enabled = q_ok;
 		if (!sharp.enabled) sharp.note = T("Elige un reescalador");
 		t.rows.push_back(sharp);
-		tabs.push_back(std::move(t));
-	}
-	// Frame generation
-	{
-		Tab               t {T("Frame generation"), {}};
 		std::vector<Item> techs;
 		for (int i = 0; i < kFrameGenTechCount; i++) {
 			const bool  ok   = FrameGenAvailable(kFrameGenTechs[i], pc);
@@ -251,7 +240,7 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc, bool in_game, const La
 			if (!ok) name += std::string(" (") + T("solo NVIDIA") + ")";
 			techs.push_back({kFrameGenTechs[i].id, name, ok});
 		}
-		Row tech  = StrRow(T("Tecnología"), T("Genera fotogramas intermedios. En el juego, el menú F1 la enciende y apaga."), techs, &s.framegen);
+		Row tech   = StrRow(T("Frame generation"), T("Genera fotogramas intermedios. En el juego, el menú F1 la enciende y apaga."), techs, &s.framegen);
 		tech.brand = true;
 		t.rows.push_back(tech);
 		const FrameGenTech* fg = FindFrameGen(s.framegen);
@@ -266,31 +255,52 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc, bool in_game, const La
 		mult.enabled = fg->backend != nullptr;
 		if (!mult.enabled) mult.note = T("Elige una tecnología primero");
 		t.rows.push_back(mult);
-		tabs.push_back(std::move(t));
-	}
-	// Pantalla
-	{
-		Tab t {T("Pantalla"), {}};
 		t.rows.push_back(BoolRow(T("Pantalla completa"), T("Ventana sin bordes a pantalla completa. F11 o Alt+Intro la cambian en el juego. Teclas: F1 menú, F8 métricas, F10 perfilador."), &s.fullscreen));
 		t.rows.push_back(StrRow(T("Resolución de la ventana"), T("El tamaño en modo ventana."), Items(kWindowSizes, kWindowSizeCount), &s.window_size));
 		t.rows.push_back(StrRow(T("Sincronización vertical"), T("Sí: sin cortes de imagen, algo más de retraso. Sin límite: el menor retraso, con cortes."),
 		                        Items(kPresentModes, kPresentModeCount), &s.present_mode));
 		t.rows.push_back(BoolRow(T("Ocultar el cursor"), T("Oculta el cursor del ratón tras 2 segundos quieto."), &s.hide_cursor));
-		t.rows.push_back(StrRow(T("Resolución de salida del juego"), T("La resolución de tele que se le dice al juego."), Items(kOutputRes, kOutputResCount), &s.output_res));
-		t.rows.push_back(StrRow(T("Frecuencia de la consola"), T("La frecuencia vblank de la PS5 virtual."), Items(kVblank, kVblankCount), &s.vblank));
 		tabs.push_back(std::move(t));
 	}
-	// Mandos
+	// Calidad gráfica: the graphics mode, ray tracing and the game's own settings (commandline.txt)
 	{
-		Tab t {T("Mandos"), {}};
+		Tab               t {T("Calidad gráfica"), {}, 1};
+		std::vector<Item> modes;
+		for (int i = 0; i < kGraphicsModeCount; i++) modes.push_back({kGraphicsModes[i].id, T(kGraphicsModes[i].label), true});
+		modes.push_back({"personalizado", T("Personalizado"), false});
+		Row mode = StrRow(T("Modo gráfico"), T("Pone las filas de calidad y la resolución de una vez. No toca el reescalador, FPS ni frame generation."), modes,
+		                  &s.graphics_mode);
+		mode.set     = [&s](const std::string& v) { ApplyGraphicsMode(&s, v); };
+		mode.get     = [&s] { return ModeOf(s); };
+		mode.restart = in_game;
+		t.rows.push_back(mode);
+		Row rt = BoolRow(T("Ray tracing"), T("Ray tracing del juego. No: lo quita entero (reflejos, sombras, AO y BVH); usa SSR y sombras normales."), &s.raytracing);
+		rt.restart = in_game;
+		t.rows.push_back(rt);
+		for (int i = 0; i < kImageRowCount; i++) {
+			std::vector<Item> lv;
+			for (int k = 0; k < kLevelCount; k++)
+				lv.push_back({kLevelIds[k], std::string(T(kLevelNames[k])) + "  \xC2\xB7  " + kImageRows[i].shown[k], true});
+			Row r     = StrRow(T(kImageRows[i].label), T(kImageRows[i].tip), lv, &s.image[i], [&s] { s.graphics_mode = ModeOf(s); });
+			r.restart = in_game;
+			t.rows.push_back(r);
+		}
+		tabs.push_back(std::move(t));
+	}
+	// Controles
+	{
+		Tab t {T("Controles"), {}, 4};
+		Row pad = StrRow(T("Tipo de mando"), T("Los botones que se muestran. Automático: los del mando conectado (Xbox o PlayStation)."), Items(kPadTypes, kPadTypeCount),
+		                 &s.pad_type, [&s] { ApplyPadType(s); });
+		t.rows.push_back(pad);
 		t.rows.push_back(StrRow(T("Vibración del mando"), T("La fuerza de la vibración. Select (o Tab) = panel táctil."), Items(kPercent, kPercentCount), &s.vibration));
 		t.rows.push_back(StrRow(T("Volumen del altavoz del mando"), T("El altavoz del DualSense."), Items(kPercent, kPercentCount), &s.pad_volume));
 		t.rows.push_back(SliderRow(T("Volumen del juego"), T("Sube el sonido del juego por encima del máximo, con limitador para que no distorsione."), &s.game_volume, 100, 300, 5, "%"));
 		tabs.push_back(std::move(t));
 	}
-	// Ajustes
+	// Sistema
 	{
-		Tab t {T("Ajustes"), {}};
+		Tab t {T("Sistema"), {}, 5};
 		if (la != nullptr && la->pick_folder) {
 			Row f;
 			f.label  = T("Carpeta del juego");
@@ -314,10 +324,11 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc, bool in_game, const La
 		}
 		t.rows.push_back(BoolRow(T("Saltar el lanzador"), T("Wolverine.exe va directo al juego. Para volver: saltar_lanzador=0 en settings.ini."), &s.skip_launcher));
 		{
-			Row r   = BoolRow(T("Saltar intro"), T("Sin los vídeos de logos y avisos del arranque: directo al menú principal."), &s.skip_intro);
+			Row r     = BoolRow(T("Saltar intro"), T("Sin los vídeos de logos y avisos del arranque: directo al menú principal."), &s.skip_intro);
 			r.restart = in_game;
 			t.rows.push_back(r);
 		}
+		t.rows.push_back(StrRow(T("Frecuencia de la consola"), T("La frecuencia vblank de la PS5 virtual."), Items(kVblank, kVblankCount), &s.vblank));
 		if (la != nullptr && la->reset) {
 			Row r;
 			r.label  = T("Restablecer ajustes");
@@ -325,12 +336,6 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc, bool in_game, const La
 			r.action = la->reset;
 			t.rows.push_back(r);
 		}
-		Row r3 = StrRow(T("Resolución 3D"), T("La resolución a la que dibuja el juego. El reescalador la lleva a tu pantalla."), Items(kRes3d, kRes3dCount), &s.res3d,
-		                [&s] { s.graphics_mode = ModeOf(s); });
-		r3.restart = in_game;
-		t.rows.push_back(r3);
-		// "Resolución interna del juego": hidden. The game fills its 3840x2160 display buffers whatever
-		// the display state says (FUN_03b0d1c0), so the row had no real effect (videoOut KYTY_WOLV_OUTPUT_TARGET off).
 		tabs.push_back(std::move(t));
 	}
 	(void)in_game;
@@ -847,6 +852,17 @@ bool ValueRow(Row& r, ImVec2 at, float w, float a, bool focus_me, bool* hot) {
 		dl->AddRectFilledMultiColor(ImVec2(cx - hw, by - U(2)), ImVec2(cx, by), C(Style::kAmber, 0.0f), C(Style::kAmber, a), C(Style::kAmber, a), C(Style::kAmber, 0.0f));
 		dl->AddRectFilledMultiColor(ImVec2(cx, by - U(2)), ImVec2(cx + hw, by), C(Style::kAmber, a), C(Style::kAmber, 0.0f), C(Style::kAmber, 0.0f), C(Style::kAmber, a));
 		dl->AddCircleFilled(ImVec2(cx, by - U(1)), U(2.5f) * fv, C(ImVec4(1.0f, 0.95f, 0.75f, 1.0f), a * fv), 10);
+		// (menus-anim) a slow light sweeping across the selected row (every 2.6 s), same amber
+		const float sweep = std::fmod(g_time, 2.6f) / 1.1f;
+		if (sweep < 1.0f) {
+			const float sx = at.x + (w + U(160)) * EaseOut(sweep) - U(80), sw = U(80);
+			dl->PushClipRect(at, ImVec2(at.x + w, at.y + rh), true);
+			dl->AddRectFilledMultiColor(ImVec2(sx - sw, at.y), ImVec2(sx, at.y + rh), C(Style::kAmber, 0.0f), C(Style::kAmber, 0.07f * h * a),
+			                            C(Style::kAmber, 0.07f * h * a), C(Style::kAmber, 0.0f));
+			dl->AddRectFilledMultiColor(ImVec2(sx, at.y), ImVec2(sx + sw, at.y + rh), C(Style::kAmber, 0.07f * h * a), C(Style::kAmber, 0.0f),
+			                            C(Style::kAmber, 0.0f), C(Style::kAmber, 0.07f * h * a));
+			dl->PopClipRect();
+		}
 	} else {
 		dl->AddLine(ImVec2(at.x, at.y + rh), ImVec2(at.x + w, at.y + rh), C(Style::kSteelDark, 0.45f * a), 1.0f);
 	}
@@ -1065,7 +1081,9 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 			win_h         = std::max(540, static_cast<int>(900.0f * k));
 		}
 	}
-	SDL_Window* window = SDL_CreateWindow(Style::kWindowTitle, win_w, win_h, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+	// (lanzador-f2) It opens full screen (borderless, the desktop's mode); F2 (or F11 / Alt+Intro) switches to the window
+	// above (80 % of the desktop, centered) and back.
+	SDL_Window* window = SDL_CreateWindow(Style::kWindowTitle, win_w, win_h, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_FULLSCREEN);
 	SDL_Renderer* renderer = window != nullptr ? SDL_CreateRenderer(window, nullptr) : nullptr;
 	if (renderer == nullptr) {
 		if (window != nullptr) SDL_DestroyWindow(window);
@@ -1105,7 +1123,9 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 		}
 	}
 
-	bool        play = false, running = true, fullscreen = false;
+	bool        play = false, running = true, fullscreen = true;
+	float       mode_t = -10.0f; // (lanzador-f2) when F2 last switched (the top banner flashes)
+	ApplyPadType(s);
 	Screen      screen = Screen::Main, next = Screen::Main;
 	float       enter_t = 0.0f, leave_t = -1.0f, load_t = 0.0f, exit_t = -1.0f;
 	int         section = 0, section_dir = 1;
@@ -1197,16 +1217,19 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 		while (SDL_PollEvent(&e)) {
 			ImGui_ImplSDL3_ProcessEvent(&e);
 			if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) running = false;
-			if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT) != 0))) {
+			if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && (e.key.key == SDLK_F2 || e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT) != 0))) {
 				fullscreen = !fullscreen;
 				SDL_SetWindowFullscreen(window, fullscreen);
+				if (!fullscreen) SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+				mode_t = Ui::g_time;
 			}
+			if (e.type == SDL_EVENT_GAMEPAD_ADDED) g_pad_seen = PadKindOf(SDL_GetGamepadTypeForID(e.gdevice.which));
 			// the last device used: its button glyphs in the hints
 			if (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) Ui::g_device = Ui::Device::Keyboard;
 			if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || (e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && std::abs(e.gaxis.value) > 16000)) {
 				const SDL_JoystickID which = e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ? e.gbutton.which : e.gaxis.which;
-				const SDL_GamepadType type = SDL_GetGamepadTypeForID(which);
-				Ui::g_device = type == SDL_GAMEPAD_TYPE_PS3 || type == SDL_GAMEPAD_TYPE_PS4 || type == SDL_GAMEPAD_TYPE_PS5 ? Ui::Device::PlayStation : Ui::Device::Xbox;
+				g_pad_seen   = PadKindOf(SDL_GetGamepadTypeForID(which));
+				Ui::g_device = PadIsXbox() ? Ui::Device::Xbox : Ui::Device::PlayStation;
 			}
 		}
 		if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) {
@@ -1225,6 +1248,7 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 		const ImVec2 size = io.DisplaySize;
 		Ui::g_unit        = std::clamp(std::min(size.y / 1080.0f, size.x / 1920.0f), 0.5f, 4.0f);
 		Ui::g_alpha       = 1.0f;
+		if (Ui::g_device != Ui::Device::Keyboard) Ui::g_device = PadIsXbox() ? Ui::Device::Xbox : Ui::Device::PlayStation; // Tipo de mando at once
 		using Ui::U;
 		using Ui::Px;
 		using Ui::C;
@@ -1365,10 +1389,16 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 				dl->PopClipRect();
 				const float by = b0.y + U(10) + lh + U(10);
 				const float bw = col_w - U(14) * 2 - U(150) - U(10);
-				const float fill = v.running ? v.progress : (good ? 1.0f : 0.0f);
-				dl->AddRectFilled(ImVec2(b0.x + U(14), by + U(10)), ImVec2(b0.x + U(14) + bw, by + U(16)), C(Style::kSteelDark, 0.9f));
-				dl->AddRectFilledMultiColor(ImVec2(b0.x + U(14), by + U(10)), ImVec2(b0.x + U(14) + bw * fill, by + U(16)), C(Style::kRed), C(Style::kAmber),
-				                            C(Style::kAmber), C(Style::kRed));
+				// (barra-verde) green, eased toward the real value, with its percentage
+				const float fill = Ui::Anim("##prepfill", v.running ? v.progress : (good ? 1.0f : 0.0f), 5.0f);
+				const float pw   = bw - U(52);
+				dl->AddRectFilled(ImVec2(b0.x + U(14), by + U(9)), ImVec2(b0.x + U(14) + pw, by + U(17)), C(Style::kSteelDark, 0.9f), U(2));
+				dl->AddRectFilledMultiColor(ImVec2(b0.x + U(14), by + U(9)), ImVec2(b0.x + U(14) + pw * fill, by + U(17)), C(ImVec4(0.09f, 0.47f, 0.20f, 1.0f)),
+				                            C(ImVec4(0.35f, 0.87f, 0.44f, 1.0f)), C(ImVec4(0.35f, 0.87f, 0.44f, 1.0f)), C(ImVec4(0.09f, 0.47f, 0.20f, 1.0f)));
+				if (v.running) Style::Glint(dl, ImVec2(b0.x + U(14), by + U(13)), ImVec2(b0.x + U(14) + pw * fill, by + U(13)), std::fmod(Ui::g_time * 0.6f, 1.0f), screen_a, U(2));
+				char pct[16];
+				std::snprintf(pct, sizeof(pct), "%d %%", static_cast<int>(fill * 100.0f + 0.5f));
+				Ui::Text(dl, Ui::g_fonts.semi, fs, ImVec2(b0.x + U(14) + pw + U(8), by + U(4)), C(ImVec4(0.35f, 0.87f, 0.44f, 1.0f)), pct);
 				const char* label = v.running ? T("Detener") : T("Precompilar");
 				if (SmallButton((std::string(label) + "##shaderprep").c_str(), ImVec2(b1.x - U(14) - U(150), by), ImVec2(U(150), U(28)), screen_a)) {
 					if (v.running) {
@@ -1441,7 +1471,7 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 				const ImVec4 tc = i == section ? Style::kAmber : Mix(Style::kTextDim, Style::kText, h);
 				const float  fs = Px(19);
 				const float  ix = p0.x + U(46) + h * U(5) - (1.0f - ea) * U(20);
-				Ui::SectionIcon(dl, i, ImVec2(ix, y + sh * 0.5f), U(20), C(tc, ea));
+				Ui::SectionIcon(dl, tabs[i].icon, ImVec2(ix, y + sh * 0.5f), U(20), C(tc, ea));
 				dl->PushClipRect(ImVec2(p0.x, y), ImVec2(p0.x + sw, y + sh), true);
 				const ImVec2 ts = Ui::TextSize(Ui::g_fonts.semi, fs, name);
 				Ui::Text(dl, Ui::g_fonts.semi, fs, ImVec2(ix + U(24), y + (sh - ts.y) * 0.5f), C(tc, ea), name);
@@ -1475,15 +1505,33 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 				const float cw = ImGui::GetContentRegionAvail().x;
 				auto&       rows = tabs[section].rows;
 				bool        want_focus = focus_first && !popup_open;
+				float       glide_y = -1e9f, glide_h = 0.0f;
 				for (int i = 0; i < static_cast<int>(rows.size()); i++) {
 					const float ra = screen_a * Ui::EaseOutQuint((sk - 0.035f * i) / 0.32f);
 					const float ox = (1.0f - ra) * U(36) * static_cast<float>(section_dir);
 					bool        hot = false;
 					const bool  me  = want_focus && rows[i].enabled;
 					if (me) want_focus = false;
+					const float row_y = y;
 					if (Ui::ValueRow(rows[i], ImVec2(x + ox, y), cw - U(4), ra, me, &hot)) changed = true;
 					if (hot) hot_row = &rows[i];
 					y = ImGui::GetCursorScreenPos().y;
+					if (hot) {
+						glide_y = row_y;
+						glide_h = y - row_y;
+					}
+				}
+				// (menus-anim) the selection marker glides from row to row (and follows the scroll): a red edge and a soft amber
+				// glow behind the focused / hovered row, eased (Anim) so it slides instead of jumping.
+				if (glide_y > -1e8f) {
+					const float gy = Ui::Anim("##glide_y", glide_y, 20.0f), gh = Ui::Anim("##glide_h", glide_h, 20.0f);
+					const float ga = Ui::Anim("##glide_a", 1.0f, 10.0f) * screen_a;
+					ImDrawList* cdl = ImGui::GetWindowDrawList();
+					cdl->AddRectFilled(ImVec2(x - U(6), gy + U(6)), ImVec2(x - U(2), gy + gh - U(6)), C(Style::kAmber, ga), U(2));
+					cdl->AddRectFilledMultiColor(ImVec2(x - U(2), gy), ImVec2(x + U(60), gy + gh), C(Style::kAmber, 0.08f * ga), C(Style::kAmber, 0.0f),
+					                             C(Style::kAmber, 0.0f), C(Style::kAmber, 0.08f * ga));
+				} else {
+					Ui::Anim("##glide_a", 0.0f, 10.0f);
 				}
 				focus_first = false;
 			}
@@ -1529,7 +1577,12 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 				const float fill = Style::EaseInOut(load_k);
 				Ui::ShadowText(dl, Ui::g_fonts.title, Px(28), ImVec2(bx, by - Px(28) - U(16)), Style::kAmber, screen_a, T("CARGANDO"));
 				dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + bw, by + U(6)), C(Style::kSteelDark, 0.9f));
-				dl->AddRectFilledMultiColor(ImVec2(bx, by), ImVec2(bx + bw * fill, by + U(6)), C(Style::kRed), C(Style::kAmber), C(Style::kAmber), C(Style::kRed));
+				const ImVec4 gd(0.09f, 0.47f, 0.20f, 1.0f), gl(0.35f, 0.87f, 0.44f, 1.0f); // (barra-verde)
+				dl->AddRectFilledMultiColor(ImVec2(bx, by), ImVec2(bx + bw * fill, by + U(6)), C(gd), C(gl), C(gl), C(gd));
+				char pct[16];
+				std::snprintf(pct, sizeof(pct), "%d %%", static_cast<int>(fill * 100.0f + 0.5f));
+				const ImVec2 psz = Ui::TextSize(Ui::g_fonts.semi, Px(20), pct);
+				Ui::Text(dl, Ui::g_fonts.semi, Px(20), ImVec2(bx + bw - psz.x, by - psz.y - U(10)), C(gl, screen_a), pct);
 				Style::Glint(dl, ImVec2(bx, by + U(3)), ImVec2(bx + bw, by + U(3)), fill, screen_a, U(3));
 				Style::Sparks(dl, ImVec2(bx + bw * fill - U(30), by - U(40)), ImVec2(bx + bw * fill + U(30), by + U(10)), screen_a, Ui::g_time, Ui::g_unit * 0.4f, 10, 0);
 				if (load_k >= 1.0f && exit_t < 0.0f) exit_t = Ui::g_time;
@@ -1538,6 +1591,23 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 			}
 		}
 		Ui::g_alpha = 1.0f;
+		{ // (lanzador-f2) the F2 shortcut, top centre: a small steel tag; it glows for a moment after each switch
+			ImDrawList*       dl   = ImGui::GetForegroundDrawList();
+			const char*       what = fullscreen ? T("Modo ventana") : T("Pantalla completa");
+			const float       fs   = Px(15);
+			const ImVec2      ks   = Ui::TextSize(Ui::g_fonts.semi, fs, "F2");
+			const ImVec2      ts   = Ui::TextSize(Ui::g_fonts.text, fs, what);
+			const float       w    = ks.x + ts.x + U(48), h = U(30);
+			const float       in   = EaseOut((Ui::g_time - 0.4f) / 0.6f);
+			const float       glow = 1.0f - Style::Clamp01((Ui::g_time - mode_t) / 1.2f);
+			const ImVec2      b0 {(size.x - w) * 0.5f, U(12) - (1.0f - in) * U(40)}, b1 {b0.x + w, b0.y + h};
+			Style::ChamferFill(dl, b0, b1, U(6), Style::Col(ImVec4(0.04f, 0.04f, 0.045f, 0.80f), in));
+			Style::ChamferStroke(dl, b0, b1, U(6), Style::Col(Mix(Style::kSteelDark, Style::kAmber, glow), in), 1.0f + glow);
+			const ImVec2 k0 {b0.x + U(10), b0.y + U(5)}, k1 {k0.x + ks.x + U(12), b1.y - U(5)};
+			dl->AddRectFilled(k0, k1, Style::Col(Style::kAmber, in), U(3));
+			Ui::Text(dl, Ui::g_fonts.semi, fs, ImVec2(k0.x + U(6), b0.y + (h - ks.y) * 0.5f), Style::Col(Style::kBlack, in), "F2");
+			Ui::Text(dl, Ui::g_fonts.text, fs, ImVec2(k1.x + U(10), b0.y + (h - ts.y) * 0.5f), Style::Col(Style::kText, in), what);
+		}
 		DrawModal(size);
 		popup_prev = popup_open;
 
@@ -2251,7 +2321,7 @@ void Draw(float width, float height) {
 // Rows of the in-game menu: the shared options + the menu's own actions (last tab "Juego").
 std::vector<Tab> InGameTabs() {
 	std::vector<Tab> tabs = BuildTabs(g_settings, g_rt.pc, true);
-	Tab              game {T("Juego"), {}};
+	Tab              game {T("Juego"), {}, 6};
 	if (Libs::Graphics::Fsr3::FrameGen::Active()) {
 		Row fg;
 		fg.label  = T("Frame generation ahora");
@@ -2405,6 +2475,7 @@ bool OnEvent(const SDL_Event& e) {
 	if (e.type == SDL_EVENT_KEY_UP && e.key.key == SDLK_F10) return true;
 	if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
 		const bool down = e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+		if (down) g_pad_seen = PadKindOf(SDL_GetGamepadTypeForID(e.gbutton.which)); // (mandos-tipo) the F1 hints
 		if (e.gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_STICK) g_l3 = down;
 		if (e.gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_STICK) g_r3 = down;
 		if (down && g_l3 && g_r3) {
@@ -2764,8 +2835,10 @@ void Draw(float width, float height, bool precompile_panel) {
 		}
 	}
 	Ui::Text(dl, g_f1_fonts.text, Px(15), ImVec2(p0.x + U(36), p1.y - U(36)), C(Style::kTextDim, 0.85f),
-	         g_drop ? T("Arriba / abajo: elegir   Intro / X: aceptar   Esc / Círculo: cerrar la lista")
-	                : T("Flechas / cruceta: moverse y cambiar   Q E / L1 R1: pestañas   Intro / X: aceptar   Esc / Círculo / F1: volver"),
+	         PadIsXbox() ? (g_drop ? T("Arriba / abajo: elegir   Intro / A: aceptar   Esc / B: cerrar la lista")
+	                               : T("Flechas / cruceta: moverse y cambiar   Q E / LB RB: pestañas   Intro / A: aceptar   Esc / B / F1: volver"))
+	         : g_drop ? T("Arriba / abajo: elegir   Intro / X: aceptar   Esc / Círculo: cerrar la lista")
+	                  : T("Flechas / cruceta: moverse y cambiar   Q E / L1 R1: pestañas   Intro / X: aceptar   Esc / Círculo / F1: volver"),
 	         pw - U(72));
 }
 
@@ -2778,6 +2851,7 @@ void InstallInGameMenu(const Runtime& runtime, const Settings& launched) {
 		std::scoped_lock lock(g_mutex);
 		g_rt       = runtime;
 		g_settings = launched;
+		ApplyPadType(launched);
 		g_launched = launched;
 	}
 	PortHooks::g_hooks = &kHooks;
