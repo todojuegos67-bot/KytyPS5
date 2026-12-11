@@ -826,6 +826,17 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	LOGF("%s phase begin: stage=%s hash=0x%016" PRIx64 " SPIR-V EmitProgram\n",
 	     GetDumpLabel(options), StageName(options.stage), options.shader_hash);
 	auto spirv = Spirv::EmitProgram(ir, options.input_info);
+	if (const char* dir = std::getenv("KYTY_SHADER_DUMP"); dir != nullptr && *dir != '\0' && DumpSelected(options.shader_hash)) {
+		// (12-11d) el SPIR-V que se compila para este programa, <stage>_<hash>.spv (spirv-dis para leerlo)
+		const auto path = std::filesystem::path(dir) / fmt::format("{}_{:016x}.spv", StageName(options.stage), options.shader_hash);
+		std::error_code error;
+		if (!std::filesystem::exists(path, error)) {
+			if (FILE* file = std::fopen(path.string().c_str(), "wb")) {
+				std::fwrite(spirv.data(), sizeof(uint32_t), spirv.size(), file);
+				std::fclose(file);
+			}
+		}
+	}
 	LOGF("%s phase end: stage=%s hash=0x%016" PRIx64 " SPIR-V EmitProgram words=%" PRIu64
 	     " elapsed_ms=%" PRIu64 "\n",
 	     GetDumpLabel(options), StageName(options.stage), options.shader_hash,

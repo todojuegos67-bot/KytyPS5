@@ -128,6 +128,7 @@ static bool NativoLimpio() {
 	return on;
 }
 static std::atomic<uint64_t> g_limpio_skin {0}, g_limpio_anim {0};
+static std::atomic<uint64_t> g_filas_ancla[2] {}; // (12-11d) filas releidas en el ancla: [0] iguales, [1] CAMBIADAS desde el gancho
 // (12-11) KYTY_NATIVO_LIMPIO_AB=1: A/B en la MISMA partida con KYTY_CONVAR_AB (p. ej. "base|KYTY_NATIVO_ON=1"): en las
 // ventanas sin KYTY_NATIVO_ON=1 el gancho deja pasar todo (= juego/emulador, como apagado); [convar-ab] + [ab-mem-gpu]
 // dan ms del render (media, p99, max), GPU (KYTY_TECHO=1), RAM y VRAM de cada ventana.
@@ -1185,6 +1186,8 @@ struct Dib {
 	uint64_t     t_base = 0, t_bytes = 0;
 	uint64_t     vh    = 0; // (12-11, KYTY_SOMBRAS_VERIFICA) shader del juego de este draw y su via (0 estatica, 1 vieja,
 	uint8_t      via   = 0; //  2 reciente, 3 skinning): para decir cual es el primero que difiere
+	uint64_t     fila  = 0; // (12-11d) direccion de la fila de instancia (lista[2] elemento 0): con LIMPIO se RELEE en el
+	bool         cuat  = false; // ancla (hilo de render), cuando el emulador ya leyo la suya para el draw del juego
 };
 // (12-09h) Una textura (T# + S#) que muestrea algun draw de la cascada: buscada una vez por cascada, FIJADA en la cache
 // (SombrasTex::Buscar) hasta que la lista se recicla; su vista se crea al grabar.
@@ -1889,12 +1892,13 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 	if (v2 >= 0) {
 	} else if (cv == CCuat) {
 		uint32_t raw[11];
+		d.fila = obase, d.cuat = true;
 		if (!LeeN(raw, obase, sizeof(raw))) return mal(MInst);
 		std::memcpy(&d.push[0], &raw[0], 12);
 		for (uint32_t q = 0; q < 3; ++q) d.push[4 + q] = HalfAFloat(raw[4 + q]), d.push[8 + q] = HalfAFloat(raw[8 + q]);
 		const uint32_t uno = 1; // (pad.x = 1: modo cuaternion de gpu_rn_sombras.vert)
 		std::memcpy(&d.push[12], &uno, 4);
-	} else if (!LeeN(d.push, obase, 48)) {
+	} else if (d.fila = obase, !LeeN(d.push, obase, 48)) {
 		return mal(MInst);
 	}
 	uint32_t iv1 = 0, m3e0 = 0;
@@ -2192,6 +2196,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 	if (v2 >= 0 || vh == 0x0e82b5e2d42d908bull || vh == 0x4898d9a2e7a51604ull || vh == 0xb25135658f777dccull) NotaDesc(g_nat_vs, vh, vdw); // (12-09k)
 	d.vh  = vh;
 	d.via = static_cast<uint8_t>(modo_v);
+	if (NativoLimpio() && d.v2 < 0 && PielPuraRenderListo()) d.tarde = true; // (12-11d) todo al ancla: filas leidas alli
 	s.dib.push_back(d);
 	if (modo_v == 1) k.anim_vieja_nat.fetch_add(1, std::memory_order_relaxed);
 	if (modo_v == 2) k.anim_rec_nat.fetch_add(1, std::memory_order_relaxed);
@@ -2556,6 +2561,31 @@ bool GrabarTarde(void* p, VkCommandBuffer cb) {
 	bool        hay = false;
 	for (Dib& d: t->dib) {
 		uint64_t b = 0, o = 0;
+		if (d.fila != 0) { // (12-11d) la fila de instancia de AHORA (la que el emulador acaba de usar en el draw del juego)
+			float    f[12] {};
+			uint32_t raw[11] {};
+			bool     ok = false;
+			if (d.cuat) {
+				if ((ok = LeeN(raw, d.fila, sizeof(raw)))) {
+					std::memcpy(&f[0], &raw[0], 12);
+					for (uint32_t q = 0; q < 3; ++q) f[4 + q] = HalfAFloat(raw[4 + q]), f[8 + q] = HalfAFloat(raw[8 + q]);
+				}
+			} else {
+				ok = LeeN(f, d.fila, 48);
+			}
+			if (ok) {
+				bool cambio = false;
+				for (uint32_t q = 0; q < 12; ++q) {
+					if (d.cuat && (q == 3 || q == 7 || q == 11)) continue;
+					if (std::memcmp(&f[q], &d.push[q], 4) != 0) cambio = true, d.push[q] = f[q];
+				}
+				g_filas_ancla[cambio ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+		if (d.t_base == 0) { // (estatica: su VkBuffer de MallasPuras ya fijado)
+			hay = hay || d.vb != VK_NULL_HANDLE;
+			continue;
+		}
 		if (!PielPuraResolverEnRender(d.t_base, d.t_bytes, &b, &o)) {
 			d.vb = VK_NULL_HANDLE;
 			g_tarde_perdidas.fetch_add(1, std::memory_order_relaxed);
@@ -3187,6 +3217,9 @@ void Informe() {
 		            "%llu | copias propias vivas %.1f MB (con LIMPIO tiene que ser 0.0)\n",
 		            NativoLimpio() ? "SI" : "no", static_cast<unsigned long long>(g_limpio_skin.load()),
 		            static_cast<unsigned long long>(g_limpio_anim.load()), static_cast<double>(g_cp.vivos) / 1048576.0);
+		std::printf("[sombras-puras] (12-11d) filas de instancia releidas en el ancla: iguales %llu, CAMBIADAS desde el gancho %llu "
+		            "(cambiadas = el juego reescribio la fila entre su job y el draw: antes el nativo usaba la vieja)\n",
+		            static_cast<unsigned long long>(g_filas_ancla[0].load()), static_cast<unsigned long long>(g_filas_ancla[1].load()));
 	}
 	std::fflush(stdout);
 }
