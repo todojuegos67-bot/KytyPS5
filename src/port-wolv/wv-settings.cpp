@@ -253,7 +253,7 @@ const int    kYesNoCount = 2;
 // (with DisableModelInstances*: black 3D image in the user's logs), 0 = only the game's option 80.
 static int RtOffLevel() {
 	const char* e = std::getenv("KYTY_WOLV_RT_OFF_ALL");
-	return e == nullptr || *e == 0 ? 3 : e[0] == '0' ? 0 : e[0] == '1' ? 1 : e[0] == '2' ? 2 : 3;
+	return e == nullptr || *e == 0 ? 1 : e[0] == '0' ? 0 : e[0] == '1' ? 1 : e[0] == '2' ? 2 : 3;
 }
 static bool RtOffAll() { return RtOffLevel() != 0; }
 
