@@ -130,7 +130,8 @@ static bool NativoLimpio() {
 static std::atomic<uint64_t> g_limpio_skin {0}, g_limpio_anim {0};
 static std::atomic<uint64_t> g_tex_ancla[2][2] {}; // (12-11l) [ruido, recorte][igual, CAMBIADO]
 static std::atomic<bool>     g_tex_ancla_dicho {false};
-static std::atomic<uint64_t> g_rec_ancla[3] {}; // (12-11m) recorte cambiado: misma textura / vista de AHORA puesta / sin vista
+static std::atomic<uint64_t> g_rec_ancla[3] {};
+static std::atomic<uint64_t> g_cam_ancla[2] {}; // (12-11o) camara de la cascada releida en el ancla: igual / CAMBIADA // (12-11m) recorte cambiado: misma textura / vista de AHORA puesta / sin vista
 static std::atomic<uint64_t> g_filas_ancla[2] {}, g_ps_ancla[2] {}, g_est_cache[2] {};
 // (12-11f) KYTY_SOMBRAS_ESTATICA_CACHE (con LIMPIO; 1 por defecto): estaticas con vertices/indices de la cache del emulador
 static std::atomic<uint64_t> g_9c5f_al_juego {0}, g_fade_al_juego {0}, g_ilegible_ancla {0}, g_fade_ancla[2] {}, g_rango_ancla[2] {}, g_ib_ancla[2] {};
@@ -2627,6 +2628,8 @@ struct Tarde {
 	VkImageView                        vista = VK_NULL_HANDLE;
 	uint32_t                           ancho = 0, alto = 0;
 	int                                c     = 0;
+	void*                              cam_cpu = nullptr; // (12-11o) la camara subida al grabar (anillo de rn-envio, mapeado)
+	uint64_t                           cam_src = 0;       //  y su bloque en la RAM del juego (rc[0x20]): se relee en el ancla
 	// (12-11k, KYTY_SOMBRAS_HILO=1) lo que el ancla relee, fotografiado al ENVIAR la DCB (hilo del juego)
 	struct Foto {
 		bool     fila = false, ps = false, rango = false, ib = false;
@@ -2736,6 +2739,16 @@ bool GrabarTarde(void* p, VkCommandBuffer cb) {
 			g_hilo_pend.erase(std::remove(g_hilo_pend.begin(), g_hilo_pend.end(), t), g_hilo_pend.end());
 		}
 		CompararFoto(t);
+	}
+	if (t->cam_cpu != nullptr && t->cam_src != 0) {
+		// (12-11o) la vista de la cascada de AHORA: el DMA del juego (0x9131c0 en 0xa047de) la copia al bufer fijo de la GPU
+		// al ejecutarse la DCB, antes de este ancla; el nativo la habia copiado al anotar (hilo del juego)
+		alignas(16) uint8_t cam[0x720];
+		if (LeeN(cam, t->cam_src, sizeof(cam))) {
+			const bool c = std::memcmp(cam, t->cam_cpu, sizeof(cam)) != 0;
+			g_cam_ancla[c ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+			if (c) std::memcpy(t->cam_cpu, cam, sizeof(cam));
+		}
 	}
 	for (Dib& d: t->dib) {
 		uint64_t b = 0, o = 0;
@@ -3204,6 +3217,7 @@ RnEnvio::Lista* GrabarLista(Cas& s) {
 			ta->vista = vista;
 			ta->ancho = dst.ancho, ta->alto = dst.alto;
 			ta->c     = s.c;
+			ta->cam_cpu = cam.cpu, ta->cam_src = bloque;
 		}
 		ta->dib.push_back(d);
 		VkDescriptorImageInfo ii[2] {};
@@ -3508,6 +3522,8 @@ void Informe() {
 			            static_cast<double>(g_hilo_ns_lectura.load()) / 1e6, C(0, 0), C(0, 1), C(1, 0), C(1, 1), C(2, 0), C(2, 1), C(3, 0),
 			            C(3, 1));
 		}
+		std::printf("[sombras-puras] (12-11o) camara de la cascada (rc[0x20], 0x720 B) releida en el ancla: igual %llu / CAMBIADA %llu\n",
+		            static_cast<unsigned long long>(g_cam_ancla[0].load()), static_cast<unsigned long long>(g_cam_ancla[1].load()));
 		std::printf("[sombras-puras] (12-11m) T# del recorte cambiado en el ancla: misma textura %llu | otra, con la vista de AHORA %llu | "
 		            "otra SIN vista publicada (queda la del anotar; tiene que ser ~0) %llu\n",
 		            static_cast<unsigned long long>(g_rec_ancla[0].load()), static_cast<unsigned long long>(g_rec_ancla[1].load()),
