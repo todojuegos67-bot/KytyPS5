@@ -181,16 +181,16 @@ struct RtField {
 	bool        backup; // also in the saved copy 0x0bec3ac8
 	const char* name;
 	bool        write = true; // false: only logged (Ghidra: redundant or not proven safe)
-	int         level = 1;    // written from this KYTY_WOLV_RT_OFF_ALL level up (1 = Ray tracing = No, 2 = aggressive)
+	uint8_t     levels = 0x1e; // bit n: written at KYTY_WOLV_RT_OFF_ALL = n (1 safe, 2 aggressive, 3 complete, 4 kill switch)
 };
 constexpr uint64_t kViewSettings = 0x0beab428, kViewSettingsSaved = 0x0bec3ac8;
 constexpr RtField  kRtFields[] = {
     {0x0e5, 1, false, "SinRayTracing (vista +0x0e5, solo lectura)", false},
-    {0x3f3, 1, false, "SinRayTracing2 (vista +0x3f3, solo lectura)", false},
+    {0x3f3, 1, true, "SinRayTracing2 (+0x3f3, solo nivel 4)", true, 0x10},
     {0x3d0, 0, true, "RTAO (+0x3d0; GenerateRTAO 0x3cdda70)"},
     {0x421, 0, true, "ReflejosRT (+0x421; SSR 0x3d18650 en su lugar)"},
-    {0x44e, 0, true, "EfectoRT +0x44e (solo nivel 2)", true, 2},
-    {0x464, 0, true, "EfectoRT +0x464 (solo nivel 2)", true, 2},
+    {0x44e, 0, true, "EfectoRT +0x44e (niveles 2-3)", true, 0x0c},
+    {0x464, 0, true, "EfectoRT +0x464 (niveles 2-3)", true, 0x0c},
     {0x501, 0, true, "+0x501 (no es RT probado, solo lectura)", false},
     {0x3ef, 1, false, "SombrasRT apagadas (+0x3ef, solo lectura)", false},
 };
@@ -219,6 +219,16 @@ constexpr size_t kRtCount = sizeof(kRtFields) / sizeof(kRtFields[0]);
 // not write them.
 // Level 1 (old Ray tracing = No): only RT reflections +0x421 (the game's SSR 0x3d18650 takes over) and RTAO
 // +0x3d0 (SSAO); +0x44e/+0x464 and the BVH stay as the game has them. Level 2 = the old "everything" (black image).
+// 11/12 Ghidra (black image of levels 2/3): +0x464 is already 0 in Performance, so level 3 vs level 1 = only +0x44e.
+// +0x44e is not only an OR term: alone (behind +0x3f1 0xbeab819, NOT +0x3f3/+0x0e5) it gates the game's local-light list
+// 0xbdfaf80/0xbdfaf88/0xbdfaf8c/0xbdfafa0: per-frame reset/build 0x3f11bf4, per-light add FUN_03ed8450 (0x3ed847f,
+// called for lights with type&3==1 from 0x3eda010), list walk FUN_03ed9640 (0x3ed966c, from 0x3d76aa8), lighting mode
+// passed to FUN_03edb4f0 (0x3ee4424: 1 = no list, 3 = list), and 0x3d2a841. With +0x44e = 0 the local lights never
+// reach the lighting -> only sky/fog lit (the user's night jungle capture). Level 4 keeps +0x44e/+0x464 as the game has
+// them and kills RT with +0x3f3 (0xbeab81b, render 0xbea2d33): its only readers are the "scene needs RT" test (20 refs:
+// 0x251b9fe ... 0x46b2820, no BVH/TLAS, RT jobs return) and the RT jobs' own early-outs (21 render refs: 0x3d173af,
+// 0x3d1867c, 0x3edbaf3, 0x3ee83c4, 0x41437e9 ...); no writer in the code (only static init/memcpy) -> the game never
+// fights it. +0x3d0/+0x421 at 0 as level 1 (SSR/SSAO).
 int      g_rt_off = -1; // -1 not asked, 0 back to the game's values, 1 RT = No (safe set), 2 aggressive, 3 = 2 without DisableModelInstances
 uint8_t  g_rt_orig[kRtCount][2] {};
 bool     g_rt_saved = false;
@@ -256,7 +266,7 @@ void TakeRt(std::vector<Target>* v) {
 			}
 		}
 		if (it->name == "RT.ApagarTodo") {
-			g_rt_off = it->value == "3" ? 3 : it->value == "2" ? 2 : BoolValue(it->value);
+			g_rt_off = it->value == "4" ? 4 : it->value == "3" ? 3 : it->value == "2" ? 2 : BoolValue(it->value);
 			it       = v->erase(it);
 		} else {
 			++it;
@@ -282,7 +292,7 @@ void ImposeRt(double t, bool enforce, bool snapshot) {
 		const auto&   f    = kRtFields[i];
 		uint8_t       now  = 0;
 		if (!Get(g + f.off, &now)) continue;
-		const bool    mine = f.write && (g_rt_off == 0 || g_rt_off >= f.level);
+		const bool    mine = f.write && (g_rt_off == 0 || (f.levels >> g_rt_off & 1));
 		const uint8_t want = !mine ? now : g_rt_off >= 1 ? f.value : g_rt_orig[i][0];
 		char item[128];
 		std::snprintf(item, sizeof(item), "%s%s=%u", all.empty() ? "" : "; ", f.name, want);
@@ -309,7 +319,8 @@ void ImposeRt(double t, bool enforce, bool snapshot) {
 	}
 	if (snapshot)
 		std::fprintf(stderr, "[rt] %s: %s (t=%.0f)\n",
-		             g_rt_off == 3   ? "apagado COMPLETO (KYTY_WOLV_RT_OFF_ALL=3, por defecto: +0x421 +0x44e +0x464 +0x3d0 a 0 -> sin BVH/TLAS ni pases RT; SSR/SSAO/mapas de sombras/sondas del juego; DisableModelInstances sin tocar)"
+		             g_rt_off == 4   ? "apagado nivel 4 (KYTY_WOLV_RT_OFF_ALL=4: +0x3f3=1 sin BVH/TLAS ni pases RT; +0x44e/+0x464 del juego para la lista de luces; +0x421/+0x3d0 a 0 -> SSR/SSAO)"
+		             : g_rt_off == 3 ? "apagado COMPLETO (KYTY_WOLV_RT_OFF_ALL=3, por defecto: +0x421 +0x44e +0x464 +0x3d0 a 0 -> sin BVH/TLAS ni pases RT; SSR/SSAO/mapas de sombras/sondas del juego; DisableModelInstances sin tocar)"
 		             : g_rt_off == 2 ? "apagado AGRESIVO (KYTY_WOLV_RT_OFF_ALL=2: +0x421 +0x44e +0x464 +0x3d0 y sin instancias BVH)"
 		             : g_rt_off == 1 ? "apagado seguro (KYTY_WOLV_RT_OFF_ALL=1: reflejos RT +0x421 -> SSR, RTAO +0x3d0 -> SSAO; resto del juego)"
 		                             : "encendido (valores del juego)", all.c_str(), t);
