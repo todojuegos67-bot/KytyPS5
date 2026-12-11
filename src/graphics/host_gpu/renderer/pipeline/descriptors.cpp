@@ -5822,10 +5822,11 @@ void RenderExecutor::PushDescriptorsDelta(const CommandRecorder& recorder, vk::P
 // the scheduler's state serial; a new command buffer moves the tick and the command serial.
 bool DrawPushDeltaEnabled() {
 	static const bool enabled = [] {
-		// medir-todo-5 (6e238b3): tormentas de fallos de lectura (hasta 1,63 M/s frente a 144 K/s max en
-		// medir-todo-4) y 72 fotogramas >=300 ms; apagado por defecto hasta aislarlo (=1 lo enciende).
+		// Encendido otra vez por defecto (=0 lo apaga): la tormenta de fallos de lectura de medir-todo-5
+		// era la lectura limpia (KYTY_CLEANREAD_LIFT, 0b13aa1), no esto. La base se invalida con cada
+		// pipeline de computo, grabacion en bruto, command buffer nuevo o layout distinto.
 		const char* value = std::getenv("KYTY_DRAW_PUSH_DELTA");
-		return value != nullptr && value[0] == '1';
+		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;
 }
