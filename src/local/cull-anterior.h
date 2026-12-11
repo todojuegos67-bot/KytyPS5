@@ -56,7 +56,7 @@ namespace CullAnterior {
 }
 [[nodiscard]] inline bool On() noexcept {
 	static const bool on = [] {
-		const bool r = Env1("KYTY_CULL_ANTERIOR");
+		const bool r = false; // (12-11) quitado del todo: el usuario no quiere nada del culling (antes Env1("KYTY_CULL_ANTERIOR"))
 		if (r) {
 			std::printf("[cull-anterior] v3 KYTY_CULL_ANTERIOR=1: ruta A de 0xa1f290, en fotogramas alternos, con la copia de los "
 			            "bits del fotograma anterior (sin esperar a la GPU). A/B=%d, verifica=%d. Linea [cull-anterior] cada 30 s.\n",
