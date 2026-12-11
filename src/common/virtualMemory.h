@@ -23,6 +23,11 @@ inline bool IsExecute(Mode mode) {
 	        mode == Mode::ExecuteReadWrite);
 }
 
+// Whether this run weaves (the emulator's Weave::Predicted), told before the first Init: Linux's write watch takes its
+// weave defaults from it (KYTY_UFFD_WP, KYTY_UFFD_MINOR: sysLinuxVirtual.cpp WriteWatchInit). Untold: false.
+void SetWeaveAsked(bool asked);
+[[nodiscard]] bool WeaveAsked();
+
 void Init();
 
 uint64_t Alloc(uint64_t address, uint64_t size, Mode mode);
@@ -50,7 +55,8 @@ void WriteWatchUnmapped(uint64_t address, uint64_t size);
 // (Linux, KYTY_UFFD_MINOR=1 or 2: sysLinuxVirtual.cpp); elsewhere nothing changes.
 void ZapNoAccess(bool on);
 // Whether ProtectWriteWatch's write watch is a userfaultfd write protection: Linux with KYTY_UFFD_WP=1, or unset in the
-// Steam Deck build or with KYTY_WEAVE=1 (sysLinuxVirtual.cpp WriteWatchInit), and userfaultfd available. False elsewhere.
+// Steam Deck build or where the weave runs (WeaveAsked; sysLinuxVirtual.cpp WriteWatchInit), and userfaultfd available.
+// False elsewhere.
 [[nodiscard]] bool WriteWatchByUffd();
 
 } // namespace VirtualMemory

@@ -29,6 +29,7 @@
 #include "live-counters.h"
 #include "live-switch.h"
 #include "local-platform.h"
+#include "speculation-ram-gate.h"
 #include "spin-gate.h"
 #include "weave-parcel.h"
 
@@ -60,7 +61,8 @@ volatile std::atomic_uint32_t kyty_local_weave_workers {0};
 volatile std::atomic_uint32_t kyty_local_weave_calls {128};
 
 // (Read only: the weave stands down while mode 4 runs, and needs the scout.)
-extern volatile std::atomic_uint32_t kyty_local_speculate_mode; // KYTY_SPECULATE
+extern volatile std::atomic_uint32_t kyty_local_speculate_mode;    // KYTY_SPECULATE
+extern volatile std::atomic_uint32_t kyty_local_speculate_threads; // KYTY_SPECULATE_THREADS
 extern volatile std::atomic_uint32_t kyty_local_scout_mode;     // KYTY_SCOUT (graphics/guest_gpu/scout.cpp)
 #if defined(KYTY_LOCAL_VULKAN_RECORDING)
 extern volatile std::atomic_uint32_t kyty_local_vulkan_recording_mode; // KYTY_VULKAN_RECORDING
@@ -449,9 +451,53 @@ void StandDown(const char* line) {
 	std::fflush(stdout);
 }
 
+// The logical CPUs on the performance cores the process may run on (where the classes are not known, every core
+// counts), counted before any core is kept.
+uint32_t PerformanceCpus() {
+	uint32_t cores = 0, performance = 0, logical = 0;
+	LocalPlatform::CoreCounts(cores, performance, logical);
+	return performance != 0 ? performance : logical != 0 ? logical : std::thread::hardware_concurrency();
+}
+
+// The workers the performance cores spare after the GPU thread's core, the recording and upload workers, the reader and
+// the game's threads: their logical CPUs less 8, at most 8 (8 on a 16-thread CPU, 4 on a 6-core with SMT). Under 2 the
+// weave stands down.
+uint32_t AutoWorkers(uint32_t cpus) {
+	return cpus > 8 ? std::min(MaxWorkers, cpus - 8) : 0;
+}
+
 } // namespace
 
 // --- Start-up ---
+
+// The start gates, in ApplyStartGates' order (keep the two in step: Predicted reads the environment where the switches
+// are not read yet; ApplyStartGates reads them, says why it stands down and acts).
+bool Predicted() {
+	const auto value = [](const char* name, uint32_t fallback) -> uint64_t {
+		const char* text = std::getenv(name);
+		return text != nullptr && *text != '\0' ? std::strtoull(text, nullptr, 10) : fallback;
+	};
+	const auto now = [](const volatile std::atomic_uint32_t& value) { return value.load(std::memory_order_relaxed); };
+	if (value("KYTY_WEAVE", now(kyty_local_weave_mode)) == 0) return false;
+#if !defined(KYTY_LOCAL_VULKAN_RECORDING)
+	return false;
+#else
+	// (Mode 4 asked: the weave stands down, unless mode 4 stands down itself, for memory or for the CPUs its threads need,
+	// as InitializePerformanceSwitches decides.)
+	if (value("KYTY_SPECULATE", now(kyty_local_speculate_mode)) != 0) {
+		const char* named   = std::getenv("KYTY_SPECULATE_CPUS");
+		const auto  cpus    = LocalPlatform::PerformanceLogicalCpus();
+		const auto  threads = value("KYTY_SPECULATE_THREADS", now(kyty_local_speculate_threads));
+		const bool  few     = (named == nullptr || *named == '\0') && cpus != 0 && cpus < 3u + threads + 2u;
+		if (!SpeculationRamGate::StandsDown() && !few) return false;
+	}
+	if (value("KYTY_WEAVE_WORKERS", now(kyty_local_weave_workers)) == 0 && AutoWorkers(PerformanceCpus()) < 2) return false;
+	return value("KYTY_SCOUT", now(kyty_local_scout_mode)) != 0 &&
+	       value("KYTY_VULKAN_RECORDING", now(kyty_local_vulkan_recording_mode)) != 0 &&
+	       value("KYTY_TABLE_XPR", now(kyty_local_table_xpr_mode)) != 0 &&
+	       value("KYTY_NATIVE_XPR", now(kyty_local_native_xpr_mode)) != 0;
+#endif
+}
 
 void ApplyStartGates() {
 	if (kyty_local_weave_mode.load(std::memory_order_relaxed) == 0) return;
@@ -461,27 +507,19 @@ void ApplyStartGates() {
 #else
 	// One parallel path at a time: mode 4 wins, as the weave may not write its switch.
 	if (kyty_local_speculate_mode.load(std::memory_order_relaxed) != 0) {
-		StandDown("Weave: KYTY_WEAVE=1 stands down: KYTY_SPECULATE=4 is on (one parallel path at a time).");
+		StandDown("Weave: stands down: KYTY_SPECULATE=4 is on (one parallel path at a time).");
 		return;
 	}
-	// The logical CPUs on the performance cores the process may run on, counted before any core is kept: the worker
-	// count reads them, and UploadCpuFallback, with KYTY_WEAVE_WORKERS set too.
-	uint32_t cores = 0, performance = 0, logical = 0;
-	LocalPlatform::CoreCounts(cores, performance, logical);
-	g_cpus = performance != 0 ? performance
-	         : logical != 0   ? logical
-	                          : std::thread::hardware_concurrency();
-	// The workers: KYTY_WEAVE_WORKERS, or as many as the performance cores spare after the GPU thread's core, the
-	// recording and upload workers, the reader and the game's threads: their logical CPUs less 8, at most 8 (8 on a
-	// 16-thread CPU, 4 on a 6-core with SMT). Under 2 the weave stands down; a count set lifts the check. Where the
-	// classes are not known every core counts.
+	// The worker count reads the CPUs, and UploadCpuFallback, with KYTY_WEAVE_WORKERS set too.
+	g_cpus = PerformanceCpus();
+	// The workers: KYTY_WEAVE_WORKERS, or AutoWorkers; a count set lifts the check.
 	uint32_t workers = kyty_local_weave_workers.load(std::memory_order_relaxed);
 	if (workers == 0) {
-		workers = g_cpus > 8 ? std::min(MaxWorkers, g_cpus - 8) : 0;
+		workers = AutoWorkers(g_cpus);
 		if (workers < 2) {
 			kyty_local_weave_mode.store(0, std::memory_order_relaxed);
 			std::printf(
-			    "Weave: KYTY_WEAVE=1 stands down: %u logical CPUs on the performance cores, under the 10 it needs "
+			    "Weave: stands down: %u logical CPUs on the performance cores, under the 10 it needs "
 			    "(KYTY_WEAVE_WORKERS lifts the check). This run stays in mode 0.\n",
 			    g_cpus);
 			std::fflush(stdout);

@@ -61,6 +61,11 @@ inline constexpr uint32_t UploadCpuMinCpus = 12;
 // InitializePerformanceSwitches, after mode 4's gates: the stand-downs (each one line; the run stays in mode 0, and
 // kyty_local_weave_mode is 0 after one) and the worker count.
 void ApplyStartGates();
+// Whether ApplyStartGates will let the weave run, from the environment and the CPUs, for what is decided before the
+// switches are read: Linux's write watch (main, VirtualMemory::SetWeaveAsked) and the Vulkan device's extensions. A
+// start that fails later, at queue 0's first draw (Start), is not foreseen. KYTY_SPECULATE set stands it down unless
+// mode 4 stands down itself (its memory and CPU gates, as InitializePerformanceSwitches applies them).
+[[nodiscard]] bool Predicted();
 // What an unset KYTY_RENDER_CORE stands for (KeepRenderCoreAlone's fallback; the start line names it): "auto" while
 // the weave stays up after its gates (the GPU thread's core kept for it), else null.
 [[nodiscard]] const char* RenderCoreFallback() noexcept;

@@ -110,13 +110,11 @@ static int OpenUffd(uint64_t features) {
 	return fd;
 }
 
-// KYTY_WEAVE=1 without KYTY_SPECULATE=4 (which the weave stands down for), as performance-switches.h reads them; read
-// here, before any guest memory is mapped, so before the weave's own start gates (Weave::ApplyStartGates).
+// The weave will run: its start gates as main foresaw them (Weave::Predicted, VirtualMemory::SetWeaveAsked) before any
+// guest memory is mapped, so before the gates themselves (Weave::ApplyStartGates). A weave they turn away runs mode 0 with
+// mprotect, as upstream's.
 static bool WeaveAsked() {
-	const char* weave     = std::getenv("KYTY_WEAVE");
-	const char* speculate = std::getenv("KYTY_SPECULATE");
-	return weave != nullptr && std::strtoul(weave, nullptr, 10) != 0 &&
-	       (speculate == nullptr || std::strtoul(speculate, nullptr, 10) == 0);
+	return VirtualMemory::WeaveAsked();
 }
 
 static void WriteWatchInit() {
@@ -133,7 +131,7 @@ static void WriteWatchInit() {
 	if (value == nullptr || value[0] == '\0') value = "1";
 	if (minor == nullptr || minor[0] == '\0') minor = "1";
 #else
-	// On by default with the weave (KYTY_WEAVE=1; KYTY_UFFD_WP=0: mprotect). There the game threads' write faults, the
+	// On by default where the weave runs (WeaveAsked; KYTY_UFFD_WP=0: mprotect). There the game threads' write faults, the
 	// upload worker's re-arms and the GPU thread made ~1,600 mprotect calls a frame, each taking the process's memory-map
 	// lock to write: they queued there, a write fault's call slept a few hundred us now and then while it held the
 	// trackers' region lock and the texture cache's lock, and the weave's workers, turned away by that lock, left their

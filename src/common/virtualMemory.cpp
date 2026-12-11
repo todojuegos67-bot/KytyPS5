@@ -2,6 +2,8 @@
 
 #include "common/platform/sysVirtual.h"
 
+#include <atomic>
+
 namespace Common {
 
 namespace VirtualMemory {
@@ -72,6 +74,16 @@ void WriteWatchUnmapped(uint64_t address, uint64_t size) {
 
 bool WriteWatchByUffd() {
 	return SysVirtualWriteWatchByUffd();
+}
+
+static std::atomic<bool> g_weave_asked {false};
+
+void SetWeaveAsked(bool asked) {
+	g_weave_asked.store(asked, std::memory_order_relaxed);
+}
+
+bool WeaveAsked() {
+	return g_weave_asked.load(std::memory_order_relaxed);
 }
 
 void ZapNoAccess(bool on) {

@@ -12,6 +12,7 @@
 #include "kytyGitVersion.h"
 #include "local-platform.h"
 #include "speculation-ram-gate.h"
+#include "weave.h"
 
 #include <atomic>
 #include <charconv>
@@ -466,6 +467,8 @@ int main(int argc, char* argv[]) {
 		setenv("RADV_PERFTEST", "transfer_queue", 0);
 	}
 #endif
+	// (Before the first Init: Linux's write watch takes its weave defaults from it.)
+	VirtualMemory::SetWeaveAsked(Weave::Predicted());
 	VirtualMemory::Init();
 	InitializeThreads();
 	// KYTY_ALLOC_TRACE=<sizes> (diagnostics, e.g. "112,64,16-256" or "1048576-33554432;2888": ',' or ';' between, sizes
