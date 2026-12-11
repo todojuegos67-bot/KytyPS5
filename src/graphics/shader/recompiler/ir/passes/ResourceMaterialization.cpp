@@ -1634,8 +1634,12 @@ bool GpuSizedAtomicEnabled(uint64_t shader_hash) {
 bool ExtentsNoWaitShader(uint64_t shader_hash) {
 	static const std::vector<uint64_t> shaders = [] {
 		std::vector<uint64_t> result;
-		const char*           value = std::getenv("KYTY_SRT_EXTENTS_NO_WAIT_SHADERS");
-		if (value == nullptr) return result;
+		// Default (2026-12-11, medir-todo-8): CS 06544f382c6b0850 waited ~31x/s for 4 GPU-written
+		// bytes only to narrow its write extent; the whole-buffer fallback needs no wait.
+		// KYTY_SRT_EXTENTS_NO_WAIT_SHADERS=0 turns the default off; a list replaces it.
+		const char* value = std::getenv("KYTY_SRT_EXTENTS_NO_WAIT_SHADERS");
+		if (value == nullptr) value = "06544f382c6b0850";
+		if (value[0] == '0' && value[1] == '\0') return result;
 		const std::string list = value;
 		size_t            at   = 0;
 		while (at < list.size()) {
