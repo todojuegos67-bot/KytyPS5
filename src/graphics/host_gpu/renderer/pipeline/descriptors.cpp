@@ -2998,7 +2998,7 @@ void DescriptorSetBuilderMt::Recycle(uint64_t completed_tick) {
 	}
 	// (vram-driver, 12-11) Los pools libres no crecen sin fin: un pico (carga) dejaba los suyos vivos toda la partida.
 	// Se guardan 4 de reserva; el resto se destruye (ya reiniciados y sin uso en la GPU: no hay tiron ni riesgo).
-	while (m_free.size() > 4) {
+	while (VramDrv::DestruirPools() && m_free.size() > 4) {
 		device.destroyDescriptorPool(m_free.back(), nullptr);
 		m_free.pop_back();
 		VramDrv::g_desc_pools.fetch_sub(1, std::memory_order_relaxed);

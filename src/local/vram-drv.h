@@ -69,6 +69,8 @@ inline void Add(int cat, bool local, int64_t bytes, int64_t count) {
 // (vram-driver, 12-11) Objetos del driver que el emulador crea (no pasan por vkAllocateMemory): pools de descriptores.
 inline std::atomic<int64_t> g_desc_pools {0};
 inline std::atomic<int64_t> g_desc_pools_destruidos {0};
+// (12-11) Destruir pools de descriptores sobrantes: APAGADO por defecto (sospechoso de los fallos graficos de hoy); KYTY_DESTRUIR_POOLS=1 lo enciende.
+inline bool DestruirPools() { static const bool r = [] { const char* v = std::getenv("KYTY_DESTRUIR_POOLS"); return v != nullptr && v[0] == '1'; }(); return r; }
 
 // Recolector: edad minima (fotogramas sin usarse) para expulsar con el techo propio; nunca por debajo de InUseTicks.
 constexpr uint64_t InUseTicks = 8;   // ni lo del fotograma actual ni lo de las tablas (TouchTicks 8)

@@ -51,7 +51,7 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout) {
 		EXIT_IF(m_graphics.device.resetDescriptorPool(m_current_pool, {}) != vk::Result::eSuccess);
 		// (vram-driver, 12-11) Tras un pico (carga) la cola no se queda con todos sus pools: los terminados de sobra
 		// (mas de 8 en cola) se destruyen; la GPU ya no los usa (tick libre), asi que no hay espera ni tiron.
-		while (m_pending_pools.size() > 8 && m_master_semaphore.IsFree(m_pending_pools.front().second)) {
+		while (VramDrv::DestruirPools() && m_pending_pools.size() > 8 && m_master_semaphore.IsFree(m_pending_pools.front().second)) {
 			m_graphics.device.destroyDescriptorPool(m_pending_pools.front().first, nullptr);
 			m_pending_pools.pop_front();
 			VramDrv::g_desc_pools.fetch_sub(1, std::memory_order_relaxed);
