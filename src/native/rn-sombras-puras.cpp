@@ -48,7 +48,6 @@
 // prueba y escritura de profundidad con GREATER_OR_EQUAL y viewport (0, alto, ancho, -alto) [0, 1] (log
 // 20261209-060417-412, [rn-sombras-px] "op 6 ... viewport 0 1024 1024 -1024"); pares {registro, valor} del objeto de
 // profundidad (si no estan, "sin destino": todo al juego).
-#include "local/parpadeo-detector.h"
 #include "kernel/memory.h"
 #include "local/mallas-puras.h"
 #include "local/parpadeo6.h"
@@ -3045,7 +3044,6 @@ KYTY_SYSV_ABI void Gancho(int64_t* rc) {
 		} else {
 			k.anclas_mal.fetch_add(1, std::memory_order_relaxed);
 			g_es.cascada_n.fetch_add(1, std::memory_order_relaxed);
-			ParpadeoDetector::Marca(ParpadeoDetector::SombrasCascada);
 			g_es.cascada_draws.fetch_add(s.dib.size(), std::memory_order_relaxed);
 			const uint64_t td = RnEnvio::AhoraNs();
 			DevolverAlJuego(s, rc, c);

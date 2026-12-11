@@ -1,4 +1,3 @@
-#include "local/parpadeo-detector.h"
 #include "local/obtain-rapido.h"
 #include "local/piel-sombras.h" // (12-09f: salidas de skinning leidas por las sombras nativas)
 #include "local/faltas-reciclado.h" // (sync3)
@@ -7708,7 +7707,6 @@ void BufferCache::MundoRetiroPass(uint64_t tick) {
 		uint64_t n = 0, bytes = 0, viejos = 0, vb = 0, vg = 0, vbda = 0;
 		censo(e.cambio_tick, &n, &bytes, &viejos, &vb, &vg, &vbda);
 		const auto& c = MundoRetiro::g_mundo_actual;
-		ParpadeoDetector::Marca(ParpadeoDetector::MundoCambio);
 		std::printf("[mundo-retiro] cambio de mundo n.o %u (flip %llu): bufferes vigilados %llu (%llu MiB); del mundo que se va "
 		            "retirados %llu limpios (%llu MiB) + %llu con bytes de la GPU (%llu MiB, %llu MiB descargados), de ellos bda_read "
 		            "%llu (%llu MiB); se quedan sin uso desde el cambio anterior %llu (%llu MiB: bda_read %llu, con bytes de la GPU "

@@ -43,7 +43,6 @@
 #include "local/parpadeo5.h" // (parpadeo5: KYTY_PARPADEO5)
 #include "local/f0-measure.h" // (pico-causa)
 #include "local/cull-anterior.h" // (cull-anterior)
-#include "local/parpadeo-detector.h"
 #include "local/parpadeo6.h" // (parpadeo6: KYTY_PARPADEO6)
 #include "local/parpadeo8.h" // (parpadeo8, w21: lecturas peligrosas de los bits; KYTY_PARPADEO8)
 #include "local/parpadeo7.h" // (parpadeo7: KYTY_PARPADEO7)
@@ -2265,8 +2264,6 @@ bool CullAnteriorServir(CullAnterior::Entry& e, CullAnterior::Cnt& c, uint64_t r
 	e.last_served = true;
 	CullAnterior::NoteShown(e, c, copy, words);
 	c.served.fetch_add(1, std::memory_order_relaxed);
-	ParpadeoDetector::Marca(ParpadeoDetector::CullServido);
-	if (words >= 64) ParpadeoDetector::Marca(ParpadeoDetector::CullGrandes);
 	*served_copy = copy;
 	return true;
 }

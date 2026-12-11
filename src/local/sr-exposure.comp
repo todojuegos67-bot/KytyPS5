@@ -19,18 +19,11 @@ layout(set = 0, binding = 3, std430) buffer State {
     uint  jumps;   // frames whose value is more than 1.5x away from the last good one (counted only)
     float min_seen;
     float max_seen;
-    uint  pad0;
-    uint  pad1;
-    // (12-11, parpadeo-detector) 16 ranuras (fotograma % 16): suma de luminancia (x512) y muestras por cuadrante, la
-    // exposicion usada. 1 muestra por grupo de 8x8 (su invocacion 0,0), un atomico por grupo. La CPU pone la ranura a 0
-    // antes de grabar el fotograma y la lee 8 fotogramas despues.
-    uint  slots[16 * 12];
 } state;
 layout(push_constant) uniform Parameters {
     uint width;
     uint height;
     uint index;
-    uint slot; // (parpadeo-detector) ranura de este fotograma; 0xffffffff: sin medir
 } parameters;
 void main() {
     const ivec2 p     = ivec2(gl_GlobalInvocationID.xy);
@@ -50,14 +43,5 @@ void main() {
         }
     }
     if (p.x >= int(parameters.width) || p.y >= int(parameters.height)) return;
-    const vec3 color = texelFetch(source, p, 0).rgb * scale;
-    imageStore(target, p, vec4(color, 1.0));
-    if (parameters.slot < 16u && gl_LocalInvocationID.x == 0u && gl_LocalInvocationID.y == 0u) {
-        const uint  base = parameters.slot * 12u;
-        const float luma = clamp(dot(color, vec3(0.2126, 0.7152, 0.0722)), 0.0, 64.0);
-        const uint  q    = (uint(p.x) * 2u >= parameters.width ? 1u : 0u) + (uint(p.y) * 2u >= parameters.height ? 2u : 0u);
-        atomicAdd(state.slots[base + q], uint(luma * 512.0));
-        atomicAdd(state.slots[base + 4u + q], 1u);
-        if (first) state.slots[base + 8u] = floatBitsToUint(scale);
-    }
+    imageStore(target, p, vec4(texelFetch(source, p, 0).rgb * scale, 1.0));
 }

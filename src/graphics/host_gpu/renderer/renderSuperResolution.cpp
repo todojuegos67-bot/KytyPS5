@@ -20,7 +20,6 @@
 #include "common/assert.h"
 #include "frame-gen.h"
 #include "gpu_tiler_shaders/sr_exposure_spv.h"
-#include "local/parpadeo-detector.h"
 #include "speculation-state.h"
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
 #include "vulkan-recording.h"
@@ -28,7 +27,6 @@
 
 #include <cstdlib>
 #include <chrono>
-#include <ctime>
 #include <string>
 #include <algorithm>
 #include <array>
@@ -73,129 +71,6 @@ inline std::atomic<uint64_t> g_sin_bufer {0}, g_sin_ranura {0}, g_fotogramas {0}
 inline int64_t               g_ultimo = 0;
 } // namespace SrExposicion
 
-// (12-11, parpadeo-detector) local/parpadeo-detector.h: la luminancia que sr-exposure.comp suma por cuadrante en la ranura
-// del fotograma, leida 8 fotogramas despues (ya hecho en la GPU); un fotograma que se aparta del anterior y del siguiente
-// sale con las causas de su fotograma (diferencia de los contadores entre su grabacion y la del anterior).
-namespace Detector {
-constexpr uint32_t Slots = 16, Lag = 8, Words = 12, Base = 16; // ranuras desde la palabra 16 (64 bytes)
-struct Foto {
-	uint64_t n = 0;
-	int64_t  ms = 0; // hora local en ms del dia
-	uint64_t c[ParpadeoDetector::NCausas] {};
-	int      tex = 0;
-	bool     atasco = false, valido = false;
-	float    lum = 0.0f, q[4] {}, expo = 0.0f;
-};
-struct Estado {
-	Foto     ring[Slots];
-	Foto     h[3]; // los 3 ultimos leidos: h[1] es el que se juzga (h[0] anterior, h[2] siguiente)
-	uint32_t hn = 0;
-	uint64_t medidos = 0, oscuros = 0, claros = 0, con_cull = 0, ult_med = 0, ult_osc = 0, ult_cla = 0;
-	double   suma = 0.0;
-	int64_t  ult_resumen = 0;
-};
-inline Estado& E() {
-	static Estado e;
-	return e;
-}
-inline int64_t HoraMs() {
-	const auto now  = std::chrono::system_clock::now();
-	const auto tt   = std::chrono::system_clock::to_time_t(now);
-	std::tm    tm_l {};
-#if defined(_WIN32)
-	localtime_s(&tm_l, &tt);
-#else
-	localtime_r(&tt, &tm_l);
-#endif
-	const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000;
-	return ((tm_l.tm_hour * 60 + tm_l.tm_min) * 60 + tm_l.tm_sec) * 1000LL + ms;
-}
-void Juzga(Estado& e) {
-	const Foto &a = e.h[0], &m = e.h[1], &b = e.h[2];
-	if (!a.valido || !m.valido || !b.valido || m.n != a.n + 1 || b.n != m.n + 1) return;
-	// Oscuro: < 45 % de los dos vecinos (imagen o un cuadrante); claro: > 2.2x de los dos. Vecinos con luz (no fundidos a negro).
-	const float lo = std::min(a.lum, b.lum), hi = std::max(a.lum, b.lum);
-	const char* tipo = nullptr;
-	int         cuad = -1;
-	if (lo > 0.01f && m.lum < 0.45f * lo && hi < 1.6f * lo) tipo = "oscuro";
-	else if (m.lum > 0.01f && m.lum > 2.2f * hi && hi < 1.6f * lo) tipo = "claro";
-	else
-		for (int q = 0; q < 4 && tipo == nullptr; ++q) {
-			const float ql = std::min(a.q[q], b.q[q]), qh = std::max(a.q[q], b.q[q]);
-			if (ql > 0.02f && m.q[q] < 0.3f * ql && qh < 1.6f * ql) tipo = "oscuro", cuad = q;
-		}
-	if (tipo == nullptr) return;
-	(tipo[0] == 'o' ? e.oscuros : e.claros)++;
-	uint64_t d[ParpadeoDetector::NCausas];
-	for (int i = 0; i < ParpadeoDetector::NCausas; ++i) d[i] = m.c[i] - a.c[i];
-	if (d[ParpadeoDetector::CullServido] != 0) e.con_cull++;
-	const int64_t t = m.ms;
-	static const char* const kQ[4] = {"arriba-izq", "arriba-der", "abajo-izq", "abajo-der"};
-	std::printf("[parpadeo-detector] fot %llu %02lld:%02lld:%02lld.%03lld %s%s%s lum %.4f (ant %.4f, sig %.4f) cuadrantes %.3f %.3f %.3f %.3f "
-	            "| causas activas: cull-anterior servidas %llu (grandes >=64 palabras %llu), exposicion del juego %.4f (ant %.4f, x%.2f), "
-	            "sombras cascadas devueltas %llu, atasco-gpu %s, tex-stream nivel %d, compactacion %llu, cambio de mundo %llu, ajuste del "
-	            "menu %llu | FG: medido antes de la FG (fotograma real)\n",
-	            static_cast<unsigned long long>(m.n), t / 3600000, t / 60000 % 60, t / 1000 % 60, t % 1000, tipo, cuad >= 0 ? " cuadrante " : "",
-	            cuad >= 0 ? kQ[cuad] : "", m.lum, a.lum, b.lum, m.q[0], m.q[1], m.q[2], m.q[3],
-	            static_cast<unsigned long long>(d[ParpadeoDetector::CullServido]), static_cast<unsigned long long>(d[ParpadeoDetector::CullGrandes]),
-	            m.expo, a.expo, a.expo > 0.0f ? m.expo / a.expo : 0.0f, static_cast<unsigned long long>(d[ParpadeoDetector::SombrasCascada]),
-	            m.atasco ? "SI" : "no", m.tex, static_cast<unsigned long long>(d[ParpadeoDetector::Compactacion]),
-	            static_cast<unsigned long long>(d[ParpadeoDetector::MundoCambio]), static_cast<unsigned long long>(d[ParpadeoDetector::MenuAjuste]));
-	std::fflush(stdout);
-}
-// Cada fotograma con pase de exposicion (hilo de render): pone a 0 la ranura de este, guarda las causas y lee el de hace 8.
-uint32_t Fotograma(uint64_t n, VmaAllocator allocator, VmaAllocation mem, const uint32_t* map) {
-	if (!ParpadeoDetector::On() || map == nullptr) return 0xffffffffu;
-	auto&          e    = E();
-	const uint32_t slot = static_cast<uint32_t>(n % Slots);
-	auto*          w    = const_cast<uint32_t*>(map) + Base + slot * Words;
-	vmaInvalidateAllocation(allocator, mem, 0, VK_WHOLE_SIZE);
-	if (n >= Lag) {
-		const uint32_t rs = static_cast<uint32_t>((n - Lag) % Slots);
-		Foto&          f  = e.ring[rs];
-		const uint32_t* r = map + Base + rs * Words;
-		uint64_t        sum = 0, cnt = 0;
-		for (int q = 0; q < 4; ++q) {
-			f.q[q] = r[4 + q] != 0 ? static_cast<float>(r[q]) / 512.0f / static_cast<float>(r[4 + q]) : 0.0f;
-			sum += r[q], cnt += r[4 + q];
-		}
-		std::memcpy(&f.expo, r + 8, 4);
-		f.lum    = cnt != 0 ? static_cast<float>(static_cast<double>(sum) / 512.0 / static_cast<double>(cnt)) : 0.0f;
-		f.valido = f.valido && f.n == n - Lag && cnt != 0;
-		if (f.valido) {
-			e.h[0] = e.h[1], e.h[1] = e.h[2], e.h[2] = f;
-			e.medidos++, e.suma += f.lum;
-			Juzga(e);
-		}
-	}
-	std::memset(w, 0, Words * 4);
-	vmaFlushAllocation(allocator, mem, (Base + slot * Words) * 4, Words * 4);
-	Foto& f = e.ring[slot];
-	f       = Foto {};
-	f.n     = n, f.ms = HoraMs(), f.valido = true;
-	for (int i = 0; i < ParpadeoDetector::NCausas; ++i) f.c[i] = ParpadeoDetector::g_c[i].load(std::memory_order_relaxed);
-	f.tex    = ParpadeoDetector::g_tex_nivel.load(std::memory_order_relaxed);
-	f.atasco = ParpadeoDetector::g_atasco.load(std::memory_order_relaxed);
-	const int64_t s = f.ms / 1000;
-	if (e.ult_resumen == 0) e.ult_resumen = s;
-	if (s - e.ult_resumen >= 30 || s < e.ult_resumen) {
-		e.ult_resumen = s;
-		const uint64_t dm = e.medidos - e.ult_med;
-		std::printf("[parpadeo-detector] 30 s: fotogramas reales medidos %llu (total %llu), parpadeos de un fotograma: oscuros %llu, claros "
-		            "%llu (total %llu oscuros, %llu claros; con cull-anterior servido en ese fotograma %llu) | luminancia media %.4f, ultima "
-		            "%.4f (KYTY_PARPADEO_DETECTOR=0 lo apaga)\n",
-		            static_cast<unsigned long long>(dm), static_cast<unsigned long long>(e.medidos),
-		            static_cast<unsigned long long>(e.oscuros - e.ult_osc), static_cast<unsigned long long>(e.claros - e.ult_cla),
-		            static_cast<unsigned long long>(e.oscuros), static_cast<unsigned long long>(e.claros),
-		            static_cast<unsigned long long>(e.con_cull), e.medidos != 0 ? e.suma / static_cast<double>(e.medidos) : 0.0,
-		            e.h[2].lum);
-		std::fflush(stdout);
-		e.ult_med = e.medidos, e.ult_osc = e.oscuros, e.ult_cla = e.claros;
-	}
-	return slot;
-}
-} // namespace Detector
-
 // The game's exposure on the output (sr-exposure.comp): its PS5 Pro path takes Sony's upscaled image multiplied by it
 // (DLSS's and the stretch's are not: the picture was 2.2x as bright as the PS5 path's, its fog a haze).
 struct ExposurePass {
@@ -225,7 +100,7 @@ const ExposurePass& Exposure(GraphicContext& graphics) {
 		descriptors.pBindings    = bindings.data();
 		RequireVulkanSuccess(graphics.device.createDescriptorSetLayout(&descriptors, nullptr, &made.set_layout),
 		                     "create super resolution exposure descriptors");
-		const vk::PushConstantRange push {vk::ShaderStageFlagBits::eCompute, 0, 16};
+		const vk::PushConstantRange push {vk::ShaderStageFlagBits::eCompute, 0, 12};
 		vk::PipelineLayoutCreateInfo layout {};
 		layout.setLayoutCount         = 1;
 		layout.pSetLayouts            = &made.set_layout;
@@ -260,7 +135,7 @@ const ExposurePass& Exposure(GraphicContext& graphics) {
 		                     "create super resolution exposure sampler");
 		{
 			VkBufferCreateInfo c {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-			c.size        = 1024; // (64: estado de la exposicion; desde 32: las 16 ranuras del parpadeo-detector)
+			c.size        = 64;
 			c.usage       = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 			c.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 			VmaAllocationCreateInfo a {};
@@ -269,7 +144,7 @@ const ExposurePass& Exposure(GraphicContext& graphics) {
 			VmaAllocationInfo info {};
 			if (vmaCreateBuffer(graphics.allocator, &c, &a, &made.state, &made.state_mem, &info) == VK_SUCCESS &&
 			    info.pMappedData != nullptr) {
-				std::memset(info.pMappedData, 0, 1024);
+				std::memset(info.pMappedData, 0, 64);
 				vmaFlushAllocation(graphics.allocator, made.state_mem, 0, VK_WHOLE_SIZE);
 				made.state_map = static_cast<const uint32_t*>(info.pMappedData);
 			} else {
@@ -296,7 +171,6 @@ struct UpscaleRecord {
 	vk::Buffer              exposure_buffer = nullptr;    // the game's exposure: its float at exposure_index
 	vk::DeviceSize          exposure_base = 0, exposure_range = 0;
 	uint32_t                exposure_index = 0;
-	uint32_t                detector_slot  = 0xffffffffu; // (parpadeo-detector) ranura de luminancia; 0xffffffff: sin medir
 	struct Timing*          timing         = nullptr;     // (KYTY_SR_TIMING)
 	uint32_t                timing_entry   = 0;
 };
@@ -320,7 +194,7 @@ void ApplyExposure(const UpscaleRecord& record, const vk::detail::DispatchLoader
 	const vk::DescriptorImageInfo  source {pass.sampler, record.output_sampled, vk::ImageLayout::eGeneral};
 	const vk::DescriptorImageInfo  target {nullptr, output.view, vk::ImageLayout::eGeneral};
 	const vk::DescriptorBufferInfo values {record.exposure_buffer, record.exposure_base, record.exposure_range};
-	const vk::DescriptorBufferInfo state {vk::Buffer(pass.state), 0, 1024};
+	const vk::DescriptorBufferInfo state {vk::Buffer(pass.state), 0, 64};
 	std::array<vk::WriteDescriptorSet, 4> writes {};
 	writes[0].dstBinding      = 0;
 	writes[0].descriptorCount = 1;
@@ -338,7 +212,7 @@ void ApplyExposure(const UpscaleRecord& record, const vk::detail::DispatchLoader
 	writes[3].descriptorCount = 1;
 	writes[3].descriptorType  = vk::DescriptorType::eStorageBuffer;
 	writes[3].pBufferInfo     = &state;
-	const uint32_t constants[] {output.extent.width, output.extent.height, record.exposure_index, record.detector_slot};
+	const uint32_t constants[] {output.extent.width, output.extent.height, record.exposure_index};
 	record.command.bindPipeline(vk::PipelineBindPoint::eCompute, pass.pipeline, dispatch);
 	record.command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, pass.layout, 0, writes, dispatch);
 	record.command.pushConstants(pass.layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(constants), constants, dispatch);
@@ -660,9 +534,7 @@ void RenderExecutor::RunSuperResolution(CommandBuffer& buffer, const SuperResolu
 			record.output_sampled = output.FindView(view_info);
 		}
 	}
-	const uint64_t fotograma_sr = SrExposicion::g_fotogramas.fetch_add(1, std::memory_order_relaxed);
-	if (const auto& pass = record.exposure_pass; pass.pipeline != nullptr && pass.state_map != nullptr && record.output_sampled != nullptr)
-		record.detector_slot = Detector::Fotograma(fotograma_sr, m_context.GetGraphics().allocator, pass.state_mem, pass.state_map);
+	SrExposicion::g_fotogramas.fetch_add(1, std::memory_order_relaxed);
 	if (exposure && (packet.textures_given & (1u << SlotExposure)) == 0)
 		SrExposicion::g_sin_ranura.fetch_add(1, std::memory_order_relaxed);
 	if (const auto& pass = record.exposure_pass; pass.state_map != nullptr) {

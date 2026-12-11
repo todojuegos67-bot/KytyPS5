@@ -15,7 +15,6 @@
 // KYTY_SIM_CPUS cuentan: LocalPlatform::AllCpus, como pocas-cpus), apagado con mas.
 // Medida: linea "[compactar-calma]" cuando una compactacion espera y cuando por fin empieza (cuanto espero, por que
 // empezo); la linea "Game buffers compacted" de siempre da sus ms.
-#include "local/parpadeo-detector.h"
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -96,7 +95,6 @@ inline void Frame() {
 	}
 	if (e.holding) {
 		const double s = std::chrono::duration<double>(now - e.hold_since).count();
-		ParpadeoDetector::Marca(ParpadeoDetector::Compactacion);
 		std::printf("[compactar-calma] empieza tras esperar %.1f s (%u fotogramas): %s\n", s, e.held_frames, why);
 		std::fflush(stdout);
 		e.holding = false;
