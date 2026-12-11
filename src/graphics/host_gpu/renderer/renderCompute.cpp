@@ -58,6 +58,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include "graphics/host_gpu/renderer/wolverineHudless.h"
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -2316,6 +2317,11 @@ void RenderExecutor::DispatchDirectRecord(uint64_t submit_id, CommandBuffer& buf
 			vk_buffer.pipelineBarrier(rt_post_src, vk::PipelineStageFlagBits::eAllCommands,
 			                          {}, 1, &rt_barrier, 0, nullptr, 0, nullptr);
 		} else {
+			if (WolverineHudless::Wanted()) {
+				// Frame generation's HUD-less image: the UI merge once more without the UI layer (wolverineHudless.h).
+				WolverineHudless::BeforeDispatch(buffer, program.shader_hash, program.info.images, bindings.images,
+				                                 [&] { vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z); });
+			}
 			vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
 		}
 		RtCostMeter::Get().End(vk_buffer, rt_cost_slot, program.shader_hash);
