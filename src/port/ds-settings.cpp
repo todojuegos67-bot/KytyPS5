@@ -2160,6 +2160,17 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// (12-11) Fuera del bloque "!s.pure_game": log 20261211-004505-717 (sin-tirones con juego_original) no tenia ni el
 	// vaciado ni r_projectedDecalEnable=false: ese bloque no corria y el vaciado no se encendia nunca. Es memoria, no un
 	// efecto: va en cualquier caso.
+	// (LEJANAS-8GB, 12-11, el usuario) sin-tirones con 8 GB o menos: las texturas LEJANAS bajan antes, las de cerca nunca.
+	// TexStream (tex-stream.h, Ghidra 0xac5b70 FUN_00ac5b70: trozo deseado de cada textura; +0x12 deseado, +0x13 maximo):
+	// solo recorta a las de lejania (maximo - deseado) >= 2-3 trozos y a las no muestreadas; las fijadas (tex+0x6c) y las
+	// cercanas siguen a todo detalle; el juego suelta los trozos en la pasada 1 de 0xac9d80 (decommit 0x9014f4).
+	// Log 20261211-004505-717: [vram] used sobre el presupuesto en 162 de 401 muestras con TEX_STREAM=0.
+	// El pool (2048) y KYTY_TEXTURE_REDUCE no cambian. KYTY_TEX_STREAM=0 a mano lo apaga.
+	if (demons && s.souls_mode == "sin-tirones" && !env.Has("KYTY_TEX_STREAM")) {
+		const int vgb = s.simulate_vram8 ? 8 : s.simulate_vram6 ? 6 : static_cast<int>((pc.vram + (512ull << 20)) >> 30);
+		const char* ts = std::getenv("KYTY_TEX_STREAM");
+		if (vgb > 0 && vgb <= 8) env.Set("KYTY_TEX_STREAM", ts != nullptr && ts[0] == '0' ? "0" : "1");
+	}
 	if (demons && s.souls_mode == "sin-tirones" && !env.Has("KYTY_VRAM_VACIADO")) {
 		const char* vv = std::getenv("KYTY_VRAM_VACIADO");
 		env.Set("KYTY_VRAM_VACIADO", vv != nullptr && vv[0] == '0' ? "0" : "1");

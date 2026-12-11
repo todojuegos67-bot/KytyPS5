@@ -11380,10 +11380,29 @@ void TextureCache::RunGarbageCollector() {
 	if (vaciado_on && !mundo && m_graphics.CanReportMemoryUsage()) {
 		const uint64_t ms  = VramReparto::NowMs();
 		const uint64_t uso = m_graphics.GetDeviceMemoryUsage();
-		const uint64_t bud = m_graphics.GetTotalMemoryBudget(false);
+		// (TOPE-7168, 12-11, el usuario) Con 8 GB: el uso total REAL del proceso (GetDeviceMemoryUsage = el del driver:
+		// caches, nativas, swapchain, FSR4/FG, pipelines) nunca por encima de 7168 MiB: el presupuesto efectivo es el menor
+		// de los dos, y por encima de 7168 - 256 cuenta como "sobre el presupuesto" (expulsa tambien lo re-subido < 60 s).
+		constexpr uint64_t Tope7168 = uint64_t {7168} << 20u;
+		const uint64_t bud  = std::min(m_graphics.GetTotalMemoryBudget(false), Tope7168);
 		const uint64_t meta = bud / 100 * 85;
-		vac_sobre = uso > bud;
-		if (!vac_activo && bud != 0 && (uso >= bud / 100 * 90 || (vac_ultimo_ms != 0 && ms - vac_ultimo_ms >= VaciadoCadaMs))) {
+		vac_sobre = uso > bud || uso > Tope7168 - (uint64_t {256} << 20u);
+		{
+			static uint64_t t7_ms = 0, t7_max = 0, t7_sobre = 0, t7_n = 0;
+			t7_max = std::max(t7_max, uso), t7_n++;
+			if (uso > Tope7168) t7_sobre++;
+			if (t7_ms == 0) t7_ms = ms;
+			if (ms - t7_ms >= 10000) {
+				std::printf("[vram-7168] uso total real %llu MiB vs 7168 (max 10 s %llu, muestras por encima de 7168 %llu de %llu; "
+				            "presupuesto efectivo %llu)\n",
+				            static_cast<unsigned long long>(uso >> 20u), static_cast<unsigned long long>(t7_max >> 20u),
+				            static_cast<unsigned long long>(t7_sobre), static_cast<unsigned long long>(t7_n),
+				            static_cast<unsigned long long>(bud >> 20u));
+				std::fflush(stdout);
+				t7_ms = ms, t7_max = 0, t7_sobre = 0, t7_n = 0;
+			}
+		}
+		if (!vac_activo && bud != 0 && (uso >= bud / 100 * 90 || vac_sobre || (vac_ultimo_ms != 0 && ms - vac_ultimo_ms >= VaciadoCadaMs))) {
 			vac_activo = true, vac_inicio_ms = ms, vac_uso0 = uso, vac_ev0 = VramSaverGet(VramEvictedBytes), vac_last_tok_ms = ms;
 			vac_tokens = static_cast<double>(VaciadoMiBps << 20u) / 4.0;
 		}
