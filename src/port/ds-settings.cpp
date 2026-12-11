@@ -2179,7 +2179,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	}
 	if (modo_mem && !env.Has("KYTY_VRAM_VACIADO")) {
 		const char* vv = std::getenv("KYTY_VRAM_VACIADO");
-		env.Set("KYTY_VRAM_VACIADO", vv != nullptr && vv[0] == '0' ? "0" : "1");
+		env.Set("KYTY_VRAM_VACIADO", vv != nullptr && vv[0] == '1' ? "1" : "0"); // (12-11) APAGADO por defecto: soltaba memoria que la GPU aun leia (device lost a295c99)
 	}
 	// (rtx1) Reflejos estables / Luz volumetrica Ultra / Sombras mejoradas / Oclusion mejorada (0 = nothing, as before).
 	// Last of the convars (they win over Detalle / Sombras / Ajustes del juego); a key the user put in [Avanzado] extra wins.
