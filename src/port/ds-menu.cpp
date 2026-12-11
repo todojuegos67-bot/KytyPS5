@@ -6,6 +6,7 @@
 // Drawn by the system overlay (src/graphics/presentation/systemOverlay.cpp) into the swapchain image, after the upscaler
 // and outside frame generation.
 
+#include "local/parpadeo-detector.h"
 #include "local/iconos-botones.h" // (iconos-xbox2) the button style of Ajustes / the last device
 #include "port/ds-port.h"
 #include "bossrush-soltar.h" // (BOSSRUSH-SOLTAR) used by ds-bossrush.inc
@@ -2777,6 +2778,7 @@ int FixedDlssGenerated(const std::string& fg) {
 void VolumeChanged(float v, bool released); // [volumen-general] (vol-fix), below LauncherVolume
 
 void ApplyLive(const Settings& s) {
+	ParpadeoDetector::Marca(ParpadeoDetector::MenuAjuste);
 	const bool auto_sharp = s.sharpness == "auto" || s.sharpness.empty();
 	PortLive::sharpness   = auto_sharp ? -1.0f : static_cast<float>(std::atof(s.sharpness.c_str()));
 	PortLive::fps_cap     = s.fps_cap;

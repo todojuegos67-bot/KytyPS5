@@ -19,6 +19,7 @@
 //
 // Linea [tex-stream] cada 5 s (la escribe textureCache.cpp: TexStream::Report).
 
+#include "local/parpadeo-detector.h"
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -247,6 +248,8 @@ inline void Tick(uint64_t used, uint64_t tope) {
 	}
 	g_umbral.store(u, std::memory_order_relaxed);
 	g_nivel.store(n, std::memory_order_relaxed);
+	ParpadeoDetector::g_tex_nivel.store(n, std::memory_order_relaxed);
+	ParpadeoDetector::g_atasco.store(AtascoGpu::Activo(), std::memory_order_relaxed);
 }
 
 // (M7) Antes se registraba un liberador que subia el nivel por su cuenta: ahora el nivel sale solo de
