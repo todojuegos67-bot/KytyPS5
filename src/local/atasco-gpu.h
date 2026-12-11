@@ -36,7 +36,7 @@ namespace AtascoGpu {
 [[nodiscard]] inline bool On() noexcept {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_ATASCO_GPU");
-		const bool  r = !(v != nullptr && v[0] == '0' && v[1] == '\0');
+		const bool  r = v != nullptr && v[0] == '1'; // (12-11) APAGADO por defecto: el usuario no quiere que se toquen las texturas
 		std::printf("[atasco-gpu] %s\n", r ? "encendido por defecto (KYTY_ATASCO_GPU=0 lo apaga): si toda la GPU va lenta "
 		                                     "(copias de rb-libre > 0.5 ms) baja las texturas lejanas hasta que se recupere"
 		                                   : "apagado (KYTY_ATASCO_GPU=0)");

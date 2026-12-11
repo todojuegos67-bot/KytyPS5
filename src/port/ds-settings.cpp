@@ -2137,7 +2137,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		// (598 -> 1078); uso 7410 sobre 6942. Pool 1536: el juego (0xac9d80, pasada 1) baja antes los mips lejanos.
 		// (12-11, el usuario) Quitado: el pool 1536 dejaba borrosas las texturas de cerca. Se queda el de siempre;
 		// el vaciado periodico (KYTY_VRAM_VACIADO) sigue.
-		if (pool_mb.empty() && vram_gb > 0 && vram_gb <= 8) pool_mb = "2048"; // (POOL8) por defecto en <= 8 GB
+		// (12-11, el usuario: "las texturas no me las toques") sin pool reducido por defecto en <= 8 GB (antes 2048)
 		// (POOL8) A/B 20261127-104731 (pool 2560, SPILL apagado): >50 ms 3 en 3375 fotogramas; nativas 955-1284 MiB (antes
 		// 2130, pico 2418, con 8192). El emulador lo apunta en su log: [texpool] (textureCache.cpp, primer fotograma).
 		if (!pool_mb.empty() && pool_mb != "0") env.Set("KYTY_DS_TEXTURE_POOL_MB", pool_mb);
@@ -2175,7 +2175,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	if (modo_mem && !env.Has("KYTY_TEX_STREAM")) {
 		const int   vgb = vgb_mem;
 		const char* ts = std::getenv("KYTY_TEX_STREAM");
-		if (vgb > 0 && vgb <= 8) env.Set("KYTY_TEX_STREAM", ts != nullptr && ts[0] == '0' ? "0" : "1");
+		if (vgb > 0 && vgb <= 8) env.Set("KYTY_TEX_STREAM", ts != nullptr && ts[0] == '1' ? "1" : "0"); // (12-11) APAGADO por defecto: bajaba tambien las de cerca
 	}
 	if (modo_mem && !env.Has("KYTY_VRAM_VACIADO")) {
 		const char* vv = std::getenv("KYTY_VRAM_VACIADO");
