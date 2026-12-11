@@ -1006,6 +1006,7 @@ void CvApply(bool log_all) {
 
 // The emulator's rows (Filtrado x16, Nitidez de texturas): live through PortLive (renderer/cache/samplerCache.cpp).
 void EmuApply(const Settings& s) {
+	PortLive::MarcarAplicarVram(); // (pace15) [aplicar-vram] antes / 10 s despues
 	PortLive::force_af  = s.af16 ? 16.0f : 0.0f;
 	PortLive::tex_sharp = s.texture_sharpness == "2" ? 2 : s.texture_sharpness == "1" ? 1 : 0;
 	// (Maximo runs as Alto, as BuildLaunch's KYTY_TEXTURE_REDUCE: 0 -> h)

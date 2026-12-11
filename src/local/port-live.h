@@ -6,6 +6,8 @@
 // environment switches): an emulator without the port never writes them, so nothing changes for it.
 
 #include <atomic>
+#include <cstdint>
+#include <cstdio>
 
 union SDL_Event;
 struct SDL_Window;
@@ -58,6 +60,22 @@ struct Hooks {
 	bool (*menu_active)() = nullptr;
 };
 inline const Hooks* g_hooks = nullptr;
+
+// (pace15, 12-11) [aplicar-vram]: VRAM del proceso al pulsar APLICAR en el menu y 10 s despues (lo que dejan las
+// texturas/vistas/samplers rehechos en vivo). La llamada de APLICAR marca; el tick de 200 ms de la cache mide.
+inline std::atomic<int>      aplicar_vram_pend {0}; // 1 = medir "antes" en el proximo tick
+inline std::atomic<uint64_t> aplicar_vram_n {0};
+inline void MarcarAplicarVram() { aplicar_vram_pend.store(1, std::memory_order_relaxed); }
+inline void AplicarVramTick(uint64_t uso) {
+	static uint64_t antes = 0, ticks = 0;
+	if (aplicar_vram_pend.exchange(0, std::memory_order_relaxed) == 1) { antes = uso, ticks = 50; return; }
+	if (ticks == 0 || --ticks != 0) return;
+	const uint64_t n = aplicar_vram_n.fetch_add(1, std::memory_order_relaxed) + 1;
+	std::printf("[aplicar-vram] APLICAR %llu: antes %llu MiB, despues (10 s) %llu MiB (%+lld MiB)\n", static_cast<unsigned long long>(n),
+	            static_cast<unsigned long long>(antes >> 20u), static_cast<unsigned long long>(uso >> 20u),
+	            static_cast<long long>(uso >> 20u) - static_cast<long long>(antes >> 20u));
+	std::fflush(stdout);
+}
 
 } // namespace PortLive
 

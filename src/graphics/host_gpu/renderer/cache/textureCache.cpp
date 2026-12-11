@@ -66,6 +66,7 @@ std::atomic<uint64_t>& H1TexVmBytes() { // (H1, KYTY_H1_TEX_VM) bytes tomados po
 #include "async-mundo.h" // (ASYNC-MUNDO: enableAsyncCompute=false solo en Latria)
 #include "bossrush-soltar.h" // (BOSSRUSH-SOLTAR)
 #include "vram-tope.h" // (VRAM-TOPE: tope unico por tarjeta, calidad proporcional, cambio de mundo)
+#include "port-live.h" // (pace15) [aplicar-vram]
 #include "tex-stream.h" // (TEX-STREAM: KYTY_TEX_STREAM, mips bajo demanda con el juego)
 #include "gestor-memoria.h" // (M7) gestor central de memoria: registro, uso y expulsion por prioridad
 #include "graphics/host_gpu/renderer/image/sparseImage.h" // (ram1b)
@@ -11372,6 +11373,7 @@ void TextureCache::RunGarbageCollector() {
 		return on;
 	}();
 	constexpr uint64_t VaciadoCadaMs = 45000, VaciadoMiBps = 64, VaciadoMaxMs = 8000;
+	static uint64_t vac_pausa_hasta = 0; // (pace15) tras una tanda que no suelta casi nada: 30 s sin tandas
 	static uint64_t vac_ultimo_ms = 0, vac_inicio_ms = 0, vac_uso0 = 0, vac_ev0 = 0, vac_n = 0, vac_total = 0, vac_last_tok_ms = 0;
 	static double   vac_tokens = 0.0;
 	static bool     vac_activo = false;
@@ -11407,7 +11409,7 @@ void TextureCache::RunGarbageCollector() {
 				t7_ms = ms, t7_max = 0, t7_sobre = 0, t7_n = 0;
 			}
 		}
-		if (!vac_activo && bud != 0 && (uso >= bud / 100 * 90 || vac_sobre || (vac_ultimo_ms != 0 && ms - vac_ultimo_ms >= VaciadoCadaMs))) {
+		if (!vac_activo && bud != 0 && ms >= vac_pausa_hasta && (uso >= bud / 100 * 90 || vac_sobre || (vac_ultimo_ms != 0 && ms - vac_ultimo_ms >= VaciadoCadaMs))) {
 			vac_activo = true, vac_inicio_ms = ms, vac_uso0 = uso, vac_ev0 = VramSaverGet(VramEvictedBytes), vac_last_tok_ms = ms;
 			vac_tokens = static_cast<double>(VaciadoMiBps << 20u) / 4.0;
 		}
@@ -11418,6 +11420,9 @@ void TextureCache::RunGarbageCollector() {
 			const uint64_t falta = uso > meta ? uso - meta : (vac_uso0 >= meta ? 0 : (lib < (uint64_t {256} << 20u) ? (uint64_t {256} << 20u) - lib : 0));
 			if (falta == 0 || ms - vac_inicio_ms >= VaciadoMaxMs) {
 				vac_activo = false, vac_ultimo_ms = ms, vac_n++, vac_total += lib;
+				// (pace15, 12-11) 8 s sin soltar ni 16 MiB: todo lo expulsable esta en uso; repetir tandas seguidas solo gasta
+				// el hilo de render (log 020052: vaciados 60-64 de 0-22 MiB). Pausa de 30 s; el nivel de tex-stream baja las lejanas.
+				if (lib < (uint64_t {16} << 20u)) vac_pausa_hasta = ms + 30000;
 				std::printf("[vram-modo] sin-tirones: vaciado %llu: liberado %llu MiB en %llu ms, uso %llu -> %llu MiB (presupuesto %llu); "
 				            "total liberado %llu MiB\n",
 				            static_cast<unsigned long long>(vac_n), static_cast<unsigned long long>(lib >> 20u),
@@ -11572,6 +11577,10 @@ void TextureCache::RunGarbageCollector() {
 			const uint64_t drv  = VramDrv::g_drv_budget_bytes.load(std::memory_order_relaxed);
 			uint64_t       tope = drv != 0 ? drv : m_graphics.GetTotalMemoryBudget(false);
 			if (GestorMem::On() && GestorMem::Presupuesto(GestorMem::Vram) != 0) tope = GestorMem::Presupuesto(GestorMem::Vram); // (M7)
+			// (pace15, 12-11) El presupuesto efectivo del driver manda si es menor (log 020052: tope 7046 vs presupuesto 6791,
+			// uso 6869 = 97 % -> nivel 1 sin bajar nada estando por encima del presupuesto real).
+			if (const uint64_t b = m_graphics.GetTotalMemoryBudget(false); b != 0 && b < tope) tope = b;
+			PortLive::AplicarVramTick(uso);
 			TexStream::RegistrarEnGestor();
 			TexStream::Tick(uso, tope);
 			TexStream::Report(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now - t0_ts).count()) + 1,

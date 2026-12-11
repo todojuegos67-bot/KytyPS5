@@ -22,6 +22,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -195,7 +196,7 @@ inline void Tick(uint64_t used, uint64_t tope) {
 	if (!Instalar()) return;
 	uint64_t pct = used * 100 / tope;
 	if (GestorMem::On() && GestorMem::Presupuesto(GestorMem::Vram) != 0) // (m9) sin forzar 100 % por "critica": solo uso/tope
-		pct = static_cast<uint64_t>(GestorMem::Presion(GestorMem::Vram) * 100.0);
+		pct = std::max<uint64_t>(pct, static_cast<uint64_t>(GestorMem::Presion(GestorMem::Vram) * 100.0)); // (pace15) el mayor de los dos
 	// (m9) llamado cada 200 ms (textureCache.cpp): tiempos en ms reales, no en llamadas.
 	const uint64_t ahora = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
 	                           std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -214,7 +215,7 @@ inline void Tick(uint64_t used, uint64_t tope) {
 	}
 	if (pct >= 100) {
 		n = pct >= 103 ? 3 : 2;
-		u = n >= 3 ? 2 : 3;
+		u = 2; // (pace15) por encima del presupuesto: lejania >= 2 ya (antes 3 hasta el 103 %); cercanas/fijadas intactas
 	} else if (pct >= 97) {
 		// banda de histeresis: se queda como esta (sin subir)
 	} else if (pct >= 90) {
