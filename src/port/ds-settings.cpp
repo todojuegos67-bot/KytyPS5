@@ -2873,7 +2873,7 @@ void ApplyPreset(Settings* s, const std::string& preset) {
 		s->ibl               = "mitad";
 		s->tess              = "bajo"; // (12-11, captura del usuario) Teselado Bajo
 		s->texture_reduce    = "0"; // (12-11, el usuario) "o" (Optimizado) dejaba borrosas las texturas de cerca: Maximo (las del juego)
-		s->quality           = "low";
+		s->quality           = "high"; // (12-11, el usuario) Distancia de dibujado cercana en Alto
 		s->shadows           = "medio"; // (12-11) Sombras cercanas Medio
 		s->shadows_far       = "medio"; // (12-11) Sombras lejanas Medio
 		s->draw_far          = "ultra"; // (12-10) Distancia lejana Ultra
