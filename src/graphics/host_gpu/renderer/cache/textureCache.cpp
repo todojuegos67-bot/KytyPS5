@@ -1,4 +1,6 @@
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/host_gpu/renderer/cache/padIcons.h"
+namespace PadIcons = ::Kyty::Graphics::PadIcons;
 #include "graphics/host_gpu/timeline.h"
 #include "graphics/host_gpu/renderer/queueShare.h"
 
@@ -1570,9 +1572,141 @@ void TextureCache::InitializeImage(ImageId id) {
 		}
 		UploadImage(image, *source, source_offset);
 		image.ClearBufferModified();
+		if (PadIcons::Enabled() || PadIcons::DumpEnabled()) {
+			PadIconsAfterUpload(id); // (iconos-xbox) the game's own bytes are on the image now
+		}
 	}
 	if (image.IsCpuDirty()) {
 		image.RefreshComplete();
+	}
+}
+
+// (iconos-xbox) See padIcons.h. A small 2D texture just uploaded from the guest: hashed; a button icon of the table
+// gets the Xbox drawing when the Xbox icons are wanted; KYTY_WOLV_ICON_DUMP queues a copy of it for the table.
+void TextureCache::PadIconsAfterUpload(ImageId id) {
+	auto&       image = m_slot_images[id];
+	const auto& info  = image.info;
+	const auto  w = info.extent.width, h = info.extent.height;
+	if (info.IsDepth() || info.extent.depth > 1 || info.samples != 1 || w < 8 || h < 8 ||
+	    std::max(w, h) > 1024 || info.data.size == 0 || info.data.size > (4ull << 20u)) {
+		return;
+	}
+	thread_local std::vector<uint8_t> guest;
+	guest.resize(static_cast<size_t>(info.data.size));
+	if (!Libs::LibKernel::Memory::TryReadBacking(info.data.address, guest.data(), guest.size())) {
+		return;
+	}
+	const uint64_t hash = XXH3_64bits(guest.data(), guest.size());
+	if (PadIcons::DumpEnabled() && std::max(w, h) <= 512 && PadIcons::FormatSupported(info.pixel_format) &&
+	    m_pad_icon_dumps.size() < 256 && PadIcons::DumpFirstSeen(hash)) {
+		const uint64_t bytes = PadIcons::LevelBytes(info.pixel_format, w, h, w);
+		PadIconDump    dump {id, hash,
+                          std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
+                                                   vk::BufferUsageFlagBits::eTransferDst, bytes),
+                          bytes, 0};
+		vk::BufferImageCopy region {};
+		region.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+		region.imageExtent      = vk::Extent3D {w, h, 1};
+		image.Download(std::span {&region, 1}, dump.buffer->Handle(), 0, bytes);
+		dump.tick = m_scheduler.CurrentTick();
+		m_pad_icon_dumps.push_back(std::move(dump));
+	}
+	if (!PadIcons::Enabled()) {
+		return;
+	}
+	const auto* entries = PadIcons::Lookup(hash);
+	if (entries == nullptr || !PadIcons::FormatSupported(info.pixel_format)) {
+		m_pad_icons.erase(id.index);
+		return;
+	}
+	auto& rec   = m_pad_icons[id.index];
+	rec         = {id, hash, info.data.address, 0};
+	if (PadIcons::WantXbox() && PadIconsWrite(id, true)) {
+		rec.shown = 1;
+	}
+}
+
+// On each bind of a recorded icon: the Tipo de mando or the pad changed -> the other set, in caliente.
+void TextureCache::PadIconsOnBind(ImageId id) {
+	const auto it = m_pad_icons.find(id.index);
+	if (it == m_pad_icons.end()) {
+		return;
+	}
+	auto* image = m_slot_images.try_get(id);
+	if (image == nullptr || image->info.data.address != it->second.address) {
+		m_pad_icons.erase(it); // the slot holds another image now
+		return;
+	}
+	const int want = PadIcons::WantXbox() ? 1 : 0;
+	if (want != it->second.shown && PadIconsWrite(id, want == 1)) {
+		it->second.shown = want;
+	}
+}
+
+bool TextureCache::PadIconsWrite(ImageId id, bool xbox) {
+	auto& image = m_slot_images[id];
+	if (!xbox) { // the game's own bytes again
+		auto [source, offset] = m_buffer_cache.ObtainBufferForImage(image.info.data.address, image.info.data.size);
+		if (source == nullptr) {
+			return false;
+		}
+		UploadImage(image, *source, offset);
+		return true;
+	}
+	const auto* entries = PadIcons::Lookup(m_pad_icons[id.index].hash);
+	if (entries == nullptr) {
+		return false;
+	}
+	const auto& info   = image.info;
+	const auto  levels = std::max<uint32_t>(info.resources.levels, 1u);
+	const auto  layers = std::max<uint32_t>(info.resources.layers, 1u);
+	std::vector<vk::BufferImageCopy> copies;
+	std::vector<uint64_t>            offsets;
+	uint64_t                         total = 0;
+	for (uint32_t level = 0; level < levels; level++) {
+		const uint32_t lw = std::max(info.extent.width >> level, 1u), lh = std::max(info.extent.height >> level, 1u);
+		const uint64_t bytes = PadIcons::LevelBytes(info.pixel_format, lw, lh, lw);
+		vk::BufferImageCopy copy {};
+		copy.bufferOffset     = total;
+		copy.imageSubresource = {vk::ImageAspectFlagBits::eColor, level, 0, layers};
+		copy.imageExtent      = vk::Extent3D {lw, lh, 1};
+		copies.push_back(copy);
+		offsets.push_back(total);
+		total += (bytes * layers + 15) & ~uint64_t {15};
+	}
+	auto staging = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Upload, 0,
+	                                        vk::BufferUsageFlagBits::eTransferSrc, total);
+	auto* base = staging->Mapped().data();
+	for (uint32_t level = 0; level < levels; level++) {
+		const uint32_t lw = std::max(info.extent.width >> level, 1u), lh = std::max(info.extent.height >> level, 1u);
+		const uint64_t bytes = PadIcons::LevelBytes(info.pixel_format, lw, lh, lw);
+		uint8_t*       dst   = base + offsets[level];
+		PadIcons::Render(*entries, info.pixel_format, lw, lh, lw, 1u << level, 1u << level, dst);
+		for (uint32_t layer = 1; layer < layers; layer++) {
+			std::memcpy(dst + bytes * layer, dst, bytes);
+		}
+	}
+	staging->Flush(0, total);
+	image.Upload(copies, staging->Handle(), 0, total);
+	m_scheduler.DeferOperation([owner = std::move(staging)]() mutable { owner.reset(); });
+	return true;
+}
+
+void TextureCache::PadIconsPollDumps() {
+	for (auto it = m_pad_icon_dumps.begin(); it != m_pad_icon_dumps.end();) {
+		if (!m_scheduler.IsFree(it->tick)) {
+			++it;
+			continue;
+		}
+		if (auto* image = m_slot_images.try_get(it->id); image != nullptr) {
+			const auto& info = image->info;
+			it->buffer->Invalidate(0, it->bytes);
+			PadIcons::DumpWrite(it->hash, info.extent.width, info.extent.height, info.resources.levels,
+			                    info.resources.layers, info.pixel_format, static_cast<uint32_t>(info.guest_format),
+			                    static_cast<uint32_t>(info.tile_mode), it->buffer->Mapped().data(), it->bytes,
+			                    info.extent.width);
+		}
+		it = m_pad_icon_dumps.erase(it);
 	}
 }
 
@@ -2215,6 +2349,12 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 	QueueShare::NoteImage(id.index, false); // KYTY_QUEUE_STATS, [queue-share]: sampled or read storage
 	std::scoped_lock lock {m_lock};
 	DumpTextureNote(id);
+	if (!m_pad_icons.empty()) {
+		PadIconsOnBind(id); // (iconos-xbox) Xbox / PlayStation icons in caliente
+	}
+	if (!m_pad_icon_dumps.empty()) {
+		PadIconsPollDumps();
+	}
 	auto&            image = m_slot_images[id];
 	TouchImage(image);
 	if (!image.info.data.Empty()) {

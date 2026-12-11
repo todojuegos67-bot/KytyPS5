@@ -36,6 +36,9 @@ inline std::atomic<uint64_t> g_pssr_count {0};
 inline std::atomic<uint32_t> g_upscaled_size {0};
 
 inline const Hooks* g_hooks = nullptr;
+// (iconos-xbox) The game's button icons as Xbox ones (padIcons.cpp): -1 unknown (plain emulator: never), 0 PlayStation,
+// 1 Xbox. The port's menu sets it from Tipo de mando and the pad in use; the texture cache reads it on each bind.
+inline std::atomic<int> g_pad_xbox {-1};
 
 } // namespace PortHooks
 

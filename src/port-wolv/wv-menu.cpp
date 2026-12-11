@@ -82,8 +82,14 @@ namespace {
 // and the F1 menu's button hints follow it. g_pad_seen: the last pad used (1 PlayStation, 2 any other = Xbox layout).
 std::atomic<int> g_pad_forced {0};
 std::atomic<int> g_pad_seen {0};
+bool PadIsXbox();
+// (iconos-xbox) The game's own icons follow the same choice (texture cache, padIcons.cpp), in caliente.
+void SyncPadXbox() {
+	PortHooks::g_pad_xbox.store(PadIsXbox() ? 1 : 0, std::memory_order_relaxed);
+}
 void ApplyPadType(const Settings& s) {
 	g_pad_forced = s.pad_type == "playstation" ? 1 : s.pad_type == "xbox" ? 2 : s.pad_type == "teclado" ? 3 : 0;
+	SyncPadXbox();
 }
 int PadKindOf(SDL_GamepadType type) {
 	return type == SDL_GAMEPAD_TYPE_PS3 || type == SDL_GAMEPAD_TYPE_PS4 || type == SDL_GAMEPAD_TYPE_PS5 ? 1 : 2;
@@ -1327,12 +1333,12 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 				if (!fullscreen) SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
 				mode_t = Ui::g_time;
 			}
-			if (e.type == SDL_EVENT_GAMEPAD_ADDED) g_pad_seen = PadKindOf(SDL_GetGamepadTypeForID(e.gdevice.which));
+			if (e.type == SDL_EVENT_GAMEPAD_ADDED) g_pad_seen = PadKindOf(SDL_GetGamepadTypeForID(e.gdevice.which)); SyncPadXbox();
 			// the last device used: its button glyphs in the hints
 			if (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) Ui::g_device = Ui::Device::Keyboard;
 			if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || (e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && std::abs(e.gaxis.value) > 16000)) {
 				const SDL_JoystickID which = e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ? e.gbutton.which : e.gaxis.which;
-				g_pad_seen   = PadKindOf(SDL_GetGamepadTypeForID(which));
+				g_pad_seen   = PadKindOf(SDL_GetGamepadTypeForID(which)); SyncPadXbox();
 				Ui::g_device = PadIsXbox() ? Ui::Device::Xbox : Ui::Device::PlayStation;
 			}
 		}
@@ -2615,7 +2621,7 @@ bool OnEvent(const SDL_Event& e) {
 	if (e.type == SDL_EVENT_KEY_UP && e.key.key == SDLK_F10) return true;
 	if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
 		const bool down = e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
-		if (down) g_pad_seen = PadKindOf(SDL_GetGamepadTypeForID(e.gbutton.which)); // (mandos-tipo) the F1 hints
+		if (down) g_pad_seen = PadKindOf(SDL_GetGamepadTypeForID(e.gbutton.which)); SyncPadXbox(); // (mandos-tipo) the F1 hints
 		if (e.gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_STICK) g_l3 = down;
 		if (e.gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_STICK) g_r3 = down;
 		if (down && g_l3 && g_r3) {
@@ -2982,7 +2988,14 @@ void Draw(float width, float height, bool precompile_panel) {
 	         pw - U(72));
 }
 
-const PortHooks::Hooks kHooks {OnEvent, Visible, Revision, Draw, true, true};
+// (iconos-xbox) Every window event (pad, keyboard, mouse: InputDevice::Active changes with them) re-syncs the game's
+// own icons before the port's handler runs.
+bool OnEventSync(const SDL_Event& e) {
+	const bool taken = OnEvent(e);
+	SyncPadXbox();
+	return taken;
+}
+const PortHooks::Hooks kHooks {OnEventSync, Visible, Revision, Draw, true, true};
 
 } // namespace
 

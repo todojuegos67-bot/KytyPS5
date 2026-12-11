@@ -328,6 +328,26 @@ private:
 		std::vector<uint8_t>    guest;
 	};
 	std::vector<WatchDump>   m_watch_dumps;
+	// (iconos-xbox, padIcons.h) The game's button icon textures: shown 0 the game's own, 1 the Xbox drawing.
+	struct PadIconImage {
+		ImageId  id;
+		uint64_t hash    = 0;
+		uint64_t address = 0;
+		int      shown   = 0;
+	};
+	std::unordered_map<uint32_t, PadIconImage> m_pad_icons;
+	struct PadIconDump {
+		ImageId                 id;
+		uint64_t                hash  = 0;
+		std::unique_ptr<Buffer> buffer;
+		uint64_t                bytes = 0;
+		uint64_t                tick  = 0;
+	};
+	std::vector<PadIconDump> m_pad_icon_dumps;
+	void                     PadIconsAfterUpload(ImageId id);      // caller holds m_lock
+	void                     PadIconsOnBind(ImageId id);           // caller holds m_lock
+	bool                     PadIconsWrite(ImageId id, bool xbox); // caller holds m_lock
+	void                     PadIconsPollDumps();                  // caller holds m_lock
 	struct WatchPatches {
 		std::unique_ptr<Buffer> buffer;
 		uint64_t                bytes = 0;
