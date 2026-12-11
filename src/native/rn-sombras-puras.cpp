@@ -128,7 +128,7 @@ static bool NativoLimpio() {
 	return on;
 }
 static std::atomic<uint64_t> g_limpio_skin {0}, g_limpio_anim {0};
-static std::atomic<uint64_t> g_filas_ancla[2] {}; // (12-11d) filas releidas en el ancla: [0] iguales, [1] CAMBIADAS desde el gancho
+static std::atomic<uint64_t> g_filas_ancla[2] {}, g_ps_ancla[2] {}; // (12-11d) filas releidas en el ancla: [0] iguales, [1] CAMBIADAS desde el gancho
 // (12-11) KYTY_NATIVO_LIMPIO_AB=1: A/B en la MISMA partida con KYTY_CONVAR_AB (p. ej. "base|KYTY_NATIVO_ON=1"): en las
 // ventanas sin KYTY_NATIVO_ON=1 el gancho deja pasar todo (= juego/emulador, como apagado); [convar-ab] + [ab-mem-gpu]
 // dan ms del render (media, p99, max), GPU (KYTY_TECHO=1), RAM y VRAM de cada ventana.
@@ -1188,6 +1188,9 @@ struct Dib {
 	uint8_t      via   = 0; //  2 reciente, 3 skinning): para decir cual es el primero que difiere
 	uint64_t     fila  = 0; // (12-11d) direccion de la fila de instancia (lista[2] elemento 0): con LIMPIO se RELEE en el
 	bool         cuat  = false; // ancla (hilo de render), cuando el emulador ya leyo la suya para el draw del juego
+	int          ps_tx = -1;    // (12-11e) PS de recorte: tipo (kPsTex), punteros de su lista y bloque de camara para releer
+	uint64_t     ps_pk[6] {};   //  f[0..11] en el ancla (PsParams)
+	uint64_t     ps_cam = 0;
 };
 // (12-09h) Una textura (T# + S#) que muestrea algun draw de la cascada: buscada una vez por cascada, FIJADA en la cache
 // (SombrasTex::Buscar) hasta que la lista se recicla; su vista se crea al grabar.
@@ -1619,6 +1622,84 @@ void MuestraClave(uint64_t vbase, uint64_t vbytes, uint64_t anim, uint32_t k, ui
 	            static_cast<unsigned long long>(hif), static_cast<unsigned long long>(fr));
 }
 // Una entrada: true = anotada para el dibujo nativo (el juego no la emite). Solo lecturas de la RAM del juego.
+// (12-11e) Parametros del PS de recorte (f[0..9] + flags en f[10]) leidos de la fila de instancia / material / camara.
+// Se leen al anotar (para decidir) y OTRA VEZ en el ancla (hilo de render), como las filas del VS: el fundido por
+// instancia (+152), el tramado de LOD (umbral por camara[0x6ac]) y su centro cambian entre el job del juego y su draw.
+// false: faltan datos.
+bool PsParams(const PsTex& pt, const uint64_t* pk, uint64_t camblk, float* f, uint32_t& flags, bool& ruido, bool& alfa) {
+	for (int i = 0; i < 12; ++i) f[i] = 0.0f;
+	flags = 0, ruido = false, alfa = false;
+	if (pt.tipo == TA || pt.tipo == TAm || pt.tipo == TAL || pt.tipo == TF || pt.tipo == TALA) {
+		uint32_t g = 0;
+		if (!Lee(g, pk[3] + pt.og)) return false;
+		if (g != 0) { // (fundido por objeto encendido)
+			float centro[3] {}, rango[2] {}, uvp[2] {};
+			if (!LeeN(centro, pk[3] + 0x10, sizeof(centro)) || !LeeN(rango, pk[3] + pt.orango, sizeof(rango)) ||
+			    !LeeN(uvp, pk[3] + pt.ouv, sizeof(uvp)))
+				return false;
+			flags |= 1u;
+			f[0] = rango[0], f[1] = rango[1], f[2] = centro[0], f[3] = centro[1], f[4] = centro[2], f[5] = uvp[0], f[6] = uvp[1];
+			ruido = true;
+		}
+	}
+	if (pt.tipo == TAi || pt.tipo == TAiL || pt.tipo == TAiLA) {
+		// (12-09k) fila de la instancia 0 (s10 = 0, como las filas del VS): V# de [2]+0x10, +128..+152
+		uint32_t pv[4] {}, g = 0;
+		if (!LeeN(pv, pk[2] + 0x10, sizeof(pv)) || ((pv[1] >> 16u) & 0x3fffu) < 156u || pv[2] == 0) return false;
+		const uint64_t fila = pv[0] | (uint64_t {pv[1] & 0xffffu} << 32u);
+		if (!Lee(g, fila + 152u)) return false;
+		if (g != 0) {
+			float r5[5] {}, uvp[2] {};
+			if (!LeeN(r5, fila + 128u, sizeof(r5)) || !LeeN(uvp, pk[3] + (pt.tipo == TAiL ? pt.umbral : 0x28u), sizeof(uvp))) return false; // (TAiLA: +0x28)
+			flags |= 1u;
+			f[0] = r5[0], f[1] = r5[1], f[2] = r5[2], f[3] = r5[3], f[4] = r5[4], f[5] = uvp[0], f[6] = uvp[1];
+			ruido = true;
+		}
+	}
+	if (pt.tipo == TL || pt.tipo == TLA || pt.tipo == TAiL || pt.tipo == TAL || pt.tipo == TALA || pt.tipo == TAiLA) {
+		uint32_t pv[8] {}, sel = 0;
+		float    umbral = 0.0f, c0[3] {};
+		if (!LeeN(pv, pk[2] + 0x10, sizeof(pv))) return false;
+		const uint64_t pbase = pv[0] | (uint64_t {pv[1] & 0xffffu} << 32u), b2 = pv[4] | (uint64_t {pv[5] & 0xffffu} << 32u);
+		const uint32_t pstride = (pv[1] >> 16u) & 0x3fffu, st2 = (pv[5] >> 16u) & 0x3fffu;
+		if (pstride < 36u || pv[2] == 0 || st2 == 0 || pv[6] == 0 || !Lee(sel, (camblk & M48) + 0x6ac) ||
+		    4ull * sel + 4u > st2 || !Lee(umbral, b2 + 4ull * sel) || !Lee(c0[0], pbase) || !Lee(c0[1], pbase + 16u) ||
+		    !Lee(c0[2], pbase + 32u))
+			return false;
+		volatile float e2 = c0[0] * c0[0]; // (v_mul ; v_mac ; v_mac sin fusionar ; v_sqrt)
+		const float    e1 = c0[1] * c0[1];
+		e2                = e2 + e1;
+		const float e3    = c0[2] * c0[2];
+		e2                = e2 + e3;
+		f[7]              = umbral;
+		f[8]              = std::sqrt(static_cast<float>(e2));
+		if (pt.tipo == TLA || pt.tipo == TALA || pt.tipo == TAiLA) {
+			flags |= 16u, ruido = alfa = true;
+		} else if (umbral > 1.0f) {
+			g_tex_lod_sin.fetch_add(1, std::memory_order_relaxed); // (ruido UNORM <= 1 < umbral: no descarta nada)
+		} else {
+			flags |= 2u, ruido = true;
+		}
+	}
+	if (pt.tipo == TA || pt.tipo == TAm || pt.tipo == TAi || pt.tipo == TS || pt.tipo == TSg) {
+		flags |= pt.tipo == TSg ? 12u : 4u;
+		alfa = true;
+	}
+	if (alfa) {
+		float u = 0.0f;
+		if (!Lee(u, pk[3] + pt.umbral)) return false;
+		f[9] = pt.tipo == TAm ? 0.5f * u : u; // (4161e213: v_mul_f32 0.5 ; v_cmp_le a, eso)
+	}
+	std::memcpy(&f[10], &flags, 4);
+	return true;
+}
+// (12-11e) el ruido hace falta si el tipo PUEDE encender fundido o tramado (aunque al anotar este apagado): asi el ancla
+// puede encenderlo con el dato de ese momento sin cambiar de pipeline ni de texturas.
+bool PsPuedeRuido(const PsTex& pt) {
+	return pt.tipo == TA || pt.tipo == TAm || pt.tipo == TAL || pt.tipo == TF || pt.tipo == TALA || pt.tipo == TAi ||
+	       pt.tipo == TAiL || pt.tipo == TAiLA || pt.tipo == TL || pt.tipo == TLA;
+}
+
 bool AnotarDraw(Cas& s, uint64_t e) {
 	Cuenta&    k   = g_c[s.c];
 	const auto mal = [&](Motivo m) {
@@ -2091,72 +2172,16 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 		float    f[12] {};
 		uint32_t flags = 0;
 		bool     ruido = false, alfa = false;
-		if (pt.tipo == TA || pt.tipo == TAm || pt.tipo == TAL || pt.tipo == TF || pt.tipo == TALA) {
-			uint32_t g = 0;
-			if (!Lee(g, pk[3] + pt.og)) return sin_datos();
-			if (g != 0) { // (fundido por objeto encendido)
-				float centro[3] {}, rango[2] {}, uvp[2] {};
-				if (!LeeN(centro, pk[3] + 0x10, sizeof(centro)) || !LeeN(rango, pk[3] + pt.orango, sizeof(rango)) ||
-				    !LeeN(uvp, pk[3] + pt.ouv, sizeof(uvp)))
-					return sin_datos();
-				flags |= 1u;
-				f[0] = rango[0], f[1] = rango[1], f[2] = centro[0], f[3] = centro[1], f[4] = centro[2], f[5] = uvp[0], f[6] = uvp[1];
-				ruido = true;
-			}
-		}
-		if (pt.tipo == TAi || pt.tipo == TAiL || pt.tipo == TAiLA) {
-			// (12-09k) fila de la instancia 0 (s10 = 0, como las filas del VS): V# de [2]+0x10, +128..+152
-			uint32_t pv[4] {}, g = 0;
-			if (!LeeN(pv, pk[2] + 0x10, sizeof(pv)) || ((pv[1] >> 16u) & 0x3fffu) < 156u || pv[2] == 0) return sin_datos();
-			const uint64_t fila = pv[0] | (uint64_t {pv[1] & 0xffffu} << 32u);
-			if (!Lee(g, fila + 152u)) return sin_datos();
-			if (g != 0) {
-				float r5[5] {}, uvp[2] {};
-				if (!LeeN(r5, fila + 128u, sizeof(r5)) || !LeeN(uvp, pk[3] + (pt.tipo == TAiL ? pt.umbral : 0x28u), sizeof(uvp))) return sin_datos(); // (TAiLA: +0x28)
-				flags |= 1u;
-				f[0] = r5[0], f[1] = r5[1], f[2] = r5[2], f[3] = r5[3], f[4] = r5[4], f[5] = uvp[0], f[6] = uvp[1];
-				ruido = true;
-			}
-		}
-		if (pt.tipo == TL || pt.tipo == TLA || pt.tipo == TAiL || pt.tipo == TAL || pt.tipo == TALA || pt.tipo == TAiLA) {
-			uint32_t pv[8] {}, sel = 0;
-			float    umbral = 0.0f, c0[3] {};
-			if (!LeeN(pv, pk[2] + 0x10, sizeof(pv))) return sin_datos();
-			const uint64_t pbase = pv[0] | (uint64_t {pv[1] & 0xffffu} << 32u), b2 = pv[4] | (uint64_t {pv[5] & 0xffffu} << 32u);
-			const uint32_t pstride = (pv[1] >> 16u) & 0x3fffu, st2 = (pv[5] >> 16u) & 0x3fffu;
-			if (pstride < 36u || pv[2] == 0 || st2 == 0 || pv[6] == 0 || !Lee(sel, (static_cast<uint64_t>(s.rc[0x20]) & M48) + 0x6ac) ||
-			    4ull * sel + 4u > st2 || !Lee(umbral, b2 + 4ull * sel) || !Lee(c0[0], pbase) || !Lee(c0[1], pbase + 16u) ||
-			    !Lee(c0[2], pbase + 32u))
-				return sin_datos();
-			volatile float e2 = c0[0] * c0[0]; // (v_mul ; v_mac ; v_mac sin fusionar ; v_sqrt)
-			const float    e1 = c0[1] * c0[1];
-			e2                = e2 + e1;
-			const float e3    = c0[2] * c0[2];
-			e2                = e2 + e3;
-			f[7]              = umbral;
-			f[8]              = std::sqrt(static_cast<float>(e2));
-			if (pt.tipo == TLA || pt.tipo == TALA || pt.tipo == TAiLA) {
-				flags |= 16u, ruido = alfa = true;
-			} else if (umbral > 1.0f) {
-				g_tex_lod_sin.fetch_add(1, std::memory_order_relaxed); // (ruido UNORM <= 1 < umbral: no descarta nada)
-			} else {
-				flags |= 2u, ruido = true;
-			}
-		}
-		if (pt.tipo == TA || pt.tipo == TAm || pt.tipo == TAi || pt.tipo == TS || pt.tipo == TSg) {
-			flags |= pt.tipo == TSg ? 12u : 4u;
-			alfa = true;
-		}
+		if (!PsParams(pt, pk, static_cast<uint64_t>(s.rc[0x20]) & M48, f, flags, ruido, alfa)) return sin_datos();
+		const bool ruido_dato = ruido; // (12-11e)
+		if (NativoLimpio() && PsPuedeRuido(pt)) ruido = true;
 		uint32_t tn[8] {}, sn[4] {}, ta[8] {}, sa[4] {};
 		if (alfa) {
-			float u = 0.0f;
-			if (!Lee(u, pk[3] + pt.umbral) || !LeeN(ta, pk[3] + pt.tex, sizeof(ta)) || !LeeN(sa, pk[5] + 0x170, sizeof(sa)))
-				return sin_datos();
-			f[9] = pt.tipo == TAm ? 0.5f * u : u; // (4161e213: v_mul_f32 0.5 ; v_cmp_le a, eso)
+			if (!LeeN(ta, pk[3] + pt.tex, sizeof(ta)) || !LeeN(sa, pk[5] + 0x170, sizeof(sa))) return sin_datos();
 		}
 		if (ruido && (!LeeN(tn, pk[1] + 0xa00, sizeof(tn)) || !LeeN(sn, pk[5] + 0xb0, sizeof(sn)))) return sin_datos();
-		std::memcpy(&f[10], &flags, 4);
-		if (flags != 0) {
+		(void)ruido_dato;
+		if (flags != 0 || ruido) { // (12-11e: con LIMPIO tambien si solo PUEDE encenderse en el ancla)
 			uint32_t uvv[4] {}, eb = 0;
 			// (la transicion de la textura la hace el emulador en su primario: solo en hibrido)
 			if (!RnEnvio::Hibrido() || !VkListo() || !LeeN(uvv, (vt & M48) + 0x40, sizeof(uvv))) return sin_datos();
@@ -2185,6 +2210,9 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 			d.pipe_t = pu;
 			std::memcpy(&d.push[16], f, sizeof(f));
 			d.clase = 1u + static_cast<uint32_t>(tx);
+			d.ps_tx = tx;
+			for (int q = 0; q < 6; ++q) d.ps_pk[q] = pk[q];
+			d.ps_cam = static_cast<uint64_t>(s.rc[0x20]) & M48;
 		}
 	}
 	if (d.tarde && d.v2 >= 0) { // (12-10zd: el VS2 no se graba diferido; no pasa con skin_gpu, por si acaso)
@@ -2580,6 +2608,16 @@ bool GrabarTarde(void* p, VkCommandBuffer cb) {
 					if (std::memcmp(&f[q], &d.push[q], 4) != 0) cambio = true, d.push[q] = f[q];
 				}
 				g_filas_ancla[cambio ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+		if (d.ps_tx >= 0 && d.pipe_t >= 0) { // (12-11e) parametros del PS de AHORA (fundido / tramado de LOD)
+			float    f[12] {};
+			uint32_t fl = 0;
+			bool     ru = false, al = false;
+			if (PsParams(kPsTex[d.ps_tx], d.ps_pk, d.ps_cam, f, fl, ru, al)) {
+				const bool cambio = std::memcmp(f, &d.push[16], sizeof(f)) != 0;
+				g_ps_ancla[cambio ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+				std::memcpy(&d.push[16], f, sizeof(f));
 			}
 		}
 		if (d.t_base == 0) { // (estatica: su VkBuffer de MallasPuras ya fijado)
@@ -3220,6 +3258,8 @@ void Informe() {
 		std::printf("[sombras-puras] (12-11d) filas de instancia releidas en el ancla: iguales %llu, CAMBIADAS desde el gancho %llu "
 		            "(cambiadas = el juego reescribio la fila entre su job y el draw: antes el nativo usaba la vieja)\n",
 		            static_cast<unsigned long long>(g_filas_ancla[0].load()), static_cast<unsigned long long>(g_filas_ancla[1].load()));
+		std::printf("[sombras-puras] (12-11e) parametros del PS de recorte releidos en el ancla: iguales %llu, CAMBIADOS %llu\n",
+		            static_cast<unsigned long long>(g_ps_ancla[0].load()), static_cast<unsigned long long>(g_ps_ancla[1].load()));
 	}
 	std::fflush(stdout);
 }
