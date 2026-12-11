@@ -55,6 +55,8 @@ struct Info {
 [[nodiscard]] const Info* Find(const DrawPrep::Key& key);
 enum class Counter : uint32_t { Hit, Miss, UpcomingHit, UpcomingMiss, Full, Mismatch, Count };
 void Add(Counter counter);
+// Fase 2: a run of `packets` direct register writes the GPU thread ran without its loop work.
+void AddRegisterRun(uint32_t packets);
 void LogIfDue();
 } // namespace RunPrep
 

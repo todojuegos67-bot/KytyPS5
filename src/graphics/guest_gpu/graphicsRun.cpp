@@ -209,6 +209,12 @@ static bool RegisterOnlyPacket(uint32_t opcode) {
 	}
 }
 
+// KYTY_RENDER_MT (fase 2): runs of direct register writes without the per-packet loop work.
+static bool RegisterRunFastPath() {
+	static const bool on = RunPrep::Enabled() && std::getenv("KYTY_PM4_TRACE") == nullptr;
+	return on;
+}
+
 // KYTY_DRAW_PIPE: packets stage A runs while the draw thread still has draws (no renderer, no
 // GPU-written memory): register writes, argument bases, calls and chains of command buffers, and
 // NOPs that only skip or name. Everything else drains the draw thread first.
@@ -2759,6 +2765,45 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		}
 		cursor.offset_dw += packet_dw;
 		execution.m_made_progress = true;
+		// KYTY_RENDER_MT fase 2: the direct register writes that follow a register write in the same
+		// command buffer run back to back here, without the per-packet work of this loop (replay,
+		// draw pipe, trace and profiler checks, which none of them needs while those are off). The
+		// same handlers run in the same order on the same words: only the loop around them is cut.
+		if (RegisterRunFastPath() && RegisterOnlyPacket(opcode) && execution.m_next_buffer.empty() &&
+		    !t_segment_held && !Profiler::g_counters && !GraphicsRunDebugDumpEnabled() &&
+		    !RenderStats::IndirectReplayConfigured()) {
+			uint32_t batched = 0;
+			while (cursor.offset_dw + 2u <= total_dw) {
+				const auto* const next   = cursor.commands.data() + cursor.offset_dw;
+				const auto        header = next[0];
+				const auto        op     = (header >> 8u) & 0xffu;
+				// Type-3, not predicated, a direct register write.
+				if ((header >> 30u) != 3u || (header & 1u) != 0 ||
+				    (op != Pm4::IT_SET_CONTEXT_REG && op != Pm4::IT_SET_SH_REG &&
+				     op != Pm4::IT_SET_UCONFIG_REG && op != Pm4::IT_SET_UCONFIG_REG_INDEX)) {
+					break;
+				}
+				const auto left = total_dw - cursor.offset_dw;
+				if (KYTY_PM4_LEN(header) > left) break; // the normal path reports it
+				if (g_gpu_state != nullptr) {
+					g_gpu_state->ProcessCommands();
+				}
+				const auto dw = g_cp_op_func[op](*this, header, next + 1, left, total_dw) + 1;
+				EXIT_IF(dw > left);
+				if (execution.m_suspended) {
+					// As the normal path: the packet runs again when the processor resumes.
+					RunPrep::AddRegisterRun(batched);
+					NoteSuspendSite(next, left);
+					return;
+				}
+				cursor.offset_dw += dw;
+				batched++;
+				if (!execution.m_next_buffer.empty()) break;
+			}
+			if (batched != 0) {
+				RunPrep::AddRegisterRun(batched);
+			}
+		}
 		if (!execution.m_next_buffer.empty()) {
 			// Chains and taken branches reuse the fetcher; only calls retain a return cursor.
 			if (execution.m_chain) {

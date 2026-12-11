@@ -95,6 +95,17 @@ void Add(Counter counter) {
 	g_counters[static_cast<size_t>(counter)].fetch_add(1, std::memory_order_relaxed);
 }
 
+namespace {
+std::atomic<uint64_t> g_reg_runs {0};
+std::atomic<uint64_t> g_reg_packets {0};
+} // namespace
+
+void AddRegisterRun(uint32_t packets) {
+	if (packets == 0) return;
+	g_reg_runs.fetch_add(1, std::memory_order_relaxed);
+	g_reg_packets.fetch_add(packets, std::memory_order_relaxed);
+}
+
 void LogIfDue() {
 	static auto last = std::chrono::steady_clock::now();
 	const auto  now  = std::chrono::steady_clock::now();
@@ -103,6 +114,11 @@ void LogIfDue() {
 	last           = now;
 	uint64_t v[static_cast<size_t>(Counter::Count)];
 	for (size_t i = 0; i < std::size(v); i++) v[i] = g_counters[i].exchange(0);
+	const uint64_t reg_runs = g_reg_runs.exchange(0), reg_packets = g_reg_packets.exchange(0);
+	std::fprintf(stderr,
+	             "[render-mt] fase2 registros seguidos sin el bucle por paquete: %.0f paquetes/s en "
+	             "%.0f tandas/s\n",
+	             reg_packets / s, reg_runs / s);
 	std::fprintf(stderr,
 	             "[render-mt] fase1 escaneo de tandas en el hilo previo: usados %.0f/s, en el render "
 	             "%.0f/s (%.1f %%), listas usadas %.0f/s, listas en el render %.0f/s, anillo lleno "
