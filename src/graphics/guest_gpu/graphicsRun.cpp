@@ -3687,9 +3687,9 @@ static void NoteDispatchQueue(uint64_t addr, bool async, uint32_t x, uint32_t y,
 // (g_run_expected_next, declared at the top).
 
 // stop, stop_at (KYTY_QUEUE_STATS, [run-breaks]): why and where the scan gave up.
-static const uint32_t* NextRunDispatch(const uint32_t* p, const uint32_t* end,
-                                       std::array<uint32_t, 3>* local, uint32_t* stop = nullptr,
-                                       const uint32_t** stop_at = nullptr) {
+const uint32_t* NextRunDispatch(const uint32_t* p, const uint32_t* end,
+                                std::array<uint32_t, 3>* local, uint32_t* stop,
+                                const uint32_t** stop_at) {
 	const auto gave_up = [&](uint32_t key, const uint32_t* at) -> const uint32_t* {
 		if (stop != nullptr) *stop = key;
 		if (stop_at != nullptr) *stop_at = at;
@@ -3775,6 +3775,9 @@ static bool RunBreakThenDispatch(const uint32_t* p, const uint32_t* end) {
 	return false;
 }
 
+static void ScanRunUpcoming(CommandProcessor& cp, const uint32_t* packet, const uint32_t* end,
+                            std::vector<DispatchRunIndirect>& upcoming);
+
 // packet, end: the dispatch packet and the end of its command buffer (nullptr: unknown).
 static void PrepareDispatchRun(CommandProcessor& cp, bool indirect, const uint32_t* packet,
                                const uint32_t* end) {
@@ -3852,8 +3855,24 @@ static void PrepareDispatchRun(CommandProcessor& cp, bool indirect, const uint32
 	static const bool run_breaks = QueueStatsEnabled();
 	uint32_t          stop       = 0;
 	const uint32_t*   stop_at    = nullptr;
-	const uint32_t* next = NextRunDispatch(packet + KYTY_PM4_LEN(packet[0]), end, nullptr,
-	                                       run_breaks || reasons ? &stop : nullptr, &stop_at);
+	// KYTY_RENDER_MT: the scanner thread's pre-decode of this packet (diagnostics scan here).
+	const RunPrep::Info* prep = nullptr;
+	if (RunPrep::Enabled() && !run_breaks && !reasons) {
+		if (const auto* key = DrawPrep::Current(); key != nullptr && key->packet == packet) {
+			prep = RunPrep::Find(*key);
+			if (prep != nullptr && prep->end != end) prep = nullptr;
+		}
+		RunPrep::Add(prep != nullptr ? RunPrep::Counter::Hit : RunPrep::Counter::Miss);
+		RunPrep::LogIfDue();
+	}
+	const uint32_t* next =
+	    prep != nullptr && !RunPrep::Verify()
+	        ? prep->next
+	        : NextRunDispatch(packet + KYTY_PM4_LEN(packet[0]), end, nullptr,
+	                          run_breaks || reasons ? &stop : nullptr, &stop_at);
+	if (prep != nullptr && RunPrep::Verify() && prep->next != next) {
+		RunPrep::Add(RunPrep::Counter::Mismatch);
+	}
 	if (reasons) g_run_last_stop = next == nullptr ? stop : 0u;
 	if (run_breaks && next == nullptr) {
 		QueueStatsNoteRunBreak(stop, RunBreakThenDispatch(stop_at, end));
@@ -3871,8 +3890,50 @@ static void PrepareDispatchRun(CommandProcessor& cp, bool indirect, const uint32
 		return;
 	}
 	run.upcoming.clear();
+	if (prep != nullptr && prep->has_upcoming && !prep->upcoming.empty() &&
+	    prep->upcoming.front().packet == packet) {
+		RunPrep::Add(RunPrep::Counter::UpcomingHit);
+		for (const auto& e: prep->upcoming) {
+			if (run.upcoming.size() >= 1024) break; // as ScanRunUpcoming
+			uint64_t args = e.args;
+			if (e.base_relative) {
+				const auto base = cp.GetDispatchIndirectArgsBaseAddress();
+				if (base == 0) break;
+				args = base + e.args;
+			}
+			if (args != 0 && (args & 3u) == 0) {
+				run.upcoming.push_back({e.packet, args, e.local});
+			}
+		}
+		if (!RunPrep::Verify()) {
+			return;
+		}
+		auto taken = std::move(run.upcoming);
+		run.upcoming.clear();
+		// Verify: the scan below must give the same list.
+		struct Check {
+			std::vector<DispatchRunIndirect>& list;
+			std::vector<DispatchRunIndirect>  taken;
+			~Check() {
+				bool same = list.size() == taken.size();
+				for (size_t i = 0; same && i < list.size(); i++) {
+					same = list[i].packet == taken[i].packet && list[i].args == taken[i].args &&
+					       list[i].local == taken[i].local;
+				}
+				if (!same) RunPrep::Add(RunPrep::Counter::Mismatch);
+			}
+		} check {run.upcoming, std::move(taken)};
+		ScanRunUpcoming(cp, packet, end, run.upcoming);
+		return;
+	}
+	if (prep != nullptr) RunPrep::Add(RunPrep::Counter::UpcomingMiss);
+	ScanRunUpcoming(cp, packet, end, run.upcoming);
+}
+
+static void ScanRunUpcoming(CommandProcessor& cp, const uint32_t* packet, const uint32_t* end,
+                            std::vector<DispatchRunIndirect>& upcoming) {
 	std::array<uint32_t, 3> local {0, 0, 0};
-	for (const uint32_t* p = packet; p != nullptr && run.upcoming.size() < 1024;) {
+	for (const uint32_t* p = packet; p != nullptr && upcoming.size() < 1024;) {
 		const uint32_t header = p[0] & ~1u;
 		if (((header >> 8u) & 0xffu) == Pm4::IT_DISPATCH_INDIRECT) {
 			uint64_t args = 0;
@@ -3890,7 +3951,7 @@ static void PrepareDispatchRun(CommandProcessor& cp, bool indirect, const uint32
 			}
 			if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0 && args != 0 &&
 			    (args & 3u) == 0) {
-				run.upcoming.push_back({p, args, local});
+				upcoming.push_back({p, args, local});
 			}
 		}
 		p = NextRunDispatch(p + KYTY_PM4_LEN(header), end, &local);

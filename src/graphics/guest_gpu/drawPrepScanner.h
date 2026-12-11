@@ -9,6 +9,9 @@
 #include <mutex>
 #include <span>
 #include <thread>
+#include <vector>
+
+#include "graphics/host_gpu/renderer/drawPrep.h"
 
 namespace Libs::Graphics {
 
@@ -23,6 +26,43 @@ class Context;
 // submission when it is queued, ahead of the GPU thread, follows its register writes on a command
 // processor of its own (which never executes anything), and prepares the descriptor walks of its
 // draws for the GPU thread to take.
+
+// KYTY_RENDER_MT (fase 1, apagado por defecto): the draw-prep scanner also pre-decodes the
+// dispatch-run structure of each command stream (what CommandProcessor's PrepareDispatchRun scans
+// on the GPU thread: the next dispatch of the run and the run's indirect dispatches). It depends
+// only on the command words, which the game may not change between submit and execution, so the
+// GPU thread takes it without any validation. One single-producer/single-consumer ring per queue,
+// lock-free; a result that is missing, late or for another buffer only means the GPU thread scans
+// as before. KYTY_RENDER_MT=2: every result taken is compared with the scan ([render-mt] lines).
+namespace RunPrep {
+[[nodiscard]] bool Enabled();
+[[nodiscard]] bool Verify();
+struct Upcoming {
+	const uint32_t*         packet        = nullptr;
+	uint64_t                args          = 0; // absolute, or an offset from the args base
+	bool                    base_relative = false;
+	std::array<uint32_t, 3> local {};
+};
+struct Info {
+	DrawPrep::Key         key;
+	const uint32_t*       end  = nullptr; // the end of the command buffer the packet is in
+	const uint32_t*       next = nullptr; // NextRunDispatch of the packet
+	bool                  has_upcoming = false;
+	std::vector<Upcoming> upcoming;
+};
+// GPU thread: the pre-decoded info of `key` (its queue's ring), or null. Valid until the next
+// call on the same queue.
+[[nodiscard]] const Info* Find(const DrawPrep::Key& key);
+enum class Counter : uint32_t { Hit, Miss, UpcomingHit, UpcomingMiss, Full, Mismatch, Count };
+void Add(Counter counter);
+void LogIfDue();
+} // namespace RunPrep
+
+// graphicsRun.cpp: the next dispatch of a dispatch run (KYTY_DISPATCH_RUNS), or null.
+const uint32_t* NextRunDispatch(const uint32_t* p, const uint32_t* end,
+                                std::array<uint32_t, 3>* local, uint32_t* stop = nullptr,
+                                const uint32_t** stop_at = nullptr);
+
 class DrawPrepScanner final {
 public:
 	explicit DrawPrepScanner(RenderContext& renderer);
@@ -54,6 +94,9 @@ private:
 	void Scan(const Item& item);
 	void ScanDraw(uint64_t seq, uint32_t ordinal, const uint32_t* packet);
 	void ScanDispatch(uint64_t seq, uint32_t ordinal, const uint32_t* packet, uint32_t opcode);
+	// KYTY_RENDER_MT: the dispatch-run pre-decode of one dispatch packet.
+	void PrepareRun(uint64_t seq, uint32_t ordinal, const uint32_t* packet, uint32_t length,
+	                const uint32_t* end, uint32_t opcode, const uint32_t*& expected_next);
 	bool ApplyRegisterIndirect(uint32_t header, const uint32_t* body);
 	void ApplyContextState(uint32_t operation);
 

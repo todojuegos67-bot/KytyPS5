@@ -5,6 +5,7 @@
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
+#include "graphics/host_gpu/renderer/dispatchRun.h"
 #include "graphics/host_gpu/renderer/drawPrep.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -13,6 +14,10 @@
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <array>
 #include <vector>
 
@@ -27,8 +32,153 @@ bool IsGraphicsDraw(uint32_t opcode) {
 
 } // namespace
 
+namespace RunPrep {
+
+bool Enabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_RENDER_MT");
+		return value != nullptr && value[0] >= '1' && value[0] <= '9' && DrawPrep::Enabled() &&
+		       DispatchRunsEnabled();
+	}();
+	return enabled;
+}
+
+bool Verify() {
+	static const bool verify = [] {
+		const char* value = std::getenv("KYTY_RENDER_MT");
+		return value != nullptr && value[0] == '2';
+	}();
+	return verify;
+}
+
+namespace {
+// Single producer (the scanner) and single consumer (whichever command-processor thread runs the
+// queue; a queue changes threads only under the GPU queue lock). The producer writes slots in
+// [tail, head + Size) and publishes them with tail (release); the consumer reads slots in
+// [head, tail) and gives them back with head (release). No lock, no wait on either side.
+constexpr uint64_t RingSize = 4096;
+struct Ring {
+	std::array<Info, RingSize> slots;
+	alignas(64) std::atomic<uint64_t> head {0};
+	alignas(64) std::atomic<uint64_t> tail {0};
+};
+std::array<std::unique_ptr<Ring>, DrawPrep::MaxQueues> g_rings;
+std::array<std::atomic<uint64_t>, static_cast<size_t>(Counter::Count)> g_counters {};
+
+Ring& RingOf(uint32_t queue) {
+	// Created before the scanner thread starts (DrawPrepScanner constructor): never raced.
+	return *g_rings[queue % DrawPrep::MaxQueues];
+}
+} // namespace
+
+const Info* Find(const DrawPrep::Key& key) {
+	auto&    ring = RingOf(key.queue);
+	uint64_t head = ring.head.load(std::memory_order_relaxed);
+	const uint64_t tail = ring.tail.load(std::memory_order_acquire);
+	const Info* found = nullptr;
+	while (head < tail) {
+		const auto& slot = ring.slots[head % RingSize];
+		if (slot.key == key) {
+			found = &slot; // kept: a packet suspended and run again asks again
+			break;
+		}
+		if (!slot.key.Before(key)) {
+			break; // the scanner prepared a later packet only (this one was skipped)
+		}
+		head++;
+	}
+	ring.head.store(head, std::memory_order_release);
+	return found;
+}
+
+void Add(Counter counter) {
+	g_counters[static_cast<size_t>(counter)].fetch_add(1, std::memory_order_relaxed);
+}
+
+void LogIfDue() {
+	static auto last = std::chrono::steady_clock::now();
+	const auto  now  = std::chrono::steady_clock::now();
+	if (now - last < std::chrono::seconds(5)) return;
+	const double s = std::chrono::duration<double>(now - last).count();
+	last           = now;
+	uint64_t v[static_cast<size_t>(Counter::Count)];
+	for (size_t i = 0; i < std::size(v); i++) v[i] = g_counters[i].exchange(0);
+	std::fprintf(stderr,
+	             "[render-mt] fase1 escaneo de tandas en el hilo previo: usados %.0f/s, en el render "
+	             "%.0f/s (%.1f %%), listas usadas %.0f/s, listas en el render %.0f/s, anillo lleno "
+	             "%.0f/s, DIFERENCIAS %llu%s\n",
+	             v[0] / s, v[1] / s, v[0] + v[1] ? 100.0 * v[0] / (v[0] + v[1]) : 0.0, v[2] / s,
+	             v[3] / s, v[4] / s, static_cast<unsigned long long>(v[5]),
+	             Verify() ? " (verificando: se usa el escaneo del render)" : "");
+}
+
+} // namespace RunPrep
+
 DrawPrepScanner::DrawPrepScanner(RenderContext& renderer): m_renderer(renderer) {
+	for (auto& ring: RunPrep::g_rings) {
+		if (ring == nullptr) ring = std::make_unique<RunPrep::Ring>();
+	}
 	m_thread = std::thread([this] { Run(); });
+}
+
+
+void DrawPrepScanner::PrepareRun(uint64_t seq, uint32_t ordinal, const uint32_t* packet,
+                                 uint32_t length, const uint32_t* end, uint32_t opcode,
+                                 const uint32_t*& expected_next) {
+	const bool start = expected_next != packet;
+	const auto* next = NextRunDispatch(packet + length, end, nullptr);
+	expected_next    = next;
+	const DrawPrep::Key key {.queue = m_queue, .seq = seq, .ordinal = ordinal, .packet = packet};
+	if (!DrawPrep::GpuProgress(m_queue).Before(key)) {
+		return; // the GPU thread is there already
+	}
+	auto&          ring = RunPrep::RingOf(m_queue);
+	const uint64_t tail = ring.tail.load(std::memory_order_relaxed);
+	if (tail - ring.head.load(std::memory_order_acquire) >= RunPrep::RingSize) {
+		RunPrep::Add(RunPrep::Counter::Full); // never wait: the GPU thread scans this one
+		return;
+	}
+	auto& info        = ring.slots[tail % RunPrep::RingSize];
+	info.key          = key;
+	info.end          = end;
+	info.next         = next;
+	info.has_upcoming = false;
+	info.upcoming.clear();
+	const uint32_t mode = opcode != Pm4::IT_DISPATCH_INDIRECT ? 0u
+	                      : packet[0] == 0xc0021600u          ? packet[3]
+	                                                          : packet[2];
+	if (start && opcode == Pm4::IT_DISPATCH_INDIRECT &&
+	    (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
+		// As ScanRunUpcoming (graphicsRun.cpp), with the args of the short form left as an offset
+		// (the GPU thread adds its args base) and the args checks left to the GPU thread.
+		info.has_upcoming = true;
+		std::array<uint32_t, 3> local {0, 0, 0};
+		for (const uint32_t* p = packet; p != nullptr && info.upcoming.size() < 4096;) {
+			const uint32_t header = p[0] & ~1u;
+			if (((header >> 8u) & 0xffu) == Pm4::IT_DISPATCH_INDIRECT) {
+				RunPrep::Upcoming e {.packet = p, .local = local};
+				uint32_t          m = 0;
+				if (header == 0xc0021600u) {
+					e.args = p[1] | (static_cast<uint64_t>(p[2]) << 32u);
+					m      = p[3];
+				} else if (header == 0xc0011600u) {
+					e.args          = p[1];
+					e.base_relative = true;
+					m               = p[2];
+				} else {
+					break;
+				}
+				if ((m & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
+					info.upcoming.push_back(e);
+				}
+			}
+			p = NextRunDispatch(p + KYTY_PM4_LEN(header), end, &local);
+		}
+		if (info.upcoming.size() >= 4096) {
+			info.has_upcoming = false; // longer than the GPU thread's cap may need: scan there
+		}
+	}
+	ring.tail.store(tail + 1, std::memory_order_release);
 }
 
 DrawPrepScanner::QueueState& DrawPrepScanner::State(uint32_t queue) {
@@ -279,6 +429,7 @@ void DrawPrepScanner::Scan(const Item& item) {
 	};
 	std::vector<Cursor> stack {{item.commands}};
 	uint32_t            ordinal = 0;
+	const uint32_t*     run_expected_next = nullptr; // KYTY_RENDER_MT, as g_run_expected_next
 	while (!stack.empty()) {
 		auto& cursor = stack.back();
 		if (cursor.offset >= cursor.commands.size()) {
@@ -315,6 +466,11 @@ void DrawPrepScanner::Scan(const Item& item) {
 			if (IsGraphicsDraw(opcode)) {
 				ScanDraw(item.seq, this_ordinal, packet);
 			} else {
+				if (RunPrep::Enabled()) {
+					PrepareRun(item.seq, this_ordinal, packet, length,
+					           cursor.commands.data() + cursor.commands.size(), opcode,
+					           run_expected_next);
+				}
 				ScanDispatch(item.seq, this_ordinal, packet, opcode);
 			}
 			cursor.offset += length;
