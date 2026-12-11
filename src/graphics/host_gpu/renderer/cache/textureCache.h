@@ -69,8 +69,6 @@ public:
 
 	// A depth-compare sample may read an R32 float image as it is (ResolveDepthOverlap: the spot-shadow pool).
 	[[nodiscard]] bool R32DepthCompareSupported() const;
-	// (VRAM-GORDO) Lo mismo para R16 unorm (el pool de 384x384x360 D16 <-> R16): KYTY_R16_SHADOW_POOL.
-	[[nodiscard]] bool R16DepthCompareSupported() const;
 
 	TextureCache(GraphicContext& graphics, CommandScheduler& scheduler, PageManager& page_manager,
 	             BufferCache& buffer_cache);

@@ -116,35 +116,6 @@ static uint64_t RealSmallCardBudget(uint64_t budget) {
 	const uint64_t cap = SimulatedDriverBudget(g_real_vram_heap);
 	return std::min(budget, cap - std::min(cap, MeasuredOthers()));
 }
-// (TARJETA-ENTERA, 12-11, el usuario: VRAM a 7,8 GB de 8 en el Administrador de tareas y "cosas raras" en las sombras)
-// Log 20261211-034824-269: el tope de 7168 solo miraba el uso del PROCESO (6590); con otros procesos en 1110 la tarjeta
-// entera iba a 7700 > 7372 del driver simulado: en una de 8 GB de verdad Windows pagina VRAM. Con KYTY_VRAM_TOPE_MIB
-// (el lanzador solo lo pone con graficas de <= 8 GB) el limite es sobre la tarjeta entera: proceso + otros <= el menor de
-// tope y presupuesto del driver - 256; el presupuesto del juego = ese limite - otros (minimo 4096 MiB). Si los otros
-// crecen, el juego cede (vaciado a 64 MiB/s, tex-stream por las lejanas). "Otros" = contador de Windows de la tarjeta menos
-// el uso DXGI del proceso: el lastre de la simulacion (si lo hubiera) es del proceso y QueryLocalVideoMemory ya lo resta,
-// asi que no cuenta ni como otros ni como uso real.
-uint64_t VramTarjetaOtros() {
-	uint64_t all = 0, others = 0;
-	if (!LocalPlatform::QueryAdapterDedicatedUsage(&all, &others)) return 0;
-	return others;
-}
-uint64_t VramTarjetaLimite() { // ~0 sin tope; si no, lo que le toca al proceso
-	static const uint64_t tope = [] {
-		const char* t = std::getenv("KYTY_VRAM_TOPE_MIB");
-		const long  m = t != nullptr ? std::atol(t) : 0;
-		return m > 0 ? uint64_t(m) << 20u : uint64_t {0};
-	}();
-	if (tope == 0) return ~uint64_t {0};
-	const uint64_t heap   = g_simulated_vram != 0 ? g_simulated_vram : g_real_vram_heap;
-	uint64_t       tarjeta = tope;
-	if (heap != 0) {
-		const uint64_t drv = SimulatedDriverBudget(heap);
-		tarjeta            = std::min(tarjeta, drv - std::min(drv, uint64_t {256} << 20u));
-	}
-	const uint64_t otros = VramTarjetaOtros();
-	return std::max(tarjeta - std::min(tarjeta, otros), uint64_t {4096} << 20u);
-}
 static std::mutex g_image_pool_mutex;
 static uint64_t   g_image_pool_bytes = 0;
 static uint64_t   FlushImagePool(uint64_t budget, uint64_t* held_us);
@@ -485,16 +456,6 @@ bool GraphicContext::CreateAllocator() {
 		VmaPoolCreateInfo pool {};
 		if (vmaFindMemoryTypeIndexForBufferInfo(allocator, &buffer, &allocation, &type) == VK_SUCCESS) {
 			pool.memoryTypeIndex = type;
-			// (vram-hueco2, 12-11) Bloques de 16 MiB en el pool de bufferes (antes los 32 comunes): logs 20261211-004505 /
-			// -034824: tras cada compactacion quedan 140-221 MiB libres con 264-373 bufferes que no se pueden mover y 0
-			// bloques liberados; cada uno retiene su bloque entero. Mitad de bloque, mitad de lo retenido.
-			// KYTY_BUFPOOL_BLOCK_MB=32 como antes.
-			uint64_t pool_mb = 32; // (12-11) vuelta a 32: triangulos estirados en la captura del usuario tras los bloques de 16
-			if (const char* t = std::getenv("KYTY_BUFPOOL_BLOCK_MB"); t != nullptr && std::strtoull(t, nullptr, 10) > 0)
-				pool_mb = std::strtoull(t, nullptr, 10);
-			pool.blockSize = pool_mb << 20u;
-			std::printf("[vram-hueco2] pool de bufferes del juego con bloques de %llu MiB (KYTY_BUFPOOL_BLOCK_MB)\n",
-			            static_cast<unsigned long long>(pool_mb));
 			if (vmaCreatePool(allocator, &pool, &game_buffer_pool) != VK_SUCCESS) game_buffer_pool = nullptr;
 		}
 		std::printf("Game buffers: %s\n", game_buffer_pool != nullptr ? "own pool, compacted (KYTY_BUFFER_DEFRAG=0 turns it off)"
@@ -899,7 +860,7 @@ uint64_t GraphicContext::GetTotalMemoryBudget(bool capped) const {
 		budget = RealSmallCardBudget(budget); // (VRAM-REAL)
 	}
 	if (discrete) {
-		uint64_t result = std::min(budget - std::min<uint64_t>(budget / 8, 1024ull * 1024 * 1024), VramTarjetaLimite()); // (TARJETA-ENTERA)
+		uint64_t result = budget - std::min<uint64_t>(budget / 8, 1024ull * 1024 * 1024);
 		// (VRAM-REPARTO, 11-24; KYTY_VRAM_REPARTO=0 lo apaga; KYTY_VRAM_MARGEN_MB=<n>, 256 por defecto) Solo con la VRAM del
 		// adaptador <= 8 GB. Log 20261124-113637 (8 GB simulados): driver 6937 MiB -> [vram] 6070 (- 1/8) -> caches 5120
 		// (local - 3 GiB): 1817 MiB de un presupuesto ya medido por el driver se perdian en dos margenes fijos; el juego usa
@@ -911,7 +872,7 @@ uint64_t GraphicContext::GetTotalMemoryBudget(bool capped) const {
 				const char* v = std::getenv("KYTY_VRAM_MARGEN_MB");
 				return (v != nullptr ? std::strtoull(v, nullptr, 10) : 256ull) << 20u;
 			}();
-			const uint64_t r = std::min(budget - std::min(budget, margen), VramTarjetaLimite()); // (TARJETA-ENTERA)
+			const uint64_t r = budget - std::min(budget, margen);
 			if (!capped) return r;
 			static const uint64_t forced8 = [] {
 				const char* text = std::getenv("KYTY_VRAM_BUDGET_MB");
@@ -1594,23 +1555,6 @@ void VramDrvReport(const GraphicContext& g) {
 	            mib(lv(VramDrv::CatSparseBuf)), cnt(VramDrv::CatSparseBuf), mib(lv(VramDrv::CatVramStore)),
 	            mib(lv(VramDrv::CatOtro)), cnt(VramDrv::CatOtro), mib(interno), mib(hv(VramDrv::CatHostImport)), mib(host));
 	(void)local_allocs;
-	// (vram-driver, 12-11) Regla: lo interno del driver no crece en la partida. Base = el valor a los 90 s (zona cargada);
-	// luego crecimiento contra esa base (debe ser ~0) y objetos que el emulador crea fuera de vkAllocateMemory.
-	{
-		static int     reports = 0;
-		static int64_t base = -1, maximo = 0;
-		if (++reports == 18) base = interno;
-		maximo = std::max(maximo, interno);
-		const uint64_t g2 = VramRecursos::g_graphics.load(), c2 = VramRecursos::g_compute.load();
-		const uint64_t e2 = VramRecursos::g_expulsados.load(), r2 = VramRecursos::g_rehechos.load();
-		const uint64_t pip = g2 + c2 - std::min(g2 + c2, e2 - std::min(e2, r2));
-		std::printf("[vram-driver] interno %lld MiB (max %lld); crecimiento desde la carga %lld MiB (debe ser ~0%s); "
-		            "pipelines vivos %llu; pools de descriptores vivos %lld, destruidos de sobra %lld\n",
-		            mib(interno), mib(maximo), base < 0 ? 0LL : static_cast<long long>((interno - base) >> 20),
-		            base < 0 ? ", base a los 90 s" : "", static_cast<unsigned long long>(pip),
-		            static_cast<long long>(VramDrv::g_desc_pools.load()),
-		            static_cast<long long>(VramDrv::g_desc_pools_destruidos.load()));
-	}
 	std::fflush(stdout);
 }
 

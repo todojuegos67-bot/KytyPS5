@@ -31,7 +31,6 @@
 #include <intrin.h>
 #endif
 #include "atasco-gpu.h"     // (atasco-gpu) GPU entera lenta -> lejanas -1
-#include "sombras-vram.h"   // (SOMBRAS-VRAM) lo que muestrean las sombras no se limita
 #include "gestor-memoria.h" // (M7) el nivel lo decide la presion de VRAM del gestor central
 
 #if defined(_WIN32) && defined(__clang__)
@@ -120,16 +119,6 @@ inline void KYTY_TEXSTREAM_SYSV Gancho(uint8_t* req, uint64_t a, uint32_t b, uin
 	if (nivel <= 0) return;
 	const uint8_t* tex = *reinterpret_cast<uint8_t* const*>(req + 8);
 	if (tex == nullptr || *reinterpret_cast<const int32_t*>(tex + 0x6c) > 0) return; // fijada
-	{
-		// (SOMBRAS-VRAM, 12-11) La textura (T# en CTexture+0xbc, base = ((T#[1] & 0xff) << 32 | T#[0]) << 8) la muestrea un
-		// draw de sombra: su detalle no se toca (un mip menos cambia la silueta del recorte alfa de la sombra).
-		const auto* t  = reinterpret_cast<const uint32_t*>(tex + 0xbc);
-		const uint64_t base = ((static_cast<uint64_t>(t[1] & 0xffu) << 32u) | t[0]) << 8u;
-		if (SombrasVram::Es(base)) {
-			SombrasVram::c_ts_protegidas.fetch_add(1, std::memory_order_relaxed);
-			return;
-		}
-	}
 	const int  want = req[0x12], mx = req[0x13], mn = req[0x14];
 	const bool no_muestreada = (*reinterpret_cast<const uint32_t*>(req + 0x1c) & 0x80000000u) != 0;
 	int        cap = want;

@@ -275,11 +275,6 @@ uint64_t ImagePoolBytes();
 // Offline tools: the emulator's device without a window (vulkanWindow.cpp).
 bool CreateHeadlessGraphicContext(GraphicContext& graphic_ctx);
 
-// (TARJETA-ENTERA, vma.cpp) VRAM de los demas procesos en la tarjeta y lo que le toca al proceso con KYTY_VRAM_TOPE_MIB
-// (~0 sin tope).
-uint64_t VramTarjetaOtros();
-uint64_t VramTarjetaLimite();
-
 } // namespace Libs::Graphics
 
 #endif /* EMULATOR_INCLUDE_EMULATOR_GRAPHICS_GRAPHICCONTEXT_H_ */

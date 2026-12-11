@@ -8374,9 +8374,8 @@ void BufferCache::Defragment(uint64_t tick) {
 		// Si no, se mueve y sus salidas pasan al bufer nuevo (TraspasaMovido, como JoinOverlap con Traspasa): misma pose,
 		// mismo contenido (CopyFrom abajo). KYTY_COMPACTAR_SOMBRAS=0: como antes (no se mueve ninguno leido por las sombras).
 		static const bool mover_sombras = [] {
-			// (12-11) APAGADO por defecto: triangulos estirados (mallas rotas) en la captura del usuario; =1 lo enciende.
 			const char* v = std::getenv("KYTY_COMPACTAR_SOMBRAS");
-			return v != nullptr && std::strcmp(v, "1") == 0;
+			return v == nullptr || std::strcmp(v, "0") != 0;
 		}();
 		const bool de_sombras = PielSombras::Usado(static_cast<VkBuffer>(old->Handle()));
 		if (de_sombras && (!mover_sombras || PielSombras::FijadoAhora(static_cast<VkBuffer>(old->Handle())))) {
