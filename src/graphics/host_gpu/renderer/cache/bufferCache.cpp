@@ -14,6 +14,7 @@
 #include "write-guard.h"
 #include "parallel-pages.h"
 #include "readback-queue.h"
+#include "result-snapshots.h"
 #include "local-platform.h"
 #include "fresh-memory.h"
 #include "texture-offload.h"
@@ -199,6 +200,11 @@ struct BufferCache::GuestReadback {
 	// GPU-owned, so the reader faults again and reads the newer GPU state.
 	enum State : uint32_t { Pending, Copying, Detached };
 	std::atomic<uint32_t> state {Pending};
+	// KYTY_RESULT_SNAPSHOTS: served from the snapshot ring (`download`), the parts at their slots, `tick` the copies'; the
+	// slots pinned until it is finished; `snapshot_verify`: checked at its finish (result_snapshots_verify).
+	bool                  snapshot        = false;
+	bool                  snapshot_verify = false;
+	std::vector<uint32_t> snapshot_slots;
 	// Some of the request's pages hold bytes of [address, address + bytes): its bounds, then its pages. What a range
 	// asks of a pending request before it is finished (DrainGuestReadback) or answered (GuestReadbackOver).
 	[[nodiscard]] bool Holds(uint64_t address, uint64_t bytes) const {
@@ -770,7 +776,11 @@ void BufferCache::CopyGuestReadback(const std::shared_ptr<GuestReadback>& reques
 	}
 	uint32_t pending = GuestReadback::Pending;
 	if (request->state.compare_exchange_strong(pending, GuestReadback::Copying, std::memory_order_acq_rel)) {
-		request->download->Invalidate(0, request->packed_size);
+		if (request->snapshot) [[unlikely]] {
+			for (const auto& part: request->parts) request->download->Invalidate(part.offset, part.size);
+		} else {
+			request->download->Invalidate(0, request->packed_size);
+		}
 		const auto* source = request->download->Mapped().data();
 		for (const auto& part: request->parts) WriteBackGpuOwned(part.address, source + part.offset, part.size, "readback");
 	}
@@ -791,7 +801,7 @@ void BufferCache::DrainGuestReadback(uint64_t address, uint64_t size, bool gpu_r
 	}
 }
 
-void BufferCache::FinishGuestReadback(size_t slot, bool detach) {
+void BufferCache::FinishGuestReadback(size_t slot, bool detach, bool verify_snapshot) {
 	auto request = m_guest_readbacks[slot];
 	if (!request) return;
 	uint32_t pending = GuestReadback::Pending;
@@ -800,6 +810,7 @@ void BufferCache::FinishGuestReadback(size_t slot, bool detach) {
 		// The pages stay GPU-owned (ranges and page marks untouched): the next GPU
 		// write keeps them so, and a reader faults again for the newer bytes.
 		LiveCounters::Add(LiveCounters::ReadbackDetaches);
+		if (request->snapshot) [[unlikely]] UnpinResultSnapshot(*request); // (its reader never copies now)
 		m_guest_readbacks[slot].reset();
 		m_active_guest_readbacks &= ~(1u << slot);
 		if (Weave::Enabled()) PublishGuestReadbacks();
@@ -813,6 +824,29 @@ void BufferCache::FinishGuestReadback(size_t slot, bool detach) {
 		                         reinterpret_cast<uint64_t>(__builtin_return_address(1)));
 		LiveCensus::WaitScope waiting(LiveCensus::WaitReadback);
 		while (!request->copied.load(std::memory_order_acquire)) request->copied.wait(false);
+	}
+	if (request->snapshot) [[unlikely]] {
+		// (Copied: the ring's slots are free again. The verify reads the bytes the reader wrote back, still GPU-owned
+		// pages no thread could write since, against a synchronous readback of the same bytes.)
+		if (verify_snapshot && request->snapshot_verify &&
+		    request->state.load(std::memory_order_acquire) == GuestReadback::Copying) {
+			std::vector<DownloadCopy> copies;
+			std::vector<uint8_t>      expected;
+			if (IsRegionRegistered(request->begin, request->size)) {
+				auto& buffer = m_slot_buffers[FindBuffer(request->begin, request->size)];
+				for (const auto& part: request->parts) {
+					const auto* now = LibKernel::Memory::TryGetBackingPointer(part.address, part.size);
+					if (now == nullptr || !buffer.IsInBounds(part.address, part.size)) {
+						copies.clear();
+						break;
+					}
+					copies.push_back({&buffer, buffer.Offset(part.address), part.address, part.size});
+					expected.insert(expected.end(), now, now + part.size);
+				}
+			}
+			if (!copies.empty()) VerifyResultSnapshot(copies, expected, request->tick);
+		}
+		UnpinResultSnapshot(*request);
 	}
 	LiveCounters::Add(LiveCounters::ReadbackParts, request->parts.size());
 	LiveCounters::Add(LiveCounters::GpuRangeEntries, m_gpu_modified_ranges.Count());
@@ -952,6 +986,7 @@ struct BufferCache::CopyFeedback {
 };
 
 void BufferCache::InvalidateCopyFeedback(uint64_t vaddr, uint64_t size) {
+	if (m_snap_on) [[unlikely]] InvalidateResultSnapshots(vaddr, size); // (KYTY_RESULT_SNAPSHOTS: the same sites)
 	if (!m_copy_feedback || m_copy_feedback->index.empty()) return;
 	auto& feedback = *m_copy_feedback;
 	if (!feedback.MayOverlap(vaddr, size)) return;
@@ -1264,6 +1299,375 @@ bool BufferCache::TryGuestReadFromFeedback(uint64_t vaddr, uint64_t size, bool i
 	}
 	if (is_write) m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
 	return true;
+}
+
+// KYTY_RESULT_SNAPSHOTS (src/local/result-snapshots.h): the GPU thread's, as copy feedback's. At each flip: the value for
+// the next frame. Back to 0, nothing stays indexed, pending or marked, and no hook runs; the ring and its pins stay.
+void BufferCache::SnapshotFrameSlow() {
+	if (!GuestGpu::IsGpuThread()) return; // (a pass on another thread: not the GPU thread's frame)
+	auto mode = m_snap_switch->load(std::memory_order_relaxed);
+	if (mode < 0 || mode > 2 || ::kyty_local_speculate_mode.load(std::memory_order_relaxed) == 4) mode = 0;
+	if (mode == 0) {
+		if (m_snap_on) {
+			m_result_snapshots->Reset();
+			m_snap_on   = m_snap_pending = false;
+			m_snap_mode = 0;
+		}
+		return;
+	}
+	if (!m_result_snapshots) {
+		// Each slot a non-coherent atom of its own, as copy feedback's.
+		const auto atom = m_graphics.physical_device_properties.limits.nonCoherentAtomSize;
+		EXIT_IF(atom == 0 || ResultSnapshots::PageSize % atom != 0);
+		m_snap_ring = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
+		                                       vk::BufferUsageFlagBits::eTransferDst,
+		                                       uint64_t {ResultSnapshots::SlotCount} * ResultSnapshots::PageSize);
+		SetVulkanObjectNameF(m_graphics.device, m_snap_ring->Handle(), "Kyty.ResultSnapshots");
+		m_result_snapshots = std::make_unique<ResultSnapshots>();
+		std::printf("Result snapshots: %u page slots of %llu KiB made (result_snapshots=%lld)\n", ResultSnapshots::SlotCount,
+		            static_cast<unsigned long long>(ResultSnapshots::PageSize >> 10u), static_cast<long long>(mode));
+		std::fflush(stdout);
+	}
+	m_snap_mode  = mode;
+	m_snap_on    = true;
+	m_result_snapshots->NewFrame();
+}
+
+// A guest read fault (ReadMemory, on the GPU thread): its 64 KiB blocks marked with the frame.
+void BufferCache::MarkResultRead(uint64_t vaddr, uint64_t size) {
+	auto& snaps = *m_result_snapshots;
+	snaps.MarkRead(vaddr);
+	if (size > 1 && ((vaddr + size - 1) >> ResultSnapshots::BlockBits) != (vaddr >> ResultSnapshots::BlockBits))
+		snaps.MarkRead(vaddr + size - 1);
+	ResultSnapshots::Count(ResultSnapshots::Marks);
+}
+
+// A GPU write bound for the open buffer (ObtainBuffer's written paths, after InvalidateCopyFeedback): 64 KiB or less into a
+// block marked lately, its whole pages in `buffer` noted (a page the buffer shares with another isn't: one snapshot is
+// one buffer's page).
+void BufferCache::NoteResultWrite(uint64_t vaddr, uint64_t size, const Buffer& buffer) {
+	using RS    = ResultSnapshots;
+	auto& snaps = *m_result_snapshots;
+	if (size == 0 || size > RS::MaxWrite || Spec::Current() != nullptr) return;
+	if (!snaps.Marked(vaddr) && !snaps.Marked(vaddr + size - 1)) return;
+	const uint64_t lo    = std::max(vaddr & ~RS::PageMask, (buffer.CpuAddress() + RS::PageMask) & ~RS::PageMask);
+	const uint64_t hi    = std::min((vaddr + size + RS::PageMask) & ~RS::PageMask,
+	                                (buffer.CpuAddress() + buffer.Size()) & ~RS::PageMask);
+	uint64_t       noted = 0;
+	for (uint64_t page = lo; page < hi; page += RS::PageSize)
+		noted += snaps.Note(page, buffer.Handle(), buffer.Offset(page)) ? 1u : 0u;
+	if (noted != 0) {
+		m_snap_pending = true;
+		RS::Count(RS::Notes, noted);
+	}
+}
+
+void BufferCache::InvalidateResultSnapshots(uint64_t vaddr, uint64_t size) {
+	m_result_snapshots->Invalidate(vaddr, size);
+}
+
+// The pending pages copied into the ring now: after a global barrier (everything recorded before it complete and visible
+// to the copies), or at a buffer's close behind a drain (value 2). Runs whose slots are still in flight or pinned are
+// dropped, never waited for. The pages copied.
+uint64_t BufferCache::FlushResultSnapshotsNow(CommandBuffer& command) {
+	using RS = ResultSnapshots;
+	// (A speculation's recorder or another thread: not the GPU thread's stream; the notes wait for its next barrier.)
+	if (CommandScheduler::ThreadRecorder() != nullptr || !GuestGpu::IsGpuThread()) return 0;
+	auto& snaps    = *m_result_snapshots;
+	m_snap_pending = false;
+	thread_local std::vector<RS::Run> runs;
+	snaps.TakeRuns(runs);
+	if (runs.empty()) return 0;
+	auto&          master        = m_scheduler.GetMasterSemaphore();
+	uint64_t       completed     = master.KnownGpuTick();
+	bool           refreshed     = false;
+	const uint64_t tick          = m_scheduler.CurrentTick();
+	const uint64_t mapping_epoch = m_resources ? m_resources->MappingEpoch() : 0;
+	thread_local std::vector<vk::BufferCopy>                regions;
+	thread_local std::vector<std::pair<vk::Buffer, size_t>> groups; // (each owner's regions, in order)
+	regions.clear();
+	groups.clear();
+	uint64_t placed = 0, dropped = 0;
+	for (size_t i = 0; i < runs.size(); ++i) {
+		const auto& run = runs[i];
+		auto        at  = snaps.Reserve(run.pages, completed);
+		if (at == RS::None && !refreshed) {
+			master.Refresh();
+			completed = master.KnownGpuTick();
+			refreshed = true;
+			at        = snaps.Reserve(run.pages, completed);
+		}
+		if (at == RS::None) {
+			for (size_t j = i; j < runs.size(); ++j) dropped += runs[j].pages;
+			break;
+		}
+		snaps.Place(at, run, tick, mapping_epoch);
+		if (groups.empty() || groups.back().first != run.owner) groups.emplace_back(run.owner, 0);
+		regions.push_back({run.offset, uint64_t {at} * RS::PageSize, uint64_t {run.pages} * RS::PageSize});
+		++groups.back().second;
+		placed += run.pages;
+	}
+	if (dropped != 0) RS::Count(RS::NoSlot, dropped);
+	if (regions.empty()) return 0;
+	const auto       native = command.Handle();
+	const vk::Buffer ring   = m_snap_ring->Handle();
+	size_t           first  = 0;
+	for (const auto& [owner, n]: groups) {
+		native.copyBuffer(owner, ring, static_cast<uint32_t>(n), regions.data() + first);
+		first += n;
+	}
+	m_snap_copied = true;
+	RS::Count(RS::Copies, regions.size());
+	RS::Count(RS::Pages, placed);
+	RS::Count(RS::Flushes);
+	return placed;
+}
+
+// The scheduler's epilogue (the open buffer closing for submission, outside a render pass): pages still pending copied
+// behind a drain (value 2) or dropped; then, if the buffer holds copies, one barrier making them visible to the host
+// (CommandBuffer::FlushRunTail's form).
+void BufferCache::CloseResultSnapshots(CommandBuffer& command) {
+	using RS = ResultSnapshots;
+	if (m_snap_pending) {
+		if (m_snap_mode == 2 && m_result_snapshots->pending_live == 0) {
+			// (Every note dropped since: nothing to copy, and no drain. The dropped entries go, as TakeRuns empties them, or
+			// the next notes would find the pending list full.)
+			(void)m_result_snapshots->DropPending();
+			m_snap_pending = false;
+		} else if (m_snap_mode == 2) {
+			vk::MemoryBarrier drain {};
+			drain.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
+			drain.dstAccessMask = vk::AccessFlagBits::eTransferRead;
+			command.Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer,
+			                                 {}, 1, &drain, 0, nullptr, 0, nullptr);
+			RS::Count(RS::CloseCopied, FlushResultSnapshotsNow(command));
+		} else {
+			RS::Count(RS::CloseDropped, m_result_snapshots->DropPending());
+			m_snap_pending = false;
+		}
+	}
+	if (m_snap_copied) {
+		vk::MemoryBarrier host {};
+		host.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+		host.dstAccessMask = vk::AccessFlagBits::eHostRead;
+		command.Handle().pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost, {}, 1,
+		                                 &host, 0, nullptr, 0, nullptr);
+		m_snap_copied = false;
+	}
+}
+
+// A guest fault (ReadMemory's first command, after copy feedback declined), values 1 and 2: served from the ring when
+// every GPU-written byte of its pages is held by a snapshot (copied after its last GPU write, still indexed, the same
+// buffer, not unmapped since), with the window's other pages so held: the 512 KiB window today's readback of the fault
+// would take (BeginGuestReadback), so a serve publishes a subset of what that readback would. The copies' tick done: the
+// bytes written back now, as TryReadCopyFeedback does. Else a readback request whose copy is the snapshot's (`request`):
+// the caller's thread waits for that tick and copies, and the request's second command finishes it, as today's.
+// False: declined (today's path runs).
+bool BufferCache::TryServeResultSnapshot(uint64_t vaddr, uint64_t size, bool is_write,
+                                         std::shared_ptr<GuestReadback>& request) {
+	using RS             = ResultSnapshots;
+	auto&          snaps = *m_result_snapshots;
+	const uint64_t first = vaddr & ~RS::PageMask;
+	const uint64_t last  = (vaddr + size + RS::PageMask) & ~RS::PageMask;
+	{
+		bool any = false;
+		for (uint64_t page = first; page < last && !any; page += RS::PageSize) any = snaps.index.Find(page) != RS::None;
+		if (!any) return false; // (no snapshot of its pages: not counted as declined)
+	}
+	const auto decline = [] {
+		RS::Count(RS::Declined);
+		return false;
+	};
+	if (size == 0 || !m_resources || !IsRegionRegistered(vaddr, size)) return decline();
+	auto& buffer = m_slot_buffers[FindBuffer(vaddr, size)];
+	if (!buffer.IsInBounds(first, last - first) || !m_resources->IsMapped(first, last - first) ||
+	    !LibKernel::Memory::IsUniqueGuestBackingRange(first, last - first) ||
+	    m_texture_cache.HasTrackedDataOverlap(first, last - first)) {
+		return decline();
+	}
+	constexpr uint64_t Window       = 512 * 1024;
+	const uint64_t     buffer_first = (buffer.CpuAddress() + RS::PageMask) & ~RS::PageMask;
+	const uint64_t     buffer_last  = (buffer.CpuAddress() + buffer.Size()) & ~RS::PageMask;
+	const uint64_t     window_begin = std::max(vaddr & ~(Window - 1), buffer_first);
+	const uint64_t     window_end   = std::min(std::max(window_begin + Window, last), buffer_last);
+	// The window's GPU-written pages (the tracker's), then each one's snapshot.
+	std::vector<std::pair<uint64_t, uint64_t>> dirty;
+	m_memory_tracker.ForEachDownloadRange<false>(window_begin, window_end - window_begin,
+	    [&](uint64_t a, uint64_t bytes) noexcept {
+		    m_memory_tracker.ValidateGpuDirtyPages(m_gpu_modified_ranges, a, bytes, "result snapshot");
+	    },
+	    [&](uint64_t a, uint64_t bytes) noexcept { dirty.emplace_back(a, a + bytes); });
+	const auto readback_over = [&](uint64_t page) {
+		for (auto active = m_active_guest_readbacks; active != 0; active &= active - 1) {
+			const auto& pending = m_guest_readbacks[std::countr_zero(active)];
+			if (pending && pending->begin < page + RS::PageSize && page < pending->begin + pending->size) return true;
+		}
+		return false;
+	};
+	struct Served {
+		uint64_t page;
+		uint32_t slot;
+	};
+	std::vector<Served> served;
+	uint64_t            own = 0;
+	for (const auto& [from, to]: dirty) {
+		for (uint64_t page = from & ~RS::PageMask; page < to; page += RS::PageSize) {
+			const bool mine = page >= first && page < last;
+			const auto s    = snaps.index.Find(page);
+			bool       held = s != RS::None;
+			if (held) {
+				const auto& slot = snaps.slots[s];
+				held = slot.owner == buffer.Handle() && snaps.pending_index.Find(page) == RS::None &&
+				       !m_resources->UnmappedSince(slot.mapping_epoch, page, RS::PageSize) && !readback_over(page);
+			}
+			if (!held) {
+				if (mine) return decline();
+				continue;
+			}
+			served.push_back({page, s});
+			own += mine ? 1u : 0u;
+		}
+	}
+	if (own == 0) return decline(); // (no GPU-written page of its own left)
+	// The window's other pages by runs: mapped as one backing, no tracked image data over them, else left out.
+	{
+		size_t out = 0;
+		for (size_t i = 0; i < served.size();) {
+			size_t j = i + 1;
+			while (j < served.size() && served[j].page == served[j - 1].page + RS::PageSize) ++j;
+			const uint64_t run_begin = served[i].page, run_bytes = served[j - 1].page + RS::PageSize - run_begin;
+			const bool     whole = run_begin >= first && run_begin + run_bytes <= last;
+			const bool     ok    = whole || (m_resources->IsMapped(run_begin, run_bytes) &&
+			                          LibKernel::Memory::IsUniqueGuestBackingRange(run_begin, run_bytes) &&
+			                          !m_texture_cache.HasTrackedDataOverlap(run_begin, run_bytes));
+			for (size_t k = i; k < j; ++k)
+				if (ok || (served[k].page >= first && served[k].page < last)) served[out++] = served[k];
+			i = j;
+		}
+		served.resize(out);
+	}
+	// The parts: each page's GPU-written bytes, at its slot.
+	std::vector<GuestReadback::Part> parts;
+	parts.reserve(served.size());
+	uint64_t latest = 0, beside = 0;
+	for (const auto& [page, s]: served) {
+		m_gpu_modified_ranges.ForEachIntersection(page, RS::PageSize, [&](RangeSet::Range range) {
+			parts.push_back({range.address, range.size, uint64_t {s} * RS::PageSize + (range.address - page)});
+		});
+		latest = std::max(latest, snaps.slots[s].tick);
+		beside += page < first || page >= last ? 1u : 0u;
+	}
+	if (parts.empty()) return decline();
+	const auto every  = m_snap_verify->load(std::memory_order_relaxed);
+	const bool verify = every > 0 && ++m_snap_verify_count % static_cast<uint64_t>(every) == 0;
+	auto&      ring   = *m_snap_ring;
+	if (m_scheduler.IsFree(latest)) {
+		const auto mapping_epoch = m_resources->MappingEpoch();
+		m_scheduler.WaitPriorityOperations(latest);
+		if (m_resources->MappingEpoch() != mapping_epoch) return decline();
+		for (const auto& part: parts) ring.Invalidate(part.offset, part.size);
+		if (verify) {
+			// (The guest gets the synchronous readback's bytes; the snapshot's are compared with them.)
+			std::vector<DownloadCopy> copies;
+			std::vector<uint8_t>      expected;
+			for (const auto& part: parts) {
+				copies.push_back({&buffer, buffer.Offset(part.address), part.address, part.size});
+				const auto* from = ring.Mapped().data() + part.offset;
+				expected.insert(expected.end(), from, from + part.size);
+			}
+			VerifyResultSnapshot(copies, expected, latest);
+		} else {
+			for (const auto& part: parts)
+				WriteBackGpuOwned(part.address, ring.Mapped().data() + part.offset, part.size, "snapshot");
+		}
+		{
+			const std::unique_lock lock(m_gpu_modified_mutex);
+			m_gpu_modified_ranges.SubtractSorted(parts);
+			++m_gpu_coverage_epoch;
+		}
+		for (size_t i = 0; i < served.size();) {
+			size_t j = i + 1;
+			while (j < served.size() && served[j].page == served[j - 1].page + RS::PageSize) ++j;
+			m_memory_tracker.UnmarkRegionAsGpuModified(served[i].page, served[j - 1].page + RS::PageSize - served[i].page);
+			i = j;
+		}
+		if (is_write) m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
+		RS::Count(RS::ServedNow);
+		if (beside != 0) RS::Count(RS::WindowPages, beside);
+		return true;
+	}
+	// The copies' tick not done: a readback request with the snapshot as its copy (its slots pinned until it finishes).
+	const size_t limit = kyty_local_readback_slots_mode.load(std::memory_order_relaxed) != 0 ? GuestReadbackSlots : 8;
+	size_t       slot  = 0;
+	while (slot < limit && m_guest_readbacks[slot]) ++slot;
+	if (slot == limit) return decline();
+	auto made   = std::make_shared<GuestReadback>();
+	made->begin = served.front().page;
+	made->size  = served.back().page + RS::PageSize - made->begin;
+	for (const auto& [page, s]: served) {
+		if (!made->pages.empty() && made->pages.back().End() == page)
+			made->pages.back().size += RS::PageSize;
+		else
+			made->pages.push_back({page, RS::PageSize});
+		made->snapshot_slots.push_back(s);
+		++snaps.slots[s].pins;
+	}
+	made->parts           = std::move(parts);
+	made->slot            = slot;
+	made->download        = m_snap_ring.get();
+	made->tick            = latest;
+	made->producer_tick   = latest;
+	made->snapshot        = true;
+	made->snapshot_verify = verify;
+	// (The copies' buffer still open: submitted now, as today's readback's copy is; its close makes them visible.)
+	const bool open = latest >= m_scheduler.CurrentTick();
+	if (open) m_scheduler.Flush();
+	m_guest_readbacks[slot] = made;
+	m_active_guest_readbacks |= 1u << slot;
+	if (Weave::Enabled()) PublishGuestReadbacks();
+	request = std::move(made);
+	RS::Count(RS::ServedWait);
+	if (open) RS::Count(RS::ServedFlush);
+	if (beside != 0) RS::Count(RS::WindowPages, beside);
+	return true;
+}
+
+void BufferCache::UnpinResultSnapshot(GuestReadback& request) {
+	if (m_result_snapshots)
+		for (const auto s: request.snapshot_slots) {
+			auto& pins = m_result_snapshots->slots[s].pins;
+			if (pins != 0) --pins;
+		}
+	request.snapshot_slots.clear();
+}
+
+// live result_snapshots_verify N: every Nth serve's bytes (`expected`, at `copies` in order) against a synchronous
+// readback of the same bytes now (DownloadBufferMemory, which writes them back: the guest gets the readback's). The
+// pages are still GPU-owned, and no GPU write was bound over them since the snapshot (it would have unindexed it).
+void BufferCache::VerifyResultSnapshot(std::span<const DownloadCopy> copies, std::span<const uint8_t> expected,
+                                       uint64_t tick) {
+	using RS = ResultSnapshots;
+	LiveCounters::Add(LiveCounters::SyncDownloads);
+	DownloadBufferMemory(copies);
+	uint64_t mismatched = 0, at = 0;
+	for (const auto& copy: copies) {
+		if (const auto* now = LibKernel::Memory::TryGetBackingPointer(copy.address, copy.size); now != nullptr)
+			for (uint64_t i = 0; i < copy.size; ++i) mismatched += now[i] != expected[at + i] ? 1u : 0u;
+		at += copy.size;
+	}
+	RS::Count(RS::Verified);
+	if (mismatched != 0) {
+		RS::Count(RS::Mismatch);
+		static std::atomic<uint32_t> reports {0};
+		if (reports.fetch_add(1, std::memory_order_relaxed) < 8) {
+			std::printf("RESULT_SNAPSHOT_MISMATCH address=0x%llx end=0x%llx parts=%llu bytes=%llu tick=%llu\n",
+			            static_cast<unsigned long long>(copies.front().address),
+			            static_cast<unsigned long long>(copies.back().address + copies.back().size),
+			            static_cast<unsigned long long>(copies.size()), static_cast<unsigned long long>(mismatched),
+			            static_cast<unsigned long long>(tick));
+			std::fflush(stdout);
+		}
+	}
 }
 
 void BufferCache::Register(BufferId id) {
@@ -1749,7 +2153,14 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 		m_bda_table.store(m_bda_tables.back().get(), std::memory_order_release);
 	}
 	m_scheduler.SetPrologueHook([this](vk::CommandBuffer command) { FlushPrologueCopies(command); });
-	m_scheduler.SetEpilogueHook([this](CommandBuffer& command) { FlushFeedbackBatch(command); });
+	m_scheduler.SetEpilogueHook([this](CommandBuffer& command) {
+		FlushFeedbackBatch(command);
+		if (m_snap_pending || m_snap_copied) [[unlikely]] CloseResultSnapshots(command); // (KYTY_RESULT_SNAPSHOTS)
+	});
+	// KYTY_RESULT_SNAPSHOTS (live result_snapshots, default 0) and its check (live result_snapshots_verify N, default 0),
+	// made here so a `set` reaches them from the first frame.
+	m_snap_switch = &LiveSwitch::Find("result_snapshots", 0);
+	m_snap_verify = &LiveSwitch::Find("result_snapshots_verify", 0);
 	m_gpu_modified_ranges.AllowFastPath();
 	m_hot_switch = &LiveSwitch::Find("hot_constants", 0); // (KYTY_HOT_CONSTANTS: made here, so a `set` reaches it at once)
 	g_sync_cache = this;
@@ -2494,7 +2905,11 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		std::shared_ptr<GuestReadback> request;
 		auto& gpu = m_scheduler.Context().GetGpu();
 		gpu.SendCommandSync([&] {
+			if (m_snap_on) [[unlikely]] MarkResultRead(vaddr, size);
 			if (TryGuestReadFromFeedback(vaddr, size, is_write)) return;
+			if (m_snap_on) [[unlikely]] {
+				if (TryServeResultSnapshot(vaddr, size, is_write, request)) return;
+			}
 			bool completed = false;
 			request = BeginGuestReadback(vaddr, size, &completed);
 			if (!request && (is_write || !completed)) {
@@ -2506,7 +2921,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			CopyGuestReadback(request);
 			gpu.SendCommandSync([this, request, vaddr, size, is_write] {
 				// An overlapping access may already have retired this request.
-				if (m_guest_readbacks[request->slot] == request) FinishGuestReadback(request->slot);
+				if (m_guest_readbacks[request->slot] == request) FinishGuestReadback(request->slot, false, true);
 				if (is_write) FinishWriteReadback(vaddr, size);
 			});
 		}
@@ -3638,6 +4053,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			TouchBuffer(*buffer);
 			InvalidateCopyFeedback(vaddr, size);
 			NoteGpuWrite(vaddr, size);
+			if (m_snap_on) [[unlikely]] NoteResultWrite(vaddr, size, *buffer);
 			Spec::NoteGpuWrite(vaddr, size);
 			// (No change-ring mark for the weave: the range stayed GPU-written since the write below that made this memo
 			// and marked it, since every give-back moves m_gpu_coverage_epoch, so no worker's read of it could pass.)
@@ -3663,6 +4079,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			m_gpu_modified_ranges.Add(vaddr, size);
 		}
 		NoteGpuWrite(vaddr, size);
+		if (m_snap_on) [[unlikely]] NoteResultWrite(vaddr, size, *buffer);
 		Spec::NoteGpuWrite(vaddr, size);
 		// (While workers run: the scout's change ring marks the range GPU-written, which the weave's open tests a
 		// parcel's pages against; the tickets' test passes over the mark.)

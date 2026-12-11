@@ -4348,6 +4348,13 @@ void CommandProcessor::EmitGlobalBarrier() {
 	dependency.pMemoryBarriers    = &barrier;
 	GetScheduler().EndRendering();
 	CurrentBuffer().HandleForFullBarrier().pipelineBarrier2(dependency);
+	// KYTY_RESULT_SNAPSHOTS: the results noted since copied behind this barrier (BufferCache::FlushResultSnapshots). The
+	// copies order nothing later, so the dedupe's mark goes past them.
+	if (m_renderer.GetBufferCache().FlushResultSnapshots(CurrentBuffer())) [[unlikely]] {
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+		CurrentBuffer().BarrierWork() = LocalVulkanRecording::RecordedWork();
+#endif
+	}
 }
 
 void CommandProcessor::TriggerEopEventAtEndOfPipe(uint32_t interrupt_context_id) {
@@ -4463,6 +4470,7 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 void CommandProcessor::Flip() {
 	LiveControl::Flip();
 	FrameCapture::OnFlip();
+	m_renderer.GetBufferCache().SnapshotFrame(); // (KYTY_RESULT_SNAPSHOTS: the value for the next frame)
 	// (KYTY_SPEC_GPU_AFFINITY, mode 4: the GPU thread's CPUs without the workers' cores, taken here after a change. The
 	// commits' catalog parts still waiting run here under a write that waits: none waits past its frame.)
 	if (kyty_local_speculate_mode.load(std::memory_order_relaxed) == 4 && GuestGpu::IsGpuThread()) {

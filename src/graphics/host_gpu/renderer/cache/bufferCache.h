@@ -30,6 +30,7 @@
 #include <vector>
 
 namespace ReadbackQueue { class Queue; }
+struct ResultSnapshots; // (src/local/result-snapshots.h)
 
 namespace Libs::Graphics {
 
@@ -187,6 +188,16 @@ public:
 	// read would), before a guest read faults on them. `may_wait`: between guest packets, where a synchronous download
 	// may run (the verify's).
 	void WriteBackCompletedFeedback(bool may_wait);
+	// KYTY_RESULT_SNAPSHOTS (live result_snapshots, default 0; src/local/result-snapshots.h), GPU thread. At each flip:
+	// the switch read for the next frame (a `set` takes effect there), the frame counted.
+	void SnapshotFrame() {
+		if (m_snap_on || m_snap_switch->load(std::memory_order_relaxed) != 0) [[unlikely]] SnapshotFrameSlow();
+	}
+	// Right after a global barrier of the game's stream (CommandProcessor::EmitGlobalBarrier): the pages noted since,
+	// copied behind it. True: copies were recorded (they order nothing later: the barrier dedupe's mark goes past them).
+	[[nodiscard]] bool FlushResultSnapshots(CommandBuffer& command) {
+		return m_snap_pending && FlushResultSnapshotsNow(command) != 0;
+	}
 	// GPU thread: retire a pending guest read before touching overlapping backing.
 	// With no range, drain before mapping changes, unknown BDA access, or shutdown.
 	// `gpu_write`: the range is about to be written by the GPU again; a read whose
@@ -494,7 +505,8 @@ private:
 	std::shared_ptr<GuestReadback> BeginGuestReadback(uint64_t address, uint64_t size,
 	                                                  bool* completed = nullptr);
 	void CopyGuestReadback(const std::shared_ptr<GuestReadback>& request);
-	void FinishGuestReadback(size_t slot, bool detach = false);
+	// `verify_snapshot`: the request's own second command (ReadMemory), where a result snapshot's verify may download.
+	void FinishGuestReadback(size_t slot, bool detach = false, bool verify_snapshot = false);
 	static constexpr size_t GuestReadbackSlots = 32;
 	std::array<std::shared_ptr<GuestReadback>, GuestReadbackSlots> m_guest_readbacks {};
 	std::array<std::unique_ptr<Buffer>, GuestReadbackSlots> m_guest_downloads {};
@@ -523,6 +535,27 @@ private:
 	};
 	std::vector<FeedbackCopy> m_feedback_batch;
 	void                      FlushFeedbackBatch(CommandBuffer& command);
+	// KYTY_RESULT_SNAPSHOTS: the switches (made in the constructor, so a `set` reaches them from the start), the tables
+	// and ring (made at the first non-zero value, kept after), and the state the hooks test (plain members, GPU thread).
+	std::atomic<int64_t>*            m_snap_switch = nullptr;
+	std::atomic<int64_t>*            m_snap_verify = nullptr;
+	std::unique_ptr<ResultSnapshots> m_result_snapshots;
+	std::unique_ptr<Buffer>          m_snap_ring;
+	uint64_t                         m_snap_verify_count = 0;
+	int64_t                          m_snap_mode         = 0;
+	bool                             m_snap_on           = false; // marks, notes and invalidations
+	bool                             m_snap_pending      = false; // pages noted for the open buffer
+	bool                             m_snap_copied       = false; // copies recorded into the open buffer
+	[[gnu::noinline]] void           SnapshotFrameSlow();
+	[[gnu::noinline]] void           MarkResultRead(uint64_t vaddr, uint64_t size);
+	[[gnu::noinline]] void           NoteResultWrite(uint64_t vaddr, uint64_t size, const Buffer& buffer);
+	[[gnu::noinline]] void           InvalidateResultSnapshots(uint64_t vaddr, uint64_t size);
+	[[gnu::noinline]] uint64_t       FlushResultSnapshotsNow(CommandBuffer& command);
+	[[gnu::noinline]] void           CloseResultSnapshots(CommandBuffer& command);
+	[[gnu::noinline]] bool           TryServeResultSnapshot(uint64_t vaddr, uint64_t size, bool is_write,
+	                                                        std::shared_ptr<GuestReadback>& request);
+	void                             UnpinResultSnapshot(GuestReadback& request);
+	void VerifyResultSnapshot(std::span<const DownloadCopy> copies, std::span<const uint8_t> expected, uint64_t tick);
 	bool TryReportLodStatsOnGpu(uint64_t address, bool reset);
 	vk::Pipeline m_lod_pack_pipeline = nullptr;
 	vk::PipelineLayout m_lod_pack_layout = nullptr;
