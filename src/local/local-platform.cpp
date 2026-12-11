@@ -33,6 +33,8 @@
 #include <tlhelp32.h>
 #include <wincrypt.h>
 #include <wintrust.h>
+
+#include "core-reserve.h"
 #pragma comment(lib, "wintrust.lib")
 #pragma comment(lib, "crypt32.lib")
 #include <atomic>
@@ -1403,6 +1405,28 @@ static std::vector<Core> MachineCores(uint64_t& allowed) {
 	return cores;
 }
 
+// The core reservation's helper (core-reserve.h; run-windows.ps1 -ReserveCore starts it, with administrator rights, before
+// the game), if
+// one waits, is told the core: this process and the core's CPUs (0: none kept) written into its section, and its event
+// set. It then keeps every other program off the core. Without a helper neither name exists, and nothing is done.
+static void TellCoreReserve(uint64_t core) {
+	const HANDLE section = OpenFileMappingW(FILE_MAP_WRITE, FALSE, CoreReserve::SECTION_NAME);
+	if (section == nullptr) return;
+	if (auto* shared = static_cast<CoreReserve::Shared*>(
+	        MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, sizeof(CoreReserve::Shared)));
+	    shared != nullptr) {
+		shared->emulator_pid = GetCurrentProcessId();
+		shared->core         = core;
+		shared->announcements++;
+		UnmapViewOfFile(shared);
+		if (const HANDLE changed = OpenEventW(EVENT_MODIFY_STATE, FALSE, CoreReserve::EVENT_NAME); changed != nullptr) {
+			SetEvent(changed);
+			CloseHandle(changed);
+		}
+	}
+	CloseHandle(section);
+}
+
 // The render thread runs on both CPUs of its core (the form that was measured). The process's default CPU set becomes
 // every other CPU of the process, and every thread without a CPU set or mask of its own takes it: the game's, the
 // driver's, the recording and upload workers, those made later too, so no thread has to watch for them as Linux's
@@ -1411,13 +1435,18 @@ int KeepRenderCoreAlone(const char* fallback) {
 	uint64_t  core = 0, allowed = 0;
 	bool      by_fallback = false;
 	const int cpu         = RenderCoreChoice(fallback, core, allowed, by_fallback);
-	if (cpu < 0 || !SetProcessDefaultCpuMask(allowed & ~core)) return -1;
+	if (cpu < 0 || !SetProcessDefaultCpuMask(allowed & ~core)) {
+		TellCoreReserve(0);
+		return -1;
+	}
 	if (SetThreadAffinityMask(GetCurrentThread(), static_cast<DWORD_PTR>(core)) == 0) {
 		(void)SetProcessDefaultCpuMask(0);
+		TellCoreReserve(0);
 		return -1;
 	}
 	g_render_core.store(core, std::memory_order_relaxed);
 	g_render_core_fallback_allowed = by_fallback ? allowed : 0;
+	TellCoreReserve(core);
 	return cpu;
 }
 
@@ -1429,6 +1458,7 @@ void ReleaseRenderCore() {
 	const uint64_t core = g_render_core.load(std::memory_order_relaxed);
 	if (std::exchange(g_render_core_fallback_allowed, 0) == 0 || core == 0) return;
 	g_render_core.store(0, std::memory_order_relaxed);
+	TellCoreReserve(0);
 	(void)SetProcessDefaultCpuMask(0);
 	DWORD_PTR process = 0, system = 0;
 	if (GetProcessAffinityMask(GetCurrentProcess(), &process, &system) == 0) return;
