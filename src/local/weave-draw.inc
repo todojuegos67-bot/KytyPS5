@@ -116,6 +116,18 @@ struct RenderExecutor::WeaveScratch {
 	std::array<SetNote, 1024>                         set_notes {};
 	std::array<std::pair<const void*, uint64_t>, 256> targets_notes {}, placed_notes {};
 	std::array<TransitNote, 1024>                     transit_notes {};
+	// KYTY_WEAVE_CONTRACT: the image ranges the open strand's draws used, each at its layout and access (whole: layers
+	// and levels UINT32_MAX) and as a target or a set's image (`target`), and the draw states and (set, draw state)s
+	// they used; `contract_on` while it is a contract strand.
+	struct ContractKey {
+		uint32_t index = 0, generation = 0, layer = 0, layers = 0, level = 0, levels = 0, layout = 0;
+		uint64_t access = 0;
+		bool     target = false;
+	};
+	std::vector<ContractKey>                         contract_keys;
+	std::vector<const void*>                         contract_states;
+	std::vector<std::pair<const void*, const void*>> contract_sets;
+	bool                                             contract_on = false;
 	// The set a pair's last draw here took, direct-mapped by pair: tried first, as the GPU thread tries
 	// TablePair::last_set (which a worker doesn't read: the GPU thread rewrites it at every draw).
 	std::array<std::pair<const TablePair*, TableImageSet*>, 256> set_hints {};
@@ -238,6 +250,12 @@ struct RenderExecutor::WeaveScratch {
 	                   uint64_t images_epoch);
 	void TransitPlaced(const RenderExecutor& executor, const TableImageSet& set, const NativeXprDrawState& draw_state,
 	                   uint64_t images_epoch);
+	// KYTY_WEAVE_CONTRACT: a strand begun (its ranges afresh; a contract one at 1 or 2), and a contract strand's table
+	// draw, in place of the two above: its first use of a draw state, and of a (set, draw state), marked where it brings
+	// a range the strand hasn't used (Made::contract_state, contract_set). False: a range the strand used at another
+	// layout or access, at a later draw (the draw a hole). At the strand's first draw that leaves it today's (contract_on false).
+	void               ContractBegin(uint32_t contract);
+	[[nodiscard]] bool ContractDraw(const NativeXprDrawState& draw_state, const TableImageSet& set);
 
 	// A worker's reads of guest memory for its table evaluation (NativeXprReader's on the GPU thread). A page with no
 	// read watchers is copied directly, through a guarded copy: a page can lose its read access between the test and
@@ -658,6 +676,89 @@ void RenderExecutor::WeaveScratch::TransitPlaced(const RenderExecutor& executor,
 	if (Retiring(&set, nullptr) || !executor.TableTransitPlaced(set, &draw_state))
 		return NoteNeed(Weave::NeedKind::Transit, &draw_state, &set, draw_state.capture_id);
 	note = {&set, &draw_state, draw_state.capture_id, images_epoch};
+}
+
+void RenderExecutor::WeaveScratch::ContractBegin(uint32_t contract) {
+	contract_on = contract != 0;
+	contract_keys.clear();
+	contract_states.clear();
+	contract_sets.clear();
+}
+
+bool RenderExecutor::WeaveScratch::ContractDraw(const NativeXprDrawState& draw_state, const TableImageSet& set) {
+	auto&      result   = *WeaveParcel().result;
+	auto&      made     = result.made.back();
+	const bool first    = contract_states.empty();
+	bool       conflict = false;
+	// (A range of an image at a layout and access, as a target or a set's image: new where no range of the strand's
+	// holds it so, the turn's call for a target's emission or a set's transit; one overlapping it at another layout or
+	// access a conflict, as Image::Transit records a barrier for either.)
+	const auto use = [&](const ImageId& id, const ImageSubresourceRange& range, bool whole, vk::ImageLayout layout,
+	                     vk::AccessFlags2 access, bool target) {
+		const ContractKey key {.index      = id.index,
+		                       .generation = id.generation,
+		                       .layer      = whole ? 0u : range.base_layer,
+		                       .layers     = whole ? UINT32_MAX : range.layer_count,
+		                       .level      = whole ? 0u : range.base_level,
+		                       .levels     = whole ? UINT32_MAX : range.level_count,
+		                       .layout     = static_cast<uint32_t>(layout),
+		                       .access     = static_cast<uint64_t>(static_cast<VkAccessFlags2>(access)),
+		                       .target     = target};
+		bool found = false;
+		for (const auto& k: contract_keys) {
+			if (k.index != key.index || k.generation != key.generation) continue;
+			const bool overlap = uint64_t {k.layer} < uint64_t {key.layer} + key.layers &&
+			                     uint64_t {key.layer} < uint64_t {k.layer} + k.layers &&
+			                     uint64_t {k.level} < uint64_t {key.level} + key.levels &&
+			                     uint64_t {key.level} < uint64_t {k.level} + k.levels;
+			if (!overlap) continue;
+			if (k.layout != key.layout || k.access != key.access)
+				conflict = true;
+			else if (k.target == key.target && k.layer == key.layer && k.layers == key.layers && k.level == key.level &&
+			         k.levels == key.levels)
+				found = true;
+		}
+		if (found) return false;
+		contract_keys.push_back(key);
+		return true;
+	};
+	const bool new_state = std::ranges::find(contract_states, &draw_state) == contract_states.end();
+	if (new_state) {
+		contract_states.push_back(&draw_state);
+		bool brings = false;
+		for (const auto& target: draw_state.targets) {
+			// (As NativeXprEmitTargets: a target the set's shaders sample with their access, the whole image.)
+			vk::AccessFlags2 read {};
+			for (const auto& dep: set.images)
+				if (dep.target && dep.id == target.id) read |= dep.target_read;
+			brings |= use(target.id, target.range, static_cast<bool>(read), target.layout, target.access | read, true);
+		}
+		made.contract_state = brings;
+	}
+	const std::pair<const void*, const void*> pair {&set, &draw_state};
+	if (std::ranges::find(contract_sets, pair) == contract_sets.end()) {
+		contract_sets.push_back(pair);
+		bool brings = false;
+		for (const auto& dep: set.images) {
+			// (As TableTransit: an image the draw targets is in its target's state, unless the shaders read it.)
+			bool is_target = false;
+			for (const auto& target: draw_state.targets)
+				is_target |= target.id == dep.id;
+			if (is_target && !static_cast<bool>(dep.target_read)) continue;
+			brings |= use(dep.id, dep.range, dep.whole || is_target, dep.layout, dep.access, false);
+		}
+		made.contract_set = brings;
+	}
+	if (conflict) {
+		made.contract_state = made.contract_set = false;
+		if (!first) return LiveCounters::Add(LiveCounters::WeaveContractDeclines), false;
+		contract_on = false;
+		LiveCounters::Add(LiveCounters::WeaveContractToday);
+		return true;
+	}
+	// (Its images' last use, which a draw state found in place owes: TargetsPlaced.)
+	if (new_state) result.placed.push_back(&draw_state);
+	return true;
 }
 
 // A worker's table draw, as the command processor's entries make the GPU thread's (TableContinue for a clean draw, else

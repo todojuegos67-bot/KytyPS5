@@ -239,6 +239,9 @@ struct WeaveTurn {
 		uint32_t lists         = 0;
 		uint64_t list_parts    = 0, list_events = 0;
 		uint64_t list_verified = 0, list_mismatch = 0;
+		// KYTY_WEAVE_CONTRACT (the parcel's Result::contract): its counts.
+		uint64_t contract_marked = 0, contract_own_parts = 0, contract_checked = 0, contract_mismatch = 0;
+		uint64_t contract_others = 0, contract_planted = 0;
 		// The free log over the parcel's objects (Result::objects), read from the parcel's begin clock and each entry
 		// once: how far, the objects freed since the parcel began, and whether it turned over (none provably alive).
 		uint64_t                 freed_scanned = 0;
@@ -583,6 +586,7 @@ bool RenderExecutor::WeaveParcelBegin(uint32_t worker, Weave::Parcel& parcel, HW
 	r.cpu_index_listed = (Weave::TurnCuts() & 2u) != 0; // (KYTY_WEAVE_TURN_CUTS bit 2: once a make)
 	r.firsts_marked    = (Weave::TurnCuts() & 4u) != 0; // (bit 4: the same)
 	r.turn_listed      = r.firsts_marked && Weave::TurnLists() != 0; // (KYTY_WEAVE_TURN_LISTS: the same)
+	r.contract         = Weave::Contract();                          // (KYTY_WEAVE_CONTRACT: the same)
 	r.spoiled = r.lost = false;
 	// The clocks, before the parcel's first read: a host write after it is a later write clock, a moved epoch a later
 	// value, an object freed after it a later entry of the free log. The pipelines evicted, before any handle is read.
@@ -709,6 +713,8 @@ bool RenderExecutor::WeaveDraw(const uint32_t* packet, const uint32_t* packet_en
 	w.draw_packet = packet;
 	w.miss        = Weave::Miss::Other;
 	w.pass_opened = false;
+	// (KYTY_WEAVE_CONTRACT: a draw that begins a strand begins its image ranges afresh.)
+	if (w.pending) WeaveHere().ContractBegin(r.contract);
 	const uint32_t keep_taken = t_weave_keep_taken, keep_pending = t_weave_keep_pending;
 	{
 		auto& made          = r.made.emplace_back();
@@ -752,6 +758,8 @@ bool RenderExecutor::WeaveDraw(const uint32_t* packet, const uint32_t* packet_en
 		strand.first_made = index;
 		strand.stretch    = static_cast<uint32_t>(r.stretches.size() - 1);
 		strand.log_first  = index;
+		strand.contract   = WeaveHere().contract_on; // (as its first draw left it)
+		if (strand.contract) LiveCounters::Add(LiveCounters::WeaveContractStrands);
 		static_cast<WeaveTurn::Begun*>(w.begun)->after_hole.push_back(w.hole ? 1 : 0);
 		w.pending = w.hole = false;
 		w.started          = true;

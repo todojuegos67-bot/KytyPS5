@@ -107,6 +107,9 @@ struct Made {
 	// KYTY_WEAVE_TURN_CUTS bit 4 (Result::firsts_marked): the strand's first draw of its draw state, and of its (set,
 	// draw state) (WeaveLists).
 	bool first_state = false, first_set = false;
+	// KYTY_WEAVE_CONTRACT (Result::contract): its draw state brings a target range its strand hadn't used (the turn
+	// places its targets), and its (set, draw state) a set image range (the turn transits the set).
+	bool contract_state = false, contract_set = false;
 };
 
 // What a worker left to the GPU thread instead of writing it: a set's validation, a draw state's targets, a set's
@@ -165,6 +168,9 @@ struct Strand {
 	// The registers at its first draw: at a strand that follows a hole, or is first seen past its first draw, the GPU
 	// thread's are compared with them whole, and the strand is cut on a difference.
 	Registers start;
+	// KYTY_WEAVE_CONTRACT: its draws marked (Made::contract_state, contract_set), none of its image ranges used at two
+	// layouts; at value 1 its target and transit needs left to those marks.
+	bool contract = false;
 };
 
 // The register log: for each made draw, the 64-byte blocks of the register image (WeaveSnapshot's members, each
@@ -231,6 +237,8 @@ struct Result {
 	bool firsts_marked = false;
 	// KYTY_WEAVE_TURN_LISTS bit 2 or 4 as its worker began, with firsts_marked: its end listed each strand's events.
 	bool turn_listed = false;
+	// KYTY_WEAVE_CONTRACT as its worker began (Weave::Contract(): 0 to 3).
+	uint32_t contract = 0;
 	// The form its worker noted in, set as it began (KYTY_WEAVE_PAGE_CHAINS) and followed by its end and the open:
 	// with `chains`, the bytes read are pieces chained by page, the pages sorted at the end, and `pages` holds their
 	// page-edge ranges, merged; without, `pages` holds the bytes read as above. `chains_fell_back`: its pages outgrew

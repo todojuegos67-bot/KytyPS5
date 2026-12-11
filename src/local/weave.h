@@ -116,6 +116,20 @@ extern std::atomic<int64_t>* g_turn_lists;
 	const auto* lists = g_turn_lists;
 	return lists != nullptr ? static_cast<uint32_t>(lists->load(std::memory_order_relaxed)) & 6u : 0u;
 }
+// KYTY_WEAVE_CONTRACT (live weave_contract, default 0), made by Start beside them; read once a parcel by its worker
+// (Result::contract). 1: a strand's draws are marked where they bring an image range its strand hasn't used
+// (Made::contract_state, contract_set), a range used at two layouts makes a hole, and the strand notes no target or
+// transit needs: the turn places its marked draws with today's functions and splices it only from its first draw.
+// 2 (verify): marked, and today's needs and loop, with the marks checked against them at the turn, by the calls' own
+// moves of the images epoch (ThreadImagesMoves). 3: the verify with a move of the GPU thread's own planted in every
+// 64th checked call, each to be found. 0: today's path.
+extern std::atomic<int64_t>* g_contract;
+
+[[nodiscard]] inline uint32_t Contract() noexcept {
+	const auto* contract = g_contract;
+	const auto  value    = contract != nullptr ? contract->load(std::memory_order_relaxed) : 0;
+	return value >= 1 && value <= 3 ? static_cast<uint32_t>(value) : 0u;
+}
 // The GPU thread, between queue 0's submissions: Pause with KYTY_SPECULATE not 0, at the top of ThreadRun's loop right
 // after a live change set it (every parcel dropped, the reader stops cutting, every worker outside a draw and idle,
 // every slot and slab released, Active() false); Resume at a queue-0 graphics submission's first slice with it 0 again

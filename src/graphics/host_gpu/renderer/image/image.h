@@ -70,6 +70,10 @@ inline std::atomic<uint64_t> g_target_lookup_epoch {0};
 class Image;
 // (`image`: the one whose state moved, which its serial records too; null when unknown, which moves every image's.)
 void MoveImageStateEpoch(const Image* image = nullptr) noexcept;
+// The moves of TextureCache::ImagesEpoch's parts (the image state, resolution and metadata epochs, CpuDirtyEpoch)
+// made by the calling thread: a call's own moves, apart from other threads' (KYTY_WEAVE_CONTRACT's verify).
+inline thread_local uint64_t t_images_moves = 0;
+[[nodiscard]] inline uint64_t ThreadImagesMoves() noexcept { return t_images_moves; }
 
 // The image serials (KYTY_TABLE_SERIALS): one per image slot, in a table apart from the images, moved by each change of
 // one image that TextureCache::ImagesEpoch moves with (its barrier state or GPU-written state, a CPU write, its
@@ -485,6 +489,7 @@ private:
 	bool              m_create_failed    = false;
 	uint64_t          m_maybe_cpu_hash   = 0;
 	void NoteCpuDirty() const noexcept {
+		++t_images_moves;
 		s_cpu_dirty_epoch.fetch_add(1, std::memory_order_release);
 		ImageSerials::Move(serial_slot);
 	}

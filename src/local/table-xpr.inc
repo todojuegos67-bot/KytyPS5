@@ -4434,7 +4434,17 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		const bool due_targets   = !P::worker && (serials == 1 ? sum_targets : epoch_targets);
 		if (serials != 0 && epoch_targets != sum_targets)
 			LiveCounters::Add(sum_targets ? LiveCounters::SerialsExtra : LiveCounters::SerialsSkipped);
-		if constexpr (P::worker) WeaveHere().TargetsPlaced(*this, draw_state, *set, images_epoch);
+		// (KYTY_WEAVE_CONTRACT: a contract strand's draw marks the image ranges it brings, whose layouts the turn places
+		// at the strand's first draw, in place of both tests; a range its strand used at another layout or access makes
+		// it a hole.)
+		[[maybe_unused]] bool contract = false;
+		if constexpr (P::worker)
+			if (auto& here = WeaveHere(); here.contract_on) {
+				if (!here.ContractDraw(draw_state, *set)) return WeaveMiss(Weave::Miss::Targets), TableResult::Native;
+				contract = here.contract_on;
+			}
+		if constexpr (P::worker)
+			if (!contract) WeaveHere().TargetsPlaced(*this, draw_state, *set, images_epoch);
 		if (due_targets && !NativeXprEmitTargets(draw_state, vk_buffer, set, &buffer)) {
 			if (serials == 2 && !sum_targets) TableSerialsUnsafe("targets refused");
 			return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: targets"), TableResult::Native;
@@ -4450,7 +4460,8 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		const bool due_transit   = !P::worker && ((serials == 1 ? sum_transit : epoch_transit) || read_after_write);
 		if (serials != 0 && epoch_transit != sum_transit)
 			LiveCounters::Add(sum_transit ? LiveCounters::SerialsExtra : LiveCounters::SerialsSkipped);
-		if constexpr (P::worker) WeaveHere().TransitPlaced(*this, *set, draw_state, images_epoch);
+		if constexpr (P::worker)
+			if (!contract) WeaveHere().TransitPlaced(*this, *set, draw_state, images_epoch);
 		if (due_transit && !TableTransit(*set, vk_buffer, &draw_state)) {
 			if (serials == 2 && !sum_transit && !read_after_write) TableSerialsUnsafe("transit refused");
 			return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: transit"), TableResult::Native;

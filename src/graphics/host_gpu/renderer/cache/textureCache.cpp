@@ -911,6 +911,7 @@ void TextureCache::MoveMeta(uint64_t begin, uint64_t end) {
 		for (auto it = m_meta_slots.lower_bound(begin); it != m_meta_slots.end() && it->first < end; ++it)
 			ImageSerials::Move(it->second);
 	}
+	++t_images_moves;
 	m_meta_epoch.fetch_add(1, std::memory_order_release);
 }
 
@@ -955,6 +956,7 @@ void TextureCache::RegisterImage(ImageId id) {
 	if (image.registered || image.info.data.Empty()) {
 		EXIT("TextureCache: invalid image registration\n");
 	}
+	++t_images_moves;
 	StampRegistrationPages(image, m_resolution_epoch.fetch_add(1, std::memory_order_release) + 1);
 	MoveRegistrationSerials(image); // (KYTY_TABLE_SERIALS)
 	NoteMetaSlot(image, true);
@@ -993,6 +995,7 @@ void TextureCache::UnregisterImage(ImageId id) {
 		RestoreOffloaded(image.info.data.address, image.info.data.size, static_cast<uint8_t>(TextureOffload::Touch::ImageGone),
 		                 true);
 	}
+	++t_images_moves;
 	StampRegistrationPages(image, m_resolution_epoch.fetch_add(1, std::memory_order_release) + 1);
 	MoveRegistrationSerials(image); // (KYTY_TABLE_SERIALS)
 	++m_image_granule_releases;

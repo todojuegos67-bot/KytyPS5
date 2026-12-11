@@ -75,6 +75,7 @@ std::atomic<bool>   g_active {false};
 std::atomic<int64_t>* g_keep_dirty = nullptr;
 std::atomic<int64_t>* g_turn_cuts  = nullptr;
 std::atomic<int64_t>* g_turn_lists = nullptr;
+std::atomic<int64_t>* g_contract   = nullptr;
 thread_local Thread t_thread = Thread::None;
 
 namespace {
@@ -541,6 +542,7 @@ bool Start(const Bodies& bodies) {
 	g_keep_dirty = &LiveSwitch::Find("weave_keep_dirty", 0);
 	g_turn_cuts  = &LiveSwitch::Find("weave_turn_cuts", 0); // (KYTY_WEAVE_TURN_CUTS: the same)
 	g_turn_lists = &LiveSwitch::Find("weave_turn_lists", 0); // (KYTY_WEAVE_TURN_LISTS: the same)
+	g_contract   = &LiveSwitch::Find("weave_contract", 0);   // (KYTY_WEAVE_CONTRACT: the same)
 	auto* r    = new Runtime;
 	r->bodies  = bodies;
 	r->workers = g_workers;

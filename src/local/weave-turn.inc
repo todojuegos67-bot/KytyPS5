@@ -239,6 +239,8 @@ bool RenderExecutor::WeaveOpen(Weave::Parcel& parcel, bool copies_matched,
 	o.list_events     = 0;
 	o.list_verified   = 0;
 	o.list_mismatch   = 0;
+	o.contract_marked = o.contract_own_parts = o.contract_checked = o.contract_mismatch = 0;
+	o.contract_others = o.contract_planted = 0;
 	o.strands.assign(r.strands.size(), {});
 	o.refused.assign(r.stretches.size(), UINT32_MAX);
 	o.clear_later.clear();
@@ -840,6 +842,16 @@ bool RenderExecutor::WeaveTurnAt(const uint32_t* packet, const uint32_t*& until)
 	auto&          strand = r.strands[s];
 	auto&          st     = o.strands[s];
 	if (!st.tested) WeaveTest(s);
+	// KYTY_WEAVE_CONTRACT: a contract strand's layouts are placed for it whole at its first draw, from its worker's
+	// marks, and it is spliced from there only: a later draw of it (a late part, a resumed one) is the GPU thread's.
+	const bool contract = r.contract != 0 && strand.contract;
+	if (contract && index != strand.first_made) {
+		if (!st.seen && !st.late) {
+			st.late = true;
+			++o.contract_own_parts;
+		}
+		return own();
+	}
 	// A strand is spliced from its first draw; a part of it from a later pass where the last part ended; and a strand
 	// first seen past its first draw (the GPU thread's own run of draws took its start) from a draw that binds its own
 	// pipeline. Any other draw of it is the GPU thread's.
@@ -996,7 +1008,13 @@ bool RenderExecutor::WeaveTurnAt(const uint32_t* packet, const uint32_t*& until)
 		// of the strand only when the GPU thread has nothing to do before it: its stretch noted no needs and, with the
 		// epoch moved, its targets and images are in place now (NativeXprTargetsPlaced, TableTransitPlaced). Else the
 		// part ends before that pass, and the next part begins there.
-		const bool moved      = textures.ImagesEpoch() != o.begun->images;
+		// (KYTY_WEAVE_CONTRACT: a contract strand's worker tested none of its layouts, so they are placed whatever the
+		// epoch: at 1 its marked draws only; at 2, the verify, every first use as today's loop places it, the calls value
+		// 1 makes not and those it makes again after them measured, KYTY_WEAVE_CONTRACT's mismatches.)
+		const bool verify     = contract && r.contract >= 2;
+		const bool plant      = verify && r.contract == 3;
+		const bool by_marks   = contract && !verify;
+		const bool moved      = contract || textures.ImagesEpoch() != o.begun->images;
 		bool       later      = false;
 		uint32_t   pass_first = begin, stretch_at = o.stretch_cursor;
 		// (How many of `states` and `sets` are in place, for the turn's notes below: all but one a refusal left.)
@@ -1004,19 +1022,20 @@ bool RenderExecutor::WeaveTurnAt(const uint32_t* packet, const uint32_t*& until)
 		// (KYTY_WEAVE_TURN_CUTS bit 4: a part from the strand's first draw finds a draw state or set the loop placed
 		// already by the worker's marks, a draw not its strand's first of it having been placed at an earlier draw of
 		// the part; it still searches the entries placed before the loop, the needs' and the depth clear's.)
-		const bool   marked = (o.cuts & 4u) != 0 && r.firsts_marked && begin == strand.first_made && !resume;
+		const bool   firsts = (o.cuts & 4u) != 0 && r.firsts_marked && begin == strand.first_made && !resume;
+		const bool   marked = by_marks || firsts;
 		const size_t seeded_states = states.size(), seeded_sets = sets.size();
-		if (marked) ++o.marked_parts;
+		if (firsts && !by_marks) ++o.marked_parts;
 		const auto known_state = [&](const Weave::Made& made) {
 			if (!marked) return std::ranges::find(states, made.state) != states.end();
-			if (!made.first_state) return true;
+			if (!(by_marks ? made.contract_state : made.first_state)) return true;
 			const auto seeded = states.begin() + static_cast<std::ptrdiff_t>(seeded_states);
 			return std::find(states.begin(), seeded, made.state) != seeded;
 		};
 		const auto known_set = [&](const Weave::Made& made) {
 			const std::pair<const void*, const void*> key {made.set, made.state};
 			if (!marked) return std::ranges::find(sets, key) != sets.end();
-			if (!made.first_set) return true;
+			if (!(by_marks ? made.contract_set : made.first_set)) return true;
 			const auto seeded = sets.begin() + static_cast<std::ptrdiff_t>(seeded_sets);
 			return std::find(sets.begin(), seeded, key) != seeded;
 		};
@@ -1036,6 +1055,32 @@ bool RenderExecutor::WeaveTurnAt(const uint32_t* packet, const uint32_t*& until)
 					same = k < events.size() && events[k++] == i;
 			if (!same || k != events.size()) ++o.list_mismatch;
 		}
+		// (KYTY_WEAVE_CONTRACT 2: a difference, the first 16 printed.)
+		const auto mismatch = [&](uint32_t i, const char* what) {
+			++o.contract_mismatch;
+			static std::atomic<uint32_t> printed {0};
+			if (printed.fetch_add(1, std::memory_order_relaxed) < 16)
+				std::printf("Weave: contract mismatch: %s at draw %u of a strand of %u (part %u..%u)\n", what,
+				            i - strand.first_made, strand.count, begin - strand.first_made, end - strand.first_made);
+		};
+		// (KYTY_WEAVE_CONTRACT 2 and 3: a checked call is measured by the images epoch's moves this thread made during it
+		// (ThreadImagesMoves). Another thread's move meanwhile, as a game thread's write fault moves Image::CpuDirtyEpoch,
+		// is counted apart (weave_contract_others) and is no mismatch. At 3, every 64th checked call gets a move of the GPU
+		// thread's own inside its window (weave_contract_planted), each of which must be a mismatch.)
+		struct CallMeasure {
+			uint64_t own, all;
+		};
+		const auto measure_now   = [&]() { return CallMeasure {ThreadImagesMoves(), textures.ImagesEpoch()}; };
+		const auto moved_by_call = [&](const CallMeasure& before) {
+			static thread_local uint64_t plant_tick = 0;
+			if (plant && ++plant_tick % 64 == 0) {
+				MoveImageStateEpoch();
+				++o.contract_planted;
+			}
+			const bool own = ThreadImagesMoves() != before.own;
+			if (!own && textures.ImagesEpoch() != before.all) ++o.contract_others;
+			return own;
+		};
 		// (The body, for draw i of the part: true ends the loop.)
 		const auto at_draw = [&](uint32_t i) -> bool {
 			const auto& made = r.made[i];
@@ -1055,32 +1100,42 @@ bool RenderExecutor::WeaveTurnAt(const uint32_t* packet, const uint32_t*& until)
 			const auto* set   = static_cast<const TableImageSet*>(made.set);
 			if (state != nullptr && !known_state(made)) {
 				states.push_back(made.state);
-				if (later && !NativeXprTargetsPlaced(*state)) {
+				if (later && !contract && !NativeXprTargetsPlaced(*state)) {
 					end = resume_at = pass_first;
 					return true;
 				}
 				// (With the turn's notes: targets TableDraw's note finds in place are left as they are.)
 				const bool noted = o.notes && state->emitted_epoch == textures.ImagesEpoch();
 				if (noted) ++o.notes_skipped;
+				const bool checked = verify && !noted && !made.contract_state;
+				const auto before  = measure_now();
 				if (!noted && !NativeXprEmitTargets(*state, handle, set, &buffer)) {
+					if (checked) ++o.contract_checked, mismatch(i, "targets refused");
 					end = i;
 					return true;
 				}
+				if (by_marks && !noted) ++o.contract_marked;
+				if (checked && (++o.contract_checked, moved_by_call(before))) mismatch(i, "targets moved");
 				placed_states = states.size();
 			}
 			if (set != nullptr && !known_set(made)) {
 				sets.emplace_back(made.set, made.state);
-				if (later && !TableTransitPlaced(*set, state)) {
+				if (later && !contract && !TableTransitPlaced(*set, state)) {
 					end = resume_at = pass_first;
 					return true;
 				}
 				const bool noted =
 				    o.notes && set->transit_epoch == textures.ImagesEpoch() && set->transit_state == state;
 				if (noted) ++o.notes_skipped;
+				const bool checked = verify && !noted && !made.contract_set;
+				const auto before  = measure_now();
 				if (!noted && !TableTransit(*set, handle, state)) {
+					if (checked) ++o.contract_checked, mismatch(i, "transit refused");
 					end = i;
 					return true;
 				}
+				if (by_marks && !noted) ++o.contract_marked;
+				if (checked && (++o.contract_checked, moved_by_call(before))) mismatch(i, "transit moved");
 				placed_sets = sets.size();
 			}
 			return false;
@@ -1096,6 +1151,26 @@ bool RenderExecutor::WeaveTurnAt(const uint32_t* packet, const uint32_t*& until)
 			for (auto i = begin; i < end; ++i)
 				if (at_draw(i)) break;
 		}
+		// (KYTY_WEAVE_CONTRACT 2: the marked draws' calls made again once the part's first uses are placed. One that
+		// moves the images epoch found a later use of the part moving its images, which value 1 would leave so.)
+		if (verify)
+			for (auto i = begin; i < end; ++i) {
+				const auto& made  = r.made[i];
+				const auto* state = static_cast<const NativeXprDrawState*>(made.state);
+				const auto* set   = static_cast<const TableImageSet*>(made.set);
+				if (made.contract_state && state != nullptr) {
+					++o.contract_checked;
+					const auto before = measure_now();
+					if (!NativeXprEmitTargets(*state, handle, set, &buffer) || moved_by_call(before))
+						mismatch(i, "targets again");
+				}
+				if (made.contract_set && set != nullptr) {
+					++o.contract_checked;
+					const auto before = measure_now();
+					if (!TableTransit(*set, handle, state) || moved_by_call(before))
+						mismatch(i, "transit again");
+				}
+			}
 		// With the turn's notes, each draw state and set in place for the part (the needs' and the depth clear's with
 		// the loop's) noted at the images epoch now, as TableDraw notes its own after both calls: the part's draws run
 		// with no barrier between them, so each is in place while the others are placed (a later pass's were found so,
@@ -1115,6 +1190,11 @@ bool RenderExecutor::WeaveTurnAt(const uint32_t* packet, const uint32_t*& until)
 		if (resume_at != 0 &&
 		    std::ranges::any_of(clear_later, [&](const auto& deferred) { return deferred.made >= end; }))
 			resume_at = 0;
+		// (KYTY_WEAVE_CONTRACT: no resumed part; the strand's later draws are the GPU thread's.)
+		if (contract && resume_at != 0) {
+			resume_at = 0;
+			++o.contract_own_parts;
+		}
 		if (end > begin) {
 			// The part's first pass, begun by the GPU thread in its own stream; then the part's calls, which end and
 			// begin its later passes themselves, written over the marker with this command buffer.
@@ -1198,6 +1278,12 @@ void RenderExecutor::WeaveClose() noexcept {
 	if (o.list_events != 0) LiveCounters::Add(LiveCounters::WeaveTurnListEvents, o.list_events);
 	if (o.list_verified != 0) LiveCounters::Add(LiveCounters::WeaveTurnListVerified, o.list_verified);
 	if (o.list_mismatch != 0) LiveCounters::Add(LiveCounters::WeaveTurnListMismatch, o.list_mismatch);
+	if (o.contract_marked != 0) LiveCounters::Add(LiveCounters::WeaveContractMarked, o.contract_marked);
+	if (o.contract_own_parts != 0) LiveCounters::Add(LiveCounters::WeaveContractOwnParts, o.contract_own_parts);
+	if (o.contract_checked != 0) LiveCounters::Add(LiveCounters::WeaveContractChecked, o.contract_checked);
+	if (o.contract_mismatch != 0) LiveCounters::Add(LiveCounters::WeaveContractMismatch, o.contract_mismatch);
+	if (o.contract_others != 0) LiveCounters::Add(LiveCounters::WeaveContractOthers, o.contract_others);
+	if (o.contract_planted != 0) LiveCounters::Add(LiveCounters::WeaveContractPlanted, o.contract_planted);
 	o.parcel = nullptr;
 	o.result = nullptr;
 	o.begun  = nullptr;

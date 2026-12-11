@@ -522,6 +522,7 @@ void Ensure(uint32_t slot) {
 } // namespace ImageSerials
 
 void MoveImageStateEpoch(const Image* image) noexcept {
+	++t_images_moves;
 	g_image_state_epoch.fetch_add(1, std::memory_order_acq_rel);
 	// (An image not inserted yet is in no state or set: its slot's entry moves as it is inserted.)
 	if (image != nullptr) ImageSerials::Move(image->serial_slot);
