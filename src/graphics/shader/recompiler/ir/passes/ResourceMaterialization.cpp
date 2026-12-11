@@ -2436,7 +2436,18 @@ uint32_t LearnedRecords(uint64_t shader_hash, uint32_t buffer, uint32_t flat_off
                         const SrtRuntime& runtime, const ResourceSnapshot& snapshot) {
 	static const uint64_t min_bytes = [] {
 		const char* value = std::getenv("KYTY_GPU_SIZED_DYNAMIC_MIN_KB");
-		return (value != nullptr ? std::strtoull(value, nullptr, 10) : 256ull) * 1024ull;
+		// Default 4096 KB (was 256): the old fixed written bound. Wolverine devlost-4c4d2dd (3D 2560x1440):
+		// on zone load the key count jumps past twice the menu's count; keys past the bound were dropped,
+		// CS 380b6ffba703cef1 built its tree from unsorted keys and the parent walks of a27bb60b3a21db3c /
+		// 1ca15ea9516b599e (while (i != 0) i = parent[i]) looped forever -> device lost.
+		return (value != nullptr ? std::strtoull(value, nullptr, 10) : 4096ull) * 1024ull;
+	}();
+	// KYTY_GPU_SIZED_DYNAMIC_GROWTH: bound = largest count seen x this (default 4, was 2), so a count that
+	// grows between the lagging copy and this dispatch still fits.
+	static const uint64_t growth = [] {
+		const char* value = std::getenv("KYTY_GPU_SIZED_DYNAMIC_GROWTH");
+		const auto  g     = value != nullptr ? std::strtoull(value, nullptr, 10) : 4ull;
+		return g < 1ull ? 1ull : g;
 	}();
 	static const uint64_t max_bytes = [] {
 		const char* value = std::getenv("KYTY_GPU_SIZED_DYNAMIC_MAX_KB");
@@ -2485,7 +2496,7 @@ uint32_t LearnedRecords(uint64_t shader_hash, uint32_t buffer, uint32_t flat_off
 	}
 	const uint64_t stride = (dword1 >> 16u) & 0x3fffu;
 	const uint64_t unit   = stride == 0u ? 1u : stride;
-	const uint64_t bytes  = std::clamp<uint64_t>(uint64_t {most} * unit * 2u, min_bytes, max_bytes);
+	const uint64_t bytes  = std::clamp<uint64_t>(uint64_t {most} * unit * growth, min_bytes, max_bytes);
 	return static_cast<uint32_t>(std::min<uint64_t>(bytes / unit, UINT32_MAX));
 }
 
