@@ -28,6 +28,7 @@
 #include <chrono>
 #include <utility>
 #include <vector>
+#include <thread>
 
 namespace Libs::Graphics {
 
@@ -197,6 +198,20 @@ public:
 	// [vaddr, vaddr + size) without waiting. Returns the tick to wait for (its completion and
 	// priority operations publish the bytes), or 0 when the bytes can be read now.
 	[[nodiscard]] uint64_t StartSrtReadback(uint64_t vaddr, uint64_t size);
+	// KYTY_SRT_EARLY_READBACK (default on): an SRT read that had to wait for GPU-written bytes is
+	// registered; from then on, right after the draw/dispatch that writes them is recorded, a copy
+	// of those few bytes goes to a host-visible buffer at the end of that command buffer, so the
+	// next read waits for that command buffer only, not for the whole queue (see .cpp).
+	static bool SrtEarlyEnabled();
+	void        SrtEarlyRegister(uint64_t vaddr, uint64_t size);
+	// GPU thread. 1: out filled with the bytes the GPU left (exact); 2: *wait_tick is an earlier
+	// tick after which they will be; 0: not known, the ordinary path.
+	int         SrtEarlyRead(uint64_t vaddr, uint32_t* out, uint64_t size, uint64_t* wait_tick);
+	// After a draw/dispatch is recorded (same thread as its writes were marked).
+	void        SrtEarlyComplete();
+	// Before a command buffer is submitted (CommandScheduler hook).
+	void        SrtEarlyRecordCopies();
+	void        SrtEarlyNoteWrite(uint64_t vaddr, uint64_t size);
 	// GPU thread (KYTY_GPU_SIZED_DYNAMIC): see Memory::PeekGpuDword.
 	[[nodiscard]] uint32_t PeekDword(uint64_t vaddr);
 	// Diagnostics: the write-tracking state of the page holding vaddr.
@@ -660,6 +675,31 @@ private:
 		uint32_t value = 0;
 	};
 	std::unique_ptr<Buffer>                            m_peek_buffer;
+	struct SrtEarlyEntry {
+		uint64_t        size       = 0;
+		uint32_t        slot       = 0;
+		uint64_t        write_seq  = 1; // the registering read's writer is not copied
+		uint64_t        ready_seq  = 0; // writes recorded in full (promoted)
+		uint64_t        copy_seq   = 0; // writes the copy at copy_tick holds
+		uint64_t        copy_tick  = 0;
+		bool            armed      = false;
+		std::thread::id armed_by {};
+		bool            disabled   = false;
+		uint32_t        uses       = 0;
+		bool            verify     = false;
+		uint64_t        verify_seq = 0;
+		uint32_t        expect[16] {};
+		uint64_t        last_use   = 0;
+	};
+	std::mutex                                         m_srt_early_mutex;
+	std::map<uint64_t, SrtEarlyEntry>                  m_srt_early;
+	std::atomic<uint32_t>                              m_srt_early_count {0};
+	std::atomic<uint32_t>                              m_srt_early_armed {0};
+	std::atomic<uint32_t>                              m_srt_early_ready {0};
+	uint64_t                                           m_srt_early_seq   = 1;
+	uint64_t                                           m_srt_early_clock = 0;
+	std::vector<uint32_t>                              m_srt_early_free_slots;
+	std::unique_ptr<Buffer>                            m_srt_early_buffer;
 	std::unordered_map<uint64_t, PeekSlot>             m_peek_slots;
 	// Guards changes to both range sets (GPU thread and download completions) against
 	// IsCleanForConcurrentRead; the GPU thread reads them without it.

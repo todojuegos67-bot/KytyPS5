@@ -1025,6 +1025,11 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	EXIT_IF(submit.num_wait_semaphores > SubmitInfo::MaxSemaphores ||
 	        submit.num_signal_semaphores >= SubmitInfo::MaxSemaphores);
 
+	if (m_before_submit != nullptr && !m_in_before_submit) {
+		m_in_before_submit = true;
+		m_before_submit(m_before_submit_user);
+		m_in_before_submit = false;
+	}
 	if (!m_threaded) {
 		m_gpu_timer->End(m_command.Handle(), m_timer_slot);
 	}

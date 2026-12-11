@@ -139,6 +139,11 @@ bool                   TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t
 // waiting for it (KYTY_SRT_DEFER). Returns the scheduler tick whose completion (and priority
 // operations) publish them, or 0 when nothing is pending and an ordinary read may proceed.
 [[nodiscard]] uint64_t StartGpuBufferReadback(uint64_t vaddr, uint64_t size);
+// GPU thread (KYTY_SRT_EARLY_READBACK): 1 = out holds the GPU-written bytes (an early copy that
+// holds every write marked since); 2 = *wait_tick is the earlier tick after which it will;
+// 0 = not known, take the ordinary path. NoteSrtWaitedRead registers an address a read waited for.
+[[nodiscard]] int      TryEarlyGpuBufferRead(uint64_t vaddr, uint32_t* out, uint64_t size, uint64_t* wait_tick);
+void                   NoteSrtWaitedRead(uint64_t vaddr, uint64_t size);
 // GPU thread: the value of a dword as of an earlier, already completed copy (it never waits; 0
 // before the first copy lands), and a new copy of its current value is recorded (KYTY_GPU_SIZED_DYNAMIC).
 [[nodiscard]] uint32_t PeekGpuDword(uint64_t vaddr);

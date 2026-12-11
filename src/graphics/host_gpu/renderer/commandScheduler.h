@@ -211,6 +211,13 @@ public:
 	[[nodiscard]] GraphicContext&  Graphics() const noexcept { return m_graphics; }
 	// Called on the submitting thread right after every successful vkQueueSubmit of the main
 	// timeline (C4b: bindless translation entries are published there). One hook; null clears.
+	// Called on the recording thread at the start of every Submit, the command buffer still open
+	// (KYTY_SRT_EARLY_READBACK records its copies there). Must not submit.
+	using BeforeSubmitFn = void (*)(void*);
+	void SetBeforeSubmit(BeforeSubmitFn fn, void* user) {
+		m_before_submit_user = user;
+		m_before_submit      = fn;
+	}
 	void SetAfterSubmit(Common::UniqueFunction<void> hook) {
 		std::lock_guard lock(m_after_submit_mutex);
 		m_after_submit = std::move(hook);
@@ -218,6 +225,9 @@ public:
 
 private:
 	std::atomic<uint64_t>        m_vk_submitted_tick {0};
+	BeforeSubmitFn               m_before_submit      = nullptr;
+	void*                        m_before_submit_user = nullptr;
+	bool                         m_in_before_submit   = false;
 	std::mutex                   m_after_submit_mutex;
 	Common::UniqueFunction<void> m_after_submit;
 	class CommandPool {

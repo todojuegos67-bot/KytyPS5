@@ -810,6 +810,7 @@ void CommandProcessor::CompleteReleaseMemInterrupt() {
 }
 
 void CommandProcessor::CompleteDraw() {
+	m_renderer.GetBufferCache().SrtEarlyComplete(); // KYTY_SRT_EARLY_READBACK: the draw is recorded
 	// Item 2 (11-20). Inside a replayed multi-draw packet, the draw-flush interval's submit after
 	// a sub-draw drawn in full takes the base that sub-draw just left: the next sub-draw finds
 	// another command buffer ([multi-replay] command-changed, one base in 16 in every log) and is
@@ -4035,6 +4036,7 @@ void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_g
 		} else {
 			m_renderer.GetRenderExecutor().DispatchDirect(m_submit_id, CurrentBuffer(), thread_group_x,
 			                                              thread_group_y, thread_group_z, mode);
+			m_renderer.GetBufferCache().SrtEarlyComplete(); // KYTY_SRT_EARLY_READBACK
 		}
 		EndDispatchDefer();
 		if (time_dispatch) {
@@ -4143,6 +4145,7 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 		                                                     m_ctx.GetShaderRegisters(), args_addr, mode);
 	} else {
 		m_renderer.GetRenderExecutor().DispatchIndirect(m_submit_id, CurrentBuffer(), args_addr, mode);
+		m_renderer.GetBufferCache().SrtEarlyComplete(); // KYTY_SRT_EARLY_READBACK
 	}
 	EndDispatchDefer();
 	if (time_dispatch) {

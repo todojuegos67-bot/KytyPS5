@@ -1026,6 +1026,25 @@ void NoteSrtDeferRead(uint64_t address, uint64_t bytes) {
 thread_local bool     t_srt_defer_allowed = false;
 thread_local uint64_t t_srt_defer_tick    = 0;
 thread_local uint32_t t_srt_defer_reads   = 0;
+thread_local bool     t_srt_early_wait    = false;
+
+// KYTY_SRT_EARLY_READBACK: bytes an early copy already holds (exact), or its earlier tick to wait
+// for instead of the whole queue. Before SrtDeferRead.
+bool SrtEarlyRead(uint64_t address, std::span<uint32_t> values) {
+	if (!Libs::Graphics::GuestGpu::IsGpuThread() || values.size_bytes() > 64) {
+		return false;
+	}
+	uint64_t wait_tick = 0;
+	const int result   = Libs::LibKernel::Memory::TryEarlyGpuBufferRead(
+	    address, values.data(), values.size_bytes(), t_srt_defer_allowed ? &wait_tick : nullptr);
+	if (result == 2 && t_srt_defer_allowed) {
+		t_srt_defer_tick = std::max(t_srt_defer_tick, wait_tick);
+		t_srt_defer_reads++;
+		t_srt_early_wait = true;
+		return false;
+	}
+	return result == 1;
+}
 
 bool SrtDeferRead(uint64_t address, std::span<const uint32_t> values) {
 	if (!t_srt_defer_allowed || !Libs::Graphics::GuestGpu::IsGpuThread() ||
@@ -1044,6 +1063,7 @@ bool SrtDeferRead(uint64_t address, std::span<const uint32_t> values) {
 	t_srt_defer_tick = std::max(t_srt_defer_tick, tick);
 	t_srt_defer_reads++;
 	NoteSrtDeferRead(address, values.size_bytes());
+	Libs::LibKernel::Memory::NoteSrtWaitedRead(address, values.size_bytes());
 	return true;
 }
 
@@ -1229,6 +1249,12 @@ bool ReadShaderGuestMemoryRawImpl(void* userdata, uint64_t address, std::span<ui
 	if (SrtConditionReadRefused(address, values)) {
 		return false;
 	}
+	if (SrtEarlyRead(address, values)) {
+		return true;
+	}
+	if (std::exchange(t_srt_early_wait, false)) {
+		return false; // deferred until the early copy lands
+	}
 	if (SrtDeferRead(address, values)) {
 		return false;
 	}
@@ -1290,6 +1316,12 @@ bool ReadShaderGuestMemoryImpl(void* userdata, uint64_t address, std::span<uint3
 	}
 	if (SrtConditionReadRefused(address, values)) {
 		return false;
+	}
+	if (SrtEarlyRead(address, values)) {
+		return true;
+	}
+	if (std::exchange(t_srt_early_wait, false)) {
+		return false; // deferred until the early copy lands
 	}
 	if (SrtDeferRead(address, values)) {
 		return false;

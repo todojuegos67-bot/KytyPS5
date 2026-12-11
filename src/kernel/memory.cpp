@@ -1620,6 +1620,21 @@ uint64_t StartGpuBufferReadback(uint64_t vaddr, uint64_t size) {
 	return GetGpuResources().GetBufferCache().StartSrtReadback(vaddr, size);
 }
 
+int TryEarlyGpuBufferRead(uint64_t vaddr, uint32_t* out, uint64_t size, uint64_t* wait_tick) {
+	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size) || !Graphics::GuestGpu::IsGpuThread()) {
+		return 0;
+	}
+	DrawPipeDrainForGpuState(); // queued draws' writes marked (and promoted) first
+	return GetGpuResources().GetBufferCache().SrtEarlyRead(vaddr, out, size, wait_tick);
+}
+
+void NoteSrtWaitedRead(uint64_t vaddr, uint64_t size) {
+	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size) || !Graphics::GuestGpu::IsGpuThread()) {
+		return;
+	}
+	GetGpuResources().GetBufferCache().SrtEarlyRegister(vaddr, size);
+}
+
 uint32_t PeekGpuDword(uint64_t vaddr) {
 	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, sizeof(uint32_t)) ||
 	    !Graphics::GuestGpu::IsGpuThread()) {

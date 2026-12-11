@@ -1744,6 +1744,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 }
 
 BufferCache::~BufferCache() {
+	m_scheduler.SetBeforeSubmit(nullptr, nullptr);
 	WaitCopyReadbacks();
 	for (auto& slot: m_copy_slots) {
 		slot.staging.reset();
@@ -2696,6 +2697,293 @@ static bool SrtNarrowReadback() {
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
+}
+
+
+// KYTY_SRT_EARLY_READBACK (default on; 0 = off). Wolverine: ~80 times a second a dispatch's SRT
+// refresh needs 4 B the GPU wrote (380b6ffba703cef1 flat, 4e71522e8bee1279 buffers); the
+// download was recorded at the end of the open command buffer, so the dispatch waited for the
+// whole queue (5+ command buffers, ~1.6 ms each time). Here an address that made a refresh wait
+// is registered; each later write to it (MarkGpuWritten and the other marking paths) arms it,
+// the end of the draw/dispatch that wrote it (recorded in full) makes it ready, and the next
+// submit appends a copy of those bytes to a host-visible buffer at the end of that command
+// buffer. A read takes the bytes only when that copy holds every write marked since
+// (write_seq == copy_seq): exactly what the ordinary download would read. Anything else (a write
+// after the copy, shared buffers, a draw thread still holding the write) falls back to the
+// ordinary path. Each entry's first 3 uses and every 32nd are verified against
+// the ordinary path; a difference disables that address ([srt-early] in the log).
+namespace {
+struct SrtEarlyStats {
+	std::atomic<uint64_t> hits {0}, early_waits {0}, fallbacks {0}, registered {0}, copies {0};
+	std::atomic<uint64_t> verified {0}, mismatches {0}, ticks_ahead {0};
+};
+SrtEarlyStats g_srt_early;
+constexpr uint32_t SrtEarlySlots     = 256;
+constexpr uint64_t SrtEarlySlotBytes = 64;
+
+void SrtEarlyReport() {
+	static auto last = std::chrono::steady_clock::now();
+	const auto  now  = std::chrono::steady_clock::now();
+	if (now - last < std::chrono::seconds(5)) {
+		return;
+	}
+	const double seconds = std::chrono::duration<double>(now - last).count();
+	last                 = now;
+	const auto hits      = g_srt_early.hits.exchange(0);
+	const auto early     = g_srt_early.early_waits.exchange(0);
+	const auto fallbacks = g_srt_early.fallbacks.exchange(0);
+	const auto ahead     = g_srt_early.ticks_ahead.exchange(0);
+	// The ordinary wait measured ~1.6 ms (medir-1min, 2026-12-11); an early wait still waits for
+	// the writer's command buffer: counted at half.
+	const double saved_ms = (static_cast<double>(hits) * 1.6 + static_cast<double>(early) * 0.8) / seconds;
+	std::fprintf(stderr,
+	             "[srt-early] %.1f/s aciertos %.1f/s espera-adelantada %.1f/s fallos (cmdbuf por delante evitados %.1f) "
+	             "copias %llu registradas %llu verificadas %llu distintas %llu ahorro estimado %.0f ms/s\n",
+	             static_cast<double>(hits) / seconds, static_cast<double>(early) / seconds,
+	             static_cast<double>(fallbacks) / seconds,
+	             hits + early != 0 ? static_cast<double>(ahead) / static_cast<double>(hits + early) : 0.0,
+	             static_cast<unsigned long long>(g_srt_early.copies.exchange(0)),
+	             static_cast<unsigned long long>(g_srt_early.registered.load()),
+	             static_cast<unsigned long long>(g_srt_early.verified.load()),
+	             static_cast<unsigned long long>(g_srt_early.mismatches.load()), saved_ms);
+}
+} // namespace
+
+bool BufferCache::SrtEarlyEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_SRT_EARLY_READBACK");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled;
+}
+
+void BufferCache::SrtEarlyRegister(uint64_t vaddr, uint64_t size) {
+	if (!SrtEarlyEnabled() || size == 0 || size > SrtEarlySlotBytes || (vaddr & 3u) != 0u ||
+	    (size & 3u) != 0u) {
+		return;
+	}
+	std::lock_guard lock(m_srt_early_mutex);
+	if (m_srt_early_buffer == nullptr) {
+		m_srt_early_buffer = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
+		                                              vk::BufferUsageFlagBits::eTransferDst,
+		                                              uint64_t {SrtEarlySlots} * SrtEarlySlotBytes);
+		for (uint32_t i = SrtEarlySlots; i > 0; i--) {
+			m_srt_early_free_slots.push_back(i - 1);
+		}
+		m_scheduler.SetBeforeSubmit([](void* user) { static_cast<BufferCache*>(user)->SrtEarlyRecordCopies(); },
+		                            this);
+	}
+	if (auto found = m_srt_early.find(vaddr); found != m_srt_early.end()) {
+		if (found->second.size < size) {
+			found->second.size      = size;
+			found->second.write_seq = ++m_srt_early_seq; // the copy held fewer bytes
+		}
+		return;
+	}
+	// Overlaps an entry: left to the ordinary path.
+	if (auto next = m_srt_early.lower_bound(vaddr);
+	    (next != m_srt_early.end() && next->first < vaddr + size) ||
+	    (next != m_srt_early.begin() && std::prev(next)->first + std::prev(next)->second.size > vaddr)) {
+		return;
+	}
+	if (m_srt_early_free_slots.empty()) {
+		// Evict the least recently used entry with no copy in flight.
+		auto victim = m_srt_early.end();
+		for (auto it = m_srt_early.begin(); it != m_srt_early.end(); ++it) {
+			if ((it->second.copy_tick == 0 || m_scheduler.IsFree(it->second.copy_tick)) && !it->second.armed &&
+			    (victim == m_srt_early.end() || it->second.last_use < victim->second.last_use)) {
+				victim = it;
+			}
+		}
+		if (victim == m_srt_early.end()) {
+			return;
+		}
+		m_srt_early_free_slots.push_back(victim->second.slot);
+		if (victim->second.ready_seq > victim->second.copy_seq) {
+			m_srt_early_ready.fetch_sub(1, std::memory_order_relaxed);
+		}
+		m_srt_early.erase(victim);
+	}
+	SrtEarlyEntry entry;
+	entry.size     = size;
+	entry.slot     = m_srt_early_free_slots.back();
+	entry.last_use = ++m_srt_early_clock;
+	m_srt_early_free_slots.pop_back();
+	m_srt_early.emplace(vaddr, entry);
+	m_srt_early_count.store(static_cast<uint32_t>(m_srt_early.size()), std::memory_order_release);
+	g_srt_early.registered.fetch_add(1, std::memory_order_relaxed);
+}
+
+void BufferCache::SrtEarlyNoteWrite(uint64_t vaddr, uint64_t size) {
+	if (m_srt_early_count.load(std::memory_order_acquire) == 0 || size == 0) {
+		return;
+	}
+	std::lock_guard lock(m_srt_early_mutex);
+	const auto      end = vaddr + size;
+	auto            it  = m_srt_early.lower_bound(vaddr >= SrtEarlySlotBytes ? vaddr - SrtEarlySlotBytes : 0);
+	for (; it != m_srt_early.end() && it->first < end; ++it) {
+		auto& e = it->second;
+		if (it->first + e.size <= vaddr) {
+			continue;
+		}
+		e.write_seq = ++m_srt_early_seq;
+		if (e.armed && e.armed_by != std::this_thread::get_id()) {
+			e.armed_by = std::thread::id {}; // two threads: never promoted, falls back
+		} else if (!e.armed) {
+			e.armed    = true;
+			e.armed_by = std::this_thread::get_id();
+			m_srt_early_armed.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+}
+
+void BufferCache::SrtEarlyComplete() {
+	if (m_srt_early_armed.load(std::memory_order_relaxed) == 0) {
+		return;
+	}
+	std::lock_guard lock(m_srt_early_mutex);
+	const auto      self = std::this_thread::get_id();
+	for (auto& [vaddr, e]: m_srt_early) {
+		if (!e.armed || e.armed_by != self) {
+			continue;
+		}
+		e.armed = false;
+		m_srt_early_armed.fetch_sub(1, std::memory_order_relaxed);
+		if (e.ready_seq <= e.copy_seq) {
+			m_srt_early_ready.fetch_add(1, std::memory_order_relaxed);
+		}
+		e.ready_seq = e.write_seq;
+	}
+}
+
+void BufferCache::SrtEarlyRecordCopies() {
+	if (m_srt_early_ready.load(std::memory_order_relaxed) == 0) {
+		return;
+	}
+	std::lock_guard lock(m_srt_early_mutex);
+	std::vector<std::pair<vk::Buffer, vk::BufferCopy>> copies;
+	for (auto& [vaddr, e]: m_srt_early) {
+		if (e.ready_seq <= e.copy_seq) {
+			continue;
+		}
+		m_srt_early_ready.fetch_sub(1, std::memory_order_relaxed);
+		// A write marked after the promotion (still being recorded): no copy, falls back.
+		if (e.disabled || e.armed || e.ready_seq != e.write_seq) {
+			e.copy_seq  = e.ready_seq; // copy_seq != write_seq keeps it unused
+			e.copy_tick = 0;
+			continue;
+		}
+		const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
+		if (owner == nullptr || !*owner || !m_slot_buffers[*owner].IsInBounds(vaddr, e.size) ||
+		    m_slot_buffers[*owner].IsShared() || !m_slot_buffers[*owner].Handle()) {
+			e.copy_seq  = e.ready_seq;
+			e.copy_tick = 0;
+			e.write_seq = ++m_srt_early_seq; // unusable until the next write
+			continue;
+		}
+		const auto& source = m_slot_buffers[*owner];
+		copies.emplace_back(source.Handle(),
+		                    vk::BufferCopy {source.Offset(vaddr), uint64_t {e.slot} * SrtEarlySlotBytes, e.size});
+		e.copy_seq  = e.ready_seq;
+		e.copy_tick = m_scheduler.CurrentTick();
+	}
+	if (copies.empty()) {
+		return;
+	}
+	auto& command = m_scheduler.Current();
+	command.EndRendering();
+	const auto        native = command.Recorder();
+	vk::MemoryBarrier before {};
+	before.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
+	before.dstAccessMask = vk::AccessFlagBits::eTransferRead;
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {}, 1,
+	                       &before, 0, nullptr, 0, nullptr);
+	for (const auto& [handle, copy]: copies) {
+		native.copyBuffer(handle, m_srt_early_buffer->Handle(), 1, &copy);
+	}
+	vk::MemoryBarrier after {};
+	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+	after.dstAccessMask = vk::AccessFlagBits::eHostRead;
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost, {}, 1, &after,
+	                       0, nullptr, 0, nullptr);
+	g_srt_early.copies.fetch_add(copies.size(), std::memory_order_relaxed);
+}
+
+int BufferCache::SrtEarlyRead(uint64_t vaddr, uint32_t* out, uint64_t size, uint64_t* wait_tick) {
+	if (m_srt_early_count.load(std::memory_order_acquire) == 0) {
+		return 0;
+	}
+	SrtEarlyReport();
+	// Range-set state first: the marking paths take the dirty-range lock before m_srt_early_mutex.
+	const bool       dirty       = HasGpuDirtyBytes(vaddr, size);
+	const bool       downloading = !dirty && HasPendingDownload(vaddr, size);
+	std::unique_lock lock(m_srt_early_mutex);
+	auto             found = m_srt_early.find(vaddr);
+	if (found == m_srt_early.end() || found->second.size < size) {
+		return 0;
+	}
+	auto& e = found->second;
+	if (e.verify) {
+		// The ordinary path's bytes, once published, against what the copy held.
+		if (!dirty && e.write_seq == e.verify_seq && !downloading) {
+			uint32_t actual[16] {};
+			if (Libs::LibKernel::Memory::TryReadBacking(vaddr, actual, size)) {
+				e.verify = false;
+				g_srt_early.verified.fetch_add(1, std::memory_order_relaxed);
+				if (std::memcmp(actual, e.expect, size) != 0) {
+					e.disabled = true;
+					g_srt_early.mismatches.fetch_add(1, std::memory_order_relaxed);
+					std::fprintf(stderr, "[srt-early] 0x%llx: la copia adelantada (0x%08x) difiere de la lectura normal "
+					                     "(0x%08x): direccion desactivada\n",
+					             static_cast<unsigned long long>(vaddr), e.expect[0], actual[0]);
+				}
+			}
+		} else if (e.write_seq != e.verify_seq) {
+			e.verify = false; // written again before the check: not comparable
+		}
+		return 0;
+	}
+	if (e.armed && e.armed_by != std::this_thread::get_id()) {
+		// Written from two threads, or from one that never completes it here (async batches):
+		// never promoted. Unarmed without a copy (falls back); the next write arms it again.
+		e.armed = false;
+		m_srt_early_armed.fetch_sub(1, std::memory_order_relaxed);
+	}
+	if (e.disabled || !dirty || e.copy_tick == 0 || e.copy_seq != e.write_seq || e.armed) {
+		if (dirty && !e.disabled) {
+			g_srt_early.fallbacks.fetch_add(1, std::memory_order_relaxed);
+		}
+		return 0;
+	}
+	e.last_use = ++m_srt_early_clock;
+	const auto current = m_scheduler.CurrentTick();
+	if (!m_scheduler.IsFree(e.copy_tick)) {
+		if (wait_tick == nullptr) {
+			g_srt_early.fallbacks.fetch_add(1, std::memory_order_relaxed);
+			return 0;
+		}
+		*wait_tick = e.copy_tick;
+		g_srt_early.early_waits.fetch_add(1, std::memory_order_relaxed);
+		g_srt_early.ticks_ahead.fetch_add(current > e.copy_tick ? current - e.copy_tick : 0,
+		                                  std::memory_order_relaxed);
+		return 2;
+	}
+	const uint64_t offset = uint64_t {e.slot} * SrtEarlySlotBytes;
+	m_srt_early_buffer->Invalidate(offset, size);
+	const bool check = e.uses < 3 || (e.uses % 32u) == 0;
+	e.uses++;
+	if (check) {
+		std::memcpy(e.expect, m_srt_early_buffer->Mapped().data() + offset, size);
+		e.verify     = true;
+		e.verify_seq = e.write_seq;
+		return 0; // the ordinary path reads; compared on the next read (above)
+	}
+	std::memcpy(out, m_srt_early_buffer->Mapped().data() + offset, size);
+	g_srt_early.hits.fetch_add(1, std::memory_order_relaxed);
+	g_srt_early.ticks_ahead.fetch_add(current > e.copy_tick ? current - e.copy_tick : 0, std::memory_order_relaxed);
+	// No download is started: the range stays GPU-written (as before the read), so other reads of
+	// its window take the ordinary path unchanged instead of finding it downloading.
+	return 1;
 }
 
 uint64_t BufferCache::StartSrtReadback(uint64_t vaddr, uint64_t size) {
@@ -5532,6 +5820,7 @@ void BufferCache::ProcessBitmapCopy(BitmapCopy& copy) {
 		if (!marked.empty()) {
 			std::unique_lock lock(m_dirty_ranges_mutex);
 			for (const auto page: marked) {
+				SrtEarlyNoteWrite(page, WriteBitmapPage);
 				m_gpu_modified_ranges.Add(page, WriteBitmapPage);
 				m_bitmap_written.Add(page, WriteBitmapPage);
 				m_bitmap_tracked.Add(page, WriteBitmapPage);
@@ -6674,6 +6963,7 @@ void BufferCache::MarkGpuWritten(uint64_t vaddr, uint64_t size, bool tracked) {
 			const auto bytes = m_slot_buffers[*owner].Size();
 			const auto tick  = m_scheduler.CurrentTick();
 			m_shared_write_ticks[begin] = tick;
+			SrtEarlyNoteWrite(vaddr, size);
 			{
 				std::unique_lock lock(m_dirty_ranges_mutex);
 				m_gpu_modified_ranges.Add(vaddr, size);
@@ -7020,6 +7310,7 @@ void BufferCache::WaitSharedWrites(uint64_t vaddr, uint64_t size) {
 		if (mark) {
 			std::lock_guard write_lock(m_gpu_write_state_mutex);
 			if (m_memory_tracker.TryMarkRegionAsGpuModified(first, last - first)) {
+				SrtEarlyNoteWrite(first, last - first);
 				std::unique_lock lock(m_dirty_ranges_mutex);
 				m_gpu_modified_ranges.Add(first, last - first);
 				m_bitmap_tracked.Add(first, last - first);
@@ -8081,6 +8372,7 @@ void WaitReadbackSubmitted(const std::atomic<uint32_t>& submitted) {
 } // namespace
 
 void BufferCache::NoteGpuWriteTick(uint64_t vaddr, uint64_t size) {
+	SrtEarlyNoteWrite(vaddr, size);
 	if (!CopyQueueReadbackEnabled() || size == 0) {
 		return;
 	}
