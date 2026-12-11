@@ -33,6 +33,7 @@
 #include "loader/demonsSoulsCamera.h"
 #include "loader/demonsSoulsTouchGuard.h"
 #include "loader/demonsSoulsSkipIntro.h"
+#include "loader/demonsSoulsBakedShadow.h"
 #include "loader/demonsSoulsAllocClamp.h"
 #include "loader/demonsSoulsPortAlloc.h"
 #include "loader/demonsSoulsInventory.h"
@@ -1707,6 +1708,7 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 	DemonsSoulsSceneGuard::Install(m_programs.empty() ? nullptr : m_programs.front());
 	DemonsSoulsTouchGuard::Install(m_programs.empty() ? nullptr : m_programs.front());
 	DemonsSoulsSkipIntro::Install(m_programs.empty() ? nullptr : m_programs.front());
+	DemonsSoulsBakedShadow::Install(m_programs.empty() ? nullptr : m_programs.front()); // KYTY_SOMBRAS_HORNEADAS (apagado por defecto)
 	DemonsSoulsCamera::InstallNoRamp(m_programs.empty() ? nullptr : m_programs.front());
 	DemonsSoulsInventory::Install(m_programs.empty() ? nullptr : m_programs.front()); // (trucos3/4) F2 > Trucos: game-thread writes, inventory, names
 	DemonsSoulsInmortal::Install(m_programs.empty() ? nullptr : m_programs.front()); // (inmortal1) read-only: why a hit takes no HP
