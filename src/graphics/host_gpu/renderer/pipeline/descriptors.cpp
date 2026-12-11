@@ -5322,6 +5322,11 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				image.Transit(vk::ImageLayout::eGeneral,
 				              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
 				              range, vk_buffer);
+			} else if (!image.info.IsDepth() && Image::GeneralGuestEnabled() &&
+			           image.backing.subresource_states.empty() &&
+			           image.backing.state.layout == vk::ImageLayout::eGeneral) {
+				// KYTY_GENERAL_GUEST (image.cpp): an image the game also stores to stays general.
+				image.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead, range, vk_buffer);
 			} else {
 				image.Transit(image.info.IsDepth() ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
 				                                   : vk::ImageLayout::eShaderReadOnlyOptimal,

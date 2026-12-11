@@ -173,13 +173,37 @@ static bool GuestStorageRepeatEnabled() {
 	return enabled;
 }
 static thread_local bool t_guest_transit = false;
+static thread_local bool t_bind_transit  = false; // KYTY_GENERAL_GUEST: inside a GuestTransitScope
 
-Image::GuestTransitScope::GuestTransitScope(): m_previous(t_guest_transit) {
+Image::GuestTransitScope::GuestTransitScope(): m_previous(t_guest_transit), m_previous_bind(t_bind_transit) {
 	t_guest_transit = GuestStorageRepeatEnabled();
+	t_bind_transit  = true;
 }
 
 Image::GuestTransitScope::~GuestTransitScope() {
 	t_guest_transit = m_previous;
+	t_bind_transit  = m_previous_bind;
+}
+
+// KYTY_GENERAL_GUEST (default on; =0: as before). medir-todo-8 (0b13aa1): images bound as a
+// storage image in one draw and sampled in another went ShaderReadOnly<->General each time
+// (descriptors.cpp:5322 L5->1 3,756/s, :5326 L1->5 4,122/s), each ending an identical rendering
+// instance (:5322 2,576/s). A sampled binding of an image already in the general layout now stays
+// in it (descriptors.cpp), so the read->read-write step of a draw's own bindings is only a
+// write-after-read between two draws, which the console orders only by the game's sync packets
+// (they record their own barriers): no host barrier for it. Read-after-write keeps its barrier.
+bool Image::GeneralGuestEnabled() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_GENERAL_GUEST");
+		return value == nullptr || value[0] != '0';
+	}();
+	return on;
+}
+static bool BindWarOnly(vk::ImageLayout from, vk::AccessFlags2 from_access, vk::ImageLayout to,
+                        vk::AccessFlags2 to_access) {
+	return t_bind_transit && Image::GeneralGuestEnabled() && from == vk::ImageLayout::eGeneral &&
+	       to == vk::ImageLayout::eGeneral && from_access == vk::AccessFlagBits2::eShaderRead &&
+	       to_access == (vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
 }
 
 Image::Barriers Image::GetBarriers(vk::ImageLayout                      destination_layout,
@@ -221,6 +245,12 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 				const bool     repeated_write =
 				    static_cast<bool>(subresource_state.access_mask & write_access) &&
 				    !(guest && subresource_state.guest);
+				if (BindWarOnly(subresource_state.layout, subresource_state.access_mask, destination_layout,
+				                destination_access)) {
+					subresource_state.access_mask = destination_access;
+					subresource_state.pl_stage |= destination_stage;
+					continue;
+				}
 				if (subresource_state.layout != destination_layout ||
 				    subresource_state.access_mask != destination_access || repeated_write) {
 					vk::ImageMemoryBarrier2 barrier {};
@@ -255,6 +285,11 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 		const bool     repeated_write = static_cast<bool>(state.access_mask & write_access);
 		if (state.layout == destination_layout && state.access_mask == destination_access &&
 		    (!repeated_write || (guest && state.guest))) {
+			return {};
+		}
+		if (BindWarOnly(state.layout, state.access_mask, destination_layout, destination_access)) {
+			state.access_mask = destination_access;
+			state.pl_stage |= destination_stage;
 			return {};
 		}
 

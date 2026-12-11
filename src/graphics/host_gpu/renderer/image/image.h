@@ -69,7 +69,10 @@ public:
 		GuestTransitScope(const GuestTransitScope&)            = delete;
 		GuestTransitScope& operator=(const GuestTransitScope&) = delete;
 		bool m_previous;
+		bool m_previous_bind;
 	};
+	// KYTY_GENERAL_GUEST (image.cpp).
+	[[nodiscard]] static bool GeneralGuestEnabled();
 	[[nodiscard]] Barriers GetBarriers(vk::ImageLayout                      destination_layout,
 	                                   vk::AccessFlags2                     destination_access,
 	                                   vk::PipelineStageFlags2              destination_stage,

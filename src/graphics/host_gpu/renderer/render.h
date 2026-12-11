@@ -143,7 +143,13 @@ public:
 	[[nodiscard]] bool IsRendering() const noexcept { return m_rendering; }
 	// KYTY_DRAW_WRITE_DEFER: the barrier after a draw that writes buffers, recorded when this
 	// rendering instance ends (or the command buffer does) instead of ending it after the draw.
-	void DeferDrawWriteBarrier(vk::PipelineStageFlags stages) const noexcept { m_pending_draw_writes |= stages; }
+	void DeferDrawWriteBarrier(vk::PipelineStageFlags stages, bool pops = false) const noexcept {
+		m_pending_draw_writes |= stages;
+		m_pending_pops_writes = m_pending_pops_writes || pops;
+	}
+	// A primitive-ordered (interlocked, Coherent) pixel shader's writes are pending: only another
+	// interlocked draw may follow them in this instance without the barrier.
+	[[nodiscard]] bool HasPendingPopsWrites() const noexcept { return m_pending_pops_writes; }
 	[[nodiscard]] const RenderState& CurrentRenderState() const noexcept { return m_render_state; }
 
 	// The raw command buffer. With the recording thread (CommandScheduler::EnableRecordingThread)
@@ -185,6 +191,7 @@ private:
 	mutable RenderState m_render_state;
 	mutable bool        m_rendering   = false;
 	mutable vk::PipelineStageFlags m_pending_draw_writes {};
+	mutable bool                   m_pending_pops_writes = false;
 	HW::Context*        m_registers   = nullptr;
 	HW::UserConfig*     m_user_config = nullptr;
 	HW::Shader*         m_shaders     = nullptr;

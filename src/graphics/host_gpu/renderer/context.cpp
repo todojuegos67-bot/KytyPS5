@@ -163,6 +163,7 @@ void CommandBuffer::FlushDrawWriteBarrier() const {
 	}
 	const auto stages     = m_pending_draw_writes;
 	m_pending_draw_writes = {};
+	m_pending_pops_writes = false;
 	ShaderWriteBarrier(Recorder(), stages);
 }
 

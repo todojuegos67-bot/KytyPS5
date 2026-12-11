@@ -3566,6 +3566,15 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		                          nullptr, 0, nullptr);
 	}
 
+	// KYTY_DRAW_WRITE_DEFER_POPS: interlocked writes still pending in the open instance are only
+	// ordered for another interlocked draw with its Coherent module; any other draw gets the
+	// barrier first, as before.
+	if (auto& current = m_context.GetCommandScheduler().Current();
+	    current.HasPendingPopsWrites() &&
+	    !(state.ps_active && state.programs.pixel.pixel_interlock && pops_triangles == 0 &&
+	      !pops_plain_buffers)) {
+		m_context.GetCommandScheduler().EndRendering();
+	}
 	const bool full_barrier =
 	    state.ps_active && FullBarrierPs(state.ps_input_info.stage.program->shader_hash);
 	if (full_barrier) {
@@ -4075,10 +4084,21 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		// overlapping pixels (and the no-interlock/split paths count on it); not with vertex-stage
 		// writes either (a later draw's vertex fetch is outside the console's pixel ordering, keep it).
 		const bool pops_ps = state.ps_active && state.programs.pixel.pixel_interlock;
-		if (draw_write_defer && !pops_ps && pops_triangles == 0 && !pops_plain_buffers &&
+		// KYTY_DRAW_WRITE_DEFER_POPS (default on; =0: POPS draws keep their barrier). medir-todo-8
+		// (0b13aa1): every writing pixel shader of the frame is a POPS one (fcfb268bca438b2d...),
+		// so the deferral above never applied: :148 stayed at 4,570/s and this site reopened an
+		// identical instance 2,508/s. With the interlock bound (not the no-interlock or plain-buffer
+		// twins) the next interlocked draw's overlapping fragments are ordered after these by
+		// primitive order, which spans draws of one rendering instance, and their storage is
+		// Coherent; any other draw first ends the instance (and so records the barrier, above).
+		static const bool defer_pops = [] {
+			const char* value = std::getenv("KYTY_DRAW_WRITE_DEFER_POPS");
+			return value == nullptr || value[0] != '0';
+		}();
+		if (draw_write_defer && (!pops_ps || defer_pops) && pops_triangles == 0 && !pops_plain_buffers &&
 		    shader_write_stages == vk::PipelineStageFlags(vk::PipelineStageFlagBits::eFragmentShader) &&
 		    &buffer == &m_context.GetCommandScheduler().Current() && buffer.IsRendering()) {
-			buffer.DeferDrawWriteBarrier(shader_write_stages);
+			buffer.DeferDrawWriteBarrier(shader_write_stages, pops_ps);
 		} else {
 			m_context.GetCommandScheduler().EndRendering();
 			ShaderWriteBarrier(vk_buffer, shader_write_stages);
@@ -4820,7 +4840,7 @@ bool RenderExecutor::ReplayIndirectDraw(uint64_t submit_id, CommandBuffer& buffe
 		return Common::LockGuard(m_context.GetMutex());
 	}();
 	if (scheduler.CurrentTick() != base.tick || &buffer != base.buffer ||
-	    !buffer.IsRendering() || !(buffer.CurrentRenderState() == base.rendering)) {
+	    !buffer.IsRendering() || !(buffer.CurrentRenderState() == base.rendering) || buffer.HasPendingPopsWrites()) {
 		return fail(RenderStats::IndirectReplayNote::CommandChanged);
 	}
 	if (m_last_commit.generation != base.commit_generation) {
@@ -4963,7 +4983,8 @@ bool RenderExecutor::ReplayMultiDraw(uint64_t submit_id, CommandBuffer& buffer,
 		return true;
 	}
 	if (scheduler.CurrentTick() != base.tick || &buffer != base.buffer || !buffer.IsRendering() ||
-	    !(buffer.CurrentRenderState() == base.rendering)) {
+	    !(buffer.CurrentRenderState() == base.rendering) ||
+	    buffer.HasPendingPopsWrites()) {
 		RenderStats::NoteReplay(RenderStats::ReplayNote::CommandChanged);
 		base.valid = false;
 		return false;
