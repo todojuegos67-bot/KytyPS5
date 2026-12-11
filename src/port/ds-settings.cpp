@@ -2137,7 +2137,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		// (598 -> 1078); uso 7410 sobre 6942. Pool 1536: el juego (0xac9d80, pasada 1) baja antes los mips lejanos.
 		// (12-11, el usuario) Quitado: el pool 1536 dejaba borrosas las texturas de cerca. Se queda el de siempre;
 		// el vaciado periodico (KYTY_VRAM_VACIADO) sigue.
-		if (pool_mb.empty() && vram_gb > 0 && vram_gb <= 8) pool_mb = "3072"; // (12-11, el usuario) 3072 en <= 8 GB (2048 emborronaba las de cerca; el juego uso 2,1-2,4 GB con 8192, log 20261127-102325)
+		if (pool_mb.empty() && vram_gb > 0 && vram_gb <= 8) pool_mb = "2048"; // (12-11, el usuario) 2048 como antes en <= 8 GB; las de cerca no se tocan (KYTY_TEX_CERCA) (2048 emborronaba las de cerca; el juego uso 2,1-2,4 GB con 8192, log 20261127-102325)
 		// (POOL8) A/B 20261127-104731 (pool 2560, SPILL apagado): >50 ms 3 en 3375 fotogramas; nativas 955-1284 MiB (antes
 		// 2130, pico 2418, con 8192). El emulador lo apunta en su log: [texpool] (textureCache.cpp, primer fotograma).
 		if (!pool_mb.empty() && pool_mb != "0") env.Set("KYTY_DS_TEXTURE_POOL_MB", pool_mb);
