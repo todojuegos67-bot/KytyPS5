@@ -5007,6 +5007,17 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		}
 	}
 	const auto vk_buffer    = buffer.Recorder();
+	// KYTY_DRAW_PUSH_DELTA: the command buffer vk_buffer records into. If the scheduler moves to
+	// another command buffer (or a raw recording) while this commit runs, the base is not marked
+	// with the new serial (whose buffer never received these pushes).
+	const auto& entry_scheduler = m_context.GetCommandScheduler();
+	const uint64_t entry_tick   = entry_scheduler.CurrentTick();
+	const uint64_t entry_serial = entry_scheduler.CommandSerial();
+	const uint64_t entry_state  = entry_scheduler.ComputeStateSerial();
+	const auto     same_entry   = [&] {
+		return entry_scheduler.CurrentTick() == entry_tick && entry_scheduler.CommandSerial() == entry_serial &&
+		       entry_scheduler.ComputeStateSerial() == entry_state;
+	};
 	size_t descriptor_count = 0;
 	size_t write_count      = 0;
 	ShaderRecompiler::IR::PushData push_data;
@@ -5525,7 +5536,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	                                 DrawPushDeltaEnabled() && pipeline.uses_push_descriptors &&
 	                                 pipeline.ps_set_layout == nullptr && !pipeline.independent_sets &&
 	                                 !pipeline.ray_tracing;
-	const bool draw_delta_kept = draw_delta_eligible && DrawPushDeltaKept(pipeline.pipeline_layout);
+	const bool draw_delta_kept = draw_delta_eligible && same_entry() && DrawPushDeltaKept(pipeline.pipeline_layout);
 	if (pipeline_bind_point == vk::PipelineBindPoint::eGraphics && !draw_delta_eligible) {
 		InvalidateDrawPushDelta();
 	}
@@ -5654,7 +5665,11 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		m_draw_push.bindless_valid = false;
 	}
 	if (draw_delta_eligible) {
-		MarkDrawPushDelta(pipeline.pipeline_layout);
+		if (same_entry()) {
+			MarkDrawPushDelta(pipeline.pipeline_layout);
+		} else {
+			InvalidateDrawPushDelta();
+		}
 	}
 	if (pipeline.independent_sets) {
 		// KYTY_GPL: a set the stages leave empty is still bound (an empty set; its layout is
@@ -5822,9 +5837,9 @@ void RenderExecutor::PushDescriptorsDelta(const CommandRecorder& recorder, vk::P
 // the scheduler's state serial; a new command buffer moves the tick and the command serial.
 bool DrawPushDeltaEnabled() {
 	static const bool enabled = [] {
-		// Encendido otra vez por defecto (=0 lo apaga): la tormenta de fallos de lectura de medir-todo-5
-		// era la lectura limpia (KYTY_CLEANREAD_LIFT, 0b13aa1), no esto. La base se invalida con cada
-		// pipeline de computo, grabacion en bruto, command buffer nuevo o layout distinto.
+		// Apagado por defecto (=1 lo enciende): sospechoso del device lost de 97270fe, nunca probado
+		// por separado. La base se invalida con grabacion en bruto, command buffer nuevo, layout
+		// distinto o cambio de command buffer durante el propio commit.
 		const char* value = std::getenv("KYTY_DRAW_PUSH_DELTA");
 		return value != nullptr && value[0] == '1';
 	}();

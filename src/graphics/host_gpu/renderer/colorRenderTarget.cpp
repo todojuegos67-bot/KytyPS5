@@ -18,6 +18,8 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cstdlib>
+#include <cstring>
 
 namespace Libs::Graphics {
 
@@ -55,6 +57,34 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 
 	r             = {};
 	r.target_slot = rt_slot;
+
+	// KYTY_RT_DESC_MEMO (on by default, =0 off): everything up to FindImage is a pure function of the
+	// slot's CB registers, its mask and the slice offset. A draw whose registers are byte-identical
+	// to the last resolve of that slot reuses the computed desc; FindImage and BindRenderTarget still
+	// run every time (the image, its layout and its marks are never cached).
+	struct DescMemo {
+		bool                         valid = false;
+		HW::RenderTarget             regs {};
+		uint32_t                     mask = 0, slice = 0;
+		RenderColorInfo              info;
+	};
+	static const bool memo_on = [] {
+		const char* value = std::getenv("KYTY_RT_DESC_MEMO");
+		return value == nullptr || value[0] != '0';
+	}();
+	thread_local std::array<DescMemo, 8> memos;
+	const bool memo_usable = memo_on && rt_slot < memos.size() && rt.base.addr != 0 && mask != 0 &&
+	                         !graphics_debug_dump_enabled();
+	if (memo_usable) {
+		const auto& memo = memos[rt_slot];
+		if (memo.valid && memo.mask == mask && memo.slice == render_target_slice_offset &&
+		    std::memcmp(&memo.regs, &rt, sizeof(rt)) == 0) {
+			r          = memo.info;
+			r.image_id = m_context.GetTextureCache().FindImage(r.desc, exact_format);
+			BindRenderTarget(r.image_id);
+			return;
+		}
+	}
 
 	if (rt.base.addr == 0 || mask == 0) {
 		if (graphics_debug_dump_enabled()) {
@@ -339,8 +369,16 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 	auto& texture_cache        = m_context.GetTextureCache();
 	r.guest_mip_level          = rt.view.current_mip_level;
 	r.guest_array_layer        = view.base_layer;
-	r.image_id                 = texture_cache.FindImage(r.desc, exact_format);
 	r.export_mapping           = target_format.export_mapping;
+	if (memo_usable) {
+		auto& memo = memos[rt_slot];
+		std::memcpy(&memo.regs, &rt, sizeof(rt));
+		memo.mask  = mask;
+		memo.slice = render_target_slice_offset;
+		memo.info  = r; // image_id still empty: resolved per draw
+		memo.valid = true;
+	}
+	r.image_id = texture_cache.FindImage(r.desc, exact_format);
 	BindRenderTarget(r.image_id);
 }
 
