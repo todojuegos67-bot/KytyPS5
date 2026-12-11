@@ -3790,6 +3790,16 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		for (const auto& stage: vertex_stages) {
 			draw_safe = draw_safe && !writes(stage.stage);
 		}
+		// A bindless (set 1) image may be one of this instance's attachments: the bound-image
+		// check below cannot see it, so such a draw is not safe (2026-12-11, Wolverine).
+		const auto bindless = [](const ShaderStageRuntime& runtime) {
+			return std::ranges::any_of(runtime.program->info.images,
+			                           [](const auto& image) { return image.bindless; });
+		};
+		draw_safe = draw_safe && !(state.ps_active && bindless(state.ps_input_info.stage));
+		for (const auto& stage: vertex_stages) {
+			draw_safe = draw_safe && !bindless(stage.stage);
+		}
 		auto& cache = m_context.GetTextureCache();
 		for (uint32_t i = 0; draw_safe && i < state.color_count; i++) {
 			draw_safe = cache.GetImage(state.color_info[i].image_id).binding.attachment_layout ==
