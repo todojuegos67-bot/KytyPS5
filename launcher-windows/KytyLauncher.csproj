@@ -85,6 +85,7 @@
     <Compile Include="Game.cs" />
     <Compile Include="Commands.cs" />
     <Compile Include="Mode4.cs" />
+    <Compile Include="Weave.cs" />
     <Compile Include="Strings.cs" />
     <Compile Include="FolderPicker.cs" />
     <Compile Include="AssemblyInfo.cs" />

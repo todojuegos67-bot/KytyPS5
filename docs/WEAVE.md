@@ -80,8 +80,8 @@ cleared, with release order, and a parcel whose count moved is not opened.
 
 ## 2. Running it
 
-It runs by default (`run.cmd`, or the launcher); `-Set KYTY_WEAVE=0` turns it off. Check the log before trusting a
-number:
+It runs by default (`run.cmd`, or the launcher with its Experimental "Parallel translation (weave)" on, as it is by
+default); `-Set KYTY_WEAVE=0` turns it off. Check the log before trusting a number:
 - the `Performance switches:` line names, unless placement is off, `KYTY_RENDER_CORE=<cpu>` (the first CPU of the GPU
   thread's core: 2 on an 8-core CPU with SMT);
 - at the first draw: `Weave: on (KYTY_WEAVE=1): 8 workers, 128 calls a parcel, the GPU thread's core
