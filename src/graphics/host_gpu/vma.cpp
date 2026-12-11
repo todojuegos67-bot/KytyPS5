@@ -485,6 +485,16 @@ bool GraphicContext::CreateAllocator() {
 		VmaPoolCreateInfo pool {};
 		if (vmaFindMemoryTypeIndexForBufferInfo(allocator, &buffer, &allocation, &type) == VK_SUCCESS) {
 			pool.memoryTypeIndex = type;
+			// (vram-hueco2, 12-11) Bloques de 16 MiB en el pool de bufferes (antes los 32 comunes): logs 20261211-004505 /
+			// -034824: tras cada compactacion quedan 140-221 MiB libres con 264-373 bufferes que no se pueden mover y 0
+			// bloques liberados; cada uno retiene su bloque entero. Mitad de bloque, mitad de lo retenido.
+			// KYTY_BUFPOOL_BLOCK_MB=32 como antes.
+			uint64_t pool_mb = 16;
+			if (const char* t = std::getenv("KYTY_BUFPOOL_BLOCK_MB"); t != nullptr && std::strtoull(t, nullptr, 10) > 0)
+				pool_mb = std::strtoull(t, nullptr, 10);
+			pool.blockSize = pool_mb << 20u;
+			std::printf("[vram-hueco2] pool de bufferes del juego con bloques de %llu MiB (KYTY_BUFPOOL_BLOCK_MB)\n",
+			            static_cast<unsigned long long>(pool_mb));
 			if (vmaCreatePool(allocator, &pool, &game_buffer_pool) != VK_SUCCESS) game_buffer_pool = nullptr;
 		}
 		std::printf("Game buffers: %s\n", game_buffer_pool != nullptr ? "own pool, compacted (KYTY_BUFFER_DEFRAG=0 turns it off)"
@@ -1584,6 +1594,23 @@ void VramDrvReport(const GraphicContext& g) {
 	            mib(lv(VramDrv::CatSparseBuf)), cnt(VramDrv::CatSparseBuf), mib(lv(VramDrv::CatVramStore)),
 	            mib(lv(VramDrv::CatOtro)), cnt(VramDrv::CatOtro), mib(interno), mib(hv(VramDrv::CatHostImport)), mib(host));
 	(void)local_allocs;
+	// (vram-driver, 12-11) Regla: lo interno del driver no crece en la partida. Base = el valor a los 90 s (zona cargada);
+	// luego crecimiento contra esa base (debe ser ~0) y objetos que el emulador crea fuera de vkAllocateMemory.
+	{
+		static int     reports = 0;
+		static int64_t base = -1, maximo = 0;
+		if (++reports == 18) base = interno;
+		maximo = std::max(maximo, interno);
+		const uint64_t g2 = VramRecursos::g_graphics.load(), c2 = VramRecursos::g_compute.load();
+		const uint64_t e2 = VramRecursos::g_expulsados.load(), r2 = VramRecursos::g_rehechos.load();
+		const uint64_t pip = g2 + c2 - std::min(g2 + c2, e2 - std::min(e2, r2));
+		std::printf("[vram-driver] interno %lld MiB (max %lld); crecimiento desde la carga %lld MiB (debe ser ~0%s); "
+		            "pipelines vivos %llu; pools de descriptores vivos %lld, destruidos de sobra %lld\n",
+		            mib(interno), mib(maximo), base < 0 ? 0LL : static_cast<long long>((interno - base) >> 20),
+		            base < 0 ? ", base a los 90 s" : "", static_cast<unsigned long long>(pip),
+		            static_cast<long long>(VramDrv::g_desc_pools.load()),
+		            static_cast<long long>(VramDrv::g_desc_pools_destruidos.load()));
+	}
 	std::fflush(stdout);
 }
 

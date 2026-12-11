@@ -1,3 +1,4 @@
+#include "local/vram-drv.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptorsMt.h"
 #include "local/cache-mt.h" // (desc-mt: KYTY_CACHE_MT)
@@ -2989,6 +2990,14 @@ void DescriptorSetBuilderMt::Recycle(uint64_t completed_tick) {
 		m_free.push_back(m_used.front().first);
 		m_used.pop_front();
 	}
+	// (vram-driver, 12-11) Los pools libres no crecen sin fin: un pico (carga) dejaba los suyos vivos toda la partida.
+	// Se guardan 4 de reserva; el resto se destruye (ya reiniciados y sin uso en la GPU: no hay tiron ni riesgo).
+	while (m_free.size() > 4) {
+		device.destroyDescriptorPool(m_free.back(), nullptr);
+		m_free.pop_back();
+		VramDrv::g_desc_pools.fetch_sub(1, std::memory_order_relaxed);
+		VramDrv::g_desc_pools_destruidos.fetch_add(1, std::memory_order_relaxed);
+	}
 }
 
 void DescriptorSetBuilderMt::NewPool() {
@@ -3004,6 +3013,7 @@ void DescriptorSetBuilderMt::NewPool() {
 	create.poolSizeCount = static_cast<uint32_t>(DescMtPoolSizes.size());
 	create.pPoolSizes    = DescMtPoolSizes.data();
 	EXIT_IF(m_context.GetGraphics().device.createDescriptorPool(&create, nullptr, &m_pool) != vk::Result::eSuccess);
+	VramDrv::g_desc_pools.fetch_add(1, std::memory_order_relaxed);
 }
 
 vk::DescriptorSet DescriptorSetBuilderMt::Allocate(vk::DescriptorSetLayout layout, uint64_t tick) {
