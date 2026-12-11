@@ -195,8 +195,9 @@ const Choice kUpscaleQualities[] = {{"auto", "Automática"}, {"native", "Nativa 
                                     {"performance", "Rendimiento"}, {"ultraperf", "Ultra rendimiento"}};
 const int    kUpscaleQualityCount = 6;
 
-const Choice kDlssPresets[] = {{"auto", "Automático"}, {"E", "E (CNN)"}, {"F", "F (CNN)"}, {"J", "J (Transformer)"}, {"K", "K (Transformer)"}};
-const int    kDlssPresetCount = 5;
+// Solo los modelos Transformer K, L y M (sl::DLSSPreset ePresetK=11, ePresetL=12, ePresetM=13; --dlss-preset letra-'A'+1).
+const Choice kDlssPresets[] = {{"K", "K"}, {"L", "L"}, {"M", "M"}};
+const int    kDlssPresetCount = 3;
 const Choice kSharpness[] = {{"auto", "Automática"}, {"0", "0"}, {"0.25", "25 %"}, {"0.5", "50 %"}, {"0.75", "75 %"}, {"1", "100 %"}};
 const int    kSharpnessCount = 6;
 const Choice kPresentModes[] = {{"Mailbox", "No (recomendado)"}, {"Fifo", "Sí"}, {"Immediate", "Sin límite (tearing)"}};
@@ -496,7 +497,7 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 			arg(up->folder_arg);
 			arg(folder);
 		}
-		if (std::strcmp(up->id, "dlss") == 0 && s.dlss_preset.size() == 1) {
+		if (std::strcmp(up->id, "dlss") == 0) {
 			arg("--dlss-preset");
 			arg(s.dlss_preset);
 		}
@@ -678,6 +679,7 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	str("reescalador", &s->upscaler);
 	str("calidad_reescalado", &s->upscale_quality);
 	str("dlss_preset", &s->dlss_preset);
+	if (s->dlss_preset != "K" && s->dlss_preset != "L" && s->dlss_preset != "M") s->dlss_preset = "K"; // viejo (auto, A-J): K
 	str("nitidez", &s->sharpness);
 	str("framegen", &s->framegen);
 	std::string mult;

@@ -444,10 +444,14 @@ bool SrUpscale(vk::CommandBuffer command, const Pssr::Request& request, const Dl
 		options.colorBuffersHDR = sl::Boolean::eTrue;
 		options.useAutoExposure = auto_exposure ? sl::Boolean::eTrue : sl::Boolean::eFalse;
 		options.preExposure     = pre_exposure;
-		// --dlss-preset <A-O> (main.cpp: letter - 'A' + 1, the same numbering as sl::DLSSPreset); 0: NVIDIA's own.
+		// --dlss-preset <K|L|M> (main.cpp: letter - 'A' + 1 = sl::DLSSPreset ePresetK 11 / ePresetL 12 / ePresetM 13); otro valor: K.
 		const uint32_t preset_value = Config::GetDlssPreset();
-		const auto     preset = preset_value < static_cast<uint32_t>(sl::DLSSPreset::eCount) ? static_cast<sl::DLSSPreset>(preset_value)
-		                                                                                    : sl::DLSSPreset::eDefault;
+		const auto     preset       = static_cast<sl::DLSSPreset>(preset_value);
+		static std::atomic<bool> preset_logged {false};
+		if (!preset_logged.exchange(true)) {
+			std::printf("DLSS: modelo %c\n", static_cast<char>('A' + preset_value - 1));
+			std::fflush(stdout);
+		}
 		options.dlaaPreset = options.qualityPreset = options.balancedPreset = options.performancePreset =
 		    options.ultraPerformancePreset = options.ultraQualityPreset = preset;
 		if (const auto result = g_api.dlss_set_options(viewport, options); result != sl::Result::eOk) {

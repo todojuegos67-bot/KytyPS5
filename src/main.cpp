@@ -129,7 +129,7 @@ static void PrintUsage() {
 	::printf("  --framegen-backend <fsr|dlssg>       Frame generation backend. Default: fsr.\n");
 	::printf("  --streamline-dir <folder>            NVIDIA Streamline runtime (DLSS-G).\n");
 	::printf("  --dlss-folder <folder>               DLSS model folder.\n");
-	::printf("  --dlss-preset <A-O>                  DLSS preset. Default: the model's own.\n");
+	::printf("  --dlss-preset <K|L|M>                DLSS model (K, L or M). Default: K.\n");
 	::printf("  --fsr-folder <folder>                FidelityFX DLL folder (Windows).\n");
 	::printf("  --amd-cpu                            Apply AMD CPU instruction patches.\n");
 	::printf("  --vblank-frequency <num>             Virtual vblank frequency. Default: 60.\n");
@@ -480,7 +480,7 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 		} else if (arg == "--dlss-folder") {
 			Config::MutableProOptions().dlss_folder = Common::PathFromUtf8(value);
 		} else if (arg == "--dlss-preset") {
-			if (value.size() != 1 || value[0] < 'A' || value[0] > 'O') {
+			if (value.size() != 1 || value[0] < 'K' || value[0] > 'M') {
 				::printf("invalid DLSS preset: %s\n", value.c_str());
 				return false;
 			}

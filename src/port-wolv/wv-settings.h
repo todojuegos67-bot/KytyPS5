@@ -122,7 +122,7 @@ struct Settings {
 	// [Reescalado]
 	std::string upscaler    = "lineal";  // reescalador (kUpscalers)
 	std::string upscale_quality = "auto"; // calidad_reescalado: KYTY_UPSCALE_QUALITY
-	std::string dlss_preset = "auto";    // dlss_preset: --dlss-preset
+	std::string dlss_preset = "K";         // dlss_preset: --dlss-preset
 	std::string sharpness   = "auto";    // nitidez: KYTY_UPSCALE_SHARPNESS
 	// [FrameGeneration]
 	std::string framegen      = "no";    // framegen (kFrameGenTechs)

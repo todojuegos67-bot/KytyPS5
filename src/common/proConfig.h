@@ -17,7 +17,7 @@ struct ProOptions {
 	bool                  pro_enabled   = false;
 	PssrUpscaler          pssr_upscaler = PssrUpscaler::Linear;
 	std::filesystem::path dlss_folder;
-	uint32_t              dlss_preset   = 0; // 0 is the model default
+	uint32_t              dlss_preset   = 11; // K (11), L (12), M (13): GetDlssPreset
 	std::filesystem::path fsr_folder;
 };
 

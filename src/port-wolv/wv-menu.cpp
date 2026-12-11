@@ -318,7 +318,7 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc, bool in_game, const La
 		q.enabled = q_ok;
 		if (!q_ok) q.note = T("Elige un reescalador");
 		t.rows.push_back(q);
-		Row preset     = StrRow(T("Preset de DLSS"), T("El modelo de DLSS. Automático: el del propio DLSS."), Items(kDlssPresets, kDlssPresetCount), &s.dlss_preset);
+		Row preset     = StrRow(T("Preset de DLSS"), T("Modelo de DLSS: K, L o M."), Items(kDlssPresets, kDlssPresetCount), &s.dlss_preset);
 		preset.enabled = s.upscaler == "dlss" && pc.nvidia;
 		if (!pc.nvidia) preset.note = T("Solo gráficas NVIDIA");
 		else if (s.upscaler != "dlss") preset.note = T("Solo con el reescalador NVIDIA DLSS");

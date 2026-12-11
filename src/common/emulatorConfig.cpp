@@ -134,7 +134,9 @@ const std::filesystem::path& GetDlssFolder() {
 }
 
 uint32_t GetDlssPreset() {
-	return MutableProOptions().dlss_preset;
+	// Solo modelos K (11), L (12) y M (13) de sl::DLSSPreset / NGX Hint.Render.Preset; cualquier otro (0, A-J): K.
+	const uint32_t p = MutableProOptions().dlss_preset;
+	return p >= 11u && p <= 13u ? p : 11u;
 }
 
 const std::filesystem::path& GetFsrFolder() {
