@@ -2334,15 +2334,23 @@ uint32_t GpuSizedRecords(uint32_t dword1, bool written = false) {
 // the same GPU-written counts, CS 380b6ffba703cef1 (flat phase, 48/s: count = flat + flat) and
 // 4e71522e8bee1279 (buffers phase, 26/s, the counter at 0x1187004c40 next to fb5ee753's): both
 // join the default list, their written buffers bound by the count in the flat SRT (or their own).
+// 2026-12-12: OFF by default. The dynamic bound of fb5ee753's sorted keys (the ray-tracing LBVH
+// build: sort -> 380b6ffb tree -> a27bb60b/1ca15ea9 walk to the root) dropped keys when a zone
+// loaded, the tree got cycles and the GPU hung (device lost x4, 4c4d2dd/203259b/2075c0e, 1080p
+// to 4K). Off = the exact count, read as before (a GPU wait, no lost keys). KYTY_GPU_SIZED_DYNAMIC=2
+// restores the old default (fb5ee753 alone), =1 the full mode.
 bool GpuSizedDynamicDefault() {
-	static const bool on = std::getenv("KYTY_GPU_SIZED_DYNAMIC") == nullptr;
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_GPU_SIZED_DYNAMIC");
+		return v != nullptr && v[0] == '2';
+	}();
 	return on;
 }
 
 bool GpuSizedDynamicEnabled() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_GPU_SIZED_DYNAMIC");
-		return value == nullptr || value[0] == '1';
+		return value != nullptr && (value[0] == '1' || value[0] == '2');
 	}();
 	return enabled;
 }

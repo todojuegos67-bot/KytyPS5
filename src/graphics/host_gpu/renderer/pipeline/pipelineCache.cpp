@@ -3670,7 +3670,7 @@ struct PipelineCache::ProgramCache {
 		// Resource plans depend on the GPU-sized written buffers switches (ResourceMaterialization).
 		static const uint64_t sized_written = [] {
 			std::string text;
-			for (const char* name: {"KYTY_GPU_SIZED_WRITTEN", "KYTY_GPU_SIZED_WRITTEN_SHADERS", "KYTY_GPU_SIZED_DYNAMIC", "KYTY_SRT_EXTENTS_NO_WAIT", "KYTY_SRT_EXTENTS_NO_WAIT_SHADERS", "dyn-default-fb5e-v3-extents-off"}) {
+			for (const char* name: {"KYTY_GPU_SIZED_WRITTEN", "KYTY_GPU_SIZED_WRITTEN_SHADERS", "KYTY_GPU_SIZED_DYNAMIC", "KYTY_SRT_EXTENTS_NO_WAIT", "KYTY_SRT_EXTENTS_NO_WAIT_SHADERS", "dyn-off-v4-rt-lbvh-hang"}) {
 				const char* value = std::getenv(name);
 				text += value != nullptr ? value : "-";
 				text += ';';
