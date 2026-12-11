@@ -147,7 +147,7 @@ public:
 	[[nodiscard]] StreamBuffer&                GetUtilityBuffer(MemoryUsage usage) noexcept {
 		switch (usage) {
 			case MemoryUsage::Upload: return m_staging_buffer;
-			case MemoryUsage::Stream: return m_stream_buffer;
+			case MemoryUsage::Stream: return StreamUtilityBuffer(); // (vram-nat: creado al primer uso)
 			case MemoryUsage::Download: return m_download_buffer;
 			case MemoryUsage::DeviceLocal: return DeviceUtilityBuffer(); // (VRAM-BUF: creado al primer uso)
 			case MemoryUsage::SparseDeviceLocal: break;
@@ -710,7 +710,13 @@ private:
 	std::vector<PageManager::DeferredRange> m_image_protects;
 	PageManager*                            m_image_protect_manager = nullptr;
 	void QueueImageProtects(std::span<const StagingPiece> copied, bool whole_image);
-	StreamBuffer                                      m_stream_buffer;
+	// (vram-nat, KYTY_VRAM_NAT_STREAM=1 por defecto; =0 al arrancar como antes) Anillo stream de 64 MiB de VRAM: con
+	// KYTY_STREAM_UPLOAD=1 (el valor de los logs) solo lo usan los indices de 8 bits ampliados a 16 (PrepareIndexBuffer);
+	// se crea al primer uso. [vram-top] de 20261211-004505-717: "anillos stream: buffer uso 0x1f3, 64.0 MiB".
+	std::unique_ptr<StreamBuffer>                     m_stream_buffer;
+	std::mutex                                        m_stream_buffer_mutex;
+	std::atomic<bool>                                 m_stream_buffer_made {false};
+	StreamBuffer&                                     StreamUtilityBuffer();
 	StreamBuffer                                      m_host_shader_upload;
 	StreamBuffer                                      m_table_upload;
 	// Buffer uploads stage here while it has room (UploadCopies): device-local host-visible memory, whose copies read

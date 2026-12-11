@@ -3632,6 +3632,29 @@ static uint64_t VramBufBytes() {
 	return bytes;
 }
 
+static bool VramNatStreamOn() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_VRAM_NAT_STREAM");
+		return v == nullptr || v[0] != '0';
+	}();
+	return on;
+}
+
+StreamBuffer& BufferCache::StreamUtilityBuffer() {
+	if (m_stream_buffer_made.load(std::memory_order_acquire)) return *m_stream_buffer;
+	std::lock_guard lock(m_stream_buffer_mutex);
+	if (!m_stream_buffer) {
+		m_stream_buffer = std::make_unique<StreamBuffer>(m_graphics, m_scheduler, MemoryUsage::Stream, 64 * MiB);
+		m_stream_buffer_made.store(true, std::memory_order_release);
+		if (VramNatStreamOn()) {
+			std::printf("[vram-nat] liberado 0 MiB por anillo stream: creado ahora (primer uso: indices de 8 bits o "
+			            "KYTY_STREAM_UPLOAD=0), 64 MiB de VRAM\n");
+			std::fflush(stdout);
+		}
+	}
+	return *m_stream_buffer;
+}
+
 StreamBuffer& BufferCache::DeviceUtilityBuffer() {
 	if (m_device_buffer_made.load(std::memory_order_acquire)) return *m_device_buffer;
 	std::lock_guard lock(m_device_buffer_mutex);
@@ -3681,7 +3704,6 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
       m_memory_tracker(page_manager),
       m_staging_buffer(graphics, scheduler, MemoryUsage::Upload, StagingRingSize(),
                        AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress),
-      m_stream_buffer(graphics, scheduler, MemoryUsage::Stream, 64 * MiB),
       m_host_shader_upload(graphics, scheduler, MemoryUsage::Upload, 64 * MiB),
       m_table_upload(graphics, scheduler, MemoryUsage::Upload, 32 * MiB,
                      AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress),
@@ -3694,6 +3716,12 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 		m_bda_tables.push_back(
 		    std::make_unique<Buffer>(graphics, scheduler, usage, 0, AllFlags, InitialBdaTableBytes(usage)));
 		m_bda_table.store(m_bda_tables.back().get(), std::memory_order_release);
+	}
+	if (!VramNatStreamOn()) (void)StreamUtilityBuffer(); // (vram-nat=0: el anillo stream al arrancar, como antes)
+	else {
+		std::printf("[vram-nat] liberado 64 MiB por anillo stream sin crear (KYTY_VRAM_NAT_STREAM=1; con KYTY_STREAM_UPLOAD=1 "
+		            "solo lo piden los indices de 8 bits; si se crea lo dice esta linea otra vez)\n");
+		std::fflush(stdout);
 	}
 	if (!VramBufOn()) (void)DeviceUtilityBuffer(); // (VRAM-BUF=0: el anillo de 128 MiB al arrancar, como antes)
 	m_scheduler.SetPrologueHook([this](vk::CommandBuffer command) { FlushPrologueCopies(command); });
@@ -6122,7 +6150,7 @@ void BufferCache::EnsureBufferContents(uint64_t vaddr, uint64_t size) {
 StreamBuffer& BufferCache::GetShaderUploadBuffer() noexcept {
 	if (const auto* spec = Spec::Current(); spec != nullptr && spec->shader_upload != nullptr) return *spec->shader_upload;
 	return kyty_local_stream_upload_mode.load(std::memory_order_relaxed) != 0 ? m_host_shader_upload
-	                                                                        : m_stream_buffer;
+	                                                                        : StreamUtilityBuffer();
 }
 
 StreamBuffer& BufferCache::GetTableUploadBuffer() noexcept {
