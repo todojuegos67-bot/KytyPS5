@@ -5817,8 +5817,10 @@ void RenderExecutor::PushDescriptorsDelta(const CommandRecorder& recorder, vk::P
 // the scheduler's state serial; a new command buffer moves the tick and the command serial.
 bool DrawPushDeltaEnabled() {
 	static const bool enabled = [] {
+		// medir-todo-5 (6e238b3): tormentas de fallos de lectura (hasta 1,63 M/s frente a 144 K/s max en
+		// medir-todo-4) y 72 fotogramas >=300 ms; apagado por defecto hasta aislarlo (=1 lo enciende).
 		const char* value = std::getenv("KYTY_DRAW_PUSH_DELTA");
-		return value == nullptr || value[0] != '0';
+		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
 }

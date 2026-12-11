@@ -1288,7 +1288,7 @@ std::deque<SparseGateBatch>    g_gate_batches;   // under g_zero_fill_mutex
 bool SparseBindGateEnabled() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_SPARSE_BIND_GATE");
-		return v == nullptr || v[0] != '0';
+		return v != nullptr && v[0] == '1';
 	}();
 	return on;
 }
