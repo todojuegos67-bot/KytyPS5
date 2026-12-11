@@ -490,6 +490,11 @@ private:
 	uint64_t                       m_defrag_free_after = 0; // the pool's free bytes after the last compaction
 	uint32_t                       m_defrag_passes     = 0;
 	uint32_t                       m_defrag_ignored    = 0; // (moves of allocations no buffer holds: Defragment)
+	// (rt4k B) Ignorados por motivo: sin dueno (asignacion sin bufer: libres retenidas), bufer cambiado (su bufer ya tiene
+	// otra asignacion), sombras en vuelo (una lista de sombras nativas lo tiene fijado); y los leidos por las sombras que
+	// ahora se mueven (sus salidas traspasadas al bufer nuevo, como JoinOverlap) y sus MiB.
+	uint32_t m_defrag_ign_sin_dueno = 0, m_defrag_ign_cambiado = 0, m_defrag_ign_fijado = 0, m_defrag_sombras_movidos = 0;
+	uint64_t m_defrag_sombras_bytes = 0, m_defrag_ign_bytes = 0;
 	double                         m_defrag_ms = 0, m_defrag_max_ms = 0; // the GPU thread's time in its passes
 
 	using BufferMap = std::map<uint64_t, BufferId>;

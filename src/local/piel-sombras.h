@@ -165,6 +165,36 @@ inline void Traspasa(VkBuffer viejo, VkBuffer nuevo, uint64_t delta) {
 		}
 	g.usos[H(nuevo)] += n;
 }
+// (rt4k B, BufferCache::Defragment, hilo de render) el bufer `viejo` [ini, fin) de la guest se mueve a `nuevo` (mismo rango,
+// contenido COPIADO con CopyFrom antes de DeleteBuffer): sus salidas pasan al nuevo VkBuffer, como Traspasa. Sus claves
+// son direcciones dentro de [ini, fin): se recorre solo ese tramo del mapa (sin tirones); si no aparecen todas las del
+// contador de usos, recorrido completo. false (y nada cambia): fijado por una lista de sombras en vuelo -> no mover.
+inline bool TraspasaMovido(VkBuffer viejo, VkBuffer nuevo, uint64_t ini, uint64_t fin) {
+	Tabla&          g = G();
+	std::lock_guard lk(g.mx);
+	if (g.fijas.find(H(viejo)) != g.fijas.end()) return false;
+	const auto u = g.usos.find(H(viejo));
+	if (u == g.usos.end() || nuevo == VK_NULL_HANDLE || nuevo == viejo) return true;
+	const uint32_t n     = u->second;
+	uint32_t       hecho = 0;
+	auto           it    = g.t.lower_bound(ini);
+	if (it != g.t.begin()) --it; // (una salida que empieza antes: Contiene)
+	for (; it != g.t.end() && it->first < fin; ++it)
+		if (it->second.buf == viejo) it->second.buf = nuevo, hecho++;
+	if (hecho < n)
+		for (auto& [base, sal]: g.t)
+			if (sal.buf == viejo) sal.buf = nuevo, hecho++;
+	g_traspasadas.fetch_add(hecho, std::memory_order_relaxed);
+	g.usos.erase(u);
+	g.usos[H(nuevo)] += n;
+	return true;
+}
+// (rt4k B) true: una lista de sombras en vuelo lo tiene fijado (sin tomar nada).
+inline bool FijadoAhora(VkBuffer buf) {
+	Tabla&          g = G();
+	std::lock_guard lk(g.mx);
+	return g.fijas.find(H(buf)) != g.fijas.end();
+}
 // (12-10b) saca las pedidas (hilo de render)
 inline void TomarPedidas(std::unordered_map<uint64_t, uint64_t>& out) {
 	Tabla& g = G();

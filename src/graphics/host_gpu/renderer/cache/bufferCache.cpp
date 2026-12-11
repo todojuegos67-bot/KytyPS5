@@ -8363,12 +8363,25 @@ void BufferCache::Defragment(uint64_t tick) {
 			move.operation = VMA_DEFRAGMENTATION_MOVE_OPERATION_IGNORE;
 			timed.ignored++;
 			m_defrag_ignored++;
+			(old == nullptr ? m_defrag_ign_sin_dueno : m_defrag_ign_cambiado)++; // (rt4k B)
+			m_defrag_ign_bytes += info.size;
 			continue;
 		}
-		if (PielSombras::Usado(static_cast<VkBuffer>(old->Handle()))) { // (12-09f: lo leen / leeran las sombras nativas)
+		// (rt4k B) Leido por las sombras nativas: antes nunca se movia (12-09f). Solo hay riesgo si una lista de sombras YA
+		// GRABADA lo tiene fijado (leeria el viejo y el compute siguiente escribiria el nuevo): ese se deja para otra pasada.
+		// Si no, se mueve y sus salidas pasan al bufer nuevo (TraspasaMovido, como JoinOverlap con Traspasa): misma pose,
+		// mismo contenido (CopyFrom abajo). KYTY_COMPACTAR_SOMBRAS=0: como antes (no se mueve ninguno leido por las sombras).
+		static const bool mover_sombras = [] {
+			const char* v = std::getenv("KYTY_COMPACTAR_SOMBRAS");
+			return v == nullptr || std::strcmp(v, "0") != 0;
+		}();
+		const bool de_sombras = PielSombras::Usado(static_cast<VkBuffer>(old->Handle()));
+		if (de_sombras && (!mover_sombras || PielSombras::FijadoAhora(static_cast<VkBuffer>(old->Handle())))) {
 			move.operation = VMA_DEFRAGMENTATION_MOVE_OPERATION_IGNORE;
 			timed.ignored++;
 			m_defrag_ignored++;
+			m_defrag_ign_fijado++;
+			m_defrag_ign_bytes += info.size;
 			continue;
 		}
 		if (old->is_deleted) {
@@ -8394,6 +8407,16 @@ void BufferCache::Defragment(uint64_t tick) {
 		                     size);
 		moved.CopyFrom(m_scheduler.Current(), source, 0, 0, size);
 		NoteGpuWrite(begin, size);
+		// (rt4k B) Las salidas de skinning que leen las sombras: al bufer nuevo antes de DeleteBuffer (Muere ya no las pide).
+		// Fijado entre la comprobacion y aqui (hilo del juego): lo mismo que JoinOverlap (el viejo vive hasta que la lista
+		// lo suelta: EraseRetired no destruye uno fijado y la pasada espera a que se destruya).
+		if (de_sombras) {
+			if (!PielSombras::TraspasaMovido(static_cast<VkBuffer>(source.Handle()), static_cast<VkBuffer>(moved.Handle()), begin,
+			                                 begin + size))
+				PielSombras::Traspasa(static_cast<VkBuffer>(source.Handle()), static_cast<VkBuffer>(moved.Handle()), 0);
+			m_defrag_sombras_movidos++;
+			m_defrag_sombras_bytes += size;
+		}
 		// (Its memory is the pass's now: destroyed, it leaves it.)
 		source.ReleaseAllocation();
 		DeleteBuffer(id);
@@ -8418,6 +8441,16 @@ void BufferCache::EndDefragmentation() {
 	            stats.deviceMemoryBlocksFreed, static_cast<unsigned long long>(stats.bytesFreed >> 20u),
 	            static_cast<unsigned long long>(m_defrag_free_after >> 20u),
 	            static_cast<unsigned long long>(statistics.blockBytes >> 20u), m_defrag_passes, m_defrag_ms, m_defrag_max_ms);
+	// (rt4k B) El reparto de los ignorados y lo que ya se mueve de las sombras.
+	std::printf("[vram-nat] compactacion: libres %llu MiB de %llu MiB (bloques liberados %u, %llu MiB); ignorados %u (%llu MiB) por "
+	            "motivo: sin dueno %u (asignaciones de bufferes ya borrados, se liberan solas), bufer cambiado %u, sombras en vuelo %u; "
+	            "leidos por las sombras movidos %u (%llu MiB, antes ignorados; KYTY_COMPACTAR_SOMBRAS=0 como antes)\n",
+	            static_cast<unsigned long long>(m_defrag_free_after >> 20u), static_cast<unsigned long long>(statistics.blockBytes >> 20u),
+	            stats.deviceMemoryBlocksFreed, static_cast<unsigned long long>(stats.bytesFreed >> 20u), m_defrag_ignored,
+	            static_cast<unsigned long long>(m_defrag_ign_bytes >> 20u), m_defrag_ign_sin_dueno, m_defrag_ign_cambiado,
+	            m_defrag_ign_fijado, m_defrag_sombras_movidos, static_cast<unsigned long long>(m_defrag_sombras_bytes >> 20u));
+	m_defrag_ign_sin_dueno = m_defrag_ign_cambiado = m_defrag_ign_fijado = m_defrag_sombras_movidos = 0;
+	m_defrag_sombras_bytes = m_defrag_ign_bytes = 0;
 	m_defrag_passes = m_defrag_ignored = 0;
 	m_defrag_ms = m_defrag_max_ms = 0;
 }
