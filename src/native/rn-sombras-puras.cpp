@@ -128,7 +128,12 @@ static bool NativoLimpio() {
 	return on;
 }
 static std::atomic<uint64_t> g_limpio_skin {0}, g_limpio_anim {0};
-static std::atomic<uint64_t> g_filas_ancla[2] {}, g_ps_ancla[2] {}; // (12-11d) filas releidas en el ancla: [0] iguales, [1] CAMBIADAS desde el gancho
+static std::atomic<uint64_t> g_filas_ancla[2] {}, g_ps_ancla[2] {}, g_est_cache[2] {};
+// (12-11f) KYTY_SOMBRAS_ESTATICA_CACHE (con LIMPIO; 1 por defecto): estaticas con vertices/indices de la cache del emulador
+static bool EstaticaCache() {
+	static const bool on = [] { const char* v = std::getenv("KYTY_SOMBRAS_ESTATICA_CACHE"); return NativoLimpio() && (v == nullptr || v[0] != '0'); }();
+	return on;
+} // (12-11d) filas releidas en el ancla: [0] iguales, [1] CAMBIADAS desde el gancho
 // (12-11) KYTY_NATIVO_LIMPIO_AB=1: A/B en la MISMA partida con KYTY_CONVAR_AB (p. ej. "base|KYTY_NATIVO_ON=1"): en las
 // ventanas sin KYTY_NATIVO_ON=1 el gancho deja pasar todo (= juego/emulador, como apagado); [convar-ab] + [ab-mem-gpu]
 // dan ms del render (media, p99, max), GPU (KYTY_TECHO=1), RAM y VRAM de cada ventana.
@@ -1191,6 +1196,7 @@ struct Dib {
 	int          ps_tx = -1;    // (12-11e) PS de recorte: tipo (kPsTex), punteros de su lista y bloque de camara para releer
 	uint64_t     ps_pk[6] {};   //  f[0..11] en el ancla (PsParams)
 	uint64_t     ps_cam = 0;
+	uint64_t     e_vb = 0, e_vbytes = 0, e_ib = 0, e_ibytes = 0; // (12-11f) estatica: vertices e indices en la RAM del juego
 };
 // (12-09h) Una textura (T# + S#) que muestrea algun draw de la cascada: buscada una vez por cascada, FIJADA en la cache
 // (SombrasTex::Buscar) hasta que la lista se recicla; su vista se crea al grabar.
@@ -2020,6 +2026,10 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 	}
 	d.ib = reinterpret_cast<VkBuffer>(RnSombras::BufferHandle(vi.buffer));
 	d.io = vi.offset;
+	{ // (12-11f) direccion de los indices del juego (0x9142c0(ctx, CMesh+8): base de 48 bits)
+		uint32_t i0 = 0;
+		if (Lee(i0, cmesh + 8)) d.e_ib = uint64_t {i0} | (uint64_t {iv1 & 0xffffu} << 32u), d.e_ibytes = ibytes;
+	}
 	const uint64_t vbytes = uint64_t {v[2]} * 12u;
 	if ((modo_v == 1 || modo_v == 2) && PielSombras::Conocida(vbase, uint64_t {v[2]} * 12u)) {
 		// (12-09j) "animada" cuya posicion es la SALIDA de un compute de skinning (piel-sombras la conoce por su base): sus
@@ -2052,6 +2062,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 		}
 		d.vb = reinterpret_cast<VkBuffer>(RnSombras::BufferHandle(vv.buffer));
 		d.vo = vv.offset;
+		d.e_vb = vbase, d.e_vbytes = vbytes;
 	} else if (modo_v == 3) { // (skinning nativo de este fotograma: piel-sombras.h; si no hubo Alta, al juego)
 		// Gate 1 (native/piel-pura-hecho.h, 71a30a437): la submalla (clave = base48 del V# de posicion de salida = vbase)
 		// tuvo su skinning en el compute PROPIO en el ultimo fotograma del render o en el actual. Gate 2 (local/piel-sombras.h):
@@ -2619,6 +2630,21 @@ bool GrabarTarde(void* p, VkCommandBuffer cb) {
 				g_ps_ancla[cambio ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
 				std::memcpy(&d.push[16], f, sizeof(f));
 			}
+		}
+		if (d.t_base == 0 && d.e_vb != 0 && d.e_ib != 0 && EstaticaCache()) {
+			// (12-11f) estatica: vertices e indices de la CACHE del emulador en este punto (lo mismo que lee el draw del
+			// juego), no de MallasPuras (log 105917: solo 9c5f en la cascada 2, zonas grandes = bloque nativo viejo)
+			uint64_t vb2 = 0, vo2 = 0, ib2 = 0, io2 = 0;
+			if (PielPuraResolverCache(d.e_vb, d.e_vbytes, &vb2, &vo2) && vo2 % 4 == 0) {
+				t->fichas.push_back(vb2);
+				if (PielPuraResolverCache(d.e_ib, d.e_ibytes, &ib2, &io2) && io2 % d.isz == 0) {
+					t->fichas.push_back(ib2);
+					d.vb = reinterpret_cast<VkBuffer>(vb2), d.vo = vo2, d.ib = reinterpret_cast<VkBuffer>(ib2), d.io = io2;
+					g_est_cache[0].fetch_add(1, std::memory_order_relaxed);
+				} else
+					g_est_cache[1].fetch_add(1, std::memory_order_relaxed);
+			} else
+				g_est_cache[1].fetch_add(1, std::memory_order_relaxed);
 		}
 		if (d.t_base == 0) { // (estatica: su VkBuffer de MallasPuras ya fijado)
 			hay = hay || d.vb != VK_NULL_HANDLE;
@@ -3258,6 +3284,9 @@ void Informe() {
 		std::printf("[sombras-puras] (12-11d) filas de instancia releidas en el ancla: iguales %llu, CAMBIADAS desde el gancho %llu "
 		            "(cambiadas = el juego reescribio la fila entre su job y el draw: antes el nativo usaba la vieja)\n",
 		            static_cast<unsigned long long>(g_filas_ancla[0].load()), static_cast<unsigned long long>(g_filas_ancla[1].load()));
+		std::printf("[sombras-puras] (12-11f) estaticas con vertices/indices de la cache del emulador en el ancla: %llu, sin resolver "
+		            "(quedan con MallasPuras) %llu\n",
+		            static_cast<unsigned long long>(g_est_cache[0].load()), static_cast<unsigned long long>(g_est_cache[1].load()));
 		std::printf("[sombras-puras] (12-11e) parametros del PS de recorte releidos en el ancla: iguales %llu, CAMBIADOS %llu\n",
 		            static_cast<unsigned long long>(g_ps_ancla[0].load()), static_cast<unsigned long long>(g_ps_ancla[1].load()));
 	}

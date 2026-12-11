@@ -595,6 +595,24 @@ bool PielPuraRenderListo() { return PielPuraNat::g_ctx.load(std::memory_order_ac
 // [2] el bufer no cubre el rango, [3] sin alinear a 4. (Contadores informativos: [4] resueltas con el bufer que DEVUELVE
 // ObtainBuffer y no es el registrado de la pagina; [5] rango aun con bytes de la CPU tras ObtainBuffer, se usa igual.)
 std::atomic<uint64_t> g_resolver_mot[6] {};
+bool PielPuraResolverCache(uint64_t base, uint64_t bytes, uint64_t* buf, uint64_t* off) {
+	namespace P = PielPuraNat;
+	RenderContext* const ctx = P::g_ctx.load(std::memory_order_acquire);
+	if (ctx == nullptr || base == 0 || bytes == 0 || buf == nullptr || off == nullptr) return false;
+	auto& mx = ctx->GetMutex();
+	mx.Lock();
+	auto& cache     = ctx->GetBufferCache();
+	auto [ob, ooff] = cache.ObtainBuffer(base, bytes, false, false);
+	const bool ok   = ob != nullptr && ooff + bytes <= ob->Size();
+	if (ok) {
+		const VkBuffer vb = static_cast<VkBuffer>(ob->Handle());
+		(void)PielSombras::Fijar(vb);
+		*buf = reinterpret_cast<uint64_t>(vb);
+		*off = ooff;
+	}
+	mx.Unlock();
+	return ok;
+}
 bool PielPuraResolverEnRender(uint64_t base, uint64_t bytes, uint64_t* buf, uint64_t* off) {
 	namespace P = PielPuraNat;
 	RenderContext* const ctx = P::g_ctx.load(std::memory_order_acquire);

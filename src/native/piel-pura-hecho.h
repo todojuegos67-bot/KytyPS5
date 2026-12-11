@@ -44,10 +44,14 @@ bool PielPuraResolverEnRender(uint64_t base, uint64_t bytes, uint64_t* buf, uint
 // (12-10zf) contadores de PielPuraResolverEnRender: 0 sin contexto, 1 sin bufer, 2 no cubre, 3 sin alinear, 4 (ok) bufer de
 // ObtainBuffer no registrado, 5 (ok) rango con bytes de la CPU.
 uint64_t PielPuraResolverMotivo(int i);
+// (12-11f, SOLO HILO DE RENDER) como PielPuraResolverEnRender pero SIN Alta en piel-sombras (mallas estaticas: vertices o
+// indices): el VkBuffer de la cache que leeria ahi el draw del juego (ObtainBuffer), fijado. true: buf/off listos.
+bool PielPuraResolverCache(uint64_t base, uint64_t bytes, uint64_t* buf, uint64_t* off);
 } // namespace Libs::Graphics
 using Libs::Graphics::PielPuraFotogramaRender;
 using Libs::Graphics::PielPuraHecho;
 using Libs::Graphics::PielPuraObtenerSalida;
+using Libs::Graphics::PielPuraResolverCache;
 using Libs::Graphics::PielPuraRenderListo;
 using Libs::Graphics::PielPuraResolverEnRender;
 using Libs::Graphics::PielPuraResolverMotivo;
