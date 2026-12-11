@@ -190,6 +190,8 @@ bool RenderExecutor::WeaveOpen(Weave::Parcel& parcel, bool copies_matched,
 	o.spliced         = 0;
 	o.strands_spliced = 0;
 	o.strands_cut     = 0;
+	o.notes           = WeaveTurnNotes().load(std::memory_order_relaxed) != 0;
+	o.notes_skipped   = 0;
 	o.strands.assign(r.strands.size(), {});
 	o.refused.assign(r.stretches.size(), UINT32_MAX);
 	o.clear_later.clear();
@@ -272,13 +274,31 @@ void RenderExecutor::WeaveNeedsAt(const uint32_t* packet) {
 				switch (kind) {
 					case Weave::NeedKind::Validate: done = set != nullptr && TableValidateSet(*set); break;
 					case Weave::NeedKind::Targets:
+						// (With the turn's notes: targets TableDraw's note finds in place are left as they are; else
+						// emitted and noted.)
+						if (o.notes && state != nullptr && state->emitted_epoch == textures.ImagesEpoch()) {
+							done = true;
+							++o.notes_skipped;
+							break;
+						}
 						done = state != nullptr && NativeXprEmitTargets(*state, vk_buffer, set, &buffer);
+						if (done && o.notes) state->emitted_epoch = textures.ImagesEpoch();
 						break;
 					case Weave::NeedKind::Transit:
 						// (TableDraw transits a set the draw reads and writes at every draw,
 						// KYTY_DRAW_READ_AFTER_WRITE.)
+						if (o.notes && set != nullptr && !(set->read_after_write && raw_on) &&
+						    set->transit_epoch == textures.ImagesEpoch() && set->transit_state == state) {
+							done = true;
+							++o.notes_skipped;
+							break;
+						}
 						done = set != nullptr && !(set->read_after_write && raw_on) &&
 						       TableTransit(*set, vk_buffer, state);
+						if (done && o.notes) {
+							set->transit_epoch = textures.ImagesEpoch();
+							set->transit_state = state;
+						}
 						break;
 				}
 				if (done) {
@@ -684,6 +704,11 @@ void RenderExecutor::WeaveStamps(uint32_t s, uint32_t begin, uint32_t end) {
 	}
 }
 
+std::atomic<int64_t>& RenderExecutor::WeaveTurnNotes() {
+	static auto& value = LiveSwitch::Find("weave_turn_notes", 0);
+	return value;
+}
+
 bool RenderExecutor::WeaveTurnAt(const uint32_t* packet, const uint32_t*& until) {
 	until = nullptr;
 	if (!g_weave_turn || g_weave_turn->open.parcel == nullptr) return false;
@@ -859,6 +884,8 @@ bool RenderExecutor::WeaveTurnAt(const uint32_t* packet, const uint32_t*& until)
 		const bool moved      = textures.ImagesEpoch() != o.begun->images;
 		bool       later      = false;
 		uint32_t   pass_first = begin, stretch_at = o.stretch_cursor;
+		// (How many of `states` and `sets` are in place, for the turn's notes below: all but one a refusal left.)
+		size_t placed_states = states.size(), placed_sets = sets.size();
 		for (auto i = begin; i < end; ++i) {
 			const auto& made = r.made[i];
 			if (i > begin && made.pass_begin) {
@@ -881,10 +908,14 @@ bool RenderExecutor::WeaveTurnAt(const uint32_t* packet, const uint32_t*& until)
 					end = resume_at = pass_first;
 					break;
 				}
-				if (!NativeXprEmitTargets(*state, handle, set, &buffer)) {
+				// (With the turn's notes: targets TableDraw's note finds in place are left as they are.)
+				const bool noted = o.notes && state->emitted_epoch == textures.ImagesEpoch();
+				if (noted) ++o.notes_skipped;
+				if (!noted && !NativeXprEmitTargets(*state, handle, set, &buffer)) {
 					end = i;
 					break;
 				}
+				placed_states = states.size();
 			}
 			if (set != nullptr && std::ranges::find(sets, std::pair {made.set, made.state}) == sets.end()) {
 				sets.emplace_back(made.set, made.state);
@@ -892,10 +923,28 @@ bool RenderExecutor::WeaveTurnAt(const uint32_t* packet, const uint32_t*& until)
 					end = resume_at = pass_first;
 					break;
 				}
-				if (!TableTransit(*set, handle, state)) {
+				const bool noted =
+				    o.notes && set->transit_epoch == textures.ImagesEpoch() && set->transit_state == state;
+				if (noted) ++o.notes_skipped;
+				if (!noted && !TableTransit(*set, handle, state)) {
 					end = i;
 					break;
 				}
+				placed_sets = sets.size();
+			}
+		}
+		// With the turn's notes, each draw state and set in place for the part (the needs' and the depth clear's with
+		// the loop's) noted at the images epoch now, as TableDraw notes its own after both calls: the part's draws run
+		// with no barrier between them, so each is in place while the others are placed (a later pass's were found so,
+		// read only). The GPU thread's own draws after the part, and the next turns, find them in place while it holds.
+		if (o.notes && moved) {
+			const auto epoch = textures.ImagesEpoch();
+			for (size_t k = 0; k < placed_states; ++k)
+				static_cast<const NativeXprDrawState*>(states[k])->emitted_epoch = epoch;
+			for (size_t k = 0; k < placed_sets; ++k) {
+				auto& placed = *const_cast<TableImageSet*>(static_cast<const TableImageSet*>(sets[k].first));
+				placed.transit_epoch = epoch;
+				placed.transit_state = static_cast<const NativeXprDrawState*>(sets[k].second);
 			}
 		}
 		if (end <= begin) resume_at = 0;
@@ -968,6 +1017,7 @@ void RenderExecutor::WeaveClose() noexcept {
 	if (o.spliced != 0) LiveCounters::Add(LiveCounters::WeaveDrawsSpliced, o.spliced);
 	if (o.strands_spliced != 0) LiveCounters::Add(LiveCounters::WeaveStrandsSpliced, o.strands_spliced);
 	if (o.strands_cut != 0) LiveCounters::Add(LiveCounters::WeaveStrandsCut, o.strands_cut);
+	if (o.notes_skipped != 0) LiveCounters::Add(LiveCounters::WeavePlacementsSkipped, o.notes_skipped);
 	o.parcel = nullptr;
 	o.result = nullptr;
 	o.begun  = nullptr;

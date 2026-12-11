@@ -528,6 +528,16 @@ void WeaveLogBlocksLine() {
 	std::fflush(stdout);
 }
 
+// The turn's notes: their start line, as the page notes' (`value`: RenderExecutor::WeaveTurnNotes, which WeaveStart
+// reads as the executor's friend).
+void WeaveTurnNotesLine(const std::atomic<int64_t>& value) {
+	const char*   env = std::getenv("KYTY_WEAVE_TURN_NOTES");
+	const int64_t now = value.load(std::memory_order_relaxed);
+	std::printf("Weave: KYTY_WEAVE_TURN_NOTES=%lld%s; =1 turns it on\n", static_cast<long long>(now),
+	            (env == nullptr || *env == '\0') && now == 0 ? " (the default)" : "");
+	std::fflush(stdout);
+}
+
 } // namespace
 
 // On worker `worker`'s processor: parcel `parcel`'s packets from its first draw to its end, from the registers the

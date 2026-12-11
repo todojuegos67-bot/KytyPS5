@@ -214,6 +214,11 @@ struct WeaveTurn {
 		uint32_t skip_begin = 0, skip_end = 0;
 		// Counted at the close.
 		uint64_t own = 0, spliced = 0, strands_spliced = 0, strands_cut = 0;
+		// KYTY_WEAVE_TURN_NOTES (RenderExecutor::WeaveTurnNotes), read as the parcel opens: the turn leaves a draw
+		// state's targets and a set's images as they are while the note TableDraw keeps of their last placement holds
+		// (emitted_epoch; transit_epoch under transit_state), and notes those it places. The placements so skipped.
+		bool     notes         = false;
+		uint64_t notes_skipped = 0;
 		// The free log over the parcel's objects (Result::objects), read from the parcel's begin clock and each entry
 		// once: how far, the objects freed since the parcel began, and whether it turned over (none provably alive).
 		uint64_t                 freed_scanned = 0;

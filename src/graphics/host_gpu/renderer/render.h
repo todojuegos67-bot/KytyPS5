@@ -780,6 +780,10 @@ private:
 	void               WeaveClose() noexcept;
 	void               WeaveRelease(Weave::Parcel& parcel, bool used);
 	void               WeaveReclaim();
+	// KYTY_WEAVE_TURN_NOTES (weave_turn_notes), off by default: the turn emits a draw state's targets and transits a
+	// set only when TableDraw's note of their last placement no longer holds, and notes what it places. WeaveOpen
+	// reads it once a turn; the weave's start line gives it.
+	[[nodiscard]] static std::atomic<int64_t>& WeaveTurnNotes();
 	// Their parts: a worker's strand break and stretch; the turn's needs, strand test, depth clear plan, recopies,
 	// stamps and image-start test.
 	struct WeaveClear;

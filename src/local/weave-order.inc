@@ -275,6 +275,7 @@ bool CommandProcessor::WeaveStart() {
 	WeaveReadsLine();
 #endif
 	WeaveLogBlocksLine();
+	WeaveTurnNotesLine(RenderExecutor::WeaveTurnNotes());
 	return true;
 }
 
