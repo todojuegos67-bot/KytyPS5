@@ -149,12 +149,18 @@ struct ResultSnapshots {
 	// invalidation test of the writes that meet none.
 	std::array<uint16_t, 8192> blocks {};
 	uint32_t                   counted = 0;
+	// The same by 4 MiB superblock: an invalidation passes a superblock counted 0 whole.
+	static constexpr uint64_t  SuperBits = 22;
+	std::array<uint16_t, 2048> supers {};
 
 	[[nodiscard]] static uint32_t MarkHome(uint64_t block) {
 		return static_cast<uint32_t>(block * 0x9e3779b97f4a7c15ull >> 52u);
 	}
 	[[nodiscard]] static uint32_t BlockHome(uint64_t block) {
 		return static_cast<uint32_t>(block * 0xc2b2ae3d27d4eb4full >> 51u);
+	}
+	[[nodiscard]] static uint32_t SuperHome(uint64_t super) {
+		return static_cast<uint32_t>(super * 0xc2b2ae3d27d4eb4full >> 53u);
 	}
 	[[nodiscard]] static uint64_t Key(vk::Buffer buffer) {
 		const auto handle = static_cast<VkBuffer>(buffer);
@@ -177,6 +183,8 @@ struct ResultSnapshots {
 	void CountPage(uint64_t page, int delta) {
 		auto& n = blocks[BlockHome(page >> BlockBits)];
 		n       = static_cast<uint16_t>(n + delta);
+		auto& s = supers[SuperHome(page >> SuperBits)];
+		s       = static_cast<uint16_t>(s + delta);
 		counted = static_cast<uint32_t>(static_cast<int64_t>(counted) + delta);
 	}
 	void Unindex(Slot& slot) {
@@ -263,7 +271,8 @@ struct ResultSnapshots {
 	}
 
 	// A range whose bytes change (BufferCache::InvalidateCopyFeedback's callers): the snapshots of its pages unindexed,
-	// their pending notes dropped.
+	// their pending notes dropped. A smaller range's 4 MiB superblocks with no page counted are passed over whole, and
+	// the others' blocks taken one by one, in order (exact: S250's verify found no difference).
 	void Invalidate(uint64_t vaddr, uint64_t size) {
 		if (size == 0 || counted == 0) return;
 		const uint64_t end = vaddr + size, first_block = vaddr >> BlockBits, last_block = (end - 1) >> BlockBits;
@@ -275,8 +284,8 @@ struct ResultSnapshots {
 				if (entry.page != 0 && entry.page < end && vaddr < entry.page + PageSize) DropNote(entry);
 			return;
 		}
-		for (uint64_t block = first_block; block <= last_block; ++block) {
-			if (blocks[BlockHome(block)] == 0) continue;
+		const auto block_pages = [&](uint64_t block) {
+			if (blocks[BlockHome(block)] == 0) return;
 			const uint64_t lo = std::max(vaddr, block << BlockBits) & ~PageMask;
 			const uint64_t hi = std::min(end, (block + 1) << BlockBits);
 			for (uint64_t page = lo; page < hi; page += PageSize) {
@@ -284,7 +293,20 @@ struct ResultSnapshots {
 				if (pending_live != 0)
 					if (const auto i = pending_index.Find(page); i != None) DropNote(pending[i]);
 			}
+		};
+		// (A superblock counted 0 holds no page indexed or pending: every page's moves are counted, CountPage.)
+		constexpr uint64_t per    = SuperBits - BlockBits;
+		uint64_t           passed = 0;
+		for (uint64_t super = first_block >> per; super <= last_block >> per; ++super) {
+			if (supers[SuperHome(super)] == 0) {
+				++passed;
+				continue;
+			}
+			const uint64_t to = std::min(last_block, ((super + 1) << per) - 1);
+			for (uint64_t block = std::max(first_block, super << per); block <= to; ++block)
+				block_pages(block);
 		}
+		if (passed != 0) LiveCounters::Add(LiveCounters::SnapCoarsePassed, passed);
 	}
 	void DropNote(Pending& entry) {
 		pending_index.Erase(entry.page);
@@ -300,6 +322,7 @@ struct ResultSnapshots {
 		index.Clear();
 		marks.fill({});
 		blocks.fill(0);
+		supers.fill(0);
 		counted = 0;
 	}
 };
