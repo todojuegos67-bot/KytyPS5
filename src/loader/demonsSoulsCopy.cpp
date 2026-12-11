@@ -35,6 +35,7 @@
 #include "local/arena-dueno.h" // (ARENA-DUENO: KYTY_ARENA_DUENO=1, medidor)
 #include "local/retardo-ab.h" // (causa-juego)
 #include "local/espera-lote.h" // (espera-lote: KYTY_ESPERA_LOTE / _AB)
+#include "local/particulas-dormidas.h" // (particulas-dormidas: KYTY_PARTICULAS_DORMIDAS / _AB, off by default)
 #include "local/ds-nativo-pase.h" // (F5 pase 1: KYTY_NATIVO_PASE_SSRCLEAR)
 #include "local/ds-nativo-sombras.h" // (F5 pase 2: KYTY_NATIVO_PASE_SOMBRAS=2, extractor)
 #include "native/rn/render-nativo.h" // (render-nativo fase 1, KYTY_RENDER_NATIVO)
@@ -1119,6 +1120,7 @@ void InstallArenaDueno(Program* program) {
 #include "loader/demonsSoulsNativoSombras.inc" // (F5 pase 2) KYTY_NATIVO_PASE_SOMBRAS=2, off by default
 #include "loader/demonsSoulsRetardo.inc" // (causa-juego) KYTY_RETARDO_AB=1 only (diagnostico)
 #include "loader/demonsSoulsEsperaLote.inc" // (espera-lote) KYTY_ESPERA_LOTE (on by default, =0 off) / KYTY_ESPERA_LOTE_AB
+#include "loader/demonsSoulsParticulasDormidas.inc" // (particulas-dormidas) KYTY_PARTICULAS_DORMIDAS (off by default) / _AB
 } // namespace
 
 void Install(Program* program) {
@@ -1154,6 +1156,7 @@ void Install(Program* program) {
 	}
 	InstallRetardoJuego(program); // (causa-juego) eboot.bin only; KYTY_RETARDO_AB=1, off by default (prueba de causalidad)
 	InstallEsperaLote(program); // (espera-lote) eboot.bin only; KYTY_ESPERA_LOTE (on by default, =0 off) / KYTY_ESPERA_LOTE_AB
+	InstallParticulasDormidas(program); // (particulas-dormidas) eboot.bin only; KYTY_PARTICULAS_DORMIDAS=1 / _AB (off by default)
 #if defined(__x86_64__) || defined(_M_X64)
 	if (site || !program || !Libs::Graphics::DemonsSouls::IsSupportedGame() || program->file_name.filename() != "libc.prx")
 		return;
