@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/cache/tickClock.h"
 #include "speculation-state.h"
+#include "hot-constants.h"
 
 #include <vk_mem_alloc.h>
 
@@ -225,6 +226,19 @@ public:
 		uint64_t address = 0, size = 0, cpu_epoch = 0, registration_epoch = 0;
 	};
 	void SynchronizeRegionRequest(SyncRegionRequest& request);
+	// KYTY_HOT_CONSTANTS (live hot_constants, default 0; src/local/hot-constants.h), the GPU thread's BDA preparations.
+	// HotOpen: a bounded preparation's ranges (their heads banned); true when its syncs leave hot pages dirty or count them
+	// (value 1), HotClose after them. HotFull: an unbounded preparation's, before its syncs (regions with skipped pages
+	// given back). At 0: one relaxed load each.
+	[[nodiscard]] bool HotOpen(std::span<const GuestRange> ranges) {
+		if (m_hot_mode == 0 && m_hot_switch->load(std::memory_order_relaxed) == 0) return false;
+		return HotOpenSlow(ranges);
+	}
+	void HotClose() { m_hot_scope = false; }
+	void HotFull() {
+		if (m_hot_mode == 0 && m_hot_switch->load(std::memory_order_relaxed) == 0) return;
+		HotFullSlow();
+	}
 	[[nodiscard]] uint64_t RegistrationEpoch() const { return m_registration_epoch.load(std::memory_order_acquire); }
 	// Moves whenever a buffer is unregistered (deleted, or joined into a new one): Vulkan buffers a binding resolved
 	// before it is unchanged are still the owners of their bytes. A join copies the old buffer's bytes into the new
@@ -447,6 +461,25 @@ private:
 	[[nodiscard]] bool SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size,
 	                                     bool is_written, bool is_texel_buffer);
 	void UploadDirtyRanges(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written);
+	// KYTY_HOT_CONSTANTS (hot-constants.h): the BDA syncs inside HotOpen's scope. SynchronizeBuffersInRange's,
+	// SynchronizeBuffer's (read-only, not texel) and UploadDirtyRanges' (read-only) twins, the upload leaving each region's
+	// hot pages dirty at value 1 (MemoryTracker::ForEachUploadRangeExcept) and noting what it uploads.
+	void SynchronizeBuffersInRangeHot(uint64_t vaddr, uint64_t size);
+	void SynchronizeBufferHot(Buffer& buffer, uint64_t vaddr, uint64_t size);
+	void UploadDirtyRangesExcept(Buffer& buffer, uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool HotOpenSlow(std::span<const GuestRange> ranges);
+	void               HotFullSlow();
+	// The switch's value as the GPU thread acts on it (0 under KYTY_SPECULATE=4); a change applied first (leaving 1: the
+	// regions with skipped pages given back; 0: the table emptied).
+	int64_t HotMode();
+	// A region's CPU epoch moved and the region marked for the BDA syncs (HotConstants: given back).
+	void HotGiveBack(uint64_t base);
+	void HotFrame(uint32_t tick); // (the collector, once a flip)
+	void HotReport();
+	HotConstants          m_hot;
+	std::atomic<int64_t>* m_hot_switch = nullptr; // (made in the constructor, so a `set` reaches it from the start)
+	int64_t               m_hot_mode   = 0;
+	bool                  m_hot_scope  = false; // inside HotOpen's scope
 	[[nodiscard]] vk::Buffer UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> copies,
 	                                      uint64_t total_size, const Buffer** ring = nullptr);
 	// The open upload prologue's copies by device address (VK_NV_copy_memory_indirect): one command as it closes.

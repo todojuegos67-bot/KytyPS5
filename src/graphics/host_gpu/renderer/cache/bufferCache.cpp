@@ -1751,6 +1751,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	m_scheduler.SetPrologueHook([this](vk::CommandBuffer command) { FlushPrologueCopies(command); });
 	m_scheduler.SetEpilogueHook([this](CommandBuffer& command) { FlushFeedbackBatch(command); });
 	m_gpu_modified_ranges.AllowFastPath();
+	m_hot_switch = &LiveSwitch::Find("hot_constants", 0); // (KYTY_HOT_CONSTANTS: made here, so a `set` reaches it at once)
 	g_sync_cache = this;
 	LiveCounters::g_sync_report = [] {
 		if (g_sync_cache != nullptr) g_sync_cache->PrintSyncState();
@@ -1935,6 +1936,8 @@ void BufferCache::DiscardGpuWrites(uint64_t vaddr, uint64_t size) {
 // stays. A buffer the range holds in part stays (its mapped rest is still the game's).
 uint64_t BufferCache::DeleteUnmappedBuffers(uint64_t vaddr, uint64_t size) {
 	if (size == 0 || UINT64_MAX - vaddr < size) return 0;
+	if (m_hot_mode != 0) [[unlikely]] // (KYTY_HOT_CONSTANTS: the range's pages forgotten)
+		m_hot.Forget(vaddr, size, [this](uint64_t base) { HotGiveBack(base); });
 	const auto end = vaddr + size;
 	std::vector<BufferId> ids;
 	uint64_t              bytes = 0;
@@ -2096,6 +2099,8 @@ uint64_t BufferCache::SplitUnmappedBuffers(uint64_t vaddr, uint64_t size, FreeBl
 uint64_t BufferCache::DropFreedRange(uint64_t vaddr, uint64_t size, bool read_back, FreeBlocksQuery free_blocks,
                                      FreeBlockSplits* splits) {
 	if (size == 0 || UINT64_MAX - vaddr < size || !IsRegionRegistered(vaddr, size)) return 0;
+	if (m_hot_mode != 0) [[unlikely]] // (KYTY_HOT_CONSTANTS: the block's pages forgotten at the free)
+		m_hot.Forget(vaddr, size, [this](uint64_t base) { HotGiveBack(base); });
 	if (read_back) {
 		static auto& async = LiveSwitch::Find("freed_readback_async", 1);
 		if (async.load(std::memory_order_relaxed) != 0 && BeginFreedReadback(vaddr, size)) return 0;
@@ -3050,6 +3055,149 @@ void BufferCache::UploadDirtyRanges(Buffer& buffer, uint64_t vaddr, uint64_t siz
 		for (const auto& copy: copies) {
 			InvalidateCopyFeedback(buffer.CpuAddress() + copy.dstOffset, copy.size);
 			NoteGpuWrite(buffer.CpuAddress() + copy.dstOffset, copy.size);
+		}
+		// Pages dirty since before the open command buffer began: copied ahead of all its commands.
+		if (const auto prologue = m_scheduler.UploadPrologue(last_dirty, buffer.written_serial)) {
+			// By device address, all of the prologue's as one command (FlushPrologueCopies): a copy command per buffer
+			// was ~1 us of GPU time each, ~200 in one prologue of the async culling chain at 1-1 (~175 us there).
+			if (m_graphics.copy_memory_indirect_enabled && ring != nullptr && ring->HasDeviceAddress() &&
+			    buffer.HasDeviceAddress()) {
+				const auto from = ring->BufferDeviceAddress(), to = buffer.BufferDeviceAddress();
+				uint64_t   bits = from | to;
+				for (const auto& copy: copies) bits |= copy.srcOffset | copy.dstOffset | copy.size;
+				// (Addresses and sizes of an indirect copy are dword aligned: else copy commands.)
+				if ((bits & 3u) == 0) {
+					for (const auto& copy: copies)
+						m_prologue_copies.push_back({from + copy.srcOffset, to + copy.dstOffset, copy.size});
+					return;
+				}
+			}
+			prologue.copyBuffer(source, buffer.Handle(), static_cast<uint32_t>(copies.size()), copies.data());
+			return;
+		}
+		LiveCounters::Add(LiveCounters::InOrderUploads);
+		LiveCounters::Add(LiveCounters::InOrderUploadBytes, total_size);
+		auto& command = m_scheduler.Current();
+		command.EndRendering();
+		const auto native = command.Handle();
+		vk::BufferMemoryBarrier before {};
+		before.srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite |
+		                       vk::AccessFlagBits::eTransferRead |
+		                       vk::AccessFlagBits::eTransferWrite;
+		before.dstAccessMask       = vk::AccessFlagBits::eTransferWrite;
+		before.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		before.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		before.buffer              = buffer.Handle();
+		before.offset              = 0;
+		before.size                = buffer.Size();
+		native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+		                       vk::PipelineStageFlagBits::eTransfer,
+		                       vk::DependencyFlagBits::eByRegion, 0, nullptr, 1, &before, 0, nullptr);
+		native.copyBuffer(source, buffer.Handle(), static_cast<uint32_t>(copies.size()),
+		                  copies.data());
+		auto after          = before;
+		after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+		after.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+		native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+		                       vk::PipelineStageFlagBits::eAllCommands,
+		                       vk::DependencyFlagBits::eByRegion, 0, nullptr, 1, &after, 0, nullptr);
+	}
+}
+
+// KYTY_HOT_CONSTANTS (src/local/hot-constants.h): SynchronizeBuffer for the BDA syncs inside HotOpen's scope (read-only,
+// not texel: SynchronizeBuffersInRange's call), its uploads made by UploadDirtyRangesExcept. Its twin is SynchronizeBuffer:
+// a change there belongs here too.
+void BufferCache::SynchronizeBufferHot(Buffer& buffer, uint64_t vaddr, uint64_t size) {
+	if (!m_memory_tracker.IsRegionCpuModified(vaddr, size)) return;
+	if (LibKernel::Memory::IsFullyMapped(vaddr, size)) {
+		UploadDirtyRangesExcept(buffer, vaddr, size);
+		return;
+	}
+	std::vector<std::pair<uint64_t, uint64_t>> parts;
+	LibKernel::Memory::MappedParts(vaddr, size, &parts);
+	for (const auto& [address, bytes]: parts) UploadDirtyRangesExcept(buffer, address, bytes);
+}
+
+// KYTY_HOT_CONSTANTS (hot-constants.h): UploadDirtyRanges for a read-only upload by a BDA sync inside HotOpen's scope.
+// Each region's hot pages stay CPU-dirty and writable (MemoryTracker::ForEachUploadRangeExcept; counted, hot_skipped, and
+// the region marked as holding skipped pages). What it uploads is noted (HotConstants::NoteUpload). Its twin is
+// UploadDirtyRanges: a change there belongs here too.
+void BufferCache::UploadDirtyRangesExcept(Buffer& buffer, uint64_t vaddr, uint64_t size) {
+	// Texture bytes of an image that went come back asynchronously (texture-offload.h): read after they land, not the
+	// discarded pages' zeros (dark textures after a death's reload under a small video memory budget). The restore's
+	// download is submitted first; the offload worker writes the bytes back when the GPU is done.
+	if (TextureOffload::MustWaitBeforeRead(vaddr, size) && GuestGpu::IsGpuThread() && !CommandScheduler::InDeferredOperation()) {
+		TextureOffload::NoteReadWait(size);
+		m_scheduler.Flush();
+		TextureOffload::WaitRestores(vaddr, size);
+	}
+	// Texture bytes dropped from RAM that the upload reads (a buffer over an offloaded texture's
+	// memory, its pages CPU-dirty since the buffer was registered) come back first, on this thread:
+	// the upload worker cannot wait for a restore and would read the dropped pages' zeros (a
+	// 4096x4096x5 texture array of 320 MiB while Boletaria loaded).
+	if (GuestGpu::IsGpuThread() && !CommandScheduler::InDeferredOperation() &&
+	    TextureOffload::Overlaps(vaddr, size)) {
+		if (const auto restore = TextureOffload::Get().restore.load(std::memory_order_acquire);
+		    restore != nullptr)
+			restore(vaddr, size, TextureOffload::Touch::BufferUpload);
+	}
+	// Reused per thread: the memory tracker refuses a nested upload (CheckNotInUploadCallback).
+	thread_local std::vector<vk::BufferCopy> copies;
+	copies.clear();
+	uint64_t                    total_size = 0;
+	uint64_t                    last_dirty = 0;
+	vk::Buffer                  source;
+	const Buffer*               ring = nullptr; // (the staging ring the copies read)
+	// The backing mapping the last run piece was in, from its address to its end: runs mostly lie in one mapping, which
+	// nothing unmaps meanwhile (a guest unmap waits for this thread). Found through the backing store's translations, which
+	// TryGetBackingPointer then finds it in. (The guest ranges' MappingEnd for every run was 1.6% of the render thread at
+	// Latria, more as the game's direct memory gets cut finer at every level load.)
+	uint64_t mapping_from = 0, mapping_end = 0;
+	const auto mapping_end_of = [&](uint64_t address) {
+		if (address < mapping_from || address >= mapping_end) {
+			mapping_from = address;
+			mapping_end  = LibKernel::Memory::BackingMappingEnd(address);
+		}
+		return mapping_end;
+	};
+	m_memory_tracker.ForEachUploadRangeExcept(
+	    vaddr, size, [this](uint64_t region) { return m_hot.Keep(region); },
+	    [this](uint64_t region, size_t pages) {
+		    LiveCounters::Add(LiveCounters::HotSkipped, pages);
+		    m_hot.Skipped(region);
+	    },
+	    [&](uint64_t address, uint64_t bytes) noexcept {
+		    // A run over consecutive mappings (the game maps its heaps a few hundred KiB at a time) in a copy per
+		    // mapping: each has a backing pointer of its own, so the upload worker reads them and takes their write
+		    // protections (UploadCopies); one copy over a boundary had none, and all of the upload's bytes were read and
+		    // its pages protected on this thread (Latria standing: ReapplyProtection 6% of the render thread).
+		    for (uint64_t at = 0; at < bytes;) {
+			    const uint64_t end   = mapping_end_of(address + at);
+			    const uint64_t piece = end > address + at ? std::min(bytes - at, end - (address + at)) : bytes - at;
+			    copies.emplace_back(total_size, buffer.Offset(address + at), piece);
+			    total_size += piece;
+			    at += piece;
+		    }
+	    },
+	    [&]() noexcept { source = UploadCopies(buffer, copies, total_size, &ring); }, &last_dirty);
+	if (source) {
+		// The pieces of one run (split at mapping boundaries for the upload worker's reads, which UploadCopies pushed)
+		// are adjacent in the staging ring and in the buffer: one copy region each run from here on. (The game's
+		// mappings get finer at every level load: 434 -> 586 copies a frame at Stonefang over four rounds.)
+		size_t merged = 0;
+		for (const auto& copy: copies) {
+			if (merged != 0 && copies[merged - 1].srcOffset + copies[merged - 1].size == copy.srcOffset &&
+			    copies[merged - 1].dstOffset + copies[merged - 1].size == copy.dstOffset) {
+				copies[merged - 1].size += copy.size;
+			} else {
+				copies[merged++] = copy;
+			}
+		}
+		copies.resize(merged);
+		for (const auto& copy: copies) {
+			InvalidateCopyFeedback(buffer.CpuAddress() + copy.dstOffset, copy.size);
+			NoteGpuWrite(buffer.CpuAddress() + copy.dstOffset, copy.size);
+			m_hot.NoteUpload(buffer.CpuAddress() + copy.dstOffset, copy.size, buffer.bda_read);
 		}
 		// Pages dirty since before the open command buffer began: copied ahead of all its commands.
 		if (const auto prologue = m_scheduler.UploadPrologue(last_dirty, buffer.written_serial)) {
@@ -4337,6 +4485,8 @@ void BufferCache::EndDefragmentation() {
 void BufferCache::RunGarbageCollector(bool collect) {
 	EraseRetired();
 	const auto tick = m_gc_tick++;
+	if (m_hot_mode != 0 || m_hot_switch->load(std::memory_order_relaxed) != 0) [[unlikely]]
+		HotFrame(static_cast<uint32_t>(tick)); // (KYTY_HOT_CONSTANTS)
 	RetireStaleBuffers(tick);
 	// The game buffers in system memory are looked at every 60 flips, collection or not (this game's frames all read
 	// guest memory through device addresses). At the end of a submission its command buffer still records
@@ -4473,7 +4623,11 @@ void BufferCache::SynchronizeRegionRequest(SyncRegionRequest& request) {
 		return;
 	}
 	LiveCounters::Add(LiveCounters::RegionSyncs);
-	SynchronizeBuffersInRange(request.address, request.size);
+	// KYTY_HOT_CONSTANTS: inside a bounded BDA preparation's scope (HotOpen) hot pages stay dirty (hot-constants.h).
+	if (m_hot_scope) [[unlikely]]
+		SynchronizeBuffersInRangeHot(request.address, request.size);
+	else
+		SynchronizeBuffersInRange(request.address, request.size);
 	request.cpu_epoch = 0;
 	if (epoch != 0 && RegionRegistrationEpoch(request.address) == registered &&
 	    m_memory_tracker.CpuModificationEpoch(request.address, request.size) == epoch) {
@@ -4585,6 +4739,114 @@ void BufferCache::SynchronizeBuffersInRange(uint64_t vaddr, uint64_t size) {
 		}
 	}
 
+}
+
+// KYTY_HOT_CONSTANTS (hot-constants.h): SynchronizeBuffersInRange inside HotOpen's scope, each piece synced by
+// SynchronizeBufferHot. Its twin is SynchronizeBuffersInRange: a change there belongs here too.
+void BufferCache::SynchronizeBuffersInRangeHot(uint64_t vaddr, uint64_t size) {
+	DrainGuestReadback(vaddr, size, true);
+	if (!m_sync_buffers_valid && !m_sync_changes_lost && ApplySyncChanges()) {
+		m_sync_changes.clear();
+		m_sync_buffers_valid = true;
+	}
+	if (!m_sync_buffers_valid) {
+		// The pieces of buffers that stayed registered keep their stamps: a stamp is about its own buffer's
+		// contents against the CPU epoch of its region, which another buffer's registration does not move.
+		std::swap(m_sync_buffers, m_old_sync_buffers);
+		std::swap(m_sync_stamps, m_old_sync_stamps);
+		m_sync_buffers.clear();
+		m_sync_stamps.clear();
+		m_sync_buffers.reserve(m_buffers.size());
+		size_t old = 0;
+		for (const auto& [address, id]: m_buffers) {
+			auto& buffer = m_slot_buffers[id];
+			const auto end = address + buffer.Size();
+			for (auto start = address; start < end;) {
+				const auto finish = std::min(end, (start / TRACKER_REGION_SIZE + 1) * TRACKER_REGION_SIZE);
+				while (old < m_old_sync_buffers.size() && m_old_sync_buffers[old].start < start) ++old;
+				const bool kept = old < m_old_sync_buffers.size() && m_old_sync_buffers[old].start == start &&
+				                  m_old_sync_buffers[old].end == finish && m_old_sync_buffers[old].id == id;
+				m_sync_buffers.push_back({start, finish, &buffer, id});
+				m_sync_stamps.push_back(kept ? m_old_sync_stamps[old] : SyncStamp {});
+				start = finish;
+			}
+		}
+		m_sync_buffers_valid = true;
+		m_sync_changes.clear();
+		m_sync_changes_lost = false;
+	}
+	const auto end = vaddr + size;
+
+	auto it = std::lower_bound(m_sync_buffers.begin(), m_sync_buffers.end(), vaddr,
+	                           [](const SyncBuffer& buffer, uint64_t address) {
+		                           return buffer.end <= address;
+	                           });
+	for (; it != m_sync_buffers.end() && it->start < end; ++it) {
+		const auto start  = std::max(it->start, vaddr);
+		const auto finish = std::min(it->end, end);
+		if (start < finish) {
+			SyncStamp* stamp = nullptr;
+			uint64_t epoch = 0;
+			{
+				stamp = &m_sync_stamps[static_cast<size_t>(it - m_sync_buffers.begin())];
+				epoch = m_memory_tracker.CpuModificationEpoch(start, finish - start);
+				if (epoch != 0 && stamp->epoch == epoch && start >= stamp->begin && finish <= stamp->end) continue;
+			}
+			SynchronizeBufferHot(*it->buffer, start, finish - start);
+			if (stamp != nullptr && epoch != 0 && m_sync_buffers_valid &&
+			    m_memory_tracker.CpuModificationEpoch(start, finish - start) == epoch) {
+				*stamp = {start, finish, epoch};
+			}
+		}
+	}
+}
+
+bool BufferCache::HotOpenSlow(std::span<const GuestRange> ranges) {
+	if (HotMode() == 0) return false;
+	m_hot.Heads(ranges, [this](uint64_t base) { HotGiveBack(base); });
+	m_hot_scope = true;
+	return true;
+}
+
+void BufferCache::HotFullSlow() {
+	if (HotMode() == 0) return;
+	m_hot.Full([this](uint64_t base) { HotGiveBack(base); });
+}
+
+int64_t BufferCache::HotMode() {
+	auto mode = m_hot_switch->load(std::memory_order_relaxed);
+	if (mode != 1 || ::kyty_local_speculate_mode.load(std::memory_order_relaxed) == 4) mode = 0;
+	if (mode != m_hot_mode) [[unlikely]] {
+		const auto back = [this](uint64_t base) { HotGiveBack(base); };
+		HotReport(); // (the table as it stood, when its report is due)
+		if (mode == 0) m_hot.Clear(back);
+		m_hot_mode = mode;
+	}
+	return mode;
+}
+
+void BufferCache::HotGiveBack(uint64_t base) {
+	const auto from = std::max<uint64_t>(base, 1); // (GuestRange's address 0 is none: region 0 from its second byte)
+	m_memory_tracker.NoteHostWrite(from, base + TRACKER_REGION_SIZE - from);
+	BdaDirtyRegions::Mark(base / TRACKER_REGION_SIZE);
+}
+
+void BufferCache::HotFrame(uint32_t tick) {
+	if (HotMode() == 0) return;
+	m_hot.Frame(tick, [this](uint64_t base) { HotGiveBack(base); });
+	HotReport();
+}
+
+void BufferCache::HotReport() {
+	m_hot.Report(m_hot_mode, [this](uint64_t address, uint64_t* begin, uint64_t* bytes, bool* bda_read) {
+		const BufferId owner  = LoadOwner(m_page_table.Find(address >> PageTable::kPageBits)); // (one read: LoadOwner)
+		const auto*    buffer = owner ? m_slot_buffers.try_get(owner) : nullptr;
+		if (buffer == nullptr) return false;
+		*begin    = buffer->CpuAddress();
+		*bytes    = buffer->Size();
+		*bda_read = buffer->bda_read;
+		return true;
+	});
 }
 
 } // namespace Libs::Graphics

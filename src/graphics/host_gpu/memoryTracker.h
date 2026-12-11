@@ -197,6 +197,50 @@ public:
 		s_upload_owner = previous_upload_owner;
 	}
 
+	// KYTY_HOT_CONSTANTS (hot-constants.h): ForEachUploadRange for a read-only upload (not written), each region's
+	// CPU-dirty pages in its keep mask (`keep(region address)`, read before the region's lock; nullptr: none) left dirty and
+	// writable (RegionManager::ForEachModifiedRangeExcept). `kept(region address, pages)`, after the region's lock, for
+	// each region with such pages. Its twin is ForEachUploadRange: a change there belongs here too.
+	template <typename KeepFunc, typename KeptFunc, typename RangeFunc, typename UploadFunc>
+	void ForEachUploadRangeExcept(uint64_t vaddr, uint64_t size, KeepFunc&& keep, KeptFunc&& kept,
+	                              RangeFunc&& range_func, UploadFunc&& upload_func, uint64_t* last_dirty = nullptr) {
+		static_assert(std::is_nothrow_invocable_v<RangeFunc&, uint64_t, uint64_t>);
+		static_assert(std::is_nothrow_invocable_v<UploadFunc&>);
+		CheckNotInUploadCallback();
+		Iterate<true>(vaddr, size, [](RegionManager*, uint64_t, uint64_t) {});
+		const auto* previous_upload_owner = std::exchange(s_upload_owner, this);
+		const bool  defer = kyty_local_async_reprotect_mode.load(std::memory_order_relaxed) != 0;
+		thread_local std::vector<PageManager::DeferredRange> ranges;
+		ranges.clear();
+		Iterate<false>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+			const RegionBits* mask = keep(manager->GetCpuAddr());
+			size_t            left = 0;
+			manager->lock.lock();
+			if (last_dirty != nullptr) *last_dirty = std::max(*last_dirty, manager->LastDirtyClock());
+			if (defer) PageManager::SetDeferredWriteProtectSink(&ranges);
+			const auto address = manager->GetCpuAddr() + offset;
+			if (mask != nullptr) {
+				left = manager->ForEachModifiedRangeExcept(address, bytes, *mask, range_func);
+			} else {
+				manager->ForEachModifiedRange<DirtySource::Cpu, true>(address, bytes, range_func);
+			}
+			if (defer) {
+				PageManager::SetDeferredWriteProtectSink(nullptr);
+				for (const auto& range: ranges) {
+					manager->BeginDeferredProtection();
+					s_deferred.push_back({manager, range.address, range.size, false});
+				}
+				ranges.clear();
+			}
+			manager->lock.unlock();
+			if (left != 0) kept(manager->GetCpuAddr(), left);
+		});
+		upload_func();
+		for (const auto& deferred: s_deferred) deferred.manager->ApplyDeferredProtection(deferred.address, deferred.size);
+		s_deferred.clear();
+		s_upload_owner = previous_upload_owner;
+	}
+
 	struct DeferredProtect {
 		RegionManager* manager = nullptr;
 		uint64_t       address = 0, size = 0;

@@ -678,9 +678,13 @@ bool GpuResourceManager::PrepareBdaReadRanges(std::span<const GuestRange> ranges
 	LiveCounters::Add(LiveCounters::BdaRangeCalls);
 	LiveCounters::Add(LiveCounters::BdaRanges, ranges.size());
 	for (const auto range : ranges) LiveCounters::Add(LiveCounters::BdaRangeMiB, range.size >> 20u);
+	// KYTY_HOT_CONSTANTS (live hot_constants; src/local/hot-constants.h): the ranges' heads banned from the hot pages, and
+	// the syncs below leave hot pages dirty (value 1) or count them (2).
+	const bool hot = m_buffer_cache.HotOpen(ranges);
 	if (kyty_local_bda_dirty_regions_mode.load(std::memory_order_relaxed) != 0) {
 		// KYTY_BDA_DIRTY_REGIONS: only regions whose bit is set can hold a stale request.
 		for (const auto range : ranges) SynchronizeDirtyBdaRegions(range);
+		if (hot) m_buffer_cache.HotClose();
 		m_fault_process_pending = true;
 		m_bda_used              = true;
 		return true;
@@ -691,6 +695,7 @@ bool GpuResourceManager::PrepareBdaReadRanges(std::span<const GuestRange> ranges
 		for (; it != m_bda_region_requests.end() && it->address < range.End(); ++it)
 			m_buffer_cache.SynchronizeRegionRequest(*it);
 	}
+	if (hot) m_buffer_cache.HotClose();
 	m_fault_process_pending = true;
 	m_bda_used              = true;
 	return true;
@@ -790,6 +795,7 @@ void GpuResourceManager::PrepareBda() {
 	// Unknown shader addresses cannot prove disjointness from an in-flight readback.
 	LiveCounters::Add(LiveCounters::BdaFullSyncs);
 	m_buffer_cache.DrainGuestReadback();
+	m_buffer_cache.HotFull(); // (KYTY_HOT_CONSTANTS: regions with skipped pages given back; no bases, so nothing skipped)
 	std::shared_lock lock(m_mapped_ranges_mutex);
 	RefreshBdaRanges();
 	for (auto& request : m_bda_region_requests) m_buffer_cache.SynchronizeRegionRequest(request);

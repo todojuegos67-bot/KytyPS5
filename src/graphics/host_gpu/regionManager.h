@@ -432,6 +432,23 @@ public:
 		ForEachRange(mask, std::forward<Func>(func));
 	}
 
+	// KYTY_HOT_CONSTANTS (hot-constants.h): ForEachModifiedRange<Cpu, true> leaving the CPU-dirty pages of `keep` dirty
+	// and writable. Only the others are made clean, write-protected (UpdateCpuProtection re-arms only pages that turned
+	// clean) and passed to `func`; the epoch doesn't move for the kept ones, which stay dirty. Returns the pages kept. Its
+	// twin is ForEachModifiedRange: a change there belongs here too.
+	template <typename Func>
+	size_t ForEachModifiedRangeExcept(uint64_t vaddr, uint64_t size, const RegionBits& keep, Func&& func) {
+		const auto [start, end] = GetPageRange(vaddr, size);
+		if (!m_cpu_dirty.AnyInRange(start, end)) return 0;
+		RegionBits mask(m_cpu_dirty, start, end);
+		const auto kept = mask & keep;
+		mask ^= kept;
+		m_cpu_dirty ^= mask; // (mask: dirty pages only)
+		UpdateCpuProtection<true>(start, end);
+		ForEachRange(mask, std::forward<Func>(func));
+		return kept.Count();
+	}
+
 	// Own cache line: guest fault handling updates the epoch and bitmaps below.
 	alignas(64) TrackingSpinLock lock;
 
