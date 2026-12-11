@@ -1272,7 +1272,8 @@ uint64_t TexClaveSinStats(const uint32_t* tw, const uint32_t* sw) {
 	t[5] &= ~(1u << 25u), t[6] &= ~0xffu;
 	return RnSombras::TexClave(t, sw, 2);
 }
-std::atomic<uint64_t> g_lod_mal {0}, g_lod_con[2] {};
+std::atomic<uint64_t> g_lod_mal {0}, g_lod_con[2] {}, g_vista_mal {0};
+thread_local bool     t_sin_sesgo = false; // (12-11m) VERIFICAR: segmento sin sesgo de LOD (alterna con el sesgo del emulador)
 // (12-11l, hilo de render) lod_ok de la imagen del T# como lo decide textureCache (LodBiasImageReason); cache por segmento
 struct LodCache {
 	uint64_t k[32] {};
@@ -1495,7 +1496,7 @@ bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, ui
 		std::memcpy(sw, tb[t.sptr] + (t.soff - tlo[t.sptr]), sizeof(sw));
 		uint64_t vista = 0, mu = 0;
 		int       por = 0;
-		int       i   = RnSombras::BuscarTex(tw, sw, vista, mu, 2, &por);
+		int       i   = lm == 2 ? -1 : RnSombras::BuscarTex(tw, sw, vista, mu, 2, &por);
 		if (lm == 2) {
 			// (12-11l) log 20261211-130612-348: lo que cambia del T# entre anotar y ancla es w5 bit 25 (MipStatsCntEn) y w6
 			// 0..7 (MipStatsCntId) = contadores de estadisticas de mips (shaderBindings.h), sin efecto en el muestreo: fuera
@@ -1508,18 +1509,18 @@ bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, ui
 				if (static_cast<uint8_t>(k) < d.ntx) NotaTexCambio(d.txw[k], tw);
 				return g_tex_por[7].fetch_add(1, std::memory_order_relaxed), m = NTextura, false;
 			}
+			// (12-11m) vista resuelta AHORA del T# releido (tabla sin cerrojo de la cache del emulador), nunca la del anotar
+			uint32_t hueco = 0;
+			uint64_t seq   = 0;
+			vista = SombrasTex::VistaYa(tw, &hueco, &seq);
+			if (vista == 0) return g_vista_mal.fetch_add(1, std::memory_order_relaxed), m = NTextura, false;
+			i = d.txi[k]; // (solo para la mascara de transito ya registrada: misma clave = misma imagen)
 			bool lod = false;
-			if (!LodOkAncla(tw, kn, lod)) return g_lod_mal.fetch_add(1, std::memory_order_relaxed), m = NTextura, false;
+			if (t_sin_sesgo) lod = false;
+			else if (!LodOkAncla(tw, kn, lod)) return g_lod_mal.fetch_add(1, std::memory_order_relaxed), m = NTextura, false;
 			mu = SombrasTex::Sampler(sw, lod);
 			if (mu == 0) return g_lod_mal.fetch_add(1, std::memory_order_relaxed), m = NTextura, false;
 			g_lod_con[lod ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
-			if (i < 0 || vista == 0) { // (solo cambiaron las estadisticas: otra clave en g_tex; la vista del anotar si sigue viva)
-				const RnSombras::Tex& e = RnSombras::g_tex[d.txi[k]];
-				const uint64_t        v0 = reinterpret_cast<uint64_t>(d.tx[k].vista);
-				if (e.estado.load(std::memory_order_acquire) != 2 || e.vista.load(std::memory_order_relaxed) != v0 || v0 == 0)
-					return g_tex_por[7].fetch_add(1, std::memory_order_relaxed), m = NTextura, false;
-				vista = v0, i = d.txi[k];
-			}
 		}
 		if (i < 0 || vista == 0 || mu == 0) {
 			g_tex_por[i < 0 ? por : 4].fetch_add(1, std::memory_order_relaxed);
@@ -2486,6 +2487,7 @@ void NotaUboCambio(const Dib& d, const EscenaPuraT::Prog& PV, const EscenaPuraT:
 // (12-11k) KYTY_ESCENA_UBO_ANOTAR=1: las constantes del ANOTAR (todo lo demas del ancla). En VERIFICAR LIMPIO se alterna por
 // segmento sin env: la linea dice cual de las dos da 0 pixeles distintos.
 bool VerUboAnotar(const VerL* v);
+bool VerSinSesgo(const VerL* v);
 bool UboAnotar(const AnclaSeg* a) {
 	static const bool on = [] { const char* v = std::getenv("KYTY_ESCENA_UBO_ANOTAR"); return v != nullptr && v[0] == '1'; }();
 	return a->ver != nullptr ? VerUboAnotar(a->ver) : on;
@@ -2501,6 +2503,7 @@ bool AnclaPrep(void* p) {
 	g_ac.segs.fetch_add(1, std::memory_order_relaxed);
 	AnclaSoltarFichas(a);
 	MiLod().n = 0; // (12-11l: lod_ok por segmento)
+	t_sin_sesgo = a->ver != nullptr && VerSinSesgo(a->ver);
 	MotivoN m  = NOtro;
 	bool    ok = true;
 	Fijadas fj;
@@ -2670,12 +2673,15 @@ struct VerL {
 	std::atomic<bool> pre_ok {false}, post_ok {false};
 	uint64_t         pares[4] {};
 	bool             ubo_anotar = false; // (12-11k) este segmento con las constantes del ANOTAR (si no, las del ancla)
+	bool             sin_sesgo  = false; // (12-11m) este segmento con el muestreador SIN sesgo de LOD
 };
 bool VerUboAnotar(const VerL* v) { return v->ubo_anotar; }
+bool VerSinSesgo(const VerL* v) { return v->sin_sesgo; }
 std::atomic<bool>     g_ver_ocupada {false};
 std::atomic<uint64_t> g_vl_n {0}, g_vl_px {0}, g_vl_dif[kVerT] {}, g_vl_fallo {0};
 // (12-11k) [0] segmentos con constantes del ancla, [1] con las del anotar: comparados y con algun pixel distinto
 std::atomic<uint64_t> g_vl_modo_n[2] {}, g_vl_modo_mal[2] {}, g_vl_seq {0};
+std::atomic<uint64_t> g_vl_sesgo_n[2] {}, g_vl_sesgo_mal[2] {}, g_vl_par[256][2] {};
 std::atomic<bool>     g_vl_dicho {false};
 char                  g_vl_txt[768] {};
 void VerLiberar(VerL* v) {
@@ -2731,6 +2737,12 @@ void VerComparar(VerL* v) {
 			if (dif != 0) g_vl_dif[t].fetch_add(dif, std::memory_order_relaxed), mal = true;
 		}
 		g_vl_modo_n[v->ubo_anotar ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+		{ // (12-11m) por sesgo y por par: en cuantos segmentos verificados aparece y en cuantos de ellos hubo diferencias
+			g_vl_sesgo_n[v->sin_sesgo ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+			if (mal) g_vl_sesgo_mal[v->sin_sesgo ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+			for (uint32_t r = 0; r < EscenaPuraT::ParesN && r < 256; ++r)
+				if (((v->pares[r >> 6u] >> (r & 63u)) & 1u) != 0) g_vl_par[r][mal ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+		}
 		if (mal) g_vl_modo_mal[v->ubo_anotar ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
 		if (mal) // (como la verificacion de siempre: sus pares al juego el resto de la sesion)
 			for (uint32_t w = 0; w < 4; ++w) g_negra[w].fetch_or(v->pares[w], std::memory_order_relaxed);
@@ -2896,7 +2908,10 @@ void VerificarLimpio(const Pase& ps, const Dib* dib, uint64_t i, uint64_t j, uin
 	VerL* v = VerNueva(ps);
 	if (v == nullptr) return g_vl_fallo.fetch_add(1, std::memory_order_relaxed), void();
 	for (uint64_t k = i; k < j; ++k) v->pares[dib[k].par >> 6u] |= uint64_t {1} << (dib[k].par & 63u);
-	v->ubo_anotar = (g_vl_seq.fetch_add(1, std::memory_order_relaxed) & 1u) != 0; // (12-11k: alterna, mismos pases)
+	{ // (12-11k/m) alterna por segmento: bit 0 constantes del anotar, bit 1 sin sesgo de LOD
+		const uint64_t q = g_vl_seq.fetch_add(1, std::memory_order_relaxed);
+		v->ubo_anotar = (q & 1u) != 0, v->sin_sesgo = (q & 2u) != 0;
+	}
 	RnEnvio::Lista* lp = RnEnvio::Abrir("escena-pura-ver", true);
 	RnEnvio::Lista* lq = RnEnvio::Abrir("escena-pura-ver", true);
 	if (lp == nullptr || lq == nullptr) {
@@ -3056,8 +3071,8 @@ void InformeN() {
 			if (g_ac.mal[i].load() != 0) std::printf(" %s %llu", kMotivoN[i], U(g_ac.mal[i]));
 		std::printf(" | T# cambiado tras anotar %llu (palabras w0..7:", U(g_tex_por[7]));
 		for (uint32_t w = 0; w < 8; ++w) std::printf(" %llu", U(g_txw_mask[w]));
-		std::printf(") mismo T# en otro hueco de g_tex %llu | (12-11l) muestreador con sesgo de LOD %llu, sin %llu, sin resolver %llu%s%s\n",
-		            U(g_tex_hueco), U(g_lod_con[1]), U(g_lod_con[0]), U(g_lod_mal), g_txw_dicho.load() ? " | primero: " : "", g_txw_dicho.load() ? g_txw_txt : "");
+		std::printf(") mismo T# en otro hueco de g_tex %llu | (12-11l) muestreador con sesgo de LOD %llu, sin %llu, sin resolver %llu, (12-11m) vista no publicada %llu%s%s\n",
+		            U(g_tex_hueco), U(g_lod_con[1]), U(g_lod_con[0]), U(g_lod_mal), U(g_vista_mal), g_txw_dicho.load() ? " | primero: " : "", g_txw_dicho.load() ? g_txw_txt : "");
 		std::printf("[escena-pura] (12-11k) COSTE del ancla por segmento: total %.1f us = ObtainBuffer (indices %.1f + flujos %.1f, solo hilo de "
 		            "render) + relectura/Describir/UBO %.1f | constantes CAMBIADAS: draws con VS %llu, con PS %llu | por dword (prog:dword "
 		            "origen[ptr/off] veces primero anotar->ancla):",
@@ -3077,6 +3092,14 @@ void InformeN() {
 			std::printf(" (tiene que ser 0) | (12-11k) segmentos con constantes del ANCLA %llu (con diferencias %llu), del ANOTAR %llu (con "
 			            "diferencias %llu)%s%s\n", U(g_vl_modo_n[0]), U(g_vl_modo_mal[0]), U(g_vl_modo_n[1]), U(g_vl_modo_mal[1]),
 			            g_vl_dicho.load() ? " | primera: " : "", g_vl_dicho.load() ? g_vl_txt : "");
+			std::printf("[escena-pura] (12-11m) VERIFICAR por sesgo de LOD: con sesgo %llu (con diferencias %llu), sin sesgo %llu (con diferencias %llu) | "
+			            "por par [segmentos bien/con diferencias] (solo los que tuvieron alguna diferencia):",
+			            U(g_vl_sesgo_n[0]), U(g_vl_sesgo_mal[0]), U(g_vl_sesgo_n[1]), U(g_vl_sesgo_mal[1]));
+			for (uint32_t r = 0; r < EscenaPuraT::ParesN && r < 256; ++r)
+				if (g_vl_par[r][1].load() != 0)
+					std::printf(" %u(VS %016llx PS %016llx) %llu/%llu |", r, static_cast<unsigned long long>(EscenaPuraT::kPares[r].vs),
+					            static_cast<unsigned long long>(EscenaPuraT::kPares[r].ps), U(g_vl_par[r][0]), U(g_vl_par[r][1]));
+			std::printf("\n");
 		}
 	}
 	if (g_verif_on && !Limpio())
