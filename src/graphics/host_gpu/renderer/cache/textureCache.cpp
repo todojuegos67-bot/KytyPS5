@@ -11383,7 +11383,12 @@ void TextureCache::RunGarbageCollector() {
 		// (TOPE-7168, 12-11, el usuario) Con 8 GB: el uso total REAL del proceso (GetDeviceMemoryUsage = el del driver:
 		// caches, nativas, swapchain, FSR4/FG, pipelines) nunca por encima de 7168 MiB: el presupuesto efectivo es el menor
 		// de los dos, y por encima de 7168 - 256 cuenta como "sobre el presupuesto" (expulsa tambien lo re-subido < 60 s).
-		constexpr uint64_t Tope7168 = uint64_t {7168} << 20u;
+		// (12-11) El tope solo con gráfica de <= 8 GB: lo pone el lanzador en KYTY_VRAM_TOPE_MIB (0/ausente = sin tope).
+		static const uint64_t Tope7168 = [] {
+			const char* t = std::getenv("KYTY_VRAM_TOPE_MIB");
+			const long  m = t != nullptr ? std::atol(t) : 0;
+			return m > 0 ? uint64_t(m) << 20u : ~uint64_t {0} >> 1;
+		}();
 		const uint64_t bud  = std::min(m_graphics.GetTotalMemoryBudget(false), Tope7168);
 		const uint64_t meta = bud / 100 * 85;
 		vac_sobre = uso > bud || uso > Tope7168 - (uint64_t {256} << 20u);

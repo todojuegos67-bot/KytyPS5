@@ -2166,12 +2166,18 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// cercanas siguen a todo detalle; el juego suelta los trozos en la pasada 1 de 0xac9d80 (decommit 0x9014f4).
 	// Log 20261211-004505-717: [vram] used sobre el presupuesto en 162 de 401 muestras con TEX_STREAM=0.
 	// El pool (2048) y KYTY_TEXTURE_REDUCE no cambian. KYTY_TEX_STREAM=0 a mano lo apaga.
-	if (demons && s.souls_mode == "sin-tirones" && !env.Has("KYTY_TEX_STREAM")) {
-		const int vgb = s.simulate_vram8 ? 8 : s.simulate_vram6 ? 6 : static_cast<int>((pc.vram + (512ull << 20)) >> 30);
+	// (12-11, el usuario) Todas estas optimizaciones de memoria en Souls ligero / ligero+ / Optimizado 16/8 y en el modo
+	// grafico Optimizado. Tope de 7168 MiB y texturas lejanas solo con grafica de <= 8 GB; el vaciado siempre en esos modos.
+	const bool modo_mem = demons && (s.souls_mode == "sin-tirones" || s.souls_mode == "ligero" || s.souls_mode == "ligero-plus" ||
+	                                 s.ps5_mode == "optimizado");
+	const int  vgb_mem  = s.simulate_vram8 ? 8 : s.simulate_vram6 ? 6 : static_cast<int>((pc.vram + (512ull << 20)) >> 30);
+	if (modo_mem && vgb_mem > 0 && vgb_mem <= 8 && !env.Has("KYTY_VRAM_TOPE_MIB")) env.Set("KYTY_VRAM_TOPE_MIB", "7168");
+	if (modo_mem && !env.Has("KYTY_TEX_STREAM")) {
+		const int   vgb = vgb_mem;
 		const char* ts = std::getenv("KYTY_TEX_STREAM");
 		if (vgb > 0 && vgb <= 8) env.Set("KYTY_TEX_STREAM", ts != nullptr && ts[0] == '0' ? "0" : "1");
 	}
-	if (demons && s.souls_mode == "sin-tirones" && !env.Has("KYTY_VRAM_VACIADO")) {
+	if (modo_mem && !env.Has("KYTY_VRAM_VACIADO")) {
 		const char* vv = std::getenv("KYTY_VRAM_VACIADO");
 		env.Set("KYTY_VRAM_VACIADO", vv != nullptr && vv[0] == '0' ? "0" : "1");
 	}
