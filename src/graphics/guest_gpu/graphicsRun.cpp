@@ -1416,6 +1416,9 @@ struct SrtDeferStats {
 	uint64_t iters      = 0;
 	uint64_t prog_ns = 0, prog_calls = 0, noprog_ns = 0, noprog_calls = 0, completes = 0;
 	uint64_t blocked_waits = 0, cmd_count = 0;
+	uint64_t early_flushes = 0;   // KYTY_SRT_EARLY_FLUSH submits
+	uint64_t srtw_us = 0, srtw_flip = 0; // [srt-wait] per-frame window
+	std::chrono::steady_clock::time_point srtw_last = std::chrono::steady_clock::now();
 	std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
 };
 static thread_local SrtDeferStats g_srt_defer_stats;
@@ -1504,6 +1507,37 @@ static void NoteSuspendSite(const uint32_t* packet, uint32_t remaining_dw) {
 static bool SrtStatsLogged() {
 	static const bool log = Common::FpsLogDiagnostics() || std::getenv("KYTY_GPU_THREAD_STATS") != nullptr;
 	return log;
+}
+
+static bool SrtEarlyFlush() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_SRT_EARLY_FLUSH");
+		return value == nullptr || value[0] != '0';
+	}();
+	return on;
+}
+
+// "[srt-wait]": GPU-thread time blocked on SRT downloads, in ms per guest frame (every 5 s,
+// always on, one line). antes = KYTY_SRT_EARLY_FLUSH=0, despues = on.
+static void ReportSrtWait() {
+	auto&      st  = g_srt_defer_stats;
+	const auto now = std::chrono::steady_clock::now();
+	if (now - st.srtw_last < std::chrono::seconds(5)) {
+		return;
+	}
+	const auto flip   = static_cast<uint64_t>(Sync::GuestFlipCount());
+	const auto frames = flip > st.srtw_flip ? flip - st.srtw_flip : 0;
+	const auto us     = st.idle_us - st.srtw_us; // idle_us is in ns
+	if (frames > 0 && st.srtw_flip != 0) {
+		std::fprintf(stderr, "[srt-wait] %.2f ms/f (%llu frames) early-flush=%s %.1f/f\n",
+		             static_cast<double>(us) / 1e6 / static_cast<double>(frames),
+		             static_cast<unsigned long long>(frames), SrtEarlyFlush() ? "on(despues)" : "off(antes)",
+		             static_cast<double>(st.early_flushes) / static_cast<double>(frames));
+	}
+	st.early_flushes = 0;
+	st.srtw_us       = st.idle_us;
+	st.srtw_flip     = flip;
+	st.srtw_last     = now;
 }
 
 static void ReportSrtDeferStats() {
@@ -1968,6 +2002,7 @@ void GuestGpu::ThreadRunRole(GuestGpu* gpu, uint32_t role) {
 					    std::chrono::duration_cast<std::chrono::nanoseconds>(
 					        std::chrono::steady_clock::now() - wait_begin)
 					        .count());
+					if (g_gpu_state != nullptr) ReportSrtWait();
 					continue;
 				}
 				if (selected_queue >= 0 && tick_pending) {
@@ -2108,6 +2143,7 @@ void GuestGpu::ThreadRunRole(GuestGpu* gpu, uint32_t role) {
 			}
 		}
 		const auto srt_tick = std::exchange(g_srt_wait_tick, 0);
+		if (g_gpu_state != nullptr) ReportSrtWait();
 		if (srt_report) {
 			ReportSrtDeferStats();
 		}
@@ -2457,6 +2493,18 @@ void CommandProcessor::EndDispatchDefer() {
 	execution.m_defer_count++;
 	g_srt_wait_tick = std::max(g_srt_wait_tick, tick);
 	g_srt_defer_stats.deferred++;
+	// KYTY_SRT_EARLY_FLUSH (default on, =0 off): submit the open command buffer that holds the
+	// SRT download now, when the dispatch is suspended, instead of only once every queue is
+	// blocked on it (idle path below). Same commands in the same order, only submitted earlier:
+	// the host GPU copies the bytes while other queues are processed, so the idle WaitFor finds
+	// the tick landed (or closer). Image identical by construction.
+	if (SrtEarlyFlush()) {
+		auto& scheduler = GetScheduler();
+		if (scheduler.Active() && tick >= scheduler.CurrentTick()) {
+			(KYTY_SUBMIT_REASON(), scheduler.Flush());
+			g_srt_defer_stats.early_flushes++;
+		}
+	}
 	SuspendPm4();
 }
 
