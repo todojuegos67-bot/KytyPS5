@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include "local/cull-prio.h"
+#include "local/cull-anterior.h"
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -124,6 +125,7 @@ inline void Note(uint32_t flags, uint32_t ranges, uint64_t us) noexcept {
 	if (flags & SettleLeft) c.left.fetch_add(1, std::memory_order_relaxed);
 	c.total_us.fetch_add(us, std::memory_order_relaxed);
 	CullPrio::g_parp_us.fetch_add(us, std::memory_order_relaxed); // (cull-prio: A/B)
+	CullAnterior::g_parp_us.fetch_add(us, std::memory_order_relaxed); // (cull-anterior: A/B)
 	uint64_t m = c.max_us.load(std::memory_order_relaxed);
 	while (us > m && !c.max_us.compare_exchange_weak(m, us, std::memory_order_relaxed)) {
 	}

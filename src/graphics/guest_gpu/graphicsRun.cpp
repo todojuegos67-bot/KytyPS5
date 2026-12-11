@@ -117,6 +117,7 @@
 #include "local/cull-bits.h" // (cull-envio: KYTY_CULL_ENVIO)
 #include "local/cull-flush.h" // (cull-flush: KYTY_CULL_FLUSH)
 #include "local/parpadeo8.h" // (parpadeo8, w21: el tick del ultimo cull para 0xa1f290)
+#include "local/cull-anterior.h" // (cull-anterior: tick del cull y A/B por fotograma)
 #include "local/frame-nativo2.h" // (FRAME-NATIVO2 v13: g_guest_consumed)
 #include "local/censo-coh.h"     // (censo-coh: fotogramas traducidos)
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
@@ -2586,6 +2587,7 @@ bool GuestGpu::Process(Submission& submission) {
 		++m_done_num;
 		++m_consumed_frame;
 		CullPrio::OnFrame(LiveControl::g_render_idle_ns); // (cull-prio: A/B por fotograma)
+		CullAnterior::OnFrame(LiveControl::g_render_idle_ns); // (cull-anterior: A/B por fotograma)
 		ComputePuroAb::OnFrame(LiveControl::g_render_idle_ns); // (compute-puro A/B)
 		FrameNativo2::g_guest_consumed.fetch_add(1, std::memory_order_acq_rel); // (FRAME-NATIVO2 v13: fotograma traducido)
 		if (::CensoCoh::On()) ::CensoCoh::g_frame.fetch_add(1, std::memory_order_relaxed); // (censo-coh)
@@ -3147,6 +3149,13 @@ bool GuestGpu::Process(Submission& submission) {
 	if (serie1_cull && complete) {
 		auto& master = m_renderer.GetCommandScheduler().GetMasterSemaphore();
 		Parpadeo8::NoteCullLabel(
+		    &master, [](const void* m, uint64_t tick) { return static_cast<const MasterSemaphore*>(m)->IsFree(tick); },
+		    master.CurrentTick());
+	}
+	// (cull-anterior) El mismo tick para la captura sin espera de los bits de N-1 (tambien sin serie1: cull-envio clasifica).
+	if ((serie1_cull || envio_cull) && complete && CullAnterior::On()) {
+		auto& master = m_renderer.GetCommandScheduler().GetMasterSemaphore();
+		CullAnterior::NoteCullLabel(
 		    &master, [](const void* m, uint64_t tick) { return static_cast<const MasterSemaphore*>(m)->IsFree(tick); },
 		    master.CurrentTick());
 	}

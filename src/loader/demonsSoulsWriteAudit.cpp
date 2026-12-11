@@ -42,6 +42,7 @@
 #include "loader/runtimeLinker.h"
 #include "local/parpadeo5.h" // (parpadeo5: KYTY_PARPADEO5)
 #include "local/f0-measure.h" // (pico-causa)
+#include "local/cull-anterior.h" // (cull-anterior)
 #include "local/parpadeo6.h" // (parpadeo6: KYTY_PARPADEO6)
 #include "local/parpadeo8.h" // (parpadeo8, w21: lecturas peligrosas de los bits; KYTY_PARPADEO8)
 #include "local/parpadeo7.h" // (parpadeo7: KYTY_PARPADEO7)
@@ -2233,6 +2234,75 @@ void Parpadeo8Check(uint64_t table, uint64_t bits_at, uint64_t mask2_at, uint64_
 	});
 	Parpadeo8::MaybeReport();
 }
+// (cull-anterior, KYTY_CULL_ANTERIOR=1: local/cull-anterior.h) Ruta A de 0xa1f290: los bits de N-1 de esta clave en vez de
+// esperar a la GPU por los de N. True: servido (la fila apunta a la copia; el juego no espera). False: camino de hoy.
+bool CullAnteriorServir(CullAnterior::Entry& e, uint64_t row_slot, uint64_t bits_at, uint64_t table, uint64_t mesh, uint32_t words) {
+	namespace Mem = Libs::LibKernel::Memory;
+	auto& c = CullAnterior::C();
+	std::lock_guard lk(e.m);
+	if (e.table_now == table) return e.served_now; // (otra llamada de la misma clave en este fotograma: lo mismo)
+	e.table_now = table, e.served_now = false;
+	// 1) Captura de los bits del fotograma servido antes (sin esperar: solo si su GPU ya acabo).
+	if (e.p_at != 0) {
+		const uint64_t at = e.p_at;
+		e.p_at = 0;
+		uint64_t row_now = 0;
+		if (!CullAnterior::TickDone(e.p_tick)) {
+			c.not_done.fetch_add(1, std::memory_order_relaxed);
+			e.have = false;
+		} else if (!GuestRead(e.p_row, &row_now) || row_now != e.p_row_value) {
+			c.row_changed.fetch_add(1, std::memory_order_relaxed);
+			e.have = false;
+		} else if (at == bits_at || CullAnterior::PagesReused(at, uint64_t {words} * 8u, e.p_table)) {
+			c.reused.fetch_add(1, std::memory_order_relaxed);
+			e.have = false;
+		} else {
+			thread_local std::array<uint64_t, CullAnterior::MaxWords> cap {};
+			(void)Mem::RaizSettleRange(at, uint64_t {words} * 8u, Raiz::SettleChunkBits, 1);
+			if (Mem::ReadFaults(at, uint64_t {words} * 8u)) (void)Mem::TryReadbackRange(at, uint64_t {words} * 8u);
+			if (!Mem::ReadFaults(at, uint64_t {words} * 8u) && Common::GuardedCopy(cap.data(), reinterpret_cast<const void*>(at), uint64_t {words} * 8u) == 0) {
+				CullAnterior::Store(e, c, cap.data(), words, mesh, e.p_table);
+				c.captured.fetch_add(1, std::memory_order_relaxed);
+			} else {
+				c.cap_fail.fetch_add(1, std::memory_order_relaxed);
+				e.have = false;
+			}
+		}
+	}
+	// 2) Servir la copia (de un bloque de vista anterior, misma malla y trozos).
+	if (!e.have) {
+		c.no_copy.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	if (e.mesh != mesh || e.words != words || e.copy_table == table) {
+		c.mismatch.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	const uint64_t host = reinterpret_cast<uint64_t>(e.copy[e.cur].get());
+	*reinterpret_cast<volatile uint64_t*>(row_slot) = host; // (el juego la lee justo despues: 0xa1f290 -> 0xad8bc0)
+	uint64_t check = 0;
+	if (!GuestRead(row_slot, &check) || check != host) {
+		c.cap_fail.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	e.p_at = bits_at, e.p_table = table, e.p_row = row_slot, e.p_row_value = host;
+	e.p_tick = CullAnterior::g_tick.load(std::memory_order_acquire); // (>= el tick del cull de este fotograma: su etiqueta ya se tradujo)
+	e.served_now = true;
+	c.served.fetch_add(1, std::memory_order_relaxed);
+	return true;
+}
+// Tras el asentado del camino de hoy: los bits de N (ya legibles) como copia para N+1.
+void CullAnteriorGuardar(CullAnterior::Entry& e, uint64_t bits_at, uint64_t table, uint64_t mesh, uint32_t words) {
+	auto& c = CullAnterior::C();
+	thread_local std::array<uint64_t, CullAnterior::MaxWords> cur {};
+	if (Libs::LibKernel::Memory::ReadFaults(bits_at, uint64_t {words} * 8u) ||
+	    Common::GuardedCopy(cur.data(), reinterpret_cast<const void*>(bits_at), uint64_t {words} * 8u) != 0)
+		return;
+	std::lock_guard lk(e.m);
+	if (e.copy_table == table && e.have) return;
+	CullAnterior::Store(e, c, cur.data(), words, mesh, table);
+	e.table_now = table, e.served_now = false, e.p_at = 0;
+}
 void KYTY_SYSV_ABI OnChunkDraws(uint64_t section, uint64_t view, uint64_t pass) {
 	const int  level = Parpadeo5::Level();
 	const bool fix   = Parpadeo6::On(); // (parpadeo6)
@@ -2290,10 +2360,32 @@ void KYTY_SYSV_ABI OnChunkDraws(uint64_t section, uint64_t view, uint64_t pass) 
 			Parpadeo7::Learn(view, label_at, base, sec_index, static_cast<uint32_t>(slot), static_cast<uint32_t>(words), table);
 			if (!path_a) Parpadeo7::Learn(view, label_at, base, sec_index, static_cast<uint32_t>(i7), static_cast<uint32_t>(words), table);
 		}
+		// (cull-anterior) Ruta A: los bits de N-1 sin esperar a la GPU (B), o la copia para N+1 tras el asentado (A).
+		CullAnterior::Entry* ant = nullptr;
+		if (level == 0 && CullAnterior::On()) {
+			auto& c = CullAnterior::C();
+			c.calls.fetch_add(1, std::memory_order_relaxed);
+			CullAnterior::StampPages(bits_at, words * 8u, table);
+			if (!path_a) {
+				c.path_b.fetch_add(1, std::memory_order_relaxed);
+			} else if (words <= CullAnterior::MaxWords) {
+				const uint64_t pass_off = pass - table - 0x2cd30u;
+				const uint64_t pass_idx = pass_off % 0x28u == 0 && pass_off / 0x28u < 64u ? pass_off / 0x28u : (pass & 0xffffu);
+				uint64_t       vobj     = 0;
+				if (!GuestRead(view + 0x120, &vobj)) vobj = view;
+				ant = CullAnterior::Find(CullAnterior::Key(section, vobj, pass_idx, static_cast<uint32_t>(slot), pkind));
+				if (ant != nullptr && CullAnterior::ServeNow()) {
+					if (CullAnteriorServir(*ant, row + static_cast<uint64_t>(slot) * 8u, bits_at, table, mesh, static_cast<uint32_t>(words)))
+						return; // (servido: sin asentado ni espera)
+					c.fallback.fetch_add(1, std::memory_order_relaxed);
+				}
+			}
+		}
 		// (parpadeo6, without the detector) The settle, and the game's code runs.
 		if (level == 0) {
 			const uint32_t settled = SettleChunkBitsFix(bits_at, path_a ? 0 : mask2_at, words * 8u, nullptr);
 			Parpadeo8Check(table, bits_at, path_a ? 0 : mask2_at, words * 8u, settled); // (parpadeo8)
+			if (ant != nullptr) CullAnteriorGuardar(*ant, bits_at, table, mesh, static_cast<uint32_t>(words));
 			return;
 		}
 		if (!path_a) call.flags |= Parpadeo5::FlagPathB;
