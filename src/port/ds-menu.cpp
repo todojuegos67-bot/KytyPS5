@@ -2877,7 +2877,11 @@ struct UpdateUi {
 // equal to the identity of the build that made this PC's store. Unknown on either side: not (precompile after it).
 bool ShadersStillValid(const Update::Release& r) {
 	std::scoped_lock lock(g_upd.mutex);
-	return !r.shader_cache.empty() && !g_upd.my_shader_cache.empty() && r.shader_cache == g_upd.my_shader_cache;
+	// (12-11, el usuario: "me pide shaders si ya los tenia") Sin marca en las notas o sin identidad aqui: NO se obliga a
+	// precompilar; la comprobacion de la cache al arrancar (CacheCurrent) ya decide si falta algo. Solo una marca distinta
+	// a la de este PC pide precompilar.
+	if (r.shader_cache.empty() || g_upd.my_shader_cache.empty()) return true;
+	return r.shader_cache == g_upd.my_shader_cache;
 }
 const char* ShadersNote(const Update::Release& r) {
 	return ShadersStillValid(r) ? I18n::T("No hace falta volver a precompilar los shaders: los que ya tienes siguen valiendo.")
