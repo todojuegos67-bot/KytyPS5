@@ -37,7 +37,7 @@ namespace CullPrio {
 		// (12-10, A/B en vivo log 20261210-205526-983: B-A -0.73/-0.94 ms, p99 26.3->23.4, orden violado 0) encendido por
 		// defecto; KYTY_CULL_PRIO=0 lo apaga sin compilar.
 		const char* v = std::getenv("KYTY_CULL_PRIO");
-		const bool  r = v == nullptr || v[0] != '0';
+		const bool  r = v != nullptr && v[0] == '1'; // (12-11 09:56) APAGADO por defecto: el usuario lo confirmo como causa de destellos blancos de un fotograma (sombra perdida); KYTY_CULL_PRIO=1 lo enciende
 		if (r) {
 			std::printf("[cull-prio] KYTY_CULL_PRIO=1: la DCB del cull (cola 0, en cabeza) va antes que las colas de computo "
 			            "pendientes; el orden dentro de cada cola no cambia. A/B=%d\n",
