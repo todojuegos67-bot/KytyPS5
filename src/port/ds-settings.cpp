@@ -1753,7 +1753,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		// (_VERIFICAR, _DOBLE, SHADER_DUMP) siguen apagados.
 		const bool sp_on = env.Has("KYTY_SOMBRAS_PURAS") && env.Get("KYTY_SOMBRAS_PURAS").rfind('2', 0) == 0; // (11/12) APAGADAS por defecto (el usuario); KYTY_SOMBRAS_PURAS=2 las enciende
 		env.Default("KYTY_SOMBRAS_PURAS", sp_on ? "2" : "0");
-		env.Default("KYTY_PIEL_PURA", apagada("KYTY_PIEL_PURA") ? "0" : "2");
+		env.Default("KYTY_PIEL_PURA", (env.Has("KYTY_PIEL_PURA") && env.Get("KYTY_PIEL_PURA").rfind('2', 0) == 0) ? "2" : "0"); // (11/12) APAGADA por defecto: vertices rotos/parpadeo y no aporta (el usuario)
 		if (sp_on && !apagada("KYTY_RENDER_NATIVO")) env.Default("KYTY_RENDER_NATIVO", "1");
 	}
 	if (demons && !apagada("KYTY_SOMBRAS_NATIVAS") && (env.Has("KYTY_SOMBRAS_NATIVAS") ? env.Get("KYTY_SOMBRAS_NATIVAS").rfind('1', 0) == 0 : false)) {
