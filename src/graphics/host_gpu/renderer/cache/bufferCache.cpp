@@ -149,6 +149,7 @@ uint64_t g_bufvram_evicted = 0, g_bufvram_evicted_bytes = 0, g_bufvram_dirty = 0
 #include "local/vigila-viva.h" // (vigilancia-viva: KYTY_VIGILA_VIVA, diagnostico)
 #include "local/bda-acotada.h" // (bda-acotada: KYTY_BDA_ACOTADA)
 #include "local/mundo-retiro.h" // (mundo-retiro: KYTY_MUNDO_RETIRO)
+#include "local/redundancia.h" // (redundancia, KYTY_REDUNDANCIA: censo)
 #include "local/prot-crece.h"  // (mundo-retiro: paginas vigiladas y ms de fallos en su linea)
 
 namespace Libs::Graphics {
@@ -7370,6 +7371,16 @@ void BufferCache::CopyLinear(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 			}
 		}
 	}
+	// (redundancia, KYTY_REDUNDANCIA=1: solo cuenta, 1 de cada 4) bytes ya iguales antes de copiar
+	int red = -1; // -1 sin muestra, 0 distinto, 1 igual
+	if (branch <= 2 && Redundancia::On() && Redundancia::CopiaMuestra()) {
+		if (direct) {
+			red = Redundancia::DirectaIgual(dst_vaddr, reinterpret_cast<const void*>(src_vaddr), size) ? 1 : 0;
+		} else if (branch == 0 && !Libs::LibKernel::Memory::ReadFaults(src_vaddr, size) &&
+		           !Libs::LibKernel::Memory::ReadFaults(dst_vaddr, size)) {
+			red = std::memcmp(reinterpret_cast<const void*>(dst_vaddr), reinterpret_cast<const void*>(src_vaddr), size) == 0 ? 1 : 0;
+		}
+	}
 	const auto t1 = Clock::now();
 	if (direct) {
 		m_texture_cache.InvalidateMemoryFromGPU(dst_vaddr, size, "copy");
@@ -7385,6 +7396,11 @@ void BufferCache::CopyLinear(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 	ScheduleCopyFeedback(dst_vaddr, size);
 	const auto t3 = Clock::now();
 	const auto copy_ns = ns(t1, t2);
+	if (red >= 0) {
+		if (direct) Redundancia::CopiaDirecta(red == 1, copy_ns);
+		else Redundancia::CopiaCpu(red == 1, size, copy_ns);
+		Redundancia::Informe();
+	}
 	st.n[branch]++, st.ns_copy[branch] += copy_ns, st.bytes[branch] += size;
 	st.ns_max[branch] = std::max(st.ns_max[branch], copy_ns);
 	st.ns_classify += ns(t0, t1), st.ns_feedback += ns(t2, t3), st.total++;

@@ -22,6 +22,7 @@
 #include "draw-state-observer.h" // (g1: the observer's generation, native/state-cache.inc)
 #include <xxhash.h> // (g1)
 #include "otros2.h" // (otros2)
+#include "local/redundancia.h" // (redundancia, KYTY_REDUNDANCIA)
 #include "speculation-state.h"
 
 #include <algorithm>
@@ -2923,6 +2924,9 @@ KYTY_CP_OP_PARSER(CpOpSetContextReg) {
 	return s + 1;
 }
 
+static uint32_t CpOpSetShaderRegCuerpo(CommandProcessor& cp, uint32_t cmd_id, const uint32_t* buffer, [[maybe_unused]] uint32_t dw, [[maybe_unused]] uint32_t num_dw,
+                                       hw_sh_parser_func_t pfunc, uint32_t cmd_offset);
+
 KYTY_CP_OP_PARSER(CpOpSetShaderReg) {
 	KYTY_PROFILER_FUNCTION();
 
@@ -2935,6 +2939,19 @@ KYTY_CP_OP_PARSER(CpOpSetShaderReg) {
 
 	auto pfunc = g_hw_sh_func[cmd_offset];
 
+	// (redundancia, KYTY_REDUNDANCIA=1: solo cuenta) valores ya escritos y tiempo de su manejador
+	if (Redundancia::On() && LiveCensus::g_render && Spec::Current() == nullptr) {
+		const bool     igual = Redundancia::ShAntes(&cp, cmd_offset, buffer + 1, KYTY_PM4_LEN(cmd_id) - 2u);
+		const uint64_t t0    = __rdtsc();
+		const uint32_t r     = CpOpSetShaderRegCuerpo(cp, cmd_id, buffer, dw, num_dw, pfunc, cmd_offset);
+		Redundancia::ShDespues(igual, __rdtsc() - t0);
+		return r;
+	}
+	return CpOpSetShaderRegCuerpo(cp, cmd_id, buffer, dw, num_dw, pfunc, cmd_offset);
+}
+
+static uint32_t CpOpSetShaderRegCuerpo(CommandProcessor& cp, uint32_t cmd_id, const uint32_t* buffer, [[maybe_unused]] uint32_t dw, [[maybe_unused]] uint32_t num_dw,
+                                       hw_sh_parser_func_t pfunc, uint32_t cmd_offset) {
 	if (pfunc == nullptr) {
 		auto num_values = KYTY_PM4_LEN(cmd_id) - 2u;
 		bool handled    = num_values != 0;

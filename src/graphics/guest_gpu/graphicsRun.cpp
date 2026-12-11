@@ -142,6 +142,7 @@
 #include <unordered_map>
 #include "local/render-mt.h" // (render-mt: paso 1 del reparto del hilo de render)
 #include "local/pm4-ops.h" // (pm4-ops: [pm4-ops])
+#include "local/redundancia.h" // (redundancia, KYTY_REDUNDANCIA: censo)
 #include "local/prep-mt.h" // (prep-mt, KYTY_PREP_MT)
 #include <string>
 #include <vector>
@@ -4161,6 +4162,12 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 							ShRapido::g_norm_cyc += t2 - t1;
 							++ShRapido::g_samples;
 							ShRapido::Report(static_cast<uint64_t>(m_renderer.GetGpu().GetFrameNum()));
+						} else if (Redundancia::On() && LiveCensus::g_render && Spec::Current() == nullptr) {
+							// (redundancia, KYTY_REDUNDANCIA=1: solo cuenta) user data en linea ya escritos
+							const bool     red_igual = Redundancia::ShAntes(this, lane[1], lane + 2, n);
+							const uint64_t red_t0    = __rdtsc();
+							ShRapidoApply(*this, stage, lane[1], lane + 2, n);
+							Redundancia::ShDespues(red_igual, __rdtsc() - red_t0);
 						} else {
 							ShRapidoApply(*this, stage, lane[1], lane + 2, n);
 						}

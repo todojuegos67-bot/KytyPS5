@@ -2,6 +2,7 @@
 #include "local/scene-tags.h" // (esperas-render: retenciones antes del primer mapa)
 #include "local/sync-pronto.h" // (sync-pronto, KYTY_SYNC_PRONTO)
 #include "local/dispatch-camino.h"
+#include "local/redundancia.h" // (redundancia, KYTY_REDUNDANCIA: censo)
 #include "graphics/host_gpu/renderer/image/textureCommon.h" // (TextureFormatSupported, sombras nativas)
 #include "local/cs-fondo.h" // (cs-fondo: KYTY_CS_FONDO)
 #include "local/niebla2.h" // (KYTY_NIEBLA_FIX2: [niebla2], solo mide)
@@ -1417,6 +1418,14 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		}
 	}
 	if (Role() == 0 && Spec::Current() == nullptr) DispatchCamino::Normal(m_dispatch_declined); // (dispatch-camino)
+	// (redundancia, KYTY_REDUNDANCIA=1: solo cuenta) dispatch del camino normal igual al anterior, y su tiempo hasta el final
+	const bool red_on = Redundancia::On() && Role() == 0 && Spec::Current() == nullptr;
+	const Redundancia::DsAmbito red_ds(
+	    red_on, red_on ? Redundancia::DsClave(sh_ctx.GetCs().cs_regs.data_addr, sh_ctx.GetCs().cs_user_sgpr.value,
+	                                          std::min<uint32_t>(sh_ctx.GetCs().cs_regs.user_sgpr, 32u), thread_group_x,
+	                                          thread_group_y, thread_group_z, mode, indirect_args)
+	                   : 0);
+	if (red_on) Redundancia::Informe();
 	// A direct dispatch of no thread groups (with thread dimensions: no threads) runs nothing: skipped before its
 	// program is prepared (about 60 a frame at 1-1, each evaluating its resource tables first).
 	if (indirect_args == 0 && (thread_group_x == 0 || thread_group_y == 0 || thread_group_z == 0)) return;
