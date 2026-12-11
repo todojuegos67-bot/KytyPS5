@@ -4091,9 +4091,12 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		// twins) the next interlocked draw's overlapping fragments are ordered after these by
 		// primitive order, which spans draws of one rendering instance, and their storage is
 		// Coherent; any other draw first ends the instance (and so records the barrier, above).
+		// 2026-12-11: OFF by default (=1 turns it on). With c701c3f the user saw blurred foliage in a
+		// cutscene that 0b13aa1 did not show; this removes the ordering between the decal-volume
+		// POPS draws (fcfb268bca438b2d, whose missing barrier already made dirt flicker once).
 		static const bool defer_pops = [] {
 			const char* value = std::getenv("KYTY_DRAW_WRITE_DEFER_POPS");
-			return value == nullptr || value[0] != '0';
+			return value != nullptr && value[0] == '1';
 		}();
 		if (draw_write_defer && (!pops_ps || defer_pops) && pops_triangles == 0 && !pops_plain_buffers &&
 		    shader_write_stages == vk::PipelineStageFlags(vk::PipelineStageFlagBits::eFragmentShader) &&

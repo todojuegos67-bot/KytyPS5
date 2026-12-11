@@ -194,8 +194,10 @@ Image::GuestTransitScope::~GuestTransitScope() {
 // (they record their own barriers): no host barrier for it. Read-after-write keeps its barrier.
 bool Image::GeneralGuestEnabled() {
 	static const bool on = [] {
+		// 2026-12-11: OFF by default (=1 turns it on): with c701c3f blurred foliage in a cutscene
+		// (not in 0b13aa1); it drops the write-after-read barrier between two draws.
 		const char* value = std::getenv("KYTY_GENERAL_GUEST");
-		return value == nullptr || value[0] != '0';
+		return value != nullptr && value[0] == '1';
 	}();
 	return on;
 }
