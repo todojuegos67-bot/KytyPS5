@@ -32,6 +32,9 @@
 #include "speculation-ram-gate.h"
 #include "spin-gate.h"
 #include "weave-parcel.h"
+#if defined(KYTY_LOCAL_VULKAN_RECORDING)
+#include "vulkan-recording.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -442,6 +445,9 @@ void Shut(Runtime& r) {
 	ForgetSlotHolds(r);
 	g_active.store(false, std::memory_order_seq_cst);
 	SpinGate::Quiet(SpinGate::QuietWeave, false);
+#if defined(KYTY_LOCAL_VULKAN_RECORDING)
+	LocalVulkanRecording::SetSecondaryWeave(false); // (the passes' secondary contents with Active())
+#endif
 }
 
 void StandDown(const char* line) {
@@ -594,6 +600,9 @@ bool Start(const Bodies& bodies) {
 	g_active.store(true, std::memory_order_seq_cst);
 	// (While Active(), nothing spins beside the shader prefetch: spin-gate.h's Quiet. Pause and Shut clear it.)
 	SpinGate::Quiet(SpinGate::QuietWeave, true);
+#if defined(KYTY_LOCAL_VULKAN_RECORDING)
+	LocalVulkanRecording::SetSecondaryWeave(true); // (the passes' secondary contents with Active())
+#endif
 	try {
 		r->reader = std::thread([r] { ReaderMain(*r); });
 		for (uint32_t worker = 0; worker < r->workers; ++worker)
@@ -660,6 +669,9 @@ void Pause() {
 	ForgetSlotHolds(*r);
 	g_active.store(false, std::memory_order_seq_cst);
 	SpinGate::Quiet(SpinGate::QuietWeave, false);
+#if defined(KYTY_LOCAL_VULKAN_RECORDING)
+	LocalVulkanRecording::SetSecondaryWeave(false); // (the passes' secondary contents with Active())
+#endif
 }
 
 void Resume() {
@@ -669,6 +681,9 @@ void Resume() {
 	g_freed_seq.store(g_freed_seq.load(std::memory_order_relaxed) + FreedEntries + 1, std::memory_order_release);
 	g_active.store(true, std::memory_order_seq_cst);
 	SpinGate::Quiet(SpinGate::QuietWeave, true);
+#if defined(KYTY_LOCAL_VULKAN_RECORDING)
+	LocalVulkanRecording::SetSecondaryWeave(true); // (the passes' secondary contents with Active())
+#endif
 	r->epoch.fetch_add(1, std::memory_order_seq_cst);
 	WakeReader();
 }

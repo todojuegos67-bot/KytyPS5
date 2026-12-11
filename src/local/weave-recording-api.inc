@@ -17,8 +17,10 @@ std::shared_ptr<Apart> EndApart(bool keep) {
     return buffer;
 }
 namespace {
-// KYTY_WEAVE_SECONDARIES: the device's maintenance7 (set at its creation), and the live switch (made at the first ask).
-bool g_secondary_device = false;
+// KYTY_WEAVE_SECONDARIES: the device's maintenance7 (set at its creation), the weave active (SetSecondaryWeave), and the
+// live switch (made at the first ask).
+bool              g_secondary_device = false;
+std::atomic<bool> g_secondary_weave {false};
 // SpliceApartPart's other packet: a whole strand executed from its worker's secondary.
 struct ApartExecute {
     Apart* buffer = nullptr;
@@ -31,10 +33,20 @@ void ReplayApartExecute(std::span<const Segment> segments, const vk::detail::Dis
     part.buffer->Execute(part.target, part.tick, dispatch.vkCmdExecuteCommands);
 }
 } // namespace
-void SetSecondaryDevice(bool enabled) { g_secondary_device = enabled; }
+// (Made with its value while the weave runs at the device's creation, before the start gates: LiveSwitch::FollowWeave
+// then sets it 0 for a run without the weave, as the base's other switches.)
+std::atomic<int64_t>& SecondarySwitch() {
+    static std::atomic<int64_t>& live = LiveSwitch::Find("weave_secondaries", LiveSwitch::BaseValueOf("weave_secondaries"));
+    return live;
+}
+void SetSecondaryDevice(bool enabled) {
+    g_secondary_device = enabled;
+    (void)SecondarySwitch();
+}
+void SetSecondaryWeave(bool active) { g_secondary_weave.store(active, std::memory_order_relaxed); }
 bool SecondaryPasses() noexcept {
-    static std::atomic<int64_t>& live = LiveSwitch::FindBase("weave_secondaries");
-    return g_secondary_device && live.load(std::memory_order_relaxed) == 1;
+    return g_secondary_device && g_secondary_weave.load(std::memory_order_relaxed) &&
+           SecondarySwitch().load(std::memory_order_relaxed) == 1;
 }
 bool RecordApartSecondary(Apart& buffer, VkCommandBuffer_T* secondary, uint64_t end) {
     return buffer.Record(secondary, end);

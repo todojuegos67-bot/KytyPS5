@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -94,12 +95,16 @@ inline constexpr BaseValue BaseValues[] = {
     {"hot_constants", 1},     {"result_snapshots", 2},    {"args_upload", 1},       {"self_serve", 1},
 };
 
-// A base switch's value as the weave stands now (0 for any other name).
-inline int64_t BaseDefault(const char* name) noexcept {
-	if (!Weave::Enabled()) return 0;
+// A base switch's value while the weave runs (0 for any other name).
+inline constexpr int64_t BaseValueOf(const char* name) noexcept {
 	for (const auto& base: BaseValues)
-		if (std::strcmp(base.name, name) == 0) return base.value;
+		if (std::string_view(base.name) == name) return base.value;
 	return 0;
+}
+
+// A base switch's value as the weave stands now.
+inline int64_t BaseDefault(const char* name) noexcept {
+	return Weave::Enabled() ? BaseValueOf(name) : 0;
 }
 
 inline std::atomic<int64_t>& FindBase(const char* name) {

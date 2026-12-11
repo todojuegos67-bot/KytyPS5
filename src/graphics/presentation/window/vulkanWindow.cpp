@@ -30,6 +30,8 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "local/anti-lag.h"
+#include "local/live-switch.h"
+#include "local/weave.h"
 #include "local/fsr4-linux.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/presenter.h"
@@ -156,12 +158,19 @@ static void AddPipelineBinaryExtensions(const std::vector<vk::ExtensionPropertie
 	}
 }
 
-// VK_KHR_maintenance7 for the weave's secondaries, only with KYTY_WEAVE_SECONDARIES set at start (any value): without
-// it the device is today's, and the live switch weave_secondaries does nothing.
+// VK_KHR_maintenance7 for the weave's secondaries, only where the weave will run (Weave::Predicted: the device is made
+// before the switches are read) and KYTY_WEAVE_SECONDARIES reads 1 (its weave value when unset): elsewhere the device is
+// upstream's, and the live switch weave_secondaries does nothing.
 static void AddSecondaryExtensions(const std::vector<vk::ExtensionProperties>& available,
                                    std::vector<const char*>&                   extensions) {
-	if (std::getenv("KYTY_WEAVE_SECONDARIES") != nullptr && HasExtension(available, VK_KHR_MAINTENANCE_7_EXTENSION_NAME))
+	const char*   set   = std::getenv("KYTY_WEAVE_SECONDARIES");
+	const int64_t value = set != nullptr && *set != '\0' ? std::strtoll(set, nullptr, 10)
+	                                                      : LiveSwitch::BaseValueOf("weave_secondaries");
+	if (value != 1 || !Weave::Predicted()) return;
+	if (HasExtension(available, VK_KHR_MAINTENANCE_7_EXTENSION_NAME))
 		extensions.push_back(VK_KHR_MAINTENANCE_7_EXTENSION_NAME);
+	else
+		std::printf("Vulkan maintenance7 (KYTY_WEAVE_SECONDARIES): not offered by this device; the weave's strands replay\n");
 }
 
 // VK_NV_copy_memory_indirect for the upload prologues' copies (one command for a submission's, by device address).
