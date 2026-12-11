@@ -21,3 +21,14 @@ inline std::atomic<uint64_t> g_espera[2] {}; // (12-10z) cerrojo ocupado: [0] co
 	return f != nullptr && tc != nullptr && f(tc, direccion, out);
 }
 } // namespace SombrasPurasDestino
+
+// (12-11k, KYTY_SOMBRAS_HILO=1) Envio de una DCB del juego (AgcDriverSubmitDcb / MultiDcbs, hilo del juego): las listas de
+// sombras nativas cuyo ancla cae en [addr, addr + dw*4) fotografian ahi lo que el ancla relee (filas, PS, indices) para
+// medir si ya es definitivo al enviar. Nulo: nada.
+namespace SombrasPurasEnvio {
+using Fn = void (*)(uint64_t addr, uint32_t dw);
+inline std::atomic<Fn> g_fn {nullptr};
+inline void AlEnviar(const void* addr, uint32_t dw) {
+	if (const Fn f = g_fn.load(std::memory_order_acquire); f != nullptr) f(reinterpret_cast<uint64_t>(addr), dw);
+}
+} // namespace SombrasPurasEnvio

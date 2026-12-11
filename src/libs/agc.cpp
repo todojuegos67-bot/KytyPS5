@@ -168,6 +168,7 @@ struct RegisterDefaultsStorage {
 #include "libs/agcRegisterDefaults.inc"
 
 #include <fmt/format.h>
+#include "native/rn/rn-sombras-puras.h" // (12-11k)
 
 static constexpr uint32_t GRAPHICS_REGISTER_DEFAULTS_MAX_VERSION      = 13;
 static constexpr uint32_t GRAPHICS_REGISTER_DEFAULTS_FALLBACK_VERSION = 13;
@@ -4371,6 +4372,7 @@ int KYTY_SYSV_ABI AgcDriverSubmitDcb(const Packet* packet) {
 		DsCensoDcb::OnSubmit(reinterpret_cast<uint64_t>(__builtin_return_address(0)), packet, packet->addr, packet->dw_num);
 
 	CullNativoEnvio(packet->addr, packet->dw_num); // (cull-nativo paso 3)
+	SombrasPurasEnvio::AlEnviar(packet->addr, packet->dw_num); // (12-11k, KYTY_SOMBRAS_HILO=1: mide)
 	submit_dcb(packet->addr, packet->dw_num);
 
 	return OK;
@@ -4399,6 +4401,7 @@ int KYTY_SYSV_ABI AgcDriverSubmitMultiDcbs(uint32_t* const* dcb_gpu_addrs,
 
 		if (dcb != nullptr) {
 			CullNativoEnvio(dcb, size_in_dwords); // (cull-nativo paso 3)
+			SombrasPurasEnvio::AlEnviar(dcb, size_in_dwords); // (12-11k)
 			submit_dcb(dcb, size_in_dwords);
 		}
 	}
