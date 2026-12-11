@@ -279,6 +279,8 @@ bool CommandProcessor::WeaveStart() {
 	WeavePageChainsLine(RenderExecutor::WeavePageChains());
 	std::printf("Weave: KYTY_WEAVE_TOUCH_ONCE=%lld; =1 marks each buffer of a parcel used once\n",
 	            static_cast<long long>(LiveSwitch::Find("weave_touch_once", 0).load(std::memory_order_relaxed)));
+	std::printf("Weave: KYTY_WEAVE_REGION_EPOCHS=%lld; =1 reads each tracker region's CPU epoch once a strand test\n",
+	            static_cast<long long>(LiveSwitch::Find("weave_region_epochs", 0).load(std::memory_order_relaxed)));
 	return true;
 }
 

@@ -33,6 +33,13 @@ static std::atomic<int64_t>& WeaveTouchOnceSwitch() {
 	return value;
 }
 
+// KYTY_WEAVE_REGION_EPOCHS (live weave_region_epochs), off by default: the strand test reads a tracker region's CPU
+// epoch once.
+static std::atomic<int64_t>& WeaveRegionEpochsSwitch() {
+	static auto& value = LiveSwitch::Find("weave_region_epochs", 0);
+	return value;
+}
+
 // With page chains, the write-ring test's question of a parcel (`context`, its Weave::Result): whether a byte it read
 // lies in [first, last], by the pieces of the pages it read there.
 static bool WeaveChainsMeet(const void* context, uint64_t first, uint64_t last) {
@@ -640,12 +647,25 @@ void RenderExecutor::WeaveTest(uint32_t s) {
 	thread_local std::vector<Weave::ListRange> failing;
 	failing.clear();
 	uint32_t failing_first = UINT32_MAX;
+	// (KYTY_WEAVE_REGION_EPOCHS: a tracker region's CPU epoch read once a test, as the table path reads it once a
+	// lookup: it is the region's, so the ranges within one give the same. A range over several asks as before.)
+	const bool region_epochs = WeaveRegionEpochsSwitch().load(std::memory_order_relaxed) != 0;
+	std::array<std::pair<uint64_t, uint64_t>, 64> known;
+	if (region_epochs) known.fill({UINT64_MAX, 0});
+	const auto cpu_epoch = [&](uint64_t address, uint64_t size) {
+		const auto region = address / TRACKER_REGION_SIZE;
+		if (!region_epochs || region != (address + size - 1) / TRACKER_REGION_SIZE)
+			return cache.CpuModificationEpoch(address, size);
+		auto& slot = known[region % known.size()];
+		if (slot.first != region) slot = {region, cache.CpuModificationEpoch(address, size)};
+		return slot.second;
+	};
 	for (const auto& range: lists) {
 		if (range.kind == Weave::RangeKind::Ring || !held(range.first) || range.cpu_epoch == 0 ||
 		    range.end <= range.begin)
 			continue;
 		const auto size = range.end - range.begin;
-		const auto now  = cache.CpuModificationEpoch(range.begin, size);
+		const auto now  = cpu_epoch(range.begin, size);
 		if (now == range.cpu_epoch) continue;
 		if (!range_dirty(range.begin, size)) {
 			if (now == 0 && (keep & 2u) != 0) ++o.keep_pending; // (a protection queued: today's rule failed it)
