@@ -3777,8 +3777,8 @@ void Draw(float width, float height) {
 					         "Reescalado: dibuja el 3D a menos resolución y lo sube a la de la pantalla (más fps). DLSS: NVIDIA RTX. XeSS, FSR 3.1 y FSR 4: todas las gráficas (FSR 4: modelo de AMD con INT8, RTX 20 / RX 6000 o más nuevas; el 3D a 360 lineas como mínimo).");
 					Res3DChosen(&s, res_was, g_start_mode ? "lanzador" : "menu F2");
 					ImGui::BeginDisabled(!nvidia);
-					ChoiceRow("Modelo DLSS", true, kDlssPresets, kDlssPresetCount, s.dlss_preset,
-					          "Modelo de DLSS: K = DLSS 4, L y M = DLSS 4.5 (más nitidos, algo más lentos)");
+					ChoiceRow("Preset DLSS", true, kDlssPresets, kDlssPresetCount, s.dlss_preset,
+					          "Modelo de DLSS: auto (el de NVIDIA), K = DLSS 4, L y M = DLSS 4.5 (más nitidos, algo más lentos)");
 					ImGui::EndDisabled();
 					if (ChoiceRow("Nitidez", (s.sharpness == "auto") != (g_rt.launched.sharpness == "auto"), kSharpness, kSharpnessCount, s.sharpness,
 					              "Nitidez del reescalado (DLSS, XeSS, FSR 3.1 y FSR 4), aplicada a la resolución de la pantalla. Más alto: más nítido, pero puede marcar bordes y ruido."))
@@ -5016,8 +5016,8 @@ void LauncherImage(Settings& s) {
 		Res3DChosen(&s, res_was, "lanzador");
 	}
 	ImGui::BeginDisabled(!nvidia);
-	LChoice("Modelo DLSS", kDlssPresets, kDlssPresetCount, s.dlss_preset,
-	        nvidia ? "Modelo de DLSS: K = DLSS 4, L y M = DLSS 4.5 (más nitidos, algo más lentos)" : "Sin DLSS: tu gráfica no es NVIDIA.");
+	LChoice("Preset DLSS", kDlssPresets, kDlssPresetCount, s.dlss_preset,
+	        nvidia ? "Modelo de DLSS: auto (el de NVIDIA), K = DLSS 4, L y M = DLSS 4.5 (más nitidos, algo más lentos)" : "Sin DLSS: tu gráfica no es NVIDIA.");
 	ImGui::EndDisabled();
 	LChoice("Nitidez", kSharpness, kSharpnessCount, s.sharpness,
 	        "Nitidez del reescalado (DLSS, XeSS, FSR 3.1 y FSR 4), aplicada a la resolución de la pantalla. Más alto: más nítido, pero puede marcar bordes y ruido.");
@@ -8900,7 +8900,7 @@ void Sample(LogState& L,
 	std::string scale_label = kResModes[0].label;
 	for (int i = 0; i < kResModeCount; i++)
 		if (s.res == kResModes[i].id) scale_label = kResModes[i].label;
-	const int dlss_preset = s.dlss_preset == "K" ? 1 : s.dlss_preset == "L" ? 2 : s.dlss_preset == "M" ? 3 : 1;
+	const int dlss_preset = s.dlss_preset == "K" ? 1 : s.dlss_preset == "L" ? 2 : s.dlss_preset == "M" ? 3 : 0;
 #if defined(_WIN32)
 	if (nv.ok) {
 		unsigned int u[2] = {}, t = 0, clk = 0;
@@ -9131,8 +9131,8 @@ void Sample(LogState& L,
 			res = in_h != 0 ? Fmt("%dp %s %dp%s", in_h, arrow, out_h, ratio.c_str()) : Fmt("%s %dp", arrow, out_h);
 			if (kind == "DLSS") {
 				std::string pk = L.preset;
-				if (pk.empty()) pk = std::array<const char*, 4> {"K", "K", "L", "M"}[dlss_preset];
-				model = pk == "K" ? "K (Transformer, DLSS 4)" : pk == "L" ? "L (Transformer, DLSS 4.5)" : pk == "M" ? "M (Transformer, DLSS 4.5)" : pk;
+				if (pk.empty()) pk = std::array<const char*, 4> {"", "K", "L", "M"}[dlss_preset];
+				model = pk == "K" ? "K (Transformer, DLSS 4)" : pk == "L" ? "L (Transformer, DLSS 4.5)" : pk == "M" ? "M (Transformer, DLSS 4.5)" : pk.empty() ? "auto (NVIDIA)" : pk;
 				if (!L.dlss_ready && L.in_h == 0) model += " ...";
 			} else if (kind == "XeSS") model = L.xess_ver == "2.0.2" ? "XeSS 3.0.2" : !L.xess_ver.empty() ? "XeSS " + L.xess_ver : "XeSS";
 			else if (kind == "FSR") model = L.fsr_ver.empty() ? "FSR 3.1" : L.fsr_ver + " (AMD SDK 2.4)";

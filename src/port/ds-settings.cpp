@@ -73,9 +73,8 @@ const Choice kSimRam[]  = {{"real", "RAM: la real"}, {"8", "RAM: 8 GB"}, {"16", 
 const int    kSimRamCount  = 3;
 const Choice kSharpness[] = {{"auto", "Nitidez: auto"}, {"0", "Nitidez: 0"}, {"0.25", "Nitidez: 25%"}, {"0.5", "Nitidez: 50%"}, {"0.75", "Nitidez: 75%"}, {"1", "Nitidez: 100%"}};
 const int    kSharpnessCount = 6;
-// (12-11, el usuario) Solo los modelos K, L y M (auto y los demas "no valen nada"); LoadSettings migra el resto a K.
-const Choice kDlssPresets[] = {{"K", "Modelo K"}, {"L", "Modelo L"}, {"M", "Modelo M"}};
-const int    kDlssPresetCount = 3;
+const Choice kDlssPresets[] = {{"auto", "DLSS auto"}, {"K", "DLSS 4 (K)"}, {"L", "DLSS 4.5 (L)"}, {"M", "DLSS 4.5 (M)"}};
+const int    kDlssPresetCount = 4;
 const Choice kQualities[] = {{"ultra", "Ultra"}, {"standard", "Máximo"}, {"high", "Alto"}, {"low", "Medio"}, {"optimizado", "Optimizado"}, {"lowest", "Bajo"}}; // draw distance (LOD)
 const int    kQualityCount = 6;
 const Choice kTextureReduce[] = {{"completo", "Ultra (completas)"}, {"0", "Máximo"}, {"h", "Alto"}, {"1", "Medio"}, {"o", "Optimizado"}, {"2", "Bajo"}};
@@ -321,7 +320,6 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	str("reescalado", s->res);
 	str("nitidez", s->sharpness);
 	str("preset_dlss", s->dlss_preset);
-	if (s->dlss_preset != "K" && s->dlss_preset != "L" && s->dlss_preset != "M") s->dlss_preset = "K"; // (12-11) solo K/L/M
 	str("dlss5", s->dlss5);
 	boo("dlss5_no_oficial", s->dlss5_unsigned);
 	str("dlss5_intensidad", s->dlss5_strength);
@@ -1831,7 +1829,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		env.Set("KYTY_RES_UPSCALER", upscaler.empty() ? std::string("none") : std::string(res->id));
 	}
 	env.Remove("KYTY_UPSCALE");
-	if (upscaler == "dlss") env.Set("KYTY_DLSS_PRESET", s.dlss_preset == "L" || s.dlss_preset == "M" ? s.dlss_preset : std::string("K")); // (12-11) solo K/L/M
+	if (upscaler == "dlss" && s.dlss_preset != "auto" && !s.dlss_preset.empty()) env.Set("KYTY_DLSS_PRESET", s.dlss_preset);
 	if (upscaler == "fsr4" && res->fsr4_preset != nullptr) env.Set("KYTY_FSR4_PRESET", res->fsr4_preset); // (run-windows -Fsr4Preset)
 	if (!s.aspect.empty() && s.aspect != "16:9") env.Set("KYTY_RENDER_ASPECT", s.aspect);
 	// -ForceMode performance (10-25: 4K no longer forces the cinematic mode: it held the game at 30 real).

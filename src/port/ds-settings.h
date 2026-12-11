@@ -148,7 +148,7 @@ struct Settings {
 	// [Reescalado]
 	std::string res = "nativo";
 	std::string sharpness = "auto";
-	std::string dlss_preset = "K"; // (12-11) solo K, L o M
+	std::string dlss_preset = "auto";
 	// (ds-pc-port10) dlss5: DLSS 5 0 No, 1 Suave, 2 Medio, 3 Fuerte (NVIDIA RTX and the user's own nvngx_dlssnr.dll beside
 	// "Demon's Souls.exe"); dlss5_no_oficial: 1 loads an nvngx_dlssnr.dll not signed by NVIDIA (KYTY_DLSS_NR_UNSIGNED=1).
 	std::string dlss5 = "0";

@@ -1503,7 +1503,7 @@ bool DlssEvaluate(VkCommandBuffer command, const VulkanImage& color, vk::ImageVi
 		preset_seen[slot] = pg;
 		if (set_render[slot].width != 0) {
 			std::printf("[reescalado-vivo] DLSS modelo %s: opciones de nuevo (Streamline rehace el feature de NGX), historia reiniciada\n",
-			            std::getenv("KYTY_DLSS_PRESET") != nullptr && *std::getenv("KYTY_DLSS_PRESET") != '\0' ? std::getenv("KYTY_DLSS_PRESET") : "K");
+			            std::getenv("KYTY_DLSS_PRESET") != nullptr && *std::getenv("KYTY_DLSS_PRESET") != '\0' ? std::getenv("KYTY_DLSS_PRESET") : "auto");
 			std::fflush(stdout);
 			set_render[slot] = {};
 		}
@@ -1527,11 +1527,11 @@ bool DlssEvaluate(VkCommandBuffer command, const VulkanImage& color, vk::ImageVi
 		options.outputHeight    = upscale.height;
 		options.colorBuffersHDR = sl::Boolean::eTrue;
 		options.useAutoExposure = sl::Boolean::eTrue;
-		// KYTY_DLSS_PRESET=K (DLSS 4, transformer), L or M (DLSS 4.5); default K.
-		// (12-11, el usuario) Solo K, L y M; cualquier otro valor (o ninguno) = K.
-		sl::DLSSPreset preset = sl::DLSSPreset::ePresetK;
+		// KYTY_DLSS_PRESET=K (DLSS 4, transformer), L or M (DLSS 4.5), J; default: NVIDIA's choice per mode.
+		sl::DLSSPreset preset = sl::DLSSPreset::eDefault;
 		if (const char* text = std::getenv("KYTY_DLSS_PRESET"); text != nullptr && *text != '\0') {
 			switch (*text) {
+				case 'J': case 'j': preset = sl::DLSSPreset::ePresetJ; break;
 				case 'K': case 'k': preset = sl::DLSSPreset::ePresetK; break;
 				case 'L': case 'l': preset = sl::DLSSPreset::ePresetL; break;
 				case 'M': case 'm': preset = sl::DLSSPreset::ePresetM; break;
@@ -3705,12 +3705,12 @@ void SetUpscalerLive(int kind) {
 // (reescalado-vivo 3) Ver frame-gen.h. The letter goes in KYTY_DLSS_PRESET (read where DLSS's options are set); the
 // generation makes the next upscale set them again.
 void SetDlssPresetLive(const char* preset) {
-	// (12-11) Solo K, L o M; cualquier otro valor = K.
-	const char* letter = preset != nullptr && (std::strcmp(preset, "L") == 0 || std::strcmp(preset, "M") == 0) ? preset : "K";
+	const bool auto_pick = preset == nullptr || *preset == '\0' || std::strcmp(preset, "auto") == 0;
 #ifdef _WIN32
-	_putenv_s("KYTY_DLSS_PRESET", letter);
+	_putenv_s("KYTY_DLSS_PRESET", auto_pick ? "" : preset);
 #else
-	setenv("KYTY_DLSS_PRESET", letter, 1);
+	if (auto_pick) unsetenv("KYTY_DLSS_PRESET");
+	else setenv("KYTY_DLSS_PRESET", preset, 1);
 #endif
 	g_dlss_preset_gen.fetch_add(1, std::memory_order_release);
 }
@@ -3933,7 +3933,7 @@ static bool UpscaleStreamline(vk::CommandBuffer command, const UpscaleInputs& in
 			const char* p = std::getenv("KYTY_DLSS_PRESET");
 			std::printf("[reescalado-vivo] DLSS modelo %s: opciones de nuevo con el tamano %ux%u (Streamline rehace el feature de "
 			            "NGX), historia reiniciada 2 fotogramas\n",
-			            p != nullptr && *p != '\0' ? p : "K", options_render.width, options_render.height);
+			            p != nullptr && *p != '\0' ? p : "auto", options_render.width, options_render.height);
 			std::fflush(stdout);
 			options_render = {}, options_output = {};
 			size_fresh     = 2;
@@ -4018,11 +4018,9 @@ static bool UpscaleStreamline(vk::CommandBuffer command, const UpscaleInputs& in
 		}
 		options.colorBuffersHDR = sl::Boolean::eTrue; // (the game's linear HDR scene, before its tone mapping)
 		options.useAutoExposure = sl::Boolean::eTrue;
-		// (12-11, el usuario) Solo los modelos K, L y M para todos los modos de calidad; otro valor o ninguno = K.
-		{
-			const char* preset = std::getenv("KYTY_DLSS_PRESET");
-			const char  c      = preset != nullptr ? static_cast<char>(*preset & ~0x20) : 'K';
-			const auto  value  = c == 'L' ? sl::DLSSPreset::ePresetL : c == 'M' ? sl::DLSSPreset::ePresetM : sl::DLSSPreset::ePresetK;
+		// KYTY_DLSS_PRESET=<letter> (a test): that DLSS model for every mode instead of the mode's default.
+		if (const char* preset = std::getenv("KYTY_DLSS_PRESET"); preset != nullptr && *preset >= 'A' && *preset <= 'O') {
+			const auto value = static_cast<sl::DLSSPreset>(*preset - 'A' + 1);
 			options.dlaaPreset = options.qualityPreset = options.balancedPreset = options.performancePreset =
 			    options.ultraPerformancePreset = options.ultraQualityPreset = value;
 		}
