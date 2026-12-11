@@ -130,6 +130,9 @@ static bool NativoLimpio() {
 static std::atomic<uint64_t> g_limpio_skin {0}, g_limpio_anim {0};
 static std::atomic<uint64_t> g_filas_ancla[2] {}, g_ps_ancla[2] {}, g_est_cache[2] {};
 // (12-11f) KYTY_SOMBRAS_ESTATICA_CACHE (con LIMPIO; 1 por defecto): estaticas con vertices/indices de la cache del emulador
+static std::atomic<uint64_t> g_fade_ancla[2] {}, g_rango_ancla[2] {}, g_ib_ancla[2] {};
+// (12-11g) true si el fundido del PS esta ENCENDIDO ahora (el juego descarta / trama: el nativo de solo profundidad no vale)
+static bool FadeAhora(uint8_t k, uint64_t a, bool& ok);
 static bool EstaticaCache() {
 	static const bool on = [] { const char* v = std::getenv("KYTY_SOMBRAS_ESTATICA_CACHE"); return NativoLimpio() && (v == nullptr || v[0] != '0'); }();
 	return on;
@@ -1197,6 +1200,9 @@ struct Dib {
 	uint64_t     ps_pk[6] {};   //  f[0..11] en el ancla (PsParams)
 	uint64_t     ps_cam = 0;
 	uint64_t     e_vb = 0, e_vbytes = 0, e_ib = 0, e_ibytes = 0; // (12-11f) estatica: vertices e indices en la RAM del juego
+	uint8_t      fade = 0;    // (12-11g) PS de fundido APAGADO al anotar (solo profundidad): 1 instancia +152, 2 [3]+0x28,
+	uint64_t     fade_a = 0;  //  3 [3]+0x2c, 4 +0x28 o tope +0x54 >= 1, 5 +0x28 o tope +0x5c >= 2; se mira OTRA VEZ en el ancla
+	uint64_t     drw = 0, cmesh = 0; // (12-11g) para releer inicio/cuenta e indices en el ancla
 };
 // (12-09h) Una textura (T# + S#) que muestrea algun draw de la cascada: buscada una vez por cascada, FIJADA en la cache
 // (SombrasTex::Buscar) hasta que la lista se recicla; su vista se crea al grabar.
@@ -1707,6 +1713,8 @@ bool PsPuedeRuido(const PsTex& pt) {
 }
 
 bool AnotarDraw(Cas& s, uint64_t e) {
+	uint8_t  fade_k = 0; // (12-11g) fundido del PS apagado al anotar (ver Dib::fade)
+	uint64_t fade_a = 0;
 	Cuenta&    k   = g_c[s.c];
 	const auto mal = [&](Motivo m) {
 		t_mot = m;
@@ -1921,6 +1929,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 			pk[np++] = x & M48;
 		}
 		bool activo = tx < 0;
+		fade_k = 0, fade_a = 0;
 		if (tx >= 0) {
 			// (12-09h) PS que muestrea: sus datos al final (con la malla ya resuelta: lo que fija va a la lista)
 		} else if (cp == CPsFInst) {
@@ -1933,6 +1942,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 				return malps(PmDatos);
 			}
 			activo = g != 0;
+			fade_k = 1, fade_a = (pv[0] | (uint64_t {pv[1] & 0xffffu} << 32u)) + 152u;
 		} else {
 			// (c490792e / 35152e90: s_cmp_lg_u32 0, [3]+0x28; a6f0b136 / 7b39ef45: [3]+0x2c; 35152e90 ademas v_cmp_le 1.0, [3]+0x54)
 			uint32_t g = 0;
@@ -1944,11 +1954,13 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 				return malps(PmDatos);
 			}
 			activo = g != 0 || (cp == CPsFTope && 1.0f <= tope) || (cp == CPsFTope2 && tope >= 2.0f); // (todo muerto: al juego)
+			fade_k   = cp == CPsFTope ? 4 : cp == CPsFTope2 ? 5 : cp == CPsFObj2C ? 3 : 2;
+			fade_a   = pk[3];
 		}
 		if (activo && tx < 0 && v2 < 0 && (cp == CPsFObj28 || cp == CPsFObj2C)) {
 			// (12-10m) fundido por objeto ENCENDIDO: gpu_rn_sombras_ps.frag bit 1 (TF), con su VS de rel y UV; si no, al juego
 			const int tf = TexDe(ph, pdw);
-			if (tf >= 0 && np >= 6 && ParCompatible(vh, kPsTex[tf].tipo)) tx = tf, activo = false;
+			if (tf >= 0 && np >= 6 && ParCompatible(vh, kPsTex[tf].tipo)) tx = tf, activo = false, fade_k = 0; // (TF: lo relee PsParams)
 		}
 		if (activo) {
 			k.ps_fundido_activo.fetch_add(1, std::memory_order_relaxed);
@@ -1993,6 +2005,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 	// 0x26d4008) segundo argumento = index_offset, edx = +0x3c tercero = index_count (agc.cpp: PM4 [2] offset, [3] count).
 	// Antes se leia al reves: las submallas con inicio 0 salian como "cuenta 0" (sin dibujar: SOMBRA QUE FALTA) y las
 	// demas dibujaban otro rango de indices (SOMBRA MAL).
+	d.drw = drw, d.cmesh = cmesh, d.fade = fade_k, d.fade_a = fade_a;
 	if (!Lee(iv1, cmesh + 8 + 4) || !Lee(d.inicio, drw + 0x38) || !Lee(d.cuenta, drw + 0x3c)) {
 		g_c[s.c].indices_cuenta.fetch_add(1, std::memory_order_relaxed);
 		return mal(MIndice);
@@ -2579,6 +2592,16 @@ void Leer() {
 }
 } // namespace Ver
 
+static bool FadeAhora(uint8_t k, uint64_t a, bool& ok) {
+	uint32_t g = 0;
+	float    tope = 0.0f;
+	ok = true;
+	if (k == 1) return (ok = Lee(g, a)) && g != 0;
+	if (!Lee(g, a + (k == 3 ? 0x2cu : 0x28u))) return ok = false, false;
+	if (k == 4) return g != 0 || ((ok = Lee(tope, a + 0x54u)) && 1.0f <= tope);
+	if (k == 5) return g != 0 || ((ok = Lee(tope, a + 0x5cu)) && tope >= 2.0f);
+	return g != 0;
+}
 struct Tarde {
 	std::vector<Dib>                   dib;
 	std::vector<VkDescriptorImageInfo> ii; // (2 por draw: ruido y alfa, si muestrea)
@@ -2629,6 +2652,35 @@ bool GrabarTarde(void* p, VkCommandBuffer cb) {
 				const bool cambio = std::memcmp(f, &d.push[16], sizeof(f)) != 0;
 				g_ps_ancla[cambio ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
 				std::memcpy(&d.push[16], f, sizeof(f));
+			}
+		}
+		if (d.fade != 0) { // (12-11g) fundido encendido AHORA: el juego lo trama/descarta; sin PS no se puede igualar: no se dibuja
+			bool       ok = false;
+			const bool on = FadeAhora(d.fade, d.fade_a, ok);
+			g_fade_ancla[on || !ok ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+			if (on || !ok) {
+				d.vb = VK_NULL_HANDLE;
+				continue;
+			}
+		}
+		if (d.drw != 0) { // (12-11g) rango de indices de AHORA
+			uint32_t ini = 0, cue = 0;
+			if (Lee(ini, d.drw + 0x38) && Lee(cue, d.drw + 0x3c)) {
+				const bool cambio = ini != d.inicio || cue != d.cuenta;
+				g_rango_ancla[cambio ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+				if (cambio && (uint64_t {ini} + cue) * d.isz > d.e_ibytes && d.e_ibytes != 0) {
+					d.vb = VK_NULL_HANDLE; // (fuera del bloque de indices conocido: no se dibuja)
+					continue;
+				}
+				d.inicio = ini, d.cuenta = cue;
+			}
+		}
+		if (d.cmesh != 0 && d.e_ib != 0) { // (12-11g) base de indices de AHORA
+			uint32_t i0 = 0, i1 = 0;
+			if (Lee(i0, d.cmesh + 8) && Lee(i1, d.cmesh + 12)) {
+				const uint64_t ib = uint64_t {i0} | (uint64_t {i1 & 0xffffu} << 32u);
+				g_ib_ancla[ib != d.e_ib ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+				d.e_ib = ib;
 			}
 		}
 		if (d.t_base == 0 && d.e_vb != 0 && d.e_ib != 0 && EstaticaCache()) {
@@ -3284,6 +3336,11 @@ void Informe() {
 		std::printf("[sombras-puras] (12-11d) filas de instancia releidas en el ancla: iguales %llu, CAMBIADAS desde el gancho %llu "
 		            "(cambiadas = el juego reescribio la fila entre su job y el draw: antes el nativo usaba la vieja)\n",
 		            static_cast<unsigned long long>(g_filas_ancla[0].load()), static_cast<unsigned long long>(g_filas_ancla[1].load()));
+		std::printf("[sombras-puras] (12-11g) releido en el ancla: fundido del PS apagado %llu / ENCENDIDO (no se dibuja) %llu | "
+		            "rango de indices igual %llu / CAMBIADO %llu | base de indices igual %llu / CAMBIADA %llu\n",
+		            static_cast<unsigned long long>(g_fade_ancla[0].load()), static_cast<unsigned long long>(g_fade_ancla[1].load()),
+		            static_cast<unsigned long long>(g_rango_ancla[0].load()), static_cast<unsigned long long>(g_rango_ancla[1].load()),
+		            static_cast<unsigned long long>(g_ib_ancla[0].load()), static_cast<unsigned long long>(g_ib_ancla[1].load()));
 		std::printf("[sombras-puras] (12-11f) estaticas con vertices/indices de la cache del emulador en el ancla: %llu, sin resolver "
 		            "(quedan con MallasPuras) %llu\n",
 		            static_cast<unsigned long long>(g_est_cache[0].load()), static_cast<unsigned long long>(g_est_cache[1].load()));
