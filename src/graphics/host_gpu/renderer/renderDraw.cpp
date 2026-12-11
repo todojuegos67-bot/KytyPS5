@@ -123,6 +123,56 @@
 #include "local/ab-interruptores.h" // (render-nativo F6g: KYTY_BLOQUES_JUNTOS_AB)
 
 // (arranque-ligero 2) pipelineCache.cpp: the graphics pipelines made before play.
+
+// (SOMBRA-CAIDA) ver la llamada en el enlace de la profundidad. Coste con la variable sin poner: un bool estatico.
+static void SombraCaidaDraw(uint64_t addr, uint32_t layer, uint32_t w, uint32_t h, bool clear) {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_SOMBRA_CAIDA");
+		const bool  r = v != nullptr && v[0] == '1';
+		std::printf("[sombra-caida] %s (KYTY_SOMBRA_CAIDA=1 lo enciende: avisa del fotograma en que una cascada/sombra "
+		            "pierde mas de la mitad de sus draws)\n", r ? "encendido" : "apagado");
+		std::fflush(stdout);
+		return r;
+	}();
+	if (!on || w != h || w < 1024) return;
+	struct E {
+		uint32_t n = 0, clears = 0;
+		double   media = 0.0;
+		uint32_t vistos = 0;
+	};
+	static std::mutex                        mu;
+	static std::unordered_map<uint64_t, E>   mapa;
+	static uint64_t                          flip_actual = 0;
+	static uint32_t                          avisos      = 0;
+	static const auto                        t0          = std::chrono::steady_clock::now();
+	const uint64_t flip = LiveControl::g_flips.load(std::memory_order_relaxed);
+	std::scoped_lock lk {mu};
+	if (flip != flip_actual) {
+		const bool seguido = flip == flip_actual + 1;
+		for (auto& [k, e]: mapa) {
+			if (seguido && e.vistos >= 30 && e.media >= 20.0 && e.n < e.media * 0.5 && avisos < 400) {
+				avisos++;
+				const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+				std::printf("[sombra-caida] flip %llu (t=%.3f s desde el primer draw de sombra): 0x%llx capa %u: %u draws "
+				            "(media %.1f), limpiezas %u\n",
+				            static_cast<unsigned long long>(flip_actual), ms / 1000.0, static_cast<unsigned long long>(k >> 12u),
+				            static_cast<uint32_t>(k & 0xfffu), e.n, e.media, e.clears);
+				std::fflush(stdout);
+			}
+			if (seguido) {
+				e.media = e.vistos == 0 ? e.n : e.media * 0.9 + e.n * 0.1;
+				e.vistos++;
+			}
+			e.n = 0;
+			e.clears = 0;
+		}
+		flip_actual = flip;
+	}
+	auto& e = mapa[(addr << 12u) | (layer & 0xfffu)];
+	e.n++;
+	if (clear) e.clears++;
+}
+
 extern std::atomic<uint64_t> g_kyty_ligero_precreados;
 
 namespace Libs::Graphics {
@@ -1025,6 +1075,12 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 				std::fflush(stdout);
 			}
 		}
+		// (SOMBRA-CAIDA, KYTY_SOMBRA_CAIDA=1, apagado por defecto: solo mide) Draws por fotograma en cada objetivo de
+		// profundidad cuadrado >= 1024 (cascadas del sol / sombras de focos), por direccion y capa. Un fotograma en el que
+		// uno cae a menos de la mitad de su media (o a 0) sale como [sombra-caida] con el flip y la hora: el siguiente
+		// video con un parpadeo de sombra de un fotograma se cruza con esta linea.
+		SombraCaidaDraw(image.info.data.address, depth.desc.view_info.base_layer, depth.desc.info.extent.width,
+		                depth.desc.info.extent.height, depth.depth_clear_enable || depth_meta_clear);
 		if (image.info.resources.layers >= 6) {
 			ShadowPoolTrace::DepthBind(ShadowPoolTrace::Find(image.info.data.address, image.info.resources.layers,
 			                                                 image.info.extent.width, image.info.extent.height),
