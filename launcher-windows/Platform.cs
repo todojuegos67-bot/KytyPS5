@@ -472,8 +472,7 @@ static class Native {
 	static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool result);
 
 	// `exe arguments` started outside the job this process is in: Steam counts a game as running while a process of its
-	// job lasts (issue #217). Broken away from the job where it allows that, else made by WMI's provider host
-	// (Win32_Process.Create), which is in no job. How it started (for the log), or null.
+	// job lasts (issue #217). Broken away from the job where it allows that. How it started, or why not (for the log).
 	public static string StartOutsideJob(string exe, string arguments) {
 		const uint CreateBreakawayFromJob = 0x01000000;
 		var line = "\"" + exe + "\" " + arguments;
@@ -487,16 +486,8 @@ static class Native {
 			CloseHandle(information.hProcess);
 			return inJob ? "broken away from the game's job" : "started (the launcher was in no job)";
 		}
-		var refused = Marshal.GetLastWin32Error();
-		try {
-			using (var processes = new System.Management.ManagementClass("Win32_Process")) {
-				var result = processes.InvokeMethod("Create", new object[] { line, null, null, null });
-				if (Convert.ToInt32(result, System.Globalization.CultureInfo.InvariantCulture) == 0)
-					return "started by WMI (the job refused a break-away: error " + refused + ")";
-			}
-		} catch (Exception) {
-		}
-		return null;
+		return "could not be started (" + (inJob ? "the job refused a break-away: " : "") + "error " +
+		       Marshal.GetLastWin32Error() + ")";
 	}
 
 	[DllImport("kernel32.dll", SetLastError = true)]

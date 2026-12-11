@@ -76,7 +76,7 @@ public partial class App : Application {
 							var how = Native.StartOutsideJob(System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName,
 								"--refocus " + focus + " " + parent + " " +
 								System.Diagnostics.Process.GetCurrentProcess().Id.ToString(System.Globalization.CultureInfo.InvariantCulture));
-							AppendToGameLog(context, "Focus (launcher): the helper for Big Picture " + (how ?? "could not be started"));
+							AppendToGameLog(context, "Focus (launcher): the helper for Big Picture " + (how));
 						}
 						var code = process.ExitCode;
 						Dispatcher.BeginInvoke(new Action(() => Shutdown(code)));
