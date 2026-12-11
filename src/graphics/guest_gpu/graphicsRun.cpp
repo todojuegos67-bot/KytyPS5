@@ -2539,6 +2539,19 @@ void CommandProcessor::ProcessPm4Loop(Pm4Execution& execution, size_t stop_depth
 					    log);
 				}
 			}
+			// KYTY_WEAVE_DRAW_INDIRECT: in the weave's loop, a draw of vertices of GPU-written arguments as a table draw
+			// (the normal path stores the pair's state, as for an auto draw).
+			if constexpr (kWeave)
+				if (packet_header == 0xc0032400u && !GraphicsRunDebugDumpEnabled() &&
+				    WeaveDrawIndirectSwitch().load(std::memory_order_relaxed) != 0) {
+					const auto consumed = WeaveIndirectDraw({packet, remaining_dw});
+					if (consumed) {
+						execution.m_buffer_stack[buffer_index].offset_dw += consumed;
+						execution.m_made_progress = true;
+						GetScheduler().CompleteDraws(1);
+						continue;
+					}
+				}
 		}
 		// KYTY_WEAVE: a draw of the open parcel that a handler makes is watched: if it changes the registers, the
 		// parcel closes (weave-order.inc).

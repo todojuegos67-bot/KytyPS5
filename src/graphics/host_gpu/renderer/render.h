@@ -437,6 +437,9 @@ public:
 		uint32_t instance_count = 1;
 		bool     indexed        = true;
 		bool     indirect       = false;
+		// KYTY_WEAVE_DRAW_INDIRECT: a draw of vertices whose one VkDrawIndirectCommand the GPU reads at this guest
+		// address (as DrawAutoArgs::gpu_args, a count of 1); 0 none.
+		uint64_t gpu_args = 0;
 	};
 	// KYTY_SPEC_DRAW_INDIRECT_VERIFY: the arguments the last `indirect` table draw read (TableDraw): its buffer (identity
 	// only), offset, stride and count; `copy`: a host-visible ring's copy of the bytes, `copied` them.

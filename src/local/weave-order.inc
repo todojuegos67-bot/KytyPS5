@@ -41,6 +41,16 @@ struct WeaveOrder {
 };
 WeaveOrder g_weave_order;
 
+// KYTY_WEAVE_DRAW_INDIRECT (live weave_draw_indirect), off by default: 1, in the weave's loop the GPU thread offers a
+// DRAW_INDIRECT the normal path would draw from GPU-written arguments (TryGpuIndirectDraw's route) to the table path,
+// which draws it by vkCmdDrawIndirect of its one 16-byte record (WeaveIndirectDraw, TableDraw); 2, the same with the
+// record's buffer and offset checked against a fresh lookup at every such draw (a difference counted, that draw the
+// normal way). The packet stays an ender for the reader: workers never make it.
+static std::atomic<int64_t>& WeaveDrawIndirectSwitch() {
+	static auto& value = LiveSwitch::Find("weave_draw_indirect", 0);
+	return value;
+}
+
 [[nodiscard]] int64_t WeaveNowNs() {
 	return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
 	    .count();
@@ -297,7 +307,56 @@ bool CommandProcessor::WeaveStart() {
 	WeaveSwitchLine("KYTY_WEAVE_TURN_LISTS", "weave_turn_lists",
 	                "=2 a marked part's layouts walk the worker's events (with KYTY_WEAVE_TURN_CUTS bit 4), =4 the events "
 	                "compared with the marks and today's loop run");
+	WeaveSwitchLine("KYTY_WEAVE_DRAW_INDIRECT", "weave_draw_indirect",
+	                "=1 the GPU thread's DRAW_INDIRECT of GPU-written arguments a table draw, =2 its record's buffer "
+	                "checked");
 	return true;
+}
+
+uint32_t CommandProcessor::WeaveIndirectDraw(std::span<const uint32_t> packet) {
+	using Prospero::PrimitiveType;
+	// What CpOpDrawIndirect and DrawIndirect take as a draw of vertices (0xc0032400, draw initiator 2, an argument
+	// base), of a type drawn as it is, a triangle list or strip.
+	const auto primitive = m_ucfg.GetPrimType();
+	if (packet.size() < 5 || packet[0] != 0xc0032400u || (packet[4] & ~0x20u) != 2u ||
+	    m_draw_indirect_args_base_addr == 0 || FrameCapture::Active() || XprCapture::Enabled() ||
+	    (primitive != PrimitiveType::kTriList && primitive != PrimitiveType::kTriStrip))
+		return 0;
+	// The normal path's route (TryGpuIndirectDraw, a count of 1): a mapped record the GPU wrote, none of it an image's,
+	// is drawn from GPU arguments; any other is read on the CPU, which sets the instance count: its handler's.
+	const uint64_t args      = m_draw_indirect_args_base_addr + packet[1];
+	constexpr auto bytes     = uint64_t {sizeof(DrawIndirectArgs)};
+	auto&          resources = GetGpuResources();
+	if ((args & 3u) != 0 || !resources.IsMapped(args, bytes) || !resources.GetBufferCache().HasGpuDirtyBytes(args, bytes) ||
+	    resources.GetTextureCache().IsRegionGpuModified(args, bytes))
+		return LiveCounters::Add(LiveCounters::WeaveIndirectCpu), 0u;
+	CheckBuffer();
+	// KYTY_RENDER_ASPECT: the HUD as DrawIndexAuto places this draw (a vertex count of 1, as TryGpuIndirectDraw gives
+	// it); a draw over several of its areas goes the normal way.
+	HudAnchor::NoteMenuDraw(m_sh_ctx.GetVs(), m_sh_ctx.GetPs());
+	const auto hud = HudAnchor::Split(HudAnchor::Classify(m_ctx, m_sh_ctx.GetVs(), m_ucfg.GetIndexOffset(), 1, primitive));
+	if (hud.Several()) return LiveCounters::Add(LiveCounters::WeaveIndirectRefused), 0u;
+	std::optional<HudAnchor::Scope>        anchor;
+	std::optional<HudAnchor::StretchScope> widen;
+	std::optional<HudAnchor::ScaleScope>   scaled;
+	if (hud.Single()) {
+		anchor.emplace(m_ctx, m_sh_ctx.GetPs(), static_cast<uint32_t>(std::countr_zero(hud.areas)), false);
+	} else if (hud.marker) {
+		anchor.emplace(m_ctx, m_sh_ctx.GetPs(), HudAnchor::MarkerArea, false);
+	} else {
+		HudAnchor::RestoreMask(m_sh_ctx.GetPs());
+		if (HudAnchor::Stretched(m_ctx)) widen.emplace(m_ctx, m_sh_ctx.GetPs());
+		else if (HudAnchor::Scaled(m_ctx, m_sh_ctx.GetVs(), m_sh_ctx.GetPs())) scaled.emplace(m_ctx, m_sh_ctx.GetPs());
+	}
+	RenderExecutor::NativeXprDirectDraw draw;
+	draw.index_count    = 1;
+	draw.instance_count = 1;
+	draw.indexed        = false;
+	draw.gpu_args       = args;
+	if (!m_renderer.GetRenderExecutor().NativeXprTry(CurrentBuffer(), false, {}, 0, 0, vk::IndexType::eUint16, &draw))
+		return LiveCounters::Add(LiveCounters::WeaveIndirectRefused), 0u;
+	LiveCounters::Add(LiveCounters::WeaveIndirectTables);
+	return 5;
 }
 
 void CommandProcessor::WeaveSubmission(uint64_t sequence) {

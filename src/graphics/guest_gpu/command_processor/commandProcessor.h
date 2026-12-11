@@ -328,6 +328,9 @@ private:
 	[[nodiscard]] bool WeaveCopyBefore(const Pm4Execution& execution);
 	void               WeaveCopyAfter();
 	[[nodiscard]] bool WeaveCopiesOf(const Weave::Parcel& parcel, std::vector<std::pair<uint64_t, uint64_t>>& passed);
+	// KYTY_WEAVE_DRAW_INDIRECT (weave-order.inc): the GPU thread's DRAW_INDIRECT (0xc0032400) of GPU-written arguments
+	// as a table draw; the dwords taken, or 0 (its handler makes it).
+	[[nodiscard]] uint32_t WeaveIndirectDraw(std::span<const uint32_t> packet);
 	// Weave: end of the reader and the GPU thread's order
 	void SuspendPm4();
 	// SaveStateTo's and CopyStateFrom's members, either way (graphicsRun.cpp): every CommandProcessorState member, a list

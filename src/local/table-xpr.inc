@@ -4356,6 +4356,26 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		});
 		if (indices.first == nullptr) return TableResult::Native;
 	}
+	// KYTY_WEAVE_DRAW_INDIRECT: a draw of vertices whose one record the GPU reads (NativeXprDirectDraw::gpu_args), the
+	// GPU thread's: its buffer obtained as a run's arguments are (KYTY_ARGS_UPLOAD's preparation acts on none the GPU
+	// wrote). At 2 a fresh lookup, the normal path's bind (ObtainBuffer), checked against it: another buffer or offset
+	// is counted and the draw goes the normal way.
+	std::pair<Buffer*, uint64_t> gpu_record {};
+	if constexpr (!P::worker)
+		if (direct != nullptr && direct->gpu_args != 0) {
+			static_assert(sizeof(vk::DrawIndirectCommand) == 16);
+			const uint64_t record = direct->gpu_args;
+			gpu_record            = obtain(table.args, record, sizeof(vk::DrawIndirectCommand),
+			                               [&] { buffer_cache.EnsureArgsContents(record, sizeof(vk::DrawIndirectCommand)); });
+			if (gpu_record.first == nullptr) return TableResult::Native;
+			static auto& draw_indirect = LiveSwitch::Find("weave_draw_indirect", 0); // (weave-order.inc's)
+			if (draw_indirect.load(std::memory_order_relaxed) == 2) {
+				LiveCounters::Add(LiveCounters::WeaveIndirectVerified);
+				const auto fresh = buffer_cache.ObtainBuffer(record, sizeof(vk::DrawIndirectCommand), false);
+				if (fresh.first != gpu_record.first || fresh.second != gpu_record.second)
+					return LiveCounters::Add(LiveCounters::WeaveIndirectMismatch), TableResult::Native;
+			}
+		}
 	if (buffer_cache.RegistrationEpoch() != registration &&
 	    (spec_state == nullptr || !TableWorkerKeepsMoved(*spec_state, buffer_cache, registration)))
 		return TableAdd<P>(LiveCounters::TableRegistered), TableResult::Native;
@@ -4527,6 +4547,8 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		if (indexed)
 			vk_buffer.drawIndexed(direct->index_count, direct->instance_count, 0, static_cast<int32_t>(vertex_offset),
 			                      first_instance);
+		else if (gpu_record.first != nullptr) // (KYTY_WEAVE_DRAW_INDIRECT: first vertex and instance from the record)
+			vk_buffer.drawIndirect(gpu_record.first->Handle(), gpu_record.second, 1, sizeof(vk::DrawIndirectCommand));
 		else
 			vk_buffer.draw(direct->index_count, direct->instance_count, vertex_offset, first_instance);
 	}
