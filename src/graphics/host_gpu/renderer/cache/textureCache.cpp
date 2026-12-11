@@ -11364,7 +11364,13 @@ void TextureCache::RunGarbageCollector() {
 	// presupuesto de [vram], una tanda que suelta lo no usado en >= 600 fotogramas (300 si se pasa del presupuesto) hasta
 	// el 85 %, en pasadas pequenas (40 por fotograma, VaciadoMiBps), nunca lo protegido (sombras/destinos/profundidad/GPU,
 	// GcProtegida) ni lo del fotograma actual. Sobre el presupuesto, lo re-subido hace < 60 s tambien puede salir.
-	static const bool vaciado_on = [] { const char* v = std::getenv("KYTY_VRAM_VACIADO"); return v != nullptr && v[0] == '1'; }();
+	static const bool vaciado_on = [] {
+		const char* v  = std::getenv("KYTY_VRAM_VACIADO");
+		const bool  on = v != nullptr && v[0] == '1';
+		std::printf("[vram-modo] vaciado periodico: %s (KYTY_VRAM_VACIADO=%s)\n", on ? "ENCENDIDO" : "apagado", v != nullptr ? v : "(sin poner)");
+		std::fflush(stdout);
+		return on;
+	}();
 	constexpr uint64_t VaciadoCadaMs = 45000, VaciadoMiBps = 64, VaciadoMaxMs = 8000;
 	static uint64_t vac_ultimo_ms = 0, vac_inicio_ms = 0, vac_uso0 = 0, vac_ev0 = 0, vac_n = 0, vac_total = 0, vac_last_tok_ms = 0;
 	static double   vac_tokens = 0.0;

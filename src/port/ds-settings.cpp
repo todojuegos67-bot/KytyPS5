@@ -2156,6 +2156,14 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// reflections on, ours replaces it (needs KYTY_RT_REFLECTIONS_GUIDE=0: the guide is that SSR). Off unless set.
 	if (demons && env.Get("KYTY_DS_SSR_OFF") == "1")
 		env.AppendConvars("r_ssrEnableOverrides=true;r_ssrMaxIterations=1;r_ssrMaxRayLength=0.01;r_ssrCutoffDistance=0.01");
+	// (VRAM-VACIADO, 12-10) Optimizado 16 GB / 8 GB: vaciado periodico de la VRAM (textureCache.cpp); KYTY_VRAM_VACIADO=0 a mano lo apaga.
+	// (12-11) Fuera del bloque "!s.pure_game": log 20261211-004505-717 (sin-tirones con juego_original) no tenia ni el
+	// vaciado ni r_projectedDecalEnable=false: ese bloque no corria y el vaciado no se encendia nunca. Es memoria, no un
+	// efecto: va en cualquier caso.
+	if (demons && s.souls_mode == "sin-tirones" && !env.Has("KYTY_VRAM_VACIADO")) {
+		const char* vv = std::getenv("KYTY_VRAM_VACIADO");
+		env.Set("KYTY_VRAM_VACIADO", vv != nullptr && vv[0] == '0' ? "0" : "1");
+	}
 	// (rtx1) Reflejos estables / Luz volumetrica Ultra / Sombras mejoradas / Oclusion mejorada (0 = nothing, as before).
 	// Last of the convars (they win over Detalle / Sombras / Ajustes del juego); a key the user put in [Avanzado] extra wins.
 	if (demons && !s.pure_game) {
@@ -2171,11 +2179,6 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		};
 		// (sintirones) Demon's Souls optimizado: the projected decals (blood, dirt) off, last so it wins.
 		if (s.souls_mode == "sin-tirones") last_cv("r_projectedDecalEnable=false");
-		// (VRAM-VACIADO, 12-10) Optimizado 16 GB / 8 GB: vaciado periodico de la VRAM (textureCache.cpp); KYTY_VRAM_VACIADO=0 a mano lo apaga.
-		if (s.souls_mode == "sin-tirones" && !env.Has("KYTY_VRAM_VACIADO")) {
-			const char* vv = std::getenv("KYTY_VRAM_VACIADO");
-			env.Set("KYTY_VRAM_VACIADO", vv != nullptr && vv[0] == '0' ? "0" : "1");
-		}
 		const auto rt_refl_on = [&] {
 			const std::string r = env.Get("KYTY_RT_REFLECTIONS");
 			return !r.empty() && r != "0";

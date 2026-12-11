@@ -3386,8 +3386,14 @@ void ResidentSettle(uint64_t scene_generation, uint32_t frame_kind, int64_t fram
 	// step (the pages it picks are the ones not accessed lately: its own aging; the hot set stays). Two causes start it:
 	// the load ended (3D and map 30 s; down to n + 512 MiB), or RAM short while in 3D (available < 1 GiB, any time: until
 	// 1.5 GiB available or n + 512 MiB). A load (new map or no 3D) brings the full minimum back and stops it.
+	static std::atomic<uint64_t> g_presion_fin_ms {0}; // (RAM-3D-TOPE) fin de la ultima tanda por presion en 3D
 	const auto glide = [](const char* why, bool pressure, uint64_t step_mb, int sleep_ms) {
 		if (t_busy.load(std::memory_order_acquire) != 0) return;
+		constexpr uint64_t PresionCadaS = 20;
+		if (pressure) {
+			const uint64_t fin = g_presion_fin_ms.load(std::memory_order_acquire);
+			if (fin != 0 && GetTickCount64() - fin < PresionCadaS * 1000) return;
+		}
 		g_resident_low.store(true, std::memory_order_release);
 		const uint64_t run = t_run.fetch_add(1, std::memory_order_acq_rel) + 1;
 		t_busy.store(run, std::memory_order_release);
@@ -3405,9 +3411,15 @@ void ResidentSettle(uint64_t scene_generation, uint32_t frame_kind, int64_t fram
 			const uint64_t step         = step_mb << 20u;
 			int            steps        = 0;
 			uint64_t       last_min     = 0;
+			// (RAM-3D-TOPE, 12-11) Log 20261211-004505-717 (16 GB, sin-tirones): las tandas "poca RAM libre en 3D" recortaron
+			// 2159 MiB en 4377 ms (276671 faltas de pagina en 1 s, fotogramas de 414/106 ms), 645 MiB (211350 faltas, 510/174 ms)
+			// y 1116 MiB (214/166 ms): Windows mete lo recortado en su compresion (2900-3460 MiB) y el juego lo vuelve a tocar.
+			// En 3D: como mucho PresionMaxMiB por tanda y una tanda cada PresionCadaS; la carga/niebla no cambia.
+			constexpr uint64_t PresionMaxMiB = 256;
 			for (uint64_t ws = before; ws > goal && steps < 200; ++steps) {
 				if (t_run.load(std::memory_order_acquire) != run || !g_resident_low.load(std::memory_order_acquire)) break;
 				if (pressure && AvailablePhysicalMemory() >= (1536ull << 20u)) break;
+				if (pressure && before > ProcessMemory().working_set + (PresionMaxMiB << 20u)) break;
 				const uint64_t target  = ws > goal + step ? ws - step : goal;
 				const uint64_t minimum = target - step > (low_mb << 20u) ? target - step : (low_mb << 20u);
 				if (!TrimWorkingSetTo(target, minimum)) break;
@@ -3422,6 +3434,7 @@ void ResidentSettle(uint64_t scene_generation, uint32_t frame_kind, int64_t fram
 			const uint64_t f0 = faults();
 			std::this_thread::sleep_for(std::chrono::seconds(1));
 			const uint64_t refaults = faults() - f0;
+			if (pressure) g_presion_fin_ms.store(GetTickCount64(), std::memory_order_release);
 			std::printf("[ram-carga] %s: minimo en RAM -> %llu MiB; working set %llu -> %llu MiB (%llu MiB recortados) en %d pasos "
 			            "de %llu MiB; disponible %llu -> %llu MiB; %.0f ms; faltas de pagina 1 s despues %llu\n",
 			            why, static_cast<unsigned long long>(last_min >> 20u), static_cast<unsigned long long>(before >> 20u),
