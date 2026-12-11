@@ -2717,6 +2717,7 @@ namespace {
 struct SrtEarlyStats {
 	std::atomic<uint64_t> hits {0}, early_waits {0}, fallbacks {0}, registered {0}, copies {0};
 	std::atomic<uint64_t> verified {0}, mismatches {0}, ticks_ahead {0}, ring_created {0}, gated {0};
+	std::atomic<uint64_t> inline_copies {0}, coarse_ignored {0};
 	std::atomic<uint64_t> cause[13] {};
 };
 SrtEarlyStats g_srt_early;
@@ -2762,9 +2763,10 @@ void SrtEarlyReport() {
 	const auto early     = g_srt_early.early_waits.exchange(0);
 	const auto fallbacks = g_srt_early.fallbacks.exchange(0);
 	const auto ahead     = g_srt_early.ticks_ahead.exchange(0);
+	const auto inl       = g_srt_early.inline_copies.exchange(0);
 	// The ordinary wait measured ~1.6 ms (medir-1min, 2026-12-11); an early wait still waits for
 	// the writer's command buffer: counted at half.
-	const double saved_ms = (static_cast<double>(hits) * 1.6 + static_cast<double>(early) * 0.8) / seconds;
+	const double saved_ms = (static_cast<double>(hits) * 1.6 + static_cast<double>(early - std::min(early, inl)) * 0.8) / seconds; // inline: same cmdbuf, ~0
 	std::fprintf(stderr,
 	             "[srt-early] %.1f/s aciertos %.1f/s espera-adelantada %.1f/s fallos (cmdbuf por delante evitados %.1f) "
 	             "copias %llu registradas %llu verificadas %llu distintas %llu ahorro estimado %.0f ms/s\n",
@@ -2786,10 +2788,11 @@ void SrtEarlyReport() {
 			used += w > 0 ? static_cast<size_t>(w) : 0;
 		}
 	}
-	std::fprintf(stderr, "[srt-early] fallos por causa:%s | anillo creadas %llu | copias omitidas sin lectura %llu\n",
+	std::fprintf(stderr, "[srt-early] fallos por causa:%s | anillo creadas %llu | copias omitidas sin lectura %llu | copia inmediata (mismo cmdbuf) %.1f/s | marcas por pagina ignoradas %.1f/s\n",
 	             used != 0 ? causes : " ninguno",
 	             static_cast<unsigned long long>(g_srt_early.ring_created.exchange(0)),
-	             static_cast<unsigned long long>(g_srt_early.gated.exchange(0)));
+	             static_cast<unsigned long long>(g_srt_early.gated.exchange(0)), static_cast<double>(inl) / seconds,
+	             static_cast<double>(g_srt_early.coarse_ignored.exchange(0)) / seconds);
 }
 } // namespace
 
@@ -2880,8 +2883,16 @@ void BufferCache::SrtEarlyAddLocked(uint64_t vaddr, uint64_t size, bool ring, in
 	g_srt_early.registered.fetch_add(1, std::memory_order_relaxed);
 }
 
-void BufferCache::SrtEarlyNoteWrite(uint64_t vaddr, uint64_t size) {
+void BufferCache::SrtEarlyNoteWrite(uint64_t vaddr, uint64_t size, bool coarse) {
 	if (m_srt_early_count.load(std::memory_order_acquire) == 0 || size == 0) {
+		return;
+	}
+	// Page-granular marks (write prediction / bitmap pages) are late echoes of writes that
+	// NoteGpuWriteTick already noted with the writer's own V# range when they were recorded: they
+	// must not invalidate a copy taken after that write (they made 'escritura-posterior-a-copia'
+	// and 'varios-hilos' for 4 B the writer never touched). Counted; the verification still runs.
+	if (coarse) {
+		g_srt_early.coarse_ignored.fetch_add(1, std::memory_order_relaxed);
 		return;
 	}
 	std::lock_guard lock(m_srt_early_mutex);
@@ -2959,6 +2970,10 @@ void BufferCache::SrtEarlyRecordCopies() {
 		return;
 	}
 	std::lock_guard lock(m_srt_early_mutex);
+	SrtEarlyRecordCopiesLocked();
+}
+
+void BufferCache::SrtEarlyRecordCopiesLocked() {
 	const int64_t   now = SrtEarlyNowMs();
 	std::vector<std::pair<vk::Buffer, vk::BufferCopy>> copies;
 	for (auto& [vaddr, e]: m_srt_early) {
@@ -3104,6 +3119,25 @@ int BufferCache::SrtEarlyRead(uint64_t vaddr, uint32_t* out, uint64_t size, uint
 			} else if (e.armed) {
 				cause = SrtECauseWriterRecording;
 			} else if (e.ready_seq > e.copy_seq && e.ready_seq == e.write_seq) {
+				// The writer is complete but its copy would only go out with the next submit:
+				// record it now, behind the writer, and submit (as the ordinary path would), so
+				// the read waits for 4 B instead of a page download.
+				if (wait_tick != nullptr && !e.disabled) {
+					e.last_read_ms = SrtEarlyNowMs();
+					SrtEarlyRecordCopiesLocked();
+					if (e.copy_tick != 0 && e.copy_seq == e.write_seq) {
+						const auto tick = e.copy_tick;
+						e.last_use      = ++m_srt_early_clock;
+						lock.unlock();
+						if (tick >= m_scheduler.CurrentTick()) {
+							(KYTY_SUBMIT_REASON(), m_scheduler.Flush());
+						}
+						*wait_tick = tick;
+						g_srt_early.inline_copies.fetch_add(1, std::memory_order_relaxed);
+						g_srt_early.early_waits.fetch_add(1, std::memory_order_relaxed);
+						return 2;
+					}
+				}
 				cause = SrtECauseCopyNotSubmitted;
 			} else if (e.copy_tick != 0) {
 				cause = SrtECauseWriteAfterCopy;
@@ -5985,7 +6019,7 @@ void BufferCache::ProcessBitmapCopy(BitmapCopy& copy) {
 		if (!marked.empty()) {
 			std::unique_lock lock(m_dirty_ranges_mutex);
 			for (const auto page: marked) {
-				SrtEarlyNoteWrite(page, WriteBitmapPage);
+				SrtEarlyNoteWrite(page, WriteBitmapPage, true);
 				m_gpu_modified_ranges.Add(page, WriteBitmapPage);
 				m_bitmap_written.Add(page, WriteBitmapPage);
 				m_bitmap_tracked.Add(page, WriteBitmapPage);
@@ -7475,7 +7509,7 @@ void BufferCache::WaitSharedWrites(uint64_t vaddr, uint64_t size) {
 		if (mark) {
 			std::lock_guard write_lock(m_gpu_write_state_mutex);
 			if (m_memory_tracker.TryMarkRegionAsGpuModified(first, last - first)) {
-				SrtEarlyNoteWrite(first, last - first);
+				SrtEarlyNoteWrite(first, last - first, true);
 				std::unique_lock lock(m_dirty_ranges_mutex);
 				m_gpu_modified_ranges.Add(first, last - first);
 				m_bitmap_tracked.Add(first, last - first);

@@ -211,7 +211,8 @@ public:
 	void        SrtEarlyComplete();
 	// Before a command buffer is submitted (CommandScheduler hook).
 	void        SrtEarlyRecordCopies();
-	void        SrtEarlyNoteWrite(uint64_t vaddr, uint64_t size);
+	void        SrtEarlyNoteWrite(uint64_t vaddr, uint64_t size, bool coarse = false);
+	void        SrtEarlyRecordCopiesLocked();
 	void        SrtEarlyAddLocked(uint64_t vaddr, uint64_t size, bool ring, int64_t now);
 	// GPU thread (KYTY_GPU_SIZED_DYNAMIC): see Memory::PeekGpuDword.
 	[[nodiscard]] uint32_t PeekDword(uint64_t vaddr);
