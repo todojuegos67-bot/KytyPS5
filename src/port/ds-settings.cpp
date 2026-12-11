@@ -1751,9 +1751,10 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		// 20261210-054430-611, 87,6 % nativo, 0 perdidos. Necesitan las capturas de render-nativo (KYTY_RENDER_NATIVO=1:
 		// RnSombras::OnOpen instala los ganchos). KYTY_SOMBRAS_PURAS=0 / KYTY_PIEL_PURA=0 las apagan. Diagnosticos
 		// (_VERIFICAR, _DOBLE, SHADER_DUMP) siguen apagados.
-		const bool sp_on = env.Has("KYTY_SOMBRAS_PURAS") && env.Get("KYTY_SOMBRAS_PURAS").rfind('2', 0) == 0; // (11/12) APAGADAS por defecto (el usuario); KYTY_SOMBRAS_PURAS=2 las enciende
+		const char* sp_env = std::getenv("KYTY_SOMBRAS_PURAS"); // (12-11) tambien del cmd (proceso), no solo del lanzador
+		const bool sp_on = (env.Has("KYTY_SOMBRAS_PURAS") && env.Get("KYTY_SOMBRAS_PURAS").rfind('2', 0) == 0) || (sp_env != nullptr && sp_env[0] == '2'); // (11/12) APAGADAS por defecto (el usuario); KYTY_SOMBRAS_PURAS=2 las enciende
 		env.Default("KYTY_SOMBRAS_PURAS", sp_on ? "2" : "0");
-		env.Default("KYTY_PIEL_PURA", (env.Has("KYTY_PIEL_PURA") && env.Get("KYTY_PIEL_PURA").rfind('2', 0) == 0) ? "2" : "0"); // (11/12) APAGADA por defecto: vertices rotos/parpadeo y no aporta (el usuario)
+		{ const char* pp = std::getenv("KYTY_PIEL_PURA"); env.Default("KYTY_PIEL_PURA", ((env.Has("KYTY_PIEL_PURA") && env.Get("KYTY_PIEL_PURA").rfind('2', 0) == 0) || (pp != nullptr && pp[0] == '2')) ? "2" : "0"); } // (11/12) APAGADA por defecto: vertices rotos/parpadeo y no aporta (el usuario)
 		if (sp_on && !apagada("KYTY_RENDER_NATIVO")) env.Default("KYTY_RENDER_NATIVO", "1");
 	}
 	if (demons && !apagada("KYTY_SOMBRAS_NATIVAS") && (env.Has("KYTY_SOMBRAS_NATIVAS") ? env.Get("KYTY_SOMBRAS_NATIVAS").rfind('1', 0) == 0 : false)) {
