@@ -206,7 +206,18 @@ constexpr size_t kRtCount = sizeof(kRtFields) / sizeof(kRtFields[0]);
 // SSR 0x3d18650 / BlendedRayTracing 0x3d18700), not GI. Sky/probe pick 0x3cc4131: +0x0e5/+0x3f3 give exactly the same
 // branch as the four enables at 0 (0x30/0x38, no TLAS); the 0x2a40/0x2a48 set is chosen by +0x261 bit 0 (0xbeab689),
 // not by RT: there is no hidden "probes instead of RT" path. Level 3 = level 2 without DisableModelInstances* (A/B).
-// Level 1 (Ray tracing = No, default): only RT reflections +0x421 (the game's SSR 0x3d18650 takes over) and RTAO
+// 11/12 Ghidra (Ray tracing = No for real, level 3 now the default): every reader of the four enables has its own non-RT
+// branch, none leaves a lighting term at 0: Fog FUN_03b27ed0 (0x3b2876d) only puts cb[3] = 1.0 (RT) / 0 (no RT);
+// WeatherGSplash 0x41437f6/0x4145eae put flag bit1 = FUN_03ee8430() (RT bound) in cb[7] -> 0 = raster path;
+// FillLightLookup FUN_03edbaa0 (0x3edbb00) adds the RT light count [rdi+0x38] only with RT; FUN_03efe300 (LocalToneMap
+// 0x3edb6e2 / GBufferObjectIdUpdate 0x3effa5b) reads the RT list 0xbdfafa0 only while 0xbea339c = 1, a flag set and
+// cleared inside the RT-reflection sub-pass FUN_03d17380 (0x3d17819 / 0x3d1846d), else the scene bounds [0xbea3050];
+// the RT block of ApplyLighting FUN_03d1b010 needs render +0x464 (0xbea2da4, 0 already in Performance). Ambient light:
+// the probe/sky pick of 0x3cc4116..0x3cc422a uses offsets 0x30/0x38 with RT on AND off (0x2a40/0x2a48 only with +0x261
+// bit 0); only the local flag [rbp-0xc38] (RT bound) changes -> no RT GI that replaces the probes, the diffuse ambient
+// is the same. The only other change of the black level 2 was RayTracingSettings.DisableModelInstances*: level 3 does
+// not write them.
+// Level 1 (old Ray tracing = No): only RT reflections +0x421 (the game's SSR 0x3d18650 takes over) and RTAO
 // +0x3d0 (SSAO); +0x44e/+0x464 and the BVH stay as the game has them. Level 2 = the old "everything" (black image).
 int      g_rt_off = -1; // -1 not asked, 0 back to the game's values, 1 RT = No (safe set), 2 aggressive, 3 = 2 without DisableModelInstances
 uint8_t  g_rt_orig[kRtCount][2] {};
@@ -298,7 +309,7 @@ void ImposeRt(double t, bool enforce, bool snapshot) {
 	}
 	if (snapshot)
 		std::fprintf(stderr, "[rt] %s: %s (t=%.0f)\n",
-		             g_rt_off == 3   ? "apagado NIVEL 3 (KYTY_WOLV_RT_OFF_ALL=3: +0x421 +0x44e +0x464 +0x3d0 a 0 -> sin BVH/TLAS ni pases RT; instancias BVH SIN tocar)"
+		             g_rt_off == 3   ? "apagado COMPLETO (KYTY_WOLV_RT_OFF_ALL=3, por defecto: +0x421 +0x44e +0x464 +0x3d0 a 0 -> sin BVH/TLAS ni pases RT; SSR/SSAO/mapas de sombras/sondas del juego; DisableModelInstances sin tocar)"
 		             : g_rt_off == 2 ? "apagado AGRESIVO (KYTY_WOLV_RT_OFF_ALL=2: +0x421 +0x44e +0x464 +0x3d0 y sin instancias BVH)"
 		             : g_rt_off == 1 ? "apagado seguro (KYTY_WOLV_RT_OFF_ALL=1: reflejos RT +0x421 -> SSR, RTAO +0x3d0 -> SSAO; resto del juego)"
 		                             : "encendido (valores del juego)", all.c_str(), t);

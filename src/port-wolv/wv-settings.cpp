@@ -245,11 +245,15 @@ std::string ConsoleLanguageFromWindows() {
 const Choice kYesNo[] = {{"0", "No"}, {"1", "Sí"}};
 const int    kYesNoCount = 2;
 
-// KYTY_WOLV_RT_OFF_ALL: 1 (default) = Ray tracing = No safe set (RT reflections -> SSR, RTAO -> SSAO), 2 = aggressive
-// (every RT enable + models out of the BVH: black 3D image in the user's logs), 0 = only the game's option 80.
+// KYTY_WOLV_RT_OFF_ALL: 3 (default) = Ray tracing = No for real: the four RT enables of the game (+0x3d0 RTAO, +0x421 RT
+// reflections, +0x44e blended RT reflections, +0x464 RT lighting pass of ApplyLighting) at 0 -> no BVH/TLAS, no RT pass, no
+// RT heap; the game's own non-RT paths (SSR 0x3d18650, SSAO/XeGTAO, shadow maps, probes 0x30/0x38) render the image.
+// RayTracingSettings.DisableModelInstances* are NOT written (they were the only other change of the old black level 2).
+// 1 = old safe set (only RT reflections -> SSR and RTAO -> SSAO; BVH and the rest of RT stay), 2 = old aggressive level
+// (with DisableModelInstances*: black 3D image in the user's logs), 0 = only the game's option 80.
 static int RtOffLevel() {
 	const char* e = std::getenv("KYTY_WOLV_RT_OFF_ALL");
-	return e == nullptr ? 1 : e[0] == '0' ? 0 : e[0] == '2' ? 2 : e[0] == '3' ? 3 : 1;
+	return e == nullptr || *e == 0 ? 3 : e[0] == '0' ? 0 : e[0] == '1' ? 1 : e[0] == '2' ? 2 : 3;
 }
 static bool RtOffAll() { return RtOffLevel() != 0; }
 
@@ -277,7 +281,7 @@ std::string GameSettingsSpec(const Settings& s) {
 		if (std::string(kImageRows[i].key) == "calidad_rt")
 			out += std::string(";RayTracingSettings.ImpostorBVHStreamDist=") + kRtQualityImpostor[lv];
 	}
-	// Ray tracing = No takes the game's whole RT out (KYTY_WOLV_RT_OFF_ALL, default 1; 0 = only option 80 as before):
+	// Ray tracing = No takes the game's whole RT out (KYTY_WOLV_RT_OFF_ALL, default 3; 0 = only option 80 as before):
 	// "RT.ApagarTodo" = the RT enables of the game's global view settings (kernel/gameSettingsGuard.cpp, Ghidra notes
 	// there: no BVH/TLAS, no RT reflections/shadows/AO/GI dispatch; SSR, SSAO and shadow maps of the game instead) and the
 	// RayTracingSettings switches that keep the models out of the BVH.
@@ -313,9 +317,9 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 	}
 	env("KYTY_WOLV_RT_OFF_ALL", std::to_string(RtOffLevel())); // with ray_tracing=0: the game's whole RT off (gameSettingsGuard.cpp)
 	if (!s.raytracing)
-		p.notes.push_back(RtOffLevel() == 3 ? "Ray tracing apagado NIVEL 3 (KYTY_WOLV_RT_OFF_ALL=3): sin BVH ni pases RT, modelos sin tocar"
+		p.notes.push_back(RtOffLevel() == 3 ? "Ray tracing No (completo, KYTY_WOLV_RT_OFF_ALL=3): sin BVH ni pases RT; SSR, SSAO, mapas de sombras y sondas del juego"
 		                 : RtOffLevel() == 2 ? "Ray tracing apagado AGRESIVO (KYTY_WOLV_RT_OFF_ALL=2): sin BVH ni pases RT"
-		                 : RtOffAll() ? "Ray tracing No: reflejos RT -> SSR y RTAO -> SSAO del juego (resto del RT del juego intacto)"
+		                 : RtOffAll() ? "Ray tracing No parcial (KYTY_WOLV_RT_OFF_ALL=1): reflejos RT -> SSR y RTAO -> SSAO (resto del RT del juego intacto)"
 		                             : "Ray tracing: solo la opcion 80 del juego (KYTY_WOLV_RT_OFF_ALL=0)");
 	// The game's own modes off: the launcher decides (kernel/gameSettingsGuard.cpp, Ghidra notes there).
 	// FPS unlocked in every mode: the game's frame pacer to mode 0 (no 30/40/60 cap, no GPU wait) and its flip rate
