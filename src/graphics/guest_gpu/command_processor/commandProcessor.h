@@ -295,7 +295,7 @@ private:
 	[[nodiscard]] uint32_t WeaveDrawAt(std::span<const uint32_t> packets, const uint32_t* identity, uint32_t& skip);
 	static void            WeaveRelease(Weave::Parcel& parcel);
 	void                   WeaveLogTake(uint8_t* image) const;
-	void                   WeaveLogDelta(uint8_t* at_last, Weave::Parcel& parcel) const;
+	void                   WeaveLogDelta(uint8_t* at_last, Weave::Parcel& parcel, bool fixed) const;
 	void                   WeaveLogApply(const Weave::Parcel& parcel, uint32_t begin, uint32_t end);
 	// The GPU thread's order (weave-order.inc): the weave started (once; false: stood down); at a top-level draw packet
 	// (true: passed, a part of a parcel spliced there); the parcel starting at the cursor's packet (its serial, -1

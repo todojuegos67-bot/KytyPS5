@@ -508,6 +508,28 @@ void WeaveReadsLine() {
 } // namespace
 #endif
 
+namespace {
+
+// The register log's compare (WeaveLogDelta): a live switch the walk reads once a make (WeaveWalk), off by default.
+// KYTY_WEAVE_LOG_BLOCKS (weave_log_blocks) compares each object's whole blocks at a fixed 64 bytes and its tail at its
+// own fixed size, which the compiler compares in place, instead of a library call a block. The log is the same.
+std::atomic<int64_t>& WeaveLogBlocks() {
+	static auto& value = LiveSwitch::Find("weave_log_blocks", 0);
+	return value;
+}
+
+// The weave's start line for it (WeaveStart): its value, and whether it is the default (its variable unset and no live
+// `set` to another value before the start).
+void WeaveLogBlocksLine() {
+	const char*   env = std::getenv("KYTY_WEAVE_LOG_BLOCKS");
+	const int64_t now = WeaveLogBlocks().load(std::memory_order_relaxed);
+	std::printf("Weave: KYTY_WEAVE_LOG_BLOCKS=%lld%s; =1 turns it on\n", static_cast<long long>(now),
+	            (env == nullptr || *env == '\0') && now == 0 ? " (the default)" : "");
+	std::fflush(stdout);
+}
+
+} // namespace
+
 // On worker `worker`'s processor: parcel `parcel`'s packets from its first draw to its end, from the registers the
 // reader noted there, read from the reader's copy and known to the executor by their guest addresses. The walk stops at
 // its next draw once the GPU thread has dropped the parcel (the GPU thread makes the rest), and spoils the parcel at a
@@ -531,6 +553,8 @@ void CommandProcessor::WeaveWalk(uint32_t worker, Weave::Parcel& parcel) {
 	// make runs (Memory::TryReadBackingWorker), the switch read here once a make, before any read of it.
 	Libs::LibKernel::Memory::t_weave_worker_reads = WeaveWorkerReads().load(std::memory_order_relaxed) != 0;
 #endif
+	// KYTY_WEAVE_LOG_BLOCKS (WeaveLogBlocks): the register log's blocks compared at fixed sizes, read once a make.
+	const bool log_blocks = WeaveLogBlocks().load(std::memory_order_relaxed) != 0;
 	WeaveRestore(parcel.start);
 	// (Its registers were replaced: nothing the observer holds is known, and its first draw is not clean.)
 	DrawStateObserver::Invalidate();
@@ -598,7 +622,7 @@ void CommandProcessor::WeaveWalk(uint32_t worker, Weave::Parcel& parcel) {
 				start->sh.SetStartInstanceUserSgpr(start_sgpr);
 			}
 			if (log.on) {
-				WeaveLogDelta(at_last.data(), parcel);
+				WeaveLogDelta(at_last.data(), parcel, log_blocks);
 				const bool row  = header == 0xc0032500u;
 				auto&      draw = log.draws.emplace_back();
 				draw.blocks_end = static_cast<uint32_t>(log.block_ids.size());
@@ -739,9 +763,39 @@ void CommandProcessor::WeaveLogTake(uint8_t* image) const {
 	std::memcpy(image + WeaveLogScalars, &scalars, sizeof(scalars));
 }
 
+namespace {
+
+// One object of the register log's image, `Size` bytes at `at` (a block's start), as WeaveLogDelta's loop takes it:
+// each whole block compared at a fixed 64 bytes, then the tail at its own fixed size; a block that differs is copied
+// into `at_last` and logged whole from there, its id and its 64 bytes.
+template <uint32_t Size>
+void WeaveLogFixed(uint8_t* at_last, uint32_t at, const void* live, Weave::RegisterLog& log) {
+	constexpr uint32_t block = Weave::LogBlockBytes;
+	constexpr uint32_t whole = Size / block * block;
+	constexpr uint32_t tail  = Size - whole;
+	const auto*        from  = static_cast<const uint8_t*>(live);
+	for (uint32_t offset = 0; offset < whole; offset += block) {
+		auto* to = at_last + at + offset;
+		if (std::memcmp(to, from + offset, block) == 0) continue;
+		std::memcpy(to, from + offset, block);
+		log.block_ids.push_back((at + offset) / block);
+		log.block_bytes.insert(log.block_bytes.end(), to, to + block);
+	}
+	if constexpr (tail != 0) {
+		auto* to = at_last + at + whole;
+		if (std::memcmp(to, from + whole, tail) == 0) return;
+		std::memcpy(to, from + whole, tail);
+		log.block_ids.push_back((at + whole) / block);
+		log.block_bytes.insert(log.block_bytes.end(), to, to + block);
+	}
+}
+
+} // namespace
+
 // The blocks of the registers now that differ from `at_last` (the image at the last made draw's end), appended to the
-// parcel's log with their values, `at_last` brought up to date.
-void CommandProcessor::WeaveLogDelta(uint8_t* at_last, Weave::Parcel& parcel) const {
+// parcel's log with their values, `at_last` brought up to date. `fixed` (KYTY_WEAVE_LOG_BLOCKS): the same blocks and
+// bytes, compared at fixed sizes (WeaveLogFixed).
+void CommandProcessor::WeaveLogDelta(uint8_t* at_last, Weave::Parcel& parcel, bool fixed) const {
 	constexpr uint32_t block = Weave::LogBlockBytes;
 	auto&              log   = parcel.result->log;
 	// (One object of the image, `size` bytes at `at`, block by block.)
@@ -763,6 +817,13 @@ void CommandProcessor::WeaveLogDelta(uint8_t* at_last, Weave::Parcel& parcel) co
 	                            .index_base    = m_index_base_addr,
 	                            .draw_args     = m_draw_indirect_args_base_addr,
 	                            .dispatch_args = m_dispatch_indirect_args_base_addr};
+	if (fixed) {
+		WeaveLogFixed<sizeof(m_ctx)>(at_last, 0, &m_ctx, log);
+		WeaveLogFixed<sizeof(m_ucfg)>(at_last, WeaveLogUcfg, &m_ucfg, log);
+		WeaveLogFixed<sizeof(m_sh_ctx)>(at_last, WeaveLogSh, &m_sh_ctx, log);
+		WeaveLogFixed<sizeof(scalars)>(at_last, WeaveLogScalars, &scalars, log);
+		return;
+	}
 	part(&m_ctx, 0, sizeof(m_ctx));
 	part(&m_ucfg, WeaveLogUcfg, sizeof(m_ucfg));
 	part(&m_sh_ctx, WeaveLogSh, sizeof(m_sh_ctx));

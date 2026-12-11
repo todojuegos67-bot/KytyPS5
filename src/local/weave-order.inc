@@ -274,6 +274,7 @@ bool CommandProcessor::WeaveStart() {
 #if !defined(_WIN32)
 	WeaveReadsLine();
 #endif
+	WeaveLogBlocksLine();
 	return true;
 }
 
