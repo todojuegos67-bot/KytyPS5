@@ -98,6 +98,7 @@
 #include "local/otros-rapido.h" // (otros-rapido, KYTY_OTROS_RAPIDO)
 #include "local/recorrido-rapido.h" // (recorrido-rapido, KYTY_RECORRIDO_RAPIDO)
 #include "local/indirect-tabla.h" // (indirect-tabla)
+#include "local/medir-fases.h" // (otro-motivo)
 #include "local/par2.h" // (par2, KYTY_PAR2: carril por hilo + envio en orden, fase 1)
 #include "f5p1-techo.h" // (f5p1 techo, KYTY_F5P1_TECHO)
 #include "graphics/host_gpu/renderer/demonsSouls.h"
@@ -4754,6 +4755,8 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 				G1::WalkMark(G1::WObserved);
 				NormalWhy::t_why = NormalWhy::Table;
 				const uint64_t ti_t0    = IndirectTabla::Now();
+				const bool     ti_otro  = MedirFases::On() || Techo::On(); // (otro-motivo: solo medida)
+				if (ti_otro) Spec::t_ultimo = nullptr;
 				const auto     consumed = TryNativeIndirectDraw({packet, remaining_dw});
 				G1::WalkMark(G1::WTried);
 				if (consumed) {
@@ -4769,6 +4772,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 				IndirectTabla::Add(IndirectTabla::CRefused);
 				IndirectTabla::Add(IndirectTabla::CWhy0 +
 				                   (IndirectTabla::t_why == IndirectTabla::RNinguno ? IndirectTabla::RTabla : IndirectTabla::t_why));
+				if (ti_otro && IndirectTabla::t_why == IndirectTabla::RNinguno) IndirectTabla::NoteOtro(Spec::t_ultimo);
 			} else if ((packet_header == 0xc0042700u || packet_header == 0xc0033500u) &&
 			           !GraphicsRunDebugDumpEnabled()) {
 				// Direct indexed draws from the same records (the normal path stores them).

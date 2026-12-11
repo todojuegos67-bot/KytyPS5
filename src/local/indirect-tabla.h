@@ -45,6 +45,49 @@ enum Why : uint32_t { RNinguno, RForma, RArgs, RDecal, RHud, RSinPrograma, RMall
 inline constexpr const char* kWhy[Whys] = {"-", "forma", "args no mapeados/imagen", "decal", "hud", "sin programa",
                                            "malla", "port-r", "particula FG", "obtener args", "tabla (otro)"};
 inline thread_local uint32_t t_why = RNinguno;
+// (otro-motivo, 12-11) "tabla (otro)" desglosado por el motivo exacto: el ultimo Spec::Refuse de NativeXprTry/TableDraw
+// (Spec::t_ultimo, puesto a nullptr antes del intento; nullptr = un return sin motivo). Solo con KYTY_MEDIR_FASES=1 o
+// KYTY_TECHO=1 (lo decide quien llama); cada ~5 s una linea [indirect-otro] con los rechazos por segundo de cada motivo.
+// Solo cuenta: no cambia que camino toma ningun draw.
+constexpr uint32_t OtroSlots = 12;
+inline std::atomic<const char*> g_otro_name[OtroSlots] {};
+inline std::atomic<uint64_t>    g_otro_n[OtroSlots] {};
+inline std::atomic<uint64_t>    g_otro_sin {0}, g_otro_t0 {0};
+inline void NoteOtro(const char* why) {
+	if (why == nullptr) {
+		g_otro_sin.fetch_add(1, std::memory_order_relaxed);
+	} else {
+		for (uint32_t i = 0; i < OtroSlots; ++i) {
+			const char* cur = g_otro_name[i].load(std::memory_order_acquire);
+			if (cur == nullptr) {
+				const char* esperado = nullptr;
+				if (g_otro_name[i].compare_exchange_strong(esperado, why, std::memory_order_acq_rel)) cur = why;
+				else cur = esperado;
+			}
+			if (cur == why) {
+				g_otro_n[i].fetch_add(1, std::memory_order_relaxed);
+				break;
+			}
+		}
+	}
+	const uint64_t now = static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+	uint64_t t0 = g_otro_t0.load(std::memory_order_relaxed);
+	if (t0 == 0) {
+		g_otro_t0.compare_exchange_strong(t0, now, std::memory_order_relaxed);
+		return;
+	}
+	if (now - t0 < 5000 || !g_otro_t0.compare_exchange_strong(t0, now, std::memory_order_relaxed)) return;
+	const double secs = static_cast<double>(now - t0) / 1e3;
+	std::printf("[indirect-otro] DRAW_INDIRECT rechazados por \"tabla (otro)\", por segundo (divide por los fps = por fot):");
+	for (uint32_t i = 0; i < OtroSlots; ++i) {
+		const char*    name = g_otro_name[i].load(std::memory_order_acquire);
+		const uint64_t n    = g_otro_n[i].exchange(0, std::memory_order_relaxed);
+		if (name != nullptr && n != 0) std::printf(" '%s' %.1f", name, static_cast<double>(n) / secs);
+	}
+	std::printf(" | sin motivo %.1f\n", static_cast<double>(g_otro_sin.exchange(0, std::memory_order_relaxed)) / secs);
+	std::fflush(stdout);
+}
 // (reentrante) Contadores en celdas por hilo (Reent; antes atomicas globales con lock xadd): el informe suma los carriles.
 // g_frame y g_ab_on siguen globales: son interruptores (mismo fotograma/ventana para todos los carriles).
 // CNormalGpu: el normal dibujo con los args en la GPU (TryGpuIndirectDraw); resto = leidos en CPU. Celdas CWhy0 + motivo.

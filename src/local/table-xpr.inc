@@ -3863,12 +3863,19 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	if (!in_place) {
 		// The same for the targets apart, as this draw state's last emission left them, and the set's images, as its
 		// last transit under this state did (the passes alternate materials: another set or state in between).
-		if ((!own || draw_state.emitted_epoch != images_epoch) && !NativeXprEmitTargets(draw_state, vk_buffer))
-			return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: targets"), TableResult::Native;
+		if (!own || draw_state.emitted_epoch != images_epoch) {
+			MedirFases::Mark(MedirFases::PXprTargets); // (xpr-medida, KYTY_MEDIR_FASES=1)
+			const bool ok = NativeXprEmitTargets(draw_state, vk_buffer);
+			MedirFases::Mark(MedirFases::PEmit);
+			if (!ok) return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: targets"), TableResult::Native;
+		}
 		// The set's images in their layouts (a DCC image's pending fast clear applied first).
-		if ((!own || set->transit_epoch != images_epoch || set->transit_state != &draw_state) &&
-		    !TableTransit(*set, vk_buffer, &draw_state))
-			return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: transit"), TableResult::Native;
+		if (!own || set->transit_epoch != images_epoch || set->transit_state != &draw_state) {
+			MedirFases::Mark(MedirFases::PXprTransit); // (xpr-medida, KYTY_MEDIR_FASES=1)
+			const bool ok = TableTransit(*set, vk_buffer, &draw_state);
+			MedirFases::Mark(MedirFases::PEmit);
+			if (!ok) return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: transit"), TableResult::Native;
+		}
 		// (Neither moves what the other placed: a target is no image the set holds as a texture.)
 		if (own) {
 			draw_state.emitted_epoch = set->transit_epoch = texture_cache.ImagesEpoch();

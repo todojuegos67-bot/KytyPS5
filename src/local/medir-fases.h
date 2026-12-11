@@ -47,11 +47,15 @@ namespace MedirFases {
 
 enum Kind : uint32_t { KDraw, KDispatch, Kinds };
 // Fases (compartidas; cada clase usa las suyas).
-enum Phase : uint32_t { PEntry, PEval, PSet, PBufs, PBda, PBlocks, PArgs, PEmit, PBegin, PBinds, PDraw, PAfter, Phases };
+enum Phase : uint32_t { PEntry, PEval, PSet, PBufs, PBda, PBlocks, PArgs, PEmit, PBegin, PBinds, PDraw, PAfter, PXprTargets, PXprTransit, Phases };
 // (emision: de un draw, "emision" = targets/transitos/en sitio; luego BeginRendering+estado dinamico, binds+push, las
 // llamadas de draw y lo de despues; de un dispatch, todo en "emision")
 inline constexpr const char* kNames[Phases] = {"busqueda/entrada", "evaluar", "set", "buffers", "BDA", "bloques", "args/indices",
-                                               "emision", "begin+dinamico", "binds+push", "draw", "tras draw"};
+                                               "emision", "begin+dinamico", "binds+push", "draw", "tras draw",
+                                               "xpr-targets", "xpr-transit"};
+// (xpr-medida, 12-11) PXprTargets / PXprTransit: NativeXprEmitTargets y TableTransit (table-xpr.inc, dentro de "emision")
+// medidos aparte, ~2.400 llamadas/fot, para decidir si merece la pena tocarlos. Solo con KYTY_MEDIR_FASES=1 (camino
+// normal, sin KYTY_TECHO); su tiempo sale de "emision".
 constexpr uint32_t Sample = 64;
 
 // Lado del modo ALTERNA en curso en el que cae la muestra: 0 APAGADO, 1 ENCENDIDO, 2 sin alterna (lo pone el modulo ALTERNA que se este midiendo).
