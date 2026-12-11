@@ -43,8 +43,15 @@ static const std::pair<const char*, const char*> kFixedEnv[] = {
 // "do { i = (parent[i] >> 3) & 0x7ffffff; depth++; } while (i != 0)" (buffer_load_dword idxen + v_bfe_u32 3,27 +
 // s_branch back). A tree built from bad keys has a cycle -> endless loop -> TDR. Legit depth: Morton-key LBVH
 // (380b6ffba703cef1, 96-bit keys) stays < ~200 levels; 4096 never trips on a valid tree.
-static const char* const kLoopGuardHashes = "35bc2895dbbfa229,a27bb60b3a21db3c,1ca15ea9516b599e";
-static const char* const kLoopGuardLimit  = "65536/35bc2895dbbfa229:256/a27bb60b3a21db3c:4096/1ca15ea9516b599e:4096";
+// 7e7bc09f4cadad5d (CS, prefijo por bloques con decoupled look-back, wolverine.log 1c7fc84 escena nocturna): el
+// indice de bloque sale de buffer_atomic_add en el contador (off 0) que pone a 0 4e71522e8bee1279 junto a las
+// banderas (idxen offset:16); cada bloque espera "while (flag[b-64+lane] == 0)" con buffer_load glc dlc y s_branch
+// atras sin limite. Si una bandera no se escribe nunca (fuera del rango ligado -> lectura 0, o no limpiada) la ola
+// gira para siempre -> TDR. Con el tope sale con lo leido (prefijo de ese fotograma incorrecto, sin cuelgue).
+// Legitimo: la espera a un predecesor son cientos de sondeos; 16384 no salta en partida normal.
+static const char* const kLoopGuardHashes = "35bc2895dbbfa229,a27bb60b3a21db3c,1ca15ea9516b599e,7e7bc09f4cadad5d";
+static const char* const kLoopGuardLimit =
+    "65536/35bc2895dbbfa229:256/a27bb60b3a21db3c:4096/1ca15ea9516b599e:4096/7e7bc09f4cadad5d:16384";
 
 // Reescalador -> --trinity --pssr-upscaler <v> (+ --dlss-folder / --fsr-folder <exe>\<folder>).
 // "XeSS" and "FSR4" are the values the wolv-upscalers branch adds to Config::PssrUpscaler.
