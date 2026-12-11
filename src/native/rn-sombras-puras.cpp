@@ -130,7 +130,7 @@ static bool NativoLimpio() {
 static std::atomic<uint64_t> g_limpio_skin {0}, g_limpio_anim {0};
 static std::atomic<uint64_t> g_filas_ancla[2] {}, g_ps_ancla[2] {}, g_est_cache[2] {};
 // (12-11f) KYTY_SOMBRAS_ESTATICA_CACHE (con LIMPIO; 1 por defecto): estaticas con vertices/indices de la cache del emulador
-static std::atomic<uint64_t> g_fade_al_juego {0}, g_ilegible_ancla {0}, g_fade_ancla[2] {}, g_rango_ancla[2] {}, g_ib_ancla[2] {};
+static std::atomic<uint64_t> g_9c5f_al_juego {0}, g_fade_al_juego {0}, g_ilegible_ancla {0}, g_fade_ancla[2] {}, g_rango_ancla[2] {}, g_ib_ancla[2] {};
 // (12-11g) true si el fundido del PS esta ENCENDIDO ahora (el juego descarta / trama: el nativo de solo profundidad no vale)
 static bool FadeAhora(uint8_t k, uint64_t a, bool& ok);
 static bool EstaticaCache() {
@@ -1851,6 +1851,10 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 	uint64_t    vh = 0, vcode = 0;
 	uint32_t    vdw = 0;
 	const Clase cv = ClaseDe(vs, false, &vh, &vdw, &vcode);
+	if (NativoLimpio() && vh == 0x9c5f1fe2d67ef309ull) { // (12-11i) zonas grandes sin causa hallada (log 112741): siempre al juego
+		g_9c5f_al_juego.fetch_add(1, std::memory_order_relaxed);
+		return mal(MVs);
+	}
 	int         v2 = -1; // (12-09k) VS2: programa traducido (rn-vs2-tablas.h) con su pipeline propio, sin texturas en el VS
 	if (cv != CMatriz && cv != CCuat) {
 		// (12-09n) gpu_rn_vs2p_* + Vs2Draw PROBADOS bit a bit contra el interprete del frente de onda (tools/rn/vs2/probar.sh,
@@ -3344,6 +3348,8 @@ void Informe() {
 		std::printf("[sombras-puras] (12-11d) filas de instancia releidas en el ancla: iguales %llu, CAMBIADAS desde el gancho %llu "
 		            "(cambiadas = el juego reescribio la fila entre su job y el draw: antes el nativo usaba la vieja)\n",
 		            static_cast<unsigned long long>(g_filas_ancla[0].load()), static_cast<unsigned long long>(g_filas_ancla[1].load()));
+		std::printf("[sombras-puras] (12-11i) VS 9c5f1fe2d67ef309 dibujado por el JUEGO (decision hasta hallar su causa): %llu draws\n",
+		            static_cast<unsigned long long>(g_9c5f_al_juego.load()));
 		std::printf("[sombras-puras] (12-11h) fundidos que el nativo no sabe tramar, dibujados por el JUEGO: %llu | saltados por datos "
 		            "ilegibles en el ancla (tiene que ser ~0): %llu\n",
 		            static_cast<unsigned long long>(g_fade_al_juego.load()), static_cast<unsigned long long>(g_ilegible_ancla.load()));
