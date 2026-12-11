@@ -13,6 +13,9 @@ void               HostInputShutdown();
 void               HostInputKey(int key_code, bool down);
 void               HostInputMouseButton(uint8_t mouse_button, bool down);
 void               HostInputToggleMouseToJoystick();
+[[nodiscard]] bool HostInputMouseWheel(int y);
+// (kbm) Relative mouse motion while captured (the camera).
+void HostInputMouseMotion(float dx, float dy);
 [[nodiscard]] bool HostInputWaitEvent(SDL_Event* event);
 
 } // namespace Libs::Graphics

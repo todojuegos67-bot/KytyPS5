@@ -6,6 +6,7 @@
 #include "common/emulatorConfig.h"
 #include "libs/controller.h"
 #include "common/portHooks.h"
+#include "common/inputDevice.h"
 #include "port-wolv/wv-i18n.h"
 #include "port-wolv/wv-port.h"
 #include "port-wolv/wv-shaderprep.h"
@@ -82,17 +83,91 @@ namespace {
 std::atomic<int> g_pad_forced {0};
 std::atomic<int> g_pad_seen {0};
 void ApplyPadType(const Settings& s) {
-	g_pad_forced = s.pad_type == "playstation" ? 1 : s.pad_type == "xbox" ? 2 : 0;
+	g_pad_forced = s.pad_type == "playstation" ? 1 : s.pad_type == "xbox" ? 2 : s.pad_type == "teclado" ? 3 : 0;
 }
 int PadKindOf(SDL_GamepadType type) {
 	return type == SDL_GAMEPAD_TYPE_PS3 || type == SDL_GAMEPAD_TYPE_PS4 || type == SDL_GAMEPAD_TYPE_PS5 ? 1 : 2;
 }
+// (kbm) Keyboard icons: forced by Tipo de mando = Teclado, or Automático and the keyboard / mouse touched last.
+[[maybe_unused]] bool UsingKeyboard() {
+	const int f = g_pad_forced.load();
+	if (f != 0) return f == 3;
+	return InputDevice::Active() == InputDevice::kKeyboard;
+}
 // The layout to show for a pad: the forced one, else the one in use, else Xbox (a PC's usual pad).
 bool PadIsXbox() {
 	const int f = g_pad_forced.load();
-	if (f != 0) return f == 2;
+	if (f == 1 || f == 2) return f == 2;
+	const int a = InputDevice::Active(); // (kbm) the device in use, live
+	if (a == InputDevice::kPadPs || a == InputDevice::kPadXbox) return a == InputDevice::kPadXbox;
 	return g_pad_seen.load() != 1;
 }
+
+// (kbm) Keyboard / mouse: the settings into the shared state hostInput.cpp reads (live in the game).
+void ApplyKbm(const Settings& s) {
+	InputDevice::g_kbm_enabled  = s.kbm != "0";
+	InputDevice::g_mouse_sens   = std::clamp(static_cast<float>(std::atoi(s.mouse_sens.c_str())) / 100.0f, 0.1f, 5.0f);
+	InputDevice::g_mouse_invert_y = s.mouse_invert == "1";
+	InputDevice::SetMap(s.keymap);
+}
+
+// The rebindable actions (pad control names of hostInput.cpp) and the menu's labels.
+struct KbmAction {
+	const char* control;
+	const char* label;
+};
+const KbmAction kKbmActions[] = {
+    {"LeftStickUp", "Avanzar"}, {"LeftStickDown", "Retroceder"}, {"LeftStickLeft", "Izquierda"}, {"LeftStickRight", "Derecha"},
+    {"Cross", "Cruz (A)"}, {"Circle", "Círculo (B)"}, {"Square", "Cuadrado (X)"}, {"Triangle", "Triángulo (Y)"},
+    {"L1", "L1 (LB)"}, {"R1", "R1 (RB)"}, {"L2", "L2 (LT)"}, {"R2", "R2 (RT)"}, {"L3", "L3 (pulsar stick izq.)"},
+    {"R3", "R3 (pulsar stick der.)"}, {"Up", "Cruceta arriba"}, {"Right", "Cruceta derecha"}, {"Down", "Cruceta abajo"},
+    {"Left", "Cruceta izquierda"}, {"Options", "Options (Menú)"}, {"TouchPad", "Panel táctil (Vista)"},
+};
+constexpr int kKbmActionCount = static_cast<int>(sizeof(kKbmActions) / sizeof(kKbmActions[0]));
+
+// The keys of one action: the user's (s.keymap) if any, else the defaults; "Mouse:Left" shown as "Ratón izq.".
+std::string KbmKeysOf(const std::string& keymap, const char* control) {
+	const auto collect = [control](std::string_view map) {
+		std::string out;
+		while (!map.empty()) {
+			const auto end = map.find(';');
+			const auto e   = map.substr(0, end);
+			map            = end == std::string_view::npos ? std::string_view() : map.substr(end + 1);
+			const auto eq  = e.find('=');
+			if (eq == std::string_view::npos || e.substr(0, eq) != control) continue;
+			std::string k(e.substr(eq + 1));
+			if (k == "Mouse:Left") k = T("Ratón izq.");
+			else if (k == "Mouse:Right") k = T("Ratón der.");
+			else if (k == "Mouse:Middle") k = T("Rueda (clic)");
+			else if (k == "Mouse:WheelUp") k = T("Rueda arriba");
+			else if (k == "Mouse:WheelDown") k = T("Rueda abajo");
+			else if (k == "Mouse:X1") k = T("Ratón 4");
+			else if (k == "Mouse:X2") k = T("Ratón 5");
+			out += (out.empty() ? "" : " / ") + k;
+		}
+		return out;
+	};
+	std::string mine = collect(keymap);
+	return mine.empty() ? collect(InputDevice::kDefaultMap) : mine;
+}
+
+// Sets one action to one key in s.keymap (the other actions keep theirs; a key taken by another user entry moves).
+void KbmBind(std::string* keymap, const char* control, const std::string& key) {
+	std::string      out;
+	std::string_view map = *keymap;
+	while (!map.empty()) {
+		const auto end = map.find(';');
+		const auto e   = map.substr(0, end);
+		map            = end == std::string_view::npos ? std::string_view() : map.substr(end + 1);
+		const auto eq  = e.find('=');
+		if (eq == std::string_view::npos || e.substr(0, eq) == control || e.substr(eq + 1) == key) continue;
+		out += std::string(e) + ";";
+	}
+	out += std::string(control) + "=" + key;
+	*keymap = out;
+}
+
+int g_rebind = -1; // the action waiting for a key (index in kKbmActions), -1 none
 
 struct Item {
 	std::string id;
@@ -293,6 +368,34 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc, bool in_game, const La
 		Row pad = StrRow(T("Tipo de mando"), T("Los botones que se muestran. Automático: los del mando conectado (Xbox o PlayStation)."), Items(kPadTypes, kPadTypeCount),
 		                 &s.pad_type, [&s] { ApplyPadType(s); });
 		t.rows.push_back(pad);
+		// (kbm) keyboard / mouse
+		t.rows.push_back(StrRow(T("Teclado y ratón"), T("Jugar con teclado y ratón (WASD y ratón para la cámara). El último que toques, mando o teclado, manda."),
+		                        Items(kYesNo, kYesNoCount), &s.kbm, [&s] { ApplyKbm(s); }));
+		t.rows.push_back(SliderRow(T("Sensibilidad del ratón"), T("Velocidad de la cámara con el ratón. Sin aceleración."), &s.mouse_sens, 20, 300, 10, "%",
+		                           [&s] { ApplyKbm(s); }));
+		t.rows.push_back(StrRow(T("Invertir ratón vertical"), T("Mover el ratón hacia arriba mira hacia abajo."), Items(kYesNo, kYesNoCount), &s.mouse_invert,
+		                        [&s] { ApplyKbm(s); }));
+		for (int i = 0; in_game && i < kKbmActionCount; i++) { // rebinding: F1 menu in the game
+			Row r;
+			r.label  = T(kKbmActions[i].label);
+			r.tip    = T("Intro / clic: pulsa la tecla o botón del ratón nuevo. Esc: cancelar.");
+			r.value  = g_rebind == i ? std::string(T("Pulsa una tecla...")) : KbmKeysOf(s.keymap, kKbmActions[i].control);
+			r.action = [i] {
+				g_rebind                 = i;
+				InputDevice::g_rebinding = true;
+			};
+			t.rows.push_back(r);
+		}
+		{
+			Row r;
+			r.label  = T("Restablecer teclas");
+			r.tip    = T("Vuelve a las teclas por defecto.");
+			r.action = [&s] {
+				s.keymap.clear();
+				ApplyKbm(s);
+			};
+			t.rows.push_back(r);
+		}
 		t.rows.push_back(StrRow(T("Vibración del mando"), T("La fuerza de la vibración. Select (o Tab) = panel táctil."), Items(kPercent, kPercentCount), &s.vibration));
 		t.rows.push_back(StrRow(T("Volumen del altavoz del mando"), T("El altavoz del DualSense."), Items(kPercent, kPercentCount), &s.pad_volume));
 		t.rows.push_back(SliderRow(T("Volumen del juego"), T("Sube el sonido del juego por encima del máximo, con limitador para que no distorsione."), &s.game_volume, 100, 300, 5, "%"));
@@ -1126,6 +1229,7 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 	bool        play = false, running = true, fullscreen = true;
 	float       mode_t = -10.0f; // (lanzador-f2) when F2 last switched (the top banner flashes)
 	ApplyPadType(s);
+	ApplyKbm(s);
 	Screen      screen = Screen::Main, next = Screen::Main;
 	float       enter_t = 0.0f, leave_t = -1.0f, load_t = 0.0f, exit_t = -1.0f;
 	int         section = 0, section_dir = 1;
@@ -2366,6 +2470,7 @@ enum class Nav { None, Up, Down, Left, Right, TabPrev, TabNext, Accept, Close };
 
 void Saved() {
 	SaveSettings(g_rt.ini_path, g_settings);
+	ApplyKbm(g_settings);
 	::Kernel::GameSettingsGuard::SetTargets(GameSettingsSpec(g_settings)); // Imagen: into the game's memory now
 	// Mandos: vibration and pad speaker at once (the rumble / haptics read the config on every buffer).
 	Config::SetControllerVibrationIntensity(static_cast<uint32_t>(std::clamp(std::atoi(g_settings.vibration.c_str()), 0, 100)));
@@ -2455,6 +2560,41 @@ void Apply(Nav nav) {
 bool OnEvent(const SDL_Event& e) {
 	std::scoped_lock lock(g_mutex);
 	Nav              nav = Nav::None;
+	// (kbm) Rebinding: the next key / mouse button / wheel step becomes the action's key; Esc cancels.
+	if (g_rebind >= 0 && g_open.load()) {
+		std::string key;
+		bool        done = false;
+		if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) {
+			done = true;
+			const SDL_Keycode k = e.key.key;
+			if (k != SDLK_ESCAPE && k != SDLK_F1 && k != SDLK_F7 && k != SDLK_F8 && k != SDLK_F10 && k != SDLK_F11) key = SDL_GetKeyName(k);
+		} else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+			done = true;
+			switch (e.button.button) {
+				case SDL_BUTTON_LEFT: key = "Mouse:Left"; break;
+				case SDL_BUTTON_RIGHT: key = "Mouse:Right"; break;
+				case SDL_BUTTON_MIDDLE: key = "Mouse:Middle"; break;
+				case SDL_BUTTON_X1: key = "Mouse:X1"; break;
+				case SDL_BUTTON_X2: key = "Mouse:X2"; break;
+				default: break;
+			}
+		} else if (e.type == SDL_EVENT_MOUSE_WHEEL && e.wheel.y != 0) {
+			done = true;
+			key  = (e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y) > 0 ? "Mouse:WheelUp" : "Mouse:WheelDown";
+		}
+		if (e.type == SDL_EVENT_KEY_UP || e.type == SDL_EVENT_MOUSE_BUTTON_UP || e.type == SDL_EVENT_MOUSE_MOTION) return true;
+		if (done) {
+			if (!key.empty()) {
+				KbmBind(&g_settings.keymap, kKbmActions[g_rebind].control, key);
+				SaveSettings(g_rt.ini_path, g_settings);
+				ApplyKbm(g_settings);
+			}
+			g_rebind                 = -1;
+			InputDevice::g_rebinding = false;
+			Touch();
+			return true;
+		}
+	}
 	if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_F1) {
 		if (!e.key.repeat) SetOpen(!g_open.load());
 		return true;
@@ -2852,6 +2992,7 @@ void InstallInGameMenu(const Runtime& runtime, const Settings& launched) {
 		g_rt       = runtime;
 		g_settings = launched;
 		ApplyPadType(launched);
+		ApplyKbm(launched);
 		g_launched = launched;
 	}
 	PortHooks::g_hooks = &kHooks;

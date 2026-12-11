@@ -23,6 +23,7 @@
 #include "graphics/presentation/renderDoc.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/window/hostInput.h"
+#include "common/inputDevice.h"
 #include "graphics/presentation/window/windowInternal.h"
 #include "kytyGitVersion.h"
 #include "libs/controller.h"
@@ -553,6 +554,31 @@ void WindowContext::ProcessEvent(double time_s) {
 			HostInputToggleMouseToJoystick();
 		}
 		return;
+	}
+	// (kbm) The device in use (button icons) and the mouse camera / wheel while the mouse is captured.
+	switch (event->type) {
+		case SDL_EVENT_GAMEPAD_BUTTON_DOWN: {
+			const auto t = SDL_GetGamepadTypeForID(event->gbutton.which);
+			InputDevice::SetActive(t == SDL_GAMEPAD_TYPE_PS3 || t == SDL_GAMEPAD_TYPE_PS4 || t == SDL_GAMEPAD_TYPE_PS5
+			                           ? InputDevice::kPadPs
+			                           : InputDevice::kPadXbox);
+			break;
+		}
+		case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+			if (event->gaxis.value > 16000 || event->gaxis.value < -16000) {
+				const auto t = SDL_GetGamepadTypeForID(event->gaxis.which);
+				InputDevice::SetActive(t == SDL_GAMEPAD_TYPE_PS3 || t == SDL_GAMEPAD_TYPE_PS4 || t == SDL_GAMEPAD_TYPE_PS5
+				                           ? InputDevice::kPadPs
+				                           : InputDevice::kPadXbox);
+			}
+			break;
+		case SDL_EVENT_MOUSE_MOTION: HostInputMouseMotion(event->motion.xrel, event->motion.yrel); break;
+		case SDL_EVENT_MOUSE_WHEEL: {
+			const float y = event->wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -event->wheel.y : event->wheel.y;
+			if (y != 0 && HostInputMouseWheel(y > 0 ? 1 : -1)) return;
+			break;
+		}
+		default: break;
 	}
 	if (ProcessSystemOverlayInput(*event)) {
 		return;

@@ -131,6 +131,10 @@ struct Settings {
 	std::string vibration = "100";       // vibracion: --controller-vibration
 	std::string pad_volume = "50";       // volumen_mando: --controller-volume
 	std::string pad_type = "auto";       // tipo_mando: auto (SDL_GetGamepadType), playstation, xbox: the buttons shown
+	std::string kbm = "1";               // teclado_raton: KYTY_WOLV_KBM (keyboard / mouse play, PC layout)
+	std::string mouse_sens = "100";      // sensibilidad_raton: KYTY_WOLV_MOUSE_SENS (20..300 %)
+	std::string mouse_invert = "0";      // invertir_raton: KYTY_WOLV_MOUSE_INVERT (vertical axis)
+	std::string keymap;                  // teclas: KYTY_WOLV_KEYMAP ("Accion=Tecla;..." over InputDevice::kDefaultMap)
 	std::string game_volume = "150";     // volumen_juego: --audio-gain (100..300 %, slider in steps of 5)
 	// [Avanzado]
 	std::string extra;                   // KEY=VALUE;KEY=VALUE environment switches

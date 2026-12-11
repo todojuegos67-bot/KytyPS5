@@ -209,8 +209,8 @@ const Choice kInternalRes[] = {{"auto", "Automática"}, {"720", "720p (1280 x 72
 const int    kInternalResCount = 5;
 const Choice kOutputRes[] = {{"auto", "Automática"}, {"2160", "4K (2160p)"}, {"1080", "1080p"}};
 const int    kOutputResCount = 3;
-const Choice kPadTypes[] = {{"auto", "Automático"}, {"playstation", "PlayStation"}, {"xbox", "Xbox"}};
-const int    kPadTypeCount = 3;
+const Choice kPadTypes[] = {{"auto", "Automático"}, {"playstation", "PlayStation"}, {"xbox", "Xbox"}, {"teclado", "Teclado"}};
+const int    kPadTypeCount = 4;
 const Choice kVblank[] = {{"120", "120 Hz"}, {"60", "60 Hz"}};
 const int    kVblankCount = 2;
 const Choice kPercent[] = {{"0", "0 %"}, {"25", "25 %"}, {"50", "50 %"}, {"75", "75 %"}, {"100", "100 %"}};
@@ -457,7 +457,12 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 		arg("--audio-gain");
 		arg(std::to_string(s.game_volume.empty() ? 150 : std::clamp(std::atoi(s.game_volume.c_str()), 100, 300)));
 	}
-	env("KYTY_WOLV_PAD_TYPE", s.pad_type); // Tipo de mando (port menus; the game's own icons: see wv-menu.cpp)
+	env("KYTY_WOLV_PAD_TYPE", s.pad_type);
+	// (kbm) keyboard / mouse play (hostInput.cpp): on / off, mouse speed, vertical invert, the user's keys.
+	env("KYTY_WOLV_KBM", s.kbm == "0" ? "0" : "1");
+	env("KYTY_WOLV_MOUSE_SENS", s.mouse_sens);
+	env("KYTY_WOLV_MOUSE_INVERT", s.mouse_invert == "1" ? "1" : "0");
+	env("KYTY_WOLV_KEYMAP", s.keymap); // Tipo de mando (port menus; the game's own icons: see wv-menu.cpp)
 	arg("--vblank-frequency");
 	arg(s.vblank == "60" ? "60" : "120");
 
@@ -681,7 +686,15 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	str("vibracion", &s->vibration);
 	str("volumen_mando", &s->pad_volume);
 	str("tipo_mando", &s->pad_type);
-	if (s->pad_type != "playstation" && s->pad_type != "xbox") s->pad_type = "auto";
+	if (s->pad_type != "playstation" && s->pad_type != "xbox" && s->pad_type != "teclado") s->pad_type = "auto";
+	str("teclado_raton", &s->kbm);
+	str("sensibilidad_raton", &s->mouse_sens);
+	{
+		const int v = s->mouse_sens.empty() ? 100 : std::clamp(std::atoi(s->mouse_sens.c_str()), 20, 300);
+		s->mouse_sens = std::to_string(v - v % 10);
+	}
+	str("invertir_raton", &s->mouse_invert);
+	str("teclas", &s->keymap);
 	str("volumen_juego", &s->game_volume);
 	{
 		const int v = s->game_volume.empty() ? 150 : std::clamp(std::atoi(s->game_volume.c_str()), 100, 300);
@@ -708,7 +721,9 @@ bool SaveSettings(const std::string& path, const Settings& s) {
 	for (int i = 0; i < kImageRowCount; i++) o << kImageRows[i].key << "=" << s.image[i] << "\n";
 	o << "[Reescalado]\nreescalador=" << s.upscaler << "\ncalidad_reescalado=" << s.upscale_quality << "\ndlss_preset=" << s.dlss_preset << "\nnitidez=" << s.sharpness << "\n";
 	o << "[FrameGeneration]\nframegen=" << s.framegen << "\nframegen_multiplicador=" << s.framegen_mult << "\n";
-	o << "[Mandos]\nvibracion=" << s.vibration << "\nvolumen_mando=" << s.pad_volume << "\ntipo_mando=" << s.pad_type << "\nvolumen_juego=" << s.game_volume << "\n";
+	o << "[Mandos]\nvibracion=" << s.vibration << "\nvolumen_mando=" << s.pad_volume << "\ntipo_mando=" << s.pad_type << "\nvolumen_juego=" << s.game_volume
+	  << "\nteclado_raton=" << s.kbm << "\nsensibilidad_raton=" << s.mouse_sens << "\ninvertir_raton=" << s.mouse_invert
+	  << "\nteclas=" << s.keymap << "\n";
 	o << "[Avanzado]\nextra=" << s.extra << "\nargumentos_extra=" << s.extra_args << "\n";
 	const auto target = std::filesystem::path(reinterpret_cast<const char8_t*>((path).c_str()));
 	auto       tmp    = target;

@@ -11,6 +11,8 @@
 
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
+#include "common/inputDevice.h"
+#include "common/portHooks.h"
 #include "common/logging/log.h"
 #include "libs/controller.h"
 
@@ -503,11 +505,191 @@ bool IsCursorActivity(const SDL_Event& event) {
 	return which != SDL_TOUCH_MOUSEID && which != SDL_PEN_MOUSEID;
 }
 
+
+// ---------------------------------------------------------------------------------------------------------------------
+// (kbm) Keyboard and mouse play, PC action-game layout (KYTY_WOLV_KBM, on by default; =0 = the emulator's old keys).
+// Keys and mouse buttons press the virtual pad's buttons; WASD is the left stick; the mouse turns the camera through the
+// right stick: linear in the mouse speed (no acceleration curve), an anti-deadzone so the slowest movement already
+// turns, sampled every 4 ms. The mouse is captured while playing and freed while a port menu / panel (F1, F8, F10) is
+// shown or the window loses focus. The map is InputDevice::g_map ("Action=Key;..."), changed live by the F1 menu.
+// ---------------------------------------------------------------------------------------------------------------------
+
+constexpr uint8_t KBM_WHEEL_UP   = 200; // pseudo mouse buttons for the wheel
+constexpr uint8_t KBM_WHEEL_DOWN = 201;
+
+// The default layout (Action=Key). Also the list the menu shows, in this order.
+constexpr std::string_view KBM_DEFAULT_MAP = InputDevice::kDefaultMap;
+
+bool KbmOn() {
+	static const bool env = [] {
+		const char* v = std::getenv("KYTY_WOLV_KBM");
+		return v == nullptr || v[0] != '0';
+	}();
+	return env && InputDevice::g_kbm_enabled.load(std::memory_order_relaxed);
+}
+
+struct KbmBinding {
+	SDL_Keycode key   = SDLK_UNKNOWN;
+	uint8_t     mouse = 0;
+	std::size_t control = INVALID_CONTROL;
+};
+
+uint8_t KbmMouseFromName(std::string_view n) {
+	if (n == "Mouse:WheelUp") return KBM_WHEEL_UP;
+	if (n == "Mouse:WheelDown") return KBM_WHEEL_DOWN;
+	return MouseButtonFromName(n);
+}
+
+void KbmParse(std::string_view text, std::vector<KbmBinding>* out) {
+	while (!text.empty()) {
+		const auto end   = text.find(';');
+		const auto entry = text.substr(0, end);
+		text             = end == std::string_view::npos ? std::string_view() : text.substr(end + 1);
+		const auto eq    = entry.find('=');
+		if (eq == std::string_view::npos) continue;
+		KbmBinding b;
+		b.control = ControlFromName(entry.substr(0, eq));
+		const auto host = entry.substr(eq + 1);
+		b.mouse = KbmMouseFromName(host);
+		if (b.mouse == 0) b.key = NormalizeKey(SDL_GetKeyFromName(std::string(host).c_str()));
+		if (b.control == INVALID_CONTROL || (b.key == SDLK_UNKNOWN && b.mouse == 0)) continue;
+		if (b.key == SDLK_F1 || b.key == SDLK_F7 || b.key == SDLK_F8 || b.key == SDLK_F10 || b.key == SDLK_F11) continue;
+		// A key / button given again in the user's map replaces the default one.
+		std::erase_if(*out, [&b](const KbmBinding& o) {
+			return (b.key != SDLK_UNKNOWN && o.key == b.key) || (b.mouse != 0 && o.mouse == b.mouse);
+		});
+		out->push_back(b);
+	}
+}
+
+const std::vector<KbmBinding>& KbmMap() {
+	static std::vector<KbmBinding> map;
+	static uint32_t                rev = ~0u;
+	const uint32_t                 now = InputDevice::g_map_rev.load(std::memory_order_acquire);
+	if (now != rev) {
+		rev = now;
+		map.clear();
+		const std::string user = InputDevice::GetMap();
+		KbmParse(KBM_DEFAULT_MAP, &map);
+		if (!user.empty()) {
+			// A user action replaces every default binding of that action, then its own keys are added.
+			std::vector<KbmBinding> mine;
+			KbmParse(user, &mine);
+			for (const auto& m: mine) {
+				std::erase_if(map, [&m](const KbmBinding& o) { return o.control == m.control; });
+			}
+			for (const auto& m: mine) {
+				std::erase_if(map, [&m](const KbmBinding& o) {
+					return (m.key != SDLK_UNKNOWN && o.key == m.key) || (m.mouse != 0 && o.mouse == m.mouse);
+				});
+				map.push_back(m);
+			}
+		}
+	}
+	return map;
+}
+
+bool KbmPress(SDL_Keycode key, uint8_t mouse, bool down) {
+	bool any = false;
+	key      = NormalizeKey(key);
+	for (const auto& b: KbmMap()) {
+		if ((key != SDLK_UNKNOWN && b.key == key) || (mouse != 0 && b.mouse == mouse)) {
+			SetControl(b.control, down);
+			any = true;
+		}
+	}
+	return any;
+}
+
+// Mouse -> right stick. Accumulates the raw relative motion; each 4 ms sample turns it into a stick deflection.
+struct KbmMouse {
+	bool     captured = false;
+	float    acc_x = 0, acc_y = 0;
+	uint64_t last_ns = 0;
+	bool     output  = false;
+	uint64_t wheel_release_at[2] {0, 0};
+};
+KbmMouse g_kbm;
+
+constexpr int KBM_SAMPLE_MS = 4;
+
+float KbmEnvF(const char* name, float def) {
+	const char* v = std::getenv(name);
+	if (v == nullptr || v[0] == '\0') return def;
+	const float f = std::strtof(v, nullptr);
+	return std::isfinite(f) ? f : def;
+}
+
+void KbmStick(float sx, float sy) {
+	const auto axis = [](float v) { return std::clamp(128 + static_cast<int>(std::lround(v * 127.0f)), 0, 255); };
+	Controller::SetRightStick(Controller::HOST_INPUT_CONTROLLER_ID, axis(sx), axis(sy));
+}
+
+// Called every KBM_SAMPLE_MS while captured.
+void KbmSample(uint64_t now_ns) {
+	static const float gain   = KbmEnvF("KYTY_WOLV_MOUSE_GAIN", 0.0045f);  // stick per (pixel/ms)... per count/ms
+	static const float antidz = std::clamp(KbmEnvF("KYTY_WOLV_MOUSE_ANTIDZ", 0.18f), 0.0f, 0.6f);
+	const float        dt_ms  = g_kbm.last_ns == 0 ? static_cast<float>(KBM_SAMPLE_MS)
+	                                               : std::max(1.0f, static_cast<float>(now_ns - g_kbm.last_ns) / 1e6f);
+	g_kbm.last_ns = now_ns;
+	float dx = g_kbm.acc_x, dy = g_kbm.acc_y;
+	g_kbm.acc_x = g_kbm.acc_y = 0;
+	if (dx == 0 && dy == 0) {
+		if (g_kbm.output) {
+			KbmStick(0, 0);
+			g_kbm.output = false;
+		}
+		return;
+	}
+	if (InputDevice::g_mouse_invert_y.load(std::memory_order_relaxed)) dy = -dy;
+	const float sens = std::clamp(InputDevice::g_mouse_sens.load(std::memory_order_relaxed), 0.1f, 5.0f);
+	// Speed in counts per ms -> deflection, linear; then the anti-deadzone keeps the direction and lifts the magnitude.
+	float       sx = dx / dt_ms * gain * sens * 10.0f;
+	float       sy = dy / dt_ms * gain * sens * 10.0f;
+	const float m  = std::hypot(sx, sy);
+	if (m > 0) {
+		const float out = std::min(1.0f, antidz + (1.0f - antidz) * std::min(m, 1.0f));
+		sx              = sx / m * out;
+		sy              = sy / m * out;
+	}
+	KbmStick(sx, sy);
+	g_kbm.output = true;
+}
+
+bool KbmWantCapture(SDL_Window* window) {
+	if (!KbmOn() || window == nullptr) return false;
+	if (InputDevice::g_rebinding.load(std::memory_order_relaxed)) return false;
+	if (SDL_GetKeyboardFocus() != window) return false;
+	if (PortHooks::g_hooks != nullptr && PortHooks::g_hooks->visible != nullptr && PortHooks::g_hooks->visible()) return false;
+	return true;
+}
+
+void KbmSetCapture(SDL_Window* window, bool on) {
+	if (on == g_kbm.captured) return;
+	if (SDL_SetWindowRelativeMouseMode(window, on)) {
+		g_kbm.captured = on;
+		g_kbm.acc_x = g_kbm.acc_y = 0;
+		g_kbm.last_ns = 0;
+		if (!on && g_kbm.output) {
+			KbmStick(0, 0);
+			g_kbm.output = false;
+		}
+		LOGF("(kbm) mouse %s\n", on ? "captured" : "released");
+	}
+}
+
 } // namespace
 
 void HostInputInit(SDL_Window* window) {
 	GetInputMap();
 	g_mouse_window = window;
+	// (kbm) The launcher's choices (wv-settings.cpp); the port's F1 menu changes them live afterwards.
+	if (const char* v = std::getenv("KYTY_WOLV_MOUSE_SENS"); v != nullptr && v[0] != '\0') {
+		InputDevice::g_mouse_sens = std::clamp(static_cast<float>(std::atof(v)) / 100.0f, 0.1f, 5.0f);
+	}
+	if (const char* v = std::getenv("KYTY_WOLV_MOUSE_INVERT"); v != nullptr) InputDevice::g_mouse_invert_y = v[0] == '1';
+	if (const char* v = std::getenv("KYTY_WOLV_KEYMAP"); v != nullptr) InputDevice::SetMap(v);
+	LOGF("(kbm) keyboard/mouse %s\n", KbmOn() ? "on (WASD, mouse camera)" : "off (KYTY_WOLV_KBM=0)");
 	StartAutoInput();
 	if (Config::HideCursorEnabled()) {
 		g_cursor_hide_at = SDL_GetTicks() + CURSOR_IDLE_HIDE_MS;
@@ -544,6 +726,12 @@ void HostInputShutdown() {
 }
 
 void HostInputKey(int key_code, bool down) {
+	if (InputDevice::g_rebinding.load(std::memory_order_relaxed)) return;
+	if (KbmOn()) {
+		if (down) InputDevice::SetActive(InputDevice::kKeyboard);
+		KbmPress(static_cast<SDL_Keycode>(key_code), 0, down);
+		return;
+	}
 	const auto& map = GetInputMap();
 	if (map.Custom()) {
 		SetControl(map.FindKey(key_code), down);
@@ -553,6 +741,14 @@ void HostInputKey(int key_code, bool down) {
 }
 
 void HostInputMouseButton(uint8_t mouse_button, bool down) {
+	if (InputDevice::g_rebinding.load(std::memory_order_relaxed)) return;
+	if (KbmOn()) {
+		// Clicks reach the game only while the mouse is captured (a click on a freed cursor is for the menus).
+		if (down && !g_kbm.captured) return;
+		if (down) InputDevice::SetActive(InputDevice::kKeyboard);
+		KbmPress(SDLK_UNKNOWN, mouse_button, down);
+		return;
+	}
 	const auto& map = GetInputMap();
 	if (map.Custom() && mouse_button != 0) {
 		SetControl(map.FindMouseButton(mouse_button), down);
@@ -575,7 +771,49 @@ void HostInputToggleMouseToJoystick() {
 	LOGF("Mouse to right stick: enabled (F7 to release)\n");
 }
 
+bool HostInputMouseWheel(int y) {
+	if (!KbmOn() || !g_kbm.captured || y == 0) return false;
+	InputDevice::SetActive(InputDevice::kKeyboard);
+	const uint8_t b = y > 0 ? KBM_WHEEL_UP : KBM_WHEEL_DOWN;
+	if (KbmPress(SDLK_UNKNOWN, b, true)) g_kbm.wheel_release_at[y > 0 ? 0 : 1] = SDL_GetTicks() + 80; // a 80 ms tap
+	return true;
+}
+
+void HostInputMouseMotion(float dx, float dy) {
+	if (!KbmOn() || !g_kbm.captured) return;
+	if (dx != 0 || dy != 0) InputDevice::SetActive(InputDevice::kKeyboard);
+	g_kbm.acc_x += dx;
+	g_kbm.acc_y += dy;
+}
+
 bool HostInputWaitEvent(SDL_Event* event) {
+	if (KbmOn() || g_kbm.captured) {
+		KbmSetCapture(g_mouse_window, KbmWantCapture(g_mouse_window) && !g_mouse.enabled);
+		int        timeout = -1;
+		const auto now     = SDL_GetTicks();
+		for (int i = 0; i < 2; i++) {
+			if (g_kbm.wheel_release_at[i] != 0) {
+				if (now >= g_kbm.wheel_release_at[i]) {
+					KbmPress(SDLK_UNKNOWN, i == 0 ? KBM_WHEEL_UP : KBM_WHEEL_DOWN, false);
+					g_kbm.wheel_release_at[i] = 0;
+				} else {
+					timeout = timeout < 0 ? static_cast<int>(g_kbm.wheel_release_at[i] - now)
+					                      : std::min(timeout, static_cast<int>(g_kbm.wheel_release_at[i] - now));
+				}
+			}
+		}
+		if (g_kbm.captured) {
+			const uint64_t ns = SDL_GetTicksNS();
+			if (g_kbm.last_ns == 0 || ns >= g_kbm.last_ns + KBM_SAMPLE_MS * 1000000ull) KbmSample(ns);
+			timeout = timeout < 0 ? KBM_SAMPLE_MS : std::min(timeout, KBM_SAMPLE_MS);
+		} else {
+			// Menus open: a 250 ms check is enough to take the mouse back when they close.
+			timeout = timeout < 0 ? 250 : std::min(timeout, 250);
+		}
+		if (!g_mouse.enabled) {
+			return SDL_WaitEventTimeout(event, timeout);
+		}
+	}
 	int timeout = -1;
 	if (!g_mouse.enabled || SDL_GetKeyboardFocus() != g_mouse_window) {
 		g_mouse.next_poll = 0;
