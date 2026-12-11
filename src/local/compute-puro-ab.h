@@ -31,6 +31,7 @@ struct Side {
 };
 struct State {
 	Side    side[2];
+	Side    win[2]; // (12-11) solo los ultimos 30 s (desde la linea anterior): p99 por ventana
 	int     cur = 0; // 0 = A (emulador), 1 = B (nativo)
 	int64_t t0 = 0, last = 0, last_report = 0, last_idle = 0;
 	bool    skip = true;
@@ -39,6 +40,10 @@ inline State& S() {
 	static State* s = new State;
 	return *s;
 }
+// (12-11) Fotogramas vistos (hilo de render) y la linea [compute-puro] que se escribe con cada linea A/B
+// (computePuro.inc la pone): antes solo salia cada 5000 dispatches nativos y, si el lote no entraba, nunca.
+inline uint64_t g_frame = 0;
+inline void (*g_informe)() = nullptr;
 
 // Hilo de render: el lote nativo esta activo ahora (sin A/B: siempre).
 [[nodiscard]] inline bool Nativo() noexcept { return !On() || S().cur == 1; }
@@ -63,6 +68,16 @@ inline void Report(int64_t now) {
 	            ra, rb, rb - ra, static_cast<unsigned long long>(a.frames), static_cast<unsigned long long>(b.frames),
 	            avg(a.frame_ms, a.frames), avg(b.frame_ms, b.frames), P99(a.hist, a.frames), P99(b.hist, b.frames),
 	            P99(a.hist_r, a.frames), P99(b.hist_r, b.frames));
+	const Side& wa = s.win[0];
+	const Side& wb = s.win[1];
+	std::printf("[compute-puro-ab] ultimos 30 s: render A %.3f | B %.3f ms | B-A %+.3f (%llu/%llu fot); p99 render A %.1f | B %.1f | "
+	            "B-A %+.1f; p99 fotograma A %.1f | B %.1f\n",
+	            avg(wa.render_ms, wa.frames), avg(wb.render_ms, wb.frames), avg(wb.render_ms, wb.frames) - avg(wa.render_ms, wa.frames),
+	            static_cast<unsigned long long>(wa.frames), static_cast<unsigned long long>(wb.frames), P99(wa.hist_r, wa.frames),
+	            P99(wb.hist_r, wb.frames), P99(wb.hist_r, wb.frames) - P99(wa.hist_r, wa.frames), P99(wa.hist, wa.frames),
+	            P99(wb.hist, wb.frames));
+	s.win[0] = Side {}, s.win[1] = Side {};
+	if (g_informe != nullptr) g_informe();
 	std::fflush(stdout);
 	s.last_report = now;
 }
@@ -89,7 +104,12 @@ inline void OnFrame(int64_t idle_ns) {
 		const auto j = static_cast<uint32_t>((r > 0 ? r : 0) * 10.0);
 		++x.hist[i < HistN ? i : HistN - 1];
 		++x.hist_r[j < HistN ? j : HistN - 1];
+		Side& w = s.win[s.cur];
+		++w.frames, w.frame_ms += frame, w.render_ms += r;
+		++w.hist[i < HistN ? i : HistN - 1];
+		++w.hist_r[j < HistN ? j : HistN - 1];
 	}
+	++g_frame;
 	s.skip       = false;
 	const int nc = static_cast<int>(((now - s.t0) / 5'000'000'000ll) & 1);
 	if (nc != s.cur) s.cur = nc, s.skip = true;

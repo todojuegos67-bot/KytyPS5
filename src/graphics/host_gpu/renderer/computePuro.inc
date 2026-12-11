@@ -29,6 +29,25 @@ constexpr uint64_t kHashArgs = 0xfe938d3a2d22b5c2ull; // (cs_fe938d3a2d22b5c2, 0
 constexpr uint32_t kMaxLote  = 1024;                  // (registros de 32 B: 32 KiB, por debajo de vkCmdUpdateBuffer)
 constexpr uint32_t kVerifRanuras = 4;
 
+// (12-11) Tope de dispatches por lote (KYTY_COMPUTE_PURO_LOTE, 16..1024; 256 por defecto): un lote largo concentra en un
+// solo punto del envio la subida de registros (32 B por dispatch, vkCmdUpdateBuffer) y su dispatch propio; partido en
+// trozos de 256 se siguen ahorrando ~255 de cada 256 dispatches de Vulkan.
+inline uint32_t MaxLote() {
+	static const uint32_t m = [] {
+		const char* v = std::getenv("KYTY_COMPUTE_PURO_LOTE");
+		const long  n = v != nullptr ? std::strtol(v, nullptr, 10) : 256;
+		return static_cast<uint32_t>(n < 16 ? 16 : (n > 1024 ? 1024 : n));
+	}();
+	return m;
+}
+
+// (12-11, log 20261211-025834-781: ni una linea [compute-puro] periodica en 3562 fotogramas B) Por que un dispatch 1x1x1
+// candidato NO entra en el lote: el motivo de la puerta, contado y escrito con cada linea A/B.
+enum Puerta { GSaltar, GPasada, GEspec, GModo, GVentanaA, GRol, GCaptura, GDireccion, GHash, GSgpr, GEntra, GCount };
+const char* const kPuerta[GCount] = {"saltar (tras rechazo)", "pasada de estado/trozos/parada", "especulacion",
+                                     "modo apagado", "ventana A (emulador)", "rol de especulacion", "captura",
+                                     "direccion de shader", "otro CS", "user_sgpr < 2", "ENTRA"};
+
 enum Motivo { MNativo, MUd, MFormato, MAlinea, MRango, MBufer, MSolape, MOtroBufer, MInit, MCount };
 const char* const kMotivo[MCount] = {"nativo", "tabla ud ilegible", "formato", "alineacion", "fuera de rango",
                                      "sin VkBuffer", "solape con entradas", "otro bufer (corta el lote)", "init"};
@@ -61,6 +80,10 @@ struct Estado {
 	uint64_t                total = 0, n_m[MCount] {}, lotes = 0, lotes_partidos = 0, max_lote = 0;
 	uint64_t                cortes[256] {}; // (opcode del paquete que corto el lote)
 	uint64_t                sh_iguales = 0; // (SetShader con el mismo CS entre dispatches: absorbido, el lote sigue)
+	uint64_t                puerta[GCount] {}; // (12-11: ver Puerta)
+	// (12-11) Coste en el hilo de render de Anadir + Lanzar: total, por fotograma (max) y por ventana de la linea.
+	uint64_t                ns_total = 0, ns_fot = 0, ns_fot_max = 0, fot_id = 0, fot_con = 0, ns_lanzar_max = 0;
+	uint64_t                w_lotes = 0, w_nat = 0, w_max = 0, w_comp = 0, w_dist = 0, w_cortes = 0, w_sh = 0;
 	// Verificacion
 	struct Ranura {
 		VkBuffer      rb = VK_NULL_HANDLE; // (host: [0..4] nativo, [8..12] emulador)
@@ -205,8 +228,54 @@ void Informe() {
 		            static_cast<unsigned long long>(s.comparadas), static_cast<unsigned long long>(s.distintas), s.dist_ej[0],
 		            s.dist_ej[1], s.dist_ej[2], s.dist_ej[3], s.dist_ej[4], s.dist_ej[5], s.dist_ej[6], s.dist_ej[7],
 		            s.dist_ej[8], s.dist_ej[9]);
+	// (12-11) Por ventana (desde la linea anterior): lo que cambio, el coste en el hilo de render y la puerta.
+	{
+		uint64_t c_tot = 0;
+		for (uint32_t i = 0; i < 256; ++i) c_tot += s.cortes[i];
+		std::string pu;
+		for (uint32_t i = 0; i < GCount; ++i)
+			if (s.puerta[i] != 0) pu += fmt::format(" {}:{}", kPuerta[i], s.puerta[i]);
+		const uint64_t nat = s.n_m[MNativo] - s.w_nat, lot = s.lotes - s.w_lotes;
+		std::printf("[compute-puro] ventana: NATIVOS %llu en %llu lotes (max %llu, tope %u), ahorrados %llu, cortes %llu, SetShader "
+		            "igual %llu | hilo de render: %.3f ms/fot en %llu fot con lote, peor fotograma %.3f ms, peor Lanzar %.3f ms | "
+		            "verificacion: comparadas %llu, DIFERENCIAS %llu | puerta (acumulado):%s\n",
+		            static_cast<unsigned long long>(nat), static_cast<unsigned long long>(lot),
+		            static_cast<unsigned long long>(s.w_max), MaxLote(),
+		            static_cast<unsigned long long>(nat - std::min(nat, lot)), static_cast<unsigned long long>(c_tot - s.w_cortes),
+		            static_cast<unsigned long long>(s.sh_iguales - s.w_sh),
+		            s.fot_con != 0 ? static_cast<double>(s.ns_total) / 1e6 / static_cast<double>(s.fot_con) : 0.0,
+		            static_cast<unsigned long long>(s.fot_con), static_cast<double>(s.ns_fot_max) / 1e6,
+		            static_cast<double>(s.ns_lanzar_max) / 1e6, static_cast<unsigned long long>(s.comparadas - s.w_comp),
+		            static_cast<unsigned long long>(s.distintas - s.w_dist), pu.c_str());
+		s.w_nat = s.n_m[MNativo], s.w_lotes = s.lotes, s.w_max = 0, s.w_comp = s.comparadas, s.w_dist = s.distintas;
+		s.w_cortes = c_tot, s.w_sh = s.sh_iguales;
+		s.ns_total = 0, s.fot_con = 0, s.ns_fot_max = 0, s.ns_lanzar_max = 0;
+	}
 	std::fflush(stdout);
 }
+
+// (12-11) Coste de Anadir / Lanzar en el hilo de render, por fotograma (ComputePuroAb::g_frame).
+inline int g_reloj_prof = 0; // (Anadir llama a Lanzar: solo el de fuera suma)
+struct Reloj {
+	int64_t t0 = ComputePuroAb::NowNs();
+	bool    lanzar;
+	explicit Reloj(bool l): lanzar(l) { ++g_reloj_prof; }
+	~Reloj() {
+		auto&          s = g_s;
+		const uint64_t d = static_cast<uint64_t>(ComputePuroAb::NowNs() - t0);
+		if (lanzar) s.ns_lanzar_max = std::max(s.ns_lanzar_max, d);
+		if (--g_reloj_prof != 0) return;
+		if (s.fot_id != ComputePuroAb::g_frame) s.fot_id = ComputePuroAb::g_frame, s.ns_fot = 0, ++s.fot_con;
+		s.ns_fot += d, s.ns_total += d;
+		s.ns_fot_max = std::max(s.ns_fot_max, s.ns_fot);
+	}
+};
+
+// Sin A/B la linea sale cada 5000 dispatches; con A/B, con cada linea A/B (30 s).
+inline const bool g_informe_puesto = [] {
+	ComputePuroAb::g_informe = &Informe;
+	return true;
+}();
 
 } // namespace ComputePuroNat
 
@@ -217,9 +286,25 @@ void RenderExecutor::ComputePuroCorte(uint32_t opcode) {
 	else ++ComputePuroNat::g_s.cortes[opcode & 0xffu];
 }
 
+void RenderExecutor::ComputePuroPuerta(uint32_t g) {
+	if (ComputePuroNat::Modo() != 0 && g < ComputePuroNat::GCount) ++ComputePuroNat::g_s.puerta[g];
+}
+
 bool RenderExecutor::ComputePuroEs(uint64_t cs_addr) {
-	if (ComputePuroNat::Modo() == 0 || !ComputePuroAb::Nativo() || Role() != 0 || Spec::Current() != nullptr || FrameCapture::Active()) return false;
-	return cs_addr != 0 && ShaderAddressValid(cs_addr) && ShaderHashAt(cs_addr) == ComputePuroNat::kHashArgs;
+	namespace P = ComputePuroNat;
+	const auto no = [this](uint32_t g) {
+		ComputePuroPuerta(g);
+		return false;
+	};
+	if (P::Modo() == 0) return false;
+	// (El CS primero: los demas dispatches 1x1x1 no cuentan en la puerta.)
+	if (cs_addr == 0 || !ShaderAddressValid(cs_addr)) return no(P::GDireccion);
+	if (ShaderHashAt(cs_addr) != P::kHashArgs) return no(P::GHash);
+	if (!ComputePuroAb::Nativo()) return no(P::GVentanaA);
+	if (Role() != 0) return no(P::GRol);
+	if (Spec::Current() != nullptr) return no(P::GEspec);
+	if (FrameCapture::Active()) return no(P::GCaptura);
+	return true;
 }
 
 bool RenderExecutor::ComputePuroAnadir(CommandBuffer& buffer, uint64_t ud) {
@@ -227,8 +312,9 @@ bool RenderExecutor::ComputePuroAnadir(CommandBuffer& buffer, uint64_t ud) {
 	auto& s = P::g_s;
 	auto& g = m_context.GetGraphics();
 	const RenderLockGuard lock(m_context.GetMutex());
+	const P::Reloj        reloj(false);
 	++s.total;
-	if (s.total % 5000 == 0) P::Informe();
+	if (!ComputePuroAb::On() && s.total % 5000 == 0) P::Informe();
 	const auto no = [&](P::Motivo m) {
 		++s.n_m[m];
 		return false;
@@ -264,7 +350,7 @@ bool RenderExecutor::ComputePuroAnadir(CommandBuffer& buffer, uint64_t ud) {
 	// Mismo A y B que el lote pendiente (si no, se lanza el pendiente y empieza otro).
 	const bool mismo_b = s.n != 0 && std::memcmp(s.v_b, vb.fields, 16) == 0;
 	const bool mismo_a = s.n != 0 && std::memcmp(s.v_a, va.fields, 16) == 0;
-	if (s.n != 0 && (!mismo_b || !mismo_a || s.n == P::kMaxLote)) ComputePuroLanzar(buffer);
+	if (s.n != 0 && (!mismo_b || !mismo_a || s.n >= P::MaxLote())) ComputePuroLanzar(buffer);
 	buffer.EndRendering(); // (como el camino normal antes de PrepareBindings: las subidas no van dentro de un pase)
 	auto&          cache = m_context.GetBufferCache();
 	const uint64_t align = g.StorageMinAlignment();
@@ -335,6 +421,7 @@ void RenderExecutor::ComputePuroLanzar(CommandBuffer& buffer, bool contar) {
 	const RenderLockGuard lock(m_context.GetMutex()); // (recursivo con el de Anadir: RenderMutex)
 	auto cmd = buffer.Handle();
 	if (s.n == 0) return;
+	const P::Reloj reloj(true);
 	const uint32_t n = s.n;
 	s.n              = 0;
 	buffer.EndRendering();
@@ -421,6 +508,7 @@ void RenderExecutor::ComputePuroLanzar(CommandBuffer& buffer, bool contar) {
 	s.n_m[P::MNativo] += n;
 	++s.lotes;
 	s.max_lote = std::max<uint64_t>(s.max_lote, n);
+	s.w_max    = std::max<uint64_t>(s.w_max, n);
 	for (uint32_t i = 0; i < n; ++i) m_context.GetCommandScheduler().CompleteDispatch();
 }
 

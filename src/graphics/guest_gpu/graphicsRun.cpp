@@ -6207,10 +6207,15 @@ void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_g
 // por subobjeto (paso 0x170): por cada uno, la tabla ud en COMPUTE_USER_DATA_0/1 (0x1d0cfd0) y un DISPATCH 1x1x1
 // (0x1d0a900); entradas comunes de solo lectura y una salida propia por dispatch. Aqui se juntan los seguidos.
 uint32_t CommandProcessor::ComputePuroRun(const uint32_t* packet, uint32_t dw, uint32_t mode, ComputePuroSh sh) {
-	if (std::exchange(m_cpuro_saltar, false)) return 0;
-	if (m_state_only || m_stop_at != nullptr || m_chunk_every != 0 || Spec::Current() != nullptr) return 0;
+	// (12-11) Cada salida de la puerta se cuenta (linea [compute-puro] ventana: puerta): el log del 20261211-025834-781 no
+	// tenia ni una linea periodica, el lote no entraba y no se sabia por que.
 	auto& ex = m_renderer.GetComputeRenderExecutor();
-	if (!ex.ComputePuroEs(m_sh_ctx.GetCs().cs_regs.data_addr) || m_sh_ctx.GetCs().cs_regs.user_sgpr < 2) return 0;
+	if (std::exchange(m_cpuro_saltar, false)) return ex.ComputePuroPuerta(0u /*GSaltar*/), 0;
+	if (Spec::Current() != nullptr) return ex.ComputePuroPuerta(2u /*GEspec*/), 0;
+	if (m_state_only || m_stop_at != nullptr || m_chunk_every != 0) return ex.ComputePuroPuerta(1u /*GPasada*/), 0;
+	if (!ex.ComputePuroEs(m_sh_ctx.GetCs().cs_regs.data_addr)) return 0;
+	if (m_sh_ctx.GetCs().cs_regs.user_sgpr < 2) return ex.ComputePuroPuerta(9u /*GSgpr*/), 0;
+	ex.ComputePuroPuerta(10u /*GEntra*/);
 	CheckBuffer();
 	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
 	const auto ud = [&] {

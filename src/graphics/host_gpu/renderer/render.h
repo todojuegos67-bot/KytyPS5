@@ -257,6 +257,7 @@ public:
 	// (verificacion, KYTY_COMPUTE_PURO_VERIFICAR=1) Tras el dispatch del emulador de una muestra: copia para comparar.
 	void               ComputePuroTras(CommandBuffer& buffer);
 	void               ComputePuroCorte(uint32_t opcode); // (el paquete que corto el lote, para el log)
+	void               ComputePuroPuerta(uint32_t g);     // (12-11: por que un candidato no entra; ComputePuroNat::Puerta)
 	// A state pass's direct dispatch (Spec::t_record): the copy the linear copy shader makes (journaled, as a speculation's
 	// CopyBuffer journals it; one on GPU-written memory: its destination written) or the surface a compute clear clears
 	// (predicted), as the catalog knows them.
