@@ -234,6 +234,11 @@ struct WeaveTurn {
 		uint32_t cuts         = 0;
 		uint64_t index_lists  = 0;
 		uint64_t marked_parts = 0;
+		// KYTY_WEAVE_TURN_LISTS as the parcel opened (Weave::TurnLists): the marked parts whose layouts loop walked the
+		// worker's events (bit 2), the events walked, and at bit 4 the parts whose list was compared, and differed.
+		uint32_t lists         = 0;
+		uint64_t list_parts    = 0, list_events = 0;
+		uint64_t list_verified = 0, list_mismatch = 0;
 		// The free log over the parcel's objects (Result::objects), read from the parcel's begin clock and each entry
 		// once: how far, the objects freed since the parcel began, and whether it turned over (none provably alive).
 		uint64_t                 freed_scanned = 0;
@@ -498,6 +503,14 @@ void WeaveLists(Weave::Result& r) {
 				made.first_set = sets.size() != before;
 			}
 		}
+		// KYTY_WEAVE_TURN_LISTS: the strand's draws its turn's layouts loop acts at, by the marks: a first use, or a
+		// pass begun.
+		const auto events_begin = lists.events.size();
+		if (r.turn_listed)
+			for (auto i = first; i < last; ++i)
+				if (const auto& made = r.made[i]; made.first_state || made.first_set || made.pass_begin)
+					lists.events.push_back(i);
+		strand.events = range_of(lists.events, events_begin);
 	}
 	// The register log, when it holds every made draw: each block's next write of the same block id.
 	auto& log = r.log;
@@ -549,6 +562,7 @@ bool RenderExecutor::WeaveParcelBegin(uint32_t worker, Weave::Parcel& parcel, HW
 	r.lists.pipelines.clear();
 	r.lists.touches.clear();
 	r.lists.placed.clear();
+	r.lists.events.clear();
 	r.log.draws.clear();
 	r.log.block_ids.clear();
 	r.log.block_bytes.clear();
@@ -568,6 +582,7 @@ bool RenderExecutor::WeaveParcelBegin(uint32_t worker, Weave::Parcel& parcel, HW
 	r.cpu_index_draws.clear();
 	r.cpu_index_listed = (Weave::TurnCuts() & 2u) != 0; // (KYTY_WEAVE_TURN_CUTS bit 2: once a make)
 	r.firsts_marked    = (Weave::TurnCuts() & 4u) != 0; // (bit 4: the same)
+	r.turn_listed      = r.firsts_marked && Weave::TurnLists() != 0; // (KYTY_WEAVE_TURN_LISTS: the same)
 	r.spoiled = r.lost = false;
 	// The clocks, before the parcel's first read: a host write after it is a later write clock, a moved epoch a later
 	// value, an object freed after it a later entry of the free log. The pipelines evicted, before any handle is read.

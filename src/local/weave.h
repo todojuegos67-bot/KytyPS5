@@ -103,6 +103,17 @@ extern std::atomic<int64_t>* g_turn_cuts;
 	const auto* cuts = g_turn_cuts;
 	return cuts != nullptr ? static_cast<uint32_t>(cuts->load(std::memory_order_relaxed)) & 15u : 0u;
 }
+// KYTY_WEAVE_TURN_LISTS (live weave_turn_lists, default 0), made by Start beside it. Bit 2: with bit 4's marks, a
+// worker lists each strand's draws that are a first use (Made::first_state, first_set) or begin a pass
+// (Lists::events), and a part spliced from its strand's first draw walks only those in its layouts loop, the draws
+// between them doing nothing there. Bit 4 (verify): the list compared with the marks at each such part, a difference
+// counted, and today's loop run. 0 (and before Start): today's path.
+extern std::atomic<int64_t>* g_turn_lists;
+
+[[nodiscard]] inline uint32_t TurnLists() noexcept {
+	const auto* lists = g_turn_lists;
+	return lists != nullptr ? static_cast<uint32_t>(lists->load(std::memory_order_relaxed)) & 6u : 0u;
+}
 // The GPU thread, between queue 0's submissions: Pause with KYTY_SPECULATE not 0, at the top of ThreadRun's loop right
 // after a live change set it (every parcel dropped, the reader stops cutting, every worker outside a draw and idle,
 // every slot and slab released, Active() false); Resume at a queue-0 graphics submission's first slice with it 0 again

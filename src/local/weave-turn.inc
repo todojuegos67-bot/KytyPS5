@@ -234,6 +234,11 @@ bool RenderExecutor::WeaveOpen(Weave::Parcel& parcel, bool copies_matched,
 	o.cuts            = Weave::TurnCuts(); // (KYTY_WEAVE_TURN_CUTS: once an open)
 	o.index_lists     = 0;
 	o.marked_parts    = 0;
+	o.lists           = Weave::TurnLists(); // (KYTY_WEAVE_TURN_LISTS: once an open)
+	o.list_parts      = 0;
+	o.list_events     = 0;
+	o.list_verified   = 0;
+	o.list_mismatch   = 0;
 	o.strands.assign(r.strands.size(), {});
 	o.refused.assign(r.stretches.size(), UINT32_MAX);
 	o.clear_later.clear();
@@ -1015,7 +1020,24 @@ bool RenderExecutor::WeaveTurnAt(const uint32_t* packet, const uint32_t*& until)
 			const auto seeded = sets.begin() + static_cast<std::ptrdiff_t>(seeded_sets);
 			return std::find(sets.begin(), seeded, key) != seeded;
 		};
-		for (auto i = begin; i < end; ++i) {
+		// (KYTY_WEAVE_TURN_LISTS bit 2: a marked part walks only its strand's events, the draws at which the body
+		// below acts: under the marks a draw neither a first use nor a pass begun is known for both searches. At bit 4
+		// the events are compared with the marks over the strand, and today's loop runs.)
+		const bool listed = marked && r.turn_listed && o.lists != 0 && strand.events.end > strand.events.begin;
+		const auto events = std::span<const uint32_t>(r.lists.events).subspan(
+		    strand.events.begin, listed ? strand.events.end - strand.events.begin : 0);
+		const bool walk_events = listed && (o.lists & 4u) == 0;
+		if (listed && !walk_events) {
+			++o.list_verified;
+			size_t k = 0;
+			bool   same = true;
+			for (auto i = strand.first_made; i < strand.first_made + strand.count && same; ++i)
+				if (const auto& made = r.made[i]; made.first_state || made.first_set || made.pass_begin)
+					same = k < events.size() && events[k++] == i;
+			if (!same || k != events.size()) ++o.list_mismatch;
+		}
+		// (The body, for draw i of the part: true ends the loop.)
+		const auto at_draw = [&](uint32_t i) -> bool {
 			const auto& made = r.made[i];
 			if (i > begin && made.pass_begin) {
 				later      = true;
@@ -1025,24 +1047,24 @@ bool RenderExecutor::WeaveTurnAt(const uint32_t* packet, const uint32_t*& until)
 				if (stretch_at < r.stretches.size() && r.stretches[stretch_at].first_packet == made.packet &&
 				    !r.stretches[stretch_at].needs.empty()) {
 					end = resume_at = i;
-					break;
+					return true;
 				}
 			}
-			if (!moved) continue;
+			if (!moved) return false;
 			const auto* state = static_cast<const NativeXprDrawState*>(made.state);
 			const auto* set   = static_cast<const TableImageSet*>(made.set);
 			if (state != nullptr && !known_state(made)) {
 				states.push_back(made.state);
 				if (later && !NativeXprTargetsPlaced(*state)) {
 					end = resume_at = pass_first;
-					break;
+					return true;
 				}
 				// (With the turn's notes: targets TableDraw's note finds in place are left as they are.)
 				const bool noted = o.notes && state->emitted_epoch == textures.ImagesEpoch();
 				if (noted) ++o.notes_skipped;
 				if (!noted && !NativeXprEmitTargets(*state, handle, set, &buffer)) {
 					end = i;
-					break;
+					return true;
 				}
 				placed_states = states.size();
 			}
@@ -1050,17 +1072,29 @@ bool RenderExecutor::WeaveTurnAt(const uint32_t* packet, const uint32_t*& until)
 				sets.emplace_back(made.set, made.state);
 				if (later && !TableTransitPlaced(*set, state)) {
 					end = resume_at = pass_first;
-					break;
+					return true;
 				}
 				const bool noted =
 				    o.notes && set->transit_epoch == textures.ImagesEpoch() && set->transit_state == state;
 				if (noted) ++o.notes_skipped;
 				if (!noted && !TableTransit(*set, handle, state)) {
 					end = i;
-					break;
+					return true;
 				}
 				placed_sets = sets.size();
 			}
+			return false;
+		};
+		if (walk_events) {
+			++o.list_parts;
+			for (const auto i: events) {
+				if (i >= end) break;
+				++o.list_events;
+				if (at_draw(i)) break;
+			}
+		} else {
+			for (auto i = begin; i < end; ++i)
+				if (at_draw(i)) break;
 		}
 		// With the turn's notes, each draw state and set in place for the part (the needs' and the depth clear's with
 		// the loop's) noted at the images epoch now, as TableDraw notes its own after both calls: the part's draws run
@@ -1086,8 +1120,15 @@ bool RenderExecutor::WeaveTurnAt(const uint32_t* packet, const uint32_t*& until)
 			// begin its later passes themselves, written over the marker with this command buffer.
 			scheduler.BeginRendering(clearing ? clear.rendering
 			                                  : static_cast<const NativeXprDrawState*>(r.made[begin].state)->rendering);
-			for (auto i = begin + 1; i < end; ++i)
-				passes += r.made[i].pass_begin ? 1u : 0u;
+			if (walk_events) {
+				for (const auto i: events) {
+					if (i >= end) break;
+					passes += i > begin && r.made[i].pass_begin ? 1u : 0u;
+				}
+			} else {
+				for (auto i = begin + 1; i < end; ++i)
+					passes += r.made[i].pass_begin ? 1u : 0u;
+			}
 			const uint64_t from = begin == strand.first_made ? 0 : r.made[begin].commands_begin;
 			const bool     last = resume_at == 0;
 			spliced = LocalVulkanRecording::SpliceApartPart(strand.buffer, static_cast<VkCommandBuffer>(handle), from,
@@ -1153,6 +1194,10 @@ void RenderExecutor::WeaveClose() noexcept {
 	if (o.keep_pending != 0) LiveCounters::Add(LiveCounters::WeaveKeepPending, o.keep_pending);
 	if (o.index_lists != 0) LiveCounters::Add(LiveCounters::WeaveIndexLists, o.index_lists);
 	if (o.marked_parts != 0) LiveCounters::Add(LiveCounters::WeaveMarkedParts, o.marked_parts);
+	if (o.list_parts != 0) LiveCounters::Add(LiveCounters::WeaveTurnListParts, o.list_parts);
+	if (o.list_events != 0) LiveCounters::Add(LiveCounters::WeaveTurnListEvents, o.list_events);
+	if (o.list_verified != 0) LiveCounters::Add(LiveCounters::WeaveTurnListVerified, o.list_verified);
+	if (o.list_mismatch != 0) LiveCounters::Add(LiveCounters::WeaveTurnListMismatch, o.list_mismatch);
 	o.parcel = nullptr;
 	o.result = nullptr;
 	o.begun  = nullptr;

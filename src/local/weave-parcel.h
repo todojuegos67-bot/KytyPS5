@@ -148,6 +148,9 @@ struct Lists {
 	std::vector<const void*> pipelines; // in first-bind order
 	std::vector<uint32_t>    touches;   // Result::touched indices, in last-use order
 	std::vector<const void*> placed;    // draw states whose targets were found in place, in last-use order
+	// KYTY_WEAVE_TURN_LISTS (Result::turn_listed): the made draws (Result::made indices) that are a first use of their
+	// strand's (Made::first_state, first_set) or begin a pass, ascending.
+	std::vector<uint32_t> events;
 };
 
 // The calls between two holes (or a stretch's edge): one apart buffer, spliced in parts.
@@ -156,6 +159,7 @@ struct Strand {
 	uint32_t                                     stretch = 0;
 	std::shared_ptr<LocalVulkanRecording::Apart> buffer; // null: discarded (a call didn't hold the marker)
 	Range                                        items, ranges, stamps, pipelines, touches, placed; // in Result::lists
+	Range                                        events; // in Result::lists (KYTY_WEAVE_TURN_LISTS; else empty)
 	uint64_t mapping = 0, registration = 0, resolution = 0; // its draws' least epochs
 	uint32_t log_first = 0;                                 // its first made draw's entry in Result::log.draws
 	// The registers at its first draw: at a strand that follows a hole, or is first seen past its first draw, the GPU
@@ -225,6 +229,8 @@ struct Result {
 	bool                  cpu_index_listed = false;
 	// KYTY_WEAVE_TURN_CUTS bit 4 as its worker began: its end marked each strand's firsts (Made::first_state, first_set).
 	bool firsts_marked = false;
+	// KYTY_WEAVE_TURN_LISTS bit 2 or 4 as its worker began, with firsts_marked: its end listed each strand's events.
+	bool turn_listed = false;
 	// The form its worker noted in, set as it began (KYTY_WEAVE_PAGE_CHAINS) and followed by its end and the open:
 	// with `chains`, the bytes read are pieces chained by page, the pages sorted at the end, and `pages` holds their
 	// page-edge ranges, merged; without, `pages` holds the bytes read as above. `chains_fell_back`: its pages outgrew

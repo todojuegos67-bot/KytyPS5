@@ -294,6 +294,9 @@ bool CommandProcessor::WeaveStart() {
 	WeaveSwitchLine("KYTY_WEAVE_TURN_CUTS", "weave_turn_cuts",
 	                "bits: 1 slabs reclaimed less often, 2 a worker's list of CPU-index draws, 4 firsts marked, "
 	                "8 a part's counts tallied");
+	WeaveSwitchLine("KYTY_WEAVE_TURN_LISTS", "weave_turn_lists",
+	                "=2 a marked part's layouts walk the worker's events (with KYTY_WEAVE_TURN_CUTS bit 4), =4 the events "
+	                "compared with the marks and today's loop run");
 	return true;
 }
 
