@@ -3349,6 +3349,10 @@ int RenderExecutor::EscenaPuraAntes(CommandBuffer& buffer, const uint32_t* packe
 			return 0;
 		}
 	}
+	if (in->prep != nullptr && !in->prep(in->prep_arg)) { // (12-11j, LIMPIO) relectura en el ancla: si algo no vale, el PM4
+		EscenaPuraReg::g_antes_prep.fetch_add(1, std::memory_order_relaxed);
+		return 0;
+	}
 	EscenaPuraReg::g_antes_ok.fetch_add(1, std::memory_order_relaxed);
 	return 2;
 }

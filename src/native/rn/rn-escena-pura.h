@@ -53,12 +53,17 @@ struct Info {
 	std::vector<uint64_t> tex;     // (mascara de RnSombras::g_tex: TexW palabras; vacia = sin texturas)
 	Destino               dst[8] {};
 	uint32_t              ndst = 0;
+	// (12-11j, KYTY_NATIVO_LIMPIO) ANCLA: lo que el hilo de render hace en este punto, DESPUES de transitar texturas y
+	// destinos y ANTES de ejecutar la lista: releer lo que el juego escribe por draw y resolver vertices / indices en la
+	// cache del emulador. false = el segmento no se ejecuta y el emulador traduce el PM4 del juego (nunca un hueco).
+	bool (*prep)(void*) = nullptr;
+	void* prep_arg      = nullptr;
 };
 inline std::mutex&                                           g_mx    = *new std::mutex;
 inline std::unordered_map<uint64_t, std::unique_ptr<Info>>& g_info  = *new std::unordered_map<uint64_t, std::unique_ptr<Info>>;
 inline std::atomic<uint32_t>                                 g_n {0};
 inline std::atomic<uint32_t>                                 g_servir {0};
-inline std::atomic<uint64_t>                                 g_antes_ok {0}, g_antes_tex {0}, g_antes_dst {0}, g_antes_ahora {0};
+inline std::atomic<uint64_t>                                 g_antes_ok {0}, g_antes_tex {0}, g_antes_dst {0}, g_antes_ahora {0}, g_antes_prep {0};
 
 inline void Registrar(const uint32_t* paquete, std::unique_ptr<Info> i) {
 	std::lock_guard lk(g_mx);

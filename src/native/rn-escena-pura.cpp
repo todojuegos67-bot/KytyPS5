@@ -26,6 +26,7 @@
 // si ya hay un "movabs rax, X; jmp rax" (gancho de sombras-puras puesto antes), se encadena: el original es X. Solo mira
 // las llamadas (lista 6, pase 3) y (lista 5, pase 2) con cascada -1; todo lo demas pasa tal cual.
 #include "common/guardedCopy.h"
+#include "local/ab-interruptores.h"
 #include "kernel/memory.h"
 #include "local/mallas-puras.h"
 #include "local/piel-sombras.h"
@@ -49,6 +50,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #if defined(_WIN32)
@@ -176,7 +178,7 @@ Par g_par[64];
 std::atomic<uint64_t> g_par_fuera {0}, g_prog_fuera {0};
 std::atomic<bool> g_faltan {false};
 // (12-10k) 'textura' desglosado: 0 dimension no 2D, 1 T#/S# no sano, 2 recien pedida, 3 pedida sin resolver, 4 no se puede, 5 tabla llena, 6 lectura del T#/S#
-std::atomic<uint64_t> g_tex_por[7] {}; // (12-10g) DIBUJO: hay pares sin traducir apuntados (Informe los vuelca)
+std::atomic<uint64_t> g_tex_por[8] {}; // (12-10g) DIBUJO: hay pares sin traducir apuntados (Informe los vuelca)
 // (lista 6) pares de TODAS sus entradas, con su clase: la 6 es casi entera animada/piel, y gen.py necesita su codigo
 // aunque no sea candidata (el DIBUJO nativo de la 6 usa el mismo camino que la 5: Anotar decide entrada por entrada).
 enum Clase6 : uint32_t { C6Estatica = 0, C6Piel, C6Animada, C6Teselado, C6N };
@@ -453,6 +455,24 @@ struct AgcCommandBuffer { // (sce::Agc::CommandBuffer, como demonsSoulsCopy.cpp)
 
 bool g_verif_on = false;
 uint32_t g_verif_n = 0;
+
+// (12-11j) KYTY_NATIVO_LIMPIO=1 (con =2), como rn-sombras-puras.cpp: SIN copias propias (ni MallasPuras ni la cola
+// 0xabe120: vertices, indices y animadas son los VkBuffer de la cache del emulador -ObtainBuffer- resueltos en el ANCLA,
+// hilo de render, en el sitio del tramo del juego) y TODO lo que el juego escribe por draw (filas de instancia, constantes
+// de material / PS, V#, T#/S#, rango y base de indices) RELEIDO en el ancla. Lo que no se pueda alli: el segmento entero
+// lo traduce el emulador (el juego lo emitio; contado), nunca un hueco.
+bool Limpio() {
+	static const bool on = [] { const char* v = std::getenv("KYTY_NATIVO_LIMPIO"); return v != nullptr && v[0] == '1'; }();
+	return on;
+}
+// (12-11j) KYTY_NATIVO_LIMPIO_AB=1 + KYTY_CONVAR_AB="base|KYTY_NATIVO_ON=1": en las ventanas sin KYTY_NATIVO_ON=1 el gancho
+// deja pasar todo (el emulador traduce la lista 5 como si estuviera apagado). Mismo interruptor que sombras-puras.
+bool AbApagado() {
+	static const bool ab = [] { const char* v = std::getenv("KYTY_NATIVO_LIMPIO_AB"); return v != nullptr && v[0] == '1'; }();
+	if (!ab || !AbInterruptores::g_ready.load(std::memory_order_acquire)) return false;
+	static std::atomic<int>* const slot = AbInterruptores::Slot("KYTY_NATIVO_ON");
+	return slot->load(std::memory_order_relaxed) == 0;
+}
 
 // ---- motivos de "al juego" en el dibujo nativo ----
 enum MotivoN : uint32_t {
@@ -864,6 +884,8 @@ struct Flujo {
 	VkBuffer     b = VK_NULL_HANDLE;
 	VkDeviceSize o = 0, n = 0;
 	uint64_t     src = 0; // (6, animada de CPU) fuente de la cola 0xabe120: se sube al anillo de la lista al grabar (b nulo)
+	uint64_t     a   = 0;     // (12-11j, LIMPIO) direccion del juego (V# base): se resuelve en el ancla en la cache del emulador
+	bool         anim = false; // (12-11j, LIMPIO) cae en un flujo por fotograma (skinning / copia de CPU): ResolverEnRender
 };
 struct Dib {
 	uint8_t      par = 0;
@@ -883,6 +905,18 @@ struct Dib {
 	uint64_t     dec_k      = 0; // (12-10i) clave de la decision retenida (0: sin material leido)
 	uint64_t     anim_clave = 0; // (6) submalla animada seguida por la retencion (0: no)
 	uint32_t     anim_fot   = 0;
+	// (12-11j, KYTY_NATIVO_LIMPIO) lo que hace falta para RELEER en el ancla lo que el juego escribe por draw: la tabla de
+	// usuario empaquetada (son los punteros que el juego deja en la DCB: fijos), el material y sus programas (VS/PS que
+	// tienen que seguir siendo los mismos), la CMesh (V# de indices) y el item de dibujo (rango de indices). El UBO del draw
+	// se reserva en el anillo al grabar (hilo del juego) y se ESCRIBE en el ancla (hilo de render) con lo releido.
+	uint64_t     pk[10] {};
+	uint8_t      npk = 0;
+	int32_t      pase = 0;
+	uint64_t     mat = 0, vsp = 0, psp = 0, cmesh = 0, drw = 0;
+	uint64_t     ib_a = 0; // (base de indices leida al anotar: cmesh+8)
+	void*        u_cpu = nullptr;
+	VkBuffer     u_b   = VK_NULL_HANDLE;
+	VkDeviceSize u_o   = 0;
 };
 
 // Rasterizado del material (bloque ctx+0x1d8/+0x1e8/+0x1f8 segun mat+0x3e0) [Ghidra 0xa84de0 / 0x911900 / 0x902350]
@@ -1217,8 +1251,12 @@ bool FlujoAnim(const Anim& an, int ri, uint64_t base, uint64_t bytes, Flujo& f, 
 std::atomic<uint64_t> g_m_alta {0}, g_m_urgente {0}, g_m_pedido {0};
 std::atomic<bool>     g_m_dicho {false};
 char                  g_m_txt[200] {};
+// lm (12-11j): 0 como siempre; 1 = LIMPIO al anotar (flujos solo por direccion, sin MallasPuras ni cola); 2 = LIMPIO en el
+// ANCLA (hilo de render): todo releido, flujos resueltos en la cache del emulador (fijados en `fichas`), y cada textura
+// tiene que ser la MISMA entrada de g_tex que se anoto (la que EscenaPuraAntes acaba de transitar).
 bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, uint32_t* ubo, uint16_t& nubo, Dib& d, bool vs,
-               Fijadas& fj, MotivoN& m, const Anim* an, uint64_t cmesh, Ctx& cx, const EscenaPuraT::Prog* otro) {
+               Fijadas& fj, MotivoN& m, const Anim* an, uint64_t cmesh, Ctx* cxp, const EscenaPuraT::Prog* otro, int lm = 0,
+               std::vector<uint64_t>* fichas = nullptr) {
 	if (pr.np > 12 || pr.ubo_dw > kMaxUbo || pr.nt > kMaxTex || pr.flujos > (vs ? kMaxFlujos : kMaxFlujosPs)) return m = NOtro, false;
 	uint64_t         ptr[13] {};
 	int8_t           tr[13];
@@ -1315,6 +1353,31 @@ bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, ui
 			}
 		}
 		const uint64_t bytes = nrec == 0 ? 4u : (stride == 0 ? uint64_t {nrec} : uint64_t {nrec - 1u} * stride + ext);
+		if (lm != 0) { // (12-11j) LIMPIO: ni MallasPuras ni cola; la cache del emulador en el ancla
+			if (bytes > kMaxFlujoBytes) return m = NMalla, false;
+			Flujo&   f  = (vs ? d.fl : d.flp)[v.flujo];
+			uint8_t& nf = vs ? d.nfl : d.nflp;
+			if (lm == 1) {
+				f      = Flujo {};
+				f.a    = base, f.n = bytes;
+				f.anim = vs && an != nullptr && an->Toca(base, bytes) >= 0;
+				ubo[v.ubo + 0] = 0;
+			} else {
+				uint64_t bb = 0, oo = 0;
+				const bool r = f.anim ? PielPuraResolverEnRender(base, bytes, &bb, &oo) : PielPuraResolverCache(base, bytes, &bb, &oo);
+				if (!r || bb == 0) return m = NMalla, false;
+				if (fichas != nullptr) fichas->push_back(bb);
+				const VkDeviceSize al = oo & ~VkDeviceSize {255};
+				f.b = reinterpret_cast<VkBuffer>(bb), f.o = al, f.n = (oo - al) + bytes, f.a = base, f.src = 0;
+				ubo[v.ubo + 0] = static_cast<uint32_t>(oo - al);
+			}
+			nf             = std::max<uint8_t>(nf, static_cast<uint8_t>(v.flujo + 1u));
+			ubo[v.ubo + 1] = stride;
+			ubo[v.ubo + 2] = nrec;
+			ubo[v.ubo + 3] = w[3];
+			continue;
+		}
+		Ctx& cx = *cxp;
 		if (const int ri = an != nullptr ? an->Toca(base, bytes) : -1; ri >= 0) { // (6) flujo por fotograma
 			Flujo f;
 			AnimPor ap   = ASinVs;
@@ -1385,6 +1448,8 @@ bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, ui
 		uint64_t vista = 0, mu = 0;
 		int       por = 0;
 		const int i   = RnSombras::BuscarTex(tw, sw, vista, mu, 2, &por);
+		if (lm == 2 && (i < 0 || static_cast<uint16_t>(i) != d.txi[k] || static_cast<uint8_t>(k) >= d.ntx))
+			return g_tex_por[7].fetch_add(1, std::memory_order_relaxed), m = NTextura, false; // (T# cambiado tras anotar)
 		if (i < 0 || vista == 0 || mu == 0) {
 			g_tex_por[i < 0 ? por : 4].fetch_add(1, std::memory_order_relaxed);
 			d.tex_pend = i < 0 && (por == 2 || por == 3 || por == 5); // (12-10n: tabla llena tambien es pasajera)
@@ -1393,7 +1458,7 @@ bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, ui
 		}
 		d.tx[k]  = {reinterpret_cast<VkImageView>(vista), reinterpret_cast<VkSampler>(mu)};
 		d.txi[k] = static_cast<uint16_t>(i);
-		d.ntx    = static_cast<uint8_t>(k + 1u);
+		if (lm != 2) d.ntx = static_cast<uint8_t>(k + 1u);
 	}
 	return true;
 }
@@ -1696,7 +1761,16 @@ bool Anotar(const int64_t* rc, int32_t pase, int32_t lista, const Pase& ps, uint
 	if (!Lee(iv1, cmesh + 8 + 4) || !LeeN(dr, drw + 0x38, 8)) return m = NIndices, false;
 	d.inicio = dr[0], d.cuenta = dr[1];
 	d.isz = (iv1 & 0x3fff0000u) == 0x40000u ? 4u : 2u;
-	if (d.cuenta != 0) {
+	const bool lim = Limpio();
+	if (lim) { // (12-11j) LIMPIO: nada de MallasPuras; lo necesario para releer y resolver en el ancla
+		uint32_t i0 = 0;
+		if (!Lee(i0, cmesh + 8)) return m = NIndices, false;
+		d.ib_a = uint64_t {i0} | (uint64_t {iv1 & 0xffffu} << 32u);
+		if (d.ib_a == 0 && d.cuenta != 0) return m = NIndices, false;
+		std::memcpy(d.pk, pk, sizeof(pk));
+		d.npk = static_cast<uint8_t>(npk), d.pase = pase, d.mat = mat, d.vsp = vs, d.psp = psh, d.cmesh = cmesh, d.drw = drw;
+	}
+	if (d.cuenta != 0 && !lim) {
 		uint64_t                 ibytes = 0;
 		const MallasPuras::Vista vi     = cx.Ranura0(cmesh, &ibytes);
 		if (!vi) {
@@ -1719,8 +1793,19 @@ bool Anotar(const int64_t* rc, int32_t pase, int32_t lista, const Pase& ps, uint
 		d.io = vi.offset;
 		if (d.ib == VK_NULL_HANDLE) return m = NMalla, false;
 	}
-	if (!Describir(PV, pk, npk, d.uv, d.nuv, d, true, fj, m, hay_an ? &an : nullptr, cmesh, cx, &PP)) return false;
-	if (!Describir(PP, pk, npk, d.up, d.nup, d, false, fj, m, hay_an ? &an : nullptr, cmesh, cx, &PV)) return false;
+	if (!Describir(PV, pk, npk, d.uv, d.nuv, d, true, fj, m, hay_an ? &an : nullptr, cmesh, &cx, &PP, lim ? 1 : 0)) return false;
+	if (!Describir(PP, pk, npk, d.up, d.nup, d, false, fj, m, hay_an ? &an : nullptr, cmesh, &cx, &PV, lim ? 1 : 0)) return false;
+	if (lim) { // (12-11j) sin VkBuffer hasta el ancla: lo que tiene que haber es la direccion
+		for (uint32_t k = 0; k < d.nfl; ++k)
+			if (d.fl[k].a == 0 || d.fl[k].n == 0) return m = NMalla, false;
+		for (uint32_t k = 0; k < d.nflp; ++k)
+			if (d.flp[k].a == 0 || d.flp[k].n == 0) return m = NMalla, false;
+		for (uint32_t k = 0; k < d.ntx; ++k)
+			if (d.tx[k].vista == VK_NULL_HANDLE || d.tx[k].mu == VK_NULL_HANDLE) return m = NTextura, false;
+		d.pipe = Pipeline(par, wmask, ps);
+		if (d.pipe == VK_NULL_HANDLE) return m = NPipeline, false;
+		return true;
+	}
 	// (12-10g, CRASH del log 20261210-053926-396: lectura de 0x1c8 dentro del driver desde GrabarDraws) ningun handle nulo
 	// llega a vkCmdPushDescriptorSetKHR: BufferHandle de un bloque sin VkBuffer (o liberado) da 0 y los flujos con hueco
 	// (flujo 2 sin flujo 1) dejaban {VK_NULL_HANDLE} en medio. Un draw asi va al juego (malla) en vez de grabarse.
@@ -2005,13 +2090,15 @@ bool CrearVistasLento(RnEnvio::Lista* l, const Pase& p, Vistas& v) {
 }
 // Graba los draws [dib, dib + n) en el tramo de comandos en curso de `l` (barrera, BeginRendering ... EndRendering). Cada
 // segmento es un buffer propio: estado (pipeline, descriptores, dinamico) desde cero. false: la lista no vale (descartarla).
-bool GrabarDraws(RnEnvio::Lista* l, const Pase& p, const Vistas& vs, const Dib* dib, size_t n) {
+// (12-11j) cb_in != nulo: grabacion en el ANCLA (Llamada de rn-envio, hilo de render) con el UBO ya escrito por AnclaPrep
+// en lo reservado al grabar (d.u_cpu): no se sube nada al anillo desde este hilo.
+bool GrabarDraws(RnEnvio::Lista* l, const Pase& p, const Vistas& vs, const Dib* dib, size_t n, VkCommandBuffer cb_in = VK_NULL_HANDLE) {
 	const auto&        D    = RnEnvio::D();
 	const VkImageView* cv   = vs.cv;
 	const VkImageView  dv   = vs.dv;
 	const bool         sten = vs.sten;
 	const uint64_t        tg0 = AhoraNs();
-	const VkCommandBuffer cb = RnEnvio::Comandos(l);
+	const VkCommandBuffer cb = cb_in != VK_NULL_HANDLE ? cb_in : RnEnvio::Comandos(l);
 	if (cb == VK_NULL_HANDLE) return false;
 	{
 		VkMemoryBarrier2 mb {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
@@ -2091,14 +2178,19 @@ bool GrabarDraws(RnEnvio::Lista* l, const Pase& p, const Vistas& vs, const Dib* 
 			D.vkCmdSetDepthBiasEnable(cb, d.bias != 0 ? VK_TRUE : VK_FALSE);
 			D.vkCmdSetDepthBias(cb, d.cte, 0.0f, d.pend);
 		}
-		const RnEnvio::Subida su = RnEnvio::Subir(l, 4u * (uint64_t {d.nuv} + 64u + d.nup), 256);
-		if (su.cpu == nullptr) {
-			D.vkCmdEndRendering(cb);
-			return false;
-		}
 		const VkDeviceSize ov = (4u * uint64_t {d.nuv} + 255u) & ~VkDeviceSize {255};
-		std::memcpy(su.cpu, d.uv, 4u * d.nuv);
-		std::memcpy(static_cast<uint8_t*>(su.cpu) + ov, d.up, 4u * d.nup);
+		RnEnvio::Subida    su;
+		if (d.u_cpu != nullptr) { // (12-11j, LIMPIO) reservado al grabar, escrito en el ancla
+			su.cpu = d.u_cpu, su.bufer = d.u_b, su.offset = d.u_o;
+		} else {
+			su = RnEnvio::Subir(l, 4u * (uint64_t {d.nuv} + 64u + d.nup), 256);
+			if (su.cpu == nullptr) {
+				D.vkCmdEndRendering(cb);
+				return false;
+			}
+			std::memcpy(su.cpu, d.uv, 4u * d.nuv);
+			std::memcpy(static_cast<uint8_t*>(su.cpu) + ov, d.up, 4u * d.nup);
+		}
 		bi[0] = {su.bufer, su.offset, std::max<VkDeviceSize>(16, 4u * d.nuv)};
 		bi[1] = {su.bufer, su.offset + ov, std::max<VkDeviceSize>(16, 4u * d.nup)};
 		for (uint32_t k = 0; k < d.nfl; ++k) {
@@ -2221,6 +2313,480 @@ RnEnvio::Lista* GrabarVarios(const Pase& p, const Dib* dib, const std::vector<Co
 }
 
 
+// ======================================================================================================================
+// (12-11j) ANCLA LIMPIA (KYTY_NATIVO_LIMPIO=1): cada segmento nativo lleva sus draws (copia de los Dib anotados: SOLO
+// valores y direcciones, ningun byte de vertices/indices) y una Llamada de rn-envio. En el tramo del juego, el hilo de
+// render (RenderExecutor::EscenaPuraAntes, tras transitar texturas y destinos) llama a AnclaPrep: RELEE lo que el juego
+// escribe por draw (programas del material, rango de indices item+0x38, V# de indices CMesh+8, y con Describir lm=2 las
+// constantes, filas de instancia, V# y T#/S#) y resuelve vertices e indices en la CACHE del emulador (ObtainBuffer: el
+// mismo VkBuffer que leeria el draw del juego). Si cualquier cosa falla, el segmento ENTERO lo traduce el emulador (el
+// juego lo emitio: nunca un hueco), contado por motivo. Si vale, la Llamada graba los draws en ese mismo punto.
+// ======================================================================================================================
+struct VerL;
+struct AnclaSeg {
+	std::vector<Dib>      dib;
+	Pase                  ps;
+	Vistas                vs;
+	std::vector<uint64_t> fichas; // (VkBuffer de la cache fijados en el ancla: PielSombras::Soltar al reciclar)
+	std::atomic<int>      grabando {0};
+	bool                  listo = false;
+	VerL*                 ver   = nullptr;
+};
+struct CuentaAncla {
+	std::atomic<uint64_t> segs {0}, segs_ok {0}, draws_ok {0}, prep_ns {0}, vieja {0};
+	std::atomic<uint64_t> mal[MotivosNN] {};
+	std::atomic<uint64_t> ubo[2] {}, rango[2] {}, ib[2] {}; // ([0] igual que al anotar, [1] CAMBIADO por el juego)
+};
+CuentaAncla g_ac;
+std::mutex&                   g_anc_mx    = *new std::mutex;
+std::unordered_set<void*>&    g_anc_vivas = *new std::unordered_set<void*>;
+void AnclaSoltarFichas(AnclaSeg* a) {
+	for (uint64_t f: a->fichas) PielSombras::Soltar(f);
+	a->fichas.clear();
+}
+void AnclaSoltarGrabando(AnclaSeg* a) {
+	if (a->grabando.exchange(0, std::memory_order_acq_rel) != 0) RnSombras::g_grabando.fetch_sub(1, std::memory_order_acq_rel);
+}
+void AnclaSoltar(void* p) {
+	auto* a = static_cast<AnclaSeg*>(p);
+	{
+		std::lock_guard lk(g_anc_mx);
+		g_anc_vivas.erase(p);
+	}
+	AnclaSoltarGrabando(a);
+	AnclaSoltarFichas(a);
+	delete a;
+}
+// (hilo de render, EscenaPuraAntes) true: el segmento se ejecuta con lo releido; false: el emulador traduce el PM4.
+bool AnclaPrep(void* p) {
+	{
+		std::lock_guard lk(g_anc_mx);
+		if (g_anc_vivas.count(p) == 0) return g_ac.vieja.fetch_add(1, std::memory_order_relaxed), false; // (registro viejo)
+	}
+	auto*          a  = static_cast<AnclaSeg*>(p);
+	const uint64_t t0 = AhoraNs();
+	g_ac.segs.fetch_add(1, std::memory_order_relaxed);
+	AnclaSoltarFichas(a);
+	MotivoN m  = NOtro;
+	bool    ok = true;
+	Fijadas fj;
+	for (Dib& d: a->dib) {
+		MisLecturas().n = 0, MisLecturas().sig = 0; // (lecturas frescas: nada de lo leido al anotar)
+		uint64_t pg[5] {};
+		if (!LeeN(pg, d.mat + 0x78 + static_cast<uint64_t>(static_cast<uint32_t>(d.pase)) * 0x38, sizeof(pg)) || pg[0] != d.vsp ||
+		    pg[4] != d.psp) {
+			m = NPrograma, ok = false;
+			break;
+		}
+		uint32_t dr[2] {}, iv[2] {};
+		if (!LeeN(dr, d.drw + 0x38, 8) || !LeeN(iv, d.cmesh + 8, 8)) {
+			m = NIndices, ok = false;
+			break;
+		}
+		g_ac.rango[dr[0] != d.inicio || dr[1] != d.cuenta ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+		d.inicio = dr[0], d.cuenta = dr[1];
+		const uint64_t ib  = uint64_t {iv[0]} | (uint64_t {iv[1] & 0xffffu} << 32u);
+		const uint32_t isz = (iv[1] & 0x3fff0000u) == 0x40000u ? 4u : 2u;
+		g_ac.ib[ib != d.ib_a || isz != d.isz ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+		d.ib_a = ib, d.isz = isz;
+		if (d.cuenta != 0) {
+			uint64_t b = 0, o = 0;
+			if (ib == 0 || !PielPuraResolverCache(ib, (uint64_t {d.inicio} + d.cuenta) * isz, &b, &o) || b == 0 || o % isz != 0) {
+				if (b != 0) a->fichas.push_back(b);
+				m = NMalla, ok = false;
+				break;
+			}
+			a->fichas.push_back(b);
+			d.ib = reinterpret_cast<VkBuffer>(b), d.io = o;
+		}
+		const auto& PV = EscenaPuraT::kProgs[EscenaPuraT::kPares[d.par].vi];
+		const auto& PP = EscenaPuraT::kProgs[EscenaPuraT::kPares[d.par].pi];
+		uint32_t    uv0[kMaxUbo], up0[kMaxUbo];
+		std::memcpy(uv0, d.uv, 4u * d.nuv);
+		std::memcpy(up0, d.up, 4u * d.nup);
+		const uint16_t nuv = d.nuv, nup = d.nup;
+		uint16_t       nuv2 = 0, nup2 = 0;
+		if (!Describir(PV, d.pk, d.npk, d.uv, nuv2, d, true, fj, m, nullptr, d.cmesh, nullptr, &PP, 2, &a->fichas) ||
+		    !Describir(PP, d.pk, d.npk, d.up, nup2, d, false, fj, m, nullptr, d.cmesh, nullptr, &PV, 2, &a->fichas)) {
+			ok = false;
+			break;
+		}
+		if (nuv2 != nuv || nup2 != nup) {
+			m = NOtro, ok = false;
+			break;
+		}
+		for (uint32_t k = 0; k < d.nfl && ok; ++k)
+			if (d.fl[k].b == VK_NULL_HANDLE || d.fl[k].n == 0) m = NMalla, ok = false;
+		for (uint32_t k = 0; k < d.nflp && ok; ++k)
+			if (d.flp[k].b == VK_NULL_HANDLE || d.flp[k].n == 0) m = NMalla, ok = false;
+		if (!ok) break;
+		{ // (cuenta: constantes/filas iguales o CAMBIADAS desde el anotar, sin el desplazamiento de los flujos)
+			uint32_t uvx[kMaxUbo], upx[kMaxUbo];
+			std::memcpy(uvx, d.uv, 4u * nuv);
+			std::memcpy(upx, d.up, 4u * nup);
+			for (uint32_t k = 0; k < PV.nv; ++k)
+				if (PV.v[k].fila == 0 && PV.v[k].ubo < nuv) uvx[PV.v[k].ubo] = uv0[PV.v[k].ubo];
+			for (uint32_t k = 0; k < PP.nv; ++k)
+				if (PP.v[k].fila == 0 && PP.v[k].ubo < nup) upx[PP.v[k].ubo] = up0[PP.v[k].ubo];
+			const bool c = std::memcmp(uvx, uv0, 4u * nuv) != 0 || std::memcmp(upx, up0, 4u * nup) != 0;
+			g_ac.ubo[c ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+		}
+		if (d.u_cpu == nullptr) {
+			m = NSinLista, ok = false;
+			break;
+		}
+		const VkDeviceSize ov = (4u * uint64_t {d.nuv} + 255u) & ~VkDeviceSize {255};
+		std::memcpy(d.u_cpu, d.uv, 4u * d.nuv);
+		std::memcpy(static_cast<uint8_t*>(d.u_cpu) + ov, d.up, 4u * d.nup);
+	}
+	g_ac.prep_ns.fetch_add(AhoraNs() - t0, std::memory_order_relaxed);
+	if (!ok) {
+		g_ac.mal[m].fetch_add(1, std::memory_order_relaxed);
+		AnclaSoltarFichas(a);
+		return false;
+	}
+	RnSombras::g_grabando.fetch_add(1, std::memory_order_acq_rel); // (12-10j: ~Image espera a que se grabe con estas vistas)
+	a->grabando.store(1, std::memory_order_release);
+	a->listo = true;
+	g_ac.segs_ok.fetch_add(1, std::memory_order_relaxed);
+	return true;
+}
+bool VerPost(AnclaSeg* a, VkCommandBuffer cb);
+// (Llamada de rn-envio, hilo de render, justo despues de AnclaPrep) true: hay comandos que ejecutar.
+bool AnclaGrabar(void* p, VkCommandBuffer cb) {
+	auto* a = static_cast<AnclaSeg*>(p);
+	if (!a->listo) return false;
+	a->listo = false;
+	bool ok  = false;
+	if (a->ver != nullptr) ok = VerPost(a, cb);
+	else ok = GrabarDraws(nullptr, a->ps, a->vs, a->dib.data(), a->dib.size(), cb);
+	if (ok) g_ac.draws_ok.fetch_add(a->dib.size(), std::memory_order_relaxed);
+	AnclaSoltarGrabando(a);
+	return ok;
+}
+// (hilo del juego) el segmento de la lista `l` para los draws [i, j): copia de los Dib, UBO reservado en el anillo.
+AnclaSeg* AnclaNueva(RnEnvio::Lista* l, const Pase& ps, const Vistas& vs, const Dib* dib, uint64_t i, uint64_t j) {
+	auto* a = new AnclaSeg;
+	a->dib.assign(dib + i, dib + j);
+	a->ps = ps, a->vs = vs;
+	for (Dib& d: a->dib) {
+		const RnEnvio::Subida su = RnEnvio::Subir(l, 4u * (uint64_t {d.nuv} + 64u + d.nup), 256);
+		if (su.cpu == nullptr) {
+			delete a;
+			return nullptr;
+		}
+		const VkDeviceSize ov = (4u * uint64_t {d.nuv} + 255u) & ~VkDeviceSize {255};
+		d.u_cpu = su.cpu, d.u_b = su.bufer, d.u_o = su.offset;
+		std::memcpy(su.cpu, d.uv, 4u * d.nuv);
+		std::memcpy(static_cast<uint8_t*>(su.cpu) + ov, d.up, 4u * d.nup);
+	}
+	{
+		std::lock_guard lk(g_anc_mx);
+		g_anc_vivas.insert(a);
+	}
+	RnEnvio::AlReciclar(l, &AnclaSoltar, a);
+	return a;
+}
+
+// ======================================================================================================================
+// (12-11j) VERIFICAR LIMPIO (KYTY_ESCENA_PURA_VERIFICAR=N con LIMPIO; desarrollo): 1 de cada N pases el juego emite TODO
+// (la imagen es la del emulador) y UN segmento nativo (rotando) se dibuja en DESTINOS PROPIOS: ancla en el inicio de su
+// tramo = copia de los destinos del G-buffer del juego a los propios (mismo punto de partida); ancla al final = el nativo
+// dibuja en los propios (con lo releido) y se leen ENTEROS los dos juegos (juego / nativo): pixeles distintos por destino
+// (RT0..RT3, RT4, RT5, profundidad). Tiene que ser 0. Linea "[escena-pura] (12-11j) VERIFICAR LIMPIO".
+// ======================================================================================================================
+uint32_t BppDe(uint32_t f) {
+	switch (f) {
+	case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_UINT: return 1;
+	case VK_FORMAT_R8G8_UNORM: case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R16_UNORM: case VK_FORMAT_R16_UINT: return 2;
+	case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB:
+	case VK_FORMAT_R8G8B8A8_SNORM: case VK_FORMAT_R8G8B8A8_UINT: case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+	case VK_FORMAT_A2R10G10B10_UNORM_PACK32: case VK_FORMAT_B10G11R11_UFLOAT_PACK32: case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+	case VK_FORMAT_R32_UINT: case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_R16G16_UNORM:
+	case VK_FORMAT_R16G16_SNORM: case VK_FORMAT_R16G16_UINT: case VK_FORMAT_D32_SFLOAT: case VK_FORMAT_D32_SFLOAT_S8_UINT: return 4;
+	case VK_FORMAT_R16G16B16A16_SFLOAT: case VK_FORMAT_R16G16B16A16_UNORM: case VK_FORMAT_R16G16B16A16_SNORM:
+	case VK_FORMAT_R16G16B16A16_UINT: case VK_FORMAT_R32G32_SFLOAT: case VK_FORMAT_R32G32_UINT: return 8;
+	default: return 0;
+	}
+}
+constexpr uint32_t kVerT = 7; // RT0..RT3 (capas de la imagen 0), RT4, RT5, profundidad
+constexpr const char* kVerTN[kVerT] = {"RT0", "RT1", "RT2", "RT3", "RT4", "RT5", "prof"};
+struct VerL {
+	Pase             ps;
+	VkImage          im[4] {};  // propios: [0] RT0..3 (4 capas), [1] RT4, [2] RT5, [3] profundidad
+	VmaAllocation    ia[4] {};
+	VkBuffer         b[2] {};   // [0] nativo, [1] juego
+	VmaAllocation    ba[2] {};
+	void*            cpu[2] {};
+	uint32_t         w[4] {}, h[4] {}, bpp[4] {};
+	VkDeviceSize     off[kVerT] {}, tam[kVerT] {}, total = 0;
+	std::atomic<int> refs {2};
+	std::atomic<bool> pre_ok {false}, post_ok {false};
+	uint64_t         pares[4] {};
+};
+std::atomic<bool>     g_ver_ocupada {false};
+std::atomic<uint64_t> g_vl_n {0}, g_vl_px {0}, g_vl_dif[kVerT] {}, g_vl_fallo {0};
+std::atomic<bool>     g_vl_dicho {false};
+char                  g_vl_txt[768] {};
+void VerLiberar(VerL* v) {
+	auto al = RnEnvio::g_dev.allocator;
+	for (uint32_t i = 0; i < 4; ++i)
+		if (v->im[i] != VK_NULL_HANDLE) vmaDestroyImage(al, v->im[i], v->ia[i]);
+	for (uint32_t i = 0; i < 2; ++i)
+		if (v->b[i] != VK_NULL_HANDLE) vmaDestroyBuffer(al, v->b[i], v->ba[i]);
+	delete v;
+	g_ver_ocupada.store(false, std::memory_order_release);
+}
+void VerSoltar(void* p) {
+	auto* v = static_cast<VerL*>(p);
+	if (v->refs.fetch_sub(1, std::memory_order_acq_rel) > 1) return;
+	if (v->pre_ok.load(std::memory_order_acquire) && v->post_ok.load(std::memory_order_acquire)) {
+		auto al = RnEnvio::g_dev.allocator;
+		(void)vmaInvalidateAllocation(al, v->ba[0], 0, VK_WHOLE_SIZE);
+		(void)vmaInvalidateAllocation(al, v->ba[1], 0, VK_WHOLE_SIZE);
+		const auto* x   = static_cast<const uint8_t*>(v->cpu[0]);
+		const auto* y   = static_cast<const uint8_t*>(v->cpu[1]);
+		bool        mal = false;
+		uint64_t    px  = 0;
+		for (uint32_t t = 0; t < kVerT; ++t) {
+			const uint32_t img = t < 4 ? 0u : t - 3u, bpp = v->bpp[img], w = v->w[img];
+			const uint64_t n   = v->tam[t] / bpp;
+			uint64_t       dif = 0;
+			for (uint64_t q = 0; q < n; ++q) {
+				const uint8_t* a = x + v->off[t] + q * bpp;
+				const uint8_t* b = y + v->off[t] + q * bpp;
+				if (std::memcmp(a, b, bpp) == 0) continue;
+				++dif;
+				if (!g_vl_dicho.exchange(true, std::memory_order_acq_rel)) {
+					uint64_t va = 0, vb = 0;
+					std::memcpy(&va, a, std::min<uint32_t>(bpp, 8));
+					std::memcpy(&vb, b, std::min<uint32_t>(bpp, 8));
+					size_t s = static_cast<size_t>(std::snprintf(g_vl_txt, sizeof(g_vl_txt), "%s x %llu y %llu: nativo 0x%llx, juego 0x%llx | pares (VS/PS) del segmento:",
+					                                              kVerTN[t], static_cast<unsigned long long>(q % w), static_cast<unsigned long long>(q / w),
+					                                              static_cast<unsigned long long>(va), static_cast<unsigned long long>(vb)));
+					for (uint32_t r = 0; r < EscenaPuraT::ParesN && s < sizeof(g_vl_txt) - 48; ++r)
+						if (((v->pares[r >> 6u] >> (r & 63u)) & 1u) != 0)
+							s += static_cast<size_t>(std::snprintf(g_vl_txt + s, sizeof(g_vl_txt) - s, " %u(VS %016llx PS %016llx)", r,
+							                                       static_cast<unsigned long long>(EscenaPuraT::kPares[r].vs),
+							                                       static_cast<unsigned long long>(EscenaPuraT::kPares[r].ps)));
+				}
+			}
+			px += n;
+			if (dif != 0) g_vl_dif[t].fetch_add(dif, std::memory_order_relaxed), mal = true;
+		}
+		if (mal) // (como la verificacion de siempre: sus pares al juego el resto de la sesion)
+			for (uint32_t w = 0; w < 4; ++w) g_negra[w].fetch_or(v->pares[w], std::memory_order_relaxed);
+		g_vl_px.fetch_add(px, std::memory_order_relaxed);
+		g_vl_n.fetch_add(1, std::memory_order_relaxed);
+	} else {
+		g_vl_fallo.fetch_add(1, std::memory_order_relaxed);
+	}
+	VerLiberar(v);
+}
+VerL* VerNueva(const Pase& ps) {
+	if (g_ver_ocupada.exchange(true, std::memory_order_acq_rel)) return nullptr; // (una en vuelo)
+	auto* v = new VerL;
+	v->ps   = ps;
+	auto al = RnEnvio::g_dev.allocator;
+	const EscenaPuraReg::Imagen* src[4] = {&ps.rt[0], &ps.rt[1], &ps.rt[2], &ps.prof};
+	for (uint32_t i = 0; i < 4; ++i) {
+		v->w[i] = src[i]->ancho, v->h[i] = src[i]->alto, v->bpp[i] = BppDe(src[i]->formato);
+		if (v->bpp[i] == 0 || v->w[i] == 0 || v->h[i] == 0) {
+			VerLiberar(v);
+			return nullptr;
+		}
+		VkImageCreateInfo ci {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+		ci.flags       = i == 0 ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0u;
+		ci.imageType   = VK_IMAGE_TYPE_2D;
+		ci.format      = static_cast<VkFormat>(src[i]->formato);
+		ci.extent      = {v->w[i], v->h[i], 1};
+		ci.mipLevels   = 1;
+		ci.arrayLayers = i == 0 ? 4u : 1u;
+		ci.samples     = VK_SAMPLE_COUNT_1_BIT;
+		ci.tiling      = VK_IMAGE_TILING_OPTIMAL;
+		ci.usage       = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+		           (i == 3 ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+		ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		VmaAllocationCreateInfo ac {};
+		ac.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+		if (vmaCreateImage(al, &ci, &ac, &v->im[i], &v->ia[i], nullptr) != VK_SUCCESS) {
+			v->im[i] = VK_NULL_HANDLE;
+			VerLiberar(v);
+			return nullptr;
+		}
+	}
+	for (uint32_t t = 0; t < kVerT; ++t) {
+		const uint32_t img = t < 4 ? 0u : t - 3u;
+		v->off[t] = v->total;
+		v->tam[t] = uint64_t {v->w[img]} * v->h[img] * v->bpp[img];
+		v->total += (v->tam[t] + 255u) & ~VkDeviceSize {255};
+	}
+	for (uint32_t i = 0; i < 2; ++i) {
+		VkBufferCreateInfo b {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+		b.size  = v->total;
+		b.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+		VmaAllocationCreateInfo a {};
+		a.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+		a.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+		VmaAllocationInfo info {};
+		if (vmaCreateBuffer(al, &b, &a, &v->b[i], &v->ba[i], &info) != VK_SUCCESS) {
+			v->b[i] = VK_NULL_HANDLE;
+			VerLiberar(v);
+			return nullptr;
+		}
+		v->cpu[i] = info.pMappedData;
+	}
+	return v;
+}
+// barreras de los 4 destinos de `im` (del juego o propios) de `de` a `a` (adjunto <-> transferencia)
+void VerBarreras(VkCommandBuffer cb, const VkImage im[4], bool sten, bool adj_a_tr, bool dst, bool indef) {
+	VkImageMemoryBarrier2 ib[4] {};
+	for (uint32_t i = 0; i < 4; ++i) {
+		const bool z = i == 3;
+		VkImageMemoryBarrier2& b = ib[i];
+		b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+		const VkImageLayout la = z ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+		const VkImageLayout lt = dst ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+		const VkPipelineStageFlags2 sa = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+		                                 VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+		const VkAccessFlags2 aa = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+		                          VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+		const VkAccessFlags2 at = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+		b.oldLayout     = indef ? VK_IMAGE_LAYOUT_UNDEFINED : adj_a_tr ? la : lt;
+		b.newLayout     = adj_a_tr ? lt : la;
+		b.srcStageMask  = adj_a_tr ? sa : VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+		b.srcAccessMask = adj_a_tr ? aa : at;
+		b.dstStageMask  = adj_a_tr ? VK_PIPELINE_STAGE_2_TRANSFER_BIT : sa;
+		b.dstAccessMask = adj_a_tr ? at : aa;
+		b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		b.image               = im[i];
+		b.subresourceRange    = {z ? static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_DEPTH_BIT | (sten ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u))
+		                           : static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_COLOR_BIT),
+		                         0, 1, 0, i == 0 ? 4u : 1u};
+	}
+	VkDependencyInfo di {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+	di.imageMemoryBarrierCount = 4;
+	di.pImageMemoryBarriers    = ib;
+	RnEnvio::D().vkCmdPipelineBarrier2(cb, &di);
+}
+void VerJuego(const Pase& ps, VkImage g[4]) {
+	g[0] = reinterpret_cast<VkImage>(ps.rt[0].imagen), g[1] = reinterpret_cast<VkImage>(ps.rt[1].imagen);
+	g[2] = reinterpret_cast<VkImage>(ps.rt[2].imagen), g[3] = reinterpret_cast<VkImage>(ps.prof.imagen);
+}
+// (ancla al inicio del tramo del juego) destinos del juego -> propios: el nativo parte de lo mismo que el juego
+bool VerPre(void* p, VkCommandBuffer cb) {
+	auto*      v    = static_cast<VerL*>(p);
+	const bool sten = v->ps.prof.formato == VK_FORMAT_D32_SFLOAT_S8_UINT;
+	VkImage    g[4];
+	VerJuego(v->ps, g);
+	VerBarreras(cb, g, sten, true, false, false);
+	VerBarreras(cb, v->im, sten, true, true, true);
+	for (uint32_t i = 0; i < 4; ++i) {
+		VkImageCopy r {};
+		const VkImageAspectFlags asp = i == 3 ? static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_DEPTH_BIT | (sten ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u))
+		                                      : static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_COLOR_BIT);
+		r.srcSubresource = {asp, 0, 0, i == 0 ? 4u : 1u};
+		r.dstSubresource = r.srcSubresource;
+		r.extent         = {v->w[i], v->h[i], 1};
+		RnEnvio::D().vkCmdCopyImage(cb, g[i], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, v->im[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+	}
+	VerBarreras(cb, g, sten, false, false, false);
+	VerBarreras(cb, v->im, sten, false, true, false);
+	v->pre_ok.store(true, std::memory_order_release);
+	return true;
+}
+void VerLeer(VerL* v, VkCommandBuffer cb, const VkImage im[4], VkBuffer dst) {
+	for (uint32_t t = 0; t < kVerT; ++t) {
+		const uint32_t    img = t < 4 ? 0u : t - 3u;
+		VkBufferImageCopy r {};
+		r.bufferOffset     = v->off[t];
+		r.imageSubresource = {img == 3 ? static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_DEPTH_BIT) : static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_COLOR_BIT), 0,
+		                      t < 4 ? t : 0u, 1};
+		r.imageExtent      = {v->w[img], v->h[img], 1};
+		RnEnvio::D().vkCmdCopyImageToBuffer(cb, im[img], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, 1, &r);
+	}
+}
+// (ancla al final del tramo, tras AnclaPrep) el nativo en los destinos propios y lectura de los dos juegos
+bool VerPost(AnclaSeg* a, VkCommandBuffer cb) {
+	VerL* v = a->ver;
+	if (!v->pre_ok.load(std::memory_order_acquire)) return false;
+	if (!GrabarDraws(nullptr, a->ps, a->vs, a->dib.data(), a->dib.size(), cb)) return false;
+	const bool sten = v->ps.prof.formato == VK_FORMAT_D32_SFLOAT_S8_UINT;
+	VkImage    g[4];
+	VerJuego(v->ps, g);
+	VerBarreras(cb, g, sten, true, false, false);
+	VerBarreras(cb, v->im, sten, true, false, false);
+	VerLeer(v, cb, v->im, v->b[0]);
+	VerLeer(v, cb, g, v->b[1]);
+	VerBarreras(cb, g, sten, false, false, false);
+	VkMemoryBarrier2 mb {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+	mb.srcStageMask  = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+	mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+	mb.dstStageMask  = VK_PIPELINE_STAGE_2_HOST_BIT;
+	mb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+	VkDependencyInfo di {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+	di.memoryBarrierCount = 1;
+	di.pMemoryBarriers    = &mb;
+	RnEnvio::D().vkCmdPipelineBarrier2(cb, &di);
+	v->post_ok.store(true, std::memory_order_release);
+	return true;
+}
+// (hilo del juego, pase verificado) el segmento [i, j) del tramo [ini, fin) del juego: ancla de copia en ini, de dibujo y
+// lectura en fin. Todo lo emite el juego (nada se sustituye en este pase).
+void VerificarLimpio(const Pase& ps, const Dib* dib, uint64_t i, uint64_t j, uint32_t* ini, uint32_t* fin, Pins* pins) {
+	VerL* v = VerNueva(ps);
+	if (v == nullptr) return g_vl_fallo.fetch_add(1, std::memory_order_relaxed), void();
+	for (uint64_t k = i; k < j; ++k) v->pares[dib[k].par >> 6u] |= uint64_t {1} << (dib[k].par & 63u);
+	RnEnvio::Lista* lp = RnEnvio::Abrir("escena-pura-ver", true);
+	RnEnvio::Lista* lq = RnEnvio::Abrir("escena-pura-ver", true);
+	if (lp == nullptr || lq == nullptr) {
+		if (lp != nullptr) RnEnvio::Descartar(lp);
+		if (lq != nullptr) RnEnvio::Descartar(lq);
+		g_vl_fallo.fetch_add(1, std::memory_order_relaxed);
+		VerLiberar(v);
+		return;
+	}
+	if (pins != nullptr) pins->refs.fetch_add(1, std::memory_order_acq_rel), RnEnvio::AlReciclar(lq, &PinsSoltar, pins);
+	Vistas vs;
+	vs.cv[0] = Vista(lq, reinterpret_cast<uint64_t>(v->im[0]), VK_FORMAT_R32_UINT, 0, VK_IMAGE_ASPECT_COLOR_BIT);
+	vs.cv[1] = Vista(lq, reinterpret_cast<uint64_t>(v->im[0]), VK_FORMAT_R32_UINT, 1, VK_IMAGE_ASPECT_COLOR_BIT);
+	vs.cv[2] = Vista(lq, reinterpret_cast<uint64_t>(v->im[0]), VK_FORMAT_R32_UINT, 2, VK_IMAGE_ASPECT_COLOR_BIT);
+	vs.cv[3] = Vista(lq, reinterpret_cast<uint64_t>(v->im[0]), VK_FORMAT_R32_UINT, 3, VK_IMAGE_ASPECT_COLOR_BIT);
+	vs.cv[4] = Vista(lq, reinterpret_cast<uint64_t>(v->im[1]), static_cast<VkFormat>(ps.rt[1].formato), 0, VK_IMAGE_ASPECT_COLOR_BIT);
+	vs.cv[5] = Vista(lq, reinterpret_cast<uint64_t>(v->im[2]), static_cast<VkFormat>(ps.rt[2].formato), 0, VK_IMAGE_ASPECT_COLOR_BIT);
+	vs.sten  = ps.prof.formato == VK_FORMAT_D32_SFLOAT_S8_UINT;
+	vs.dv    = Vista(lq, reinterpret_cast<uint64_t>(v->im[3]), static_cast<VkFormat>(ps.prof.formato), 0,
+	                 VK_IMAGE_ASPECT_DEPTH_BIT | (vs.sten ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u));
+	bool ok = vs.dv != VK_NULL_HANDLE;
+	for (VkImageView x: vs.cv) ok = ok && x != VK_NULL_HANDLE;
+	AnclaSeg* a = ok ? AnclaNueva(lq, ps, vs, dib, i, j) : nullptr;
+	// (VerSoltar en las dos listas DESPUES de sus vistas: las imagenes propias se destruyen con la ultima)
+	RnEnvio::AlReciclar(lp, &VerSoltar, v);
+	RnEnvio::AlReciclar(lq, &VerSoltar, v);
+	if (a == nullptr) {
+		RnEnvio::Descartar(lp), RnEnvio::Descartar(lq);
+		return;
+	}
+	a->ver = v;
+	RnEnvio::Llamada(lp, &VerPre, v);
+	RnEnvio::Llamada(lq, &AnclaGrabar, a);
+	RnEnvio::Cerrar(lp), RnEnvio::Cerrar(lq);
+	auto ip = std::make_unique<EscenaPuraReg::Info>();
+	auto iq = std::make_unique<EscenaPuraReg::Info>();
+	ip->tex.assign(RnSombras::TexW, 0), iq->tex.assign(RnSombras::TexW, 0);
+	for (const Dib& d: a->dib)
+		for (uint32_t t = 0; t < d.ntx; ++t) iq->tex[d.txi[t] >> 6u] |= uint64_t {1} << (d.txi[t] & 63u);
+	Destinos(ps, *ip), Destinos(ps, *iq);
+	iq->prep = &AnclaPrep, iq->prep_arg = a;
+	EscenaPuraReg::Registrar(ini, std::move(ip));
+	EscenaPuraReg::Registrar(fin, std::move(iq));
+	// (AsociarAncla que falla ya descarta su lista; sin la de fin no hay post_ok: VerSoltar no compara)
+	const bool okp = RnEnvio::AsociarAncla(lp, ini);
+	if (!okp) EscenaPuraReg::Quitar(ini), EscenaPuraReg::Quitar(fin), RnEnvio::Descartar(lq);
+	if (okp && !RnEnvio::AsociarAncla(lq, fin)) EscenaPuraReg::Quitar(fin);
+}
+
 void InformeN() {
 	if (g_faltan.exchange(false, std::memory_order_relaxed)) Informe(); // (12-10g: pares sin traducir + su codigo, para gen.py)
 	const CuentaN& q = g_n;
@@ -2309,14 +2875,35 @@ void InformeN() {
 		            "skinning sin salida %llu, sin fuente %llu (cola %s), otro flujo %llu | retenidas %llu, caidas %llu | tabla k = "
 		            "estatica %llu\n",
 		            A(g_an.skin), A(g_an.cpu), static_cast<double>(g_an.cpu_bytes.load()) / 1024.0 / L, A(g_an.sin_skin), A(g_an.sin_fuente),
-		            RnColaFuentes::g_fuente.load() != nullptr ? "viva" : "SIN PUBLICAR", A(g_an.otro_flujo), A(g_an.retenidas),
+		            Limpio() ? "sin usar (LIMPIO: cache del emulador en el ancla)" : RnColaFuentes::g_fuente.load() != nullptr ? "viva" : "SIN PUBLICAR", A(g_an.otro_flujo), A(g_an.retenidas),
 		            A(g_an.caidas), A(g_an.estaticas));
 		std::printf("[escena-pura] (12-10m) ANIMADAS por que (por pase):");
 		for (uint32_t i = 0; i < AnimPorN; ++i)
 			if (g_anm[i].load(std::memory_order_relaxed) != 0) std::printf(" %s %.2f |", kAnimPor[i], static_cast<double>(g_anm[i].load()) / L);
 		std::printf(" piel-sombras pedidas resueltas %llu, sin resolver %llu\n", A(PielSombras::G().resueltas), A(PielSombras::G().no_resueltas));
 	}
-	if (g_verif_on)
+	if (Limpio()) {
+		const auto     U  = [](const std::atomic<uint64_t>& x) { return static_cast<unsigned long long>(x.load()); };
+		const double   sg = std::max<double>(1.0, static_cast<double>(g_ac.segs.load()));
+		std::printf("[escena-pura] (12-11j) LIMPIO ancla: segmentos %llu, ejecutados nativos %llu (draws %llu), al emulador en el "
+		            "ancla %llu, registro viejo %llu | prep %.1f us por segmento | releido en el ancla [igual/CAMBIADO]: constantes y "
+		            "filas %llu/%llu, rango de indices %llu/%llu, V# de indices %llu/%llu | EscenaPuraAntes: ok %llu, texturas %llu, "
+		            "destinos %llu, ahora no %llu, relectura %llu | al emulador en el ancla por:",
+		            U(g_ac.segs), U(g_ac.segs_ok), U(g_ac.draws_ok), U(g_ac.segs) - U(g_ac.segs_ok), U(g_ac.vieja),
+		            static_cast<double>(g_ac.prep_ns.load()) / 1e3 / sg, U(g_ac.ubo[0]), U(g_ac.ubo[1]), U(g_ac.rango[0]),
+		            U(g_ac.rango[1]), U(g_ac.ib[0]), U(g_ac.ib[1]), U(EscenaPuraReg::g_antes_ok), U(EscenaPuraReg::g_antes_tex),
+		            U(EscenaPuraReg::g_antes_dst), U(EscenaPuraReg::g_antes_ahora), U(EscenaPuraReg::g_antes_prep));
+		for (uint32_t i = 0; i < MotivosNN; ++i)
+			if (g_ac.mal[i].load() != 0) std::printf(" %s %llu", kMotivoN[i], U(g_ac.mal[i]));
+		std::printf(" | T# cambiado tras anotar %llu\n", U(g_tex_por[7]));
+		if (g_verif_on) {
+			std::printf("[escena-pura] (12-11j) VERIFICAR LIMPIO segmentos comparados %llu (%llu pixeles), fallidos %llu: DISTINTOS",
+			            U(g_vl_n), U(g_vl_px), U(g_vl_fallo));
+			for (uint32_t t = 0; t < kVerT; ++t) std::printf(" %s %llu", kVerTN[t], U(g_vl_dif[t]));
+			std::printf(" (tiene que ser 0)%s%s\n", g_vl_dicho.load() ? " | primera: " : "", g_vl_dicho.load() ? g_vl_txt : "");
+		}
+	}
+	if (g_verif_on && !Limpio())
 		std::printf("[escena-pura] VERIFICAR comparaciones %llu (%llu pixeles por destino): DISTINTOS RT0 %llu RT1 %llu RT2 %llu RT3 %llu RT4 %llu "
 		            "RT5 %llu | lista negra %016llx%016llx | primer distinto: %s\n",
 		            static_cast<unsigned long long>(q.verif_n.load()), static_cast<unsigned long long>(q.verif_px.load()),
@@ -2419,7 +3006,7 @@ uint64_t Dibujar(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, i
 		uint32_t* const fin = cmd->cursor_up;
 		// tramo contiguo en el mismo bloque de la DCB (si el juego salto de bloque, lo traduce el emulador)
 		const bool cabe = ini != nullptr && fin > ini && cmd->bottom == fondo && static_cast<uint64_t>(fin - ini) < (1ull << 20u);
-		if (cabe && !verif) { // (10) se graba al final, con las demas corridas del pase, en la misma lista
+		if (cabe && (!verif || Limpio())) { // (10) se graba al final, con las demas corridas del pase, en la misma lista
 			cor.push_back({i, j, ini, static_cast<uint32_t>(fin - ini)});
 			i = j;
 			continue;
@@ -2476,7 +3063,60 @@ uint64_t Dibujar(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, i
 		}
 		i = j;
 	}
-	if (!cor.empty()) {
+	if (!cor.empty() && Limpio() && verif) {
+		// (12-11j) VERIFICAR LIMPIO: el juego lo emite todo; un segmento (rotando) se dibuja aparte y se compara entero
+		const size_t c = static_cast<size_t>((np / std::max<uint32_t>(1u, g_verif_n)) % cor.size());
+		VerificarLimpio(ps, dib.data(), cor[c].i, cor[c].j, cor[c].ini, cor[c].ini + cor[c].dw, cx.pins);
+	} else if (!cor.empty() && Limpio()) {
+		// (12-11j) LIMPIO: UNA lista, un segmento por corrida; cada segmento = AnclaPrep (relectura y cache del emulador en
+		// EscenaPuraAntes) + Llamada que graba en ese punto. Sin MallasPuras, sin cola, sin vistas de g_tex grabadas aqui.
+		Fijadas todo;
+		for (const Corrida& c: cor)
+			for (uint64_t k = c.i; k < c.j; ++k) todo.Mover(fj[k]);
+		const uint64_t  tg = AhoraNs();
+		RnEnvio::Lista* l  = AbrirLista(todo, cx.pins);
+		SoltarMallas(todo);
+		Vistas                 vs;
+		bool                   okl = l != nullptr && CrearVistas(l, ps, vs);
+		std::vector<AnclaSeg*> as(cor.size(), nullptr);
+		for (size_t c = 0; okl && c < cor.size(); ++c) {
+			as[c] = AnclaNueva(l, ps, vs, dib.data(), cor[c].i, cor[c].j);
+			okl   = as[c] != nullptr;
+			if (okl) RnEnvio::Llamada(l, &AnclaGrabar, as[c]), (void)RnEnvio::Segmento(l);
+		}
+		if (!okl && l != nullptr) RnEnvio::Descartar(l), l = nullptr;
+		if (l != nullptr) RnEnvio::Cerrar(l);
+		const uint64_t ta = AhoraNs();
+		t_grabar += ta - tg;
+		if (l != nullptr) {
+			std::vector<RnEnvio::TramoDcb> sd(cor.size());
+			std::unique_ptr<bool[]>        ok(new bool[cor.size()]);
+			for (size_t c = 0; c < cor.size(); ++c) {
+				auto in = std::make_unique<EscenaPuraReg::Info>();
+				in->tex.assign(RnSombras::TexW, 0);
+				for (uint64_t k = cor[c].i; k < cor[c].j; ++k)
+					for (uint32_t t = 0; t < dib[k].ntx; ++t) in->tex[dib[k].txi[t] >> 6u] |= uint64_t {1} << (dib[k].txi[t] & 63u);
+				Destinos(ps, *in);
+				in->prep = &AnclaPrep, in->prep_arg = as[c];
+				EscenaPuraReg::Registrar(cor[c].ini, std::move(in));
+				sd[c].inicio = cor[c].ini, sd[c].dw = cor[c].dw;
+			}
+			(void)RnEnvio::AsociarTramos(l, sd.data(), static_cast<uint32_t>(cor.size()), ok.get());
+			for (size_t c = 0; c < cor.size(); ++c) {
+				if (ok[c]) {
+					g_n.tramos.fetch_add(1, std::memory_order_relaxed);
+					hechos += cor[c].j - cor[c].i;
+				} else {
+					EscenaPuraReg::Quitar(cor[c].ini);
+					g_n.tramos_mal.fetch_add(1, std::memory_order_relaxed);
+				}
+			}
+		} else {
+			g_n.tramos_mal.fetch_add(cor.size(), std::memory_order_relaxed);
+		}
+		g_n.listas.fetch_add(1, std::memory_order_relaxed);
+		t_asociar += AhoraNs() - ta;
+	} else if (!cor.empty()) {
 		// (10) UNA lista para todas las corridas del pase; cada segmento se ejecuta en su sitio de la DCB y salta su tramo,
 		// en el orden de la DCB (nada se reordena). Un segmento que no se asocie o que no valga al llegar (EscenaPuraAntes)
 		// lo traduce el emulador como siempre: los demas siguen.
@@ -2628,6 +3268,7 @@ KYTY_SYSV_ABI uint64_t GanchoLista(uint64_t renderer, uint64_t cont, int64_t* rc
 	const int32_t pase = static_cast<int32_t>(rc[0x27]);
 	if ((lista == 6 && pase != 3) || (lista == 5 && pase != 2)) return g_original(renderer, cont, rc, lista, cascada);
 	if (g_modo == 2) { // (DIBUJO NATIVO: la lista 5; la 6 -animada casi entera- la emite el juego sin mirar)
+		if (AbApagado()) return g_original(renderer, cont, rc, lista, cascada); // (12-11j, A/B: ventana sin KYTY_NATIVO_ON=1)
 		if (lista == 5 || g_l6) return Dibujar(renderer, cont, rc, lista, cascada);
 		return g_original(renderer, cont, rc, lista, cascada);
 	}
@@ -2703,6 +3344,11 @@ void Instalar() {
 	            g_modo == 2 ? "DIBUJO NATIVO de la lista 5 (pares traducidos en Vulkan propio; lo demas lo traduce el emulador)" : "LECTURA",
 	            g_l6 ? " + LISTA 6 (pase 3) por el mismo camino (entrada por entrada: piel/animada al juego hasta tener su skinning)" : "",
 	            g_verif_on ? "; VERIFICAR (desarrollo): 1 de cada N pases lo dibuja tambien el emulador y se comparan 64 pixeles por destino" : "");
+	if (g_modo == 2 && Limpio())
+		std::printf("[escena-pura] (12-11j) LIMPIO: sin copias (cache del emulador en el ancla), relectura de todo lo del juego en el ancla, "
+		            "segmento que no vale = PM4 del juego%s%s\n",
+		            g_verif_on ? "; VERIFICAR LIMPIO: destinos propios, comparacion de pixeles ENTERA por destino" : "",
+		            std::getenv("KYTY_NATIVO_LIMPIO_AB") != nullptr ? "; A/B con KYTY_NATIVO_ON" : "");
 	std::fflush(stdout);
 }
 
