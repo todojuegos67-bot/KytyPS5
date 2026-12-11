@@ -1211,8 +1211,13 @@ bool RenderExecutor::WeaveTurnAt(const uint32_t* packet, const uint32_t*& until)
 			}
 			const uint64_t from = begin == strand.first_made ? 0 : r.made[begin].commands_begin;
 			const bool     last = resume_at == 0;
+			// (KYTY_WEAVE_SECONDARIES: the strand whole, in one pass begun for secondaries, may run as its worker recorded it.)
+			const uint64_t secondary_tick = from == 0 && last && passes == 1 && buffer.SecondaryContents() &&
+			                                        LocalVulkanRecording::SecondaryPasses()
+			                                    ? scheduler.CurrentTick()
+			                                    : 0;
 			spliced = LocalVulkanRecording::SpliceApartPart(strand.buffer, static_cast<VkCommandBuffer>(handle), from,
-			                                                r.made[end - 1].commands_end, last);
+			                                                r.made[end - 1].commands_end, last, secondary_tick);
 			if (spliced) {
 				// (The replay holds the buffer until it has run: the strand's hold goes with its last part.)
 				if (last) strand.buffer = {};

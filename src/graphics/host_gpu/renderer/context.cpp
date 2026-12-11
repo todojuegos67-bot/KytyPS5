@@ -311,6 +311,15 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
 	rendering.pColorAttachments    = colors.data();
 	rendering.pDepthAttachment     = depth_stencil.has_depth ? &depth : nullptr;
 	rendering.pStencilAttachment   = depth_stencil.has_stencil ? &stencil : nullptr;
+	m_secondary_contents           = false;
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+	// (KYTY_WEAVE_SECONDARIES: the weave's whole strands may run in it from their workers' secondaries, beside its own.)
+	if (LocalVulkanRecording::SecondaryPasses()) {
+		rendering.flags = vk::RenderingFlags(static_cast<VkRenderingFlags>(VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT |
+		                                                                  VK_RENDERING_CONTENTS_INLINE_BIT_KHR));
+		m_secondary_contents = true;
+	}
+#endif
 	// (Mode 4: a hook set around this call (RenderingHookScope, a worker's table draw under a captured state whose commit
 	// makes a colour target) records it instead when it names a view the commit makes. The global first.)
 	if (kyty_local_speculate_mode.load(std::memory_order_relaxed) == 0 || t_rendering_hook == nullptr ||
@@ -328,6 +337,7 @@ void CommandBuffer::EndRendering() const {
 	Handle().endRendering();
 	m_rendering    = false;
 	m_render_state = {};
+	m_secondary_contents = false;
 }
 
 void CommandBuffer::ResumeRendering(const RenderState& state) const {

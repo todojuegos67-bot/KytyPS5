@@ -96,6 +96,15 @@ struct WeaveRing {
 	}
 };
 
+// KYTY_WEAVE_SECONDARIES: a strand's pass formats and samples as its secondary inherits them (its first draw state's
+// NativeXprDrawState::Inherit, copied inside that draw).
+struct WeaveInherit {
+	std::array<vk::Format, RENDER_COLOR_ATTACHMENTS_MAX> colors {};
+	vk::Format depth = vk::Format::eUndefined, stencil = vk::Format::eUndefined;
+	uint32_t   color_count = 0, samples = 0;
+	bool       known = false;
+};
+
 // A worker's own state: its view of the GPU thread's command buffer (aimed at the apart marker), its ring, and the
 // parcel it is making. Only its thread touches it while a parcel is made, but for the ring's GPU-thread side.
 struct WeaveWorker {
@@ -125,10 +134,39 @@ struct WeaveWorker {
 	RenderState pass;
 	// Counted once at the parcel's end.
 	uint32_t holes = 0, holes_buffers = 0, holes_ring = 0;
+	// KYTY_WEAVE_SECONDARIES: its pool (WeaveSecondaryPool, made at the first use, never freed) and the GPU's clock.
+	void*                  secondaries = nullptr;
+	const MasterSemaphore* master      = nullptr;
+	// ... and the open strand's facts, taken inside its draws' scopes, so its secondary reads no draw state: its first
+	// draw's pass formats, free log, slot clock and pipeline evictions as that draw began, and whether a draw of it tests
+	// stencil.
+	WeaveInherit strand_inherit {};
+	bool         strand_stencil   = false;
+	uint64_t     strand_freed     = 0;
+	uint64_t     strand_slots     = 0;
+	uint64_t     strand_evictions = 0;
 };
 
 // The worker of the calling thread (null on every other thread): set at each parcel's begin.
 static thread_local WeaveWorker* t_weave_worker = nullptr;
+
+// KYTY_WEAVE_SECONDARIES: a worker's secondaries. Its command pool is its own thread's alone (allocate, begin, end);
+// a secondary handed back (by Record's execute, with the tick of the command buffer it went into, or by a release,
+// with 0) waits in `back` until the GPU has passed its tick. Never freed: a hand-back may come after its worker ends.
+struct WeaveSecondaryPool {
+	static constexpr uint32_t                           MaxMade = 1024;
+	vk::CommandPool                                     pool = nullptr;
+	std::vector<vk::CommandBuffer>                      free;
+	uint32_t                                            made = 0;
+	std::mutex                                          mutex;
+	std::vector<std::pair<vk::CommandBuffer, uint64_t>> back;
+};
+static void WeaveSecondaryBack(void* pool, VkCommandBuffer_T* secondary, uint64_t tick) {
+	if (tick == 0) LiveCounters::Add(LiveCounters::WeaveSecondariesUnused);
+	auto&                 to = *static_cast<WeaveSecondaryPool*>(pool);
+	const std::lock_guard lock(to.mutex);
+	to.back.emplace_back(vk::CommandBuffer {secondary}, tick);
+}
 
 // The depth clear the normal path's target acquisition would make at a draw of a draw state now (AcquireRenderTargets):
 // the rendering to begin the draw's pass with (its state's, the depth attachment's clear flags and values as that
@@ -587,6 +625,8 @@ bool RenderExecutor::WeaveParcelBegin(uint32_t worker, Weave::Parcel& parcel, HW
 	r.firsts_marked    = (Weave::TurnCuts() & 4u) != 0; // (bit 4: the same)
 	r.turn_listed      = r.firsts_marked && Weave::TurnLists() != 0; // (KYTY_WEAVE_TURN_LISTS: the same)
 	r.contract         = Weave::Contract();                          // (KYTY_WEAVE_CONTRACT: the same)
+	r.secondaries      = LocalVulkanRecording::SecondaryPasses();    // (KYTY_WEAVE_SECONDARIES: the same)
+	w.master           = &m_context.GetCommandScheduler().GetMasterSemaphore();
 	r.spoiled = r.lost = false;
 	// The clocks, before the parcel's first read: a host write after it is a later write clock, a moved epoch a later
 	// value, an object freed after it a later entry of the free log. The pipelines evicted, before any handle is read.
@@ -651,11 +691,128 @@ void RenderExecutor::WeaveBreak() {
 	if (w.recording && w.pending && LocalVulkanRecording::ApartCalls() == 0) return;
 	if (w.recording) {
 		auto buffer = LocalVulkanRecording::EndApart(!w.pending);
-		if (!w.pending) w.result->strands.back().buffer = std::move(buffer);
+		if (!w.pending) {
+			w.result->strands.back().buffer = std::move(buffer);
+			if (w.result->secondaries) WeaveSecondary(); // (KYTY_WEAVE_SECONDARIES)
+		}
 	}
 	LocalVulkanRecording::BeginApart();
 	w.recording = true;
 	w.pending   = true;
+}
+
+// KYTY_WEAVE_SECONDARIES: the strand just ended (its buffer kept), when it is one pass, none of its draws tests stencil
+// and its first draw's state knows the pass's formats, recorded into a secondary of the worker's: calls [0, its last
+// made draw's end), the part the turn splices when it takes the strand whole (from its first draw, last). Any failure
+// leaves it to today's replay.
+void RenderExecutor::WeaveSecondary() {
+	auto&       w      = *t_weave_worker;
+	auto&       r      = *w.result;
+	const auto& strand = r.strands.back();
+	if (!strand.buffer || strand.count == 0 || w.master == nullptr) return;
+	const uint32_t first = strand.first_made, last = strand.first_made + strand.count - 1;
+	if (last >= r.made.size()) return;
+	for (auto i = first; i <= last; ++i) {
+		if (r.made[i].pass_begin) { // (a call of it ends and begins a pass: no secondary holds that)
+			LiveCounters::Add(LiveCounters::WeaveSecondariesPasses);
+			return;
+		}
+	}
+	// (A draw that tests stencil: the strand replays. Executed from a secondary, a draw's stencil writes can be read by
+	// later tests otherwise than the same calls replayed inline: a driver's, seen as spots of tiles lit or unlit as the
+	// strand goes one way or the other from frame to frame. Readers too, by caution.)
+	if (w.strand_stencil) {
+		LiveCounters::Add(LiveCounters::WeaveSecondariesStencil);
+		return;
+	}
+	if (!w.strand_inherit.known) {
+		LiveCounters::Add(LiveCounters::WeaveSecondariesFormats);
+		return;
+	}
+	const auto  failed  = [] { LiveCounters::Add(LiveCounters::WeaveSecondariesFailed); };
+	const auto& inherit = w.strand_inherit;
+	auto&       graphics = w.view->GetGraphics();
+	if (w.secondaries == nullptr) {
+		auto*                     made = new WeaveSecondaryPool;
+		vk::CommandPoolCreateInfo create {};
+		create.queueFamilyIndex = graphics.queue_family;
+		create.flags            = vk::CommandPoolCreateFlagBits::eResetCommandBuffer;
+		if (graphics.device.createCommandPool(&create, nullptr, &made->pool) != vk::Result::eSuccess) made->pool = nullptr;
+		w.secondaries = made;
+	}
+	auto& pool = *static_cast<WeaveSecondaryPool*>(w.secondaries);
+	if (!pool.pool) return failed();
+	{
+		const auto            gpu = w.master->KnownGpuTick();
+		const std::lock_guard lock(pool.mutex);
+		for (size_t k = 0; k < pool.back.size();) {
+			if (pool.back[k].second <= gpu) {
+				pool.free.push_back(pool.back[k].first);
+				pool.back[k] = pool.back.back();
+				pool.back.pop_back();
+			} else {
+				++k;
+			}
+		}
+	}
+	// Recorded inside a draw scope, so no hold frees anything meanwhile, and counted as a pipeline recording, so
+	// EvictIdlePipelines (which takes no hold) destroys none meanwhile, as for a speculation's translation; and only
+	// where nothing the strand used can have gone since its first draw began: no pair, set or draw state freed (the free
+	// log), no buffer or image slot retired (the slot clock), no pipeline evicted (the count, which EvictIdlePipelines
+	// adds to before its flag goes down). Its calls reach the driver here, before the turn proves them.
+	const Weave::DrawScope scope(w.index);
+	struct Recording {
+		Recording() { kyty_local_pipeline_recordings.fetch_add(1, std::memory_order_seq_cst); }
+		~Recording() { kyty_local_pipeline_recordings.fetch_sub(1, std::memory_order_seq_cst); }
+		Recording(const Recording&)            = delete;
+		Recording& operator=(const Recording&) = delete;
+	} const recording;
+	if (Weave::FreedClock() != w.strand_freed || Weave::SlotClock() != w.strand_slots ||
+	    kyty_local_pipelines_evicting.load(std::memory_order_seq_cst) != 0 ||
+	    PipelineEvictionCount() != w.strand_evictions) {
+		LiveCounters::Add(LiveCounters::WeaveSecondariesMoved);
+		return;
+	}
+	vk::CommandBuffer secondary = nullptr;
+	if (!pool.free.empty()) {
+		secondary = pool.free.back();
+		pool.free.pop_back();
+	} else if (pool.made < WeaveSecondaryPool::MaxMade) {
+		vk::CommandBufferAllocateInfo allocate {};
+		allocate.commandPool        = pool.pool;
+		allocate.level              = vk::CommandBufferLevel::eSecondary;
+		allocate.commandBufferCount = 1;
+		if (graphics.device.allocateCommandBuffers(&allocate, &secondary) != vk::Result::eSuccess) return failed();
+		++pool.made;
+	} else {
+		return failed();
+	}
+	vk::CommandBufferInheritanceRenderingInfo rendering {};
+	// (The pass's flags less the secondary-contents bit: VUID-vkCmdExecuteCommands-flags-06026. The GPU thread's passes
+	// begin with both, CommandBuffer::BeginRendering.)
+	rendering.flags = vk::RenderingFlags(static_cast<VkRenderingFlags>(VK_RENDERING_CONTENTS_INLINE_BIT_KHR));
+	rendering.colorAttachmentCount    = inherit.color_count;
+	rendering.pColorAttachmentFormats = inherit.colors.data();
+	rendering.depthAttachmentFormat   = inherit.depth;
+	rendering.stencilAttachmentFormat = inherit.stencil;
+	rendering.rasterizationSamples    = vulkan_sample_count(inherit.samples);
+	vk::CommandBufferInheritanceInfo inheritance {};
+	inheritance.pNext = &rendering;
+	vk::CommandBufferBeginInfo begin {};
+	begin.flags            = vk::CommandBufferUsageFlagBits::eRenderPassContinue | vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
+	begin.pInheritanceInfo = &inheritance;
+	if (secondary.begin(&begin) != vk::Result::eSuccess) {
+		pool.free.push_back(secondary);
+		return failed();
+	}
+	const uint64_t end      = r.made[last].commands_end;
+	const bool     recorded = LocalVulkanRecording::RecordApartSecondary(*strand.buffer, secondary, end);
+	if (secondary.end() != vk::Result::eSuccess || !recorded) {
+		pool.free.push_back(secondary);
+		return failed();
+	}
+	LocalVulkanRecording::KeepApartSecondary(*strand.buffer, secondary, end, WeaveSecondaryBack, &pool);
+	LiveCounters::Add(LiveCounters::WeaveSecondariesRecorded);
 }
 
 // A stretch from draw packet `packet` on: the needs noted from here are its (the last stretch's end where this begins).
@@ -699,8 +856,11 @@ bool RenderExecutor::WeaveDraw(const uint32_t* packet, const uint32_t* packet_en
 		WeaveHole(Weave::Miss::Packet);
 		return false;
 	}
-	// (No hold of the GPU thread's from here to the draw's end: what it reads of the shared caches holds still.)
-	const Weave::DrawScope scope(w.index);
+	// (No hold of the GPU thread's from here to the draw's end: what it reads of the shared caches holds still. A draw
+	// that fails leaves it before its hole, whose strand's end may record a secondary under a scope of its own.)
+	std::optional<Weave::DrawScope> scope(std::in_place, w.index);
+	// (KYTY_WEAVE_SECONDARIES: the pipelines evicted before this draw reads a handle, for a strand it begins.)
+	const uint64_t evictions = w.pending ? PipelineEvictionCount() : 0;
 	// The epochs as the draw begins, before any of its reads: what it read is proven from them.
 	const uint64_t mapping      = m_context.GetGpuResources().MappingEpoch();
 	const uint64_t registration = m_context.GetBufferCache().RegistrationEpoch();
@@ -739,6 +899,7 @@ bool RenderExecutor::WeaveDraw(const uint32_t* packet, const uint32_t* packet_en
 		r.cpu_index_draws.resize(cpu_index_draws);
 		t_weave_keep_taken   = keep_taken;
 		t_weave_keep_pending = keep_pending;
+		scope.reset();
 		WeaveHole(w.miss);
 		return false;
 	}
@@ -753,6 +914,24 @@ bool RenderExecutor::WeaveDraw(const uint32_t* packet, const uint32_t* packet_en
 	made.touched      = {touched, size_of(r.touched)};
 	made.placed       = {placed, size_of(r.placed)};
 	made.proofs       = {proofs, size_of(r.proofs)};
+	if (r.secondaries) { // (KYTY_WEAVE_SECONDARIES: the strand's facts, read while this draw's scope holds)
+		const auto* drawn = static_cast<const NativeXprDrawState*>(made.state);
+		if (w.pending) {
+			w.strand_inherit = {};
+			if (drawn != nullptr)
+				w.strand_inherit = {.colors      = drawn->inherit.colors,
+				                    .depth       = drawn->inherit.depth,
+				                    .stencil     = drawn->inherit.stencil,
+				                    .color_count = drawn->inherit.color_count,
+				                    .samples     = drawn->inherit.samples,
+				                    .known       = drawn->inherit.known};
+			w.strand_stencil   = false;
+			w.strand_freed     = Weave::FreedClock();
+			w.strand_slots     = scope->Seen();
+			w.strand_evictions = evictions;
+		}
+		if (drawn != nullptr && drawn->resolved.stencil) w.strand_stencil = true;
+	}
 	if (w.pending) {
 		auto& strand      = r.strands.emplace_back();
 		strand.first_made = index;
@@ -794,7 +973,10 @@ void RenderExecutor::WeaveParcelEnd() {
 	if (!r.stretches.empty()) r.stretches.back().needs.end = static_cast<uint32_t>(r.needs.size());
 	if (w.recording) {
 		auto buffer = LocalVulkanRecording::EndApart(!w.pending);
-		if (!w.pending) r.strands.back().buffer = std::move(buffer);
+		if (!w.pending) {
+			r.strands.back().buffer = std::move(buffer);
+			if (r.secondaries) WeaveSecondary(); // (KYTY_WEAVE_SECONDARIES)
+		}
 		w.recording = false;
 	}
 	if (auto& begun = *static_cast<WeaveTurn::Begun*>(w.begun); begun.slab >= 0) {

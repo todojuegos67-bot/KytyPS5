@@ -156,6 +156,14 @@ static void AddPipelineBinaryExtensions(const std::vector<vk::ExtensionPropertie
 	}
 }
 
+// VK_KHR_maintenance7 for the weave's secondaries, only with KYTY_WEAVE_SECONDARIES set at start (any value): without
+// it the device is today's, and the live switch weave_secondaries does nothing.
+static void AddSecondaryExtensions(const std::vector<vk::ExtensionProperties>& available,
+                                   std::vector<const char*>&                   extensions) {
+	if (std::getenv("KYTY_WEAVE_SECONDARIES") != nullptr && HasExtension(available, VK_KHR_MAINTENANCE_7_EXTENSION_NAME))
+		extensions.push_back(VK_KHR_MAINTENANCE_7_EXTENSION_NAME);
+}
+
 // VK_NV_copy_memory_indirect for the upload prologues' copies (one command for a submission's, by device address).
 // KYTY_COPY_INDIRECT=0: a copy command per buffer.
 static void AddCopyMemoryIndirectExtension(const std::vector<vk::ExtensionProperties>& available,
@@ -1094,6 +1102,12 @@ static vk::Device VulkanCreateDevice(vk::PhysicalDevice physical_device, const V
 		supported_maintenance5.pNext = supported_features2.pNext;
 		supported_features2.pNext    = &supported_maintenance5;
 	}
+	const bool maintenance7_extension = HasExtension(device_extensions, VK_KHR_MAINTENANCE_7_EXTENSION_NAME);
+	vk::PhysicalDeviceMaintenance7FeaturesKHR supported_maintenance7 {};
+	if (maintenance7_extension) {
+		supported_maintenance7.pNext = supported_features2.pNext;
+		supported_features2.pNext    = &supported_maintenance7;
+	}
 	if (binary_extensions) {
 		supported_binaries.pNext  = supported_features2.pNext;
 		supported_features2.pNext = &supported_binaries;
@@ -1143,6 +1157,12 @@ static vk::Device VulkanCreateDevice(vk::PhysicalDevice physical_device, const V
 	graphics.pipeline_binaries_enabled = binary_extensions && supported_binaries.pipelineBinaries && graphics.maintenance5_enabled;
 	// (With maintenance5, with or without the binaries, pipelines take SPIR-V inline.)
 	ModuleStore::Enable(graphics.maintenance5_enabled);
+	graphics.maintenance7_enabled = maintenance7_extension && supported_maintenance7.maintenance7;
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+	LocalVulkanRecording::SetSecondaryDevice(graphics.maintenance7_enabled);
+#endif
+	if (maintenance7_extension)
+		std::printf("Vulkan maintenance7 (KYTY_WEAVE_SECONDARIES): %s\n", graphics.maintenance7_enabled ? "on" : "off");
 	graphics.provoking_vertex_last_enabled = provoking_extension && provoking_vertex.provokingVertexLast;
 	// No fragment shader barycentrics on this GPU (NVIDIA before Turing, Polaris and RDNA 1 on RADV, older drivers): continue without
 	// them, and pixel shaders needing them fail at pipeline creation (issue #149). That is 4,550 of Demon's Souls' 4,583: the
@@ -1334,6 +1354,12 @@ static vk::Device VulkanCreateDevice(vk::PhysicalDevice physical_device, const V
 		maintenance5.maintenance5 = VK_TRUE;
 		maintenance5.pNext        = const_cast<void*>(create_info.pNext);
 		create_info.pNext         = &maintenance5;
+	}
+	vk::PhysicalDeviceMaintenance7FeaturesKHR maintenance7 {};
+	if (graphics.maintenance7_enabled) {
+		maintenance7.maintenance7 = VK_TRUE;
+		maintenance7.pNext        = const_cast<void*>(create_info.pNext);
+		create_info.pNext         = &maintenance7;
 	}
 	if (graphics.pipeline_binaries_enabled) {
 		binaries.pipelineBinaries = VK_TRUE;
@@ -1921,6 +1947,7 @@ void WindowContext::CreateVulkan() {
 			}
 		}
 		AddPipelineBinaryExtensions(available_extensions, device_extensions);
+		AddSecondaryExtensions(available_extensions, device_extensions);
 		AddCopyMemoryIndirectExtension(available_extensions, device_extensions);
 		AntiLag::AddDeviceExtension(available_extensions, device_extensions); // (KYTY_LOW_LATENCY)
 		// KYTY_FSR4=1 (Linux): the extensions AMD's FSR 4 shaders and Vulkan backend use (fsr4-linux.h).
@@ -2143,6 +2170,7 @@ bool CreateHeadlessGraphicContext(GraphicContext& graphic_ctx) {
 			device_extensions.push_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
 		}
 		AddPipelineBinaryExtensions(available_extensions, device_extensions);
+		AddSecondaryExtensions(available_extensions, device_extensions);
 		AddCopyMemoryIndirectExtension(available_extensions, device_extensions);
 		if (HasExtension(available_extensions, VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME)) {
 			device_extensions.push_back(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);

@@ -79,6 +79,9 @@ volatile std::atomic<uint32_t> kyty_local_pipeline_index_mode {1};
 // destroying handles (a translation does not begin meanwhile).
 extern volatile std::atomic_uint32_t kyty_local_speculations_live;
 extern volatile std::atomic_uint32_t kyty_local_pipelines_evicting;
+// Weave workers recording a strand's secondary (weave-worker.inc WeaveSecondary): its calls bind pipelines there, so
+// EvictIdlePipelines destroys none while there are any, as for a translation.
+volatile std::atomic_uint32_t kyty_local_pipeline_recordings {0};
 }
 
 namespace Libs::Graphics {
@@ -4424,13 +4427,18 @@ void PipelineCache::EvictIdlePipelines() {
 	// (No translation begins while the flag is up: Translate counts itself, then waits for it; this sets it, then
 	// sees the count. One counted since the check above puts the check off to the next flip.)
 	kyty_local_pipelines_evicting.store(1, std::memory_order_seq_cst);
-	if (kyty_local_speculations_live.load(std::memory_order_seq_cst) != 0) {
+	if (kyty_local_speculations_live.load(std::memory_order_seq_cst) != 0 ||
+	    kyty_local_pipeline_recordings.load(std::memory_order_seq_cst) != 0) {
 		kyty_local_pipelines_evicting.store(0, std::memory_order_seq_cst);
 		m_evict_due = true;
 		return;
 	}
 	for (auto& [key, pipeline]: m_graphics_pipelines) evict(*pipeline);
 	for (auto& [id, pipeline]: m_compute_pipelines) evict(*pipeline);
+	// (Release, for PipelineEvictionCount; on x86-64 the same locked add as relaxed, with MS STL and libstdc++. Counted
+	// before the flag goes down: a weave worker that finds the flag down and the count unmoved read no handle destroyed
+	// here.)
+	const auto total = g_pipeline_evictions.evicted.fetch_add(evicted, std::memory_order_release) + evicted;
 	kyty_local_pipelines_evicting.store(0, std::memory_order_seq_cst);
 	if (scene_left && evicted < MaxEvictions) m_scene_swept = true;
 	g_pipeline_evictions.scene.fetch_add(left, std::memory_order_relaxed);
@@ -4443,12 +4451,7 @@ void PipelineCache::EvictIdlePipelines() {
 		            static_cast<double>(g_pipeline_evictions.remake_us.load(std::memory_order_relaxed)) / 1000.0);
 		std::fflush(stdout);
 	}
-	// (Release, for PipelineEvictionCount; on x86-64 the same locked add as relaxed, with MS STL and libstdc++.)
-	if (evicted == left) {
-		(void)g_pipeline_evictions.evicted.fetch_add(evicted, std::memory_order_release);
-		return;
-	}
-	const auto total = g_pipeline_evictions.evicted.fetch_add(evicted, std::memory_order_release) + evicted;
+	if (evicted == left) return;
 	// (A line at most every 30 s: the totals so far.)
 	static auto logged = std::chrono::steady_clock::time_point {};
 	if (now - logged < std::chrono::seconds(30)) return;

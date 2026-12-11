@@ -113,12 +113,50 @@ public:
         Walk(last ? calls : end, target, begin, end);
         if (last) Release();
     }
+    // KYTY_WEAVE_SECONDARIES. Its worker, before the buffer is handed on: calls [0, end) executed into `target` (a
+    // secondary), none destroyed and the replay's walk untouched, so a part's replay can still run them.
+    [[nodiscard]] bool Record(VkCommandBuffer target, uint64_t end) {
+        if (failed || end == 0 || end > calls || walked != 0) return false;
+        uint64_t n = 0;
+        for (auto* chunk : chunks) {
+            for (auto offset = chunk->first; offset != End && n < end; ++n) {
+                const auto* header = reinterpret_cast<const Header*>(chunk->data.data() + offset);
+                auto* payload = chunk->data.data() + header->payload;
+                std::memcpy(payload, &target, sizeof(target));
+                header->execute(payload);
+                offset = header->next;
+            }
+        }
+        return n == end;
+    }
+    void KeepSecondary(VkCommandBuffer handle, uint64_t end, void (*back_to)(void*, VkCommandBuffer, uint64_t),
+                       void* to) {
+        secondary = handle;
+        secondary_end = end;
+        back = back_to;
+        pool = to;
+    }
+    [[nodiscard]] bool HasSecondary(uint64_t end) const { return secondary != VK_NULL_HANDLE && secondary_end == end; }
+    // Record's packet in place of the part's replay: the secondary executed into `target` and handed back with the
+    // tick of that command buffer, and every call destroyed unexecuted.
+    void Execute(VkCommandBuffer target, uint64_t tick, PFN_vkCmdExecuteCommands execute) {
+        const VkCommandBuffer handle = secondary;
+        secondary = VK_NULL_HANDLE;
+        execute(target, 1, &handle);
+        back(pool, handle, tick);
+        Release();
+    }
 
 private:
     std::vector<Chunk*> chunks;
     uint64_t calls = 0;
     bool failed = false;
     uint64_t taken = 0; // (the GPU thread's: the end of the parts taken)
+    // (KYTY_WEAVE_SECONDARIES: its worker's secondary of calls [0, secondary_end), and where it goes back.)
+    VkCommandBuffer secondary = VK_NULL_HANDLE;
+    uint64_t secondary_end = 0;
+    void (*back)(void*, VkCommandBuffer, uint64_t) = nullptr;
+    void* pool = nullptr;
     // (The recording worker's: the next call to replay or destroy, numbered `walked`, in chunks[walk_chunk] at
     // walk_offset, End for that chunk's first call.)
     uint64_t walked = 0;
@@ -146,8 +184,13 @@ private:
             if (walk_offset == End) ++walk_chunk;
         }
     }
-    // What no part took destroyed unexecuted, and the chunks given back.
+    // What no part took destroyed unexecuted, and the chunks given back (and an unexecuted secondary, with tick 0).
     void Release() {
+        if (secondary != VK_NULL_HANDLE) {
+            const VkCommandBuffer handle = secondary;
+            secondary = VK_NULL_HANDLE;
+            back(pool, handle, 0);
+        }
         Walk(calls, VK_NULL_HANDLE, 0, 0);
         for (auto* chunk : chunks) GiveApartChunk(chunk);
         chunks.clear();

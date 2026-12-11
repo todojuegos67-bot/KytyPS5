@@ -207,7 +207,10 @@ private:
 	void AdoptRendering(const RenderState& state) {
 		m_render_state = state;
 		m_rendering    = true;
+		m_secondary_contents = false; // (begun by the part's calls)
 	}
+	// KYTY_WEAVE_SECONDARIES: the open pass was begun with both contents flags (a whole strand's secondary may run in it).
+	[[nodiscard]] bool SecondaryContents() const noexcept { return m_rendering && m_secondary_contents; }
 	void Bind(HW::Context& registers, HW::UserConfig& user_config, HW::Shader& shaders) noexcept {
 		m_registers   = &registers;
 		m_user_config = &user_config;
@@ -248,6 +251,7 @@ private:
 	mutable RenderState m_render_state;
 	mutable uint64_t    m_barrier_work = UINT64_MAX;
 	mutable bool        m_rendering   = false;
+	mutable bool        m_secondary_contents = false; // (SecondaryContents)
 	mutable uint32_t    m_handle_requests = 0; // Handle and the like since Begin (none: nothing recorded)
 	HW::Context*        m_registers   = nullptr;
 	HW::UserConfig*     m_user_config = nullptr;
@@ -796,6 +800,7 @@ private:
 	// stamps and image-start test.
 	struct WeaveClear;
 	static void        WeaveBreak();
+	static void        WeaveSecondary(); // (KYTY_WEAVE_SECONDARIES: the strand just ended, as a secondary)
 	static void        WeaveNewStretch(const uint32_t* packet);
 	void               WeaveNeedsAt(const uint32_t* packet);
 	void               WeaveTest(uint32_t strand);

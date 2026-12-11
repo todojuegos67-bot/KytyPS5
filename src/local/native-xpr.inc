@@ -37,6 +37,10 @@
 extern "C" {
 // (speculation.cpp) Speculative translations going on and results unfinished: the catalog sweeps wait for none.
 extern volatile std::atomic_uint32_t kyty_local_speculations_live;
+// (speculation.cpp, pipelineCache.cpp) EvictIdlePipelines destroying handles, and weave workers recording a strand's
+// secondary (weave-worker.inc WeaveSecondary), for which it destroys none.
+extern volatile std::atomic_uint32_t kyty_local_pipelines_evicting;
+extern volatile std::atomic_uint32_t kyty_local_pipeline_recordings;
 // 0 off, 1 native XPR draws, 2 verification.
 [[gnu::used]] volatile std::atomic<uint32_t> kyty_local_native_xpr_mode {1};
 // Negative controls for the offline replay only: bit 0 zeroes the vertex
@@ -347,6 +351,14 @@ struct RenderExecutor::NativeXprDrawState {
 	};
 	std::shared_ptr<Virtual>               virtual_targets;
 	[[nodiscard]] static constexpr ImageId VirtualId() noexcept { return ImageId {ImageId::INVALID_INDEX - 1u, 0u}; }
+	// KYTY_WEAVE_SECONDARIES: its pass's formats and samples as a secondary inherits them, noted where a draw state is
+	// made (NativeXprCaptureState, WorkerCaptureTargets); `known` false when they don't agree, and its strands replay.
+	struct Inherit {
+		std::array<vk::Format, RENDER_COLOR_ATTACHMENTS_MAX> colors {};
+		vk::Format depth = vk::Format::eUndefined, stencil = vk::Format::eUndefined;
+		uint32_t   color_count = 0, samples = 0;
+		bool       known = false;
+	} inherit;
 };
 
 // One object: its resources under the compiled programs it was translated with.
@@ -1947,6 +1959,31 @@ void RenderExecutor::NativeXprCaptureState(CommandBuffer& buffer, const DrawRend
 		                              image.binding.attachment_access,
 		                              {view.base_level, view.level_count, view.base_layer, view.layer_count},
 		                              metadata_of(desc), view.base_layer, image.serial, desc.info});
+	}
+	// (KYTY_WEAVE_SECONDARIES: the pass's formats and samples, as a secondary of a strand begun in it inherits them.)
+	{
+		auto&      inherit = draw_state.inherit;
+		const auto& depth  = rendering.depth_stencil_attachment;
+		uint32_t   samples = 0;
+		bool       agree   = rendering.num_color_attachments == state.color_count && state.color_count <= inherit.colors.size();
+		const auto note    = [&](uint32_t s) {
+			if (samples == 0) samples = s;
+			else agree = agree && samples == s;
+		};
+		for (uint32_t i = 0; agree && i < state.color_count; ++i) {
+			inherit.colors[i] = state.color_info[i].desc.view_info.format;
+			note(state.color_info[i].desc.info.samples);
+		}
+		if (state.depth_info.image_id) {
+			inherit.depth   = depth.has_depth ? state.depth_info.desc.view_info.format : vk::Format::eUndefined;
+			inherit.stencil = depth.has_stencil ? state.depth_info.desc.view_info.format : vk::Format::eUndefined;
+			note(state.depth_info.desc.info.samples);
+		} else {
+			agree = agree && !depth.has_depth && !depth.has_stencil;
+		}
+		inherit.color_count = state.color_count;
+		inherit.samples     = samples;
+		inherit.known       = agree && samples != 0 && vulkan_sample_count(samples) != vk::SampleCountFlagBits {};
 	}
 	draw_state.meta_epoch = 0;
 	draw_state.capture_id = g_xpr_captures.fetch_add(1, std::memory_order_relaxed) + 1;

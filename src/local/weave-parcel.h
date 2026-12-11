@@ -239,6 +239,9 @@ struct Result {
 	bool turn_listed = false;
 	// KYTY_WEAVE_CONTRACT as its worker began (Weave::Contract(): 0 to 3).
 	uint32_t contract = 0;
+	// KYTY_WEAVE_SECONDARIES at 1 (with the device's maintenance7) as its worker began: each whole strand in one pass
+	// recorded by it as a secondary too (RenderExecutor::WeaveSecondary).
+	bool secondaries = false;
 	// The form its worker noted in, set as it began (KYTY_WEAVE_PAGE_CHAINS) and followed by its end and the open:
 	// with `chains`, the bytes read are pieces chained by page, the pages sorted at the end, and `pages` holds their
 	// page-edge ranges, merged; without, `pages` holds the bytes read as above. `chains_fell_back`: its pages outgrew

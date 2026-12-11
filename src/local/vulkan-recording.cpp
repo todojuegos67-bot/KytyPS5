@@ -2,6 +2,7 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "live-census.h"
 #include "live-counters.h"
+#include "live-switch.h" // (the weave's secondaries: weave-recording-api.inc)
 #include "live-trace-gpu.h"
 #include "local-platform.h"
 #include "spin-gate.h"

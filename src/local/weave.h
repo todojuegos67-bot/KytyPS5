@@ -180,12 +180,18 @@ class DrawScope {
 public:
 	explicit DrawScope(uint32_t worker) noexcept;
 	~DrawScope();
+	// The slot clock as this draw began (HoldsSlot: a slot stamped later may be one it finds, kept while it lasts).
+	[[nodiscard]] uint64_t Seen() const noexcept;
 	DrawScope(const DrawScope&)            = delete;
 	DrawScope& operator=(const DrawScope&) = delete;
 
 private:
 	uint32_t m_worker = 0;
 };
+
+// The slot clock now: it moves at each buffer or image slot retired (HoldsSlot's first ask). Unmoved since a draw's
+// DrawScope::Seen, no slot that draw could have found has been erased.
+[[nodiscard]] uint64_t SlotClock() noexcept;
 
 // The free log: the GPU thread notes a pair, set or draw state before freeing it (a no-op unless Active()).
 void NoteFreed(const void* object) noexcept;

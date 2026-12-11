@@ -73,6 +73,9 @@ struct GraphicContext {
 	// VK_KHR_maintenance5 is enabled (with the binaries, or alone): pipelines can take SPIR-V inline,
 	// so shader modules are kept as SPIR-V instead of driver objects (ModuleStore).
 	bool                               maintenance5_enabled                  = false;
+	// VK_KHR_maintenance7 is enabled: KYTY_WEAVE_SECONDARIES was set at start (any value) and the device has it, so a
+	// render pass may hold its own commands and secondaries both (the weave's whole strands, recorded by their workers).
+	bool                               maintenance7_enabled                  = false;
 	// VK_NV_copy_memory_indirect: an upload prologue's copies are one command (BufferCache::UploadDirtyRanges).
 	bool                               copy_memory_indirect_enabled          = false;
 	// KYTY_PIPELINE_STATS (diagnostic): VK_KHR_pipeline_executable_properties, the driver's statistics of pipelines.

@@ -5351,6 +5351,7 @@ std::unique_ptr<RenderExecutor::NativeXprDrawState> RenderExecutor::WorkerCaptur
 		else if (samples != target.desc.info.samples) return nullptr;
 		const auto& view   = target.desc.view_info;
 		const auto  layout = vk::ImageLayout::eColorAttachmentOptimal;
+		made->inherit.colors[i] = view.format; // (KYTY_WEAVE_SECONDARIES)
 		const auto  access = vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite;
 		const auto  extent = target.Extent();
 		rendering.width                             = std::min(rendering.width, extent.width);
@@ -5387,6 +5388,8 @@ std::unique_ptr<RenderExecutor::NativeXprDrawState> RenderExecutor::WorkerCaptur
 		attachment.clear_value[1] = depth.stencil_clear_value;
 		attachment.has_depth      = static_cast<bool>(aspects & vk::ImageAspectFlagBits::eDepth);
 		attachment.has_stencil    = static_cast<bool>(aspects & vk::ImageAspectFlagBits::eStencil);
+		made->inherit.depth      = attachment.has_depth ? view.format : vk::Format::eUndefined;
+		made->inherit.stencil    = attachment.has_stencil ? view.format : vk::Format::eUndefined;
 		made->targets.push_back({depth.image_id, layout, access,
 		                         {view.base_level, view.level_count, view.base_layer, view.layer_count},
 		                         metadata_of(depth.desc), view.base_layer, found.serial, depth.desc.info});
@@ -5398,6 +5401,9 @@ std::unique_ptr<RenderExecutor::NativeXprDrawState> RenderExecutor::WorkerCaptur
 	} else if (samples == 0 || vulkan_sample_count(samples) == vk::SampleCountFlagBits {}) {
 		return nullptr;
 	}
+	made->inherit.color_count = state.color_count;
+	made->inherit.samples     = samples;
+	made->inherit.known       = samples != 0;
 	if (rendering.num_layers == std::numeric_limits<uint32_t>::max()) rendering.num_layers = 1;
 	if (rendering.width == 0 || rendering.height == 0 || rendering.num_layers == 0 ||
 	    rendering.width == std::numeric_limits<uint32_t>::max() || rendering.height == std::numeric_limits<uint32_t>::max())

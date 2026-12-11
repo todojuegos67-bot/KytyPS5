@@ -686,6 +686,14 @@ DrawScope::DrawScope(uint32_t worker) noexcept: m_worker(worker) {
 	}
 }
 
+uint64_t DrawScope::Seen() const noexcept {
+	return g_gates[m_worker].seen.load(std::memory_order_relaxed);
+}
+
+uint64_t SlotClock() noexcept {
+	return g_slot_clock.load(std::memory_order_seq_cst);
+}
+
 DrawScope::~DrawScope() {
 	auto& gate = g_gates[m_worker];
 	gate.busy.store(0, std::memory_order_release);

@@ -144,7 +144,19 @@ void BeginApart();
 std::shared_ptr<Apart> EndApart(bool keep);
 // GPU thread: false, nothing enqueued, for a range the buffer doesn't hold or one before the last part's end.
 bool SpliceApartPart(const std::shared_ptr<Apart>& buffer, VkCommandBuffer_T* target, uint64_t begin, uint64_t end,
-                     bool last);
+                     bool last, uint64_t secondary_tick = 0);
+// KYTY_WEAVE_SECONDARIES (live weave_secondaries, default 0; the device's VK_KHR_maintenance7 only with the variable set
+// at start). SecondaryPasses: the device has it (SetSecondaryDevice, at its creation) and the switch is 1: the GPU
+// thread's passes begin with both contents flags, and a worker records each whole strand in one pass as a secondary.
+void SetSecondaryDevice(bool enabled);
+[[nodiscard]] bool SecondaryPasses() noexcept;
+// A strand's calls [0, end) run into `secondary` (begun by the buffer's worker after EndApart, before the buffer is
+// handed on, and ended by it) and kept with the buffer: SpliceApartPart with a tick executes it in place of the part's
+// replay when the part is [0, end) and last; otherwise it goes back unexecuted when the buffer is released. `back`
+// returns it to its pool with the tick of the command buffer it was executed into (0: not executed).
+using SecondaryBack = void (*)(void* pool, VkCommandBuffer_T* secondary, uint64_t tick);
+bool RecordApartSecondary(Apart& buffer, VkCommandBuffer_T* secondary, uint64_t end);
+void KeepApartSecondary(Apart& buffer, VkCommandBuffer_T* secondary, uint64_t end, SecondaryBack back, void* pool);
 // The calls the calling thread recorded into its open buffer so far (a made draw's calls are [before, after)).
 uint64_t ApartCalls();
 }
