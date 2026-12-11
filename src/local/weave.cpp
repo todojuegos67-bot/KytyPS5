@@ -27,6 +27,7 @@
 #include "common/assert.h"
 #include "graphics/guest_gpu/scout.h"
 #include "live-counters.h"
+#include "live-switch.h"
 #include "local-platform.h"
 #include "spin-gate.h"
 #include "weave-parcel.h"
@@ -71,6 +72,7 @@ extern volatile std::atomic_uint32_t kyty_local_native_xpr_mode;       // KYTY_N
 namespace Weave {
 
 std::atomic<bool>   g_active {false};
+std::atomic<int64_t>* g_keep_dirty = nullptr;
 thread_local Thread t_thread = Thread::None;
 
 namespace {
@@ -533,6 +535,8 @@ bool Start(const Bodies& bodies) {
 	}
 	if (bodies.read == nullptr || bodies.make == nullptr || bodies.release == nullptr || g_workers == 0)
 		return decide(false);
+	// (KYTY_WEAVE_KEEP_DIRTY: made here, before the threads that read it, so a `set` reaches it from the start.)
+	g_keep_dirty = &LiveSwitch::Find("weave_keep_dirty", 0);
 	auto* r    = new Runtime;
 	r->bodies  = bodies;
 	r->workers = g_workers;

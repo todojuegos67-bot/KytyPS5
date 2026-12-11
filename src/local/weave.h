@@ -46,6 +46,10 @@ inline constexpr uint64_t RingBytes = uint64_t {16} << 20u, SlabBytes = uint64_t
 inline constexpr uint32_t RingRecords   = 1024;
 inline constexpr uint64_t SlabKeepBytes = 256;
 inline constexpr uint32_t ParcelSlots = 512, FeedEntries = 1024, FreedEntries = 65536, CopyRecords = 16384;
+// A held range's CPU epoch no range has: the turn tests a range noted with it by its pages (WeaveTest), never by an
+// unchanged epoch. KYTY_WEAVE_KEEP_DIRTY notes with it a V# a worker took over CPU-dirty pages (E), and a range proven
+// by its own pages while its regions' epoch read 0 (F): noted 0, the turn would pass it untested.
+inline constexpr uint64_t UnprovenEpoch = UINT64_MAX;
 // The logical CPUs of the performance class UploadCpuFallback needs. On 10 or 11 the weave runs, but the CPU kept for
 // the upload worker costs the other threads more than the worker's own wait saves.
 inline constexpr uint32_t UploadCpuMinCpus = 12;
@@ -73,6 +77,17 @@ extern std::atomic<bool> g_active;
 
 [[nodiscard]] inline bool Active() noexcept {
 	return g_active.load(std::memory_order_relaxed);
+}
+// KYTY_WEAVE_KEEP_DIRTY (live weave_keep_dirty, default 0), made by Start before the weave's threads: bit 1 (E) a
+// worker takes a V# over 16 KiB whose pages the guest wrote and the turn uploads it before the splice, and the turn
+// uploads a held V# the guest wrote since instead of cutting its strand; bit 2 (F) a buffer reference a worker takes or
+// the turn tests is judged by its own pages, not also by a write protection queued elsewhere in its tracker regions;
+// 3 both. Read once a parcel by its worker and once an open by the GPU thread. 0 (and before Start): today's path.
+extern std::atomic<int64_t>* g_keep_dirty;
+
+[[nodiscard]] inline uint32_t KeepDirty() noexcept {
+	const auto* keep = g_keep_dirty;
+	return keep != nullptr ? static_cast<uint32_t>(keep->load(std::memory_order_relaxed)) & 3u : 0u;
 }
 // The GPU thread, between queue 0's submissions: Pause with KYTY_SPECULATE not 0, at the top of ThreadRun's loop right
 // after a live change set it (every parcel dropped, the reader stops cutting, every worker outside a draw and idle,

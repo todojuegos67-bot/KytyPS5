@@ -215,6 +215,9 @@ bool RenderExecutor::WeaveOpen(Weave::Parcel& parcel, bool copies_matched,
 	o.strands_cut     = 0;
 	o.notes           = WeaveTurnNotes().load(std::memory_order_relaxed) != 0;
 	o.notes_skipped   = 0;
+	o.keep            = Weave::KeepDirty(); // (KYTY_WEAVE_KEEP_DIRTY: once an open)
+	o.keep_uploads    = 0;
+	o.keep_pending    = 0;
 	o.strands.assign(r.strands.size(), {});
 	o.refused.assign(r.stretches.size(), UINT32_MAX);
 	o.clear_later.clear();
@@ -594,11 +597,32 @@ void RenderExecutor::WeaveTest(uint32_t s) {
 				o.refreshes.push_back({.made = at, .set = item.set, .state = item.state});
 		}
 	// The held ranges the guest wrote since: noted here, then asked draw by draw from the first that holds one.
-	const auto range_dirty = [&](uint64_t address, uint64_t size) {
-		for (auto region = address / TRACKER_REGION_SIZE; region <= (address + size - 1) / TRACKER_REGION_SIZE;
-		     ++region)
-			if (cache.DeferredProtectionPending(region * TRACKER_REGION_SIZE)) return true;
+	// (KYTY_WEAVE_KEEP_DIRTY bit 2, F: by the range's own pages only, TableRangeOwnClean's argument.)
+	const uint32_t keep        = o.keep;
+	const auto     range_dirty = [&](uint64_t address, uint64_t size) {
+		if ((keep & 2u) == 0)
+			for (auto region = address / TRACKER_REGION_SIZE; region <= (address + size - 1) / TRACKER_REGION_SIZE;
+			     ++region)
+				if (cache.DeferredProtectionPending(region * TRACKER_REGION_SIZE)) return true;
 		return cache.IsRegionCpuModified(address, size);
+	};
+	// KYTY_WEAVE_KEEP_DIRTY bit 1 (E): whether the GPU thread may make held V# `use` of made draw `made` current now
+	// instead of cutting at it, as its own draw's EnsureBufferContents and ObtainBuffer would (read only): a range,
+	// aligned, no page GPU-written, no guest readback pending over it, and for a formatted V# (`texel`, synced as a
+	// texel buffer's) no image starting at it. The strand's registration test proves the buffer is the one the worker
+	// found.
+	const auto uploadable = [&](uint32_t made, uint32_t use, bool& texel) {
+		const auto& held_use = r.held_uses[use];
+		if (held_use.size == 0 || held_use.address % 4 != 0) return false;
+		if (cache.IsRegionGpuModified(held_use.address, held_use.size) ||
+		    cache.GuestReadbackOver(held_use.address, held_use.size))
+			return false;
+		const auto* pair = static_cast<const TablePair*>(r.made[made].pair);
+		if (pair == nullptr || held_use.stage >= 2 || pair->programs[held_use.stage] == nullptr) return false;
+		const auto& program = *pair->programs[held_use.stage];
+		if (held_use.buffer >= program.info.buffers.size()) return false;
+		texel = program.info.buffers[held_use.buffer].formatted;
+		return !texel || !textures.HasImageStartingAt(held_use.address);
 	};
 	thread_local std::vector<Weave::ListRange> failing;
 	failing.clear();
@@ -608,8 +632,12 @@ void RenderExecutor::WeaveTest(uint32_t s) {
 		    range.end <= range.begin)
 			continue;
 		const auto size = range.end - range.begin;
-		if (cache.CpuModificationEpoch(range.begin, size) == range.cpu_epoch || !range_dirty(range.begin, size))
+		const auto now  = cache.CpuModificationEpoch(range.begin, size);
+		if (now == range.cpu_epoch) continue;
+		if (!range_dirty(range.begin, size)) {
+			if (now == 0 && (keep & 2u) != 0) ++o.keep_pending; // (a protection queued: today's rule failed it)
 			continue;
+		}
 		failing.push_back(range);
 		failing_first = std::min(failing_first, first + range.first);
 	}
@@ -623,9 +651,17 @@ void RenderExecutor::WeaveTest(uint32_t s) {
 		for (auto k = draw.held_uses.begin; k < draw.held_uses.end && i < end; ++k) {
 			const auto& use = r.held_uses[k];
 			if (!is_failing(Weave::RangeKind::Held, use.address, use.address + use.size, use.cpu_epoch)) continue;
+			bool texel = false;
 			if (WeaveRecopyable(i, k))
 				o.recopies.push_back({.made = i, .use = k});
-			else
+			else if ((keep & 1u) != 0 && uploadable(i, k, texel)) {
+				const auto same = [&](const auto& upload) {
+					return upload.made == i && upload.held && upload.address == use.address && upload.size == use.size;
+				};
+				if (std::ranges::none_of(o.uploads, same))
+					o.uploads.push_back(
+					    {.made = i, .address = use.address, .size = use.size, .held = true, .texel = texel});
+			} else
 				cut(i);
 		}
 		for (auto k = draw.held_buffers.begin; k < draw.held_buffers.end && i < end; ++k) {
@@ -645,7 +681,7 @@ void RenderExecutor::WeaveTest(uint32_t s) {
 	for (auto i = first; i < end; ++i)
 		if (const auto& draw = r.made[i];
 		    draw.cpu_indices && draw.index_bytes != 0 &&
-		    std::ranges::none_of(o.uploads, [&](const auto& upload) { return upload.made == i; }))
+		    std::ranges::none_of(o.uploads, [&](const auto& upload) { return upload.made == i && !upload.held; }))
 			o.uploads.push_back({.made = i, .address = draw.index_base, .size = draw.index_bytes});
 	std::ranges::sort(o.uploads, {}, &WeaveTurn::Upload::made);
 	std::ranges::sort(o.refreshes, {}, &WeaveTurn::Refresh::made);
@@ -819,11 +855,15 @@ bool RenderExecutor::WeaveTurnAt(const uint32_t* packet, const uint32_t*& until)
 		for (const auto& upload: o.uploads) {
 			if (upload.made < begin) continue;
 			if (upload.made >= end) break;
-			buffers.SynchronizeAtTurn(upload.address, upload.size);
+			if (upload.texel)
+				buffers.EnsureTexelContents(upload.address, upload.size); // (a formatted held V#)
+			else
+				buffers.SynchronizeAtTurn(upload.address, upload.size);
 			if (buffers.IsRegionCpuModified(upload.address, upload.size)) {
 				end = upload.made;
 				break;
 			}
+			if (upload.held) ++o.keep_uploads;
 		}
 		// Its sets' sampled images the CPU wrote, refreshed with the normal path's FindTexture as TableValidateSet
 		// refreshes one, then the set transited as TableDraw would before its draw; a set still not placed ends the
@@ -1041,6 +1081,8 @@ void RenderExecutor::WeaveClose() noexcept {
 	if (o.strands_spliced != 0) LiveCounters::Add(LiveCounters::WeaveStrandsSpliced, o.strands_spliced);
 	if (o.strands_cut != 0) LiveCounters::Add(LiveCounters::WeaveStrandsCut, o.strands_cut);
 	if (o.notes_skipped != 0) LiveCounters::Add(LiveCounters::WeavePlacementsSkipped, o.notes_skipped);
+	if (o.keep_uploads != 0) LiveCounters::Add(LiveCounters::WeaveKeepUploads, o.keep_uploads);
+	if (o.keep_pending != 0) LiveCounters::Add(LiveCounters::WeaveKeepPending, o.keep_pending);
 	o.parcel = nullptr;
 	o.result = nullptr;
 	o.begun  = nullptr;

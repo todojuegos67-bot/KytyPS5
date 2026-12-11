@@ -178,6 +178,9 @@ struct WeaveTurn {
 	struct Upload {
 		uint32_t made    = 0;
 		uint64_t address = 0, size = 0;
+		// (KYTY_WEAVE_KEEP_DIRTY, E: a held V#'s range, not the draw's indices; a formatted one's, synced as a texel
+		// buffer's.)
+		bool held = false, texel = false;
 	};
 	struct Refresh {
 		uint32_t    made  = 0;
@@ -219,6 +222,9 @@ struct WeaveTurn {
 		// (emitted_epoch; transit_epoch under transit_state), and notes those it places. The placements so skipped.
 		bool     notes         = false;
 		uint64_t notes_skipped = 0;
+		// KYTY_WEAVE_KEEP_DIRTY as the parcel opened (Weave::KeepDirty), and its counts.
+		uint32_t keep = 0;
+		uint64_t keep_uploads = 0, keep_pending = 0;
 		// The free log over the parcel's objects (Result::objects), read from the parcel's begin clock and each entry
 		// once: how far, the objects freed since the parcel began, and whether it turned over (none provably alive).
 		uint64_t                 freed_scanned = 0;
@@ -565,6 +571,9 @@ bool RenderExecutor::WeaveParcelBegin(uint32_t worker, Weave::Parcel& parcel, HW
 	w.pending              = true;
 	w.hole = w.started = w.pass_known = w.pass_opened = false;
 	w.holes = w.holes_buffers = w.holes_ring = 0;
+	t_weave_keep         = Weave::KeepDirty(); // (KYTY_WEAVE_KEEP_DIRTY: once a parcel)
+	t_weave_keep_taken   = 0;
+	t_weave_keep_pending = 0;
 	++w.forget;
 	LocalVulkanRecording::BeginApart();
 	w.recording = true;
@@ -643,6 +652,7 @@ bool RenderExecutor::WeaveDraw(const uint32_t* packet, const uint32_t* packet_en
 	w.draw_packet = packet;
 	w.miss        = Weave::Miss::Other;
 	w.pass_opened = false;
+	const uint32_t keep_taken = t_weave_keep_taken, keep_pending = t_weave_keep_pending;
 	{
 		auto& made          = r.made.emplace_back();
 		made.packet         = packet;
@@ -663,6 +673,8 @@ bool RenderExecutor::WeaveDraw(const uint32_t* packet, const uint32_t* packet_en
 		r.placed.resize(placed);
 		r.proofs.resize(proofs);
 		r.needs.resize(needs);
+		t_weave_keep_taken   = keep_taken;
+		t_weave_keep_pending = keep_pending;
 		WeaveHole(w.miss);
 		return false;
 	}
@@ -727,6 +739,9 @@ void RenderExecutor::WeaveParcelEnd() {
 	if (w.holes != 0) LiveCounters::Add(LiveCounters::WeaveHoles, w.holes);
 	if (w.holes_buffers != 0) LiveCounters::Add(LiveCounters::WeaveHolesBuffers, w.holes_buffers);
 	if (w.holes_ring != 0) LiveCounters::Add(LiveCounters::WeaveHolesRing, w.holes_ring);
+	if (t_weave_keep_taken != 0) LiveCounters::Add(LiveCounters::WeaveKeepTaken, t_weave_keep_taken);
+	if (t_weave_keep_pending != 0) LiveCounters::Add(LiveCounters::WeaveKeepPending, t_weave_keep_pending);
+	t_weave_keep_taken = t_weave_keep_pending = 0;
 	w.parcel = nullptr;
 	w.result = nullptr;
 	w.begun  = nullptr;

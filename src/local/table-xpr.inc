@@ -2894,7 +2894,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 	// A range none of whose pages the guest wrote since they were uploaded (with no write protection still queued:
 	// a page marked clean can change unseen until it lands).
 	const auto range_clean = [&](uint64_t address, uint64_t size) {
-		return TableRangeClean(buffer_cache, address, size);
+		return TableRangeCleanFor<P>(buffer_cache, address, size); // (a worker's: KYTY_WEAVE_KEEP_DIRTY's F)
 	};
 	// A null buffer's device address: valid memory (the shaders' loads of a buffer are not branched around its bounds:
 	// out of bounds they load its first dword).
@@ -3128,7 +3128,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 						// (Behind the plain global, as BufferCache::IsRegionCpuModified's: mode 0, no thread-local read.)
 						auto* spec = ::kyty_local_speculate_mode.load(std::memory_order_relaxed) != 0 ? Spec::Current() : nullptr;
 						const bool dirty = spec != nullptr && buffer_cache.IsRegionCpuDirty(held.address, held.size);
-						held.cpu_epoch   = dirty ? 0 : epoch;
+						held.cpu_epoch   = dirty ? 0 : TableHeldEpoch<P>(epoch);
 						if (dirty && std::none_of(spec->current.begin(), spec->current.end(), [&](const Spec::Range& noted) {
 							    return noted.begin <= held.address && held.address + held.size <= noted.end;
 						    }))
@@ -3279,30 +3279,52 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 						// which ObtainBuffer finishes first. Kept in the worker's own entry (under the special
 						// generation where the image starts or the mappings bear on it); the buffer's last use is the
 						// turn's stamp. Anything else is the GPU thread's.
+						// KYTY_WEAVE_KEEP_DIRTY (t_weave_keep, read at the parcel's begin): bit 2 (F) judges the range
+						// by its own pages (TableRangeOwnClean). Bit 1 (E) takes a range over 16 KiB the guest wrote,
+						// no page GPU-written and no guest readback pending over it, from the live buffer that holds
+						// it, as the index take takes CPU-written indices: noted with Weave::UnprovenEpoch and no
+						// entry kept (a later use takes it afresh), so the turn finds its pages dirty and uploads them
+						// (EnsureBufferContents; EnsureTexelContents for a formatted V#) before the splice, as the GPU
+						// thread's own draw would before its ObtainBuffer.
 						if (cpu_written && size <= BufferCache::CACHING_PAGESIZE) return false;
 						if (formatted && buffer_cache.GuestReadbackOver(address, size)) return false;
 					// (The epochs before the lookup and before the clean check.)
 						const auto registration_before = buffer_cache.RegistrationEpoch();
 						const auto epoch               = buffer_cache.CpuModificationEpoch(address, size);
 						const auto [found, id]         = buffer_cache.FindLiveBuffer(address, size);
-						if (found == nullptr || !range_clean(address, size)) return false;
+						if (found == nullptr) return false;
+						bool taken_dirty = false;
+						if (t_weave_keep == 0) {
+							if (!range_clean(address, size)) return false;
+						} else if (TableRangeOwnClean(buffer_cache, address, size)) {
+							if ((t_weave_keep & 2u) == 0 && !TableRangeClean(buffer_cache, address, size)) return false;
+							if (epoch == 0 && (t_weave_keep & 2u) != 0) ++t_weave_keep_pending; // (today's hole)
+						} else {
+							if ((t_weave_keep & 1u) == 0 || !cpu_written ||
+							    buffer_cache.GuestReadbackOver(address, size))
+								return false;
+							taken_dirty = true;
+							++t_weave_keep_taken;
+						}
+						const bool unproven = taken_dirty || (epoch == 0 && t_weave_keep != 0);
+						const auto noted    = unproven ? Weave::UnprovenEpoch : epoch;
 						fresh.device       = found->BufferDeviceAddress() + found->Offset(address);
 						fresh.dwords       = static_cast<uint32_t>(std::min<uint64_t>(size / 4, UINT32_MAX));
 						fresh.address      = address;
 						fresh.size         = size;
-						fresh.cpu_epoch    = epoch;
+						fresh.cpu_epoch    = noted;
 						fresh.registration = registration_before;
-						held               = fresh;
+						if (!taken_dirty) held = fresh;
 						WeaveParcel().result->touched.push_back(
 						    {.buffer  = std::bit_cast<uint64_t>(id),
 						     .handle  = WeaveHandleBits(static_cast<VkBuffer>(found->Handle())),
 						     .address = address,
 						     .size    = size});
-						note_held(st, i, address, size, epoch);
+						note_held(st, i, address, size, noted);
 						const auto [word, stride]      = word_of(words4);
-						block[plan.BufferDword(i)]     = static_cast<uint32_t>(held.device);
-						block[plan.BufferDword(i) + 1] = static_cast<uint32_t>(held.device >> 32u);
-						block[plan.BufferDword(i) + 2] = held.dwords;
+						block[plan.BufferDword(i)]     = static_cast<uint32_t>(fresh.device);
+						block[plan.BufferDword(i) + 1] = static_cast<uint32_t>(fresh.device >> 32u);
+						block[plan.BufferDword(i) + 2] = fresh.dwords;
 						block[plan.BufferDword(i) + 3] = word;
 						block[plan.BufferDword(i) + 4] = stride;
 						continue;
@@ -4229,17 +4251,24 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			const auto registration_before = buffer_cache.RegistrationEpoch();
 			const auto epoch               = buffer_cache.CpuModificationEpoch(address, size);
 			const auto [found, id]         = buffer_cache.FindLiveBuffer(address, size);
-			if (found == nullptr || epoch == 0) return {};
-			const bool clean = TableRangeClean(buffer_cache, address, size);
+			if (found == nullptr) return {};
+			// (KYTY_WEAVE_KEEP_DIRTY bit 2, F: judged by its own pages; one proven so while a protection is queued
+			// in its regions (its epoch read 0) is noted with Weave::UnprovenEpoch, no entry kept. Dirty with that
+			// epoch: a hole.)
+			const bool own_pages = (t_weave_keep & 2u) != 0;
+			const bool clean     = own_pages ? TableRangeOwnClean(buffer_cache, address, size)
+			                           : epoch != 0 && TableRangeClean(buffer_cache, address, size);
+			if (epoch == 0 && !(own_pages && clean)) return {};
 			if (!clean && args) return {};
+			if (epoch == 0) ++t_weave_keep_pending;
 			auto* const live = const_cast<Buffer*>(found); // (bound by its handle and offset)
-			if (clean) held = {address, address + size, epoch, registration_before, live};
+			if (clean && epoch != 0) held = {address, address + size, epoch, registration_before, live};
 			auto& result = *WeaveParcel().result;
 			result.touched.push_back({.buffer  = std::bit_cast<uint64_t>(id),
 			                          .handle  = WeaveHandleBits(static_cast<VkBuffer>(live->Handle())),
 			                          .address = address,
 			                          .size    = size});
-			note_buffer(args, address, address + size, clean ? epoch : ~epoch);
+			note_buffer(args, address, address + size, clean ? (epoch != 0 ? epoch : Weave::UnprovenEpoch) : ~epoch);
 			if (!clean) result.made.back().cpu_indices = true;
 			return {live, live->Offset(address)};
 		}

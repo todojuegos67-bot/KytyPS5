@@ -47,6 +47,45 @@ static bool TableRangeClean(Cache& buffer_cache, uint64_t address, uint64_t size
 	return !buffer_cache.IsRegionCpuModified(address, size);
 }
 
+// KYTY_WEAVE_KEEP_DIRTY bit 2 (F): a buffer reference judged by its own pages, none CPU-dirty, without
+// TableRangeClean's test of a write protection queued anywhere in its tracker regions. Sound for a buffer reference:
+// a region's queued protections come from buffer uploads only (MemoryTracker::ForEachUploadRange; images protect
+// through their own page watchers), and the upload worker applies each before the copy that reads its pages. So a
+// page another upload marked clean is not the range's, and changes nothing its draw reads; a page of the range an
+// upload marked clean has its bytes copied after its protection lands (a guest write before it is in the copy, one
+// after faults and marks the page dirty, which this test sees), in a copy recorded before the draw. The check this
+// drops is TableRangeClean's pending test: it guarded "a page marked clean can change unseen until it lands", which
+// the order above excludes.
+template <typename Cache>
+static bool TableRangeOwnClean(Cache& buffer_cache, uint64_t address, uint64_t size) {
+	return !buffer_cache.IsRegionCpuModified(address, size);
+}
+
+// KYTY_WEAVE_KEEP_DIRTY on a worker's thread: its bits as its parcel began (WeaveParcelBegin), and what it counted in
+// the parcel (added at the parcel's end; a draw that becomes a hole gives its counts back, WeaveDraw).
+static thread_local uint32_t t_weave_keep = 0, t_weave_keep_taken = 0, t_weave_keep_pending = 0;
+
+// A held entry's re-proof (TableBlocks): today's rule, or under P::worker with bit 2 the range's own pages (F).
+template <typename P, typename Cache>
+static bool TableRangeCleanFor(Cache& buffer_cache, uint64_t address, uint64_t size) {
+	if constexpr (P::worker)
+		if ((t_weave_keep & 2u) != 0) return TableRangeOwnClean(buffer_cache, address, size);
+	return TableRangeClean(buffer_cache, address, size);
+}
+
+// The CPU epoch a re-proven held entry keeps: under P::worker with KYTY_WEAVE_KEEP_DIRTY, an epoch read as 0 (a
+// protection queued in its regions, which bit 2 passed) is kept as Weave::UnprovenEpoch, so its uses are tested at the
+// turn by their pages; noted 0, the turn would pass them untested.
+template <typename P>
+static uint64_t TableHeldEpoch(uint64_t epoch) {
+	if constexpr (P::worker)
+		if (epoch == 0 && t_weave_keep != 0) {
+			if ((t_weave_keep & 2u) != 0) ++t_weave_keep_pending;
+			return Weave::UnprovenEpoch;
+		}
+	return epoch;
+}
+
 struct RenderExecutor::WeaveScratch {
 	// Its own lookups (the pair found last, the pair cache), the draw's words, slots and blocks, resolved entries, ring
 	// copies (in its slabs), written ranges, held indices and arguments, and its last draw. Of the executor's table a
