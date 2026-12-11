@@ -33,6 +33,9 @@ struct Entry {
 [[nodiscard]] bool WantXbox();
 // The icons of the texture with this hash of its guest bytes; null when it is not a button icon.
 [[nodiscard]] const std::vector<Entry>* Lookup(uint64_t hash);
+// True when the table holds a big picture (the pad of Opciones -> Controles): textures up to 2048 are then hashed too.
+[[nodiscard]] bool HasLarge();
+[[nodiscard]] bool IsPad(const std::vector<Entry>& entries);
 // Formats the replacement can be written in.
 [[nodiscard]] bool FormatSupported(vk::Format format);
 // Writes one mip level (w x h texels, rows of row_texels texels) of the replacement in `format` at dst.

@@ -63,6 +63,7 @@ std::once_flag                                      g_once;
 std::unordered_map<uint64_t, std::vector<Entry>>    g_table;
 std::mutex                                          g_dump_mutex;
 std::unordered_set<uint64_t>                        g_dump_seen;
+bool                                                g_has_large = false;
 
 void LoadTable() {
 	for (const auto& b: kBuiltIn) {
@@ -89,7 +90,10 @@ void LoadTable() {
 		g_table[hash].push_back(e);
 	}
 	std::fclose(f);
-	std::fprintf(stderr, "[iconos-xbox] %zu textures in the table\n", g_table.size());
+	for (const auto& [h, v]: g_table) {
+		if (IsPad(v)) g_has_large = true;
+	}
+	std::fprintf(stderr, "[iconos-xbox] %zu textures in the table%s\n", g_table.size(), g_has_large ? " (with pad)" : "");
 }
 
 // ---- Drawing: RGBA in [0,1], coverage by 4x4 supersampling over a unit square. ----
@@ -644,6 +648,13 @@ const std::vector<Entry>* Lookup(uint64_t hash) {
 	std::call_once(g_once, LoadTable);
 	const auto it = g_table.find(hash);
 	return it == g_table.end() ? nullptr : &it->second;
+}
+bool HasLarge() {
+	std::call_once(g_once, LoadTable);
+	return g_has_large;
+}
+bool IsPad(const std::vector<Entry>& entries) {
+	return std::any_of(entries.begin(), entries.end(), [](const Entry& e) { return e.name == "pad"; });
 }
 bool FormatSupported(vk::Format format) {
 	bool srgb = false;
