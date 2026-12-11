@@ -2432,7 +2432,7 @@ struct AnclaSeg {
 	uint32_t              dw    = 0;
 };
 struct CuentaAncla {
-	std::atomic<uint64_t> segs {0}, segs_ok {0}, draws_ok {0}, prep_ns {0}, vieja {0}, cache_ns {0};
+	std::atomic<uint64_t> segs {0}, segs_ok {0}, draws_ok {0}, prep_ns {0}, vieja {0}, cache_ns {0}, draws_mal {0};
 	std::atomic<uint64_t> mal[MotivosNN] {};
 	std::atomic<uint64_t> ubo[2] {}, rango[2] {}, ib[2] {}; // ([0] igual que al anotar, [1] CAMBIADO por el juego)
 };
@@ -2703,6 +2703,7 @@ bool AnclaPrep(void* p) {
 	g_ac.prep_ns.fetch_add(AhoraNs() - t0, std::memory_order_relaxed);
 	if (!ok) {
 		g_ac.mal[m].fetch_add(1, std::memory_order_relaxed);
+		g_ac.draws_mal.fetch_add(a->dib.size(), std::memory_order_relaxed);
 		AnclaSoltarFichas(a);
 		return false;
 	}
@@ -3168,6 +3169,14 @@ void InformeN() {
 		for (uint32_t i = 0; i < AnimPorN; ++i)
 			if (g_anm[i].load(std::memory_order_relaxed) != 0) std::printf(" %s %.2f |", kAnimPor[i], static_cast<double>(g_anm[i].load()) / L);
 		std::printf(" piel-sombras pedidas resueltas %llu, sin resolver %llu\n", A(PielSombras::G().resueltas), A(PielSombras::G().no_resueltas));
+	}
+	{ // (12-11q) regla del usuario: el emulador no traduce NINGUN draw del pase. Tiene que dar 0.
+		const double L2 = std::max<double>(1.0, static_cast<double>(g_n.pases.load()));
+		std::printf("[escena-pura] (12-11q) DRAWS DEL PASE HECHOS POR EL EMULADOR por pase: %.1f (al juego al anotar %.1f + segmentos "
+		            "devueltos en el ancla %.1f) de %.1f | nativos de verdad %.1f (tiene que ser el 100%%)\n",
+		            (static_cast<double>(g_n.juego.load()) + static_cast<double>(g_ac.draws_mal.load())) / L2,
+		            static_cast<double>(g_n.juego.load()) / L2, static_cast<double>(g_ac.draws_mal.load()) / L2,
+		            static_cast<double>(g_n.entradas.load()) / L2, static_cast<double>(g_ac.draws_ok.load()) / L2);
 	}
 	if (Limpio()) {
 		const auto     U  = [](const std::atomic<uint64_t>& x) { return static_cast<unsigned long long>(x.load()); };
