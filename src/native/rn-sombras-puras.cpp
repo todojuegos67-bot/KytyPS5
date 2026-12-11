@@ -130,7 +130,7 @@ static bool NativoLimpio() {
 static std::atomic<uint64_t> g_limpio_skin {0}, g_limpio_anim {0};
 static std::atomic<uint64_t> g_filas_ancla[2] {}, g_ps_ancla[2] {}, g_est_cache[2] {};
 // (12-11f) KYTY_SOMBRAS_ESTATICA_CACHE (con LIMPIO; 1 por defecto): estaticas con vertices/indices de la cache del emulador
-static std::atomic<uint64_t> g_fade_ancla[2] {}, g_rango_ancla[2] {}, g_ib_ancla[2] {};
+static std::atomic<uint64_t> g_fade_al_juego {0}, g_ilegible_ancla {0}, g_fade_ancla[2] {}, g_rango_ancla[2] {}, g_ib_ancla[2] {};
 // (12-11g) true si el fundido del PS esta ENCENDIDO ahora (el juego descarta / trama: el nativo de solo profundidad no vale)
 static bool FadeAhora(uint8_t k, uint64_t a, bool& ok);
 static bool EstaticaCache() {
@@ -1957,13 +1957,20 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 			fade_k   = cp == CPsFTope ? 4 : cp == CPsFTope2 ? 5 : cp == CPsFObj2C ? 3 : 2;
 			fade_a   = pk[3];
 		}
-		if (activo && tx < 0 && v2 < 0 && (cp == CPsFObj28 || cp == CPsFObj2C)) {
+		if ((activo || NativoLimpio()) && tx < 0 && v2 < 0 && (cp == CPsFObj28 || cp == CPsFObj2C)) { // (12-11h: con LIMPIO siempre)
 			// (12-10m) fundido por objeto ENCENDIDO: gpu_rn_sombras_ps.frag bit 1 (TF), con su VS de rel y UV; si no, al juego
 			const int tf = TexDe(ph, pdw);
 			if (tf >= 0 && np >= 6 && ParCompatible(vh, kPsTex[tf].tipo)) tx = tf, activo = false, fade_k = 0; // (TF: lo relee PsParams)
 		}
 		if (activo) {
 			k.ps_fundido_activo.fetch_add(1, std::memory_order_relaxed);
+			return malps(PmFundido);
+		}
+		if (NativoLimpio() && tx < 0 && fade_k != 0) {
+			// (12-11h) fundido que se puede ENCENDER entre el job y el draw y que el nativo no sabe tramar (por instancia
+			// 8db9a746/f792fc4f, o por objeto sin par VS compatible, p. ej. VS 9c5f1fe2 sin param0): lo dibuja SIEMPRE el
+			// juego (tramado como debe). Nunca se salta ni aparece de golpe.
+			g_fade_al_juego.fetch_add(1, std::memory_order_relaxed);
 			return malps(PmFundido);
 		}
 		if (tx < 0) k.ps_sin_fundido.fetch_add(1, std::memory_order_relaxed);
@@ -2652,16 +2659,16 @@ bool GrabarTarde(void* p, VkCommandBuffer cb) {
 				const bool cambio = std::memcmp(f, &d.push[16], sizeof(f)) != 0;
 				g_ps_ancla[cambio ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
 				std::memcpy(&d.push[16], f, sizeof(f));
-			}
-		}
-		if (d.fade != 0) { // (12-11g) fundido encendido AHORA: el juego lo trama/descarta; sin PS no se puede igualar: no se dibuja
-			bool       ok = false;
-			const bool on = FadeAhora(d.fade, d.fade_a, ok);
-			g_fade_ancla[on || !ok ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
-			if (on || !ok) {
+			} else { // (ultimo recurso: datos ilegibles en el ancla; tiene que ser ~0)
+				g_ilegible_ancla.fetch_add(1, std::memory_order_relaxed);
 				d.vb = VK_NULL_HANDLE;
 				continue;
 			}
+		}
+		if (d.fade != 0) { // (12-11h) con LIMPIO no llega ninguno (van al juego al anotar); sin LIMPIO no se graba en el ancla
+			bool       ok = false;
+			const bool on = FadeAhora(d.fade, d.fade_a, ok);
+			g_fade_ancla[on || !ok ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
 		}
 		if (d.drw != 0) { // (12-11g) rango de indices de AHORA
 			uint32_t ini = 0, cue = 0;
@@ -2669,7 +2676,8 @@ bool GrabarTarde(void* p, VkCommandBuffer cb) {
 				const bool cambio = ini != d.inicio || cue != d.cuenta;
 				g_rango_ancla[cambio ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
 				if (cambio && (uint64_t {ini} + cue) * d.isz > d.e_ibytes && d.e_ibytes != 0) {
-					d.vb = VK_NULL_HANDLE; // (fuera del bloque de indices conocido: no se dibuja)
+					g_ilegible_ancla.fetch_add(1, std::memory_order_relaxed);
+					d.vb = VK_NULL_HANDLE; // (fuera del bloque de indices conocido: ultimo recurso, contado)
 					continue;
 				}
 				d.inicio = ini, d.cuenta = cue;
@@ -3336,7 +3344,10 @@ void Informe() {
 		std::printf("[sombras-puras] (12-11d) filas de instancia releidas en el ancla: iguales %llu, CAMBIADAS desde el gancho %llu "
 		            "(cambiadas = el juego reescribio la fila entre su job y el draw: antes el nativo usaba la vieja)\n",
 		            static_cast<unsigned long long>(g_filas_ancla[0].load()), static_cast<unsigned long long>(g_filas_ancla[1].load()));
-		std::printf("[sombras-puras] (12-11g) releido en el ancla: fundido del PS apagado %llu / ENCENDIDO (no se dibuja) %llu | "
+		std::printf("[sombras-puras] (12-11h) fundidos que el nativo no sabe tramar, dibujados por el JUEGO: %llu | saltados por datos "
+		            "ilegibles en el ancla (tiene que ser ~0): %llu\n",
+		            static_cast<unsigned long long>(g_fade_al_juego.load()), static_cast<unsigned long long>(g_ilegible_ancla.load()));
+		std::printf("[sombras-puras] (12-11g) releido en el ancla: fundido del PS apagado %llu / ENCENDIDO %llu | "
 		            "rango de indices igual %llu / CAMBIADO %llu | base de indices igual %llu / CAMBIADA %llu\n",
 		            static_cast<unsigned long long>(g_fade_ancla[0].load()), static_cast<unsigned long long>(g_fade_ancla[1].load()),
 		            static_cast<unsigned long long>(g_rango_ancla[0].load()), static_cast<unsigned long long>(g_rango_ancla[1].load()),
