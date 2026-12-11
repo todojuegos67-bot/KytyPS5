@@ -47,7 +47,9 @@ void Prepare(GraphicContext& graphics, vk::CommandBuffer command, const Pssr::Re
              bool reset);
 // Present thread, right before vkQueuePresentKHR (through Streamline): options, Reflex, constants and tags for the
 // latest prepared frame. `game_rect`: where the game image lies in the backbuffer.
-void BeforePresent(vk::Extent2D backbuffer, vk::Format format, uint32_t image_count, vk::Rect2D game_rect);
+// `hudless` (with its view), when set: the backbuffer before the game's HUD, tagged as kBufferTypeHUDLessColor.
+void BeforePresent(vk::Extent2D backbuffer, vk::Format format, uint32_t image_count, vk::Rect2D game_rect,
+                   vk::Image hudless = nullptr, vk::ImageView hudless_view = nullptr);
 void AfterPresent();
 void Shutdown(GraphicContext& graphics);
 
