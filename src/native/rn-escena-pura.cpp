@@ -914,6 +914,7 @@ struct Dib {
 	int32_t      pase = 0;
 	uint64_t     mat = 0, vsp = 0, psp = 0, cmesh = 0, drw = 0;
 	uint64_t     ib_a = 0; // (base de indices leida al anotar: cmesh+8)
+	uint32_t     wmask = 0; // (12-11o) mascara de escritura que usa el pipeline nativo (nibble por RT)
 	uint64_t     txk[kMaxTex] {}; // (12-11k) TexClave(T#, S#) al anotar: en el ancla se compara el T#/S#, no el hueco de g_tex
 	uint32_t     txw[kMaxTex][8] {}; // (12-11k) T# del anotar (diagnostico: que palabra cambia)
 	void*        u_cpu = nullptr;
@@ -1897,6 +1898,7 @@ bool Anotar(const int64_t* rc, int32_t pase, int32_t lista, const Pase& ps, uint
 			if (d.flp[k].a == 0 || d.flp[k].n == 0) return m = NMalla, false;
 		for (uint32_t k = 0; k < d.ntx; ++k)
 			if (d.tx[k].vista == VK_NULL_HANDLE || d.tx[k].mu == VK_NULL_HANDLE) return m = NTextura, false;
+		d.wmask = wmask;
 		d.pipe = Pipeline(par, wmask, ps);
 		if (d.pipe == VK_NULL_HANDLE) return m = NPipeline, false;
 		return true;
@@ -2426,6 +2428,8 @@ struct AnclaSeg {
 	std::atomic<int>      grabando {0};
 	bool                  listo = false;
 	VerL*                 ver   = nullptr;
+	const uint32_t*       ini   = nullptr; // (12-11o) tramo del juego que sustituye (PM4: estado real de cada draw)
+	uint32_t              dw    = 0;
 };
 struct CuentaAncla {
 	std::atomic<uint64_t> segs {0}, segs_ok {0}, draws_ok {0}, prep_ns {0}, vieja {0}, cache_ns {0};
@@ -2511,6 +2515,69 @@ bool UboAnotar(const AnclaSeg* a) {
 	static const bool on = [] { const char* v = std::getenv("KYTY_ESCENA_UBO_ANOTAR"); return v != nullptr && v[0] == '1'; }();
 	return a->ver != nullptr ? VerUboAnotar(a->ver) : on;
 }
+// (12-11o) AUDITORIA DEL PM4 DEL JUEGO (con VERIFICAR): el tramo que el nativo sustituye se recorre en el ancla y, draw a
+// draw, se compara el estado de color que el JUEGO deja en los registros de contexto con lo que supone el nativo:
+// CB_TARGET_MASK (0x8e) frente a la mascara del pipeline nativo, CB_BLENDn_CONTROL (0x1e0..0x1e7) con ENABLE, y
+// CB_COLOR_CONTROL (0x202). Tambien la lista de registros de contexto que pone el primer segmento (para leerla a mano).
+struct Pm4Aud {
+	std::atomic<uint64_t> segs {0}, draws {0}, draws_distinto_n {0}, mask_mal {0}, blend_on[8] {}, colctl_mal {0}, otros_paquetes {0};
+	std::atomic<bool>     dicho {false}, regs_dicho {false};
+	char                  txt[512] {};
+	char                  regs[2048] {};
+	std::atomic<uint32_t> opc[256] {};
+};
+Pm4Aud g_pa;
+void AuditarPm4(const AnclaSeg* a) {
+	if (a->ini == nullptr || a->dw == 0 || a->dw > (1u << 20u)) return;
+	g_pa.segs.fetch_add(1, std::memory_order_relaxed);
+	uint32_t mask = ~0u, colctl = ~0u, blend[8];
+	for (uint32_t& b: blend) b = 0;
+	size_t   nreg = 0;
+	char     rg[2048];
+	const bool listar = !g_pa.regs_dicho.load(std::memory_order_relaxed);
+	uint32_t   n      = 0;
+	for (uint32_t i = 0; i < a->dw;) {
+		uint32_t h = 0;
+		if (!Lee(h, reinterpret_cast<uint64_t>(a->ini + i))) return;
+		const uint32_t tipo = h >> 30u;
+		if (tipo != 3u) { ++i; continue; }
+		const uint32_t cnt = ((h >> 16u) & 0x3fffu) + 1u, op = (h >> 8u) & 0xffu;
+		g_pa.opc[op].fetch_add(1, std::memory_order_relaxed);
+		if (op == 0x69u) { // SET_CONTEXT_REG
+			uint32_t off = 0;
+			if (!Lee(off, reinterpret_cast<uint64_t>(a->ini + i + 1))) return;
+			off &= 0xffffu;
+			for (uint32_t k = 1; k < cnt; ++k) {
+				uint32_t v = 0;
+				if (!Lee(v, reinterpret_cast<uint64_t>(a->ini + i + 1 + k))) return;
+				const uint32_t r = off + k - 1u;
+				if (r == 0x8eu) mask = v;
+				else if (r == 0x202u) colctl = v;
+				else if (r >= 0x1e0u && r <= 0x1e7u) blend[r - 0x1e0u] = v;
+				if (listar && nreg < sizeof(rg) - 24) nreg += static_cast<size_t>(std::snprintf(rg + nreg, sizeof(rg) - nreg, " %x=%08x", r, v));
+			}
+		} else if (op == 0x27u || op == 0x35u || op == 0x2du || op == 0x26u || op == 0x38u || op == 0x2eu) { // draws
+			g_pa.draws.fetch_add(1, std::memory_order_relaxed);
+			if (n < a->dib.size()) {
+				const Dib& d = a->dib[n];
+				if (mask != ~0u && (mask & 0xffffffu) != (d.wmask & 0xffffffu)) {
+					g_pa.mask_mal.fetch_add(1, std::memory_order_relaxed);
+					if (!g_pa.dicho.exchange(true))
+						std::snprintf(g_pa.txt, sizeof(g_pa.txt), "draw %u par %u: CB_TARGET_MASK del juego %08x, nativo %08x", n, d.par, mask, d.wmask);
+				}
+				for (uint32_t b = 0; b < 8; ++b)
+					if (((blend[b] >> 30u) & 1u) != 0) g_pa.blend_on[b].fetch_add(1, std::memory_order_relaxed);
+				if (colctl != ~0u && (((colctl >> 4u) & 7u) != 1u || ((colctl >> 16u) & 0xffu) != 0xccu)) g_pa.colctl_mal.fetch_add(1, std::memory_order_relaxed);
+			}
+			++n;
+		} else {
+			g_pa.otros_paquetes.fetch_add(1, std::memory_order_relaxed);
+		}
+		i += cnt + 1u;
+	}
+	if (n != a->dib.size()) g_pa.draws_distinto_n.fetch_add(1, std::memory_order_relaxed);
+	if (listar && !g_pa.regs_dicho.exchange(true)) std::memcpy(g_pa.regs, rg, std::min(sizeof(rg), sizeof(g_pa.regs))), g_pa.regs[nreg < sizeof(g_pa.regs) ? nreg : sizeof(g_pa.regs) - 1] = 0;
+}
 // (hilo de render, EscenaPuraAntes) true: el segmento se ejecuta con lo releido; false: el emulador traduce el PM4.
 bool AnclaPrep(void* p) {
 	{
@@ -2522,6 +2589,7 @@ bool AnclaPrep(void* p) {
 	g_ac.segs.fetch_add(1, std::memory_order_relaxed);
 	AnclaSoltarFichas(a);
 	MiLod().n = 0; // (12-11l: lod_ok por segmento)
+	if (g_verif_on) AuditarPm4(a);
 	t_sin_sesgo = a->ver != nullptr && VerSinSesgo(a->ver);
 	MotivoN m  = NOtro;
 	bool    ok = true;
@@ -2962,6 +3030,7 @@ void VerificarLimpio(const Pase& ps, const Dib* dib, uint64_t i, uint64_t j, uin
 		return;
 	}
 	a->ver = v;
+	a->ini = ini, a->dw = static_cast<uint32_t>(fin - ini);
 	RnEnvio::Llamada(lp, &VerPre, v);
 	RnEnvio::Llamada(lq, &AnclaGrabar, a);
 	RnEnvio::Cerrar(lp), RnEnvio::Cerrar(lq);
@@ -3111,6 +3180,14 @@ void InformeN() {
 			std::printf(" (tiene que ser 0) | (12-11k) segmentos con constantes del ANCLA %llu (con diferencias %llu), del ANOTAR %llu (con "
 			            "diferencias %llu)%s%s\n", U(g_vl_modo_n[0]), U(g_vl_modo_mal[0]), U(g_vl_modo_n[1]), U(g_vl_modo_mal[1]),
 			            g_vl_dicho.load() ? " | primera: " : "", g_vl_dicho.load() ? g_vl_txt : "");
+			std::printf("[escena-pura] (12-11o) PM4 DEL JUEGO en los tramos: segmentos %llu, draws %llu, segmentos con otro n de draws %llu | "
+			            "CB_TARGET_MASK distinto del nativo %llu, CB_COLOR_CONTROL no normal %llu, draws con mezcla encendida por RT:",
+			            U(g_pa.segs), U(g_pa.draws), U(g_pa.draws_distinto_n), U(g_pa.mask_mal), U(g_pa.colctl_mal));
+			for (uint32_t b = 0; b < 8; ++b) std::printf(" %u:%llu", b, U(g_pa.blend_on[b]));
+			std::printf(" | paquetes:");
+			for (uint32_t o = 0; o < 256; ++o)
+				if (g_pa.opc[o].load() != 0) std::printf(" %02x:%u", o, g_pa.opc[o].load());
+			std::printf(" | %s | registros del primer tramo:%s\n", g_pa.dicho.load() ? g_pa.txt : "-", g_pa.regs);
 			std::printf("[escena-pura] (12-11m) VERIFICAR por sesgo de LOD: con sesgo %llu (con diferencias %llu), sin sesgo %llu (con diferencias %llu) | "
 			            "por par [segmentos bien/con diferencias] (solo los que tuvieron alguna diferencia):",
 			            U(g_vl_sesgo_n[0]), U(g_vl_sesgo_mal[0]), U(g_vl_sesgo_n[1]), U(g_vl_sesgo_mal[1]));
@@ -3316,6 +3393,7 @@ uint64_t Dibujar(uint64_t renderer, uint64_t cont, int64_t* rc, int32_t lista, i
 					for (uint32_t t = 0; t < dib[k].ntx; ++t) in->tex[dib[k].txi[t] >> 6u] |= uint64_t {1} << (dib[k].txi[t] & 63u);
 				Destinos(ps, *in);
 				in->prep = &AnclaPrep, in->prep_arg = as[c];
+				as[c]->ini = cor[c].ini, as[c]->dw = cor[c].dw;
 				EscenaPuraReg::Registrar(cor[c].ini, std::move(in));
 				sd[c].inicio = cor[c].ini, sd[c].dw = cor[c].dw;
 			}
