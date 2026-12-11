@@ -128,6 +128,8 @@ static bool NativoLimpio() {
 	return on;
 }
 static std::atomic<uint64_t> g_limpio_skin {0}, g_limpio_anim {0};
+static std::atomic<uint64_t> g_tex_ancla[2][2] {}; // (12-11l) [ruido, recorte][igual, CAMBIADO]
+static std::atomic<bool>     g_tex_ancla_dicho {false};
 static std::atomic<uint64_t> g_filas_ancla[2] {}, g_ps_ancla[2] {}, g_est_cache[2] {};
 // (12-11f) KYTY_SOMBRAS_ESTATICA_CACHE (con LIMPIO; 1 por defecto): estaticas con vertices/indices de la cache del emulador
 static std::atomic<uint64_t> g_9c5f_al_juego {0}, g_fade_al_juego {0}, g_ilegible_ancla {0}, g_fade_ancla[2] {}, g_rango_ancla[2] {}, g_ib_ancla[2] {};
@@ -1203,6 +1205,7 @@ struct Dib {
 	uint8_t      fade = 0;    // (12-11g) PS de fundido APAGADO al anotar (solo profundidad): 1 instancia +152, 2 [3]+0x28,
 	uint64_t     fade_a = 0;  //  3 [3]+0x2c, 4 +0x28 o tope +0x54 >= 1, 5 +0x28 o tope +0x5c >= 2; se mira OTRA VEZ en el ancla
 	uint64_t     drw = 0, cmesh = 0; // (12-11g) para releer inicio/cuenta e indices en el ancla
+	uint32_t     t_ru[8] {}, t_al[8] {}; // (12-11l) T# del ruido (camara+0xa00) y del recorte leidos al anotar
 };
 // (12-09h) Una textura (T# + S#) que muestrea algun draw de la cascada: buscada una vez por cascada, FIJADA en la cache
 // (SombrasTex::Buscar) hasta que la lista se recicla; su vista se crea al grabar.
@@ -2241,6 +2244,8 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 			d.uvs = uvs;
 			if (d.uvb == VK_NULL_HANDLE) return mal(MMalla);
 			if (ruido && (d.t_ruido = TexCasDe(s, tn, sn)) < 0) return malps(PmTextura);
+			if (ruido) std::memcpy(d.t_ru, tn, 32);
+			if (alfa) std::memcpy(d.t_al, ta, 32);
 			if (alfa && (d.t_alfa = TexCasDe(s, ta, sa)) < 0) return malps(PmTextura);
 			d.pipe_t = pu;
 			std::memcpy(&d.push[16], f, sizeof(f));
@@ -2753,6 +2758,21 @@ bool GrabarTarde(void* p, VkCommandBuffer cb) {
 				}
 				g_filas_ancla[cambio ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
 			}
+		}
+		if (d.ps_tx >= 0 && d.pipe_t >= 0) { // (12-11l) T# del ruido / recorte de AHORA frente a los del anotar (solo cuenta)
+			const PsTex& pt = kPsTex[d.ps_tx];
+			uint32_t     t8[8] {};
+			if (d.t_ru[3] != 0 && LeeN(t8, d.ps_pk[1] + 0xa00, 32)) {
+				const bool c = std::memcmp(t8, d.t_ru, 32) != 0;
+				g_tex_ancla[0][c ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+				if (c && !g_tex_ancla_dicho.exchange(true))
+					std::printf("[sombras-puras] (12-11l) primer T# del RUIDO cambiado anotar -> ancla: %08x %08x %08x %08x %08x %08x %08x %08x -> "
+					            "%08x %08x %08x %08x %08x %08x %08x %08x\n",
+					            d.t_ru[0], d.t_ru[1], d.t_ru[2], d.t_ru[3], d.t_ru[4], d.t_ru[5], d.t_ru[6], d.t_ru[7], t8[0], t8[1], t8[2],
+					            t8[3], t8[4], t8[5], t8[6], t8[7]);
+			}
+			if (d.t_al[3] != 0 && LeeN(t8, d.ps_pk[3] + pt.tex, 32))
+				g_tex_ancla[1][std::memcmp(t8, d.t_al, 32) != 0 ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
 		}
 		if (d.ps_tx >= 0 && d.pipe_t >= 0) { // (12-11e) parametros del PS de AHORA (fundido / tramado de LOD)
 			float    f[12] {};
@@ -3462,6 +3482,10 @@ void Informe() {
 			            static_cast<double>(g_hilo_ns_lectura.load()) / 1e6, C(0, 0), C(0, 1), C(1, 0), C(1, 1), C(2, 0), C(2, 1), C(3, 0),
 			            C(3, 1));
 		}
+		std::printf("[sombras-puras] (12-11l) T# releidos en el ancla (igual/CAMBIADO): ruido camara+0xa00 %llu/%llu, recorte %llu/%llu "
+		            "(CAMBIADO = el nativo muestrea otra textura que el juego)\n",
+		            static_cast<unsigned long long>(g_tex_ancla[0][0].load()), static_cast<unsigned long long>(g_tex_ancla[0][1].load()),
+		            static_cast<unsigned long long>(g_tex_ancla[1][0].load()), static_cast<unsigned long long>(g_tex_ancla[1][1].load()));
 		std::printf("[sombras-puras] (12-11i) VS 9c5f1fe2d67ef309 dibujado por el JUEGO (decision hasta hallar su causa): %llu draws\n",
 		            static_cast<unsigned long long>(g_9c5f_al_juego.load()));
 		std::printf("[sombras-puras] (12-11h) fundidos que el nativo no sabe tramar, dibujados por el JUEGO: %llu | saltados por datos "
