@@ -37,7 +37,9 @@ struct RegisterLog;
 struct Parcel;
 
 inline constexpr uint32_t MaxWorkers     = 8;
-inline constexpr uint32_t StretchDraws   = 64; // draw packets a stretch (its needs grouped; a strand breaks there too)
+// Draw packets a stretch (its needs grouped; a strand breaks there too). 1024 beat 64 in every round, and 4096 added
+// nothing (S297, S300): a parcel of 128 calls seldom reaches it, so the GPU thread pays a strand's work less often.
+inline constexpr uint32_t StretchDraws   = 1024;
 inline constexpr uint32_t ShortestParcel = 16; // the fewest draws a parcel is published with
 inline constexpr uint32_t WaitBudgetUs   = 20; // the GPU thread's wait at an open, by the worker's pace
 // Each worker's upload ring: its size, its records, its alignment; the slab a parcel takes of it, and what an empty
