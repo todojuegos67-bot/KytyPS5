@@ -2152,12 +2152,30 @@ bool GuestGpu::HasReadySubmission() {
 // submitted to the host GPU on its own; the next one records into the same command buffer (the
 // periodic draw flush still submits every 16 draws). ~108 of the ~160 submissions per frame in
 // the jungle were these, 2026-10-18.
-static bool CoalesceSubmits() {
+// Wolverine 0b13aa1 (medir-todo-8): ~4,700-5,800 host submits/s, 1,500-2,400 of them "end of graphics
+// submission" and 1,000-1,900 "end of compute submission"; GPU "rest" (drain/ramp) 8.3 ms/f. Now ON
+// by default (KYTY_COALESCE_SUBMITS=0 restores one submit per guest submission). Safe: only a
+// COMPLETE submission with an unblocked one queued behind it is merged; a blocked one (WAIT_REG_MEM
+// on a label) is never ready, RELEASE_MEM/EOP and suspend points keep their own flushes. At most
+// KYTY_COALESCE_MAX (default 8) merges in a row, so a compute-only chain is still submitted soon.
+static bool CoalesceSubmits(bool ready) {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_COALESCE_SUBMITS");
-		return value != nullptr && value[0] == '1';
+		return value == nullptr || value[0] != '0';
 	}();
-	return enabled;
+	if (!enabled) {
+		return false;
+	}
+	static const uint32_t max_run = [] {
+		const char* value = std::getenv("KYTY_COALESCE_MAX");
+		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 8u;
+	}();
+	static thread_local uint32_t run = 0;
+	if (!ready || ++run > max_run) {
+		run = 0;
+		return false;
+	}
+	return true;
 }
 
 // KYTY_HOT_PAGES: a new generation when a submission starts (the game submits after writing);
@@ -2280,7 +2298,7 @@ bool GuestGpu::Process(Submission& submission) {
 				if (complete) {
 					m_renderer.RunGarbageCollector();
 				}
-				if (!(complete && CoalesceSubmits() && HasReadySubmission())) {
+				if (!(complete && CoalesceSubmits(HasReadySubmission()))) {
 					SetSubmitReason("end of graphics submission");
 					cp.BufferFlush();
 				}
@@ -2314,7 +2332,7 @@ bool GuestGpu::Process(Submission& submission) {
 				if (complete) {
 					m_renderer.RunGarbageCollector();
 				}
-				if (!(complete && CoalesceSubmits() && HasReadySubmission())) {
+				if (!(complete && CoalesceSubmits(HasReadySubmission()))) {
 					SetSubmitReason("end of compute submission");
 					cp.BufferFlush();
 				}

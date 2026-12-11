@@ -244,8 +244,10 @@ void ReportVulkanFatal(const char* what, vk::Result result, uint64_t tick, uint3
 uint32_t DrawFlushInterval() {
 	static const uint32_t interval = [] {
 		const char* v = std::getenv("KYTY_DRAW_FLUSH_INTERVAL");
+		// 64 (was 16): with submissions coalesced, 1,500-2,400 "draw interval" submits/s were the
+		// biggest single reason (Wolverine medir-todo-8); 64 draws still keep the queue fed.
 		if (v == nullptr) {
-			return 16u;
+			return 64u;
 		}
 		return static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
 	}();
