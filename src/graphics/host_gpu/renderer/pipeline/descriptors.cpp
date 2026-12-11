@@ -2040,6 +2040,12 @@ TextureBinding RenderExecutor::ResolveTextureUncached(
 		desc.view_info.format  = vk::Format::eR32Sfloat;
 		desc.view_info.aspect  = vk::ImageAspectFlagBits::eColor;
 		desc.view_info.mapping = vk::ComponentMapping {};
+	} else if (image->info.pixel_format == vk::Format::eR16Unorm && desc.view_info.format == vk::Format::eD16Unorm) {
+		// (VRAM-GORDO, TextureCache::R16DepthCompareSupported) El pool 384x384x360 que se queda en R16 unorm: la textura
+		// D16 (con comparacion o sin ella) lee la vista R16 (mismos bits; la comparacion la hace el sampler como en D16).
+		desc.view_info.format  = vk::Format::eR16Unorm;
+		desc.view_info.aspect  = vk::ImageAspectFlagBits::eColor;
+		desc.view_info.mapping = vk::ComponentMapping {};
 	} else {
 		(void)SelectSampledColorView(image->info.pixel_format, pixel_format,
 		                             descriptor.DstSelXYZW());

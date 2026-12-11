@@ -3044,6 +3044,43 @@ bool TextureCache::R32DepthCompareSupported() const {
 // seconds later in a burst of them, made a new 135 MiB image (and its views) each time. Now the one it leaves stays
 // parked as its twin for CubeTwinKeep collector runs (taken back at the next switch, copied over whole as before;
 // freed first when video memory runs short). Contents are handled as before: only the image's lifetime changes.
+// (VRAM-GORDO, KYTY_R16_SHADOW_POOL encendido salvo 0) El pool 384x384x360 (0x3d5300000+0x8700000 en el log
+// 20261211-041840: "Shadow pool ... depth binds 0, sampled 22, storage 9") nunca se pinta como profundidad: un compute lo
+// escribe como R16 (almacenamiento, fmt 70) y la luz lo muestrea como D16 (fmt 124) con comparacion. Cada cambio copiaba
+// 101 MiB en cada sentido y la imagen que se dejaba quedaba aparcada como gemela para siempre (W10): 2 x 101 MiB de VRAM.
+// Como el R32 de arriba: si la GPU compara profundidad en R16_UNORM (FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON,
+// y filtro lineal para el PCF), la textura D16 se lee de la imagen R16 tal cual (mismos bits: la copia D16<->R16 ya era
+// exacta; unorm16 -> float igual; Dref se recorta a [0,1] igual por ser unorm) y no hay gemela D16.
+bool TextureCache::R16DepthCompareSupported() const {
+	static const bool supported = [this] {
+		const char* value = std::getenv("KYTY_R16_SHADOW_POOL");
+		if (value != nullptr && value[0] == '0') return false;
+		vk::FormatProperties3 properties3 {};
+		vk::FormatProperties2 properties2 {};
+		properties2.pNext = &properties3;
+		m_graphics.physical_device.getFormatProperties2(vk::Format::eR16Unorm, &properties2);
+		const auto needed = vk::FormatFeatureFlagBits2::eSampledImageDepthComparison |
+		                    vk::FormatFeatureFlagBits2::eSampledImageFilterLinear |
+		                    vk::FormatFeatureFlagBits2::eSampledImage | vk::FormatFeatureFlagBits2::eStorageImage;
+		const bool ok = (properties3.optimalTilingFeatures & needed) == needed;
+		std::printf("[vram-gordo] R16 unorm con comparacion de profundidad: %s (KYTY_R16_SHADOW_POOL=0: apagado)\n",
+		            ok ? "si: el pool 384x384x360 se queda en R16, sin gemela D16"
+		               : "no: el pool cambia a D16 para muestrearse (como antes)");
+		std::fflush(stdout);
+		return ok;
+	}();
+	return supported;
+}
+namespace VramGordo {
+static std::atomic<uint32_t> told {0};
+static void Contar(const char* que, uint64_t antes, uint64_t ahora, const char* motivo) {
+	if (told.fetch_add(1, std::memory_order_relaxed) >= 8) return;
+	std::printf("[vram-gordo] imagen %s: antes %llu MiB -> ahora %llu MiB (%s)\n", que,
+	            static_cast<unsigned long long>(antes >> 20u), static_cast<unsigned long long>(ahora >> 20u), motivo);
+	std::fflush(stdout);
+}
+} // namespace VramGordo
+
 static bool CubeShadowFixOn() {
 	static const bool on = [] {
 		const char* value = std::getenv("KYTY_CUBE_SHADOW_FIX");
@@ -3068,6 +3105,16 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 		       want.type == have.info.type && want.pitch == have.info.pitch && want.tile_mode == have.info.tile_mode &&
 		       !want.HasStencil() && !have.info.HasStencil() && !want.HasMetadata() && !have.info.HasMetadata() &&
 		       R32DepthCompareSupported();
+	};
+	// (VRAM-GORDO) Una textura D16 de un array R16 unorm de la misma forma lo lee tal cual (R16DepthCompareSupported).
+	const auto R16ShadowPoolSample = [this](const ImageInfo& want, const Image& have) {
+		return want.pixel_format == vk::Format::eD16Unorm && have.backing.format == vk::Format::eR16Unorm &&
+		       have.info.pixel_format == vk::Format::eR16Unorm && have.backing.samples == 1 && want.samples == 1 &&
+		       want.data == have.info.data && want.extent == have.info.extent &&
+		       want.resources == have.info.resources && want.resources.levels == 1 && want.resources.layers > 1 &&
+		       want.type == have.info.type && want.pitch == have.info.pitch && want.tile_mode == have.info.tile_mode &&
+		       !want.HasStencil() && !have.info.HasStencil() && !want.HasMetadata() && !have.info.HasMetadata() &&
+		       R16DepthCompareSupported();
 	};
 	const bool stencil_match = requested.HasStencil() == cached.info.HasStencil();
 	const bool bpp_match     = requested.bytes_per_block == cached.info.bytes_per_block;
@@ -3106,6 +3153,9 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 	switch (binding) {
 		case BindingType::Texture:
 			if (requested.IsDepth() && !cached.info.IsDepth() && R32ShadowPoolSample(requested, cached)) {
+				return cached_id;
+			}
+			if (requested.IsDepth() && !cached.info.IsDepth() && R16ShadowPoolSample(requested, cached)) {
 				return cached_id;
 			}
 			recreate |= requested.IsDepth() && !cached.info.IsDepth();
@@ -3228,9 +3278,27 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 			std::fflush(stdout);
 		}
 	}
-	const bool keep_twin = alias_guard && CubeShadowFixOn() && cached.info.resources.levels == 1 &&
+	// (VRAM-GORDO) Si la que queda es el R16/R32 que ya se muestrea con comparacion, no se vuelve a la de profundidad:
+	// sin gemela (la D16/D32 aparcada un flip y fuera, como sin KYTY_CUBE_SHADOW_FIX).
+	const bool sin_vuelta = cached.info.IsDepth() && !replacement.info.IsDepth() &&
+	                        ((replacement.info.pixel_format == vk::Format::eR16Unorm &&
+	                          cached.info.pixel_format == vk::Format::eD16Unorm && R16DepthCompareSupported()) ||
+	                         (replacement.info.pixel_format == vk::Format::eR32Sfloat &&
+	                          cached.info.pixel_format == vk::Format::eD32Sfloat && R32DepthCompareSupported()));
+	const bool keep_twin = alias_guard && CubeShadowFixOn() && !sin_vuelta && cached.info.resources.levels == 1 &&
 	                       replacement.info.resources.layers == cached.info.resources.layers &&
 	                       replacement.info.data == cached.info.data && cached.backing.samples == 1;
+	if (alias_guard && sin_vuelta && cached.info.resources.layers > 1) {
+		char que[96];
+		std::snprintf(que, sizeof(que), "%ux%ux%u %s->%s (pool de sombras cubicas)", cached.info.extent.width,
+		              cached.info.extent.height, cached.info.resources.layers,
+		              cached.info.pixel_format == vk::Format::eD16Unorm ? "D16" : "D32",
+		              replacement.info.pixel_format == vk::Format::eR16Unorm ? "R16" : "R32");
+		const uint64_t una = uint64_t {cached.info.extent.width} * cached.info.extent.height * cached.info.resources.layers *
+		                     (cached.info.pixel_format == vk::Format::eD16Unorm ? 2u : 4u);
+		VramGordo::Contar(que, una * 2u, una,
+		                  "sin gemela de profundidad: se muestrea el color con comparacion; sin copias de ida y vuelta");
+	}
 	if (alias_guard) {
 		ShadowPoolTrace::Count(ShadowPoolTrace::Find(cached.info.data.address, cached.info.resources.layers,
 		                                             cached.info.extent.width, cached.info.extent.height),
