@@ -741,7 +741,24 @@ inline std::vector<uint8_t> BuildCtxt(std::vector<uint8_t> in, bool spanish) {
 	}
 	std::string add;
 	if (!in.empty() && in.back() != '\n') add += '\n';
-	const auto line = [&](const std::string& key, const std::string& text) {
+	// (12-11, el usuario) La ayuda del juego es UNA linea centrada abajo: si pasa de ~95 letras se sale del recuadro y tapa
+	// el menu de la izquierda. Se corta en el ultimo final de frase que quepa (o en el ultimo espacio, con "...").
+	const auto corta = [](const std::string& t) {
+		constexpr size_t kMax = 95;
+		size_t letras = 0, i = 0, frase = std::string::npos, espacio = std::string::npos;
+		for (; i < t.size() && letras <= kMax; i++) {
+			const unsigned char c = static_cast<unsigned char>(t[i]);
+			if ((c & 0xC0) != 0x80) letras++; // (UTF-8: una letra por byte de inicio)
+			if (letras > kMax) break;
+			if (c == '.' && (i + 1 == t.size() || t[i + 1] == ' ')) frase = i + 1;
+			if (c == ' ') espacio = i;
+		}
+		if (i >= t.size()) return t;
+		if (frase != std::string::npos && frase >= 30) return t.substr(0, frase);
+		return t.substr(0, espacio != std::string::npos ? espacio : i) + "...";
+	};
+	const auto line = [&](const std::string& key, const std::string& text0) {
+		const std::string text = (key.rfind("SP_T_", 0) == 0 || key.rfind("SP_TAB_TT", 0) == 0) ? corta(text0) : text0;
 		char h[16];
 		std::snprintf(h, sizeof(h), "%08X", FnvUpper(key));
 		add += key + ":" + h + "=" + text + "\n";
