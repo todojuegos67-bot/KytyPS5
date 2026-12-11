@@ -35,6 +35,10 @@ struct Entry {
 [[nodiscard]] const std::vector<Entry>* Lookup(uint64_t hash);
 // True when the table holds a big picture (the pad of Opciones -> Controles): textures up to 2048 are then hashed too.
 [[nodiscard]] bool HasLarge();
+// '[iconos-xbox] sustituido <names>' once per texture.
+void LogReplaced(uint64_t hash, const std::vector<Entry>& entries);
+// True when a texture of this size over 1024 must be hashed (the pad picture's size; any with a pad line in the txt).
+[[nodiscard]] bool LargeSize(uint32_t w, uint32_t h);
 [[nodiscard]] bool IsPad(const std::vector<Entry>& entries);
 // Formats the replacement can be written in.
 [[nodiscard]] bool FormatSupported(vk::Format format);

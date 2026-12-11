@@ -1589,7 +1589,8 @@ void TextureCache::PadIconsAfterUpload(ImageId id) {
 	const auto  w = info.extent.width, h = info.extent.height;
 	// Up to 1024: the button icons. Up to 2048 (16 MB) only for a dump run or when the table has the pad picture of
 	// Opciones -> Controles (a big texture: the dump of <=512 never had it), so normal play hashes nothing more.
-	const bool big = PadIcons::DumpEnabled() || (PadIcons::Enabled() && PadIcons::HasLarge());
+	// Over 1024 only for a dump run or at the pad picture's own size (1477x831): nothing else big is hashed in play.
+	const bool big = PadIcons::DumpEnabled() || (PadIcons::Enabled() && std::max(w, h) > 1024u && PadIcons::LargeSize(w, h));
 	if (info.IsDepth() || info.extent.depth > 1 || info.samples != 1 || w < 8 || h < 8 ||
 	    std::max(w, h) > (big ? 2048u : 1024u) || info.data.size == 0 || info.data.size > (big ? (16ull << 20u) : (4ull << 20u))) {
 		return;
@@ -1691,10 +1692,7 @@ bool TextureCache::PadIconsWrite(ImageId id, bool xbox) {
 	}
 	staging->Flush(0, total);
 	image.Upload(copies, staging->Handle(), 0, total);
-	if (PadIcons::IsPad(*entries)) {
-		std::fprintf(stderr, "[pad-xbox] sustituido %016llx %ux%u\n",
-		             static_cast<unsigned long long>(m_pad_icons[id.index].hash), info.extent.width, info.extent.height);
-	}
+	PadIcons::LogReplaced(m_pad_icons[id.index].hash, *entries);
 	m_scheduler.DeferOperation([owner = std::move(staging)]() mutable { owner.reset(); });
 	return true;
 }

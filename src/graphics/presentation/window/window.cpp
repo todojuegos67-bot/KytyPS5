@@ -572,6 +572,19 @@ void WindowContext::ProcessEvent(double time_s) {
 				                           : InputDevice::kPadXbox);
 			}
 			break;
+		case SDL_EVENT_GAMEPAD_ADDED: {
+			// (iconos-xbox) A pad already plugged in at start (SDL sends ADDED for it) or plugged in later counts as the
+			// last pad before any button is pressed: the first menu's prompts already show its icons. A pad in use wins.
+			const auto t   = SDL_GetGamepadTypeForID(event->gdevice.which);
+			const int  pad = (t == SDL_GAMEPAD_TYPE_PS3 || t == SDL_GAMEPAD_TYPE_PS4 || t == SDL_GAMEPAD_TYPE_PS5)
+			                     ? InputDevice::kPadPs
+			                     : InputDevice::kPadXbox;
+			if (InputDevice::Active() == InputDevice::kNone) {
+				InputDevice::g_last_pad.store(pad, std::memory_order_relaxed);
+				InputDevice::g_changes.fetch_add(1, std::memory_order_relaxed);
+			}
+			break;
+		}
 		case SDL_EVENT_MOUSE_MOTION: HostInputMouseMotion(event->motion.xrel, event->motion.yrel); break;
 		case SDL_EVENT_MOUSE_WHEEL: {
 			const float y = event->wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -event->wheel.y : event->wheel.y;

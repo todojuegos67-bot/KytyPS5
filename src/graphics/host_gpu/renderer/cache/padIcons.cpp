@@ -5,6 +5,8 @@
 #include "common/portHooks.h"
 
 #include <algorithm>
+#include <iterator>
+#include <utility>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -56,18 +58,26 @@ constexpr BuiltIn kBuiltIn[] = {
     {0x087150601eb2b0ef, 0, 0, 86, 56, "lt"},   // 196x56 RGBA "L2 / R2" atlas
     {0x087150601eb2b0ef, 86, 0, 24, 56, "slash"},
     {0x087150601eb2b0ef, 110, 0, 86, 56, "rt"},
-    // The PS5 pad picture of the controls menu was not in the dump: add "<hash> pad" to iconos-xbox.txt.
+    // The pad picture of Opciones -> Controles: ui/loaded/authored/art/textures/systemmenu/ps5_controller.texture
+    // (toc: archive d/0/tex_ui, 1477x831 R8G8B8A8, premultiplied white lines), from the 2048 dump run.
+    {0xee049a8680861e1a, 0, 0, 0, 0, "pad"},
 };
+// Big textures (over 1024) hashed only at these sizes: the pad picture, so no other big upload is hashed in play.
+constexpr std::pair<uint32_t, uint32_t> kLargeSizes[] = {{1477, 831}};
 
 std::once_flag                                      g_once;
 std::unordered_map<uint64_t, std::vector<Entry>>    g_table;
 std::mutex                                          g_dump_mutex;
 std::unordered_set<uint64_t>                        g_dump_seen;
 bool                                                g_has_large = false;
+bool                                                g_large_any = false; // a "pad" line in iconos-xbox.txt: any size
 
 void LoadTable() {
 	for (const auto& b: kBuiltIn) {
 		if (b.name != nullptr) g_table[b.hash].push_back({b.x, b.y, b.w, b.h, b.name});
+	}
+	for (const auto& [h, v]: g_table) {
+		if (IsPad(v)) g_has_large = true;
 	}
 	FILE* f = std::fopen("iconos-xbox.txt", "r");
 	if (f == nullptr) return;
@@ -87,9 +97,11 @@ void LoadTable() {
 			continue;
 		}
 		if (replaced.insert(hash).second) g_table[hash].clear(); // the file overrides the built-in entry
+		if (e.name == "pad") g_large_any = true;
 		g_table[hash].push_back(e);
 	}
 	std::fclose(f);
+	g_has_large = false;
 	for (const auto& [h, v]: g_table) {
 		if (IsPad(v)) g_has_large = true;
 	}
@@ -276,23 +288,27 @@ std::vector<P2> Spline(const std::vector<P2>& p, bool closed) {
 	return out;
 }
 
-// Original front view of a pad with the Xbox layout (left stick high, d-pad low, right stick low, face buttons
-// high right, two centre buttons and one below them, bumpers and triggers), thin white lines on transparent, no logo.
-// Coordinates in a unit square; the shape is our own.
+// Our own front view of a pad with Xbox markings (A B X Y, LB RB LT RT, View / Menu, no logo, no touch pad), drawn in
+// the pixel frame of the game's ps5_controller.texture (1477x831 RGBA, ui/loaded/authored/art/textures/systemmenu):
+// every control sits where the game's picture has the same function, so the guide lines of Opciones -> Controles
+// (drawn by the menu at fixed spots over the picture) still land on the right control. Thin premultiplied white
+// lines on transparent, like the game's (its texels are r = g = b = a).
 void DrawPad(Canvas& cv, float rx, float ry, float rw, float rh) {
-	const float s = std::min(rw, rh), ox = rx + (rw - s) / 2, oy = ry + (rh - s) / 2;
+	const float kx = rw / 1477.0f, ky = rh / 831.0f; // design units = the original's texels
 	Lines       ln(cv.w, cv.h);
-	const float lw = std::max(0.8f, s * 0.0024f);
+	const float lw = std::max(0.6f, 1.25f * std::min(kx, ky));
+	auto X = [&](float x) { return rx + x * kx; };
+	auto Y = [&](float y) { return ry + y * ky; };
 	auto poly = [&](const std::vector<P2>& q, float width) {
-		for (size_t i = 1; i < q.size(); i++) ln.Seg(ox + q[i - 1].x * s, oy + q[i - 1].y * s, ox + q[i].x * s, oy + q[i].y * s, width);
+		for (size_t i = 1; i < q.size(); i++) ln.Seg(X(q[i - 1].x), Y(q[i - 1].y), X(q[i].x), Y(q[i].y), width);
 	};
 	auto mirror = [](std::vector<P2> q) {
-		for (auto& p: q) p.x = 1 - p.x;
+		for (auto& p: q) p.x = 1477.0f - p.x;
 		return q;
 	};
 	auto circle = [&](float cx, float cy, float r, float width) {
 		std::vector<P2> q;
-		for (int i = 0; i <= 64; i++) q.push_back({cx + r * std::cos(i * 6.2831853f / 64), cy + r * std::sin(i * 6.2831853f / 64)});
+		for (int i = 0; i <= 72; i++) q.push_back({cx + r * std::cos(i * 6.2831853f / 72), cy + r * std::sin(i * 6.2831853f / 72)});
 		poly(q, width);
 	};
 	auto text = [&](const char* t, float cx, float cy, float size) {
@@ -307,64 +323,61 @@ void DrawPad(Canvas& cv, float rx, float ry, float rw, float rh) {
 			}
 		}
 	};
-	// Body: left half from the top centre down the outer edge, round the grip and back along the bottom.
-	const std::vector<P2> half = {{0.50f, 0.352f}, {0.41f, 0.343f}, {0.31f, 0.332f}, {0.22f, 0.345f}, {0.155f, 0.388f},
-	                              {0.118f, 0.462f}, {0.104f, 0.560f}, {0.112f, 0.660f}, {0.140f, 0.748f}, {0.188f, 0.800f},
-	                              {0.242f, 0.800f}, {0.280f, 0.752f}, {0.318f, 0.684f}, {0.366f, 0.640f}, {0.432f, 0.622f}};
+	// Body: one smooth outline, wide shoulders and two rounded grips, within the original's frame (4..1472, 96..829).
+	const std::vector<P2> half = {{738, 118}, {560, 112}, {400, 104}, {270, 118}, {175, 160}, {110, 225}, {62, 320},
+	                              {26, 450}, {8, 590}, {14, 710}, {60, 800}, {140, 826}, {225, 800}, {300, 760},
+	                              {380, 745}, {500, 762}, {620, 752}, {700, 742}};
 	std::vector<P2> body = half;
-	body.push_back({0.50f, 0.618f});
-	for (int i = static_cast<int>(half.size()) - 1; i >= 1; i--) body.push_back({1 - half[i].x, half[i].y});
+	body.push_back({738, 742});
+	for (int i = static_cast<int>(half.size()) - 1; i >= 1; i--) body.push_back({1477.0f - half[i].x, half[i].y});
 	poly(Spline(body, true), lw * 1.3f);
-	// Bumpers (a band over each shoulder) and triggers (behind, above them).
-	const std::vector<P2> lb = {{0.150f, 0.383f}, {0.172f, 0.335f}, {0.225f, 0.302f}, {0.300f, 0.293f}, {0.352f, 0.303f},
-	                            {0.360f, 0.322f}, {0.346f, 0.336f}};
-	const std::vector<P2> lt = {{0.200f, 0.304f}, {0.196f, 0.252f}, {0.214f, 0.212f}, {0.256f, 0.196f}, {0.300f, 0.204f},
-	                            {0.322f, 0.240f}, {0.326f, 0.294f}};
+	// Bumpers over the shoulders (the original's L1 / R1 spot) and triggers behind them (L2 / R2).
+	const std::vector<P2> lb = {{168, 168}, {200, 122}, {262, 92}, {340, 84}, {378, 98}, {372, 124}};
+	const std::vector<P2> lt = {{205, 96}, {200, 44}, {228, 12}, {290, 4}, {340, 18}, {356, 56}, {352, 88}};
 	for (const auto& q: {lb, lt}) {
 		poly(Spline(q, false), lw);
 		poly(Spline(mirror(q), false), lw);
 	}
-	text("LB", 0.262f, 0.315f, 0.018f);
-	text("RB", 0.738f, 0.315f, 0.018f);
-	text("LT", 0.262f, 0.245f, 0.022f);
-	text("RT", 0.738f, 0.245f, 0.022f);
-	// Left stick (high) and right stick (low): rim and cap.
-	circle(0.245f, 0.455f, 0.066f, lw);
-	circle(0.245f, 0.455f, 0.044f, lw);
-	circle(0.628f, 0.568f, 0.058f, lw);
-	circle(0.628f, 0.568f, 0.039f, lw);
-	// D-pad (low left): a rounded plus in a shallow well.
+	text("LB", 320, 108, 22);
+	text("RB", 1157, 108, 22);
+	text("LT", 290, 50, 26);
+	text("RT", 1187, 50, 26);
+	// D-pad where the original has its arrows (centre 262, 436): a plus in a round well.
 	{
-		const float cx = 0.372f, cy = 0.568f, a = 0.019f, l = 0.050f;
-		circle(cx, cy, 0.064f, lw * 0.8f);
+		const float cx = 262, cy = 436, a = 26, l = 74;
+		circle(cx, cy, 96, lw * 0.9f);
 		poly({{cx - a, cy - l}, {cx + a, cy - l}, {cx + a, cy - a}, {cx + l, cy - a}, {cx + l, cy + a}, {cx + a, cy + a},
 		      {cx + a, cy + l}, {cx - a, cy + l}, {cx - a, cy + a}, {cx - l, cy + a}, {cx - l, cy - a}, {cx - a, cy - a},
 		      {cx - a, cy - l}},
 		     lw);
 	}
-	// Face buttons in a diamond (Y top, B right, A bottom, X left), each with its letter.
-	{
-		const float cx = 0.755f, cy = 0.455f, d = 0.050f, r = 0.024f, t = 0.020f;
-		circle(cx, cy - d, r, lw); text("Y", cx, cy - d, t);
-		circle(cx + d, cy, r, lw); text("B", cx + d, cy, t);
-		circle(cx, cy + d, r, lw); text("A", cx, cy + d, t);
-		circle(cx - d, cy, r, lw); text("X", cx - d, cy, t);
+	// Face buttons on the original's four spots: Y top, X left, B right, A bottom.
+	circle(1214, 340, 46, lw); text("Y", 1214, 340, 34);
+	circle(1100, 436, 46, lw); text("X", 1100, 436, 34);
+	circle(1324, 432, 46, lw); text("B", 1324, 432, 34);
+	circle(1208, 532, 46, lw); text("A", 1208, 532, 34);
+	// Sticks on the original's spots: rim, cap, the cap's inner dish.
+	for (const float cx: {496.0f, 980.0f}) {
+		circle(cx, 624, 98, lw);
+		circle(cx, 624, 70, lw);
+		circle(cx, 624, 50, lw * 0.8f);
 	}
-	// Centre: two small buttons (view, menu) and one below them; no logo button.
-	circle(0.438f, 0.430f, 0.015f, lw);
-	circle(0.562f, 0.430f, 0.015f, lw);
-	poly(Spline({{0.488f, 0.488f}, {0.512f, 0.488f}, {0.516f, 0.498f}, {0.512f, 0.508f}, {0.488f, 0.508f}, {0.484f, 0.498f}}, true), lw);
-	// Composite the coverage in white.
+	// View (two overlapping boxes) on the Share spot, Menu (three lines) on the Options spot.
+	circle(376, 282, 30, lw);
+	poly({{360, 268}, {382, 268}, {382, 286}, {360, 286}, {360, 268}}, lw);
+	poly({{370, 278}, {392, 278}, {392, 296}, {370, 296}, {370, 278}}, lw);
+	circle(1101, 282, 30, lw);
+	for (const float y: {270.0f, 282.0f, 294.0f}) poly({{1087, y}, {1115, y}}, lw);
+	// Centre, below where the touch pad was: a small round share-style button; nothing else, no logo.
+	poly(Spline({{708, 470}, {768, 470}, {776, 482}, {768, 494}, {708, 494}, {700, 482}}, true), lw);
+	// Composite: premultiplied white like the game's texels.
 	for (uint32_t y = 0; y < cv.h; y++) {
 		for (uint32_t x = 0; x < cv.w; x++) {
-			const float a = ln.cov[size_t {y} * cv.w + x];
+			const float a = ln.cov[size_t {y} * cv.w + x] * 0.62f;
 			if (a <= 0) continue;
 			auto&       d = cv.px[size_t {y} * cv.w + x];
 			const float o = a + d.a * (1 - a);
-			d.r = (kWhite.r * a + d.r * d.a * (1 - a)) / o;
-			d.g = (kWhite.g * a + d.g * d.a * (1 - a)) / o;
-			d.b = (kWhite.b * a + d.b * d.a * (1 - a)) / o;
-			d.a = o;
+			d.r = d.g = d.b = d.a = o;
 		}
 	}
 }
@@ -652,6 +665,21 @@ const std::vector<Entry>* Lookup(uint64_t hash) {
 bool HasLarge() {
 	std::call_once(g_once, LoadTable);
 	return g_has_large;
+}
+void LogReplaced(uint64_t hash, const std::vector<Entry>& entries) {
+	static std::mutex                   m;
+	static std::unordered_set<uint64_t> logged;
+	std::scoped_lock                    lock {m};
+	if (!logged.insert(hash).second) return;
+	std::string names;
+	for (const auto& e: entries) names += (names.empty() ? "" : "+") + e.name;
+	std::fprintf(stderr, "[iconos-xbox] sustituido %s (%016llx)\n", names.c_str(), static_cast<unsigned long long>(hash));
+}
+bool LargeSize(uint32_t w, uint32_t h) {
+	std::call_once(g_once, LoadTable);
+	if (!g_has_large) return false;
+	if (g_large_any) return true;
+	return std::any_of(std::begin(kLargeSizes), std::end(kLargeSizes), [&](const auto& s) { return s.first == w && s.second == h; });
 }
 bool IsPad(const std::vector<Entry>& entries) {
 	return std::any_of(entries.begin(), entries.end(), [](const Entry& e) { return e.name == "pad"; });
