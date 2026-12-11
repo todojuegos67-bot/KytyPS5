@@ -2603,12 +2603,12 @@ constexpr Ps5Values kPs5[] = {
     // (12-10, el usuario) Ultra 1440p = el preset del Modo Souls ultra (ApplyPreset "ultra": texturas Maximo, distancia
     // standard, sombras maximo, detalle muy alto, reflejos y desvanecimiento alto; alli IBL "mitad" y teselado "medio")
     // con IBL y teselado en Alto. Sin tocar reescalador ni resolucion de pantalla.
-    {"ultra-1440", "0", "maximo", "", "standard", "", "muy-alto", "alto", "completa", "alto", "alto", true, true, false},
-    {"calidad", "0", "maximo", "", "standard", "", "muy-alto", "alto", "completa", "alto", "alto", true, false, true},
-    {"rendimiento", "0", "maximo", "", "standard", "", "alto", "alto", "mitad", "medio", "alto", true, false, true},
+    {"ultra-1440", "0", "maximo", "", "ultra", "ultra", "muy-alto", "alto", "completa", "alto", "alto", true, true, false},
+    {"calidad", "0", "maximo", "", "ultra", "ultra", "muy-alto", "alto", "completa", "alto", "alto", true, false, true},
+    {"rendimiento", "0", "maximo", "", "ultra", "ultra", "alto", "alto", "mitad", "medio", "alto", true, false, true},
     // (12-11, el usuario) Optimizado = los ajustes de Souls ligero / Optimizado 16/8 (su captura): texturas Maximo, sombras
     // cercanas y lejanas Medio, distancia cercana Alto, lejana Ultra, detalle y reflejos Optimizado, IBL Media, teselado Bajo.
-    {"optimizado", "0", "medio", "alto", "high", "ultra", "optimizado", "optimizado", "mitad", "bajo", "normal", true, false, false},
+    {"optimizado", "0", "medio", "alto", "ultra", "ultra", "optimizado", "optimizado", "mitad", "bajo", "normal", true, false, false},
     {"bajos-recursos", "1", "bajo", "bajo", "low", "ultra", "bajo", "bajo", "baja", "no", "bajo", false, false, false},
 };
 const Ps5Values* Ps5Find(const std::string& id) {
@@ -2850,6 +2850,8 @@ void ApplyPreset(Settings* s, const std::string& preset) {
 	// (12-10, el usuario) Souls ligero / equilibrado / Optimizado 16 GB / 8 GB: Distancia de dibujado lejana Ultra (fundido 35):
 	// con la baja los objetos lejanos aparecian/desaparecian en el fundido (el parpadeo). Manda sobre Desvanecimiento.
 	if (preset == "ligero" || preset == "ligero-plus" || preset == "equilibrado" || preset == "sin-tirones") s->draw_far = "ultra";
+	// (12-11, el usuario) Toda la distancia de dibujado en Ultra en todos los presets menos PC bajos recursos.
+	if (preset == "ligero" || preset == "ligero-plus" || preset == "equilibrado" || preset == "sin-tirones" || preset == "ultra") s->quality = "ultra";
 	if (preset == "ultra" || preset == "extremo") {
 		s->fullscreen = true;
 		s->resolution = "2560x1440";
@@ -2875,7 +2877,7 @@ void ApplyPreset(Settings* s, const std::string& preset) {
 		s->ibl               = "mitad";
 		s->tess              = "bajo"; // (12-11, captura del usuario) Teselado Bajo
 		s->texture_reduce    = "0"; // (12-11, el usuario) "o" (Optimizado) dejaba borrosas las texturas de cerca: Maximo (las del juego)
-		s->quality           = "high"; // (12-11, el usuario) Distancia de dibujado cercana en Alto
+		s->quality           = "ultra"; // (12-11, el usuario) distancia de dibujado cercana en Ultra (todos los modos menos PC bajos recursos)
 		s->shadows           = "medio"; // (12-11) Sombras cercanas Medio
 		s->shadows_far       = "alto"; // (12-11, el usuario) Sombras lejanas Alto (Medio: bandas de cascada en la muralla)
 		s->draw_far          = "ultra"; // (12-10) Distancia lejana Ultra
