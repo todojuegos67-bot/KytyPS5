@@ -914,6 +914,8 @@ struct Dib {
 	int32_t      pase = 0;
 	uint64_t     mat = 0, vsp = 0, psp = 0, cmesh = 0, drw = 0;
 	uint64_t     ib_a = 0; // (base de indices leida al anotar: cmesh+8)
+	uint64_t     txk[kMaxTex] {}; // (12-11k) TexClave(T#, S#) al anotar: en el ancla se compara el T#/S#, no el hueco de g_tex
+	uint32_t     txw[kMaxTex][8] {}; // (12-11k) T# del anotar (diagnostico: que palabra cambia)
 	void*        u_cpu = nullptr;
 	VkBuffer     u_b   = VK_NULL_HANDLE;
 	VkDeviceSize u_o   = 0;
@@ -1251,6 +1253,18 @@ bool FlujoAnim(const Anim& an, int ri, uint64_t base, uint64_t bytes, Flujo& f, 
 std::atomic<uint64_t> g_m_alta {0}, g_m_urgente {0}, g_m_pedido {0};
 std::atomic<bool>     g_m_dicho {false};
 char                  g_m_txt[200] {};
+std::atomic<uint64_t> g_cache_ns_vb {0}; // (12-11k) ns de ObtainBuffer de los flujos en el ancla (lo que solo puede ir en el render)
+// (12-11k) diagnostico del T# que cambia entre el anotar y el ancla: palabras distintas (mascara) y la primera vez entera
+std::atomic<uint64_t> g_tex_hueco {0}, g_txw_mask[8] {};
+std::atomic<bool>     g_txw_dicho {false};
+char                  g_txw_txt[256] {};
+void NotaTexCambio(const uint32_t* a, const uint32_t* b) {
+	for (uint32_t w = 0; w < 8; ++w)
+		if (a[w] != b[w]) g_txw_mask[w].fetch_add(1, std::memory_order_relaxed);
+	if (!g_txw_dicho.exchange(true))
+		std::snprintf(g_txw_txt, sizeof(g_txw_txt), "anotar %08x %08x %08x %08x %08x %08x %08x %08x -> ancla %08x %08x %08x %08x %08x %08x %08x %08x",
+		              a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+}
 // lm (12-11j): 0 como siempre; 1 = LIMPIO al anotar (flujos solo por direccion, sin MallasPuras ni cola); 2 = LIMPIO en el
 // ANCLA (hilo de render): todo releido, flujos resueltos en la cache del emulador (fijados en `fichas`), y cada textura
 // tiene que ser la MISMA entrada de g_tex que se anoto (la que EscenaPuraAntes acaba de transitar).
@@ -1364,7 +1378,9 @@ bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, ui
 				ubo[v.ubo + 0] = 0;
 			} else {
 				uint64_t bb = 0, oo = 0;
+				const uint64_t tc = AhoraNs();
 				const bool r = f.anim ? PielPuraResolverEnRender(base, bytes, &bb, &oo) : PielPuraResolverCache(base, bytes, &bb, &oo);
+				g_cache_ns_vb.fetch_add(AhoraNs() - tc, std::memory_order_relaxed);
 				if (!r || bb == 0) return m = NMalla, false;
 				if (fichas != nullptr) fichas->push_back(bb);
 				const VkDeviceSize al = oo & ~VkDeviceSize {255};
@@ -1448,8 +1464,17 @@ bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, ui
 		uint64_t vista = 0, mu = 0;
 		int       por = 0;
 		const int i   = RnSombras::BuscarTex(tw, sw, vista, mu, 2, &por);
-		if (lm == 2 && (i < 0 || static_cast<uint16_t>(i) != d.txi[k] || static_cast<uint8_t>(k) >= d.ntx))
-			return g_tex_por[7].fetch_add(1, std::memory_order_relaxed), m = NTextura, false; // (T# cambiado tras anotar)
+		if (lm == 2) {
+			// (12-11k) log 20261211-122906-742: 3257 segmentos al emulador por 'T# cambiado' comparando el HUECO de g_tex,
+			// que se reutiliza (6591 reemplazos): se compara el T#/S# (clave). Mismo T#/S# = misma imagen (la que
+			// EscenaPuraAntes transito); si cambio de verdad, se apunta que palabra (base / mips / ...) y va al emulador.
+			const uint64_t kn = RnSombras::TexClave(tw, sw, 2);
+			if (static_cast<uint8_t>(k) >= d.ntx || kn != d.txk[k]) {
+				if (static_cast<uint8_t>(k) < d.ntx) NotaTexCambio(d.txw[k], tw);
+				return g_tex_por[7].fetch_add(1, std::memory_order_relaxed), m = NTextura, false;
+			}
+			if (i >= 0 && static_cast<uint16_t>(i) != d.txi[k]) g_tex_hueco.fetch_add(1, std::memory_order_relaxed);
+		}
 		if (i < 0 || vista == 0 || mu == 0) {
 			g_tex_por[i < 0 ? por : 4].fetch_add(1, std::memory_order_relaxed);
 			d.tex_pend = i < 0 && (por == 2 || por == 3 || por == 5); // (12-10n: tabla llena tambien es pasajera)
@@ -1457,8 +1482,12 @@ bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, ui
 			return m = NTextura, false;
 		}
 		d.tx[k]  = {reinterpret_cast<VkImageView>(vista), reinterpret_cast<VkSampler>(mu)};
-		d.txi[k] = static_cast<uint16_t>(i);
-		if (lm != 2) d.ntx = static_cast<uint8_t>(k + 1u);
+		if (lm != 2) {
+			d.txi[k] = static_cast<uint16_t>(i);
+			d.txk[k] = RnSombras::TexClave(tw, sw, 2);
+			std::memcpy(d.txw[k], tw, sizeof(tw));
+			d.ntx = static_cast<uint8_t>(k + 1u);
+		}
 	}
 	return true;
 }
@@ -2333,7 +2362,7 @@ struct AnclaSeg {
 	VerL*                 ver   = nullptr;
 };
 struct CuentaAncla {
-	std::atomic<uint64_t> segs {0}, segs_ok {0}, draws_ok {0}, prep_ns {0}, vieja {0};
+	std::atomic<uint64_t> segs {0}, segs_ok {0}, draws_ok {0}, prep_ns {0}, vieja {0}, cache_ns {0};
 	std::atomic<uint64_t> mal[MotivosNN] {};
 	std::atomic<uint64_t> ubo[2] {}, rango[2] {}, ib[2] {}; // ([0] igual que al anotar, [1] CAMBIADO por el juego)
 };
@@ -2356,6 +2385,64 @@ void AnclaSoltar(void* p) {
 	AnclaSoltarGrabando(a);
 	AnclaSoltarFichas(a);
 	delete a;
+}
+// (12-11k) DIAGNOSTICO 'constantes y filas CAMBIADO 116357 de 116357' (log 20261211-122906-742): por dword del UBO que
+// cambia entre el anotar (entrada de 0xab57d0, ANTES de que el juego emita) y el ancla: su origen en la tabla del programa
+// (dato escalar ptr/off o fila de V#), cuantas veces, y la primera con sus valores. Dice si el juego escribe esas
+// constantes DENTRO de 0xab57d0 (el anotar leia las del fotograma anterior) o despues.
+struct UboDif {
+	std::atomic<uint64_t> n {0};
+	std::atomic<uint64_t> prog {0};
+	std::atomic<uint32_t> idx {0}, val0 {0}, val1 {0};
+	std::atomic<int32_t>  ptr {-9}, off {0};
+};
+constexpr uint32_t kUboDifN = 16;
+UboDif             g_ubo_dif[kUboDifN];
+std::atomic<uint64_t> g_ubo_dif_vs {0}, g_ubo_dif_ps {0};
+void UboOrigen(const EscenaPuraT::Prog& pr, uint32_t i, int32_t& ptr, int32_t& off) {
+	ptr = -1, off = -1;
+	for (uint32_t k = 0; k < pr.nd; ++k)
+		if (pr.d[k].ubo == i) return ptr = pr.d[k].ptr, off = pr.d[k].off, void();
+	for (uint32_t k = 0; k < pr.nv; ++k)
+		if (i >= pr.v[k].ubo && i < pr.v[k].ubo + (pr.v[k].fila != 0 ? (pr.v[k].bytes + 3u) / 4u : 4u))
+			return ptr = 100 + static_cast<int32_t>(pr.v[k].ptr) + (pr.v[k].fila != 0 ? 0 : 50), off = pr.v[k].off + 4 * static_cast<int32_t>(i - pr.v[k].ubo), void();
+}
+void NotaUboCambio(const Dib& d, const EscenaPuraT::Prog& PV, const EscenaPuraT::Prog& PP, const uint32_t* uvx, const uint32_t* uv0, uint16_t nuv,
+                   const uint32_t* upx, const uint32_t* up0, uint16_t nup) {
+	(void)d;
+	for (int vs = 1; vs >= 0; --vs) {
+		const EscenaPuraT::Prog& pr = vs ? PV : PP;
+		const uint32_t*          x  = vs ? uvx : upx;
+		const uint32_t*          o  = vs ? uv0 : up0;
+		const uint16_t           n  = vs ? nuv : nup;
+		bool                     hay = false;
+		for (uint32_t i = 0; i < n; ++i) {
+			if (x[i] == o[i]) continue;
+			hay = true;
+			int32_t ptr = 0, off = 0;
+			UboOrigen(pr, i, ptr, off);
+			const uint64_t clave = (pr.fnv & ~0xffffull) | i;
+			for (uint32_t s = 0; s < kUboDifN; ++s) {
+				UboDif&  e = g_ubo_dif[s];
+				uint64_t c = e.prog.load(std::memory_order_relaxed);
+				if (c == 0 && e.prog.compare_exchange_strong(c, clave)) {
+					e.idx = i, e.val0 = o[i], e.val1 = x[i], e.ptr = ptr, e.off = off, c = clave;
+				}
+				if (c == clave) {
+					e.n.fetch_add(1, std::memory_order_relaxed);
+					break;
+				}
+			}
+		}
+		if (hay) (vs ? g_ubo_dif_vs : g_ubo_dif_ps).fetch_add(1, std::memory_order_relaxed);
+	}
+}
+// (12-11k) KYTY_ESCENA_UBO_ANOTAR=1: las constantes del ANOTAR (todo lo demas del ancla). En VERIFICAR LIMPIO se alterna por
+// segmento sin env: la linea dice cual de las dos da 0 pixeles distintos.
+bool VerUboAnotar(const VerL* v);
+bool UboAnotar(const AnclaSeg* a) {
+	static const bool on = [] { const char* v = std::getenv("KYTY_ESCENA_UBO_ANOTAR"); return v != nullptr && v[0] == '1'; }();
+	return a->ver != nullptr ? VerUboAnotar(a->ver) : on;
 }
 // (hilo de render, EscenaPuraAntes) true: el segmento se ejecuta con lo releido; false: el emulador traduce el PM4.
 bool AnclaPrep(void* p) {
@@ -2391,7 +2478,10 @@ bool AnclaPrep(void* p) {
 		d.ib_a = ib, d.isz = isz;
 		if (d.cuenta != 0) {
 			uint64_t b = 0, o = 0;
-			if (ib == 0 || !PielPuraResolverCache(ib, (uint64_t {d.inicio} + d.cuenta) * isz, &b, &o) || b == 0 || o % isz != 0) {
+			const uint64_t tc = AhoraNs();
+			const bool     rc = ib != 0 && PielPuraResolverCache(ib, (uint64_t {d.inicio} + d.cuenta) * isz, &b, &o);
+			g_ac.cache_ns.fetch_add(AhoraNs() - tc, std::memory_order_relaxed);
+			if (!rc || b == 0 || o % isz != 0) {
 				if (b != 0) a->fichas.push_back(b);
 				m = NMalla, ok = false;
 				break;
@@ -2430,6 +2520,15 @@ bool AnclaPrep(void* p) {
 				if (PP.v[k].fila == 0 && PP.v[k].ubo < nup) upx[PP.v[k].ubo] = up0[PP.v[k].ubo];
 			const bool c = std::memcmp(uvx, uv0, 4u * nuv) != 0 || std::memcmp(upx, up0, 4u * nup) != 0;
 			g_ac.ubo[c ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+			if (c) NotaUboCambio(d, PV, PP, uvx, uv0, nuv, upx, up0, nup);
+			if (UboAnotar(a)) { // (12-11k) constantes del anotar (solo los desplazamientos de los flujos, del ancla)
+				std::memcpy(uvx, uv0, 4u * nuv), std::memcpy(upx, up0, 4u * nup);
+				for (uint32_t k = 0; k < PV.nv; ++k)
+					if (PV.v[k].fila == 0 && PV.v[k].ubo < nuv) uvx[PV.v[k].ubo] = d.uv[PV.v[k].ubo];
+				for (uint32_t k = 0; k < PP.nv; ++k)
+					if (PP.v[k].fila == 0 && PP.v[k].ubo < nup) upx[PP.v[k].ubo] = d.up[PP.v[k].ubo];
+				std::memcpy(d.uv, uvx, 4u * nuv), std::memcpy(d.up, upx, 4u * nup);
+			}
 		}
 		if (d.u_cpu == nullptr) {
 			m = NSinLista, ok = false;
@@ -2523,9 +2622,13 @@ struct VerL {
 	std::atomic<int> refs {2};
 	std::atomic<bool> pre_ok {false}, post_ok {false};
 	uint64_t         pares[4] {};
+	bool             ubo_anotar = false; // (12-11k) este segmento con las constantes del ANOTAR (si no, las del ancla)
 };
+bool VerUboAnotar(const VerL* v) { return v->ubo_anotar; }
 std::atomic<bool>     g_ver_ocupada {false};
 std::atomic<uint64_t> g_vl_n {0}, g_vl_px {0}, g_vl_dif[kVerT] {}, g_vl_fallo {0};
+// (12-11k) [0] segmentos con constantes del ancla, [1] con las del anotar: comparados y con algun pixel distinto
+std::atomic<uint64_t> g_vl_modo_n[2] {}, g_vl_modo_mal[2] {}, g_vl_seq {0};
 std::atomic<bool>     g_vl_dicho {false};
 char                  g_vl_txt[768] {};
 void VerLiberar(VerL* v) {
@@ -2537,9 +2640,15 @@ void VerLiberar(VerL* v) {
 	delete v;
 	g_ver_ocupada.store(false, std::memory_order_release);
 }
+void VerComparar(VerL* v);
+// (12-11k) picos de 44-48 ms del log 20261211-122906-742: la comparacion (decenas de millones de pixeles) y la liberacion
+// de ~500 MB se hacian en el hilo que recicla la lista (render). Ahora en un hilo aparte (solo VERIFICAR, desarrollo).
 void VerSoltar(void* p) {
 	auto* v = static_cast<VerL*>(p);
 	if (v->refs.fetch_sub(1, std::memory_order_acq_rel) > 1) return;
+	std::thread([v] { VerComparar(v); }).detach();
+}
+void VerComparar(VerL* v) {
 	if (v->pre_ok.load(std::memory_order_acquire) && v->post_ok.load(std::memory_order_acquire)) {
 		auto al = RnEnvio::g_dev.allocator;
 		(void)vmaInvalidateAllocation(al, v->ba[0], 0, VK_WHOLE_SIZE);
@@ -2574,6 +2683,8 @@ void VerSoltar(void* p) {
 			px += n;
 			if (dif != 0) g_vl_dif[t].fetch_add(dif, std::memory_order_relaxed), mal = true;
 		}
+		g_vl_modo_n[v->ubo_anotar ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+		if (mal) g_vl_modo_mal[v->ubo_anotar ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
 		if (mal) // (como la verificacion de siempre: sus pares al juego el resto de la sesion)
 			for (uint32_t w = 0; w < 4; ++w) g_negra[w].fetch_or(v->pares[w], std::memory_order_relaxed);
 		g_vl_px.fetch_add(px, std::memory_order_relaxed);
@@ -2738,6 +2849,7 @@ void VerificarLimpio(const Pase& ps, const Dib* dib, uint64_t i, uint64_t j, uin
 	VerL* v = VerNueva(ps);
 	if (v == nullptr) return g_vl_fallo.fetch_add(1, std::memory_order_relaxed), void();
 	for (uint64_t k = i; k < j; ++k) v->pares[dib[k].par >> 6u] |= uint64_t {1} << (dib[k].par & 63u);
+	v->ubo_anotar = (g_vl_seq.fetch_add(1, std::memory_order_relaxed) & 1u) != 0; // (12-11k: alterna, mismos pases)
 	RnEnvio::Lista* lp = RnEnvio::Abrir("escena-pura-ver", true);
 	RnEnvio::Lista* lq = RnEnvio::Abrir("escena-pura-ver", true);
 	if (lp == nullptr || lq == nullptr) {
@@ -2895,12 +3007,28 @@ void InformeN() {
 		            U(EscenaPuraReg::g_antes_dst), U(EscenaPuraReg::g_antes_ahora), U(EscenaPuraReg::g_antes_prep));
 		for (uint32_t i = 0; i < MotivosNN; ++i)
 			if (g_ac.mal[i].load() != 0) std::printf(" %s %llu", kMotivoN[i], U(g_ac.mal[i]));
-		std::printf(" | T# cambiado tras anotar %llu\n", U(g_tex_por[7]));
+		std::printf(" | T# cambiado tras anotar %llu (palabras w0..7:", U(g_tex_por[7]));
+		for (uint32_t w = 0; w < 8; ++w) std::printf(" %llu", U(g_txw_mask[w]));
+		std::printf(") mismo T# en otro hueco de g_tex %llu%s%s\n", U(g_tex_hueco), g_txw_dicho.load() ? " | primero: " : "", g_txw_dicho.load() ? g_txw_txt : "");
+		std::printf("[escena-pura] (12-11k) COSTE del ancla por segmento: total %.1f us = ObtainBuffer (indices %.1f + flujos %.1f, solo hilo de "
+		            "render) + relectura/Describir/UBO %.1f | constantes CAMBIADAS: draws con VS %llu, con PS %llu | por dword (prog:dword "
+		            "origen[ptr/off] veces primero anotar->ancla):",
+		            static_cast<double>(g_ac.prep_ns.load()) / 1e3 / sg, static_cast<double>(g_ac.cache_ns.load()) / 1e3 / sg,
+		            static_cast<double>(g_cache_ns_vb.load()) / 1e3 / sg,
+		            static_cast<double>(g_ac.prep_ns.load() - g_ac.cache_ns.load() - std::min(g_ac.prep_ns.load(), g_cache_ns_vb.load())) / 1e3 / sg,
+		            U(g_ubo_dif_vs), U(g_ubo_dif_ps));
+		for (const UboDif& e: g_ubo_dif)
+			if (e.prog.load() != 0)
+				std::printf(" %012llx:%u [%d/0x%x] %llu %08x->%08x |", static_cast<unsigned long long>(e.prog.load() >> 16u), e.idx.load(), e.ptr.load(),
+				            static_cast<unsigned>(e.off.load()), U(e.n), e.val0.load(), e.val1.load());
+		std::printf("\n");
 		if (g_verif_on) {
 			std::printf("[escena-pura] (12-11j) VERIFICAR LIMPIO segmentos comparados %llu (%llu pixeles), fallidos %llu: DISTINTOS",
 			            U(g_vl_n), U(g_vl_px), U(g_vl_fallo));
 			for (uint32_t t = 0; t < kVerT; ++t) std::printf(" %s %llu", kVerTN[t], U(g_vl_dif[t]));
-			std::printf(" (tiene que ser 0)%s%s\n", g_vl_dicho.load() ? " | primera: " : "", g_vl_dicho.load() ? g_vl_txt : "");
+			std::printf(" (tiene que ser 0) | (12-11k) segmentos con constantes del ANCLA %llu (con diferencias %llu), del ANOTAR %llu (con "
+			            "diferencias %llu)%s%s\n", U(g_vl_modo_n[0]), U(g_vl_modo_mal[0]), U(g_vl_modo_n[1]), U(g_vl_modo_mal[1]),
+			            g_vl_dicho.load() ? " | primera: " : "", g_vl_dicho.load() ? g_vl_txt : "");
 		}
 	}
 	if (g_verif_on && !Limpio())
