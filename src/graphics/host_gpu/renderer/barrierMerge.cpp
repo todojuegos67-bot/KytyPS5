@@ -64,6 +64,7 @@ inline void NoteBarrier(VkCommandBuffer command, bool full) {
 }
 
 std::atomic<uint64_t> g_seen {0}, g_full {0}, g_dropped {0}, g_coalesced {0};
+std::atomic<uint64_t> g_lazy_narrowed {0}, g_lazy_flushed {0}; // KYTY_BARRIER_LAZY_DST
 
 void Report() {
 	// The clock is read once every 4096 barriers.
@@ -85,6 +86,8 @@ void Report() {
 		             "[barrier-merge] %.1f s: %.0f/s barriers, %.0f/s full, %.0f/s left out, %.0f/s coalesced\n", s,
 		             static_cast<double>(seen) / s, static_cast<double>(full) / s,
 		             static_cast<double>(dropped) / s, static_cast<double>(coalesced) / s);
+		std::fprintf(stderr, "[barrier-merge] lazy dst: %.0f/s barriers narrowed to COMPUTE_SHADER, %.0f/s full scopes recorded later\n",
+		             static_cast<double>(g_lazy_narrowed.exchange(0)) / s, static_cast<double>(g_lazy_flushed.exchange(0)) / s);
 	}
 }
 
@@ -229,7 +232,34 @@ struct PendingGroup {
 	uint32_t              image_count = 0;
 	uint32_t              calls       = 0;
 	std::array<VkImageMemoryBarrier2, MaxImages> images {};
+	// KYTY_BARRIER_LAZY_DST: a memory-only group recorded right before a vkCmdDispatch goes out with
+	// dst = COMPUTE_SHADER only; the group as it was (its whole dst scope) stays here and is recorded
+	// before the first command that is not a direct dispatch (or at the end of the command buffer).
+	bool                  residual        = false;
+	VkPipelineStageFlags2 res_src_stage   = 0;
+	VkPipelineStageFlags2 res_dst_stage   = 0;
+	VkAccessFlags2        res_src_access  = 0;
+	VkAccessFlags2        res_dst_access  = 0;
 };
+
+inline bool Busy(const PendingGroup& group) {
+	return group.active || group.residual;
+}
+
+// KYTY_BARRIER_LAZY_DST (default on, =0 off). Every barrier is still recorded with its own scopes,
+// only later (after the direct dispatches that follow it, which then sit in its src scope too: more
+// order, never less); those dispatches get a COMPUTE_SHADER-only barrier with the same src scope
+// right away. Nothing that is not a compute dispatch ever runs before the full barrier.
+bool LazyDstEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_BARRIER_LAZY_DST");
+		const bool  on    = value == nullptr || value[0] != '0';
+		if (on) std::fprintf(stderr, "[barrier-merge] lazy dst: dispatch-to-dispatch barriers name COMPUTE_SHADER only (KYTY_BARRIER_LAZY_DST)\n");
+		return on;
+	}();
+	return enabled;
+}
+
 constexpr size_t                           PendingSlotCount = 64;
 std::mutex                                 g_pending_mutex;
 std::array<PendingGroup, PendingSlotCount> g_pending {};
@@ -287,14 +317,68 @@ void RecordGroup(PendingGroup& group) {
 	group.dst_access  = 0;
 	group.image_count = 0;
 	group.calls       = 0;
-	g_pending_active.fetch_sub(1, std::memory_order_release);
+	if (!group.residual) g_pending_active.fetch_sub(1, std::memory_order_release);
+}
+
+// g_pending_mutex held. Records the held-back full scope (KYTY_BARRIER_LAZY_DST).
+void RecordResidual(PendingGroup& group) {
+	if (!group.residual) return;
+	VkMemoryBarrier2 memory {};
+	memory.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+	memory.srcStageMask  = group.res_src_stage;
+	memory.srcAccessMask = group.res_src_access;
+	memory.dstStageMask  = group.res_dst_stage;
+	memory.dstAccessMask = group.res_dst_access;
+	VkDependencyInfo info {};
+	info.sType              = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+	info.memoryBarrierCount = 1;
+	info.pMemoryBarriers    = &memory;
+	GapTimed(group.command, BarrierCat2(&info), nullptr,
+	         [&] { (g_barrier2 != nullptr ? g_barrier2 : g_barrier2_khr)(group.command, &info); });
+	group.residual       = false;
+	group.res_src_stage  = 0;
+	group.res_dst_stage  = 0;
+	group.res_src_access = 0;
+	group.res_dst_access = 0;
+	g_lazy_flushed.fetch_add(1, std::memory_order_relaxed);
+	if (!group.active) g_pending_active.fetch_sub(1, std::memory_order_release);
+}
+
+// g_pending_mutex held. The group goes out now with dst = COMPUTE_SHADER; its whole scope joins
+// the residual. Before a direct dispatch only.
+void RecordGroupNarrow(PendingGroup& group) {
+	constexpr VkPipelineStageFlags2 Cs = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+	constexpr VkAccessFlags2 CsAccess  = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+	                                    VK_ACCESS_2_UNIFORM_READ_BIT;
+	if (!group.active) return;
+	if (group.image_count != 0 || !group.has_memory || (group.dst_stage & ~Cs) == 0) {
+		RecordGroup(group); // a layout transition, or nothing to narrow
+		return;
+	}
+	VkAccessFlags2 dst_access = group.dst_access & (CsAccess | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+	                                                VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+	                                                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+	if ((group.dst_access & VK_ACCESS_2_MEMORY_READ_BIT) != 0) dst_access |= VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_UNIFORM_READ_BIT;
+	if ((group.dst_access & VK_ACCESS_2_MEMORY_WRITE_BIT) != 0) dst_access |= VK_ACCESS_2_SHADER_WRITE_BIT;
+	const bool had_residual = group.residual;
+	group.residual = true;
+	group.res_src_stage |= group.src_stage;
+	group.res_dst_stage |= group.dst_stage;
+	group.res_src_access |= group.src_access;
+	group.res_dst_access |= group.dst_access;
+	(void)had_residual;
+	// The narrowed barrier: same src scope, dst = the dispatch's own stage.
+	group.dst_stage  = Cs;
+	group.dst_access = dst_access;
+	g_lazy_narrowed.fetch_add(1, std::memory_order_relaxed);
+	RecordGroup(group); // residual is set: the slot stays held
 }
 
 // g_pending_mutex held.
 inline void Activate(PendingGroup& group) {
 	if (!group.active) {
 		group.active = true;
-		g_pending_active.fetch_add(1, std::memory_order_release);
+		if (!group.residual) g_pending_active.fetch_add(1, std::memory_order_release);
 	}
 }
 inline void AddMemory(PendingGroup& group, VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
@@ -318,6 +402,7 @@ inline void AddImage(PendingGroup& group, const VkImageMemoryBarrier2& image) {
 	}
 	if (repeated) {
 		// A second transition of the same image (or a full list): the group so far goes first.
+		RecordResidual(group);
 		RecordGroup(group);
 	}
 	Activate(group);
@@ -326,12 +411,19 @@ inline void AddImage(PendingGroup& group, const VkImageMemoryBarrier2& image) {
 
 // Before a command that is not a barrier (or a barrier that is recorded at once): the command
 // buffer's group is recorded first. discard: the command buffer starts over (begin, reset).
-inline void RecordPendingBefore(VkCommandBuffer command, bool discard) {
+// next: 1 = the command is a direct vkCmdDispatch/vkCmdDispatchBase (KYTY_BARRIER_LAZY_DST).
+inline void RecordPendingBefore(VkCommandBuffer command, bool discard, int next = 0) {
 	if (g_pending_active.load(std::memory_order_acquire) == 0) return;
 	std::lock_guard lock(g_pending_mutex);
 	auto&           group = PendingOf(command);
-	if (group.command != command || !group.active) return;
+	if (group.command != command || !Busy(group)) return;
 	if (discard) {
+		if (Busy(group)) g_pending_active.fetch_sub(1, std::memory_order_release);
+		group.residual       = false;
+		group.res_src_stage  = 0;
+		group.res_dst_stage  = 0;
+		group.res_src_access = 0;
+		group.res_dst_access = 0;
 		group.active      = false;
 		group.has_memory  = false;
 		group.src_stage   = 0;
@@ -340,9 +432,26 @@ inline void RecordPendingBefore(VkCommandBuffer command, bool discard) {
 		group.dst_access  = 0;
 		group.image_count = 0;
 		group.calls       = 0;
-		g_pending_active.fetch_sub(1, std::memory_order_release);
 		return;
 	}
+	if (next == 1 && LazyDstEnabled()) {
+		RecordGroupNarrow(group);
+		return;
+	}
+	if (group.active && group.residual) {
+		// One barrier: the held-back scope joins the group (a superset of both).
+		AddMemory(group, group.res_src_stage, group.res_src_access, group.res_dst_stage, group.res_dst_access);
+		group.residual       = false;
+		group.res_src_stage  = 0;
+		group.res_dst_stage  = 0;
+		group.res_src_access = 0;
+		group.res_dst_access = 0;
+		g_lazy_flushed.fetch_add(1, std::memory_order_relaxed);
+		group.calls++;
+		RecordGroup(group);
+		return;
+	}
+	RecordResidual(group);
 	RecordGroup(group);
 }
 
@@ -355,7 +464,7 @@ constexpr uint64_t HostAccessBits = VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST
 inline PendingGroup* ClaimGroup(VkCommandBuffer command) {
 	auto& group = PendingOf(command);
 	if (group.command != command) {
-		if (group.active) return nullptr;
+		if (Busy(group)) return nullptr;
 		group.command = command;
 	}
 	return &group;
@@ -384,6 +493,7 @@ bool Coalesce1(VkCommandBuffer command, VkPipelineStageFlags src, VkPipelineStag
 	auto*           group = ClaimGroup(command);
 	if (group == nullptr) return false;
 	if (!eligible) {
+		RecordResidual(*group);
 		RecordGroup(*group);
 		return false;
 	}
@@ -437,6 +547,7 @@ bool Coalesce2(VkCommandBuffer command, const VkDependencyInfo* info) {
 	auto*           group = ClaimGroup(command);
 	if (group == nullptr) return false;
 	if (!eligible) {
+		RecordResidual(*group);
 		RecordGroup(*group);
 		return false;
 	}
@@ -527,7 +638,11 @@ struct Hook<Id, R(VKAPI_PTR*)(VkCommandBuffer, A...)> {
 	static R VKAPI_PTR Call(VkCommandBuffer command, A... args) {
 		// KYTY_BARRIER_COALESCE: the barriers held back for this command buffer come first
 		// (hooks 0 and 2, begin and reset: the command buffer starts over, nothing to record).
-		RecordPendingBefore(command, Id == 0 || Id == 2);
+		// KYTY_BARRIER_LAZY_DST: a timestamp orders no memory; it does not end a group (the profilers'
+		// timestamps around every dispatch would otherwise keep the narrowing off while measuring).
+		if (!((Id >= 50 && Id <= 52) && CoalesceActive() && LazyDstEnabled())) {
+			RecordPendingBefore(command, Id == 0 || Id == 2, (Id == 14 || Id == 15) ? 1 : 0);
+		}
 		NoteCommand(command);
 		if constexpr (Id == 0 || Id == 1 || GapCatOf(Id) != PassCost::Gap::CatCount) {
 			if (GapOn()) {
