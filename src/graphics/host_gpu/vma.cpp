@@ -1323,7 +1323,7 @@ bool GraphicContext::BindSparseBufferZeroed(vk::Buffer buffer, uint64_t offset, 
 	} else {
 		std::scoped_lock lock(g_zero_fill_mutex);
 		if (!g_zero_fills.empty()) {
-			WaitSparseBinds();
+			WaitSparseFences(); // no DrainSparseGates aqui: ya tenemos g_zero_fill_mutex (std::mutex no recursivo -> bloqueo/cierre)
 			for (const auto& fill: g_zero_fills) {
 				(void)device.waitForFences(1, &fill.fence, VK_TRUE, UINT64_MAX);
 				DestroyZeroFill(device, fill);
