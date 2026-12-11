@@ -106,7 +106,9 @@ language, cheats), **Shaders** (precompile, optionally on the efficiency cores o
 export shader hints), **Advanced** (performance overlay, red-zone protection, safe GPU mode, the graphics card on a
 PC with more than one, extra command-line options, the launcher's language, the logs folder) and **Experimental** (options still being tried out, each with
 the issue that collects how it goes: a 30 fps lock, direct presentation for VRR displays, keep memory resident,
-AMD Anti-Lag, parallel translation by mode 4 or the weave). It remembers the settings (`launcher-settings.json`) and needs nothing installed (.NET
+AMD Anti-Lag, parallel translation by mode 4 or the weave, and with the weave the render thread's processor core reserved
+while the game runs: `kyty_core_reserve.exe`, which Windows asks to run as administrator at each start of the game (not in a start from Steam or a shortcut) and
+which installs nothing). It remembers the settings (`launcher-settings.json`) and needs nothing installed (.NET
 Framework 4.7.2, part of Windows 10 and 11). Windows may ask before its first start ("More info", "Run anyway"):
 it is not signed. The earlier PowerShell window (`launcher.ps1`) still works.
 `KytyLauncher.exe --play` starts the game right away with the launcher's settings, without its window: for a

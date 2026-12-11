@@ -70,9 +70,10 @@ partial class MainWindow : Window {
 	// The Sharpening row's value for each upscaler ("0" to "0.9"), and the upscaler whose value it shows.
 	string dlssSharpness = "0", fsrSharpness = "0.6", sharpnessShown = "";
 	CheckBox fullscreen, aspect, wideBars, hdr, fps120, vsync, lowLatency, fsr, cheats, redzone, safeGpu, ecores, presentDirect, vrrFlips,
-		antiLag, keepResident, fps30, mode4, weave, padSpeaker, reopenLauncher, keyboardPrompts;
+		antiLag, keepResident, fps30, mode4, weave, reserveCore, padSpeaker, reopenLauncher, keyboardPrompts;
 	TextBlock mode4Desc; // (what it does, or why it is not offered: UpdateMode4)
 	TextBlock weaveDesc; // (the same for the weave: UpdateWeave)
+	TextBlock reserveDesc; // (and for the core reservation: UpdateReserve)
 	TextBlock renderNote, outputNote, upscalerNote, frameGenNote, streamlineText, cheatState, bannerTitle, bannerLine, storeLine;
 	Image banner;
 	Border bannerFallback;
@@ -931,6 +932,11 @@ partial class MainWindow : Window {
 		// (Mode 4 off again: the weave on, the emulator's default, where it is offered.)
 		mode4.Unchecked += (s, e) => { if (!building && weave.IsEnabled) weave.IsChecked = true; };
 		weave.Checked += (s, e) => mode4.IsChecked = false;
+		// The core reservation under the weave, which it works with: offered while the weave is on (ReserveCore.cs).
+		var reserveGate    = commands.ReserveGate;
+		var reserveOffered = reserveGate == ReserveCore.Gate.Available;
+		reserveCore = Switch(S.Bool("reserve_core") && reserveOffered, reserveOffered);
+		reserveDesc = Desc(ReserveCore.Description(reserveGate));
 		return Page("experimental.title",
 			Desc(T("experimental.intro")),
 			Section("experimental.framerate"),
@@ -951,7 +957,8 @@ partial class MainWindow : Window {
 			Row("mode4", mode4, mode4Desc),
 			Row(null, Feedback(335)),
 			Row("weave", weave, weaveDesc),
-			Row(null, Feedback(358)));
+			Row(null, Feedback(358)),
+			Row("reserve", reserveCore, reserveDesc));
 	}
 
 	TextBlock Feedback(int issue) {
@@ -974,6 +981,7 @@ partial class MainWindow : Window {
 		ReadForm();
 		UpdateMode4();
 		UpdateWeave();
+		UpdateReserve();
 		UpdateSummary();
 	}
 
@@ -1004,6 +1012,20 @@ partial class MainWindow : Window {
 			building = false;
 		}
 		weaveDesc.Text = Weave.Description(verdict);
+	}
+
+	// The core reservation's gate again after a change (the weave's switch turns it on and off), as UpdateMode4.
+	void UpdateReserve() {
+		if (reserveCore == null || reserveDesc == null) return;
+		var gate = commands.ReserveGate;
+		var offered = gate == ReserveCore.Gate.Available;
+		if (reserveCore.IsEnabled != offered) {
+			building = true; // (no Changed from the switch set here)
+			reserveCore.IsChecked = S.Bool("reserve_core") && offered;
+			reserveCore.IsEnabled = offered;
+			building = false;
+		}
+		reserveDesc.Text = ReserveCore.Description(gate);
 	}
 
 	// The Sharpening row's value back to the upscaler it shows (the other's stays as it was).
@@ -1061,6 +1083,7 @@ partial class MainWindow : Window {
 		// (Not offered here: the saved choice kept; Play gates it.)
 		if (mode4.IsEnabled) S.Set("mode4", mode4.IsChecked == true);
 		if (weave.IsEnabled) S.Set("weave", weave.IsChecked == true);
+		if (reserveCore.IsEnabled) S.Set("reserve_core", reserveCore.IsChecked == true);
 		S.Save();
 	}
 
@@ -1098,6 +1121,7 @@ partial class MainWindow : Window {
 		if (S.Bool("keep_resident")) options.Add(T("summary.keepResident"));
 		if (commands.Mode4On) options.Add(T("summary.mode4"));
 		if (Weave.Set(S.Bool("weave"), commands.WeaveVerdict, commands.Mode4On) != null) options.Add(T("summary.weaveOff"));
+		if (commands.ReserveOn) options.Add(T("summary.reserve"));
 		if (!S.Bool("pad_speaker")) options.Add(T("summary.padSpeakerOff"));
 		if (S.Str("extra_args").Length != 0) options.Add(T("summary.extra"));
 

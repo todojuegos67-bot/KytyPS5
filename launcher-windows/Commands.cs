@@ -56,6 +56,23 @@ sealed class Commands {
 	// The Experimental page's weave: on, offered on this PC, and no mode 4 sent (the emulator runs one of the two, mode 4
 	// first; the page keeps one on, and this keeps a settings file with both on to what the emulator would run).
 	public bool WeaveOn { get { return Weave.On(S.Bool("weave"), WeaveVerdict, Mode4On); } }
+	// The weave keeps a core for its render thread (src/local/local-platform.cpp RenderCoreChoice): KYTY_RENDER_CORE set
+	// to a CPU or auto; or unset with no KYTY_RENDER_CPUS, which run-windows.ps1 sets itself on a CPU with efficiency cores
+	// (it places the render thread on the performance cores, and then no core is kept).
+	public bool KeepsCore {
+		get {
+			var variables = GameVariables();
+			var core = variables("KYTY_RENDER_CORE");
+			if (!string.IsNullOrEmpty(core)) return core != "off" && core != "0";
+			return string.IsNullOrEmpty(variables("KYTY_RENDER_CPUS")) && context.EfficiencyMask == 0;
+		}
+	}
+	// The Experimental page's core reservation (ReserveCore.cs): its gate, with the weave as Play would send it; and on
+	// and offered, when Play starts its helper before the game.
+	public ReserveCore.Gate ReserveGate {
+		get { return ReserveCore.Check(WeaveOn, KeepsCore, ReserveCore.Helper(context.EmulatorExe)); }
+	}
+	public bool ReserveOn { get { return S.Bool("reserve_core") && ReserveGate == ReserveCore.Gate.Available; } }
 	// FSR 3 upscaling, built into the emulator: any graphics card.
 	public bool FsrUpscaler { get { return S.Str("upscaler") == "fsr"; } }
 
@@ -94,6 +111,9 @@ sealed class Commands {
 		var size = S.Str("resolution").Split('x');
 		var arguments = new List<string> { "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", Quote(Path.Combine(context.Root, "run-windows.ps1")) };
 		if (!direct) arguments.Add("-Prompt");
+		// (The core reservation, Experimental: run-windows.ps1 starts its helper with Windows' prompt before the game. Not
+		// in a direct start, where nobody may be at the keyboard to answer it.)
+		if (ReserveOn && !direct) arguments.Add("-ReserveCore");
 		arguments.AddRange(new[] { "-Follow", "-Width", size[0], "-Height", size.Length > 1 ? size[1] : "1080", "-Language", Number(S.Int("language")) });
 		var ratio = S.Str("ratio");
 		var wide = ratio == "21:9" || ratio == "32:9";

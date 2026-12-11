@@ -2,8 +2,8 @@
 // The Windows launcher's weave switch (launcher-windows/Weave.cs): on by default, as the emulator's, kept in
 // launcher-settings.json, offered only where the emulator would not stand the weave down (its own gate: KYTY_WEAVE=0,
 // mode 4, the performance cores, the switches it needs), KYTY_WEAVE=0 in Play's command only when off, offered and no
-// mode 4 is sent (a Command-line options' -Set pair winning), its memory figure stated, its text in English and Chinese.
-// The repository's folder is the argument.
+// mode 4 is sent (a Command-line options' -Set pair winning), its memory figure stated, its text in English and Chinese;
+// and where the weave keeps a core for the core reservation (Commands.KeepsCore). The repository's folder is the argument.
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -26,6 +26,12 @@ static class LauncherWeaveTests {
 	static Weave.Verdict Gate(ulong ram, uint performance, uint logical, params string[] pairs) {
 		var variable = Variables(pairs);
 		return Weave.Check(Mode4.Check(ram, performance, variable), performance, logical, variable);
+	}
+	// Whether the weave keeps a core (Commands.KeepsCore) with these Command-line options.
+	static bool KeepsCore(string root, string extra) {
+		var settings = new Settings(Path.Combine(root, "core-" + Guid.NewGuid().ToString("N") + ".json"));
+		settings.Set("extra_args", extra);
+		return new Commands(new LauncherContext(root, settings, 16 * GiB, 16)).KeepsCore;
 	}
 	// Play's -Set pairs (Commands.PlayCommand) on a PC with this memory and these performance cores.
 	static List<string> PlaySets(string root, bool mode4, bool weave, string extra, ulong ram, int cpus) {
@@ -124,9 +130,18 @@ static class LauncherWeaveTests {
 			      "the options' pair does not beat the environment");
 			Environment.SetEnvironmentVariable("KYTY_SCOUT", null);
 
+			// The core the weave keeps (Commands.KeepsCore): by default; not with KYTY_RENDER_CPUS or KYTY_RENDER_CORE off or
+			// 0 in the options; with KYTY_RENDER_CORE a CPU, KYTY_RENDER_CPUS or not.
+			Check(KeepsCore(root, ""), "no core kept by default");
+			Check(!KeepsCore(root, "-Set KYTY_RENDER_CPUS=2,3,4"), "a core kept with KYTY_RENDER_CPUS");
+			Check(!KeepsCore(root, "-Set KYTY_RENDER_CORE=off"), "a core kept with KYTY_RENDER_CORE=off");
+			Check(!KeepsCore(root, "-Set KYTY_RENDER_CORE=0"), "a core kept with KYTY_RENDER_CORE=0");
+			Check(KeepsCore(root, "-Set KYTY_RENDER_CORE=4,KYTY_RENDER_CPUS=2,3,4"), "no core kept with KYTY_RENDER_CORE=4");
+
 			// The text: what it does with the memory figure, or why it is not offered, in English and Chinese, the Chinese
 			// its own (T falls back to English for a key Chinese lacks).
-			var keys    = new[] { "weave", "weave.desc", "weave.mode4", "weave.fewCores", "weave.needs", "summary.weaveOff" };
+			var keys    = new[] { "weave", "weave.desc", "weave.mode4", "weave.fewCores", "weave.needs", "summary.weaveOff",
+			                      "reserve.noCore" };
 			Strings.Language = UiLanguage.English;
 			var english = keys.ToDictionary(k => k, k => Strings.T(k));
 			foreach (var key in keys) Check(english[key] != key, "English: " + key + " missing");

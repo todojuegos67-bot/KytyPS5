@@ -8,7 +8,7 @@ if (!$compiler) { throw 'Visual Studio C# compiler not found.' }
 $out = Join-Path $root '_Build/launcher-weave-tests'
 New-Item -ItemType Directory -Force $out | Out-Null
 $exe = Join-Path $out 'LauncherWeaveTests.exe'
-$sources = @('Weave.cs', 'Mode4.cs', 'Settings.cs', 'Strings.cs', 'Commands.cs', 'Platform.cs', 'Game.cs', 'KeyboardPrompts.cs',
+$sources = @('Weave.cs', 'ReserveCore.cs', 'Mode4.cs', 'Settings.cs', 'Strings.cs', 'Commands.cs', 'Platform.cs', 'Game.cs', 'KeyboardPrompts.cs',
 	'KeyboardLayout.cs', 'PromptTexture.cs', 'PageMarks.cs') | ForEach-Object { Join-Path $root "launcher-windows/$_" }
 $arguments = @('/nologo', '/target:exe', '/r:System.Drawing.dll', '/r:System.Web.Extensions.dll', "/out:$exe") + $sources +
 	@((Join-Path $PSScriptRoot 'LauncherWeaveTests.cs'))
