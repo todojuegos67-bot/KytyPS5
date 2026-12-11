@@ -3190,9 +3190,14 @@ uint64_t BufferCache::StartSrtReadback(uint64_t vaddr, uint64_t size) {
 	if (!GuestGpu::IsGpuThread() || size == 0 || !GuestRange {vaddr, size}.Valid()) {
 		return 0;
 	}
+	// [srt-wait] desglose: which path produced the tick and whether this call submitted it
+	// (the download sat in the open command buffer) or it was already submitted.
 	const auto flushed = [this](uint64_t tick) {
 		if (tick >= m_scheduler.CurrentTick()) {
 			(KYTY_SUBMIT_REASON(), m_scheduler.Flush());
+			g_srt_readback_site |= SrtSiteFlushedHere;
+		} else {
+			g_srt_readback_site |= SrtSiteAlreadySubmitted;
 		}
 		return tick;
 	};
@@ -3206,6 +3211,7 @@ uint64_t BufferCache::StartSrtReadback(uint64_t vaddr, uint64_t size) {
 		// readback is left to the ordinary (waiting) path: its caller publishes it.
 		if (downloading && FindCopyReadback(vaddr, size) == 0 && m_last_async_download_tick != 0 &&
 		    !m_scheduler.IsFree(m_last_async_download_tick)) {
+			g_srt_readback_site |= SrtSiteDownloading;
 			return flushed(m_last_async_download_tick);
 		}
 		return 0;
@@ -3215,6 +3221,7 @@ uint64_t BufferCache::StartSrtReadback(uint64_t vaddr, uint64_t size) {
 		// Its bytes live in guest memory: they are current once the writes recorded so far land.
 		if (const auto found = m_shared_write_ticks.find(buffer.CpuAddress());
 		    found != m_shared_write_ticks.end() && !m_scheduler.IsFree(found->second)) {
+			g_srt_readback_site |= SrtSiteShared;
 			return flushed(found->second);
 		}
 		return 0;
@@ -3230,8 +3237,11 @@ uint64_t BufferCache::StartSrtReadback(uint64_t vaddr, uint64_t size) {
 		CompleteCopyReadback(tick);
 		return 0;
 	}
+	g_srt_readback_site |= SrtSiteNewDownload;
 	return flushed(tick);
 }
+
+thread_local uint32_t g_srt_readback_site = 0;
 
 // Runs on the GPU thread. Returns 0 when the access may proceed, or (asynchronous readback only)
 // the tick whose download publication the caller must wait for before asking again.

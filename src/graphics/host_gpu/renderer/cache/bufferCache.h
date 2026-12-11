@@ -51,6 +51,18 @@ inline constexpr BufferId NULL_BUFFER_ID {0};
 struct ReadbackCauseSample; // bufferCache.cpp (KYTY_READBACK_CAUSE)
 struct ExactVerifySample;   // bufferCache.cpp (KYTY_EXACT_WRITE_RANGES_VERIFY)
 
+// [srt-wait] desglose (GPU thread): bits StartSrtReadback / the SRT early read set for the
+// dispatch being deferred; PipelineCache::BeginSrtDefer clears them.
+enum : uint32_t {
+	SrtSiteNewDownload      = 1u << 0, // GPU-dirty bytes: a new download recorded
+	SrtSiteDownloading      = 1u << 1, // bytes already downloading (another read started it)
+	SrtSiteShared           = 1u << 2, // shared buffer: waits for its writers
+	SrtSiteEarlyCopy        = 1u << 3, // KYTY_SRT_EARLY_READBACK copy not landed yet
+	SrtSiteFlushedHere      = 1u << 4, // the tick was in the open command buffer: submitted now
+	SrtSiteAlreadySubmitted = 1u << 5, // the tick had already been submitted
+};
+extern thread_local uint32_t g_srt_readback_site;
+
 class BufferCache {
 public:
 	// Buffers unregistered so far (a join retires the buffers it absorbs; unmaps and the collector

@@ -116,6 +116,8 @@ std::filesystem::path GetRealFilename(const std::string& mounted_file_name); // 
 
 namespace Libs::Graphics {
 
+extern thread_local uint32_t g_srt_readback_site; // bufferCache.cpp ([srt-wait] desglose)
+
 namespace {
 // v440 M3: set by the PipelineCache from the device (GraphicContext::ray_tracing_pipeline_enabled).
 std::atomic<bool> g_rt_callables_device {false};
@@ -1100,6 +1102,7 @@ bool SrtEarlyRead(uint64_t address, std::span<uint32_t> values) {
 		t_srt_defer_tick = std::max(t_srt_defer_tick, wait_tick);
 		t_srt_defer_reads++;
 		t_srt_early_wait = true;
+		g_srt_readback_site |= 1u << 3; // SrtSiteEarlyCopy
 		return false;
 	}
 	return result == 1;
@@ -8047,6 +8050,7 @@ void PipelineCache::BeginSrtDefer(bool allowed) {
 	t_srt_defer_allowed = allowed;
 	t_srt_defer_tick    = 0;
 	t_srt_defer_reads   = 0;
+	g_srt_readback_site = 0;
 }
 
 uint64_t PipelineCache::EndSrtDefer() {
