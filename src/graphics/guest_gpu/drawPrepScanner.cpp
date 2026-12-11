@@ -37,7 +37,8 @@ namespace RunPrep {
 bool Enabled() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_RENDER_MT");
-		return value != nullptr && value[0] >= '1' && value[0] <= '9' && DrawPrep::Enabled() &&
+		// On by default (0 differences verified in game); KYTY_RENDER_MT=0 turns it off.
+		return (value == nullptr || (value[0] >= '1' && value[0] <= '9')) && DrawPrep::Enabled() &&
 		       DispatchRunsEnabled();
 	}();
 	return enabled;
