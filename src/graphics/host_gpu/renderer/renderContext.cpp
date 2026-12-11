@@ -450,7 +450,17 @@ bool RenderContext::CanServeCleanRead(uint64_t fault_vaddr, uint64_t vaddr,
 int RenderContext::TryLiftCleanReadPage(uint64_t fault_vaddr) noexcept {
 	// Game threads only: the GPU thread (and a command processor in or out of an off-lock window)
 	// can fault while it holds the buffer cache's write-state mutex.
-	if (!BufferCache::FastFinishCleanReadEnabled() || GuestGpu::IsGpuThread() || RendererReleased() ||
+	// KYTY_CLEANREAD_LIFT (default 1; 0 = as before, only with ffclean): a read-watched page with
+	// no GPU-written byte left (Wolverine's sparse heap 0x1210000000 after the write bitmap
+	// cleared it) was served by clean-read emulation and left protected, so every later read
+	// faulted again: 1.5 M faults/s, 300-550 ms stalls (medir-todo-7). The same predicate as the
+	// readback's lift (no GPU-written, downloading or copy-readback byte on the page, under the
+	// write-state and dirty-range locks) lifts it once instead.
+	static const bool cleanread_lift = [] {
+		const char* v = std::getenv("KYTY_CLEANREAD_LIFT");
+		return v == nullptr || v[0] != '0';
+	}();
+	if (!(cleanread_lift || BufferCache::FastFinishCleanReadEnabled()) || GuestGpu::IsGpuThread() || RendererReleased() ||
 	    HoldsRenderer() || !IsMapped(fault_vaddr, 1) || !m_page_manager.IsReadWatched(fault_vaddr)) {
 		return 0;
 	}
