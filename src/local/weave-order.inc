@@ -277,6 +277,8 @@ bool CommandProcessor::WeaveStart() {
 	WeaveLogBlocksLine();
 	WeaveTurnNotesLine(RenderExecutor::WeaveTurnNotes());
 	WeavePageChainsLine(RenderExecutor::WeavePageChains());
+	std::printf("Weave: KYTY_WEAVE_TOUCH_ONCE=%lld; =1 marks each buffer of a parcel used once\n",
+	            static_cast<long long>(LiveSwitch::Find("weave_touch_once", 0).load(std::memory_order_relaxed)));
 	return true;
 }
 

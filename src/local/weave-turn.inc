@@ -27,6 +27,12 @@ static vk::Buffer WeaveBufferHandle(uint64_t bits) {
 	return vk::Buffer(std::bit_cast<VkBuffer>(bits));
 }
 
+// KYTY_WEAVE_TOUCH_ONCE (live weave_touch_once), off by default: at a parcel's open, one use a buffer it took.
+static std::atomic<int64_t>& WeaveTouchOnceSwitch() {
+	static auto& value = LiveSwitch::Find("weave_touch_once", 0);
+	return value;
+}
+
 // With page chains, the write-ring test's question of a parcel (`context`, its Weave::Result): whether a byte it read
 // lies in [first, last], by the pieces of the pages it read there.
 static bool WeaveChainsMeet(const void* context, uint64_t first, uint64_t last) {
@@ -226,9 +232,16 @@ bool RenderExecutor::WeaveOpen(Weave::Parcel& parcel, bool copies_matched,
 	o.refreshes.clear();
 	// The buffers its draws took, each touched once here (their last use, which the worker's lookups owe).
 	auto& buffers = m_context.GetBufferCache();
-	for (const auto& touch: r.touched_unique)
-		(void)buffers.TouchLiveBuffer(WeaveBufferId(touch.buffer), WeaveBufferHandle(touch.handle), touch.address,
-		                              touch.size);
+	// (KYTY_WEAVE_TOUCH_ONCE: one use a buffer. Its entries are side by side, and the first of them that holds gives
+	// the use the rest would repeat within the same collection tick, which changes nothing.)
+	const bool          once    = WeaveTouchOnceSwitch().load(std::memory_order_relaxed) != 0;
+	const Weave::Touch* touched = nullptr;
+	for (const auto& touch: r.touched_unique) {
+		if (once && touched != nullptr && touched->handle == touch.handle && touched->buffer == touch.buffer) continue;
+		if (buffers.TouchLiveBuffer(WeaveBufferId(touch.buffer), WeaveBufferHandle(touch.handle), touch.address,
+		                            touch.size))
+			touched = &touch;
+	}
 	LiveCounters::Add(LiveCounters::WeaveParcelsOpened);
 	return true;
 }
