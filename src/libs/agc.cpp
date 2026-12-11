@@ -59,6 +59,8 @@
 #undef max
 #endif
 
+#include "native/rn/rn-sombras-puras.h" // (12-11k) fuera del namespace
+
 namespace Libs::Graphics {
 
 static RenderContext* g_renderer = nullptr;
@@ -168,7 +170,6 @@ struct RegisterDefaultsStorage {
 #include "libs/agcRegisterDefaults.inc"
 
 #include <fmt/format.h>
-#include "native/rn/rn-sombras-puras.h" // (12-11k)
 
 static constexpr uint32_t GRAPHICS_REGISTER_DEFAULTS_MAX_VERSION      = 13;
 static constexpr uint32_t GRAPHICS_REGISTER_DEFAULTS_FALLBACK_VERSION = 13;
