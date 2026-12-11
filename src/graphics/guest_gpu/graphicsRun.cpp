@@ -78,6 +78,7 @@
 #include "local/ds-censo-dcb.h" // (w7, KYTY_CENSO_DCB: [censo-dcb])
 #include "local/gpu-tiempo.h" // (gpu-tiempo)
 #include "local/cull-prio.h" // (cull-prio, KYTY_CULL_PRIO)
+#include "local/compute-puro-ab.h" // (compute-puro A/B, KYTY_COMPUTE_PURO_AB)
 #include "local/cola1.h" // (cola1, KYTY_COLA1: que tiene delante el cull)
 #include "local/perfil.h"       // (KYTY_PERFIL)
 #include "local/ds-censo-escena.h" // (F5 pase 3, KYTY_NATIVO_PASE_ESCENA=2: censo por pase)
@@ -2585,6 +2586,7 @@ bool GuestGpu::Process(Submission& submission) {
 		++m_done_num;
 		++m_consumed_frame;
 		CullPrio::OnFrame(LiveControl::g_render_idle_ns); // (cull-prio: A/B por fotograma)
+		ComputePuroAb::OnFrame(LiveControl::g_render_idle_ns); // (compute-puro A/B)
 		FrameNativo2::g_guest_consumed.fetch_add(1, std::memory_order_acq_rel); // (FRAME-NATIVO2 v13: fotograma traducido)
 		if (::CensoCoh::On()) ::CensoCoh::g_frame.fetch_add(1, std::memory_order_relaxed); // (censo-coh)
 		m_idle.SignalAll();
@@ -6224,6 +6226,22 @@ uint32_t CommandProcessor::ComputePuroRun(const uint32_t* packet, uint32_t dw, u
 			(void)sh(*this, h & ~1u, packet + pos + 1, dw - pos, dw); // (el manejador normal: el estado queda igual)
 			pos += len;
 			continue;
+		}
+		// (12-11, log 20261210-110438-200: lotes de 1, cortados por 0x76 679207 veces) Ghidra FUN_00a92f36: cada vuelta
+		// del bucle llama a FUN_009151c0 -> FUN_01d134a0 -> UZbQjYAwwXM (SetComputeShader) con el MISMO shader antes de
+		// la tabla ud: un SET_SH_REG de registros de compute (COMPUTE_PGM_*, RSRC, NUM_THREAD, 0x204..0x23f). Se aplica
+		// con el manejador normal y, si el estado del CS queda IGUAL, el lote sigue; si cambia, se corta (consumido).
+		if (op == Pm4::IT_SET_SH_REG && len >= 3u && packet[pos + 1] >= 0x204u && packet[pos + 1] + (len - 2u) <= Pm4::COMPUTE_USER_DATA_0) {
+			const auto antes = m_sh_ctx.GetCs().cs_regs;
+			(void)sh(*this, h & ~1u, packet + pos + 1, dw - pos, dw);
+			m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
+			pos += len;
+			if (m_sh_ctx.GetCs().cs_regs == antes) {
+				ex.ComputePuroCorte(0x1000u); // (cuenta: SetShader igual absorbido)
+				continue;
+			}
+			ex.ComputePuroCorte(op);
+			break;
 		}
 		if (op == Pm4::IT_DISPATCH_DIRECT && len == 5u && packet[pos + 1] == 1u && packet[pos + 2] == 1u &&
 		    packet[pos + 3] == 1u && packet[pos + 4] == mode) {

@@ -21,6 +21,7 @@
 // dispatches lo hace el EMULADOR y el nativo escribe la misma cuenta en un bufer propio; se comparan los 5 dwords.
 // Linea [compute-puro] cada 5000 dispatches.
 #include "gpu_blit_shaders/gpu_compute_puro_args_spv.h"
+#include "local/compute-puro-ab.h"
 
 namespace ComputePuroNat {
 
@@ -59,6 +60,7 @@ struct Estado {
 	// Cuentas
 	uint64_t                total = 0, n_m[MCount] {}, lotes = 0, lotes_partidos = 0, max_lote = 0;
 	uint64_t                cortes[256] {}; // (opcode del paquete que corto el lote)
+	uint64_t                sh_iguales = 0; // (SetShader con el mismo CS entre dispatches: absorbido, el lote sigue)
 	// Verificacion
 	struct Ranura {
 		VkBuffer      rb = VK_NULL_HANDLE; // (host: [0..4] nativo, [8..12] emulador)
@@ -85,7 +87,8 @@ int Modo() {
 	static const int m = [] {
 		const char* v = std::getenv("KYTY_COMPUTE_PURO");
 		const char* f = std::getenv("KYTY_COMPUTE_PURO_VERIFICAR");
-		const int   r = (v != nullptr && v[0] == '1') ? ((f != nullptr && f[0] == '1') ? 2 : 1) : 0;
+		const bool  on = (v != nullptr && v[0] == '1') || ComputePuroAb::On(); // (A/B: B nativo, A emulador)
+		const int   r = on ? ((f != nullptr && f[0] == '1') ? 2 : 1) : 0;
 		if (r != 0) {
 			std::printf("[compute-puro] %s: CS cs_%016llx (argumentos indirectos, 1 grupo por objeto) en nativo, los "
 			            "dispatches seguidos en uno solo; linea [compute-puro] cada 5000 dispatches\n",
@@ -187,7 +190,7 @@ void Informe() {
 		if (s.cortes[i] != 0) cortes += fmt::format(" 0x{:02x}:{}", i, s.cortes[i]);
 	std::printf("[compute-puro] cs_%016llx: dispatches %llu: NATIVOS %llu en %llu lotes (max %llu, partidos por solape %llu, "
 	            "dispatches de Vulkan ahorrados %llu) | al emulador: tabla ud %llu, formato %llu, alineacion %llu, fuera de "
-	            "rango %llu, sin VkBuffer %llu, solape %llu, init %llu | lote cortado por paquete (opcode:veces):%s\n",
+	            "rango %llu, sin VkBuffer %llu, solape %llu, init %llu | SetShader igual absorbido %llu | lote cortado por paquete (opcode:veces):%s\n",
 	            static_cast<unsigned long long>(kHashArgs), static_cast<unsigned long long>(s.total),
 	            static_cast<unsigned long long>(s.n_m[MNativo]), static_cast<unsigned long long>(s.lotes),
 	            static_cast<unsigned long long>(s.max_lote), static_cast<unsigned long long>(s.lotes_partidos),
@@ -195,7 +198,7 @@ void Informe() {
 	            static_cast<unsigned long long>(s.n_m[MUd]), static_cast<unsigned long long>(s.n_m[MFormato]),
 	            static_cast<unsigned long long>(s.n_m[MAlinea]), static_cast<unsigned long long>(s.n_m[MRango]),
 	            static_cast<unsigned long long>(s.n_m[MBufer]), static_cast<unsigned long long>(s.n_m[MSolape]),
-	            static_cast<unsigned long long>(s.n_m[MInit]), cortes.c_str());
+	            static_cast<unsigned long long>(s.n_m[MInit]), static_cast<unsigned long long>(s.sh_iguales), cortes.c_str());
 	if (Modo() == 2)
 		std::printf("[compute-puro] verificacion: comparadas %llu, DISTINTAS %llu (primera: nativo %u %u %u %u %u / emulador %u %u "
 		            "%u %u %u)\n",
@@ -209,11 +212,13 @@ void Informe() {
 
 // (compute-puro) El opcode del paquete que corto un lote, para la linea del log (pm4Handlers.cpp).
 void RenderExecutor::ComputePuroCorte(uint32_t opcode) {
-	if (ComputePuroNat::Modo() != 0) ++ComputePuroNat::g_s.cortes[opcode & 0xffu];
+	if (ComputePuroNat::Modo() == 0) return;
+	if (opcode == 0x1000u) ++ComputePuroNat::g_s.sh_iguales;
+	else ++ComputePuroNat::g_s.cortes[opcode & 0xffu];
 }
 
 bool RenderExecutor::ComputePuroEs(uint64_t cs_addr) {
-	if (ComputePuroNat::Modo() == 0 || Role() != 0 || Spec::Current() != nullptr || FrameCapture::Active()) return false;
+	if (ComputePuroNat::Modo() == 0 || !ComputePuroAb::Nativo() || Role() != 0 || Spec::Current() != nullptr || FrameCapture::Active()) return false;
 	return cs_addr != 0 && ShaderAddressValid(cs_addr) && ShaderHashAt(cs_addr) == ComputePuroNat::kHashArgs;
 }
 
