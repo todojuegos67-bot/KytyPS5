@@ -1873,7 +1873,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// the Nexus floor / candle glitch on cards of 12 GB and more.
 	// (modo-grafico) "completo" (Ultra): enteras de verdad, KYTY_TEXTURE_REDUCE=0 sin capar (puede volver el fallo del Nexo).
 	{
-		const char* tr = texture == "1" || texture == "2" || texture == "o" ? texture.c_str() : texture == "completo" ? "0" : "h";
+		const char* tr = "0"; // (12-11, el usuario: "las texturas de cerca se ven borrosas", "no me las toques") SIEMPRE completas: ningun modo ni ajuste las reduce (antes Medio/Alto quitaban mips a todas)
 		env.Set("KYTY_TEXTURE_REDUCE", tr);
 		std::printf("[texturas] KYTY_TEXTURE_REDUCE=%s (texturas=%s)\n", tr, texture.c_str());
 		std::fflush(stdout);
