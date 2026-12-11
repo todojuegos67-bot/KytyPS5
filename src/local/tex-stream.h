@@ -108,12 +108,34 @@ inline void NotaActual(uint8_t* req, int32_t actual) {
 inline std::atomic<int>      g_umbral {3};
 inline std::atomic<uint64_t> c_visibles_limitadas {0}, c_no_muestreadas_limitadas {0};
 
+// (TEX-CERCA) Tope por peticion que pone tex-cerca.h a las LEJANAS para dejar sitio en el pool a las cercanas que
+// esperan: indice = (req - *(mgr+0x2008)) / 0x28; 0xff = sin tope. Una textura que pasa a cercana lo pierde.
+inline std::atomic<uint8_t*> g_cerca_reqs {nullptr};
+inline uint8_t               g_cerca_tope[0x10000];
+inline std::atomic<bool>     g_cerca_on {false};
+inline std::atomic<uint64_t> c_cerca_topadas {0};
+
 inline void KYTY_TEXSTREAM_SYSV Gancho(uint8_t* req, uint64_t a, uint32_t b, uint32_t c) {
 	const uint8_t  prev     = req[0x12];
 	const uint32_t prev_cnt = *reinterpret_cast<uint32_t*>(req + 0x20);
 	g_original(req, a, b, c);
 	c_llamadas.fetch_add(1, std::memory_order_relaxed);
 	NotaActual(req, *reinterpret_cast<int32_t*>(req));
+	if (g_cerca_on.load(std::memory_order_relaxed)) {
+		uint8_t* base = g_cerca_reqs.load(std::memory_order_relaxed);
+		if (base != nullptr && req >= base && static_cast<uint64_t>(req - base) < 0x10000ull * 0x28 && (req - base) % 0x28 == 0) {
+			uint8_t&  t = g_cerca_tope[(req - base) / 0x28];
+			const int w = req[0x12], mx = req[0x13];
+			if (t != 0xff) {
+				if (mx - w < 2) t = 0xff; // ya es cercana: a todo detalle
+				else if (w > t) {
+					req[0x12] = t;
+					*reinterpret_cast<uint32_t*>(req + 0x20) = 1;
+					c_cerca_topadas.fetch_add(1, std::memory_order_relaxed);
+				}
+			}
+		}
+	}
 	const int nivel = g_nivel.load(std::memory_order_relaxed);
 	if (nivel <= 0) return;
 	const uint8_t* tex = *reinterpret_cast<uint8_t* const*>(req + 8);

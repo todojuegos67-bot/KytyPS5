@@ -131,6 +131,74 @@ inline void KYTY_TEXSTREAM_SYSV GanchoSort(uint16_t* b, uint16_t* e, uint32_t mo
 	}
 }
 
+// (cerca-rapida) Por que esperaban (log 20261211-082149-072: media 0,8-2 s, max 11 s): Ghidra 0xac9ea0, las subidas
+// (0xacb0e0-0xacb16a) solo entran si caben en lo libre del pool (mgr+0x286038 = pool<<20 - fijo mgr+0x286048); la
+// pasada 1 solo suelta trozos POR ENCIMA del deseado (y tras textureMinUnusedFramesForUnload=5 fotogramas, 0xacabc8) y
+// la pasada 2 solo corre con lo libre < 0. Con el pool lleno de lejanas en su deseado no se suelta nada: la cercana
+// espera a que alguna lejana deje de verse. Ademas, si la cercana no cabe, el bucle sigue y da el hueco a lejanas mas
+// pequenas que si caben. Aqui: si hay cercanas esperando > 32 ms, se baja 1 trozo a las lejanas residentes (las mas
+// lejanas primero; bitset de residentes mgr+0x10) hasta cubrir lo que faltan, como mucho 96 MiB por actualizacion
+// (sin tirones): deseado - 1 y su bit en mgr+0x284028 (el mismo que pone la pasada 1: el juego hace el decommit), y
+// un tope en TexStream::g_cerca_tope para que 0xac5b70 no lo vuelva a subir mientras siga lejos.
+inline std::atomic<uint64_t> c_sitio_bytes {0}, c_sitio_n {0};
+inline void HacerSitio(uint8_t* mgr) {
+	if (!TexStream::g_cerca_on.load(std::memory_order_relaxed)) return;
+	uint8_t* base = *reinterpret_cast<uint8_t**>(mgr + 0x2008);
+	TexStream::g_cerca_reqs.store(base, std::memory_order_relaxed);
+	const int64_t libre0 = *reinterpret_cast<const int64_t*>(mgr + 0x286038);
+	if (g_npend == 0) { // sin cercanas esperando y con sitio: los topes de las lejanas se sueltan poco a poco (32 por vez)
+		static uint32_t cursor = 0;
+		if (libre0 > (128ll << 20)) {
+			for (int n = 0, k = 0; k < 4096 && n < 32; k++, cursor = (cursor + 1) & 0xffffu)
+				if (TexStream::g_cerca_tope[cursor] != 0xff) TexStream::g_cerca_tope[cursor] = 0xff, n++;
+		}
+		return;
+	}
+	const uint32_t ahora = AhoraMs();
+	uint64_t       falta = 0;
+	for (uint32_t k = 0; k < g_npend; k++) {
+		const uint16_t i = g_pend[k];
+		if (ahora - g_ini[i] < 32) continue;
+		const uint8_t* r   = Req(mgr, i);
+		const uint8_t* tex = *reinterpret_cast<uint8_t* const*>(r + 8);
+		const int      act = *reinterpret_cast<const int32_t*>(r);
+		if (tex == nullptr || act < 0 || act >= r[0x12]) continue;
+		const uint64_t q = Bytes(tex, r[0x12]), y = Bytes(tex, act);
+		if (q > y) falta += q - y;
+	}
+	const int64_t libre = *reinterpret_cast<const int64_t*>(mgr + 0x286038);
+	if (libre > 0) falta = falta > static_cast<uint64_t>(libre) ? falta - static_cast<uint64_t>(libre) : 0;
+	if (falta == 0) return;
+	falta = std::min<uint64_t>(falta, 96ull << 20u);
+	const uint64_t* res = reinterpret_cast<const uint64_t*>(mgr + 0x10);
+	uint64_t*       baja = reinterpret_cast<uint64_t*>(mgr + 0x284028);
+	uint64_t        hecho = 0;
+	for (int lej_min = 4; lej_min >= 2 && hecho < falta; lej_min--) {
+		for (uint32_t wd = 0; wd < 1024 && hecho < falta; wd++) {
+			for (uint64_t m = res[wd]; m != 0 && hecho < falta; m &= m - 1) {
+				const uint32_t i   = wd * 64u + static_cast<uint32_t>(__builtin_ctzll(m));
+				uint8_t*       r   = Req(mgr, static_cast<uint16_t>(i));
+				const uint8_t* tex = *reinterpret_cast<uint8_t* const*>(r + 8);
+				if (tex == nullptr || *reinterpret_cast<const int32_t*>(tex + 0x6c) > 0) continue; // fijada
+				const int act = *reinterpret_cast<const int32_t*>(r), w = r[0x12], mx = r[0x13], mn = r[0x14];
+				const bool no_m = (*reinterpret_cast<const uint32_t*>(r + 0x1c) & 0x80000000u) != 0;
+				const int  lej  = no_m ? 99 : mx - w;
+				if (lej < lej_min || (lej_min < 4 && lej >= lej_min + 1)) continue; // por capas: >=4 primero, luego 3, luego 2
+				if (act <= mn || act <= 0 || act > mx) continue;
+				const int nuevo = act - 1;
+				const uint64_t a = Bytes(tex, act), z = Bytes(tex, nuevo);
+				if (a <= z) continue;
+				r[0x12] = static_cast<uint8_t>(nuevo);
+				baja[i >> 6] |= 1ull << (i & 63u);
+				TexStream::g_cerca_tope[i] = static_cast<uint8_t>(nuevo);
+				hecho += a - z;
+				c_sitio_n.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+	}
+	c_sitio_bytes.fetch_add(hecho, std::memory_order_relaxed);
+}
+
 inline void KYTY_TEXSTREAM_SYSV GanchoUpd(uint8_t* mgr) {
 	t_mgr = mgr;
 	t_p2n = 0;
@@ -184,6 +252,7 @@ inline void KYTY_TEXSTREAM_SYSV GanchoUpd(uint8_t* mgr) {
 		}
 		g_npend = w;
 	}
+	HacerSitio(mgr);
 	t_mgr = nullptr;
 }
 
@@ -239,6 +308,8 @@ inline bool Instalar() {
 	const bool u = s && Desviar(kUpdRva, kUpdPro, sizeof(kUpdPro), 17, reinterpret_cast<uint64_t>(&GanchoUpd), &tu, false);
 	if (u) g_upd = reinterpret_cast<FnUpd>(tu);
 	g_instalado.store(s && u);
+	std::memset(TexStream::g_cerca_tope, 0xff, sizeof(TexStream::g_cerca_tope));
+	TexStream::g_cerca_on.store(s && u && TexStream::Instalar()); // gancho de 0xac5b70 (topes de las lejanas)
 	std::printf("[tex-cerca] ganchos eboot+0xacc070 %s, eboot+0xac9ea0 %s\n", s ? "PUESTO" : "NO (eboot distinto?)", u ? "PUESTO" : "NO");
 	std::fflush(stdout);
 	return s && u;
@@ -257,12 +328,13 @@ inline void Tick(uint64_t now_ms) {
 	last = now_ms;
 	const uint64_t en = c_esp_n.exchange(0), es = c_esp_suma.exchange(0);
 	std::printf("[tex-cerca] 5 s: gancho %s; cercanas protegidas %llu (subidas primero %llu), lejanas bajadas 1 trozo %llu, "
-	            "pasadas 2 del juego %llu; exceso sobre el pool por las cercanas %llu MiB; espera de las cercanas hasta su mip media %llu ms, max %llu ms (%llu, %u esperando)\n",
+	            "pasadas 2 del juego %llu; exceso sobre el pool por las cercanas %llu MiB; espera de las cercanas hasta su mip media %llu ms, max %llu ms (%llu, %u esperando); sitio hecho bajando lejanas %llu trozos (%llu MiB), topes reaplicados %llu\n",
 	            g_instalado.load() ? "puesto" : "NO", static_cast<unsigned long long>(c_cercas_protegidas.exchange(0)),
 	            static_cast<unsigned long long>(c_cercas_primero.exchange(0)), static_cast<unsigned long long>(c_lejanas_bajadas.exchange(0)),
 	            static_cast<unsigned long long>(c_pasadas2.exchange(0)), static_cast<unsigned long long>(g_exceso_bytes.load() >> 20u),
 	            static_cast<unsigned long long>(en != 0 ? es / en : 0), static_cast<unsigned long long>(c_esp_max.exchange(0)),
-	            static_cast<unsigned long long>(en), g_npend);
+	            static_cast<unsigned long long>(en), g_npend, static_cast<unsigned long long>(c_sitio_n.exchange(0)),
+	            static_cast<unsigned long long>(c_sitio_bytes.exchange(0) >> 20u), static_cast<unsigned long long>(TexStream::c_cerca_topadas.exchange(0)));
 	std::fflush(stdout);
 }
 

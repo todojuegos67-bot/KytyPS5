@@ -11587,9 +11587,29 @@ void TextureCache::RunGarbageCollector() {
 			if (const uint64_t b = m_graphics.GetTotalMemoryBudget(false); b != 0 && b < tope) tope = b;
 			PortLive::AplicarVramTick(uso);
 			TexStream::RegistrarEnGestor();
-			TexStream::Tick(uso, tope);
+			// (TEX-CERCA, tarjeta entera) Log 20261211-082149-072: tope 6796 solo del proceso; proceso 6339 + otros 1165 =
+			// 7,5 GB. Con KYTY_TEX_CERCA=1 el nivel se calcula con la tarjeta entera (proceso + otros procesos, como
+			// [vram-real]) contra KYTY_VRAM_TOPE_MIB (7168 por defecto) menos 256 MiB de margen.
+			uint64_t uso_ts = uso, tope_ts = tope;
+			if (TexCerca::On()) {
+				static uint64_t otros = 0;
+				static auto     last_o = now - std::chrono::seconds(2);
+				if (now - last_o >= std::chrono::seconds(1)) {
+					last_o       = now;
+					uint64_t all = 0, o = 0;
+					if (LocalPlatform::QueryAdapterDedicatedUsage(&all, &o)) otros = o;
+				}
+				static const uint64_t tope_tarjeta = [] {
+					const char* v  = std::getenv("KYTY_VRAM_TOPE_MIB");
+					const int   mb = v != nullptr && std::atoi(v) > 1024 ? std::atoi(v) : 7168;
+					return static_cast<uint64_t>(mb - 256) << 20u;
+				}();
+				uso_ts  = uso + otros;
+				tope_ts = std::min(tope + otros, tope_tarjeta);
+			}
+			TexStream::Tick(uso_ts, tope_ts);
 			TexStream::Report(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now - t0_ts).count()) + 1,
-			                  m_total_used_memory, uso, tope, VramSaverGet(VramEvicted), VramSaverGet(VramEvictedBytes),
+			                  m_total_used_memory, uso_ts, tope_ts, VramSaverGet(VramEvicted), VramSaverGet(VramEvictedBytes),
 			                  VramDrv::g_reup_n.load(std::memory_order_relaxed),
 			                  VramDrv::g_reup_bytes.load(std::memory_order_relaxed));
 		}
