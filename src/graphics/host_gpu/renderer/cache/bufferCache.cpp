@@ -3632,6 +3632,41 @@ static uint64_t VramBufBytes() {
 	return bytes;
 }
 
+// (STAGING-VRAM, 12-11) KYTY_STAGING_VRAM_MIB=<4..64> (por defecto 64 = como antes). m_staging_device es un anillo de
+// 64 MiB en VRAM (MemoryUsage::Stream) para las subidas de bufferes del juego; su Map(..., allow_wait=false) NUNCA espera:
+// si no cabe o la GPU aun lee ese tramo devuelve nullptr y la subida va al anillo de RAM (m_staging_buffer), como ya
+// hacia. Achicarlo no puede corromper nada (lo que la GPU lee sigue vigilado por sus watches/fences); solo manda mas
+// subidas por el bus. Ahorro exacto: 64 - n MiB de VRAM. Linea [staging-vram] cada 30 s: subidas en VRAM / en RAM.
+static uint64_t StagingVramBytes() {
+	static const uint64_t bytes = [] {
+		const char* v   = std::getenv("KYTY_STAGING_VRAM_MIB");
+		uint64_t    mib = v != nullptr && *v != 0 ? std::strtoull(v, nullptr, 10) : 64u;
+		if (mib < 4 || mib > 64) mib = 64;
+		std::printf("[staging-vram] KYTY_STAGING_VRAM_MIB=%llu: anillo de subidas en VRAM de %llu MiB (antes 64; ahorro %llu MiB)\n",
+		            static_cast<unsigned long long>(mib), static_cast<unsigned long long>(mib),
+		            static_cast<unsigned long long>(64 - mib));
+		std::fflush(stdout);
+		return mib * MiB;
+	}();
+	return bytes;
+}
+static std::atomic<uint64_t> g_staging_vram_hits {0}, g_staging_vram_hit_bytes {0}, g_staging_vram_miss {0},
+    g_staging_vram_miss_bytes {0};
+static void StagingVramReport(bool hit, uint64_t bytes) {
+	(hit ? g_staging_vram_hits : g_staging_vram_miss).fetch_add(1, std::memory_order_relaxed);
+	(hit ? g_staging_vram_hit_bytes : g_staging_vram_miss_bytes).fetch_add(bytes, std::memory_order_relaxed);
+	static std::atomic<int64_t> last {0};
+	const int64_t now  = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+	int64_t       prev = last.load(std::memory_order_relaxed);
+	if (prev == 0) { last.compare_exchange_strong(prev, now); return; }
+	if (now - prev < 30 || !last.compare_exchange_strong(prev, now)) return;
+	std::printf("[staging-vram] 30 s: anillo VRAM %llu MiB; subidas en VRAM %llu (%llu MiB), al anillo de RAM por falta de sitio %llu (%llu MiB)\n",
+	            static_cast<unsigned long long>(StagingVramBytes() >> 20u),
+	            static_cast<unsigned long long>(g_staging_vram_hits.exchange(0)), static_cast<unsigned long long>(g_staging_vram_hit_bytes.exchange(0) >> 20u),
+	            static_cast<unsigned long long>(g_staging_vram_miss.exchange(0)), static_cast<unsigned long long>(g_staging_vram_miss_bytes.exchange(0) >> 20u));
+	std::fflush(stdout);
+}
+
 static bool VramNatStreamOn() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_VRAM_NAT_STREAM");
@@ -3707,7 +3742,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
       m_host_shader_upload(graphics, scheduler, MemoryUsage::Upload, 64 * MiB),
       m_table_upload(graphics, scheduler, MemoryUsage::Upload, 32 * MiB,
                      AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress),
-      m_staging_device(graphics, scheduler, MemoryUsage::Stream, 64 * MiB,
+      m_staging_device(graphics, scheduler, MemoryUsage::Stream, StagingVramBytes(),
                        AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress),
       m_download_buffer(graphics, scheduler, MemoryUsage::Download, 32 * MiB),
       m_texture_cache(texture_cache), m_resources(resources) {
@@ -5086,6 +5121,7 @@ vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> c
 	// reading system memory across the bus, and the frame's chain waits on them), else in the host ring.
 	auto* ring                 = &m_staging_device;
 	auto [mapped, base_offset] = m_staging_device.Map(total_size, 4, false);
+	StagingVramReport(mapped != nullptr, total_size); // (STAGING-VRAM)
 	if (mapped == nullptr) {
 		ring                            = &m_staging_buffer;
 		std::tie(mapped, base_offset) = m_staging_buffer.Map(total_size, 4);
