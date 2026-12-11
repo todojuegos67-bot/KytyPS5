@@ -1265,6 +1265,36 @@ void NotaTexCambio(const uint32_t* a, const uint32_t* b) {
 		std::snprintf(g_txw_txt, sizeof(g_txw_txt), "anotar %08x %08x %08x %08x %08x %08x %08x %08x -> ancla %08x %08x %08x %08x %08x %08x %08x %08x",
 		              a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
 }
+// (12-11l) clave del T#/S# sin los campos de estadisticas de mips (w5 bit 25, w6 0..7)
+uint64_t TexClaveSinStats(const uint32_t* tw, const uint32_t* sw) {
+	uint32_t t[8];
+	std::memcpy(t, tw, sizeof(t));
+	t[5] &= ~(1u << 25u), t[6] &= ~0xffu;
+	return RnSombras::TexClave(t, sw, 2);
+}
+std::atomic<uint64_t> g_lod_mal {0}, g_lod_con[2] {};
+// (12-11l, hilo de render) lod_ok de la imagen del T# como lo decide textureCache (LodBiasImageReason); cache por segmento
+struct LodCache {
+	uint64_t k[32] {};
+	uint8_t  v[32] {};
+	uint32_t n = 0;
+};
+LodCache& MiLod() {
+	thread_local LodCache c;
+	return c;
+}
+bool LodOkAncla(const uint32_t* tw, uint64_t k, bool& lod) {
+	LodCache& c = MiLod();
+	for (uint32_t i = 0; i < c.n; ++i)
+		if (c.k[i] == k) return lod = c.v[i] != 0, true;
+	SombrasTex::Textura tx;
+	uint32_t            fa = 0;
+	if (!SombrasTex::Buscar(tw, &tx, &fa)) return false;
+	SombrasTex::Soltar(tx.id);
+	lod = tx.lod_ok;
+	if (c.n < 32) c.k[c.n] = k, c.v[c.n] = lod ? 1 : 0, ++c.n;
+	return true;
+}
 // lm (12-11j): 0 como siempre; 1 = LIMPIO al anotar (flujos solo por direccion, sin MallasPuras ni cola); 2 = LIMPIO en el
 // ANCLA (hilo de render): todo releido, flujos resueltos en la cache del emulador (fijados en `fichas`), y cada textura
 // tiene que ser la MISMA entrada de g_tex que se anoto (la que EscenaPuraAntes acaba de transitar).
@@ -1379,7 +1409,9 @@ bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, ui
 			} else {
 				uint64_t bb = 0, oo = 0;
 				const uint64_t tc = AhoraNs();
-				const bool r = f.anim ? PielPuraResolverEnRender(base, bytes, &bb, &oo) : PielPuraResolverCache(base, bytes, &bb, &oo);
+				// (12-11l) siempre sin Alta en piel-sombras (EnRender publicaba salidas de skinning que lee sombras-puras: la escena no
+				// toca nada de las sombras); el VkBuffer es el mismo (ObtainBuffer)
+				const bool r = PielPuraResolverCache(base, bytes, &bb, &oo);
 				g_cache_ns_vb.fetch_add(AhoraNs() - tc, std::memory_order_relaxed);
 				if (!r || bb == 0) return m = NMalla, false;
 				if (fichas != nullptr) fichas->push_back(bb);
@@ -1463,17 +1495,31 @@ bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, ui
 		std::memcpy(sw, tb[t.sptr] + (t.soff - tlo[t.sptr]), sizeof(sw));
 		uint64_t vista = 0, mu = 0;
 		int       por = 0;
-		const int i   = RnSombras::BuscarTex(tw, sw, vista, mu, 2, &por);
+		int       i   = RnSombras::BuscarTex(tw, sw, vista, mu, 2, &por);
 		if (lm == 2) {
-			// (12-11k) log 20261211-122906-742: 3257 segmentos al emulador por 'T# cambiado' comparando el HUECO de g_tex,
-			// que se reutiliza (6591 reemplazos): se compara el T#/S# (clave). Mismo T#/S# = misma imagen (la que
-			// EscenaPuraAntes transito); si cambio de verdad, se apunta que palabra (base / mips / ...) y va al emulador.
-			const uint64_t kn = RnSombras::TexClave(tw, sw, 2);
+			// (12-11l) log 20261211-130612-348: lo que cambia del T# entre anotar y ancla es w5 bit 25 (MipStatsCntEn) y w6
+			// 0..7 (MipStatsCntId) = contadores de estadisticas de mips (shaderBindings.h), sin efecto en el muestreo: fuera
+			// de la clave (14657 segmentos al emulador por eso). Y el muestreador: TexAlMomento lo pedia SIN sesgo de LOD
+			// (Sampler(s, false)) y el emulador lo pone en las texturas de escena que lo admiten (LodBiasForSampler, sesgo
+			// del reescalador): otro mip = diferencia pequena en cada canal (RT0 0xf45c6b79 / 0xee5e6d7a). Aqui, como el
+			// emulador: lod_ok de la imagen (SombrasTex::Buscar, como textureCache) y Sampler(s, lod_ok).
+			const uint64_t kn = TexClaveSinStats(tw, sw);
 			if (static_cast<uint8_t>(k) >= d.ntx || kn != d.txk[k]) {
 				if (static_cast<uint8_t>(k) < d.ntx) NotaTexCambio(d.txw[k], tw);
 				return g_tex_por[7].fetch_add(1, std::memory_order_relaxed), m = NTextura, false;
 			}
-			if (i >= 0 && static_cast<uint16_t>(i) != d.txi[k]) g_tex_hueco.fetch_add(1, std::memory_order_relaxed);
+			bool lod = false;
+			if (!LodOkAncla(tw, kn, lod)) return g_lod_mal.fetch_add(1, std::memory_order_relaxed), m = NTextura, false;
+			mu = SombrasTex::Sampler(sw, lod);
+			if (mu == 0) return g_lod_mal.fetch_add(1, std::memory_order_relaxed), m = NTextura, false;
+			g_lod_con[lod ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+			if (i < 0 || vista == 0) { // (solo cambiaron las estadisticas: otra clave en g_tex; la vista del anotar si sigue viva)
+				const RnSombras::Tex& e = RnSombras::g_tex[d.txi[k]];
+				const uint64_t        v0 = reinterpret_cast<uint64_t>(d.tx[k].vista);
+				if (e.estado.load(std::memory_order_acquire) != 2 || e.vista.load(std::memory_order_relaxed) != v0 || v0 == 0)
+					return g_tex_por[7].fetch_add(1, std::memory_order_relaxed), m = NTextura, false;
+				vista = v0, i = d.txi[k];
+			}
 		}
 		if (i < 0 || vista == 0 || mu == 0) {
 			g_tex_por[i < 0 ? por : 4].fetch_add(1, std::memory_order_relaxed);
@@ -1484,7 +1530,7 @@ bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, ui
 		d.tx[k]  = {reinterpret_cast<VkImageView>(vista), reinterpret_cast<VkSampler>(mu)};
 		if (lm != 2) {
 			d.txi[k] = static_cast<uint16_t>(i);
-			d.txk[k] = RnSombras::TexClave(tw, sw, 2);
+			d.txk[k] = TexClaveSinStats(tw, sw);
 			std::memcpy(d.txw[k], tw, sizeof(tw));
 			d.ntx = static_cast<uint8_t>(k + 1u);
 		}
@@ -2454,6 +2500,7 @@ bool AnclaPrep(void* p) {
 	const uint64_t t0 = AhoraNs();
 	g_ac.segs.fetch_add(1, std::memory_order_relaxed);
 	AnclaSoltarFichas(a);
+	MiLod().n = 0; // (12-11l: lod_ok por segmento)
 	MotivoN m  = NOtro;
 	bool    ok = true;
 	Fijadas fj;
@@ -3009,7 +3056,8 @@ void InformeN() {
 			if (g_ac.mal[i].load() != 0) std::printf(" %s %llu", kMotivoN[i], U(g_ac.mal[i]));
 		std::printf(" | T# cambiado tras anotar %llu (palabras w0..7:", U(g_tex_por[7]));
 		for (uint32_t w = 0; w < 8; ++w) std::printf(" %llu", U(g_txw_mask[w]));
-		std::printf(") mismo T# en otro hueco de g_tex %llu%s%s\n", U(g_tex_hueco), g_txw_dicho.load() ? " | primero: " : "", g_txw_dicho.load() ? g_txw_txt : "");
+		std::printf(") mismo T# en otro hueco de g_tex %llu | (12-11l) muestreador con sesgo de LOD %llu, sin %llu, sin resolver %llu%s%s\n",
+		            U(g_tex_hueco), U(g_lod_con[1]), U(g_lod_con[0]), U(g_lod_mal), g_txw_dicho.load() ? " | primero: " : "", g_txw_dicho.load() ? g_txw_txt : "");
 		std::printf("[escena-pura] (12-11k) COSTE del ancla por segmento: total %.1f us = ObtainBuffer (indices %.1f + flujos %.1f, solo hilo de "
 		            "render) + relectura/Describir/UBO %.1f | constantes CAMBIADAS: draws con VS %llu, con PS %llu | por dword (prog:dword "
 		            "origen[ptr/off] veces primero anotar->ancla):",
