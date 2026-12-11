@@ -26,6 +26,7 @@
 #endif
 
 #include <cstdlib>
+#include <chrono>
 #include <string>
 #include <algorithm>
 #include <array>
@@ -63,6 +64,13 @@ void Report(const char* text) {
 	}
 }
 
+// (12-11, flasheo blanco) Frames of the upscale whose exposure was not the game's: before, ~2.2x as bright (one-frame
+// white flash). Line [sr-exposicion] every 10 s with the shader's counters (sr-exposure.comp State).
+namespace SrExposicion {
+inline std::atomic<uint64_t> g_sin_bufer {0}, g_sin_ranura {0}, g_fotogramas {0};
+inline int64_t               g_ultimo = 0;
+} // namespace SrExposicion
+
 // The game's exposure on the output (sr-exposure.comp): its PS5 Pro path takes Sony's upscaled image multiplied by it
 // (DLSS's and the stretch's are not: the picture was 2.2x as bright as the PS5 path's, its fog a haze).
 struct ExposurePass {
@@ -70,16 +78,22 @@ struct ExposurePass {
 	vk::PipelineLayout      layout     = nullptr;
 	vk::Pipeline            pipeline   = nullptr;
 	vk::Sampler             sampler    = nullptr;
+	// (12-11, flasheo blanco) sr-exposure.comp's state: last good exposure and counters (host visible, read for the
+	// [sr-exposicion] line).
+	VkBuffer                state      = VK_NULL_HANDLE;
+	VmaAllocation           state_mem  = VK_NULL_HANDLE;
+	const uint32_t*         state_map  = nullptr;
 };
 
 const ExposurePass& Exposure(GraphicContext& graphics) {
 	// (Made once, kept for the process.)
 	static const ExposurePass pass = [&] {
 		ExposurePass made;
-		std::array<vk::DescriptorSetLayoutBinding, 3> bindings {};
+		std::array<vk::DescriptorSetLayoutBinding, 4> bindings {};
 		bindings[0] = {0, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eCompute, nullptr};
 		bindings[1] = {1, vk::DescriptorType::eStorageImage, 1, vk::ShaderStageFlagBits::eCompute, nullptr};
 		bindings[2] = {2, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute, nullptr};
+		bindings[3] = {3, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute, nullptr};
 		vk::DescriptorSetLayoutCreateInfo descriptors {};
 		descriptors.flags        = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
 		descriptors.bindingCount = static_cast<uint32_t>(bindings.size());
@@ -119,6 +133,28 @@ const ExposurePass& Exposure(GraphicContext& graphics) {
 		sampler.addressModeW = vk::SamplerAddressMode::eClampToEdge;
 		RequireVulkanSuccess(graphics.device.createSampler(&sampler, nullptr, &made.sampler),
 		                     "create super resolution exposure sampler");
+		{
+			VkBufferCreateInfo c {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+			c.size        = 64;
+			c.usage       = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+			c.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+			VmaAllocationCreateInfo a {};
+			a.usage = VMA_MEMORY_USAGE_AUTO;
+			a.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
+			VmaAllocationInfo info {};
+			if (vmaCreateBuffer(graphics.allocator, &c, &a, &made.state, &made.state_mem, &info) == VK_SUCCESS &&
+			    info.pMappedData != nullptr) {
+				std::memset(info.pMappedData, 0, 64);
+				vmaFlushAllocation(graphics.allocator, made.state_mem, 0, VK_WHOLE_SIZE);
+				made.state_map = static_cast<const uint32_t*>(info.pMappedData);
+			} else {
+				made.state = VK_NULL_HANDLE; // (without it the pass is not made: as before, no exposure)
+			}
+		}
+		if (made.state == VK_NULL_HANDLE) {
+			graphics.device.destroyPipeline(made.pipeline, nullptr);
+			made.pipeline = nullptr;
+		}
 		return made;
 	}();
 	return pass;
@@ -158,7 +194,8 @@ void ApplyExposure(const UpscaleRecord& record, const vk::detail::DispatchLoader
 	const vk::DescriptorImageInfo  source {pass.sampler, record.output_sampled, vk::ImageLayout::eGeneral};
 	const vk::DescriptorImageInfo  target {nullptr, output.view, vk::ImageLayout::eGeneral};
 	const vk::DescriptorBufferInfo values {record.exposure_buffer, record.exposure_base, record.exposure_range};
-	std::array<vk::WriteDescriptorSet, 3> writes {};
+	const vk::DescriptorBufferInfo state {vk::Buffer(pass.state), 0, 64};
+	std::array<vk::WriteDescriptorSet, 4> writes {};
 	writes[0].dstBinding      = 0;
 	writes[0].descriptorCount = 1;
 	writes[0].descriptorType  = vk::DescriptorType::eCombinedImageSampler;
@@ -171,6 +208,10 @@ void ApplyExposure(const UpscaleRecord& record, const vk::detail::DispatchLoader
 	writes[2].descriptorCount = 1;
 	writes[2].descriptorType  = vk::DescriptorType::eStorageBuffer;
 	writes[2].pBufferInfo     = &values;
+	writes[3].dstBinding      = 3;
+	writes[3].descriptorCount = 1;
+	writes[3].descriptorType  = vk::DescriptorType::eStorageBuffer;
+	writes[3].pBufferInfo     = &state;
 	const uint32_t constants[] {output.extent.width, output.extent.height, record.exposure_index};
 	record.command.bindPipeline(vk::PipelineBindPoint::eCompute, pass.pipeline, dispatch);
 	record.command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, pass.layout, 0, writes, dispatch);
@@ -457,6 +498,22 @@ void RenderExecutor::RunSuperResolution(CommandBuffer& buffer, const SuperResolu
 	if (exposure && (packet.textures_given & (1u << SlotExposure)) != 0 && !exposure_texture.IsNull() &&
 	    exposure_texture.Format() == Prospero::BufferFormat::k32Float) {
 		const auto [values, offset] = m_context.GetBufferCache().ObtainBuffer(exposure_texture.Base40(), sizeof(float), false);
+		const auto& pass            = Exposure(m_context.GetGraphics());
+		if (values == nullptr && pass.pipeline != nullptr) {
+			// (12-11, flasheo blanco) Without the game's buffer this frame used to go out without the exposure (~2.2x
+			// as bright): now with the last good one (the state buffer stands in for the values, index 0xffffffff).
+			SrExposicion::g_sin_bufer.fetch_add(1, std::memory_order_relaxed);
+			record.exposure_buffer = vk::Buffer(pass.state);
+			record.exposure_base   = 0;
+			record.exposure_range  = 64;
+			record.exposure_index  = 0xffffffffu;
+			record.exposure_pass   = pass;
+			auto view_info    = bindings[3].desc.view_info;
+			view_info.usage   = vk::ImageUsageFlagBits::eSampled;
+			view_info.mapping = {};
+			std::scoped_lock view_lock {cache.m_lock};
+			record.output_sampled = output.FindView(view_info);
+		}
 		if (values != nullptr) {
 			const auto alignment   = m_context.GetGraphics().GetPhysicalDeviceProperties().limits.minStorageBufferOffsetAlignment;
 			const auto base        = offset & ~(static_cast<uint64_t>(alignment) - 1u);
@@ -464,7 +521,7 @@ void RenderExecutor::RunSuperResolution(CommandBuffer& buffer, const SuperResolu
 			record.exposure_base   = base;
 			record.exposure_range  = offset - base + sizeof(float);
 			record.exposure_index  = static_cast<uint32_t>((offset - base) / sizeof(float));
-			record.exposure_pass   = Exposure(m_context.GetGraphics());
+			record.exposure_pass   = pass;
 			inputs.exposure_buffer = record.exposure_buffer;
 			inputs.exposure_base   = record.exposure_base;
 			inputs.exposure_range  = record.exposure_range;
@@ -475,6 +532,31 @@ void RenderExecutor::RunSuperResolution(CommandBuffer& buffer, const SuperResolu
 			view_info.mapping = {};
 			std::scoped_lock view_lock {cache.m_lock};
 			record.output_sampled = output.FindView(view_info);
+		}
+	}
+	SrExposicion::g_fotogramas.fetch_add(1, std::memory_order_relaxed);
+	if (exposure && (packet.textures_given & (1u << SlotExposure)) == 0)
+		SrExposicion::g_sin_ranura.fetch_add(1, std::memory_order_relaxed);
+	if (const auto& pass = record.exposure_pass; pass.state_map != nullptr) {
+		const auto now = static_cast<int64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+		                                          std::chrono::steady_clock::now().time_since_epoch())
+		                                          .count());
+		if (SrExposicion::g_ultimo == 0) SrExposicion::g_ultimo = now;
+		if (now - SrExposicion::g_ultimo >= 10) {
+			SrExposicion::g_ultimo = now;
+			vmaInvalidateAllocation(m_context.GetGraphics().allocator, pass.state_mem, 0, VK_WHOLE_SIZE);
+			float last = 0.0f, mn = 0.0f, mx = 0.0f;
+			std::memcpy(&last, pass.state_map, 4);
+			std::memcpy(&mn, pass.state_map + 4, 4);
+			std::memcpy(&mx, pass.state_map + 5, 4);
+			std::printf("[sr-exposicion] %llu fot (acumulado): exposicion del juego ultima %.4f (min %.4f, max %.4f) | fotogramas "
+			            "que antes salian SIN exposicion (~2.2x mas claros = flasheo blanco), ahora con la ultima buena: valor "
+			            "invalido %u, sin bufer %llu | saltos >1.5x de un fotograma a otro %u | sin ranura de exposicion (como "
+			            "siempre) %llu\n",
+			            static_cast<unsigned long long>(SrExposicion::g_fotogramas.load()), last, mn, mx, pass.state_map[1],
+			            static_cast<unsigned long long>(SrExposicion::g_sin_bufer.load()), pass.state_map[3],
+			            static_cast<unsigned long long>(SrExposicion::g_sin_ranura.load()));
+			std::fflush(stdout);
 		}
 	}
 	if (static std::atomic<uint32_t> reports {0}; reports.fetch_add(1, std::memory_order_relaxed) < 2) {

@@ -106,8 +106,14 @@ struct Estado {
 };
 Estado g_s;
 
+void Informe();
+// (12-11, log 20261211-031633-892: ni una linea "[compute-puro] ventana" con A/B) ComputePuroAb::g_informe se ponia en el
+// inicializador de una variable inline (g_informe_puesto) que nadie usa: MSVC no lo emite (variable inline sin uso ODR,
+// su inicializacion dinamica descartada con el COMDAT), g_informe quedaba nulo y la linea no salia nunca. Ahora se pone
+// aqui, en la primera llamada a Modo() (la que escribe la cabecera, que si sale).
 int Modo() {
 	static const int m = [] {
+		ComputePuroAb::g_informe = &Informe;
 		const char* v = std::getenv("KYTY_COMPUTE_PURO");
 		const char* f = std::getenv("KYTY_COMPUTE_PURO_VERIFICAR");
 		const bool  on = (v != nullptr && v[0] == '1') || ComputePuroAb::On(); // (A/B: B nativo, A emulador)
@@ -287,7 +293,14 @@ void RenderExecutor::ComputePuroCorte(uint32_t opcode) {
 }
 
 void RenderExecutor::ComputePuroPuerta(uint32_t g) {
-	if (ComputePuroNat::Modo() != 0 && g < ComputePuroNat::GCount) ++ComputePuroNat::g_s.puerta[g];
+	namespace P = ComputePuroNat;
+	if (P::Modo() == 0 || g >= P::GCount) return;
+	// (12-11) La primera vez de cada motivo, al momento (con rol, CS y user_sgpr del que no entro): sin esperar a la linea.
+	if (P::g_s.puerta[g]++ == 0) {
+		std::printf("[compute-puro] puerta, primera vez: %s (rol %u, especulacion %s, captura %s)\n", P::kPuerta[g], Role(),
+		            Spec::Current() != nullptr ? "si" : "no", FrameCapture::Active() ? "si" : "no");
+		std::fflush(stdout);
+	}
 }
 
 bool RenderExecutor::ComputePuroEs(uint64_t cs_addr) {
