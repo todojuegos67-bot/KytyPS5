@@ -2599,7 +2599,7 @@ struct Ps5Values {
 	bool        ps5;      // PS5 Calidad / Rendimiento: ademas lo de la PS5 (AA, filtrado y los extras sin equivalente apagados)
 };
 constexpr Ps5Values kPs5[] = {
-    {"extremo", "completo", "maximo", "extremo", "ultra", "extremo", "ultra", "ultra", "completa", "extremo", "ultra", true, true, false},
+    {"extremo", "completo", "maximo", "extremo", "ultra", "ultra", "ultra", "ultra", "completa", "extremo", "ultra", true, true, false},
     // (12-10, el usuario) Ultra 1440p = el preset del Modo Souls ultra (ApplyPreset "ultra": texturas Maximo, distancia
     // standard, sombras maximo, detalle muy alto, reflejos y desvanecimiento alto; alli IBL "mitad" y teselado "medio")
     // con IBL y teselado en Alto. Sin tocar reescalador ni resolucion de pantalla.
