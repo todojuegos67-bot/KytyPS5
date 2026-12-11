@@ -1,10 +1,11 @@
-# The weave: queue 0's draws translated on worker threads, woven back in order (KYTY_WEAVE=1)
+# The weave: queue 0's draws translated on worker threads, woven back in order (KYTY_WEAVE, on by default)
 
-With `KYTY_WEAVE=1` the GPU thread's main work, turning queue 0's table draws into Vulkan calls, is shared with worker
+With the weave the GPU thread's main work, turning queue 0's table draws into Vulkan calls, is shared with worker
 threads. Workers make runs of draws ahead of the GPU thread; the GPU thread keeps the stream's order, checks what each
-run relied on, and splices the runs that pass into its own command buffer between the draws it makes itself. Off (the
-default, `KYTY_WEAVE` unset or 0) the emulator runs upstream's path: each new check on a path the GPU thread takes is
-one relaxed load of a plain global (section 9). The weave and mode 4 (`KYTY_SPECULATE=4`,
+run relied on, and splices the runs that pass into its own command buffer between the draws it makes itself. It runs by
+default wherever its start gates let it (section 6); `KYTY_WEAVE=0`, a PC the gates turn away, and the Steam Deck
+build run upstream's path, mode 0: each new check on a path the GPU thread takes is one relaxed load of a plain global
+(section 9). The weave and mode 4 (`KYTY_SPECULATE=4`,
 docs/PARALLEL-TRANSLATION.md) take turns: one parallel path at a time (section 5). It changes nothing the shader
 recompiler emits.
 
@@ -79,20 +80,20 @@ cleared, with release order, and a parcel whose count moved is not opened.
 
 ## 2. Running it
 
-`run.cmd -Set KYTY_WEAVE=1` (or `-Set KYTY_WEAVE=1` in the launcher's Advanced, "Command-line options"). Check the
-log before trusting a number:
-- the `Performance switches:` line names `KYTY_WEAVE=1` and, unless placement is off, `KYTY_RENDER_CORE=<cpu>` (the
-  first CPU of the GPU thread's core: 2 on an 8-core CPU with SMT);
+It runs by default (`run.cmd`, or the launcher); `-Set KYTY_WEAVE=0` turns it off. Check the log before trusting a
+number:
+- the `Performance switches:` line names, unless placement is off, `KYTY_RENDER_CORE=<cpu>` (the first CPU of the GPU
+  thread's core: 2 on an 8-core CPU with SMT);
 - at the first draw: `Weave: on (KYTY_WEAVE=1): 8 workers, 128 calls a parcel, the GPU thread's core
-  KYTY_RENDER_CORE=auto`;
-- no `Weave:` stand-down line (section 6); the `Performance switches:` line names `KYTY_WEAVE=1` even then.
+  KYTY_RENDER_CORE=auto`, then lines for its own switches (section 3), each with its value;
+- no `Weave:` stand-down line (section 6).
 
 The counters (section 8) are read with the live command `measure <s>`. They are counted once a parcel or a strand,
 never per draw.
 
 ## 3. Switches
 
-All are read once at start-up; none is a live switch. The three `KYTY_WEAVE*` rows are switch rows of
+The first table's are read once at start-up. The three `KYTY_WEAVE*` rows are switch rows of
 `src/local/performance-switches.h`: an out-of-range value ends start-up, as for every row there. `KYTY_RENDER_CORE` is
 read by `KeepRenderCoreAlone` (`src/local/local-platform.cpp`): a value it cannot use (a number outside 1-63, other
 text, or `auto` with no core to keep) keeps no core and does not end start-up. The two CPU lists are read as upstream
@@ -100,7 +101,7 @@ reads them.
 
 | switch | values, default | what it does |
 |---|---|---|
-| `KYTY_WEAVE` | 0 or 1, 0 | The weave on (1) or off |
+| `KYTY_WEAVE` | 0 or 1, 1 (the Steam Deck build 0) | The weave on (1) where its start gates let it (section 6), or off |
 | `KYTY_WEAVE_WORKERS` | 0 (auto) or 1-8, 0 | The workers. Auto: the logical CPUs of the performance cores less 8, at most 8 (8 on 16 logical CPUs, 4 on 12). Auto under 2 stands the weave down; a number set here lifts that check. Where the core classes are not known every core counts |
 | `KYTY_WEAVE_CALLS` | 16-1024, 128 | The table calls in one parcel |
 | `KYTY_RENDER_CORE` | `<cpu>` (1-63), `auto`, `off` or 0 | The GPU thread's core kept for it alone (section 4). Unset: `auto` while the weave runs, else not kept (the Steam Deck build keeps its 2) |
@@ -109,6 +110,31 @@ reads them.
 
 The weave also needs, at their defaults: `KYTY_SCOUT=1` (its write ring), `KYTY_VULKAN_RECORDING`,
 `KYTY_TABLE_XPR` and `KYTY_NATIVE_XPR`.
+
+**The weave's own switches.** Each is a live switch (`src/local/live-switch.h`: the variable at start-up, `set <name>
+<value>` later). Unset, each takes the value below while the weave runs and 0 without it
+(`LiveSwitch::BaseValues`): a run the gates turn away, or one with `KYTY_WEAVE=0`, is mode 0 with every one of them 0.
+Set, the value set holds either way. 0 turns a piece off; the pieces are exact (the picture is the same), and each was
+measured on and off.
+
+| switch (live name) | with the weave | what it does |
+|---|---|---|
+| `KYTY_WEAVE_LOG_BLOCKS` (`weave_log_blocks`) | 1 | A worker's register log compares whole blocks at fixed sizes |
+| `KYTY_WEAVE_TURN_NOTES` (`weave_turn_notes`) | 1 | The turn keeps notes of the targets and transits in place and skips placing them again |
+| `KYTY_WEAVE_PAGE_CHAINS` (`weave_page_chains`) | 1 | A worker keeps its reads by page and sorts only the pages |
+| `KYTY_WEAVE_KEEP_DIRTY` (`weave_keep_dirty`) | 3 | Bits: 1 a worker takes a buffer over CPU-written pages and the turn uploads it; 2 a buffer judged by its own pages |
+| `KYTY_WEAVE_TOUCH_ONCE` (`weave_touch_once`) | 1 | At a parcel's open, each buffer it took touched once |
+| `KYTY_WEAVE_REGION_EPOCHS` (`weave_region_epochs`) | 1 | The strand test reads a tracker region's CPU epoch once |
+| `KYTY_WEAVE_TURN_CUTS` (`weave_turn_cuts`) | 15 | Bits: 1 slabs reclaimed less often; 2 a worker's list of CPU-index draws; 4 a strand's firsts marked for the layouts; 8 a spliced part's counts added once an opcode |
+| `KYTY_WEAVE_TURN_LISTS` (`weave_turn_lists`) | 2 | 2: a marked part's layouts walk the worker's events (with turn cuts' bit 4); 4: the events checked against the marks |
+| `KYTY_WEAVE_DRAW_INDIRECT` (`weave_draw_indirect`) | 1 | The GPU thread's `DRAW_INDIRECT` of GPU-written arguments made a table draw; 2 checks its record |
+| `KYTY_WEAVE_CONTRACT` (`weave_contract`) | 1 | A strand's layouts placed at its first draw from the image ranges its draws bring; 2 verifies them, 3 with planted moves |
+| `KYTY_WEAVE_SECONDARIES` (`weave_secondaries`) | 1 | Whole strands recorded by their workers as secondary command buffers, executed in place of their replay. Needs `VK_KHR_maintenance7`, enabled at the device's creation only where the weave will run and this reads 1 |
+| `KYTY_WEAVE_LEAN_MAKE` (`weave_lean_make`) | 5 | Bits: 1 the parcel end's lists deduplicated by hash; 4 a worker's draw-state key from the observer's changes; 8 with 4 both keys compared |
+| `KYTY_HOT_CONSTANTS` (`hot_constants`) | 1 | Pages the pointer-read syncs upload frame after frame left CPU-dirty for a lease (`src/local/hot-constants.h`) |
+| `KYTY_RESULT_SNAPSHOTS` (`result_snapshots`) | 2 | Small GPU results the game reads back copied behind its barriers and served at its read fault (`src/local/result-snapshots.h`) |
+| `KYTY_ARGS_UPLOAD` (`args_upload`) | 1 | Small CPU-written indirect draw arguments uploaded before the GPU thread reads them |
+| `KYTY_SELF_SERVE` (`self_serve`) | 1 | A game thread's read of GPU results served on its own thread from a completed copy-feedback slot; 2 checks it, 3 with planted differences |
 
 ## 4. Placement
 
@@ -157,8 +183,8 @@ Each prints one line and the run stays in mode 0.
 
 | when | line |
 |---|---|
-| `KYTY_SPECULATE=4` in effect after its start-up gates | `Weave: KYTY_WEAVE=1 stands down: KYTY_SPECULATE=4 is on (one parallel path at a time). This run stays in mode 0.` |
-| auto workers under 2 (fewer than 10 logical CPUs on the performance cores) | `Weave: KYTY_WEAVE=1 stands down: <n> logical CPUs on the performance cores, under the 10 it needs (KYTY_WEAVE_WORKERS lifts the check). This run stays in mode 0.` |
+| `KYTY_SPECULATE=4` in effect after its start-up gates | `Weave: stands down: KYTY_SPECULATE=4 is on (one parallel path at a time). This run stays in mode 0.` |
+| auto workers under 2 (fewer than 10 logical CPUs on the performance cores) | `Weave: stands down: <n> logical CPUs on the performance cores, under the 10 it needs (KYTY_WEAVE_WORKERS lifts the check). This run stays in mode 0.` |
 | `KYTY_SCOUT=0` (the Steam Deck build's default) | `Weave: needs the scout (KYTY_SCOUT=0). This run stays in mode 0.` |
 | the recording or the table path off | `Weave: needs KYTY_VULKAN_RECORDING, KYTY_TABLE_XPR and KYTY_NATIVE_XPR. This run stays in mode 0.` |
 | a build without the Vulkan recording (non-x86-64 builds) | `Weave: needs the Vulkan recording (this build has none). This run stays in mode 0.` |
@@ -168,8 +194,14 @@ Each prints one line and the run stays in mode 0.
 
 The last three also free what the start made (the workers' upload rings and views, the reader's and the workers'
 processors, the linear-copy records) and give back the GPU thread's core if only the weave kept it (section 4), so
-the run goes on in mode 0 as if the weave had never been asked. The Steam Deck build stands down by both its scout
-default and its four cores. There is no memory gate (section 7).
+the run goes on in mode 0 as if the weave had never been asked, its own switches 0 again (section 3). The Steam Deck
+build leaves it off by default, and would stand it down by both its scout default and its four cores. There is no
+memory gate (section 7).
+
+What is decided before the switches are read follows the gates as foreseen from the environment and the CPUs
+(`Weave::Predicted`): on Linux, the userfaultfd write watch the weave turns on by default (`KYTY_UFFD_WP`,
+`KYTY_UFFD_MINOR`), and the device's `VK_KHR_maintenance7` for its secondaries. A start that fails at queue 0's first
+draw (the last three lines) keeps them.
 
 Two more lines are reports, not stand-downs: `Weave: the GPU thread has waited <ms> ms at a safepoint (worker <n> in
 a draw)`, once a wait passes 1 s and again at each doubling (a freeze would sit there), and the same while pausing.
@@ -229,7 +261,8 @@ never reaches its "all" line keeps the spinning off for the session. `KYTY_SPIN_
 
 ## 9. Mode 0
 
-With `KYTY_WEAVE` unset, mode 0 runs upstream's code. Each hook on a path the GPU thread takes is one relaxed load of a
+With `KYTY_WEAVE=0`, or where the gates stand the weave down, mode 0 runs upstream's code, the weave's own switches 0
+(section 3). Each hook on a path the GPU thread takes is one relaxed load of a
 plain global (`Weave::Enabled()` or `Weave::Active()`), read before any thread-local, or one load of a plain global of
 the weave's (`ProcessPm4`'s test for the processor the weave runs on). The GPU thread's loop pays one such load a pass
 (the pause at a live `mode 4`). `ProcessPm4`'s loop is one body, `ProcessPm4Loop<bool>`, whose `false` instantiation
