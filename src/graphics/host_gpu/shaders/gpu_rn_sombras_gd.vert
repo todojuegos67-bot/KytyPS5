@@ -1,9 +1,6 @@
 #version 450
-// (12-12 F1 GPU-driven, KYTY_SOMBRAS_GD) gpu_rn_sombras.vert con la entrada por DIRECCION (vertex pulling): sin vertex ni
-// index buffer enlazados. Un vkCmdDrawIndirect por grupo de estado de rasterizado; cada dibujo = un VkDrawIndirectCommand
-// (vertexCount = cuenta, firstVertex = inicio, firstInstance = su registro). El registro (anillo de rn-envio) da la
-// direccion de los indices (16/32 bits) y de la posicion (32_32_32 float, paso 12) en los VkBuffer de la cache del
-// emulador (los mismos que el draw indexado) y r0..pad (lo que antes eran las push constants). Matematica identica.
+// (12-12 F1 GPU-driven, KYTY_SOMBRAS_GD) gpu_rn_sombras.vert con la entrada por DIRECCION (vertex pulling); registro de
+// 144 B por draw (firstInstance = su indice). Matematica identica.
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 // (RENDER-NATIVO F2a/F2b, native/rn/rn-sombras.h) Los VS de profundidad de las sombras de Demon's Souls 01.007.000
@@ -19,11 +16,13 @@
 //   (buffer_load_dwordx4) -> push constants (las lee el hilo del juego al grabar).
 // Cada v_mad/v_mac de GFX10 es multiplicacion redondeada y luego suma (no fusionadas): `precise`.
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Reg {
-	uint64_t ia; // direccion de los indices (ya con el offset)
-	uint64_t va; // direccion de las posiciones (ya con el offset)
-	uint     isz;
-	uint     p0, p1, p2;
+	uint64_t ia;  // indices (con offset)
+	uint64_t va;  // posiciones (con offset, paso 12)
+	uint64_t uva; // UV (con offset; 0 sin PS)
+	uint     isz; // 2 / 4
+	uint     uvs; // paso de la UV
 	vec4     r0, r1, r2, pad;
+	vec4     f0, f1, f2; // (los del PS)
 };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32 { uint v; };
 
@@ -32,7 +31,7 @@ layout(std140, set = 0, binding = 0) uniform Camera {
 } camera;
 
 layout(push_constant) uniform Pc {
-	uint64_t regs; // registros de esta lista (paso 96 B)
+	uint64_t regs; // registros de esta lista (paso 144 B)
 } pc;
 
 out gl_PerVertex {
@@ -59,7 +58,7 @@ float C(int byte_offset) {
 }
 
 void main() {
-	Reg draw = Reg(pc.regs + uint64_t(gl_InstanceIndex) * 96ul);
+	Reg draw = Reg(pc.regs + uint64_t(gl_InstanceIndex) * 144ul);
 	uint idx;
 	if (draw.isz == 4u) {
 		idx = U32(draw.ia + uint64_t(gl_VertexIndex) * 4ul).v;

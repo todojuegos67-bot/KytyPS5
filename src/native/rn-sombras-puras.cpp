@@ -70,6 +70,11 @@
 #include "gpu_blit_shaders/gpu_rn_sombras_gd_spv.h" // (12-12 F1 GPU-driven: entrada por direccion)
 #define SOMBRAS_PURAS_GD_SPV 1
 #endif
+#if __has_include("gpu_blit_shaders/gpu_rn_sombras_gd_uv_spv.h") && __has_include("gpu_blit_shaders/gpu_rn_sombras_gd_ps_spv.h")
+#include "gpu_blit_shaders/gpu_rn_sombras_gd_ps_spv.h" // (12-12 F1b: los de recorte por direccion)
+#include "gpu_blit_shaders/gpu_rn_sombras_gd_uv_spv.h"
+#define SOMBRAS_PURAS_GDT_SPV 1
+#endif
 // (12-09h) los PS de sombra que muestrean: el VS con mundo - camara y UV y el PS de fundido / LOD / alfa (los mismos SPV
 // del hibrido F2c, dsSombrasNativas.inc)
 #if __has_include("gpu_blit_shaders/gpu_rn_sombras_uv_spv.h") && __has_include("gpu_blit_shaders/gpu_rn_sombras_ps_spv.h")
@@ -89,6 +94,8 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstddef>
+#include <tuple>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -652,6 +659,9 @@ struct Vk {
 	// de los registros de la lista)
 	VkPipelineLayout      layout_gd = VK_NULL_HANDLE;
 	VkPipeline            pipe_gd   = VK_NULL_HANDLE;
+	// (12-12 F1b) los PS de recorte por direccion: gd_uv.vert (UV por formato, constante 1) + gd_ps.frag; set_t; empuje 8 B
+	VkPipelineLayout      layout_gdt = VK_NULL_HANDLE;
+	VkPipeline            pipe_gdt[4] {};
 };
 Vk g_vk;
 // (formato del V# de la UV -> pipeline; como UvFormato de rn-sombras.cpp: DST_SEL x = X, y = Y) -1: no se sabe
@@ -860,6 +870,57 @@ bool IniciarVk() {
 		}
 		if (vsu != VK_NULL_HANDLE) D.vkDestroyShaderModule(dev, vsu, nullptr);
 		if (fsp != VK_NULL_HANDLE) D.vkDestroyShaderModule(dev, fsp, nullptr);
+#if defined(SOMBRAS_PURAS_GDT_SPV)
+		if (g_vk.set_t != VK_NULL_HANDLE && D.vkCmdDrawIndirect != nullptr) {
+			VkPushConstantRange        prg {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 8};
+			VkPipelineLayoutCreateInfo lig {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+			lig.setLayoutCount         = 1;
+			lig.pSetLayouts            = &g_vk.set_t;
+			lig.pushConstantRangeCount = 1;
+			lig.pPushConstantRanges    = &prg;
+			VkShaderModule           gv = VK_NULL_HANDLE, gp = VK_NULL_HANDLE;
+			VkShaderModuleCreateInfo m1 {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+			m1.codeSize = sizeof(GPU_RN_SOMBRAS_GD_UV_SPV);
+			m1.pCode    = GPU_RN_SOMBRAS_GD_UV_SPV;
+			VkShaderModuleCreateInfo m2 {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+			m2.codeSize = sizeof(GPU_RN_SOMBRAS_GD_PS_SPV);
+			m2.pCode    = GPU_RN_SOMBRAS_GD_PS_SPV;
+			if (D.vkCreatePipelineLayout(dev, &lig, nullptr, &g_vk.layout_gdt) == VK_SUCCESS &&
+			    D.vkCreateShaderModule(dev, &m1, nullptr, &gv) == VK_SUCCESS && D.vkCreateShaderModule(dev, &m2, nullptr, &gp) == VK_SUCCESS) {
+				struct Spec {
+					VkBool32 fused;
+					int32_t  fmt;
+				};
+				static Spec                           spec[4];
+				static const VkSpecializationMapEntry ent[2] = {{0, 0, sizeof(VkBool32)}, {1, offsetof(Spec, fmt), sizeof(int32_t)}};
+				static VkSpecializationInfo           si4[4];
+				VkPipelineShaderStageCreateInfo       sg[2] {};
+				VkPipelineVertexInputStateCreateInfo  vig {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+				VkGraphicsPipelineCreateInfo          pg = pc;
+				pg.stageCount        = 2;
+				pg.pStages           = sg;
+				pg.pVertexInputState = &vig;
+				pg.layout            = g_vk.layout_gdt;
+				for (uint32_t f = 0; f < 4; ++f) {
+					spec[f] = {fused, static_cast<int32_t>(f)};
+					si4[f]  = {2, ent, sizeof(Spec), &spec[f]};
+					sg[0]   = st;
+					sg[0].module              = gv;
+					sg[0].pSpecializationInfo = &si4[f];
+					sg[1]                     = st;
+					sg[1].stage               = VK_SHADER_STAGE_FRAGMENT_BIT;
+					sg[1].module              = gp;
+					sg[1].pSpecializationInfo = nullptr;
+					if (D.vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &pg, nullptr, &g_vk.pipe_gdt[f]) != VK_SUCCESS)
+						g_vk.pipe_gdt[f] = VK_NULL_HANDLE;
+				}
+			}
+			if (gv != VK_NULL_HANDLE) D.vkDestroyShaderModule(dev, gv, nullptr);
+			if (gp != VK_NULL_HANDLE) D.vkDestroyShaderModule(dev, gp, nullptr);
+			std::printf("[sombras-gd] (12-12 F1b) pipelines GPU-driven de recorte: %s %s %s %s\n", g_vk.pipe_gdt[0] ? "SI" : "NO",
+			            g_vk.pipe_gdt[1] ? "SI" : "NO", g_vk.pipe_gdt[2] ? "SI" : "NO", g_vk.pipe_gdt[3] ? "SI" : "NO");
+		}
+#endif
 	}
 	std::printf("[sombras-puras] (12-09h) pipelines de los PS que muestrean (uv.vert + ps.frag, UV f16/un16/sn16/f32): %s %s %s %s\n",
 	            g_vk.pipe_t[0] != VK_NULL_HANDLE ? "SI" : "NO", g_vk.pipe_t[1] != VK_NULL_HANDLE ? "SI" : "NO",
@@ -2791,7 +2852,8 @@ static bool GdOn() {
 	return slot->load(std::memory_order_relaxed) == 1;
 }
 std::atomic<uint64_t> g_gd_ns {0}, g_gd_ns_viejo {0}, g_gd_anclas {0}, g_gd_anclas_viejo {0};      // ns de GrabarTarde (con / sin GD)
-std::atomic<uint64_t> g_gd_dib {0}, g_gd_grupos {0}, g_gd_sin_bda {0}, g_gd_sin_sitio {0};          // draws hechos por la GPU, grupos
+std::atomic<uint64_t> g_gd_dib {0}, g_gd_grupos {0}, g_gd_sin_bda {0}, g_gd_sin_sitio {0};
+std::atomic<uint64_t> g_gd_cand {0}, g_gd_sin_anillo {0}, g_gd_ps {0};          // draws hechos por la GPU, grupos
 std::atomic<uint64_t> g_f0_pipes[4] {}, g_f0_listas[4] {};                                          // F0: pipelines distintos por cascada
 std::atomic<uint64_t> g_f0_arena {0}, g_f0_est {0}, g_f0_recrea {0}, g_f0_mismo {0};                // F0: DefaultTagg, recreaciones
 static bool EnArenaDefaultTagg(uint64_t a) {
@@ -2810,7 +2872,8 @@ static void InformeGd() {
 	std::printf("[sombras-gd] (12-12 F1) ancla CON GPU-driven: %.0f anclas, %.2f us/ancla | SIN: %.0f anclas, %.2f us/ancla | dibujos "
 	            "hechos por la GPU %llu en %llu draws indirectos (grupos); sin direccion de dispositivo %llu, sin sitio %llu | F0: "
 	            "pipelines distintos por lista c0 %.1f c1 %.1f c2 %.1f c3 %.1f; estaticas %llu con datos en arenas DefaultTagg %llu; "
-	            "VkBuffer de la cache RECREADO para el mismo rango %llu / igual %llu\n",
+	            "VkBuffer de la cache RECREADO para el mismo rango %llu / igual %llu | (F1b) candidatos al grabar %llu, de ellos con PS de recorte "
+	            "por GPU %llu, listas sin sitio en el anillo %llu\n",
 	            a, a > 0 ? ns / a / 1000.0 : 0.0, av, av > 0 ? nv / av / 1000.0 : 0.0,
 	            static_cast<unsigned long long>(g_gd_dib.exchange(0)), static_cast<unsigned long long>(g_gd_grupos.exchange(0)),
 	            static_cast<unsigned long long>(g_gd_sin_bda.exchange(0)), static_cast<unsigned long long>(g_gd_sin_sitio.exchange(0)),
@@ -2819,7 +2882,9 @@ static void InformeGd() {
 	            [](int c) { const double l = static_cast<double>(g_f0_listas[c].load()); return l > 0 ? static_cast<double>(g_f0_pipes[c].load()) / l : 0.0; }(2),
 	            [](int c) { const double l = static_cast<double>(g_f0_listas[c].load()); return l > 0 ? static_cast<double>(g_f0_pipes[c].load()) / l : 0.0; }(3),
 	            static_cast<unsigned long long>(g_f0_est.exchange(0)), static_cast<unsigned long long>(g_f0_arena.exchange(0)),
-	            static_cast<unsigned long long>(g_f0_recrea.exchange(0)), static_cast<unsigned long long>(g_f0_mismo.exchange(0)));
+	            static_cast<unsigned long long>(g_f0_recrea.exchange(0)), static_cast<unsigned long long>(g_f0_mismo.exchange(0)),
+	            static_cast<unsigned long long>(g_gd_cand.exchange(0)), static_cast<unsigned long long>(g_gd_ps.exchange(0)),
+	            static_cast<unsigned long long>(g_gd_sin_anillo.exchange(0)));
 	for (int c = 0; c < 4; ++c) g_f0_pipes[c].store(0), g_f0_listas[c].store(0);
 	std::fflush(stdout);
 }
@@ -3043,17 +3108,23 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 		g_f0_pipes[c].fetch_add(static_cast<uint64_t>(std::popcount(m)), std::memory_order_relaxed);
 		g_f0_listas[c].fetch_add(1, std::memory_order_relaxed);
 	}
-	// (12-12 F1 GPU-driven) estaticas sin PS con direcciones: registro + argumentos en el anillo; se dibujan juntas al final
-	// (agrupadas por estado de rasterizado) o, con verificacion, una a una con su consulta en su sitio
+	// (12-12 F1/F1b GPU-driven) estaticas (sin PS y con PS de recorte) con direcciones: registro de 144 B + argumentos en
+	// el anillo; se dibujan juntas al final (agrupadas por pipeline, texturas y estado de rasterizado, comparados enteros)
+	// o, con verificacion, una a una en su sitio con su consulta
 	struct GdReg {
-		uint64_t ia, va;
-		uint32_t isz, p0, p1, p2;
+		uint64_t ia, va, uva;
+		uint32_t isz, uvs;
 		float    r[16];
+		float    f[12];
 	};
-	static_assert(sizeof(GdReg) == 96);
+	static_assert(sizeof(GdReg) == 144);
 	struct GdPend {
-		uint64_t clave;
-		uint32_t reg, dib;
+		uint32_t    cull, cara, bias, ct, pd;
+		int32_t     pipe;
+		VkImageView v0, v1;
+		VkSampler   s0, s1;
+		uint32_t    reg, dib;
+		auto        Tupla() const { return std::tie(pipe, v0, v1, s0, s1, cull, cara, bias, ct, pd); }
 	};
 	std::vector<GdPend> gd_pend;
 	uint32_t            gd_n   = 0;
@@ -3064,31 +3135,55 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 		D.vkCmdSetDepthBiasEnable(cb, d.bias != 0 ? VK_TRUE : VK_FALSE);
 		D.vkCmdSetDepthBias(cb, d.cte, 0.0f, d.pend);
 	};
-	auto GdBind = [&]() {
-		D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.pipe_gd);
-		D.vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.layout_gd, 0, 1, &w);
-		const uint64_t regs = t->gd_regs.bda;
-		D.vkCmdPushConstants(cb, g_vk.layout_gd, VK_SHADER_STAGE_VERTEX_BIT, 0, 8, &regs);
+	const uint64_t regs = t->gd_regs.bda;
+	auto GdBind = [&](int pipe, size_t i) {
+		if (pipe < 0) {
+			D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.pipe_gd);
+			D.vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.layout_gd, 0, 1, &w);
+			D.vkCmdPushConstants(cb, g_vk.layout_gd, VK_SHADER_STAGE_VERTEX_BIT, 0, 8, &regs);
+			return;
+		}
+		D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.pipe_gdt[pipe]);
+		VkWriteDescriptorSet wt[3] {};
+		wt[0] = w;
+		for (uint32_t q = 1; q < 3; ++q) {
+			wt[q].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+			wt[q].dstBinding      = q;
+			wt[q].descriptorCount = 1;
+			wt[q].descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+			wt[q].pImageInfo      = &t->ii[2 * i + (q - 1)];
+		}
+		D.vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.layout_gdt, 0, 3, wt);
+		D.vkCmdPushConstants(cb, g_vk.layout_gdt, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 8, &regs);
 	};
 	for (size_t i = 0; i < t->dib.size(); ++i) {
 		const Dib& d = t->dib[i];
 		if (d.vb == VK_NULL_HANDLE) continue;
-		if (gd && d.pipe_t < 0 && d.t_base == 0) {
-			if (d.gd_va == 0 || d.gd_ia == 0) {
+		const bool gd_pipe = d.pipe_t < 0 ? g_vk.pipe_gd != VK_NULL_HANDLE : (d.pipe_t < 4 && g_vk.pipe_gdt[d.pipe_t] != VK_NULL_HANDLE);
+		if (gd && d.t_base == 0 && d.v2 < 0 && gd_pipe) {
+			uint64_t uva = 0;
+			if (d.pipe_t >= 0 && d.uvb != VK_NULL_HANDLE && d.uvo % 4 == 0 && d.uvs % 4 == 0) {
+				VkBufferDeviceAddressInfo bi {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+				bi.buffer = d.uvb; // (VkBuffer de MallasPuras: creado con SHADER_DEVICE_ADDRESS)
+				const uint64_t b0 = D.vkGetBufferDeviceAddress(RnEnvio::g_dev.device, &bi);
+				uva               = b0 != 0 ? b0 + d.uvo : 0;
+			}
+			if (d.gd_va == 0 || d.gd_ia == 0 || (d.pipe_t >= 0 && uva == 0)) {
 				g_gd_sin_bda.fetch_add(1, std::memory_order_relaxed);
 			} else if (gd_n >= t->gd_cap) {
 				g_gd_sin_sitio.fetch_add(1, std::memory_order_relaxed);
 			} else {
 				const uint32_t k = gd_n++;
 				GdReg          r {};
-				r.ia = d.gd_ia, r.va = d.gd_va, r.isz = d.isz;
+				r.ia = d.gd_ia, r.va = d.gd_va, r.uva = uva, r.isz = d.isz, r.uvs = static_cast<uint32_t>(d.uvs);
 				std::memcpy(r.r, d.push, sizeof(r.r));
-				std::memcpy(static_cast<uint8_t*>(t->gd_regs.cpu) + uint64_t {k} * 96u, &r, sizeof(r));
+				if (d.pipe_t >= 0) std::memcpy(r.f, &d.push[16], sizeof(r.f)), g_gd_ps.fetch_add(1, std::memory_order_relaxed);
+				std::memcpy(static_cast<uint8_t*>(t->gd_regs.cpu) + uint64_t {k} * 144u, &r, sizeof(r));
 				if (ver_gd) { // (verificacion: uno a uno, en su sitio, con su consulta; argumentos en la ranura k)
 					const VkDrawIndirectCommand a {d.cuenta, 1, d.inicio, k};
 					std::memcpy(static_cast<uint8_t*>(t->gd_args.cpu) + uint64_t {k} * 16u, &a, 16);
 					GdEstado(d);
-					GdBind();
+					GdBind(d.pipe_t, i);
 					Ver::Antes(cb, d, vq + static_cast<uint32_t>(i));
 					D.vkCmdDrawIndirect(cb, t->gd_args.bufer, t->gd_args.offset + uint64_t {k} * 16u, 1, 16);
 					Ver::Despues(cb, vq + static_cast<uint32_t>(i));
@@ -3096,12 +3191,17 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 					g_gd_grupos.fetch_add(1, std::memory_order_relaxed);
 					g_tarde_ok.fetch_add(1, std::memory_order_relaxed);
 				} else {
-					uint32_t ct = 0, pd = 0;
-					std::memcpy(&ct, &d.cte, 4);
-					std::memcpy(&pd, &d.pend, 4);
-					const uint64_t clave = (uint64_t {d.cull} | uint64_t {d.cara} << 2u | uint64_t {d.bias != 0 ? 1u : 0u} << 3u) ^
-					                       (uint64_t {ct} << 4u) ^ (uint64_t {pd} << 32u);
-					gd_pend.push_back({clave, k, static_cast<uint32_t>(i)});
+					GdPend g {};
+					g.cull = d.cull, g.cara = d.cara, g.bias = d.bias != 0 ? 1u : 0u;
+					std::memcpy(&g.ct, &d.cte, 4);
+					std::memcpy(&g.pd, &d.pend, 4);
+					g.pipe = d.pipe_t;
+					if (d.pipe_t >= 0) {
+						g.v0 = t->ii[2 * i].imageView, g.s0 = t->ii[2 * i].sampler;
+						g.v1 = t->ii[2 * i + 1].imageView, g.s1 = t->ii[2 * i + 1].sampler;
+					}
+					g.reg = k, g.dib = static_cast<uint32_t>(i);
+					gd_pend.push_back(g);
 				}
 				continue;
 			}
@@ -3140,19 +3240,21 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 		g_tarde_ok.fetch_add(1, std::memory_order_relaxed);
 	}
 	if (!gd_pend.empty()) {
-		// (12-12 F1) un vkCmdDrawIndirect por grupo de estado de rasterizado; argumentos contiguos por grupo
-		std::stable_sort(gd_pend.begin(), gd_pend.end(), [](const GdPend& a, const GdPend& b) { return a.clave < b.clave; });
-		GdBind();
+		// (12-12 F1/F1b) un vkCmdDrawIndirect por grupo (pipeline + texturas + estado); argumentos contiguos por grupo
+		std::stable_sort(gd_pend.begin(), gd_pend.end(), [](const GdPend& a, const GdPend& b) { return a.Tupla() < b.Tupla(); });
 		uint8_t* const args = static_cast<uint8_t*>(t->gd_args.cpu);
 		size_t         j    = 0;
 		while (j < gd_pend.size()) {
 			size_t e = j;
-			while (e < gd_pend.size() && gd_pend[e].clave == gd_pend[j].clave) ++e;
+			while (e < gd_pend.size() && gd_pend[e].Tupla() == gd_pend[j].Tupla()) ++e;
 			for (size_t q = j; q < e; ++q) {
 				const Dib&                  d = t->dib[gd_pend[q].dib];
 				const VkDrawIndirectCommand a {d.cuenta, 1, d.inicio, gd_pend[q].reg};
 				std::memcpy(args + q * 16u, &a, 16);
 			}
+			if (j == 0 || gd_pend[j].pipe != gd_pend[j - 1].pipe || gd_pend[j].v0 != gd_pend[j - 1].v0 || gd_pend[j].v1 != gd_pend[j - 1].v1 ||
+			    gd_pend[j].s0 != gd_pend[j - 1].s0 || gd_pend[j].s1 != gd_pend[j - 1].s1)
+				GdBind(gd_pend[j].pipe, gd_pend[j].dib);
 			GdEstado(t->dib[gd_pend[j].dib]);
 			D.vkCmdDrawIndirect(cb, t->gd_args.bufer, t->gd_args.offset + j * 16u, static_cast<uint32_t>(e - j), 16);
 			g_gd_grupos.fetch_add(1, std::memory_order_relaxed);
@@ -3443,11 +3545,13 @@ RnEnvio::Lista* GrabarLista(Cas& s) {
 		// (12-12 F1 GPU-driven) sitio en el anillo para las estaticas sin PS de esta lista (el ancla, en el hilo de render,
 		// no puede tocar el anillo de este hilo): 96 B de registro + 16 B de argumentos por draw
 		uint32_t n = 0;
-		for (const Dib& d: ta->dib) n += (d.t_base == 0 && d.pipe_t < 0 && d.v2 < 0 && d.e_vb != 0 && d.e_ib != 0) ? 1u : 0u;
+		for (const Dib& d: ta->dib) n += (d.t_base == 0 && d.v2 < 0 && d.e_vb != 0 && d.e_ib != 0) ? 1u : 0u;
+		g_gd_cand.fetch_add(n, std::memory_order_relaxed);
 		if (n != 0) {
-			ta->gd_regs = RnEnvio::Subir(l, uint64_t {n} * 96u, 16);
+			ta->gd_regs = RnEnvio::Subir(l, uint64_t {n} * 144u, 16);
 			ta->gd_args = RnEnvio::Subir(l, uint64_t {n} * 16u, 16);
 			if (ta->gd_regs.cpu != nullptr && ta->gd_args.cpu != nullptr) ta->gd_cap = n;
+			else g_gd_sin_anillo.fetch_add(1, std::memory_order_relaxed);
 		}
 	}
 	if (ta != nullptr) {
