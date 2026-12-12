@@ -314,7 +314,7 @@ using Cam1Fn = void KYTY_SYSV_ABI (*)(uint64_t, float);
 Cam1Fn   g_cam1_tramp = nullptr;
 float    g_cam1_rad   = 0.042f * 3.14159265f / 180.0f; // radians per mouse count at sensitivity 1
 float    g_cam1_sx    = -1.0f;                         // yaw sign: mouse right -> yaw down
-float    g_cam1_sy    = -1.0f;                         // pitch sign: mouse down -> pitch down
+float    g_cam1_sy    = 1.0f;                          // pitch sign: mouse down -> pitch up (user-verified)
 std::atomic<uint64_t> g_cam1_calls {0};
 
 bool Cam1Match(const uint8_t* p) {
@@ -411,7 +411,7 @@ void InstallCam1(uint64_t base, uint64_t size) {
 	}
 	g_cam1_rad = std::clamp(EnvF("KYTY_WOLV_CAM1_DEG", 0.042f), 0.001f, 1.0f) * 3.14159265f / 180.0f;
 	g_cam1_sx  = EnvF("KYTY_WOLV_CAM1_SX", -1.0f) < 0.0f ? -1.0f : 1.0f;
-	g_cam1_sy  = EnvF("KYTY_WOLV_CAM1_SY", -1.0f) < 0.0f ? -1.0f : 1.0f;
+	g_cam1_sy  = EnvF("KYTY_WOLV_CAM1_SY", 1.0f) < 0.0f ? -1.0f : 1.0f;
 	auto*          e = reinterpret_cast<uint8_t*>(stub);
 	const uint64_t h = reinterpret_cast<uint64_t>(&Cam1Hook);
 	e[0] = 0x48; e[1] = 0xb8; // movabs rax, Cam1Hook; jmp rax (rax is free at the entry)
