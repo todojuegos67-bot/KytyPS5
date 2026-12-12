@@ -723,6 +723,57 @@ int UvPipe(uint32_t word3, uint32_t& bytes) {
 }
 constexpr VkFormat kUvFmt[4] = {VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R16G16_UNORM, VK_FORMAT_R16G16_SNORM, VK_FORMAT_R32G32_SFLOAT};
 
+// (12-12 zclip-9c5f, KYTY_SOMBRAS_9C5F=1) Cada pipeline propio tiene su gemelo SIN recorte en Z (depthClipEnable =
+// VK_FALSE por VK_EXT_depth_clip_enable, depthClampEnable = VK_FALSE): lo mismo que hace el emulador cuando el draw de la
+// cascada trae PA_CL_CLIP_CNTL ZCLIP_NEAR/FAR_DISABLE (pipelineCache.cpp: depth_clip_enable = IsZClipEnabled();
+// shaders.cpp: clip_ext.depthClipEnable). El nativo creaba SIEMPRE con recorte (sin la estructura = recorte encendido):
+// objetos enteros fuera del near/far de la cascada desaparecian en el nativo y el emulador los dibujaba (aplastados).
+// Sin la variable no se crea nada y todo queda igual que antes. Tabla base -> gemelo (solo se escribe dentro de IniciarVk
+// con g_vk.mx; se lee despues de g_vk.hecho).
+struct ParNc {
+	VkPipeline base = VK_NULL_HANDLE, nc = VK_NULL_HANDLE;
+};
+constexpr uint32_t kParNcMax = 32;
+ParNc              g_par_nc[kParNcMax] {};
+std::atomic<uint32_t> g_par_nc_n {0};
+std::atomic<uint64_t> g_nc_listas[4] {}, g_nc_sin_gemelo {0}; // (listas grabadas sin recorte Z por cascada; binds sin gemelo)
+VkResult CreaPipe(VkDevice dev, const VkGraphicsPipelineCreateInfo& ci, VkPipeline* out) {
+	const auto&    D = RnEnvio::D();
+	const VkResult r = D.vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, nullptr, out);
+	if (r != VK_SUCCESS || !SombrasPurasSesgo::On() || ci.pRasterizationState == nullptr) return r;
+	const uint32_t n = g_par_nc_n.load(std::memory_order_relaxed);
+	if (n >= kParNcMax) return r;
+	VkPipelineRasterizationDepthClipStateCreateInfoEXT clip {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT};
+	clip.depthClipEnable                       = VK_FALSE;
+	VkPipelineRasterizationStateCreateInfo rs = *ci.pRasterizationState;
+	clip.pNext                                 = rs.pNext;
+	rs.pNext                                   = &clip;
+	VkGraphicsPipelineCreateInfo c2            = ci;
+	c2.pRasterizationState                     = &rs;
+	VkPipeline nc                              = VK_NULL_HANDLE;
+	if (D.vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &c2, nullptr, &nc) == VK_SUCCESS && nc != VK_NULL_HANDLE) {
+		g_par_nc[n] = {*out, nc};
+		g_par_nc_n.store(n + 1, std::memory_order_release);
+	}
+	return r;
+}
+// El pipeline a enlazar: el gemelo sin recorte Z si `nc` (cascada con ZCLIP desactivado en el emulador), si existe.
+VkPipeline Pz(VkPipeline base, bool nc) {
+	if (!nc || base == VK_NULL_HANDLE) return base;
+	const uint32_t n = g_par_nc_n.load(std::memory_order_acquire);
+	for (uint32_t i = 0; i < n; ++i)
+		if (g_par_nc[i].base == base) return g_par_nc[i].nc;
+	g_nc_sin_gemelo.fetch_add(1, std::memory_order_relaxed);
+	return base;
+}
+// (12-12 zclip-9c5f) La cascada c, segun lo ultimo que el hilo de render leyo del contexto en sus draws (graphicsRun.cpp,
+// SombrasPurasSesgo::Anotar), va SIN recorte en Z en el emulador.
+bool SinZclip(int c) {
+	if (!SombrasPurasSesgo::On() || c < 0 || c > 3) return false;
+	const uint64_t pof = SombrasPurasSesgo::g_pof[c].load(std::memory_order_relaxed);
+	return (pof >> 63u) != 0 && ((pof >> 62u) & 1u) != 0;
+}
+
 bool IniciarVk() {
 	std::lock_guard lk(g_vk.mx);
 	if (g_vk.hecho) return g_vk.pipe != VK_NULL_HANDLE;
@@ -823,7 +874,7 @@ bool IniciarVk() {
 	pc.pColorBlendState    = &cbs;
 	pc.pDynamicState       = &dy;
 	pc.layout              = g_vk.layout;
-	const VkResult r = D.vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &pc, nullptr, &g_vk.pipe);
+	const VkResult r = CreaPipe(dev, pc, &g_vk.pipe);
 	D.vkDestroyShaderModule(dev, vs, nullptr);
 	if (r != VK_SUCCESS) g_vk.pipe = VK_NULL_HANDLE;
 #if defined(SOMBRAS_PURAS_GD_SPV)
@@ -845,7 +896,7 @@ bool IniciarVk() {
 			pg.pStages           = &stg;
 			pg.pVertexInputState = &vig;
 			pg.layout            = g_vk.layout_gd;
-			if (D.vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &pg, nullptr, &g_vk.pipe_gd) != VK_SUCCESS) g_vk.pipe_gd = VK_NULL_HANDLE;
+			if (CreaPipe(dev, pg, &g_vk.pipe_gd) != VK_SUCCESS) g_vk.pipe_gd = VK_NULL_HANDLE;
 		}
 		if (vsg != VK_NULL_HANDLE) D.vkDestroyShaderModule(dev, vsg, nullptr);
 		std::printf("[sombras-gd] (12-12 F1) pipeline GPU-driven %s\n", g_vk.pipe_gd != VK_NULL_HANDLE ? "listo" : "NO creado (todo como hoy)");
@@ -907,7 +958,7 @@ bool IniciarVk() {
 			pt.layout            = g_vk.layout_t;
 			for (uint32_t f = 0; f < 4; ++f) {
 				vat[1].format = kUvFmt[f];
-				if (D.vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &pt, nullptr, &g_vk.pipe_t[f]) != VK_SUCCESS)
+				if (CreaPipe(dev, pt, &g_vk.pipe_t[f]) != VK_SUCCESS)
 					g_vk.pipe_t[f] = VK_NULL_HANDLE;
 			}
 		}
@@ -954,7 +1005,7 @@ bool IniciarVk() {
 					sg[1].stage               = VK_SHADER_STAGE_FRAGMENT_BIT;
 					sg[1].module              = gp;
 					sg[1].pSpecializationInfo = nullptr;
-					if (D.vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &pg, nullptr, &g_vk.pipe_gdt[f]) != VK_SUCCESS)
+					if (CreaPipe(dev, pg, &g_vk.pipe_gdt[f]) != VK_SUCCESS)
 						g_vk.pipe_gdt[f] = VK_NULL_HANDLE;
 				}
 			}
@@ -1014,7 +1065,7 @@ bool IniciarVk() {
 					p2.pStages                         = &s2;
 					p2.pVertexInputState               = &vin;
 					p2.layout                          = g_vk.layout_v2;
-					if (D.vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &p2, nullptr, &g_vk.pipe_v2[pi]) != VK_SUCCESS)
+					if (CreaPipe(dev, p2, &g_vk.pipe_v2[pi]) != VK_SUCCESS)
 						g_vk.pipe_v2[pi] = VK_NULL_HANDLE;
 					D.vkDestroyShaderModule(dev, m2, nullptr);
 				}
@@ -3085,6 +3136,7 @@ bool GrabarTarde(void* p, VkCommandBuffer cb) {
 	return r;
 }
 bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
+	const bool  nc  = SinZclip(t->c); // (12-12 zclip-9c5f, KYTY_SOMBRAS_9C5F=1: cascada sin recorte Z en el emulador -> gemelos)
 	const auto& D = RnEnvio::D();
 	bool        hay = false;
 	uint64_t    tq  = RnEnvio::AhoraNs(); // (12-12 desglose del ancla: g_ta[], ver InformeGd)
@@ -3466,12 +3518,12 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 	const uint64_t regs = t->gd_regs.bda;
 	auto GdBind = [&](int pipe, size_t i) {
 		if (pipe < 0) {
-			D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.pipe_gd);
+			D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, Pz(g_vk.pipe_gd, nc));
 			D.vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.layout_gd, 0, 1, &w);
 			D.vkCmdPushConstants(cb, g_vk.layout_gd, VK_SHADER_STAGE_VERTEX_BIT, 0, 8, &regs);
 			return;
 		}
-		D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.pipe_gdt[pipe]);
+		D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, Pz(g_vk.pipe_gdt[pipe], nc));
 		VkWriteDescriptorSet wt[3] {};
 		wt[0] = w;
 		for (uint32_t q = 1; q < 3; ++q) {
@@ -3563,13 +3615,13 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 		D.vkCmdSetDepthBiasEnable(cb, d.bias != 0 ? VK_TRUE : VK_FALSE);
 		D.vkCmdSetDepthBias(cb, d.cte, d.clamp, d.pend);
 		if (d.pipe_t < 0) {
-			D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.pipe);
+			D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, Pz(g_vk.pipe, nc));
 			D.vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.layout, 0, 1, &w);
 			D.vkCmdBindVertexBuffers(cb, 0, 1, &d.vb, &d.vo);
 			D.vkCmdBindIndexBuffer(cb, d.ib, d.io, d.isz == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
 			D.vkCmdPushConstants(cb, g_vk.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 64, d.push);
 		} else {
-			D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.pipe_t[d.pipe_t]);
+			D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, Pz(g_vk.pipe_t[d.pipe_t], nc));
 			VkWriteDescriptorSet wt[3] {};
 			wt[0] = w;
 			for (uint32_t q = 1; q < 3; ++q) {
@@ -3648,6 +3700,8 @@ thread_local Tarde* t_ultima_tarde = nullptr; // (12-11k) la Tarde de la ultima 
 RnEnvio::Lista* GrabarLista(Cas& s) {
 	t_ultima_tarde = nullptr;
 	if (s.dib.empty() || !IniciarVk() || g_vk.pipe == VK_NULL_HANDLE || g_vk.layout == VK_NULL_HANDLE) return nullptr;
+	const bool nc = SinZclip(s.c); // (12-12 zclip-9c5f, KYTY_SOMBRAS_9C5F=1: cascada sin recorte Z en el emulador -> gemelos)
+	if (nc) g_nc_listas[s.c & 3].fetch_add(1, std::memory_order_relaxed);
 	SombrasPurasDestino::Destino dst;
 	uint32_t                     capa = 0;
 	if (!Destino(s, dst, capa)) {
@@ -3753,7 +3807,7 @@ RnEnvio::Lista* GrabarLista(Cas& s) {
 	ri.pDepthAttachment  = &dep;
 	const uint32_t vq = Verifica() ? Ver::Reservar(cb, s.dib.data(), s.dib.size(), false, s.c) : UINT32_MAX;
 	D.vkCmdBeginRendering(cb, &ri);
-	D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.pipe);
+	D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, Pz(g_vk.pipe, nc));
 	const VkViewport vp {0.0f, static_cast<float>(dst.alto), static_cast<float>(dst.ancho), -static_cast<float>(dst.alto), 0.0f, 1.0f};
 	const VkRect2D   sc {{0, 0}, {dst.ancho, dst.alto}};
 	D.vkCmdSetViewport(cb, 0, 1, &vp);
@@ -3796,7 +3850,7 @@ RnEnvio::Lista* GrabarLista(Cas& s) {
 		if (d.pipe_t < 0 || d.v2 >= 0 || d.tarde) continue;
 		if (d.pipe_t != pipe_puesto) {
 			pipe_puesto = d.pipe_t;
-			D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.pipe_t[d.pipe_t]);
+			D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, Pz(g_vk.pipe_t[d.pipe_t], nc));
 		}
 		const int tr = d.t_ruido >= 0 ? d.t_ruido : d.t_alfa, ta = d.t_alfa >= 0 ? d.t_alfa : d.t_ruido;
 		if (tr != tr_puesta || ta != ta_puesta) {
@@ -3843,7 +3897,7 @@ RnEnvio::Lista* GrabarLista(Cas& s) {
 		if (d.v2 < 0) continue;
 		if (d.v2 != v2_puesto) {
 			v2_puesto = d.v2;
-			D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.pipe_v2[d.v2]);
+			D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, Pz(g_vk.pipe_v2[d.v2], nc));
 		}
 		const uint32_t        ub = (uint32_t {RnVs2::kProgs[d.v2].ubo_dw} * 4u + 15u) & ~15u;
 		const RnEnvio::Subida su = v2s[v2i++];
@@ -4240,6 +4294,15 @@ void Informe() {
 			            static_cast<unsigned long long>(g_sesgo9[0].load()), static_cast<unsigned long long>(g_sesgo9[1].load()),
 			            static_cast<unsigned long long>(g_sesgo9[2].load()), static_cast<int>(pf >> 63u), static_cast<int>(static_cast<int8_t>(pf & 0xffu)),
 			            static_cast<int>((pf >> 8u) & 1u), static_cast<double>(std::bit_cast<float>(static_cast<uint32_t>((pf >> 16u) & 0xffffffffull))));
+			auto Zc = [](int c, int k) { return static_cast<unsigned long long>(SombrasPurasSesgo::g_zc[c][k].load(std::memory_order_relaxed)); };
+			auto Nl = [](int c) { return static_cast<unsigned long long>(g_nc_listas[c].load(std::memory_order_relaxed)); };
+			std::printf("[sombras-puras] (12-12 zclip-9c5f) draws del emulador con recorte Z / SIN recorte Z: c0 %llu/%llu c1 %llu/%llu "
+			            "c2 %llu/%llu c3 %llu/%llu | listas nativas grabadas SIN recorte Z: c0 %llu c1 %llu c2 %llu c3 %llu | gemelos %u, "
+			            "sin gemelo %llu | Z en [-1,1] (!dx_clip_space, el nativo NO lo hace; tiene que ser 0): c0 %llu c1 %llu c2 %llu c3 %llu\n",
+			            Zc(0, 0), Zc(0, 1), Zc(1, 0), Zc(1, 1), Zc(2, 0), Zc(2, 1), Zc(3, 0), Zc(3, 1), Nl(0), Nl(1), Nl(2), Nl(3),
+			            g_par_nc_n.load(std::memory_order_relaxed), static_cast<unsigned long long>(g_nc_sin_gemelo.load(std::memory_order_relaxed)),
+			            static_cast<unsigned long long>(SombrasPurasSesgo::g_neg11[0].load()), static_cast<unsigned long long>(SombrasPurasSesgo::g_neg11[1].load()),
+			            static_cast<unsigned long long>(SombrasPurasSesgo::g_neg11[2].load()), static_cast<unsigned long long>(SombrasPurasSesgo::g_neg11[3].load()));
 		}
 		std::printf("[sombras-puras] (12-11h) fundidos que el nativo no sabe tramar, dibujados por el JUEGO: %llu | saltados por datos "
 		            "ilegibles en el ancla (tiene que ser ~0): %llu\n",

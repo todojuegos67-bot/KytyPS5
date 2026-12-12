@@ -46,17 +46,24 @@ namespace SombrasPurasSesgo {
 }
 inline std::atomic<uint64_t> g_z[4] {};
 inline std::atomic<uint32_t> g_capa[4] {};
-inline std::atomic<uint64_t> g_pof[4] {}; // (bit 63 = anotado | clamp (bits de float) << 16 | float << 8 | neg_num_db_bits)
+inline std::atomic<uint64_t> g_pof[4] {}; // (bit 63 = anotado | bit 62 = SIN recorte Z | clamp (bits de float) << 16 | float << 8 | neg_num_db_bits)
+// (12-12 zclip-9c5f) draws del emulador de cada cascada con PA_CL_CLIP_CNTL IsZClipEnabled: [c][0] con recorte, [c][1] sin
+inline std::atomic<uint64_t> g_zc[4][2] {};
+inline std::atomic<uint64_t> g_neg11[4] {}; // (12-12 zclip-9c5f, diagnostico) draws con !dx_clip_space (Z en [-1, 1]: negativeOneToOne)
 inline void PublicarDestino(int c, uint64_t z, uint32_t capa) {
 	if (!On() || c < 0 || c > 3) return;
 	g_capa[c].store(capa, std::memory_order_relaxed);
 	g_z[c].store(z, std::memory_order_release);
 }
-inline void Anotar(uint64_t z, uint32_t capa, int8_t neg, bool flot, uint32_t clamp_bits) {
+inline void Anotar(uint64_t z, uint32_t capa, int8_t neg, bool flot, uint32_t clamp_bits, bool zclip = true, bool dx = true) {
 	if (z == 0) return;
 	for (int c = 0; c < 4; ++c)
-		if (g_z[c].load(std::memory_order_acquire) == z && g_capa[c].load(std::memory_order_relaxed) == capa)
-			g_pof[c].store((1ull << 63u) | (uint64_t {clamp_bits} << 16u) | (flot ? 1u << 8u : 0u) | static_cast<uint8_t>(neg),
+		if (g_z[c].load(std::memory_order_acquire) == z && g_capa[c].load(std::memory_order_relaxed) == capa) {
+			g_pof[c].store((1ull << 63u) | (zclip ? 0ull : 1ull << 62u) | (uint64_t {clamp_bits} << 16u) | (flot ? 1u << 8u : 0u) |
+			                   static_cast<uint8_t>(neg),
 			               std::memory_order_relaxed);
+			g_zc[c][zclip ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
+			if (!dx) g_neg11[c].fetch_add(1, std::memory_order_relaxed);
+		}
 }
 } // namespace SombrasPurasSesgo

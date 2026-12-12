@@ -3957,7 +3957,8 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 		if (SombrasPurasSesgo::On() && spec == nullptr && !m_state_only && Pm4ClassOf(opcode) == LiveCensus::Pm4Draw) {
 			const auto& po = m_ctx.GetPolyOffset();
 			SombrasPurasSesgo::Anotar(m_ctx.GetDepthRenderTarget().z_read_base_addr, m_ctx.GetDepthDepthView().slice_start, po.neg_num_db_bits,
-			                          po.db_is_float_fmt, std::bit_cast<uint32_t>(po.clamp));
+			                          po.db_is_float_fmt, std::bit_cast<uint32_t>(po.clamp),
+			                          m_ctx.GetClipControl().IsZClipEnabled(), m_ctx.GetClipControl().dx_clip_space); // (12-12 zclip-9c5f: el depthClipEnable del emulador)
 		}
 		if (opcode == Pm4::IT_DRAW_INDEX_INDIRECT && CensoSombrasXpr::On() && spec == nullptr && !m_state_only && GuestGpu::IsGpuThread() &&
 		    remaining_dw >= 5) {
