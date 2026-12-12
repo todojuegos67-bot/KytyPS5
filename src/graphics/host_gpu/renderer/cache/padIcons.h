@@ -40,6 +40,9 @@ void LogReplaced(uint64_t hash, const std::vector<Entry>& entries);
 // True when a texture of this size over 1024 must be hashed (the pad picture's size; any with a pad line in the txt).
 [[nodiscard]] bool LargeSize(uint32_t w, uint32_t h);
 [[nodiscard]] bool IsPad(const std::vector<Entry>& entries);
+// The pad picture of Opciones -> Controles by its exact size + RGBA8 format (ps5_controller.texture, 1477x831: the
+// only texture of that size in the game, iconos/index.txt), whatever its hash: its table entry and that entry's hash.
+[[nodiscard]] const std::vector<Entry>* PadBySize(uint32_t w, uint32_t h, vk::Format format, uint64_t* hash);
 // Formats the replacement can be written in.
 [[nodiscard]] bool FormatSupported(vk::Format format);
 // Writes one mip level (w x h texels, rows of row_texels texels) of the replacement in `format` at dst.

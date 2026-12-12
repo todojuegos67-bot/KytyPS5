@@ -887,6 +887,26 @@ static void WindowCreate(WindowContext& context) {
 	}
 	std::fprintf(stderr, "[init] SDL_InitSubSystem: returned\n");
 	std::fflush(stderr);
+	{
+		// (iconos-xbox) The pads already plugged in, before the game uploads any texture (the first menu's prompts):
+		// a PlayStation pad and no other -> PlayStation icons; any other pad -> Xbox. Not waiting for the ADDED event
+		// (pumped later, after the first menu's icons were drawn with the PS set) nor for a button press.
+		int  count = 0, ps = 0, other = 0;
+		auto* ids  = SDL_GetGamepads(&count);
+		for (int i = 0; i < count && ids != nullptr; i++) {
+			const auto t = SDL_GetGamepadTypeForID(ids[i]);
+			(t == SDL_GAMEPAD_TYPE_PS3 || t == SDL_GAMEPAD_TYPE_PS4 || t == SDL_GAMEPAD_TYPE_PS5 ? ps : other)++;
+		}
+		SDL_free(ids);
+		const int pad = other > 0 ? InputDevice::kPadXbox : ps > 0 ? InputDevice::kPadPs : InputDevice::kNone;
+		if (pad != InputDevice::kNone && InputDevice::Active() == InputDevice::kNone) {
+			InputDevice::g_last_pad.store(pad, std::memory_order_relaxed);
+			InputDevice::g_changes.fetch_add(1, std::memory_order_relaxed);
+		}
+		std::fprintf(stderr, "[init] mandos al arrancar: %d PlayStation, %d otros -> iconos %s\n", ps, other,
+		             pad == InputDevice::kPadXbox ? "Xbox" : pad == InputDevice::kPadPs ? "PlayStation" : "del juego");
+		std::fflush(stderr);
+	}
 
 	LOGF("WindowCreate(): width = %d, height = %d\n", width, height);
 

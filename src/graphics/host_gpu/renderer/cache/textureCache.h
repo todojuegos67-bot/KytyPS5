@@ -336,6 +336,7 @@ private:
 		int      shown   = 0;
 	};
 	std::unordered_map<uint32_t, PadIconImage> m_pad_icons;
+	int                                        m_pad_want = -1; // (iconos-xbox) last WantXbox() seen
 	struct PadIconDump {
 		ImageId                 id;
 		uint64_t                hash  = 0;
@@ -345,6 +346,7 @@ private:
 	};
 	std::vector<PadIconDump> m_pad_icon_dumps;
 	void                     PadIconsAfterUpload(ImageId id);      // caller holds m_lock
+	void                     PadIconsSyncAll();                    // caller holds m_lock
 	void                     PadIconsOnBind(ImageId id);           // caller holds m_lock
 	bool                     PadIconsWrite(ImageId id, bool xbox); // caller holds m_lock
 	void                     PadIconsPollDumps();                  // caller holds m_lock

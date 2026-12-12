@@ -31,6 +31,9 @@ namespace PadIcons = ::Kyty::Graphics::PadIcons;
 #include <unordered_map>
 #include <chrono>
 #include <atomic>
+#include <cstdio>
+#include <mutex>
+#include <unordered_set>
 #include <bit>
 #include <cinttypes>
 #include <cstdlib>
@@ -1600,7 +1603,17 @@ void TextureCache::PadIconsAfterUpload(ImageId id) {
 	if (!Libs::LibKernel::Memory::TryReadBacking(info.data.address, guest.data(), guest.size())) {
 		return;
 	}
-	const uint64_t hash = XXH3_64bits(guest.data(), guest.size());
+	uint64_t hash = XXH3_64bits(guest.data(), guest.size());
+	if (std::max(w, h) > 1024u && PadIcons::Enabled()) { // (iconos-xbox) diagnosis: once per texture of the pad's size
+		static std::mutex                   m;
+		static std::unordered_set<uint64_t> seen;
+		std::scoped_lock                    lock {m};
+		if (seen.size() < 16 && seen.insert(hash).second) {
+			std::fprintf(stderr, "[iconos-xbox] visto pad candidato %016llx %ux%u fmt %d bytes %llu\n",
+			             static_cast<unsigned long long>(hash), w, h, static_cast<int>(info.pixel_format),
+			             static_cast<unsigned long long>(info.data.size));
+		}
+	}
 	if (PadIcons::DumpEnabled() && std::max(w, h) <= 2048 && PadIcons::FormatSupported(info.pixel_format) &&
 	    m_pad_icon_dumps.size() < 256 && PadIcons::DumpFirstSeen(hash)) {
 		const uint64_t bytes = PadIcons::LevelBytes(info.pixel_format, w, h, w);
@@ -1619,6 +1632,14 @@ void TextureCache::PadIconsAfterUpload(ImageId id) {
 		return;
 	}
 	const auto* entries = PadIcons::Lookup(hash);
+	if (entries == nullptr) {
+		// The pad picture by exact size + format (only one 1477x831 RGBA8 in the game): another hash (padding of the
+		// tiled data, another build of the archive) still gets the Xbox drawing.
+		uint64_t pad_hash = 0;
+		if ((entries = PadIcons::PadBySize(w, h, info.pixel_format, &pad_hash)) != nullptr) {
+			hash = pad_hash;
+		}
+	}
 	if (entries == nullptr || !PadIcons::FormatSupported(info.pixel_format)) {
 		m_pad_icons.erase(id.index);
 		return;
@@ -1627,6 +1648,27 @@ void TextureCache::PadIconsAfterUpload(ImageId id) {
 	rec         = {id, hash, info.data.address, 0};
 	if (PadIcons::WantXbox() && PadIconsWrite(id, true)) {
 		rec.shown = 1;
+	}
+}
+
+// WantXbox changed since the last check: every recorded texture (icons and pad) gets the other set now, without
+// waiting for the game to upload or bind it again. One bool compare per FindTexture otherwise.
+void TextureCache::PadIconsSyncAll() {
+	const int want = PadIcons::WantXbox() ? 1 : 0;
+	if (want == m_pad_want) {
+		return;
+	}
+	m_pad_want = want;
+	for (auto it = m_pad_icons.begin(); it != m_pad_icons.end();) {
+		auto* image = m_slot_images.try_get(it->second.id);
+		if (image == nullptr || image->info.data.address != it->second.address) {
+			it = m_pad_icons.erase(it);
+			continue;
+		}
+		if (want != it->second.shown && PadIconsWrite(it->second.id, want == 1)) {
+			it->second.shown = want;
+		}
+		++it;
 	}
 }
 
@@ -2355,6 +2397,7 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 	std::scoped_lock lock {m_lock};
 	DumpTextureNote(id);
 	if (!m_pad_icons.empty()) {
+		PadIconsSyncAll();  // (iconos-xbox) WantXbox changed: every recorded icon / pad, bound now or not
 		PadIconsOnBind(id); // (iconos-xbox) Xbox / PlayStation icons in caliente
 	}
 	if (!m_pad_icon_dumps.empty()) {

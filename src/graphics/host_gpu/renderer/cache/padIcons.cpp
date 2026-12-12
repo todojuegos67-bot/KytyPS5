@@ -651,7 +651,8 @@ bool DumpEnabled() {
 }
 bool WantXbox() {
 	const int v = PortHooks::g_pad_xbox.load(std::memory_order_relaxed);
-	if (v != 2) return v == 1;
+	// -1: the port's menu has not synced Tipo de mando yet (first frames of the first menu) = Automático, not "PS".
+	if (v == 0 || v == 1) return v == 1;
 	// Automático: Xbox icons ONLY with an Xbox / compatible pad detected; a PlayStation pad or no pad: the game's own.
 	const int a = InputDevice::Active();
 	if (a == InputDevice::kPadXbox || a == InputDevice::kPadPs) return a == InputDevice::kPadXbox;
@@ -683,6 +684,21 @@ bool LargeSize(uint32_t w, uint32_t h) {
 }
 bool IsPad(const std::vector<Entry>& entries) {
 	return std::any_of(entries.begin(), entries.end(), [](const Entry& e) { return e.name == "pad"; });
+}
+const std::vector<Entry>* PadBySize(uint32_t w, uint32_t h, vk::Format format, uint64_t* hash) {
+	std::call_once(g_once, LoadTable);
+	bool srgb = false;
+	if (KindOf(format, &srgb) != Kind::Rgba8 ||
+	    !std::any_of(std::begin(kLargeSizes), std::end(kLargeSizes), [&](const auto& s) { return s.first == w && s.second == h; })) {
+		return nullptr;
+	}
+	for (const auto& [hh, v]: g_table) {
+		if (IsPad(v)) {
+			*hash = hh;
+			return &v;
+		}
+	}
+	return nullptr;
 }
 bool FormatSupported(vk::Format format) {
 	bool srgb = false;
