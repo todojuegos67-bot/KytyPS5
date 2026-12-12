@@ -27,10 +27,39 @@ struct ApartExecute {
     VkCommandBuffer target = VK_NULL_HANDLE;
     uint64_t tick = 0;
 };
+// After an executed secondary, every dynamic state the draws set (viewport and scissor with count, the blend constants,
+// depth test, write and compare, depth bias enable and bias, the stencil masks and reference) recorded twice, with two
+// different values. Vulkan leaves a command buffer's state undefined after vkCmdExecuteCommands, and the GPU thread's next
+// draw records all of it again; but a driver that skips a set equal to the value it last recorded in this command buffer,
+// not counting the secondary's, keeps the secondary's value. AMD's Windows driver (26.10.44) dropped the next draw's
+// vkCmdSetDepthBiasEnable(VK_FALSE) after a shadow pass's secondary, which drew it with the shadow's bias: a floor in the
+// Nexus dark in about one frame in five (S333). With two different values recorded the driver holds what the GPU holds,
+// so the next draw's own sets go through. Live weave_secondaries_resync (1; 0: none).
+void ResyncAfterSecondary(VkCommandBuffer command, const vk::detail::DispatchLoaderDynamic& d) {
+    for (uint32_t k = 1; k <= 2; ++k) {
+        const auto       f = static_cast<float>(k);
+        const VkViewport viewport {0.0f, 0.0f, f, f, 0.0f, 1.0f};
+        const VkRect2D   scissor {{0, 0}, {k, k}};
+        const float      blend[4] {0.25f * f, 0.25f * f, 0.25f * f, 0.25f * f};
+        d.vkCmdSetViewportWithCount(command, 1, &viewport);
+        d.vkCmdSetScissorWithCount(command, 1, &scissor);
+        d.vkCmdSetBlendConstants(command, blend);
+        d.vkCmdSetDepthTestEnable(command, k == 1 ? VK_TRUE : VK_FALSE);
+        d.vkCmdSetDepthWriteEnable(command, k == 1 ? VK_TRUE : VK_FALSE);
+        d.vkCmdSetDepthCompareOp(command, k == 1 ? VK_COMPARE_OP_NEVER : VK_COMPARE_OP_ALWAYS);
+        d.vkCmdSetDepthBiasEnable(command, k == 1 ? VK_TRUE : VK_FALSE);
+        d.vkCmdSetDepthBias(command, f, 0.0f, f);
+        d.vkCmdSetStencilCompareMask(command, VK_STENCIL_FACE_FRONT_AND_BACK, 0x11u * k);
+        d.vkCmdSetStencilWriteMask(command, VK_STENCIL_FACE_FRONT_AND_BACK, 0x11u * k);
+        d.vkCmdSetStencilReference(command, VK_STENCIL_FACE_FRONT_AND_BACK, 0x11u * k);
+    }
+}
 void ReplayApartExecute(std::span<const Segment> segments, const vk::detail::DispatchLoaderDynamic& dispatch) {
     const auto& part = *static_cast<const ApartExecute*>(segments[0].data);
     InvalidateRawState(); // (what the command buffer holds after it is undefined)
     part.buffer->Execute(part.target, part.tick, dispatch.vkCmdExecuteCommands);
+    static std::atomic<int64_t>& resync = LiveSwitch::Find("weave_secondaries_resync", 1);
+    if (resync.load(std::memory_order_relaxed) != 0) ResyncAfterSecondary(part.target, dispatch);
 }
 } // namespace
 // (Made with its value while the weave runs at the device's creation, before the start gates: LiveSwitch::FollowWeave
