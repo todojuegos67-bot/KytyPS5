@@ -2924,7 +2924,7 @@ static bool Ancla2() {
 	static std::atomic<int>* const slot = AbInterruptores::Slot("KYTY_SOMBRAS_ANCLA2");
 	return slot->load(std::memory_order_relaxed) == 1;
 }
-std::atomic<uint64_t> g_a2_anclas {0}, g_a2_ns {0}, g_a2_bda_llamadas {0}, g_a2_bda_cache {0};
+std::atomic<uint64_t> g_a2_anclas {0}, g_a2_ns {0}, g_a2_bda_llamadas {0}, g_a2_bda_cache {0}, g_a2_ps_memo[2] {}, g_a2_piel_memo[2] {};
 static bool GdOn() {
 	if (GdEntorno()) return true;
 	if (!AbInterruptores::g_ready.load(std::memory_order_acquire)) return false;
@@ -2992,9 +2992,12 @@ static void InformeGd() {
 	}
 	{ // (12-12 ancla2)
 		const double n2 = static_cast<double>(g_a2_anclas.exchange(0)), ns2 = static_cast<double>(g_a2_ns.exchange(0));
-		std::printf("[sombras-ancla] (12-12 ancla2) anclas con ANCLA2 %.0f, %.2f us/ancla | direccion del bufer de UV: llamadas %llu, reutilizadas %llu\n",
+		std::printf("[sombras-ancla] (12-12 ancla2) anclas con ANCLA2 %.0f, %.2f us/ancla | direccion del bufer de UV: llamadas %llu, reutilizadas %llu | "
+		            "parametros del PS: reutilizados %llu / leidos %llu | piel: reutilizada %llu / resuelta %llu\n",
 		            n2, n2 > 0 ? ns2 / n2 / 1000.0 : 0.0, (unsigned long long) g_a2_bda_llamadas.exchange(0),
-		            (unsigned long long) g_a2_bda_cache.exchange(0));
+		            (unsigned long long) g_a2_bda_cache.exchange(0), (unsigned long long) g_a2_ps_memo[0].exchange(0),
+		            (unsigned long long) g_a2_ps_memo[1].exchange(0), (unsigned long long) g_a2_piel_memo[0].exchange(0),
+		            (unsigned long long) g_a2_piel_memo[1].exchange(0));
 	}
 	{ // (12-12 sitios) lecturas del ancla por sitio: us por ancla, veces por ancla, lentas
 		const double an = a + av;
@@ -3044,6 +3047,22 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 		}
 	} volcar {tloc};
 	t_ligero = a2;
+	struct PsMemo {
+		int      tx;
+		bool     om, ok;
+		uint64_t pk[6], cam, ud, ub, uy;
+		float    f[12];
+	};
+	constexpr uint32_t kPsMemoN = 32;
+	PsMemo             ps_memo[kPsMemoN];
+	uint32_t           ps_memo_n = 0;
+	uint64_t           ps_memo_si = 0, ps_memo_no = 0;
+	struct PielMemo {
+		uint64_t base, bytes, b, o;
+	};
+	PielMemo piel_memo[16];
+	uint32_t piel_memo_n = 0;
+	uint64_t piel_si = 0, piel_no = 0;
 	if (HiloOn()) {
 		{
 			std::lock_guard lk(g_hilo_mx); // (si no se envio, ya no se espera la foto)
@@ -3139,7 +3158,32 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 			bool     ru = false, al = false;
 			t_um_omitir = gd && UmbralGpu() && d.t_base == 0 && d.v2 < 0 && d.pipe_t < 4 && g_vk.pipe_gdt[d.pipe_t] != VK_NULL_HANDLE;
 			t_um_dir    = 0;
-			const bool pok = PsParams(kPsTex[d.ps_tx], d.ps_pk, d.ps_cam, f, fl, ru, al);
+			bool pok = false;
+			if (a2) { // (12-12 ancla2) mismo PS + mismos punteros en esta ancla -> mismo resultado (nada corre entre dos dibujos del ancla)
+				PsMemo* m = nullptr;
+				for (uint32_t q = 0; q < ps_memo_n; ++q)
+					if (ps_memo[q].tx == d.ps_tx && ps_memo[q].om == t_um_omitir && ps_memo[q].cam == d.ps_cam &&
+					    std::memcmp(ps_memo[q].pk, d.ps_pk, sizeof(d.ps_pk)) == 0) {
+						m = &ps_memo[q];
+						break;
+					}
+				if (m != nullptr) {
+					pok = m->ok, std::memcpy(f, m->f, sizeof(f)), t_um_dir = m->ud, t_um_b2 = m->ub, t_um_bytes = m->uy;
+					++ps_memo_si;
+				} else {
+					pok = PsParams(kPsTex[d.ps_tx], d.ps_pk, d.ps_cam, f, fl, ru, al);
+					++ps_memo_no;
+					if (ps_memo_n < kPsMemoN) {
+						PsMemo& n = ps_memo[ps_memo_n++];
+						n.tx = d.ps_tx, n.om = t_um_omitir, n.cam = d.ps_cam, n.ok = pok;
+						std::memcpy(n.pk, d.ps_pk, sizeof(d.ps_pk));
+						std::memcpy(n.f, f, sizeof(f));
+						n.ud = t_um_dir, n.ub = t_um_b2, n.uy = t_um_bytes;
+					}
+				}
+			} else {
+				pok = PsParams(kPsTex[d.ps_tx], d.ps_pk, d.ps_cam, f, fl, ru, al);
+			}
 			t_um_omitir = false;
 			if (pok && t_um_dir != 0) {
 				// (12-12 umbral-gpu) la tabla del umbral por la cache del emulador (sello F3, sin ObtainBuffer si coincide):
@@ -3240,18 +3284,37 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 			hay = hay || d.vb != VK_NULL_HANDLE;
 			continue;
 		}
-		const bool rp = PielPuraResolverEnRender(d.t_base, d.t_bytes, &b, &o);
+		bool rp = false, fijo = false;
+		if (a2) { // (12-12 ancla2) mismo rango de piel en esta ancla: el mismo VkBuffer que dio ObtainBuffer (ya fijado en la lista)
+			for (uint32_t q = 0; q < piel_memo_n; ++q)
+				if (piel_memo[q].base == d.t_base && piel_memo[q].bytes == d.t_bytes) {
+					b = piel_memo[q].b, o = piel_memo[q].o, rp = fijo = true;
+					++piel_si;
+					break;
+				}
+		}
+		if (!rp) {
+			rp = PielPuraResolverEnRender(d.t_base, d.t_bytes, &b, &o);
+			if (a2) {
+				++piel_no;
+				if (rp && piel_memo_n < 16) piel_memo[piel_memo_n++] = {d.t_base, d.t_bytes, b, o};
+			}
+		}
 		Parte(4); // diferidas de piel (PielPuraResolverEnRender)
 		if (!rp) {
 			d.vb = VK_NULL_HANDLE;
 			g_tarde_perdidas.fetch_add(1, std::memory_order_relaxed);
 			continue;
 		}
-		t->fichas.push_back(b);
+		if (!fijo) t->fichas.push_back(b);
 		d.vb = reinterpret_cast<VkBuffer>(b), d.vo = o;
 		hay  = true;
 	}
 	Parte(7);
+	if (a2) {
+		if (ps_memo_si + ps_memo_no) g_a2_ps_memo[0].fetch_add(ps_memo_si, std::memory_order_relaxed), g_a2_ps_memo[1].fetch_add(ps_memo_no, std::memory_order_relaxed);
+		if (piel_si + piel_no) g_a2_piel_memo[0].fetch_add(piel_si, std::memory_order_relaxed), g_a2_piel_memo[1].fetch_add(piel_no, std::memory_order_relaxed);
+	}
 	if (!hay) return false;
 	{
 		VkMemoryBarrier2 mb {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
