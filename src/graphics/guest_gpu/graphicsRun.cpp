@@ -4209,6 +4209,78 @@ void SeqNote(char kind, uint64_t shader_addr, int queue, uint64_t frame, uint64_
 	             static_cast<unsigned long long>(hash), static_cast<unsigned long long>(presented));
 }
 
+// [load-dispatch] (KYTY_LOAD_DISPATCH_TOP=0: off). A zone entry records 18000-33000 dispatches a frame against ~2700
+// in play (carga-7895b1d: t=13.5-14.4). Every dispatch the command processor reads is counted by its shader address
+// (both queues; a lock-free table of 1024 slots, one relaxed add) with its thread groups (direct) or as indirect; a
+// frame of 8000 or more dispatches prints the 16 busiest shaders (the [cs] lines name each address's hash) so the
+// load work can be told apart (clears/fills, mips, BVH, probes) before anything is converted.
+namespace LoadDispatchTop {
+constexpr uint32_t kSlots = 1024;
+struct Slot {
+	std::atomic<uint64_t> addr {0};
+	std::atomic<uint64_t> count {0};
+	std::atomic<uint64_t> groups {0};
+	std::atomic<uint64_t> indirect {0};
+};
+Slot g_slots[kSlots];
+bool Enabled() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_LOAD_DISPATCH_TOP");
+		return v == nullptr || v[0] != '0';
+	}();
+	return on;
+}
+void Note(uint64_t addr, uint64_t groups, bool indirect) {
+	uint32_t i = static_cast<uint32_t>((addr >> 8u) * 0x9E3779B1u) & (kSlots - 1u);
+	for (uint32_t probe = 0; probe < 16; probe++, i = (i + 1u) & (kSlots - 1u)) {
+		uint64_t cur = g_slots[i].addr.load(std::memory_order_relaxed);
+		if (cur == 0) {
+			if (!g_slots[i].addr.compare_exchange_strong(cur, addr, std::memory_order_relaxed) && cur != addr) continue;
+		} else if (cur != addr) {
+			continue;
+		}
+		g_slots[i].count.fetch_add(1, std::memory_order_relaxed);
+		if (indirect) g_slots[i].indirect.fetch_add(1, std::memory_order_relaxed);
+		else g_slots[i].groups.fetch_add(groups, std::memory_order_relaxed);
+		return;
+	}
+}
+} // namespace LoadDispatchTop
+
+// renderDoc.cpp, once a frame: prints the table when the frame had `dispatches` >= 8000, then clears it.
+void LoadDispatchTopFrame(uint64_t dispatches, double t) {
+	using namespace LoadDispatchTop;
+	if (!Enabled()) return;
+	if (dispatches >= 8000) {
+		struct Row {
+			uint64_t addr, count, groups, indirect;
+		};
+		std::vector<Row> rows;
+		for (auto& s: g_slots) {
+			const uint64_t c = s.count.load(std::memory_order_relaxed);
+			if (c != 0) rows.push_back({s.addr.load(std::memory_order_relaxed), c, s.groups.load(std::memory_order_relaxed),
+			                            s.indirect.load(std::memory_order_relaxed)});
+		}
+		std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.count > b.count; });
+		std::string line;
+		for (size_t k = 0; k < rows.size() && k < 16; k++) {
+			const auto& r      = rows[k];
+			const auto  direct = r.count - r.indirect;
+			line += fmt::format(" | {:x} x{} ind {} grupos/disp {:.1f}", r.addr, r.count, r.indirect,
+			                    direct != 0 ? static_cast<double>(r.groups) / static_cast<double>(direct) : 0.0);
+		}
+		std::fprintf(stderr, "[load-dispatch] t=%.1f %llu dispatches, %zu shaders%s\n", t,
+		             static_cast<unsigned long long>(dispatches), rows.size(), line.c_str());
+	}
+	for (auto& s: g_slots) {
+		if (s.count.load(std::memory_order_relaxed) != 0) {
+			s.count.store(0, std::memory_order_relaxed);
+			s.groups.store(0, std::memory_order_relaxed);
+			s.indirect.store(0, std::memory_order_relaxed);
+		}
+	}
+}
+
 void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_group_y,
                                       uint32_t thread_group_z, uint32_t mode) {
 	const CpuCost::Scope cpu_cost('X');
@@ -4219,6 +4291,10 @@ void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_g
 	if (ImgRef::Address() != 0) {
 		ImgRef::Scan("dispatch", m_sh_ctx.GetCs().cs_regs.data_addr, m_sh_ctx.GetCs().cs_user_sgpr,
 		             m_renderer.GetGpu().GetFrameNum());
+	}
+	if (LoadDispatchTop::Enabled()) {
+		LoadDispatchTop::Note(m_sh_ctx.GetCs().cs_regs.data_addr,
+		                      uint64_t {thread_group_x} * thread_group_y * thread_group_z, false);
 	}
 	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
 	NoteDispatchQueue(m_sh_ctx.GetCs().cs_regs.data_addr, IsAsyncComputeQueue(), thread_group_x,
@@ -4301,6 +4377,9 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 	Libs::Graphics::SyncToggle::GpuSlowSpin();
 	if (Common::FloorStats::Enabled()) {
 		Common::FloorStats::Add(Common::FloorStats::Get().dispatches, 1);
+	}
+	if (LoadDispatchTop::Enabled()) {
+		LoadDispatchTop::Note(m_sh_ctx.GetCs().cs_regs.data_addr, 0, true);
 	}
 	if (ImgRef::Address() != 0) {
 		ImgRef::Scan("dispatch", m_sh_ctx.GetCs().cs_regs.data_addr, m_sh_ctx.GetCs().cs_user_sgpr,

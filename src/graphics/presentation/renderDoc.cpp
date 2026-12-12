@@ -34,6 +34,10 @@
 #include <dlfcn.h>
 #endif
 
+namespace Kernel::GameSettingsGuard {
+void NoteLoadFrame(); // gameSettingsGuard.cpp: [tex-stream]
+} // namespace Kernel::GameSettingsGuard
+
 namespace Libs::Graphics {
 
 enum class RenderDocState : uint32_t {
@@ -172,6 +176,8 @@ uint64_t AllocCountTotal(); // allocStats.cpp
 void     AllocSitesReport(double elapsed); // allocStats.cpp: [alloc-site] (KYTY_ALLOC_SITES)
 
 // KYTY_FLOOR_LOG=1: the `[floor]` line, once a second (floorStats.h).
+void LoadDispatchTopFrame(uint64_t dispatches, double t); // graphicsRun.cpp: [load-dispatch]
+
 static void ReportFloor() {
 	using Clock = std::chrono::steady_clock;
 	static Clock::time_point window_start = Clock::now();
@@ -251,6 +257,10 @@ static void ReportFloor() {
 			             mb(14), n(15), n(16), n(17), mb(18), n(19), ms(30), n(20), n(21), ms(22), ms(23),
 			             ms(24), ms(25), n(26), n(27), n(28), n(31), n(32), n(33), n(34), n(35), n(36), mb(37),
 			             ms(38), n(39), ms(40), ms(41), ms(42), ms(43), mb(44), ms(45), mb(46));
+		}
+		if (have_before) {
+			LoadDispatchTopFrame(d[27], std::chrono::duration<double>(now - run_start).count());
+			if (d[27] >= 8000) Kernel::GameSettingsGuard::NoteLoadFrame(); // [tex-stream] for 5 s
 		}
 		have_before = true;
 	}
