@@ -631,12 +631,12 @@ void KbmStatsTick(uint64_t now_ms, bool want) {
 		const uint64_t c = InputDevice::g_post_calls.load(std::memory_order_relaxed);
 		const uint64_t w = InputDevice::g_post_writes.load(std::memory_order_relaxed);
 		std::printf("[mouse] modo=%s pico=%.2f (1.00 = stick a tope) capturado=%s quiere=%s eventos/s=%u (con movimiento %u) teclas/s=%u (recibidas %u) dispositivo=%d (3=teclado) "
-		            "stick virtual/s=%u ultimo=(%.2f,%.2f) gancho=%s llamadas/s=%llu escrituras/s=%llu\n",
+		            "stick virtual/s=%u ultimo=(%.2f,%.2f) gancho=%s llamadas/s=%.1f escrituras/s=%.1f\n",
 		            InputDevice::PostDzActive() ? "nativo (tras la zona muerta, sin techo del stick)" : "stick virtual",
 		            InputDevice::g_post_peak.exchange(0.0f, std::memory_order_relaxed), g_kbm.captured ? "si" : "no", want ? "si" : "no", g_kst.motion / 2, g_kst.motion_nz / 2, g_kst.keys / 2, g_kst.keys_raw / 2,
 		            InputDevice::Active(), g_kst.stick_out / 2, g_kst.last_sx, g_kst.last_sy,
-		            InputDevice::PostDzActive() ? "activo" : "no", static_cast<unsigned long long>((c - g_kst.calls0) / 2),
-		            static_cast<unsigned long long>((w - g_kst.writes0) / 2));
+		            InputDevice::PostDzActive() ? "activo" : "no", static_cast<double>(c - g_kst.calls0) / 2.0,
+		            static_cast<double>(w - g_kst.writes0) / 2.0);
 		std::fflush(stdout);
 	}
 	g_kst.calls0  = InputDevice::g_post_calls.load(std::memory_order_relaxed);
@@ -744,7 +744,7 @@ void KbmSetCapture(SDL_Window* window, bool on) {
 			g_kbm.output = false;
 		}
 		LOGF("(kbm) mouse %s\n", on ? "captured" : "released");
-		std::printf("[mouse] modo=%s pico=%.2f (1.00 = stick a tope) capturado=%s\n", on ? "si" : "no");
+		std::printf("[mouse] captura %s\n", on ? "si (raton capturado: camara con raton)" : "no (raton suelto)");
 		std::fflush(stdout);
 	} else {
 		static int fails = 0;

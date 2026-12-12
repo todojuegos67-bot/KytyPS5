@@ -297,10 +297,10 @@ void InstallCamBoost(uint64_t base) {
 // 0x045df2c5 and 0x045e60ea right after the vtable +0xb8 call = FUN_045e0920, the stick -> rate step with the
 // CameraStickConfig ramp: TurnAccel [+0x100], TurnDecel [+0x104], TurnAccelAccel [+0x108], TurnAccelMin [+0x10c],
 // copied from the config by FUN_045e20e0 at 0x045e2229..0x045e22cc, speeds [+0xa0..+0xac] = Max*Speed * FOV factor).
-// FUN_045df320: rate (x,y) [+0x2f4/+0x2f8] (blended to [+0x264/+0x268] when [+0x26c] < 1, scripted camera);
+// FUN_045df320: rate (x,y) [+0x2f4/+0x2f8] (blended to [+0x264/+0x268] smoothing weight [+0x26c]: < 1 blends, >= 1 copies);
 // free branch ([+0x324] == 0, 0x045df510): yaw [+0x2bc] += dt*rate.x, pitch [+0x2c0] += dt*rate.y, yaw wrapped to
 // +-pi (0x077e7928 = 1/2pi, 0x077e7328 = -2pi), then pitch clamped to [+0x2fc, +0x300] (0x045df6e0..0x045df6f8);
-// constrained branch ([+0x324] != 0, yaw range [+0x304, +0x308], lock-on / scripted): left to the game.
+// constrained branch ([+0x324] != 0, yaw range [+0x304, +0x308], lock-on / limited): left to the game.
 // KYTY_CAM1: the entry is hooked (6 bytes 55 48 89 e5 53 50 -> jmp stub); after the original, with the keyboard /
 // mouse playing and the camera free, the mouse counts since the last call go straight into yaw / pitch
 // (grados_por_cuenta * sensibilidad), wrapped and clamped like the game; no curve, no ramp, no ceiling. The
@@ -323,17 +323,52 @@ bool Cam1Match(const uint8_t* p) {
 	return true;
 }
 
+// [cam1] diagnostics, printed once a second by Cam1Hook while the keyboard/mouse plays.
+std::atomic<uint32_t> g_c1_applied {0}, g_c1_nodelta {0}, g_c1_constr {0}, g_c1_pad {0};
+std::atomic<float>    g_c1_deg {0.0f};
+int64_t               g_c1_next_ns = 0;
+uint64_t              g_c1_cams[4] {};
+uint32_t              g_c1_ncams = 0;
+
+void Cam1Report(uint64_t cam) {
+	bool seen = false;
+	for (uint32_t i = 0; i < g_c1_ncams; i++) seen = seen || g_c1_cams[i] == cam;
+	if (!seen && g_c1_ncams < 4) g_c1_cams[g_c1_ncams++] = cam;
+	const int64_t now = NowNs();
+	if (now < g_c1_next_ns) return;
+	if (g_c1_next_ns != 0) {
+		const uint32_t a = g_c1_applied.exchange(0), n = g_c1_nodelta.exchange(0), c = g_c1_constr.exchange(0), p = g_c1_pad.exchange(0);
+		const float    d = g_c1_deg.exchange(0.0f);
+		if (a + c != 0 || InputDevice::g_mouse_captured.load(std::memory_order_relaxed))
+			std::printf("[cam1] aplicado/s=%u giro=%.1f grados/s | sin aplicar/s: sin delta %u, lock-on/limitada %u, mando o no capturado %u | camaras=%u (0x%llx)\n",
+			            a, static_cast<double>(d), n, c, p, g_c1_ncams, static_cast<unsigned long long>(g_c1_cams[0]));
+	}
+	g_c1_ncams   = 0;
+	g_c1_next_ns = now + 1000000000;
+}
+
 void KYTY_SYSV_ABI Cam1Hook(uint64_t cam, float dt) {
 	g_cam1_tramp(cam, dt);
 	g_cam1_calls.fetch_add(1, std::memory_order_relaxed);
-	if (!InputDevice::PostDzActive()) return; // a pad: the game's camera
-	const bool constrained = *reinterpret_cast<const uint8_t*>(cam + 0x324) != 0;
-	const bool scripted    = *reinterpret_cast<const float*>(cam + 0x26c) < 1.0f;
-	if (constrained || scripted) return; // lock-on / scripted: the stick path (Hook) drives it as before
+	Cam1Report(cam);
+	if (!InputDevice::PostDzActive()) { // a pad, or the mouse not captured: the game's camera
+		g_c1_pad.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	// Ghidra 0x045df326..0x045df3a5: [+0x26c] is only the smoothing weight of the turn rate (rate = lerp([+0x2f4],
+	// [+0x264], w); w >= 1 copies it), NOT a scripted-camera flag: the old test "w < 1 -> stick" left the mouse out of
+	// the normal camera. Only [+0x324] != 0 (0x045df399: yaw limited to [+0x304,+0x308] around [+0x31c]) goes to the stick.
+	if (*reinterpret_cast<const uint8_t*>(cam + 0x324) != 0) {
+		g_c1_constr.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
 	g_cam1_free_ns.store(NowNs(), std::memory_order_relaxed);
 	float dx = InputDevice::g_post_dx.exchange(0.0f, std::memory_order_relaxed);
 	float dy = InputDevice::g_post_dy.exchange(0.0f, std::memory_order_relaxed);
-	if (dx == 0.0f && dy == 0.0f) return;
+	if (dx == 0.0f && dy == 0.0f) {
+		g_c1_nodelta.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
 	if (InputDevice::g_mouse_invert_y.load(std::memory_order_relaxed)) dy = -dy;
 	const float k     = g_cam1_rad * std::clamp(InputDevice::g_mouse_sens.load(std::memory_order_relaxed), 0.1f, 5.0f);
 	auto*       yaw   = reinterpret_cast<float*>(cam + 0x2bc);
@@ -346,6 +381,8 @@ void KYTY_SYSV_ABI Cam1Hook(uint64_t cam, float dt) {
 	if (lo <= hi) p = std::clamp(p, lo, hi);
 	*yaw   = y;
 	*pitch = p;
+	g_c1_applied.fetch_add(1, std::memory_order_relaxed);
+	g_c1_deg.store(g_c1_deg.load(std::memory_order_relaxed) + std::hypot(dx, dy) * k * 57.29578f, std::memory_order_relaxed);
 	InputDevice::g_post_writes.fetch_add(1, std::memory_order_relaxed);
 }
 
