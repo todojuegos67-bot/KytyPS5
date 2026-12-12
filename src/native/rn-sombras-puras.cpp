@@ -2889,12 +2889,33 @@ void TardeSoltar(void* p) {
 // bind + push + vkCmdDrawIndexed por draw, un registro y un VkDrawIndirectCommand en el anillo y UN vkCmdDrawIndirect por
 // grupo de estado de rasterizado (cull, cara, sesgo). Profundidad sola con GREATER_OR_EQUAL y escritura: el resultado es
 // el maximo, igual en cualquier orden. Todo lo demas, igual que hoy.
-static bool GdEntorno() {
-	static const bool on = [] { const char* v = std::getenv("KYTY_SOMBRAS_GD"); return v != nullptr && v[0] == '1'; }();
+// (12-12 GD2) KYTY_SOMBRAS_GD2=1 (en vivo con KYTY_CONVAR_AB o fijo en el entorno): GD + LECTURA + UMBRAL + ANCLA2 y
+// ademas: sin releer la camara de la cascada en el ancla (log 092214: igual 40788 / CAMBIADA 0; con KYTY_SOMBRAS_VERIFICA
+// se sigue releyendo y contando), parametros del PS reutilizados por lo que el PS LEE (antes la clave tenia pk[0]/pk[1]/
+// pk[5], distintos en cada dibujo: 0 reutilizados), direccion de los bufers de UV con memo de 8 por ancla, contadores del
+// grabado sumados una vez por ancla y desglose del ancla aparte para GD2 (con el grabado por subpartes). Apagado por defecto.
+static bool Gd2Entorno() {
+	static const bool on = [] { const char* v = std::getenv("KYTY_SOMBRAS_GD2"); return v != nullptr && v[0] == '1'; }();
 	return on;
 }
+static bool Gd2() {
+	if (Gd2Entorno()) return true;
+	if (!AbInterruptores::g_ready.load(std::memory_order_acquire)) return false;
+	static std::atomic<int>* const slot = AbInterruptores::Slot("KYTY_SOMBRAS_GD2");
+	return slot->load(std::memory_order_relaxed) == 1;
+}
+static bool Gd2Posible() {
+	if (Gd2Entorno()) return true;
+	if (!AbInterruptores::g_ready.load(std::memory_order_acquire)) return false;
+	static std::atomic<int>* const slot = AbInterruptores::Slot("KYTY_SOMBRAS_GD2");
+	return slot != &AbInterruptores::g_zero;
+}
+static bool GdEntorno() {
+	static const bool on = [] { const char* v = std::getenv("KYTY_SOMBRAS_GD"); return v != nullptr && v[0] == '1'; }();
+	return on || Gd2Entorno();
+}
 static bool GdPosible() { // (reservar sitio: con el entorno o si alguna ventana A/B nombra el interruptor)
-	if (GdEntorno()) return true;
+	if (GdEntorno() || Gd2Posible()) return true;
 	if (!AbInterruptores::g_ready.load(std::memory_order_acquire)) return false;
 	static std::atomic<int>* const slot = AbInterruptores::Slot("KYTY_SOMBRAS_GD");
 	return slot != &AbInterruptores::g_zero;
@@ -2902,14 +2923,14 @@ static bool GdPosible() { // (reservar sitio: con el entorno o si alguna ventana
 std::atomic<uint64_t> g_um[3] {}; // (12-12 umbral-gpu) 0 por la GPU, 1 leido en el ancla (sin direccion), 2 leido al grabar (sin GD)
 static bool UmbralGpu() { // (12-12) KYTY_SOMBRAS_UMBRAL=1 en una ventana de KYTY_CONVAR_AB (o fijo en el entorno)
 	static const bool env = [] { const char* v = std::getenv("KYTY_SOMBRAS_UMBRAL"); return v != nullptr && v[0] == '1'; }();
-	if (env) return true;
+	if (env || Gd2()) return true;
 	if (!AbInterruptores::g_ready.load(std::memory_order_acquire)) return false;
 	static std::atomic<int>* const slot = AbInterruptores::Slot("KYTY_SOMBRAS_UMBRAL");
 	return slot->load(std::memory_order_relaxed) == 1;
 }
 static bool LecturaRapida() { // (12-12) KYTY_SOMBRAS_LECTURA=1 en una ventana de KYTY_CONVAR_AB (o fijo en el entorno)
 	static const bool env = [] { const char* v = std::getenv("KYTY_SOMBRAS_LECTURA"); return v != nullptr && v[0] == '1'; }();
-	if (env) return true;
+	if (env || Gd2()) return true;
 	if (!AbInterruptores::g_ready.load(std::memory_order_acquire)) return false;
 	static std::atomic<int>* const slot = AbInterruptores::Slot("KYTY_SOMBRAS_LECTURA");
 	return slot->load(std::memory_order_relaxed) == 1;
@@ -2919,14 +2940,14 @@ static bool LecturaRapida() { // (12-12) KYTY_SOMBRAS_LECTURA=1 en una ventana d
 // contaban), lecturas sin cronometro por lectura, partes sumadas una vez por ancla, direccion del bufer de UV por ancla.
 static bool Ancla2() {
 	static const bool env = [] { const char* v = std::getenv("KYTY_SOMBRAS_ANCLA2"); return v != nullptr && v[0] == '1'; }();
-	if (env) return true;
+	if (env || Gd2()) return true;
 	if (!AbInterruptores::g_ready.load(std::memory_order_acquire)) return false;
 	static std::atomic<int>* const slot = AbInterruptores::Slot("KYTY_SOMBRAS_ANCLA2");
 	return slot->load(std::memory_order_relaxed) == 1;
 }
 std::atomic<uint64_t> g_a2_anclas {0}, g_a2_ns {0}, g_a2_bda_llamadas {0}, g_a2_bda_cache {0}, g_a2_ps_memo[2] {}, g_a2_piel_memo[2] {};
 static bool GdOn() {
-	if (GdEntorno()) return true;
+	if (GdEntorno() || Gd2()) return true;
 	if (!AbInterruptores::g_ready.load(std::memory_order_acquire)) return false;
 	static std::atomic<int>* const slot = AbInterruptores::Slot("KYTY_SOMBRAS_GD");
 	return slot->load(std::memory_order_relaxed) == 1;
@@ -2934,6 +2955,7 @@ static bool GdOn() {
 std::atomic<uint64_t> g_gd_ns {0}, g_gd_ns_viejo {0}, g_gd_anclas {0}, g_gd_anclas_viejo {0};      // ns de GrabarTarde (con / sin GD)
 std::atomic<uint64_t> g_gd_dib {0}, g_gd_grupos {0}, g_gd_sin_bda {0}, g_gd_sin_sitio {0};
 std::atomic<uint64_t> g_gd_cand {0}, g_gd_sin_anillo {0}, g_gd_ps {0};
+std::atomic<uint64_t> g_ta2[8] {}, g_tg2[4] {}, g_a2b_anclas {0}, g_cam_saltada {0}; // (12-12 GD2) desglose solo de las anclas GD2 + grabado por subpartes
 std::atomic<uint64_t> g_ta[8] {}; // (12-12) ns del ancla por parte: 0 camara, 1 fila+T#, 2 PS+rango+ib, 3 estaticas, 4 piel, 5 grabado, 7 bucle          // draws hechos por la GPU, grupos
 std::atomic<uint64_t> g_f0_pipes[4] {}, g_f0_listas[4] {};                                          // F0: pipelines distintos por cascada
 std::atomic<uint64_t> g_f0_arena {0}, g_f0_est {0}, g_f0_recrea {0}, g_f0_mismo {0};                // F0: DefaultTagg, recreaciones
@@ -2990,6 +3012,18 @@ static void InformeGd() {
 		            an, U(t[0]), U(t[1]), U(t[2]), U(t[6]), U(t[3]), U(t[4]), U(t[5]), U(t[7]), U(e[0]), U(e[1]), U(e[2]), U(e[3]), U(e[4]),
 		            static_cast<unsigned long long>(g_lr_directas.exchange(0)), static_cast<unsigned long long>(g_lr_lentas.exchange(0)));
 	}
+	{ // (12-12 GD2) desglose SOLO de las anclas con GD2
+		const double n = static_cast<double>(g_a2b_anclas.exchange(0));
+		auto         U = [n](uint64_t ns) { return n > 0 ? static_cast<double>(ns) / n / 1000.0 : 0.0; };
+		uint64_t     t[8], g[4];
+		for (int i = 0; i < 8; ++i) t[i] = g_ta2[i].exchange(0);
+		for (int i = 0; i < 4; ++i) g[i] = g_tg2[i].exchange(0);
+		std::printf("[sombras-ancla] (12-12 GD2) us por ancla GD2 (%.0f anclas): camara %.1f (saltadas %llu), fila+T# %.1f, parametros PS %.1f, "
+		            "fundido+rango+indices %.1f, estaticas %.1f, piel %.1f, grabado %.1f (barrera+inicio+F0 %.1f, dibujos %.1f, grupos %.1f), "
+		            "bucle %.1f | TOTAL dentro %.1f\n",
+		            n, U(t[0]), (unsigned long long) g_cam_saltada.exchange(0), U(t[1]), U(t[2]), U(t[6]), U(t[3]), U(t[4]), U(t[5]), U(g[0]),
+		            U(g[1]), U(g[2]), U(t[7]), U(t[0] + t[1] + t[2] + t[3] + t[4] + t[5] + t[6] + t[7]));
+	}
 	{ // (12-12 ancla2)
 		const double n2 = static_cast<double>(g_a2_anclas.exchange(0)), ns2 = static_cast<double>(g_a2_ns.exchange(0));
 		std::printf("[sombras-ancla] (12-12 ancla2) anclas con ANCLA2 %.0f, %.2f us/ancla | direccion del bufer de UV: llamadas %llu, reutilizadas %llu | "
@@ -3034,23 +3068,26 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 	bool        hay = false;
 	uint64_t    tq  = RnEnvio::AhoraNs(); // (12-12 desglose del ancla: g_ta[], ver InformeGd)
 	const bool  a2  = Ancla2();
+	const bool  g2  = Gd2(); // (12-12 GD2)
 	t_a2_ultima     = a2;
 	uint64_t    tloc[8] {}; // (12-12 ancla2: partes sumadas aqui y volcadas una vez al final)
 	auto        Parte = [&tq, &tloc](int k) { const uint64_t n = RnEnvio::AhoraNs(); tloc[k] += n - tq; tq = n; };
+	if (g2) g_a2b_anclas.fetch_add(1, std::memory_order_relaxed);
 	struct Volcar {
 		uint64_t* tl;
+		bool      g2;
 		~Volcar() {
 			for (int k = 0; k < 8; ++k)
-				if (tl[k] != 0) g_ta[k].fetch_add(tl[k], std::memory_order_relaxed);
+				if (tl[k] != 0) (g2 ? g_ta2 : g_ta)[k].fetch_add(tl[k], std::memory_order_relaxed);
 			if (t_lentas_loc != 0) g_lr_lentas.fetch_add(t_lentas_loc, std::memory_order_relaxed), t_lentas_loc = 0;
 			t_ligero = false, t_rapida = false;
 		}
-	} volcar {tloc};
+	} volcar {tloc, g2};
 	t_ligero = a2;
 	struct PsMemo {
 		int      tx;
 		bool     om, ok;
-		uint64_t pk[6], cam, ud, ub, uy;
+		uint64_t pk[6], cam, ud, ub, uy, k3[3];
 		float    f[12];
 	};
 	constexpr uint32_t kPsMemoN = 32;
@@ -3070,7 +3107,8 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 		}
 		CompararFoto(t);
 	}
-	if (t->cam_cpu != nullptr && t->cam_src != 0) {
+	if (g2 && !Verifica()) g_cam_saltada.fetch_add(1, std::memory_order_relaxed); // (12-12 GD2: 0 cambios en 40788 relecturas)
+	else if (t->cam_cpu != nullptr && t->cam_src != 0) {
 		// (12-11o) la vista de la cascada de AHORA: el DMA del juego (0x9131c0 en 0xa047de) la copia al bufer fijo de la GPU
 		// al ejecutarse la DCB, antes de este ancla; el nativo la habia copiado al anotar (hilo del juego)
 		alignas(16) uint8_t cam[0x720];
@@ -3159,11 +3197,18 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 			t_um_omitir = gd && UmbralGpu() && d.t_base == 0 && d.v2 < 0 && d.pipe_t < 4 && g_vk.pipe_gdt[d.pipe_t] != VK_NULL_HANDLE;
 			t_um_dir    = 0;
 			bool pok = false;
+			// (12-12 GD2) clave = solo lo que PsParams LEE: pk[3] siempre, pk[2] (fila / V# de la instancia) y la camara
+			// (0x6ac) solo en los tipos que los leen. pk[0]/pk[1]/pk[5] no los lee y cambian en cada dibujo.
+			const TipoTex tt  = kPsTex[d.ps_tx].tipo;
+			const bool    u2  = tt == TAi || tt == TAiL || tt == TAiLA || tt == TL || tt == TLA || tt == TAL || tt == TALA;
+			const bool    uc  = tt == TL || tt == TLA || tt == TAiL || tt == TAL || tt == TALA || tt == TAiLA;
+			const uint64_t k3[3] = {u2 ? d.ps_pk[2] : 0, d.ps_pk[3], uc ? d.ps_cam : 0};
 			if (a2) { // (12-12 ancla2) mismo PS + mismos punteros en esta ancla -> mismo resultado (nada corre entre dos dibujos del ancla)
 				PsMemo* m = nullptr;
 				for (uint32_t q = 0; q < ps_memo_n; ++q)
-					if (ps_memo[q].tx == d.ps_tx && ps_memo[q].om == t_um_omitir && ps_memo[q].cam == d.ps_cam &&
-					    std::memcmp(ps_memo[q].pk, d.ps_pk, sizeof(d.ps_pk)) == 0) {
+					if (ps_memo[q].tx == d.ps_tx && ps_memo[q].om == t_um_omitir &&
+					    (g2 ? std::memcmp(ps_memo[q].k3, k3, sizeof(k3)) == 0
+					        : ps_memo[q].cam == d.ps_cam && std::memcmp(ps_memo[q].pk, d.ps_pk, sizeof(d.ps_pk)) == 0)) {
 						m = &ps_memo[q];
 						break;
 					}
@@ -3177,6 +3222,7 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 						PsMemo& n = ps_memo[ps_memo_n++];
 						n.tx = d.ps_tx, n.om = t_um_omitir, n.cam = d.ps_cam, n.ok = pok;
 						std::memcpy(n.pk, d.ps_pk, sizeof(d.ps_pk));
+						std::memcpy(n.k3, k3, sizeof(k3));
 						std::memcpy(n.f, f, sizeof(f));
 						n.ud = t_um_dir, n.ub = t_um_b2, n.uy = t_um_bytes;
 					}
@@ -3338,6 +3384,9 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 	ri.layerCount        = 1;
 	ri.pDepthAttachment  = &dep;
 	const uint32_t vq = Verifica() ? Ver::Reservar(cb, t->dib.data(), t->dib.size(), true, t->c) : UINT32_MAX;
+	uint64_t       tg[4] {}, tgq = g2 ? RnEnvio::AhoraNs() : 0; // (12-12 GD2) grabado: 0 barrera+inicio, 1 bucle, 2 grupos, 3 F0
+	auto           SubG = [&tg, &tgq, g2](int k) { if (!g2) return; const uint64_t n = RnEnvio::AhoraNs(); tg[k] += n - tgq; tgq = n; };
+	uint64_t       n_ps = 0, n_dib = 0, n_grp = 0, n_ok = 0; // (contadores del grabado: una suma por ancla)
 	D.vkCmdBeginRendering(cb, &ri);
 	const VkViewport vp {0.0f, static_cast<float>(t->alto), static_cast<float>(t->ancho), -static_cast<float>(t->alto), 0.0f, 1.0f};
 	const VkRect2D   sc {{0, 0}, {t->ancho, t->alto}};
@@ -3359,6 +3408,7 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 		g_f0_pipes[c].fetch_add(static_cast<uint64_t>(std::popcount(m)), std::memory_order_relaxed);
 		g_f0_listas[c].fetch_add(1, std::memory_order_relaxed);
 	}
+	SubG(0);
 	// (12-12 F1/F1b GPU-driven) estaticas (sin PS y con PS de recorte) con direcciones: registro de 144 B + argumentos en
 	// el anillo; se dibujan juntas al final (agrupadas por pipeline, texturas y estado de rasterizado, comparados enteros)
 	// o, con verificacion, una a una en su sitio con su consulta
@@ -3381,6 +3431,9 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 	gd_pend.clear();
 	VkBuffer uv_buf = VK_NULL_HANDLE;
 	uint64_t uv_bda = 0, bda_cache = 0, bda_llam = 0;
+	VkBuffer uv_mb[8] {}; // (12-12 GD2) memo de 8 bufers de UV por ancla (fijados en esta lista: misma direccion)
+	uint64_t uv_md[8] {};
+	uint32_t uv_mn = 0;
 	uint32_t            gd_n   = 0;
 	const bool          ver_gd = gd && vq != UINT32_MAX;
 	auto GdEstado = [&](const Dib& d) {
@@ -3418,7 +3471,14 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 			uint64_t uva = 0;
 			if (d.pipe_t >= 0 && d.uvb != VK_NULL_HANDLE && d.uvo % 4 == 0 && d.uvs % 4 == 0) {
 				uint64_t b0 = 0;
-				if (a2 && d.uvb == uv_buf) { // (12-12 ancla2: mismo VkBuffer fijado en esta lista -> misma direccion)
+				int mq = -1;
+				if (g2)
+					for (uint32_t q = 0; q < uv_mn; ++q)
+						if (uv_mb[q] == d.uvb) { mq = static_cast<int>(q); break; }
+				if (mq >= 0) {
+					b0 = uv_md[mq];
+					++bda_cache;
+				} else if (a2 && d.uvb == uv_buf) { // (12-12 ancla2: mismo VkBuffer fijado en esta lista -> misma direccion)
 					b0 = uv_bda;
 					++bda_cache;
 				} else {
@@ -3426,6 +3486,7 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 					bi.buffer = d.uvb; // (VkBuffer de MallasPuras: creado con SHADER_DEVICE_ADDRESS)
 					b0        = D.vkGetBufferDeviceAddress(RnEnvio::g_dev.device, &bi);
 					uv_buf = d.uvb, uv_bda = b0;
+					if (g2) uv_mb[uv_mn & 7u] = d.uvb, uv_md[uv_mn & 7u] = b0, uv_mn = uv_mn < 8 ? uv_mn + 1 : 8;
 					++bda_llam;
 				}
 				uva               = b0 != 0 ? b0 + d.uvo : 0;
@@ -3439,7 +3500,7 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 				GdReg          r {};
 				r.ia = d.gd_ia, r.va = d.gd_va, r.uva = uva, r.isz = d.isz, r.uvs = static_cast<uint32_t>(d.uvs);
 				std::memcpy(r.r, d.push, sizeof(r.r));
-				if (d.pipe_t >= 0) std::memcpy(r.f, &d.push[16], sizeof(r.f)), g_gd_ps.fetch_add(1, std::memory_order_relaxed);
+				if (d.pipe_t >= 0) std::memcpy(r.f, &d.push[16], sizeof(r.f)), ++n_ps;
 				if (d.um_dev != 0) { // (12-12 umbral-gpu) direccion del umbral en pad.zw y bit 32
 					const uint32_t lo = static_cast<uint32_t>(d.um_dev), hi = static_cast<uint32_t>(d.um_dev >> 32u);
 					std::memcpy(&r.r[14], &lo, 4);
@@ -3458,9 +3519,7 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 					Ver::Antes(cb, d, vq + static_cast<uint32_t>(i));
 					D.vkCmdDrawIndirect(cb, t->gd_args.bufer, t->gd_args.offset + uint64_t {k} * 16u, 1, 16);
 					Ver::Despues(cb, vq + static_cast<uint32_t>(i));
-					g_gd_dib.fetch_add(1, std::memory_order_relaxed);
-					g_gd_grupos.fetch_add(1, std::memory_order_relaxed);
-					g_tarde_ok.fetch_add(1, std::memory_order_relaxed);
+					++n_dib, ++n_grp, ++n_ok;
 				} else {
 					GdPend g {};
 					g.cull = d.cull, g.cara = d.cara, g.bias = d.bias != 0 ? 1u : 0u;
@@ -3523,8 +3582,9 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 		if (vq != UINT32_MAX) Ver::Antes(cb, d, vq + static_cast<uint32_t>(i));
 		D.vkCmdDrawIndexed(cb, d.cuenta, 1, d.inicio, 0, 0);
 		if (vq != UINT32_MAX) Ver::Despues(cb, vq + static_cast<uint32_t>(i));
-		g_tarde_ok.fetch_add(1, std::memory_order_relaxed);
+		++n_ok;
 	}
+	SubG(1);
 	if (!gd_pend.empty()) {
 		// (12-12 F1/F1b) un vkCmdDrawIndirect por grupo (pipeline + texturas + estado); argumentos contiguos por grupo
 		std::stable_sort(gd_pend.begin(), gd_pend.end(), [](const GdPend& a, const GdPend& b) { return a.Tupla() < b.Tupla(); });
@@ -3543,12 +3603,17 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 				GdBind(gd_pend[j].pipe, gd_pend[j].dib);
 			GdEstado(t->dib[gd_pend[j].dib]);
 			D.vkCmdDrawIndirect(cb, t->gd_args.bufer, t->gd_args.offset + j * 16u, static_cast<uint32_t>(e - j), 16);
-			g_gd_grupos.fetch_add(1, std::memory_order_relaxed);
-			g_gd_dib.fetch_add(e - j, std::memory_order_relaxed);
-			g_tarde_ok.fetch_add(e - j, std::memory_order_relaxed);
+			++n_grp, n_dib += e - j, n_ok += e - j;
 			j = e;
 		}
 	}
+	SubG(2);
+	if (n_ps != 0) g_gd_ps.fetch_add(n_ps, std::memory_order_relaxed);
+	if (n_dib != 0) g_gd_dib.fetch_add(n_dib, std::memory_order_relaxed);
+	if (n_grp != 0) g_gd_grupos.fetch_add(n_grp, std::memory_order_relaxed);
+	if (n_ok != 0) g_tarde_ok.fetch_add(n_ok, std::memory_order_relaxed);
+	if (g2)
+		for (int k = 0; k < 3; ++k) g_tg2[k].fetch_add(tg[k], std::memory_order_relaxed);
 	Parte(5); // grabado Vulkan (barrera, render pass, dibujos)
 	if (bda_llam != 0) g_a2_bda_llamadas.fetch_add(bda_llam, std::memory_order_relaxed);
 	if (bda_cache != 0) g_a2_bda_cache.fetch_add(bda_cache, std::memory_order_relaxed);
