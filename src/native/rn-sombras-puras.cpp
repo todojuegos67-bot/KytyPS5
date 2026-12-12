@@ -1315,7 +1315,6 @@ struct Dib {
 	VkDeviceSize vo = 0, io = 0;
 	uint32_t     cuenta = 0, inicio = 0, isz = 2;
 	uint32_t     cull = 0, cara = 0, bias = 0;
-	uint8_t      ras_sel = 0; // (12-12 c2-diag) bloque de rasterizado elegido (mat+0x3e0 -> 0/1/2)
 	float        cte = 0, pend = 0;
 	float        push[28] {}; // (r0, r1, r2, pad; con PS que muestrea ademas f0, f1, f2: gpu_rn_sombras_ps.frag)
 	// (12-09h) PS que muestrea: pipeline por formato de la UV (-1: el de solo profundidad), la UV (enlace 1) y las dos
@@ -2211,7 +2210,6 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 	d.isz = (iv1 & 0x3fff0000u) == 0x40000u ? 4u : 2u;
 	if (!Lee(m3e0, mat + 0x3e0)) return mal(MOtro);
 	if (!Rasterizado(s, m3e0 == 2 ? 2u : m3e0 == 1 ? 1u : 0u, d)) return mal(MRas);
-	d.ras_sel = static_cast<uint8_t>(m3e0 == 2 ? 2u : m3e0 == 1 ? 1u : 0u);
 	uint64_t                 ibytes = 0;
 	const MallasPuras::Vista vi     = Reintenta([&] { return MallasPuras::BuscarRanura(cmesh, 0, &ibytes); }, g_esp_malla);
 	if (!vi) {
@@ -2605,8 +2603,6 @@ constexpr uint32_t kN = 32768;
 struct Info {
 	uint64_t vh;
 	uint8_t  via, clase, tarde, bias;
-	uint8_t  cull = 0, sel = 0; // (12-12 c2-diag) cull de Vulkan y bloque de rasterizado (mat+0x3e0) del draw nativo
-	float    cte = 0, pend = 0; // (12-12 c2-diag) sesgo que puso el nativo (constante, pendiente ya /16)
 };
 // (12-11b) desglose: por via (estatica/vieja/reciente/skinning) x (en la lista / diferido al ancla), por VS, y cuantas
 // muestras da cada draw distinto (pocas = bordes de triangulo por redondeo; miles = geometria de otra pose)
@@ -2674,8 +2670,7 @@ uint32_t Reservar(VkCommandBuffer cb, const Dib* dib, size_t n, bool solo_tarde,
 	p.info.resize(n);
 	for (size_t i = 0; i < n; ++i) {
 		p.info[i] = {dib[i].vh, dib[i].via, static_cast<uint8_t>(dib[i].clase), static_cast<uint8_t>(dib[i].tarde ? 1 : 0),
-		             static_cast<uint8_t>(dib[i].bias != 0 ? 1 : 0), static_cast<uint8_t>(dib[i].cull), dib[i].ras_sel,
-		             dib[i].cte, dib[i].pend};
+		             static_cast<uint8_t>(dib[i].bias != 0 ? 1 : 0)};
 		p.usado[i] = (solo_tarde ? dib[i].tarde : !dib[i].tarde) && dib[i].vb != VK_NULL_HANDLE; // (los tarde los mide GrabarTarde, en su propio rango)
 	}
 	g_v.pend.push_back(std::move(p));
@@ -2727,17 +2722,6 @@ void Leer() {
 					if (p.info[i].bias != 0) ++e->dist_bias;
 				}
 				++g_hist[Cubo(r[2 * i])];
-				{ // (12-12 c2-diag) los primeros 24 distintos: el sesgo NATIVO (comparar con [sombras-verifica-emu], el del CP)
-					static uint32_t n_diag = 0;
-					if (n_diag < 24) {
-						++n_diag;
-						const Info& f = p.info[i];
-						std::printf("[sombras-verifica-nat] distinto %u: cascada %u VS 0x%016llx via %u%s muestras %llu | NATIVO: sesgo %u "
-						            "cte %g pend(/16) %g cull %u bloque mat+0x3e0 %u\n",
-						            n_diag, static_cast<unsigned>(p.c), static_cast<unsigned long long>(f.vh), f.via, f.tarde ? "(ancla)" : "",
-						            static_cast<unsigned long long>(r[2 * i]), f.bias, f.cte, f.pend, f.cull, f.sel);
-					}
-				}
 				g_dist[p.c & 3].fetch_add(1, std::memory_order_relaxed);
 				g_muestras[p.c & 3].fetch_add(r[2 * i], std::memory_order_relaxed);
 				if (g_primero_c.load(std::memory_order_relaxed) == 9) {
