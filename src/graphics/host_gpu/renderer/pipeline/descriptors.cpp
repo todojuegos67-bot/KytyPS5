@@ -5059,26 +5059,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		uint64_t                                descriptor_size    = 0;
 		bool                                    bounded  = false;
 	};
-	// KYTY_COMMIT_TLS (on; =0 off): the written ranges reuse this thread's storage instead of a
-	// heap allocation per draw (same contents by construction; a nested commit falls back to a
-	// local vector).
-	static const bool commit_tls = [] {
-		const char* value = std::getenv("KYTY_COMMIT_TLS");
-		return value == nullptr || value[0] != '0';
-	}();
-	thread_local std::vector<WrittenRange> tls_written_ranges;
-	thread_local bool                      tls_written_busy = false;
-	std::vector<WrittenRange>              local_written_ranges;
-	const bool use_tls = commit_tls && !tls_written_busy;
-	auto&      written_ranges = use_tls ? tls_written_ranges : local_written_ranges;
-	written_ranges.clear();
-	struct TlsRelease {
-		bool active;
-		~TlsRelease() {
-			if (active) tls_written_busy = false;
-		}
-	} tls_release {use_tls};
-	if (use_tls) tls_written_busy = true;
+	std::vector<WrittenRange> written_ranges;
 	bool                      written_gathered = false;
 	for (const auto* reader: prepared_bindings) {
 		const auto& reads = reader->runtime->resources->specialization_reads;
