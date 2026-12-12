@@ -342,15 +342,15 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 		// (vram2, 12-07) APAGADO por defecto (=1 lo enciende): en ReBAR son +768 MiB de VRAM que el build del 28/11 (log
 		// 20261207-200048-664, anillo en RAM) no gastaba ([vram-emu] "otros 768 (1)" en 20261207-194541-324).
 		const char* v = std::getenv("KYTY_ANILLO_REBAR");
-		// (12-12, el usuario) ENCENDIDO por defecto en graficas de mas de 8 GB (la 8e0949f lo tenia: mas rendimiento);
-		// en las de 8 GB o menos sigue apagado (VRAM < 7 GB). KYTY_ANILLO_REBAR=0/1 manda.
+		// (12-12, el usuario) ENCENDIDO por defecto solo en graficas de 16 GB o mas (la 8e0949f lo tenia: mas rendimiento);
+		// en las de 12 GB o menos sigue apagado. KYTY_ANILLO_REBAR=0/1 manda.
 		const bool  on = v != nullptr ? v[0] == '1' : graphics.vram_mas_de_8gb;
 		std::printf("[anillo-rebar] KYTY_ANILLO_REBAR=%d: anillo de subida de imagenes en %s\n", on ? 1 : 0,
 		            on ? "VRAM escribible por la CPU (ReBAR), fuera de la RAM" : "RAM del sistema (como antes)");
 		std::fflush(stdout);
 		return on;
 	}();
-	const bool rebar_ring = anillo_rebar && (graphics.vram_mas_de_8gb || !graphics.small_video_memory) && usage == MemoryUsage::Upload && size >= (uint64_t {256} << 20u);
+	const bool rebar_ring = anillo_rebar && graphics.vram_mas_de_8gb && usage == MemoryUsage::Upload && size >= (uint64_t {256} << 20u);
 	if (rebar_ring) {
 		allocation_info.usage         = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
 		allocation_info.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;

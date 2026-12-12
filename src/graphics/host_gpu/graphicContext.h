@@ -193,7 +193,7 @@ struct GraphicContext {
 	// A budget under 12 GiB (CreateAllocator): less than the game's working set (Boletaria ~11 GB). Textures yield video
 	// memory to render targets and buffers (CreateImage); the pipeline warmup leaves its pipelines to first use.
 	bool                          small_video_memory = false;
-	bool                          vram_mas_de_8gb    = false; // (12-12) presupuesto >= 9 GiB y sin KYTY_SMALL_VRAM: anillo ReBAR por defecto
+	bool                          vram_mas_de_8gb    = false; // (12-12) graficas de 16 GB o mas (presupuesto >= 14 GiB) y sin KYTY_SMALL_VRAM: anillo ReBAR por defecto
 	// (vram-budget) A small video memory heap (CreateAllocator, before the allocator): the largest device-local heap of
 	// 10 GiB or less, or KYTY_SIMULATE_VRAM_MB of 10 GiB or less. VMA blocks of 32 MiB, an image reuse pool of 64 MiB at
 	// most, the driver's figures read again every 30 flips and a floor under the collector's live trigger (textureCache.cpp).
