@@ -1601,6 +1601,83 @@ inline std::atomic<int>* g_sin_pila_slot = nullptr;
 	if (modo != 2) return modo == 1;
 	return AbInterruptores::Cached(g_sin_pila_slot, "KYTY_SIN_PILA_AB") != 0;
 }
+// (tabla-censo, 12-12) KYTY_TABLA_CENSO=1 (apagado; solo mide; con tabla-ligera, sin TECHO): 1 de cada 64 evaluaciones
+// de la forma plana, el coste real de TableEvaluate por subpartes (localizar = limites + prueba de paginas + prefetch;
+// leer = reader.Read de los tramos; resto = palabras de T#/S#, indirectas) y por tramo: camino de lectura (directa /
+// pagina vigilada / dos paginas -> NativeXprReadWords) con su coste, fallos de la memoria de paginas de localizar
+// (IsFullyMapped), y si el tramo (par, etapa, indice) tiene la misma direccion y las mismas palabras que la ultima vez
+// que se midio (constante por objeto) o no. Antes de construir KYTY_TABLA_SELLO: decide si hay >= 0,3 ms/fot que sellar.
+// [tabla-censo] cada 10 s.
+namespace TablaCenso {
+inline std::atomic<int> g_on {-1};
+[[gnu::noinline]] inline bool Leer() {
+	const char* v  = std::getenv("KYTY_TABLA_CENSO");
+	const int   on = v != nullptr && v[0] == '1' ? 1 : 0;
+	int         e  = -1;
+	if (g_on.compare_exchange_strong(e, on, std::memory_order_relaxed) && on) {
+		std::printf("[tabla-censo] KYTY_TABLA_CENSO=1: coste de TableEvaluate por subpartes y tramos (1 de cada 64, solo mide)\n");
+		std::fflush(stdout);
+	}
+	return g_on.load(std::memory_order_relaxed) == 1;
+}
+[[nodiscard, gnu::always_inline]] inline bool On() {
+	const int v = g_on.load(std::memory_order_relaxed);
+	return v < 0 ? Leer() : v == 1;
+}
+struct Totales {
+	uint64_t evals = 0, total = 0, locate = 0, excl = 0; // (ticks)
+	uint64_t runs = 0, words = 0, misses = 0, miss_ticks = 0;
+	uint64_t path[3] {}, path_ticks[3] {};
+	uint64_t same_addr_same_words = 0, same_addr_new_words = 0, new_addr = 0, first_seen = 0;
+};
+struct Visto {
+	uint64_t address = 0, hash = 0;
+};
+inline thread_local uint32_t                               t_count = 0;
+inline thread_local Totales                                t_tot;
+inline thread_local std::unordered_map<uint64_t, Visto>* t_visto = nullptr;
+inline thread_local std::chrono::steady_clock::time_point t_start {};
+inline thread_local uint64_t                               t_frame0 = 0, t_tsc0 = 0;
+[[nodiscard]] inline bool Muestra() { return On() && (++t_count % 64u) == 0; }
+inline void Nota(uint64_t key, uint64_t address, const uint32_t* words, uint32_t count) {
+	if (t_visto == nullptr) t_visto = new std::unordered_map<uint64_t, Visto>();
+	if (t_visto->size() > (1u << 20)) t_visto->clear();
+	const uint64_t hash = XXH3_64bits(words, uint64_t {count} * 4u);
+	auto [it, nuevo]    = t_visto->try_emplace(key, Visto {address, hash});
+	if (nuevo) ++t_tot.first_seen;
+	else if (it->second.address != address) ++t_tot.new_addr;
+	else if (it->second.hash != hash) ++t_tot.same_addr_new_words;
+	else ++t_tot.same_addr_same_words;
+	it->second = {address, hash};
+}
+inline void Imprimir(uint64_t frame) {
+	const auto now = std::chrono::steady_clock::now();
+	const auto tsc = __rdtsc();
+	if (t_start == std::chrono::steady_clock::time_point {}) {
+		t_start = now, t_frame0 = frame, t_tsc0 = tsc, t_tot = {};
+		return;
+	}
+	if (now - t_start < std::chrono::seconds(10)) return;
+	const double secs   = std::chrono::duration<double>(now - t_start).count();
+	const double ns_tck = secs * 1e9 / static_cast<double>(tsc - t_tsc0);
+	const double frames = static_cast<double>(frame > t_frame0 ? frame - t_frame0 : 1);
+	const auto   ms     = [&](uint64_t ticks) { return static_cast<double>(ticks) * 64.0 * ns_tck / 1e6 / frames; };
+	const auto   per    = [&](uint64_t n) { return static_cast<double>(n) * 64.0 / frames; };
+	const auto&  t      = t_tot;
+	const uint64_t read = t.path_ticks[0] + t.path_ticks[1] + t.path_ticks[2];
+	const uint64_t tot  = t.total > t.excl ? t.total - t.excl : 0;
+	std::printf("[tabla-censo] %.0f fot, %.0f eval/fot, %.0f tramos/fot, %.0f palabras/fot | evaluar %.3f ms/fot: localizar %.3f "
+	            "(fallos de memo %.0f/fot, %.3f ms) leer %.3f resto %.3f | lectura directa %.0f/fot %.3f ms, pagina vigilada "
+	            "%.0f/fot %.3f ms, dos paginas %.0f/fot %.3f ms | tramos: misma dir y palabras %.0f/fot, misma dir palabras "
+	            "nuevas %.0f/fot, dir nueva %.0f/fot, primera vez %.0f/fot\n",
+	            frames, per(t.evals), per(t.runs), per(t.words), ms(tot), ms(t.locate), per(t.misses), ms(t.miss_ticks),
+	            ms(read), ms(tot > t.locate + read ? tot - t.locate - read : 0), per(t.path[0]), ms(t.path_ticks[0]), per(t.path[1]),
+	            ms(t.path_ticks[1]), per(t.path[2]), ms(t.path_ticks[2]), per(t.same_addr_same_words),
+	            per(t.same_addr_new_words), per(t.new_addr), per(t.first_seen));
+	std::fflush(stdout);
+	t_start = now, t_frame0 = frame, t_tsc0 = tsc, t_tot = {};
+}
+} // namespace TablaCenso
 } // namespace
 
 // (medir-lotes, KYTY_MEDIR_LOTES; solo mide) Tras la evaluacion muestreada (frio, desde `t0`): la misma evaluacion otra vez
@@ -1726,6 +1803,20 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 	// located as `locate` does (same bounds, same mapped-page proof, same prefetch) and read with `reader` directly.
 	const bool ligera = !probing && TablaLigera::On() && !Techo::On() && !MedirLotes::Track() && !TrustedDepth::t_capture.on &&
 	                    !PortR::Verifying() && Spec::Current() == nullptr;
+	// (tabla-censo, KYTY_TABLA_CENSO) This evaluation timed by part (1 in 64 of the ligera ones).
+	const bool     censo    = ligera && TablaCenso::Muestra();
+	const uint64_t censo_t0 = censo ? __rdtsc() : 0;
+	struct CensoFin {
+		bool     on;
+		uint64_t t0;
+		uint64_t frame;
+		~CensoFin() {
+			if (!on) return;
+			TablaCenso::t_tot.total += __rdtsc() - t0;
+			++TablaCenso::t_tot.evals;
+			TablaCenso::Imprimir(frame);
+		}
+	} censo_fin {censo, censo_t0, censo ? m_context.FrameNumber() : 0};
 	const auto locate_ligero = [&](uint64_t low, uint64_t high, uint32_t offset, int32_t immediate, uint32_t count,
 	                               uint64_t& out, bool bounded, uint32_t records) __attribute__((always_inline)) {
 		if (bounded) {
@@ -1870,7 +1961,42 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 		const std::array<const uint32_t*, 3> bases {user_data[st].data(), slots.data(), form.constants.data()};
 		const auto get = [&](uint16_t operand) { return bases[operand >> 14u][operand & 0x3fffu]; };
 		uint32_t   begin = 0;
-		if (ligera) {
+		if (ligera && censo) {
+			// (tabla-censo) The same runs, addresses and words as the ligera loop below, timed by part.
+			for (const auto end: form.level_ends) {
+				const uint64_t l0 = __rdtsc();
+				for (auto i = begin; i < end; ++i) {
+					const auto& run     = form.runs[i];
+					const bool  bounded = run.records != TablePair::PackedRun::NotBounded;
+					const auto  m0      = table.mapped;
+					const uint64_t a0   = __rdtsc();
+					if (!locate_ligero(get(run.address[0]), get(run.address[1]), get(run.address[2]), run.immediate, run.count,
+					                   table.addresses[i], bounded, bounded ? get(run.records) : 0))
+						return false;
+					if (m0 != table.mapped) {
+						++TablaCenso::t_tot.misses;
+						TablaCenso::t_tot.miss_ticks += __rdtsc() - a0;
+					}
+				}
+				TablaCenso::t_tot.locate += __rdtsc() - l0;
+				for (auto i = begin; i < end; ++i) {
+					const auto& run  = form.runs[i];
+					const int   path = reader.Path(table.addresses[i], run.count);
+					const uint64_t r0 = __rdtsc();
+					reader.Read(table.addresses[i], run.count, slots.data() + run.first);
+					TablaCenso::t_tot.path_ticks[path] += __rdtsc() - r0;
+					++TablaCenso::t_tot.path[path];
+					++TablaCenso::t_tot.runs;
+					TablaCenso::t_tot.words += run.count;
+				}
+				const uint64_t n0 = __rdtsc();
+				for (auto i = begin; i < end; ++i)
+					TablaCenso::Nota(reinterpret_cast<uintptr_t>(&pair) * 0x9e3779b97f4a7c15ull + st * 0x10001u + i,
+					                 table.addresses[i], slots.data() + form.runs[i].first, form.runs[i].count);
+				TablaCenso::t_tot.excl += __rdtsc() - n0; // (the census's own cost, out of the total)
+				begin = end;
+			}
+		} else if (ligera) {
 			// (tabla-ligera) The same runs, addresses and words as below, without the per-run diagnostic hooks (none is on).
 			for (const auto end: form.level_ends) {
 				for (auto i = begin; i < end; ++i) {

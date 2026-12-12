@@ -2821,6 +2821,17 @@ public:
 		}
 		NativeXprReadWords(address, count, out);
 	}
+	// (tabla-censo, KYTY_TABLA_CENSO; solo mide) The path Read takes for a run, without reading it or touching the
+	// page memo: 0 direct (no read watchers), 1 watched page (NativeXprReadWords), 2 two pages (NativeXprReadWords).
+	[[nodiscard]] int Path(uint64_t address, uint32_t count) const {
+		const uint64_t first = address >> 12u, last = (address + uint64_t {count} * 4u - 1u) >> 12u;
+		if (first != last) return 2;
+		const auto granule = first >> (PageManager::READ_GRANULE_BITS - 12u);
+		const bool direct  = (address < TRACKER_ADDRESS_SIZE &&
+                             ((m_granules[granule / 64u].load(std::memory_order_acquire) >> (granule % 64u)) & 1u) == 0) ||
+		                    !m_resources.HasReadWatchers(first << 12u, 4096);
+		return direct ? 0 : 1;
+	}
 
 private:
 	GpuResourceManager&          m_resources;
