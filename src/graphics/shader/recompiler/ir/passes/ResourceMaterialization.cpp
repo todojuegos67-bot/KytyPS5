@@ -2294,14 +2294,13 @@ bool GpuSizedBuffersEnabled() {
 }
 
 // The record count bound for a read-only buffer whose count the GPU wrote: KYTY_GPU_SIZED_BUFFER_KB
-// (default 16384; was 256: in the heavy night scene CS 18cee445972cd5de x8 was bound with 256 KB of records
-// in the device-lost tick, reads past it return 0 -> bad indices/zero flags downstream; =256 restores it) bytes of records at the V#'s stride (dword 1, bits 16-29), or that many bytes for
+// (default 256) bytes of records at the V#'s stride (dword 1, bits 16-29), or that many bytes for
 // a raw buffer. The binding is clamped to mapped guest memory like any other.
 uint32_t GpuSizedRecords(uint32_t dword1, bool written = false) {
 	static const uint64_t bytes = [] {
 		const char* value = std::getenv("KYTY_GPU_SIZED_BUFFER_KB");
-		const auto  kb    = value != nullptr ? std::strtoull(value, nullptr, 10) : 16384ull;
-		return (kb == 0 ? 16384ull : kb) * 1024ull;
+		const auto  kb    = value != nullptr ? std::strtoull(value, nullptr, 10) : 256ull;
+		return (kb == 0 ? 256ull : kb) * 1024ull;
 	}();
 	static const uint64_t written_bytes = [] {
 		const char* value = std::getenv("KYTY_GPU_SIZED_WRITTEN_KB");
