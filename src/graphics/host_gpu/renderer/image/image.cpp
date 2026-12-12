@@ -367,19 +367,6 @@ void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffe
 		}
 		copies = bound_copies;
 	}
-	// (sparse-parcial) Only the levels that just got memory.
-	std::vector<vk::BufferImageCopy> partial_copies;
-	if (const auto end = PartialLevelEnd(); end != 0) {
-		for (const auto& copy: copies) {
-			if (copy.imageSubresource.mipLevel < end) {
-				partial_copies.push_back(copy);
-			}
-		}
-		if (partial_copies.empty()) {
-			return;
-		}
-		copies = partial_copies;
-	}
 	m_scheduler.EndRendering();
 	vk::BufferMemoryBarrier2 buffer_barrier {};
 	buffer_barrier.srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands;
@@ -1107,23 +1094,12 @@ bool Image::EnsureSparseLevels(uint32_t first, bool upload_again) {
 	if (!sparse.sparse || first >= std::min(sparse.bound_first, sparse.tail_first)) {
 		return false;
 	}
-	const uint32_t old_first = sparse.bound_first == UINT32_MAX ? UINT32_MAX : std::min(sparse.bound_first, sparse.tail_first);
 	if (!m_graphics.BindSparseLevels(backing, sparse, first)) {
 		EXIT("Out of memory: levels %u and up of a %ux%u texture could not be given memory (guest 0x%016" PRIx64 ")\n",
 		     first, info.extent.width, info.extent.height, info.data.address);
 	}
 	if (upload_again) {
-		// (sparse-parcial) Clean image: only the levels that just got memory need the guest's bytes; the levels bound
-		// before were uploaded and no write marked them since. A dirty image (or KYTY_TEX_SPARSE_PARTIAL=0) goes whole.
-		static const bool partial = [] {
-			const char* v = std::getenv("KYTY_TEX_SPARSE_PARTIAL");
-			return v == nullptr || v[0] != '0';
-		}();
-		const bool clean = !m_cpu_dirty && !m_maybe_cpu_dirty;
 		InvalidateCpuWrite(info.data.address, info.data.size);
-		if (partial && clean && m_cpu_dirty && old_first != UINT32_MAX && old_first > first) {
-			m_partial_level_end = old_first;
-		}
 	}
 	return true;
 }
