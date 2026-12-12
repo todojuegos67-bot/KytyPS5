@@ -44,7 +44,7 @@
 
 namespace ConvarAb {
 
-constexpr int Windows = 16; // (lados de medir-fases 3..18)
+constexpr int Windows = 32; // (lados de medir-fases 3..18; 12-12: 16 cortaba la ventana 17 sin avisar, p. ej. KYTY_SIN_PERFIL_GPU_AB=1)
 constexpr int Cycles  = 32;
 constexpr int Bins    = 256; // ocupado en pasos de 0,25 ms hasta 64 ms
 
@@ -230,6 +230,9 @@ inline int EnvInt(const char* name, int def, int lo, int hi) {
 			if (!w.cmds.empty() || !w.switches.empty() || w.base) s.windows.push_back(std::move(w));
 			at = end + 1;
 		}
+		if (at <= text.size())
+			std::printf("[convar-ab] AVISO: mas de %d ventanas; lo que sigue a la ventana %d NO se usa: \"%s\"\n", Windows, Windows - 1,
+			            text.substr(at).c_str());
 		if (std::none_of(s.windows.begin(), s.windows.end(), [](const Window& w) { return w.base; }) && !s.windows.empty())
 			s.windows[0].base = true;
 		AbInterruptores::g_ready.store(true, std::memory_order_release);

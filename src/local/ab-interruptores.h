@@ -9,7 +9,7 @@
 
 namespace AbInterruptores {
 
-constexpr int Max = 16;
+constexpr int Max = 32;
 struct Entry {
 	char             name[48] {};
 	std::atomic<int> value {0};
