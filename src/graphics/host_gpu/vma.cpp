@@ -436,6 +436,7 @@ bool GraphicContext::CreateAllocator() {
 	// KYTY_SMALL_VRAM=1 (run-windows.ps1 -Turbo): as on a small GPU whatever this one has (textures yield, no warmup).
 	const char* small_env = std::getenv("KYTY_SMALL_VRAM");
 	small_video_memory = GetTotalMemoryBudget(false) < (uint64_t {12} << 30u) || (small_env != nullptr && *small_env == '1');
+	vram_mas_de_8gb    = GetTotalMemoryBudget(false) >= (uint64_t {9} << 30u) && !(small_env != nullptr && *small_env == '1');
 	LocalPlatform::StartWorkingSetTrim();
 	SoftRelease::Start();
 	RamGuard::Start();
