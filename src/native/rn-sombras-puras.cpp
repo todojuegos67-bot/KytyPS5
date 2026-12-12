@@ -66,6 +66,10 @@
 #include "gpu_blit_shaders/gpu_rn_sombras_spv.h"
 #define SOMBRAS_PURAS_SPV 1
 #endif
+#if __has_include("gpu_blit_shaders/gpu_rn_sombras_gd_spv.h")
+#include "gpu_blit_shaders/gpu_rn_sombras_gd_spv.h" // (12-12 F1 GPU-driven: entrada por direccion)
+#define SOMBRAS_PURAS_GD_SPV 1
+#endif
 // (12-09h) los PS de sombra que muestrean: el VS con mundo - camara y UV y el PS de fundido / LOD / alfa (los mismos SPV
 // del hibrido F2c, dsSombrasNativas.inc)
 #if __has_include("gpu_blit_shaders/gpu_rn_sombras_uv_spv.h") && __has_include("gpu_blit_shaders/gpu_rn_sombras_ps_spv.h")
@@ -84,6 +88,7 @@
 #endif
 
 #include <algorithm>
+#include <bit>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -643,6 +648,10 @@ struct Vk {
 	VkPipelineLayout      layout_v2 = VK_NULL_HANDLE;
 	VkDescriptorSetLayout set_v2    = VK_NULL_HANDLE;
 	VkPipeline            pipe_v2[RnVs2::ProgsN] {};
+	// (12-12 F1 GPU-driven) gpu_rn_sombras_gd.vert: mismo estado que pipe, sin entrada de vertices; empuje = 8 B (direccion
+	// de los registros de la lista)
+	VkPipelineLayout      layout_gd = VK_NULL_HANDLE;
+	VkPipeline            pipe_gd   = VK_NULL_HANDLE;
 };
 Vk g_vk;
 // (formato del V# de la UV -> pipeline; como UvFormato de rn-sombras.cpp: DST_SEL x = X, y = Y) -1: no se sabe
@@ -764,6 +773,31 @@ bool IniciarVk() {
 	const VkResult r = D.vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &pc, nullptr, &g_vk.pipe);
 	D.vkDestroyShaderModule(dev, vs, nullptr);
 	if (r != VK_SUCCESS) g_vk.pipe = VK_NULL_HANDLE;
+#if defined(SOMBRAS_PURAS_GD_SPV)
+	// (12-12 F1 GPU-driven) el mismo VS con la entrada por direccion: mismo estado, mismo spec FUSED, sin vertex input
+	if (g_vk.pipe != VK_NULL_HANDLE && D.vkCmdDrawIndirect != nullptr) {
+		VkPushConstantRange        prg {VK_SHADER_STAGE_VERTEX_BIT, 0, 8};
+		VkPipelineLayoutCreateInfo lig = li;
+		lig.pPushConstantRanges = &prg;
+		VkShaderModuleCreateInfo mg {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+		mg.codeSize = sizeof(GPU_RN_SOMBRAS_GD_SPV);
+		mg.pCode    = GPU_RN_SOMBRAS_GD_SPV;
+		VkShaderModule vsg = VK_NULL_HANDLE;
+		if (D.vkCreatePipelineLayout(dev, &lig, nullptr, &g_vk.layout_gd) == VK_SUCCESS &&
+		    D.vkCreateShaderModule(dev, &mg, nullptr, &vsg) == VK_SUCCESS) {
+			VkPipelineShaderStageCreateInfo stg = st;
+			stg.module                          = vsg;
+			VkPipelineVertexInputStateCreateInfo vig {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+			VkGraphicsPipelineCreateInfo         pg = pc;
+			pg.pStages           = &stg;
+			pg.pVertexInputState = &vig;
+			pg.layout            = g_vk.layout_gd;
+			if (D.vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &pg, nullptr, &g_vk.pipe_gd) != VK_SUCCESS) g_vk.pipe_gd = VK_NULL_HANDLE;
+		}
+		if (vsg != VK_NULL_HANDLE) D.vkDestroyShaderModule(dev, vsg, nullptr);
+		std::printf("[sombras-gd] (12-12 F1) pipeline GPU-driven %s\n", g_vk.pipe_gd != VK_NULL_HANDLE ? "listo" : "NO creado (todo como hoy)");
+	}
+#endif
 #if defined(SOMBRAS_PURAS_TEX_SPV)
 	// (12-09h) los de los PS que muestrean: mismo estado, + PS, + la UV (enlace 1, paso dinamico)
 	if (g_vk.pipe != VK_NULL_HANDLE && D.vkCmdBindVertexBuffers2 != nullptr) {
@@ -1208,6 +1242,7 @@ struct Dib {
 	uint64_t     fade_a = 0;  //  3 [3]+0x2c, 4 +0x28 o tope +0x54 >= 1, 5 +0x28 o tope +0x5c >= 2; se mira OTRA VEZ en el ancla
 	uint64_t     drw = 0, cmesh = 0; // (12-11g) para releer inicio/cuenta e indices en el ancla
 	uint32_t     t_ru[8] {}, t_al[8] {}; // (12-11l) T# del ruido (camara+0xa00) y del recorte leidos al anotar
+	uint64_t     gd_va = 0, gd_ia = 0;    // (12-12 F1 GPU-driven) direcciones de dispositivo de vertices / indices (0: no)
 };
 // (12-09h) Una textura (T# + S#) que muestrea algun draw de la cascada: buscada una vez por cascada, FIJADA en la cache
 // (SombrasTex::Buscar) hasta que la lista se recicla; su vista se crea al grabar.
@@ -2641,6 +2676,10 @@ struct Tarde {
 	const uint32_t*                    ancla = nullptr;
 	std::atomic<bool>                  foto_hecha {false};
 	uint64_t                           foto_ns = 0;
+	// (12-12 F1 GPU-driven) reservado al grabar la lista (hilo del juego, anillo de rn-envio): registros (96 B) y
+	// argumentos indirectos (16 B) de las estaticas sin PS; el ancla solo los rellena y graba 1 draw indirecto por grupo
+	RnEnvio::Subida                    gd_regs {}, gd_args {};
+	uint32_t                           gd_cap = 0;
 };
 // (12-11k) KYTY_SOMBRAS_HILO=1 (apagado): PASO 1, medir. Al enviar la DCB se fotografia lo que el ancla relee; en el
 // ancla se compara (igual / cambiado). Si es definitivo al enviar, el PASO 2 (un hilo de ayuda que lo prepara y graba
@@ -2729,8 +2768,74 @@ void TardeSoltar(void* p) {
 	delete t;
 }
 // Hilo de render, en el ancla de la lista (tras el compute de skinning de este fotograma en la DCB). true: grabo draws.
+// ---- (12-12 F1 GPU-driven) KYTY_SOMBRAS_GD ----
+// En vivo con KYTY_CONVAR_AB (p. ej. "base|KYTY_SOMBRAS_GD=1"); KYTY_SOMBRAS_GD=1 en el entorno lo deja siempre encendido.
+// Apagado por defecto. Solo cambia COMO se graban en el ancla las estaticas sin PS de la Tarde (sombras puras): en vez de
+// bind + push + vkCmdDrawIndexed por draw, un registro y un VkDrawIndirectCommand en el anillo y UN vkCmdDrawIndirect por
+// grupo de estado de rasterizado (cull, cara, sesgo). Profundidad sola con GREATER_OR_EQUAL y escritura: el resultado es
+// el maximo, igual en cualquier orden. Todo lo demas, igual que hoy.
+static bool GdEntorno() {
+	static const bool on = [] { const char* v = std::getenv("KYTY_SOMBRAS_GD"); return v != nullptr && v[0] == '1'; }();
+	return on;
+}
+static bool GdPosible() { // (reservar sitio: con el entorno o si alguna ventana A/B nombra el interruptor)
+	if (GdEntorno()) return true;
+	if (!AbInterruptores::g_ready.load(std::memory_order_acquire)) return false;
+	static std::atomic<int>* const slot = AbInterruptores::Slot("KYTY_SOMBRAS_GD");
+	return slot != &AbInterruptores::g_zero;
+}
+static bool GdOn() {
+	if (GdEntorno()) return true;
+	if (!AbInterruptores::g_ready.load(std::memory_order_acquire)) return false;
+	static std::atomic<int>* const slot = AbInterruptores::Slot("KYTY_SOMBRAS_GD");
+	return slot->load(std::memory_order_relaxed) == 1;
+}
+std::atomic<uint64_t> g_gd_ns {0}, g_gd_ns_viejo {0}, g_gd_anclas {0}, g_gd_anclas_viejo {0};      // ns de GrabarTarde (con / sin GD)
+std::atomic<uint64_t> g_gd_dib {0}, g_gd_grupos {0}, g_gd_sin_bda {0}, g_gd_sin_sitio {0};          // draws hechos por la GPU, grupos
+std::atomic<uint64_t> g_f0_pipes[4] {}, g_f0_listas[4] {};                                          // F0: pipelines distintos por cascada
+std::atomic<uint64_t> g_f0_arena {0}, g_f0_est {0}, g_f0_recrea {0}, g_f0_mismo {0};                // F0: DefaultTagg, recreaciones
+static bool EnArenaDefaultTagg(uint64_t a) {
+	constexpr uint64_t kBase[4] = {0x200b80000ull, 0x261700000ull, 0x375800000ull, 0x3fad00000ull};
+	for (uint64_t b: kBase)
+		if (a >= b && a < b + (120ull << 20u)) return true;
+	return false;
+}
+static void InformeGd() {
+	static uint64_t ultimo = 0;
+	const uint64_t  ahora  = RnEnvio::AhoraNs();
+	if (ahora - ultimo < 30'000'000'000ull) return;
+	ultimo = ahora;
+	const double a  = static_cast<double>(g_gd_anclas.exchange(0)), av = static_cast<double>(g_gd_anclas_viejo.exchange(0));
+	const double ns = static_cast<double>(g_gd_ns.exchange(0)), nv = static_cast<double>(g_gd_ns_viejo.exchange(0));
+	std::printf("[sombras-gd] (12-12 F1) ancla CON GPU-driven: %.0f anclas, %.2f us/ancla | SIN: %.0f anclas, %.2f us/ancla | dibujos "
+	            "hechos por la GPU %llu en %llu draws indirectos (grupos); sin direccion de dispositivo %llu, sin sitio %llu | F0: "
+	            "pipelines distintos por lista c0 %.1f c1 %.1f c2 %.1f c3 %.1f; estaticas %llu con datos en arenas DefaultTagg %llu; "
+	            "VkBuffer de la cache RECREADO para el mismo rango %llu / igual %llu\n",
+	            a, a > 0 ? ns / a / 1000.0 : 0.0, av, av > 0 ? nv / av / 1000.0 : 0.0,
+	            static_cast<unsigned long long>(g_gd_dib.exchange(0)), static_cast<unsigned long long>(g_gd_grupos.exchange(0)),
+	            static_cast<unsigned long long>(g_gd_sin_bda.exchange(0)), static_cast<unsigned long long>(g_gd_sin_sitio.exchange(0)),
+	            [](int c) { const double l = static_cast<double>(g_f0_listas[c].load()); return l > 0 ? static_cast<double>(g_f0_pipes[c].load()) / l : 0.0; }(0),
+	            [](int c) { const double l = static_cast<double>(g_f0_listas[c].load()); return l > 0 ? static_cast<double>(g_f0_pipes[c].load()) / l : 0.0; }(1),
+	            [](int c) { const double l = static_cast<double>(g_f0_listas[c].load()); return l > 0 ? static_cast<double>(g_f0_pipes[c].load()) / l : 0.0; }(2),
+	            [](int c) { const double l = static_cast<double>(g_f0_listas[c].load()); return l > 0 ? static_cast<double>(g_f0_pipes[c].load()) / l : 0.0; }(3),
+	            static_cast<unsigned long long>(g_f0_est.exchange(0)), static_cast<unsigned long long>(g_f0_arena.exchange(0)),
+	            static_cast<unsigned long long>(g_f0_recrea.exchange(0)), static_cast<unsigned long long>(g_f0_mismo.exchange(0)));
+	for (int c = 0; c < 4; ++c) g_f0_pipes[c].store(0), g_f0_listas[c].store(0);
+	std::fflush(stdout);
+}
+bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd);
 bool GrabarTarde(void* p, VkCommandBuffer cb) {
-	auto*       t = static_cast<Tarde*>(p);
+	auto*          t  = static_cast<Tarde*>(p);
+	const bool     gd = t->gd_cap != 0 && g_vk.pipe_gd != VK_NULL_HANDLE && GdOn();
+	const uint64_t t0 = RnEnvio::AhoraNs();
+	const bool     r  = GrabarTardeCuerpo(t, cb, gd);
+	const uint64_t dt = RnEnvio::AhoraNs() - t0;
+	(gd ? g_gd_ns : g_gd_ns_viejo).fetch_add(dt, std::memory_order_relaxed);
+	(gd ? g_gd_anclas : g_gd_anclas_viejo).fetch_add(1, std::memory_order_relaxed);
+	InformeGd();
+	return r;
+}
+bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 	const auto& D = RnEnvio::D();
 	bool        hay = false;
 	if (HiloOn()) {
@@ -2856,12 +2961,25 @@ bool GrabarTarde(void* p, VkCommandBuffer cb) {
 		if (d.t_base == 0 && d.e_vb != 0 && d.e_ib != 0 && EstaticaCache()) {
 			// (12-11f) estatica: vertices e indices de la CACHE del emulador en este punto (lo mismo que lee el draw del
 			// juego), no de MallasPuras (log 105917: solo 9c5f en la cascada 2, zonas grandes = bloque nativo viejo)
-			uint64_t vb2 = 0, vo2 = 0, ib2 = 0, io2 = 0;
-			if (PielPuraResolverCache(d.e_vb, d.e_vbytes, &vb2, &vo2) && vo2 % 4 == 0) {
+			uint64_t vb2 = 0, vo2 = 0, ib2 = 0, io2 = 0, va = 0, ia = 0;
+			g_f0_est.fetch_add(1, std::memory_order_relaxed);
+			if (EnArenaDefaultTagg(d.e_vb) || EnArenaDefaultTagg(d.e_ib) || (d.fila != 0 && EnArenaDefaultTagg(d.fila)))
+				g_f0_arena.fetch_add(1, std::memory_order_relaxed);
+			if (PielPuraResolverCacheBda(d.e_vb, d.e_vbytes, &vb2, &vo2, &va) && vo2 % 4 == 0) {
 				t->fichas.push_back(vb2);
-				if (PielPuraResolverCache(d.e_ib, d.e_ibytes, &ib2, &io2) && io2 % d.isz == 0) {
+				{ // (F0) el VkBuffer de la cache para el mismo rango de vertices cambio desde la ultima vez (solo hilo de render)
+					static std::unordered_map<uint64_t, uint64_t> visto;
+					auto [it, nuevo] = visto.try_emplace(d.e_vb, vb2);
+					if (!nuevo) {
+						(it->second != vb2 ? g_f0_recrea : g_f0_mismo).fetch_add(1, std::memory_order_relaxed);
+						it->second = vb2;
+					}
+					if (visto.size() > 65536u) visto.clear();
+				}
+				if (PielPuraResolverCacheBda(d.e_ib, d.e_ibytes, &ib2, &io2, &ia) && io2 % d.isz == 0) {
 					t->fichas.push_back(ib2);
 					d.vb = reinterpret_cast<VkBuffer>(vb2), d.vo = vo2, d.ib = reinterpret_cast<VkBuffer>(ib2), d.io = io2;
+					d.gd_va = va, d.gd_ia = ia; // (12-12 F1: 0 si ese bufer no tiene direccion de dispositivo)
 					g_est_cache[0].fetch_add(1, std::memory_order_relaxed);
 				} else
 					g_est_cache[1].fetch_add(1, std::memory_order_relaxed);
@@ -2917,9 +3035,77 @@ bool GrabarTarde(void* p, VkCommandBuffer cb) {
 	w.descriptorCount = 1;
 	w.descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
 	w.pBufferInfo     = &t->cbi;
+	{ // (F0) pipelines distintos en esta lista (-1 = solo profundidad, 0..3 con PS)
+		uint32_t m = 0;
+		for (const Dib& d: t->dib)
+			if (d.vb != VK_NULL_HANDLE) m |= 1u << static_cast<uint32_t>(d.pipe_t + 1);
+		const int c = t->c & 3;
+		g_f0_pipes[c].fetch_add(static_cast<uint64_t>(std::popcount(m)), std::memory_order_relaxed);
+		g_f0_listas[c].fetch_add(1, std::memory_order_relaxed);
+	}
+	// (12-12 F1 GPU-driven) estaticas sin PS con direcciones: registro + argumentos en el anillo; se dibujan juntas al final
+	// (agrupadas por estado de rasterizado) o, con verificacion, una a una con su consulta en su sitio
+	struct GdReg {
+		uint64_t ia, va;
+		uint32_t isz, p0, p1, p2;
+		float    r[16];
+	};
+	static_assert(sizeof(GdReg) == 96);
+	struct GdPend {
+		uint64_t clave;
+		uint32_t reg, dib;
+	};
+	std::vector<GdPend> gd_pend;
+	uint32_t            gd_n   = 0;
+	const bool          ver_gd = gd && vq != UINT32_MAX;
+	auto GdEstado = [&](const Dib& d) {
+		D.vkCmdSetCullMode(cb, d.cull);
+		D.vkCmdSetFrontFace(cb, static_cast<VkFrontFace>(d.cara));
+		D.vkCmdSetDepthBiasEnable(cb, d.bias != 0 ? VK_TRUE : VK_FALSE);
+		D.vkCmdSetDepthBias(cb, d.cte, 0.0f, d.pend);
+	};
+	auto GdBind = [&]() {
+		D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.pipe_gd);
+		D.vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.layout_gd, 0, 1, &w);
+		const uint64_t regs = t->gd_regs.bda;
+		D.vkCmdPushConstants(cb, g_vk.layout_gd, VK_SHADER_STAGE_VERTEX_BIT, 0, 8, &regs);
+	};
 	for (size_t i = 0; i < t->dib.size(); ++i) {
 		const Dib& d = t->dib[i];
 		if (d.vb == VK_NULL_HANDLE) continue;
+		if (gd && d.pipe_t < 0 && d.t_base == 0) {
+			if (d.gd_va == 0 || d.gd_ia == 0) {
+				g_gd_sin_bda.fetch_add(1, std::memory_order_relaxed);
+			} else if (gd_n >= t->gd_cap) {
+				g_gd_sin_sitio.fetch_add(1, std::memory_order_relaxed);
+			} else {
+				const uint32_t k = gd_n++;
+				GdReg          r {};
+				r.ia = d.gd_ia, r.va = d.gd_va, r.isz = d.isz;
+				std::memcpy(r.r, d.push, sizeof(r.r));
+				std::memcpy(static_cast<uint8_t*>(t->gd_regs.cpu) + uint64_t {k} * 96u, &r, sizeof(r));
+				if (ver_gd) { // (verificacion: uno a uno, en su sitio, con su consulta; argumentos en la ranura k)
+					const VkDrawIndirectCommand a {d.cuenta, 1, d.inicio, k};
+					std::memcpy(static_cast<uint8_t*>(t->gd_args.cpu) + uint64_t {k} * 16u, &a, 16);
+					GdEstado(d);
+					GdBind();
+					Ver::Antes(cb, d, vq + static_cast<uint32_t>(i));
+					D.vkCmdDrawIndirect(cb, t->gd_args.bufer, t->gd_args.offset + uint64_t {k} * 16u, 1, 16);
+					Ver::Despues(cb, vq + static_cast<uint32_t>(i));
+					g_gd_dib.fetch_add(1, std::memory_order_relaxed);
+					g_gd_grupos.fetch_add(1, std::memory_order_relaxed);
+					g_tarde_ok.fetch_add(1, std::memory_order_relaxed);
+				} else {
+					uint32_t ct = 0, pd = 0;
+					std::memcpy(&ct, &d.cte, 4);
+					std::memcpy(&pd, &d.pend, 4);
+					const uint64_t clave = (uint64_t {d.cull} | uint64_t {d.cara} << 2u | uint64_t {d.bias != 0 ? 1u : 0u} << 3u) ^
+					                       (uint64_t {ct} << 4u) ^ (uint64_t {pd} << 32u);
+					gd_pend.push_back({clave, k, static_cast<uint32_t>(i)});
+				}
+				continue;
+			}
+		}
 		D.vkCmdSetCullMode(cb, d.cull);
 		D.vkCmdSetFrontFace(cb, static_cast<VkFrontFace>(d.cara));
 		D.vkCmdSetDepthBiasEnable(cb, d.bias != 0 ? VK_TRUE : VK_FALSE);
@@ -2952,6 +3138,28 @@ bool GrabarTarde(void* p, VkCommandBuffer cb) {
 		D.vkCmdDrawIndexed(cb, d.cuenta, 1, d.inicio, 0, 0);
 		if (vq != UINT32_MAX) Ver::Despues(cb, vq + static_cast<uint32_t>(i));
 		g_tarde_ok.fetch_add(1, std::memory_order_relaxed);
+	}
+	if (!gd_pend.empty()) {
+		// (12-12 F1) un vkCmdDrawIndirect por grupo de estado de rasterizado; argumentos contiguos por grupo
+		std::stable_sort(gd_pend.begin(), gd_pend.end(), [](const GdPend& a, const GdPend& b) { return a.clave < b.clave; });
+		GdBind();
+		uint8_t* const args = static_cast<uint8_t*>(t->gd_args.cpu);
+		size_t         j    = 0;
+		while (j < gd_pend.size()) {
+			size_t e = j;
+			while (e < gd_pend.size() && gd_pend[e].clave == gd_pend[j].clave) ++e;
+			for (size_t q = j; q < e; ++q) {
+				const Dib&                  d = t->dib[gd_pend[q].dib];
+				const VkDrawIndirectCommand a {d.cuenta, 1, d.inicio, gd_pend[q].reg};
+				std::memcpy(args + q * 16u, &a, 16);
+			}
+			GdEstado(t->dib[gd_pend[j].dib]);
+			D.vkCmdDrawIndirect(cb, t->gd_args.bufer, t->gd_args.offset + j * 16u, static_cast<uint32_t>(e - j), 16);
+			g_gd_grupos.fetch_add(1, std::memory_order_relaxed);
+			g_gd_dib.fetch_add(e - j, std::memory_order_relaxed);
+			g_tarde_ok.fetch_add(e - j, std::memory_order_relaxed);
+			j = e;
+		}
 	}
 	D.vkCmdEndRendering(cb);
 	return true;
@@ -3230,6 +3438,17 @@ RnEnvio::Lista* GrabarLista(Cas& s) {
 		}
 		ta->ii.push_back(ii[0]);
 		ta->ii.push_back(ii[1]);
+	}
+	if (ta != nullptr && g_vk.pipe_gd != VK_NULL_HANDLE && GdPosible()) {
+		// (12-12 F1 GPU-driven) sitio en el anillo para las estaticas sin PS de esta lista (el ancla, en el hilo de render,
+		// no puede tocar el anillo de este hilo): 96 B de registro + 16 B de argumentos por draw
+		uint32_t n = 0;
+		for (const Dib& d: ta->dib) n += (d.t_base == 0 && d.pipe_t < 0 && d.v2 < 0 && d.e_vb != 0 && d.e_ib != 0) ? 1u : 0u;
+		if (n != 0) {
+			ta->gd_regs = RnEnvio::Subir(l, uint64_t {n} * 96u, 16);
+			ta->gd_args = RnEnvio::Subir(l, uint64_t {n} * 16u, 16);
+			if (ta->gd_regs.cpu != nullptr && ta->gd_args.cpu != nullptr) ta->gd_cap = n;
+		}
 	}
 	if (ta != nullptr) {
 		RnEnvio::AlReciclar(l, &TardeSoltar, ta); // (suelta los VkBuffer fijados en el render y libera; tambien si se descarta)

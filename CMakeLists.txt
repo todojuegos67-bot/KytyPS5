@@ -991,6 +991,7 @@ set(gpu_blit_shader_sources
 	"${gpu_tiler_shader_dir}/gpu_ds_sombras_skin.vert"
 	"${gpu_tiler_shader_dir}/gpu_ds_sombras_cmp.comp"
 	"${gpu_tiler_shader_dir}/gpu_rn_sombras.vert"
+	"${gpu_tiler_shader_dir}/gpu_rn_sombras_gd.vert" # (12-12 F1 GPU-driven: entrada por direccion)
 	"${gpu_tiler_shader_dir}/gpu_rn_sombras_uv.vert"
 	"${gpu_tiler_shader_dir}/gpu_rn_sombras_ps.frag"
 	"${gpu_tiler_shader_dir}/gpu_piel_pura.comp" # (piel-pura modo 2: el CS de skinning cs_4c68b8a405db2693 propio)

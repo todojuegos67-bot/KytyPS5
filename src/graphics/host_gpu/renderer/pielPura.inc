@@ -595,8 +595,15 @@ bool PielPuraRenderListo() { return PielPuraNat::g_ctx.load(std::memory_order_ac
 // [2] el bufer no cubre el rango, [3] sin alinear a 4. (Contadores informativos: [4] resueltas con el bufer que DEVUELVE
 // ObtainBuffer y no es el registrado de la pagina; [5] rango aun con bytes de la CPU tras ObtainBuffer, se usa igual.)
 std::atomic<uint64_t> g_resolver_mot[6] {};
+bool PielPuraResolverCacheBda(uint64_t base, uint64_t bytes, uint64_t* buf, uint64_t* off, uint64_t* bda);
 bool PielPuraResolverCache(uint64_t base, uint64_t bytes, uint64_t* buf, uint64_t* off) {
+	return PielPuraResolverCacheBda(base, bytes, buf, off, nullptr);
+}
+// (12-12 F1 GPU-driven) igual, y ademas la direccion de dispositivo del rango (0 si ese bufer de la cache no tiene
+// SHADER_DEVICE_ADDRESS: entonces ese draw sigue por el camino de siempre).
+bool PielPuraResolverCacheBda(uint64_t base, uint64_t bytes, uint64_t* buf, uint64_t* off, uint64_t* bda) {
 	namespace P = PielPuraNat;
+	if (bda != nullptr) *bda = 0;
 	RenderContext* const ctx = P::g_ctx.load(std::memory_order_acquire);
 	if (ctx == nullptr || base == 0 || bytes == 0 || buf == nullptr || off == nullptr) return false;
 	auto& mx = ctx->GetMutex();
@@ -609,6 +616,7 @@ bool PielPuraResolverCache(uint64_t base, uint64_t bytes, uint64_t* buf, uint64_
 		(void)PielSombras::Fijar(vb);
 		*buf = reinterpret_cast<uint64_t>(vb);
 		*off = ooff;
+		if (bda != nullptr && ob->HasDeviceAddress()) *bda = static_cast<uint64_t>(ob->BufferDeviceAddress()) + ooff;
 	}
 	mx.Unlock();
 	return ok;
