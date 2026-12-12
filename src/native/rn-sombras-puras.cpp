@@ -49,6 +49,7 @@
 // 20261209-060417-412, [rn-sombras-px] "op 6 ... viewport 0 1024 1024 -1024"); pares {registro, valor} del objeto de
 // profundidad (si no estan, "sin destino": todo al juego).
 #include "kernel/memory.h"
+#include "common/guardedCopy.h" // (12-12 lectura-rapida)
 #include "local/ab-interruptores.h"
 #include "local/ab-mem-gpu.h"
 #include "local/mallas-puras.h"
@@ -230,12 +231,30 @@ inline bool Respaldo() {
 	return true;
 }
 
+// (12-12 lectura-rapida, KYTY_SOMBRAS_LECTURA=1 en vivo) Con t_rapida, la lectura va primero DIRECTA por las paginas del
+// juego (Common::GuardedCopy: rep movsb; para en la primera pagina sin acceso), sin la puerta de NativeGuardedAccess ni
+// el billete de raiz11. Si alguna pagina no se puede leer (protegida porque la GPU tiene bytes nuevos, o no
+// comprometida), se repite ENTERA por NativeGuardedRead: mismo resultado que hoy. Solo para lo que escribe la CPU del
+// juego (parametros del PS, rango e indices del draw).
+inline thread_local bool     t_rapida = false;
+std::atomic<uint64_t>        g_lr_directas {0}, g_lr_lentas {0};
+inline bool LeeBytes(void* out, uint64_t addr, uint64_t n) {
+	if (addr == 0) return false;
+	if (t_rapida) {
+		if (Common::GuardedCopy(out, reinterpret_cast<const void*>(addr), n) == 0) {
+			g_lr_directas.fetch_add(1, std::memory_order_relaxed);
+			return true;
+		}
+		g_lr_lentas.fetch_add(1, std::memory_order_relaxed);
+	}
+	return Libs::LibKernel::Memory::NativeGuardedRead(out, reinterpret_cast<const void*>(addr), n);
+}
 template <class T>
 bool Lee(T& out, uint64_t addr) {
-	return addr != 0 && Libs::LibKernel::Memory::NativeGuardedRead(&out, reinterpret_cast<const void*>(addr), sizeof(T));
+	return LeeBytes(&out, addr, sizeof(T));
 }
 bool LeeN(void* out, uint64_t addr, uint64_t n) {
-	return addr != 0 && Libs::LibKernel::Memory::NativeGuardedRead(out, reinterpret_cast<const void*>(addr), n);
+	return LeeBytes(out, addr, n);
 }
 constexpr uint64_t M48 = 0xffffffffffffull;
 
@@ -2845,6 +2864,13 @@ static bool GdPosible() { // (reservar sitio: con el entorno o si alguna ventana
 	static std::atomic<int>* const slot = AbInterruptores::Slot("KYTY_SOMBRAS_GD");
 	return slot != &AbInterruptores::g_zero;
 }
+static bool LecturaRapida() { // (12-12) KYTY_SOMBRAS_LECTURA=1 en una ventana de KYTY_CONVAR_AB (o fijo en el entorno)
+	static const bool env = [] { const char* v = std::getenv("KYTY_SOMBRAS_LECTURA"); return v != nullptr && v[0] == '1'; }();
+	if (env) return true;
+	if (!AbInterruptores::g_ready.load(std::memory_order_acquire)) return false;
+	static std::atomic<int>* const slot = AbInterruptores::Slot("KYTY_SOMBRAS_LECTURA");
+	return slot->load(std::memory_order_relaxed) == 1;
+}
 static bool GdOn() {
 	if (GdEntorno()) return true;
 	if (!AbInterruptores::g_ready.load(std::memory_order_acquire)) return false;
@@ -2903,10 +2929,12 @@ static void InformeGd() {
 		uint64_t     t[8], e[RnEnvio::kAnclaPartes];
 		for (int i = 0; i < 8; ++i) t[i] = g_ta[i].exchange(0);
 		for (int i = 0; i < RnEnvio::kAnclaPartes; ++i) e[i] = RnEnvio::g_ancla_ns[i].exchange(0);
-		std::printf("[sombras-ancla] (12-12) us por ancla (%.0f anclas): DENTRO camara %.1f, fila+T# %.1f, PS+rango+indices %.1f, estaticas "
+		std::printf("[sombras-ancla] (12-12) us por ancla (%.0f anclas): DENTRO camara %.1f, fila+T# %.1f, parametros PS %.1f, fundido+rango+indices %.1f, estaticas "
 		            "(sello/ObtainBuffer) %.1f, piel diferida %.1f, grabado %.1f, bucle %.1f | ALREDEDOR (rn-envio): cb nuevo %.1f, fin de cb "
-		            "%.1f, EndRendering del emulador %.1f, vkCmdExecuteCommands %.1f, InvalidateGraphicsState %.1f\n",
-		            an, U(t[0]), U(t[1]), U(t[2]), U(t[3]), U(t[4]), U(t[5]), U(t[7]), U(e[0]), U(e[1]), U(e[2]), U(e[3]), U(e[4]));
+		            "%.1f, EndRendering del emulador %.1f, vkCmdExecuteCommands %.1f, InvalidateGraphicsState %.1f | lectura rapida: directas %llu, "
+		            "por el camino de siempre %llu\n",
+		            an, U(t[0]), U(t[1]), U(t[2]), U(t[6]), U(t[3]), U(t[4]), U(t[5]), U(t[7]), U(e[0]), U(e[1]), U(e[2]), U(e[3]), U(e[4]),
+		            static_cast<unsigned long long>(g_lr_directas.exchange(0)), static_cast<unsigned long long>(g_lr_lentas.exchange(0)));
 	}
 	for (int c = 0; c < 4; ++c) g_f0_pipes[c].store(0), g_f0_listas[c].store(0);
 	std::fflush(stdout);
@@ -2949,6 +2977,7 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 	for (Dib& d: t->dib) {
 		uint64_t b = 0, o = 0;
 		Parte(7); // (vueltas del bucle: lo que no cae en otra parte)
+		t_rapida = false;
 		if (d.fila != 0) { // (12-11d) la fila de instancia de AHORA (la que el emulador acaba de usar en el draw del juego)
 			float    f[12] {};
 			uint32_t raw[11] {};
@@ -3011,6 +3040,7 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 			}
 		}
 		Parte(1); // fila + T# releidos
+		t_rapida = LecturaRapida();
 		if (d.ps_tx >= 0 && d.pipe_t >= 0) { // (12-11e) parametros del PS de AHORA (fundido / tramado de LOD)
 			float    f[12] {};
 			uint32_t fl = 0;
@@ -3025,6 +3055,7 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 				continue;
 			}
 		}
+		Parte(2); // parametros del PS releidos
 		if (d.fade != 0) { // (12-11h) con LIMPIO no llega ninguno (van al juego al anotar); sin LIMPIO no se graba en el ancla
 			bool       ok = false;
 			const bool on = FadeAhora(d.fade, d.fade_a, ok);
@@ -3051,7 +3082,8 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 				d.e_ib = ib;
 			}
 		}
-		Parte(2); // parametros PS + fundido + rango + base de indices releidos
+		t_rapida = false;
+		Parte(6); // fundido + rango + base de indices releidos
 		if (d.t_base == 0 && d.e_vb != 0 && d.e_ib != 0 && EstaticaCache()) {
 			// (12-11f) estatica: vertices e indices de la CACHE del emulador en este punto (lo mismo que lee el draw del
 			// juego), no de MallasPuras (log 105917: solo 9c5f en la cascada 2, zonas grandes = bloque nativo viejo)
