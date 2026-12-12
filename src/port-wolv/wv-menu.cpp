@@ -1825,8 +1825,8 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 				const float y = foot + U(18);
 				x = Ui::Hint(dl, {Ui::Btn::Change}, T("Cambiar"), ImVec2(x, y), screen_a);
 				x = Ui::Hint(dl, {Ui::Btn::Accept}, T("Lista"), ImVec2(x, y), screen_a);
-				x = Ui::Hint(dl, {Ui::Btn::SecPrev, Ui::Btn::SecNext}, T("Sección"), ImVec2(x, y), screen_a);
-				Ui::Hint(dl, {Ui::Btn::Back}, T("Volver"), ImVec2(x, y), screen_a);
+				Ui::Hint(dl, {Ui::Btn::SecPrev, Ui::Btn::SecNext}, T("Sección"), ImVec2(x, y), screen_a);
+				// no "Volver" hint here: the VOLVER button on the right already says it (the hint ran under the button)
 			}
 			if (SmallButton(T("VOLVER"), ImVec2(p1.x - U(32) - U(220), foot + U(10)), ImVec2(U(220), U(42)), screen_a) || back) go(Screen::Main);
 			ImGui::End();
