@@ -2853,7 +2853,8 @@ static bool GdOn() {
 }
 std::atomic<uint64_t> g_gd_ns {0}, g_gd_ns_viejo {0}, g_gd_anclas {0}, g_gd_anclas_viejo {0};      // ns de GrabarTarde (con / sin GD)
 std::atomic<uint64_t> g_gd_dib {0}, g_gd_grupos {0}, g_gd_sin_bda {0}, g_gd_sin_sitio {0};
-std::atomic<uint64_t> g_gd_cand {0}, g_gd_sin_anillo {0}, g_gd_ps {0};          // draws hechos por la GPU, grupos
+std::atomic<uint64_t> g_gd_cand {0}, g_gd_sin_anillo {0}, g_gd_ps {0};
+std::atomic<uint64_t> g_ta[8] {}; // (12-12) ns del ancla por parte: 0 camara, 1 fila+T#, 2 PS+rango+ib, 3 estaticas, 4 piel, 5 grabado, 7 bucle          // draws hechos por la GPU, grupos
 std::atomic<uint64_t> g_f0_pipes[4] {}, g_f0_listas[4] {};                                          // F0: pipelines distintos por cascada
 std::atomic<uint64_t> g_f0_arena {0}, g_f0_est {0}, g_f0_recrea {0}, g_f0_mismo {0};                // F0: DefaultTagg, recreaciones
 static bool EnArenaDefaultTagg(uint64_t a) {
@@ -2896,6 +2897,17 @@ static void InformeGd() {
 		            (unsigned long long) m[2], (unsigned long long) m[3], (unsigned long long) m[4], (unsigned long long) m[8],
 		            (unsigned long long) m[9], (unsigned long long) m[5], (unsigned long long) m[6], (unsigned long long) m[7]);
 	}
+	{ // (12-12) desglose del ancla en us por ancla (todas las anclas, con o sin GD) + lo que hace rn-envio alrededor
+		const double an = a + av;
+		auto         U  = [an](uint64_t ns) { return an > 0 ? static_cast<double>(ns) / an / 1000.0 : 0.0; };
+		uint64_t     t[8], e[RnEnvio::kAnclaPartes];
+		for (int i = 0; i < 8; ++i) t[i] = g_ta[i].exchange(0);
+		for (int i = 0; i < RnEnvio::kAnclaPartes; ++i) e[i] = RnEnvio::g_ancla_ns[i].exchange(0);
+		std::printf("[sombras-ancla] (12-12) us por ancla (%.0f anclas): DENTRO camara %.1f, fila+T# %.1f, PS+rango+indices %.1f, estaticas "
+		            "(sello/ObtainBuffer) %.1f, piel diferida %.1f, grabado %.1f, bucle %.1f | ALREDEDOR (rn-envio): cb nuevo %.1f, fin de cb "
+		            "%.1f, EndRendering del emulador %.1f, vkCmdExecuteCommands %.1f, InvalidateGraphicsState %.1f\n",
+		            an, U(t[0]), U(t[1]), U(t[2]), U(t[3]), U(t[4]), U(t[5]), U(t[7]), U(e[0]), U(e[1]), U(e[2]), U(e[3]), U(e[4]));
+	}
 	for (int c = 0; c < 4; ++c) g_f0_pipes[c].store(0), g_f0_listas[c].store(0);
 	std::fflush(stdout);
 }
@@ -2914,6 +2926,8 @@ bool GrabarTarde(void* p, VkCommandBuffer cb) {
 bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 	const auto& D = RnEnvio::D();
 	bool        hay = false;
+	uint64_t    tq  = RnEnvio::AhoraNs(); // (12-12 desglose del ancla: g_ta[], ver InformeGd)
+	auto        Parte = [&tq](int k) { const uint64_t n = RnEnvio::AhoraNs(); g_ta[k].fetch_add(n - tq, std::memory_order_relaxed); tq = n; };
 	if (HiloOn()) {
 		{
 			std::lock_guard lk(g_hilo_mx); // (si no se envio, ya no se espera la foto)
@@ -2931,8 +2945,10 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 			if (c) std::memcpy(t->cam_cpu, cam, sizeof(cam));
 		}
 	}
+	Parte(0); // camara releida
 	for (Dib& d: t->dib) {
 		uint64_t b = 0, o = 0;
+		Parte(7); // (vueltas del bucle: lo que no cae en otra parte)
 		if (d.fila != 0) { // (12-11d) la fila de instancia de AHORA (la que el emulador acaba de usar en el draw del juego)
 			float    f[12] {};
 			uint32_t raw[11] {};
@@ -2994,6 +3010,7 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 				}
 			}
 		}
+		Parte(1); // fila + T# releidos
 		if (d.ps_tx >= 0 && d.pipe_t >= 0) { // (12-11e) parametros del PS de AHORA (fundido / tramado de LOD)
 			float    f[12] {};
 			uint32_t fl = 0;
@@ -3034,6 +3051,7 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 				d.e_ib = ib;
 			}
 		}
+		Parte(2); // parametros PS + fundido + rango + base de indices releidos
 		if (d.t_base == 0 && d.e_vb != 0 && d.e_ib != 0 && EstaticaCache()) {
 			// (12-11f) estatica: vertices e indices de la CACHE del emulador en este punto (lo mismo que lee el draw del
 			// juego), no de MallasPuras (log 105917: solo 9c5f en la cascada 2, zonas grandes = bloque nativo viejo)
@@ -3062,11 +3080,14 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 			} else
 				g_est_cache[1].fetch_add(1, std::memory_order_relaxed);
 		}
+		Parte(3); // estaticas: vertices/indices (sello u ObtainBuffer)
 		if (d.t_base == 0) { // (estatica: su VkBuffer de MallasPuras ya fijado)
 			hay = hay || d.vb != VK_NULL_HANDLE;
 			continue;
 		}
-		if (!PielPuraResolverEnRender(d.t_base, d.t_bytes, &b, &o)) {
+		const bool rp = PielPuraResolverEnRender(d.t_base, d.t_bytes, &b, &o);
+		Parte(4); // diferidas de piel (PielPuraResolverEnRender)
+		if (!rp) {
 			d.vb = VK_NULL_HANDLE;
 			g_tarde_perdidas.fetch_add(1, std::memory_order_relaxed);
 			continue;
@@ -3075,6 +3096,7 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 		d.vb = reinterpret_cast<VkBuffer>(b), d.vo = o;
 		hay  = true;
 	}
+	Parte(7);
 	if (!hay) return false;
 	{
 		VkMemoryBarrier2 mb {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
@@ -3274,6 +3296,7 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 			j = e;
 		}
 	}
+	Parte(5); // grabado Vulkan (barrera, render pass, dibujos)
 	D.vkCmdEndRendering(cb);
 	return true;
 }

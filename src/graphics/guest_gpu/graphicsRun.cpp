@@ -1478,12 +1478,22 @@ bool TestWaitRegMemValue(uint64_t value, uint64_t ref, uint64_t mask, uint32_t f
 // que las del PM4 (E1 / P7 / escritura del CP, la sombra de E1 en las esperas). `u` = el CommandScheduler.
 namespace RnEnvioGlue {
 static void Ejecutar(void* u, const VkCommandBuffer* cbs, uint32_t n) {
-	auto& scheduler = *static_cast<CommandScheduler*>(u);
+	auto&          scheduler = *static_cast<CommandScheduler*>(u);
+	const bool     mide      = RnEnvio::t_en_llamada; // (12-12 desglose del ancla de sombras puras)
+	const uint64_t e0        = mide ? RnEnvio::AhoraNs() : 0;
 	scheduler.EndRendering();
-	auto& cmd = scheduler.Current();
+	auto&          cmd = scheduler.Current();
+	const uint64_t e1  = mide ? RnEnvio::AhoraNs() : 0;
 	// (dispatcher normal: con KYTY_VULKAN_RECORDING va al flujo del primario, en orden con lo traducido)
 	cmd.Handle().executeCommands(n, reinterpret_cast<const vk::CommandBuffer*>(cbs));
+	const uint64_t e2 = mide ? RnEnvio::AhoraNs() : 0;
 	cmd.InvalidateGraphicsState(); // (tras un secundario el estado ligado del primario no vale)
+	if (mide) {
+		const uint64_t e3 = RnEnvio::AhoraNs();
+		RnEnvio::g_ancla_ns[2].fetch_add(e1 - e0, std::memory_order_relaxed);
+		RnEnvio::g_ancla_ns[3].fetch_add(e2 - e1, std::memory_order_relaxed);
+		RnEnvio::g_ancla_ns[4].fetch_add(e3 - e2, std::memory_order_relaxed);
+	}
 }
 static void Barrera(void* u, const VkDependencyInfo* d) {
 	auto& scheduler = *static_cast<CommandScheduler*>(u);

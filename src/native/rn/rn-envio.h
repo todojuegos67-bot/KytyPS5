@@ -281,6 +281,11 @@ constexpr uint32_t MaxRanuras = 64;
 inline Dispositivo           g_dev;
 inline Ganchos               g_g;
 inline std::atomic<bool>     g_listo {false};
+// (12-12) desglose de lo que rodea a una Llamada (ancla de sombras puras): 0 cb nuevo, 1 fin de cb, 2 EndRendering del
+// emulador, 3 vkCmdExecuteCommands, 4 InvalidateGraphicsState (2..4 los suma el pegamento del emulador con t_en_llamada)
+constexpr int                kAnclaPartes = 5;
+inline std::atomic<uint64_t> g_ancla_ns[kAnclaPartes] {};
+inline thread_local bool     t_en_llamada = false;
 inline std::atomic<uint64_t> g_fot {K}; // fotograma del que envia (empieza en K: ningun reciclado espera al principio)
 inline std::atomic<uint64_t> g_fin_fot[K] {}; // marca de GPU al acabar cada fotograma (por indice)
 
@@ -1133,12 +1138,18 @@ inline bool Enviar(Lista* l) {
 				if (yo == nullptr) break;
 				uint32_t        idx = 0;
 				PorFot&         f   = Trozo(*yo, &idx);
+				const uint64_t  c0  = AhoraNs();
 				VkCommandBuffer cb  = NuevoCb(f, Hibrido());
+				g_ancla_ns[0].fetch_add(AhoraNs() - c0, std::memory_order_relaxed);
 				if (cb == VK_NULL_HANDLE) break;
-				const bool hay = reinterpret_cast<FnLlamada>(p.addr)(reinterpret_cast<void*>(p.valor), cb);
+				const bool     hay = reinterpret_cast<FnLlamada>(p.addr)(reinterpret_cast<void*>(p.valor), cb);
+				const uint64_t c1  = AhoraNs();
 				(void)D().vkEndCommandBuffer(cb);
+				g_ancla_ns[1].fetch_add(AhoraNs() - c1, std::memory_order_relaxed);
 				if (hay) {
+					t_en_llamada = true;
 					Ejecutar(cb);
+					t_en_llamada = false;
 					f.marca_gpu.store(std::max(f.marca_gpu.load(std::memory_order_relaxed), MarcaEjecutado()), std::memory_order_release);
 				}
 				break;
