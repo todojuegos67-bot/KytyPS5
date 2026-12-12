@@ -19,6 +19,11 @@
 // keyboard/mouse is the active device and the mouse is captured, overwrites X / Y / magnitude with the mouse motion
 // since the previous frame (counts per ms * KYTY_WOLV_MOUSE_GAIN * 10 * sensitivity, linear, no anti-dead-zone,
 // radial clamp KYTY_WOLV_MOUSE_POSTDZ_MAX, default 1). With a pad, or no mouse motion, nothing is touched.
+// Camera speed with the mouse (KYTY_WOLV_CAM_BOOST, on by default): the game's CameraStickConfig assets (vtable
+// 0x092e7818; constructed by FUN_016c48c0 / reset by FUN_016c4990, both hooked to record the instance) get
+// Max{Horizontal,Vertical}{,Accel}Speed x KYTY_WOLV_CAM_SPEEDMUL (4) and TurnAccel/Decel/AccelAccel/AccelMin x100
+// while the keyboard/mouse drives the camera; the hook divides the mouse stick value by the same factor (same feel for
+// slow moves, ceiling N times higher, no ramp). With a pad the game's values come back. Details in the .cpp.
 // Installed on the first scePadReadState (the eboot code is loaded and relocated by then), only if the bytes match.
 namespace Libs::WolvMouseHook {
 
