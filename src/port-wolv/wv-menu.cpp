@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iterator>
 #include <mutex>
@@ -78,6 +79,10 @@ using I18n::T;
 // ---------------------------------------------------------------------------------------------------------------------
 
 namespace {
+
+namespace Ui {
+bool HasGlyphsFor(const char* utf8); // below: whether the loaded fonts draw that text (a language's own name)
+} // namespace Ui
 
 // (mandos-tipo) Tipo de mando: 0 Automático (the pad in use, SDL_GetGamepadType), 1 PlayStation, 2 Xbox. The launcher's
 // and the F1 menu's button hints follow it. g_pad_seen: the last pad used (1 PlayStation, 2 any other = Xbox layout).
@@ -435,9 +440,11 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc, bool in_game, const La
 		}
 		t.rows.push_back(StrRow(T("Idioma del juego"), T("El idioma de la consola: textos y voces del juego."), Items(kGameLanguages, kGameLanguageCount), &s.game_language));
 		std::vector<Item> langs;
-		for (int i = 0; i < I18n::kMenuLanguageCount; i++) langs.push_back({I18n::kMenuLanguages[i], I18n::kMenuLanguageNames[i], true});
-		Row menu = StrRow(T("Idioma del menú"), T("El idioma de este menú."), langs, &s.menu_language, [&s] { I18n::SetLanguage(s.menu_language); });
-		menu.get = [&s] { return s.menu_language.empty() ? std::string(I18n::Language()) : s.menu_language; };
+		langs.push_back({"auto", T("Automático (idioma de Windows)"), true});
+		for (int i = 0; i < I18n::kMenuLanguageCount; i++)
+			langs.push_back({I18n::kMenuLanguages[i], Ui::HasGlyphsFor(I18n::kMenuLanguageNames[i]) ? I18n::kMenuLanguageNames[i] : I18n::kMenuLanguageLatin[i], true});
+		Row menu = StrRow(T("Idioma del menú"), T("El idioma de este menú."), langs, &s.menu_language, [&s] { I18n::SetLanguageAuto(s.menu_language); });
+		menu.get = [&s] { return s.menu_language.empty() ? std::string("auto") : s.menu_language; };
 		t.rows.push_back(menu);
 		if (la != nullptr && la->precompile) {
 			Row r;
@@ -535,10 +542,66 @@ using Style::EaseOut;
 using Style::Mix;
 
 struct Fonts {
-	ImFont* text  = nullptr; // Segoe UI
-	ImFont* semi  = nullptr; // Segoe UI Semibold: labels, buttons
-	ImFont* title = nullptr; // Bahnschrift: titles
+	ImFont*     text  = nullptr; // Segoe UI
+	ImFont*     semi  = nullptr; // Segoe UI Semibold: labels, buttons
+	ImFont*     title = nullptr; // Bahnschrift: titles
+	std::string cjk;             // the CJK language whose Windows font is merged into the three (ja / zh / ko), if any
 };
+
+// Japanese, Chinese and Korean need a Windows CJK font, merged into the three fonts as a fallback for the glyphs they
+// lack (Segoe UI and Bahnschrift already cover Latin, Polish and Cyrillic). Only the active language's font is loaded,
+// once per process (one buffer shared by the three fonts and both ImGui contexts), and ImGui 1.92 bakes only the glyphs
+// drawn, at the sizes drawn: no 20 000-glyph atlas.
+const char* const* CjkFontFiles(const std::string& lang, size_t* count) {
+	static const char* const ja[] = {"YuGothM.ttc", "YuGothR.ttc", "meiryo.ttc", "msgothic.ttc"};
+	static const char* const zh[] = {"msyh.ttc", "msyh.ttf", "simhei.ttf", "simsun.ttc"};
+	static const char* const ko[] = {"malgun.ttf", "gulim.ttc"};
+	if (lang == "ja") return *count = std::size(ja), ja;
+	if (lang == "zh") return *count = std::size(zh), zh;
+	if (lang == "ko") return *count = std::size(ko), ko;
+	*count = 0;
+	return nullptr;
+}
+
+// Merges the active CJK language's Windows font into `dst` (once per font and language). `*done`: the language done.
+void MergeCjkInto(ImGuiIO& io, ImFont* dst, std::string* done) {
+	const std::string lang = I18n::Language();
+	if (dst == nullptr || !I18n::IsCjk(lang.c_str()) || *done == lang) return;
+	*done = lang; // tried: a missing font is not looked for again
+	static std::unordered_map<std::string, std::vector<char>> loaded; // lang -> the font file, kept for the atlases' lifetime
+	auto it = loaded.find(lang);
+	if (it == loaded.end()) {
+		size_t             n     = 0;
+		const char* const* files = CjkFontFiles(lang, &n);
+		const std::string  path  = WindowsFont(files, n);
+		std::vector<char>  bytes;
+		if (!path.empty()) {
+			std::ifstream in(std::filesystem::u8path(path), std::ios::binary);
+			bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+		}
+		it = loaded.emplace(lang, std::move(bytes)).first;
+	}
+	if (it->second.empty()) return;
+	ImFontConfig cfg;
+	cfg.MergeMode            = true;
+	cfg.DstFont              = dst;
+	cfg.FontDataOwnedByAtlas = false;
+	cfg.Flags |= ImFontFlags_NoLoadError;
+	io.Fonts->AddFontFromMemoryTTF(it->second.data(), static_cast<int>(it->second.size()), 0.0f, &cfg);
+}
+
+void MergeCjk(ImGuiIO& io, Fonts* f) {
+	const std::string lang = I18n::Language();
+	if (!I18n::IsCjk(lang.c_str()) || f->cjk == lang) return;
+	std::string d1 = f->cjk, d2 = f->cjk, d3 = f->cjk;
+	MergeCjkInto(io, f->text, &d1);
+	if (f->semi != f->text) MergeCjkInto(io, f->semi, &d2);
+	if (f->title != f->semi && f->title != f->text) MergeCjkInto(io, f->title, &d3);
+	f->cjk = lang;
+}
+
+// Whether the current fonts can draw `utf8`'s first letter (a language's own name in the menu-language list).
+bool HasGlyphsFor(const char* utf8);
 
 // ImGui 1.92 bakes every size on demand (dynamic atlas): each PushFont / AddText size is rasterized at that exact pixel
 // size (and the framebuffer density), so the sizes below stay sharp at 1080p, 1440p and 4K. The base size only matters
@@ -553,10 +616,19 @@ Fonts LoadFonts(ImGuiIO& io) {
 	if (!title.empty()) f.title = io.Fonts->AddFontFromFileTTF(title.c_str(), Style::kFontTitleSize);
 	if (f.semi == nullptr) f.semi = f.text;
 	if (f.title == nullptr) f.title = f.semi;
+	MergeCjk(io, &f);
 	return f;
 }
 
 Fonts g_fonts;
+
+bool HasGlyphsFor(const char* utf8) {
+	unsigned int c = 0;
+	ImTextCharFromUtf8(&c, utf8, nullptr);
+	if (c < 0x2E80u) return true; // Latin, Cyrillic: Segoe UI
+	ImFont* f = g_fonts.text != nullptr ? g_fonts.text : ImGui::GetFont();
+	return f != nullptr && f->IsGlyphInFont(static_cast<ImWchar>(c));
+}
 float g_unit  = 1.0f;  // 1 at 1080p
 float g_time  = 0.0f;  // seconds
 float g_dt    = 1.0f / 60.0f;
@@ -687,7 +759,7 @@ ImVec4 BrandColor(const std::string& text, const ImVec4& other) {
 	if (has("NVIDIA") || has("DLSS")) return {0.46f, 0.73f, 0.0f, 1.0f};
 	if (has("Intel") || has("XeSS")) return {0.27f, 0.63f, 1.0f, 1.0f};
 	if (has("AMD") || has("FSR")) return {0.93f, 0.27f, 0.27f, 1.0f};
-	if (has("juego") || has("game") || has("jogo") || has("jeu") || has("gioco") || has("Spiel")) return {0.70f, 0.70f, 0.70f, 1.0f};
+	if (has("juego") || has("game") || has("jogo") || has("jeu") || has("gioco") || has("Spiel") || has("ゲーム") || has("游戏") || has("게임") || has("игры") || has("gry")) return {0.70f, 0.70f, 0.70f, 1.0f};
 	return other;
 }
 
@@ -1378,6 +1450,7 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 		Ui::g_dt         = std::clamp(static_cast<float>(static_cast<double>(now - last) / freq), 1.0f / 1000.0f, 0.1f);
 		last             = now;
 
+		Ui::MergeCjk(io, &Ui::g_fonts); // the menu language may have just changed to ja / zh / ko
 		ImGui_ImplSDLRenderer3_NewFrame();
 		ImGui_ImplSDL3_NewFrame();
 		ImGui::NewFrame();
@@ -2232,6 +2305,8 @@ void Draw(float width, float height) {
 		if (!fp.empty()) g_font = ImGui::GetIO().Fonts->AddFontFromFileTTF(fp.c_str(), 15.0f);
 	}
 	const float S = std::clamp(height / 1080.0f, 1.0f, 2.5f);
+	static std::string font_cjk;
+	Ui::MergeCjkInto(ImGui::GetIO(), g_font, &font_cjk); // the labels in Japanese / Chinese / Korean
 	ImFont*     f = g_font != nullptr ? g_font : ImGui::GetFont();
 	std::vector<MRow>   rows;
 	std::string         fps;
@@ -2432,6 +2507,8 @@ void Draw(float width, float height) {
 	}
 	if (L.empty()) L.push_back({"", I18n::T("Cargando..."), IM_COL32(255, 165, 0, 255)});
 	const float S = std::clamp(height / 1080.0f, 1.0f, 2.5f);
+	static std::string font_cjk;
+	Ui::MergeCjkInto(ImGui::GetIO(), ImGui::GetFont(), &font_cjk); // the labels in Japanese / Chinese / Korean
 	ImFont*     f = ImGui::GetFont();
 	const float px = std::round(15 * S), title_px = std::round(17 * S), small_px = std::round(11 * S), pad = std::round(10 * S);
 	const float row_h = std::ceil(px * 1.2f), name_w = std::round(96 * S);
@@ -2811,13 +2888,18 @@ void Draw(float width, float height, bool precompile_panel) {
 		if (no_dlss && SDL_GetTicks() - since < 20000u) {
 			ImDrawList* dl   = ImGui::GetForegroundDrawList();
 			const float px   = std::max(18.0f, height / 45.0f);
-			const char* line = "DLSS no se pudo iniciar (el driver rechazo el dispositivo Vulkan con Streamline). "
-			                   "Esta partida usa FSR 4 / PSSR lineal. Detalles en wolverine.log ([dlss]).";
+			const char* line = T("DLSS no se pudo iniciar (el driver rechazó el dispositivo Vulkan con Streamline). "
+			                     "Esta partida usa FSR 4 / PSSR lineal. Detalles en wolverine.log ([dlss]).");
+			if (I18n::IsCjk(I18n::Language()) && !g_fonts_tried) { // the notice needs the CJK font too
+				g_fonts_tried = true;
+				g_f1_fonts    = Ui::LoadFonts(ImGui::GetIO());
+			}
+			ImFont*      nf = g_f1_fonts.text != nullptr ? g_f1_fonts.text : ImGui::GetFont();
 			const ImVec2 at(px, px);
-			const ImVec2 sz = ImGui::GetFont()->CalcTextSizeA(px, width - 2.0f * px, width - 2.0f * px, line);
+			const ImVec2 sz = nf->CalcTextSizeA(px, width - 2.0f * px, width - 2.0f * px, line);
 			dl->AddRectFilled(ImVec2(at.x - 10.0f, at.y - 8.0f), ImVec2(at.x + sz.x + 10.0f, at.y + sz.y + 8.0f),
 			                  IM_COL32(20, 0, 0, 210), 6.0f);
-			dl->AddText(ImGui::GetFont(), px, at, IM_COL32(255, 190, 60, 255), line, nullptr, width - 2.0f * px);
+			dl->AddText(nf, px, at, IM_COL32(255, 190, 60, 255), line, nullptr, width - 2.0f * px);
 		}
 	}
 	const uint64_t now  = SDL_GetTicks();
@@ -2835,6 +2917,7 @@ void Draw(float width, float height, bool precompile_panel) {
 	const float dt = g_f1_last_ms == 0 ? 1.0f / 60.0f : std::clamp(static_cast<float>(now - g_f1_last_ms) / 1000.0f, 0.001f, 0.1f);
 	g_f1_last_ms   = now;
 	// The shared widgets' globals, for this context
+	Ui::MergeCjk(ImGui::GetIO(), &g_f1_fonts);
 	Ui::g_fonts = g_f1_fonts;
 	Ui::g_unit  = std::clamp(std::min(height / 1080.0f, width / 1920.0f), 0.5f, 4.0f);
 	Ui::g_time  = static_cast<float>(now % 36000000u) / 1000.0f;

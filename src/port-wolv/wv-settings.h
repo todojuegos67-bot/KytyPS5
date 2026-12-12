@@ -102,7 +102,7 @@ struct Settings {
 	// [Juego]
 	std::string game;                  // carpeta_juego: the folder with eboot.bin (or a .zar)
 	std::string game_language = "auto"; // idioma_juego: --console-language (auto: the Windows language)
-	std::string menu_language;         // idioma_menu: es, en (empty: the Windows language)
+	std::string menu_language;         // idioma_menu: es, en, pt, fr, it, de, ja, zh, ko, ru, pl (empty / auto: the Windows language)
 	bool        skip_launcher = false; // saltar_lanzador: Wolverine.exe goes straight to the game
 	std::string launcher_fx   = "alto";  // efectos_lanzador: alto, bajo, apagado (wv-fx.h)
 	bool        skip_intro    = true;  // saltar_intro: the game's boot movie skipped (KYTY_WOLV_SKIP_INTRO, gameSettingsGuard.cpp)

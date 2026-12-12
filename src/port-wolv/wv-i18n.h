@@ -8,14 +8,19 @@
 
 namespace Port::I18n {
 
-extern const char* const kMenuLanguages[];     // ids: es, en, pt, fr, it, de
-extern const char* const kMenuLanguageNames[];
+extern const char* const kMenuLanguages[];     // ids: es, en, pt, fr, it, de, ja, zh, ko, ru, pl
+extern const char* const kMenuLanguageNames[]; // in their own script
+extern const char* const kMenuLanguageLatin[]; // the same in Latin/Cyrillic letters (when no CJK font is loaded)
 extern const int         kMenuLanguageCount;
 
 void        SetLanguage(const std::string& id); // unknown: es
 const char* Language();
 const char* T(const char* es);                  // the current language's text
-std::string DetectWindowsLanguage();            // es on a Spanish Windows, else en
+std::string DetectWindowsLanguage();            // the system language if the menu has it, else en
+void        SetLanguageAuto(const std::string& id); // empty or "auto": the system language
+bool        IsCjk(const char* id);              // ja / zh / ko: needs a CJK font
+int         RowCount();                         // the table, for checks
+const char* RowText(int row, int lang);
 
 } // namespace Port::I18n
 

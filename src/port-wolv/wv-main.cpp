@@ -288,7 +288,7 @@ int wmain(int argc, wchar_t* argv[]) {
 	Port::Settings settings;
 	const bool     had_ini = Port::LoadSettings(rt.ini_path, &settings);
 	if (!had_ini && !rt.pc.nvidia && settings.upscaler == "dlss") settings.upscaler = "fsr";
-	Port::I18n::SetLanguage(settings.menu_language.empty() ? Port::I18n::DetectWindowsLanguage() : settings.menu_language);
+	Port::I18n::SetLanguageAuto(settings.menu_language);
 	if (!WvIsGame(settings.game)) {
 		for (const char* c: {"", "game", "PPSA03671", "PPSA03671-app"}) {
 			std::string candidate = rt.exe_dir + c;
