@@ -4525,8 +4525,36 @@ uint64_t BufferCache::SparseZeroSkippedBytes() {
 static bool GuestRangeIsZero(uint64_t address, uint64_t size) {
 	constexpr uint64_t      Piece = 64 * 1024;
 	thread_local std::vector<uint64_t> scratch(Piece / sizeof(uint64_t));
+	// In place when one mapping holds the bytes (no copy to scratch): the same bytes, same answer.
+	const auto in_place_zero = [](const uint8_t* p, uint64_t n) {
+		uint64_t any   = 0;
+		uint64_t i     = 0;
+		for (; i + sizeof(uint64_t) <= n; i += sizeof(uint64_t)) {
+			uint64_t w;
+			std::memcpy(&w, p + i, sizeof(w));
+			any |= w;
+			if ((i & 0xFFFFu) == 0xFFF8u && any != 0) {
+				return false;
+			}
+		}
+		for (; i < n; i++) {
+			any |= p[i];
+		}
+		return any == 0;
+	};
+	if (const auto* whole = Libs::LibKernel::Memory::FindBacking(address, size); whole != nullptr) {
+		return in_place_zero(whole, size);
+	}
 	while (size != 0) {
 		const auto bytes = std::min(size, Piece);
+		if (const auto* direct = Libs::LibKernel::Memory::FindBacking(address, bytes); direct != nullptr) {
+			if (!in_place_zero(direct, bytes)) {
+				return false;
+			}
+			address += bytes;
+			size -= bytes;
+			continue;
+		}
 		auto*      data  = scratch.data();
 		if (Libs::LibKernel::Memory::TryReadBacking(address, data, bytes) ||
 		    Libs::LibKernel::Memory::TryReadSparseBacking(address, data, bytes)) {

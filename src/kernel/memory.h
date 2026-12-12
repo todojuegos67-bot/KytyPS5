@@ -126,6 +126,9 @@ struct GuestRamCensus {
 GuestRamCensus GetGuestRamCensus();
 bool                   TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size);
 bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size);
+// The backing bytes of [vaddr, vaddr + size) when one (not native) mapping holds them all, else
+// nullptr: the same bytes TryReadBacking would copy, read in place (sparse zero scan).
+[[nodiscard]] const uint8_t* FindBacking(uint64_t vaddr, uint64_t size);
 // Diagnostics: the virtual mappings of the direct memory behind a range (aliases included).
 std::vector<std::pair<uint64_t, uint64_t>> FindDirectMemoryAliases(uint64_t vaddr, uint64_t size);
 bool                   TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size);
