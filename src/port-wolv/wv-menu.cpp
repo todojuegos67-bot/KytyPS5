@@ -12,6 +12,7 @@
 #include "port-wolv/wv-shaderprep.h"
 #include "port-wolv/wv-settings.h"
 #include "port-wolv/wv-style.h"
+#include "port-wolv/wv-fx.h"
 
 #include "imgui.h"
 #include "imgui_internal.h" // SetKeyOwner: a row keeps left / right while it has the focus
@@ -443,6 +444,10 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc, bool in_game, const La
 			r.tip    = T("Prepara los shaders del juego para tu tarjeta gráfica y su driver (sin tirones al jugar). Se hace solo al abrir el lanzador si hay algo nuevo; con esto, otra vez. Puedes jugar mientras: al pulsar JUGAR se guarda lo hecho y el juego termina el resto en su pantalla de carga.");
 			r.action = la->precompile;
 			t.rows.push_back(r);
+		}
+		if (la != nullptr) {
+			static const Choice kFx[] = {{"alto", "Alto"}, {"bajo", "Bajo"}, {"apagado", "Apagado"}};
+			t.rows.push_back(StrRow(T("Efectos del lanzador"), T("Humo, brasas, polvo en la luz y el fondo animado. Bajo: menos capas y partículas. Apagado: imagen quieta."), Items(kFx, 3), &s.launcher_fx));
 		}
 		t.rows.push_back(BoolRow(T("Saltar el lanzador"), T("Wolverine.exe va directo al juego. Para volver: saltar_lanzador=0 en settings.ini."), &s.skip_launcher));
 		{
@@ -1232,6 +1237,8 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 	// The background image the player puts next to the exe (fondo-wolverine.jpg, with its own title on the left).
 	SDL_Texture* bg = nullptr;
 	int          bg_w = 0, bg_h = 0;
+	Fx::Scene    fx; // (lanzador-fx) smoke, embers, dust and the image's own life (wv-fx.h)
+	bool         fx_init = false;
 	{
 		const std::string path = rt.exe_dir + Style::kBackgroundImage;
 		int               comp = 0;
@@ -1240,11 +1247,17 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 			if (bg != nullptr) {
 				SDL_UpdateTexture(bg, nullptr, px, bg_w * 4);
 				SDL_SetTextureScaleMode(bg, SDL_SCALEMODE_LINEAR);
+				fx.Init(renderer, px, bg_w, bg_h);
+				fx_init = true;
 			}
 			stbi_image_free(px);
 		}
 	}
 
+	if (!fx_init) fx.Init(renderer, nullptr, 0, 0);
+	// (lanzador-fx) the panels go on the side away from the subject (found in the image; by default the subject is on
+	// the right and the panels on the left)
+	const bool panel_left = fx.a.subject_right;
 	bool        play = false, running = true, fullscreen = true;
 	float       mode_t = -10.0f; // (lanzador-f2) when F2 last switched (the top banner flashes)
 	ApplyPadType(s);
@@ -1398,22 +1411,43 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 
 		// ---- background: the image whole in height (its title on the left stays in view), darkened only on the right
 		ImDrawList* bgdl = ImGui::GetBackgroundDrawList();
+		const int   fx_level = s.launcher_fx == "apagado" ? 0 : (s.launcher_fx == "bajo" ? 1 : 2);
+		const float load_k   = screen == Screen::Loading ? Style::Clamp01((Ui::g_time - load_t) / 1.2f) : 0.0f;
+		// the options panel's width and where the free side is (the subject is moved there, eased)
+		const float opt_pw  = std::min(size.x * 0.56f, U(1120));
+		const float opt_on  = Ui::Anim("##bgshift", screen == Screen::Options ? 1.0f : 0.0f, 3.2f);
 		if (bg != nullptr) {
 			const float sx = size.x / static_cast<float>(bg_w), sy = size.y / static_cast<float>(bg_h);
-			const float k  = std::max(sx, sy) * (1.02f + 0.015f * std::sin(Ui::g_time * 0.08f));
+			// a slow push-in, plus a little more zoom while a panel is open (room to slide the subject over)
+			const float k  = std::max(sx, sy) * (1.04f + 0.015f * std::sin(Ui::g_time * 0.08f) + 0.10f * Style::EaseInOut(opt_on));
 			const float w = bg_w * k, h = bg_h * k;
-			bgdl->AddImage(ImTextureRef(static_cast<ImTextureID>(reinterpret_cast<intptr_t>(bg))), ImVec2((size.x - w) * 0.5f, (size.y - h) * 0.5f),
-			               ImVec2((size.x + w) * 0.5f, (size.y + h) * 0.5f));
+			float       ox = (size.x - w) * 0.5f;
+			{
+				const float free0 = panel_left ? size.x * 0.035f + opt_pw : 0.0f;
+				const float free1 = panel_left ? size.x : size.x - size.x * 0.035f - opt_pw;
+				const float want  = (free0 + free1) * 0.5f - (ox + fx.a.sx * w);
+				const float room  = (w - size.x) * 0.5f;
+				ox += std::clamp(want, -room, room) * Style::EaseInOut(opt_on);
+			}
+			const float oy = (size.y - h) * 0.5f;
+			fx.DrawImage(bgdl, bg, ImVec2(ox, oy), ImVec2(ox + w, oy + h), Ui::g_time, Ui::g_unit, fx_level);
+			fx.DrawSmoke(bgdl, size, false, 1.0f);
+			// darkened only on the panels' side, and at the bottom
 			const float dark = Ui::Anim("##bgdark", screen == Screen::Options ? 0.86f : 0.70f, 6.0f);
-			bgdl->AddRectFilledMultiColor(ImVec2(size.x * 0.42f, 0), size, Style::Col(Style::kBlack, 0.0f), Style::Col(Style::kBlack, dark),
-			                              Style::Col(Style::kBlack, dark), Style::Col(Style::kBlack, 0.0f));
+			const ImU32 c0 = Style::Col(Style::kBlack, 0.0f), c1 = Style::Col(Style::kBlack, dark);
+			if (panel_left)
+				bgdl->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(size.x * 0.58f, size.y), c1, c0, c0, c1);
+			else
+				bgdl->AddRectFilledMultiColor(ImVec2(size.x * 0.42f, 0), size, c0, c1, c1, c0);
 			bgdl->AddRectFilledMultiColor(ImVec2(0, size.y * 0.78f), size, Style::Col(Style::kBlack, 0.0f), Style::Col(Style::kBlack, 0.0f),
 			                              Style::Col(Style::kBlack, 0.55f), Style::Col(Style::kBlack, 0.55f));
 		} else {
 			Style::DrawBackgroundAnimated(bgdl, ImVec2(0, 0), size, Ui::g_time);
+			fx.t = Ui::g_time; fx.unit = Ui::g_unit; fx.level = fx_level;
+			fx.DrawSmoke(bgdl, size, false, 1.0f);
 		}
-		const float load_k = screen == Screen::Loading ? Style::Clamp01((Ui::g_time - load_t) / 1.2f) : 0.0f;
-		Style::Sparks(bgdl, ImVec2(size.x * (bg != nullptr ? 0.48f : 0.0f), 0), size, 1.0f, Ui::g_time, Ui::g_unit, screen == Screen::Loading ? 60 : 30, 55);
+		if (fx_level == 0 && bg == nullptr) Style::Sparks(bgdl, ImVec2(0, 0), size, 1.0f, Ui::g_time, Ui::g_unit, 30, 55);
+		fx.DrawFront(bgdl, size, Ui::g_dt, screen == Screen::Loading ? 1.0f : 0.9f);
 
 		// ---- title (only without the image: fondo-wolverine.jpg already has it)
 		const float margin = size.x * 0.035f;
@@ -1440,7 +1474,7 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 		if (screen == Screen::Main) {
 			// The menu column on the right (the dark side of the image)
 			const float col_w = std::clamp(size.x * 0.27f, U(360), U(560));
-			const float col_x = size.x - margin - col_w + slide;
+			const float col_x = panel_left ? margin - slide : size.x - margin - col_w + slide;
 			const float btn_h = U(66), gap = U(16);
 			const float col_y = size.y * 0.42f;
 			ImGui::SetNextWindowPos(ImVec2(0, 0));
@@ -1458,6 +1492,10 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 			const float sy = Ui::Anim("##selector", hot_y >= 0.0f ? hot_y : col_y + btn_h * 0.575f, 16.0f);
 			const float sa = Ui::Anim("##selector_a", hot_y >= 0.0f ? 1.0f : 0.0f, 10.0f) * screen_a;
 			const float sx = col_x - U(34);
+			// (lanzador-fx) hover: a warm additive glow behind the button under the selector, breathing slightly
+			if (fx_level > 0 && fx.glow != nullptr && sa > 0.01f)
+				Fx::Scene::Streak(dl, fx.glow, ImVec2(col_x + col_w * 0.5f, sy), ImVec2(1, 0), col_w * 0.62f, btn_h * 0.9f,
+				                  Fx::Col(1.0f, 0.55f, 0.2f, sa * (0.20f + 0.05f * std::sin(Ui::g_time * 3.0f))));
 			dl->AddTriangleFilled(ImVec2(sx, sy - U(10)), ImVec2(sx + U(12), sy), ImVec2(sx, sy + U(10)), Style::Col(Style::kAmber, sa));
 			dl->AddTriangleFilled(ImVec2(sx - U(10), sy - U(10)), ImVec2(sx + U(2), sy), ImVec2(sx - U(10), sy + U(10)), Style::Col(Style::kRed, sa * 0.8f));
 			// the mode and the hints under the buttons
@@ -1537,8 +1575,9 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 		} else if (screen == Screen::Options) {
 			// The panel on the right (the image's title and character on the left stay in view): sections on its left,
 			// rows on its right, the help box at the bottom.
-			const float  pw = std::min(size.x * 0.56f, U(1120));
-			const ImVec2 p0 {size.x - margin - pw + slide, size.y * 0.05f}, p1 {size.x - margin + slide, size.y * 0.95f};
+			const float  pw = opt_pw;
+			const float  px0 = panel_left ? margin - slide : size.x - margin - pw + slide;
+			const ImVec2 p0 {px0, size.y * 0.05f}, p1 {px0 + pw, size.y * 0.95f};
 			ImGui::SetNextWindowPos(p0);
 			ImGui::SetNextWindowSize(ImVec2(p1.x - p0.x, p1.y - p0.y));
 			ImGui::Begin("##options", nullptr, panel);
@@ -1765,6 +1804,7 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 	Ui::g_row_anim.clear();
 	Ui::g_fonts = {};
 	g_modal     = {};
+	fx.Destroy();
 	if (bg != nullptr) SDL_DestroyTexture(bg);
 	SDL_DestroyRenderer(renderer);
 	SDL_DestroyWindow(window);
