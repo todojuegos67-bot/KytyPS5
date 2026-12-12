@@ -48,13 +48,16 @@ uint64_t PielPuraResolverMotivo(int i);
 // indices): el VkBuffer de la cache que leeria ahi el draw del juego (ObtainBuffer), fijado. true: buf/off listos.
 bool PielPuraResolverCache(uint64_t base, uint64_t bytes, uint64_t* buf, uint64_t* off);
 // (12-12 F1 GPU-driven) igual + direccion de dispositivo del rango (0: el bufer no la tiene).
-bool PielPuraResolverCacheBda(uint64_t base, uint64_t bytes, uint64_t* buf, uint64_t* off, uint64_t* bda);
+bool PielPuraResolverCacheBda(uint64_t base, uint64_t bytes, uint64_t* buf, uint64_t* off, uint64_t* bda, bool sello = false);
+// (12-12 F3) contadores del sello: 0 acierto, 1 nuevo, 2 epoca, 3 CPU escribio, 4 id muerto/distinto, 5 no registrado.
+uint64_t PielPuraSelloMotivo(int i);
 } // namespace Libs::Graphics
 using Libs::Graphics::PielPuraFotogramaRender;
 using Libs::Graphics::PielPuraHecho;
 using Libs::Graphics::PielPuraObtenerSalida;
 using Libs::Graphics::PielPuraResolverCache;
 using Libs::Graphics::PielPuraResolverCacheBda;
+using Libs::Graphics::PielPuraSelloMotivo;
 using Libs::Graphics::PielPuraRenderListo;
 using Libs::Graphics::PielPuraResolverEnRender;
 using Libs::Graphics::PielPuraResolverMotivo;

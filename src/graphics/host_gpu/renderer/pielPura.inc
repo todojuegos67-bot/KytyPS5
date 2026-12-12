@@ -595,20 +595,63 @@ bool PielPuraRenderListo() { return PielPuraNat::g_ctx.load(std::memory_order_ac
 // [2] el bufer no cubre el rango, [3] sin alinear a 4. (Contadores informativos: [4] resueltas con el bufer que DEVUELVE
 // ObtainBuffer y no es el registrado de la pagina; [5] rango aun con bytes de la CPU tras ObtainBuffer, se usa igual.)
 std::atomic<uint64_t> g_resolver_mot[6] {};
-bool PielPuraResolverCacheBda(uint64_t base, uint64_t bytes, uint64_t* buf, uint64_t* off, uint64_t* bda);
+bool PielPuraResolverCacheBda(uint64_t base, uint64_t bytes, uint64_t* buf, uint64_t* off, uint64_t* bda, bool sello);
 bool PielPuraResolverCache(uint64_t base, uint64_t bytes, uint64_t* buf, uint64_t* off) {
-	return PielPuraResolverCacheBda(base, bytes, buf, off, nullptr);
+	return PielPuraResolverCacheBda(base, bytes, buf, off, nullptr, false);
 }
+// (12-12 F3) Cache por objeto con SELLO (solo hilo de render, bajo el cerrojo del contexto): rango -> bufer REGISTRADO de
+// la cache, desplazamiento y direccion, con la epoca de registro del momento. Se reutiliza sin ObtainBuffer solo si:
+//  - ningun bufer se registro ni se quito en las regiones del rango desde entonces (RegisteredSince con la
+//    RegistrationEpoch del sellado: borrado, union, recreado),
+//  - la epoca de escrituras de la CPU del rango (CpuModificationEpoch, la misma prueba que usan las memorias de
+//    traduccion) es la misma y no es 0 (con 0 no se puede probar nada: no se sella),
+//  - el mismo id sigue vivo, cubre el rango y tiene el mismo VkBuffer (TouchLiveBuffer: ademas refresca su LRU como
+//    ObtainBuffer, para que el recolector no lo retire por no verlo usado).
+// Si no, ObtainBuffer normal (y se vuelve a sellar). Motivos: 0 acierto, 1 nuevo, 2 epoca (registro/borrado), 3 CPU
+// escribio, 4 id muerto o distinto, 5 bufer no registrado (no se sella).
+namespace PielSello {
+struct Ent {
+	Common::SlotId id {};
+	VkBuffer       vk  = VK_NULL_HANDLE;
+	uint64_t       off = 0, bda = 0, epoca = 0, cpu = 0;
+};
+inline std::unordered_map<uint64_t, Ent> g_tabla; // clave = base ^ (bytes << 40)
+inline std::atomic<uint64_t>             g_mot[6] {};
+} // namespace PielSello
+uint64_t PielPuraSelloMotivo(int i) { return i >= 0 && i < 6 ? PielSello::g_mot[i].load(std::memory_order_relaxed) : 0; }
 // (12-12 F1 GPU-driven) igual, y ademas la direccion de dispositivo del rango (0 si ese bufer de la cache no tiene
 // SHADER_DEVICE_ADDRESS: entonces ese draw sigue por el camino de siempre).
-bool PielPuraResolverCacheBda(uint64_t base, uint64_t bytes, uint64_t* buf, uint64_t* off, uint64_t* bda) {
+bool PielPuraResolverCacheBda(uint64_t base, uint64_t bytes, uint64_t* buf, uint64_t* off, uint64_t* bda, bool sello) {
 	namespace P = PielPuraNat;
+	namespace S = PielSello;
 	if (bda != nullptr) *bda = 0;
 	RenderContext* const ctx = P::g_ctx.load(std::memory_order_acquire);
 	if (ctx == nullptr || base == 0 || bytes == 0 || buf == nullptr || off == nullptr) return false;
 	auto& mx = ctx->GetMutex();
 	mx.Lock();
-	auto& cache     = ctx->GetBufferCache();
+	auto&          cache = ctx->GetBufferCache();
+	const uint64_t clave = base ^ (bytes << 40u);
+	S::Ent*        ent   = nullptr;
+	if (sello) {
+		auto it = S::g_tabla.find(clave);
+		int  m  = 1;
+		if (it != S::g_tabla.end()) {
+			ent = &it->second;
+			if (cache.RegisteredSince(base, bytes, ent->epoca)) m = 2;
+			else if (cache.CpuModificationEpoch(base, bytes) != ent->cpu || cache.IsRegionCpuModified(base, bytes)) m = 3;
+			else if (!cache.TouchLiveBuffer(ent->id, vk::Buffer(ent->vk), base, bytes) || cache.GetBufferIfLive(ent->id) == nullptr) m = 4;
+			else m = 0;
+		}
+		S::g_mot[m].fetch_add(1, std::memory_order_relaxed);
+		if (m == 0) {
+			(void)PielSombras::Fijar(ent->vk);
+			*buf = reinterpret_cast<uint64_t>(ent->vk);
+			*off = ent->off;
+			if (bda != nullptr) *bda = ent->bda;
+			mx.Unlock();
+			return true;
+		}
+	}
 	auto [ob, ooff] = cache.ObtainBuffer(base, bytes, false, false);
 	const bool ok   = ob != nullptr && ooff + bytes <= ob->Size();
 	if (ok) {
@@ -617,6 +660,18 @@ bool PielPuraResolverCacheBda(uint64_t base, uint64_t bytes, uint64_t* buf, uint
 		*buf = reinterpret_cast<uint64_t>(vb);
 		*off = ooff;
 		if (bda != nullptr && ob->HasDeviceAddress()) *bda = static_cast<uint64_t>(ob->BufferDeviceAddress()) + ooff;
+		if (sello) { // (F3) sellar solo si es el bufer REGISTRADO del rango (no uno de paso) y no quedan bytes de la CPU
+			const Common::SlotId id = cache.RegisteredBuffer(base, bytes);
+			Buffer* const        rb = id ? cache.GetBufferIfLive(id) : nullptr;
+			const uint64_t       cpu = rb == ob ? cache.CpuModificationEpoch(base, bytes) : 0;
+			if (rb == ob && cpu != 0 && !cache.IsRegionCpuModified(base, bytes)) {
+				if (S::g_tabla.size() > 262144u) S::g_tabla.clear();
+				S::g_tabla[clave] = {id, vb, ooff, bda != nullptr ? *bda : 0, cache.RegistrationEpoch(), cpu};
+			} else {
+				S::g_mot[5].fetch_add(1, std::memory_order_relaxed);
+				S::g_tabla.erase(clave);
+			}
+		}
 	}
 	mx.Unlock();
 	return ok;

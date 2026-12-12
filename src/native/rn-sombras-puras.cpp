@@ -2885,6 +2885,15 @@ static void InformeGd() {
 	            static_cast<unsigned long long>(g_f0_recrea.exchange(0)), static_cast<unsigned long long>(g_f0_mismo.exchange(0)),
 	            static_cast<unsigned long long>(g_gd_cand.exchange(0)), static_cast<unsigned long long>(g_gd_ps.exchange(0)),
 	            static_cast<unsigned long long>(g_gd_sin_anillo.exchange(0)));
+	{ // (12-12 F3) sello: acumulados desde el arranque
+		uint64_t m[6];
+		for (int i = 0; i < 6; ++i) m[i] = PielPuraSelloMotivo(i);
+		const double tot = static_cast<double>(m[0] + m[1] + m[2] + m[3] + m[4]);
+		std::printf("[sombras-gd] (12-12 F3) sello (sin ObtainBuffer): ACIERTOS %llu (%.1f %%) | fallos: nuevo %llu, registro/borrado %llu, CPU "
+		            "escribio %llu, bufer muerto/distinto %llu | no sellado (bufer no registrado o CPU sucia) %llu\n",
+		            (unsigned long long) m[0], tot > 0 ? 100.0 * static_cast<double>(m[0]) / tot : 0.0, (unsigned long long) m[1],
+		            (unsigned long long) m[2], (unsigned long long) m[3], (unsigned long long) m[4], (unsigned long long) m[5]);
+	}
 	for (int c = 0; c < 4; ++c) g_f0_pipes[c].store(0), g_f0_listas[c].store(0);
 	std::fflush(stdout);
 }
@@ -3030,7 +3039,7 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 			g_f0_est.fetch_add(1, std::memory_order_relaxed);
 			if (EnArenaDefaultTagg(d.e_vb) || EnArenaDefaultTagg(d.e_ib) || (d.fila != 0 && EnArenaDefaultTagg(d.fila)))
 				g_f0_arena.fetch_add(1, std::memory_order_relaxed);
-			if (PielPuraResolverCacheBda(d.e_vb, d.e_vbytes, &vb2, &vo2, &va) && vo2 % 4 == 0) {
+			if (PielPuraResolverCacheBda(d.e_vb, d.e_vbytes, &vb2, &vo2, &va, gd) && vo2 % 4 == 0) {
 				t->fichas.push_back(vb2);
 				{ // (F0) el VkBuffer de la cache para el mismo rango de vertices cambio desde la ultima vez (solo hilo de render)
 					static std::unordered_map<uint64_t, uint64_t> visto;
@@ -3041,7 +3050,7 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 					}
 					if (visto.size() > 65536u) visto.clear();
 				}
-				if (PielPuraResolverCacheBda(d.e_ib, d.e_ibytes, &ib2, &io2, &ia) && io2 % d.isz == 0) {
+				if (PielPuraResolverCacheBda(d.e_ib, d.e_ibytes, &ib2, &io2, &ia, gd) && io2 % d.isz == 0) {
 					t->fichas.push_back(ib2);
 					d.vb = reinterpret_cast<VkBuffer>(vb2), d.vo = vo2, d.ib = reinterpret_cast<VkBuffer>(ib2), d.io = io2;
 					d.gd_va = va, d.gd_ia = ia; // (12-12 F1: 0 si ese bufer no tiene direccion de dispositivo)
