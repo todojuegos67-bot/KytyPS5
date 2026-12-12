@@ -31,6 +31,9 @@ struct Entry {
 [[nodiscard]] bool DumpEnabled();
 // 1 when the Xbox icons must show now (forced Xbox, or Automatic with a non-PlayStation pad in use).
 [[nodiscard]] bool WantXbox();
+// (kbm) The set to show now: 0 the game's own, 1 Xbox, >= 2 keyboard / mouse (2 + 4 * key-map revision, so a rebind
+// redraws the keys). Keyboard when Tipo de mando = Teclado, or Automatic while the keyboard / mouse is the device in use.
+[[nodiscard]] int WantSet();
 // The icons of the texture with this hash of its guest bytes; null when it is not a button icon.
 [[nodiscard]] const std::vector<Entry>* Lookup(uint64_t hash);
 // True when the table holds a big picture (the pad of Opciones -> Controles): textures up to 2048 are then hashed too.
@@ -47,8 +50,9 @@ void LogReplaced(uint64_t hash, const std::vector<Entry>& entries);
 [[nodiscard]] bool FormatSupported(vk::Format format);
 // Writes one mip level (w x h texels, rows of row_texels texels) of the replacement in `format` at dst.
 // `scale` = mip-0 width / w, so the atlas rectangles keep their place on every level.
+// `set` as WantSet (1 Xbox, >= 2 keyboard / mouse keys of the current map).
 void Render(const std::vector<Entry>& entries, vk::Format format, uint32_t w, uint32_t h, uint32_t row_texels,
-            uint32_t scale_x, uint32_t scale_y, uint8_t* dst);
+            uint32_t scale_x, uint32_t scale_y, uint8_t* dst, int set = 1);
 // Bytes of one level for Render.
 [[nodiscard]] uint64_t LevelBytes(vk::Format format, uint32_t w, uint32_t h, uint32_t row_texels);
 // Dump (KYTY_WOLV_ICON_DUMP): true the first time a hash is seen.

@@ -98,7 +98,8 @@ bool GameIconsXbox() {
 void SyncPadXbox() {
 	// 1 / 0 forced by Tipo de mando; 2 = Automático: padIcons decides live from the pad in use (InputDevice).
 	const int f = g_pad_forced.load();
-	PortHooks::g_pad_xbox.store(f == 2 ? 1 : (f == 1 || f == 3) ? 0 : 2, std::memory_order_relaxed);
+	// 3 = Teclado forced: keyboard / mouse keys in the game's icons (padIcons WantSet).
+	PortHooks::g_pad_xbox.store(f == 2 ? 1 : f == 1 ? 0 : f == 3 ? 3 : 2, std::memory_order_relaxed);
 	(void)GameIconsXbox;
 }
 void ApplyPadType(const Settings& s) {
@@ -3048,7 +3049,7 @@ bool OnEventSync(const SDL_Event& e) {
 	SyncPadXbox();
 	return taken;
 }
-const PortHooks::Hooks kHooks {OnEventSync, Visible, Revision, Draw, true, true};
+const PortHooks::Hooks kHooks {OnEventSync, Visible, Revision, Draw, true, true, MenuVisible};
 
 } // namespace
 

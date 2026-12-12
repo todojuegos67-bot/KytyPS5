@@ -596,7 +596,7 @@ constexpr int KBM_SAMPLE_MS = 4;
 // [mouse] diagnostics: one line every 2 s while there is keyboard / mouse activity (or the capture is refused).
 struct KbmStats {
 	uint64_t next_ms = 0;
-	uint32_t motion = 0, motion_nz = 0, keys = 0, stick_out = 0;
+	uint32_t motion = 0, motion_nz = 0, keys = 0, keys_raw = 0, stick_out = 0;
 	float    last_sx = 0, last_sy = 0;
 	uint64_t calls0 = 0, writes0 = 0;
 };
@@ -604,13 +604,13 @@ KbmStats g_kst;
 
 void KbmStatsTick(uint64_t now_ms, bool want) {
 	if (now_ms < g_kst.next_ms) return;
-	const bool any = g_kst.motion != 0 || g_kst.keys != 0;
+	const bool any = g_kst.motion != 0 || g_kst.keys != 0 || g_kst.keys_raw != 0;
 	if (g_kst.next_ms != 0 && any) {
 		const uint64_t c = InputDevice::g_post_calls.load(std::memory_order_relaxed);
 		const uint64_t w = InputDevice::g_post_writes.load(std::memory_order_relaxed);
-		std::printf("[mouse] capturado=%s quiere=%s eventos/s=%u (con movimiento %u) teclas/s=%u dispositivo=%d (3=teclado) "
+		std::printf("[mouse] capturado=%s quiere=%s eventos/s=%u (con movimiento %u) teclas/s=%u (recibidas %u) dispositivo=%d (3=teclado) "
 		            "stick virtual/s=%u ultimo=(%.2f,%.2f) gancho=%s llamadas/s=%llu escrituras/s=%llu\n",
-		            g_kbm.captured ? "si" : "no", want ? "si" : "no", g_kst.motion / 2, g_kst.motion_nz / 2, g_kst.keys / 2,
+		            g_kbm.captured ? "si" : "no", want ? "si" : "no", g_kst.motion / 2, g_kst.motion_nz / 2, g_kst.keys / 2, g_kst.keys_raw / 2,
 		            InputDevice::Active(), g_kst.stick_out / 2, g_kst.last_sx, g_kst.last_sy,
 		            InputDevice::PostDzActive() ? "activo" : "no", static_cast<unsigned long long>((c - g_kst.calls0) / 2),
 		            static_cast<unsigned long long>((w - g_kst.writes0) / 2));
@@ -618,7 +618,7 @@ void KbmStatsTick(uint64_t now_ms, bool want) {
 	}
 	g_kst.calls0  = InputDevice::g_post_calls.load(std::memory_order_relaxed);
 	g_kst.writes0 = InputDevice::g_post_writes.load(std::memory_order_relaxed);
-	g_kst.motion = g_kst.motion_nz = g_kst.keys = g_kst.stick_out = 0;
+	g_kst.motion = g_kst.motion_nz = g_kst.keys = g_kst.keys_raw = g_kst.stick_out = 0;
 	g_kst.next_ms = now_ms + 2000;
 }
 
@@ -635,11 +635,20 @@ void KbmStick(float sx, float sy) {
 }
 
 // Called every KBM_SAMPLE_MS while captured.
+// The mouse speed is measured over the time since the previous sample that had motion (Windows / SDL deliver the motion
+// in bursts, ~one event per frame: a 4 ms window alone would see "no motion" two samples out of three and centre the
+// stick between them, so the game, reading once per frame, mostly saw a centred stick). The deflection is held until
+// KYTY_WOLV_MOUSE_HOLD_MS (default 40 ms) pass without motion.
+// Anti-dead-zone, from the game's code (Ghidra, eboot): the right stick goes through FUN_03c49e90 / FUN_03c4a090 (called
+// from FUN_03c4a3f0, the stick conversion at the call 0x03b0bcd6); they zero the stick while |x| AND |y| are both under
+// the per-pad dead zone at pad+0x94 (0x0adf8030 + pad*0xf0, clamped to 0.30 by the constant at 0x077e75a0) and then
+// remap the rest with the inner value at +0x9c. So the deflection's larger axis must start above 0.30: the default
+// anti-dead-zone is 0.33 on the larger axis (KYTY_WOLV_MOUSE_ANTIDZ changes it), linear from there (no acceleration).
 void KbmSample(uint64_t now_ns) {
-	static const float gain   = KbmEnvF("KYTY_WOLV_MOUSE_GAIN", 0.0045f);  // stick per (pixel/ms)... per count/ms
-	static const float antidz = std::clamp(KbmEnvF("KYTY_WOLV_MOUSE_ANTIDZ", 0.18f), 0.0f, 0.6f);
-	const float        dt_ms  = g_kbm.last_ns == 0 ? static_cast<float>(KBM_SAMPLE_MS)
-	                                               : std::max(1.0f, static_cast<float>(now_ns - g_kbm.last_ns) / 1e6f);
+	static const float    gain    = KbmEnvF("KYTY_WOLV_MOUSE_GAIN", 0.0045f); // stick per count/ms (x10 x sensitivity)
+	static const float    antidz  = std::clamp(KbmEnvF("KYTY_WOLV_MOUSE_ANTIDZ", 0.33f), 0.0f, 0.7f);
+	static const uint64_t hold_ns = static_cast<uint64_t>(std::clamp(KbmEnvF("KYTY_WOLV_MOUSE_HOLD_MS", 40.0f), 4.0f, 200.0f) * 1e6f);
+	static uint64_t       last_motion_ns = 0;
 	g_kbm.last_ns = now_ns;
 	float dx = g_kbm.acc_x, dy = g_kbm.acc_y;
 	g_kbm.acc_x = g_kbm.acc_y = 0;
@@ -653,22 +662,26 @@ void KbmSample(uint64_t now_ns) {
 		return;
 	}
 	if (dx == 0 && dy == 0) {
-		if (g_kbm.output) {
+		if (g_kbm.output && now_ns >= last_motion_ns + hold_ns) {
 			KbmStick(0, 0);
 			g_kbm.output = false;
 		}
 		return;
 	}
+	const float dt_ms = last_motion_ns == 0 || now_ns >= last_motion_ns + hold_ns
+	                        ? static_cast<float>(KBM_SAMPLE_MS) * 2.0f
+	                        : std::clamp(static_cast<float>(now_ns - last_motion_ns) / 1e6f, 1.0f, 40.0f);
+	last_motion_ns = now_ns;
 	if (InputDevice::g_mouse_invert_y.load(std::memory_order_relaxed)) dy = -dy;
 	const float sens = std::clamp(InputDevice::g_mouse_sens.load(std::memory_order_relaxed), 0.1f, 5.0f);
-	// Speed in counts per ms -> deflection, linear; then the anti-deadzone keeps the direction and lifts the magnitude.
+	// Speed in counts per ms -> deflection, linear; the anti-dead-zone lifts the larger axis over the game's dead zone.
 	float       sx = dx / dt_ms * gain * sens * 10.0f;
 	float       sy = dy / dt_ms * gain * sens * 10.0f;
-	const float m  = std::hypot(sx, sy);
+	const float m  = std::max(std::abs(sx), std::abs(sy));
 	if (m > 0) {
 		const float out = std::min(1.0f, antidz + (1.0f - antidz) * std::min(m, 1.0f));
-		sx              = sx / m * out;
-		sy              = sy / m * out;
+		sx              = std::clamp(sx / m * out, -1.0f, 1.0f);
+		sy              = std::clamp(sy / m * out, -1.0f, 1.0f);
 	}
 	KbmStick(sx, sy);
 	g_kbm.output = true;
@@ -677,11 +690,20 @@ void KbmSample(uint64_t now_ns) {
 	g_kst.last_sy = sy;
 }
 
+// The port's own menu (F1) is open: the mouse and cursor belong to it. The F8 metrics panel and the F10 profiler only
+// draw over the game and do not take the mouse (before, they released the capture: the camera stopped while measuring).
+bool PortMenuTakesInput() {
+	const auto* h = PortHooks::g_hooks;
+	if (h == nullptr) return false;
+	if (h->takes_input != nullptr) return h->takes_input();
+	return h->visible != nullptr && h->visible();
+}
+
 bool KbmWantCapture(SDL_Window* window) {
 	if (!KbmOn() || window == nullptr) return false;
 	if (InputDevice::g_rebinding.load(std::memory_order_relaxed)) return false;
 	if (SDL_GetKeyboardFocus() != window) return false;
-	if (PortHooks::g_hooks != nullptr && PortHooks::g_hooks->visible != nullptr && PortHooks::g_hooks->visible()) return false;
+	if (PortMenuTakesInput()) return false;
 	return true;
 }
 
@@ -711,7 +733,7 @@ void KbmSetCapture(SDL_Window* window, bool on) {
 // is open or the window has no focus. Re-checked on every loop, so alt-tab, F2 and menu close fix it at once.
 bool PortMenuOpen() {
 	if (InputDevice::g_rebinding.load(std::memory_order_relaxed)) return true;
-	return PortHooks::g_hooks != nullptr && PortHooks::g_hooks->visible != nullptr && PortHooks::g_hooks->visible();
+	return PortMenuTakesInput();
 }
 
 void ApplyCursorPolicy(bool force) {
@@ -857,6 +879,7 @@ static bool HostInputWaitEventImpl(SDL_Event* event);
 bool HostInputWaitEvent(SDL_Event* event) {
 	ApplyCursorPolicy(false);
 	const bool has_event = HostInputWaitEventImpl(event);
+	if (has_event && event->type == SDL_EVENT_KEY_DOWN && event->key.repeat == 0) g_kst.keys_raw++; // [mouse] diagnostics
 	ApplyCursorPolicy(has_event && IsCursorResetEvent(*event));
 	return has_event;
 }

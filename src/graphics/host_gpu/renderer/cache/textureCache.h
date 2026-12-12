@@ -328,7 +328,7 @@ private:
 		std::vector<uint8_t>    guest;
 	};
 	std::vector<WatchDump>   m_watch_dumps;
-	// (iconos-xbox, padIcons.h) The game's button icon textures: shown 0 the game's own, 1 the Xbox drawing.
+	// (iconos-xbox, padIcons.h) The game's button icon textures: shown 0 the game's own, 1 the Xbox drawing, >= 2 keys.
 	struct PadIconImage {
 		ImageId  id;
 		uint64_t hash    = 0;
@@ -336,7 +336,7 @@ private:
 		int      shown   = 0;
 	};
 	std::unordered_map<uint32_t, PadIconImage> m_pad_icons;
-	int                                        m_pad_want = -1; // (iconos-xbox) last WantXbox() seen
+	int                                        m_pad_want = -1; // (iconos-xbox) last WantSet() seen
 	struct PadIconDump {
 		ImageId                 id;
 		uint64_t                hash  = 0;
@@ -348,7 +348,7 @@ private:
 	void                     PadIconsAfterUpload(ImageId id);      // caller holds m_lock
 	void                     PadIconsSyncAll();                    // caller holds m_lock
 	void                     PadIconsOnBind(ImageId id);           // caller holds m_lock
-	bool                     PadIconsWrite(ImageId id, bool xbox); // caller holds m_lock
+	bool                     PadIconsWrite(ImageId id, int set); // caller holds m_lock; set as PadIcons::WantSet
 	void                     PadIconsPollDumps();                  // caller holds m_lock
 	struct WatchPatches {
 		std::unique_ptr<Buffer> buffer;

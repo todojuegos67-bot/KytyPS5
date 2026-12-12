@@ -123,9 +123,13 @@ float SegDist(float px, float py, const Seg& s) {
 	const float ex = px - (s.x0 + t * dx), ey = py - (s.y0 + t * dy);
 	return std::sqrt(ex * ex + ey * ey);
 }
-// A stroke font of our own, in a box x 0..1, y 0..1 (y down).
+// A stroke font of our own, in a box x 0..1, y 0..1 (y down): A-Z, 0-9 and a few signs (the key labels).
 void Glyph(char c, std::vector<Seg>& out) {
 	auto L = [&](float a, float b, float d, float e) { out.push_back({a, b, d, e}); };
+	auto P = [&](std::initializer_list<float> v) { // a polyline x0 y0 x1 y1 ...
+		const float* p = v.begin();
+		for (size_t i = 2; i + 1 < v.size(); i += 2) L(p[i - 2], p[i - 1], p[i], p[i + 1]);
+	};
 	auto arc = [&](float cx, float cy, float rx, float ry, float a0, float a1) {
 		const int n = 10;
 		for (int i = 0; i < n; i++) {
@@ -134,24 +138,76 @@ void Glyph(char c, std::vector<Seg>& out) {
 		}
 	};
 	constexpr float kPi = 3.14159265f;
+	if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
 	switch (c) {
 		case 'A': L(0.0f, 1, 0.5f, 0); L(0.5f, 0, 1, 1); L(0.22f, 0.6f, 0.78f, 0.6f); break;
 		case 'B':
 			L(0.1f, 0, 0.1f, 1); L(0.1f, 0, 0.6f, 0); L(0.1f, 0.48f, 0.65f, 0.48f); L(0.1f, 1, 0.65f, 1);
 			arc(0.6f, 0.24f, 0.28f, 0.24f, -kPi / 2, kPi / 2); arc(0.65f, 0.74f, 0.3f, 0.26f, -kPi / 2, kPi / 2);
 			break;
-		case 'X': L(0.05f, 0, 0.95f, 1); L(0.95f, 0, 0.05f, 1); break;
-		case 'Y': L(0.0f, 0, 0.5f, 0.5f); L(1, 0, 0.5f, 0.5f); L(0.5f, 0.5f, 0.5f, 1); break;
+		case 'C': arc(0.55f, 0.5f, 0.45f, 0.5f, kPi * 0.25f, kPi * 1.75f); break;
+		case 'D': L(0.1f, 0, 0.1f, 1); L(0.1f, 0, 0.45f, 0); L(0.1f, 1, 0.45f, 1); arc(0.45f, 0.5f, 0.5f, 0.5f, -kPi / 2, kPi / 2); break;
+		case 'E': P({0.9f, 0, 0.1f, 0, 0.1f, 1, 0.9f, 1}); L(0.1f, 0.5f, 0.7f, 0.5f); break;
+		case 'F': P({0.9f, 0, 0.1f, 0, 0.1f, 1}); L(0.1f, 0.5f, 0.7f, 0.5f); break;
+		case 'G': arc(0.55f, 0.5f, 0.45f, 0.5f, kPi * 0.25f, kPi * 1.85f); P({0.55f, 0.55f, 0.95f, 0.55f, 0.95f, 0.85f}); break;
+		case 'H': L(0.1f, 0, 0.1f, 1); L(0.9f, 0, 0.9f, 1); L(0.1f, 0.5f, 0.9f, 0.5f); break;
+		case 'I': L(0.5f, 0, 0.5f, 1); L(0.25f, 0, 0.75f, 0); L(0.25f, 1, 0.75f, 1); break;
+		case 'J': P({0.85f, 0, 0.85f, 0.7f}); arc(0.5f, 0.7f, 0.35f, 0.3f, 0, kPi); break;
+		case 'K': L(0.1f, 0, 0.1f, 1); P({0.9f, 0, 0.1f, 0.6f}); L(0.35f, 0.42f, 0.9f, 1); break;
 		case 'L': L(0.15f, 0, 0.15f, 1); L(0.15f, 1, 0.9f, 1); break;
+		case 'M': P({0.05f, 1, 0.05f, 0, 0.5f, 0.6f, 0.95f, 0, 0.95f, 1}); break;
+		case 'N': P({0.1f, 1, 0.1f, 0, 0.9f, 1, 0.9f, 0}); break;
+		case 'O': arc(0.5f, 0.5f, 0.45f, 0.5f, 0, 2 * kPi); break;
+		case 'P': P({0.1f, 1, 0.1f, 0, 0.6f, 0}); L(0.1f, 0.52f, 0.6f, 0.52f); arc(0.6f, 0.26f, 0.3f, 0.26f, -kPi / 2, kPi / 2); break;
+		case 'Q': arc(0.5f, 0.5f, 0.45f, 0.5f, 0, 2 * kPi); L(0.6f, 0.7f, 0.95f, 1.05f); break;
 		case 'R':
 			L(0.1f, 0, 0.1f, 1); L(0.1f, 0, 0.6f, 0); L(0.1f, 0.52f, 0.6f, 0.52f);
 			arc(0.6f, 0.26f, 0.3f, 0.26f, -kPi / 2, kPi / 2); L(0.5f, 0.52f, 0.95f, 1);
 			break;
-		case 'T': L(0.0f, 0, 1, 0); L(0.5f, 0, 0.5f, 1); break;
 		case 'S':
 			arc(0.5f, 0.26f, 0.4f, 0.26f, -0.1f, -kPi * 1.5f + 0.0f);
 			arc(0.5f, 0.74f, 0.4f, 0.26f, -kPi / 2, kPi * 0.9f);
 			break;
+		case 'T': L(0.0f, 0, 1, 0); L(0.5f, 0, 0.5f, 1); break;
+		case 'U': P({0.1f, 0, 0.1f, 0.6f}); P({0.9f, 0, 0.9f, 0.6f}); arc(0.5f, 0.6f, 0.4f, 0.4f, 0, kPi); break;
+		case 'V': P({0.0f, 0, 0.5f, 1, 1, 0}); break;
+		case 'W': P({0.0f, 0, 0.25f, 1, 0.5f, 0.4f, 0.75f, 1, 1, 0}); break;
+		case 'X': L(0.05f, 0, 0.95f, 1); L(0.95f, 0, 0.05f, 1); break;
+		case 'Y': L(0.0f, 0, 0.5f, 0.5f); L(1, 0, 0.5f, 0.5f); L(0.5f, 0.5f, 0.5f, 1); break;
+		case 'Z': P({0.1f, 0, 0.9f, 0, 0.1f, 1, 0.9f, 1}); break;
+		case '0': arc(0.5f, 0.5f, 0.4f, 0.5f, 0, 2 * kPi); L(0.75f, 0.15f, 0.25f, 0.85f); break;
+		case '1': P({0.25f, 0.2f, 0.55f, 0, 0.55f, 1}); L(0.25f, 1, 0.85f, 1); break;
+		case '2': arc(0.5f, 0.28f, 0.4f, 0.28f, -kPi, 0.35f); P({0.85f, 0.42f, 0.1f, 1, 0.9f, 1}); break;
+		case '3': arc(0.5f, 0.26f, 0.38f, 0.26f, -kPi * 0.9f, kPi / 2); arc(0.5f, 0.74f, 0.4f, 0.26f, -kPi / 2, kPi * 0.9f); break;
+		case '4': P({0.7f, 1, 0.7f, 0, 0.05f, 0.7f, 0.95f, 0.7f}); break;
+		case '5': P({0.85f, 0, 0.2f, 0, 0.15f, 0.45f, 0.5f, 0.42f}); arc(0.5f, 0.7f, 0.4f, 0.28f, -kPi / 2, kPi * 0.85f); break;
+		case '6': arc(0.5f, 0.7f, 0.4f, 0.3f, 0, 2 * kPi); P({0.1f, 0.7f, 0.2f, 0.3f, 0.45f, 0.02f, 0.8f, 0}); break;
+		case '7': P({0.1f, 0, 0.9f, 0, 0.35f, 1}); break;
+		case '8': arc(0.5f, 0.26f, 0.34f, 0.26f, 0, 2 * kPi); arc(0.5f, 0.74f, 0.4f, 0.26f, 0, 2 * kPi); break;
+		case '9': arc(0.5f, 0.3f, 0.4f, 0.3f, 0, 2 * kPi); P({0.9f, 0.3f, 0.8f, 0.7f, 0.55f, 0.98f, 0.2f, 1}); break;
+		case '-': L(0.15f, 0.5f, 0.85f, 0.5f); break;
+		case '+': L(0.1f, 0.5f, 0.9f, 0.5f); L(0.5f, 0.1f, 0.5f, 0.9f); break;
+		case '.': L(0.45f, 0.95f, 0.55f, 0.95f); break;
+		case ',': L(0.55f, 0.85f, 0.4f, 1.1f); break;
+		case '/': L(0.85f, 0, 0.15f, 1); break;
+		case '^': P({0.15f, 0.45f, 0.5f, 0.05f, 0.85f, 0.45f}); break;   // arrow up (head)
+		case '<': P({0.85f, 0.1f, 0.2f, 0.5f, 0.85f, 0.9f}); break;
+		case '>': P({0.15f, 0.1f, 0.8f, 0.5f, 0.15f, 0.9f}); break;
+		case '\x01': // shift: an outlined up arrow
+			P({0.5f, 0, 0.98f, 0.5f, 0.72f, 0.5f, 0.72f, 1, 0.28f, 1, 0.28f, 0.5f, 0.02f, 0.5f, 0.5f, 0});
+			break;
+		case '\x02': // arrow up
+			L(0.5f, 0.05f, 0.5f, 0.95f); P({0.15f, 0.4f, 0.5f, 0.05f, 0.85f, 0.4f}); break;
+		case '\x03': // arrow down
+			L(0.5f, 0.05f, 0.5f, 0.95f); P({0.15f, 0.6f, 0.5f, 0.95f, 0.85f, 0.6f}); break;
+		case '\x04': // arrow left
+			L(0.05f, 0.5f, 0.95f, 0.5f); P({0.45f, 0.15f, 0.05f, 0.5f, 0.45f, 0.85f}); break;
+		case '\x05': // arrow right
+			L(0.05f, 0.5f, 0.95f, 0.5f); P({0.55f, 0.15f, 0.95f, 0.5f, 0.55f, 0.85f}); break;
+		case '\x06': // enter
+			P({0.9f, 0.05f, 0.9f, 0.65f, 0.1f, 0.65f}); P({0.4f, 0.35f, 0.1f, 0.65f, 0.4f, 0.95f}); break;
+		case '\x07': // space bar: an open bracket
+			P({0.0f, 0.55f, 0.0f, 0.85f, 1.0f, 0.85f, 1.0f, 0.55f}); break;
 		default: break;
 	}
 }
@@ -484,6 +540,279 @@ void DrawIcon(Canvas& cv, const std::string& name, float rx, float ry, float rw,
 	}
 }
 
+// ---- (kbm) Keyboard / mouse icons: the keys of the current map (InputDevice::KeyFor), drawn in the game's style
+// (navy key top, beige edge and label, like its own prompts). Our own drawings, no game or vendor art. ----
+
+// The icon name (a, b, lb, ...) -> the pad action whose key it shows.
+const char* ActionOf(const std::string& name) {
+	if (name == "a") return "Cross";
+	if (name == "b") return "Circle";
+	if (name == "x") return "Square";
+	if (name == "y") return "Triangle";
+	if (name == "lb") return "L1";
+	if (name == "rb") return "R1";
+	if (name == "lt") return "L2";
+	if (name == "rt") return "R2";
+	if (name == "ls" || name == "l3") return "L3";
+	if (name == "rs" || name == "r3") return "R3";
+	if (name == "dup") return "Up";
+	if (name == "ddown") return "Down";
+	if (name == "dleft") return "Left";
+	if (name == "dright") return "Right";
+	if (name == "menu") return "Options";
+	if (name == "view") return "TouchPad";
+	return nullptr;
+}
+
+// An SDL key name -> the label on the key top (special keys as signs: \x01 shift, \x02-\x05 arrows, \x06 enter,
+// \x07 space). Mouse buttons: "" (drawn as a mouse).
+std::string KeyLabel(const std::string& key) {
+	auto has = [&](const char* t) { return key.find(t) != std::string::npos; };
+	if (key.empty() || key.starts_with("Mouse:")) return "";
+	if (key == "Space") return "\x07";
+	if (has("Shift")) return "\x01";
+	if (has("Ctrl")) return "CTRL";
+	if (has("Alt")) return "ALT";
+	if (key == "Escape") return "ESC";
+	if (key == "Tab") return "TAB";
+	if (key == "Return" || key == "Keypad Enter") return "\x06";
+	if (key == "Backspace") return "\x04";
+	if (key == "Up") return "\x02";
+	if (key == "Down") return "\x03";
+	if (key == "Left") return "\x04";
+	if (key == "Right") return "\x05";
+	if (key.starts_with("Keypad ") && key.size() == 8) return key.substr(7);
+	std::string out;
+	for (char c: key) {
+		if (c == ' ') continue;
+		out += static_cast<char>(c >= 'a' && c <= 'z' ? c - 32 : c);
+		if (out.size() == 4) break;
+	}
+	return out;
+}
+
+std::string CurrentKey(const char* action) {
+	static std::mutex  m;
+	static uint32_t    rev = ~0u;
+	static std::string user;
+	std::scoped_lock   lock {m};
+	const uint32_t     now = InputDevice::g_map_rev.load(std::memory_order_acquire);
+	if (now != rev) {
+		rev  = now;
+		user = InputDevice::GetMap();
+	}
+	return InputDevice::KeyFor(action, user);
+}
+
+// The label's text size (v units) so it fits the key top's width (u units, 0..1 of the rect).
+float LabelSize(const std::string& t, float k, float room, float max) {
+	const float n = static_cast<float>(std::max<size_t>(t.size(), 1));
+	return std::min(max, room / (k * (0.62f * n + 0.2f * (n - 1))));
+}
+
+// One key top over the rect (whole rect, rounded), its label centred.
+void KeyCap(Canvas& cv, float rx, float ry, float rw, float rh, const std::string& label) {
+	const float r = std::min(rw, rh) * 0.2f;
+	auto shape = [=](float inset) {
+		return [=](float u, float v) {
+			return InCorners(u * rw, v * rh, inset, inset, rw - inset, rh - inset, r - inset * 0.5f, r - inset * 0.5f,
+			                 r - inset * 0.5f, r - inset * 0.5f);
+		};
+	};
+	const float edge = std::max(1.0f, std::min(rw, rh) * 0.045f);
+	cv.Paint(rx, ry, rw, rh, kBeige, shape(std::min(rw, rh) * 0.06f));
+	cv.Paint(rx, ry, rw, rh, kNavy, shape(std::min(rw, rh) * 0.06f + edge));
+	const float k = rh / rw;
+	if (label == "\x07") { // space: a wide bracket
+		Text(cv, rx, ry, rw, rh, "\x07", kBeige, 0.5f, 0.42f, LabelSize("\x07", k, 0.7f, 0.6f), 0.08f);
+		return;
+	}
+	Text(cv, rx, ry, rw, rh, label.c_str(), kBeige, 0.5f, 0.52f, LabelSize(label, k, 0.66f, 0.46f), 0.11f);
+}
+
+// A mouse, the given button lit (Mouse:Left / Right / Middle / WheelUp / WheelDown / X1 / X2, or "move": arrows).
+void MouseIcon(Canvas& cv, float rx, float ry, float rw, float rh, const std::string& key) {
+	const float s = std::min(rw, rh);
+	rx += (rw - s) / 2;
+	ry += (rh - s) / 2;
+	const float x0 = 0.29f, x1 = 0.71f, y0 = 0.1f, y1 = 0.9f, split = 0.42f;
+	auto body = [=](float inset) {
+		return [=](float u, float v) {
+			return InCorners(u * s, v * s, (x0 + inset) * s, (y0 + inset) * s, (x1 - inset) * s, (y1 - inset) * s,
+			                 (0.2f - inset) * s, (0.2f - inset) * s, (0.2f - inset) * s, (0.2f - inset) * s);
+		};
+	};
+	cv.Paint(rx, ry, s, s, kBeige, body(0));
+	cv.Paint(rx, ry, s, s, kNavy, body(0.035f));
+	const bool left = key == "Mouse:Left", right = key == "Mouse:Right";
+	if (left || right) {
+		cv.Paint(rx, ry, s, s, kBeige, [=](float u, float v) {
+			return body(0.035f)(u, v) && v < split && (left ? u < 0.49f : u > 0.51f);
+		});
+	}
+	const float lw = 0.018f;
+	cv.Paint(rx, ry, s, s, kBeige, [=](float u, float v) {
+		return (std::abs(v - split) < lw && u > x0 && u < x1) || (std::abs(u - 0.5f) < lw && v > y0 && v < split);
+	});
+	const bool wheel = key.starts_with("Mouse:Wheel") || key == "Mouse:Middle";
+	cv.Paint(rx, ry, s, s, wheel ? kBeige : kLip, [=](float u, float v) {
+		return InCorners(u, v, 0.455f, 0.19f, 0.545f, 0.35f, 0.04f, 0.04f, 0.04f, 0.04f);
+	});
+	if (key == "Mouse:WheelUp") Text(cv, rx, ry, s, s, "\x02", kBeige, 0.86f, 0.22f, 0.22f, 0.12f);
+	if (key == "Mouse:WheelDown") Text(cv, rx, ry, s, s, "\x03", kBeige, 0.86f, 0.3f, 0.22f, 0.12f);
+	if (key == "Mouse:X1" || key == "Mouse:X2") {
+		const float yy = key == "Mouse:X1" ? 0.6f : 0.47f;
+		cv.Paint(rx, ry, s, s, kBeige, [=](float u, float v) { return u > 0.22f && u < 0.29f && v > yy && v < yy + 0.1f; });
+	}
+	if (key == "move") {
+		Text(cv, rx, ry, s, s, "\x04", kBeige, 0.13f, 0.5f, 0.2f, 0.12f);
+		Text(cv, rx, ry, s, s, "\x05", kBeige, 0.87f, 0.5f, 0.2f, 0.12f);
+	}
+}
+
+// One icon of the game's in the keyboard set.
+void DrawKeyIcon(Canvas& cv, const std::string& name, float rx, float ry, float rw, float rh) {
+	if (name == "slash") {
+		DrawIcon(cv, name, rx, ry, rw, rh);
+		return;
+	}
+	if (name == "r") { // the camera: the mouse
+		MouseIcon(cv, rx, ry, rw, rh, "move");
+		return;
+	}
+	if (name == "l") { // moving: the four movement keys, W over A S D
+		const float s = std::min(rw, rh), x = rx + (rw - s) / 2, y = ry + (rh - s) / 2, k = s * 0.33f, g = s * 0.005f;
+		const float top = y + s * 0.14f;
+		KeyCap(cv, x + (s - k) / 2, top, k - g, k - g, KeyLabel(CurrentKey("LeftStickUp")));
+		for (int i = 0; i < 3; i++) {
+			static const char* kAct[3] = {"LeftStickLeft", "LeftStickDown", "LeftStickRight"};
+			KeyCap(cv, x + s * 0.005f + i * k, top + k, k - g, k - g, KeyLabel(CurrentKey(kAct[i])));
+		}
+		return;
+	}
+	const char* action = ActionOf(name);
+	if (action == nullptr) {
+		DrawIcon(cv, name, rx, ry, rw, rh); // nothing of the map (shouldn't happen): the Xbox one
+		return;
+	}
+	const std::string key = CurrentKey(action);
+	if (key.starts_with("Mouse:")) {
+		MouseIcon(cv, rx, ry, rw, rh, key);
+		return;
+	}
+	const std::string label = KeyLabel(key);
+	// Wide rects (the 88x56 shoulder tabs) take the whole rect; long labels and space a wide key; the rest square.
+	const bool wide = rw > rh * 1.2f || label.size() > 1 || label == "\x07";
+	float      w = rw, h = rh;
+	if (!wide) w = h = std::min(rw, rh) * 0.86f;
+	else {
+		w = rw * 0.96f;
+		h = std::min(rh, rw * 0.62f) * 0.86f;
+	}
+	KeyCap(cv, rx + (rw - w) / 2, ry + (rh - h) / 2, w, h, label.empty() ? "?" : label);
+}
+
+// The picture of Opciones -> Controles in the keyboard set: a key top (or the mouse, or W A S D) on each spot where the
+// game's pad picture has that control, so the menu's guide lines still land on them; thin white lines like the game's.
+void DrawKeysPad(Canvas& cv, float rx, float ry, float rw, float rh) {
+	const float kx = rw / 1477.0f, ky = rh / 831.0f;
+	Lines       ln(cv.w, cv.h);
+	const float lw = std::max(0.6f, 1.25f * std::min(kx, ky));
+	auto X = [&](float x) { return rx + x * kx; };
+	auto Y = [&](float y) { return ry + y * ky; };
+	auto poly = [&](const std::vector<P2>& q, float width) {
+		for (size_t i = 1; i < q.size(); i++) ln.Seg(X(q[i - 1].x), Y(q[i - 1].y), X(q[i].x), Y(q[i].y), width);
+	};
+	auto text = [&](const std::string& t, float cx, float cy, float size) {
+		const size_t n  = t.size();
+		const float  gw = size * 0.62f, gap = size * 0.22f, tw = n * gw + (n - 1) * gap;
+		for (size_t i = 0; i < n; i++) {
+			std::vector<Seg> g;
+			Glyph(t[i], g);
+			for (auto sg: g) {
+				const float x0 = cx - tw / 2 + i * (gw + gap);
+				poly({{x0 + sg.x0 * gw, cy - size / 2 + sg.y0 * size}, {x0 + sg.x1 * gw, cy - size / 2 + sg.y1 * size}}, lw);
+			}
+		}
+	};
+	auto rrect = [&](float x0, float y0, float x1, float y1, float r) {
+		std::vector<P2> q;
+		const float cx[4] = {x1 - r, x1 - r, x0 + r, x0 + r}, cy[4] = {y0 + r, y1 - r, y1 - r, y0 + r};
+		for (int c = 0; c < 4; c++) {
+			for (int i = 0; i <= 8; i++) {
+				const float a = (-90.0f + c * 90.0f + i * 90.0f / 8) * 3.14159265f / 180.0f;
+				q.push_back({cx[c] + r * std::cos(a), cy[c] + r * std::sin(a)});
+			}
+		}
+		q.push_back(q.front());
+		poly(q, lw);
+	};
+	auto mouse = [&](float cx, float cy, const std::string& key) {
+		rrect(cx - 62, cy - 100, cx + 62, cy + 100, 52);
+		poly({{cx - 62, cy - 18}, {cx + 62, cy - 18}}, lw);
+		poly({{cx, cy - 100}, {cx, cy - 18}}, lw);
+		rrect(cx - 9, cy - 78, cx + 9, cy - 40, 8);
+		if (key == "Mouse:Left") text("L", cx - 30, cy - 55, 26);
+		if (key == "Mouse:Right") text("R", cx + 30, cy - 55, 26);
+		if (key == "move") {
+			text("\x04", cx - 100, cy, 34);
+			text("\x05", cx + 100, cy, 34);
+		}
+	};
+	auto cap = [&](const char* action, float cx, float cy, float w, float h) {
+		const std::string key = CurrentKey(action);
+		if (key.starts_with("Mouse:")) {
+			rrect(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2, 14);
+			// a small mouse inside, its button marked
+			rrect(cx - 16, cy - 26, cx + 16, cy + 26, 14);
+			poly({{cx - 16, cy - 4}, {cx + 16, cy - 4}}, lw);
+			poly({{cx, cy - 26}, {cx, cy - 4}}, lw);
+			if (key == "Mouse:Left") poly({{cx - 12, cy - 16}, {cx - 4, cy - 16}}, lw * 2.5f);
+			if (key == "Mouse:Right") poly({{cx + 4, cy - 16}, {cx + 12, cy - 16}}, lw * 2.5f);
+			if (key.starts_with("Mouse:Wheel") || key == "Mouse:Middle") poly({{cx, cy - 20}, {cx, cy - 10}}, lw * 2.5f);
+			return;
+		}
+		std::string label = KeyLabel(key);
+		if (label.empty()) label = "?";
+		rrect(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2, 14);
+		const float n = static_cast<float>(label.size());
+		text(label, cx, cy, std::min(h * 0.45f, (w * 0.78f) / (0.62f * n + 0.22f * (n - 1))));
+	};
+	// A keyboard's outline behind the keys (left and middle) and the mouse on the right stick's spot.
+	rrect(40, 150, 1420, 800, 40);
+	cap("L2", 290, 44, 96, 62);
+	cap("R2", 1187, 44, 96, 62);
+	cap("L1", 320, 116, 96, 62);
+	cap("R1", 1157, 116, 96, 62);
+	cap("Up", 262, 366, 64, 64);
+	cap("Down", 262, 506, 64, 64);
+	cap("Left", 192, 436, 64, 64);
+	cap("Right", 332, 436, 64, 64);
+	cap("Triangle", 1214, 340, 92, 80);
+	cap("Square", 1100, 436, 92, 80);
+	cap("Circle", 1324, 432, 92, 80);
+	cap("Cross", 1208, 532, 92, 80);
+	cap("TouchPad", 376, 282, 92, 60);
+	cap("Options", 1101, 282, 92, 60);
+	cap("L3", 496, 744, 120, 56);
+	cap("R3", 980, 760, 96, 56);
+	// Moving: W over A S D on the left stick's spot.
+	cap("LeftStickUp", 496, 590, 64, 64);
+	cap("LeftStickLeft", 426, 660, 64, 64);
+	cap("LeftStickDown", 496, 660, 64, 64);
+	cap("LeftStickRight", 566, 660, 64, 64);
+	mouse(980, 624, "move");
+	for (uint32_t y = 0; y < cv.h; y++) {
+		for (uint32_t x = 0; x < cv.w; x++) {
+			const float a = ln.cov[size_t {y} * cv.w + x] * 0.62f;
+			if (a <= 0) continue;
+			auto&       d = cv.px[size_t {y} * cv.w + x];
+			const float o = a + d.a * (1 - a);
+			d.r = d.g = d.b = d.a = o;
+		}
+	}
+}
+
 // ---- Encoders ----
 struct Px8 {
 	uint8_t r, g, b, a;
@@ -652,11 +981,22 @@ bool DumpEnabled() {
 bool WantXbox() {
 	const int v = PortHooks::g_pad_xbox.load(std::memory_order_relaxed);
 	// -1: the port's menu has not synced Tipo de mando yet (first frames of the first menu) = Automático, not "PS".
-	if (v == 0 || v == 1) return v == 1;
+	if (v == 0 || v == 1 || v == 3) return v == 1;
 	// Automático: Xbox icons ONLY with an Xbox / compatible pad detected; a PlayStation pad or no pad: the game's own.
 	const int a = InputDevice::Active();
 	if (a == InputDevice::kPadXbox || a == InputDevice::kPadPs) return a == InputDevice::kPadXbox;
 	return InputDevice::g_last_pad.load(std::memory_order_relaxed) == InputDevice::kPadXbox;
+}
+int WantSet() {
+	const int v = PortHooks::g_pad_xbox.load(std::memory_order_relaxed);
+	const int keys = 2 + 4 * static_cast<int>(InputDevice::g_map_rev.load(std::memory_order_relaxed) & 0xffffff);
+	if (v == 3) return keys; // Tipo de mando = Teclado
+	// Automatic: the keyboard / mouse in use (and keyboard play on) shows its keys; otherwise as WantXbox.
+	if ((v == 2 || v == -1) && InputDevice::Active() == InputDevice::kKeyboard &&
+	    InputDevice::g_kbm_enabled.load(std::memory_order_relaxed)) {
+		return keys;
+	}
+	return WantXbox() ? 1 : 0;
 }
 const std::vector<Entry>* Lookup(uint64_t hash) {
 	std::call_once(g_once, LoadTable);
@@ -713,16 +1053,22 @@ uint64_t LevelBytes(vk::Format format, uint32_t w, uint32_t h, uint32_t row_texe
 	return blocks * (k == Kind::Bc1 ? 8 : 16);
 }
 void Render(const std::vector<Entry>& entries, vk::Format format, uint32_t w, uint32_t h, uint32_t row_texels,
-            uint32_t scale_x, uint32_t scale_y, uint8_t* dst) {
+            uint32_t scale_x, uint32_t scale_y, uint8_t* dst, int set) {
 	bool       srgb = false;
 	const auto k    = KindOf(format, &srgb);
 	Canvas     cv(std::max(w, 1u), std::max(h, 1u));
+	const bool keys = set >= 2;
+	auto draw = [&](const std::string& name, float x, float y, float ww, float hh) {
+		if (!keys) DrawIcon(cv, name, x, y, ww, hh);
+		else if (name == "pad") DrawKeysPad(cv, x, y, ww, hh);
+		else DrawKeyIcon(cv, name, x, y, ww, hh);
+	};
 	for (const auto& e: entries) {
 		if (e.w == 0) {
-			DrawIcon(cv, e.name, 0, 0, static_cast<float>(w), static_cast<float>(h));
+			draw(e.name, 0, 0, static_cast<float>(w), static_cast<float>(h));
 		} else {
-			DrawIcon(cv, e.name, static_cast<float>(e.x) / scale_x, static_cast<float>(e.y) / scale_y,
-			         static_cast<float>(e.w) / scale_x, static_cast<float>(e.h) / scale_y);
+			draw(e.name, static_cast<float>(e.x) / scale_x, static_cast<float>(e.y) / scale_y,
+			     static_cast<float>(e.w) / scale_x, static_cast<float>(e.h) / scale_y);
 		}
 	}
 	const auto row = std::max(row_texels, w);

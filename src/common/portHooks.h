@@ -25,6 +25,9 @@ struct Hooks {
 	bool replaces_precompile_panel = false;
 	// The port switches frame generation from its own menu: Frank's "F8 turns it on/off" note is not drawn.
 	bool replaces_frame_gen_hint = false;
+	// (kbm) The port's menu takes the mouse and keyboard now (F1 open): the window frees the mouse and shows the cursor.
+	// Panels that only draw over the game (metrics, profiler) are visible() but do not take the input. Null = visible().
+	bool (*takes_input)() = nullptr;
 };
 
 // The game's last PSSR request (command processor, CpOpPssr): its render size, width << 16 | height, and how many

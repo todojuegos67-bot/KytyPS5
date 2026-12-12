@@ -1646,15 +1646,15 @@ void TextureCache::PadIconsAfterUpload(ImageId id) {
 	}
 	auto& rec   = m_pad_icons[id.index];
 	rec         = {id, hash, info.data.address, 0};
-	if (PadIcons::WantXbox() && PadIconsWrite(id, true)) {
-		rec.shown = 1;
+	if (const int set = PadIcons::WantSet(); set != 0 && PadIconsWrite(id, set)) {
+		rec.shown = set;
 	}
 }
 
 // WantXbox changed since the last check: every recorded texture (icons and pad) gets the other set now, without
 // waiting for the game to upload or bind it again. One bool compare per FindTexture otherwise.
 void TextureCache::PadIconsSyncAll() {
-	const int want = PadIcons::WantXbox() ? 1 : 0;
+	const int want = PadIcons::WantSet();
 	if (want == m_pad_want) {
 		return;
 	}
@@ -1665,7 +1665,7 @@ void TextureCache::PadIconsSyncAll() {
 			it = m_pad_icons.erase(it);
 			continue;
 		}
-		if (want != it->second.shown && PadIconsWrite(it->second.id, want == 1)) {
+		if (want != it->second.shown && PadIconsWrite(it->second.id, want)) {
 			it->second.shown = want;
 		}
 		++it;
@@ -1683,15 +1683,15 @@ void TextureCache::PadIconsOnBind(ImageId id) {
 		m_pad_icons.erase(it); // the slot holds another image now
 		return;
 	}
-	const int want = PadIcons::WantXbox() ? 1 : 0;
-	if (want != it->second.shown && PadIconsWrite(id, want == 1)) {
+	const int want = PadIcons::WantSet();
+	if (want != it->second.shown && PadIconsWrite(id, want)) {
 		it->second.shown = want;
 	}
 }
 
-bool TextureCache::PadIconsWrite(ImageId id, bool xbox) {
+bool TextureCache::PadIconsWrite(ImageId id, int set) {
 	auto& image = m_slot_images[id];
-	if (!xbox) { // the game's own bytes again
+	if (set == 0) { // the game's own bytes again
 		auto [source, offset] = m_buffer_cache.ObtainBufferForImage(image.info.data.address, image.info.data.size);
 		if (source == nullptr) {
 			return false;
@@ -1727,7 +1727,7 @@ bool TextureCache::PadIconsWrite(ImageId id, bool xbox) {
 		const uint32_t lw = std::max(info.extent.width >> level, 1u), lh = std::max(info.extent.height >> level, 1u);
 		const uint64_t bytes = PadIcons::LevelBytes(info.pixel_format, lw, lh, lw);
 		uint8_t*       dst   = base + offsets[level];
-		PadIcons::Render(*entries, info.pixel_format, lw, lh, lw, 1u << level, 1u << level, dst);
+		PadIcons::Render(*entries, info.pixel_format, lw, lh, lw, 1u << level, 1u << level, dst, set);
 		for (uint32_t layer = 1; layer < layers; layer++) {
 			std::memcpy(dst + bytes * layer, dst, bytes);
 		}

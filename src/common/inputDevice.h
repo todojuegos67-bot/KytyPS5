@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace InputDevice {
 
@@ -76,6 +78,42 @@ inline constexpr const char* kDefaultMap =
     "LeftStickUp=W;LeftStickDown=S;LeftStickLeft=A;LeftStickRight=D;Cross=Space;Circle=Left Ctrl;Square=Mouse:Left;"
     "Triangle=Mouse:Right;L1=Q;R1=E;L2=Mouse:Middle;R2=R;L3=Left Shift;R3=V;Up=1;Right=2;Down=3;Left=4;Options=Escape;"
     "TouchPad=Tab;Up=Mouse:WheelUp;Down=Mouse:WheelDown";
+
+// The key an action has now (user map over the defaults, as hostInput.cpp's KbmMap builds it): its SDL key name or
+// Mouse:..., the first one that is not the wheel when the action has several; "" when none. For the button icons.
+inline std::string KeyFor(std::string_view action, const std::string& user) {
+	struct B {
+		std::string_view action, key;
+	};
+	auto parse = [](std::string_view text, std::vector<B>* out) {
+		while (!text.empty()) {
+			const auto end   = text.find(';');
+			const auto entry = text.substr(0, end);
+			text             = end == std::string_view::npos ? std::string_view() : text.substr(end + 1);
+			const auto eq    = entry.find('=');
+			if (eq == std::string_view::npos || eq + 1 >= entry.size()) continue;
+			out->push_back({entry.substr(0, eq), entry.substr(eq + 1)});
+		}
+	};
+	std::vector<B> map, mine;
+	parse(kDefaultMap, &map);
+	parse(user, &mine);
+	for (const auto& m: mine) std::erase_if(map, [&m](const B& o) { return o.action == m.action; });
+	for (const auto& m: mine) {
+		std::erase_if(map, [&m](const B& o) { return o.key == m.key; });
+		map.push_back(m);
+	}
+	std::string_view wheel;
+	for (const auto& b: map) {
+		if (b.action != action) continue;
+		if (b.key.starts_with("Mouse:Wheel")) {
+			if (wheel.empty()) wheel = b.key;
+			continue;
+		}
+		return std::string(b.key);
+	}
+	return std::string(wheel);
+}
 
 inline void SetMap(const std::string& map) {
 	std::scoped_lock lock(g_map_mutex);
