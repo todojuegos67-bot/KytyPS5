@@ -1601,6 +1601,38 @@ inline std::atomic<int>* g_sin_pila_slot = nullptr;
 	if (modo != 2) return modo == 1;
 	return AbInterruptores::Cached(g_sin_pila_slot, "KYTY_SIN_PILA_AB") != 0;
 }
+// (tabla-prefetch, 12-12) KYTY_TABLA_SIN_PREFETCH: 0 (por defecto) = como antes, un __builtin_prefetch por linea de cada
+// tramo en locate_ligero; 1 = sin ningun prefetch; 2 = solo la primera linea del tramo. Solo rendimiento: las direcciones
+// y palabras leidas son las mismas. Vale tambien dentro de las ventanas de KYTY_CONVAR_AB ("KYTY_TABLA_SIN_PREFETCH=1"):
+// si alguna ventana lo nombra, lo decide la ventana (0 en las que no lo ponen).
+namespace TablaPrefetch {
+inline std::atomic<int>  g_modo {-1}; // 0/1/2 fijo por entorno, 3 = lo deciden las ventanas
+inline std::atomic<int>* g_slot = nullptr;
+[[gnu::noinline]] inline int Leer() {
+	const char* v    = std::getenv("KYTY_TABLA_SIN_PREFETCH");
+	const char* ab   = std::getenv("KYTY_CONVAR_AB");
+	int         modo = 0;
+	if (ab != nullptr && std::strstr(ab, "KYTY_TABLA_SIN_PREFETCH") != nullptr) modo = 3;
+	else if (v != nullptr && (v[0] == '1' || v[0] == '2')) modo = v[0] - '0';
+	int esperado = -1;
+	if (g_modo.compare_exchange_strong(esperado, modo, std::memory_order_relaxed)) {
+		std::printf("[tabla-prefetch] KYTY_TABLA_SIN_PREFETCH: %s\n",
+		            modo == 0   ? "0 (prefetch de cada linea, como antes)"
+		            : modo == 1 ? "1 (sin prefetch)"
+		            : modo == 2 ? "2 (solo la primera linea)"
+		                        : "lo deciden las ventanas de KYTY_CONVAR_AB");
+		std::fflush(stdout);
+		return modo;
+	}
+	return esperado;
+}
+[[nodiscard, gnu::always_inline]] inline int Modo() {
+	int modo = g_modo.load(std::memory_order_relaxed);
+	if (modo < 0) modo = Leer();
+	if (modo != 3) return modo;
+	return AbInterruptores::Cached(g_slot, "KYTY_TABLA_SIN_PREFETCH");
+}
+} // namespace TablaPrefetch
 // (tabla-censo, 12-12) KYTY_TABLA_CENSO=1 (apagado; solo mide; con tabla-ligera, sin TECHO): 1 de cada 64 evaluaciones
 // de la forma plana, el coste real de TableEvaluate por subpartes (localizar = limites + prueba de paginas + prefetch;
 // leer = reader.Read de los tramos; resto = palabras de T#/S#, indirectas) y por tramo: camino de lectura (directa /
@@ -1625,9 +1657,9 @@ inline std::atomic<int> g_on {-1};
 	return v < 0 ? Leer() : v == 1;
 }
 struct Totales {
-	uint64_t evals = 0, total = 0, locate = 0, excl = 0; // (ticks)
-	uint64_t runs = 0, words = 0, misses = 0, miss_ticks = 0;
-	uint64_t path[3] {}, path_ticks[3] {};
+	uint64_t evals = 0, total = 0, locate = 0, read = 0, excl = 0; // (ticks, por nivel)
+	uint64_t runs = 0, words = 0, misses = 0;
+	uint64_t path[3] {};
 	uint64_t same_addr_same_words = 0, same_addr_new_words = 0, new_addr = 0, first_seen = 0;
 };
 struct Visto {
@@ -1664,16 +1696,15 @@ inline void Imprimir(uint64_t frame) {
 	const auto   ms     = [&](uint64_t ticks) { return static_cast<double>(ticks) * 64.0 * ns_tck / 1e6 / frames; };
 	const auto   per    = [&](uint64_t n) { return static_cast<double>(n) * 64.0 / frames; };
 	const auto&  t      = t_tot;
-	const uint64_t read = t.path_ticks[0] + t.path_ticks[1] + t.path_ticks[2];
 	const uint64_t tot  = t.total > t.excl ? t.total - t.excl : 0;
 	std::printf("[tabla-censo] %.0f fot, %.0f eval/fot, %.0f tramos/fot, %.0f palabras/fot | evaluar %.3f ms/fot: localizar %.3f "
-	            "(fallos de memo %.0f/fot, %.3f ms) leer %.3f resto %.3f | lectura directa %.0f/fot %.3f ms, pagina vigilada "
-	            "%.0f/fot %.3f ms, dos paginas %.0f/fot %.3f ms | tramos: misma dir y palabras %.0f/fot, misma dir palabras "
-	            "nuevas %.0f/fot, dir nueva %.0f/fot, primera vez %.0f/fot\n",
-	            frames, per(t.evals), per(t.runs), per(t.words), ms(tot), ms(t.locate), per(t.misses), ms(t.miss_ticks),
-	            ms(read), ms(tot > t.locate + read ? tot - t.locate - read : 0), per(t.path[0]), ms(t.path_ticks[0]), per(t.path[1]),
-	            ms(t.path_ticks[1]), per(t.path[2]), ms(t.path_ticks[2]), per(t.same_addr_same_words),
-	            per(t.same_addr_new_words), per(t.new_addr), per(t.first_seen));
+	            "(fallos de memo %.0f/fot) leer %.3f resto %.3f | lectura directa %.0f/fot, pagina vigilada %.0f/fot, dos "
+	            "paginas %.0f/fot | tramos: misma dir y palabras %.0f/fot, misma dir palabras nuevas %.0f/fot, dir nueva "
+	            "%.0f/fot, primera vez %.0f/fot | prefetch modo %d\n",
+	            frames, per(t.evals), per(t.runs), per(t.words), ms(tot), ms(t.locate), per(t.misses), ms(t.read),
+	            ms(tot > t.locate + t.read ? tot - t.locate - t.read : 0), per(t.path[0]), per(t.path[1]), per(t.path[2]),
+	            per(t.same_addr_same_words), per(t.same_addr_new_words), per(t.new_addr), per(t.first_seen),
+	            TablaPrefetch::Modo());
 	std::fflush(stdout);
 	t_start = now, t_frame0 = frame, t_tsc0 = tsc, t_tot = {};
 }
@@ -1817,6 +1848,7 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 			TablaCenso::Imprimir(frame);
 		}
 	} censo_fin {censo, censo_t0, censo ? m_context.FrameNumber() : 0};
+	const int  prefetch_modo = ligera ? TablaPrefetch::Modo() : 0; // (tabla-prefetch, KYTY_TABLA_SIN_PREFETCH)
 	const auto locate_ligero = [&](uint64_t low, uint64_t high, uint32_t offset, int32_t immediate, uint32_t count,
 	                               uint64_t& out, bool bounded, uint32_t records) __attribute__((always_inline)) {
 		if (bounded) {
@@ -1831,9 +1863,14 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 			if (seen == page) continue;
 			if (!Libs::LibKernel::Memory::IsFullyMapped(page << 14u, 16384)) return false;
 			seen = page;
+			if (censo) ++TablaCenso::t_tot.misses;
 		}
-		for (auto line = address & ~63ull; line < address + count * 4ull; line += 64)
-			__builtin_prefetch(reinterpret_cast<const void*>(line));
+		if (prefetch_modo == 0) {
+			for (auto line = address & ~63ull; line < address + count * 4ull; line += 64)
+				__builtin_prefetch(reinterpret_cast<const void*>(line));
+		} else if (prefetch_modo == 2) {
+			__builtin_prefetch(reinterpret_cast<const void*>(address));
+		}
 		out = address;
 		return true;
 	};
@@ -1968,27 +2005,23 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 				for (auto i = begin; i < end; ++i) {
 					const auto& run     = form.runs[i];
 					const bool  bounded = run.records != TablePair::PackedRun::NotBounded;
-					const auto  m0      = table.mapped;
-					const uint64_t a0   = __rdtsc();
 					if (!locate_ligero(get(run.address[0]), get(run.address[1]), get(run.address[2]), run.immediate, run.count,
 					                   table.addresses[i], bounded, bounded ? get(run.records) : 0))
 						return false;
-					if (m0 != table.mapped) {
-						++TablaCenso::t_tot.misses;
-						TablaCenso::t_tot.miss_ticks += __rdtsc() - a0;
-					}
 				}
-				TablaCenso::t_tot.locate += __rdtsc() - l0;
+				const uint64_t l1 = __rdtsc();
+				TablaCenso::t_tot.locate += l1 - l0;
+				// (12-12: rdtsc por nivel, no por tramo; el camino de cada tramo se cuenta fuera del reloj)
+				for (auto i = begin; i < end; ++i)
+					reader.Read(table.addresses[i], form.runs[i].count, slots.data() + form.runs[i].first);
+				const uint64_t r1 = __rdtsc();
+				TablaCenso::t_tot.read += r1 - l1;
 				for (auto i = begin; i < end; ++i) {
-					const auto& run  = form.runs[i];
-					const int   path = reader.Path(table.addresses[i], run.count);
-					const uint64_t r0 = __rdtsc();
-					reader.Read(table.addresses[i], run.count, slots.data() + run.first);
-					TablaCenso::t_tot.path_ticks[path] += __rdtsc() - r0;
-					++TablaCenso::t_tot.path[path];
+					++TablaCenso::t_tot.path[reader.Path(table.addresses[i], form.runs[i].count)];
 					++TablaCenso::t_tot.runs;
-					TablaCenso::t_tot.words += run.count;
+					TablaCenso::t_tot.words += form.runs[i].count;
 				}
+				TablaCenso::t_tot.excl += __rdtsc() - r1;
 				const uint64_t n0 = __rdtsc();
 				for (auto i = begin; i < end; ++i)
 					TablaCenso::Nota(reinterpret_cast<uintptr_t>(&pair) * 0x9e3779b97f4a7c15ull + st * 0x10001u + i,
