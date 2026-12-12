@@ -98,6 +98,8 @@ public:
 	KYTY_CLASS_NO_COPY(BufferCache);
 
 	void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
+	void                   InvalidateCpuWriteFault(uint64_t vaddr, uint64_t size);
+	static uint32_t        WriteFaultClusterPages();
 	// KYTY_FAULT_BENCH (faultBench.cpp) only: what a read-only sync that finds nothing to upload
 	// does to the tracker for the range, and no more: its CPU-dirty pages become CPU-clean and
 	// write-watched, so the next CPU write to them faults. Any thread.

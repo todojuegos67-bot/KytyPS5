@@ -404,7 +404,11 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 				size  = granule;
 			}
 		}
-		m_buffer_cache.InvalidateMemory(vaddr, size);
+		if (vaddr == fault_vaddr && size == fault_size && BufferCache::WriteFaultClusterPages() != 0) {
+			m_buffer_cache.InvalidateCpuWriteFault(vaddr, size);
+		} else {
+			m_buffer_cache.InvalidateMemory(vaddr, size);
+		}
 		m_texture_cache.InvalidateMemory(fault_vaddr, fault_size);
 		m_bindless_table.OnCpuWrite(fault_vaddr, fault_size);
 	} else {

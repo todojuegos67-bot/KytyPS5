@@ -1775,6 +1775,25 @@ BufferCache::~BufferCache() {
 	m_buffers.clear();
 }
 
+// KYTY_WRITE_FAULT_CLUSTER (default 0 = off): 1 = 16 KiB, 2 = 64 KiB, 3 = 256 KiB clusters for a CPU
+// write fault (see MemoryTracker::InvalidateRegion). Ported from calang000/KytyPS5-Wolverine (GPL-2.0).
+uint32_t BufferCache::WriteFaultClusterPages() {
+	static const uint32_t pages = [] {
+		const char* v    = std::getenv("KYTY_WRITE_FAULT_CLUSTER");
+		const int   mode = v != nullptr ? std::atoi(v) : 0;
+		return mode >= 1 && mode <= 3 ? (1u << (2 * mode)) : 0u;
+	}();
+	return pages;
+}
+
+void BufferCache::InvalidateCpuWriteFault(uint64_t vaddr, uint64_t size) {
+	if (!GuestRange {vaddr, size}.Valid()) {
+		EXIT("BufferCache: invalid CPU write fault\n");
+	}
+	m_memory_tracker.InvalidateRegion(vaddr, size, [this, vaddr, size] { ReadMemory(vaddr, size, true); },
+	                                  WriteFaultClusterPages());
+}
+
 void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	if (!GuestRange {vaddr, size}.Valid()) {
 		EXIT("BufferCache: invalid memory-invalidation range\n");
