@@ -112,6 +112,52 @@ struct Estado {
 };
 Estado g_s;
 
+// ---- (12-12 piel-gd) KYTY_PIEL_GD=1 (fijo en el entorno o en una ventana de KYTY_CONVAR_AB). Apagado por defecto. ----
+// El metodo de las sombras (GD2) en la piel nativa:
+//  (1) ObtainBuffer de las ENTRADAS de malla (b0 indices, b1 pesos, b3/b4 y las formas cuando caen en un bloque de
+//      MALLAS-PURAS) sellado por la epoca de MallaNativa (F3c): ObtainBuffer devuelve para esos rangos el VkBuffer del
+//      bloque (Lookup: vale mientras `epoch` no se mueva; toda baja de VkBuffer/bloque la mueve, y la fosa solo destruye
+//      por DeferOperation despues de este grabado). Antes no se memorizaban (Obtener solo memoriza buferes REGISTRADOS).
+//      Los huesos (b2: la CPU los escribe cada fotograma) y las salidas siguen con la memo/ObtainBuffer de siempre.
+//  (2) Lecturas de la tabla ud y las 3 constantes por Common::GuardedCopy directa; si alguna pagina no se lee, la de
+//      siempre (NativeGuardedRead) entera: mismo resultado.
+//  (3) Desglose aparte en [piel-ancla] (fases con GD, aciertos del sello y lecturas directas/lentas).
+static bool PielGdEntorno() {
+	static const bool on = [] { const char* v = std::getenv("KYTY_PIEL_GD"); return v != nullptr && v[0] == '1'; }();
+	return on;
+}
+static bool PielGd() {
+	if (PielGdEntorno()) return true;
+	if (!AbInterruptores::g_ready.load(std::memory_order_acquire)) return false;
+	static std::atomic<int>* const slot = AbInterruptores::Slot("KYTY_PIEL_GD");
+	return slot->load(std::memory_order_relaxed) == 1;
+}
+struct GdEst {
+	uint64_t fase_ns[6] {}, fase_k = 0, k = 0, ns = 0;
+	uint64_t sello_ok = 0, sello_epoca = 0, sello_nuevo = 0, sello_no = 0, sello_spec = 0;
+	uint64_t lec_dir = 0, lec_lenta = 0;
+};
+GdEst g_gd;
+struct MemoMalla {
+	uint64_t base = 0, size = 0, off = 0, epoca = 0;
+	Buffer*  buf = nullptr;
+};
+constexpr uint32_t kMemoMallaN = 4096;
+MemoMalla          g_mm[kMemoMallaN];
+inline MemoMalla&  MemoMallaDe(uint64_t base, uint64_t size) {
+	return g_mm[static_cast<uint32_t>(((base ^ (size << 40u)) * 0x9E3779B97F4A7C15ull) >> 52u) & (kMemoMallaN - 1u)];
+}
+inline bool LeeGd(bool gd, void* out, uint64_t addr, uint64_t n) {
+	if (gd) {
+		if (Common::GuardedCopy(out, reinterpret_cast<const void*>(addr), n) == 0) {
+			++g_gd.lec_dir;
+			return true;
+		}
+		++g_gd.lec_lenta;
+	}
+	return Libs::LibKernel::Memory::NativeGuardedRead(out, reinterpret_cast<const void*>(addr), n);
+}
+
 int Modo() {
 	static const int m = [] {
 		const char* v = std::getenv("KYTY_PIEL_PURA");
@@ -469,6 +515,29 @@ void Informe() {
 		l += t;
 		std::fputs(l.c_str(), stdout);
 	}
+	{ // (12-12 piel-gd) [piel-ancla]: lo mismo con KYTY_PIEL_GD=1 (las fases de arriba quedan solo para la base)
+		const auto& d = g_gd;
+		std::string l = "[piel-ancla] KYTY_PIEL_GD: dispatches nativos " + std::to_string(d.k);
+		char        t[640];
+		std::snprintf(t, sizeof(t), " | hilo de render %.2f us/dispatch | fases (1 de cada 16):",
+		              d.k != 0 ? static_cast<double>(d.ns) / 1000.0 / static_cast<double>(d.k) : 0.0);
+		l += t;
+		double tot = 0.0;
+		for (int f = 0; f < FCount; ++f) {
+			const double us = d.fase_k != 0 ? static_cast<double>(d.fase_ns[f]) / 1000.0 / static_cast<double>(d.fase_k) : 0.0;
+			tot += us;
+			std::snprintf(t, sizeof(t), " %s %.2f", kFase[f], us);
+			l += t;
+		}
+		std::snprintf(t, sizeof(t), " | total %.2f | sello de malla: ACIERTOS %llu, sellados %llu, epoca movida %llu, no sellable %llu, "
+		              "con especulacion/grabador %llu | lecturas ud/const: directas %llu, lentas %llu\n",
+		              tot, static_cast<unsigned long long>(d.sello_ok), static_cast<unsigned long long>(d.sello_nuevo),
+		              static_cast<unsigned long long>(d.sello_epoca), static_cast<unsigned long long>(d.sello_no),
+		              static_cast<unsigned long long>(d.sello_spec), static_cast<unsigned long long>(d.lec_dir),
+		              static_cast<unsigned long long>(d.lec_lenta));
+		l += t;
+		std::fputs(l.c_str(), stdout);
+	}
 	if (s.n[MFormato] != 0)
 		std::printf("[piel-pura-nat] ultimo V# rechazado por formato: b%u fmt %u stride %u dst_sel 0x%03x swz/addtid %u\n", s.rech_i,
 		            s.rech_f, s.rech_st, s.rech_sel, s.rech_flags);
@@ -785,8 +854,28 @@ Memo               g_memo[kMemoN];
 inline Memo&       MemoDe(uint64_t base, uint64_t size, bool write) {
 	return g_memo[static_cast<uint32_t>(((base ^ (size << 40u) ^ (write ? 0x5bd1e995ull : 0ull)) * 0x9E3779B97F4A7C15ull) >> 52u) & (kMemoN - 1u)];
 }
-std::pair<Buffer*, uint64_t> Obtener(BufferCache& cache, uint64_t base, uint64_t size, bool write) {
+std::pair<Buffer*, uint64_t> Obtener(BufferCache& cache, uint64_t base, uint64_t size, bool write, bool gd = false) {
 	auto& s = g_s;
+	// (12-12 piel-gd) sello de malla: mismas condiciones en que ObtainBuffer daria el bloque de MallaNativa (lectura, no
+	// texel, sin especulacion ni grabador de otro hilo) y la epoca de MallaNativa sin moverse desde el sellado.
+	const bool gd_malla = gd && !write && ::MallaNativa::On() && ::MallaNativa::PurasOn();
+	bool       gd_ctx   = false;
+	if (gd_malla) {
+		gd_ctx = Spec::Current() == nullptr && CommandScheduler::ThreadRecorder() == nullptr;
+		if (!gd_ctx) {
+			++g_gd.sello_spec;
+		} else {
+			auto& mm = MemoMallaDe(base, size);
+			if (mm.buf != nullptr && mm.base == base && mm.size == size) {
+				if (::MallaNativa::Get().epoch.load(std::memory_order_acquire) == mm.epoca) {
+					++g_gd.sello_ok;
+					return {mm.buf, mm.off};
+				}
+				++g_gd.sello_epoca;
+				mm.buf = nullptr;
+			}
+		}
+	}
 	if (write) cache.Trad1EnableCoverage(); // (una vez: sin el sello por region no hay prueba de cobertura)
 	auto& m = MemoDe(base, size, write);
 	if (m.buf != nullptr && m.base == base && m.size == size && m.write == write) {
@@ -824,6 +913,20 @@ std::pair<Buffer*, uint64_t> Obtener(BufferCache& cache, uint64_t base, uint64_t
 	if (cache.GetBufferIfLive(id) == b) {
 		const uint64_t e = cache.CpuModificationEpoch(base, size);
 		if (write || e != 0) m = {base, size, write, b, id, off, cache.RegistrationEpoch(), e, cache.GpuCoverageEpoch()};
+	} else if (gd_malla && gd_ctx) {
+		// (12-12 piel-gd, como F3c) Se sella solo si el bloque de malla que cubre el rango es ESE bufer y ese desplazamiento
+		// (LeerListo con su fijacion, que se suelta); epoca leida ANTES de comprobar: si se mueve despues, el sello falla.
+		const uint64_t ep  = ::MallaNativa::Get().epoch.load(std::memory_order_acquire);
+		uint64_t       plo = 0;
+		void* const    g   = ::MallaNativa::LeerListo(base, size, &plo);
+		if (g != nullptr) ::MallaNativa::Soltar(g);
+		if (g == static_cast<void*>(b) && base >= plo && base - plo == off) {
+			auto& mm = MemoMallaDe(base, size);
+			mm       = {base, size, off, ep, b};
+			++g_gd.sello_nuevo;
+		} else {
+			++g_gd.sello_no;
+		}
 	}
 	return {b, off};
 }
@@ -926,6 +1029,7 @@ static bool PielPuraDispatchImpl(RenderContext& context, CommandBuffer& buffer, 
 	if (!P::Init(g)) return no(P::MInit);
 	P::g_ctx.store(&context, std::memory_order_release); // (12-10zb)
 	P::ResolverPedidas(context); // (12-10b)
+	const bool  gd   = P::PielGd(); // (12-12 piel-gd)
 	const bool  mide = (++s.fase_cont & 15u) == 0; // (fases: 1 de cada 16)
 	P::Cronofase crono(mide);
 	const bool verif = P::Modo() == 3;
@@ -937,16 +1041,14 @@ static bool PielPuraDispatchImpl(RenderContext& context, CommandBuffer& buffer, 
 	if (cs.cs_regs.user_sgpr < 2) return no(P::MUd);
 	const uint64_t ud = (cs.cs_user_sgpr.value[0] | (uint64_t {cs.cs_user_sgpr.value[1]} << 32u)) & 0xFFFFFFFFFFFFull;
 	uint64_t       t[3] {};
-	if (ud == 0 || !Libs::LibKernel::Memory::NativeGuardedRead(t, reinterpret_cast<const void*>(ud), sizeof(t)))
+	if (ud == 0 || !P::LeeGd(gd, t, ud, sizeof(t)))
 		return no(P::MUd);
 	for (auto& x: t) x &= 0xFFFFFFFFFFFFull;
 	// (12-09g) Tres lecturas de bloque en vez de 9-12 sueltas (cada NativeGuardedRead toma su boleto de raiz11):
 	// const t[2] +0x00..+0x7f (nverts b0 b1 b8 b9 b5 b6), *(ud+0) +0x10..+0x8f (b3 b4), *(ud+8) +0x00..+0x2f (nmorph b7 b2).
 	alignas(16) uint8_t c2[0x80], c0[0x80], c1[0x30];
 	if (t[0] == 0 || t[1] == 0 || t[2] == 0 ||
-	    !Libs::LibKernel::Memory::NativeGuardedRead(c2, reinterpret_cast<const void*>(t[2]), sizeof(c2)) ||
-	    !Libs::LibKernel::Memory::NativeGuardedRead(c0, reinterpret_cast<const void*>(t[0] + 0x10), sizeof(c0)) ||
-	    !Libs::LibKernel::Memory::NativeGuardedRead(c1, reinterpret_cast<const void*>(t[1]), sizeof(c1)))
+	    !P::LeeGd(gd, c2, t[2], sizeof(c2)) || !P::LeeGd(gd, c0, t[0] + 0x10, sizeof(c0)) || !P::LeeGd(gd, c1, t[1], sizeof(c1)))
 		return no(P::MUd);
 	uint32_t nverts = 0;
 	std::memcpy(&nverts, c2, 4);
@@ -1074,7 +1176,7 @@ static bool PielPuraDispatchImpl(RenderContext& context, CommandBuffer& buffer, 
 		// ahi (personaje nuevo en escena) y el CS leia datos viejos o ceros. La verificacion no lo veia (muestra: sin escritura).
 		const bool     write = (i == 5 || i == 6) && !muestra;
 		if (base == 0 || size == 0) return no(P::MBufer);
-		auto [b, off] = P::Obtener(cache, base, size, write);
+		auto [b, off] = P::Obtener(cache, base, size, write, gd);
 		if (b == nullptr) return no(P::MBufer);
 		if (nacc < acc.size()) acc[nacc++] = {.begin = base, .end = base + size, .read = !write, .write = write, .atomic = false};
 		if (write) {
@@ -1193,7 +1295,15 @@ static bool PielPuraDispatchImpl(RenderContext& context, CommandBuffer& buffer, 
 	const uint64_t escritos = uint64_t {nverts} * v[5].Stride();
 	PielSombras::Alta(v[5].Base48(), context.FrameNumber() + 1u, alta_buf, alta_off, escritos < alta_bytes ? escritos : alta_bytes, v[5].Stride());
 	crono.Fin(P::FAlta);
-	if (mide) crono.Suma(); // (12-09h) antes sumaba tambien las fases de los que acababan en el emulador (lista negra)
+	if (mide) {
+		if (gd) {
+			for (int f = 0; f < P::FCount; ++f) P::g_gd.fase_ns[f] += crono.ns[f];
+			++P::g_gd.fase_k;
+		} else {
+			crono.Suma();
+		}
+	}
+	if (gd) ++P::g_gd.k; // (12-09h) antes sumaba tambien las fases de los que acababan en el emulador (lista negra)
 	return true;
 }
 
@@ -1209,7 +1319,10 @@ bool PielPuraDispatch(RenderContext& context, CommandBuffer& buffer, const HW::S
 	}
 	const auto t0 = std::chrono::steady_clock::now();
 	const bool r  = PielPuraDispatchImpl(context, buffer, sh, gx, gy, gz, morph, pend);
-	if (r) {
+	if (r && PielPuraNat::PielGd()) {
+		PielPuraNat::g_gd.ns += static_cast<uint64_t>(
+		    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+	} else if (r) {
 		PielPuraNat::g_s.ns_nat += static_cast<uint64_t>(
 		    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
 		++PielPuraNat::g_s.k_nat;
