@@ -39,12 +39,8 @@ static const std::pair<const char*, const char*> kFixedEnv[] = {
     // octaves) and logs "[loop-guard] shader 35bc2895dbbfa229 tripped" if it ever happens. KYTY_WOLV_LOOP_GUARD=0 removes it.
 };
 // The shaders guarded when KYTY_WOLV_LOOP_GUARD=1 (KYTY_LOOP_GUARD_HASHES / KYTY_LOOP_GUARD_LIMIT, LoopGuard.h).
-// a27bb60b3a21db3c / 1ca15ea9516b599e (CS, BVH, devlost-4c4d2dd): their only loop walks a tree to the root,
-// "do { i = (parent[i] >> 3) & 0x7ffffff; depth++; } while (i != 0)" (buffer_load_dword idxen + v_bfe_u32 3,27 +
-// s_branch back). A tree built from bad keys has a cycle -> endless loop -> TDR. Legit depth: Morton-key LBVH
-// (380b6ffba703cef1, 96-bit keys) stays < ~200 levels; 4096 never trips on a valid tree.
-static const char* const kLoopGuardHashes = "35bc2895dbbfa229,a27bb60b3a21db3c,1ca15ea9516b599e";
-static const char* const kLoopGuardLimit  = "65536/35bc2895dbbfa229:256/a27bb60b3a21db3c:4096/1ca15ea9516b599e:4096";
+static const char* const kLoopGuardHashes = "35bc2895dbbfa229";
+static const char* const kLoopGuardLimit  = "65536/35bc2895dbbfa229:256";
 
 // Reescalador -> --trinity --pssr-upscaler <v> (+ --dlss-folder / --fsr-folder <exe>\<folder>).
 // "XeSS" and "FSR4" are the values the wolv-upscalers branch adds to Config::PssrUpscaler.
