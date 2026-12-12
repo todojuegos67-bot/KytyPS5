@@ -3244,19 +3244,10 @@ struct PipelineCache::ProgramCache {
 
 		CheckSpirvBindings(options.shader_hash, stage_name, spirv, program);
 		KYTY_PROFILER_PHASE(phases, "Shader: module create", profiler::colors::Blue300);
-		// [gpu-thread-cost] parts of AddPermutation (carga-7895b1d: 11.9 ms/f x33 at a zone entry, no split).
-		vk::ShaderModule module = nullptr;
-		{
-			const CpuCost::Phase phase_("AddPermutation::ModuleCreate");
-			module = CompileSPV(spirv, device);
-		}
+		const auto module = CompileSPV(spirv, device);
 		EXIT_IF(module == nullptr);
-		{
-			const CpuCost::Phase phase_("AddPermutation::RegisterModule");
-			PipelineRecipe::RegisterModule(module, spirv, options.stage != ShaderType::Compute);
-		}
+		PipelineRecipe::RegisterModule(module, spirv, options.stage != ShaderType::Compute);
 		if (options.stage != ShaderType::Compute) {
-			const CpuCost::Phase phase_("AddPermutation::Set3Twin");
 			RegisterBindlessSet3Twin(device, module, spirv);
 		}
 		Aftermath::NoteShader(options.shader_hash, spirv.data(), spirv.size());

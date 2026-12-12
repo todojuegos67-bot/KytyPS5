@@ -890,80 +890,6 @@ void SetTargets(const std::string& spec) {
 	std::fprintf(stderr, "[ajustes-juego] valores nuevos del menú: %s\n", spec.c_str());
 }
 
-
-namespace {
-// ---- [tex-stream] (KYTY_WOLV_TEXSTREAM_LOG=0: off) ----
-// Ghidra, eboot PPSA03671 v01.001.005 (image base 0): the late per-frame streaming job 0x04096c60 computes its budget
-// at 0x04096ce7..0x04096d3a: a = (float)clock[0x0bee5f98] * f32[0x0bee5c10]; b = (float)i32[0x0bee5c20] *
-// f32[0x0bee5c18]; budget = b < 0.085f (0x077e7154) ? 100.0f (0x077e7b64) : max(a, a / b). Init 0x040979d6..0x04097a42:
-// 0x0bee5c10 = {10.0f, 0}, 0x0bee5c18 = {0.025f, 60.0f} (double at 0x07812c80), 0x0bee5c20 = 0. 0x0bee5c20 is written
-// at 0x0409439c, 0x0bee5c38 at 0x0409489f, 0x0bee5c3c at 0x040948f0/0x04094aeb, 0x0bee5e58 (elements walked over
-// 0x0bee5e18) at 0x04084cea. Read only, never written: the renderer marks a load frame (>= 8000 dispatches) and this
-// thread logs the values every ~16 ms for 5 s, one line each time one of them changes.
-std::atomic<int64_t> g_ts_until {0};
-int64_t NowMs() {
-	return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-void TexStreamLoop() {
-	const auto start = std::chrono::steady_clock::now();
-	struct V {
-		float    c10 = 0, c14 = 0, c18 = 0, c1c = 0;
-		int32_t  c20 = 0, c38 = 0, c3c = 0, e58 = 0;
-		double   clock = 0;
-		bool operator==(const V& o) const {
-			return c10 == o.c10 && c14 == o.c14 && c18 == o.c18 && c1c == o.c1c && c20 == o.c20 && c38 == o.c38 &&
-			       c3c == o.c3c && e58 == o.e58;
-		}
-	};
-	V        last {};
-	bool     have = false;
-	uint32_t lines = 0, same = 0;
-	for (;;) {
-		const int64_t until = g_ts_until.load(std::memory_order_relaxed);
-		if (until == 0 || NowMs() > until || g_base == 0) {
-			if (have && same > 0)
-				std::fprintf(stderr, "[tex-stream] fin de ventana (%u muestras sin cambios al final)\n", same);
-			have  = false;
-			same  = 0;
-			lines = 0;
-			std::this_thread::sleep_for(std::chrono::milliseconds(50));
-			continue;
-		}
-		V v;
-		Get(g_base + 0x0bee5c10, &v.c10);
-		Get(g_base + 0x0bee5c14, &v.c14);
-		Get(g_base + 0x0bee5c18, &v.c18);
-		Get(g_base + 0x0bee5c1c, &v.c1c);
-		Get(g_base + 0x0bee5c20, &v.c20);
-		Get(g_base + 0x0bee5c38, &v.c38);
-		Get(g_base + 0x0bee5c3c, &v.c3c);
-		Get(g_base + 0x0bee5e58, &v.e58);
-		Get(g_base + 0x0bee5f98, &v.clock);
-		if (have && v == last) {
-			same++;
-		} else if (lines < 600) {
-			const float a = static_cast<float>(v.clock) * v.c10, b = static_cast<float>(v.c20) * v.c18;
-			const float budget = b < 0.085f ? 100.0f : (a > a / b ? a : a / b);
-			std::fprintf(stderr,
-			             "[tex-stream] t=%.2f c10=%g c14=%g c18=%g c1c=%g c20=%d c38=%d c3c=%d e58=%d reloj=%.5f "
-			             "presupuesto=%.3f (a=%.3f b=%.3f) igual x%u\n",
-			             std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(), v.c10, v.c14,
-			             v.c18, v.c1c, v.c20, v.c38, v.c3c, v.e58, v.clock, budget, a, b, same);
-			lines++;
-			same = 0;
-		}
-		last = v;
-		have = true;
-		std::this_thread::sleep_for(std::chrono::milliseconds(16));
-	}
-}
-
-} // namespace
-
-void NoteLoadFrame() {
-	g_ts_until.store(NowMs() + 5000, std::memory_order_relaxed);
-}
-
 void OnModuleLoaded(const char* name, uint64_t base) {
 	if (name == nullptr || std::strcmp(name, "eboot.bin") != 0) return;
 	{
@@ -971,8 +897,6 @@ void OnModuleLoaded(const char* name, uint64_t base) {
 		if (!intro.exchange(true)) {
 			g_base = base;
 			StartIntroSkip();
-			const char* ts = std::getenv("KYTY_WOLV_TEXSTREAM_LOG");
-			if (ts == nullptr || ts[0] != '0') std::thread(TexStreamLoop).detach();
 		}
 	}
 	const char* spec   = std::getenv("KYTY_GAME_SETTINGS");

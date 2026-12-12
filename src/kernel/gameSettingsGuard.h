@@ -20,8 +20,7 @@
 namespace Kernel::GameSettingsGuard {
 
 void OnModuleLoaded(const char* name, uint64_t base);
-void SetTargets(const std::string& spec);
-void NoteLoadFrame(); // renderer: a load frame (>= 8000 dispatches); [tex-stream] logs the streaming job's values for 5 s // F1 menu: new values, applied at the next pass (<= 0.2 s)
+void SetTargets(const std::string& spec); // F1 menu: new values, applied at the next pass (<= 0.2 s)
 
 } // namespace Kernel::GameSettingsGuard
 
