@@ -52,6 +52,7 @@
 #include "common/guardedCopy.h" // (12-12 lectura-rapida)
 #include "local/ab-interruptores.h"
 #include "local/ab-mem-gpu.h"
+#include "local/censo-sombras-xpr.h" // (12-12 censo-xpr)
 #include "local/mallas-puras.h"
 #include "local/parpadeo6.h"
 #include "local/piel-sombras.h"
@@ -1396,6 +1397,7 @@ bool Destino(const Cas& s, SombrasPurasDestino::Destino& d, uint32_t& capa) {
 	if (!SombrasPurasDestino::Buscar(dir, &d)) return g_dst_mot[3].fetch_add(1, std::memory_order_relaxed), false;
 	const bool ok = capa < d.capas && d.formato == static_cast<uint32_t>(VK_FORMAT_D32_SFLOAT) && d.ancho != 0 && d.alto != 0 && d.imagen != 0;
 	if (!ok) g_dst_mot[4].fetch_add(1, std::memory_order_relaxed);
+	else CensoSombrasXpr::Publicar(s.c, dir, capa); // (12-12 censo-xpr: el destino de esta cascada, para el hilo de render)
 	return ok;
 }
 
@@ -4460,3 +4462,8 @@ void Instalar() {
 }
 
 } // namespace SombrasPuras
+
+// (12-12 censo-xpr) ¿Lo dibuja GD? (uno de kPsTex; el PS nulo lo decide quien llama)
+bool SombrasPurasPsGd(uint64_t h, uint32_t dw) {
+	return SombrasPuras::TexDe(h, dw) >= 0;
+}

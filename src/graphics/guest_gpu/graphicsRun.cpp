@@ -87,6 +87,9 @@
 #include "local/ds-censo-escena.h" // (F5 pase 3, KYTY_NATIVO_PASE_ESCENA=2: censo por pase)
 #include "local/censo-nativo.h" // (censo-nativo, KYTY_CENSO_NATIVO=1: [censo-vgeo] y [censo-sombras-xpr], solo mide)
 #include "local/sombras-cascadas.h" // (sombras-lejanas, KYTY_SOMBRAS_CASCADAS=1: draws y ms por cascada del sol)
+#include "local/censo-sombras-xpr.h" // (12-12 censo-xpr, KYTY_SOMBRAS_XPR_CENSO=1)
+#include "local/piel-sombras.h"     // (12-12 censo-xpr: PielSombras::Soltar)
+#include "native/piel-pura-hecho.h"  // (12-12 censo-xpr: PielPuraResolverCacheBda)
 #include "local/sombras-xpr-medir.h" // (sombras-xpr-args, KYTY_SOMBRAS_XPR_MEDIR=1: args de los XPR de las cascadas)
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h" // (sombras-xpr-args: Buffer::Handle)
 #include "render1.h" // (render1 F0+F1)
@@ -3744,6 +3747,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 		}
 	} preamble_at_exit {pre_skips, preamble};
 	while (execution.m_buffer_stack.size() > stop_depth) {
+		if (CensoSombrasXpr::On()) CensoSombrasXpr::Paso(); // (12-12 censo-xpr: cierra el coste del XPR anterior)
 		CensoPm4::Mark(CensoPm4::KPre); // (w18)
 		pm4_clock.Next();
 		G1::WalkStep(); // (g1 NP1, KYTY_G1_PROBE: a draw packet's walk by stretch; one relaxed load when off)
@@ -3944,6 +3948,12 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 				}
 				SombrasXprMedir::t_pendientes.push_back(m);
 			}
+		}
+		// (12-12 censo-xpr, KYTY_SOMBRAS_XPR_CENSO=1: local/censo-sombras-xpr.h) Solo mide: los XPR de las cascadas por par
+		// VS/PS, args CPU/GPU, coste del sello por rango (1 de cada 8) y, desde aqui hasta el siguiente paso, el del emulador.
+		if (opcode == Pm4::IT_DRAW_INDEX_INDIRECT && CensoSombrasXpr::On() && spec == nullptr && !m_state_only && GuestGpu::IsGpuThread() &&
+		    remaining_dw >= 5) {
+			CensoXprPaquete(packet);
 		}
 		// (postnativo, KYTY_POSTNATIVO con KYTY_TECHO=1) draws / dispatches / user data del tramo PostProcessing del juego.
 		if (PostNativo::Mode() != 0 && !m_state_only && spec == nullptr) {
@@ -4748,6 +4758,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 					execution.m_buffer_stack[buffer_index].offset_dw += consumed;
 					execution.m_made_progress = true;
 					GetScheduler().CompleteDraws(Gancho2::t_last_draws); // (gancho2: gaps make it not consumed / 5)
+					CensoSombrasXpr::Tanda(Gancho2::t_last_draws); // (12-12 censo-xpr: draws de la tanda)
 					continue;
 				}
 				if (spec != nullptr) return refuse("draw: tabla");
@@ -5176,6 +5187,99 @@ void CommandProcessor::ParpadeoNoteDraws(std::span<const uint64_t> args, uint64_
 	Parpadeo::OnDraws(GetGpuResources().GetBufferCache(), CurrentBuffer(), GetScheduler(), m_renderer.GetMutex(),
 	                  m_draw_indirect_args_base_addr, args, sizeof(DrawIndexedIndirectArgs), m_index_base_addr, index_bytes,
 	                  static_cast<Parpadeo::Path>(path));
+}
+
+// (12-12 censo-xpr, KYTY_SOMBRAS_XPR_CENSO=1: local/censo-sombras-xpr.h) Un DRAW_INDEX_INDIRECT (hilo de render, sin
+// especulacion): si es de una cascada, su par VS/PS, args CPU/GPU, el sello por rango (1 de cada 8 paquetes) y el inicio
+// del tramo del emulador. No cambia nada del draw: las lecturas son de la RAM del juego y las fijaciones se sueltan aqui.
+void CommandProcessor::CensoXprPaquete(const uint32_t* packet) {
+	namespace C = CensoSombrasXpr;
+	C::Estado&     e  = C::E();
+	C::Paso(); // (lo pendiente del anterior, si el recorrido no paso por el principio del bucle)
+	const uint64_t t0 = __rdtsc();
+	C::Informe();
+	const auto& db = m_ctx.GetDepthRenderTarget();
+	const auto& dv = m_ctx.GetDepthDepthView();
+	int         c  = C::CascadaDe(db.z_read_base_addr, dv.slice_start);
+	if (c < 0) {
+		if (C::HayPublicadas() || SombrasCascadas::t_state.cur < 0 || SombrasCascadas::t_state.cur > 3) {
+			if (!C::HayPublicadas()) ++e.sin_cascada_pub;
+			return;
+		}
+		c = SombrasCascadas::t_state.cur;
+		++e.por_tramo;
+	}
+	const auto prog_hash = [&](uint64_t addr) -> std::pair<uint64_t, uint32_t> {
+		if (addr == 0) return {0, 0};
+		auto it = e.prog.find(addr);
+		if (it != e.prog.end()) return it->second;
+		uint64_t h  = 0;
+		uint32_t dw = 0;
+		if (!RenderNativo::ProgramHash(addr, h, dw)) h = 1, dw = 0;
+		e.prog.emplace(addr, std::make_pair(h, dw));
+		return {h, dw};
+	};
+	const auto& vs   = m_sh_ctx.GetVs();
+	const auto  vh   = prog_hash(vs.es_regs.data_addr);
+	const auto  ph   = prog_hash(m_sh_ctx.GetPs().ps_regs.data_addr);
+	const bool  vgd  = C::VsGd(vh.first);
+	const bool  pgd  = ph.first == 0 || SombrasPurasPsGd(ph.first, ph.second);
+	const uint64_t k = vh.first ^ (ph.first << 1u | ph.first >> 63u);
+	C::Par&        p = e.pares[k];
+	if (p.paquetes == 0) e.claves[k] = {vh.first, ph.first}, p.vs_gd = vgd, p.ps_gd = pgd;
+	++p.paquetes;
+	++e.paq;
+	++e.cas_paq[c];
+	auto&          cache = GetGpuResources().GetBufferCache();
+	const uint64_t args  = m_draw_indirect_args_base_addr + packet[1];
+	if (m_draw_indirect_args_base_addr == 0 || (args & 3u) != 0 || !GetGpuResources().IsMapped(args, 20)) {
+		++e.args_ilegibles;
+	} else if (cache.HasGpuDirtyBytes(args, 20)) {
+		++e.args_gpu;
+	} else {
+		++e.args_cpu;
+	}
+	if ((++e.muestra & 7u) == 0) { // (sello por rango: args, indices, vertices, instancia)
+		uint64_t rb[4] {}, rn[4] {};
+		rb[0] = args, rn[0] = 20;
+		rb[1] = m_index_base_addr;
+		rn[1] = uint64_t {m_index_buffer_size} * (m_index_type_and_size == 1 ? 4u : m_index_type_and_size == 2 ? 1u : 2u);
+		const uint64_t lista = (uint64_t {vs.gs_user_sgpr.value[0]} | uint64_t {vs.gs_user_sgpr.value[1]} << 32u) & 0xffffffffffffull;
+		uint64_t       l[3] {};
+		if (lista != 0 && RenderNativo::Lee(lista, l, sizeof(l))) {
+			const auto vsharp = [&](uint64_t at, uint64_t& b, uint64_t& n) {
+				uint32_t v[4] {};
+				if (at == 0 || !RenderNativo::Lee(at, v, sizeof(v))) return;
+				const uint64_t base   = v[0] | uint64_t {v[1] & 0xffffu} << 32u;
+				const uint32_t stride = (v[1] >> 16u) & 0x3fffu;
+				b = base, n = stride != 0 ? uint64_t {stride} * v[2] : v[2];
+			};
+			vsharp(l[0] & 0xffffffffffffull ? (l[0] & 0xffffffffffffull) + 0x10 : 0, rb[2], rn[2]);
+			vsharp(l[2] & 0xffffffffffffull ? (l[2] & 0xffffffffffffull) + (vh.first == 0xbdce6da36e0d4c87ull ? 0x30 : 0x10) : 0, rb[3], rn[3]);
+		}
+		++e.sello_n;
+		for (int r = 0; r < 4; ++r) {
+			if (rb[r] == 0 || rn[r] == 0) {
+				++e.sello_falta[r];
+				continue;
+			}
+			uint64_t       buf = 0, off = 0, bda = 0;
+			const uint64_t s0  = __rdtsc();
+			const bool     ok  = PielPuraResolverCacheBda(rb[r], rn[r], &buf, &off, &bda, true);
+			e.sello_t[r] += __rdtsc() - s0;
+			if (ok) {
+				++e.sello_ok[r];
+				if (bda != 0) ++e.sello_bda[r];
+				PielSombras::Soltar(buf); // (la fijacion que hizo el resolutor: el censo no se queda nada)
+			}
+		}
+	}
+	e.draws_paq = 1;
+	const uint64_t t1 = __rdtsc();
+	e.censo_t += t1 - t0;
+	e.t0 = t1; // (desde aqui hasta el siguiente paso del recorrido: el emulador; Tanda() pone los draws de la tanda)
+	// los draws se suman al cerrar (Paso): por par / cascada con los del paquete
+	e.pend_par = &p, e.pend_c = c, e.pend_vgd = vgd, e.pend_pgd = pgd;
 }
 
 // (censo-dcb0, local/censo-pm4.h Dcb0) The scope of a draw of DCB#0 a150fa: color target 0, depth, VS / PS.
@@ -6972,6 +7076,7 @@ void CommandProcessor::Flip() {
 	if (!m_state_only && DsCensoEscena::Mode() != 0) DsCensoEscena::OnFlip(); // (F5 pase 3: [censo-escena] cada 5 s)
 	if (!m_state_only) CensoNativo::OnFlip(); // (censo-nativo: [censo-sombras-xpr] cada 5 s; off: one load)
 	if (!m_state_only) SombrasCascadas::OnFlip(); // (sombras-lejanas: [sombras-cascadas] cada 300 flips; off: one load)
+	if (!m_state_only) CensoSombrasXpr::OnFlip(); // (12-12 censo-xpr: linea cada 30 s; off: one load)
 	if (!m_state_only && Spec::Current() == nullptr && Tej::Mode() != 0) Tej::OnRenderFlip(); // (tej F1c: latencia)
 	NativeFlipSync(GetGpuResources(), m_state_only);
 	RnEnvioGlue::Flip(GetScheduler(), m_state_only); // (rn-envio: fin del fotograma del que envia; apagado: una carga)
