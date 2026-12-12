@@ -86,11 +86,17 @@ public:
 	// Chunks of a command buffer (KYTY_SPECULATE=4): a state pass suspends before every `every`-th draw or dispatch that
 	// does not continue a run of indirect draws (TakeBoundary: it did); Process suspends before the packet at `at` (the
 	// next chunk's start; null: none; TakeStopReached: it did). Positions are compared by the packets they are at.
-	void SetChunking(uint32_t every) noexcept {
+	void SetChunking(uint32_t every, bool shadow = false) noexcept {
 		m_chunk_every       = every;
 		m_chunk_work        = 0;
 		m_chunk_last_opcode = 0;
+		m_chunk_shadow      = shadow && every != 0;
+		m_chunk_class       = 0;
 	}
+	// (sombras-hilo, KYTY_SOMBRAS_HILO=3) With `shadow` chunking: chunks are also cut where "depth-only draw" changes
+	// (no colour target written, depth written); a depth-only chunk is cut every `every` draws, the others are not.
+	// The class of the chunk the pass just passed (1: depth-only draws, 0: other or no draw).
+	[[nodiscard]] uint32_t ChunkClass() const noexcept { return m_chunk_class; }
 	[[nodiscard]] bool        TakeBoundary() noexcept { return std::exchange(m_at_boundary, false); }
 	void                      SetStopAt(const Pm4Execution* at) noexcept { m_stop_at = at; }
 	[[nodiscard]] bool        TakeStopReached() noexcept { return std::exchange(m_stop_reached, false); }
@@ -220,6 +226,8 @@ private:
 	const uint32_t*     m_rn_paquete = nullptr;
 	uint32_t            m_rn_dw      = 0;
 	uint32_t            m_chunk_every = 0, m_chunk_work = 0, m_chunk_last_opcode = 0;
+	uint32_t            m_chunk_class = 0;     // (sombras-hilo)
+	bool                m_chunk_shadow = false; // (sombras-hilo)
 	bool                m_at_boundary = false, m_stop_reached = false;
 	const Pm4Execution* m_stop_at = nullptr;
 	bool                m_cpuro_saltar = false; // (compute-puro: el siguiente dispatch va al camino normal)

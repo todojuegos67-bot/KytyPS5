@@ -4320,7 +4320,24 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 			                                                                       : RegsRapido::WModes].i);
 		// A state pass's chunk boundary (SetChunking): not within a run of indirect draws, which a translation takes
 		// together (the packet runs when the pass resumes, counted again).
-		if (m_chunk_every != 0 && IsChunkWork(opcode)) {
+		if (m_chunk_every != 0 && m_chunk_shadow && IsChunkWork(opcode)) {
+			// (sombras-hilo, KYTY_SOMBRAS_HILO=3) Cut where depth-only changes; only depth-only chunks by size.
+			const bool     run = opcode == Pm4::IT_DRAW_INDEX_INDIRECT && m_chunk_last_opcode == Pm4::IT_DRAW_INDEX_INDIRECT;
+			const uint32_t cls = Pm4ClassOf(opcode) == LiveCensus::Pm4Draw && m_ctx.GetRenderTargetMask() == 0 &&
+			                             m_ctx.GetDepthRenderTarget().z_write_base_addr != 0 &&
+			                             m_ctx.GetDepthControl().z_write_enable
+			                         ? 1u
+			                         : 0u;
+			if (m_chunk_work != 0 && !run &&
+			    (cls != m_chunk_class || (m_chunk_class == 1 && m_chunk_work >= m_chunk_every))) {
+				m_chunk_work          = 0;
+				m_at_boundary         = true;
+				execution.m_suspended = true;
+				return; // (m_chunk_class: still the passed chunk's, ChunkClass)
+			}
+			if (m_chunk_work == 0) m_chunk_class = cls;
+			++m_chunk_work;
+		} else if (m_chunk_every != 0 && IsChunkWork(opcode)) {
 			if (m_chunk_work >= m_chunk_every &&
 			    !(opcode == Pm4::IT_DRAW_INDEX_INDIRECT && m_chunk_last_opcode == Pm4::IT_DRAW_INDEX_INDIRECT)) {
 				m_chunk_work          = 0;

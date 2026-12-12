@@ -235,6 +235,7 @@ private:
 		Pm4Execution                      at, end;
 		bool                              last  = false;
 		bool                              taken = false;
+		bool                              worker = true; // (sombras-hilo: false = only the GPU thread, the normal way)
 		std::unique_ptr<Spec::State>      record;
 	};
 	// A submission (mode 4), until the GPU thread did it: its chunks so far and which pass gave them.

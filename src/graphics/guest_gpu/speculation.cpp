@@ -387,7 +387,8 @@ bool Speculation::StatePass(const Job& job, uint64_t which) {
 	if (job.kind != Job::Kind::Graphics) return job.kind == Job::Kind::Flip; // (a flip preparation leaves the state as it is)
 	m_state->ResetDeCe();
 	m_state->SetFlip({});
-	m_state->SetChunking(ChunkWorkSize());
+	const bool shadow_only = ParRender::ShadowOnly(); // (sombras-hilo, KYTY_SOMBRAS_HILO=3)
+	m_state->SetChunking(shadow_only ? ParRender::ShadowChunkMax : ChunkWorkSize(), shadow_only);
 	Pm4Execution execution;
 	for (;;) {
 		// A chunk from here: where it starts, and its record, which reads through the one before while that is not done.
@@ -411,6 +412,10 @@ bool Speculation::StatePass(const Job& job, uint64_t which) {
 		const bool boundary  = processed != Pm4ProcessResult::Complete && m_state->TakeBoundary();
 		chunk.end            = execution;
 		chunk.last           = !boundary;
+		if (shadow_only) { // (sombras-hilo) only the depth-only chunks go to the workers
+			chunk.worker = m_state->ChunkClass() == 1;
+			(chunk.worker ? ParRender::g_tramos_sombra : ParRender::g_tramos_otros).fetch_add(1, std::memory_order_relaxed);
+		}
 		std::lock_guard lock(m_mutex);
 		m_pass_record = nullptr;
 		// (Not followed: what is not passed is translated the normal way.)
@@ -501,7 +506,7 @@ void Speculation::AheadRun(Translator& translator) {
 				for (auto& entry: m_jobs) {
 					if (entry.pass != m_pass || entry.job.serial <= m_done_serial) continue;
 					for (uint32_t c = 0; c < entry.chunks.size() && work == nullptr; ++c)
-						if (!entry.chunks[c].taken && !Taken(entry.job.serial, c)) {
+						if (!entry.chunks[c].taken && entry.chunks[c].worker && !Taken(entry.job.serial, c)) {
 							work       = &entry;
 							work_chunk = c;
 						}
@@ -1342,6 +1347,11 @@ void Speculation::Report() {
 	            ms(m_queue_ns > m_commit_ns + m_wait_ns ? m_queue_ns - m_commit_ns - m_wait_ns : 0),
 	            ms(m_kept_ns + m_lost_ns), ms(m_kept_ns), ms(m_lost_ns), static_cast<double>(m_chunks_committed) / frames,
 	            ChunkWorkSize());
+	if (ParRender::ShadowOnly()) // (sombras-hilo, KYTY_SOMBRAS_HILO=3)
+		std::printf("[sombras-hilo] tramos solo-profundidad a los hilos %.1f/frame, tramos del hilo de render %.1f/frame "
+		            "(ahorro del hilo de render = 'translation kept' menos commit/holes/waits de esta linea)\n",
+		            static_cast<double>(ParRender::g_tramos_sombra.exchange(0, std::memory_order_relaxed)) / frames,
+		            static_cast<double>(ParRender::g_tramos_otros.exchange(0, std::memory_order_relaxed)) / frames);
 	// (par-render etapa 2, medida) The preparation by step, per frame: ms and items (ranges / images).
 	{
 		static constexpr const char* names[PrepParts] = {"cerrojo", "escritos(ObtainBuffer)", "leidos(EnsureBufferContents)",

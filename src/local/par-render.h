@@ -31,10 +31,30 @@ extern volatile std::atomic_uint32_t kyty_local_speculate_mode; // (misma linkag
 
 namespace ParRender {
 
+// (sombras-hilo, 12-12) KYTY_SOMBRAS_HILO=3 (apagado por defecto; =1 sigue siendo la medida de 12-11k, =2 retirado):
+// la traduccion paralela de siempre (modo 4) SOLO para los tramos de draws de profundidad sin color (las cascadas del
+// sol, RenderShadowCascade 0xa13650 -> 0xa13e60, XPR 0xab6080): la pasada de estado corta la DCB donde cambia "solo
+// profundidad" (CB_TARGET_MASK 0 + Z de escritura) y los trabajadores solo traducen esos tramos, cada uno en su
+// VkCommandBuffer; el resto lo traduce el hilo de render como siempre, y el envio va en el orden del juego (Commit).
+// Sin KYTY_PAR_RENDER pone 2 trabajadores. A/B en una partida: KYTY_CONVAR_AB con KYTY_PAR_RENDER_AB=1 en las ventanas.
+[[nodiscard]] inline bool ShadowOnly() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_SOMBRAS_HILO");
+		return v != nullptr && v[0] == '3' && v[1] == '\0';
+	}();
+	return on;
+}
+// Draws por tramo de sombras como mucho (un tramo mas largo se parte: dos trabajadores a la vez sobre una cascada).
+inline constexpr uint32_t ShadowChunkMax = 256;
+// (sombras-hilo) Tramos que la pasada de estado dio: de sombras (a los trabajadores) y los demas (hilo de render).
+inline std::atomic<uint64_t> g_tramos_sombra {0};
+inline std::atomic<uint64_t> g_tramos_otros {0};
+
 // Trabajadores pedidos (0: apagado). Leido una vez.
 [[nodiscard]] inline uint32_t Workers() {
 	static const uint32_t n = [] {
 		const char* v = std::getenv("KYTY_PAR_RENDER");
+		if ((v == nullptr || *v == '\0') && ShadowOnly()) return 2u;
 		if (v == nullptr || *v == '\0') return 0u;
 		const long k = std::strtol(v, nullptr, 10);
 		return k <= 0 ? 0u : k > 8 ? 8u : static_cast<uint32_t>(k);
@@ -98,6 +118,9 @@ inline void Apply(volatile std::atomic_uint32_t& mode, volatile std::atomic_uint
 	}
 	mode.store(4, std::memory_order_relaxed);
 	threads.store(n, std::memory_order_relaxed);
+	if (ShadowOnly())
+		std::printf("[sombras-hilo] KYTY_SOMBRAS_HILO=3: los tramos de draws solo-profundidad (cascadas de sombra) se "
+		            "traducen en %u hilos; el resto, en el hilo de render como siempre\n", n);
 	std::printf("[par-render] KYTY_PAR_RENDER=%u: la cola grafica se traduce en %u hilos (una DCB o trozo por hilo, cada "
 	            "uno con su VkCommandPool) y el render la envia en el orden del juego%s\n",
 	            n, n,
