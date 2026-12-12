@@ -89,12 +89,32 @@ bool Lee(T& out, uint64_t addr) {
 	return LeeN(&out, addr, sizeof(T));
 }
 thread_local uint32_t t_lect_g = 0; // (12-10m) LeeG de la entrada en curso (para el log)
-bool LeeG(void* out, uint64_t addr, uint64_t n) {
-	++t_lect_g;
-	return addr != 0 && Libs::LibKernel::Memory::NativeGuardedRead(out, reinterpret_cast<const void*>(addr), n);
-}
 uint64_t AhoraNs() {
 	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+// (12-12 escena-gd) DESGLOSE de las lecturas del ancla (hilo de render, AnclaPrep): t_ancla marca que la lectura es del
+// ancla; t_fila, que es una fila de instancia (V# con fila: la unica que podria venir de la GPU; va SIEMPRE por el camino de
+// siempre). Con KYTY_ESCENA_GD=1 (t_rap) las tablas del material (punteros, escalares, V#, T#/S#: las escribe la CPU del
+// juego) van primero DIRECTAS por las paginas del juego (Common::GuardedCopy, sin la puerta de NativeGuardedAccess ni el
+// billete de raiz11); si alguna pagina no se deja leer, ENTERA por NativeGuardedRead (mismo resultado que hoy). Es el mismo
+// arreglo que bajo el ancla de sombras (KYTY_SOMBRAS_LECTURA, 62a15a793).
+// g_lg[sitio][camino]: sitio 0 tablas, 1 filas; camino 0 directa, 1 NativeGuardedRead. g_lg_ns: ns del camino de siempre.
+thread_local bool     t_ancla = false, t_fila = false, t_rap = false;
+std::atomic<uint64_t> g_lg[2][2] {}, g_lg_ns[2] {};
+bool LeeG(void* out, uint64_t addr, uint64_t n) {
+	++t_lect_g;
+	if (addr == 0) return false;
+	if (!t_ancla) return Libs::LibKernel::Memory::NativeGuardedRead(out, reinterpret_cast<const void*>(addr), n);
+	const int si = t_fila ? 1 : 0;
+	if (t_rap && si == 0 && Common::GuardedCopy(out, reinterpret_cast<const void*>(addr), n) == 0) {
+		g_lg[0][0].fetch_add(1, std::memory_order_relaxed);
+		return true;
+	}
+	const uint64_t t0 = AhoraNs();
+	const bool     r  = Libs::LibKernel::Memory::NativeGuardedRead(out, reinterpret_cast<const void*>(addr), n);
+	g_lg[si][1].fetch_add(1, std::memory_order_relaxed);
+	g_lg_ns[si].fetch_add(AhoraNs() - t0, std::memory_order_relaxed);
+	return r;
 }
 
 // ---- motivos por los que una entrada NO podria ir al primer grupo nativo (estatica, sin piel, sin teselado, cargada) ----
@@ -1300,6 +1320,16 @@ bool LodOkAncla(const uint32_t* tw, uint64_t k, bool& lod) {
 // lm (12-11j): 0 como siempre; 1 = LIMPIO al anotar (flujos solo por direccion, sin MallasPuras ni cola); 2 = LIMPIO en el
 // ANCLA (hilo de render): todo releido, flujos resueltos en la cache del emulador (fijados en `fichas`), y cada textura
 // tiene que ser la MISMA entrada de g_tex que se anoto (la que EscenaPuraAntes acaba de transitar).
+std::atomic<uint64_t> g_ep_tex_ns {0}; // (12-12 escena-gd) ns de la parte T#/S# de Describir en el ancla
+// (12-12 escena-gd) partes del ancla: 0 programa+rango+indices (LeeN), 1 Describir VS, 2 Describir PS, 3 comparar+UBO
+std::atomic<uint64_t> g_ep_ns[4] {};
+static bool EscenaGd() { // KYTY_ESCENA_GD=1 fijo en el entorno o en una ventana de KYTY_CONVAR_AB. Apagado por defecto.
+	static const bool env = [] { const char* v = std::getenv("KYTY_ESCENA_GD"); return v != nullptr && v[0] == '1'; }();
+	if (env) return true;
+	if (!AbInterruptores::g_ready.load(std::memory_order_acquire)) return false;
+	static std::atomic<int>* const slot = AbInterruptores::Slot("KYTY_ESCENA_GD");
+	return slot->load(std::memory_order_relaxed) == 1;
+}
 bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, uint32_t* ubo, uint16_t& nubo, Dib& d, bool vs,
                Fijadas& fj, MotivoN& m, const Anim* an, uint64_t cmesh, Ctx* cxp, const EscenaPuraT::Prog* otro, int lm = 0,
                std::vector<uint64_t>* fichas = nullptr) {
@@ -1384,7 +1414,10 @@ bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, ui
 		if ((w[3] >> 23u & 1u) != 0 || (w[1] >> 31u & 1u) != 0) return m = NVsharp, false; // (ADD_TID / swizzle)
 		if (v.fila != 0) {
 			if (v.ubo + (v.bytes + 3u) / 4u > pr.ubo_dw) return m = NOtro, false;
-			if (nrec > 0 && !LeeG(&ubo[v.ubo], base, v.bytes)) return m = NVsharp, false; // (fila 0; fuera del V#: a 0)
+			t_fila = true;
+			const bool fr = nrec == 0 || LeeG(&ubo[v.ubo], base, v.bytes);
+			t_fila = false;
+			if (!fr) return m = NVsharp, false; // (fila 0; fuera del V#: a 0)
 			continue;
 		}
 		if (v.flujo >= kMaxFlujos || (base & 3u) != 0) return m = NVsharp, false;
@@ -1478,6 +1511,11 @@ bool Describir(const EscenaPuraT::Prog& pr, const uint64_t* pk, uint32_t npk, ui
 	ubo[pr.ubo_s10] = 0; // (s10: una instancia, elemento 0)
 	// T#/S# -> vista + muestreador de la cache de texturas (servicio de RnSombras::g_tex: el hilo de render las resuelve)
 	// (una lectura por puntero: los T#/S# de un material estan juntos en su tabla)
+	const uint64_t t_tx0 = t_ancla ? AhoraNs() : 0; // (12-12 escena-gd: parte T#/S#)
+	struct TxT {
+		uint64_t t0;
+		~TxT() { if (t0 != 0) g_ep_tex_ns.fetch_add(AhoraNs() - t0, std::memory_order_relaxed); }
+	} txt {t_tx0};
 	uint8_t  tb[13][1024];
 	uint32_t tlo[13], thi[13];
 	for (uint32_t p = 0; p <= pr.np; ++p) tlo[p] = ~0u, thi[p] = 0;
@@ -2619,7 +2657,14 @@ bool AnclaPrep(void* p) {
 	MotivoN m  = NOtro;
 	bool    ok = true;
 	Fijadas fj;
+	t_ancla = true, t_rap = EscenaGd();
+	struct FinAncla {
+		~FinAncla() { t_ancla = false, t_rap = false, t_fila = false; }
+	} fin_ancla;
+	uint64_t tp = AhoraNs();
+	const auto parte = [&](int i) { const uint64_t t = AhoraNs(); g_ep_ns[i].fetch_add(t - tp, std::memory_order_relaxed); tp = t; };
 	for (Dib& d: a->dib) {
+		tp = AhoraNs();
 		MisLecturas().n = 0, MisLecturas().sig = 0; // (lecturas frescas: nada de lo leido al anotar)
 		uint64_t pg[5] {};
 		if (!LeeN(pg, d.mat + 0x78 + static_cast<uint64_t>(static_cast<uint32_t>(d.pase)) * 0x38, sizeof(pg)) || pg[0] != d.vsp ||
@@ -2658,11 +2703,17 @@ bool AnclaPrep(void* p) {
 		std::memcpy(up0, d.up, 4u * d.nup);
 		const uint16_t nuv = d.nuv, nup = d.nup;
 		uint16_t       nuv2 = 0, nup2 = 0;
-		if (!Describir(PV, d.pk, d.npk, d.uv, nuv2, d, true, fj, m, nullptr, d.cmesh, nullptr, &PP, 2, &a->fichas) ||
-		    !Describir(PP, d.pk, d.npk, d.up, nup2, d, false, fj, m, nullptr, d.cmesh, nullptr, &PV, 2, &a->fichas)) {
+		parte(0); // (programa + rango + indices + ObtainBuffer de indices)
+		if (!Describir(PV, d.pk, d.npk, d.uv, nuv2, d, true, fj, m, nullptr, d.cmesh, nullptr, &PP, 2, &a->fichas)) {
 			ok = false;
 			break;
 		}
+		parte(1);
+		if (!Describir(PP, d.pk, d.npk, d.up, nup2, d, false, fj, m, nullptr, d.cmesh, nullptr, &PV, 2, &a->fichas)) {
+			ok = false;
+			break;
+		}
+		parte(2);
 		if (nuv2 != nuv || nup2 != nup) {
 			m = NOtro, ok = false;
 			break;
@@ -2699,6 +2750,7 @@ bool AnclaPrep(void* p) {
 		const VkDeviceSize ov = (4u * uint64_t {d.nuv} + 255u) & ~VkDeviceSize {255};
 		std::memcpy(d.u_cpu, d.uv, 4u * d.nuv);
 		std::memcpy(static_cast<uint8_t*>(d.u_cpu) + ov, d.up, 4u * d.nup);
+		parte(3);
 	}
 	g_ac.prep_ns.fetch_add(AhoraNs() - t0, std::memory_order_relaxed);
 	if (!ok) {
@@ -3207,6 +3259,17 @@ void InformeN() {
 				std::printf(" %012llx:%u [%d/0x%x] %llu %08x->%08x |", static_cast<unsigned long long>(e.prog.load() >> 16u), e.idx.load(), e.ptr.load(),
 				            static_cast<unsigned>(e.off.load()), U(e.n), e.val0.load(), e.val1.load());
 		std::printf("\n");
+		{ // (12-12 escena-gd) desglose del ancla por partes y lecturas (directas / camino de siempre)
+			const auto     X  = [&](const std::atomic<uint64_t>& v) { return static_cast<double>(v.load()) / 1e3 / sg; };
+			const uint64_t lt = g_lg[0][1].load(), lf = g_lg[1][1].load();
+			const double   nt = static_cast<double>(g_lg_ns[0].load()) / 1e3, nf = static_cast<double>(g_lg_ns[1].load()) / 1e3;
+			std::printf("[escena-ancla] (12-12) us por segmento, acumulado (%.0f segmentos): programa+rango+indices %.1f, Describir VS %.1f, Describir PS "
+			            "%.1f (T#/S# dentro de VS+PS %.1f), comparar+UBO %.1f | lecturas de tablas: directas %llu, camino de siempre %llu (%.1f us cada una, "
+			            "%.1f us por segmento) | filas de instancia (siempre camino de siempre) %llu (%.1f us cada una) | KYTY_ESCENA_GD %s\n",
+			            sg, X(g_ep_ns[0]), X(g_ep_ns[1]), X(g_ep_ns[2]), X(g_ep_tex_ns), X(g_ep_ns[3]), U(g_lg[0][0]), U(g_lg[0][1]),
+			            lt ? nt / static_cast<double>(lt) : 0.0, nt / sg, U(g_lg[1][1]), lf ? nf / static_cast<double>(lf) : 0.0,
+			            EscenaGd() ? "ON" : "off");
+		}
 		if (g_verif_on) {
 			std::printf("[escena-pura] (12-11j) VERIFICAR LIMPIO segmentos comparados %llu (%llu pixeles), fallidos %llu: DISTINTOS",
 			            U(g_vl_n), U(g_vl_px), U(g_vl_fallo));
