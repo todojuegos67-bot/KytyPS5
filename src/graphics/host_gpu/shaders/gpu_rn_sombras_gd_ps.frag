@@ -61,6 +61,12 @@ void main() {
 	Reg draw = Reg(pc.regs + uint64_t(reg) * 144ul);
 	const uint flags = floatBitsToUint(draw.f2.z);
 	bool mata = false;
+	// (12-12 umbral-gpu) bit 32: el umbral del tramado de LOD (tabla b2 + 4*sel) se lee AQUI por direccion (pad.zw, del bufer
+	// de la cache del emulador, el mismo que lee el PS traducido); bit 64: el bit 2 solo vale si !(umbral > 1), la decision
+	// que antes hacia la CPU (PsParams).
+	float umbral = draw.f1.w;
+	if ((flags & 32u) != 0u) umbral = uintBitsToFloat(U32(packUint2x32(uvec2(floatBitsToUint(draw.pad.z), floatBitsToUint(draw.pad.w)))).v);
+	const bool lod = (flags & 2u) != 0u && ((flags & 64u) == 0u || !(umbral > 1.0));
 	// 1 fundido
 	precise float wx = C(0x2d0) + rel.x;
 	precise float wy = C(0x2d4) + rel.y;
@@ -94,11 +100,11 @@ void main() {
 		precise float t  = r * dl;
 		mata = mata || n1 > t;
 	}
-	if ((flags & 2u) != 0u) mata = mata || n2 >= draw.f1.w;
+	if (lod) mata = mata || n2 >= umbral;
 	// (12-08f) bit 8: ead6f2482701774c compara ESTRICTO (v_cmp_gt umbral, a); los demas v_cmp_ge.
 	if ((flags & 4u) != 0u) mata = mata || ((flags & 8u) != 0u ? draw.f2.y > a : draw.f2.y >= a);
 	if ((flags & 16u) != 0u) {
-		const float a2 = n2 < draw.f1.w ? a : 0.0;
+		const float a2 = n2 < umbral ? a : 0.0;
 		mata = mata || draw.f2.y >= a2;
 	}
 	if (mata) discard;

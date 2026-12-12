@@ -244,6 +244,8 @@ constexpr const char*        kSitioNom[kSitios] = {"otro", "PS g (fundido)", "PS
                                                    "PS fila+128/uv", "PS V# [2]+0x10 (LOD)", "PS camara+0x6ac", "PS umbral b2",
                                                    "PS c0 pbase (fila)", "rango/indices", "T#"};
 inline thread_local int      t_sitio = 0;
+inline thread_local bool     t_um_omitir = false; // (12-12 umbral-gpu) PsParams no lee el umbral: deja su direccion
+inline thread_local uint64_t t_um_dir = 0, t_um_b2 = 0, t_um_bytes = 0;
 std::atomic<uint64_t>        g_si_n[kSitios] {}, g_si_lentas[kSitios] {}, g_si_ns[kSitios] {}, g_si_ns_lentas[kSitios] {};
 inline bool LeeBytes(void* out, uint64_t addr, uint64_t n) {
 	if (addr == 0) return false;
@@ -254,7 +256,7 @@ inline bool LeeBytes(void* out, uint64_t addr, uint64_t n) {
 		g_lr_directas.fetch_add(1, std::memory_order_relaxed);
 	} else {
 		if (t_rapida) g_lr_lentas.fetch_add(1, std::memory_order_relaxed);
-		lenta = true;
+		lenta = t_rapida; // (solo cuenta como lenta la que intento la directa y no pudo; fuera del ancla no se intenta)
 		ok    = Libs::LibKernel::Memory::NativeGuardedRead(out, reinterpret_cast<const void*>(addr), n);
 	}
 	const uint64_t dq = RnEnvio::AhoraNs() - q0;
@@ -1337,6 +1339,7 @@ struct Dib {
 	uint64_t     drw = 0, cmesh = 0; // (12-11g) para releer inicio/cuenta e indices en el ancla
 	uint32_t     t_ru[8] {}, t_al[8] {}; // (12-11l) T# del ruido (camara+0xa00) y del recorte leidos al anotar
 	uint64_t     gd_va = 0, gd_ia = 0;    // (12-12 F1 GPU-driven) direcciones de dispositivo de vertices / indices (0: no)
+	uint64_t     um_guest = 0, um_dev = 0; // (12-12 umbral-gpu) umbral del LOD: direccion en la RAM del juego y en la GPU
 };
 // (12-09h) Una textura (T# + S#) que muestrea algun draw de la cascada: buscada una vez por cascada, FIJADA en la cache
 // (SombrasTex::Buscar) hasta que la lista se recicla; su vista se crea al grabar.
@@ -1814,8 +1817,9 @@ bool PsParams(const PsTex& pt, const uint64_t* pk, uint64_t camblk, float* f, ui
 		if (!LeeN(pv, pk[2] + 0x10, sizeof(pv))) return t_sitio = 0, false;
 		const uint64_t pbase = pv[0] | (uint64_t {pv[1] & 0xffffu} << 32u), b2 = pv[4] | (uint64_t {pv[5] & 0xffffu} << 32u);
 		const uint32_t pstride = (pv[1] >> 16u) & 0x3fffu, st2 = (pv[5] >> 16u) & 0x3fffu;
+		const bool omite = t_um_omitir;
 		if (pstride < 36u || pv[2] == 0 || st2 == 0 || pv[6] == 0 || (t_sitio = 7, !Lee(sel, (camblk & M48) + 0x6ac)) ||
-		    4ull * sel + 4u > st2 || (t_sitio = 8, !Lee(umbral, b2 + 4ull * sel)) || (t_sitio = 9, !Lee(c0[0], pbase)) ||
+		    4ull * sel + 4u > st2 || (t_sitio = 8, !omite && !Lee(umbral, b2 + 4ull * sel)) || (t_sitio = 9, !Lee(c0[0], pbase)) ||
 		    !Lee(c0[1], pbase + 16u) || !Lee(c0[2], pbase + 32u))
 			return t_sitio = 0, false;
 		t_sitio = 0;
@@ -1826,8 +1830,11 @@ bool PsParams(const PsTex& pt, const uint64_t* pk, uint64_t camblk, float* f, ui
 		e2                = e2 + e3;
 		f[7]              = umbral;
 		f[8]              = std::sqrt(static_cast<float>(e2));
+		if (omite) t_um_dir = b2 + 4ull * sel, t_um_b2 = b2, t_um_bytes = st2;
 		if (pt.tipo == TLA || pt.tipo == TALA || pt.tipo == TAiLA) {
 			flags |= 16u, ruido = alfa = true;
+		} else if (omite) {
+			flags |= 2u | 64u, ruido = true; // (12-12 umbral-gpu: el PS decide !(umbral > 1) con el umbral leido en la GPU)
 		} else if (umbral > 1.0f) {
 			g_tex_lod_sin.fetch_add(1, std::memory_order_relaxed); // (ruido UNORM <= 1 < umbral: no descarta nada)
 		} else {
@@ -2885,6 +2892,14 @@ static bool GdPosible() { // (reservar sitio: con el entorno o si alguna ventana
 	static std::atomic<int>* const slot = AbInterruptores::Slot("KYTY_SOMBRAS_GD");
 	return slot != &AbInterruptores::g_zero;
 }
+std::atomic<uint64_t> g_um[3] {}; // (12-12 umbral-gpu) 0 por la GPU, 1 leido en el ancla (sin direccion), 2 leido al grabar (sin GD)
+static bool UmbralGpu() { // (12-12) KYTY_SOMBRAS_UMBRAL=1 en una ventana de KYTY_CONVAR_AB (o fijo en el entorno)
+	static const bool env = [] { const char* v = std::getenv("KYTY_SOMBRAS_UMBRAL"); return v != nullptr && v[0] == '1'; }();
+	if (env) return true;
+	if (!AbInterruptores::g_ready.load(std::memory_order_acquire)) return false;
+	static std::atomic<int>* const slot = AbInterruptores::Slot("KYTY_SOMBRAS_UMBRAL");
+	return slot->load(std::memory_order_relaxed) == 1;
+}
 static bool LecturaRapida() { // (12-12) KYTY_SOMBRAS_LECTURA=1 en una ventana de KYTY_CONVAR_AB (o fijo en el entorno)
 	static const bool env = [] { const char* v = std::getenv("KYTY_SOMBRAS_LECTURA"); return v != nullptr && v[0] == '1'; }();
 	if (env) return true;
@@ -2959,6 +2974,8 @@ static void InformeGd() {
 	}
 	{ // (12-12 sitios) lecturas del ancla por sitio: us por ancla, veces por ancla, lentas
 		const double an = a + av;
+		std::printf("[sombras-ancla] (12-12) umbral del LOD: por la GPU %llu, leido en el ancla (sin direccion) %llu, leido al grabar (sin GD) %llu\n",
+		            (unsigned long long) g_um[0].exchange(0), (unsigned long long) g_um[1].exchange(0), (unsigned long long) g_um[2].exchange(0));
 		std::printf("[sombras-ancla] (12-12) lecturas por sitio (us por ancla / lecturas por ancla / lentas por ancla / us de las lentas por ancla):");
 		for (int i = 0; i < kSitios; ++i) {
 			const uint64_t n = g_si_n[i].exchange(0), l = g_si_lentas[i].exchange(0), ns = g_si_ns[i].exchange(0), nl = g_si_ns_lentas[i].exchange(0);
@@ -3078,7 +3095,36 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 			float    f[12] {};
 			uint32_t fl = 0;
 			bool     ru = false, al = false;
-			if (PsParams(kPsTex[d.ps_tx], d.ps_pk, d.ps_cam, f, fl, ru, al)) {
+			t_um_omitir = gd && UmbralGpu() && d.t_base == 0 && d.v2 < 0 && d.pipe_t < 4 && g_vk.pipe_gdt[d.pipe_t] != VK_NULL_HANDLE;
+			t_um_dir    = 0;
+			const bool pok = PsParams(kPsTex[d.ps_tx], d.ps_pk, d.ps_cam, f, fl, ru, al);
+			t_um_omitir = false;
+			if (pok && t_um_dir != 0) {
+				// (12-12 umbral-gpu) la tabla del umbral por la cache del emulador (sello F3, sin ObtainBuffer si coincide):
+				// el PS nativo lo lee por direccion, como el PS traducido del juego. Sin direccion: se lee aqui (como antes).
+				uint64_t bb = 0, oo = 0, bda = 0;
+				if (PielPuraResolverCacheBda(t_um_b2, t_um_bytes, &bb, &oo, &bda, true) && bda != 0) {
+					t->fichas.push_back(bb);
+					d.um_guest = t_um_dir, d.um_dev = bda + (t_um_dir - t_um_b2);
+					g_um[0].fetch_add(1, std::memory_order_relaxed);
+				} else {
+					float u = 0.0f;
+					t_sitio = 8;
+					if (!Lee(u, t_um_dir)) {
+						g_ilegible_ancla.fetch_add(1, std::memory_order_relaxed);
+						d.vb = VK_NULL_HANDLE;
+						continue;
+					}
+					f[7] = u;
+					uint32_t fb = 0;
+					std::memcpy(&fb, &f[10], 4);
+					fb &= ~(2u | 64u);
+					if (!(u > 1.0f)) fb |= 2u;
+					std::memcpy(&f[10], &fb, 4);
+					g_um[1].fetch_add(1, std::memory_order_relaxed);
+				}
+			}
+			if (pok) {
 				const bool cambio = std::memcmp(f, &d.push[16], sizeof(f)) != 0;
 				g_ps_ancla[cambio ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
 				std::memcpy(&d.push[16], f, sizeof(f));
@@ -3278,6 +3324,15 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 				r.ia = d.gd_ia, r.va = d.gd_va, r.uva = uva, r.isz = d.isz, r.uvs = static_cast<uint32_t>(d.uvs);
 				std::memcpy(r.r, d.push, sizeof(r.r));
 				if (d.pipe_t >= 0) std::memcpy(r.f, &d.push[16], sizeof(r.f)), g_gd_ps.fetch_add(1, std::memory_order_relaxed);
+				if (d.um_dev != 0) { // (12-12 umbral-gpu) direccion del umbral en pad.zw y bit 32
+					const uint32_t lo = static_cast<uint32_t>(d.um_dev), hi = static_cast<uint32_t>(d.um_dev >> 32u);
+					std::memcpy(&r.r[14], &lo, 4);
+					std::memcpy(&r.r[15], &hi, 4);
+					uint32_t fb = 0;
+					std::memcpy(&fb, &r.f[10], 4);
+					fb |= 32u;
+					std::memcpy(&r.f[10], &fb, 4);
+				}
 				std::memcpy(static_cast<uint8_t*>(t->gd_regs.cpu) + uint64_t {k} * 144u, &r, sizeof(r));
 				if (ver_gd) { // (verificacion: uno a uno, en su sitio, con su consulta; argumentos en la ranura k)
 					const VkDrawIndirectCommand a {d.cuenta, 1, d.inicio, k};
@@ -3332,7 +3387,22 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 			const VkDeviceSize offs[2] = {d.vo, d.uvo}, pasos[2] = {12, d.uvs};
 			D.vkCmdBindVertexBuffers2(cb, 0, 2, bufs, offs, nullptr, pasos);
 			D.vkCmdBindIndexBuffer(cb, d.ib, d.io, d.isz == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
-			D.vkCmdPushConstants(cb, g_vk.layout_t, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 112, d.push);
+			if (d.um_dev != 0) { // (12-12 umbral-gpu) no fue por GD: el umbral se lee aqui y se decide como antes (CPU)
+				float    pu[28];
+				std::memcpy(pu, d.push, sizeof(pu));
+				float    u  = 0.0f;
+				uint32_t fb = 0;
+				(void)Lee(u, d.um_guest);
+				std::memcpy(&fb, &pu[26], 4);
+				fb &= ~(2u | 64u);
+				if (!(u > 1.0f)) fb |= 2u;
+				std::memcpy(&pu[26], &fb, 4);
+				pu[23] = u;
+				g_um[2].fetch_add(1, std::memory_order_relaxed);
+				D.vkCmdPushConstants(cb, g_vk.layout_t, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 112, pu);
+			} else {
+				D.vkCmdPushConstants(cb, g_vk.layout_t, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 112, d.push);
+			}
 		}
 		if (vq != UINT32_MAX) Ver::Antes(cb, d, vq + static_cast<uint32_t>(i));
 		D.vkCmdDrawIndexed(cb, d.cuenta, 1, d.inicio, 0, 0);
