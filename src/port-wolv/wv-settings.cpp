@@ -49,23 +49,9 @@ static const std::pair<const char*, const char*> kFixedEnv[] = {
 // atras sin limite. Si una bandera no se escribe nunca (fuera del rango ligado -> lectura 0, o no limpiada) la ola
 // gira para siempre -> TDR. Con el tope sale con lo leido (prefijo de ese fotograma incorrecto, sin cuelgue).
 // Legitimo: la espera a un predecesor son cientos de sondeos; 16384 no salta en partida normal.
-// Topes (12/12, TDR c101800 con a27bb60b ya saltando): el tope es por invocacion, pero cada vuelta es una carga
-// dependiente; 4096 x todos los hilos x 11 dispatches + 16384 sondeos en el look-back suman segundos -> TDR igual.
-// Cadena = constructor BVH de PSR (libreria de ray tracing de Sony, eboot: psr_single_pass_scan_uint32,
-// psr_morton_build_qbvh_hierarchy_*, psr_collapse_to_qbvh_*; pases RayTracingUpdate 0x3ee7640 /
-// RayTracingLateBVHRefit 0x3ee8280). 380b6ffb es Karras con claves de 96 bits: en un arbol valido el prefijo comun
-// crece estrictamente hacia abajo -> profundidad <= 97, asi que 128 no salta nunca con datos buenos.
-// 380b6ffb: 3 busquedas (exponencial + 2 binarias) <= ~32 vueltas cada una; la exponencial no termina si s22
-// desborda a 0 (cuenta basura) -> 256. 7e7bc09f: espera legitima = trabajo de un bloque anterior (cientos) -> 1024.
-static const char* const kLoopGuardHashes =
-    "35bc2895dbbfa229,a27bb60b3a21db3c,1ca15ea9516b599e,7e7bc09f4cadad5d,380b6ffba703cef1";
-static const char* const kLoopGuardLimit = "65536/35bc2895dbbfa229:256/a27bb60b3a21db3c:128/1ca15ea9516b599e:128/"
-                                           "7e7bc09f4cadad5d:1024/380b6ffba703cef1:256";
-// KYTY_WOLV_SKIP_LBVH_CHAIN=1 (apagado por defecto): no ejecuta la cadena del BVH (limpieza, scan, sort, LBVH,
-// colapso). El ray tracing (reflejos/sombras/RTAO) traza contra lo que quede en ese bufer (arbol del fotograma
-// anterior o vacio): reflejos RT ausentes o desfasados, sin cuelgue por recorrer un arbol roto.
-static const char* const kLbvhChain =
-    "4e71522e8bee1279,7e7bc09f4cadad5d,fb5ee753d43f3f0b,380b6ffba703cef1,a27bb60b3a21db3c,1ca15ea9516b599e";
+static const char* const kLoopGuardHashes = "35bc2895dbbfa229,a27bb60b3a21db3c,1ca15ea9516b599e,7e7bc09f4cadad5d";
+static const char* const kLoopGuardLimit =
+    "65536/35bc2895dbbfa229:256/a27bb60b3a21db3c:4096/1ca15ea9516b599e:4096/7e7bc09f4cadad5d:16384";
 
 // Reescalador -> --trinity --pssr-upscaler <v> (+ --dlss-folder / --fsr-folder <exe>\<folder>).
 // "XeSS" and "FSR4" are the values the wolv-upscalers branch adds to Config::PssrUpscaler.
@@ -376,11 +362,7 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 	for (const char* a: kFixedArgs) arg(a);
 	if (pc.amd_cpu) arg("--amd-cpu");
 	arg("--skip-shaders");
-	if (const char* c = std::getenv("KYTY_WOLV_SKIP_LBVH_CHAIN"); c != nullptr && c[0] == '1') {
-		arg(std::string(kSkipShaders) + "," + kLbvhChain);
-	} else {
-		arg(kSkipShaders);
-	}
+	arg(kSkipShaders);
 	for (const auto& [k, v]: kFixedEnv) env(k, v);
 	// Hilos del juego esperando a la GPU: un readback del juego cuya ventana de 4 MiB tiene un writer aun en marcha
 	// (aunque no escriba la pagina leida) se descargaba en la cola principal, detras de TODO lo grabado (logs 10/12:
