@@ -37,8 +37,9 @@ namespace RunPrep {
 bool Enabled() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_RENDER_MT");
-		// On by default (0 differences verified in game); KYTY_RENDER_MT=0 turns it off.
-		return (value == nullptr || (value[0] >= '1' && value[0] <= '9')) && DrawPrep::Enabled() &&
+		// OFF by default again (2026-12-12): GPU hangs at load appeared once it was on by default
+		// (f181f59); dd8538f (off) never hangs. KYTY_RENDER_MT=1 turns it on.
+		return (value != nullptr && value[0] >= '1' && value[0] <= '9') && DrawPrep::Enabled() &&
 		       DispatchRunsEnabled();
 	}();
 	return enabled;
