@@ -282,6 +282,57 @@ static bool IsSpinPacerShader(uint64_t va) {
 	return pacer;
 }
 
+// KYTY_EMPTY_CS_SKIP (on by default; =0 turns it off): a compute program whose first instruction
+// (after s_inst_prefetch / s_nop) is s_endpgm runs no instruction: it reads and writes nothing, so
+// leaving its dispatch out is identical by construction. Wolverine dispatches one (eboot 0x90985f200,
+// the code is the single dword 0xbf810000) ~880 times a frame when entering a zone, once per object
+// of its GPU-driven batch; each cost the render thread SRT refresh + bindings + record (~38 us).
+// The code is read at every dispatch (4 dwords), so a reused shader address is never stale.
+// Barriers and events are separate PM4 packets and are kept. [fastdisp] every 5 s.
+static bool EmptyCsSkipOn() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_EMPTY_CS_SKIP");
+		return v == nullptr || v[0] != '0';
+	}();
+	return on;
+}
+
+static bool IsEmptyComputeProgram(uint64_t va) {
+	if (va == 0 || !EmptyCsSkipOn()) {
+		return false;
+	}
+	const auto* code  = reinterpret_cast<const volatile uint32_t*>(va);
+	bool        empty = false;
+	for (uint32_t i = 0; i < 4; i++) {
+		const uint32_t w = code[i];
+		if (w == 0xbf810000u) { // s_endpgm
+			empty = true;
+			break;
+		}
+		if ((w & 0xffff0000u) == 0xbfa00000u || (w & 0xffff0000u) == 0xbf800000u) { // s_inst_prefetch, s_nop
+			continue;
+		}
+		break;
+	}
+	if (empty) {
+		static std::atomic<uint64_t> skipped {0};
+		static std::atomic<int64_t>  last {0};
+		skipped.fetch_add(1, std::memory_order_relaxed);
+		const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+		                        std::chrono::steady_clock::now().time_since_epoch())
+		                        .count();
+		int64_t prev = last.load(std::memory_order_relaxed);
+		if (prev == 0) {
+			last.compare_exchange_strong(prev, now);
+		} else if (now - prev >= 5 && last.compare_exchange_strong(prev, now)) {
+			const uint64_t n = skipped.exchange(0, std::memory_order_relaxed);
+			std::fprintf(stderr, "[fastdisp] saltados/s %.0f (programas vacios s_endpgm, KYTY_EMPTY_CS_SKIP)\n",
+			             static_cast<double>(n) / static_cast<double>(now - prev));
+		}
+	}
+	return empty;
+}
+
 // KYTY_LOG_SKIPPED_DISPATCHES=<n>: log the first n dispatches of compute shaders that gave up,
 // with their user data, to see which guest buffers they would have written.
 static bool EarlyDispatchSkip() {
@@ -1633,6 +1684,10 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	// The skip list's ray-tracing dispatches are most of this title's dispatches in the jungle
 	// (~2,600 skip-list lookups a frame); drop them before preparing their inputs and program.
 	// KYTY_EARLY_DISPATCH_SKIP=0 drops them in ProgramCache::Get as before.
+	if (IsEmptyComputeProgram(sh_ctx.GetCs().cs_regs.data_addr)) {
+		ResetBindings();
+		return;
+	}
 	if (EarlyDispatchSkip() && PipelineCache::IsSkipListed(sh_ctx.GetCs().cs_regs.data_addr)) {
 		Profiler::Add(Profiler::Counter::SkippedSkipList);
 		ResetBindings();
@@ -2503,6 +2558,10 @@ void RenderExecutor::QueueDispatchDirect(uint64_t submit_id, const HW::ComputeSh
 		QueueRunPostOnly(0);
 		return;
 	}
+	if (IsEmptyComputeProgram(cs_regs.cs_regs.data_addr)) {
+		ResetBindings();
+		return;
+	}
 	if (EarlyDispatchSkip() && PipelineCache::IsSkipListed(cs_regs.cs_regs.data_addr)) {
 		Profiler::Add(Profiler::Counter::SkippedSkipList);
 		QueueRunPostOnly(cs_regs.cs_regs.data_addr);
@@ -2592,6 +2651,10 @@ void RenderExecutor::QueueDispatchIndirect(uint64_t submit_id, const HW::Compute
 	EXIT_IF(args_addr == 0 || (args_addr & 3u) != 0);
 	if (cs_regs.cs_regs.data_addr == 0) {
 		QueueRunPostOnly(0);
+		return;
+	}
+	if (IsEmptyComputeProgram(cs_regs.cs_regs.data_addr)) {
+		ResetBindings();
 		return;
 	}
 	if (EarlyDispatchSkip() && PipelineCache::IsSkipListed(cs_regs.cs_regs.data_addr)) {
@@ -2737,6 +2800,10 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	}
 	if (ReuseProbe::Enabled()) {
 		ReuseProbe::NoteDispatch(buffer.GetShaders(), 0, 0, 0, args_addr);
+	}
+	if (IsEmptyComputeProgram(cs_regs.cs_regs.data_addr)) {
+		ResetBindings();
+		return;
 	}
 	if (EarlyDispatchSkip() && PipelineCache::IsSkipListed(cs_regs.cs_regs.data_addr)) {
 		Profiler::Add(Profiler::Counter::SkippedSkipList);
