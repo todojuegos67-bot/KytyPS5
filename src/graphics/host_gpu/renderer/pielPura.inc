@@ -614,11 +614,12 @@ struct Ent {
 	Common::SlotId id {};
 	VkBuffer       vk  = VK_NULL_HANDLE;
 	uint64_t       off = 0, bda = 0, epoca = 0, cpu = 0;
+	bool           malla = false; // (F3c) bufer de MALLA-NATIVA/MallasPuras: vale mientras MallaNativa::Get().epoch no se mueva
 };
 inline std::unordered_map<uint64_t, Ent> g_tabla; // clave = base ^ (bytes << 40)
-inline std::atomic<uint64_t>             g_mot[8] {}; // (F3b: 5 no registrado, 6 epoca no probable, 7 CPU sucia)
+inline std::atomic<uint64_t>             g_mot[10] {}; // (F3b: 5 no registrado, 6 epoca no probable, 7 CPU sucia; F3c: 8 malla con la epoca movida, 9 selladas de malla)
 } // namespace PielSello
-uint64_t PielPuraSelloMotivo(int i) { return i >= 0 && i < 8 ? PielSello::g_mot[i].load(std::memory_order_relaxed) : 0; }
+uint64_t PielPuraSelloMotivo(int i) { return i >= 0 && i < 10 ? PielSello::g_mot[i].load(std::memory_order_relaxed) : 0; }
 // (12-12 F1 GPU-driven) igual, y ademas la direccion de dispositivo del rango (0 si ese bufer de la cache no tiene
 // SHADER_DEVICE_ADDRESS: entonces ese draw sigue por el camino de siempre).
 bool PielPuraResolverCacheBda(uint64_t base, uint64_t bytes, uint64_t* buf, uint64_t* off, uint64_t* bda, bool sello) {
@@ -637,7 +638,8 @@ bool PielPuraResolverCacheBda(uint64_t base, uint64_t bytes, uint64_t* buf, uint
 		int  m  = 1;
 		if (it != S::g_tabla.end()) {
 			ent = &it->second;
-			if (cache.RegisteredSince(base, bytes, ent->epoca)) m = 2;
+			if (ent->malla) m = ::MallaNativa::Get().epoch.load(std::memory_order_acquire) == ent->epoca ? 0 : 8;
+			else if (cache.RegisteredSince(base, bytes, ent->epoca)) m = 2;
 			else if (bool ok = false; cache.CpuModificationEpochProbada(base, bytes, &ok) != ent->cpu || !ok || cache.IsRegionCpuModified(base, bytes)) m = 3;
 			else if (!cache.TouchLiveBuffer(ent->id, vk::Buffer(ent->vk), base, bytes) || cache.GetBufferIfLive(ent->id) == nullptr) m = 4;
 			else m = 0;
@@ -665,8 +667,27 @@ bool PielPuraResolverCacheBda(uint64_t base, uint64_t bytes, uint64_t* buf, uint
 			Buffer* const        rb = id ? cache.GetBufferIfLive(id) : nullptr;
 			bool                 probada = false;
 			const uint64_t       cpu     = rb == ob ? cache.CpuModificationEpochProbada(base, bytes, &probada) : 0;
-			const int            no      = rb != ob ? 5 : !probada ? 6 : cache.IsRegionCpuModified(base, bytes) ? 7 : -1;
-			if (no < 0) {
+			int                  no      = rb != ob ? 5 : !probada ? 6 : cache.IsRegionCpuModified(base, bytes) ? 7 : -1;
+			if (no == 5 && ::MallaNativa::On() && ::MallaNativa::PurasOn()) {
+				// (F3c) No es de la cache: es el VkBuffer del bloque de malla (ObtainBuffer -> MallaNativa::Lookup). Con
+				// MALLAS-PURAS su contenido no cambia (Ghidra: ningun escritor de CPU tras 0xaa06a0; baja en 0xaa1d10) y el
+				// VkBuffer vive mientras `epoch` no se mueva (toda baja de VkBuffer o de bloque la mueve: Bury/EraseLocked).
+				// Se comprueba que el bloque que cubre el rango sea ESE bufer (LeerListo, con su fijacion, que se suelta).
+				const uint64_t ep  = ::MallaNativa::Get().epoch.load(std::memory_order_acquire);
+				uint64_t       plo = 0;
+				void* const    g   = ::MallaNativa::LeerListo(base, bytes, &plo);
+				if (g != nullptr) ::MallaNativa::Soltar(g);
+				if (g == static_cast<void*>(ob) && base - plo == ooff) {
+					if (S::g_tabla.size() > 262144u) S::g_tabla.clear();
+					S::Ent e {};
+					e.vk = vb, e.off = ooff, e.bda = bda != nullptr ? *bda : 0, e.epoca = ep, e.malla = true;
+					S::g_tabla[clave] = e;
+					S::g_mot[9].fetch_add(1, std::memory_order_relaxed);
+					no = -2;
+				}
+			}
+			if (no == -2) {
+			} else if (no < 0) {
 				if (S::g_tabla.size() > 262144u) S::g_tabla.clear();
 				S::g_tabla[clave] = {id, vb, ooff, bda != nullptr ? *bda : 0, cache.RegistrationEpoch(), cpu};
 			} else {

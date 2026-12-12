@@ -2886,14 +2886,15 @@ static void InformeGd() {
 	            static_cast<unsigned long long>(g_gd_cand.exchange(0)), static_cast<unsigned long long>(g_gd_ps.exchange(0)),
 	            static_cast<unsigned long long>(g_gd_sin_anillo.exchange(0)));
 	{ // (12-12 F3) sello: acumulados desde el arranque
-		uint64_t m[8];
-		for (int i = 0; i < 8; ++i) m[i] = PielPuraSelloMotivo(i);
-		const double tot = static_cast<double>(m[0] + m[1] + m[2] + m[3] + m[4]);
+		uint64_t m[10];
+		for (int i = 0; i < 10; ++i) m[i] = PielPuraSelloMotivo(i);
+		const double tot = static_cast<double>(m[0] + m[1] + m[2] + m[3] + m[4] + m[8]);
 		std::printf("[sombras-gd] (12-12 F3) sello (sin ObtainBuffer): ACIERTOS %llu (%.1f %%) | fallos: nuevo %llu, registro/borrado %llu, CPU "
-		            "escribio %llu, bufer muerto/distinto %llu | no sellado: bufer no registrado %llu, epoca de CPU no probable %llu, CPU sucia %llu\n",
+		            "escribio %llu, bufer muerto/distinto %llu, malla con la epoca movida %llu | selladas de malla %llu | no sellado: bufer no registrado %llu, "
+		            "epoca de CPU no probable %llu, CPU sucia %llu\n",
 		            (unsigned long long) m[0], tot > 0 ? 100.0 * static_cast<double>(m[0]) / tot : 0.0, (unsigned long long) m[1],
-		            (unsigned long long) m[2], (unsigned long long) m[3], (unsigned long long) m[4], (unsigned long long) m[5],
-		            (unsigned long long) m[6], (unsigned long long) m[7]);
+		            (unsigned long long) m[2], (unsigned long long) m[3], (unsigned long long) m[4], (unsigned long long) m[8],
+		            (unsigned long long) m[9], (unsigned long long) m[5], (unsigned long long) m[6], (unsigned long long) m[7]);
 	}
 	for (int c = 0; c < 4; ++c) g_f0_pipes[c].store(0), g_f0_listas[c].store(0);
 	std::fflush(stdout);
