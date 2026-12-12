@@ -543,6 +543,33 @@ private:
 			}
 			if (!split.empty()) std::fprintf(stderr, "[pass-split]%s\n", split.c_str());
 		}
+		{
+			// [chars]: what the characters cost the render thread (CPU) and the GPU per frame, to
+			// compare scenes with few and many enemies. Skinning = every pass whose marker has
+			// "Skinn" (Early/Late Skinning, ModelStrandSkinning, and their per-shader splits);
+			// shadows = ModelShadowCaster*; gbuffer = ModelGBuffer*. n = pass entries per frame.
+			// Measure only.
+			struct Sum {
+				double cpu = 0, gpu = 0, n = 0;
+			} skin, shadow, gbuffer;
+			for (const auto& e: list) {
+				const std::string name = Name(e.first);
+				Sum*              sum  = name.find("Skinn") != std::string::npos                ? &skin
+				                         : name.rfind("ModelShadowCaster", 0) == 0               ? &shadow
+				                         : name.rfind("ModelGBuffer", 0) == 0                    ? &gbuffer
+				                                                                                  : nullptr;
+				if (sum == nullptr) continue;
+				sum->cpu += static_cast<double>(e.second.cpu_ns) / 1e6 / frames;
+				sum->gpu += static_cast<double>(e.second.gpu_ns) / 1e6 / frames;
+				sum->n += static_cast<double>(e.second.count) / frames;
+			}
+			std::fprintf(stderr,
+			             "[chars] skinning n%.1f/f: hilo de render %.2f ms/f, GPU %.2f ms/f | sombras de modelos "
+			             "n%.1f/f: %.2f ms/f, GPU %.2f | gbuffer de modelos n%.1f/f: %.2f ms/f, GPU %.2f | total "
+			             "personajes/modelos hilo de render %.2f ms/f\n",
+			             skin.n, skin.cpu, skin.gpu, shadow.n, shadow.cpu, shadow.gpu, gbuffer.n, gbuffer.cpu,
+			             gbuffer.gpu, skin.cpu + shadow.cpu + gbuffer.cpu);
+		}
 		std::fprintf(stderr,
 		             "[pass-cost] %.1f s, %.0f frames (%.1f fps), markers %.1f/f, passes %zu: GPU %.2f ms/f "
 		             "(%llu timed, %llu untimed), CPU %.2f ms/f | GPU top:%s | CPU top:%s\n",
