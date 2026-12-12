@@ -117,7 +117,7 @@ struct Settings {
 	std::string image[kImageRowCount] = {"alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto",
 	                                     "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto"}; // kImageRows[i].key
 	std::string res3d         = "2160";  // resolucion_3d ([Imagen]): set by the mode, own row in Personalizado
-	bool        raytracing    = true;    // ray_tracing: the game's option 80 (VisualAdvancedRayTracingEnabled)
+	bool        raytracing    = false;   // ray_tracing: the game's option 80 (VisualAdvancedRayTracingEnabled)
 	std::string output_res    = "auto";  // resolucion_salida: --output-resolution
 	std::string internal_res  = "auto";  // resolucion_interna ([Imagen]): the game's display buffers (KYTY_WOLV_DISPLAY_WH); auto = the mode's target
 	std::string vblank        = "120";   // vblank: --vblank-frequency
