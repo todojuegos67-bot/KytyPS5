@@ -85,7 +85,6 @@ struct Binding {
 };
 
 constexpr int              MOUSE_POLL_INTERVAL_MS = 33;
-constexpr uint64_t         CURSOR_IDLE_HIDE_MS    = 2000;
 constexpr std::string_view MOUSE_SENSITIVITY      = "MouseSensitivity=";
 
 struct MouseJoystickState {
@@ -96,7 +95,6 @@ struct MouseJoystickState {
 
 MouseJoystickState g_mouse;
 SDL_Window*        g_mouse_window   = nullptr;
-uint64_t           g_cursor_hide_at = 0;
 
 #ifdef _WIN32
 UINT g_diagnostic_key_message = 0;
@@ -488,24 +486,6 @@ int PollMouse(uint64_t now_ms) {
 	return MOUSE_POLL_INTERVAL_MS;
 }
 
-bool IsCursorActivity(const SDL_Event& event) {
-	SDL_MouseID which;
-	switch (event.type) {
-		case SDL_EVENT_MOUSE_MOTION:
-			if (event.motion.xrel == 0.0f && event.motion.yrel == 0.0f) {
-				return false;
-			}
-			which = event.motion.which;
-			break;
-		case SDL_EVENT_MOUSE_BUTTON_DOWN:
-		case SDL_EVENT_MOUSE_BUTTON_UP: which = event.button.which; break;
-		case SDL_EVENT_MOUSE_WHEEL: which = event.wheel.which; break;
-		default: return false;
-	}
-	return which != SDL_TOUCH_MOUSEID && which != SDL_PEN_MOUSEID;
-}
-
-
 // ---------------------------------------------------------------------------------------------------------------------
 // (kbm) Keyboard and mouse play, PC action-game layout (KYTY_WOLV_KBM, on by default; =0 = the emulator's old keys).
 // Keys and mouse buttons press the virtual pad's buttons; WASD is the left stick; the mouse turns the camera through the
@@ -727,6 +707,39 @@ void KbmSetCapture(SDL_Window* window, bool on) {
 	}
 }
 
+// Cursor policy: hidden whenever the game is being played; shown only while a port menu/overlay (F1, rebinding)
+// is open or the window has no focus. Re-checked on every loop, so alt-tab, F2 and menu close fix it at once.
+bool PortMenuOpen() {
+	if (InputDevice::g_rebinding.load(std::memory_order_relaxed)) return true;
+	return PortHooks::g_hooks != nullptr && PortHooks::g_hooks->visible != nullptr && PortHooks::g_hooks->visible();
+}
+
+void ApplyCursorPolicy(bool force) {
+	if (g_mouse_window == nullptr) return;
+	const bool want = PortMenuOpen() || SDL_GetKeyboardFocus() != g_mouse_window;
+	if (!force && SDL_CursorVisible() == want) return;
+	if (want) {
+		SDL_ShowCursor();
+	} else {
+		SDL_HideCursor();
+	}
+}
+
+bool IsCursorResetEvent(const SDL_Event& e) {
+	switch (e.type) {
+		case SDL_EVENT_WINDOW_FOCUS_GAINED:
+		case SDL_EVENT_WINDOW_FOCUS_LOST:
+		case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+		case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+		case SDL_EVENT_WINDOW_MOUSE_ENTER:
+		case SDL_EVENT_WINDOW_RESIZED:
+		case SDL_EVENT_WINDOW_SHOWN:
+		case SDL_EVENT_WINDOW_RESTORED:
+		case SDL_EVENT_WINDOW_DISPLAY_CHANGED: return true;
+		default: return false;
+	}
+}
+
 } // namespace
 
 void HostInputInit(SDL_Window* window) {
@@ -740,9 +753,7 @@ void HostInputInit(SDL_Window* window) {
 	if (const char* v = std::getenv("KYTY_WOLV_KEYMAP"); v != nullptr) InputDevice::SetMap(v);
 	LOGF("(kbm) keyboard/mouse %s\n", KbmOn() ? "on (WASD, mouse camera)" : "off (KYTY_WOLV_KBM=0)");
 	StartAutoInput();
-	if (Config::HideCursorEnabled()) {
-		g_cursor_hide_at = SDL_GetTicks() + CURSOR_IDLE_HIDE_MS;
-	}
+	ApplyCursorPolicy(true);
 #ifdef _WIN32
 	// Opt-in local automation follows the normal key mapping without stealing focus.
 	const char* diagnostic_input = std::getenv("KYTY_DIAGNOSTIC_INPUT");
@@ -768,10 +779,7 @@ void HostInputShutdown() {
 		g_mouse = {};
 	}
 	g_mouse_window   = nullptr;
-	g_cursor_hide_at = 0;
-	if (Config::HideCursorEnabled()) {
-		SDL_ShowCursor();
-	}
+	SDL_ShowCursor();
 }
 
 void HostInputKey(int key_code, bool down) {
@@ -844,7 +852,16 @@ void HostInputMouseMotion(float dx, float dy) {
 	}
 }
 
+static bool HostInputWaitEventImpl(SDL_Event* event);
+
 bool HostInputWaitEvent(SDL_Event* event) {
+	ApplyCursorPolicy(false);
+	const bool has_event = HostInputWaitEventImpl(event);
+	ApplyCursorPolicy(has_event && IsCursorResetEvent(*event));
+	return has_event;
+}
+
+static bool HostInputWaitEventImpl(SDL_Event* event) {
 	if (KbmOn() || g_kbm.captured) {
 		const bool want = KbmWantCapture(g_mouse_window) && !g_mouse.enabled;
 		KbmSetCapture(g_mouse_window, want);
@@ -886,25 +903,9 @@ bool HostInputWaitEvent(SDL_Event* event) {
 		timeout = PollMouse(SDL_GetTicks());
 	}
 
-	if (g_cursor_hide_at != 0) {
-		const auto now_ms = SDL_GetTicks();
-		const int  cursor_timeout =
-		    now_ms < g_cursor_hide_at ? static_cast<int>(g_cursor_hide_at - now_ms) : 0;
-		timeout = timeout < 0 ? cursor_timeout : std::min(timeout, cursor_timeout);
-	}
+	// Port menus can open without an event reaching here: wake up to re-check the cursor.
+	timeout = timeout < 0 ? 250 : std::min(timeout, 250);
 	const bool has_event = SDL_WaitEventTimeout(event, timeout);
-
-	if (Config::HideCursorEnabled()) {
-		const auto now_ms = SDL_GetTicks();
-		if (has_event && !g_mouse.enabled && IsCursorActivity(*event) &&
-		    SDL_GetWindowFromEvent(event) == g_mouse_window) {
-			SDL_ShowCursor();
-			g_cursor_hide_at = now_ms + CURSOR_IDLE_HIDE_MS;
-		} else if (g_cursor_hide_at != 0 && now_ms >= g_cursor_hide_at) {
-			SDL_HideCursor();
-			g_cursor_hide_at = 0;
-		}
-	}
 
 	if (has_event && event->type == SDL_EVENT_WINDOW_FOCUS_LOST &&
 	    event->window.windowID == SDL_GetWindowID(g_mouse_window)) {
