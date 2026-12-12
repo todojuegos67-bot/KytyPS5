@@ -116,8 +116,6 @@ std::filesystem::path GetRealFilename(const std::string& mounted_file_name); // 
 
 namespace Libs::Graphics {
 
-extern thread_local uint32_t g_srt_readback_site; // bufferCache.cpp ([srt-wait] desglose)
-
 namespace {
 // v440 M3: set by the PipelineCache from the device (GraphicContext::ray_tracing_pipeline_enabled).
 std::atomic<bool> g_rt_callables_device {false};
@@ -191,65 +189,6 @@ bool                  ReadShaderGuestMemoryRaw(void* userdata, uint64_t address,
 // often a program's refresh repeats the inputs of its previous one (same user data and, for
 // compute, workgroup counts), how much walk time those repeats cost, and how much guest memory a
 // walk reads (read_memory calls and bytes, pages mapped for direct reads). [srt-repeat] every 5 s.
-// KYTY_SRT_SKIP_UNCHANGED=1 (off by default): Program::SrtRefresh keeps the last walk's
-// resources when the program's user data, base and workgroup counts are the same and every page
-// that walk read is still write-protected, GPU-clean and at the same tracker version
-// (LibKernel::Memory::StablePageVersion): the walk would read the same bytes. A walk that read
-// an untracked page, peeked a GPU dword, was refused a read, deferred or left GPU fills is not
-// kept. [srt-skip] every 5 s: refreshes skipped / walked / not kept.
-static bool SrtSkipUnchanged() {
-	static const bool on = [] {
-		const char* v = std::getenv("KYTY_SRT_SKIP_UNCHANGED");
-		return v != nullptr && v[0] == '1';
-	}();
-	return on;
-}
-struct SrtSkipCapture {
-	bool                                       on  = false;
-	bool                                       bad = false;
-	std::vector<uint64_t>                      pages;
-	bool (*read)(void*, uint64_t, std::span<uint32_t>)      = nullptr;
-	bool (*spec_read)(void*, uint64_t, std::span<uint32_t>) = nullptr;
-	const uint8_t* (*map)(void*, uint64_t)                  = nullptr;
-	uint32_t (*peek)(uint64_t)                              = nullptr;
-	void NoteRange(uint64_t address, uint64_t bytes) {
-		if (bytes == 0) {
-			return;
-		}
-		for (uint64_t page = address & ~uint64_t {4095}; page < address + bytes; page += 4096) {
-			if (std::find(pages.begin(), pages.end(), page) == pages.end()) {
-				if (pages.size() >= 64) {
-					bad = true;
-					return;
-				}
-				pages.push_back(page);
-			}
-		}
-	}
-};
-static thread_local SrtSkipCapture t_srt_skip;
-static std::atomic<uint64_t> g_srt_skip_hits {0}, g_srt_skip_walks {0}, g_srt_skip_unkept {0};
-static void SrtSkipReport() {
-	static std::atomic<int64_t> last {0};
-	const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
-	                        std::chrono::steady_clock::now().time_since_epoch())
-	                        .count();
-	int64_t prev = last.load(std::memory_order_relaxed);
-	if (prev == 0) {
-		last.compare_exchange_strong(prev, now);
-		return;
-	}
-	if (now - prev < 5000 || !last.compare_exchange_strong(prev, now)) {
-		return;
-	}
-	const double secs = static_cast<double>(now - prev) / 1000.0;
-	std::fprintf(stderr, "[srt-skip] %.1fs: skipped %.0f/s walked %.0f/s (not kept %.0f/s)\n", secs,
-	             static_cast<double>(g_srt_skip_hits.exchange(0)) / secs,
-	             static_cast<double>(g_srt_skip_walks.exchange(0)) / secs,
-	             static_cast<double>(g_srt_skip_unkept.exchange(0)) / secs);
-	std::fflush(stderr);
-}
-
 static bool SrtRepeatStats() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_SRT_REPEAT_STATS");
@@ -1102,7 +1041,6 @@ bool SrtEarlyRead(uint64_t address, std::span<uint32_t> values) {
 		t_srt_defer_tick = std::max(t_srt_defer_tick, wait_tick);
 		t_srt_defer_reads++;
 		t_srt_early_wait = true;
-		g_srt_readback_site |= 1u << 3; // SrtSiteEarlyCopy
 		return false;
 	}
 	return result == 1;
@@ -3033,15 +2971,6 @@ struct PipelineCache::ProgramCache {
 		uint64_t plan_fingerprint = 0;
 		// KYTY_MULTI_DRAW_REPLAY: the plan's user-data reads are registered (NotePlanUserDataReads).
 		bool plan_reads_noted = false;
-		// KYTY_SRT_SKIP_UNCHANGED: the inputs of the last walk on the GPU thread that wrote
-		// `resources`; any other writer of `resources` clears `valid`.
-		struct SrtMemo {
-			bool                                     valid = false;
-			uint64_t                                 base  = 0;
-			std::vector<uint32_t>                    user_data;
-			std::array<uint32_t, 3>                  groups {};
-			std::vector<std::pair<uint64_t, uint64_t>> pages; // page, version
-		} srt_memo;
 	};
 
 	struct ProgramKeyHash {
@@ -3609,7 +3538,6 @@ struct PipelineCache::ProgramCache {
 		{
 			std::lock_guard walk_lock(source.walk_mutex);
 			source.prepared_serial = 0;
-			source.srt_memo.valid  = false;
 			ok = ShaderRecompiler::IR::MaterializeResources(source.resource_plan, runtime,
 			                                                source.resources, source.specialization);
 		}
@@ -4321,12 +4249,7 @@ struct PipelineCache::ProgramCache {
 					};
 					t_srt_repeat_reads = t_srt_repeat_bytes = t_srt_repeat_pages = 0;
 				}
-				const bool skip_on = SrtSkipUnchanged() && !verify_walk && !repeat_stats;
-				if (skip_on) {
-					SrtSkipReport();
-				}
 				if (TakePrepared(&entry->second)) {
-					entry->second.srt_memo.valid = false;
 					if (repeat_stats) g_srt_repeat.prepared++;
 					entry->second.prepared_serial = 0;
 					// Refreshed in this draw's parallel window (PrepareStagesInParallel).
@@ -4338,76 +4261,11 @@ struct PipelineCache::ProgramCache {
 				} else if (DrawPrep::Enabled() &&
 				           TakeScanned(entry->second, stage, runtime, params.hash)) {
 					// Prepared by the draw-prep scanner from the same inputs and bytes.
-					entry->second.srt_memo.valid = false;
 					materialized = true;
 					if (repeat_stats) g_srt_repeat.scanned++;
 				} else {
 					std::lock_guard walk_lock(entry->second.walk_mutex);
 					entry->second.prepared_serial = 0;
-					auto& memo = entry->second.srt_memo;
-					std::array<uint32_t, 3> groups {};
-					if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
-						for (uint32_t axis = 0; axis < 3u; axis++) {
-							groups[axis] = input_info.workgroup_counts[axis];
-						}
-					}
-					bool skipped = false;
-					if (skip_on && memo.valid && memo.base == params.Base() && memo.groups == groups &&
-					    memo.user_data.size() == user_data.size() &&
-					    std::equal(user_data.begin(), user_data.end(), memo.user_data.begin()) &&
-					    entry->second.resources.gpu_fills.empty() &&
-					    entry->second.resources.srt_verify.empty()) {
-						skipped = true;
-						for (const auto& [page, version]: memo.pages) {
-							uint64_t now_version = 0;
-							if (!Libs::LibKernel::Memory::StablePageVersion(page, now_version) ||
-							    now_version != version) {
-								skipped = false;
-								break;
-							}
-						}
-					}
-					if (skipped) {
-						g_srt_skip_hits.fetch_add(1, std::memory_order_relaxed);
-						materialized = true;
-					} else {
-					memo.valid = false;
-					const uint64_t skip_cpu_epoch = g_cpu_dirty_epoch.load(std::memory_order_acquire);
-					const uint64_t skip_gpu_epoch = g_gpu_clean_epoch.load(std::memory_order_acquire);
-					const uint64_t skip_refusals  = ShaderRecompiler::IR::SrtConditionRefusals();
-					if (skip_on) {
-						auto& cap = t_srt_skip;
-						cap.on    = true;
-						cap.bad   = false;
-						cap.pages.clear();
-						cap.read      = runtime.read_memory;
-						cap.spec_read = runtime.read_specialization_memory;
-						cap.map       = runtime.map_clean_page;
-						cap.peek      = runtime.peek_gpu_dword;
-						runtime.read_memory = +[](void* u, uint64_t a, std::span<uint32_t> v) {
-							t_srt_skip.NoteRange(a, v.size_bytes());
-							return t_srt_skip.read(u, a, v);
-						};
-						if (cap.spec_read != nullptr) {
-							runtime.read_specialization_memory = +[](void* u, uint64_t a,
-							                                         std::span<uint32_t> v) {
-								t_srt_skip.NoteRange(a, v.size_bytes());
-								return t_srt_skip.spec_read(u, a, v);
-							};
-						}
-						if (cap.map != nullptr) {
-							runtime.map_clean_page = +[](void* u, uint64_t page) {
-								t_srt_skip.NoteRange(page, 4096);
-								return t_srt_skip.map(u, page);
-							};
-						}
-						if (cap.peek != nullptr) {
-							runtime.peek_gpu_dword = +[](uint64_t a) {
-								t_srt_skip.bad = true;
-								return t_srt_skip.peek(a);
-							};
-						}
-					}
 					const auto walk_begin = std::chrono::steady_clock::now();
 					entry->second.resources.srt_verify.clear();
 					t_srt_verify = verify_walk ? &entry->second.resources.srt_verify : nullptr;
@@ -4420,35 +4278,6 @@ struct PipelineCache::ProgramCache {
 					    entry->second.resource_plan, runtime, entry->second.resources,
 					    entry->second.specialization);
 					t_srt_verify = nullptr;
-					if (skip_on) {
-						auto& cap = t_srt_skip;
-						cap.on    = false;
-						runtime.read_memory                = cap.read;
-						runtime.read_specialization_memory = cap.spec_read;
-						runtime.map_clean_page             = cap.map;
-						runtime.peek_gpu_dword             = cap.peek;
-						g_srt_skip_walks.fetch_add(1, std::memory_order_relaxed);
-						bool keep = materialized && !cap.bad && t_srt_defer_tick == 0 &&
-						            entry->second.resources.gpu_fills.empty() &&
-						            entry->second.resources.srt_verify.empty() &&
-						            ShaderRecompiler::IR::SrtConditionRefusals() == skip_refusals &&
-						            g_cpu_dirty_epoch.load(std::memory_order_acquire) == skip_cpu_epoch &&
-						            g_gpu_clean_epoch.load(std::memory_order_acquire) == skip_gpu_epoch;
-						memo.pages.clear();
-						for (size_t i = 0; keep && i < cap.pages.size(); i++) {
-							uint64_t version = 0;
-							keep = Libs::LibKernel::Memory::StablePageVersion(cap.pages[i], version);
-							memo.pages.emplace_back(cap.pages[i], version);
-						}
-						if (keep) {
-							memo.valid = true;
-							memo.base  = params.Base();
-							memo.groups = groups;
-							memo.user_data.assign(user_data.begin(), user_data.end());
-						} else {
-							g_srt_skip_unkept.fetch_add(1, std::memory_order_relaxed);
-						}
-					}
 					if (repeat_stats) {
 						const auto ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 						                                          std::chrono::steady_clock::now() - walk_begin)
@@ -4504,7 +4333,6 @@ struct PipelineCache::ProgramCache {
 							}
 						}
 					}
-					} // KYTY_SRT_SKIP_UNCHANGED: walked
 				}
 				t_srt_shader_hash = 0;
 				runtime.gpu_written = nullptr;
@@ -6473,7 +6301,6 @@ struct PipelineCache::ProgramCache {
 		runtime.page_userdata = &cache;
 		runtime.page_shift    = 12;
 		std::lock_guard walk_lock(entry.walk_mutex);
-		entry.srt_memo.valid = false;
 		return ShaderRecompiler::IR::MaterializeResources(entry.resource_plan, runtime,
 		                                                  entry.resources, entry.specialization);
 	}
@@ -6542,7 +6369,6 @@ struct PipelineCache::ProgramCache {
 		bool       ok             = false;
 		{
 			std::lock_guard walk_lock(entry.walk_mutex);
-			entry.srt_memo.valid = false;
 			ok = ShaderRecompiler::IR::MaterializeResources(entry.resource_plan, runtime,
 			                                                entry.resources, entry.specialization);
 		}
@@ -8050,7 +7876,6 @@ void PipelineCache::BeginSrtDefer(bool allowed) {
 	t_srt_defer_allowed = allowed;
 	t_srt_defer_tick    = 0;
 	t_srt_defer_reads   = 0;
-	g_srt_readback_site = 0;
 }
 
 uint64_t PipelineCache::EndSrtDefer() {

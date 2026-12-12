@@ -1,4 +1,0 @@
-Creditos de codigo portado de otros forks de KytyPS5 (GPL-2.0)
-
-- KYTY_SPIN_PACER_SKIP: deteccion del "spin pacer" de GPU (IsSpinPacerShader) de MastaG/KytyPS5-Native (src/graphics/native_gpu/nativePm4.cpp, KYTY_NATIVE_GPU_SPIN_PACER), autor MastaG.
-- KYTY_WRITE_FAULT_CLUSTER: agrupamiento de fallos de escritura de CPU en paginas de 16/64/256 KiB de calang000/KytyPS5-Wolverine (commit e820737, MemoryTracker::InvalidateRegion), autor calang000.

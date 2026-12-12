@@ -200,11 +200,7 @@ public:
 	}
 	// Removes protection from a range and flushes GPU-owned data when required.
 	template <typename Flush>
-	// clean_write_cluster_pages (KYTY_WRITE_FAULT_CLUSTER, from calang000/KytyPS5-Wolverine e820737,
-	// GPL-2.0): a CPU write fault inside one page also marks the connected GPU-clean pages of its
-	// aligned cluster CPU-written, under the same region lock; GPU-dirty neighbours stop the expansion.
-	void InvalidateRegion(uint64_t vaddr, uint64_t size, Flush&& on_flush,
-	                      uint32_t clean_write_cluster_pages = 0) noexcept {
+	void InvalidateRegion(uint64_t vaddr, uint64_t size, Flush&& on_flush) noexcept {
 		BumpSyncGeneration();
 		static_assert(std::is_invocable_v<Flush&>);
 		CheckNotInUploadCallback();
@@ -218,29 +214,8 @@ public:
 				if (manager->IsModified<DirtySource::Gpu>(offset, bytes)) {
 					return true;
 				}
-				uint64_t dirty_offset = offset;
-				uint64_t dirty_bytes  = bytes;
-				if (clean_write_cluster_pages > 1 && clean_write_cluster_pages <= TRACKER_REGION_PAGES &&
-				    (clean_write_cluster_pages & (clean_write_cluster_pages - 1)) == 0 &&
-				    offset / TRACKER_PAGE_SIZE == (offset + bytes - 1) / TRACKER_PAGE_SIZE) {
-					const uint64_t page          = offset / TRACKER_PAGE_SIZE;
-					const uint64_t cluster_first = page & ~(uint64_t(clean_write_cluster_pages) - 1);
-					const uint64_t cluster_last  = cluster_first + clean_write_cluster_pages;
-					uint64_t       first         = page;
-					uint64_t       last          = page + 1;
-					while (first > cluster_first &&
-					       !manager->IsModified<DirtySource::Gpu>((first - 1) * TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE)) {
-						--first;
-					}
-					while (last < cluster_last &&
-					       !manager->IsModified<DirtySource::Gpu>(last * TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE)) {
-						++last;
-					}
-					dirty_offset = first * TRACKER_PAGE_SIZE;
-					dirty_bytes  = (last - first) * TRACKER_PAGE_SIZE;
-				}
 				manager->NoteCpuWrite(manager->GetCpuAddr() + offset, bytes);
-				manager->ChangeState<DirtySource::Cpu, true>(manager->GetCpuAddr() + dirty_offset, dirty_bytes);
+				manager->ChangeState<DirtySource::Cpu, true>(manager->GetCpuAddr() + offset, bytes);
 				return false;
 			}();
 			if (should_flush) {

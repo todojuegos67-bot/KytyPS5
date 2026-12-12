@@ -37,9 +37,7 @@ namespace RunPrep {
 bool Enabled() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_RENDER_MT");
-		// OFF by default again (2026-12-12): GPU hangs at load appeared once it was on by default
-		// (f181f59); dd8538f (off) never hangs. KYTY_RENDER_MT=1 turns it on.
-		return (value != nullptr && value[0] >= '1' && value[0] <= '9') && DrawPrep::Enabled() &&
+		return value != nullptr && value[0] >= '1' && value[0] <= '9' && DrawPrep::Enabled() &&
 		       DispatchRunsEnabled();
 	}();
 	return enabled;
@@ -165,29 +163,7 @@ void DrawPrepScanner::PrepareRun(uint64_t seq, uint32_t ordinal, const uint32_t*
 	const uint32_t mode = opcode != Pm4::IT_DISPATCH_INDIRECT ? 0u
 	                      : packet[0] == 0xc0021600u          ? packet[3]
 	                                                          : packet[2];
-	// KYTY_RUNPREP_LISTS (default 1): also a list for a run's first indirect dispatch when the run
-	// started with another dispatch (direct, or indirect without thread counts): before, the GPU
-	// thread scanned those itself ("listas en el render", ~78000/s in Wolverine). Same scan from
-	// the same packet, so the same list (KYTY_RENDER_MT=2 checks it).
-	static const bool more_lists = [] {
-		const char* value = std::getenv("KYTY_RUNPREP_LISTS");
-		return value == nullptr || value[0] != '0';
-	}();
-	// KYTY_RUNPREP_ALL_LISTS (default 1; =0 as before): a list also for indirect dispatches an
-	// earlier list of the run covered. The GPU thread rescans them whenever its run.converted lacks
-	// them (a run restarted after KYTY_SRT_DEFER clears it, a conversion that stops at an args
-	// buffer it cannot obtain): those were the remaining "listas en el render" (~26000/s, 9108ae0).
-	// Same ScanRunUpcoming walk from the same packet, so the same list (KYTY_RENDER_MT=2 checks).
-	static const bool all_lists = [] {
-		const char* value = std::getenv("KYTY_RUNPREP_ALL_LISTS");
-		return value != nullptr && value[0] == '1'; // OFF by default: with it on, two GPU hangs (BVH chain) at load, 991cb7f; off, none (2026-12-12)
-	}();
-	if (start) m_list_cover.clear();
-	// Runs longer than 256 dispatches keep the old cover (the ring's lists stay small: each slot keeps
-	// its vector's capacity, 4096 slots).
-	const bool covered = !start && (!all_lists || m_list_cover.size() >= 256) &&
-	                     std::binary_search(m_list_cover.begin(), m_list_cover.end(), packet);
-	if ((start || (more_lists && !covered)) && opcode == Pm4::IT_DISPATCH_INDIRECT &&
+	if (start && opcode == Pm4::IT_DISPATCH_INDIRECT &&
 	    (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
 		// As ScanRunUpcoming (graphicsRun.cpp), with the args of the short form left as an offset
 		// (the GPU thread adds its args base) and the args checks left to the GPU thread.
@@ -216,12 +192,6 @@ void DrawPrepScanner::PrepareRun(uint64_t seq, uint32_t ordinal, const uint32_t*
 		}
 		if (info.upcoming.size() >= 4096) {
 			info.has_upcoming = false; // longer than the GPU thread's cap may need: scan there
-		}
-		m_list_cover.clear();
-		if (info.upcoming.size() > 1) { // the GPU thread converts only lists of 2 or more
-			for (size_t i = 0; i < info.upcoming.size() && i < 1024; i++) {
-				m_list_cover.push_back(info.upcoming[i].packet); // ascending: stream order
-			}
 		}
 	}
 	ring.tail.store(tail + 1, std::memory_order_release);

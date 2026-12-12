@@ -576,8 +576,7 @@ void Prepare(GraphicContext& graphics, vk::CommandBuffer command, const Pssr::Re
 	g_prepared         = id;
 }
 
-void BeforePresent(vk::Extent2D backbuffer, vk::Format format, uint32_t image_count, vk::Rect2D game_rect,
-                   vk::Image hudless, vk::ImageView hudless_view) {
+void BeforePresent(vk::Extent2D backbuffer, vk::Format format, uint32_t image_count, vk::Rect2D game_rect) {
 	if (!g_active) return;
 	std::lock_guard lock(g_mutex);
 	const sl::ViewportHandle viewport {0};
@@ -649,19 +648,7 @@ void BeforePresent(vk::Extent2D backbuffer, vk::Format format, uint32_t image_co
 		    sl::ResourceTag(&motion, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent, &full),
 		};
 		if (partial) tags.emplace_back(nullptr, sl::kBufferTypeBackbuffer, sl::ResourceLifecycle::eValidUntilPresent, &game);
-		// The HUD-less backbuffer (WolverineHudless) when the game's UI merge gave one: the HUD is then not interpolated.
-		sl::Resource hudless_res(sl::ResourceType::eTex2d, static_cast<VkImage>(hudless), nullptr,
-		                         static_cast<VkImageView>(hudless_view),
-		                         static_cast<uint32_t>(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
-		hudless_res.width        = backbuffer.width;
-		hudless_res.height       = backbuffer.height;
-		hudless_res.nativeFormat = static_cast<uint32_t>(format);
-		hudless_res.mipLevels    = 1;
-		hudless_res.arrayLayers  = 1;
-		hudless_res.usage        = static_cast<uint32_t>(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
-		const sl::Extent whole {0, 0, backbuffer.width, backbuffer.height};
-		tags.emplace_back(hudless ? &hudless_res : nullptr, sl::kBufferTypeHUDLessColor,
-		                  sl::ResourceLifecycle::eValidUntilPresent, hudless ? &whole : nullptr);
+		// No HUD-less image yet: the HUD is interpolated with the scene (as Frank's FSR 3 FG without WolverineHudless).
 		if (const auto result = g_api.set_tag_for_frame(token, viewport, tags.data(), static_cast<uint32_t>(tags.size()), nullptr);
 		    result != sl::Result::eOk) {
 			static uint32_t failures = 0;
@@ -735,7 +722,7 @@ bool SrUpscale(vk::CommandBuffer, const Pssr::Request&, const Dlss::Inputs&, boo
 	return false;
 }
 void Prepare(GraphicContext&, vk::CommandBuffer, const Pssr::Request&, const Dlss::Inputs&, bool) {}
-void BeforePresent(vk::Extent2D, vk::Format, uint32_t, vk::Rect2D, vk::Image, vk::ImageView) {}
+void BeforePresent(vk::Extent2D, vk::Format, uint32_t, vk::Rect2D) {}
 void AfterPresent() {}
 void Shutdown(GraphicContext&) {}
 

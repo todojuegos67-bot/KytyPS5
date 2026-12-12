@@ -58,7 +58,6 @@
 #include <mutex>
 #include <optional>
 #include <span>
-#include "graphics/host_gpu/renderer/wolverineHudless.h"
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -235,52 +234,6 @@ void LogCsWatch(uint64_t hash, uint32_t gx, uint32_t gy, uint32_t gz, const Prep
 } // namespace
 
 void NoteTickWork(uint64_t tick, char kind, uint64_t a, uint64_t b); // diagnosticCheckpoints.cpp
-
-
-// KYTY_SPIN_PACER_SKIP=1 (off by default): Wolverine holds each frame on the GPU with a one-group compute
-// "spin pacer" that loops on S_MEMREALTIME until a flip interval has passed. A one-group dispatch of such
-// a shader is left out; the frame goes on at the host's own pace. Ported from MastaG/KytyPS5-Native
-// (src/graphics/native_gpu/nativePm4.cpp, IsSpinPacerShader, KYTY_NATIVE_GPU_SPIN_PACER=skip; GPL-2.0).
-static bool SpinPacerSkipOn() {
-	static const bool on = [] {
-		const char* v = std::getenv("KYTY_SPIN_PACER_SKIP");
-		return v != nullptr && v[0] == '1';
-	}();
-	return on;
-}
-
-static bool IsSpinPacerShader(uint64_t va) {
-	static std::mutex                         mutex;
-	static std::unordered_map<uint64_t, bool> known;
-	std::lock_guard                           lock(mutex);
-	if (const auto it = known.find(va); it != known.end()) {
-		return it->second;
-	}
-	bool pacer = false;
-	if (va != 0) {
-		const auto* code   = reinterpret_cast<const volatile uint32_t*>(va);
-		uint32_t    clocks = 0;
-		bool        back   = false;
-		for (uint32_t i = 0; i < 256; i++) {
-			const uint32_t w = code[i];
-			if (w == 0xbf810000u) { // s_endpgm
-				break;
-			}
-			if ((w & 0xfc000000u) == 0xf4000000u) { // SMEM, 2 dwords
-				clocks += ((w >> 18u) & 0xffu) == 0x25u ? 1u : 0u; // S_MEMREALTIME
-				i++;
-			} else if ((w & 0xffff0000u) == 0xbf820000u && (w & 0x8000u) != 0) { // s_branch back
-				back = true;
-			}
-		}
-		pacer = clocks >= 2 && back;
-		if (pacer) {
-			LOGF("spin pacer: shader 0x%016" PRIx64 " left out (KYTY_SPIN_PACER_SKIP=1)\n", va);
-		}
-	}
-	known.emplace(va, pacer);
-	return pacer;
-}
 
 // KYTY_LOG_SKIPPED_DISPATCHES=<n>: log the first n dispatches of compute shaders that gave up,
 // with their user data, to see which guest buffers they would have written.
@@ -1625,11 +1578,6 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	if (sh_ctx.GetCs().cs_regs.data_addr == 0) {
 		return;
 	}
-	if (SpinPacerSkipOn() && thread_group_x == 1 && thread_group_y == 1 && thread_group_z == 1 &&
-	    IsSpinPacerShader(sh_ctx.GetCs().cs_regs.data_addr)) {
-		ResetBindings();
-		return;
-	}
 	// The skip list's ray-tracing dispatches are most of this title's dispatches in the jungle
 	// (~2,600 skip-list lookups a frame); drop them before preparing their inputs and program.
 	// KYTY_EARLY_DISPATCH_SKIP=0 drops them in ProgramCache::Get as before.
@@ -2368,11 +2316,6 @@ void RenderExecutor::DispatchDirectRecord(uint64_t submit_id, CommandBuffer& buf
 			vk_buffer.pipelineBarrier(rt_post_src, vk::PipelineStageFlagBits::eAllCommands,
 			                          {}, 1, &rt_barrier, 0, nullptr, 0, nullptr);
 		} else {
-			if (WolverineHudless::Wanted()) {
-				// Frame generation's HUD-less image: the UI merge once more without the UI layer (wolverineHudless.h).
-				WolverineHudless::BeforeDispatch(buffer, program.shader_hash, program.info.images, bindings.images,
-				                                 [&] { vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z); });
-			}
 			vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
 		}
 		RtCostMeter::Get().End(vk_buffer, rt_cost_slot, program.shader_hash);

@@ -10,7 +10,6 @@
 #include "graphics/host_gpu/renderer/barrierMerge.h"
 #include "graphics/host_gpu/renderer/fsr3FrameGen.h"
 #include "graphics/host_gpu/renderer/upscaler/dlssg.h"
-#include "graphics/host_gpu/renderer/wolverineHudless.h"
 #include "graphics/host_gpu/renderer/gpuTiming.h"
 #include "graphics/host_gpu/timeline.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -58,9 +57,6 @@ struct Presenter::Frame {
 	uint64_t      guest_flip   = 0;
 	// Frame generation's newest prepared frame when this flip was made (0: none, no motion).
 	uint64_t      fg_frame     = 0;
-	// Frame generation: the flip buffer before the game drew its HUD (WolverineHudless), when taken.
-	VulkanImage   hudless;
-	bool          has_hudless = false;
 
 	void Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format);
 	void Transit(vk::CommandBuffer command, vk::ImageLayout layout, vk::AccessFlags2 access);
@@ -81,9 +77,6 @@ public:
 			m_window.graphic_ctx.device.destroyImageView(frame->view, nullptr);
 			if (frame->image.image != nullptr) {
 				m_window.graphic_ctx.DeleteImage(frame->image);
-			}
-			if (frame->hudless.image != nullptr) {
-				m_window.graphic_ctx.DeleteImage(frame->hudless);
 			}
 		}
 	}
@@ -756,9 +749,6 @@ public:
 	[[nodiscard]] vk::SwapchainKHR Handle() const noexcept { return m_handle; }
 	// Where RecordPresentCommands put the game image.
 	[[nodiscard]] vk::Rect2D GameRect() const noexcept { return m_game_rect; }
-	// Frame generation's HUD-less colour for this present (swapchain size and format, SHADER_READ_ONLY_OPTIMAL), or none.
-	[[nodiscard]] vk::Image     Hudless() const noexcept { return m_hudless_ready ? m_hudless.image : nullptr; }
-	[[nodiscard]] vk::ImageView HudlessView() const noexcept { return m_hudless_ready ? m_hudless_view : nullptr; }
 
 private:
 	void Destroy();
@@ -767,18 +757,12 @@ private:
 		return m_frame_generation ? vk::ImageLayout::eShaderReadOnlyOptimal : vk::ImageLayout::ePresentSrcKHR;
 	}
 	void DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& layer);
-	// Frame generation's HUD-less colour: the flip's pre-HUD copy, scaled and placed as the game image is.
-	void RecordHudless(vk::CommandBuffer command, Presenter::Frame* source, const vk::ImageBlit& region,
-	                   const vk::Rect2D& rect);
 
 	WindowContext&   m_window;
 	vk::SwapchainKHR m_handle = nullptr;
 	vk::Format       m_format = vk::Format::eUndefined;
 	bool             m_frame_generation = false;
 	vk::Rect2D       m_game_rect {};
-	VulkanImage      m_hudless;
-	vk::ImageView    m_hudless_view  = nullptr;
-	bool             m_hudless_ready = false;
 	vk::Extent2D     m_extent {};
 	// Drawable pixel size observed when this swapchain was created.
 	vk::Extent2D                   m_window_extent {};
@@ -1037,15 +1021,6 @@ void Swapchain::Destroy() {
 			graphics.device.destroyImageView(view, nullptr);
 		}
 	}
-	if (m_hudless_view != nullptr) {
-		graphics.device.destroyImageView(m_hudless_view, nullptr);
-		m_hudless_view = nullptr;
-	}
-	if (m_hudless.image != nullptr) {
-		graphics.DeleteImage(m_hudless);
-		m_hudless.state = {};
-	}
-	m_hudless_ready = false;
 	if (m_handle != nullptr && m_frame_generation) {
 		Fsr3::FrameGen::DestroySwapchain(m_handle);
 	} else if (m_handle != nullptr) {
@@ -1283,53 +1258,6 @@ void Swapchain::DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& l
 }
 
 
-void Swapchain::RecordHudless(vk::CommandBuffer vk_command, Presenter::Frame* source, const vk::ImageBlit& region,
-                              const vk::Rect2D& rect) {
-	// Same source rectangle as the frame (the Wolverine crop); a minimised window (0x0) goes without.
-	m_hudless_ready = (m_frame_generation || Libs::Graphics::Dlssg::Active()) && source->has_hudless &&
-	                  m_extent.width != 0 && m_extent.height != 0 &&
-	                  source->hudless.extent.width == source->image.extent.width &&
-	                  source->hudless.extent.height == source->image.extent.height;
-	if (!m_hudless_ready) {
-		return;
-	}
-	auto& graphics = m_window.graphic_ctx;
-	if (m_hudless.image == nullptr || m_hudless.extent.width != m_extent.width ||
-	    m_hudless.extent.height != m_extent.height || m_hudless.format != m_format) {
-		// Only after the swapchain was made (Destroy frees it, and extent and format change only with a new swapchain).
-		if (m_hudless_view != nullptr) {
-			graphics.device.destroyImageView(m_hudless_view, nullptr);
-			m_hudless_view = nullptr;
-		}
-		WolverineHudless::Ensure(graphics, m_hudless, m_extent, m_format,
-		                         vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled);
-		vk::ImageViewCreateInfo view {};
-		view.sType            = vk::StructureType::eImageViewCreateInfo;
-		view.image            = m_hudless.image;
-		view.viewType         = vk::ImageViewType::e2D;
-		view.format           = m_format;
-		view.subresourceRange = vk::ImageSubresourceRange {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
-		if (graphics.device.createImageView(&view, nullptr, &m_hudless_view) != vk::Result::eSuccess) {
-			m_hudless_view = nullptr;
-		}
-	}
-	WolverineHudless::Transit(vk_command, source->hudless, vk::ImageLayout::eTransferSrcOptimal,
-	                          vk::AccessFlagBits2::eTransferRead);
-	WolverineHudless::Transit(vk_command, m_hudless, vk::ImageLayout::eTransferDstOptimal,
-	                          vk::AccessFlagBits2::eTransferWrite);
-	if (rect.extent != m_extent) {
-		const vk::ClearColorValue       black {};
-		const vk::ImageSubresourceRange range {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
-		vk_command.clearColorImage(m_hudless.image, vk::ImageLayout::eTransferDstOptimal, &black, 1, &range);
-		WolverineHudless::Transit(vk_command, m_hudless, vk::ImageLayout::eTransferDstOptimal,
-		                          vk::AccessFlagBits2::eTransferWrite);
-	}
-	vk_command.blitImage(source->hudless.image, vk::ImageLayout::eTransferSrcOptimal, m_hudless.image,
-	                     vk::ImageLayout::eTransferDstOptimal, 1, &region, vk::Filter::eLinear);
-	WolverineHudless::Transit(vk_command, m_hudless, vk::ImageLayout::eShaderReadOnlyOptimal,
-	                          vk::AccessFlagBits2::eShaderRead);
-}
-
 void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
                                       const Presenter::Layer& overlay, bool draw_system_overlay) {
 	EXIT_IF(m_image_index >= m_images.size());
@@ -1411,9 +1339,7 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 		vk_command.blitImage(source->image.image, vk::ImageLayout::eTransferSrcOptimal,
 		                     m_images[m_image_index], vk::ImageLayout::eTransferDstOptimal, 1,
 		                     &region, vk::Filter::eLinear);
-		RecordHudless(vk_command, source, region, rect);
 	} else {
-		m_hudless_ready = false;
 		const vk::ClearColorValue black {};
 		vk_command.clearColorImage(m_images[m_image_index], vk::ImageLayout::eTransferDstOptimal,
 		                           &black, 1, &to_transfer.subresourceRange);
@@ -1492,8 +1418,7 @@ Swapchain::Status Swapchain::Present() {
 		result = Fsr3::FrameGen::Present(m_window.graphic_ctx.queue, present);
 	} else {
 		// DLSS-G (KYTY_FRAMEGEN_BACKEND=dlssg): Streamline's present hook generates frames from the tags set here.
-		Libs::Graphics::Dlssg::BeforePresent(m_extent, m_format, static_cast<uint32_t>(m_images.size()), m_game_rect,
-		                                     Hudless(), HudlessView());
+		Libs::Graphics::Dlssg::BeforePresent(m_extent, m_format, static_cast<uint32_t>(m_images.size()), m_game_rect);
 		{
 			Common::LockGuard lock(m_window.graphic_ctx.queue_mutex);
 			result = m_window.graphic_ctx.queue.presentKHR(&present);
@@ -1580,8 +1505,7 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 		Fsr3::FrameGen::PrepareBlank(command);
 		NoteUnhookedCommands(command);
 	}
-	frame->fg_frame    = Fsr3::FrameGen::LatestFrame();
-	frame->has_hudless = false;
+	frame->fg_frame   = Fsr3::FrameGen::LatestFrame();
 	if (PresentRt::Get().enabled) {
 		auto&      cache = m_impl->renderer.GetTextureCache();
 		const auto id    = PresentRt::Chosen();
@@ -1599,10 +1523,6 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 		}
 	}
 	frame->CopyFrom(buffer, image);
-	// TakeFor may replace frame->hudless at once: Acquire waited for this frame's last present, the only reader.
-	frame->has_hudless = WolverineHudless::Wanted() &&
-	                     WolverineHudless::TakeFor(buffer.Handle(), m_impl->window.graphic_ctx, image.info.data.address,
-	                                               frame_format, frame->hudless);
 	return *frame;
 }
 
@@ -1612,7 +1532,6 @@ Presenter::Frame& Presenter::PrepareBlankFrame(uint32_t width, uint32_t height, 
 	auto              format = m_impl->frames.GetFormat();
 	auto*             frame  = m_impl->frames.Acquire({width, height}, format);
 	frame->fg_frame         = 0;
-	frame->has_hudless      = false;
 	Common::LockGuard render_lock(m_impl->renderer.GetMutex());
 	frame->Configure(m_impl->window.graphic_ctx, {width, height}, format);
 	vk::ClearColorValue clear {};
@@ -1757,12 +1676,12 @@ void Presenter::Impl::Present(bool repeat) {
 			frame_dump->Write(window.graphic_ctx.presented_frames.load(std::memory_order_relaxed));
 		}
 		// Frame generation: which prepared frame this present shows (a repeat gets no motion), and
-		// where the game image lies, and the HUD-less image when the game's UI merge gave one (WolverineHudless).
+		// where the game image lies. No HUD-less image: the HUD is interpolated with the scene.
 		const Fsr3::FrameGen::DumpGenerated dump_generated; // none; lives until swapchain.Present returns
 		if (swapchain.FrameGeneration()) {
 			const auto* shown = layers[0].frame;
 			Fsr3::FrameGen::Configure(swapchain.Handle(), shown != nullptr ? shown->fg_frame : 0,
-			                          swapchain.GameRect(), swapchain.Hudless(), dump_generated);
+			                          swapchain.GameRect(), nullptr, dump_generated);
 		}
 		status = swapchain.Present();
 		if (status != Swapchain::Status::Success) {

@@ -51,18 +51,6 @@ inline constexpr BufferId NULL_BUFFER_ID {0};
 struct ReadbackCauseSample; // bufferCache.cpp (KYTY_READBACK_CAUSE)
 struct ExactVerifySample;   // bufferCache.cpp (KYTY_EXACT_WRITE_RANGES_VERIFY)
 
-// [srt-wait] desglose (GPU thread): bits StartSrtReadback / the SRT early read set for the
-// dispatch being deferred; PipelineCache::BeginSrtDefer clears them.
-enum : uint32_t {
-	SrtSiteNewDownload      = 1u << 0, // GPU-dirty bytes: a new download recorded
-	SrtSiteDownloading      = 1u << 1, // bytes already downloading (another read started it)
-	SrtSiteShared           = 1u << 2, // shared buffer: waits for its writers
-	SrtSiteEarlyCopy        = 1u << 3, // KYTY_SRT_EARLY_READBACK copy not landed yet
-	SrtSiteFlushedHere      = 1u << 4, // the tick was in the open command buffer: submitted now
-	SrtSiteAlreadySubmitted = 1u << 5, // the tick had already been submitted
-};
-extern thread_local uint32_t g_srt_readback_site;
-
 class BufferCache {
 public:
 	// Buffers unregistered so far (a join retires the buffers it absorbs; unmaps and the collector
@@ -98,8 +86,6 @@ public:
 	KYTY_CLASS_NO_COPY(BufferCache);
 
 	void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
-	void                   InvalidateCpuWriteFault(uint64_t vaddr, uint64_t size);
-	static uint32_t        WriteFaultClusterPages();
 	// KYTY_FAULT_BENCH (faultBench.cpp) only: what a read-only sync that finds nothing to upload
 	// does to the tracker for the range, and no more: its CPU-dirty pages become CPU-clean and
 	// write-watched, so the next CPU write to them faults. Any thread.
@@ -196,9 +182,6 @@ public:
 	// Cache-index and exact dirty-range queries require GPU-thread serialization.
 	[[nodiscard]] bool              IsRegionRegistered(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool              HasGpuDirtyBytes(uint64_t vaddr, uint64_t size);
-	// KYTY_SRT_SKIP_UNCHANGED: the page is tracked, write-protected (CPU-clean, no hot page)
-	// and its version sum is `version`; false when any of that is not known.
-	[[nodiscard]] bool              CpuCleanPageVersion(uint64_t page, uint64_t& version);
 	// The same, under the dirty-range lock: for a GPU-read delegate (Memory::SetGpuReadDelegate).
 	[[nodiscard]] bool              HasGpuDirtyBytesShared(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] static bool       DirtyFilterConfigured();

@@ -66,8 +66,6 @@
 
 namespace Libs::Graphics {
 
-extern thread_local uint32_t g_srt_readback_site; // bufferCache.cpp ([srt-wait] desglose)
-
 // renderContext.cpp: the CPU epoch of the submission the GPU thread is running (PrepareBda).
 extern std::atomic<uint64_t> g_bda_submission_cpu_epoch;
 
@@ -1418,9 +1416,6 @@ struct SrtDeferStats {
 	uint64_t iters      = 0;
 	uint64_t prog_ns = 0, prog_calls = 0, noprog_ns = 0, noprog_calls = 0, completes = 0;
 	uint64_t blocked_waits = 0, cmd_count = 0;
-	uint64_t early_flushes = 0;   // KYTY_SRT_EARLY_FLUSH submits
-	uint64_t srtw_us = 0, srtw_flip = 0; // [srt-wait] per-frame window
-	std::chrono::steady_clock::time_point srtw_last = std::chrono::steady_clock::now();
 	std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
 };
 static thread_local SrtDeferStats g_srt_defer_stats;
@@ -1509,90 +1504,6 @@ static void NoteSuspendSite(const uint32_t* packet, uint32_t remaining_dw) {
 static bool SrtStatsLogged() {
 	static const bool log = Common::FpsLogDiagnostics() || std::getenv("KYTY_GPU_THREAD_STATS") != nullptr;
 	return log;
-}
-
-static bool SrtEarlyFlush() {
-	static const bool on = [] {
-		const char* value = std::getenv("KYTY_SRT_EARLY_FLUSH");
-		return value != nullptr && value[0] == '1'; // OFF by default (2026-12-12, cuelgues al cargar)
-	}();
-	return on;
-}
-
-// [srt-wait] desglose by site (GPU thread): what produced each deferred dispatch's tick, how many
-// host command buffers the GPU still had before it when deferred, and where the idle wait went.
-enum SrtWaitSite : uint32_t { SwNew = 0, SwDownloading, SwShared, SwEarly, SwOther, SwCount };
-static const char* const SrtWaitSiteName[SwCount] = {"descarga-nueva", "descarga-en-curso", "compartido",
-                                                     "copia-anticipada", "otro"};
-struct SrtWaitBreakdown {
-	uint64_t defers[SwCount] {};
-	uint64_t wait_ns[SwCount] {};
-	uint64_t behind_sum[SwCount] {}; // command buffers left before the tick at deferral
-	uint64_t flushed_here = 0, already_submitted = 0;
-	uint64_t gap_ns = 0, gap_n = 0; // deferral -> first idle wait for that tick
-	struct Pending {
-		uint32_t site;
-		std::chrono::steady_clock::time_point at;
-		bool     waited;
-	};
-	std::unordered_map<uint64_t, Pending> ticks;
-};
-static thread_local SrtWaitBreakdown g_srtw_site;
-static uint32_t SrtWaitSiteOf(uint32_t bits) {
-	if ((bits & (1u << 3)) != 0) return SwEarly;
-	if ((bits & (1u << 0)) != 0) return SwNew;
-	if ((bits & (1u << 1)) != 0) return SwDownloading;
-	if ((bits & (1u << 2)) != 0) return SwShared;
-	return SwOther;
-}
-
-// "[srt-wait]": GPU-thread time blocked on SRT downloads, in ms per guest frame (every 5 s,
-// always on, one line). antes = KYTY_SRT_EARLY_FLUSH=0, despues = on.
-static void ReportSrtWait() {
-	auto&      st  = g_srt_defer_stats;
-	const auto now = std::chrono::steady_clock::now();
-	if (now - st.srtw_last < std::chrono::seconds(5)) {
-		return;
-	}
-	const auto flip   = static_cast<uint64_t>(Sync::GuestFlipCount());
-	const auto frames = flip > st.srtw_flip ? flip - st.srtw_flip : 0;
-	const auto us     = st.idle_us - st.srtw_us; // idle_us is in ns
-	if (frames > 0 && st.srtw_flip != 0) {
-		std::fprintf(stderr, "[srt-wait] %.2f ms/f (%llu frames) early-flush=%s %.1f/f\n",
-		             static_cast<double>(us) / 1e6 / static_cast<double>(frames),
-		             static_cast<unsigned long long>(frames), SrtEarlyFlush() ? "on(despues)" : "off(antes)",
-		             static_cast<double>(st.early_flushes) / static_cast<double>(frames));
-	}
-	if (frames > 0 && st.srtw_flip != 0) {
-		auto&       b = g_srtw_site;
-		const auto  f = static_cast<double>(frames);
-		std::string text = "[srt-wait] desglose por sitio (por fotograma: suspensiones / ms espera / cmdbufs por delante):";
-		char        buf[160];
-		for (uint32_t i = 0; i < SwCount; i++) {
-			if (b.defers[i] == 0 && b.wait_ns[i] == 0) continue;
-			std::snprintf(buf, sizeof(buf), " %s %.1f/%.2fms/%.1f", SrtWaitSiteName[i],
-			              static_cast<double>(b.defers[i]) / f, static_cast<double>(b.wait_ns[i]) / 1e6 / f,
-			              b.defers[i] != 0 ? static_cast<double>(b.behind_sum[i]) / static_cast<double>(b.defers[i]) : 0.0);
-			text += buf;
-		}
-		std::snprintf(buf, sizeof(buf),
-		              " | tick enviado al suspender %.1f/f, ya enviado antes %.1f/f | suspension->espera %.2f ms (n=%llu)\n",
-		              static_cast<double>(b.flushed_here) / f, static_cast<double>(b.already_submitted) / f,
-		              b.gap_n != 0 ? static_cast<double>(b.gap_ns) / 1e6 / static_cast<double>(b.gap_n) : 0.0,
-		              static_cast<unsigned long long>(b.gap_n));
-		text += buf;
-		std::fputs(text.c_str(), stderr);
-	}
-	{
-		auto ticks = std::move(g_srtw_site.ticks);
-		g_srtw_site = {};
-		g_srtw_site.ticks = std::move(ticks);
-		if (g_srtw_site.ticks.size() > 4096) g_srtw_site.ticks.clear();
-	}
-	st.early_flushes = 0;
-	st.srtw_us       = st.idle_us;
-	st.srtw_flip     = flip;
-	st.srtw_last     = now;
 }
 
 static void ReportSrtDeferStats() {
@@ -2052,28 +1963,11 @@ void GuestGpu::ThreadRunRole(GuestGpu* gpu, uint32_t role) {
 						}
 						gpu->m_queue_mutex.Lock();
 					}
-					const auto idle_ns = static_cast<uint64_t>(
+					g_srt_defer_stats.idle_waits++;
+					g_srt_defer_stats.idle_us += static_cast<uint64_t>(
 					    std::chrono::duration_cast<std::chrono::nanoseconds>(
 					        std::chrono::steady_clock::now() - wait_begin)
 					        .count());
-					g_srt_defer_stats.idle_waits++;
-					g_srt_defer_stats.idle_us += idle_ns;
-					{
-						auto&    b    = g_srtw_site;
-						uint32_t site = SwOther;
-						if (auto it = b.ticks.find(pending_tick); it != b.ticks.end()) {
-							site = it->second.site;
-							if (!it->second.waited) {
-								it->second.waited = true;
-								b.gap_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-								                                      wait_begin - it->second.at)
-								                                      .count());
-								b.gap_n++;
-							}
-						}
-						b.wait_ns[site] += idle_ns;
-					}
-					if (g_gpu_state != nullptr) ReportSrtWait();
 					continue;
 				}
 				if (selected_queue >= 0 && tick_pending) {
@@ -2214,7 +2108,6 @@ void GuestGpu::ThreadRunRole(GuestGpu* gpu, uint32_t role) {
 			}
 		}
 		const auto srt_tick = std::exchange(g_srt_wait_tick, 0);
-		if (g_gpu_state != nullptr) ReportSrtWait();
 		if (srt_report) {
 			ReportSrtDeferStats();
 		}
@@ -2564,36 +2457,6 @@ void CommandProcessor::EndDispatchDefer() {
 	execution.m_defer_count++;
 	g_srt_wait_tick = std::max(g_srt_wait_tick, tick);
 	g_srt_defer_stats.deferred++;
-	{
-		auto&      b    = g_srtw_site;
-		const auto bits = std::exchange(g_srt_readback_site, 0u);
-		const auto site = SrtWaitSiteOf(bits);
-		auto&      sem  = GetScheduler().GetMasterSemaphore();
-		const auto known = sem.KnownGpuTick();
-		b.defers[site]++;
-		b.behind_sum[site] += tick > known ? tick - known : 0;
-		if ((bits & (1u << 4)) != 0) b.flushed_here++;
-		if ((bits & (1u << 5)) != 0) b.already_submitted++;
-		for (auto it = b.ticks.begin(); b.ticks.size() > 256 && it != b.ticks.end();) {
-			it = it->first <= known ? b.ticks.erase(it) : std::next(it);
-		}
-		b.ticks.try_emplace(tick, SrtWaitBreakdown::Pending {site, std::chrono::steady_clock::now(), false});
-	}
-	// KYTY_SRT_EARLY_FLUSH (default on, =0 off): submit the open command buffer that holds the
-	// SRT download now, when the dispatch is suspended, instead of only once every queue is
-	// blocked on it (idle path below). Same commands in the same order, only submitted earlier:
-	// the host GPU copies the bytes while other queues are processed, so the idle WaitFor finds
-	// the tick landed (or closer). Image identical by construction.
-	// Found 2026-12-12 (log 1c7fc84, 0.0/f): BufferCache::StartSrtReadback already submits the open
-	// command buffer when the download is in it, so tick < CurrentTick here always and this never
-	// fires; kept only as a guard for paths that do not.
-	if (SrtEarlyFlush()) {
-		auto& scheduler = GetScheduler();
-		if (scheduler.Active() && tick >= scheduler.CurrentTick()) {
-			(KYTY_SUBMIT_REASON(), scheduler.Flush());
-			g_srt_defer_stats.early_flushes++;
-		}
-	}
 	SuspendPm4();
 }
 
