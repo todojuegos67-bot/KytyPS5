@@ -1,0 +1,30 @@
+Demon's Souls PC - version Linux (EXPERIMENTAL)
+================================================
+
+Esta es la version Linux x86-64 del emulador (KytyPS5), compilada en GitHub con clang y -march=x86-64-v3
+(necesita una CPU con AVX2: Intel Haswell / AMD Zen o posterior).
+
+IMPORTANTE: no es el port "Demon's Souls.exe" de Windows. El port (lanzador, menus del port, online,
+actualizador, Steam) solo existe en Windows. En Linux se lanza el emulador con los mismos ajustes del
+paquete de Windows (launch.json) mediante Jugar.sh.
+
+Requisitos
+- Linux x86-64 reciente, driver Vulkan 1.3 (Mesa RADV / NVIDIA propietario / Intel ANV).
+- python3 (Jugar.sh lee launch.json con el).
+- Opcional: zenity (ventana para elegir la carpeta del juego).
+- El juego volcado: PPSA01341, version 01.007.000 o 01.005.000 (carpeta con eboot.bin, o un .zar).
+
+Uso
+  chmod +x Jugar.sh kyty_emulator
+  ./Jugar.sh "/ruta/al/juego"        (la primera vez; luego basta ./Jugar.sh)
+  ./Jugar.sh "/ruta/al/juego" --fullscreen
+Los logs quedan en _Logs/.
+
+Reescaladores y generacion de fotogramas en Linux
+- FSR 4 (modelo INT8 v07, shaders en fsr4_shaders/): incluido; es Vulkan puro, sin DLL.
+- DLSS / DLSS-G (NVIDIA Streamline): NO. Son DLL de Windows.
+- XeSS (libxess.dll): NO. Es una DLL de Windows.
+- FSR 3.1 / FSR 4.1 de AMD y generacion de fotogramas FSR 3 (amd_fidelityfx_*.dll): NO. Son DLL de Windows.
+- Por eso este paquete no lleva ninguna DLL (nvngx_*, sl.*, libxess, amd_fidelityfx_*, msvcp/vcruntime).
+
+Si algo falla, abre una incidencia en GitHub adjuntando los dos ficheros de _Logs/.

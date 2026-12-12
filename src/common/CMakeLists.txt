@@ -18,7 +18,7 @@ endif()
 add_library(common STATIC ${common_src} ${common_headers})
 
 if(LINUX)
-	set_property(SOURCE assert.cpp hostException.cpp APPEND PROPERTY COMPILE_OPTIONS -fexceptions)
+	set_property(SOURCE assert.cpp hostException.cpp "${KYTY_SOURCE_DIR}/local/mem-guard.cpp" APPEND PROPERTY COMPILE_OPTIONS -fexceptions)
 endif()
 
 target_include_directories(common

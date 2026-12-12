@@ -435,11 +435,80 @@ jobs:
           path: _Build/package/
           if-no-files-found: error
 
+  # (linux) Experimental Linux package (people ask for it): kyty_emulator built with build-linux.sh (clang, x86-64-v3,
+  # no Qt launcher) plus the platform-independent files of the Windows package and Jugar.sh. Never blocks the
+  # Windows release: continue-on-error, and Publish only attaches it when it was built.
+  linux:
+    name: Build (Linux x64, experimental)
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            clang lld ninja-build cmake git glslang-tools python3 libsdl2-dev libvulkan-dev \
+            libgl1-mesa-dev libx11-dev libxcursor-dev libxext-dev libxfixes-dev \
+            libxi-dev libxrandr-dev libxss-dev libxkbcommon-dev \
+            libasound2-dev libpulse-dev libudev-dev libdbus-1-dev libwayland-dev wayland-protocols
+
+      - name: Build
+        env:
+          KYTY_MARCH: x86-64-v3
+        run: |
+          set -o pipefail
+          ./build-linux.sh kyty_emulator 2>&1 | tee build-linux.log
+          ./build-linux.sh kyty_shader_precompile 2>&1 | tee -a build-linux.log || echo "::warning::kyty_shader_precompile not built"
+
+      - name: Build errors
+        if: failure()
+        run: |
+          grep -E 'error:|FAILED:' build-linux.log | head -40 | while IFS= read -r l; do echo "::warning::linux: $l"; done || true
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          version="$GITHUB_REF_NAME"
+          [ "$GITHUB_REF_TYPE" = tag ] || version="$(date -u +%Y%m%d)-${GITHUB_SHA::8}"
+          name="Demons-Souls-PC-linux-$version"
+          out="_Build/package-linux/Demon's Souls PC (Linux)"
+          mkdir -p "$out/LICENSES" "$out/_PipelineCache" "$out/tools/local/static-precompile"
+          b=_Build/linux
+          cp "$b/kyty_emulator" "$out/kyty_emulator"
+          [ -f "$b/kyty_shader_precompile" ] && cp "$b/kyty_shader_precompile" "$out/" || true
+          strip "$out/kyty_emulator" || true
+          python3 tools/local/fsr4/spv_reflect.py fsr4_shaders
+          cp -r fsr4_shaders config "$out/"
+          cp LICENSE "$out/"
+          cp -r LICENSES/* "$out/LICENSES/"
+          cp fsr4_shaders/LICENSE-FSR4-v07.txt "$out/LICENSES/FSR4-v07-LICENSE.txt"
+          cp -r tools/local/static-precompile/* "$out/tools/local/static-precompile/"
+          python3 -c 'import json,sys; d=json.load(open("run-windows.json")); c=d["command"]; i=c.index("kyty_emulator.exe"); c[i]="kyty_emulator"; json.dump(d,open(sys.argv[1],"w"),indent=2)' "$out/launch.json"
+          cp resources/settings.ini "$out/settings.ini"
+          cp tools/linux/Jugar.sh tools/linux/LEEME-linux.txt "$out/"
+          chmod +x "$out/Jugar.sh" "$out/kyty_emulator"
+          # No Windows binaries in the Linux package (DLSS/Streamline, XeSS, FidelityFX, VC++ runtime).
+          if find "$out" -iname '*.dll' -o -iname '*.exe' | grep -q .; then echo "::error::Windows binaries in the Linux package"; exit 1; fi
+          (cd _Build/package-linux && tar -czf "../../$name.tar.gz" "Demon's Souls PC (Linux)")
+          ls -l "$name.tar.gz"; tar -tzf "$name.tar.gz" | head -50
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-package
+          path: Demons-Souls-PC-linux-*.tar.gz
+          if-no-files-found: error
+
   release:
     name: Publish release
-    needs: windows
+    needs: [windows, linux]
     # Local test branches: the package stays an Actions artifact, nothing is published.
-    if: ${{ github.ref_name != 'dlssg-decouple' }}
+    if: ${{ always() && needs.windows.result == 'success' && github.ref_name != 'dlssg-decouple' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -454,6 +523,14 @@ jobs:
         with:
           name: ${{ needs.windows.outputs.package }}
           path: package
+
+      # (linux) The experimental Linux package, when its job built it (else the release goes out without it).
+      - name: Download Linux package
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-package
+          path: linux
 
       - name: Release notes
         uses: actions/checkout@v4
@@ -497,3 +574,8 @@ jobs:
             gh release create "$tag" "$PACKAGE.zip" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" $draft \
               --title "$PACKAGE" --notes "$notes" $latest 2> gh-err.txt || { echo "::error::gh release create: $(tr '\n' ' ' < gh-err.txt)"; exit 1; }
           fi
+          # (linux) Same release: the Linux tarball beside the Windows zip; a failed upload never fails the release.
+          for f in linux/*.tar.gz; do
+            [ -f "$f" ] || { echo "::warning::no Linux package this time (its job failed or was skipped)"; break; }
+            gh release upload "$tag" "$f" --clobber --repo "$GITHUB_REPOSITORY" || echo "::warning::Linux package not uploaded"
+          done
