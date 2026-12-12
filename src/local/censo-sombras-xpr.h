@@ -52,7 +52,7 @@ namespace CensoSombrasXpr {
 inline std::atomic<uint64_t> g_z[4] {};    // DB_Z_READ_BASE (0: no publicado)
 inline std::atomic<uint32_t> g_capa[4] {}; // capa del destino
 inline void Publicar(int c, uint64_t z, uint32_t capa) {
-	if (c < 0 || c > 3) return; // (12-12 sesgo-comun: siempre; lo usa tambien sesgo-profundidad.h)
+	if (!On() || c < 0 || c > 3) return;
 	g_capa[c].store(capa, std::memory_order_relaxed);
 	g_z[c].store(z, std::memory_order_release);
 }
