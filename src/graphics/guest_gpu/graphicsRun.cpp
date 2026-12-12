@@ -80,6 +80,7 @@
 #include "local/ds-censo-dcb.h" // (w7, KYTY_CENSO_DCB: [censo-dcb])
 #include "local/gpu-tiempo.h" // (gpu-tiempo)
 #include "local/cull-prio.h" // (cull-prio, KYTY_CULL_PRIO)
+#include "local/cull-prio-seg.h" // (cull-prio-seg, KYTY_CULL_PRIO_SEG en vivo)
 #include "local/compute-puro-ab.h" // (compute-puro A/B, KYTY_COMPUTE_PURO_AB)
 #include "local/cola1.h" // (cola1, KYTY_COLA1: que tiene delante el cull)
 #include "local/perfil.h"       // (KYTY_PERFIL)
@@ -2015,6 +2016,7 @@ void GuestGpu::Enqueue(Submission submission) {
 	EXIT_IF(!m_accepting);
 	submission.frame_epoch = m_submitted_frame;
 	submission.serial      = ++m_serials[submission.queue_id];
+	submission.gseq        = ++m_gseq; // (cull-prio-seg)
 	// (ww2, KYTY_WRITE_WATCH_MODE=poll: the game wrote all it hands over with this submission before it queued it; a sweep
 	// of the write watch that begins after this needs no other at the submission's first slice, GuestGpu::Process.)
 	submission.sweep_stamp = PageManager::SweepStamp();
@@ -2279,6 +2281,36 @@ void GuestGpu::ThreadRun(void* data) {
 						}
 					}
 				}
+				// (cull-prio-seg, KYTY_CULL_PRIO_SEG=1 en vivo) Igual, pero solo sobre ACB enviados DESPUES del cull: si alguna
+				// cola de computo tiene pendiente un envio anterior (gseq menor), no se adelanta (local/cull-prio-seg.h).
+				bool seg_pick = false;
+				if (!par && !prio_pick && selected_queue > 0 && !gpu->m_queues[0].empty() && CullPrioSeg::Active()) {
+					auto& head = gpu->m_queues[0].front();
+					if (head.type == SubmissionType::Graphics && head.queue_id == 0 && head.constant_commands.empty()) {
+						if (head.prio_kind == 0xff) head.prio_kind = head.started ? 0 : Serie1::Classify(head.commands);
+						if (head.prio_kind == Serie1::Cull) {
+							CullPrioSeg::NoteSeen();
+							bool older = false;
+							for (uint32_t q = 1; q < QueueCount && !older; q++)
+								older = !gpu->m_queues[q].empty() && gpu->m_queues[q].front().gseq < head.gseq;
+							if (older) CullPrioSeg::NoteDenyOlder();
+							else if (head.blocked) CullPrioSeg::NoteDenyBlocked();
+							else if (!gpu->CanProcessSubmission(head)) CullPrioSeg::NoteDenyBoundary();
+							else {
+								// Verificacion: todas las colas enteras, ningun envio anterior al cull (peligros = 0).
+								uint64_t hz = 0;
+								for (uint32_t q = 1; q < QueueCount; q++)
+									for (const auto& sub: gpu->m_queues[q])
+										if (sub.gseq < head.gseq) ++hz;
+								if (hz != 0) CullPrioSeg::NoteHazard(hz);
+								else {
+									CullPrioSeg::NoteAhead();
+									selected_queue = 0, seg_pick = true;
+								}
+							}
+						}
+					}
+				}
 				if (selected_queue < 0) {
 					if (par) {
 						gpu->m_queue_mutex.Unlock();
@@ -2341,6 +2373,7 @@ void GuestGpu::ThreadRun(void* data) {
 					submission.prio_pick = prio_pick;
 					if (selected_queue == 0) CullPrio::NoteQ0Pop(submission.serial);
 				}
+				submission.seg_pick = seg_pick; // (cull-prio-seg)
 				gpu->m_processing = true;
 				has_submission    = true;
 				ParRender::Latch(); // (par-render: the A/B window and whether this slice is armed, under the queue mutex)
@@ -2438,6 +2471,10 @@ void GuestGpu::ThreadRun(void* data) {
 
 		Common::LockGuard lock(gpu->m_queue_mutex);
 		LiveCounters::Add(LiveCounters::Submissions);
+		if (submission.seg_pick) { // (cull-prio-seg)
+			if (!complete) CullPrioSeg::NoteBlockedInside();
+			submission.seg_pick = false;
+		}
 		if (CullPrio::On()) { // (cull-prio)
 			if (!complete && submission.prio_pick) CullPrio::NoteTriedBlocked();
 			submission.prio_pick = false;
@@ -2615,6 +2652,7 @@ bool GuestGpu::Process(Submission& submission) {
 		++m_done_num;
 		++m_consumed_frame;
 		CullPrio::OnFrame(LiveControl::g_render_idle_ns); // (cull-prio: A/B por fotograma)
+		CullPrioSeg::OnFrame(Serie1::NowNs()); // (cull-prio-seg)
 		CullAnterior::OnFrame(LiveControl::g_render_idle_ns); // (cull-anterior: A/B por fotograma)
 		ComputePuroAb::OnFrame(LiveControl::g_render_idle_ns); // (compute-puro A/B)
 		FrameNativo2::g_guest_consumed.fetch_add(1, std::memory_order_acq_rel); // (FRAME-NATIVO2 v13: fotograma traducido)

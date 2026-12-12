@@ -93,6 +93,8 @@ private:
 		uint64_t                  flip_request_id   = 0;
 		uint64_t                  frame_epoch       = 0;
 		uint64_t                  serial            = 0; // its place in its queue (from 1)
+		uint64_t                  gseq              = 0; // (cull-prio-seg) its place among ALL queues' submissions (Enqueue)
+		bool                      seg_pick          = false; // (cull-prio-seg) taken ahead of later compute submissions
 		uint64_t                  sweep_stamp       = 0; // (ww2) PageManager::SweepStamp when it was queued (Enqueue)
 		uint64_t                  block_epoch       = 0; // (par1) ParQueues::WakeEpoch when its slice that blocked began
 		int64_t                   enqueue_ns        = 0; // (serie1, KYTY_SERIE1) when it was queued (steady clock)
@@ -141,6 +143,7 @@ private:
 	std::atomic_uint32_t                           m_pending_commands {0};
 	uint32_t                                       m_next_queue        = 0;
 	std::array<uint64_t, QueueCount>               m_serials {};
+	uint64_t                                       m_gseq = 0; // (cull-prio-seg)
 	uint32_t                                       m_submission_count  = 0;
 	// Producer epoch is owned by m_submission_mutex; consumed epoch by m_queue_mutex.
 	uint64_t                                       m_submitted_frame   = 0;
