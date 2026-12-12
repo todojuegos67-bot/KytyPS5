@@ -1611,15 +1611,15 @@ inline std::atomic<int>* g_slot = nullptr;
 [[gnu::noinline]] inline int Leer() {
 	const char* v    = std::getenv("KYTY_TABLA_SIN_PREFETCH");
 	const char* ab   = std::getenv("KYTY_CONVAR_AB");
-	int         modo = 0;
+	int         modo = 2; // (12-12) por defecto 2: A/B log 101910, 3 ciclos -0.30/-0.15/-0.07 ms cpu, p99 mejor; =0 como antes
 	if (ab != nullptr && std::strstr(ab, "KYTY_TABLA_SIN_PREFETCH") != nullptr) modo = 3;
-	else if (v != nullptr && (v[0] == '1' || v[0] == '2')) modo = v[0] - '0';
+	else if (v != nullptr && (v[0] == '0' || v[0] == '1' || v[0] == '2')) modo = v[0] - '0';
 	int esperado = -1;
 	if (g_modo.compare_exchange_strong(esperado, modo, std::memory_order_relaxed)) {
 		std::printf("[tabla-prefetch] KYTY_TABLA_SIN_PREFETCH: %s\n",
-		            modo == 0   ? "0 (prefetch de cada linea, como antes)"
+		            modo == 0   ? "0 (prefetch de cada linea, el de antes)"
 		            : modo == 1 ? "1 (sin prefetch)"
-		            : modo == 2 ? "2 (solo la primera linea)"
+		            : modo == 2 ? "2 (solo la primera linea, por defecto)"
 		                        : "lo deciden las ventanas de KYTY_CONVAR_AB");
 		std::fflush(stdout);
 		return modo;
