@@ -41,6 +41,20 @@ public:
 		if (manager != nullptr && s_upload_owner == nullptr) HotLazy(manager, vaddr % TRACKER_REGION_SIZE, size); // (PROT-MENOS6/7)
 		return manager == nullptr ? 0 : manager->CpuModificationEpoch();
 	}
+	// (12-12 F3b) Como CpuModificationEpoch, pero distingue "epoca 0 valida" (region vigilada, sin protecciones en cola:
+	// la CPU no ha marcado nada todavia) de "no se puede probar" (sin region, varias regiones o protecciones en cola):
+	// *probada = false en ese caso.
+	[[nodiscard]] uint64_t CpuModificationEpochProbada(uint64_t vaddr, uint64_t size, bool* probada) const {
+		*probada = false;
+		if (!GuestRange{vaddr, size}.Valid() ||
+		    vaddr / TRACKER_REGION_SIZE != (vaddr + size - 1) / TRACKER_REGION_SIZE) return 0;
+		auto* manager = m_regions[vaddr / TRACKER_REGION_SIZE].load(std::memory_order_acquire);
+		if (manager == nullptr) return 0;
+		if (s_upload_owner == nullptr) HotLazy(manager, vaddr % TRACKER_REGION_SIZE, size); // (como CpuModificationEpoch)
+		if (manager->DeferredProtectionPending()) return 0;
+		*probada = true;
+		return manager->CpuModificationEpoch();
+	}
 	// (crash-ba2b1f) Crash reports: the trackers' bits of the page of `vaddr` (RegionManager::PeekPageUnlocked), no lock
 	// taken; false where no region tracks it.
 	[[nodiscard]] bool PeekPageUnlocked(uint64_t vaddr, uint32_t* bits) const noexcept {

@@ -616,9 +616,9 @@ struct Ent {
 	uint64_t       off = 0, bda = 0, epoca = 0, cpu = 0;
 };
 inline std::unordered_map<uint64_t, Ent> g_tabla; // clave = base ^ (bytes << 40)
-inline std::atomic<uint64_t>             g_mot[6] {};
+inline std::atomic<uint64_t>             g_mot[8] {}; // (F3b: 5 no registrado, 6 epoca no probable, 7 CPU sucia)
 } // namespace PielSello
-uint64_t PielPuraSelloMotivo(int i) { return i >= 0 && i < 6 ? PielSello::g_mot[i].load(std::memory_order_relaxed) : 0; }
+uint64_t PielPuraSelloMotivo(int i) { return i >= 0 && i < 8 ? PielSello::g_mot[i].load(std::memory_order_relaxed) : 0; }
 // (12-12 F1 GPU-driven) igual, y ademas la direccion de dispositivo del rango (0 si ese bufer de la cache no tiene
 // SHADER_DEVICE_ADDRESS: entonces ese draw sigue por el camino de siempre).
 bool PielPuraResolverCacheBda(uint64_t base, uint64_t bytes, uint64_t* buf, uint64_t* off, uint64_t* bda, bool sello) {
@@ -638,7 +638,7 @@ bool PielPuraResolverCacheBda(uint64_t base, uint64_t bytes, uint64_t* buf, uint
 		if (it != S::g_tabla.end()) {
 			ent = &it->second;
 			if (cache.RegisteredSince(base, bytes, ent->epoca)) m = 2;
-			else if (cache.CpuModificationEpoch(base, bytes) != ent->cpu || cache.IsRegionCpuModified(base, bytes)) m = 3;
+			else if (bool ok = false; cache.CpuModificationEpochProbada(base, bytes, &ok) != ent->cpu || !ok || cache.IsRegionCpuModified(base, bytes)) m = 3;
 			else if (!cache.TouchLiveBuffer(ent->id, vk::Buffer(ent->vk), base, bytes) || cache.GetBufferIfLive(ent->id) == nullptr) m = 4;
 			else m = 0;
 		}
@@ -663,12 +663,14 @@ bool PielPuraResolverCacheBda(uint64_t base, uint64_t bytes, uint64_t* buf, uint
 		if (sello) { // (F3) sellar solo si es el bufer REGISTRADO del rango (no uno de paso) y no quedan bytes de la CPU
 			const Common::SlotId id = cache.RegisteredBuffer(base, bytes);
 			Buffer* const        rb = id ? cache.GetBufferIfLive(id) : nullptr;
-			const uint64_t       cpu = rb == ob ? cache.CpuModificationEpoch(base, bytes) : 0;
-			if (rb == ob && cpu != 0 && !cache.IsRegionCpuModified(base, bytes)) {
+			bool                 probada = false;
+			const uint64_t       cpu     = rb == ob ? cache.CpuModificationEpochProbada(base, bytes, &probada) : 0;
+			const int            no      = rb != ob ? 5 : !probada ? 6 : cache.IsRegionCpuModified(base, bytes) ? 7 : -1;
+			if (no < 0) {
 				if (S::g_tabla.size() > 262144u) S::g_tabla.clear();
 				S::g_tabla[clave] = {id, vb, ooff, bda != nullptr ? *bda : 0, cache.RegistrationEpoch(), cpu};
 			} else {
-				S::g_mot[5].fetch_add(1, std::memory_order_relaxed);
+				S::g_mot[no].fetch_add(1, std::memory_order_relaxed);
 				S::g_tabla.erase(clave);
 			}
 		}

@@ -420,6 +420,25 @@ public:
 		}
 		return sum;
 	}
+	// (12-12 F3b) La epoca de CPU del rango con su prueba (la suma por regiones; *probada = false si alguna no se puede
+	// probar). Una epoca 0 probada es valida: nada marcado por la CPU en esas regiones.
+	[[nodiscard]] uint64_t CpuModificationEpochProbada(uint64_t vaddr, uint64_t size, bool* probada) const {
+		*probada = false;
+		if (!GuestRange {vaddr, size}.Valid()) return 0;
+		PolicyBeforeUse(vaddr, size, false);
+		const uint64_t first = vaddr / TRACKER_REGION_SIZE, last = (vaddr + size - 1) / TRACKER_REGION_SIZE;
+		if (last - first >= 64) return 0;
+		uint64_t sum = 0;
+		for (uint64_t region = first; region <= last; ++region) {
+			const uint64_t begin = std::max(vaddr, region * TRACKER_REGION_SIZE);
+			const uint64_t end   = std::min(vaddr + size, (region + 1) * TRACKER_REGION_SIZE);
+			bool           ok    = false;
+			sum += m_memory_tracker.CpuModificationEpochProbada(begin, end - begin, &ok);
+			if (!ok) return 0;
+		}
+		*probada = true;
+		return sum;
+	}
 	// A speculative translation's use of the buffer, when it is committed.
 	void TouchSpeculated(BufferId id) {
 		if (auto* buffer = m_slot_buffers.try_get(id)) TouchBuffer(*buffer);

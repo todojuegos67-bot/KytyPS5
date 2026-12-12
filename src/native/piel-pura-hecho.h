@@ -49,7 +49,8 @@ uint64_t PielPuraResolverMotivo(int i);
 bool PielPuraResolverCache(uint64_t base, uint64_t bytes, uint64_t* buf, uint64_t* off);
 // (12-12 F1 GPU-driven) igual + direccion de dispositivo del rango (0: el bufer no la tiene).
 bool PielPuraResolverCacheBda(uint64_t base, uint64_t bytes, uint64_t* buf, uint64_t* off, uint64_t* bda, bool sello = false);
-// (12-12 F3) contadores del sello: 0 acierto, 1 nuevo, 2 epoca, 3 CPU escribio, 4 id muerto/distinto, 5 no registrado.
+// (12-12 F3) contadores del sello: 0 acierto, 1 nuevo, 2 epoca, 3 CPU escribio, 4 id muerto/distinto, 5 no registrado,
+// 6 epoca de CPU no probable, 7 CPU sucia.
 uint64_t PielPuraSelloMotivo(int i);
 } // namespace Libs::Graphics
 using Libs::Graphics::PielPuraFotogramaRender;
