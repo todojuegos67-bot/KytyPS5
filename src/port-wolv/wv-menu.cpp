@@ -1499,68 +1499,47 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 		const float main_cw = std::clamp(size.x * 0.22f, U(320), U(460)); // the main menu's column
 		const float opt_on  = Ui::Anim("##bgshift", screen == Screen::Options ? 1.0f : 0.0f, 3.2f);
 		if (bg != nullptr) {
-			// (lanzador-lado) the image is fitted so the protected rectangle (the character with its claws and head and,
-			// on its left, the title) stays whole in the zone the menu leaves free: never under the menu column nor
-			// the options panel. Protected (image UV): x 0.03..0.80, y 0.04..0.97 measured on fondo-wolverine.jpg
-			// (title 0.04..0.39, claws 0.13..0.78), joined with the centre 30-70 % and the subject found by wv-fx.h.
-			float u0 = 0.03f, u1 = 0.80f;
-			const float v0 = 0.04f, v1 = 0.97f;
-			if (fx.a.valid) {
-				u0 = std::min(u0, std::max(0.0f, fx.a.sx - fx.a.sr));
-				u1 = std::max(u1, std::min(1.0f, fx.a.sx + fx.a.sr));
-			}
-			u0 = std::min(u0, 0.30f);
-			u1 = std::max(u1, 0.70f);
+			// (lanzador-fondo) the image ALWAYS covers the whole screen ('cover': scale = max(W/iw, H/ih)), never a
+			// black border. The character with its claws spans ~8-56 % of the image width (fondo-wolverine.jpg); if
+			// the menu column / options panel would reach it, the image slides left (overscaled a little so it still
+			// covers). No darkening over the image: only a soft gradient under the column/panel.
+			const float subj_r = 0.56f, gap = U(24);
+			const float cover  = std::max(size.x / bg_w, size.y / bg_h);
 			struct Fit { float k, ox, oy; };
 			auto fit = [&](float block_w) -> Fit {
-				const float gap   = U(40);
-				const float free0 = panel_left ? margin_x(size) + block_w + gap : 0.0f;
-				const float free1 = panel_left ? size.x : size.x - margin_x(size) - block_w - gap;
-				const float pad   = U(16);
-				const float cover = std::max(size.x / bg_w, size.y / bg_h);
-				const float kx    = (free1 - free0 - 2.0f * pad) / ((u1 - u0) * bg_w);
-				const float ky    = (size.y - 2.0f * pad) / ((v1 - v0) * bg_h);
-				const float k     = std::min({cover, kx, ky}) * 0.985f; // room for the breathing zoom
-				const float w = bg_w * k, h = bg_h * k;
-				// horizontally: the protected span centred in the free zone, but the image covers the screen where it can
-				float ox = (free0 + free1) * 0.5f - (u0 + u1) * 0.5f * w;
-				const float lo = free1 - pad - u1 * w, hi = free0 + pad - u0 * w; // the span inside the free zone
-				if (w >= size.x) ox = std::clamp(std::clamp(ox, size.x - w, 0.0f), lo, hi);
-				// vertically: centred when it covers; else from the top (head and title), the gap at the dark ground
-				const float oy = h >= size.y ? std::clamp((size.y - h) * 0.5f, size.y - pad - v1 * h, pad - v0 * h) : 0.0f;
+				float k = cover;
+				float ox;
+				if (!panel_left) {
+					const float limit = size.x - margin_x(size) - block_w - gap; // the subject's right edge stays left of this
+					k = std::max(k, (size.x - limit) / ((1.0f - subj_r) * bg_w));
+					k = std::min(k, cover * 1.25f);
+					const float w = bg_w * k;
+					ox = std::clamp(std::min((size.x - w) * 0.5f, limit - subj_r * w), size.x - w, 0.0f);
+				} else {
+					ox = (size.x - bg_w * k) * 0.5f;
+				}
+				const float oy = (size.y - bg_h * k) * 0.5f;
 				return {k, ox, oy};
 			};
 			const Fit   fm = fit(main_cw), fo = fit(opt_pw);
 			const float e  = Style::EaseInOut(opt_on);
 			const float k0 = fm.k + (fo.k - fm.k) * e, ox0 = fm.ox + (fo.ox - fm.ox) * e, oy0 = fm.oy + (fo.oy - fm.oy) * e;
-			// a slow breathing zoom (+-0.7 %) around the protected span's centre
-			const float br = 1.0f + 0.007f * std::sin(Ui::g_time * 0.08f);
-			const float cx = ox0 + (u0 + u1) * 0.5f * bg_w * k0, cy = oy0 + (v0 + v1) * 0.5f * bg_h * k0;
+			// very slow breathing zoom (0..+0.7 %) about the screen centre: factor >= 1, so it never uncovers an edge
+			const float br = 1.0f + 0.0035f * (1.0f + std::sin(Ui::g_time * 0.08f));
+			const float cx = size.x * 0.5f, cy = size.y * 0.5f;
+			const float ox = cx + (ox0 - cx) * br, oy = cy + (oy0 - cy) * br;
 			const float w = bg_w * k0 * br, h = bg_h * k0 * br;
-			const float ox = cx - (u0 + u1) * 0.5f * w, oy = cy - (v0 + v1) * 0.5f * h;
-			// where the fitted image leaves the screen uncovered: black, and its edges fade into it (no darkening over it)
-			bgdl->AddRectFilled(ImVec2(0, 0), size, IM_COL32_BLACK);
+			bgdl->AddRectFilled(ImVec2(0, 0), size, IM_COL32_BLACK); // never visible (the image covers it)
 			fx.DrawImage(bgdl, bg, ImVec2(ox, oy), ImVec2(ox + w, oy + h), Ui::g_time, Ui::g_unit, fx_level);
-			{
-				const ImU32 z = IM_COL32(0, 0, 0, 0), b = IM_COL32_BLACK;
-				const float fe = U(70);
-				if (oy + h < size.y) bgdl->AddRectFilledMultiColor(ImVec2(ox, oy + h - fe), ImVec2(ox + w, oy + h + 1), z, z, b, b);
-				if (oy > 0.0f) bgdl->AddRectFilledMultiColor(ImVec2(ox, oy - 1), ImVec2(ox + w, oy + fe), b, b, z, z);
-				if (ox > 0.0f) bgdl->AddRectFilledMultiColor(ImVec2(ox - 1, oy), ImVec2(ox + fe, oy + h), b, z, z, b);
-				if (ox + w < size.x) bgdl->AddRectFilledMultiColor(ImVec2(ox + w - fe, oy), ImVec2(ox + w + 1, oy + h), z, b, b, z);
-			}
 			fx.DrawSmoke(bgdl, size, false, 1.0f);
-			// legibility: only a soft, narrow gradient right behind the menu column / the panel (nothing over the character)
+			// legibility: a soft gradient only under the column / panel (alpha 0 -> 0.55), the centre untouched
 			const float blk = margin_x(size) + main_cw + (opt_pw - main_cw) * e;
-			const float gw  = U(90);
-			const float da  = 0.55f;
-			const ImU32 c0 = IM_COL32(0, 0, 0, 0), c1 = Style::Col(Style::kBlack, da);
+			const float gw  = U(120);
+			const ImU32 c0 = IM_COL32(0, 0, 0, 0), c1 = Style::Col(Style::kBlack, 0.55f);
 			if (panel_left) {
-				bgdl->AddRectFilled(ImVec2(0, 0), ImVec2(blk, size.y), c1);
-				bgdl->AddRectFilledMultiColor(ImVec2(blk, 0), ImVec2(blk + gw, size.y), c1, c0, c0, c1);
+				bgdl->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(blk + gw, size.y), c1, c0, c0, c1);
 			} else {
-				bgdl->AddRectFilled(ImVec2(size.x - blk, 0), size, c1);
-				bgdl->AddRectFilledMultiColor(ImVec2(size.x - blk - gw, 0), ImVec2(size.x - blk, size.y), c0, c1, c1, c0);
+				bgdl->AddRectFilledMultiColor(ImVec2(size.x - blk - gw, 0), size, c0, c1, c1, c0);
 			}
 		} else {
 			Style::DrawBackgroundAnimated(bgdl, ImVec2(0, 0), size, Ui::g_time);
