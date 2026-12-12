@@ -351,6 +351,42 @@ std::pair<uint64_t, uint64_t> RingRangeFromEnv() {
 	return r;
 }
 const std::pair<uint64_t, uint64_t> g_ring_range = RingRangeFromEnv();
+// KYTY_WOLV_GRANULE_RANGES (Wolverine; "lo-hi,lo-hi" hex, "0" = off): more ranges that take the
+// ring granule (g_ring_granule). Default: the two CPU-filled zones the census of medir-gpu.log
+// shows only as "CPU-clean (not GPU-dirty)":
+//  - 0x118f900000-0x1191d00000 (35 MB): game+3ee1f8b/f97/fa4, a lock-xadd linear allocator of
+//    96-byte records (base [obj+0x3e38]) filled with a 3 x 32-byte template, ~3.9k faults/s;
+//  - 0x11a8b30000-0x11aedb0000 (buffer 0x11a8b30000+0x6280000): game+3d9a41b (vmovups
+//    [rax+r13+0x60]) and the Render Thread's top write pages, never GPU-dirty in the census.
+// Same safety as the ring: a granule holding GPU-written bytes keeps the single page.
+std::vector<std::pair<uint64_t, uint64_t>> GranuleRangesFromEnv() {
+	std::vector<std::pair<uint64_t, uint64_t>> out;
+	const char* s = std::getenv("KYTY_WOLV_GRANULE_RANGES");
+	if (s == nullptr) {
+		s = "0"; // off by default until a test confirms these zones are never GPU-written
+	}
+	while (*s != '\0') {
+		char*          end = nullptr;
+		const uint64_t lo  = std::strtoull(s, &end, 16);
+		if (end == s || *end != '-') {
+			break;
+		}
+		s                  = end + 1;
+		const uint64_t hi  = std::strtoull(s, &end, 16);
+		if (end == s) {
+			break;
+		}
+		if (hi > lo) {
+			out.emplace_back(lo, hi);
+		}
+		s = (*end == ',') ? end + 1 : end;
+		if (*end != ',') {
+			break;
+		}
+	}
+	return out;
+}
+const std::vector<std::pair<uint64_t, uint64_t>> g_granule_ranges = GranuleRangesFromEnv();
 } // namespace
 
 bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept {
@@ -396,6 +432,14 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 		if (granule == 0 && g_ring_granule != 0 && fault_vaddr >= g_ring_range.first &&
 		    fault_vaddr < g_ring_range.second) {
 			granule = g_ring_granule;
+		}
+		if (granule == 0 && g_ring_granule != 0) {
+			for (const auto& r: g_granule_ranges) {
+				if (fault_vaddr >= r.first && fault_vaddr < r.second) {
+					granule = g_ring_granule;
+					break;
+				}
+			}
 		}
 		if (granule != 0) {
 			const uint64_t base = fault_vaddr & ~(granule - 1);
