@@ -179,7 +179,7 @@ void DrawPrepScanner::PrepareRun(uint64_t seq, uint32_t ordinal, const uint32_t*
 	// Same ScanRunUpcoming walk from the same packet, so the same list (KYTY_RENDER_MT=2 checks).
 	static const bool all_lists = [] {
 		const char* value = std::getenv("KYTY_RUNPREP_ALL_LISTS");
-		return value == nullptr || value[0] != '0';
+		return value != nullptr && value[0] == '1'; // OFF by default: with it on, two GPU hangs (BVH chain) at load, 991cb7f; off, none (2026-12-12)
 	}();
 	if (start) m_list_cover.clear();
 	// Runs longer than 256 dispatches keep the old cover (the ring's lists stay small: each slot keeps
