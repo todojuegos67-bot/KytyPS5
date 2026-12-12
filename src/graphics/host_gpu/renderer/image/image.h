@@ -93,6 +93,7 @@ public:
 	void CopyMip(Image& source, uint32_t mip, uint32_t layer);
 
 	void InvalidateCpuWrite(uint64_t vaddr, uint64_t size) {
+		m_partial_level_end = 0; // (sparse-parcial) a real guest write: the whole image again
 		if (ImageRangeOverlaps(info.data.address, info.data.size, vaddr, size)) {
 			m_cpu_dirty        = true;
 			m_maybe_cpu_dirty  = false;
@@ -134,10 +135,14 @@ public:
 		if (!IsCpuDirty()) {
 			EXIT("clean image cannot complete a refresh\n");
 		}
-		m_cpu_dirty        = false;
-		m_maybe_cpu_dirty  = false;
-		m_maybe_hash_valid = false;
+		m_cpu_dirty         = false;
+		m_maybe_cpu_dirty   = false;
+		m_maybe_hash_valid  = false;
+		m_partial_level_end = 0;
 	}
+	// (sparse-parcial, KYTY_TEX_SPARSE_PARTIAL) Non-zero: the pending upload is only for levels below this one (the
+	// levels that just got memory); the others already hold the guest's bytes and nothing wrote them since.
+	[[nodiscard]] uint32_t PartialLevelEnd() const noexcept { return m_cpu_dirty ? m_partial_level_end : 0; }
 
 	[[nodiscard]] bool IsGpuModified() const noexcept { return m_gpu_modified; }
 	void               MarkGpuModified() noexcept { m_gpu_modified = true; }
@@ -230,6 +235,7 @@ private:
 	CommandScheduler& m_scheduler;
 	uint64_t          m_maybe_cpu_hash   = 0;
 	bool              m_cpu_dirty        = false;
+	uint32_t          m_partial_level_end = 0;
 	bool              m_maybe_cpu_dirty  = false;
 	bool              m_maybe_hash_valid = false;
 	bool              m_gpu_modified     = false;

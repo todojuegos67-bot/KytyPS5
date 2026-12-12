@@ -1421,9 +1421,25 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 			     info.resources.layers, info.samples);
 		}
 		TileManager::Result linear {source.Handle(), source_offset, info.data.size};
+		const uint64_t linear_size = transfer.LinearSize();
+		if (const auto end = image.PartialLevelEnd(); end != 0 && !info.IsVolume() && !transfer.tiles.empty()) {
+			// (sparse-parcial) Detile only the levels that just got memory: Image::Upload copies only those.
+			std::vector<uint64_t> kept;
+			for (const auto& region: transfer.regions) {
+				if (region.imageSubresource.mipLevel < end) {
+					kept.push_back(region.bufferOffset);
+				}
+			}
+			std::erase_if(transfer.tiles, [&](const GpuTileInfo& tile) {
+				return std::find(kept.begin(), kept.end(), tile.linear_offset) == kept.end();
+			});
+			if (transfer.tiles.empty()) {
+				return;
+			}
+		}
 		if (!transfer.tiles.empty()) {
 			linear = m_tiler.Detile(source.Handle(), source_offset, info.data.size,
-			                        transfer.LinearSize(), transfer.tiles, transfer.color_transform);
+			                        linear_size, transfer.tiles, transfer.color_transform);
 		} else if (transfer.color_transform != ColorTransform::None) {
 			linear = m_tiler.TransformColor(linear, transfer.color_transform, true);
 		}
