@@ -39,8 +39,14 @@ static const std::pair<const char*, const char*> kFixedEnv[] = {
     // octaves) and logs "[loop-guard] shader 35bc2895dbbfa229 tripped" if it ever happens. KYTY_WOLV_LOOP_GUARD=0 removes it.
 };
 // The shaders guarded when KYTY_WOLV_LOOP_GUARD=1 (KYTY_LOOP_GUARD_HASHES / KYTY_LOOP_GUARD_LIMIT, LoopGuard.h).
-static const char* const kLoopGuardHashes = "35bc2895dbbfa229";
-static const char* const kLoopGuardLimit  = "65536/35bc2895dbbfa229:256";
+// d9f329a98753dc74 (CS indirecto, codigo 0x9098ea000 = eboot vaddr 0x98EA000, entrada {cabecera 0x9835c30, codigo}
+// en 0x98088f0; cadena BVH: 380b -> 48ba -> 1ca1 -> a27b -> d9f3 -> 7daa -> 4e71 -> 7e7b -> c6f8): por hilo
+// i < count (dword 0x20 del bufer de argumentos), sube al padre "do { p = parent[i]; d++; i = (p >> 3) & 0x7ffffff; }
+// while (i != 0 && p != 7)" y escribe 2 dwords con el tipo del nodo y la paridad de profundidad. Mismo arbol que
+// a27b/1ca1 (profundidad legitima < ~200). diag-bvh.log: unico shader que salta, >1048576 vueltas en 131072
+// invocaciones -> TDR. Tope 4096: con 1048576 cada ola atrapada son ~1 s de cargas dependientes (TDR igual).
+static const char* const kLoopGuardHashes = "35bc2895dbbfa229,d9f329a98753dc74";
+static const char* const kLoopGuardLimit  = "65536/35bc2895dbbfa229:256/d9f329a98753dc74:4096";
 
 // Reescalador -> --trinity --pssr-upscaler <v> (+ --dlss-folder / --fsr-folder <exe>\<folder>).
 // "XeSS" and "FSR4" are the values the wolv-upscalers branch adds to Config::PssrUpscaler.
