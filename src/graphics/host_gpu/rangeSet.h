@@ -40,6 +40,18 @@ public:
 		if (it != m_ranges.begin() && std::prev(it)->second >= address) {
 			it = std::prev(it);
 		}
+		// Already inside one range, and the loop below would take only that range (the next one
+		// starts after its end): it would erase it and put back the same (begin, end). The map is
+		// left as it is; the filter is marked as before. Same content, no tree rebalancing.
+		if (it != m_ranges.end() && it->first <= address && it->second >= end) {
+			const auto next = std::next(it);
+			if (next == m_ranges.end() || next->first > it->second) {
+				if (m_filter) {
+					m_filter->Mark(address, end);
+				}
+				return;
+			}
+		}
 		uint64_t begin = address;
 		uint64_t last  = end;
 		while (it != m_ranges.end() && it->first <= last) {
