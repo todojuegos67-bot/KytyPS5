@@ -39,6 +39,43 @@ std::atomic<int>            g_ui_depth {0};     // inside "UIViewComposite" (dep
 std::atomic<bool>           g_ui_done {false};  // this scope's first merge already has its copy
 std::atomic<uint64_t>       g_taken {0}, g_made {0};
 std::chrono::steady_clock::time_point g_window {};
+// The game's flip buffers (guest addresses), as the presenter copies them (TakeFor). The retail game sends no pass
+// markers and the merge's hash differs from build to build, so the merge is found by what it does: one compute
+// dispatch that reads one RGBA8 UI layer (>= MinWidth) and writes one of these flip buffers as storage.
+constexpr size_t      MaxFlips = 8;
+std::atomic<uint64_t> g_flips[MaxFlips] {};
+std::atomic<uint64_t> g_merge_hash {0}; // the merge's hash once found (logged once)
+
+bool IsFlip(uint64_t address) {
+	if (address == 0) {
+		return false;
+	}
+	for (auto& f: g_flips) {
+		const uint64_t v = f.load(std::memory_order_relaxed);
+		if (v == address) {
+			return true;
+		}
+		if (v == 0) {
+			return false;
+		}
+	}
+	return false;
+}
+
+void NoteFlip(uint64_t address) {
+	for (auto& f: g_flips) {
+		uint64_t v = f.load(std::memory_order_relaxed);
+		if (v == address) {
+			return;
+		}
+		if (v == 0 && f.compare_exchange_strong(v, address, std::memory_order_relaxed)) {
+			return;
+		}
+		if (v == address) {
+			return;
+		}
+	}
+}
 
 bool EnvOn() {
 	static const bool on = [] {
@@ -153,8 +190,21 @@ void BeforeDispatch(CommandBuffer& buffer, uint64_t hash, std::span<const Shader
 		return;
 	}
 	const bool in_scope = g_ui_depth.load(std::memory_order_relaxed) > 0;
-	if (!in_scope && hash != FinalMergeCompute) {
+	const uint64_t known = g_merge_hash.load(std::memory_order_relaxed);
+	if (!in_scope && hash != FinalMergeCompute && (known != 0 ? hash != known : false)) {
 		return;
+	}
+	if (!in_scope) {
+		// No marker scope (retail): only a dispatch that writes a flip buffer as storage can be the merge.
+		bool writes_flip = false;
+		for (size_t i = 0; i < images.size() && !writes_flip; ++i) {
+			writes_flip = images[i].image_id && resources[i].written &&
+			              resources[i].resource_class == ShaderRecompiler::IR::ImageResourceClass::Storage &&
+			              IsFlip(images[i].desc.info.data.address);
+		}
+		if (!writes_flip) {
+			return;
+		}
 	}
 	if (in_scope && g_ui_done.load(std::memory_order_relaxed)) {
 		return; // only the first merge of the frame: later views' flip already holds the first view's UI
@@ -194,6 +244,18 @@ void BeforeDispatch(CommandBuffer& buffer, uint64_t hash, std::span<const Shader
 	}
 	if (uis != 1 || flips != 1) {
 		return; // not the merge as expected: leave it alone (no HUD-less this frame)
+	}
+	if (g_merge_hash.load(std::memory_order_relaxed) == 0) {
+		g_merge_hash.store(hash, std::memory_order_relaxed);
+		Log::WriteToConsoleAndLog(fmt::format("[fg] hudless: fusion de la UI encontrada, shader {:016x} ({}), {}x{}\n",
+		                                      hash, in_scope ? "UIViewComposite" : "escribe el flip",
+		                                      flip->desc.info.extent.width, flip->desc.info.extent.height));
+	}
+	if (!in_scope) {
+		const auto found = g_captures.find(flip->desc.info.data.address);
+		if (found != g_captures.end() && found->second.fresh) {
+			return; // this flip buffer already has its HUD-less copy (first view only)
+		}
 	}
 	g_ui_done.store(true, std::memory_order_relaxed);
 	auto& ui_image   = cache.GetImage(ui->image_id);
@@ -255,10 +317,14 @@ bool TakeFor(CommandRecorder command, GraphicContext& graphics, uint64_t address
 	}
 	if (now - g_window >= std::chrono::seconds(5)) {
 		const float s = std::chrono::duration<float>(now - g_window).count();
-		LOGF("[fg] hudless %.1f/s (made %.1f/s)\n", static_cast<float>(g_taken.exchange(0)) / s,
-		     static_cast<float>(g_made.exchange(0)) / s);
+		Log::WriteToConsoleAndLog(fmt::format("[fg] hudless (5 s): {:.1f}/s entregadas a la frame gen, {:.1f}/s hechas, "
+		                                      "shader {:016x}\n",
+		                                      static_cast<float>(g_taken.exchange(0)) / s,
+		                                      static_cast<float>(g_made.exchange(0)) / s,
+		                                      g_merge_hash.load(std::memory_order_relaxed)));
 		g_window = now;
 	}
+	NoteFlip(address);
 	const auto found = g_captures.find(address);
 	if (found == g_captures.end() || !found->second.fresh) {
 		return false;
