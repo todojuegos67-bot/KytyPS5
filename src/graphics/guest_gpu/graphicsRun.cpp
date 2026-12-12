@@ -1514,7 +1514,7 @@ static bool SrtStatsLogged() {
 static bool SrtEarlyFlush() {
 	static const bool on = [] {
 		const char* value = std::getenv("KYTY_SRT_EARLY_FLUSH");
-		return value == nullptr || value[0] != '0';
+		return value != nullptr && value[0] == '1'; // OFF by default (2026-12-12, cuelgues al cargar)
 	}();
 	return on;
 }
