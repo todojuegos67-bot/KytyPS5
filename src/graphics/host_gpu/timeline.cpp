@@ -350,10 +350,10 @@ void SampledReport(ThreadTable& table, std::chrono::steady_clock::time_point now
 	char         line[200];
 	std::snprintf(line, sizeof(line),
 	              "[gpu-thread-cost] %.1f s, %llu sampled frames: work %.2f ms/f (waits %.2f), items %.0f/f, "
-	              "records %.0f/f | top self ms/f (kind: D draw, X/I dispatch, '.' outside):",
+	              "records %.0f/f, prof %.2f ms/f | top self ms/f (kind: D draw, X/I dispatch, '.' outside):",
 	              s, static_cast<unsigned long long>(frames), static_cast<double>(total - wait) * per_f,
 	              static_cast<double>(wait) * per_f, static_cast<double>(kinds_n) / f,
-	              static_cast<double>(table.records) / f);
+	              static_cast<double>(table.records) / f, static_cast<double>(table.prof_ticks) * per_f);
 	text += line;
 	// v-waits (12-10): the waits broken down by cause (graphicsRun.cpp): WaitEmpty = no guest
 	// submission queued (the guest CPU is the limit), WaitBlocked = every queue's front waits on
@@ -381,6 +381,7 @@ void SampledReport(ThreadTable& table, std::chrono::steady_clock::time_point now
 	}
 	text += "\n";
 	table.records            = 0;
+	table.prof_ticks         = 0;
 	table.window_time        = now;
 	table.window_ticks       = ticks_now;
 	table.window_live_frames = live_now;

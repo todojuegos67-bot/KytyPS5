@@ -149,6 +149,7 @@ struct ThreadTable {
 	uint64_t  kind_count[128] {};
 	uint64_t  kind_ticks[128] {};
 	uint64_t  records      = 0; // phase and scope records in the window
+	uint64_t  prof_ticks   = 0; // KYTY_PROF_SELF: the timers' own bookkeeping in the window
 	uint64_t  window_ticks = 0; // the window's start on both clocks
 	std::chrono::steady_clock::time_point window_time {};
 	uint64_t  window_cpu_ns[2] {}; // the thread's user and kernel time at the window's start
@@ -210,6 +211,27 @@ inline void AddPhase(const char* name, char kind, uint64_t ticks, uint64_t self)
 	table.records++;
 }
 
+// KYTY_PROF_SELF (on; =0 off): a closing phase's own bookkeeping (AddPhase, Record) counts as part
+// of that phase for its parent, and is summed apart ("prof" in [gpu-thread-cost]). Before, it
+// landed in the parent's self time: with ~31 records per item most of it in "(draw/dispatch own)".
+// Measurement only: the game's work is unchanged; one more time-stamp read per record.
+inline bool ProfSelf() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_PROF_SELF");
+		return value == nullptr || value[0] != '0';
+	}();
+	return on;
+}
+inline void CloseRecord(uint64_t start, uint64_t end, uint64_t saved_child) noexcept {
+	if (ProfSelf()) {
+		const auto after = Ticks();
+		Table().prof_ticks += after - end;
+		t_child_ticks = saved_child + (after - start);
+	} else {
+		t_child_ticks = saved_child + (end - start);
+	}
+}
+
 } // namespace Detail
 
 inline thread_local uint64_t t_hash = 0;
@@ -244,13 +266,14 @@ public:
 	}
 	~Scope() {
 		if (m_active) {
-			const auto ticks = Detail::Ticks() - m_start;
+			const auto end   = Detail::Ticks();
+			const auto ticks = end - m_start;
 			const auto child = Detail::t_child_ticks;
 			t_kind = 0;
 			Common::Sampler::g_gpu_tag.store(0, std::memory_order_relaxed);
 			Detail::AddPhase(ScopeSelfName, m_kind, ticks, ticks > child ? ticks - child : 0);
-			Detail::t_child_ticks = m_saved_child_ticks + ticks;
 			Record(m_kind, t_hash, ticks);
+			Detail::CloseRecord(m_start, end, m_saved_child_ticks);
 		}
 	}
 	Scope(const Scope&)            = delete;
@@ -290,10 +313,11 @@ public:
 	}
 	KYTY_CPU_COST_INLINE ~Phase() {
 		if (m_active) {
-			const auto ticks = Detail::Ticks() - m_start;
+			const auto end   = Detail::Ticks();
+			const auto ticks = end - m_start;
 			const auto child = Detail::t_child_ticks;
 			Detail::AddPhase(m_name, t_kind != 0 ? t_kind : '.', ticks, ticks > child ? ticks - child : 0);
-			Detail::t_child_ticks = m_saved_child_ticks + ticks;
+			Detail::CloseRecord(m_start, end, m_saved_child_ticks);
 		}
 	}
 	Phase(const Phase&)            = delete;
