@@ -148,7 +148,6 @@ static std::atomic<uint64_t> g_rec_ancla[3] {};
 static std::atomic<uint64_t> g_cam_ancla[2] {}; // (12-11o) camara de la cascada releida en el ancla: igual / CAMBIADA // (12-11m) recorte cambiado: misma textura / vista de AHORA puesta / sin vista
 static std::atomic<uint64_t> g_filas_ancla[2] {}, g_ps_ancla[2] {}, g_est_cache[2] {};
 // (12-11f) KYTY_SOMBRAS_ESTATICA_CACHE (con LIMPIO; 1 por defecto): estaticas con vertices/indices de la cache del emulador
-static std::atomic<uint64_t> g_sesgo_detras {0};
 static std::atomic<uint64_t> g_9c5f_al_juego {0}, g_fade_al_juego {0}, g_ilegible_ancla {0}, g_fade_ancla[2] {}, g_rango_ancla[2] {}, g_ib_ancla[2] {};
 // (12-11g) true si el fundido del PS esta ENCENDIDO ahora (el juego descarta / trama: el nativo de solo profundidad no vale)
 static bool FadeAhora(uint8_t k, uint64_t a, bool& ok);
@@ -1422,22 +1421,6 @@ bool Rasterizado(const Cas& s, uint32_t sel, Dib& d) {
 	else return false;
 	const bool cf = (modo & 1u) != 0, cbk = (modo & 2u) != 0;
 	d.bias = ((((modo >> 11u) & 1u) != 0 && !cf) || (((modo >> 12u) & 1u) != 0 && !cbk)) ? 1u : 0u;
-	// (12-12 c2-sesgo) [Ghidra 0xa84de0] el material escribe DOS pares: (0x27834f0, 0x27834f8) = (hi*K, lo) y
-	// (0x27834e0, 0x27834e8) = (lo*K, lo). renderDraw.cpp usa el par de DETRAS (PA_SU_POLY_OFFSET_BACK_SCALE 0x2e2 /
-	// _OFFSET 0x2e3) cuando el frente no tiene sesgo o esta recortado (cull de frente): el nativo usaba siempre el de
-	// delante (hi*K) = otra pendiente en los draws con cull de frente (zonas grandes de 9c5f1fe2 en la cascada 2, log
-	// 112741: todos los distintos con sesgo). Ahora el mismo par que el emulador; KYTY_SOMBRAS_SESGO_DETRAS=0 lo apaga.
-	static const bool detras_on = [] { const char* v = std::getenv("KYTY_SOMBRAS_SESGO_DETRAS"); return v == nullptr || v[0] != '0'; }();
-	const bool use_front = ((modo >> 11u) & 1u) != 0 && !cf;
-	if (detras_on && d.bias != 0 && !use_front) {
-		uint32_t p2 = 0, p3 = 0;
-		if (!Lee(p2, kEb + 0x27834e0ull) || !Lee(p3, kEb + 0x27834e8ull)) return false;
-		const uint32_t r2 = p2 & 0x3ffu, r3 = p3 & 0x3ffu;
-		if (r2 == 0x2e2 && r3 == 0x2e3) escala = lo * k, desp = lo;
-		else if (r2 == 0x2e3 && r3 == 0x2e2) desp = lo * k, escala = lo;
-		else return false; // (no es el par de detras: al juego)
-		g_sesgo_detras.fetch_add(1, std::memory_order_relaxed);
-	}
 	d.cull = (cf ? VK_CULL_MODE_FRONT_BIT : 0u) | (cbk ? VK_CULL_MODE_BACK_BIT : 0u);
 	d.cara = (modo & 4u) != 0 ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
 	d.cte  = desp;
@@ -2025,10 +2008,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 	uint64_t    vh = 0, vcode = 0;
 	uint32_t    vdw = 0;
 	const Clase cv = ClaseDe(vs, false, &vh, &vdw, &vcode);
-	// (12-12 c2-sesgo) KYTY_SOMBRAS_9C5F=1: de vuelta al nativo con el sesgo de detras (Rasterizado), SOLO para probarlo
-	// con KYTY_SOMBRAS_VERIFICA=1 (0 distintos en la cascada 2); sin ella, como antes: al juego.
-	static const bool v9c5f = [] { const char* v = std::getenv("KYTY_SOMBRAS_9C5F"); return v != nullptr && v[0] == '1'; }();
-	if (NativoLimpio() && vh == 0x9c5f1fe2d67ef309ull && !v9c5f) { // (12-11i) zonas grandes (log 112741): al juego
+	if (NativoLimpio() && vh == 0x9c5f1fe2d67ef309ull) { // (12-11i) zonas grandes sin causa hallada (log 112741): siempre al juego
 		g_9c5f_al_juego.fetch_add(1, std::memory_order_relaxed);
 		return mal(MVs);
 	}
@@ -4233,8 +4213,6 @@ void Informe() {
 		            static_cast<unsigned long long>(g_tex_ancla[1][0].load()), static_cast<unsigned long long>(g_tex_ancla[1][1].load()));
 		std::printf("[sombras-puras] (12-11i) VS 9c5f1fe2d67ef309 dibujado por el JUEGO (decision hasta hallar su causa): %llu draws\n",
 		            static_cast<unsigned long long>(g_9c5f_al_juego.load()));
-		std::printf("[sombras-puras] (12-12 c2-sesgo) draws con el sesgo de DETRAS (cull de frente, como renderDraw.cpp): %llu\n",
-		            static_cast<unsigned long long>(g_sesgo_detras.load()));
 		std::printf("[sombras-puras] (12-11h) fundidos que el nativo no sabe tramar, dibujados por el JUEGO: %llu | saltados por datos "
 		            "ilegibles en el ancla (tiene que ser ~0): %llu\n",
 		            static_cast<unsigned long long>(g_fade_al_juego.load()), static_cast<unsigned long long>(g_ilegible_ancla.load()));
