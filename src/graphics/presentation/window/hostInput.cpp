@@ -520,6 +520,16 @@ uint8_t KbmMouseFromName(std::string_view n) {
 	return MouseButtonFromName(n);
 }
 
+// A key name of the map -> keycode. SDL_GetKeyFromName("W") gives 'W' (0x57) and only lowers it to SDLK_W (0x77) when
+// the current keymap has 'W' as shift+key; when it does not (keymap not built yet, other layouts) the binding never
+// matched the key events (SDLK_W): WASD did nothing while Space / Escape / mouse worked. Single ASCII letters are
+// lowered here directly; the rest goes through SDL.
+SDL_Keycode KbmKeyFromName(std::string_view host) {
+	if (host.size() == 1 && host[0] >= 'A' && host[0] <= 'Z') return static_cast<SDL_Keycode>(host[0] - 'A' + 'a');
+	if (host.size() == 1 && host[0] >= 'a' && host[0] <= 'z') return static_cast<SDL_Keycode>(host[0]);
+	return NormalizeKey(SDL_GetKeyFromName(std::string(host).c_str()));
+}
+
 void KbmParse(std::string_view text, std::vector<KbmBinding>* out) {
 	while (!text.empty()) {
 		const auto end   = text.find(';');
@@ -531,7 +541,7 @@ void KbmParse(std::string_view text, std::vector<KbmBinding>* out) {
 		b.control = ControlFromName(entry.substr(0, eq));
 		const auto host = entry.substr(eq + 1);
 		b.mouse = KbmMouseFromName(host);
-		if (b.mouse == 0) b.key = NormalizeKey(SDL_GetKeyFromName(std::string(host).c_str()));
+		if (b.mouse == 0) b.key = KbmKeyFromName(host);
 		if (b.control == INVALID_CONTROL || (b.key == SDLK_UNKNOWN && b.mouse == 0)) continue;
 		if (b.key == SDLK_F1 || b.key == SDLK_F7 || b.key == SDLK_F8 || b.key == SDLK_F10 || b.key == SDLK_F11) continue;
 		// A key / button given again in the user's map replaces the default one.
@@ -578,6 +588,18 @@ bool KbmPress(SDL_Keycode key, uint8_t mouse, bool down) {
 			any = true;
 		}
 	}
+	// [teclado] the first 24 key presses: name, keycode and the action it reached (data for "the keyboard does nothing").
+	static int logged = 0;
+	if (down && mouse == 0 && logged < 24) {
+		logged++;
+		std::string acts;
+		for (const auto& b: KbmMap()) {
+			if (b.key == key && b.control < CONTROL_INFO.size()) acts += std::string(CONTROL_INFO[b.control].name) + " ";
+		}
+		std::printf("[teclado] tecla=%s codigo=0x%x -> %s\n", SDL_GetKeyName(key), static_cast<unsigned>(key),
+		            acts.empty() ? "sin accion" : acts.c_str());
+		std::fflush(stdout);
+	}
 	return any;
 }
 
@@ -608,9 +630,10 @@ void KbmStatsTick(uint64_t now_ms, bool want) {
 	if (g_kst.next_ms != 0 && any) {
 		const uint64_t c = InputDevice::g_post_calls.load(std::memory_order_relaxed);
 		const uint64_t w = InputDevice::g_post_writes.load(std::memory_order_relaxed);
-		std::printf("[mouse] capturado=%s quiere=%s eventos/s=%u (con movimiento %u) teclas/s=%u (recibidas %u) dispositivo=%d (3=teclado) "
+		std::printf("[mouse] modo=%s pico=%.2f (1.00 = stick a tope) capturado=%s quiere=%s eventos/s=%u (con movimiento %u) teclas/s=%u (recibidas %u) dispositivo=%d (3=teclado) "
 		            "stick virtual/s=%u ultimo=(%.2f,%.2f) gancho=%s llamadas/s=%llu escrituras/s=%llu\n",
-		            g_kbm.captured ? "si" : "no", want ? "si" : "no", g_kst.motion / 2, g_kst.motion_nz / 2, g_kst.keys / 2, g_kst.keys_raw / 2,
+		            InputDevice::PostDzActive() ? "nativo (tras la zona muerta, sin techo del stick)" : "stick virtual",
+		            InputDevice::g_post_peak.exchange(0.0f, std::memory_order_relaxed), g_kbm.captured ? "si" : "no", want ? "si" : "no", g_kst.motion / 2, g_kst.motion_nz / 2, g_kst.keys / 2, g_kst.keys_raw / 2,
 		            InputDevice::Active(), g_kst.stick_out / 2, g_kst.last_sx, g_kst.last_sy,
 		            InputDevice::PostDzActive() ? "activo" : "no", static_cast<unsigned long long>((c - g_kst.calls0) / 2),
 		            static_cast<unsigned long long>((w - g_kst.writes0) / 2));
@@ -721,7 +744,7 @@ void KbmSetCapture(SDL_Window* window, bool on) {
 			g_kbm.output = false;
 		}
 		LOGF("(kbm) mouse %s\n", on ? "captured" : "released");
-		std::printf("[mouse] capturado=%s\n", on ? "si" : "no");
+		std::printf("[mouse] modo=%s pico=%.2f (1.00 = stick a tope) capturado=%s\n", on ? "si" : "no");
 		std::fflush(stdout);
 	} else {
 		static int fails = 0;

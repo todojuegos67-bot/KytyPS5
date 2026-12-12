@@ -74,10 +74,19 @@ void KYTY_SYSV_ABI Hook(int pad, int stick, int ax, int ay, int mag, float x, fl
 	// (right / down) -> -1. The old path maps mouse +dx / +dy to byte > 128, so the same direction here is negative.
 	sx = -sx;
 	sy = -sy;
-	auto* e = reinterpret_cast<float*>(g_base.load(std::memory_order_relaxed) + kPadTable + static_cast<uint64_t>(pad) * 0xf0 + 0x28);
-	e[ax]   = sx;
-	e[ay]   = sy;
-	e[mag]  = std::min(m, g_max);
+	const uint64_t padp = g_base.load(std::memory_order_relaxed) + kPadTable + static_cast<uint64_t>(pad) * 0xf0;
+	auto*          e    = reinterpret_cast<float*>(padp + 0x28);
+	e[ax]               = sx;
+	e[ay]               = sy;
+	e[mag]              = std::min(m, g_max);
+	// The "axis moved" bits in pad+0x10, as FUN_03c4a3f0 sets them (0x03c4a53d..0x03c4a567: bit ax when x != 0, bit ay
+	// when y != 0). The action evaluator FUN_03be2xxx tests them (0x03be2cf0: test [pad+0x10], 1<<idx) before it reads
+	// the float at pad+0x28+idx*4 (0x03be2d1a); with a centred pad the game's dead zone left them clear, so the floats
+	// written before (9ce318d) were never read: the camera did not move.
+	auto* bits = reinterpret_cast<uint32_t*>(padp + 0x10);
+	if (sx != 0.0f) *bits |= 1u << ax;
+	if (sy != 0.0f) *bits |= 1u << ay;
+	InputDevice::g_post_peak.store(std::max(InputDevice::g_post_peak.load(std::memory_order_relaxed), m), std::memory_order_relaxed);
 	InputDevice::g_post_writes.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -93,10 +102,10 @@ void OnModuleLoaded(const char* name, uint64_t base, uint64_t size) {
 void InstallOnce() {
 	if (g_tried.load(std::memory_order_relaxed) || g_tried.exchange(true)) return;
 	const char* on = std::getenv("KYTY_WOLV_MOUSE_POSTDZ");
-	// Off by default since 5ccbb63: with it on the camera did not move with the mouse on the user's PC (no data
-	// that the game reads these floats); KYTY_WOLV_MOUSE_POSTDZ=1 tries it again.
-	if (on == nullptr || on[0] != '1') {
-		std::printf("[mouse-postdz] apagado (por defecto; KYTY_WOLV_MOUSE_POSTDZ=1 lo prueba): raton como stick virtual\n");
+	// On by default: the mouse goes straight into the game's right-stick floats after its dead zone, linear and
+	// without the stick's +-1 ceiling (KYTY_WOLV_MOUSE_POSTDZ_MAX); =0 goes back to the virtual stick.
+	if (on != nullptr && on[0] == '0') {
+		std::printf("[mouse-postdz] apagado (KYTY_WOLV_MOUSE_POSTDZ=0): raton como stick virtual\n");
 		return;
 	}
 	const char* kbm = std::getenv("KYTY_WOLV_KBM");
@@ -129,7 +138,7 @@ void InstallOnce() {
 	g_orig = reinterpret_cast<StickConv>(base + kStickConv);
 	g_pad  = static_cast<int>(EnvF("KYTY_WOLV_MOUSE_POSTDZ_PAD", 0.0f));
 	g_gain = EnvF("KYTY_WOLV_MOUSE_GAIN", 0.0045f) * 10.0f;
-	g_max  = std::clamp(EnvF("KYTY_WOLV_MOUSE_POSTDZ_MAX", 1.0f), 0.1f, 4.0f);
+	g_max  = std::clamp(EnvF("KYTY_WOLV_MOUSE_POSTDZ_MAX", 8.0f), 0.1f, 32.0f);
 	auto*          s  = reinterpret_cast<uint8_t*>(stub);
 	const uint64_t fn = reinterpret_cast<uint64_t>(&Hook);
 	s[0] = 0x48; s[1] = 0xb8; // movabs rax, Hook

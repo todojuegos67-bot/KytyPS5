@@ -48,6 +48,7 @@ inline std::atomic<bool>  g_rebinding {false};
 // (kbm) Mouse camera after the game's dead zone (KYTY_WOLV_MOUSE_POSTDZ, src/libs/wolvMouseHook.cpp): the hook on the
 // game's right-stick conversion is installed (g_postdz_on), the window has the mouse captured (g_mouse_captured) and
 // the raw relative motion not yet taken by the hook (g_post_dx / g_post_dy, in mouse counts).
+inline std::atomic<float> g_post_peak {0.0f}; // [mouse] largest value written by the hook since the last line
 inline std::atomic<bool>  g_postdz_on {false};
 inline std::atomic<bool>  g_mouse_captured {false};
 inline std::atomic<float> g_post_dx {0.0f};
