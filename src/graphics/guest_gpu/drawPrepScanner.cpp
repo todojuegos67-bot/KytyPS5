@@ -172,8 +172,20 @@ void DrawPrepScanner::PrepareRun(uint64_t seq, uint32_t ordinal, const uint32_t*
 		const char* value = std::getenv("KYTY_RUNPREP_LISTS");
 		return value == nullptr || value[0] != '0';
 	}();
+	// KYTY_RUNPREP_ALL_LISTS (default 1; =0 as before): a list also for indirect dispatches an
+	// earlier list of the run covered. The GPU thread rescans them whenever its run.converted lacks
+	// them (a run restarted after KYTY_SRT_DEFER clears it, a conversion that stops at an args
+	// buffer it cannot obtain): those were the remaining "listas en el render" (~26000/s, 9108ae0).
+	// Same ScanRunUpcoming walk from the same packet, so the same list (KYTY_RENDER_MT=2 checks).
+	static const bool all_lists = [] {
+		const char* value = std::getenv("KYTY_RUNPREP_ALL_LISTS");
+		return value == nullptr || value[0] != '0';
+	}();
 	if (start) m_list_cover.clear();
-	const bool covered = !start && std::binary_search(m_list_cover.begin(), m_list_cover.end(), packet);
+	// Runs longer than 256 dispatches keep the old cover (the ring's lists stay small: each slot keeps
+	// its vector's capacity, 4096 slots).
+	const bool covered = !start && (!all_lists || m_list_cover.size() >= 256) &&
+	                     std::binary_search(m_list_cover.begin(), m_list_cover.end(), packet);
 	if ((start || (more_lists && !covered)) && opcode == Pm4::IT_DISPATCH_INDIRECT &&
 	    (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
 		// As ScanRunUpcoming (graphicsRun.cpp), with the args of the short form left as an offset
