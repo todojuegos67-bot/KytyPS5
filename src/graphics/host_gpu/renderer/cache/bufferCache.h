@@ -249,14 +249,20 @@ public:
 	};
 	void SynchronizeRegionRequest(SyncRegionRequest& request);
 	// KYTY_HOT_CONSTANTS (live hot_constants, 1 with the weave; src/local/hot-constants.h), the GPU thread's BDA preparations.
-	// HotOpen: a bounded preparation's ranges (their heads banned); true when its syncs leave hot pages dirty or count them
-	// (value 1), HotClose after them. HotFull: an unbounded preparation's, before its syncs (regions with skipped pages
-	// given back). At 0: one relaxed load each.
+	// HotOpen: a bounded preparation's ranges (the faults on holes applied, their heads banned, the lifts owed written);
+	// true when its syncs leave holed pages dirty (value 1), HotClose after them. HotFull: an unbounded preparation's,
+	// before its syncs (the faults applied, regions with skipped pages given back, every hole lifted). At 0: one relaxed
+	// load each.
 	[[nodiscard]] bool HotOpen(std::span<const GuestRange> ranges) {
 		if (m_hot_mode == 0 && m_hot_switch->load(std::memory_order_relaxed) == 0) return false;
 		return HotOpenSlow(ranges);
 	}
 	void HotClose() { m_hot_scope = false; }
+	// The fault buffer's processing (FaultManager, on the GPU thread): pointer reads faulted on the range, which may be
+	// holes (applied at the next preparation or flip).
+	void HotNoteFault(uint64_t address, uint64_t size) {
+		if (m_hot_mode != 0) [[unlikely]] m_hot.NoteFault(address, size);
+	}
 	void HotFull() {
 		if (m_hot_mode == 0 && m_hot_switch->load(std::memory_order_relaxed) == 0) return;
 		HotFullSlow();
@@ -445,9 +451,15 @@ private:
 	[[nodiscard]] static std::pair<uint64_t, uint64_t> DownloadEnvelope(const DownloadCopy& copy);
 	void WriteDataBuffer(Buffer& buffer, uint64_t address, const void* source, uint64_t size);
 	// The BDA page tables' entries [first, first + count): written (`entries`) or cleared (null), in every table that
-	// holds them (m_bda_tables). GrowBdaTable: a table with `entries` entries at least replaces the newest.
+	// holds them (m_bda_tables); a hot constants hole written 0 (HotConstants::MaskHoles). GrowBdaTable: a table with
+	// `entries` entries at least replaces the newest.
 	void WriteBdaEntries(uint64_t first, uint64_t count, const vk::DeviceAddress* entries);
 	void GrowBdaTable(uint64_t entries);
+	// KYTY_HOT_CONSTANTS: entries at scattered pages, `entries` (page, value) sorted by page with no page twice; each run
+	// of consecutive pages one region of one copy from the staging ring into each table, one barrier pair a table.
+	void WriteBdaScattered(std::span<const std::pair<uint64_t, vk::DeviceAddress>> entries);
+	// The entry a registration writes for the 16 KiB page: its owner's device address there, 0 where no buffer holds it.
+	[[nodiscard]] vk::DeviceAddress BdaEntryOf(uint64_t page);
 	// GPU thread: InvalidateMemoryForWrite's work where GPU-written bytes are in the range.
 	void DiscardGpuWrites(uint64_t vaddr, uint64_t size);
 	void TouchBuffer(const Buffer& buffer);
@@ -496,6 +508,8 @@ private:
 	int64_t HotMode();
 	// A region's CPU epoch moved and the region marked for the BDA syncs (HotConstants: given back).
 	void HotGiveBack(uint64_t base);
+	// The lifts owed, and at a flip (`flip`) the holes due, written to the BDA page tables in one batch.
+	void HotApply(bool flip);
 	void HotFrame(uint32_t tick); // (the collector, once a flip)
 	void HotReport();
 	HotConstants          m_hot;

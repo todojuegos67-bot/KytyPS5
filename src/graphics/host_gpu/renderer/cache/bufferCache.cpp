@@ -2147,6 +2147,12 @@ void BufferCache::WriteBdaEntries(uint64_t first, uint64_t count, const vk::Devi
 		table.Fill(0, table.Size(), 0);
 	}
 	if (count == 0) return;
+	// KYTY_HOT_CONSTANTS: a registration over a holed page leaves its hole (hot-constants.h).
+	if (entries != nullptr && m_hot.HoledCount() != 0) [[unlikely]] {
+		thread_local std::vector<vk::DeviceAddress> masked;
+		masked.assign(entries, entries + count);
+		if (m_hot.MaskHoles(first, masked)) entries = masked.data();
+	}
 	for (const auto& table: m_bda_tables) {
 		const uint64_t held = table->Size() / sizeof(vk::DeviceAddress);
 		if (first >= held) continue;
@@ -2182,6 +2188,80 @@ void BufferCache::GrowBdaTable(uint64_t entries) {
 	            static_cast<unsigned long long>((bytes / sizeof(vk::DeviceAddress)) >> (30u - CACHING_PAGEBITS)),
 	            static_cast<unsigned long long>((entries - 1) << CACHING_PAGEBITS));
 	std::fflush(stdout);
+}
+
+// KYTY_HOT_CONSTANTS (hot-constants.h): holes and lifts in one batch. Recorded as WriteBdaEntries' writes are, on the GPU
+// thread into the open command buffer with rendering ended, behind barriers from all commands to the copy and back: a
+// draw recorded after it reads the new entries, one recorded before it the old.
+void BufferCache::WriteBdaScattered(std::span<const std::pair<uint64_t, vk::DeviceAddress>> entries) {
+	if (entries.empty()) return;
+	if (!m_bda_zeroed) WriteBdaEntries(0, 0, nullptr);
+	constexpr uint64_t                         Entry = sizeof(vk::DeviceAddress);
+	thread_local std::vector<vk::DeviceAddress> values;
+	thread_local std::vector<vk::BufferCopy>    runs, part;
+	values.clear();
+	runs.clear();
+	for (const auto& [page, value]: entries) {
+		if (!runs.empty() && runs.back().dstOffset + runs.back().size == page * Entry) {
+			runs.back().size += Entry;
+		} else {
+			runs.emplace_back(values.size() * Entry, page * Entry, Entry);
+		}
+		values.push_back(value);
+	}
+	const uint64_t bytes  = values.size() * Entry;
+	const uint64_t offset = m_staging_buffer.Copy(values.data(), bytes, Entry);
+	auto&          command = m_scheduler.Current();
+	command.EndRendering();
+	const auto native  = command.Handle();
+	const auto barrier = [](vk::Buffer buffer, uint64_t at, uint64_t size, vk::AccessFlags source, vk::AccessFlags destination) {
+		vk::BufferMemoryBarrier b {};
+		b.srcAccessMask       = source;
+		b.dstAccessMask       = destination;
+		b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		b.buffer              = buffer;
+		b.offset              = at;
+		b.size                = size;
+		return b;
+	};
+	const auto any = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+	for (const auto& table: m_bda_tables) {
+		part.clear();
+		uint64_t low = UINT64_MAX, high = 0;
+		for (auto run: runs) {
+			if (run.dstOffset >= table->Size()) break; // (sorted: the rest lie past it too)
+			run.size = std::min(run.size, table->Size() - run.dstOffset);
+			run.srcOffset += offset;
+			low  = std::min(low, run.dstOffset);
+			high = std::max(high, run.dstOffset + run.size);
+			part.push_back(run);
+		}
+		if (part.empty()) continue;
+		table->written_serial = m_scheduler.CommandSerial();
+		const vk::BufferMemoryBarrier before[] = {
+		    barrier(m_staging_buffer.Handle(), offset, bytes, vk::AccessFlagBits::eHostWrite, vk::AccessFlagBits::eTransferRead),
+		    barrier(table->Handle(), low, high - low, any, vk::AccessFlagBits::eTransferWrite),
+		};
+		native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
+		                       vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion, 0, nullptr, 2, before,
+		                       0, nullptr);
+		native.copyBuffer(m_staging_buffer.Handle(), table->Handle(), static_cast<uint32_t>(part.size()), part.data());
+		const vk::BufferMemoryBarrier after[] = {
+		    barrier(m_staging_buffer.Handle(), offset, bytes, vk::AccessFlagBits::eTransferRead, any),
+		    barrier(table->Handle(), low, high - low, vk::AccessFlagBits::eTransferWrite, any),
+		};
+		native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eAllCommands,
+		                       vk::DependencyFlagBits::eByRegion, 0, nullptr, 2, after, 0, nullptr);
+	}
+}
+
+// (ChangeRegister's entries: the buffer's device address advanced by 16 KiB a page from the page of its start.)
+vk::DeviceAddress BufferCache::BdaEntryOf(uint64_t page) {
+	const BufferId owner  = LoadOwner(m_page_table.Find(page)); // (one read: LoadOwner)
+	const auto*    buffer = owner ? m_slot_buffers.try_get(owner) : nullptr;
+	if (buffer == nullptr) return 0;
+	return buffer->BufferDeviceAddress() + ((page - (buffer->CpuAddress() >> CACHING_PAGEBITS)) << CACHING_PAGEBITS);
 }
 
 BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
@@ -5594,14 +5674,20 @@ void BufferCache::SynchronizeBuffersInRangeHot(uint64_t vaddr, uint64_t size) {
 
 bool BufferCache::HotOpenSlow(std::span<const GuestRange> ranges) {
 	if (HotMode() == 0) return false;
-	m_hot.Heads(ranges, [this](uint64_t base) { HotGiveBack(base); });
+	const auto back = [this](uint64_t base) { HotGiveBack(base); };
+	m_hot.Faults(back);
+	m_hot.Heads(ranges, back);
+	if (m_hot.LiftsDue()) [[unlikely]] HotApply(false); // (before this preparation's syncs and its draw)
 	m_hot_scope = true;
 	return true;
 }
 
 void BufferCache::HotFullSlow() {
 	if (HotMode() == 0) return;
-	m_hot.Full([this](uint64_t base) { HotGiveBack(base); });
+	const auto back = [this](uint64_t base) { HotGiveBack(base); };
+	m_hot.Faults(back);
+	m_hot.Full(back);
+	if (m_hot.LiftsDue()) [[unlikely]] HotApply(false);
 }
 
 int64_t BufferCache::HotMode() {
@@ -5610,7 +5696,10 @@ int64_t BufferCache::HotMode() {
 	if (mode != m_hot_mode) [[unlikely]] {
 		const auto back = [this](uint64_t base) { HotGiveBack(base); };
 		HotReport(); // (the table as it stood, when its report is due)
-		if (mode == 0) m_hot.Clear(back);
+		if (mode == 0) {
+			m_hot.Clear(back);
+			HotApply(false); // (every hole lifted at once)
+		}
 		m_hot_mode = mode;
 	}
 	return mode;
@@ -5622,9 +5711,37 @@ void BufferCache::HotGiveBack(uint64_t base) {
 	BdaDirtyRegions::Mark(base / TRACKER_REGION_SIZE);
 }
 
+void BufferCache::HotApply(bool flip) {
+	if (flip ? !m_hot.Due() : !m_hot.LiftsDue()) return;
+	thread_local std::vector<std::pair<uint64_t, vk::DeviceAddress>> entries;
+	entries.clear();
+	m_hot.Lifts([&](uint64_t page) { entries.emplace_back(page, BdaEntryOf(page)); });
+	if (flip) m_hot.Holes([&](uint64_t page) { entries.emplace_back(page, vk::DeviceAddress {0}); });
+	if (entries.empty()) return;
+	// By page, a page lifted and holed in one batch holed (the later).
+	std::stable_sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+	size_t kept = 0;
+	for (const auto& entry: entries) {
+		if (kept != 0 && entries[kept - 1].first == entry.first) {
+			entries[kept - 1] = entry;
+		} else {
+			entries[kept++] = entry;
+		}
+	}
+	entries.resize(kept);
+	if (!flip) {
+		LiveCounters::Add(LiveCounters::HotLiftWrites);
+		m_hot.NoteMidFrameWrite();
+	}
+	WriteBdaScattered(entries);
+}
+
 void BufferCache::HotFrame(uint32_t tick) {
 	if (HotMode() == 0) return;
-	m_hot.Frame(tick, [this](uint64_t base) { HotGiveBack(base); });
+	const auto back = [this](uint64_t base) { HotGiveBack(base); };
+	m_hot.Faults(back);
+	m_hot.Frame(tick, back);
+	HotApply(true); // (the lifts owed, then the holes due: recorded after every draw of this frame)
 	HotReport();
 }
 
