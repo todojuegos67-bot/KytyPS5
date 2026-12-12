@@ -87,6 +87,7 @@
 #include "local/ds-censo-escena.h" // (F5 pase 3, KYTY_NATIVO_PASE_ESCENA=2: censo por pase)
 #include "local/censo-nativo.h" // (censo-nativo, KYTY_CENSO_NATIVO=1: [censo-vgeo] y [censo-sombras-xpr], solo mide)
 #include "local/sombras-cascadas.h" // (sombras-lejanas, KYTY_SOMBRAS_CASCADAS=1: draws y ms por cascada del sol)
+#include "native/rn/rn-sombras-puras.h" // (12-12 sesgo-9c5f)
 #include "local/censo-sombras-xpr.h" // (12-12 censo-xpr, KYTY_SOMBRAS_XPR_CENSO=1)
 #include "local/piel-sombras.h"     // (12-12 censo-xpr: PielSombras::Soltar)
 #include "native/piel-pura-hecho.h"  // (12-12 censo-xpr: PielPuraResolverCacheBda)
@@ -3951,6 +3952,13 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 		}
 		// (12-12 censo-xpr, KYTY_SOMBRAS_XPR_CENSO=1: local/censo-sombras-xpr.h) Solo mide: los XPR de las cascadas por par
 		// VS/PS, args CPU/GPU, coste del sello por rango (1 de cada 8) y, desde aqui hasta el siguiente paso, el del emulador.
+		// (12-12 sesgo-9c5f, KYTY_SOMBRAS_9C5F=1) Solo LEE el contexto: DB_FMT_CNTL y CLAMP de los draws de una cascada de
+		// sombras-puras, los que renderDraw.cpp usa para su sesgo, para que el 9c5f nativo haga la misma cuenta.
+		if (SombrasPurasSesgo::On() && spec == nullptr && !m_state_only && Pm4ClassOf(opcode) == LiveCensus::Pm4Draw) {
+			const auto& po = m_ctx.GetPolyOffset();
+			SombrasPurasSesgo::Anotar(m_ctx.GetDepthRenderTarget().z_read_base_addr, m_ctx.GetDepthDepthView().slice_start, po.neg_num_db_bits,
+			                          po.db_is_float_fmt, std::bit_cast<uint32_t>(po.clamp));
+		}
 		if (opcode == Pm4::IT_DRAW_INDEX_INDIRECT && CensoSombrasXpr::On() && spec == nullptr && !m_state_only && GuestGpu::IsGpuThread() &&
 		    remaining_dw >= 5) {
 			CensoXprPaquete(packet);

@@ -1315,6 +1315,7 @@ struct Dib {
 	uint32_t     cuenta = 0, inicio = 0, isz = 2;
 	uint32_t     cull = 0, cara = 0, bias = 0;
 	float        cte = 0, pend = 0;
+	float        clamp = 0; // (12-12 sesgo-9c5f: solo 9c5f con KYTY_SOMBRAS_9C5F=1; el resto 0, como antes)
 	float        push[28] {}; // (r0, r1, r2, pad; con PS que muestrea ademas f0, f1, f2: gpu_rn_sombras_ps.frag)
 	// (12-09h) PS que muestrea: pipeline por formato de la UV (-1: el de solo profundidad), la UV (enlace 1) y las dos
 	// texturas (indices en Cas::tex: ruido en el enlace 1, alfa en el 2; sin una, la otra en los dos)
@@ -1397,12 +1398,16 @@ bool Destino(const Cas& s, SombrasPurasDestino::Destino& d, uint32_t& capa) {
 	if (!SombrasPurasDestino::Buscar(dir, &d)) return g_dst_mot[3].fetch_add(1, std::memory_order_relaxed), false;
 	const bool ok = capa < d.capas && d.formato == static_cast<uint32_t>(VK_FORMAT_D32_SFLOAT) && d.ancho != 0 && d.alto != 0 && d.imagen != 0;
 	if (!ok) g_dst_mot[4].fetch_add(1, std::memory_order_relaxed);
-	else CensoSombrasXpr::Publicar(s.c, dir, capa); // (12-12 censo-xpr: el destino de esta cascada, para el hilo de render)
+	else CensoSombrasXpr::Publicar(s.c, dir, capa), SombrasPurasSesgo::PublicarDestino(s.c, dir, capa); // (12-12 censo-xpr / sesgo-9c5f)
 	return ok;
 }
 
 // Rasterizado del material (bloque ctx+0x1d8/+0x1e8/+0x1f8 segun mat+0x3e0) [Ghidra 0xa84de0 / 0x911900 / 0x902350].
-bool Rasterizado(const Cas& s, uint32_t sel, Dib& d) {
+// exacto (12-12 sesgo-9c5f): la MISMA cuenta que renderDraw.cpp 593-605 (cara delante/detras, DB_IS_FLOAT_FMT /
+// NEG_NUM_DB_BITS con KYTY_SHADOW_FIX sobre el destino D32_SFLOAT comprobado en Destino(), escala / 16, clamp); si falta
+// algo (registros no anotados, o el sesgo saldria de la cara de detras, que el bloque no trae) false: ese draw al juego.
+std::atomic<uint64_t> g_sesgo9[3] {}; // [0] exacto, [1] sin anotar (al juego), [2] cara de detras (al juego)
+bool Rasterizado(const Cas& s, uint32_t sel, Dib& d, bool exacto = false) {
 	uint32_t       blk[4] {};
 	const uint64_t ctx = static_cast<uint64_t>(s.rc[0]);
 	uint32_t       p0 = 0, p1 = 0;
@@ -1425,6 +1430,19 @@ bool Rasterizado(const Cas& s, uint32_t sel, Dib& d) {
 	d.cara = (modo & 4u) != 0 ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
 	d.cte  = desp;
 	d.pend = escala / 16.0f; // (D32 float: constante tal cual y escala / 16, como renderDraw.cpp)
+	d.clamp = 0.0f;
+	if (exacto && d.bias != 0) {
+		const uint64_t pof = s.c >= 0 && s.c < 4 ? SombrasPurasSesgo::g_pof[s.c].load(std::memory_order_relaxed) : 0;
+		if ((pof >> 63u) == 0) return g_sesgo9[1].fetch_add(1, std::memory_order_relaxed), false;
+		if (!(((modo >> 11u) & 1u) != 0 && !cf)) return g_sesgo9[2].fetch_add(1, std::memory_order_relaxed), false; // (usaria back_*)
+		const int8_t neg  = static_cast<int8_t>(pof & 0xffu);
+		const bool   flot = ((pof >> 8u) & 1u) != 0;
+		static const bool fix = [] { const char* e = std::getenv("KYTY_SHADOW_FIX"); return e == nullptr || e[0] != '0'; }();
+		d.cte   = flot || !fix ? desp : std::ldexp(desp, 24 + neg);
+		d.clamp = std::bit_cast<float>(static_cast<uint32_t>((pof >> 16u) & 0xffffffffull));
+		g_sesgo9[0].fetch_add(1, std::memory_order_relaxed);
+		return true; // (sin tocar g_c[].slope/cte: el informe sigue mostrando la del resto)
+	}
 	g_c[s.c].slope.store(d.pend, std::memory_order_relaxed);
 	g_c[s.c].cte.store(desp, std::memory_order_relaxed);
 	return true;
@@ -2008,7 +2026,8 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 	uint64_t    vh = 0, vcode = 0;
 	uint32_t    vdw = 0;
 	const Clase cv = ClaseDe(vs, false, &vh, &vdw, &vcode);
-	if (NativoLimpio() && vh == 0x9c5f1fe2d67ef309ull) { // (12-11i) zonas grandes sin causa hallada (log 112741): siempre al juego
+	const bool es9c5f = vh == 0x9c5f1fe2d67ef309ull;
+	if (NativoLimpio() && es9c5f && !SombrasPurasSesgo::On()) { // (12-12 sesgo-9c5f: KYTY_SOMBRAS_9C5F=1 lo intenta nativo con el sesgo exacto) // (12-11i) zonas grandes sin causa hallada (log 112741): siempre al juego
 		g_9c5f_al_juego.fetch_add(1, std::memory_order_relaxed);
 		return mal(MVs);
 	}
@@ -2189,7 +2208,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 	}
 	d.isz = (iv1 & 0x3fff0000u) == 0x40000u ? 4u : 2u;
 	if (!Lee(m3e0, mat + 0x3e0)) return mal(MOtro);
-	if (!Rasterizado(s, m3e0 == 2 ? 2u : m3e0 == 1 ? 1u : 0u, d)) return mal(MRas);
+	if (!Rasterizado(s, m3e0 == 2 ? 2u : m3e0 == 1 ? 1u : 0u, d, es9c5f && SombrasPurasSesgo::On())) return mal(MRas);
 	uint64_t                 ibytes = 0;
 	const MallasPuras::Vista vi     = Reintenta([&] { return MallasPuras::BuscarRanura(cmesh, 0, &ibytes); }, g_esp_malla);
 	if (!vi) {
@@ -2663,7 +2682,7 @@ void Antes(VkCommandBuffer cb, const Dib& d, uint32_t q) {
 	D.vkCmdSetDepthWriteEnable(cb, VK_FALSE);
 	D.vkCmdSetDepthCompareOp(cb, VK_COMPARE_OP_GREATER);
 	D.vkCmdSetDepthBiasEnable(cb, VK_TRUE);
-	D.vkCmdSetDepthBias(cb, (d.bias != 0 ? d.cte : 0.0f) - 2.0f, 0.0f, d.bias != 0 ? d.pend : 0.0f);
+	D.vkCmdSetDepthBias(cb, (d.bias != 0 ? d.cte : 0.0f) - 2.0f, d.bias != 0 ? d.clamp : 0.0f, d.bias != 0 ? d.pend : 0.0f);
 	D.vkCmdBeginQuery(cb, g_v.pool, q, VK_QUERY_CONTROL_PRECISE_BIT);
 }
 void Despues(VkCommandBuffer cb, uint32_t q) { RnEnvio::D().vkCmdEndQuery(cb, g_v.pool, q); }
@@ -3422,12 +3441,12 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 	};
 	static_assert(sizeof(GdReg) == 144);
 	struct GdPend {
-		uint32_t    cull, cara, bias, ct, pd;
+		uint32_t    cull, cara, bias, ct, pd, cl;
 		int32_t     pipe;
 		VkImageView v0, v1;
 		VkSampler   s0, s1;
 		uint32_t    reg, dib;
-		auto        Tupla() const { return std::tie(pipe, v0, v1, s0, s1, cull, cara, bias, ct, pd); }
+		auto        Tupla() const { return std::tie(pipe, v0, v1, s0, s1, cull, cara, bias, ct, pd, cl); }
 	};
 	static thread_local std::vector<GdPend> gd_pend; // (12-12 ancla2: sin reservar memoria en cada ancla)
 	gd_pend.clear();
@@ -3442,7 +3461,7 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 		D.vkCmdSetCullMode(cb, d.cull);
 		D.vkCmdSetFrontFace(cb, static_cast<VkFrontFace>(d.cara));
 		D.vkCmdSetDepthBiasEnable(cb, d.bias != 0 ? VK_TRUE : VK_FALSE);
-		D.vkCmdSetDepthBias(cb, d.cte, 0.0f, d.pend);
+		D.vkCmdSetDepthBias(cb, d.cte, d.clamp, d.pend);
 	};
 	const uint64_t regs = t->gd_regs.bda;
 	auto GdBind = [&](int pipe, size_t i) {
@@ -3527,6 +3546,7 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 					g.cull = d.cull, g.cara = d.cara, g.bias = d.bias != 0 ? 1u : 0u;
 					std::memcpy(&g.ct, &d.cte, 4);
 					std::memcpy(&g.pd, &d.pend, 4);
+					std::memcpy(&g.cl, &d.clamp, 4);
 					g.pipe = d.pipe_t;
 					if (d.pipe_t >= 0) {
 						g.v0 = t->ii[2 * i].imageView, g.s0 = t->ii[2 * i].sampler;
@@ -3541,7 +3561,7 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 		D.vkCmdSetCullMode(cb, d.cull);
 		D.vkCmdSetFrontFace(cb, static_cast<VkFrontFace>(d.cara));
 		D.vkCmdSetDepthBiasEnable(cb, d.bias != 0 ? VK_TRUE : VK_FALSE);
-		D.vkCmdSetDepthBias(cb, d.cte, 0.0f, d.pend);
+		D.vkCmdSetDepthBias(cb, d.cte, d.clamp, d.pend);
 		if (d.pipe_t < 0) {
 			D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.pipe);
 			D.vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.layout, 0, 1, &w);
@@ -3754,13 +3774,13 @@ RnEnvio::Lista* GrabarLista(Cas& s) {
 		uint32_t ct = 0, pd = 0;
 		std::memcpy(&ct, &d.cte, 4);
 		std::memcpy(&pd, &d.pend, 4);
-		const uint64_t r = (uint64_t {d.cull} | uint64_t {d.cara} << 2u | uint64_t {d.bias} << 3u) ^ (uint64_t {ct} << 4u) ^ (uint64_t {pd} << 32u);
+		const uint64_t r = (uint64_t {d.cull} | uint64_t {d.cara} << 2u | uint64_t {d.bias} << 3u) ^ (uint64_t {ct} << 4u) ^ (uint64_t {pd} << 32u) ^ (uint64_t {std::bit_cast<uint32_t>(d.clamp)} * 0x9e3779b97f4a7c15ull);
 		if (r != ras) {
 			ras = r;
 			D.vkCmdSetCullMode(cb, d.cull);
 			D.vkCmdSetFrontFace(cb, static_cast<VkFrontFace>(d.cara));
 			D.vkCmdSetDepthBiasEnable(cb, d.bias != 0 ? VK_TRUE : VK_FALSE);
-			D.vkCmdSetDepthBias(cb, d.cte, 0.0f, d.pend);
+			D.vkCmdSetDepthBias(cb, d.cte, d.clamp, d.pend);
 		}
 		D.vkCmdBindVertexBuffers(cb, 0, 1, &d.vb, &d.vo);
 		D.vkCmdBindIndexBuffer(cb, d.ib, d.io, d.isz == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
@@ -3799,13 +3819,13 @@ RnEnvio::Lista* GrabarLista(Cas& s) {
 		uint32_t ct = 0, pd = 0;
 		std::memcpy(&ct, &d.cte, 4);
 		std::memcpy(&pd, &d.pend, 4);
-		const uint64_t r = (uint64_t {d.cull} | uint64_t {d.cara} << 2u | uint64_t {d.bias} << 3u) ^ (uint64_t {ct} << 4u) ^ (uint64_t {pd} << 32u);
+		const uint64_t r = (uint64_t {d.cull} | uint64_t {d.cara} << 2u | uint64_t {d.bias} << 3u) ^ (uint64_t {ct} << 4u) ^ (uint64_t {pd} << 32u) ^ (uint64_t {std::bit_cast<uint32_t>(d.clamp)} * 0x9e3779b97f4a7c15ull);
 		if (r != ras) {
 			ras = r;
 			D.vkCmdSetCullMode(cb, d.cull);
 			D.vkCmdSetFrontFace(cb, static_cast<VkFrontFace>(d.cara));
 			D.vkCmdSetDepthBiasEnable(cb, d.bias != 0 ? VK_TRUE : VK_FALSE);
-			D.vkCmdSetDepthBias(cb, d.cte, 0.0f, d.pend);
+			D.vkCmdSetDepthBias(cb, d.cte, d.clamp, d.pend);
 		}
 		const VkBuffer     bufs[2] = {d.vb, d.uvb};
 		const VkDeviceSize offs[2] = {d.vo, d.uvo}, pasos[2] = {12, d.uvs};
@@ -3859,13 +3879,13 @@ RnEnvio::Lista* GrabarLista(Cas& s) {
 		uint32_t ct = 0, pd = 0;
 		std::memcpy(&ct, &d.cte, 4);
 		std::memcpy(&pd, &d.pend, 4);
-		const uint64_t r = (uint64_t {d.cull} | uint64_t {d.cara} << 2u | uint64_t {d.bias} << 3u) ^ (uint64_t {ct} << 4u) ^ (uint64_t {pd} << 32u);
+		const uint64_t r = (uint64_t {d.cull} | uint64_t {d.cara} << 2u | uint64_t {d.bias} << 3u) ^ (uint64_t {ct} << 4u) ^ (uint64_t {pd} << 32u) ^ (uint64_t {std::bit_cast<uint32_t>(d.clamp)} * 0x9e3779b97f4a7c15ull);
 		if (r != ras) {
 			ras = r;
 			D.vkCmdSetCullMode(cb, d.cull);
 			D.vkCmdSetFrontFace(cb, static_cast<VkFrontFace>(d.cara));
 			D.vkCmdSetDepthBiasEnable(cb, d.bias != 0 ? VK_TRUE : VK_FALSE);
-			D.vkCmdSetDepthBias(cb, d.cte, 0.0f, d.pend);
+			D.vkCmdSetDepthBias(cb, d.cte, d.clamp, d.pend);
 		}
 		D.vkCmdBindIndexBuffer(cb, d.ib, d.io, d.isz == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
 		if (vq != UINT32_MAX) Ver::Antes(cb, d, vq + static_cast<uint32_t>(&d - s.dib.data()));
@@ -4213,6 +4233,14 @@ void Informe() {
 		            static_cast<unsigned long long>(g_tex_ancla[1][0].load()), static_cast<unsigned long long>(g_tex_ancla[1][1].load()));
 		std::printf("[sombras-puras] (12-11i) VS 9c5f1fe2d67ef309 dibujado por el JUEGO (decision hasta hallar su causa): %llu draws\n",
 		            static_cast<unsigned long long>(g_9c5f_al_juego.load()));
+		if (SombrasPurasSesgo::On()) {
+			const uint64_t pf = SombrasPurasSesgo::g_pof[2].load(std::memory_order_relaxed);
+			std::printf("[sombras-puras] (12-12 sesgo-9c5f) KYTY_SOMBRAS_9C5F=1: 9c5f nativos con sesgo exacto %llu | al juego: registros "
+			            "sin anotar %llu, cara de detras %llu | cascada 2: anotado %d neg_num_db_bits %d float %d clamp %g\n",
+			            static_cast<unsigned long long>(g_sesgo9[0].load()), static_cast<unsigned long long>(g_sesgo9[1].load()),
+			            static_cast<unsigned long long>(g_sesgo9[2].load()), static_cast<int>(pf >> 63u), static_cast<int>(static_cast<int8_t>(pf & 0xffu)),
+			            static_cast<int>((pf >> 8u) & 1u), static_cast<double>(std::bit_cast<float>(static_cast<uint32_t>((pf >> 16u) & 0xffffffffull))));
+		}
 		std::printf("[sombras-puras] (12-11h) fundidos que el nativo no sabe tramar, dibujados por el JUEGO: %llu | saltados por datos "
 		            "ilegibles en el ancla (tiene que ser ~0): %llu\n",
 		            static_cast<unsigned long long>(g_fade_al_juego.load()), static_cast<unsigned long long>(g_ilegible_ancla.load()));

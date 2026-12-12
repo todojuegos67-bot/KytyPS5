@@ -4,6 +4,7 @@
 // 0x912080 en 0xa13650), sin aprender nada de los draws del emulador. Lo publica TextureCache al construirse.
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 
 namespace SombrasPurasDestino {
 struct Destino {
@@ -32,3 +33,30 @@ inline void AlEnviar(const void* addr, uint32_t dw) {
 	if (const Fn f = g_fn.load(std::memory_order_acquire); f != nullptr) f(reinterpret_cast<uint64_t>(addr), dw);
 }
 } // namespace SombrasPurasEnvio
+
+// (12-12 sesgo-9c5f, KYTY_SOMBRAS_9C5F=1; apagado: 9c5f1fe2 al juego como antes) Sesgo EXACTO del emulador para el VS
+// 9c5f1fe2 nativo: renderDraw.cpp (ConvertPolygonOffsetConstantFactor) usa PA_SU_POLY_OFFSET_DB_FMT_CNTL (NEG_NUM_DB_BITS,
+// DB_IS_FLOAT_FMT) y PA_SU_POLY_OFFSET_CLAMP del contexto, que el bloque del material no trae. El grabador publica el
+// destino de cada cascada (hilo del juego) y el hilo de render (graphicsRun.cpp, SOLO LEE el contexto en cada draw de esa
+// cascada; renderDraw.cpp no se toca) anota esos dos registros. Sin anotar: ese draw al juego (nunca cero nativos).
+namespace SombrasPurasSesgo {
+[[nodiscard]] inline bool On() {
+	static const bool on = [] { const char* v = std::getenv("KYTY_SOMBRAS_9C5F"); return v != nullptr && v[0] == '1'; }();
+	return on;
+}
+inline std::atomic<uint64_t> g_z[4] {};
+inline std::atomic<uint32_t> g_capa[4] {};
+inline std::atomic<uint64_t> g_pof[4] {}; // (bit 63 = anotado | clamp (bits de float) << 16 | float << 8 | neg_num_db_bits)
+inline void PublicarDestino(int c, uint64_t z, uint32_t capa) {
+	if (!On() || c < 0 || c > 3) return;
+	g_capa[c].store(capa, std::memory_order_relaxed);
+	g_z[c].store(z, std::memory_order_release);
+}
+inline void Anotar(uint64_t z, uint32_t capa, int8_t neg, bool flot, uint32_t clamp_bits) {
+	if (z == 0) return;
+	for (int c = 0; c < 4; ++c)
+		if (g_z[c].load(std::memory_order_acquire) == z && g_capa[c].load(std::memory_order_relaxed) == capa)
+			g_pof[c].store((1ull << 63u) | (uint64_t {clamp_bits} << 16u) | (flot ? 1u << 8u : 0u) | static_cast<uint8_t>(neg),
+			               std::memory_order_relaxed);
+}
+} // namespace SombrasPurasSesgo
