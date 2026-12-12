@@ -33,6 +33,10 @@ for f in ['wv-menu.cpp', 'wv-precompile.cpp']:
     for m in re.finditer(r'\bT_?\(\s*((?:' + LIT + r'\s*)+)\)', s):
         k = ''.join(dec(x) for x in re.findall(LIT, m.group(1)))
         if k not in keys: missing_keys += 1; print('NOT IN TABLE', f, k)
+    for m in re.finditer(r'Choice\s+\w+\[\]\s*=\s*\{(.*?)\};', s, re.S):  # option values shown through Items()
+        for k in re.findall(r'\{\s*' + LIT + r'\s*,\s*' + LIT, m.group(1)):
+            k = dec(k[1])
+            if re.search(r'[a-záéíóúñ]{3}', k) and k not in keys: missing_keys += 1; print('NOT IN TABLE', f, k)
 long = []
 for r in rows:
     if len(r) != len(LANGS) or len(r[0]) > 40: continue
