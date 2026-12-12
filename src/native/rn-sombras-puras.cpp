@@ -244,11 +244,18 @@ constexpr const char*        kSitioNom[kSitios] = {"otro", "PS g (fundido)", "PS
                                                    "PS fila+128/uv", "PS V# [2]+0x10 (LOD)", "PS camara+0x6ac", "PS umbral b2",
                                                    "PS c0 pbase (fila)", "rango/indices", "T#"};
 inline thread_local int      t_sitio = 0;
+inline thread_local bool     t_ligero = false; // (12-12 ancla2) sin cronometro ni contadores por lectura (solo cuenta las lentas)
+inline thread_local uint64_t t_lentas_loc = 0;
 inline thread_local bool     t_um_omitir = false; // (12-12 umbral-gpu) PsParams no lee el umbral: deja su direccion
 inline thread_local uint64_t t_um_dir = 0, t_um_b2 = 0, t_um_bytes = 0;
 std::atomic<uint64_t>        g_si_n[kSitios] {}, g_si_lentas[kSitios] {}, g_si_ns[kSitios] {}, g_si_ns_lentas[kSitios] {};
 inline bool LeeBytes(void* out, uint64_t addr, uint64_t n) {
 	if (addr == 0) return false;
+	if (t_ligero) { // (12-12 ancla2) mismo resultado: directa y, si alguna pagina no se puede leer, la de siempre
+		if (t_rapida && Common::GuardedCopy(out, reinterpret_cast<const void*>(addr), n) == 0) return true;
+		if (t_rapida) ++t_lentas_loc;
+		return Libs::LibKernel::Memory::NativeGuardedRead(out, reinterpret_cast<const void*>(addr), n);
+	}
 	const int      si = t_sitio;
 	const uint64_t q0 = RnEnvio::AhoraNs();
 	bool           ok = true, lenta = false;
@@ -2907,6 +2914,17 @@ static bool LecturaRapida() { // (12-12) KYTY_SOMBRAS_LECTURA=1 en una ventana d
 	static std::atomic<int>* const slot = AbInterruptores::Slot("KYTY_SOMBRAS_LECTURA");
 	return slot->load(std::memory_order_relaxed) == 1;
 }
+// (12-12 ancla2) KYTY_SOMBRAS_ANCLA2=1 en una ventana de KYTY_CONVAR_AB (o fijo en el entorno). Apagado por defecto.
+// Mismo resultado, menos trabajo en el ancla: camara por lectura directa, sin el T# del ruido ni el fundido (solo se
+// contaban), lecturas sin cronometro por lectura, partes sumadas una vez por ancla, direccion del bufer de UV por ancla.
+static bool Ancla2() {
+	static const bool env = [] { const char* v = std::getenv("KYTY_SOMBRAS_ANCLA2"); return v != nullptr && v[0] == '1'; }();
+	if (env) return true;
+	if (!AbInterruptores::g_ready.load(std::memory_order_acquire)) return false;
+	static std::atomic<int>* const slot = AbInterruptores::Slot("KYTY_SOMBRAS_ANCLA2");
+	return slot->load(std::memory_order_relaxed) == 1;
+}
+std::atomic<uint64_t> g_a2_anclas {0}, g_a2_ns {0}, g_a2_bda_llamadas {0}, g_a2_bda_cache {0};
 static bool GdOn() {
 	if (GdEntorno()) return true;
 	if (!AbInterruptores::g_ready.load(std::memory_order_acquire)) return false;
@@ -2972,6 +2990,12 @@ static void InformeGd() {
 		            an, U(t[0]), U(t[1]), U(t[2]), U(t[6]), U(t[3]), U(t[4]), U(t[5]), U(t[7]), U(e[0]), U(e[1]), U(e[2]), U(e[3]), U(e[4]),
 		            static_cast<unsigned long long>(g_lr_directas.exchange(0)), static_cast<unsigned long long>(g_lr_lentas.exchange(0)));
 	}
+	{ // (12-12 ancla2)
+		const double n2 = static_cast<double>(g_a2_anclas.exchange(0)), ns2 = static_cast<double>(g_a2_ns.exchange(0));
+		std::printf("[sombras-ancla] (12-12 ancla2) anclas con ANCLA2 %.0f, %.2f us/ancla | direccion del bufer de UV: llamadas %llu, reutilizadas %llu\n",
+		            n2, n2 > 0 ? ns2 / n2 / 1000.0 : 0.0, (unsigned long long) g_a2_bda_llamadas.exchange(0),
+		            (unsigned long long) g_a2_bda_cache.exchange(0));
+	}
 	{ // (12-12 sitios) lecturas del ancla por sitio: us por ancla, veces por ancla, lentas
 		const double an = a + av;
 		std::printf("[sombras-ancla] (12-12) umbral del LOD: por la GPU %llu, leido en el ancla (sin direccion) %llu, leido al grabar (sin GD) %llu\n",
@@ -2989,12 +3013,14 @@ static void InformeGd() {
 	std::fflush(stdout);
 }
 bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd);
+thread_local bool t_a2_ultima = false;
 bool GrabarTarde(void* p, VkCommandBuffer cb) {
 	auto*          t  = static_cast<Tarde*>(p);
 	const bool     gd = t->gd_cap != 0 && g_vk.pipe_gd != VK_NULL_HANDLE && GdOn();
 	const uint64_t t0 = RnEnvio::AhoraNs();
 	const bool     r  = GrabarTardeCuerpo(t, cb, gd);
 	const uint64_t dt = RnEnvio::AhoraNs() - t0;
+	if (t_a2_ultima) g_a2_anclas.fetch_add(1, std::memory_order_relaxed), g_a2_ns.fetch_add(dt, std::memory_order_relaxed);
 	(gd ? g_gd_ns : g_gd_ns_viejo).fetch_add(dt, std::memory_order_relaxed);
 	(gd ? g_gd_anclas : g_gd_anclas_viejo).fetch_add(1, std::memory_order_relaxed);
 	InformeGd();
@@ -3004,7 +3030,20 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 	const auto& D = RnEnvio::D();
 	bool        hay = false;
 	uint64_t    tq  = RnEnvio::AhoraNs(); // (12-12 desglose del ancla: g_ta[], ver InformeGd)
-	auto        Parte = [&tq](int k) { const uint64_t n = RnEnvio::AhoraNs(); g_ta[k].fetch_add(n - tq, std::memory_order_relaxed); tq = n; };
+	const bool  a2  = Ancla2();
+	t_a2_ultima     = a2;
+	uint64_t    tloc[8] {}; // (12-12 ancla2: partes sumadas aqui y volcadas una vez al final)
+	auto        Parte = [&tq, &tloc](int k) { const uint64_t n = RnEnvio::AhoraNs(); tloc[k] += n - tq; tq = n; };
+	struct Volcar {
+		uint64_t* tl;
+		~Volcar() {
+			for (int k = 0; k < 8; ++k)
+				if (tl[k] != 0) g_ta[k].fetch_add(tl[k], std::memory_order_relaxed);
+			if (t_lentas_loc != 0) g_lr_lentas.fetch_add(t_lentas_loc, std::memory_order_relaxed), t_lentas_loc = 0;
+			t_ligero = false, t_rapida = false;
+		}
+	} volcar {tloc};
+	t_ligero = a2;
 	if (HiloOn()) {
 		{
 			std::lock_guard lk(g_hilo_mx); // (si no se envio, ya no se espera la foto)
@@ -3016,7 +3055,10 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 		// (12-11o) la vista de la cascada de AHORA: el DMA del juego (0x9131c0 en 0xa047de) la copia al bufer fijo de la GPU
 		// al ejecutarse la DCB, antes de este ancla; el nativo la habia copiado al anotar (hilo del juego)
 		alignas(16) uint8_t cam[0x720];
-		if (LeeN(cam, t->cam_src, sizeof(cam))) {
+		t_rapida = a2; // (12-12 ancla2: bloque que escribe la CPU del juego; pagina sin acceso -> la de siempre)
+		const bool cok = LeeN(cam, t->cam_src, sizeof(cam));
+		t_rapida = false;
+		if (cok) {
 			const bool c = std::memcmp(cam, t->cam_cpu, sizeof(cam)) != 0;
 			g_cam_ancla[c ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
 			if (c) std::memcpy(t->cam_cpu, cam, sizeof(cam));
@@ -3026,7 +3068,7 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 	for (Dib& d: t->dib) {
 		uint64_t b = 0, o = 0;
 		Parte(7); // (vueltas del bucle: lo que no cae en otra parte)
-		t_rapida = false;
+		t_rapida = a2; // (12-12 ancla2: fila y T# por lectura directa)
 		if (d.fila != 0) { // (12-11d) la fila de instancia de AHORA (la que el emulador acaba de usar en el draw del juego)
 			float    f[12] {};
 			uint32_t raw[11] {};
@@ -3051,7 +3093,7 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 		if (d.ps_tx >= 0 && d.pipe_t >= 0) { // (12-11l) T# del ruido / recorte de AHORA frente a los del anotar (solo cuenta)
 			const PsTex& pt = kPsTex[d.ps_tx];
 			uint32_t     t8[8] {};
-			if (d.t_ru[3] != 0 && LeeN(t8, d.ps_pk[1] + 0xa00, 32)) {
+			if (!a2 && d.t_ru[3] != 0 && LeeN(t8, d.ps_pk[1] + 0xa00, 32)) { // (12-12 ancla2: solo se contaba)
 				const bool c = std::memcmp(t8, d.t_ru, 32) != 0;
 				g_tex_ancla[0][c ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
 				if (c && !g_tex_ancla_dicho.exchange(true))
@@ -3090,7 +3132,7 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 		}
 		Parte(1); // fila + T# releidos
 		t_sitio = 0;
-		t_rapida = LecturaRapida();
+		t_rapida = a2 || LecturaRapida();
 		if (d.ps_tx >= 0 && d.pipe_t >= 0) { // (12-11e) parametros del PS de AHORA (fundido / tramado de LOD)
 			float    f[12] {};
 			uint32_t fl = 0;
@@ -3136,7 +3178,7 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 		}
 		t_sitio = 10;
 		Parte(2); // parametros del PS releidos
-		if (d.fade != 0) { // (12-11h) con LIMPIO no llega ninguno (van al juego al anotar); sin LIMPIO no se graba en el ancla
+		if (d.fade != 0 && !a2) { // (12-12 ancla2: solo se contaba) (12-11h) con LIMPIO no llega ninguno (van al juego al anotar); sin LIMPIO no se graba en el ancla
 			bool       ok = false;
 			const bool on = FadeAhora(d.fade, d.fade_a, ok);
 			g_fade_ancla[on || !ok ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
@@ -3272,7 +3314,10 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 		uint32_t    reg, dib;
 		auto        Tupla() const { return std::tie(pipe, v0, v1, s0, s1, cull, cara, bias, ct, pd); }
 	};
-	std::vector<GdPend> gd_pend;
+	static thread_local std::vector<GdPend> gd_pend; // (12-12 ancla2: sin reservar memoria en cada ancla)
+	gd_pend.clear();
+	VkBuffer uv_buf = VK_NULL_HANDLE;
+	uint64_t uv_bda = 0, bda_cache = 0, bda_llam = 0;
 	uint32_t            gd_n   = 0;
 	const bool          ver_gd = gd && vq != UINT32_MAX;
 	auto GdEstado = [&](const Dib& d) {
@@ -3309,9 +3354,17 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 		if (gd && d.t_base == 0 && d.v2 < 0 && gd_pipe) {
 			uint64_t uva = 0;
 			if (d.pipe_t >= 0 && d.uvb != VK_NULL_HANDLE && d.uvo % 4 == 0 && d.uvs % 4 == 0) {
-				VkBufferDeviceAddressInfo bi {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
-				bi.buffer = d.uvb; // (VkBuffer de MallasPuras: creado con SHADER_DEVICE_ADDRESS)
-				const uint64_t b0 = D.vkGetBufferDeviceAddress(RnEnvio::g_dev.device, &bi);
+				uint64_t b0 = 0;
+				if (a2 && d.uvb == uv_buf) { // (12-12 ancla2: mismo VkBuffer fijado en esta lista -> misma direccion)
+					b0 = uv_bda;
+					++bda_cache;
+				} else {
+					VkBufferDeviceAddressInfo bi {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+					bi.buffer = d.uvb; // (VkBuffer de MallasPuras: creado con SHADER_DEVICE_ADDRESS)
+					b0        = D.vkGetBufferDeviceAddress(RnEnvio::g_dev.device, &bi);
+					uv_buf = d.uvb, uv_bda = b0;
+					++bda_llam;
+				}
 				uva               = b0 != 0 ? b0 + d.uvo : 0;
 			}
 			if (d.gd_va == 0 || d.gd_ia == 0 || (d.pipe_t >= 0 && uva == 0)) {
@@ -3434,6 +3487,8 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 		}
 	}
 	Parte(5); // grabado Vulkan (barrera, render pass, dibujos)
+	if (bda_llam != 0) g_a2_bda_llamadas.fetch_add(bda_llam, std::memory_order_relaxed);
+	if (bda_cache != 0) g_a2_bda_cache.fetch_add(bda_cache, std::memory_order_relaxed);
 	D.vkCmdEndRendering(cb);
 	return true;
 }
