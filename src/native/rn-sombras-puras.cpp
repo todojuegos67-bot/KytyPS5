@@ -249,6 +249,8 @@ inline thread_local bool     t_ligero = false; // (12-12 ancla2) sin cronometro 
 inline thread_local uint64_t t_lentas_loc = 0;
 inline thread_local bool     t_um_omitir = false; // (12-12 umbral-gpu) PsParams no lee el umbral: deja su direccion
 inline thread_local uint64_t t_um_dir = 0, t_um_b2 = 0, t_um_bytes = 0;
+inline thread_local uint32_t  t_si_muestra = 0;
+std::atomic<uint64_t>        g_um_anota[2] {}; // (12-12 anota-umbral) umbral no leido al anotar: [0] lo relee el ancla, [1] releido al anotar (sin ancla)
 std::atomic<uint64_t>        g_si_n[kSitios] {}, g_si_lentas[kSitios] {}, g_si_ns[kSitios] {}, g_si_ns_lentas[kSitios] {};
 inline bool LeeBytes(void* out, uint64_t addr, uint64_t n) {
 	if (addr == 0) return false;
@@ -258,7 +260,10 @@ inline bool LeeBytes(void* out, uint64_t addr, uint64_t n) {
 		return Libs::LibKernel::Memory::NativeGuardedRead(out, reinterpret_cast<const void*>(addr), n);
 	}
 	const int      si = t_sitio;
-	const uint64_t q0 = RnEnvio::AhoraNs();
+	// (12-12) cronometro 1 de cada 16 lecturas (x16) salvo en el ancla con lectura rapida: con ~4700 lecturas por ancla
+	// en el gancho, dos relojes por lectura eran ya buena parte de lo medido
+	const bool     cr = t_rapida || ((++t_si_muestra & 15u) == 0u);
+	const uint64_t q0 = cr ? RnEnvio::AhoraNs() : 0;
 	bool           ok = true, lenta = false;
 	if (t_rapida && Common::GuardedCopy(out, reinterpret_cast<const void*>(addr), n) == 0) {
 		g_lr_directas.fetch_add(1, std::memory_order_relaxed);
@@ -267,7 +272,7 @@ inline bool LeeBytes(void* out, uint64_t addr, uint64_t n) {
 		lenta = t_rapida; // (solo cuenta como lenta la que intento la directa y no pudo; fuera del ancla no se intenta)
 		ok    = Libs::LibKernel::Memory::NativeGuardedRead(out, reinterpret_cast<const void*>(addr), n);
 	}
-	const uint64_t dq = RnEnvio::AhoraNs() - q0;
+	const uint64_t dq = cr ? (RnEnvio::AhoraNs() - q0) * (t_rapida ? 1u : 16u) : 0;
 	g_si_n[si].fetch_add(1, std::memory_order_relaxed);
 	g_si_ns[si].fetch_add(dq, std::memory_order_relaxed);
 	if (lenta) g_si_lentas[si].fetch_add(1, std::memory_order_relaxed), g_si_ns_lentas[si].fetch_add(dq, std::memory_order_relaxed);
@@ -1865,28 +1870,30 @@ bool PsParams(const PsTex& pt, const uint64_t* pk, uint64_t camblk, float* f, ui
 			float centro[3] {}, rango[2] {}, uvp[2] {};
 			if (!LeeN(centro, pk[3] + 0x10, sizeof(centro)) || !LeeN(rango, pk[3] + pt.orango, sizeof(rango)) ||
 			    !LeeN(uvp, pk[3] + pt.ouv, sizeof(uvp)))
-				return false;
+				return t_sitio = 0, false;
 			flags |= 1u;
 			f[0] = rango[0], f[1] = rango[1], f[2] = centro[0], f[3] = centro[1], f[4] = centro[2], f[5] = uvp[0], f[6] = uvp[1];
 			ruido = true;
 		}
+		t_sitio = 0; // (12-12) antes se quedaba en 2: TODO lo que leia despues este hilo contaba como "PS centro/rango/uv"
 	}
 	if (pt.tipo == TAi || pt.tipo == TAiL || pt.tipo == TAiLA) {
 		// (12-09k) fila de la instancia 0 (s10 = 0, como las filas del VS): V# de [2]+0x10, +128..+152
 		uint32_t pv[4] {}, g = 0;
 		t_sitio = 3;
-		if (!LeeN(pv, pk[2] + 0x10, sizeof(pv)) || ((pv[1] >> 16u) & 0x3fffu) < 156u || pv[2] == 0) return false;
+		if (!LeeN(pv, pk[2] + 0x10, sizeof(pv)) || ((pv[1] >> 16u) & 0x3fffu) < 156u || pv[2] == 0) return t_sitio = 0, false;
 		const uint64_t fila = pv[0] | (uint64_t {pv[1] & 0xffffu} << 32u);
 		t_sitio = 4;
 		if (!Lee(g, fila + 152u)) return t_sitio = 0, false;
 		t_sitio = 5;
 		if (g != 0) {
 			float r5[5] {}, uvp[2] {};
-			if (!LeeN(r5, fila + 128u, sizeof(r5)) || !LeeN(uvp, pk[3] + (pt.tipo == TAiL ? pt.umbral : 0x28u), sizeof(uvp))) return false; // (TAiLA: +0x28)
+			if (!LeeN(r5, fila + 128u, sizeof(r5)) || !LeeN(uvp, pk[3] + (pt.tipo == TAiL ? pt.umbral : 0x28u), sizeof(uvp))) return t_sitio = 0, false; // (TAiLA: +0x28)
 			flags |= 1u;
 			f[0] = r5[0], f[1] = r5[1], f[2] = r5[2], f[3] = r5[3], f[4] = r5[4], f[5] = uvp[0], f[6] = uvp[1];
 			ruido = true;
 		}
+		t_sitio = 0; // (12-12) idem (se quedaba en 5)
 	}
 	if (pt.tipo == TL || pt.tipo == TLA || pt.tipo == TAiL || pt.tipo == TAL || pt.tipo == TALA || pt.tipo == TAiLA) {
 		uint32_t pv[8] {}, sel = 0;
@@ -1938,6 +1945,7 @@ bool PsPuedeRuido(const PsTex& pt) {
 	       pt.tipo == TAiL || pt.tipo == TAiLA || pt.tipo == TL || pt.tipo == TLA;
 }
 
+static bool Gd2(); // (12-12 anota-umbral)
 bool AnotarDraw(Cas& s, uint64_t e) {
 	uint8_t  fade_k = 0; // (12-11g) fundido del PS apagado al anotar (ver Dib::fade)
 	uint64_t fade_a = 0;
@@ -2421,6 +2429,7 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 		}
 	}
 	if ((d.vb == VK_NULL_HANDLE && !d.tarde) || d.ib == VK_NULL_HANDLE) return mal(MMalla);
+	bool um_releer = false; // (12-12 anota-umbral)
 	if (tx >= 0) {
 		// (12-09h) Lo que el PS lee, como cada uno lo lee (ver kPsTex): [1] = pk[1] (bufer de camara de la GPU: el T# del
 		// ruido en +0xa00 lo escribe la CPU ahi), [2] = pk[2], [3] = pk[3], [5] = pk[5]; camara[0x6ac] del bloque de la
@@ -2434,7 +2443,17 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 		float    f[12] {};
 		uint32_t flags = 0;
 		bool     ruido = false, alfa = false;
-		if (!PsParams(pt, pk, static_cast<uint64_t>(s.rc[0x20]) & M48, f, flags, ruido, alfa)) return sin_datos();
+		// (12-12 anota-umbral) Con LIMPIO y un PS que puede encender el ruido, el ancla RELEE todos los parametros del PS
+		// (y con GD2 el umbral lo lee la GPU por direccion): el umbral del LOD leido aqui no se usa. Esa tabla esta en
+		// paginas vigiladas por la GPU -> lectura por ventana (~20 us cada una, log 115743: 386.6 us por ancla en este
+		// gancho). No se lee al anotar; si el draw acaba sin ancla (no tarde), se relee entero abajo como antes.
+		t_um_omitir = NativoLimpio() && PsPuedeRuido(pt) && Gd2(); // (solo con KYTY_SOMBRAS_GD2, en vivo en el A/B)
+		t_um_dir    = 0;
+		const bool ps_ok = PsParams(pt, pk, static_cast<uint64_t>(s.rc[0x20]) & M48, f, flags, ruido, alfa);
+		t_um_omitir = false;
+		um_releer   = t_um_dir != 0;
+		t_um_dir    = 0;
+		if (!ps_ok) return sin_datos();
 		const bool ruido_dato = ruido; // (12-11e)
 		if (NativoLimpio() && PsPuedeRuido(pt)) ruido = true;
 		uint32_t tn[8] {}, sn[4] {}, ta[8] {}, sa[4] {};
@@ -2489,6 +2508,19 @@ bool AnotarDraw(Cas& s, uint64_t e) {
 	d.vh  = vh;
 	d.via = static_cast<uint8_t>(modo_v);
 	if (NativoLimpio() && d.v2 < 0 && PielPuraRenderListo()) d.tarde = true; // (12-11d) todo al ancla: filas leidas alli
+	if (um_releer && !d.tarde && d.ps_tx >= 0) { // (12-12 anota-umbral) sin ancla: los parametros de siempre (con el umbral)
+		float    f2[12] {};
+		uint32_t fl2 = 0;
+		bool     ru2 = false, al2 = false;
+		if (!PsParams(kPsTex[d.ps_tx], d.ps_pk, d.ps_cam, f2, fl2, ru2, al2)) {
+			g_tex_datos.fetch_add(1, std::memory_order_relaxed);
+			return malps(PmDatos);
+		}
+		std::memcpy(&d.push[16], f2, sizeof(f2));
+		g_um_anota[1].fetch_add(1, std::memory_order_relaxed);
+	} else if (um_releer) {
+		g_um_anota[0].fetch_add(1, std::memory_order_relaxed);
+	}
 	s.dib.push_back(d);
 	if (modo_v == 1) k.anim_vieja_nat.fetch_add(1, std::memory_order_relaxed);
 	if (modo_v == 2) k.anim_rec_nat.fetch_add(1, std::memory_order_relaxed);
@@ -3107,9 +3139,12 @@ static void InformeGd() {
 	}
 	{ // (12-12 sitios) lecturas del ancla por sitio: us por ancla, veces por ancla, lentas
 		const double an = a + av;
-		std::printf("[sombras-ancla] (12-12) umbral del LOD: por la GPU %llu, leido en el ancla (sin direccion) %llu, leido al grabar (sin GD) %llu\n",
-		            (unsigned long long) g_um[0].exchange(0), (unsigned long long) g_um[1].exchange(0), (unsigned long long) g_um[2].exchange(0));
-		std::printf("[sombras-ancla] (12-12) lecturas por sitio (us por ancla / lecturas por ancla / lentas por ancla / us de las lentas por ancla):");
+		std::printf("[sombras-ancla] (12-12) umbral del LOD: por la GPU %llu, leido en el ancla (sin direccion) %llu, leido al grabar (sin GD) %llu | "
+		            "al anotar: no leido (lo relee el ancla) %llu, releido (sin ancla) %llu\n",
+		            (unsigned long long) g_um[0].exchange(0), (unsigned long long) g_um[1].exchange(0), (unsigned long long) g_um[2].exchange(0),
+		            (unsigned long long) g_um_anota[0].exchange(0), (unsigned long long) g_um_anota[1].exchange(0));
+		std::printf("[sombras-ancla] (12-12) lecturas por sitio, FUERA del ancla (gancho 0xab57d0 al anotar + ancla sin ANCLA2; las del ancla ANCLA2 "
+		            "estan en 'parametros PS' de la linea GD2) (us por ancla / lecturas por ancla / lentas por ancla / us de las lentas por ancla):");
 		for (int i = 0; i < kSitios; ++i) {
 			const uint64_t n = g_si_n[i].exchange(0), l = g_si_lentas[i].exchange(0), ns = g_si_ns[i].exchange(0), nl = g_si_ns_lentas[i].exchange(0);
 			if (n == 0 || an <= 0) continue;
