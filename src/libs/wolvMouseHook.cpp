@@ -90,6 +90,19 @@ uint8_t KYTY_SYSV_ABI CscCtorHook1(uint64_t self) {
 	return g_csc_tramp[1](self);
 }
 
+// ---- KYTY_CAM1: native mouse camera (the mouse writes the game's camera angles, no stick) ----
+std::atomic<int64_t> g_cam1_free_ns {0}; // last time the angle integrator ran with the camera free (steady ns)
+std::atomic<bool>    g_cam1_on {false};
+
+int64_t NowNs() {
+	return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// The integrator took the mouse in the last 100 ms: the right-stick path leaves the mouse alone.
+bool Cam1Owns() {
+	return g_cam1_on.load(std::memory_order_relaxed) && NowNs() - g_cam1_free_ns.load(std::memory_order_relaxed) < 100000000;
+}
+
 float EnvF(const char* name, float def) {
 	const char* v = std::getenv(name);
 	if (v == nullptr || v[0] == '\0') return def;
@@ -103,6 +116,10 @@ void KYTY_SYSV_ABI Hook(int pad, int stick, int ax, int ay, int mag, float x, fl
 		return;
 	}
 	InputDevice::g_post_calls.fetch_add(1, std::memory_order_relaxed);
+	if (Cam1Owns()) {
+		g_last_ns = 0;
+		return; // KYTY_CAM1 writes the angles itself: the stick stays the game's (centred)
+	}
 	const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
 	                        std::chrono::steady_clock::now().time_since_epoch())
 	                        .count();
@@ -276,6 +293,115 @@ void InstallCamBoost(uint64_t base) {
 	            static_cast<double>(g_cam_mul), static_cast<double>(g_cam_accel));
 }
 
+// Ghidra (eboot PPSA03671): the follow camera's angle integrator FUN_045df320 (rdi = camera, xmm0 = dt; called from
+// 0x045df2c5 and 0x045e60ea right after the vtable +0xb8 call = FUN_045e0920, the stick -> rate step with the
+// CameraStickConfig ramp: TurnAccel [+0x100], TurnDecel [+0x104], TurnAccelAccel [+0x108], TurnAccelMin [+0x10c],
+// copied from the config by FUN_045e20e0 at 0x045e2229..0x045e22cc, speeds [+0xa0..+0xac] = Max*Speed * FOV factor).
+// FUN_045df320: rate (x,y) [+0x2f4/+0x2f8] (blended to [+0x264/+0x268] when [+0x26c] < 1, scripted camera);
+// free branch ([+0x324] == 0, 0x045df510): yaw [+0x2bc] += dt*rate.x, pitch [+0x2c0] += dt*rate.y, yaw wrapped to
+// +-pi (0x077e7928 = 1/2pi, 0x077e7328 = -2pi), then pitch clamped to [+0x2fc, +0x300] (0x045df6e0..0x045df6f8);
+// constrained branch ([+0x324] != 0, yaw range [+0x304, +0x308], lock-on / scripted): left to the game.
+// KYTY_CAM1: the entry is hooked (6 bytes 55 48 89 e5 53 50 -> jmp stub); after the original, with the keyboard /
+// mouse playing and the camera free, the mouse counts since the last call go straight into yaw / pitch
+// (grados_por_cuenta * sensibilidad), wrapped and clamped like the game; no curve, no ramp, no ceiling. The
+// right-stick hook then leaves the stick centred while the integrator was seen free in the last 100 ms.
+constexpr uint64_t kCam1Fn = 0x045df320;
+// 32 bytes at the entry; 0xff = any (rip displacement of vmovss xmm14, [rip+..] at +0x10).
+constexpr int      kCam1PatN = 32;
+constexpr uint16_t kCam1Pat[kCam1PatN] = {0x55, 0x48, 0x89, 0xe5, 0x53, 0x50, 0xc5, 0xfa, 0x10, 0x8f, 0x6c, 0x02, 0x00, 0x00, 0xc5, 0x7a,
+                                          0x10, 0x35, 0x100, 0x100, 0x100, 0x100, 0xc5, 0x78, 0x28, 0xe8, 0x48, 0x89, 0xfb, 0xc5, 0x78, 0x2e};
+using Cam1Fn = void KYTY_SYSV_ABI (*)(uint64_t, float);
+Cam1Fn   g_cam1_tramp = nullptr;
+float    g_cam1_rad   = 0.042f * 3.14159265f / 180.0f; // radians per mouse count at sensitivity 1
+float    g_cam1_sx    = -1.0f;                         // yaw sign: mouse right -> yaw down
+float    g_cam1_sy    = -1.0f;                         // pitch sign: mouse down -> pitch down
+std::atomic<uint64_t> g_cam1_calls {0};
+
+bool Cam1Match(const uint8_t* p) {
+	for (int i = 0; i < kCam1PatN; i++)
+		if (kCam1Pat[i] < 0x100 && p[i] != kCam1Pat[i]) return false;
+	return true;
+}
+
+void KYTY_SYSV_ABI Cam1Hook(uint64_t cam, float dt) {
+	g_cam1_tramp(cam, dt);
+	g_cam1_calls.fetch_add(1, std::memory_order_relaxed);
+	if (!InputDevice::PostDzActive()) return; // a pad: the game's camera
+	const bool constrained = *reinterpret_cast<const uint8_t*>(cam + 0x324) != 0;
+	const bool scripted    = *reinterpret_cast<const float*>(cam + 0x26c) < 1.0f;
+	if (constrained || scripted) return; // lock-on / scripted: the stick path (Hook) drives it as before
+	g_cam1_free_ns.store(NowNs(), std::memory_order_relaxed);
+	float dx = InputDevice::g_post_dx.exchange(0.0f, std::memory_order_relaxed);
+	float dy = InputDevice::g_post_dy.exchange(0.0f, std::memory_order_relaxed);
+	if (dx == 0.0f && dy == 0.0f) return;
+	if (InputDevice::g_mouse_invert_y.load(std::memory_order_relaxed)) dy = -dy;
+	const float k     = g_cam1_rad * std::clamp(InputDevice::g_mouse_sens.load(std::memory_order_relaxed), 0.1f, 5.0f);
+	auto*       yaw   = reinterpret_cast<float*>(cam + 0x2bc);
+	auto*       pitch = reinterpret_cast<float*>(cam + 0x2c0);
+	float       y     = *yaw + g_cam1_sx * dx * k;
+	y -= 6.2831853f * std::floor(y * 0.15915494f + 0.5f); // the game's wrap (0x045df542..0x045df556)
+	const float lo = *reinterpret_cast<const float*>(cam + 0x2fc);
+	const float hi = *reinterpret_cast<const float*>(cam + 0x300);
+	float       p  = *pitch + g_cam1_sy * dy * k;
+	if (lo <= hi) p = std::clamp(p, lo, hi);
+	*yaw   = y;
+	*pitch = p;
+	InputDevice::g_post_writes.fetch_add(1, std::memory_order_relaxed);
+}
+
+void InstallCam1(uint64_t base, uint64_t size) {
+	const char* on = std::getenv("KYTY_CAM1");
+	if (on != nullptr && on[0] == '0') {
+		std::printf("[cam1] apagado (KYTY_CAM1=0): raton por el stick (modo 282c372)\n");
+		return;
+	}
+	uint64_t fn = 0;
+	if (Cam1Match(reinterpret_cast<const uint8_t*>(base + kCam1Fn))) {
+		fn = base + kCam1Fn;
+	} else { // another build: look for the same entry in the code
+		const uint64_t end = std::min<uint64_t>(size, 0x07000000) - kCam1PatN;
+		for (uint64_t o = 0x1000; o < end && fn == 0; o += 0x10)
+			if (Cam1Match(reinterpret_cast<const uint8_t*>(base + o))) fn = base + o;
+	}
+	if (fn == 0) {
+		std::printf("[cam1] integrador de camara no encontrado: raton por el stick (modo 282c372)\n");
+		return;
+	}
+	const uint64_t stub = AllocNear(base, fn, "wolv_cam1");
+	if (stub == 0) {
+		std::printf("[cam1] sin pagina cercana: raton por el stick (modo 282c372)\n");
+		return;
+	}
+	g_cam1_rad = std::clamp(EnvF("KYTY_WOLV_CAM1_DEG", 0.042f), 0.001f, 1.0f) * 3.14159265f / 180.0f;
+	g_cam1_sx  = EnvF("KYTY_WOLV_CAM1_SX", -1.0f) < 0.0f ? -1.0f : 1.0f;
+	g_cam1_sy  = EnvF("KYTY_WOLV_CAM1_SY", -1.0f) < 0.0f ? -1.0f : 1.0f;
+	auto*          e = reinterpret_cast<uint8_t*>(stub);
+	const uint64_t h = reinterpret_cast<uint64_t>(&Cam1Hook);
+	e[0] = 0x48; e[1] = 0xb8; // movabs rax, Cam1Hook; jmp rax (rax is free at the entry)
+	std::memcpy(e + 2, &h, 8);
+	e[10] = 0xff; e[11] = 0xe0;
+	// +0x10: trampoline = the 6 replaced bytes (push rbp; mov rbp, rsp; push rbx; push rax) + jmp [rip] -> fn + 6.
+	const uint8_t head[6] = {0x55, 0x48, 0x89, 0xe5, 0x53, 0x50};
+	std::memcpy(e + 0x10, head, 6);
+	e[0x16] = 0xff; e[0x17] = 0x25; e[0x18] = 0; e[0x19] = 0; e[0x1a] = 0; e[0x1b] = 0;
+	const uint64_t back = fn + 6;
+	std::memcpy(e + 0x1c, &back, 8);
+	g_cam1_tramp = reinterpret_cast<Cam1Fn>(stub + 0x10);
+	Common::VirtualMemory::FlushInstructionCache(stub, 0x40);
+	const int32_t rel      = static_cast<int32_t>(static_cast<int64_t>(stub) - static_cast<int64_t>(fn + 5));
+	uint8_t       patch[6] = {0xe9, 0, 0, 0, 0, 0x90};
+	std::memcpy(patch + 1, &rel, 4);
+	Common::VirtualMemory::Protect(fn & ~0xfffull, 0x2000, Common::VirtualMemory::Mode::ExecuteReadWrite);
+	std::memcpy(reinterpret_cast<void*>(fn), patch, 6);
+	Common::VirtualMemory::FlushInstructionCache(fn, 6);
+	g_cam1_on.store(true);
+	std::printf("[cam1] activo en 0x%llx (eboot +0x%llx): %.3f grados/cuenta (%.0f grados/s a 1000 cuentas/s), signos %+.0f/%+.0f, "
+	            "sin curva ni rampa ni techo; lock-on / camara guiada -> stick\n",
+	            static_cast<unsigned long long>(fn), static_cast<unsigned long long>(fn - base),
+	            static_cast<double>(g_cam1_rad * 180.0f / 3.14159265f), static_cast<double>(g_cam1_rad * 180.0f / 3.14159265f * 1000.0f),
+	            static_cast<double>(g_cam1_sx), static_cast<double>(g_cam1_sy));
+}
+
 } // namespace
 
 void OnModuleLoaded(const char* name, uint64_t base, uint64_t size) {
@@ -339,6 +465,7 @@ void InstallOnce() {
 	Common::VirtualMemory::FlushInstructionCache(base + kCallSite, 5);
 	InputDevice::g_postdz_on.store(true);
 	InstallCamBoost(base);
+	InstallCam1(base, g_size.load());
 	std::printf("[mouse-postdz] gancho puesto: llamada 0x%llx -> stub 0x%llx (raton tras la zona muerta, pad %d, max %.2f)\n",
 	            static_cast<unsigned long long>(kCallSite), static_cast<unsigned long long>(stub), g_pad, g_max);
 }
