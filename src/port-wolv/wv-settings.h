@@ -105,6 +105,7 @@ struct Settings {
 	std::string menu_language;         // idioma_menu: es, en, pt, fr, it, de, ja, zh, ko, ru, pl (empty / auto: the Windows language)
 	bool        skip_launcher = false; // saltar_lanzador: Wolverine.exe goes straight to the game
 	std::string launcher_fx   = "alto";  // efectos_lanzador: alto, bajo, apagado (wv-fx.h)
+	std::string menu_side     = "derecha"; // posicion_menu: derecha, izquierda, auto (the side away from the subject found in the image)
 	bool        skip_intro    = true;  // saltar_intro: the game's boot movie skipped (KYTY_WOLV_SKIP_INTRO, gameSettingsGuard.cpp)
 	// [Pantalla]
 	bool        fullscreen   = true;     // pantalla_completa: --fullscreen

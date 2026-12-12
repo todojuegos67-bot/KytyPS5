@@ -147,7 +147,7 @@ struct Scene {
 		// smoke: domain-warped fBm, wispy (soft threshold), tileable
 		for (int k = 0; k < 2; k++) {
 			const uint32_t seed = 17u + static_cast<uint32_t>(k) * 7919u;
-			smoke[k]            = MakeAlpha(r, 256, 256, SDL_BLENDMODE_BLEND, [k, seed](float u, float v) {
+			smoke[k]            = MakeAlpha(r, 256, 256, SDL_BLENDMODE_ADD, [k, seed](float u, float v) {
                 const float qx = Fbm(u, v, 3, 4, seed + 1), qy = Fbm(u, v, 3, 4, seed + 2);
                 const float wu = u + (qx - 0.5f) * 0.35f, wv = v + (qy - 0.5f) * 0.35f;
                 float       n  = Fbm(wu - std::floor(wu), wv - std::floor(wv), k == 0 ? 4 : 6, 5, seed);
@@ -425,7 +425,8 @@ struct Scene {
 			const float scale = 0.55f + 0.9f * (1.0f - depth); // texture repeats across the screen height
 			const float spd   = 0.006f + 0.02f * depth;
 			const float ox = t * spd * (l % 2 == 0 ? 1.0f : -0.7f) + l * 0.37f, oy = -t * spd * 0.55f + l * 0.21f;
-			const float a  = alpha * (near_layers ? 0.16f + 0.06f * (1.0f - depth) : 0.22f);
+			// additive (it only adds light: the image keeps its brightness and contrast), so fainter than the old blended layer
+			const float a  = alpha * (near_layers ? 0.07f + 0.03f * (1.0f - depth) : 0.09f);
 			SDL_Texture* tex = smoke[l % 2];
 			Grid(dl, tex, level == 2 ? 16 : 8, level == 2 ? 9 : 5, [&](float uu, float vv, ImVec2& p, ImVec2& uv, ImU32& c) {
 				p = ImVec2(uu * size.x, vv * size.y);

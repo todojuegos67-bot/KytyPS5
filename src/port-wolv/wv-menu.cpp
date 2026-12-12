@@ -456,6 +456,8 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc, bool in_game, const La
 		if (la != nullptr) {
 			static const Choice kFx[] = {{"alto", "Alto"}, {"bajo", "Bajo"}, {"apagado", "Apagado"}};
 			t.rows.push_back(StrRow(T("Efectos del lanzador"), T("Humo, brasas, polvo en la luz y el fondo animado. Bajo: menos capas y partículas. Apagado: imagen quieta."), Items(kFx, 3), &s.launcher_fx));
+			static const Choice kSide[] = {{"derecha", "Derecha"}, {"izquierda", "Izquierda"}, {"auto", "Automático"}};
+			t.rows.push_back(StrRow(T("Posición del menú"), T("Lado del menú y del panel de opciones. Auto: el lado contrario al personaje del fondo."), Items(kSide, 3), &s.menu_side));
 		}
 		t.rows.push_back(BoolRow(T("Saltar el lanzador"), T("Wolverine.exe va directo al juego. Para volver: saltar_lanzador=0 en settings.ini."), &s.skip_launcher));
 		{
@@ -1330,7 +1332,9 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 	if (!fx_init) fx.Init(renderer, nullptr, 0, 0);
 	// (lanzador-fx) the panels go on the side away from the subject (found in the image; by default the subject is on
 	// the right and the panels on the left)
-	const bool panel_left = fx.a.subject_right;
+	// (lanzador-lado) posicion_menu: right by default (fondo-wolverine.jpg: the character in the middle, the title top
+	// left); auto = the side away from the subject found in the image. Read every frame (the row changes it live).
+	auto panel_left_now = [&]() { return s.menu_side == "izquierda" || (s.menu_side == "auto" && fx.a.subject_right); };
 	bool        play = false, running = true, fullscreen = true;
 	float       mode_t = -10.0f; // (lanzador-f2) when F2 last switched (the top banner flashes)
 	ApplyPadType(s);
@@ -1488,33 +1492,76 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 		const int   fx_level = s.launcher_fx == "apagado" ? 0 : (s.launcher_fx == "bajo" ? 1 : 2);
 		const float load_k   = screen == Screen::Loading ? Style::Clamp01((Ui::g_time - load_t) / 1.2f) : 0.0f;
 		// the options panel's width and where the free side is (the subject is moved there, eased)
-		const float opt_pw  = std::min(size.x * 0.56f, U(1120));
+		const bool  panel_left = panel_left_now();
+		auto        margin_x   = [](ImVec2 sz) { return sz.x * 0.035f; };
+		// options panel: ~34 % of the width (its rows scroll inside), never under a readable minimum, never over 42 %
+		const float opt_pw  = std::min(std::max(size.x * 0.34f, U(600)), size.x * 0.42f);
+		const float main_cw = std::clamp(size.x * 0.22f, U(320), U(460)); // the main menu's column
 		const float opt_on  = Ui::Anim("##bgshift", screen == Screen::Options ? 1.0f : 0.0f, 3.2f);
 		if (bg != nullptr) {
-			const float sx = size.x / static_cast<float>(bg_w), sy = size.y / static_cast<float>(bg_h);
-			// a slow push-in, plus a little more zoom while a panel is open (room to slide the subject over)
-			const float k  = std::max(sx, sy) * (1.04f + 0.015f * std::sin(Ui::g_time * 0.08f) + 0.10f * Style::EaseInOut(opt_on));
-			const float w = bg_w * k, h = bg_h * k;
-			float       ox = (size.x - w) * 0.5f;
-			{
-				const float free0 = panel_left ? size.x * 0.035f + opt_pw : 0.0f;
-				const float free1 = panel_left ? size.x : size.x - size.x * 0.035f - opt_pw;
-				const float want  = (free0 + free1) * 0.5f - (ox + fx.a.sx * w);
-				const float room  = (w - size.x) * 0.5f;
-				ox += std::clamp(want, -room, room) * Style::EaseInOut(opt_on);
+			// (lanzador-lado) the image is fitted so the protected rectangle (the character with its claws and head and,
+			// on its left, the title) stays whole in the zone the menu leaves free: never under the menu column nor
+			// the options panel. Protected (image UV): x 0.03..0.80, y 0.04..0.97 measured on fondo-wolverine.jpg
+			// (title 0.04..0.39, claws 0.13..0.78), joined with the centre 30-70 % and the subject found by wv-fx.h.
+			float u0 = 0.03f, u1 = 0.80f;
+			const float v0 = 0.04f, v1 = 0.97f;
+			if (fx.a.valid) {
+				u0 = std::min(u0, std::max(0.0f, fx.a.sx - fx.a.sr));
+				u1 = std::max(u1, std::min(1.0f, fx.a.sx + fx.a.sr));
 			}
-			const float oy = (size.y - h) * 0.5f;
+			u0 = std::min(u0, 0.30f);
+			u1 = std::max(u1, 0.70f);
+			struct Fit { float k, ox, oy; };
+			auto fit = [&](float block_w) -> Fit {
+				const float gap   = U(40);
+				const float free0 = panel_left ? margin_x(size) + block_w + gap : 0.0f;
+				const float free1 = panel_left ? size.x : size.x - margin_x(size) - block_w - gap;
+				const float pad   = U(16);
+				const float cover = std::max(size.x / bg_w, size.y / bg_h);
+				const float kx    = (free1 - free0 - 2.0f * pad) / ((u1 - u0) * bg_w);
+				const float ky    = (size.y - 2.0f * pad) / ((v1 - v0) * bg_h);
+				const float k     = std::min({cover, kx, ky}) * 0.985f; // room for the breathing zoom
+				const float w = bg_w * k, h = bg_h * k;
+				// horizontally: the protected span centred in the free zone, but the image covers the screen where it can
+				float ox = (free0 + free1) * 0.5f - (u0 + u1) * 0.5f * w;
+				const float lo = free1 - pad - u1 * w, hi = free0 + pad - u0 * w; // the span inside the free zone
+				if (w >= size.x) ox = std::clamp(std::clamp(ox, size.x - w, 0.0f), lo, hi);
+				// vertically: centred when it covers; else from the top (head and title), the gap at the dark ground
+				const float oy = h >= size.y ? std::clamp((size.y - h) * 0.5f, size.y - pad - v1 * h, pad - v0 * h) : 0.0f;
+				return {k, ox, oy};
+			};
+			const Fit   fm = fit(main_cw), fo = fit(opt_pw);
+			const float e  = Style::EaseInOut(opt_on);
+			const float k0 = fm.k + (fo.k - fm.k) * e, ox0 = fm.ox + (fo.ox - fm.ox) * e, oy0 = fm.oy + (fo.oy - fm.oy) * e;
+			// a slow breathing zoom (+-0.7 %) around the protected span's centre
+			const float br = 1.0f + 0.007f * std::sin(Ui::g_time * 0.08f);
+			const float cx = ox0 + (u0 + u1) * 0.5f * bg_w * k0, cy = oy0 + (v0 + v1) * 0.5f * bg_h * k0;
+			const float w = bg_w * k0 * br, h = bg_h * k0 * br;
+			const float ox = cx - (u0 + u1) * 0.5f * w, oy = cy - (v0 + v1) * 0.5f * h;
+			// where the fitted image leaves the screen uncovered: black, and its edges fade into it (no darkening over it)
+			bgdl->AddRectFilled(ImVec2(0, 0), size, IM_COL32_BLACK);
 			fx.DrawImage(bgdl, bg, ImVec2(ox, oy), ImVec2(ox + w, oy + h), Ui::g_time, Ui::g_unit, fx_level);
+			{
+				const ImU32 z = IM_COL32(0, 0, 0, 0), b = IM_COL32_BLACK;
+				const float fe = U(70);
+				if (oy + h < size.y) bgdl->AddRectFilledMultiColor(ImVec2(ox, oy + h - fe), ImVec2(ox + w, oy + h + 1), z, z, b, b);
+				if (oy > 0.0f) bgdl->AddRectFilledMultiColor(ImVec2(ox, oy - 1), ImVec2(ox + w, oy + fe), b, b, z, z);
+				if (ox > 0.0f) bgdl->AddRectFilledMultiColor(ImVec2(ox - 1, oy), ImVec2(ox + fe, oy + h), b, z, z, b);
+				if (ox + w < size.x) bgdl->AddRectFilledMultiColor(ImVec2(ox + w - fe, oy), ImVec2(ox + w + 1, oy + h), z, b, b, z);
+			}
 			fx.DrawSmoke(bgdl, size, false, 1.0f);
-			// darkened only on the panels' side, and at the bottom
-			const float dark = Ui::Anim("##bgdark", screen == Screen::Options ? 0.86f : 0.70f, 6.0f);
-			const ImU32 c0 = Style::Col(Style::kBlack, 0.0f), c1 = Style::Col(Style::kBlack, dark);
-			if (panel_left)
-				bgdl->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(size.x * 0.58f, size.y), c1, c0, c0, c1);
-			else
-				bgdl->AddRectFilledMultiColor(ImVec2(size.x * 0.42f, 0), size, c0, c1, c1, c0);
-			bgdl->AddRectFilledMultiColor(ImVec2(0, size.y * 0.78f), size, Style::Col(Style::kBlack, 0.0f), Style::Col(Style::kBlack, 0.0f),
-			                              Style::Col(Style::kBlack, 0.55f), Style::Col(Style::kBlack, 0.55f));
+			// legibility: only a soft, narrow gradient right behind the menu column / the panel (nothing over the character)
+			const float blk = margin_x(size) + main_cw + (opt_pw - main_cw) * e;
+			const float gw  = U(90);
+			const float da  = 0.55f;
+			const ImU32 c0 = IM_COL32(0, 0, 0, 0), c1 = Style::Col(Style::kBlack, da);
+			if (panel_left) {
+				bgdl->AddRectFilled(ImVec2(0, 0), ImVec2(blk, size.y), c1);
+				bgdl->AddRectFilledMultiColor(ImVec2(blk, 0), ImVec2(blk + gw, size.y), c1, c0, c0, c1);
+			} else {
+				bgdl->AddRectFilled(ImVec2(size.x - blk, 0), size, c1);
+				bgdl->AddRectFilledMultiColor(ImVec2(size.x - blk - gw, 0), ImVec2(size.x - blk, size.y), c0, c1, c1, c0);
+			}
 		} else {
 			Style::DrawBackgroundAnimated(bgdl, ImVec2(0, 0), size, Ui::g_time);
 			fx.t = Ui::g_time; fx.unit = Ui::g_unit; fx.level = fx_level;
@@ -1547,7 +1594,7 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 		Ui::g_alpha = screen_a;
 		if (screen == Screen::Main) {
 			// The menu column on the right (the dark side of the image)
-			const float col_w = std::clamp(size.x * 0.27f, U(360), U(560));
+			const float col_w = main_cw;
 			const float col_x = panel_left ? margin - slide : size.x - margin - col_w + slide;
 			const float btn_h = U(66), gap = U(16);
 			const float col_y = size.y * 0.42f;

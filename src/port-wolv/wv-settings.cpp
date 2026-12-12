@@ -676,6 +676,7 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	str("idioma_menu", &s->menu_language);
 	boolean("saltar_lanzador", &s->skip_launcher);
 	str("efectos_lanzador", &s->launcher_fx);
+	str("posicion_menu", &s->menu_side);
 	// saltar_intro: before intro v2 the skip did not work (wrong game object), so a saved 0 from then is not trusted:
 	// without the marker saltar_intro_v=2 the default (1) is kept.
 	if (v.count("saltar_intro_v") != 0 && v["saltar_intro_v"] == "2") boolean("saltar_intro", &s->skip_intro);
@@ -742,7 +743,7 @@ bool SaveSettings(const std::string& path, const Settings& s) {
 	auto b = [](bool x) { return x ? "1" : "0"; };
 	o << "; Marvel's Wolverine PC - ajustes (Wolverine.exe los lee al arrancar)\n";
 	o << "[Juego]\ncarpeta_juego=" << s.game << "\nidioma_juego=" << s.game_language << "\nidioma_menu=" << s.menu_language
-	  << "\nsaltar_lanzador=" << b(s.skip_launcher) << "\nefectos_lanzador=" << s.launcher_fx << "\nsaltar_intro=" << b(s.skip_intro) << "\nsaltar_intro_v=2\n";
+	  << "\nsaltar_lanzador=" << b(s.skip_launcher) << "\nefectos_lanzador=" << s.launcher_fx << "\nposicion_menu=" << s.menu_side << "\nsaltar_intro=" << b(s.skip_intro) << "\nsaltar_intro_v=2\n";
 	o << "[Pantalla]\npantalla_completa=" << b(s.fullscreen) << "\ntamano_ventana=" << s.window_size
 	  << "\nsincronizacion=" << s.present_mode << "\nocultar_cursor=" << b(s.hide_cursor) << "\n";
 	o << "[Graficos]\nmodo_grafico=" << s.graphics_mode << "\nray_tracing=" << b(s.raytracing) << "\nresolucion_salida=" << s.output_res
