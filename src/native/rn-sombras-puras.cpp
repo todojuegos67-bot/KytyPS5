@@ -238,16 +238,30 @@ inline bool Respaldo() {
 // juego (parametros del PS, rango e indices del draw).
 inline thread_local bool     t_rapida = false;
 std::atomic<uint64_t>        g_lr_directas {0}, g_lr_lentas {0};
+// (12-12 sitios) cada lectura del ancla por sitio: veces, lentas (pagina sin acceso: falta + camino de siempre) y ns
+constexpr int                kSitios = 12;
+constexpr const char*        kSitioNom[kSitios] = {"otro", "PS g (fundido)", "PS centro/rango/uv", "PS V# [2]+0x10 (inst)", "PS fila+152",
+                                                   "PS fila+128/uv", "PS V# [2]+0x10 (LOD)", "PS camara+0x6ac", "PS umbral b2",
+                                                   "PS c0 pbase (fila)", "rango/indices", "T#"};
+inline thread_local int      t_sitio = 0;
+std::atomic<uint64_t>        g_si_n[kSitios] {}, g_si_lentas[kSitios] {}, g_si_ns[kSitios] {}, g_si_ns_lentas[kSitios] {};
 inline bool LeeBytes(void* out, uint64_t addr, uint64_t n) {
 	if (addr == 0) return false;
-	if (t_rapida) {
-		if (Common::GuardedCopy(out, reinterpret_cast<const void*>(addr), n) == 0) {
-			g_lr_directas.fetch_add(1, std::memory_order_relaxed);
-			return true;
-		}
-		g_lr_lentas.fetch_add(1, std::memory_order_relaxed);
+	const int      si = t_sitio;
+	const uint64_t q0 = RnEnvio::AhoraNs();
+	bool           ok = true, lenta = false;
+	if (t_rapida && Common::GuardedCopy(out, reinterpret_cast<const void*>(addr), n) == 0) {
+		g_lr_directas.fetch_add(1, std::memory_order_relaxed);
+	} else {
+		if (t_rapida) g_lr_lentas.fetch_add(1, std::memory_order_relaxed);
+		lenta = true;
+		ok    = Libs::LibKernel::Memory::NativeGuardedRead(out, reinterpret_cast<const void*>(addr), n);
 	}
-	return Libs::LibKernel::Memory::NativeGuardedRead(out, reinterpret_cast<const void*>(addr), n);
+	const uint64_t dq = RnEnvio::AhoraNs() - q0;
+	g_si_n[si].fetch_add(1, std::memory_order_relaxed);
+	g_si_ns[si].fetch_add(dq, std::memory_order_relaxed);
+	if (lenta) g_si_lentas[si].fetch_add(1, std::memory_order_relaxed), g_si_ns_lentas[si].fetch_add(dq, std::memory_order_relaxed);
+	return ok;
 }
 template <class T>
 bool Lee(T& out, uint64_t addr) {
@@ -1763,7 +1777,9 @@ bool PsParams(const PsTex& pt, const uint64_t* pk, uint64_t camblk, float* f, ui
 	flags = 0, ruido = false, alfa = false;
 	if (pt.tipo == TA || pt.tipo == TAm || pt.tipo == TAL || pt.tipo == TF || pt.tipo == TALA) {
 		uint32_t g = 0;
-		if (!Lee(g, pk[3] + pt.og)) return false;
+		t_sitio = 1;
+		if (!Lee(g, pk[3] + pt.og)) return t_sitio = 0, false;
+		t_sitio = 2;
 		if (g != 0) { // (fundido por objeto encendido)
 			float centro[3] {}, rango[2] {}, uvp[2] {};
 			if (!LeeN(centro, pk[3] + 0x10, sizeof(centro)) || !LeeN(rango, pk[3] + pt.orango, sizeof(rango)) ||
@@ -1777,9 +1793,12 @@ bool PsParams(const PsTex& pt, const uint64_t* pk, uint64_t camblk, float* f, ui
 	if (pt.tipo == TAi || pt.tipo == TAiL || pt.tipo == TAiLA) {
 		// (12-09k) fila de la instancia 0 (s10 = 0, como las filas del VS): V# de [2]+0x10, +128..+152
 		uint32_t pv[4] {}, g = 0;
+		t_sitio = 3;
 		if (!LeeN(pv, pk[2] + 0x10, sizeof(pv)) || ((pv[1] >> 16u) & 0x3fffu) < 156u || pv[2] == 0) return false;
 		const uint64_t fila = pv[0] | (uint64_t {pv[1] & 0xffffu} << 32u);
-		if (!Lee(g, fila + 152u)) return false;
+		t_sitio = 4;
+		if (!Lee(g, fila + 152u)) return t_sitio = 0, false;
+		t_sitio = 5;
 		if (g != 0) {
 			float r5[5] {}, uvp[2] {};
 			if (!LeeN(r5, fila + 128u, sizeof(r5)) || !LeeN(uvp, pk[3] + (pt.tipo == TAiL ? pt.umbral : 0x28u), sizeof(uvp))) return false; // (TAiLA: +0x28)
@@ -1791,13 +1810,15 @@ bool PsParams(const PsTex& pt, const uint64_t* pk, uint64_t camblk, float* f, ui
 	if (pt.tipo == TL || pt.tipo == TLA || pt.tipo == TAiL || pt.tipo == TAL || pt.tipo == TALA || pt.tipo == TAiLA) {
 		uint32_t pv[8] {}, sel = 0;
 		float    umbral = 0.0f, c0[3] {};
-		if (!LeeN(pv, pk[2] + 0x10, sizeof(pv))) return false;
+		t_sitio = 6;
+		if (!LeeN(pv, pk[2] + 0x10, sizeof(pv))) return t_sitio = 0, false;
 		const uint64_t pbase = pv[0] | (uint64_t {pv[1] & 0xffffu} << 32u), b2 = pv[4] | (uint64_t {pv[5] & 0xffffu} << 32u);
 		const uint32_t pstride = (pv[1] >> 16u) & 0x3fffu, st2 = (pv[5] >> 16u) & 0x3fffu;
-		if (pstride < 36u || pv[2] == 0 || st2 == 0 || pv[6] == 0 || !Lee(sel, (camblk & M48) + 0x6ac) ||
-		    4ull * sel + 4u > st2 || !Lee(umbral, b2 + 4ull * sel) || !Lee(c0[0], pbase) || !Lee(c0[1], pbase + 16u) ||
-		    !Lee(c0[2], pbase + 32u))
-			return false;
+		if (pstride < 36u || pv[2] == 0 || st2 == 0 || pv[6] == 0 || (t_sitio = 7, !Lee(sel, (camblk & M48) + 0x6ac)) ||
+		    4ull * sel + 4u > st2 || (t_sitio = 8, !Lee(umbral, b2 + 4ull * sel)) || (t_sitio = 9, !Lee(c0[0], pbase)) ||
+		    !Lee(c0[1], pbase + 16u) || !Lee(c0[2], pbase + 32u))
+			return t_sitio = 0, false;
+		t_sitio = 0;
 		volatile float e2 = c0[0] * c0[0]; // (v_mul ; v_mac ; v_mac sin fusionar ; v_sqrt)
 		const float    e1 = c0[1] * c0[1];
 		e2                = e2 + e1;
@@ -2936,6 +2957,17 @@ static void InformeGd() {
 		            an, U(t[0]), U(t[1]), U(t[2]), U(t[6]), U(t[3]), U(t[4]), U(t[5]), U(t[7]), U(e[0]), U(e[1]), U(e[2]), U(e[3]), U(e[4]),
 		            static_cast<unsigned long long>(g_lr_directas.exchange(0)), static_cast<unsigned long long>(g_lr_lentas.exchange(0)));
 	}
+	{ // (12-12 sitios) lecturas del ancla por sitio: us por ancla, veces por ancla, lentas
+		const double an = a + av;
+		std::printf("[sombras-ancla] (12-12) lecturas por sitio (us por ancla / lecturas por ancla / lentas por ancla / us de las lentas por ancla):");
+		for (int i = 0; i < kSitios; ++i) {
+			const uint64_t n = g_si_n[i].exchange(0), l = g_si_lentas[i].exchange(0), ns = g_si_ns[i].exchange(0), nl = g_si_ns_lentas[i].exchange(0);
+			if (n == 0 || an <= 0) continue;
+			std::printf(" %s %.1f/%.1f/%.1f/%.1f |", kSitioNom[i], static_cast<double>(ns) / an / 1000.0, static_cast<double>(n) / an,
+			            static_cast<double>(l) / an, static_cast<double>(nl) / an / 1000.0);
+		}
+		std::printf("\n");
+	}
 	for (int c = 0; c < 4; ++c) g_f0_pipes[c].store(0), g_f0_listas[c].store(0);
 	std::fflush(stdout);
 }
@@ -3040,6 +3072,7 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 			}
 		}
 		Parte(1); // fila + T# releidos
+		t_sitio = 0;
 		t_rapida = LecturaRapida();
 		if (d.ps_tx >= 0 && d.pipe_t >= 0) { // (12-11e) parametros del PS de AHORA (fundido / tramado de LOD)
 			float    f[12] {};
@@ -3055,6 +3088,7 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 				continue;
 			}
 		}
+		t_sitio = 10;
 		Parte(2); // parametros del PS releidos
 		if (d.fade != 0) { // (12-11h) con LIMPIO no llega ninguno (van al juego al anotar); sin LIMPIO no se graba en el ancla
 			bool       ok = false;
@@ -3084,6 +3118,7 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 		}
 		t_rapida = false;
 		Parte(6); // fundido + rango + base de indices releidos
+		t_sitio = 0;
 		if (d.t_base == 0 && d.e_vb != 0 && d.e_ib != 0 && EstaticaCache()) {
 			// (12-11f) estatica: vertices e indices de la CACHE del emulador en este punto (lo mismo que lee el draw del
 			// juego), no de MallasPuras (log 105917: solo 9c5f en la cascada 2, zonas grandes = bloque nativo viejo)
