@@ -164,7 +164,17 @@ void DrawPrepScanner::PrepareRun(uint64_t seq, uint32_t ordinal, const uint32_t*
 	const uint32_t mode = opcode != Pm4::IT_DISPATCH_INDIRECT ? 0u
 	                      : packet[0] == 0xc0021600u          ? packet[3]
 	                                                          : packet[2];
-	if (start && opcode == Pm4::IT_DISPATCH_INDIRECT &&
+	// KYTY_RUNPREP_LISTS (default 1): also a list for a run's first indirect dispatch when the run
+	// started with another dispatch (direct, or indirect without thread counts): before, the GPU
+	// thread scanned those itself ("listas en el render", ~78000/s in Wolverine). Same scan from
+	// the same packet, so the same list (KYTY_RENDER_MT=2 checks it).
+	static const bool more_lists = [] {
+		const char* value = std::getenv("KYTY_RUNPREP_LISTS");
+		return value == nullptr || value[0] != '0';
+	}();
+	if (start) m_list_cover.clear();
+	const bool covered = !start && std::binary_search(m_list_cover.begin(), m_list_cover.end(), packet);
+	if ((start || (more_lists && !covered)) && opcode == Pm4::IT_DISPATCH_INDIRECT &&
 	    (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
 		// As ScanRunUpcoming (graphicsRun.cpp), with the args of the short form left as an offset
 		// (the GPU thread adds its args base) and the args checks left to the GPU thread.
@@ -193,6 +203,12 @@ void DrawPrepScanner::PrepareRun(uint64_t seq, uint32_t ordinal, const uint32_t*
 		}
 		if (info.upcoming.size() >= 4096) {
 			info.has_upcoming = false; // longer than the GPU thread's cap may need: scan there
+		}
+		m_list_cover.clear();
+		if (info.upcoming.size() > 1) { // the GPU thread converts only lists of 2 or more
+			for (size_t i = 0; i < info.upcoming.size() && i < 1024; i++) {
+				m_list_cover.push_back(info.upcoming[i].packet); // ascending: stream order
+			}
 		}
 	}
 	ring.tail.store(tail + 1, std::memory_order_release);

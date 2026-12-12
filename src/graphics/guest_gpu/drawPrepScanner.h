@@ -90,6 +90,9 @@ private:
 		bool                              tainted = false;
 		bool                              pushed  = false;
 	};
+	// KYTY_RUNPREP_LISTS (default 1): packets the last pre-built list of this queue's run covers
+	// (the ones the GPU thread converts at that list's first dispatch, at most its 1024 cap).
+	std::vector<const uint32_t*> m_list_cover;
 	QueueState& State(uint32_t queue);
 
 	void Run();
