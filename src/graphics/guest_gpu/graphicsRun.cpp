@@ -87,7 +87,7 @@
 #include "local/ds-censo-escena.h" // (F5 pase 3, KYTY_NATIVO_PASE_ESCENA=2: censo por pase)
 #include "local/censo-nativo.h" // (censo-nativo, KYTY_CENSO_NATIVO=1: [censo-vgeo] y [censo-sombras-xpr], solo mide)
 #include "local/sombras-cascadas.h" // (sombras-lejanas, KYTY_SOMBRAS_CASCADAS=1: draws y ms por cascada del sol)
-#include "local/sombras-verifica-emu.h" // (12-12 c2-diag, con KYTY_SOMBRAS_VERIFICA=1)
+#include "local/sesgo-profundidad.h" // (12-12 sesgo-comun)
 #include "local/censo-sombras-xpr.h" // (12-12 censo-xpr, KYTY_SOMBRAS_XPR_CENSO=1)
 #include "local/piel-sombras.h"     // (12-12 censo-xpr: PielSombras::Soltar)
 #include "native/piel-pura-hecho.h"  // (12-12 censo-xpr: PielPuraResolverCacheBda)
@@ -3950,23 +3950,13 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 				SombrasXprMedir::t_pendientes.push_back(m);
 			}
 		}
-		// (12-12 c2-diag, KYTY_SOMBRAS_VERIFICA=1: local/sombras-verifica-emu.h) el sesgo del CP en los draws de VS 9c5f1fe2.
-		if (opcode == Pm4::IT_DRAW_INDEX_INDIRECT && SombrasVerificaEmu::On() && spec == nullptr && !m_state_only && GuestGpu::IsGpuThread()) {
-			const uint64_t va = m_sh_ctx.GetVs().es_regs.data_addr;
-			auto [it, nuevo] = SombrasVerificaEmu::Vs().try_emplace(va, false);
-			if (nuevo) {
-				uint64_t h  = 0;
-				uint32_t dw = 0;
-				it->second = va != 0 && RenderNativo::ProgramHash(va, h, dw) && h == 0x9c5f1fe2d67ef309ull;
-			}
-			if (it->second) {
-				const auto& db = m_ctx.GetDepthRenderTarget();
-				const auto& dv = m_ctx.GetDepthDepthView();
-				const int   c  = CensoSombrasXpr::CascadaDe(db.z_read_base_addr, dv.slice_start);
-				const auto& mc = m_ctx.GetModeControl();
+		// (12-12 sesgo-comun, local/sesgo-profundidad.h) El formato del sesgo (PA_SU_POLY_OFFSET_DB_FMT_CNTL) y el CLAMP del CP
+		// en los draws de cada cascada del sol: sombras-puras calcula su sesgo con ellos (el mismo Calcula que renderDraw.cpp).
+		if (spec == nullptr && !m_state_only && CensoSombrasXpr::HayPublicadas() && Pm4ClassOf(opcode) == LiveCensus::Pm4Draw) {
+			const int c = CensoSombrasXpr::CascadaDe(m_ctx.GetDepthRenderTarget().z_read_base_addr, m_ctx.GetDepthDepthView().slice_start);
+			if (c >= 0) {
 				const auto& po = m_ctx.GetPolyOffset();
-				SombrasVerificaEmu::Nota(c, mc.cull_front, mc.cull_back, mc.poly_offset_front_enable, mc.poly_offset_back_enable,
-				                         po.db_is_float_fmt, po.front_scale, po.front_offset, po.back_scale, po.back_offset, po.clamp);
+				SesgoProfundidad::Publicar(c, po.db_is_float_fmt, po.neg_num_db_bits, po.clamp);
 			}
 		}
 		// (12-12 censo-xpr, KYTY_SOMBRAS_XPR_CENSO=1: local/censo-sombras-xpr.h) Solo mide: los XPR de las cascadas por par

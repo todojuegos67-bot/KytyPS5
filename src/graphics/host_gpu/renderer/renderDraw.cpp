@@ -1,3 +1,4 @@
+#include "local/sesgo-profundidad.h" // (12-12 sesgo-comun: el mismo calculo que sombras-puras)
 #include "local/prep-mt.h" // (prep-mt, KYTY_PREP_MT)
 #include "local/dispatch-camino.h"
 #include "local/bloques-nativo.h" // (bloques-nativo: table-xpr.inc, KYTY_BLOQUES_NATIVO_AB)
@@ -591,18 +592,27 @@ static ResolvedDynamicState ResolveGraphicsDynamicParams(const Buffer& buffer, b
 
 	const auto& mode              = ctx.GetModeControl();
 	const auto& poly_offset       = ctx.GetPolyOffset();
+	// (12-12 sesgo-comun) local/sesgo-profundidad.h: el MISMO calculo que usa sombras-puras (Rasterizado).
 	const bool  use_front         = mode.poly_offset_front_enable && !mode.cull_front;
 	const bool  use_back          = mode.poly_offset_back_enable && !mode.cull_back;
 	const bool  depth_bias_enable = use_front || use_back;
 	out.depth_bias_enable         = depth_bias_enable ? VK_TRUE : VK_FALSE;
 	if (depth_bias_enable) {
 		// Vulkan has one bias for both faces. Prefer a visible front face when both are enabled.
-		const float guest_constant_factor =
-		    use_front ? poly_offset.front_offset : poly_offset.back_offset;
-		out.bias_constant = ConvertPolygonOffsetConstantFactor(guest_constant_factor, poly_offset,
-		                                                       depth.desc.view_info.format);
-		out.bias_clamp    = poly_offset.clamp;
-		out.bias_slope    = (use_front ? poly_offset.front_scale : poly_offset.back_scale) / 16.0f;
+		const auto  fmt  = depth.desc.view_info.format;
+		const auto  host = fmt == vk::Format::eD16Unorm || fmt == vk::Format::eD16UnormS8Uint ? SesgoProfundidad::HostD16
+		                   : fmt == vk::Format::eD24UnormS8Uint                                  ? SesgoProfundidad::HostD24
+		                   : fmt == vk::Format::eD32Sfloat || fmt == vk::Format::eD32SfloatS8Uint ? SesgoProfundidad::HostD32F
+		                                                                                         : SesgoProfundidad::HostOtro;
+		const auto  sesgo = SesgoProfundidad::Calcula(mode.cull_front, mode.cull_back, mode.poly_offset_front_enable,
+		                                             mode.poly_offset_back_enable, poly_offset.front_scale, poly_offset.front_offset,
+		                                             poly_offset.back_scale, poly_offset.back_offset, poly_offset.clamp,
+		                                             poly_offset.db_is_float_fmt, poly_offset.neg_num_db_bits, host);
+		(void)ConvertPolygonOffsetConstantFactor(use_front ? poly_offset.front_offset : poly_offset.back_offset, poly_offset,
+		                                         fmt); // (solo su linea [shadow] de una vez; el valor es r.cte)
+		out.bias_constant = sesgo.cte;
+		out.bias_clamp    = sesgo.clamp;
+		out.bias_slope    = sesgo.slope;
 	}
 
 	out.stencil = depth.stencil_test_enable;

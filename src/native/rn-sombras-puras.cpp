@@ -48,6 +48,7 @@
 // prueba y escritura de profundidad con GREATER_OR_EQUAL y viewport (0, alto, ancho, -alto) [0, 1] (log
 // 20261209-060417-412, [rn-sombras-px] "op 6 ... viewport 0 1024 1024 -1024"); pares {registro, valor} del objeto de
 // profundidad (si no estan, "sin destino": todo al juego).
+#include "local/sesgo-profundidad.h" // (12-12 sesgo-comun)
 #include "kernel/memory.h"
 #include "common/guardedCopy.h" // (12-12 lectura-rapida)
 #include "local/ab-interruptores.h"
@@ -1317,6 +1318,7 @@ struct Dib {
 	uint32_t     cull = 0, cara = 0, bias = 0;
 	uint8_t      ras_sel = 0; // (12-12 c2-diag) bloque de rasterizado elegido (mat+0x3e0 -> 0/1/2)
 	float        cte = 0, pend = 0;
+	float        clampv = 0; // (12-12 sesgo-comun) PA_SU_POLY_OFFSET_CLAMP del CP para esta cascada
 	float        push[28] {}; // (r0, r1, r2, pad; con PS que muestrea ademas f0, f1, f2: gpu_rn_sombras_ps.frag)
 	// (12-09h) PS que muestrea: pipeline por formato de la UV (-1: el de solo profundidad), la UV (enlace 1) y las dos
 	// texturas (indices en Cas::tex: ruido en el enlace 1, alfa en el 2; sin una, la otra en los dos)
@@ -1422,29 +1424,35 @@ bool Rasterizado(const Cas& s, uint32_t sel, Dib& d) {
 	else if (r0 == 0x2e1 && r1 == 0x2e0) desp = hi * k, escala = lo;
 	else return false;
 	const bool cf = (modo & 1u) != 0, cbk = (modo & 2u) != 0;
-	d.bias = ((((modo >> 11u) & 1u) != 0 && !cf) || (((modo >> 12u) & 1u) != 0 && !cbk)) ? 1u : 0u;
-	// (12-12 c2-sesgo) [Ghidra 0xa84de0] el material escribe DOS pares: (0x27834f0, 0x27834f8) = (hi*K, lo) y
-	// (0x27834e0, 0x27834e8) = (lo*K, lo). renderDraw.cpp usa el par de DETRAS (PA_SU_POLY_OFFSET_BACK_SCALE 0x2e2 /
-	// _OFFSET 0x2e3) cuando el frente no tiene sesgo o esta recortado (cull de frente): el nativo usaba siempre el de
-	// delante (hi*K) = otra pendiente en los draws con cull de frente (zonas grandes de 9c5f1fe2 en la cascada 2, log
-	// 112741: todos los distintos con sesgo). Ahora el mismo par que el emulador; KYTY_SOMBRAS_SESGO_DETRAS=0 lo apaga.
-	static const bool detras_on = [] { const char* v = std::getenv("KYTY_SOMBRAS_SESGO_DETRAS"); return v == nullptr || v[0] != '0'; }();
-	const bool use_front = ((modo >> 11u) & 1u) != 0 && !cf;
-	if (detras_on && d.bias != 0 && !use_front) {
+	const bool en_f = ((modo >> 11u) & 1u) != 0, en_b = ((modo >> 12u) & 1u) != 0;
+	d.cull = (cf ? VK_CULL_MODE_FRONT_BIT : 0u) | (cbk ? VK_CULL_MODE_BACK_BIT : 0u);
+	d.cara = (modo & 4u) != 0 ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
+	// (12-12 sesgo-comun) EL MISMO calculo que el emulador (local/sesgo-profundidad.h, el de renderDraw.cpp): delante o
+	// detras, constante con DB_FMT_CNTL (KYTY_SHADOW_FIX en D32F), pendiente / 16 y clamp. Formato y clamp: los del CP en
+	// los draws de esta cascada (publicados por el recorrido de la DCB); sin publicar aun -> al juego. Log 105544: la c2
+	// tenia la constante -1.1 CRUDA en el nativo (el emulador la escala si DB_IS_FLOAT_FMT = 0) y clamp 0.
+	// [Ghidra 0xa84de0] par de delante (0x27834f0/f8) = (hi*K, lo); par de detras (0x27834e0/e8) = (lo*K, lo).
+	bool   flt = true;
+	int8_t neg = -23;
+	float  clamp = 0.0f;
+	if ((en_f || en_b) && !SesgoProfundidad::Lee(static_cast<int>(s.c), flt, neg, clamp)) return false;
+	float bs = 0.0f, bo = 0.0f;
+	if (en_b && !cbk && !(en_f && !cf)) { // (el emulador usara el par de detras)
 		uint32_t p2 = 0, p3 = 0;
 		if (!Lee(p2, kEb + 0x27834e0ull) || !Lee(p3, kEb + 0x27834e8ull)) return false;
 		const uint32_t r2 = p2 & 0x3ffu, r3 = p3 & 0x3ffu;
-		if (r2 == 0x2e2 && r3 == 0x2e3) escala = lo * k, desp = lo;
-		else if (r2 == 0x2e3 && r3 == 0x2e2) desp = lo * k, escala = lo;
-		else return false; // (no es el par de detras: al juego)
+		if (r2 == 0x2e2 && r3 == 0x2e3) bs = lo * k, bo = lo;
+		else if (r2 == 0x2e3 && r3 == 0x2e2) bo = lo * k, bs = lo;
+		else return false;
 		g_sesgo_detras.fetch_add(1, std::memory_order_relaxed);
 	}
-	d.cull = (cf ? VK_CULL_MODE_FRONT_BIT : 0u) | (cbk ? VK_CULL_MODE_BACK_BIT : 0u);
-	d.cara = (modo & 4u) != 0 ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
-	d.cte  = desp;
-	d.pend = escala / 16.0f; // (D32 float: constante tal cual y escala / 16, como renderDraw.cpp)
+	const auto r = SesgoProfundidad::Calcula(cf, cbk, en_f, en_b, escala, desp, bs, bo, clamp, flt, neg, SesgoProfundidad::HostD32F);
+	d.bias   = r.on ? 1u : 0u;
+	d.cte    = r.on ? r.cte : 0.0f;
+	d.pend   = r.on ? r.slope : 0.0f;
+	d.clampv = r.on ? r.clamp : 0.0f;
 	g_c[s.c].slope.store(d.pend, std::memory_order_relaxed);
-	g_c[s.c].cte.store(desp, std::memory_order_relaxed);
+	g_c[s.c].cte.store(d.cte, std::memory_order_relaxed);
 	return true;
 }
 
@@ -2688,7 +2696,7 @@ void Antes(VkCommandBuffer cb, const Dib& d, uint32_t q) {
 	D.vkCmdSetDepthWriteEnable(cb, VK_FALSE);
 	D.vkCmdSetDepthCompareOp(cb, VK_COMPARE_OP_GREATER);
 	D.vkCmdSetDepthBiasEnable(cb, VK_TRUE);
-	D.vkCmdSetDepthBias(cb, (d.bias != 0 ? d.cte : 0.0f) - 2.0f, 0.0f, d.bias != 0 ? d.pend : 0.0f);
+	D.vkCmdSetDepthBias(cb, (d.bias != 0 ? d.cte : 0.0f) - 2.0f, d.bias != 0 ? d.clampv : 0.0f, d.bias != 0 ? d.pend : 0.0f);
 	D.vkCmdBeginQuery(cb, g_v.pool, q, VK_QUERY_CONTROL_PRECISE_BIT);
 }
 void Despues(VkCommandBuffer cb, uint32_t q) { RnEnvio::D().vkCmdEndQuery(cb, g_v.pool, q); }
@@ -3478,7 +3486,7 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 		D.vkCmdSetCullMode(cb, d.cull);
 		D.vkCmdSetFrontFace(cb, static_cast<VkFrontFace>(d.cara));
 		D.vkCmdSetDepthBiasEnable(cb, d.bias != 0 ? VK_TRUE : VK_FALSE);
-		D.vkCmdSetDepthBias(cb, d.cte, 0.0f, d.pend);
+		D.vkCmdSetDepthBias(cb, d.cte, d.clampv, d.pend);
 	};
 	const uint64_t regs = t->gd_regs.bda;
 	auto GdBind = [&](int pipe, size_t i) {
@@ -3577,7 +3585,7 @@ bool GrabarTardeCuerpo(Tarde* t, VkCommandBuffer cb, bool gd) {
 		D.vkCmdSetCullMode(cb, d.cull);
 		D.vkCmdSetFrontFace(cb, static_cast<VkFrontFace>(d.cara));
 		D.vkCmdSetDepthBiasEnable(cb, d.bias != 0 ? VK_TRUE : VK_FALSE);
-		D.vkCmdSetDepthBias(cb, d.cte, 0.0f, d.pend);
+		D.vkCmdSetDepthBias(cb, d.cte, d.clampv, d.pend);
 		if (d.pipe_t < 0) {
 			D.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.pipe);
 			D.vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk.layout, 0, 1, &w);
@@ -3790,13 +3798,14 @@ RnEnvio::Lista* GrabarLista(Cas& s) {
 		uint32_t ct = 0, pd = 0;
 		std::memcpy(&ct, &d.cte, 4);
 		std::memcpy(&pd, &d.pend, 4);
+		{ uint32_t cl = 0; std::memcpy(&cl, &d.clampv, 4); ct ^= cl * 0x9e3779b1u; } // (12-12 sesgo-comun: el clamp tambien)
 		const uint64_t r = (uint64_t {d.cull} | uint64_t {d.cara} << 2u | uint64_t {d.bias} << 3u) ^ (uint64_t {ct} << 4u) ^ (uint64_t {pd} << 32u);
 		if (r != ras) {
 			ras = r;
 			D.vkCmdSetCullMode(cb, d.cull);
 			D.vkCmdSetFrontFace(cb, static_cast<VkFrontFace>(d.cara));
 			D.vkCmdSetDepthBiasEnable(cb, d.bias != 0 ? VK_TRUE : VK_FALSE);
-			D.vkCmdSetDepthBias(cb, d.cte, 0.0f, d.pend);
+			D.vkCmdSetDepthBias(cb, d.cte, d.clampv, d.pend);
 		}
 		D.vkCmdBindVertexBuffers(cb, 0, 1, &d.vb, &d.vo);
 		D.vkCmdBindIndexBuffer(cb, d.ib, d.io, d.isz == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
@@ -3835,13 +3844,14 @@ RnEnvio::Lista* GrabarLista(Cas& s) {
 		uint32_t ct = 0, pd = 0;
 		std::memcpy(&ct, &d.cte, 4);
 		std::memcpy(&pd, &d.pend, 4);
+		{ uint32_t cl = 0; std::memcpy(&cl, &d.clampv, 4); ct ^= cl * 0x9e3779b1u; } // (12-12 sesgo-comun: el clamp tambien)
 		const uint64_t r = (uint64_t {d.cull} | uint64_t {d.cara} << 2u | uint64_t {d.bias} << 3u) ^ (uint64_t {ct} << 4u) ^ (uint64_t {pd} << 32u);
 		if (r != ras) {
 			ras = r;
 			D.vkCmdSetCullMode(cb, d.cull);
 			D.vkCmdSetFrontFace(cb, static_cast<VkFrontFace>(d.cara));
 			D.vkCmdSetDepthBiasEnable(cb, d.bias != 0 ? VK_TRUE : VK_FALSE);
-			D.vkCmdSetDepthBias(cb, d.cte, 0.0f, d.pend);
+			D.vkCmdSetDepthBias(cb, d.cte, d.clampv, d.pend);
 		}
 		const VkBuffer     bufs[2] = {d.vb, d.uvb};
 		const VkDeviceSize offs[2] = {d.vo, d.uvo}, pasos[2] = {12, d.uvs};
@@ -3895,13 +3905,14 @@ RnEnvio::Lista* GrabarLista(Cas& s) {
 		uint32_t ct = 0, pd = 0;
 		std::memcpy(&ct, &d.cte, 4);
 		std::memcpy(&pd, &d.pend, 4);
+		{ uint32_t cl = 0; std::memcpy(&cl, &d.clampv, 4); ct ^= cl * 0x9e3779b1u; } // (12-12 sesgo-comun: el clamp tambien)
 		const uint64_t r = (uint64_t {d.cull} | uint64_t {d.cara} << 2u | uint64_t {d.bias} << 3u) ^ (uint64_t {ct} << 4u) ^ (uint64_t {pd} << 32u);
 		if (r != ras) {
 			ras = r;
 			D.vkCmdSetCullMode(cb, d.cull);
 			D.vkCmdSetFrontFace(cb, static_cast<VkFrontFace>(d.cara));
 			D.vkCmdSetDepthBiasEnable(cb, d.bias != 0 ? VK_TRUE : VK_FALSE);
-			D.vkCmdSetDepthBias(cb, d.cte, 0.0f, d.pend);
+			D.vkCmdSetDepthBias(cb, d.cte, d.clampv, d.pend);
 		}
 		D.vkCmdBindIndexBuffer(cb, d.ib, d.io, d.isz == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
 		if (vq != UINT32_MAX) Ver::Antes(cb, d, vq + static_cast<uint32_t>(&d - s.dib.data()));
