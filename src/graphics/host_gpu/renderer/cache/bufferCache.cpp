@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/ringNative.h"
+#include "graphics/host_gpu/renderer/barrierSites.h"
 #include "common/hostException.h"
 #include "graphics/host_gpu/renderer/reuseProbe.h"
 #include "common/floorStats.h"
@@ -4665,7 +4666,6 @@ static bool GuestRangeIsZero(uint64_t address, uint64_t size) {
 // (medir-todo-4 t=115.9-117.1); over 8 MB the pieces are split among threads.
 // Pieces: state 1 = chunk resident (upload), 0 = to scan; after: 2 = all zero, 3 = not.
 void ResolveSparsePieces(const Buffer& buffer, std::vector<SparsePiece>& pieces) {
-	(void)buffer;
 	static const unsigned threads = [] {
 		const char* v = std::getenv("KYTY_SPARSE_ZERO_THREADS");
 		// 13-12: default = half the hardware threads (4..8). bvh-sort-20261213-190247 t=3.3: the
@@ -4686,6 +4686,18 @@ void ResolveSparsePieces(const Buffer& buffer, std::vector<SparsePiece>& pieces)
 	}
 	Common::FloorStats::ScopedNs scan_ns_(Common::FloorStats::Get().zero_scan_ns);
 	Common::FloorStats::Add(Common::FloorStats::Get().zero_scan_bytes, scan_bytes);
+	if (Common::FloorStats::LoadSplitEnabled() && scan_bytes >= (256ull << 20u)) {
+		// KYTY_LOAD_SPLIT=1: who asks a big zero scan (first sync of a whole-heap binding?).
+		static std::atomic<uint32_t> told {0};
+		if (told.fetch_add(1) < 6) {
+			std::fprintf(stderr,
+			             "[zero-scan-who] %llu MB of buffer 0x%016llx+%llu MB, %zu pieces\n%s",
+			             static_cast<unsigned long long>(scan_bytes >> 20u),
+			             static_cast<unsigned long long>(buffer.CpuAddress()),
+			             static_cast<unsigned long long>(buffer.Size() >> 20u), pieces.size(),
+			             Common::HostBacktrace().c_str());
+		}
+	}
 	const auto scan = [&](size_t first, size_t step) {
 		for (size_t i = first; i < pieces.size(); i += step) {
 			if (pieces[i].state == 0) {
@@ -5180,6 +5192,11 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 		}
 	}
 	NoteCpuUpload(buffer, static_cast<bool>(source), is_written);
+	if (source && BarrierSites::Enabled()) { // KYTY_BARRIER_SITES: subidas de bufer, bytes y repetidas
+		for (const auto& copy: copies) {
+			BarrierSites::NoteUpload(false, buffer.CpuAddress() + copy.dstOffset, buffer.CpuAddress() + copy.dstOffset, copy.size);
+		}
+	}
 	if (source) {
 		KYTY_PROFILER_BLOCK("Sync::Copy");
 		auto& command = m_scheduler.Current();

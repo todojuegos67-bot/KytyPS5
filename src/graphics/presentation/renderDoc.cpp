@@ -253,6 +253,26 @@ static void ReportFloor() {
 			             ms(38), n(39), ms(40), ms(41), ms(42), ms(43), mb(44), ms(45), mb(46));
 		}
 		have_before = true;
+		if (Common::FloorStats::LoadSplitEnabled()) {
+			// KYTY_LOAD_SPLIT=1: where the unphased GPU-thread time of a long frame goes.
+			const std::atomic<uint64_t>* g[5] = {&c.disp_ns, &c.disp_program_ns, &c.disp_prepare_ns,
+			                                     &c.disp_record_ns, &c.disp_timed};
+			static uint64_t split_before[5] {};
+			uint64_t        e[5];
+			for (int i = 0; i < 5; i++) {
+				const auto now_v = g[i]->load(std::memory_order_relaxed);
+				e[i]             = now_v - split_before[i];
+				split_before[i]  = now_v;
+			}
+			if (long_frame_ms > 0.0 && frame_ms >= long_frame_ms) {
+				std::fprintf(stderr,
+				             "[long-split] t=%.1f dispatches %llu: total %.0f ms = lookup %.0f + prepare/bindings %.0f "
+				             "+ record %.0f ms (rest of proc: draws, uploads, waits)\n",
+				             std::chrono::duration<double>(now - run_start).count(),
+				             static_cast<unsigned long long>(e[4]), e[0] * 1e-6, e[1] * 1e-6, e[2] * 1e-6,
+				             e[3] * 1e-6);
+			}
+		}
 	}
 	const double elapsed = std::chrono::duration<double>(now - window_start).count();
 	if (elapsed < 1.0) {

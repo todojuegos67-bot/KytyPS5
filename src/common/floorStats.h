@@ -92,7 +92,21 @@ struct Counters {
 	std::atomic<uint64_t> sparse_commit_bytes {0};
 	std::atomic<uint64_t> zero_scan_ns {0};      // scanning guest bytes for zeros before a sparse commit
 	std::atomic<uint64_t> zero_scan_bytes {0};
+	// 12-13 (KYTY_LOAD_SPLIT=1, off by default): the dispatches' share of a long frame, [long-split].
+	std::atomic<uint64_t> disp_ns {0};           // whole dispatch (lookup + prepare + record)
+	std::atomic<uint64_t> disp_program_ns {0};   //   program/pipeline lookup
+	std::atomic<uint64_t> disp_prepare_ns {0};   //   bindings: buffer/texture cache lookups and syncs
+	std::atomic<uint64_t> disp_record_ns {0};    //   bind, commit and record
+	std::atomic<uint64_t> disp_timed {0};
 };
+
+inline bool LoadSplitEnabled() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_LOAD_SPLIT");
+		return v != nullptr && v[0] == '1';
+	}();
+	return on;
+}
 
 inline Counters& Get() {
 	static Counters counters;

@@ -1,3 +1,4 @@
+#include "common/floorStats.h"
 #include "common/proConfig.h"
 #include "common/assert.h"
 #include <fmt/format.h>
@@ -1326,7 +1327,7 @@ namespace {
 // clock is read only when the stats are on (two to four clock reads a dispatch otherwise, ~1% of
 // the GPU thread at 50k dispatches a second).
 bool QueueTimingEnabled() {
-	static const bool enabled = std::getenv("KYTY_QUEUE_STATS") != nullptr;
+	static const bool enabled = std::getenv("KYTY_QUEUE_STATS") != nullptr || Common::FloorStats::LoadSplitEnabled();
 	return enabled;
 }
 struct QueueDispatchTimer {

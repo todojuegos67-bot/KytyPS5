@@ -976,6 +976,12 @@ void QueueStatsNoteBindings(uint64_t shader_hash, uint64_t bindings_hash, uint64
 	st.last_srt[q]      = srt_hash;
 }
 void QueueStatsNoteDispatch(uint64_t program_ns, uint64_t total_ns) {
+	if (Common::FloorStats::LoadSplitEnabled()) {
+		auto& c = Common::FloorStats::Get();
+		Common::FloorStats::Add(c.disp_ns, total_ns);
+		Common::FloorStats::Add(c.disp_program_ns, program_ns);
+		Common::FloorStats::Add(c.disp_timed, 1);
+	}
 	if (!QueueStatsEnabled()) return;
 	std::lock_guard stats_lock(g_queue_stats_mutex);
 	const auto q = g_stat_queue % QueueStatsCount;
@@ -987,6 +993,11 @@ void QueueStatsNoteDispatch(uint64_t program_ns, uint64_t total_ns) {
 // A direct dispatch's parts after the program lookup (renderCompute.cpp): preparing the bindings
 // (PrepareBindings to BindSharedMemory), and binding, committing and recording.
 void QueueStatsNoteDispatchParts(uint64_t prepare_ns, uint64_t record_ns) {
+	if (Common::FloorStats::LoadSplitEnabled()) {
+		auto& c = Common::FloorStats::Get();
+		Common::FloorStats::Add(c.disp_prepare_ns, prepare_ns);
+		Common::FloorStats::Add(c.disp_record_ns, record_ns);
+	}
 	if (!QueueStatsEnabled()) return;
 	std::lock_guard stats_lock(g_queue_stats_mutex);
 	const auto q = g_stat_queue % QueueStatsCount;
