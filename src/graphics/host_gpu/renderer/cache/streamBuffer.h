@@ -46,21 +46,6 @@ public:
 	struct ImportHostMemory {};
 	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t cpu_address,
 	       void* host_pointer, vk::BufferUsageFlags flags, uint64_t size, ImportHostMemory);
-	// The Vulkan half of an import (create, import, bind), with no Buffer and no shared state, so a
-	// worker thread can pay it (v-carga: 55-95 ms per 4 MB host zone on the GPU thread at the first
-	// load). False, with nothing left behind, when the driver refuses.
-	struct ImportedRange {
-		VkBuffer       buffer   = VK_NULL_HANDLE;
-		VkDeviceMemory memory   = VK_NULL_HANDLE;
-		bool           coherent = false;
-	};
-	static bool ImportHostRange(GraphicContext& graphics, void* host_pointer, vk::BufferUsageFlags flags,
-	                            uint64_t size, ImportedRange& out);
-	static void DestroyImportedRange(GraphicContext& graphics, ImportedRange& range) noexcept;
-	// Adopts what ImportHostRange made (owned: freed as an import is).
-	struct AdoptImport {};
-	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t cpu_address, const ImportedRange& range,
-	       vk::BufferUsageFlags flags, uint64_t size, AdoptImport);
 	// KYTY_BDA_TABLE_SPARSE: adopts a sparse residency buffer made by GraphicContext::CreateSparseBuffer,
 	// with no memory yet; MakeResident gives parts of it zeroed memory.
 	// KYTY_WOLV_RING_NATIVE: a buffer bound to placed video memory the guest maps at cpu_address
