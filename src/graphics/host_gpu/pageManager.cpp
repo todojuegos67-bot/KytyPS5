@@ -1045,6 +1045,15 @@ struct PageManager::Impl {
 		std::condition_variable                                      cv;
 		std::vector<LoteItem>                                        queue;
 		std::atomic<uint64_t>                                        done {0};
+		// (cuelgue-lote) The last 16 stores of `done`: value << 4 | who (1 worker, 2 worker label of a joined batch, 3 worker
+		// end of a joined batch, 4 LoteAyuda on the producer, 5 the producer's own recovery). Read only by LoteWaitSeq's
+		// report of a wait that cannot end (log 20261213-201434-275: Kyty.Gpu in WaitOnAddress of `done` for 3+ s, this
+		// worker asleep with an empty queue).
+		std::atomic<uint64_t>                                        hist[16] {};
+		std::atomic<uint32_t>                                        hist_n {0};
+		void NoteDone(uint64_t value, uint32_t who) noexcept {
+			hist[hist_n.fetch_add(1, std::memory_order_relaxed) & 15u].store(value << 4u | who, std::memory_order_relaxed);
+		}
 		std::atomic<bool>                                            pending {false}; // (despertar)
 		bool                                                         sleeping = false; // (despertar, under mutex)
 		// (producer only)
@@ -1078,6 +1087,7 @@ struct PageManager::Impl {
 						// (etiq-lote) After its batch: the label the GPU thread did not wait to write.
 						if (item.label_size != 0)
 							std::memcpy(reinterpret_cast<void*>(item.label_at), &item.label_value, item.label_size);
+						NoteDone(item.seq, 1);
 						done.store(item.seq, std::memory_order_release);
 						done.notify_all();
 					}
@@ -1114,6 +1124,7 @@ struct PageManager::Impl {
 			if (item.label_size != 0) {
 				aplicar();
 				std::memcpy(reinterpret_cast<void*>(item.label_at), &item.label_value, item.label_size);
+				f.NoteDone(hasta, 2);
 				f.done.store(hasta, std::memory_order_release);
 				f.done.notify_all();
 				publicado = hasta;
@@ -1124,6 +1135,7 @@ struct PageManager::Impl {
 		g_lote_applied_ranges.fetch_add(rangos, std::memory_order_relaxed);
 		// (Only if something is left to publish: LoteAyuda may have raised `done` past it once it reached `publicado`.)
 		if (hasta > publicado) {
+			f.NoteDone(hasta, 3);
 			f.done.store(hasta, std::memory_order_release);
 			f.done.notify_all();
 		}
@@ -1165,10 +1177,57 @@ struct PageManager::Impl {
 		if (t_lote == nullptr) t_lote = new LoteFlusher(); // (never destroyed: the worker lives as long as the process)
 		return *t_lote;
 	}
+	// (cuelgue-lote) Bounded: the wait parks on `done` 1 ms at a time (WaitOnAddress with a time limit, woken by the
+	// worker's notify_all as before: no added latency). Past 50 ms it looks, under the queue's mutex, whether anything can
+	// still raise `done`: the worker asleep with an empty queue means nothing will (log 20261213-201434-275, Kyty.Gpu
+	// parked here for good inside a hole of the parallel translation: FlushReadProtectOverlapping <- UpdatePageWatchers
+	// <- UnmarkRegionAsGpuModified <- TryReadCopyFeedback <- WriteBackCompletedFeedback <- ProcessPm4 <- RunHole). Then
+	// one "[cuelgue-lote]" line (done, issued, the wait's seq, the last 16 stores of `done` and who made them) and
+	// `done` is raised to `issued`: every batch handed off was taken by the worker or by LoteAyuda (the queue is empty),
+	// so it is either applied or was lost; the line tells which. A worker still busy is waited for (reported once).
 	static void LoteWaitSeq(LoteFlusher& f, uint64_t seq) noexcept {
 		for (int spin = 0; spin < 256 && f.done.load(std::memory_order_acquire) < seq; ++spin) _mm_pause();
-		for (uint64_t now = f.done.load(std::memory_order_acquire); now < seq; now = f.done.load(std::memory_order_acquire))
-			f.done.wait(now, std::memory_order_acquire);
+		uint64_t now = f.done.load(std::memory_order_acquire);
+		if (now >= seq) return;
+		const auto start    = std::chrono::steady_clock::now();
+		bool       reported = false;
+		for (; now < seq; now = f.done.load(std::memory_order_acquire)) {
+			if (!EsperaGiro::AparcarEn(&f.done, &now, sizeof(now))) std::this_thread::sleep_for(std::chrono::microseconds(200));
+			if (f.done.load(std::memory_order_acquire) >= seq || ElapsedNs(start) < 50'000'000u) continue;
+			bool   stuck = false, asleep = false;
+			size_t queued = 0;
+			{
+				std::lock_guard lock(f.mutex);
+				queued = f.queue.size();
+				asleep = f.sleeping;
+				stuck  = queued == 0 && asleep && f.done.load(std::memory_order_acquire) < seq;
+			}
+			if (!stuck && reported) continue;
+			static std::atomic<uint32_t> lines {0};
+			if (lines.fetch_add(1, std::memory_order_relaxed) < 16) {
+				char hist[16 * 24] = {};
+				size_t at = 0;
+				const uint32_t n = f.hist_n.load(std::memory_order_relaxed);
+				for (uint32_t i = n > 16 ? n - 16 : 0; i < n && at + 24 < sizeof(hist); ++i) {
+					const uint64_t h = f.hist[i & 15u].load(std::memory_order_relaxed);
+					at += static_cast<size_t>(std::snprintf(hist + at, sizeof(hist) - at, " %" PRIu64 "/%u", h >> 4u,
+					                                        static_cast<uint32_t>(h & 15u)));
+				}
+				std::printf("[cuelgue-lote] el hilo de render lleva %.0f ms esperando el lote %" PRIu64 " (hecho %" PRIu64
+				            ", entregados %" PRIu64 ", en cola %zu, trabajador %s): %s; ultimos 'hecho' (valor/quien: 1 trabajador, "
+				            "2 etiqueta junta, 3 fin junta, 4 ayuda del render, 5 este arreglo):%s\n",
+				            static_cast<double>(ElapsedNs(start)) / 1e6, seq, f.done.load(std::memory_order_acquire), f.issued,
+				            queued, asleep ? "dormido" : "trabajando",
+				            stuck ? "NADIE puede subir 'hecho': se sube a lo entregado y sigue" : "se sigue esperando", hist);
+				std::fflush(stdout);
+			}
+			reported = true;
+			if (stuck) {
+				f.NoteDone(f.issued, 5);
+				f.done.store(std::max(f.done.load(std::memory_order_acquire), f.issued), std::memory_order_release);
+				f.done.notify_all();
+			}
+		}
 	}
 	static void LotePrune(LoteFlusher& f) noexcept {
 		const auto done = f.done.load(std::memory_order_acquire);
@@ -1319,6 +1378,7 @@ struct PageManager::Impl {
 		// The worker took nothing after our swap (only this thread pushes): once it reaches `before` it is idle, and
 		// `done` only moves forward.
 		LoteWaitSeq(f, before);
+		f.NoteDone(stolen.back().seq, 4);
 		f.done.store(stolen.back().seq, std::memory_order_release);
 		f.done.notify_all();
 		g_ayuda_lotes.fetch_add(stolen.size(), std::memory_order_relaxed);
