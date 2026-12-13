@@ -45,8 +45,11 @@ static const std::pair<const char*, const char*> kFixedEnv[] = {
 // while (i != 0 && p != 7)" y escribe 2 dwords con el tipo del nodo y la paridad de profundidad. Mismo arbol que
 // a27b/1ca1 (profundidad legitima < ~200). diag-bvh.log: unico shader que salta, >1048576 vueltas en 131072
 // invocaciones -> TDR. Tope 4096: con 1048576 cada ola atrapada son ~1 s de cargas dependientes (TDR igual).
-static const char* const kLoopGuardHashes = "35bc2895dbbfa229,d9f329a98753dc74";
-static const char* const kLoopGuardLimit  = "65536/35bc2895dbbfa229:256/d9f329a98753dc74:4096";
+// 13/12: a27b, 1ca1 y 48ba recorren el mismo arbol (subir al padre / refit) y tambien entran en bucle con
+// un arbol con ciclos (diag-d9f3.log: a27b salto 13 veces; cuelgue 13/12 18:15 con solo d9f3 con tope).
+static const char* const kLoopGuardHashes =
+    "35bc2895dbbfa229,d9f329a98753dc74,a27bb60b3a21db3c,1ca15ea9516b599e,48ba2226632e8209";
+static const char* const kLoopGuardLimit  = "4096/35bc2895dbbfa229:256";
 
 // Reescalador -> --trinity --pssr-upscaler <v> (+ --dlss-folder / --fsr-folder <exe>\<folder>).
 // "XeSS" and "FSR4" are the values the wolv-upscalers branch adds to Config::PssrUpscaler.

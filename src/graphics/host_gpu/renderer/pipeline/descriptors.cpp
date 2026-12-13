@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "common/frameSkips.h"
 #include "graphics/host_gpu/renderer/htileWatch.h"
+#include <optional>
 #include "graphics/host_gpu/renderer/imgTrace.h"
 #include "graphics/host_gpu/renderer/syncToggle.h"
 #include "graphics/host_gpu/renderer/renderStats.h"
@@ -4996,6 +4997,10 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
                                     std::span<PreparedBindings* const> prepared_bindings) {
 	const CpuCost::Phase cpu_phase_("CommitBindings");
 	KYTY_PROFILER_FUNCTION();
+	// KYTY_CPU_COST=1: CommitBindings split in sub-phases (Commit::*), to see which part of its
+	// self time dominates. Without KYTY_CPU_COST each phase is one relaxed load and nothing else.
+	std::optional<CpuCost::Phase> sub_phase_;
+	sub_phase_.emplace("Commit::Gather");
 	m_last_commit.generation++;
 	m_last_commit.stage0_data_slot  = -1;
 	m_last_commit.stage0_push_start = -1;
@@ -5059,7 +5064,10 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		uint64_t                                descriptor_size    = 0;
 		bool                                    bounded  = false;
 	};
-	std::vector<WrittenRange> written_ranges;
+	// Reused between calls (cleared here): the same contents as a fresh vector, without an
+	// allocation per draw whose shaders have specialization reads.
+	thread_local std::vector<WrittenRange> written_ranges;
+	written_ranges.clear();
 	bool                      written_gathered = false;
 	for (const auto* reader: prepared_bindings) {
 		const auto& reads = reader->runtime->resources->specialization_reads;
@@ -5163,6 +5171,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	m_descriptor_writes.reserve(write_count);
 
 	for (auto* prepared: prepared_bindings) {
+		sub_phase_.reset();
+		sub_phase_.emplace("Commit::Bindless");
 		const bool  stage0        = prepared == prepared_bindings.front();
 		const auto& program       = *prepared->runtime->program;
 		auto&       descriptors   = *prepared;
@@ -5264,7 +5274,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		// Bindless storage images: a draw whose shader may store to them commits the write again,
 		// as a bound storage image does every draw (the texture cache then treats the memory as
 		// GPU-written), and keeps them in the general layout, read-write.
-		for (auto* heap: descriptors.bindless_heaps) {
+		// With no bindless storage image registered, every lookup below misses: nothing to walk.
+		for (auto* heap: m_bindless_storage.empty() ? HeapSpan {} : HeapSpan {descriptors.bindless_heaps}) {
 			if (heap->binding != ShaderRecompiler::IR::BindlessStorage2D) {
 				continue;
 			}
@@ -5287,6 +5298,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				               vk_buffer);
 			}
 		}
+		sub_phase_.reset();
+		sub_phase_.emplace("Commit::Images");
 		const Image::GuestTransitScope guest_transits;
 		for (uint32_t i = 0; i < program.info.images.size(); i++) {
 			auto& image   = m_context.GetTextureCache().GetImage(descriptors.images[i].image_id);
@@ -5356,6 +5369,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			}
 		}
 
+		sub_phase_.reset();
+		sub_phase_.emplace("Commit::Writes");
 		m_image_occurrences.assign(descriptors.images.size(), 0);
 		for (const auto& binding: program.bindings.descriptors) {
 			vk::WriteDescriptorSet write {};
@@ -5523,6 +5538,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		}
 	}
 
+	sub_phase_.reset();
+	sub_phase_.emplace("Commit::Record");
 	if ((pipeline_bind_point == vk::PipelineBindPoint::eGraphics ||
 	     pipeline_bind_point == vk::PipelineBindPoint::eRayTracingKHR) &&
 	    pipeline.push_stages) {
