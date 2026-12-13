@@ -257,6 +257,10 @@ public:
 	void SyncWrittenBindlessEntries();
 	// E3: settle entries no draw has asked for yet, within the per-submission budget.
 	void SettleBindlessHeaps();
+	// First sight (KYTY_BINDLESS_PRESETTLE, on by default): T#s the guest publishes into a heap
+	// are loaded right away, before a draw samples them, instead of after a feedback round trip.
+	void QueuePresettleKeys(BindlessTable::Heap& heap, uint32_t first, uint32_t last);
+	void PresettleBindlessKeys();
 	bool ResolveBindlessKey(BindlessTable::Heap& heap, uint32_t key);
 	bool FeedbackBytesSpent(uint64_t frame);
 	bool FeedbackResolve(BindlessTable::Heap& heap, uint32_t key, uint64_t frame);
@@ -576,6 +580,11 @@ private:
 	uint32_t                                   m_bindless_eager_left  = 0;
 	bool                                       m_bindless_eager_device_full = false;
 	uint64_t                                   m_bindless_eager_bytes = 0;
+	// KYTY_BINDLESS_PRESETTLE: keys whose T# the guest wrote, still to be loaded (oldest first).
+	std::vector<std::pair<BindlessTable::Heap*, uint32_t>> m_bindless_presettle;
+	size_t                                     m_bindless_presettle_head  = 0;
+	uint64_t                                   m_bindless_presettle_frame = UINT64_MAX;
+	uint64_t                                   m_bindless_presettle_spent = 0;
 	// Bindless usage probe (UpdateBindlessUsageProbe): the frame it was armed in (0 = idle), the
 	// first frame the next may start, and the frame the pending feedback snapshot was recorded.
 	uint64_t                              m_bindless_probe_frame      = 0;

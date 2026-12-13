@@ -136,6 +136,8 @@ public:
 		// v439b: the value heap of a binding (keys are its value directory's entries; each key's
 		// T# is the one the shader asked for, kept in `descriptors`, not read from guest memory).
 		bool     value              = false;
+		// KYTY_BINDLESS_PRESETTLE: keys below this were already queued for loading at first sight.
+		uint32_t presettle_seeded   = 0;
 	};
 	// v439 (address-keyed bindless images, BindlessAddressBlockBits): the index a draw patches
 	// into an address-keyed image's first flattened-SRT word; the shader passes it back with a

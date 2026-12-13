@@ -1948,6 +1948,149 @@ void RenderExecutor::SyncBindlessHeaps() {
 	if (BindlessEngineEager()) {
 		SettleBindlessHeaps();
 	}
+	PresettleBindlessKeys();
+}
+
+// First sight of a texture (KYTY_BINDLESS_PRESETTLE, on by default; =0 restores the old path).
+// Ghidra (Wolverine eboot): the material job UpdateBindlessJob (0x3d64b80, posted from 0x3f11334)
+// collects the materials whose textures just became resident and MaterialManager::SyncBindlessJob
+// (posted at 0x3d651a4) copies their T#s into the texture heap with CPU stores: the game publishes
+// a texture in the heap exactly when its streaming finished, frames before it draws with it.
+// Without this the emulator loaded a key only after a draw had sampled it: the shader read the
+// placeholder (transparent black), flagged the key, the host read the flag from a snapshot one
+// frame later, loaded at most 128 keys / 96 MB a frame, and the slot became visible after the
+// submissions before it had completed (publish-safe). A new scene showed dark and popped in
+// piece by piece for ~1 s; the second visit was instant because the keys stayed settled. Now the
+// keys the guest writes (E2 write watch) and the entries of a heap when it is first seen or grows
+// are loaded at the next submission, within KYTY_BINDLESS_PRESETTLE_MB per presented frame
+// (default 64) and paused while the texture cache is under pressure or video memory is at 80 %
+// (those keys fall back to the feedback path, which still works as before).
+static bool BindlessPresettleEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_BINDLESS_PRESETTLE");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled;
+}
+
+static uint64_t BindlessPresettleBudgetBytes() {
+	static const uint64_t bytes = [] {
+		const char* value = std::getenv("KYTY_BINDLESS_PRESETTLE_MB");
+		const auto  mb    = value != nullptr ? std::strtoull(value, nullptr, 10) : 64ull;
+		return (mb != 0 ? mb : 64ull) << 20u;
+	}();
+	return bytes;
+}
+
+// KYTY_BINDLESS_PRESETTLE_LOG=1: once a second on stderr ([presettle]) the keys queued, loaded
+// ahead of use, MB uploaded, paused submissions, and the keys the feedback path still had to
+// load after a draw had sampled the placeholder (late first sights; should stay near 0).
+static bool BindlessPresettleLog() {
+	static const bool enabled = std::getenv("KYTY_BINDLESS_PRESETTLE_LOG") != nullptr;
+	return enabled;
+}
+
+struct BindlessPresettleStats {
+	std::atomic<uint64_t> queued {0};
+	std::atomic<uint64_t> loaded {0};
+	std::atomic<uint64_t> bytes {0};
+	std::atomic<uint64_t> paused {0};
+	std::atomic<uint64_t> late {0};
+};
+static BindlessPresettleStats g_presettle_stats;
+
+void RenderExecutor::QueuePresettleKeys(BindlessTable::Heap& heap, uint32_t first, uint32_t last) {
+	constexpr size_t MaxQueued = size_t {1} << 18u;
+	if (heap.value || first >= last) {
+		return;
+	}
+	last = std::min<uint32_t>(last, static_cast<uint32_t>(heap.settled.size()));
+	constexpr uint32_t Chunk = 1024;
+	for (uint32_t begin = first; begin < last; begin += Chunk) {
+		const uint32_t count = std::min(Chunk, last - begin);
+		m_bindless_window.resize(count);
+		if (!Libs::LibKernel::Memory::TryReadBacking(heap.base + heap.table_offset + uint64_t {begin} * 32u,
+		                                              m_bindless_window.data(), uint64_t {count} * 32u)) {
+			continue;
+		}
+		for (uint32_t i = 0; i < count; i++) {
+			const auto& words = m_bindless_window[i];
+			if (heap.settled[begin + i] != 0 || (words[0] == 0u && words[1] == 0u)) {
+				continue;
+			}
+			if (m_bindless_presettle.size() - m_bindless_presettle_head >= MaxQueued) {
+				return;
+			}
+			m_bindless_presettle.emplace_back(&heap, begin + i);
+			g_presettle_stats.queued.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+}
+
+void RenderExecutor::PresettleBindlessKeys() {
+	if (!BindlessPresettleEnabled()) {
+		return;
+	}
+	auto& table = m_context.GetBindlessTable();
+	// Heaps seen for the first time, or grown: their entries already written.
+	for (auto& heap: table.Heaps()) {
+		const auto keys = std::min(heap.guest_entries, static_cast<uint32_t>(heap.settled.size()));
+		if (!heap.value && keys > heap.presettle_seeded) {
+			QueuePresettleKeys(heap, heap.presettle_seeded, keys);
+			heap.presettle_seeded = keys;
+		}
+	}
+	const auto frame = m_context.GetGraphics().presented_frames.load(std::memory_order_relaxed);
+	static bool device_full = false;
+	if (frame != m_bindless_presettle_frame) {
+		m_bindless_presettle_frame = frame;
+		m_bindless_presettle_spent = 0;
+		device_full                = m_context.GetGraphics().DeviceMemoryAtLeast(80);
+		if (BindlessPresettleLog()) {
+			static auto last = std::chrono::steady_clock::now();
+			if (const auto now = std::chrono::steady_clock::now(); now - last >= std::chrono::seconds(1)) {
+				last = now;
+				std::fprintf(stderr,
+				             "[presettle] frame %llu: queued %llu, loaded ahead %llu (%llu MB), paused %llu, "
+				             "late (feedback) %llu, waiting %zu\n",
+				             static_cast<unsigned long long>(frame),
+				             static_cast<unsigned long long>(g_presettle_stats.queued.exchange(0)),
+				             static_cast<unsigned long long>(g_presettle_stats.loaded.exchange(0)),
+				             static_cast<unsigned long long>(g_presettle_stats.bytes.exchange(0) >> 20u),
+				             static_cast<unsigned long long>(g_presettle_stats.paused.exchange(0)),
+				             static_cast<unsigned long long>(g_presettle_stats.late.exchange(0)),
+				             m_bindless_presettle.size() - m_bindless_presettle_head);
+			}
+		}
+	}
+	if (m_bindless_presettle_head >= m_bindless_presettle.size()) {
+		m_bindless_presettle.clear();
+		m_bindless_presettle_head = 0;
+		return;
+	}
+	if (m_context.GetTextureCache().UnderPressure() || device_full) {
+		g_presettle_stats.paused.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	const auto budget  = BindlessPresettleBudgetBytes();
+	auto&      counter = m_context.GetTextureCache().uploaded_bytes_total;
+	while (m_bindless_presettle_head < m_bindless_presettle.size() && m_bindless_presettle_spent < budget) {
+		const auto [heap, key] = m_bindless_presettle[m_bindless_presettle_head++];
+		if (key >= heap->settled.size() || heap->settled[key] != 0) {
+			continue;
+		}
+		const auto before = counter.load(std::memory_order_relaxed);
+		if (ResolveBindlessKey(*heap, key)) {
+			g_presettle_stats.loaded.fetch_add(1, std::memory_order_relaxed);
+		}
+		const auto spent = counter.load(std::memory_order_relaxed) - before;
+		m_bindless_presettle_spent += spent;
+		g_presettle_stats.bytes.fetch_add(spent, std::memory_order_relaxed);
+	}
+	if (m_bindless_presettle_head >= m_bindless_presettle.size()) {
+		m_bindless_presettle.clear();
+		m_bindless_presettle_head = 0;
+	}
 }
 
 void RenderExecutor::SettleBindlessHeaps() {
@@ -2107,6 +2250,12 @@ void RenderExecutor::SyncWrittenBindlessEntries() {
 				const auto& words = m_bindless_window[key - first];
 				if (heap.descriptors[key] != words) {
 					heap.eager_count[key] = 0; // the guest wrote it: E3 may settle it again
+				}
+				if (heap.settled[key] == 0 && (words[0] != 0u || words[1] != 0u) &&
+				    BindlessPresettleEnabled() && !heap.value &&
+				    m_bindless_presettle.size() - m_bindless_presettle_head < (size_t {1} << 18u)) {
+					m_bindless_presettle.emplace_back(&heap, key); // published: load before first sight
+					g_presettle_stats.queued.fetch_add(1, std::memory_order_relaxed);
 				}
 				if (heap.settled[key] == 0 || heap.descriptors[key] == words) {
 					continue;
@@ -2631,6 +2780,7 @@ void RenderExecutor::ResolveBindlessRequests() {
 			resolved += FeedbackResolve(heap, key, frame) ? 1u : 0u;
 		}
 	}
+	g_presettle_stats.late.fetch_add(resolved, std::memory_order_relaxed);
 	Profiler::Add(Profiler::Counter::BindlessResolved, resolved);
 	if (Common::FloorStats::Enabled()) {
 		Common::FloorStats::Add(Common::FloorStats::Get().heap_keys, resolved);
