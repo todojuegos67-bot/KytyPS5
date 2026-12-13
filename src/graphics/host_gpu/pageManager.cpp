@@ -1066,8 +1066,15 @@ struct PageManager::Impl {
 					DespertarSpin(pending); // (despertar)
 					{
 						std::unique_lock lock(mutex);
-						sleeping = true;
-						cv.wait(lock, [&] { return !queue.empty(); });
+						// (cuelgue-lote 2) `sleeping` true before EVERY wait, not only the first: LoteAyuda may steal the
+						// item it was woken for (LoteHandOff cleared `sleeping` and notified), and cv.wait(pred) then sleeps
+						// again with `sleeping` still false, so the next hand-off would never wake it (log
+						// 20261213-203940-583: this thread in SleepConditionVariableSRW, 'en cola 1, trabajador
+						// trabajando', Kyty.Gpu in LoteWaitSeq for good).
+						while (queue.empty()) {
+							sleeping = true;
+							cv.wait(lock);
+						}
 						sleeping = false;
 						work.swap(queue);
 						pending.store(false, std::memory_order_relaxed);
@@ -1202,6 +1209,8 @@ struct PageManager::Impl {
 				asleep = f.sleeping;
 				stuck  = queued == 0 && asleep && f.done.load(std::memory_order_acquire) < seq;
 			}
+			// (cuelgue-lote 2) Items queued with no progress: wake the worker again (a no-op if it is running).
+			if (queued != 0) f.cv.notify_one();
 			if (!stuck && reported) continue;
 			static std::atomic<uint32_t> lines {0};
 			if (lines.fetch_add(1, std::memory_order_relaxed) < 16) {
