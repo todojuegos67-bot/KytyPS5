@@ -3519,6 +3519,11 @@ bool ComputeWarmPipeline(GraphicContext& graphics, vk::PipelineCache driver_cach
 	if (driver_cache == nullptr) {
 		return false;
 	}
+	// A compute that samples through the shared bindless table cannot be warmed before that table
+	// exists (FillSetLayouts would stop the process): skipped, it is built later on first use.
+	if (UsesBindless(program) && graphics.bindless_layout == nullptr) {
+		return false;
+	}
 	vk::ShaderModuleCreateInfo module_info {};
 	module_info.codeSize = spirv.size() * sizeof(uint32_t);
 	module_info.pCode    = spirv.data();
