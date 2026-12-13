@@ -4766,7 +4766,8 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 		    remaining_dw >= 2 && m_draw_indirect_args_base_addr != 0) {
 			ParRender::g_efectos_vistos.fetch_add(1, std::memory_order_relaxed);
 			const uint64_t args = m_draw_indirect_args_base_addr + packet[1];
-			if (!GetGpuResources().GetBufferCache().HasGpuDirtyBytes(args, sizeof(DrawIndexedIndirectArgs))) {
+			if (ParRender::EscritoGpu(args, sizeof(DrawIndexedIndirectArgs)) && // (par-efectos 2: solo lo que la GPU escribe)
+			    !GetGpuResources().GetBufferCache().HasGpuDirtyBytes(args, sizeof(DrawIndexedIndirectArgs))) {
 				ParRender::g_efectos_huecos.fetch_add(1, std::memory_order_relaxed);
 				return refuse("par-efectos: argumentos de un dispatch anterior de la DCB");
 			}

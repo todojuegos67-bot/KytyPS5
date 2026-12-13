@@ -17,6 +17,7 @@
 // el no se puede empujar nada: ningun trabajador traduce a la vez que un trozo sin armar. Con algo en vuelo, todo va
 // armado (como en el modo 4 de siempre) hasta su Done.
 // Sin KYTY_PAR_RENDER ni KYTY_SPECULATE: una carga de un static por gancho, como antes.
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -90,6 +91,27 @@ inline thread_local const uint32_t* t_dcb_fin         = nullptr;
 // Draws indirectos de trabajador vistos tras un dispatch de su DCB, y los hechos hueco por argumentos sin escribir.
 inline std::atomic<uint64_t> g_efectos_vistos {0};
 inline std::atomic<uint64_t> g_efectos_huecos {0};
+
+// (par-efectos 2) Lo que la GPU ha escrito alguna vez (granulos de 256 B), anotado por el hilo de render en cada
+// ObtainBuffer de escritura (dispatches de los huecos y del camino normal, y lo que escriben los trozos de los
+// trabajadores al entregarse) solo con el modo 4. Log 20261213-193115-462: con la sola condicion "no escrito por la GPU
+// ahora" se hacian hueco 4155 draws/fot (los del XPR tienen argumentos que escribe la CPU, 96.5 %): ahora solo los que
+// la GPU escribio antes (las particulas: la CPU los rellena y el dispatch de la DCB los reescribe).
+inline constexpr uint32_t EscritoSlots = 1u << 18;
+inline std::array<std::atomic<uint64_t>, EscritoSlots> g_escrito_gpu {};
+[[nodiscard]] inline uint32_t EscritoSlot(uint64_t g) noexcept {
+	return static_cast<uint32_t>((g * 0x9e3779b97f4a7c15ull) >> 46u) & (EscritoSlots - 1u);
+}
+inline void NotaEscritoGpu(uint64_t vaddr, uint64_t size) noexcept {
+	if (size == 0 || size > (uint64_t {4} << 20)) return;
+	for (uint64_t g = vaddr >> 8u, last = (vaddr + size - 1) >> 8u; g <= last; ++g)
+		g_escrito_gpu[EscritoSlot(g)].store(g + 1, std::memory_order_relaxed);
+}
+[[nodiscard]] inline bool EscritoGpu(uint64_t vaddr, uint64_t size) noexcept {
+	for (uint64_t g = vaddr >> 8u, last = (vaddr + size - 1) >> 8u; g <= last; ++g)
+		if (g_escrito_gpu[EscritoSlot(g)].load(std::memory_order_relaxed) == g + 1) return true;
+	return false;
+}
 
 // Trabajadores pedidos (0: apagado). Leido una vez.
 [[nodiscard]] inline uint32_t Workers() {

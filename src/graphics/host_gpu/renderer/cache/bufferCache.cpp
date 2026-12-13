@@ -1,3 +1,4 @@
+#include "local/par-render.h" // (par-efectos 2)
 #include "local/obtain-rapido.h"
 #include "local/piel-sombras.h" // (12-09f: salidas de skinning leidas por las sombras nativas)
 #include "local/faltas-reciclado.h" // (sync3)
@@ -6615,6 +6616,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			InvalidateCopyFeedback(vaddr, size);
 			NoteGpuWrite(vaddr, size);
 			Spec::NoteGpuWrite(vaddr, size);
+			if (Spec::Current() == nullptr && ParRender::ModeOn() && ParRender::EfectosFix()) ParRender::NotaEscritoGpu(vaddr, size); // (par-efectos 2)
 			LiveCounters::AddGranule(vaddr, LiveCounters::GGpuWrites, 1);
 			LiveCounters::AddGranule(vaddr, LiveCounters::GGpuWriteBytes, size);
 			NoteNativeWrite(vaddr, size);
@@ -6645,6 +6647,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		}
 		NoteGpuWrite(vaddr, size);
 		Spec::NoteGpuWrite(vaddr, size);
+		if (Spec::Current() == nullptr && ParRender::ModeOn() && ParRender::EfectosFix()) ParRender::NotaEscritoGpu(vaddr, size); // (par-efectos 2)
 		LiveCounters::AddGranule(vaddr, LiveCounters::GGpuWrites, 1);
 		LiveCounters::AddGranule(vaddr, LiveCounters::GGpuWriteBytes, size);
 		NoteNativeWrite(vaddr, size);
@@ -6674,6 +6677,7 @@ bool BufferCache::Trad1RenoteWritten(BufferId id, const Buffer* expect, uint64_t
 	InvalidateCopyFeedback(vaddr, size);
 	NoteGpuWrite(vaddr, size);
 	Spec::NoteGpuWrite(vaddr, size);
+	if (Spec::Current() == nullptr && ParRender::ModeOn() && ParRender::EfectosFix()) ParRender::NotaEscritoGpu(vaddr, size); // (par-efectos 2)
 	LiveCounters::AddGranule(vaddr, LiveCounters::GGpuWrites, 1);
 	LiveCounters::AddGranule(vaddr, LiveCounters::GGpuWriteBytes, size);
 	NoteNativeWrite(vaddr, size);
