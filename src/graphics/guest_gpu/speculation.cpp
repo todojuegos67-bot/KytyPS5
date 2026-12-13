@@ -1450,6 +1450,25 @@ void Speculation::Verify(Result& result, size_t index, const CommandProcessor& s
 				const auto o = (*p >> 8u) & 0xffu;
 				holes_disp += o == Pm4::IT_DISPATCH_DIRECT || o == Pm4::IT_DISPATCH_INDIRECT ? 1u : 0u;
 			}
+		// (par-h1, punto a) Los valores de las palabras distintas, trabajador / otra vez: una direccion de anillo de subida
+		// SIN sustituir por contenido (subida > 4 KiB o no por StreamBuffer::Copy) sale como direccion en los dos lados
+		// (benigno si lo apuntado es igual); un hash de contenido (bit 0 puesto, sustituido) distinto = datos distintos.
+		char vals[256] = "";
+		{
+			size_t n = 0;
+			const uint64_t lo = TejRepro::g_bda_lo.load(std::memory_order_relaxed), hi = TejRepro::g_bda_hi.load(std::memory_order_relaxed);
+			for (uint32_t q = 0; q < TejRepro::kPushQ && n + 64 < sizeof(vals); ++q)
+				if (w.pw[q] != v.pw[q]) {
+					const auto in_ring = [&](uint64_t x) {
+						const uint64_t a = x & 0xffffffffull, b = x >> 32u; // (pares de dwords a cualquier alineacion: aprox.)
+						return (x >= lo && x < hi) || (a >= lo && a < hi) || (b >= lo && b < hi);
+					};
+					n += static_cast<size_t>(std::snprintf(vals + n, sizeof(vals) - n, "%s%u:%llx/%llx%s", n ? " " : "", q * 2,
+					                                       static_cast<unsigned long long>(w.pw[q]),
+					                                       static_cast<unsigned long long>(v.pw[q]),
+					                                       in_ring(w.pw[q]) || in_ring(v.pw[q]) ? "(anillo)" : ""));
+				}
+		}
 		char words[96] = "";
 		{
 			size_t n = 0;
@@ -1461,13 +1480,13 @@ void Speculation::Verify(Result& result, size_t index, const CommandProcessor& s
 			if ((cats >> c) & 1u) what += (what.empty() ? "" : "+") + std::string(ParRender::VfCat[c]);
 		const auto ep = CurrentEpochs();
 		std::printf("[par-verifica] DIF serie %llu trozo %u seg %zu/%zu %s %u (op 0x%x) pos 0x%x/0x%x sub %u: %s | pipe "
-		            "%016llx vs %016llx | push dw distintos [%s] | huecos antes %zu (dispatch %u), trad->entrega %.2f ms | "
+		            "%016llx vs %016llx | push dw distintos [%s] {%s} | huecos antes %zu (dispatch %u), trad->entrega %.2f ms | "
 		            "escrito entre medias: %s%s%s 0x%llx+0x%llx | epocas buf %s img %s map %s | H1 %llu (0x%llx) H2 %llu "
 		            "(0x%llx) H3 %llu (0x%llx)\n",
 		            static_cast<unsigned long long>(result.serial), result.chunk, index, st.closed.size(),
 		            disp ? "dispatch" : "draw", static_cast<uint32_t>(i - w_from), op, hi, lo, w.sub, what.c_str(),
 		            static_cast<unsigned long long>(w.x[TejRepro::CPipe]), static_cast<unsigned long long>(v.x[TejRepro::CPipe]),
-		            words, index, holes_disp,
+		            words, vals, index, holes_disp,
 		            static_cast<double>(NowNs() - (index == 0 ? result.start_ns : result.segment_ends[index - 1])) / 1e6,
 		            who == nullptr ? "nada" : kinds[static_cast<size_t>(who->kind)], who == nullptr ? "" : "/",
 		            who == nullptr ? "" : sources[static_cast<size_t>(who->source)],
@@ -1531,6 +1550,30 @@ void Speculation::Before(Result& result, size_t index) {
 				buffers.EnsureBufferContents(written.address, written.size);
 			});
 		}
+	// (par-h1, 12-13) KYTY_PAR_H1_SUBIR (encendido por defecto; =0 lo apaga; solo con el modo 4 y trabajadores): lo que
+	// el trabajo lee en la GPU y la CPU del juego ensucio DESPUES de que el trabajador lo tradujera (y nadie sube: ni
+	// "current", ni escrito, ni escrito por los huecos) se sube aqui, en el bufer del planificador que va ANTES del del
+	// segmento: exactamente la prueba H1 de par-verifica (log 20261213-213755-240: 5630 rangos en 917 segmentos / 5 s
+	// sin subir = el trabajo leia datos viejos = los parpadeos de efectos). SynchronizeBuffer sube solo las paginas
+	// sucias. Orden: la escritura de la CPU es anterior a esta comprobacion (hilo de render, entrega), la copia se graba
+	// antes que el segmento en la cola -> la GPU lee lo de ahora, igual que el camino normal (que sube al traducir en el
+	// hilo de render). Si FindBuffer registrara algo, Changed lo ve tras Before (epocas) y la entrega para.
+	if (ParRender::H1Subir()) {
+		const auto t0 = NowNs();
+		uint64_t   n = 0, bytes = 0;
+		for (size_t i = from.buffer_ranges; i < to.buffer_ranges; ++i) {
+			const auto& r = state.buffer_ranges[i];
+			if (r.end <= r.begin || !buffers.IsRegionCpuModified(r.begin, r.end - r.begin)) continue;
+			buffers.EnsureBufferContents(r.begin, r.end - r.begin);
+			++n, bytes += r.end - r.begin;
+		}
+		ParRender::g_h1_checked.fetch_add(to.buffer_ranges - from.buffer_ranges, std::memory_order_relaxed);
+		if (n != 0)
+			ParRender::g_h1_up.fetch_add(n, std::memory_order_relaxed),
+			    ParRender::g_h1_bytes.fetch_add(bytes, std::memory_order_relaxed),
+			    ParRender::g_h1_segs.fetch_add(1, std::memory_order_relaxed);
+		ParRender::g_h1_ns.fetch_add(NowNs() - t0, std::memory_order_relaxed);
+	}
 	step(2, to.current - from.current);
 	if (segment.bda_all) {
 		resources.PrepareBda();
@@ -1794,6 +1837,15 @@ void Speculation::Report() {
 	            static_cast<double>(ParRender::g_ef_huecos_t.exchange(0, std::memory_order_relaxed)) / frames,
 	            static_cast<double>(ParRender::g_ef_huecos_c.exchange(0, std::memory_order_relaxed)) / frames,
 	            static_cast<double>(ParRender::g_ef_riesgo.exchange(0, std::memory_order_relaxed)) / frames);
+	if (ParRender::H1Subir()) { // (par-h1) coste del arreglo en el hilo de render
+		const auto t = [](std::atomic<uint64_t>& a) { return static_cast<double>(a.exchange(0, std::memory_order_relaxed)); };
+		const double chk = t(ParRender::g_h1_checked), up = t(ParRender::g_h1_up), by = t(ParRender::g_h1_bytes),
+		             sg = t(ParRender::g_h1_segs), ns = t(ParRender::g_h1_ns);
+		std::printf("[par-h1] KYTY_PAR_H1_SUBIR=1, por fotograma: rangos GPU mirados %.1f, sucios de CPU tras traducir "
+		            "subidos en la entrega %.2f (en %.2f segmentos), tamano de esos rangos %.3f MB (cota alta: se suben solo "
+		            "sus paginas sucias), coste en el hilo de render %.3f ms\n",
+		            chk / frames, up / frames, sg / frames, by / frames / 1048576.0, ns / frames / 1e6);
+	}
 	if (m_verifier) { // (par-verifica, KYTY_PAR_VERIFICA=1: totales del intervalo, no por fotograma)
 		const auto t = [](std::atomic<uint64_t>& a) {
 			return static_cast<unsigned long long>(a.exchange(0, std::memory_order_relaxed));

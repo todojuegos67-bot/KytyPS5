@@ -212,6 +212,17 @@ inline std::atomic<uint64_t> g_vf_segs {0}, g_vf_segs_dif {0}, g_vf_saltados {0}
     g_vf_iguales {0}, g_vf_faltan {0}, g_vf_dif_draw {0}, g_vf_dif_disp {0}, g_vf_h1 {0}, g_vf_h2 {0}, g_vf_h1_segs {0},
     g_vf_h2_segs {0}, g_vf_dif_con_h {0}, g_vf_dif_efecto {0}, g_vf_h3 {0}, g_vf_h3_segs {0};
 inline std::array<std::atomic<uint64_t>, 6> g_vf_cat {};
+// (par-h1, 12-13) KYTY_PAR_H1_SUBIR (encendido por defecto; =0 lo apaga): en la entrega del modo 4, los rangos que el
+// segmento lee en la GPU y la CPU ensucio tras la traduccion del trabajador se suben antes del segmento
+// (Speculation::Before). Sin el modo 4 / sin trabajadores: nada. Contadores para la linea [par-h1].
+[[nodiscard]] inline bool H1SubirEntorno() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_PAR_H1_SUBIR");
+		return !(v != nullptr && v[0] == '0');
+	}();
+	return on;
+}
+inline std::atomic<uint64_t> g_h1_checked {0}, g_h1_up {0}, g_h1_bytes {0}, g_h1_segs {0}, g_h1_ns {0};
 inline std::atomic<uint32_t>                g_vf_logs {0};
 
 // Trabajadores pedidos (0: apagado). Leido una vez.
@@ -264,6 +275,7 @@ inline std::atomic<bool> g_latch_b {false};
 inline std::atomic<bool> g_armed {true}; // (antes del primer Latch: armado, lo prudente)
 
 [[nodiscard]] inline bool ModeOn() { return kyty_local_speculate_mode.load(std::memory_order_relaxed) != 0; }
+[[nodiscard]] inline bool H1Subir() { return H1SubirEntorno() && Workers() != 0 && ModeOn(); }
 
 // Los atajos y el registro de efectos que el modo 4 apaga van apagados (true) solo en los trozos armados. Sin el A/B,
 // igual que antes: con KYTY_SPECULATE encendido, siempre.
