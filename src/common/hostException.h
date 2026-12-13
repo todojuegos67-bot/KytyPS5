@@ -50,6 +50,8 @@ bool InstallHandler(Handler handler);
 void                                       SetWatchRange(uint64_t begin, uint64_t end) noexcept;
 [[nodiscard]] std::pair<uint64_t, uint64_t> WatchRangeFaults() noexcept;
 [[nodiscard]] uint64_t                     TakeWriteFaults() noexcept;
+// All handled write-watch faults since start (never reset; [mem-census] splits OS faults with it).
+[[nodiscard]] uint64_t                     TotalWriteFaults() noexcept;
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 bool InitializeThreadSignalStack();

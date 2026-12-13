@@ -159,9 +159,11 @@ static void ReportStackOverflow(const CONTEXT* context) noexcept {
 }
 
 namespace {
-std::atomic<uint64_t> g_watch_begin {0}, g_watch_end {0}, g_watch_faults {0}, g_write_faults {0};
+std::atomic<uint64_t> g_watch_begin {0}, g_watch_end {0}, g_watch_faults {0}, g_write_faults {0},
+    g_write_faults_total {0};
 inline void NoteWatchedWrite(uint64_t vaddr) noexcept {
 	g_write_faults.fetch_add(1, std::memory_order_relaxed);
+	g_write_faults_total.fetch_add(1, std::memory_order_relaxed);
 	if (vaddr >= g_watch_begin.load(std::memory_order_relaxed) && vaddr < g_watch_end.load(std::memory_order_relaxed)) {
 		g_watch_faults.fetch_add(1, std::memory_order_relaxed);
 	}
@@ -175,6 +177,9 @@ void SetWatchRange(uint64_t begin, uint64_t end) noexcept {
 }
 std::pair<uint64_t, uint64_t> WatchRangeFaults() noexcept {
 	return {g_watch_faults.load(), g_write_faults.load()};
+}
+uint64_t TotalWriteFaults() noexcept {
+	return g_write_faults_total.load(std::memory_order_relaxed);
 }
 uint64_t TakeWriteFaults() noexcept {
 	return g_write_faults.exchange(0);

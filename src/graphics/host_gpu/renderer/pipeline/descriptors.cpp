@@ -1951,7 +1951,7 @@ void RenderExecutor::SyncBindlessHeaps() {
 	PresettleBindlessKeys();
 }
 
-// First sight of a texture (KYTY_BINDLESS_PRESETTLE, on by default; =0 restores the old path).
+// First sight of a texture (KYTY_BINDLESS_PRESETTLE=1 turns it on; off by default, see below).
 // Ghidra (Wolverine eboot): the material job UpdateBindlessJob (0x3d64b80, posted from 0x3f11334)
 // collects the materials whose textures just became resident and MaterialManager::SyncBindlessJob
 // (posted at 0x3d651a4) copies their T#s into the texture heap with CPU stores: the game publishes
@@ -1967,8 +1967,14 @@ void RenderExecutor::SyncBindlessHeaps() {
 // (those keys fall back to the feedback path, which still works as before).
 static bool BindlessPresettleEnabled() {
 	static const bool enabled = [] {
+		// Off by default since the 13/12 log (texturas-20261213-224312): the material job copies the
+		// T#s of every streamed material range at once (Ghidra: UpdateBindlessJob 0x3d64b80 bulk
+		// 64-byte copies, then SyncBindlessJob posted at 0x3d651a4), not only what will be drawn, so
+		// presettle loaded ~17 000 textures / ~9.8 GB in 6 s on the render thread (3 GB/s, 695 ms
+		// frame), pinned the cache to 12 GB past its pressure mark (8511 MB, evictable 0), and from
+		// then on stayed paused with 262 144 stale keys while the feedback path did the real work.
 		const char* value = std::getenv("KYTY_BINDLESS_PRESETTLE");
-		return value == nullptr || value[0] != '0';
+		return value != nullptr && value[0] != '0';
 	}();
 	return enabled;
 }

@@ -1,6 +1,7 @@
 #include "common/systemInfo.h"
 
 #include "common/assert.h"
+#include "common/hostException.h"
 #include "cpuinfo.h"
 
 #include <chrono>
@@ -347,14 +348,30 @@ std::string DescribeProcessMemory() {
 		const auto   now     = std::chrono::steady_clock::now();
 		const double seconds = std::chrono::duration<double>(now - last_time).count();
 		const auto   faults  = static_cast<uint64_t>(pmc.PageFaultCount);
-		const double rate    = last_faults != 0 && seconds > 0 ? static_cast<double>(faults - last_faults) / seconds : 0.0;
+		const auto   watched = Common::HostException::TotalWriteFaults();
+		static uint64_t last_watched = 0;
+		const bool   first   = last_faults == 0 || seconds <= 0;
+		const double rate    = first ? 0.0 : static_cast<double>(faults - last_faults) / seconds;
+		const double wrate   = first ? 0.0 : static_cast<double>(watched - last_watched) / seconds;
 		last_faults          = faults;
+		last_watched         = watched;
 		last_time            = now;
-		n += std::snprintf(text + n, sizeof(text) - n,
-		                   " | RAM private %" PRIu64 " MB, working set %" PRIu64 " MB (peak %" PRIu64
-		                   " MB), page faults %.0f/s",
-		                   static_cast<uint64_t>(pmc.PrivateUsage) / MB, static_cast<uint64_t>(pmc.WorkingSetSize) / MB,
-		                   static_cast<uint64_t>(pmc.PeakWorkingSetSize) / MB, rate);
+		// PageFaultCount counts every fault, soft ones included (first touch of newly committed
+		// pages, working-set refaults); the write-watch faults of the buffer/texture protection are
+		// the part in brackets. The first sample has no interval: "n/a", not 0/s.
+		if (first) {
+			n += std::snprintf(text + n, sizeof(text) - n,
+			                   " | RAM private %" PRIu64 " MB, working set %" PRIu64 " MB (peak %" PRIu64
+			                   " MB), page faults n/a",
+			                   static_cast<uint64_t>(pmc.PrivateUsage) / MB, static_cast<uint64_t>(pmc.WorkingSetSize) / MB,
+			                   static_cast<uint64_t>(pmc.PeakWorkingSetSize) / MB);
+		} else {
+			n += std::snprintf(text + n, sizeof(text) - n,
+			                   " | RAM private %" PRIu64 " MB, working set %" PRIu64 " MB (peak %" PRIu64
+			                   " MB), page faults %.0f/s (write-watch %.0f/s)",
+			                   static_cast<uint64_t>(pmc.PrivateUsage) / MB, static_cast<uint64_t>(pmc.WorkingSetSize) / MB,
+			                   static_cast<uint64_t>(pmc.PeakWorkingSetSize) / MB, rate, wrate);
+		}
 	}
 	MEMORYSTATUSEX status {};
 	status.dwLength = sizeof(status);

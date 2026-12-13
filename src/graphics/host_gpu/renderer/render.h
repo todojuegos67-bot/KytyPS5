@@ -257,7 +257,7 @@ public:
 	void SyncWrittenBindlessEntries();
 	// E3: settle entries no draw has asked for yet, within the per-submission budget.
 	void SettleBindlessHeaps();
-	// First sight (KYTY_BINDLESS_PRESETTLE, on by default): T#s the guest publishes into a heap
+	// First sight (KYTY_BINDLESS_PRESETTLE=1, off by default): T#s the guest publishes into a heap
 	// are loaded right away, before a draw samples them, instead of after a feedback round trip.
 	void QueuePresettleKeys(BindlessTable::Heap& heap, uint32_t first, uint32_t last);
 	void PresettleBindlessKeys();
