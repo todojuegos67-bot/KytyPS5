@@ -298,15 +298,14 @@ bool CommandScheduler::GpuBusy() {
 // (alimenta, local/alimenta.h) GpuBusy lets a held batch go only once the GPU has run everything handed to it: every such
 // batch reaches a GPU that is already idle, which then waits for the batch's last commands to be replayed, ended and
 // submitted by Kyty.Record, and the frame's last batch (up to 8 batches) runs whole after the CPU has handed it, delaying
-// the frame label the next culling chain waits for. KYTY_ALIMENTA_FIX=1: the rule of deferred flushes (FlushedDeferred):
-// the batch goes once the GPU is down to the submission it runs, so one always waits behind it. Same boundaries, same
-// barrier, same order; only when a held boundary is taken.
+// the frame label the next culling chain waits for. (Releasing at the GPU's last submission instead, KYTY_ALIMENTA_FIX=1,
+// was measured and dropped: log 20261213-183334-253, retenido 0.31 -> 0.15 ms/frame, render noise, busy max +3.63 ms.)
+// Here only the hold/release notes of KYTY_ALIMENTA=1.
 bool CommandScheduler::KeepHolding() {
-	const int  fix  = Alimenta::Fix();
-	const bool keep = fix != 0 ? BacklogAtLeast(2) : GpuBusy();
+	const bool keep = GpuBusy();
 	if (Alimenta::Medir()) {
 		if (keep) Alimenta::NoteHold();
-		else if (Alimenta::t_hold_ns != 0) Alimenta::NoteRelease(fix, fix != 0 ? !GpuBusy() : true);
+		else if (Alimenta::t_hold_ns != 0) Alimenta::NoteRelease(Alimenta::Fix(), true);
 	}
 	return keep;
 }
@@ -1002,6 +1001,8 @@ struct DeferredSubmit {
 	uint32_t             timestamp_slot;  // live trace (the last buffer the stream ends)
 	std::atomic<uint64_t>* driver_tick;   // CommandScheduler::m_driver_tick (GpuBusy)
 	void*                gt_rec[CommandScheduler::MaxSubmitEntries]; // (alimenta) gpu-tiempo records (nullptr: none)
+	VkDevice             device; // (alimenta, KYTY_ALIMENTA_FIX=2: vkGetSemaphoreCounterValue)
+	uint32_t             caller_waits; // (alimenta) the first waits came from the caller (may be binary: never left out)
 };
 void ReplaySubmit(std::span<const LocalVulkanRecording::Segment> segments,
                   const vk::detail::DispatchLoaderDynamic& dispatch) {
@@ -1011,6 +1012,11 @@ void ReplaySubmit(std::span<const LocalVulkanRecording::Segment> segments,
 	const auto fase_us    = [](Reloj::time_point a, Reloj::time_point b) {
         return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(b - a).count());
 	};
+	const bool medir = Alimenta::Medir();
+	if (medir) { // (alimenta: the worker reached this submission)
+		const int64_t now = Alimenta::NowNs();
+		for (uint32_t i = 0; i < submit.count; ++i) GpuTiempo::Worker(submit.gt_rec[i], now);
+	}
 	const auto t_upload0 = Reloj::now();
 	AsyncUpload::Wait(submit.upload_sequence);
 	const auto t_upload1 = Reloj::now();
@@ -1028,18 +1034,43 @@ void ReplaySubmit(std::span<const LocalVulkanRecording::Segment> segments,
 			EXIT("deferred vkEndCommandBuffer failed, tick=%" PRIu64 "\n", submit.tick);
 		}
 	}
+	// (alimenta, KYTY_ALIMENTA_FIX=2) A timeline wait whose value the semaphore has already reached orders nothing, but a
+	// submission that carries waits goes through the OS scheduler's wait path (WDDM monitored fences) before the GPU may
+	// start it. Waits already met when the worker submits (lane waits, the upload timeline of subida-timeline, a
+	// WaitBeforeNextSubmit value) are left out; a wait not met stays. Same order, same dependencies.
+	const int fix_esperas = Alimenta::Fix();
+	VkSemaphore          w_sem[SubmitInfo::MaxSemaphores];
+	uint64_t             w_val[SubmitInfo::MaxSemaphores];
+	VkPipelineStageFlags w_stage[SubmitInfo::MaxSemaphores];
+	uint32_t             w_n = 0;
+	for (uint32_t i = 0; i < submit.waits; ++i) {
+		if (fix_esperas == 2 && i >= submit.caller_waits && dispatch.vkGetSemaphoreCounterValue != nullptr) {
+			uint64_t value = 0;
+			if (dispatch.vkGetSemaphoreCounterValue(submit.device, submit.wait_semaphores[i], &value) == VK_SUCCESS &&
+			    value >= submit.wait_ticks[i])
+				continue;
+		}
+		w_sem[w_n] = submit.wait_semaphores[i], w_val[w_n] = submit.wait_ticks[i], w_stage[w_n] = submit.wait_stages[i];
+		++w_n;
+	}
+	if (medir) {
+		const int c = fix_esperas != 0 ? 1 : 0;
+		Alimenta::g_entregas[c].fetch_add(1, std::memory_order_relaxed);
+		Alimenta::g_esperas[c].fetch_add(submit.waits, std::memory_order_relaxed);
+		Alimenta::g_quitadas[c].fetch_add(submit.waits - w_n, std::memory_order_relaxed);
+	}
 	VkTimelineSemaphoreSubmitInfo timeline {};
 	timeline.sType                     = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
-	timeline.waitSemaphoreValueCount   = submit.waits;
-	timeline.pWaitSemaphoreValues      = submit.wait_ticks;
+	timeline.waitSemaphoreValueCount   = w_n;
+	timeline.pWaitSemaphoreValues      = w_val;
 	timeline.signalSemaphoreValueCount = submit.signals;
 	timeline.pSignalSemaphoreValues    = submit.signal_ticks;
 	VkSubmitInfo info {};
 	info.sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 	info.pNext                = &timeline;
-	info.waitSemaphoreCount   = submit.waits;
-	info.pWaitSemaphores      = submit.wait_semaphores;
-	info.pWaitDstStageMask    = submit.wait_stages;
+	info.waitSemaphoreCount   = w_n;
+	info.pWaitSemaphores      = w_sem;
+	info.pWaitDstStageMask    = w_stage;
 	info.commandBufferCount   = submit.count;
 	info.pCommandBuffers      = submit.commands;
 	info.signalSemaphoreCount = submit.signals;
@@ -1070,9 +1101,9 @@ void ReplaySubmit(std::span<const LocalVulkanRecording::Segment> segments,
 		EXIT("deferred vkQueueSubmit failed: %d, tick=%" PRIu64 "\n", static_cast<int>(result), submit.tick);
 	}
 	submit.driver_tick->store(submit.tick, std::memory_order_release);
-	if (Alimenta::Medir()) { // (alimenta: vkQueueSubmit returned)
+	if (medir) { // (alimenta: vkQueueSubmit returned)
 		const int64_t now = Alimenta::NowNs();
-		for (uint32_t i = 0; i < submit.count; ++i) GpuTiempo::Handed(submit.gt_rec[i], now);
+		for (uint32_t i = 0; i < submit.count; ++i) GpuTiempo::Handed(submit.gt_rec[i], now, w_n != 0);
 	}
 	LocalVulkanRecording::NoteDeferredSubmitDone();
 }
@@ -1173,6 +1204,7 @@ uint64_t CommandScheduler::SubmitBuffers(std::span<const SubmitEntry> entries, S
 	// (P5) Los ligados de texturas nativas pendientes, en un solo vkQueueBindSparse; esta entrega los espera (abajo).
 	// (subida-presentador) No en el presentador: sus entregas no leen texturas nativas y su espera (al hilo de ligados)
 	// paraba la presentacion; las entregas del hilo de render siguen esperandolos como siempre (su valor por planificador).
+	[[maybe_unused]] const uint32_t caller_waits = submit.num_wait_semaphores; // (alimenta: the timeline waits are added below)
 	if (!m_presenter) SparseFlushPendingBinds(m_graphics, *this);
 	if (m_next_wait_semaphore != nullptr) {
 		if (submit.num_wait_semaphores < SubmitInfo::MaxSemaphores) {
@@ -1211,6 +1243,8 @@ uint64_t CommandScheduler::SubmitBuffers(std::span<const SubmitEntry> entries, S
 			deferred.commands[i] = entries[i].buffer;
 			deferred.ended[i]    = entries[i].ended;
 			deferred.gt_rec[i]   = gt_rec[i];
+			deferred.device      = static_cast<VkDevice>(m_graphics.device);
+			deferred.caller_waits = caller_waits;
 			if (!entries[i].ended) deferred.timestamp_slot = entries[i].timestamp_slot;
 		}
 		deferred.upload_sequence = AsyncUpload::SubmitSequence();
@@ -1354,7 +1388,7 @@ uint64_t CommandScheduler::SubmitBuffers(std::span<const SubmitEntry> entries, S
 	}
 	if (Alimenta::Medir()) { // (alimenta)
 		const int64_t now = Alimenta::NowNs();
-		for (size_t i = 0; i < entries.size(); ++i) GpuTiempo::Handed(gt_rec[i], now);
+		for (size_t i = 0; i < entries.size(); ++i) GpuTiempo::Handed(gt_rec[i], now, submit.num_wait_semaphores != 0);
 	}
 
 	if (result != vk::Result::eSuccess) {

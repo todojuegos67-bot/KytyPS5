@@ -76,6 +76,8 @@ struct Record {
 	// (alimenta) relojes de CPU (steady ns): primera retencion, entrega del render, vkQueueSubmit devuelto; principal o prologo
 	bool                 main = false;
 	std::atomic<int64_t> t_hold {0}, t_flush {0}, t_handed {0};
+	std::atomic<int64_t> t_worker {0}; // (alimenta) el grabador llega a esta entrega (ReplaySubmit)
+	std::atomic<uint8_t> sem {0};      // (alimenta) el vkQueueSubmit llevaba esperas de semaforo
 };
 struct Slot {
 	std::atomic<uint32_t> next {0};
@@ -187,6 +189,8 @@ inline void Begin(void* raw, bool main) {
 	r.t_hold.store(0, std::memory_order_relaxed);
 	r.t_flush.store(0, std::memory_order_relaxed);
 	r.t_handed.store(0, std::memory_order_relaxed);
+	r.t_worker.store(0, std::memory_order_relaxed);
+	r.sem.store(0, std::memory_order_relaxed);
 	r.state.store(1, std::memory_order_relaxed);
 	Stamp(r, si, i, main ? t_group : static_cast<uint8_t>(GEmu), true);
 	Record** free_slot = &t_open[0];
@@ -240,8 +244,13 @@ inline void* Submit(void* raw, bool ended, int64_t hold_ns = 0) {
 	return nullptr;
 }
 // (alimenta) vkQueueSubmit de ese registro ya devuelto (grabador o entrega directa).
-inline void Handed(void* rec, int64_t ns) {
-	if (rec != nullptr) static_cast<Record*>(rec)->t_handed.store(ns, std::memory_order_release);
+inline void Handed(void* rec, int64_t ns, bool sem = false) {
+	if (rec == nullptr) return;
+	static_cast<Record*>(rec)->sem.store(sem ? 1 : 0, std::memory_order_relaxed);
+	static_cast<Record*>(rec)->t_handed.store(ns, std::memory_order_release);
+}
+inline void Worker(void* rec, int64_t ns) {
+	if (rec != nullptr) static_cast<Record*>(rec)->t_worker.store(ns, std::memory_order_relaxed);
 }
 
 // Trozo de submission (GuestGpu::Process): marca al empezar con el grupo del sitio y al acabar "emulador".
@@ -295,7 +304,11 @@ inline void Huecos(Slot& slot, const Span* sp, size_t n, double busy_ms) {
         a.trad += sin_t - juego;
         a.retenido += ov(g0, g1, held, fl);
         a.grabador += ov(g0, g1, fl, hd);
-        a.dep += ov(g0, g1, hd, kMax);
+        const int64_t wk = r.t_worker.load(std::memory_order_relaxed);
+        a.grab_cola += ov(g0, g1, fl, wk != 0 && wk >= fl && wk <= hd ? wk : fl);
+        const double dep = ov(g0, g1, hd, kMax);
+        a.dep += dep;
+        if (r.sem.load(std::memory_order_relaxed) != 0) a.dep_sem += dep;
         ocio += static_cast<double>(g1 - g0);
         ++huecos;
         if (g1 - g0 > 100'000) ++h100;

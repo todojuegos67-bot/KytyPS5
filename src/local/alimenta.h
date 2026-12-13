@@ -67,13 +67,13 @@ inline std::atomic<int>* g_slot = nullptr;
 	const char* ab   = std::getenv("KYTY_CONVAR_AB");
 	int         modo = 0;
 	if (ab != nullptr && std::strstr(ab, "KYTY_ALIMENTA_FIX") != nullptr) modo = 3;
-	else if (v != nullptr && v[0] == '1') modo = 1;
+	else if (v != nullptr && v[0] == '2') modo = 2;
 	int esperado = -1;
 	if (g_modo.compare_exchange_strong(esperado, modo, std::memory_order_relaxed)) {
 		std::printf("[alimenta] KYTY_ALIMENTA_FIX: %s\n",
-		            modo == 0   ? "0 (como antes: un lote retenido sale cuando la GPU ya esta parada)"
-		            : modo == 1 ? "1 (un lote retenido sale cuando a la GPU solo le queda la entrega que ejecuta)"
-		                        : "lo deciden las ventanas de KYTY_CONVAR_AB");
+		            modo == 0   ? "0 (como antes: cada entrega lleva todas sus esperas de semaforo)"
+		            : modo == 2 ? "2 (el grabador quita de cada entrega las esperas de semaforo ya cumplidas)"
+		                        : "lo deciden las ventanas de KYTY_CONVAR_AB (KYTY_ALIMENTA_FIX=2)");
 		std::fflush(stdout);
 		return modo;
 	}
@@ -83,8 +83,12 @@ inline std::atomic<int>* g_slot = nullptr;
 	int modo = g_modo.load(std::memory_order_relaxed);
 	if (modo < 0) modo = Leer();
 	if (modo != 3) return modo;
-	return AbInterruptores::Cached(g_slot, "KYTY_ALIMENTA_FIX") != 0 ? 1 : 0;
+	return AbInterruptores::Cached(g_slot, "KYTY_ALIMENTA_FIX") != 0 ? 2 : 0;
 }
+// (12-13, build 3) El 1 (soltar lotes retenidos antes) se quito: log 20261213-183334-253, 4 ciclos, render -0.85/+0.02/
+// +0.12/-0.38 ms (ruido), ocupado max +3.63 ms, retenido 0.31 -> 0.15 ms/fot: no ayuda. KYTY_ALIMENTA_FIX=1 = apagado.
+// 2: ver ReplaySubmit (commandScheduler.cpp): esperas de semaforo timeline ya cumplidas fuera del vkQueueSubmit.
+inline std::atomic<uint64_t> g_esperas[2], g_quitadas[2], g_entregas[2]; // (grabador) esperas vistas / quitadas / entregas
 
 // ---- Hilo que graba (render): primera retencion del buffer abierto (0 = ninguna).
 inline thread_local int64_t t_hold_ns = 0;
@@ -96,6 +100,7 @@ inline void NoteHold() noexcept {
 struct Acc {
 	uint64_t frames = 0, envios = 0, huecos = 0, huecos_100 = 0, sueltas = 0, sueltas_seco = 0;
 	double   busy = 0, ocio = 0, trad = 0, juego = 0, retenido = 0, grabador = 0, dep = 0, cola = 0, primer = 0;
+	double   grab_cola = 0, dep_sem = 0; // grabador: hasta que el grabador llega a la entrega; dependencia: con espera de semaforo
 };
 inline Acc g_acc[2];                        // (hilo de render: lo llena ReadSlot de gpu-tiempo, en el flip)
 inline std::atomic<uint64_t> g_sueltas[2];   // lotes retenidos entregados
@@ -103,6 +108,7 @@ inline std::atomic<uint64_t> g_seco[2];      // de ellos, con la GPU ya parada
 
 // Entrega de un lote que se retuvo (`seco`: la GPU ya no tenia nada).
 inline void NoteRelease(int fix, bool seco) noexcept {
+	fix = fix != 0 ? 1 : 0;
 	g_sueltas[fix].fetch_add(1, std::memory_order_relaxed);
 	if (seco) g_seco[fix].fetch_add(1, std::memory_order_relaxed);
 }
@@ -148,7 +154,7 @@ inline int64_t g_cambio_ns     = 0;
 		g_ultimo_fix = f;
 		g_cambio_ns  = now;
 	}
-	return now - g_cambio_ns < 1'000'000'000ll ? int8_t {-1} : static_cast<int8_t>(f);
+	return now - g_cambio_ns < 1'000'000'000ll ? int8_t {-1} : static_cast<int8_t>(f != 0 ? 1 : 0);
 }
 
 inline void Informe(int64_t now) {
@@ -163,16 +169,22 @@ inline void Informe(int64_t now) {
 		Acc&           a  = g_acc[c];
 		const uint64_t su = g_sueltas[c].exchange(0, std::memory_order_relaxed);
 		const uint64_t se = g_seco[c].exchange(0, std::memory_order_relaxed);
+		const uint64_t es = g_esperas[c].exchange(0, std::memory_order_relaxed), qu = g_quitadas[c].exchange(0, std::memory_order_relaxed);
+		const uint64_t en = g_entregas[c].exchange(0, std::memory_order_relaxed);
 		if (a.frames == 0) continue;
 		const double n = static_cast<double>(a.frames), ms = 1e6 * n;
 		std::printf("[alimenta] %s: %llu fot | GPU ocupada %.2f ociosa %.2f ms/fot = sin traducir (render traduciendo) %.2f + "
-		            "sin traducir (render parado) %.2f + retenido %.2f + grabador %.2f + dependencia %.2f | cola tras la ultima "
+		            "sin traducir (render parado) %.2f + retenido %.2f + grabador %.2f (cola del grabador %.2f, end+submit %.2f) + "
+		            "dependencia %.2f (con semaforo %.2f, sin %.2f) | cola tras la ultima "
 		            "entrega %.2f ms | primer envio desde el flip %.2f ms | envios %.1f/fot, huecos %.1f/fot (>100 us %.1f) | lotes "
-		            "retenidos entregados %.1f/fot (con la GPU ya parada %.1f)\n",
-		            c == 0 ? "A (arreglo apagado)" : "B (KYTY_ALIMENTA_FIX=1)", static_cast<unsigned long long>(a.frames), a.busy / ms,
-		            a.ocio / ms, a.trad / ms, a.juego / ms, a.retenido / ms, a.grabador / ms, a.dep / ms, a.cola / ms, a.primer / ms,
+		            "retenidos entregados %.1f/fot (con la GPU ya parada %.1f) | esperas de semaforo %.2f/entrega, quitadas por ya "
+		            "cumplidas %.2f/entrega (%llu entregas)\n",
+		            c == 0 ? "A (arreglo apagado)" : "B (KYTY_ALIMENTA_FIX=2)", static_cast<unsigned long long>(a.frames), a.busy / ms,
+		            a.ocio / ms, a.trad / ms, a.juego / ms, a.retenido / ms, a.grabador / ms, a.grab_cola / ms,
+		            (a.grabador - a.grab_cola) / ms, a.dep / ms, a.dep_sem / ms, (a.dep - a.dep_sem) / ms, a.cola / ms, a.primer / ms,
 		            static_cast<double>(a.envios) / n, static_cast<double>(a.huecos) / n, static_cast<double>(a.huecos_100) / n,
-		            static_cast<double>(su) / n, static_cast<double>(se) / n);
+		            static_cast<double>(su) / n, static_cast<double>(se) / n, en ? static_cast<double>(es) / static_cast<double>(en) : 0.0,
+		            en ? static_cast<double>(qu) / static_cast<double>(en) : 0.0, static_cast<unsigned long long>(en));
 		a = Acc {};
 	}
 	std::fflush(stdout);
