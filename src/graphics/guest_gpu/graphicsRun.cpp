@@ -4766,6 +4766,26 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 		    remaining_dw >= 2 && m_draw_indirect_args_base_addr != 0) {
 			ParRender::g_efectos_vistos.fetch_add(1, std::memory_order_relaxed);
 			const uint64_t args = m_draw_indirect_args_base_addr + packet[1];
+			// (par-efectos 3, local/par-render.h) T: every non-indexed one; C: indexed with arguments a GPU write of its
+			// chain not committed yet makes (the cache does not see it: the CPU-read path would read old bytes).
+			const bool noidx = opcode == Pm4::IT_DRAW_INDIRECT || opcode == Pm4::IT_DRAW_INDIRECT_MULTI;
+			(noidx ? ParRender::g_ef_vistos_noidx : ParRender::g_ef_vistos_idx).fetch_add(1, std::memory_order_relaxed);
+			if (noidx && ParRender::EfectosTodos()) {
+				ParRender::g_ef_huecos_t.fetch_add(1, std::memory_order_relaxed);
+				return refuse("par-efectos T: draw indirecto no indexado tras un dispatch de la DCB");
+			}
+			{
+				const uint64_t asz      = noidx ? sizeof(DrawIndirectArgs) : sizeof(DrawIndexedIndirectArgs);
+				const bool     gpu_now  = GetGpuResources().GetBufferCache().HasGpuDirtyBytes(args, asz);
+				const bool     en_cadena = !gpu_now && spec->WrittenIntersects(args, asz);
+				if (en_cadena) ParRender::g_ef_cadena_vistos.fetch_add(1, std::memory_order_relaxed);
+				if (en_cadena && ParRender::EfectosCadena()) {
+					ParRender::g_ef_huecos_c.fetch_add(1, std::memory_order_relaxed);
+					return refuse("par-efectos C: argumentos de trabajo de la GPU aun sin entregar");
+				}
+				if (!gpu_now && !(noidx && ParRender::EfectosTodos()) && (en_cadena || ParRender::EscritoGpu(args, asz)))
+					ParRender::g_ef_riesgo.fetch_add(1, std::memory_order_relaxed);
+			}
 			if (ParRender::EscritoGpu(args, sizeof(DrawIndexedIndirectArgs)) && // (par-efectos 2: solo lo que la GPU escribe)
 			    !GetGpuResources().GetBufferCache().HasGpuDirtyBytes(args, sizeof(DrawIndexedIndirectArgs))) {
 				ParRender::g_efectos_huecos.fetch_add(1, std::memory_order_relaxed);

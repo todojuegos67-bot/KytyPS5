@@ -92,6 +92,42 @@ inline thread_local const uint32_t* t_dcb_fin         = nullptr;
 inline std::atomic<uint64_t> g_efectos_vistos {0};
 inline std::atomic<uint64_t> g_efectos_huecos {0};
 
+// (par-efectos 3, 12-13) Destellos LEVES que quedan con el modo 4 (log 20261213-195854-823: 1400-1500 draws indirectos de
+// los hilos tras un dispatch/fot, 0.0 hechos hueco: la regla 2 nunca salta). CAUSA: TryGpuIndirectDraw (graphicsRun.cpp)
+// solo dibuja con los argumentos en la GPU si HasGpuDirtyBytes(args); si no, el camino normal LEE los argumentos en la
+// CPU. En un hilo, el dispatch que los escribe (Ghidra 01.007.000: spawn/update 0x1d0ab80 / 0x1d0a900 de los pools
+// 0xa92710 / 0xa954d0, draw 0x1d0b1b0 + 0x1d0b040 = DRAW_INDIRECT en la MISMA DCB) aun no esta entregado: la cache no lo
+// ve escrito por la GPU, y si la GPU no los escribio nunca antes (pool nuevo: antorcha que entra en vista, mancha nueva)
+// la regla 2 (EscritoGpu) tampoco: se leen los bytes viejos de la memoria del juego -> un fotograma sin/con mal efecto.
+//   T (KYTY_PAR_EFECTOS_TODOS=1): TODO draw indirecto NO indexado (DRAW_INDIRECT / DRAW_INDIRECT_MULTI, el de las
+//     particulas) de un hilo tras un dispatch de su DCB es un hueco: el hilo de render lo traduce en su orden, con el
+//     dispatch ya hecho. Conservadora: no depende de saber que escribe el dispatch.
+//   C (KYTY_PAR_EFECTOS_CADENA=1): un draw indirecto INDEXADO tras un dispatch cuyos argumentos escribe trabajo de la GPU
+//     aun sin entregar de este hilo o de los trozos anteriores en cadena (Spec::State::WrittenIntersects) y que la cache
+//     no ve escritos por la GPU: hueco.
+// Ambas apagadas por defecto, en ventanas de KYTY_CONVAR_AB; contadores en la linea [par-efectos].
+[[nodiscard]] inline bool InterruptorAb(std::atomic<int>& modo, std::atomic<int>*& slot, const char* name) {
+	int m = modo.load(std::memory_order_relaxed);
+	if (m < 0) {
+		const char* v  = std::getenv(name);
+		const char* ab = std::getenv("KYTY_CONVAR_AB");
+		m              = ab != nullptr && std::strstr(ab, name) != nullptr ? 3 : v != nullptr && v[0] == '1' ? 1 : 0;
+		modo.store(m, std::memory_order_relaxed);
+	}
+	if (m != 3) return m == 1;
+	return AbInterruptores::Cached(slot, name) != 0;
+}
+inline std::atomic<int>  g_ef_todos_modo {-1}, g_ef_cadena_modo {-1};
+inline std::atomic<int>* g_ef_todos_slot  = nullptr;
+inline std::atomic<int>* g_ef_cadena_slot = nullptr;
+[[nodiscard]] inline bool EfectosTodos() { return InterruptorAb(g_ef_todos_modo, g_ef_todos_slot, "KYTY_PAR_EFECTOS_TODOS"); }
+[[nodiscard]] inline bool EfectosCadena() { return InterruptorAb(g_ef_cadena_modo, g_ef_cadena_slot, "KYTY_PAR_EFECTOS_CADENA"); }
+// Vistos no indexados / indexados; huecos T / C; RIESGO: indexados cuyos argumentos no ve la cache escritos por la GPU
+// y que ninguna regla cubre (si sale 0 con T+C, no queda ningun draw que lea en la CPU argumentos de la GPU sin entregar
+// de su cadena).
+inline std::atomic<uint64_t> g_ef_vistos_noidx {0}, g_ef_vistos_idx {0}, g_ef_huecos_t {0}, g_ef_huecos_c {0},
+    g_ef_riesgo {0}, g_ef_cadena_vistos {0};
+
 // (par-efectos 2) Lo que la GPU ha escrito alguna vez (granulos de 256 B), anotado por el hilo de render en cada
 // ObtainBuffer de escritura (dispatches de los huecos y del camino normal, y lo que escriben los trozos de los
 // trabajadores al entregarse) solo con el modo 4. Log 20261213-193115-462: con la sola condicion "no escrito por la GPU

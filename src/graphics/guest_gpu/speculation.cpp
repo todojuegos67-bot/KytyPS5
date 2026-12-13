@@ -1471,6 +1471,17 @@ void Speculation::Report() {
 	            ParRender::EfectosFix() ? 1 : 0,
 	            static_cast<double>(ParRender::g_efectos_vistos.exchange(0, std::memory_order_relaxed)) / frames,
 	            static_cast<double>(ParRender::g_efectos_huecos.exchange(0, std::memory_order_relaxed)) / frames);
+	// (par-efectos 3) Rules T / C and the draws no rule covers that read arguments the GPU writes on the CPU (riesgo).
+	std::printf("[par-efectos3] T(KYTY_PAR_EFECTOS_TODOS)=%d C(KYTY_PAR_EFECTOS_CADENA)=%d, por fotograma: indirectos tras "
+	            "dispatch no indexados %.1f, indexados %.1f; con argumentos de la GPU aun sin entregar en su cadena %.1f; "
+	            "huecos T %.1f, huecos C %.1f; RIESGO sin cubrir %.1f\n",
+	            ParRender::EfectosTodos() ? 1 : 0, ParRender::EfectosCadena() ? 1 : 0,
+	            static_cast<double>(ParRender::g_ef_vistos_noidx.exchange(0, std::memory_order_relaxed)) / frames,
+	            static_cast<double>(ParRender::g_ef_vistos_idx.exchange(0, std::memory_order_relaxed)) / frames,
+	            static_cast<double>(ParRender::g_ef_cadena_vistos.exchange(0, std::memory_order_relaxed)) / frames,
+	            static_cast<double>(ParRender::g_ef_huecos_t.exchange(0, std::memory_order_relaxed)) / frames,
+	            static_cast<double>(ParRender::g_ef_huecos_c.exchange(0, std::memory_order_relaxed)) / frames,
+	            static_cast<double>(ParRender::g_ef_riesgo.exchange(0, std::memory_order_relaxed)) / frames);
 	std::printf("[par-expo] KYTY_PAR_EXPO=%d: DCB con la cadena de la exposicion (TAA, ComputeExposure 0x9e5570, "
 	            "R_SUPER_RESOLUTION, postproceso) traducidas en el hilo de render %.2f/frame (%.1f trozos/frame)\n",
 	            ParRender::ExposureMain() ? 1 : 0,
