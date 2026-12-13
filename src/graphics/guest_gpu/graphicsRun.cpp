@@ -2,6 +2,7 @@
 #include "local/lote-temprano.h" // (lote-temprano, KYTY_LOTE_TEMPRANO / _AB: medida por fotograma)
 #include "local/sync-pronto.h" // (sync-pronto, KYTY_SYNC_PRONTO)
 #include "local/medir-cull.h" // (medir-cull, KYTY_MEDIR_CULL=1: solo mide)
+#include "local/alimenta.h"   // (alimenta, KYTY_ALIMENTA=1: render parado)
 #include "local/render-fases.h" // (render-fases, KYTY_RENDER_FASES)
 #include "local/medir-lotes.h" // (medir-lotes, KYTY_MEDIR_LOTES)
 #include "local/cull-nativo.h" // (paso 2, KYTY_CULL_NATIVO_AB: culls nativos escritos antes de la etiqueta)
@@ -2236,6 +2237,7 @@ void GuestGpu::ThreadRun(void* data) {
 				const auto idle = std::chrono::steady_clock::now();
 				LiveControl::NoteRenderIdle(idle.time_since_epoch().count());
 				MedirCull::ParadoIni(1); // (medir-cull: render parado sin trabajo)
+				Alimenta::IdleIni(); // (alimenta: render parado, KYTY_ALIMENTA=1)
 				// (E1) Labels pending: back every 0.2 ms to write them (the game may be waiting on one to send more).
 				RenderFases::Scope rf_idle_(RenderFases::Ocioso); // (render-fases)
 				if (E1Pending()) {
@@ -2248,6 +2250,7 @@ void GuestGpu::ThreadRun(void* data) {
 				}
 				LiveControl::g_render_idle_ns += (std::chrono::steady_clock::now() - idle).count();
 				MedirCull::ParadoFin(); // (medir-cull)
+				Alimenta::IdleFin(); // (alimenta)
 				LiveTrace::Event(LiveTrace::RenderIdle, 0, 0);
 			}
 			if (gpu->m_stopping && gpu->m_commands.empty() && gpu->m_submission_count == 0 && !gpu->m_acb_processing) {
@@ -2349,6 +2352,7 @@ void GuestGpu::ThreadRun(void* data) {
 					const auto idle = std::chrono::steady_clock::now();
 					LiveControl::NoteRenderIdle(idle.time_since_epoch().count());
 					MedirCull::ParadoIni(2); // (medir-cull: render parado con la DCB de delante bloqueada)
+					Alimenta::IdleIni(); // (alimenta: render parado, DCB bloqueada)
 					if (par) {
 						// (par1) Asleep until a label write of the ACB thread (ParWake), a submission, or 100 us.
 						const bool waits = !gpu->m_queues[0].empty();
@@ -2370,6 +2374,7 @@ void GuestGpu::ThreadRun(void* data) {
 					}
 					LiveControl::g_render_idle_ns += (std::chrono::steady_clock::now() - idle).count();
 					MedirCull::ParadoFin(); // (medir-cull)
+					Alimenta::IdleFin(); // (alimenta)
 					LiveTrace::Event(LiveTrace::RenderIdle, 0, 1);
 					for (auto& queue: gpu->m_queues) {
 						if (!queue.empty()) {

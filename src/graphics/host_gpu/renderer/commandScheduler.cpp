@@ -24,6 +24,7 @@
 #include "local/serie1.h" // (serie1: KYTY_SERIE1)
 #include "local/f0-measure.h" // (f0: KYTY_F0)
 #include "local/gpu-tiempo.h" // (gpu-tiempo: KYTY_TECHO=1)
+#include "local/alimenta.h"   // (alimenta: KYTY_ALIMENTA=1 / KYTY_ALIMENTA_FIX)
 #include "local/cola1.h"      // (cola1, KYTY_COLA1=1)
 #include "local/medir-cull.h" // (medir-cull, KYTY_MEDIR_CULL=1)
 #include "local/cull-flush.h" // (cull-flush, KYTY_CULL_FLUSH)
@@ -238,7 +239,7 @@ void CommandScheduler::CompleteDispatch() {
 	// While the GPU still runs work handed to it the batch goes on (GpuBusy, asked at the batch's end and every 4
 	// dispatches after it), up to 8 batches.
 	if (m_recorded_dispatches < 8 * batch &&
-	    ((m_recorded_dispatches != batch && (m_recorded_dispatches & 3u) != 0) || GpuBusy())) {
+	    ((m_recorded_dispatches != batch && (m_recorded_dispatches & 3u) != 0) || KeepHolding())) {
 		return;
 	}
 	CheckActive();
@@ -266,7 +267,7 @@ void CommandScheduler::CompleteDraws(uint32_t draws) {
 	// As CompleteDispatch's: on while the GPU is busy (asked at the batch's end and about every 16 draws after it), up
 	// to 8 batches.
 	const bool end = m_recorded_draws - draws < batch;
-	if (m_recorded_draws < 8 * batch && ((!end && (m_recorded_draws & 15u) >= draws && draws < 16) || GpuBusy())) {
+	if (m_recorded_draws < 8 * batch && ((!end && (m_recorded_draws & 15u) >= draws && draws < 16) || KeepHolding())) {
 		return;
 	}
 	CheckActive();
@@ -294,6 +295,22 @@ bool CommandScheduler::GpuBusy() {
 	return !m_master.IsFree(handed);
 }
 
+// (alimenta, local/alimenta.h) GpuBusy lets a held batch go only once the GPU has run everything handed to it: every such
+// batch reaches a GPU that is already idle, which then waits for the batch's last commands to be replayed, ended and
+// submitted by Kyty.Record, and the frame's last batch (up to 8 batches) runs whole after the CPU has handed it, delaying
+// the frame label the next culling chain waits for. KYTY_ALIMENTA_FIX=1: the rule of deferred flushes (FlushedDeferred):
+// the batch goes once the GPU is down to the submission it runs, so one always waits behind it. Same boundaries, same
+// barrier, same order; only when a held boundary is taken.
+bool CommandScheduler::KeepHolding() {
+	const int  fix  = Alimenta::Fix();
+	const bool keep = fix != 0 ? BacklogAtLeast(2) : GpuBusy();
+	if (Alimenta::Medir()) {
+		if (keep) Alimenta::NoteHold();
+		else if (Alimenta::t_hold_ns != 0) Alimenta::NoteRelease(fix, fix != 0 ? !GpuBusy() : true);
+	}
+	return keep;
+}
+
 // A flush point nothing waits on (a label without an interrupt, the end of a queue's slice: CommandProcessor::
 // BufferFlushDeferrable) while the GPU has kyty_local_flush_defer (or more) submissions still to run: the buffer stays
 // open, and goes with the next flush, or once the GPU is down to its last submission (FlushedDeferred: asked every 16
@@ -310,6 +327,7 @@ void CommandScheduler::DeferrableFlush() {
 		m_command.EndRendering();
 		(void)m_command.Handle();
 		m_flush_deferred = true;
+		if (Alimenta::Medir()) Alimenta::NoteHold(); // (alimenta: retenido desde aqui)
 		return;
 	}
 	Flush();
@@ -983,6 +1001,7 @@ struct DeferredSubmit {
 	uint64_t             upload_sequence; // KYTY_ASYNC_UPLOAD copies these buffers read
 	uint32_t             timestamp_slot;  // live trace (the last buffer the stream ends)
 	std::atomic<uint64_t>* driver_tick;   // CommandScheduler::m_driver_tick (GpuBusy)
+	void*                gt_rec[CommandScheduler::MaxSubmitEntries]; // (alimenta) gpu-tiempo records (nullptr: none)
 };
 void ReplaySubmit(std::span<const LocalVulkanRecording::Segment> segments,
                   const vk::detail::DispatchLoaderDynamic& dispatch) {
@@ -1051,6 +1070,10 @@ void ReplaySubmit(std::span<const LocalVulkanRecording::Segment> segments,
 		EXIT("deferred vkQueueSubmit failed: %d, tick=%" PRIu64 "\n", static_cast<int>(result), submit.tick);
 	}
 	submit.driver_tick->store(submit.tick, std::memory_order_release);
+	if (Alimenta::Medir()) { // (alimenta: vkQueueSubmit returned)
+		const int64_t now = Alimenta::NowNs();
+		for (uint32_t i = 0; i < submit.count; ++i) GpuTiempo::Handed(submit.gt_rec[i], now);
+	}
 	LocalVulkanRecording::NoteDeferredSubmitDone();
 }
 // A recorded buffer dropped before submission, in order with the commands replayed into it.
@@ -1140,8 +1163,13 @@ void CommandScheduler::WaitBeforeNextSubmit(vk::Semaphore semaphore, uint64_t va
 uint64_t CommandScheduler::SubmitBuffers(std::span<const SubmitEntry> entries, SubmitInfo submit) {
 	if (F0Measure::On()) // (f0: the end stamps, recorded before the buffers end)
 		for (const auto& entry: entries) F0Measure::BufferSubmit(static_cast<VkCommandBuffer>(entry.buffer), entry.ended, m_lane);
-	if (GpuTiempo::On()) // (gpu-tiempo: marcas de fin, antes de cerrar los buffers)
-		for (const auto& entry: entries) GpuTiempo::Submit(static_cast<VkCommandBuffer>(entry.buffer), entry.ended);
+	std::array<void*, MaxSubmitEntries> gt_rec {}; // (alimenta: the records, for the time vkQueueSubmit returns)
+	if (GpuTiempo::On()) { // (gpu-tiempo: marcas de fin, antes de cerrar los buffers)
+		const int64_t hold = m_presenter ? 0 : Alimenta::t_hold_ns;
+		for (size_t i = 0; i < entries.size(); ++i)
+			gt_rec[i] = GpuTiempo::Submit(static_cast<VkCommandBuffer>(entries[i].buffer), entries[i].ended, hold);
+	}
+	if (!m_presenter) Alimenta::t_hold_ns = 0; // (alimenta: the open buffer's hold ends with its submission)
 	// (P5) Los ligados de texturas nativas pendientes, en un solo vkQueueBindSparse; esta entrega los espera (abajo).
 	// (subida-presentador) No en el presentador: sus entregas no leen texturas nativas y su espera (al hilo de ligados)
 	// paraba la presentacion; las entregas del hilo de render siguen esperandolos como siempre (su valor por planificador).
@@ -1182,6 +1210,7 @@ uint64_t CommandScheduler::SubmitBuffers(std::span<const SubmitEntry> entries, S
 		for (size_t i = 0; i < entries.size(); ++i) {
 			deferred.commands[i] = entries[i].buffer;
 			deferred.ended[i]    = entries[i].ended;
+			deferred.gt_rec[i]   = gt_rec[i];
 			if (!entries[i].ended) deferred.timestamp_slot = entries[i].timestamp_slot;
 		}
 		deferred.upload_sequence = AsyncUpload::SubmitSequence();
@@ -1322,6 +1351,10 @@ uint64_t CommandScheduler::SubmitBuffers(std::span<const SubmitEntry> entries, S
 			result = (m_lane == 1 ? graphics.compute_queue : graphics.queue).submit(1, &submit_info, nullptr);
 		}
 		m_driver_tick.store(tick, std::memory_order_release);
+	}
+	if (Alimenta::Medir()) { // (alimenta)
+		const int64_t now = Alimenta::NowNs();
+		for (size_t i = 0; i < entries.size(); ++i) GpuTiempo::Handed(gt_rec[i], now);
 	}
 
 	if (result != vk::Result::eSuccess) {

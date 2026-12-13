@@ -30,6 +30,7 @@
 #include <vulkan/vulkan_core.h>
 
 #include "local/ab-mem-gpu.h"
+#include "local/alimenta.h" // (alimenta, KYTY_ALIMENTA=1: lo enciende tambien)
 #include "local/techo.h"
 
 namespace GpuTiempo {
@@ -40,6 +41,7 @@ namespace GpuTiempo {
 		// (picos-gpu, 12-02) KYTY_GPU_TIEMPO=1 lo enciende solo, sin KYTY_TECHO (sin sus censos): para ver si los picos
 		// del sitio fijo son fotogramas en que la GPU va al limite.
 		if (g != nullptr && g[0] == '1' && g[1] == '\0') return true;
+		if (Alimenta::Medir()) return true; // (alimenta: sus huecos salen de estas marcas)
 		return Techo::On() && !(g != nullptr && g[0] == '0' && g[1] == '\0');
 	}();
 	return on;
@@ -71,12 +73,17 @@ struct Record {
 	uint32_t        n   = 0;     // consultas usadas (desde Base)
 	uint8_t         group[PerRecord] {};
 	std::atomic<uint32_t> state {0}; // 0 libre, 1 abierto, 2 enviado, 3 perdido
+	// (alimenta) relojes de CPU (steady ns): primera retencion, entrega del render, vkQueueSubmit devuelto; principal o prologo
+	bool                 main = false;
+	std::atomic<int64_t> t_hold {0}, t_flush {0}, t_handed {0};
 };
 struct Slot {
 	std::atomic<uint32_t> next {0};
 	std::atomic<uint32_t> busy {0}; // aun por leer
 	uint64_t              frame = 0;
 	int64_t               open_unix_ms = 0; // (picos-gpu) reloj de pared al abrirse (el flip que lo empieza)
+	int64_t               open_ns      = 0; // (alimenta) steady ns al abrirse
+	int8_t                cubeta       = -1; // (alimenta) valor del arreglo al abrirse (-1: no cuenta)
 	Record                rec[Records];
 };
 struct State {
@@ -176,6 +183,10 @@ inline void Begin(void* raw, bool main) {
 	Record& r = slot.rec[i];
 	r.cmd     = static_cast<VkCommandBuffer>(raw);
 	r.n       = 0;
+	r.main    = main;
+	r.t_hold.store(0, std::memory_order_relaxed);
+	r.t_flush.store(0, std::memory_order_relaxed);
+	r.t_handed.store(0, std::memory_order_relaxed);
 	r.state.store(1, std::memory_order_relaxed);
 	Stamp(r, si, i, main ? t_group : static_cast<uint8_t>(GEmu), true);
 	Record** free_slot = &t_open[0];
@@ -204,8 +215,9 @@ inline void Mark(uint8_t group) {
 }
 
 // SubmitBuffers, antes de cerrar los buffers: la marca de fin. `ended`: cerrado en otro hilo (sin marca: perdido).
-inline void Submit(void* raw, bool ended) {
-	if (g_s == nullptr || raw == nullptr) return;
+// Devuelve el registro (para Handed) o nullptr. `hold_ns`: primera retencion del buffer (alimenta; 0 ninguna).
+inline void* Submit(void* raw, bool ended, int64_t hold_ns = 0) {
+	if (g_s == nullptr || raw == nullptr) return nullptr;
 	for (auto& o: t_open) {
 		if (o == nullptr || o->cmd != static_cast<VkCommandBuffer>(raw)) continue;
 		Record* r = o;
@@ -213,14 +225,23 @@ inline void Submit(void* raw, bool ended) {
 		if (t_main == r) t_main = nullptr;
 		if (ended) {
 			r->state.store(3, std::memory_order_relaxed);
-			return;
+			return nullptr;
 		}
 		uint32_t si = 0, idx = 0;
 		Locate(r, &si, &idx);
 		Stamp(*r, si, idx, r->group[r->n - 1], false);
+		if (Alimenta::Medir()) {
+			r->t_hold.store(hold_ns, std::memory_order_relaxed);
+			r->t_flush.store(Alimenta::NowNs(), std::memory_order_relaxed);
+		}
 		r->state.store(2, std::memory_order_release);
-		return;
+		return r;
 	}
+	return nullptr;
+}
+// (alimenta) vkQueueSubmit de ese registro ya devuelto (grabador o entrega directa).
+inline void Handed(void* rec, int64_t ns) {
+	if (rec != nullptr) static_cast<Record*>(rec)->t_handed.store(ns, std::memory_order_release);
 }
 
 // Trozo de submission (GuestGpu::Process): marca al empezar con el grupo del sitio y al acabar "emulador".
@@ -236,11 +257,81 @@ struct SliceScope {
 	SliceScope& operator=(const SliceScope&) = delete;
 };
 
+// (alimenta) Reparte los huecos de la GPU del fotograma (spans ordenados por inicio, en ticks relativos a su base) con los
+// relojes de CPU de cada registro. Hilo de render (flip).
+template <class Span>
+inline void Huecos(Slot& slot, const Span* sp, size_t n, double busy_ms) {
+	static int64_t prev_end = 0; // fin (reloj de CPU) del ultimo trabajo del fotograma anterior leido
+	const double   per      = g_s->period;
+	// Desfase GPU -> CPU: minimo de (inicio en GPU - vkQueueSubmit devuelto).
+	bool   have = false;
+	double off  = 0;
+	for (size_t k = 0; k < n; ++k) {
+		const int64_t h = slot.rec[sp[k].i].t_handed.load(std::memory_order_acquire);
+		if (h == 0) continue;
+		const double d = static_cast<double>(sp[k].b) * per - static_cast<double>(h);
+		if (!have || d < off) off = d, have = true;
+	}
+	if (!have) return;
+	auto&         a      = Alimenta::g_acc[slot.cubeta];
+	const auto    cpu    = [&](uint64_t t) { return static_cast<int64_t>(static_cast<double>(t) * per - off); };
+	const auto    ov     = [](int64_t a0, int64_t a1, int64_t b0, int64_t b1) {
+        const int64_t lo = std::max(a0, b0), hi = std::min(a1, b1);
+        return hi > lo ? static_cast<double>(hi - lo) : 0.0;
+	};
+	double        ocio = 0;
+	uint64_t      huecos = 0, h100 = 0, envios = 0;
+	int64_t       first_flush = 0, last_handed = 0, end_all = 0;
+	const auto    gap = [&](int64_t g0, int64_t g1, const Record& r) {
+        if (g1 <= g0) return;
+        const int64_t fl = r.t_flush.load(std::memory_order_relaxed), hd = r.t_handed.load(std::memory_order_relaxed);
+        if (fl == 0 || hd == 0) return;
+        const int64_t ho   = r.t_hold.load(std::memory_order_relaxed);
+        const int64_t held = ho != 0 && ho < fl ? ho : fl;
+        constexpr int64_t kMin = INT64_MIN / 4, kMax = INT64_MAX / 4;
+        const double sin_t = ov(g0, g1, kMin, held);
+        const double juego = Alimenta::IdleOverlap(g0, std::min(g1, held));
+        a.juego += juego;
+        a.trad += sin_t - juego;
+        a.retenido += ov(g0, g1, held, fl);
+        a.grabador += ov(g0, g1, fl, hd);
+        a.dep += ov(g0, g1, hd, kMax);
+        ocio += static_cast<double>(g1 - g0);
+        ++huecos;
+        if (g1 - g0 > 100'000) ++h100;
+	};
+	for (size_t k = 0; k < n; ++k) {
+		const Record& r = slot.rec[sp[k].i];
+		if (r.main) ++envios;
+		const int64_t fl = r.t_flush.load(std::memory_order_relaxed), hd = r.t_handed.load(std::memory_order_relaxed);
+		if (fl != 0 && (first_flush == 0 || fl < first_flush)) first_flush = fl;
+		if (hd > last_handed) last_handed = hd;
+	}
+	// Hueco antes del primer trabajo (desde el fin del fotograma anterior), luego entre intervalos de la union.
+	int64_t ce = cpu(sp[0].e);
+	if (prev_end != 0 && cpu(sp[0].b) > prev_end && cpu(sp[0].b) - prev_end < 100'000'000) gap(prev_end, cpu(sp[0].b), slot.rec[sp[0].i]);
+	for (size_t k = 1; k < n; ++k) {
+		const int64_t b = cpu(sp[k].b), e = cpu(sp[k].e);
+		if (b > ce) gap(ce, b, slot.rec[sp[k].i]);
+		ce = std::max(ce, e);
+	}
+	end_all  = ce;
+	prev_end = end_all;
+	++a.frames;
+	a.busy += busy_ms * 1e6;
+	a.ocio += ocio;
+	a.envios += envios;
+	a.huecos += huecos;
+	a.huecos_100 += h100;
+	if (last_handed != 0 && end_all > last_handed) a.cola += static_cast<double>(end_all - last_handed);
+	if (first_flush != 0 && slot.open_ns != 0 && first_flush > slot.open_ns) a.primer += static_cast<double>(first_flush - slot.open_ns);
+}
+
 // Lee un fotograma ya enviado; false si alguna marca no esta lista aun.
 inline bool ReadSlot(uint32_t si) {
 	Slot&          slot = g_s->slots[si];
 	const uint32_t n    = std::min(slot.next.load(std::memory_order_acquire), Records);
-	struct Span { uint64_t b, e; };
+	struct Span { uint64_t b, e; uint32_t i; };
 	std::vector<Span> spans;
 	spans.reserve(n);
 	double group_ticks[Groups] {};
@@ -262,7 +353,7 @@ inline bool ReadSlot(uint32_t si) {
 			group_ticks[r.group[k - 1]] += static_cast<double>(d - prev);
 			prev = d;
 		}
-		spans.push_back({b, b + prev});
+		spans.push_back({b, b + prev, i});
 	}
 	// Union de intervalos (con la vuelta del contador: relativo a la primera marca del fotograma).
 	double busy = 0, span = 0;
@@ -286,6 +377,7 @@ inline bool ReadSlot(uint32_t si) {
 		total += ce - cb;
 		busy = static_cast<double>(total) * g_s->period / 1e6;
 		span = static_cast<double>(hi - lo) * g_s->period / 1e6;
+		if (Alimenta::Medir() && slot.cubeta >= 0) Huecos(slot, spans.data(), spans.size(), busy);
 	}
 	g_s->busy_ms.push_back(busy);
 	// (picos-gpu) Un fotograma con la GPU ocupada 20 ms o mas: su linea (hasta 20 por ventana de 5 s), con el reloj de pared
@@ -344,6 +436,10 @@ inline void Flip(int64_t flip_ns, int64_t idle_ns_total) {
 	if (ns.busy.load(std::memory_order_acquire) == 0) {
 		ns.frame        = f;
 		ns.open_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+		if (Alimenta::Medir()) {
+			ns.open_ns = Alimenta::NowNs();
+			ns.cubeta  = Alimenta::Cubeta(ns.open_ns);
+		}
 		ns.busy.store(1, std::memory_order_release);
 	}
 	s.frame.store(f, std::memory_order_release);
@@ -360,6 +456,7 @@ inline void Flip(int64_t flip_ns, int64_t idle_ns_total) {
 		++read_next;
 	}
 	++frames;
+	if (Alimenta::Medir()) Alimenta::Informe(t0); // (alimenta: linea cada 10 s)
 	s.cost_ns.fetch_add(static_cast<uint64_t>(NowNs() - t0), std::memory_order_relaxed);
 	if (last_t == 0) {
 		last_t = flip_ns, last_idle = idle_ns_total, frames = 0;

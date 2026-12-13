@@ -195,6 +195,9 @@ private:
 	[[nodiscard]] SubmitEntry ClosePrologue();
 	// The GPU still runs work of this scheduler's the driver has (CompleteDispatch, CompleteDraws).
 	[[nodiscard]] bool GpuBusy();
+	// (alimenta) A held batch goes on (true) or goes now: KYTY_ALIMENTA_FIX off = GpuBusy (the GPU ran dry first); on = the
+	// GPU has more than the submission it runs (as FlushedDeferred). Notes the hold/release for KYTY_ALIMENTA=1.
+	[[nodiscard]] bool KeepHolding();
 	// A deferred flush done once the GPU is down to its last submission, asked every 16 units of `weight`
 	// (DeferrableFlush).
 	[[nodiscard]] bool     FlushedDeferred(uint32_t weight);
