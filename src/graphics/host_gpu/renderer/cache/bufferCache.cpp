@@ -4668,7 +4668,11 @@ void ResolveSparsePieces(const Buffer& buffer, std::vector<SparsePiece>& pieces)
 	(void)buffer;
 	static const unsigned threads = [] {
 		const char* v = std::getenv("KYTY_SPARSE_ZERO_THREADS");
-		const auto  n = v != nullptr ? std::strtoul(v, nullptr, 10) : 4ul;
+		// 13-12: default = half the hardware threads (4..8). bvh-sort-20261213-190247 t=3.3: the
+		// zone entry scanned 2735 MB in 187 ms with 4 threads on the GPU thread's frame.
+		const auto  hw = std::max(1u, std::thread::hardware_concurrency());
+		const auto  n  = v != nullptr ? std::strtoul(v, nullptr, 10)
+		                              : static_cast<unsigned long>(std::clamp(hw / 2u, 4u, 8u));
 		return static_cast<unsigned>(std::clamp<unsigned long>(n, 1ul, 16ul));
 	}();
 	uint64_t scan_bytes = 0;
