@@ -1090,7 +1090,42 @@ void BufferCache::FinishGuestReadback(size_t slot, bool detach) {
 		LiveCensus::Scope census(LiveCensus::ReadbackWait, reinterpret_cast<uint64_t>(__builtin_return_address(0)),
 		                         reinterpret_cast<uint64_t>(__builtin_return_address(1)));
 		LiveCensus::WaitScope waiting(LiveCensus::WaitReadback);
-		while (!request->copied.load(std::memory_order_acquire)) request->copied.wait(false);
+		// (cuelgue-193920) Log 20261213-193920-867 + caja negra: Kyty.Gpu parado para siempre en un WaitOnAddress de
+		// bufferCache (rt=wait-download, rtcpu 0 %, sub congelado, fence=0) y NINGUN hilo copiando (ni hilos del juego,
+		// ni Kyty.P7Readback, ni nadie esperando a la GPU o a la cola de copia): una peticion sin copiador esperada a
+		// ciegas. Ahora: (1) su copia en la cola grafica se envia antes de esperarla (nunca se espera el resultado de
+		// trabajo sin enviar); (2) si nadie la ha reclamado, la copia este hilo (lo mismo que haria el lector); (3) si
+		// otro la copia y tarda >100 ms, se envia lo pendiente del buffer abierto y se sigue esperando.
+		const bool puede_enviar = CommandScheduler::ThreadRecorder() == nullptr;
+		if (puede_enviar && request->queue_value == 0 && m_scheduler.Active() &&
+		    request->tick >= m_scheduler.CurrentTick())
+			m_scheduler.Flush();
+		if (!request->copying.load(std::memory_order_acquire)) {
+			CopyGuestReadback(request); // (se la queda este hilo, o espera al que gano la carrera)
+		} else {
+			const auto inicio  = std::chrono::steady_clock::now();
+			bool       enviado = false;
+			for (uint32_t vuelta = 0; !request->copied.load(std::memory_order_acquire); ++vuelta) {
+				if (vuelta < 256) {
+					std::this_thread::yield();
+					continue;
+				}
+				if (!enviado && std::chrono::steady_clock::now() - inicio > std::chrono::milliseconds(100)) {
+					enviado = true;
+					if (puede_enviar && m_scheduler.Active()) m_scheduler.Flush();
+					static std::atomic<uint32_t> avisos {0};
+					if (avisos.fetch_add(1, std::memory_order_relaxed) < 8) {
+						std::printf("[cuelgue-rb] copia de una lectura del juego sin terminar tras 100 ms (cola %llu, tick %llu, "
+						            "actual %llu): enviado lo pendiente\n",
+						            static_cast<unsigned long long>(request->queue_value),
+						            static_cast<unsigned long long>(request->tick),
+						            static_cast<unsigned long long>(m_scheduler.CurrentTick()));
+						std::fflush(stdout);
+					}
+				}
+				std::this_thread::sleep_for(std::chrono::microseconds(50));
+			}
+		}
 	}
 	LiveCounters::Add(LiveCounters::ReadbackParts, request->parts.size());
 	LiveCounters::Add(LiveCounters::GpuRangeEntries, m_gpu_modified_ranges.Count());
