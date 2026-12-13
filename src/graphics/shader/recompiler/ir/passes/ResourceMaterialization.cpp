@@ -2764,7 +2764,7 @@ bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRuntime& run
 						// padres en ciclo).
 						if (static const uint64_t bvh_kb = [] {
 							    const char* v = std::getenv("KYTY_BVH_SORT_KB");
-							    return v != nullptr ? std::strtoull(v, nullptr, 10) : 0ull;
+							    return v != nullptr ? std::strtoull(v, nullptr, 10) : 65536ull; // 13/12: confirmado (sin cuelgues con 64 MB); 0 = cota antigua
 						    }();
 						    bvh_kb != 0 && !base.written &&
 						    (program.shader_hash == 0x18cee445972cd5deull ||
