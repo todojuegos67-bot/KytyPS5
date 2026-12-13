@@ -184,7 +184,10 @@ namespace {
 int64_t HitchCostMs() {
 	static const int64_t ms = [] {
 		const char* value = std::getenv("KYTY_HITCH_COST_MS");
-		return value != nullptr ? static_cast<int64_t>(std::strtoll(value, nullptr, 10)) : int64_t {0};
+		const char* longf = std::getenv("KYTY_LONGFRAME_PROFILE");
+		// KYTY_LONGFRAME_PROFILE=1: frames of 300 ms or more get a [hitch-cost] line unless KYTY_HITCH_COST_MS says otherwise.
+		const int64_t fallback = longf != nullptr && longf[0] == '1' ? int64_t {300} : int64_t {0};
+		return value != nullptr ? static_cast<int64_t>(std::strtoll(value, nullptr, 10)) : fallback;
 	}();
 	return ms;
 }

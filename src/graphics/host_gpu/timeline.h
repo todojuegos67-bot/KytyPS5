@@ -83,7 +83,11 @@ namespace Libs::Graphics::CpuCost {
 inline bool Enabled() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_CPU_COST");
-		return value != nullptr && value[0] == '1';
+		// 13-12 KYTY_LONGFRAME_PROFILE=1 (off by default): timers live on every frame so the scene-entry
+		// frames (700-860 ms, bvh-sort-20261213-190247 t=3.3/15.9) get their own [hitch-cost] breakdown;
+		// the 1-in-16 sampling of KYTY_GPU_COST never landed on them.
+		const char* longf = std::getenv("KYTY_LONGFRAME_PROFILE");
+		return (value != nullptr && value[0] == '1') || (longf != nullptr && longf[0] == '1');
 	}();
 	return enabled;
 }
