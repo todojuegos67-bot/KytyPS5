@@ -69,6 +69,24 @@ static bool IsHole(uint32_t header) {
 	}
 }
 
+// (par-expo) Whether a graphics DCB holds the R_SUPER_RESOLUTION packet: the frame's exposure chain (local/par-render.h
+// ExposureMain). A walk over the type-3 headers; an unknown packet type ends it (not found).
+static bool HoldsExposureChain(std::span<const uint32_t> commands) {
+	for (size_t i = 0; i < commands.size();) {
+		const uint32_t header = commands[i];
+		switch (header >> 30u) {
+			case 3: {
+				if (((header >> 8u) & 0xffu) == Pm4::IT_NOP && KYTY_PM4_R(header) == Pm4::R_SUPER_RESOLUTION) return true;
+				i += KYTY_PM4_LEN(header);
+				break;
+			}
+			case 2: i += 1; break;
+			default: return false;
+		}
+	}
+	return false;
+}
+
 // A chunk's translation stopped where the next chunk begins (Result::stop).
 static constexpr char ChunkEnd[] = "chunk end";
 
@@ -390,6 +408,9 @@ bool Speculation::StatePass(const Job& job, uint64_t which) {
 	m_state->SetFlip({});
 	const bool shadow_only = ParRender::ShadowOnly(); // (sombras-hilo, KYTY_SOMBRAS_HILO=3)
 	m_state->SetChunking(shadow_only ? ParRender::ShadowChunkMax : ChunkWorkSize(), shadow_only);
+	// (par-expo) The DCB with the exposure chain: every chunk of it to the GPU thread, in order (local/par-render.h).
+	const bool expo_main = ParRender::ExposureMain() && HoldsExposureChain(job.commands);
+	if (expo_main) ParRender::g_expo_dcb.fetch_add(1, std::memory_order_relaxed);
 	Pm4Execution execution;
 	for (;;) {
 		// A chunk from here: where it starts, and its record, which reads through the one before while that is not done.
@@ -416,6 +437,10 @@ bool Speculation::StatePass(const Job& job, uint64_t which) {
 		if (shadow_only) { // (sombras-hilo) only the depth-only chunks go to the workers
 			chunk.worker = m_state->ChunkClass() == 1;
 			(chunk.worker ? ParRender::g_tramos_sombra : ParRender::g_tramos_otros).fetch_add(1, std::memory_order_relaxed);
+		}
+		if (expo_main) {
+			chunk.worker = false;
+			ParRender::g_expo_trozos.fetch_add(1, std::memory_order_relaxed);
 		}
 		std::lock_guard lock(m_mutex);
 		m_pass_record = nullptr;
@@ -1391,6 +1416,11 @@ void Speculation::Report() {
 		            "(ahorro del hilo de render = 'translation kept' menos commit/holes/waits de esta linea)\n",
 		            static_cast<double>(ParRender::g_tramos_sombra.exchange(0, std::memory_order_relaxed)) / frames,
 		            static_cast<double>(ParRender::g_tramos_otros.exchange(0, std::memory_order_relaxed)) / frames);
+	std::printf("[par-expo] KYTY_PAR_EXPO=%d: DCB con la cadena de la exposicion (TAA, ComputeExposure 0x9e5570, "
+	            "R_SUPER_RESOLUTION, postproceso) traducidas en el hilo de render %.2f/frame (%.1f trozos/frame)\n",
+	            ParRender::ExposureMain() ? 1 : 0,
+	            static_cast<double>(ParRender::g_expo_dcb.exchange(0, std::memory_order_relaxed)) / frames,
+	            static_cast<double>(ParRender::g_expo_trozos.exchange(0, std::memory_order_relaxed)) / frames);
 	// (par-render etapa 2, medida) The preparation by step, per frame: ms and items (ranges / images).
 	{
 		static constexpr const char* names[PrepParts] = {"cerrojo", "escritos(ObtainBuffer)", "leidos(EnsureBufferContents)",

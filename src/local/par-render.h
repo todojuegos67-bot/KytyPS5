@@ -50,6 +50,24 @@ inline constexpr uint32_t ShadowChunkMax = 256;
 inline std::atomic<uint64_t> g_tramos_sombra {0};
 inline std::atomic<uint64_t> g_tramos_otros {0};
 
+// (par-expo, 12-13) Destellos blancos en las ventanas paralelas (log 20261213-184729-429, modo 4 con 6 hilos): la DCB
+// del final del fotograma lleva toda la cadena de la exposicion del juego (Ghidra 01.007.000: 0x9e8630 -> TAA 0x9e7b80,
+// ComputeExposure 0x9e5570 = un dispatch 1x1x1 que escribe la exposicion en el anillo de 4 (param_1+0x2e0/0x308,
+// indice *(lVar5+0xd4)&3), SuperResolution 0xa52eb0 (paquete R_SUPER_RESOLUTION) y el postproceso que la lee
+// 0x9eecc0/0x9ef900/0x9e8cd0/0x9eb1d0/0x9e6520). Con KYTY_PAR_RENDER esa DCB entera la traduce el hilo de render en su
+// orden (como sin la traduccion paralela): ningun trozo de la cadena escritor -> lectores de la exposicion va a un
+// trabajador. KYTY_PAR_EXPO=0: como antes (a los trabajadores). Solo en el modo 4; sin KYTY_PAR_RENDER no cambia nada.
+[[nodiscard]] inline bool ExposureMain() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_PAR_EXPO");
+		return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+	}();
+	return on;
+}
+// DCB con la cadena de la exposicion dadas al hilo de render, y sus trozos (para el informe).
+inline std::atomic<uint64_t> g_expo_dcb {0};
+inline std::atomic<uint64_t> g_expo_trozos {0};
+
 // Trabajadores pedidos (0: apagado). Leido una vez.
 [[nodiscard]] inline uint32_t Workers() {
 	static const uint32_t n = [] {
