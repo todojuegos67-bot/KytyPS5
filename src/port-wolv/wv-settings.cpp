@@ -606,9 +606,12 @@ std::string ModeOf(const Settings& s) {
 	}
 	return "personalizado";
 }
+static bool g_upscale_pro = false;
+void SetUpscalePro(bool on) { g_upscale_pro = on; }
 bool UpscalePro() {
 	const char* v = std::getenv("KYTY_WOLV_UPSCALE_PRO");
-	return v != nullptr && v[0] == '1';
+	if (v != nullptr) return v[0] == '1';
+	return g_upscale_pro;
 }
 bool UpscalerUsesPro(const char* id) {
 	return id != nullptr && (std::strcmp(id, "dlss") == 0 || std::strcmp(id, "fsr") == 0 || std::strcmp(id, "fsr4") == 0 ||
@@ -686,7 +689,8 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	}
 	if (s->graphics_mode != "personalizado" && FindGraphicsMode(s->graphics_mode) == nullptr) s->graphics_mode = "personalizado";
 	if (s->graphics_mode != ModeOf(*s)) s->graphics_mode = ModeOf(*s);
-	// modo_ps5_pro (old settings.ini): ignored, the upscaler decides.
+	boolean("modo_ps5_pro", &s->ps5_pro);
+	SetUpscalePro(s->ps5_pro);
 	boolean("ray_tracing", &s->raytracing);
 	str("resolucion_salida", &s->output_res);
 	str("resolucion_interna", &s->internal_res);
@@ -730,7 +734,7 @@ bool SaveSettings(const std::string& path, const Settings& s) {
 	o << "[Juego]\ncarpeta_juego=" << s.game << "\nidioma_juego=" << s.game_language << "\nidioma_menu=" << s.menu_language
 	  << "\nsaltar_lanzador=" << b(s.skip_launcher) << "\nefectos_lanzador=" << s.launcher_fx << "\nposicion_menu=" << s.menu_side << "\nsaltar_intro=" << b(s.skip_intro) << "\nsaltar_intro_v=2\n";
 	o << "[Pantalla]\npantalla_completa=" << b(s.fullscreen) << "\ntamano_ventana=" << s.window_size
-	  << "\nsincronizacion=" << s.present_mode << "\nocultar_cursor=" << b(s.hide_cursor) << "\n";
+	  << "\nsincronizacion=" << s.present_mode << "\nocultar_cursor=" << b(s.hide_cursor) << "\nmodo_ps5_pro=" << b(s.ps5_pro) << "\n";
 	o << "[Graficos]\nmodo_grafico=" << s.graphics_mode << "\nray_tracing=" << b(s.raytracing) << "\nresolucion_salida=" << s.output_res
 	  << "\nvblank=" << s.vblank << "\n";
 	o << "[Imagen]\n";

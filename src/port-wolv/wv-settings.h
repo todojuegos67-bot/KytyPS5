@@ -112,6 +112,7 @@ struct Settings {
 	std::string window_size  = "1920x1080"; // tamano_ventana: --screen-width / --screen-height
 	std::string present_mode = "Mailbox";   // sincronizacion: --present-mode Fifo|Mailbox|Immediate
 	bool        hide_cursor  = true;     // ocultar_cursor: --hide-cursor
+	bool        ps5_pro      = false;    // modo_ps5_pro: reescaladores por la ruta PS5 Pro del juego (--trinity, Mfsr2)
 	// [Graficos]
 	std::string graphics_mode = "ps5-calidad"; // modo_grafico (kGraphicsModes) or "personalizado"
 	std::string image[kImageRowCount] = {"alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto", "alto",
@@ -196,6 +197,7 @@ bool UpscalerAvailable(const Upscaler& u, const PcInfo& pc);
 // KYTY_WOLV_UPSCALE_PRO=1: the upscalers take the game's Pro (Mfsr2) path with --trinity; otherwise (default) base mode,
 // replacing the game's TAA (KYTY_WOLV_UPSCALE_TAA=1).
 bool UpscalePro();
+void SetUpscalePro(bool on); // opcion del lanzador "Modo PS5 Pro"
 bool UpscalerUsesPro(const char* id);
 inline bool UpscalerUsesPro(const std::string& id) { return UpscalerUsesPro(id.c_str()); }
 // 3D size cap with a real upscaler: in Pro the game's RenderGpuWcLarge heap runs out at 3840x2160 (2560x1440 proven safe).
