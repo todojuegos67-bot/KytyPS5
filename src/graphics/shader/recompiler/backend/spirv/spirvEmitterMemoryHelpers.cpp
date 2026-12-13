@@ -992,7 +992,10 @@ void EmitAtomicMemoryBarrierIfOrdered(EmitterState& state, const IR::Inst& inst,
 	const bool unordered = (kind == IR::ResourceKind::Buffer || kind == IR::ResourceKind::Image) &&
 	                       !inst.HasUses() && !state.requirements.subgroup_barrier &&
 	                       !AtomicFenceForced() &&
-	                       state.program.rt_role == IR::RtRole::None; // ray tracing untouched
+	                       state.program.rt_role == IR::RtRole::None && // ray tracing untouched
+	                       // 13/12: solo el Late Skinning eaa50707 (verificado). En todos los shaders rompia el
+	                       // texto de los subtitulos (glifos a medio escribir), asi que va por lista.
+	                       state.program.shader_hash == 0xeaa507075716aa3bull;
 	if (!unordered) {
 		EmitAtomicMemoryBarrier(state, kind);
 	}
