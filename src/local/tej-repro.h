@@ -279,6 +279,10 @@ struct Acc {
 };
 
 inline thread_local Acc*                                     t_acc = nullptr; // seguidor de estado (render y sombra)
+// (par-verifica, KYTY_PAR_VERIFICA=1, solo el modo 4) Seguidor del estado de COMPUTE (pipeline/sets/push del punto
+// compute) mientras una traduccion se verifica: los dispatches se comparan como los draws (Speculation::Translate). Nulo
+// (siempre fuera de la verificacion): el estado de compute no se sigue, como antes.
+inline thread_local Acc* t_acc_cs = nullptr;
 inline thread_local std::vector<uint64_t>*                   t_cap = nullptr; // captura (trabajador)
 inline thread_local std::vector<std::shared_ptr<const void>>* t_own = nullptr; // retencion de duenos de paquetes
 // (tej-vb, KYTY_TEJ=4) Origen de cada StreamBuffer::Copy del TRABAJADOR (VB/IB subidos, bloques que apunta el push):
@@ -432,6 +436,7 @@ struct Rec {
 		if (t_acc == nullptr) return;
 		++t_done;
 		auto&    a   = *t_acc;
+		Acc*     acc = t_acc; // (par-verifica: el estado de COMPUTE va a t_acc_cs si esta puesto)
 		uint64_t key = Mix(kBasis, id);
 		switch (mode) {
 			case MDraw:
@@ -447,28 +452,34 @@ struct Rec {
 			case MPipe:
 			case MSets:
 				if (k[0] != 0) { // VK_PIPELINE_BIND_POINT_GRAPHICS = 0
-					g_compute.fetch_add(1, std::memory_order_relaxed);
-					return;
+					if (t_acc_cs == nullptr) {
+						g_compute.fetch_add(1, std::memory_order_relaxed);
+						return;
+					}
+					acc = t_acc_cs;
 				}
 				key = Mix(Mix(kBasis, cat), mode == MSets ? k[2] : 0); // (Sets/Sets2/PushDescriptor: el mismo estado)
 				break;
 			case MPush: {
 				if ((k[1] & kGraphicsStages) == 0) {
-					g_compute.fetch_add(1, std::memory_order_relaxed);
-					return;
+					if (t_acc_cs == nullptr) {
+						g_compute.fetch_add(1, std::memory_order_relaxed);
+						return;
+					}
+					acc = t_acc_cs;
 				}
 				key = Mix(Mix(kBasis, CPush), k[2]);
 				// (diag) contenido por posicion: offset 0 (los 128 bytes del PushData del emulador)
 				if (k[2] == 0 && na > 0 && ap[0] != nullptr) {
 					const size_t q = ab[0] / 8 < kPushQ ? ab[0] / 8 : kPushQ;
-					std::memcpy(a.pcur, pcb != 0 ? static_cast<const void*>(pc) : ap[0], q * 8);
+					std::memcpy(acc->pcur, pcb != 0 ? static_cast<const void*>(pc) : ap[0], q * 8);
 				}
 				break;
 			}
 			case MK0: key = Mix(key, k[0]); break;
 			default: break;
 		}
-		a.Apply(cat, key, Mix(vh, id), Mix(vn, id));
+		acc->Apply(cat, key, Mix(vh, id), Mix(vn, id));
 	}
 };
 

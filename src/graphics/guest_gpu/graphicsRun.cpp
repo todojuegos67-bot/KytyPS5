@@ -4125,6 +4125,14 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 			execution.m_made_progress = true;
 			continue;
 		}
+		// (par-verifica, KYTY_PAR_VERIFICA=1, modo 4) La clave PM4 estable de cada draw / dispatch de una traduccion que se
+		// verifica (Speculation::Translate pone los seguidores): la misma en el trabajador y en la verificacion.
+		if (spec != nullptr && TejRepro::t_acc_cs != nullptr && !m_state_only && (packet_header >> 30u) == 3u) {
+			if (const auto cls = Pm4ClassOf(opcode); cls == LiveCensus::Pm4Draw || cls == LiveCensus::Pm4Dispatch) {
+				TejRepro::t_key = uint64_t {execution.m_buffer_stack[0].offset_dw} << 32u | cursor.offset_dw;
+				TejRepro::t_sub = 0;
+			}
+		}
 		// (tej, KYTY_TEJ F1) Un draw: la sombra corta paquetes de 64 y guarda la foto; el hilo de render compara con ella.
 		// Clave = posicion en la DCB raiz << 32 | en el bufer actual (la misma en la copia de la sombra).
 		if (Tej::t_side != 0 && !m_state_only && (Tej::t_side == 2 || spec == nullptr) && (packet_header >> 30u) == 3u) {
@@ -6506,6 +6514,14 @@ void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_g
 		m_renderer.GetComputeRenderExecutor().DispatchDirect(m_submit_id, CurrentBuffer(), thread_group_x,
 		                                                     thread_group_y, thread_group_z, mode,
 		                                                     indirect_args);
+		// (par-verifica, KYTY_PAR_VERIFICA=1, modo 4) El dispatch, con el estado de compute que vio (tej-repro.h t_acc_cs).
+		if (auto* const acc = TejRepro::t_acc_cs; acc != nullptr && Spec::Current() != nullptr) {
+			using TejRepro::Mix;
+			const uint64_t v = Mix(Mix(Mix(Mix(Mix(TejRepro::kBasis, thread_group_x), thread_group_y), thread_group_z), mode),
+			                       indirect_args);
+			acc->Draw(false, v, v);
+			if (acc->dl != nullptr && !acc->dl->empty()) acc->dl->back().indexed = 2;
+		}
 		if (vgeo_t0 != 0) VgeoNativo::NoteTargetDispatch(cs.data_addr, indirect_args != 0, VgeoNativo::Now() - vgeo_t0);
 		CensoPm4::Mark(CensoPm4::KAfter); // (w18)
 	}

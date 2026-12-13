@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "speculation-state.h"
+#include "local/tej-repro.h" // (par-verifica: TejRepro::Acc / DrawRec)
 
 #include <array>
 #include <atomic>
@@ -36,6 +37,11 @@ extern volatile std::atomic_uint32_t kyty_local_speculate_threads;
 namespace Libs::Graphics {
 
 class StreamBuffer;
+
+// (par-verifica) Una lectura limpia de una traduccion que se verifica: direccion, tamano y hash de los bytes leidos.
+struct SpecVfVal {
+	uint64_t address = 0, bytes = 0, hash = 0;
+};
 
 // Speculative translation of graphics command buffers (KYTY_SPECULATE, docs/PARALLEL-TRANSLATION.md): a command
 // buffer is translated into command buffers of its own, by its own processor and executors, without changing what
@@ -215,6 +221,19 @@ private:
 		// When its translation started and ended, when each segment's ended.
 		uint64_t              start_ns = 0, end_ns = 0;
 		std::vector<uint64_t> segment_ends;
+		// (par-verifica, KYTY_PAR_VERIFICA=1, modo 4) Lo que cada draw / dispatch de la traduccion vio (estado por
+		// categoria, por la clave PM4), el fin de cada segmento en esa lista, los seguidores (graficos / compute: vuelven a
+		// cero en cada segmento, como el estado de draw que se olvida en cada hueco); los comandos de la DCB y el fin del
+		// trozo (CommitReady) para traducir otra vez.
+		// (Y los bytes que leyo en la CPU como limpios: direccion, tamano, hash; fin de cada segmento en esa lista.)
+		std::vector<SpecVfVal>           v_vals;
+		std::vector<size_t>              v_val_seg;
+		std::vector<TejRepro::DrawRec>   v_draws;
+		std::vector<size_t>              v_seg;
+		std::unique_ptr<TejRepro::Acc>   v_acc, v_acc_cs;
+		std::span<const uint32_t>        v_commands;
+		std::optional<Pm4Execution>      v_end;
+		bool                             v_on = false; // capturado en su traduccion
 	};
 	// What translates: a processor, executors that read the graphics queue's catalog, upload rings, its finished
 	// results (for reuse) and what the commits released of them (pending tick, tick: applied before its next
@@ -306,6 +325,10 @@ private:
 	void Finish(std::unique_ptr<Result> result, size_t first);
 	void Report();
 	static uint64_t ReportEvery();
+	// (par-verifica) The segment translated again on the GPU thread from `start` (the processor state the commit has
+	// there) and compared with the worker's (only measures: nothing of it is submitted).
+	void Verify(Result& result, size_t index, const CommandProcessor& start);
+	std::unique_ptr<Translator> m_verifier; // (par-verifica: its own rings and executors; null: off)
 	void DetachedRun(); // (envio2) the ACB thread
 
 	RenderContext&                           m_renderer;

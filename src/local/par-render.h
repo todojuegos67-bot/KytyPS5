@@ -150,6 +150,51 @@ inline void NotaEscritoGpu(uint64_t vaddr, uint64_t size) noexcept {
 	return false;
 }
 
+// (par-verifica, 12-13) KYTY_PAR_VERIFICA=1 (SOLO MEDIDA, apagado por defecto, solo con el modo 4): antes de entregar cada
+// segmento de un trabajador, el hilo de render lo traduce OTRA VEZ (un traductor de verificacion propio, como una
+// especulacion que se tira: Speculation::Finish sin entregar nada) desde el mismo estado del procesador y la misma posicion,
+// y compara draw a draw y dispatch a dispatch (por la clave PM4 estable: posicion en la DCB raiz y en el bufer actual) el
+// estado que cada uno ve (tej-repro.h Acc: pipeline, sets/push descriptors, push constants por CONTENIDO, VB/IB, estado
+// dinamico, argumentos; compute con t_acc_cs). La diferencia = algo que cambio entre la traduccion del trabajador y la
+// entrega (huecos, entregas anteriores, la CPU) y que la entrega no comprobo. Ademas, por segmento, dos pruebas directas:
+//   H1: rangos que el trabajo lee en la GPU que la CPU ensucio despues de traducir (sucios ahora, no anotados "current":
+//       la entrega no los sube) -> la GPU leeria bytes viejos.
+//   H2: memoria que la traduccion leyo en la CPU como limpia que ahora es de la GPU (escrita por trabajo GPU sin que el
+//       registro de efectos lo viera).
+//   H3: bytes que la traduccion leyo en la CPU (descriptores, datos de usuario, tablas: Spec::t_clean_value_hook) que ya
+//       no son esos al entregar (los escribio alguien que el registro de efectos no ve: la CPU del juego, una vuelta
+//       GPU->CPU de WriteBackCompletedFeedback...).
+// Lineas [par-verifica] (resumen en el informe) y [par-verifica] DIF (las primeras KYTY_PAR_VERIFICA_N, 24 por defecto).
+// Nada de lo que se entrega cambia (lo traducido se tira); el hilo de render traduce el doble: no medir rendimiento con el.
+[[nodiscard]] inline bool Verifica() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_PAR_VERIFICA");
+		const bool  r = v != nullptr && v[0] == '1' && v[1] == '\0';
+		if (r) {
+			std::printf("[par-verifica] KYTY_PAR_VERIFICA=1 (solo medida, modo 4): cada segmento de un trabajador se traduce "
+			            "otra vez en el hilo de render antes de entregarlo y se compara draw a draw / dispatch a dispatch\n");
+			std::fflush(stdout);
+		}
+		return r;
+	}();
+	return on;
+}
+[[nodiscard]] inline uint32_t VerificaN() {
+	static const uint32_t n = [] {
+		const char* v = std::getenv("KYTY_PAR_VERIFICA_N");
+		const long  k = v != nullptr ? std::strtol(v, nullptr, 10) : 24;
+		return k < 0 ? 0u : k > 10000 ? 10000u : static_cast<uint32_t>(k);
+	}();
+	return n;
+}
+// Categorias de diferencia: 0 pipeline, 1 sets/descriptores, 2 push constants, 3 VB/IB, 4 estado dinamico, 5 argumentos.
+inline constexpr const char* VfCat[6] = {"pipeline", "descriptores", "push", "vb/ib", "dinamico", "argumentos"};
+inline std::atomic<uint64_t> g_vf_segs {0}, g_vf_segs_dif {0}, g_vf_saltados {0}, g_vf_draws {0}, g_vf_disp {0},
+    g_vf_iguales {0}, g_vf_faltan {0}, g_vf_dif_draw {0}, g_vf_dif_disp {0}, g_vf_h1 {0}, g_vf_h2 {0}, g_vf_h1_segs {0},
+    g_vf_h2_segs {0}, g_vf_dif_con_h {0}, g_vf_dif_efecto {0}, g_vf_h3 {0}, g_vf_h3_segs {0};
+inline std::array<std::atomic<uint64_t>, 6> g_vf_cat {};
+inline std::atomic<uint32_t>                g_vf_logs {0};
+
 // Trabajadores pedidos (0: apagado). Leido una vez.
 [[nodiscard]] inline uint32_t Workers() {
 	static const uint32_t n = [] {

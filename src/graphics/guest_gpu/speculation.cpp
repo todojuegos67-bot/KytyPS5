@@ -11,6 +11,7 @@
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/pm4.h"
+#include "kernel/memory.h" // (par-verifica: TryReadBackingToHost)
 #include "graphics/host_gpu/bdaDirtyRegions.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
@@ -106,6 +107,13 @@ static const uint32_t* FirstDispatch(std::span<const uint32_t> commands) {
 	return nullptr;
 }
 
+// (par-verifica) Los bytes de cada lectura limpia de la traduccion que se verifica (Spec::t_clean_value_hook): su hash.
+static thread_local std::vector<SpecVfVal>* t_vf_vals = nullptr;
+static void VfCleanValue(uint64_t address, uint64_t bytes, const void* data) {
+	if (t_vf_vals == nullptr || data == nullptr || bytes == 0 || bytes > (uint64_t {1} << 20)) return;
+	t_vf_vals->push_back({address, bytes, TejRepro::ContentHash(static_cast<const uint8_t*>(data), bytes)});
+}
+
 // A chunk's translation stopped where the next chunk begins (Result::stop).
 static constexpr char ChunkEnd[] = "chunk end";
 
@@ -142,6 +150,17 @@ Speculation::Speculation(RenderContext& renderer)
 	                                                static_cast<uint32_t>(Spec::MaxPacketSlots))
 	                         : 1u;
 	for (uint32_t i = 0; i < threads; ++i) m_translators.push_back(std::make_unique<Translator>(renderer, i));
+	// (par-verifica, KYTY_PAR_VERIFICA=1, solo medida) Su traductor: numero = hilos (ranura de paquetes y papel del catalogo
+	// propios; la 7 es de la sombra de tej). Con mas de 6 hilos no hay ranura: apagado.
+	if (kyty_local_speculate_mode.load(std::memory_order_relaxed) == 4 && ParRender::Verifica()) {
+		if (threads <= 6) {
+			m_verifier = std::make_unique<Translator>(renderer, threads);
+		} else {
+			std::printf("[par-verifica] APAGADO: con %u hilos no queda ranura para el traductor de verificacion (6 como mucho)\n",
+			            threads);
+			std::fflush(stdout);
+		}
+	}
 }
 
 // (envio2) No state pass, no Push: Hand / CommitHanded only.
@@ -359,6 +378,8 @@ Speculation::~Speculation() {
 	for (auto& result: m_ahead) scheduler.DestroyRecorder(std::move(result->recorder));
 	for (auto& translator: m_translators)
 		for (auto& result: translator->free) scheduler.DestroyRecorder(std::move(result->recorder));
+	if (m_verifier) // (par-verifica)
+		for (auto& result: m_verifier->free) scheduler.DestroyRecorder(std::move(result->recorder));
 }
 
 Speculation::Epochs Speculation::CurrentEpochs() const {
@@ -775,6 +796,10 @@ Speculation::Outcome Speculation::CommitReady(CommandProcessor& cp, const Job& j
 		}
 		chunk_end();
 	}
+	if (m_verifier) { // (par-verifica: para traducir otra vez cada segmento al entregarlo)
+		result->v_commands = job.commands;
+		result->v_end      = end;
+	}
 	return Commit(std::move(result), cp, execution);
 }
 
@@ -912,6 +937,33 @@ std::unique_ptr<Speculation::Result> Speculation::Translate(Translator& translat
 	auto* const effects = std::exchange(Spec::t_effects, nullptr);
 	RenderContext::SetThreadExecutors(&translator.executors);
 	{
+	// (par-verifica, KYTY_PAR_VERIFICA=1) Lo que ve cada draw / dispatch, por segmento (seguidores a cero en cada uno).
+	r.v_on = false;
+	r.v_draws.clear();
+	r.v_seg.clear();
+	r.v_vals.clear();
+	r.v_val_seg.clear();
+	const auto v_reset = [&r] {
+		for (auto* acc: {r.v_acc.get(), r.v_acc_cs.get()}) {
+			acc->dl = nullptr;
+			acc->ResetAll();
+			acc->dl = &r.v_draws;
+		}
+	};
+	TejRepro::Acc* const v_acc0 = TejRepro::t_acc;
+	TejRepro::Acc* const v_cs0  = TejRepro::t_acc_cs;
+	const uint64_t       v_key0 = TejRepro::t_key;
+	const uint32_t       v_sub0 = TejRepro::t_sub;
+	auto* const          v_hook0 = Spec::t_clean_value_hook;
+	auto* const          v_vals0 = t_vf_vals;
+	if (m_verifier && ParRender::Verifica()) {
+		if (!r.v_acc) r.v_acc = std::make_unique<TejRepro::Acc>(), r.v_acc_cs = std::make_unique<TejRepro::Acc>();
+		v_reset();
+		TejRepro::t_acc = r.v_acc.get(), TejRepro::t_acc_cs = r.v_acc_cs.get(), TejRepro::t_key = 0, TejRepro::t_sub = 0;
+		TejRepro::Sync();
+		t_vf_vals = &r.v_vals, Spec::t_clean_value_hook = &VfCleanValue;
+		r.v_on = true;
+	}
 	Spec::t_state = &r.state;
 	CommandScheduler::SetThreadRecorder(r.recorder.get());
 	LiveCensus::g_worker = Techo::On(); // (par3-medida, solo KYTY_TECHO=1)
@@ -966,6 +1018,7 @@ std::unique_ptr<Speculation::Result> Speculation::Translate(Translator& translat
 				scheduler.EndRecording(*r.recorder);
 				r.state.CloseSegment(r.recorder->recorded.size());
 				r.segment_ends.push_back(NowNs());
+				if (r.v_on) r.v_seg.push_back(r.v_draws.size()), r.v_val_seg.push_back(r.v_vals.size()), v_reset(); // (par-verifica)
 				r.state.refused = nullptr;
 				BcPar::g_splits.fetch_add(1, std::memory_order_relaxed);
 				DrawStateObserver::Invalidate();
@@ -991,6 +1044,7 @@ std::unique_ptr<Speculation::Result> Speculation::Translate(Translator& translat
 			scheduler.EndRecording(*r.recorder);
 			r.state.CloseSegment(r.recorder->recorded.size());
 			r.segment_ends.push_back(NowNs());
+			if (r.v_on) r.v_seg.push_back(r.v_draws.size()), r.v_val_seg.push_back(r.v_vals.size()), v_reset(); // (par-verifica)
 			r.state.refused = nullptr;
 			// (The work after it does not continue the draw state of the work before it.)
 			DrawStateObserver::Invalidate();
@@ -1001,6 +1055,11 @@ std::unique_ptr<Speculation::Result> Speculation::Translate(Translator& translat
 	} catch (const CommandScheduler::RecorderRefusal& refusal) {
 		r.failed = true;
 		r.stop   = refusal.what;
+	}
+	if (r.v_on) { // (par-verifica: los seguidores del hilo como estaban)
+		TejRepro::t_acc = v_acc0, TejRepro::t_acc_cs = v_cs0, TejRepro::t_key = v_key0, TejRepro::t_sub = v_sub0;
+		TejRepro::Sync();
+		t_vf_vals = v_vals0, Spec::t_clean_value_hook = v_hook0;
 	}
 	CommandScheduler::SetThreadRecorder(nullptr);
 	LiveCensus::g_worker = false; // (par3-medida)
@@ -1019,6 +1078,7 @@ std::unique_ptr<Speculation::Result> Speculation::Translate(Translator& translat
 	if (r.progressed && !r.failed) {
 		r.state.CloseSegment(r.recorder->recorded.size());
 		r.segment_ends.push_back(r.end_ns);
+		if (r.v_on) r.v_seg.push_back(r.v_draws.size()), r.v_val_seg.push_back(r.v_vals.size()); // (par-verifica)
 		r.stop_execution = std::move(spec);
 	}
 	r.end_state->CopyStateFrom(processor, false);
@@ -1216,6 +1276,18 @@ Speculation::Progress Speculation::CommitSegments(Result& result, CommandProcess
 					return ++m_stop_reasons["commit: a wait not satisfied"], Progress::Stopped;
 			}
 		}
+		// (par-verifica, solo medida) El segmento que se va a entregar (paso todas las comprobaciones), traducido otra vez
+		// aqui desde el estado que la entrega tiene ahora y comparado. Si esa traduccion registro algo bajo el trabajo (las
+		// epocas), la entrega para como para cualquier registro (Changed): lo grabado nunca usa un bufer fundido.
+		if (m_verifier && result.v_on && result.owner != m_verifier.get()) {
+			const auto verified = CurrentEpochs();
+			Verify(result, index,
+			       index == 0                              ? *result.start_state
+			       : result.holes[index - 1].dwords == 0 ? *result.hole_states[index - 1] // (corte: ningun paquete)
+			                                               : cp);
+			if (CurrentEpochs() != verified && Changed(result, index) != nullptr)
+				return ++m_stop_reasons["par-verifica: la verificacion registro bajo el segmento"], Progress::Stopped;
+		}
 		const auto prepared = CurrentEpochs();
 		const auto prep_t0  = NowNs(); // (spec5: the report's main-thread split)
 		Before(result, index);
@@ -1242,6 +1314,179 @@ Speculation::Progress Speculation::CommitSegments(Result& result, CommandProcess
 		}
 	}
 	return Progress::Complete;
+}
+
+// (par-verifica, KYTY_PAR_VERIFICA=1: local/par-render.h Verifica; solo medida) El segmento `index` del trabajador traducido
+// otra vez en este hilo con el traductor de verificacion, desde `start` (el estado que la entrega tiene ahora: el de
+// despues del hueco anterior) y su posicion, hasta el paquete que lo cierra (el hueco siguiente, incluido) o el fin del
+// trozo; nada de ello se entrega (Finish lo tira, como una especulacion que se descarta). Se compara lo que vio cada
+// draw / dispatch del segmento del trabajador con lo que ve ahora el mismo draw / dispatch (clave PM4 + n-esimo vkCmd).
+void Speculation::Verify(Result& result, size_t index, const CommandProcessor& start) {
+	const auto& st = result.state;
+	if (result.v_commands.empty() || result.v_seg.size() != st.closed.size() || index >= st.closed.size() ||
+	    &m_renderer.GetRenderExecutor() != &m_renderer.DefaultRenderExecutor() || Spec::t_state != nullptr) {
+		ParRender::g_vf_saltados.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	auto&      buffers  = m_renderer.GetBufferCache();
+	auto&      textures = m_renderer.GetTextureCache();
+	const auto from     = index == 0 ? Spec::Counts {} : st.closed[index - 1].end;
+	const auto to       = st.closed[index].end;
+	// H1: rangos que el trabajo lee en la GPU, sucios de CPU ahora, que la entrega no sube (ni "current" ni escritos ni
+	// escritos en la CPU por los huecos desde: Before sube esos).
+	const auto covered = [&](const Spec::Range& r) {
+		const auto in = [&](const std::vector<Spec::Range>& v, size_t a, size_t b) {
+			for (size_t i = a; i < b; ++i)
+				if (v[i].begin <= r.begin && r.end <= v[i].end) return true;
+			return false;
+		};
+		return in(st.current, from.current, to.current) || in(st.written, from.written, to.written) ||
+		       m_effects.host_writes.Intersects(r.begin, r.end - r.begin);
+	};
+	uint64_t h1 = 0, h2 = 0, h1_at = 0, h2_at = 0;
+	for (size_t i = from.buffer_ranges; i < to.buffer_ranges; ++i) {
+		const auto& r = st.buffer_ranges[i];
+		if (r.end > r.begin && !covered(r) && buffers.IsRegionCpuModified(r.begin, r.end - r.begin)) {
+			if (h1++ == 0) h1_at = r.begin;
+		}
+	}
+	// H2: memoria leida en la CPU como limpia que ahora es de la GPU (sin que el registro de efectos parara la entrega).
+	for (size_t i = from.clean_reads; i < to.clean_reads; ++i) {
+		const auto& r = st.clean_reads[i];
+		if (r.end > r.begin && (buffers.HasGpuDirtyBytes(r.begin, r.end - r.begin) ||
+		                        textures.IsRegionGpuModified(r.begin, r.end - r.begin))) {
+			if (h2++ == 0) h2_at = r.begin;
+		}
+	}
+	// H3: bytes que la traduccion leyo en la CPU (descriptores, datos de usuario, tablas) que ya no son esos: alguien los
+	// escribio entre la traduccion y la entrega sin que el registro de efectos lo viera (la CPU del juego, una vuelta de
+	// GPU a CPU...). Se leen del respaldo (sin fallos de pagina).
+	uint64_t h3 = 0, h3_at = 0;
+	if (result.v_val_seg.size() == st.closed.size()) {
+		std::vector<uint8_t> now;
+		for (size_t i = index == 0 ? 0 : result.v_val_seg[index - 1]; i < result.v_val_seg[index]; ++i) {
+			const auto& v = result.v_vals[i];
+			now.resize(v.bytes);
+			if (!Libs::LibKernel::Memory::TryReadBackingToHost(v.address, now.data(), v.bytes)) continue;
+			if (TejRepro::ContentHash(now.data(), v.bytes) != v.hash && h3++ == 0) h3_at = v.address;
+		}
+	}
+	if (h3 != 0) ParRender::g_vf_h3.fetch_add(h3, std::memory_order_relaxed), ParRender::g_vf_h3_segs.fetch_add(1, std::memory_order_relaxed);
+	ParRender::g_vf_segs.fetch_add(1, std::memory_order_relaxed);
+	if (h1 != 0) ParRender::g_vf_h1.fetch_add(h1, std::memory_order_relaxed), ParRender::g_vf_h1_segs.fetch_add(1, std::memory_order_relaxed);
+	if (h2 != 0) ParRender::g_vf_h2.fetch_add(h2, std::memory_order_relaxed), ParRender::g_vf_h2_segs.fetch_add(1, std::memory_order_relaxed);
+	// La traduccion otra vez.
+	const Pm4Execution          at = index == 0 ? result.start_at : result.holes[index - 1].after;
+	std::optional<Pm4Execution> stop;
+	if (index < result.holes.size()) stop = result.holes[index].after;
+	else if (result.v_end) stop = *result.v_end;
+	auto* const recorder0 = CommandScheduler::ThreadRecorder();
+	auto        vres      = Translate(*m_verifier, start, result.v_commands, at, nullptr, nullptr, stop ? &*stop : nullptr);
+	CommandScheduler::SetThreadRecorder(recorder0);
+	Spec::t_state = nullptr;
+	RenderContext::SetThreadExecutors(nullptr);
+	// Comparacion.
+	const auto  w_from = index == 0 ? size_t {0} : result.v_seg[index - 1];
+	const auto  w_to   = result.v_seg[index];
+	const auto  kid    = [](const TejRepro::DrawRec& d) {
+        return TejRepro::Mix(TejRepro::Mix(d.key, d.sub), d.indexed == 2 ? 0xd15ull : 0xd7aull);
+	};
+	std::unordered_map<uint64_t, size_t> mine;
+	if (vres->v_on) {
+		mine.reserve(vres->v_draws.size() * 2);
+		for (size_t i = 0; i < vres->v_draws.size(); ++i) mine.emplace(kid(vres->v_draws[i]), i);
+	}
+	bool seg_dif = false;
+	for (size_t i = w_from; i < w_to; ++i) {
+		const auto& w    = result.v_draws[i];
+		const bool  disp = w.indexed == 2;
+		(disp ? ParRender::g_vf_disp : ParRender::g_vf_draws).fetch_add(1, std::memory_order_relaxed);
+		const auto found = mine.find(kid(w));
+		if (found == mine.end()) {
+			ParRender::g_vf_faltan.fetch_add(1, std::memory_order_relaxed);
+			continue;
+		}
+		const auto& v = vres->v_draws[found->second];
+		// Exacto donde los handles son de caches compartidas (pipeline, estado dinamico); sin handles donde son del
+		// traductor (sets, anillos: el push y VB/IB van por CONTENIDO de lo subido).
+		uint32_t cats = 0;
+		if (w.x[TejRepro::CPipe] != v.x[TejRepro::CPipe]) cats |= 1u << 0;
+		if (w.xn[TejRepro::CSet] != v.xn[TejRepro::CSet]) cats |= 1u << 1;
+		if (w.xn[TejRepro::CPush] != v.xn[TejRepro::CPush]) cats |= 1u << 2;
+		if (w.xn[TejRepro::CVbib] != v.xn[TejRepro::CVbib]) cats |= 1u << 3;
+		if (w.x[TejRepro::CDyn] != v.x[TejRepro::CDyn]) cats |= 1u << 4;
+		if (w.vn != v.vn) cats |= 1u << 5;
+		if (cats == 0) {
+			ParRender::g_vf_iguales.fetch_add(1, std::memory_order_relaxed);
+			continue;
+		}
+		seg_dif = true;
+		(disp ? ParRender::g_vf_dif_disp : ParRender::g_vf_dif_draw).fetch_add(1, std::memory_order_relaxed);
+		if (h1 != 0 || h2 != 0 || h3 != 0) ParRender::g_vf_dif_con_h.fetch_add(1, std::memory_order_relaxed);
+		for (uint32_t c = 0; c < 6; ++c)
+			if ((cats >> c) & 1u) ParRender::g_vf_cat[c].fetch_add(1, std::memory_order_relaxed);
+		// El paquete (si es de la DCB raiz) y si es un draw indirecto no indexado (las particulas 0x1d0b040).
+		const auto hi = static_cast<uint32_t>(w.key >> 32u), lo = static_cast<uint32_t>(w.key);
+		uint32_t   op = 0xffff;
+		if (hi == lo && lo < result.v_commands.size() && (result.v_commands[lo] >> 30u) == 3u)
+			op = (result.v_commands[lo] >> 8u) & 0xffu;
+		if (op == Pm4::IT_DRAW_INDIRECT || op == Pm4::IT_DRAW_INDIRECT_MULTI)
+			ParRender::g_vf_dif_efecto.fetch_add(1, std::memory_order_relaxed);
+		if (ParRender::g_vf_logs.fetch_add(1, std::memory_order_relaxed) >= ParRender::VerificaN()) continue;
+		// Quien escribio entre la traduccion y la entrega: lo primero del registro de efectos (desde que empezo) sobre lo
+		// que el segmento lee (en la GPU o en la CPU).
+		const Spec::EffectsLog::Entry* who = nullptr;
+		for (size_t k = from.buffer_ranges; k < to.buffer_ranges && who == nullptr; ++k)
+			who = m_log.FirstWriteOver(result.effects_from, st.buffer_ranges[k].begin,
+			                           st.buffer_ranges[k].end - st.buffer_ranges[k].begin);
+		for (size_t k = from.clean_reads; k < to.clean_reads && who == nullptr; ++k)
+			who = m_log.FirstWriteOver(result.effects_from, st.clean_reads[k].begin,
+			                           st.clean_reads[k].end - st.clean_reads[k].begin);
+		static constexpr const char* kinds[3]   = {"GPU", "CPU", "set"};
+		static constexpr const char* sources[3] = {"normal", "hueco", "entrega"};
+		uint32_t holes_disp = 0;
+		for (size_t k = 0; k < index; ++k)
+			if (const auto* p = result.holes[k].packet; p != nullptr && result.holes[k].dwords != 0) {
+				const auto o = (*p >> 8u) & 0xffu;
+				holes_disp += o == Pm4::IT_DISPATCH_DIRECT || o == Pm4::IT_DISPATCH_INDIRECT ? 1u : 0u;
+			}
+		char words[96] = "";
+		{
+			size_t n = 0;
+			for (uint32_t q = 0; q < TejRepro::kPushQ && n + 4 < sizeof(words); ++q)
+				if (w.pw[q] != v.pw[q]) n += static_cast<size_t>(std::snprintf(words + n, sizeof(words) - n, "%s%u", n ? "," : "", q * 2));
+		}
+		std::string what;
+		for (uint32_t c = 0; c < 6; ++c)
+			if ((cats >> c) & 1u) what += (what.empty() ? "" : "+") + std::string(ParRender::VfCat[c]);
+		const auto ep = CurrentEpochs();
+		std::printf("[par-verifica] DIF serie %llu trozo %u seg %zu/%zu %s %u (op 0x%x) pos 0x%x/0x%x sub %u: %s | pipe "
+		            "%016llx vs %016llx | push dw distintos [%s] | huecos antes %zu (dispatch %u), trad->entrega %.2f ms | "
+		            "escrito entre medias: %s%s%s 0x%llx+0x%llx | epocas buf %s img %s map %s | H1 %llu (0x%llx) H2 %llu "
+		            "(0x%llx) H3 %llu (0x%llx)\n",
+		            static_cast<unsigned long long>(result.serial), result.chunk, index, st.closed.size(),
+		            disp ? "dispatch" : "draw", static_cast<uint32_t>(i - w_from), op, hi, lo, w.sub, what.c_str(),
+		            static_cast<unsigned long long>(w.x[TejRepro::CPipe]), static_cast<unsigned long long>(v.x[TejRepro::CPipe]),
+		            words, index, holes_disp,
+		            static_cast<double>(NowNs() - (index == 0 ? result.start_ns : result.segment_ends[index - 1])) / 1e6,
+		            who == nullptr ? "nada" : kinds[static_cast<size_t>(who->kind)], who == nullptr ? "" : "/",
+		            who == nullptr ? "" : sources[static_cast<size_t>(who->source)],
+		            static_cast<unsigned long long>(who != nullptr ? who->address : 0),
+		            static_cast<unsigned long long>(who != nullptr ? who->size : 0),
+		            ep.buffers != result.epochs.buffers ? "SI" : "no", ep.images != result.epochs.images ? "SI" : "no",
+		            ep.mapping != result.epochs.mapping ? "SI" : "no", static_cast<unsigned long long>(h1),
+		            static_cast<unsigned long long>(h1_at), static_cast<unsigned long long>(h2),
+		            static_cast<unsigned long long>(h2_at), static_cast<unsigned long long>(h3),
+		            static_cast<unsigned long long>(h3_at));
+		std::fflush(stdout);
+	}
+	if (seg_dif) ParRender::g_vf_segs_dif.fetch_add(1, std::memory_order_relaxed);
+	// Tirado (nada entregado); sus huecos no cuentan en el informe.
+	std::vector<const char*> reasons;
+	for (const auto& hole: vres->holes) reasons.push_back(hole.reason);
+	Finish(std::move(vres), 0);
+	for (const auto* reason: reasons)
+		if (auto it = m_hole_reasons.find(reason); it != m_hole_reasons.end() && it->second != 0) --it->second;
 }
 
 void Speculation::Before(Result& result, size_t index) {
@@ -1549,6 +1794,27 @@ void Speculation::Report() {
 	            static_cast<double>(ParRender::g_ef_huecos_t.exchange(0, std::memory_order_relaxed)) / frames,
 	            static_cast<double>(ParRender::g_ef_huecos_c.exchange(0, std::memory_order_relaxed)) / frames,
 	            static_cast<double>(ParRender::g_ef_riesgo.exchange(0, std::memory_order_relaxed)) / frames);
+	if (m_verifier) { // (par-verifica, KYTY_PAR_VERIFICA=1: totales del intervalo, no por fotograma)
+		const auto t = [](std::atomic<uint64_t>& a) {
+			return static_cast<unsigned long long>(a.exchange(0, std::memory_order_relaxed));
+		};
+		const auto segs = t(ParRender::g_vf_segs), segs_dif = t(ParRender::g_vf_segs_dif), skip = t(ParRender::g_vf_saltados);
+		const auto draws = t(ParRender::g_vf_draws), disp = t(ParRender::g_vf_disp), same = t(ParRender::g_vf_iguales);
+		const auto miss = t(ParRender::g_vf_faltan), dd = t(ParRender::g_vf_dif_draw), dc = t(ParRender::g_vf_dif_disp);
+		const auto h1 = t(ParRender::g_vf_h1), h1s = t(ParRender::g_vf_h1_segs), h2 = t(ParRender::g_vf_h2),
+		           h2s = t(ParRender::g_vf_h2_segs), dh = t(ParRender::g_vf_dif_con_h), de = t(ParRender::g_vf_dif_efecto);
+		const auto h3 = t(ParRender::g_vf_h3), h3s = t(ParRender::g_vf_h3_segs);
+		unsigned long long cat[6];
+		for (size_t c = 0; c < 6; ++c) cat[c] = t(ParRender::g_vf_cat[c]);
+		std::printf("[par-verifica] segmentos verificados %llu (con diferencias %llu, saltados %llu) | draws %llu dispatches "
+		            "%llu: iguales %llu, DISTINTOS draws %llu dispatches %llu (de ellos indirectos no indexados = particulas "
+		            "%llu; en segmentos con H1/H2 %llu), sin pareja (hueco/corte en la verificacion) %llu | por categoria: "
+		            "pipeline %llu descriptores %llu push %llu vb/ib %llu dinamico %llu argumentos %llu | H1 rangos GPU sucios "
+		            "de CPU sin subir %llu (en %llu segmentos) | H2 lecturas CPU ahora de la GPU %llu (en %llu segmentos) | H3 "
+		            "bytes leidos en la CPU que ya no son esos %llu (en %llu segmentos)\n",
+		            segs, segs_dif, skip, draws, disp, same, dd, dc, de, dh, miss, cat[0], cat[1], cat[2], cat[3], cat[4],
+		            cat[5], h1, h1s, h2, h2s, h3, h3s);
+	}
 	std::printf("[par-expo] KYTY_PAR_EXPO=%d: DCB con la cadena de la exposicion (TAA, ComputeExposure 0x9e5570, "
 	            "R_SUPER_RESOLUTION, postproceso) traducidas en el hilo de render %.2f/frame (%.1f trozos/frame)\n",
 	            ParRender::ExposureMain() ? 1 : 0,
