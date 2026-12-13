@@ -1434,7 +1434,11 @@ void ApplyGameCpus() {
 	const uint64_t game = CpuListMask(list) & system;
 	if (game == 0) return;
 	const auto ids = CpuSetIds(game);
-	if (ids.empty()) return;
+	if (ids.empty()) {
+		std::printf("CPU sets: KYTY_GAME_CPUS=%s sin CPU sets de Windows: nada fijado\n", list);
+		std::fflush(stdout);
+		return;
+	}
 	// Every CPU for the process (so the shader workers may use them all), the game's CPUs as the default of its threads.
 	(void)SetProcessAffinityMask(GetCurrentProcess(), system);
 	const bool ok = SetProcessDefaultCpuSets(GetCurrentProcess(), ids.data(), static_cast<ULONG>(ids.size())) != 0;

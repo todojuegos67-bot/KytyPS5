@@ -932,6 +932,8 @@ std::string PickFolder() {
 
 // ---- The CPUs (run-windows.ps1): the largest L3 of a CPU with several, the performance cores of a hybrid one. ----
 
+uint64_t g_x3d_widened = 0; // (x3d-todas) the narrower affinity the process was born with (0: none)
+
 uint64_t LargestL3Mask() {
 	DWORD length = 0;
 	GetLogicalProcessorInformationEx(RelationCache, nullptr, &length);
@@ -1703,6 +1705,18 @@ int main(int argc, char* argv[]) {
 			if (m != 0) (void)SetProcessAffinityMask(GetCurrentProcess(), static_cast<DWORD_PTR>(m));
 		}
 	}
+	// (x3d-todas) Asymmetric L3 (7950X3D / 9950X3D) only: the process on EVERY CPU from the start. Logs 12-12 20:31
+	// (0499f1a9c) were born on the V-Cache CCD only (cpu5 "16 hilos" before any line of ours, no "CPU sets:", [nucleo]
+	// "afinidad del proceso 0xffff"; inherited from the launcher process / set from outside), so the shader work lost the
+	// other CCD; with KYTY_GAME_CPUS (8e0949f, 20:37 and 20:50) the process had all 32 and ran better. The game's threads
+	// still go to the largest L3 by KYTY_GAME_CPUS (below); todos_los_ccd=1: no pinning at all. Other CPUs: nothing.
+	else if (LargestL3Mask() != 0) {
+		DWORD_PTR own = 0, all = 0;
+		if (GetProcessAffinityMask(GetCurrentProcess(), &own, &all) != 0 && own != all) {
+			const BOOL ok = SetProcessAffinityMask(GetCurrentProcess(), all);
+			g_x3d_widened = ok ? static_cast<uint64_t>(own) : 0;
+		}
+	}
 	g_exe               = ExePath();
 	const fs::path root = g_exe.parent_path();
 	SetCurrentDirectoryW(root.c_str());
@@ -2138,12 +2152,27 @@ int main(int argc, char* argv[]) {
 		StartMetricsWindow(root, settings, pc);
 	// (ds-pc-port47) The game's threads on its CPUs (the V-Cache CCD) by the process's default CPU sets, the process itself
 	// on every CPU: the shader workers use them all (LocalPlatform::ApplyGameCpus, MakeShaderWorkerThread).
-	if (mask != system_mask) {
+	// (x3d-todas) An explicit KYTY_GAME_CPUS (environment or extra=) wins.
+	static std::string our_game_cpus; // (what this process set itself: a second JUGAR in it computes again)
+	const char*        user_game_cpus = std::getenv("KYTY_GAME_CPUS");
+	if (user_game_cpus != nullptr && *user_game_cpus != '\0' && our_game_cpus != user_game_cpus) {
+		std::printf("[x3d] KYTY_GAME_CPUS=%s dado por el usuario: se respeta\n", user_game_cpus);
+	} else if (mask != system_mask) {
 		std::string list;
 		for (int bit = 0; bit < 64; bit++)
 			if ((mask >> bit) & 1u) list += (list.empty() ? "" : ",") + std::to_string(bit);
 		SetEnv("KYTY_GAME_CPUS", list);
+		our_game_cpus = list;
+		if (LargestL3Mask() != 0)
+			std::printf("[x3d] L3 asimetrica: proceso en todas las CPU (%d)%s, hilos del juego en el CCD de mas L3: KYTY_GAME_CPUS=%s\n",
+			            count_cpus(system_mask), g_x3d_widened != 0 ? " (nacio solo en el CCD con V-Cache: ampliado)" : "", list.c_str());
+	} else {
+		if (!our_game_cpus.empty()) SetEnv("KYTY_GAME_CPUS", ""), our_game_cpus.clear();
+		if (LargestL3Mask() != 0)
+		std::printf("[x3d] L3 asimetrica, todos_los_ccd=1: sin fijar CPU, el proceso en todas (%d)%s\n", count_cpus(system_mask),
+		            g_x3d_widened != 0 ? " (nacio solo en el CCD con V-Cache: ampliado)" : "");
 	}
+	std::fflush(stdout);
 	SplashStatus("Iniciando...");
 	// (tiron6 v2, KYTY_TIRON6=1) The emulator's start-up reports its compute pipelines here (bar and status line).
 	Tiron6::g_splash.store(+[](const char* text, float bar) { SplashStatus(text); SplashProgress(bar); });
