@@ -16,6 +16,7 @@
 #include <atomic>
 #include <deque>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -379,13 +380,22 @@ private:
 		uint32_t waits  = 0; // not mapped (or not in one mapping) yet
 		bool     placed = false; // KYTY_WOLV_RING_NATIVE: over placed video memory
 		void*    memory = nullptr; // its VkDeviceMemory
+		// KYTY_HOST_ZONE_ASYNC (default on): the import made on a worker thread; until it is ready the
+		// zone's requests get normal buffers, as while it is not mapped yet.
+		struct PendingImport {
+			const uint8_t*                       backing = nullptr;
+			std::future<Buffer::ImportedRange>   result;
+			std::chrono::steady_clock::time_point started;
+		};
+		std::shared_ptr<PendingImport> pending;
 	};
 	std::vector<HostZone> m_host_zones;
 	uint64_t              m_ring_generation = 0; // RingNative::Generation() the zones reflect
 	void                  SyncRingZones();
 	HostZone*             FindHostZone(uint64_t vaddr, uint64_t size);
 	static bool           HostZonesInWindows();
-	bool                  CreateHostZoneBuffer(HostZone& zone);
+	bool                  CreateHostZoneBuffer(HostZone& zone, bool wait = false);
+	void                  CancelHostZoneImport(HostZone& zone);
 	void                  DropHostZone(HostZone& zone, const char* reason);
 	// v0.5b: a read crossing a zone's edge is served from a snapshot; the zone stays.
 	[[nodiscard]] std::pair<Buffer*, uint64_t> SnapshotZoneCrossing(uint64_t vaddr, uint64_t size,

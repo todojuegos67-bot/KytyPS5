@@ -1189,7 +1189,28 @@ std::pair<Buffer*, uint64_t> BufferCache::SnapshotZoneCrossing(uint64_t vaddr, u
 	return {&m_stream_buffer, offset};
 }
 
+void BufferCache::CancelHostZoneImport(HostZone& zone) {
+	if (zone.pending == nullptr) {
+		return;
+	}
+	auto range = zone.pending->result.get();
+	Buffer::DestroyImportedRange(m_graphics, range);
+	zone.pending.reset();
+}
+
+namespace {
+// KYTY_HOST_ZONE_ASYNC=1: import the host zones in a worker (off by default until tested); 0/unset: on the GPU thread at the first request, as before.
+bool HostZoneAsync() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_HOST_ZONE_ASYNC");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on;
+}
+} // namespace
+
 void BufferCache::DropHostZone(HostZone& zone, const char* reason) {
+	CancelHostZoneImport(zone);
 	zone.failed = true;
 	if (zone.has_id && !IsBufferInvalid(zone.id)) {
 		DeleteBuffer(zone.id);
@@ -1200,7 +1221,7 @@ void BufferCache::DropHostZone(HostZone& zone, const char* reason) {
 	             static_cast<unsigned long long>(zone.size), reason, t_obtain_path);
 }
 
-bool BufferCache::CreateHostZoneBuffer(HostZone& zone) {
+bool BufferCache::CreateHostZoneBuffer(HostZone& zone, bool wait) {
 	if (zone.failed) {
 		return false;
 	}
@@ -1255,11 +1276,52 @@ bool BufferCache::CreateHostZoneBuffer(HostZone& zone) {
 		}
 		inside.push_back(it->second);
 	}
+	// v-carga: the import (vkCreateBuffer + vkAllocateMemory over the host pointer + bind) cost the GPU
+	// thread 55-95 ms per 4 MB zone at the first load (buf-create 225-382 ms at t=0.3-0.6 in every log,
+	// and only where [host-zone] imported). It is made on a worker thread from the first request on;
+	// meanwhile the zone's requests get normal buffers (the path a zone not mapped yet takes), which
+	// the zone replaces once the import is ready. wait = true (a normal buffer would cross the zone's
+	// edge and end it) waits for it instead: at worst what the GPU thread paid before.
+	Buffer::ImportedRange imported {};
+	const bool            async = !zone.placed && HostZoneAsync();
+	double                import_ms = -1.0;
+	if (async) {
+		if (zone.pending != nullptr && zone.pending->backing != backing) {
+			CancelHostZoneImport(zone); // the range was mapped again elsewhere: import the new backing
+		}
+		if (zone.pending == nullptr) {
+			auto pending     = std::make_shared<HostZone::PendingImport>();
+			pending->backing = backing;
+			pending->started = std::chrono::steady_clock::now();
+			pending->result  = std::async(std::launch::async, [graphics = &m_graphics, host = const_cast<uint8_t*>(backing),
+			                                                  size = zone.size] {
+                Buffer::ImportedRange range {};
+                (void)Buffer::ImportHostRange(*graphics, host,
+                                              AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, size, range);
+                return range;
+            });
+			zone.pending = std::move(pending);
+		}
+		if (!wait && zone.pending->result.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+			return false;
+		}
+		const auto waited_from = std::chrono::steady_clock::now();
+		imported               = zone.pending->result.get();
+		import_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waited_from).count();
+		zone.pending.reset();
+		if (imported.buffer == VK_NULL_HANDLE) {
+			DropHostZone(zone, "the driver refused the import");
+			return false;
+		}
+	}
 	const auto id = zone.placed
 	                    ? m_slot_buffers.insert(m_graphics, m_scheduler, zone.begin,
 	                                            static_cast<VkDeviceMemory>(zone.memory),
 	                                            AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, zone.size,
 	                                            Buffer::BorrowedMemory {})
+	                : async ? m_slot_buffers.insert(m_graphics, m_scheduler, zone.begin, imported,
+	                                                AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, zone.size,
+	                                                Buffer::AdoptImport {})
 	                    : m_slot_buffers.insert(m_graphics, m_scheduler, zone.begin, const_cast<uint8_t*>(backing),
 	                                            AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, zone.size,
 	                                            Buffer::ImportHostMemory {});
@@ -1280,13 +1342,19 @@ bool BufferCache::CreateHostZoneBuffer(HostZone& zone) {
 	// Lift the write protection: the pages stay CPU-dirty and writable, and syncs of a shared
 	// buffer upload nothing.
 	m_memory_tracker.MarkRegionAsCpuModified(zone.begin, zone.size);
-	std::fprintf(stderr, "[host-zone] 0x%llx+0x%llx imported (replaced %zu buffers)\n",
+	std::fprintf(stderr, "[host-zone] 0x%llx+0x%llx imported (replaced %zu buffers)%s%.1f%s\n",
 	             static_cast<unsigned long long>(zone.begin),
-	             static_cast<unsigned long long>(zone.size), inside.size());
+	             static_cast<unsigned long long>(zone.size), inside.size(),
+	             async ? ", in a worker; GPU thread waited " : "", async ? import_ms : 0.0, async ? " ms" : "");
 	return true;
 }
 
 void BufferCache::UnmapShared(uint64_t vaddr, uint64_t size) {
+	for (auto& zone: m_host_zones) {
+		if (zone.pending != nullptr && zone.begin < vaddr + size && vaddr < zone.begin + zone.size) {
+			CancelHostZoneImport(zone); // the import must not outlive the memory it points into
+		}
+	}
 	if (m_shared_ranges.Empty() || !m_shared_ranges.Intersects(vaddr, size)) {
 		return;
 	}
@@ -4135,6 +4203,20 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 		}
 	}
 	const auto overlap = ResolveOverlaps(vaddr, size);
+	// KYTY_HOST_ZONE_ASYNC: a normal buffer made while a zone's import is in flight must not cross
+	// the zone's edge (that ends the zone for good); if this one would, wait for the import instead.
+	for (auto& zone: m_host_zones) {
+		if (zone.pending == nullptr || zone.failed || zone.begin >= overlap.end ||
+		    zone.begin + zone.size <= overlap.begin) {
+			continue;
+		}
+		const bool request_inside = vaddr >= zone.begin && vaddr + size <= zone.begin + zone.size;
+		const bool crosses        = overlap.begin < zone.begin || overlap.end > zone.begin + zone.size;
+		if (request_inside && crosses && CreateHostZoneBuffer(zone, true)) {
+			return zone.id;
+		}
+		break;
+	}
 
 	// A mirror far larger than the request means the merge, not a descriptor, chose this
 	// size: buffers only ever grow here, so one that swallows its neighbours as a title

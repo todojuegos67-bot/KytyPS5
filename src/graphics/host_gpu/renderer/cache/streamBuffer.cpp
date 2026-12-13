@@ -776,14 +776,13 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	}
 }
 
-Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t cpu_address,
-               void* host_pointer, vk::BufferUsageFlags flags, uint64_t size, ImportHostMemory)
-    : m_graphics(&graphics), m_scheduler(&scheduler), m_usage(MemoryUsage::DeviceLocal),
-      m_cpu_address(cpu_address), m_size(size) {
-	const auto& d = VULKAN_HPP_DEFAULT_DISPATCHER;
+bool Buffer::ImportHostRange(GraphicContext& graphics, void* host_pointer, vk::BufferUsageFlags flags, uint64_t size,
+                             ImportedRange& out) {
+	out             = {};
+	const auto& d   = VULKAN_HPP_DEFAULT_DISPATCHER;
 	if (!graphics.external_memory_host_enabled || d.vkGetMemoryHostPointerPropertiesEXT == nullptr ||
 	    host_pointer == nullptr || size == 0) {
-		return;
+		return false;
 	}
 	const auto device = static_cast<VkDevice>(graphics.device);
 	VkMemoryHostPointerPropertiesEXT host_props {};
@@ -791,7 +790,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t c
 	if (d.vkGetMemoryHostPointerPropertiesEXT(device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
 	                                          host_pointer, &host_props) != VK_SUCCESS ||
 	    host_props.memoryTypeBits == 0) {
-		return;
+		return false;
 	}
 	VkExternalMemoryBufferCreateInfo external {};
 	external.sType       = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
@@ -804,7 +803,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t c
 	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	VkBuffer buffer  = VK_NULL_HANDLE;
 	if (d.vkCreateBuffer(device, &info, nullptr, &buffer) != VK_SUCCESS) {
-		return;
+		return false;
 	}
 	VkMemoryRequirements requirements {};
 	d.vkGetBufferMemoryRequirements(device, buffer, &requirements);
@@ -819,7 +818,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t c
 	}
 	if (type == UINT32_MAX || requirements.size > size) {
 		d.vkDestroyBuffer(device, buffer, nullptr);
-		return;
+		return false;
 	}
 	VkImportMemoryHostPointerInfoEXT import {};
 	import.sType        = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT;
@@ -837,17 +836,42 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t c
 	VkDeviceMemory device_memory = VK_NULL_HANDLE;
 	if (d.vkAllocateMemory(device, &allocate, nullptr, &device_memory) != VK_SUCCESS) {
 		d.vkDestroyBuffer(device, buffer, nullptr);
-		return;
+		return false;
 	}
 	if (d.vkBindBufferMemory(device, buffer, device_memory, 0) != VK_SUCCESS) {
 		d.vkFreeMemory(device, device_memory, nullptr);
 		d.vkDestroyBuffer(device, buffer, nullptr);
+		return false;
+	}
+	out.buffer   = buffer;
+	out.memory   = device_memory;
+	out.coherent = (static_cast<VkMemoryPropertyFlags>(memory.memoryTypes[type].propertyFlags) &
+	                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+	return true;
+}
+
+void Buffer::DestroyImportedRange(GraphicContext& graphics, ImportedRange& range) noexcept {
+	const auto& d      = VULKAN_HPP_DEFAULT_DISPATCHER;
+	const auto  device = static_cast<VkDevice>(graphics.device);
+	if (range.buffer != VK_NULL_HANDLE) {
+		d.vkDestroyBuffer(device, range.buffer, nullptr);
+	}
+	if (range.memory != VK_NULL_HANDLE) {
+		d.vkFreeMemory(device, range.memory, nullptr);
+	}
+	range = {};
+}
+
+Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t cpu_address, const ImportedRange& range,
+               vk::BufferUsageFlags flags, uint64_t size, AdoptImport)
+    : m_graphics(&graphics), m_scheduler(&scheduler), m_usage(MemoryUsage::DeviceLocal),
+      m_cpu_address(cpu_address), m_size(size) {
+	if (range.buffer == VK_NULL_HANDLE || range.memory == VK_NULL_HANDLE) {
 		return;
 	}
-	m_buffer   = vk::Buffer(buffer);
-	m_imported = device_memory;
-	m_coherent = (static_cast<VkMemoryPropertyFlags>(memory.memoryTypes[type].propertyFlags) &
-	              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+	m_buffer   = vk::Buffer(range.buffer);
+	m_imported = range.memory;
+	m_coherent = range.coherent;
 	if (flags & vk::BufferUsageFlagBits::eShaderDeviceAddress) {
 		vk::BufferDeviceAddressInfo address_info {};
 		address_info.buffer = m_buffer;
@@ -857,6 +881,16 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t c
 		FaultMapNoteHandle(static_cast<VkBuffer>(m_buffer), nullptr, m_device_address);
 	}
 }
+
+Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t cpu_address,
+               void* host_pointer, vk::BufferUsageFlags flags, uint64_t size, ImportHostMemory)
+    : Buffer(graphics, scheduler, cpu_address,
+             [&] {
+	             ImportedRange range {};
+	             (void)ImportHostRange(graphics, host_pointer, flags, size, range);
+	             return range;
+             }(),
+             flags, size, AdoptImport {}) {}
 
 Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t cpu_address, VkDeviceMemory memory,
                vk::BufferUsageFlags flags, uint64_t size, BorrowedMemory)
