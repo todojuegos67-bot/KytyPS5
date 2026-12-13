@@ -1,4 +1,6 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+
+#include <emmintrin.h>
 #include "graphics/host_gpu/ringNative.h"
 #include "graphics/host_gpu/renderer/barrierSites.h"
 #include "common/hostException.h"
@@ -4618,21 +4620,36 @@ static bool GuestRangeIsZero(uint64_t address, uint64_t size) {
 	constexpr uint64_t      Piece = 64 * 1024;
 	thread_local std::vector<uint64_t> scratch(Piece / sizeof(uint64_t));
 	// In place when one mapping holds the bytes (no copy to scratch): the same bytes, same answer.
+	// SSE2 (every x86-64 CPU): 128 bytes per step into 8 independent accumulators, checked every
+	// 64 KB. The old loop tested a branch every 8 bytes, which kept it scalar: 2735 MB took 177 ms
+	// on 4-8 threads at a zone entry (texturas-20261213-224312 t=3.7). Same bytes, same answer.
 	const auto in_place_zero = [](const uint8_t* p, uint64_t n) {
-		uint64_t any   = 0;
-		uint64_t i     = 0;
-		for (; i + sizeof(uint64_t) <= n; i += sizeof(uint64_t)) {
-			uint64_t w;
-			std::memcpy(&w, p + i, sizeof(w));
-			any |= w;
-			if ((i & 0xFFFFu) == 0xFFF8u && any != 0) {
+		uint64_t i = 0;
+		while (i + 128 <= n) {
+			const uint64_t block_end = std::min<uint64_t>(n - (n - i) % 128, i + 0x10000);
+			__m128i a0 = _mm_setzero_si128(), a1 = a0, a2 = a0, a3 = a0, a4 = a0, a5 = a0, a6 = a0, a7 = a0;
+			for (; i < block_end; i += 128) {
+				const auto* q = reinterpret_cast<const __m128i*>(p + i);
+				a0 = _mm_or_si128(a0, _mm_loadu_si128(q + 0));
+				a1 = _mm_or_si128(a1, _mm_loadu_si128(q + 1));
+				a2 = _mm_or_si128(a2, _mm_loadu_si128(q + 2));
+				a3 = _mm_or_si128(a3, _mm_loadu_si128(q + 3));
+				a4 = _mm_or_si128(a4, _mm_loadu_si128(q + 4));
+				a5 = _mm_or_si128(a5, _mm_loadu_si128(q + 5));
+				a6 = _mm_or_si128(a6, _mm_loadu_si128(q + 6));
+				a7 = _mm_or_si128(a7, _mm_loadu_si128(q + 7));
+			}
+			const __m128i any = _mm_or_si128(_mm_or_si128(_mm_or_si128(a0, a1), _mm_or_si128(a2, a3)),
+			                                 _mm_or_si128(_mm_or_si128(a4, a5), _mm_or_si128(a6, a7)));
+			if (_mm_movemask_epi8(_mm_cmpeq_epi8(any, _mm_setzero_si128())) != 0xFFFF) {
 				return false;
 			}
 		}
+		uint8_t tail = 0;
 		for (; i < n; i++) {
-			any |= p[i];
+			tail |= p[i];
 		}
-		return any == 0;
+		return tail == 0;
 	};
 	if (const auto* whole = Libs::LibKernel::Memory::FindBacking(address, size); whole != nullptr) {
 		return in_place_zero(whole, size);
@@ -4729,6 +4746,43 @@ void ResolveSparsePieces(const Buffer& buffer, std::vector<SparsePiece>& pieces)
 		helper.join();
 	}
 }
+
+// KYTY_SYNC_UPLOAD_LOG=1: exact time of the upload phase of buffer syncs (zero scan, sparse commit,
+// staging copy), once a second on stderr ([sync-upload]): calls, MB, ms, and the slowest call. The
+// "uploads N (M ms)" of [long-frame] is 1 sync in 16 timed and counted x16 (a single big upload
+// sampled or missed moves it by hundreds of ms in a load frame); this one times every upload.
+static bool SyncUploadLog() {
+	static const bool on = std::getenv("KYTY_SYNC_UPLOAD_LOG") != nullptr;
+	return on;
+}
+struct SyncUploadTimer {
+	const std::vector<vk::BufferCopy>&    copies;
+	const uint64_t&                       total;
+	std::chrono::steady_clock::time_point begin = SyncUploadLog() ? std::chrono::steady_clock::now()
+	                                                              : std::chrono::steady_clock::time_point {};
+	~SyncUploadTimer() {
+		if (!SyncUploadLog()) {
+			return;
+		}
+		static std::atomic<uint64_t> calls {0}, bytes {0}, ns {0}, max_ns {0};
+		static std::atomic<int64_t>  last {0};
+		const auto now = std::chrono::steady_clock::now();
+		const auto d   = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - begin).count());
+		calls.fetch_add(1, std::memory_order_relaxed);
+		bytes.fetch_add(total, std::memory_order_relaxed);
+		ns.fetch_add(d, std::memory_order_relaxed);
+		for (auto m = max_ns.load(std::memory_order_relaxed); d > m && !max_ns.compare_exchange_weak(m, d);) {
+		}
+		const auto sec  = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
+		auto       prev = last.load(std::memory_order_relaxed);
+		if (sec != prev && last.compare_exchange_strong(prev, sec)) {
+			std::fprintf(stderr, "[sync-upload] %llu uploads, %llu MB, %.1f ms (slowest %.1f ms)\n",
+			             static_cast<unsigned long long>(calls.exchange(0)),
+			             static_cast<unsigned long long>(bytes.exchange(0) >> 20u),
+			             static_cast<double>(ns.exchange(0)) * 1e-6, static_cast<double>(max_ns.exchange(0)) * 1e-6);
+		}
+	}
+};
 
 // A sparse game buffer: [vaddr, vaddr + size) (clamped to the buffer) gets memory.
 void BufferCache::CommitSparse(Buffer& buffer, uint64_t vaddr, uint64_t size) {
@@ -5107,6 +5161,7 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 		    },
 		    [&]() noexcept {
 			    KYTY_PROFILER_BLOCK("Sync::Upload");
+			    const SyncUploadTimer upload_timer_ {copies, total_size};
 			    if (!sparse_pieces.empty()) {
 				    ResolveSparsePieces(buffer, sparse_pieces);
 				    const auto chunk = buffer.SparseChunkBytes();
