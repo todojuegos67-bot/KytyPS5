@@ -98,6 +98,7 @@
 #include "local/normal-why.h" // (vg1)
 #include "local/decal-tabla.h" // (decal-tabla)
 #include "local/techo-escena.h" // (techo-escena, KYTY_TECHO_ESCENA: solo prueba)
+#include "local/corte.h" // (corte, KYTY_CORTE=1: solo medida)
 #include "local/tej.h" // (tej, KYTY_TEJ F1 sombra: solo mide)
 #include "local/postnativo.h" // (postnativo, KYTY_POSTNATIVO: contador del tramo del postproceso)
 #include "local/regs-rapido.h" // (regs-rapido, KYTY_REGS_RAPIDO)
@@ -2154,6 +2155,10 @@ void GuestGpu::Enqueue(Submission submission) {
 			ParPush(ahead, submission);
 		}
 	}
+	// (corte, KYTY_CORTE=1) Puntos de reinicio de cada DCB grafica de la cola 0: solo cuenta (Corte::OnDcb).
+	if (submission.queue_id == 0 && Corte::On() && submission.type == SubmissionType::Graphics &&
+	    submission.constant_commands.empty())
+		Corte::OnDcb(submission.commands, submission.reset_processor);
 	// (tej, KYTY_TEJ F1) La sombra recibe una copia de cada envio de la cola 0 (sus ordenes copiadas aqui).
 	if (submission.queue_id == 0 && Tej::Mode() != 0)
 		Tej::OnEnqueue(submission.queue_id, submission.serial,
