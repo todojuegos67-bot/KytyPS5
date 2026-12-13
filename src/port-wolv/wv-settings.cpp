@@ -470,7 +470,7 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 		arg(pct(s.pad_volume, 50));
 		// Volumen del juego: gain on the game's main audio ports with a soft limiter (audio.cpp MainGain).
 		arg("--audio-gain");
-		arg(std::to_string(s.game_volume.empty() ? 150 : std::clamp(std::atoi(s.game_volume.c_str()), 100, 300)));
+		arg(std::to_string(s.game_volume.empty() ? 100 : std::clamp(std::atoi(s.game_volume.c_str()), 0, 300)));
 	}
 	env("KYTY_WOLV_PAD_TYPE", s.pad_type);
 	// (kbm) keyboard / mouse play (hostInput.cpp): on / off, mouse speed, vertical invert, the user's keys.
@@ -715,7 +715,7 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	str("teclas", &s->keymap);
 	str("volumen_juego", &s->game_volume);
 	{
-		const int v = s->game_volume.empty() ? 150 : std::clamp(std::atoi(s->game_volume.c_str()), 100, 300);
+		const int v = s->game_volume.empty() ? 100 : std::clamp(std::atoi(s->game_volume.c_str()), 0, 300);
 		s->game_volume = std::to_string(v - v % 5);
 	}
 	str("extra", &s->extra);

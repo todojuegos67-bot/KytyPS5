@@ -137,7 +137,7 @@ struct Settings {
 	std::string mouse_sens = "100";      // sensibilidad_raton: KYTY_WOLV_MOUSE_SENS (20..300 %)
 	std::string mouse_invert = "0";      // invertir_raton: KYTY_WOLV_MOUSE_INVERT (vertical axis)
 	std::string keymap;                  // teclas: KYTY_WOLV_KEYMAP ("Accion=Tecla;..." over InputDevice::kDefaultMap)
-	std::string game_volume = "150";     // volumen_juego: --audio-gain (100..300 %, slider in steps of 5)
+	std::string game_volume = "100";     // volumen_juego: --audio-gain (0..300 %, 100 = 0 dB, slider in steps of 5)
 	// [Avanzado]
 	std::string extra;                   // KEY=VALUE;KEY=VALUE environment switches
 	std::string extra_args;              // more emulator arguments, separated by spaces

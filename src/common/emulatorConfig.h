@@ -50,7 +50,7 @@ struct ConfigOptions {
 	std::optional<ControllerColor> controller_color;
 	uint32_t               controller_speaker_volume      = 50;
 	uint32_t               controller_vibration_intensity = 100;
-	uint32_t               audio_gain_percent             = 100; // --audio-gain: main audio out ports (100..300)
+	uint32_t               audio_gain_percent             = 100; // --audio-gain: main audio out ports (0..300, 100 = 0 dB)
 	PresentMode            present_mode                = PresentMode::Mailbox;
 	int32_t                gpu_index                   = -1;
 	bool                   fullscreen_enabled          = false;
