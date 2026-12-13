@@ -3200,6 +3200,12 @@ bool GuestGpu::Process(Submission& submission) {
 				const uint64_t spec_serial = uint64_t {submission.queue_id} << 48u | submission.serial;
 				const bool     envio3      = Envio3::Mode() != 0;
 				const auto     hand        = [&](bool continuation) {
+					// (nat1) Interruptor en vivo para ventanas de KYTY_CONVAR_AB: si alguna ventana nombra
+					// KYTY_TRADUCCION_MT_AB, en las ventanas con 0 no se entrega nada a Acb2 (traduccion de siempre).
+					if (!Envio2::AbAllows()) {
+						Envio2::Add(Envio2::g_totals.ab_off);
+						return false;
+					}
 					if (!m_acb_spec->Hand(spec_serial, cp, submission.commands, submission.command_execution)) return false;
 					submission.envio2_handed = true;
 					submission.envio3_cont   = continuation;
@@ -3464,8 +3470,14 @@ bool CommandProcessor::OrdenAcbBarrera() {
 	if (Envio3::Mode() != 1 || Envio2::Mode() != 1) return false;
 	if (!g_gpu_thread || g_gpu_state == nullptr || g_current_execution == nullptr || m_state_only) return false;
 	// (Not in a translation elsewhere, nor in the commit of a handed one: its holes' labels are its own, in its order.)
-	if (Spec::Current() != nullptr || Envio2::t_commit_acb || Envio2::t_acb2) return false;
+	if (Envio2::t_commit_acb || Envio2::t_acb2) return false;
 	auto* acb = g_gpu_state->m_acb_spec.get();
+	if (Spec::Current() != nullptr) {
+		// (nat1) Un efecto visible para la CPU aplicado por otra traduccion (modo 4) con un ACB entregado sin confirmar:
+		// orden distinto del de un solo hilo. Debe ser 0 (modo 4 apagado con KYTY_TRADUCCION_MT).
+		if (acb != nullptr && acb->Uncommitted()) Envio2::Add(Envio2::g_totals.order_violations);
+		return false;
+	}
 	if (acb == nullptr || !acb->Uncommitted()) {
 		g_gpu_state->m_orden_barrera = false;
 		return false;

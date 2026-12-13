@@ -16,6 +16,8 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "ab-interruptores.h"
+
 namespace Envio2 {
 
 inline uint32_t Mode() {
@@ -67,9 +69,23 @@ struct Totals {
 	// COPY/DMA_DATA, flip) de otra cola no se escribe mientras haya un envio de computo entregado a Acb2 sin confirmar.
 	std::atomic<uint64_t> barreras {0};      // paquetes de etiqueta retenidos hasta confirmar el ACB (el render espera alli)
 	std::atomic<uint64_t> saltos {0};        // confirmaciones no esperadas: el ACB aun traducia y la cola grafica siguio
-	std::atomic<uint64_t> forzado_barrera {0}; // esperas forzadas pedidas por una barrera (consumo real de un resultado)
+	std::atomic<uint64_t> forzado_barrera {0}; // esperas forzadas pedidas por una barrera (consumo real de un resultado)	// (nat1) Efectos visibles para la CPU fuera del orden de un solo hilo (deben ser 0) y envios no entregados porque la
+	// ventana de KYTY_CONVAR_AB tiene KYTY_TRADUCCION_MT_AB=0.
+	std::atomic<uint64_t> order_violations {0};
+	std::atomic<uint64_t> ab_off {0};
 };
 inline Totals g_totals;
+
+// (nat1) Interruptor en vivo: sin ninguna ventana de KYTY_CONVAR_AB que nombre KYTY_TRADUCCION_MT_AB, siempre se
+// entrega (lo que diga KYTY_TRADUCCION_MT); si alguna lo nombra, solo en las ventanas donde vale distinto de 0.
+inline bool AbAllows() {
+	static std::atomic<int>* cache = nullptr;
+	if (cache == nullptr) {
+		if (!AbInterruptores::g_ready.load(std::memory_order_acquire)) return true;
+		cache = AbInterruptores::Slot("KYTY_TRADUCCION_MT_AB");
+	}
+	return cache == &AbInterruptores::g_zero || cache->load(std::memory_order_relaxed) != 0;
+}
 
 // (traduccion-mt2) Hilo Kyty.Acb2: el que espera el mismo a las etiquetas de la CPU.
 inline thread_local bool t_acb2 = false;
@@ -149,6 +165,10 @@ inline double NoteFrame() {
 	std::printf("[orden-acb] barreras (etiqueta de otra cola retenida hasta confirmar el ACB) %.1f/f; confirmaciones no "
 	            "esperadas (la cola grafica siguio) %.1f/f; esperas forzadas por barrera %.1f/f de %.1f/f\n",
 	            per(take(g_totals.barreras)), per(take(g_totals.saltos)), per(take(g_totals.forzado_barrera)), per(forced));
+	std::printf("[nat1] violaciones de orden de etiquetas %llu (deben ser 0); ventana %s (no entregados por la ventana "
+	            "%.1f/f); render ahorrado (traducido fuera - espera forzada) %.2f ms/f, hilo de computo %.2f ms/f\n",
+	            static_cast<unsigned long long>(take(g_totals.order_violations)), AbAllows() ? "MT" : "serie",
+	            per(take(g_totals.ab_off)), ms(acb2_ns) - ms(forced_n), ms(acb2_ns));
 	std::fflush(stdout);
 	return f;
 }
