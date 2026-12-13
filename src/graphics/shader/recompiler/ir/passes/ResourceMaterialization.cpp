@@ -2756,6 +2756,30 @@ bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRuntime& run
 					}
 					if (ok && sized) {
 						value.dwords[2] = GpuSizedRecords(value.dwords[1], base.written);
+						// KYTY_BVH_SORT_KB (diagnostico, apagado): cota de los buferes leidos de la
+						// ordenacion de claves del BVH de PSR (18cee445, d5ce21b1, 45d596b9). Su
+						// cuenta la lee el shader de memoria (buffer_load, num_records=1), no del
+						// SRT plano: queda la cota fija de 256 KB = 16384 claves de 16 bytes, y en
+						// escenas grandes las claves de mas se leen como 0 (orden roto -> LBVH con
+						// padres en ciclo).
+						if (static const uint64_t bvh_kb = [] {
+							    const char* v = std::getenv("KYTY_BVH_SORT_KB");
+							    return v != nullptr ? std::strtoull(v, nullptr, 10) : 0ull;
+						    }();
+						    bvh_kb != 0 && !base.written &&
+						    (program.shader_hash == 0x18cee445972cd5deull ||
+						     (program.shader_hash >> 32u) == 0xd5ce21b1u ||
+						     program.shader_hash == 0x45d596b956684928ull)) {
+							const uint32_t st = (value.dwords[1] >> 16u) & 0x3fffu;
+							const uint64_t b  = bvh_kb * 1024ull;
+							value.dwords[2]   = static_cast<uint32_t>(st != 0u ? b / st : b);
+							static std::atomic<uint32_t> once {0};
+							if (once.fetch_add(1, std::memory_order_relaxed) < 8) {
+								std::fprintf(stderr, "[bvh-sort] %016llx buffer %u cota %u registros (stride %u)\n",
+								             static_cast<unsigned long long>(program.shader_hash), i,
+								             value.dwords[2], st);
+							}
+						}
 						if (gpu_records_flat != BufferResource::NoGpuRecords) {
 							value.dwords[2] = LearnedRecords(program.shader_hash, i, gpu_records_flat,
 							                                 gpu_records_add_flat, gpu_records_add,
