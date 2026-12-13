@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 
@@ -976,6 +977,25 @@ void EmitAtomicMemoryBarrier(EmitterState& state, IR::ResourceKind kind) {
 	}();
 	state.builder.AddFunction(spv::OpMemoryBarrier, ConstantU32(state, scope),
 	                          ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | memory));
+}
+
+static bool AtomicFenceForced() {
+	static const bool forced = [] {
+		const char* value = std::getenv("KYTY_ATOMIC_FENCE");
+		return value != nullptr && value[0] == '1';
+	}();
+	return forced;
+}
+
+void EmitAtomicMemoryBarrierIfOrdered(EmitterState& state, const IR::Inst& inst,
+                                      IR::ResourceKind kind) {
+	const bool unordered = (kind == IR::ResourceKind::Buffer || kind == IR::ResourceKind::Image) &&
+	                       !inst.HasUses() && !state.requirements.subgroup_barrier &&
+	                       !AtomicFenceForced() &&
+	                       state.program.rt_role == IR::RtRole::None; // ray tracing untouched
+	if (!unordered) {
+		EmitAtomicMemoryBarrier(state, kind);
+	}
 }
 
 namespace {

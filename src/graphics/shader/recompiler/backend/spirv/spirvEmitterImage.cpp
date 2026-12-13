@@ -2318,7 +2318,7 @@ static void EmitImageOperation(ValueEmitContext& ctx, const IR::Inst& inst) {
 				                               });
 			           }
 			           const auto old = EmitAtomicOperation(ctx, inst, pointer, spv::ScopeDevice);
-			           EmitAtomicMemoryBarrier(state, IR::ResourceKind::Image);
+			           EmitAtomicMemoryBarrierIfOrdered(state, inst, IR::ResourceKind::Image);
 			           return old;
 		           }));
 		return;

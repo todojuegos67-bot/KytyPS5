@@ -1863,7 +1863,7 @@ uint32_t EmitAtomic32(ValueEmitContext& ctx, const IR::Inst& inst) {
 		const auto scope =
 		    mem.kind == IR::ResourceKind::Lds ? LdsMemoryScope(ctx.state) : spv::ScopeDevice;
 		const auto old = EmitAtomicOperation(ctx, inst, pointer, scope);
-		EmitAtomicMemoryBarrier(ctx.state, mem.kind);
+		EmitAtomicMemoryBarrierIfOrdered(ctx.state, inst, mem.kind);
 		return old;
 	});
 }
@@ -1884,7 +1884,7 @@ uint32_t EmitBufferAtomic64(ValueEmitContext& ctx, const IR::Inst& inst) {
 			        const auto pointer = EmitStorageBufferElementPointer(
 			            state, resource, index, TypeStorageBufferElementPointer(state, 64));
 			        const auto old = EmitAtomicOperation(ctx, inst, pointer, spv::ScopeDevice);
-			        EmitAtomicMemoryBarrier(state, mem.kind);
+			        EmitAtomicMemoryBarrierIfOrdered(state, inst, mem.kind);
 			        return old;
 		        });
 	    });
