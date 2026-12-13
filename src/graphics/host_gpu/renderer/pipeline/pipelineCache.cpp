@@ -8747,7 +8747,21 @@ PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
 		                     .ready      = ready});
 		m_cs_wake.notify_one();
 		const ForegroundWaitScope foreground_(Libs::Graphics::GuestGpu::IsGpuThread());
-		if (!m_cs_done.wait_for(lock, NoStallBudget(), [&] { return ready->load(std::memory_order_acquire); })) {
+		const auto cs_wait_begin = std::chrono::steady_clock::now();
+		const bool cs_finished =
+		    m_cs_done.wait_for(lock, NoStallBudget(), [&] { return ready->load(std::memory_order_acquire); });
+		// The compute wait is part of "pipelines wait" in [long-frame]/[floor] (before 13-12 only the
+		// graphics waits were: a load frame building 144-254 pipelines hid its compute waits).
+		if (Common::FloorStats::Enabled()) {
+			auto& floor = Common::FloorStats::Get();
+			Common::FloorStats::Add(floor.pipe_wait_ns,
+			                        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+			                                                  std::chrono::steady_clock::now() - cs_wait_begin)
+			                                                  .count()));
+			Common::FloorStats::Add(floor.pipe_waits, 1);
+			Common::FloorStats::Add(floor.pipe_timeouts, cs_finished ? 0u : 1u);
+		}
+		if (!cs_finished) {
 			lock.unlock();
 			NoStallNote('C', hash, 0, "compute");
 		}
