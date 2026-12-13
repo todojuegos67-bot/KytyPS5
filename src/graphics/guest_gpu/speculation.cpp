@@ -1305,7 +1305,15 @@ void Speculation::ResolvePending(Translator& translator, uint64_t pending, uint6
 }
 
 void Speculation::Report() {
-	if ((m_whole + m_partly + m_none) % 2000 != 0) return;
+	// (par-render medida, 12-13) Antes solo cada 2000 DCB comprometidas: con KYTY_SOMBRAS_HILO=3 o ventanas A/B cortas
+	// no llegaba nunca (log 20261212-200834-824: ninguna linea "main thread ... (prepare"). Ahora tambien cada
+	// KYTY_PAR_INFORME fotogramas (300 por defecto, ~5 s) con algo comprometido.
+	static const uint64_t every = [] {
+		const char* v = std::getenv("KYTY_PAR_INFORME");
+		const long  k = v != nullptr ? std::strtol(v, nullptr, 10) : 0;
+		return k > 0 ? static_cast<uint64_t>(k) : uint64_t {300};
+	}();
+	if ((m_whole + m_partly + m_none) % 2000 != 0 && m_renderer.FrameNumber() - m_report_frame < every) return;
 	const auto print = [](const char* title, std::unordered_map<const char*, uint64_t>& counts) {
 		std::vector<std::pair<const char*, uint64_t>> sorted(counts.begin(), counts.end());
 		std::ranges::sort(sorted, [](const auto& a, const auto& b) { return a.second > b.second; });
