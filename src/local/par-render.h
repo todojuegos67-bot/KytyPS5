@@ -68,6 +68,29 @@ inline std::atomic<uint64_t> g_tramos_otros {0};
 inline std::atomic<uint64_t> g_expo_dcb {0};
 inline std::atomic<uint64_t> g_expo_trozos {0};
 
+// (par-efectos, 12-13) Video del usuario (ventana B, 60 fps): ~2 s sin la capa de efectos (fuego de antorchas, brillo del
+// alma, manchas de sangre, chispas), un fotograma suelto con ellos. Ghidra 01.007.000 (particulas): por pool, 0xa9dee0
+// borra sus contadores con un dispatch (0x1d0a900) y despues spawn/update (0x1d0ab80 = dispatch indirecto, 0x1d0a900),
+// 0xa93768/0xa965b6 ponen la base de argumentos (0x1d0b1b0) y dibujan con DRAW_INDIRECT (0x1d0b040): los argumentos los
+// escribe un dispatch de la MISMA DCB, antes del draw. Un trabajador que traduce ese draw con argumentos que la GPU aun no
+// tiene por escritos (el dispatch es un hueco, o va en un trozo anterior sin entregar) los toma de la memoria del juego
+// o del bufer viejo. KYTY_PAR_EFECTOS (encendido con KYTY_PAR_RENDER; =0 lo apaga): en un trabajador, un draw indirecto
+// despues de un dispatch de su DCB cuyos argumentos no estan escritos por la GPU es un hueco (el hilo de render lo
+// traduce en su orden, ya con el dispatch hecho). Solo en el modo 4.
+[[nodiscard]] inline bool EfectosFix() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_PAR_EFECTOS");
+		return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+	}();
+	return on;
+}
+// El primer dispatch de la DCB que traduce este trabajador y el final de la DCB (Speculation::Translate).
+inline thread_local const uint32_t* t_primer_dispatch = nullptr;
+inline thread_local const uint32_t* t_dcb_fin         = nullptr;
+// Draws indirectos de trabajador vistos tras un dispatch de su DCB, y los hechos hueco por argumentos sin escribir.
+inline std::atomic<uint64_t> g_efectos_vistos {0};
+inline std::atomic<uint64_t> g_efectos_huecos {0};
+
 // Trabajadores pedidos (0: apagado). Leido una vez.
 [[nodiscard]] inline uint32_t Workers() {
 	static const uint32_t n = [] {

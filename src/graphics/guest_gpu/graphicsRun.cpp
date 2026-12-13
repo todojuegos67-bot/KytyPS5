@@ -4757,6 +4757,20 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 				XprCapture::ObserveDraw(0);
 			}
 		}
+		// (par-efectos, local/par-render.h) A worker's indirect draw after a dispatch of its DCB, its arguments not written by
+		// the GPU yet (that dispatch a hole or in a chunk not handed yet): a hole, the render thread draws it in order.
+		if (spec != nullptr && !m_state_only && ParRender::t_primer_dispatch != nullptr && packet > ParRender::t_primer_dispatch &&
+		    packet < ParRender::t_dcb_fin &&
+		    (opcode == Pm4::IT_DRAW_INDIRECT || opcode == Pm4::IT_DRAW_INDEX_INDIRECT || opcode == Pm4::IT_DRAW_INDIRECT_MULTI ||
+		     opcode == Pm4::IT_DRAW_INDEX_INDIRECT_MULTI) &&
+		    remaining_dw >= 2 && m_draw_indirect_args_base_addr != 0) {
+			ParRender::g_efectos_vistos.fetch_add(1, std::memory_order_relaxed);
+			const uint64_t args = m_draw_indirect_args_base_addr + packet[1];
+			if (!GetGpuResources().GetBufferCache().HasGpuDirtyBytes(args, sizeof(DrawIndexedIndirectArgs))) {
+				ParRender::g_efectos_huecos.fetch_add(1, std::memory_order_relaxed);
+				return refuse("par-efectos: argumentos de un dispatch anterior de la DCB");
+			}
+		}
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
 		// Native XPR draws; on refusal the normal path stores a record, with the
 		// reads of its SRT evaluation logged until this packet completes.

@@ -87,6 +87,24 @@ static bool HoldsExposureChain(std::span<const uint32_t> commands) {
 	return false;
 }
 
+// (par-efectos) The DCB's first dispatch (local/par-render.h EfectosFix), null: none. A walk over the type-3 headers.
+static const uint32_t* FirstDispatch(std::span<const uint32_t> commands) {
+	for (size_t i = 0; i < commands.size();) {
+		const uint32_t header = commands[i];
+		switch (header >> 30u) {
+			case 3: {
+				const uint32_t op = (header >> 8u) & 0xffu;
+				if (op == Pm4::IT_DISPATCH_DIRECT || op == Pm4::IT_DISPATCH_INDIRECT) return commands.data() + i;
+				i += KYTY_PM4_LEN(header);
+				break;
+			}
+			case 2: i += 1; break;
+			default: return nullptr;
+		}
+	}
+	return nullptr;
+}
+
 // A chunk's translation stopped where the next chunk begins (Result::stop).
 static constexpr char ChunkEnd[] = "chunk end";
 
@@ -859,6 +877,14 @@ std::unique_ptr<Speculation::Result> Speculation::Translate(Translator& translat
 	LiveCensus::g_worker = Techo::On(); // (par3-medida, solo KYTY_TECHO=1)
 	try {
 		processor.BufferInit();
+		// (par-efectos) Where the DCB's dispatches begin, for its indirect draws (graphicsRun.cpp ProcessPm4).
+		struct EfectosScope {
+			EfectosScope(std::span<const uint32_t> c) {
+				ParRender::t_primer_dispatch = ParRender::EfectosFix() ? FirstDispatch(c) : nullptr;
+				ParRender::t_dcb_fin         = c.data() + c.size();
+			}
+			~EfectosScope() { ParRender::t_primer_dispatch = ParRender::t_dcb_fin = nullptr; }
+		} efectos_scope(commands);
 		for (;;) {
 			const auto processed = processor.Process(spec, commands);
 			if (r.state.refused == nullptr) {
@@ -1416,6 +1442,11 @@ void Speculation::Report() {
 		            "(ahorro del hilo de render = 'translation kept' menos commit/holes/waits de esta linea)\n",
 		            static_cast<double>(ParRender::g_tramos_sombra.exchange(0, std::memory_order_relaxed)) / frames,
 		            static_cast<double>(ParRender::g_tramos_otros.exchange(0, std::memory_order_relaxed)) / frames);
+	std::printf("[par-efectos] KYTY_PAR_EFECTOS=%d: draws indirectos de los hilos tras un dispatch de su DCB %.1f/frame, "
+	            "hechos hueco por argumentos aun sin escribir por la GPU %.1f/frame\n",
+	            ParRender::EfectosFix() ? 1 : 0,
+	            static_cast<double>(ParRender::g_efectos_vistos.exchange(0, std::memory_order_relaxed)) / frames,
+	            static_cast<double>(ParRender::g_efectos_huecos.exchange(0, std::memory_order_relaxed)) / frames);
 	std::printf("[par-expo] KYTY_PAR_EXPO=%d: DCB con la cadena de la exposicion (TAA, ComputeExposure 0x9e5570, "
 	            "R_SUPER_RESOLUTION, postproceso) traducidas en el hilo de render %.2f/frame (%.1f trozos/frame)\n",
 	            ParRender::ExposureMain() ? 1 : 0,
