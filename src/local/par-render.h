@@ -56,11 +56,11 @@ inline std::atomic<uint64_t> g_tramos_otros {0};
 // indice *(lVar5+0xd4)&3), SuperResolution 0xa52eb0 (paquete R_SUPER_RESOLUTION) y el postproceso que la lee
 // 0x9eecc0/0x9ef900/0x9e8cd0/0x9eb1d0/0x9e6520). Con KYTY_PAR_RENDER esa DCB entera la traduce el hilo de render en su
 // orden (como sin la traduccion paralela): ningun trozo de la cadena escritor -> lectores de la exposicion va a un
-// trabajador. KYTY_PAR_EXPO=0: como antes (a los trabajadores). Solo en el modo 4; sin KYTY_PAR_RENDER no cambia nada.
+// trabajador. APAGADO por defecto (12-13: el video mostro que no es la exposicion sino la capa de efectos); KYTY_PAR_EXPO=1 lo enciende para descartar. Solo en el modo 4; sin KYTY_PAR_RENDER no cambia nada.
 [[nodiscard]] inline bool ExposureMain() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_PAR_EXPO");
-		return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+		return v != nullptr && v[0] == '1' && v[1] == '\0';
 	}();
 	return on;
 }
