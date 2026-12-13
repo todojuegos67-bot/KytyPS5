@@ -426,7 +426,18 @@ bool Speculation::StatePass(const Job& job, uint64_t which) {
 	m_state->ResetDeCe();
 	m_state->SetFlip({});
 	const bool shadow_only = ParRender::ShadowOnly(); // (sombras-hilo, KYTY_SOMBRAS_HILO=3)
-	m_state->SetChunking(shadow_only ? ParRender::ShadowChunkMax : ChunkWorkSize(), shadow_only);
+	// (par-trozo, KYTY_PAR_TROZO_RAMPA=N, 8-128, in KYTY_CONVAR_AB windows; 0/off: as before) A command buffer's first
+	// chunk N draws, each next one twice the one before up to ChunkWorkSize(): the first translation of a just-pushed
+	// command buffer - the one the GPU thread catches up with and waits for - is done sooner. Where a chunk ends does
+	// not change what is translated (any KYTY_SPECULATE_CHUNK cuts the same packets the same way, in order).
+	const uint32_t full = shadow_only ? ParRender::ShadowChunkMax : ChunkWorkSize();
+	uint32_t       size = full;
+	if (!shadow_only) {
+		static std::atomic<int>* ramp_slot = nullptr; // (the state pass: one thread at a time)
+		const int ramp = AbInterruptores::Cached(ramp_slot, "KYTY_PAR_TROZO_RAMPA");
+		if (ramp > 0) size = std::min<uint32_t>(full, static_cast<uint32_t>(std::clamp(ramp, 8, 128)));
+	}
+	m_state->SetChunking(size, shadow_only);
 	// (par-expo) The DCB with the exposure chain: every chunk of it to the GPU thread, in order (local/par-render.h).
 	const bool expo_main = ParRender::ExposureMain() && HoldsExposureChain(job.commands);
 	if (expo_main) ParRender::g_expo_dcb.fetch_add(1, std::memory_order_relaxed);
@@ -467,6 +478,7 @@ bool Speculation::StatePass(const Job& job, uint64_t which) {
 		auto*      entry    = EntryOf(job.serial);
 		const bool followed = processed == Pm4ProcessResult::Complete || boundary;
 		if (entry != nullptr && which == m_pass && followed) {
+			if (boundary && size < full) ++m_ramp_chunks; // (par-trozo)
 			entry->pass = which;
 			entry->chunks.push_back(std::move(chunk));
 			m_ahead_wake.notify_all();
@@ -478,6 +490,7 @@ bool Speculation::StatePass(const Job& job, uint64_t which) {
 			m_state->SetChunking(0);
 			return followed && entry != nullptr;
 		}
+		if (size < full) m_state->SetChunkEvery(size = std::min(full, size * 2)); // (par-trozo)
 	}
 }
 
@@ -696,6 +709,7 @@ Speculation::Outcome Speculation::CommitReady(CommandProcessor& cp, const Job& j
 				const auto waited = NowNs();
 				m_ahead_wake.wait(lock, [&] { return !translating(); });
 				m_wait_ns += NowNs() - waited;
+				if (chunk == 0) ++m_waits_first, m_wait_first_ns += NowNs() - waited; // (par-trozo)
 				continue;
 			}
 			// (espera-pase, KYTY_PAR_ESPERA_PASE: local/espera-pase.h) Not cut by the state pass yet, the pass on this
@@ -1440,6 +1454,13 @@ void Speculation::Report() {
 	            static_cast<double>(m_ep_chunk) / frames, static_cast<double>(m_ep_waits) / frames, ms(m_ep_wait_ns),
 	            static_cast<double>(m_ep_hits) / frames, static_cast<double>(m_ep_timeouts) / frames);
 	m_ep_tail = m_ep_chunk = m_ep_waits = m_ep_hits = m_ep_timeouts = m_ep_wait_ns = m_ep_normal_ns = 0;
+	// (par-trozo) Of the waits, those for a command buffer's first chunk (count/frame, ms/frame), and the chunks the
+	// KYTY_PAR_TROZO_RAMPA ramp cut short (per frame).
+	std::printf("[par-trozo] esperas al primer trozo %.1f/frame %.2f ms de %.1f/frame %.2f ms; trozos cortos de la rampa "
+	            "%.1f/frame\n",
+	            static_cast<double>(m_waits_first) / frames, ms(m_wait_first_ns),
+	            static_cast<double>(m_waits_for_ahead) / frames, ms(m_wait_ns), static_cast<double>(m_ramp_chunks) / frames);
+	m_waits_first = m_wait_first_ns = m_ramp_chunks = 0;
 	if (ParRender::ShadowOnly()) // (sombras-hilo, KYTY_SOMBRAS_HILO=3)
 		std::printf("[sombras-hilo] tramos solo-profundidad a los hilos %.1f/frame, tramos del hilo de render %.1f/frame "
 		            "(ahorro del hilo de render = 'translation kept' menos commit/holes/waits de esta linea)\n",

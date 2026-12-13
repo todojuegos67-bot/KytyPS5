@@ -340,6 +340,8 @@ private:
 	Spec::State*                      m_pass_record = nullptr; // the record the state pass fills
 	std::vector<std::pair<uint64_t, std::unique_ptr<Spec::State>>> m_retired_records; // (when: m_clock)
 	uint64_t                          m_waits_for_ahead = 0, m_ahead_misses = 0; // (the report's)
+	// (par-trozo) The report's: waits for a command buffer's first chunk (count, ns), chunks the ramp cut short.
+	uint64_t                          m_waits_first = 0, m_wait_first_ns = 0, m_ramp_chunks = 0;
 	uint64_t                          m_blind = 0, m_stopped = 0, m_blind_stopped = 0; // (the report's)
 	// (The report's: the GPU thread's time waiting for a translation; from a push to its translation's start; the
 	// translations by duration: < 0.5, 1, 2, 4, 8 ms and longer, and the longest.)

@@ -97,6 +97,10 @@ public:
 	// (no colour target written, depth written); a depth-only chunk is cut every `every` draws, the others are not.
 	// The class of the chunk the pass just passed (1: depth-only draws, 0: other or no draw).
 	[[nodiscard]] uint32_t ChunkClass() const noexcept { return m_chunk_class; }
+	// (par-trozo, KYTY_PAR_TROZO_RAMPA) A chunking pass's size from its next chunk on (0 / not chunking: unchanged).
+	void SetChunkEvery(uint32_t every) noexcept {
+		if (m_chunk_every != 0 && every != 0) m_chunk_every = every;
+	}
 	[[nodiscard]] bool        TakeBoundary() noexcept { return std::exchange(m_at_boundary, false); }
 	void                      SetStopAt(const Pm4Execution* at) noexcept { m_stop_at = at; }
 	[[nodiscard]] bool        TakeStopReached() noexcept { return std::exchange(m_stop_reached, false); }
