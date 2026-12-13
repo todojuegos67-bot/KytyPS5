@@ -2327,6 +2327,19 @@ void GplWarmLoad() {
 	std::fflush(stdout);
 }
 
+// v447a: KYTY_GPL_WARM_KEEP=1 (opt-in): the warm-up also makes, at every start, the stage
+// libraries of permutations warmed at an earlier start (driver-cache hits, ~0.3 ms each on the
+// low-priority warm threads) and keeps them in the shared library map (as the prefetch does), so a
+// scene's first entry only links, as its second entry does. Costs RAM (one library per listed
+// vertex/mesh/pixel permutation); nothing the GPU sees changes (same libraries, same keys).
+bool GplWarmKeepAll() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_GPL_WARM_KEEP");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
+}
+
 // The precompile replay asks per graphics permutation whether its library is to be warmed.
 bool GplWarmWanted(ShaderType stage, std::span<const uint8_t> key) {
 	if (stage == ShaderType::Compute) {
@@ -2343,6 +2356,9 @@ bool GplWarmWanted(ShaderType stage, std::span<const uint8_t> key) {
 	const auto id = GplWarmId(key);
 	if (g_poison.contains(id)) {
 		return false;
+	}
+	if (GplWarmKeepAll() && stage != ShaderType::Compute) {
+		return true; // v447a: made again and kept (GplWarmKeepAll)
 	}
 	// v438zk: a pixel permutation is also wanted while its plain-buffer twin has not been looked
 	// at (GplWarmTwinId): the records warmed before v438zk are read once more, for the twin only.
@@ -2390,10 +2406,11 @@ bool GplWarmLibraryNow(ShaderType stage, std::span<const uint32_t> spirv,
 	if (stage == ShaderType::Compute) {
 		return ComputeWarmPipeline(*g_warm_graphics, g_warm_main_cache, spirv, program);
 	}
-	bool made = true;
-	if (own) {
+	bool       made = true;
+	const bool keep = GplWarmKeepAll(); // v447a
+	if (own || keep) {
 		bool miss = false;
-		made      = GplWarmLibrary(*g_warm_graphics, g_warm_cache, stage, spirv, program, false, &miss);
+		made      = GplWarmLibrary(*g_warm_graphics, g_warm_cache, stage, spirv, program, keep, &miss);
 		if (made && miss) {
 			g_warm_fresh.fetch_add(1, std::memory_order_relaxed);
 		}
@@ -2401,7 +2418,7 @@ bool GplWarmLibraryNow(ShaderType stage, std::span<const uint32_t> spirv,
 		g_warm_twin_records.fetch_add(1, std::memory_order_relaxed);
 	}
 	if (made) {
-		GplWarmTwinLibrary(stage, spirv, program, false);
+		GplWarmTwinLibrary(stage, spirv, program, keep);
 	}
 	return made;
 }
