@@ -14,6 +14,7 @@
 #include "native/native-render.h"
 #include "native/pass-cut.h"
 #include "native/pass-registry.h"
+#include "native/pase-mapa.h"
 
 #include "local/live-counters.h"
 #include "local/pathtrace.h"
@@ -30,6 +31,7 @@
 #include <vector>
 
 namespace NativeRender {
+static_assert(MaxPasses < PaseMapa::Out, "pase-mapa: ids de pasada");
 namespace {
 
 // ---- the bytes this relies on (01.007.000; FNV-1a 64, as port2.h) ----
@@ -223,6 +225,23 @@ void Report(GpuState& g, int64_t now) {
 		std::printf("[f5] fuera cola=%u excl=%.3f ms/frame draws=%.1f dispatches=%.1f esperas=%.2f /frame\n", q,
 		            static_cast<double>(a.excl_ns) / 1e6 / frames, static_cast<double>(a.draws) / frames,
 		            static_cast<double>(a.dispatches) / frames, static_cast<double>(a.waits) / frames);
+	}
+	if (PaseMapa::On()) { // (pase-mapa)
+		struct Fig {
+			double ms, draws, disp, waits;
+		};
+		PaseMapa::Report(frames, n, [](uint32_t id) { return PassRegistry::Name(id); }, [&](uint32_t id) {
+			if (id >= MaxPasses) { // the "outside" row: every queue's time outside passes
+				Fig f {0, 0, 0, 0};
+				for (const auto& o: g.outside)
+					f.ms += static_cast<double>(o.excl_ns) / 1e6 / frames, f.draws += static_cast<double>(o.draws) / frames,
+					    f.disp += static_cast<double>(o.dispatches) / frames, f.waits += static_cast<double>(o.waits) / frames;
+				return f;
+			}
+			const Acc& a = g.pass[id];
+			return Fig {static_cast<double>(a.excl_ns) / 1e6 / frames, static_cast<double>(a.draws) / frames,
+			            static_cast<double>(a.dispatches) / frames, static_cast<double>(a.waits) / frames};
+		});
 	}
 	if (!g.order.empty()) {
 		std::string line = "[f5] orden (1 frame; id:cola, + inicio, - fin):";
@@ -423,6 +442,7 @@ void SliceBeginSlow(uint32_t queue_id) {
 	}
 	if (g.thread != std::this_thread::get_id()) return;
 	g.queue    = static_cast<int32_t>(QueueIndex(queue_id));
+	if (PaseMapa::On()) PaseMapa::SliceBegin(static_cast<uint32_t>(g.queue)); // (pase-mapa)
 	g.last_ns  = NowNs();
 	g.last_pm4 = ReadPm4();
 }
@@ -467,7 +487,8 @@ bool ReadWalkOn() noexcept {
 		            "encendida (sus copias cuestan en las dos ventanas por igual, pero no son el juego). Usa uno por sesion\n");
 		std::fflush(stdout);
 	}
-	return techo || verify;
+	if (PaseMapa::On()) PaseMapa::Init(); // (pase-mapa: the walk hook, measurement only)
+	return techo || verify || PaseMapa::On();
 }
 
 uint32_t WalkPacketSlow(uint32_t opcode, const uint32_t* packet, uint32_t remaining_dw, const uint32_t* buffer,
@@ -487,6 +508,8 @@ uint32_t WalkPacketSlow(uint32_t opcode, const uint32_t* packet, uint32_t remain
 	const uint32_t header = packet[0];
 	const uint32_t len    = header == 0x80000000u ? 1u : ((header >> 16u) & 0x3fffu) + 2u;
 	if (Verify::Configured() && (header >> 30u) == 3u && len <= remaining_dw) Verify::Packet(opcode, packet, len, buffer);
+	if (PaseMapa::On() && (header >> 30u) == 3u && len <= remaining_dw) // (pase-mapa)
+		PaseMapa::Packet(static_cast<uint32_t>(g.queue), qs.depth > 0 ? qs.stack[qs.depth - 1].id : NoPass, opcode, packet, len);
 	if (qs.depth == 0 || !Techo::Configured()) return 0;
 	// Only a whole type-3 packet that fits is passed over.
 	if ((header >> 30u) != 3u || len > remaining_dw) return 0;
