@@ -247,6 +247,10 @@ struct EmitterState {
 	DescriptorVariable         sampler_variable;
 	uint32_t                   main_func                             = 0;
 	uint32_t                   mesh_guest_func                       = 0;
+	// POPS with the fragment interlock: the guest code is this function (it returns whether the
+	// pixel stays: the valid mask); main begins the interlock, calls it, ends the interlock once,
+	// then kills. One Begin/End pair in main's only block: uniform control flow, exactly once.
+	uint32_t                   pops_body_func                        = 0;
 	uint32_t                   mesh_allocation                       = 0;
 	uint32_t                   mesh_primitive_data                   = 0;
 	uint32_t                   mesh_primitives                       = 0;

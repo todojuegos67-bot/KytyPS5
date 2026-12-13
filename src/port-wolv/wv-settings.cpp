@@ -47,8 +47,13 @@ static const std::pair<const char*, const char*> kFixedEnv[] = {
 // invocaciones -> TDR. Tope 4096: con 1048576 cada ola atrapada son ~1 s de cargas dependientes (TDR igual).
 // 13/12: a27b, 1ca1 y 48ba recorren el mismo arbol (subir al padre / refit) y tambien entran en bucle con
 // un arbol con ciclos (diag-d9f3.log: a27b salto 13 veces; cuelgue 13/12 18:15 con solo d9f3 con tope).
+// 2464e975d88b7f15 (PS POPS, draw fc94abf5, sospechoso del cuelgue 1440p t=222 s de medir-gpu.log): busca en una
+// rampa "for (i = 0; i < s39; i++) if (key[s38 + i] >= t) break" (s39 = n.o de claves, de un bufer de constantes;
+// clave u16/65536, t en [0,1]); con s39 basura son hasta 2^31 cargas dependientes por pixel -> TDR. Cada vuelta son
+// 2 decisiones de salida (+ <= 16 del bucle de bits del POPS packer): tope 4096 = ~2000 claves, ninguna rampa real
+// se acerca (mismo resultado visual).
 static const char* const kLoopGuardHashes =
-    "35bc2895dbbfa229,d9f329a98753dc74,a27bb60b3a21db3c,1ca15ea9516b599e,48ba2226632e8209";
+    "35bc2895dbbfa229,d9f329a98753dc74,a27bb60b3a21db3c,1ca15ea9516b599e,48ba2226632e8209,2464e975d88b7f15";
 static const char* const kLoopGuardLimit  = "4096/35bc2895dbbfa229:256";
 
 // Reescalador -> --trinity --pssr-upscaler <v> (+ --dlss-folder / --fsr-folder <exe>\<folder>).
