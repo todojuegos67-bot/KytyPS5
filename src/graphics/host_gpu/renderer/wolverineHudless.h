@@ -37,10 +37,11 @@ void PopMarker();
 // pipeline bound). `dispatch` records the same dispatch again (the HUD-less merge).
 void BeforeDispatch(CommandBuffer& buffer, uint64_t hash, std::span<const ShaderRecompiler::IR::ImageResource> resources,
                     std::span<const TextureBinding> images, const std::function<void()>& dispatch);
-// Presenter, as a flip is copied from the guest surface at `address`: the HUD-less copy taken of it since its last
-// flip goes into `into` (raw copy, made `format` and the copy's size). False when there is none.
+// Presenter, as a flip is copied from the guest surface at `address` into `frame`: the HUD-less copy made in the same
+// guest frame as that flip goes into `into` (raw copy, made `format` and the copy's size). False when there is none.
+// Every 5 s it also reads back HUD zones of `into` and `frame` for the "[fg] hudless verif" log line.
 [[nodiscard]] bool TakeFor(CommandRecorder command, GraphicContext& graphics, uint64_t address, vk::Format format,
-                           VulkanImage& into);
+                           VulkanImage& into, VulkanImage& frame);
 
 // Makes `image` a 2D colour image of that size, format and usage (again when they differ). With `scheduler`, an image
 // replaced goes once the GPU is past the work recorded so far, which may still read it; without, at once.

@@ -6,6 +6,7 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/sync.h"
 #include "graphics/host_gpu/renderer/upscaler/dlssg.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
@@ -16,6 +17,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <string>
 
 namespace Libs::Graphics::WolverineHudless {
 
@@ -27,8 +29,11 @@ constexpr uint32_t MinWidth          = 1280;
 
 struct Capture {
 	VulkanImage image;
-	bool        fresh = false; // taken since the buffer's last flip
+	// Guest flip count (Sync::GuestFlipCount, recording order) of the frame this copy was made in; ~0: none.
+	uint64_t flip = ~uint64_t {0};
 };
+// Per flip buffer: the guest flip count of the last frame whose merge wrote it (made a copy or not).
+std::map<uint64_t, uint64_t> g_last_write;
 
 std::mutex                  g_mutex;
 std::map<uint64_t, Capture> g_captures; // by the flip buffer's guest address
@@ -37,7 +42,7 @@ bool                        g_logged      = false;
 thread_local bool           t_in_merge    = false;
 std::atomic<int>            g_ui_depth {0};     // inside "UIViewComposite" (depth of markers below it + 1)
 std::atomic<bool>           g_ui_done {false};  // this scope's first merge already has its copy
-std::atomic<uint64_t>       g_taken {0}, g_made {0};
+std::atomic<uint64_t>       g_taken {0}, g_made {0}, g_stale {0};
 std::chrono::steady_clock::time_point g_window {};
 // The game's flip buffers (guest addresses), as the presenter copies them (TakeFor). The retail game sends no pass
 // markers and the merge's hash differs from build to build, so the merge is found by what it does: one compute
@@ -93,6 +98,129 @@ void Copy(CommandRecorder command, vk::Image source, VulkanImage& destination) {
 	copy.extent         = destination.extent;
 	command.copyImage(source, vk::ImageLayout::eTransferSrcOptimal, destination.image,
 	                  vk::ImageLayout::eTransferDstOptimal, 1, &copy);
+}
+
+// Check (one probe per 5 s window): five 128x128 zones (the four corners, where the HUD sits, and the centre) of the
+// HUD-less image and of the frame it goes with, read back the next window (the GPU is long past them by then).
+// Where the HUD is drawn they must differ; elsewhere they must be equal. All equal: the copy holds the HUD.
+// All different: another frame or another format.
+constexpr uint32_t ProbeSize  = 128;
+constexpr uint32_t ProbeZones = 5;
+struct Probe {
+	VkBuffer      buffer     = VK_NULL_HANDLE;
+	VmaAllocation allocation = nullptr;
+	void*         mapped     = nullptr;
+	bool          pending    = false;
+};
+Probe            g_probe;
+GraphicContext*  g_graphics_for_probe = nullptr;
+
+bool FourBytes(vk::Format format) {
+	switch (format) {
+		case vk::Format::eR8G8B8A8Unorm:
+		case vk::Format::eR8G8B8A8Srgb:
+		case vk::Format::eB8G8R8A8Unorm:
+		case vk::Format::eB8G8R8A8Srgb:
+		case vk::Format::eA2B10G10R10UnormPack32:
+		case vk::Format::eA2R10G10B10UnormPack32: return true;
+		default: return false;
+	}
+}
+
+void ProbeOffsets(vk::Extent2D extent, vk::Offset3D (&offsets)[ProbeZones]) {
+	const int32_t w = static_cast<int32_t>(extent.width), h = static_cast<int32_t>(extent.height);
+	const int32_t m = 48, p = static_cast<int32_t>(ProbeSize);
+	offsets[0] = {m, m, 0};
+	offsets[1] = {w - m - p, m, 0};
+	offsets[2] = {m, h - m - p, 0};
+	offsets[3] = {w - m - p, h - m - p, 0};
+	offsets[4] = {(w - p) / 2, (h - p) / 2, 0};
+}
+
+void ProbeRead() {
+	if (!g_probe.pending) {
+		return;
+	}
+	g_probe.pending = false;
+	auto*          graphics = g_graphics_for_probe;
+	vmaInvalidateAllocation(graphics->allocator, g_probe.allocation, 0, VK_WHOLE_SIZE);
+	const auto*    texels   = static_cast<const uint32_t*>(g_probe.mapped);
+	const size_t   zone     = static_cast<size_t>(ProbeSize) * ProbeSize;
+	std::string    zones;
+	uint32_t       sum_h = 2166136261u, sum_b = 2166136261u;
+	static const char* const names[ProbeZones] = {"sup-izq", "sup-der", "inf-izq", "inf-der", "centro"};
+	for (uint32_t z = 0; z < ProbeZones; ++z) {
+		const uint32_t* h = texels + z * zone;                // HUD-less
+		const uint32_t* b = texels + (ProbeZones + z) * zone; // frame (with HUD)
+		size_t          differ = 0;
+		for (size_t i = 0; i < zone; ++i) {
+			// RGB only (the alpha is whatever the game left).
+			const uint32_t hv = h[i] & 0x00ffffffu, bv = b[i] & 0x00ffffffu;
+			differ += hv != bv ? 1 : 0;
+			sum_h = (sum_h ^ hv) * 16777619u;
+			sum_b = (sum_b ^ bv) * 16777619u;
+		}
+		zones += fmt::format(" {} {:.1f}%", names[z], 100.0 * static_cast<double>(differ) / static_cast<double>(zone));
+	}
+	Log::WriteToConsoleAndLog(fmt::format("[fg] hudless verif: pixeles sin HUD distintos del fotograma:{}; suma sin HUD "
+	                                      "{:08x}, fotograma {:08x} ({})\n",
+	                                      zones, sum_h, sum_b, sum_h != sum_b ? "distintas, bien" : "IGUALES: lleva el HUD"));
+}
+
+void ProbeRecord(CommandRecorder command, GraphicContext& graphics, VulkanImage& hudless, VulkanImage& frame) {
+	if (g_probe.pending || hudless.format != frame.format || !FourBytes(frame.format) ||
+	    hudless.extent.width != frame.extent.width || hudless.extent.height != frame.extent.height ||
+	    frame.extent.width < 2 * ProbeSize + 96 || frame.extent.height < 2 * ProbeSize + 96) {
+		return;
+	}
+	if (g_probe.buffer == VK_NULL_HANDLE) {
+		vk::BufferCreateInfo create {};
+		create.size  = static_cast<vk::DeviceSize>(ProbeSize) * ProbeSize * 4u * ProbeZones * 2u;
+		create.usage = vk::BufferUsageFlagBits::eTransferDst;
+		VmaAllocationCreateInfo allocate {};
+		allocate.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+		allocate.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+		VmaAllocationInfo info {};
+		const auto        raw = static_cast<VkBufferCreateInfo>(create);
+		if (vmaCreateBuffer(graphics.allocator, &raw, &allocate, &g_probe.buffer, &g_probe.allocation, &info) !=
+		    VK_SUCCESS) {
+			g_probe.buffer = VK_NULL_HANDLE;
+			return;
+		}
+		g_probe.mapped       = info.pMappedData;
+		g_graphics_for_probe = &graphics;
+	}
+	vk::Offset3D offsets[ProbeZones];
+	ProbeOffsets({frame.extent.width, frame.extent.height}, offsets);
+	Transit(command, hudless, vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead);
+	Transit(command, frame, vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead);
+	vk::BufferImageCopy copies[ProbeZones];
+	for (int which = 0; which < 2; ++which) {
+		for (uint32_t z = 0; z < ProbeZones; ++z) {
+			auto& c             = copies[z];
+			c                   = vk::BufferImageCopy {};
+			c.bufferOffset      = (static_cast<vk::DeviceSize>(which) * ProbeZones + z) * ProbeSize * ProbeSize * 4u;
+			c.imageSubresource  = vk::ImageSubresourceLayers {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+			c.imageOffset       = offsets[z];
+			c.imageExtent       = vk::Extent3D {ProbeSize, ProbeSize, 1};
+		}
+		command.copyImageToBuffer(which == 0 ? hudless.image : frame.image, vk::ImageLayout::eTransferSrcOptimal,
+		                          vk::Buffer(g_probe.buffer), ProbeZones, copies);
+	}
+	vk::BufferMemoryBarrier2 to_host {};
+	to_host.srcStageMask        = vk::PipelineStageFlagBits2::eTransfer;
+	to_host.srcAccessMask       = vk::AccessFlagBits2::eTransferWrite;
+	to_host.dstStageMask        = vk::PipelineStageFlagBits2::eHost;
+	to_host.dstAccessMask       = vk::AccessFlagBits2::eHostRead;
+	to_host.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	to_host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	to_host.buffer              = vk::Buffer(g_probe.buffer);
+	to_host.size                = VK_WHOLE_SIZE;
+	vk::DependencyInfo dependency {};
+	dependency.bufferMemoryBarrierCount = 1;
+	dependency.pBufferMemoryBarriers    = &to_host;
+	command.pipelineBarrier2(dependency);
+	g_probe.pending = true;
 }
 
 } // namespace
@@ -206,9 +334,6 @@ void BeforeDispatch(CommandBuffer& buffer, uint64_t hash, std::span<const Shader
 			return;
 		}
 	}
-	if (in_scope && g_ui_done.load(std::memory_order_relaxed)) {
-		return; // only the first merge of the frame: later views' flip already holds the first view's UI
-	}
 	const TextureBinding* ui    = nullptr;
 	const TextureBinding* flip  = nullptr;
 	uint32_t              uis   = 0;
@@ -231,6 +356,18 @@ void BeforeDispatch(CommandBuffer& buffer, uint64_t hash, std::span<const Shader
 	auto& cache   = context.GetTextureCache();
 	auto& graphics = context.GetGraphics();
 	std::lock_guard lock(g_mutex);
+	// One copy per flip buffer and guest frame: the first merge (first UI view) of this frame that writes it. Later
+	// views of the same frame find the buffer already holding the first view's HUD and are left alone. A new frame
+	// always makes a new copy, whether or not the presenter took the last one: copy and flip buffer are written by the
+	// same command buffer, so the presenter always finds them from the same frame (no copy from an older frame).
+	const uint64_t frame = Sync::GuestFlipCount();
+	if (flip != nullptr && flips == 1) {
+		auto [last, inserted] = g_last_write.try_emplace(flip->desc.info.data.address, frame);
+		if (!inserted && last->second == frame) {
+			return; // a later view of this frame
+		}
+		last->second = frame;
+	}
 	if (!g_logged) {
 		g_logged = true;
 		LOGF("[fg] hudless: UI merge %016" PRIx64 " (%s): %u UI layer(s), %u flip target(s)\n", hash,
@@ -250,12 +387,6 @@ void BeforeDispatch(CommandBuffer& buffer, uint64_t hash, std::span<const Shader
 		Log::WriteToConsoleAndLog(fmt::format("[fg] hudless: fusion de la UI encontrada, shader {:016x} ({}), {}x{}\n",
 		                                      hash, in_scope ? "UIViewComposite" : "escribe el flip",
 		                                      flip->desc.info.extent.width, flip->desc.info.extent.height));
-	}
-	if (!in_scope) {
-		const auto found = g_captures.find(flip->desc.info.data.address);
-		if (found != g_captures.end() && found->second.fresh) {
-			return; // this flip buffer already has its HUD-less copy (first view only)
-		}
 	}
 	g_ui_done.store(true, std::memory_order_relaxed);
 	auto& ui_image   = cache.GetImage(ui->image_id);
@@ -295,7 +426,7 @@ void BeforeDispatch(CommandBuffer& buffer, uint64_t hash, std::span<const Shader
 	command = buffer.Recorder();
 	flip_image.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {}, command);
 	Copy(command, flip_image.backing.image, capture.image);
-	capture.fresh = true;
+	capture.flip = frame;
 	Transit(command, g_ui_saved, vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead);
 	ui_image.Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {}, command);
 	vk::ImageCopy back {};
@@ -309,28 +440,37 @@ void BeforeDispatch(CommandBuffer& buffer, uint64_t hash, std::span<const Shader
 	g_made.fetch_add(1, std::memory_order_relaxed);
 }
 
-bool TakeFor(CommandRecorder command, GraphicContext& graphics, uint64_t address, vk::Format format, VulkanImage& into) {
+bool TakeFor(CommandRecorder command, GraphicContext& graphics, uint64_t address, vk::Format format, VulkanImage& into,
+             VulkanImage& frame) {
 	std::lock_guard lock(g_mutex);
 	const auto now = std::chrono::steady_clock::now();
 	if (g_window == std::chrono::steady_clock::time_point {}) {
 		g_window = now;
 	}
+	bool probe_due = false;
 	if (now - g_window >= std::chrono::seconds(5)) {
 		const float s = std::chrono::duration<float>(now - g_window).count();
 		Log::WriteToConsoleAndLog(fmt::format("[fg] hudless (5 s): {:.1f}/s entregadas a la frame gen, {:.1f}/s hechas, "
-		                                      "shader {:016x}\n",
+		                                      "{} no entregadas por ser de otro fotograma, shader {:016x}\n",
 		                                      static_cast<float>(g_taken.exchange(0)) / s,
-		                                      static_cast<float>(g_made.exchange(0)) / s,
+		                                      static_cast<float>(g_made.exchange(0)) / s, g_stale.exchange(0),
 		                                      g_merge_hash.load(std::memory_order_relaxed)));
 		g_window = now;
+		ProbeRead(); // the probe recorded a window ago
+		probe_due = true;
 	}
 	NoteFlip(address);
 	const auto found = g_captures.find(address);
-	if (found == g_captures.end() || !found->second.fresh) {
+	if (found == g_captures.end() || found->second.flip == ~uint64_t {0}) {
 		return false;
 	}
-	auto& capture = found->second;
-	capture.fresh = false;
+	auto&      capture = found->second;
+	const auto written = g_last_write.find(address);
+	if (written == g_last_write.end() || written->second != capture.flip) {
+		// The buffer's last frame made no copy (its merge was not as expected): never hand over an older frame's.
+		g_stale.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
 	// Same raw bits as the frame's own copy (an sRGB flip buffer goes into a UNORM frame): copy, not blit.
 	Ensure(graphics, into, {capture.image.extent.width, capture.image.extent.height}, format,
 	       vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst |
@@ -338,6 +478,9 @@ bool TakeFor(CommandRecorder command, GraphicContext& graphics, uint64_t address
 	Transit(command, capture.image, vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead);
 	Copy(command, capture.image.image, into);
 	g_taken.fetch_add(1, std::memory_order_relaxed);
+	if (probe_due) {
+		ProbeRecord(command, graphics, into, frame);
+	}
 	return true;
 }
 

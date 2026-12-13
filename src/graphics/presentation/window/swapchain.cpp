@@ -1602,7 +1602,7 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 	// TakeFor may replace frame->hudless at once: Acquire waited for this frame's last present, the only reader.
 	frame->has_hudless = WolverineHudless::Wanted() &&
 	                     WolverineHudless::TakeFor(buffer.Handle(), m_impl->window.graphic_ctx, image.info.data.address,
-	                                               frame_format, frame->hudless);
+	                                               frame_format, frame->hudless, frame->image);
 	return *frame;
 }
 
