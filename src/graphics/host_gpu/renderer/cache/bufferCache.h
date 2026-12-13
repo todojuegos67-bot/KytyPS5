@@ -707,6 +707,7 @@ private:
 		int64_t         last_read_ms = 0; // copies are recorded only for entries read recently
 		uint8_t         skip       = 0;   // why the last promotion made no copy (SrtEarlySkip)
 		bool            ring       = false; // created by a ring prediction (SrtEarlyRing)
+		uint64_t        writer     = 0;     // KYTY_SRT_WAIT_SITES: shader of the last write (approx.)
 	};
 	// A guest ring (e.g. 380b6ffba703cef1: 4 B at 0x11870xxx9c, a new chunk of 0x6c00 every frame):
 	// reads of one 1 MB window at addresses that differ by multiples of `stride`. A write that

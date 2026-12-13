@@ -66,6 +66,12 @@
 
 namespace Libs::Graphics {
 
+// pipelineCache.cpp: KYTY_SRT_WAIT_SITES ([srt-wait-sitio], solo medida).
+bool SrtWaitSitesEnabled();
+void SrtWaitNoteDefer(uint64_t tick, uint64_t known_tick);
+void SrtWaitNoteIdle(uint64_t tick, uint64_t ns);
+
+
 // renderContext.cpp: the CPU epoch of the submission the GPU thread is running (PrepareBda).
 extern std::atomic<uint64_t> g_bda_submission_cpu_epoch;
 
@@ -1974,11 +1980,13 @@ void GuestGpu::ThreadRunRole(GuestGpu* gpu, uint32_t role) {
 						}
 						gpu->m_queue_mutex.Lock();
 					}
-					g_srt_defer_stats.idle_waits++;
-					g_srt_defer_stats.idle_us += static_cast<uint64_t>(
+					const auto idle_ns = static_cast<uint64_t>(
 					    std::chrono::duration_cast<std::chrono::nanoseconds>(
 					        std::chrono::steady_clock::now() - wait_begin)
 					        .count());
+					g_srt_defer_stats.idle_waits++;
+					g_srt_defer_stats.idle_us += idle_ns;
+					if (SrtWaitSitesEnabled()) SrtWaitNoteIdle(pending_tick, idle_ns);
 					continue;
 				}
 				if (selected_queue >= 0 && tick_pending) {
@@ -2468,6 +2476,10 @@ void CommandProcessor::EndDispatchDefer() {
 	execution.m_defer_count++;
 	g_srt_wait_tick = std::max(g_srt_wait_tick, tick);
 	g_srt_defer_stats.deferred++;
+	if (SrtWaitSitesEnabled()) {
+		auto& semaphore = GetScheduler().GetMasterSemaphore();
+		SrtWaitNoteDefer(tick, semaphore.KnownGpuTick());
+	}
 	SuspendPm4();
 }
 

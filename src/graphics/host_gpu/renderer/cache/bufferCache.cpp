@@ -59,6 +59,12 @@
 
 namespace Libs::Graphics {
 
+// pipelineCache.cpp: KYTY_SRT_WAIT_SITES ([srt-wait-sitio], solo medida).
+bool     SrtWaitSitesEnabled();
+uint64_t SrtWaitCurrentShader();
+void     SrtWaitNoteEarlyWriter(uint64_t writer, bool inline_copy);
+
+
 // Bumped when a buffer is registered: SynchronizeBuffer's memo keys on the Buffer object, whose
 // address a new buffer may reuse.
 static std::atomic<uint64_t> g_buffer_epoch {1};
@@ -3024,6 +3030,7 @@ void BufferCache::SrtEarlyNoteWrite(uint64_t vaddr, uint64_t size, bool coarse) 
 			continue;
 		}
 		e.write_seq = ++m_srt_early_seq;
+		if (SrtWaitSitesEnabled()) e.writer = SrtWaitCurrentShader();
 		if (e.armed && e.armed_by != std::this_thread::get_id()) {
 			e.armed_by = std::thread::id {}; // two threads: never promoted, falls back
 		} else if (!e.armed) {
@@ -3221,6 +3228,7 @@ int BufferCache::SrtEarlyRead(uint64_t vaddr, uint32_t* out, uint64_t size, uint
 							(KYTY_SUBMIT_REASON(), m_scheduler.Flush());
 						}
 						*wait_tick = tick;
+						if (SrtWaitSitesEnabled()) SrtWaitNoteEarlyWriter(e.writer, true);
 						g_srt_early.inline_copies.fetch_add(1, std::memory_order_relaxed);
 						g_srt_early.early_waits.fetch_add(1, std::memory_order_relaxed);
 						return 2;
@@ -3248,6 +3256,7 @@ int BufferCache::SrtEarlyRead(uint64_t vaddr, uint32_t* out, uint64_t size, uint
 			return 0;
 		}
 		*wait_tick = e.copy_tick;
+		if (SrtWaitSitesEnabled()) SrtWaitNoteEarlyWriter(e.writer, false);
 		g_srt_early.early_waits.fetch_add(1, std::memory_order_relaxed);
 		g_srt_early.ticks_ahead.fetch_add(current > e.copy_tick ? current - e.copy_tick : 0,
 		                                  std::memory_order_relaxed);

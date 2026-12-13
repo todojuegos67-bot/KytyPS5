@@ -596,6 +596,10 @@ namespace ShaderRecompiler::IR {
 const char* MaterializePhase(); // ResourceMaterialization.cpp
 } // namespace ShaderRecompiler::IR
 
+// KYTY_SRT_WAIT_SITES=1 (solo medida): [srt-wait-sitio], defined below.
+bool SrtWaitSitesEnabled();
+void SrtWaitNoteRead(uint64_t address, uint32_t bytes, uint32_t site);
+
 namespace {
 
 uint8_t RemapSourceAlphaFactor(uint8_t factor) {
@@ -1038,6 +1042,7 @@ bool SrtEarlyRead(uint64_t address, std::span<uint32_t> values) {
 	const int result   = Libs::LibKernel::Memory::TryEarlyGpuBufferRead(
 	    address, values.data(), values.size_bytes(), t_srt_defer_allowed ? &wait_tick : nullptr);
 	if (result == 2 && t_srt_defer_allowed) {
+		if (SrtWaitSitesEnabled()) SrtWaitNoteRead(address, static_cast<uint32_t>(values.size_bytes()), 1u);
 		t_srt_defer_tick = std::max(t_srt_defer_tick, wait_tick);
 		t_srt_defer_reads++;
 		t_srt_early_wait = true;
@@ -1060,6 +1065,7 @@ bool SrtDeferRead(uint64_t address, std::span<const uint32_t> values) {
 	if (tick == 0) {
 		return false;
 	}
+	if (SrtWaitSitesEnabled()) SrtWaitNoteRead(address, static_cast<uint32_t>(values.size_bytes()), 0u);
 	t_srt_defer_tick = std::max(t_srt_defer_tick, tick);
 	t_srt_defer_reads++;
 	NoteSrtDeferRead(address, values.size_bytes());
@@ -1068,6 +1074,128 @@ bool SrtDeferRead(uint64_t address, std::span<const uint32_t> values) {
 }
 
 } // namespace
+
+// KYTY_SRT_WAIT_SITES=1 (solo medida, apagado por defecto; vuelve el desglose de c101800):
+// [srt-wait-sitio] cada 5 s, las esperas del hilo de render (GPU thread parado esperando a la
+// GPU por bytes de una SRT) agrupadas por shader lector, direccion, shader que escribio los bytes
+// (el ultimo SRT evaluado en ese hilo al marcar la escritura: aproximado) y sitio:
+// descarga = StartGpuBufferReadback, copia-anticipada = copia adelantada aun no llegada,
+// copia-inmediata = la copia se grabo en la lectura (el escritor estaba en el cmdbuf abierto).
+// Por fotograma: suspensiones, ms de espera, cmdbufs que la GPU tenia por delante.
+namespace {
+struct SrtWaitKey {
+	uint64_t reader = 0, address = 0, writer = 0;
+	uint32_t bytes = 0, site = 0;
+	bool     operator==(const SrtWaitKey&) const = default;
+};
+struct SrtWaitKeyHash {
+	size_t operator()(const SrtWaitKey& k) const {
+		return std::hash<uint64_t> {}(k.reader * 0x9e3779b97f4a7c15ull ^ k.address ^ (k.writer << 1u) ^ k.site);
+	}
+};
+struct SrtWaitStat {
+	uint64_t defers = 0, wait_ns = 0, behind = 0;
+};
+struct SrtWaitSitesState {
+	std::mutex                                                      mutex;
+	std::unordered_map<SrtWaitKey, SrtWaitStat, SrtWaitKeyHash>     stats;
+	std::unordered_map<uint64_t, SrtWaitKey>                        ticks; // pending tick -> key
+	uint64_t                                                        flip = 0;
+	std::chrono::steady_clock::time_point                           last = std::chrono::steady_clock::now();
+	uint64_t                                                        total_ns = 0;
+};
+SrtWaitSitesState& SrtWaitState() {
+	static SrtWaitSitesState state;
+	return state;
+}
+thread_local SrtWaitKey t_srtw_note {};
+thread_local bool       t_srtw_noted = false;
+thread_local uint64_t   t_srtw_writer = 0;
+thread_local bool       t_srtw_inline = false;
+} // namespace
+
+bool SrtWaitSitesEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_SRT_WAIT_SITES");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
+}
+
+// bufferCache.cpp: the writer of an early-copy entry and whether the copy was recorded now.
+void SrtWaitNoteEarlyWriter(uint64_t writer, bool inline_copy) {
+	t_srtw_writer = writer;
+	t_srtw_inline = inline_copy;
+}
+
+uint64_t SrtWaitCurrentShader() {
+	return t_srt_shader_hash;
+}
+
+void SrtWaitNoteRead(uint64_t address, uint32_t bytes, uint32_t site) {
+	if (t_srtw_noted) return; // the first read that deferred this dispatch
+	t_srtw_noted = true;
+	t_srtw_note  = {.reader  = t_srt_shader_hash,
+	                .address = address,
+	                .writer  = site == 1u ? t_srtw_writer : 0u,
+	                .bytes   = bytes,
+	                .site    = site == 1u && t_srtw_inline ? 2u : site};
+	t_srtw_writer = 0;
+	t_srtw_inline = false;
+}
+
+// graphicsRun.cpp, EndDispatchDefer: the dispatch is suspended until `tick`.
+void SrtWaitNoteDefer(uint64_t tick, uint64_t known_tick) {
+	if (!SrtWaitSitesEnabled()) return;
+	const auto key = t_srtw_noted ? t_srtw_note : SrtWaitKey {.reader = t_srt_shader_hash, .site = 3u};
+	t_srtw_noted   = false;
+	auto&           st = SrtWaitState();
+	std::lock_guard lock(st.mutex);
+	auto&           s = st.stats[key];
+	s.defers++;
+	s.behind += tick > known_tick ? tick - known_tick : 0;
+	if (st.ticks.size() > 1024) st.ticks.clear();
+	st.ticks[tick] = key;
+}
+
+// graphicsRun.cpp, idle path: the GPU thread waited `ns` for `tick` with nothing else to run.
+void SrtWaitNoteIdle(uint64_t tick, uint64_t ns) {
+	if (!SrtWaitSitesEnabled()) return;
+	auto&           st = SrtWaitState();
+	std::lock_guard lock(st.mutex);
+	SrtWaitKey      key {.site = 4u};
+	if (const auto it = st.ticks.find(tick); it != st.ticks.end()) key = it->second;
+	st.stats[key].wait_ns += ns;
+	st.total_ns += ns;
+	const auto now = std::chrono::steady_clock::now();
+	if (now - st.last < std::chrono::seconds(5)) return;
+	st.last          = now;
+	const auto flip  = Sync::GuestFlipCount();
+	const auto frames = static_cast<double>(std::max<uint64_t>(1, flip - st.flip));
+	const bool first = st.flip == 0;
+	st.flip          = flip;
+	if (!first) {
+		static const char* const names[] = {"descarga", "copia-anticipada", "copia-inmediata", "sin-nota", "sin-suspension"};
+		std::vector<std::pair<SrtWaitKey, SrtWaitStat>> sorted(st.stats.begin(), st.stats.end());
+		std::sort(sorted.begin(), sorted.end(),
+		          [](const auto& a, const auto& b) { return a.second.wait_ns > b.second.wait_ns; });
+		std::fprintf(stderr, "[srt-wait-sitio] %.2f ms/f de espera del hilo de render (%.0f fotogramas)\n",
+		             static_cast<double>(st.total_ns) / 1e6 / frames, frames);
+		for (size_t i = 0; i < sorted.size() && i < 8; i++) {
+			const auto& [k, v] = sorted[i];
+			std::fprintf(stderr,
+			             "[srt-wait-sitio]   lector %016llx dir 0x%llx %u B escritor %016llx %s: %.2f susp/f %.2f ms/f "
+			             "cmdbufs por delante %.1f\n",
+			             static_cast<unsigned long long>(k.reader), static_cast<unsigned long long>(k.address), k.bytes,
+			             static_cast<unsigned long long>(k.writer), names[k.site < 5u ? k.site : 4u],
+			             static_cast<double>(v.defers) / frames, static_cast<double>(v.wait_ns) / 1e6 / frames,
+			             v.defers != 0 ? static_cast<double>(v.behind) / static_cast<double>(v.defers) : 0.0);
+		}
+	}
+	st.stats.clear();
+	st.total_ns = 0;
+}
+
 namespace ShaderRecompiler::IR {
 const char* MaterializePhase(); // ResourceMaterialization.cpp
 } // namespace ShaderRecompiler::IR
@@ -7892,6 +8020,7 @@ bool PipelineCache::SrtDeferEnabled() {
 void PipelineCache::BeginSrtDefer(bool allowed) {
 	t_srt_defer_allowed = allowed;
 	t_srt_defer_tick    = 0;
+	t_srtw_noted        = false; // KYTY_SRT_WAIT_SITES
 	t_srt_defer_reads   = 0;
 }
 
