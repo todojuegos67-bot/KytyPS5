@@ -273,13 +273,63 @@ inline std::atomic<bool> g_armed {true}; // (antes del primer Latch: armado, lo 
 	return g_armed.load(std::memory_order_relaxed);
 }
 
-// Hilo de render, bajo m_queue_mutex, al sacar el trozo que va a traducir.
-inline void Latch() {
+// (par-ligero 2, 12-13) KYTY_PAR_LIGERO_TOTAL (encendido por defecto con el A/B; =0 lo apaga): en una ventana B, una DCB
+// ligera, un flip u otro envio de la cola 0 que llega con NADA de la traduccion paralela en vuelo (g_inflight == 0) y
+// nada aplazado NO se empuja: ni pasada de estado ni registro, y su trozo va SIN ARMAR (todos los atajos de la base:
+// etiquetas aplazadas, etiq-lote, Port2, limpiezas nativas, copias lineales; sin registro de efectos). Un fotograma solo
+// de DCB ligeras (zona ligera) es entonces EXACTAMENTE la base: coste fijo del modo 4 = 0.
+// Una DCB grande que llega mientras el hilo de render traduce un trozo sin armar NO se empuja aun (aplazada,
+// GuestGpu::m_par_deferred): se empuja, en el orden del juego, en el siguiente Latch (el hilo de render saca su siguiente
+// trozo, bajo m_queue_mutex), y ese trozo va armado. No se pierde paralelismo: la pasada de estado exige serie
+// consecutiva (EntryOf(m_state_serial + 1)) y solo se resincroniza con el estado de Done de la DCB sin empujar, asi que
+// no podia empezar antes de que el trozo sin armar acabara.
+// INVARIANTES (todo bajo GuestGpu::m_queue_mutex, que ordena Enqueue, Latch y el fin de cada trozo -> happens-before):
+//   I1 ningun Push mientras g_slice_unarmed (trozo sin armar en curso): Enqueue aplaza; Latch empuja los aplazados ANTES
+//      de calcular g_armed, y g_slice_unarmed solo se pone desde Latch y se quita al acabar el trozo.
+//   I2 orden de Push = orden de serie de la cola 0: con algo aplazado todo lo siguiente se aplaza (m_par_deferred > 0), y
+//      Latch los empuja en el orden de la cola (el trozo recien sacado primero).
+//   I3 una DCB sin empujar entre dos empujadas: la pasada de estado se para en el hueco de serie hasta su Done
+//      (ResyncStatePass copia m_done_state): nunca encadena estado saltandosela. g_inflight leido "viejo" (> 0 cuando ya
+//      es 0) solo hace empujar, como antes: seguro en los dos sentidos.
+[[nodiscard]] inline bool LigeroTotal() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_PAR_LIGERO_TOTAL");
+		return !(v != nullptr && v[0] == '0');
+	}();
+	return on && AbConfigured() && LigeroUmbral() != 0;
+}
+inline bool                  g_slice_unarmed = false; // (bajo m_queue_mutex)
+inline std::atomic<uint64_t> g_lig_total {0};         // envios de la cola 0 no empujados por par-ligero 2
+inline std::atomic<uint64_t> g_aplazados {0};         // empujados tarde (en Latch) por I1
+inline std::atomic<uint64_t> g_slices {0}, g_slices_unarmed_b {0};
+
+// Hilo de render, bajo m_queue_mutex, al sacar el trozo que va a traducir (`pushed`: ese trozo fue empujado).
+inline void Latch(bool pushed = true) {
 	if (!ModeOn() || !AbConfigured()) return;
 	static std::atomic<int>* slot = nullptr;
 	const bool b = AbInterruptores::Cached(slot, "KYTY_PAR_RENDER_AB") != 0;
 	g_latch_b.store(b, std::memory_order_relaxed);
-	g_armed.store(b || g_inflight.load(std::memory_order_acquire) > 0, std::memory_order_relaxed);
+	const bool armed = g_inflight.load(std::memory_order_acquire) > 0 || (b && (pushed || !LigeroTotal()));
+	g_armed.store(armed, std::memory_order_relaxed);
+	g_slice_unarmed = !armed;
+	g_slices.fetch_add(1, std::memory_order_relaxed);
+	if (!armed && b) g_slices_unarmed_b.fetch_add(1, std::memory_order_relaxed);
+}
+// (par-ligero 2) Linea [par-ligero2] cada 300 fotogramas (hilo de render, en el FrameBoundary), con o sin empujes: en una
+// zona ligera en ventana B debe salir "trozos sin armar en B" ~= todos y "a los trabajadores" 0 (= base).
+inline void LigeroTotalFrame() {
+	if (!LigeroTotal()) return;
+	static uint32_t frames = 0;
+	if (++frames < 300) return;
+	const double f = frames;
+	frames         = 0;
+	std::printf("[par-ligero2] por fotograma (300): envios de la cola 0 sin empujar (nada en vuelo) %.1f, empujados tarde "
+	            "(aplazados por un trozo sin armar) %.2f, trozos %.1f de ellos sin armar en ventana B %.1f\n",
+	            static_cast<double>(g_lig_total.exchange(0, std::memory_order_relaxed)) / f,
+	            static_cast<double>(g_aplazados.exchange(0, std::memory_order_relaxed)) / f,
+	            static_cast<double>(g_slices.exchange(0, std::memory_order_relaxed)) / f,
+	            static_cast<double>(g_slices_unarmed_b.exchange(0, std::memory_order_relaxed)) / f);
+	std::fflush(stdout);
 }
 
 // GuestGpu::Enqueue (hilo del juego, bajo m_queue_mutex): esta DCB va a los trabajadores. Sin el A/B: siempre (como el

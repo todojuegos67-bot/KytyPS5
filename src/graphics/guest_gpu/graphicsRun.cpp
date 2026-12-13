@@ -2048,6 +2048,49 @@ static uint32_t CountChunkWork(std::span<const uint32_t> commands) {
 	return n;
 }
 
+void GuestGpu::ParPush(Speculation* ahead, Submission& submission) {
+	submission.par_pushed = true;
+	if (submission.type == SubmissionType::Graphics)
+		ParRender::g_push_graphics.fetch_add(1, std::memory_order_relaxed);
+	const auto kind = submission.type == SubmissionType::FlipPreparation ||
+	                          submission.type == SubmissionType::FrameBoundary
+	                      ? Speculation::Job::Kind::Flip
+	                  : submission.type == SubmissionType::Graphics && submission.constant_commands.empty()
+	                      ? Speculation::Job::Kind::Graphics
+	                      : Speculation::Job::Kind::Other;
+	// (par-ligero) Few draws: the state pass only (its record), the GPU thread the normal way (graphicsRun.h).
+	if (kind == Speculation::Job::Kind::Graphics) {
+		const uint32_t limit = ParRender::LigeroUmbral();
+		submission.par_work  = CountChunkWork(submission.commands);
+		submission.par_light = limit != 0 && !ParRender::ShadowOnly() && submission.par_work < limit;
+		if (submission.par_light) {
+			ParRender::g_lig_dcb.fetch_add(1, std::memory_order_relaxed);
+			ParRender::g_lig_draws.fetch_add(submission.par_work, std::memory_order_relaxed);
+		} else {
+			ParRender::g_spec_dcb.fetch_add(1, std::memory_order_relaxed);
+			if (submission.par_work != UINT32_MAX)
+				ParRender::g_spec_draws.fetch_add(submission.par_work, std::memory_order_relaxed);
+		}
+	}
+	Speculation::Job job {submission.serial, submission.commands, submission.reset_processor, kind};
+	job.light = submission.par_light;
+	ahead->Push(job);
+}
+
+void GuestGpu::ParFlushDeferred(Submission* current) {
+	if (m_par_deferred == 0) return;
+	auto* ahead = m_ahead.load(std::memory_order_acquire);
+	auto  push  = [&](Submission& s) {
+		if (!s.par_deferred) return;
+		s.par_deferred = false;
+		ParRender::g_aplazados.fetch_add(1, std::memory_order_relaxed);
+		if (ahead != nullptr) ParPush(ahead, s);
+	};
+	if (current != nullptr && current->queue_id == 0) push(*current);
+	for (auto& s: m_queues[0]) push(s);
+	m_par_deferred = 0; // (all queue-0 ones were walked)
+}
+
 void GuestGpu::Enqueue(Submission submission) {
 	EXIT_IF(submission.queue_id >= QueueCount);
 	Common::LockGuard lock(m_queue_mutex);
@@ -2070,32 +2113,22 @@ void GuestGpu::Enqueue(Submission submission) {
 		ParRender::g_enq_graphics.fetch_add(1, std::memory_order_relaxed);
 	if (auto* ahead = m_ahead.load(std::memory_order_acquire);
 	    ahead != nullptr && submission.queue_id == 0 && ParRender::PushNow()) {
-		submission.par_pushed = true;
-		if (submission.type == SubmissionType::Graphics)
-			ParRender::g_push_graphics.fetch_add(1, std::memory_order_relaxed);
-		const auto kind = submission.type == SubmissionType::FlipPreparation ||
-		                          submission.type == SubmissionType::FrameBoundary
-		                      ? Speculation::Job::Kind::Flip
-		                  : submission.type == SubmissionType::Graphics && submission.constant_commands.empty()
-		                      ? Speculation::Job::Kind::Graphics
-		                      : Speculation::Job::Kind::Other;
-		// (par-ligero) Few draws: the state pass only (its record), the GPU thread the normal way (graphicsRun.h).
-		if (kind == Speculation::Job::Kind::Graphics) {
-			const uint32_t limit = ParRender::LigeroUmbral();
-			submission.par_work  = CountChunkWork(submission.commands);
-			submission.par_light = limit != 0 && !ParRender::ShadowOnly() && submission.par_work < limit;
-			if (submission.par_light) {
-				ParRender::g_lig_dcb.fetch_add(1, std::memory_order_relaxed);
-				ParRender::g_lig_draws.fetch_add(submission.par_work, std::memory_order_relaxed);
-			} else {
-				ParRender::g_spec_dcb.fetch_add(1, std::memory_order_relaxed);
-				if (submission.par_work != UINT32_MAX)
-					ParRender::g_spec_draws.fetch_add(submission.par_work, std::memory_order_relaxed);
-			}
+		// (par-ligero 2, par-render.h invariants I1-I3; all under m_queue_mutex)
+		bool bypass = false;
+		if (ParRender::LigeroTotal() && m_par_deferred == 0 &&
+		    ParRender::g_inflight.load(std::memory_order_acquire) == 0) {
+			const bool graphics = submission.type == SubmissionType::Graphics && submission.constant_commands.empty();
+			const uint32_t work = graphics ? CountChunkWork(submission.commands) : 0;
+			bypass              = !ParRender::ShadowOnly() && (!graphics || work < ParRender::LigeroUmbral());
 		}
-		Speculation::Job job {submission.serial, submission.commands, submission.reset_processor, kind};
-		job.light = submission.par_light;
-		ahead->Push(job);
+		if (bypass) {
+			ParRender::g_lig_total.fetch_add(1, std::memory_order_relaxed);
+		} else if (ParRender::g_slice_unarmed || m_par_deferred != 0) {
+			submission.par_deferred = true;
+			++m_par_deferred;
+		} else {
+			ParPush(ahead, submission);
+		}
 	}
 	// (tej, KYTY_TEJ F1) La sombra recibe una copia de cada envio de la cola 0 (sus ordenes copiadas aqui).
 	if (submission.queue_id == 0 && Tej::Mode() != 0)
@@ -2435,7 +2468,8 @@ void GuestGpu::ThreadRun(void* data) {
 				submission.seg_pick = seg_pick; // (cull-prio-seg)
 				gpu->m_processing = true;
 				has_submission    = true;
-				ParRender::Latch(); // (par-render: the A/B window and whether this slice is armed, under the queue mutex)
+				gpu->ParFlushDeferred(&submission); // (par-ligero 2: I1/I2, before the slice is latched)
+				ParRender::Latch(submission.par_pushed); // (par-render: the A/B window and whether this slice is armed, under the queue mutex)
 				LiveControl::g_render_idle_since.store(0, std::memory_order_relaxed);
 			}
 		}
@@ -2529,6 +2563,7 @@ void GuestGpu::ThreadRun(void* data) {
 		                 submission.frame_epoch | uint64_t {submission.commands.size()} << 32u);
 
 		Common::LockGuard lock(gpu->m_queue_mutex);
+		ParRender::g_slice_unarmed = false; // (par-ligero 2, I1: the unarmed slice is over)
 		LiveCounters::Add(LiveCounters::Submissions);
 		if (submission.seg_pick) { // (cull-prio-seg)
 			if (!complete) CullPrioSeg::NoteBlockedInside();
@@ -2726,6 +2761,7 @@ bool GuestGpu::Process(Submission& submission) {
 		EXIT_IF(submission.frame_epoch != m_consumed_frame);
 		++m_done_num;
 		++m_consumed_frame;
+		ParRender::LigeroTotalFrame(); // (par-ligero 2)
 		CullPrio::OnFrame(LiveControl::g_render_idle_ns); // (cull-prio: A/B por fotograma)
 		CullPrioSeg::OnFrame(Serie1::NowNs()); // (cull-prio-seg)
 		CullAnterior::OnFrame(LiveControl::g_render_idle_ns); // (cull-anterior: A/B por fotograma)

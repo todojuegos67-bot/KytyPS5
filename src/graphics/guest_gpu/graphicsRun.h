@@ -120,6 +120,8 @@ private:
 		// (par-ligero, ParRender::LigeroUmbral) Pushed for the state pass only: the GPU thread translates it the normal way.
 		bool     par_light = false;
 		uint32_t par_work  = 0; // its draws+dispatches (UINT32_MAX: not counted)
+		// (par-ligero 2, ParRender::LigeroTotal) Held back at Enqueue while an unarmed slice ran: pushed at the next Latch.
+		bool par_deferred = false;
 	};
 
 	void              Enqueue(Submission submission);
@@ -161,6 +163,9 @@ private:
 	// KYTY_SPECULATE (speculation.h): made at the first graphics command buffer it translates.
 	std::unique_ptr<Speculation>                                     m_speculation;
 	std::atomic<Speculation*>                                        m_ahead {nullptr}; // KYTY_SPECULATE=4's
+	uint32_t m_par_deferred = 0; // (par-ligero 2) queue-0 submissions with par_deferred (under m_queue_mutex)
+	void     ParPush(Speculation* ahead, Submission& submission); // (par-render) caller holds m_queue_mutex
+	void     ParFlushDeferred(Submission* current);              // (par-ligero 2) caller holds m_queue_mutex
 	// (envio2, KYTY_ENVIO2) The compute queues' translation on their own thread (Kyty.Acb2), the GPU thread's; the
 	// last serial each compute queue committed (mode 2's order check).
 	std::unique_ptr<Speculation>                                     m_acb_spec;
