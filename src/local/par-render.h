@@ -332,6 +332,79 @@ inline void LigeroTotalFrame() {
 	std::fflush(stdout);
 }
 
+// (par-transicion, 12-13) KYTY_PAR_TRANSICION=1 (apagado por defecto; tambien en ventanas de KYTY_CONVAR_AB): los cambios
+// sin armar -> armado (par-ligero 2 los hace cada fotograma) con los atajos de etiquetas de la base en orden:
+//   E1/C5 (etiquetas aplazadas a cuando la GPU acaba, DeferLabelWrite): solo se crean en trozos sin armar (con nada en
+//     vuelo). Antes, al armar, E1Land las escribia TODAS ya (E1WriteFront forzado): la etiqueta llegaba al juego antes de
+//     que la GPU acabara (carrera con el juego = posible destello), y las C5 (memcpy en el hilo de prioridad, sin
+//     NoteLabel) un trabajador las podia leer viejas sin que el commit lo viera. Ahora cada etiqueta aplazada marca sus
+//     granulos de 8 B (g_etiq_pend, contador) hasta que se escribe; un trabajador que lee ahi es un hueco (el hilo de
+//     render lee la sombra E1, como la base) y E1Land armado sigue escribiendolas cuando la GPU acaba (no forzadas).
+//   etiq-lote (etiquetas detras del trabajador PROT-LOTE): antes del primer empuje tras un trozo sin armar, el hilo de
+//     render vacia PROT-LOTE (FlushDeferredProtection: todos los lotes y sus etiquetas en memoria): ningun trabajador
+//     lee una etiqueta aun sin guardar. Mientras tanto Enqueue aplaza (I1 ampliado con g_need_drain).
+//   Port2 / limpiezas nativas / copias lineales: solo en trozos sin armar, que acaban (en orden, en el hilo de render)
+//     antes de cualquier empuje; su estado final pasa a la pasada de estado por el Done (I3): ya en orden, sin cambios.
+// Sin el interruptor nada cambia (los contadores de g_etiq_pend se llevan siempre con el modo 4, para poder encenderlo
+// en vivo; sin modo 4 ni eso).
+inline std::atomic<int>  g_tr_modo {-1};
+inline std::atomic<int>* g_tr_slot = nullptr;
+[[nodiscard]] inline bool Transicion() { return ModeOn() && InterruptorAb(g_tr_modo, g_tr_slot, "KYTY_PAR_TRANSICION"); }
+inline constexpr uint32_t EtiqPendSlots = 1u << 14;
+inline std::array<std::atomic<uint32_t>, EtiqPendSlots> g_etiq_pend {};
+[[nodiscard]] inline uint32_t EtiqPendSlot(uint64_t g) noexcept {
+	return static_cast<uint32_t>((g * 0x9e3779b97f4a7c15ull) >> 50u) & (EtiqPendSlots - 1u);
+}
+inline void EtiqPendAdd(uint64_t at, uint32_t size) noexcept {
+	if (!ModeOn() || size == 0) return;
+	for (uint64_t g = at >> 3u, last = (at + size - 1) >> 3u; g <= last; ++g)
+		g_etiq_pend[EtiqPendSlot(g)].fetch_add(1, std::memory_order_acq_rel);
+}
+// Despues de guardar los bytes (release: quien vea el contador a 0 ve la etiqueta escrita).
+inline void EtiqPendSub(uint64_t at, uint32_t size) noexcept {
+	if (!ModeOn() || size == 0) return;
+	for (uint64_t g = at >> 3u, last = (at + size - 1) >> 3u; g <= last; ++g) {
+		auto& c = g_etiq_pend[EtiqPendSlot(g)];
+		uint32_t v = c.load(std::memory_order_relaxed);
+		while (v != 0 && !c.compare_exchange_weak(v, v - 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+		}
+	}
+}
+[[nodiscard]] inline bool EtiqPendHit(uint64_t at, uint32_t size) noexcept {
+	for (uint64_t g = at >> 3u, last = (at + size - 1) >> 3u; g <= last; ++g)
+		if (g_etiq_pend[EtiqPendSlot(g)].load(std::memory_order_acquire) != 0) return true;
+	return false;
+}
+inline bool g_need_drain = false; // (bajo m_queue_mutex) trozo sin armar acabado, PROT-LOTE aun sin vaciar
+inline std::atomic<uint64_t> g_tr_drains {0}, g_tr_drain_ns {0}, g_tr_hits {0}, g_tr_e1_kept {0};
+inline std::atomic<uint64_t> g_tr_frame_push {0};
+inline uint64_t              g_tr_fr_light = 0, g_tr_fr_heavy = 0; // (hilo de render)
+inline uint64_t              g_tr_acc[2][3] {};                    // [ligero/pesado][drains, ns, hits]
+// (hilo de render, cada fotograma) Linea [par-transicion] cada 300 fotogramas, separada en fotogramas ligeros (sin
+// ningun empuje) y pesados.
+inline void TransicionFrame() {
+	if (!Transicion()) return;
+	const bool heavy = g_tr_frame_push.exchange(0, std::memory_order_relaxed) != 0;
+	auto&      a     = g_tr_acc[heavy ? 1 : 0];
+	a[0] += g_tr_drains.exchange(0, std::memory_order_relaxed);
+	a[1] += g_tr_drain_ns.exchange(0, std::memory_order_relaxed);
+	a[2] += g_tr_hits.exchange(0, std::memory_order_relaxed);
+	++(heavy ? g_tr_fr_heavy : g_tr_fr_light);
+	if (g_tr_fr_heavy + g_tr_fr_light < 300) return;
+	auto per = [](uint64_t v, uint64_t f) { return f != 0 ? static_cast<double>(v) / static_cast<double>(f) : 0.0; };
+	std::printf("[par-transicion] KYTY_PAR_TRANSICION puesto, por fotograma ligero (%llu) / pesado (%llu): vaciados de "
+	            "PROT-LOTE al armar %.2f / %.2f (%.3f / %.3f ms), lecturas de trabajador sobre etiqueta aplazada -> hueco "
+	            "%.2f / %.2f; etiquetas E1 que antes se forzaban al armar y ahora esperan a la GPU %llu en total\n",
+	            static_cast<unsigned long long>(g_tr_fr_light), static_cast<unsigned long long>(g_tr_fr_heavy),
+	            per(g_tr_acc[0][0], g_tr_fr_light), per(g_tr_acc[1][0], g_tr_fr_heavy),
+	            per(g_tr_acc[0][1], g_tr_fr_light) / 1e6, per(g_tr_acc[1][1], g_tr_fr_heavy) / 1e6,
+	            per(g_tr_acc[0][2], g_tr_fr_light), per(g_tr_acc[1][2], g_tr_fr_heavy),
+	            static_cast<unsigned long long>(g_tr_e1_kept.exchange(0, std::memory_order_relaxed)));
+	std::fflush(stdout);
+	g_tr_fr_heavy = g_tr_fr_light = 0;
+	std::memset(g_tr_acc, 0, sizeof(g_tr_acc));
+}
+
 // GuestGpu::Enqueue (hilo del juego, bajo m_queue_mutex): esta DCB va a los trabajadores. Sin el A/B: siempre (como el
 // modo 4 de siempre).
 [[nodiscard]] inline bool PushNow() {

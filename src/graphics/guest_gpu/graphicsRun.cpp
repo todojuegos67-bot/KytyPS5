@@ -1165,6 +1165,7 @@ static void E1WriteFront(int64_t old_ns, bool all, UnificadaEtiq::Cuenta forced_
 	PageManager::FlushDeferredProtection();
 	for (const auto& r: todo) {
 		E1StoreNow(r.at, r.value, r.size);
+		ParRender::EtiqPendSub(r.at, r.size); // (par-transicion: after the bytes)
 		UnificadaEtiq::Nota(UnificadaEtiq::Escritas, r.lado);
 		UnificadaEtiq::NotaLatencia(r.lado, now - r.t_ns);
 		if (const auto found = g_e1.shadow.find(r.at); found != g_e1.shadow.end() && --found->second.count == 0)
@@ -1211,9 +1212,14 @@ static void E1Land() {
 	}
 	if (!E1Pending() || g_deferred_labels.scheduler == nullptr) return;
 	auto& scheduler = *g_deferred_labels.scheduler;
+	// (par-transicion: armed, its workers do not read the pending ones - g_etiq_pend makes such a read a hole -: they are
+	// written when the GPU is done, as unarmed, not forced ahead of it.)
 	if (ParRender::Armed()) {
-		E1WriteFront(0, true, UnificadaEtiq::ForzadasOrden);
-		return;
+		if (!ParRender::Transicion()) {
+			E1WriteFront(0, true, UnificadaEtiq::ForzadasOrden);
+			return;
+		}
+		ParRender::g_tr_e1_kept.fetch_add(1, std::memory_order_relaxed);
 	}
 	scheduler.PopPendingOperations();
 	if (scheduler.Active()) {
@@ -1296,6 +1302,7 @@ static bool DeferLabelWrite(CommandScheduler& scheduler, void* dst, const void* 
 		}
 		g_deferred_labels.scheduler = &scheduler;
 		g_deferred_labels.count.fetch_add(1, std::memory_order_acq_rel);
+		ParRender::EtiqPendAdd(at, size); // (par-transicion)
 		g_e1.pending.fetch_add(1, std::memory_order_acq_rel);
 		g_e1.open_tick = tick;
 		UnificadaEtiq::Nota(UnificadaEtiq::Aplazadas, lado);
@@ -1321,8 +1328,10 @@ static bool DeferLabelWrite(CommandScheduler& scheduler, void* dst, const void* 
 	}
 	g_deferred_labels.scheduler = &scheduler;
 	g_deferred_labels.count.fetch_add(1, std::memory_order_acq_rel);
+	ParRender::EtiqPendAdd(at, size); // (par-transicion)
 	scheduler.DeferPriorityOperation([at, value, size] {
 		std::memcpy(reinterpret_cast<void*>(at), &value, size);
+		ParRender::EtiqPendSub(at, size); // (par-transicion: after the bytes)
 		// (nativo4: also with KYTY_DS_NATIVE_ALL - a wait satisfied by a label the command processor wrote is no hand-over.)
 		if (PageManager::WatchPolled() || Libs::Graphics::GpuResourceManager::NativeAllOn()) g_processor_labels.Note(at, &value, size);
 		{
@@ -1455,6 +1464,11 @@ static T ReadGuestMemory(const T* address) {
 		return *address;
 	}
 	static_assert(sizeof(T) % 4 == 0);
+	// (par-transicion) A label deferred by the base (E1 / C5) not written yet: the render thread reads it in its order.
+	if (ParRender::Transicion() && ParRender::EtiqPendHit(reinterpret_cast<uint64_t>(address), sizeof(T))) {
+		ParRender::g_tr_hits.fetch_add(1, std::memory_order_relaxed);
+		return Spec::Refuse("deferred label pending"), T {};
+	}
 	std::array<uint32_t, sizeof(T) / 4> words {};
 	if (reinterpret_cast<uint64_t>(address) % 4 != 0 ||
 	    !spec->ReadJournaled(reinterpret_cast<uint64_t>(address), static_cast<uint32_t>(words.size()), words.data(), false))
@@ -2075,6 +2089,7 @@ void GuestGpu::ParPush(Speculation* ahead, Submission& submission) {
 	}
 	Speculation::Job job {submission.serial, submission.commands, submission.reset_processor, kind};
 	job.light = submission.par_light;
+	ParRender::g_tr_frame_push.fetch_add(1, std::memory_order_relaxed); // (par-transicion: a heavy frame)
 	ahead->Push(job);
 }
 
@@ -2124,7 +2139,7 @@ void GuestGpu::Enqueue(Submission submission) {
 		}
 		if (bypass) {
 			ParRender::g_lig_total.fetch_add(1, std::memory_order_relaxed);
-		} else if (ParRender::g_slice_unarmed || m_par_deferred != 0) {
+		} else if (ParRender::g_slice_unarmed || ParRender::g_need_drain || m_par_deferred != 0) { // (par-transicion)
 			submission.par_deferred = true;
 			++m_par_deferred;
 		} else {
@@ -2469,6 +2484,16 @@ void GuestGpu::ThreadRun(void* data) {
 				submission.seg_pick = seg_pick; // (cull-prio-seg)
 				gpu->m_processing = true;
 				has_submission    = true;
+				// (par-transicion) The first push after an unarmed slice: PROT-LOTE emptied first (its labels in memory).
+				if (ParRender::g_need_drain && gpu->m_par_deferred != 0) {
+					const uint64_t t0 = Speculation::NowNs();
+					PageManager::FlushDeferredProtection();
+					ParRender::g_tr_drains.fetch_add(1, std::memory_order_relaxed);
+					ParRender::g_tr_drain_ns.fetch_add(Speculation::NowNs() - t0, std::memory_order_relaxed);
+					ParRender::g_need_drain = false;
+				} else if (ParRender::g_need_drain && !ParRender::Transicion()) {
+					ParRender::g_need_drain = false;
+				}
 				gpu->ParFlushDeferred(&submission); // (par-ligero 2: I1/I2, before the slice is latched)
 				ParRender::Latch(submission.par_pushed); // (par-render: the A/B window and whether this slice is armed, under the queue mutex)
 				LiveControl::g_render_idle_since.store(0, std::memory_order_relaxed);
@@ -2564,6 +2589,7 @@ void GuestGpu::ThreadRun(void* data) {
 		                 submission.frame_epoch | uint64_t {submission.commands.size()} << 32u);
 
 		Common::LockGuard lock(gpu->m_queue_mutex);
+		if (ParRender::g_slice_unarmed && ParRender::Transicion()) ParRender::g_need_drain = true; // (par-transicion)
 		ParRender::g_slice_unarmed = false; // (par-ligero 2, I1: the unarmed slice is over)
 		LiveCounters::Add(LiveCounters::Submissions);
 		if (submission.seg_pick) { // (cull-prio-seg)
@@ -2763,6 +2789,7 @@ bool GuestGpu::Process(Submission& submission) {
 		++m_done_num;
 		++m_consumed_frame;
 		ParRender::LigeroTotalFrame(); // (par-ligero 2)
+		ParRender::TransicionFrame();  // (par-transicion)
 		CullPrio::OnFrame(LiveControl::g_render_idle_ns); // (cull-prio: A/B por fotograma)
 		CullPrioSeg::OnFrame(Serie1::NowNs()); // (cull-prio-seg)
 		CullAnterior::OnFrame(LiveControl::g_render_idle_ns); // (cull-anterior: A/B por fotograma)
