@@ -37,6 +37,8 @@ void End(RenderContext& context, CommandBuffer& buffer);
 void NoteGuestDraw();
 // ZPASS_DONE to <address> (GPU thread, a command buffer active).
 void Dump(RenderContext& context, CommandBuffer& buffer, uint64_t address);
+// The same with DB_COUNT_CONTROL captured by the caller (KYTY_DRAW_PIPE stage B, in order).
+void DumpWithControl(RenderContext& context, uint32_t control, uint64_t address);
 
 } // namespace Occlusion
 } // namespace Libs::Graphics

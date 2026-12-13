@@ -2,6 +2,7 @@
 
 #include "common/fpsLog.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include <atomic>
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
@@ -72,7 +73,7 @@ struct State {
 	Stats                         stats;
 	// KYTY_OCCLUSION_LOG
 	uint64_t                      draws_since_dump   = 0;
-	uint64_t                      guest_since_dump   = 0;
+	std::atomic<uint64_t>         guest_since_dump {0}; // CP thread (stage A) adds, Dump reads
 	uint64_t                      counted_since_dump = 0;
 	std::map<uint64_t, uint64_t>  begin_values; // begin slot -> running count (priority thread)
 	std::map<uint64_t, uint64_t>  last_samples; // begin slot -> samples last time (GPU thread)
@@ -302,14 +303,16 @@ void End(RenderContext& context, CommandBuffer& buffer) {
 }
 
 void NoteGuestDraw() {
-	GetState().guest_since_dump++;
+	GetState().guest_since_dump.fetch_add(1, std::memory_order_relaxed);
 }
 
 void Dump(RenderContext& context, CommandBuffer& buffer, uint64_t address) {
+	DumpWithControl(context, buffer.GetRegisters().GetDbCountControl(), address);
+}
+
+void DumpWithControl(RenderContext& context, uint32_t control, uint64_t address) {
 	auto&      state   = GetState();
-	const auto control = buffer.GetRegisters().GetDbCountControl();
-	const auto guest   = state.guest_since_dump;
-	state.guest_since_dump = 0;
+	const uint64_t guest = state.guest_since_dump.exchange(0, std::memory_order_relaxed);
 	const auto draws   = state.draws_since_dump;
 	const auto counted = state.counted_since_dump;
 	state.draws_since_dump   = 0;

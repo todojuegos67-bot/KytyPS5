@@ -8,6 +8,7 @@
 #include "common/threads.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/occlusionQueries.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -86,6 +87,12 @@ void RunPacket(Pipe& pipe, Packet& packet) {
 	// pops pending operations before taking it itself.
 	Common::LockGuard lock(pipe.context->GetMutex());
 	if (packet.kind == Kind::Event) {
+		if (packet.event_type == 0x39u) {
+			// KYTY_DRAW_PIPE_EVENTS: after the draws before it were recorded (their queries).
+			DrainProtectionHelper(ProtectDrainReason::GuestSignal); // as TriggerEvent does first
+			Occlusion::DumpWithControl(*pipe.context, packet.event_count_control, packet.event_address);
+			return;
+		}
 		packet.cp->TriggerEvent(packet.event_type, packet.event_index, 0);
 		return;
 	}
@@ -313,17 +320,45 @@ bool DeferrableEvent(uint32_t event_type) {
 		case 0x2au:
 		case 0x2cu:
 		case 0x2eu: return true;
+		// KYTY_DRAW_PIPE_EVENTS: types TriggerEvent only logs, and occlusion dumps with host
+		// queries (they read the queries the draws in flight record, so they belong on stage B).
+		case 0x0du:
+		case 0x0eu:
+		case 0x12u:
+		case 0x17u:
+		case 0x18u:
+		case 0x19u:
+		case 0x1au:
+		case 0x1bu:
+		case 0x38u:
+		case 0x3au: return EventsEnabled();
+		case 0x39u: return EventsEnabled() && Occlusion::Enabled();
 		default: return false;
 	}
 }
 
-void QueueEvent(CommandProcessor& cp, uint32_t event_type, uint32_t event_index) {
+bool EventsEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_DRAW_PIPE_EVENTS");
+		const bool  on    = value != nullptr && value[0] == '1';
+		if (on) {
+			std::fprintf(stderr, "[draw-pipe] events: occlusion dumps and ignored event types run on stage B\n");
+		}
+		return on;
+	}();
+	return enabled;
+}
+
+void QueueEvent(CommandProcessor& cp, uint32_t event_type, uint32_t event_index, uint64_t event_address,
+                uint32_t event_count_control) {
 	auto& pipe = GetPipe();
 	auto& packet       = Acquire(*pipe.context);
 	packet.kind        = Kind::Event;
 	packet.cp          = &cp;
 	packet.event_type  = event_type;
 	packet.event_index = event_index;
+	packet.event_address       = event_address;
+	packet.event_count_control = event_count_control;
 	pipe.events++;
 	pipe.pending = false;
 	pipe.published.fetch_add(1, std::memory_order_release);

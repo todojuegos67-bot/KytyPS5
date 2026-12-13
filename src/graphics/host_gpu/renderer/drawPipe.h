@@ -65,6 +65,9 @@ struct Packet {
 	// Kind::Event: a guest EVENT_WRITE barrier (CommandProcessor::TriggerEvent), in order.
 	uint32_t          event_type  = 0;
 	uint32_t          event_index = 0;
+	// KYTY_DRAW_PIPE_EVENTS: an occlusion dump (0x39) runs in order on stage B with these.
+	uint64_t          event_address       = 0;
+	uint32_t          event_count_control = 0;
 };
 
 enum class Reason : uint8_t {
@@ -93,8 +96,11 @@ void Cancel();
 // Stage A: an EVENT_WRITE of this type only records a barrier (or nothing): it can run on the draw
 // thread in order instead of draining it.
 [[nodiscard]] bool DeferrableEvent(uint32_t event_type);
+// KYTY_DRAW_PIPE_EVENTS=1 (off): also occlusion dumps with host queries and the ignored event types.
+[[nodiscard]] bool EventsEnabled();
 // Stage A, with draws in flight: queues the event for the draw thread.
-void QueueEvent(CommandProcessor& cp, uint32_t event_type, uint32_t event_index);
+void QueueEvent(CommandProcessor& cp, uint32_t event_type, uint32_t event_index, uint64_t event_address = 0,
+                uint32_t event_count_control = 0);
 // Stage A: waits until stage B has run every packet. Nothing when none are in flight.
 void Drain(Reason reason, uint32_t opcode = 0);
 // Any thread: [address, address + size) overlaps the writes of a queued draw stage B has not
