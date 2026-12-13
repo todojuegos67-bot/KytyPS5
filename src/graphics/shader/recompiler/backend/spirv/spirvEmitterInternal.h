@@ -743,6 +743,12 @@ uint32_t EmitAtomicOperation(ValueEmitContext& ctx, const IR::Inst& inst, uint32
                              uint32_t scope);
 
 void EmitAtomicMemoryBarrier(EmitterState& state, IR::ResourceKind kind);
+// The device-scope fence after a buffer/image atomic whose returned value the guest never reads
+// (no GLC), in a program with no S_WAITCNT_VSCNT 0 (StoreCompletion): RDNA2 tracks such an atomic
+// only with VSCNT, so without that wait the guest orders it against nothing. The fence is then
+// dropped (KYTY_ATOMIC_FENCE=1 keeps it everywhere). LDS/GDS atomics keep theirs.
+void EmitAtomicMemoryBarrierIfOrdered(EmitterState& state, const IR::Inst& inst,
+                                      IR::ResourceKind kind);
 
 uint32_t EmitFloatAtomicReplacement(EmitterState& state, uint32_t old, uint32_t source,
                                     bool max_value);
