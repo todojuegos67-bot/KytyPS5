@@ -1599,6 +1599,32 @@ bool GpuSizedWrittenEnabled(uint64_t shader_hash);
 bool GpuSizedDynamicEnabled();
 bool GpuSizedDynamicDefault();
 
+// KYTY_GPU_SIZED_AUTO (apagado hasta probarlo; =1 lo enciende): un buffer escrito cuyo num_records (V# dword 2)
+// es tal cual un dword del SRT plano (ReadConst de slot inmediato, sin swizzle ni indice por
+// lane) se liga con la cota GPU_SIZED y el shader acota por el valor real que la GPU deja en ese
+// slot (mecanismo dinamico), en cualquier shader, sin lista de hashes. El hilo de render no
+// espera el contador. Si el host necesita ese valor para otra cosa (condicion, extension de
+// escritura), esa lectura sigue su camino exacto: nunca se usa un valor viejo.
+bool GpuSizedAutoEnabled() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_GPU_SIZED_AUTO");
+		return v != nullptr && v[0] == '1';
+	}();
+	return on && GpuSizedDynamicEnabled();
+}
+bool CountIsFlatSlot(const ResourcePlan& program, const DescriptorSource& src) {
+	if (src.dword_count != 4u || src.indirect_descriptor.has_value()) return false;
+	const auto* inst = src.dwords[2].Resolve().TryInstruction();
+	if (inst == nullptr || inst->GetOpcode() != ValueOpcode::ReadConst) return false;
+	const auto slot = inst->Arg(1).Resolve();
+	return slot.IsImmediate() && slot.GetType() == Type::U32 && slot.U32() < program.srt_reads.size();
+}
+bool GpuSizedWrittenFor(const ResourcePlan& program, uint32_t source) {
+	if (GpuSizedWrittenEnabled(program.shader_hash)) return true;
+	if (!GpuSizedAutoEnabled() || source >= program.descriptor_sources.size()) return false;
+	return CountIsFlatSlot(program, program.descriptor_sources[source]);
+}
+
 // KYTY_GPU_SIZED_ATOMIC_SHADERS=<hash>[,<hash>...] (hex): atomically updated buffers of the
 // listed shaders also bind a conservative record count when the GPU wrote theirs (with
 // KYTY_GPU_SIZED_WRITTEN on and the shader in its list): only for shaders whose atomics index
@@ -1681,7 +1707,7 @@ static std::vector<uint8_t> GpuFillSlots(const ResourcePlan& plan) {
 		std::vector<uint8_t> other(plan.descriptor_sources.size(), 0u);
 		for (const auto& buffer: plan.info.buffers) {
 			if (buffer.source >= sized_sources.size()) continue;
-			if ((!buffer.written || GpuSizedWrittenEnabled(plan.shader_hash)) &&
+			if ((!buffer.written || GpuSizedWrittenFor(plan, buffer.source)) &&
 			    (!buffer.atomic || GpuSizedAtomicEnabled(plan.shader_hash))) {
 				sized_sources[buffer.source] = 1u;
 			} else {
@@ -2016,7 +2042,7 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 			// A GPU-sized written buffer (KYTY_GPU_SIZED_WRITTEN_SHADERS) binds a conservative record
 			// count, so its dword 2 is no host need here either: the GPU fills the slots under it.
 			if (source != nullptr && source->dword_count == 4u &&
-			    !source->indirect_descriptor.has_value() && GpuSizedWrittenEnabled(plan.shader_hash) &&
+			    !source->indirect_descriptor.has_value() && GpuSizedWrittenFor(plan, buffer.source) &&
 			    (!buffer.atomic || GpuSizedAtomicEnabled(plan.shader_hash))) {
 				for (const uint32_t dword: {0u, 1u, 3u}) {
 					MarkCleanFlatSlots(plan, nullptr, plan.clean_flat_slots, source->dwords[dword]);
@@ -2617,7 +2643,7 @@ bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRuntime& run
 					        NormalizeIndirectStoreBuffer))
 						return false;
 				}
-			} else if ((!base.written || GpuSizedWrittenEnabled(program.shader_hash)) &&
+			} else if ((!base.written || GpuSizedWrittenFor(program, base.source)) &&
 			           (!base.atomic || GpuSizedAtomicEnabled(program.shader_hash)) &&
 			           GpuSizedBuffersEnabled() && (active.empty() || active[base.source])) {
 				// A read-only buffer whose record count (V# dword 2) the GPU wrote: binding it
@@ -2743,7 +2769,12 @@ bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRuntime& run
 							const char* env = std::getenv("KYTY_GPU_SIZED_SSA");
 							return env == nullptr || env[0] != '0';
 						}();
-						if (gpu_records_flat == BufferResource::NoGpuRecords && ssa &&
+						const bool listed_written = GpuSizedWrittenEnabled(program.shader_hash);
+						if (!listed_written && base.written && gpu_records_flat == BufferResource::NoGpuRecords) {
+							ok    = walker_ref.Evaluate(src.dwords[2], value.dwords[2]);
+							sized = false;
+						}
+						if (gpu_records_flat == BufferResource::NoGpuRecords && ssa && sized &&
 						    ((value.dwords[1] >> 31u) & 1u) == 0u &&
 						    ((value.dwords[3] >> 23u) & 1u) == 0u) {
 							gpu_records_ssa = true;
