@@ -31,7 +31,8 @@
 #ifdef _WIN32
 // Sin <windows.h>: su macro MemoryBarrier rompe vk::MemoryBarrier en quien incluya esta cabecera.
 extern "C" __declspec(dllimport) unsigned short __stdcall RtlCaptureStackBackTrace(unsigned long, unsigned long, void**, unsigned long*);
-extern "C" __declspec(dllimport) void* __stdcall GetModuleHandleW(const wchar_t*);
+// Base del exe sin GetModuleHandleW (choca con libloaderapi.h si otro .cpp ya incluyo windows.h).
+extern "C" char __ImageBase;
 #endif
 
 namespace Libs::Graphics::BarrierSites {
@@ -84,7 +85,7 @@ inline void FillSite(SiteKey& key, const std::source_location* loc) {
 	key.loc = loc;
 	if (loc != nullptr) return;
 #ifdef _WIN32
-	static const uint64_t base = reinterpret_cast<uint64_t>(GetModuleHandleW(nullptr));
+	static const uint64_t base = reinterpret_cast<uint64_t>(&__ImageBase);
 	void*                 frames[5] {};
 	// Salta este marco; 5 marcos cubren los ganchos (barrierSink/barrierMerge) y el sitio del emulador.
 	const unsigned short n = RtlCaptureStackBackTrace(1, 5, frames, nullptr);
