@@ -106,6 +106,7 @@ public:
 		bool                      reset = false;
 		Kind                      kind  = Kind::Graphics;
 		bool                      light = false; // (par-ligero) state pass only, whole, no chunks for the workers
+		bool                      whole = false; // (par-entera) one chunk, the whole of it, for a worker
 	};
 	// KYTY_SPECULATE=3 (run-ahead): the command buffer committed from its start as TranslateAndCommit does, from the
 	// speculation translated ahead for it when that started from the state `cp` has, and the graphics queue's command
@@ -214,6 +215,7 @@ private:
 		Pm4Execution start_at; // where its translation began
 		bool         failed = false, progressed = false;
 		bool         blind  = false; // translated without the one before it while that was not done (mode 4)
+		bool         whole  = false; // (par-entera) a whole small DCB in one chunk
 		size_t       submitted = 0, next = 0; // recorded command buffers submitted, segments committed
 		uint64_t     last_tick = 0;           // the tick the last of them was submitted with (0: none)
 		size_t       blocked   = SIZE_MAX;    // the wait hole the commit waits at
@@ -378,6 +380,16 @@ private:
 	uint64_t                          m_waits_for_ahead = 0, m_ahead_misses = 0; // (the report's)
 	// (par-trozo) The report's: waits for a command buffer's first chunk (count, ns), chunks the ramp cut short.
 	uint64_t                          m_waits_first = 0, m_wait_first_ns = 0, m_ramp_chunks = 0;
+	// (par-entera) Render thread (Finish/Report/CommitReady): whole DCBs committed, their first-chunk waits (count, ns),
+	// push-to-start; frames with no chunked result (light) and with one (heavy); holes, segments and hole reasons of the
+	// frame being finished, then by light / heavy frame.
+	uint64_t m_ent_results = 0, m_ent_waits = 0, m_ent_wait_ns = 0, m_ent_start_ns = 0, m_ent_started = 0;
+	uint64_t m_ent_frame = UINT64_MAX, m_ent_light_frames = 0, m_ent_heavy_frames = 0;
+	bool     m_ent_frame_heavy = false;
+	uint64_t m_ent_f_holes = 0, m_ent_f_segs = 0, m_ent_f_results = 0;
+	uint64_t m_ent_l_holes = 0, m_ent_l_segs = 0, m_ent_l_results = 0, m_ent_h_holes = 0, m_ent_h_segs = 0, m_ent_h_results = 0;
+	std::unordered_map<const char*, uint64_t> m_ent_f_reasons, m_ent_l_reasons, m_ent_h_reasons;
+	void                                      EnteraNote(const Result& r);
 	uint64_t                          m_blind = 0, m_stopped = 0, m_blind_stopped = 0; // (the report's)
 	// (The report's: the GPU thread's time waiting for a translation; from a push to its translation's start; the
 	// translations by duration: < 0.5, 1, 2, 4, 8 ms and longer, and the longest.)

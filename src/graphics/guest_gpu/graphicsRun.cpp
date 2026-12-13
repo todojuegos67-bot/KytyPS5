@@ -2077,8 +2077,13 @@ void GuestGpu::ParPush(Speculation* ahead, Submission& submission) {
 	if (kind == Speculation::Job::Kind::Graphics) {
 		const uint32_t limit = ParRender::LigeroUmbral();
 		submission.par_work  = CountChunkWork(submission.commands);
-		submission.par_light = limit != 0 && !ParRender::ShadowOnly() && submission.par_work < limit;
-		if (submission.par_light) {
+		const uint32_t entera = ParRender::ShadowOnly() ? 0u : ParRender::EnteraUmbral(); // (par-entera)
+		submission.par_whole  = entera != 0 && submission.par_work < entera;
+		submission.par_light  = !submission.par_whole && limit != 0 && !ParRender::ShadowOnly() && submission.par_work < limit;
+		if (submission.par_whole) {
+			ParRender::g_ent_dcb.fetch_add(1, std::memory_order_relaxed);
+			ParRender::g_ent_draws.fetch_add(submission.par_work, std::memory_order_relaxed);
+		} else if (submission.par_light) {
 			ParRender::g_lig_dcb.fetch_add(1, std::memory_order_relaxed);
 			ParRender::g_lig_draws.fetch_add(submission.par_work, std::memory_order_relaxed);
 		} else {
@@ -2090,6 +2095,7 @@ void GuestGpu::ParPush(Speculation* ahead, Submission& submission) {
 	Speculation::Job job {submission.serial, submission.commands, submission.reset_processor, kind};
 	job.light = submission.par_light;
 	ParRender::g_tr_frame_push.fetch_add(1, std::memory_order_relaxed); // (par-transicion: a heavy frame)
+	job.whole = submission.par_whole; // (par-entera)
 	ahead->Push(job);
 }
 
@@ -2136,6 +2142,8 @@ void GuestGpu::Enqueue(Submission submission) {
 			const bool graphics = submission.type == SubmissionType::Graphics && submission.constant_commands.empty();
 			const uint32_t work = graphics ? CountChunkWork(submission.commands) : 0;
 			bypass              = !ParRender::ShadowOnly() && (!graphics || work < ParRender::LigeroUmbral());
+			// (par-entera) A DCB that goes whole to a worker is pushed (nothing else changes: flips/others as before).
+			if (graphics && work < ParRender::EnteraUmbral()) bypass = false;
 		}
 		if (bypass) {
 			ParRender::g_lig_total.fetch_add(1, std::memory_order_relaxed);

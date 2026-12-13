@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 extern "C" {
@@ -459,7 +460,7 @@ bool Speculation::StatePass(const Job& job, uint64_t which) {
 		if (ramp > 0) size = std::min<uint32_t>(full, static_cast<uint32_t>(std::clamp(ramp, 8, 128)));
 	}
 	// (par-ligero) A light one: no boundaries, one chunk, the whole of it, for its record only (not for the workers).
-	if (job.light) m_state->SetChunking(0);
+	if (job.light || job.whole) m_state->SetChunking(0); // (par-entera: whole, one chunk, for a worker)
 	else m_state->SetChunking(size, shadow_only);
 	// (par-expo) The DCB with the exposure chain: every chunk of it to the GPU thread, in order (local/par-render.h).
 	const bool expo_main = !job.light && ParRender::ExposureMain() && HoldsExposureChain(job.commands);
@@ -648,6 +649,7 @@ void Speculation::AheadRun(Translator& translator) {
 		if (work_chunk == 0) {
 			m_start_delay_ns += NowNs() - work->pushed_ns;
 			++m_started;
+			if (job.whole) m_ent_start_ns += NowNs() - work->pushed_ns, ++m_ent_started; // (par-entera, under m_mutex)
 		}
 		const Spec::State* record = RecordOf(before_serial, before_chunk);
 		const bool         blind  = previous == nullptr && record == nullptr && job.serial > m_done_serial + 1;
@@ -660,6 +662,7 @@ void Speculation::AheadRun(Translator& translator) {
 		result->chunk  = work_chunk;
 		result->pass   = which;
 		result->blind  = blind;
+		result->whole  = job.whole; // (par-entera)
 		Spec::LeavePackets();
 		lock.lock();
 		{
@@ -734,6 +737,8 @@ Speculation::Outcome Speculation::CommitReady(CommandProcessor& cp, const Job& j
 				m_ahead_wake.wait(lock, [&] { return !translating(); });
 				m_wait_ns += NowNs() - waited;
 				if (chunk == 0) ++m_waits_first, m_wait_first_ns += NowNs() - waited; // (par-trozo)
+				if (const auto* e = chunk == 0 ? EntryOf(job.serial) : nullptr; e != nullptr && e->job.whole)
+					++m_ent_waits, m_ent_wait_ns += NowNs() - waited; // (par-entera)
 				continue;
 			}
 			// (espera-pase, KYTY_PAR_ESPERA_PASE: local/espera-pase.h) Not cut by the state pass yet, and the pass is on this
@@ -1503,6 +1508,7 @@ void Speculation::Verify(Result& result, size_t index, const CommandProcessor& s
 	// Tirado (nada entregado); sus huecos no cuentan en el informe.
 	std::vector<const char*> reasons;
 	for (const auto& hole: vres->holes) reasons.push_back(hole.reason);
+	vres->serial = 0; // (par-entera: a verification's, not counted: EnteraNote)
 	Finish(std::move(vres), 0);
 	for (const auto* reason: reasons)
 		if (auto it = m_hole_reasons.find(reason); it != m_hole_reasons.end() && it->second != 0) --it->second;
@@ -1671,6 +1677,7 @@ void Speculation::Finish(std::unique_ptr<Result> result, size_t first) {
 	auto& scheduler = m_renderer.GetCommandScheduler();
 	auto& r         = *result;
 	for (const auto& hole: r.holes) ++m_hole_reasons[hole.reason];
+	EnteraNote(r); // (par-entera)
 	if (first < r.state.closed.size() || !r.recorder->recorded.empty() || r.recorder->open != SIZE_MAX)
 		scheduler.DiscardRecorded(*r.recorder);
 	// (Its rings' data is read by the command buffers it submitted, done with the last; none submitted: free now. Not
@@ -1690,6 +1697,34 @@ void Speculation::Finish(std::unique_ptr<Result> result, size_t first) {
 	Unlink(&r.state, RecordOf(r.serial, r.chunk));
 	r.retired = ++m_clock;
 	owner.free.push_back(std::move(result));
+}
+
+// (par-entera) A committed or dropped result (render thread, Finish): its frame light (no chunked result in it) or heavy,
+// its holes and reasons with that frame's once the next frame's first comes.
+void Speculation::EnteraNote(const Result& r) {
+	if (r.serial == 0) return; // (a verification's; the tej shadow is another Speculation: its own members)
+	const auto frame = m_renderer.FrameNumber();
+	if (frame != m_ent_frame) {
+		if (m_ent_frame != UINT64_MAX && m_ent_f_results != 0) {
+			auto& holes   = m_ent_frame_heavy ? m_ent_h_holes : m_ent_l_holes;
+			auto& segs    = m_ent_frame_heavy ? m_ent_h_segs : m_ent_l_segs;
+			auto& results = m_ent_frame_heavy ? m_ent_h_results : m_ent_l_results;
+			auto& reasons = m_ent_frame_heavy ? m_ent_h_reasons : m_ent_l_reasons;
+			++(m_ent_frame_heavy ? m_ent_heavy_frames : m_ent_light_frames);
+			holes += m_ent_f_holes, segs += m_ent_f_segs, results += m_ent_f_results;
+			for (const auto& [reason, n]: m_ent_f_reasons) reasons[reason] += n;
+		}
+		m_ent_frame       = frame;
+		m_ent_frame_heavy = false;
+		m_ent_f_holes = m_ent_f_segs = m_ent_f_results = 0;
+		m_ent_f_reasons.clear();
+	}
+	if (r.whole) ++m_ent_results;
+	else m_ent_frame_heavy = true;
+	++m_ent_f_results;
+	m_ent_f_holes += r.holes.size();
+	m_ent_f_segs += r.segment_ends.size();
+	for (const auto& hole: r.holes) ++m_ent_f_reasons[hole.reason];
 }
 
 void Speculation::ShadowRelease(uint64_t pending, uint64_t tick) {
@@ -1805,6 +1840,35 @@ void Speculation::Report() {
 	            static_cast<double>(m_waits_first) / frames, ms(m_wait_first_ns),
 	            static_cast<double>(m_waits_for_ahead) / frames, ms(m_wait_ns), static_cast<double>(m_ramp_chunks) / frames);
 	m_waits_first = m_wait_first_ns = m_ramp_chunks = 0;
+	{ // (par-entera) Whole small DCBs (one chunk each, to the workers) and light / heavy frames' holes, separately.
+		const auto ent   = ParRender::g_ent_dcb.exchange(0, std::memory_order_relaxed);
+		const auto draws = ParRender::g_ent_draws.exchange(0, std::memory_order_relaxed);
+		uint64_t   start_ns = 0, started = 0;
+		{
+			std::lock_guard lock(m_mutex);
+			start_ns = std::exchange(m_ent_start_ns, 0);
+			started  = std::exchange(m_ent_started, 0);
+		}
+		const auto per = [](uint64_t a, uint64_t b) { return b != 0 ? static_cast<double>(a) / static_cast<double>(b) : 0.0; };
+		std::printf("[par-entera] KYTY_PAR_ENTERA=%u: DCB enteras empujadas %.1f/frame (%.1f draws cada una), comprometidas "
+		            "%.1f/frame; empuje->inicio %.3f ms de media; esperas a su trozo %.1f/frame %.2f ms; fotogramas ligeros "
+		            "(sin trozos de DCB grandes) %llu: %.1f traducciones/frame, segmentos %.1f, huecos %.1f (%.0f %%); "
+		            "pesados %llu: %.1f traducciones/frame, segmentos %.1f, huecos %.1f (%.0f %%)",
+		            ParRender::EnteraUmbral(), static_cast<double>(ent) / frames, per(draws, ent),
+		            static_cast<double>(m_ent_results) / frames, per(start_ns, started) / 1e6,
+		            static_cast<double>(m_ent_waits) / frames, ms(m_ent_wait_ns),
+		            static_cast<unsigned long long>(m_ent_light_frames), per(m_ent_l_results, m_ent_light_frames),
+		            per(m_ent_l_segs, m_ent_light_frames), per(m_ent_l_holes, m_ent_light_frames),
+		            100.0 * per(m_ent_l_holes, m_ent_l_holes + m_ent_l_segs),
+		            static_cast<unsigned long long>(m_ent_heavy_frames), per(m_ent_h_results, m_ent_heavy_frames),
+		            per(m_ent_h_segs, m_ent_heavy_frames), per(m_ent_h_holes, m_ent_heavy_frames),
+		            100.0 * per(m_ent_h_holes, m_ent_h_holes + m_ent_h_segs));
+		print("huecos en fotogramas ligeros", m_ent_l_reasons);
+		print("huecos en fotogramas pesados", m_ent_h_reasons);
+		std::printf("\n");
+		m_ent_results = m_ent_waits = m_ent_wait_ns = m_ent_light_frames = m_ent_heavy_frames = 0;
+		m_ent_l_holes = m_ent_l_segs = m_ent_l_results = m_ent_h_holes = m_ent_h_segs = m_ent_h_results = 0;
+	}
 	{ // (par-ligero) Per DCB at its push: few draws, the GPU thread the normal way; the rest to the workers.
 		const auto lig   = ParRender::g_lig_dcb.exchange(0, std::memory_order_relaxed);
 		const auto lig_d = ParRender::g_lig_draws.exchange(0, std::memory_order_relaxed);

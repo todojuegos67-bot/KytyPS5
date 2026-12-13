@@ -416,6 +416,29 @@ inline void TransicionFrame() {
 	g_tr_fr_heavy = g_tr_fr_light = 0;
 	std::memset(g_tr_acc, 0, sizeof(g_tr_acc));
 }
+// (par-entera, idea 3, 12-13) KYTY_PAR_ENTERA=N (16-4096; 0/sin poner = apagado, como antes), por entorno o dentro de
+// una ventana de KYTY_CONVAR_AB (en vivo): en el modo 4, una DCB grafica de la cola 0 con menos de N draws+dispatches
+// (CountChunkWork) va ENTERA a un trabajador como UN solo trozo (sin cortes internos ni rampa), en vez de ir por
+// par-ligero al hilo de render: muchas DCB pequenas se traducen a la vez en los trabajadores y el hilo de render solo
+// las compromete en orden. Tiene prioridad sobre KYTY_PAR_LIGERO, y con ella par-ligero 2 no se salta esas DCB (se
+// empujan). Lo que se traduce no cambia: un trozo sin cortes es el mismo camino que el ultimo trozo de una DCB grande
+// (chunk.last, sin `stop`). Leido en Enqueue/ParPush (hilo del juego) y por eso el puntero va en un atomico.
+[[nodiscard]] inline uint32_t EnteraUmbral() {
+	static const int env = [] {
+		const char* v = std::getenv("KYTY_PAR_ENTERA");
+		return v != nullptr ? static_cast<int>(std::strtol(v, nullptr, 10)) : 0;
+	}();
+	static std::atomic<std::atomic<int>*> slot {nullptr};
+	int k = env;
+	if (AbInterruptores::g_ready.load(std::memory_order_acquire)) {
+		auto* s = slot.load(std::memory_order_acquire);
+		if (s == nullptr) slot.store(s = AbInterruptores::Slot("KYTY_PAR_ENTERA"), std::memory_order_release);
+		if (const int w = s->load(std::memory_order_relaxed); w > 0) k = w;
+	}
+	return k > 0 ? static_cast<uint32_t>(std::clamp(k, 16, 4096)) : 0u;
+}
+inline std::atomic<uint64_t> g_ent_dcb {0};   // DCB enteras (un trozo, a los trabajadores)
+inline std::atomic<uint64_t> g_ent_draws {0}; // sus draws+dispatches
 
 // GuestGpu::Enqueue (hilo del juego, bajo m_queue_mutex): esta DCB va a los trabajadores. Sin el A/B: siempre (como el
 // modo 4 de siempre).

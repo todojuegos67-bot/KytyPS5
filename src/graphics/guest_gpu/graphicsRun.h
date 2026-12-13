@@ -119,6 +119,7 @@ private:
 		bool par_pushed = false;
 		// (par-ligero, ParRender::LigeroUmbral) Pushed for the state pass only: the GPU thread translates it the normal way.
 		bool     par_light = false;
+		bool     par_whole = false; // (par-entera) whole, one chunk, to a worker
 		uint32_t par_work  = 0; // its draws+dispatches (UINT32_MAX: not counted)
 		// (par-ligero 2, ParRender::LigeroTotal) Held back at Enqueue while an unarmed slice ran: pushed at the next Latch.
 		bool par_deferred = false;
