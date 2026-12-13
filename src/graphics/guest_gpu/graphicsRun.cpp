@@ -152,6 +152,7 @@
 #include "local/pm4-ops.h" // (pm4-ops: [pm4-ops])
 #include "local/redundancia.h" // (redundancia, KYTY_REDUNDANCIA: censo)
 #include "local/prep-mt.h" // (prep-mt, KYTY_PREP_MT)
+#include "local/par-acb-ya.h" // (par-acb-ya, KYTY_PAR_ACB_YA en KYTY_CONVAR_AB)
 #include <string>
 #include <vector>
 
@@ -2776,6 +2777,7 @@ bool GuestGpu::Process(Submission& submission) {
 		PrepMt::OnFrame();   // (prep-mt: [prep-mt] cada 5 s)
 		CensoPm4::OnFrame(); // (w18)
 		CullFlush::OnFrame(); // (cull-flush: the per-frame cap restarts here; FlipPreparation never comes in a game session)
+		if (ParRender::ModeOn()) ParAcbYa::OnFrame(LiveControl::g_render_idle_ns); // (par-acb-ya: solo con el modo 4)
 		if (const double frames = Envio2::NoteFrame(); frames > 0) Envio3::Print(frames); // (envio2/envio3)
 		return true;
 	}
@@ -3124,7 +3126,11 @@ bool GuestGpu::Process(Submission& submission) {
 					CullBits::g_envio_culls.fetch_add(1, std::memory_order_relaxed);
 					if (m_renderer.GetCommandScheduler().DeferWouldHold()) CullBits::g_envio_extra.fetch_add(1, std::memory_order_relaxed);
 				}
-				if (complete && !serie1_lane && !envio && !(prisa && Serie1::g_ultimo == 1)) cp.BufferFlushDeferrable();
+				// (par-acb-ya, KYTY_PAR_ACB_YA en una ventana de KYTY_CONVAR_AB) modo 4 armado: lo traducido por el camino
+				// normal va a la GPU YA (sus etiquetas ya se escribieron al traducir; E1 va apagado en el modo 4).
+				const bool ya = complete && ParRender::Armed() && ParAcbYa::On();
+				if (ya) ParAcbYa::g_adelantados.fetch_add(1, std::memory_order_relaxed);
+				if (complete && !serie1_lane && !envio && !(prisa && Serie1::g_ultimo == 1) && !ya) cp.BufferFlushDeferrable();
 				else cp.BufferFlush();
 			} else if (complete) {
 				m_renderer.GetGpuResources().EndSubmission();
@@ -3295,7 +3301,10 @@ bool GuestGpu::Process(Submission& submission) {
 					CullBits::g_envio_culls.fetch_add(1, std::memory_order_relaxed);
 					if (m_renderer.GetCommandScheduler().DeferWouldHold()) CullBits::g_envio_extra.fetch_add(1, std::memory_order_relaxed);
 				}
-				if (complete && !envio && !(prisa && Serie1::g_ultimo == 1)) cp.BufferFlushDeferrable();
+				// (par-acb-ya) modo 4 armado: el ACB (la cadena del cull q49) a la GPU YA, en su propio envio.
+				const bool ya = complete && ParRender::Armed() && ParAcbYa::On();
+				if (ya) ParAcbYa::g_adelantados.fetch_add(1, std::memory_order_relaxed);
+				if (complete && !envio && !(prisa && Serie1::g_ultimo == 1) && !ya) cp.BufferFlushDeferrable();
 				else cp.BufferFlush();
 			} else if (complete) {
 				m_renderer.GetGpuResources().EndSubmission();
