@@ -129,7 +129,7 @@ measured on and off.
 | `KYTY_WEAVE_TURN_LISTS` (`weave_turn_lists`) | 2 | 2: a marked part's layouts walk the worker's events (with turn cuts' bit 4); 4: the events checked against the marks |
 | `KYTY_WEAVE_DRAW_INDIRECT` (`weave_draw_indirect`) | 1 | The GPU thread's `DRAW_INDIRECT` of GPU-written arguments made a table draw; 2 checks its record |
 | `KYTY_WEAVE_CONTRACT` (`weave_contract`) | 1 | A strand's layouts placed at its first draw from the image ranges its draws bring; 2 verifies them, 3 with planted moves |
-| `KYTY_WEAVE_SECONDARIES` (`weave_secondaries`) | 1 | Whole strands recorded by their workers as secondary command buffers, executed in place of their replay. Needs `VK_KHR_maintenance7`, enabled at the device's creation only where the weave will run and this reads 1 |
+| `KYTY_WEAVE_SECONDARIES` (`weave_secondaries`) | 0 | 1: whole strands recorded by their workers as secondary command buffers, executed in place of their replay. Needs `VK_KHR_maintenance7`, enabled at the device's creation only where the weave will run and this reads 1 |
 | `KYTY_WEAVE_LEAN_MAKE` (`weave_lean_make`) | 5 | Bits: 1 the parcel end's lists deduplicated by hash; 4 a worker's draw-state key from the observer's changes; 8 with 4 both keys compared |
 | `KYTY_HOT_CONSTANTS` (`hot_constants`) | 1 | Pages the pointer-read syncs upload frame after frame left CPU-dirty for a lease (`src/local/hot-constants.h`) |
 | `KYTY_RESULT_SNAPSHOTS` (`result_snapshots`) | 2 | Small GPU results the game reads back copied behind its barriers and served at its read fault (`src/local/result-snapshots.h`) |

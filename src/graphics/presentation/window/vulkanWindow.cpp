@@ -159,7 +159,7 @@ static void AddPipelineBinaryExtensions(const std::vector<vk::ExtensionPropertie
 }
 
 // VK_KHR_maintenance7 for the weave's secondaries, only where the weave will run (Weave::Predicted: the device is made
-// before the switches are read) and KYTY_WEAVE_SECONDARIES reads 1 (its weave value when unset): elsewhere the device is
+// before the switches are read) and KYTY_WEAVE_SECONDARIES reads 1 (0 when unset, its base value): elsewhere the device is
 // upstream's, and the live switch weave_secondaries does nothing.
 static void AddSecondaryExtensions(const std::vector<vk::ExtensionProperties>& available,
                                    std::vector<const char*>&                   extensions) {
