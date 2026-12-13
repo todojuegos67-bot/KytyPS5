@@ -48,11 +48,14 @@ inline bool Enabled() {
 }
 
 struct SiteKey {
-	const std::source_location* loc = nullptr;
-	uint64_t                    rva[5] {};
+	// file_name() es un literal estatico (estable); el source_location en si vive en la pila de
+	// CommandRecorder y muere al volver (crash strrchr(0x80) en SiteName, medir-gpu 13/12 t=9.9).
+	const char* file = nullptr;
+	uint64_t    line = 0;
+	uint64_t    rva[5] {};
 	uint64_t                    src = 0, src_access = 0, dst = 0, dst_access = 0;
 	bool operator==(const SiteKey& o) const {
-		return loc == o.loc && std::memcmp(rva, o.rva, sizeof(rva)) == 0 && src == o.src &&
+		return file == o.file && line == o.line && std::memcmp(rva, o.rva, sizeof(rva)) == 0 && src == o.src &&
 		       src_access == o.src_access && dst == o.dst && dst_access == o.dst_access;
 	}
 };
@@ -82,8 +85,11 @@ inline State& Get() {
 }
 
 inline void FillSite(SiteKey& key, const std::source_location* loc) {
-	key.loc = loc;
-	if (loc != nullptr) return;
+	if (loc != nullptr) {
+		key.file = loc->file_name();
+		key.line = loc->line();
+		return;
+	}
 #ifdef _WIN32
 	static const uint64_t base = reinterpret_cast<uint64_t>(&__ImageBase);
 	void*                 frames[5] {};
@@ -95,10 +101,10 @@ inline void FillSite(SiteKey& key, const std::source_location* loc) {
 
 inline std::string SiteName(const SiteKey& k) {
 	char text[160];
-	if (k.loc != nullptr) {
-		const char* file  = k.loc->file_name();
+	if (k.file != nullptr) {
+		const char* file  = k.file;
 		const char* slash = std::max(std::strrchr(file, '/'), std::strrchr(file, '\\'));
-		std::snprintf(text, sizeof(text), "%s:%u", slash != nullptr ? slash + 1 : file, static_cast<unsigned>(k.loc->line()));
+		std::snprintf(text, sizeof(text), "%s:%u", slash != nullptr ? slash + 1 : file, static_cast<unsigned>(k.line));
 	} else {
 		std::snprintf(text, sizeof(text), "rva:%llx<%llx<%llx<%llx<%llx", static_cast<unsigned long long>(k.rva[0]),
 		              static_cast<unsigned long long>(k.rva[1]), static_cast<unsigned long long>(k.rva[2]),
