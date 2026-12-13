@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
 
 #include "local/ab-interruptores.h"
 
@@ -175,6 +176,25 @@ inline std::atomic<int64_t> g_inflight {0};
 // Para el informe: DCB graficas de la cola 0 que el juego envio, y cuantas fueron a los trabajadores.
 inline std::atomic<uint64_t> g_enq_graphics {0};
 inline std::atomic<uint64_t> g_push_graphics {0};
+// (par-ligero) KYTY_PAR_LIGERO=N (64 por defecto; 0 = todas como antes): en el modo 4, una DCB grafica de la cola 0 con
+// menos de N draws+dispatches (contados en Enqueue sobre sus cabeceras PM4; una con INDIRECT_BUFFER o un paquete
+// desconocido cuenta como grande) no va a los trabajadores: la pasada de estado la recorre entera de una vez (su
+// registro, para que las DCB de detras lean sus escrituras pendientes), sin trozos para los hilos, y el hilo de render
+// la traduce por el camino normal, sin preparar/commit/after/huecos ni esperas al primer trozo. Decidido por DCB al
+// empujarla: reacciona en el mismo fotograma. Contadores para la linea [par-ligero].
+[[nodiscard]] inline uint32_t LigeroUmbral() {
+	static const uint32_t u = [] {
+		const char* v = std::getenv("KYTY_PAR_LIGERO");
+		const long  k = v != nullptr ? std::strtol(v, nullptr, 10) : 64;
+		return k > 0 ? static_cast<uint32_t>(std::min<long>(k, 100000)) : 0u;
+	}();
+	return u;
+}
+inline std::atomic<uint64_t> g_lig_dcb {0};    // DCB ligeras (al hilo de render, camino normal)
+inline std::atomic<uint64_t> g_lig_draws {0};  // sus draws+dispatches
+inline std::atomic<uint64_t> g_lig_ns {0};     // tiempo del hilo de render en ellas
+inline std::atomic<uint64_t> g_spec_dcb {0};   // DCB graficas empujadas a los trabajadores
+inline std::atomic<uint64_t> g_spec_draws {0}; // sus draws+dispatches (las grandes sin contar: INDIRECT_BUFFER)
 // (A/B) La ventana echada por el hilo de render (B = se empuja) y si su trozo actual va armado (ver arriba).
 inline std::atomic<bool> g_latch_b {false};
 inline std::atomic<bool> g_armed {true}; // (antes del primer Latch: armado, lo prudente)

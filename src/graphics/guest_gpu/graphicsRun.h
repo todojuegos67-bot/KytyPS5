@@ -117,6 +117,9 @@ private:
 		// (par-render, KYTY_PAR_RENDER / KYTY_SPECULATE=4) Pushed to the parallel translation at Enqueue (with the A/B, only
 		// in its B windows); one not pushed is translated the normal way.
 		bool par_pushed = false;
+		// (par-ligero, ParRender::LigeroUmbral) Pushed for the state pass only: the GPU thread translates it the normal way.
+		bool     par_light = false;
+		uint32_t par_work  = 0; // its draws+dispatches (UINT32_MAX: not counted)
 	};
 
 	void              Enqueue(Submission submission);

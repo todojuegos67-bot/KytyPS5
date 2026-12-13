@@ -2025,6 +2025,29 @@ void CommandProcessor::DmaData(uint8_t engine, uint8_t dst_sel, uint8_t dst_cach
 	                        dst_gds, src_gds);
 }
 
+// (par-ligero) A command buffer's draws and dispatches, by its type-3 headers; UINT32_MAX when it calls another (its
+// work is not here) or holds what the walk cannot step over.
+static uint32_t CountChunkWork(std::span<const uint32_t> commands) {
+	uint32_t n = 0;
+	for (size_t i = 0; i < commands.size();) {
+		const uint32_t header = commands[i];
+		switch (header >> 30u) {
+			case 3: {
+				const uint32_t op = (header >> 8u) & 0xffu;
+				if (op == Pm4::IT_INDIRECT_BUFFER || op == Pm4::IT_INDIRECT_BUFFER_CNST) return UINT32_MAX;
+				if (IsChunkWork(op)) ++n;
+				const uint32_t len = KYTY_PM4_LEN(header);
+				if (len == 0) return UINT32_MAX;
+				i += len;
+				break;
+			}
+			case 2: i += 1; break;
+			default: return UINT32_MAX;
+		}
+	}
+	return n;
+}
+
 void GuestGpu::Enqueue(Submission submission) {
 	EXIT_IF(submission.queue_id >= QueueCount);
 	Common::LockGuard lock(m_queue_mutex);
@@ -2050,12 +2073,29 @@ void GuestGpu::Enqueue(Submission submission) {
 		submission.par_pushed = true;
 		if (submission.type == SubmissionType::Graphics)
 			ParRender::g_push_graphics.fetch_add(1, std::memory_order_relaxed);
-		ahead->Push({submission.serial, submission.commands, submission.reset_processor,
-		             submission.type == SubmissionType::FlipPreparation || submission.type == SubmissionType::FrameBoundary
-		                 ? Speculation::Job::Kind::Flip
-		             : submission.type == SubmissionType::Graphics && submission.constant_commands.empty()
-		                 ? Speculation::Job::Kind::Graphics
-		                 : Speculation::Job::Kind::Other});
+		const auto kind = submission.type == SubmissionType::FlipPreparation ||
+		                          submission.type == SubmissionType::FrameBoundary
+		                      ? Speculation::Job::Kind::Flip
+		                  : submission.type == SubmissionType::Graphics && submission.constant_commands.empty()
+		                      ? Speculation::Job::Kind::Graphics
+		                      : Speculation::Job::Kind::Other;
+		// (par-ligero) Few draws: the state pass only (its record), the GPU thread the normal way (graphicsRun.h).
+		if (kind == Speculation::Job::Kind::Graphics) {
+			const uint32_t limit = ParRender::LigeroUmbral();
+			submission.par_work  = CountChunkWork(submission.commands);
+			submission.par_light = limit != 0 && !ParRender::ShadowOnly() && submission.par_work < limit;
+			if (submission.par_light) {
+				ParRender::g_lig_dcb.fetch_add(1, std::memory_order_relaxed);
+				ParRender::g_lig_draws.fetch_add(submission.par_work, std::memory_order_relaxed);
+			} else {
+				ParRender::g_spec_dcb.fetch_add(1, std::memory_order_relaxed);
+				if (submission.par_work != UINT32_MAX)
+					ParRender::g_spec_draws.fetch_add(submission.par_work, std::memory_order_relaxed);
+			}
+		}
+		Speculation::Job job {submission.serial, submission.commands, submission.reset_processor, kind};
+		job.light = submission.par_light;
+		ahead->Push(job);
 	}
 	// (tej, KYTY_TEJ F1) La sombra recibe una copia de cada envio de la cola 0 (sus ordenes copiadas aqui).
 	if (submission.queue_id == 0 && Tej::Mode() != 0)
@@ -2835,7 +2875,20 @@ bool GuestGpu::Process(Submission& submission) {
 	// (par-render: in mode 4 only what was pushed; the rest the normal way, as without it.)
 	const bool speculate = submission.type == SubmissionType::Graphics && submission.queue_id == 0 &&
 	                       kyty_local_speculate_mode.load(std::memory_order_relaxed) != 0 &&
-	                       (kyty_local_speculate_mode.load(std::memory_order_relaxed) != 4 || submission.par_pushed);
+	                       (kyty_local_speculate_mode.load(std::memory_order_relaxed) != 4 ||
+	                        (submission.par_pushed && !submission.par_light)); // (par-ligero: normal way)
+	// (par-ligero) The GPU thread's time on a light one, for the report.
+	struct LightTime {
+		const Submission& s;
+		uint64_t          start = 0;
+		explicit LightTime(const Submission& sub): s(sub) {
+			if (s.par_light) start = Speculation::NowNs();
+		}
+		~LightTime() {
+			if (start != 0) ParRender::g_lig_ns.fetch_add(Speculation::NowNs() - start, std::memory_order_relaxed);
+		}
+		KYTY_CLASS_NO_COPY(LightTime);
+	} light_time {submission};
 	if (speculate && !m_speculation) m_speculation = std::make_unique<Speculation>(m_renderer);
 	// (What the translation does a speculation not committed yet must see.)
 	struct EffectsScope {
@@ -3264,11 +3317,11 @@ bool GuestGpu::Process(Submission& submission) {
 	}
 	Serie1::g_open_cull = false;
 	// (KYTY_SPECULATE=4: the state after the graphics queue's submission, for a chain that could not follow it.)
-	if (complete && submission.queue_id == 0 && m_ahead.load(std::memory_order_relaxed) != nullptr)
-	{
+	if (complete && submission.queue_id == 0 && m_ahead.load(std::memory_order_relaxed) != nullptr) {
 		const auto done_t0 = Speculation::NowNs();
 		m_speculation->Done(submission.serial, cp);
 		m_speculation->NoteOutside(Speculation::OutDone, Speculation::NowNs() - done_t0);
+		if (submission.par_light) m_speculation->ReportIfDue(); // (par-ligero)
 	}
 	if (complete && submission.queue_id == 0) Tej::GpuDone(submission.serial, cp); // (tej)
 

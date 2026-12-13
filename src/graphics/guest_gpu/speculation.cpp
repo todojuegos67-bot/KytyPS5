@@ -437,9 +437,11 @@ bool Speculation::StatePass(const Job& job, uint64_t which) {
 		const int ramp = AbInterruptores::Cached(ramp_slot, "KYTY_PAR_TROZO_RAMPA");
 		if (ramp > 0) size = std::min<uint32_t>(full, static_cast<uint32_t>(std::clamp(ramp, 8, 128)));
 	}
-	m_state->SetChunking(size, shadow_only);
+	// (par-ligero) A light one: no boundaries, one chunk, the whole of it, for its record only (not for the workers).
+	if (job.light) m_state->SetChunking(0);
+	else m_state->SetChunking(size, shadow_only);
 	// (par-expo) The DCB with the exposure chain: every chunk of it to the GPU thread, in order (local/par-render.h).
-	const bool expo_main = ParRender::ExposureMain() && HoldsExposureChain(job.commands);
+	const bool expo_main = !job.light && ParRender::ExposureMain() && HoldsExposureChain(job.commands);
 	if (expo_main) ParRender::g_expo_dcb.fetch_add(1, std::memory_order_relaxed);
 	Pm4Execution execution;
 	for (;;) {
@@ -468,6 +470,7 @@ bool Speculation::StatePass(const Job& job, uint64_t which) {
 			chunk.worker = m_state->ChunkClass() == 1;
 			(chunk.worker ? ParRender::g_tramos_sombra : ParRender::g_tramos_otros).fetch_add(1, std::memory_order_relaxed);
 		}
+		if (job.light) chunk.worker = false; // (par-ligero)
 		if (expo_main) {
 			chunk.worker = false;
 			ParRender::g_expo_trozos.fetch_add(1, std::memory_order_relaxed);
@@ -1414,15 +1417,26 @@ void Speculation::ResolvePending(Translator& translator, uint64_t pending, uint6
 	translator.compute->ResolvePendingTicks(pending, tick);
 }
 
-void Speculation::Report() {
-	// (par-render medida, 12-13) Antes solo cada 2000 DCB comprometidas: con KYTY_SOMBRAS_HILO=3 o ventanas A/B cortas
-	// no llegaba nunca (log 20261212-200834-824: ninguna linea "main thread ... (prepare"). Ahora tambien cada
-	// KYTY_PAR_INFORME fotogramas (300 por defecto, ~5 s) con algo comprometido.
+uint64_t Speculation::ReportEvery() {
 	static const uint64_t every = [] {
 		const char* v = std::getenv("KYTY_PAR_INFORME");
 		const long  k = v != nullptr ? std::strtol(v, nullptr, 10) : 0;
 		return k > 0 ? static_cast<uint64_t>(k) : uint64_t {300};
 	}();
+	return every;
+}
+
+void Speculation::ReportIfDue() {
+	// (par-ligero) Only by frames: the commit count's multiple-of-2000 rule would print at every light one while it
+	// does not move.
+	if (m_renderer.FrameNumber() - m_report_frame >= ReportEvery()) Report();
+}
+
+void Speculation::Report() {
+	// (par-render medida, 12-13) Antes solo cada 2000 DCB comprometidas: con KYTY_SOMBRAS_HILO=3 o ventanas A/B cortas
+	// no llegaba nunca (log 20261212-200834-824: ninguna linea "main thread ... (prepare"). Ahora tambien cada
+	// KYTY_PAR_INFORME fotogramas (300 por defecto, ~5 s) con algo comprometido.
+	const uint64_t every = ReportEvery();
 	if ((m_whole + m_partly + m_none) % 2000 != 0 && m_renderer.FrameNumber() - m_report_frame < every) return;
 	const auto print = [](const char* title, std::unordered_map<const char*, uint64_t>& counts) {
 		std::vector<std::pair<const char*, uint64_t>> sorted(counts.begin(), counts.end());
@@ -1503,6 +1517,17 @@ void Speculation::Report() {
 	            static_cast<double>(m_waits_first) / frames, ms(m_wait_first_ns),
 	            static_cast<double>(m_waits_for_ahead) / frames, ms(m_wait_ns), static_cast<double>(m_ramp_chunks) / frames);
 	m_waits_first = m_wait_first_ns = m_ramp_chunks = 0;
+	{ // (par-ligero) Per DCB at its push: few draws, the GPU thread the normal way; the rest to the workers.
+		const auto lig   = ParRender::g_lig_dcb.exchange(0, std::memory_order_relaxed);
+		const auto lig_d = ParRender::g_lig_draws.exchange(0, std::memory_order_relaxed);
+		const auto lig_t = ParRender::g_lig_ns.exchange(0, std::memory_order_relaxed);
+		const auto spe   = ParRender::g_spec_dcb.exchange(0, std::memory_order_relaxed);
+		const auto spe_d = ParRender::g_spec_draws.exchange(0, std::memory_order_relaxed);
+		std::printf("[par-ligero] KYTY_PAR_LIGERO=%u, por fotograma: DCB a los trabajadores %.1f (%.0f draws+disp, %.2f ms "
+		            "del hilo de render), ligeras al hilo de render %.1f (%.0f draws+disp, %.2f ms)\n",
+		            ParRender::LigeroUmbral(), static_cast<double>(spe) / frames, static_cast<double>(spe_d) / frames,
+		            ms(m_queue_ns), static_cast<double>(lig) / frames, static_cast<double>(lig_d) / frames, ms(lig_t));
+	}
 	if (ParRender::ShadowOnly()) // (sombras-hilo, KYTY_SOMBRAS_HILO=3)
 		std::printf("[sombras-hilo] tramos solo-profundidad a los hilos %.1f/frame, tramos del hilo de render %.1f/frame "
 		            "(ahorro del hilo de render = 'translation kept' menos commit/holes/waits de esta linea)\n",

@@ -99,6 +99,7 @@ public:
 		std::span<const uint32_t> commands;
 		bool                      reset = false;
 		Kind                      kind  = Kind::Graphics;
+		bool                      light = false; // (par-ligero) state pass only, whole, no chunks for the workers
 	};
 	// KYTY_SPECULATE=3 (run-ahead): the command buffer committed from its start as TranslateAndCommit does, from the
 	// speculation translated ahead for it when that started from the state `cp` has, and the graphics queue's command
@@ -152,6 +153,8 @@ public:
 	}
 	// The graphics queue's time in a slice of a command buffer (the report's total).
 	void NoteQueueTime(uint64_t ns) noexcept { m_queue_ns += ns; }
+	// (par-ligero) The report, when due, from the GPU thread after a light submission (no commit to call it then).
+	void ReportIfDue();
 	// (espera-pase) The normal translation's time inside the graphics queue's slices (the report's "rest" split).
 	void NoteNormalTime(uint64_t ns) noexcept { m_ep_normal_ns += ns; }
 	// (fuera-region, medida; any thread, relaxed) The GPU thread's Process time by kind of submission, and Done().
@@ -302,6 +305,7 @@ private:
 	// scheduler's open command buffer (after all it submitted); the result kept for reuse.
 	void Finish(std::unique_ptr<Result> result, size_t first);
 	void Report();
+	static uint64_t ReportEvery();
 	void DetachedRun(); // (envio2) the ACB thread
 
 	RenderContext&                           m_renderer;
