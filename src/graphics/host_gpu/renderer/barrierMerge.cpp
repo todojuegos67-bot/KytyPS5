@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/barrierMerge.h"
 
 #include "graphics/host_gpu/renderer/barrierSink.h"
+#include "graphics/host_gpu/renderer/barrierSites.h"
 #include "graphics/host_gpu/renderer/barrierStats.h"
 #include "graphics/host_gpu/renderer/passCost.h"
 
@@ -590,6 +591,11 @@ VKAPI_ATTR void VKAPI_CALL HookBarrier(VkCommandBuffer command, VkPipelineStageF
 		}
 	}
 	g_full.fetch_add(full ? 1 : 0, std::memory_order_relaxed);
+	if (full && BarrierSites::Enabled()) {
+		uint64_t sa = 0, da = 0;
+		for (uint32_t i = 0; i < memory_count; i++) sa |= memory[i].srcAccessMask, da |= memory[i].dstAccessMask;
+		BarrierSites::NoteFullBarrier(CurrentBarrierSite(), src, sa, dst, da);
+	}
 	if (!CoalesceConfigured() || !Coalesce1(command, src, dst, flags, memory_count, memory, buffer_count,
 	                                        buffers, image_count, images)) {
 		const uint32_t cat = image_count != 0 ? PassCost::Gap::BarrierImage
@@ -621,6 +627,14 @@ VKAPI_ATTR void VKAPI_CALL HookBarrier2(VkCommandBuffer command, const VkDepende
 		}
 	}
 	g_full.fetch_add(full ? 1 : 0, std::memory_order_relaxed);
+	if (full && BarrierSites::Enabled()) {
+		uint64_t ss = 0, sa = 0, ds = 0, da = 0;
+		for (uint32_t i = 0; i < info->memoryBarrierCount; i++) {
+			const auto& m = info->pMemoryBarriers[i];
+			ss |= m.srcStageMask, sa |= m.srcAccessMask, ds |= m.dstStageMask, da |= m.dstAccessMask;
+		}
+		BarrierSites::NoteFullBarrier(CurrentBarrierSite(), ss, sa, ds, da);
+	}
 	if (!CoalesceConfigured() || !Coalesce2(command, info)) {
 		GapTimed(command, BarrierCat2(info), CurrentBarrierSite(), [&] { (*Original)(command, info); });
 	}
@@ -644,6 +658,9 @@ struct Hook<Id, R(VKAPI_PTR*)(VkCommandBuffer, A...)> {
 			RecordPendingBefore(command, Id == 0 || Id == 2, (Id == 14 || Id == 15) ? 1 : 0);
 		}
 		NoteCommand(command);
+		if constexpr (GapCatOf(Id) == PassCost::Gap::Copy) {
+			if (BarrierSites::Enabled()) BarrierSites::NoteCopy(CurrentBarrierSite(), BarrierSites::CopyBytes(args...));
+		}
 		if constexpr (Id == 0 || Id == 1 || GapCatOf(Id) != PassCost::Gap::CatCount) {
 			if (GapOn()) {
 				auto& meter = PassCost::Gap::Meter::Get();

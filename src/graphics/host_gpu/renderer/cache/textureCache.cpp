@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/cache/padIcons.h"
+#include "graphics/host_gpu/renderer/barrierSites.h"
 namespace PadIcons = ::Kyty::Graphics::PadIcons;
 #include "graphics/host_gpu/timeline.h"
 #include "graphics/host_gpu/renderer/queueShare.h"
@@ -1392,6 +1393,9 @@ TextureCache::ImageDownload TextureCache::BuildDownload(const Image& image) cons
 void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_offset) {
 	const CpuCost::Phase cpu_phase_("Texture::Upload");
 	uploaded_bytes_total.fetch_add(image.info.data.size, std::memory_order_relaxed);
+	if (BarrierSites::Enabled()) { // KYTY_BARRIER_SITES: subidas de textura, bytes y repetidas
+		BarrierSites::NoteUpload(true, image.info.data.address, image.info.data.address, image.info.data.size);
+	}
 	if (Common::FloorStats::Enabled()) {
 		auto& floor = Common::FloorStats::Get();
 		Common::FloorStats::Add(floor.tex_uploads, 1);
