@@ -165,7 +165,11 @@ void WaitFinished(Pipe& pipe, uint64_t target) {
 }
 
 void MaybeLog(Pipe& pipe) {
-	static const bool log = Common::FpsLogDiagnostics();
+	// KYTY_DRAW_PIPE_STATS=1: the 5 s [draw-pipe] stats without the full FPS diagnostics.
+	static const bool log = Common::FpsLogDiagnostics() || [] {
+		const char* value = std::getenv("KYTY_DRAW_PIPE_STATS");
+		return value != nullptr && value[0] == '1';
+	}();
 	if (!log) {
 		return;
 	}
