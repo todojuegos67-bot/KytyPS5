@@ -1149,6 +1149,10 @@ void DefineModule(EmitterState& state) {
 		}
 	}
 	state.main_func = state.builder.AllocateId();
+	if (UsesPixelInterlock(state.program)) {
+		state.pops_body_func = state.builder.AllocateId();
+		state.builder.AddName(state.pops_body_func, "pops_body");
+	}
 	if (state.program.rt_role != IR::RtRole::None) {
 		DefineRtInterface(state);
 	}

@@ -118,11 +118,42 @@ void EmitReturn(ValueEmitContext& ctx) {
 	if (RtTracePc(ctx.state)) {
 		EmitRtTraceMark(ctx.state, RtTraceMark::End);
 	}
-	if (UsesPixelInterlock(ctx.state.program)) {
-		ctx.state.builder.AddFunction(spv::OpEndInvocationInterlockEXT);
+	auto& state = ctx.state;
+	if (state.pops_body_func != 0) {
+		// POPS: no interlock end here (a return can sit in divergent control flow, and a guest
+		// program can have several): the body hands the valid mask back to main, which ends the
+		// interlock once in uniform control flow and kills after it (EmitPopsEntryPoint).
+		uint32_t keep = ConstantU32(state, 1);
+		if (state.pixel_valid_mask_variable != 0 && !NoKillShader(state.program.shader_hash)) {
+			keep = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpLoad, TypeU32(state), keep, state.pixel_valid_mask_variable);
+		}
+		state.builder.AddFunction(spv::OpReturnValue, keep);
+		return;
 	}
-	EmitKillIfPixelValidMaskInactive(ctx.state);
-	ctx.state.builder.AddFunction(spv::OpReturn);
+	EmitKillIfPixelValidMaskInactive(state);
+	state.builder.AddFunction(spv::OpReturn);
+}
+
+// POPS entry point: Begin, the guest code, End, all in main's single block (SPV_EXT_fragment_shader_interlock:
+// each invocation executes Begin and End exactly once, in that order, in uniform control flow). Before,
+// End sat in every EmitReturn, inside whatever branch led there. The kill of an invalid pixel stays
+// after End, as before.
+void EmitPopsEntryPoint(EmitterState& state) {
+	state.builder.AddFunction(spv::OpFunction, TypeVoid(state), state.main_func,
+	                          spv::FunctionControlMaskNone, TypeFunction(state));
+	EmitLabel(state, state.builder.AllocateId());
+	state.builder.AddFunction(spv::OpBeginInvocationInterlockEXT);
+	const auto keep = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpFunctionCall, TypeU32(state), keep, state.pops_body_func);
+	state.builder.AddFunction(spv::OpEndInvocationInterlockEXT);
+	if (state.pixel_valid_mask_variable != 0 && !NoKillShader(state.program.shader_hash)) {
+		const auto active = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpINotEqual, TypeBool(state), active, keep, ConstantU32(state, 0));
+		EmitKillIfBoolFalse(state, active);
+	}
+	state.builder.AddFunction(spv::OpReturn);
+	state.builder.AddFunction(spv::OpFunctionEnd);
 }
 
 void EmitStructuredTerminator(ValueEmitContext& ctx, const IR::Block* block,
@@ -1267,9 +1298,15 @@ void EmitProgram(EmitterState& state) {
 			state.loop_guard_merges.clear(); // (collected for the loop guard alone)
 		}
 	}
-	state.builder.AddFunction(spv::OpFunction, TypeVoid(state),
-	                          state.mesh_guest_func != 0 ? state.mesh_guest_func : state.main_func,
-	                          spv::FunctionControlMaskNone, TypeFunction(state));
+	if (state.pops_body_func != 0) {
+		state.builder.AddFunction(spv::OpFunction, TypeU32(state), state.pops_body_func,
+		                          spv::FunctionControlMaskNone,
+		                          state.builder.Type(spv::OpTypeFunction, TypeU32(state)));
+	} else {
+		state.builder.AddFunction(spv::OpFunction, TypeVoid(state),
+		                          state.mesh_guest_func != 0 ? state.mesh_guest_func : state.main_func,
+		                          spv::FunctionControlMaskNone, TypeFunction(state));
+	}
 	EmitLabel(state, state.entry_label);
 	if (state.loop_guard_variable != 0) {
 		state.builder.AddFunction(spv::OpVariable,
@@ -1360,11 +1397,8 @@ void EmitProgram(EmitterState& state) {
 		state.lds_base_dwords = EmitBinaryU32(state, spv::OpIMul, index,
 		                                     ConstantU32(state, LdsDwordCount(state)));
 	}
-	if (UsesPixelInterlock(state.program)) {
-		// POPS: the guest orders overlapping pixels itself (POPS_EXITING_WAVE_ID); here the
-		// whole shader is the ordered critical section.
-		state.builder.AddFunction(spv::OpBeginInvocationInterlockEXT);
-	}
+	// POPS: the guest orders overlapping pixels itself (POPS_EXITING_WAVE_ID); here the whole
+	// shader is the ordered critical section, begun and ended in main (EmitPopsEntryPoint).
 	if (RtTracePc(state)) {
 		EmitRtTraceMark(state, RtTraceMark::Start); // (before the first load the callable makes)
 	}
@@ -1380,6 +1414,9 @@ void EmitProgram(EmitterState& state) {
 	state.builder.AddFunction(spv::OpFunctionEnd);
 	if (state.program.stage == ShaderType::Mesh) {
 		EmitMeshEntryPoint(state);
+	}
+	if (state.pops_body_func != 0) {
+		EmitPopsEntryPoint(state);
 	}
 	DefineIndirectFormattedFunction(ctx);
 	DefineBoundFormattedFunctions(ctx);
