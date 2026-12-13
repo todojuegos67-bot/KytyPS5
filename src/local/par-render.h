@@ -166,18 +166,37 @@ inline void NotaEscritoGpu(uint64_t vaddr, uint64_t size) noexcept {
 //       GPU->CPU de WriteBackCompletedFeedback...).
 // Lineas [par-verifica] (resumen en el informe) y [par-verifica] DIF (las primeras KYTY_PAR_VERIFICA_N, 24 por defecto).
 // Nada de lo que se entrega cambia (lo traducido se tira); el hilo de render traduce el doble: no medir rendimiento con el.
-[[nodiscard]] inline bool Verifica() {
+// (12-13c) Antes solo se leia KYTY_PAR_VERIFICA del entorno al arrancar: puesto dentro de una ventana de KYTY_CONVAR_AB
+// (log 20261213-211515-614, ventana 2) nunca se encendia y no salio ninguna linea [par-verifica]. Ahora:
+//   VerificaPedida(): el entorno o cualquier ventana de KYTY_CONVAR_AB lo nombra (se crea el traductor de verificacion);
+//   Verifica(): encendido AHORA (entorno, o la ventana actual lo pone; leido en vivo por traduccion).
+[[nodiscard]] inline bool VerificaEntorno() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_PAR_VERIFICA");
-		const bool  r = v != nullptr && v[0] == '1' && v[1] == '\0';
+		return v != nullptr && v[0] == '1' && v[1] == '\0';
+	}();
+	return on;
+}
+[[nodiscard]] inline bool VerificaPedida() {
+	static const bool on = [] {
+		const char* ab = std::getenv("KYTY_CONVAR_AB");
+		const bool  r  = VerificaEntorno() || (ab != nullptr && std::strstr(ab, "KYTY_PAR_VERIFICA=1") != nullptr);
 		if (r) {
-			std::printf("[par-verifica] KYTY_PAR_VERIFICA=1 (solo medida, modo 4): cada segmento de un trabajador se traduce "
-			            "otra vez en el hilo de render antes de entregarlo y se compara draw a draw / dispatch a dispatch\n");
+			std::printf("[par-verifica] KYTY_PAR_VERIFICA=1 (%s; solo medida, modo 4): cada segmento de un trabajador se "
+			            "traduce otra vez en el hilo de render antes de entregarlo y se compara draw a draw / dispatch a "
+			            "dispatch\n",
+			            VerificaEntorno() ? "siempre" : "solo en las ventanas de KYTY_CONVAR_AB que lo ponen");
 			std::fflush(stdout);
 		}
 		return r;
 	}();
 	return on;
+}
+[[nodiscard]] inline bool Verifica() {
+	if (VerificaEntorno()) return true;
+	if (!VerificaPedida()) return false;
+	static std::atomic<int>* slot = nullptr;
+	return AbInterruptores::Cached(slot, "KYTY_PAR_VERIFICA") != 0;
 }
 [[nodiscard]] inline uint32_t VerificaN() {
 	static const uint32_t n = [] {

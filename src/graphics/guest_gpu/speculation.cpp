@@ -152,7 +152,7 @@ Speculation::Speculation(RenderContext& renderer)
 	for (uint32_t i = 0; i < threads; ++i) m_translators.push_back(std::make_unique<Translator>(renderer, i));
 	// (par-verifica, KYTY_PAR_VERIFICA=1, solo medida) Su traductor: numero = hilos (ranura de paquetes y papel del catalogo
 	// propios; la 7 es de la sombra de tej). Con mas de 6 hilos no hay ranura: apagado.
-	if (kyty_local_speculate_mode.load(std::memory_order_relaxed) == 4 && ParRender::Verifica()) {
+	if (kyty_local_speculate_mode.load(std::memory_order_relaxed) == 4 && ParRender::VerificaPedida()) {
 		if (threads <= 6) {
 			m_verifier = std::make_unique<Translator>(renderer, threads);
 		} else {
