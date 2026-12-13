@@ -424,7 +424,7 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc, bool in_game, const La
 		}
 		t.rows.push_back(StrRow(T("Vibración del mando"), T("La fuerza de la vibración. Select (o Tab) = panel táctil."), Items(kPercent, kPercentCount), &s.vibration));
 		t.rows.push_back(StrRow(T("Volumen del altavoz del mando"), T("El altavoz del DualSense."), Items(kPercent, kPercentCount), &s.pad_volume));
-		t.rows.push_back(SliderRow(T("Volumen del juego"), T("Sube el sonido del juego por encima del máximo, con limitador para que no distorsione."), &s.game_volume, 100, 300, 5, "%"));
+		t.rows.push_back(SliderRow(T("Volumen del juego"), T("Sube el sonido del juego por encima del máximo, con limitador para que no distorsione."), &s.game_volume, 0, 300, 5, "%"));
 		tabs.push_back(std::move(t));
 	}
 	// Sistema
@@ -2638,7 +2638,7 @@ void Saved() {
 	// Mandos: vibration and pad speaker at once (the rumble / haptics read the config on every buffer).
 	Config::SetControllerVibrationIntensity(static_cast<uint32_t>(std::clamp(std::atoi(g_settings.vibration.c_str()), 0, 100)));
 	Config::SetControllerSpeakerVolume(static_cast<uint32_t>(std::clamp(std::atoi(g_settings.pad_volume.c_str()), 0, 100)));
-	Config::SetAudioGainPercent(static_cast<uint32_t>(std::clamp(std::atoi(g_settings.game_volume.c_str()), 100, 300))); // audio.cpp reads it every buffer
+	Config::SetAudioGainPercent(static_cast<uint32_t>(std::clamp(std::atoi(g_settings.game_volume.c_str()), 0, 300))); // audio.cpp reads it every buffer
 	Libs::Controller::ReapplyVibration();
 	g_flash    = T("Guardado. Se aplica al reiniciar el juego.");
 	g_flash_ms = SDL_GetTicks();
@@ -2849,7 +2849,7 @@ bool OnEvent(const SDL_Event& e) {
 					g_drop        = false;
 				}
 				if (SliderSetFraction(tabs[g_tab].rows[hit.row], (fx - hit.t0) / std::max(0.0001f, hit.t1 - hit.t0)))
-					Config::SetAudioGainPercent(static_cast<uint32_t>(std::clamp(std::atoi(g_settings.game_volume.c_str()), 100, 300))); // heard while dragging; saved on release
+					Config::SetAudioGainPercent(static_cast<uint32_t>(std::clamp(std::atoi(g_settings.game_volume.c_str()), 0, 300))); // heard while dragging; saved on release
 				Touch();
 				break;
 			}

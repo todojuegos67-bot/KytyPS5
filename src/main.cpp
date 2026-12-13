@@ -104,7 +104,7 @@ static void PrintUsage() {
 	::printf("  --mic <name>                        Capture from this microphone; omit for silence.\n");
 	::printf("  --controller-color <#RRGGBB>        Override the controller lightbar color.\n");
 	::printf("  --controller-volume <0-100>         DualSense speaker volume. Default: 50.\n");
-	::printf("  --audio-gain <100-300>              Game volume gain in %%, soft limiter. Default: 100.\n");
+	::printf("  --audio-gain <0-300>                Game volume in %% (100 = 0 dB), soft limiter. Default: 100.\n");
 	::printf("  --controller-vibration <0-100>      DualSense vibration intensity. Default: 100.\n");
 	::printf(
 	    "  --present-mode <value>               Fifo, Mailbox, or Immediate. Default: Mailbox.\n");
@@ -443,8 +443,8 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 			}
 		} else if (arg == "--audio-gain") {
 			if (!ParseUint32(value, options.config.audio_gain_percent) ||
-			    options.config.audio_gain_percent < 100 || options.config.audio_gain_percent > 300) {
-				::printf("invalid audio gain (100-300): %s\n", value.c_str());
+			    options.config.audio_gain_percent > 300) {
+				::printf("invalid audio gain (0-300): %s\n", value.c_str());
 				return false;
 			}
 		} else if (arg == "--controller-vibration") {

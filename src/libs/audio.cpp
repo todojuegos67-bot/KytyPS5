@@ -140,6 +140,7 @@ private:
 		bool        queue_primed = false;
 		int         channels_num = 0;
 		int         volume[12]   = {};
+		bool        downmix_stereo = false; // 5.1/7.1/7.1.4 port on a stereo device: own 0 dB downmix
 
 		SDL_AudioStream*                      stream  = nullptr;
 		Controller::DualSenseHaptics::Stream* haptics = nullptr;
@@ -269,7 +270,7 @@ uint32_t Audio::BytesPerSample(Format format) {
 
 uint32_t Audio::OutputChannels(const PortOut& port) {
 	// SDL only takes up to 8 channels. Keep the guest buffer's channel count separate.
-	return std::min(port.channels_num, 8);
+	return port.downmix_stereo ? 2u : static_cast<uint32_t>(std::min(port.channels_num, 8));
 }
 
 SDL_AudioFormat Audio::SdlFormat(Format format) {
@@ -282,6 +283,26 @@ bool Audio::OpenSdlDevice(PortOut* port) {
 	if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
 		LOGF("AudioOut: SDL audio init failed: %s\n", SDL_GetError());
 		return false;
+	}
+
+	// Multichannel port on a stereo (or mono) device: SDL's own 7.1 -> stereo matrix puts the front channels at
+	// 0.212 (-13.5 dB; 5.1: 0.295, -10.6 dB), so the game sounded far too quiet. Downmix here instead with the
+	// ITU-R BS.775 coefficients (fronts 1.0, centre and surrounds 0.707, LFE dropped) and the soft limiter: the
+	// fronts stay at 0 dB, as on a PS5 with stereo output. KYTY_AUDIO_SDL_DOWNMIX=1 goes back to SDL's matrix.
+	port->downmix_stereo = false;
+	if (port->channels_num > 2) {
+		static const bool sdl_downmix = [] {
+			const char* e = std::getenv("KYTY_AUDIO_SDL_DOWNMIX");
+			return e != nullptr && *e == '1';
+		}();
+		SDL_AudioSpec device {};
+		if (!sdl_downmix && SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &device, nullptr) &&
+		    device.channels > 0 && device.channels <= 2) {
+			port->downmix_stereo = true;
+		}
+		std::printf("[audio] puerto %d canales, dispositivo %d canales: %s\n", port->channels_num, device.channels,
+		            port->downmix_stereo ? "mezcla a estereo propia (0 dB)" : "sin mezcla propia");
+		std::fflush(stdout);
 	}
 
 	SDL_AudioSpec desired {};
@@ -326,9 +347,9 @@ void Audio::CloseSdlDevice(PortOut* port) {
 static float MainGain() {
 	static const int env = [] {
 		const char* e = std::getenv("KYTY_AUDIO_GAIN");
-		return e != nullptr ? std::clamp(std::atoi(e), 100, 300) : 0;
+		return e != nullptr ? std::clamp(std::atoi(e), 0, 300) : -1;
 	}();
-	const uint32_t pct = env != 0 ? static_cast<uint32_t>(env) : Config::GetAudioGainPercent();
+	const uint32_t pct = env >= 0 ? static_cast<uint32_t>(env) : Config::GetAudioGainPercent();
 	static std::atomic<uint32_t> logged {0};
 	if (logged.exchange(pct) != pct) {
 		std::printf("[audio] ganancia %u %% (limitador)\n", pct);
@@ -367,11 +388,48 @@ const void* Audio::PrepareOutputBuffer(const PortOut& port, const void* data,
 		}
 	}
 
-	if (!volume_changed && !reorder) {
+	if (!volume_changed && !reorder && !port.downmix_stereo) {
 		return data;
 	}
 
 	buffer->resize(frames * output_channels * bytes_per_sample);
+
+	if (port.downmix_stereo) {
+		// Left / right weight of each guest channel: L R C LFE, then two surround pairs (side and back, in either
+		// order for STD and non-STD: both are left/right pairs), then the four height channels of 7.1.4.
+		static constexpr float K      = 0.70710678f;
+		static constexpr float WL[12] = {1.0f, 0.0f, K, 0.0f, K, 0.0f, K, 0.0f, K, 0.0f, K, 0.0f};
+		static constexpr float WR[12] = {0.0f, 1.0f, K, 0.0f, 0.0f, K, 0.0f, K, 0.0f, K, 0.0f, K};
+		const uint32_t         n      = std::min(channels, 12u);
+		float                  vl[12] = {};
+		float                  vr[12] = {};
+		for (uint32_t ch = 0; ch < n; ch++) {
+			const float v = static_cast<float>(port.volume[ch]) / 32768.0f * gain;
+			vl[ch]        = WL[ch] * v;
+			vr[ch]        = WR[ch] * v;
+		}
+		const bool is_float = FormatIsFloat(port.format);
+		for (uint32_t frame = 0; frame < frames; frame++) {
+			float l = 0.0f;
+			float r = 0.0f;
+			for (uint32_t ch = 0; ch < n; ch++) {
+				const float x = is_float ? static_cast<const float*>(data)[frame * channels + ch]
+				                         : static_cast<float>(static_cast<const int16_t*>(data)[frame * channels + ch]) / 32768.0f;
+				l += x * vl[ch];
+				r += x * vr[ch];
+			}
+			l = SoftLimit(l);
+			r = SoftLimit(r);
+			if (is_float) {
+				reinterpret_cast<float*>(buffer->data())[frame * 2 + 0] = l;
+				reinterpret_cast<float*>(buffer->data())[frame * 2 + 1] = r;
+			} else {
+				reinterpret_cast<int16_t*>(buffer->data())[frame * 2 + 0] = static_cast<int16_t>(std::lrint(l * 32767.0f));
+				reinterpret_cast<int16_t*>(buffer->data())[frame * 2 + 1] = static_cast<int16_t>(std::lrint(r * 32767.0f));
+			}
+		}
+		return buffer->data();
+	}
 
 	// SDL wants back speakers before side speakers; non-STD PCM has them reversed.
 	static constexpr uint32_t SDL_8CH_MAP[8] = {0, 1, 2, 3, 6, 7, 4, 5};

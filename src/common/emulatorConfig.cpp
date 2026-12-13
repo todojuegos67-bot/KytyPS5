@@ -80,7 +80,7 @@ uint32_t GetAudioGainPercent() {
 
 void SetAudioGainPercent(uint32_t v) {
 	if (g_config != nullptr) {
-		g_config->audio_gain_percent = std::clamp<uint32_t>(v, 100, 300);
+		g_config->audio_gain_percent = std::min<uint32_t>(v, 300);
 	}
 }
 
