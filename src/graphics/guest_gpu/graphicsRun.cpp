@@ -2891,7 +2891,9 @@ bool GuestGpu::Process(Submission& submission) {
 						submission.spec_normal = true;
 					}
 					cp.SetStopAt(submission.spec_end ? &*submission.spec_end : nullptr);
+					const auto normal_t0 = Speculation::NowNs(); // (espera-pase: el "rest" del informe, la parte normal)
 					const auto processed = cp.Process(submission.command_execution, submission.commands);
+					m_speculation->NoteNormalTime(Speculation::NowNs() - normal_t0);
 					cp.SetStopAt(nullptr);
 					progressed |= submission.command_execution.MadeProgress();
 					if (cp.TakeStopReached()) {

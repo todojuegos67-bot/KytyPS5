@@ -3,6 +3,7 @@
 #include "local/live-census.h" // (par3-medida)
 #include "local/frame-nativo2.h" // (FRAME-NATIVO2 v19f: pendientes -> tick real)
 #include "local/par-render.h"  // (par-render: DCB en vuelo, parte empujada)
+#include "local/espera-pase.h" // (espera-pase, KYTY_PAR_ESPERA_PASE)
 #include "local/techo.h"       // (par3-medida)
 
 #include "common/assert.h"
@@ -593,6 +594,7 @@ void Speculation::AheadRun(Translator& translator) {
 Speculation::Outcome Speculation::CommitReady(CommandProcessor& cp, const Job& job, uint32_t chunk, Pm4Execution& execution,
                                               std::optional<Pm4Execution>& end) {
 	std::unique_ptr<Result> result;
+	bool                    waited_pass = false; // (espera-pase)
 	{
 		std::unique_lock lock(m_mutex);
 		// Where the chunk ends (the rest of it the normal way, up to there, when there is none for it or its commit
@@ -650,7 +652,27 @@ Speculation::Outcome Speculation::CommitReady(CommandProcessor& cp, const Job& j
 				m_wait_ns += NowNs() - waited;
 				continue;
 			}
+			// (espera-pase, KYTY_PAR_ESPERA_PASE: local/espera-pase.h) Not cut by the state pass yet, the pass on this
+			// submission (or about to begin it): wait for it to cut this chunk (bounded, once), then the usual way.
+			if (!waited_pass && EsperaPase::On()) {
+				const auto* entry = EntryOf(job.serial);
+				if (entry != nullptr && entry->pass == m_pass && !m_broken && m_state_serial + 1 == job.serial &&
+				    chunk >= entry->chunks.size()) {
+					waited_pass = true;
+					++m_ep_waits;
+					const auto t0  = NowNs();
+					const bool cut = m_ahead_wake.wait_for(lock, std::chrono::nanoseconds(EsperaPase::PlazoNs()), [&] {
+						const auto* e = EntryOf(job.serial);
+						return m_quit || m_broken || e == nullptr || e->pass != m_pass || chunk < e->chunks.size() ||
+						       m_state_serial >= job.serial;
+					});
+					m_ep_wait_ns += NowNs() - t0;
+					++(cut ? m_ep_hits : m_ep_timeouts);
+					continue;
+				}
+			}
 			take();
+			++(end ? m_ep_chunk : m_ep_tail);
 			++m_ahead_misses;
 			return Outcome::None;
 		}
@@ -1355,6 +1377,15 @@ void Speculation::Report() {
 	            ms(m_queue_ns > m_commit_ns + m_wait_ns ? m_queue_ns - m_commit_ns - m_wait_ns : 0),
 	            ms(m_kept_ns + m_lost_ns), ms(m_kept_ns), ms(m_lost_ns), static_cast<double>(m_chunks_committed) / frames,
 	            ChunkWorkSize());
+	// (espera-pase) What bounds the render in the parallel region: whole submission tails translated the normal way
+	// because the render got to a chunk before the state pass cut it, and the waits for the pass (KYTY_PAR_ESPERA_PASE).
+	std::printf("[espera-pase] %s, por fotograma: traduccion normal en la region %.2f ms; trozos sin cortar al llegar el render: "
+	            "cola entera de la DCB al render %.2f, solo ese trozo %.2f; esperas a la pasada %.2f (%.3f ms, cortado a tiempo "
+	            "%.2f, plazo agotado %.2f)\n",
+	            EsperaPase::On() ? "ARREGLO PUESTO" : "arreglo apagado", ms(m_ep_normal_ns), static_cast<double>(m_ep_tail) / frames,
+	            static_cast<double>(m_ep_chunk) / frames, static_cast<double>(m_ep_waits) / frames, ms(m_ep_wait_ns),
+	            static_cast<double>(m_ep_hits) / frames, static_cast<double>(m_ep_timeouts) / frames);
+	m_ep_tail = m_ep_chunk = m_ep_waits = m_ep_hits = m_ep_timeouts = m_ep_wait_ns = m_ep_normal_ns = 0;
 	if (ParRender::ShadowOnly()) // (sombras-hilo, KYTY_SOMBRAS_HILO=3)
 		std::printf("[sombras-hilo] tramos solo-profundidad a los hilos %.1f/frame, tramos del hilo de render %.1f/frame "
 		            "(ahorro del hilo de render = 'translation kept' menos commit/holes/waits de esta linea)\n",

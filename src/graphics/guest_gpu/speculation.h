@@ -152,6 +152,8 @@ public:
 	}
 	// The graphics queue's time in a slice of a command buffer (the report's total).
 	void NoteQueueTime(uint64_t ns) noexcept { m_queue_ns += ns; }
+	// (espera-pase) The normal translation's time inside the graphics queue's slices (the report's "rest" split).
+	void NoteNormalTime(uint64_t ns) noexcept { m_ep_normal_ns += ns; }
 	// What the normal translation does while a speculation is not committed (Spec::t_effects of the thread that
 	// commits).
 	[[nodiscard]] Spec::EffectsLog& Log() noexcept { return m_log; }
@@ -314,6 +316,9 @@ private:
 	// queue; the frame of the last report.
 	uint64_t m_kept_ns = 0, m_lost_ns = 0, m_commit_ns = 0, m_hole_ns = 0, m_queue_ns = 0, m_report_frame = 0;
 	uint64_t m_prepare_ns = 0, m_submit_ns = 0, m_after_ns = 0, m_chunks_committed = 0; // (spec5: the report's split)
+	// (espera-pase, GPU thread / under m_mutex in CommitReady) misses with the chunk's end unknown (the whole rest of the
+	// submission the normal way) / known, waits for the state pass, chunks it cut in time, timeouts, ns waited, normal ns.
+	uint64_t m_ep_tail = 0, m_ep_chunk = 0, m_ep_waits = 0, m_ep_hits = 0, m_ep_timeouts = 0, m_ep_wait_ns = 0, m_ep_normal_ns = 0;
 	// (par-render etapa 2, medida) Before() by step: lock, written ranges, read ranges, BDA, texture invalidation, images.
 	static constexpr size_t           PrepParts = 6;
 	std::array<uint64_t, PrepParts> m_prep_parts {}, m_prep_items {};
