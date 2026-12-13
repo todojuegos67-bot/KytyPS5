@@ -15,6 +15,11 @@
 // KYTY_PAR_ESPERA_PASE_US, 1000 us por defecto, una vez por llamada) y sigue por el camino de siempre: trozo ya cortado ->
 // lo traduce un trabajador o el render SOLO ese trozo (fin conocido) y los siguientes vuelven a los hilos. Mismo orden,
 // mismas comprobaciones de commit (SameState/SamePosition), mismo resultado; no toca la generacion de fotogramas.
+// (12-13b) CORREGIDO: la condicion pedia entry->pass == m_pass, pero la pasada solo lo pone al empujar su PRIMER trozo; con
+// la DCB recien llegada (render al dia con el juego) aun no hay ninguno -> nunca casaba (log 20261213-195854-823: colas
+// enteras 1.08/fot, esperas 0.00). Ahora espera si la pasada esta en esta DCB o la siguiente que empezara es esta (tambien
+// tras resincronizar: pasada atras o rota en una DCB que el render ya hizo). Linea nueva [espera-pase] por que no estaba
+// cortado, y [fuera-region] (tiempo del hilo de render fuera de la region paralela por tipo de envio y Done).
 // Medida: linea [espera-pase] con cada informe de la especulacion (colas enteras al render, ms normales en la region,
 // esperas a la pasada, cortes llegados a tiempo y plazos agotados), con el arreglo puesto o no.
 #include <atomic>

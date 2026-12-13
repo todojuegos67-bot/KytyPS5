@@ -2663,6 +2663,22 @@ static void MedirCullMarca(CommandScheduler& scheduler, MedirCull::Marca marca) 
 }
 
 bool GuestGpu::Process(Submission& submission) {
+	// (fuera-region, medida; only with the speculation made - KYTY_SPECULATE on -, two clock reads) Where the render
+	// thread's Process time goes outside the parallel region (Speculation::Report, line [fuera-region]).
+	struct OutsideTime {
+		Speculation* speculation;
+		Submission&  s;
+		uint64_t     start;
+		~OutsideTime() {
+			if (speculation == nullptr) return;
+			const auto kind = s.queue_id != 0 || s.type == SubmissionType::Compute       ? Speculation::OutCompute
+			                  : s.type != SubmissionType::Graphics                         ? Speculation::OutFlip
+			                  : !s.constant_commands.empty()                               ? Speculation::OutCcb
+			                  : !s.par_pushed                                              ? Speculation::OutNotPushed
+			                                                                               : Speculation::OutRegion;
+			speculation->NoteOutside(kind, Speculation::NowNs() - start);
+		}
+	} outside_time {m_speculation.get(), submission, m_speculation ? Speculation::NowNs() : 0};
 	BdaDirtyRegions::Publish();
 	if (submission.type == SubmissionType::FrameBoundary) {
 		EXIT_IF(submission.started || submission.queue_id != 0);
@@ -3249,7 +3265,11 @@ bool GuestGpu::Process(Submission& submission) {
 	Serie1::g_open_cull = false;
 	// (KYTY_SPECULATE=4: the state after the graphics queue's submission, for a chain that could not follow it.)
 	if (complete && submission.queue_id == 0 && m_ahead.load(std::memory_order_relaxed) != nullptr)
+	{
+		const auto done_t0 = Speculation::NowNs();
 		m_speculation->Done(submission.serial, cp);
+		m_speculation->NoteOutside(Speculation::OutDone, Speculation::NowNs() - done_t0);
+	}
 	if (complete && submission.queue_id == 0) Tej::GpuDone(submission.serial, cp); // (tej)
 
 	par2_dcb.Done(complete); // (par2)

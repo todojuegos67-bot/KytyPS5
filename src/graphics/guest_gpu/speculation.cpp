@@ -712,24 +712,44 @@ Speculation::Outcome Speculation::CommitReady(CommandProcessor& cp, const Job& j
 				if (chunk == 0) ++m_waits_first, m_wait_first_ns += NowNs() - waited; // (par-trozo)
 				continue;
 			}
-			// (espera-pase, KYTY_PAR_ESPERA_PASE: local/espera-pase.h) Not cut by the state pass yet, the pass on this
-			// submission (or about to begin it): wait for it to cut this chunk (bounded, once), then the usual way.
+			// (espera-pase, KYTY_PAR_ESPERA_PASE: local/espera-pase.h) Not cut by the state pass yet, and the pass is on this
+			// submission or the next it will begin is this one: wait for it to cut this chunk (bounded, once), then the
+			// usual way. (12-13b) entry->pass is only set when the pass pushes its FIRST chunk, so with none cut yet - the
+			// render caught up with the game, the DCB just pushed - it still held the pass before (0): the old condition
+			// never matched (log 20261213-195854-823: 1.08 whole tails/frame, 0.00 waits). The pass behind (on an earlier
+			// DCB the render already did) or broken at one before (the render did it: Done) resyncs to this one too.
 			if (!waited_pass && EsperaPase::On()) {
-				const auto* entry = EntryOf(job.serial);
-				if (entry != nullptr && entry->pass == m_pass && !m_broken && m_state_serial + 1 == job.serial &&
-				    chunk >= entry->chunks.size()) {
+				ResyncStatePass();
+				const auto* entry     = EntryOf(job.serial);
+				const bool  resync_ok = !(m_broken && m_done_serial < m_broken_at);
+				const bool  reachable = entry != nullptr && resync_ok && m_state_serial < job.serial &&
+				                       (m_state_serial + 1 == job.serial || m_done_serial + 1 == job.serial);
+				if (reachable && (entry->pass != m_pass || chunk >= entry->chunks.size())) {
 					waited_pass = true;
 					++m_ep_waits;
+					m_ahead_wake.notify_all(); // (a worker idle on a pass it could not begin before: it resyncs now)
 					const auto t0  = NowNs();
 					const bool cut = m_ahead_wake.wait_for(lock, std::chrono::nanoseconds(EsperaPase::PlazoNs()), [&] {
 						const auto* e = EntryOf(job.serial);
-						return m_quit || m_broken || e == nullptr || e->pass != m_pass || chunk < e->chunks.size() ||
-						       m_state_serial >= job.serial;
+						return m_quit || e == nullptr || (e->pass == m_pass && chunk < e->chunks.size()) ||
+						       m_state_serial >= job.serial || (m_broken && m_done_serial < m_broken_at);
 					});
 					m_ep_wait_ns += NowNs() - t0;
 					++(cut ? m_ep_hits : m_ep_timeouts);
 					continue;
 				}
+			}
+			// (espera-pase, medida) Why a chunk was not cut when the render got to it.
+			{
+				const auto* entry = EntryOf(job.serial);
+				const int   why   = entry == nullptr                                        ? 4
+				                    : m_broken && m_done_serial < m_broken_at              ? 3
+				                    : m_state_serial >= job.serial                         ? 4
+				                    : m_state_serial + 1 < job.serial                      ? 2
+				                    : entry->pass != m_pass || entry->chunks.empty()       ? 0
+				                                                                           : 1;
+				++m_ep_why[why];
+				if (chunk == 0) ++m_ep_first;
 			}
 			take();
 			++(end ? m_ep_chunk : m_ep_tail);
@@ -1453,7 +1473,29 @@ void Speculation::Report() {
 	            EsperaPase::On() ? "ARREGLO PUESTO" : "arreglo apagado", ms(m_ep_normal_ns), static_cast<double>(m_ep_tail) / frames,
 	            static_cast<double>(m_ep_chunk) / frames, static_cast<double>(m_ep_waits) / frames, ms(m_ep_wait_ns),
 	            static_cast<double>(m_ep_hits) / frames, static_cast<double>(m_ep_timeouts) / frames);
-	m_ep_tail = m_ep_chunk = m_ep_waits = m_ep_hits = m_ep_timeouts = m_ep_wait_ns = m_ep_normal_ns = 0;
+	std::printf("[espera-pase] por que no estaba cortado (por fotograma): pasada en la DCB sin ningun trozo aun %.2f, con trozos "
+	            "pero no este %.2f, pasada atras en otra DCB %.2f, pasada rota esperando al render %.2f, pasada ya pasada/sin "
+	            "entrada %.2f; en el primer trozo %.2f\n",
+	            static_cast<double>(m_ep_why[0]) / frames, static_cast<double>(m_ep_why[1]) / frames,
+	            static_cast<double>(m_ep_why[2]) / frames, static_cast<double>(m_ep_why[3]) / frames,
+	            static_cast<double>(m_ep_why[4]) / frames, static_cast<double>(m_ep_first) / frames);
+	{ // (fuera-region, medida) The GPU thread's Process time outside the parallel region, by kind, and Done().
+		uint64_t o[OutKinds], n[OutKinds];
+		for (size_t i = 0; i < OutKinds; ++i) {
+			o[i] = m_out_ns[i].exchange(0, std::memory_order_relaxed);
+			n[i] = m_out_n[i].exchange(0, std::memory_order_relaxed);
+		}
+		std::printf("[fuera-region] hilo de render por fotograma fuera de la region paralela: DCB con CCB %.2f ms (%.1f), DCB no "
+		            "empujadas %.2f ms (%.1f), colas de computo/ACB %.2f ms (%.1f), flip/fin de fotograma %.2f ms (%.1f); Done (copia "
+		            "del estado por DCB) %.2f ms (%.1f); Process de las DCB de la region %.2f ms (%.1f; menos 'queue' = fuera del bucle de "
+		            "trozos)\n",
+		            ms(o[OutCcb]), static_cast<double>(n[OutCcb]) / frames, ms(o[OutNotPushed]),
+		            static_cast<double>(n[OutNotPushed]) / frames, ms(o[OutCompute]), static_cast<double>(n[OutCompute]) / frames,
+		            ms(o[OutFlip]), static_cast<double>(n[OutFlip]) / frames, ms(o[OutDone]),
+		            static_cast<double>(n[OutDone]) / frames, ms(o[OutRegion]), static_cast<double>(n[OutRegion]) / frames);
+	}
+	m_ep_tail = m_ep_chunk = m_ep_waits = m_ep_hits = m_ep_timeouts = m_ep_wait_ns = m_ep_normal_ns = m_ep_first = 0;
+	m_ep_why = {};
 	// (par-trozo) Of the waits, those for a command buffer's first chunk (count/frame, ms/frame), and the chunks the
 	// KYTY_PAR_TROZO_RAMPA ramp cut short (per frame).
 	std::printf("[par-trozo] esperas al primer trozo %.1f/frame %.2f ms de %.1f/frame %.2f ms; trozos cortos de la rampa "
