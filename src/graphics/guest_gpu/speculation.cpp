@@ -4,6 +4,7 @@
 #include "local/frame-nativo2.h" // (FRAME-NATIVO2 v19f: pendientes -> tick real)
 #include "local/par-render.h"  // (par-render: DCB en vuelo, parte empujada)
 #include "local/espera-pase.h" // (espera-pase, KYTY_PAR_ESPERA_PASE)
+#include "local/par-ccd.h"     // (par-ccd: trabajadores fuera de las CPU del juego, KYTY_PAR_CCD)
 #include "local/techo.h"       // (par3-medida)
 
 #include "common/assert.h"
@@ -615,7 +616,9 @@ void Speculation::AheadRun(Translator& translator) {
 		const bool         blind  = previous == nullptr && record == nullptr && job.serial > m_done_serial + 1;
 		lock.unlock();
 		const auto began  = NowNs();
+		const auto ccd    = ParCcd::Begin(began); // (par-ccd)
 		auto       result = Translate(translator, *start, job.commands, at, previous, record, stop ? &*stop : nullptr);
+		ParCcd::End(ccd, NowNs());
 		result->serial = job.serial;
 		result->chunk  = work_chunk;
 		result->pass   = which;
@@ -1464,6 +1467,7 @@ void Speculation::Report() {
 		m_prep_parts.fill(0);
 		m_prep_items.fill(0);
 	}
+	ParCcd::Report(frames); // (par-ccd)
 	m_prepare_ns = m_submit_ns = m_after_ns = m_chunks_committed = 0;
 	m_waits_for_ahead = m_ahead_misses = 0;
 	m_blind = m_stopped = m_blind_stopped = 0;
