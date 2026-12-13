@@ -4,8 +4,7 @@ With the weave the GPU thread's main work, turning queue 0's table draws into Vu
 threads. Workers make runs of draws ahead of the GPU thread; the GPU thread keeps the stream's order, checks what each
 run relied on, and splices the runs that pass into its own command buffer between the draws it makes itself. It runs by
 default wherever its start gates let it (section 6); `KYTY_WEAVE=0`, a PC the gates turn away, and the Steam Deck
-build run upstream's path, mode 0: each new check on a path the GPU thread takes is one relaxed load of a plain global
-(section 9). The weave and mode 4 (`KYTY_SPECULATE=4`,
+build run mode 0, upstream's path with the small additions section 9 lists. The weave and mode 4 (`KYTY_SPECULATE=4`,
 docs/PARALLEL-TRANSLATION.md) take turns: one parallel path at a time (section 5). It changes nothing the shader
 recompiler emits.
 
@@ -30,7 +29,7 @@ The parts, in the order a draw meets them (`src/local/weave.h` has the same over
    handle is recorded. It records its Vulkan calls **apart**, into a buffer of its own, through a marker command buffer
    that no driver hands out, and writes its blocks and small copies into a 1 MiB **slab** of its own 16 MiB upload
    ring. The calls between two holes form a **strand**; strands also
-   break every 64 draw packets (a **stretch**, by which needs are grouped). At the parcel's end the worker condenses
+   break every 1,024 draw packets (a **stretch**, by which needs are grouped). At the parcel's end the worker condenses
    its notes into lists for each strand and a register log.
 3. **The GPU thread's turn.** The GPU thread walks the stream in order as today. At a parcel's first draw it **opens**
    the parcel: the worker is done (or will be within 20 µs by its pace), its start registers equal the GPU thread's
@@ -114,8 +113,9 @@ The weave also needs, at their defaults: `KYTY_SCOUT=1` (its write ring), `KYTY_
 **The weave's own switches.** Each is a live switch (`src/local/live-switch.h`: the variable at start-up, `set <name>
 <value>` later). Unset, each takes the value below while the weave runs and 0 without it
 (`LiveSwitch::BaseValues`): a run the gates turn away, or one with `KYTY_WEAVE=0`, is mode 0 with every one of them 0.
-Set, the value set holds either way. 0 turns a piece off; the pieces are exact (the picture is the same), and each was
-measured on and off.
+Set, the value set holds either way. 0 turns a piece off, and each was measured on and off. Secondaries, off by
+default, are not shown to be exact: they rely on the dynamic state recorded again after each executed secondary, for a
+driver that skipped a set after one (`weave_secondaries_resync`, 1).
 
 | switch (live name) | with the weave | what it does |
 |---|---|---|
@@ -136,11 +136,22 @@ measured on and off.
 | `KYTY_ARGS_UPLOAD` (`args_upload`) | 1 | Small CPU-written indirect draw arguments uploaded before the GPU thread reads them |
 | `KYTY_SELF_SERVE` (`self_serve`) | 1 | A game thread's read of GPU results served on its own thread from a completed copy-feedback slot; 2 checks it, 3 with planted differences |
 
+**On Linux** more settings follow the weave, outside the table:
+- `KYTY_WEAVE_TABLE_READS` (`weave_table_reads`) and `KYTY_WEAVE_WORKER_READS` (`weave_worker_reads`), 1 when unset
+  and read only by the workers (`src/local/weave-reader.inc`): a register table read once through the backing view,
+  and backing reads without the reader slot;
+- the userfaultfd write watch, `KYTY_UFFD_WP=1` and `KYTY_UFFD_MINOR=2` when unset, where the weave is foreseen to
+  run (section 6);
+- `KYTY_LINUX_UPLOAD_CPU`: the upload worker alone on a CPU beside the GPU thread's core, where the weave runs on 12 or
+  more logical CPUs of the performance class, unless `KYTY_RECORDING_CPUS` placed it.
+
 ## 4. Placement
 
 While the weave runs, the GPU thread gets one physical core to itself, as `KYTY_RENDER_CORE` already did on Linux:
 - **Which core** (`auto`): the lowest-numbered core of the performance class that isn't CPU 0's, which takes most
-  interrupts on Windows. CPUs 2 and 3 on an 8-core CPU with SMT; a P-core on a hybrid Intel part.
+  interrupts on Windows. CPUs 2 and 3 on an 8-core CPU with SMT. On a hybrid Intel part `run.cmd` places the GPU
+  thread on the P-cores (`KYTY_RENDER_CPUS`), so no core is kept (section 3's table); asked for with
+  `KYTY_RENDER_CORE=auto`, it is a P-core.
 - **Windows** (`src/local/local-platform.cpp`, `KeepRenderCoreAlone`): the topology from
   `GetLogicalProcessorInformationEx`. The GPU thread is pinned to both CPUs of its core, and the process's default CPU
   set becomes every other CPU of the process. Every thread without a CPU set or mask of its own takes it: the game's,
@@ -200,8 +211,8 @@ memory gate (section 7).
 
 What is decided before the switches are read follows the gates as foreseen from the environment and the CPUs
 (`Weave::Predicted`): on Linux, the userfaultfd write watch the weave turns on by default (`KYTY_UFFD_WP`,
-`KYTY_UFFD_MINOR`), and the device's `VK_KHR_maintenance7` for its secondaries. A start that fails at queue 0's first
-draw (the last three lines) keeps them.
+`KYTY_UFFD_MINOR`), and, where `KYTY_WEAVE_SECONDARIES=1` asks for them, the device's `VK_KHR_maintenance7` for its
+secondaries. A start that fails at queue 0's first draw (the last three lines) keeps them.
 
 Two more lines are reports, not stand-downs: `Weave: the GPU thread has waited <ms> ms at a safepoint (worker <n> in
 a draw)`, once a wait passes 1 s and again at each doubling (a freeze would sit there), and the same while pausing.
@@ -213,11 +224,14 @@ From the sizes in the code:
 - the apart recording buffers: blocks of 64 KiB, of which up to 512 (32 MiB) are kept free for reuse;
 - 512 parcel slots, each with the vectors of its result, kept from parcel to parcel; each parcel holds a copy of its
   submission's commands until it is released;
-- the free log (65,536 entries, 512 KiB), the feed ring (1,024 entries) and the linear-copy records (16,384).
+- the free log (65,536 entries, 512 KiB), the feed ring (1,024 entries) and the linear-copy records (16,384);
+- the result snapshots' ring, 8 MiB (2,048 slots of 4 KiB).
 
-About 200 MB in all with 8 workers. Mode 0 allocates none of it. Mode 0 does carry a few fixed static logs beside the
-caches, which the weave reads (a 24 KiB registration log, 2 KiB of published readbacks, two 6 KiB map logs and a 64 KiB
-shader log), written only while the weave is enabled; the caches' objects don't grow.
+Measured, private memory with the weave against mode 0 over twelve stops in six worlds: about 550 MB more on average
+(523 MiB), from 167 to 935 MiB by stop, on a build before the pieces of section 3 were added. Mode 0 allocates none
+of it. Mode 0 does carry a few fixed static logs beside the caches, which the weave reads (a 24 KiB registration log,
+2 KiB of published readbacks, two 6 KiB map logs and a 64 KiB shader log), written only while the weave is enabled,
+and the buffer cache's own new state (section 9).
 
 ## 8. Counters
 
@@ -261,15 +275,26 @@ never reaches its "all" line keeps the spinning off for the session. `KYTY_SPIN_
 
 ## 9. Mode 0
 
-With `KYTY_WEAVE=0`, or where the gates stand the weave down, mode 0 runs upstream's code, the weave's own switches 0
-(section 3). Each hook on a path the GPU thread takes is one relaxed load of a
-plain global (`Weave::Enabled()` or `Weave::Active()`), read before any thread-local, or one load of a plain global of
-the weave's (`ProcessPm4`'s test for the processor the weave runs on). The GPU thread's loop pays one such load a pass
-(the pause at a live `mode 4`). `ProcessPm4`'s loop is one body, `ProcessPm4Loop<bool>`, whose `false` instantiation
-is the loop as it was. The table path's functions are templates on a policy whose GPU-thread instantiation is today's
-code; where a worker needed part of an upstream function, that part was split out read only and the function calls
-it. No upstream struct that mode 0 uses grows: the weave's state is in its own statics. In builds with the Vulkan
-recording the render executor gains a destructor, which tests one such global. `EvictIdlePipelines`' two adds to its
+With `KYTY_WEAVE=0`, or where the gates stand the weave down, mode 0 runs upstream's code with the weave's own switches
+0 (section 3), and these additions on the paths it takes:
+- Each hook of the weave's is one relaxed load of a plain global (`Weave::Enabled()` or `Weave::Active()`), read
+  before any thread-local, or one load of a plain global of the weave's (`ProcessPm4`'s test for the processor the
+  weave runs on). The GPU thread's loop pays one such load a pass (the pause at a live `mode 4`).
+- The pieces of section 3 test their switches where they would act: self-serve up to four loads at each PM4 packet
+  (its switch and three of its state, `BufferCache::SelfServeBetweenPackets`), and a list test and an acquire load
+  where the GPU thread would take its serves back (`DrainSelfServed`); hot constants two at each pointer-read
+  preparation; result snapshots one at each flip.
+- Each write of GPU results into guest memory (`WriteBackGpuOwned` and `ServiceFreedReadback`'s parts) counts itself
+  in flight for self-serve, whatever its switch: a sequentially consistent add for each tracker region it spans, one
+  fence, and a release subtract after.
+- `BufferCache` grows: hot constants' table, self-serve's list, its mutex and 256 in-flight counts, and the result
+  snapshots' state (their ring is made only with the weave).
+
+These additions haven't been timed against upstream's own build in mode 0. `ProcessPm4`'s loop is one body,
+`ProcessPm4Loop<bool>`, whose `false` instantiation is the loop as it was. The table path's functions are templates on
+a policy whose GPU-thread instantiation is today's code; where a worker needed part of an upstream function, that part
+was split out read only and the function calls it. In builds with the Vulkan recording the render executor gains a
+destructor, which tests one such global. `EvictIdlePipelines`' two adds to its
 eviction count use release order (on x86-64 the same locked add as relaxed). Nothing is collected in mode 0. The
 weave's code is one more set of functions under the shipped PGO profile, and the templated and split functions lose
 their counts until the profile is retrained.
