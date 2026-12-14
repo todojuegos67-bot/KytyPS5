@@ -3104,7 +3104,8 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 								           .cpu_epoch = cpu, .device = device};
 						} else if (const uint64_t t0 = censo ? __rdtsc() : 0; true)
 						if (auto [mapped, offset] = upload.Map(size, 16, false);
-						           mapped != nullptr && Libs::LibKernel::Memory::TryReadBackingToHost(address, mapped, size)) {
+						           mapped != nullptr && (spec != nullptr ? CorteAnillo::Copy(spec, address, mapped, size, upload, offset)
+						                                                 : Libs::LibKernel::Memory::TryReadBackingToHost(address, mapped, size))) {
 							upload.Commit();
 							if (censo) censo_copy = __rdtsc() - t0;
 							censo_copied = true;

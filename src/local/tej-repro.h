@@ -151,6 +151,28 @@ KYTY_TEJ_CRC [[nodiscard]] inline uint64_t ContentHash(const uint8_t* d, uint64_
 	}
 	return a ^ (b << 21 | b >> 43) ^ (c << 42 | c >> 22) ^ (n * 0x9e3779b97f4a7c15ull);
 }
+// (corte-anillo) Sustitucion de direcciones apuntadas por su hash de contenido, sin cronometro (PushByContent la usa).
+inline uint32_t PushByContentRaw(uint32_t* d, size_t dwords) noexcept {
+	uint32_t       n  = 0;
+	const uint64_t lo = g_bda_lo.load(std::memory_order_relaxed), hi = g_bda_hi.load(std::memory_order_relaxed);
+	for (size_t i = 0; i + 1 < dwords; ++i) {
+		const uint64_t a = d[i] | (uint64_t {d[i + 1]} << 32);
+		if (a < lo || a >= hi || a < 0x10000) continue;
+		uint64_t h;
+		if (!ContentGet(a, h)) continue;
+		d[i] = static_cast<uint32_t>(h), d[i + 1] = static_cast<uint32_t>(h >> 32);
+		++i, ++n;
+	}
+	return n;
+}
+// (corte-anillo) Una copia de memoria del juego hecha directamente en el anillo mapeado (sin StreamBuffer::Copy):
+// `bytes` es el ORIGEN en memoria del host (nunca se lee el anillo, combinado en escritura), `device` su direccion.
+inline void ContentNoteDevice(uint64_t device, const uint8_t* bytes, uint64_t size) noexcept {
+	if (device == 0 || bytes == nullptr || size == 0 || size > kContentMax) return;
+	uint64_t h = TejCoser::Mix(0x5eedull, ContentHash(bytes, size)) | 1;
+	BdaRange(device, size), ContentPut(device, h);
+	g_content_n.fetch_add(1, std::memory_order_relaxed);
+}
 // Gancho de StreamBuffer::Commit: [data, data+size) recien subido en (handle, offset), direccion bda (0: sin BDA).
 inline void ContentNote(uint64_t handle, uint64_t bda, uint64_t offset, const uint8_t* data, uint64_t size) noexcept {
 	if (data == nullptr || size == 0) return;
@@ -164,7 +186,22 @@ inline void ContentNote(uint64_t handle, uint64_t bda, uint64_t offset, const ui
 		g_content_big.fetch_add(1, std::memory_order_relaxed);
 		return;
 	}
-	const uint64_t h0 = ContentHash(data, size);
+	// (corte-anillo, 12-14) POR CONTENIDO TAMBIEN DENTRO: un bloque de tabla lleva las direcciones de dispositivo de sus
+	// buferes, y las de las copias en el anillo de rangos pequenos que la CPU escribio (table-xpr.inc TableBlocks) son
+	// de cada traductor (el trabajador y la verificacion copian los MISMOS bytes en sitios distintos). Antes el hash del
+	// bloque llevaba esas direcciones: 'push' distinto sin que lo apuntado lo fuera (log 20261214-033251-232: 274/645/1548
+	// segmentos con diferencias, casi todas push dw 2 de dispatches). Ahora cada par de dwords del bloque que es una
+	// direccion apuntada se sustituye por el hash de lo que apunta (las copias se apuntan antes que su bloque) antes de
+	// hashear: igual = mismos datos de verdad, distinto = datos distintos de verdad.
+	uint64_t h0;
+	if (size % 4 == 0 && g_bda_hi.load(std::memory_order_relaxed) != 0) {
+		alignas(8) uint32_t tmp[kContentMax / 4];
+		std::memcpy(tmp, data, size);
+		(void)PushByContentRaw(tmp, size / 4);
+		h0 = ContentHash(reinterpret_cast<const uint8_t*>(tmp), size);
+	} else {
+		h0 = ContentHash(data, size);
+	}
 	uint64_t h = TejCoser::Mix(0x5eedull, h0);
 	h |= 1;
 	if (bda != 0) BdaRange(bda + offset, size), ContentPut(bda + offset, h);
@@ -175,16 +212,7 @@ inline void ContentNote(uint64_t handle, uint64_t bda, uint64_t offset, const ui
 // apuntada se sustituye por el hash de lo que apunta. Devuelve cuantas sustituyo.
 inline uint32_t PushByContent(uint32_t* d, size_t dwords) noexcept {
 	const uint64_t t0 = (++t_cost_tick & 15) == 0 ? __rdtsc() : 0;
-	uint32_t       n  = 0;
-	const uint64_t lo = g_bda_lo.load(std::memory_order_relaxed), hi = g_bda_hi.load(std::memory_order_relaxed);
-	for (size_t i = 0; i + 1 < dwords; ++i) {
-		const uint64_t a = d[i] | (uint64_t {d[i + 1]} << 32);
-		if (a < lo || a >= hi || a < 0x10000) continue;
-		uint64_t h;
-		if (!ContentGet(a, h)) continue;
-		d[i] = static_cast<uint32_t>(h), d[i + 1] = static_cast<uint32_t>(h >> 32);
-		++i, ++n;
-	}
+	const uint32_t n  = PushByContentRaw(d, dwords);
 	if (t0 != 0) g_cost_subst[t_cap_on() ? 1 : 0].fetch_add((__rdtsc() - t0) * 16, std::memory_order_relaxed);
 	return n;
 }

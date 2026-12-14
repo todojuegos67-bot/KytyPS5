@@ -71,11 +71,36 @@ struct WaitCheck {
 	uint64_t address = 0, reference = 0, mask = 0;
 	uint32_t function = 0, bytes = 4;
 };
+// (corte-anillo, 12-14) A copy the translation made of guest memory into its upload ring (TableBlocks' copy of a small
+// CPU-written range, the v5 copy of BufferCache): the bytes as they were at translation, frozen in the ring. The game's
+// CPU writes them again between a worker's translation and the commit (per-frame constants of lights/torches: log
+// 20261214-033251-232), and neither the commit's checks (the effects log only has the emulator's writes) nor the H1
+// upload (buffer ranges, not ring copies) see it: the commit copies the bytes as they are NOW into the same place of the
+// ring before the segment (Speculation::RefreshRingCopies) = what the in-order translation copies.
+struct RingCopy {
+	uint64_t address = 0, size = 0, hash = 0;
+	uint8_t* host    = nullptr; // the ring's mapping (persistent; the ring space is fenced only at the commit)
+};
+[[nodiscard]] inline uint64_t RingHash(const uint8_t* d, uint64_t n) noexcept {
+	uint64_t h = 0x9e3779b97f4a7c15ull ^ n, i = 0;
+	for (; i + 8 <= n; i += 8) {
+		uint64_t w;
+		std::memcpy(&w, d + i, 8);
+		h = (h ^ w) * 0xff51afd7ed558ccdull;
+		h ^= h >> 32u;
+	}
+	if (i < n) {
+		uint64_t w = 0;
+		std::memcpy(&w, d + i, n - i);
+		h = (h ^ w) * 0xc4ceb9fe1a85ec53ull;
+	}
+	return h ^ (h >> 29u);
+}
 
 // The notes' counts: a segment's notes are those after the previous segment's counts, up to its own.
 struct Counts {
 	size_t current = 0, written = 0, bda = 0, invalidated = 0, writes = 0, touched_images = 0, touched_buffers = 0,
-	       clean_reads = 0, feedbacks = 0, buffer_ranges = 0, sets = 0, chain_reads = 0, waits = 0, cpu_copies = 0;
+	       clean_reads = 0, feedbacks = 0, buffer_ranges = 0, sets = 0, chain_reads = 0, waits = 0, cpu_copies = 0, ring_copies = 0;
 };
 
 // An image's barrier state as a segment found it (the commit transitions the image there first if other work moved
@@ -169,6 +194,8 @@ struct State {
 	// - the sources and destinations of the copies it makes on the CPU at its commit (in order: what the guest or the
 	//   processor writes there before is copied, or copied over): no GPU work may have written them since.
 	std::vector<Range> cpu_copies;
+	// - (corte-anillo) the guest memory it copied into its upload rings, refreshed at its commit (RingCopy).
+	std::vector<RingCopy> ring_copies;
 	std::vector<GuestRange>                  bda;
 	bool                                     bda_all = false; // the open segment's
 	std::vector<MemoryWrite>                 writes;
@@ -207,7 +234,8 @@ struct State {
 	[[nodiscard]] Counts Sizes() const noexcept {
 		return {current.size(),        written.size(),         bda.size(),         invalidated.size(), writes.size(),
 		        touched_images.size(), touched_buffers.size(), clean_reads.size(), feedbacks.size(), buffer_ranges.size(),
-		        sets.size(),           chain_reads.size(),     waits.size(),       cpu_copies.size()};
+		        sets.size(),           chain_reads.size(),     waits.size(),       cpu_copies.size(),
+		        ring_copies.size()};
 	}
 	// Its pending guest memory writes or a previous speculation's over the range; the ranges its work or a previous
 	// one's writes.
@@ -252,6 +280,12 @@ struct State {
 	void NoteCleanRead(uint64_t address, uint64_t size) { (void)Note(clean_reads, Sealed().clean_reads, address, size); }
 	void NoteBufferRange(uint64_t address, uint64_t size) { (void)Note(buffer_ranges, Sealed().buffer_ranges, address, size); }
 	void NoteCpuCopy(uint64_t address, uint64_t size) { (void)Note(cpu_copies, Sealed().cpu_copies, address, size); }
+	// (corte-anillo) `bytes` (read from guest memory now) were copied to `host` in its upload ring.
+	void NoteRingCopy(uint64_t address, const void* bytes, uint64_t size, void* host) {
+		if (size == 0 || host == nullptr) return;
+		ring_copies.push_back({address, size, RingHash(static_cast<const uint8_t*>(bytes), size), static_cast<uint8_t*>(host)});
+		CleanValue(address, size, bytes); // (par-verifica H3 sees them too)
+	}
 	void NoteSet(uint64_t set) {
 		if (sets.size() == Sealed().sets || sets.back() != set) sets.push_back(set);
 	}
@@ -395,6 +429,7 @@ struct State {
 		chain_reads.resize(std::min(chain_reads.size(), checkpoint.chain_reads));
 		waits.resize(std::min(waits.size(), checkpoint.waits));
 		cpu_copies.resize(std::min(cpu_copies.size(), checkpoint.cpu_copies));
+		ring_copies.resize(std::min(ring_copies.size(), checkpoint.ring_copies));
 		bda_all = checkpoint_bda_all;
 	}
 
@@ -409,6 +444,7 @@ struct State {
 		chain_reads.clear();
 		waits.clear();
 		cpu_copies.clear();
+		ring_copies.clear();
 		bda.clear();
 		bda_all = false;
 		writes.clear();

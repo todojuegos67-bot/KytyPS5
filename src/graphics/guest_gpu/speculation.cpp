@@ -3,6 +3,7 @@
 #include "local/live-census.h" // (par3-medida)
 #include "local/frame-nativo2.h" // (FRAME-NATIVO2 v19f: pendientes -> tick real)
 #include "local/corte.h"       // (corte-par, KYTY_CORTE_PAR)
+#include "local/corte-anillo.h" // (corte-anillo: copias del anillo de los trabajadores, recopiadas en la entrega)
 #include "local/par-queues.h"  // (corte-lote: no con KYTY_PAR_QUEUES)
 #include "local/par-render.h"  // (par-render: DCB en vuelo, parte empujada)
 #include "local/espera-pase.h" // (espera-pase, KYTY_PAR_ESPERA_PASE)
@@ -116,6 +117,12 @@ static void VfCleanValue(uint64_t address, uint64_t bytes, const void* data) {
 	if (t_vf_vals == nullptr || data == nullptr || bytes == 0 || bytes > (uint64_t {1} << 20)) return;
 	t_vf_vals->push_back({address, bytes, TejRepro::ContentHash(static_cast<const uint8_t*>(data), bytes)});
 }
+
+// (corte-anillo) Copias del anillo recopiadas en la entrega del segmento que se verifica ahora (hilo que entrega).
+static thread_local uint64_t t_ring_refreshed = 0;
+// (corte-anillo) Diferencias de verificacion en segmentos cuyas copias del anillo se recopiaron (la verificacion compara
+// con el bloque de la traduccion del trabajador, que apuntaba el contenido viejo: lo que se ENVIA ya es el de ahora).
+static std::atomic<uint64_t> g_vf_dif_recopiado {0};
 
 // A chunk's translation stopped where the next chunk begins (Result::stop).
 static constexpr char ChunkEnd[] = "chunk end";
@@ -1413,6 +1420,16 @@ Speculation::Progress Speculation::CommitSegments(Result& result, CommandProcess
 					return ++m_stop_reasons["commit: a wait not satisfied"], Progress::Stopped;
 			}
 		}
+		// (corte-anillo, 12-14) Las copias de memoria del juego que la traduccion hizo en su anillo, con los bytes de AHORA
+		// (la CPU del juego las reescribe entre la traduccion del trabajador y la entrega: local/corte-anillo.h). Antes de
+		// verificar (la verificacion ve lo que se va a enviar) y de enviar. Sin copias de especulacion: nada.
+		{
+			const auto  rfrom = index == 0 ? size_t {0} : state.closed[index - 1].end.ring_copies;
+			const auto  rto   = state.closed[index].end.ring_copies;
+			const auto  rt0   = rfrom < rto ? NowNs() : 0;
+			t_ring_refreshed  = CorteAnillo::Refresh(state.ring_copies, rfrom, rto);
+			if (rt0 != 0) CorteAnillo::g_ns.fetch_add(NowNs() - rt0, std::memory_order_relaxed);
+		}
 		// (par-verifica, solo medida) El segmento que se va a entregar (paso todas las comprobaciones), traducido otra vez
 		// aqui desde el estado que la entrega tiene ahora y comparado. Si esa traduccion registro algo bajo el trabajo (las
 		// epocas), la entrega para como para cualquier registro (Changed): lo grabado nunca usa un bufer fundido.
@@ -1563,6 +1580,10 @@ void Speculation::Verify(Result& result, size_t index, const CommandProcessor& s
 		if (w.vn != v.vn) cats |= 1u << 5;
 		if (cats == 0) {
 			ParRender::g_vf_iguales.fetch_add(1, std::memory_order_relaxed);
+			continue;
+		}
+		if (t_ring_refreshed != 0 && cats == (1u << 2)) { // (corte-anillo: solo push, ya corregido en la entrega)
+			g_vf_dif_recopiado.fetch_add(1, std::memory_order_relaxed);
 			continue;
 		}
 		seg_dif = true;
@@ -2148,6 +2169,18 @@ void Speculation::Report() {
 		            "bytes leidos en la CPU que ya no son esos %llu (en %llu segmentos)\n",
 		            segs, segs_dif, skip, draws, disp, same, dd, dc, de, dh, miss, cat[0], cat[1], cat[2], cat[3], cat[4],
 		            cat[5], h1, h1s, h2, h2s, h3, h3s);
+		std::printf("[par-verifica] (corte-anillo) push distintos SOLO por copias del anillo que la entrega recopio con los "
+		            "bytes de ahora (no cuentan arriba: lo enviado ya es lo de la traduccion en orden) %llu\n",
+		            static_cast<unsigned long long>(g_vf_dif_recopiado.exchange(0, std::memory_order_relaxed)));
+	}
+	if (Corte::ParOn() || CorteAnillo::g_noted.load(std::memory_order_relaxed) != 0) { // (corte-anillo)
+		const auto t = [](std::atomic<uint64_t>& a) { return static_cast<double>(a.exchange(0, std::memory_order_relaxed)); };
+		const double no = t(CorteAnillo::g_noted), ch = t(CorteAnillo::g_checked), rf = t(CorteAnillo::g_refreshed),
+		             by = t(CorteAnillo::g_refreshed_bytes), sg = t(CorteAnillo::g_segs), ns = t(CorteAnillo::g_ns);
+		std::printf("[corte-anillo] por fotograma: copias de memoria del juego al anillo hechas por los trabajadores %.1f, "
+		            "revisadas en la entrega %.1f, RECOPIADAS porque la CPU las cambio tras traducir %.2f (%.1f KB, en %.2f "
+		            "segmentos) = destellos evitados; coste en el hilo de render %.3f ms\n",
+		            no / frames, ch / frames, rf / frames, by / frames / 1024.0, sg / frames, ns / frames / 1e6);
 	}
 	std::printf("[par-expo] KYTY_PAR_EXPO=%d: DCB con la cadena de la exposicion (TAA, ComputeExposure 0x9e5570, "
 	            "R_SUPER_RESOLUTION, postproceso) traducidas en el hilo de render %.2f/frame (%.1f trozos/frame)\n",
