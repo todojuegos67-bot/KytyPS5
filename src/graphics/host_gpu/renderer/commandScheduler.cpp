@@ -30,6 +30,8 @@
 #include "local/cull-flush.h" // (cull-flush, KYTY_CULL_FLUSH)
 #include "local/rascar1.h" // (rascar1: KYTY_TIMELINE_RALO)
 #include "local/envio-junto.h" // (envio-junto: KYTY_ENVIO_JUNTO / KYTY_LIGERA)
+#include "local/gpu-recorte.h" // (gpu-recorte: KYTY_GPU_RECORTE / KYTY_LIGERA)
+#include "local/live-control.h" // (gpu-recorte: fotogramas del informe)
 
 #include <algorithm>
 #include <cstring>
@@ -245,6 +247,15 @@ void CommandScheduler::CompleteDispatch() {
 	}
 	CheckActive();
 	m_command.EndRendering();
+	// (gpu-recorte, KYTY_GPU_RECORTE: local/gpu-recorte.h) the batch cut is the emulator's, not the guest's: without the
+	// all-commands drain. Handle() still records what the buffer owes (chain end, copy run) before the submission.
+	const bool recorte = GpuRecorte::On();
+	GpuRecorte::Nota(true, recorte, LiveControl::g_flips.load(std::memory_order_relaxed));
+	if (recorte) {
+		(void)m_command.Handle();
+		Flush();
+		return;
+	}
 	VulkanMemoryBarrier dependency {};
 	dependency.srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
 	dependency.dstAccessMask = dependency.srcAccessMask;
@@ -273,6 +284,15 @@ void CommandScheduler::CompleteDraws(uint32_t draws) {
 	}
 	CheckActive();
 	m_command.EndRendering();
+	// (gpu-recorte, KYTY_GPU_RECORTE: local/gpu-recorte.h) the batch cut is the emulator's, not the guest's: without the
+	// all-commands drain. Handle() still records what the buffer owes (chain end, copy run) before the submission.
+	const bool recorte = GpuRecorte::On();
+	GpuRecorte::Nota(false, recorte, LiveControl::g_flips.load(std::memory_order_relaxed));
+	if (recorte) {
+		(void)m_command.Handle();
+		Flush();
+		return;
+	}
 	VulkanMemoryBarrier dependency {};
 	dependency.srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
 	dependency.dstAccessMask = dependency.srcAccessMask;
