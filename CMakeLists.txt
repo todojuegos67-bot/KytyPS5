@@ -1431,6 +1431,13 @@ add_executable(page_protection_table_tests EXCLUDE_FROM_ALL
 target_link_libraries(page_protection_table_tests fmt::fmt common)
 target_include_directories(page_protection_table_tests PRIVATE ${inc_headers})
 
+add_executable(buffercache_mh_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/BufferCacheMhTests.cpp"
+)
+target_include_directories(buffercache_mh_tests PRIVATE ${inc_headers})
+find_package(Threads)
+target_link_libraries(buffercache_mh_tests Threads::Threads)
+
 add_executable(bit_array_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/BitArrayTests.cpp"
 )
