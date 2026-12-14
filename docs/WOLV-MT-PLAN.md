@@ -210,3 +210,26 @@ Diario por trozo de submission gráfica (`renderer/cache/mtJournal.h`), sin camb
   % con subidas (a diferir en B4b-2), % con buffers nuevos (huecos), y medias por trozo.
 - Decide B4b-2/B4c con datos: si el % de conflictos es alto, el trabajador debe empezar más tarde (al
   terminar la cola anterior) o validar por contenido, como hizo DS.
+
+## 12. B4b-2 / B4c: revisión tras mezclar wolv-base-v2 (14/12)
+
+Mezclado `origin/wolv-base-v2` (a91c7c44) sin conflictos. Revisión del código para traducir en paralelo
+de verdad; bloqueos que hoy impiden quitar la espera del hilo GPU sin carreras:
+1. Ticks: el grabador en orden graba con `CurrentTick()` (todo lo vallado durante la grabación espera
+   ese tick, `SubmitInOrder` comprueba `orden ok/MAL`). Dos trozos grabando a la vez tendrían el mismo
+   tick: hace falta tick reservado por trozo (reserva en orden al despachar) y que BufferCache/
+   TextureCache/stream buffers vallen con el tick del trozo, no con el actual.
+2. Procesador de comandos: `GetProcessor(queue_id)` es uno por cola (registros, DE/CE, `g_bound_cp`
+   global en graphicsRun.cpp:170). Cada trabajador necesita su CommandProcessor (CLEAR_STATE lo
+   permite) y su `HW::Context` enlazado a su grabador.
+3. Globales sin cerrojo en el camino de draw: 14 en graphicsRun.cpp, 15 en bufferCache.cpp, 16 en
+   descriptors.cpp, 4 en renderDraw.cpp (cachés y estadísticas). Hoy `RendererScope` sólo cierra con
+   el hilo async; con trabajadores el BufferCache/TextureCache/PipelineCache/bindless necesitan el
+   cerrojo del renderer o separación. Con el cerrojo grueso, lo paralelo sería sólo el PM4 de
+   registros (barato): no daría ms.
+4. Bindless: `SyncBindlessHeaps()` en el ejecutor compartido al primer trozo; los ejecutores de B3
+   necesitan su copia sincronizada antes de activarlos.
+5. Escrituras CPU (24-30 % de trozos): el diario de B4b-1 sólo detecta al final; para B4c hay que
+   decidir antes de despachar (diario consultado al reservar) y mandar esos trozos al camino serie.
+Orden de trabajo propuesto: (1) ticks reservados, (2) CP por trabajador, (3) cerrojo fino de
+BufferCache con medida de esperas, (4) bindless por ejecutor; cada paso validado con KYTY_MT_AB/JOURNAL.
