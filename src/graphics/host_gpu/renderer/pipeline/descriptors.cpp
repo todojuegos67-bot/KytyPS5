@@ -1459,6 +1459,22 @@ static uint32_t BindlessBindingFor(const ShaderRecompiler::IR::ImageResource& re
 // A heap entry the bindless array of this binding can hold: a float-sampled, single-sample
 // texture of a matching shape. Anything else stays the placeholder rather than reaching
 // ResolveTexture, which exits on descriptors a draw would never bind that way.
+// v-cubo: a cube T# read by a 2D or 3D image instruction. GFX10 addresses by the T# type: a
+// cube's faces are array slices (TextureType), the slice is clamp(face coordinate, BASE_ARRAY,
+// LAST_ARRAY), and an instruction without that coordinate reads 0, i.e. slice BASE_ARRAY. So a 2D
+// instruction reads face BASE_ARRAY (a 2D view of that layer, as for a 2D-array T#), and a 3D one
+// reads the face round(z) (the 2D-array binding with BindlessSlotArrayFlag, as for 2D T#s).
+// These keys were the placeholder (red with KYTY_BINDLESS_DEBUG_COLORS). KYTY_BINDLESS_CUBE_COMPAT=0
+// restores that. A 3D T# in the 2D or 2D-array binding stays the placeholder: its thick tiling is
+// not a 2D surface and Vulkan cannot sample a 2D view of a 3D image (without image_2d_view_of_3d).
+static bool BindlessCubeCompat() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_BINDLESS_CUBE_COMPAT");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled;
+}
+
 static bool BindlessCompatible(const ShaderTextureResource& descriptor, uint32_t binding) {
 	if (binding == ShaderRecompiler::IR::BindlessStorage2D) {
 		// Its format and layout are checked against the resource (IsUsableStorageTexture).
@@ -1480,6 +1496,10 @@ static bool BindlessCompatible(const ShaderTextureResource& descriptor, uint32_t
 		// (a 2D-array sample of a cube T#) were left the transparent placeholder, ~10 % of the
 		// jungle's heap keys. KYTY_BINDLESS_CUBE_AS_ARRAY=0 restores that.
 		case Prospero::ImageType::kCube:
+			if (BindlessCubeCompat() && (binding == ShaderRecompiler::IR::BindlessImages2D ||
+			                             binding == ShaderRecompiler::IR::BindlessImages3D)) {
+				return true;
+			}
 			return binding == ShaderRecompiler::IR::BindlessImagesCube ||
 			       (binding == ShaderRecompiler::IR::BindlessImages2DArray && [] {
 				       static const bool enabled = [] {
@@ -1527,6 +1547,8 @@ static std::atomic<uint64_t> g_bindless_width_stats[16] {};
 static std::atomic<uint64_t> g_bindless_levels_stats[16] {};
 static std::atomic<uint64_t> g_bindless_minlod_stats[16] {};
 static std::atomic<uint64_t> g_bindless_type_stats[64] {};
+// Keys converted instead of the placeholder (BindlessCubeCompat): 0 cube->2D, 1 cube->3D as array.
+static std::atomic<uint64_t> g_bindless_cube_compat_stats[2] {};
 // Keys left the placeholder, per reason (0 notfloat, 1 badtype, 2 empty image, 3 storage) and
 // guest DATA/NUM format, to name the formats a mask or gradient samples as (0,0,0,0).
 static std::atomic<uint64_t> g_bindless_fmt_stats[4][256] {};
@@ -1585,6 +1607,9 @@ static void BindlessStatsReport(uint64_t frame) {
 			std::fprintf(stderr, " %u=%llu", i, static_cast<unsigned long long>(n));
 		}
 	}
+	std::fprintf(stderr, " cubecompat: cube2d=%llu cube3d=%llu",
+	             static_cast<unsigned long long>(g_bindless_cube_compat_stats[0].load()),
+	             static_cast<unsigned long long>(g_bindless_cube_compat_stats[1].load()));
 	std::fprintf(stderr, " placeholder_fmt(reason/format):");
 	for (uint32_t r = 0; r < 4; r++) {
 		for (uint32_t i = 0; i < 256; i++) {
@@ -1711,7 +1736,14 @@ bool RenderExecutor::ResolveBindlessKey(BindlessTable::Heap& heap, uint32_t key)
 	// at layer round(z). It lives in the 2D-array binding; the flag tells the shader.
 	const bool as_array = heap.binding == ShaderRecompiler::IR::BindlessImages3D &&
 	                      (descriptor.Type() == Prospero::ImageType::kColor2D ||
-	                       descriptor.Type() == Prospero::ImageType::kColor2DArray);
+	                       descriptor.Type() == Prospero::ImageType::kColor2DArray ||
+	                       descriptor.Type() == Prospero::ImageType::kCube);
+	// Counted here, before the resolve: a converted key that then fails still says it got here.
+	if (BindlessStatsEnabled() && descriptor.Type() == Prospero::ImageType::kCube &&
+	    (heap.binding == ShaderRecompiler::IR::BindlessImages2D ||
+	     heap.binding == ShaderRecompiler::IR::BindlessImages3D)) {
+		g_bindless_cube_compat_stats[as_array ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+	}
 	const uint32_t slot_binding =
 	    as_array ? ShaderRecompiler::IR::BindlessImages2DArray : heap.binding;
 	auto resource = heap.resource;
