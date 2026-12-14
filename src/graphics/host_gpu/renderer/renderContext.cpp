@@ -203,6 +203,10 @@ RenderContext::RenderContext(GraphicContext& graphics)
       m_bindless_table(graphics, m_command_scheduler, m_page_manager) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	g_render_context = this;
+	// KYTY_MT B3 (mtWorker.h): one executor per translation worker (none without KYTY_MT_THREADS).
+	for (int i = 0; i < MtWorker::Count(); i++) {
+		m_worker_executors.push_back(std::make_unique<RenderExecutor>(*this));
+	}
 	m_texture_cache.on_bindless_unregister = [this](ImageId id) {
 		m_bindless_table.OnImageUnregistered(id);
 	};

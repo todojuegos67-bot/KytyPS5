@@ -1,6 +1,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_RENDERCONTEXT_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_RENDERCONTEXT_H_
 
+#include "graphics/host_gpu/renderer/mtWorker.h"
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
@@ -105,7 +106,13 @@ public:
 	BufferCache&        GetBufferCache() { return m_buffer_cache; }
 	TextureCache&       GetTextureCache() { return m_texture_cache; }
 	BindlessTable&      GetBindlessTable() { return m_bindless_table; }
-	RenderExecutor&     GetRenderExecutor() { return m_render_executor; }
+	RenderExecutor&     GetRenderExecutor() {
+		if (MtWorker::t_index >= 0) [[unlikely]] { // (KYTY_MT B3: a translation worker's own)
+			return *m_worker_executors[static_cast<size_t>(MtWorker::t_index)];
+		}
+		return m_render_executor;
+	}
+	[[nodiscard]] size_t WorkerExecutorCount() const noexcept { return m_worker_executors.size(); }
 
 	[[nodiscard]] bool HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept;
 	// PageManager::ResolveStale, before the fault is emulated or handled.
@@ -159,6 +166,7 @@ private:
 	GraphicContext&           m_graphics;
 	Common::Mutex             m_mutex;
 	RenderExecutor            m_render_executor;
+	std::vector<std::unique_ptr<RenderExecutor>> m_worker_executors; // KYTY_MT B3 (MtWorker)
 	CommandScheduler          m_command_scheduler;
 	DescriptorHeap            m_descriptor_heap;
 	PipelineCache             m_pipeline_cache;

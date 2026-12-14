@@ -474,6 +474,9 @@ private:
 	GraphicContext&               m_graphics;
 	std::unique_ptr<ProgramCache> m_program_cache;
 	std::unique_ptr<ProgramCache> m_async_program_cache;
+	std::vector<std::unique_ptr<ProgramCache>> m_worker_program_caches; // KYTY_MT B3 (MtWorker)
+	// The calling thread's program cache: a translation worker's own, else the shared one.
+	[[nodiscard]] ProgramCache& ThreadProgramCache() noexcept;
 	vk::PipelineCache             m_driver_cache = nullptr;
 	std::filesystem::path         m_driver_cache_path;
 	size_t                        m_driver_cache_saved = 0; // payload size last read or written

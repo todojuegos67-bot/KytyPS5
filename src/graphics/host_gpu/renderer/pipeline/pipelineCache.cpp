@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/mtWorker.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineStats.h"
 #include "graphics/host_gpu/renderer/rtCost.h"
 #include "graphics/host_gpu/renderer/paintDraws.h"
@@ -6801,6 +6802,23 @@ PipelineCache::PipelineCache(GraphicContext& graphics)
 		    ShaderDiskCacheDirectory(), m_program_cache.get());
 		PipelineCacheLog("Shader programs: the async-compute thread has its own program cache");
 	}
+	// KYTY_MT B3 (mtWorker.h): one program cache per translation worker, falling back to the
+	// shared one as the async-compute thread's does (none without KYTY_MT_THREADS).
+	for (int i = 0; i < MtWorker::Count(); i++) {
+		m_worker_program_caches.push_back(std::make_unique<ProgramCache>(
+		    graphics.device, graphics.shader_device_clock_enabled,
+		    graphics.bindless_enabled && Config::BindlessImagesEnabled(),
+		    ShaderDiskCache::SessionInfo {
+		        .vendor_id           = graphics.GetPhysicalDeviceProperties().vendorID,
+		        .device_id           = graphics.GetPhysicalDeviceProperties().deviceID,
+		        .bindless_images     = graphics.bindless_enabled && Config::BindlessImagesEnabled(),
+		        .float_image_atomics = Config::FloatImageAtomicsEnabled()},
+		    ShaderDiskCacheDirectory(), m_program_cache.get()));
+	}
+	if (MtWorker::Count() > 0) {
+		PipelineCacheLog("Shader programs: {} translation workers with their own program caches (KYTY_MT B3)",
+		                 MtWorker::Count());
+	}
 	InitializeDriverCache();
 	if (g_async_pipelines) {
 		// KYTY_PIPELINE_THREADS: the driver compiles pipelines in parallel; a new area brings dozens
@@ -6994,6 +7012,13 @@ void PipelineCache::StartPipelinePrecompile() {
                      "%u with a stage from before v391, %u with a changed shader interface\n",
                      renamed_built.load(), duplicate.load(), unmapped.load(), differs.load());
     });
+}
+
+PipelineCache::ProgramCache& PipelineCache::ThreadProgramCache() noexcept {
+	if (MtWorker::t_index >= 0) [[unlikely]] {
+		return *m_worker_program_caches[static_cast<size_t>(MtWorker::t_index)];
+	}
+	return *m_program_cache;
 }
 
 PipelineCache::~PipelineCache() {
@@ -7744,20 +7769,21 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 	uint32_t          push_data_cursor =
 	    mesh_active ? ShaderRecompiler::IR::PushData::MeshDrawDwordCount : 0;
 	GraphicsPrograms  result;
+	ProgramCache&     program_cache = ThreadProgramCache(); // (KYTY_MT B3: a worker's own)
 	// New shaders of 3D draws (depth test on) translate on the workers while the draw is skipped;
 	// UI and layer draws translate at once (TranslationWorkers).
 	struct DeferScope {
 		ProgramCache& cache;
 		~DeferScope() { cache.SetDeferTranslation(false); }
-	} defer_scope {*m_program_cache};
-	m_program_cache->SetDeferTranslation(context.GetDepthControl().z_enable &&
+	} defer_scope {program_cache};
+	program_cache.SetDeferTranslation(context.GetDepthControl().z_enable &&
 	                                     !SmallColorTargetDraw(context));
 	struct PreparedScope {
 		ProgramCache& cache;
 		~PreparedScope() { cache.prepared = {}; }
-	} prepared_scope {*m_program_cache};
+	} prepared_scope {program_cache};
 	if (pixel_active && !tess_active) {
-		m_program_cache->PrepareStagesInParallel(pixel_params, pixel_info, vertex_params[0],
+		program_cache.PrepareStagesInParallel(pixel_params, pixel_info, vertex_params[0],
 		                                         vertex_info[0]);
 	}
 	// v434 (KYTY_PUSH_ANCHOR=0: the old chain, the stage after the pixel shader starting behind
@@ -7771,7 +7797,7 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 	const bool anchored = anchor_enabled && !tess_active;
 	if (pixel_active) {
 		uint32_t pixel_cursor = anchored ? ShaderRecompiler::IR::PushData::TopAnchor : push_data_cursor;
-		result.pixel = m_program_cache->Get(pixel_params, pixel_info, pixel_cursor);
+		result.pixel = program_cache.Get(pixel_params, pixel_info, pixel_cursor);
 		if (!anchored) {
 			push_data_cursor = pixel_cursor;
 		}
@@ -7903,7 +7929,8 @@ ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs
 	// v440 M3: ray-tracing stages have no workgroup memory; a callable split's LDS is a buffer.
 	input_info.lds_storage = input_info.lds_storage || RtCallablesFor(params.hash);
 	uint32_t          push_data_cursor = 0;
-	auto&             cache            = m_async_program_cache != nullptr && GuestGpu::IsAsyncThread()
+	auto&             cache            = MtWorker::t_index >= 0 ? ThreadProgramCache()
+	                                     : m_async_program_cache != nullptr && GuestGpu::IsAsyncThread()
 	                                         ? *m_async_program_cache
 	                                         : *m_program_cache;
 	const ShaderComputeInputInfo input_before = input_info;

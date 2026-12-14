@@ -150,3 +150,17 @@ diferencias. Todos los fabricantes (sólo Vulkan estándar). No se reduce el RT.
 - Lo que B2 NO resuelve (va con los trabajadores, B4): el orden semántico de transiciones de una misma
   imagen entre DCB traducidos a la vez (DS: suposición de entrada + prólogo de corrección al entregar).
 - `[mt]` añade `B2 esperas_cerrojo_imagen` (0 sin trabajadores).
+
+## 9. Tramo B3 (hecho en código, KYTY_MT=3 + KYTY_MT_THREADS=N)
+
+- `renderer/mtWorker.h`: `MtWorker::t_index` (−1 en todo hilo que no sea trabajador de traducción) y
+  `Count()` (KYTY_MT_THREADS, 0..16, sólo con KYTY_MT>=3).
+- Ejecutor por trabajador: `RenderContext::GetRenderExecutor()` devuelve el del trabajador (creados al
+  arrancar, uno por trabajador). Con él van su estado por draw, sus tablas de descriptores y sus cachés de
+  enlaces, que hoy cada draw reescribe (lo que DS encontró como "estado compartido escrito por el traductor").
+- Caché de programas por trabajador (`PipelineCache::ThreadProgramCache()`), con la caché compartida como
+  respaldo, igual que la del hilo async-compute ya existente; usada por GetGraphicsPrograms y GetComputeProgram.
+- Sin KYTY_MT_THREADS no se crea nada y todo hilo usa lo de siempre. Sin trabajadores (aún no existen)
+  nada usa lo nuevo: B3 sólo deja el sitio hecho.
+- Pendiente para B4: la tabla bindless (de RenderContext, compartida), el DescriptorHeap y los pipelines
+  (PipelineCache ya tiene cerrojo propio en su creación; se medirá contención con trabajadores).
