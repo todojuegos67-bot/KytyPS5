@@ -1912,6 +1912,70 @@ void RenderExecutor::RunPipeDraw(uint64_t submit_id, CommandBuffer& buffer,
 
 // KYTY_DRAW_PIPE, the command processor: RefreshShaders for a draw the draw thread will run, with
 // copies of the snapshots the program cache will overwrite. False: no valid vertex shader.
+namespace PipeRangeStats {
+enum Kind : uint32_t { Address, ImageUnbounded, ImageRanged, Count };
+std::atomic<uint64_t> g_counts[Count] {};
+std::atomic<int64_t>  g_last {0};
+void Note(Kind kind) {
+	static const bool on = std::getenv("KYTY_DRAW_PIPE_STATS") != nullptr;
+	if (!on) return;
+	g_counts[kind].fetch_add(1, std::memory_order_relaxed);
+	const auto now  = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now().time_since_epoch())
+	                     .count();
+	auto       last = g_last.load(std::memory_order_relaxed);
+	if (now - last < 5000 || !g_last.compare_exchange_strong(last, now)) return;
+	uint64_t values[Count];
+	for (uint32_t k = 0; k < Count; k++) values[k] = g_counts[k].exchange(0);
+	if (last == 0) return;
+	const double seconds = static_cast<double>(now - last) / 1000.0;
+	std::fprintf(stderr,
+	             "[draw-pipe-writes] per s: raw-pointer writes %.0f, images without range %.0f, images with range "
+	             "%.0f (KYTY_DRAW_PIPE_IMAGE_RANGES)\n",
+	             static_cast<double>(values[Address]) / seconds, static_cast<double>(values[ImageUnbounded]) / seconds,
+	             static_cast<double>(values[ImageRanged]) / seconds);
+}
+} // namespace PipeRangeStats
+
+// KYTY_DRAW_PIPE_IMAGE_RANGES=1 (off by default): the guest bytes a written image bound by its T#
+// can reach. Plain 1D/2D/array images without compression metadata only (bindless, cube,
+// MSAA, DCC-compressed and anything unreadable keep the drain): from its base, twice the tiled size
+// of its whole mip chain (MaxMip and LastLevel, the larger) and every layer.
+static bool PipeImageWriteRange(bool bindless, const ShaderRecompiler::IR::DescriptorValue* value,
+                                uint64_t& begin, uint64_t& end) {
+	static const bool enabled = [] {
+		const char* env = std::getenv("KYTY_DRAW_PIPE_IMAGE_RANGES");
+		return env != nullptr && env[0] == '1';
+	}();
+	if (!enabled || bindless || value == nullptr || value->dword_count < 8) return false;
+	ShaderTextureResource r;
+	static_assert(sizeof(r.fields) <= sizeof(value->dwords));
+	std::memcpy(r.fields, value->dwords.data(), sizeof(r.fields));
+	const auto type = r.Type();
+	if (r.Base40() < BufferCache::CACHING_PAGESIZE || r.MetaCompress()) return false;
+	const bool volume  = false; // 3D images keep the drain (their tiled layouts are a separate path)
+	const bool layered = type == Prospero::ImageType::kColor1DArray || type == Prospero::ImageType::kColor2DArray;
+	if (!layered && type != Prospero::ImageType::kColor1D && type != Prospero::ImageType::kColor2D) {
+		return false;
+	}
+	const uint32_t width  = static_cast<uint32_t>(r.Width5()) + 1u;
+	const uint32_t height = static_cast<uint32_t>(r.Height5()) + 1u;
+	const uint32_t depth  = (volume || layered) ? static_cast<uint32_t>(r.Depth()) + 1u : 1u;
+	// No more levels than the extent has (a deeper chain is not a layout the tiler knows), and no
+	// image whose bytes could pass 32 bits (the tiler stops there): those keep the drain.
+	uint32_t       full_levels = 1;
+	for (uint32_t extent = std::max(width, height); extent > 1u; extent >>= 1u) full_levels++;
+	const uint32_t levels =
+	    std::min(static_cast<uint32_t>(std::max(r.MaxMip(), r.LastLevel())) + 1u, full_levels);
+	if (uint64_t {width} * height * depth * 16u * 2u > 0x7fffffffull) return false;
+	TileSizeAlign  size {};
+	TileGetTextureTotalSize(r.Format(), width, height, depth, levels, r.TileMode(), volume, size);
+	if (size.size == 0) return false;
+	begin = r.Base40();
+	end   = begin + uint64_t {size.size} * 2u;
+	return true;
+}
+
 bool RenderExecutor::PrepareDrawProgramsForPipe(RenderContext& context, const HW::Context& ctx,
                                                 const HW::Shader& sh_ctx, const HW::UserConfig& ucfg,
                                                 DrawPipe::PreparedPrograms& out) {
@@ -1946,11 +2010,28 @@ bool RenderExecutor::PrepareDrawProgramsForPipe(RenderContext& context, const HW
 		}
 		const auto& program   = *runtime.program;
 		const auto& resources = *runtime.resources;
-		if (program.has_address_writes ||
-		    std::ranges::any_of(program.info.images, [](const auto& image) {
-			    return image.written || image.atomic || image.atomic64;
-		    })) {
+		if (program.has_address_writes) {
 			out.writes_unbounded = true;
+			PipeRangeStats::Note(PipeRangeStats::Address);
+		}
+		for (size_t i = 0; i < program.info.images.size(); i++) {
+			const auto& image = program.info.images[i];
+			if (!image.written && !image.atomic && !image.atomic64) {
+				continue;
+			}
+			// KYTY_DRAW_PIPE_IMAGE_RANGES=1: a written image bound by its T# queues with its guest
+			// bytes (twice the tiled size of its whole mip chain) instead of draining stage A.
+			uint64_t begin = 0, end = 0;
+			if (!PipeImageWriteRange(image.bindless, i < resources.images.size() ? &resources.images[i] : nullptr,
+			                         begin, end)) {
+				out.writes_unbounded = true;
+				PipeRangeStats::Note(PipeRangeStats::ImageUnbounded);
+				continue;
+			}
+			if (end > begin) {
+				out.write_ranges.emplace_back(begin, end);
+				PipeRangeStats::Note(PipeRangeStats::ImageRanged);
+			}
 		}
 		const auto count = std::min(program.info.buffers.size(), resources.buffers.size());
 		for (size_t i = 0; i < count; i++) {
