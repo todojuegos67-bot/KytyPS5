@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 #include <mutex>
 #include <vector>
 
@@ -65,6 +66,7 @@ struct Slice {
 	uint64_t                                   submit_seq = 0, start_seq = 0;
 	uint64_t                                   obtains = 0, uploads = 0, creates = 0, writes = 0;
 	std::vector<std::pair<uint64_t, uint64_t>> reads; // [begin, end)
+	std::vector<std::pair<uint64_t, uint64_t>> wranges; // written [begin, end) (contention measure)
 };
 inline thread_local Slice t_slice;
 
@@ -85,6 +87,7 @@ inline void NoteObtain(uint64_t vaddr, uint64_t size, bool is_written) {
 	if (is_written) {
 		s.writes++;
 		NoteWrite(vaddr, size, false);
+		if (s.wranges.size() < 65536) s.wranges.emplace_back(vaddr, vaddr + size);
 	} else if (s.reads.size() < 65536) {
 		s.reads.emplace_back(vaddr, vaddr + size);
 	}
@@ -104,7 +107,94 @@ inline void Begin(uint64_t submit_seq, bool self_contained) {
 	s.start_seq      = Seq();
 	s.obtains = s.uploads = s.creates = s.writes = 0;
 	s.reads.clear();
+	s.wranges.clear();
 }
+
+// Contention measure (KYTY_MT_JOURNAL=1, MT in series): the BufferCache page ranges ("shards", at
+// 64 KB and 2 MB) every self-contained slice touches, against the last kWindow self-contained ones
+// (the slices that would run at the same time with kWindow+1 workers). Shared: a fine lock per
+// shard would make them wait; written: one writes a shard the other touches (a real dependency, the
+// later one must wait for the earlier). Line [mt-contencion] every 5 s.
+namespace Contention {
+inline constexpr size_t kWindow = 3;
+struct Touch {
+	std::vector<uint64_t> all, written; // sorted, unique shard ids
+};
+struct State {
+	std::mutex mutex;
+	Touch      last[2][kWindow]; // [64 KB, 2 MB][ring]
+	size_t     filled = 0, next = 0;
+	uint64_t   slices = 0, shards[2] = {0, 0}, shared[2] = {0, 0}, written[2] = {0, 0}, shared_pairs[2] = {0, 0};
+	std::chrono::steady_clock::time_point report = std::chrono::steady_clock::now();
+};
+inline State& Get() {
+	static State st;
+	return st;
+}
+inline void Shards(const std::vector<std::pair<uint64_t, uint64_t>>& r, unsigned shift, std::vector<uint64_t>& out) {
+	for (const auto& [b, e]: r) {
+		if (e <= b) continue;
+		const uint64_t last = (e - 1) >> shift;
+		for (uint64_t x = b >> shift; x <= last && out.size() < 262144; x++) out.push_back(x);
+	}
+	std::sort(out.begin(), out.end());
+	out.erase(std::unique(out.begin(), out.end()), out.end());
+}
+[[nodiscard]] inline bool Meet(const std::vector<uint64_t>& a, const std::vector<uint64_t>& b) {
+	size_t i = 0, j = 0;
+	while (i < a.size() && j < b.size()) {
+		if (a[i] == b[j]) return true;
+		(a[i] < b[j]) ? i++ : j++;
+	}
+	return false;
+}
+inline void Note(const Slice& s) {
+	static const unsigned shifts[2] = {16u, 21u};
+	Touch now[2];
+	for (int k = 0; k < 2; k++) {
+		Shards(s.reads, shifts[k], now[k].all);
+		Shards(s.wranges, shifts[k], now[k].written);
+		std::vector<uint64_t> merged;
+		std::merge(now[k].all.begin(), now[k].all.end(), now[k].written.begin(), now[k].written.end(),
+		           std::back_inserter(merged));
+		merged.erase(std::unique(merged.begin(), merged.end()), merged.end());
+		now[k].all = std::move(merged);
+	}
+	auto&           st = Get();
+	std::lock_guard lock(st.mutex);
+	st.slices++;
+	for (int k = 0; k < 2; k++) {
+		st.shards[k] += now[k].all.size();
+		bool shared = false, written = false;
+		for (size_t w = 0; w < st.filled; w++) {
+			const Touch& o = st.last[k][w];
+			if (Meet(now[k].all, o.all)) {
+				shared = true;
+				st.shared_pairs[k]++;
+				written |= Meet(now[k].written, o.all) || Meet(now[k].all, o.written);
+			}
+		}
+		st.shared[k] += shared ? 1 : 0;
+		st.written[k] += written ? 1 : 0;
+		st.last[k][st.next] = std::move(now[k]);
+	}
+	st.next   = (st.next + 1) % kWindow;
+	st.filled = std::min(st.filled + 1, kWindow);
+	if (const auto t = std::chrono::steady_clock::now(); t - st.report >= std::chrono::seconds(5)) {
+		st.report      = t;
+		const double n = std::max<double>(1.0, static_cast<double>(st.slices));
+		std::fprintf(stderr,
+		             "[mt-contencion] autocontenidos=%.0f (ventana %zu) | 64KB: rangos/trozo %.0f, comparten con otro %.0f%%, "
+		             "escritura cruzada %.0f%%, pares/trozo %.2f | 2MB: rangos/trozo %.0f, comparten %.0f%%, escritura "
+		             "cruzada %.0f%%, pares/trozo %.2f\n",
+		             n, kWindow, st.shards[0] / n, 100.0 * st.shared[0] / n, 100.0 * st.written[0] / n,
+		             st.shared_pairs[0] / n, st.shards[1] / n, 100.0 * st.shared[1] / n, 100.0 * st.written[1] / n,
+		             st.shared_pairs[1] / n);
+		st.slices = 0;
+		for (int k = 0; k < 2; k++) st.shards[k] = st.shared[k] = st.written[k] = st.shared_pairs[k] = 0;
+	}
+}
+} // namespace Contention
 
 inline void End() {
 	auto& s = t_slice;
@@ -123,6 +213,9 @@ inline void End() {
 		}
 	}
 	r.resize(m);
+	if (s.self_contained) {
+		Contention::Note(s);
+	}
 	const auto hits = [&](uint64_t b, uint64_t e) {
 		auto it = std::upper_bound(r.begin(), r.end(), std::pair<uint64_t, uint64_t> {b, UINT64_MAX});
 		if (it != r.begin() && std::prev(it)->second > b) return true;

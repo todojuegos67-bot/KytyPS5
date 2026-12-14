@@ -273,3 +273,12 @@ BufferCache con medida de esperas, (4) bindless por ejecutor; cada paso validado
 - Cerrojos finos de BufferCache: sin hacer. Tamaño real: 9634 + 757 líneas, 46 miembros de estado,
   6 cerrojos propios, 7 caminos que dependen de IsGpuThread. Un cerrojo único no da ms (la traducción
   de draws pasa casi toda por la caché); los finos necesitan partir el estado por rango de páginas.
+
+## 16. Medida de contención antes de repartir BufferCache (KYTY_MT_JOURNAL=1)
+
+Con MT en serie, cada trozo autocontenido anota los rangos de páginas que toca en BufferCache (lee y
+escribe, a 64 KB y a 2 MB) y se compara con los 3 autocontenidos anteriores (los que irían a la vez con
+4 trabajadores). Línea `[mt-contencion]` cada 5 s: rangos por trozo, % que comparte algún rango con
+otro (esperaría con cerrojos por rango), % con escritura cruzada (dependencia real: debe ir en orden) y
+pares por trozo. Decide el reparto: con poca coincidencia a 2 MB, cerrojo por rango de 2 MB; con mucha,
+el reparto no da ganancia y hay que replantear (lecturas sin cerrojo con versión).
