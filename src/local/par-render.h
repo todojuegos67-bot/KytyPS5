@@ -197,6 +197,8 @@ inline void NotaEscritoGpu(uint64_t vaddr, uint64_t size) noexcept {
 	return n;
 }
 inline std::atomic<uint64_t> g_vf_muestra {0};
+// (modo4-verifica 2) H1 medida DESPUES de Before (lo que de verdad llega viejo a la GPU): rangos y segmentos.
+inline std::atomic<uint64_t> g_vf_h1_post {0}, g_vf_h1_post_segs {0};
 [[nodiscard]] inline bool VerificaMuestra() {
 	const uint32_t n = VerificaCada();
 	return n <= 1 || g_vf_muestra.fetch_add(1, std::memory_order_relaxed) % n == 0;

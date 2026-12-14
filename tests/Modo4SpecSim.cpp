@@ -20,6 +20,7 @@ bool TryReadBackingToHost(uint64_t vaddr, void* data, uint64_t size) {
 	std::memcpy(data, reinterpret_cast<const void*>(vaddr), size);
 	return true;
 }
+bool ReadFaults(uint64_t, uint64_t) { return false; }
 } // namespace Libs::LibKernel::Memory
 
 namespace {
@@ -51,6 +52,8 @@ std::vector<Op> MakeDcb(std::mt19937_64& rng) {
 		if (r < 40) {
 			uint64_t size = (rng() % 4 == 0) ? 4096 + 4 * (rng() % 4096) : 4 * (1 + rng() % 64);
 			uint64_t off  = (rng() % ((kMem - size) / 4)) * 4;
+			// (compactacion: muchas lecturas repetidas o vecinas en las mismas paginas, como descriptores y tablas)
+			if (rng() % 2 == 0) size = 4 * (1 + rng() % 16), off = 0x40000 + 4 * (rng() % 3000);
 			// (adversaria: a veces lee justo donde escribio una etiqueta anterior de la misma DCB)
 			for (auto it = ops.rbegin(); it != ops.rend() && rng() % 3 == 0; ++it)
 				if (it->kind == OpKind::Label) {
@@ -120,7 +123,7 @@ std::vector<Write> Adversary(std::mt19937_64& rng, const std::vector<Op>& ops, s
 }
 
 struct Totals {
-	uint64_t cases = 0, draws = 0, diffs = 0, stops = 0, refused = 0, pieces_over = 0;
+	uint64_t cases = 0, draws = 0, diffs = 0, stops = 0, refused = 0, pieces_over = 0, reads = 0, runs = 0;
 };
 
 void RunCase(std::mt19937_64& rng, bool track, Totals& t) {
@@ -138,7 +141,7 @@ void RunCase(std::mt19937_64& rng, bool track, Totals& t) {
 	};
 	std::vector<During> during;
 	for (size_t i = 0; i < ops.size(); ++i)
-		if ((ops[i].kind == OpKind::ReadBacking) && rng() % 10 == 0) {
+		if (rng() % 8 == 0) { // (en cualquier punto: entre una lectura y el cierre de su segmento tambien)
 			auto ws = Adversary(rng, ops, i, i + 1);
 			if (!ws.empty()) during.push_back({i, ws[0]});
 		}
@@ -161,6 +164,8 @@ void RunCase(std::mt19937_64& rng, bool track, Totals& t) {
 		for (size_t i = 0; i < ops.size() && refused_at == segs.size(); ++i) {
 			const auto& op = ops[i];
 			const auto  at = Addr(op.off);
+			if (op.kind != OpKind::ReadBacking)
+				while (di < during.size() && during[di].op == i) Apply({during[di++].w});
 			if (op.kind == OpKind::ReadBacking) {
 				// (SpeculationReadsClean + TryReadBackingToHost: nota, luego copia)
 				if (st.JournalIntersects(at, op.size)) {
@@ -190,6 +195,8 @@ void RunCase(std::mt19937_64& rng, bool track, Totals& t) {
 		for (; di < during.size(); ++di) Apply({during[di].w});
 	}
 	for (const auto& v: st.clean_vals) t.pieces_over += v.bytes > State::MaxCleanVal ? 1 : 0;
+	t.runs += st.clean_vals.size();
+	for (size_t i = 0; i < ops.size(); ++i) t.reads += ops[i].kind == OpKind::ReadBacking || ops[i].kind == OpKind::ReadJournaled;
 	// Entrega en orden.
 	std::vector<uint64_t> got;
 	for (size_t s = 0; s < segs.size(); ++s) {
@@ -235,11 +242,12 @@ int main(int argc, char** argv) {
 		Totals          t;
 		for (uint64_t c = 0; c < cases; ++c) RunCase(rng, track != 0, t);
 		std::printf("[modo4-sim] semilla %llu %s: casos %llu draws %llu DIFERENCIAS %llu | paradas %llu rechazos %llu "
-		            "piezas>4K %llu\n",
+		            "piezas>4K %llu | lecturas %llu -> comprobaciones en la entrega %llu\n",
 		            static_cast<unsigned long long>(seed), track ? "ARREGLADO (t_track_values en trabajadores)" : "ANTES (sin hash)",
 		            static_cast<unsigned long long>(t.cases), static_cast<unsigned long long>(t.draws),
 		            static_cast<unsigned long long>(t.diffs), static_cast<unsigned long long>(t.stops),
-		            static_cast<unsigned long long>(t.refused), static_cast<unsigned long long>(t.pieces_over));
+		            static_cast<unsigned long long>(t.refused), static_cast<unsigned long long>(t.pieces_over),
+		            static_cast<unsigned long long>(t.reads), static_cast<unsigned long long>(t.runs));
 		if (track && (t.diffs != 0 || t.pieces_over != 0)) rc = 1;
 	}
 	return rc;

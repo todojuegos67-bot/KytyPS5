@@ -43,9 +43,20 @@ class StreamBuffer;
 
 namespace Libs::LibKernel::Memory {
 bool TryReadBackingToHost(uint64_t vaddr, void* data, uint64_t size);
+bool ReadFaults(uint64_t vaddr, uint64_t size);
 } // namespace Libs::LibKernel::Memory
 
 namespace Libs::Graphics::Spec {
+
+// (modo4-verifica 2) Guest bytes for the clean-read checks: from the backing (no page fault); where it has no single
+// mapping, straight from guest memory when no read watcher is there (no fault reads GPU data back: as the translation
+// read them). False: not readable without a fault (the check stops: redone in order).
+inline bool ReadForCheck(uint64_t vaddr, void* data, uint64_t size) {
+	if (Libs::LibKernel::Memory::TryReadBackingToHost(vaddr, data, size)) return true;
+	if (Libs::LibKernel::Memory::ReadFaults(vaddr, size)) return false;
+	std::memcpy(data, reinterpret_cast<const void*>(vaddr), size);
+	return true;
+}
 
 struct Range {
 	uint64_t begin = 0, end = 0;
@@ -320,7 +331,7 @@ struct State {
 			static thread_local uint8_t tmp[MaxCleanVal];
 			for (uint64_t at = 0; at < size; at += MaxCleanVal) {
 				const uint64_t n = std::min<uint64_t>(MaxCleanVal, size - at);
-				if (Libs::LibKernel::Memory::TryReadBackingToHost(address + at, tmp, n)) KeepValue(address + at, n, tmp);
+				if (ReadForCheck(address + at, tmp, n)) KeepValue(address + at, n, tmp);
 				else NoteUnhashed();
 			}
 		}
@@ -563,7 +574,50 @@ struct State {
 	}
 	// The open segment ends (its command buffers: the recorder's first `recorded_count`): its image uses taken from
 	// the overlay.
+	// (modo4-verifica 2, coste) The open segment's kept clean reads (worker thread, at its close): sorted and merged into
+	// runs of at most MaxCleanVal bytes (gaps up to RunGap), each run read ONCE from the backing; every read is checked
+	// against the run's bytes (the bytes the translation used: a write between the read and now marks the segment
+	// unhashed: redone in order) and the run's hash replaces them. The commit then reads each run once (one backing
+	// transaction per run instead of per read: ~130K reads a frame, mostly repeated descriptors/tables). A write to a
+	// gap byte after the close stops the commit (safe: redone in order). Proven in tests/Modo4SpecSim.cpp.
+	static constexpr uint64_t RunGap = 256;
+	void CompactCleanVals() {
+		const size_t from = Sealed().clean_vals;
+		if (clean_vals.size() <= from + 1) return;
+		std::sort(clean_vals.begin() + static_cast<ptrdiff_t>(from), clean_vals.end(), [](const CleanVal& a, const CleanVal& b) {
+			return a.address != b.address ? a.address < b.address : a.bytes < b.bytes;
+		});
+		static thread_local std::vector<CleanVal> runs;
+		static thread_local uint8_t               buf[MaxCleanVal];
+		runs.clear();
+		size_t i = from;
+		while (i < clean_vals.size()) {
+			const uint64_t begin = clean_vals[i].address;
+			uint64_t       end   = begin + clean_vals[i].bytes;
+			size_t         j     = i + 1;
+			for (; j < clean_vals.size(); ++j) {
+				const auto& v = clean_vals[j];
+				const uint64_t e = std::max(end, v.address + v.bytes);
+				if (v.address > end + RunGap || e - begin > MaxCleanVal) break;
+				end = e;
+			}
+			if (!ReadForCheck(begin, buf, end - begin)) {
+				NoteUnhashed();
+				return;
+			}
+			for (size_t k = i; k < j; ++k)
+				if (RingHash(buf + (clean_vals[k].address - begin), clean_vals[k].bytes) != clean_vals[k].hash) {
+					NoteUnhashed();
+					return;
+				}
+			runs.push_back({begin, RingHash(buf, end - begin), static_cast<uint32_t>(end - begin)});
+			i = j;
+		}
+		clean_vals.resize(from);
+		clean_vals.insert(clean_vals.end(), runs.begin(), runs.end());
+	}
 	void CloseSegment(size_t recorded_count) {
+		if (t_track_values) CompactCleanVals();
 		auto& segment    = closed.emplace_back();
 		segment.end      = Sizes();
 		segment.bda_all  = bda_all;
@@ -644,7 +698,7 @@ struct ClearOriginScope {
 	uint8_t      tmp[State::MaxCleanVal];
 	for (size_t i = from; i < to; ++i) {
 		const auto& v = state.clean_vals[i];
-		if (v.bytes > State::MaxCleanVal || !Libs::LibKernel::Memory::TryReadBackingToHost(v.address, tmp, v.bytes))
+		if (v.bytes > State::MaxCleanVal || !ReadForCheck(v.address, tmp, v.bytes))
 			return "commit: a clean read the worker could not keep (modo4-verifica)";
 		if (RingHash(tmp, v.bytes) != v.hash) return "commit: the CPU rewrote what the worker read (corte-limpias)";
 	}

@@ -1594,7 +1594,9 @@ Speculation::Progress Speculation::CommitSegments(Result& result, CommandProcess
 		// (par-verifica, solo medida) El segmento que se va a entregar (paso todas las comprobaciones), traducido otra vez
 		// aqui desde el estado que la entrega tiene ahora y comparado. Si esa traduccion registro algo bajo el trabajo (las
 		// epocas), la entrega para como para cualquier registro (Changed): lo grabado nunca usa un bufer fundido.
+		bool sampled = false; // (modo4-verifica 2: H1 tras Before)
 		if (Verifier() != nullptr && result.v_on && result.owner != Verifier() && ParRender::VerificaMuestra()) {
+			sampled = true;
 			const auto verified = CurrentEpochs();
 			const auto vf_dif0  = ParRender::g_vf_segs_dif.load(std::memory_order_relaxed); // (corte-acb)
 			Verify(result, index,
@@ -1614,6 +1616,18 @@ Speculation::Progress Speculation::CommitSegments(Result& result, CommandProcess
 		Before(result, index);
 		const auto prep_t1 = NowNs();
 		m_prepare_ns += prep_t1 - prep_t0;
+		if (sampled) { // (modo4-verifica 2) Lo que el segmento lee en la GPU y sigue sucio de CPU tras su preparacion.
+			auto&      bc    = m_renderer.GetBufferCache();
+			const auto bfrom = index == 0 ? size_t {0} : state.closed[index - 1].end.buffer_ranges;
+			uint64_t   n     = 0;
+			for (size_t i = bfrom; i < state.closed[index].end.buffer_ranges; ++i) {
+				const auto& r = state.buffer_ranges[i];
+				n += r.end > r.begin && bc.IsRegionCpuModified(r.begin, r.end - r.begin) ? 1 : 0;
+			}
+			if (n != 0)
+				ParRender::g_vf_h1_post.fetch_add(n, std::memory_order_relaxed),
+				    ParRender::g_vf_h1_post_segs.fetch_add(1, std::memory_order_relaxed);
+		}
 		// (Its preparation registers what the work did not find registered (BDA ranges): a buffer merged away under
 		// the recorded work leaves it reading a destroyed one. The work after it is translated in order.)
 		if (CurrentEpochs() != prepared && Changed(result, index) != nullptr)
@@ -2401,6 +2415,8 @@ void Speculation::Report() {
 		            "bytes leidos en la CPU que ya no son esos %llu (en %llu segmentos) | sin grabar en un solo lado (pipeline 0) %llu\n",
 		            segs, segs_dif, skip, draws, disp, same, dd, dc, de, dh, miss, cat[0], cat[1], cat[2], cat[3], cat[4],
 		            cat[5], h1, h1s, h2, h2s, h3, h3s, un);
+		std::printf("[par-verifica] H1 TRAS PREPARAR (lo que la GPU leeria viejo de verdad) %llu rangos en %llu segmentos\n",
+		            t(ParRender::g_vf_h1_post), t(ParRender::g_vf_h1_post_segs));
 		std::printf("[par-verifica] (corte-anillo) push distintos SOLO por copias del anillo que la entrega recopio con los "
 		            "bytes de ahora (no cuentan arriba: lo enviado ya es lo de la traduccion en orden) %llu\n",
 		            static_cast<unsigned long long>(g_vf_dif_recopiado.exchange(0, std::memory_order_relaxed)));

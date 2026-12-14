@@ -3274,9 +3274,12 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 				if (size == 0 || size > TejRepro::kContentMax || dev == 0 || dev == null_device ||
 				    buffer_cache.IsRegionGpuModified(address, size))
 					continue;
-				alignas(8) uint8_t tmp[TejRepro::kContentMax];
-				if (Libs::LibKernel::Memory::TryReadBackingToHost(address, tmp, size))
-					TejRepro::ContentNoteGuest(0, dev, 0, tmp, size);
+				// (modo4-verifica 2) Por RANGO del juego (direccion, tamano), no por sus bytes de ahora: el bloque del trabajador
+				// se hasheaba con los bytes de SU momento y el de la verificacion con los de la entrega, y el mismo bufer de la
+				// cache (que la entrega sube antes del segmento: current / H1) salia 'push distinto' sin que la GPU leyera nada
+				// distinto. Que los bytes sean los de ahora lo miden H1 (tras subir), H2 y H3 aparte.
+				const uint64_t key[2] = {address, size};
+				TejRepro::ContentNoteGuest(0, dev, 0, reinterpret_cast<const uint8_t*>(key), sizeof(key));
 			}
 		if (TableWatchState::g_current.watch != nullptr)
 			for (size_t i = 0; i < plan.buffers.size(); ++i)
@@ -3783,10 +3786,10 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		if (!(TejRepro::t_rec || TejRepro::t_note) || b == nullptr || size == 0 || size > TejRepro::kContentMax ||
 		    buffer_cache.IsRegionGpuModified(address, size))
 			return;
-		alignas(8) uint8_t tmp[TejRepro::kContentMax];
-		if (!Libs::LibKernel::Memory::TryReadBackingToHost(address, tmp, size)) return;
+		const uint64_t key[2] = {address, size}; // (modo4-verifica 2: por rango del juego, como los bloques)
 		TejRepro::ContentNoteGuest(reinterpret_cast<uint64_t>(static_cast<VkBuffer>(b->Handle())),
-		                           b->HasDeviceAddress() ? b->BufferDeviceAddress() + offset : 0, offset, tmp, size);
+		                           b->HasDeviceAddress() ? b->BufferDeviceAddress() + offset : 0, offset,
+		                           reinterpret_cast<const uint8_t*>(key), sizeof(key));
 	};
 	const auto obtain = [&](TableXpr::HeldBuffer& held, uint64_t address, uint64_t size,
 	                        auto&& prepare) -> std::pair<Buffer*, uint64_t> {
