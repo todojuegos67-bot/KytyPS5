@@ -2007,6 +2007,7 @@ struct BindlessPendingStats {
 	std::unordered_map<uint64_t, Seen> first_seen;
 	uint64_t long_waits = 0, long_budget = 0, long_failed = 0, long_other = 0;
 	uint64_t ahead = 0, ahead_bytes = 0, ahead_dropped = 0, first_requests = 0;
+	uint64_t exit_backlog = 0, exit_vram = 0, exit_time = 0, exit_quota = 0, queue_dropped = 0;
 	std::chrono::steady_clock::time_point last_print = std::chrono::steady_clock::now();
 };
 static BindlessPendingStats g_bindless_pending;
@@ -2072,6 +2073,34 @@ static uint64_t BindlessWriteAheadMicros() {
 	return us;
 }
 static std::deque<std::pair<BindlessTable::Heap*, uint32_t>> g_write_queue;
+
+// Cupo de VRAM del asentado adelantado (por escritura y E3 en carga), como un cubo de fichas:
+// KYTY_BINDLESS_AHEAD_MBPS (por defecto 64 MB/s) hasta KYTY_BINDLESS_AHEAD_BURST_MB (512 MB).
+// Prueba 996645fb7: sin cupo subio ~10 GB en 30 s, 2999 de 4089 imagenes del heap sin muestrear
+// (6,7 GB), la VRAM al 92 % y desde ahi pausa permanente (cola llena, acierto 0 %).
+static double g_ahead_tokens = -1.0;
+static std::chrono::steady_clock::time_point g_ahead_refill {};
+static bool BindlessAheadQuota(uint64_t bytes) {
+	static const double rate = [] {
+		const char* value = std::getenv("KYTY_BINDLESS_AHEAD_MBPS");
+		return static_cast<double>(value != nullptr ? std::strtoull(value, nullptr, 10) : 64ull) * 1048576.0;
+	}();
+	static const double burst = [] {
+		const char* value = std::getenv("KYTY_BINDLESS_AHEAD_BURST_MB");
+		return static_cast<double>(value != nullptr ? std::strtoull(value, nullptr, 10) : 512ull) * 1048576.0;
+	}();
+	const auto now = std::chrono::steady_clock::now();
+	if (g_ahead_tokens < 0.0) {
+		g_ahead_tokens = burst;
+	} else {
+		g_ahead_tokens = std::min(burst, g_ahead_tokens + rate * std::chrono::duration<double>(now - g_ahead_refill).count());
+	}
+	g_ahead_refill = now;
+	return g_ahead_tokens >= static_cast<double>(bytes);
+}
+static void BindlessAheadSpend(uint64_t bytes) {
+	g_ahead_tokens -= static_cast<double>(bytes);
+}
 
 static uint64_t MipChainBytes(const ShaderTextureResource& descriptor, uint32_t first_level);
 
@@ -2156,7 +2185,11 @@ void RenderExecutor::SyncBindlessHeaps() {
 }
 
 void RenderExecutor::SettleWrittenBindlessKeys() {
-	if (g_write_queue.empty() || g_feedback_backlog) {
+	if (g_write_queue.empty()) {
+		return;
+	}
+	if (g_feedback_backlog) {
+		g_bindless_pending.exit_backlog++;
 		return; // las claves pedidas en pantalla van primero (ResolveBindlessRequests)
 	}
 	const auto frame = m_context.GetGraphics().presented_frames.load(std::memory_order_relaxed);
@@ -2168,7 +2201,15 @@ void RenderExecutor::SettleWrittenBindlessKeys() {
 		queue_frame = frame;
 		spent_us = spent_bytes = 0;
 		// Pausa con la VRAM al 80 % o el cache bajo presion: no perseguir al desalojo.
-		paused = m_context.GetGraphics().DeviceMemoryAtLeast(80) || m_context.GetTextureCache().UnderPressure();
+		// Pausa con la VRAM al 70 % (antes 80: el desalojo empieza en 85-90 y se perseguian).
+		paused = m_context.GetGraphics().DeviceMemoryAtLeast(70) || m_context.GetTextureCache().UnderPressure();
+		if (paused) {
+			g_bindless_pending.exit_vram++;
+			// Pausada, la cola se queda vieja: se vacia (lo pedido en pantalla lo trae el feedback)
+			// para que al reanudar vayan las escrituras nuevas.
+			g_bindless_pending.queue_dropped += g_write_queue.size();
+			g_write_queue.clear();
+		}
 	}
 	if (paused) {
 		return;
@@ -2199,8 +2240,15 @@ void RenderExecutor::SettleWrittenBindlessKeys() {
 		}
 		const uint64_t bytes = MipChainBytes(d, d.BaseLevel());
 		const double   cost  = us_per_mb * static_cast<double>(bytes) / 1048576.0;
+		if (!BindlessAheadQuota(bytes)) {
+			ps.exit_quota++;
+			break; // cupo de VRAM agotado: sigue cuando se recargue
+		}
 		if (loading) {
-			if (spent_bytes != 0 && spent_bytes + bytes > BindlessLoadingBytes()) break;
+			if (spent_bytes != 0 && spent_bytes + bytes > BindlessLoadingBytes()) {
+				ps.exit_time++;
+				break;
+			}
 		} else if (static_cast<double>(spent_us) + cost > static_cast<double>(limit_us)) {
 			if (spent_us == 0 && cost > static_cast<double>(limit_us)) {
 				// Sola ya pasaria del tope en juego: la deja al feedback (o a un fotograma de carga).
@@ -2208,6 +2256,7 @@ void RenderExecutor::SettleWrittenBindlessKeys() {
 				ps.ahead_dropped++;
 				continue;
 			}
+			ps.exit_time++;
 			break; // el resto, en el siguiente fotograma, en el mismo orden
 		}
 		g_write_queue.pop_front();
@@ -2220,6 +2269,7 @@ void RenderExecutor::SettleWrittenBindlessKeys() {
 		const auto uploaded = counter.load(std::memory_order_relaxed) - before;
 		spent_us += us;
 		spent_bytes += uploaded;
+		BindlessAheadSpend(uploaded);
 		if (uploaded >= (1u << 20u)) {
 			us_per_mb = 0.9 * us_per_mb + 0.1 * (static_cast<double>(us) * 1048576.0 / static_cast<double>(uploaded));
 		}
@@ -2337,8 +2387,12 @@ void RenderExecutor::SettleBindlessHeaps() {
 				uint64_t small_bytes = 0;
 				if (!BindlessEngineEager()) {
 					small_bytes = MipChainBytes(descriptor, descriptor.BaseLevel());
-					if (small_bytes > BindlessSmallBytes() && !BindlessLoadingFrame(frame)) {
+					if (small_bytes > BindlessSmallBytes() &&
+					    (!BindlessLoadingFrame(frame) || !BindlessAheadQuota(small_bytes))) {
 						continue;
+					}
+					if (small_bytes > BindlessSmallBytes()) {
+						BindlessAheadSpend(small_bytes);
 					}
 				}
 				budget--;
@@ -3143,7 +3197,8 @@ void RenderExecutor::ResolveBindlessRequests() {
 			             " por_presupuesto=%" PRIu64 " sin_datos=%" PRIu64 " rondas=%" PRIu64
 			             " | fotogramas_carga=%" PRIu64 " | adelantadas_por_escritura=%" PRIu64 " (%" PRIu64
 			             " MB) cola=%zu descartadas_grandes=%" PRIu64 " fallos_de_primer_muestreo=%" PRIu64
-			             " acierto=%.0f%%\n",
+			             " acierto=%.0f%% salidas: pantalla=%" PRIu64 " vram=%" PRIu64 " tiempo=%" PRIu64
+			             " cupo=%" PRIu64 " cola_vaciada=%" PRIu64 "\n",
 			             frame, ps.frames != 0 ? double(ps.sampled) / double(ps.frames) : 0.0, ps.sampled_max_frame,
 			             ps.waits != 0 ? double(ps.wait_sum) / double(ps.waits) : 0.0, ps.wait_max, ps.waits,
 			             ps.left, BindlessSmallBytes() >> 10u, ps.left_small, ps.left_bytes >> 20u,
@@ -3156,7 +3211,9 @@ void RenderExecutor::ResolveBindlessRequests() {
 			             g_write_queue.size(), ps.ahead_dropped, ps.first_requests,
 			             ps.ahead + ps.first_requests != 0
 			                 ? 100.0 * double(ps.ahead) / double(ps.ahead + ps.first_requests)
-			                 : 0.0);
+			                 : 0.0,
+			             ps.exit_backlog, ps.exit_vram, ps.exit_time, ps.exit_quota, ps.queue_dropped);
+			ps.exit_backlog = ps.exit_vram = ps.exit_time = ps.exit_quota = ps.queue_dropped = 0;
 			ps.ahead = ps.ahead_bytes = ps.ahead_dropped = ps.first_requests = 0;
 			g_bindless_loading_frames = 0;
 			std::fflush(stderr);
