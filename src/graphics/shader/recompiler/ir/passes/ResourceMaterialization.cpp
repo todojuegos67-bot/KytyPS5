@@ -2370,8 +2370,19 @@ bool Gpu380bOn() {
 	}();
 	return on;
 }
+// KYTY_SRT_GPU_CADENA=1 (apagado): la generalizacion a cualquier shader con cuenta plana. Con ella
+// se perdio el dispositivo a los ~60 s (srt-20261214-222615: cuelgue por tiempo, no por fallo de
+// pagina, en un tick con c4697eed/b8b17176/554f62f1/65730dab/eabe1303 recien ligados sin esperar).
+// Sin ella, KYTY_SRT_GPU_380B solo vale para 380b6ffba703cef1 (8df04c6bc, sin cuelgues).
+bool Gpu380bChain() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_SRT_GPU_CADENA");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on;
+}
 bool Gpu380bEnabled(uint64_t shader_hash) {
-	if (!Gpu380bOn()) {
+	if (!Gpu380bOn() || (!Gpu380bChain() && shader_hash != 0x380b6ffba703cef1ull)) {
 		return false;
 	}
 	if (g_380b_fallback_count.load(std::memory_order_relaxed) == 0) {
