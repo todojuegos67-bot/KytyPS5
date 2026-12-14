@@ -8454,8 +8454,104 @@ void BufferCache::SynchronizeTouchedMappedBuffers(const RangeSet& mapped) {
 	} split_scope(log);
 	walks++;
 	const auto walk_start = log ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+	// KYTY_OPT_SYNCMAP=1 (default off): in a touched region, a buffer is synced only over the hull
+	// of the region's CPU-dirty page runs inside it (read under the region lock right before the
+	// region's syncs), and buffers holding none of them are not synced at all: a sync of a
+	// non-sparse buffer uploads its CPU-dirty pages and nothing else, so the result is the same.
+	// Sparse and lazy-resident buffers keep the whole range (their sync commits/makes resident).
+	// A page dirtied after the read sets its touched bit again and goes in the next walk.
+	// =2 (verify): the same, then checks that no buffer still holds a page of the runs read
+	// (mismatch counted) and runs the full walk over the region as before.
+	// [opt-syncmap] every 5 s: regions, buffers seen, synced, skipped, mismatches, time.
+	static const int opt_syncmap = [] {
+		const char* value = std::getenv("KYTY_OPT_SYNCMAP");
+		return value == nullptr ? 0 : std::atoi(value);
+	}();
+	struct OptSyncMapStats {
+		uint64_t regions = 0, seen = 0, synced = 0, narrowed = 0, skipped = 0, whole = 0, mismatches = 0, ns = 0,
+		         max_ns = 0, walks = 0;
+		std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+	};
+	static OptSyncMapStats                            opt_stats;
+	static std::vector<std::pair<uint64_t, uint64_t>> dirty_runs;
+	const auto opt_walk_start = opt_syncmap != 0 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+	const auto narrowed_sync = [&](uint64_t vaddr, uint64_t size) {
+		// Original loop of SynchronizeBuffersInRange, each buffer clipped to the dirty runs' hull.
+		const auto end = vaddr + size;
+		auto       it  = m_buffers.upper_bound(vaddr);
+		if (it != m_buffers.begin()) {
+			--it;
+		}
+		for (; it != m_buffers.end() && it->first < end; ++it) {
+			auto&      buffer = m_slot_buffers[it->second];
+			const auto start  = std::max(buffer.CpuAddress(), vaddr);
+			const auto finish = std::min(buffer.CpuAddress() + buffer.Size(), end);
+			if (start >= finish) {
+				continue;
+			}
+			opt_stats.seen++;
+			if (buffer.lazy_resident || buffer.IsSparse()) {
+				opt_stats.whole++;
+				synced += SynchronizeBuffersInRange(start, finish - start);
+				continue;
+			}
+			auto first = std::upper_bound(dirty_runs.begin(), dirty_runs.end(), start,
+			                              [](uint64_t a, const std::pair<uint64_t, uint64_t>& r) { return a < r.second; });
+			if (first == dirty_runs.end() || first->first >= finish) {
+				opt_stats.skipped++;
+				continue;
+			}
+			auto last = std::lower_bound(first, dirty_runs.end(), finish,
+			                             [](const std::pair<uint64_t, uint64_t>& r, uint64_t a) { return r.first < a; });
+			--last;
+			const auto a = std::max(start, first->first);
+			const auto b = std::min(finish, last->second);
+			opt_stats.narrowed++;
+			(void)SynchronizeBuffer(buffer, a, b - a, false, false);
+			synced++;
+		}
+	};
 	const auto sync = [&](uint64_t address, uint64_t bytes) {
 		regions++;
+		if (opt_syncmap != 0) {
+			opt_stats.regions++;
+			dirty_runs.clear();
+			if (m_memory_tracker.CollectCpuDirtyRuns(address, bytes, dirty_runs)) {
+				mapped.ForEachInRange(address, bytes, [&](uint64_t begin, uint64_t end) {
+					range_calls++;
+					narrowed_sync(begin, end - begin);
+				});
+				if (opt_syncmap != 2) {
+					return;
+				}
+				// Verify: no non-sparse, non-lazy buffer may still hold a page of the runs read.
+				for (const auto& [run_begin, run_end]: dirty_runs) {
+					mapped.ForEachInRange(run_begin, run_end - run_begin, [&](uint64_t begin, uint64_t end) {
+						auto it = m_buffers.upper_bound(begin);
+						if (it != m_buffers.begin()) {
+							--it;
+						}
+						for (; it != m_buffers.end() && it->first < end; ++it) {
+							const auto& buffer = m_slot_buffers[it->second];
+							const auto  s0     = std::max(buffer.CpuAddress(), begin);
+							const auto  s1     = std::min(buffer.CpuAddress() + buffer.Size(), end);
+							if (s0 < s1 && !buffer.IsShared() && !buffer.lazy_resident && !buffer.IsSparse() &&
+							    m_memory_tracker.IsRegionCpuModified(s0, s1 - s0)) {
+								if (opt_stats.mismatches++ < 16) {
+									std::fprintf(stderr,
+									             "[opt-syncmap] verify: buffer 0x%012llx+0x%llx still CPU-dirty at "
+									             "0x%012llx+0x%llx after the narrowed sync\n",
+									             static_cast<unsigned long long>(buffer.CpuAddress()),
+									             static_cast<unsigned long long>(buffer.Size()),
+									             static_cast<unsigned long long>(s0), static_cast<unsigned long long>(s1 - s0));
+								}
+							}
+						}
+					});
+				}
+			}
+			// =2, or a region not published: the full walk as before.
+		}
 		mapped.ForEachInRange(address, bytes, [&](uint64_t begin, uint64_t end) {
 			range_calls++;
 			synced += SynchronizeBuffersInRange(begin, end - begin);
@@ -8472,6 +8568,30 @@ void BufferCache::SynchronizeTouchedMappedBuffers(const RangeSet& mapped) {
 	walk(0, LOWER_ADDRESS_SIZE);
 	walk(LibKernel::Memory::kExtendedMemoryBase,
 	     LibKernel::Memory::kExtendedMemoryBase + LibKernel::Memory::kExtendedMemorySize);
+	if (opt_syncmap != 0) {
+		const auto now = std::chrono::steady_clock::now();
+		const auto ns  = static_cast<uint64_t>(
+		    std::chrono::duration_cast<std::chrono::nanoseconds>(now - opt_walk_start).count());
+		opt_stats.walks++;
+		opt_stats.ns += ns;
+		opt_stats.max_ns = std::max(opt_stats.max_ns, ns);
+		if (now - opt_stats.last > std::chrono::seconds(5)) {
+			std::fprintf(stderr,
+			             "[opt-syncmap] mode %d, 5 s: walks %llu, %.0f us a walk, longest %.0f us | touched regions "
+			             "%llu, buffers seen %llu: synced narrowed %llu, skipped (no dirty page) %llu, whole "
+			             "(sparse/lazy) %llu | verify mismatches %llu\n",
+			             opt_syncmap, static_cast<unsigned long long>(opt_stats.walks),
+			             opt_stats.walks != 0 ? static_cast<double>(opt_stats.ns) * 1e-3 / static_cast<double>(opt_stats.walks) : 0.0,
+			             static_cast<double>(opt_stats.max_ns) * 1e-3, static_cast<unsigned long long>(opt_stats.regions),
+			             static_cast<unsigned long long>(opt_stats.seen), static_cast<unsigned long long>(opt_stats.narrowed),
+			             static_cast<unsigned long long>(opt_stats.skipped), static_cast<unsigned long long>(opt_stats.whole),
+			             static_cast<unsigned long long>(opt_stats.mismatches));
+			const auto mismatches = opt_stats.mismatches;
+			opt_stats             = {};
+			opt_stats.mismatches  = mismatches; // cumulative
+			opt_stats.last        = now;
+		}
+	}
 	if (log) {
 		const auto now = std::chrono::steady_clock::now();
 		const auto ns  = static_cast<uint64_t>(

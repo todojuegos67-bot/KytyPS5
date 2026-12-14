@@ -198,6 +198,29 @@ public:
 			}
 		}
 	}
+	// KYTY_OPT_SYNCMAP: appends to `out` the CPU-dirty page runs of [vaddr, vaddr + size), which
+	// lies inside one region (the BDA walk's touched region), read under the region lock without
+	// clearing anything. Returns false when the region does not exist.
+	bool CollectCpuDirtyRuns(uint64_t vaddr, uint64_t size,
+	                         std::vector<std::pair<uint64_t, uint64_t>>& out) {
+		if (size == 0) {
+			return true;
+		}
+		auto* manager = m_regions[vaddr / TRACKER_REGION_SIZE].load(std::memory_order_acquire);
+		if (manager == nullptr) {
+			return false;
+		}
+		std::scoped_lock lock(manager->lock);
+		manager->template ForEachModifiedRange<DirtySource::Cpu, false>(
+		    vaddr, size, [&](uint64_t address, uint64_t bytes) {
+			    const uint64_t begin = std::max(address, vaddr);
+			    const uint64_t end   = std::min(address + bytes, vaddr + size);
+			    if (begin < end) {
+				    out.emplace_back(begin, end);
+			    }
+		    });
+		return true;
+	}
 	// Removes protection from a range and flushes GPU-owned data when required.
 	template <typename Flush>
 	void InvalidateRegion(uint64_t vaddr, uint64_t size, Flush&& on_flush) noexcept {
