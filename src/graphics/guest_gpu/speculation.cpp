@@ -155,7 +155,10 @@ Speculation::Speculation(RenderContext& renderer)
 	for (uint32_t i = 0; i < threads; ++i) m_translators.push_back(std::make_unique<Translator>(renderer, i));
 	// (par-verifica, KYTY_PAR_VERIFICA=1, solo medida) Su traductor: numero = hilos (ranura de paquetes y papel del catalogo
 	// propios; la 7 es de la sombra de tej). Con mas de 6 hilos no hay ranura: apagado.
-	if (kyty_local_speculate_mode.load(std::memory_order_relaxed) == 4 && ParRender::VerificaPedida()) {
+	// (corte-acb) Tambien con KYTY_CORTE_VERIFICA (antes solo KYTY_PAR_VERIFICA creaba el traductor: con KYTY_CORTE_VERIFICA=1
+	// sola Verifica() valia 1 pero m_verifier era nulo y no se verificaba nada).
+	if (kyty_local_speculate_mode.load(std::memory_order_relaxed) == 4 &&
+	    (ParRender::VerificaPedida() || Corte::VerificaEnv() || Corte::VerificaAb())) {
 		if (threads <= 6) {
 			m_verifier = std::make_unique<Translator>(renderer, threads);
 		} else {
@@ -167,13 +170,16 @@ Speculation::Speculation(RenderContext& renderer)
 }
 
 // (envio2) No state pass, no Push: Hand / CommitHanded only.
-Speculation::Speculation(RenderContext& renderer, int queue_event_id, std::function<void()> wake)
+// (corte-acb) `number`: su ranura de paquetes y papel del catalogo (0 sin el modo 4; con el, el primero libre tras sus
+// trabajadores y su verificador); `verify`: su traductor de verificacion en number + 1 (KYTY_CORTE_VERIFICA).
+Speculation::Speculation(RenderContext& renderer, int queue_event_id, std::function<void()> wake, uint32_t number, bool verify)
     : m_renderer(renderer), m_chain(std::make_unique<CommandProcessor>(renderer, queue_event_id)),
       m_state(std::make_unique<CommandProcessor>(renderer, queue_event_id)), m_detached_wake(std::move(wake)),
       m_name(Envio3::Mode() != 0 ? "Speculation (envio3, ACB)" : "Speculation (envio2, ACB)") {
 	m_queue_event_id = queue_event_id;
 	m_max_in_flight  = Envio3::Mode() != 0 ? Envio3::MaxInFlight : 1;
-	m_translators.push_back(std::make_unique<Translator>(renderer, 0, queue_event_id));
+	m_translators.push_back(std::make_unique<Translator>(renderer, number, queue_event_id));
+	if (verify) m_verifier = std::make_unique<Translator>(renderer, number + 1, queue_event_id);
 	m_detached = std::thread([this] { DetachedRun(); });
 }
 
@@ -241,6 +247,7 @@ void Speculation::DetachedRun() {
 		const auto start  = NowNs();
 		auto       result = Translate(translator, *job.start, job.commands, job.execution);
 		result->serial    = job.serial;
+		if (m_verifier) result->v_commands = job.commands; // (corte-acb: KYTY_CORTE_VERIFICA tambien en las ACB)
 		// (envio3) What the GPU thread did since it was handed is checked, not only since its translation began: the
 		// log keeps it (m_in_flight). ENVIO2 alone kept the translation's start, as before.
 		if (Envio3::Mode() != 0) result->effects_from = std::min(result->effects_from, job.effects_from);
@@ -828,6 +835,14 @@ Speculation::Outcome Speculation::CommitReady(CommandProcessor& cp, const Job& j
 				                                                                           : 1;
 				++m_ep_why[why];
 				if (chunk == 0) ++m_ep_first;
+				// (corte-acb, medida) Causa fina para [corte-acb]: un trozo del render por plan (no es de un trabajador) o
+				// una pasada hecha sin ese trozo, separados de "sin entrada".
+				m_last_miss = entry == nullptr                                         ? CorteAcb::MissNoEntry
+				              : why == 3                                               ? CorteAcb::MissPassBroken
+				              : why == 0 || why == 1 || why == 2                       ? CorteAcb::MissPassLate
+				              : entry->pass == m_pass && chunk < entry->chunks.size() && !entry->chunks[chunk].worker
+				                  ? CorteAcb::MissRenderSeg
+				                  : CorteAcb::MissNoChunk;
 			}
 			take();
 			++(end ? m_ep_chunk : m_ep_tail);
@@ -988,7 +1003,8 @@ std::unique_ptr<Speculation::Result> Speculation::Translate(Translator& translat
 	if (stop != nullptr) stop_at = *stop;
 	processor.SetStopAt(stop != nullptr ? &stop_at : nullptr);
 	// (What it translates is not done: nothing it does is an effect.)
-	auto* const effects = std::exchange(Spec::t_effects, nullptr);
+	auto* const effects  = std::exchange(Spec::t_effects, nullptr);
+	auto* const effects2 = std::exchange(Spec::t_effects2, nullptr); // (corte-acb)
 	RenderContext::SetThreadExecutors(&translator.executors);
 	{
 	// (par-verifica, KYTY_PAR_VERIFICA=1) Lo que ve cada draw / dispatch, por segmento (seguidores a cero en cada uno).
@@ -1125,7 +1141,8 @@ std::unique_ptr<Speculation::Result> Speculation::Translate(Translator& translat
 	translator.draw->NativeXprForgetState();
 	}
 	if (GuestGpu::IsGpuThread()) RenderContext::SetThreadExecutors(nullptr);
-	Spec::t_effects = effects;
+	Spec::t_effects  = effects;
+	Spec::t_effects2 = effects2; // (corte-acb)
 	DrawStateObserver::Invalidate();
 	r.end_ns     = NowNs();
 	r.progressed = !r.holes.empty() || spec.MadeProgress();
@@ -1339,10 +1356,15 @@ Speculation::Progress Speculation::CommitSegments(Result& result, CommandProcess
 		// epocas), la entrega para como para cualquier registro (Changed): lo grabado nunca usa un bufer fundido.
 		if (m_verifier && result.v_on && result.owner != m_verifier.get()) {
 			const auto verified = CurrentEpochs();
+			const auto vf_dif0  = ParRender::g_vf_segs_dif.load(std::memory_order_relaxed); // (corte-acb)
 			Verify(result, index,
 			       index == 0                              ? *result.start_state
 			       : result.holes[index - 1].dwords == 0 ? *result.hole_states[index - 1] // (corte: ningun paquete)
 			                                               : cp);
+			if (DetachedOn()) { // (corte-acb: las ACB aparte)
+				CorteAcb::Add(CorteAcb::g.vf_segs);
+				if (ParRender::g_vf_segs_dif.load(std::memory_order_relaxed) != vf_dif0) CorteAcb::Add(CorteAcb::g.vf_dif);
+			}
 			if (CurrentEpochs() != verified && Changed(result, index) != nullptr)
 				return ++m_stop_reasons["par-verifica: la verificacion registro bajo el segmento"], Progress::Stopped;
 		}
@@ -1704,6 +1726,13 @@ Speculation::HoleRun Speculation::RunHole(Result& result, CommandProcessor& cp, 
 	const Spec::EffectSourceScope source(Spec::EffectSource::Hole);
 	const auto& hole  = result.holes[index];
 	if (hole.dwords == 0) return HoleRun::Done; // (buffercache-par: corte sin paquete)
+	// (corte-acb) Un hueco de etiqueta visible para la CPU de una entrega del modo 4 con una ACB entregada a Kyty.Acb2 sin
+	// confirmar: orden de un solo hilo (orden-acb). Se para ANTES de ejecutarlo (un hueco es un solo paquete: nada
+	// aplicado), como en una espera; la DCB vuelve a la cola sin bloquear y la ACB se confirma antes de seguir aqui.
+	if (!DetachedOn() && GuestGpu::OrdenAcbHole(hole.packet)) {
+		CorteAcb::Add(CorteAcb::g.hole_blocks);
+		return HoleRun::Blocked;
+	}
 	const auto& state = *result.hole_states[index];
 	cp.CopyStateFrom(state, false);
 	// (The draw state it starts from is not the shadow's.)

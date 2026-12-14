@@ -17,11 +17,13 @@
 #include <cstdlib>
 
 #include "ab-interruptores.h"
+#include "corte-acb.h" // (corte-acb: KYTY_CORTE_ACB = envio3 junto al modo 4)
 
 namespace Envio2 {
 
 inline uint32_t Mode() {
 	static const uint32_t mode = [] {
+		if (CorteAcb::Wanted()) return 1u; // (corte-acb)
 		// (traduccion-mt) KYTY_TRADUCCION_MT=1: ACB en su propio hilo = KYTY_ENVIO3=1 (envio3.h). =2: verificacion.
 		const char* mt = std::getenv("KYTY_TRADUCCION_MT");
 		if (mt != nullptr && (mt[0] == '1' || mt[0] == '2') && mt[1] == '\0') return mt[0] == '1' ? 1u : 2u;
@@ -79,6 +81,7 @@ inline Totals g_totals;
 // (nat1) Interruptor en vivo: sin ninguna ventana de KYTY_CONVAR_AB que nombre KYTY_TRADUCCION_MT_AB, siempre se
 // entrega (lo que diga KYTY_TRADUCCION_MT); si alguna lo nombra, solo en las ventanas donde vale distinto de 0.
 inline bool AbAllows() {
+	if (CorteAcb::Wanted()) return CorteAcb::On(); // (corte-acb: KYTY_CORTE_ACB_AB en ventanas)
 	static std::atomic<int>* cache = nullptr;
 	if (cache == nullptr) {
 		if (!AbInterruptores::g_ready.load(std::memory_order_acquire)) return true;

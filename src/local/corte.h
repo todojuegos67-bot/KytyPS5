@@ -245,7 +245,8 @@ struct PlanOut {
 	std::vector<uint32_t> cuts; // first de cada segmento salvo el 0 (para SetChunkCuts; creciente)
 	std::vector<Segment>  segs;
 	bool                  big = false; // algun segmento seguro con >= MinWork
-	void Clear() { cuts.clear(), segs.clear(), big = false; }
+	bool                  opaque = false; // (corte-acb, medida) un IB o paquete desconocido: nada seguro desde ahi
+	void Clear() { cuts.clear(), segs.clear(), big = false, opaque = false; }
 };
 // Misma lectura que OnDcb (cabeceras PM4 de las ordenes ya copiadas, inmutables). Un paquete desconocido (tipo 0/1) o un
 // INDIRECT_BUFFER (ordenes fuera de la DCB) -> nada seguro desde ahi (lo que queda es un segmento no seguro).
@@ -288,6 +289,7 @@ inline void Plan(std::span<const uint32_t> cmds, bool reset_processor, PlanOut& 
 		at += len;
 	}
 	if (opaque) seg.safe = false;
+	out.opaque = opaque;
 	close();
 }
 // La DCB tiene algun segmento seguro grande (Enqueue: se empuja aunque no haya nada en vuelo).

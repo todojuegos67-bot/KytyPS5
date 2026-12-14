@@ -1,4 +1,5 @@
 #include "local/rend-peq.h" // (rend-peq, KYTY_REND_PEQ / _AB)
+#include "local/corte-acb.h" // (corte-acb, KYTY_CORTE_ACB)
 #include "local/lote-temprano.h" // (lote-temprano, KYTY_LOTE_TEMPRANO / _AB: medida por fotograma)
 #include "local/sync-pronto.h" // (sync-pronto, KYTY_SYNC_PRONTO)
 #include "local/medir-cull.h" // (medir-cull, KYTY_MEDIR_CULL=1: solo mide)
@@ -2255,7 +2256,7 @@ void GuestGpu::ThreadRun(void* data) {
 	ParRender::Apply(kyty_local_speculate_mode, kyty_local_speculate_threads,
 	                 ParQueues::On()      ? "KYTY_PAR_QUEUES"
 	                 : Tej::Mode() != 0    ? "KYTY_TEJ"
-	                 : Envio2::Mode() != 0 ? "KYTY_ENVIO2/3"
+	                 : Envio2::Mode() != 0 && !CorteAcb::Wanted() ? "KYTY_ENVIO2/3" // (corte-acb: si va con el modo 4)
 	                                       : nullptr);
 	if (kyty_local_speculate_mode.load(std::memory_order_relaxed) == 4) {
 		gpu->m_speculation = std::make_unique<Speculation>(gpu->m_renderer);
@@ -2267,16 +2268,37 @@ void GuestGpu::ThreadRun(void* data) {
 	// second Vulkan queue (its commits go to the one queue, lane 0).
 	if (Envio2::Mode() != 0) {
 		const bool lanes = gpu->m_renderer.GetCommandScheduler().GetMasterSemaphore().LanesOn();
-		const bool speculate = kyty_local_speculate_mode.load(std::memory_order_relaxed) != 0;
-		if (ParQueues::On() || speculate || lanes) {
+		// (corte-acb, KYTY_CORTE_ACB) Junto al modo 4 de KYTY_CORTE_PAR: registro de efectos duplicado (Spec::t_effects2),
+		// ranura propia tras los trabajadores y su verificador, huecos de etiqueta del modo 4 retenidos (OrdenAcbHole).
+		const bool corte_acb = CorteAcb::Wanted() && Corte::ParOn() && gpu->m_speculation != nullptr &&
+		                       kyty_local_speculate_mode.load(std::memory_order_relaxed) == 4;
+		const bool speculate = kyty_local_speculate_mode.load(std::memory_order_relaxed) != 0 && !corte_acb;
+		const bool verify    = corte_acb && (Corte::VerificaEnv() || Corte::VerificaAb());
+		const uint32_t slot  = corte_acb ? gpu->m_speculation->FreeTranslatorSlot() : 0u;
+		// (Ranuras 0-6: la 7 es la sombra de tej; papeles del catalogo 1-8, RenderExecutor::Roles.)
+		const bool no_slot = corte_acb && slot + (verify ? 1u : 0u) > 6u;
+		if (CorteAcb::Wanted() && !corte_acb)
+			std::printf("[corte-acb] APAGADO: necesita KYTY_CORTE_PAR=1 con el modo 4 (KYTY_PAR_RENDER) encendido\n");
+		if (no_slot)
+			std::printf("[corte-acb] APAGADO: sin ranura de traductor libre (trabajadores+verificador ocupan %u de 7)\n", slot);
+		if (ParQueues::On() || speculate || lanes || no_slot || (CorteAcb::Wanted() && !corte_acb)) {
 			std::printf("envio2: KYTY_ENVIO2 off: needs KYTY_PAR_QUEUES and KYTY_SPECULATE off and one Vulkan queue "
 			            "(par %d, speculate %u, lanes %d)\n",
 			            ParQueues::On() ? 1 : 0, kyty_local_speculate_mode.load(std::memory_order_relaxed), lanes ? 1 : 0);
 		} else {
-			gpu->m_acb_spec = std::make_unique<Speculation>(gpu->m_renderer, static_cast<int>(ComputeQueueBase), [gpu] {
-				Common::LockGuard lock(gpu->m_queue_mutex);
-				gpu->m_work_available.SignalAll();
-			});
+			gpu->m_acb_spec = std::make_unique<Speculation>(
+			    gpu->m_renderer, static_cast<int>(ComputeQueueBase),
+			    [gpu] {
+				    Common::LockGuard lock(gpu->m_queue_mutex);
+				    gpu->m_work_available.SignalAll();
+			    },
+			    slot, verify);
+			if (corte_acb)
+				std::printf("[corte-acb] KYTY_CORTE_ACB: las ACB se traducen en Kyty.Acb2 (ranura %u) junto a los %u trabajadores del "
+				            "modo 4; entrega en orden en el render con la re-validacion del modo 4; %s; verificacion %s\n",
+				            slot, kyty_local_speculate_threads.load(std::memory_order_relaxed),
+				            CorteAcb::AbConfigured() ? "en vivo en las ventanas KYTY_CORTE_ACB_AB=1" : "siempre",
+				            verify ? "KYTY_CORTE_VERIFICA (ranura propia)" : "apagada");
 			std::printf("envio2: KYTY_ENVIO2=%u: compute queues (ACB) translated on Kyty.Acb2, committed in order by "
 			            "this thread%s\n",
 			            Envio2::Mode(), Envio2::Mode() == 2 ? " (verification: committed at once, no overlap)" : "");
@@ -2802,7 +2824,29 @@ bool GuestGpu::Process(Submission& submission) {
 			                  : !s.constant_commands.empty()                               ? Speculation::OutCcb
 			                  : !s.par_pushed                                              ? Speculation::OutNotPushed
 			                                                                               : Speculation::OutRegion;
-			speculation->NoteOutside(kind, Speculation::NowNs() - start);
+			const uint64_t ns = Speculation::NowNs() - start;
+			speculation->NoteOutside(kind, ns);
+			if (!CorteAcb::Wanted()) return;
+			// (corte-acb, medida) ACB y DCB fuera del bucle de trozos por su plan de cortes (despues de medir).
+			if (kind == Speculation::OutCompute) {
+				CorteAcb::Add(CorteAcb::g.acb_ns, ns);
+				CorteAcb::Add(CorteAcb::g.acb_n);
+			} else if ((kind == Speculation::OutNotPushed || (kind == Speculation::OutRegion && s.par_light)) &&
+			           Corte::ParOn()) {
+				if (s.corte_cat == 0xff) {
+					thread_local Corte::PlanOut plan;
+					Corte::Plan(s.commands, s.reset_processor, plan);
+					uint32_t safe_max = 0;
+					for (const auto& sg: plan.segs)
+						if (sg.safe) safe_max = std::max(safe_max, sg.work);
+					s.corte_cat = static_cast<uint8_t>(safe_max >= 64              ? CorteAcb::LightSafeMid
+					                                   : safe_max > 0              ? CorteAcb::LightSafeSmall
+					                                   : plan.opaque               ? CorteAcb::LightOpaque
+					                                                               : CorteAcb::LightUnsafe);
+					CorteAcb::Add(CorteAcb::g.light_n[s.corte_cat]);
+				}
+				CorteAcb::Add(CorteAcb::g.light_ns[s.corte_cat], ns);
+			}
 		}
 	} outside_time {m_speculation.get(), submission, m_speculation ? Speculation::NowNs() : 0};
 	BdaDirtyRegions::Publish();
@@ -2830,6 +2874,12 @@ bool GuestGpu::Process(Submission& submission) {
 		CensoPm4::OnFrame(); // (w18)
 		CullFlush::OnFrame(); // (cull-flush: the per-frame cap restarts here; FlipPreparation never comes in a game session)
 		if (ParRender::ModeOn()) ParAcbYa::OnFrame(LiveControl::g_render_idle_ns); // (par-acb-ya: solo con el modo 4)
+		if (CorteAcb::Wanted()) { // (corte-acb: [corte-acb] cada 300 fotogramas)
+			// (Como [fuera-region]: con KYTY_CORTE_PAR en ventanas solo cuentan los fotogramas B.)
+			if (!(Corte::ParOn() && ParRender::AbConfigured() && !ParRender::g_latch_b.load(std::memory_order_relaxed)))
+				CorteAcb::Frame(CorteAcb::On());
+			CorteAcb::MaybePrint([](double) {});
+		}
 		if (const double frames = Envio2::NoteFrame(); frames > 0) Envio3::Print(frames); // (envio2/envio3)
 		return true;
 	}
@@ -2925,13 +2975,16 @@ bool GuestGpu::Process(Submission& submission) {
 		Spec::t_effects = Envio3::Mode() != 0 && m_acb_spec && m_acb_spec->Pending() ? &m_acb_spec->Log()
 		                  : m_speculation                                            ? &m_speculation->Log()
 		                                                                             : TejEffLog(); // (tej F2p)
+		// (corte-acb) Con las dos especulaciones, el barrido llega a las dos.
+		Spec::t_effects2 = m_acb_spec && m_speculation && Spec::t_effects == &m_acb_spec->Log() ? &m_speculation->Log() : nullptr;
 		const uint64_t censo_sweep_t0 = DsCensoDcb::On() ? DsCensoDcb::NowNs() : 0; // (w7)
 		CensoPm4::Mark(CensoPm4::KSweep); // (w18)
 		m_renderer.GetGpuResources().SweepCpuWrites((PageManager::SweptSince(submission.sweep_stamp) ||
 		                                             (!PageManager::WatchPolled() && GpuResourceManager::NativeSweptSince(submission.sweep_stamp)))
 		                                                ? GpuResourceManager::SweepReason::CoveredSubmission
 		                                                : GpuResourceManager::SweepReason::Handover);
-		Spec::t_effects = nullptr;
+		Spec::t_effects  = nullptr;
+		Spec::t_effects2 = nullptr; // (corte-acb)
 		if (censo_sweep_t0 != 0) DsCensoDcb::g_sweep_ns.fetch_add(DsCensoDcb::NowNs() - censo_sweep_t0, std::memory_order_relaxed);
 		CensoPm4::Mark(CensoPm4::KSlice); // (w18)
 	}
@@ -2982,14 +3035,17 @@ bool GuestGpu::Process(Submission& submission) {
 	if (speculate && !m_speculation) m_speculation = std::make_unique<Speculation>(m_renderer);
 	// (What the translation does a speculation not committed yet must see.)
 	struct EffectsScope {
-		explicit EffectsScope(Speculation* speculation) {
-			Spec::t_effects = speculation != nullptr ? &speculation->Log() : TejEffLog(); // (tej F2p: KYTY_TEJ, su registro)
+		EffectsScope(Speculation* speculation, Speculation* also) {
+			Spec::t_effects  = speculation != nullptr ? &speculation->Log() : TejEffLog(); // (tej F2p: KYTY_TEJ, su registro)
+			Spec::t_effects2 = also != nullptr && also != speculation ? &also->Log() : nullptr; // (corte-acb)
 		}
-		~EffectsScope() { Spec::t_effects = nullptr; }
+		~EffectsScope() { Spec::t_effects = nullptr, Spec::t_effects2 = nullptr; }
 		KYTY_CLASS_NO_COPY(EffectsScope);
 	} effects_scope {m_speculation && ParRender::Armed() ? m_speculation.get() // (par-render: not in a slice not armed)
 	                 : m_acb_spec && m_acb_spec->Pending() ? m_acb_spec.get() // (envio2: one handed or blocked)
-	                                                        : nullptr};
+	                                                        : nullptr,
+	                 // (corte-acb) armado y con ACB en vuelo: lo que escribe esta entrega llega tambien a esas ACB
+	                 m_speculation && ParRender::Armed() && m_acb_spec && m_acb_spec->Pending() ? m_acb_spec.get() : nullptr};
 	// (tej, KYTY_TEJ F1) Una DCB de la cola 0: el hilo de render compara en el primer draw de cada paquete de la sombra.
 	const Tej::GpuSlice tej_slice(submission.queue_id == 0 && submission.type == SubmissionType::Graphics &&
 	                                  submission.constant_commands.empty(),
@@ -3053,6 +3109,11 @@ bool GuestGpu::Process(Submission& submission) {
 					const auto normal_t0 = Speculation::NowNs(); // (espera-pase: el "rest" del informe, la parte normal)
 					const auto processed = cp.Process(submission.command_execution, submission.commands);
 					m_speculation->NoteNormalTime(Speculation::NowNs() - normal_t0);
+					if (CorteAcb::Wanted()) { // (corte-acb, medida: el "resto" por causa)
+						const auto miss = std::min<uint32_t>(m_speculation->LastMiss(), CorteAcb::MissKinds - 1);
+						CorteAcb::Add(CorteAcb::g.miss_ns[miss], Speculation::NowNs() - normal_t0);
+						CorteAcb::Add(CorteAcb::g.miss_n[miss]);
+					}
 					cp.SetStopAt(nullptr);
 					progressed |= submission.command_execution.MadeProgress();
 					if (cp.TakeStopReached()) {
@@ -3270,8 +3331,14 @@ bool GuestGpu::Process(Submission& submission) {
 						}
 						submission.envio2_handed = false;
 						uint64_t waited          = 0;
+						const uint64_t ca_t0     = CorteAcb::Wanted() ? Speculation::NowNs() : 0; // (corte-acb)
 						outcome   = m_acb_spec->CommitHanded(spec_serial, cp, submission.command_execution, waited);
 						committed = true;
+						if (ca_t0 != 0) {
+							CorteAcb::Add(CorteAcb::g.commit_ns, Speculation::NowNs() - ca_t0 - waited);
+							CorteAcb::Add(CorteAcb::g.commits);
+							if (waited != 0) CorteAcb::Add(CorteAcb::g.wait_ns, waited), CorteAcb::Add(CorteAcb::g.waits);
+						}
 						if (waited != 0) {
 							Envio2::Add(Envio2::g_totals.forced);
 							Envio2::Add(Envio2::g_totals.forced_ns, waited);
@@ -3284,8 +3351,10 @@ bool GuestGpu::Process(Submission& submission) {
 							Envio2::Add(Envio2::g_totals.order_errors);
 						m_envio2_last[submission.queue_id] = submission.serial;
 					} else if (m_acb_spec->BlockedHanded(spec_serial)) {
+						const uint64_t ca_t0 = CorteAcb::Wanted() ? Speculation::NowNs() : 0; // (corte-acb)
 						outcome   = m_acb_spec->ResumeHanded(spec_serial, cp, submission.command_execution);
 						committed = true;
+						if (ca_t0 != 0) CorteAcb::Add(CorteAcb::g.commit_ns, Speculation::NowNs() - ca_t0), CorteAcb::Add(CorteAcb::g.commits);
 						if (m_orden_barrera && !m_acb_spec->Uncommitted()) m_orden_barrera = false; // (orden-acb)
 					}
 					if (committed) {
@@ -3344,8 +3413,10 @@ bool GuestGpu::Process(Submission& submission) {
 				}
 			}
 			if (envio2_stop) break;
+			const uint64_t ca_n0 = CorteAcb::Wanted() ? Speculation::NowNs() : 0; // (corte-acb: la traduccion normal de la ACB)
 			complete = cp.Process(submission.command_execution, submission.commands) ==
 			           Pm4ProcessResult::Complete;
+			if (ca_n0 != 0) CorteAcb::Add(CorteAcb::g.normal_ns, Speculation::NowNs() - ca_n0), CorteAcb::Add(CorteAcb::g.normals);
 			CensoPm4::Mark(CensoPm4::KFlush); // (w18)
 			if (submission.command_execution.MadeProgress() || envio2_progress) {
 				if (complete) {
@@ -3492,7 +3563,8 @@ bool CommandProcessor::OrdenAcbBarrera() {
 	if (Spec::Current() != nullptr) {
 		// (nat1) Un efecto visible para la CPU aplicado por otra traduccion (modo 4) con un ACB entregado sin confirmar:
 		// orden distinto del de un solo hilo. Debe ser 0 (modo 4 apagado con KYTY_TRADUCCION_MT).
-		if (acb != nullptr && acb->Uncommitted()) Envio2::Add(Envio2::g_totals.order_violations);
+		// (corte-acb: los trabajadores del modo 4 no aplican nada, C4; lo aplica el hueco en el render, OrdenAcbHole.)
+		if (acb != nullptr && acb->Uncommitted() && !CorteAcb::Wanted()) Envio2::Add(Envio2::g_totals.order_violations);
 		return false;
 	}
 	if (acb == nullptr || !acb->Uncommitted()) {
@@ -3503,6 +3575,35 @@ bool CommandProcessor::OrdenAcbBarrera() {
 	g_gpu_state->m_orden_suspendida = true;
 	Envio2::Add(Envio2::g_totals.barreras);
 	SuspendPm4();
+	return true;
+}
+
+bool GuestGpu::OrdenAcbHole(const uint32_t* packet) {
+	if (!CorteAcb::Wanted() || Envio3::Mode() != 1 || Envio2::Mode() != 1) return false;
+	if (!g_gpu_thread || g_gpu_state == nullptr || Envio2::t_commit_acb || Envio2::t_acb2 || packet == nullptr) return false;
+	auto* acb = g_gpu_state->m_acb_spec.get();
+	if (acb == nullptr || !acb->Uncommitted()) return false;
+	const uint32_t header = packet[0];
+	if ((header >> 30u) != 3u) return false;
+	bool visible = false;
+	switch ((header >> 8u) & 0xffu) {
+		case Pm4::IT_EVENT_WRITE_EOP:
+		case Pm4::IT_EVENT_WRITE_EOS:
+		case Pm4::IT_RELEASE_MEM:
+		case Pm4::IT_WRITE_DATA:
+		case Pm4::IT_COPY_DATA:
+		case Pm4::IT_DMA_DATA: visible = true; break;
+		case Pm4::IT_NOP: {
+			const auto r = KYTY_PM4_R(header);
+			visible      = r == Pm4::R_RELEASE_MEM || r == Pm4::R_WRITE_DATA || r == Pm4::R_DMA_DATA || r == Pm4::R_FLIP;
+			break;
+		}
+		default: break;
+	}
+	if (!visible) return false;
+	g_gpu_state->m_orden_barrera    = true;
+	g_gpu_state->m_orden_suspendida = true;
+	Envio2::Add(Envio2::g_totals.barreras);
 	return true;
 }
 

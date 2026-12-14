@@ -58,7 +58,14 @@ public:
 	explicit Speculation(RenderContext& renderer);
 	// (envio2, KYTY_ENVIO2) The compute queues' (ACB): one translator whose processor serves a compute queue
 	// (`queue_event_id`), and its own thread (Kyty.Acb2) that translates what the GPU thread hands it (Hand).
-	Speculation(RenderContext& renderer, int queue_event_id, std::function<void()> wake);
+	Speculation(RenderContext& renderer, int queue_event_id, std::function<void()> wake, uint32_t number = 0,
+	            bool verify = false);
+	// (corte-acb) La primera ranura de traductor libre tras los trabajadores del modo 4 y su verificador.
+	[[nodiscard]] uint32_t FreeTranslatorSlot() const noexcept {
+		return static_cast<uint32_t>(m_translators.size()) + (m_verifier ? 1u : 0u);
+	}
+	// (corte-acb, medida) Por que el ultimo CommitReady volvio None (CorteAcb::Miss).
+	[[nodiscard]] uint32_t LastMiss() const noexcept { return m_last_miss; }
 	~Speculation();
 	KYTY_CLASS_NO_COPY(Speculation);
 
@@ -333,6 +340,7 @@ private:
 	// there) and compared with the worker's (only measures: nothing of it is submitted).
 	void Verify(Result& result, size_t index, const CommandProcessor& start);
 	std::unique_ptr<Translator> m_verifier; // (par-verifica: its own rings and executors; null: off)
+	uint32_t                    m_last_miss = 0; // (corte-acb, medida)
 	void DetachedRun(); // (envio2) the ACB thread
 
 	RenderContext&                           m_renderer;

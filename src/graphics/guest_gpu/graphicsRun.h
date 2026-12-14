@@ -46,6 +46,10 @@ public:
 	[[nodiscard]] int GetFrameNum() const;
 
 	[[nodiscard]] static bool IsGpuThread() noexcept;
+	// (corte-acb, KYTY_CORTE_ACB) Un hueco del modo 4 (un solo paquete, `packet`: su cabecera) que escribiria algo visible
+	// para la CPU (EOP/EOS/RELEASE_MEM/WRITE_DATA/COPY_DATA/DMA_DATA/FLIP) con una ACB entregada a Kyty.Acb2 sin confirmar:
+	// true = no se ejecuta aun (la barrera de orden-acb queda puesta y la DCB vuelve a la cola sin bloquear).
+	[[nodiscard]] static bool OrdenAcbHole(const uint32_t* packet);
 	// (flipserve, chenxiao 2face264, KYTY_SERVE_IN_FLIP_WAITS=0 off) The GPU thread's WAIT_FLIP_DONE runs the guest
 	// commands queued for it (a game thread's map, unmap or readback waiting in SendCommandSync) instead of letting them
 	// wait for the flip: whether some are queued for this thread (false off the GPU thread, on the ACB thread or inside a
@@ -123,6 +127,7 @@ private:
 		uint32_t par_work  = 0; // its draws+dispatches (UINT32_MAX: not counted)
 		// (par-ligero 2, ParRender::LigeroTotal) Held back at Enqueue while an unarmed slice ran: pushed at the next Latch.
 		bool par_deferred = false;
+		uint8_t corte_cat = 0xff; // (corte-acb, medida: CorteAcb::Light de una DCB fuera del bucle de trozos; 0xff sin mirar)
 	};
 
 	void              Enqueue(Submission submission);
