@@ -8508,6 +8508,23 @@ PipelineCache::Pipeline* PipelineCache::TryGetGraphicsPipeline(
 	static_params.samples                  = attachment_samples;
 	static_params.sample_shading_enable =
 	    ps_active && attachment_samples > 1 && ps_input_info->ps_sample_shading;
+	{
+		// Alpha-to-coverage takes the coverage from MRT0 alpha. With one sample it is the alpha
+		// test of foliage, fences and hair: ignoring it drew their cards as solid quads.
+		bool mrt0 = false;
+		for (const auto& color: colors) {
+			mrt0 = mrt0 || color.target_slot == 0;
+		}
+		static_params.alpha_to_coverage =
+		    ps_active && mrt0 && ctx.GetAlphaToMask().enable &&
+		    !ctx.GetShaderRegisters().db_shader_control.alpha_to_mask_disable;
+		if (static_params.alpha_to_coverage) {
+			static std::atomic<uint32_t> a2c_log {0};
+			if (a2c_log.fetch_add(1, std::memory_order_relaxed) < 8) {
+				LOGF("Pipeline: alpha-to-coverage on (samples %u)\n", attachment_samples);
+			}
+		}
+	}
 	if (static_params.sample_shading_enable && !m_graphics.sample_rate_shading_enabled) {
 		EXIT("Pipeline: sample-rate shading is required but unsupported by the host\n");
 	}

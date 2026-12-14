@@ -331,6 +331,13 @@ struct EqaaControl {
 	bool    static_anchor_associations = false;
 };
 
+// DB_ALPHA_TO_MASK: the coverage mask comes from MRT0 alpha (alpha-to-coverage).
+struct AlphaToMask {
+	bool    enable = false;
+	uint8_t offsets = 0;
+	bool    round  = false;
+};
+
 struct ColorControl {
 	uint8_t mode = 1;
 	uint8_t op   = 0xCC;
@@ -844,6 +851,8 @@ public:
 	void SetStencilMask(const StencilMask& mask) { m_stencil_mask = mask; }
 	[[nodiscard]] const ColorControl& GetColorControl() const { return m_color_control; }
 	void SetColorControl(const ColorControl& control) { m_color_control = control; }
+	[[nodiscard]] const AlphaToMask& GetAlphaToMask() const { return m_alpha_to_mask; }
+	void SetAlphaToMask(const AlphaToMask& value) { m_alpha_to_mask = value; }
 	[[nodiscard]] const ScanModeControl& GetScanModeControl() const { return m_scan_mode_control; }
 	void SetScanModeControl(const ScanModeControl& control) { m_scan_mode_control = control; }
 	[[nodiscard]] const AaSampleControl& GetAaSampleControl() const { return m_aa_sample_control; }
@@ -918,6 +927,7 @@ private:
 	ScreenViewport  m_screen_viewport;
 	ClipControl     m_clip_control;
 	ColorControl    m_color_control;
+	AlphaToMask     m_alpha_to_mask;
 	ScanModeControl m_scan_mode_control;
 
 	AaSampleControl m_aa_sample_control;

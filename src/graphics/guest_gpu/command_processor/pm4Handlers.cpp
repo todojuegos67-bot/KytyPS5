@@ -359,7 +359,15 @@ KYTY_HW_CTX_PARSER(HwCtxSetCentroidPriority) {
 static void HwCtxIgnoreAaMaskRegister([[maybe_unused]] uint32_t cmd_offset,
                                       [[maybe_unused]] uint32_t value) {}
 
-static void HwCtxIgnoreAlphaToMaskRegister([[maybe_unused]] uint32_t value) {}
+// DB_ALPHA_TO_MASK: ALPHA_TO_MASK_ENABLE (bit 0), ALPHA_TO_MASK_OFFSET0..3 (bits 8..15),
+// OFFSET_ROUND (bit 16). Foliage and fences use it as their alpha test, so it cannot be ignored.
+static void HwCtxSetAlphaToMaskRegister(CommandProcessor& cp, uint32_t value) {
+	HW::AlphaToMask a2m;
+	a2m.enable  = (value & 0x1u) != 0;
+	a2m.offsets = static_cast<uint8_t>((value >> 8u) & 0xffu);
+	a2m.round   = ((value >> 16u) & 0x1u) != 0;
+	cp.GetCtx().SetAlphaToMask(a2m);
+}
 
 static void HwCtxIgnoreDisabledUserClipPlane(CommandProcessor& cp, uint32_t value) {
 	EXIT_NOT_IMPLEMENTED(value != 0 || cp.GetCtx().GetClipControl().user_clip_planes != 0);
@@ -520,7 +528,7 @@ KYTY_HW_CTX_PARSER(HwCtxSetAlphaToMask) {
 	auto num_values = KYTY_PM4_LEN(cmd_id) - 2u;
 
 	for (uint32_t i = 0; i < num_values; i++) {
-		HwCtxIgnoreAlphaToMaskRegister(buffer[i]);
+		HwCtxSetAlphaToMaskRegister(cp, buffer[i]);
 	}
 
 	return num_values;
@@ -3757,7 +3765,7 @@ void GraphicsInitJmpTablesCxIndirect() {
 	g_hw_ctx_indirect_func[Pm4::PA_SC_CONSERVATIVE_RASTERIZATION_CNTL] =
 	    [](KYTY_HW_CTX_INDIRECT_ARGS) { HwCtxIgnorePaScExtendedControl(cmd_offset, value); };
 	g_hw_ctx_indirect_func[Pm4::DB_ALPHA_TO_MASK] = [](KYTY_HW_CTX_INDIRECT_ARGS) {
-		HwCtxIgnoreAlphaToMaskRegister(value);
+		HwCtxSetAlphaToMaskRegister(cp, value);
 	};
 	g_hw_ctx_indirect_func[Pm4::CB_COLOR_CONTROL] = [](KYTY_HW_CTX_INDIRECT_ARGS) {
 		cp.GetCtx().SetColorControl(DecodeColorControl(value));

@@ -800,7 +800,7 @@ bool SerializeWith(const GraphicsPipelineBuild& build, std::vector<uint8_t>& out
 	w.Put(r.depthBiasEnable);
 
 	const auto& ms = build.multisampling;
-	w.Put(ms.sampleShadingEnable);
+	w.Put(static_cast<uint32_t>(ms.sampleShadingEnable) | (static_cast<uint32_t>(ms.alphaToCoverageEnable) << 1u));
 	w.Put(static_cast<uint32_t>(ms.rasterizationSamples));
 	w.Put(FloatBits(ms.minSampleShading));
 
@@ -1070,7 +1070,9 @@ static vk::Result BuildBody(GraphicContext& graphics, std::span<const uint8_t> r
 	info.pRasterizationState = &rs;
 
 	auto& ms = b.multisampling;
-	r.Get(ms.sampleShadingEnable);
+	r.Get(value);
+	ms.sampleShadingEnable   = (value & 1u) != 0 ? VK_TRUE : VK_FALSE;
+	ms.alphaToCoverageEnable = (value & 2u) != 0 ? VK_TRUE : VK_FALSE;
 	r.Get(value);
 	ms.rasterizationSamples = static_cast<vk::SampleCountFlagBits>(value);
 	r.Get(value);
