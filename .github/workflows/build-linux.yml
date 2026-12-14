@@ -31,9 +31,9 @@ jobs:
         shell: bash
         run: |
           if [ "$GITHUB_REF_TYPE" = tag ]; then
-            name="KytyPS5-linux-$GITHUB_REF_NAME"
+            name="KytyPS5-DSW-linux-$GITHUB_REF_NAME"
           else
-            name="KytyPS5-linux-$(date -u +%Y%m%d)-${GITHUB_SHA:0:8}"
+            name="KytyPS5-DSW-linux-$(date -u +%Y%m%d)-${GITHUB_SHA:0:8}"
           fi
           echo "package=$name" >> "$GITHUB_OUTPUT"
 
@@ -123,7 +123,7 @@ jobs:
           If the unpacker dropped the files' execute permission ("Permission denied"): `chmod +x kyty_emulator
           kyty_shader_precompile kyty_launcher run_ds.sh precompile-linux.sh get-dlss-linux.sh run-deck.sh`.
 
-          On a Steam Deck, take the release's Steam Deck package (`KytyPS5-steamdeck-*.zip`, built for it), or start the
+          On a Steam Deck, take the release's Steam Deck package (`KytyPS5-DSW-steamdeck-*.zip`, built for it), or start the
           game from this one with `run-deck.sh` (the Deck's fastest settings): `STEAM-DECK.md` in this package tells how
           to copy the game and the emulator over, add it to Steam and what frame rates to expect.
 
@@ -192,9 +192,9 @@ jobs:
         shell: bash
         run: |
           if [ "$GITHUB_REF_TYPE" = tag ]; then
-            name="KytyPS5-steamdeck-$GITHUB_REF_NAME"
+            name="KytyPS5-DSW-steamdeck-$GITHUB_REF_NAME"
           else
-            name="KytyPS5-steamdeck-$(date -u +%Y%m%d)-${GITHUB_SHA:0:8}"
+            name="KytyPS5-DSW-steamdeck-$(date -u +%Y%m%d)-${GITHUB_SHA:0:8}"
           fi
           echo "package=$name" >> "$GITHUB_OUTPUT"
 
@@ -291,11 +291,11 @@ jobs:
           notes="Steam Deck build of ${GITHUB_SHA::8} for Demon's Souls (PPSA01341, versions 01.007.000 and 01.005.000). Unzip it into ~/KytyPS5 and add run-deck.sh to Steam; STEAM-DECK.md inside explains the rest."
           title="$PACKAGE"
           if [ "$GITHUB_REF_TYPE" = tag ]; then
-            title="KytyPS5-$tag"
+            title="KytyPS5-DSW-$tag"
             notes="$(printf '%s\n\n%s\n\n%s' \
-              "Windows x64 build of ${GITHUB_SHA::8} for Demon's Souls (PPSA01341, versions 01.007.000 and 01.005.000): KytyPS5-$tag.zip. Unzip it and double-click KytyLauncher.exe (or run.cmd); the README.md inside explains the rest." \
-              "Linux x64 build: KytyPS5-linux-$tag.zip. Unzip it and run ./kyty_launcher (the settings window), or ./run_ds.sh with KYTY_GAME set to the game; the README.md inside explains the rest." \
-              "Steam Deck build: KytyPS5-steamdeck-$tag.zip. Unzip it into ~/KytyPS5 and add run-deck.sh to Steam as a non-Steam game; STEAM-DECK.md inside explains the rest.")"
+              "Windows x64 build of ${GITHUB_SHA::8} for Demon's Souls (PPSA01341, versions 01.007.000 and 01.005.000): KytyPS5-DSW-$tag.zip. Unzip it and double-click KytyLauncher.exe (or run.cmd); the README.md inside explains the rest." \
+              "Linux x64 build: KytyPS5-DSW-linux-$tag.zip. Unzip it and run ./kyty_launcher (the settings window), or ./run_ds.sh with KYTY_GAME set to the game; the README.md inside explains the rest." \
+              "Steam Deck build: KytyPS5-DSW-steamdeck-$tag.zip. Unzip it into ~/KytyPS5 and add run-deck.sh to Steam as a non-Steam game; STEAM-DECK.md inside explains the rest.")"
           fi
           if [ -s notes/docs/RELEASE-NOTES.md ]; then notes="$(printf '%s\n\n%s' "$notes" "$(cat notes/docs/RELEASE-NOTES.md)")"; fi
           latest=--latest=false
@@ -344,11 +344,11 @@ jobs:
           # the Linux package's.
           title="$PACKAGE"
           if [ "$GITHUB_REF_TYPE" = tag ]; then
-            title="KytyPS5-$tag"
+            title="KytyPS5-DSW-$tag"
             notes="$(printf '%s\n\n%s\n\n%s' \
-              "Windows x64 build of ${GITHUB_SHA::8} for Demon's Souls (PPSA01341, versions 01.007.000 and 01.005.000): KytyPS5-$tag.zip. Unzip it and double-click KytyLauncher.exe (or run.cmd); the README.md inside explains the rest." \
-              "Linux x64 build: KytyPS5-linux-$tag.zip. Unzip it and run ./kyty_launcher (the settings window), or ./run_ds.sh with KYTY_GAME set to the game; the README.md inside explains the rest." \
-              "Steam Deck build: KytyPS5-steamdeck-$tag.zip. Unzip it into ~/KytyPS5 and add run-deck.sh to Steam as a non-Steam game; STEAM-DECK.md inside explains the rest.")"
+              "Windows x64 build of ${GITHUB_SHA::8} for Demon's Souls (PPSA01341, versions 01.007.000 and 01.005.000): KytyPS5-DSW-$tag.zip. Unzip it and double-click KytyLauncher.exe (or run.cmd); the README.md inside explains the rest." \
+              "Linux x64 build: KytyPS5-DSW-linux-$tag.zip. Unzip it and run ./kyty_launcher (the settings window), or ./run_ds.sh with KYTY_GAME set to the game; the README.md inside explains the rest." \
+              "Steam Deck build: KytyPS5-DSW-steamdeck-$tag.zip. Unzip it into ~/KytyPS5 and add run-deck.sh to Steam as a non-Steam game; STEAM-DECK.md inside explains the rest.")"
           fi
           # The notes of this build (what changed, the per-PC shader caches, frame rates), when the commit has them.
           if [ -s notes/docs/RELEASE-NOTES.md ]; then notes="$(printf '%s\n\n%s' "$notes" "$(cat notes/docs/RELEASE-NOTES.md)")"; fi
