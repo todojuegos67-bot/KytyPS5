@@ -137,3 +137,20 @@ No hay especulación: nada se traduce con un dato supuesto.
 
 Verificador `KYTY_MT_VERIFICA=1`: traduce cada trozo también en serie y compara, a 0 diferencias, los bytes de
 push/bloques, las claves de pipeline y la lista de efectos.
+
+## 9. Fase 1: estado del código
+
+- `src/graphics/guest_gpu/mt/orquestador.h`: el orquestador genérico, basado en un Backend con las llamadas T y M de la
+  §8. Hace:
+  - la partición de lo ya enviado;
+  - el reparto entre N hilos (N=1 es el mismo camino);
+  - el corte del trozo ante un fallo de caché;
+  - la unión en orden: materializa, re-traduce el resto y aplica la salida y los efectos.
+- `tests/MtOrquestadorSim.cpp`: la simulación en Linux.
+  - Resultado: 5000 casos aleatorios (1-8 hilos, trozos de 8-407 elementos, etiquetas, esperas, draws que leen memoria,
+    caché medio caliente) con **0 diferencias** frente al orden serial (1.212.708 trozos, 597.301 cortes).
+  - ThreadSanitizer: limpio.
+  - Control: un traductor que no corta ante el fallo da 143 diferencias de 200 casos, así que el verificador detecta
+    los errores.
+- **Pendiente:** el Backend real de Kyty, que conecta las llamadas T y M a `BufferCache`, `TextureCache`,
+  `PipelineCache` y al anillo. Espera a las ramas kyty-mh-*. Hasta entonces el hilo de render del emulador sigue igual.
