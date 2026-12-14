@@ -1189,6 +1189,8 @@ bool BindlessTable::ReleaseViews(std::span<const vk::ImageView> views) {
 		const auto slots = found->second;
 		for (const auto& [binding, slot]: slots) {
 			held = true;
+			// Un slot viejo que esperaba la publicacion de su clave (DetachKey): se retira aqui.
+			std::erase_if(m_lingering, [&](const LingeringSlot& l) { return l.binding == binding && l.slot == slot; });
 			for (auto& heap: m_heaps) {
 				for (uint32_t key = 0; key < heap.slots.size(); key++) {
 					if (heap.slots[key] == 0 || SlotBinding(heap, heap.slots[key]) != binding ||
@@ -1265,6 +1267,10 @@ void BindlessTable::SetTranslation(const Heap& heap, uint32_t key, uint32_t slot
 }
 
 void BindlessTable::PublishSafe() {
+	struct LingerAtEnd {
+		BindlessTable* table;
+		~LingerAtEnd() { table->ProcessLingering(); }
+	} linger_at_end {this};
 	if (!PublishSafeEnabled()) {
 		return;
 	}
@@ -1331,6 +1337,70 @@ void BindlessTable::PublishTranslations() {
 	StoreFence();
 	if (!m_translation->IsCoherent()) {
 		m_translation->Flush(low * sizeof(uint32_t), (high - low + 1u) * sizeof(uint32_t));
+	}
+}
+
+void BindlessTable::ProcessLingering() {
+	if (m_lingering.empty()) {
+		return;
+	}
+	const auto& master = m_scheduler.GetMasterSemaphore();
+	std::erase_if(m_lingering, [&](LingeringSlot& l) {
+		if (!l.published) {
+			// Las entradas en cola se publican por orden de tick: con este tick libre, la nueva
+			// ya esta en la tabla (PublishSafe acaba de correr; PublishAtSubmit en su submit).
+			if (!master.IsFree(l.tick)) {
+				return false;
+			}
+			l.published = true;
+			l.tick      = m_scheduler.CurrentTick();
+			return false;
+		}
+		if (!master.IsFree(l.tick)) {
+			return false;
+		}
+		RetireSlot(l.binding, l.slot);
+		return true;
+	});
+}
+
+uint32_t BindlessTable::DetachKey(Heap& heap, uint32_t key) {
+	const auto id = heap.images[key];
+	if (id) {
+		const auto found = m_image_refs.find(ImageKey(id));
+		if (found != m_image_refs.end()) {
+			std::erase(found->second, std::pair<Heap*, uint32_t> {&heap, key});
+			const bool in_heap = std::any_of(found->second.begin(), found->second.end(),
+			                                 [&](const auto& ref) { return ref.first == &heap; });
+			if (!in_heap) {
+				std::erase(heap.resolved, id);
+				heap.checked_generation = 0;
+			}
+			if (found->second.empty()) {
+				m_image_refs.erase(found);
+			}
+		}
+	}
+	const auto entry  = heap.slots[key];
+	heap.slots[key]   = 0;
+	heap.settled[key] = 0;
+	heap.images[key]  = {};
+	return entry;
+}
+
+bool BindlessTable::HasImageReference(ImageId id) const {
+	return m_image_refs.find(ImageKey(id)) != m_image_refs.end();
+}
+
+void BindlessTable::RetireEntry(const Heap& heap, uint32_t entry) {
+	if (entry != 0) {
+		RetireSlot(SlotBinding(heap, entry), SlotIndex(entry));
+	}
+}
+
+void BindlessTable::RetireEntryAfterPublish(const Heap& heap, uint32_t entry) {
+	if (entry != 0) {
+		m_lingering.push_back({SlotBinding(heap, entry), SlotIndex(entry), m_scheduler.CurrentTick(), false});
 	}
 }
 
