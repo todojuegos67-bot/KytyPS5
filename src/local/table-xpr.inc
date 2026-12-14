@@ -151,6 +151,7 @@ struct RenderExecutor::TableImageSet {
 	bool                  refused = false;
 	// (tej-sets) the hole's reason in the shadow by why the render refused it (a string literal: Spec::Refuse keeps it)
 	const char*           refused_hole = "table: refused set";
+	uint8_t               img_why      = 0; // (huecos IMG) which image test refused it: Huecos::ImgEmpty + this
 	static constexpr uint64_t RetryFrames = 300;
 	// A dispatch's words that select another specialization of the pair's program whose table form is the same
 	// (TableInterchangeable: its images of other dimensions or formats): that program and its pipeline, which the set
@@ -718,7 +719,10 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 		const auto write = CatalogWrite();
 		TableReset(pair);
 	}
-	if (pair.refused) return Spec::Refuse("table: pair refused"), TableResult::Native;
+	if (pair.refused) {
+		if (Huecos::Pair() && Spec::Current() != nullptr) Huecos::g_top_pair.Note(pair.vs, pair.ps); // (huecos PAIR, medida)
+		return Spec::Refuse("table: pair refused"), TableResult::Native;
+	}
 	// KYTY_FRAMEGEN: the frame's first G-buffer draw goes the normal way (or a native record's), whose hook reads the
 	// camera from its constants (a speculation's thread leaves them all to the GPU thread's).
 	if (FrameGen::Enabled() && pair.programs[0] != nullptr &&
@@ -1264,6 +1268,7 @@ RenderExecutor::TableImageSet* RenderExecutor::TableResolveSet(CommandBuffer& bu
 			if (image.info.data.Empty() ||
 			    (target != nullptr && (storage || !(target->access & vk::AccessFlagBits2::eShaderRead))) ||
 			    ((storage || (image.binding.force_general && image.binding.shader_write)) && !image.info.IsTiled())) {
+				set->img_why = image.info.data.Empty() ? 0 : target != nullptr ? (storage ? 2 : 1) : 3; // (huecos IMG)
 				ok = false;
 				break;
 			}
@@ -1397,8 +1402,47 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 	auto&      textures   = m_context.GetTextureCache();
 	const auto frame      = m_context.FrameNumber();
 	const auto resolution = textures.ResolutionEpoch();
-	if (set.bda_generation != BufferCache::BdaTableGeneration()) return false; // (the page table grew since)
+	if (set.bda_generation != BufferCache::BdaTableGeneration()) return Huecos::t_set_fail = Huecos::SetFailBda, false; // (the page table grew since)
 	if (set.validated_frame[Role()] == frame && set.resolution_epoch[Role()] == resolution) return true;
+	// (huecos SET, KYTY_HUECO_SET) A worker's: the main executor's proof of the set in this frame, when nothing was
+	// registered over its images' memory since (the lock-free registration ring) and each image is still the object, of
+	// the validity, it proved, with no upload pending: what the main executor itself takes as held. Its own full check
+	// below otherwise (its per-role epoch moved with every registration of the frame: a hole at each use).
+	if (Huecos::Set() && Role() != 0 && Spec::Current() != nullptr) {
+		const auto proved_frame = std::atomic_ref<uint64_t>(set.validated_frame[0]).load(std::memory_order_acquire);
+		const auto proved_epoch = std::atomic_ref<uint64_t>(set.resolution_epoch[0]).load(std::memory_order_acquire);
+		bool       ok           = proved_frame == frame && proved_epoch != 0 && !set.images.empty();
+		if (ok && proved_epoch != resolution) {
+			uint64_t begin = UINT64_MAX, end = 0;
+			for (const auto& dep: set.images) {
+				begin = std::min(begin, dep.desc.info.data.address);
+				end   = std::max(end, dep.desc.info.data.End());
+			}
+			bool known = false;
+			const std::pair<uint64_t, uint64_t> span {begin, end};
+			ok = end > begin && !textures.RegisteredOverlapSince(&span, 1, proved_epoch, known) && known;
+		}
+		for (size_t i = 0; ok && i < set.images.size(); ++i) {
+			const auto& dep   = set.images[i];
+			const auto* image = textures.m_slot_images.try_get(dep.id);
+			ok = image != nullptr && image->serial == dep.serial && image->registered && !image->binding.needs_rebind &&
+			     !TableRefreshPending(*image, dep.desc) &&
+			     (dep.target ||
+			      // (A depth view: the main executor's proof is that nothing was registered over it since: the span check.)
+			      (dep.desc.type == TextureCache::BindingType::Texture && (dep.desc.info.IsDepth() || image->info.IsDepth())) ||
+			      (std::atomic_ref<bool>(const_cast<bool&>(dep.proven)).load(std::memory_order_relaxed) &&
+			       image->validity ==
+			           std::atomic_ref<uint64_t>(const_cast<uint64_t&>(dep.validity)).load(std::memory_order_relaxed)));
+		}
+		if (ok) {
+			// (Re-checked at the main executor's next use of it; the commit stops if images were registered since: Changed.)
+			for (const auto& dep: set.images) (void)textures.GetImage(dep.id); // LRU, as the main executor's check
+			set.validated_frame[Role()]  = frame; // (as its own check that passed: again at once while nothing registers)
+			set.resolution_epoch[Role()] = resolution;
+			return Huecos::Add(Huecos::SetBorrowed), true;
+		}
+		Huecos::Add(Huecos::SetBorrowMiss);
+	}
 	LiveCensus::Scope census(LiveCensus::DrawPhase, 0x7ab1e, 7);
 	const auto mode  = kyty_local_table_set_proofs.load(std::memory_order_relaxed);
 	const bool own   = Role() == 0 && Spec::Current() == nullptr && mode != 0;
@@ -1426,7 +1470,7 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 		for (const auto& dep: set.images) textures.m_slot_images.prefetch(dep.id);
 	for (auto& dep: set.images) {
 		auto* image = textures.m_slot_images.try_get(dep.id);
-		if (image == nullptr || image->serial != dep.serial) return false;
+		if (image == nullptr || image->serial != dep.serial) return Huecos::t_set_fail = Huecos::SetFailSerial, false;
 		const bool held = !full && dep.proven && image->validity == dep.validity &&
 		                  (!moved || !textures.RegistrationsSince(dep.desc.info.data.address, dep.desc.info.data.size,
 		                                                          set.resolution_epoch[0]));
@@ -1449,14 +1493,14 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 		if (TableRefreshPending(*image, dep.desc)) {
 			G1::NoteSetRefresh(); // (g1 NP1)
 			if (held) (void)refuse();
-			if (Spec::Current() != nullptr) return Spec::Refuse("texture upload"), false;
+			if (Spec::Current() != nullptr) return Huecos::t_set_fail = Huecos::SetFailUpload, Spec::Refuse("texture upload"), false;
 			if (!image->registered || image->depth_id || image->binding.needs_rebind) return false;
 			(void)textures.FindTexture(dep.id, dep.desc);
 			image = textures.m_slot_images.try_get(dep.id);
 			if (image == nullptr || image->serial != dep.serial || TableRefreshPending(*image, dep.desc)) return false;
 		}
 		if (dep.target) {
-			if (!image->registered || image->binding.needs_rebind) return refuse();
+			if (!image->registered || image->binding.needs_rebind) return Huecos::t_set_fail = Huecos::SetFailTarget, refuse();
 			(void)textures.GetImage(dep.id); // LRU
 			if (own) {
 				dep.proven   = true;
@@ -1498,7 +1542,7 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 				}
 			}
 		}
-		if (!current) return refuse();
+		if (!current) return Huecos::t_set_fail = Huecos::SetFailCurrent, refuse();
 		// (A DCC image's surface and a depth image's view are proven otherwise: checked at every validation.)
 		if (own) {
 			dep.proven   = sampled && dep.desc.info.metadata.kind != ImageMetadataKind::Dcc;
@@ -2116,9 +2160,21 @@ RenderExecutor::TableImageSet* RenderExecutor::TableSet(CommandBuffer& buffer, T
 	// (tej-lagmedida) solo si cambia: la sombra y el render usan los mismos sets; una escritura por draw del trabajador
 	// quitaba la linea al render en cada draw (coherencia entre nucleos/CCD). Una vez por fotograma basta.
 	if (set->used_frame.load(std::memory_order_relaxed) != frame) set->used_frame.store(frame, std::memory_order_relaxed);
-	if (set->refused) return LiveCounters::Add(LiveCounters::TableRefusedSets), Spec::Refuse(set->refused_hole), nullptr;
+	if (set->refused) {
+		if (Huecos::Img() && Spec::Current() != nullptr && std::string_view(set->refused_hole) == "table: refused set (image)") {
+			Huecos::Add(static_cast<Huecos::Counter>(Huecos::ImgEmpty + std::min<uint8_t>(set->img_why, 3)));
+			Huecos::g_top_img.Note(pair.vs, pair.ps);
+		}
+		return LiveCounters::Add(LiveCounters::TableRefusedSets), Spec::Refuse(set->refused_hole), nullptr;
+	}
 	if (!TableValidateSet(*set)) {
-		if (Spec::Current() != nullptr) return Spec::Refuse("table: set validation"), nullptr;
+		if (Spec::Current() != nullptr) {
+			if (Huecos::Set()) {
+				Huecos::Add(Huecos::t_set_fail);
+				Huecos::t_set_fail = Huecos::SetFailCurrent;
+			}
+			return Spec::Refuse("table: set validation"), nullptr;
+		}
 		// Resolved again at the next draw that uses it.
 		const auto write = CatalogWrite();
 		if (table.last_set == set) table.last_set = nullptr;

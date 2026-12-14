@@ -10,6 +10,7 @@
 #include "local/espera-pase.h" // (espera-pase, KYTY_PAR_ESPERA_PASE)
 #include "local/par-ccd.h"     // (par-ccd: trabajadores fuera de las CPU del juego, KYTY_PAR_CCD)
 #include "local/techo.h"       // (par3-medida)
+#include "local/huecos.h"      // (huecos: KYTY_HUECO_SET / _CLEAR / _IMG / _PAIR)
 
 #include "common/assert.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
@@ -1486,7 +1487,7 @@ Speculation::Progress Speculation::CommitSegments(Result& result, CommandProcess
 					return Envio2::Add(Envio3::g_totals.sweep_stops), ++m_stop_reasons["commit: CPU wrote an image (sweep)"],
 					       Progress::Stopped;
 		for (const auto& fact: state.meta_facts)
-			if (!fact.cleared && fact.first <= index && index <= fact.last &&
+			if (!fact.cleared && fact.first <= index && index <= fact.last && !(fact.pre && fact.first == index) &&
 			    m_renderer.GetTextureCache().IsMetaCleared(fact.address, fact.slice))
 				return ++m_stop_reasons[ClearedWhy(m_renderer.GetTextureCache().MetaClearOrigin(fact.address))], Progress::Stopped;
 		lap(3);
@@ -1879,6 +1880,14 @@ void Speculation::Before(Result& result, size_t index) {
 		textures.InvalidateMemoryFromGPU(range.begin, range.end - range.begin, "speculation");
 	}
 	step(4, to.invalidated - from.invalidated);
+	// (huecos CLEAR) The pending DCC fast clears of the targets its draws drew into (FindRenderTarget's, in order: before
+	// the images are put where the work found them). Not pending any more: nothing, as the normal path.
+	for (size_t i = from.pre_clears; i < to.pre_clears; ++i) {
+		const auto& clear = state.pre_clears[i];
+		EXIT_IF(clear.image->serial != clear.serial); // (nothing released images since: Epochs)
+		const TextureCache::ImageDesc desc {clear.info, clear.view, TextureCache::BindingType::RenderTarget};
+		Huecos::Add(textures.ApplyPendingDccClear(clear.id, desc) ? Huecos::ClearApplied : Huecos::ClearGone);
+	}
 	for (const auto& use: segment.images) {
 		EXIT_IF(use.image->serial != use.serial); // (nothing released images since: Epochs)
 		use.image->RestoreState(use.found, use.found_subresources, scheduler.Current().Handle());
@@ -2144,6 +2153,7 @@ void Speculation::Report() {
 	            ms(m_queue_ns > m_commit_ns + m_wait_ns ? m_queue_ns - m_commit_ns - m_wait_ns : 0),
 	            ms(m_kept_ns + m_lost_ns), ms(m_kept_ns), ms(m_lost_ns), static_cast<double>(m_chunks_committed) / frames,
 	            ChunkWorkSize());
+	Huecos::Report(frames); // (huecos) [huecos] line
 	if (Corte::ParOn()) { // (corte-par) per frame of a pushed window
 		static uint64_t vram_before = 0;
 		uint64_t        vram = 0, budget = 0;

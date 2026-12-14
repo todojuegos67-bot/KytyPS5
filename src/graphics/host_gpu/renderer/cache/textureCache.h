@@ -201,6 +201,11 @@ public:
 		return image.IsDefinitelyCpuDirty() && DirtyForView(image, desc);
 	}
 	[[nodiscard]] vk::ImageView FindRenderTarget(ImageId id, const ImageDesc& desc);
+	// (huecos CLEAR, KYTY_HUECO_CLEAR) FindRenderTarget's pending DCC fast clear only (its other steps the speculative
+	// draw proved unneeded), at a speculation's commit; true when a clear was pending on the view's layers. And whether the
+	// metadata at `address` is a DCC record (a color target's fast clear PrepareDccClear applies).
+	bool               ApplyPendingDccClear(ImageId id, const ImageDesc& desc);
+	[[nodiscard]] bool MetaIsDcc(uint64_t address);
 	[[nodiscard]] vk::ImageView FindDepthTarget(ImageId id, const ImageDesc& desc);
 	[[nodiscard]] Image&        GetImage(ImageId id) {
 		auto& image = m_slot_images[id];

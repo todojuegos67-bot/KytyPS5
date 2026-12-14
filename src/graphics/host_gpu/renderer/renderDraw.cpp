@@ -1,5 +1,6 @@
 #include "local/prep-mt.h" // (prep-mt, KYTY_PREP_MT)
 #include "local/dispatch-camino.h"
+#include "local/huecos.h" // (huecos: table-xpr.inc / native-xpr.inc)
 #include "local/bloques-nativo.h" // (bloques-nativo: table-xpr.inc, KYTY_BLOQUES_NATIVO_AB)
 #include "local/decal-tabla.h" // (decal-tabla: native-xpr.inc)
 #include "local/tabla-gemela.h" // (tabla-gemela, KYTY_TABLA_GEMELA: table-xpr.inc, native-xpr.inc)

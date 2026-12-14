@@ -3323,6 +3323,36 @@ bool RenderExecutor::NativeXprEmitTargets(const NativeXprDrawState& draw_state, 
 		    textures.IsMetaCleared(target.metadata, target.slice)) {
 			// The normal path clears it first. A speculation's draw is a hole that does: the draws after it find it
 			// cleared (speculation-state.h).
+			// (huecos CLEAR, KYTY_HUECO_CLEAR) A DCC color target: the draw is recorded and the commit applies the clear
+			// before the segment (FindRenderTarget's PrepareDccClear, with the cache's state then): the draws after it in the
+			// segment find it consumed. Not for another kind of metadata, mip chains, volumes, an image whose state the work
+			// does not know (Undefined: its barrier would drop the clear) or per-subresource states.
+			if (spec != nullptr && Huecos::Clear()) {
+				const ImageInfo& wanted = target.requested;
+				const auto*      entry  = spec->overlay_index.find(image) != spec->overlay_index.end()
+				                              ? &spec->overlay[spec->overlay_index.find(image)->second]
+				                              : nullptr;
+				const bool ok = wanted.metadata.kind == ImageMetadataKind::Dcc && !wanted.IsDepth() && !image->info.IsDepth() &&
+				                !image->info.IsVolume() && image->info.resources.levels == 1 && target.range.level_count == 1 &&
+				                target.range.base_level == 0 && wanted.metadata.range.address == target.metadata &&
+				                image->info.metadata == wanted.metadata && !image->depth_id &&
+				                image->CurrentState().layout != vk::ImageLayout::eUndefined &&
+				                (entry != nullptr ? entry->subresources.empty() : image->backing.subresource_states.empty()) &&
+				                textures.MetaIsDcc(target.metadata);
+				if (ok) {
+					ImageViewInfo view {};
+					view.type        = target.range.layer_count > 1 ? vk::ImageViewType::e2DArray : vk::ImageViewType::e2D;
+					view.base_level  = target.range.base_level;
+					view.level_count = target.range.level_count;
+					view.base_layer  = target.range.base_layer;
+					view.layer_count = target.range.layer_count;
+					spec->pre_clears.push_back({image, image->serial, target.id, wanted, view});
+					spec->PreConsumeMeta(target.metadata, target.slice);
+					Huecos::Add(Huecos::ClearRecorded);
+					continue;
+				}
+				Huecos::Add(Huecos::ClearDeclined);
+			}
 			if (spec != nullptr) spec->ConsumeMeta(target.metadata, target.slice);
 			return Spec::Refuse("table: cleared target"), false;
 		}

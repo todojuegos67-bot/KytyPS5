@@ -17,6 +17,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/regionDefinitions.h"
+#include "graphics/host_gpu/renderer/image/imageInfo.h" // (huecos CLEAR: PreClear)
 #include "label-pages.h" // (up1120, upstream a8b5a8c)
 
 #include <algorithm>
@@ -115,7 +116,7 @@ struct RingCopy {
 struct Counts {
 	size_t current = 0, written = 0, bda = 0, invalidated = 0, writes = 0, touched_images = 0, touched_buffers = 0,
 	       clean_reads = 0, feedbacks = 0, buffer_ranges = 0, sets = 0, chain_reads = 0, waits = 0, cpu_copies = 0, ring_copies = 0,
-	       clean_vals = 0;
+	       clean_vals = 0, pre_clears = 0;
 };
 
 // An image's barrier state as a segment found it (the commit transitions the image there first if other work moved
@@ -212,6 +213,17 @@ struct State {
 	// - (corte-anillo) the guest memory it copied into its upload rings, refreshed at its commit (RingCopy).
 	std::vector<RingCopy> ring_copies;
 	std::vector<CleanVal> clean_vals; // (corte-limpias)
+	// - (huecos CLEAR) the pending DCC fast clears of color targets its draws drew into instead of being holes: the commit
+	//   applies each (TextureCache::ApplyPendingDccClear, FindRenderTarget's clear) before the segment, in the scheduler's
+	//   command buffer, with the cache's state then.
+	struct PreClear {
+		Image*                    image  = nullptr;
+		uint64_t                  serial = 0;
+		Common::SlotId id;
+		ImageInfo      info; // the target's, as the registers ask (its metadata: the surface and its clear register)
+		ImageViewInfo  view;
+	};
+	std::vector<PreClear> pre_clears;
 	std::vector<GuestRange>                  bda;
 	bool                                     bda_all = false; // the open segment's
 	std::vector<MemoryWrite>                 writes;
@@ -250,12 +262,13 @@ struct State {
 	Counts   checkpoint;
 	bool     checkpoint_bda_all = false;
 	uint64_t checkpoint_work    = 0; // LocalVulkanRecording::RecordedWrites()
+	size_t   checkpoint_meta    = 0; // (huecos CLEAR) meta_facts.size()
 
 	[[nodiscard]] Counts Sizes() const noexcept {
 		return {current.size(),        written.size(),         bda.size(),         invalidated.size(), writes.size(),
 		        touched_images.size(), touched_buffers.size(), clean_reads.size(), feedbacks.size(), buffer_ranges.size(),
 		        sets.size(),           chain_reads.size(),     waits.size(),       cpu_copies.size(),
-		        ring_copies.size(),    clean_vals.size()};
+		        ring_copies.size(),    clean_vals.size(),      pre_clears.size()};
 	}
 	// Its pending guest memory writes or a previous speculation's over the range; the ranges its work or a previous
 	// one's writes.
@@ -343,6 +356,7 @@ struct State {
 		uint32_t slice   = 0;
 		bool     cleared = false;
 		size_t   first = 0, last = 0;
+		bool     pre     = false; // (huecos CLEAR) consumed by the commit before segment `first` (PreClear): not checked there
 	};
 	std::vector<MetaFact> meta_facts;
 
@@ -380,6 +394,10 @@ struct State {
 	// The open segment's packet is a hole that consumes the clear / clears the surface.
 	void ConsumeMeta(uint64_t address, uint32_t slice) {
 		meta_facts.push_back({address, slice, false, closed.size() + 1, closed.size() + 1});
+	}
+	// (huecos CLEAR) The open segment's draw draws into the target: the commit applies the clear before the segment.
+	void PreConsumeMeta(uint64_t address, uint32_t slice) {
+		meta_facts.push_back({address, slice, false, closed.size(), closed.size(), true});
 	}
 	void PredictClear(uint64_t address) { meta_facts.push_back({address, UINT32_MAX, true, closed.size() + 1, closed.size() + 1}); }
 	void Journal(uint64_t address, uint64_t value, uint32_t size, bool copy = false) {
@@ -456,6 +474,7 @@ struct State {
 		checkpoint         = Sizes();
 		checkpoint_bda_all = bda_all;
 		checkpoint_work    = work;
+		checkpoint_meta    = meta_facts.size();
 	}
 	// (The cumulative sets keep what the packet noted: they only make later decisions more careful.)
 	void Rollback() {
@@ -476,6 +495,12 @@ struct State {
 		cpu_copies.resize(std::min(cpu_copies.size(), checkpoint.cpu_copies));
 		ring_copies.resize(std::min(ring_copies.size(), checkpoint.ring_copies));
 		clean_vals.resize(std::min(clean_vals.size(), checkpoint.clean_vals));
+		// (huecos CLEAR) A refused packet's draw is a hole: the normal path clears, the segment after it relies on that.
+		if (pre_clears.size() > checkpoint.pre_clears) {
+			pre_clears.resize(checkpoint.pre_clears);
+			for (size_t i = checkpoint_meta; i < meta_facts.size(); ++i)
+				if (meta_facts[i].pre) meta_facts[i].pre = false, meta_facts[i].first = meta_facts[i].last = closed.size() + 1;
+		}
 		bda_all = checkpoint_bda_all;
 	}
 
@@ -492,6 +517,7 @@ struct State {
 		cpu_copies.clear();
 		ring_copies.clear();
 		clean_vals.clear();
+		pre_clears.clear();
 		bda.clear();
 		bda_all = false;
 		writes.clear();

@@ -6345,6 +6345,28 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 	return view;
 }
 
+bool TextureCache::ApplyPendingDccClear(ImageId id, const ImageDesc& desc) {
+	std::scoped_lock lock {m_lock};
+	auto*            image = m_slot_images.try_get(id);
+	if (image == nullptr || !image->registered || image->depth_id || desc.info.metadata.kind != ImageMetadataKind::Dcc)
+		return false;
+	const auto found = m_surface_metas.find(desc.info.metadata.range.address);
+	if (found == m_surface_metas.end() || found->second.type != MetaDataInfo::Type::Dcc) return false;
+	const auto& view    = desc.view_info;
+	const auto  layers  = view.base_layer < 32 ? ((view.layer_count >= 32 ? ~0u : ((1u << view.layer_count) - 1u)) << view.base_layer)
+	                                           : 0u;
+	const bool  pending = (found->second.clear_mask & layers) != 0;
+	PrepareDccClear(id, desc);
+	return pending;
+}
+
+bool TextureCache::MetaIsDcc(uint64_t address) {
+	if (!MetaFilterMayHold(address)) return false;
+	std::scoped_lock lock {m_lock};
+	const auto       found = m_surface_metas.find(address);
+	return found != m_surface_metas.end() && found->second.type == MetaDataInfo::Type::Dcc;
+}
+
 vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) {
 	if (desc.type != BindingType::RenderTarget) {
 		EXIT("TextureCache: invalid color-target binding\n");
