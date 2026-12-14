@@ -32,6 +32,11 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <exception>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -1675,6 +1680,59 @@ Speculation::Progress Speculation::CommitSegments(Result& result, CommandProcess
 // despues del hueco anterior) y su posicion, hasta el paquete que lo cierra (el hueco siguiente, incluido) o el fin del
 // trozo; nada de ello se entrega (Finish lo tira, como una especulacion que se descarta). Se compara lo que vio cada
 // draw / dispatch del segmento del trabajador con lo que ve ahora el mismo draw / dispatch (clave PM4 + n-esimo vkCmd).
+// (verifica-hilo) Un hilo persistente para las traducciones del verificador: mismos estados de hilo que AheadRun.
+void Speculation::VerifyOnThread(Translator& translator, const std::function<void()>& work) {
+	struct Hilo {
+		std::mutex                    run; // (una verificacion a la vez: el traductor es uno)
+		std::mutex                    m;
+		std::condition_variable       cv;
+		const std::function<void()>*  job  = nullptr;
+		bool                          done = false;
+		std::exception_ptr            error;
+		size_t                        slot = 0;
+		std::thread                   thread;
+	};
+	static Hilo* const h = [] {
+		auto* n   = new Hilo; // (vive hasta el final del proceso: nunca se destruye con el hilo en marcha)
+		n->thread = std::thread([n] {
+			LocalPlatform::SetThreadName("Kyty.Verifica");
+			GuestGpu::SetSpeculationThread(true);
+			BcPar::t_reader      = true;
+			Spec::t_track_values = true;
+			std::unique_lock lock(n->m);
+			for (;;) {
+				n->cv.wait(lock, [n] { return n->job != nullptr; });
+				const auto* job = n->job;
+				lock.unlock();
+				Spec::t_packet_slot = n->slot;
+				std::exception_ptr error;
+				try {
+					(*job)();
+				} catch (...) { error = std::current_exception(); }
+				CommandScheduler::SetThreadRecorder(nullptr);
+				Spec::t_state = nullptr;
+				RenderContext::SetThreadExecutors(nullptr);
+				lock.lock();
+				n->job   = nullptr;
+				n->error = error;
+				n->done  = true;
+				n->cv.notify_all();
+			}
+		});
+		n->thread.detach();
+		return n;
+	}();
+	std::lock_guard  run(h->run);
+	std::unique_lock lock(h->m);
+	h->slot  = std::min<size_t>(translator.index, Spec::MaxPacketSlots - 1);
+	h->done  = false;
+	h->error = nullptr;
+	h->job   = &work;
+	h->cv.notify_all();
+	h->cv.wait(lock, [] { return h->done; });
+	if (h->error) std::rethrow_exception(h->error);
+}
+
 void Speculation::Verify(Result& result, size_t index, const CommandProcessor& start) {
 	const auto& st = result.state;
 	if (result.v_commands.empty() || result.v_seg.size() != st.closed.size() || index >= st.closed.size() ||
@@ -1734,11 +1792,14 @@ void Speculation::Verify(Result& result, size_t index, const CommandProcessor& s
 	std::optional<Pm4Execution> stop;
 	if (index < result.holes.size()) stop = result.holes[index].after;
 	else if (result.v_end) stop = *result.v_end;
-	auto* const recorder0 = CommandScheduler::ThreadRecorder();
-	auto        vres      = Translate(*Verifier(), start, result.v_commands, at, nullptr, nullptr, stop ? &*stop : nullptr);
-	CommandScheduler::SetThreadRecorder(recorder0);
-	Spec::t_state = nullptr;
-	RenderContext::SetThreadExecutors(nullptr);
+	// (verifica-hilo, 12-14) La traduccion otra vez en un hilo de traduccion propio (Kyty.Verifica), como la de un
+	// trabajador, y no en el hilo que entrega: en el hilo de la GPU Translate graba por el flujo de grabacion
+	// (own_thread = false), y las rutas que solo miran GuestGpu::IsGpuThread() (ligado disperso, subidas nativas,
+	// sincronias de bufer...) hacian trabajo real para una traduccion que luego se tira. Asi lo que la verificacion
+	// hace es exactamente lo que hace un trabajador cuyo resultado se descarta (camino probado del modo 4). El hilo que
+	// entrega espera (la verificacion sigue siendo sincrona) y no cambia ninguno de sus estados de hilo.
+	std::unique_ptr<Result> vres;
+	VerifyOnThread(*Verifier(), [&] { vres = Translate(*Verifier(), start, result.v_commands, at, nullptr, nullptr, stop ? &*stop : nullptr); });
 	// Comparacion.
 	const auto  w_from = index == 0 ? size_t {0} : result.v_seg[index - 1];
 	const auto  w_to   = result.v_seg[index];

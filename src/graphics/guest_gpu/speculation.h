@@ -362,6 +362,8 @@ private:
 	// (par-verifica) The segment translated again on the GPU thread from `start` (the processor state the commit has
 	// there) and compared with the worker's (only measures: nothing of it is submitted).
 	void Verify(Result& result, size_t index, const CommandProcessor& start);
+	// (verifica-hilo) Runs `work` (the verifier's Translate) on a translation thread of its own and waits for it.
+	void VerifyOnThread(Translator& translator, const std::function<void()>& work);
 	std::unique_ptr<Translator> m_verifier; // (par-verifica: its own rings and executors; null: off)
 	Translator* m_verifier_shared = nullptr; // (corte-acb3: el de la cola grafica)
 	[[nodiscard]] Translator* Verifier() const noexcept { return m_verifier ? m_verifier.get() : m_verifier_shared; }
