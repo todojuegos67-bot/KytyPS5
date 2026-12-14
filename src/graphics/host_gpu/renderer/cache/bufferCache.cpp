@@ -2603,7 +2603,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			const char* value = std::getenv("KYTY_READBACK_SPIN_FIX");
 			return value == nullptr || value[0] != '0';
 		}();
-		if (spin_fix && wait_tick < m_scheduler.CurrentTick() && !m_scheduler.IsFree(wait_tick)) {
+		if (spin_fix && PendingTicks::Resolve(wait_tick) < m_scheduler.CurrentTick() && !m_scheduler.IsFree(wait_tick)) {
 			m_scheduler.GetMasterSemaphore().Wait(wait_tick);
 		}
 		m_scheduler.WaitPriorityOperations(wait_tick);
@@ -3133,7 +3133,7 @@ int BufferCache::SrtEarlyRead(uint64_t vaddr, uint32_t* out, uint64_t size, uint
 						const auto tick = e.copy_tick;
 						e.last_use      = ++m_srt_early_clock;
 						lock.unlock();
-						if (tick >= m_scheduler.CurrentTick()) {
+						if (PendingTicks::Resolve(tick) >= m_scheduler.CurrentTick()) {
 							(KYTY_SUBMIT_REASON(), m_scheduler.Flush());
 						}
 						*wait_tick = tick;
@@ -3195,7 +3195,7 @@ uint64_t BufferCache::StartSrtReadback(uint64_t vaddr, uint64_t size) {
 		return 0;
 	}
 	const auto flushed = [this](uint64_t tick) {
-		if (tick >= m_scheduler.CurrentTick()) {
+		if (PendingTicks::Resolve(tick) >= m_scheduler.CurrentTick()) {
 			(KYTY_SUBMIT_REASON(), m_scheduler.Flush());
 		}
 		return tick;
@@ -6470,7 +6470,7 @@ bool BufferCache::RefineWithWriteBitmap(const Buffer& buffer, uint64_t vaddr, ui
 		}
 		s_refine_waits++;
 		lock.unlock();
-		if (tick >= m_scheduler.CurrentTick()) {
+		if (PendingTicks::Resolve(tick) >= m_scheduler.CurrentTick()) {
 			(KYTY_SUBMIT_REASON(), m_scheduler.Flush());
 		}
 		wait_tick = tick;
@@ -7558,7 +7558,7 @@ void BufferCache::WaitSharedWrites(uint64_t vaddr, uint64_t size) {
 				CompleteCopyReadback(tick);
 				continue;
 			}
-			if (tick >= m_scheduler.CurrentTick()) {
+			if (PendingTicks::Resolve(tick) >= m_scheduler.CurrentTick()) {
 				(KYTY_SUBMIT_REASON(), m_scheduler.Flush());
 			}
 			m_scheduler.Wait(tick);
@@ -7587,7 +7587,7 @@ void BufferCache::WaitSharedWrites(uint64_t vaddr, uint64_t size) {
 	}
 	KYTY_PROFILER_BLOCK("BufferCache::WaitSharedWrites");
 	const auto wait_start = std::chrono::steady_clock::now();
-	if (tick >= m_scheduler.CurrentTick()) {
+	if (PendingTicks::Resolve(tick) >= m_scheduler.CurrentTick()) {
 		(KYTY_SUBMIT_REASON(), m_scheduler.Flush());
 	}
 	m_scheduler.Wait(tick);
@@ -9243,7 +9243,7 @@ uint64_t BufferCache::TryCopyQueueReadback(Buffer& buffer, uint64_t window_begin
 	// The memory dependency on the writers: a wait for the timeline value of the last one (one
 	// the GPU has reached when they have finished). A writer in the tick being recorded is
 	// submitted first; a timeline wait may precede its signal's submission.
-	if (!finished && latest_write >= m_scheduler.CurrentTick()) {
+	if (!finished && PendingTicks::Resolve(latest_write) >= m_scheduler.CurrentTick()) {
 		(KYTY_SUBMIT_REASON(), m_scheduler.Flush());
 	}
 	const uint64_t reached =

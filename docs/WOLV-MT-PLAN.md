@@ -261,3 +261,15 @@ BufferCache con medida de esperas, (4) bindless por ejecutor; cada paso validado
 - Para el paralelo: un trozo autocontenido sólo necesita el estado no-registro (CE RAM, flip, submit id);
   el siguiente trozo NO autocontenido debe esperar a que el anterior devuelva su estado.
 - `[mt-serial]` añade `B4b2 CP propio=N` (trozos con CP propio).
+
+## 15. Paso 3 (parcial): comparaciones de tick con pendientes
+
+- Las 7 comparaciones `tick >= CurrentTick()` / `tick < CurrentTick()` de bufferCache.cpp resuelven
+  antes el tick pendiente (`PendingTicks::Resolve`): uno ya enviado se compara con su tick real.
+  Apagado: Resolve devuelve el mismo valor (tick < 1<<62); con la marca CopyReadbackMarker (bit 63)
+  también (nunca coincide con una entrada del anillo).
+- En un trabajador, esperar al pendiente de OTRO trozo se rechaza (Wait de grabador): ese trozo tiene
+  dependencia y debe ir por el camino serie.
+- Cerrojos finos de BufferCache: sin hacer. Tamaño real: 9634 + 757 líneas, 46 miembros de estado,
+  6 cerrojos propios, 7 caminos que dependen de IsGpuThread. Un cerrojo único no da ms (la traducción
+  de draws pasa casi toda por la caché); los finos necesitan partir el estado por rango de páginas.
