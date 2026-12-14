@@ -1405,6 +1405,9 @@ struct SrtDeferStats {
 	uint64_t ran_other  = 0; // submissions of other queues run while one waited
 	uint64_t idle_waits = 0; // nothing else to run: the GPU thread waited for the tick
 	uint64_t idle_us    = 0;
+	uint64_t idle_landed = 0; // trozos de espera (2 ms) en los que la descarga llego
+	uint64_t idle_timeout = 0; // trozos que agotaron los 2 ms y vuelven a esperar
+	uint64_t idle_legacy = 0; // espera a nuevo trabajo (sin tick)
 	// GPU thread time by state (KYTY_FPS_LOG): no work queued, every queue blocked, processing
 	// submissions, running commands.
 	uint64_t empty_us   = 0;
@@ -1513,6 +1516,20 @@ static void ReportSrtDeferStats() {
 		return;
 	}
 	const bool log = SrtStatsLogged();
+	// [srt-esperas] (siempre): una suspension de dispatch por SRT espera en trozos de 2 ms
+	// (MasterSemaphore::WaitFor); cada trozo es una llamada a WaitFor. Asi se ve cuantas
+	// llamadas son por dispatch y cuantas agotan el trozo (la GPU va por detras).
+	if (g_gpu_state != nullptr && st.idle_waits != 0) {
+		const double s = std::chrono::duration<double>(now - st.last).count();
+		std::fprintf(stderr,
+		             "[srt-esperas] dispatches suspendidos %.1f/s | trozos de espera %.1f/s (llego %.1f, agotado 2 ms %.1f, sin tick %.1f) "
+		             "= %.2f trozos por suspension | %.0f ms/s\n",
+		             static_cast<double>(st.deferred) / s, static_cast<double>(st.idle_waits) / s,
+		             static_cast<double>(st.idle_landed) / s, static_cast<double>(st.idle_timeout) / s,
+		             static_cast<double>(st.idle_legacy) / s,
+		             st.deferred != 0 ? static_cast<double>(st.idle_waits) / static_cast<double>(st.deferred) : 0.0,
+		             static_cast<double>(st.idle_us) / 1e6 / s);
+	}
 	if (log) {
 		const double s = std::chrono::duration<double>(now - st.last).count();
 		std::fprintf(stderr,
@@ -1943,6 +1960,7 @@ void GuestGpu::ThreadRunRole(GuestGpu* gpu, uint32_t role) {
 						return value != nullptr && value[0] == '1';
 					}();
 					if (legacy_idle || pending_tick == UINT64_MAX) {
+						g_srt_defer_stats.idle_legacy++;
 						work.WaitFor(&gpu->m_queue_mutex, 50);
 					} else {
 						gpu->m_queue_mutex.Unlock();
@@ -1968,6 +1986,7 @@ void GuestGpu::ThreadRunRole(GuestGpu* gpu, uint32_t role) {
 						                                            : (open_kind ? "SrtWait:descarga-normal(ultimo cmdbuf)"
 						                                                         : "SrtWait:descarga-normal(cmdbuf anterior)"));
 						const bool idle_landed      = scheduler.WaitFor(pending_tick, 2'000'000);
+							(idle_landed ? g_srt_defer_stats.idle_landed : g_srt_defer_stats.idle_timeout)++;
 						if (SrtIdleStats()) {
 							SrtIdleNote(idle_behind, idle_flushed,
 							            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
