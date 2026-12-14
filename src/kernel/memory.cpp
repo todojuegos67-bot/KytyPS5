@@ -3096,11 +3096,18 @@ thread_local uint64_t g_srt_shader_hash = 0;
 
 bool SyncGpuCleanBacking(uint64_t vaddr, uint64_t size) {
 	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size)) {
+		// (modo4-verifica) A speculation's read: noted (its bytes checked at the commit) as every other clean read.
+		if (Graphics::Spec::Current() != nullptr && !SpeculationReadsClean(vaddr, size))
+			Graphics::Spec::Refuse("memory the processor writes");
 		return true;
 	}
 	// (FRAME-NATIVO2 v11b, =4) En bloques sin vigilar nunca se descarga lo de la GPU: pisaria lo que el juego escribio.
 	if (::FrameNativo2::SoloLectura() && ::FrameNativo2::RoAll(vaddr, size)) {
 		::FrameNativo2::g_ro_sync_skips.fetch_add(1, std::memory_order_relaxed);
+		// (modo4-verifica, 12-14) A speculation's read here was not noted: neither its pending writes over it (a label of its
+		// own) nor the CPU's rewrite before the commit were seen. Noted / refused as every other clean read.
+		if (Graphics::Spec::Current() != nullptr && !SpeculationReadsClean(vaddr, size))
+			Graphics::Spec::Refuse("memory the processor writes");
 		return true;
 	}
 	if (Graphics::Spec::Current() != nullptr) {

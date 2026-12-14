@@ -213,6 +213,7 @@ struct State {
 	// - (corte-anillo) the guest memory it copied into its upload rings, refreshed at its commit (RingCopy).
 	std::vector<RingCopy> ring_copies;
 	std::vector<CleanVal> clean_vals; // (corte-limpias)
+	size_t                unhashed_from = SIZE_MAX; // (modo4-verifica) first segment with a clean read not kept
 	// - (huecos CLEAR) the pending DCC fast clears of color targets its draws drew into instead of being holes: the commit
 	//   applies each (TextureCache::ApplyPendingDccClear, FindRenderTarget's clear) before the segment, in the scheduler's
 	//   command buffer, with the cache's state then.
@@ -314,9 +315,14 @@ struct State {
 	// page fault), for the commit to compare (Speculation::CommitSegments).
 	void NoteCleanRead(uint64_t address, uint64_t size) {
 		(void)Note(clean_reads, Sealed().clean_reads, address, size);
-		if (t_track_values && size != 0 && size <= MaxCleanVal) {
+		// (modo4-verifica, 12-14) Any size, in pieces of MaxCleanVal (before: reads over 4 KiB were never checked).
+		if (t_track_values && size != 0) {
 			static thread_local uint8_t tmp[MaxCleanVal];
-			if (Libs::LibKernel::Memory::TryReadBackingToHost(address, tmp, size)) KeepValue(address, size, tmp);
+			for (uint64_t at = 0; at < size; at += MaxCleanVal) {
+				const uint64_t n = std::min<uint64_t>(MaxCleanVal, size - at);
+				if (Libs::LibKernel::Memory::TryReadBackingToHost(address + at, tmp, n)) KeepValue(address + at, n, tmp);
+				else NoteUnhashed();
+			}
 		}
 	}
 	// A clean read whose bytes are a ring copy (NoteRingCopy: refreshed at the commit, not a stop): noted only.
@@ -328,7 +334,15 @@ struct State {
 		CleanValue(address, size, data);
 	}
 	static constexpr uint64_t MaxCleanVal = 4096;
+	// (modo4-verifica) A clean read whose bytes could not be kept: the commit cannot check it, the segment is redone in order.
+	void NoteUnhashed() noexcept { unhashed_from = std::min(unhashed_from, closed.size()); }
+	// (modo4-verifica) Kept in pieces of at most MaxCleanVal bytes: CorteLimpias::Check hashes into a MaxCleanVal buffer
+	// (before: NoteCleanValue kept reads of any size and the check overflowed its stack buffer past 4 KiB).
 	void KeepValue(uint64_t address, uint64_t size, const void* data) {
+		const auto* bytes = static_cast<const uint8_t*>(data);
+		for (uint64_t at = 0; at < size; at += MaxCleanVal) KeepPiece(address + at, std::min<uint64_t>(MaxCleanVal, size - at), bytes + at);
+	}
+	void KeepPiece(uint64_t address, uint64_t size, const void* data) {
 		const auto h = RingHash(static_cast<const uint8_t*>(data), size);
 		if (clean_vals.size() > Sealed().clean_vals && clean_vals.back().address == address && clean_vals.back().bytes == size &&
 		    clean_vals.back().hash == h)
@@ -433,6 +447,11 @@ struct State {
 			if (!ReadWord(at, out[i], by)) return false;
 			if (by == nullptr && clean) NoteCleanValue(at, 4, &out[i]);
 			else if (by != nullptr && by != this) chain_reads.push_back({at, out[i]});
+			// (modo4-verifica, 12-14) Its own pending write of an EARLIER segment (a label): made in memory by that segment's
+			// commit (After), and anything may write there between that commit and this segment's (the game's CPU resetting
+			// it, another queue). Checked as a chain read: memory must still hold it (tests/Modo4SpecSim.cpp). One of the
+			// open segment: the in-order translation writes and reads it at the same point, nothing between.
+			else if (by == this && !open_journal_set.Intersects(at, 4)) chain_reads.push_back({at, out[i]});
 		}
 		return true;
 	}
@@ -517,6 +536,7 @@ struct State {
 		cpu_copies.clear();
 		ring_copies.clear();
 		clean_vals.clear();
+		unhashed_from = SIZE_MAX;
 		pre_clears.clear();
 		bda.clear();
 		bda_all = false;
@@ -612,6 +632,35 @@ struct ClearOriginScope {
 		return v != nullptr && v[0] == '1';
 	}();
 	return on;
+}
+
+// (corte-limpias / modo4-verifica) The commit's check of a segment's clean reads: each kept piece hashed again from the
+// backing now; a difference, a piece it cannot read again or a read the worker could not keep -> why (the segment and
+// the rest are translated in order), else null.
+[[nodiscard]] inline const char* CleanValsChanged(const State& state, size_t index) {
+	if (index >= state.unhashed_from) return "commit: a clean read the worker could not keep (modo4-verifica)";
+	const size_t from = index == 0 ? 0 : state.closed[index - 1].end.clean_vals;
+	const size_t to   = std::min(state.closed[index].end.clean_vals, state.clean_vals.size());
+	uint8_t      tmp[State::MaxCleanVal];
+	for (size_t i = from; i < to; ++i) {
+		const auto& v = state.clean_vals[i];
+		if (v.bytes > State::MaxCleanVal || !Libs::LibKernel::Memory::TryReadBackingToHost(v.address, tmp, v.bytes))
+			return "commit: a clean read the worker could not keep (modo4-verifica)";
+		if (RingHash(tmp, v.bytes) != v.hash) return "commit: the CPU rewrote what the worker read (corte-limpias)";
+	}
+	return nullptr;
+}
+
+// The commit's check of a segment's chain reads (words read from pending writes of a speculation before it, or of its
+// own earlier segments): memory must hold them now.
+[[nodiscard]] inline const char* ChainReadsChanged(const State& state, size_t index) {
+	const size_t from = index == 0 ? 0 : state.closed[index - 1].end.chain_reads;
+	for (size_t i = from; i < state.closed[index].end.chain_reads; ++i) {
+		const auto& read = state.chain_reads[i];
+		if (*reinterpret_cast<const uint32_t*>(read.address) != read.value)
+			return "commit: a command buffer before wrote otherwise";
+	}
+	return nullptr;
 }
 
 [[nodiscard]] inline State* Current() noexcept {

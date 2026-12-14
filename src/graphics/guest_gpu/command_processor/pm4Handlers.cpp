@@ -1634,6 +1634,12 @@ KYTY_CP_OP_PARSER(CpOpBranch) {
 	EXIT_NOT_IMPLEMENTED(function > 6);
 	EXIT_NOT_IMPLEMENTED(then_buffer == nullptr || then_num_dw == 0);
 
+	// (modo4-verifica, 12-14) A speculation's branch read memory directly: not its own pending label writes, nor checked at
+	// the commit. Now as COND_EXEC: a clean read (noted, its bytes kept and hashed again at the commit), else refused.
+	if (Spec::Current() != nullptr) {
+		(void)Libs::LibKernel::Memory::SyncGpuCleanBacking(reinterpret_cast<uint64_t>(compare_addr), sizeof(uint64_t));
+		if (Spec::Current()->refused != nullptr) return payload_dw;
+	}
 	const bool take_then = TestWaitRegMemValue(*compare_addr, reference, mask, function);
 	LOGF("\t branch: take=%u then=0x%016" PRIx64 "/%" PRIu32 " else=0x%016" PRIx64 "/%" PRIu32 "\n",
 	     take_then ? 1u : 0u, reinterpret_cast<uint64_t>(then_buffer), then_num_dw,

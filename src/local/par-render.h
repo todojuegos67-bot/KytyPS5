@@ -179,9 +179,27 @@ inline void NotaEscritoGpu(uint64_t vaddr, uint64_t size) noexcept {
 [[nodiscard]] inline bool VerificaEntorno() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_PAR_VERIFICA");
-		return v != nullptr && v[0] == '1' && v[1] == '\0';
+		const char* m = std::getenv("KYTY_MODO4_VERIFICA"); // (modo4-verifica: el mismo verificador, con muestreo y causa)
+		return (v != nullptr && v[0] == '1' && v[1] == '\0') || (m != nullptr && m[0] == '1' && m[1] == '\0');
 	}();
 	return on;
+}
+// (modo4-verifica, 12-14) KYTY_MODO4_VERIFICA=1: muestreo, 1 de cada KYTY_MODO4_VERIFICA_CADA segmentos (4 por defecto;
+// 1 = todos). Con KYTY_PAR_VERIFICA=1 sola: todos, como antes. Apagado: no se llama (coste cero).
+[[nodiscard]] inline uint32_t VerificaCada() {
+	static const uint32_t n = [] {
+		const char* m = std::getenv("KYTY_MODO4_VERIFICA");
+		if (m == nullptr || m[0] != '1') return 1u;
+		const char* v = std::getenv("KYTY_MODO4_VERIFICA_CADA");
+		const long  k = v != nullptr ? std::strtol(v, nullptr, 10) : 4;
+		return k < 1 ? 1u : k > 1000 ? 1000u : static_cast<uint32_t>(k);
+	}();
+	return n;
+}
+inline std::atomic<uint64_t> g_vf_muestra {0};
+[[nodiscard]] inline bool VerificaMuestra() {
+	const uint32_t n = VerificaCada();
+	return n <= 1 || g_vf_muestra.fetch_add(1, std::memory_order_relaxed) % n == 0;
 }
 [[nodiscard]] inline bool VerificaPedida() {
 	static const bool on = [] {

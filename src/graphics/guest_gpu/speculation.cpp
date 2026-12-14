@@ -60,15 +60,9 @@ static const char* Check(const Spec::State& state, size_t index) {
 	if (!On()) return nullptr;
 	const size_t from = index == 0 ? 0 : state.closed[index - 1].end.clean_vals;
 	const size_t to   = std::min(state.closed[index].end.clean_vals, state.clean_vals.size());
-	if (from >= to) return nullptr;
-	const uint64_t t0 = Speculation::NowNs();
-	uint8_t        tmp[Spec::State::MaxCleanVal];
-	const char*    why = nullptr;
-	for (size_t i = from; i < to && why == nullptr; ++i) {
-		const auto& v = state.clean_vals[i];
-		if (!Libs::LibKernel::Memory::TryReadBackingToHost(v.address, tmp, v.bytes)) continue;
-		if (Spec::RingHash(tmp, v.bytes) != v.hash) why = "commit: the CPU rewrote what the worker read (corte-limpias)";
-	}
+	if (from >= to && index < state.unhashed_from) return nullptr;
+	const uint64_t t0  = Speculation::NowNs();
+	const char*    why = Spec::CleanValsChanged(state, index); // (modo4-verifica: probado en tests/Modo4SpecSim.cpp)
 	g_checked.fetch_add(to - from, std::memory_order_relaxed);
 	if (why != nullptr) g_stops.fetch_add(1, std::memory_order_relaxed);
 	g_ns.fetch_add(Speculation::NowNs() - t0, std::memory_order_relaxed);
@@ -794,6 +788,11 @@ void Speculation::AheadRun(Translator& translator) {
 	GuestGpu::SetSpeculationThread(true);
 	Spec::t_packet_slot = translator.index;
 	BcPar::t_reader     = true; // (buffercache-par: hilo lector del indice de BufferCache)
+	// (modo4-verifica, 12-14) CAUSA de parpadeos del modo 4: 11dc4bf20 puso esto solo en DetachedRun (hilo Kyty.Acb2), no
+	// aqui: los trabajadores del modo 4 no guardaban el hash de sus lecturas limpias (State::clean_vals vacio), asi que
+	// CorteLimpias::Check no comprobaba nada en la entrega y los V#/T#/S#, datos de usuario, tablas de registros y
+	// constantes que la CPU del juego reescribe entre la traduccion y la entrega se entregaban con los bytes viejos.
+	Spec::t_track_values = true;
 	std::unique_lock lock(m_mutex);
 	for (;;) {
 		Entry*   pass       = nullptr;
@@ -1570,11 +1569,7 @@ Speculation::Progress Speculation::CommitSegments(Result& result, CommandProcess
 					if (effects.GpuWriteOver(copy.begin, copy.end - copy.begin))
 						return ++m_stop_reasons["commit: GPU work wrote what it copies"], Progress::Stopped;
 				}
-			for (size_t i = from.chain_reads; i < to.chain_reads; ++i) {
-				const auto& read = state.chain_reads[i];
-				if (*reinterpret_cast<const uint32_t*>(read.address) != read.value)
-					return ++m_stop_reasons["commit: a command buffer before wrote otherwise"], Progress::Stopped;
-			}
+			if (const char* why = Spec::ChainReadsChanged(state, index)) return ++m_stop_reasons[why], Progress::Stopped;
 			for (size_t i = from.waits; i < to.waits; ++i) {
 				const auto& wait  = state.waits[i];
 				uint64_t    value = 0;
@@ -1599,7 +1594,7 @@ Speculation::Progress Speculation::CommitSegments(Result& result, CommandProcess
 		// (par-verifica, solo medida) El segmento que se va a entregar (paso todas las comprobaciones), traducido otra vez
 		// aqui desde el estado que la entrega tiene ahora y comparado. Si esa traduccion registro algo bajo el trabajo (las
 		// epocas), la entrega para como para cualquier registro (Changed): lo grabado nunca usa un bufer fundido.
-		if (Verifier() != nullptr && result.v_on && result.owner != Verifier()) {
+		if (Verifier() != nullptr && result.v_on && result.owner != Verifier() && ParRender::VerificaMuestra()) {
 			const auto verified = CurrentEpochs();
 			const auto vf_dif0  = ParRender::g_vf_segs_dif.load(std::memory_order_relaxed); // (corte-acb)
 			Verify(result, index,
@@ -1815,6 +1810,18 @@ void Speculation::Verify(Result& result, size_t index, const CommandProcessor& s
 		for (uint32_t c = 0; c < 6; ++c)
 			if ((cats >> c) & 1u) what += (what.empty() ? "" : "+") + std::string(ParRender::VfCat[c]);
 		const auto ep = CurrentEpochs();
+		// (modo4-verifica) La causa: que estado leido por el trabajador difiere en la entrega.
+		const char* causa = h3 != 0 ? "CAUSA bytes de CPU releidos distintos (descriptor/datos de usuario/tabla/constante: H3)"
+		                    : h2 != 0 ? "CAUSA memoria leida limpia que ahora es de la GPU (H2)"
+		                    : h1 != 0 ? "CAUSA rango de bufer sucio de CPU que la entrega no sube (H1)"
+		                    : who != nullptr ? "CAUSA escritura del emulador entre traduccion y entrega (registro de efectos)"
+		                    : ep.buffers != result.epochs.buffers || ep.images != result.epochs.images ||
+		                            ep.mapping != result.epochs.mapping
+		                        ? "CAUSA caches registradas/liberadas (epocas)"
+		                    : (cats & 1u) != 0 ? "CAUSA pipeline/renderpass distinto (estado de registros o catalogo)"
+		                    : (cats & (1u << 4)) != 0 ? "CAUSA estado dinamico distinto"
+		                                              : "CAUSA no identificada (estado propio del traductor)";
+		std::printf("[par-verifica] %s\n", causa);
 		std::printf("[par-verifica] DIF serie %llu trozo %u seg %zu/%zu %s %u (op 0x%x) pos 0x%x/0x%x sub %u: %s | pipe "
 		            "%016llx vs %016llx | push dw distintos [%s] {%s} | huecos antes %zu (dispatch %u), trad->entrega %.2f ms | "
 		            "escrito entre medias: %s%s%s 0x%llx+0x%llx | epocas buf %s img %s map %s | H1 %llu (0x%llx) H2 %llu "
