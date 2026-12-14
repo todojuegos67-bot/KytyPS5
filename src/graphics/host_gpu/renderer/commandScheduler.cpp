@@ -29,6 +29,7 @@
 #include "local/medir-cull.h" // (medir-cull, KYTY_MEDIR_CULL=1)
 #include "local/cull-flush.h" // (cull-flush, KYTY_CULL_FLUSH)
 #include "local/rascar1.h" // (rascar1: KYTY_TIMELINE_RALO)
+#include "local/envio-junto.h" // (envio-junto: KYTY_ENVIO_JUNTO / KYTY_LIGERA)
 
 #include <algorithm>
 #include <cstring>
@@ -1004,6 +1005,121 @@ struct DeferredSubmit {
 	VkDevice             device; // (alimenta, KYTY_ALIMENTA_FIX=2: vkGetSemaphoreCounterValue)
 	uint32_t             caller_waits; // (alimenta) the first waits came from the caller (may be binary: never left out)
 };
+// ---- (envio-junto, KYTY_ENVIO_JUNTO; local/envio-junto.h) Entregas guardadas por el grabador (solo su hilo: thread_local
+// del trabajador de cada flujo) y dadas juntas en una vkQueueSubmit, un VkSubmitInfo por entrega, en orden.
+namespace Junto {
+constexpr uint32_t MaxLotes = 8;
+struct Lote {
+	VkCommandBuffer               commands[CommandScheduler::MaxSubmitEntries];
+	uint32_t                      count;
+	VkSemaphore                   w_sem[SubmitInfo::MaxSemaphores];
+	uint64_t                      w_val[SubmitInfo::MaxSemaphores];
+	VkPipelineStageFlags          w_stage[SubmitInfo::MaxSemaphores];
+	uint32_t                      w_n;
+	VkSemaphore                   s_sem[SubmitInfo::MaxSemaphores];
+	uint64_t                      s_val[SubmitInfo::MaxSemaphores];
+	uint32_t                      s_n;
+	uint64_t                      tick;
+	std::atomic<uint64_t>*        driver_tick;
+	void*                         gt_rec[CommandScheduler::MaxSubmitEntries];
+	VkTimelineSemaphoreSubmitInfo timeline;
+};
+struct Guardado {
+	Lote                          lotes[MaxLotes];
+	uint32_t                      n = 0;
+	VkQueue                       queue       = VK_NULL_HANDLE;
+	Common::Mutex*                queue_mutex = nullptr;
+	const vk::detail::DispatchLoaderDynamic* dispatch = nullptr;
+	std::chrono::steady_clock::time_point    desde {};
+	// La ultima entrega dada al driver: su semaforo y tick (la GPU ya la acabo = sin trabajo: no guardar).
+	VkSemaphore last_sem  = VK_NULL_HANDLE;
+	uint64_t    last_tick = 0;
+	VkDevice    device    = VK_NULL_HANDLE;
+};
+thread_local Guardado t_g;
+std::atomic<int64_t>  g_informe_ns {0};
+
+void Informe() {
+	const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+	int64_t       prev = g_informe_ns.load(std::memory_order_relaxed);
+	if (prev == 0) { g_informe_ns.compare_exchange_strong(prev, now); return; }
+	if (now - prev < 5'000'000'000LL || !g_informe_ns.compare_exchange_strong(prev, now)) return;
+	auto&          c = EnvioJunto::g_c;
+	const uint64_t e = c.entregas.exchange(0), l = c.llamadas.exchange(0);
+	std::printf("[envio-junto] %s 5 s: entregas %llu, llamadas vkQueueSubmit %llu (%.2f entregas por llamada); entregado lo guardado por: "
+	            "fin de trozos %llu, otro paquete diferido %llu, GPU sin trabajo %llu, 8 lotes %llu, 1 ms %llu, espera a Kyty.Upload %llu\n",
+	            EnvioJunto::On() ? "ENCENDIDO" : "apagado", static_cast<unsigned long long>(e), static_cast<unsigned long long>(l),
+	            l != 0 ? static_cast<double>(e) / static_cast<double>(l) : 0.0,
+	            static_cast<unsigned long long>(c.fin_trozo.exchange(0)), static_cast<unsigned long long>(c.otro_paquete.exchange(0)),
+	            static_cast<unsigned long long>(c.gpu_libre.exchange(0)), static_cast<unsigned long long>(c.lleno.exchange(0)),
+	            static_cast<unsigned long long>(c.tiempo.exchange(0)), static_cast<unsigned long long>(c.subida.exchange(0)));
+	std::fflush(stdout);
+}
+
+// Da al driver todo lo guardado (en orden) con una sola vkQueueSubmit. Solo el hilo del grabador que lo guardo.
+void Entregar() {
+	auto& g = t_g;
+	if (g.n == 0) return;
+	VkSubmitInfo infos[MaxLotes] {};
+	for (uint32_t b = 0; b < g.n; ++b) {
+		auto& lote                              = g.lotes[b];
+		lote.timeline                           = {};
+		lote.timeline.sType                     = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+		lote.timeline.waitSemaphoreValueCount   = lote.w_n;
+		lote.timeline.pWaitSemaphoreValues      = lote.w_val;
+		lote.timeline.signalSemaphoreValueCount = lote.s_n;
+		lote.timeline.pSignalSemaphoreValues    = lote.s_val;
+		auto& info                = infos[b];
+		info.sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+		info.pNext                = &lote.timeline;
+		info.waitSemaphoreCount   = lote.w_n;
+		info.pWaitSemaphores      = lote.w_sem;
+		info.pWaitDstStageMask    = lote.w_stage;
+		info.commandBufferCount   = lote.count;
+		info.pCommandBuffers      = lote.commands;
+		info.signalSemaphoreCount = lote.s_n;
+		info.pSignalSemaphores    = lote.s_sem;
+	}
+	VkResult result;
+	{
+		std::optional<EsperaHilos::Espera> espera_cola;
+		espera_cola.emplace("cerrojo de la cola grafica (queue_mutex)"); // (espera-hilos)
+		Common::LockGuard lock(*g.queue_mutex);
+		espera_cola.reset();
+		const EsperaHilos::Cerrojo cerrojo_cola("queue_mutex"); // (espera-hilos)
+		Blackbox::InFlightScope    in_submit(Blackbox::g_submits);
+		result = g.dispatch->vkQueueSubmit(g.queue, g.n, infos, VK_NULL_HANDLE);
+	}
+	if (result != VK_SUCCESS) {
+		if (result == VK_ERROR_DEVICE_LOST) DeviceFault::Report();
+		EXIT("deferred vkQueueSubmit (envio-junto, %u lotes) failed: %d, tick=%" PRIu64 "\n", g.n, static_cast<int>(result),
+		     g.lotes[0].tick);
+	}
+	EnvioJunto::g_c.llamadas.fetch_add(1, std::memory_order_relaxed);
+	const bool    medir = Alimenta::Medir();
+	const int64_t now   = medir ? Alimenta::NowNs() : 0;
+	for (uint32_t b = 0; b < g.n; ++b) {
+		const auto& lote = g.lotes[b];
+		lote.driver_tick->store(lote.tick, std::memory_order_release);
+		if (medir)
+			for (uint32_t i = 0; i < lote.count; ++i) GpuTiempo::Handed(lote.gt_rec[i], now, lote.w_n != 0);
+		for (uint32_t i = 0; i < lote.s_n; ++i)
+			if (lote.s_val[i] == lote.tick) g.last_sem = lote.s_sem[i], g.last_tick = lote.tick;
+		LocalVulkanRecording::NoteDeferredSubmitDone();
+	}
+	g.n = 0;
+	Informe();
+}
+void EntregarPor(std::atomic<uint64_t>& motivo) {
+	if (t_g.n == 0) return;
+	motivo.fetch_add(1, std::memory_order_relaxed);
+	Entregar();
+}
+// (Kyty.Record) antes de otro paquete diferido / al acabar el ultimo trozo publicado.
+void AntesDeOtro() { EntregarPor(EnvioJunto::g_c.otro_paquete); }
+void FinDeTrozos() { EntregarPor(EnvioJunto::g_c.fin_trozo); }
+} // namespace Junto
+
 void ReplaySubmit(std::span<const LocalVulkanRecording::Segment> segments,
                   const vk::detail::DispatchLoaderDynamic& dispatch) {
 	const auto& submit = *static_cast<const DeferredSubmit*>(segments[0].data);
@@ -1017,6 +1133,12 @@ void ReplaySubmit(std::span<const LocalVulkanRecording::Segment> segments,
 		const int64_t now = Alimenta::NowNs();
 		for (uint32_t i = 0; i < submit.count; ++i) GpuTiempo::Worker(submit.gt_rec[i], now);
 	}
+	// (envio-junto) Guardar solo en el hilo del grabador; esperar a Kyty.Upload con algo guardado: entregarlo antes.
+	const bool junto = LocalVulkanRecording::OnRecordingWorker() && EnvioJunto::On();
+	if (junto) LocalVulkanRecording::SetHeldHooks(ReplaySubmit, Junto::AntesDeOtro, Junto::FinDeTrozos);
+	if (Junto::t_g.n != 0 && (!junto || Junto::t_g.queue != submit.queue ||
+	                          (submit.upload_sequence != 0 && AsyncUpload::Get().Done() < submit.upload_sequence)))
+		Junto::EntregarPor(EnvioJunto::g_c.subida);
 	const auto t_upload0 = Reloj::now();
 	AsyncUpload::Wait(submit.upload_sequence);
 	const auto t_upload1 = Reloj::now();
@@ -1080,6 +1202,42 @@ void ReplaySubmit(std::span<const LocalVulkanRecording::Segment> segments,
 		DeviceFault::NoteSubmit((uint64_t)(submit.signal_semaphores[i]), submit.tick, submit.commands, submit.count, // NOLINT
 		                        submit.wait_semaphores, submit.wait_ticks, submit.waits);
 		break;
+	}
+	if (junto) { // (envio-junto) guardar esta entrega tal cual (mismas esperas, senales, buffers); entregar si toca
+		auto& g    = Junto::t_g;
+		auto& lote = g.lotes[g.n];
+		lote.count = submit.count;
+		std::copy_n(submit.commands, submit.count, lote.commands);
+		std::copy_n(submit.gt_rec, submit.count, lote.gt_rec);
+		lote.w_n = w_n;
+		std::copy_n(w_sem, w_n, lote.w_sem);
+		std::copy_n(w_val, w_n, lote.w_val);
+		std::copy_n(w_stage, w_n, lote.w_stage);
+		lote.s_n = submit.signals;
+		std::copy_n(submit.signal_semaphores, submit.signals, lote.s_sem);
+		std::copy_n(submit.signal_ticks, submit.signals, lote.s_val);
+		lote.tick        = submit.tick;
+		lote.driver_tick = submit.driver_tick;
+		if (g.n == 0) g.desde = Reloj::now();
+		g.queue       = submit.queue;
+		g.queue_mutex = submit.queue_mutex;
+		g.dispatch    = &dispatch;
+		g.device      = submit.device;
+		++g.n;
+		EnvioJunto::g_c.entregas.fetch_add(1, std::memory_order_relaxed);
+		// Guardar solo si el grabador va retrasado (el siguiente trozo ya esta publicado: se reproduce ya) y la GPU
+		// aun tiene trabajo de antes (si no, esperaria por nada).
+		bool gpu_ocupada = false;
+		if (g.last_sem != VK_NULL_HANDLE && dispatch.vkGetSemaphoreCounterValue != nullptr) {
+			uint64_t value = 0;
+			gpu_ocupada    = dispatch.vkGetSemaphoreCounterValue(g.device, g.last_sem, &value) == VK_SUCCESS && value < g.last_tick;
+		}
+		if (!gpu_ocupada) Junto::EntregarPor(EnvioJunto::g_c.gpu_libre);
+		else if (g.n >= Junto::MaxLotes) Junto::EntregarPor(EnvioJunto::g_c.lleno);
+		else if (Reloj::now() - g.desde >= std::chrono::milliseconds(1)) Junto::EntregarPor(EnvioJunto::g_c.tiempo);
+		else if (!LocalVulkanRecording::MorePublished()) Junto::EntregarPor(EnvioJunto::g_c.fin_trozo);
+		LocalVulkanRecording::NoteSubmitPhases(fase_us(t_upload0, t_upload1), fase_us(t_upload1, Reloj::now()), 0, 0);
+		return;
 	}
 	VkResult result;
 	const auto t_lock0 = Reloj::now();

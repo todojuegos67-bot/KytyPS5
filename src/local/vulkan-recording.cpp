@@ -219,6 +219,10 @@ void LogDrainCaller(double ms) {
 
 class Stream;
 thread_local Stream* executing = nullptr;
+// (envio-junto) hooks of the held submissions (commandScheduler.cpp)
+std::atomic<LocalVulkanRecording::ReplayPacket> g_held_submit {nullptr};
+std::atomic<void (*)()>                         g_held_other {nullptr};
+std::atomic<void (*)()>                         g_held_last {nullptr};
 class Stream {
 public:
     Stream() : worker([this] { Run(); }) {}
@@ -334,6 +338,10 @@ private:
         static const char* const list = std::getenv("KYTY_RECORDING_CPUS");
         if (list) LocalPlatform::PinThreadToCpuList(list);
     }
+public:
+    uint64_t replay_current = 0; // (envio-junto) the chunk the worker replays
+    [[nodiscard]] bool MorePublished() const { return published.load(std::memory_order_acquire) > replay_current + 1; }
+private:
     void Run() {
         executing = this;
         LocalPlatform::SetThreadName("Kyty.Record");
@@ -367,6 +375,7 @@ private:
             }
             if (stopping.load(std::memory_order_acquire)) return;
             auto& chunk = chunks[current % ChunkCount];
+            replay_current = current;
             // (grabador-lento) the chunk's time and its slowest command
             const bool  lento_on = GrabadorLentoOn();
             const auto  c0       = lento_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
@@ -414,6 +423,10 @@ private:
                     std::fflush(stdout);
                 }
             }
+            // (envio-junto) nothing more published: hand what is held before this chunk counts as replayed.
+            if (auto* last = g_held_last.load(std::memory_order_relaxed);
+                last != nullptr && published.load(std::memory_order_acquire) == current + 1)
+                last();
             chunk.used = 0;
             chunk.count = 0;
             chunk.first = chunk.last = End;
@@ -796,11 +809,25 @@ bool EnqueueDeferred(ReplayPacket replay, std::span<const Segment> segments, boo
             copied[i] = {writer.Copy(segments[i].data, segments[i].size), segments[i].size};
         const auto count = segments.size();
         // A new command buffer may reuse a handle: drop raw-state reuse as a direct call would.
-        writer.Command([copied, count, replay] { InvalidateRawState(); replay({copied.data(), count}, original); });
+        writer.Command([copied, count, replay] {
+            // (envio-junto) any other deferred packet: the held submissions first (same order as before).
+            if (auto* other = g_held_other.load(std::memory_order_relaxed);
+                other != nullptr && replay != g_held_submit.load(std::memory_order_relaxed))
+                other();
+            InvalidateRawState();
+            replay({copied.data(), count}, original);
+        });
     });
     if (queued && publish) stream->Flush();
     return queued;
 }
+void SetHeldHooks(ReplayPacket submit, void (*other)(), void (*last)()) {
+    g_held_submit.store(submit, std::memory_order_relaxed);
+    g_held_other.store(other, std::memory_order_relaxed);
+    g_held_last.store(last, std::memory_order_relaxed);
+}
+bool OnRecordingWorker() { return executing != nullptr; }
+bool MorePublished() { return executing != nullptr && executing->MorePublished(); }
 namespace {
 std::atomic<uint64_t> g_deferred_queued {0};
 std::atomic<uint64_t> g_deferred_done {0};

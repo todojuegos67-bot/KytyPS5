@@ -56,6 +56,13 @@ void InvalidateReplayState();
 // A submit packet is published at once: other threads may wait on its tick.
 bool DeferredSubmitEnabled();
 bool EnqueueDeferred(ReplayPacket replay, std::span<const Segment> segments, bool publish);
+// (envio-junto, local/envio-junto.h) The recording worker may hold submissions of `submit` (its replay) and hand them
+// together: `other` hands them before any other deferred packet, `last` before the worker marks its last published chunk
+// done (so a Drain always finds them handed). Set from the submit replay on the worker; idempotent.
+void SetHeldHooks(ReplayPacket submit, void (*other)(), void (*last)());
+// On a recording worker (replaying a stream), and whether a later chunk than the one replayed is already published.
+bool OnRecordingWorker();
+bool MorePublished();
 // Deferred queue submissions: counted when queued and when the worker has handed them to
 // the driver. WaitDeferredSubmits blocks until every submission queued so far reached the
 // driver (not the GPU). A present must not depend on a signal still in the worker's queue:
