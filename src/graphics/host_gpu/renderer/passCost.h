@@ -428,6 +428,23 @@ private:
 inline std::atomic<PFN_vkCmdWriteTimestamp> g_raw_write_timestamp {nullptr};
 } // namespace Gap
 
+// KYTY_PASS_COST_SPIKE (default 100, 0 off; only with KYTY_PASS_COST=1): a presented frame whose
+// timed draws/dispatches add up to more than that many GPU ms gets its own "[pass-spike]" line
+// (frame number, estimated GPU ms of draws+dispatches, top passes/shaders of that frame alone), so
+// the load spikes that the 5 s [pass-cost] averages hide show what the GPU was running.
+inline double SpikeMs() {
+	static const double ms = [] {
+		const char* value = std::getenv("KYTY_PASS_COST_SPIKE");
+		const long  n     = value != nullptr ? std::strtol(value, nullptr, 10) : 100;
+		return static_cast<double>(std::clamp(n, 0L, 100000L));
+	}();
+	return ms;
+}
+namespace Detail {
+// Frame of the draw/dispatch being recorded on this thread (CpuScope), for Meter::Begin.
+inline thread_local uint64_t t_frame = 0;
+} // namespace Detail
+
 class Meter {
 public:
 	static Meter& Get() {
@@ -462,7 +479,8 @@ public:
 		}
 		const uint32_t slot = (m_first + m_pending) % Slots;
 		m_pending++;
-		m_key[slot] = 0;
+		m_key[slot]   = 0;
+		m_frame[slot] = Detail::t_frame;
 		m_device.resetQueryPool(m_pool, slot * 2u, 2u); // the slot is free (not in flight)
 		cmd.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, m_pool, slot * 2u);
 		return static_cast<int32_t>(slot);
@@ -579,12 +597,44 @@ private:
 				m_gpu_ns += ns;
 				m_entries[m_key[m_first]].gpu_ns += ns;
 				m_timed++;
+				Spike(m_frame[m_first], m_key[m_first], ns);
 			}
 			m_key[m_first] = 0;
 			m_first        = (m_first + 1u) % Slots;
 			m_pending--;
 		}
 	}
+	// [pass-spike]: the slots finish in recording order, so the frames come in order.
+	void Spike(uint64_t frame, uint64_t key, uint64_t ns) {
+		if (SpikeMs() <= 0.0) return;
+		if (frame != m_spike_frame) {
+			if (static_cast<double>(m_spike_ns) / 1e6 > SpikeMs()) {
+				std::vector<std::pair<uint64_t, Entry>> list(m_spike_entries.begin(), m_spike_entries.end());
+				std::sort(list.begin(), list.end(),
+				          [](const auto& a, const auto& b) { return a.second.gpu_ns > b.second.gpu_ns; });
+				std::string text;
+				for (size_t i = 0; i < list.size() && i < 10u; i++) {
+					char part[48];
+					std::snprintf(part, sizeof(part), "=%.1fms(n%llu)", static_cast<double>(list[i].second.gpu_ns) / 1e6,
+					              static_cast<unsigned long long>(list[i].second.count));
+					text += " " + Name(list[i].first) + part;
+				}
+				std::fprintf(stderr, "[pass-spike] frame %llu: GPU draws+dispatches %.1f ms (%zu passes, 1/%u timed) | top:%s\n",
+				             static_cast<unsigned long long>(m_spike_frame), static_cast<double>(m_spike_ns) / 1e6,
+				             m_spike_entries.size(), SampleEvery(), text.c_str());
+			}
+			m_spike_frame = frame;
+			m_spike_ns    = 0;
+			m_spike_entries.clear();
+		}
+		m_spike_ns += ns;
+		auto& e = m_spike_entries[key];
+		e.gpu_ns += ns;
+		e.count += SampleEvery();
+	}
+	std::array<uint64_t, Slots>           m_frame {};
+	uint64_t                              m_spike_frame = 0, m_spike_ns = 0;
+	std::unordered_map<uint64_t, Entry>   m_spike_entries;
 	std::mutex                            m_mutex;
 	vk::Device                            m_device;
 	vk::QueryPool                         m_pool;
@@ -608,6 +658,7 @@ struct CpuScope {
 		on    = true;
 		key   = Key(kind, hash);
 		frame = frames;
+		Detail::t_frame = frames->load(std::memory_order_relaxed);
 		begin = std::chrono::steady_clock::now();
 	}
 	~CpuScope() {
