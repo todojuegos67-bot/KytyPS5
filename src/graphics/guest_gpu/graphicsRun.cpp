@@ -3294,7 +3294,10 @@ bool GuestGpu::Process(Submission& submission) {
 					Envio2::Add(Envio2::g_totals.submissions);
 					if (hand(false)) {
 						Envio2::Add(Envio2::g_totals.handed);
-					} else {
+					} else if (Envio2::AbAllows()) {
+						// (corte-acb2) Solo es "ocupado" si la ventana lo permitia: una ventana A (interruptor a 0) ya
+						// cuenta en ab_off ([nat1] "no entregados por la ventana"); antes sumaba tambien aqui y el log
+						// 20261214-033251-232 parecia "Acb2 siempre ocupado" en las ventanas 0-2, que lo tienen apagado.
 						Envio2::Add(Envio2::g_totals.fallback[Envio2::Busy]);
 					}
 				} else if (!submission.envio2_handed && !m_acb_spec->BlockedHanded(spec_serial)) {
