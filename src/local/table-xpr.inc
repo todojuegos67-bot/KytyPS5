@@ -3206,6 +3206,22 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			block[plan.BufferDword(i) + 3] = word;
 			block[plan.BufferDword(i) + 4] = stride;
 		}
+		// (dw14, solo KYTY_PAR_VERIFICA / tej) Cada bufer de solo lectura del bloque, por los bytes del juego que la GPU
+		// leera (no escritos por la GPU): el bloque del trabajador (copia del anillo de un rango sucio al traducir) y el de la
+		// verificacion (el bufer de la cache, ya subido por la entrega anterior / H1) comparan por contenido.
+		if (TejRepro::t_rec || TejRepro::t_note)
+			for (size_t i = 0; i < plan.buffers.size(); ++i) {
+				const auto& resource = program.info.buffers[i];
+				if (resource.written || resource.atomic) continue;
+				const auto [address, size] = range_of(entries[i].first);
+				const uint64_t dev = block[plan.BufferDword(i)] | uint64_t {block[plan.BufferDword(i) + 1]} << 32u;
+				if (size == 0 || size > TejRepro::kContentMax || dev == 0 || dev == null_device ||
+				    buffer_cache.IsRegionGpuModified(address, size))
+					continue;
+				alignas(8) uint8_t tmp[TejRepro::kContentMax];
+				if (Libs::LibKernel::Memory::TryReadBackingToHost(address, tmp, size))
+					TejRepro::ContentNoteGuest(0, dev, 0, tmp, size);
+			}
 		if (TableWatchState::g_current.watch != nullptr)
 			for (size_t i = 0; i < plan.buffers.size(); ++i)
 				TableWatchNote(entries[i].first,
@@ -3656,6 +3672,17 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		if (known.first != region) known = {region, buffer_cache.CpuModificationEpoch(address, size)};
 		return known.second;
 	};
+	// (dw14, solo KYTY_PAR_VERIFICA / tej) VB / IB por los bytes del juego que la GPU leera (TejRepro::Vb / MIb buscan
+	// (handle, offset)): copia del anillo en un lado y bufer de la cache en el otro comparan por contenido.
+	const auto note_guest = [&](Buffer* b, uint64_t offset, uint64_t address, uint64_t size) {
+		if (!(TejRepro::t_rec || TejRepro::t_note) || b == nullptr || size == 0 || size > TejRepro::kContentMax ||
+		    buffer_cache.IsRegionGpuModified(address, size))
+			return;
+		alignas(8) uint8_t tmp[TejRepro::kContentMax];
+		if (!Libs::LibKernel::Memory::TryReadBackingToHost(address, tmp, size)) return;
+		TejRepro::ContentNoteGuest(reinterpret_cast<uint64_t>(static_cast<VkBuffer>(b->Handle())),
+		                           b->HasDeviceAddress() ? b->BufferDeviceAddress() + offset : 0, offset, tmp, size);
+	};
 	const auto obtain = [&](TableXpr::HeldBuffer& held, uint64_t address, uint64_t size,
 	                        auto&& prepare) -> std::pair<Buffer*, uint64_t> {
 		const auto* spec = Spec::Current(); // (its guest memory writes wait for its commit: ObtainBuffer decides)
@@ -3664,6 +3691,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		    cpu_epoch(held.begin, held.end - held.begin) == held.cpu_epoch &&
 		    (spec == nullptr || !spec->JournalIntersects(address, size))) {
 			if (auto* noting = Spec::Current()) noting->NoteBufferRange(address, size);
+			note_guest(held.buffer, held.buffer->Offset(address), address, size);
 			return {held.buffer, held.buffer->Offset(address)};
 		}
 		held = {};
@@ -3689,6 +3717,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 					held = {begin, end, epoch, buffer_cache.RegistrationEpoch(), result.first};
 			}
 		}
+		if (result.first != nullptr) note_guest(result.first, result.second, address, size);
 		return result;
 	};
 	std::array<vk::DeviceAddress, 2> blocks {};

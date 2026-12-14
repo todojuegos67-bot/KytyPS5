@@ -173,6 +173,17 @@ inline void ContentNoteDevice(uint64_t device, const uint8_t* bytes, uint64_t si
 	BdaRange(device, size), ContentPut(device, h);
 	g_content_n.fetch_add(1, std::memory_order_relaxed);
 }
+// (dw14, 12-14) Lo que la GPU leera de un bufer de la cache (o de una copia del anillo) por los bytes del juego de AHORA
+// (`bytes`: leidos del respaldo, rango no escrito por la GPU): asi un bloque / VB / IB que en un lado apunta a una copia del
+// anillo (rango sucio de CPU al traducir) y en el otro al bufer de la cache (ya subido) compara por CONTENIDO, no por
+// direccion. Solo con t_rec || t_note (KYTY_PAR_VERIFICA / tej): nada en el juego normal.
+inline void ContentNoteGuest(uint64_t handle, uint64_t device, uint64_t offset, const uint8_t* bytes, uint64_t size) noexcept {
+	if (bytes == nullptr || size == 0 || size > kContentMax) return;
+	const uint64_t h = TejCoser::Mix(0x5eedull, ContentHash(bytes, size)) | 1;
+	if (device != 0) BdaRange(device, size), ContentPut(device, h);
+	if (handle != 0) ContentPut(HandleKey(handle, offset), h);
+	g_content_n.fetch_add(1, std::memory_order_relaxed);
+}
 // Gancho de StreamBuffer::Commit: [data, data+size) recien subido en (handle, offset), direccion bda (0: sin BDA).
 inline void ContentNote(uint64_t handle, uint64_t bda, uint64_t offset, const uint8_t* data, uint64_t size) noexcept {
 	if (data == nullptr || size == 0) return;
