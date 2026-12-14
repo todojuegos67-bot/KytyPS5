@@ -2000,6 +2000,7 @@ struct BindlessPendingStats {
 	uint64_t round_left_sum = 0, backlog_rounds = 0, backlog_max = 0, round_bytes_sum = 0, round_bytes_max = 0;
 	struct Seen {
 		uint64_t first = 0;   // fotograma de su primera peticion
+		uint64_t last  = 0;   // fotograma de su ultima peticion (un hueco largo = no estaba en pantalla)
 		uint32_t budget = 0;  // rondas que se quedo fuera por presupuesto
 		uint32_t failed = 0;  // rondas en que no se pudo resolver (sin datos, imagen vacia...)
 	};
@@ -2777,68 +2778,95 @@ void RenderExecutor::ResolveBindlessRequests() {
 	const auto pending_id    = [](const BindlessTable::Heap& h, uint32_t k) {
 		return ((h.base + h.table_offset) * 0x9E3779B97F4A7C15ull) ^ (uint64_t {h.binding} << 58u) ^ k;
 	};
-	const auto note_resolved = [&](const BindlessTable::Heap& h, uint32_t k, uint64_t bytes) {
+	// Cada clave pendiente pedida recuerda desde cuando la piden (siempre, no solo con stats: es
+	// la prioridad por antiguedad). Si dejo de pedirse mas de 8 fotogramas (fuera de pantalla),
+	// la cuenta empieza de nuevo: antes la espera de 227 contaba fotogramas en que no se veia.
+	const auto seen_of = [&](const BindlessTable::Heap& h, uint32_t k) -> BindlessPendingStats::Seen& {
+		auto [it, inserted] = ps.first_seen.try_emplace(pending_id(h, k), BindlessPendingStats::Seen {snapshot_frame, snapshot_frame, 0, 0});
+		if (!inserted && snapshot_frame > it->second.last + 8u) {
+			it->second = {snapshot_frame, snapshot_frame, 0, 0};
+		}
+		it->second.last = snapshot_frame;
+		return it->second;
+	};
+	const auto note_resolved = [&](const BindlessTable::Heap& h, uint32_t k, uint64_t bytes,
+	                               const ShaderTextureResource& d) {
 		const auto found = ps.first_seen.find(pending_id(h, k));
-		BindlessPendingStats::Seen seen {snapshot_frame, 0, 0};
+		BindlessPendingStats::Seen seen {snapshot_frame, snapshot_frame, 0, 0};
 		if (found != ps.first_seen.end()) {
 			seen = found->second;
 			ps.first_seen.erase(found);
+		}
+		if (!pending_stats) {
+			return;
 		}
 		const uint64_t wait = (frame >= seen.first ? frame - seen.first : 0u) + 1u;
 		ps.waits++;
 		ps.wait_sum += wait;
 		ps.wait_max = std::max(ps.wait_max, wait);
 		if (wait >= 6) {
-			// Motivo de la espera larga: presupuesto, fallos de resolucion (el juego aun no la
-			// habia escrito/subido) u otro (rondas que no llegaron: snapshot sin ejecutar).
 			ps.long_waits++;
 			const char* reason = seen.budget != 0 ? "presupuesto" : seen.failed != 0 ? "sin_datos" : "rondas";
 			(seen.budget != 0 ? ps.long_budget : seen.failed != 0 ? ps.long_failed : ps.long_other)++;
 			static std::atomic<uint32_t> printed {0};
-			if (printed.fetch_add(1) < 200) {
+			static std::atomic<uint32_t> printed_long {0};
+			// Todas las de mas de 30 fotogramas (hasta 2000); las de 6-30, las 200 primeras.
+			if (wait > 30 ? printed_long.fetch_add(1) < 2000 : printed.fetch_add(1) < 200) {
 				std::fprintf(stderr,
 				             "[bindless-wait] frame=%" PRIu64 " key=%u binding=%u espera=%" PRIu64
-				             " motivo=%s rondas_presupuesto=%u fallos=%u KB=%" PRIu64 "\n",
-				             frame, k, h.binding, wait, reason, seen.budget, seen.failed, bytes >> 10u);
+				             " motivo=%s rondas_presupuesto=%u fallos=%u KB=%" PRIu64
+				             " formato=%u tipo=%u %ux%u mips=%u\n",
+				             frame, k, h.binding, wait, reason, seen.budget, seen.failed, bytes >> 10u,
+				             static_cast<uint32_t>(d.Format()), static_cast<uint32_t>(d.Type()),
+				             static_cast<uint32_t>(d.Width5()) + 1u, static_cast<uint32_t>(d.Height5()) + 1u,
+				             static_cast<uint32_t>(d.LastLevel()) + 1u);
 			}
 		}
 	};
-	const auto note_failed = [&](const BindlessTable::Heap& h, uint32_t k) {
-		auto [it, inserted] = ps.first_seen.try_emplace(pending_id(h, k), BindlessPendingStats::Seen {snapshot_frame, 0, 0});
-		it->second.failed++;
-	};
-	const auto note_left = [&](const BindlessTable::Heap& h, uint32_t k, uint64_t bytes) {
-		auto [it, inserted] = ps.first_seen.try_emplace(pending_id(h, k), BindlessPendingStats::Seen {snapshot_frame, 0, 0});
-		it->second.budget++;
-		ps.left++;
-		ps.left_bytes += bytes;
-		ps.left_small += bytes <= BindlessSmallBytes() ? 1u : 0u;
-	};
-	// Bytes estimados de la clave (su T# en el heap); 0 si no se puede leer.
-	const auto key_bytes = [&](const BindlessTable::Heap& h, uint32_t k) -> uint64_t {
-		std::array<uint32_t, 8> words {};
-		if (!Libs::LibKernel::Memory::TryReadBacking(h.base + h.table_offset + uint64_t {k} * 32u, words.data(), 32u)) {
-			return 0;
+	const auto note_left = [&](BindlessPendingStats::Seen& seen, uint64_t bytes) {
+		seen.budget++;
+		if (pending_stats) {
+			ps.left++;
+			ps.left_bytes += bytes;
+			ps.left_small += bytes <= BindlessSmallBytes() ? 1u : 0u;
 		}
-		ShaderTextureResource d {};
-		std::copy_n(words.data(), 8, d.fields);
-		return d.IsNull() ? 0u : MipChainBytes(d, d.BaseLevel());
 	};
-	// KYTY_BINDLESS_SMALL_FIRST_MB (por defecto 16, 0 = apagado): en cada fotograma, las claves
-	// pequenas pedidas por los dibujos van primero y tienen su propio margen, fuera de los 96 MB
-	// y de las 128 claves: una textura grande ya no deja la interfaz esperando rondas. 16 MB son
-	// ~5 ms en el peor caso, solo cuando hay rafaga de pequenas.
-	static const uint64_t small_first_bytes = [] {
-		const char* value = std::getenv("KYTY_BINDLESS_SMALL_FIRST_MB");
-		return (value != nullptr ? std::strtoull(value, nullptr, 10) : 16ull) << 20u;
+	const auto key_desc = [&](const BindlessTable::Heap& h, uint32_t k) -> ShaderTextureResource {
+		std::array<uint32_t, 8> words {};
+		ShaderTextureResource   d {};
+		if (Libs::LibKernel::Memory::TryReadBacking(h.base + h.table_offset + uint64_t {k} * 32u, words.data(), 32u)) {
+			std::copy_n(words.data(), 8, d.fields);
+		}
+		return d;
+	};
+	// Carril rapido: claves pedidas de hasta KYTY_BINDLESS_FAST_KB (por defecto 8192) con su propio
+	// margen de KYTY_BINDLESS_FAST_MB (por defecto 24, ~7 ms a ~0,3 ms/MB) por fotograma, fuera de
+	// las 128 claves/96 MB. Las esperas largas de la prueba eran de 2,7 y 5,5 MB (2048x2048 BC1 y
+	// BC7 con mips), por encima del corte anterior de 2 MB: 8 MB las cubre; 4096 y 2048 RGBA8
+	// (21 MB) siguen por el presupuesto normal. Solo claves que un dibujo ya muestrea en pantalla.
+	static const uint64_t fast_cut = [] {
+		const char* value = std::getenv("KYTY_BINDLESS_FAST_KB");
+		return (value != nullptr ? std::strtoull(value, nullptr, 10) : 8192ull) << 10u;
 	}();
-	static uint64_t small_first_frame = UINT64_MAX;
-	static uint64_t small_first_spent = 0;
-	if (small_first_frame != frame) {
-		small_first_frame = frame;
-		small_first_spent = 0;
+	static const uint64_t fast_budget = [] {
+		const char* value = std::getenv("KYTY_BINDLESS_FAST_MB");
+		return (value != nullptr ? std::strtoull(value, nullptr, 10) : 24ull) << 20u;
+	}();
+	static uint64_t fast_frame = UINT64_MAX;
+	static uint64_t fast_spent = 0;
+	if (fast_frame != frame) {
+		fast_frame = frame;
+		fast_spent = 0;
 	}
-	std::vector<std::pair<uint32_t, uint64_t>> ordered;
+	struct Want {
+		BindlessTable::Heap*       heap;
+		uint32_t                   key;
+		uint64_t                   bytes;
+		uint64_t                   first;
+		BindlessPendingStats::Seen* seen;
+		ShaderTextureResource      desc;
+	};
+	std::vector<Want> wants;
 	uint64_t round_left = 0;
 	const uint64_t round_bytes_before = (FeedbackFrame(frame), g_feedback_spent);
 	for (auto& heap: m_context.GetBindlessTable().Heaps()) {
@@ -2849,58 +2877,71 @@ void RenderExecutor::ResolveBindlessRequests() {
 			LOGF("Bindless feedback: frame=%" PRIu64 " binding=%u region=%u flagged=%zu\n",
 			     frame, heap.binding, heap.region, m_bindless_requests.size());
 		}
-		ordered.clear();
 		for (const auto key: m_bindless_requests) {
 			if (heap.settled[key] == 0) {
-				ordered.emplace_back(key, key_bytes(heap, key));
-			}
-		}
-		// Pequenas primero (estable: el orden del juego dentro de cada grupo).
-		std::stable_partition(ordered.begin(), ordered.end(), [&](const auto& e) {
-			return e.second != 0 && e.second <= BindlessSmallBytes();
-		});
-		bool budget_hit = false;
-		for (const auto& [key, bytes]: ordered) {
-			if (heap.settled[key] != 0) {
-				continue;
-			}
-			if (pending_stats) {
-				ps.sampled++;
-				ps.sampled_frame++;
-			}
-			const bool is_small = bytes != 0 && bytes <= BindlessSmallBytes();
-			const bool small_lane = is_small && small_first_spent + bytes <= small_first_bytes;
-			if (!small_lane && (resolved >= Budget || FeedbackBytesSpent(frame))) {
-				if (!budget_hit) {
-					BindlessStat(StatBudgetHit);
-					budget_hit = true;
-				}
-				round_left++;
-				if (pending_stats) {
-					note_left(heap, key, bytes);
-				}
-				continue; // still pending: the next round flags it again
-			}
-			bool ok = false;
-			if (small_lane) {
-				auto&      counter = m_context.GetTextureCache().uploaded_bytes_total;
-				const auto before  = counter.load(std::memory_order_relaxed);
-				ok                 = ResolveBindlessKey(heap, key);
-				small_first_spent += std::max<uint64_t>(counter.load(std::memory_order_relaxed) - before, bytes);
-			} else {
-				ok = FeedbackResolve(heap, key, frame);
-				resolved += ok ? 1u : 0u;
-			}
-			if (pending_stats) {
-				if (ok) {
-					note_resolved(heap, key, bytes);
-				} else {
-					note_failed(heap, key);
-				}
+				const auto d = key_desc(heap, key);
+				wants.push_back({&heap, key, d.IsNull() ? 0u : MipChainBytes(d, d.BaseLevel()), 0, nullptr, d});
 			}
 		}
 	}
+	// Las referencias del mapa se toman despues de todas las inserciones (un rehash las invalidaria).
+	for (auto& w: wants) {
+		w.first = seen_of(*w.heap, w.key).first;
+	}
+	for (auto& w: wants) {
+		w.seen = &ps.first_seen.find(pending_id(*w.heap, w.key))->second;
+	}
+	// Las mas antiguas primero (ninguna se queda atras ronda tras ronda); a igual antiguedad, las
+	// mas pequenas (mas claves en pantalla por MB).
+	std::sort(wants.begin(), wants.end(), [](const Want& a, const Want& b) {
+		return a.first != b.first ? a.first < b.first : a.bytes < b.bytes;
+	});
+	bool budget_hit = false;
+	for (auto& w: wants) {
+		auto& heap = *w.heap;
+		const auto key = w.key;
+		if (heap.settled[key] != 0) {
+			continue;
+		}
+		if (pending_stats) {
+			ps.sampled++;
+			ps.sampled_frame++;
+		}
+		const bool fast_lane = w.bytes != 0 && w.bytes <= fast_cut && fast_spent + w.bytes <= fast_budget;
+		// Tope de bytes por fotograma mirando el tamano de la clave antes de subirla (antes entraba
+		// la que lo cruzaba: rondas de 138 MB). La primera del fotograma siempre va.
+		const bool over = resolved >= Budget ||
+		                  (g_feedback_spent != 0 && g_feedback_spent + w.bytes > BindlessFeedbackBudgetBytes()) ||
+		                  FeedbackBytesSpent(frame);
+		if (!fast_lane && over) {
+			if (!budget_hit) {
+				BindlessStat(StatBudgetHit);
+				budget_hit = true;
+			}
+			round_left++;
+			note_left(*w.seen, w.bytes);
+			continue; // still pending: the next round flags it again
+		}
+		bool ok = false;
+		if (fast_lane) {
+			auto&      counter = m_context.GetTextureCache().uploaded_bytes_total;
+			const auto before  = counter.load(std::memory_order_relaxed);
+			ok                 = ResolveBindlessKey(heap, key);
+			fast_spent += std::max<uint64_t>(counter.load(std::memory_order_relaxed) - before, w.bytes);
+		} else {
+			ok = FeedbackResolve(heap, key, frame);
+			resolved += ok ? 1u : 0u;
+		}
+		if (ok) {
+			note_resolved(heap, key, w.bytes, w.desc);
+		} else {
+			w.seen->failed++;
+		}
+	}
 	g_feedback_backlog = round_left != 0;
+	if (ps.first_seen.size() > 16384) {
+		std::erase_if(ps.first_seen, [&](const auto& e) { return frame > e.second.last + 600u; });
+	}
 	if (pending_stats) {
 		ps.rounds++;
 		const uint64_t round_bytes = g_feedback_spent - std::min(g_feedback_spent, round_bytes_before);
@@ -2917,9 +2958,7 @@ void RenderExecutor::ResolveBindlessRequests() {
 			ps.sampled_frame = 0;
 		}
 		ps.sampled_max_frame = std::max(ps.sampled_max_frame, ps.sampled_frame);
-		if (ps.first_seen.size() > 65536) {
-			std::erase_if(ps.first_seen, [&](const auto& e) { return frame > e.second.first + 600u; });
-		}
+		(void)0;
 		const auto now = std::chrono::steady_clock::now();
 		if (now - ps.last_print >= std::chrono::seconds(5)) {
 			ps.last_print = now;
