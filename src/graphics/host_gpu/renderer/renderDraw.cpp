@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/renderDraw.h"
+#include "graphics/host_gpu/renderer/wolverineHudless.h"
 #include "graphics/host_gpu/renderer/drawPipe.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
@@ -71,6 +72,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_set>
+#include <mutex>
 #include <bit>
 #include <cinttypes>
 #include <cmath>
@@ -3337,6 +3339,37 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		LogMeshNear(Sync::GuestFlipCount(), vs.gs_user_sgpr.value, vs.gs_user_sgpr.count, draw.index_count,
 		            draw.first_instance, state.vertex_info[0].stage.program->shader_hash,
 		            state.ps_active ? state.ps_input_info.stage.program->shader_hash : 0);
+	}
+	// KYTY_UI_DRAW_LOG=1 (diagnostics, off): each new vs/ps pair that draws into the UI layer (the RGBA8 layer the
+	// UI merge reads; before the merge is known, any RGBA8 target >= 1280 wide), once, with the guest flip. A HUD
+	// element that appears late (e.g. the "get up" prompt) shows up as new pairs in the flip it appears.
+	if (static const bool ui_log = [] {
+		    const char* value = std::getenv("KYTY_UI_DRAW_LOG");
+		    return value != nullptr && value[0] == '1';
+	    }();
+	    ui_log && state.color_count > 0 && state.color_info[0].image_id) {
+		const auto&    target  = state.color_info[0].desc.info;
+		const uint64_t ui_addr = WolverineHudless::UiLayerAddress();
+		const bool     on_ui   = ui_addr != 0 ? target.data.address == ui_addr
+		                                      : (target.extent.width >= 1280 &&
+		                                         (target.pixel_format == vk::Format::eR8G8B8A8Unorm ||
+		                                          target.pixel_format == vk::Format::eR8G8B8A8Srgb));
+		if (on_ui) {
+			static std::mutex                   seen_mutex;
+			static std::unordered_set<uint64_t> seen;
+			const uint64_t vs  = vertex_stages.back().stage.program->shader_hash;
+			const uint64_t ps  = state.ps_active ? state.ps_input_info.stage.program->shader_hash : 0;
+			const uint64_t key = vs * 0x9e3779b97f4a7c15ull ^ ps ^ target.data.address;
+			std::lock_guard lock(seen_mutex);
+			if (seen.size() < 4096 && seen.insert(key).second) {
+				std::fprintf(stderr, "[ui-draw] flip=%llu vs=%016llx ps=%016llx target=0x%010llx %ux%u fmt=%d ui=%s %s count=%u\n",
+				             static_cast<unsigned long long>(Sync::GuestFlipCount()),
+				             static_cast<unsigned long long>(vs), static_cast<unsigned long long>(ps),
+				             static_cast<unsigned long long>(target.data.address), target.extent.width,
+				             target.extent.height, static_cast<int>(target.pixel_format), ui_addr != 0 ? "yes" : "guess",
+				             draw.Name(), draw.index_count);
+			}
+		}
 	}
 	// KYTY_LOG_PS_DRAWS=<ps hash> (diagnostics): every draw of that pixel shader, with the guest
 	// flip, its counts, whether the GPU reads its arguments, and the NGG user data slots 16..18

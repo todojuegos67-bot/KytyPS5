@@ -33,6 +33,8 @@ namespace Libs::Graphics::WolverineHudless {
 // CpOpPushMarker / CpOpPopMarker: the game's pass names (only "UIViewComposite" matters).
 void PushMarker(const char* name, uint32_t max_chars);
 void PopMarker();
+// Guest address of the UI layer the merge reads (0 until the merge was seen; needs Wanted()). Diagnostics only.
+[[nodiscard]] uint64_t UiLayerAddress();
 // Renderer, before each compute dispatch while Wanted(), with the dispatch's bound images (descriptors committed,
 // pipeline bound). `dispatch` records the same dispatch again (the HUD-less merge).
 void BeforeDispatch(CommandBuffer& buffer, uint64_t hash, std::span<const ShaderRecompiler::IR::ImageResource> resources,

@@ -49,7 +49,8 @@ std::chrono::steady_clock::time_point g_window {};
 // dispatch that reads one RGBA8 UI layer (>= MinWidth) and writes one of these flip buffers as storage.
 constexpr size_t      MaxFlips = 8;
 std::atomic<uint64_t> g_flips[MaxFlips] {};
-std::atomic<uint64_t> g_merge_hash {0}; // the merge's hash once found (logged once)
+std::atomic<uint64_t> g_merge_hash {0};
+std::atomic<uint64_t> g_ui_address {0}; // the UI layer the merge reads (diagnostics) // the merge's hash once found (logged once)
 
 bool IsFlip(uint64_t address) {
 	if (address == 0) {
@@ -312,6 +313,10 @@ void Transit(CommandRecorder command, VulkanImage& image, vk::ImageLayout layout
 	image.state = {stage, access, layout};
 }
 
+uint64_t UiLayerAddress() {
+	return g_ui_address.load(std::memory_order_relaxed);
+}
+
 void BeforeDispatch(CommandBuffer& buffer, uint64_t hash, std::span<const ShaderRecompiler::IR::ImageResource> resources,
                     std::span<const TextureBinding> images, const std::function<void()>& dispatch) {
 	if (t_in_merge || resources.size() != images.size()) {
@@ -378,6 +383,9 @@ void BeforeDispatch(CommandBuffer& buffer, uint64_t hash, std::span<const Shader
 			     info.extent.width, info.extent.height, static_cast<int>(info.pixel_format),
 			     resources[i].written ? "written" : "read");
 		}
+	}
+	if (uis == 1) {
+		g_ui_address.store(ui->desc.info.data.address, std::memory_order_relaxed);
 	}
 	if (uis != 1 || flips != 1) {
 		return; // not the merge as expected: leave it alone (no HUD-less this frame)
