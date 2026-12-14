@@ -3989,6 +3989,219 @@ static bool RunBreakThenDispatch(const uint32_t* p, const uint32_t* end) {
 static void ScanRunUpcoming(CommandProcessor& cp, const uint32_t* packet, const uint32_t* end,
                             std::vector<DispatchRunIndirect>& upcoming);
 
+// KYTY_OPT_SCAN=1 (off by default; 2: verify, scans always and compares). Each thread-dimension
+// DISPATCH_INDIRECT without converted counts decoded the rest of its run (ScanRunUpcoming): when
+// the run's counts are not converted on this thread, every member of a run re-decoded the same
+// packets (O(n^2) per run). The run's first decode is kept (per command-processor thread) and the
+// later members of the same run take their suffix of it. Only reused while the run continues
+// (nothing but SET_SH_REG / markers executed since, so the command buffer and the indirect args
+// base are the same), for the same end of buffer and base, and never when the decode was cut at
+// its 1024-entry limit. Locals are exact: each entry keeps where its thread counts were set, and a
+// suffix starting later sees only the SET_SH_REGs after its own first packet.
+static int OptScanMode() {
+	static const int mode = [] {
+		const char* value = std::getenv("KYTY_OPT_SCAN");
+		return value == nullptr ? 0 : (value[0] == '1' ? 1 : (value[0] == '2' ? 2 : 0));
+	}();
+	return mode;
+}
+
+struct OptScanEntry {
+	DispatchRunIndirect             e;
+	std::array<const uint32_t*, 3> set_at {}; // the SET_SH_REG that gave e.local[i] (nullptr: 0)
+};
+
+struct OptScanCache {
+	const uint32_t*           first = nullptr;
+	const uint32_t*           end   = nullptr;
+	uint64_t                  run_id = 0; // the run (t_opt_scan_run_id) the decode belongs to
+	uint64_t                  base  = 0;
+	bool                      valid = false;
+	std::vector<OptScanEntry> entries;
+};
+
+// Changes at every dispatch that starts a run on this thread: a decode is used only by its run.
+thread_local uint64_t t_opt_scan_run_id = 0;
+
+static std::atomic<uint64_t> g_opt_scan_total {0}, g_opt_scan_hits {0}, g_opt_scan_mismatch {0},
+    g_opt_scan_real_ns {0}, g_opt_scan_real_n {0}, g_opt_scan_hit_ns {0};
+
+// The run decode with where each local was set (the same walk as ScanRunUpcoming).
+static void OptScanDecode(CommandProcessor& cp, const uint32_t* packet, const uint32_t* end,
+                          OptScanCache& cache) {
+	cache.entries.clear();
+	cache.first = packet;
+	cache.end   = end;
+	cache.base  = cp.GetDispatchIndirectArgsBaseAddress();
+	cache.run_id = t_opt_scan_run_id;
+	std::array<uint32_t, 3>        local {0, 0, 0};
+	std::array<const uint32_t*, 3> set_at {nullptr, nullptr, nullptr};
+	bool                           cut = false;
+	for (const uint32_t* p = packet; p != nullptr;) {
+		if (cache.entries.size() >= 1024) {
+			cut = true;
+			break;
+		}
+		const uint32_t header = p[0] & ~1u;
+		if (((header >> 8u) & 0xffu) == Pm4::IT_DISPATCH_INDIRECT) {
+			uint64_t args = 0;
+			uint32_t mode = 0;
+			if (header == 0xc0021600u) {
+				args = p[1] | (static_cast<uint64_t>(p[2]) << 32u);
+				mode = p[3];
+			} else if (header == 0xc0011600u) {
+				if (cache.base == 0) break;
+				args = cache.base + p[1];
+				mode = p[2];
+			} else {
+				break;
+			}
+			if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0 && args != 0 &&
+			    (args & 3u) == 0) {
+				cache.entries.push_back({{p, args, local}, set_at});
+			}
+		}
+		// NextRunDispatch with the locals, noting the packet of each set.
+		const uint32_t* q    = p + KYTY_PM4_LEN(header);
+		const uint32_t* next = nullptr;
+		while (q < end) {
+			const uint32_t h = q[0];
+			if (h == 0x80000000u) {
+				q++;
+				continue;
+			}
+			if ((h >> 30u) != 3u || (h & 1u) != 0) break;
+			const uint32_t op  = (h >> 8u) & 0xffu;
+			const uint32_t len = KYTY_PM4_LEN(h);
+			if (len < 2 || len > static_cast<uint64_t>(end - q)) break;
+			if (op == Pm4::IT_DISPATCH_DIRECT || op == Pm4::IT_DISPATCH_INDIRECT) {
+				next = q;
+				break;
+			}
+			if (op == Pm4::IT_SET_SH_REG) {
+				const uint32_t reg = q[1] & 0xffffu;
+				for (uint32_t i = 0; i + 2 < len; i++) {
+					const uint32_t r = reg + i;
+					if (r >= 0x207u && r <= 0x209u) {
+						local[r - 0x207u]  = std::max(q[2 + i], 1u);
+						set_at[r - 0x207u] = q;
+					}
+				}
+				q += len;
+				continue;
+			}
+			if (op == Pm4::IT_NOP) {
+				const auto r = KYTY_PM4_R(h);
+				if (r == Pm4::R_ZERO || r == Pm4::R_PUSH_MARKER || r == Pm4::R_POP_MARKER) {
+					q += len;
+					continue;
+				}
+			}
+			break;
+		}
+		p = next;
+	}
+	cache.valid = !cut;
+}
+
+static void OptScanLogIfDue() {
+	static std::atomic<int64_t> last_ms {0};
+	const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+	                        std::chrono::steady_clock::now().time_since_epoch())
+	                        .count();
+	int64_t prev = last_ms.load(std::memory_order_relaxed);
+	if (prev == 0) {
+		last_ms.compare_exchange_strong(prev, now);
+		return;
+	}
+	if (now - prev < 5000 || !last_ms.compare_exchange_strong(prev, now)) return;
+	const double   s     = static_cast<double>(now - prev) / 1000.0;
+	const uint64_t total = g_opt_scan_total.exchange(0);
+	const uint64_t hits  = g_opt_scan_hits.exchange(0);
+	const uint64_t real_ns = g_opt_scan_real_ns.exchange(0);
+	const uint64_t real_n  = g_opt_scan_real_n.exchange(0);
+	const uint64_t hit_ns  = g_opt_scan_hit_ns.exchange(0);
+	const double   avg_real = real_n != 0 ? static_cast<double>(real_ns) / static_cast<double>(real_n) : 0.0;
+	const double   saved_ms = (avg_real * static_cast<double>(hits) - static_cast<double>(hit_ns)) / 1e6;
+	std::fprintf(stderr,
+	             "[opt-scan] mode %d: run decodes skipped %llu of %llu (%.0f%%) | real decode %.2f us "
+	             "avg | saved %.2f ms/s | verify mismatches %llu\n",
+	             OptScanMode(), static_cast<unsigned long long>(hits),
+	             static_cast<unsigned long long>(total),
+	             total != 0 ? 100.0 * static_cast<double>(hits) / static_cast<double>(total) : 0.0,
+	             avg_real / 1000.0, saved_ms / s,
+	             static_cast<unsigned long long>(g_opt_scan_mismatch.load()));
+}
+
+static void ScanRunUpcomingCached(CommandProcessor& cp, bool continues, const uint32_t* packet,
+                                  const uint32_t* end, std::vector<DispatchRunIndirect>& upcoming) {
+	const int mode = OptScanMode();
+	if (mode == 0) {
+		ScanRunUpcoming(cp, packet, end, upcoming);
+		return;
+	}
+	thread_local OptScanCache cache;
+	g_opt_scan_total.fetch_add(1, std::memory_order_relaxed);
+	const auto t0 = std::chrono::steady_clock::now();
+	// The suffix of the kept decode that starts at this packet, if it may be used.
+	size_t from = SIZE_MAX;
+	if (continues && cache.valid && cache.run_id == t_opt_scan_run_id && cache.end == end &&
+	    packet > cache.first &&
+	    cache.base == cp.GetDispatchIndirectArgsBaseAddress()) {
+		for (size_t i = 0; i < cache.entries.size(); i++) {
+			if (cache.entries[i].e.packet == packet) {
+				from = i;
+				break;
+			}
+			if (cache.entries[i].e.packet > packet) break;
+		}
+	}
+	if (from == SIZE_MAX) {
+		OptScanDecode(cp, packet, end, cache);
+		from = 0;
+		upcoming.clear();
+		for (const auto& c: cache.entries) upcoming.push_back(c.e);
+		const auto ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                                          std::chrono::steady_clock::now() - t0)
+		                                          .count());
+		g_opt_scan_real_ns.fetch_add(ns, std::memory_order_relaxed);
+		g_opt_scan_real_n.fetch_add(1, std::memory_order_relaxed);
+	} else {
+		upcoming.clear();
+		for (size_t i = from; i < cache.entries.size(); i++) {
+			auto e = cache.entries[i].e;
+			for (uint32_t c = 0; c < 3; c++) {
+				const uint32_t* at = cache.entries[i].set_at[c];
+				if (at == nullptr || at < packet) e.local[c] = 0;
+			}
+			upcoming.push_back(e);
+		}
+		g_opt_scan_hits.fetch_add(1, std::memory_order_relaxed);
+		g_opt_scan_hit_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                                                      std::chrono::steady_clock::now() - t0)
+		                                                      .count()),
+		                            std::memory_order_relaxed);
+	}
+	if (mode == 2) {
+		// Verify: the real scan decides; any difference is counted.
+		std::vector<DispatchRunIndirect> real;
+		ScanRunUpcoming(cp, packet, end, real);
+		bool same = real.size() == upcoming.size();
+		for (size_t i = 0; same && i < real.size(); i++) {
+			same = real[i].packet == upcoming[i].packet && real[i].args == upcoming[i].args &&
+			       real[i].local == upcoming[i].local;
+		}
+		if (!same) {
+			if (g_opt_scan_mismatch.fetch_add(1) < 8) {
+				std::fprintf(stderr, "[opt-scan] MISMATCH packet %p: cached %zu entries, real %zu\n",
+				             static_cast<const void*>(packet), upcoming.size(), real.size());
+			}
+			upcoming = std::move(real);
+		}
+	}
+	OptScanLogIfDue();
+}
+
 // packet, end: the dispatch packet and the end of its command buffer (nullptr: unknown).
 static void PrepareDispatchRun(CommandProcessor& cp, bool indirect, const uint32_t* packet,
                                const uint32_t* end) {
@@ -4008,6 +4221,7 @@ static void PrepareDispatchRun(CommandProcessor& cp, bool indirect, const uint32
 	}
 	run.packet             = packet;
 	run.continues          = packet == g_run_expected_next;
+	if (!run.continues) t_opt_scan_run_id++; // KYTY_OPT_SCAN: decodes of earlier runs are not used
 	if (reasons && !run.continues) {
 		run.why = g_run_expected_next != nullptr ? static_cast<uint32_t>(BarrierReason::WhyMismatch)
 		                                         : g_run_last_stop;
@@ -4138,7 +4352,7 @@ static void PrepareDispatchRun(CommandProcessor& cp, bool indirect, const uint32
 		return;
 	}
 	if (prep != nullptr) RunPrep::Add(RunPrep::Counter::UpcomingMiss);
-	ScanRunUpcoming(cp, packet, end, run.upcoming);
+	ScanRunUpcomingCached(cp, run.continues, packet, end, run.upcoming);
 }
 
 static void ScanRunUpcoming(CommandProcessor& cp, const uint32_t* packet, const uint32_t* end,

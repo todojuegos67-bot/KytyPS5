@@ -1,6 +1,8 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "common/systemInfo.h"
 #include "graphics/host_gpu/timeline.h"
+#include "graphics/host_gpu/regionDefinitions.h"
+#include <array>
 #include "common/floorStats.h"
 #include "common/fpsLog.h"
 
@@ -355,6 +357,32 @@ std::pair<uint64_t, uint64_t> RingRangeFromEnv() {
 	return r;
 }
 const std::pair<uint64_t, uint64_t> g_ring_range = RingRangeFromEnv();
+// KYTY_PROTECT_REPEAT_GRANULE_KB (default 64, 0 = off, power of two >= 4 KB): outside the ring, a
+// CPU write fault in a granule that already faulted in an earlier presented frame (a buffer the
+// game rewrites every frame) takes the whole granule as CPU-written, as the ring granule does.
+// [protect-origen] / medir-gpu (13/12): 80k write faults/s, 58k cpu-dirty host calls/s from
+// fault handlers (92 ms/s) at 2.7 pages a call, 89-93 % of the GPU thread's re-arms on pages
+// armed >= 5 times; besides the ring: game+3ee1f8b/3ee1fa4/3ee1f97 ~16k/s in 0x118f92c000+36.7 MB,
+// game+40fe7e5/40e45e7/40e2e91 ~12k/s in 0x11f1fe6000+8.7 MB, game+3edab5a/3ee9558 ~4k/s. The
+// first fault of a granule (one-off writes, loads) still takes one page; a granule with
+// GPU-written bytes keeps the single page. Extra pages only become CPU-dirty (uploaded and
+// re-armed later in one ranged call): writes are never missed.
+uint64_t RepeatGranuleFromEnv() {
+	const char*    value = std::getenv("KYTY_PROTECT_REPEAT_GRANULE_KB");
+	const uint64_t bytes = (value != nullptr ? std::strtoull(value, nullptr, 10) : 64) << 10u;
+	return bytes >= 4096 && (bytes & (bytes - 1)) == 0 ? bytes : 0;
+}
+const uint64_t g_repeat_granule = RepeatGranuleFromEnv();
+// Last fault per granule (direct-mapped by granule index): (granule index << 20) | frame (20 bits).
+constexpr size_t                                          REPEAT_SLOTS = 1u << 16u;
+std::array<std::atomic<uint64_t>, REPEAT_SLOTS>           g_repeat_slots {};
+bool RepeatFaultGranule(uint64_t fault_vaddr, uint64_t frame) noexcept {
+	const uint64_t index = fault_vaddr / g_repeat_granule;
+	const uint64_t slot  = (index ^ (index >> 16u)) & (REPEAT_SLOTS - 1);
+	const uint64_t now   = (index << 20u) | (frame & 0xfffffu);
+	const uint64_t seen  = g_repeat_slots[slot].exchange(now, std::memory_order_relaxed);
+	return (seen >> 20u) == index && (seen & 0xfffffu) != (frame & 0xfffffu);
+}
 } // namespace
 
 bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept {
@@ -401,12 +429,26 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 		    fault_vaddr < g_ring_range.second) {
 			granule = g_ring_granule;
 		}
+		bool repeat = false;
+		if (granule == 0 && g_repeat_granule != 0 &&
+		    RepeatFaultGranule(fault_vaddr, GetGraphics().presented_frames.load(std::memory_order_relaxed))) {
+			granule = g_repeat_granule;
+			repeat  = true;
+		}
 		if (granule != 0) {
 			const uint64_t base = fault_vaddr & ~(granule - 1);
 			if (IsMapped(base, granule) && !m_buffer_cache.IsRegionGpuModified(base, granule)) {
 				vaddr = base;
 				size  = granule;
 			}
+		}
+		if (size > TRACKER_PAGE_SIZE) {
+			g_fault_widened.fetch_add(1, std::memory_order_relaxed);
+			if (repeat) {
+				g_fault_widened_pages.fetch_add(size / TRACKER_PAGE_SIZE - 1, std::memory_order_relaxed);
+			}
+		} else {
+			g_fault_single.fetch_add(1, std::memory_order_relaxed);
 		}
 		m_buffer_cache.InvalidateMemory(vaddr, size);
 		m_texture_cache.InvalidateMemory(fault_vaddr, fault_size);

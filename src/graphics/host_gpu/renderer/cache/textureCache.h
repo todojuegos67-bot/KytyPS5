@@ -103,6 +103,12 @@ public:
 	[[nodiscard]] bool IsMetaCleared(uint64_t address, uint32_t slice);
 	[[nodiscard]] bool ClearMeta(uint64_t address);
 	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
+	// KYTY_OPT_DISPATCH (renderCompute.cpp): the metadata address set without the lock. The count
+	// and the generation change, under m_lock, with every insert or erase of m_surface_metas.
+	[[nodiscard]] size_t   MetaCount() const noexcept { return m_meta_count.load(std::memory_order_acquire); }
+	[[nodiscard]] uint64_t MetaGeneration() const noexcept {
+		return m_meta_generation.load(std::memory_order_acquire);
+	}
 
 	void UnmapMemory(uint64_t address, uint64_t size);
 	void ProcessDownloadImages();
@@ -384,6 +390,12 @@ private:
 	std::unordered_set<ImageId>                       m_download_images;
 	std::unordered_set<ImageId>                       m_bindless_evictable;
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
+	std::atomic<size_t>                               m_meta_count {0};
+	std::atomic<uint64_t>                             m_meta_generation {0};
+	void NoteMetaSetChanged() noexcept {
+		m_meta_count.store(m_surface_metas.size(), std::memory_order_release);
+		m_meta_generation.fetch_add(1, std::memory_order_acq_rel);
+	}
 	uint64_t                                          m_total_used_memory  = 0;
 	uint64_t                                          m_trigger_gc_memory  = 0;
 	uint64_t                                          m_pressure_gc_memory = 1536ull * 1024 * 1024;

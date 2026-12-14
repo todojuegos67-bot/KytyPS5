@@ -1526,15 +1526,16 @@ bool SkipShaderRequested(uint64_t shader_hash) {
 
 void DumpShaderSpirv(const char* stage_name, uint64_t shader_hash,
                      const std::vector<uint32_t>& spirv) {
-	// KYTY_DUMP_SPIRV_HASHES="hash,hash,...": dump these shaders' SPIR-V without the full
-	// graphics debug dump.
+	// KYTY_DUMP_SPIRV_HASHES="hash,hash,..." (or "*"): dump these shaders' SPIR-V without the
+	// full graphics debug dump.
 	static const std::string requested = [] {
 		const char* value = std::getenv("KYTY_DUMP_SPIRV_HASHES");
 		return value != nullptr ? std::string(value) : std::string();
 	}();
+	// "*": every shader.
 	if (!Config::GraphicsDebugDumpEnabled() &&
-	    (requested.empty() ||
-	     requested.find(fmt::format("{:016x}", shader_hash)) == std::string::npos)) {
+	    (requested.empty() || (requested != "*" &&
+	                           requested.find(fmt::format("{:016x}", shader_hash)) == std::string::npos))) {
 		return;
 	}
 	static std::atomic_int id = 0;
@@ -3919,9 +3920,11 @@ struct PipelineCache::ProgramCache {
 			static const char*                  dump_folder = std::getenv("KYTY_DUMP_GAVE_UP");
 			static std::mutex                   dump_mutex;
 			static std::unordered_set<uint64_t> dumped;
+			// "*": every shader (diagnostics: dump a whole scene to find the one that is wrong).
 			if (dump_folder != nullptr && !params.code.empty() &&
-			    std::string_view(dump_list).find(fmt::format("{:016x}", params.hash)) !=
-			        std::string_view::npos) {
+			    (std::string_view(dump_list) == "*" ||
+			     std::string_view(dump_list).find(fmt::format("{:016x}", params.hash)) !=
+			         std::string_view::npos)) {
 				std::scoped_lock dump_lock(dump_mutex);
 				if (dumped.insert(params.hash).second) {
 					const auto path = fmt::format("{}/{}_{:016x}.bin", dump_folder, StageLabel(stage),

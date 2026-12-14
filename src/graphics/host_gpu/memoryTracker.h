@@ -16,6 +16,7 @@
 #include <source_location>
 #include <span>
 #include <cstdlib>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <type_traits>
@@ -197,6 +198,29 @@ public:
 				func(begin, finish - begin);
 			}
 		}
+	}
+	// KYTY_OPT_SYNCMAP: appends to `out` the CPU-dirty page runs of [vaddr, vaddr + size), which
+	// lies inside one region (the BDA walk's touched region), read under the region lock without
+	// clearing anything. Returns false when the region does not exist.
+	bool CollectCpuDirtyRuns(uint64_t vaddr, uint64_t size,
+	                         std::vector<std::pair<uint64_t, uint64_t>>& out) {
+		if (size == 0) {
+			return true;
+		}
+		auto* manager = m_regions[vaddr / TRACKER_REGION_SIZE].load(std::memory_order_acquire);
+		if (manager == nullptr) {
+			return false;
+		}
+		std::scoped_lock lock(manager->lock);
+		manager->template ForEachModifiedRange<DirtySource::Cpu, false>(
+		    vaddr, size, [&](uint64_t address, uint64_t bytes) {
+			    const uint64_t begin = std::max(address, vaddr);
+			    const uint64_t end   = std::min(address + bytes, vaddr + size);
+			    if (begin < end) {
+				    out.emplace_back(begin, end);
+			    }
+		    });
+		return true;
 	}
 	// Removes protection from a range and flushes GPU-owned data when required.
 	template <typename Flush>
@@ -380,6 +404,27 @@ public:
 			for (const auto& [region, manager]: managers) {
 				(void)region;
 				manager->template ApplyStateProtection<DirtySource::Gpu, true>();
+			}
+			// KYTY_OPT_DISPATCH_VERIFY=1: each region ends with the protection its bits ask for,
+			// which is what a ChangeState per span leaves (UpdateProtection works by difference).
+			static const bool verify = [] {
+				const char* value = std::getenv("KYTY_OPT_DISPATCH_VERIFY");
+				return value != nullptr && value[0] == '1';
+			}();
+			if (verify) {
+				static std::atomic<uint64_t> checked {0}, different {0};
+				for (const auto& [region, manager]: managers) {
+					checked.fetch_add(1, std::memory_order_relaxed);
+					if (!manager->ProtectionMatchesBits() &&
+					    different.fetch_add(1, std::memory_order_relaxed) < 32) {
+						std::fprintf(stderr, "[opt-dispatch-verify] upload batch: region %llu protection differs from its bits\n",
+						             static_cast<unsigned long long>(region));
+					}
+				}
+				if ((checked.load(std::memory_order_relaxed) & 0xffffu) == 0) {
+					std::fprintf(stderr, "[opt-dispatch] upload batch protection: %llu regions checked, %llu different\n",
+					             static_cast<unsigned long long>(checked.load()), static_cast<unsigned long long>(different.load()));
+				}
 			}
 		} else {
 			for (const auto& piece: pieces) {

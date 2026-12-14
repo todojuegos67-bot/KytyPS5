@@ -259,6 +259,17 @@ public:
 	// a new resolution takes a new slot. True when the image has no reference left, so it need
 	// not stay pinned in the texture cache.
 	[[nodiscard]] bool ReleaseKey(Heap& heap, uint32_t key);
+	// Re-settle sin placeholder (KYTY_BINDLESS_KEEP_OLD, por defecto): quita la clave de su imagen y
+	// slot como ReleaseKey, pero la traduccion sigue apuntando al slot viejo (vista buena) hasta que
+	// se publique la nueva. Devuelve la entrada vieja; el llamador la retira con RetireEntry o
+	// RetireEntryAfterPublish.
+	[[nodiscard]] uint32_t DetachKey(Heap& heap, uint32_t key);
+	[[nodiscard]] bool     HasImageReference(ImageId id) const;
+	void                   RetireEntry(const Heap& heap, uint32_t entry);
+	// El slot viejo se retira cuando la GPU ha pasado el tick en que se publico la entrada nueva y
+	// luego todo lo grabado hasta esa publicacion (ningun dibujo lo lee ya).
+	void                   RetireEntryAfterPublish(const Heap& heap, uint32_t entry);
+	[[nodiscard]] uint64_t LingeringSlots() const { return m_lingering.size(); }
 
 	// A guest sampler heap as one kind of use samples it: a region of the sampler array that
 	// mirrors its S# records, key for key. Uses differ in whether the depth-compare function is
@@ -421,6 +432,13 @@ private:
 	// finished the current tick (RetireSlot). Slots waiting for that, as binding << 32 | slot.
 	void                                RetireSlot(uint32_t binding, uint32_t slot);
 	std::unordered_map<uint64_t, bool>  m_retiring;
+	struct LingeringSlot {
+		uint32_t binding = 0, slot = 0;
+		uint64_t tick    = 0;     // tick grabandose cuando se encolo la entrada nueva
+		bool     published = false;
+	};
+	std::vector<LingeringSlot> m_lingering;
+	void                       ProcessLingering();
 	// v122 sweep (RecordSlotSweep).
 	vk::DescriptorSetLayout m_sweep_set_layout      = nullptr;
 	vk::PipelineLayout      m_sweep_pipeline_layout = nullptr;
