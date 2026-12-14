@@ -77,6 +77,52 @@ static const char* Check(const Spec::State& state, size_t index) {
 namespace CorteTex {
 inline std::atomic<uint64_t> g_stops {0};
 } // namespace CorteTex
+// (copia-orden, 12-14) Las copias de memoria del juego que un trabajador apunto para hacerlas en la CPU en su entrega
+// (BufferCache::CopyBuffer con Spec::Current(): origen y destino sin escritura de GPU vista EN LA TRADUCCION, que va por
+// delante de las otras colas). En la entrega (Speculation::After, hilo de render, en orden) se mira otra vez lo que el
+// camino en orden miraria en ese mismo punto; si la GPU ya tiene el origen/destino la copia va por la GPU. Linea
+// [copia-orden] cada 5 s (computo/grafica: CPU, re-decididas a GPU; y la primera re-decidida con sus direcciones).
+namespace CopiaOrden {
+inline std::atomic<uint64_t> g_n[2][2] {}; // [compute][gpu]
+static bool On() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_COPIA_ORDEN");
+		const bool  r = !(v != nullptr && v[0] == '0');
+		std::printf("[copia-orden] KYTY_COPIA_ORDEN=%d: las copias CPU de los trabajadores se re-deciden en su entrega con la "
+		            "regla del camino en orden (GPU si la GPU tiene ya origen/destino)\n", r ? 1 : 0);
+		std::fflush(stdout);
+		return r;
+	}();
+	return on;
+}
+template <typename B, typename T>
+static bool NeedsGpu(B& buffers, T& textures, uint64_t dst, uint64_t src, uint64_t size) {
+	if (size == 0 || (src < dst + size && dst < src + size)) return false; // (solapadas: la GPU no puede; como antes)
+	return buffers.IsRegionGpuModified(dst, size) || buffers.IsRegionGpuModified(src, size) ||
+	       static_cast<bool>(textures.FindImageFromRange(src, size));
+}
+static void Note(bool compute, bool gpu, uint64_t dst, uint64_t src, uint64_t size) {
+	g_n[compute ? 1 : 0][gpu ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+	static std::atomic<uint32_t> first {0};
+	if (gpu && first.fetch_add(1, std::memory_order_relaxed) < 8) {
+		std::printf("[copia-orden] re-decidida a GPU (%s): dst 0x%llx src 0x%llx %llu bytes\n", compute ? "ACB" : "DCB",
+		            static_cast<unsigned long long>(dst), static_cast<unsigned long long>(src), static_cast<unsigned long long>(size));
+		std::fflush(stdout);
+	}
+	static std::atomic<uint64_t> last {0};
+	const uint64_t now  = Speculation::NowNs();
+	uint64_t       prev = last.load(std::memory_order_relaxed);
+	if (prev == 0) return void(last.store(now, std::memory_order_relaxed));
+	if (now - prev < 5000000000ull || !last.compare_exchange_strong(prev, now)) return;
+	uint64_t n[2][2];
+	for (int c = 0; c < 2; ++c)
+		for (int g = 0; g < 2; ++g) n[c][g] = g_n[c][g].exchange(0, std::memory_order_relaxed);
+	std::printf("[copia-orden] 5 s: ACB copias CPU %llu, re-decididas a GPU %llu | DCB copias CPU %llu, re-decididas a GPU %llu\n",
+	            static_cast<unsigned long long>(n[1][0]), static_cast<unsigned long long>(n[1][1]),
+	            static_cast<unsigned long long>(n[0][0]), static_cast<unsigned long long>(n[0][1]));
+	std::fflush(stdout);
+}
+} // namespace CopiaOrden
 
 uint64_t Speculation::NowNs() noexcept {
 	return static_cast<uint64_t>(
@@ -1943,7 +1989,20 @@ void Speculation::After(Result& result, size_t index) {
 	for (size_t i = from.writes; i < to.writes; ++i) {
 		const auto& write = state.writes[i];
 		if (write.copy) {
-			buffers.CopyGuestMemory(write.address, write.value, write.size);
+			// (copia-orden, KYTY_COPIA_ORDEN=0 lo apaga) La copia que el trabajador decidio hacer en la CPU (CopyBuffer: ni
+			// origen ni destino escritos por la GPU EN SU TRADUCCION) se decide otra vez aqui, en su punto de orden, con la
+			// regla del camino en orden: si AHORA la GPU tiene el origen o el destino (o hay imagen sobre el origen), la copia
+			// va por la GPU detras del trabajo ya entregado (+ su instantanea de vuelta, como CopyLinear), no con un memcpy
+			// de los bytes viejos de la memoria del juego (que ademas deja el destino en manos de la CPU: nadie lo descarga).
+			if (CopiaOrden::On() && CopiaOrden::NeedsGpu(buffers, textures, write.address, write.value, write.size)) {
+				RenderLockGuard lock(m_renderer.GetMutex());
+				buffers.CopyBuffer(write.address, write.value, write.size, false, false);
+				buffers.ScheduleCopyFeedback(write.address, write.size);
+				CopiaOrden::Note(m_compute, true, write.address, write.value, write.size);
+			} else {
+				buffers.CopyGuestMemory(write.address, write.value, write.size);
+				CopiaOrden::Note(m_compute, false, write.address, write.value, write.size);
+			}
 		} else {
 			std::memcpy(reinterpret_cast<void*>(write.address), &write.value, write.size);
 			// (A speculation translated after it that read memory there before: Spec::EffectsLog.)
