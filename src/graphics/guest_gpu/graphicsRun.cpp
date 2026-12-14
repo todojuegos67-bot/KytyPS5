@@ -2313,18 +2313,20 @@ void GuestGpu::ThreadRun(void* data) {
 	// Kyty.Acb2, sin barreras ni huecos retenidos: se entregan en su turno, el orden de un solo hilo). Ranuras de traductor
 	// tras los trabajadores de la cola grafica y su verificador; la 7 es de la sombra de tej (solo si esta apagada).
 	if (CorteAcb::Wanted()) {
-		if (gpu->m_speculation != nullptr && Corte::ParOn() && Envio2::Mode() == 0 && !ParQueues::On()) {
+		if (gpu->m_speculation != nullptr && Envio2::Mode() == 0 && !ParQueues::On()) { // (corte-acb-m4: sin KYTY_CORTE_PAR)
 			gpu->m_m4c_on       = true;
 			gpu->m_m4c_slot     = gpu->m_speculation->FreeTranslatorSlot();
 			gpu->m_m4c_slot_end = Tej::Mode() != 0 ? 7u : 8u;
-			std::printf("[corte-acb3] KYTY_CORTE_ACB: ACB por el modo 4 de KYTY_CORTE_PAR (pasada de estado al encolar, trabajador "
+			std::printf("[corte-acb3] KYTY_CORTE_ACB: ACB por el modo 4 (%s) (pasada de estado al encolar, trabajador "
 			            "por cola de computo en las ranuras %u-%u, entrega en su turno con la re-validacion del modo 4; %s; "
 			            "verificacion %s)\n",
-			            gpu->m_m4c_slot, gpu->m_m4c_slot_end - 1,
+			            Corte::ParOn() ? "con KYTY_CORTE_PAR" : "solo, sin KYTY_CORTE_PAR", gpu->m_m4c_slot, gpu->m_m4c_slot_end - 1,
 			            CorteAcb::AbConfigured() ? "en vivo en las ventanas KYTY_CORTE_ACB_AB=1" : "siempre",
-			            Corte::VerificaEnv() || Corte::VerificaAb() ? "la del modo 4 (KYTY_CORTE_VERIFICA)" : "apagada");
+			            Corte::VerificaEnv() || Corte::VerificaAb() || ParRender::VerificaPedida()
+			                ? "la del modo 4 (KYTY_PAR_VERIFICA / KYTY_CORTE_VERIFICA)"
+			                : "apagada");
 		} else {
-			std::printf("[corte-acb3] APAGADO: necesita KYTY_CORTE_PAR=1 con el modo 4, sin KYTY_ENVIO2/3/TRADUCCION_MT ni "
+			std::printf("[corte-acb3] APAGADO: necesita el modo 4 (KYTY_PAR_RENDER=N), sin KYTY_ENVIO2/3/TRADUCCION_MT ni "
 			            "KYTY_PAR_QUEUES\n");
 		}
 		std::fflush(stdout);

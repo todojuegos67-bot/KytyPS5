@@ -46,7 +46,16 @@ namespace Libs::Graphics {
 // (corte-limpias / corte-tex, 12-14) Commit checks of what a worker read too early; [corte-limpias] line in Report.
 namespace CorteLimpias {
 inline std::atomic<uint64_t> g_checked {0}, g_stops {0}, g_ns {0};
+// (corte-acb-m4) KYTY_CORTE_LIMPIAS=0: sin la comprobacion (solo para medir su coste; encendida por defecto).
+static bool On() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_CORTE_LIMPIAS");
+		return !(v != nullptr && v[0] == '0');
+	}();
+	return on;
+}
 static const char* Check(const Spec::State& state, size_t index) {
+	if (!On()) return nullptr;
 	const size_t from = index == 0 ? 0 : state.closed[index - 1].end.clean_vals;
 	const size_t to   = std::min(state.closed[index].end.clean_vals, state.clean_vals.size());
 	if (from >= to) return nullptr;
@@ -1505,8 +1514,9 @@ Speculation::Progress Speculation::CommitSegments(Result& result, CommandProcess
 		{
 			const auto  rfrom = index == 0 ? size_t {0} : state.closed[index - 1].end.ring_copies;
 			const auto  rto   = state.closed[index].end.ring_copies;
-			const auto  rt0   = rfrom < rto ? NowNs() : 0;
-			t_ring_refreshed  = CorteAnillo::Refresh(state.ring_copies, rfrom, rto);
+			const bool  ron   = CorteAnillo::On(); // (corte-acb-m4: KYTY_CORTE_ANILLO=0, medida)
+			const auto  rt0   = ron && rfrom < rto ? NowNs() : 0;
+			t_ring_refreshed  = ron ? CorteAnillo::Refresh(state.ring_copies, rfrom, rto) : 0;
 			if (rt0 != 0) CorteAnillo::g_ns.fetch_add(NowNs() - rt0, std::memory_order_relaxed);
 		}
 		// (par-verifica, solo medida) El segmento que se va a entregar (paso todas las comprobaciones), traducido otra vez
@@ -2277,10 +2287,10 @@ void Speculation::Report() {
 		const auto t = [](std::atomic<uint64_t>& a) { return static_cast<double>(a.exchange(0, std::memory_order_relaxed)); };
 		const double no = t(CorteAnillo::g_noted), ch = t(CorteAnillo::g_checked), rf = t(CorteAnillo::g_refreshed),
 		             by = t(CorteAnillo::g_refreshed_bytes), sg = t(CorteAnillo::g_segs), ns = t(CorteAnillo::g_ns);
-		std::printf("[corte-anillo] por fotograma: copias de memoria del juego al anillo hechas por los trabajadores %.1f, "
+		std::printf("[corte-anillo] %s; por fotograma: copias de memoria del juego al anillo hechas por los trabajadores %.1f, "
 		            "revisadas en la entrega %.1f, RECOPIADAS porque la CPU las cambio tras traducir %.2f (%.1f KB, en %.2f "
 		            "segmentos) = destellos evitados; coste en el hilo de render %.3f ms; repetidas leidas una vez (velo) %.1f\n",
-		            no / frames, ch / frames, rf / frames, by / frames / 1024.0, sg / frames, ns / frames / 1e6,
+		            CorteAnillo::On() ? "PUESTO" : "APAGADO (KYTY_CORTE_ANILLO=0, solo medida)", no / frames, ch / frames, rf / frames, by / frames / 1024.0, sg / frames, ns / frames / 1e6,
 		            t(CorteAnillo::g_dups) / frames);
 	}
 	if (Corte::ParOn() && !m_compute) Velo::Report(frames); // (velo)
@@ -2288,11 +2298,11 @@ void Speculation::Report() {
 		const auto t = [](std::atomic<uint64_t>& a) { return static_cast<double>(a.exchange(0, std::memory_order_relaxed)); };
 		const double ch = t(CorteLimpias::g_checked), st = t(CorteLimpias::g_stops), ns = t(CorteLimpias::g_ns),
 		             tx = t(CorteTex::g_stops);
-		std::printf("[corte-limpias] por fotograma: lecturas de CPU de los trabajadores (descriptores, datos de usuario, "
+		std::printf("[corte-limpias] %s; por fotograma: lecturas de CPU de los trabajadores (descriptores, datos de usuario, "
 		            "tablas) revisadas en la entrega %.1f, CAMBIADAS por la CPU tras traducir -> re-traduccion %.2f; texturas "
 		            "ensuciadas por la CPU tras traducir -> re-traduccion %.2f = destellos evitados; coste en el hilo de render "
 		            "%.3f ms\n",
-		            ch / frames, st / frames, tx / frames, ns / frames / 1e6);
+		            CorteLimpias::On() ? "PUESTO" : "APAGADO (KYTY_CORTE_LIMPIAS=0, solo medida)", ch / frames, st / frames, tx / frames, ns / frames / 1e6);
 	}
 	std::printf("[par-expo] KYTY_PAR_EXPO=%d: DCB con la cadena de la exposicion (TAA, ComputeExposure 0x9e5570, "
 	            "R_SUPER_RESOLUTION, postproceso) traducidas en el hilo de render %.2f/frame (%.1f trozos/frame)\n",

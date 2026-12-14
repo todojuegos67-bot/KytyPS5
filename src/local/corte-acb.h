@@ -1,5 +1,5 @@
 #pragma once
-// (corte-acb, 12-14) KYTY_CORTE_ACB=1 (solo con KYTY_CORTE_PAR=1 y el modo 4; apagado por defecto). En vivo: "KYTY_CORTE_ACB_AB"
+// (corte-acb, 12-14) KYTY_CORTE_ACB=1 (con el modo 4, KYTY_PAR_RENDER=N; KYTY_CORTE_PAR ya no hace falta; apagado por defecto). En vivo: "KYTY_CORTE_ACB_AB"
 // en KYTY_CONVAR_AB (B = las ACB nuevas se entregan al trabajador; A = traduccion de siempre en el hilo de render).
 // Medida que lo motiva (log 20261214-024958-726, zona pesada, KYTY_CORTE_PAR solo): el hilo de render pasa 3.46 ms/fot en
 // las colas de computo (73.9 envios ACB/fot, [fuera-region]), fuera de la region paralela; el mecanismo de envio3 (Kyty.Acb2:
@@ -49,8 +49,22 @@ namespace CorteAcb {
 	}();
 	return on;
 }
-// (corte-acb3) El modo 4 de las colas de computo (sin Kyty.Acb2) junto al de la cola grafica: KYTY_CORTE_PAR=1 y (KYTY_CORTE_ACB=1 o ventanas que lo nombran).
-[[nodiscard]] inline bool Wanted() { return ParEnv() && (Env() || AbConfigured()); }
+// (corte-acb3) El modo 4 de las colas de computo (sin Kyty.Acb2) junto al de la cola grafica: KYTY_CORTE_ACB=1 (o ventanas
+// que lo nombran) con el modo 4 (KYTY_PAR_RENDER=N, con o sin KYTY_CORTE_PAR).
+// (corte-acb-m4, 12-14) Antes exigia KYTY_CORTE_PAR=1, que trae la pasada de estado en orden que se come la ganancia del modo
+// 4. Nada del camino de las ACB depende de KYTY_CORTE_PAR (auditado: pasada de estado de la cola de computo sin plan de
+// cortes, un trozo por ACB; ranuras tras los trabajadores y el verificador; CorteLimpias/CorteAnillo/H1 en la entrega; After
+// anota sus escrituras GPU en los OTROS registros, corte-acb4; registro de la cola grafica activo en todo trozo porque sin A/B
+// ParRender::Armed() es siempre cierto, mas estricto que KYTY_CORTE_PAR, cuyos trozos sin armar no tenian registro). Que el
+// modo 4 este realmente puesto lo decide la creacion (gpu->m_speculation).
+[[nodiscard]] inline bool ModeEnv() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_PAR_RENDER");
+		return ParEnv() || (v != nullptr && std::strtol(v, nullptr, 10) > 0);
+	}();
+	return on;
+}
+[[nodiscard]] inline bool Wanted() { return ModeEnv() && (Env() || AbConfigured()); }
 // Encendido AHORA (solo decide si una ACB nueva se entrega; lo ya entregado se confirma siempre).
 [[nodiscard]] inline bool On() {
 	if (!Wanted()) return false;
@@ -115,6 +129,10 @@ inline void MaybePrint(Extra&& extra) {
 	            static_cast<unsigned long long>(fb), f, acb, acb_n, com, com_n, pa, wt, wt_n, mc, mc_n, nor, nor_n,
 	            acb - com - wt - mc - nor, static_cast<unsigned long long>(vs), static_cast<unsigned long long>(vd));
 	(void)hb;
+	// (corte-acb-m4) La verificacion por contenido de los segmentos ACB (KYTY_PAR_VERIFICA=1 o KYTY_CORTE_VERIFICA=1), aparte.
+	if (vs != 0)
+		std::printf("[corte-acb] verificacion ACB por contenido: verificados %llu, con diferencias %llu\n",
+		            static_cast<unsigned long long>(vs), static_cast<unsigned long long>(vd));
 	std::printf("[corte-acb] DCB fuera del bucle de trozos (traduccion normal en el render), por plan: seguro 64-255 "
 	            "(KYTY_CORTE_PAR2 las lleva) %.2f ms (%.1f), solo seguros <64 %.2f ms (%.1f), sin segmento seguro (heredan SH) "
 	            "%.2f ms (%.1f), opacas (IB/paquete desconocido) %.2f ms (%.1f)\n",

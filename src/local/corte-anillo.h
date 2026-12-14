@@ -15,6 +15,7 @@
 // trabajador (su anillo se cerca con el tick de la entrega), el bloque no cambia (misma direccion).
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -26,6 +27,16 @@ bool TryReadBackingToHost(uint64_t vaddr, void* data, uint64_t size);
 } // namespace Libs::LibKernel::Memory
 
 namespace CorteAnillo {
+
+// (corte-acb-m4, 12-14) KYTY_CORTE_ANILLO=0: sin el Refresh de la entrega (solo para medir su coste; log 20261214-051313-626:
+// 1.4 ms/fot con 0 recopiadas). Encendido por defecto: sin el, una constante que la CPU reescribe tras traducir = destello.
+[[nodiscard]] inline bool On() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_CORTE_ANILLO");
+		return !(v != nullptr && v[0] == '0');
+	}();
+	return on;
+}
 
 // Para la linea [corte-anillo] (Speculation::Report): copias de trabajador apuntadas, revisadas en la entrega,
 // recopiadas (la CPU las cambio entre la traduccion y la entrega) y sus bytes; tiempo del hilo de render.
