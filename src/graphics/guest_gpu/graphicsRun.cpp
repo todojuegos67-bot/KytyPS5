@@ -2105,6 +2105,32 @@ void GuestGpu::ParPush(Speculation* ahead, Submission& submission) {
 	ahead->Push(job);
 }
 
+void GuestGpu::M4cFeed() {
+	Spec::t_effects_c = {};
+	if (!m_m4c_on) return;
+	const bool on = CorteAcb::On();
+	size_t     n  = 0;
+	for (uint32_t q = 1; q < QueueCount && n < Spec::MaxComputeLogs; ++q)
+		if (auto& m4c = m_m4c[q]; m4c && m4c->UpdateFeed(on)) Spec::t_effects_c[n++] = &m4c->Log();
+}
+
+Speculation* GuestGpu::M4cEnsure(uint32_t queue_id) {
+	if (!m_m4c_on || queue_id == 0 || queue_id >= QueueCount) return nullptr;
+	if (m_m4c[queue_id]) return m_m4c[queue_id].get();
+	// (Una ranura por cola, como mucho Spec::MaxComputeLogs colas; las demas, la traduccion de siempre.)
+	if (!CorteAcb::On() || m_m4c_slot >= m_m4c_slot_end || m_m4c_count >= Spec::MaxComputeLogs) return nullptr;
+	const int event_id = static_cast<int>(ComputeQueueBase + queue_id - 1);
+	m_m4c[queue_id]    = std::make_unique<Speculation>(m_renderer, Speculation::ComputeTag {}, event_id, m_m4c_slot, 1u);
+	m_m4c[queue_id]->SetSharedVerifier(m_speculation.get());
+	std::printf("[corte-acb3] cola 0x%x: modo 4 creado (trabajador en la ranura %u)\n", static_cast<unsigned>(event_id), m_m4c_slot);
+	std::fflush(stdout);
+	++m_m4c_slot, ++m_m4c_count;
+	// (Desde la siguiente ACB que encole el juego; las ya encoladas, la traduccion de siempre: la pasada de estado empieza
+	// del estado que deja la que el render termine, Done.)
+	m_m4c_ptr[queue_id].store(m_m4c[queue_id].get(), std::memory_order_release);
+	return m_m4c[queue_id].get();
+}
+
 void GuestGpu::ParFlushDeferred(Submission* current) {
 	if (m_par_deferred == 0) return;
 	auto* ahead = m_ahead.load(std::memory_order_acquire);
@@ -2126,6 +2152,11 @@ void GuestGpu::Enqueue(Submission submission) {
 	submission.frame_epoch = m_submitted_frame;
 	submission.serial      = ++m_serials[submission.queue_id];
 	submission.gseq        = ++m_gseq; // (cull-prio-seg)
+	// (corte-acb3) Una ACB al modo 4 de su cola desde que el juego la encola (pasada de estado + trabajador), si existe y su
+	// registro de efectos se alimenta (TryPush).
+	if (submission.type == SubmissionType::Compute && submission.queue_id != 0)
+		if (auto* m4c = m_m4c_ptr[submission.queue_id].load(std::memory_order_acquire); m4c != nullptr)
+			submission.m4c_pushed = m4c->TryPush({submission.serial, submission.commands});
 	// (ww2, KYTY_WRITE_WATCH_MODE=poll: the game wrote all it hands over with this submission before it queued it; a sweep
 	// of the write watch that begins after this needs no other at the submission's first slice, GuestGpu::Process.)
 	submission.sweep_stamp = PageManager::SweepStamp();
@@ -2256,11 +2287,31 @@ void GuestGpu::ThreadRun(void* data) {
 	ParRender::Apply(kyty_local_speculate_mode, kyty_local_speculate_threads,
 	                 ParQueues::On()      ? "KYTY_PAR_QUEUES"
 	                 : Tej::Mode() != 0    ? "KYTY_TEJ"
-	                 : Envio2::Mode() != 0 && !CorteAcb::Wanted() ? "KYTY_ENVIO2/3" // (corte-acb: si va con el modo 4)
+	                 : Envio2::Mode() != 0 ? "KYTY_ENVIO2/3" // (corte-acb3: KYTY_CORTE_ACB ya no usa Envio2)
 	                                       : nullptr);
 	if (kyty_local_speculate_mode.load(std::memory_order_relaxed) == 4) {
 		gpu->m_speculation = std::make_unique<Speculation>(gpu->m_renderer);
 		gpu->m_ahead.store(gpu->m_speculation.get(), std::memory_order_release);
+	}
+	// (corte-acb3, KYTY_CORTE_ACB) Las ACB por el mismo camino que KYTY_CORTE_PAR: el modo 4 de cada cola de computo (sin
+	// Kyty.Acb2, sin barreras ni huecos retenidos: se entregan en su turno, el orden de un solo hilo). Ranuras de traductor
+	// tras los trabajadores de la cola grafica y su verificador; la 7 es de la sombra de tej (solo si esta apagada).
+	if (CorteAcb::Wanted()) {
+		if (gpu->m_speculation != nullptr && Corte::ParOn() && Envio2::Mode() == 0 && !ParQueues::On()) {
+			gpu->m_m4c_on       = true;
+			gpu->m_m4c_slot     = gpu->m_speculation->FreeTranslatorSlot();
+			gpu->m_m4c_slot_end = Tej::Mode() != 0 ? 7u : 8u;
+			std::printf("[corte-acb3] KYTY_CORTE_ACB: ACB por el modo 4 de KYTY_CORTE_PAR (pasada de estado al encolar, trabajador "
+			            "por cola de computo en las ranuras %u-%u, entrega en su turno con la re-validacion del modo 4; %s; "
+			            "verificacion %s)\n",
+			            gpu->m_m4c_slot, gpu->m_m4c_slot_end - 1,
+			            CorteAcb::AbConfigured() ? "en vivo en las ventanas KYTY_CORTE_ACB_AB=1" : "siempre",
+			            Corte::VerificaEnv() || Corte::VerificaAb() ? "la del modo 4 (KYTY_CORTE_VERIFICA)" : "apagada");
+		} else {
+			std::printf("[corte-acb3] APAGADO: necesita KYTY_CORTE_PAR=1 con el modo 4, sin KYTY_ENVIO2/3/TRADUCCION_MT ni "
+			            "KYTY_PAR_QUEUES\n");
+		}
+		std::fflush(stdout);
 	}
 	Tej::Start(gpu->m_renderer); // (tej, KYTY_TEJ: el hilo Kyty.Tej; nada con 0)
 	// (envio2) KYTY_ENVIO2=1/2: the compute queues translated on their own thread (local/envio2.h). Not with what else
@@ -2270,18 +2321,15 @@ void GuestGpu::ThreadRun(void* data) {
 		const bool lanes = gpu->m_renderer.GetCommandScheduler().GetMasterSemaphore().LanesOn();
 		// (corte-acb, KYTY_CORTE_ACB) Junto al modo 4 de KYTY_CORTE_PAR: registro de efectos duplicado (Spec::t_effects2),
 		// ranura propia tras los trabajadores y su verificador, huecos de etiqueta del modo 4 retenidos (OrdenAcbHole).
-		const bool corte_acb = CorteAcb::Wanted() && Corte::ParOn() && gpu->m_speculation != nullptr &&
-		                       kyty_local_speculate_mode.load(std::memory_order_relaxed) == 4;
+		const bool corte_acb = false; // (corte-acb3: KYTY_CORTE_ACB ya no usa Kyty.Acb2)
 		const bool speculate = kyty_local_speculate_mode.load(std::memory_order_relaxed) != 0 && !corte_acb;
 		const bool verify    = corte_acb && (Corte::VerificaEnv() || Corte::VerificaAb());
 		const uint32_t slot  = corte_acb ? gpu->m_speculation->FreeTranslatorSlot() : 0u;
 		// (Ranuras 0-6: la 7 es la sombra de tej; papeles del catalogo 1-8, RenderExecutor::Roles.)
 		const bool no_slot = corte_acb && slot + (verify ? 1u : 0u) > 6u;
-		if (CorteAcb::Wanted() && !corte_acb)
-			std::printf("[corte-acb] APAGADO: necesita KYTY_CORTE_PAR=1 con el modo 4 (KYTY_PAR_RENDER) encendido\n");
 		if (no_slot)
 			std::printf("[corte-acb] APAGADO: sin ranura de traductor libre (trabajadores+verificador ocupan %u de 7)\n", slot);
-		if (ParQueues::On() || speculate || lanes || no_slot || (CorteAcb::Wanted() && !corte_acb)) {
+		if (ParQueues::On() || speculate || lanes || no_slot) {
 			std::printf("envio2: KYTY_ENVIO2 off: needs KYTY_PAR_QUEUES and KYTY_SPECULATE off and one Vulkan queue "
 			            "(par %d, speculate %u, lanes %d)\n",
 			            ParQueues::On() ? 1 : 0, kyty_local_speculate_mode.load(std::memory_order_relaxed), lanes ? 1 : 0);
@@ -2977,6 +3025,7 @@ bool GuestGpu::Process(Submission& submission) {
 		                                                                             : TejEffLog(); // (tej F2p)
 		// (corte-acb) Con las dos especulaciones, el barrido llega a las dos.
 		Spec::t_effects2 = m_acb_spec && m_speculation && Spec::t_effects == &m_acb_spec->Log() ? &m_speculation->Log() : nullptr;
+		M4cFeed(); // (corte-acb3)
 		const uint64_t censo_sweep_t0 = DsCensoDcb::On() ? DsCensoDcb::NowNs() : 0; // (w7)
 		CensoPm4::Mark(CensoPm4::KSweep); // (w18)
 		m_renderer.GetGpuResources().SweepCpuWrites((PageManager::SweptSince(submission.sweep_stamp) ||
@@ -2985,6 +3034,7 @@ bool GuestGpu::Process(Submission& submission) {
 		                                                : GpuResourceManager::SweepReason::Handover);
 		Spec::t_effects  = nullptr;
 		Spec::t_effects2 = nullptr; // (corte-acb)
+		Spec::t_effects_c = {}; // (corte-acb3)
 		if (censo_sweep_t0 != 0) DsCensoDcb::g_sweep_ns.fetch_add(DsCensoDcb::NowNs() - censo_sweep_t0, std::memory_order_relaxed);
 		CensoPm4::Mark(CensoPm4::KSlice); // (w18)
 	}
@@ -3039,13 +3089,14 @@ bool GuestGpu::Process(Submission& submission) {
 			Spec::t_effects  = speculation != nullptr ? &speculation->Log() : TejEffLog(); // (tej F2p: KYTY_TEJ, su registro)
 			Spec::t_effects2 = also != nullptr && also != speculation ? &also->Log() : nullptr; // (corte-acb)
 		}
-		~EffectsScope() { Spec::t_effects = nullptr, Spec::t_effects2 = nullptr; }
+		~EffectsScope() { Spec::t_effects = nullptr, Spec::t_effects2 = nullptr, Spec::t_effects_c = {}; }
 		KYTY_CLASS_NO_COPY(EffectsScope);
 	} effects_scope {m_speculation && ParRender::Armed() ? m_speculation.get() // (par-render: not in a slice not armed)
 	                 : m_acb_spec && m_acb_spec->Pending() ? m_acb_spec.get() // (envio2: one handed or blocked)
 	                                                        : nullptr,
 	                 // (corte-acb) armado y con ACB en vuelo: lo que escribe esta entrega llega tambien a esas ACB
 	                 m_speculation && ParRender::Armed() && m_acb_spec && m_acb_spec->Pending() ? m_acb_spec.get() : nullptr};
+	M4cFeed(); // (corte-acb3: y a los modos 4 de las colas de computo con trabajo en vuelo)
 	// (tej, KYTY_TEJ F1) Una DCB de la cola 0: el hilo de render compara en el primer draw de cada paquete de la sombra.
 	const Tej::GpuSlice tej_slice(submission.queue_id == 0 && submission.type == SubmissionType::Graphics &&
 	                                  submission.constant_commands.empty(),
@@ -3274,6 +3325,42 @@ bool GuestGpu::Process(Submission& submission) {
 			// rest handed to the ACB thread again. Not satisfied: the slice waits, as the normal way would.
 			bool envio2_progress = false;
 			bool envio2_stop     = false; // (the slice ends here: handed, blocked or whole)
+			// (corte-acb3, KYTY_CORTE_ACB) Empujada al modo 4 de su cola: lo que su trabajador tradujo se entrega aqui, en su
+			// turno (el mismo punto en que se traduciria), con la re-validacion del modo 4 (CommitReady). Lo que no valida, o
+			// no esta listo y nadie lo traduce, sigue por la traduccion de siempre desde donde se quedo. Solo espera a un
+			// trabajador que la este traduciendo en ese momento (una ACB: ~0.05 ms), como el modo 4 de la cola grafica.
+			bool m4c_whole = false;
+			if (submission.m4c_pushed && !submission.spec_normal) {
+				if (auto* m4c = m_m4c[submission.queue_id].get(); m4c != nullptr) {
+					const uint64_t c0 = Speculation::NowNs();
+					uint64_t       wn = 0, wns = 0;
+					const Speculation::Job job {submission.serial, submission.commands};
+					const bool     resumed = m4c->Blocked(submission.serial);
+					const auto     outcome = resumed ? m4c->Resume(cp, submission.command_execution)
+					                                 : m4c->CommitReady(cp, job, 0, submission.command_execution, submission.spec_end);
+					m4c->TakeWaits(wn, wns);
+					const uint64_t took = Speculation::NowNs() - c0;
+					CorteAcb::Add(CorteAcb::g.wait_ns, wns), CorteAcb::Add(CorteAcb::g.waits, wn);
+					if (outcome == Speculation::Outcome::None) {
+						CorteAcb::Add(CorteAcb::g.miss_c_ns, took - wns), CorteAcb::Add(CorteAcb::g.miss_c);
+					} else {
+						CorteAcb::Add(CorteAcb::g.commit_ns, took - wns), CorteAcb::Add(CorteAcb::g.commits);
+						if (outcome != Speculation::Outcome::Whole && outcome != Speculation::Outcome::Blocked)
+							CorteAcb::Add(CorteAcb::g.partly);
+					}
+					if (outcome != Speculation::Outcome::Blocked) submission.spec_normal = true;
+					submission.spec_end.reset(); // (un solo trozo: la ACB entera)
+					if (outcome == Speculation::Outcome::Blocked) {
+						cp.BufferFlush(); // (lo entregado antes de la espera va; la ACB espera como en una espera suya)
+						complete = false;
+						break;
+					}
+					envio2_progress = outcome != Speculation::Outcome::None;
+					m4c_whole       = outcome == Speculation::Outcome::Whole;
+				} else {
+					submission.spec_normal = true;
+				}
+			}
 			if (m_acb_spec) {
 				const uint64_t spec_serial = uint64_t {submission.queue_id} << 48u | submission.serial;
 				const bool     envio3      = Envio3::Mode() != 0;
@@ -3417,9 +3504,10 @@ bool GuestGpu::Process(Submission& submission) {
 			}
 			if (envio2_stop) break;
 			const uint64_t ca_n0 = CorteAcb::Wanted() ? Speculation::NowNs() : 0; // (corte-acb: la traduccion normal de la ACB)
-			complete = cp.Process(submission.command_execution, submission.commands) ==
-			           Pm4ProcessResult::Complete;
-			if (ca_n0 != 0) CorteAcb::Add(CorteAcb::g.normal_ns, Speculation::NowNs() - ca_n0), CorteAcb::Add(CorteAcb::g.normals);
+			complete = m4c_whole || cp.Process(submission.command_execution, submission.commands) ==
+			                            Pm4ProcessResult::Complete;
+			if (ca_n0 != 0 && !m4c_whole)
+				CorteAcb::Add(CorteAcb::g.normal_ns, Speculation::NowNs() - ca_n0), CorteAcb::Add(CorteAcb::g.normals);
 			CensoPm4::Mark(CensoPm4::KFlush); // (w18)
 			if (submission.command_execution.MadeProgress() || envio2_progress) {
 				if (complete) {
@@ -3501,6 +3589,9 @@ bool GuestGpu::Process(Submission& submission) {
 		if (submission.par_light) m_speculation->ReportIfDue(); // (par-ligero)
 	}
 	if (complete && submission.queue_id == 0) Tej::GpuDone(submission.serial, cp); // (tej)
+	// (corte-acb3) El estado tras la ACB, para la pasada de estado de su cola cuando no pudo seguirla (o va detras).
+	if (complete && submission.queue_id != 0 && submission.type == SubmissionType::Compute)
+		if (auto* m4c = M4cEnsure(submission.queue_id); m4c != nullptr) m4c->Done(submission.serial, cp);
 
 	par2_dcb.Done(complete); // (par2)
 	if (prep_dcb && complete && PrepMt::g_worker != nullptr) PrepMt::g_worker->End(); // (prep-mt: suelta la DCB)

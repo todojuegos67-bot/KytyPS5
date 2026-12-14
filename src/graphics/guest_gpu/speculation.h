@@ -64,6 +64,23 @@ public:
 	[[nodiscard]] uint32_t FreeTranslatorSlot() const noexcept {
 		return static_cast<uint32_t>(m_translators.size()) + (m_verifier ? 1u : 0u);
 	}
+	// (corte-acb3, KYTY_CORTE_ACB) El modo 4 de KYTY_CORTE_PAR para UNA cola de computo (ACB): misma pasada de estado (Push al
+	// encolar el juego, StatePass), mismos trabajadores (AheadRun, `workers` hilos en las ranuras `first_slot`...), misma
+	// entrega en orden con la re-validacion (CommitReady / CommitSegments / Before con H1 / After) y la misma verificacion
+	// (el traductor de verificacion del modo 4 de la cola grafica, compartido: solo se usa en el hilo de render). La entrega es
+	// en el MISMO momento en que el render la traduciria (su turno de la cola): el orden es el de un solo hilo, sin barreras.
+	struct ComputeTag {};
+	Speculation(RenderContext& renderer, ComputeTag, int queue_event_id, uint32_t first_slot, uint32_t workers);
+	// (corte-acb3, hilo de render, al empezar cada envio) `on`: la ventana deja empujar. Devuelve si su registro debe recibir
+	// lo que el render escribe (encendido, o con trabajo aun en vuelo); apagado y sin nada: deja de empujarse y se vacia.
+	[[nodiscard]] bool UpdateFeed(bool on);
+	void SetSharedVerifier(Speculation* graphics) noexcept {
+		m_verifier_shared = graphics != nullptr ? graphics->m_verifier.get() : nullptr;
+	}
+	// (corte-acb3, medida) Esperas del render a un trabajador de esta cola (n, ns) desde la ultima lectura.
+	void TakeWaits(uint64_t& n, uint64_t& ns) noexcept {
+		n = m_c_waits.exchange(0, std::memory_order_relaxed), ns = m_c_wait_ns.exchange(0, std::memory_order_relaxed);
+	}
 	// (corte-acb, medida) Por que el ultimo CommitReady volvio None (CorteAcb::Miss).
 	[[nodiscard]] uint32_t LastMiss() const noexcept { return m_last_miss; }
 	~Speculation();
@@ -130,6 +147,8 @@ public:
 	// it did not start from the state `cp` has), waiting only for one being translated, and gives the state after each
 	// submission (Done): a state pass that could not follow one goes on from there.
 	void Push(const Job& job);
+	// (corte-acb3) Push solo mientras el render alimenta su registro de efectos (UpdateFeed): false = no empujado.
+	[[nodiscard]] bool TryPush(const Job& job);
 	[[nodiscard]] Outcome CommitReady(CommandProcessor& cp, const Job& job, uint32_t chunk, Pm4Execution& execution,
 	                                  std::optional<Pm4Execution>& end);
 	void                  Done(uint64_t serial, const CommandProcessor& cp);
@@ -340,6 +359,11 @@ private:
 	// there) and compared with the worker's (only measures: nothing of it is submitted).
 	void Verify(Result& result, size_t index, const CommandProcessor& start);
 	std::unique_ptr<Translator> m_verifier; // (par-verifica: its own rings and executors; null: off)
+	Translator* m_verifier_shared = nullptr; // (corte-acb3: el de la cola grafica)
+	[[nodiscard]] Translator* Verifier() const noexcept { return m_verifier ? m_verifier.get() : m_verifier_shared; }
+	bool                  m_compute = false; // (corte-acb3: modo 4 de una cola de computo)
+	bool                  m_feed    = false; // (corte-acb3, bajo m_mutex)
+	std::atomic<uint64_t> m_c_waits {0}, m_c_wait_ns {0};
 	uint32_t                    m_last_miss = 0; // (corte-acb, medida)
 	void DetachedRun(); // (envio2) the ACB thread
 

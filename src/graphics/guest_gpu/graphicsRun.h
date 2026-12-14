@@ -121,6 +121,7 @@ private:
 		// (par-render, KYTY_PAR_RENDER / KYTY_SPECULATE=4) Pushed to the parallel translation at Enqueue (with the A/B, only
 		// in its B windows); one not pushed is translated the normal way.
 		bool par_pushed = false;
+		bool m4c_pushed = false; // (corte-acb3: una ACB empujada al modo 4 de su cola)
 		// (par-ligero, ParRender::LigeroUmbral) Pushed for the state pass only: the GPU thread translates it the normal way.
 		bool     par_light = false;
 		bool     par_whole = false; // (par-entera) whole, one chunk, to a worker
@@ -172,9 +173,21 @@ private:
 	uint32_t m_par_deferred = 0; // (par-ligero 2) queue-0 submissions with par_deferred (under m_queue_mutex)
 	void     ParPush(Speculation* ahead, Submission& submission); // (par-render) caller holds m_queue_mutex
 	void     ParFlushDeferred(Submission* current);              // (par-ligero 2) caller holds m_queue_mutex
+	// (corte-acb3) Los registros de efectos del modo 4 de las colas de computo que el render alimenta ahora
+	// (Spec::t_effects_c); el modo 4 de la cola de una ACB (creado aqui, hilo de render, si quedan ranuras; null: no).
+	void         M4cFeed();
+	Speculation* M4cEnsure(uint32_t queue_id);
 	// (envio2, KYTY_ENVIO2) The compute queues' translation on their own thread (Kyty.Acb2), the GPU thread's; the
 	// last serial each compute queue committed (mode 2's order check).
 	std::unique_ptr<Speculation>                                     m_acb_spec;
+	// (corte-acb3, KYTY_CORTE_ACB) El modo 4 de cada cola de computo (creado en el hilo de render en su primera ACB, mientras
+	// queden ranuras de traductor); el puntero atomico lo lee Enqueue (hilo del juego) para empujar.
+	std::array<std::unique_ptr<Speculation>, QueueCount>             m_m4c;
+	std::array<std::atomic<Speculation*>, QueueCount>                m_m4c_ptr {};
+	bool                                                             m_m4c_on        = false;
+	uint32_t                                                         m_m4c_slot      = 0;
+	uint32_t                                                         m_m4c_slot_end  = 0;
+	uint32_t                                                         m_m4c_count     = 0;
 	std::array<uint64_t, QueueCount>                                 m_envio2_last {};
 	// (orden-acb) A slice suspended at OrdenAcbBarrera: requeued not blocked, the compute queues' heads tried now, and
 	// their commits waited for (no skip) until none is pending (GPU thread only).

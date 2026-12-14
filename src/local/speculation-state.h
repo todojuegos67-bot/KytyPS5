@@ -653,6 +653,10 @@ inline thread_local EffectsLog* t_effects = nullptr;
 // (corte-acb, KYTY_CORTE_ACB) Un segundo registro que recibe las mismas entradas: con el modo 4 y las ACB de Kyty.Acb2 a la
 // vez, lo que el render escribe debe llegar a las dos especulaciones en vuelo. Nulo (siempre sin KYTY_CORTE_ACB): nada.
 inline thread_local EffectsLog* t_effects2 = nullptr;
+// (corte-acb3) Los registros de las especulaciones del modo 4 de las colas de computo (una por cola, KYTY_CORTE_ACB): lo que
+// el render escribe llega tambien a ellas mientras tienen trabajo en vuelo. Nulos: nada.
+inline constexpr size_t                                MaxComputeLogs = 4;
+inline thread_local std::array<EffectsLog*, MaxComputeLogs> t_effects_c {};
 // (tej, KYTY_TEJ F1) A packet a translation made a hole of, and why (Speculation::Translate): the shadow thread's count.
 inline thread_local void (*t_hole_hook)(const uint32_t* packet, const char* reason) = nullptr;
 // (tej F1d) Speculation::Shadow, antes de Finish, con el estado de la traduccion aun vivo: cierra el ultimo paquete.
@@ -690,15 +694,23 @@ inline void NoteGpuWrite(uint64_t address, uint64_t size) {
 	PrepMtNotas::NoteWrite(address, size); // (prep-mt; apagado: una carga)
 	if (t_effects != nullptr && size != 0) t_effects->Add(EffectsLog::Kind::GpuWrite, address, size);
 	if (t_effects2 != nullptr && t_effects2 != t_effects && size != 0) t_effects2->Add(EffectsLog::Kind::GpuWrite, address, size);
+	if (size != 0)
+		for (auto* log: t_effects_c)
+			if (log != nullptr) log->Add(EffectsLog::Kind::GpuWrite, address, size);
 }
 inline void NoteHostWrite(uint64_t address, uint64_t size) {
 	PrepMtNotas::NoteWrite(address, size); // (prep-mt; apagado: una carga)
 	if (t_effects != nullptr && size != 0) t_effects->Add(EffectsLog::Kind::HostWrite, address, size);
 	if (t_effects2 != nullptr && t_effects2 != t_effects && size != 0) t_effects2->Add(EffectsLog::Kind::HostWrite, address, size);
+	if (size != 0)
+		for (auto* log: t_effects_c)
+			if (log != nullptr) log->Add(EffectsLog::Kind::HostWrite, address, size);
 }
 inline void NoteRetiredSet(uint64_t set) {
 	if (t_effects != nullptr) t_effects->Add(EffectsLog::Kind::RetiredSet, set, 0);
 	if (t_effects2 != nullptr && t_effects2 != t_effects) t_effects2->Add(EffectsLog::Kind::RetiredSet, set, 0);
+	for (auto* log: t_effects_c)
+		if (log != nullptr) log->Add(EffectsLog::Kind::RetiredSet, set, 0);
 }
 
 } // namespace Libs::Graphics::Spec

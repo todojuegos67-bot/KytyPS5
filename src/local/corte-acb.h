@@ -49,7 +49,7 @@ namespace CorteAcb {
 	}();
 	return on;
 }
-// Se crea el traductor de ACB (Kyty.Acb2) junto al modo 4: KYTY_CORTE_PAR=1 y (KYTY_CORTE_ACB=1 o ventanas que lo nombran).
+// (corte-acb3) El modo 4 de las colas de computo (sin Kyty.Acb2) junto al de la cola grafica: KYTY_CORTE_PAR=1 y (KYTY_CORTE_ACB=1 o ventanas que lo nombran).
 [[nodiscard]] inline bool Wanted() { return ParEnv() && (Env() || AbConfigured()); }
 // Encendido AHORA (solo decide si una ACB nueva se entrega; lo ya entregado se confirma siempre).
 [[nodiscard]] inline bool On() {
@@ -72,6 +72,7 @@ struct Totals {
 	std::atomic<uint64_t> commit_ns {0}, commits {0};       // entrega de lo traducido por Acb2 (sin la espera)
 	std::atomic<uint64_t> wait_ns {0}, waits {0};           // esperas del render a Acb2
 	std::atomic<uint64_t> normal_ns {0}, normals {0};       // traduccion normal de ACB en el render (sin entregar / caidas)
+	std::atomic<uint64_t> miss_c_ns {0}, miss_c {0}, partly {0}; // (corte-acb3) intentos sin trozo listo; entregadas en parte
 	std::atomic<uint64_t> hole_blocks {0};                  // huecos de etiqueta del modo 4 retenidos hasta confirmar la ACB
 	std::atomic<uint64_t> vf_segs {0}, vf_dif {0};          // verificacion de ACB: segmentos y segmentos con diferencias
 	std::atomic<uint64_t> frames {0}, frames_b {0};
@@ -105,12 +106,15 @@ inline void MaybePrint(Extra&& extra) {
 	double       l[LightKinds], ln[LightKinds], m[MissKinds], mn[MissKinds];
 	for (uint32_t i = 0; i < LightKinds; ++i) l[i] = ms(g.light_ns[i]), ln[i] = per(g.light_n[i]);
 	for (uint32_t i = 0; i < MissKinds; ++i) m[i] = ms(g.miss_ns[i]), mn[i] = per(g.miss_n[i]);
+	const double mc = ms(g.miss_c_ns), mc_n = per(g.miss_c), pa = per(g.partly);
 	std::printf("[corte-acb] %s (%llu de %.0f fot en B), por fotograma: ACB en el hilo de render %.2f ms (%.1f envios) = "
-	            "entrega de lo de Acb2 %.2f (%.1f) + esperas a Acb2 %.2f (%.1f) + traduccion normal %.2f (%.1f) + resto %.2f; "
-	            "huecos de etiqueta del modo 4 retenidos hasta la ACB %.2f; verificacion ACB %llu segmentos, DIFERENCIAS %llu\n",
+	            "entrega de lo del trabajador %.2f (%.1f; en parte %.1f) + esperas al trabajador %.2f (%.1f) + intentos sin "
+	            "trozo listo %.2f (%.1f) + traduccion normal/re-traducido %.2f (%.1f) + resto %.2f; verificacion ACB %llu "
+	            "segmentos, con DIFERENCIAS %llu\n",
 	            Env() ? "PUESTO" : AbConfigured() ? "en ventanas KYTY_CORTE_ACB_AB" : "apagado",
-	            static_cast<unsigned long long>(fb), f, acb, acb_n, com, com_n, wt, wt_n, nor, nor_n,
-	            acb - com - wt - nor, hb, static_cast<unsigned long long>(vs), static_cast<unsigned long long>(vd));
+	            static_cast<unsigned long long>(fb), f, acb, acb_n, com, com_n, pa, wt, wt_n, mc, mc_n, nor, nor_n,
+	            acb - com - wt - mc - nor, static_cast<unsigned long long>(vs), static_cast<unsigned long long>(vd));
+	(void)hb;
 	std::printf("[corte-acb] DCB fuera del bucle de trozos (traduccion normal en el render), por plan: seguro 64-255 "
 	            "(KYTY_CORTE_PAR2 las lleva) %.2f ms (%.1f), solo seguros <64 %.2f ms (%.1f), sin segmento seguro (heredan SH) "
 	            "%.2f ms (%.1f), opacas (IB/paquete desconocido) %.2f ms (%.1f)\n",

@@ -183,6 +183,45 @@ Speculation::Speculation(RenderContext& renderer, int queue_event_id, std::funct
 	m_detached = std::thread([this] { DetachedRun(); });
 }
 
+// (corte-acb3) El modo 4 de una cola de computo: su pasada de estado y sus procesadores sirven a esa cola (su id de
+// interrupcion); sus trabajadores en las ranuras libres tras los de la cola grafica y su verificador.
+Speculation::Speculation(RenderContext& renderer, ComputeTag, int queue_event_id, uint32_t first_slot, uint32_t workers)
+    : m_renderer(renderer), m_chain(std::make_unique<CommandProcessor>(renderer, queue_event_id)),
+      m_state(std::make_unique<CommandProcessor>(renderer, queue_event_id)), m_name("Speculation (corte-acb3, ACB)") {
+	m_queue_event_id = queue_event_id;
+	m_compute        = true;
+	m_state->SetStateOnly(true);
+	for (uint32_t i = 0; i < std::max<uint32_t>(workers, 1u); ++i)
+		m_translators.push_back(std::make_unique<Translator>(renderer, first_slot + i, queue_event_id, 32, 8)); // (ACB pequenas)
+}
+
+bool Speculation::TryPush(const Job& job) {
+	{
+		std::lock_guard lock(m_mutex);
+		if (!m_feed) return false;
+		if (!m_translators[0]->thread.joinable())
+			for (auto& translator: m_translators)
+				translator->thread = std::thread([this, worker = translator.get()] { AheadRun(*worker); });
+		m_jobs.push_back({job});
+		m_jobs.back().pushed_ns = NowNs();
+	}
+	m_ahead_wake.notify_all();
+	return true;
+}
+
+bool Speculation::UpdateFeed(bool on) {
+	std::lock_guard lock(m_mutex);
+	if (on) return m_feed = true;
+	if (!m_feed) return false;
+	// (Apagado: se sigue alimentando hasta que no quede nada empujado, traducido ni traduciendose.)
+	const bool busy = !m_jobs.empty() || !m_ahead.empty() || m_blocked != nullptr ||
+	                  std::ranges::any_of(m_translators, [](const auto& t) { return t->translating != 0; });
+	if (busy) return true;
+	m_feed = false;
+	m_log.DropBefore(m_log.End());
+	return false;
+}
+
 // (tej, KYTY_TEJ F1) The shadow translator: number 7 (packet slot 7, catalog role 8; KYTY_SPECULATE=4 uses 0..threads-1,
 // envio2 0), rings of 16 + 8 MiB instead of 64 + 16.
 Speculation::Speculation(RenderContext& renderer, ShadowTag, uint32_t number, uint32_t table_mib, uint32_t shader_mib)
@@ -417,7 +456,7 @@ void Speculation::Push(const Job& job) {
 				translator->thread = std::thread([this, worker = translator.get()] { AheadRun(*worker); });
 		m_jobs.push_back({job});
 		m_jobs.back().pushed_ns = NowNs();
-		ParRender::g_inflight.fetch_add(1, std::memory_order_acq_rel); // (par-render)
+		if (!m_compute) ParRender::g_inflight.fetch_add(1, std::memory_order_acq_rel); // (par-render)
 	}
 	m_ahead_wake.notify_all();
 }
@@ -432,10 +471,27 @@ void Speculation::Done(uint64_t serial, const CommandProcessor& cp) {
 				Retire(std::move(record));
 			}
 		m_jobs.pop_front();
-		ParRender::g_inflight.fetch_sub(1, std::memory_order_acq_rel); // (par-render)
+		if (!m_compute) ParRender::g_inflight.fetch_sub(1, std::memory_order_acq_rel); // (par-render)
+	}
+	if (m_compute) {
+		// (corte-acb3) ~70 ACB/fot: el estado solo se copia cuando la pasada lo necesitara (rota, o detras del render);
+		// si la pasada ya paso esta ACB sigue su propia cadena (CommitReady compara el estado al entregar). Y el registro
+		// de efectos se recorta aqui tambien (lo que ninguna traduccion en vuelo empezo antes): sin entregas no crece.
+		auto oldest = m_log.End();
+		for (const auto& ahead: m_ahead) oldest = std::min(oldest, ahead->effects_from);
+		for (const auto& translator: m_translators)
+			if (translator->translating != 0 && translator->current != nullptr)
+				oldest = std::min(oldest, translator->current->effects_from);
+		if (m_blocked) oldest = std::min(oldest, m_blocked->effects_from);
+		m_log.DropBefore(oldest);
+		if (!m_broken && m_state_serial >= serial) {
+			m_done_serial = std::max(m_done_serial, serial);
+			if (!m_jobs.empty()) m_ahead_wake.notify_all();
+			return;
+		}
 	}
 	m_done_serial = serial;
-	if (!m_done_state) m_done_state = std::make_unique<CommandProcessor>(m_renderer, 0);
+	if (!m_done_state) m_done_state = std::make_unique<CommandProcessor>(m_renderer, m_queue_event_id);
 	m_done_state->CopyStateFrom(cp, false);
 	// (par-render: with nothing pushed - an A window - the workers have nothing to do; they resync when one comes, Push.)
 	if (!m_jobs.empty()) m_ahead_wake.notify_all();
@@ -469,12 +525,13 @@ bool Speculation::StatePass(const Job& job, uint64_t which) {
 		if (ramp > 0) size = std::min<uint32_t>(full, static_cast<uint32_t>(std::clamp(ramp, 8, 128)));
 	}
 	// (par-ligero) A light one: no boundaries, one chunk, the whole of it, for its record only (not for the workers).
-	if (job.light || job.whole) m_state->SetChunking(0); // (par-entera: whole, one chunk, for a worker)
+	// (corte-acb3) Una ACB: un solo trozo, entera, para un trabajador (son pequenas: ~0.05 ms de traduccion).
+	if (job.light || job.whole || m_compute) m_state->SetChunking(0); // (par-entera: whole, one chunk, for a worker)
 	else m_state->SetChunking(size, shadow_only);
 	// (corte-par, KYTY_CORTE_PAR=1, local/corte.h) Chunks end at the safe cut points too (C1); a chunk goes to a worker
 	// only when its segment is safe and big (>= Corte::MinWork). Which chunk goes where is a cost decision only: a worker
 	// chunk is committed through the same validation as any mode-4 chunk (C3/C4), so a misclassified one is not wrong.
-	const bool corte = Corte::ParOn() && !shadow_only && !job.light && !job.whole;
+	const bool corte = Corte::ParOn() && !shadow_only && !job.light && !job.whole && !m_compute;
 	static Corte::PlanOut plan; // (the state pass: one thread at a time, m_state_busy)
 	if (corte) {
 		Corte::Plan(job.commands, job.reset, plan);
@@ -495,14 +552,14 @@ bool Speculation::StatePass(const Job& job, uint64_t which) {
 		if (p2_any && !p1_big) Corte::gp.p2_dcb.fetch_add(1, std::memory_order_relaxed); // (empujada solo por PAR2)
 	}
 	// (par-expo) The DCB with the exposure chain: every chunk of it to the GPU thread, in order (local/par-render.h).
-	const bool expo_main = !job.light && ParRender::ExposureMain() && HoldsExposureChain(job.commands);
+	const bool expo_main = !m_compute && !job.light && ParRender::ExposureMain() && HoldsExposureChain(job.commands);
 	if (expo_main) ParRender::g_expo_dcb.fetch_add(1, std::memory_order_relaxed);
 	Pm4Execution execution;
 	for (;;) {
 		// A chunk from here: where it starts, and its record, which reads through the one before while that is not done.
 		Chunk chunk;
 		const uint32_t first_work = m_state->ChunkTotal(); // (corte-par: the chunk's first draw/dispatch index)
-		chunk.start = std::make_unique<CommandProcessor>(m_renderer, 0);
+		chunk.start = std::make_unique<CommandProcessor>(m_renderer, m_queue_event_id);
 		chunk.start->CopyStateFrom(*m_state, false);
 		chunk.at = execution;
 		{
@@ -535,6 +592,7 @@ bool Speculation::StatePass(const Job& job, uint64_t which) {
 			(w ? Corte::gp.trozos_worker : Corte::gp.trozos_render).fetch_add(1, std::memory_order_relaxed);
 		}
 		if (job.light) chunk.worker = false; // (par-ligero)
+		if (m_compute) chunk.worker = true;   // (corte-acb3)
 		if (expo_main) {
 			chunk.worker = false;
 			ParRender::g_expo_trozos.fetch_add(1, std::memory_order_relaxed);
@@ -791,6 +849,8 @@ Speculation::Outcome Speculation::CommitReady(CommandProcessor& cp, const Job& j
 				const auto waited = NowNs();
 				m_ahead_wake.wait(lock, [&] { return !translating(); });
 				m_wait_ns += NowNs() - waited;
+				if (m_compute) m_c_waits.fetch_add(1, std::memory_order_relaxed),
+				               m_c_wait_ns.fetch_add(NowNs() - waited, std::memory_order_relaxed); // (corte-acb3)
 				if (chunk == 0) ++m_waits_first, m_wait_first_ns += NowNs() - waited; // (par-trozo)
 				if (const auto* e = chunk == 0 ? EntryOf(job.serial) : nullptr; e != nullptr && e->job.whole)
 					++m_ent_waits, m_ent_wait_ns += NowNs() - waited; // (par-entera)
@@ -802,7 +862,7 @@ Speculation::Outcome Speculation::CommitReady(CommandProcessor& cp, const Job& j
 			// render caught up with the game, the DCB just pushed - it still held the pass before (0): the old condition
 			// never matched (log 20261213-195854-823: 1.08 whole tails/frame, 0.00 waits). The pass behind (on an earlier
 			// DCB the render already did) or broken at one before (the render did it: Done) resyncs to this one too.
-			if (!waited_pass && EsperaPase::On()) {
+			if (!waited_pass && !m_compute && EsperaPase::On()) { // (corte-acb3: las ACB nunca esperan a la pasada)
 				ResyncStatePass();
 				const auto* entry     = EntryOf(job.serial);
 				const bool  resync_ok = !(m_broken && m_done_serial < m_broken_at);
@@ -865,7 +925,7 @@ Speculation::Outcome Speculation::CommitReady(CommandProcessor& cp, const Job& j
 		}
 		chunk_end();
 	}
-	if (m_verifier) { // (par-verifica: para traducir otra vez cada segmento al entregarlo)
+	if (Verifier() != nullptr) { // (par-verifica: para traducir otra vez cada segmento al entregarlo)
 		result->v_commands = job.commands;
 		result->v_end      = end;
 	}
@@ -1005,6 +1065,7 @@ std::unique_ptr<Speculation::Result> Speculation::Translate(Translator& translat
 	// (What it translates is not done: nothing it does is an effect.)
 	auto* const effects  = std::exchange(Spec::t_effects, nullptr);
 	auto* const effects2 = std::exchange(Spec::t_effects2, nullptr); // (corte-acb)
+	const auto  effects_c = std::exchange(Spec::t_effects_c, {}); // (corte-acb3)
 	RenderContext::SetThreadExecutors(&translator.executors);
 	{
 	// (par-verifica, KYTY_PAR_VERIFICA=1) Lo que ve cada draw / dispatch, por segmento (seguidores a cero en cada uno).
@@ -1026,7 +1087,7 @@ std::unique_ptr<Speculation::Result> Speculation::Translate(Translator& translat
 	const uint32_t       v_sub0 = TejRepro::t_sub;
 	auto* const          v_hook0 = Spec::t_clean_value_hook;
 	auto* const          v_vals0 = t_vf_vals;
-	if (m_verifier && ParRender::Verifica()) {
+	if (Verifier() != nullptr && ParRender::Verifica()) {
 		if (!r.v_acc) r.v_acc = std::make_unique<TejRepro::Acc>(), r.v_acc_cs = std::make_unique<TejRepro::Acc>();
 		v_reset();
 		TejRepro::t_acc = r.v_acc.get(), TejRepro::t_acc_cs = r.v_acc_cs.get(), TejRepro::t_key = 0, TejRepro::t_sub = 0;
@@ -1143,6 +1204,7 @@ std::unique_ptr<Speculation::Result> Speculation::Translate(Translator& translat
 	if (GuestGpu::IsGpuThread()) RenderContext::SetThreadExecutors(nullptr);
 	Spec::t_effects  = effects;
 	Spec::t_effects2 = effects2; // (corte-acb)
+	Spec::t_effects_c = effects_c; // (corte-acb3)
 	DrawStateObserver::Invalidate();
 	r.end_ns     = NowNs();
 	r.progressed = !r.holes.empty() || spec.MadeProgress();
@@ -1354,14 +1416,14 @@ Speculation::Progress Speculation::CommitSegments(Result& result, CommandProcess
 		// (par-verifica, solo medida) El segmento que se va a entregar (paso todas las comprobaciones), traducido otra vez
 		// aqui desde el estado que la entrega tiene ahora y comparado. Si esa traduccion registro algo bajo el trabajo (las
 		// epocas), la entrega para como para cualquier registro (Changed): lo grabado nunca usa un bufer fundido.
-		if (m_verifier && result.v_on && result.owner != m_verifier.get()) {
+		if (Verifier() != nullptr && result.v_on && result.owner != Verifier()) {
 			const auto verified = CurrentEpochs();
 			const auto vf_dif0  = ParRender::g_vf_segs_dif.load(std::memory_order_relaxed); // (corte-acb)
 			Verify(result, index,
 			       index == 0                              ? *result.start_state
 			       : result.holes[index - 1].dwords == 0 ? *result.hole_states[index - 1] // (corte: ningun paquete)
 			                                               : cp);
-			if (DetachedOn()) { // (corte-acb: las ACB aparte)
+			if (m_compute) { // (corte-acb3: las ACB)
 				CorteAcb::Add(CorteAcb::g.vf_segs);
 				if (ParRender::g_vf_segs_dif.load(std::memory_order_relaxed) != vf_dif0) CorteAcb::Add(CorteAcb::g.vf_dif);
 			}
@@ -1464,7 +1526,7 @@ void Speculation::Verify(Result& result, size_t index, const CommandProcessor& s
 	if (index < result.holes.size()) stop = result.holes[index].after;
 	else if (result.v_end) stop = *result.v_end;
 	auto* const recorder0 = CommandScheduler::ThreadRecorder();
-	auto        vres      = Translate(*m_verifier, start, result.v_commands, at, nullptr, nullptr, stop ? &*stop : nullptr);
+	auto        vres      = Translate(*Verifier(), start, result.v_commands, at, nullptr, nullptr, stop ? &*stop : nullptr);
 	CommandScheduler::SetThreadRecorder(recorder0);
 	Spec::t_state = nullptr;
 	RenderContext::SetThreadExecutors(nullptr);
@@ -1845,7 +1907,37 @@ void Speculation::Report() {
 	// no llegaba nunca (log 20261212-200834-824: ninguna linea "main thread ... (prepare"). Ahora tambien cada
 	// KYTY_PAR_INFORME fotogramas (300 por defecto, ~5 s) con algo comprometido.
 	const uint64_t every = ReportEvery();
-	if ((m_whole + m_partly + m_none) % 2000 != 0 && m_renderer.FrameNumber() - m_report_frame < every) return;
+	if (m_compute && m_renderer.FrameNumber() - m_report_frame < every) return; // (corte-acb3: solo por fotogramas)
+	if (!m_compute && (m_whole + m_partly + m_none) % 2000 != 0 && m_renderer.FrameNumber() - m_report_frame < every) return;
+	if (m_compute) { // (corte-acb3) Solo lo suyo: los contadores globales del modo 4 son de la cola grafica.
+		const auto frame  = m_renderer.FrameNumber();
+		const auto frames = static_cast<double>(std::max<uint64_t>(frame - m_report_frame, 1));
+		m_report_frame    = frame;
+		const auto ms     = [&](uint64_t ns) { return static_cast<double>(ns) / 1e6 / frames; };
+		std::printf("[corte-acb3] cola 0x%x por fotograma: ACB enteras %.1f, en parte %.1f, ninguna %.1f; segmentos %.1f, huecos "
+		            "%.1f; trabajador conservado %.2f ms, tirado %.2f ms; entrega %.2f ms (preparar %.2f, enviar %.2f, despues "
+		            "%.2f, huecos %.2f); esperas al trabajador %.2f ms; sin trozo listo %.1f; arranque medio %.3f ms",
+		            static_cast<unsigned>(m_queue_event_id), m_whole / frames, m_partly / frames, m_none / frames,
+		            m_segments / frames, m_holes_run / frames, ms(m_kept_ns), ms(m_lost_ns), ms(m_commit_ns), ms(m_prepare_ns),
+		            ms(m_submit_ns), ms(m_after_ns), ms(m_hole_ns), ms(m_wait_ns), m_ahead_misses / frames,
+		            m_started != 0 ? static_cast<double>(m_start_delay_ns) / 1e6 / static_cast<double>(m_started) : 0.0);
+		std::vector<std::pair<const char*, uint64_t>> sorted(m_stop_reasons.begin(), m_stop_reasons.end());
+		std::ranges::sort(sorted, [](const auto& x, const auto& y) { return x.second > y.second; });
+		std::printf("; paradas:");
+		for (size_t i = 0; i < sorted.size() && i < 6; ++i)
+			std::printf(" %s %llu", sorted[i].first, static_cast<unsigned long long>(sorted[i].second));
+		std::printf("\n");
+		std::fflush(stdout);
+		m_stop_reasons.clear(), m_hole_reasons.clear();
+		m_whole = m_partly = m_none = m_segments = m_holes_run = m_waits_blocked = 0;
+		m_kept_ns = m_lost_ns = m_commit_ns = m_hole_ns = m_queue_ns = 0;
+		m_prepare_ns = m_submit_ns = m_after_ns = m_chunks_committed = 0;
+		{
+			std::lock_guard lock(m_mutex);
+			m_wait_ns = m_ahead_misses = m_start_delay_ns = m_started = m_waits_for_ahead = 0;
+		}
+		return;
+	}
 	const auto print = [](const char* title, std::unordered_map<const char*, uint64_t>& counts) {
 		std::vector<std::pair<const char*, uint64_t>> sorted(counts.begin(), counts.end());
 		std::ranges::sort(sorted, [](const auto& a, const auto& b) { return a.second > b.second; });
