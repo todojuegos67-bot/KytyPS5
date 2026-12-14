@@ -2355,14 +2355,38 @@ bool GpuSizedDynamicEnabled() {
 // (misma causa que la ordenacion del BVH arreglada con KYTY_BVH_SORT_KB=65536). Ahora: cota minima
 // KYTY_SRT_GPU_380B_KB (por defecto 65536 KB) desde el primer dispatch, y si una cuenta vista
 // despues supera la cota que se uso, 380b vuelve al camino antiguo (espera exacta) para siempre.
-std::atomic<bool> g_380b_fallback {false};
-constexpr uint64_t Shader380b = 0x380b6ffba703cef1ull;
-bool Gpu380bEnabled() {
+// 14/12 (srt-20261214-221543): con 380b sin esperar, la espera paso a 48ba2226632e8209, que lee el
+// mismo valor plano como cuenta. Generalizado: con KYTY_SRT_GPU_380B=1 vale para CUALQUIER shader
+// cuya cuenta de registros (dword 2 del V#) sea un valor plano (o plano + plano / + inmediato)
+// escrito por la GPU; si la cuenta no es plana, el bufer escrito espera como antes (sin cota fija
+// sin verificar). La vuelta al camino antiguo es por shader ([srt-380b]).
+std::mutex                   g_380b_mutex;
+std::unordered_set<uint64_t> g_380b_fallback;
+std::atomic<uint32_t>        g_380b_fallback_count {0};
+bool Gpu380bOn() {
 	static const bool on = [] {
 		const char* value = std::getenv("KYTY_SRT_GPU_380B");
 		return value != nullptr && value[0] == '1';
 	}();
-	return on && !g_380b_fallback.load(std::memory_order_relaxed);
+	return on;
+}
+bool Gpu380bEnabled(uint64_t shader_hash) {
+	if (!Gpu380bOn()) {
+		return false;
+	}
+	if (g_380b_fallback_count.load(std::memory_order_relaxed) == 0) {
+		return true;
+	}
+	std::lock_guard lock(g_380b_mutex);
+	return g_380b_fallback.count(shader_hash) == 0;
+}
+void Gpu380bFallback(uint64_t shader_hash, const char* why) {
+	std::lock_guard lock(g_380b_mutex);
+	if (g_380b_fallback.insert(shader_hash).second) {
+		g_380b_fallback_count.fetch_add(1, std::memory_order_relaxed);
+		std::fprintf(stderr, "[srt-380b] %016llx vuelve al camino antiguo: %s\n",
+		             static_cast<unsigned long long>(shader_hash), why);
+	}
 }
 uint64_t Gpu380bMinBytes() {
 	static const uint64_t bytes = [] {
@@ -2373,10 +2397,15 @@ uint64_t Gpu380bMinBytes() {
 	return bytes;
 }
 
+bool GpuSizedWrittenListed(uint64_t shader_hash);
+// Solo por el camino general de KYTY_SRT_GPU_380B (no por la lista clasica): exige cuenta plana.
+bool GpuSizedChainOnly(uint64_t shader_hash) {
+	return Gpu380bEnabled(shader_hash) && !GpuSizedWrittenListed(shader_hash);
+}
 bool GpuSizedWrittenEnabled(uint64_t shader_hash) {
-	if (shader_hash == Shader380b && Gpu380bEnabled()) {
-		return true;
-	}
+	return Gpu380bEnabled(shader_hash) || GpuSizedWrittenListed(shader_hash);
+}
+bool GpuSizedWrittenListed(uint64_t shader_hash) {
 	// Opt-in (KYTY_GPU_SIZED_WRITTEN=1): on by default, the title menu lost the device at ~57 s in
 	// three runs of three (a DISPATCH_INDIRECT hung, 2026-10-09); off, it did not.
 	static const bool enabled = [] {
@@ -2471,7 +2500,7 @@ uint32_t LearnedRecords(uint64_t shader_hash, uint32_t buffer, uint32_t flat_off
 		const char* value = std::getenv("KYTY_GPU_SIZED_DYNAMIC_MAX_KB");
 		return (value != nullptr ? std::strtoull(value, nullptr, 10) : 262144ull) * 1024ull;
 	}();
-	const bool     is_380b = shader_hash == Shader380b && Gpu380bEnabled();
+	const bool     is_380b = Gpu380bEnabled(shader_hash);
 	const uint64_t floor_bytes = is_380b ? std::max(min_bytes, Gpu380bMinBytes()) : min_bytes;
 	{
 		const uint64_t st = (dword1 >> 16u) & 0x3fffu;
@@ -2521,18 +2550,20 @@ uint32_t LearnedRecords(uint64_t shader_hash, uint32_t buffer, uint32_t flat_off
 	if (is_380b) {
 		// Verificacion: una cuenta vista que supera la cota usada antes = algun dispatch se quedo
 		// corto -> 380b vuelve al camino antiguo.
-		static std::atomic<uint32_t> last_bound {0};
-		const uint32_t               before = last_bound.load(std::memory_order_relaxed);
+		static std::mutex                             bound_mutex;
+		static std::unordered_map<uint64_t, uint32_t> bounds;
+		std::lock_guard                               bound_lock(bound_mutex);
+		uint32_t& last_bound = bounds[shader_hash ^ (uint64_t {buffer} << 48u)];
+		const uint32_t before = last_bound;
 		if (before != 0 && seen > before) {
-			g_380b_fallback.store(true, std::memory_order_relaxed);
-			std::fprintf(stderr, "[srt-380b] cuenta %u > cota usada %u: 380b vuelve al camino antiguo\n", seen, before);
+			Gpu380bFallback(shader_hash, fmt::format("cuenta {} > cota usada {}", seen, before).c_str());
 			return fallback;
 		}
 		const uint64_t st0 = (dword1 >> 16u) & 0x3fffu;
 		const uint64_t u0  = st0 == 0u ? 1u : st0;
 		const uint64_t b0  = std::clamp<uint64_t>(uint64_t {most} * u0 * 2u, floor_bytes, std::max(max_bytes, floor_bytes));
 		const auto     r0  = static_cast<uint32_t>(std::min<uint64_t>(b0 / u0, UINT32_MAX));
-		last_bound.store(r0, std::memory_order_relaxed);
+		last_bound = r0;
 		return r0;
 	}
 	if (most == 0) {
@@ -2798,7 +2829,9 @@ bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRuntime& run
 							const char* env = std::getenv("KYTY_GPU_SIZED_SSA");
 							return env == nullptr || env[0] != '0';
 						}();
-						if (gpu_records_flat == BufferResource::NoGpuRecords && ssa &&
+						// Camino general (KYTY_SRT_GPU_380B): solo con cuenta plana verificable.
+						const bool chain_only = base.written && GpuSizedChainOnly(program.shader_hash);
+						if (gpu_records_flat == BufferResource::NoGpuRecords && ssa && !chain_only &&
 						    ((value.dwords[1] >> 31u) & 1u) == 0u &&
 						    ((value.dwords[3] >> 23u) & 1u) == 0u) {
 							gpu_records_ssa = true;
@@ -3506,9 +3539,8 @@ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization&
 // (rework.md, Phase 2 first step; compute shader eaa507075716aa3b adds into a 70 MiB range and
 // caused half of all readbacks in a new game).
 void NoteComputePipelineFailed(uint64_t shader_hash) {
-	if (shader_hash == Shader380b && Gpu380bEnabled()) {
-		g_380b_fallback.store(true, std::memory_order_relaxed);
-		std::fprintf(stderr, "[srt-380b] su pipeline no compila: 380b vuelve al camino antiguo\n");
+	if (Gpu380bEnabled(shader_hash)) {
+		Gpu380bFallback(shader_hash, "su pipeline no compila");
 	}
 }
 
