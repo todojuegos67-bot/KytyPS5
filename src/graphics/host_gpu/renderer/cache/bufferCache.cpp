@@ -4294,6 +4294,8 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 		}
 	}
 	if (!made_sparse) {
+		// Phases below split Buffer::Create in [hitch-cost] (boot: 483 ms x33 for 112 MB, unknown where).
+		const CpuCost::Phase alloc_phase_("Buffer::Create::Alloc");
 		id = m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, overlap.begin,
 		                           AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress,
 		                           overlap.end - overlap.begin);
@@ -4344,13 +4346,20 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 				});
 			}
 		}
+		const CpuCost::Phase join_phase_("Buffer::Create::Join");
 		JoinOverlap(id, old_id, !overlap.has_stream_leap);
 	}
-	Register(id);
+	{
+		const CpuCost::Phase register_phase_("Buffer::Create::Register");
+		Register(id);
+	}
 	// What the absorbed buffers had made reachable stays reachable (their entries were just
 	// zeroed by their unregistration).
-	for (const auto& [address, bytes]: absorbed) {
-		(void)EnsureResident(buffer, address, bytes);
+	if (!absorbed.empty()) {
+		const CpuCost::Phase resident_phase_("Buffer::Create::Resident");
+		for (const auto& [address, bytes]: absorbed) {
+			(void)EnsureResident(buffer, address, bytes);
+		}
 	}
 	// An eagerly resident window (KYTY_LAZY_RESIDENT=0) is reachable through the table in full
 	// from now on, but only the ranges bindings sync get the guest's bytes, and the BDA walk only
