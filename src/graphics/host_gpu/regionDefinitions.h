@@ -38,6 +38,14 @@ using RegionBits = Common::BitArray<TRACKER_REGION_PAGES>;
 
 // Page-protection calls of the tracker (VirtualProtect on Windows), for the [hot-pages] line.
 inline std::atomic<uint64_t> g_tracker_protect_calls {0};
+
+// KYTY_PROTECT_REPEAT_GRANULE_KB ([protect-origen], RenderContext::HandleFault): CPU write faults
+// handled with one page, faults widened to the whole granule because the granule already faulted
+// in an earlier frame (a buffer the game rewrites every frame), and the extra pages those widened
+// faults made writable at once (each one a fault and a host call less if the game writes it).
+inline std::atomic<uint64_t> g_fault_single {0};
+inline std::atomic<uint64_t> g_fault_widened {0};
+inline std::atomic<uint64_t> g_fault_widened_pages {0};
 static_assert(sizeof(RegionBits) == TRACKER_REGION_PAGES / 8);
 
 } // namespace Libs::Graphics

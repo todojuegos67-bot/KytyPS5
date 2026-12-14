@@ -357,6 +357,77 @@ void VerifyNoAccess(uint64_t vaddr, uint64_t size) {
 #endif
 }
 thread_local const char* t_protect_kind = nullptr; // [page-protect]: the watcher change
+
+// [protect-origen] (always on, a few relaxed atomics a call): host protection calls per second
+// by origin (watcher change kind) and thread (GPU thread or any other: fault handlers, game),
+// printed every 5 s with the write faults of RenderContext::HandleFault (single page or widened
+// to a granule, KYTY_PROTECT_REPEAT_GRANULE_KB).
+enum ProtectOrigin : size_t { OriginGpuDirty, OriginGpuClean, OriginCpuClean, OriginCpuDirty, OriginStale, OriginQueue,
+	                          OriginOther, OriginCount };
+constexpr const char* PROTECT_ORIGIN_NAMES[OriginCount] = {"gpu-dirty", "gpu-clean", "cpu-clean", "cpu-dirty",
+                                                           "stale-fault", "cola", "otro"};
+std::array<std::array<std::atomic<uint64_t>, OriginCount>, 2> g_origin_calls {};
+std::atomic<int64_t>                                          g_origin_reported_ms {0};
+std::atomic<uint32_t>                                         g_origin_tick {0};
+
+ProtectOrigin CurrentOrigin(const char* kind) noexcept {
+	if (kind == nullptr) {
+		return OriginOther;
+	}
+	for (size_t i = 0; i < OriginQueue; i++) {
+		if (std::strcmp(kind, PROTECT_ORIGIN_NAMES[i]) == 0) {
+			return static_cast<ProtectOrigin>(i);
+		}
+	}
+	return OriginOther;
+}
+
+void OriginReport() noexcept {
+	if ((g_origin_tick.fetch_add(1, std::memory_order_relaxed) & 1023u) != 0) {
+		return;
+	}
+	const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+	                        std::chrono::steady_clock::now().time_since_epoch())
+	                        .count();
+	auto last = g_origin_reported_ms.load(std::memory_order_relaxed);
+	if (last == 0) {
+		g_origin_reported_ms.compare_exchange_strong(last, now_ms, std::memory_order_relaxed);
+		return;
+	}
+	if (now_ms - last < 5000 ||
+	    !g_origin_reported_ms.compare_exchange_strong(last, now_ms, std::memory_order_relaxed)) {
+		return;
+	}
+	const double secs = static_cast<double>(now_ms - last) / 1000.0;
+	std::string  line;
+	double       total = 0;
+	for (size_t t = 0; t < 2; t++) {
+		line += t == 0 ? " | hilo GPU:" : " | otros hilos:";
+		for (size_t o = 0; o < OriginCount; o++) {
+			const double n = static_cast<double>(g_origin_calls[t][o].exchange(0, std::memory_order_relaxed)) / secs;
+			total += n;
+			if (n >= 0.5) {
+				char item[64];
+				std::snprintf(item, sizeof(item), " %s %.0f", PROTECT_ORIGIN_NAMES[o], n);
+				line += item;
+			}
+		}
+	}
+	const double single  = static_cast<double>(g_fault_single.exchange(0, std::memory_order_relaxed)) / secs;
+	const double widened = static_cast<double>(g_fault_widened.exchange(0, std::memory_order_relaxed)) / secs;
+	const double extra   = static_cast<double>(g_fault_widened_pages.exchange(0, std::memory_order_relaxed)) / secs;
+	// Before (upper bound): every extra page a widened fault opened would have been one more fault
+	// and one more cpu-dirty call.
+	std::fprintf(stderr,
+	             "[protect-origen] %.1f s: llamadas VirtualProtect %.0f/s (antes, max. estimado %.0f/s)%s | "
+	             "fallos de escritura %.0f/s: de una pagina %.0f, ensanchados %.0f (+%.0f paginas/s abiertas de una vez)\n",
+	             secs, total, total + extra, line.c_str(), single + widened, single, widened, extra);
+}
+
+void NoteProtectOrigin(ProtectOrigin origin) noexcept {
+	g_origin_calls[Profiler::t_gpu_thread ? 0 : 1][origin].fetch_add(1, std::memory_order_relaxed);
+	OriginReport();
+}
 // KYTY_OPT_PROTECT: this watcher pass protects exact runs of changed pages (no unchanged page inside).
 thread_local bool t_opt_exact_release = false;
 
@@ -852,6 +923,7 @@ struct PageManager::Impl {
 		}
 		const auto t0 = std::chrono::steady_clock::now();
 		g_tracker_protect_calls.fetch_add(1, std::memory_order_relaxed);
+		NoteProtectOrigin(CurrentOrigin(t_protect_kind));
 		const bool ok = Libs::LibKernel::Memory::ProtectGuestHostMemory(vaddr, size, mode);
 		g_opt_protect.sync_ns.fetch_add(
 		    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -910,6 +982,7 @@ struct PageManager::Impl {
 		const auto t0 = Stats() != nullptr ? std::chrono::steady_clock::now()
 		                                   : std::chrono::steady_clock::time_point {};
 		g_tracker_protect_calls.fetch_add(1, std::memory_order_relaxed);
+		NoteProtectOrigin(CurrentOrigin(t_protect_kind));
 		const bool ok = Libs::LibKernel::Memory::ProtectGuestHostMemory(vaddr, size, mode);
 		if (Stats() != nullptr) {
 			Note(vaddr, size, mode,
@@ -1385,6 +1458,7 @@ public:
 				    std::memory_order_relaxed);
 				g_opt_protect.drain_calls.fetch_add(1, std::memory_order_relaxed);
 				g_tracker_protect_calls.fetch_add(1, std::memory_order_relaxed);
+				NoteProtectOrigin(OriginQueue);
 				m_applied++;
 				index = next;
 			}
@@ -1400,6 +1474,7 @@ public:
 				const auto request = m_queue.front();
 				m_queue.pop_front();
 				const auto applied_at = std::chrono::steady_clock::now();
+				NoteProtectOrigin(OriginQueue);
 				if (!Libs::LibKernel::Memory::ProtectGuestHostMemory(request.vaddr, request.size,
 				                                                     request.mode)) {
 					Fatal("address-space protection failed at 0x%016" PRIx64 ", mode=0x%08" PRIx32,
@@ -1538,6 +1613,7 @@ private:
 			m_queue.pop_front();
 			lock.unlock();
 			const auto begin = std::chrono::steady_clock::now();
+			NoteProtectOrigin(OriginQueue);
 			const bool ok = Libs::LibKernel::Memory::ProtectGuestHostMemory(
 			    request.vaddr, request.size, request.mode);
 			const auto elapsed = std::chrono::duration<double, std::milli>(
