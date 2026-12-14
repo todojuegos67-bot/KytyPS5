@@ -2347,7 +2347,36 @@ bool GpuSizedDynamicEnabled() {
 	return enabled;
 }
 
+// KYTY_SRT_GPU_380B=1 (apagado por defecto): CS 380b6ffba703cef1 (cadena del BVH de PSR) se liga
+// con la cuenta escrita por la GPU sin esperar (GPU_SIZED_DYNAMIC), como fb5ee753. En 89ed641a3 se
+// perdio el dispositivo: la cota aprendida (2x la mayor cuenta vista, minimo 256 KB) se quedaba
+// corta al cargar zona (la cuenta crece mas de 2x de golpe); el shader acota por la cuenta exacta,
+// pero lo que pasa del enlace se lee como 0 / se descarta -> arbol con ciclos -> recorrido en bucle
+// (misma causa que la ordenacion del BVH arreglada con KYTY_BVH_SORT_KB=65536). Ahora: cota minima
+// KYTY_SRT_GPU_380B_KB (por defecto 65536 KB) desde el primer dispatch, y si una cuenta vista
+// despues supera la cota que se uso, 380b vuelve al camino antiguo (espera exacta) para siempre.
+std::atomic<bool> g_380b_fallback {false};
+constexpr uint64_t Shader380b = 0x380b6ffba703cef1ull;
+bool Gpu380bEnabled() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_SRT_GPU_380B");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on && !g_380b_fallback.load(std::memory_order_relaxed);
+}
+uint64_t Gpu380bMinBytes() {
+	static const uint64_t bytes = [] {
+		const char* value = std::getenv("KYTY_SRT_GPU_380B_KB");
+		const auto  kb    = value != nullptr ? std::strtoull(value, nullptr, 10) : 65536ull;
+		return (kb == 0 ? 65536ull : kb) * 1024ull;
+	}();
+	return bytes;
+}
+
 bool GpuSizedWrittenEnabled(uint64_t shader_hash) {
+	if (shader_hash == Shader380b && Gpu380bEnabled()) {
+		return true;
+	}
 	// Opt-in (KYTY_GPU_SIZED_WRITTEN=1): on by default, the title menu lost the device at ~57 s in
 	// three runs of three (a DISPATCH_INDIRECT hung, 2026-10-09); off, it did not.
 	static const bool enabled = [] {
@@ -2442,6 +2471,15 @@ uint32_t LearnedRecords(uint64_t shader_hash, uint32_t buffer, uint32_t flat_off
 		const char* value = std::getenv("KYTY_GPU_SIZED_DYNAMIC_MAX_KB");
 		return (value != nullptr ? std::strtoull(value, nullptr, 10) : 262144ull) * 1024ull;
 	}();
+	const bool     is_380b = shader_hash == Shader380b && Gpu380bEnabled();
+	const uint64_t floor_bytes = is_380b ? std::max(min_bytes, Gpu380bMinBytes()) : min_bytes;
+	{
+		const uint64_t st = (dword1 >> 16u) & 0x3fffu;
+		const uint64_t u  = st == 0u ? 1u : st;
+		if (is_380b) {
+			fallback = std::max<uint32_t>(fallback, static_cast<uint32_t>(std::min<uint64_t>(floor_bytes / u, UINT32_MAX)));
+		}
+	}
 	if (runtime.peek_gpu_dword == nullptr) {
 		return fallback;
 	}
@@ -2479,6 +2517,23 @@ uint32_t LearnedRecords(uint64_t shader_hash, uint32_t buffer, uint32_t flat_off
 				             static_cast<unsigned long long>(shader_hash), buffer, most);
 			}
 		}
+	}
+	if (is_380b) {
+		// Verificacion: una cuenta vista que supera la cota usada antes = algun dispatch se quedo
+		// corto -> 380b vuelve al camino antiguo.
+		static std::atomic<uint32_t> last_bound {0};
+		const uint32_t               before = last_bound.load(std::memory_order_relaxed);
+		if (before != 0 && seen > before) {
+			g_380b_fallback.store(true, std::memory_order_relaxed);
+			std::fprintf(stderr, "[srt-380b] cuenta %u > cota usada %u: 380b vuelve al camino antiguo\n", seen, before);
+			return fallback;
+		}
+		const uint64_t st0 = (dword1 >> 16u) & 0x3fffu;
+		const uint64_t u0  = st0 == 0u ? 1u : st0;
+		const uint64_t b0  = std::clamp<uint64_t>(uint64_t {most} * u0 * 2u, floor_bytes, std::max(max_bytes, floor_bytes));
+		const auto     r0  = static_cast<uint32_t>(std::min<uint64_t>(b0 / u0, UINT32_MAX));
+		last_bound.store(r0, std::memory_order_relaxed);
+		return r0;
 	}
 	if (most == 0) {
 		return fallback;
