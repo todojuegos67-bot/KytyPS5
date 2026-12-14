@@ -79,3 +79,23 @@ diferencias. Todos los fabricantes (sólo Vulkan estándar). No se reduce el RT.
 - `render.h`/`context.cpp`: `CommandBuffer::m_direct` (el búfer del grabador siempre graba directo).
 - Camino rápido: con `KYTY_MT` apagado no se crea ningún grabador; cada redirección es una lectura de
   un atómico estático a 0 (`s_recorders`) y sigue el camino de siempre.
+
+## 5. Idea del usuario (14/12): DCB paralelos del juego y reutilización
+
+- En PS5 el juego (sistema de jobs de Insomniac, ~7 núcleos) construye sus command buffers en paralelo
+  (Ghidra: UpdateBindlessJob 0x3d64b80 lanzado en 0x3f11334, SyncBindlessJob 0x3d651a4). Si cada DCB
+  lleva su propio estado (o casi), cada uno se traduce en su propio trabajador con su grabador (fase 1)
+  y se entrega en orden: **sin especulación**. Esto cambia la fase 3: el "state pass" sólo hace falta
+  para los DCB que hereden estado.
+- Reutilización ("lo más parecido a mandarlos directos"): muchos DCB se repiten casi iguales cada
+  fotograma. Grabar su traducción Vulkan una vez y reenviarla mientras no cambien ni sus bytes (hash de
+  paquetes + IB) ni las versiones de lo que referencian (épocas de buffer/imagen/descriptor, etiquetas,
+  memoria leída por SRT); a la mínima diferencia, traducción normal. Va como fase 5, después de la 2
+  (necesita la misma comparación a 0 diferencias para validarse).
+- **Antes de construir nada, medir** (`KYTY_MT_STATS=1`, `src/libs/agc.cpp`, línea `[mt-dcb]` cada
+  segundo, DCB y ACB por separado): envíos por segundo, dwords, IB y draws+dispatch por envío,
+  % con CLEAR_STATE en sus primeros 256 dwords (estado propio), % con SET_CONTEXT_REG, y % de envíos
+  idénticos byte a byte (nivel superior + IB de un nivel) a uno visto en el último ~1-2 s, con su % de
+  dwords. Es la cota superior de lo reutilizable (los recursos no se cuentan aún).
+- Decisión con esos datos: estado propio alto → fase 3 directa por DCB; repetidos altos → la
+  reutilización tiene sentido; bajos → no se construye.

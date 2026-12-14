@@ -26,6 +26,9 @@
 #include "loader/systemContent.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <mutex>
+#include <unordered_set>
 #include <chrono>
 #include <cstdio>
 #include <functional>
@@ -4283,7 +4286,113 @@ struct TessellationDriverState {
 
 static TessellationDriverState g_tessellation_driver_state {};
 
+// KYTY_MT_STATS=1 (docs/WOLV-MT-PLAN.md, datos para las fases 2-3 y la reutilizacion): por cada DCB/ACB que
+// el juego envia, su tamano (nivel superior + INDIRECT_BUFFER de un nivel), si empieza con su propio estado
+// (CLEAR_STATE en los primeros 256 dwords de su contenido) y si su contenido es identico, byte a byte, a uno ya
+// visto en la ventana de 1 s actual o la anterior (cota superior de lo reutilizable: sin contar recursos).
+// Linea [mt-dcb] cada segundo. Sin la variable: nada (una lectura de un bool estatico).
+namespace MtDcbStats {
+struct Scan {
+	uint64_t hash   = 0;
+	uint64_t dwords = 0;
+	uint32_t ibs    = 0;
+	uint32_t ctx    = 0; // SET_CONTEXT_REG packets
+	uint32_t draws  = 0;
+	bool     clear  = false;
+};
+inline uint64_t Mix(uint64_t h, const uint32_t* p, uint32_t n) {
+	for (uint32_t i = 0; i < n; i++) {
+		h = (h ^ p[i]) * 0x100000001b3ull;
+	}
+	return h;
+}
+inline void Walk(const uint32_t* p, uint32_t n, Scan& s, int depth, uint64_t& seen) {
+	s.hash = Mix(s.hash, p, n);
+	s.dwords += n;
+	for (uint32_t i = 0; i < n;) {
+		const uint32_t h = p[i];
+		if ((h >> 30u) != 3u) { // type 0/2: skip one dword (type 0 with its count)
+			i += (h >> 30u) == 0u ? ((h >> 16u) & 0x3fffu) + 2u : 1u;
+			seen += 1;
+			continue;
+		}
+		const uint32_t op  = (h >> 8u) & 0xffu;
+		const uint32_t len = ((h >> 16u) & 0x3fffu) + 2u;
+		if (seen < 256 && op == Pm4::IT_CLEAR_STATE) s.clear = true;
+		if (op == Pm4::IT_SET_CONTEXT_REG) s.ctx++;
+		if (op == Pm4::IT_DRAW_INDEX_2 || op == Pm4::IT_DRAW_INDEX_AUTO || op == Pm4::IT_DRAW_INDEX_OFFSET_2 ||
+		    op == Pm4::IT_DRAW_INDIRECT || op == Pm4::IT_DRAW_INDEX_INDIRECT || op == Pm4::IT_DRAW_INDIRECT_MULTI ||
+		    op == Pm4::IT_DRAW_INDEX_INDIRECT_MULTI || op == Pm4::IT_DISPATCH_DIRECT || op == Pm4::IT_DISPATCH_INDIRECT)
+			s.draws++;
+		if (op == Pm4::IT_INDIRECT_BUFFER && depth == 0 && i + 3 < n) {
+			const uint64_t addr = p[i + 1] | (uint64_t {p[i + 2] & 0xffffu} << 32u);
+			const uint32_t size = p[i + 3] & 0xfffffu;
+			s.ibs++;
+			if (addr != 0 && size != 0) Walk(reinterpret_cast<const uint32_t*>(addr), size, s, 1, seen);
+		}
+		seen += len;
+		i += len;
+	}
+}
+struct Kind {
+	uint64_t n = 0, dwords = 0, clear = 0, ctx = 0, repeat = 0, repeat_dwords = 0, draws = 0, ibs = 0;
+};
+inline std::mutex                   g_mutex;
+inline Kind                         g_kind[2]; // 0 DCB, 1 ACB
+inline std::unordered_set<uint64_t> g_now, g_prev;
+inline std::chrono::steady_clock::time_point g_start {};
+inline bool Enabled() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_MT_STATS");
+		return v != nullptr && v[0] == '1';
+	}();
+	return on;
+}
+inline void Note(int kind, const uint32_t* p, uint32_t n) {
+	Scan     s;
+	uint64_t seen = 0;
+	s.hash        = 0xcbf29ce484222325ull ^ static_cast<uint64_t>(kind);
+	Walk(p, n, s, 0, seen);
+	std::lock_guard lock(g_mutex);
+	const auto now = std::chrono::steady_clock::now();
+	if (g_start.time_since_epoch().count() == 0) g_start = now;
+	auto& k = g_kind[kind];
+	k.n++;
+	k.dwords += s.dwords;
+	k.ibs += s.ibs;
+	k.draws += s.draws;
+	k.clear += s.clear ? 1 : 0;
+	k.ctx += s.ctx != 0 ? 1 : 0;
+	if (g_now.count(s.hash) != 0 || g_prev.count(s.hash) != 0) {
+		k.repeat++;
+		k.repeat_dwords += s.dwords;
+	}
+	g_now.insert(s.hash);
+	if (now - g_start >= std::chrono::seconds(1)) {
+		const double secs = std::chrono::duration<double>(now - g_start).count();
+		for (int i = 0; i < 2; i++) {
+			const auto& q   = g_kind[i];
+			const double nn = q.n != 0 ? static_cast<double>(q.n) : 1.0;
+			std::fprintf(stderr,
+			             "[mt-dcb] %s %.0f/s %.0f dw/s (media %.0f dw, %.1f IB, %.0f draws+dispatch) | estado propio (CLEAR_STATE) "
+			             "%.0f%% | con SET_CONTEXT_REG %.0f%% | repetidos identicos %.0f%% (%.0f%% de los dwords)\n",
+			             i == 0 ? "DCB" : "ACB", static_cast<double>(q.n) / secs, static_cast<double>(q.dwords) / secs,
+			             static_cast<double>(q.dwords) / nn, static_cast<double>(q.ibs) / nn,
+			             static_cast<double>(q.draws) / nn, 100.0 * static_cast<double>(q.clear) / nn,
+			             100.0 * static_cast<double>(q.ctx) / nn, 100.0 * static_cast<double>(q.repeat) / nn,
+			             q.dwords != 0 ? 100.0 * static_cast<double>(q.repeat_dwords) / static_cast<double>(q.dwords)
+			                           : 0.0);
+			g_kind[i] = {};
+		}
+		g_prev.swap(g_now);
+		g_now.clear();
+		g_start = now;
+	}
+}
+} // namespace MtDcbStats
+
 static void submit_dcb(uint32_t* dcb, uint32_t size_in_dwords) {
+	if (MtDcbStats::Enabled()) [[unlikely]] MtDcbStats::Note(0, dcb, size_in_dwords);
 	GraphicsDbgDumpDcb("d", size_in_dwords, dcb);
 	EXIT_IF(g_renderer == nullptr);
 	g_renderer->GetGpu().Submit(std::span {dcb, size_in_dwords}, {});
@@ -4342,6 +4451,7 @@ static void submit_acb(uint32_t queue, uint32_t* acb, uint32_t size_in_dwords) {
 		AgcTrace("\t acb[%u] = 0x%08" PRIx32 "\n", i, acb[i]);
 	}
 
+	if (MtDcbStats::Enabled()) [[unlikely]] MtDcbStats::Note(1, acb, size_in_dwords);
 	GraphicsDbgDumpDcb("a", size_in_dwords, acb);
 
 	EXIT_IF(g_renderer == nullptr);
