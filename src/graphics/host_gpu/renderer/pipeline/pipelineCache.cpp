@@ -981,7 +981,75 @@ bool SrtConditionReadRefused(uint64_t address, std::span<const uint32_t> values)
 // gameplay (2ea3957af2daf690 on the graphics queue, fb5ee753d43f3f0b on an async queue).
 // KYTY_SRT_DEFER_TOP=1: which shaders' SRT refreshes defer (read GPU-written bytes), by phase,
 // read size and condition reads, with the last address; the top 10 every 5 s ([srt-defer-top]).
+// [srt-tipos] (por defecto on, KYTY_SRT_TIPOS=0 lo apaga): las lecturas de bytes escritos por la
+// GPU que obligan a esperar, por tipo (fase del materializador: flat, buffers = punteros/V#,
+// extents = tamano de dispatch, images = T#, samplers; cond = condicion srt-condition) y los
+// shaders que mas esperas causan, cada 5 s. Sirve para decidir que parte llevar a la GPU.
+void NoteSrtWaitKind(uint64_t address, uint64_t bytes) {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_SRT_TIPOS");
+		return value == nullptr || value[0] != '0';
+	}();
+	if (!enabled) {
+		return;
+	}
+	struct Kinds {
+		uint64_t n[7] = {};
+	};
+	static const char* const               names[7] = {"cond", "flat", "buffers", "extents", "images", "samplers", "otro"};
+	static std::mutex                      mutex;
+	static std::unordered_map<uint64_t, Kinds> by_shader;
+	static Kinds                           total;
+	static auto                            last = std::chrono::steady_clock::now();
+	const std::string_view                 phase = ShaderRecompiler::IR::MaterializePhase();
+	uint32_t                               kind  = 6;
+	if (ShaderRecompiler::IR::SrtEvaluatingCondition()) {
+		kind = 0;
+	} else {
+		for (uint32_t i = 1; i < 6; i++) {
+			if (phase == names[i]) {
+				kind = i;
+				break;
+			}
+		}
+	}
+	std::lock_guard lock(mutex);
+	total.n[kind]++;
+	by_shader[t_srt_shader_hash].n[kind]++;
+	const auto now = std::chrono::steady_clock::now();
+	if (now - last < std::chrono::seconds(5)) {
+		return;
+	}
+	const double seconds = std::chrono::duration<double>(now - last).count();
+	last                 = now;
+	std::string text = "[srt-tipos] lecturas que esperan a la GPU por tipo:";
+	for (uint32_t i = 0; i < 7; i++) {
+		text += fmt::format(" {} {:.1f}/s", names[i], static_cast<double>(total.n[i]) / seconds);
+	}
+	text += fmt::format(" | {} shaders\n", by_shader.size());
+	std::vector<std::pair<uint64_t, Kinds>> top(by_shader.begin(), by_shader.end());
+	auto sum = [](const Kinds& k) {
+		uint64_t s = 0;
+		for (auto v: k.n) s += v;
+		return s;
+	};
+	std::sort(top.begin(), top.end(), [&](const auto& a, const auto& b) { return sum(a.second) > sum(b.second); });
+	for (size_t i = 0; i < top.size() && i < 8; i++) {
+		text += fmt::format("[srt-tipos]   {:016x} {:.1f}/s:", top[i].first, static_cast<double>(sum(top[i].second)) / seconds);
+		for (uint32_t k = 0; k < 7; k++) {
+			if (top[i].second.n[k] != 0) {
+				text += fmt::format(" {}={}", names[k], top[i].second.n[k]);
+			}
+		}
+		text += fmt::format(" (ultima 0x{:x}, {} B)\n", address, bytes);
+	}
+	std::fputs(text.c_str(), stderr);
+	total = {};
+	by_shader.clear();
+}
+
 void NoteSrtDeferRead(uint64_t address, uint64_t bytes) {
+	NoteSrtWaitKind(address, bytes);
 	static const bool enabled = std::getenv("KYTY_SRT_DEFER_TOP") != nullptr;
 	if (!enabled) {
 		return;
@@ -1042,6 +1110,7 @@ bool SrtEarlyRead(uint64_t address, std::span<uint32_t> values) {
 		t_srt_defer_tick = std::max(t_srt_defer_tick, wait_tick);
 		t_srt_defer_reads++;
 		t_srt_early_wait = true;
+		NoteSrtWaitKind(address, values.size_bytes());
 		return false;
 	}
 	return result == 1;
