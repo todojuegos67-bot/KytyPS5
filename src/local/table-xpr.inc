@@ -3121,7 +3121,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 										break;
 									}
 							}
-							if (spec != nullptr) spec->NoteCleanRead(address, size);
+							if (spec != nullptr) spec->NoteCleanReadRing(address, size);
 							device = upload.BufferDeviceAddress() + offset;
 							LiveCounters::Add(LiveCounters::TableRingCopies);
 							LiveCounters::Add(LiveCounters::TableRingBytes, size);

@@ -40,6 +40,10 @@ class Image;
 class StreamBuffer;
 } // namespace Libs::Graphics
 
+namespace Libs::LibKernel::Memory {
+bool TryReadBackingToHost(uint64_t vaddr, void* data, uint64_t size);
+} // namespace Libs::LibKernel::Memory
+
 namespace Libs::Graphics::Spec {
 
 struct Range {
@@ -54,6 +58,16 @@ inline thread_local void (*t_clean_value_hook)(uint64_t address, uint64_t bytes,
 inline void CleanValue(uint64_t address, uint64_t bytes, const void* data) {
 	if (t_clean_value_hook != nullptr) t_clean_value_hook(address, bytes, data);
 }
+// (corte-limpias, 12-14) Worker threads (Speculation::AheadRun) keep each clean read's bytes hash (State::clean_vals):
+// the commit hashes the guest memory again and stops (the render thread translates the rest in order) where the game's
+// CPU rewrote what the worker read (V#/T#/S# descriptors, user data tables, constants, indirect args read on the CPU)
+// after it translated. Its writes are not in the effects log (only the emulator's are) and the fault path does not note
+// them as host writes: before this nothing saw them (par-verifica H3). The state pass and the render thread: off.
+inline thread_local bool t_track_values = false;
+struct CleanVal {
+	uint64_t address = 0, hash = 0;
+	uint32_t bytes = 0;
+};
 struct MemoryWrite {
 	uint64_t address = 0;
 	uint64_t value   = 0; // a copy's source address
@@ -100,7 +114,8 @@ struct RingCopy {
 // The notes' counts: a segment's notes are those after the previous segment's counts, up to its own.
 struct Counts {
 	size_t current = 0, written = 0, bda = 0, invalidated = 0, writes = 0, touched_images = 0, touched_buffers = 0,
-	       clean_reads = 0, feedbacks = 0, buffer_ranges = 0, sets = 0, chain_reads = 0, waits = 0, cpu_copies = 0, ring_copies = 0;
+	       clean_reads = 0, feedbacks = 0, buffer_ranges = 0, sets = 0, chain_reads = 0, waits = 0, cpu_copies = 0, ring_copies = 0,
+	       clean_vals = 0;
 };
 
 // An image's barrier state as a segment found it (the commit transitions the image there first if other work moved
@@ -196,10 +211,15 @@ struct State {
 	std::vector<Range> cpu_copies;
 	// - (corte-anillo) the guest memory it copied into its upload rings, refreshed at its commit (RingCopy).
 	std::vector<RingCopy> ring_copies;
+	std::vector<CleanVal> clean_vals; // (corte-limpias)
 	std::vector<GuestRange>                  bda;
 	bool                                     bda_all = false; // the open segment's
 	std::vector<MemoryWrite>                 writes;
 	std::vector<std::pair<Image*, uint64_t>> touched_images; // and the serial
+	// (corte-tex, 12-14) Per touched image (same index): its CPU/buffer dirty bits when the translation used it
+	// (DirtyBits). The commit stops when they are set now and were not then: the game wrote the texture (or a GPU buffer
+	// write its bytes) between the worker's translation and the commit; the in-order translation would upload it there.
+	std::vector<uint8_t> touched_dirty;
 	std::vector<Common::SlotId>              touched_buffers;
 	// All segments' current and written ranges and guest memory writes, for the caches' questions; the open
 	// segment's guest memory writes (made after its work: its work cannot read them) and the sources of its copies
@@ -235,7 +255,7 @@ struct State {
 		return {current.size(),        written.size(),         bda.size(),         invalidated.size(), writes.size(),
 		        touched_images.size(), touched_buffers.size(), clean_reads.size(), feedbacks.size(), buffer_ranges.size(),
 		        sets.size(),           chain_reads.size(),     waits.size(),       cpu_copies.size(),
-		        ring_copies.size()};
+		        ring_copies.size(),    clean_vals.size()};
 	}
 	// Its pending guest memory writes or a previous speculation's over the range; the ranges its work or a previous
 	// one's writes.
@@ -277,7 +297,31 @@ struct State {
 		}
 	}
 	void NoteInvalidated(uint64_t address, uint64_t size) { (void)Note(invalidated, Sealed().invalidated, address, size); }
-	void NoteCleanRead(uint64_t address, uint64_t size) { (void)Note(clean_reads, Sealed().clean_reads, address, size); }
+	// (corte-limpias) A clean read: noted; on a worker thread its bytes' hash is kept too (read from the backing, no
+	// page fault), for the commit to compare (Speculation::CommitSegments).
+	void NoteCleanRead(uint64_t address, uint64_t size) {
+		(void)Note(clean_reads, Sealed().clean_reads, address, size);
+		if (t_track_values && size != 0 && size <= MaxCleanVal) {
+			static thread_local uint8_t tmp[MaxCleanVal];
+			if (Libs::LibKernel::Memory::TryReadBackingToHost(address, tmp, size)) KeepValue(address, size, tmp);
+		}
+	}
+	// A clean read whose bytes are a ring copy (NoteRingCopy: refreshed at the commit, not a stop): noted only.
+	void NoteCleanReadRing(uint64_t address, uint64_t size) { (void)Note(clean_reads, Sealed().clean_reads, address, size); }
+	// A clean read and its bytes (the ones the translation uses): noted, kept, and the hook (par-verifica H3).
+	void NoteCleanValue(uint64_t address, uint64_t size, const void* data) {
+		(void)Note(clean_reads, Sealed().clean_reads, address, size);
+		if (t_track_values && size != 0) KeepValue(address, size, data);
+		CleanValue(address, size, data);
+	}
+	static constexpr uint64_t MaxCleanVal = 4096;
+	void KeepValue(uint64_t address, uint64_t size, const void* data) {
+		const auto h = RingHash(static_cast<const uint8_t*>(data), size);
+		if (clean_vals.size() > Sealed().clean_vals && clean_vals.back().address == address && clean_vals.back().bytes == size &&
+		    clean_vals.back().hash == h)
+			return;
+		clean_vals.push_back({address, h, static_cast<uint32_t>(size)});
+	}
 	void NoteBufferRange(uint64_t address, uint64_t size) { (void)Note(buffer_ranges, Sealed().buffer_ranges, address, size); }
 	void NoteCpuCopy(uint64_t address, uint64_t size) { (void)Note(cpu_copies, Sealed().cpu_copies, address, size); }
 	// (corte-anillo) `bytes` (read from guest memory now) were copied to `host` in its upload ring.
@@ -355,21 +399,21 @@ struct State {
 		const uint64_t bytes = uint64_t {4} * count;
 		if (bytes != 0 && !pending.MayHold(address, bytes)) {
 			std::memcpy(out, reinterpret_cast<const void*>(address), bytes);
-			if (clean) NoteCleanRead(address, bytes), CleanValue(address, bytes, out);
+			if (clean) NoteCleanValue(address, bytes, out);
 			return true;
 		}
 		if (bytes != 0 && !journal_set.Intersects(address, bytes) && !written_set.Intersects(address, bytes) &&
 		    !chain_written.Intersects(address, bytes) &&
 		    (previous.load(std::memory_order_relaxed) == nullptr || !chain_journal.Intersects(address, bytes))) {
 			std::memcpy(out, reinterpret_cast<const void*>(address), bytes);
-			if (clean) NoteCleanRead(address, bytes), CleanValue(address, bytes, out);
+			if (clean) NoteCleanValue(address, bytes, out);
 			return true;
 		}
 		for (uint32_t i = 0; i < count; ++i) {
 			const uint64_t at = address + 4ull * i;
 			const State*   by = nullptr;
 			if (!ReadWord(at, out[i], by)) return false;
-			if (by == nullptr && clean) NoteCleanRead(at, 4), CleanValue(at, 4, &out[i]);
+			if (by == nullptr && clean) NoteCleanValue(at, 4, &out[i]);
 			else if (by != nullptr && by != this) chain_reads.push_back({at, out[i]});
 		}
 		return true;
@@ -404,7 +448,7 @@ struct State {
 		const auto source = latest->value + (at - latest->address);
 		if (state.JournalIntersects(source, 4) || state.WrittenIntersects(source, 4)) return false;
 		std::memcpy(&value, reinterpret_cast<const void*>(source), 4);
-		if (&state == this) NoteCleanRead(source, 4), CleanValue(source, 4, &value);
+		if (&state == this) NoteCleanValue(source, 4, &value);
 		return true;
 	}
 
@@ -421,6 +465,7 @@ struct State {
 		invalidated.resize(std::min(invalidated.size(), checkpoint.invalidated));
 		writes.resize(std::min(writes.size(), checkpoint.writes));
 		touched_images.resize(std::min(touched_images.size(), checkpoint.touched_images));
+		touched_dirty.resize(touched_images.size());
 		touched_buffers.resize(std::min(touched_buffers.size(), checkpoint.touched_buffers));
 		clean_reads.resize(std::min(clean_reads.size(), checkpoint.clean_reads));
 		feedbacks.resize(std::min(feedbacks.size(), checkpoint.feedbacks));
@@ -430,6 +475,7 @@ struct State {
 		waits.resize(std::min(waits.size(), checkpoint.waits));
 		cpu_copies.resize(std::min(cpu_copies.size(), checkpoint.cpu_copies));
 		ring_copies.resize(std::min(ring_copies.size(), checkpoint.ring_copies));
+		clean_vals.resize(std::min(clean_vals.size(), checkpoint.clean_vals));
 		bda_all = checkpoint_bda_all;
 	}
 
@@ -445,10 +491,12 @@ struct State {
 		waits.clear();
 		cpu_copies.clear();
 		ring_copies.clear();
+		clean_vals.clear();
 		bda.clear();
 		bda_all = false;
 		writes.clear();
 		touched_images.clear();
+		touched_dirty.clear();
 		touched_buffers.clear();
 		current_set.Clear();
 		written_set.Clear();

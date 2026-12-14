@@ -1,5 +1,5 @@
 #pragma once
-// (envio-junto, 12-14) KYTY_ENVIO_JUNTO=1 (apagado por defecto; KYTY_LIGERA=1 lo enciende; "KYTY_ENVIO_JUNTO_AB=1" en una
+// (envio-junto, 12-14) KYTY_ENVIO_JUNTO=1 (apagado por defecto; KYTY_LIGERA=1 ya no lo enciende; "KYTY_ENVIO_JUNTO_AB=1" en una
 // ventana de KYTY_CONVAR_AB). Logs 20261214-024958-726 (ciclos 3-4) / 033251-232, zona ligera: ~49 vkQueueSubmit por
 // fotograma, GPU parada ~1.4 ms de 10, de ellos ~0.53 ms huecos del driver entre entregas (63 huecos).
 // Que cambia: el grabador (Kyty.Record) que va retrasado (el siguiente trozo ya esta publicado) y con la GPU aun
@@ -33,7 +33,11 @@ inline std::atomic<int>* g_slot = nullptr;
 	if (v != nullptr && v[0] == '1') modo = 1;
 	else if (v != nullptr && v[0] == '0') modo = 0;
 	else if (ab != nullptr && std::strstr(ab, "KYTY_ENVIO_JUNTO_AB") != nullptr) modo = 2;
-	else if (l != nullptr && l[0] == '1') modo = 1;
+	// (corte-verifica, 12-14) KYTY_LIGERA ya NO lo enciende: log 20261214-043608-963, 1.00 entregas por llamada en todos
+	// los informes (lo guardado se entrega antes del siguiente paquete diferido en el 76 %, al acabar los trozos en el
+	// 16 %, con la GPU libre en el 8 %; nunca 8 lotes ni 1 ms): ninguna llamada ahorrada y un vkGetSemaphoreCounterValue
+	// mas por entrega. Solo con KYTY_ENVIO_JUNTO=1 explicito (medida).
+	(void)l;
 	int esperado = -1;
 	if (g_modo.compare_exchange_strong(esperado, modo, std::memory_order_relaxed)) {
 		std::printf("[envio-junto] KYTY_ENVIO_JUNTO: %s\n",

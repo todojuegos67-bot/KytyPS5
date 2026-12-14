@@ -2036,7 +2036,11 @@ void TextureCache::TouchImage(Image& image) {
 		// escribia la linea del slot del gestor que el render escribe en el mismo draw.
 		if (TejLinea::g_count_touch.load(std::memory_order_relaxed)) TejLinea::Add(TejLinea::TexTouch);
 		auto& touched = spec->touched_images;
-		if (touched.empty() || touched.back().first != &image) touched.emplace_back(&image, image.serial);
+		if (touched.empty() || touched.back().first != &image) {
+			touched.emplace_back(&image, image.serial);
+			spec->touched_dirty.resize(touched.size() - 1);
+			spec->touched_dirty.push_back(DirtyBits(image)); // (corte-tex)
+		}
 		return;
 	}
 	GestorMem::Tocar(image.gestor_id); // (M7) sin locks

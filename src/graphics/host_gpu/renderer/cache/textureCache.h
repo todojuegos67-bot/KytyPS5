@@ -190,6 +190,12 @@ public:
 	// Whether FindTexture with `desc` uploads anything first: guest bytes the CPU wrote, a GPU buffer write over them or
 	// over the stencil plane. A sampled view of a texture whose levels below it stay dirty (RefreshTextureLevels) needs
 	// its own levels' bytes only. Caller holds no lock (the render thread's images).
+	// (corte-tex) The bits RefreshPending looks at, packed: a speculation notes them per touched image and its commit
+	// compares (Speculation::Changed).
+	[[nodiscard]] static uint8_t DirtyBits(const Image& image) noexcept {
+		return static_cast<uint8_t>((image.IsBufferModified() ? 1u : 0u) | (image.IsStencilModified() ? 2u : 0u) |
+		                            (image.IsMaybeCpuDirty() ? 4u : 0u) | (image.IsDefinitelyCpuDirty() ? 8u : 0u));
+	}
 	[[nodiscard]] static bool RefreshPending(const Image& image, const ImageDesc& desc) {
 		if (image.IsBufferModified() || image.IsStencilModified() || image.IsMaybeCpuDirty()) return true;
 		return image.IsDefinitelyCpuDirty() && DirtyForView(image, desc);

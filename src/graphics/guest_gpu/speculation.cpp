@@ -43,6 +43,31 @@ volatile std::atomic_uint32_t kyty_local_speculate_threads {2};
 
 namespace Libs::Graphics {
 
+// (corte-limpias / corte-tex, 12-14) Commit checks of what a worker read too early; [corte-limpias] line in Report.
+namespace CorteLimpias {
+inline std::atomic<uint64_t> g_checked {0}, g_stops {0}, g_ns {0};
+static const char* Check(const Spec::State& state, size_t index) {
+	const size_t from = index == 0 ? 0 : state.closed[index - 1].end.clean_vals;
+	const size_t to   = std::min(state.closed[index].end.clean_vals, state.clean_vals.size());
+	if (from >= to) return nullptr;
+	const uint64_t t0 = Speculation::NowNs();
+	uint8_t        tmp[Spec::State::MaxCleanVal];
+	const char*    why = nullptr;
+	for (size_t i = from; i < to && why == nullptr; ++i) {
+		const auto& v = state.clean_vals[i];
+		if (!Libs::LibKernel::Memory::TryReadBackingToHost(v.address, tmp, v.bytes)) continue;
+		if (Spec::RingHash(tmp, v.bytes) != v.hash) why = "commit: the CPU rewrote what the worker read (corte-limpias)";
+	}
+	g_checked.fetch_add(to - from, std::memory_order_relaxed);
+	if (why != nullptr) g_stops.fetch_add(1, std::memory_order_relaxed);
+	g_ns.fetch_add(Speculation::NowNs() - t0, std::memory_order_relaxed);
+	return why;
+}
+} // namespace CorteLimpias
+namespace CorteTex {
+inline std::atomic<uint64_t> g_stops {0};
+} // namespace CorteTex
+
 uint64_t Speculation::NowNs() noexcept {
 	return static_cast<uint64_t>(
 	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -281,6 +306,7 @@ void Speculation::DetachedRun() {
 	GuestGpu::SetSpeculationThread(true);
 	Spec::t_packet_slot = translator.index;
 	BcPar::t_reader     = true; // (buffercache-par: hilo lector del indice de BufferCache)
+	Spec::t_track_values = true; // (corte-limpias: its clean reads' bytes, compared at the commit)
 	Envio2::t_acb2      = true; // (traduccion-mt2: espera el mismo a las etiquetas de la CPU)
 	std::unique_lock lock(m_detached_mutex);
 	for (;;) {
@@ -1352,13 +1378,25 @@ const char* Speculation::Changed(const Result& result, size_t index) const {
 			if (resources.UnmappedSince(epochs.mapping, use.image->info.data.address, use.image->info.data.size))
 				return "commit: memory unmapped";
 	}
-	if (textures.ResolutionEpoch() == epochs.images) return nullptr;
+	// (corte-tex, 12-14) A texture the work used that the game's CPU (or a GPU buffer write) dirtied after the worker
+	// translated it: the in-order translation uploads it at its draw (FindTexture / TableValidateSet refresh); the worker
+	// refused only what was dirty THEN. Its bits now against then (images alive: checked after the epochs below).
+	const auto dirtied = [&]() -> const char* {
+		const size_t end = std::min(segment.end.touched_images, state.touched_dirty.size());
+		for (size_t i = from.touched_images; i < end; ++i)
+			if ((TextureCache::DirtyBits(*state.touched_images[i].first) & ~state.touched_dirty[i]) != 0) {
+				CorteTex::g_stops.fetch_add(1, std::memory_order_relaxed);
+				return "commit: texture dirtied by the CPU since";
+			}
+		return nullptr;
+	};
+	if (textures.ResolutionEpoch() == epochs.images) return dirtied();
 	for (const auto& use: segment.images)
 		if (!textures.StillResolved(*use.image, use.serial, epochs.images)) return "commit: images registered";
 	for (size_t i = from.touched_images; i < segment.end.touched_images; ++i)
 		if (!textures.StillResolved(*state.touched_images[i].first, state.touched_images[i].second, epochs.images))
 			return "commit: images registered";
-	return nullptr;
+	return dirtied();
 }
 
 // (spec5) The commit's "a surface cleared" stop by who cleared it (TextureCache::MetaClearOrigin).
@@ -1395,6 +1433,11 @@ Speculation::Progress Speculation::CommitSegments(Result& result, CommandProcess
 		// logged since it began); the words it read from a speculation before it in memory now; the waits it found
 		// satisfied satisfied.
 		if (const char* why = Changed(result, index)) return ++m_stop_reasons[why], Progress::Stopped;
+		// (corte-limpias, 12-14) The guest memory the worker read on the CPU (descriptors, user data, tables, constants),
+		// hashed again now from the backing: the game's CPU rewrote it after the worker translated (not in the effects
+		// log; a fault-path write is no host write) -> the render thread translates the rest in order (re-translation),
+		// as the in-order path reads it now. Nothing kept (the render thread's own or the verifier's): nothing to do.
+		if (const char* why = CorteLimpias::Check(result.state, index)) return ++m_stop_reasons[why], Progress::Stopped;
 		// (envio3) An image the work uses that a sweep found CPU-written since it was handed (logged as host writes by
 		// GpuResourceManager::InvalidateCpuWrittenPages): its upload is the GPU thread's; the rest the normal way.
 		// (spec5: and for the graphics speculation under KYTY_NATIVE_MEMORY, its sweeps logged the same way.)
@@ -2231,6 +2274,16 @@ void Speculation::Report() {
 		            t(CorteAnillo::g_dups) / frames);
 	}
 	if (Corte::ParOn() && !m_compute) Velo::Report(frames); // (velo)
+	if (Corte::ParOn() || CorteLimpias::g_checked.load(std::memory_order_relaxed) != 0) { // (corte-limpias / corte-tex)
+		const auto t = [](std::atomic<uint64_t>& a) { return static_cast<double>(a.exchange(0, std::memory_order_relaxed)); };
+		const double ch = t(CorteLimpias::g_checked), st = t(CorteLimpias::g_stops), ns = t(CorteLimpias::g_ns),
+		             tx = t(CorteTex::g_stops);
+		std::printf("[corte-limpias] por fotograma: lecturas de CPU de los trabajadores (descriptores, datos de usuario, "
+		            "tablas) revisadas en la entrega %.1f, CAMBIADAS por la CPU tras traducir -> re-traduccion %.2f; texturas "
+		            "ensuciadas por la CPU tras traducir -> re-traduccion %.2f = destellos evitados; coste en el hilo de render "
+		            "%.3f ms\n",
+		            ch / frames, st / frames, tx / frames, ns / frames / 1e6);
+	}
 	std::printf("[par-expo] KYTY_PAR_EXPO=%d: DCB con la cadena de la exposicion (TAA, ComputeExposure 0x9e5570, "
 	            "R_SUPER_RESOLUTION, postproceso) traducidas en el hilo de render %.2f/frame (%.1f trozos/frame)\n",
 	            ParRender::ExposureMain() ? 1 : 0,

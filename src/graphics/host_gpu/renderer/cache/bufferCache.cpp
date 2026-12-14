@@ -6572,7 +6572,12 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			auto [mapped, offset] = upload.Map(size, alignment, false);
 			if (mapped != nullptr && Libs::LibKernel::Memory::TryReadBackingToHost(vaddr, mapped, size)) {
 				upload.Commit();
-				spec->NoteCleanRead(vaddr, size);
+				spec->NoteCleanReadRing(vaddr, size);
+				// (corte-anillo2, 12-14) This copy is in the worker's ring too (the shader upload ring): the game's CPU
+				// rewrites these small per-frame constants between the worker's translation and the commit just as it
+				// does TableBlocks' (aab6fbe7f only noted those): the commit copies the bytes of NOW over it
+				// (CorteAnillo::Refresh), as the in-order translation reads them.
+				spec->NoteRingCopy(vaddr, mapped, size, mapped);
 				return {&upload, offset};
 			}
 		}
