@@ -1767,6 +1767,7 @@ static void NoteButtonIcon(uint64_t address, uint64_t size) {
 }
 
 void TextureCache::RegisterImage(ImageId id) {
+	TexMt::ForbidOnTranslator("Register/UnregisterImage");
 	auto& image = m_slot_images[id];
 	if (image.registered || image.info.data.Empty()) {
 		EXIT("TextureCache: invalid image registration\n");
@@ -1828,6 +1829,7 @@ void TextureCache::RegisterImage(ImageId id) {
 }
 
 void TextureCache::UnregisterImage(ImageId id) {
+	TexMt::ForbidOnTranslator("Register/UnregisterImage");
 	auto& image = m_slot_images[id];
 	if (!image.registered) {
 		return;
@@ -5517,6 +5519,47 @@ void TextureCache::HoldLayers(ImageInfo& info, uint32_t& first) {
 	first = static_cast<uint32_t>((view_address - grown.data.address) / slice);
 }
 
+
+// (mh-texturas) Hilo que puede crear, ligar, subir o cambiar layouts: el de la GPU y nunca un hilo de traduccion. Con un
+// solo hilo t_translator es siempre falso: lo mismo que GuestGpu::IsGpuThread().
+static bool TexMtMaterializer() {
+	return GuestGpu::IsGpuThread() && !TexMt::IsTranslator();
+}
+
+TextureCache::ImageTicket TextureCache::ResolveImageMt(const ImageDesc& desc, bool exact_format, bool may_fail,
+                                                     uint64_t mapping_epoch) const {
+	ImageTicket t;
+	// Orden: las epocas antes que la busqueda (FindImageMt lee ImageMtEpoch dentro y la guarda en el acierto). Si algo
+	// cambia despues, la materializacion lo ve.
+	t.m_meta_epoch    = m_meta_epoch.load(std::memory_order_acquire);
+	t.m_mapping_epoch = mapping_epoch;
+	t.m_desc          = desc;
+	t.m_exact_format  = exact_format;
+	t.m_may_fail      = may_fail;
+	t.m_hit           = CacheMt::Mode() != 0 ? FindImageMt(desc, exact_format) : MtImageHit {};
+	t.m_valid         = true;
+	return t;
+}
+
+ImageId TextureCache::MaterializeImage(ImageTicket& ticket, uint64_t mapping_epoch_now, ImageDesc& desc_out) {
+	TexMt::ForbidOnTranslator("MaterializeImage");
+	EXIT_IF(!ticket.m_valid || ticket.m_used);
+	ticket.m_used = true;
+	desc_out      = ticket.m_desc;
+	// Cualquier epoca movida: el acierto se tira y se resuelve de cero, ahora, en orden (como un solo hilo). La epoca de
+	// imagenes la vuelve a comparar FindImageImpl bajo m_lock (hint.epoch == ImageMtEpoch()).
+	// Ademas el acierto que FindImage veria AHORA (FindImageMt: misma epoca, sin lectura de la GPU pendiente) debe ser
+	// el mismo id: asi el atajo recibe exactamente la entrada de FindImage y el resultado es identico al de un hilo.
+	const bool same = ticket.m_hit.id && ticket.m_mapping_epoch == mapping_epoch_now &&
+	                  ticket.m_meta_epoch == m_meta_epoch.load(std::memory_order_acquire);
+	if (same) {
+		const MtImageHit now = FindImageMt(ticket.m_desc, ticket.m_exact_format);
+		if (now.id == ticket.m_hit.id && now.epoch == ticket.m_hit.epoch)
+			return UseImageMt(desc_out, ticket.m_exact_format, now, ticket.m_may_fail);
+	}
+	return FindImage(desc_out, ticket.m_exact_format, ticket.m_may_fail);
+}
+
 ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, bool may_fail) {
 	return FindImageImpl(desc, exact_format, may_fail, CacheMt::Mode() != 0 ? FindImageMt(desc, exact_format) : MtImageHit {});
 }
@@ -5526,6 +5569,7 @@ ImageId TextureCache::UseImageMt(ImageDesc& desc, bool exact_format, MtImageHit 
 }
 
 ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool may_fail, MtImageHit hint) {
+	TexMt::ForbidOnTranslator("FindImage");
 	const TejLinea::SiteScope site(TejLinea::SFindImage);
 	size_t         slow_candidates = 0;
 	SlowLog::Scope slow([&](double ms) {
@@ -6264,7 +6308,7 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 				            TexHuecos::Fix() && h.per_level ? " fix=si" : "");
 				std::fflush(stdout);
 			}
-			if (TexHuecos::Fix() && h.per_level && GuestGpu::IsGpuThread() && CommandScheduler::ThreadRecorder() == nullptr &&
+			if (TexHuecos::Fix() && h.per_level && TexMtMaterializer() && CommandScheduler::ThreadRecorder() == nullptr &&
 			    !CommandScheduler::InDeferredOperation()) {
 				const uint32_t hechos = image.SparseRellenar(first, last);
 				if (hechos != 0) {
@@ -8548,7 +8592,7 @@ bool TextureCache::NativeUploadHostLocked(uint64_t address, uint64_t size, uint6
 	bool tried_bind = false;
 	for (const auto& region: regions)
 		if (!SparseLevelBound(image.backing, region.imageSubresource.mipLevel)) {
-			if (!tried_bind && GuestGpu::IsGpuThread()) {
+			if (!tried_bind && TexMtMaterializer()) {
 				tried_bind = true;
 				image.SparseUpdate(address, end);
 				if (SparseLevelBound(image.backing, region.imageSubresource.mipLevel)) continue;
@@ -9341,7 +9385,7 @@ void TextureCache::MapMemory(uint64_t address, uint64_t size) {
 		}
 		// (ram1b, KYTY_RAM_NATIVE_TEX) A sparse array: the layers the map commits get video memory (before the upload the
 		// dirty state below brings).
-		if (owner->IsSparse() && GuestGpu::IsGpuThread()) owner->SparseUpdate(address, address + size);
+		if (owner->IsSparse() && TexMtMaterializer()) owner->SparseUpdate(address, address + size);
 		NoteDepthLayersDirtied(*owner, address & ~(TRACKER_PAGE_SIZE - 1), address + size, LayerDirtyByMap);
 		if (TryInvalidatePartial(*owner, address, size, TRACKER_PAGE_SIZE)) {
 			continue;
@@ -9411,7 +9455,7 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 			continue;
 		}
 		// (ram1b, KYTY_RAM_NATIVE_TEX) A sparse array keeping its other layers: the layers decommitted lose their memory.
-		if (owner->IsSparse() && GuestGpu::IsGpuThread() &&
+		if (owner->IsSparse() && TexMtMaterializer() &&
 		    (address > owner->info.data.address || address + size < owner->info.data.End()))
 			owner->SparseUpdate(address, address + size, address, address + size);
 		// A texture pool the game streams through keeps its other layers: the game unmaps one
@@ -9424,7 +9468,7 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 		// log 20261126-211247: mips desligados 2713 ~ 2716 trozos 'imagen ya creada (no encontrada o borrada)' (2354 MB a
 		// la RAM) al volver a subir de trozo ~34 s despues. Sin marcar sucio: el rango ya no esta comprometido (nada que
 		// leer de la RAM) y el siguiente trozo de 0x901330 liga el mip y va directo.
-		if (TexNativa::On() && IsNativeSparse(*owner) && GuestGpu::IsGpuThread() &&
+		if (TexNativa::On() && IsNativeSparse(*owner) && TexMtMaterializer() &&
 		    (address > owner->info.data.address || address + size < owner->info.data.End())) {
 			TexNativa::c_unmap_kept.fetch_add(1, std::memory_order_relaxed);
 			++slow_partial;

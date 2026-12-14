@@ -13,6 +13,7 @@
 #include "graphics/host_gpu/renderer/image/tiler.h"
 #include "speculation-state.h"
 #include "local/cache-mt.h"
+#include "graphics/host_gpu/renderer/cache/textureCacheMt.h"
 
 #include <array>
 #include <atomic>
@@ -91,6 +92,28 @@ public:
 	// Hilo que graba (como FindImage): con `hit` aun valido bajo el cerrojo (misma epoca, registrada, sin compartir ni
 	// memoria mala) hace lo mismo que el acierto de FindImage; si no, FindImage entero. Mismo resultado que FindImage.
 	[[nodiscard]] ImageId UseImageMt(ImageDesc& desc, bool exact_format, MtImageHit hit, bool may_fail = false);
+	// (mh-texturas, docs/MH-TEXTURAS.md) Peticion de imagen de un hilo de traduccion. Opaca: el traductor no ve ningun
+	// ImageId; solo MaterializeImage (fase serial) lo da, tras comprobar que ninguna epoca cambio.
+	class ImageTicket {
+	public:
+		[[nodiscard]] const ImageDesc& Desc() const { return m_desc; }
+		[[nodiscard]] bool             HadHit() const { return static_cast<bool>(m_hit.id); } // (solo estadistica)
+
+	private:
+		friend class TextureCache;
+		ImageDesc  m_desc {};
+		MtImageHit m_hit {};
+		uint64_t   m_mapping_epoch = 0, m_meta_epoch = 0;
+		bool       m_exact_format = false, m_may_fail = false, m_valid = false, m_used = false;
+	};
+	// Cualquier hilo, sin cerrojo y sin efectos: la peticion y lo que se ve de ella ahora. `mapping_epoch`:
+	// GpuResourceManager::MappingEpoch() leido por el llamador antes de esta llamada.
+	[[nodiscard]] ImageTicket ResolveImageMt(const ImageDesc& desc, bool exact_format, bool may_fail,
+	                                         uint64_t mapping_epoch) const;
+	// Fase serial (hilo de render, nunca un traductor), en el orden de los DCBs. Mismo resultado que FindImage(desc)
+	// llamado aqui: atajo solo con las tres epocas iguales y el acierto valido bajo m_lock; si no, FindImage de cero.
+	// `desc_out` recibe la peticion (FindImage puede ajustarla, como siempre). Un ticket se materializa una sola vez.
+	[[nodiscard]] ImageId MaterializeImage(ImageTicket& ticket, uint64_t mapping_epoch_now, ImageDesc& desc_out);
 	// Sube con todo cambio del conjunto o la identidad de las imagenes registradas (ver ImageMtEpoch en el .cpp).
 	[[nodiscard]] uint64_t ImageMtEpoch() const {
 		return m_resolution_epoch.load(std::memory_order_acquire) +
