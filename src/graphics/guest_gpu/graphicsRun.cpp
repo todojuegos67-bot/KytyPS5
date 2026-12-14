@@ -5049,6 +5049,7 @@ void CommandProcessor::Flip() {
 	                                         m_flip.flip_arg);
 	Sync::WriteAtEndOfPipeOnlyFlip(m_submit_id, command, m_flip.handle, m_flip.index,
 	                               m_flip.flip_mode, m_flip.flip_arg, request);
+	const CpuCost::Phase flush_phase_("Flip::Envio");
 	(KYTY_SUBMIT_REASON(), GetScheduler().Flush());
 }
 

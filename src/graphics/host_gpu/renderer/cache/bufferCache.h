@@ -707,6 +707,45 @@ private:
 		int64_t  last_read_ms = 0;
 		uint32_t uses         = 0;
 	};
+	// v-srtregion (12-14, KYTY_SRT_REGION, default on): the ring predictions created nothing
+	// ("anillo creadas 0", "anillo-nueva" 46/s): the reads do not land on phase + k * stride. A
+	// region is a 1 MB window with waited reads: every non-coarse write into the window arms it
+	// (same counters as an entry); once those writes are recorded in full, the next submit copies a
+	// span (64-256 KB) around the latest read to a host-visible buffer. Any read inside the copied
+	// span takes its bytes when no write into the window was marked since (write_seq == copy_seq).
+	struct SrtRegion {
+		bool            used       = false;
+		uint64_t        window     = 0;
+		uint64_t        write_seq  = 1;
+		uint64_t        ready_seq  = 0;
+		uint64_t        copy_seq   = 0;
+		uint64_t        copy_tick  = 0;
+		uint64_t        copy_lo    = 0;
+		uint64_t        copy_hi    = 0;
+		uint64_t        span_lo    = 0; // the tracked span (the copy covers it)
+		uint64_t        span_hi    = 0;
+		bool            armed      = false;
+		std::thread::id armed_by {};
+		bool            disabled   = false;
+		uint64_t        last_read  = 0;
+		int64_t         last_read_ms = 0;
+		uint32_t        uses       = 0;
+		uint32_t        verified   = 0;
+		bool            pv         = false; // a verification pending (the ordinary read compares it)
+		uint64_t        pv_addr    = 0;
+		uint64_t        pv_size    = 0;
+		uint32_t        pv_expect[16] {};
+	};
+	static constexpr uint32_t kSrtRegions       = 8;
+	static constexpr uint64_t kSrtRegionMaxSpan = uint64_t {256} << 10u;
+	static bool SrtRegionEnabled();
+	void        SrtRegionLearnLocked(uint64_t vaddr, uint64_t size, int64_t now);
+	void        SrtRegionVerifyLocked(uint64_t vaddr, uint64_t size, bool dirty, bool downloading);
+	// -1: not in a region (caller goes on); 0/1/2 as SrtEarlyRead.
+	int         SrtRegionReadLocked(uint64_t vaddr, uint32_t* out, uint64_t size, uint64_t* wait_tick, bool dirty,
+	                                bool downloading, std::unique_lock<std::mutex>& lock);
+	std::array<SrtRegion, kSrtRegions>                 m_srt_regions {};
+	std::unique_ptr<Buffer>                            m_srt_region_buffer;
 	std::unordered_map<uint64_t, SrtEarlyRing>         m_srt_early_rings;
 	std::mutex                                         m_srt_early_mutex;
 	std::map<uint64_t, SrtEarlyEntry>                  m_srt_early;

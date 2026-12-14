@@ -13,6 +13,8 @@
 #include "graphics/host_gpu/renderer/wolverineHudless.h"
 #include "graphics/host_gpu/renderer/gpuTiming.h"
 #include "graphics/host_gpu/timeline.h"
+
+#include <optional>
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -135,10 +137,30 @@ public:
 			m_free.push_back(frame.get());
 			m_frames.push_back(std::move(frame));
 		}
-		const auto compatible = std::ranges::find_if(m_free, [&](const auto* frame) {
-			return frame->image.extent.width == extent.width &&
-			       frame->image.extent.height == extent.height && frame->image.format == format;
-		});
+		// v-flipwait (12-14): m_free is a stack: the frame released last (the one presented last,
+		// its present work maybe still on the GPU) came back first and Acquire waited for it
+		// (part of "PM4 NOP FLIP", ~2 ms each). Among compatible free frames, one whose last present
+		// already finished (else the oldest) is taken: same frames, same wait rule, no wait when one
+		// is done. KYTY_FLIP_FRAME_LIFO=1: as before.
+		static const bool lifo = [] {
+			const char* value = std::getenv("KYTY_FLIP_FRAME_LIFO");
+			return value != nullptr && value[0] == '1';
+		}();
+		auto compatible = m_free.end();
+		for (auto it = m_free.begin(); it != m_free.end(); ++it) {
+			const auto* f = *it;
+			if (f->image.extent.width != extent.width || f->image.extent.height != extent.height ||
+			    f->image.format != format) {
+				continue;
+			}
+			if (lifo) {
+				if (compatible == m_free.end()) compatible = it;
+				continue;
+			}
+			if (compatible == m_free.end() || f->present_tick < (*compatible)->present_tick) {
+				compatible = it;
+			}
+		}
 		auto*      frame      = compatible == m_free.end() ? m_free.back() : *compatible;
 		if (compatible != m_free.end()) {
 			*compatible = m_free.back();
@@ -150,7 +172,10 @@ public:
 		frame->busy = true;
 		m_mutex.Unlock();
 
-		m_scheduler.Wait(frame->present_tick);
+		if (!m_scheduler.IsFree(frame->present_tick)) {
+			const CpuCost::Phase wait_phase_("Flip::EsperaFramePresentado");
+			m_scheduler.Wait(frame->present_tick);
+		}
 		return frame;
 	}
 
@@ -1563,7 +1588,11 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 		default: break;
 	}
 	auto* frame = m_impl->frames.Acquire({info.extent.width, info.extent.height}, frame_format);
+	std::optional<CpuCost::Phase> lock_phase_;
+	lock_phase_.emplace("Flip::BloqueoRender");
 	Common::LockGuard render_lock(m_impl->renderer.GetMutex());
+	lock_phase_.reset();
+	const CpuCost::Phase copy_phase_("Flip::CopiaFrame");
 	auto&             image = m_impl->ResolveSurface(info);
 	if (image.backing.format == vk::Format::eUndefined) {
 		EXIT("unsupported presentation source, image=%p\n", static_cast<const void*>(&image));

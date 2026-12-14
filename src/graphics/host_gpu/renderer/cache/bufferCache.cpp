@@ -2720,6 +2720,10 @@ struct SrtEarlyStats {
 	std::atomic<uint64_t> inline_copies {0}, coarse_ignored {0}, ring_writes {0};
 	std::atomic<uint64_t> rej_overlap {0}, rej_full {0}, rej_exists {0}, rej_stale {0}, evicted_armed {0};
 	std::atomic<uint64_t> cause[13] {};
+	// v-srtregion
+	std::atomic<uint64_t> rg_hits {0}, rg_waits {0}, rg_copies {0}, rg_bytes {0}, rg_outside {0}, rg_created {0};
+	std::atomic<uint64_t> rg_verified {0}, rg_mismatches {0}, rg_stale {0}, rg_skip_owner {0}, rg_full {0};
+	std::atomic<uint32_t> rg_samples {0};
 };
 SrtEarlyStats g_srt_early;
 // Why a read of GPU-written bytes fell back to the whole-queue wait ([srt-early] fallos por causa).
@@ -2800,6 +2804,26 @@ void SrtEarlyReport() {
 	             static_cast<unsigned long long>(g_srt_early.evicted_armed.exchange(0)),
 	             static_cast<unsigned long long>(g_srt_early.gated.exchange(0)), static_cast<double>(inl) / seconds,
 	             static_cast<double>(g_srt_early.coarse_ignored.exchange(0)) / seconds);
+	std::fprintf(stderr,
+	             "[srt-region] %.1f/s aciertos %.1f/s espera-adelantada | copias %.1f/s (%.0f KB/s) | lecturas fuera de la copia "
+	             "%.1f/s copia-vieja %.1f/s | regiones creadas %llu llenas %llu sin-bufer %llu | verificadas %llu distintas %llu\n",
+	             static_cast<double>(g_srt_early.rg_hits.exchange(0)) / seconds,
+	             static_cast<double>(g_srt_early.rg_waits.exchange(0)) / seconds,
+	             static_cast<double>(g_srt_early.rg_copies.exchange(0)) / seconds,
+	             static_cast<double>(g_srt_early.rg_bytes.exchange(0)) / 1024.0 / seconds,
+	             static_cast<double>(g_srt_early.rg_outside.exchange(0)) / seconds,
+	             static_cast<double>(g_srt_early.rg_stale.exchange(0)) / seconds,
+	             static_cast<unsigned long long>(g_srt_early.rg_created.load()),
+	             static_cast<unsigned long long>(g_srt_early.rg_full.exchange(0)),
+	             static_cast<unsigned long long>(g_srt_early.rg_skip_owner.exchange(0)),
+	             static_cast<unsigned long long>(g_srt_early.rg_verified.load()),
+	             static_cast<unsigned long long>(g_srt_early.rg_mismatches.load()));
+}
+
+// The first reads of a region and the first ones outside its copy, with addresses: the real
+// read pattern of the guest ring ([srt-region-muestra]).
+bool SrtRegionSample() {
+	return g_srt_early.rg_samples.fetch_add(1, std::memory_order_relaxed) < 48;
 }
 } // namespace
 
@@ -2809,6 +2833,216 @@ bool BufferCache::SrtEarlyEnabled() {
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;
+}
+
+bool BufferCache::SrtRegionEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_SRT_REGION");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled;
+}
+
+void BufferCache::SrtRegionLearnLocked(uint64_t vaddr, uint64_t size, int64_t now) {
+	const uint64_t window = vaddr >> SrtEarlyRingShift;
+	SrtRegion*     region = nullptr;
+	for (auto& r: m_srt_regions) {
+		if (r.used && r.window == window) {
+			region = &r;
+			break;
+		}
+	}
+	if (region == nullptr) {
+		// A free one, else the least recently read with no copy in flight and not armed (>1 s idle).
+		SrtRegion* victim = nullptr;
+		for (auto& r: m_srt_regions) {
+			if (!r.used) {
+				victim = &r;
+				break;
+			}
+			if (!r.armed && (r.copy_tick == 0 || m_scheduler.IsFree(r.copy_tick)) &&
+			    now - r.last_read_ms > SrtEarlyRingWindowMs &&
+			    (victim == nullptr || r.last_read_ms < victim->last_read_ms)) {
+				victim = &r;
+			}
+		}
+		if (victim == nullptr) {
+			g_srt_early.rg_full.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		if (victim->used && victim->ready_seq > victim->copy_seq) {
+			m_srt_early_ready.fetch_sub(1, std::memory_order_relaxed);
+		}
+		*victim        = SrtRegion {};
+		victim->used   = true;
+		victim->window = window;
+		victim->write_seq = ++m_srt_early_seq; // nothing copied yet
+		region            = victim;
+		g_srt_early.rg_created.fetch_add(1, std::memory_order_relaxed);
+		if (SrtRegionSample()) {
+			auto ring = m_srt_early_rings.find(window);
+			std::fprintf(stderr, "[srt-region-muestra] nueva region ventana 0x%llx: lectura esperada 0x%llx (%llu B), paso del anillo 0x%llx, ultima del anillo 0x%llx\n",
+			             static_cast<unsigned long long>(window << SrtEarlyRingShift),
+			             static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(size),
+			             static_cast<unsigned long long>(ring != m_srt_early_rings.end() ? ring->second.stride : 0),
+			             static_cast<unsigned long long>(ring != m_srt_early_rings.end() ? ring->second.last_addr : 0));
+		}
+	} else if (SrtRegionSample()) {
+		std::fprintf(stderr, "[srt-region-muestra] lectura esperada 0x%llx (%llu B) ventana 0x%llx: copia [0x%llx, 0x%llx) ultima lectura 0x%llx (desfase %+lld)\n",
+		             static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(size),
+		             static_cast<unsigned long long>(window << SrtEarlyRingShift),
+		             static_cast<unsigned long long>(region->copy_lo), static_cast<unsigned long long>(region->copy_hi),
+		             static_cast<unsigned long long>(region->last_read),
+		             static_cast<long long>(vaddr) - static_cast<long long>(region->last_read));
+	}
+	region->last_read    = vaddr;
+	region->last_read_ms = now;
+	if (vaddr < region->span_lo || vaddr + size > region->span_hi) {
+		// New tracked span: a quarter behind this read, the rest ahead (the ring's next chunks),
+		// inside the window and this read's buffer. Nothing copied for it yet.
+		const auto* owner  = m_page_table.Find(vaddr >> PageTable::kPageBits);
+		const auto* source = owner != nullptr && *owner ? &m_slot_buffers[*owner] : nullptr;
+		uint64_t    span   = uint64_t {64} << 10u;
+		if (auto ring = m_srt_early_rings.find(window); ring != m_srt_early_rings.end() && ring->second.stride != 0) {
+			span = std::min(kSrtRegionMaxSpan, std::max(span, ring->second.stride * 4));
+		}
+		const uint64_t w_lo = window << SrtEarlyRingShift, w_hi = w_lo + (uint64_t {1} << SrtEarlyRingShift);
+		uint64_t       min_lo = w_lo, max_hi = w_hi;
+		if (source != nullptr && source->IsInBounds(vaddr, size)) {
+			min_lo = std::max(min_lo, source->CpuAddress());
+			max_hi = std::min(max_hi, source->CpuAddress() + source->Size());
+		}
+		uint64_t lo = vaddr > span / 4 ? (vaddr - span / 4) & ~uint64_t {255} : 0;
+		lo          = std::max(lo, min_lo);
+		uint64_t hi = std::min(lo + span, max_hi);
+		if (hi - lo < span && hi == max_hi) {
+			lo = std::max(min_lo, hi > span ? (hi - span) & ~uint64_t {3} : 0);
+		}
+		region->span_lo   = lo;
+		region->span_hi   = hi;
+		region->write_seq = ++m_srt_early_seq;
+	}
+}
+
+void BufferCache::SrtRegionVerifyLocked(uint64_t vaddr, uint64_t size, bool dirty, bool downloading) {
+	const uint64_t window = vaddr >> SrtEarlyRingShift;
+	for (auto& r: m_srt_regions) {
+		if (!r.used || r.window != window || !r.pv) {
+			continue;
+		}
+	// The pending check: the ordinary path has published these bytes; compare with the copy's.
+		if (r.pv) {
+			if (vaddr == r.pv_addr && size == r.pv_size && !dirty && !downloading) {
+				uint32_t actual[16] {};
+				if (Libs::LibKernel::Memory::TryReadBacking(vaddr, actual, size)) {
+					r.pv = false;
+					r.verified++;
+					g_srt_early.rg_verified.fetch_add(1, std::memory_order_relaxed);
+					if (std::memcmp(actual, r.pv_expect, size) != 0) {
+						r.disabled = true;
+						g_srt_early.rg_mismatches.fetch_add(1, std::memory_order_relaxed);
+						std::fprintf(stderr, "[srt-region] 0x%llx: la copia de la region (0x%08x) difiere de la lectura normal "
+						                     "(0x%08x): region 0x%llx desactivada\n",
+						             static_cast<unsigned long long>(vaddr), r.pv_expect[0], actual[0],
+						             static_cast<unsigned long long>(window << SrtEarlyRingShift));
+					}
+				}
+			}
+		}
+	}
+}
+
+int BufferCache::SrtRegionReadLocked(uint64_t vaddr, uint32_t* out, uint64_t size, uint64_t* wait_tick, bool dirty,
+                                     bool downloading, std::unique_lock<std::mutex>& lock) {
+	const uint64_t window = vaddr >> SrtEarlyRingShift;
+	SrtRegion*     region = nullptr;
+	for (auto& r: m_srt_regions) {
+		if (r.used && r.window == window) {
+			region = &r;
+			break;
+		}
+	}
+	if (region == nullptr) {
+		return -1;
+	}
+	auto& r = *region;
+	if (!dirty) {
+		return -1;
+	}
+	r.last_read    = vaddr;
+	r.last_read_ms = SrtEarlyNowMs();
+	if (r.disabled) {
+		return -1;
+	}
+	if (r.armed && r.armed_by != std::this_thread::get_id()) {
+		r.armed = false; // two threads / async: never promoted; the next write arms it again
+		m_srt_early_armed.fetch_sub(1, std::memory_order_relaxed);
+		return -1;
+	}
+	if (r.armed) {
+		return -1;
+	}
+	const bool inside = r.copy_tick != 0 && vaddr >= r.copy_lo && vaddr + size <= r.copy_hi;
+	if (r.ready_seq > r.copy_seq && r.ready_seq == r.write_seq && wait_tick != nullptr) {
+		// Writers complete, copy not recorded yet: record it now (spanning this read) and wait for it.
+		SrtEarlyRecordCopiesLocked();
+		if (r.copy_tick != 0 && r.copy_seq == r.write_seq && vaddr >= r.copy_lo && vaddr + size <= r.copy_hi) {
+			const auto tick = r.copy_tick;
+			lock.unlock();
+			if (tick >= m_scheduler.CurrentTick()) {
+				(KYTY_SUBMIT_REASON(), m_scheduler.Flush());
+			}
+			*wait_tick = tick;
+			g_srt_early.rg_waits.fetch_add(1, std::memory_order_relaxed);
+			g_srt_early.inline_copies.fetch_add(1, std::memory_order_relaxed);
+			g_srt_early.early_waits.fetch_add(1, std::memory_order_relaxed);
+			return 2;
+		}
+		return -1;
+	}
+	if (r.copy_tick == 0 || r.copy_seq != r.write_seq) {
+		if (r.copy_tick != 0) {
+			g_srt_early.rg_stale.fetch_add(1, std::memory_order_relaxed);
+		}
+		return -1;
+	}
+	if (!inside) {
+		g_srt_early.rg_outside.fetch_add(1, std::memory_order_relaxed);
+		if (SrtRegionSample()) {
+			std::fprintf(stderr, "[srt-region-muestra] lectura 0x%llx (%llu B) fuera de la copia [0x%llx, 0x%llx)\n",
+			             static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(size),
+			             static_cast<unsigned long long>(r.copy_lo), static_cast<unsigned long long>(r.copy_hi));
+		}
+		return -1;
+	}
+	if (!m_scheduler.IsFree(r.copy_tick)) {
+		if (wait_tick == nullptr) {
+			return -1;
+		}
+		*wait_tick = r.copy_tick;
+		g_srt_early.rg_waits.fetch_add(1, std::memory_order_relaxed);
+		g_srt_early.early_waits.fetch_add(1, std::memory_order_relaxed);
+		return 2;
+	}
+	const uint64_t index  = static_cast<uint64_t>(region - m_srt_regions.data());
+	const uint64_t offset = index * kSrtRegionMaxSpan + (vaddr - r.copy_lo);
+	m_srt_region_buffer->Invalidate(offset, size);
+	// First 3 uses of each region and 1 in 32: the ordinary path reads and the next read compares.
+	const bool check = r.verified < 3 || (r.uses % 32u) == 0;
+	r.uses++;
+	if (check) {
+		if (!r.pv) {
+			std::memcpy(r.pv_expect, m_srt_region_buffer->Mapped().data() + offset, size);
+			r.pv      = true;
+			r.pv_addr = vaddr;
+			r.pv_size = size;
+		}
+		return -1;
+	}
+	std::memcpy(out, m_srt_region_buffer->Mapped().data() + offset, size);
+	g_srt_early.rg_hits.fetch_add(1, std::memory_order_relaxed);
+	g_srt_early.hits.fetch_add(1, std::memory_order_relaxed);
+	return 1;
 }
 
 void BufferCache::SrtEarlyRegister(uint64_t vaddr, uint64_t size) {
@@ -2828,6 +3062,14 @@ void BufferCache::SrtEarlyRegister(uint64_t vaddr, uint64_t size) {
 		                            this);
 	}
 	const int64_t now = SrtEarlyNowMs();
+	if (SrtRegionEnabled()) {
+		if (m_srt_region_buffer == nullptr) {
+			m_srt_region_buffer = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
+			                                               vk::BufferUsageFlagBits::eTransferDst,
+			                                               uint64_t {kSrtRegions} * kSrtRegionMaxSpan);
+		}
+		SrtRegionLearnLocked(vaddr, size, now);
+	}
 	if (auto found = m_srt_early.find(vaddr); found != m_srt_early.end()) {
 		found->second.last_read_ms = now;
 		if (found->second.size < size) {
@@ -2927,7 +3169,31 @@ void BufferCache::SrtEarlyNoteWrite(uint64_t vaddr, uint64_t size, bool coarse) 
 	}
 	std::lock_guard lock(m_srt_early_mutex);
 	const auto      end = vaddr + size;
-	if (!m_srt_early_rings.empty()) {
+	if (SrtRegionEnabled()) {
+		const uint64_t first_w = vaddr >> SrtEarlyRingShift, last_w = (end - 1) >> SrtEarlyRingShift;
+		for (auto& r: m_srt_regions) {
+			if (!r.used || r.window < first_w || r.window > last_w) {
+				continue;
+			}
+			// Any write into the window holds the copy back until it is recorded in full; only one
+			// into the tracked span makes the copy old.
+			if (vaddr < r.span_hi && end > r.span_lo) {
+				r.write_seq = ++m_srt_early_seq;
+			}
+			if (r.pv && vaddr < r.pv_addr + r.pv_size && end > r.pv_addr) {
+				r.pv = false; // the checked bytes written again: not comparable
+			}
+			if (r.armed && r.armed_by != std::this_thread::get_id()) {
+				r.armed_by = std::thread::id {}; // two threads: never promoted, falls back
+			} else if (!r.armed) {
+				r.armed    = true;
+				r.armed_by = std::this_thread::get_id();
+				m_srt_early_armed.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+	}
+	// v-srtregion: the ring predictions (never created one) only with KYTY_SRT_REGION=0.
+	if (!m_srt_early_rings.empty() && !SrtRegionEnabled()) {
 		int64_t now = 0;
 		// v-srtring2 (12-14): the writer's V# range is often the whole buffer (MBs): only its first 4
 		// 1 MB windows were looked at, never the ring's ("anillo creadas 0" with 05427e280). Now
@@ -3025,6 +3291,19 @@ void BufferCache::SrtEarlyComplete() {
 		}
 		e.ready_seq = e.write_seq;
 	}
+	for (auto& r: m_srt_regions) {
+		if (!r.used || !r.armed || r.armed_by != self) {
+			continue;
+		}
+		r.armed = false;
+		m_srt_early_armed.fetch_sub(1, std::memory_order_relaxed);
+		if (r.write_seq > r.copy_seq && r.ready_seq <= r.copy_seq) {
+			m_srt_early_ready.fetch_add(1, std::memory_order_relaxed);
+		}
+		if (r.write_seq > r.copy_seq) {
+			r.ready_seq = r.write_seq;
+		}
+	}
 }
 
 void BufferCache::SrtEarlyRecordCopies() {
@@ -3074,7 +3353,61 @@ void BufferCache::SrtEarlyRecordCopiesLocked() {
 		e.copy_tick = m_scheduler.CurrentTick();
 		e.skip      = SkipNone;
 	}
-	if (copies.empty()) {
+	// v-srtregion: a span around the latest read, inside the window and the read's buffer.
+	struct RegionCopy {
+		vk::Buffer     source;
+		vk::BufferCopy region;
+	};
+	std::vector<RegionCopy> region_copies;
+	for (uint32_t i = 0; i < kSrtRegions; i++) {
+		auto& r = m_srt_regions[i];
+		if (!r.used || r.ready_seq <= r.copy_seq) {
+			continue;
+		}
+		m_srt_early_ready.fetch_sub(1, std::memory_order_relaxed);
+		if (r.disabled || r.armed || r.ready_seq != r.write_seq || now - r.last_read_ms > SrtEarlyReadWindowMs) {
+			r.copy_seq  = r.ready_seq; // != write_seq or stale: unusable until the next write
+			r.copy_tick = 0;
+			continue;
+		}
+		const uint64_t lo = r.span_lo, hi = r.span_hi;
+		const auto* owner = m_page_table.Find(lo >> PageTable::kPageBits);
+		const auto* source = owner != nullptr && *owner ? &m_slot_buffers[*owner] : nullptr;
+		if (source == nullptr || hi <= lo || source->IsShared() || !source->Handle() || !source->IsInBounds(lo, hi - lo)) {
+			r.copy_seq  = r.ready_seq;
+			r.copy_tick = 0;
+			r.write_seq = ++m_srt_early_seq;
+			g_srt_early.rg_skip_owner.fetch_add(1, std::memory_order_relaxed);
+			continue;
+		}
+		if (source->IsSparse()) {
+			const auto chunk = source->SparseChunkBytes();
+			bool resident = true;
+			for (uint64_t o = source->Offset(lo) / chunk * chunk; o < source->Offset(hi); o += chunk) {
+				resident = resident && source->IsChunkResident(o);
+			}
+			if (!resident) {
+				r.copy_seq  = r.ready_seq;
+				r.copy_tick = 0;
+				r.write_seq = ++m_srt_early_seq;
+				g_srt_early.rg_skip_owner.fetch_add(1, std::memory_order_relaxed);
+				continue;
+			}
+		}
+		if (hi <= lo || (lo & 3u) != 0) {
+			r.copy_seq  = r.ready_seq;
+			r.copy_tick = 0;
+			continue;
+		}
+		region_copies.push_back({source->Handle(), vk::BufferCopy {source->Offset(lo), uint64_t {i} * kSrtRegionMaxSpan, hi - lo}});
+		r.copy_lo   = lo;
+		r.copy_hi   = hi;
+		r.copy_seq  = r.ready_seq;
+		r.copy_tick = m_scheduler.CurrentTick();
+		g_srt_early.rg_copies.fetch_add(1, std::memory_order_relaxed);
+		g_srt_early.rg_bytes.fetch_add(hi - lo, std::memory_order_relaxed);
+	}
+	if (copies.empty() && region_copies.empty()) {
 		return;
 	}
 	auto& command = m_scheduler.Current();
@@ -3101,6 +3434,9 @@ void BufferCache::SrtEarlyRecordCopiesLocked() {
 		                  regions.data());
 		i = j;
 	}
+	for (const auto& c: region_copies) {
+		native.copyBuffer(c.source, m_srt_region_buffer->Handle(), 1, &c.region);
+	}
 	vk::MemoryBarrier after {};
 	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
 	after.dstAccessMask = vk::AccessFlagBits::eHostRead;
@@ -3118,8 +3454,17 @@ int BufferCache::SrtEarlyRead(uint64_t vaddr, uint32_t* out, uint64_t size, uint
 	const bool       dirty       = HasGpuDirtyBytes(vaddr, size);
 	const bool       downloading = !dirty && HasPendingDownload(vaddr, size);
 	std::unique_lock lock(m_srt_early_mutex);
+	if (SrtRegionEnabled()) {
+		SrtRegionVerifyLocked(vaddr, size, dirty, downloading);
+	}
 	auto             found = m_srt_early.find(vaddr);
 	if (found == m_srt_early.end() || found->second.size < size) {
+		if (SrtRegionEnabled()) {
+			const int region = SrtRegionReadLocked(vaddr, out, size, wait_tick, dirty, downloading, lock);
+			if (region >= 0) {
+				return region;
+			}
+		}
 		if (dirty) {
 			if (found != m_srt_early.end()) {
 				SrtEarlyFallback(SrtECauseSize);
@@ -3212,6 +3557,12 @@ int BufferCache::SrtEarlyRead(uint64_t vaddr, uint32_t* out, uint64_t size, uint
 				cause = SrtECauseShared;
 			} else if (e.skip == SkipNotReadRecently) {
 				cause = SrtECauseNotReadRecently;
+			}
+			if (cause == SrtECauseNoWriter && SrtRegionEnabled()) {
+				const int region = SrtRegionReadLocked(vaddr, out, size, wait_tick, dirty, downloading, lock);
+				if (region >= 0) {
+					return region;
+				}
 			}
 			SrtEarlyFallback(cause);
 		}

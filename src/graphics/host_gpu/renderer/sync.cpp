@@ -295,7 +295,10 @@ static void ReportCutHits() {
 
 uint64_t PrepareVideoOutFlip(CommandBuffer& buffer, int handle, int index, int flip_mode,
                              int64_t flip_arg) {
-	DrainProtectionHelper(ProtectDrainReason::GuestSignal);
+	{
+		const CpuCost::Phase drain_phase_("Flip::DrenajeProteccion");
+		DrainProtectionHelper(ProtectDrainReason::GuestSignal);
+	}
 	Common::FrameSkips::Flip();
 	NoteTimestampFlip();
 	PresentRt::Flip();
@@ -319,6 +322,7 @@ uint64_t PrepareVideoOutFlip(CommandBuffer& buffer, int handle, int index, int f
 	for (;;) {
 		uint64_t   request_id = 0;
 		auto&      video_out  = buffer.GetContext().GetVideoOut();
+		const CpuCost::Phase prep_phase_("Flip::PreparaPresentacion");
 		const auto result =
 		    video_out.SubmitFlipFromGpu(buffer, handle, index, flip_mode, flip_arg, request_id);
 		if (result == OK) {
@@ -332,6 +336,7 @@ uint64_t PrepareVideoOutFlip(CommandBuffer& buffer, int handle, int index, int f
 		}
 		// The presenter frees slots under the renderer mutex (KYTY_ASYNC_THREAD holds it here).
 		const RenderContext::UnlockedScope unlocked(buffer.GetContext());
+		const CpuCost::Phase slot_phase_("Flip::EsperaHuecoCola");
 		const auto wait_begin = std::chrono::steady_clock::now();
 		const auto before     = Common::FloorStats::Enabled() ? video_out.DebugFlipState() : std::string();
 		video_out.WaitForSubmitSlot(handle);
