@@ -117,3 +117,14 @@ Son medidas tomadas con Demon's Souls sobre el Kyty viejo de un hilo. **No** se 
 - coste de 2,5 veces del modo 4.
 
 Fuentes: `general.md`, `docs/PLAN-NATIVO-MT.md`, `docs/RENDER-SPLIT-NOTES.md`.
+
+## 11. Integración (14/12)
+
+- Fusionadas `kyty-mh-copias`, `kyty-mh-buffers` y `kyty-mh-texturas` sin conflictos.
+- Interfaces disponibles para el backend Kyty:
+  - T: `LookupBufferMh`, `ResolveImageMt` (ticket con épocas), `CanReadGuestDirect`.
+  - M: `MaterializeBufferMh`, `MaterializeImage`.
+  - Regla: si el id materializado difiere del acierto, el trozo se corta.
+- **Sin conectar aún al hilo de render.** Falta un traductor por hilo que grabe un rango de draws en un secundario
+  desde una instantánea de estado, llamando solo a T. Los traductores del modo 4 (`Speculation::Translator`) hoy
+  escriben etiquetas y tocan las cachés directamente; hay que pasar esas llamadas a M, una por una, con el verificador.
