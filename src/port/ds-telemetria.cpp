@@ -843,7 +843,9 @@ void DropPending(const fs::path& root) {
 
 // settings.ini's telemetria_rendimiento (default 1), read without LoadSettings (its side effects are the game's).
 bool IniSwitch(const fs::path& root) {
-	std::ifstream in(root / L"settings.ini", std::ios::binary);
+	// (ini-ruta) the %APPDATA% settings.ini when the port's folder cannot be written (ds-main SettingsIniPath)
+	const wchar_t* moved = _wgetenv(L"KYTY_SETTINGS_INI");
+	std::ifstream  in(moved != nullptr && *moved != 0 ? fs::path(moved) : root / L"settings.ini", std::ios::binary);
 	std::string   line;
 	bool          on = true;
 	while (std::getline(in, line)) {

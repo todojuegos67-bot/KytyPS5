@@ -73,7 +73,13 @@ fs::path AfterUpdateFlag(const fs::path& root) {
 }
 
 std::wstring Quote(const fs::path& p) {
-	return L"\"" + p.wstring() + L"\"";
+	// (carpeta-valida) A trailing backslash (a game at a drive's root, "E:\\") doubled: else \\" escapes the closing quote
+	// and the child gets a broken --game (and every following argument).
+	std::wstring w = p.wstring();
+	size_t       n = 0;
+	for (size_t i = w.size(); i > 0 && w[i - 1] == L'\\'; i--) n++;
+	w.append(n, L'\\');
+	return L"\"" + w + L"\"";
 }
 
 #if defined(_WIN32)
@@ -187,7 +193,7 @@ Child Launch(const std::string& name, const std::wstring& args, bool claims) {
 	// the overlay) stay out of the precompile's processes; their caches are the port's own, in _PipelineCache.
 	SetEnvironmentVariableW(L"DISABLE_VK_LAYER_VALVE_steam_fossilize_1", L"1");
 	SetEnvironmentVariableW(L"DISABLE_VK_LAYER_VALVE_steam_overlay_1", L"1");
-	std::wstring        command = Quote(PrecompileExe()) + L" --game \"" + Wide(g_setup.game) + L"\" " + args;
+	std::wstring        command = Quote(PrecompileExe()) + L" --game " + Quote(fs::path(Wide(g_setup.game))) + L" " + args; // (carpeta-valida)
 	SECURITY_ATTRIBUTES sa {sizeof(sa), nullptr, TRUE};
 	HANDLE              out = CreateFileW(c.log.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, 0, nullptr);
 	STARTUPINFOW        si {};
@@ -915,6 +921,10 @@ void Work() {
 
 void Configure(const Setup& setup) {
 	g_setup = setup;
+}
+
+void SetGame(const std::string& game) { // (carpeta-valida) the launcher's chosen folder, even if settings.ini could not be saved
+	if (!game.empty() && !g_view.running) g_setup.game = game;
 }
 
 void SetAllThreads(bool all) {

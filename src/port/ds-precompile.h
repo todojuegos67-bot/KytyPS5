@@ -58,6 +58,7 @@ std::string InstalledShaderCache();
 // After an update to a release of another (or unknown) shader cache: the next start's CacheCurrent is false until a
 // precompile completes (the shaders panel shows, the precompile completes the store).
 void MarkPrecompileAfterUpdate(const std::filesystem::path& root, const std::string& release_id);
+void SetGame(const std::string& game); // (carpeta-valida) before Start: the launcher's chosen game folder
 void Start();
 void Stop(bool save = true); // waits for the worker (the running shards are killed; what finished is kept). save: merged now
                               // (false: the game closing; the finished shards are merged at the next start)

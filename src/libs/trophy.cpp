@@ -1151,7 +1151,12 @@ bool Wanted() {
 		const std::string x = Lower(v);
 		return !(x == "0" || x == "off" || x == "false" || x == "no");
 	}
+#ifdef _WIN32
+	const wchar_t* moved = _wgetenv(L"KYTY_SETTINGS_INI"); // (ini-ruta) the %APPDATA% one when the port's folder is read-only
+	std::ifstream  f(moved != nullptr && *moved != 0 ? std::filesystem::path(moved) : std::filesystem::path(L"settings.ini"), std::ios::binary);
+#else
 	std::ifstream f("settings.ini", std::ios::binary);
+#endif
 	for (std::string line; std::getline(f, line);) {
 		std::string l = Lower(line);
 		l.erase(std::remove_if(l.begin(), l.end(), [](unsigned char c) { return std::isspace(c) != 0; }), l.end());

@@ -256,8 +256,15 @@ static void RetireOldRt(Settings* s) {
 	s->rt_reflections = false;
 }
 
+// (ini-ruta) settings.ini by a wide path (UTF-8 -> UTF-16): a narrow std::ifstream / std::rename of a UTF-8 path goes
+// through the ANSI code page on Windows, so a folder with an accent, an n with tilde or a non-Latin user name never
+// opened or wrote it (no settings.ini, the game folder asked again at every start and at "Preparar shaders").
+std::filesystem::path IniFsPath(const std::string& utf8) {
+	return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(utf8.data()), utf8.size()));
+}
+
 bool LoadSettings(const std::string& path, Settings* s) {
-	std::ifstream in(path);
+	std::ifstream in(IniFsPath(path), std::ios::binary);
 	if (!in) return false;
 	std::map<std::string, std::string> v;
 	std::string                        line;
@@ -860,15 +867,28 @@ std::string SettingsText(const Settings& s) {
 }
 
 bool SaveSettingsText(const std::string& path, const std::string& text) {
-	const std::string tmp = path + ".tmp";
+	// (ini-ruta) wide paths; the folder made if missing (the %APPDATA% fallback); a failed rename (antivirus / OneDrive
+	// holding the file) falls back to writing it directly.
+	const std::filesystem::path dst = IniFsPath(path);
+	std::filesystem::path       tmp = dst;
+	tmp += L".tmp";
+	std::error_code ec;
+	if (dst.has_parent_path()) std::filesystem::create_directories(dst.parent_path(), ec);
 	{
 		std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
 		if (!out) return false;
 		out << text;
+		out.flush();
 		if (!out) return false;
 	}
-	std::remove(path.c_str());
-	return std::rename(tmp.c_str(), path.c_str()) == 0;
+	std::filesystem::rename(tmp, dst, ec);
+	if (!ec) return true;
+	std::filesystem::remove(tmp, ec);
+	std::ofstream direct(dst, std::ios::binary | std::ios::trunc);
+	if (!direct) return false;
+	direct << text;
+	direct.flush();
+	return static_cast<bool>(direct);
 }
 
 bool SaveSettings(const std::string& path, const Settings& s) { return SaveSettingsText(path, SettingsText(s)); }

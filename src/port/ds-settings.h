@@ -6,6 +6,7 @@
 // passed (the same rules, in the same order; resources/LEEME-PC.txt lists each option).
 
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <utility>
 #include <vector>
@@ -302,6 +303,7 @@ struct Settings {
 	std::string extra; // KEY=VALUE;KEY=VALUE (run-windows -Set; KEY= removes it)
 };
 
+std::filesystem::path IniFsPath(const std::string& utf8); // (ini-ruta) a UTF-8 path as a wide filesystem path
 bool        LoadSettings(const std::string& path, Settings* settings); // false: no file (the defaults stay)
 bool        SaveSettings(const std::string& path, const Settings& settings);
 std::string SettingsText(const Settings& settings);                         // (lanzador-recuerda) what SaveSettings writes

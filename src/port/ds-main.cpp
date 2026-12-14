@@ -456,12 +456,110 @@ void SplashStatus(const std::string& text) {
 
 // ---- The game folder. ----
 
-bool IsGame(const std::string& path) {
-	if (path.empty()) return false;
-	const fs::path p = fs::path(Wide(path));
+// (carpeta-valida) What is wrong with a game folder, in Spanish for the player ("" = good): no eboot.bin, an eboot.bin
+// that is no ELF / SELF (damaged, or still encrypted in a container), no sce_sys, no param.json / param.sfo, another
+// game's title ID. Before, any folder with an eboot.bin passed and a bad one only failed at the game ("no genera el
+// primer fotograma") or in the shader precompile. A Kyty .zar archive passes as before.
+std::string TitleIdOf(const fs::path& sys); // below (param.json titleId, else param.sfo TITLE_ID)
+
+std::string GameProblem(const std::string& path) {
+	if (path.empty()) return "No hay carpeta del juego elegida.";
+	const fs::path  p = fs::path(Wide(path));
 	std::error_code ec;
-	if (fs::exists(p / L"eboot.bin", ec)) return true;
-	return p.extension() == L".zar" && fs::is_regular_file(p, ec);
+	if (p.extension() == L".zar" && fs::is_regular_file(p, ec)) return {};
+	if (!fs::is_directory(p, ec)) return "La carpeta no existe o no se puede abrir:\n" + path;
+	const fs::path eboot = p / L"eboot.bin";
+	if (!fs::is_regular_file(eboot, ec))
+		return "Falta eboot.bin en:\n" + path +
+		       "\n\nElige la carpeta del juego volcado que tiene dentro eboot.bin y la carpeta sce_sys (no un .pkg sin extraer).";
+	{
+		unsigned char m[4] = {};
+		std::ifstream in(eboot, std::ios::binary);
+		in.read(reinterpret_cast<char*>(m), 4);
+		const bool elf  = in && m[0] == 0x7F && m[1] == 'E' && m[2] == 'L' && m[3] == 'F';
+		const bool self = in && m[0] == 0x4F && m[1] == 0x15 && m[2] == 0x3D && m[3] == 0x1D;
+		if (!elf && !self)
+			return "eboot.bin no es valido (danado, a medio copiar o cifrado):\n" + path +
+			       "\n\nHace falta el juego volcado y descifrado (eboot.bin ELF/SELF). Vuelve a copiar o volcar el juego.";
+	}
+	const fs::path sys = p / L"sce_sys";
+	if (!fs::is_directory(sys, ec))
+		return "Falta la carpeta sce_sys en:\n" + path + "\n\nEl juego volcado debe tener eboot.bin y sce_sys juntos en la misma carpeta.";
+	if (!fs::is_regular_file(sys / L"param.json", ec) && !fs::is_regular_file(sys / L"param.sfo", ec))
+		return "Falta sce_sys\\param.json (o param.sfo) en:\n" + path + "\n\nEl volcado esta incompleto: vuelve a copiar la carpeta sce_sys.";
+	const std::string id = TitleIdOf(sys);
+	if (!id.empty() && id != "PPSA01340" && id != "PPSA01341" && id != "PPSA01342")
+		return "Ese juego no es Demon's Souls (ID " + id + "):\n" + path +
+		       "\n\nSe admite Demon's Souls de PS5: PPSA01341 (Europa), PPSA01340 o PPSA01342; probado con la version 01.007.000.";
+	return {};
+}
+
+bool IsGame(const std::string& path) { return GameProblem(path).empty(); }
+
+// (carpeta-valida) The real game folder from what the player picked: that folder, a subfolder up to 2 levels down
+// (e.g. the zip's "PPSA01341-app" inside the chosen one) or the parent (sce_sys or a subfolder chosen). "" = none.
+std::string FindGameRoot(const std::string& path) {
+	if (path.empty()) return {};
+	if (IsGame(path)) return path;
+	const fs::path  p = fs::path(Wide(path));
+	std::error_code ec;
+	if (fs::is_regular_file(p / L"eboot.bin", ec)) return path; // an eboot here: this folder (GameProblem says what is wrong)
+	for (const fs::path& up: {p.parent_path(), p.parent_path().parent_path()})
+		if (!up.empty() && up != p && fs::is_regular_file(up / L"eboot.bin", ec)) return Utf8(up.wstring());
+	std::vector<fs::path> level {p};
+	for (int depth = 0; depth < 2; depth++) {
+		std::vector<fs::path> next;
+		for (const auto& dir: level) {
+			int n = 0;
+			for (fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end && n < 200;
+			     it.increment(ec), n++) {
+				if (!it->is_directory(ec)) continue;
+				if (fs::is_regular_file(it->path() / L"eboot.bin", ec)) return Utf8(it->path().wstring());
+				next.push_back(it->path());
+			}
+		}
+		level.swap(next);
+	}
+	return {};
+}
+
+// (ini-ruta) Where settings.ini lives: next to the exe when that folder can be written (as always); else (Archivos de
+// programa, a read-only or OneDrive folder, Windows' controlled folder access) %APPDATA%\\Demon's Souls PC\\settings.ini,
+// which also gets the exe folder's settings.ini the first time. Either one that exists and can be written is preferred.
+bool CanWriteIn(const fs::path& dir) {
+	const fs::path probe = dir / (L"settings-prueba-" + std::to_wstring(GetCurrentProcessId()) + L".tmp");
+	HANDLE h = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+	if (h == INVALID_HANDLE_VALUE) return false;
+	CloseHandle(h);
+	return true;
+}
+
+bool CanWriteFile(const fs::path& file) {
+	HANDLE h = CreateFileW(file.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+	if (h == INVALID_HANDLE_VALUE) return false;
+	CloseHandle(h);
+	return true;
+}
+
+std::string SettingsIniPath(const fs::path& root) {
+	std::error_code ec;
+	const fs::path  local = root / L"settings.ini";
+	fs::path        roaming;
+	PWSTR           appdata = nullptr;
+	if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, KF_FLAG_CREATE, nullptr, &appdata)) && appdata != nullptr)
+		roaming = fs::path(appdata) / L"Demon's Souls PC" / L"settings.ini";
+	if (appdata != nullptr) CoTaskMemFree(appdata);
+	const bool local_ok = fs::exists(local, ec) ? CanWriteFile(local) && CanWriteIn(root) : CanWriteIn(root);
+	if (local_ok || roaming.empty()) {
+		// A settings.ini left in %APPDATA% by a run from a folder that could not be written: brought back here once.
+		if (!roaming.empty() && !fs::exists(local, ec) && fs::exists(roaming, ec)) fs::copy_file(roaming, local, ec);
+		return Utf8(local.wstring());
+	}
+	fs::create_directories(roaming.parent_path(), ec);
+	if (!fs::exists(roaming, ec) && fs::exists(local, ec)) fs::copy_file(local, roaming, ec); // (the shipped / old values)
+	std::printf("[port] settings.ini: %s cannot be written, using %s\n", Utf8(root.wstring()).c_str(), Utf8(roaming.wstring()).c_str());
+	SetEnvironmentVariableW(L"KYTY_SETTINGS_INI", roaming.c_str());
+	return Utf8(roaming.wstring());
 }
 
 std::string PickFolderOnly() {
@@ -572,6 +670,23 @@ GameVersion ReadGameVersion(const std::string& game) {
 		if (v.title.empty()) v.title = "PPSA01341";
 	}
 	return v;
+}
+
+std::string TitleIdOf(const fs::path& sys) { // (carpeta-valida)
+	{
+		std::ifstream in(sys / L"param.json");
+		if (in) {
+			try {
+				const auto json = nlohmann::json::parse(in);
+				const std::string id = json.value("titleId", "");
+				if (!id.empty()) return id;
+			} catch (...) {
+			}
+		}
+	}
+	GameVersion v;
+	ReadSfo(sys / L"param.sfo", &v);
+	return v.title;
 }
 
 // The region from the content id's service prefix (UP: America, EP: Europa, JP: Japon, HP: Asia).
@@ -916,7 +1031,21 @@ std::string PickFolder() {
 	                               L"\u00BFComo tienes el juego?\n\nSi: una carpeta ya extraida (la que tiene eboot.bin y sce_sys).\n"
 	                               L"No: un archivo (.zip, .7z, .rar, .pkg o .zar); se extrae al lado y se usa esa carpeta.",
 	                               L"Demon's Souls: carpeta del juego", MB_YESNOCANCEL | MB_ICONQUESTION);
-	if (choice == IDYES) return PickFolderOnly();
+	if (choice == IDYES) {
+		// (carpeta-valida) The game folder from the one chosen (itself, a subfolder or the parent), checked: a clear message
+		// of what is missing instead of a folder that fails at the shaders or the first frame.
+		const std::string chosen = PickFolderOnly();
+		if (chosen.empty()) return {};
+		const std::string found = FindGameRoot(chosen);
+		const std::string bad   = GameProblem(found.empty() ? chosen : found);
+		std::printf("[port] game folder chosen: %s -> %s (%s)\n", chosen.c_str(), found.empty() ? "(none)" : found.c_str(),
+		            bad.empty() ? "ok" : bad.c_str());
+		if (!bad.empty()) {
+			Message(bad);
+			return {};
+		}
+		return found;
+	}
 	if (choice != IDNO) return {};
 	const std::string picked = PickArchive();
 	if (picked.empty()) return {};
@@ -1801,7 +1930,7 @@ int main(int argc, char* argv[]) {
 	ReportPreviousWerCrash(root / L"logs"); // (ds-pc-port38) a fast fail of an earlier run, from Windows Error Reporting
 
 	CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-	const std::string ini   = Utf8((root / L"settings.ini").wstring());
+	const std::string ini   = SettingsIniPath(root); // (ini-ruta) the port's folder, or %APPDATA% when it cannot be written
 	const std::string image = Utf8((root / L"fondo-souls.jpg").wstring());
 	Port::Settings settings;
 	if (!Port::LoadSettings(ini, &settings)) {
@@ -1844,7 +1973,7 @@ int main(int argc, char* argv[]) {
 	if (force_launcher && restarted && !fg_relaunch) std::printf("[port] restarted after an update / restore: the launcher first\n");
 	while (!start_menu && !IsGame(settings.game)) {
 		if (!settings.game.empty())
-			Message("No hay eboot.bin en:\n" + settings.game + "\n\nElige la carpeta del juego volcado (la que tiene eboot.bin y sce_sys).");
+			Message(GameProblem(settings.game) + "\n\nElige la carpeta del juego volcado (la que tiene eboot.bin y sce_sys)."); // (carpeta-valida)
 		SplashStatus("Elige la carpeta del juego...");
 		const std::string picked = PickFolder();
 		if (picked.empty()) {
@@ -1853,7 +1982,20 @@ int main(int argc, char* argv[]) {
 		}
 		settings.game = picked;
 	}
-	Port::SaveSettings(ini, settings);
+	if (!settings.game.empty() && !IsGame(settings.game)) {
+		// (carpeta-valida) A folder saved one level off (the parent, sce_sys, the zip's folder): the real one, kept.
+		const std::string found = FindGameRoot(settings.game);
+		if (!found.empty() && found != settings.game && IsGame(found)) {
+			std::printf("[port] game folder: %s -> %s\n", settings.game.c_str(), found.c_str());
+			settings.game = found;
+		}
+	}
+	if (!Port::SaveSettings(ini, settings)) { // (ini-ruta) said, never silent: the folder would be asked again every time
+		std::printf("[port] settings.ini: could not write %s\n", ini.c_str());
+		Message("No se pudo guardar settings.ini en:\n" + ini +
+		        "\n\nLa carpeta del juego y los ajustes no se recordaran. Mueve el port a una carpeta normal (p. ej. C:\\Juegos), "
+		        "fuera de Archivos de programa y OneDrive, o permite el exe en Windows Defender > Acceso controlado a carpetas.");
+	}
 
 	GameParam param = ReadParam(settings.game);
 	std::printf("[port] Demon's Souls PC %s: %s %s %s; settings %s\n", Port::Update::CurrentVersion(), param.name.c_str(),
@@ -1942,7 +2084,9 @@ int main(int argc, char* argv[]) {
 			const int      pc = cpus;
 			ps.refresh        = [root, ini, pa, pc](Port::Precompile::Setup& setup) {
 				Port::Settings now;
-				if (!Port::LoadSettings(ini, &now) || now.game.empty() || !IsGame(now.game)) return;
+				if (!Port::LoadSettings(ini, &now)) return; // (carpeta-valida) no file: setup.game stays (SetGame / start-up)
+				if (now.game.empty() || !IsGame(now.game)) now.game = setup.game;
+				if (now.game.empty() || !IsGame(now.game)) return;
 				setup.cache_key     = Port::DriverCacheKey(now);
 				setup.shadow_filter = Port::ShadowFilterLevel(now);
 				const GameParam p   = ReadParam(now.game);
@@ -2026,6 +2170,7 @@ int main(int argc, char* argv[]) {
 		// (ds-pc-port38) How the launcher ended, in the log: a log that stops at the cache line was the launcher closed.
 		std::printf("[port] launcher: %s\n", play ? "JUGAR" : "closed (Salir, Esc, the window's X, an update or a restart)");
 		Port::Precompile::Stop(/*save=*/play); // (closing: out at once, the shards merged at the next start)
+		if (play && !IsGame(settings.game)) Message(GameProblem(settings.game)); // (carpeta-valida) never a launch that fails at the first frame
 		if (!play || !IsGame(settings.game)) {
 			// (An update or a "Reiniciar ahora" from the launcher: it closed asking for a restart.)
 			if (single != nullptr) ReleaseMutex(single);

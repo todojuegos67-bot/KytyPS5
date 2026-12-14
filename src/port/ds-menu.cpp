@@ -147,20 +147,31 @@ inline bool CheatsBlocked() { return g_saved.no_cheats || g_rt.launched.randomiz
 
 // (ds-pc-port13) Preparar shaders: all CPU threads or relaxed (asked the first time, then settings.ini's
 // precompilar_hilos; Opciones > Sistema changes it), then the precompile.
+std::string g_status; // (carpeta-valida: here, StartShaders uses it)
 void StartShaders() {
 	// (precomp-fix) No game folder yet: ask for it first (the precompile needs it; it is saved to settings.ini).
-	if (g_saved.game.empty() && g_rt.pick_folder) {
+	// (carpeta-valida) Also a saved folder that is not a valid game (moved, deleted, wrong one): asked again, and the
+	// precompile never starts without a good folder (it crashed with none). The folder is saved at once.
+	const auto good = [](const std::string& g) { return !g.empty() && (!g_rt.is_game || g_rt.is_game(g)); };
+	if (!good(g_saved.game) && g_rt.pick_folder) {
 		const std::string picked = g_rt.pick_folder();
-		if (!picked.empty() && (!g_rt.is_game || g_rt.is_game(picked))) {
+		if (good(picked)) {
 			g_edit.game = g_saved.game = picked;
 			Settings on_disk;
 			if (!LoadSettings(g_rt.ini_path, &on_disk)) on_disk = g_edit;
 			on_disk.game = picked;
-			(void)SaveSettings(g_rt.ini_path, on_disk);
+			if (!SaveSettings(g_rt.ini_path, on_disk)) g_status = "No se pudo guardar settings.ini";
 		}
+	}
+	if (!good(g_saved.game)) {
+		if (g_status.empty() || g_status == "No se pudo guardar settings.ini")
+			g_status = "Elige primero la carpeta del juego (la que tiene eboot.bin y sce_sys) para preparar los shaders.";
+		std::printf("[port] precompile: not started, no valid game folder (%s)\n", g_saved.game.c_str());
+		return;
 	}
 	Precompile::Choose(g_rt.ini_path, &g_edit);
 	g_saved.precompile_threads = g_edit.precompile_threads;
+	Precompile::SetGame(g_saved.game); // (carpeta-valida)
 	Precompile::Start();
 }
 // (ds-pc-port19) The precompile panel's mode button: all CPU threads <-> relaxed, saved to settings.ini (only that key);
@@ -220,7 +231,6 @@ constexpr int            kTabCount = 8; // (online11) + Conexión online
 // // (10-27c) Gráficos, Pantalla, Sonido, Controles, Sistema, Trofeos; (ds-pc-port37) Ajustes del juego
 int                      g_tab = 0, g_tab_request = -1;
 int                      g_fg_live = 0;
-std::string              g_status;
 ImTextureData*           g_background = nullptr;
 bool                     g_background_tried = false;
 int                      g_bg_w = 0, g_bg_h = 0;
