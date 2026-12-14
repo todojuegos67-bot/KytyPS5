@@ -121,6 +121,35 @@ void OpLatencyWatch(vk::Device device, vk::Semaphore semaphore) {
 	state.running.store(false, std::memory_order_release);
 }
 
+// v-prio-split ([floor-prio]): when each tick's vkQueueSubmit began and returned (ring by tick).
+static int64_t FloorPrioNowNs() {
+	return std::chrono::duration_cast<std::chrono::nanoseconds>(
+	           std::chrono::steady_clock::now().time_since_epoch())
+	    .count();
+}
+struct FloorPrioSubmitSlot {
+	std::atomic<uint64_t> tick {0};
+	std::atomic<int64_t>  begin_ns {0};
+	std::atomic<int64_t>  end_ns {0};
+};
+static FloorPrioSubmitSlot g_floor_prio_submits[1024];
+static void FloorPrioNoteSubmit(uint64_t tick, int64_t begin_ns, int64_t end_ns) {
+	auto& slot = g_floor_prio_submits[tick & 1023u];
+	slot.tick.store(0, std::memory_order_relaxed);
+	slot.begin_ns.store(begin_ns, std::memory_order_relaxed);
+	slot.end_ns.store(end_ns, std::memory_order_relaxed);
+	slot.tick.store(tick, std::memory_order_release);
+}
+static void FloorPrioSubmitTimes(uint64_t tick, int64_t& begin_ns, int64_t& end_ns) {
+	const auto& slot = g_floor_prio_submits[tick & 1023u];
+	if (slot.tick.load(std::memory_order_acquire) != tick) {
+		begin_ns = end_ns = 0;
+		return;
+	}
+	begin_ns = slot.begin_ns.load(std::memory_order_relaxed);
+	end_ns   = slot.end_ns.load(std::memory_order_relaxed);
+}
+
 // The time the watcher saw `tick` done; 0 when it has not (yet), or no longer knows.
 int64_t OpLatencyDoneNs(uint64_t tick) {
 	auto&      state = GetOpLatency();
@@ -910,17 +939,35 @@ void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 			m_priority_active_tick = operation.tick;
 		}
 		{
-			const auto wait_begin = std::chrono::steady_clock::now();
+			const auto wait_begin    = std::chrono::steady_clock::now();
+			const auto wait_begin_ns = FloorPrioNowNs();
 			m_master.Wait(operation.tick);
 			if (Common::FloorStats::Enabled()) {
 				const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
 				                    std::chrono::steady_clock::now() - wait_begin)
 				                    .count();
 				if (ms >= 200) {
-					std::fprintf(stderr,
-					             "[floor-prio] priority operation waited %lld ms for tick %llu (recording tick now %llu)\n",
-					             static_cast<long long>(ms), static_cast<unsigned long long>(operation.tick),
-					             static_cast<unsigned long long>(CurrentTick()));
+					// v-prio-split: where the wait went. "to-submit": from the wait's start until
+					// vkQueueSubmit of that tick began (CPU: recording/flush/submit queue); "in-submit":
+					// inside vkQueueSubmit (driver); "gpu": from its return until the tick was done.
+					const auto end_ns = FloorPrioNowNs();
+					int64_t    sub_begin = 0, sub_end = 0;
+					FloorPrioSubmitTimes(operation.tick, sub_begin, sub_end);
+					if (sub_end != 0) {
+						std::fprintf(stderr,
+						             "[floor-prio] priority operation waited %lld ms for tick %llu (recording tick now %llu) | "
+						             "to-submit %.0f ms in-submit %.0f ms gpu %.0f ms\n",
+						             static_cast<long long>(ms), static_cast<unsigned long long>(operation.tick),
+						             static_cast<unsigned long long>(CurrentTick()),
+						             static_cast<double>(std::max<int64_t>(0, sub_begin - wait_begin_ns)) / 1e6,
+						             static_cast<double>(sub_end - sub_begin) / 1e6,
+						             static_cast<double>(end_ns - std::max(sub_end, wait_begin_ns)) / 1e6);
+					} else {
+						std::fprintf(stderr,
+						             "[floor-prio] priority operation waited %lld ms for tick %llu (recording tick now %llu)\n",
+						             static_cast<long long>(ms), static_cast<unsigned long long>(operation.tick),
+						             static_cast<unsigned long long>(CurrentTick()));
+					}
 				}
 			}
 		}
@@ -1193,9 +1240,13 @@ void CommandScheduler::QueueSubmit(SubmitJob& job) {
 		submit_info.signalSemaphoreCount = submit.num_signal_semaphores;
 		submit_info.pSignalSemaphores    = submit.signal_semaphores.data();
 
+		const auto submit_begin_ns = Common::FloorStats::Enabled() ? FloorPrioNowNs() : 0;
 		result = graphics.queue.submit(1, &submit_info, nullptr);
 		if (result == vk::Result::eSuccess && job.tick > m_vk_submitted_tick.load(std::memory_order_relaxed)) {
 			m_vk_submitted_tick.store(job.tick, std::memory_order_release);
+		}
+		if (submit_begin_ns != 0) {
+			FloorPrioNoteSubmit(job.tick, submit_begin_ns, FloorPrioNowNs());
 		}
 	}
 	Timeline::Mark("vk-submit", job.tick);
