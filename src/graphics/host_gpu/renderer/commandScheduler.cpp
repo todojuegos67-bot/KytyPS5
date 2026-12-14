@@ -1,4 +1,5 @@
 #include "common/sampler.h"
+#include "common/slotVector.h"
 #include "common/floorStats.h"
 #include "common/fpsLog.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
@@ -1507,7 +1508,7 @@ void CommandScheduler::StopRecordingThread() {
 int CommandScheduler::MtMode() noexcept {
 	static const int mode = [] {
 		const char* v = std::getenv("KYTY_MT");
-		return v != nullptr && v[0] >= '1' && v[0] <= '2' ? v[0] - '0' : 0;
+		return v != nullptr && v[0] >= '1' && v[0] <= '3' ? v[0] - '0' : 0;
 	}();
 	return mode;
 }
@@ -1823,7 +1824,7 @@ uint64_t CommandScheduler::SubmitInOrder(SubmitInfo& submit) {
 }
 
 bool CommandScheduler::MtBeginInOrder() {
-	if (MtMode() != 2 || OnRecorderThread()) {
+	if (MtMode() < 2 || OnRecorderThread()) {
 		return false;
 	}
 	// Only while the GPU thread is the scheduler's one producer: the async-compute thread and the
@@ -1851,9 +1852,12 @@ bool CommandScheduler::MtBeginInOrder() {
 		};
 		std::fprintf(stderr,
 		             "[mt] fase2a ventana=%s sesiones=%llu envios=%llu buffers=%llu record_ya=%llu saltadas=%llu "
-		             "ab_off=%llu | orden ok=%llu MAL=%llu | rechazos=%llu (deben ser 0)\n",
+		             "ab_off=%llu | orden ok=%llu MAL=%llu | rechazos=%llu (deben ser 0) | B1 slots retirados=%llu "
+		             "recuperados=%llu pins_llenos=%llu\n",
 		             ab_on ? "ON" : "OFF", g(g_mt.sessions), g(g_mt.splits), g(g_mt.buffers), g(g_mt.record_now),
-		             g(g_mt.skipped), g(g_mt.ab_off), g(g_mt.order_ok), g(g_mt.order_bad), g(g_mt.refused));
+		             g(g_mt.skipped), g(g_mt.ab_off), g(g_mt.order_ok), g(g_mt.order_bad), g(g_mt.refused),
+		             g(Common::SlotRetire::g_retired), g(Common::SlotRetire::g_reclaimed),
+		             g(Common::SlotRetire::g_pin_full));
 	}
 	if (!ab_on) {
 		g_mt.ab_off.fetch_add(1, std::memory_order_relaxed);

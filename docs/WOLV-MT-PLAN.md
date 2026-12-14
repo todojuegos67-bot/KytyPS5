@@ -118,3 +118,20 @@ diferencias. Todos los fabricantes (sólo Vulkan estándar). No se reduce el RT.
   comando llega en la fase 3 con la especulación (DS lo hizo así: verificación en el modo 4).
 - Coste esperado ON: algo peor (un envío más por DCB y sin las rutas delta del hilo de grabación);
   no es para jugar, es la prueba de que un DCB grabado fuera del búfer principal es correcto.
+
+## 7. Tramo B1 (hecho en código, KYTY_MT=3)
+
+- `src/common/slotVector.h` (lo usan BufferCache y TextureCache): tabla fija de bloques de 256 ranuras
+  que nunca se mueven (antes `std::deque`, cuyo mapa interno se realoja al crecer: buscar desde otro hilo
+  mientras el dueño inserta era una carrera). Generación y "viva" atómicas: otro hilo puede buscar
+  (`is_allocated`, `try_get`, `[]`) mientras el dueño inserta. Mismos índices, generaciones, orden de la
+  lista libre y de ForEach que antes (comprobado con 200.000 operaciones aleatorias contra la versión
+  vieja, y el test SlotVectorLifetime sigue valiendo).
+- Retiro diferido (sólo KYTY_MT>=3): un hilo que guarde punteros a ranuras "fija" la época
+  (`SlotRetire::Pin`); lo borrado se destruye cuando ya no queda ningún fijado anterior. Sin trabajadores
+  no hay fijados: se destruye en el acto, igual que siempre.
+- Cerrojo: en esta tanda el BufferCache sigue protegido por el cerrojo del renderer
+  (`RenderContext::LockRenderer`, ya con sus estadísticas `t_lock_stats`); la contención sólo existe con
+  trabajadores (B4), y es entonces cuando se mide y se decide qué partes se separan.
+- KYTY_MT=3 hace además lo de KYTY_MT=2 (grabador en orden), y la línea `[mt] fase2a` añade
+  `B1 slots retirados / recuperados / pins_llenos`.
