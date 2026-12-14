@@ -154,3 +154,28 @@ push/bloques, las claves de pipeline y la lista de efectos.
     los errores.
 - **Pendiente:** el Backend real de Kyty, que conecta las llamadas T y M a `BufferCache`, `TextureCache`,
   `PipelineCache` y al anillo. Espera a las ramas kyty-mh-*. Hasta entonces el hilo de render del emulador sigue igual.
+
+## 10. Modelo «como un juego de PC»
+
+| Principio de PC | En este emulador | Estado |
+|---|---|---|
+| Grabación en varios hilos, envío en orden | Orquestador §9: secundarios por hilo y unión en orden | F1 hecha en genérico; falta conectar el backend |
+| Una sola copia por recurso (estáticos en VRAM) | Texturas y búferes estáticos: una copia en VRAM; se libera la de staging | kyty-mh-copias / texturas |
+| Recursos dinámicos en host-visible / ReBAR | Búferes del juego importados (`VK_EXT_external_memory_host`, `FrameNativo2Import`) cuando la GPU no los necesita congelados | parcial; depende del driver |
+| Subidas solo si cambia algo | Ya es así: protección de página como señal de escritura y subida solo de los rangos sucios | hecho |
+| No revalidar el fotograma | El orquestador no revalida: corta ante un fallo y materializa | hecho (F1) |
+
+**Constantes reescritas sin etiqueta.** Un juego de PC escribe cada fotograma en un búfer dinámico con N copias en
+vuelo. Aquí no podemos hacer que el juego escriba ahí: escribe en su propia memoria y la reescribe a los ~100 µs,
+antes de que la GPU del PC llegue a ejecutar ese draw. Por eso el anillo de constantes (`RingCopy`, ~10 MB y ~1 ms por
+fotograma) **es** ese búfer dinámico de N copias en vuelo: una por fotograma en vuelo, en memoria host-visible, que
+es lo mismo que hace un motor de PC.
+
+No es una copia evitable:
+- Leer directamente de la memoria del juego daría datos ya reescritos, es decir, parpadeos.
+- Ponerlo en VRAM o ReBAR está medido peor en `general.md`: −3,3 % y GPU de 0,84 a 2,56 ms.
+
+Lo que sí cumple el modelo:
+- un subanillo por hilo de traducción;
+- sin espejos ni dobles copias;
+- liberación por fence de fotograma.
