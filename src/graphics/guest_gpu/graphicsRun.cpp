@@ -239,6 +239,30 @@ static bool LockOpStatsEnabled() {
 	}();
 	return on;
 }
+static bool LockSkipRegsEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_LOCK_SKIP_REGS");
+		const bool  on    = value != nullptr && value[0] == '1';
+		if (on) {
+			std::fprintf(stderr, "[lock-op] KYTY_LOCK_SKIP_REGS=1: SET_*_REG_INDIRECT without the renderer mutex\n");
+		}
+		return on;
+	}();
+	return enabled;
+}
+// KYTY_LOCK_SKIP_EVENTS=1 (off): with the draw pipe and draws in flight, an EVENT_WRITE barrier is
+// queued for stage B directly (what TriggerEvent does then), without the renderer mutex.
+static bool LockSkipEventsEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_LOCK_SKIP_EVENTS");
+		const bool  on    = value != nullptr && value[0] == '1';
+		if (on) {
+			std::fprintf(stderr, "[lock-op] KYTY_LOCK_SKIP_EVENTS=1: queued EVENT_WRITE barriers without the renderer mutex\n");
+		}
+		return on;
+	}();
+	return enabled;
+}
 static bool LockSkipPacket(uint32_t opcode, const uint32_t* packet, uint32_t remaining_dw) {
 	const auto header = packet[0];
 	if (opcode == Pm4::IT_SET_BASE) {
@@ -253,6 +277,15 @@ static bool LockSkipPacket(uint32_t opcode, const uint32_t* packet, uint32_t rem
 	if (opcode == Pm4::IT_NOP && KYTY_PM4_R(header) == Pm4::R_ZERO) {
 		return KYTY_PM4_LEN(header) < 2u ||
 		       (remaining_dw > 1u && (packet[1] & 0xffff0000u) != 0x68750000u);
+	}
+	// KYTY_LOCK_SKIP_REGS=1 (off): register lists read from guest memory. Each entry goes through
+	// the same register setters the direct SET_*_REG packets call, and those already run without
+	// the mutex (RegisterOnlyPacket); the list read runs marked off-lock (a fault on a tracked page
+	// takes the mutex itself). With the draw pipe, a list a queued draw writes drained before.
+	if ((opcode == Pm4::IT_SET_CONTEXT_REG_INDIRECT || opcode == Pm4::IT_SET_SH_REG_INDIRECT ||
+	     opcode == Pm4::IT_SET_UCONFIG_REG_INDIRECT) &&
+	    LockSkipRegsEnabled()) {
+		return true;
 	}
 	return false;
 }
@@ -368,6 +401,51 @@ static bool DrawPipeSafePacket(uint32_t opcode, const uint32_t* packet) {
 		}
 		default: return false;
 	}
+}
+
+// KYTY_DRAW_PIPE_RELEASE_MEM / KYTY_LOCK_SKIP_EVENTS: stage A with draws in flight hands the packet
+// to stage B (in order, behind those draws) instead of draining or running it under the mutex.
+// RELEASE_MEM: only without interrupt (selectors 0 and 3: no submit, no callback) and with data
+// none / 32-bit / 64-bit / timestamp (not GDS); its label stays pending until stage B wrote it, so
+// a stage-A read of those bytes drains first. Not predicated (predicated packets skip earlier).
+static bool DrawPipeQueueOffLock(CommandProcessor& cp, uint32_t opcode, const uint32_t* packet, uint32_t remaining_dw) {
+	const auto header = packet[0];
+	if ((header & 1u) != 0 || KYTY_PM4_LEN(header) > remaining_dw) {
+		return false;
+	}
+	if (opcode == Pm4::IT_NOP) {
+		if (header != 0xc0061060u || remaining_dw < 8u || KYTY_PM4_R(header) != Pm4::R_RELEASE_MEM ||
+		    !DrawPipe::ReleaseMemEnabled()) {
+			return false;
+		}
+		const uint32_t* b                  = packet + 1;
+		const uint32_t  release_dst        = (b[1] >> 16u) & 0x3u;
+		const uint32_t  data_sel           = (b[1] >> 29u) & 0x7u;
+		const uint32_t  interrupt_selector = (b[1] >> 24u) & 0x7u;
+		if (release_dst > 1u || data_sel > 3u || (interrupt_selector != 0u && interrupt_selector != 3u)) {
+			return false;
+		}
+		if (!DrawPipe::InFlightHere()) {
+			return false;
+		}
+		const uint64_t address = b[2] | (static_cast<uint64_t>(b[3]) << 32u);
+		const uint64_t size    = data_sel == 0u ? 0u : (data_sel == 1u ? 4u : 8u);
+		DrawPipe::QueuePm4(cp, CpOpReleaseMem, packet, 8u, address, size);
+		return true;
+	}
+	if (opcode == Pm4::IT_EVENT_WRITE) {
+		if (KYTY_PM4_LEN(header) != 2u || remaining_dw < 2u || !LockSkipEventsEnabled()) {
+			return false;
+		}
+		const uint32_t event_type  = packet[1] & 0x3fu;
+		const uint32_t event_index = (packet[1] >> 8u) & 0x7u;
+		if (event_type == 0x39u || !DrawPipe::DeferrableEvent(event_type) || !DrawPipe::InFlightHere()) {
+			return false;
+		}
+		DrawPipe::QueueEvent(cp, event_type, event_index);
+		return true;
+	}
+	return false;
 }
 
 struct DrawIndirectArgs {
@@ -2831,6 +2909,13 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			InvalidateReplayBase(m_renderer, RenderStats::IndirectReplayNote::PacketState);
 		}
 
+		if (draw_pipe && !DrawPipeDrawPacket(opcode) && DrawPipeQueueOffLock(*this, opcode, packet, remaining_dw)) {
+			// Queued for stage B without the renderer mutex (KYTY_DRAW_PIPE_RELEASE_MEM,
+			// KYTY_LOCK_SKIP_EVENTS): the same handler runs there in order.
+			cursor.offset_dw += KYTY_PM4_LEN(packet_header);
+			execution.m_made_progress = true;
+			continue;
+		}
 		if (draw_pipe) {
 			const bool draw_packet = DrawPipeDrawPacket(opcode);
 			if (!draw_packet && !DrawPipeSafePacket(opcode, packet)) {
@@ -4868,7 +4953,16 @@ void CommandProcessor::EmitPartialFlushBarrier(uint32_t event_type, std::source_
 	// stage instead of every command, so other stages' work keeps running across it.
 	vk::PipelineStageFlags2 source {};
 	switch (event_type) {
-		case 0x00000007: source = vk::PipelineStageFlagBits2::eComputeShader; break; // CS
+		case 0x00000007:
+			// CS: the guest's compute dispatches are not all COMPUTE_SHADER work on the host. Ray
+			// tracing dispatches run as vkCmdTraceRays (RAY_TRACING_SHADER), BVH builds at
+			// ACCELERATION_STRUCTURE_BUILD, and the emulator's own copies/fills/detiles that stand for
+			// guest work (buffer mirrors, texture uploads) at the transfer stages. With COMPUTE_SHADER
+			// alone the flush no longer waited for those (flicker with KYTY_PRECISE_FLUSHES=1).
+			source = vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eRayTracingShaderKHR |
+			         vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR |
+			         vk::PipelineStageFlagBits2::eAllTransfer;
+			break;
 		case 0x0000000f: source = vk::PipelineStageFlagBits2::ePreRasterizationShaders; break; // VS/GS
 		default: // PS: the pixel shader stage and its attachment writes
 			source = vk::PipelineStageFlagBits2::eFragmentShader |
