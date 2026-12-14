@@ -2231,6 +2231,142 @@ static void HotPagesSlice(bool first_slice) {
 	             g_hot_stats.label_bumps.exchange(0) / s, g_hot_stats.label_skips.exchange(0) / s);
 }
 
+// KYTY_MT=3 + KYTY_MT_SERIAL=1 (docs/WOLV-MT-PLAN.md, tranche B4a): the PM4 of each graphics
+// submission slice whose commands begin with their own state (CLEAR_STATE in the first 256 dwords,
+// top level or the first indirect buffer) runs on a translation worker thread while the GPU thread
+// WAITS for it: never two threads at once, so every global stays race-free, but every thread-identity
+// dependence of the translation path runs on another thread. The worker takes the GPU thread's
+// identity (audit, docs §10): g_gpu_thread, g_gpu_state, t_sync_gpu_thread, the barrier-merge thread
+// flag; every other thread_local on the path is per packet / per slice, or keyed by the command
+// buffer (tick, serial, handle), which the in-order recorder's new buffers change. The worker opens
+// its own in-order recorder session (KYTY_MT>=2): a worker recording and submitting in order.
+// Counters on the [mt-serial] line. Off: nothing (one static bool).
+namespace MtSerial {
+[[nodiscard]] static bool Enabled() {
+	static const bool on = [] {
+		const char* mt = std::getenv("KYTY_MT");
+		const char* v  = std::getenv("KYTY_MT_SERIAL");
+		return mt != nullptr && mt[0] >= '3' && mt[0] <= '9' && v != nullptr && v[0] == '1' &&
+		       !AsyncThreadEnabled() && !DrawPipe::Enabled();
+	}();
+	return on;
+}
+// CLEAR_STATE early in the commands (the [mt-dcb] rule).
+[[nodiscard]] static bool SelfContained(std::span<const uint32_t> commands) {
+	uint64_t   seen = 0;
+	const auto scan = [&](const auto& self, const uint32_t* p, uint32_t n, int depth) -> bool {
+		for (uint32_t i = 0; i < n && seen < 256;) {
+			const uint32_t h = p[i];
+			if ((h >> 30u) != 3u) {
+				const uint32_t len = (h >> 30u) == 0u ? ((h >> 16u) & 0x3fffu) + 2u : 1u;
+				i += len;
+				seen += len;
+				continue;
+			}
+			const uint32_t op  = (h >> 8u) & 0xffu;
+			const uint32_t len = ((h >> 16u) & 0x3fffu) + 2u;
+			if (op == Pm4::IT_CLEAR_STATE) return true;
+			if (op == Pm4::IT_INDIRECT_BUFFER && depth == 0 && i + 3 < n) {
+				const uint64_t addr = p[i + 1] | (uint64_t {p[i + 2] & 0xffffu} << 32u);
+				const uint32_t size = p[i + 3] & 0xfffffu;
+				if (addr != 0 && size != 0 && self(self, reinterpret_cast<const uint32_t*>(addr), size, 1)) return true;
+			}
+			i += len;
+			seen += len;
+		}
+		return false;
+	};
+	return !commands.empty() && scan(scan, commands.data(), static_cast<uint32_t>(commands.size()), 0);
+}
+struct Worker {
+	std::mutex                mutex;
+	std::condition_variable   cv;
+	std::function<void()>*    job  = nullptr;
+	bool                      done = false;
+	GuestGpu*                 gpu  = nullptr;
+	std::thread               thread;
+};
+static std::atomic<uint64_t> g_jobs {0}, g_selected {0}, g_not_selected {0}, g_ns {0};
+static Worker* Workers(size_t& count) {
+	static const size_t n = [] {
+		const char* v = std::getenv("KYTY_MT_SERIAL_THREADS");
+		return static_cast<size_t>(std::clamp(v != nullptr ? std::atoi(v) : 2, 1, 8));
+	}();
+	static Worker* workers = [] {
+		auto* w = new Worker[n]; // (lives for the process: the threads wait on it until exit)
+		for (size_t i = 0; i < n; i++) {
+			w[i].thread = std::thread([&wk = w[i], i] {
+				Common::Sampler::RegisterCurrentThread("mt-serial");
+				for (;;) {
+					std::function<void()>* job = nullptr;
+					{
+						std::unique_lock lock(wk.mutex);
+						wk.cv.wait(lock, [&] { return wk.job != nullptr; });
+						job = wk.job;
+						// The GPU thread's identity, taken once per job (it waits until done).
+						g_gpu_thread       = true;
+						g_gpu_state        = wk.gpu;
+						g_draw_pipe_thread = false;
+						t_sync_gpu_thread  = true;
+					}
+					SetBarrierMergeThread();
+					(*job)();
+					{
+						std::lock_guard lock(wk.mutex);
+						wk.job  = nullptr;
+						wk.done = true;
+					}
+					wk.cv.notify_all();
+				}
+				(void)i;
+			});
+			w[i].thread.detach();
+		}
+		return w;
+	}();
+	count = n;
+	return workers;
+}
+// Runs fn on the next worker; returns once it ran.
+static void Run(std::function<void()> fn) {
+	size_t     count   = 0;
+	Worker*    workers = Workers(count);
+	static size_t next = 0; // (GPU thread only)
+	Worker&    w       = workers[next++ % count];
+	const auto begin   = std::chrono::steady_clock::now();
+	{
+		std::lock_guard lock(w.mutex);
+		w.gpu  = g_gpu_state;
+		w.done = false;
+		w.job  = &fn;
+	}
+	w.cv.notify_all();
+	{
+		std::unique_lock lock(w.mutex);
+		w.cv.wait(lock, [&] { return w.done; });
+	}
+	g_jobs.fetch_add(1, std::memory_order_relaxed);
+	g_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                         std::chrono::steady_clock::now() - begin)
+	                                         .count()),
+	               std::memory_order_relaxed);
+	static auto last = std::chrono::steady_clock::now();
+	if (const auto now = std::chrono::steady_clock::now(); now - last >= std::chrono::seconds(5)) {
+		last = now;
+		const auto jobs = g_jobs.load(std::memory_order_relaxed);
+		std::fprintf(stderr,
+		             "[mt-serial] B4a trabajadores=%zu trozos_en_trabajador=%llu (autocontenidos %llu, en el hilo GPU %llu) "
+		             "media %.1f us por trozo (con el traspaso)\n",
+		             count, static_cast<unsigned long long>(jobs),
+		             static_cast<unsigned long long>(g_selected.load(std::memory_order_relaxed)),
+		             static_cast<unsigned long long>(g_not_selected.load(std::memory_order_relaxed)),
+		             jobs != 0 ? static_cast<double>(g_ns.load(std::memory_order_relaxed)) / 1000.0 /
+		                             static_cast<double>(jobs)
+		                       : 0.0);
+	}
+}
+} // namespace MtSerial
+
 bool GuestGpu::Process(Submission& submission) {
 	HotPagesSlice(!submission.started);
 	const bool first_slice = !submission.started;
@@ -2280,6 +2416,12 @@ bool GuestGpu::Process(Submission& submission) {
 			submission.constant_complete |= submission.constant_commands.empty();
 			// KYTY_MT=2 (docs/WOLV-MT-PLAN.md, phase 2a): this slice of the graphics submission is
 			// recorded in the scheduler's in-order recorder (the GPU thread, real ticks, nothing refused).
+			// KYTY_MT_SERIAL=1 (B4a): a self-contained slice runs on a worker (with its own session).
+			const bool mt_serial = MtSerial::Enabled() && MtSerial::SelfContained(submission.commands);
+			if (MtSerial::Enabled()) {
+				(mt_serial ? MtSerial::g_selected : MtSerial::g_not_selected).fetch_add(1, std::memory_order_relaxed);
+			}
+			const auto slice = [&] {
 			const bool mt_in_order = CommandScheduler::MtMode() >= 2 && m_renderer.GetCommandScheduler().MtBeginInOrder();
 			for (;;) {
 				bool round_progress = false;
@@ -2304,6 +2446,12 @@ bool GuestGpu::Process(Submission& submission) {
 			}
 			if (mt_in_order) {
 				m_renderer.GetCommandScheduler().MtEndInOrder();
+			}
+			};
+			if (mt_serial) {
+				MtSerial::Run(slice);
+			} else {
+				slice();
 			}
 			const CpuCost::Phase end_phase_("Process::End");
 			RendererScope renderer_scope(m_renderer);

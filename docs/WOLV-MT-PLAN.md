@@ -164,3 +164,34 @@ diferencias. Todos los fabricantes (sólo Vulkan estándar). No se reduce el RT.
   nada usa lo nuevo: B3 sólo deja el sitio hecho.
 - Pendiente para B4: la tabla bindless (de RenderContext, compartida), el DescriptorHeap y los pipelines
   (PipelineCache ya tiene cerrojo propio en su creación; se medirá contención con trabajadores).
+
+## 10. Tramo B4a (hecho en código, KYTY_MT=3 + KYTY_MT_SERIAL=1)
+
+Modo trabajador en serie: el PM4 de cada trozo de submission gráfica autocontenido (CLEAR_STATE en sus
+primeros 256 dwords, nivel superior o primer IB: la regla de `[mt-dcb]`, 44 %) se ejecuta en un hilo
+trabajador (`KYTY_MT_SERIAL_THREADS`, 2 por defecto, por turnos) mientras el hilo GPU ESPERA. Nunca hay dos
+hilos a la vez: ningún global puede tener carrera; lo que se prueba es todo lo que depende de qué hilo
+ejecuta. El trabajador abre su propia sesión de grabador en orden y entrega en orden (lo que harán los
+trabajadores de B4c). Línea `[mt-serial]` cada 5 s. Sin la variable: nada.
+
+Auditoría (globales y comprobaciones de hilo del camino de traducción):
+- Identidad de hilo GPU (`IsGpuThread`, ~40 usos: memory.cpp, bufferCache, pipelineCache,
+  commandScheduler, renderContext, graphicsRun): decide caminos (lecturas de memoria delegadas,
+  SendCommand en línea, SRT diferido, fallos). El trabajador TOMA la identidad del hilo GPU mientras éste
+  espera: `g_gpu_thread`, `g_gpu_state` (si no, `IsAsyncThread()` daría verdadero), `t_sync_gpu_thread`
+  (escrituras del CP suben la generación de sync), `t_merge_thread` (fusión de barreras). Así ninguno de
+  los ~40 sitios cambia de camino; en B4c (en paralelo) cada uno tendrá que decidir.
+- thread_local por paquete o por trozo (se ponen y quitan dentro de Process): `g_current_processor/
+  execution`, `g_run_expected_next`, DrawPrep `t_current`, `t_sh_*_entry`, DispatchRun, MeshArgsRun,
+  SRT defer, `t_guest_transit`. Seguros.
+- Cachés thread_local con clave del búfer de comandos (`DrawBindKey` = tick + serial + handle;
+  barrierSink `t_cached_command`; delta de dispatch sólo con hilo de grabación): el grabador en orden
+  sube el serial en cada búfer nuevo, así que nunca aciertan con estado de otro hilo.
+- Diagnóstico (CpuCost, Sampler, Timeline, gpuTiming, stats): sólo cuentan en otro hilo.
+- Globales sin thread_local (~95 en graphicsRun, bufferCache, descriptors, renderDraw, pm4Handlers,
+  renderCompute): en serie no tienen carrera (el traspaso con mutex/condvar ordena memoria). Para B4c:
+  los de caché (bufferCache) van con B4b (resolver/grabar), los de estadística a atómicos, los de
+  configuración (static const de getenv) ya son seguros.
+- Ejecutor y caché de programas: en B4a el trabajador usa los compartidos (no pone `MtWorker::t_index`):
+  el estado bindless que el hilo GPU sincroniza al empezar cada submission vive en el ejecutor compartido.
+  Los de B3 se activan en B4c, cuando ese estado esté separado.
