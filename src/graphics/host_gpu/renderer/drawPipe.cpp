@@ -55,6 +55,7 @@ struct Pipe {
 	// Statistics (stage A writes all but busy_ns).
 	uint64_t                    pipelined  = 0;
 	uint64_t                    events     = 0;
+	uint64_t                    indirect_piped = 0, indirect_sync = 0; // KYTY_DRAW_PIPE_INDIRECT
 	uint64_t                    sync_draws = 0;
 	uint64_t                    drains[static_cast<size_t>(Reason::Count)] = {};
 	uint64_t                    drain_waits = 0; // drains that found packets in flight
@@ -231,6 +232,13 @@ void MaybeLog(Pipe& pipe) {
 		pipe.drain_nops[r] = 0;
 	}
 	if (!nops.empty()) top += " | NOP drains:" + nops;
+	if (IndirectEnabled()) {
+		char item[96];
+		std::snprintf(item, sizeof(item), " | indirect pipelined %.0f/s, mesh on stage A %.0f/s",
+		              per_s(pipe.indirect_piped), per_s(pipe.indirect_sync));
+		top += item;
+		pipe.indirect_piped = pipe.indirect_sync = 0;
+	}
 	const auto& d = pipe.drains;
 	std::fprintf(stderr,
 	             "[draw-pipe] 5 s: pipelined %.0f/s, events %.0f/s, on stage A %.0f/s | drains/s packet %.0f commands %.0f "
@@ -445,6 +453,73 @@ void SetDrawPacket(bool draw_packet) {
 
 bool DrawPacket() {
 	return t_draw_packet;
+}
+
+bool IndirectEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_DRAW_PIPE_INDIRECT");
+		const bool  on    = value != nullptr && value[0] == '1';
+		if (on) {
+			std::fprintf(stderr, "[draw-pipe] indirect: DRAW_INDIRECT with GPU counts (vertex pipeline) runs on stage B\n");
+		}
+		return on;
+	}();
+	return enabled;
+}
+
+void NoteIndirect(bool pipelined) {
+	auto& pipe = GetPipe();
+	(pipelined ? pipe.indirect_piped : pipe.indirect_sync)++;
+}
+
+bool VerifyEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_DRAW_PIPE_VERIFY");
+		const bool  on    = value != nullptr && value[0] == '1';
+		if (on) {
+			std::fprintf(stderr, "[draw-pipe] verify: stage B selects each pipelined draw's programs again and compares\n");
+		}
+		return on;
+	}();
+	return enabled;
+}
+
+std::mutex& VerifyMutex() {
+	static std::mutex mutex;
+	return mutex;
+}
+
+// Stage B only (what 0x80: skipped, stage A was selecting).
+void NoteVerify(bool same, uint32_t what) {
+	static uint64_t compared = 0, different = 0, by_what[8] = {};
+	static auto     last     = std::chrono::steady_clock::now();
+	static uint64_t skipped = 0;
+	if (what == 0x80u) {
+		skipped++;
+	} else {
+		compared++;
+	}
+	if (!same && what != 0x80u) {
+		different++;
+		for (uint32_t bit = 0; bit < 8; bit++) {
+			if ((what & (1u << bit)) != 0) by_what[bit]++;
+		}
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if (now - last < std::chrono::seconds(5)) {
+		return;
+	}
+	last = now;
+	std::fprintf(stderr,
+	             "[draw-pipe-verify] 5 s: %llu draws compared, %llu different (programs %llu, buffers %llu, images %llu, "
+	             "samplers %llu, srt %llu, user data %llu, vertex inputs %llu), %llu skipped\n",
+	             static_cast<unsigned long long>(compared), static_cast<unsigned long long>(different),
+	             static_cast<unsigned long long>(by_what[0]), static_cast<unsigned long long>(by_what[1]),
+	             static_cast<unsigned long long>(by_what[2]), static_cast<unsigned long long>(by_what[3]),
+	             static_cast<unsigned long long>(by_what[4]), static_cast<unsigned long long>(by_what[5]),
+	             static_cast<unsigned long long>(by_what[6]), static_cast<unsigned long long>(skipped));
+	compared = different = skipped = 0;
+	for (auto& count: by_what) count = 0;
 }
 
 void NoteSyncDraw() {

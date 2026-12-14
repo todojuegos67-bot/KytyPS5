@@ -23,6 +23,7 @@
 
 #include <array>
 #include <cstdint>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -123,6 +124,18 @@ void SetDrawPacket(bool draw_packet);
 
 // Diagnostics: per 5 s with KYTY_FPS_LOG ([draw-pipe] lines), from stage A.
 void NoteSyncDraw();
+// KYTY_DRAW_PIPE_INDIRECT=1 (off): DRAW_INDIRECTs whose counts the GPU reads (vertex pipeline) go
+// to the draw thread like direct draws; mesh ones and CPU-read arguments stay on stage A.
+[[nodiscard]] bool IndirectEnabled();
+void NoteIndirect(bool pipelined);
+// KYTY_DRAW_PIPE_VERIFY=1 (off): stage B selects every pipelined draw's programs again for the
+// same registers, after everything before it was recorded, and compares them with stage A's
+// ([draw-pipe-verify] every 5 s). The draw still uses stage A's.
+[[nodiscard]] bool VerifyEnabled();
+void NoteVerify(bool same, uint32_t what);
+// KYTY_DRAW_PIPE_VERIFY: stage A holds it while it selects and copies a draw's programs (the
+// program cache's snapshots are overwritten by the next lookup); stage B only try-locks it.
+std::mutex& VerifyMutex();
 
 } // namespace Libs::Graphics::DrawPipe
 

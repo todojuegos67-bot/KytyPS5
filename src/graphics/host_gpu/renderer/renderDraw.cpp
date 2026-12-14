@@ -1894,6 +1894,54 @@ static void RefreshShaders(CommandBuffer& buffer, const DrawCallInfo& draw,
 		state.programs      = prepared->programs;
 		state.vertex_info   = prepared->vertex_info;
 		state.ps_input_info = prepared->ps_input_info;
+		std::unique_lock<std::mutex> verify_lock;
+		if (DrawPipe::VerifyEnabled()) {
+			verify_lock = std::unique_lock<std::mutex>(DrawPipe::VerifyMutex(), std::try_to_lock);
+			if (!verify_lock.owns_lock()) {
+				DrawPipe::NoteVerify(true, 0x80u);
+			}
+		}
+		if (verify_lock.owns_lock()) {
+			// The same selection here, after everything before this draw was recorded: what stage
+			// A selected without waiting for it must match (0 different), or it read stale bytes.
+			PipelineCache::GraphicsPrograms      programs;
+			std::array<ShaderVertexInputInfo, 3> vertex_info;
+			ShaderPixelInputInfo                 ps_input_info;
+			bool                                 ps_active = state.ps_active;
+			SelectDrawPrograms(buffer.GetContext(), buffer.GetRegisters(), buffer.GetShaders(),
+			                   buffer.GetUserConfig(), draw.IsIndexed(), draw.Name(), color_output_mask,
+			                   ps_active, programs, vertex_info, ps_input_info);
+			uint32_t   what = 0;
+			const auto same_program = [](const ShaderProgram& a, const ShaderProgram& b) {
+				return a.id == b.id && a.hash == b.hash && a.module == b.module;
+			};
+			const auto compare = [&](const ShaderStageRuntime& a, const ShaderStageRuntime& b) {
+				if ((a.resources == nullptr) != (b.resources == nullptr)) {
+					what |= 1u;
+					return;
+				}
+				if (a.resources == nullptr) return;
+				const auto& x = *a.resources;
+				const auto& y = *b.resources;
+				if (x.buffers != y.buffers) what |= 2u;
+				if (x.images != y.images) what |= 4u;
+				if (x.samplers != y.samplers) what |= 8u;
+				if (x.flattened_srt != y.flattened_srt) what |= 16u;
+				if (x.user_data != y.user_data) what |= 32u;
+			};
+			for (uint32_t i = 0; i < 3; i++) {
+				if (!same_program(programs.vertex[i], prepared->programs.vertex[i])) what |= 1u;
+				compare(prepared->vertex_info[i].stage, vertex_info[i].stage);
+				if (prepared->vertex_info[i].buffers_num != vertex_info[i].buffers_num) what |= 64u;
+			}
+			if (ps_active != prepared->ps_active || !same_program(programs.pixel, prepared->programs.pixel)) {
+				what |= 1u;
+			}
+			if (ps_active && prepared->ps_active) {
+				compare(prepared->ps_input_info.stage, ps_input_info.stage);
+			}
+			DrawPipe::NoteVerify(what == 0, what);
+		}
 		return;
 	}
 	SelectDrawPrograms(buffer.GetContext(), buffer.GetRegisters(), buffer.GetShaders(),
@@ -1986,6 +2034,10 @@ bool RenderExecutor::PrepareDrawProgramsForPipe(RenderContext& context, const HW
 	out.color_output_mask   = DrawColorOutputMask(ctx);
 	out.ps_active           = sh_ctx.GetPs().ps_regs.data_addr != 0 &&
 	                (out.color_output_mask != 0 || PixelShaderHasDepthOrCoverageSideEffects(shader_regs));
+	std::unique_lock<std::mutex> verify_lock;
+	if (DrawPipe::VerifyEnabled()) {
+		verify_lock = std::unique_lock<std::mutex>(DrawPipe::VerifyMutex());
+	}
 	{
 		// Off the renderer mutex the draw thread holds: guest reads of bytes no GPU work wrote are
 		// served from memory, the rest takes the mutex (ReadShaderGuestMemory).

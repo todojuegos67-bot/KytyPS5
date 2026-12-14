@@ -322,7 +322,8 @@ static bool RegisterRunFastPath() {
 // NOPs that only skip or name. Everything else drains the draw thread first.
 static bool DrawPipeDrawPacket(uint32_t opcode) {
 	return opcode == Pm4::IT_DRAW_INDEX_2 || opcode == Pm4::IT_DRAW_INDEX_OFFSET_2 ||
-	       opcode == Pm4::IT_DRAW_INDEX_AUTO;
+	       opcode == Pm4::IT_DRAW_INDEX_AUTO ||
+	       (opcode == Pm4::IT_DRAW_INDIRECT && DrawPipe::IndirectEnabled());
 }
 
 static bool DrawPipeSafePacket(uint32_t opcode, const uint32_t* packet) {
@@ -3437,6 +3438,13 @@ void CommandProcessor::DrawIndirect(uint32_t data_offset, uint32_t draw_initiato
 	const auto* args_addr =
 	    reinterpret_cast<const void*>(m_draw_indirect_args_base_addr + data_offset);
 
+	// KYTY_DRAW_PIPE_INDIRECT: only the draws whose counts the GPU reads go to the draw thread;
+	// the others read their arguments here, after the draw thread ran dry (as before).
+	if (DrawPipe::DrawPacket() && (indexed || !GpuIndirectDraws())) {
+		DrawPipe::SetDrawPacket(false);
+		DrawPipe::Drain(DrawPipe::Reason::Packet, Pm4::IT_DRAW_INDIRECT);
+	}
+
 	if (!indexed && GpuIndirectDraws()) {
 		// The GPU reads the counts (RenderExecutor::DrawAuto and ExecutePreparedDraw): fast-launch
 		// mesh draws and vertex-pipeline draws; other mesh draws read them there on the CPU. The
@@ -4515,7 +4523,7 @@ void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
 		ImgRef::Target("draw-stencil", ps.ps_regs.data_addr, depth.stencil_write_base_addr, frame);
 		ImgRef::Target("draw-htile", ps.ps_regs.data_addr, depth.htile_data_base_addr, frame);
 	}
-	if (DrawPipe::DrawPacket() && args.gpu_args_address == 0 &&
+	if (DrawPipe::DrawPacket() && (args.gpu_args_address == 0 || DrawPipe::IndirectEnabled()) &&
 	    PipeDraw(DrawPipe::Kind::DrawAuto, nullptr, &args)) {
 		return;
 	}
@@ -4535,11 +4543,12 @@ bool CommandProcessor::PipeDraw(DrawPipe::Kind kind, const DrawIndexArgs* index_
 	packet.ctx       = m_ctx;
 	packet.ucfg      = m_ucfg;
 	packet.sh        = m_sh_ctx;
+	const bool gpu_args = kind == DrawPipe::Kind::DrawAuto && auto_args->gpu_args_address != 0;
 	const bool empty = kind == DrawPipe::Kind::DrawIndex
 	                       ? index_args->index_count == 0 || index_args->instance_count == 0
-	                       : auto_args->vertex_count == 0 ||
-	                             (auto_args->instance_count == 0 &&
-	                              auto_args->gpu_instance_count_address == 0);
+	                       : !gpu_args && (auto_args->vertex_count == 0 ||
+	                                       (auto_args->instance_count == 0 &&
+	                                        auto_args->gpu_instance_count_address == 0));
 	if (kind == DrawPipe::Kind::DrawIndex) {
 		packet.index_args = *index_args;
 	} else {
@@ -4551,6 +4560,18 @@ bool CommandProcessor::PipeDraw(DrawPipe::Kind kind, const DrawIndexArgs* index_
 		DrawPipe::Drain(DrawPipe::Reason::Unready);
 		DrawPipe::NoteSyncDraw();
 		return false;
+	}
+	// KYTY_DRAW_PIPE_INDIRECT: a mesh draw with GPU counts converts them with the mesh-args run
+	// this thread collected (MeshArgsRun, per thread): it stays here, after the draw thread.
+	if (gpu_args) {
+		const auto* program = packet.prepared.vertex_info[0].stage.program;
+		if (program == nullptr || program->stage == ShaderType::Mesh) {
+			DrawPipe::Cancel();
+			DrawPipe::Drain(DrawPipe::Reason::Unready);
+			DrawPipe::NoteIndirect(false);
+			return false;
+		}
+		DrawPipe::NoteIndirect(true);
 	}
 	// Writes the buffer V#s bound queue with their ranges (stage A drains when it reads one);
 	// image or raw-pointer writes have no range and drain here.
