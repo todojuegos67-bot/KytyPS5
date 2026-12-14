@@ -81,6 +81,7 @@ inline const VkAllocationCallbacks* VkCallbacks() { return nullptr; }
 #include <vector>
 #include <vulkan/vk_platform.h>
 #include "local/tiron7.h" // (tiron7)
+#include "local/gpu-pm4.h" // (gpu-pm4)
 #include "local/medir-cull.h" // (medir-cull, KYTY_MEDIR_CULL=1: VK_KHR/EXT_calibrated_timestamps)
 #include "local/tej-coser-sonda.h" // (tej-coser: maintenance7 con KYTY_TEJ=3)
 #include "local/frame-nativo2.h" // (FRAME-NATIVO2: its imports need VK_EXT_external_memory_host)
@@ -174,6 +175,23 @@ static void AddTiron7Extension(const std::vector<vk::ExtensionProperties>& avail
 	Tiron7::g_extension.store(has, std::memory_order_relaxed);
 	std::printf("[tiron7] KYTY_TIRON7=1: VK_EXT_external_memory_host %s (texturas grandes leidas por la GPU desde la memoria del "
 	            "juego, sin copia ni espera en el hilo de render)\n", has ? "activada" : "NO disponible: como antes");
+	std::fflush(stdout);
+}
+
+// (gpu-pm4, KYTY_GPU_PM4=1) Etiquetas escritas por la GPU: VK_EXT_external_memory_host, solo NVIDIA y AMD. Si falta, el
+// camino de la CPU de siempre (local/gpu-pm4.h).
+static void AddGpuPm4Extension(vk::PhysicalDevice physical_device, const std::vector<vk::ExtensionProperties>& available,
+                               std::vector<const char*>& extensions) {
+	if (!GpuPm4::Wanted()) return;
+	const uint32_t vendor = physical_device.getProperties().vendorID;
+	const bool     vendor_ok = vendor == 0x10deu || vendor == 0x1002u;
+	const bool     has       = HasExtension(available, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+	if (vendor_ok && has && !HasExtension(extensions, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME))
+		extensions.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+	GpuPm4::g_ready.store(vendor_ok && has, std::memory_order_relaxed);
+	std::printf("[gpu-pm4] KYTY_GPU_PM4=1: fabricante 0x%04x %s, VK_EXT_external_memory_host %s -> %s\n", vendor,
+	            vendor_ok ? "(NVIDIA/AMD)" : "(no soportado)", has ? "si" : "no",
+	            vendor_ok && has ? "etiquetas de fin de GPU escritas por la GPU" : "camino de la CPU, como antes");
 	std::fflush(stdout);
 }
 
@@ -1970,6 +1988,7 @@ void WindowContext::CreateVulkan() {
 		AddPipelineBinaryExtensions(available_extensions, device_extensions);
 		AddCopyMemoryIndirectExtension(available_extensions, device_extensions);
 		AddTiron7Extension(available_extensions, device_extensions); // (tiron7)
+		AddGpuPm4Extension(graphic_ctx.physical_device, available_extensions, device_extensions); // (gpu-pm4)
 		AddMedirCullExtension(graphic_ctx.physical_device, available_extensions, device_extensions); // (medir-cull)
 		AddTejCoserExtension(graphic_ctx.physical_device, available_extensions, device_extensions); // (tej-coser)
 		(void)PixelInterlockExtension(graphic_ctx.physical_device, available_extensions, device_extensions, graphic_ctx, true); // (up1118)
@@ -2174,6 +2193,7 @@ bool CreateHeadlessGraphicContext(GraphicContext& graphic_ctx) {
 		AddPipelineBinaryExtensions(available_extensions, device_extensions);
 		AddCopyMemoryIndirectExtension(available_extensions, device_extensions);
 		AddTiron7Extension(available_extensions, device_extensions); // (tiron7)
+		AddGpuPm4Extension(graphic_ctx.physical_device, available_extensions, device_extensions); // (gpu-pm4)
 		AddMedirCullExtension(graphic_ctx.physical_device, available_extensions, device_extensions); // (medir-cull)
 		AddTejCoserExtension(graphic_ctx.physical_device, available_extensions, device_extensions); // (tej-coser)
 		(void)PixelInterlockExtension(graphic_ctx.physical_device, available_extensions, device_extensions, graphic_ctx, false); // (up1118)

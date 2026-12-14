@@ -156,6 +156,7 @@
 #include "local/redundancia.h" // (redundancia, KYTY_REDUNDANCIA: censo)
 #include "local/prep-mt.h" // (prep-mt, KYTY_PREP_MT)
 #include "local/par-acb-ya.h" // (par-acb-ya, KYTY_PAR_ACB_YA en KYTY_CONVAR_AB)
+#include "local/gpu-pm4.h" // (gpu-pm4, KYTY_GPU_PM4: etiquetas escritas por la GPU)
 #include <string>
 #include <vector>
 
@@ -1267,8 +1268,129 @@ static void E1Land() {
 	E1WriteFront(UnificadaEtiq::g_max_ns, false, UnificadaEtiq::Salvaguardas);
 }
 
+// (gpu-pm4, paso A) Granulas de 64 KiB de la memoria del juego importadas como VkBuffer para que la GPU escriba etiquetas.
+// Se importan una vez y no se sueltan (las etiquetas del juego viven en memoria fija); una granula que falla queda
+// marcada y va siempre por la CPU. Solo el hilo de la GPU graba (DeferLabelWrite exige IsGpuThread): sin cerrojo.
+namespace {
+struct GpuPm4Granule {
+	VkBuffer       buffer = VK_NULL_HANDLE;
+	VkDeviceMemory memory = VK_NULL_HANDLE;
+	bool           failed = false;
+};
+constexpr uint64_t                                 kGpuPm4Granule = 64ull * 1024ull;
+std::unordered_map<uint64_t, GpuPm4Granule>        g_gpu_pm4_granules;
+std::chrono::steady_clock::time_point              g_gpu_pm4_last_report = std::chrono::steady_clock::now();
+
+GpuPm4Granule& GpuPm4Import(GraphicContext& graphics, uint64_t base) {
+	auto& g = g_gpu_pm4_granules[base];
+	if (g.buffer != VK_NULL_HANDLE || g.failed) return g;
+	auto&      vk     = VULKAN_HPP_DEFAULT_DISPATCHER;
+	const auto device = static_cast<VkDevice>(graphics.device);
+	const auto fail   = [&]() -> GpuPm4Granule& {
+		if (g.buffer != VK_NULL_HANDLE) vk.vkDestroyBuffer(device, g.buffer, nullptr);
+		if (g.memory != VK_NULL_HANDLE) vk.vkFreeMemory(device, g.memory, nullptr);
+		g        = {};
+		g.failed = true;
+		GpuPm4::Add(GpuPm4::ImportFail);
+		return g;
+	};
+	if (vk.vkGetMemoryHostPointerPropertiesEXT == nullptr || g_gpu_pm4_granules.size() > 4096) return fail();
+	auto* host = reinterpret_cast<void*>(base);
+	VkMemoryHostPointerPropertiesEXT host_props {};
+	host_props.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT;
+	if (vk.vkGetMemoryHostPointerPropertiesEXT(device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, host,
+	                                           &host_props) != VK_SUCCESS ||
+	    host_props.memoryTypeBits == 0)
+		return fail();
+	VkExternalMemoryBufferCreateInfo external {};
+	external.sType       = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+	external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+	VkBufferCreateInfo info {};
+	info.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	info.pNext       = &external;
+	info.size        = kGpuPm4Granule;
+	info.usage       = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	if (vk.vkCreateBuffer(device, &info, nullptr, &g.buffer) != VK_SUCCESS) return fail();
+	VkMemoryRequirements req {};
+	vk.vkGetBufferMemoryRequirements(device, g.buffer, &req);
+	const uint32_t types = req.memoryTypeBits & host_props.memoryTypeBits;
+	const auto&    mp    = graphics.physical_device_memory_properties;
+	uint32_t       type  = UINT32_MAX;
+	for (uint32_t k = 0; k < mp.memoryTypeCount && type == UINT32_MAX; ++k)
+		if ((types & (1u << k)) != 0 && (mp.memoryTypes[k].propertyFlags & vk::MemoryPropertyFlagBits::eHostCoherent))
+			type = k;
+	if (type == UINT32_MAX || req.size > kGpuPm4Granule) return fail();
+	VkImportMemoryHostPointerInfoEXT import_info {};
+	import_info.sType        = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT;
+	import_info.handleType   = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+	import_info.pHostPointer = host;
+	VkMemoryAllocateInfo allocate {};
+	allocate.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	allocate.pNext           = &import_info;
+	allocate.allocationSize  = kGpuPm4Granule;
+	allocate.memoryTypeIndex = type;
+	if (vk.vkAllocateMemory(device, &allocate, nullptr, &g.memory) != VK_SUCCESS) return fail();
+	if (vk.vkBindBufferMemory(device, g.buffer, g.memory, 0) != VK_SUCCESS) return fail();
+	GpuPm4::Add(GpuPm4::ImportOk);
+	return g;
+}
+} // namespace
+
+bool GpuPm4RecordLabel(CommandScheduler& scheduler, CommandBuffer& buffer, uint64_t at, uint64_t value, uint32_t size) {
+	GpuPm4Report();
+	// vkCmdUpdateBuffer: desplazamiento y tamano multiplos de 4, sin cruzar la granula.
+	const uint64_t base = at & ~(kGpuPm4Granule - 1);
+	if ((size != 4 && size != 8) || (at & 3u) != 0 || at + size > base + kGpuPm4Granule) {
+		GpuPm4::Add(GpuPm4::Refused);
+		return false;
+	}
+	auto& g = GpuPm4Import(scheduler.Graphics(), base);
+	if (g.failed) return false;
+	scheduler.EndRendering();
+	const vk::CommandBuffer cmd = buffer.HandleForFullBarrier();
+	// Antes: todo lo grabado antes en el envio termina (como el fin de pipe del PS5) y sus escrituras se ven.
+	vk::MemoryBarrier2 before {};
+	before.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+	before.srcAccessMask = vk::AccessFlagBits2::eMemoryWrite;
+	before.dstStageMask  = vk::PipelineStageFlagBits2::eCopy;
+	before.dstAccessMask = vk::AccessFlagBits2::eTransferWrite;
+	vk::DependencyInfo dep_before {};
+	dep_before.memoryBarrierCount = 1;
+	dep_before.pMemoryBarriers    = &before;
+	cmd.pipelineBarrier2(dep_before);
+	cmd.updateBuffer(vk::Buffer(g.buffer), at - base, size, &value);
+	// Despues: la escritura visible para la CPU (memoria coherente; la CPU lee al sondear).
+	vk::MemoryBarrier2 after {};
+	after.srcStageMask  = vk::PipelineStageFlagBits2::eCopy;
+	after.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+	after.dstStageMask  = vk::PipelineStageFlagBits2::eHost;
+	after.dstAccessMask = vk::AccessFlagBits2::eHostRead;
+	vk::DependencyInfo dep_after {};
+	dep_after.memoryBarrierCount = 1;
+	dep_after.pMemoryBarriers    = &after;
+	cmd.pipelineBarrier2(dep_after);
+	return true;
+}
+
+void GpuPm4Report() {
+	if (!GpuPm4::Wanted()) return;
+	const auto now = std::chrono::steady_clock::now();
+	if (now - g_gpu_pm4_last_report < std::chrono::seconds(5)) return;
+	g_gpu_pm4_last_report = now;
+	uint64_t c[GpuPm4::CounterCount];
+	for (int i = 0; i < GpuPm4::CounterCount; ++i) c[i] = GpuPm4::g_c[i].exchange(0, std::memory_order_relaxed);
+	std::printf("[gpu-pm4] 5 s: KYTY_GPU_PM4=1 %s | etiquetas escritas por la GPU %llu, por la CPU (granula no importable) "
+	            "%llu, rechazadas (tamano/alineacion) %llu | granulas importadas %llu, fallidas %llu (total %zu)\n",
+	            GpuPm4::On() ? "ACTIVO" : "SIN EXTENSION o fabricante no NVIDIA/AMD: camino de la CPU",
+	            static_cast<unsigned long long>(c[GpuPm4::Gpu]), static_cast<unsigned long long>(c[GpuPm4::CpuFallback]),
+	            static_cast<unsigned long long>(c[GpuPm4::Refused]), static_cast<unsigned long long>(c[GpuPm4::ImportOk]),
+	            static_cast<unsigned long long>(c[GpuPm4::ImportFail]), g_gpu_pm4_granules.size());
+	std::fflush(stdout);
+}
+
 static bool DeferLabelWrite(CommandScheduler& scheduler, void* dst, const void* src, uint32_t size, bool allow_e1 = false,
-                            bool mascara = false) {
+                            bool mascara = false, RenderMutex* gpu_pm4_mutex = nullptr) {
 	if (size == 0 || size > 8 || Spec::t_record != nullptr || Spec::Current() != nullptr || ParQueues::On() ||
 	    ParRender::Armed() || !GuestGpu::IsGpuThread() || // (par-render: con KYTY_SPECULATE, solo si puede haber trabajadores)
 	    CommandScheduler::ThreadRecorder() != nullptr || !scheduler.Active())
@@ -1332,8 +1454,18 @@ static bool DeferLabelWrite(CommandScheduler& scheduler, void* dst, const void* 
 	g_deferred_labels.scheduler = &scheduler;
 	g_deferred_labels.count.fetch_add(1, std::memory_order_acq_rel);
 	ParRender::EtiqPendAdd(at, size); // (par-transicion)
-	scheduler.DeferPriorityOperation([at, value, size] {
-		std::memcpy(reinterpret_cast<void*>(at), &value, size);
+	// (gpu-pm4, KYTY_GPU_PM4=1) La GPU escribe los bytes al final de su trabajo (misma posicion en el envio); la operacion
+	// de compleción solo hace la contabilidad. Importacion fallida: la CPU como antes.
+	bool by_gpu = false;
+	if (GpuPm4::On() && gpu_pm4_mutex != nullptr) {
+		// (como EmitGlobalBarrier: el bufer actual se graba con el RenderMutex, salvo la sombra sin mutex)
+		std::optional<RenderLockGuard> lock;
+		if (!TejLag::NoMutex()) lock.emplace(*gpu_pm4_mutex);
+		by_gpu = GpuPm4RecordLabel(scheduler, scheduler.Current(), at, value, size);
+	}
+	if (GpuPm4::Wanted()) GpuPm4::Add(by_gpu ? GpuPm4::Gpu : GpuPm4::CpuFallback);
+	scheduler.DeferPriorityOperation([at, value, size, by_gpu] {
+		if (!by_gpu) std::memcpy(reinterpret_cast<void*>(at), &value, size);
 		ParRender::EtiqPendSub(at, size); // (par-transicion: after the bytes)
 		// (nativo4: also with KYTY_DS_NATIVE_ALL - a wait satisfied by a label the command processor wrote is no hand-over.)
 		if (PageManager::WatchPolled() || Libs::Graphics::GpuResourceManager::NativeAllOn()) g_processor_labels.Note(at, &value, size);
@@ -7209,7 +7341,7 @@ void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_wr
 				WriteGuestMemory(dst, src, size);
 				return;
 			}
-			if (DeferLabelWrite(GetScheduler(), dst, src, size)) {
+			if (DeferLabelWrite(GetScheduler(), dst, src, size, false, false, &m_renderer.GetMutex())) {
 				P7::Add(P7::LabelsDeferred);
 				return;
 			}
