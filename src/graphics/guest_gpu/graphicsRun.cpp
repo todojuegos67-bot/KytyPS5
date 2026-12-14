@@ -128,7 +128,7 @@ static bool GfxPriority() {
 static bool AsyncThreadAlways() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_ASYNC_THREAD");
-		return value != nullptr && value[0] == '1';
+		return value == nullptr || value[0] != '0'; // Wolverine: on by default (=0 off)
 	}();
 	return enabled;
 }
@@ -158,7 +158,7 @@ static bool AsyncBatchEnabled() {
 static bool AsyncBatchIndirect() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_ASYNC_BATCH_INDIRECT");
-		return value != nullptr && value[0] == '1';
+		return value == nullptr || value[0] != '0'; // on by default (=0 off)
 	}();
 	return enabled;
 }
@@ -228,7 +228,7 @@ static bool RegisterOnlyPacket(uint32_t opcode) {
 static bool LockSkipEnabled() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_LOCK_SKIP");
-		return v != nullptr && v[0] == '1';
+		return v == nullptr || v[0] != '0'; // on by default (=0 off)
 	}();
 	return on;
 }

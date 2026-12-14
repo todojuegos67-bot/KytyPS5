@@ -1945,7 +1945,7 @@ static bool PipeImageWriteRange(bool bindless, const ShaderRecompiler::IR::Descr
                                 uint64_t& begin, uint64_t& end) {
 	static const bool enabled = [] {
 		const char* env = std::getenv("KYTY_DRAW_PIPE_IMAGE_RANGES");
-		return env != nullptr && env[0] == '1';
+		return env == nullptr || env[0] != '0'; // on by default (=0 off)
 	}();
 	if (!enabled || bindless || value == nullptr || value->dword_count < 8) return false;
 	ShaderTextureResource r;

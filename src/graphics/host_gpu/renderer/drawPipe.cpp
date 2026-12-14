@@ -248,7 +248,7 @@ void MaybeLog(Pipe& pipe) {
 bool AsyncAllowed() {
 	static const bool allowed = [] {
 		const char* value = std::getenv("KYTY_DRAW_PIPE_ASYNC");
-		return value != nullptr && value[0] == '1';
+		return value == nullptr || value[0] != '0'; // on by default (=0 off)
 	}();
 	return allowed;
 }
@@ -256,7 +256,7 @@ bool AsyncAllowed() {
 bool Enabled() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_DRAW_PIPE");
-		if (value == nullptr || value[0] != '1') {
+		if (value != nullptr && value[0] == '0') { // on by default (=0 off)
 			return false;
 		}
 		if ((GuestGpu::AsyncThreadConfigured() && !AsyncAllowed()) || RenderStats::IndirectReplayConfigured()) {
@@ -377,7 +377,7 @@ bool DeferrableEvent(uint32_t event_type) {
 bool EventsEnabled() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_DRAW_PIPE_EVENTS");
-		const bool  on    = value != nullptr && value[0] == '1';
+		const bool  on    = value == nullptr || value[0] != '0'; // on by default (=0 off)
 		if (on) {
 			std::fprintf(stderr, "[draw-pipe] events: occlusion dumps and ignored event types run on stage B\n");
 		}
