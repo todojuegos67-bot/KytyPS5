@@ -1,3 +1,4 @@
+#include "local/acb-diag.h" // (acb-diag, KYTY_ACB_DIAG: solo medida)
 #include "graphics/guest_gpu/speculation.h"
 #include "local/buffercache-par.h" // (buffercache-par, KYTY_BC_PAR)
 #include "local/live-census.h" // (par3-medida)
@@ -837,7 +838,9 @@ void Speculation::AheadRun(Translator& translator) {
 			const auto pushed_ns = pass->pushed_ns; // (velo)
 			lock.unlock();
 			const auto pass_t0   = NowNs();
+			AcbDiag::WorkerBegin(m_compute, translator.index, job.serial, 0, true); // (acb-diag (d))
 			const bool followed = StatePass(job, which);
+			AcbDiag::WorkerEnd(m_compute, translator.index);
 			if (!m_compute) { // (velo: la cola grafica)
 				const auto pass_t1 = NowNs();
 				Velo::g_pass_ns.fetch_add(pass_t1 - pass_t0, std::memory_order_relaxed);
@@ -887,7 +890,9 @@ void Speculation::AheadRun(Translator& translator) {
 		lock.unlock();
 		const auto began  = NowNs();
 		const auto ccd    = ParCcd::Begin(began); // (par-ccd)
+		AcbDiag::WorkerBegin(m_compute, translator.index, job.serial, work_chunk, false); // (acb-diag (d))
 		auto       result = Translate(translator, *start, job.commands, at, previous, record, stop ? &*stop : nullptr);
+		AcbDiag::WorkerEnd(m_compute, translator.index);
 		ParCcd::End(ccd, NowNs());
 		result->serial = job.serial;
 		result->chunk  = work_chunk;

@@ -61,6 +61,7 @@
 #include "local/malla-nativa.h"  // (MALLA-NATIVA) KYTY_MALLA_NATIVA: lecturas de CPU de las mallas
 #include "local/unificada-bits.h" // (E2, KYTY_UNIFICADA_BITS)
 #include "local/cull-nativo.h"    // (cull-nativo, KYTY_CULL_NATIVO_VERIFICAR: solo mide)
+#include "local/acb-diag.h" // (acb-diag, KYTY_ACB_DIAG: solo medida)
 #include "local/subida-carga.h"  // (subida-carga) KYTY_SUBIDA_CARGA
 
 #include <algorithm>
@@ -1695,6 +1696,18 @@ bool ReadbackUnwatched(uint64_t address, uint64_t bytes, Counter which) noexcept
 	const uint64_t address = fields.descriptor[0] & AddressMask;
 	const uint64_t bytes   = fields.bytes;
 	if (address < 0x10000 || bytes == 0 || bytes > (uint64_t {64} << 20u)) return;
+	// (acb-diag (a), KYTY_ACB_DIAG=1: solo 0x909970) Al salir, tras el settle: que habia, que se hizo y que lee el juego.
+	struct Diag {
+		uint64_t address, bytes;
+		bool     on, needed = false, done = false;
+		~Diag() {
+			if (!on) return;
+			uint32_t   words[4] {};
+			const bool valid = bytes >= 16 && !Libs::LibKernel::Memory::ReadFaults(address, 16);
+			if (valid) std::memcpy(words, reinterpret_cast<const void*>(address), 16);
+			AcbDiag::Read(address, bytes, needed, done, valid, words);
+		}
+	} diag {address, bytes, which == RCopy && AcbDiag::On()};
 	struct Settle {
 		uint64_t address, bytes;
 		~Settle() {
@@ -1707,7 +1720,9 @@ bool ReadbackUnwatched(uint64_t address, uint64_t bytes, Counter which) noexcept
 		return;
 	}
 	Count(RNeeded);
+	diag.needed = true;
 	if (Libs::LibKernel::Memory::TryReadbackRange(address, bytes)) {
+		diag.done = true;
 		Count(RDone);
 		Count(RDoneBytes, bytes);
 	} else {

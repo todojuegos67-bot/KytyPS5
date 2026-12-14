@@ -1,4 +1,5 @@
 #include "local/espera-hilos.h" // (espera-hilos)
+#include "local/acb-diag.h" // (acb-diag, KYTY_ACB_DIAG: solo medida)
 #include <optional>
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
@@ -223,7 +224,13 @@ CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graph
 			      ++next;
 		      }
 	      }
-      }) {}
+      }) {
+	if (AcbDiag::On()) { // (acb-diag: ticks para las lineas de medida)
+		AcbDiag::g_cur_fn   = [](const void* m) { return static_cast<const MasterSemaphore*>(m)->CurrentTick(); };
+		AcbDiag::g_known_fn = [](const void* m) { return static_cast<const MasterSemaphore*>(m)->KnownGpuTick(); };
+		AcbDiag::g_master   = &m_master;
+	}
+}
 
 void CommandScheduler::CompleteDispatch() {
 	// Expose command-processor/GPU overlap without a host fence. Bound the

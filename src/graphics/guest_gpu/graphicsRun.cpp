@@ -1,3 +1,4 @@
+#include "local/acb-diag.h" // (acb-diag, KYTY_ACB_DIAG: solo medida)
 #include "local/velo.h" // (velo)
 #include "local/rend-peq.h" // (rend-peq, KYTY_REND_PEQ / _AB)
 #include "local/corte-acb.h" // (corte-acb, KYTY_CORTE_ACB)
@@ -1966,6 +1967,9 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 		}
 		if (Tej::t_side == 1) Tej::RenderWait(reinterpret_cast<uint64_t>(addr), false); // (tej F1c: el render tuvo que esperar)
 		UnificadaEtiq::Nota(UnificadaEtiq::SuspTraductor); // (E1: the render waits at a WAIT_REG_MEM)
+		if (AcbDiag::On()) // (acb-diag (d))
+			AcbDiag::NoteWaitUnsat(static_cast<uint32_t>(m_interrupt_event_id), reinterpret_cast<uint64_t>(addr), static_cast<uint64_t>(value),
+			                       static_cast<uint64_t>(ref), static_cast<uint64_t>(mask), func);
 		LiveTrace::Event(LiveTrace::FrontSuspend, reinterpret_cast<uint64_t>(addr),
 		                 (static_cast<uint64_t>(value) << 32u) | static_cast<uint32_t>(ref));
 		SuspendPm4();
@@ -2069,6 +2073,11 @@ void CommandProcessor::WriteData(uint32_t* dst, const uint32_t* src, uint32_t dw
 	}
 	LiveTrace::Event(LiveTrace::LabelWrite, reinterpret_cast<uint64_t>(dst),
 	                 src[write_one_address ? dw_num - 1 : 0] | uint64_t {2} << 56u);
+	if (AcbDiag::On() && !m_state_only && dw_num <= 2) { // (acb-diag (b): WRITE_DATA de etiqueta, visible ya)
+		uint64_t v = src[0];
+		if (dw_num == 2 && !write_one_address) v |= uint64_t {src[1]} << 32u;
+		AcbDiag::NoteLabel(1, reinterpret_cast<uint64_t>(dst), v, false, static_cast<uint32_t>(m_interrupt_event_id), Spec::Current() != nullptr);
+	}
 	// (lab1 p7b2) The XPR labels are a WRITE_DATA, not an end-of-pipe write: 0x912960 -> 0x1d18830(cb, 0, 0x53, 2,
 	// label, 1) takes its "param_4 == 2" branch, DcbWriteData(cb, 4, 0, label, &1, 2 dwords) (Ghidra, eboot 01.007.000).
 	// parpadeo7 only looked at WriteAtEndOfPipe, so it never met one (logs 054809 / 062037: "del XPR 0"). Same check
@@ -2509,6 +2518,8 @@ void GuestGpu::ThreadRun(void* data) {
 	}
 	LiveControl::Start();
 	Blackbox::Start(); // (the crash / freeze black box: logs/blackbox-<stamp>.txt, local/blackbox-run.h)
+	AcbDiag::StartWatchdog(&LiveControl::g_flips, &Blackbox::g_render_wait, &Blackbox::g_render_wait_since, &Blackbox::g_scene_frame,
+	                       &Blackbox::g_paused); // (acb-diag (d), KYTY_ACB_DIAG=1)
 	Perfil::Start();   // (KYTY_PERFIL=1: sampling profiler of this thread, logs/perfil-<stamp>.txt, local/perfil.h)
 	XprCapture::Initialize();
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
@@ -2717,6 +2728,11 @@ void GuestGpu::ThreadRun(void* data) {
 				auto& queue = gpu->m_queues[static_cast<uint32_t>(selected_queue)];
 				submission  = std::move(queue.front());
 				queue.pop_front();
+				if (AcbDiag::On()) { // (acb-diag (d): que envio toma el render y la cabeza que queda)
+					AcbDiag::RenderPhase(1, submission.queue_id, submission.serial, static_cast<uint32_t>(submission.type));
+					AcbDiag::NoteHead(submission.queue_id, queue.empty() ? 0 : queue.front().serial, queue.size(),
+					                  !queue.empty() && queue.front().blocked, queue.empty() ? 0 : static_cast<uint32_t>(queue.front().type));
+				}
 				gpu->m_submission_count--;
 				gpu->m_next_queue = (static_cast<uint32_t>(selected_queue) + 1) % QueueCount;
 				if (CullPrio::On()) {
@@ -2850,6 +2866,11 @@ void GuestGpu::ThreadRun(void* data) {
 			const bool barrera     = std::exchange(gpu->m_orden_suspendida, false);
 			submission.blocked     = !barrera;
 			submission.block_epoch = slice_epoch; // (par1)
+			if (AcbDiag::On()) { // (acb-diag (d))
+				AcbDiag::RenderPhase(3, submission.queue_id, submission.serial, static_cast<uint32_t>(submission.type));
+				AcbDiag::NoteHead(submission.queue_id, submission.serial, gpu->m_queues[submission.queue_id].size() + 1, submission.blocked,
+				                  static_cast<uint32_t>(submission.type));
+			}
 			gpu->m_queues[submission.queue_id].push_front(std::move(submission));
 			gpu->m_submission_count++;
 			if (barrera)
@@ -3495,6 +3516,7 @@ bool GuestGpu::Process(Submission& submission) {
 					const auto     outcome = resumed ? m4c->Resume(cp, submission.command_execution)
 					                                 : m4c->CommitReady(cp, job, 0, submission.command_execution, submission.spec_end);
 					m4c->TakeWaits(wn, wns);
+					AcbDiag::NoteCommit(submission.queue_id, submission.serial, static_cast<uint32_t>(outcome), resumed, wns); // (acb-diag (d))
 					const uint64_t took = Speculation::NowNs() - c0;
 					CorteAcb::Add(CorteAcb::g.wait_ns, wns), CorteAcb::Add(CorteAcb::g.waits, wn);
 					if (outcome == Speculation::Outcome::None) {
@@ -3604,6 +3626,7 @@ bool GuestGpu::Process(Submission& submission) {
 						if (m_orden_barrera && !m_acb_spec->Uncommitted()) m_orden_barrera = false; // (orden-acb)
 					}
 					if (committed) {
+						AcbDiag::NoteCommit(submission.queue_id, submission.serial, static_cast<uint32_t>(outcome), false, 0); // (acb-diag (d), Acb2)
 						switch (outcome) {
 							case Speculation::Outcome::Whole: Envio2::Add(Envio2::g_totals.whole); break;
 							case Speculation::Outcome::Blocked: Envio2::Add(Envio2::g_totals.fallback[Envio2::Blocked]); break;
@@ -7334,19 +7357,29 @@ void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_wr
 		E2PrefetchAtLabel(reinterpret_cast<uint64_t>(dst_gpu_addr), GetGpuResources());
 	const bool label_at_completion = (P7::LabelsAtCompletion() || e1_label) && !m_state_only && event_write_source == 0x02;
 	const auto write_label         = [&](void* dst, const void* src, uint32_t size) {
+		// (acb-diag (b)) Cuando se hace visible para la CPU: aqui (inmediata) o al completar (diferida).
+		const auto diag = [&](bool deferred) {
+			if (!AcbDiag::On() || m_state_only) return;
+			uint64_t v = 0;
+			std::memcpy(&v, src, size < 8 ? size : 8);
+			AcbDiag::NoteLabel(0, reinterpret_cast<uint64_t>(dst), v, deferred, static_cast<uint32_t>(m_interrupt_event_id),
+			                   Spec::Current() != nullptr);
+		};
 		if (label_at_completion) {
 			if (e1_label && !P7::LabelsAtCompletion()) {
-				if (DeferLabelWrite(GetScheduler(), dst, src, size, true)) return;
+				if (DeferLabelWrite(GetScheduler(), dst, src, size, true)) return diag(true);
 				UnificadaEtiq::Nota(UnificadaEtiq::Inmediatas);
+				diag(false);
 				WriteGuestMemory(dst, src, size);
 				return;
 			}
 			if (DeferLabelWrite(GetScheduler(), dst, src, size, false, false, &m_renderer.GetMutex())) {
 				P7::Add(P7::LabelsDeferred);
-				return;
+				return diag(true);
 			}
 			P7::Add(P7::LabelsImmediate);
 		}
+		diag(false);
 		WriteGuestMemory(dst, src, size);
 	};
 

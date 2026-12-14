@@ -1,3 +1,4 @@
+#include "local/acb-diag.h" // (acb-diag, KYTY_ACB_DIAG: solo medida)
 #include "local/par-render.h" // (par-efectos 2)
 #include "local/obtain-rapido.h"
 #include "local/piel-sombras.h" // (12-09f: salidas de skinning leidas por las sombras nativas)
@@ -657,6 +658,7 @@ static void LogGpuWriteWatch(uint64_t vaddr, uint64_t size) {
 // current tick, so its tick is only set at the next point between commands. Every GPU write
 // into a guest buffer is noted: shader writes, uploads, image copies and buffer joins.
 void BufferCache::NoteGpuWrite(uint64_t vaddr, uint64_t size, uint64_t caller) {
+	if (AcbDiag::On()) AcbDiag::NoteWrite(vaddr, size, Spec::Current() != nullptr); // (acb-diag (a)(c): quien escribio el rango)
 	PrepMtNotas::NoteWrite(vaddr, size); // (prep-mt, KYTY_PREP_MT: lo preparado sobre estas paginas se rehace; apagado: una carga)
 	Juego3::NoteWrite(vaddr, size); // (juego3: what a dispatch writes, by its shader; off: one load)
 	// (mascara-cull) What the dispatch being translated writes (the render thread's own translation only).
@@ -7446,6 +7448,7 @@ void BufferCache::CopyLinear(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 		Redundancia::Informe();
 	}
 	st.n[branch]++, st.ns_copy[branch] += copy_ns, st.bytes[branch] += size;
+	if (AcbDiag::On()) AcbDiag::NoteCopy(dst_vaddr, src_vaddr, size, branch); // (acb-diag (c))
 	st.ns_max[branch] = std::max(st.ns_max[branch], copy_ns);
 	st.ns_classify += ns(t0, t1), st.ns_feedback += ns(t2, t3), st.total++;
 	if (st.start == Clock::time_point {}) st.start = t3;
