@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/pickShader.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineStats.h"
 #include "graphics/host_gpu/renderer/rtCost.h"
@@ -1532,7 +1533,7 @@ void DumpShaderSpirv(const char* stage_name, uint64_t shader_hash,
 		return value != nullptr ? std::string(value) : std::string();
 	}();
 	// "*": every shader.
-	if (!Config::GraphicsDebugDumpEnabled() &&
+	if (!Config::GraphicsDebugDumpEnabled() && !PickShader::WantsDump(shader_hash) &&
 	    (requested.empty() || (requested != "*" &&
 	                           requested.find(fmt::format("{:016x}", shader_hash)) == std::string::npos))) {
 		return;
@@ -4150,6 +4151,10 @@ struct PipelineCache::ProgramCache {
 					}
 				}
 			}
+		}
+		// KYTY_PICK_DUMP (pickShader.h): the guest code of the shaders F9 picked.
+		if (PickShader::DumpEnabled() && PickShader::WantsDump(params.hash)) {
+			PickShader::DumpGuest(StageLabel(stage), params.hash, params.code);
 		}
 		uint64_t gave_up_key = 0;
 		[[maybe_unused]] uint64_t gave_up_shader_key = 0; // the shader as a whole (KYTY_GAVE_UP_SHADER_AFTER)

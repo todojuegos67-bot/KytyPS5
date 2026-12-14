@@ -54,6 +54,7 @@
 #include "graphics/host_gpu/renderer/drawStats.h"
 #include "graphics/host_gpu/renderer/occlusionQueries.h"
 #include "graphics/host_gpu/renderer/paintDraws.h"
+#include "graphics/host_gpu/renderer/pickShader.h"
 #include "graphics/host_gpu/renderer/renderStats.h"
 #include "graphics/shader/shaderCompiler.h"
 #include "graphics/host_gpu/renderer/passCost.h"
@@ -1028,6 +1029,9 @@ static void SetGraphicsDynamicParams(const CommandBuffer& buffer, const CommandR
 	}
 	vk_buffer.setViewportWithCount(viewport_count, viewports.data());
 	vk_buffer.setScissorWithCount(viewport_count, scissors.data());
+	if (PickShader::Active()) {
+		PickShader::NoteScissors(viewport_count, scissors.data(), framebuffer_extent);
+	}
 
 	float line_width = ctx.GetLineWidth();
 	if (line_width != 1.0f) {
@@ -3925,6 +3929,10 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	};
 	DrawStats::Begin(m_context, buffer);
 	Occlusion::Begin(m_context, buffer);
+	const bool pick_on = PickShader::Active();
+	if (pick_on) {
+		PickShader::Begin(m_context, buffer, pops_triangles == 0 && !Occlusion::CountsDraw(buffer));
+	}
 	if (mesh_active) {
 		if (split_candidate) note_split("mesh pipeline");
 		if (mesh_indirect_buffer) {
@@ -3997,7 +4005,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 				skipped = "GPU-read instance count";
 			} else if (ucfg.GetPrimType() == Prospero::PrimitiveType::kQuadListLegacy) {
 				skipped = "quad list";
-			} else if (Occlusion::CountsDraw(buffer) || DrawStats::Enabled()) {
+			} else if (Occlusion::CountsDraw(buffer) || DrawStats::Enabled() || pick_on) {
 				skipped = "query around the draw";
 			} else if (!split_barrier || SyncToggle::SkipDrawWriteBarrier()) {
 				skipped = "no barrier after writing draws";
@@ -4039,6 +4047,31 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
 		}
 		PassCost::Meter::Get().End(vk_buffer, pass_slot_, pass_cost_.key);
+	}
+	if (pick_on) {
+		PickShader::DrawInfo info;
+		info.vs        = vertex_stages.back().stage.program->shader_hash;
+		info.ps        = state.ps_active ? state.ps_input_info.stage.program->shader_hash : 0;
+		info.kind      = draw.Name();
+		info.count     = draw.index_count;
+		info.instances = draw.instance_count;
+		info.mesh      = mesh_active;
+		info.gpu_args  = static_cast<bool>(mesh_indirect_buffer) || static_cast<bool>(vertex_indirect_buffer);
+		info.colors    = state.color_count;
+		info.depth     = static_cast<bool>(state.depth_info.image_id);
+		if (state.color_count > 0 && state.color_info[0].image_id) {
+			const auto& image = m_context.GetTextureCache().GetImage(state.color_info[0].image_id);
+			info.rt0     = image.info.data.address;
+			info.rt0_w   = image.info.extent.width;
+			info.rt0_h   = image.info.extent.height;
+			info.rt0_fmt = static_cast<int>(image.info.pixel_format);
+		}
+		const auto& bc  = buffer.GetRegisters().GetBlendControl(0);
+		info.blend      = bc.enable;
+		info.blend_src  = static_cast<uint32_t>(bc.color_srcblend);
+		info.blend_dst  = static_cast<uint32_t>(bc.color_destblend);
+		info.bindless   = static_cast<uint32_t>(m_draw_bindless_regions.size());
+		PickShader::End(buffer, info);
 	}
 	Occlusion::End(m_context, buffer);
 	if (DrawStats::Enabled()) {
@@ -4611,7 +4644,7 @@ static bool ReplayDiagnosticsActive(const CommandBuffer& buffer, const DrawRende
 	return env_diagnostics || graphics_debug_dump_enabled() || DrawStats::Enabled() ||
 	       Profiler::g_counters || RtSnap::Enabled() || ImageHistory::Enabled() ||
 	       GpuTiming::Detail::g_active.load(std::memory_order_relaxed) || BarrierSinkEnabled() ||
-	       Occlusion::CountsDraw(buffer) || RtDrawLog::Address() != 0 ||
+	       Occlusion::CountsDraw(buffer) || RtDrawLog::Address() != 0 || PickShader::Active() ||
 	       Common::FrameSkips::Enabled() || !SlotDumps().empty() || MeshWalkEnabled() ||
 	       ImgRef::Address() != 0 || LogIndirectDraw() || SyncToggle::ForceUpload() ||
 	       (state.ps_active && PaintDraws::Index(state.ps_input_info.stage.program->shader_hash) >= 0);
@@ -4830,7 +4863,7 @@ static bool ReplayIndirectDiagnosticsActive(const CommandBuffer& buffer, bool ps
 	return env_diagnostics || graphics_debug_dump_enabled() || DrawStats::Enabled() ||
 	       Profiler::g_counters || RtSnap::Enabled() || ImageHistory::Enabled() ||
 	       GpuTiming::Detail::g_active.load(std::memory_order_relaxed) || BarrierSinkEnabled() ||
-	       Occlusion::CountsDraw(buffer) || RtDrawLog::Address() != 0 ||
+	       Occlusion::CountsDraw(buffer) || RtDrawLog::Address() != 0 || PickShader::Active() ||
 	       Common::FrameSkips::Enabled() || !SlotDumps().empty() || MeshWalkEnabled() ||
 	       ImgRef::Address() != 0 || LogIndirectDraw() || SyncToggle::ForceUpload() ||
 	       (ps_active && PaintDraws::Index(ps_shader_hash) >= 0);

@@ -22,6 +22,7 @@
 #include "graphics/host_gpu/renderer/gpuTiming.h"
 #include "graphics/host_gpu/renderer/rtCost.h"
 #include "graphics/host_gpu/renderer/passCost.h"
+#include "graphics/host_gpu/renderer/pickShader.h"
 #include "graphics/host_gpu/timeline.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
@@ -2478,6 +2479,9 @@ void RenderExecutor::DispatchDirectRecord(uint64_t submit_id, CommandBuffer& buf
 		GpuProfiler::End(buffer, gpu_zone);
 		NoteBarrierReasonDispatch(m_context);
 		GpuTiming::After(m_context, buffer, program.shader_hash, GpuTiming::Dispatch);
+		if (PickShader::Active()) {
+			PickShader::NoteDispatch(program.shader_hash);
+		}
 		Timeline::Mark("dispatch", program.shader_hash,
 		               (static_cast<uint64_t>(thread_group_x) << 32u) |
 		                   (thread_group_y << 16u) | thread_group_z);
@@ -3252,6 +3256,9 @@ void RenderExecutor::DispatchIndirectRecord(uint64_t submit_id, CommandBuffer& b
 		GpuProfiler::End(buffer, gpu_zone);
 		NoteBarrierReasonDispatch(m_context);
 		GpuTiming::After(m_context, buffer, program.shader_hash, GpuTiming::Dispatch);
+		if (PickShader::Active()) {
+			PickShader::NoteDispatch(program.shader_hash);
+		}
 		Timeline::Mark("dispatch-indirect", program.shader_hash, 0);
 		const CpuCost::Phase barrier_after_phase_("Dispatch::BarrierAfter");
 		if (DispatchSyncEnabled() && !SyncToggle::SkipDispatchBarrier() && !RunSkipsBarrierAfter()) {

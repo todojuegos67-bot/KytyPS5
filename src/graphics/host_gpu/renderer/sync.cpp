@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/presentRt.h"
 #include "graphics/host_gpu/renderer/rtDrawLog.h"
+#include "graphics/host_gpu/renderer/pickShader.h"
 #include "graphics/host_gpu/renderer/imgTrace.h"
 #include "graphics/host_gpu/renderer/gpuPad.h"
 #include "graphics/host_gpu/renderer/queueShare.h"
@@ -299,6 +300,7 @@ uint64_t PrepareVideoOutFlip(CommandBuffer& buffer, int handle, int index, int f
 	NoteTimestampFlip();
 	PresentRt::Flip();
 	RtDrawLog::Flip();
+	PickShader::AtFlip(GuestFlipCount());
 	SyncToggle::AtFlip(GuestFlipCount());
 	// v445o: the cuts that keep a per-flip state (KYTY_TIMERS_CUT, KYTY_SYNC_STATS_LOCAL).
 	CpuCost::Detail::g_phase_off.store(SyncToggle::TimersCut() && !CpuCost::Enabled(),

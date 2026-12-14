@@ -63,6 +63,7 @@
 #include <vulkan/vk_platform.h>
 
 #include "graphics/host_gpu/renderer/passCost.h"
+#include "graphics/host_gpu/renderer/pickShader.h"
 #include "graphics/host_gpu/ringNative.h"
 
 // IWYU pragma: no_include <intrin.h>
@@ -678,7 +679,7 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 
 	auto features12 = WindowContext::RequiredVulkan12Features();
 	features12.shaderSharedInt64Atomics = supported_features12.shaderSharedInt64Atomics;
-	if ((Config::ProfilerEnabled() || PassCost::Enabled()) && supported_features12.hostQueryReset == VK_TRUE) {
+	if ((Config::ProfilerEnabled() || PassCost::Enabled() || PickShader::Enabled()) && supported_features12.hostQueryReset == VK_TRUE) {
 		// The host GPU timeline (and KYTY_PASS_COST) resets its timestamp queries from the host.
 		features12.hostQueryReset         = VK_TRUE;
 		graphics.host_query_reset_enabled = true;

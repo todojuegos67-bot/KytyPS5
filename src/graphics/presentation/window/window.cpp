@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/upscaler/dlssg.h"
 #include "graphics/host_gpu/renderer/fsr3FrameGen.h"
+#include "graphics/host_gpu/renderer/pickShader.h"
 #include "graphics/presentation/window.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderPrecompileProgress.h"
 
@@ -30,6 +31,7 @@
 #include "loader/systemContent.h"
 
 #include <cstdlib>
+#include <cstdio>
 #include <fmt/format.h>
 #include <memory>
 #include <atomic>
@@ -259,6 +261,28 @@ static void GameEventKeyboard(const EventKeyboard& key) {
 			case SDLK_F11:
 				if (!key.repeat) {
 					ToggleDesktopFullscreen();
+				}
+				break;
+			case SDLK_F9:
+				// KYTY_PICK=1 (diagnostics): which draws write the pixel at the screen centre
+				// (KYTY_PICK_POS=mouse: under the mouse; <fx>,<fy>: that fraction) next frame.
+				if (!key.repeat && Libs::Graphics::PickShader::Enabled()) {
+					float       fx = 0.5f, fy = 0.5f;
+					const char* pos = std::getenv("KYTY_PICK_POS");
+					if (pos != nullptr && (pos[0] == 'm' || pos[0] == 'r') && g_window != nullptr &&
+					    g_window->window != nullptr) {
+						float mx = 0, my = 0;
+						int   w = 0, h = 0;
+						SDL_GetMouseState(&mx, &my);
+						SDL_GetWindowSize(g_window->window, &w, &h);
+						if (w > 0 && h > 0) {
+							fx = mx / static_cast<float>(w);
+							fy = my / static_cast<float>(h);
+						}
+					} else if (pos != nullptr && std::sscanf(pos, "%f,%f", &fx, &fy) != 2) {
+						fx = fy = 0.5f;
+					}
+					Libs::Graphics::PickShader::Request(fx, fy);
 				}
 				break;
 			case SDLK_F8:
