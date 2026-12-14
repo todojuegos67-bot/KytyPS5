@@ -159,6 +159,7 @@
 #include "local/par-acb-ya.h" // (par-acb-ya, KYTY_PAR_ACB_YA en KYTY_CONVAR_AB)
 #include "local/gpu-pm4.h" // (gpu-pm4, KYTY_GPU_PM4: etiquetas escritas por la GPU)
 #include "local/repite-medida.h" // (repite-medida, KYTY_REPITE_MEDIDA=1)
+#include "local/modo4-mezcla.h" // (modo4-mezcla, KYTY_MODO4_MEZCLA)
 #include <string>
 #include <vector>
 
@@ -4283,6 +4284,8 @@ struct Render1Step {
 	}
 };
 
+static bool BlendedDraw(const HW::Context& ctx); // (modo4-mezcla)
+
 void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 	auto* const spec = Spec::Current();
 	// A speculation's refused packet suspends the execution there (speculation.cpp goes on past it, or stops).
@@ -4991,6 +4994,15 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 				}();
 				return refuse(names[opcode == Pm4::IT_NOP ? 256u + (KYTY_PM4_R(packet_header) & 0xffu) : opcode].c_str());
 			}
+			// (modo4-mezcla, KYTY_MODO4_MEZCLA) Un draw con mezcla de color en algun objetivo activo (transparencias: fuego,
+			// niebla, particulas, cristales) no se adelanta: hueco, lo traduce el hilo de render en orden en la entrega.
+			// =1 solo cuenta; =2 hueco. Criterio generico de registros (CB_BLEND*_CONTROL.enable), ninguna lista de shaders.
+			if (Modo4Mezcla::Mode() != 0 && Pm4ClassOf(opcode) == LiveCensus::Pm4Draw && BlendedDraw(m_ctx)) {
+				Modo4Mezcla::g_blend.fetch_add(1, std::memory_order_relaxed);
+				if (Modo4Mezcla::Mode() == 2) return refuse("modo4: mezcla (en orden)");
+			}
+			if (Modo4Mezcla::Mode() != 0 && Pm4ClassOf(opcode) == LiveCensus::Pm4Draw)
+				Modo4Mezcla::g_draws.fetch_add(1, std::memory_order_relaxed);
 		}
 		// The CP writes an indirect draw's start instance into the user SGPR the packet names
 		// (START_INST_LOC); every path below translates the draw's shaders for it.
@@ -5828,6 +5840,17 @@ static bool DecalSafeOn() {
 		return set;
 	}();
 	return on;
+}
+
+static bool BlendedDraw(const HW::Context& ctx) {
+	const uint32_t mask = ctx.GetRenderTargetMask();
+	for (uint32_t slot = 0; slot < 8; ++slot) {
+		if (((mask >> (slot * 4u)) & 0xfu) == 0) continue;
+		const auto& target = ctx.GetRenderTarget(slot);
+		if (target.base.addr == 0 || target.info.blend_bypass) continue;
+		if (ctx.GetBlendControl(slot).enable) return true;
+	}
+	return false;
 }
 
 static bool DecalLikeDraw(const HW::Context& ctx) {

@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <type_traits>
 #include <vector>
 
@@ -165,6 +166,35 @@ inline uint32_t PushByContentRaw(uint32_t* d, size_t dwords) noexcept {
 	}
 	return n;
 }
+// (bloque-dif, 12-14, solo par-verifica/tej) Los bloques subidos (<= 256 B) por su hash de contenido: crudos y con las
+// direcciones sustituidas. Cuando un push dw14 (direccion de bloque) difiere, el DIF imprime que dword del bloque difiere,
+// su valor crudo en los dos lados y si era direccion del anillo o de un bufer de la cache: la palabra exacta, no un hash.
+struct BlockDump {
+	uint64_t h = 0;
+	uint32_t n = 0;
+	uint32_t raw[64] {}, sub[64] {};
+};
+inline std::mutex                   g_block_dump_mutex;
+inline std::unique_ptr<BlockDump[]> g_block_dump;
+constexpr size_t                    kBlockDumps = 8192;
+inline void BlockDumpPut(uint64_t h, const uint8_t* data, uint64_t size) noexcept {
+	if (size % 4 != 0 || size > 256) return;
+	std::lock_guard lock(g_block_dump_mutex);
+	if (!g_block_dump) g_block_dump = std::make_unique<BlockDump[]>(kBlockDumps);
+	auto& e = g_block_dump[(h * 0x9e3779b97f4a7c15ull) >> 51u];
+	e.h = h, e.n = static_cast<uint32_t>(size / 4);
+	std::memcpy(e.raw, data, size);
+	std::memcpy(e.sub, data, size);
+	(void)PushByContentRaw(e.sub, e.n);
+}
+[[nodiscard]] inline bool BlockDumpGet(uint64_t h, BlockDump& out) noexcept {
+	std::lock_guard lock(g_block_dump_mutex);
+	if (!g_block_dump) return false;
+	const auto& e = g_block_dump[(h * 0x9e3779b97f4a7c15ull) >> 51u];
+	if (e.h != h) return false;
+	out = e;
+	return true;
+}
 // (corte-anillo) Una copia de memoria del juego hecha directamente en el anillo mapeado (sin StreamBuffer::Copy):
 // `bytes` es el ORIGEN en memoria del host (nunca se lee el anillo, combinado en escritura), `device` su direccion.
 inline void ContentNoteDevice(uint64_t device, const uint8_t* bytes, uint64_t size) noexcept {
@@ -215,6 +245,7 @@ inline void ContentNote(uint64_t handle, uint64_t bda, uint64_t offset, const ui
 	}
 	uint64_t h = TejCoser::Mix(0x5eedull, h0);
 	h |= 1;
+	BlockDumpPut(h, data, size);
 	if (bda != 0) BdaRange(bda + offset, size), ContentPut(bda + offset, h);
 	ContentPut(HandleKey(handle, offset), h);
 	g_content_n.fetch_add(1, std::memory_order_relaxed);

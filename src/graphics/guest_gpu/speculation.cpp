@@ -12,6 +12,7 @@
 #include "local/par-ccd.h"     // (par-ccd: trabajadores fuera de las CPU del juego, KYTY_PAR_CCD)
 #include "local/techo.h"       // (par3-medida)
 #include "local/huecos.h"      // (huecos: KYTY_HUECO_SET / _CLEAR / _IMG / _PAIR)
+#include "local/modo4-mezcla.h" // (modo4-mezcla)
 
 #include "common/assert.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
@@ -1929,6 +1930,38 @@ void Speculation::Verify(Result& result, size_t index, const CommandProcessor& s
 		            static_cast<unsigned long long>(h1_at), static_cast<unsigned long long>(h2),
 		            static_cast<unsigned long long>(h2_at), static_cast<unsigned long long>(h3),
 		            static_cast<unsigned long long>(h3_at));
+		// (bloque-dif) Un push que es la direccion de un bloque de tabla (sustituida por el hash de su contenido): que dwords
+		// del bloque difieren, crudo trabajador/entrega y sustituido (A = direccion del anillo de subida, C = otra direccion
+		// de dispositivo apuntada = bufer de la cache, - = no apuntada: valor tal cual).
+		for (uint32_t q = 0; q < TejRepro::kPushQ; ++q) {
+			if (w.pw[q] == v.pw[q]) continue;
+			TejRepro::BlockDump a, b;
+			const bool ga = TejRepro::BlockDumpGet(w.pw[q], a), gb = TejRepro::BlockDumpGet(v.pw[q], b);
+			if (!ga || !gb) {
+				std::printf("[par-verifica] BLOQUE dw%u: sin volcado (trabajador %s, entrega %s)\n", q * 2, ga ? "si" : "no",
+				            gb ? "si" : "no");
+				continue;
+			}
+			const uint64_t lo = TejRepro::g_bda_lo.load(std::memory_order_relaxed), hi = TejRepro::g_bda_hi.load(std::memory_order_relaxed);
+			std::string line;
+			char        tmp[160];
+			for (uint32_t d = 0; d < std::max(a.n, b.n) && line.size() < 900; ++d) {
+				const uint32_t ra = d < a.n ? a.raw[d] : 0, rb = d < b.n ? b.raw[d] : 0;
+				const uint32_t sa = d < a.n ? a.sub[d] : 0, sb = d < b.n ? b.sub[d] : 0;
+				if (sa == sb) continue;
+				const auto kind = [&](const TejRepro::BlockDump& x) {
+					if (d >= x.n) return '?';
+					const auto pair = [&](uint32_t k) { return x.raw[k] | uint64_t {x.raw[k + 1]} << 32; };
+					const uint64_t p0 = d + 1 < x.n ? pair(d) : 0, p1 = d > 0 ? pair(d - 1) : 0;
+					const auto     in = [&](uint64_t y) { return y >= lo && y < hi; };
+					if (x.sub[d] != x.raw[d]) return in(p0) || in(p1) ? 'A' : 'C';
+					return '-';
+				};
+				std::snprintf(tmp, sizeof(tmp), " %u:%08x/%08x(%c%c)", d, ra, rb, kind(a), kind(b));
+				line += tmp;
+			}
+			std::printf("[par-verifica] BLOQUE dw%u: %u/%u dwords, distintos:%s\n", q * 2, a.n, b.n, line.c_str());
+		}
 		std::fflush(stdout);
 	}
 	if (seg_dif) ParRender::g_vf_segs_dif.fetch_add(1, std::memory_order_relaxed);
@@ -2278,6 +2311,15 @@ void Speculation::Report() {
 			m_wait_ns = m_ahead_misses = m_start_delay_ns = m_started = m_waits_for_ahead = 0;
 		}
 		return;
+	}
+	if (Modo4Mezcla::Mode() != 0) { // (modo4-mezcla) draws del trabajador con mezcla de color / total, por fotograma
+		const auto frames = static_cast<double>(std::max<uint64_t>(m_renderer.FrameNumber() - m_report_frame, 1));
+		const auto blend  = Modo4Mezcla::g_blend.exchange(0, std::memory_order_relaxed);
+		const auto draws  = Modo4Mezcla::g_draws.exchange(0, std::memory_order_relaxed);
+		std::printf("[modo4-mezcla] modo %d: draws del trabajador con mezcla %.1f/fot de %.1f/fot (%.1f %%)%s\n",
+		            Modo4Mezcla::Mode(), static_cast<double>(blend) / frames, static_cast<double>(draws) / frames,
+		            draws != 0 ? 100.0 * static_cast<double>(blend) / static_cast<double>(draws) : 0.0,
+		            Modo4Mezcla::Mode() == 2 ? " -> huecos en orden (tiempo en 'huecos' de la linea del modo 4)" : "");
 	}
 	const auto print = [](const char* title, std::unordered_map<const char*, uint64_t>& counts) {
 		std::vector<std::pair<const char*, uint64_t>> sorted(counts.begin(), counts.end());
