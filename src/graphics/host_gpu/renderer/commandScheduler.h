@@ -6,6 +6,7 @@
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/renderer/render.h"
 
+#include <array>
 #include <string>
 #include <atomic>
 #include <condition_variable>
@@ -22,6 +23,11 @@ namespace Libs::Graphics {
 // (sombras-xpr-args, KYTY_SOMBRAS_XPR_MEDIR=1; commandScheduler.cpp) The pending samples copied back as a pass closes.
 class CommandBuffer;
 void SombrasXprMedirAlCerrar(CommandBuffer& command);
+
+// (corte-lote) Counters of the [corte-lote] line (CommandScheduler::SubmitRecorded with carry).
+struct CommandSchedulerLote {
+	std::atomic<uint64_t> carried {0}, merged_submits {0}, recorded_submits {0}, refused_backlog {0}, refused_room {0};
+};
 
 class CommandScheduler {
 public:
@@ -142,8 +148,14 @@ public:
 	void EndRecording(Recorder& recorder);
 	// The first `count` recorded buffers, in order, after this scheduler's open one (submitted first): the tick of
 	// the last.
-	uint64_t SubmitRecorded(Recorder& recorder, size_t count);
+	// (corte-lote) `carry`: while the GPU still has a backlog, the open buffer and the recorded ones are not submitted but
+	// carried into this scheduler's next submission (they get the tick it will signal, CurrentTick, returned); a
+	// deferred flush is noted so every flush point (FlushedDeferred, FlushDeferred before a wait) submits them.
+	uint64_t SubmitRecorded(Recorder& recorder, size_t count, bool carry = false);
 	static constexpr size_t MaxSubmitEntries = 8; // command buffers in one submission
+	// (corte-lote) Buffers carried into the next submission (0: none) and the counters of the [corte-lote] line.
+	[[nodiscard]] size_t Carried() const noexcept { return m_carry_n; }
+	static inline CommandSchedulerLote g_lote;
 	// Drops what was recorded (never submitted): the buffers are free again.
 	void DiscardRecorded(Recorder& recorder);
 
@@ -220,6 +232,9 @@ private:
 	uint32_t                     m_recorded_dispatches = 0;
 	uint32_t                     m_recorded_draws      = 0;
 	bool                         m_flush_deferred      = false; // DeferrableFlush left the open buffer open
+	// (corte-lote) Ended buffers carried into the next submission (SubmitRecorded with carry), in order, before it.
+	std::array<SubmitEntry, MaxSubmitEntries> m_carry {};
+	size_t                                    m_carry_n = 0;
 	uint32_t                     m_deferred_checks     = 0;
 	// The last tick handed to the driver (its vkQueueSubmit returned: on the recording worker for a deferred one).
 	std::atomic<uint64_t>        m_driver_tick {0};

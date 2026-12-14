@@ -2795,6 +2795,8 @@ bool GuestGpu::Process(Submission& submission) {
 		uint64_t     start;
 		~OutsideTime() {
 			if (speculation == nullptr) return;
+			// (corte-lote, medida) Con KYTY_CORTE_PAR en ventanas, solo las de B (el informe divide por fotogramas B).
+			if (Corte::ParOn() && ParRender::AbConfigured() && !ParRender::g_latch_b.load(std::memory_order_relaxed)) return;
 			const auto kind = s.queue_id != 0 || s.type == SubmissionType::Compute       ? Speculation::OutCompute
 			                  : s.type != SubmissionType::Graphics                         ? Speculation::OutFlip
 			                  : !s.constant_commands.empty()                               ? Speculation::OutCcb
@@ -2812,6 +2814,7 @@ bool GuestGpu::Process(Submission& submission) {
 		++m_consumed_frame;
 		ParRender::LigeroTotalFrame(); // (par-ligero 2)
 		ParRender::TransicionFrame();  // (par-transicion)
+		ParRender::NoteFrameWindow();  // (corte-lote, medida: fotogramas B del informe)
 		CullPrio::OnFrame(LiveControl::g_render_idle_ns); // (cull-prio: A/B por fotograma)
 		CullPrioSeg::OnFrame(Serie1::NowNs()); // (cull-prio-seg)
 		CullAnterior::OnFrame(LiveControl::g_render_idle_ns); // (cull-anterior: A/B por fotograma)

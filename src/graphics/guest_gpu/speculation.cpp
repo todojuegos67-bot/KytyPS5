@@ -3,6 +3,7 @@
 #include "local/live-census.h" // (par3-medida)
 #include "local/frame-nativo2.h" // (FRAME-NATIVO2 v19f: pendientes -> tick real)
 #include "local/corte.h"       // (corte-par, KYTY_CORTE_PAR)
+#include "local/par-queues.h"  // (corte-lote: no con KYTY_PAR_QUEUES)
 #include "local/par-render.h"  // (par-render: DCB en vuelo, parte empujada)
 #include "local/espera-pase.h" // (espera-pase, KYTY_PAR_ESPERA_PASE)
 #include "local/par-ccd.h"     // (par-ccd: trabajadores fuera de las CPU del juego, KYTY_PAR_CCD)
@@ -755,7 +756,18 @@ Speculation::Outcome Speculation::CommitReady(CommandProcessor& cp, const Job& j
 					return translator->translating == job.serial && translator->translating_chunk == chunk;
 				});
 			};
+			// (corte-lote) What the render carried goes before it waits for a worker: that worker may wait for the GPU to
+			// finish a ring of its own fenced with the carried tick (Finish: last_tick), which only that submission signals.
+			const auto flush_carried = [&] {
+				auto& scheduler = m_renderer.GetCommandScheduler();
+				if (scheduler.Carried() == 0) return false;
+				lock.unlock();
+				scheduler.FlushDeferred();
+				lock.lock();
+				return scheduler.Carried() == 0; // (never loops: FlushDeferred submits whenever something is carried)
+			};
 			if (translating()) {
+				if (flush_carried()) continue;
 				++m_waits_for_ahead;
 				const auto waited = NowNs();
 				m_ahead_wake.wait(lock, [&] { return !translating(); });
@@ -778,6 +790,7 @@ Speculation::Outcome Speculation::CommitReady(CommandProcessor& cp, const Job& j
 				const bool  reachable = entry != nullptr && resync_ok && m_state_serial < job.serial &&
 				                       (m_state_serial + 1 == job.serial || m_done_serial + 1 == job.serial);
 				if (reachable && (entry->pass != m_pass || chunk >= entry->chunks.size())) {
+					if (flush_carried()) continue;
 					waited_pass = true;
 					++m_ep_waits;
 					m_ahead_wake.notify_all(); // (a worker idle on a pass it could not begin before: it resyncs now)
@@ -1327,7 +1340,10 @@ Speculation::Progress Speculation::CommitSegments(Result& result, CommandProcess
 		if (CurrentEpochs() != prepared && Changed(result, index) != nullptr)
 			return ++m_stop_reasons["commit: preparation registered buffers"], Progress::Stopped;
 		const auto& segment = state.closed[index];
-		if (const auto tick = scheduler.SubmitRecorded(*result.recorder, segment.recorded - result.submitted); tick != 0)
+		// (corte-lote, KYTY_CORTE_LOTE) Carried into the next submission while the GPU has a backlog (render thread only:
+		// not with the ACB thread of KYTY_PAR_QUEUES nor the detached one, which also commit).
+		const bool carry = Corte::LoteOn() && !ParQueues::On() && !DetachedOn();
+		if (const auto tick = scheduler.SubmitRecorded(*result.recorder, segment.recorded - result.submitted, carry); tick != 0)
 			result.last_tick = tick;
 		result.submitted = segment.recorded;
 		const auto after_t0 = NowNs();
@@ -1846,6 +1862,13 @@ void Speculation::Report() {
 		            ms(m_kept_ns + m_lost_ns), ms(m_kept_ns), ms(m_lost_ns), ms(m_kept_ns) - main_cost, main_cost, ms(m_wait_ns),
 		            static_cast<double>(m_stopped) / frames,
 		            static_cast<double>(ParRender::g_h1_up.load(std::memory_order_relaxed)) / frames, dv);
+		// (corte-lote) Segments carried into the next submission instead of a vkQueueSubmit each, and why not.
+		auto& lote = CommandScheduler::g_lote;
+		std::printf("[corte-lote] %s, por fotograma: segmentos llevados a la siguiente entrega %.1f, entregas que los llevaron "
+		            "%.1f, segmentos entregados solos %.1f (GPU sin cola %.1f, sin sitio/sin buffer abierto %.1f)\n",
+		            Corte::LoteOn() ? "PUESTO" : "apagado", static_cast<double>(take(lote.carried)) / frames,
+		            static_cast<double>(take(lote.merged_submits)) / frames, static_cast<double>(take(lote.recorded_submits)) / frames,
+		            static_cast<double>(take(lote.refused_backlog)) / frames, static_cast<double>(take(lote.refused_room)) / frames);
 	}
 	// (espera-pase) What bounds the render in the parallel region: whole submission tails translated the normal way
 	// because the render got to a chunk before the state pass cut it, and the waits for the pass (KYTY_PAR_ESPERA_PASE).

@@ -497,9 +497,24 @@ inline void Apply(volatile std::atomic_uint32_t& mode, volatile std::atomic_uint
 
 // Para el informe de la traduccion paralela: parte de las DCB graficas que fueron a los trabajadores desde la ultima vez
 // (1 sin A/B). Las cifras "por fotograma" del informe se dividen por ella: por fotograma de ventana B.
+// (corte-lote, medida) Con KYTY_CORTE_PAR no se empujan todas las DCB de una ventana B (las que no tienen segmento grande
+// van sin armar), asi que la parte empujada no es la parte de fotogramas B: el informe dividia por menos fotogramas de los
+// que hubo (log 20261214-014811-513: [fuera-region] 15.9 ms/fot con la CPU del render a 8.6). Se cuentan los fotogramas B.
+inline std::atomic<uint64_t> g_fr_all {0}, g_fr_b {0};
+inline void NoteFrameWindow() { // (hilo de render, FrameBoundary)
+	if (!Corte::ParOn() || !ModeOn()) return;
+	g_fr_all.fetch_add(1, std::memory_order_relaxed);
+	if (g_latch_b.load(std::memory_order_relaxed)) g_fr_b.fetch_add(1, std::memory_order_relaxed);
+}
 [[nodiscard]] inline double TakePushedShare() {
 	const double e = static_cast<double>(g_enq_graphics.exchange(0, std::memory_order_relaxed));
 	const double p = static_cast<double>(g_push_graphics.exchange(0, std::memory_order_relaxed));
+	if (Corte::ParOn()) {
+		const double all = static_cast<double>(g_fr_all.exchange(0, std::memory_order_relaxed));
+		const double b   = static_cast<double>(g_fr_b.exchange(0, std::memory_order_relaxed));
+		if (!AbConfigured()) return 1.0;
+		return all > 0 ? b / all : 0.0;
+	}
 	if (!AbConfigured()) return 1.0;
 	return e > 0 ? p / e : 0.0;
 }

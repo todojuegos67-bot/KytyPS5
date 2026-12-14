@@ -1191,7 +1191,19 @@ void CommandScheduler::WaitBeforeNextSubmit(vk::Semaphore semaphore, uint64_t va
 	m_next_wait_value     = value;
 }
 
-uint64_t CommandScheduler::SubmitBuffers(std::span<const SubmitEntry> entries, SubmitInfo submit) {
+uint64_t CommandScheduler::SubmitBuffers(std::span<const SubmitEntry> entries_in, SubmitInfo submit) {
+	// (corte-lote) The carried buffers go first, in this submission (their tick: this one). Never more than fit: the
+	// carry leaves room for a Submit's two; SubmitRecorded takes them into its first batch itself.
+	std::array<SubmitEntry, MaxSubmitEntries> merged {};
+	std::span<const SubmitEntry>              entries = entries_in;
+	if (m_carry_n != 0) {
+		EXIT_IF(m_carry_n + entries_in.size() > MaxSubmitEntries);
+		std::copy_n(m_carry.begin(), m_carry_n, merged.begin());
+		std::copy(entries_in.begin(), entries_in.end(), merged.begin() + static_cast<ptrdiff_t>(m_carry_n));
+		entries   = {merged.data(), m_carry_n + entries_in.size()};
+		m_carry_n = 0;
+		g_lote.merged_submits.fetch_add(1, std::memory_order_relaxed);
+	}
 	if (F0Measure::On()) // (f0: the end stamps, recorded before the buffers end)
 		for (const auto& entry: entries) F0Measure::BufferSubmit(static_cast<VkCommandBuffer>(entry.buffer), entry.ended, m_lane);
 	std::array<void*, MaxSubmitEntries> gt_rec {}; // (alimenta: the records, for the time vkQueueSubmit returns)
@@ -1481,15 +1493,62 @@ void CommandScheduler::EndRecording(Recorder& recorder) {
 	command.m_buffer = nullptr;
 }
 
-uint64_t CommandScheduler::SubmitRecorded(Recorder& recorder, size_t count) {
+uint64_t CommandScheduler::SubmitRecorded(Recorder& recorder, size_t count, bool carry) {
 	EXIT_IF(t_recorder != nullptr || !recorder.command->IsInvalid() || count > recorder.recorded.size());
 	// This scheduler's open buffer first (its commands precede the recorded ones), its next one begun after them:
 	// what is recorded into a buffer is fenced with the tick the buffer is submitted with (CurrentTick).
 	CheckActive();
 	const bool open = !m_command.IsInvalid();
+	// (corte-lote, KYTY_CORTE_LOTE; local/corte.h) Each committed segment of a worker was one vkQueueSubmit (with the
+	// open buffer before it): log 20261214-014811-513, heavy zone, 88 -> 134 submissions a frame and the GPU idle "ya en
+	// la GPU y sin empezar" 0.77 -> 2.61 ms a frame ([alimenta]), eating the render thread's gain. While the GPU still
+	// has a backlog (the DeferrableFlush rule) the open buffer and the recorded ones are carried, ended, into this
+	// scheduler's next submission: same order, same tick (CurrentTick does not move until then), so every fence noted
+	// for them holds. Never with lanes (another queue's ticks), never without an open buffer to ride with, never past
+	// MaxSubmitEntries - 2 (the next Submit's prologue and open buffer always fit with them: never split).
+	if (carry && count != 0) {
+		const size_t need    = (open ? 1u : 0u) + (open && !m_prologue.IsInvalid() ? 1u : 0u) + count;
+		const auto   backlog = std::max<uint64_t>(2, kyty_local_flush_defer.load(std::memory_order_relaxed));
+		if (!open || m_lanes || m_presenter || m_carry_n + need + 2 > MaxSubmitEntries) {
+			g_lote.refused_room.fetch_add(1, std::memory_order_relaxed);
+		} else if (!BacklogAtLeast(backlog)) {
+			g_lote.refused_backlog.fetch_add(1, std::memory_order_relaxed);
+		} else {
+			m_command.EndRendering();
+			(void)m_command.Handle(); // (a pending compute chain barrier closes it, as the submission below would)
+			if (!m_prologue.IsInvalid()) m_carry[m_carry_n++] = ClosePrologue();
+			// (Ended here, as a submission would end it; the recording stream replays the end in order.)
+			m_carry[m_carry_n++] = {m_command.m_buffer, false, m_command.m_timestamp_slot};
+			m_command.m_buffer    = nullptr;
+			m_recorded_dispatches = 0;
+			m_recorded_draws      = 0;
+			const uint64_t tick   = CurrentTick();
+			for (size_t i = 0; i < count; ++i) {
+				const auto& recorded  = recorder.recorded[i];
+				m_carry[m_carry_n++]  = {recorder.buffers[recorded.index].first, recorded.ended, recorded.timestamp_slot};
+				recorder.buffers[recorded.index].second = tick;
+			}
+			recorder.recorded.erase(recorder.recorded.begin(), recorder.recorded.begin() + static_cast<ptrdiff_t>(count));
+			g_lote.carried.fetch_add(1, std::memory_order_relaxed);
+			BeginNext();
+			// (Submitted by the next flush point: FlushedDeferred once the GPU is down to its last submission, FlushDeferred
+			// before the GPU thread waits, any Submit.)
+			m_flush_deferred  = true;
+			m_deferred_checks = 0;
+			return tick;
+		}
+	}
+	g_lote.recorded_submits.fetch_add(carry ? 1 : 0, std::memory_order_relaxed);
 	// (One submission for the open buffer and the recorded ones after it.)
 	std::array<SubmitEntry, MaxSubmitEntries> entries {};
 	size_t                                    n = 0;
+	// (corte-lote) What was carried goes first, in the first batch (it leaves room for the prologue and the open buffer).
+	if (m_carry_n != 0) {
+		std::copy_n(m_carry.begin(), m_carry_n, entries.begin());
+		n         = m_carry_n;
+		m_carry_n = 0;
+		g_lote.merged_submits.fetch_add(1, std::memory_order_relaxed);
+	}
 	if (open) {
 		m_command.EndRendering();
 		(void)m_command.Handle(); // (a pending compute chain barrier closes it, as Submit's)

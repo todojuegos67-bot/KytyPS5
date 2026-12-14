@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "graphics/guest_gpu/pm4.h"
+#include "local/ab-interruptores.h"
 
 namespace Corte {
 
@@ -34,13 +35,22 @@ namespace Corte {
 	}();
 	return on;
 }
+[[nodiscard]] inline bool ParOn();
 // Trabajo minimo (draws+dispatches) de un segmento para que un trabajador pague (KYTY_CORTE_MIN, 16-4096, por defecto 256).
+// (corte-lote) En vivo: "KYTY_CORTE_MIN_AB=64" en una ventana de KYTY_CONVAR_AB lo cambia en esa ventana (16-4096; 0 o
+// fuera de rango = KYTY_CORTE_MIN). Solo decide que va a los trabajadores; la correccion no depende de el (Enqueue y la
+// pasada pueden ver valores distintos al cambiar de ventana: una DCB empujada sin segmento grande va entera al render).
 [[nodiscard]] inline uint32_t MinWork() {
 	static const uint32_t n = [] {
 		const char* v = std::getenv("KYTY_CORTE_MIN");
 		const long  x = v != nullptr ? std::atol(v) : 0;
 		return x >= 16 && x <= 4096 ? static_cast<uint32_t>(x) : 256u;
 	}();
+	static std::atomic<int>* slot = nullptr;
+	if (ParOn()) {
+		const int ab = AbInterruptores::Cached(slot, "KYTY_CORTE_MIN_AB");
+		if (ab >= 16 && ab <= 4096) return static_cast<uint32_t>(ab);
+	}
 	return n;
 }
 
@@ -201,6 +211,25 @@ inline void OnDcb(std::span<const uint32_t> cmds, bool reset_processor) {
 		return x >= 1 && x <= 8 ? static_cast<uint32_t>(x) : 4u;
 	}();
 	return n;
+}
+
+// (corte-lote, 12-14) KYTY_CORTE_LOTE=1 (o "KYTY_CORTE_LOTE=1" en una ventana de KYTY_CONVAR_AB; solo con KYTY_CORTE_PAR):
+// los segmentos de trabajador comprometidos seguidos no van cada uno en su vkQueueSubmit: mientras la GPU tiene cola
+// (regla de DeferrableFlush) se llevan, cerrados y en orden, a la siguiente entrega del planificador
+// (CommandScheduler::SubmitRecorded con carry). Medida que lo motiva (log 20261214-014811-513, zona pesada, A frente a B):
+// entregas 88 -> 134 por fotograma y hueco de GPU "ya en la GPU y sin empezar, sin semaforo" 0.79 -> 2.61 ms/fot, que se
+// come lo que gana el hilo de render (sin traducir 5.1 -> 3.4 ms/fot). Mismo orden, mismo tick (nada cambia en lo que la
+// GPU ejecuta ni en las vallas); el hilo de render entrega lo llevado antes de esperar a un trabajador (CommitReady) y en
+// cualquier punto de entrega (FlushedDeferred / FlushDeferred antes de esperar trabajo / Submit).
+[[nodiscard]] inline bool LoteOn() {
+	static const bool env = [] {
+		const char* v = std::getenv("KYTY_CORTE_LOTE");
+		return v != nullptr && v[0] == '1';
+	}();
+	if (!ParOn()) return false;
+	if (env) return true;
+	static std::atomic<int>* slot = nullptr;
+	return AbInterruptores::Cached(slot, "KYTY_CORTE_LOTE") != 0;
 }
 
 // Plan de una DCB: los segmentos (por indice de draw/dispatch acumulado donde empiezan), su trabajo y si son seguros.
