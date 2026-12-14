@@ -2960,6 +2960,28 @@ bool PhysicalMemory::Find(uint64_t vaddr, uint64_t* base_addr, size_t* len, int*
                           VirtualMemory::Mode* mode, GpuAccessMode* gpu_mode) {
 	Common::LockGuard lock(m_mutex);
 
+	// After Z0mbieee547/KytyPS5-zm-perf 3e95adcc7: the lookup by guest address goes through the
+	// m_by_vaddr index (O(log N)) while the mappings are disjoint, as Unmap does (FindForUnmap with
+	// one byte is the same test, and with KYTY_UNMAP_INDEX=verify it is checked against the walk).
+	// KYTY_UNMAP_INDEX=0 or KYTY_FIND_INDEX=0: the walk over every mapping, as before.
+	static const bool find_index = [] {
+		const char* value = std::getenv("KYTY_FIND_INDEX");
+		return value == nullptr || value[0] != '0';
+	}();
+	if (find_index && UnmapIndexMode() != 0 && m_vaddr_disjoint) {
+		const auto it = FindForUnmap(vaddr, 1);
+		if (it == m_mappings.end()) {
+			return false;
+		}
+		const auto& b = *it;
+		if (base_addr != nullptr) *base_addr = b.map_vaddr;
+		if (len != nullptr) *len = b.map_size;
+		if (prot != nullptr) *prot = b.prot;
+		if (mode != nullptr) *mode = b.mode;
+		if (gpu_mode != nullptr) *gpu_mode = b.gpu_mode;
+		return true;
+	}
+
 	return std::any_of(m_mappings.begin(), m_mappings.end(),
 	                   [vaddr, base_addr, len, prot, mode, gpu_mode](auto& b) {
 		                   if (vaddr >= b.map_vaddr && vaddr < b.map_vaddr + b.map_size) {
