@@ -55,7 +55,6 @@ struct Pipe {
 	// Statistics (stage A writes all but busy_ns).
 	uint64_t                    pipelined  = 0;
 	uint64_t                    events     = 0;
-	uint64_t                    pm4_queued = 0; // KYTY_DRAW_PIPE_RELEASE_MEM: packets run on stage B
 	uint64_t                    sync_draws = 0;
 	uint64_t                    drains[static_cast<size_t>(Reason::Count)] = {};
 	uint64_t                    drain_waits = 0; // drains that found packets in flight
@@ -96,11 +95,6 @@ void RunPacket(Pipe& pipe, Packet& packet) {
 			return;
 		}
 		packet.cp->TriggerEvent(packet.event_type, packet.event_index, 0);
-		return;
-	}
-	if (packet.kind == Kind::Pm4) {
-		// KYTY_DRAW_PIPE_RELEASE_MEM: the same handler on the same words, after the draws before it.
-		packet.pm4_handler(*packet.cp, packet.pm4[0] & ~1u, packet.pm4 + 1, packet.pm4_dw, packet.pm4_dw);
 		return;
 	}
 	auto& scheduler = pipe.context->GetCommandScheduler();
@@ -241,11 +235,10 @@ void MaybeLog(Pipe& pipe) {
 	std::fprintf(stderr,
 	             "[draw-pipe] 5 s: pipelined %.0f/s, events %.0f/s, on stage A %.0f/s | drains/s packet %.0f commands %.0f "
 	             "slice %.0f fault %.0f gpu-state %.0f writes %.0f pending-read %.0f unready %.0f (waited %.0f/s, full %.0f/s) | writers ranged %.0f/s | "
-	             "stage A waiting %.0f ms/s, stage B busy %.0f ms/s | release-mem queued %.0f/s | drain packets:%s\n",
+	             "stage A waiting %.0f ms/s, stage B busy %.0f ms/s | drain packets:%s\n",
 	             per_s(pipe.pipelined), per_s(pipe.events), per_s(pipe.sync_draws), per_s(d[0]), per_s(d[1]), per_s(d[2]),
 	             per_s(d[3]), per_s(d[4]), per_s(d[5]), per_s(d[6]), per_s(d[7]), per_s(pipe.drain_waits),
-	             per_s(pipe.full_waits), per_s(pipe.ranged), per_s(pipe.wait_ns) / 1e6, per_s(busy) / 1e6, per_s(pipe.pm4_queued), top.c_str());
-	pipe.pm4_queued = 0;
+	             per_s(pipe.full_waits), per_s(pipe.ranged), per_s(pipe.wait_ns) / 1e6, per_s(busy) / 1e6, top.c_str());
 	pipe.pipelined = pipe.events = pipe.sync_draws = pipe.ranged = pipe.drain_waits = pipe.full_waits = pipe.wait_ns = 0;
 	for (auto& count: pipe.drains) count = 0;
 }
@@ -407,46 +400,6 @@ void QueueEvent(CommandProcessor& cp, uint32_t event_type, uint32_t event_index,
 	pipe.pending = false;
 	pipe.published.fetch_add(1, std::memory_order_release);
 	pipe.published.notify_one();
-}
-
-bool ReleaseMemEnabled() {
-	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_DRAW_PIPE_RELEASE_MEM");
-		const bool  on    = value != nullptr && value[0] == '1';
-		if (on) {
-			std::fprintf(stderr, "[draw-pipe] release-mem: NOP RELEASE_MEM without interrupt runs on stage B in order\n");
-		}
-		return on;
-	}();
-	return enabled;
-}
-
-void QueuePm4(CommandProcessor& cp, Pm4Handler handler, const uint32_t* packet, uint32_t packet_dw,
-              uint64_t write_address, uint64_t write_size) {
-	EXIT_IF(packet_dw == 0 || packet_dw > kPm4MaxDw || handler == nullptr);
-	auto& pipe   = GetPipe();
-	auto& slot   = Acquire(*pipe.context);
-	slot.kind    = Kind::Pm4;
-	slot.cp      = &cp;
-	slot.pm4_handler = handler;
-	slot.pm4_dw      = packet_dw;
-	for (uint32_t i = 0; i < packet_dw; i++) {
-		slot.pm4[i] = packet[i];
-	}
-	slot.prepared.write_ranges.clear();
-	slot.prepared.writes_unbounded = false;
-	const auto number = pipe.published.load(std::memory_order_relaxed);
-	if (write_address != 0 && write_size != 0) {
-		slot.prepared.write_ranges.emplace_back(write_address, write_address + write_size);
-		std::lock_guard lock(pipe.pending_mutex);
-		pipe.pending_writes.emplace_back(number, write_address, write_address + write_size);
-		pipe.pending_count.store(static_cast<uint32_t>(pipe.pending_writes.size()), std::memory_order_release);
-	}
-	pipe.pm4_queued++;
-	pipe.pending = false;
-	pipe.published.fetch_add(1, std::memory_order_release);
-	pipe.published.notify_one();
-	MaybeLog(pipe);
 }
 
 bool PendingWriteOverlaps(uint64_t address, uint64_t size) {
