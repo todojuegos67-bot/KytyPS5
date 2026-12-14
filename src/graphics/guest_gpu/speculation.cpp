@@ -1676,6 +1676,7 @@ void Speculation::Verify(Result& result, size_t index, const CommandProcessor& s
 			continue;
 		}
 		seg_dif = true;
+		if ((w.x[TejRepro::CPipe] == 0) != (v.x[TejRepro::CPipe] == 0)) ParRender::g_vf_un_lado.fetch_add(1, std::memory_order_relaxed);
 		(disp ? ParRender::g_vf_dif_disp : ParRender::g_vf_dif_draw).fetch_add(1, std::memory_order_relaxed);
 		if (h1 != 0 || h2 != 0 || h3 != 0) ParRender::g_vf_dif_con_h.fetch_add(1, std::memory_order_relaxed);
 		for (uint32_t c = 0; c < 6; ++c)
@@ -2268,7 +2269,7 @@ void Speculation::Report() {
 		const auto miss = t(ParRender::g_vf_faltan), dd = t(ParRender::g_vf_dif_draw), dc = t(ParRender::g_vf_dif_disp);
 		const auto h1 = t(ParRender::g_vf_h1), h1s = t(ParRender::g_vf_h1_segs), h2 = t(ParRender::g_vf_h2),
 		           h2s = t(ParRender::g_vf_h2_segs), dh = t(ParRender::g_vf_dif_con_h), de = t(ParRender::g_vf_dif_efecto);
-		const auto h3 = t(ParRender::g_vf_h3), h3s = t(ParRender::g_vf_h3_segs);
+		const auto h3 = t(ParRender::g_vf_h3), h3s = t(ParRender::g_vf_h3_segs), un = t(ParRender::g_vf_un_lado);
 		unsigned long long cat[6];
 		for (size_t c = 0; c < 6; ++c) cat[c] = t(ParRender::g_vf_cat[c]);
 		std::printf("[par-verifica] segmentos verificados %llu (con diferencias %llu, saltados %llu) | draws %llu dispatches "
@@ -2276,9 +2277,9 @@ void Speculation::Report() {
 		            "%llu; en segmentos con H1/H2 %llu), sin pareja (hueco/corte en la verificacion) %llu | por categoria: "
 		            "pipeline %llu descriptores %llu push %llu vb/ib %llu dinamico %llu argumentos %llu | H1 rangos GPU sucios "
 		            "de CPU sin subir %llu (en %llu segmentos) | H2 lecturas CPU ahora de la GPU %llu (en %llu segmentos) | H3 "
-		            "bytes leidos en la CPU que ya no son esos %llu (en %llu segmentos)\n",
+		            "bytes leidos en la CPU que ya no son esos %llu (en %llu segmentos) | sin grabar en un solo lado (pipeline 0) %llu\n",
 		            segs, segs_dif, skip, draws, disp, same, dd, dc, de, dh, miss, cat[0], cat[1], cat[2], cat[3], cat[4],
-		            cat[5], h1, h1s, h2, h2s, h3, h3s);
+		            cat[5], h1, h1s, h2, h2s, h3, h3s, un);
 		std::printf("[par-verifica] (corte-anillo) push distintos SOLO por copias del anillo que la entrega recopio con los "
 		            "bytes de ahora (no cuentan arriba: lo enviado ya es lo de la traduccion en orden) %llu\n",
 		            static_cast<unsigned long long>(g_vf_dif_recopiado.exchange(0, std::memory_order_relaxed)));

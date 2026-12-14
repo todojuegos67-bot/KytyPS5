@@ -220,7 +220,8 @@ inline void NotaEscritoGpu(uint64_t vaddr, uint64_t size) noexcept {
 inline constexpr const char* VfCat[6] = {"pipeline", "descriptores", "push", "vb/ib", "dinamico", "argumentos"};
 inline std::atomic<uint64_t> g_vf_segs {0}, g_vf_segs_dif {0}, g_vf_saltados {0}, g_vf_draws {0}, g_vf_disp {0},
     g_vf_iguales {0}, g_vf_faltan {0}, g_vf_dif_draw {0}, g_vf_dif_disp {0}, g_vf_h1 {0}, g_vf_h2 {0}, g_vf_h1_segs {0},
-    g_vf_h2_segs {0}, g_vf_dif_con_h {0}, g_vf_dif_efecto {0}, g_vf_h3 {0}, g_vf_h3_segs {0};
+    g_vf_h2_segs {0}, g_vf_dif_con_h {0}, g_vf_dif_efecto {0}, g_vf_h3 {0}, g_vf_h3_segs {0},
+    g_vf_un_lado {0}; // (pipe0) DISTINTOS con pipeline 0 en un solo lado (dispatch/draw sin grabar en ese lado)
 inline std::array<std::atomic<uint64_t>, 6> g_vf_cat {};
 // (par-h1, 12-13) KYTY_PAR_H1_SUBIR (encendido por defecto; =0 lo apaga): en la entrega del modo 4, los rangos que el
 // segmento lee en la GPU y la CPU ensucio tras la traduccion del trabajador se suben antes del segmento

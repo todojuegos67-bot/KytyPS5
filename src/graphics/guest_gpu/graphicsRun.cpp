@@ -6855,7 +6855,10 @@ void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_g
 		                                                     thread_group_y, thread_group_z, mode,
 		                                                     indirect_args);
 		// (par-verifica, KYTY_PAR_VERIFICA=1, modo 4) El dispatch, con el estado de compute que vio (tej-repro.h t_acc_cs).
-		if (auto* const acc = TejRepro::t_acc_cs; acc != nullptr && Spec::Current() != nullptr) {
+		// (pipe0, log 20261214-051938-613: 28 DIF "pipe 0 vs X" op 0x15) Solo si se grabo: un dispatch REHUSADO (hueco o
+		// corte buffercache-par, que se traduce otra vez en el segmento siguiente) no grabo nada; antes se apuntaba igual,
+		// con el estado del seguidor recien puesto a cero (pipeline 0, push 0) y la misma clave que el bueno.
+		if (auto* const acc = TejRepro::t_acc_cs; acc != nullptr && Spec::Current() != nullptr && Spec::Current()->refused == nullptr) {
 			using TejRepro::Mix;
 			const uint64_t v = Mix(Mix(Mix(Mix(Mix(TejRepro::kBasis, thread_group_x), thread_group_y), thread_group_z), mode),
 			                       indirect_args);
