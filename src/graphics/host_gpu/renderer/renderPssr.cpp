@@ -593,17 +593,40 @@ bool Holds(uint64_t p, uint64_t code) {
 }
 
 // The CS address -> TAA slot (0 = not the TAA). Looked up in the game's shader handles (and one pointer deeper).
-uint32_t SlotOf(uint64_t code) {
+// v-taaslot (12-14): the four reads of the handle table (ReadProcessMemory on Windows, a system call
+// each: ~1 us) ran on EVERY dispatch ("Dispatch::Clears" 3.8 us x 22k/s = 84 ms/s in base-pesada, the
+// largest dispatch item). The table only changes when the game loads its shaders, so it is read once per
+// presented frame and the snapshot reused by the frame's other dispatches (a change shows one frame later:
+// that frame runs the game's own TAA, the existing fallback). KYTY_TAA_SLOT_EVERY=1: read on every dispatch.
+static bool SlotEveryDispatch() {
+	static const bool on = [] {
+		const char* e = std::getenv("KYTY_TAA_SLOT_EVERY");
+		return e != nullptr && e[0] == '1';
+	}();
+	return on;
+}
+uint32_t SlotOf(uint64_t code, uint64_t frame) {
 	static std::mutex                             m;
 	static std::unordered_map<uint64_t, uint32_t> known; // code -> slot | (handles mask << 16)
-	uint64_t table = 0;
-	if (!Get(kHandles, &table) || table == 0) return 0;
-	uint32_t mask = 0;
-	std::array<uint64_t, 3> handles {};
-	for (size_t i = 0; i < handles.size(); ++i) {
-		if (At(table + kSlots[i] * 0x28ull, &handles[i]) && handles[i] != 0 && handles[i] != ~0ull) mask |= 1u << i;
-	}
+	static uint64_t                               snap_frame = ~0ull;
+	static uint32_t                               snap_mask  = 0;
+	static std::array<uint64_t, 3>                snap_handles {};
+	static bool                                   snap_table = false;
 	std::lock_guard lock(m);
+	if (snap_frame != frame || SlotEveryDispatch()) {
+		snap_frame      = frame;
+		uint64_t table  = 0;
+		snap_table      = Get(kHandles, &table) && table != 0;
+		snap_mask       = 0;
+		snap_handles    = {};
+		for (size_t i = 0; snap_table && i < snap_handles.size(); ++i) {
+			if (At(table + kSlots[i] * 0x28ull, &snap_handles[i]) && snap_handles[i] != 0 && snap_handles[i] != ~0ull)
+				snap_mask |= 1u << i;
+		}
+	}
+	if (!snap_table) return 0;
+	const uint32_t                 mask    = snap_mask;
+	const std::array<uint64_t, 3>& handles = snap_handles;
 	if (const auto it = known.find(code); it != known.end() && (it->second >> 16u) == mask) return it->second & 0xffffu;
 	uint32_t slot = 0;
 	for (size_t i = 0; i < handles.size() && slot == 0; ++i) {
@@ -1292,7 +1315,7 @@ bool RenderExecutor::TryTaaUpscale(CommandBuffer& buffer, const HW::ComputeShade
 	const auto& program   = *input_info.stage.program;
 	const auto& resources = *input_info.stage.resources;
 	const uint64_t code   = cs_regs.cs_regs.data_addr;
-	const uint32_t slot   = Taa::HashListed(program.shader_hash) ? 0x168u : Taa::SlotOf(code);
+	const uint32_t slot   = Taa::HashListed(program.shader_hash) ? 0x168u : Taa::SlotOf(code, buffer.GetContext().GetGraphics().presented_frames.load(std::memory_order_relaxed));
 	if (slot == 0) return false;
 	static std::atomic<uint32_t> logs {0};
 	const bool log = logs.load(std::memory_order_relaxed) < 24;

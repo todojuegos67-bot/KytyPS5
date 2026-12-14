@@ -1974,10 +1974,15 @@ void RenderExecutor::DispatchDirectRecord(uint64_t submit_id, CommandBuffer& buf
 		}
 	}
 	// KYTY_WOLV_UPSCALE_TAA=1: the game's TAA (FUN_03ec6e00) replaced by the chosen upscaler (renderPssr.cpp).
-	std::optional<CpuCost::Phase> clears_phase_(std::in_place, "Dispatch::Clears");
-	if (Config::TaaUpscaleEnabled() && TryTaaUpscale(buffer, cs_regs, input_info)) {
-		return;
+	// v-taaslot: the TAA check in its own phase ([gpu-thread-cost] "Dispatch::TaaCheck"), so the
+	// before/after of its per-frame handle snapshot (renderPssr.cpp SlotOf) shows apart from the clears.
+	if (Config::TaaUpscaleEnabled()) {
+		const CpuCost::Phase taa_phase_("Dispatch::TaaCheck");
+		if (TryTaaUpscale(buffer, cs_regs, input_info)) {
+			return;
+		}
 	}
+	std::optional<CpuCost::Phase> clears_phase_(std::in_place, "Dispatch::Clears");
 	{
 		KYTY_PROFILER_BLOCK("Dispatch::TryConsumeClears");
 		if (resources.specialization_reads.empty() &&
