@@ -1559,18 +1559,26 @@ uint64_t CommandScheduler::SubmitRecorded(Recorder& recorder, size_t count, bool
 		m_recorded_draws      = 0;
 		m_flush_deferred      = false;
 	}
-	uint64_t tick = 0;
-	for (size_t i = 0, first = 0; i < count; ++i) {
-		const auto& recorded = recorder.recorded[i];
-		entries[n++]         = {recorder.buffers[recorded.index].first, recorded.ended, recorded.timestamp_slot};
-		if (n == MaxSubmitEntries || i + 1 == count) {
+	// (corte-lote fix, log 20261214-022839-808) The carry may fill the first batch up to MaxSubmitEntries with the open
+	// buffer and its prologue: a full batch is submitted BEFORE the next entry is added (was: entries[MaxSubmitEntries]
+	// written past the end and a batch of MaxSubmitEntries + 1). Same order; each recorded buffer gets its batch's tick.
+	uint64_t tick  = 0;
+	size_t   first = 0;
+	for (size_t i = 0; i < count; ++i) {
+		if (n == MaxSubmitEntries) {
 			tick = SubmitBuffers({entries.data(), n}, {});
-			for (size_t j = first; j <= i; ++j) recorder.buffers[recorder.recorded[j].index].second = tick;
-			first = i + 1;
+			for (size_t j = first; j < i; ++j) recorder.buffers[recorder.recorded[j].index].second = tick;
+			first = i;
 			n     = 0;
 		}
+		const auto& recorded = recorder.recorded[i];
+		entries[n++]         = {recorder.buffers[recorded.index].first, recorded.ended, recorded.timestamp_slot};
 	}
-	if (n != 0) (void)SubmitBuffers({entries.data(), n}, {}); // (the open buffer alone: nothing recorded)
+	if (n != 0) { // (never empty: nothing to submit, no submission)
+		const uint64_t last = SubmitBuffers({entries.data(), n}, {});
+		for (size_t j = first; j < count; ++j) recorder.buffers[recorder.recorded[j].index].second = last;
+		if (count != 0) tick = last; // (the open buffer alone: nothing recorded, tick 0 as before)
+	}
 	recorder.recorded.erase(recorder.recorded.begin(), recorder.recorded.begin() + static_cast<ptrdiff_t>(count));
 	if (open) BeginNext();
 	return tick;
