@@ -172,6 +172,9 @@ static bool Verifica() {
 	static const bool on = [] { const char* v = std::getenv("KYTY_SOMBRAS_VERIFICA"); return v != nullptr && v[0] == '1'; }();
 	return on;
 }
+namespace Libs::Graphics {
+uint64_t AbMemVramBytes(); // vma.cpp
+}
 static void MuestraMem(uint64_t* ram_mib, uint64_t* vram_mib) {
 	*ram_mib = 0, *vram_mib = 0;
 #if defined(_WIN32)
@@ -180,6 +183,11 @@ static void MuestraMem(uint64_t* ram_mib, uint64_t* vram_mib) {
 	if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc)) != 0)
 		*ram_mib = static_cast<uint64_t>(pmc.PrivateUsage) >> 20u;
 #endif
+	// (gpu-ligera) Primero el asignador del emulador (siempre existe); el de sombras nativas solo si aquel no da dato.
+	if (const uint64_t emu = Libs::Graphics::AbMemVramBytes(); emu != 0) {
+		*vram_mib = emu >> 20u;
+		return;
+	}
 	if (RnEnvio::g_dev.allocator == nullptr) return;
 	const VkPhysicalDeviceMemoryProperties* mp = nullptr;
 	vmaGetMemoryProperties(RnEnvio::g_dev.allocator, &mp);

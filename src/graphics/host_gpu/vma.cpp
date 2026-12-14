@@ -574,6 +574,14 @@ bool RamLineVulkan(uint64_t* video_blocks, uint64_t* system_blocks, uint64_t* ba
 	return true;
 }
 
+// (gpu-ligera, 12-14) [ab-mem-gpu] VRAM en uso: el asignador del EMULADOR (no el de sombras nativas, que con
+// KYTY_SOMBRAS_PURAS=0 no existe y dejaba "VRAM en uso 0 MiB"). Mismo calculo que GetDeviceMemoryUsage (sin lastre).
+uint64_t AbMemVramBytes();
+uint64_t AbMemVramBytes() {
+	const GraphicContext* context = g_report_context;
+	return (context != nullptr && g_report_allocator != nullptr) ? context->GetDeviceMemoryUsage() : 0;
+}
+
 uint64_t VramCardBytes(); // abajo
 
 void GraphicContext::RefreshMemoryBudget() {

@@ -41,6 +41,7 @@ namespace GpuTiempo {
 		// (picos-gpu, 12-02) KYTY_GPU_TIEMPO=1 lo enciende solo, sin KYTY_TECHO (sin sus censos): para ver si los picos
 		// del sitio fijo son fotogramas en que la GPU va al limite.
 		if (g != nullptr && g[0] == '1' && g[1] == '\0') return true;
+		if (const char* p = std::getenv("KYTY_GPU_PASES"); p != nullptr && p[0] == '1') return true; // (gpu-ligera)
 		if (Alimenta::Medir()) return true; // (alimenta: sus huecos salen de estas marcas)
 		return Techo::On() && !(g != nullptr && g[0] == '0' && g[1] == '\0');
 	}();

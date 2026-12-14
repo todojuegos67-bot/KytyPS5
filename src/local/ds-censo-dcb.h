@@ -43,7 +43,10 @@ namespace DsCensoDcb {
 [[nodiscard]] inline bool On() {
 	static const bool on = [] {
 		const char* t = std::getenv("KYTY_CENSO_DCB");
-		return Techo::On() || (t != nullptr && t[0] == '1' && t[1] == '\0');
+		// (gpu-ligera, 12-14) KYTY_GPU_PASES=1: el sitio de cada DCB para el reparto por pase de [gpu-tiempo]/[ab-mem-gpu]
+		// (sin el sitio todo caia en "emulador" y los pases salian 0.000).
+		const char* p = std::getenv("KYTY_GPU_PASES");
+		return Techo::On() || (t != nullptr && t[0] == '1' && t[1] == '\0') || (p != nullptr && p[0] == '1');
 	}();
 	return on;
 }

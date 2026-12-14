@@ -328,8 +328,16 @@ inline void CloseWindow() {
 			std::printf("GPU ocupada %.3f ms/fot (%llu fot)", static_cast<double>(AbMemGpu::g_gpu_busy_us.load() - s.gpu0_busy) / 1000.0 / fd,
 			            static_cast<unsigned long long>(gf));
 			const int ng = AbMemGpu::g_ngrupos.load(std::memory_order_relaxed);
-			for (int g = 0; g < ng && AbMemGpu::g_nombres != nullptr; ++g)
-				std::printf("; %s %.3f", AbMemGpu::g_nombres[g], static_cast<double>(AbMemGpu::g_gpu_grupo_us[g].load() - s.gpu0_g[g]) / 1000.0 / fd);
+			// (gpu-ligera) Sin el sitio de cada DCB (KYTY_GPU_PASES=1 / KYTY_CENSO_DCB=1) todo es "emulador": no imprimir
+			// pases a 0.000 como si fueran medida.
+			uint64_t con_sitio = 0;
+			for (int g = 0; g + 1 < ng; ++g) con_sitio += AbMemGpu::g_gpu_grupo_us[g].load() - s.gpu0_g[g];
+			if (con_sitio == 0)
+				std::printf("; por pase: sin dato (KYTY_GPU_PASES=1)");
+			else
+				for (int g = 0; g < ng && AbMemGpu::g_nombres != nullptr; ++g)
+					std::printf("; %s %.3f", AbMemGpu::g_nombres[g],
+					            static_cast<double>(AbMemGpu::g_gpu_grupo_us[g].load() - s.gpu0_g[g]) / 1000.0 / fd);
 			std::printf("\n");
 		}
 	}
