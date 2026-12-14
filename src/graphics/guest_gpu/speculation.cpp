@@ -1818,9 +1818,13 @@ void Speculation::Before(Result& result, size_t index) {
 	// image where the work found it.
 	RenderLockGuard lock(m_renderer.GetMutex());
 	step(0, 1);
-	for (size_t i = from.written; i < to.written; ++i) {
-		const auto& range = state.written[i];
-		(void)buffers.ObtainBuffer(range.begin, range.end - range.begin, true);
+	{
+		// (acb-wb) Su escritura de vuelta nativa se apunta en After, con el tick de despues del trabajo del segmento.
+		const BufferCache::NativeWriteDeferScope defer_wb;
+		for (size_t i = from.written; i < to.written; ++i) {
+			const auto& range = state.written[i];
+			(void)buffers.ObtainBuffer(range.begin, range.end - range.begin, true);
+		}
 	}
 	step(1, to.written - from.written);
 	for (size_t i = from.current; i < to.current; ++i) {

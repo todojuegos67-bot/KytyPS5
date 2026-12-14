@@ -237,10 +237,24 @@ public:
 	[[nodiscard]] bool IsRegionCpuModified(uint64_t vaddr, uint64_t size);
 	// After a speculative translation's work was submitted (its commit obtained the ranges it writes as written
 	// before it): the writes are that work's, which readbacks of the range wait for.
+	// (acb-wb) Tambien la escritura de vuelta nativa (NoteNativeWrite) con el tick de DESPUES de la entrega: la de la
+	// preparacion (Speculation::Before -> ObtainBuffer escrito, en el bufer de comandos que se entrega ANTES que el del
+	// segmento) queda diferida (NativeWriteDeferScope), si no se descargaba al acabar ese tick, antes de que corriera el
+	// trabajo del segmento: bytes viejos en la memoria del juego y paginas devueltas a la CPU (ya sin dueno GPU, nadie
+	// vuelve a descargar) -> GIScene::ReadbackOcclusionResults (eboot 0x9a4330) leia la cuenta vieja -> crash 0x9a44c8.
 	void NoteSpeculativeWrite(uint64_t vaddr, uint64_t size) {
 		InvalidateCopyFeedback(vaddr, size);
 		NoteGpuWrite(vaddr, size);
+		NoteNativeWrite(vaddr, size);
 	}
+	// (acb-wb) Mientras vive (hilo de render, Speculation::Before): NoteNativeWrite no apunta nada.
+	struct NativeWriteDeferScope {
+		NativeWriteDeferScope() noexcept { t_native_write_deferred = true; }
+		~NativeWriteDeferScope() { t_native_write_deferred = false; }
+		NativeWriteDeferScope(const NativeWriteDeferScope&)            = delete;
+		NativeWriteDeferScope& operator=(const NativeWriteDeferScope&) = delete;
+	};
+	static inline thread_local bool t_native_write_deferred = false;
 	// The tracker's answer whatever a speculative translation will upload (what a cache may keep).
 	[[nodiscard]] bool IsRegionCpuDirty(uint64_t vaddr, uint64_t size) {
 		PolicyBeforeUse(vaddr, size, false);

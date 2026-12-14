@@ -1270,7 +1270,7 @@ static uint64_t NativeEnvKiB(const char* name, uint64_t fallback_kib) noexcept {
 // GPU thread, beside each shader write of a guest buffer (GetBuffer, is_written). Writes of one recording share a tick:
 // the same range noted again only moves its tick.
 void BufferCache::NoteNativeWrite(uint64_t vaddr, uint64_t size) {
-	if (!NativeMemoryOn() || Spec::Current() != nullptr || size == 0) return;
+	if (!NativeMemoryOn() || Spec::Current() != nullptr || size == 0 || t_native_write_deferred) return; // (acb-wb)
 	const auto tick = m_scheduler.CurrentTick();
 	for (size_t i = m_native_writes.size(), last = i > 8 ? i - 8 : 0; i > last; --i) {
 		auto& w = m_native_writes[i - 1];
