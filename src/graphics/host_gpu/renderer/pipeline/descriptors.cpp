@@ -2013,6 +2013,41 @@ static BindlessPendingStats g_bindless_pending;
 // fondo (pequenas/E3) cede su sitio hasta que la rafaga se vacie.
 static bool g_feedback_backlog = false;
 
+// Fotograma de carga: el fotograma anterior duro mas de KYTY_BINDLESS_LOAD_MS (por defecto 50 ms;
+// 0 = apagado). Pantalla de titulo y cargas van a 100-450 ms por fotograma, asi que 6-8
+// fotogramas de espera son ~1 s de arboles sin hojas; ahi subir mas texturas por fotograma no se
+// nota. En juego (25-40 ms) no se activa y el tope de siempre sigue igual.
+static bool BindlessLoadingFrame(uint64_t frame) {
+	static const uint64_t limit_ms = [] {
+		const char* value = std::getenv("KYTY_BINDLESS_LOAD_MS");
+		return value != nullptr ? std::strtoull(value, nullptr, 10) : 50ull;
+	}();
+	static uint64_t                              last_frame = UINT64_MAX;
+	static std::chrono::steady_clock::time_point last_change {};
+	static bool                                  loading = false;
+	if (frame != last_frame) {
+		const auto now = std::chrono::steady_clock::now();
+		const auto ms  = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_change).count();
+		// Solo si el salto fue de un fotograma: tras una pausa larga sin bindless no cuenta.
+		loading     = limit_ms != 0 && last_frame != UINT64_MAX && frame == last_frame + 1u &&
+		              static_cast<uint64_t>(ms) > limit_ms;
+		last_frame  = frame;
+		last_change = now;
+	}
+	return loading;
+}
+// KYTY_BINDLESS_LOAD_MB (por defecto 256, ~75 ms a ~0,3 ms/MB): bytes por fotograma de carga
+// para las claves pedidas y, aparte, para el asentado adelantado de cualquier tamano.
+static uint64_t BindlessLoadingBytes() {
+	static const uint64_t bytes = [] {
+		const char* value = std::getenv("KYTY_BINDLESS_LOAD_MB");
+		const auto  mb    = value != nullptr ? std::strtoull(value, nullptr, 10) : 256ull;
+		return (mb != 0 ? mb : 256ull) << 20u;
+	}();
+	return bytes;
+}
+static uint64_t g_bindless_loading_frames = 0; // para [bindless-pending]
+
 static uint64_t MipChainBytes(const ShaderTextureResource& descriptor, uint32_t first_level);
 
 // KYTY_BINDLESS_SMALL_KB (por defecto 2048, 0 = apagado): las texturas de bindless de hasta este
@@ -2100,6 +2135,11 @@ void RenderExecutor::SettleBindlessHeaps() {
 		m_bindless_eager_frame = frame;
 		m_bindless_eager_left  = BindlessEngineBudget();
 		m_bindless_eager_bytes = BindlessEngineEager() ? BindlessEngineBudgetBytes() : BindlessSmallBudgetBytes();
+		if (BindlessLoadingFrame(frame)) {
+			// Carga: tambien medianas y grandes, con mas bytes (no se nota en un fotograma largo).
+			m_bindless_eager_bytes = std::max(m_bindless_eager_bytes, BindlessLoadingBytes());
+			m_bindless_eager_left  = std::max<uint32_t>(m_bindless_eager_left, 1024u);
+		}
 		// Settling ahead stops while the device is at 80 % of its budget, below the 90 % at which
 		// the texture cache starts evicting, so the two do not chase each other. A new game's
 		// jungle load filled the 32 GB card when only the images' own threshold was checked.
@@ -2187,7 +2227,7 @@ void RenderExecutor::SettleBindlessHeaps() {
 				uint64_t small_bytes = 0;
 				if (!BindlessEngineEager()) {
 					small_bytes = MipChainBytes(descriptor, descriptor.BaseLevel());
-					if (small_bytes > BindlessSmallBytes()) {
+					if (small_bytes > BindlessSmallBytes() && !BindlessLoadingFrame(frame)) {
 						continue;
 					}
 				}
@@ -2867,6 +2907,14 @@ void RenderExecutor::ResolveBindlessRequests() {
 		ShaderTextureResource      desc;
 	};
 	std::vector<Want> wants;
+	const bool loading = BindlessLoadingFrame(frame);
+	{
+		static uint64_t counted = UINT64_MAX;
+		if (loading && counted != frame) {
+			counted = frame;
+			g_bindless_loading_frames++;
+		}
+	}
 	uint64_t round_left = 0;
 	const uint64_t round_bytes_before = (FeedbackFrame(frame), g_feedback_spent);
 	for (auto& heap: m_context.GetBindlessTable().Heaps()) {
@@ -2908,11 +2956,14 @@ void RenderExecutor::ResolveBindlessRequests() {
 			ps.sampled_frame++;
 		}
 		const bool fast_lane = w.bytes != 0 && w.bytes <= fast_cut && fast_spent + w.bytes <= fast_budget;
+		// Fotograma de carga: todas las pedidas que quepan en KYTY_BINDLESS_LOAD_MB y 1024 claves.
+		const uint64_t byte_cap = loading ? std::max(BindlessLoadingBytes(), BindlessFeedbackBudgetBytes())
+		                                  : BindlessFeedbackBudgetBytes();
 		// Tope de bytes por fotograma mirando el tamano de la clave antes de subirla (antes entraba
 		// la que lo cruzaba: rondas de 138 MB). La primera del fotograma siempre va.
-		const bool over = resolved >= Budget ||
-		                  (g_feedback_spent != 0 && g_feedback_spent + w.bytes > BindlessFeedbackBudgetBytes()) ||
-		                  FeedbackBytesSpent(frame);
+		const bool over = resolved >= (loading ? 1024u : Budget) ||
+		                  (g_feedback_spent != 0 && g_feedback_spent + w.bytes > byte_cap) ||
+		                  (!loading && FeedbackBytesSpent(frame));
 		if (!fast_lane && over) {
 			if (!budget_hit) {
 				BindlessStat(StatBudgetHit);
@@ -2970,7 +3021,8 @@ void RenderExecutor::ResolveBindlessRequests() {
 			             " slots_esperando=%" PRIu64 " | rondas=%" PRIu64 " pendientes/ronda=%.1f"
 			             " rondas_con_cola=%" PRIu64 " rondas_hasta_vaciar_max=%" PRIu64
 			             " MB/ronda media=%.1f max=%.1f | esperas_largas(>=6)=%" PRIu64
-			             " por_presupuesto=%" PRIu64 " sin_datos=%" PRIu64 " rondas=%" PRIu64 "\n",
+			             " por_presupuesto=%" PRIu64 " sin_datos=%" PRIu64 " rondas=%" PRIu64
+			             " | fotogramas_carga=%" PRIu64 "\n",
 			             frame, ps.frames != 0 ? double(ps.sampled) / double(ps.frames) : 0.0, ps.sampled_max_frame,
 			             ps.waits != 0 ? double(ps.wait_sum) / double(ps.waits) : 0.0, ps.wait_max, ps.waits,
 			             ps.left, BindlessSmallBytes() >> 10u, ps.left_small, ps.left_bytes >> 20u,
@@ -2979,7 +3031,8 @@ void RenderExecutor::ResolveBindlessRequests() {
 			             ps.rounds != 0 ? double(ps.round_left_sum) / double(ps.rounds) : 0.0, ps.backlog_rounds,
 			             ps.backlog_max, ps.rounds != 0 ? double(ps.round_bytes_sum) / double(ps.rounds) / 1048576.0 : 0.0,
 			             double(ps.round_bytes_max) / 1048576.0, ps.long_waits, ps.long_budget, ps.long_failed,
-			             ps.long_other);
+			             ps.long_other, g_bindless_loading_frames);
+			g_bindless_loading_frames = 0;
 			std::fflush(stderr);
 			ps.frames = ps.sampled = ps.sampled_max_frame = ps.waits = ps.wait_sum = ps.wait_max = 0;
 			ps.left = ps.left_small = ps.left_bytes = ps.small_ahead = ps.small_ahead_bytes = ps.kept_view = 0;
