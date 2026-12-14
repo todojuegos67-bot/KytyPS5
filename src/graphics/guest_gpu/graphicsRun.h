@@ -100,6 +100,7 @@ private:
 		uint64_t                  srt_wait_tick     = 0; // KYTY_SRT_DEFER: run again once free
 		// g_cpu_dirty_epoch when the guest submitted: the CPU writes its commands may read.
 		uint64_t                  cpu_epoch         = 0;
+		uint64_t                  journal_seq       = 0; // KYTY_MT_JOURNAL (B4b-1): write log at submit
 		// KYTY_COPY_SUBMISSIONS=1: the command words as they were at submission (the spans point
 		// here), in case the game rewrites the buffer before the GPU thread reaches it.
 		std::shared_ptr<std::vector<uint32_t>> owned_words;

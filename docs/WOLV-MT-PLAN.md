@@ -195,3 +195,18 @@ Auditoría (globales y comprobaciones de hilo del camino de traducción):
 - Ejecutor y caché de programas: en B4a el trabajador usa los compartidos (no pone `MtWorker::t_index`):
   el estado bindless que el hilo GPU sincroniza al empezar cada submission vive en el ejecutor compartido.
   Los de B3 se activan en B4c, cuando ese estado esté separado.
+
+## 11. Tramo B4b-1 (hecho en código, KYTY_MT=3 + KYTY_MT_JOURNAL=1)
+
+Diario por trozo de submission gráfica (`renderer/cache/mtJournal.h`), sin cambiar nada de lo traducido:
+- Registro global de escrituras con número de secuencia: obtain para escribir (cualquier cola) y
+  `InvalidateMemory` (escrituras de la CPU, cualquier hilo).
+- Cada submission guarda la secuencia al enviarla el juego (`Submission::journal_seq`, en `Enqueue`).
+- Cada trozo anota sus rangos leídos (obtain de lectura), escrituras, subidas (`SynchronizeBuffer` con
+  copia) y buffers nuevos (`CreateBuffer`). Al terminar, en orden, mira qué se escribió entre el envío y
+  el inicio de su traducción y si toca lo que leyó.
+- `[mt-journal]` cada 5 s: % de trozos que leen algo escrito entre medias (los que un trabajador que
+  empezara al envío tendría que repetir o esperar; aparte los autocontenidos y los escritos por la CPU),
+  % con subidas (a diferir en B4b-2), % con buffers nuevos (huecos), y medias por trozo.
+- Decide B4b-2/B4c con datos: si el % de conflictos es alto, el trabajador debe empezar más tarde (al
+  terminar la cola anterior) o validar por contenido, como hizo DS.

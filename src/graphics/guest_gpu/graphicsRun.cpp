@@ -1,5 +1,6 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/renderer/drawPipe.h"
+#include "graphics/host_gpu/renderer/cache/mtJournal.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "common/floorStats.h"
 #include "common/fpsLog.h"
@@ -1343,6 +1344,9 @@ void GuestGpu::Enqueue(Submission submission) {
 	// Every page the guest dirtied before submitting has bumped the epoch by now (write faults
 	// run on the writing thread).
 	submission.cpu_epoch = g_cpu_dirty_epoch.load(std::memory_order_acquire);
+	if (MtJournal::Enabled()) [[unlikely]] {
+		submission.journal_seq = MtJournal::Seq(); // (B4b-1: what is written after this is "meanwhile")
+	}
 	Common::LockGuard lock(m_queue_mutex);
 	EXIT_IF(!m_accepting);
 	if (m_draw_prep != nullptr) {
@@ -2421,7 +2425,12 @@ bool GuestGpu::Process(Submission& submission) {
 			if (MtSerial::Enabled()) {
 				(mt_serial ? MtSerial::g_selected : MtSerial::g_not_selected).fetch_add(1, std::memory_order_relaxed);
 			}
+			const bool journal = MtJournal::Enabled();
+			const bool journal_self = journal && (mt_serial || MtSerial::SelfContained(submission.commands));
 			const auto slice = [&] {
+			if (journal) [[unlikely]] {
+				MtJournal::Begin(submission.journal_seq, journal_self);
+			}
 			const bool mt_in_order = CommandScheduler::MtMode() >= 2 && m_renderer.GetCommandScheduler().MtBeginInOrder();
 			for (;;) {
 				bool round_progress = false;
@@ -2446,6 +2455,9 @@ bool GuestGpu::Process(Submission& submission) {
 			}
 			if (mt_in_order) {
 				m_renderer.GetCommandScheduler().MtEndInOrder();
+			}
+			if (journal) [[unlikely]] {
+				MtJournal::End();
 			}
 			};
 			if (mt_serial) {

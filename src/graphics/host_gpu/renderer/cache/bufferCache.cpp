@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/cache/mtJournal.h"
 #include "graphics/host_gpu/ringNative.h"
 #include "common/hostException.h"
 #include "graphics/host_gpu/renderer/reuseProbe.h"
@@ -1778,6 +1779,9 @@ BufferCache::~BufferCache() {
 void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	if (!GuestRange {vaddr, size}.Valid()) {
 		EXIT("BufferCache: invalid memory-invalidation range\n");
+	}
+	if (MtJournal::Enabled()) [[unlikely]] {
+		MtJournal::NoteWrite(vaddr, size, true); // (KYTY_MT_JOURNAL, B4b-1: a CPU write)
 	}
 	m_memory_tracker.InvalidateRegion(vaddr, size, [this, vaddr, size] {
 		KYTY_PROFILER_BLOCK("ReadMemory: CPU write over GPU-written bytes");
@@ -4027,6 +4031,9 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 	const CpuCost::Phase cpu_phase_("Buffer::Create");
 	KYTY_PROFILER_FUNCTION();
 	m_gc_stats.created++;
+	if (MtJournal::Enabled()) [[unlikely]] {
+		MtJournal::NoteCreate(); // (KYTY_MT_JOURNAL, B4b-1)
+	}
 	if (ReuseProbe::Enabled()) {
 		ReuseProbe::g_stats.buffers_created.fetch_add(1, std::memory_order_relaxed);
 	}
@@ -5047,6 +5054,9 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 		}
 	}
 	NoteCpuUpload(buffer, static_cast<bool>(source), is_written);
+	if (source && MtJournal::Enabled()) [[unlikely]] {
+		MtJournal::NoteUpload(); // (KYTY_MT_JOURNAL, B4b-1)
+	}
 	if (source) {
 		KYTY_PROFILER_BLOCK("Sync::Copy");
 		auto& command = m_scheduler.Current();
@@ -5407,6 +5417,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
                                                        BufferId id, bool needs_device_address) {
 	const CpuCost::Phase cpu_phase_("ObtainBuffer");
 	QueueShare::NoteBuffer(vaddr, size, is_written); // KYTY_QUEUE_STATS, [queue-share]
+	if (MtJournal::Enabled()) [[unlikely]] {
+		MtJournal::NoteObtain(vaddr, size, is_written); // (KYTY_MT_JOURNAL, B4b-1)
+	}
 	auto& command = m_scheduler.Current();
 	if (command.IsInvalid() || !GuestRange {vaddr, size}.Valid()) {
 		EXIT("BufferCache: buffer request requires a recording command buffer\n");
