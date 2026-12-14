@@ -2278,6 +2278,9 @@ bool GuestGpu::Process(Submission& submission) {
 			submission.command_execution.SetPrepSeq(submission.prep_seq, submission.queue_id);
 			bool progressed = false;
 			submission.constant_complete |= submission.constant_commands.empty();
+			// KYTY_MT=2 (docs/WOLV-MT-PLAN.md, phase 2a): this slice of the graphics submission is
+			// recorded in the scheduler's in-order recorder (the GPU thread, real ticks, nothing refused).
+			const bool mt_in_order = CommandScheduler::MtMode() == 2 && m_renderer.GetCommandScheduler().MtBeginInOrder();
 			for (;;) {
 				bool round_progress = false;
 				if (!submission.constant_complete) {
@@ -2298,6 +2301,9 @@ bool GuestGpu::Process(Submission& submission) {
 				if (complete || !round_progress) {
 					break;
 				}
+			}
+			if (mt_in_order) {
+				m_renderer.GetCommandScheduler().MtEndInOrder();
 			}
 			const CpuCost::Phase end_phase_("Process::End");
 			RendererScope renderer_scope(m_renderer);

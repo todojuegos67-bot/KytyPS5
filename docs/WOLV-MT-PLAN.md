@@ -99,3 +99,22 @@ diferencias. Todos los fabricantes (sólo Vulkan estándar). No se reduce el RT.
   dwords. Es la cota superior de lo reutilizable (los recursos no se cuentan aún).
 - Decisión con esos datos: estado propio alto → fase 3 directa por DCB; repetidos altos → la
   reutilización tiene sentido; bajos → no se construye.
+
+## 6. Fase 2a (hecha en código, KYTY_MT=2)
+
+- Cada trozo de submission gráfica (`graphicsRun.cpp`, caso Graphics) se graba en el grabador en orden
+  del scheduler (`MtBeginInOrder` / `MtEndInOrder`), en el hilo GPU. Antes se envía el búfer propio.
+- Un grabador en orden no rechaza nada: Submit/Flush/Wait/Finish envían lo grabado ("split") con el
+  siguiente tick y siguen en otro búfer suyo; Defer*/stream buffers/descriptores usan ticks REALES (su
+  búfer sale exactamente con CurrentTick()), así que no hay que resolver nada después (eso sólo hará
+  falta con trabajadores, fase 3); Record se ejecuta en el acto sobre su búfer; hook before_submit igual.
+- No arranca (cuenta `saltadas`) si otro hilo comparte el scheduler: hilo async-compute o KYTY_DRAW_PIPE.
+- Comprobación: `[mt] fase2a` cada 5 s: `orden MAL=0` (cada envío recibió el tick con el que se cercó
+  todo lo grabado), `rechazos=0`, imagen idéntica. `KYTY_MT_AB=1` alterna 10 s ON / 10 s OFF para comparar
+  FPS y parpadeos en la misma partida.
+- Sobre "hash por comando, diff=0": traducir el mismo DCB dos veces no es posible sin especulación (la
+  traducción escribe memoria del juego y cambia cachés), y el camino directo no pasa por un punto común
+  donde enganchar cada vkCmd. La verificación real es: invariantes de orden/ticks + A/B visual. El hash por
+  comando llega en la fase 3 con la especulación (DS lo hizo así: verificación en el modo 4).
+- Coste esperado ON: algo peor (un envío más por DCB y sin las rutas delta del hilo de grabación);
+  no es para jugar, es la prueba de que un DCB grabado fuera del búfer principal es correcto.

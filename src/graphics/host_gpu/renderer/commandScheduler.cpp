@@ -4,6 +4,7 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/syncToggle.h"
 #include "graphics/host_gpu/renderer/barrierMerge.h"
+#include "graphics/host_gpu/renderer/drawPipe.h"
 #include "graphics/host_gpu/pageManager.h"
 
 #include "common/assert.h"
@@ -467,7 +468,7 @@ CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graph
       m_command_pool(graphics, m_master), m_command(*this),
       m_priority_thread([this](std::stop_token stop) { PriorityOperationsThread(stop); }) {
 	OpLatencyStart(this, m_graphics.device, m_master.Handle()); // KYTY_QUEUE_STATS only
-	if (MtEnabled()) {
+	if (MtMode() == 1) {
 		m_mt = std::make_unique<MtSelfTest>(); // (KYTY_MT=1; its worker starts on the GPU thread's first flush)
 	}
 }
@@ -583,14 +584,14 @@ static void DefaultSubmitReason(const char* reason) {
 }
 
 void CommandScheduler::Flush() {
-	if (OnRecorderThread() && RefuseOnRecorder("Flush")) [[unlikely]] return;
+	if (OnWorkerRecorder() && RefuseOnRecorder("Flush")) [[unlikely]] return;
 	SubmitInfo submit;
 	Flush(submit);
 }
 
 void CommandScheduler::CompleteReleaseMemWrite() {
 	constexpr uint32_t WritesPerSubmission = 32;
-	if (OnRecorderThread()) [[unlikely]] return; // (KYTY_MT: a recorder has no flush points; its owner submits)
+	if (OnWorkerRecorder()) [[unlikely]] return; // (KYTY_MT: a worker's recorder has no flush points; its owner submits)
 	if (++m_recorded_release_mem_writes < WritesPerSubmission) {
 		return;
 	}
@@ -607,7 +608,7 @@ void CommandScheduler::CompleteReleaseMemInterrupt() {
 	// larger) submission's tick completes, same as before, just a handful of RELEASE_MEM events
 	// later instead of immediately.
 	constexpr uint32_t InterruptsPerSubmission = 8;
-	if (OnRecorderThread()) [[unlikely]] return;
+	if (OnWorkerRecorder()) [[unlikely]] return;
 	if (++m_recorded_release_mem_interrupts < InterruptsPerSubmission) {
 		return;
 	}
@@ -617,7 +618,7 @@ void CommandScheduler::CompleteReleaseMemInterrupt() {
 }
 
 void CommandScheduler::CompleteDraw() {
-	if (OnRecorderThread()) [[unlikely]] return;
+	if (OnWorkerRecorder()) [[unlikely]] return;
 	// Toggle mode "flush4" (v317): a submit every 4 draws instead of KYTY_DRAW_FLUSH_INTERVAL's 16 in
 	// the on windows, so the work a game thread then waits for reaches the GPU sooner.
 	if (Common::FloorStats::Enabled()) {
@@ -633,7 +634,7 @@ void CommandScheduler::CompleteDraw() {
 }
 
 void CommandScheduler::Flush(SubmitInfo& submit) {
-	if (OnRecorderThread() && RefuseOnRecorder("Flush")) [[unlikely]] return;
+	if (OnWorkerRecorder() && RefuseOnRecorder("Flush")) [[unlikely]] return;
 	if (Common::FloorStats::Enabled()) {
 		auto& floor = Common::FloorStats::Get();
 		Common::FloorStats::Add(floor.cmd_buffers, 1);
@@ -655,7 +656,7 @@ void CommandScheduler::Flush(SubmitInfo& submit) {
 }
 
 void CommandScheduler::FlushAndWait() {
-	if (OnRecorderThread() && RefuseOnRecorder("FlushAndWait")) [[unlikely]] return;
+	if (OnWorkerRecorder() && RefuseOnRecorder("FlushAndWait")) [[unlikely]] return;
 	KYTY_PROFILER_FUNCTION();
 	DefaultSubmitReason("flush and wait");
 	const auto tick = Submit();
@@ -664,11 +665,11 @@ void CommandScheduler::FlushAndWait() {
 }
 
 void CommandScheduler::Finish() {
-	if (OnRecorderThread() && RefuseOnRecorder("Finish")) [[unlikely]] return;
+	if (OnWorkerRecorder() && RefuseOnRecorder("Finish")) [[unlikely]] return;
 	KYTY_PROFILER_FUNCTION();
 	CheckActive();
 	const CpuCost::Phase cpu_phase_("Scheduler::Finish");
-	if (!m_command.IsInvalid()) {
+	if (!(OnRecorderThread() ? *t_recorder->command : m_command).IsInvalid()) { // (KYTY_MT=2: the in-order recorder's)
 		DefaultSubmitReason("finish");
 		Submit();
 	}
@@ -727,7 +728,7 @@ void RecordWait(double seconds, bool drained) {
 } // namespace
 
 void CommandScheduler::Wait(uint64_t tick) {
-	if (OnRecorderThread()) [[unlikely]] {
+	if (OnWorkerRecorder()) [[unlikely]] {
 		// (KYTY_MT) A recorder's own work is not submitted: waiting for it would never end.
 		if (tick >= PendingTick) {
 			(void)RefuseOnRecorder("Wait");
@@ -790,7 +791,7 @@ void CommandScheduler::Wait(uint64_t tick) {
 }
 
 void CommandScheduler::PopPendingOperations() {
-	if (OnRecorderThread()) [[unlikely]] return; // (the owning thread retires them)
+	if (OnWorkerRecorder()) [[unlikely]] return; // (the owning thread retires them)
 	const CpuCost::Phase cpu_phase_("PopPendingOperations");
 	// Read the GPU's progress (a driver call, ~1 us, once per draw and dispatch before) only when
 	// an operation waits for a tick not known to be done.
@@ -881,14 +882,14 @@ void CommandScheduler::PopPendingOperations() {
 }
 
 void CommandScheduler::DeferOperation(Common::UniqueFunction<void>&& operation) {
-	if (OnRecorderThread() && RefuseOnRecorder("DeferOperation")) [[unlikely]] return;
+	if (OnWorkerRecorder() && RefuseOnRecorder("DeferOperation")) [[unlikely]] return;
 	CheckActive();
 	DeferRelease(std::move(operation));
 }
 
 void CommandScheduler::DeferRelease(Common::UniqueFunction<void>&& operation) {
 	// (KYTY_MT phase 1) Its tick would be the recorder's pending one: refused until phase 2 resolves them.
-	if (OnRecorderThread() && RefuseOnRecorder("DeferRelease")) [[unlikely]] return;
+	if (OnWorkerRecorder() && RefuseOnRecorder("DeferRelease")) [[unlikely]] return;
 	EXIT_IF(!operation);
 	std::unique_lock lock(m_operation_mutex);
 	if (m_operation_state == OperationState::Open) {
@@ -907,7 +908,7 @@ void CommandScheduler::DeferRelease(Common::UniqueFunction<void>&& operation) {
 }
 
 void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& operation) {
-	if (OnRecorderThread() && RefuseOnRecorder("DeferPriorityOperation")) [[unlikely]] return;
+	if (OnWorkerRecorder() && RefuseOnRecorder("DeferPriorityOperation")) [[unlikely]] return;
 	CheckActive();
 	EXIT_IF(!operation);
 	std::unique_lock lock(m_operation_mutex);
@@ -1058,7 +1059,8 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 }
 
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
-	if (OnRecorderThread() && RefuseOnRecorder("Submit")) [[unlikely]] return 0;
+	if (OnWorkerRecorder() && RefuseOnRecorder("Submit")) [[unlikely]] return 0;
+	if (OnRecorderThread()) [[unlikely]] return SubmitInOrder(submit); // (KYTY_MT=2)
 	KYTY_PROFILER_FUNCTION();
 	const CpuCost::Phase cpu_phase_("Scheduler::Submit"); // the hand-off of a finished command buffer
 	EXIT_IF(m_command.IsInvalid());
@@ -1502,12 +1504,12 @@ void CommandScheduler::StopRecordingThread() {
 // (recording thread, queue thread or direct) so the timeline stays in tick order, no corte-lote carry.
 // =================================================================================================
 
-bool CommandScheduler::MtEnabled() noexcept {
-	static const bool enabled = [] {
+int CommandScheduler::MtMode() noexcept {
+	static const int mode = [] {
 		const char* v = std::getenv("KYTY_MT");
-		return v != nullptr && v[0] == '1';
+		return v != nullptr && v[0] >= '1' && v[0] <= '2' ? v[0] - '0' : 0;
 	}();
-	return enabled;
+	return mode;
 }
 
 bool CommandScheduler::RecorderActive() noexcept {
@@ -1593,6 +1595,10 @@ void CommandScheduler::BeginRecording(Recorder& recorder, HW::Context& registers
 		recorder.buffers.emplace_back(buffer, 0);
 		g_mt.buffers.fetch_add(1, std::memory_order_relaxed);
 	}
+	if (recorder.in_order) { // (a new command buffer of this scheduler's timeline: nothing bound in it)
+		m_command_serial++;
+		m_compute_state_serial++;
+	}
 	recorder.buffers[index].second = UINT64_MAX;
 	recorder.open                  = index;
 	command.m_buffer               = recorder.buffers[index].first;
@@ -1613,15 +1619,17 @@ void CommandScheduler::EndRecording(Recorder& recorder) {
 	g_mt.recorded.fetch_add(1, std::memory_order_relaxed);
 }
 
-uint64_t CommandScheduler::SubmitRecorded(Recorder& recorder, size_t count) {
-	EXIT_IF(OnRecorderThread() || recorder.refused != nullptr || !recorder.command->IsInvalid() ||
-	        count > recorder.recorded.size());
+uint64_t CommandScheduler::SubmitRecorded(Recorder& recorder, size_t count, SubmitInfo submit) {
+	EXIT_IF((OnRecorderThread() && !(t_recorder == &recorder && recorder.in_order)) || recorder.refused != nullptr ||
+	        !recorder.command->IsInvalid() || count > recorder.recorded.size());
+	// (Waits and signals ride on the one submission: never split then.)
+	EXIT_IF((submit.num_wait_semaphores != 0 || submit.num_signal_semaphores != 0) && count > MaxSubmitEntries + 1);
 	if (count == 0) {
 		return 0;
 	}
 	CheckActive();
 	// This scheduler's open buffer first: its commands precede the recorded ones.
-	const bool open = !m_command.IsInvalid();
+	const bool open = !OnRecorderThread() && !m_command.IsInvalid();
 	if (open) {
 		DefaultSubmitReason("mt: open buffer before recorded");
 		(void)Submit();
@@ -1633,7 +1641,7 @@ uint64_t CommandScheduler::SubmitRecorded(Recorder& recorder, size_t count) {
 		if (m_threaded) {
 			job.tick = m_master.NextTick();
 			job.submit.AddSignal(m_master.Handle(), job.tick);
-			Record([this, job](vk::CommandBuffer) mutable { QueueSubmit(job); });
+			RecordUnchecked([this, job](vk::CommandBuffer) mutable { QueueSubmit(job); });
 			DispatchChunk();
 			return job.tick;
 		}
@@ -1655,6 +1663,9 @@ uint64_t CommandScheduler::SubmitRecorded(Recorder& recorder, size_t count) {
 	while (first < count) {
 		const size_t n = std::min(count - first, MaxSubmitEntries + 1);
 		SubmitJob    job {};
+		if (first == 0) {
+			job.submit = submit;
+		}
 		job.buffer = recorder.buffers[recorder.recorded[first]].first;
 		for (size_t i = 1; i < n; i++) {
 			job.extra[job.extra_count++] = recorder.buffers[recorder.recorded[first + i]].first;
@@ -1790,7 +1801,97 @@ void CommandScheduler::MtAfterFlush() {
 	}
 }
 
+uint64_t CommandScheduler::SubmitInOrder(SubmitInfo& submit) {
+	auto& recorder = *t_recorder;
+	EXIT_IF(!recorder.in_order || recorder.command->IsInvalid());
+	if (m_before_submit != nullptr && !m_in_before_submit) { // (as Submit: records into the open buffer, the recorder's)
+		m_in_before_submit = true;
+		m_before_submit(m_before_submit_user);
+		m_in_before_submit = false;
+	}
+	EndRecording(recorder);
+	m_recorded_release_mem_writes     = 0;
+	m_recorded_release_mem_interrupts = 0;
+	m_recorded_draws                  = 0;
+	t_submit_reason                   = nullptr;
+	// Everything fenced while it recorded used CurrentTick(): its submission must get exactly that tick.
+	const uint64_t expected = m_master.CurrentTick();
+	const uint64_t tick     = SubmitRecorded(recorder, recorder.recorded.size(), submit);
+	(tick == expected ? g_mt.order_ok : g_mt.order_bad).fetch_add(1, std::memory_order_relaxed);
+	g_mt.splits.fetch_add(1, std::memory_order_relaxed);
+	return tick;
+}
+
+bool CommandScheduler::MtBeginInOrder() {
+	if (MtMode() != 2 || OnRecorderThread()) {
+		return false;
+	}
+	// Only while the GPU thread is the scheduler's one producer: the async-compute thread and the
+	// draw pipe's stage B record into this scheduler's buffer too.
+	if (!GuestGpu::IsGpuThread() || GuestGpu::AsyncThreadConfigured() || DrawPipe::Enabled()) {
+		g_mt.skipped.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	const auto now_ns = static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+	if (m_mt_report_ns == 0) {
+		m_mt_report_ns = now_ns;
+	}
+	// KYTY_MT_AB=1: 10 s on, 10 s off (same game, same place), for the [fps] lines of each window.
+	static const bool ab = [] {
+		const char* v = std::getenv("KYTY_MT_AB");
+		return v != nullptr && v[0] == '1';
+	}();
+	static uint64_t ab_epoch = now_ns;
+	const bool      ab_on    = !ab || (((now_ns - ab_epoch) / 10'000'000'000ull) & 1u) == 0;
+	if (now_ns - m_mt_report_ns >= 5'000'000'000ull) {
+		m_mt_report_ns = now_ns;
+		const auto g   = [](const std::atomic<uint64_t>& a) {
+            return static_cast<unsigned long long>(a.load(std::memory_order_relaxed));
+		};
+		std::fprintf(stderr,
+		             "[mt] fase2a ventana=%s sesiones=%llu envios=%llu buffers=%llu record_ya=%llu saltadas=%llu "
+		             "ab_off=%llu | orden ok=%llu MAL=%llu | rechazos=%llu (deben ser 0)\n",
+		             ab_on ? "ON" : "OFF", g(g_mt.sessions), g(g_mt.splits), g(g_mt.buffers), g(g_mt.record_now),
+		             g(g_mt.skipped), g(g_mt.ab_off), g(g_mt.order_ok), g(g_mt.order_bad), g(g_mt.refused));
+	}
+	if (!ab_on) {
+		g_mt.ab_off.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	CheckActive();
+	if (!m_in_order) {
+		m_in_order           = CreateRecorder();
+		m_in_order->in_order = true;
+	}
+	if (!m_command.IsInvalid()) { // (what it recorded so far goes first)
+		DefaultSubmitReason("mt: before in-order recorder");
+		(void)Submit();
+	}
+	SetThreadRecorder(m_in_order.get());
+	BeginRecording(*m_in_order, *m_command.m_registers, *m_command.m_user_config, *m_command.m_shaders);
+	g_mt.sessions.fetch_add(1, std::memory_order_relaxed);
+	return true;
+}
+
+void CommandScheduler::MtEndInOrder() {
+	EXIT_IF(m_in_order == nullptr || t_recorder != m_in_order.get());
+	auto& command = *m_in_order->command;
+	if (!command.IsInvalid()) {
+		SubmitInfo none;
+		(void)SubmitInOrder(none);
+	}
+	SetThreadRecorder(nullptr);
+	// The registers the recorder was last bound to (Begin binds the recorder while it is current).
+	m_command.Bind(*command.m_registers, *command.m_user_config, *command.m_shaders);
+	BeginNext();
+}
+
 void CommandScheduler::MtStop() {
+	if (m_in_order) { // (KYTY_MT=2; never current here: Shutdown runs outside a graphics submission)
+		DiscardRecorded(*m_in_order);
+		DestroyRecorder(std::move(m_in_order));
+	}
 	if (m_mt == nullptr) {
 		return;
 	}
@@ -1812,6 +1913,11 @@ void CommandScheduler::MtStop() {
 
 void CommandScheduler::BeginNext() {
 	CheckActive();
+	if (OnRecorderThread()) [[unlikely]] { // (KYTY_MT=2: the in-order recorder goes on in a new buffer)
+		auto& c = *t_recorder->command;
+		BeginRecording(*t_recorder, *c.m_registers, *c.m_user_config, *c.m_shaders);
+		return;
+	}
 	BeginCommand();
 }
 
