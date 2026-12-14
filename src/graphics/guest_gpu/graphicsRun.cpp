@@ -1,4 +1,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
+#include <algorithm>
+#include <chrono>
+#include <string>
 #include "graphics/host_gpu/renderer/drawPipe.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "common/floorStats.h"
@@ -213,6 +216,86 @@ static bool RegisterOnlyPacket(uint32_t opcode) {
 		case Pm4::IT_INDEX_BUFFER_SIZE: return true;
 		default: return false;
 	}
+}
+
+// KYTY_LOCK_SKIP=1 (off by default): on the GPU thread, with the async-compute thread on, packets
+// proven not to touch renderer state run without the per-packet renderer mutex (RendererScope):
+// IT_SET_BASE (only this command processor's indirect-argument bases, CpOpSetBase) and plain
+// IT_NOP R_ZERO fillers (CpOpNop returns their length; the 'hu' markers go to CpOpMarker and still
+// lock). KYTY_LOCK_STATS=1 (or KYTY_LOCK_SKIP): [lock-op] every 5 s, the GPU thread's mutex acquires
+// per opcode (the per-packet scope plus those taken inside the handler) and the packets skipped.
+static bool LockSkipEnabled() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_LOCK_SKIP");
+		return v != nullptr && v[0] == '1';
+	}();
+	return on;
+}
+static bool LockOpStatsEnabled() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_LOCK_STATS");
+		return LockSkipEnabled() || (v != nullptr && v[0] == '1');
+	}();
+	return on;
+}
+static bool LockSkipPacket(uint32_t opcode, const uint32_t* packet, uint32_t remaining_dw) {
+	const auto header = packet[0];
+	if (opcode == Pm4::IT_SET_BASE) {
+		return true;
+	}
+	if (opcode == Pm4::IT_NOP && KYTY_PM4_R(header) == Pm4::R_ZERO) {
+		return KYTY_PM4_LEN(header) < 2u ||
+		       (remaining_dw > 1u && (packet[1] & 0xffff0000u) != 0x68750000u);
+	}
+	return false;
+}
+struct LockOpStats {
+	uint64_t packets[256] {};
+	uint64_t acquires[256] {};
+	uint64_t skipped[256] {};
+	uint64_t total_acquires_mark = 0;
+	std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+};
+static thread_local LockOpStats t_lock_ops;
+static void LockOpNote(uint32_t opcode, uint64_t acquires, bool skipped) {
+	auto& st = t_lock_ops;
+	st.packets[opcode & 0xffu]++;
+	st.acquires[opcode & 0xffu] += acquires;
+	st.skipped[opcode & 0xffu] += skipped ? 1u : 0u;
+	const auto now = std::chrono::steady_clock::now();
+	const double s = std::chrono::duration<double>(now - st.last).count();
+	if (s < 5.0) {
+		return;
+	}
+	const uint64_t total = RenderContext::ThreadAcquires();
+	uint64_t       in_packets = 0, skipped_all = 0;
+	uint32_t       order[256];
+	for (uint32_t i = 0; i < 256; i++) {
+		order[i] = i;
+		in_packets += st.acquires[i];
+		skipped_all += st.skipped[i];
+	}
+	std::partial_sort(order, order + 8, order + 256,
+	                  [&](uint32_t a, uint32_t b) { return st.acquires[a] > st.acquires[b]; });
+	std::string line;
+	char        buf[160];
+	std::snprintf(buf, sizeof(buf),
+	              "[lock-op] gpu thread %.0f acquires/s (in packets %.0f/s), skipped packets %.0f/s (KYTY_LOCK_SKIP=%d) |",
+	              static_cast<double>(total - st.total_acquires_mark) / s, static_cast<double>(in_packets) / s,
+	              static_cast<double>(skipped_all) / s, LockSkipEnabled() ? 1 : 0);
+	line += buf;
+	for (uint32_t k = 0; k < 8 && st.acquires[order[k]] != 0; k++) {
+		const uint32_t i = order[k];
+		std::snprintf(buf, sizeof(buf), " 0x%02x %.0f/s (%.0f pkts/s, %.1f each)", i,
+		              static_cast<double>(st.acquires[i]) / s, static_cast<double>(st.packets[i]) / s,
+		              st.packets[i] != 0 ? static_cast<double>(st.acquires[i]) / static_cast<double>(st.packets[i]) : 0.0);
+		line += buf;
+	}
+	std::fprintf(stderr, "%s\n", line.c_str());
+	const uint64_t mark = total;
+	st = {};
+	st.total_acquires_mark = mark;
+	st.last = now;
 }
 
 // KYTY_RENDER_MT (fase 2): runs of direct register writes without the per-packet loop work.
@@ -2769,12 +2852,23 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 				packet_dw = handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
 			}
 		} else if (AsyncThreadEnabled() && !RegisterOnlyPacket(opcode)) {
-			// The other command-processor thread may have bound its registers since.
-			RendererScope renderer_scope(m_renderer);
-			if (g_bound_cp != this) {
-				BufferInit();
+			const bool     op_stats = LockOpStatsEnabled() && !GuestGpu::IsAsyncThread();
+			const uint64_t acq0     = op_stats ? RenderContext::ThreadAcquires() : 0;
+			const bool     skip     = LockSkipEnabled() && LockSkipPacket(opcode, packet, remaining_dw);
+			if (skip) {
+				// Touches no renderer state (LockSkipPacket); the registers stay this processor's.
+				packet_dw = handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
+			} else {
+				// The other command-processor thread may have bound its registers since.
+				RendererScope renderer_scope(m_renderer);
+				if (g_bound_cp != this) {
+					BufferInit();
+				}
+				packet_dw = handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
 			}
-			packet_dw = handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
+			if (op_stats) {
+				LockOpNote(opcode, RenderContext::ThreadAcquires() - acq0, skip);
+			}
 		} else {
 			packet_dw = handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
 		}

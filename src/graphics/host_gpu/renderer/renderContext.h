@@ -72,6 +72,8 @@ public:
 		uint64_t released_ns = 0;
 	};
 	static LockStats TakeLockStats() noexcept;
+	// This thread's renderer-mutex acquires so far (KYTY_LOCK_SKIP stats; never reset).
+	static uint64_t ThreadAcquires() noexcept;
 	// Releases this thread's tracked renderer levels for a blocking wait whose end needs another
 	// thread that takes the renderer mutex (the presenter, for flips), and restores them after,
 	// with the thread's registers bound again.

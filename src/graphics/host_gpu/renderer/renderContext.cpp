@@ -47,6 +47,7 @@ namespace {
 thread_local uint32_t t_renderer_depth    = 0;
 thread_local bool     t_renderer_released = false;
 thread_local RenderContext::LockStats            t_lock_stats;
+thread_local uint64_t                            t_lock_acquires_total = 0;
 thread_local std::chrono::steady_clock::time_point t_released_at;
 RenderContext*        g_render_context    = nullptr;
 } // namespace
@@ -70,6 +71,7 @@ bool RenderContext::GraphicsWaiting() noexcept {
 
 void RenderContext::LockRenderer() {
 	t_lock_stats.acquires++;
+	t_lock_acquires_total++;
 	// The graphics thread (the frame's critical path) announces that it waits, so the async
 	// thread hands the mutex over at its next packet instead of finishing its segment.
 	const bool graphics = PoliteAsync() && t_renderer_depth == 0 && GuestGpu::IsGpuThread() &&
@@ -99,6 +101,10 @@ void RenderContext::LockRenderer() {
 		        .count());
 	}
 	t_renderer_depth++;
+}
+
+uint64_t RenderContext::ThreadAcquires() noexcept {
+	return t_lock_acquires_total;
 }
 
 RenderContext::LockStats RenderContext::TakeLockStats() noexcept {
