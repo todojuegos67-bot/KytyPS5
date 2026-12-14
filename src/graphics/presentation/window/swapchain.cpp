@@ -852,9 +852,13 @@ struct Presenter::Impl {
 		desc.type                  = TextureCache::BindingType::VideoOut;
 
 		auto&      cache      = renderer.GetTextureCache();
-		const auto image_id   = cache.FindImage(desc);
+		const auto image_id   = [&] {
+			const CpuCost::Phase find_phase_("Flip::BuscaSuperficie");
+			return cache.FindImage(desc);
+		}();
 		auto&      image      = cache.GetImage(image_id);
 		image.usage.video_out = true;
+		const CpuCost::Phase update_phase_("Flip::ActualizaSuperficie"); // CPU-written bytes uploaded / synced
 		cache.UpdateImage(image_id);
 		return image;
 	}
@@ -1603,6 +1607,7 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 	// Frame generation in normal mode: this frame's stand-in inputs, recorded with its copy. FidelityFX
 	// records through its own driver pointers, so the barrier merge is told around it.
 	if (Fsr3::FrameGen::Enabled() && Fsr3::FrameGen::OpticalFlowOnly()) {
+		const CpuCost::Phase fg_phase_("Flip::FrameGenEntradas");
 		buffer.EndRendering();
 		const auto command = buffer.Handle();
 		NoteUnhookedCommands(command);
@@ -1627,7 +1632,11 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 			}
 		}
 	}
-	frame->CopyFrom(buffer, image);
+	{
+		const CpuCost::Phase rec_phase_("Flip::GrabaCopia");
+		frame->CopyFrom(buffer, image);
+	}
+	const CpuCost::Phase hudless_phase_("Flip::Hudless");
 	// TakeFor may replace frame->hudless at once: Acquire waited for this frame's last present, the only reader.
 	frame->has_hudless = WolverineHudless::Wanted() &&
 	                     WolverineHudless::TakeFor(buffer.Handle(), m_impl->window.graphic_ctx, image.info.data.address,

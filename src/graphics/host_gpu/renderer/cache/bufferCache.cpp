@@ -2701,6 +2701,8 @@ static bool SrtNarrowReadback() {
 }
 
 
+std::atomic<uint64_t> g_srt_last_early_tick {0};
+
 // KYTY_SRT_EARLY_READBACK (default on; 0 = off). Wolverine: ~80 times a second a dispatch's SRT
 // refresh needs 4 B the GPU wrote (380b6ffba703cef1 flat, 4e71522e8bee1279 buffers); the
 // download was recorded at the end of the open command buffer, so the dispatch waited for the
@@ -2724,8 +2726,21 @@ struct SrtEarlyStats {
 	std::atomic<uint64_t> rg_hits {0}, rg_waits {0}, rg_copies {0}, rg_bytes {0}, rg_outside {0}, rg_created {0};
 	std::atomic<uint64_t> rg_verified {0}, rg_mismatches {0}, rg_stale {0}, rg_skip_owner {0}, rg_full {0};
 	std::atomic<uint32_t> rg_samples {0};
+	std::atomic<uint64_t> open_wait_skipped {0};
 };
 SrtEarlyStats g_srt_early;
+// v-srtfix (12-14): an early wait for a copy still in the open command buffer waits for the same
+// tail as the ordinary download, and when the copy could not be used after it (a check due, a new
+// write) the dispatch waited twice (MasterSemaphore::WaitFor 107/s -> 156/s with d4974d229). Such a
+// read takes the ordinary path at once; early waits only for copies in already-submitted
+// command buffers. KYTY_SRT_EARLY_OPEN_WAIT=1: as before.
+bool SrtEarlyNoOpenWait() {
+	static const bool no_wait = [] {
+		const char* value = std::getenv("KYTY_SRT_EARLY_OPEN_WAIT");
+		return value == nullptr || value[0] != '1';
+	}();
+	return no_wait;
+}
 // Why a read of GPU-written bytes fell back to the whole-queue wait ([srt-early] fallos por causa).
 enum SrtEarlyCause : uint32_t {
 	SrtECauseNotRegistered = 0, SrtECauseRingNew, SrtECauseSize, SrtECauseDisabled, SrtECauseWriterRecording, SrtECauseOtherThread,
@@ -2818,6 +2833,8 @@ void SrtEarlyReport() {
 	             static_cast<unsigned long long>(g_srt_early.rg_skip_owner.exchange(0)),
 	             static_cast<unsigned long long>(g_srt_early.rg_verified.load()),
 	             static_cast<unsigned long long>(g_srt_early.rg_mismatches.load()));
+	std::fprintf(stderr, "[srt-early] esperas adelantadas evitadas (copia en el cmdbuf abierto, va por la via normal) %.1f/s\n",
+	             static_cast<double>(g_srt_early.open_wait_skipped.exchange(0)) / seconds);
 }
 
 // The first reads of a region and the first ones outside its copy, with addresses: the real
@@ -2983,7 +3000,7 @@ int BufferCache::SrtRegionReadLocked(uint64_t vaddr, uint32_t* out, uint64_t siz
 		return -1;
 	}
 	const bool inside = r.copy_tick != 0 && vaddr >= r.copy_lo && vaddr + size <= r.copy_hi;
-	if (r.ready_seq > r.copy_seq && r.ready_seq == r.write_seq && wait_tick != nullptr) {
+	if (r.ready_seq > r.copy_seq && r.ready_seq == r.write_seq && wait_tick != nullptr && !SrtEarlyNoOpenWait()) {
 		// Writers complete, copy not recorded yet: record it now (spanning this read) and wait for it.
 		SrtEarlyRecordCopiesLocked();
 		if (r.copy_tick != 0 && r.copy_seq == r.write_seq && vaddr >= r.copy_lo && vaddr + size <= r.copy_hi) {
@@ -2993,6 +3010,7 @@ int BufferCache::SrtRegionReadLocked(uint64_t vaddr, uint32_t* out, uint64_t siz
 				(KYTY_SUBMIT_REASON(), m_scheduler.Flush());
 			}
 			*wait_tick = tick;
+			g_srt_last_early_tick.store(tick, std::memory_order_relaxed);
 			g_srt_early.rg_waits.fetch_add(1, std::memory_order_relaxed);
 			g_srt_early.inline_copies.fetch_add(1, std::memory_order_relaxed);
 			g_srt_early.early_waits.fetch_add(1, std::memory_order_relaxed);
@@ -3016,9 +3034,11 @@ int BufferCache::SrtRegionReadLocked(uint64_t vaddr, uint32_t* out, uint64_t siz
 		return -1;
 	}
 	if (!m_scheduler.IsFree(r.copy_tick)) {
-		if (wait_tick == nullptr) {
+		if (wait_tick == nullptr || (SrtEarlyNoOpenWait() && r.copy_tick >= m_scheduler.CurrentTick())) {
+			g_srt_early.open_wait_skipped.fetch_add(1, std::memory_order_relaxed);
 			return -1;
 		}
+		g_srt_last_early_tick.store(r.copy_tick, std::memory_order_relaxed);
 		*wait_tick = r.copy_tick;
 		g_srt_early.rg_waits.fetch_add(1, std::memory_order_relaxed);
 		g_srt_early.early_waits.fetch_add(1, std::memory_order_relaxed);
@@ -3165,6 +3185,33 @@ void BufferCache::SrtEarlyNoteWrite(uint64_t vaddr, uint64_t size, bool coarse) 
 	// and 'varios-hilos' for 4 B the writer never touched). Counted; the verification still runs.
 	if (coarse) {
 		g_srt_early.coarse_ignored.fetch_add(1, std::memory_order_relaxed);
+		// v-srtfix (12-14): ignoring them gave "distintas 1" (0x118c410030: copy 0x00023510, normal
+		// read 0x00108100): a write seen only as a page mark after the copy left it old. Now a page
+		// mark makes the copies it overlaps unusable (no arming: the next exact write copies again).
+		// KYTY_SRT_IGNORE_COARSE=1: as before.
+		static const bool ignore = [] {
+			const char* value = std::getenv("KYTY_SRT_IGNORE_COARSE");
+			return value != nullptr && value[0] == '1';
+		}();
+		if (ignore) {
+			return;
+		}
+		std::lock_guard lock(m_srt_early_mutex);
+		const auto      end = vaddr + size;
+		for (auto& r: m_srt_regions) {
+			if (r.used && vaddr < r.span_hi && end > r.span_lo) {
+				r.write_seq = ++m_srt_early_seq;
+				if (r.pv && vaddr < r.pv_addr + r.pv_size && end > r.pv_addr) {
+					r.pv = false;
+				}
+			}
+		}
+		auto it = m_srt_early.lower_bound(vaddr >= SrtEarlySlotBytes ? vaddr - SrtEarlySlotBytes : 0);
+		for (; it != m_srt_early.end() && it->first < end; ++it) {
+			if (it->first + it->second.size > vaddr) {
+				it->second.write_seq = ++m_srt_early_seq;
+			}
+		}
 		return;
 	}
 	std::lock_guard lock(m_srt_early_mutex);
@@ -3543,6 +3590,7 @@ int BufferCache::SrtEarlyRead(uint64_t vaddr, uint32_t* out, uint64_t size, uint
 							(KYTY_SUBMIT_REASON(), m_scheduler.Flush());
 						}
 						*wait_tick = tick;
+						g_srt_last_early_tick.store(tick, std::memory_order_relaxed);
 						g_srt_early.inline_copies.fetch_add(1, std::memory_order_relaxed);
 						g_srt_early.early_waits.fetch_add(1, std::memory_order_relaxed);
 						return 2;
@@ -3575,6 +3623,11 @@ int BufferCache::SrtEarlyRead(uint64_t vaddr, uint32_t* out, uint64_t size, uint
 			SrtEarlyFallback(SrtECauseNoWaitAllowed);
 			return 0;
 		}
+		if (SrtEarlyNoOpenWait() && e.copy_tick >= current) {
+			g_srt_early.open_wait_skipped.fetch_add(1, std::memory_order_relaxed);
+			return 0;
+		}
+		g_srt_last_early_tick.store(e.copy_tick, std::memory_order_relaxed);
 		*wait_tick = e.copy_tick;
 		g_srt_early.early_waits.fetch_add(1, std::memory_order_relaxed);
 		g_srt_early.ticks_ahead.fetch_add(current > e.copy_tick ? current - e.copy_tick : 0,

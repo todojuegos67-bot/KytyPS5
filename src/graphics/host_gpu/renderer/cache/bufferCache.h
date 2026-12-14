@@ -51,6 +51,9 @@ inline constexpr BufferId NULL_BUFFER_ID {0};
 struct ReadbackCauseSample; // bufferCache.cpp (KYTY_READBACK_CAUSE)
 struct ExactVerifySample;   // bufferCache.cpp (KYTY_EXACT_WRITE_RANGES_VERIFY)
 
+// The tick of the latest early SRT wait (copy of a few bytes), to label the GPU thread's waits.
+extern std::atomic<uint64_t> g_srt_last_early_tick;
+
 class BufferCache {
 public:
 	// Buffers unregistered so far (a join retires the buffers it absorbs; unmaps and the collector

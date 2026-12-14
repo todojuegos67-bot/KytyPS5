@@ -1960,6 +1960,13 @@ void GuestGpu::ThreadRunRole(GuestGpu* gpu, uint32_t role) {
 							idle_behind      = pending_tick > known ? pending_tick - known : 0;
 						}
 						const auto idle_slice_begin = std::chrono::steady_clock::now();
+						// v-srtfix: the wait labelled by what it waits for ([cpu-self] SrtWait:*).
+						const bool early_kind = pending_tick == g_srt_last_early_tick.load(std::memory_order_relaxed);
+						const bool open_kind  = pending_tick + 1 >= scheduler.CurrentTick();
+						const CpuCost::Phase kind_phase_(early_kind ? (open_kind ? "SrtWait:copia-adelantada(ultimo cmdbuf)"
+						                                                         : "SrtWait:copia-adelantada(cmdbuf anterior)")
+						                                            : (open_kind ? "SrtWait:descarga-normal(ultimo cmdbuf)"
+						                                                         : "SrtWait:descarga-normal(cmdbuf anterior)"));
 						const bool idle_landed      = scheduler.WaitFor(pending_tick, 2'000'000);
 						if (SrtIdleStats()) {
 							SrtIdleNote(idle_behind, idle_flushed,
