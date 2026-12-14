@@ -770,6 +770,9 @@ void CommandScheduler::Wait(uint64_t tick) {
 	}
 	KYTY_PROFILER_FUNCTION();
 	const CpuCost::Phase cpu_phase_("Scheduler::Wait");
+	if (tick >= PendingTick) [[unlikely]] { // (KYTY_MT: a worker slice's fence, real once submitted)
+		tick = MasterSemaphore::ResolveForWait(tick);
+	}
 	EXIT_IF(tick > CurrentTick());
 	// KYTY_WAIT_STACKS=1: a host stack for every 23rd wait that has to block (up to 60), to name
 	// the paths that make the command thread wait for the GPU.
@@ -1730,6 +1733,11 @@ uint64_t CommandScheduler::SubmitRecorded(Recorder& recorder, size_t count, Subm
 		first += n;
 		g_mt.submissions.fetch_add(1, std::memory_order_relaxed);
 	}
+	// B4b-2 step 1: what a worker slice fenced with its pending tick resolves to the real one (the
+	// last submission's: every buffer of it is done by then). An in-order recorder used real ticks.
+	if (!recorder.in_order && recorder.pending_tick > PendingTick && tick != 0) {
+		PendingTicks::Publish(recorder.pending_tick, tick);
+	}
 	recorder.recorded.erase(recorder.recorded.begin(), recorder.recorded.begin() + static_cast<ptrdiff_t>(count));
 	g_mt.submitted.fetch_add(count, std::memory_order_relaxed);
 	if (open) {
@@ -1833,7 +1841,7 @@ void CommandScheduler::MtAfterFlush() {
 			mt.registers             = m_command.m_registers;
 			mt.user_config           = m_command.m_user_config;
 			mt.shaders               = m_command.m_shaders;
-			mt.recorder->pending_tick = PendingTick + (++mt.serial);
+			mt.recorder->pending_tick = PendingTicks::Reserve();
 			mt.state                 = MtSelfTest::Requested;
 		}
 		mt.cv.notify_one();
@@ -1905,11 +1913,13 @@ bool CommandScheduler::MtBeginInOrder() {
 		std::fprintf(stderr,
 		             "[mt] fase2a ventana=%s sesiones=%llu envios=%llu buffers=%llu record_ya=%llu saltadas=%llu "
 		             "ab_off=%llu | orden ok=%llu MAL=%llu | rechazos=%llu (deben ser 0) | B1 slots retirados=%llu "
-		             "recuperados=%llu pins_llenos=%llu | B2 esperas_cerrojo_imagen=%llu\n",
+		             "recuperados=%llu pins_llenos=%llu | B2 esperas_cerrojo_imagen=%llu | B4b2 ticks_publicados=%llu "
+		             "resueltos=%llu esperas_sin_enviar=%llu (debe ser 0)\n",
 		             ab_on ? "ON" : "OFF", g(g_mt.sessions), g(g_mt.splits), g(g_mt.buffers), g(g_mt.record_now),
 		             g(g_mt.skipped), g(g_mt.ab_off), g(g_mt.order_ok), g(g_mt.order_bad), g(g_mt.refused),
 		             g(Common::SlotRetire::g_retired), g(Common::SlotRetire::g_reclaimed),
-		             g(Common::SlotRetire::g_pin_full), g(Image::g_state_lock_spins));
+		             g(Common::SlotRetire::g_pin_full), g(Image::g_state_lock_spins),
+		             g(PendingTicks::g_published), g(PendingTicks::g_resolved), g(PendingTicks::g_unresolved_waits));
 	}
 	if (!ab_on) {
 		g_mt.ab_off.fetch_add(1, std::memory_order_relaxed);

@@ -233,3 +233,17 @@ de verdad; bloqueos que hoy impiden quitar la espera del hilo GPU sin carreras:
    decidir antes de despachar (diario consultado al reservar) y mandar esos trozos al camino serie.
 Orden de trabajo propuesto: (1) ticks reservados, (2) CP por trabajador, (3) cerrojo fino de
 BufferCache con medida de esperas, (4) bindless por ejecutor; cada paso validado con KYTY_MT_AB/JOURNAL.
+
+## 13. B4b-2 paso 1: ticks reservados por trozo (hecho en código)
+
+- `PendingTicks` (masterSemaphore.h): cada trozo de trabajador reserva un tick pendiente
+  (`Reserve`, Base=1<<62 y arriba). Las cachés ya vallan con `scheduler.CurrentTick()`, que en un hilo
+  con grabador de trabajador devuelve ese pendiente (BufferCache, TextureCache, stream buffers: todos
+  pasan por ahí). Al enviarlo en orden (`SubmitRecorded`) se publica el tick real; `IsFree`, `Wait` y
+  `WaitFor` (MasterSemaphore y CommandScheduler) resuelven el pendiente al real. Sin enviar: nunca libre;
+  una espera bloqueante espera a que se envíe (y avisa `[mt-tick]` si pasan 2 s: sería un fallo de orden).
+- Apagado: no existe ningún tick >= 1<<62; la única diferencia es una comparación `[[unlikely]]`.
+- Pendiente (paso 3): las comparaciones `tick >= CurrentTick()` de bufferCache (3136, 3198, 6473, 7561)
+  tratan un pendiente ya enviado como "sin enviar" (conservador: puede forzar un flush de más).
+- `[mt]` añade `B4b2 ticks_publicados / resueltos / esperas_sin_enviar (debe ser 0)`. Con KYTY_MT=1 la
+  autoprueba ya usa `Reserve` y publica.

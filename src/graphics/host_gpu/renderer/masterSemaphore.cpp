@@ -5,6 +5,8 @@
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
+#include <cstdio>
+#include <thread>
 
 #include "common/assert.h"
 #include "common/logging/log.h"
@@ -91,7 +93,30 @@ void RecordSemaphoreWait(double seconds, uint64_t tick, uint64_t gpu_tick) {
 }
 } // namespace
 
+// (KYTY_MT, PendingTicks) A pending tick waits until its slice is submitted, then for the real one.
+uint64_t MasterSemaphore::ResolveForWait(uint64_t tick) {
+	if (tick < PendingTicks::Base) [[likely]] {
+		return tick;
+	}
+	uint64_t real = PendingTicks::Resolve(tick);
+	if (real >= PendingTicks::Base) {
+		PendingTicks::g_unresolved_waits.fetch_add(1, std::memory_order_relaxed);
+		const auto begin = std::chrono::steady_clock::now();
+		bool       told  = false;
+		while ((real = PendingTicks::Resolve(tick)) >= PendingTicks::Base) {
+			std::this_thread::yield();
+			if (!told && std::chrono::steady_clock::now() - begin > std::chrono::seconds(2)) {
+				told = true; // (the slice's owner never submitted it: a bug, named in the log)
+				std::fprintf(stderr, "[mt-tick] espera a un tick pendiente sin enviar (%llu) mas de 2 s\n",
+				             static_cast<unsigned long long>(tick - PendingTicks::Base));
+			}
+		}
+	}
+	return real;
+}
+
 void MasterSemaphore::Wait(uint64_t tick) {
+	tick = ResolveForWait(tick);
 	if (IsFree(tick)) {
 		return;
 	}
@@ -143,6 +168,12 @@ void MasterSemaphore::Wait(uint64_t tick) {
 
 bool MasterSemaphore::WaitFor(uint64_t tick, uint64_t timeout_ns) {
 	const CpuCost::Phase cpu_phase_("MasterSemaphore::WaitFor");
+	if (tick >= PendingTicks::Base) [[unlikely]] {
+		tick = PendingTicks::Resolve(tick);
+		if (tick >= PendingTicks::Base) {
+			return false; // (its slice is not submitted yet)
+		}
+	}
 	if (IsFree(tick)) {
 		return true;
 	}

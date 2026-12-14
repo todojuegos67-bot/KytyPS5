@@ -267,6 +267,7 @@ public:
 	// scheduler submitted before, with the next tick of the one timeline. Off (KYTY_MT unset, the
 	// default) no recorder exists and every path is the one it was.
 	static constexpr uint64_t PendingTick    = uint64_t {1} << 62u;
+	static_assert(PendingTick == PendingTicks::Base);
 	static constexpr size_t   MaxSubmitEntries = 8; // command buffers in one recorded submission
 	struct Recorder {
 		vk::CommandPool                pool = nullptr;
