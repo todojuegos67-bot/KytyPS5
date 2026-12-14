@@ -340,9 +340,12 @@ private:
 		m_heads[b] = m_blocks[b].front().begin;
 	}
 
+	// (commit-barato) El caso malo fuera de linea: End se queda en una comparacion inline (era una funcion aparte, 1 %
+	// del hilo de render en el perfil 20261214-055251-490).
+	[[noreturn]] static void BadRange() { EXIT("invalid range-set address or size\n"); }
 	static uint64_t End(uint64_t address, uint64_t size) {
-		if (size == 0 || size > UINT64_MAX - address) {
-			EXIT("invalid range-set address or size\n");
+		if (size == 0 || size > UINT64_MAX - address) [[unlikely]] {
+			BadRange();
 		}
 		return address + size;
 	}

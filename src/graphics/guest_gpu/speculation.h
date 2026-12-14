@@ -377,6 +377,11 @@ private:
 	// What the normal translation did, and what of it was logged since the result being committed began.
 	Spec::EffectsLog                     m_log;
 	Spec::Effects                        m_effects;
+	// (commit-barato) TSC por comprobacion de CommitSegments ([commit-checks]); items: 0 segmentos, 4 lecturas limpias.
+	static constexpr size_t CheckParts = 9;
+	std::array<uint64_t, CheckParts> m_check_ticks {};
+	std::array<uint64_t, CheckParts> m_check_items {};
+	uint64_t                         m_check_tsc0 = 0, m_check_ns0 = 0;
 	// Outcomes since the last report: command buffers committed whole, partly, not at all; segments and holes
 	// committed; why packets became holes, why speculations or commits stopped.
 	uint64_t m_whole = 0, m_partly = 0, m_none = 0, m_segments = 0, m_holes_run = 0, m_waits_blocked = 0;

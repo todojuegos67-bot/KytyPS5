@@ -1446,29 +1446,39 @@ Speculation::Progress Speculation::CommitSegments(Result& result, CommandProcess
 	}
 	while (result.next < segments) {
 		const auto index = result.next;
+		uint64_t   ck    = __rdtsc(); // (commit-barato) cada comprobacion cronometrada aparte ([commit-checks])
+		const auto lap   = [&](size_t part) {
+			const uint64_t now = __rdtsc();
+			m_check_ticks[part] += now - ck;
+			ck = now;
+		};
 		m_effects.Take(m_log);
+		lap(0);
 		// What the work assumed: nothing registered or released since; the surface metadata it found not cleared not
 		// cleared since; the guest memory it read as no GPU work had written it not written since (the effects
 		// logged since it began); the words it read from a speculation before it in memory now; the waits it found
 		// satisfied satisfied.
 		if (const char* why = Changed(result, index)) return ++m_stop_reasons[why], Progress::Stopped;
+		lap(1);
 		// (corte-limpias, 12-14) The guest memory the worker read on the CPU (descriptors, user data, tables, constants),
 		// hashed again now from the backing: the game's CPU rewrote it after the worker translated (not in the effects
 		// log; a fault-path write is no host write) -> the render thread translates the rest in order (re-translation),
 		// as the in-order path reads it now. Nothing kept (the render thread's own or the verifier's): nothing to do.
 		if (const char* why = CorteLimpias::Check(result.state, index)) return ++m_stop_reasons[why], Progress::Stopped;
+		lap(2);
 		// (envio3) An image the work uses that a sweep found CPU-written since it was handed (logged as host writes by
 		// GpuResourceManager::InvalidateCpuWrittenPages): its upload is the GPU thread's; the rest the normal way.
 		// (spec5: and for the graphics speculation under KYTY_NATIVE_MEMORY, its sweeps logged the same way.)
 		if (((DetachedOn() && Envio3::Mode() != 0) || PageManager::NativeWriteWatch()) && !m_effects.host_writes.Empty())
 			for (const auto& use: state.closed[index].images)
-				if (m_effects.host_writes.Intersects(use.image->info.data.address, use.image->info.data.size))
+				if (m_effects.HostWriteOver(use.image->info.data.address, use.image->info.data.size))
 					return Envio2::Add(Envio3::g_totals.sweep_stops), ++m_stop_reasons["commit: CPU wrote an image (sweep)"],
 					       Progress::Stopped;
 		for (const auto& fact: state.meta_facts)
 			if (!fact.cleared && fact.first <= index && index <= fact.last &&
 			    m_renderer.GetTextureCache().IsMetaCleared(fact.address, fact.slice))
 				return ++m_stop_reasons[ClearedWhy(m_renderer.GetTextureCache().MetaClearOrigin(fact.address))], Progress::Stopped;
+		lap(3);
 		{
 			const auto  from    = index == 0 ? Spec::Counts {} : state.closed[index - 1].end;
 			const auto& to      = state.closed[index].end;
@@ -1477,13 +1487,15 @@ Speculation::Progress Speculation::CommitSegments(Result& result, CommandProcess
 			if (!effects.gpu_writes.Empty() || !effects.host_writes.Empty())
 				for (size_t i = from.clean_reads; i < to.clean_reads; ++i) {
 					const auto& read = state.clean_reads[i];
-					if (effects.gpu_writes.Intersects(read.begin, read.end - read.begin) ||
-					    effects.host_writes.Intersects(read.begin, read.end - read.begin))
+					if (effects.AnyWriteOver(read.begin, read.end - read.begin))
 						return ++m_stop_reasons[WroteWhatItRead(m_log.FirstWriteOver(result.effects_from, read.begin,
 						                                                             read.end - read.begin))],
 						       Progress::Stopped;
 				}
+			lap(4);
+			m_check_items[4] += to.clean_reads - from.clean_reads;
 			// The descriptor sets it binds: none retired since (one may be reused under it).
+			if (from.sets != to.sets)
 			for (const auto retired: effects.retired_sets)
 				if (std::find(state.sets.begin() + static_cast<ptrdiff_t>(from.sets),
 				              state.sets.begin() + static_cast<ptrdiff_t>(to.sets), retired) !=
@@ -1492,7 +1504,7 @@ Speculation::Progress Speculation::CommitSegments(Result& result, CommandProcess
 			if (!effects.gpu_writes.Empty())
 				for (size_t i = from.cpu_copies; i < to.cpu_copies; ++i) {
 					const auto& copy = state.cpu_copies[i];
-					if (effects.gpu_writes.Intersects(copy.begin, copy.end - copy.begin))
+					if (effects.GpuWriteOver(copy.begin, copy.end - copy.begin))
 						return ++m_stop_reasons["commit: GPU work wrote what it copies"], Progress::Stopped;
 				}
 			for (size_t i = from.chain_reads; i < to.chain_reads; ++i) {
@@ -1507,6 +1519,7 @@ Speculation::Progress Speculation::CommitSegments(Result& result, CommandProcess
 				if (!TestWaitRegMemValue(value, wait.reference, wait.mask, wait.function))
 					return ++m_stop_reasons["commit: a wait not satisfied"], Progress::Stopped;
 			}
+			lap(5);
 		}
 		// (corte-anillo, 12-14) Las copias de memoria del juego que la traduccion hizo en su anillo, con los bytes de AHORA
 		// (la CPU del juego las reescribe entre la traduccion del trabajador y la entrega: local/corte-anillo.h). Antes de
@@ -1519,6 +1532,7 @@ Speculation::Progress Speculation::CommitSegments(Result& result, CommandProcess
 			t_ring_refreshed  = ron ? CorteAnillo::Refresh(state.ring_copies, rfrom, rto) : 0;
 			if (rt0 != 0) CorteAnillo::g_ns.fetch_add(NowNs() - rt0, std::memory_order_relaxed);
 		}
+		lap(6);
 		// (par-verifica, solo medida) El segmento que se va a entregar (paso todas las comprobaciones), traducido otra vez
 		// aqui desde el estado que la entrega tiene ahora y comparado. Si esa traduccion registro algo bajo el trabajo (las
 		// epocas), la entrega para como para cualquier registro (Changed): lo grabado nunca usa un bufer fundido.
@@ -1536,6 +1550,7 @@ Speculation::Progress Speculation::CommitSegments(Result& result, CommandProcess
 			if (CurrentEpochs() != verified && Changed(result, index) != nullptr)
 				return ++m_stop_reasons["par-verifica: la verificacion registro bajo el segmento"], Progress::Stopped;
 		}
+		lap(7);
 		const auto prepared = CurrentEpochs();
 		const auto prep_t0  = NowNs(); // (spec5: the report's main-thread split)
 		Before(result, index);
@@ -1558,6 +1573,8 @@ Speculation::Progress Speculation::CommitSegments(Result& result, CommandProcess
 		m_after_ns += NowNs() - after_t0;
 		++m_chunks_committed;
 		result.next = index + 1;
+		lap(8);
+		++m_check_items[0];
 		if (index < result.holes.size()) {
 			const auto run = RunHole(result, cp, index);
 			if (run == HoleRun::Blocked) return result.blocked = index, Progress::Blocked;
@@ -1803,6 +1820,7 @@ void Speculation::Before(Result& result, size_t index) {
 	if (!m_effects.host_writes.Empty())
 		for (size_t i = from.buffer_ranges; i < to.buffer_ranges; ++i) {
 			const auto& range = state.buffer_ranges[i];
+			if (!m_effects.host_write.May(range.begin, range.end - range.begin)) continue; // (commit-barato: nada que cortar)
 			m_effects.host_writes.ForEachIntersection(range.begin, range.end - range.begin, [&](RangeSet::Range written) {
 				buffers.EnsureBufferContents(written.address, written.size);
 			});
@@ -2321,6 +2339,24 @@ void Speculation::Report() {
 		std::printf("\n");
 		m_prep_parts.fill(0);
 		m_prep_items.fill(0);
+	}
+	{ // (commit-barato) La entrega por comprobacion, por fotograma (TSC calibrado con el reloj entre informes).
+		const uint64_t tsc = __rdtsc(), now = NowNs();
+		const double   tpn = m_check_tsc0 != 0 && now > m_check_ns0
+		                         ? static_cast<double>(tsc - m_check_tsc0) / static_cast<double>(now - m_check_ns0)
+		                         : 0.0;
+		m_check_tsc0 = tsc, m_check_ns0 = now;
+		static constexpr const char* names[CheckParts] = {"efectos(Take)", "Changed", "corte-limpias", "barrido+meta",
+		                                                  "lecturas-limpias", "sets+copias+cadena+esperas", "corte-anillo",
+		                                                  "verifica", "Before+envio+After"};
+		if (tpn > 0.0) {
+			std::printf("[commit-checks] entrega por comprobacion, por fotograma (%.1f segmentos):", static_cast<double>(m_check_items[0]) / frames);
+			for (size_t i = 0; i < CheckParts; ++i)
+				std::printf(" %s %.3f ms", names[i], static_cast<double>(m_check_ticks[i]) / tpn / frames / 1e6);
+			std::printf("; lecturas limpias %.1f/fot\n", static_cast<double>(m_check_items[4]) / frames);
+		}
+		m_check_ticks.fill(0);
+		m_check_items.fill(0);
 	}
 	ParCcd::Report(frames); // (par-ccd)
 	m_prepare_ns = m_submit_ns = m_after_ns = m_chunks_committed = 0;

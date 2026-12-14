@@ -716,18 +716,79 @@ struct Effects {
 	RangeSet              gpu_writes, host_writes;
 	std::vector<uint64_t> retired_sets;
 	uint64_t              next = 0; // the log's next entry to take
+	// (commit-barato, 12-14) Filtro EXACTO por exceso de lo escrito (GPU + CPU) desde que empezo la especulacion: caja
+	// [lo, hi) y un bit por granulo de 64 KiB (hash: granulo & mascara). Un rango cuyos granulos no tienen bit no corta
+	// ningun rango escrito -> Intersects daria false sin mirar los dos conjuntos (CommitSegments: ~70 lecturas limpias
+	// por segmento x 2 busquedas binarias = RangeSet::Intersects 5.9 % del hilo de render, perfil 20261214-055251-490).
+	// Con bit (o rango grande) se mira el conjunto como siempre: misma decision.
+	static constexpr unsigned kGranShift = 16, kBits = 1u << 15;
+	static constexpr uint64_t kMaxSpan   = 64; // granulos que se miran por consulta (mas: busqueda exacta)
+	struct Filter {
+		std::array<uint64_t, kBits / 64> bits {};
+		uint64_t lo = UINT64_MAX, hi = 0;
+		bool     any = false, full = false;
+		void Clear() {
+			if (any) bits.fill(0);
+			lo = UINT64_MAX, hi = 0, any = false, full = false;
+		}
+		void Add(uint64_t address, uint64_t size) {
+			if (size == 0) return;
+			const uint64_t end = address + size;
+			lo = std::min(lo, address), hi = std::max(hi, end), any = true;
+			if (full) return;
+			const uint64_t g0 = address >> kGranShift, g1 = (end - 1) >> kGranShift;
+			if (g1 - g0 >= kBits) {
+				bits.fill(~uint64_t {0});
+				full = true;
+				return;
+			}
+			for (uint64_t g = g0; g <= g1; ++g) bits[(g & (kBits - 1)) >> 6] |= uint64_t {1} << (g & 63);
+		}
+		// false: seguro que [address, address + size) no corta nada de lo anadido.
+		[[nodiscard]] bool May(uint64_t address, uint64_t size) const {
+			if (!any || size == 0) return false;
+			const uint64_t end = address + size;
+			if (end <= lo || address >= hi) return false;
+			if (full) return true;
+			const uint64_t g0 = address >> kGranShift, g1 = (end - 1) >> kGranShift;
+			if (g1 - g0 >= kMaxSpan) return true;
+			for (uint64_t g = g0; g <= g1; ++g)
+				if ((bits[(g & (kBits - 1)) >> 6] >> (g & 63)) & 1u) return true;
+			return false;
+		}
+	};
+	Filter any_write, host_write; // (gpu | host) y solo host
 	void                  Clear(uint64_t from) {
 		gpu_writes.Clear();
 		host_writes.Clear();
 		retired_sets.clear();
+		any_write.Clear();
+		host_write.Clear();
 		next = from;
+	}
+	// Exacto: lo mismo que gpu_writes.Intersects || host_writes.Intersects.
+	[[nodiscard]] bool AnyWriteOver(uint64_t address, uint64_t size) const {
+		return any_write.May(address, size) && (gpu_writes.Intersects(address, size) || host_writes.Intersects(address, size));
+	}
+	[[nodiscard]] bool HostWriteOver(uint64_t address, uint64_t size) const {
+		return host_write.May(address, size) && host_writes.Intersects(address, size);
+	}
+	[[nodiscard]] bool GpuWriteOver(uint64_t address, uint64_t size) const {
+		return any_write.May(address, size) && gpu_writes.Intersects(address, size);
 	}
 	void Take(const EffectsLog& log) {
 		for (next = std::max(next, log.base); next < log.base + log.entries.size(); ++next) {
 			const auto& entry = log.entries[next - log.base];
 			switch (entry.kind) {
-				case EffectsLog::Kind::GpuWrite: gpu_writes.Add(entry.address, entry.size); break;
-				case EffectsLog::Kind::HostWrite: host_writes.Add(entry.address, entry.size); break;
+				case EffectsLog::Kind::GpuWrite:
+					gpu_writes.Add(entry.address, entry.size);
+					any_write.Add(entry.address, entry.size);
+					break;
+				case EffectsLog::Kind::HostWrite:
+					host_writes.Add(entry.address, entry.size);
+					any_write.Add(entry.address, entry.size);
+					host_write.Add(entry.address, entry.size);
+					break;
 				case EffectsLog::Kind::RetiredSet: retired_sets.push_back(entry.address); break;
 			}
 		}
