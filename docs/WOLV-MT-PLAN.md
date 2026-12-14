@@ -247,3 +247,17 @@ BufferCache con medida de esperas, (4) bindless por ejecutor; cada paso validado
   tratan un pendiente ya enviado como "sin enviar" (conservador: puede forzar un flush de más).
 - `[mt]` añade `B4b2 ticks_publicados / resueltos / esperas_sin_enviar (debe ser 0)`. Con KYTY_MT=1 la
   autoprueba ya usa `Reserve` y publica.
+
+## 14. B4b-2 paso 2: CommandProcessor y HW::Context por trabajador (hecho en código, KYTY_MT_CP=1)
+
+- Con KYTY_MT=3 + KYTY_MT_SERIAL=1 + KYTY_MT_CP=1 cada trabajador tiene su CommandProcessor (sus
+  HW::Context, UserConfig, Shader, RAM de constantes, flip, contadores DE/CE). Antes del trozo copia el
+  estado del procesador del hilo GPU (`MtCopyStateFrom`), enlaza sus registros a su grabador
+  (`BufferInit`) y, al acabar, lo devuelve; el hilo GPU vuelve a enlazar el suyo.
+- `g_bound_cp` pasa por `BoundCp()`: en un trabajador con CP propio es `thread_local`; en el resto,
+  el global de siempre (sólo lo usa el hilo async, que excluye MT_SERIAL).
+- Sigue en serie (el hilo GPU espera), así que AB/JOURNAL validan que un CP distinto da lo mismo.
+  Coste de la prueba: dos copias de estado por trozo autocontenido (~50-100 KB cada una).
+- Para el paralelo: un trozo autocontenido sólo necesita el estado no-registro (CE RAM, flip, submit id);
+  el siguiente trozo NO autocontenido debe esperar a que el anterior devuelva su estado.
+- `[mt-serial]` añade `B4b2 CP propio=N` (trozos con CP propio).

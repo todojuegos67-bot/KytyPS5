@@ -75,6 +75,8 @@ public:
 	KYTY_CLASS_NO_COPY(CommandProcessor);
 
 	void Reset();
+	// (KYTY_MT_CP=1) Copies every state a slice reads or leaves from another processor.
+	void MtCopyStateFrom(const CommandProcessor& o);
 	void ApplyContextStateOperation(ContextStateOperation operation);
 
 	void            BufferInit();

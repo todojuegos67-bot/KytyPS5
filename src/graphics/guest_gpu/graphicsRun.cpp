@@ -168,6 +168,13 @@ static size_t AsyncBatchMaxValue() {
 // The command processor whose registers the scheduler's command buffer is bound to (renderer
 // mutex): a thread that takes the mutex binds its own first.
 static CommandProcessor* g_bound_cp = nullptr;
+// B4b-2 step 2 (KYTY_MT_CP=1): a translation worker with its own command processor binds its own
+// registers to its own recorder: its bound processor is per thread, never the global above.
+static thread_local bool              t_own_cp   = false;
+static thread_local CommandProcessor* t_bound_cp = nullptr;
+[[nodiscard]] static CommandProcessor*& BoundCp() noexcept {
+	return t_own_cp ? t_bound_cp : g_bound_cp;
+}
 // The renderer mutex while the async thread runs, nothing otherwise.
 class RendererScope {
 public:
@@ -762,6 +769,37 @@ void CommandProcessor::Reset() {
 	std::memset(m_const_ram, 0, sizeof(m_const_ram));
 }
 
+// B4b-2 step 2 (KYTY_MT_CP=1): everything a slice reads or leaves, from one processor to another
+// (a worker's own processor takes the GPU thread's state before a slice and gives it back after).
+// Not the renderer nor the interrupt id (the same for both: graphics queue, 0).
+void CommandProcessor::MtCopyStateFrom(const CommandProcessor& o) {
+	EXIT_IF(&o.m_renderer != &m_renderer || o.m_interrupt_event_id != m_interrupt_event_id);
+	m_ctx                              = o.m_ctx;
+	m_saved_ctx                        = o.m_saved_ctx;
+	m_context_state_pushed             = o.m_context_state_pushed;
+	m_ucfg                             = o.m_ucfg;
+	m_sh_ctx                           = o.m_sh_ctx;
+	m_user_data_marker                 = o.m_user_data_marker;
+	m_index_type_and_size              = o.m_index_type_and_size;
+	m_index_buffer_size                = o.m_index_buffer_size;
+	m_index_base_addr                  = o.m_index_base_addr;
+	m_draw_indirect_args_base_addr     = o.m_draw_indirect_args_base_addr;
+	m_dispatch_indirect_args_base_addr = o.m_dispatch_indirect_args_base_addr;
+	m_num_instances                    = o.m_num_instances;
+	m_num_instances_args               = o.m_num_instances_args;
+	m_start_instance_register          = o.m_start_instance_register;
+	m_de_count                         = o.m_de_count;
+	m_ce_count                         = o.m_ce_count;
+	m_ce_complete                      = o.m_ce_complete;
+	std::memcpy(m_const_ram, o.m_const_ram, sizeof(m_const_ram));
+	m_flip                             = o.m_flip;
+	m_submit_id                        = o.m_submit_id;
+	m_multi_draw_defer                 = o.m_multi_draw_defer;
+	m_multi_draw_deferred              = o.m_multi_draw_deferred;
+	m_synthetic_occlusion_counter      = o.m_synthetic_occlusion_counter;
+	m_predicate_skip                   = o.m_predicate_skip;
+}
+
 void CommandProcessor::ApplyContextStateOperation(ContextStateOperation operation) {
 	switch (operation) {
 		case ContextStateOperation::Clear: m_ctx.Reset(); break;
@@ -791,7 +829,7 @@ void CommandProcessor::BufferInit() {
 		InvalidateReplayBase(m_renderer, RenderStats::IndirectReplayNote::PacketBoundary);
 	}
 	GetScheduler().Begin(m_ctx, m_ucfg, m_sh_ctx);
-	g_bound_cp = this;
+	BoundCp() = this;
 }
 
 void CommandProcessor::BufferFlush() {
@@ -2282,7 +2320,19 @@ namespace MtSerial {
 	};
 	return !commands.empty() && scan(scan, commands.data(), static_cast<uint32_t>(commands.size()), 0);
 }
+// KYTY_MT_CP=1 (B4b-2 step 2): each worker runs the slice on its own CommandProcessor (own
+// HW::Context / UserConfig / Shader bound to its own recorder, own bound processor), taking the GPU
+// thread's processor state before and giving it back after.
+[[nodiscard]] static bool OwnCp() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_MT_CP");
+		return Enabled() && v != nullptr && v[0] == '1';
+	}();
+	return on;
+}
+static std::atomic<uint64_t> g_own_cp_slices {0};
 struct Worker {
+	std::unique_ptr<CommandProcessor> cp; // (KYTY_MT_CP=1; made on the GPU thread at first use)
 	std::mutex                mutex;
 	std::condition_variable   cv;
 	std::function<void()>*    job  = nullptr;
@@ -2312,6 +2362,7 @@ static Worker* Workers(size_t& count) {
 						g_gpu_state        = wk.gpu;
 						g_draw_pipe_thread = false;
 						t_sync_gpu_thread  = true;
+						t_own_cp           = OwnCp();
 					}
 					SetBarrierMergeThread();
 					(*job)();
@@ -2331,13 +2382,30 @@ static Worker* Workers(size_t& count) {
 	count = n;
 	return workers;
 }
-// Runs fn on the next worker; returns once it ran.
-static void Run(std::function<void()> fn) {
+// Runs fn on the next worker; returns once it ran. KYTY_MT_CP=1: on the worker's own processor.
+static void Run(RenderContext& renderer, CommandProcessor& cp, const std::function<void(CommandProcessor&)>& slice) {
 	size_t     count   = 0;
 	Worker*    workers = Workers(count);
 	static size_t next = 0; // (GPU thread only)
 	Worker&    w       = workers[next++ % count];
 	const auto begin   = std::chrono::steady_clock::now();
+	std::function<void()> fn;
+	if (OwnCp()) {
+		if (w.cp == nullptr) {
+			w.cp = std::make_unique<CommandProcessor>(renderer, 0); // (the graphics queue's interrupt id)
+		}
+		CommandProcessor& own = *w.cp;
+		fn = [&] {
+			own.MtCopyStateFrom(cp);
+			own.BufferInit(); // (binds its registers to the scheduler; t_bound_cp = own)
+			slice(own);
+			cp.MtCopyStateFrom(own);
+			t_bound_cp = nullptr;
+		};
+		g_own_cp_slices.fetch_add(1, std::memory_order_relaxed);
+	} else {
+		fn = [&] { slice(cp); };
+	}
 	{
 		std::lock_guard lock(w.mutex);
 		w.gpu  = g_gpu_state;
@@ -2360,13 +2428,17 @@ static void Run(std::function<void()> fn) {
 		const auto jobs = g_jobs.load(std::memory_order_relaxed);
 		std::fprintf(stderr,
 		             "[mt-serial] B4a trabajadores=%zu trozos_en_trabajador=%llu (autocontenidos %llu, en el hilo GPU %llu) "
-		             "media %.1f us por trozo (con el traspaso)\n",
+		             "media %.1f us por trozo (con el traspaso) | B4b2 CP propio=%llu\n",
 		             count, static_cast<unsigned long long>(jobs),
 		             static_cast<unsigned long long>(g_selected.load(std::memory_order_relaxed)),
 		             static_cast<unsigned long long>(g_not_selected.load(std::memory_order_relaxed)),
 		             jobs != 0 ? static_cast<double>(g_ns.load(std::memory_order_relaxed)) / 1000.0 /
 		                             static_cast<double>(jobs)
-		                       : 0.0);
+		                       : 0.0,
+		             static_cast<unsigned long long>(g_own_cp_slices.load(std::memory_order_relaxed)));
+	}
+	if (OwnCp()) {
+		cp.BufferInit(); // (the GPU thread's processor bound again: registers and g_bound_cp)
 	}
 }
 } // namespace MtSerial
@@ -2427,7 +2499,7 @@ bool GuestGpu::Process(Submission& submission) {
 			}
 			const bool journal = MtJournal::Enabled();
 			const bool journal_self = journal && (mt_serial || MtSerial::SelfContained(submission.commands));
-			const auto slice = [&] {
+			const auto slice = [&](CommandProcessor& cp) {
 			if (journal) [[unlikely]] {
 				MtJournal::Begin(submission.journal_seq, journal_self);
 			}
@@ -2461,9 +2533,9 @@ bool GuestGpu::Process(Submission& submission) {
 			}
 			};
 			if (mt_serial) {
-				MtSerial::Run(slice);
+				MtSerial::Run(m_renderer, cp, slice);
 			} else {
-				slice();
+				slice(cp);
 			}
 			const CpuCost::Phase end_phase_("Process::End");
 			RendererScope renderer_scope(m_renderer);
@@ -2914,7 +2986,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		} else if (AsyncThreadEnabled() && !RegisterOnlyPacket(opcode)) {
 			// The other command-processor thread may have bound its registers since.
 			RendererScope renderer_scope(m_renderer);
-			if (g_bound_cp != this) {
+			if (BoundCp() != this) {
 				BufferInit();
 			}
 			packet_dw = handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
@@ -5298,7 +5370,7 @@ void CommandProcessor::AsyncSegmentEnter() {
 		m_renderer.LockRenderer();
 		t_segment_held = true;
 	}
-	if (g_bound_cp != this) {
+	if (BoundCp() != this) {
 		BufferInit();
 	}
 	if (RenderExecutor::QueuedDispatchCount() != 0) {
