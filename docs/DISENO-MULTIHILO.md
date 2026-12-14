@@ -111,3 +111,29 @@ las búsquedas en cachés.
 | Búferes del juego con `VK_EXT_external_memory_host` | **Sí, ya en parte** (`FrameNativo2Import`, `bufferCache.cpp:2394`) | Ojo: NVIDIA rechaza las páginas READONLY. Hace falta la alineación `minImportedHostPointerAlignment`. Vale en las tres marcas si la extensión existe; si no, se mantiene la copia |
 | Texturas (detile a VRAM) | **No** | El formato en mosaico del PS5 exige una conversión. Ya se suben solo los mips de la vista |
 | Readbacks | **No** de base | Los datos son de la GPU y la CPU del juego los lee. Ya van en una cola de transferencia |
+
+## 8. Interfaces que necesita el orquestador (contrato con las ramas kyty-mh-*)
+
+Reglas comunes:
+- **T** = método seguro desde un hilo de traducción: sin cerrojos globales, sin `mprotect` y sin llamadas que creen
+  objetos Vulkan.
+- **M** = método que se difiere a la materialización serial del orquestador, en orden del juego.
+- Todo lo que hace un traductor se apunta en su `EfectosTrozo`: una lista append-only y privada del hilo.
+- Ningún T puede cambiar lo que ve otro traductor del mismo fotograma.
+
+| Rama | T (traductor) | M (materialización) |
+|---|---|---|
+| kyty-mh-buffers (`BufferCache`) | `LookupBuffer(vaddr,size)` → hit (Buffer*, offset, época) o miss, solo lectura, con época de registro estable durante el fotograma | crear o registrar búfer, protección de páginas, `MarkGpuWritten`, readbacks (`BeginGuestReadback`), recolección de basura |
+| kyty-mh-texturas (`TextureCache`) | `LookupImageView(T#)` → vista existente + época, o miss | crear imagen o vista, `Upload*`/`Download*`, transiciones de layout, sincronización de páginas |
+| kyty-mh-pipelines | `FindPipeline(key)` sin cerrojo (hit) o miss con clave; catálogo de tabla congelado por fotograma; `VkCommandBuffer` secundario y subanillo de subida por hilo | compilar o crear el pipeline del miss (o pipeline de espera ya existente), publicar el catálogo nuevo |
+| kyty-mh-copias | `CanReadGuestDirect(vaddr,size)` → puntero BDA importado o «copia necesaria»; `RingCopy` en el subanillo del hilo | importar arenas (`FrameNativo2Import`), cambios de propiedad RAM/VRAM |
+
+Cuando un traductor recibe un miss:
+- apunta la petición M;
+- corta su trozo en ese draw;
+- el resto del trozo se traduce tras la materialización.
+
+No hay especulación: nada se traduce con un dato supuesto.
+
+Verificador `KYTY_MT_VERIFICA=1`: traduce cada trozo también en serie y compara, a 0 diferencias, los bytes de
+push/bloques, las claves de pipeline y la lista de efectos.
