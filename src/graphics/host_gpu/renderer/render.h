@@ -257,6 +257,7 @@ public:
 	void SyncWrittenBindlessEntries();
 	// E3: settle entries no draw has asked for yet, within the per-submission budget.
 	void SettleBindlessHeaps();
+	void SettleWrittenBindlessKeys();
 	bool ResolveBindlessKey(BindlessTable::Heap& heap, uint32_t key);
 	bool FeedbackBytesSpent(uint64_t frame);
 	bool FeedbackResolve(BindlessTable::Heap& heap, uint32_t key, uint64_t frame);
