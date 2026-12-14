@@ -1,0 +1,81 @@
+# Wolverine: emulador multihilo propio (KYTY_MT) — plan
+
+Rama `wolv-mt` (desde `wolv-base-v2` 285853eb). Se reutiliza la traducción PM4 paralela del port de
+Demon's Souls (rama `tj/tirones-gpu`, cabeza f7bd7154; diseño en `docs/PARALLEL-TRANSLATION.md` y
+`docs/PLAN-NATIVO-MT.md` de esa rama). Las dos ramas NO comparten historia (no hay merge-base): todo se
+porta a mano, pieza a pieza, cada una detrás de su interruptor y apagada por defecto. Código GPL, se
+conservan los avisos.
+
+## 0. Lo que enseñó Demon's Souls (datos de su doc, no de Wolverine)
+
+- Granularidad buena = un DCB entero (o un bloque de 128 draws), no un draw: el reparto por draw de
+  sept. (0,3–1 µs de traspaso por 1–5 µs de trabajo) perdía.
+- 1 trabajador nunca gana (misma traducción + coste de entrega): la ganancia sale de N trabajadores.
+- El estado de entrada de cada DCB no se puede adivinar (4 % de aciertos): hace falta el "state pass"
+  (un hilo que sólo aplica los paquetes que cambian estado y da a cada DCB su estado exacto de entrada).
+- Lo que mató el modo 4 en DS: (1) preparación de recursos (subidas, BDA, estado de imagen, LRU) hecha
+  en el hilo GPU al entregar; (2) "huecos" (dispatch rechazados, targets borrados, set validation);
+  (3) contabilidad por segmento. Resultado DS: -15 % con 8 trabajadores. Wolverine debe empezar por
+  arreglar (1) desde el diseño, no al final.
+- Errores reales encontrados con 8 hilos (todos a evitar desde el principio): descriptor sets escritos
+  vía flujo diferido y ligados antes; transición omitida con estado por subrecurso; reciclaje de
+  resultados (R.previous = R); roles de "prueba" compartidos entre trabajadores; marcas GPU de una
+  especulación que no llegaban al registro de la otra (crash 0x9a44c8, f7bd7154).
+
+## 1. Mapa de componentes DS → Wolverine
+
+| Componente DS (f7bd7154) | Contraparte en Wolverine (wolv-base-v2) | Diferencia que importa |
+|---|---|---|
+| `CommandScheduler` (commandScheduler.cpp/.h): un búfer abierto `m_command`, `Recorder` por hilo, `SubmitRecorded`, `PendingTick`, carry corte-lote | `src/graphics/host_gpu/renderer/commandScheduler.cpp/.h`: un búfer abierto, **hilo de grabación propio** (`EnableRecordingThread`, lambdas en chunks de 256 KiB, `Record/Stash/DrainRecording`), hilo de cola (`EnableAsyncSubmit`), temporizador GPU por búfer | En Wolverine el productor no graba Vulkan: encola lambdas. Un grabador de trabajador debe grabar **directo** (no por ese hilo) y su entrega debe ir **por el mismo camino** que `Submit` para que los ticks salgan en orden. Hecho en fase 1. |
+| `vulkan-recording.cpp/.h` + `LocalVulkanRecording` (flujos por productor, `own_thread`) | El hilo de grabación de arriba (patrón IDXTRI d9958e28) | No se porta: Wolverine ya tiene su flujo; los grabadores de trabajador lo evitan. |
+| `speculation.cpp/.h`, `speculation-state.h` (State, diario de escrituras CP, huecos, EffectsLog, Result, Translator, EBR) | No existe. Lo más cercano: `drawPipe.cpp/.h` (KYTY_DRAW_PIPE: etapa A decodifica, etapa B dibuja en orden con copia de registros) y el hilo async-compute (KYTY_ASYNC_THREAD, `QueueDispatchDirect`, `CommitQueuedDispatches` bajo el mutex) | Fase 2–3. El "Packet" de drawPipe (copia de HW::Context/UserConfig + programas preparados) es la base natural del estado de entrada por DCB. |
+| `par-render.h`, `par2.h`, `corte*.h` (KYTY_CORTE / CORTE_PAR / CORTE_ACB / CORTE_LOTE / PAR2) | Nada. Puntos de enganche: `graphicsRun.cpp` (cola por submission, `IsGpuThread`, roles 0/1), `pm4Handlers.cpp` (WAIT_REG_MEM, RELEASE_MEM, DMA_DATA) | Se portan como política encima de la fase 2, no antes. |
+| `GuestGpu::ParPush / Enqueue` (empuje de DCB a trabajadores al llegar el Submit del juego) | `graphicsRun.cpp`: cola de submissions del juego, consumida por el hilo GPU (y el async para cómputo) | Fase 2: enganche en el encolado (el juego ya escribió todo lo de CPU antes del Submit, dato DS §7). |
+| BufferCache DS (sin cerrojo, SlotVector→bloques estables, épocas atómicas, `NoteSpeculativeWrite`) | `cache/bufferCache.cpp/.h` (9,5 k líneas): ya tiene varios mutex finos (`m_dirty_ranges_mutex` shared, `m_gpu_write_state_mutex`, `m_snapshot_mutex`, `m_srt_early_mutex`), `UnregisterEpoch`, KYTY_UPLOAD_BATCH, KYTY_UPLOAD_WORKER | Mejor punto de partida que DS. Falta: estructura de slots estable (sin realojar) y retiro diferido por "paquete en curso". |
+| TextureCache DS (spinlock + slots sin cerrojo, estado por subrecurso con spinlock por imagen) | `cache/textureCache.cpp/.h`: `TrackingSpinLock m_lock` | Mismo problema que DS: LRU, slots y estado de barrera fuera del cerrojo. Se porta el spinlock por imagen de DS. |
+| `RenderContext::GetMutex` (recursivo, global) | `renderContext.h` `Common::Mutex m_mutex`, tomado por GPU y async-compute alrededor del renderer | Igual que DS: es un cerrojo global; los trabajadores NO deben tomarlo (DS lo quitó en M2). |
+| Etiquetas / esperas (WAIT_REG_MEM, EOP, `label-pages.h`, `etiq-lote.h`) | `graphicsRun.h` "label writes recorded but not yet visible", `sync.cpp` (`TriggerEopEventAtEndOfPipe` → `DeferPriorityOperation`) | Fase 3: las esperas son huecos/límites de segmento; ninguna espera en un trabajador (refusal). |
+| Cómputo asíncrono (KYTY_CORTE_ACB, colas de cómputo en trabajadores) | KYTY_ASYNC_THREAD / KYTY_SYNC_TOGGLE_MODE=async (un hilo CP de cómputo, lane del mismo scheduler) | Wolverine ya tiene el hilo; en fase 4 sus ACB pasan a grabadores (lo que DS hizo tarde y le costó el crash 0x9a44c8). |
+| `RenderExecutor` por rol (tablas/XPR, `ResolvePendingTicks`) | `render.h` `RenderExecutor` (descriptors.cpp, bindlessTable.cpp, pipelineCache.cpp) | Wolverine no tiene modo tabla XPR; el ejecutor por trabajador tiene que separar el caché de programas (hay ya un caché de programas por hilo para async). |
+| `StreamBuffer::ResolvePendingTicks` | `cache/streamBuffer.cpp` | Fase 2: lo que se cerca con un tick pendiente recibe el real al entregar. |
+| `device-fault.h` (VK_EXT_device_fault) | No portado | Fase 2 (diagnóstico de device lost con N hilos, todas las marcas). |
+
+## 2. Orden de trabajo y verificación de cada paso
+
+Regla: cada paso se sube sólo cuando apagado es idéntico al código de antes (mismo camino, revisado
+línea a línea) y encendido tiene su propia comprobación en el log. Nada se da por bueno sin 0
+diferencias. Todos los fabricantes (sólo Vulkan estándar). No se reduce el RT. Cero parpadeos.
+
+| Fase | Qué | Interruptor | Verificación |
+|---|---|---|---|
+| **0** | Este plan | – | – |
+| **1 (hecha)** | Grabadores por hilo + línea de tiempo de entrega en orden (CommandScheduler) | `KYTY_MT=1` | Autoprueba en el propio juego: línea `[mt]` cada 5 s; deben salir `orden MAL=0`, `redirect MAL=0`, `rechazo MAL=0`, y `submitted` subiendo. Imagen idéntica (el búfer grabado está vacío). |
+| 2 | Traducir un DCB completo en un grabador, en el MISMO hilo GPU (sin paralelismo aún): ejecutor/caché por grabador, `ResolvePendingTicks` (stream buffers, retiros diferidos), DeferOperation/DeferRelease por grabador, descriptor sets escritos directo | `KYTY_MT=2` | Modo verificación: el DCB se traduce dos veces (grabador y normal) y se compara la secuencia de comandos Vulkan registrada (hash por comando); `[mt] verify diff=0`. Ventanas A/B en la misma partida (alternar cada N s entre 0 y 2, sitio fijo de medida en Rendimiento) con FPS/frametime por ventana. |
+| 3 | State pass + N trabajadores por DCB (luego por bloques de 128 draws), esperas como límite de segmento, registro de efectos global (todas las colas) desde el primer día | `KYTY_MT=3`, `KYTY_MT_THREADS=N` | Igual que 2 + contador de huecos por causa + "otro estado de entrada" = 0. |
+| 4 | Preparación de recursos en el trabajador (subidas/BDA/estado de imagen thread-safe) y ACB de cómputo en grabadores | `KYTY_MT=4` | A/B + verify; picos de fotograma no peores (si suben, se descarta). |
+
+## 3. Qué da cada fase
+
+- Fase 1 sola: **0 FPS** (es la base). Con `KYTY_MT=1` sólo añade un vkQueueSubmit vacío cada 64
+  flushes del hilo GPU (coste despreciable) para probar la línea de tiempo en el juego real.
+- Fase 2: tampoco da FPS (mismo hilo) — da la prueba a 0 diferencias de que un DCB grabado fuera del
+  búfer principal es idéntico. Es la condición para la fase 3.
+- Fase 3: aquí aparece la ganancia del hilo de render (en DS, con preparación aún en el hilo GPU, se
+  perdía un 15 %; por eso la fase 4 va pegada).
+- Fase 4: la ganancia real. No hay cifra fiable hasta medir el desglose del hilo de render de
+  Wolverine (`KYTY_FPS_LOG`/perfil) — no se inventa.
+
+## 4. Fase 1: lo portado (DS f7bd7154 → wolv-mt)
+
+- `commandScheduler.h/.cpp` DS `Recorder`, `CreateRecorder`, `DestroyRecorder`, `SetThreadRecorder`,
+  `ThreadRecorder`, `BeginRecording`, `EndRecording`, `SubmitRecorded`, `DiscardRecorded`, `PendingTick`,
+  redirección por `t_recorder` en Begin/Current/Active/CurrentTick/EndRendering, rechazo en
+  Submit/Flush/FlushAndWait/Finish/Wait(propio)/DeferOperation/DeferPriorityOperation
+  → `src/graphics/host_gpu/renderer/commandScheduler.h/.cpp` de Wolverine.
+- Diferencias: sin excepciones (Wolverine compila clang/GCC con `-fno-exceptions`): un rechazo marca
+  `Recorder::refused` y la llamada no hace nada; `SubmitRecorded` no usa el carry de corte-lote; entrega
+  por el camino de Wolverine (hilo de grabación / hilo de cola / directo); `Threaded()` es falso en un
+  hilo con grabador; `Record/RecordRaw/Stash` rechazan ahí; `DeferRelease` (sólo Wolverine) también.
+- `render.h`/`context.cpp`: `CommandBuffer::m_direct` (el búfer del grabador siempre graba directo).
+- Camino rápido: con `KYTY_MT` apagado no se crea ningún grabador; cada redirección es una lectura de
+  un atómico estático a 0 (`s_recorders`) y sigue el camino de siempre.

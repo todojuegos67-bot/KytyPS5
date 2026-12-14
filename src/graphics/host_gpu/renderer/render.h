@@ -180,6 +180,8 @@ private:
 	CommandScheduler&   m_scheduler;
 	// Begun and not submitted yet; m_buffer is its handle when not recorded on a thread.
 	bool                m_open            = false;
+	// (KYTY_MT) A recorder's buffer (CommandScheduler::Recorder): always recorded directly.
+	bool                m_direct          = false;
 	vk::CommandBuffer   m_buffer          = nullptr;
 	uint32_t            m_debug_op        = 0;
 	uint64_t            m_debug_submit_id = 0;

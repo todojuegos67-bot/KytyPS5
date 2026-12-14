@@ -28,7 +28,7 @@ bool CommandBuffer::IsInvalid() const {
 
 vk::CommandBuffer CommandBuffer::Handle() const {
 	EXIT_IF(IsInvalid());
-	if (m_scheduler.Threaded()) {
+	if (!m_direct && m_scheduler.Threaded()) {
 		// Recording directly: the recording thread must have run everything queued first.
 		return m_scheduler.DrainRecording();
 	}
@@ -37,7 +37,7 @@ vk::CommandBuffer CommandBuffer::Handle() const {
 
 CommandRecorder CommandBuffer::Recorder() const {
 	EXIT_IF(IsInvalid());
-	return m_scheduler.Threaded() ? CommandRecorder(m_scheduler, nullptr) : CommandRecorder(m_buffer);
+	return !m_direct && m_scheduler.Threaded() ? CommandRecorder(m_scheduler, nullptr) : CommandRecorder(m_buffer);
 }
 
 void CommandBuffer::Begin() {
@@ -54,7 +54,7 @@ void CommandBuffer::Begin() {
 
 void CommandBuffer::End() const {
 	EndRendering();
-	if (m_scheduler.Threaded()) {
+	if (!m_direct && m_scheduler.Threaded()) {
 		// The recording thread ends it before submitting (CommandScheduler::Submit).
 		return;
 	}

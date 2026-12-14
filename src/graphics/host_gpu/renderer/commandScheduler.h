@@ -7,6 +7,8 @@
 #include "graphics/host_gpu/renderer/render.h"
 
 #include <source_location>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -23,6 +25,12 @@
 #include <vector>
 
 namespace Libs::Graphics {
+
+// (KYTY_MT) Counters of the [mt] line (CommandScheduler::g_mt).
+struct CommandSchedulerMtStats {
+	std::atomic<uint64_t> recorders {0}, recorded {0}, submitted {0}, submissions {0}, discarded {0}, refused {0},
+	    order_ok {0}, order_bad {0}, redirect_ok {0}, redirect_bad {0}, refusal_ok {0}, refusal_bad {0}, buffers {0};
+};
 
 class CommandScheduler {
 public:
@@ -111,11 +119,13 @@ public:
 	// Enable before the first command buffer.
 	void EnableRecordingThread();
 	// The current command buffer's commands go through the recording thread.
-	[[nodiscard]] bool Threaded() const noexcept { return m_threaded; }
+	// (KYTY_MT) A thread with a recorder records directly into its own buffers: never threaded there.
+	[[nodiscard]] bool Threaded() const noexcept { return m_threaded && !OnRecorderThread(); }
 	// Queues fn(vk::CommandBuffer) for the recording thread (threaded only). Captures must be
 	// values; arrays go through Stash().
 	template <typename F>
 	void Record(F&& fn) {
+		if (OnRecorderThread() && RefuseOnRecorder("Record")) [[unlikely]] return; // (KYTY_MT) never reached: not threaded there
 		if (m_upload_batch_open && !m_upload_batch_recording) {
 			FlushUploadBatch();
 		}
@@ -153,6 +163,7 @@ public:
 	}
 	template <typename F>
 	void RecordRaw(F&& fn) {
+		if (OnRecorderThread() && RefuseOnRecorder("RecordRaw")) [[unlikely]] return;
 		using Command = TypedCommand<std::decay_t<F>>;
 		void* memory  = Allocate(sizeof(Command), alignof(Command));
 		auto* command = new (memory) Command(std::forward<F>(fn));
@@ -175,6 +186,7 @@ public:
 		if (data == nullptr || count == 0) {
 			return nullptr;
 		}
+		if (OnRecorderThread() && RefuseOnRecorder("Stash")) [[unlikely]] return nullptr;
 		auto* copy = static_cast<T*>(Allocate(sizeof(T) * count, alignof(T)));
 		std::memcpy(static_cast<void*>(copy), data, sizeof(T) * count);
 		return copy;
@@ -194,10 +206,17 @@ public:
 	// VkCommandBuffer itself is only known on that thread. A new one has nothing bound.
 	[[nodiscard]] uint64_t CommandSerial() const noexcept { return m_command_serial; }
 
-	[[nodiscard]] bool Active() const noexcept { return m_command.m_registers != nullptr; }
+	[[nodiscard]] bool Active() const noexcept {
+		if (OnRecorderThread()) [[unlikely]] return RecorderActive();
+		return m_command.m_registers != nullptr;
+	}
 	void                           CheckActive() const;
 	CommandBuffer&                 Current();
-	[[nodiscard]] uint64_t         CurrentTick() const noexcept { return m_master.CurrentTick(); }
+	// (KYTY_MT) On a thread with a recorder: its pending tick (PendingTick and up), which no GPU completion reaches.
+	[[nodiscard]] uint64_t         CurrentTick() const noexcept {
+		if (OnRecorderThread()) [[unlikely]] return RecorderPendingTick();
+		return m_master.CurrentTick();
+	}
 	// The last tick whose submission reached vkQueueSubmit (v314): a wait on it from another queue
 	// depends on no further CPU progress.
 	[[nodiscard]] uint64_t VkSubmittedTick() const noexcept {
@@ -223,7 +242,67 @@ public:
 		m_after_submit = std::move(hook);
 	}
 
+	// ---------------------------------------------------------------------------------------------
+	// KYTY_MT=1 (docs/WOLV-MT-PLAN.md, phase 1; ported by hand from the Demon's Souls port's
+	// CommandScheduler::Recorder / SubmitRecorded, branch tj/tirones-gpu f7bd7154): per-thread
+	// recording and an in-order submit timeline. A worker thread makes a Recorder current
+	// (SetThreadRecorder); while it is, that thread's Begin / Current / Active / CurrentTick /
+	// EndRendering / Threaded use the recorder's own command pool and buffer, recorded directly (never
+	// through the recording thread). Calls that would submit or wait for the recorder's own work are
+	// refused: the call does nothing and the recorder is marked (Recorder::refused) so its owner
+	// discards it (no exceptions: clang/GCC builds have them off). The thread that owns the scheduler
+	// later submits the recorded buffers in guest order (SubmitRecorded): after everything this
+	// scheduler submitted before, with the next tick of the one timeline. Off (KYTY_MT unset, the
+	// default) no recorder exists and every path is the one it was.
+	static constexpr uint64_t PendingTick    = uint64_t {1} << 62u;
+	static constexpr size_t   MaxSubmitEntries = 8; // command buffers in one recorded submission
+	struct Recorder {
+		vk::CommandPool                pool = nullptr;
+		std::unique_ptr<CommandBuffer> command;
+		size_t                         open = SIZE_MAX; // the buffer `command` records into
+		// Each buffer and the tick of its last submission (UINT64_MAX: being recorded or recorded, not submitted).
+		std::vector<std::pair<vk::CommandBuffer, uint64_t>> buffers;
+		std::vector<size_t>                                 recorded; // indices into buffers, ended, in order
+		// What its translation fences (CurrentTick): PendingTick and up, one value per recorder in flight.
+		uint64_t    pending_tick = PendingTick;
+		// The first refused call (Submit, Wait on its own work, DeferOperation, ...): discard, never submit.
+		const char* refused = nullptr;
+	};
+	// Whether KYTY_MT=1 (read once).
+	[[nodiscard]] static bool MtEnabled() noexcept;
+	[[nodiscard]] std::unique_ptr<Recorder> CreateRecorder();
+	void                                    DestroyRecorder(std::unique_ptr<Recorder> recorder);
+	static void                             SetThreadRecorder(Recorder* recorder) noexcept;
+	[[nodiscard]] static Recorder*          ThreadRecorder() noexcept { return t_recorder; }
+	// Begins a command buffer bound to these registers / ends the open one (kept for SubmitRecorded).
+	void BeginRecording(Recorder& recorder, HW::Context& registers, HW::UserConfig& user_config, HW::Shader& shaders);
+	void EndRecording(Recorder& recorder);
+	// Owner thread only. Submits this scheduler's open buffer (its commands come first), then the
+	// first `count` recorded buffers, in order, in one submission with the next tick; returns that
+	// tick (0: nothing recorded). The open buffer is begun again after them. A refused recorder is
+	// never submitted (EXIT).
+	uint64_t SubmitRecorded(Recorder& recorder, size_t count);
+	// Drops what was recorded (never submitted): the buffers are free again.
+	void DiscardRecorded(Recorder& recorder);
+	// Counters of the [mt] line.
+	static inline CommandSchedulerMtStats g_mt;
+
 private:
+	static inline thread_local Recorder* t_recorder = nullptr;
+	static inline std::atomic<uint32_t>  s_recorders {0}; // live recorders made current anywhere (0: fast path)
+	[[nodiscard]] static bool OnRecorderThread() noexcept {
+		return s_recorders.load(std::memory_order_relaxed) != 0 && t_recorder != nullptr;
+	}
+	[[nodiscard]] static bool     RecorderActive() noexcept;
+	[[nodiscard]] static uint64_t RecorderPendingTick() noexcept { return t_recorder->pending_tick; }
+	// Marks the thread's recorder refused (true: the caller must do nothing).
+	static bool RefuseOnRecorder(const char* what) noexcept;
+	// KYTY_MT=1 self-test of the timeline (commandScheduler.cpp, MtSelfTest).
+	struct MtSelfTest;
+	std::unique_ptr<MtSelfTest> m_mt;
+	void MtAfterFlush();
+	void MtStop();
+
 	std::atomic<uint64_t>        m_vk_submitted_tick {0};
 	BeforeSubmitFn               m_before_submit      = nullptr;
 	void*                        m_before_submit_user = nullptr;
@@ -273,6 +352,9 @@ private:
 		uint32_t          debug_arg3   = 0;
 		uint64_t          debug_arg4   = 0;
 		uint64_t          upload_reads = 0; // KYTY_UPLOAD_WORKER: reads queued before this submit
+		// (KYTY_MT) Recorded buffers submitted after `buffer` in the same vkQueueSubmit (SubmitRecorded).
+		std::array<vk::CommandBuffer, MaxSubmitEntries> extra {};
+		uint32_t                                        extra_count = 0;
 	};
 
 	struct RecordedCommand {

@@ -18,6 +18,8 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
@@ -465,6 +467,9 @@ CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graph
       m_command_pool(graphics, m_master), m_command(*this),
       m_priority_thread([this](std::stop_token stop) { PriorityOperationsThread(stop); }) {
 	OpLatencyStart(this, m_graphics.device, m_master.Handle()); // KYTY_QUEUE_STATS only
+	if (MtEnabled()) {
+		m_mt = std::make_unique<MtSelfTest>(); // (KYTY_MT=1; its worker starts on the GPU thread's first flush)
+	}
 }
 
 CommandScheduler::~CommandScheduler() {
@@ -502,6 +507,7 @@ void CommandScheduler::Shutdown() {
 		}
 		m_operation_state = OperationState::Draining;
 	}
+	MtStop(); // (KYTY_MT) its worker and recorder go before the last submission
 	if (!m_command.IsInvalid()) {
 		Submit();
 	}
@@ -528,6 +534,10 @@ void CommandScheduler::Shutdown() {
 
 void CommandScheduler::Begin(HW::Context& registers, HW::UserConfig& user_config,
                              HW::Shader& shaders) {
+	if (OnRecorderThread()) [[unlikely]] {
+		BeginRecording(*t_recorder, registers, user_config, shaders);
+		return;
+	}
 	{
 		std::lock_guard lock(m_operation_mutex);
 		EXIT_IF(m_operation_state != OperationState::Open);
@@ -544,6 +554,12 @@ void CommandScheduler::BeginRendering(const RenderState& state) {
 }
 
 void CommandScheduler::EndRendering(std::source_location site) {
+	if (OnRecorderThread()) [[unlikely]] {
+		if (t_recorder->command->m_registers != nullptr && !t_recorder->command->IsInvalid()) {
+			t_recorder->command->EndRendering(site);
+		}
+		return;
+	}
 	if (Active() && !m_command.IsInvalid()) {
 		const CpuCost::Phase cpu_phase_("Scheduler::EndRendering");
 		Current().EndRendering(site);
@@ -567,12 +583,14 @@ static void DefaultSubmitReason(const char* reason) {
 }
 
 void CommandScheduler::Flush() {
+	if (OnRecorderThread() && RefuseOnRecorder("Flush")) [[unlikely]] return;
 	SubmitInfo submit;
 	Flush(submit);
 }
 
 void CommandScheduler::CompleteReleaseMemWrite() {
 	constexpr uint32_t WritesPerSubmission = 32;
+	if (OnRecorderThread()) [[unlikely]] return; // (KYTY_MT: a recorder has no flush points; its owner submits)
 	if (++m_recorded_release_mem_writes < WritesPerSubmission) {
 		return;
 	}
@@ -589,6 +607,7 @@ void CommandScheduler::CompleteReleaseMemInterrupt() {
 	// larger) submission's tick completes, same as before, just a handful of RELEASE_MEM events
 	// later instead of immediately.
 	constexpr uint32_t InterruptsPerSubmission = 8;
+	if (OnRecorderThread()) [[unlikely]] return;
 	if (++m_recorded_release_mem_interrupts < InterruptsPerSubmission) {
 		return;
 	}
@@ -598,6 +617,7 @@ void CommandScheduler::CompleteReleaseMemInterrupt() {
 }
 
 void CommandScheduler::CompleteDraw() {
+	if (OnRecorderThread()) [[unlikely]] return;
 	// Toggle mode "flush4" (v317): a submit every 4 draws instead of KYTY_DRAW_FLUSH_INTERVAL's 16 in
 	// the on windows, so the work a game thread then waits for reaches the GPU sooner.
 	if (Common::FloorStats::Enabled()) {
@@ -613,6 +633,7 @@ void CommandScheduler::CompleteDraw() {
 }
 
 void CommandScheduler::Flush(SubmitInfo& submit) {
+	if (OnRecorderThread() && RefuseOnRecorder("Flush")) [[unlikely]] return;
 	if (Common::FloorStats::Enabled()) {
 		auto& floor = Common::FloorStats::Get();
 		Common::FloorStats::Add(floor.cmd_buffers, 1);
@@ -629,10 +650,12 @@ void CommandScheduler::Flush(SubmitInfo& submit) {
 		}
 	}
 	Submit(submit);
+	if (m_mt != nullptr) [[unlikely]] MtAfterFlush(); // (KYTY_MT=1 self-test; the open buffer is closed here)
 	BeginNext();
 }
 
 void CommandScheduler::FlushAndWait() {
+	if (OnRecorderThread() && RefuseOnRecorder("FlushAndWait")) [[unlikely]] return;
 	KYTY_PROFILER_FUNCTION();
 	DefaultSubmitReason("flush and wait");
 	const auto tick = Submit();
@@ -641,6 +664,7 @@ void CommandScheduler::FlushAndWait() {
 }
 
 void CommandScheduler::Finish() {
+	if (OnRecorderThread() && RefuseOnRecorder("Finish")) [[unlikely]] return;
 	KYTY_PROFILER_FUNCTION();
 	CheckActive();
 	const CpuCost::Phase cpu_phase_("Scheduler::Finish");
@@ -703,6 +727,15 @@ void RecordWait(double seconds, bool drained) {
 } // namespace
 
 void CommandScheduler::Wait(uint64_t tick) {
+	if (OnRecorderThread()) [[unlikely]] {
+		// (KYTY_MT) A recorder's own work is not submitted: waiting for it would never end.
+		if (tick >= PendingTick) {
+			(void)RefuseOnRecorder("Wait");
+			return;
+		}
+		m_master.Wait(tick);
+		return;
+	}
 	KYTY_PROFILER_FUNCTION();
 	const CpuCost::Phase cpu_phase_("Scheduler::Wait");
 	EXIT_IF(tick > CurrentTick());
@@ -757,6 +790,7 @@ void CommandScheduler::Wait(uint64_t tick) {
 }
 
 void CommandScheduler::PopPendingOperations() {
+	if (OnRecorderThread()) [[unlikely]] return; // (the owning thread retires them)
 	const CpuCost::Phase cpu_phase_("PopPendingOperations");
 	// Read the GPU's progress (a driver call, ~1 us, once per draw and dispatch before) only when
 	// an operation waits for a tick not known to be done.
@@ -847,11 +881,14 @@ void CommandScheduler::PopPendingOperations() {
 }
 
 void CommandScheduler::DeferOperation(Common::UniqueFunction<void>&& operation) {
+	if (OnRecorderThread() && RefuseOnRecorder("DeferOperation")) [[unlikely]] return;
 	CheckActive();
 	DeferRelease(std::move(operation));
 }
 
 void CommandScheduler::DeferRelease(Common::UniqueFunction<void>&& operation) {
+	// (KYTY_MT phase 1) Its tick would be the recorder's pending one: refused until phase 2 resolves them.
+	if (OnRecorderThread() && RefuseOnRecorder("DeferRelease")) [[unlikely]] return;
 	EXIT_IF(!operation);
 	std::unique_lock lock(m_operation_mutex);
 	if (m_operation_state == OperationState::Open) {
@@ -870,6 +907,7 @@ void CommandScheduler::DeferRelease(Common::UniqueFunction<void>&& operation) {
 }
 
 void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& operation) {
+	if (OnRecorderThread() && RefuseOnRecorder("DeferPriorityOperation")) [[unlikely]] return;
 	CheckActive();
 	EXIT_IF(!operation);
 	std::unique_lock lock(m_operation_mutex);
@@ -988,6 +1026,7 @@ void CommandScheduler::CheckActive() const {
 
 CommandBuffer& CommandScheduler::Current() {
 	CheckActive();
+	if (OnRecorderThread()) [[unlikely]] return *t_recorder->command;
 	return m_command;
 }
 
@@ -1019,6 +1058,7 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 }
 
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
+	if (OnRecorderThread() && RefuseOnRecorder("Submit")) [[unlikely]] return 0;
 	KYTY_PROFILER_FUNCTION();
 	const CpuCost::Phase cpu_phase_("Scheduler::Submit"); // the hand-off of a finished command buffer
 	EXIT_IF(m_command.IsInvalid());
@@ -1188,8 +1228,14 @@ void CommandScheduler::QueueSubmit(SubmitJob& job) {
 		submit_info.waitSemaphoreCount   = submit.num_wait_semaphores;
 		submit_info.pWaitSemaphores      = submit.wait_semaphores.data();
 		submit_info.pWaitDstStageMask    = submit.wait_stages.data();
-		submit_info.commandBufferCount   = 1;
-		submit_info.pCommandBuffers      = &job.buffer;
+		// (KYTY_MT) A recorded submission: its buffers after the first, in order.
+		std::array<vk::CommandBuffer, MaxSubmitEntries + 1> buffers {};
+		buffers[0] = job.buffer;
+		for (uint32_t i = 0; i < job.extra_count; i++) {
+			buffers[i + 1] = job.extra[i];
+		}
+		submit_info.commandBufferCount   = 1 + job.extra_count;
+		submit_info.pCommandBuffers      = buffers.data();
 		submit_info.signalSemaphoreCount = submit.num_signal_semaphores;
 		submit_info.pSignalSemaphores    = submit.signal_semaphores.data();
 
@@ -1319,6 +1365,7 @@ void CommandScheduler::DispatchChunk() {
 }
 
 vk::CommandBuffer CommandScheduler::DrainRecording() {
+	if (OnRecorderThread()) [[unlikely]] return t_recorder->command->m_buffer; // (KYTY_MT: recorded directly)
 	m_compute_state_serial++; // whoever asked records directly: the compute bind point may change
 	if (!m_threaded) {
 		return m_command.m_buffer;
@@ -1443,6 +1490,324 @@ void CommandScheduler::StopRecordingThread() {
 	m_record_thread.join();
 	LOGF("Recording thread: %" PRIu64 " chunks, %" PRIu64 " drains\n", m_chunks_dispatched,
 	     m_drains);
+}
+
+// =================================================================================================
+// KYTY_MT=1, phase 1 (docs/WOLV-MT-PLAN.md): per-thread recorders and the in-order submit timeline.
+// Ported by hand from the Demon's Souls port (KytyPS5 branch tj/tirones-gpu, f7bd7154,
+// src/graphics/host_gpu/renderer/commandScheduler.cpp: Recorder, BeginRecording, EndRecording,
+// SubmitRecorded, DiscardRecorded); the two branches share no history. Differences: no exceptions
+// (a refused call marks the recorder), recorders always record directly (Wolverine's recording
+// thread stays the owner's), the recorded submission goes through the owner's own submit path
+// (recording thread, queue thread or direct) so the timeline stays in tick order, no corte-lote carry.
+// =================================================================================================
+
+bool CommandScheduler::MtEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* v = std::getenv("KYTY_MT");
+		return v != nullptr && v[0] == '1';
+	}();
+	return enabled;
+}
+
+bool CommandScheduler::RecorderActive() noexcept {
+	return t_recorder->command->m_registers != nullptr;
+}
+
+bool CommandScheduler::RefuseOnRecorder(const char* what) noexcept {
+	auto* recorder = t_recorder;
+	if (recorder == nullptr) {
+		return false;
+	}
+	if (recorder->refused == nullptr) {
+		recorder->refused = what;
+		g_mt.refused.fetch_add(1, std::memory_order_relaxed);
+	}
+	return true;
+}
+
+std::unique_ptr<CommandScheduler::Recorder> CommandScheduler::CreateRecorder() {
+	auto                      recorder = std::make_unique<Recorder>();
+	vk::CommandPoolCreateInfo create {};
+	create.queueFamilyIndex = m_graphics.queue_family;
+	create.flags = vk::CommandPoolCreateFlagBits::eTransient | vk::CommandPoolCreateFlagBits::eResetCommandBuffer;
+	EXIT_NOT_IMPLEMENTED(m_graphics.device.createCommandPool(&create, nullptr, &recorder->pool) != vk::Result::eSuccess);
+	recorder->command           = std::unique_ptr<CommandBuffer>(new CommandBuffer(*this));
+	recorder->command->m_direct = true;
+	g_mt.recorders.fetch_add(1, std::memory_order_relaxed);
+	return recorder;
+}
+
+void CommandScheduler::DestroyRecorder(std::unique_ptr<Recorder> recorder) {
+	if (!recorder) {
+		return;
+	}
+	EXIT_IF(t_recorder == recorder.get());
+	for (const auto& [buffer, tick]: recorder->buffers) {
+		if (tick != UINT64_MAX && tick != 0) {
+			m_master.Wait(tick);
+		}
+	}
+	m_graphics.device.destroyCommandPool(recorder->pool, nullptr);
+	g_mt.recorders.fetch_sub(1, std::memory_order_relaxed);
+}
+
+void CommandScheduler::SetThreadRecorder(Recorder* recorder) noexcept {
+	if (recorder != nullptr && t_recorder == nullptr) {
+		s_recorders.fetch_add(1, std::memory_order_relaxed);
+	} else if (recorder == nullptr && t_recorder != nullptr) {
+		s_recorders.fetch_sub(1, std::memory_order_relaxed);
+	}
+	t_recorder = recorder;
+}
+
+void CommandScheduler::BeginRecording(Recorder& recorder, HW::Context& registers, HW::UserConfig& user_config,
+                                      HW::Shader& shaders) {
+	auto& command = *recorder.command;
+	command.Bind(registers, user_config, shaders);
+	if (!command.IsInvalid()) {
+		return;
+	}
+	// A buffer whose last submission completed, else a new one.
+	const auto free_index = [&] {
+		for (size_t i = 0; i < recorder.buffers.size(); ++i) {
+			const auto tick = recorder.buffers[i].second;
+			if (tick != UINT64_MAX && (tick == 0 || m_master.IsFree(tick))) {
+				return i;
+			}
+		}
+		return recorder.buffers.size();
+	};
+	size_t index = free_index();
+	if (index == recorder.buffers.size()) {
+		m_master.Refresh();
+		index = free_index();
+	}
+	if (index == recorder.buffers.size()) {
+		vk::CommandBufferAllocateInfo allocate {};
+		allocate.commandPool        = recorder.pool;
+		allocate.level              = vk::CommandBufferLevel::ePrimary;
+		allocate.commandBufferCount = 1;
+		vk::CommandBuffer buffer;
+		EXIT_NOT_IMPLEMENTED(m_graphics.device.allocateCommandBuffers(&allocate, &buffer) != vk::Result::eSuccess);
+		recorder.buffers.emplace_back(buffer, 0);
+		g_mt.buffers.fetch_add(1, std::memory_order_relaxed);
+	}
+	recorder.buffers[index].second = UINT64_MAX;
+	recorder.open                  = index;
+	command.m_buffer               = recorder.buffers[index].first;
+	command.m_open                 = true;
+	command.Begin(); // (direct: begins m_buffer; the pool resets a buffer begun again)
+}
+
+void CommandScheduler::EndRecording(Recorder& recorder) {
+	auto& command = *recorder.command;
+	if (command.IsInvalid()) {
+		return;
+	}
+	command.End(); // (ends rendering and the buffer, directly)
+	recorder.recorded.push_back(recorder.open);
+	recorder.open    = SIZE_MAX;
+	command.m_buffer = nullptr;
+	command.m_open   = false;
+	g_mt.recorded.fetch_add(1, std::memory_order_relaxed);
+}
+
+uint64_t CommandScheduler::SubmitRecorded(Recorder& recorder, size_t count) {
+	EXIT_IF(OnRecorderThread() || recorder.refused != nullptr || !recorder.command->IsInvalid() ||
+	        count > recorder.recorded.size());
+	if (count == 0) {
+		return 0;
+	}
+	CheckActive();
+	// This scheduler's open buffer first: its commands precede the recorded ones.
+	const bool open = !m_command.IsInvalid();
+	if (open) {
+		DefaultSubmitReason("mt: open buffer before recorded");
+		(void)Submit();
+	}
+	// The recorded buffers, through the same path as Submit (recording thread, queue thread or
+	// direct), so ticks stay allocated and signalled in order on the one timeline.
+	const auto submit_job = [this](SubmitJob& job) -> uint64_t {
+		job.upload_reads = UploadWorkerPushed();
+		if (m_threaded) {
+			job.tick = m_master.NextTick();
+			job.submit.AddSignal(m_master.Handle(), job.tick);
+			Record([this, job](vk::CommandBuffer) mutable { QueueSubmit(job); });
+			DispatchChunk();
+			return job.tick;
+		}
+		if (!m_async_submit) {
+			QueueSubmit(job); // (allocates the tick under the queue lock)
+			return job.tick;
+		}
+		{
+			std::lock_guard lock(m_submit_mutex);
+			job.tick = m_master.NextTick();
+			job.submit.AddSignal(m_master.Handle(), job.tick);
+			m_submit_jobs.push_back(job);
+		}
+		m_submit_available.notify_one();
+		return job.tick;
+	};
+	uint64_t tick  = 0;
+	size_t   first = 0;
+	while (first < count) {
+		const size_t n = std::min(count - first, MaxSubmitEntries + 1);
+		SubmitJob    job {};
+		job.buffer = recorder.buffers[recorder.recorded[first]].first;
+		for (size_t i = 1; i < n; i++) {
+			job.extra[job.extra_count++] = recorder.buffers[recorder.recorded[first + i]].first;
+		}
+		tick = submit_job(job);
+		for (size_t i = 0; i < n; i++) {
+			recorder.buffers[recorder.recorded[first + i]].second = tick;
+		}
+		first += n;
+		g_mt.submissions.fetch_add(1, std::memory_order_relaxed);
+	}
+	recorder.recorded.erase(recorder.recorded.begin(), recorder.recorded.begin() + static_cast<ptrdiff_t>(count));
+	g_mt.submitted.fetch_add(count, std::memory_order_relaxed);
+	if (open) {
+		BeginNext();
+	}
+	return tick;
+}
+
+void CommandScheduler::DiscardRecorded(Recorder& recorder) {
+	EXIT_IF(OnRecorderThread() && t_recorder != &recorder);
+	EndRecording(recorder);
+	for (const auto index: recorder.recorded) {
+		// Ended, never submitted: begun again as it is, the pool (eResetCommandBuffer) resets it.
+		recorder.buffers[index].second = 0;
+	}
+	g_mt.discarded.fetch_add(recorder.recorded.size(), std::memory_order_relaxed);
+	recorder.recorded.clear();
+	recorder.refused = nullptr;
+}
+
+// KYTY_MT=1 self-test of the foundation (phase 1). Every 64th flush of the GPU thread, with its
+// open buffer just submitted: a worker thread makes a recorder current, checks that every
+// scheduler call is redirected to it (Begin, Active, Current, CurrentTick, Threaded, Handle) and
+// that a wait on its own pending tick is refused without blocking, and records an EMPTY command
+// buffer (no command: nothing the GPU does changes); at the next check the GPU thread submits it
+// in order and checks that it got the next tick of the timeline. One empty vkQueueSubmit every 64
+// flushes is the whole cost. [mt] line every 5 s.
+struct CommandScheduler::MtSelfTest {
+	enum State : uint32_t { Idle, Requested, Recorded };
+	std::unique_ptr<Recorder> recorder;
+	std::mutex                mutex;
+	std::condition_variable   cv;
+	State                     state       = Idle; // under mutex
+	HW::Context*              registers   = nullptr;
+	HW::UserConfig*           user_config = nullptr;
+	HW::Shader*               shaders     = nullptr;
+	std::jthread              thread;
+	bool                      off     = false; // not the GPU thread's scheduler
+	uint32_t                  flushes = 0;
+	uint64_t                  serial  = 0;
+	std::chrono::steady_clock::time_point report {};
+};
+
+void CommandScheduler::MtAfterFlush() {
+	auto& mt = *m_mt;
+	if (mt.off || (++mt.flushes & 63u) != 0) {
+		return;
+	}
+	if (!mt.thread.joinable()) {
+		if (!GuestGpu::IsGpuThread()) {
+			return; // (only the GPU thread's scheduler is tested)
+		}
+		mt.recorder = CreateRecorder();
+		mt.report   = std::chrono::steady_clock::now();
+		mt.thread   = std::jthread([this](std::stop_token stop) {
+			Common::Sampler::RegisterCurrentThread("mt-rec");
+			auto& t = *m_mt;
+			for (;;) {
+				{
+					std::unique_lock lock(t.mutex);
+					t.cv.wait(lock, [&] { return stop.stop_requested() || t.state == MtSelfTest::Requested; });
+					if (stop.stop_requested()) {
+						return;
+					}
+				}
+				auto& rec = *t.recorder;
+				SetThreadRecorder(&rec);
+				Begin(*t.registers, *t.user_config, *t.shaders);
+				const bool redirected = Active() && &Current() == rec.command.get() && !Threaded() &&
+				                        CurrentTick() == rec.pending_tick && rec.open != SIZE_MAX &&
+				                        Current().Handle() == rec.buffers[rec.open].first;
+				(redirected ? g_mt.redirect_ok : g_mt.redirect_bad).fetch_add(1, std::memory_order_relaxed);
+				Wait(rec.pending_tick); // must be refused, not block
+				const bool refused = rec.refused != nullptr && std::strcmp(rec.refused, "Wait") == 0;
+				(refused ? g_mt.refusal_ok : g_mt.refusal_bad).fetch_add(1, std::memory_order_relaxed);
+				rec.refused = nullptr; // (the deliberate refusal only; nothing was recorded by it)
+				EndRecording(rec);
+				SetThreadRecorder(nullptr);
+				{
+					std::lock_guard lock(t.mutex);
+					t.state = MtSelfTest::Recorded;
+				}
+			}
+		});
+	}
+	MtSelfTest::State state;
+	{
+		std::lock_guard lock(mt.mutex);
+		state = mt.state;
+	}
+	if (state == MtSelfTest::Recorded) {
+		// The open buffer was submitted by this flush: the recorded one gets the very next tick.
+		const uint64_t expected = m_master.CurrentTick();
+		const uint64_t tick     = SubmitRecorded(*mt.recorder, mt.recorder->recorded.size());
+		(tick == expected ? g_mt.order_ok : g_mt.order_bad).fetch_add(1, std::memory_order_relaxed);
+		state = MtSelfTest::Idle;
+	}
+	if (state == MtSelfTest::Idle && m_command.m_registers != nullptr) {
+		{
+			std::lock_guard lock(mt.mutex);
+			mt.registers             = m_command.m_registers;
+			mt.user_config           = m_command.m_user_config;
+			mt.shaders               = m_command.m_shaders;
+			mt.recorder->pending_tick = PendingTick + (++mt.serial);
+			mt.state                 = MtSelfTest::Requested;
+		}
+		mt.cv.notify_one();
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if (now - mt.report >= std::chrono::seconds(5)) {
+		mt.report = now;
+		const auto g = [](const std::atomic<uint64_t>& a) {
+			return static_cast<unsigned long long>(a.load(std::memory_order_relaxed));
+		};
+		std::fprintf(stderr,
+		             "[mt] fase1 recorders=%llu buffers=%llu recorded=%llu submitted=%llu submissions=%llu "
+		             "discarded=%llu refused=%llu | orden ok=%llu MAL=%llu | redirect ok=%llu MAL=%llu | "
+		             "rechazo ok=%llu MAL=%llu\n",
+		             g(g_mt.recorders), g(g_mt.buffers), g(g_mt.recorded), g(g_mt.submitted), g(g_mt.submissions),
+		             g(g_mt.discarded), g(g_mt.refused), g(g_mt.order_ok), g(g_mt.order_bad), g(g_mt.redirect_ok),
+		             g(g_mt.redirect_bad), g(g_mt.refusal_ok), g(g_mt.refusal_bad));
+	}
+}
+
+void CommandScheduler::MtStop() {
+	if (m_mt == nullptr) {
+		return;
+	}
+	auto& mt = *m_mt;
+	if (mt.thread.joinable()) {
+		mt.thread.request_stop();
+		{
+			std::lock_guard lock(mt.mutex); // (the worker sees the stop under the lock it waits with)
+		}
+		mt.cv.notify_all();
+		mt.thread.join();
+	}
+	if (mt.recorder) {
+		DiscardRecorded(*mt.recorder); // (a recorded, never submitted buffer)
+		DestroyRecorder(std::move(mt.recorder));
+	}
+	m_mt.reset();
 }
 
 void CommandScheduler::BeginNext() {
