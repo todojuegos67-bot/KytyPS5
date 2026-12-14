@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 
+#include <optional>
 #include <chrono>
 #include <unordered_map>
 #include "common/frameSkips.h"
@@ -5588,6 +5589,23 @@ void RenderExecutor::NoteFaultMapBindings(bool with_views) const {
 	NoteTickWorkBuffers(triples.data(), count);
 }
 
+// KYTY_CB_PHASES=1 (with KYTY_CPU_COST=1): CommitBindings split into CB::Hazards, CB::Bindless,
+// CB::Images and CB::Writes in [gpu-thread-cost]; the rest stays under CommitBindings.
+static bool CommitSubPhasesEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_CB_PHASES");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
+}
+static bool CommitStorageSkipEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_CB_STORAGE_SKIP");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled;
+}
+
 void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
                                     vk::PipelineBindPoint              pipeline_bind_point,
                                     const PipelineCache::Pipeline&     pipeline,
@@ -5657,8 +5675,12 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		uint64_t                                descriptor_size    = 0;
 		bool                                    bounded  = false;
 	};
-	std::vector<WrittenRange> written_ranges;
+	// Reused between calls: a vector allocated per draw (1098 draws a frame) for nothing.
+	thread_local std::vector<WrittenRange> written_ranges;
+	written_ranges.clear();
 	bool                      written_gathered = false;
+	std::optional<CpuCost::Phase> hazard_phase_;
+	if (CommitSubPhasesEnabled()) hazard_phase_.emplace("CB::Hazards");
 	for (const auto* reader: prepared_bindings) {
 		const auto& reads = reader->runtime->resources->specialization_reads;
 		if (reads.empty()) continue;
@@ -5749,6 +5771,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			}
 		}
 	}
+	hazard_phase_.reset();
 	m_descriptor_buffers.clear();
 	// KYTY_MULTI_DRAW_PROBE: the per-draw stream uploads (shader data, flattened SRT) are left
 	// out of the binding hash; the flattened SRT's contents are hashed where it is uploaded.
@@ -5781,6 +5804,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		// last checked (g_bindless_state_generation) needs a look only at the images resolved
 		// since. KYTY_BINDLESS_VERIFY=1 checks every image and stops if a skipped one needed it.
 		static const bool verify = std::getenv("KYTY_BINDLESS_VERIFY") != nullptr;
+		std::optional<CpuCost::Phase> bindless_phase_;
+		if (CommitSubPhasesEnabled() && !descriptors.bindless_heaps.empty()) bindless_phase_.emplace("CB::Bindless");
 		if (BindlessEngineEnabled() && !verify && !descriptors.bindless_heaps.empty()) {
 			// Engine method, E5: only images settled since the last bindless draw, and pinned
 			// images whose state changed (NoteBindlessStateChange), are made readable again; a
@@ -5866,6 +5891,12 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			if (heap->binding != ShaderRecompiler::IR::BindlessStorage2D) {
 				continue;
 			}
+			// KYTY_CB_STORAGE_SKIP (default on, =0 off): no storage image was ever bound bindless,
+			// so no resolved image can be found in m_bindless_storage; the walk of every resolved
+			// image of the heap (thousands) would do nothing.
+			if (CommitStorageSkipEnabled() && m_bindless_storage.empty()) {
+				continue;
+			}
 			auto& cache = m_context.GetTextureCache();
 			for (const auto id: heap->resolved) {
 				auto* image = cache.m_slot_images.try_get(id);
@@ -5885,6 +5916,9 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				               vk_buffer);
 			}
 		}
+		bindless_phase_.reset();
+		std::optional<CpuCost::Phase> images_phase_;
+		if (CommitSubPhasesEnabled()) images_phase_.emplace("CB::Images");
 		const Image::GuestTransitScope guest_transits;
 		for (uint32_t i = 0; i < program.info.images.size(); i++) {
 			auto& image   = m_context.GetTextureCache().GetImage(descriptors.images[i].image_id);
@@ -5954,6 +5988,9 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			}
 		}
 
+		images_phase_.reset();
+		std::optional<CpuCost::Phase> writes_phase_;
+		if (CommitSubPhasesEnabled()) writes_phase_.emplace("CB::Writes");
 		m_image_occurrences.assign(descriptors.images.size(), 0);
 		for (const auto& binding: program.bindings.descriptors) {
 			vk::WriteDescriptorSet write {};
