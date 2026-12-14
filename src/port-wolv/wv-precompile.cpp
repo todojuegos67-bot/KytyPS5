@@ -39,6 +39,10 @@ void DrawPanel(float width, float height) {
 		what  = T("Preparando pipelines");
 		done  = p.gpl_warm_done.load(std::memory_order_relaxed);
 		total = p.gpl_warm_total.load(std::memory_order_relaxed);
+	} else if (p.gpl_preload_active.load(std::memory_order_relaxed) && !p.startup_wait_done.load(std::memory_order_relaxed)) {
+		what  = T("Preparando pipelines");
+		done  = p.gpl_preload_done.load(std::memory_order_relaxed);
+		total = p.gpl_preload_total.load(std::memory_order_relaxed);
 	} else {
 		what = T("Shaders listos");
 		done = total = 1;

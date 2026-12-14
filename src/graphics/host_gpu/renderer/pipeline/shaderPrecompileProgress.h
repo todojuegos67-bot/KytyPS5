@@ -45,6 +45,15 @@ struct ShaderPrecompileProgress {
 	std::atomic<bool>     gpl_warm_finished {false};
 	std::atomic<uint32_t> gpl_warm_total {0};
 	std::atomic<uint32_t> gpl_warm_done {0};
+	// Precarga (GplPreloadStart): las librerías de los shaders usados en sesiones anteriores
+	// (_ShaderList/<título>.gplused), hechas y guardadas antes de jugar. known: ya se decidió qué
+	// precargar (la espera de arranque espera entonces a finished).
+	std::atomic<bool>     gpl_preload_known {false};
+	std::atomic<bool>     gpl_preload_active {false};
+	std::atomic<bool>     gpl_preload_finished {false};
+	std::atomic<uint32_t> gpl_preload_total {0};
+	std::atomic<uint32_t> gpl_preload_done {0};
+	std::atomic<uint32_t> gpl_preload_libraries {0};
 	// The GPU thread stopped waiting for the startup precompile (play started): zero-compile
 	// accounting counts from here, and the warm-up drops to half its threads.
 	std::atomic<bool>     startup_wait_done {false};

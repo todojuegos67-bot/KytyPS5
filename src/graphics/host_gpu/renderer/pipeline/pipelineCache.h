@@ -603,6 +603,11 @@ bool GplWarmLibrary(GraphicContext& graphics, vk::PipelineCache driver_cache, Sh
 bool GplPrefetchEnabled();
 void GplPrefetchRequest(uint64_t shader_hash);
 void GplPrefetchStop();
+// Precarga (_ShaderList/<título>.gplused, KYTY_GPL_PRELOAD=0: apagada): al acabar el replay, las
+// librerías de los shaders usados en sesiones anteriores; y el recuento de pipelines hechas en partida.
+void GplPreloadStart();
+void PlayPipelineNote(char kind, bool linked_now);
+void PlayPipelineReport();
 void GplPrefetchCounters(uint64_t& made, uint64_t& used, uint64_t& late);
 // Whether both stage libraries of a linked build are already made (shaders.cpp).
 bool GplLibrariesReady(const GraphicsPipelineBuild& build);

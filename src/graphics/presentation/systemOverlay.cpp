@@ -1367,6 +1367,15 @@ struct SystemOverlay::Impl {
 			char overlay[48];
 			std::snprintf(overlay, sizeof(overlay), "%u / %u", made, all);
 			ImGui::ProgressBar(static_cast<float>(made) / static_cast<float>(all), {-1.0f, 0.0f}, overlay);
+		} else if (progress.gpl_preload_active.load(std::memory_order_acquire) &&
+		           !progress.startup_wait_done.load(std::memory_order_relaxed)) {
+			// The libraries of the shaders used in earlier sessions (GplPreloadStart).
+			const uint32_t all  = std::max(progress.gpl_preload_total.load(std::memory_order_relaxed), 1u);
+			const uint32_t made = std::min(progress.gpl_preload_done.load(std::memory_order_relaxed), all);
+			ImGui::TextUnformatted("Preparing pipelines");
+			char overlay[48];
+			std::snprintf(overlay, sizeof(overlay), "%u / %u", made, all);
+			ImGui::ProgressBar(static_cast<float>(made) / static_cast<float>(all), {-1.0f, 0.0f}, overlay);
 		} else {
 			const auto shaders = progress.ledger_total.load(std::memory_order_relaxed);
 			const auto base    = progress.ledger_base.load(std::memory_order_relaxed);

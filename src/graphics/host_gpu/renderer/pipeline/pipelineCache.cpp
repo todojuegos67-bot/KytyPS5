@@ -2590,6 +2590,9 @@ struct Prefetcher {
 	std::atomic<uint64_t>                                   handed {0};
 	std::atomic<uint64_t>                                   handed_bytes {0};
 	std::atomic<uint64_t>                                   dropped {0};
+	// Precarga (gplused): shaders asked at startup from the list of earlier sessions; a worker
+	// takes each out when its libraries are made (progress bar: gpl_preload_done).
+	std::unordered_set<uint64_t>                            preload_pending;
 };
 Prefetcher& Prefetch() {
 	static Prefetcher prefetcher;
@@ -2773,25 +2776,36 @@ void GplPrefetchWork() {
 	for (;;) {
 		std::vector<PrefetchItem> items;
 		std::filesystem::path     directory;
+		uint64_t                  hash      = 0;
+		bool                      preloaded = false;
 		{
 			std::unique_lock lock(p.mutex);
 			p.wake.wait(lock, [&p] { return p.stop || !p.queue.empty(); });
 			if (p.stop) {
 				return;
 			}
-			const auto hash = p.queue.front();
+			hash = p.queue.front();
+			preloaded = p.preload_pending.contains(hash);
 			p.queue.pop_front();
 			if (const auto found = p.index.find(hash); found != p.index.end()) {
 				items = found->second;
 			}
 			directory = p.directory;
 		}
+		// Precarga ya en partida (el jugador saltó la espera o terminó antes): cede ante el juego.
+		if (preloaded && GetShaderPrecompileProgress().startup_wait_done.load(std::memory_order_acquire)) {
+			GetShaderPrecompileProgress().YieldToForeground();
+		}
 		for (const auto& item: items) {
 			std::vector<uint8_t>               file;
 			std::span<const uint8_t>           payload;
 			ShaderDiskCache::PermutationRecord record;
 			if (!item.library) {
-				// Read ahead only: the game's lookup decodes it.
+				// Read ahead only: the game's lookup decodes it. Not for the startup preload: a
+				// kept record leaves after 30 s, long before its draw comes.
+				if (preloaded) {
+					continue;
+				}
 				if (!directory.empty() && GplPrefetchLoadRecord(directory, item, file, payload)) {
 					p.read_ahead.fetch_add(1, std::memory_order_relaxed);
 					GplPrefetchKeep(item, std::move(file));
@@ -2821,6 +2835,16 @@ void GplPrefetchWork() {
 			}
 			p.read_ahead.fetch_add(1, std::memory_order_relaxed);
 			GplPrefetchKeep(item, std::move(file));
+		}
+		if (preloaded) {
+			bool erased = false;
+			{
+				std::lock_guard lock(p.mutex);
+				erased = p.preload_pending.erase(hash) != 0;
+			}
+			if (erased) {
+				GetShaderPrecompileProgress().gpl_preload_done.fetch_add(1, std::memory_order_relaxed);
+			}
 		}
 		// One line at most every 10 s while there is work (and one at the end, GplPrefetchStop).
 		bool report = false;
@@ -2884,10 +2908,13 @@ static bool GplPrefetchTakeRecord(std::span<const uint8_t> key, std::vector<uint
 	return true;
 }
 
+static void GplUsedNote(uint64_t shader_hash); // below (precarga de la lista de shaders usados)
+
 void GplPrefetchRequest(uint64_t shader_hash) {
 	if (shader_hash == 0 || !GplPrefetchEnabled()) {
 		return;
 	}
+	GplUsedNote(shader_hash);
 	auto& p = Prefetch();
 	{
 		std::lock_guard lock(p.mutex);
@@ -2928,6 +2955,195 @@ void GplPrefetchStop() {
 		thread.join();
 	}
 	GplPrefetchReport(true);
+}
+
+// Precarga de pipelines (Wolverine 12-14: "la primera vez que se juega una zona va peor que la
+// segunda"). El warm-up deja las librerías en la caché del driver, pero cada pipeline enlazada se
+// hacía al dibujar por primera vez: sus librerías de etapa (pre-rasterización y fragmento, 0.2-0.5 ms
+// cada una, en un worker que el hilo de la GPU esperaba) y el enlace. Ahora cada shader que el
+// juego pide (GplPrefetchRequest) se apunta en _ShaderList/<título>.gplused (8 bytes, una vez), y
+// al arrancar, al terminar el replay del ledger, se piden todos los de sesiones anteriores en el
+// orden en que se usaron: los workers del prefetch hacen y guardan sus librerías mientras se ve
+// "Preparando pipelines". En partida esas pipelines solo enlazan en el hilo de la GPU (0.01 ms,
+// GplLibrariesReady) en vez de esperar a un worker. Sirve para cualquier GPU con
+// VK_EXT_graphics_pipeline_library (NVIDIA, AMD, Intel). KYTY_GPL_PRELOAD=0: apagado.
+namespace {
+struct GplUsedList {
+	std::mutex                   mutex;
+	std::unordered_set<uint64_t> known;
+	std::vector<uint64_t>        order; // leídos del archivo, en orden de primer uso
+	std::FILE*                   file   = nullptr;
+	bool                         opened = false;
+};
+GplUsedList& GplUsed() {
+	static GplUsedList list;
+	return list;
+}
+bool GplPreloadEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_GPL_PRELOAD");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled && GplPrefetchEnabled();
+}
+constexpr uint32_t GplUsedMagic = 0x31555047u; // "GPU1"
+void GplUsedOpenLocked(GplUsedList& list) {
+	if (list.opened) {
+		return;
+	}
+	list.opened = true;
+	const auto title = PipelineCacheTitleId();
+	if (title.empty()) {
+		return;
+	}
+	std::error_code error;
+	std::filesystem::create_directories(ShaderListDirectory(), error);
+	const auto path = ShaderListDirectory() / (title + ".gplused");
+	bool       fresh = true;
+	if (std::FILE* in = std::fopen(path.string().c_str(), "rb"); in != nullptr) {
+		uint32_t magic = 0;
+		if (std::fread(&magic, sizeof(magic), 1, in) == 1 && magic == GplUsedMagic) {
+			fresh = false;
+			uint64_t hash = 0;
+			while (std::fread(&hash, sizeof(hash), 1, in) == 1) { // una cola cortada se ignora
+				if (hash != 0 && list.known.insert(hash).second) {
+					list.order.push_back(hash);
+				}
+			}
+		}
+		std::fclose(in);
+	}
+	if (fresh) {
+		list.file = std::fopen(path.string().c_str(), "wb");
+		if (list.file != nullptr) {
+			std::fwrite(&GplUsedMagic, sizeof(GplUsedMagic), 1, list.file);
+			std::fflush(list.file);
+		}
+	} else {
+		list.file = std::fopen(path.string().c_str(), "ab");
+	}
+}
+std::atomic<uint64_t> g_gpl_used_new {0};
+} // namespace
+
+static void GplUsedNote(uint64_t shader_hash) {
+	if (!GplPreloadEnabled()) {
+		return;
+	}
+	auto&           list = GplUsed();
+	std::lock_guard lock(list.mutex);
+	GplUsedOpenLocked(list);
+	if (list.known.insert(shader_hash).second && list.file != nullptr) {
+		std::fwrite(&shader_hash, sizeof(shader_hash), 1, list.file);
+		std::fflush(list.file); // un cierre brusco no pierde la lista
+		g_gpl_used_new.fetch_add(1, std::memory_order_relaxed);
+	}
+}
+
+// Tras el replay (el índice del prefetch ya está lleno): pide las librerías de todos los shaders
+// usados en sesiones anteriores. La espera de arranque espera a gpl_preload_finished.
+void GplPreloadStart() {
+	auto& progress = GetShaderPrecompileProgress();
+	struct Finish {
+		ShaderPrecompileProgress& progress;
+		~Finish() { progress.gpl_preload_known.store(true, std::memory_order_release); }
+	} finish {progress};
+	if (!GplPreloadEnabled()) {
+		progress.gpl_preload_finished.store(true, std::memory_order_release);
+		return;
+	}
+	std::vector<uint64_t> order;
+	{
+		auto&           list = GplUsed();
+		std::lock_guard lock(list.mutex);
+		GplUsedOpenLocked(list);
+		order = list.order;
+	}
+	auto&                 p = Prefetch();
+	std::vector<uint64_t> asked;
+	{
+		std::lock_guard lock(p.mutex);
+		for (const auto hash: order) {
+			if (!p.stop && !p.asked.contains(hash) && p.index.contains(hash)) {
+				p.preload_pending.insert(hash);
+				asked.push_back(hash);
+			}
+		}
+	}
+	progress.gpl_preload_done.store(0, std::memory_order_relaxed);
+	progress.gpl_preload_total.store(static_cast<uint32_t>(asked.size()), std::memory_order_relaxed);
+	const uint64_t records_before = p.records.load(std::memory_order_relaxed);
+	std::fprintf(stderr, "[gpl-preload] %zu shaders usados en sesiones anteriores, %zu con librerías en la lista: se preparan antes de jugar\n",
+	             order.size(), asked.size());
+	if (asked.empty()) {
+		progress.gpl_preload_finished.store(true, std::memory_order_release);
+		return;
+	}
+	progress.gpl_preload_active.store(true, std::memory_order_release);
+	const auto begin = std::chrono::steady_clock::now();
+	for (const auto hash: asked) {
+		GplPrefetchRequest(hash);
+	}
+	// Un hilo vigila el final (sin bloquear el replay ni el warm-up) y escribe el resumen.
+	std::thread([&progress, begin, records_before, total = asked.size()] {
+		Common::LowerBackgroundThreadPriority();
+		auto& p = Prefetch();
+		for (;;) {
+			{
+				std::lock_guard lock(p.mutex);
+				if (p.stop || p.preload_pending.empty()) {
+					break;
+				}
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(20));
+		}
+		const auto libraries = p.records.load(std::memory_order_relaxed) - records_before;
+		progress.gpl_preload_libraries.store(static_cast<uint32_t>(libraries), std::memory_order_relaxed);
+		progress.gpl_preload_active.store(false, std::memory_order_release);
+		progress.gpl_preload_finished.store(true, std::memory_order_release);
+		const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
+		PipelineCacheLog("Precarga de pipelines: {} shaders, {} librerías hechas y guardadas, {:.1f} s", total, libraries,
+		                 seconds);
+		std::fprintf(stderr, "[gpl-preload] hecho: %zu shaders, %llu librerías precreadas al arrancar en %.1f s%s\n", total,
+		             static_cast<unsigned long long>(libraries), seconds,
+		             progress.startup_wait_done.load(std::memory_order_acquire) ? " (terminó ya en partida)" : "");
+		std::fflush(stderr);
+	}).detach();
+}
+
+// En partida (tras la espera de arranque): pipelines hechas al dibujar, para comparar sesiones.
+namespace {
+std::atomic<uint64_t> g_play_graphics {0};   // gráficas creadas en partida
+std::atomic<uint64_t> g_play_linked_now {0}; // de ellas, solo enlazadas (librerías ya hechas)
+std::atomic<uint64_t> g_play_compute {0};
+} // namespace
+
+void PlayPipelineNote(char kind, bool linked_now) {
+	if (!GetShaderPrecompileProgress().startup_wait_done.load(std::memory_order_relaxed)) {
+		return;
+	}
+	if (kind == 'C') {
+		g_play_compute.fetch_add(1, std::memory_order_relaxed);
+	} else {
+		g_play_graphics.fetch_add(1, std::memory_order_relaxed);
+		if (linked_now) {
+			g_play_linked_now.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+}
+
+void PlayPipelineReport() {
+	const auto& progress = GetShaderPrecompileProgress();
+	const auto  graphics = g_play_graphics.load();
+	const auto  linked   = g_play_linked_now.load();
+	std::fprintf(stderr,
+	             "[pipelines-partida] precreadas al arrancar: %u librerías de %u shaders | creadas en partida: %llu gráficas "
+	             "(%llu solo enlace con librerías listas, %llu esperando librerías) y %llu compute | shaders nuevos en la lista: %llu\n",
+	             progress.gpl_preload_libraries.load(), progress.gpl_preload_total.load(),
+	             static_cast<unsigned long long>(graphics), static_cast<unsigned long long>(linked),
+	             static_cast<unsigned long long>(graphics - linked), static_cast<unsigned long long>(g_play_compute.load()),
+	             static_cast<unsigned long long>(g_gpl_used_new.load()));
+	std::fflush(stderr);
 }
 
 struct PipelineCache::ProgramCache {
@@ -5115,6 +5331,7 @@ struct PipelineCache::ProgramCache {
 		if (job->sources.empty() || precompile_stop.load(std::memory_order_acquire)) {
 			progress.finished_at.store(ShaderPrecompileProgress::Now(), std::memory_order_release);
 			progress.active.store(false, std::memory_order_release);
+			GplPreloadStart();
 			RunGplWarm(*job); // nothing queued: marks the warm-up checked
 			return;
 		}
@@ -5289,6 +5506,7 @@ struct PipelineCache::ProgramCache {
 			}
 			progress.finished_at.store(ShaderPrecompileProgress::Now(), std::memory_order_release);
 			progress.active.store(false, std::memory_order_release);
+			GplPreloadStart(); // el índice del prefetch está completo; corre a la vez que el warm-up
 			RunGplWarm(job);
 		}
 	}
@@ -7257,6 +7475,7 @@ void PipelineCache::Save() {
 		m_compiler->Stop();
 	}
 	GplPrefetchStop();  // its libraries use the driver cache too
+	PlayPipelineReport();
 	GplOptimizerStop(); // step D6: its links use the driver cache
 	if (m_driver_cache == nullptr) {
 		return;
@@ -8369,6 +8588,7 @@ PipelineCache::Pipeline* PipelineCache::TryGetGraphicsPipeline(
 		return value == nullptr || value[0] != '0';
 	}();
 	const bool link_now = inline_link && build->gpl && GplLibrariesReady(*build);
+	PlayPipelineNote('G', link_now); // [pipelines-partida]
 	if (!link_now && (background || budget.count() > 0) && m_compiler != nullptr && !m_compiler->Stopped()) {
 		// A pipeline the driver has cached finishes within the wait; a new one is compiled in
 		// the background, and its draws are skipped until it is ready.
@@ -8546,6 +8766,7 @@ PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
 		ShaderDbgDumpInputInfo(input_info);
 	}
 	const CpuCost::Phase cpu_phase_("ComputePipeline::Create");
+	PlayPipelineNote('C', false); // [pipelines-partida]
 
 	// KYTY_NO_STALL: in play a compute pipeline is built on a worker; the GPU thread waits up to
 	// KYTY_NO_STALL_MS for it (a driver-cache hit, under 5 ms on NVIDIA, is drawn at once) and

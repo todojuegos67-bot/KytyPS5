@@ -1667,8 +1667,14 @@ static void WaitForStartupPrecompile() {
 		    !progress.pipelines_finished.load(std::memory_order_acquire)) {
 			return true;
 		}
-		return (wait_libraries || only != nullptr) && finished_at != 0 &&
-		       !progress.gpl_warm_finished.load(std::memory_order_acquire);
+		if ((wait_libraries || only != nullptr) && finished_at != 0 &&
+		    !progress.gpl_warm_finished.load(std::memory_order_acquire)) {
+			return true;
+		}
+		// Precarga de las librerías de los shaders de sesiones anteriores (no en la ejecución
+		// solo-precompilar: allí no se juega).
+		return wait_libraries && only == nullptr && progress.gpl_preload_known.load(std::memory_order_acquire) &&
+		       !progress.gpl_preload_finished.load(std::memory_order_acquire);
 	};
 	if (!busy()) {
 		if (only != nullptr) {
@@ -1712,7 +1718,8 @@ static void WaitForStartupPrecompile() {
 			break;
 		}
 		const uint64_t count = uint64_t {progress.done.load()} + progress.import_done.load() +
-		                       progress.pipelines_done.load() + progress.gpl_warm_done.load();
+		                       progress.pipelines_done.load() + progress.gpl_warm_done.load() +
+		                       progress.gpl_preload_done.load();
 		const auto now = std::chrono::steady_clock::now();
 		if (count != last_count) {
 			last_count    = count;
