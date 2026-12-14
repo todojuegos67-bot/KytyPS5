@@ -8053,7 +8053,8 @@ void BufferCache::VertexVerifyRange(const char* kind, uint32_t slot, uint64_t sh
 	});
 }
 
-// KYTY_RT_HEAP_PRESCAN=1 (off by default until tested). Wolverine's RT heap (0x1210000000, 2736 MB,
+// KYTY_RT_HEAP_PRESCAN (on by default; =0 off). prescan-20261214-014709: 2736 MB ahead in 244 ms over
+// frames, the first sync scanned 462 MB in 1.4 ms, the load frame 692-722 -> 483 ms, no new flicker. Wolverine's RT heap (0x1210000000, 2736 MB,
 // bound whole by CS 2ea3957af2daf690) had its first sync zero-scan all of it inside the load
 // frame (165-177 ms of 2735 MB, the sync 273 ms; terreno-20261214-013616). This does that work
 // ahead, a slice per presented frame, from the moment the heap is mapped and while no buffer
@@ -8067,7 +8068,8 @@ void BufferCache::VertexVerifyRange(const char* kind, uint32_t slot, uint64_t sh
 // later are bound zeroed, BindSparseBufferZeroed), so the first sync skips it, as it did after
 // scanning it itself. Unmapped pages are never taken (no backing: left as they were).
 // KYTY_RT_HEAP_PRESCAN_MB: MB per presented frame (default 64). KYTY_RT_HEAP_PRESCAN_RANGE=
-// base_hex+size_mb (default 0x1210000000+2736). [rt-prescan] once a second while it works.
+// base_hex+size_mb (default 0x1210000000+2736). [rt-prescan] once a second while it works, only
+// with KYTY_RT_HEAP_PRESCAN_LOG=1.
 namespace {
 struct RtPrescan {
 	bool     on = false;
@@ -8083,7 +8085,7 @@ RtPrescan& Prescan() {
 	static RtPrescan p = [] {
 		RtPrescan r;
 		const char* on = std::getenv("KYTY_RT_HEAP_PRESCAN");
-		r.on           = on != nullptr && on[0] == '1';
+		r.on           = on == nullptr || on[0] != '0'; // on by default since prescan-20261214-014709
 		r.base         = 0x1210000000ull;
 		r.size         = 2736ull << 20u;
 		if (const char* range = std::getenv("KYTY_RT_HEAP_PRESCAN_RANGE"); range != nullptr) {
@@ -8185,7 +8187,8 @@ void BufferCache::RtHeapPrescanStep() {
 	}
 	p.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin_time).count();
 	const auto now = std::chrono::steady_clock::now();
-	if (now - p.last_log >= std::chrono::seconds(1) || (p.next >= p.size && !p.done_logged)) {
+	static const bool prescan_log = std::getenv("KYTY_RT_HEAP_PRESCAN_LOG") != nullptr;
+	if (prescan_log && (now - p.last_log >= std::chrono::seconds(1) || (p.next >= p.size && !p.done_logged))) {
 		p.last_log = now;
 		p.done_logged = p.next >= p.size;
 		std::fprintf(stderr,
