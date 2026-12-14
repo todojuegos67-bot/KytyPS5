@@ -1200,28 +1200,145 @@ private:
 // KYTY_ASYNC_THREAD: on the async-compute thread, the program lookup and SRT refresh
 // (GetComputeProgram, with that thread's own program cache) run without the renderer mutex.
 // Afterwards the thread's registers are bound to the scheduler's command buffer again.
+// KYTY_TWO_PHASE=1 (off by default), step 1 of the two-phase render (resolve without recording,
+// then record in order under the mutex): the GPU thread's compute program lookup and SRT refresh
+// (the resolve part of a dispatch: its own program cache, records nothing) also run without the
+// renderer mutex while the async-compute thread is running (KYTY_ASYNC_THREAD=1), so that thread
+// records its queue meanwhile instead of waiting. KYTY_TWO_PHASE_VERIFY=1: each such lookup is
+// repeated under the mutex and compared (program, module, descriptors, SRT, user data);
+// [two-phase] lines once per second (windows, off-lock and reacquire ms, verify diffs).
+namespace TwoPhase {
+bool Enabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_TWO_PHASE");
+		return value != nullptr && value[0] != '0';
+	}();
+	return enabled;
+}
+bool Verify() {
+	static const bool verify = [] {
+		const char* value = std::getenv("KYTY_TWO_PHASE_VERIFY");
+		return Enabled() && value != nullptr && value[0] != '0';
+	}();
+	return verify;
+}
+struct Stats {
+	std::atomic<uint64_t> windows {0}, off_ns {0}, reacquire_ns {0}, verified {0}, diffs {0};
+	std::atomic<int64_t>  last_print {0};
+};
+Stats& GetStats() {
+	static Stats stats;
+	return stats;
+}
+void MaybePrint() {
+	auto&      stats = GetStats();
+	const auto now   = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now().time_since_epoch())
+	                     .count();
+	auto last = stats.last_print.load(std::memory_order_relaxed);
+	if (now - last < 1000 || !stats.last_print.compare_exchange_strong(last, now)) return;
+	const auto windows = stats.windows.exchange(0);
+	const auto off     = stats.off_ns.exchange(0);
+	const auto wait    = stats.reacquire_ns.exchange(0);
+	const auto checked = stats.verified.exchange(0);
+	const auto diffs   = stats.diffs.exchange(0);
+	if (last == 0) return;
+	std::fprintf(stderr,
+	             "[two-phase] gpu-thread program lookups off-lock %llu/s, %.2f ms/s off the mutex, %.2f ms/s "
+	             "reacquiring; verify %llu checked, %llu diffs\n",
+	             static_cast<unsigned long long>(windows), static_cast<double>(off) / 1e6,
+	             static_cast<double>(wait) / 1e6, static_cast<unsigned long long>(checked),
+	             static_cast<unsigned long long>(diffs));
+}
+} // namespace TwoPhase
+
 class ProgramLookupWindow {
 public:
 	explicit ProgramLookupWindow(RenderContext& context): m_context(context) {
 		if (GuestGpu::IsAsyncThread() && context.GetPipelineCache().HasAsyncProgramCache()) {
 			m_active = true;
 			m_depth  = context.ReleaseRenderer();
+		} else if (TwoPhase::Enabled() && !GuestGpu::IsAsyncThread() &&
+		           context.GetPipelineCache().HasAsyncProgramCache() && GuestGpu::AsyncThreadActiveNow()) {
+			m_active    = true;
+			m_two_phase = true;
+			m_begin     = std::chrono::steady_clock::now();
+			m_depth     = context.ReleaseRenderer();
 		}
 	}
 	~ProgramLookupWindow() {
 		if (m_active) {
 			KYTY_PROFILER_BLOCK("Renderer mutex wait (after program lookup)");
+			const auto released = m_two_phase ? std::chrono::steady_clock::now() : m_begin;
 			m_context.ReacquireRenderer(m_depth);
 			GuestGpu::RebindCurrentProcessor();
+			if (m_two_phase && m_depth != 0) {
+				const auto now   = std::chrono::steady_clock::now();
+				auto&      stats = TwoPhase::GetStats();
+				stats.windows.fetch_add(1, std::memory_order_relaxed);
+				stats.off_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+				                                                 released - m_begin)
+				                                                 .count()),
+				                       std::memory_order_relaxed);
+				stats.reacquire_ns.fetch_add(static_cast<uint64_t>(
+				                                 std::chrono::duration_cast<std::chrono::nanoseconds>(now - released)
+				                                     .count()),
+				                             std::memory_order_relaxed);
+				TwoPhase::MaybePrint();
+			}
 		}
 	}
+	// This window released the mutex on the GPU thread (KYTY_TWO_PHASE).
+	[[nodiscard]] bool TwoPhaseActive() const { return m_two_phase && m_depth != 0; }
 	KYTY_CLASS_NO_COPY(ProgramLookupWindow);
 
 private:
-	RenderContext& m_context;
-	uint32_t       m_depth  = 0;
-	bool           m_active = false;
+	RenderContext&                        m_context;
+	uint32_t                              m_depth     = 0;
+	bool                                  m_active    = false;
+	bool                                  m_two_phase = false;
+	std::chrono::steady_clock::time_point m_begin {};
 };
+
+// The GPU thread's compute program lookup (KYTY_TWO_PHASE: off the mutex, see above).
+ShaderProgram LookupComputeProgram(RenderContext& context, const HW::ComputeShaderInfo& cs_regs,
+                                   const HW::ShaderRegisters& sh_regs, ShaderComputeInputInfo& input_info) {
+	const ShaderComputeInputInfo before = input_info;
+	ShaderProgram                program;
+	bool                         off_lock = false;
+	{
+		ProgramLookupWindow window(context);
+		program  = context.GetPipelineCache().GetComputeProgram(cs_regs, sh_regs, input_info);
+		off_lock = window.TwoPhaseActive();
+	}
+	if (off_lock && TwoPhase::Verify() && program && input_info.stage.resources != nullptr) {
+		// The same lookup under the mutex: it must give the same program and the same bindings.
+		const auto  first_program = input_info.stage.program;
+		const auto  first         = *input_info.stage.resources;
+		ShaderComputeInputInfo again = before;
+		const auto  second_program = context.GetPipelineCache().GetComputeProgram(cs_regs, sh_regs, again);
+		const auto* second         = again.stage.resources;
+		const bool  same = second_program.id == program.id && second_program.module == program.module &&
+		                  again.stage.program == first_program && second != nullptr &&
+		                  second->buffers == first.buffers && second->images == first.images &&
+		                  second->samplers == first.samplers && second->flattened_srt == first.flattened_srt &&
+		                  second->user_data == first.user_data;
+		auto& stats = TwoPhase::GetStats();
+		stats.verified.fetch_add(1, std::memory_order_relaxed);
+		if (!same) {
+			static std::atomic<uint32_t> logged {0};
+			if (stats.diffs.fetch_add(1, std::memory_order_relaxed) < 1u << 30u &&
+			    logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+				std::fprintf(stderr, "[two-phase] verify: program %016llx differs under the mutex\n",
+				             static_cast<unsigned long long>(program.hash));
+			}
+		}
+		// The locked result is the one used, as without the window.
+		program    = second_program;
+		input_info = again;
+	}
+	return program;
+}
 
 void QueueStatsNoteDispatch(uint64_t program_ns, uint64_t total_ns); // graphicsRun.cpp
 void QueueStatsNoteDispatchParts(uint64_t prepare_ns, uint64_t record_ns); // graphicsRun.cpp
@@ -1680,9 +1797,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	{
 		KYTY_PROFILER_BLOCK("Dispatch::GetComputeProgram");
 		ScopedNs program_time {queue_timer.program_ns};
-		ProgramLookupWindow window(m_context);
-		compute_program =
-		    m_context.GetPipelineCache().GetComputeProgram(cs_regs, sh_regs, input_info);
+		compute_program = LookupComputeProgram(m_context, cs_regs, sh_regs, input_info);
 	}
 	if (!compute_program && PipelineCache::SrtDeferPending()) {
 		// Suspended until the SRT bytes it reads land (KYTY_SRT_DEFER); not skipped.
@@ -2751,8 +2866,7 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	{
 		ScopedNs program_time {queue_timer.program_ns};
 		const auto&         sh_regs = buffer.GetRegisters().GetShaderRegisters();
-		ProgramLookupWindow window(m_context);
-		compute_program = m_context.GetPipelineCache().GetComputeProgram(cs_regs, sh_regs, input_info);
+		compute_program = LookupComputeProgram(m_context, cs_regs, sh_regs, input_info);
 	}
 	if (!compute_program && PipelineCache::SrtDeferPending()) {
 		// Suspended until the SRT bytes it reads land (KYTY_SRT_DEFER); not skipped.

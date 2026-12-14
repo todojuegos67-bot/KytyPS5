@@ -8056,6 +8056,14 @@ ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs
 	auto              program          = cache.Get(params, input_info, push_data_cursor);
 	// v440 M3: a callable split whose newest generation's pipeline is still being built runs the
 	// last generation whose pipeline is ready (its new call targets call nothing meanwhile).
+	// KYTY_TWO_PHASE: the GPU thread may look up off the mutex too, as the async-compute thread does;
+	// the shared pipeline cache and the generation table are then read and written under it.
+	static const bool two_phase = [] {
+		const char* value = std::getenv("KYTY_TWO_PHASE");
+		return value != nullptr && value[0] != '0';
+	}();
+	std::optional<RenderContext::ReacquireScope> rt_lock;
+	if (two_phase && program && program.rt_callables != nullptr) rt_lock.emplace();
 	if (program && program.rt_callables != nullptr) {
 		const auto& pipeline = GetComputePipeline(input_info, program);
 		auto&       last     = m_rt_last_ready[params.hash];
