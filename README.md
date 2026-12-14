@@ -1,43 +1,62 @@
+# KytyPS5-DSW
+
+[![Latest release](https://img.shields.io/github/v/release/DevList1454/KytyPS5?label=latest%20release)](https://github.com/DevList1454/KytyPS5/releases/latest)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux%20x64-0078D4.svg)](#download)
+[![License](https://img.shields.io/badge/license-GPL--2.0-blue.svg)](LICENSE)
+
+**Demon's Souls at higher frame rates, out of the box.** KytyPS5-DSW is a fork of
+[chenxiao07's KytyPS5](https://github.com/chenxiao07/KytyPS5), the PlayStation 5 emulator tuned for Demon's Souls. It
+turns on **the weave**, a faster way of rendering that spreads the emulator's drawing work over several CPU cores.
+There is nothing to set: start the game as usual.
+
+| Demon's Souls, fps | chenxiao07 default | **This fork's weave** |
+| --- | ---: | ---: |
+| Inner Ward, standing | 50.08 | **82.48** |
+| Inner Ward, walking | 49.31 | **88.74** |
+| A tour of the five worlds, all six stops | 83.59 | **105.18** |
+
+Test system: AMD Ryzen 7 9700X (8 cores, 16 threads), AMD Radeon RX 9070 XT, 32 GB RAM, Windows 11, 2560×1440.
+
+> [!IMPORTANT]
+> **This is an unofficial fork.** It is not a release of chenxiao07's KytyPS5, of KytyPS5 or of Kyty. The emulator and
+> its Demon's Souls work are theirs: see [Credits](#credits).
+
+## Download
+
+**[The latest release](https://github.com/DevList1454/KytyPS5/releases/latest)**, for Demon's Souls (PS5, PPSA01341),
+game versions 01.007.000 and 01.005.000. Its notes have the full test results and what changed.
+
+- **Windows x64:** `KytyPS5-DSW-v<date>.zip`
+- **Linux x64:** `KytyPS5-DSW-linux-v<date>.zip`
+- **Steam Deck:** none here. Use [chenxiao07's releases](https://github.com/chenxiao07/KytyPS5/releases).
+
+Unzip it and follow the `README.md` inside. Use only a game dump made from your own copy of the game.
+
+The weave is faster on a processor with 6 or 8 cores (12 or 16 threads). On one with 4 cores it stays off, and the
+emulator runs as it did. To turn the weave off yourself, untick "Parallel translation (weave)" on the launcher's
+Experimental page.
+
+## Credits
+
+- **[Kyty](https://github.com/InoriRus/Kyty)** by InoriRus: the original emulator.
+- **[KytyPS5](https://github.com/KytyPS5/KytyPS5)**: the PlayStation 5 emulator made from it.
+- **[chenxiao07's KytyPS5](https://github.com/chenxiao07/KytyPS5)** and [its contributors](#contributors-to-this-fork):
+  the fork that made Demon's Souls playable and fast. This fork is built on it.
+
+The license is theirs, unchanged: see [License](#license).
+
+---
+
+# From chenxiao07's KytyPS5
+
 > [!NOTE]
-> **This fork is tuned for Demon's Souls.** Its renderer, shader and memory paths are optimized for
-> **Demon's Souls (PS5, PPSA01341), game versions 1.07 (01.007.000) and 1.05 (01.005.000)**: both are
-> supported, with the same performance patches (each version precompiles its own shader caches); other
-> versions and games are untested here and may not run. Tested on Windows 11 with an Intel i9-14900K and
-> an NVIDIA RTX 5090 (60 fps in most places at 2560×1440, the heaviest spots about 57–60); users also run
-> it on AMD Radeon and Intel Arc cards, with problems of their own tracked in the issues. 32 GB of RAM and
-> a GPU with 12 GB of video memory are recommended; it also runs with 16 GB of RAM (slower loading; close
-> browsers while playing, see [#50](https://github.com/chenxiao07/KytyPS5/issues/50)) and 8 GB of video memory (the test PC limited to 8 GB: most areas 40–60
-> fps, the heaviest 10–35).
+> Everything below this line is the README of [chenxiao07's KytyPS5](https://github.com/chenxiao07/KytyPS5), kept for
+> how to build and run the emulator. There, "this fork" and "this branch" mean chenxiao07's. Three things differ here:
 >
-> **Download: [the latest release](https://github.com/chenxiao07/KytyPS5/releases/latest)**, a Windows
-> x64 build made by GitHub Actions from this branch. Unzip it, double-click `launcher.cmd` (or
-> `run.cmd`) and choose the game folder (the one with `eboot.bin`); the `README.md` inside explains
-> the rest. Use only a game dump made from your own copy of the game. To build it yourself, see
-> [Building with build-windows.cmd](#building-with-build-windowscmd-windows).
->
-> **Chinese, Japanese, Korean:** the game files hold every language, but the game lists only its
-> release's. Setting `"userDefinedParam1"` in the game's `sce_sys\param.json` from `2` (Europe, as dumped)
-> to `0` lists every language (`4`: the Asian release, `3`: the Japanese one); with saves, move
-> `_SaveData\PPSA01341\SAVEDATA0OptionsProfile0` away so the game asks again. Steps:
-> [Game language](docs/PORTABLE-README.md#game-language-chinese-japanese-korean-and-others).
->
-> **Steam Deck:** about 26-30 fps in the worlds and 40 in the Nexus with the Deck's settings, from the release's Steam
-> Deck package (`KytyPS5-steamdeck-<version>.zip`). How to copy the emulator and the game over and start it from Steam:
-> [docs/STEAM-DECK.md](docs/STEAM-DECK.md).
->
-> 中文：本分支专为《恶魔之魂》(PS5 版 PPSA01341) 优化，支持游戏版本 1.07 (01.007.000) 和 1.05 (01.005.000)，两者性能补丁相同
-> （着色器缓存按版本分别预编译）；其他版本和游戏未测试。
-> 下载[最新 release](https://github.com/chenxiao07/KytyPS5/releases/latest)，解压后双击 `launcher.cmd`
-> 或 `run.cmd`，选择游戏目录（含 `eboot.bin` 的那一层）。推荐 32 GB 内存、12 GB 以上显存的显卡；16 GB 内存
-> （加载较慢；游戏时请关闭浏览器等大程序，见 [#50](https://github.com/chenxiao07/KytyPS5/issues/50)）和 8 GB 显存（测试机限制到 8 GB 时：多数区域 40–60 帧，最重的场景
-> 10–35 帧）也能运行。
-> **中文/日文：** 游戏文件里包含全部语言，但只列出所属发行区域的语言。把游戏目录 `sce_sys\param.json` 里的
-> `"userDefinedParam1": 2`（欧版，dump 原值）改成 `0` 即可列出全部语言（含简繁中文和日文；`4` 为亚洲版：简繁中文、
-> 英文、韩文、泰文；`3` 为日版）。已有存档时，先备份 `_SaveData`，再把 `_SaveData\PPSA01341\SAVEDATA0OptionsProfile0`
-> 移出存档目录（角色存档不受影响，只有游戏设置恢复默认），下次启动会出现语言选择。详见
-> [Game language](docs/PORTABLE-README.md#game-language-chinese-japanese-korean-and-others)。
-> **Steam Deck：** 用发布页的 Steam Deck 版的包（`KytyPS5-steamdeck-<版本>.zip`），按 Deck 的设置，各世界约 26–30 帧，
-> 连结之地约 40 帧。怎样把模拟器和游戏传到 Deck、从 Steam 启动：[docs/STEAM-DECK.zh-CN.md](docs/STEAM-DECK.zh-CN.md)。
+> - The clone address in the build steps is this fork's.
+> - His notes on downloads, the Steam Deck and his test PC are left out: the section above replaces them.
+> - The weave is on by default. Turning on mode 4 (`-Set KYTY_SPECULATE=4`) makes the weave stand down for that run
+>   ([docs/WEAVE.md](docs/WEAVE.md), section 5).
 
 ## Fixes worth cherry-picking
 
@@ -225,7 +244,7 @@ The shortest way to a Release build of the emulator (without the Qt launcher):
 2. Clone and build from a new terminal (so that the tools are on `PATH`):
 
    ```powershell
-   git clone --recurse-submodules https://github.com/chenxiao07/KytyPS5.git
+   git clone --recurse-submodules -b weave-base https://github.com/DevList1454/KytyPS5.git
    cd KytyPS5
    .\build-windows.cmd
    ```
