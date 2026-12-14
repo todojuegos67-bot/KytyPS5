@@ -2718,6 +2718,7 @@ struct SrtEarlyStats {
 	std::atomic<uint64_t> hits {0}, early_waits {0}, fallbacks {0}, registered {0}, copies {0};
 	std::atomic<uint64_t> verified {0}, mismatches {0}, ticks_ahead {0}, ring_created {0}, gated {0};
 	std::atomic<uint64_t> inline_copies {0}, coarse_ignored {0}, ring_writes {0};
+	std::atomic<uint64_t> rej_overlap {0}, rej_full {0}, rej_exists {0}, rej_stale {0}, evicted_armed {0};
 	std::atomic<uint64_t> cause[13] {};
 };
 SrtEarlyStats g_srt_early;
@@ -2788,10 +2789,15 @@ void SrtEarlyReport() {
 			used += w > 0 ? static_cast<size_t>(w) : 0;
 		}
 	}
-	std::fprintf(stderr, "[srt-early] fallos por causa:%s | anillo creadas %llu (escrituras sobre anillo %llu) | copias omitidas sin lectura %llu | copia inmediata (mismo cmdbuf) %.1f/s | marcas por pagina ignoradas %.1f/s\n",
+	std::fprintf(stderr, "[srt-early] fallos por causa:%s | anillo creadas %llu (escrituras sobre anillo %llu; rechazos: solape %llu llenas %llu ya-existe %llu anillo-viejo %llu; expulsadas-armadas %llu) | copias omitidas sin lectura %llu | copia inmediata (mismo cmdbuf) %.1f/s | marcas por pagina ignoradas %.1f/s\n",
 	             used != 0 ? causes : " ninguno",
 	             static_cast<unsigned long long>(g_srt_early.ring_created.exchange(0)),
 	             static_cast<unsigned long long>(g_srt_early.ring_writes.exchange(0)),
+	             static_cast<unsigned long long>(g_srt_early.rej_overlap.exchange(0)),
+	             static_cast<unsigned long long>(g_srt_early.rej_full.exchange(0)),
+	             static_cast<unsigned long long>(g_srt_early.rej_exists.exchange(0)),
+	             static_cast<unsigned long long>(g_srt_early.rej_stale.exchange(0)),
+	             static_cast<unsigned long long>(g_srt_early.evicted_armed.exchange(0)),
 	             static_cast<unsigned long long>(g_srt_early.gated.exchange(0)), static_cast<double>(inl) / seconds,
 	             static_cast<double>(g_srt_early.coarse_ignored.exchange(0)) / seconds);
 }
@@ -2852,6 +2858,7 @@ void BufferCache::SrtEarlyAddLocked(uint64_t vaddr, uint64_t size, bool ring, in
 	if (auto next = m_srt_early.lower_bound(vaddr);
 	    (next != m_srt_early.end() && next->first < vaddr + size) ||
 	    (next != m_srt_early.begin() && std::prev(next)->first + std::prev(next)->second.size > vaddr)) {
+		g_srt_early.rej_overlap.fetch_add(1, std::memory_order_relaxed);
 		return;
 	}
 	if (m_srt_early_free_slots.empty()) {
@@ -2863,7 +2870,29 @@ void BufferCache::SrtEarlyAddLocked(uint64_t vaddr, uint64_t size, bool ring, in
 				victim = it;
 			}
 		}
+		// v-srtring3 (12-14): an entry armed by a write that never completed on its thread (two
+		// threads, async batches) or never read again stayed armed for ever and could not be evicted:
+		// with the 256 slots full of them nothing new was registered ("anillo creadas 0" with 500k
+		// writes over the ring). Evicting one only sends its next read to the ordinary path.
+		// KYTY_SRT_EVICT_ARMED=0: as before.
+		static const bool evict_armed = [] {
+			const char* value = std::getenv("KYTY_SRT_EVICT_ARMED");
+			return value == nullptr || value[0] != '0';
+		}();
+		if (victim == m_srt_early.end() && evict_armed) {
+			for (auto it = m_srt_early.begin(); it != m_srt_early.end(); ++it) {
+				if ((it->second.copy_tick == 0 || m_scheduler.IsFree(it->second.copy_tick)) &&
+				    (victim == m_srt_early.end() || it->second.last_use < victim->second.last_use)) {
+					victim = it;
+				}
+			}
+			if (victim != m_srt_early.end() && victim->second.armed) {
+				m_srt_early_armed.fetch_sub(1, std::memory_order_relaxed);
+				g_srt_early.evicted_armed.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
 		if (victim == m_srt_early.end()) {
+			g_srt_early.rej_full.fetch_add(1, std::memory_order_relaxed);
 			return;
 		}
 		m_srt_early_free_slots.push_back(victim->second.slot);
@@ -2925,6 +2954,7 @@ void BufferCache::SrtEarlyNoteWrite(uint64_t vaddr, uint64_t size, bool coarse) 
 				now = SrtEarlyNowMs();
 			}
 			if (now - ring.last_read_ms > SrtEarlyRingWindowMs) {
+				g_srt_early.rej_stale.fetch_add(1, std::memory_order_relaxed);
 				continue;
 			}
 			// First phase + k * stride at or after vaddr, inside this window and the write.
@@ -2948,7 +2978,9 @@ void BufferCache::SrtEarlyNoteWrite(uint64_t vaddr, uint64_t size, bool coarse) 
 				     k < SrtEarlyRingMaxPerWrite && p < end && (p >> SrtEarlyRingShift) == w &&
 				     (pass == 0 || !ahead || p < next);
 				     k++, p += ring.stride) {
-					if (m_srt_early.find(p) == m_srt_early.end()) {
+					if (m_srt_early.find(p) != m_srt_early.end()) {
+						g_srt_early.rej_exists.fetch_add(1, std::memory_order_relaxed);
+					} else {
 						const auto before = m_srt_early.size();
 						SrtEarlyAddLocked(p, ring.size, true, now);
 						if (m_srt_early.size() != before) {
