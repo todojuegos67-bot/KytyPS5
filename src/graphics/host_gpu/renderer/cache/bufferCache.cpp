@@ -2717,7 +2717,7 @@ namespace {
 struct SrtEarlyStats {
 	std::atomic<uint64_t> hits {0}, early_waits {0}, fallbacks {0}, registered {0}, copies {0};
 	std::atomic<uint64_t> verified {0}, mismatches {0}, ticks_ahead {0}, ring_created {0}, gated {0};
-	std::atomic<uint64_t> inline_copies {0}, coarse_ignored {0};
+	std::atomic<uint64_t> inline_copies {0}, coarse_ignored {0}, ring_writes {0};
 	std::atomic<uint64_t> cause[13] {};
 };
 SrtEarlyStats g_srt_early;
@@ -2788,9 +2788,10 @@ void SrtEarlyReport() {
 			used += w > 0 ? static_cast<size_t>(w) : 0;
 		}
 	}
-	std::fprintf(stderr, "[srt-early] fallos por causa:%s | anillo creadas %llu | copias omitidas sin lectura %llu | copia inmediata (mismo cmdbuf) %.1f/s | marcas por pagina ignoradas %.1f/s\n",
+	std::fprintf(stderr, "[srt-early] fallos por causa:%s | anillo creadas %llu (escrituras sobre anillo %llu) | copias omitidas sin lectura %llu | copia inmediata (mismo cmdbuf) %.1f/s | marcas por pagina ignoradas %.1f/s\n",
 	             used != 0 ? causes : " ninguno",
 	             static_cast<unsigned long long>(g_srt_early.ring_created.exchange(0)),
+	             static_cast<unsigned long long>(g_srt_early.ring_writes.exchange(0)),
 	             static_cast<unsigned long long>(g_srt_early.gated.exchange(0)), static_cast<double>(inl) / seconds,
 	             static_cast<double>(g_srt_early.coarse_ignored.exchange(0)) / seconds);
 }
@@ -2899,9 +2900,23 @@ void BufferCache::SrtEarlyNoteWrite(uint64_t vaddr, uint64_t size, bool coarse) 
 	const auto      end = vaddr + size;
 	if (!m_srt_early_rings.empty()) {
 		int64_t now = 0;
-		for (uint64_t w = vaddr >> SrtEarlyRingShift, last = (end - 1) >> SrtEarlyRingShift, n = 0; w <= last && n < 4;
-		     w++, n++) {
-			auto found = m_srt_early_rings.find(w);
+		// v-srtring2 (12-14): the writer's V# range is often the whole buffer (MBs): only its first 4
+		// 1 MB windows were looked at, never the ring's ("anillo creadas 0" with 05427e280). Now
+		// every learned ring window inside the write (the ring map is small).
+		const uint64_t first_w = vaddr >> SrtEarlyRingShift, last_w = (end - 1) >> SrtEarlyRingShift;
+		uint64_t       windows[16];
+		uint32_t       window_count = 0;
+		if (last_w - first_w < 16) {
+			for (uint64_t w = first_w; w <= last_w; w++) windows[window_count++] = w;
+		} else {
+			for (const auto& [w, r]: m_srt_early_rings) {
+				if (w >= first_w && w <= last_w && r.stride != 0 && window_count < 16) windows[window_count++] = w;
+			}
+		}
+		g_srt_early.ring_writes.fetch_add(window_count != 0 ? 1u : 0u, std::memory_order_relaxed);
+		for (uint32_t wi = 0; wi < window_count; wi++) {
+			const uint64_t w     = windows[wi];
+			auto           found = m_srt_early_rings.find(w);
 			if (found == m_srt_early_rings.end() || found->second.stride == 0) {
 				continue;
 			}
@@ -2926,11 +2941,11 @@ void BufferCache::SrtEarlyNoteWrite(uint64_t vaddr, uint64_t size, bool coarse) 
 				return value != nullptr && value[0] == '1';
 			}();
 			uint64_t next = ring.last_addr + ring.stride;
-			const bool ahead = !from_start && next >= start && next + ring.size <= end && (next >> SrtEarlyRingShift) == w;
+			const bool ahead = !from_start && next >= start && next < end && (next >> SrtEarlyRingShift) == w;
 			uint32_t k = 0;
 			for (int pass = ahead ? 0 : 1; pass < 2; pass++) {
 				for (uint64_t p = pass == 0 ? next : start;
-				     k < SrtEarlyRingMaxPerWrite && p + ring.size <= end && (p >> SrtEarlyRingShift) == w &&
+				     k < SrtEarlyRingMaxPerWrite && p < end && (p >> SrtEarlyRingShift) == w &&
 				     (pass == 0 || !ahead || p < next);
 				     k++, p += ring.stride) {
 					if (m_srt_early.find(p) == m_srt_early.end()) {
