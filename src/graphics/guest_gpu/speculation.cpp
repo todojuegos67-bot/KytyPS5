@@ -565,7 +565,14 @@ bool Speculation::StatePass(const Job& job, uint64_t which) {
 	uint32_t       size = full;
 	if (!shadow_only) {
 		static std::atomic<int>* ramp_slot = nullptr; // (the state pass: one thread at a time)
-		const int ramp = AbInterruptores::Cached(ramp_slot, "KYTY_PAR_TROZO_RAMPA");
+		// (adelanta, 12-14) Por entorno tambien, y 16 por defecto en el modo 4 (=0 lo quita): log 20261214-055251-490,
+		// esperas al primer trozo 1.00 ms/fot (2.0/fot) con trozos de 128 draws; la ventana A/B, si la hay, manda.
+		static const int ramp_env = [] {
+			const char* v = std::getenv("KYTY_PAR_TROZO_RAMPA");
+			return v != nullptr ? static_cast<int>(std::strtol(v, nullptr, 10)) : 16;
+		}();
+		const int ramp_ab = AbInterruptores::Cached(ramp_slot, "KYTY_PAR_TROZO_RAMPA");
+		const int ramp    = ramp_ab > 0 ? ramp_ab : ramp_env;
 		if (ramp > 0) size = std::min<uint32_t>(full, static_cast<uint32_t>(std::clamp(ramp, 8, 128)));
 	}
 	// (par-ligero) A light one: no boundaries, one chunk, the whole of it, for its record only (not for the workers).
@@ -664,6 +671,10 @@ bool Speculation::StatePass(const Job& job, uint64_t which) {
 		const bool followed = processed == Pm4ProcessResult::Complete || boundary;
 		if (entry != nullptr && which == m_pass && followed) {
 			if (boundary && size < full) ++m_ramp_chunks; // (par-trozo)
+			if (entry->chunks.empty() && !m_compute && entry->pushed_ns != 0) { // (adelanta)
+				Velo::g_cut0_ns.fetch_add(NowNs() - entry->pushed_ns, std::memory_order_relaxed);
+				Velo::g_cut0_n.fetch_add(1, std::memory_order_relaxed);
+			}
 			entry->pass = which;
 			entry->chunks.push_back(std::move(chunk));
 			m_ahead_wake.notify_all();
@@ -2312,7 +2323,7 @@ void Speculation::Report() {
 		            CorteAnillo::On() ? "PUESTO" : "APAGADO (KYTY_CORTE_ANILLO=0, solo medida)", no / frames, ch / frames, rf / frames, by / frames / 1024.0, sg / frames, ns / frames / 1e6,
 		            t(CorteAnillo::g_dups) / frames);
 	}
-	if (Corte::ParOn() && !m_compute) Velo::Report(frames); // (velo)
+	if (!m_compute) Velo::Report(frames); // (velo; adelanta: tambien en el modo 4 solo)
 	if (Corte::ParOn() || CorteLimpias::g_checked.load(std::memory_order_relaxed) != 0) { // (corte-limpias / corte-tex)
 		const auto t = [](std::atomic<uint64_t>& a) { return static_cast<double>(a.exchange(0, std::memory_order_relaxed)); };
 		const double ch = t(CorteLimpias::g_checked), st = t(CorteLimpias::g_stops), ns = t(CorteLimpias::g_ns),
