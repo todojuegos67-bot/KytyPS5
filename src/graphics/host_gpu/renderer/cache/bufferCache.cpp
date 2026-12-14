@@ -4947,10 +4947,12 @@ void BufferCache::UploadDirtyRanges(Buffer& buffer, uint64_t vaddr, uint64_t siz
 			}
 		}
 		copies.resize(merged);
+		AcbDiag::t_upload = AcbDiag::On(); // (acb-diag2: subida CPU->GPU, no escritura de shader)
 		for (const auto& copy: copies) {
 			InvalidateCopyFeedback(buffer.CpuAddress() + copy.dstOffset, copy.size);
 			NoteGpuWrite(buffer.CpuAddress() + copy.dstOffset, copy.size);
 		}
+		AcbDiag::t_upload = false;
 		// Pages dirty since before the open command buffer began: copied ahead of all its commands.
 		if (const auto prologue = m_scheduler.UploadPrologue(last_dirty, buffer.written_serial)) {
 			// By device address, all of the prologue's as one command (FlushPrologueCopies): a copy command per buffer

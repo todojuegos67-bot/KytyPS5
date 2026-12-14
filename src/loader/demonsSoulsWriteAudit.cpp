@@ -1705,7 +1705,11 @@ bool ReadbackUnwatched(uint64_t address, uint64_t bytes, Counter which) noexcept
 			uint32_t   words[4] {};
 			const bool valid = bytes >= 16 && !Libs::LibKernel::Memory::ReadFaults(address, 16);
 			if (valid) std::memcpy(words, reinterpret_cast<const void*>(address), 16);
-			AcbDiag::Read(address, bytes, needed, done, valid, words);
+			// (acb-diag2) Bytes de la GPU aun sin bajar en el rango y si una lectura fallaria (los bajaria): sin ninguna de
+			// las dos cosas, nada perdido.
+			const bool gpu_dirty = Libs::LibKernel::Memory::GpuDirtyBytesAnyThread(address, bytes);
+			const bool faults    = gpu_dirty && Libs::LibKernel::Memory::ReadFaults(address, bytes);
+			AcbDiag::Read(address, bytes, needed, done, valid, words, gpu_dirty, faults);
 		}
 	} diag {address, bytes, which == RCopy && AcbDiag::On()};
 	struct Settle {

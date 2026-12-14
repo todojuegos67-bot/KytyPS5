@@ -63,7 +63,10 @@ struct Write {
 	uint64_t begin = 0, end = 0, tick = 0, seq = 0;
 	Ctx      ctx {};
 	int64_t  ns = 0;
+	bool     spec = false, upload = false; // (acb-diag2) traducida especulativamente; subida CPU->GPU (no escritura de shader)
 };
+// (acb-diag2) BufferCache::UploadDirtyRanges: la nota que sigue es la subida de bytes de la CPU, no una escritura de la GPU.
+inline thread_local bool t_upload = false;
 constexpr size_t      WriteRing = 8192;
 inline Write          g_writes[WriteRing];
 inline uint64_t       g_write_n = 0;
@@ -79,9 +82,10 @@ inline void NoteWrite(uint64_t vaddr, uint64_t size, bool spec) {
 	const uint64_t tick = CurTick();
 	std::lock_guard lock(g_mutex);
 	auto& w = g_writes[g_write_n++ % WriteRing];
-	w       = {vaddr, vaddr + size, tick, g_seq.fetch_add(1, std::memory_order_relaxed), t_ctx, NowNs()};
-	if (spec) w.ctx.worker |= 0x8000u; // (traducida por un trabajador: aun no confirmada)
-	if (!spec && t_ctx.queue < Queues) {
+	w       = {vaddr, vaddr + size, tick, g_seq.fetch_add(1, std::memory_order_relaxed), t_ctx, NowNs(), spec, t_upload};
+	// (acb-diag2) Antes: ctx.worker |= 0x8000 y "TRABAJADOR" si ese bit; el hilo de render tiene worker 0xffff (bit puesto):
+	// TODA escritura salia como "TRABAJADOR". Ahora: especulativa aparte (spec) y quien la tradujo (render / trabajador).
+	if (!spec && !t_upload && t_ctx.queue < Queues) {
 		g_q_last_write_tick[t_ctx.queue] = tick;
 		g_q_writes_since_label[t_ctx.queue]++;
 	}
@@ -91,7 +95,7 @@ inline bool LastWriteLocked(uint64_t a, uint64_t n, Write* out, bool render_only
 	const uint64_t count = g_write_n < WriteRing ? g_write_n : WriteRing;
 	for (uint64_t i = 0; i < count; ++i) {
 		const auto& w = g_writes[(g_write_n - 1 - i) % WriteRing];
-		if (render_only && (w.ctx.worker & 0x8000u) != 0) continue;
+		if (render_only && w.spec) continue;
 		if (w.begin < a + n && a < w.end) {
 			*out = w;
 			return true;
@@ -104,15 +108,15 @@ inline void FormatWrite(char* s, size_t n, bool found, const Write& w, uint64_t 
 		std::snprintf(s, n, "ultima-escritura-GPU: ninguna en el anillo");
 		return;
 	}
-	std::snprintf(s, n, "ultima-escritura-GPU: [0x%llx,+0x%llx) %s cola %u serie %llu trozo %u tick %llu (%s) hace %.2f ms",
+	std::snprintf(s, n, "ultima-escritura-GPU: [0x%llx,+0x%llx) %s%s%s cola %u serie %llu trozo %u tick %llu (%s) hace %.2f ms",
 	              static_cast<unsigned long long>(w.begin), static_cast<unsigned long long>(w.end - w.begin),
-	              (w.ctx.worker & 0x8000u) != 0 ? "TRABAJADOR" : "render", w.ctx.queue, static_cast<unsigned long long>(w.ctx.serial),
+	              w.upload ? "SUBIDA-CPU " : "", w.spec ? "ESPECULATIVA " : "", w.ctx.worker == 0xffff ? "render" : "TRABAJADOR", w.ctx.queue, static_cast<unsigned long long>(w.ctx.serial),
 	              w.ctx.chunk, static_cast<unsigned long long>(w.tick), w.tick <= known ? "COMPLETADA" : "SIN COMPLETAR",
 	              static_cast<double>(NowNs() - w.ns) / 1e6);
 }
 
 struct Counters {
-	std::atomic<uint64_t> reads {0}, reads_bad {0}, reads_dl {0}, reads_prot {0};
+	std::atomic<uint64_t> reads {0}, reads_bad {0}, reads_dl {0}, reads_prot {0}, reads_f1e10 {0};
 	std::atomic<uint64_t> lab_imm[2] {}, lab_def[2] {}, lab_adel[2] {}, lab_spec {0};
 	std::atomic<uint64_t> copies[4] {}, copies_src_pending {0};
 	std::atomic<uint64_t> commits {0}, commit_blocked {0}, commit_none {0};
@@ -123,10 +127,15 @@ inline Counters g;
 // ---- (a) lecturas -----------------------------------------------------------------------------------------------
 // needed: la lectura iba a fallar (paginas de GPU); downloaded: TryReadbackRange la descargo. words: 4 palabras leidas
 // (valid=false: el rango seguia protegido y no se leyo, para no provocar un fallo extra).
-inline void Read(uint64_t address, uint64_t bytes, bool needed, bool downloaded, bool valid, const uint32_t* words) {
+// (acb-diag2) gpu_dirty: al salir del gancho la cache aun tiene bytes de la GPU sin bajar en el rango (HasGpuDirtyBytes).
+// PERDIDA = gpu_dirty y nadie los bajaria (ni el gancho los descargo ni una lectura fallaria): el juego lee bytes viejos.
+// Antes "INVALIDA" era palabra0 > 0x10000: 0x501502f9 es el float 1.0e10 (centinela legitimo), no basura.
+inline void Read(uint64_t address, uint64_t bytes, bool needed, bool downloaded, bool valid, const uint32_t* words,
+                 bool gpu_dirty = false, bool faults_after = false) {
 	if (!On() || !g_game.load(std::memory_order_relaxed)) return;
 	const uint64_t n   = g.reads.fetch_add(1, std::memory_order_relaxed);
-	const bool     bad = valid && words[0] > 0x10000u;
+	const bool     bad = gpu_dirty && !downloaded && !faults_after; // (acb-diag2: perdida real)
+	if (valid && words[0] == 0x501502f9u) g.reads_f1e10.fetch_add(1, std::memory_order_relaxed);
 	if (downloaded) g.reads_dl.fetch_add(1, std::memory_order_relaxed);
 	if (!valid) g.reads_prot.fetch_add(1, std::memory_order_relaxed);
 	if (bad) g.reads_bad.fetch_add(1, std::memory_order_relaxed);
@@ -141,11 +150,11 @@ inline void Read(uint64_t address, uint64_t bytes, bool needed, bool downloaded,
 	}
 	char last[256];
 	FormatWrite(last, sizeof(last), found, w, known);
-	std::printf("[acb-diag-lect] %.1f ms #%llu%s addr 0x%llx bytes %llu | %s | tick completado %llu actual %llu | gancho: %s | "
-	            "palabras %s %08x %08x %08x %08x\n",
-	            Ms(NowNs()), static_cast<unsigned long long>(n), bad ? " INVALIDA" : "", static_cast<unsigned long long>(address),
+	std::printf("[acb-diag-lect] %.1f ms #%llu%s addr 0x%llx bytes %llu | %s | tick completado %llu actual %llu | bytes GPU sin bajar: %s | "
+	            "gancho: %s | palabras %s %08x %08x %08x %08x\n",
+	            Ms(NowNs()), static_cast<unsigned long long>(n), bad ? " PERDIDA" : "", static_cast<unsigned long long>(address),
 	            static_cast<unsigned long long>(bytes), last, static_cast<unsigned long long>(known), static_cast<unsigned long long>(cur),
-	            downloaded ? "DESCARGO" : needed ? "habia que descargar y NO pudo" : "nada que descargar (sin paginas de GPU)",
+	            gpu_dirty ? "SI" : "no", downloaded ? "DESCARGO" : needed ? "habia que descargar y NO pudo" : "nada que descargar (sin paginas de GPU)",
 	            valid ? "" : "(protegida, no leidas)", valid ? words[0] : 0, valid ? words[1] : 0, valid ? words[2] : 0, valid ? words[3] : 0);
 	std::fflush(stdout);
 }
@@ -206,7 +215,7 @@ inline void NoteCopy(uint64_t dst, uint64_t src, uint64_t bytes, int branch) {
 		std::lock_guard lock(g_mutex);
 		found = LastWriteLocked(src, bytes, &w);
 	}
-	const bool pending = found && w.tick > known;
+	const bool pending = found && !w.upload && w.tick > known && branch == 0; // (acb-diag2: solo copias CPU de escrituras reales)
 	if (pending) g.copies_src_pending.fetch_add(1, std::memory_order_relaxed);
 	static std::atomic<uint32_t> lines {0};
 	if (!g_game.load(std::memory_order_relaxed)) return;
@@ -385,11 +394,11 @@ inline void StartWatchdog(const std::atomic<uint64_t>* flips, const std::atomic<
 			}
 			if (now - last_report >= 5000000000) {
 				last_report = now;
-				std::printf("[acb-diag] 5 s: lecturas %llu (invalidas %llu, descargadas %llu, protegidas %llu) | etiquetas grafica inm %llu dif %llu "
+				std::printf("[acb-diag] 5 s: lecturas %llu (PERDIDAS %llu, descargadas %llu, protegidas %llu, float 1e10 %llu) | etiquetas grafica inm %llu dif %llu "
 				            "ADEL %llu, computo inm %llu dif %llu ADEL %llu, en trabajador %llu | copias CPU %llu GPU %llu directa %llu trabajador "
-				            "%llu, origen sin completar %llu | confirmaciones ACB %llu (bloqueadas %llu, nada %llu) | esperas no cumplidas %llu\n",
+				            "%llu, CPU con origen GPU sin completar %llu | confirmaciones ACB %llu (bloqueadas %llu, nada %llu) | esperas no cumplidas %llu\n",
 				            (unsigned long long) g.reads.load(), (unsigned long long) g.reads_bad.load(), (unsigned long long) g.reads_dl.load(),
-				            (unsigned long long) g.reads_prot.load(), (unsigned long long) g.lab_imm[0].load(), (unsigned long long) g.lab_def[0].load(),
+				            (unsigned long long) g.reads_prot.load(), (unsigned long long) g.reads_f1e10.load(), (unsigned long long) g.lab_imm[0].load(), (unsigned long long) g.lab_def[0].load(),
 				            (unsigned long long) g.lab_adel[0].load(), (unsigned long long) g.lab_imm[1].load(), (unsigned long long) g.lab_def[1].load(),
 				            (unsigned long long) g.lab_adel[1].load(), (unsigned long long) g.lab_spec.load(), (unsigned long long) g.copies[0].load(),
 				            (unsigned long long) g.copies[1].load(), (unsigned long long) g.copies[2].load(), (unsigned long long) g.copies[3].load(),
