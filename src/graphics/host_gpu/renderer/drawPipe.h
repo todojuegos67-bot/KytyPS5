@@ -50,7 +50,11 @@ struct PreparedPrograms {
 	bool                                       writes_unbounded = false;
 };
 
-enum class Kind : uint8_t { DrawIndex, DrawAuto, Event };
+enum class Kind : uint8_t { DrawIndex, DrawAuto, Event, Pm4 };
+
+// Kind::Pm4: a PM4 packet handler (KYTY_CP_OP_PARSER signature) run on stage B, in order.
+using Pm4Handler = uint32_t (*)(CommandProcessor&, uint32_t, const uint32_t*, uint32_t, uint32_t);
+constexpr uint32_t kPm4MaxDw = 8;
 
 struct Packet {
 	Kind              kind      = Kind::DrawIndex;
@@ -68,6 +72,10 @@ struct Packet {
 	// KYTY_DRAW_PIPE_EVENTS: an occlusion dump (0x39) runs in order on stage B with these.
 	uint64_t          event_address       = 0;
 	uint32_t          event_count_control = 0;
+	// Kind::Pm4: the packet's words (header first) and its handler (KYTY_DRAW_PIPE_RELEASE_MEM).
+	Pm4Handler        pm4_handler = nullptr;
+	uint32_t          pm4_dw      = 0;
+	uint32_t          pm4[kPm4MaxDw] = {};
 };
 
 enum class Reason : uint8_t {
@@ -101,6 +109,13 @@ void Cancel();
 // Stage A, with draws in flight: queues the event for the draw thread.
 void QueueEvent(CommandProcessor& cp, uint32_t event_type, uint32_t event_index, uint64_t event_address = 0,
                 uint32_t event_count_control = 0);
+// KYTY_DRAW_PIPE_RELEASE_MEM=1 (off): a NOP R_RELEASE_MEM without interrupt behind draws in flight
+// runs on stage B in order (its label write and barrier after those draws) instead of draining.
+[[nodiscard]] bool ReleaseMemEnabled();
+// Stage A, with draws in flight: queues the packet (packet_dw words, header first) for stage B.
+// [write_address, + write_size) is the guest memory it writes, kept pending until it ran.
+void QueuePm4(CommandProcessor& cp, Pm4Handler handler, const uint32_t* packet, uint32_t packet_dw,
+              uint64_t write_address, uint64_t write_size);
 // Stage A: waits until stage B has run every packet. Nothing when none are in flight.
 void Drain(Reason reason, uint32_t opcode = 0);
 // KYTY_DRAW_PIPE_ASYNC=1 (off by default): the pipe runs with the async-compute thread too
