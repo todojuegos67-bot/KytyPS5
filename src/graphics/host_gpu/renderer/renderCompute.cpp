@@ -550,8 +550,139 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 	return consumed;
 }
 
+static bool ConsumeComputeMetaClearFull(const ShaderComputeInputInfo& input,
+                                        const CommandBuffer&          buffer);
+
+// KYTY_OPT_DISPATCH=1 (off by default). Every dispatch asked the texture cache, buffer by buffer
+// and under its lock each time, whether the buffer's address is surface metadata (IsMeta) and
+// whether a written one can be cleared as metadata (ClearMeta): 1-2 lock round trips per bound
+// buffer, for the thousands of dispatches of the same shader in a burst, and almost always "no".
+// The answer depends only on the shader's buffer usage, the buffers' base addresses and the
+// metadata address set (TextureCache::MetaGeneration). So, without any lock:
+// - no metadata address at all: no buffer can be metadata; IsMeta and ClearMeta are false for all;
+// - same program, same buffer bases, same metadata generation as a previous dispatch on this
+//   thread that answered "not consumed": the same answer (a "not consumed" answer changes nothing:
+//   ClearMeta only writes when it returns true, and then the dispatch is consumed, not memoized).
+// KYTY_OPT_DISPATCH_VERIFY=1: also asks in full and compares ([opt-dispatch] different=, logged);
+// the full answer is used. [opt-dispatch] every 5 s with either variable.
+static bool OptDispatchEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_OPT_DISPATCH");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
+}
+static bool OptDispatchVerify() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_OPT_DISPATCH_VERIFY");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
+}
+namespace {
+struct OptDispatchStats {
+	std::atomic<uint64_t> checks {0}, empty_set {0}, memo_hits {0}, full {0}, verified {0}, different {0};
+	std::atomic<int64_t>  last_report {0};
+};
+OptDispatchStats g_opt_dispatch;
+void ReportOptDispatch() {
+	const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+	                    std::chrono::steady_clock::now().time_since_epoch())
+	                    .count();
+	auto last = g_opt_dispatch.last_report.load(std::memory_order_relaxed);
+	if (last == 0) {
+		g_opt_dispatch.last_report.compare_exchange_strong(last, ms);
+		return;
+	}
+	if (ms - last < 5000 || !g_opt_dispatch.last_report.compare_exchange_strong(last, ms)) return;
+	const double s = static_cast<double>(ms - last) / 1000.0;
+	std::fprintf(stderr,
+	             "[opt-dispatch] meta-clear checks %.0f/s: no metadata at all %.0f/s, same as before %.0f/s, asked in "
+	             "full %.0f/s | verify: %llu compared, %llu different\n",
+	             static_cast<double>(g_opt_dispatch.checks.exchange(0)) / s,
+	             static_cast<double>(g_opt_dispatch.empty_set.exchange(0)) / s,
+	             static_cast<double>(g_opt_dispatch.memo_hits.exchange(0)) / s,
+	             static_cast<double>(g_opt_dispatch.full.exchange(0)) / s,
+	             static_cast<unsigned long long>(g_opt_dispatch.verified.exchange(0)),
+	             static_cast<unsigned long long>(g_opt_dispatch.different.exchange(0)));
+}
+struct MetaClearMemo {
+	const void*           cache      = nullptr;
+	const void*           program    = nullptr;
+	uint64_t              generation = 0;
+	std::vector<uint64_t> bases;
+	bool                  valid = false;
+};
+thread_local MetaClearMemo t_meta_clear_memo;
+} // namespace
+
 static bool ConsumeComputeMetaClear(const ShaderComputeInputInfo& input,
                                     const CommandBuffer&          buffer) {
+	if (!OptDispatchEnabled()) {
+		return ConsumeComputeMetaClearFull(input, buffer);
+	}
+	const auto& program   = *input.stage.program;
+	const auto& resources = *input.stage.resources;
+	if (resources.buffers.size() != program.info.buffers.size()) {
+		EXIT("compute runtime buffer count does not match shader metadata\n");
+	}
+	auto&      cache      = buffer.GetContext().GetTextureCache();
+	const auto generation = cache.MetaGeneration(); // read before the full answer, kept with it
+	const bool empty_set  = cache.MetaCount() == 0;
+	auto&      memo       = t_meta_clear_memo;
+	bool       same       = false;
+	if (!empty_set && memo.valid && memo.cache == &cache && memo.program == &program &&
+	    memo.generation == generation && memo.bases.size() == program.info.buffers.size()) {
+		same = true;
+		for (uint32_t i = 0; same && i < program.info.buffers.size(); i++) {
+			same = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]).Base48() == memo.bases[i];
+		}
+	}
+	static const bool queue_stats = std::getenv("KYTY_QUEUE_STATS") != nullptr;
+	const bool        stats       = OptDispatchVerify() || queue_stats;
+	const bool verify = OptDispatchVerify();
+	if (stats) {
+		g_opt_dispatch.checks.fetch_add(1, std::memory_order_relaxed);
+		g_opt_dispatch.empty_set.fetch_add(empty_set ? 1u : 0u, std::memory_order_relaxed);
+		g_opt_dispatch.memo_hits.fetch_add(same ? 1u : 0u, std::memory_order_relaxed);
+		g_opt_dispatch.full.fetch_add(empty_set || same ? 0u : 1u, std::memory_order_relaxed);
+		ReportOptDispatch();
+	}
+	if ((empty_set || same) && !verify) {
+		return false;
+	}
+	const bool consumed = ConsumeComputeMetaClearFull(input, buffer);
+	if (verify && (empty_set || same)) {
+		g_opt_dispatch.verified.fetch_add(1, std::memory_order_relaxed);
+		if (consumed) {
+			g_opt_dispatch.different.fetch_add(1, std::memory_order_relaxed);
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1, std::memory_order_relaxed) < 32) {
+				std::fprintf(stderr,
+				             "[opt-dispatch-verify] %016llx: meta-clear answered \"not consumed\" (%s) but the full "
+				             "check consumed the dispatch\n",
+				             static_cast<unsigned long long>(program.shader_hash),
+				             empty_set ? "no metadata" : "same as before");
+			}
+		}
+	}
+	if (consumed || empty_set) {
+		memo.valid = false;
+		return consumed;
+	}
+	memo.valid      = true;
+	memo.cache      = &cache;
+	memo.program    = &program;
+	memo.generation = generation;
+	memo.bases.resize(program.info.buffers.size());
+	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
+		memo.bases[i] = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]).Base48();
+	}
+	return false;
+}
+
+static bool ConsumeComputeMetaClearFull(const ShaderComputeInputInfo& input,
+                                        const CommandBuffer&          buffer) {
 	const auto& program   = *input.stage.program;
 	const auto& resources = *input.stage.resources;
 	if (resources.buffers.size() != program.info.buffers.size()) {
@@ -1543,6 +1674,9 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
                                     uint32_t thread_group_x, uint32_t thread_group_y,
                                     uint32_t thread_group_z, uint32_t mode) {
 	EXIT_IF(buffer.IsInvalid());
+	// KYTY_CPU_COST: the self time of these two phases is what was "(draw/dispatch own)" inside the
+	// renderer (lock, skip list, inputs; then notes, clears, sparse hint, shared memory).
+	const CpuCost::Phase executor_phase_("Dispatch::Executor");
 	QueueDispatchTimer queue_timer;
 	DispatchRunPost run_post(m_context, buffer);
 	m_context.GetCommandScheduler().PopPendingOperations();
@@ -1790,6 +1924,7 @@ void RenderExecutor::DispatchDirectRecord(uint64_t submit_id, CommandBuffer& buf
                                           uint32_t thread_group_x, uint32_t thread_group_y,
                                           uint32_t thread_group_z, uint32_t mode) {
 	(void)submit_id;
+	const CpuCost::Phase record_prep_phase_("Dispatch::RecordPrep");
 	const bool use_thread_dimensions = input_info.dispatch_thread_dimensions;
 	const auto& program   = *input_info.stage.program;
 	// KYTY_RT_COST: the recording time of an RT pass (decided after the pipeline lookup).
@@ -1839,6 +1974,7 @@ void RenderExecutor::DispatchDirectRecord(uint64_t submit_id, CommandBuffer& buf
 		}
 	}
 	// KYTY_WOLV_UPSCALE_TAA=1: the game's TAA (FUN_03ec6e00) replaced by the chosen upscaler (renderPssr.cpp).
+	std::optional<CpuCost::Phase> clears_phase_(std::in_place, "Dispatch::Clears");
 	if (Config::TaaUpscaleEnabled() && TryTaaUpscale(buffer, cs_regs, input_info)) {
 		return;
 	}
@@ -1852,6 +1988,7 @@ void RenderExecutor::DispatchDirectRecord(uint64_t submit_id, CommandBuffer& buf
 			return;
 		}
 	}
+	clears_phase_.reset();
 
 	if (use_thread_dimensions) {
 		const uint32_t old_x = thread_group_x;

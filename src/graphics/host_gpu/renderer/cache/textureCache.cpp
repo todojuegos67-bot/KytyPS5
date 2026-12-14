@@ -602,6 +602,7 @@ void TextureCache::DeleteImage(ImageId id) {
 		    metadata->second.type == MetaDataInfo::Type::HTile) {
 			// A later binding may have reused this address for another metadata type.
 			m_surface_metas.erase(metadata);
+			NoteMetaSetChanged();
 		}
 	}
 	UnregisterImage(id);
@@ -1776,7 +1777,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		auto& image         = m_slot_images[id];
 		image.info.metadata = desc.info.metadata;
 		// Native color metadata must not retain a reused HTile/CMask/FMask clear flag.
-		m_surface_metas.erase(range.address);
+		if (m_surface_metas.erase(range.address) != 0) NoteMetaSetChanged();
 		if (range.size == 0 || desc.info.resources.levels != 1) {
 			return;
 		}
@@ -2506,6 +2507,7 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 		m_surface_metas.emplace(desc.info.metadata.range.address,
 		                        MetaDataInfo {.type       = MetaDataInfo::Type::HTile,
 		                                      .clear_mask = image.info.htile_clear_mask});
+		NoteMetaSetChanged();
 	}
 	RefreshImage(id);
 	CommitGpuWrite(image);
@@ -3089,6 +3091,7 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 		const auto base = metadata->first;
 		if (base >= address && base < address + size) {
 			metadata = m_surface_metas.erase(metadata);
+			NoteMetaSetChanged();
 		} else {
 			++metadata;
 		}
