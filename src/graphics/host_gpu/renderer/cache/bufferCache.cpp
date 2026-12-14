@@ -7027,8 +7027,15 @@ void BufferCache::SynchronizeAndMarkWritten(
 			const char* value = std::getenv("KYTY_UPLOAD_PROTECT_BATCH");
 			return value != nullptr && value[0] == '1';
 		}();
+		// KYTY_OPT_DISPATCH=1 turns the batch on too: the tracked syncs of the heavy single
+		// dispatches (Late Skinning eaa507075716aa3b and others, ~200 spans over 17-64 regions)
+		// spent ~240 us in the per-span protection passes ("UR::State regions17-64").
+		static const bool opt_dispatch = [] {
+			const char* value = std::getenv("KYTY_OPT_DISPATCH");
+			return value != nullptr && value[0] == '1';
+		}();
 		const bool batch_protect =
-		    SyncToggle::UploadProtectToggled() ? SyncToggle::UploadProtectWindow() : upload_protect_batch;
+		    SyncToggle::UploadProtectToggled() ? SyncToggle::UploadProtectWindow() : (upload_protect_batch || opt_dispatch);
 		m_memory_tracker.ForEachUploadRanges(spans,
 		    [&](uint64_t address, uint64_t bytes) noexcept {
 			    copies.emplace_back(total_size, buffer.Offset(address), bytes);

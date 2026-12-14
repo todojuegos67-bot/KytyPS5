@@ -342,6 +342,12 @@ public:
 		}
 	}
 
+	// KYTY_OPT_DISPATCH_VERIFY (memoryTracker.h, batched upload): the protection the host holds is
+	// the one the bits ask for, as after a ChangeState per span.
+	[[nodiscard]] bool ProtectionMatchesBits() const {
+		return ((~m_gpu_dirty | m_read_lift) ^ m_readable).None() && (m_cpu_dirty ^ m_writable).None();
+	}
+
 	template <DirtySource source, bool enable>
 	void ChangeStateBits(uint64_t vaddr, uint64_t size) {
 		if constexpr (source == DirtySource::Gpu && enable) {
