@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <memory>
 #include <optional>
@@ -567,6 +568,17 @@ bool Toggle() {
 
 namespace {
 
+// Bordes oscuros con la FG de AMD (diagnostico): KYTY_FG_DEBUG=bits. 1: sin HUD-less (flujo optico con el color
+// final); 2: vectores de movimiento con el signo cambiado; 4: reset en cada fotograma (copia, sin interpolar).
+// Sin la variable (0) no cambia nada. Siempre deja una linea [fg-diag] con las entradas reales de la FG.
+uint32_t FgDebug() {
+	static const uint32_t bits = [] {
+		const char* v = std::getenv("KYTY_FG_DEBUG");
+		return v != nullptr ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : 0u;
+	}();
+	return bits;
+}
+
 // The prepare pass for one real frame (g_mutex held): `render` is the size depth and motion are given
 // at; jitter and motion scale as PSSR gives them.
 void PrepareLocked(vk::CommandBuffer command, FfxDimensions2D render, FfxFloatCoords2D jitter,
@@ -596,6 +608,23 @@ void PrepareLocked(vk::CommandBuffer command, FfxDimensions2D render, FfxFloatCo
 	                                        200.0f);
 	g_last_prepare = now;
 
+	if ((FgDebug() & 2u) != 0) {
+		motion_scale = {-motion_scale.x, -motion_scale.y};
+	}
+	if ((FgDebug() & 4u) != 0) {
+		reset = true;
+	}
+	{
+		static uint64_t diag = 0;
+		if ((diag++ % 600u) == 0) {
+			std::fprintf(stderr,
+			             "[fg-diag] render %ux%u, display %ux%u, mv scale %.3f %.3f, jitter %.3f %.3f, profundidad %ux%u "
+			             "(invertida %d), movimiento %ux%u, reset %d, depurar %u\n",
+			             render.width, render.height, g_display.width, g_display.height, motion_scale.x, motion_scale.y,
+			             jitter.x, jitter.y, depth.description.width, depth.description.height, inverted ? 1 : 0,
+			             motion.description.width, motion.description.height, reset ? 1 : 0, FgDebug());
+		}
+	}
 	const uint64_t id     = g_latest + 1;
 	const auto     parity = static_cast<size_t>(id & 1u) * 3u;
 	auto&          c      = *g_contexts;
@@ -807,7 +836,13 @@ void Configure(vk::SwapchainKHR swapchain, uint64_t frame, vk::Rect2D rect, vk::
 		}
 		g_last_configured = frame;
 		g_dump            = dump ? &dump : nullptr;
-		g_hudless         = hudless;
+		g_hudless         = (FgDebug() & 1u) != 0 ? vk::Image {} : hudless;
+		static uint64_t diag = 0;
+		if ((diag++ % 600u) == 0) {
+			std::fprintf(stderr, "[fg-diag] rect %d,%d %ux%u en %ux%u, HUD-less %d\n", rect.offset.x, rect.offset.y,
+			             rect.extent.width, rect.extent.height, g_display.width, g_display.height,
+			             g_hudless ? 1 : 0);
+		}
 		std::lock_guard stats(g_stats_mutex);
 		(repeat ? g_repeats : g_real)++;
 	}
