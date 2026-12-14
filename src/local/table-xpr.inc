@@ -3861,6 +3861,13 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	MedirFases::Mark(MedirFases::PBufs); // (medir-fases)
 	if (!blocks_made)
 		return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: blocks"), TableResult::Native;
+	if (Repite::On()) { // (repite-medida, KYTY_REPITE_MEDIDA=1) programas, descriptores y bloques de este draw en la huella
+		const bool b0 = pair.programs[0]->table_plan.BlockDwords() != 0;
+		const bool b1 = stages > 1 && pair.programs[1]->table_plan.BlockDwords() != 0;
+		Repite::TableUse(pair.vs, pair.ps, pair.programs[0]->shader_hash, stages > 1 ? pair.programs[1]->shader_hash : 0,
+		                 variant.state, table.words.data(), table.words.size(), table.blocks[0].data(),
+		                 b0 ? table.blocks[0].size() : 0, table.blocks[1].data(), b1 ? table.blocks[1].size() : 0);
+	}
 	// (trust1) The normal path's result of an XPR depth draw the registry follows (or a sampled one): its reads
 	// classified (KYTY_RENDER_STATS), compared with a confirmed entry (=2) or one to confirm, and stored.
 	if (trust_depth && !trust_hit && (trust_entry != nullptr || trust_sample)) {
@@ -5355,6 +5362,12 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 	if (!blocks_made) {
 		TableWatchState::g_current.watch = nullptr;
 		return m_dispatch_declined = "table: blocks", false;
+	}
+	if (Repite::On()) { // (repite-medida, KYTY_REPITE_MEDIDA=1) programa, descriptores y bloque de este dispatch
+		const auto& own = OwnTable();
+		const bool  b0  = pair.programs[0]->table_plan.BlockDwords() != 0;
+		Repite::TableUse(pair.vs, 0, pair.programs[0]->shader_hash, 0, 0, own.words.data(), own.words.size(),
+		                 own.blocks[0].data(), b0 ? own.blocks[0].size() : 0, nullptr, 0);
 	}
 	vk::Buffer indirect_buffer = nullptr;
 	uint64_t   indirect_offset = 0;

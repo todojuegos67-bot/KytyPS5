@@ -25,6 +25,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "local/repite-medida.h" // (repite-medida)
+
 extern "C" {
 // 1: graphics command buffers are translated speculatively and committed; 3: the graphics queue's command buffers
 // queued after one translated ahead; 4: ahead on the speculation's threads, from when they are submitted
@@ -262,6 +264,8 @@ private:
 		std::unique_ptr<TejRepro::Acc>   v_acc, v_acc_cs;
 		std::span<const uint32_t>        v_commands;
 		std::optional<Pm4Execution>      v_end;
+		Repite::Acc                      repite_acc; // (repite-medida, KYTY_REPITE_MEDIDA=1) su trozo abierto
+		std::vector<Repite::Rec>         repite;     // (repite-medida) uno por segmento cerrado
 		bool                             v_on = false; // capturado en su traduccion
 	};
 	// What translates: a processor, executors that read the graphics queue's catalog, upload rings, its finished

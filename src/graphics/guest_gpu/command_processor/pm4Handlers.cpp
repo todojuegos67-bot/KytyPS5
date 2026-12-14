@@ -22,6 +22,7 @@
 #include "draw-state-observer.h" // (g1: the observer's generation, native/state-cache.inc)
 #include <xxhash.h> // (g1)
 #include "otros2.h" // (otros2)
+#include "local/repite-medida.h" // (repite-medida, KYTY_REPITE_MEDIDA=1)
 #include "local/redundancia.h" // (redundancia, KYTY_REDUNDANCIA)
 #include "speculation-state.h"
 
@@ -2413,6 +2414,8 @@ KYTY_CP_OP_PARSER(CpOpIndirectCxRegs) {
 	t_ras_src = indirect_address, t_ras_kind = 2; // (sombras29: el bloque)
 	G1State::Block g1_block(0u, cp, indirect_num_dw); // (g1, KYTY_G1_PROBE / KYTY_G1_STATE; native/state-cache.inc)
 	const bool     g1_applies = SyncCommandMemory(indirect_address, uint64_t {indirect_num_dw} * 8u, "IndirectCxRegs");
+	if (Repite::On() && g1_applies) // (repite-medida, KYTY_REPITE_MEDIDA=1: su contenido en la huella del trozo)
+		Repite::Table(false, indirect_buffer, indirect_num_dw, [](uint32_t o) { return NormalizeRegisterOffset(o); });
 	if (g1_block.Synced(indirect_buffer, g1_applies) || !g1_applies) return KYTY_PM4_LEN(cmd_id) - 1u;
 	// (KYTY_PM4_REGFILE: the switch read once a packet; proven raw / ign offsets skip their calls.)
 	const uint32_t rf_mode = Pm4Regfile::Mode(cp);
@@ -2553,6 +2556,8 @@ KYTY_CP_OP_PARSER(CpOpIndirectShRegs) {
 	const auto indirect_address = reinterpret_cast<uint64_t>(indirect_buffer);
 	G1State::Block g1_block(1u, cp, indirect_num_dw); // (g1, KYTY_G1_PROBE / KYTY_G1_STATE; native/state-cache.inc)
 	const bool     g1_applies = SyncCommandMemory(indirect_address, uint64_t {indirect_num_dw} * 8u, "IndirectShRegs");
+	if (Repite::On() && g1_applies) // (repite-medida, KYTY_REPITE_MEDIDA=1: su contenido en la huella del trozo)
+		Repite::Table(true, indirect_buffer, indirect_num_dw, [](uint32_t o) { return NormalizeRegisterOffset(o); });
 	if (g1_block.Synced(indirect_buffer, g1_applies) || !g1_applies) return KYTY_PM4_LEN(cmd_id) - 1u;
 	// (KYTY_PM4_REGFILE: the switch read once a packet; proven raw / ign offsets skip their calls.)
 	const uint32_t rf_mode = Pm4Regfile::Mode(cp);
@@ -2610,6 +2615,8 @@ KYTY_CP_OP_PARSER(CpOpIndirectUcRegs) {
 	const auto indirect_address = reinterpret_cast<uint64_t>(indirect_buffer);
 	G1State::Block g1_block(2u, cp, indirect_num_dw); // (g1, KYTY_G1_PROBE / KYTY_G1_STATE; native/state-cache.inc)
 	const bool     g1_applies = SyncCommandMemory(indirect_address, uint64_t {indirect_num_dw} * 8u, "IndirectUcRegs");
+	if (Repite::On() && g1_applies) // (repite-medida, KYTY_REPITE_MEDIDA=1: su contenido en la huella del trozo)
+		Repite::Table(false, indirect_buffer, indirect_num_dw, [](uint32_t o) { return NormalizeRegisterOffset(o); });
 	if (g1_block.Synced(indirect_buffer, g1_applies) || !g1_applies) return KYTY_PM4_LEN(cmd_id) - 1u;
 	// (KYTY_PM4_REGFILE: the switch read once a packet; proven raw / ign offsets skip their calls.)
 	const uint32_t rf_mode = Pm4Regfile::Mode(cp);

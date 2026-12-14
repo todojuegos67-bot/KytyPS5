@@ -158,6 +158,7 @@
 #include "local/prep-mt.h" // (prep-mt, KYTY_PREP_MT)
 #include "local/par-acb-ya.h" // (par-acb-ya, KYTY_PAR_ACB_YA en KYTY_CONVAR_AB)
 #include "local/gpu-pm4.h" // (gpu-pm4, KYTY_GPU_PM4: etiquetas escritas por la GPU)
+#include "local/repite-medida.h" // (repite-medida, KYTY_REPITE_MEDIDA=1)
 #include <string>
 #include <vector>
 
@@ -3134,8 +3135,17 @@ bool GuestGpu::Process(Submission& submission) {
 			CorteAcb::MaybePrint([](double) {});
 		}
 		if (const double frames = Envio2::NoteFrame(); frames > 0) Envio3::Print(frames); // (envio2/envio3)
+		if (Repite::On()) Repite::EndFrame(); // (repite-medida: [repite] cada 5 s)
 		return true;
 	}
+	// (repite-medida, KYTY_REPITE_MEDIDA=1) La DCB de la cola 0: lo que el hilo de render traduce de ella, un trozo (otro
+	// envio: nada en la huella).
+	const Repite::DcbScope repite_dcb(submission.queue_id == 0 && submission.type == SubmissionType::Graphics);
+	struct RepiteDone {
+		const Repite::DcbScope& scope;
+		const Submission&       s;
+		~RepiteDone() { scope.Complete(s.command_complete); }
+	} repite_done {repite_dcb, submission};
 	const bool first_slice = !submission.started;
 	const PrepMt::ProcessTimer prep_timer; // (prep-mt: ms/fot del render en Process, A/B)
 	// (cola1, KYTY_COLA1=1: solo mide) el trozo, con su tipo; un cull de la cola 0 lleva sus marcas de GPU.
@@ -3844,6 +3854,7 @@ Pm4ProcessResult CommandProcessor::Process(Pm4Execution&             execution,
 		uint64_t previous;
 	} queue_scope(IsAsyncComputeQueue() ? LiveCensus::QueueAsync : 0);
 	LiveCensus::Scope census(LiveCensus::QueueRun, static_cast<uint64_t>(m_interrupt_event_id));
+	const Repite::ProcessScope repite_scope(m_state_only); // (repite-medida, KYTY_REPITE_MEDIDA=1; apagado: un static)
 	ProcessPm4(execution, 0);
 	CensoPm4::Mark(CensoPm4::KSlice); // (w18)
 	return execution.m_buffer_stack.empty() ? Pm4ProcessResult::Complete
@@ -4279,6 +4290,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 		Spec::Refuse(why);
 		execution.m_suspended = true;
 	};
+	const bool repite_on = Repite::On(); // (repite-medida, KYTY_REPITE_MEDIDA=1)
 	LiveCensus::Pm4Clock pm4_clock; // (render3, KYTY_RENDER_STATS: the walk's time by packet class; nothing otherwise)
 	SombrasCascadas::WalkScope sombras_cascadas_scope; // (sombras-lejanas: pauses the cascade's span on the way out)
 	const uint32_t       lane_mode = Render5::Mode(Render5::RegLane); // (render5, KYTY_REG_LANE)
@@ -4414,6 +4426,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 		const auto        packet_header = packet[0];
 		const auto        opcode        = (packet_header >> 8u) & 0xffu;
 		EXIT_NOT_IMPLEMENTED(remaining_dw > total_dw);
+		if (repite_on) Repite::Packet(packet, remaining_dw); // (repite-medida: huellas del trozo; null fuera de la DCB)
 		pm4_clock.Class(Pm4ClassOf(opcode));
 		pm4_clock.Key(packet_header); // (otros1)
 		CensoPm4::Packet(CensoPm4::KeyOf(packet_header)); // (w18)

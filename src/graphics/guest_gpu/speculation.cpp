@@ -1197,6 +1197,14 @@ std::unique_ptr<Speculation::Result> Speculation::Translate(Translator& translat
 	r.blocked        = SIZE_MAX;
 	r.start_ns       = NowNs();
 	r.start_at       = execution;
+	r.repite.clear(); // (repite-medida)
+	const bool repite_dcb = Repite::On() && !cp.IsAsyncComputeQueue();
+	const auto repite_close = [&r, repite_dcb] { // (repite-medida) el segmento recien cerrado, con su tiempo de traduccion
+		if (!repite_dcb) return;
+		const auto n  = r.segment_ends.size();
+		const auto t0 = n >= 2 ? r.segment_ends[n - 2] : r.start_ns;
+		r.repite.push_back(Repite::Close(r.repite_acc, r.segment_ends.back() - t0, true));
+	};
 	Pm4Execution spec = execution;
 	// (A chunk's: up to where the next begins.)
 	Pm4Execution stop_at;
@@ -1236,6 +1244,7 @@ std::unique_ptr<Speculation::Result> Speculation::Translate(Translator& translat
 		r.v_on = true;
 	}
 	Spec::t_state = &r.state;
+	const Repite::SwapScope repite_swap(&r.repite_acc, !cp.IsAsyncComputeQueue()); // (repite-medida: su propio trozo)
 	CommandScheduler::SetThreadRecorder(r.recorder.get());
 	LiveCensus::g_worker = Techo::On(); // (par3-medida, solo KYTY_TECHO=1)
 	try {
@@ -1289,6 +1298,7 @@ std::unique_ptr<Speculation::Result> Speculation::Translate(Translator& translat
 				scheduler.EndRecording(*r.recorder);
 				r.state.CloseSegment(r.recorder->recorded.size());
 				r.segment_ends.push_back(NowNs());
+				repite_close(); // (repite-medida)
 				if (r.v_on) r.v_seg.push_back(r.v_draws.size()), r.v_val_seg.push_back(r.v_vals.size()), v_reset(); // (par-verifica)
 				r.state.refused = nullptr;
 				BcPar::g_splits.fetch_add(1, std::memory_order_relaxed);
@@ -1315,6 +1325,7 @@ std::unique_ptr<Speculation::Result> Speculation::Translate(Translator& translat
 			scheduler.EndRecording(*r.recorder);
 			r.state.CloseSegment(r.recorder->recorded.size());
 			r.segment_ends.push_back(NowNs());
+			repite_close(); // (repite-medida)
 			if (r.v_on) r.v_seg.push_back(r.v_draws.size()), r.v_val_seg.push_back(r.v_vals.size()), v_reset(); // (par-verifica)
 			r.state.refused = nullptr;
 			// (The work after it does not continue the draw state of the work before it.)
@@ -1351,6 +1362,7 @@ std::unique_ptr<Speculation::Result> Speculation::Translate(Translator& translat
 	if (r.progressed && !r.failed) {
 		r.state.CloseSegment(r.recorder->recorded.size());
 		r.segment_ends.push_back(r.end_ns);
+		repite_close(); // (repite-medida)
 		if (r.v_on) r.v_seg.push_back(r.v_draws.size()), r.v_val_seg.push_back(r.v_vals.size()); // (par-verifica)
 		r.stop_execution = std::move(spec);
 	}
@@ -1645,6 +1657,8 @@ Speculation::Progress Speculation::CommitSegments(Result& result, CommandProcess
 		m_after_ns += NowNs() - after_t0;
 		++m_chunks_committed;
 		result.next = index + 1;
+		// (repite-medida, KYTY_REPITE_MEDIDA=1) El segmento entregado, en el orden del juego (tras lo pendiente del render).
+		if (Repite::On() && !cp.IsAsyncComputeQueue() && index < result.repite.size()) Repite::PushWorker(result.repite[index]);
 		lap(8);
 		++m_check_items[0];
 		if (index < result.holes.size()) {
