@@ -22,12 +22,14 @@
 #include "graphics/shader/shader.h"
 
 #include <array>
+#include <memory>
 #include <cstdint>
 #include <mutex>
 #include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
+struct MeshArgsRunEntry;
 class CommandProcessor;
 class RenderContext;
 } // namespace Libs::Graphics
@@ -69,6 +71,11 @@ struct Packet {
 	// KYTY_DRAW_PIPE_EVENTS: an occlusion dump (0x39) runs in order on stage B with these.
 	uint64_t          event_address       = 0;
 	uint32_t          event_count_control = 0;
+	// KYTY_DRAW_PIPE_MESH: a mesh DRAW_INDIRECT's mesh-args run (MeshArgsRun() is set from it on stage B).
+	bool                                                 mesh_run    = false;
+	const uint32_t*                                      mesh_packet = nullptr;
+	std::shared_ptr<const std::vector<MeshArgsRunEntry>> mesh_list;
+	uint32_t                                             mesh_from   = 0;
 };
 
 enum class Reason : uint8_t {
@@ -128,6 +135,10 @@ void NoteSyncDraw();
 // to the draw thread like direct draws; mesh ones and CPU-read arguments stay on stage A.
 [[nodiscard]] bool IndirectEnabled();
 void NoteIndirect(bool pipelined);
+// KYTY_DRAW_PIPE_MESH=1 (off; turns KYTY_DRAW_PIPE_INDIRECT on too): mesh DRAW_INDIRECTs go to the
+// draw thread as well, with stage A's scan of their mesh-args run.
+[[nodiscard]] bool MeshEnabled();
+void NoteMesh();
 // KYTY_DRAW_PIPE_VERIFY=1 (off): stage B selects every pipelined draw's programs again for the
 // same registers, after everything before it was recorded, and compares them with stage A's
 // ([draw-pipe-verify] every 5 s). The draw still uses stage A's.

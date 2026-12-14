@@ -3288,8 +3288,7 @@ void CommandProcessor::WriteIndirectStartInstance(uint32_t start_instance) {
 // Collects the arguments of the non-indexed DRAW_INDIRECTs from this one up to the first packet
 // that may write memory, synchronize, change the arguments' base or leave this command buffer.
 static void PrepareMeshArgsRun(const CommandProcessor& cp, const uint32_t* packet,
-                               const uint32_t* end) {
-	auto& run  = MeshArgsRun();
+                               const uint32_t* end, MeshArgsRunState& run = MeshArgsRun()) {
 	run.packet = nullptr;
 	run.upcoming.clear();
 	// KYTY_FPS_LOG: why runs do (not) form, every 5 s.
@@ -3430,6 +3429,71 @@ static void PrepareMeshArgsRun(const CommandProcessor& cp, const uint32_t* packe
 	multi += run.upcoming.size() > 1 ? 1 : 0;
 }
 
+// KYTY_DRAW_PIPE_MESH: the mesh-args run of a mesh DRAW_INDIRECT handed to the draw thread. Stage A
+// scans with its own state (MeshArgsRun() is the recorder's: stage B records these draws) and hands
+// over the scanned list from this packet on; stage B converts a new batch from it whenever its
+// current batch does not hold the packet, else per draw (ConvertMeshArgsRun). GPU thread only.
+namespace {
+struct MeshHandoff {
+	std::shared_ptr<const std::vector<MeshArgsRunEntry>> list; // the last scan, from its first packet
+	uint32_t                                             pos  = 0; // next entry not handed over
+	// The packet in progress (DrawIndirect -> PipeDraw).
+	bool                                                 active  = false;
+	bool                                                 applied = false; // drawn here (MeshHandoffApplyHere)
+	const uint32_t*                                      packet = nullptr;
+	uint32_t                                             from   = 0;
+};
+MeshHandoff g_mesh_handoff;
+MeshArgsRunState g_mesh_scan; // scratch: never converts, so Contains() is always false
+
+void MeshHandoffBegin(const CommandProcessor& cp, const uint32_t* packet, const uint32_t* end) {
+	auto& h   = g_mesh_handoff;
+	h.active  = true;
+	h.applied = false;
+	h.packet = packet;
+	h.from   = 0;
+	if (packet == nullptr) {
+		h.list.reset();
+		return;
+	}
+	if (h.list != nullptr) {
+		for (uint32_t i = h.pos; i < h.list->size(); i++) {
+			if ((*h.list)[i].packet == packet &&
+			    (*h.list)[i].args == cp.GetDrawIndirectArgsBaseAddress() + packet[1]) {
+				h.from = i;
+				h.pos  = i + 1;
+				return;
+			}
+		}
+	}
+	PrepareMeshArgsRun(cp, packet, end, g_mesh_scan);
+	if (g_mesh_scan.packet == packet && !g_mesh_scan.upcoming.empty() &&
+	    g_mesh_scan.upcoming.front().packet == packet) {
+		h.list = std::make_shared<const std::vector<MeshArgsRunEntry>>(std::move(g_mesh_scan.upcoming));
+		h.pos  = 1;
+	} else {
+		h.list.reset();
+		h.pos = 0;
+	}
+	g_mesh_scan.upcoming.clear();
+	g_mesh_scan.packet = nullptr;
+}
+
+// The draw stays on stage A (after the drain): the recorder's state as PrepareMeshArgsRun leaves it.
+void MeshHandoffApplyHere() {
+	auto& h = g_mesh_handoff;
+	if (!h.active) return;
+	auto& run  = MeshArgsRun();
+	run.packet = h.packet;
+	run.upcoming.clear();
+	if (h.packet != nullptr && !run.Contains(h.packet) && h.list != nullptr) {
+		run.upcoming.assign(h.list->begin() + h.from, h.list->end());
+	}
+	h.active  = false;
+	h.applied = true;
+}
+} // namespace
+
 void CommandProcessor::DrawIndirect(uint32_t data_offset, uint32_t draw_initiator, bool indexed) {
 	const CpuCost::Scope cpu_cost('R');
 	EXIT_NOT_IMPLEMENTED((draw_initiator & ~0x20u) != 2u);
@@ -3473,6 +3537,8 @@ void CommandProcessor::DrawIndirect(uint32_t data_offset, uint32_t draw_initiato
 				             static_cast<const uint32_t*>(args_addr)[3]);
 			}
 		}
+		// KYTY_DRAW_PIPE_MESH: stage B may be recording with MeshArgsRun(); this thread leaves it alone.
+		const bool mesh_pipe = DrawPipe::DrawPacket() && DrawPipe::MeshEnabled();
 		{
 			const uint32_t* run_packet = nullptr;
 			const uint32_t* run_end    = nullptr;
@@ -3483,7 +3549,11 @@ void CommandProcessor::DrawIndirect(uint32_t data_offset, uint32_t draw_initiato
 			}
 			{
 				const CpuCost::Phase scan_phase_("R::MeshArgsScan");
-				PrepareMeshArgsRun(*this, run_packet, run_end);
+				if (mesh_pipe) {
+					MeshHandoffBegin(*this, run_packet, run_end);
+				} else {
+					PrepareMeshArgsRun(*this, run_packet, run_end);
+				}
 			}
 			if (RenderStats::IndirectReplayActive() &&
 			    m_renderer.GetRenderExecutor().ReplayIndirectDraw(
@@ -3491,7 +3561,8 @@ void CommandProcessor::DrawIndirect(uint32_t data_offset, uint32_t draw_initiato
 			        start_instance_sgpr, run_packet)) {
 				Occlusion::NoteGuestDraw();
 				CompleteDraw();
-				MeshArgsRun().packet = nullptr;
+				if (!mesh_pipe) MeshArgsRun().packet = nullptr;
+				g_mesh_handoff.active = false;
 				return;
 			}
 			DrawIndexAuto({.offset_source       = DrawOffsetSource::IndirectArgs,
@@ -3499,7 +3570,9 @@ void CommandProcessor::DrawIndirect(uint32_t data_offset, uint32_t draw_initiato
 			               .start_instance_sgpr = start_instance_sgpr,
 			               .indirect_packet     = run_packet});
 		}
-		MeshArgsRun().packet = nullptr;
+		if (!mesh_pipe || g_mesh_handoff.applied) MeshArgsRun().packet = nullptr; // (stage B idle then)
+		g_mesh_handoff.active  = false;
+		g_mesh_handoff.applied = false;
 		return;
 	}
 	if (!indexed) {
@@ -4559,19 +4632,34 @@ bool CommandProcessor::PipeDraw(DrawPipe::Kind kind, const DrawIndexArgs* index_
 		DrawPipe::Cancel();
 		DrawPipe::Drain(DrawPipe::Reason::Unready);
 		DrawPipe::NoteSyncDraw();
+		if (gpu_args) MeshHandoffApplyHere();
 		return false;
 	}
 	// KYTY_DRAW_PIPE_INDIRECT: a mesh draw with GPU counts converts them with the mesh-args run
 	// this thread collected (MeshArgsRun, per thread): it stays here, after the draw thread.
 	if (gpu_args) {
 		const auto* program = packet.prepared.vertex_info[0].stage.program;
-		if (program == nullptr || program->stage == ShaderType::Mesh) {
+		const bool mesh = program == nullptr || program->stage == ShaderType::Mesh;
+		if (mesh && (program == nullptr || !g_mesh_handoff.active)) {
 			DrawPipe::Cancel();
 			DrawPipe::Drain(DrawPipe::Reason::Unready);
 			DrawPipe::NoteIndirect(false);
+			MeshHandoffApplyHere();
 			return false;
 		}
-		DrawPipe::NoteIndirect(true);
+		packet.mesh_run = mesh;
+		if (mesh) {
+			// KYTY_DRAW_PIPE_MESH: stage B sets MeshArgsRun() from these before it records the draw.
+			packet.mesh_packet = g_mesh_handoff.packet;
+			packet.mesh_list   = g_mesh_handoff.list;
+			packet.mesh_from   = g_mesh_handoff.from;
+			g_mesh_handoff.active = false;
+			DrawPipe::NoteMesh();
+		} else {
+			DrawPipe::NoteIndirect(true);
+		}
+	} else {
+		packet.mesh_run = false;
 	}
 	// Writes the buffer V#s bound queue with their ranges (stage A drains when it reads one);
 	// image or raw-pointer writes have no range and drain here.

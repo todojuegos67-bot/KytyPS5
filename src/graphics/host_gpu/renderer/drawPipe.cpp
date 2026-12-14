@@ -9,6 +9,7 @@
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/pageManager.h"
+#include "graphics/host_gpu/renderer/dispatchRun.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/occlusionQueries.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -55,7 +56,7 @@ struct Pipe {
 	// Statistics (stage A writes all but busy_ns).
 	uint64_t                    pipelined  = 0;
 	uint64_t                    events     = 0;
-	uint64_t                    indirect_piped = 0, indirect_sync = 0; // KYTY_DRAW_PIPE_INDIRECT
+	uint64_t                    indirect_piped = 0, indirect_sync = 0, mesh_piped = 0; // KYTY_DRAW_PIPE_INDIRECT
 	uint64_t                    sync_draws = 0;
 	uint64_t                    drains[static_cast<size_t>(Reason::Count)] = {};
 	uint64_t                    drain_waits = 0; // drains that found packets in flight
@@ -104,10 +105,24 @@ void RunPacket(Pipe& pipe, Packet& packet) {
 	scheduler.RebindRegisters(packet.ctx, packet.ucfg, packet.sh);
 	t_prepared = &packet.prepared;
 	Occlusion::NoteGuestDraw();
+	if (packet.mesh_run) {
+		// KYTY_DRAW_PIPE_MESH: what PrepareMeshArgsRun leaves for this packet (the recorder's state is
+		// this thread's now); a batch that does not hold it converts from stage A's list.
+		auto& run  = MeshArgsRun();
+		run.packet = packet.mesh_packet;
+		run.upcoming.clear();
+		if (packet.mesh_packet != nullptr && !run.Contains(packet.mesh_packet) && packet.mesh_list != nullptr) {
+			run.upcoming.assign(packet.mesh_list->begin() + packet.mesh_from, packet.mesh_list->end());
+		}
+	}
 	if (packet.kind == Kind::DrawIndex) {
 		executor.RunPipeDraw(packet.submit_id, scheduler.Current(), &packet.index_args, nullptr);
 	} else {
 		executor.RunPipeDraw(packet.submit_id, scheduler.Current(), nullptr, &packet.auto_args);
+	}
+	if (packet.mesh_run) {
+		MeshArgsRun().packet = nullptr;
+		packet.mesh_list.reset();
 	}
 	packet.cp->CompleteDraw();
 	t_prepared = nullptr;
@@ -233,11 +248,11 @@ void MaybeLog(Pipe& pipe) {
 	}
 	if (!nops.empty()) top += " | NOP drains:" + nops;
 	if (IndirectEnabled()) {
-		char item[96];
-		std::snprintf(item, sizeof(item), " | indirect pipelined %.0f/s, mesh on stage A %.0f/s",
-		              per_s(pipe.indirect_piped), per_s(pipe.indirect_sync));
+		char item[160];
+		std::snprintf(item, sizeof(item), " | indirect pipelined %.0f/s, mesh pipelined %.0f/s, mesh on stage A %.0f/s",
+		              per_s(pipe.indirect_piped), per_s(pipe.mesh_piped), per_s(pipe.indirect_sync));
 		top += item;
-		pipe.indirect_piped = pipe.indirect_sync = 0;
+		pipe.indirect_piped = pipe.indirect_sync = pipe.mesh_piped = 0;
 	}
 	const auto& d = pipe.drains;
 	std::fprintf(stderr,
@@ -458,13 +473,29 @@ bool DrawPacket() {
 bool IndirectEnabled() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_DRAW_PIPE_INDIRECT");
-		const bool  on    = value != nullptr && value[0] == '1';
+		const bool  on    = (value != nullptr && value[0] == '1') || MeshEnabled();
 		if (on) {
 			std::fprintf(stderr, "[draw-pipe] indirect: DRAW_INDIRECT with GPU counts (vertex pipeline) runs on stage B\n");
 		}
 		return on;
 	}();
 	return enabled;
+}
+
+bool MeshEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_DRAW_PIPE_MESH");
+		const bool  on    = value != nullptr && value[0] == '1';
+		if (on) {
+			std::fprintf(stderr, "[draw-pipe] mesh: mesh DRAW_INDIRECT runs on stage B with its mesh-args run\n");
+		}
+		return on;
+	}();
+	return enabled;
+}
+
+void NoteMesh() {
+	GetPipe().mesh_piped++;
 }
 
 void NoteIndirect(bool pipelined) {
