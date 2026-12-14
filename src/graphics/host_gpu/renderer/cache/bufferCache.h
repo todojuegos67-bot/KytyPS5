@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "local/buffercache-par.h" // (buffercache-par, KYTY_BC_PAR)
+#include "local/buffercache-mh.h"  // (mh-buffers, KYTY_MH_BUFFERS; docs/MH-BUFFERS.md)
 #include "local/cache-mt.h"        // (cache-mt, KYTY_CACHE_MT)
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "speculation-state.h"
@@ -119,6 +120,22 @@ public:
 		return owner != nullptr && *owner && m_slot_buffers[*owner].IsInBounds(vaddr, size) ? *owner : BufferId {};
 	}
 	[[nodiscard]] BufferId RegisteredBufferShared(uint64_t vaddr, uint64_t size);
+	// (mh-buffers, KYTY_MH_BUFFERS; contrato en docs/MH-BUFFERS.md)
+	// T (cualquier hilo de traduccion, sin cerrojo): el bufer registrado sobre [vaddr, vaddr+size), o miss (false). No crea,
+	// no registra, no drena, no toca la LRU ni protecciones. `buffer` vale mientras el llamante tenga abierta una
+	// BcMh::ReadSection (abrirla antes de la primera busqueda del trozo y cerrarla tras su materializacion). `epoch`: la
+	// epoca de registro con la que la materializacion comprueba que el acierto sigue siendo el mismo.
+	struct MhHit {
+		BufferId id {};
+		Buffer*  buffer = nullptr;
+		uint64_t offset = 0;
+		uint64_t epoch  = 0;
+	};
+	[[nodiscard]] bool LookupBufferMh(uint64_t vaddr, uint64_t size, MhHit& hit);
+	// M (hilo de render, en la materializacion serial, en orden del juego): lo que FindBuffer(vaddr, size) daria ahora.
+	// Con un acierto de LookupBufferMh sin cambios de registro sobre el rango desde su epoca, ese mismo id (tras el drenaje
+	// de lecturas de vuelta que hace FindBuffer); si no (o hit == nullptr / miss), FindBuffer: crea y registra.
+	[[nodiscard]] BufferId MaterializeBufferMh(uint64_t vaddr, uint64_t size, const MhHit* hit);
 	// (cache-mt, KYTY_CACHE_MT) FindBuffer's hit from any thread, or the null id: the caller then asks the render thread.
 	[[nodiscard]] BufferId FindBufferMt(uint64_t vaddr, uint64_t size);
 	// (desc-mt) FindBufferMt's registered buffer with its VkBuffer and the range's offset in it, read under the same
@@ -573,7 +590,12 @@ private:
 	void ChangeRegister(BufferId id);
 	void DeleteBuffer(BufferId id);
 	// Deleted buffers a speculation's packet may still read (Spec::PacketsPassed), destroyed once it passed.
-	std::vector<std::pair<BufferId, Spec::PacketMarks>> m_retired;
+	struct Retired {
+		BufferId          first;
+		Spec::PacketMarks second;
+		uint64_t          mh = 0; // (mh-buffers: BcMh::Retire; 0 apagado)
+	};
+	std::vector<Retired> m_retired;
 	void                                                EraseRetired();
 	// (obtain-rapido) known_cpu_clean: el llamador acaba de ver el rango CPU-limpio (misma consulta): no se repite.
 	[[nodiscard]] bool SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size,
@@ -694,6 +716,9 @@ private:
 	bool                    m_sync_changes_lost = true;
 	[[nodiscard]] bool      ApplySyncChanges();
 	PageTable                                         m_page_table;
+	// (mh-buffers) Espejo sin cerrojo de m_page_table para los hilos de traduccion; solo con KYTY_MH_BUFFERS (0: sin RAM).
+	using MhIndex = BcMh::Index<CACHING_PAGEBITS, 40, 16>;
+	std::unique_ptr<MhIndex> m_mh_index = BcMh::On() ? std::make_unique<MhIndex>() : nullptr;
 	RangeSet                                          m_gpu_modified_ranges;
 	std::shared_mutex                                 m_gpu_modified_mutex; // (its changes: HasGpuDirtyBytes)
 	std::atomic<uint64_t>                             m_written_obtain_epoch {1};

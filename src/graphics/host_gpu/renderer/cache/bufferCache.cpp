@@ -1750,6 +1750,8 @@ void BufferCache::ChangeRegister(BufferId id) {
 			} else {
 				m_page_table[page] = {};
 			}
+			// (mh-buffers) el espejo sin cerrojo, igual; el Buffer ya esta construido (release: sus campos con el id)
+			if (m_mh_index != nullptr) m_mh_index->Store(page, insert ? BcMh::Pack(id.index, id.generation) : 0);
 		}
 	}
 	const auto size_pages = pages.last_exclusive - pages.first;
@@ -1845,10 +1847,12 @@ void BufferCache::DeleteBuffer(BufferId id) {
 	const uint64_t readback_free = m_readback_queue ? m_readback_queue->SubmittedFree() : 0; // (rb-libre)
 	// (A speculation's packet may still read it: Spec::PacketNow.)
 	const auto     packet   = Spec::PacketNow();
-	const auto     erase    = [this, id, readback, readback_free, packet] {
+	// (mh-buffers) Ya fuera del espejo (Unregister): marca de borrado; un hilo de traduccion que aun lo lea lo retiene.
+	const uint64_t mh       = m_mh_index != nullptr ? BcMh::Retire() : 0;
+	const auto     erase    = [this, id, readback, readback_free, packet, mh] {
 		if (readback != 0 && m_readback_queue) m_readback_queue->Wait(readback);
 		if (readback_free != 0 && m_readback_queue) m_readback_queue->Wait(readback_free);
-		m_retired.emplace_back(id, packet);
+		m_retired.push_back({id, packet, mh});
 		EraseRetired();
 	};
 	if (m_scheduler.Active()) {
@@ -4638,6 +4642,14 @@ BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
 		auto& buffer = m_slot_buffers[*owner];
 		if (buffer.IsInBounds(vaddr, size)) hit = *owner;
 	}
+	if (BcMh::Mode() == 2 && m_mh_index != nullptr) { // (mh-buffers) el espejo sin cerrojo contra la tabla del render
+		const uint64_t packed = m_mh_index->Load(vaddr >> PageTable::kPageBits);
+		const BufferId mirror = packed != 0 ? BufferId {BcMh::IndexOf(packed), BcMh::GenerationOf(packed)} : BufferId {};
+		const BufferId table  = owner != nullptr ? *owner : BufferId {};
+		const bool     same   = (!mirror && !table) || mirror == table;
+		BcMh::g_checks.fetch_add(1, std::memory_order_relaxed);
+		if (!same) BcMh::g_diffs.fetch_add(1, std::memory_order_relaxed);
+	}
 	if (CacheMt::Mode() == 2) { // (cache-mt) the lookup other threads use, compared with this one
 		const BufferId fast = FindBufferMt(vaddr, size);
 		CacheMt::Check(fast ? &m_slot_buffers[fast] : nullptr, hit ? &m_slot_buffers[hit] : nullptr, CacheMt::Buffers);
@@ -4649,7 +4661,7 @@ BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
 
 // (cache-mt) The render thread publishes each guest readback slot's window for FindBufferMt (it alone writes them).
 void BufferCache::PublishReadbackMt(size_t slot) {
-	if (CacheMt::Mode() == 0) return;
+	if (CacheMt::Mode() == 0 && m_mh_index == nullptr) return; // (mh-buffers: LookupBufferMh tambien lo lee)
 	const auto& request = m_guest_readbacks[slot];
 	if (request) {
 		m_mt_readback_begin[slot].store(request->begin, std::memory_order_relaxed);
@@ -4685,6 +4697,40 @@ BufferId BufferCache::FindBufferMt(uint64_t vaddr, uint64_t size) {
 	const BufferId id     = owner != nullptr ? *owner : BufferId {};
 	const auto*    buffer = id ? m_slot_buffers.try_get(id) : nullptr;
 	return buffer != nullptr && !buffer->is_deleted && buffer->IsInBounds(vaddr, size) ? id : BufferId {};
+}
+
+// (mh-buffers) T: docs/MH-BUFFERS.md. Sin cerrojo: espejo atomico + ranura de lector (EBR) + vida del slot atomica.
+bool BufferCache::LookupBufferMh(uint64_t vaddr, uint64_t size, MhHit& hit) {
+	hit = {};
+	if (m_mh_index == nullptr || vaddr == 0 || size == 0 || !GuestRange {vaddr, size}.Valid()) return false;
+	const BcMh::ReadSection section; // (anidada en la del llamante; sola, protege al menos esta busqueda)
+	if (!section.ok()) return BcMh::g_misses.fetch_add(1, std::memory_order_relaxed), false;
+	// La epoca ANTES del indice, menos uno: ChangeRegister sube la epoca antes de escribir las paginas, asi que un cambio
+	// con la epoca leida puede no verse aun; los anteriores si (acquire de la epoca -> sus escrituras). La comprobacion
+	// de la materializacion (cambios desde `epoch`) incluye por tanto el que estuviera a medias.
+	const uint64_t epoch = m_registration_epoch.load(std::memory_order_acquire) - 1;
+	// Una lectura de vuelta pendiente: FindBuffer la drenaria antes (efecto) -> a la materializacion.
+	if (ReadbackPendingMt(vaddr, size)) return BcMh::g_misses.fetch_add(1, std::memory_order_relaxed), false;
+	const uint64_t packed = m_mh_index->Load(vaddr >> PageTable::kPageBits);
+	if (packed == 0) return BcMh::g_misses.fetch_add(1, std::memory_order_relaxed), false;
+	const BufferId id {BcMh::IndexOf(packed), BcMh::GenerationOf(packed)};
+	// (try_get: vida y generacion atomicas; CpuAddress/Size inmutables, publicados con el id. is_deleted no se lee: lo
+	// escribe el render sin atomicidad; un borrado posterior a la carga lo detecta la epoca en la materializacion.)
+	Buffer* const buffer = m_slot_buffers.try_get(id);
+	if (buffer == nullptr || !buffer->IsInBounds(vaddr, size)) return BcMh::g_misses.fetch_add(1, std::memory_order_relaxed), false;
+	hit = {id, buffer, buffer->Offset(vaddr), epoch};
+	BcMh::g_hits.fetch_add(1, std::memory_order_relaxed);
+	return true;
+}
+
+// (mh-buffers) M: hilo de render, en orden. Igual a FindBuffer en ese punto (ver docs/MH-BUFFERS.md).
+BufferId BufferCache::MaterializeBufferMh(uint64_t vaddr, uint64_t size, const MhHit* hit) {
+	if (hit == nullptr || !hit->id || Spec::Current() != nullptr) return FindBuffer(vaddr, size);
+	DrainGuestReadback(vaddr, size, true); // (lo primero que hace FindBuffer; puede cambiar registros: se mira despues)
+	bool known = false;
+	if (!RegisteredOverlapSince(vaddr, size, hit->epoch, known) && known) return hit->id;
+	BcMh::g_revalidated.fetch_add(1, std::memory_order_relaxed);
+	return FindBuffer(vaddr, size);
 }
 
 bool BufferCache::FindStorageBufferMt(uint64_t vaddr, uint64_t size, vk::Buffer& handle, uint64_t& offset) {
@@ -8323,6 +8369,10 @@ void BufferCache::EraseRetired() {
 	const Par2::Immediate par2_now; // (par2 fase 2: drena la LRU diferida; aqui dentro todo al momento)
 	std::erase_if(m_retired, [&](const auto& retired) {
 		if (!Spec::PacketsPassed(retired.second)) return false;
+		if (!BcMh::Reclaimable(retired.mh)) { // (mh-buffers: un hilo de traduccion aun puede leerlo)
+			BcMh::g_deferred_erase.fetch_add(1, std::memory_order_relaxed);
+			return false;
+		}
 		// (12-09f) una lista de sombras nativas en vuelo aun lo lee como vertex buffer: se destruye en otra pasada.
 		if (PielSombras::Fijado(static_cast<VkBuffer>(m_slot_buffers[retired.first].Handle()))) return false;
 		// (A defragmentation move's new buffer destroyed before its pass ended: the pass frees the moved allocation, or,

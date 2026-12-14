@@ -11,6 +11,7 @@
 #include "local/prot-lote-ab.h" // (prot-lote-ab)
 #include "local/postnativo.h"
 #include "local/buffercache-par.h" // (buffercache-par)
+#include "local/buffercache-mh.h"  // (mh-buffers)
 #include "local/bloques-rapido.h"
 #include "local/bloques-chk.h"
 #include "local/bloques-fmt.h"
@@ -273,6 +274,7 @@ inline void Report(int64_t flip_ns, int64_t idle_ns_total) {
 		ProtegerJunto::Window(n);                              // (proteger-junto: contadores de proteccion del render)
 		IndirectTabla::Window(busy, n * 1e3 / wall_ms, n, keep); // (indirect-tabla, KYTY_INDIRECT_TABLA)
 		BcPar::Window(busy, n, keep);                           // (buffercache-par, KYTY_BC_PAR)
+		BcMh::Window(n);                                        // (mh-buffers, KYTY_MH_BUFFERS)
 		Par2::Window(busy, n, keep);                           // (par2, KYTY_PAR2)
 		NormalWhy::Report(n);                                // (vg1, porque los draws van al camino normal)
 		TechoFaltas::Report(n, ms_cyc); // (techo-faltas: the game threads' faults, a line beside this one)
