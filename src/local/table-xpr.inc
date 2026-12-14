@@ -563,6 +563,11 @@ void RenderExecutor::DropStaleCatalog() {
 	table.last_pair  = nullptr;
 	table.last_state = nullptr;
 	table.last_set   = nullptr;
+	// (mh-pipelines) The reader's memos of the owner's pairs (TableTry, TableDispatch).
+	table.found_key          = {};
+	table.found_pair         = nullptr;
+	table.found_dispatch_key = {};
+	table.found_dispatch     = nullptr;
 }
 
 // A table draw's or dispatch's pair: each draw's pair is another, cold, object and its evaluation
@@ -669,7 +674,10 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 	const auto vs_address = vs.es_regs.data_addr, ps_address = sh.GetPs().ps_regs.data_addr;
 	const std::array<uint64_t, 3> pair_key {vs_address, ps_address, static_cast<uint32_t>(vs.start_instance_user_sgpr)};
 	auto* own   = Role() != 0 ? nullptr : &table.pairs;
-	auto* known = own != nullptr && table.found_key == pair_key ? table.found_pair : nullptr;
+	// (mh-pipelines) A reader of another executor's catalog (a translation thread, Role() != 0) keeps its own memo of the
+	// pair found last, in its own table: the pair is a node of the owner's map (it never moves; the owner's sweep waits
+	// for no reader and its resets keep the node), and DropStaleCatalog clears the memo when the owner's epoch moved.
+	auto* known = table.found_key == pair_key ? table.found_pair : nullptr;
 	if (known == nullptr) {
 		const auto pair_hash = XXH3_64bits(pair_key.data(), sizeof(pair_key));
 		// (Another executor's catalog: what it learned, none of it made here.)
@@ -693,10 +701,8 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 			known = &it->second;
 			if (own != nullptr) cached = {pair_hash, known};
 		}
-		if (own != nullptr) {
-			table.found_key  = pair_key;
-			table.found_pair = known;
-		}
+		table.found_key  = pair_key; // (mh-pipelines: the reader's own memo too)
+		table.found_pair = known;
 	}
 	auto& pair = *known;
 	TablePrefetchPair(pair);
@@ -941,11 +947,13 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 		return TableResult::Store;
 	};
 	// (The variant found last first: a pair's variants are a cold line each, its draws mostly keep their state.)
-	const bool hint    = (kyty_local_table_mru.load(std::memory_order_relaxed) & 2u) != 0 &&
+	// (mh-pipelines) The hint is the owner's (Role 0): a reader neither reads nor writes it (several readers at once would
+	// race on it, and the owner writes it without the catalog's exclusive lock).
+	const bool hint    = Role() == 0 && (kyty_local_table_mru.load(std::memory_order_relaxed) & 2u) != 0 &&
 	                  pair.variant_hint < pair.variants.size() && pair.variants[pair.variant_hint].state == cache.state_key;
 	auto       variant = hint ? pair.variants.begin() + pair.variant_hint
 	                          : std::ranges::find(pair.variants, cache.state_key, &TableXpr::Variant::state);
-	if (variant != pair.variants.end() && pair.variant_hint != static_cast<uint32_t>(variant - pair.variants.begin()))
+	if (Role() == 0 && variant != pair.variants.end() && pair.variant_hint != static_cast<uint32_t>(variant - pair.variants.begin()))
 		pair.variant_hint = static_cast<uint32_t>(variant - pair.variants.begin()); // (tej-lagmedida: solo si cambia)
 	if (variant != pair.variants.end() && variant->refused) return Spec::Refuse("table: variant refused"), TableResult::Native;
 	// (store-reintento) The variant's pipeline a worker compiled after the store: asked for again (no second store).
@@ -4954,7 +4962,9 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 	// (The pair found last again without its hash or lookup: runs of dispatches keep their program. A pointer stays
 	// valid until TableSweepPairs, which drops this one; the main executor's own catalog only.)
 	const bool own   = Role() == 0 && catalog == m_table_xpr.get();
-	auto*      known = own && catalog->found_dispatch_key == words ? catalog->found_dispatch : nullptr;
+	// (mh-pipelines) A reader keeps the same memo in its own table (DropStaleCatalog clears it when the owner's epoch moved).
+	auto*      memo  = own ? catalog : (Role() != 0 ? &OwnTable() : nullptr);
+	auto*      known = memo != nullptr && memo->found_dispatch_key == words ? memo->found_dispatch : nullptr;
 	if (known == nullptr) {
 		const auto found = catalog->dispatches.find(TableDispatchKey(words));
 		// (Another executor's: a pair with its programs and pipeline had its sightings.)
@@ -4963,9 +4973,9 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 			return m_dispatch_declined = "dispatch: not seen", false;
 		}
 		known = &found->second;
-		if (own) {
-			catalog->found_dispatch_key = words;
-			catalog->found_dispatch     = known;
+		if (memo != nullptr) {
+			memo->found_dispatch_key = words;
+			memo->found_dispatch     = known;
 		}
 	}
 	if (known->refused)

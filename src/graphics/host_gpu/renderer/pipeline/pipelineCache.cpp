@@ -1319,10 +1319,12 @@ struct PipelineCache::ProgramCache {
 	std::function<void(std::function<void()>)> push_job;
 	// The last table mode Get found its permutation still translating (empty, not refused), and that translation's
 	// completion.
-	bool                                     table_pending = false;
-	std::shared_ptr<const std::atomic<bool>> table_waiting;
+	// (mh-pipelines) Per thread: they are one call's result or request (set and read by the same caller), so several
+	// translation threads using the cache at once each see their own; with one thread, the same values as before.
+	static thread_local bool                                     table_pending;
+	static thread_local std::shared_ptr<const std::atomic<bool>> table_waiting;
 	// (cs-fondo) The next compute Get may hand a new specialization of a known program to a worker (GetComputeProgram).
-	bool                                     normal_async = false;
+	static thread_local bool                                     normal_async;
 
 	struct ProgramKeyHash {
 		std::size_t operator()(const ProgramKey& key) const {
@@ -5987,6 +5989,12 @@ bool PipelineCache::RematerializeStage(const ShaderRecompiler::IR::CompiledShade
 	}
 	return (borrowed != nullptr ? *borrowed : specialization) == permutation->specialization;
 }
+
+// (mh-pipelines) The per-thread results of ProgramCache::Get and of the async graphics/compute pipeline requests.
+thread_local bool                                     PipelineCache::ProgramCache::table_pending = false;
+thread_local std::shared_ptr<const std::atomic<bool>> PipelineCache::ProgramCache::table_waiting;
+thread_local bool                                     PipelineCache::ProgramCache::normal_async = false;
+thread_local std::shared_ptr<const std::atomic<bool>> PipelineCache::m_pipeline_waiting;
 
 PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
     const HW::VertexShaderInfo& vertex_regs, const HW::PixelShaderInfo& pixel_regs,

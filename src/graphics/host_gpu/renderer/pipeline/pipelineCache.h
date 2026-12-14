@@ -284,7 +284,7 @@ public:
 	// When TablePending: the completion of that translation (set once it is done).
 	[[nodiscard]] std::shared_ptr<const std::atomic<bool>> TableWaiting() const;
 	// When TryCreateGraphicsPipeline or TryCreateComputePipeline returned null: the completion of that compile.
-	[[nodiscard]] const std::shared_ptr<const std::atomic<bool>>& PipelineWaiting() const { return m_pipeline_waiting; }
+	[[nodiscard]] static const std::shared_ptr<const std::atomic<bool>>& PipelineWaiting() { return m_pipeline_waiting; }
 	// (sync-pronto) The workers drop the jobs still queued: a wait for one ends.
 	[[nodiscard]] bool Stopping() const noexcept { return m_stopping.load(std::memory_order_relaxed); }
 	// As TryCreateGraphicsPipeline: null while a worker compiles it; its layout takes allocated descriptor sets
@@ -449,7 +449,8 @@ private:
 	std::atomic<uint64_t>                                                 m_async_compute_done {0};
 	std::atomic<uint64_t>                                                 m_async_compute_us {0};
 	std::unique_ptr<CompileWorkers> m_compile_workers;
-	std::shared_ptr<const std::atomic<bool>> m_pipeline_waiting; // (PipelineWaiting)
+	// (mh-pipelines) Per thread: the last async request's completion as seen by the thread that made it.
+	static thread_local std::shared_ptr<const std::atomic<bool>> m_pipeline_waiting; // (PipelineWaiting)
 	// Table mode programs and pipelines (src/local/table-xpr.inc): a new area brings hundreds, which ahead of the
 	// native records' pipelines in one queue kept the draws on the normal path for a minute.
 	std::unique_ptr<CompileWorkers> m_table_workers;
