@@ -478,7 +478,8 @@ std::string GameProblem(const std::string& path) {
 		in.read(reinterpret_cast<char*>(m), 4);
 		const bool elf  = in && m[0] == 0x7F && m[1] == 'E' && m[2] == 'L' && m[3] == 'F';
 		const bool self = in && m[0] == 0x4F && m[1] == 0x15 && m[2] == 0x3D && m[3] == 0x1D;
-		if (!elf && !self)
+		const bool self5 = in && m[0] == 0x54 && m[1] == 0x14 && m[2] == 0xF5 && m[3] == 0xEE; // PS5 SELF
+		if (!elf && !self && !self5)
 			return "eboot.bin no es valido (danado, a medio copiar o cifrado):\n" + path +
 			       "\n\nHace falta el juego volcado y descifrado (eboot.bin ELF/SELF). Vuelve a copiar o volcar el juego.";
 	}
