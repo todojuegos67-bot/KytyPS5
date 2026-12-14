@@ -3505,6 +3505,13 @@ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization&
 // write in a GPU bitmap, so a guest read of a page the shader did not write needs no download
 // (rework.md, Phase 2 first step; compute shader eaa507075716aa3b adds into a 70 MiB range and
 // caused half of all readbacks in a new game).
+void NoteComputePipelineFailed(uint64_t shader_hash) {
+	if (shader_hash == Shader380b && Gpu380bEnabled()) {
+		g_380b_fallback.store(true, std::memory_order_relaxed);
+		std::fprintf(stderr, "[srt-380b] su pipeline no compila: 380b vuelve al camino antiguo\n");
+	}
+}
+
 bool WriteBitmapEnabled() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_WRITE_BITMAP");

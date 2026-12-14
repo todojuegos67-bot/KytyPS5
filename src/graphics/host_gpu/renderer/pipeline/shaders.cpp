@@ -22,6 +22,7 @@
 #include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/BindingLayout.h"
+#include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/rectListShader.h"
 #include "graphics/shader/shader.h"
 
@@ -3140,10 +3141,43 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	}
 	LOGF("PipelineTrace: vkCreateComputePipelines done result=%s pipeline=%p\n",
 	     vk::to_string(result).c_str(), static_cast<void*>(pipeline.pipeline));
-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	if (result != vk::Result::eSuccess || pipeline.pipeline == nullptr) {
+		// KYTY_CS_FAIL_RETRY=0: cerrar como antes. Si no (por defecto): el compilador del driver
+		// fallo (NVIDIA: "NVVM compilation failed"). Reintento sin cache del driver ni flags de
+		// captura; luego sin optimizacion. Si sigue fallando, el pipeline queda nulo y quien lo pide
+		// salta sus dispatches con aviso ([cs-fallo]). El tamano de subgrupo requerido se conserva:
+		// quitarlo cambia la semantica de los shaders wave64 en AMD.
+		static const bool retry_on = [] {
+			const char* value = std::getenv("KYTY_CS_FAIL_RETRY");
+			return value == nullptr || value[0] != '0';
+		}();
+		const auto hash = input_info.stage.program->shader_hash;
+		std::fprintf(stderr, "[cs-fallo] shader %016llx: vkCreateComputePipelines %s (wave %u, bindless %d, bindings %zu)\n",
+		             static_cast<unsigned long long>(hash), vk::to_string(result).c_str(), wave_size,
+		             pipeline.uses_bindless ? 1 : 0, descriptor_bindings.size());
+		LOGF("[cs-fallo] shader %016" PRIx64 " result=%s\n", hash, vk::to_string(result).c_str());
+		EXIT_NOT_IMPLEMENTED(!retry_on);
+		pipeline.pipeline = nullptr;
+		info.pNext        = nullptr;
+		info.flags &= ~PipelineStats::CaptureFlags();
+		result = graphics.device.createComputePipelines(nullptr, 1, &info, nullptr, &pipeline.pipeline);
+		if (result != vk::Result::eSuccess || pipeline.pipeline == nullptr) {
+			pipeline.pipeline = nullptr;
+			info.flags |= vk::PipelineCreateFlagBits::eDisableOptimization;
+			result = graphics.device.createComputePipelines(nullptr, 1, &info, nullptr, &pipeline.pipeline);
+		}
+		if (result != vk::Result::eSuccess || pipeline.pipeline == nullptr) {
+			pipeline.pipeline = nullptr;
+			ShaderRecompiler::IR::NoteComputePipelineFailed(hash);
+			std::fprintf(stderr, "[cs-fallo] shader %016llx: sin pipeline tras reintentos; sus dispatches se saltan\n",
+			             static_cast<unsigned long long>(hash));
+			return;
+		}
+		std::fprintf(stderr, "[cs-fallo] shader %016llx: hecho al reintentar (%s)\n", static_cast<unsigned long long>(hash),
+		             (info.flags & vk::PipelineCreateFlagBits::eDisableOptimization) ? "sin optimizar" : "sin cache del driver");
+		return; // no se graba receta: la precarga volveria a fallar con ella
+	}
 	RecordComputeRecipe(compute_recipe);
-
-	EXIT_NOT_IMPLEMENTED(pipeline.pipeline == nullptr);
 }
 
 // v442 (incremental generations, IR/RtCallable.h): the pipeline libraries of the callable splits,

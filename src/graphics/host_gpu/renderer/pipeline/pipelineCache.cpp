@@ -8958,7 +8958,10 @@ PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
 						if (ms > 5.0) {
 							ZeroCompileNote(nohit ? ZeroCompileEvent::ComputeMiss : ZeroCompileEvent::SlowCompute, job.hash, ms);
 						}
-						EXIT_NOT_IMPLEMENTED(job.target->pipeline == nullptr || job.target->pipeline_layout == nullptr);
+						if (job.target->pipeline == nullptr || job.target->pipeline_layout == nullptr) {
+							// [cs-fallo]: el driver no lo compila; queda sin listo y sus dispatches se saltan.
+							continue;
+						}
 						{
 							std::lock_guard done_lock(m_cs_mutex);
 							job.ready->store(true, std::memory_order_release);
@@ -9014,7 +9017,11 @@ PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
 		}
 	}
 
-	EXIT_NOT_IMPLEMENTED(cached->pipeline == nullptr);
+	if (cached->pipeline == nullptr && compute_program.rt_callables == nullptr) {
+		// [cs-fallo]: el driver no lo compila; nunca listo, sus dispatches se saltan.
+		cached->build_ready = std::make_shared<std::atomic<bool>>(false);
+	}
+	EXIT_NOT_IMPLEMENTED(cached->pipeline == nullptr && cached->build_ready == nullptr);
 	EXIT_NOT_IMPLEMENTED(cached->pipeline_layout == nullptr);
 
 	auto [iter, inserted] = m_compute_pipelines.emplace(compute_program.id, std::move(cached));
