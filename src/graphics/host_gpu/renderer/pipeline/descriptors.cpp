@@ -2054,13 +2054,14 @@ static uint64_t BindlessLoadingBytes() {
 }
 static uint64_t g_bindless_loading_frames = 0; // para [bindless-pending]
 
-// Asentado por escritura (KYTY_BINDLESS_WRITE_AHEAD, por defecto 1): cada entrada nueva que el
+// Asentado por escritura (KYTY_BINDLESS_WRITE_AHEAD=1; apagado por defecto): cada entrada nueva que el
 // juego escribe en un heap bindless (write watch, SyncWrittenBindlessEntries) se encola por orden
 // de escritura y se asienta antes de que un dibujo la pida, como el prescan del heap RT.
 static bool BindlessWriteAhead() {
 	static const bool enabled = [] {
+		// Apagado por defecto (14/12): lleno la VRAM (12,5-12,8 de 14,6 GB) sin quitar las esperas.
 		const char* value = std::getenv("KYTY_BINDLESS_WRITE_AHEAD");
-		return value == nullptr || value[0] != '0';
+		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
 }
@@ -2295,8 +2296,12 @@ void RenderExecutor::SettleBindlessHeaps() {
 		m_bindless_eager_frame = frame;
 		m_bindless_eager_left  = BindlessEngineBudget();
 		m_bindless_eager_bytes = BindlessEngineEager() ? BindlessEngineBudgetBytes() : BindlessSmallBudgetBytes();
-		if (BindlessLoadingFrame(frame)) {
-			// Carga: tambien medianas y grandes, con mas bytes (no se nota en un fotograma largo).
+		static const bool load_eager = [] {
+			const char* value = std::getenv("KYTY_BINDLESS_LOAD_EAGER");
+			return value != nullptr && value[0] == '1';
+		}();
+		if (load_eager && BindlessLoadingFrame(frame)) {
+			// Carga (KYTY_BINDLESS_LOAD_EAGER=1, apagado por defecto: subia ~6,6 GB de golpe): tambien medianas y grandes, con mas bytes (no se nota en un fotograma largo).
 			m_bindless_eager_bytes = std::max(m_bindless_eager_bytes, BindlessLoadingBytes());
 			m_bindless_eager_left  = std::max<uint32_t>(m_bindless_eager_left, 1024u);
 		}
