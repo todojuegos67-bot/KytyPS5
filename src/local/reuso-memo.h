@@ -44,15 +44,39 @@ inline int MemoMode() {
 			std::fflush(stdout);
 			return 1;
 		}
+		// (dispatch-barato) KYTY_DISPATCH_BARATO=1/2 sin KYTY_MEMO_DISPATCH puesto: el memo en ese modo (=2 verifica).
+		if (std::getenv("KYTY_MEMO_DISPATCH") == nullptr) {
+			const char* b = std::getenv("KYTY_DISPATCH_BARATO");
+			const int   m = b == nullptr ? 0 : b[0] == '1' ? 1 : b[0] == '2' ? 2 : 0;
+			if (m != 0) {
+				std::printf("[dispatch-barato] KYTY_DISPATCH_BARATO=%d: memo de evaluacion de los dispatches de tabla %s; "
+				            "rangos BDA del dispatch repetido sin re-evaluar; linea [dispatch-barato] cada 5 s\n",
+				            m, m == 1 ? "encendido" : "en verificacion (evalua y compara)");
+				std::fflush(stdout);
+				return m;
+			}
+		}
 		return ReadMode("KYTY_MEMO_DISPATCH");
 	}();
 	return m;
+}
+// (dispatch-barato) La medida "repiten del fotograma anterior" (hashes, ~1 ms/f) solo con KYTY_MEMO_DISPATCH puesto a mano.
+inline bool RepiteMeasure() {
+	static const bool on = std::getenv("KYTY_MEMO_DISPATCH") != nullptr;
+	return on;
+}
+inline bool Barato() {
+	static const bool on = std::getenv("KYTY_MEMO_DISPATCH") == nullptr && MemoMode() != 0;
+	return on;
 }
 
 enum Cell : uint32_t {
 	// memo de dispatch
 	MLlamadas, MNoApto, MSinEntrada, MUserData, MMapa, MContenido, MAciertos, MDifs, MCiclosEval, MCiclosValidar,
 	MEvals, MValidaciones,
+	// (dispatch-barato) TableDispatch entero, 1 de cada 8: ciclos y llamadas con acierto / sin; rangos BDA reusados,
+	// evaluados, comparados (=2) y diferentes.
+	BCicHit, BHit, BCicMiss, BMiss, BBdaReuso, BBdaEval, BBdaComp, BBdaDifs,
 	NCells
 };
 inline std::atomic<uint64_t> g[NCells] {};
@@ -103,7 +127,19 @@ inline void Tick() {
 		            d[MContenido] / secs, d[MDifs] / secs, eval_us, val_us,
 		            eval_us > val_us ? (eval_us - val_us) * static_cast<double>(d[MAciertos]) / secs : 0.0);
 	}
-	if (MemoMode() != 0) { // (repite, dispatches only: the evaluations made, against the last frame's)
+	if (Barato()) {
+		const double hit_us  = d[BHit] != 0 ? us(d[BCicHit]) / static_cast<double>(d[BHit]) : 0.0;
+		const double miss_us = d[BMiss] != 0 ? us(d[BCicMiss]) / static_cast<double>(d[BMiss]) : 0.0;
+		const double hits_s  = d[MAciertos] / secs;
+		std::printf("[dispatch-barato] por s: dispatches %.0f, aciertos %.0f (%.1f%%), fallos %.0f | us por dispatch (TableDispatch "
+		            "entero, 1/8): con acierto %.3f, sin acierto %.3f | BDA: reusados %.0f, evaluados %.0f, comparados %.0f, "
+		            "DIFERENCIAS %llu + memo %llu | ahorro estimado %.3f ms/s\n",
+		            d[MLlamadas] / secs, hits_s, d[MLlamadas] != 0 ? d[MAciertos] * 100.0 / static_cast<double>(d[MLlamadas]) : 0.0,
+		            (d[MLlamadas] - d[MAciertos]) / secs, hit_us, miss_us, d[BBdaReuso] / secs, d[BBdaEval] / secs,
+		            d[BBdaComp] / secs, static_cast<unsigned long long>(d[BBdaDifs]), static_cast<unsigned long long>(d[MDifs]),
+		            miss_us > hit_us && MemoMode() == 1 ? (miss_us - hit_us) * hits_s / 1000.0 : 0.0);
+	}
+	if (RepiteMeasure()) { // (repite, dispatches only: the evaluations made, against the last frame's)
 		using RD = RenderDesglose::Cell;
 		static uint64_t rl[4] {};
 		const RD        cells[4] = {RenderDesglose::NRepEval, RenderDesglose::NRepContent, RenderDesglose::NRepAddr, RenderDesglose::NRepBoth};

@@ -3295,12 +3295,44 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 // does at every use (the read plans' words from the user data and the blocks' slots); an unbounded plan, all of them.
 // (Without it, particle simulations at Stonefang read stale pages: readbacks the game crashed on, and indirect
 // arguments that lost the device.)
+// (dispatch-barato, KYTY_DISPATCH_BARATO) La entrada del memo de evaluacion del dispatch en curso (TableDispatch): sus
+// rangos BDA. EvaluateBdaReadPlan es funcion pura del plan del programa, la user data y los slots del bloque; con acierto
+// del memo los tres son los de la entrada (mismo programa, misma user data, bloque copiado de la entrada), asi que sus
+// rangos tambien: se reusan (=1) o se evaluan y comparan (=2). PrepareBdaReadRanges se hace siempre (depende del estado).
+struct BaratoBda {
+	std::vector<GuestRange>* ranges  = nullptr; // (la entrada; null: dispatch sin memo)
+	bool*                    valid   = nullptr;
+	bool*                    bounded = nullptr;
+	bool                     hit     = false;   // (acierto del memo en este dispatch)
+};
+inline thread_local BaratoBda t_barato_bda;
+// (dispatch-barato) TableDispatch entero, 1 de cada 8 del hilo de render, con acierto del memo o sin.
+struct BaratoClock {
+	uint64_t t0 = 0;
+	~BaratoClock() {
+		if (t0 == 0) return;
+		const uint64_t c = __rdtsc() - t0;
+		if (t_hit) ReusoMemo::Add(ReusoMemo::BCicHit, c), ReusoMemo::Add(ReusoMemo::BHit);
+		else ReusoMemo::Add(ReusoMemo::BCicMiss, c), ReusoMemo::Add(ReusoMemo::BMiss);
+	}
+	static inline thread_local bool     t_hit = false;
+	static inline thread_local uint32_t t_n   = 0;
+};
+
 void RenderExecutor::TablePrepareBda(const TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data) {
 	const auto global = [&](uint32_t st) { return pair.programs[st] != nullptr && pair.programs[st]->table_plan.global_memory; };
+	const BaratoBda barato = t_barato_bda;
+	t_barato_bda           = {};
 	if (!global(0) && !global(1)) return;
 	auto&                                               table = OwnTable();
 	thread_local ShaderRecompiler::IR::ResourceSnapshot snapshot;
 	thread_local std::vector<GuestRange>                ranges, stage_ranges;
+	if (barato.ranges != nullptr && barato.hit && *barato.valid && ReusoMemo::MemoMode() == 1 && !Techo::On()) {
+		ReusoMemo::Add(ReusoMemo::BBdaReuso);
+		auto& resources = m_context.GetGpuResources();
+		if (!*barato.bounded || !resources.PrepareBdaReadRanges(*barato.ranges)) resources.PrepareBda();
+		return;
+	}
 	ranges.clear();
 	BdaRepite::Scope repite; // (bda-repite, KYTY_TECHO: solo mide)
 	bool bounded = true;
@@ -3314,6 +3346,23 @@ void RenderExecutor::TablePrepareBda(const TablePair& pair, std::array<std::span
 		ranges.insert(ranges.end(), stage_ranges.begin(), stage_ranges.end());
 	}
 	repite.Eval(bounded, ranges);
+	if (barato.ranges != nullptr) { // (dispatch-barato)
+		ReusoMemo::Add(ReusoMemo::BBdaEval);
+		if (barato.hit && *barato.valid) { // (=2: lo evaluado contra la entrada)
+			ReusoMemo::Add(ReusoMemo::BBdaComp);
+			if (*barato.bounded != bounded || *barato.ranges != ranges) {
+				ReusoMemo::Add(ReusoMemo::BBdaDifs);
+				static std::atomic<uint32_t> shown {0};
+				if (shown.fetch_add(1, std::memory_order_relaxed) < 16)
+					std::printf("[dispatch-barato] DIFERENCIA BDA en CS 0x%llx: %zu rangos guardados, %zu evaluados\n",
+					            static_cast<unsigned long long>(pair.vs), barato.ranges->size(), ranges.size());
+			}
+		} else {
+			barato.ranges->assign(ranges.begin(), ranges.end());
+			*barato.bounded = bounded;
+			*barato.valid   = true;
+		}
+	}
 	auto& resources = m_context.GetGpuResources();
 	if (!bounded || !resources.PrepareBdaReadRanges(ranges)) resources.PrepareBda();
 }
@@ -4868,6 +4917,11 @@ void RenderExecutor::TableDispatchSeen(const HW::ComputeShaderInfo& cs, const ch
 bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uint32_t groups_y, uint32_t groups_z,
                                    uint64_t indirect_args, bool thread_dimensions) {
 	const MedirFases::Scope medir_fases(MedirFases::KDispatch, LiveCensus::g_render); // (medir-fases, KYTY_MEDIR_FASES)
+	BaratoClock barato_clock; // (dispatch-barato)
+	if (ReusoMemo::Barato() && Role() == 0) {
+		BaratoClock::t_hit = false;
+		if ((++BaratoClock::t_n & 7u) == 0) barato_clock.t0 = __rdtsc();
+	}
 	auto* catalog = CatalogTable();
 	m_dispatch_declined = "dispatch: nothing learned";
 	// (Frame generation, DLSS-G or FSR 3, needs the normal path for one dispatch a frame, the TAA pass's, refused
@@ -5125,6 +5179,8 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 		std::vector<uint32_t>                            user, block, words, lod;
 		std::vector<MemoRun>                             runs;
 		bool                                             valid   = false;
+		std::vector<GuestRange>                          bda;              // (dispatch-barato: TablePrepareBda)
+		bool                                             bda_valid = false, bda_bounded = false;
 	};
 	thread_local std::vector<MemoEntry> memo_entries;
 	const int  memo_mode = ReusoMemo::MemoMode();
@@ -5198,6 +5254,7 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 					ReusoMemo::Add(ReusoMemo::MValidaciones);
 				}
 				ReusoMemo::Add(ReusoMemo::MAciertos);
+				BaratoClock::t_hit = true; // (dispatch-barato)
 				if (memo_mode == 1) {
 					memo_tab.blocks[0].assign(e.block.begin(), e.block.end());
 					memo_tab.indirect[0].clear();
@@ -5210,7 +5267,7 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 	}
 	if (!memo_hit || memo_mode == 2) {
 		if (memo_timed) memo_t0 = __rdtsc();
-		if (memo_mode != 0) RenderDesglose::t_memo_dispatch = true; // (repite: this evaluation's repetition, measured)
+		if (memo_mode != 0 && ReusoMemo::RepiteMeasure()) RenderDesglose::t_memo_dispatch = true; // (repite: this evaluation's repetition, measured; not with KYTY_DISPATCH_BARATO alone)
 		const bool evaluated = TableEvaluate(pair, user_data);
 		RenderDesglose::t_memo_dispatch = false;
 		if (memo_timed) {
@@ -5235,6 +5292,7 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 					       runs[i].count != e.runs[i].count;
 				if (diff) ReusoMemo::Add(ReusoMemo::MDifs);
 			}
+			if (!memo_hit) e.bda_valid = false; // (dispatch-barato: TablePrepareBda fills it again)
 			e.valid   = memo_tab.addresses.size() >= runs.size() && memo_tab.blocks[0].size() <= 65536;
 			e.pair    = &pair;
 			e.program = pair.programs[0];
@@ -5274,6 +5332,8 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 	{
 		LiveCensus::StatScope stat_bda(1, 5); // (render3, KYTY_RENDER_STATS: the BDA preparation and its uploads)
 		MedirFases::Mark(MedirFases::PBda); // (medir-fases)
+		if (memo != nullptr && memo->valid && ReusoMemo::Barato()) // (dispatch-barato)
+			t_barato_bda = {.ranges = &memo->bda, .valid = &memo->bda_valid, .bounded = &memo->bda_bounded, .hit = memo_hit};
 		TablePrepareBda(pair, user_data); // (as TableDraw's: before the blocks)
 	}
 	MedirFases::Mark(MedirFases::PBufs); // (medir-fases)
