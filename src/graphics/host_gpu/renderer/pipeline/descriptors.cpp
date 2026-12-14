@@ -1527,6 +1527,10 @@ static std::atomic<uint64_t> g_bindless_width_stats[16] {};
 static std::atomic<uint64_t> g_bindless_levels_stats[16] {};
 static std::atomic<uint64_t> g_bindless_minlod_stats[16] {};
 static std::atomic<uint64_t> g_bindless_type_stats[64] {};
+// Keys left the placeholder, per reason (0 notfloat, 1 badtype, 2 empty image, 3 storage) and
+// guest DATA/NUM format, to name the formats a mask or gradient samples as (0,0,0,0).
+static std::atomic<uint64_t> g_bindless_fmt_stats[4][256] {};
+static void BindlessFmtStat(uint32_t reason, const ShaderTextureResource& descriptor);
 static bool BindlessStatsEnabled() {
 	static const bool enabled = std::getenv("KYTY_BINDLESS_STATS") != nullptr;
 	return enabled;
@@ -1581,8 +1585,24 @@ static void BindlessStatsReport(uint64_t frame) {
 			std::fprintf(stderr, " %u=%llu", i, static_cast<unsigned long long>(n));
 		}
 	}
+	std::fprintf(stderr, " placeholder_fmt(reason/format):");
+	for (uint32_t r = 0; r < 4; r++) {
+		for (uint32_t i = 0; i < 256; i++) {
+			if (const auto n = g_bindless_fmt_stats[r][i].load(); n != 0) {
+				std::fprintf(stderr, " %s/%u=%llu",
+				             r == 0 ? "notfloat" : r == 1 ? "badtype" : r == 2 ? "empty" : "storage", i,
+				             static_cast<unsigned long long>(n));
+			}
+		}
+	}
 	std::fprintf(stderr, "\n");
 	std::fflush(stderr);
+}
+static void BindlessFmtStat(uint32_t reason, const ShaderTextureResource& descriptor) {
+	if (BindlessStatsEnabled()) {
+		g_bindless_fmt_stats[reason & 3u][static_cast<uint32_t>(descriptor.Format()) & 255u].fetch_add(
+		    1, std::memory_order_relaxed);
+	}
 }
 
 // KYTY_BINDLESS_LOG_KEYS=<binding>[:<key>]: each key resolution of that binding (0 2D, 1 2D array,
@@ -1666,6 +1686,7 @@ bool RenderExecutor::ResolveBindlessKey(BindlessTable::Heap& heap, uint32_t key)
 			} else if (Prospero::SampledTextureNumericClass(descriptor.Format()) !=
 			           Prospero::TextureNumericClass::Float) {
 				BindlessStat(StatNotFloat);
+				BindlessFmtStat(0, descriptor);
 				std::fprintf(stderr,
 				             "[bindless-notfloat] key=%u binding=%u format=%u type=%u %ux%u "
 				             "resource_numeric=%u base=0x%llx\n",
@@ -1677,6 +1698,7 @@ bool RenderExecutor::ResolveBindlessKey(BindlessTable::Heap& heap, uint32_t key)
 				             static_cast<unsigned long long>(descriptor.Base40()));
 			} else {
 				BindlessStat(StatBadType);
+				BindlessFmtStat(1, descriptor);
 				g_bindless_type_stats[(static_cast<uint32_t>(descriptor.Type()) & 15u) |
 				                      ((heap.binding & 3u) << 4u)]
 				    .fetch_add(1, std::memory_order_relaxed);
@@ -1712,6 +1734,7 @@ bool RenderExecutor::ResolveBindlessKey(BindlessTable::Heap& heap, uint32_t key)
 	const bool storage = slot_binding == ShaderRecompiler::IR::BindlessStorage2D;
 	if (storage && !IsUsableStorageTexture(resource, descriptor)) {
 		BindlessStat(StatBadType);
+		BindlessFmtStat(3, descriptor);
 		LogBindlessKey(heap, key, "storage-unsupported", &descriptor);
 		table.SetTranslation(heap, key, 0u);
 		return false;
@@ -1721,6 +1744,7 @@ bool RenderExecutor::ResolveBindlessKey(BindlessTable::Heap& heap, uint32_t key)
 	auto* image = texture_cache.m_slot_images.try_get(binding.image_id);
 	if (image == nullptr || image->info.data.Empty()) {
 		BindlessStat(StatEmptyImage);
+		BindlessFmtStat(2, descriptor);
 		LogBindlessKey(heap, key, image == nullptr ? "no-image" : "empty-image", &descriptor);
 		table.SetTranslation(heap, key, 0u);
 		return false;
