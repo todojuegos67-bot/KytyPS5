@@ -128,3 +128,10 @@ Fuentes: `general.md`, `docs/PLAN-NATIVO-MT.md`, `docs/RENDER-SPLIT-NOTES.md`.
 - **Sin conectar aún al hilo de render.** Falta un traductor por hilo que grabe un rango de draws en un secundario
   desde una instantánea de estado, llamando solo a T. Los traductores del modo 4 (`Speculation::Translator`) hoy
   escriben etiquetas y tocan las cachés directamente; hay que pasar esas llamadas a M, una por una, con el verificador.
+- Fusionada `kyty-mh-pipelines` (a1a8e46a1) sin conflictos. `mhSecondaries.cpp` pasa `clang -fsyntax-only`.
+  `pipelineCache.cpp` no se ha podido comprobar aquí porque faltan las cabeceras de spirv-tools.
+- Falta conectar:
+  - ejecutores lectores con `ReadCatalogOf`;
+  - el `CommandBuffer` del `CommandScheduler` sobre el secundario del `Lane`;
+  - `EndRendering` antes de `Pools::Execute` e `InvalidateGraphicsState` después;
+  - el traductor por hilo de §11.
