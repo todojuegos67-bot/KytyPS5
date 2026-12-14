@@ -1,88 +1,122 @@
-## New in this build
+# KytyPS5-DSW
 
-Your precompiled shaders stay valid.
+**Higher frame rates, out of the box.** This build turns on **the weave**, a faster way of rendering that spreads the emulator's drawing work over several CPU cores. There is nothing to set: start the game as usual.
 
-- **Stream water no longer goes spiky after Continue** (PR #374, credit @CarpetHead): after quitting to the title and
-  Continue, the water over a stream bed in the tutorial sometimes showed a jagged, spiked sheet (about 1 reload in 4).
-  An old texture of the previous load stayed at the address of the water simulation's state, and the emulator handed
-  it to the simulation in the wrong format, so the simulation started from that texture's bytes. Such an image is now
-  replaced by a fresh one. `-Set KYTY_BLOCK_CLASS_OVERLAP_REPLACE=0` turns it off.
-- **Parallel translation (mode 4) in the launchers** (PR #377, credit @CarpetHead): the Experimental page has
-  "Parallel translation (mode 4)", off by default. It is offered only where the emulator would run it (28 GB of RAM or
-  more and at least 9 logical CPUs on the performance cores); elsewhere the reason shows in its place. Mode 4 also
-  holds about 0.5 GB less memory than before, about 2.2 GB more than the default mode. Feedback: issue #335.
-- **Mode 4 with frame generation is faster** (#378): with DLSS or FSR frame generation on, mode 4's workers left every
-  G-buffer draw to the render thread (about 30 a frame), which then drew them itself. Now they leave only the first of
-  each batch, the one frame generation reads the camera from. In a test at Boletaria 1-1 the render thread's time on
-  those draws fell from 6-8 to 2-3 ms a frame. The default mode is unchanged.
-- **The weave (`KYTY_WEAVE=1`, experimental), a second parallel path by @DevList1454** (PR #358): worker threads
-  translate the game's draws ahead and the render thread weaves their work back in order, for PCs where the render
-  thread limits the frame rate. It holds about 200 MB more memory (mode 4: about 2.2 GB). It needs at least 10 logical
-  CPUs on the performance cores (`KYTY_WEAVE_WORKERS` lifts that check), the scout, and mode 4 off; otherwise it stays
-  off and the log says so. On the author's Ryzen 7 9700X it was 3-17 % faster than mode 4 at three spots; on an 8-core
-  Linux PC an earlier version was slower than the default mode. docs/WEAVE.md has the details. The default mode is
-  unchanged.
-- **Freed memory: the delayed copy back is exact to the byte** (PR #379, credit @CarpetHead): a follow-up to
-  v20261121's change for #368. If the game reused a freed block quickly, the delayed copy could in rare cases put old
-  bytes over ones the game had just written. Not seen in play. `-Set KYTY_FREED_READBACK_BYTE_GATE=0` turns it off.
-- **Linux launcher: the inventory's page-switch marks too** (PR #376, credit @Bipboop-beep): with Keyboard and mouse
-  prompts on, the Linux launcher now relabels the square and triangle marks as well, as the Windows launcher does since
-  v20261121.
-- **Russian in the Windows launcher** (PR #381, credit @rigeri1): Advanced > Launcher language > Русский (Auto picks it
-  on a Russian Windows). The keyboard controls editor is still in English.
-- **Thanks** to @Silentfan86 for the precise #378 report, @maajin123 for the logs, and @CarpetHead, @DevList1454,
-  @Bipboop-beep and @rigeri1 for their PRs.
+**Downloads**, both built from `29b726bd` for Demon's Souls (PPSA01341, versions 01.007.000 and 01.005.000):
 
-## New in v20261121
+- **Windows x64:** `KytyPS5-DSW-v20261213.zip`. Unzip it and double-click `KytyLauncher.exe` (or `run.cmd`).
+- **Linux x64:** `KytyPS5-DSW-linux-v20261213.zip`. Unzip it and run `./kyty_launcher` (the settings window), or `./run_ds.sh` with `KYTY_GAME` set to the game.
 
-Your precompiled shaders stay valid.
+The `README.md` inside each explains the rest.
 
-- **Fewer hitches when the game frees memory** (#368): when the game gives back a block of memory the graphics card
-  had written, the emulator copied those bytes back at once and waited for the graphics card first. In a player's log
-  that took up to 11 ms in one go, about 0.1 s every 30 s, most of it at area loads. The copy now runs without the wait,
-  and the bytes go back into game memory a moment later, while the emulator's render thread has nothing else to do;
-  anything that touches that memory in between finds it as before. On 10 minutes of travel through every world, the
-  render thread's time at frees went from 0.79 s to 0.16 s. `-Set KYTY_FREED_READBACK_ASYNC=0` brings back the old way.
-- **No dark slabs in the distance after Continue** (PR #373, credit @CarpetHead): after quitting to the title and
-  Continue, the far field showed dark hard-edged slabs over water and ground. The game builds its occlusion culling
-  from a depth surface it fast-clears every frame; the emulator applied that clear only when the surface was next drawn
-  into, so a reload culled with the previous load's occluders. The clear is now applied before the surface is read, as
-  on the PS5. `-Set KYTY_SAMPLE_PENDING_HTILE_CLEAR=0` turns it off.
-- **Linux, Mesa 26.3: no crash right after the world loads** (PR #370, credit @Bios2000): RADV in Mesa 26.3 crashed at
-  the first depth-writing draw, in every mode. The emulator now turns on the driver feature RADV needs for it (on RADV
-  only; other drivers are unaffected).
-- **Keyboard prompts: the inventory's page-switch marks too** (PR #372, credit @shanedirksen, Windows launcher): with
-  Keyboard and mouse prompts on, the square and triangle marks at the bottom of the inventory and status panels show
-  your keys. The launcher writes them into the game's UI sheet in place and puts the original bytes back when you turn
-  the option off; a sheet it doesn't recognise is left alone.
-- **Parallel translation (`KYTY_SPECULATE=4`, experimental), round 3 by @CarpetHead** (PR #364): area crossings are
-  shorter (the 1-3 crossing frame ~63 -> 46-51 ms on the author's PC) with fewer long frames, through more of the table
-  work done by the workers and a new upload pipe, whose copy threads take only the cores the CPU has left (none on an
-  8-core CPU); a worker that met an image replaced during an area load no longer ends the game (1 of 17 boots on
-  Linux). The default mode is unchanged.
-- **Thanks** to @Ludicrance for the screenshots and logs, @CarpetHead, @Bios2000 and @shanedirksen for their PRs, and
-  @Bios2000 for the Linux tests of #364.
+| Demon's Souls, fps | Weave off | **The weave** |
+| --- | ---: | ---: |
+| A tour of the five worlds, all six stops | 83.59 | **105.18** |
+| Inner Ward, standing | 50.08 | **82.48** |
+| Inner Ward, walking | 49.31 | **88.74** |
 
-## 本版本的变化
+Your saves and your precompiled shaders stay valid.
 
-已预编译的着色器依然有效。
+---
 
-- **“继续游戏”后溪水不再变成尖刺状**（PR #374，感谢 @CarpetHead）：退回标题再“继续游戏”后，教学关溪床上的水面有时会变成参差的尖刺面（约每 4 次重新读档出现 1 次）。上一次读档留下的旧纹理还登记在水面模拟状态的地址上，模拟器把它用错误的格式交给了水面模拟，模拟于是从这张纹理的数据开始。现在遇到这种情况会换成一张新的图像。`-Set KYTY_BLOCK_CLASS_OVERLAP_REPLACE=0` 可关闭。
-- **启动器加入“并行转译（模式 4）”**（PR #377，感谢 @CarpetHead）：“实验性”页面新增这个开关，默认关闭。只在模拟器会启用它的电脑上可选（内存 28 GB 及以上，性能核上至少 9 个逻辑 CPU），其他电脑上会显示原因。模式 4 的内存占用也比以前少约 0.5 GB，比默认模式多约 2.2 GB。反馈：issue #335。
-- **模式 4 配合插帧更快了**（#378）：开启 DLSS 或 FSR 插帧时，模式 4 的工作线程以前把每个 G-buffer 绘制都交回渲染线程（每帧约 30 个），由渲染线程自己再画一遍。现在每批只交回第一个，也就是插帧读取相机参数的那一个。在波雷塔利亚 1-1 的测试中，渲染线程花在这些绘制上的时间从每帧 6-8 毫秒降到 2-3 毫秒。默认模式不变。
-- **编织（`KYTY_WEAVE=1`，实验功能），@DevList1454 的第二种并行方式**（PR #358）：工作线程提前翻译游戏的绘制，渲染线程再按原顺序把结果织回去，适合渲染线程限制帧率的电脑。它多占用约 200 MB 内存（模式 4 约 2.2 GB）。需要性能核上至少 10 个逻辑 CPU（`KYTY_WEAVE_WORKERS` 可跳过这项检查）、scout 开启并且没开模式 4，否则保持关闭并在日志里说明。在作者的 Ryzen 7 9700X 上，三个地点比模式 4 快 3%-17%；在一台 8 核 Linux 电脑上，早先的版本比默认模式慢。详见 docs/WEAVE.md。默认模式不变。
-- **释放内存的延迟写回精确到字节**（PR #379，感谢 @CarpetHead）：v20261121 针对 #368 改动的后续。如果游戏很快重新使用刚释放的内存，延迟写回在极少数情况下可能用旧数据覆盖游戏刚写入的数据。实际游玩中没有观察到。`-Set KYTY_FREED_READBACK_BYTE_GATE=0` 可关闭。
-- **Linux 启动器：物品栏的翻页标记也换成按键了**（PR #376，感谢 @Bipboop-beep）：开启“键盘鼠标提示”后，Linux 启动器现在也会改写方块、三角翻页标记，和 v20261121 起的 Windows 启动器一样。
-- **Windows 启动器支持俄语**（PR #381，感谢 @rigeri1）：高级 > 启动器语言 > Русский（俄语 Windows 上“自动”会选它）。键位编辑器暂时还是英文。
-- **感谢** @Silentfan86 对 #378 的精确报告，@maajin123 提供的日志，以及 @CarpetHead、@DevList1454、@Bipboop-beep 和 @rigeri1 的 PR。
+## Will it run on my PC?
 
-## v20261121 的变化
+The weave turns itself on when your PC has **10 or more logical CPUs** on its performance cores. There is no memory check: it turns on whatever your RAM, and uses about 550 MB more memory than with the weave off.
 
-已预编译的着色器依然有效。
+With fewer CPUs, nothing breaks: the emulator runs as it did, and the log says why the weave stayed off.
 
-- **游戏释放内存时的卡顿更少了**（#368）：游戏归还一块显卡写过的内存时，模拟器以前会立刻把这些数据拷回来，而且要先等显卡做完。一位玩家的日志里单次最长 11 毫秒，每 30 秒累计约 0.1 秒，大多发生在读图时。现在拷贝不再等待，数据稍后在模拟器的渲染线程空闲时写回游戏内存；在此之前访问这块内存，看到的数据和以前一样。在 6 个世界之间往返 10 分钟，渲染线程花在释放上的时间从 0.79 秒降到 0.16 秒。`-Set KYTY_FREED_READBACK_ASYNC=0` 恢复旧的做法。
-- **“继续游戏”后远景不再出现黑色块**（PR #373，感谢 @CarpetHead）：退回标题再“继续游戏”后，远处的水面和地面会出现边缘生硬的黑色块。游戏用一张每帧快速清除的深度图来做遮挡剔除，模拟器以前要等下次往这张图上画东西时才执行清除，于是重新读档后会拿上一次读档时的遮挡物来剔除。现在会在读取这张图之前先执行清除，和 PS5 一致。`-Set KYTY_SAMPLE_PENDING_HTILE_CLEAR=0` 可关闭。
-- **Linux 上 Mesa 26.3：进入世界后不再崩溃**（PR #370，感谢 @Bios2000）：Mesa 26.3 的 RADV 在第一次写深度的绘制时崩溃，所有模式都会。模拟器现在开启 RADV 这里需要的驱动功能（只在 RADV 上开启，其他驱动不受影响）。
-- **键盘提示：物品栏的翻页标记也换成按键了**（PR #372，感谢 @shanedirksen，Windows 启动器）：开启“键盘鼠标提示”后，物品栏和状态栏底部的方块、三角翻页标记也会显示你的按键。启动器直接改写游戏 UI 贴图里的这两处，关闭选项时还原原始数据；遇到认不出的贴图文件则不动它。
-- **并行翻译（`KYTY_SPECULATE=4`，实验功能），@CarpetHead 的第三轮改进**（PR #364）：区域切换时的长帧更短更少（作者电脑上 1-3 切换帧约 63 -> 46-51 毫秒），因为更多的表格工作交给了工作线程，并新增了上传管线，其拷贝线程只使用 CPU 剩余的核心（8 核 CPU 上为 0）；工作线程在读图时遇到被替换的图像不会再导致游戏退出（Linux 上 17 次启动中出现 1 次）。默认模式不变。
-- **感谢** @Ludicrance 的截图和日志，@CarpetHead、@Bios2000 和 @shanedirksen 的 PR，以及 @Bios2000 在 Linux 上测试 #364。
+Both downloads need a processor with AVX2 (Intel Core 4th generation, AMD Ryzen or later), as before. There is no Steam Deck download: on the Deck, use [chenxiao07's releases](https://github.com/chenxiao07/KytyPS5/releases).
+
+---
+
+## What's new
+
+- **The weave is on by default**, and much faster than the experimental version in the last release. The picture is the same as without it.
+- **Launcher, Experimental page: "Parallel translation (weave)".** Ticked by default. Untick it to go back to the old rendering.
+- **Launcher, Experimental page: "Reserve the render thread's core"** (Windows 11 24H2 or later, off by default). Keeps other programs off the CPU core the render thread uses while the game runs. Windows asks for administrator rights at each start. Not available when starting from Steam or a shortcut.
+- **Linux:** with the weave on, faster memory tracking (userfaultfd), and the upload thread on a CPU of its own on 12 or more logical CPUs. Both automatic.
+- **Linux:** the build's optimization profile is now trained with the weave on. In our Inner Ward test under Linux, walking went from 76.5 to 80.4 fps; standing was level.
+- **Fixed:** the Windows launcher no longer uses WMI to start the Big Picture focus helper.
+- **Fixed (Linux):** a weave that fails to start gives back the CPU set aside for the upload thread.
+
+---
+
+## If something looks wrong
+
+1. **Turn the weave off.** In the launcher, untick "Parallel translation (weave)" on the Experimental page. From the command line, add `-Set KYTY_WEAVE=0`.
+2. **Check the log.** A line starting `Weave: on` means it is running. Any other `Weave:` line gives the reason it stayed off.
+
+---
+
+## Test results
+
+**Test system:** AMD Ryzen 7 9700X (8 cores, 16 threads), AMD Radeon RX 9070 XT, 32 GB RAM, Windows 11, 2560×1440.
+
+### A tour of the worlds
+
+Standing at one spot in each of the five worlds. Mode 4 is the last release's experimental parallel translation.
+
+| Stop | Weave off | Mode 4 | **The weave** |
+| --- | ---: | ---: | ---: |
+| 2-1 Stonefang Tunnel | 105.23 | 105.46 | **119.85** (at the cap) |
+| 3-1 Tower of Latria | 73.23 | 84.31 | **103.92** |
+| 4-1 Shrine of Storms | 80.46 | 87.92 | **107.38** |
+| 5-1 Valley of Defilement | 102.00 | 101.15 | **119.61** (at the cap) |
+| 1-1 Boletarian Palace | 70.08 | 81.31 | **94.54** |
+| **Average, all six stops** | 83.59 | 88.94 | **105.18** |
+| Slowest 1% of frames, all six stops | 70.8 | 75.4 | **87.7** |
+
+The average also counts an earlier visit to 1-1. At 2-1 and 5-1 the weave reached the 120 fps cap.
+
+### The Inner Ward
+
+We test in the Inner Ward of Boletarian Palace because it is the heaviest part of the game: about 13,700 draws a frame, three times as many as at the start of the palace. Each test stands at the spawn, then walks to the stairs.
+
+| Inner Ward | Weave off | **The weave** |
+| --- | ---: | ---: |
+| Standing, fps | 50.08 | **82.48** |
+| Standing, slowest 1% of frames | 41.62 | **69.07** |
+| Walking, fps | 49.31 | **88.74** |
+| Walking, slowest 1% of frames | 35.64 | **52.59** |
+
+The weave's built-in self-checks found no difference from the old rendering.
+
+---
+
+# What was improved
+
+Against the experimental weave of the last release, the pieces below together took the start of Boletarian Palace from 88.35 to 97.20 fps and the Tower of Latria from 98.38 to 111.93 fps.
+
+**How the weave works.** A reader thread cuts the game's stream of draws into batches. Up to eight worker threads translate them ahead of time. The render thread then drops each worker's finished run into place, in order, once it has checked that nothing the worker relied on has changed. A draw a worker couldn't do safely goes back to the render thread, the slow path.
+
+### The render thread does less for each batch
+
+- **Setup remembered:** images already set up aren't set up again for a worker's run. `KYTY_WEAVE_TURN_NOTES`
+- **Bookkeeping cut:** one mark per buffer, one lookup per memory region, and ready-made lists from the worker in place of searches. `KYTY_WEAVE_TURN_CUTS`, `KYTY_WEAVE_TOUCH_ONCE`, `KYTY_WEAVE_REGION_EPOCHS`
+- **A shortlist:** the worker lists only the draws where images need setting up, and the render thread skips the rest. `KYTY_WEAVE_TURN_LISTS`
+- **Longer runs:** a run is cut every 1024 draws instead of every 64, so its fixed cost is paid less often. Always on.
+
+### The workers finish sooner
+
+- **Faster comparison:** graphics settings are compared in fixed-size blocks, with no library call. `KYTY_WEAVE_LOG_BLOCKS`
+- **Reads kept by page:** a worker files the memory it reads by page as it goes. `KYTY_WEAVE_PAGE_CHAINS`
+- **A leaner finish:** duplicates removed before sorting; a draw's fingerprint recomputed only when its state changed. `KYTY_WEAVE_LEAN_MAKE`
+
+### Fewer draws fall back to the slow path
+
+- **Fresh memory accepted:** a worker keeps a draw whose buffer the game just wrote, and the buffer is uploaded before the run goes in. `KYTY_WEAVE_KEEP_DIRTY`
+- **Hot data left alone:** memory the game rewrites every frame is left open for 128 frames at a time, instead of being re-protected and re-uploaded after every write. `KYTY_HOT_CONSTANTS`
+- **Arguments uploaded early:** after some level loads, workers handed back hundreds of draws a frame because their arguments weren't uploaded yet. Now they are uploaded first. `KYTY_ARGS_UPLOAD`
+- **Indirect draws on the fast path:** a kind of draw that always took the slow path now takes the fast one. `KYTY_WEAVE_DRAW_INDIRECT`
+
+### Fewer slow frames
+
+- **Setup agreed up front:** the render thread sets up all the images a run uses once, before its first draw. `KYTY_WEAVE_CONTRACT`
+- **Secondary command buffers:** a worker records its run into a command buffer of its own, run in place instead of replayed command by command. Needs `VK_KHR_maintenance7`. **Off by default:** `-Set KYTY_WEAVE_SECONDARIES=1` turns it on.
+
+### The game waits less for the graphics card
+
+- **Results copied ahead:** results the game reads back are copied as soon as they're written, so they're ready when it asks. `KYTY_RESULT_SNAPSHOTS`
+- **Game threads help themselves:** when a copy is ready, the game thread takes it without waiting for the render thread. `KYTY_SELF_SERVE`
+
+Every switch here but `KYTY_WEAVE_SECONDARIES` is on while the weave runs. To turn one off for testing, add `-Set <switch>=0`. `docs/WEAVE.md` explains the weave in full.
