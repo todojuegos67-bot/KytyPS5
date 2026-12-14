@@ -468,10 +468,11 @@ public:
 		return static_cast<int32_t>(slot);
 	}
 	template <class Recorder>
-	void End(const Recorder& cmd, int32_t slot, uint64_t key) {
+	void End(const Recorder& cmd, int32_t slot, uint64_t key, bool compute = false) {
 		if (slot < 0) return;
 		std::lock_guard lock(m_mutex);
 		m_key[slot] = key == 0 ? 1 : key;
+		m_compute[slot] = compute;
 		cmd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_pool, static_cast<uint32_t>(slot) * 2u + 1u);
 	}
 	void NoteCpu(uint64_t key, uint64_t ns, uint64_t frame) {
@@ -551,7 +552,14 @@ private:
 		             m_gpu_ns / 1e6 / frames, static_cast<unsigned long long>(m_timed),
 		             static_cast<unsigned long long>(m_untimed), m_cpu_ns / 1e6 / frames, gpu_top.c_str(),
 		             cpu_top.c_str());
+		// Draws vs dispatches: in Wolverine the dispatches are the compute ring (queue 1, ACB; queue 0
+		// dispatches ~8/s), which the emulator records on the same Vulkan graphics queue. The smaller of
+		// the two is the ceiling of what a real Vulkan compute queue could overlap.
+		std::fprintf(stderr, "[pass-queue] GPU draws %.2f ms/f, dispatches %.2f ms/f (async-compute ceiling %.2f ms/f)\n",
+		             (m_gpu_ns - m_cs_ns) / 1e6 / frames, m_cs_ns / 1e6 / frames,
+		             std::min(m_gpu_ns - m_cs_ns, m_cs_ns) / 1e6 / frames);
 		Gap::Meter::Get().Report(seconds, frames, m_gpu_ns / 1e6 / frames);
+		m_cs_ns = 0;
 		m_start_frame = frame;
 		m_start       = now;
 		m_cpu_ns = m_gpu_ns = m_timed = m_untimed = 0;
@@ -577,6 +585,7 @@ private:
 				const auto ns = static_cast<uint64_t>(static_cast<double>(values[2] - values[0]) * m_period_ns) *
 				                SampleEvery();
 				m_gpu_ns += ns;
+				if (m_compute[m_first]) m_cs_ns += ns;
 				m_entries[m_key[m_first]].gpu_ns += ns;
 				m_timed++;
 			}
@@ -592,6 +601,8 @@ private:
 	float                                 m_period_ns = 1.0f;
 	uint32_t                              m_first = 0, m_pending = 0;
 	std::array<uint64_t, Slots>           m_key {};
+	std::array<bool, Slots>               m_compute {};
+	uint64_t                              m_cs_ns = 0;
 	uint64_t                              m_cpu_ns = 0, m_gpu_ns = 0, m_timed = 0, m_untimed = 0, m_start_frame = 0;
 	std::chrono::steady_clock::time_point m_start {};
 	std::unordered_map<uint64_t, Entry>   m_entries;

@@ -2492,7 +2492,7 @@ void RenderExecutor::DispatchDirectRecord(uint64_t submit_id, CommandBuffer& buf
 			vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
 		}
 		RtCostMeter::Get().End(vk_buffer, rt_cost_slot, program.shader_hash);
-		PassCost::Meter::Get().End(vk_buffer, pass_slot_, pass_cost_.key);
+		PassCost::Meter::Get().End(vk_buffer, pass_slot_, pass_cost_.key, true);
 		RtSnap::BufferProbeAfterDispatch(m_context, program.shader_hash, bindings, cs_regs.cs_user_sgpr.value,
 		                                 cs_regs.cs_user_sgpr.count);
 		if (RtSnap::Enabled()) {
@@ -3265,7 +3265,7 @@ void RenderExecutor::DispatchIndirectRecord(uint64_t submit_id, CommandBuffer& b
 		const auto gpu_zone = BeginGpuZone(m_context, buffer, program.shader_hash);
 		const int32_t pass_slot_ = pass_cost_.on ? PassCost::Meter::Get().Begin(m_context.GetGraphics().device, m_context.GetGraphics().physical_device_properties.limits.timestampPeriod, m_context.GetGraphics().host_query_reset_enabled, vk_buffer) : -1;
 		vk_buffer.dispatchIndirect(indirect_buffer, indirect_offset);
-		PassCost::Meter::Get().End(vk_buffer, pass_slot_, pass_cost_.key);
+		PassCost::Meter::Get().End(vk_buffer, pass_slot_, pass_cost_.key, true);
 		RtSnap::BufferProbeAfterDispatch(m_context, program.shader_hash, bindings, cs_regs.cs_user_sgpr.value,
 		                                 cs_regs.cs_user_sgpr.count);
 		if (RtSnap::Enabled()) {
