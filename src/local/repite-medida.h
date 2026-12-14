@@ -72,6 +72,14 @@ struct Rec {
 		for (const auto v: c) h = (h ^ v) * 0xff51afd7ed558ccdull, h ^= h >> 29u;
 		return h;
 	}
+	// (c) Todo menos los bloques de tabla (que llevan direcciones del anillo del EMULADOR): lo que el juego da igual. Si (c)
+	// repite, con sitios fijos por posicion para bloques y copias del anillo el comando grabado seria el mismo (fase 2 A).
+	[[nodiscard]] uint64_t Game() const {
+		uint64_t h = 0x9e3779b97f4a7c15ull;
+		for (uint32_t i = 0; i < NComp; ++i)
+			if (i != EBloq) h = (h ^ c[i]) * 0xff51afd7ed558ccdull, h ^= h >> 29u;
+		return h;
+	}
 	[[nodiscard]] uint64_t Struct() const {
 		uint64_t h = 0x9e3779b97f4a7c15ull;
 		for (uint32_t i = 0; i < NStruct; ++i) h = (h ^ c[i]) * 0xff51afd7ed558ccdull, h ^= h >> 29u;
@@ -211,7 +219,7 @@ struct Store {
 	uint32_t                         hist_n = 0;
 	// Ventana
 	uint64_t frames = 0, frames_cmp = 0, same_count = 0, units = 0, work = 0, draws = 0, disps = 0;
-	uint64_t w_a1 = 0, w_a3 = 0, w_b1 = 0, w_b3 = 0, w_aany = 0, w_bany = 0, ns_bany = 0;
+	uint64_t w_a1 = 0, w_a3 = 0, w_b1 = 0, w_b3 = 0, w_aany = 0, w_bany = 0, ns_bany = 0, w_c1 = 0, w_c3 = 0, ns_c3 = 0;
 	uint64_t ns = 0, ns_render = 0, ns_a1 = 0, ns_a3 = 0, ns_b1 = 0, ns_b3 = 0;
 	uint64_t units_b3 = 0;
 	std::array<uint64_t, NComp + 1> why_b {}; // (por trabajo, vs anterior; [NComp] = sin posicion)
@@ -265,18 +273,21 @@ inline void EndFrame() {
 		if (!r.worker) s.ns_render += r.ns;
 		if (s.hist_n < 1) continue;
 		const uint64_t ex = r.Exact(), st = r.Struct();
-		bool           a1 = false, b1 = false, a3 = false, b3 = false;
+		const uint64_t gm = r.Game();
+		bool           a1 = false, b1 = false, a3 = false, b3 = false, c1 = false, c3 = false;
 		for (uint32_t k = 0; k < std::min<uint32_t>(s.hist_n, 3u); ++k) {
 			if (i >= s.hist[k].size()) continue;
 			const auto& q  = s.hist[k][i];
-			const bool  ea = q.Exact() == ex, eb = q.Struct() == st;
-			a3 |= ea, b3 |= eb;
-			if (k == 0) a1 = ea, b1 = eb;
+			const bool  ea = q.Exact() == ex, eb = q.Struct() == st, ec = q.Game() == gm;
+			a3 |= ea, b3 |= eb, c3 |= ec;
+			if (k == 0) a1 = ea, b1 = eb, c1 = ec;
 		}
 		if (a1) s.w_a1 += w, s.ns_a1 += r.ns;
 		if (a3) s.w_a3 += w, s.ns_a3 += r.ns;
 		if (b1) s.w_b1 += w, s.ns_b1 += r.ns;
 		if (b3) s.w_b3 += w, s.ns_b3 += r.ns, ++s.units_b3;
+		if (c1) s.w_c1 += w;
+		if (c3) s.w_c3 += w, s.ns_c3 += r.ns;
 		if (any_a.count(ex) != 0) s.w_aany += w;
 		if (any_b.count(st) != 0) s.w_bany += w, s.ns_bany += r.ns;
 		// Motivos contra el anterior en la misma posicion (el primer componente distinto; peso = draws+dispatches, 1 si 0).
@@ -306,11 +317,11 @@ inline void EndFrame() {
 	const auto   pct = [&](uint64_t v) { return 100.0 * static_cast<double>(v) / wk; };
 	const auto   ms  = [&](uint64_t v) { return static_cast<double>(v) / 1e6 / f; };
 	std::printf("[repite] fot=%llu trozos/fot=%.1f (mismo n que el anterior %.0f%%) draws/fot=%.0f disp/fot=%.0f | "
-	            "EXACTA(a) 1f %.1f%% 3f %.1f%% | ESTRUCTURAL(b) 1f %.1f%% 3f %.1f%% | ms/fot traduccion total %.2f (render %.2f, "
+	            "EXACTA(a) 1f %.1f%% 3f %.1f%% | JUEGO(c, a sin bloques) 1f %.1f%% 3f %.1f%% (%.2f ms) | ESTRUCTURAL(b) 1f %.1f%% 3f %.1f%% | ms/fot traduccion total %.2f (render %.2f, "
 	            "trabajadores %.2f) a1 %.2f a3 %.2f b1 %.2f b3 %.2f | cualquier posicion 3f: a %.1f%% b %.1f%% (%.2f ms)\n",
 	            static_cast<unsigned long long>(s.frames), static_cast<double>(s.units) / f,
 	            100.0 * static_cast<double>(s.same_count) / fc, static_cast<double>(s.draws) / f,
-	            static_cast<double>(s.disps) / f, pct(s.w_a1), pct(s.w_a3), pct(s.w_b1), pct(s.w_b3), ms(s.ns), ms(s.ns_render),
+	            static_cast<double>(s.disps) / f, pct(s.w_a1), pct(s.w_a3), pct(s.w_c1), pct(s.w_c3), ms(s.ns_c3), pct(s.w_b1), pct(s.w_b3), ms(s.ns), ms(s.ns_render),
 	            ms(s.ns - s.ns_render), ms(s.ns_a1), ms(s.ns_a3), ms(s.ns_b1), ms(s.ns_b3),
 	            pct(s.w_aany), pct(s.w_bany), ms(s.ns_bany));
 	// Motivos (b no repite vs el anterior) y (a no repite con b igual), por peso, los 6 mayores de cada uno.
@@ -332,7 +343,7 @@ inline void EndFrame() {
 	std::fflush(stdout);
 	// Ventana nueva (la historia de fotogramas se queda).
 	s.frames = s.frames_cmp = s.same_count = s.units = s.work = s.draws = s.disps = 0;
-	s.w_a1 = s.w_a3 = s.w_b1 = s.w_b3 = s.w_aany = s.w_bany = s.ns_bany = 0;
+	s.w_a1 = s.w_a3 = s.w_b1 = s.w_b3 = s.w_aany = s.w_bany = s.ns_bany = s.w_c1 = s.w_c3 = s.ns_c3 = 0;
 	s.ns = s.ns_render = s.ns_a1 = s.ns_a3 = s.ns_b1 = s.ns_b3 = 0;
 	s.units_b3 = 0;
 	s.why_b = {};
