@@ -2001,10 +2001,17 @@ void Speculation::After(Result& result, size_t index) {
 			// de los bytes viejos de la memoria del juego (que ademas deja el destino en manos de la CPU: nadie lo descarga).
 			if (CopiaOrden::On() && CopiaOrden::NeedsGpu(buffers, textures, write.address, write.value, write.size)) {
 				RenderLockGuard lock(m_renderer.GetMutex());
+				if (AcbDiag::On()) // (acb-diag3)
+					AcbDiag::NoteCopyDone(write.address, write.value, write.size, 2, true, false,
+					                      !Libs::LibKernel::Memory::ReadFaults(write.value, 8));
 				buffers.CopyBuffer(write.address, write.value, write.size, false, false);
 				buffers.ScheduleCopyFeedback(write.address, write.size);
 				CopiaOrden::Note(m_compute, true, write.address, write.value, write.size);
 			} else {
+				if (AcbDiag::On()) // (acb-diag3: la copia de verdad, con las palabras del origen en ese momento)
+					AcbDiag::NoteCopyDone(write.address, write.value, write.size, 1, buffers.IsRegionGpuModified(write.value, write.size),
+					                      static_cast<bool>(textures.FindImageFromRange(write.value, write.size)),
+					                      !Libs::LibKernel::Memory::ReadFaults(write.value, 8));
 				buffers.CopyGuestMemory(write.address, write.value, write.size);
 				CopiaOrden::Note(m_compute, false, write.address, write.value, write.size);
 			}

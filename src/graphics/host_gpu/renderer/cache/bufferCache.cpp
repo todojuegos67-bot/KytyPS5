@@ -7341,6 +7341,7 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 			spec->Journal(dst_vaddr, src_vaddr, static_cast<uint32_t>(size), true);
 			return;
 		}
+		if (AcbDiag::On()) AcbDiag::NoteCopyDone(dst_vaddr, src_vaddr, size, 0, false, false, !Libs::LibKernel::Memory::ReadFaults(src_vaddr, 8)); // (acb-diag3)
 		CopyGuestMemory(dst_vaddr, src_vaddr, size);
 		return;
 	}

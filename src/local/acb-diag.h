@@ -124,6 +124,66 @@ struct Counters {
 };
 inline Counters g;
 
+// ---- (acb-diag3) copias de memoria hechas en la CPU (cuando de verdad se copian los bytes) -----------------------
+// kind: 0 rama CPU del hilo de render (CopyBuffer), 1 copia de un trabajador hecha en su entrega en la CPU (copia-orden),
+// 2 copia de un trabajador re-decidida a la GPU en su entrega. src_gpu: el origen estaba escrito por la GPU al copiar
+// (IsRegionGpuModified); src_img: imagen sobre el origen. w0/w1: primeras palabras del origen al copiar (valid).
+struct CopyRec {
+	uint64_t dst = 0, src = 0, size = 0, tick = 0;
+	Ctx      ctx {};
+	int64_t  ns = 0;
+	uint32_t w0 = 0, w1 = 0;
+	uint8_t  kind = 0;
+	bool     valid = false, src_gpu = false, src_img = false;
+};
+constexpr size_t CopyRing = 4096;
+inline CopyRec   g_cpcopies[CopyRing];
+inline uint64_t  g_cpcopy_n = 0;
+inline void NoteCopyDone(uint64_t dst, uint64_t src, uint64_t size, uint8_t kind, bool src_gpu, bool src_img, bool readable) {
+	if (!On() || size == 0) return;
+	CopyRec r {dst, src, size, CurTick(), t_ctx, NowNs(), 0, 0, kind, readable && size >= 8, src_gpu, src_img};
+	if (r.valid) std::memcpy(&r.w0, reinterpret_cast<const void*>(src), 4), std::memcpy(&r.w1, reinterpret_cast<const void*>(src + 4), 4);
+	std::lock_guard lock(g_mutex);
+	g_cpcopies[g_cpcopy_n++ % CopyRing] = r;
+}
+// Historia de quien escribio [a, a+n): ultimas escrituras GPU del anillo y ultimas copias CPU con destino ahi; de cada
+// copia, lo mismo de su origen (un nivel mas). Bajo g_mutex.
+inline void HistoryLocked(uint64_t a, uint64_t n, int depth, const char* pre) {
+	const int64_t  now = NowNs();
+	const uint64_t known = KnownTick();
+	const uint64_t wc = g_write_n < WriteRing ? g_write_n : WriteRing;
+	int shown = 0;
+	for (uint64_t i = 0; i < wc && shown < 4; ++i) {
+		const auto& w = g_writes[(g_write_n - 1 - i) % WriteRing];
+		if (!(w.begin < a + n && a < w.end)) continue;
+		char s[256];
+		FormatWrite(s, sizeof(s), true, w, known);
+		std::printf("[acb-diag-hist] %s escritura GPU: %s\n", pre, s);
+		++shown;
+	}
+	if (shown == 0) std::printf("[acb-diag-hist] %s escritura GPU: ninguna en el anillo (%llu notas)\n", pre, (unsigned long long) wc);
+	const uint64_t cc = g_cpcopy_n < CopyRing ? g_cpcopy_n : CopyRing;
+	static const char* kinds[] = {"render CPU", "ENTREGA de trabajador en CPU", "entrega de trabajador re-decidida a GPU"};
+	shown = 0;
+	for (uint64_t i = 0; i < cc && shown < 4; ++i) {
+		const auto& c = g_cpcopies[(g_cpcopy_n - 1 - i) % CopyRing];
+		if (!(c.dst < a + n && a < c.dst + c.size)) continue;
+		++shown;
+		std::printf("[acb-diag-hist] %s copia %s dst 0x%llx src 0x%llx bytes %llu cola %u serie %llu %s tick %llu hace %.2f ms | origen "
+		            "escrito por la GPU al copiar: %s, imagen: %s | origen palabras %08x %08x%s\n",
+		            pre, c.kind < 3 ? kinds[c.kind] : "?", (unsigned long long) c.dst, (unsigned long long) c.src, (unsigned long long) c.size,
+		            c.ctx.queue, (unsigned long long) c.ctx.serial, c.ctx.worker == 0xffff ? "render" : "trabajador",
+		            (unsigned long long) c.tick, static_cast<double>(now - c.ns) / 1e6, c.src_gpu ? "SI" : "no", c.src_img ? "SI" : "no",
+		            c.w0, c.w1, c.valid ? "" : " (no leidas)");
+		if (depth > 0) {
+			char p2[64];
+			std::snprintf(p2, sizeof(p2), "%s  <-origen", pre);
+			HistoryLocked(c.src, c.size, depth - 1, p2);
+		}
+	}
+	if (shown == 0) std::printf("[acb-diag-hist] %s copia CPU con destino ahi: ninguna en el anillo (%llu copias)\n", pre, (unsigned long long) cc);
+}
+
 // ---- (a) lecturas -----------------------------------------------------------------------------------------------
 // needed: la lectura iba a fallar (paginas de GPU); downloaded: TryReadbackRange la descargo. words: 4 palabras leidas
 // (valid=false: el rango seguia protegido y no se leyo, para no provocar un fallo extra).
@@ -139,7 +199,20 @@ inline void Read(uint64_t address, uint64_t bytes, bool needed, bool downloaded,
 	if (downloaded) g.reads_dl.fetch_add(1, std::memory_order_relaxed);
 	if (!valid) g.reads_prot.fetch_add(1, std::memory_order_relaxed);
 	if (bad) g.reads_bad.fetch_add(1, std::memory_order_relaxed);
-	static std::atomic<uint32_t> bad_lines {0};
+	// (acb-diag3) Bufer con cuenta + pares de 8 bytes (FUN_9a4330: bytes = n*8+8, cuenta = palabra 0): cuenta mayor que su
+	// capacidad = la basura que tumba 0x9a44c8. Siempre se escribe (hasta 64) con la historia de quien escribio el rango.
+	const bool cuenta_mala = valid && bytes >= 16 && (bytes % 8) == 0 && words[0] != 0x501502f9u && words[0] > (bytes - 8) / 8;
+	static std::atomic<uint32_t> bad_lines {0}, mala_lines {0};
+	if (cuenta_mala && mala_lines.fetch_add(1, std::memory_order_relaxed) < 64) {
+		std::printf("[acb-diag-lect] %.1f ms CUENTA-MALA addr 0x%llx bytes %llu: palabra0 0x%08x > capacidad %llu (n del V# bien: "
+		            "bytes = n*8+8) | palabras %08x %08x %08x %08x | bytes GPU sin bajar %s | tick completado %llu actual %llu\n",
+		            Ms(NowNs()), (unsigned long long) address, (unsigned long long) bytes, words[0], (unsigned long long) ((bytes - 8) / 8),
+		            words[0], words[1], words[2], words[3], gpu_dirty ? "SI" : "no", (unsigned long long) KnownTick(),
+		            (unsigned long long) CurTick());
+		std::lock_guard lock(g_mutex);
+		HistoryLocked(address, bytes, 2, "bufer");
+		std::fflush(stdout);
+	}
 	if (n >= 32 && !(bad && bad_lines.fetch_add(1, std::memory_order_relaxed) < 200)) return;
 	const uint64_t known = KnownTick(), cur = CurTick();
 	Write          w {};
