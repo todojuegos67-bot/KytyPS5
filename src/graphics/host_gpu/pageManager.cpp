@@ -357,8 +357,82 @@ void VerifyNoAccess(uint64_t vaddr, uint64_t size) {
 #endif
 }
 thread_local const char* t_protect_kind = nullptr; // [page-protect]: the watcher change
+// KYTY_OPT_PROTECT: this watcher pass protects exact runs of changed pages (no unchanged page inside).
+thread_local bool t_opt_exact_release = false;
 
 bool QueueProtection(uint64_t vaddr, uint64_t size, Common::VirtualMemory::Mode mode) noexcept;
+
+// KYTY_OPT_PROTECT=1 (off by default): batched host protection changes for the GPU thread.
+// Only GPU-ownership releases (gpu-clean: NoAccess -> ReadOnly/ReadWrite) are deferred; they wait
+// in a queue (exact page runs, host still NoAccess) until the next drain (before every
+// vkQueueSubmit, guest signal/write, mapping change, fault). A deferred release only makes the
+// host stricter than the tracker: a CPU access in between faults, the fault drains and retries
+// (ResolveStale, helper_release). Every other change (gpu-dirty, cpu-clean write-protect after
+// upload, cpu-dirty) is applied at once, as before; it first removes the pages it covers from the
+// queue (their pending release is obsolete), and a gpu-dirty NoAccess whose pages are all still
+// queued releases needs no host call at all: the host is NoAccess already (release and re-arm in
+// the same batch cancel). At the drain the queue is sorted and adjacent runs merged into one call.
+bool OptProtectEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_OPT_PROTECT");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
+}
+
+// [opt-protect] counters (KYTY_OPT_PROTECT=1), printed every 5 s.
+struct OptProtectStats {
+	std::atomic<uint64_t> sync_requests {0};  // immediate changes asked for
+	std::atomic<uint64_t> sync_calls {0};     // ... that made a host call
+	std::atomic<uint64_t> cancelled {0};      // gpu-dirty over queued releases: no host call
+	std::atomic<uint64_t> queued {0};         // releases deferred (one host call each before)
+	std::atomic<uint64_t> drain_calls {0};    // host calls made by drains (after merging)
+	std::atomic<uint64_t> superseded {0};     // queued runs cut or dropped by a later change
+	std::atomic<uint64_t> failed {0};         // deferred releases the host refused (range unmapped)
+	std::atomic<uint64_t> sync_ns {0};        // host call time, immediate changes
+	std::atomic<uint64_t> drain_ns {0};       // host call time, drains
+	std::atomic<int64_t>  reported_ms {0};
+};
+OptProtectStats g_opt_protect;
+
+void OptProtectReport() noexcept {
+	const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+	                        std::chrono::steady_clock::now().time_since_epoch())
+	                        .count();
+	auto last = g_opt_protect.reported_ms.load(std::memory_order_relaxed);
+	if (last == 0) {
+		g_opt_protect.reported_ms.compare_exchange_strong(last, now_ms, std::memory_order_relaxed);
+		return;
+	}
+	if (now_ms - last < 5000 ||
+	    !g_opt_protect.reported_ms.compare_exchange_strong(last, now_ms, std::memory_order_relaxed)) {
+		return;
+	}
+	const double secs     = static_cast<double>(now_ms - last) / 1000.0;
+	const auto   requests = g_opt_protect.sync_requests.exchange(0, std::memory_order_relaxed);
+	const auto   sync     = g_opt_protect.sync_calls.exchange(0, std::memory_order_relaxed);
+	const auto   cancel   = g_opt_protect.cancelled.exchange(0, std::memory_order_relaxed);
+	const auto   queued   = g_opt_protect.queued.exchange(0, std::memory_order_relaxed);
+	const auto   drained  = g_opt_protect.drain_calls.exchange(0, std::memory_order_relaxed);
+	const auto   cut      = g_opt_protect.superseded.exchange(0, std::memory_order_relaxed);
+	const auto   failed   = g_opt_protect.failed.exchange(0, std::memory_order_relaxed);
+	const auto   sync_ns  = g_opt_protect.sync_ns.exchange(0, std::memory_order_relaxed);
+	const auto   drain_ns = g_opt_protect.drain_ns.exchange(0, std::memory_order_relaxed);
+	std::fprintf(stderr,
+	             "[opt-protect] %.1f s: llamadas antes %.0f/s despues %.0f/s (inmediatas %.0f/s de %.0f/s, "
+	             "canceladas %.0f/s, liberaciones en cola %.0f/s -> %.0f/s al vaciar, recortadas %.0f/s, "
+	             "fallidas %llu) | host %.2f ms/s (inmediatas %.2f, vaciados %.2f)\n",
+	             secs, static_cast<double>(requests + queued) / secs,
+	             static_cast<double>(sync + drained) / secs, static_cast<double>(sync) / secs,
+	             static_cast<double>(requests) / secs, static_cast<double>(cancel) / secs,
+	             static_cast<double>(queued) / secs, static_cast<double>(drained) / secs,
+	             static_cast<double>(cut) / secs, static_cast<unsigned long long>(failed),
+	             static_cast<double>(sync_ns + drain_ns) / 1e6 / secs,
+	             static_cast<double>(sync_ns) / 1e6 / secs, static_cast<double>(drain_ns) / 1e6 / secs);
+}
+
+// Removes [vaddr, vaddr + size) from the queued releases; true if every page of it was queued.
+bool OptProtectSupersede(uint64_t vaddr, uint64_t size) noexcept;
 
 } // namespace
 
@@ -746,6 +820,52 @@ struct PageManager::Impl {
 		stats->start = now;
 	}
 
+	// KYTY_OPT_PROTECT (see OptProtectEnabled). Called with the region's lock held when region is set.
+	void OptProtectChange(uint64_t vaddr, uint64_t size, Common::VirtualMemory::Mode mode,
+	                      Region* region) noexcept {
+		const auto region_base = Common::AlignDown(vaddr, REGION_SIZE);
+		const auto first       = static_cast<size_t>((vaddr - region_base) / PAGE_SIZE);
+		const auto last        = static_cast<size_t>((vaddr + size - region_base) / PAGE_SIZE);
+		const bool release = Profiler::t_gpu_thread && region != nullptr && t_opt_exact_release &&
+		                     mode != Common::VirtualMemory::Mode::NoAccess && t_protect_kind != nullptr &&
+		                     std::strcmp(t_protect_kind, "gpu-clean") == 0;
+		if (release) {
+			OptProtectSupersede(vaddr, size); // runs in the queue never overlap
+			region->helper_release.SetRange(first, last);
+			if (QueueProtection(vaddr, size, mode)) {
+				g_opt_protect.queued.fetch_add(1, std::memory_order_relaxed);
+				OptProtectReport();
+				return;
+			}
+		}
+		if (region != nullptr) {
+			region->helper_release.UnsetRange(first, last);
+		}
+		g_opt_protect.sync_requests.fetch_add(1, std::memory_order_relaxed);
+		// Any pending release of these pages is obsolete: this call sets their whole protection.
+		const bool all_queued = OptProtectSupersede(vaddr, size);
+		if (all_queued && mode == Common::VirtualMemory::Mode::NoAccess) {
+			// Every page is a queued release, so the host still has it NoAccess.
+			g_opt_protect.cancelled.fetch_add(1, std::memory_order_relaxed);
+			OptProtectReport();
+			return;
+		}
+		const auto t0 = std::chrono::steady_clock::now();
+		g_tracker_protect_calls.fetch_add(1, std::memory_order_relaxed);
+		const bool ok = Libs::LibKernel::Memory::ProtectGuestHostMemory(vaddr, size, mode);
+		g_opt_protect.sync_ns.fetch_add(
+		    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                              std::chrono::steady_clock::now() - t0)
+		                              .count()),
+		    std::memory_order_relaxed);
+		g_opt_protect.sync_calls.fetch_add(1, std::memory_order_relaxed);
+		if (!ok) {
+			Fatal("address-space protection failed at 0x%016" PRIx64 ", mode=0x%08" PRIx32, vaddr,
+			      static_cast<uint32_t>(mode));
+		}
+		OptProtectReport();
+	}
+
 	void Protect(uint64_t vaddr, uint64_t size, Common::VirtualMemory::Mode mode,
 	            Region* region = nullptr) noexcept {
 		// [watcher-loop]: this call's time is not the loop's (the stats' own bookkeeping included).
@@ -758,6 +878,10 @@ struct PageManager::Impl {
 				}
 			}
 		} watcher_protect_time;
+		if (OptProtectEnabled()) {
+			OptProtectChange(vaddr, size, mode, region);
+			return;
+		}
 		const bool gpu_ownership_change =
 		    t_protect_kind != nullptr &&
 		    (std::strcmp(t_protect_kind, "gpu-dirty") == 0 ||
@@ -856,9 +980,17 @@ struct PageManager::Impl {
 		uint64_t   potential_range_bytes = 0;
 		// KYTY_PROTECT_GAP: the first page a split left out, until the next changed page shows
 		// that the unsplit call would have covered it.
-		const uint64_t gap_bytes    = ProtectGapBytes();
-		size_t         skipped_from = SIZE_MAX;
 		const bool     verify       = ProtectVerify();
+		// KYTY_OPT_PROTECT: a GPU-thread release pass splits at every unchanged page, so each
+		// queued run holds only pages that went from NoAccess (what the cancellation relies on).
+		const bool     opt_exact    = !track && is_read && !verify && Profiler::t_gpu_thread &&
+		                              OptProtectEnabled();
+		const uint64_t gap_bytes    = opt_exact ? PAGE_SIZE : ProtectGapBytes();
+		size_t         skipped_from = SIZE_MAX;
+		t_opt_exact_release         = opt_exact;
+		struct ExactReset {
+			~ExactReset() { t_opt_exact_release = false; }
+		} exact_reset;
 		const bool     counting     = verify || Stats() != nullptr;
 		// KYTY_PROTECT_VERIFY: a run of pages whose host protection this pass relies on without
 		// a call; checked before the pass's next host call, which could cover (and repair) them.
@@ -1226,6 +1358,42 @@ public:
 		const auto begin = std::chrono::steady_clock::now();
 		std::unique_lock lock(m_mutex);
 		m_drains[static_cast<size_t>(reason)]++;
+		if (m_inline && OptProtectEnabled()) {
+			// KYTY_OPT_PROTECT: queued runs never overlap (a later change cuts them), so their order
+			// does not matter: sorted and adjacent runs of one mode merged into one host call.
+			std::sort(m_queue.begin(), m_queue.end(),
+			          [](const Request& a, const Request& b) { return a.vaddr < b.vaddr; });
+			size_t index = 0;
+			while (index < m_queue.size()) {
+				auto   merged = m_queue[index];
+				size_t next   = index + 1;
+				while (next < m_queue.size() && m_queue[next].mode == merged.mode &&
+				       m_queue[next].vaddr == merged.vaddr + merged.size) {
+					merged.size += m_queue[next].size;
+					next++;
+				}
+				const auto applied_at = std::chrono::steady_clock::now();
+				if (!Libs::LibKernel::Memory::ProtectGuestHostMemory(merged.vaddr, merged.size,
+				                                                     merged.mode)) {
+					// A release only loosens a protection; a range unmapped meanwhile keeps none.
+					g_opt_protect.failed.fetch_add(1, std::memory_order_relaxed);
+				}
+				g_opt_protect.drain_ns.fetch_add(
+				    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+				                              std::chrono::steady_clock::now() - applied_at)
+				                              .count()),
+				    std::memory_order_relaxed);
+				g_opt_protect.drain_calls.fetch_add(1, std::memory_order_relaxed);
+				g_tracker_protect_calls.fetch_add(1, std::memory_order_relaxed);
+				m_applied++;
+				index = next;
+			}
+			m_queue.clear();
+			m_completed = m_issued;
+			m_completed_atomic.store(m_issued, std::memory_order_release);
+			ReportStats(lock);
+			return;
+		}
 		if (m_inline) {
 			// Applied here, under the lock: concurrent drainers keep the queue's order.
 			while (!m_queue.empty()) {
@@ -1261,6 +1429,49 @@ public:
 			                     std::chrono::steady_clock::now() - begin)
 			                     .count();
 		}
+	}
+
+	// KYTY_OPT_PROTECT: cuts [vaddr, vaddr + size) out of the queued runs; true if all of it was queued.
+	bool Supersede(uint64_t vaddr, uint64_t size) noexcept {
+		if (m_completed_atomic.load(std::memory_order_acquire) >=
+		    m_issued_atomic.load(std::memory_order_acquire)) {
+			return false;
+		}
+		const uint64_t   end = vaddr + size;
+		std::lock_guard  lock(m_mutex);
+		uint64_t         covered = 0;
+		size_t           count   = m_queue.size();
+		for (size_t i = 0; i < count; i++) {
+			auto&          request = m_queue[i];
+			const uint64_t r_end   = request.vaddr + request.size;
+			if (r_end <= vaddr || request.vaddr >= end) {
+				continue;
+			}
+			covered += std::min(r_end, end) - std::max(request.vaddr, vaddr);
+			g_opt_protect.superseded.fetch_add(1, std::memory_order_relaxed);
+			if (request.vaddr < vaddr && r_end > end) {
+				Request tail = request;
+				tail.vaddr   = end;
+				tail.size    = r_end - end;
+				request.size = vaddr - request.vaddr;
+				m_queue.push_back(tail); // order does not matter (runs never overlap)
+			} else if (request.vaddr < vaddr) {
+				request.size = vaddr - request.vaddr;
+			} else if (r_end > end) {
+				request.size  = r_end - end;
+				request.vaddr = end;
+			} else {
+				request.size = 0;
+			}
+		}
+		m_queue.erase(std::remove_if(m_queue.begin(), m_queue.end(),
+		                             [](const Request& r) { return r.size == 0; }),
+		              m_queue.end());
+		if (m_queue.empty()) {
+			m_completed = m_issued;
+			m_completed_atomic.store(m_issued, std::memory_order_release);
+		}
+		return covered == size;
 	}
 
 private:
@@ -1356,7 +1567,7 @@ private:
 	double                              m_gpu_wait_ms = 0.0, m_helper_busy_ms = 0.0;
 	std::chrono::steady_clock::time_point m_reported = std::chrono::steady_clock::now();
 	bool                                m_stopping = false;
-	const bool                          m_inline = SyncToggle::ProtectDeferConfigured();
+	const bool                          m_inline = SyncToggle::ProtectDeferConfigured() || OptProtectEnabled();
 	std::thread                         m_thread;
 };
 
@@ -1383,6 +1594,11 @@ ProtectHelper* GetProtectHelper() noexcept {
 bool QueueProtection(uint64_t vaddr, uint64_t size, Common::VirtualMemory::Mode mode) noexcept {
 	auto* helper = GetProtectHelper();
 	return helper != nullptr && helper->Enqueue(vaddr, size, mode);
+}
+
+bool OptProtectSupersede(uint64_t vaddr, uint64_t size) noexcept {
+	auto* helper = g_protect_helper.load(std::memory_order_acquire);
+	return helper != nullptr && helper->Supersede(vaddr, size);
 }
 
 } // namespace
@@ -1627,7 +1843,7 @@ bool PageManager::ResolveStale(uint64_t vaddr, PageFaultAccess access) noexcept 
 		FaultCensusNote(vaddr, access == PageFaultAccess::Write, gpu_dirty, cpu_clean);
 	}
 	if (!LazyReadReleaseMayBeActive() && !SyncToggle::ProtectHelperConfigured() &&
-	    !SyncToggle::ProtectHelperAlwaysEnabled()) {
+	    !SyncToggle::ProtectHelperAlwaysEnabled() && !OptProtectEnabled()) {
 		return false;
 	}
 	DrainProtectionHelper(ProtectDrainReason::Fault);
