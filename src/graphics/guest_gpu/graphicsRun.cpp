@@ -1975,6 +1975,7 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 		SuspendPm4();
 	} else if (Spec::Current() == nullptr) { // (a speculation's commit publishes them)
 		if (Tej::t_side == 1) Tej::RenderWait(reinterpret_cast<uint64_t>(addr), true); // (tej F1c: ya cumplida al llegar)
+		if (AcbDiag::On()) AcbDiag::NoteWaitMet(reinterpret_cast<uint64_t>(addr)); // (acb-diag4)
 		LiveCensus::Par2::Waited(reinterpret_cast<uint64_t>(addr)); // (thread1, KYTY_RENDER_STATS: measurement only)
 		// (KYTY_NATIVE_MEMORY: what the guest wrote before the label it waited for, seen before the packets after it.)
 		// (ww2, KYTY_WRITE_WATCH_MODE=poll: not when the value that satisfies the wait is one a command processor wrote
@@ -2520,6 +2521,36 @@ void GuestGpu::ThreadRun(void* data) {
 	Blackbox::Start(); // (the crash / freeze black box: logs/blackbox-<stamp>.txt, local/blackbox-run.h)
 	AcbDiag::StartWatchdog(&LiveControl::g_flips, &Blackbox::g_render_wait, &Blackbox::g_render_wait_since, &Blackbox::g_scene_frame,
 	                       &Blackbox::g_paused); // (acb-diag (d), KYTY_ACB_DIAG=1)
+	if (AcbDiag::On()) { // (acb-diag4) Las colas de verdad en el volcado del cuelgue (con su cerrojo; sin el, lo dice).
+		static GuestGpu* diag_gpu = nullptr;
+		diag_gpu                  = gpu;
+		AcbDiag::g_dump_queues    = [] {
+            GuestGpu* g = diag_gpu;
+            bool      locked = false;
+            for (int i = 0; i < 200 && !(locked = g->m_queue_mutex.TryLock()); ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (!locked) {
+                std::printf("[acb-diag-cuelgue]   colas: cerrojo de colas OCUPADO 200 ms (el render lo tiene: no esta ocioso)\n");
+                return;
+            }
+            std::printf("[acb-diag-cuelgue]   colas: enviados %u, fotograma enviado %llu consumido %llu, procesando %d, ACB %d, "
+                        "comandos del juego %zu, etiquetas E1 pendientes %u\n",
+                        g->m_submission_count, static_cast<unsigned long long>(g->m_submitted_frame),
+                        static_cast<unsigned long long>(g->m_consumed_frame), g->m_processing ? 1 : 0, g->m_acb_processing ? 1 : 0,
+                        g->m_commands.size(), g_e1.pending.load(std::memory_order_relaxed));
+            for (uint32_t q = 0; q < QueueCount; ++q) {
+                const auto& queue = g->m_queues[q];
+                if (queue.empty()) continue;
+                const auto& h = queue.front();
+                std::printf("[acb-diag-cuelgue]   cola %u: %zu envios; cabeza serie %llu tipo %u epoca %llu%s%s%s%s, puede tomarse %s\n", q,
+                            queue.size(), static_cast<unsigned long long>(h.serial), static_cast<uint32_t>(h.type),
+                            static_cast<unsigned long long>(h.frame_epoch), h.blocked ? " BLOQUEADA" : "", h.started ? " empezada" : "",
+                            h.m4c_pushed ? " modo4" : "", h.spec_normal ? " camino-normal" : "",
+                            g->CanProcessSubmission(h) ? "SI" : "NO");
+            }
+            g->m_queue_mutex.Unlock();
+		};
+	}
 	Perfil::Start();   // (KYTY_PERFIL=1: sampling profiler of this thread, logs/perfil-<stamp>.txt, local/perfil.h)
 	XprCapture::Initialize();
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
@@ -2694,6 +2725,7 @@ void GuestGpu::ThreadRun(void* data) {
 					const auto idle = std::chrono::steady_clock::now();
 					LiveControl::NoteRenderIdle(idle.time_since_epoch().count());
 					MedirCull::ParadoIni(2); // (medir-cull: render parado con la DCB de delante bloqueada)
+					if (AcbDiag::On()) AcbDiag::RenderPhase(4, 0, 0, 0); // (acb-diag4: ocioso con envios que no puede tomar)
 					Alimenta::IdleIni(); // (alimenta: render parado, DCB bloqueada)
 					if (par) {
 						// (par1) Asleep until a label write of the ACB thread (ParWake), a submission, or 100 us.
@@ -2877,6 +2909,8 @@ void GuestGpu::ThreadRun(void* data) {
 				for (uint32_t id = 0; id < QueueCount; ++id)
 					if (!gpu->m_queues[id].empty()) gpu->m_queues[id].front().blocked = false;
 		} else {
+			if (AcbDiag::On()) // (acb-diag4: el envio acabo; antes la fase seguia en "procesando" para siempre)
+				AcbDiag::RenderPhase(5, submission.queue_id, submission.serial, static_cast<uint32_t>(submission.type));
 			for (auto& queue: gpu->m_queues) {
 				if (!queue.empty()) {
 					queue.front().blocked = false;

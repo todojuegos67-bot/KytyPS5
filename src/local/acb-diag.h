@@ -358,7 +358,7 @@ inline void NoteCommit(uint32_t queue, uint64_t serial, uint32_t outcome, bool r
 struct Wait {
 	std::atomic<uint64_t> addr {0}, value {0}, ref {0}, mask {0}, serial {0};
 	std::atomic<uint32_t> func {0}, intr {0};
-	std::atomic<int64_t>  ns {0};
+	std::atomic<int64_t>  ns {0}, met_ns {0};
 };
 inline Wait g_waits[Queues];
 inline void NoteWaitUnsat(uint32_t intr, uint64_t addr, uint64_t value, uint64_t ref, uint64_t mask, uint32_t func) {
@@ -367,8 +367,19 @@ inline void NoteWaitUnsat(uint32_t intr, uint64_t addr, uint64_t value, uint64_t
 	const uint32_t q = t_ctx.queue < Queues ? t_ctx.queue : Queues - 1;
 	auto&          w = g_waits[q];
 	w.addr.store(addr), w.value.store(value), w.ref.store(ref), w.mask.store(mask), w.func.store(func), w.intr.store(intr);
-	w.serial.store(t_ctx.serial), w.ns.store(NowNs());
+	w.serial.store(t_ctx.serial), w.ns.store(NowNs()), w.met_ns.store(0);
 }
+// (acb-diag4) La espera de esa cola se cumplio despues (en el render): la entrada deja de ser "no cumplida" (antes quedaba
+// para siempre y el volcado mostraba esperas viejas ya pasadas como si siguieran colgadas).
+inline void NoteWaitMet(uint64_t addr) {
+	if (!On()) return;
+	const uint32_t q = t_ctx.queue < Queues ? t_ctx.queue : Queues - 1;
+	auto&          w = g_waits[q];
+	if (w.ns.load(std::memory_order_relaxed) != 0 && w.addr.load(std::memory_order_relaxed) == addr && w.met_ns.load() == 0)
+		w.met_ns.store(NowNs());
+}
+// (acb-diag4) Volcado de las colas reales (cabezas, epocas, bloqueos, E1) desde graphicsRun.cpp, con su cerrojo.
+inline void (*g_dump_queues)() = nullptr;
 constexpr uint32_t Workers = 32;
 struct Worker {
 	std::atomic<uint32_t> busy {0}, compute {0}, chunk {0}, pass {0};
@@ -393,11 +404,12 @@ inline void Dump(const char* why, int64_t stalled_ns, uint32_t render_wait, int6
 	std::printf("[acb-diag-cuelgue] %.1f ms %s: sin flips %.2f s | tick actual %llu completado %llu\n", Ms(now), why,
 	            static_cast<double>(stalled_ns) / 1e9, static_cast<unsigned long long>(CurTick()),
 	            static_cast<unsigned long long>(KnownTick()));
-	static const char* phases[] = {"ocioso/eligiendo envio", "procesando envio", "confirmando ACB del trabajador", "envio devuelto a su cola"};
+	static const char* phases[] = {"ocioso/eligiendo envio", "procesando envio", "confirmando ACB del trabajador", "envio devuelto a su cola",
+	                               "OCIOSO con envios en cola que no puede tomar (bucle de 100 us)", "terminado el envio (completo)"};
 	const uint32_t ph = g_render.phase.load();
 	std::printf("[acb-diag-cuelgue]   render: %s cola %u serie %llu tipo %u desde hace %.2f s; ultima confirmacion outcome %u; "
 	            "espera del render (Blackbox) %u%s hace %.2f s\n",
-	            ph < 4 ? phases[ph] : "?", g_render.queue.load(), static_cast<unsigned long long>(g_render.serial.load()),
+	            ph < 6 ? phases[ph] : "?", g_render.queue.load(), static_cast<unsigned long long>(g_render.serial.load()),
 	            g_render.type.load(), static_cast<double>(now - g_render.since.load()) / 1e9, g_render.last_outcome.load(),
 	            render_wait, render_wait == 0 ? " (traduciendo, sin espera)" : "",
 	            render_wait_since != 0 ? static_cast<double>(now - render_wait_since) / 1e9 : 0.0);
@@ -418,12 +430,21 @@ inline void Dump(const char* why, int64_t stalled_ns, uint32_t render_wait, int6
 	for (uint32_t q = 0; q < Queues; ++q) {
 		const auto& w = g_waits[q];
 		if (w.ns.load() == 0) continue;
+		// (acb-diag4) El valor AHORA en memoria del juego (relectura directa) y si se cumplio despues.
+		const uint64_t a   = w.addr.load();
+		const uint64_t cur = a != 0 ? static_cast<uint64_t>(*reinterpret_cast<const volatile uint32_t*>(a)) : 0;
+		const int64_t  met = w.met_ns.load();
+		char           met_s[64];
+		if (met != 0) std::snprintf(met_s, sizeof(met_s), "CUMPLIDA despues (hace %.2f s)", static_cast<double>(now - met) / 1e9);
+		else std::snprintf(met_s, sizeof(met_s), "sin cumplir en el render");
 		std::printf("[acb-diag-cuelgue]   WAIT_REG_MEM no cumplida cola %u (anillo 0x%x) serie %llu: addr 0x%llx valor 0x%llx ref 0x%llx "
-		            "mascara 0x%llx func %u, hace %.2f s\n",
-		            q, w.intr.load(), static_cast<unsigned long long>(w.serial.load()), static_cast<unsigned long long>(w.addr.load()),
+		            "mascara 0x%llx func %u, hace %.2f s | %s | memoria AHORA 0x%llx\n",
+		            q, w.intr.load(), static_cast<unsigned long long>(w.serial.load()), static_cast<unsigned long long>(a),
 		            static_cast<unsigned long long>(w.value.load()), static_cast<unsigned long long>(w.ref.load()),
-		            static_cast<unsigned long long>(w.mask.load()), w.func.load(), static_cast<double>(now - w.ns.load()) / 1e9);
+		            static_cast<unsigned long long>(w.mask.load()), w.func.load(), static_cast<double>(now - w.ns.load()) / 1e9, met_s,
+		            static_cast<unsigned long long>(cur));
 	}
+	if (g_dump_queues != nullptr) g_dump_queues(); // (acb-diag4)
 	std::lock_guard lock(g_mutex);
 	for (uint64_t i = g_label_n > LabelRing ? g_label_n - LabelRing : 0; i < g_label_n; ++i) {
 		const auto& l = g_labels[i % LabelRing];
