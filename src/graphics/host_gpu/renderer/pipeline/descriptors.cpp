@@ -2013,14 +2013,14 @@ static BindlessPendingStats g_bindless_pending;
 // fondo (pequenas/E3) cede su sitio hasta que la rafaga se vacie.
 static bool g_feedback_backlog = false;
 
-// Fotograma de carga: los 3 fotogramas anteriores duraron mas de KYTY_BINDLESS_LOAD_MS (por defecto 80 ms;
+// Fotograma de carga: los 2 fotogramas anteriores duraron mas de KYTY_BINDLESS_LOAD_MS (por defecto 60 ms;
 // 0 = apagado). Pantalla de titulo y cargas van a 100-450 ms por fotograma, asi que 6-8
 // fotogramas de espera son ~1 s de arboles sin hojas; ahi subir mas texturas por fotograma no se
 // nota. En juego (25-40 ms) no se activa y el tope de siempre sigue igual.
 static bool BindlessLoadingFrame(uint64_t frame) {
 	static const uint64_t limit_ms = [] {
 		const char* value = std::getenv("KYTY_BINDLESS_LOAD_MS");
-		return value != nullptr ? std::strtoull(value, nullptr, 10) : 80ull;
+		return value != nullptr ? std::strtoull(value, nullptr, 10) : 60ull;
 	}();
 	static uint64_t                              last_frame = UINT64_MAX;
 	static std::chrono::steady_clock::time_point last_change {};
@@ -2030,11 +2030,11 @@ static bool BindlessLoadingFrame(uint64_t frame) {
 		const auto now = std::chrono::steady_clock::now();
 		const auto ms  = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_change).count();
 		// Solo si el salto fue de un fotograma: tras una pausa larga sin bindless no cuenta.
-		// Tres fotogramas seguidos por encima del limite: un tiron aislado en juego no lo activa.
+		// Dos fotogramas seguidos por encima del limite: un tiron aislado en juego no lo activa.
 		const bool long_one = limit_ms != 0 && last_frame != UINT64_MAX && frame == last_frame + 1u &&
 		                      static_cast<uint64_t>(ms) > limit_ms;
 		long_run            = long_one ? long_run + 1u : 0u;
-		loading             = long_run >= 3u;
+		loading             = long_run >= 2u;
 		last_frame  = frame;
 		last_change = now;
 	}
@@ -2968,7 +2968,11 @@ void RenderExecutor::ResolveBindlessRequests() {
 		const bool over = resolved >= (loading ? 1024u : Budget) ||
 		                  (g_feedback_spent != 0 && g_feedback_spent + w.bytes > byte_cap) ||
 		                  (!loading && FeedbackBytesSpent(frame));
-		if (!fast_lane && over) {
+		// Ya se quedo fuera una ronda: entra obligatoriamente, con tope duro de 256 MB por
+		// fotograma (KYTY_BINDLESS_LOAD_MB). Solo pasa en rafagas; en juego estable no hay cola.
+		const bool forced = w.seen->budget >= 1u &&
+		                    (g_feedback_spent == 0 || g_feedback_spent + w.bytes <= BindlessLoadingBytes());
+		if (!fast_lane && !forced && over) {
 			if (!budget_hit) {
 				BindlessStat(StatBudgetHit);
 				budget_hit = true;
