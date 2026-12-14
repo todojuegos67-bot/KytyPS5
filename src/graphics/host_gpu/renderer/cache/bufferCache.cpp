@@ -4721,6 +4721,21 @@ void ResolveSparsePieces(const Buffer& buffer, std::vector<SparsePiece>& pieces)
 	}
 	Common::FloorStats::ScopedNs scan_ns_(Common::FloorStats::Get().zero_scan_ns);
 	Common::FloorStats::Add(Common::FloorStats::Get().zero_scan_bytes, scan_bytes);
+	// [rt-prescan] first sync of the prescanned heap: what was left for it and how long it took.
+	struct HeapFirstScan {
+		const Buffer&                         b;
+		uint64_t                              bytes;
+		std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+		~HeapFirstScan() {
+			static std::atomic<uint32_t> told {0};
+			if (std::getenv("KYTY_RT_HEAP_PRESCAN") != nullptr && b.CpuAddress() <= 0x1210000000ull &&
+			    b.CpuAddress() + b.Size() > 0x1210000000ull && told.fetch_add(1) < 8) {
+				std::fprintf(stderr, "[rt-prescan] heap sync zero scan: %llu MB left, %.1f ms\n",
+				             static_cast<unsigned long long>(bytes >> 20u),
+				             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+			}
+		}
+	} heap_first_scan_ {buffer, scan_bytes};
 	if (Common::FloorStats::LoadSplitEnabled() && scan_bytes >= (256ull << 20u)) {
 		// KYTY_LOAD_SPLIT=1: who asks a big zero scan (first sync of a whole-heap binding?).
 		static std::atomic<uint32_t> told {0};
@@ -8276,6 +8291,153 @@ void BufferCache::VertexVerifyRange(const char* kind, uint32_t slot, uint64_t sh
 	});
 }
 
+// KYTY_RT_HEAP_PRESCAN=1 (off by default until tested). Wolverine's RT heap (0x1210000000, 2736 MB,
+// bound whole by CS 2ea3957af2daf690) had its first sync zero-scan all of it inside the load
+// frame (165-177 ms of 2735 MB, the sync 273 ms; terreno-20261214-013616). This does that work
+// ahead, a slice per presented frame, from the moment the heap is mapped and while no buffer
+// covers it and the GPU has not written it:
+//   1. the slice's CPU-dirty ranges are taken and marked clean in the tracker, which write-protects
+//      them (the same call a sync makes): from here on any CPU write faults and re-dirties;
+//   2. those ranges are scanned for zeros (after the protection, so a write before or during the
+//      scan is either seen by it or re-dirties the page);
+//   3. ranges that are not all zero are marked CPU-modified again (the first sync uploads them).
+// An all-zero clean range is what a sparse chunk without memory reads (and chunks that get memory
+// later are bound zeroed, BindSparseBufferZeroed), so the first sync skips it, as it did after
+// scanning it itself. Unmapped pages are never taken (no backing: left as they were).
+// KYTY_RT_HEAP_PRESCAN_MB: MB per presented frame (default 64). KYTY_RT_HEAP_PRESCAN_RANGE=
+// base_hex+size_mb (default 0x1210000000+2736). [rt-prescan] once a second while it works.
+namespace {
+struct RtPrescan {
+	bool     on = false;
+	uint64_t base = 0, size = 0, budget = 0;
+	uint64_t next = 0;          // next offset to take
+	uint64_t frame = UINT64_MAX, spent = 0;
+	uint64_t scanned = 0, zero = 0, redirtied = 0, skipped_buffer = 0, skipped_unmapped = 0, skipped_gpu = 0;
+	double   ms = 0;
+	std::chrono::steady_clock::time_point last_log {};
+	bool     done_logged = false;
+};
+RtPrescan& Prescan() {
+	static RtPrescan p = [] {
+		RtPrescan r;
+		const char* on = std::getenv("KYTY_RT_HEAP_PRESCAN");
+		r.on           = on != nullptr && on[0] == '1';
+		r.base         = 0x1210000000ull;
+		r.size         = 2736ull << 20u;
+		if (const char* range = std::getenv("KYTY_RT_HEAP_PRESCAN_RANGE"); range != nullptr) {
+			char*      end  = nullptr;
+			const auto base = std::strtoull(range, &end, 16);
+			if (end != nullptr && *end == '+') {
+				const auto mb = std::strtoull(end + 1, nullptr, 10);
+				if (base != 0 && mb != 0) {
+					r.base = base;
+					r.size = mb << 20u;
+				}
+			}
+		}
+		const char* mb = std::getenv("KYTY_RT_HEAP_PRESCAN_MB");
+		const auto  m  = mb != nullptr ? std::strtoull(mb, nullptr, 10) : 64ull;
+		r.budget       = (m != 0 ? m : 64ull) << 20u;
+		return r;
+	}();
+	return p;
+}
+} // namespace
+
+void BufferCache::RtHeapPrescanStep() {
+	auto& p = Prescan();
+	if (!p.on || p.next >= p.size) {
+		return;
+	}
+	const auto frame = m_graphics.presented_frames.load(std::memory_order_relaxed);
+	if (frame != p.frame) {
+		p.frame = frame;
+		p.spent = 0;
+	}
+	if (p.spent >= p.budget) {
+		return;
+	}
+	const auto begin_time = std::chrono::steady_clock::now();
+	constexpr uint64_t Slice = 1ull << 20u; // 1 MB, 64 KB-aligned (sparse granularity)
+	std::vector<std::pair<uint64_t, uint64_t>> taken;
+	while (p.next < p.size && p.spent < p.budget) {
+		const auto addr = p.base + p.next;
+		const auto len  = std::min(Slice, p.size - p.next);
+		// Not mapped yet: wait for the mapping (do not move past it).
+		if (Libs::LibKernel::Memory::FindBacking(addr, len) == nullptr) {
+			if (p.next == 0) {
+				break; // the heap is not mapped yet: wait for it
+			}
+			p.skipped_unmapped++; // a slice not in one mapping: left to the sync
+			p.next += len;
+			continue;
+		}
+		p.next += len;
+		p.spent += len;
+		bool covered = false;
+		for (uint64_t page = addr >> PageTable::kPageBits; page < (addr + len) >> PageTable::kPageBits; page++) {
+			const auto* owner = m_page_table.Find(page);
+			if (owner != nullptr && *owner) {
+				covered = true;
+				break;
+			}
+		}
+		if (covered) {
+			p.skipped_buffer += len; // a buffer holds it: its own syncs decide
+			continue;
+		}
+		if (m_memory_tracker.IsRegionGpuModified(addr, len)) {
+			p.skipped_gpu += len;
+			continue;
+		}
+		const auto first = taken.size();
+		m_memory_tracker.ForEachUploadRange(
+		    addr, len, false, [&](uint64_t a, uint64_t b) noexcept { taken.emplace_back(a, b); }, []() noexcept {});
+		(void)first;
+	}
+	if (!taken.empty()) {
+		std::vector<uint8_t> zero(taken.size(), 0);
+		const size_t         workers = std::min<size_t>(4, taken.size());
+		const auto           scan    = [&](size_t w) {
+            for (size_t i = w; i < taken.size(); i += workers) {
+                zero[i] = GuestRangeIsZero(taken[i].first, taken[i].second) ? 1 : 0;
+            }
+		};
+		std::vector<std::thread> helpers;
+		for (size_t w = 1; w < workers; w++) {
+			helpers.emplace_back(scan, w);
+		}
+		scan(0);
+		for (auto& h: helpers) {
+			h.join();
+		}
+		for (size_t i = 0; i < taken.size(); i++) {
+			p.scanned += taken[i].second;
+			if (zero[i] != 0) {
+				p.zero += taken[i].second;
+			} else {
+				p.redirtied += taken[i].second;
+				m_memory_tracker.MarkRegionAsCpuModified(taken[i].first, taken[i].second);
+			}
+		}
+	}
+	p.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin_time).count();
+	const auto now = std::chrono::steady_clock::now();
+	if (now - p.last_log >= std::chrono::seconds(1) || (p.next >= p.size && !p.done_logged)) {
+		p.last_log = now;
+		p.done_logged = p.next >= p.size;
+		std::fprintf(stderr,
+		             "[rt-prescan] %llu/%llu MB walked%s: scanned ahead %llu MB (zero %llu, not zero %llu re-dirtied), "
+		             "skipped: buffer %llu MB, GPU-written %llu MB, unmapped slices %llu; %.1f ms total\n",
+		             static_cast<unsigned long long>(p.next >> 20u), static_cast<unsigned long long>(p.size >> 20u),
+		             p.done_logged ? " (done)" : "", static_cast<unsigned long long>(p.scanned >> 20u),
+		             static_cast<unsigned long long>(p.zero >> 20u), static_cast<unsigned long long>(p.redirtied >> 20u),
+		             static_cast<unsigned long long>(p.skipped_buffer >> 20u),
+		             static_cast<unsigned long long>(p.skipped_gpu >> 20u),
+		             static_cast<unsigned long long>(p.skipped_unmapped), p.ms);
+	}
+}
+
 uint64_t BufferCache::LruClock() const noexcept {
 	return m_graphics.presented_frames.load(std::memory_order_relaxed) + m_gc_tick / 512;
 }
@@ -8289,6 +8451,7 @@ void BufferCache::RunGarbageCollector() {
 		BdaAuditStep(m_graphics, m_scheduler, m_bda_pagetable_buffer);
 	}
 	m_gc_tick++;
+	RtHeapPrescanStep();
 	const auto clock = LruClock();
 	// Memory pressure, as in TextureCache::RunGarbageCollector.
 	if (m_trigger_gc_memory != m_applied_trigger_gc_memory ||

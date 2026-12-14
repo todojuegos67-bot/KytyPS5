@@ -279,6 +279,7 @@ public:
 	// false otherwise, and the caller binds the buffer as before.
 	bool                            PrepareTableRead(uint64_t vaddr, uint64_t size, BufferId id);
 	void                            RunGarbageCollector();
+	void                            RtHeapPrescanStep(); // KYTY_RT_HEAP_PRESCAN=1 (GPU thread)
 	// Diagnostics, GPU thread: makes guest memory current for [vaddr, vaddr + size) by
 	// downloading what the GPU wrote there (drains the GPU).
 	void                            DownloadRangeForDiagnostics(uint64_t vaddr, uint64_t size);
