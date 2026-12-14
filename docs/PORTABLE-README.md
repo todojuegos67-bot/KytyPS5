@@ -206,7 +206,8 @@ place of DLSS frame generation. With these DLLs a Radeon RX 9000 card gets FSR 4
 upscaler set to FSR, RX 7000 and 9000 cards (RX 6000 too) get FSR 4 upscaling; other cards get FSR 3.1. FSR 4 needs a
 current AMD driver: with Adrenalin 26.9.2 an RX 9070 showed a black 3D image with FSR 4 upscaling and black generated
 frames with FSR 4 frame generation, and a driver update fixed both (issue #271; AMD's SDK 2.4 names 26.10.1). The older
-`amd_fidelityfx_vk.dll` of the FidelityFX SDK 1.1.4 (FSR 3.1 frame generation) still works as well.
+`amd_fidelityfx_vk.dll` of the FidelityFX SDK 1.1.4 (FSR 3.1 frame generation) still works as well. With OptiScaler
+these files need a different setup: https://github.com/DevList1454/KytyPS5/blob/weave-base/docs/OPTISCALER.md
 "Overlay" (Off by default) shows the emulator's own panel at the top right of the game image: "Frame rate"
 the frames per second and a graph of the last frames' times (60 and 30 fps lines, hitches in red, the 1% low
 and the longest frame of the last 10 seconds); "Detailed" adds the render thread's time in each frame (orange),
