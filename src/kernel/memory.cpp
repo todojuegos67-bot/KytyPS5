@@ -1697,6 +1697,10 @@ static bool MaybeGpuDirtyForClean(uint64_t vaddr, uint64_t size) {
 	return buffers.HasGpuDirtyBytes(vaddr, size) || buffers.HasPendingDownload(vaddr, size);
 }
 
+const uint8_t* FindBacking(uint64_t vaddr, uint64_t size) {
+	return g_guest_address_space != nullptr ? g_guest_address_space->FindBacking(vaddr, size) : nullptr;
+}
+
 const uint8_t* FindGpuCleanBacking(uint64_t vaddr, uint64_t size) {
 	if (g_guest_address_space == nullptr || MaybeGpuDirtyForClean(vaddr, size)) {
 		return nullptr;
