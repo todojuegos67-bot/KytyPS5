@@ -1465,6 +1465,18 @@ bool RtReflectionsApply(vk::CommandBuffer command, UpscaleInputs& inputs) {
 			// (refl6) The material roughness by default: L2.b0 (roughness) and L1.b2 (gloss), the rougher of the two.
 			if (r < 0) g_rt.dec_rough = 2 | (0 << 2) | (8 << 7);
 			g_rt.dec_gloss = 1 | (16 << 2) | (8 << 7) | 4096;
+			// (refl2-gbuf, KYTY_RT_REFL2 >= 1) The G-buffer layout read from the game's own shader (ISA dump of the lighting /
+			// SSR CS 9fb5cc274b5e4f82, pc 0x58c-0xb40): one R32_UINT 2D array, layer 1 = octahedral normal 12:12 (bits 0-11 x,
+			// 12-23 y, x * 2/4095 - 1, folded at > 2047: our layout 1) + roughness in byte 3 (/255, used as r^2 + 0.1);
+			// layer 2 = flags (bit 0) + shading model (bits 2-3) + nibbles, byte 3 a second roughness (max with layer 1's).
+			// So the old defaults were wrong: L2.b0 holds the flags / model, and L1.b2 (the "gloss") is the normal's y bits.
+			// The normal stays with the calibration (it also finds view / world space). Unset or 0: as before. Explicit KYTY_RT_REFLECTIONS_* still win.
+			if (const char* r2 = std::getenv("KYTY_RT_REFL2"); r2 != nullptr && std::atoi(r2) >= 1) {
+				if (r < 0) g_rt.dec_rough = 1 | (24 << 2) | (8 << 7), g_rt.rough_trusted = true;
+				g_rt.dec_gloss = -1;
+				std::printf("RT reflections: refl2 G-buffer real (ISA 9fb5cc274b5e4f82): roughness L1.b3, gloss field off "
+				            "(normal: calibration, expected L1 oct 12:12)\n");
+			}
 			if (const char* gl = std::getenv("KYTY_RT_REFLECTIONS_GLOSS"); gl != nullptr && *gl != '\0') {
 				const int32_t gc = FieldEnv("KYTY_RT_REFLECTIONS_GLOSS");
 				g_rt.dec_gloss   = gc >= 0 ? gc : -1; // ("0" or anything malformed: no gloss field)
