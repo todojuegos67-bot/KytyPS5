@@ -263,6 +263,7 @@ struct GraphicsPipelineBuild {
 	bool                                                                  pre_bindless    = false;
 	bool                                                                  ps_bindless     = false;
 	bool                                                                  robustness      = false; // VK_EXT_pipeline_robustness
+	bool                                                                  gpl_no_push     = false; // sin set push (receta enlazada)
 	// Step D6: where the background optimized (link-time optimized) link of this linked pipeline
 	// goes; null when not optimized.
 	std::shared_ptr<std::atomic<VkPipeline>>                              optimized_slot;
@@ -606,6 +607,19 @@ void GplPrefetchStop();
 // Precarga (_ShaderList/<título>.gplused, KYTY_GPL_PRELOAD=0: apagada): al acabar el replay, las
 // librerías de los shaders usados en sesiones anteriores; y el recuento de pipelines hechas en partida.
 void GplPreloadStart();
+// Precarga de pipelines finales (shaders.cpp): una enlazada desde su receta (como la del draw), y
+// las compute: receta grabada al crearlas, hechas al arrancar y tomadas por CreatePipelineInternal.
+vk::Result BuildLinkedFromRecipe(GraphicContext& graphics, GraphicsPipelineBuild& build, bool no_push, bool mesh,
+                                 bool pre_bindless, bool ps_bindless, vk::PipelineCache cache, vk::Pipeline* pipeline,
+                                 std::shared_ptr<std::atomic<VkPipeline>>* optimized);
+namespace PipelineRecipe {
+class Store;
+}
+void     SetComputeRecipeStore(PipelineRecipe::Store* store);
+bool     BuildComputeFromRecipe(GraphicContext& graphics, std::span<const uint8_t> recipe, vk::PipelineCache cache);
+uint64_t ComputePrebuiltHits();
+bool     LastComputeWasPrebuilt(); // la última CreatePipelineInternal compute de este hilo la tomó hecha
+uint64_t ComputePrebuiltCount();
 void PlayPipelineNote(char kind, bool linked_now);
 void PlayPipelineReport();
 void GplPrefetchCounters(uint64_t& made, uint64_t& used, uint64_t& late);

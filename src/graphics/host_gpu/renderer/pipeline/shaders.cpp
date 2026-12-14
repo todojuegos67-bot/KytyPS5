@@ -1286,6 +1286,7 @@ PrepareGraphicsPipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipel
 		                     (gpl_no_push == 1 || (gpl_no_push == 2 && mesh));
 		SplitStageSets(no_push ? 0u : graphics.max_push_descriptors, descriptor_bindings, pre_bindings,
 		               ps_bindings, pre_push, ps_push);
+		build.gpl_no_push = no_push; // receta enlazada (precarga)
 		pipeline.descriptor_set_layout = CreateSetLayout(graphics, pre_bindings, pre_push);
 		pipeline.uses_push_descriptors = pre_push;
 		pipeline.ps_set_layout         = CreateSetLayout(graphics, ps_bindings, ps_push);
@@ -2720,11 +2721,256 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	EXIT_NOT_IMPLEMENTED(pipeline.pipeline == nullptr);
 }
 
+// Precarga de compute (Wolverine 12-14: ~1/3 de las pipelines hechas en la carga eran compute).
+// La receta: módulo (hash de su SPIR-V), subgroup, sin optimizar o no, enlaces de descriptores y
+// bindless. Se graba al crear la pipeline; al arrancar se hace cada receta (con el mismo layout
+// y la misma caché del driver) y la primera creación en partida la toma sin crear nada.
+namespace {
+std::mutex                                                     g_compute_prebuilt_mutex;
+std::unordered_map<PipelineRecipe::Hash128, PipelineCache::Pipeline*, PipelineRecipe::Hash128Hasher> g_compute_prebuilt;
+std::atomic<PipelineRecipe::Store*>                            g_compute_store {nullptr};
+std::atomic<uint64_t>                                          g_compute_hits {0};
+std::atomic<uint64_t>                                          g_compute_made {0};
+thread_local bool                                              g_compute_was_prebuilt = false;
+
+void PutU32(std::vector<uint8_t>& out, uint32_t value) {
+	const auto* bytes = reinterpret_cast<const uint8_t*>(&value);
+	out.insert(out.end(), bytes, bytes + sizeof(value));
+}
+
+bool ComputeRecipeBytes(vk::ShaderModule module, uint32_t subgroup, bool slow,
+                        std::span<const vk::DescriptorSetLayoutBinding> bindings, bool uses_bindless,
+                        std::vector<uint8_t>& out) {
+	PipelineRecipe::Hash128 hash;
+	if (g_compute_store.load(std::memory_order_acquire) == nullptr || !PipelineRecipe::FindModuleHash(module, hash)) {
+		return false;
+	}
+	out.clear();
+	PutU32(out, PipelineRecipe::ComputeMagic);
+	PutU32(out, 1u); // versión
+	PutU32(out, static_cast<uint32_t>(hash.low));
+	PutU32(out, static_cast<uint32_t>(hash.low >> 32u));
+	PutU32(out, static_cast<uint32_t>(hash.high));
+	PutU32(out, static_cast<uint32_t>(hash.high >> 32u));
+	PutU32(out, subgroup);
+	PutU32(out, slow ? 1u : 0u);
+	PutU32(out, uses_bindless ? 1u : 0u);
+	PutU32(out, static_cast<uint32_t>(bindings.size()));
+	for (const auto& binding: bindings) {
+		if (binding.pImmutableSamplers != nullptr) {
+			return false;
+		}
+		PutU32(out, binding.binding);
+		PutU32(out, static_cast<uint32_t>(binding.descriptorType));
+		PutU32(out, binding.descriptorCount);
+		PutU32(out, static_cast<uint32_t>(VkShaderStageFlags(binding.stageFlags)));
+	}
+	return true;
+}
+
+bool TakeComputePrebuilt(std::span<const uint8_t> recipe, PipelineCache::Pipeline& pipeline) {
+	g_compute_was_prebuilt = false;
+	PipelineCache::Pipeline* made = nullptr;
+	{
+		std::lock_guard lock(g_compute_prebuilt_mutex);
+		if (g_compute_prebuilt.empty()) {
+			return false;
+		}
+		const auto found = g_compute_prebuilt.find(PipelineRecipe::HashBytes(recipe));
+		if (found == g_compute_prebuilt.end()) {
+			return false;
+		}
+		made = found->second;
+		g_compute_prebuilt.erase(found);
+	}
+	pipeline.pipeline              = made->pipeline;
+	pipeline.pipeline_layout       = made->pipeline_layout;
+	pipeline.descriptor_set_layout = made->descriptor_set_layout;
+	pipeline.uses_push_descriptors = made->uses_push_descriptors;
+	pipeline.uses_bindless         = made->uses_bindless;
+	delete made;
+	g_compute_hits.fetch_add(1, std::memory_order_relaxed);
+	g_compute_was_prebuilt = true;
+	return true;
+}
+
+void RecordComputeRecipe(std::span<const uint8_t> recipe) {
+	if (recipe.empty()) {
+		return;
+	}
+	if (auto* store = g_compute_store.load(std::memory_order_acquire); store != nullptr) {
+		(void)store->Record(PipelineRecipe::HashBytes(recipe), recipe);
+	}
+}
+} // namespace
+
+void SetComputeRecipeStore(PipelineRecipe::Store* store) {
+	g_compute_store.store(store, std::memory_order_release);
+}
+bool LastComputeWasPrebuilt() {
+	return g_compute_was_prebuilt;
+}
+uint64_t ComputePrebuiltHits() {
+	return g_compute_hits.load(std::memory_order_relaxed);
+}
+uint64_t ComputePrebuiltCount() {
+	return g_compute_made.load(std::memory_order_relaxed);
+}
+
+bool BuildComputeFromRecipe(GraphicContext& graphics, std::span<const uint8_t> recipe, vk::PipelineCache cache) {
+	const auto word = [&](size_t index) {
+		uint32_t value = 0;
+		std::memcpy(&value, recipe.data() + index * 4u, sizeof(value));
+		return value;
+	};
+	if (recipe.size() < 40 || recipe.size() % 4 != 0 || word(0) != PipelineRecipe::ComputeMagic || word(1) != 1u) {
+		return false;
+	}
+	PipelineRecipe::Hash128 hash;
+	hash.low                  = word(2) | (uint64_t {word(3)} << 32u);
+	hash.high                 = word(4) | (uint64_t {word(5)} << 32u);
+	const uint32_t subgroup   = word(6);
+	const bool     slow       = word(7) != 0;
+	const bool     bindless   = word(8) != 0;
+	const uint32_t count      = word(9);
+	if (recipe.size() != 40u + size_t {count} * 16u) {
+		return false;
+	}
+	std::vector<vk::DescriptorSetLayoutBinding> bindings(count);
+	for (uint32_t i = 0; i < count; i++) {
+		bindings[i].binding         = word(10 + i * 4);
+		bindings[i].descriptorType  = static_cast<vk::DescriptorType>(word(11 + i * 4));
+		bindings[i].descriptorCount = word(12 + i * 4);
+		bindings[i].stageFlags      = vk::ShaderStageFlags(word(13 + i * 4));
+	}
+	if (bindless && graphics.bindless_layout == nullptr) {
+		return false;
+	}
+	if (subgroup != 0 && !(graphics.compute_subgroup_size_control_enabled && subgroup >= graphics.min_subgroup_size &&
+	                       subgroup <= graphics.max_subgroup_size)) {
+		return false;
+	}
+	const auto module = PipelineRecipe::AcquireModule(graphics, hash);
+	if (!module) {
+		return false;
+	}
+	auto made           = std::make_unique<PipelineCache::Pipeline>();
+	made->uses_bindless = bindless;
+	CreateDescriptorLayout(graphics, *made, bindings);
+	const vk::PushConstantRange push {vk::ShaderStageFlagBits::eCompute, 0, ShaderRecompiler::IR::NativePushConstantSize};
+	std::array<vk::DescriptorSetLayout, 2> set_layouts {};
+	uint32_t                               set_count = 0;
+	FillSetLayouts(graphics, *made, set_layouts, set_count);
+	vk::PipelineLayoutCreateInfo layout_info {};
+	layout_info.setLayoutCount         = set_count;
+	layout_info.pSetLayouts            = set_layouts.data();
+	layout_info.pushConstantRangeCount = 1;
+	layout_info.pPushConstantRanges    = &push;
+	if (graphics.device.createPipelineLayout(&layout_info, nullptr, &made->pipeline_layout) != vk::Result::eSuccess) {
+		graphics.device.destroyDescriptorSetLayout(made->descriptor_set_layout, nullptr);
+		return false;
+	}
+	vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_info {};
+	vk::ComputePipelineCreateInfo                         info {};
+	info.stage.stage  = vk::ShaderStageFlagBits::eCompute;
+	info.stage.module = module;
+	info.stage.pName  = "main";
+	if (subgroup != 0) {
+		subgroup_info.requiredSubgroupSize = subgroup;
+		info.stage.pNext                   = &subgroup_info;
+	}
+	info.layout            = made->pipeline_layout;
+	info.basePipelineIndex = -1;
+	if (slow) {
+		info.flags |= vk::PipelineCreateFlagBits::eDisableOptimization;
+	}
+	// La misma caché que la creación en partida (GetComputePipeline: el shard del módulo).
+	const vk::PipelineCache shard = AuxCacheFor(AuxCache::Compute, hash.low);
+	if (graphics.device.createComputePipelines(shard ? shard : cache, 1, &info, nullptr, &made->pipeline) !=
+	        vk::Result::eSuccess ||
+	    !made->pipeline) {
+		graphics.device.destroyPipelineLayout(made->pipeline_layout, nullptr);
+		graphics.device.destroyDescriptorSetLayout(made->descriptor_set_layout, nullptr);
+		return false;
+	}
+	std::lock_guard lock(g_compute_prebuilt_mutex);
+	if (!g_compute_prebuilt.emplace(PipelineRecipe::HashBytes(recipe), made.get()).second) {
+		graphics.device.destroyPipeline(made->pipeline, nullptr);
+		graphics.device.destroyPipelineLayout(made->pipeline_layout, nullptr);
+		graphics.device.destroyDescriptorSetLayout(made->descriptor_set_layout, nullptr);
+		return false;
+	}
+	(void)made.release();
+	g_compute_made.fetch_add(1, std::memory_order_relaxed);
+	return true;
+}
+
+// Una enlazada desde su receta: los layouts como PrepareGraphicsPipeline (rama GPL) y luego
+// CreateGraphicsPipeline, que hace (o toma) las librerías compartidas con las mismas claves que
+// el draw y enlaza. `optimized`: la ranura de su enlace optimizado (se hace en segundo plano).
+vk::Result BuildLinkedFromRecipe(GraphicContext& graphics, GraphicsPipelineBuild& b, bool no_push, bool mesh,
+                                 bool pre_bindless, bool ps_bindless, vk::PipelineCache cache, vk::Pipeline* pipeline,
+                                 std::shared_ptr<std::atomic<VkPipeline>>* optimized) {
+	if (!graphics.graphics_pipeline_library_enabled || GplBindlessSet3() || b.tess_control != nullptr ||
+	    b.tess_eval != nullptr || !ShaderRecompiler::IR::StageDescriptorSets()) {
+		return vk::Result::eErrorUnknown;
+	}
+	b.gpl          = true;
+	b.mesh         = mesh;
+	b.pre_bindless = pre_bindless;
+	b.ps_bindless  = ps_bindless;
+	b.gpl_no_push  = no_push;
+	b.robustness   = graphics.pipeline_robustness_enabled;
+	std::vector<vk::DescriptorSetLayoutBinding> pre;
+	std::vector<vk::DescriptorSetLayoutBinding> ps;
+	bool                                        pre_push = false;
+	bool                                        ps_push  = false;
+	SplitStageSets(no_push ? 0u : graphics.max_push_descriptors, b.descriptor_bindings, pre, ps, pre_push, ps_push);
+	// As PrepareGraphicsPipeline (KYTY_GPL_BINDLESS_ALWAYS, default on): set 1 is the table.
+	static const bool bindless_always = [] {
+		const char* value = std::getenv("KYTY_GPL_BINDLESS_ALWAYS");
+		return value == nullptr || value[0] != '0';
+	}();
+	bool uses_bindless = b.uses_bindless;
+	if (bindless_always && graphics.bindless_layout != nullptr) {
+		uses_bindless = true;
+	}
+	if (uses_bindless && graphics.bindless_layout == nullptr) {
+		return vk::Result::eErrorUnknown;
+	}
+	const auto pre_set = CreateSetLayout(graphics, pre, pre_push);
+	const auto ps_set  = CreateSetLayout(graphics, ps, ps_push);
+	b.set_layouts      = {pre_set, uses_bindless ? graphics.bindless_layout : EmptySetLayout(graphics), ps_set, nullptr};
+	b.set_count        = 3;
+	b.gpl_pre_set_key  = StageSetKey(pre, pre_push, uses_bindless, pre_bindless);
+	b.gpl_ps_set_key   = StageSetKey(ps, ps_push, uses_bindless, ps_bindless);
+	const vk::PushConstantRange  push {b.push_stages, 0, b.push_size};
+	vk::PipelineLayoutCreateInfo layout_info {};
+	layout_info.flags                  = vk::PipelineLayoutCreateFlagBits::eIndependentSetsEXT;
+	layout_info.setLayoutCount         = 3;
+	layout_info.pSetLayouts            = b.set_layouts.data();
+	layout_info.pushConstantRangeCount = 1;
+	layout_info.pPushConstantRanges    = &push;
+	vk::PipelineLayout layout;
+	auto               result = graphics.device.createPipelineLayout(&layout_info, nullptr, &layout);
+	if (result == vk::Result::eSuccess) {
+		b.pipeline_info.layout = layout;
+		if (optimized != nullptr && GplOptimizeEnabled()) {
+			*optimized       = std::make_shared<std::atomic<VkPipeline>>(VK_NULL_HANDLE);
+			b.optimized_slot = *optimized;
+		}
+		result = CreateGraphicsPipeline(b, cache, pipeline);
+		// El enlace optimizado en segundo plano usa el layout: queda vivo (pocos y pequeños).
+	}
+	return result;
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const ShaderComputeInputInfo& input_info,
                             vk::ShaderModule compute_module, vk::PipelineCache driver_cache) {
 	EXIT_IF(compute_module == nullptr);
+	g_compute_was_prebuilt = false;
 
 	vk::PipelineShaderStageCreateInfo                     comp_shader_stage_info {};
 	vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo comp_subgroup_size {};
@@ -2743,6 +2989,15 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	AddLayoutBindings(descriptor_bindings, *input_info.stage.program,
 	                  vk::ShaderStageFlagBits::eCompute);
 	pipeline.uses_bindless = UsesBindless(*input_info.stage.program);
+	// Precarga: la receta de esta compute; si se hizo al arrancar, se toma tal cual.
+	std::vector<uint8_t> compute_recipe;
+	const bool           slow_listed = DisableOptimizationFor(input_info.stage.program->shader_hash) ||
+	                                   SlowPipelineListed('C', input_info.stage.program->shader_hash, 0);
+	if (ComputeRecipeBytes(compute_module, comp_subgroup_size.requiredSubgroupSize, slow_listed, descriptor_bindings,
+	                       pipeline.uses_bindless, compute_recipe) &&
+	    TakeComputePrebuilt(compute_recipe, pipeline)) {
+		return;
+	}
 	CreateDescriptorLayout(graphics, pipeline, descriptor_bindings);
 	const vk::PushConstantRange push_constants {vk::ShaderStageFlagBits::eCompute, 0,
 	                                            ShaderRecompiler::IR::NativePushConstantSize};
@@ -2885,6 +3140,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	LOGF("PipelineTrace: vkCreateComputePipelines done result=%s pipeline=%p\n",
 	     vk::to_string(result).c_str(), static_cast<void*>(pipeline.pipeline));
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	RecordComputeRecipe(compute_recipe);
 
 	EXIT_NOT_IMPLEMENTED(pipeline.pipeline == nullptr);
 }

@@ -2186,6 +2186,16 @@ std::atomic<uint32_t>        g_warm_twins {0};
 std::atomic<uint32_t>        g_warm_twin_fresh {0};
 std::atomic<uint32_t>        g_warm_twin_records {0}; // pixel records read only for their twin
 
+// Precarga de pipelines finales (Wolverine 12-14): las enlazadas (GPL) y las compute también
+// graban receta y se hacen al arrancar. KYTY_FINAL_RECIPES=0: solo las monolíticas, como antes.
+bool FinalRecipesEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_FINAL_RECIPES");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled;
+}
+
 // KYTY_COMPUTE_WARM=0: compute pipelines are not warmed (with or without GPL).
 bool ComputeWarmEnabled() {
 	static const bool enabled = [] {
@@ -3117,6 +3127,8 @@ namespace {
 std::atomic<uint64_t> g_play_graphics {0};   // gráficas creadas en partida
 std::atomic<uint64_t> g_play_linked_now {0}; // de ellas, solo enlazadas (librerías ya hechas)
 std::atomic<uint64_t> g_play_compute {0};
+std::atomic<uint64_t> g_play_reported {0};
+std::atomic<uint64_t> g_play_gpl_prebuilt {0}; // enlazadas tomadas ya hechas (receta precreada)
 } // namespace
 
 void PlayPipelineNote(char kind, bool linked_now) {
@@ -3131,6 +3143,11 @@ void PlayPipelineNote(char kind, bool linked_now) {
 			g_play_linked_now.fetch_add(1, std::memory_order_relaxed);
 		}
 	}
+	// También durante la partida (un cierre brusco no deja el resumen de salida): cada 128.
+	if (const auto n = g_play_graphics.load() + g_play_compute.load(); n / 128u > g_play_reported.load()) {
+		g_play_reported.store(n / 128u);
+		PlayPipelineReport();
+	}
 }
 
 void PlayPipelineReport() {
@@ -3138,11 +3155,16 @@ void PlayPipelineReport() {
 	const auto  graphics = g_play_graphics.load();
 	const auto  linked   = g_play_linked_now.load();
 	std::fprintf(stderr,
-	             "[pipelines-partida] precreadas al arrancar: %u librerías de %u shaders | creadas en partida: %llu gráficas "
+	             "[pipelines-partida] precreadas al arrancar: %u pipelines finales (%llu compute), %u librerías de %u shaders | "
+	             "tomadas ya hechas en partida: %llu enlazadas, %llu compute | creadas en partida: %llu gráficas "
 	             "(%llu solo enlace con librerías listas, %llu esperando librerías) y %llu compute | shaders nuevos en la lista: %llu\n",
+	             progress.pipelines_built.load(), static_cast<unsigned long long>(ComputePrebuiltCount()),
 	             progress.gpl_preload_libraries.load(), progress.gpl_preload_total.load(),
+	             static_cast<unsigned long long>(g_play_gpl_prebuilt.load()),
+	             static_cast<unsigned long long>(ComputePrebuiltHits()),
 	             static_cast<unsigned long long>(graphics), static_cast<unsigned long long>(linked),
-	             static_cast<unsigned long long>(graphics - linked), static_cast<unsigned long long>(g_play_compute.load()),
+	             static_cast<unsigned long long>(graphics - linked),
+	             static_cast<unsigned long long>(g_play_compute.load() - std::min(g_play_compute.load(), ComputePrebuiltHits())),
 	             static_cast<unsigned long long>(g_gpl_used_new.load()));
 	std::fflush(stderr);
 }
@@ -3393,7 +3415,7 @@ struct PipelineCache::ProgramCache {
 		KYTY_PROFILER_PHASE(phases, "Shader: module create", profiler::colors::Blue300);
 		const auto module = CompileSPV(spirv, device);
 		EXIT_IF(module == nullptr);
-		PipelineRecipe::RegisterModule(module, spirv, options.stage != ShaderType::Compute);
+		PipelineRecipe::RegisterModule(module, spirv, options.stage != ShaderType::Compute || FinalRecipesEnabled());
 		if (options.stage != ShaderType::Compute) {
 			RegisterBindlessSet3Twin(device, module, spirv);
 		}
@@ -6962,6 +6984,19 @@ struct PipelineCache::RecipeState {
 	PipelineRecipe::Store                                                              store;
 	std::mutex                                                                         mutex;
 	std::unordered_map<PipelineRecipe::Hash128, vk::Pipeline, PipelineRecipe::Hash128Hasher> prebuilt;
+	// Enlazadas: la ranura de su enlace optimizado (hecho en segundo plano al arrancar).
+	std::unordered_map<PipelineRecipe::Hash128, std::shared_ptr<std::atomic<VkPipeline>>, PipelineRecipe::Hash128Hasher>
+	    optimized;
+	std::shared_ptr<std::atomic<VkPipeline>> TakeOptimized(const PipelineRecipe::Hash128& hash) {
+		std::lock_guard lock(mutex);
+		const auto      found = optimized.find(hash);
+		if (found == optimized.end()) {
+			return nullptr;
+		}
+		auto slot = std::move(found->second);
+		optimized.erase(found);
+		return slot;
+	}
 	std::thread                                                                        thread;
 	std::atomic<bool>                                                                  stop {false};
 	std::atomic<uint64_t>                                                              hits {0};
@@ -7064,6 +7099,9 @@ void PipelineCache::StartPipelinePrecompile() {
 		return;
 	}
 	m_recipes = std::make_unique<RecipeState>();
+	if (FinalRecipesEnabled()) {
+		SetComputeRecipeStore(&m_recipes->store); // las compute graban su receta (shaders.cpp)
+	}
 	// In _ShaderList with the ledger (ShaderListDirectory), not with the driver cache.
 	std::error_code list_error;
 	std::filesystem::create_directories(ShaderListDirectory(), list_error);
@@ -7181,9 +7219,20 @@ void PipelineCache::StartPipelinePrecompile() {
                             continue;
                         }
                     }
+                    if (PipelineRecipe::Magic(entry.bytes) == PipelineRecipe::ComputeMagic) {
+                        // Precarga de compute: queda en el mapa de shaders.cpp (CreatePipelineInternal).
+                        if (BuildComputeFromRecipe(m_graphics, entry.bytes, m_driver_cache)) {
+                            built++;
+                        } else {
+                            skipped++;
+                        }
+                        GetShaderPrecompileProgress().pipelines_done.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
                     vk::Pipeline pipeline = nullptr;
+                    std::shared_ptr<std::atomic<VkPipeline>> optimized;
                     const auto   result   = PipelineRecipe::Build(m_graphics, remap.changed ? renamed : entry.bytes,
-                                                                  m_driver_cache, &pipeline);
+                                                                  m_driver_cache, &pipeline, &optimized);
                     if (result == vk::Result::eSuccess && pipeline != nullptr) {
                         if (remap.changed) {
                             (void)state->store.Record(hash, renamed, false);
@@ -7192,6 +7241,8 @@ void PipelineCache::StartPipelinePrecompile() {
                         std::lock_guard lock(state->mutex);
                         if (!state->prebuilt.emplace(hash, pipeline).second) {
                             m_graphics.device.destroyPipeline(pipeline, nullptr);
+                        } else if (optimized != nullptr) {
+                            state->optimized.emplace(hash, std::move(optimized));
                         }
                         built++;
                     } else {
@@ -8500,11 +8551,18 @@ PipelineCache::Pipeline* PipelineCache::TryGetGraphicsPipeline(
 	// pipelines of a twin module (KYTY_POPS_NOINTERLOCK, v438zh; KYTY_POPS_BUFFER_COHERENT, v438zi):
 	// it exists only once the draw path made its original, so a recipe could never be prebuilt and
 	// would only add a module the recipe file's module map does not know.
-	if (m_recipes != nullptr && !build->gpl && (ps_id & (PopsNoInterlockIdBit | PopsPlainBuffersIdBit)) == 0 &&
-	    PipelineRecipe::Serialize(*build, recipe)) {
+	// Precarga (Wolverine 12-14): las enlazadas también, con su receta completa (estado incluido).
+	if (m_recipes != nullptr && (!build->gpl || FinalRecipesEnabled()) &&
+	    (ps_id & (PopsNoInterlockIdBit | PopsPlainBuffersIdBit)) == 0 &&
+	    (build->gpl ? PipelineRecipe::SerializeLinked(*build, recipe) : PipelineRecipe::Serialize(*build, recipe))) {
 		recipe_hash = PipelineRecipe::HashBytes(recipe);
 		if (const auto prebuilt = m_recipes->Take(recipe_hash); prebuilt != nullptr) {
 			cached->pipeline = prebuilt;
+			if (build->gpl) {
+				// Su enlace optimizado, hecho al arrancar, se usa en cuanto esté (Pipeline::optimized).
+				cached->optimized = m_recipes->TakeOptimized(recipe_hash);
+				g_play_gpl_prebuilt.fetch_add(1, std::memory_order_relaxed);
+			}
 			PipelineStats::Report(m_graphics.device, prebuilt, 'G', build->vs_hash, build->ps_hash);
 			const auto hits  = m_recipes->hits.fetch_add(1, std::memory_order_relaxed) + 1;
 			if (Common::FloorStats::Enabled() && (hits & (hits - 1)) == 0) {
@@ -8805,7 +8863,9 @@ PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
 						}
 						const auto begin = std::chrono::steady_clock::now();
 						CreatePipelineInternal(m_graphics, *job.target, job.input_info, job.module, job.cache);
-						ReportPipelineBuilt(Profiler::Counter::ComputePipelinesBuilt, "Compute", job.hash, 0, begin);
+						if (!LastComputeWasPrebuilt()) { // precreada al arrancar: no se construyó
+							ReportPipelineBuilt(Profiler::Counter::ComputePipelinesBuilt, "Compute", job.hash, 0, begin);
+						}
 						const bool   nohit = LastPipelineCacheHit() == 0;
 						const double ms =
 						    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
@@ -8855,7 +8915,9 @@ PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
 				                       shard ? shard : m_driver_cache);
 			}
 		}
-		ReportPipelineBuilt(Profiler::Counter::ComputePipelinesBuilt, "Compute", hash, 0, begin);
+		if (!LastComputeWasPrebuilt()) {
+			ReportPipelineBuilt(Profiler::Counter::ComputePipelinesBuilt, "Compute", hash, 0, begin);
+		}
 		// NVIDIA (621.14) reports no application cache hit for compute pipelines its cache does
 		// hold (v437l: same keys as the warm-up, the shards never grow, under 5 ms): a compute
 		// creation counts as a miss only when it is also slow; cache growth is reported at exit.

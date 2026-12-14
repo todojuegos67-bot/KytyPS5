@@ -4,6 +4,7 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <atomic>
+#include <memory>
 #include <cstdint>
 #include <filesystem>
 #include <mutex>
@@ -97,8 +98,25 @@ struct RemapResult {
 // the recipe's SPIR-V, the set and pipeline layouts made and destroyed around the call. The
 // rebuilt create info must serialize back to the same bytes, or nothing is built (a format
 // mismatch is skipped, never misbuilt). eErrorUnknown when it cannot be rebuilt.
+// Enlazada (prefijo LinkedMagic): se hace como la del draw (librerías compartidas en el mapa de
+// librerías + enlace) y `optimized` recibe la ranura de su enlace optimizado en segundo plano.
 vk::Result Build(GraphicContext& graphics, std::span<const uint8_t> recipe, vk::PipelineCache cache,
-                 vk::Pipeline* pipeline);
+                 vk::Pipeline* pipeline, std::shared_ptr<std::atomic<VkPipeline>>* optimized = nullptr);
+
+// Precarga (Wolverine 12-14): recetas de pipelines enlazadas (GPL) y de compute en el mismo
+// archivo, con un prefijo de 8 bytes (magia + extras). Las monolíticas no llevan prefijo.
+constexpr uint32_t LinkedMagic  = 0x4C4E4B47u; // "GKNL"
+constexpr uint32_t ComputeMagic = 0x504D4F43u; // "COMP"
+struct LinkedExtras {
+	bool no_push      = false;
+	bool mesh         = false;
+	bool pre_bindless = false;
+	bool ps_bindless  = false;
+};
+[[nodiscard]] uint32_t Magic(std::span<const uint8_t> recipe);
+[[nodiscard]] bool     SerializeLinked(const GraphicsPipelineBuild& build, std::vector<uint8_t>& out);
+// El módulo de ese SPIR-V: el de la sesión, o uno hecho del almacén de SPIR-V, registrado y vivo.
+[[nodiscard]] vk::ShaderModule AcquireModule(GraphicContext& graphics, const Hash128& hash);
 
 // The recipe file: a magic and version, then records (u32 size, 16-byte hash, bytes).
 class Store {

@@ -630,7 +630,7 @@ bool HasCurrentModule(const Hash128& stable) {
 	return map.current.contains(stable);
 }
 
-RemapResult Remap(std::vector<uint8_t>& recipe) {
+static RemapResult RemapBody(std::vector<uint8_t>& recipe) {
 	RemapResult result;
 	auto&       map = Modules();
 	// version, flags, stage count; per stage: stage, kind, [hash], subgroup (SerializeWith).
@@ -856,7 +856,7 @@ bool SerializeWith(const GraphicsPipelineBuild& build, std::vector<uint8_t>& out
 }
 } // namespace
 
-bool StagesCurrent(std::span<const uint8_t> recipe) {
+static bool StagesCurrentBody(std::span<const uint8_t> recipe) {
 	// version, flags, stage count; per stage: stage, kind, [hash], subgroup (SerializeWith).
 	constexpr size_t header = 3 * sizeof(uint32_t);
 	if (recipe.size() < header) {
@@ -900,8 +900,9 @@ bool StagesCurrent(std::span<const uint8_t> recipe) {
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-vk::Result Build(GraphicContext& graphics, std::span<const uint8_t> recipe, vk::PipelineCache cache,
-                 vk::Pipeline* pipeline) {
+static vk::Result BuildBody(GraphicContext& graphics, std::span<const uint8_t> recipe, vk::PipelineCache cache,
+                            vk::Pipeline* pipeline, const LinkedExtras* linked,
+                            std::shared_ptr<std::atomic<VkPipeline>>* optimized) {
 	auto  owner = std::make_unique<GraphicsPipelineBuild>();
 	auto& b     = *owner;
 	b.device    = graphics.device;
@@ -946,7 +947,11 @@ vk::Result Build(GraphicContext& graphics, std::span<const uint8_t> recipe, vk::
 	for (uint32_t i = 0; i < stage_count; i++) {
 		const auto& s = stage_records[i];
 		vk::ShaderModule module;
-		if (s.kind == 0) {
+		if (s.kind == 0 && linked != nullptr) {
+			// Enlazada: el módulo queda registrado y vivo (las claves de las librerías lo nombran
+			// por su hash, como las del draw).
+			module = AcquireModule(graphics, s.hash);
+		} else if (s.kind == 0) {
 			module = FindModule(s.hash);
 			if (module == nullptr) {
 				std::vector<uint32_t> words;
@@ -1202,6 +1207,10 @@ vk::Result Build(GraphicContext& graphics, std::span<const uint8_t> recipe, vk::
 		return vk::Result::eErrorUnknown;
 	}
 
+	if (linked != nullptr) {
+		return BuildLinkedFromRecipe(graphics, b, linked->no_push, linked->mesh, linked->pre_bindless,
+		                             linked->ps_bindless, cache, pipeline, optimized);
+	}
 	// The layouts, as PrepareGraphicsPipeline makes them (CreateDescriptorLayout, FillSetLayouts;
 	// KYTY_STAGE_SETS: the pre-rasterization set 0, set 1, the pixel shader's set 2).
 	if (b.uses_bindless && graphics.bindless_layout == nullptr) {
@@ -1357,6 +1366,94 @@ Store::~Store() {
 	if (m_file != nullptr) {
 		std::fclose(m_file);
 	}
+}
+
+// Precarga de pipelines enlazadas y compute (Wolverine 12-14). Una receta con prefijo de 8 bytes:
+// la magia y 4 bytes de extras (enlazada: no_push, mesh, pre_bindless, ps_bindless).
+size_t BodyOffset(std::span<const uint8_t> recipe) {
+	uint32_t magic = 0;
+	if (recipe.size() < 8) {
+		return 0;
+	}
+	std::memcpy(&magic, recipe.data(), sizeof(magic));
+	return magic == LinkedMagic || magic == ComputeMagic ? 8u : 0u;
+}
+uint32_t Magic(std::span<const uint8_t> recipe) {
+	uint32_t magic = 0;
+	if (recipe.size() >= 8) {
+		std::memcpy(&magic, recipe.data(), sizeof(magic));
+	}
+	return magic;
+}
+
+bool SerializeLinked(const GraphicsPipelineBuild& build, std::vector<uint8_t>& out) {
+	std::vector<uint8_t> body;
+	if (!Serialize(build, body)) {
+		return false;
+	}
+	out.resize(8);
+	std::memcpy(out.data(), &LinkedMagic, sizeof(LinkedMagic));
+	out[4] = build.gpl_no_push ? 1 : 0;
+	out[5] = build.mesh ? 1 : 0;
+	out[6] = build.pre_bindless ? 1 : 0;
+	out[7] = build.ps_bindless ? 1 : 0;
+	out.insert(out.end(), body.begin(), body.end());
+	return true;
+}
+
+vk::ShaderModule AcquireModule(GraphicContext& graphics, const Hash128& hash) {
+	if (const auto module = FindModule(hash); module) {
+		return module;
+	}
+	std::vector<uint32_t> words;
+	if (!LoadSpirv(hash, words) || HashWords(words) != hash) {
+		return {};
+	}
+	const auto module = CompileSPV(words, graphics.device);
+	if (module) {
+		RegisterModule(module, words, false); // vive toda la sesión (su handle no se reutiliza)
+	}
+	return module;
+}
+
+RemapResult Remap(std::vector<uint8_t>& recipe) {
+	const auto offset = BodyOffset(recipe);
+	if (Magic(recipe) == ComputeMagic) {
+		return {};
+	}
+	if (offset == 0) {
+		return RemapBody(recipe);
+	}
+	std::vector<uint8_t> body(recipe.begin() + static_cast<std::ptrdiff_t>(offset), recipe.end());
+	const auto           result = RemapBody(body);
+	if (result.changed) {
+		recipe.resize(offset);
+		recipe.insert(recipe.end(), body.begin(), body.end());
+	}
+	return result;
+}
+
+bool StagesCurrent(std::span<const uint8_t> recipe) {
+	if (Magic(recipe) == ComputeMagic) {
+		return true; // su módulo sale del almacén de SPIR-V al construir; si no está, no se construye
+	}
+	return StagesCurrentBody(recipe.subspan(BodyOffset(recipe)));
+}
+
+vk::Result Build(GraphicContext& graphics, std::span<const uint8_t> recipe, vk::PipelineCache cache,
+                 vk::Pipeline* pipeline, std::shared_ptr<std::atomic<VkPipeline>>* optimized) {
+	const auto magic = Magic(recipe);
+	if (magic == ComputeMagic) {
+		return vk::Result::eErrorUnknown; // BuildComputeFromRecipe
+	}
+	if (magic == LinkedMagic) {
+		if (!graphics.graphics_pipeline_library_enabled) {
+			return vk::Result::eErrorUnknown;
+		}
+		const LinkedExtras extras {recipe[4] != 0, recipe[5] != 0, recipe[6] != 0, recipe[7] != 0};
+		return BuildBody(graphics, recipe.subspan(8), cache, pipeline, &extras, optimized);
+	}
+	return BuildBody(graphics, recipe, cache, pipeline, nullptr, nullptr);
 }
 
 } // namespace Libs::Graphics::PipelineRecipe
