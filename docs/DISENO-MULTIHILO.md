@@ -1,116 +1,67 @@
-# Kyty base multihilo: diseño mínimo (arquitectura + fases)
+# Kyty base multihilo: diseño (modelo PS5 → PC)
 
-Rama `kyty-base-multihilo`, sale de `tj/tirones-gpu` (87c23c4df). Estado: **solo diseño**. Ninguna fase de código está
-hecha todavía. El motivo está en §5.
+Rama `kyty-base-multihilo`, sale de `tj/tirones-gpu`. Principio rector: **actuar como un juego de PC**. El render se
+graba en varios hilos (command buffers por hilo) y se envía en orden; hay una copia por recurso; se sube solo lo que
+cambia; nada se revalida.
 
-## 1. Arquitectura (nativa de base, sin un camino aparte de un solo hilo)
+Las decisiones se basan en la semántica de PM4/Agc, no en medidas de un juego sobre el Kyty viejo de un hilo. Esas
+medidas van en el anexo A, como histórico no aplicable.
 
-- El **hilo de render pasa a ser un orquestador**: recibe los envíos (DCB/ACB) **ya enviados**, los parte, reparte el
-  trabajo a N traductores (N≥1; N=1 es el mismo camino, no un modo) y ejecuta la **unión en orden**.
-- Cada traductor graba en su propio `VkCommandBuffer` **secundario** (pool por hilo). El orquestador los ejecuta en el
-  orden del juego dentro del primario (`vkCmdExecuteCommands`).
-- **Sin especulación ni revalidación**: solo se traduce lo enviado. Un trozo empieza cuando su estado de entrada es
-  conocido (§2) y sus dependencias de memoria están resueltas (§1.1).
+## 1. Arquitectura (nativa de base)
 
-### 1.1 Qué garantiza el PS5 y qué no
+- El hilo de render es el **orquestador**.
+- Hay N hilos de traducción, con N≥1. N=1 es el mismo camino: no existe un modo aparte de un solo hilo, y este diseño
+  sustituye al hilo único.
+- Cada hilo graba su propio command buffer secundario. El orquestador une en orden.
+- **Sin especulación:** solo se traduce lo ya enviado.
 
-- **Lo garantizado:** la DCB enviada es inmutable hasta que la GPU la consume (el juego la reconstruye con memoria nueva
-  en cada fotograma, según Ghidra de Demon's Souls). Los paquetes y el estado de registros de la DCB son, por tanto,
-  datos estables.
-- **No garantizado: los datos a los que apuntan**, sobre todo:
-  - **Constantes del anillo.** El juego las reescribe ~100 µs después, sin etiqueta. En PS5 son correctas porque la GPU
-    ya las ha leído. Aquí la copia (`TableXpr::RingCopy`, `src/local/table-xpr.inc`) tiene que hacerse lo antes posible
-    tras el envío. Un traductor paralelo copia **antes** que el serie, lo que es más seguro, pero no hay garantía formal:
-    hay una ventana de carrera con el juego, igual que hoy.
-  - **Etiquetas y WAIT_REG_MEM.** El emulador escribe las etiquetas al traducir (`CommandProcessor::WriteData`,
-    `CommandProcessor::WaitRegMem`, `graphicsRun.cpp:2040/1895`; `PageManager::DeferLabelBehindProtection`). La
-    escritura de una etiqueta es un efecto y va a la unión serial. Un WAIT_REG_MEM sobre memoria que escribe la CPU corta
-    el trozo: lo de detrás no se traduce hasta que se cumpla.
-  - **Compute→draw en el mismo fotograma.** Si el draw lee lo que escribe un dispatch anterior, el dato no existe en RAM
-    al traducir (es de la GPU). La partición debe cortar ahí, o el draw debe leerlo por la GPU (BDA) y no por una copia.
+## 2. Qué garantiza la semántica PS5 (PM4/Agc) y qué no
 
-## 2. Partición
-
-1. **Por DCB o pase** (Fase 1): unidades sin dependencias de memoria entre sí.
-2. **Por rango de draws** (Fase 2): instantáneas de registros en las fronteras. Se obtienen con el **pase de estado**
-   que ya existe (`CommandProcessor::SetStateOnly` y `StatePassRuns`, `graphicsRun.cpp:801`): un escaneo ligero de
-   SET_* sin traducir los draws. Su coste está dentro del 9 % de "PM4 + observadores" de `general.md`.
-3. **Secundarios por hilo** y ejecución en orden (ver §1).
-
-## 3. Estado compartido hoy y cómo tratarlo
-
-| Estado | Dónde | Propuesta |
+| Cosa | Garantía | Decisión de diseño |
 |---|---|---|
-| Buffer cache | `BufferCache::ObtainBuffer` (`bufferCache.cpp:6407`) | lectura concurrente; altas y bajas en la materialización serial |
-| Texture cache | `TextureCache::Upload*/Download*` (`textureCache.cpp`) | igual; uploads como efecto ordenado |
-| Pipeline cache | `PipelineCache::GetGraphicsPrograms` (`pipelineCache.cpp:5991`) | lectura sin cerrojo; un fallo se encola a la unión |
-| Anillo de subida | `StreamBuffer` (`cache/streamBuffer.h`) | un subanillo por hilo, reservado por el orquestador |
-| Catálogos de tabla | `RenderExecutor::ReadCatalogOf` (`render.h:566`) | copia de solo lectura por fotograma |
-| Protección de páginas | `pageManager.cpp`, `FaultManager` | solo en la unión; los traductores no hacen `mprotect` |
-| Etiquetas | `WriteData` y `ReleaseMem` | efecto diferido a la unión |
+| Paquetes de una DCB/ACB enviada | Son inmutables hasta que el CP la consume (contrato de envío) | Se traducen en paralelo sin vigilancia |
+| Estado de registros (SET_*) | Lo define el flujo de paquetes; es determinista | Partición con un pase de estado ligero (§3) |
+| Datos apuntados (V#, constantes, índices) sin etiqueta ni espera previa | **Ninguna**: el CP los lee cuando ejecuta, y la CPU puede reescribirlos después | **Opción segura:** congelar en el momento de traducir en un búfer dinámico por fotograma con N en vuelo (§5). Se mide en el emulador nuevo, con varios juegos |
+| Etiquetas (RELEASE_MEM, WRITE_DATA, EOP) | Visibles para la CPU y otras colas en el orden de la cola | Es un efecto: va a la unión serial, en orden |
+| WAIT_REG_MEM | Lo de detrás no empieza hasta que se cumple la condición | El elemento va en orden: corta el trozo |
+| Memoria escrita por la GPU (compute→draw, CP DMA) | La propiedad pasa a la GPU hasta la siguiente sincronización | Un draw que la lee usa el recurso de la GPU (BDA o caché), no la RAM; si necesita RAM, va en orden |
 
-**Medido** (`RENDER-SPLIT-NOTES.md`): el mutex de la caché de programas costaba ~1,5 ms por fotograma en contención, y
-con un spinlock la cifra de fps no cambió. Solo el 25-30 % del trabajo es privado del hilo (`general.md`).
+## 3. Partición
+
+1. Por DCB o pase.
+2. Por rango de draws, con instantáneas del pase de estado (`CommandProcessor::SetStateOnly`, `StatePassRuns`).
+3. Esperas, etiquetas que lee el propio flujo y lecturas de memoria propiedad de la GPU: son elementos «en orden».
 
 ## 4. Orden de efectos en la unión
 
 Por cada trozo, en orden del juego:
-1. uploads y transiciones previas;
-2. barreras;
-3. secundario;
-4. readbacks;
-5. etiquetas y escrituras de memoria;
-6. señales.
+1. materializar los fallos;
+2. uploads y transiciones;
+3. barreras;
+4. secundario;
+5. readbacks;
+6. etiquetas y escrituras de memoria.
 
-Es el mismo orden que ya usa el commit del modo 4 (`Speculation::CommitReady`, en `speculation.h`).
+## 5. Copias: una por recurso, como en PC
 
-## 5. Riesgos y veredicto con los datos que ya hay
-
-- **Medido** en `docs/PLAN-NATIVO-MT.md`: los trabajadores del modo 4 gastaban **39-43 ms de CPU** para traducir lo que
-  el hilo serie hace en ~15-17 ms, unas **2,5 veces el coste serie**. El commit costaba 4,8-5,0 ms en el render y las
-  pérdidas 3,0-3,5 ms.
-- **Medido** en `RENDER-SPLIT-NOTES.md`: separar el render ahorraba 1-1,8 ms de CPU, pero el tiempo de pared de la
-  ventana no cambiaba (27,56 frente a 27,57 ms). Sensibilidad del fotograma al render: ~0,7.
-- **Medido** en `general.md`: la traducción espera sobre todo a la memoria. Varios núcleos sí dan más fallos de caché
-  en paralelo (MLP), pero el prefetch desde otro núcleo no llena la L2 de este.
-- **Conclusión:** sin especulación, la parte paralelizable es como mucho el 25-30 % privado. Ley de Amdahl con 15 ms de
-  render y el 30 % repartido en 4 hilos: **−3,4 ms** de techo teórico de CPU, antes de pagar unión y contención. Con el
-  coste de unión medido en el modo 4 (≥3-5 ms), **la ganancia neta esperada va de −1 a +1 ms**. No se puede justificar
-  una ganancia positiva con los datos actuales.
-
-### Medida de Fase 0 que lo decide
-
-Con `KYTY_TECHO=1` (render-desglose, `src/local/render-desglose.h`): la fracción del tiempo por draw que es
-`YEval + YRead + YGather` (lectura pura de memoria del juego y cálculo) frente a `YBegin + YDynamic + YBinds + YDraw` y
-las búsquedas en cachés.
-
-- **Criterio de corte:** si la parte pura es menos del 50 % del render, el diseño no compensa y se abandona. Los datos
-  actuales (25-30 %) apuntan a ese caso.
-- **Si pasa:** se hace la Fase 1.
-
-## 6. Fases (cada una con verificador a 0 diferencias, `KYTY_MT_VERIFICA=1`)
-
-- **F0:** medir (§5).
-- **F1:** núcleo con N hilos solo para ACB y pases sin dependencias. Los 3,9-5,4 ms de ACB en serie son el candidato
-  más claro (`PLAN-NATIVO-MT.md`). Corte: el render baja ≥1 ms sin subir el p99.
-- **F2:** rangos de draws con instantáneas del pase de estado.
-- **F3:** sustituir el hilo único: borrar los modos 1, 3 y 4 de `speculation.cpp` y quedarse en N≥1.
-- **Pruebas:** Demon's Souls (Boletaria 1-1, quieto), Wolverine (modo Rendimiento, escena fija) y GT7.
-
-### Migración
-
-- **Se reaprovecha:** el pase de estado, la secuencia de commit en orden y el verificador del modo 4.
-- **Se reescribe:** la propiedad de las cachés (§3) y el anillo por hilo.
-- **Los ports no se rompen:** sus ganchos se ejecutan en la unión serial.
-
-## 7. Copias únicas (RAM/VRAM)
-
-| Copia hoy | ¿Eliminable? | Por qué |
+| Recurso | Dónde vive | Copia del emulador |
 |---|---|---|
-| Anillo de constantes (~2,4K copias, ~10 MB, ~1 ms por fotograma) | **No** | El juego reescribe sin etiqueta a los ~100 µs, así que hay que congelar el dato. Leer del anillo en VRAM o de espejos del host está **medido** en `general.md`: −3,3 %, −0,85 %, GPU de 0,84 a 2,56 ms y fallos |
-| Búferes del juego con `VK_EXT_external_memory_host` | **Sí, ya en parte** (`FrameNativo2Import`, `bufferCache.cpp:2394`) | Ojo: NVIDIA rechaza las páginas READONLY. Hace falta la alineación `minImportedHostPointerAlignment`. Vale en las tres marcas si la extensión existe; si no, se mantiene la copia |
-| Texturas (detile a VRAM) | **No** | El formato en mosaico del PS5 exige una conversión. Ya se suben solo los mips de la vista |
-| Readbacks | **No** de base | Los datos son de la GPU y la CPU del juego los lee. Ya van en una cola de transferencia |
+| Texturas y búferes estáticos | VRAM, una copia; staging liberado | Ninguna extra (kyty-mh-copias / texturas) |
+| Búferes dinámicos del juego | Memoria del juego importada (`VK_EXT_external_memory_host`) si el driver lo permite | Ninguna |
+| Datos sin garantía (§2, fila 3) | Búfer dinámico por fotograma host-visible / ReBAR, N en vuelo, un subanillo por hilo | Una, por diseño: es el búfer dinámico de un juego de PC |
+
+Lo que queda **medible** en el emulador nuevo (`KYTY_MT_CONGELA=0/1`, a definir con kyty-mh-copias) es leer
+directamente la memoria del juego frente a congelar. Se compara con el verificador a 0 diferencias en Demon's Souls,
+Wolverine y GT7. Solo se quita el congelado si da 0 diferencias en los tres.
+
+## 6. Fases
+
+- **F1:** orquestador genérico más simulación. **Hecha** (§9).
+- **F2:** backend Kyty contra las ramas kyty-mh-*.
+- **F3:** `KYTY_MT_VERIFICA=1` en el emulador, en los tres juegos.
+- **F4:** retirar los modos 1, 3 y 4 de `speculation.cpp`.
+- **Criterio de cada fase:** 0 diferencias y sin subir el p99 del fotograma. La ganancia se mide en el emulador nuevo,
+  no se estima con el viejo.
 
 ## 8. Interfaces que necesita el orquestador (contrato con las ramas kyty-mh-*)
 
@@ -155,27 +106,14 @@ push/bloques, las claves de pipeline y la lista de efectos.
 - **Pendiente:** el Backend real de Kyty, que conecta las llamadas T y M a `BufferCache`, `TextureCache`,
   `PipelineCache` y al anillo. Espera a las ramas kyty-mh-*. Hasta entonces el hilo de render del emulador sigue igual.
 
-## 10. Modelo «como un juego de PC»
 
-| Principio de PC | En este emulador | Estado |
-|---|---|---|
-| Grabación en varios hilos, envío en orden | Orquestador §9: secundarios por hilo y unión en orden | F1 hecha en genérico; falta conectar el backend |
-| Una sola copia por recurso (estáticos en VRAM) | Texturas y búferes estáticos: una copia en VRAM; se libera la de staging | kyty-mh-copias / texturas |
-| Recursos dinámicos en host-visible / ReBAR | Búferes del juego importados (`VK_EXT_external_memory_host`, `FrameNativo2Import`) cuando la GPU no los necesita congelados | parcial; depende del driver |
-| Subidas solo si cambia algo | Ya es así: protección de página como señal de escritura y subida solo de los rangos sucios | hecho |
-| No revalidar el fotograma | El orquestador no revalida: corta ante un fallo y materializa | hecho (F1) |
+## Anexo A. Histórico, no aplicable al diseño
 
-**Constantes reescritas sin etiqueta.** Un juego de PC escribe cada fotograma en un búfer dinámico con N copias en
-vuelo. Aquí no podemos hacer que el juego escriba ahí: escribe en su propia memoria y la reescribe a los ~100 µs,
-antes de que la GPU del PC llegue a ejecutar ese draw. Por eso el anillo de constantes (`RingCopy`, ~10 MB y ~1 ms por
-fotograma) **es** ese búfer dinámico de N copias en vuelo: una por fotograma en vuelo, en memoria host-visible, que
-es lo mismo que hace un motor de PC.
+Son medidas tomadas con Demon's Souls sobre el Kyty viejo de un hilo. **No** se usan como argumento de diseño:
+- 25-30 % de trabajo privado del hilo;
+- estimación de −1 a +1 ms;
+- anillo en VRAM peor (−3,3 %);
+- constantes reescritas a los ~100 µs;
+- coste de 2,5 veces del modo 4.
 
-No es una copia evitable:
-- Leer directamente de la memoria del juego daría datos ya reescritos, es decir, parpadeos.
-- Ponerlo en VRAM o ReBAR está medido peor en `general.md`: −3,3 % y GPU de 0,84 a 2,56 ms.
-
-Lo que sí cumple el modelo:
-- un subanillo por hilo de traducción;
-- sin espejos ni dobles copias;
-- liberación por fence de fotograma.
+Fuentes: `general.md`, `docs/PLAN-NATIVO-MT.md`, `docs/RENDER-SPLIT-NOTES.md`.
