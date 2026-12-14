@@ -14,6 +14,7 @@
 //     el trabajador antes de tiempo). Cortar en reinicios no arregla eso por si solo.
 // Invariantes: solo lee las ordenes del envio (ya copiadas, inmutables) en Enqueue bajo el cerrojo de la cola; atomicos
 // relajados; nada cambia en la traduccion. Apagado: una carga de un static.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -36,6 +37,8 @@ namespace Corte {
 	return on;
 }
 [[nodiscard]] inline bool ParOn();
+[[nodiscard]] inline bool Par2On();
+[[nodiscard]] inline uint32_t Par2Min();
 // Trabajo minimo (draws+dispatches) de un segmento para que un trabajador pague (KYTY_CORTE_MIN, 16-4096, por defecto 256).
 // (corte-lote) En vivo: "KYTY_CORTE_MIN_AB=64" en una ventana de KYTY_CONVAR_AB lo cambia en esa ventana (16-4096; 0 o
 // fuera de rango = KYTY_CORTE_MIN). Solo decide que va a los trabajadores; la correccion no depende de el (Enqueue y la
@@ -50,6 +53,7 @@ namespace Corte {
 	if (ParOn()) {
 		const int ab = AbInterruptores::Cached(slot, "KYTY_CORTE_MIN_AB");
 		if (ab >= 16 && ab <= 4096) return static_cast<uint32_t>(ab);
+		if (Par2On()) return std::min(n, Par2Min()); // (corte-par2)
 	}
 	return n;
 }
@@ -293,10 +297,61 @@ inline void Plan(std::span<const uint32_t> cmds, bool reset_processor, PlanOut& 
 	return p.big;
 }
 
+// (corte-par2, 12-14) KYTY_CORTE_PAR2=1 (solo con KYTY_CORTE_PAR; o en vivo "KYTY_CORTE_PAR2_AB" en KYTY_CONVAR_AB: B =
+// puesto). Medida que lo motiva (log 20261214-024958-726, zona pesada, KYTY_CORTE_PAR solo): al render van 5 segmentos
+// con 15 draws en total (nada que ganar dentro de las DCB empujadas); lo que queda en el hilo de render son las DCB que
+// NO se empujan porque ningun segmento seguro llega a 256 (~2.4 ms/fot medidos antes) y la cola ACB (~3.3 ms, otro
+// hilo/camino: no se toca aqui). PAR2 baja el umbral de "segmento grande" a KYTY_CORTE_PAR2_MIN (16-4096, por
+// defecto 64): esas DCB pasan a empujarse y sus segmentos seguros de 64-255 draws van a los trabajadores.
+// Correccion: identica a KYTY_CORTE_PAR (mismo Plan de cortes seguros C1-C4, misma re-validacion en la entrega en orden:
+// EffectsLog, lecturas por valor, subida H1 de lo que la CPU ensucio, re-traduccion si algo no valida; KYTY_CORTE_VERIFICA
+// sigue valiendo). No depende de KYTY_CORTE_LOTE. Contadores aparte en [corte-par] ("PAR2": lo que solo PAR2 empuja).
+[[nodiscard]] inline bool Par2Env() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_CORTE_PAR2");
+		return v != nullptr && v[0] == '1';
+	}();
+	return on;
+}
+[[nodiscard]] inline bool Par2AbConfigured() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_CONVAR_AB");
+		return v != nullptr && std::strstr(v, "KYTY_CORTE_PAR2_AB") != nullptr;
+	}();
+	return on;
+}
+[[nodiscard]] inline bool Par2On() {
+	if (!ParOn()) return false;
+	if (Par2AbConfigured()) {
+		static std::atomic<int>* slot = nullptr;
+		return AbInterruptores::Cached(slot, "KYTY_CORTE_PAR2_AB") != 0;
+	}
+	return Par2Env();
+}
+[[nodiscard]] inline uint32_t Par2Min() {
+	static const uint32_t n = [] {
+		const char* v = std::getenv("KYTY_CORTE_PAR2_MIN");
+		const long  x = v != nullptr ? std::atol(v) : 0;
+		return x >= 16 && x <= 4096 ? static_cast<uint32_t>(x) : 64u;
+	}();
+	return n;
+}
+// Umbral de KYTY_CORTE_PAR sin PAR2 (para separar en el informe lo que solo PAR2 lleva a los trabajadores).
+[[nodiscard]] inline uint32_t Par1Min() {
+	static const uint32_t n = [] {
+		const char* v = std::getenv("KYTY_CORTE_MIN");
+		const long  x = v != nullptr ? std::atol(v) : 0;
+		return x >= 16 && x <= 4096 ? static_cast<uint32_t>(x) : 256u;
+	}();
+	return n;
+}
+
 // Contadores [corte-par] (atomicos relajados; los escribe la pasada de estado y el hilo de render).
 struct ParTotals {
 	std::atomic<uint64_t> seg_worker {0}, seg_render {0}, trozos_worker {0}, trozos_render {0}, work_worker {0},
-	    work_render {0}, dcb_big {0}, dcb_small {0};
+	    work_render {0}, dcb_big {0}, dcb_small {0},
+	    p2_seg {0}, p2_work {0}, p2_dcb {0}, p2_trozos {0}, kept_p1_ns {0}, kept_p2_ns {0}, lost_p1_ns {0}, lost_p2_ns {0},
+	    p2_frames {0};
 };
 inline ParTotals gp;
 

@@ -216,6 +216,7 @@ private:
 		bool         failed = false, progressed = false;
 		bool         blind  = false; // translated without the one before it while that was not done (mode 4)
 		bool         whole  = false; // (par-entera) a whole small DCB in one chunk
+		uint8_t      cat    = 0;     // (corte-par2) Chunk::cat
 		size_t       submitted = 0, next = 0; // recorded command buffers submitted, segments committed
 		uint64_t     last_tick = 0;           // the tick the last of them was submitted with (0: none)
 		size_t       blocked   = SIZE_MAX;    // the wait hole the commit waits at
@@ -268,6 +269,7 @@ private:
 		bool                              last  = false;
 		bool                              taken = false;
 		bool                              worker = true; // (sombras-hilo: false = only the GPU thread, the normal way)
+		uint8_t                           cat    = 0;    // (corte-par2) 1 = worker only because of KYTY_CORTE_PAR2
 		std::unique_ptr<Spec::State>      record;
 	};
 	// A submission (mode 4), until the GPU thread did it: its chunks so far and which pass gave them.

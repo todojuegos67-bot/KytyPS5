@@ -473,11 +473,19 @@ bool Speculation::StatePass(const Job& job, uint64_t which) {
 		Corte::Plan(job.commands, job.reset, plan);
 		m_state->SetChunkCuts(plan.cuts.data(), static_cast<uint32_t>(plan.cuts.size()));
 		(plan.big ? Corte::gp.dcb_big : Corte::gp.dcb_small).fetch_add(1, std::memory_order_relaxed);
+		bool p1_big = false, p2_any = false; // (corte-par2)
 		for (const auto& sg: plan.segs) {
 			const bool w = sg.safe && sg.work >= Corte::MinWork();
+			if (w && sg.work >= Corte::Par1Min()) p1_big = true;
+			if (w && sg.work < Corte::Par1Min()) {
+				p2_any = true;
+				Corte::gp.p2_seg.fetch_add(1, std::memory_order_relaxed);
+				Corte::gp.p2_work.fetch_add(sg.work, std::memory_order_relaxed);
+			}
 			(w ? Corte::gp.seg_worker : Corte::gp.seg_render).fetch_add(1, std::memory_order_relaxed);
 			(w ? Corte::gp.work_worker : Corte::gp.work_render).fetch_add(sg.work, std::memory_order_relaxed);
 		}
+		if (p2_any && !p1_big) Corte::gp.p2_dcb.fetch_add(1, std::memory_order_relaxed); // (empujada solo por PAR2)
 	}
 	// (par-expo) The DCB with the exposure chain: every chunk of it to the GPU thread, in order (local/par-render.h).
 	const bool expo_main = !job.light && ParRender::ExposureMain() && HoldsExposureChain(job.commands);
@@ -515,6 +523,8 @@ bool Speculation::StatePass(const Job& job, uint64_t which) {
 			                                 [](uint32_t w, const Corte::Segment& sg) { return w < sg.first; });
 			const bool w  = it != plan.segs.begin() && std::prev(it)->safe && std::prev(it)->work >= Corte::MinWork();
 			chunk.worker  = w;
+			chunk.cat     = w && std::prev(it)->work < Corte::Par1Min() ? 1 : 0; // (corte-par2)
+			if (chunk.cat != 0) Corte::gp.p2_trozos.fetch_add(1, std::memory_order_relaxed);
 			(w ? Corte::gp.trozos_worker : Corte::gp.trozos_render).fetch_add(1, std::memory_order_relaxed);
 		}
 		if (job.light) chunk.worker = false; // (par-ligero)
@@ -658,6 +668,7 @@ void Speculation::AheadRun(Translator& translator) {
 		translator.since             = ++m_clock; // (before `previous` can be retired: it is not reused meanwhile)
 		const auto         job       = work->job;
 		const auto         which     = work->pass;
+		const uint8_t      cat       = chunk.cat; // (corte-par2)
 		auto               start     = std::move(chunk.start);
 		const Pm4Execution at        = chunk.at;
 		const auto         stop      = chunk.last ? std::optional<Pm4Execution> {} : std::optional {chunk.end};
@@ -688,6 +699,7 @@ void Speculation::AheadRun(Translator& translator) {
 		result->pass   = which;
 		result->blind  = blind;
 		result->whole  = job.whole; // (par-entera)
+		result->cat    = cat;       // (corte-par2)
 		Spec::LeavePackets();
 		lock.lock();
 		{
@@ -1161,6 +1173,10 @@ Speculation::Outcome Speculation::Continue(std::unique_ptr<Result> result, Comma
 	const auto kept      = committed == 0 ? r.start_ns : r.segment_ends[committed - 1];
 	m_kept_ns += kept - r.start_ns;
 	m_lost_ns += r.end_ns - kept;
+	if (Corte::ParOn()) { // (corte-par2) per category: segments >= KYTY_CORTE_MIN (PAR) / only PAR2's
+		(r.cat != 0 ? Corte::gp.kept_p2_ns : Corte::gp.kept_p1_ns).fetch_add(kept - r.start_ns, std::memory_order_relaxed);
+		(r.cat != 0 ? Corte::gp.lost_p2_ns : Corte::gp.lost_p1_ns).fetch_add(r.end_ns - kept, std::memory_order_relaxed);
+	}
 	if (DetachedOn() && Envio3::Mode() != 0) { // (envio3: the ACB thread's time whose work went to the GPU)
 		Envio2::Add(Envio3::g_totals.moved_ns, kept - r.start_ns);
 		Envio2::Add(Envio3::g_totals.lost_ns, r.end_ns - kept);
@@ -1862,6 +1878,19 @@ void Speculation::Report() {
 		            ms(m_kept_ns + m_lost_ns), ms(m_kept_ns), ms(m_lost_ns), ms(m_kept_ns) - main_cost, main_cost, ms(m_wait_ns),
 		            static_cast<double>(m_stopped) / frames,
 		            static_cast<double>(ParRender::g_h1_up.load(std::memory_order_relaxed)) / frames, dv);
+		// (corte-par2) Ms off the render thread per category (worker time kept = translation the render thread no longer does).
+		{
+			const double k1 = take(Corte::gp.kept_p1_ns) / 1e6, k2 = take(Corte::gp.kept_p2_ns) / 1e6,
+			             l1 = take(Corte::gp.lost_p1_ns) / 1e6, l2 = take(Corte::gp.lost_p2_ns) / 1e6,
+			             s2 = take(Corte::gp.p2_seg), w2 = take(Corte::gp.p2_work), d2 = take(Corte::gp.p2_dcb),
+			             t2 = take(Corte::gp.p2_trozos);
+			std::printf("[corte-par2] %s (umbral %u, PAR %u), por fotograma: ms quitados al render: segmentos >=%u %.2f (re-traducido "
+			            "%.2f) / solo PAR2 (%u-%u) %.2f (re-traducido %.2f); PAR2: segmentos %.1f (trozos %.1f, trabajo %.0f), DCB "
+			            "empujadas solo por PAR2 %.1f; ACB/compute: 0 (no paralelizado)\n",
+			            Corte::Par2On() ? "PUESTO" : "apagado", Corte::MinWork(), Corte::Par1Min(), Corte::Par1Min(), k1 / frames,
+			            l1 / frames, Corte::Par2Min(), Corte::Par1Min() - 1, k2 / frames, l2 / frames, s2 / frames, t2 / frames,
+			            w2 / frames, d2 / frames);
+		}
 		// (corte-lote) Segments carried into the next submission instead of a vkQueueSubmit each, and why not.
 		auto& lote = CommandScheduler::g_lote;
 		std::printf("[corte-lote] %s, por fotograma: segmentos llevados a la siguiente entrega %.1f, entregas que los llevaron "
