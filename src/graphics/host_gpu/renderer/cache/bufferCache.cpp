@@ -2914,16 +2914,31 @@ void BufferCache::SrtEarlyNoteWrite(uint64_t vaddr, uint64_t size, bool coarse) 
 			}
 			// First phase + k * stride at or after vaddr, inside this window and the write.
 			const uint64_t phase = ring.last_addr % ring.stride;
-			uint64_t       p     = std::max(vaddr, w << SrtEarlyRingShift);
-			p += (phase + ring.stride - p % ring.stride) % ring.stride;
-			for (uint32_t k = 0; k < SrtEarlyRingMaxPerWrite && p + ring.size <= end &&
-			                     (p >> SrtEarlyRingShift) == w;
-			     k++, p += ring.stride) {
-				if (m_srt_early.find(p) == m_srt_early.end()) {
-					const auto before = m_srt_early.size();
-					SrtEarlyAddLocked(p, ring.size, true, now);
-					if (m_srt_early.size() != before) {
-						g_srt_early.ring_created.fetch_add(1, std::memory_order_relaxed);
+			uint64_t       start = std::max(vaddr, w << SrtEarlyRingShift);
+			start += (phase + ring.stride - start % ring.stride) % ring.stride;
+			// v-srtring (12-14): a write covering the whole ring predicted only its first 8 positions,
+			// already registered after the first lap ("anillo creadas 0", "anillo-nueva" 43-65/s, each a
+			// whole-queue wait of MasterSemaphore::WaitFor in Thread::WaitSrtDownload). The ring is read
+			// in order: predict the positions after the last one read, then (lap) from the start.
+			// KYTY_SRT_RING_FROM_START=1: the old prediction.
+			static const bool from_start = [] {
+				const char* value = std::getenv("KYTY_SRT_RING_FROM_START");
+				return value != nullptr && value[0] == '1';
+			}();
+			uint64_t next = ring.last_addr + ring.stride;
+			const bool ahead = !from_start && next >= start && next + ring.size <= end && (next >> SrtEarlyRingShift) == w;
+			uint32_t k = 0;
+			for (int pass = ahead ? 0 : 1; pass < 2; pass++) {
+				for (uint64_t p = pass == 0 ? next : start;
+				     k < SrtEarlyRingMaxPerWrite && p + ring.size <= end && (p >> SrtEarlyRingShift) == w &&
+				     (pass == 0 || !ahead || p < next);
+				     k++, p += ring.stride) {
+					if (m_srt_early.find(p) == m_srt_early.end()) {
+						const auto before = m_srt_early.size();
+						SrtEarlyAddLocked(p, ring.size, true, now);
+						if (m_srt_early.size() != before) {
+							g_srt_early.ring_created.fetch_add(1, std::memory_order_relaxed);
+						}
 					}
 				}
 			}
@@ -3076,6 +3091,9 @@ int BufferCache::SrtEarlyRead(uint64_t vaddr, uint32_t* out, uint64_t size, uint
 		if (auto r = m_srt_early_rings.find(vaddr >> SrtEarlyRingShift); r != m_srt_early_rings.end()) {
 			ring               = &r->second;
 			ring->last_read_ms = e.last_read_ms;
+			if (ring->stride != 0 && ring->size == e.size && vaddr % ring->stride == ring->last_addr % ring->stride) {
+				ring->last_addr = vaddr; // v-srtring: the predictions follow the reads
+			}
 		}
 	}
 	if (e.verify) {
