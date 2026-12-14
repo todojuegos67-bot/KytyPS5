@@ -2868,8 +2868,8 @@ void RenderExecutor::ResolveBindlessRequests() {
 				ps.sampled++;
 				ps.sampled_frame++;
 			}
-			const bool small = bytes != 0 && bytes <= BindlessSmallBytes();
-			const bool small_lane = small && small_first_spent + bytes <= small_first_bytes;
+			const bool is_small = bytes != 0 && bytes <= BindlessSmallBytes();
+			const bool small_lane = is_small && small_first_spent + bytes <= small_first_bytes;
 			if (!small_lane && (resolved >= Budget || FeedbackBytesSpent(frame))) {
 				if (!budget_hit) {
 					BindlessStat(StatBudgetHit);
