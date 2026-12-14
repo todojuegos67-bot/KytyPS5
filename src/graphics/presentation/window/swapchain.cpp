@@ -66,6 +66,9 @@ struct Presenter::Frame {
 
 	void Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format);
 	void Transit(vk::CommandBuffer command, vk::ImageLayout layout, vk::AccessFlags2 access);
+	void Transit(const CommandRecorder& command, vk::ImageLayout layout, vk::AccessFlags2 access);
+	template <typename C>
+	void TransitWith(const C& command, vk::ImageLayout layout, vk::AccessFlags2 access);
 	void CopyFrom(CommandBuffer& command, Image& source);
 	void BlitFrom(CommandBuffer& command, Image& source);
 	void BlitAliasFrom(CommandBuffer& command, Image& source, vk::Format alias,
@@ -254,8 +257,16 @@ void Presenter::Frame::Configure(GraphicContext& graphics, vk::Extent2D extent, 
 	}
 }
 
-void Presenter::Frame::Transit(vk::CommandBuffer command, vk::ImageLayout layout,
-                               vk::AccessFlags2 access) {
+void Presenter::Frame::Transit(vk::CommandBuffer command, vk::ImageLayout layout, vk::AccessFlags2 access) {
+	TransitWith(command, layout, access);
+}
+
+void Presenter::Frame::Transit(const CommandRecorder& command, vk::ImageLayout layout, vk::AccessFlags2 access) {
+	TransitWith(command, layout, access);
+}
+
+template <typename C>
+void Presenter::Frame::TransitWith(const C& command, vk::ImageLayout layout, vk::AccessFlags2 access) {
 	const auto     stage  = access == vk::AccessFlagBits2::eTransferRead ||
 	                                access == vk::AccessFlagBits2::eTransferWrite
 	                            ? vk::PipelineStageFlagBits2::eTransfer
@@ -291,7 +302,14 @@ void Presenter::Frame::Transit(vk::CommandBuffer command, vk::ImageLayout layout
 
 void Presenter::Frame::CopyFrom(CommandBuffer& command_buffer, Image& source) {
 	command_buffer.EndRendering();
-	auto command = command_buffer.Handle();
+	// v-flipcopy (12-14): Handle() made the GPU thread wait for the recording thread to record
+	// everything queued (DrainRecording: Flip::GrabaCopia 1.35 ms a flip). The copy is queued on
+	// the recorder like any other command; same commands, same order. KYTY_FLIP_COPY_DIRECT=1: as before.
+	static const bool direct = [] {
+		const char* value = std::getenv("KYTY_FLIP_COPY_DIRECT");
+		return value != nullptr && value[0] == '1';
+	}();
+	const CommandRecorder command = direct ? CommandRecorder(command_buffer.Handle()) : command_buffer.Recorder();
 	source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {},
 	               command);
 	Transit(command, vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite);
@@ -302,7 +320,7 @@ void Presenter::Frame::CopyFrom(CommandBuffer& command_buffer, Image& source) {
 	                       std::min(source.backing.extent.height, image.extent.height), 1};
 	EXIT_IF(copy.srcSubresource.layerCount != copy.dstSubresource.layerCount);
 	command.copyImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal, image.image,
-	                  vk::ImageLayout::eTransferDstOptimal, copy);
+	                  vk::ImageLayout::eTransferDstOptimal, 1, &copy);
 }
 
 // KYTY_PRESENT_RT: another image (any extent and blittable format) scaled onto the frame.
