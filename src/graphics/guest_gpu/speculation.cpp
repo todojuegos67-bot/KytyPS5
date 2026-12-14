@@ -186,6 +186,7 @@ Speculation::Speculation(RenderContext& renderer)
 	                                                static_cast<uint32_t>(Spec::MaxPacketSlots))
 	                         : 1u;
 	for (uint32_t i = 0; i < threads; ++i) m_translators.push_back(std::make_unique<Translator>(renderer, i));
+	m_pass_dedicated = Velo::PaseDedicada(threads);
 	// (par-verifica, KYTY_PAR_VERIFICA=1, solo medida) Su traductor: numero = hilos (ranura de paquetes y papel del catalogo
 	// propios; la 7 es de la sombra de tej). Con mas de 6 hilos no hay ranura: apagado.
 	// (corte-acb) Tambien con KYTY_CORTE_VERIFICA (antes solo KYTY_PAR_VERIFICA creaba el traductor: con KYTY_CORTE_VERIFICA=1
@@ -733,9 +734,13 @@ void Speculation::AheadRun(Translator& translator) {
 		m_ahead_wake.wait(lock, [&] {
 			if (m_quit) return true;
 			ResyncStatePass();
-			pass = !m_state_busy && !m_broken ? EntryOf(m_state_serial + 1) : nullptr;
+			// (velo2) With a dedicated pass worker (index 0) the pass never waits behind a chunk translation: it begins
+			// as soon as the DCB is pushed (start delay); the other workers only translate chunks.
+			const bool may_pass = !m_pass_dedicated || translator.index == 0;
+			const bool may_work = !m_pass_dedicated || translator.index != 0;
+			pass = may_pass && !m_state_busy && !m_broken ? EntryOf(m_state_serial + 1) : nullptr;
 			work = nullptr;
-			if (pass == nullptr)
+			if (pass == nullptr && may_work)
 				for (auto& entry: m_jobs) {
 					if (entry.pass != m_pass || entry.job.serial <= m_done_serial) continue;
 					for (uint32_t c = 0; c < entry.chunks.size() && work == nullptr; ++c)
@@ -843,7 +848,9 @@ Speculation::Outcome Speculation::CommitReady(CommandProcessor& cp, const Job& j
 	std::unique_ptr<Result> result;
 	bool                    waited_pass = false; // (espera-pase)
 	{
+		const auto lock_t0 = NowNs(); // (velo2: lo que el render espera al cerrojo de los trabajadores)
 		std::unique_lock lock(m_mutex);
+		if (!m_compute) Velo::g_cr_lock_ns.fetch_add(NowNs() - lock_t0, std::memory_order_relaxed);
 		// Where the chunk ends (the rest of it the normal way, up to there, when there is none for it or its commit
 		// stops).
 		const auto chunk_end = [&] {
@@ -872,7 +879,10 @@ Speculation::Outcome Speculation::CommitReady(CommandProcessor& cp, const Job& j
 				auto dropped = std::move(m_ahead[i]);
 				m_ahead.erase(m_ahead.begin() + static_cast<ptrdiff_t>(i));
 				lock.unlock();
+				const auto drop_t0 = NowNs(); // (velo2: traducciones tiradas)
 				Finish(std::move(dropped), 0);
+				if (!m_compute) Velo::g_cr_drop_ns.fetch_add(NowNs() - drop_t0, std::memory_order_relaxed),
+				                Velo::g_cr_drop_n.fetch_add(1, std::memory_order_relaxed);
 				lock.lock();
 				i = 0;
 			}

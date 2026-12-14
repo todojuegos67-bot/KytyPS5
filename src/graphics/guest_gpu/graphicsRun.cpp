@@ -2179,7 +2179,22 @@ void GuestGpu::Enqueue(Submission submission) {
 			// (corte-par) With nothing in flight, only a DCB with a big safe segment is pushed; the rest (flips, light DCB)
 			// go unarmed: the base path with all its shortcuts (a light frame is the base exactly).
 			const bool graphics = submission.type == SubmissionType::Graphics && submission.constant_commands.empty();
-			bypass = !graphics || !Corte::HasBig(submission.commands, submission.reset_processor);
+			if (graphics) { // (velo2: y por que no se empuja, para [velo2])
+				thread_local Corte::PlanOut plan;
+				Corte::Plan(submission.commands, submission.reset_processor, plan);
+				bypass = !plan.big;
+				if (bypass) {
+					uint32_t max_safe = 0, work = 0;
+					bool     any_safe = false;
+					for (const auto& sg: plan.segs) {
+						work += sg.work;
+						if (sg.safe) any_safe = true, max_safe = std::max(max_safe, sg.work);
+					}
+					Velo::NoteNotPushed(max_safe, any_safe, work);
+				}
+			} else {
+				bypass = true;
+			}
 		} else if (ParRender::LigeroTotal() && m_par_deferred == 0 &&
 		    ParRender::g_inflight.load(std::memory_order_acquire) == 0) {
 			const bool graphics = submission.type == SubmissionType::Graphics && submission.constant_commands.empty();

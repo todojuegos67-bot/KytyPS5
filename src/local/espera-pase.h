@@ -41,6 +41,10 @@ inline std::atomic<int>* g_slot = nullptr;
 	int         modo = 0;
 	if (ab != nullptr && std::strstr(ab, "KYTY_PAR_ESPERA_PASE") != nullptr) modo = 3;
 	else if (v != nullptr && v[0] == '1') modo = 1;
+	else if (v == nullptr) { // (velo2) Con KYTY_CORTE_PAR, encendido por defecto (plazo corto: PlazoNs); =0 lo quita.
+		const char* par = std::getenv("KYTY_CORTE_PAR");
+		if (par != nullptr && par[0] == '1') modo = 1;
+	}
 	int esperado = -1;
 	if (g_modo.compare_exchange_strong(esperado, modo, std::memory_order_relaxed)) {
 		std::printf("[espera-pase] KYTY_PAR_ESPERA_PASE: %s\n",
@@ -62,7 +66,11 @@ inline std::atomic<int>* g_slot = nullptr;
 	static const int64_t ns = [] {
 		const char* v = std::getenv("KYTY_PAR_ESPERA_PASE_US");
 		const long  k = v != nullptr ? std::strtol(v, nullptr, 10) : 0;
-		return static_cast<int64_t>(k > 0 && k <= 20000 ? k : 1000) * 1000;
+		// (velo2) Con KYTY_CORTE_PAR, 300 us por defecto: con la pasada dedicada casi siempre corta antes; si no, el
+		// render no pierde mas de 0.3 ms antes de traducir la cola el mismo.
+		const char* par = std::getenv("KYTY_CORTE_PAR");
+		const long  def = par != nullptr && par[0] == '1' ? 300 : 1000;
+		return static_cast<int64_t>(k > 0 && k <= 20000 ? k : def) * 1000;
 	}();
 	return ns;
 }

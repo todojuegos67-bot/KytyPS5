@@ -9,11 +9,34 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 
 namespace Velo {
 
 inline std::atomic<uint64_t> g_pass_ns {0}, g_pass_dcb {0}, g_pass_chunks {0}, g_pass_prep_ns {0}, g_push_pass_ns {0},
     g_norm_end_ns {0}, g_norm_end_n {0}, g_norm_tail_ns {0}, g_norm_tail_n {0}, g_pool_hit {0}, g_pool_new {0};
+
+// (velo2) Pasada de estado en un trabajador dedicado (el 0): la pasada de la DCB N+1 ya no espera a que un trabajador
+// termine su trozo (retraso de inicio 4.2 ms en el log 20261214-043608-963: la pasada iba detras de las traducciones).
+// Solo con KYTY_CORTE_PAR y 3+ hilos (quedan 2+ para traducir). KYTY_VELO_PASE=0 lo quita (como antes).
+inline std::atomic<int> g_dedicada {0};
+[[nodiscard]] inline bool PaseDedicada(uint32_t threads) {
+	const char* par = std::getenv("KYTY_CORTE_PAR");
+	const char* v   = std::getenv("KYTY_VELO_PASE");
+	const bool  on  = par != nullptr && par[0] == '1' && threads >= 3 && !(v != nullptr && v[0] == '0');
+	g_dedicada.store(on ? 1 : 0, std::memory_order_relaxed);
+	std::printf("[velo] pasada de estado en trabajador dedicado: %s (%u hilos)\n", on ? "SI" : "no", threads);
+	std::fflush(stdout);
+	return on;
+}
+// (velo2) DCB graficas de la cola 0 NO empujadas (van al render enteras), por su mayor segmento seguro: <16, 16-31,
+// 32-63 draws, ninguno seguro; y su trabajo total. Para decidir KYTY_CORTE_PAR2_MIN con datos.
+inline std::atomic<uint64_t> g_cr_lock_ns {0}, g_cr_drop_ns {0}, g_cr_drop_n {0}; // (velo2, CommitReady)
+inline std::atomic<uint64_t> g_np_lt16 {0}, g_np_16 {0}, g_np_32 {0}, g_np_unsafe {0}, g_np_work {0};
+inline void NoteNotPushed(uint32_t max_safe, bool any_safe, uint32_t work) {
+	(!any_safe ? g_np_unsafe : max_safe < 16 ? g_np_lt16 : max_safe < 32 ? g_np_16 : g_np_32).fetch_add(1, std::memory_order_relaxed);
+	g_np_work.fetch_add(work, std::memory_order_relaxed);
+}
 
 inline void Report(double frames) {
 	const auto t = [](std::atomic<uint64_t>& a) { return static_cast<double>(a.exchange(0, std::memory_order_relaxed)); };

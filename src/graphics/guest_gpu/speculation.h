@@ -412,6 +412,7 @@ private:
 	Spec::State*                      m_pass_record = nullptr; // the record the state pass fills
 	std::vector<std::pair<uint64_t, std::unique_ptr<Spec::State>>> m_retired_records; // (when: m_clock)
 	std::vector<std::unique_ptr<CommandProcessor>> m_free_starts; // (velo: chunk start states, under m_mutex)
+	bool m_pass_dedicated = false; // (velo2: worker 0 only does state passes; the others only translate)
 	uint64_t                          m_waits_for_ahead = 0, m_ahead_misses = 0; // (the report's)
 	// (par-trozo) The report's: waits for a command buffer's first chunk (count, ns), chunks the ramp cut short.
 	uint64_t                          m_waits_first = 0, m_wait_first_ns = 0, m_ramp_chunks = 0;
