@@ -14,6 +14,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/barrierDeps.h"
 #include "graphics/host_gpu/renderer/chainWatch.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/barrierReason.h"
@@ -1977,6 +1978,7 @@ void RenderExecutor::DispatchDirectRecord(uint64_t submit_id, CommandBuffer& buf
 	{
 		const CpuCost::Phase notes_phase_("Dispatch::Notes");
 		NoteRunShader(cs_regs.cs_regs.data_addr, program.shader_hash);
+		BarrierDeps::NoteDispatch(program.shader_hash); // KYTY_BARRIER_DEPS_STATS
 		NoteDispatchBindings(program.shader_hash, *input_info.stage.resources);
 		NoteTickWork(m_context.GetCommandScheduler().CurrentTick(), 'C', program.shader_hash, cs_regs.cs_regs.data_addr);
 	}

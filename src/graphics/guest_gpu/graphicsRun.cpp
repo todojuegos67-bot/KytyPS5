@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <chrono>
 #include <string>
+#include "graphics/host_gpu/renderer/barrierDeps.h"
 #include "graphics/host_gpu/renderer/drawPipe.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "common/floorStats.h"
@@ -4930,7 +4931,10 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 		// CsPartialFlush, GsPartialFlush, PsPartialFlush.
 		case 0x00000007:
 		case 0x0000000f:
-		case 0x00000010: EmitPartialFlushBarrier(event_type); break;
+		case 0x00000010:
+			if (event_type == 0x00000007) BarrierDeps::NoteCsPartialFlush(); // KYTY_BARRIER_DEPS_STATS
+			EmitPartialFlushBarrier(event_type);
+			break;
 		// CbDbDataWritebackInvalidate, CbDataWritebackInvalidate.
 		case 0x00000016:
 		case 0x00000031:
