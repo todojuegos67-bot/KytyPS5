@@ -243,6 +243,12 @@ static bool LockSkipPacket(uint32_t opcode, const uint32_t* packet, uint32_t rem
 	if (opcode == Pm4::IT_SET_BASE) {
 		return true;
 	}
+	// WaitRegMem: ReadLabel (the label itself while no label write was ever deferred), its own
+	// stats mutex, an atomic and this processor's suspend flag. Run marked off-lock.
+	if ((opcode == Pm4::IT_WAIT_REG_MEM || opcode == Pm4::IT_WAIT_REG_MEM_64) &&
+	    !GuestGpu::LabelsDeferred() && !GuestGpu::LabelsAtCompletion()) {
+		return true;
+	}
 	if (opcode == Pm4::IT_NOP && KYTY_PM4_R(header) == Pm4::R_ZERO) {
 		return KYTY_PM4_LEN(header) < 2u ||
 		       (remaining_dw > 1u && (packet[1] & 0xffff0000u) != 0x68750000u);
@@ -257,6 +263,10 @@ struct LockOpStats {
 	std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
 };
 static thread_local LockOpStats t_lock_ops;
+static std::atomic<uint64_t> g_lock_skip_slices {0};
+static void LockSkipNoteBlockedSlice() {
+	g_lock_skip_slices.fetch_add(1, std::memory_order_relaxed);
+}
 static void LockOpNote(uint32_t opcode, uint64_t acquires, bool skipped) {
 	auto& st = t_lock_ops;
 	st.packets[opcode & 0xffu]++;
@@ -280,9 +290,11 @@ static void LockOpNote(uint32_t opcode, uint64_t acquires, bool skipped) {
 	std::string line;
 	char        buf[160];
 	std::snprintf(buf, sizeof(buf),
-	              "[lock-op] gpu thread %.0f acquires/s (in packets %.0f/s), skipped packets %.0f/s (KYTY_LOCK_SKIP=%d) |",
+	              "[lock-op] gpu thread %.0f acquires/s (in packets %.0f/s), skipped packets %.0f/s, blocked wait slices skipped %.0f/s (all threads) (KYTY_LOCK_SKIP=%d) |",
 	              static_cast<double>(total - st.total_acquires_mark) / s, static_cast<double>(in_packets) / s,
-	              static_cast<double>(skipped_all) / s, LockSkipEnabled() ? 1 : 0);
+	              static_cast<double>(skipped_all) / s,
+	              static_cast<double>(g_lock_skip_slices.exchange(0, std::memory_order_relaxed)) / s,
+	              LockSkipEnabled() ? 1 : 0);
 	line += buf;
 	for (uint32_t k = 0; k < 8 && st.acquires[order[k]] != 0; k++) {
 		const uint32_t i = order[k];
@@ -1285,6 +1297,56 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 	} else {
 		g_bda_resync_seq.fetch_add(1, std::memory_order_relaxed);
 	}
+}
+
+// KYTY_LOCK_SKIP: a suspended stream whose next packet is a WAIT_REG_MEM(_64) on a label that still
+// fails. Read as WaitRegMem reads it (GuestGpu::ReadLabel is the label itself while no label write
+// was ever deferred, KYTY_LABELS_AT_COMPLETION); the read runs marked off-lock, as the async
+// thread's off-lock packets do, so a fault on a tracked page takes the mutex itself.
+bool CommandProcessor::StillBlockedOnWait(const Pm4Execution& execution) {
+	if (execution.m_buffer_stack.empty() || !execution.m_next_buffer.empty() ||
+	    GuestGpu::LabelsDeferred() || GuestGpu::LabelsAtCompletion()) {
+		return false;
+	}
+	const auto& cursor = execution.m_buffer_stack.back();
+	if (cursor.offset_dw + 1u > cursor.commands.size()) {
+		return false;
+	}
+	const uint32_t* packet = cursor.commands.data() + cursor.offset_dw;
+	const uint32_t  header = packet[0];
+	if ((header >> 30u) != 3u || (header & 1u) != 0 || KYTY_PM4_R(header) != 0u) {
+		return false;
+	}
+	const uint32_t opcode = (header >> 8u) & 0xffu;
+	const bool     is64   = opcode == Pm4::IT_WAIT_REG_MEM_64;
+	if (opcode != Pm4::IT_WAIT_REG_MEM && !is64) {
+		return false;
+	}
+	const uint32_t value_dw  = is64 ? 2u : 1u;
+	const uint32_t packet_dw = 4u + value_dw * 2u + 1u;
+	if (KYTY_PM4_LEN(header) != packet_dw || cursor.offset_dw + packet_dw > cursor.commands.size()) {
+		return false;
+	}
+	const uint32_t* b    = packet + 1;
+	const uint32_t  ctrl = b[0];
+	const uint32_t  wait_op = is64 ? (((ctrl >> 8u) & 0x1u) | ((ctrl >> 5u) & 0x6u))
+	                               : (((ctrl >> 8u) & 0x3u) | ((ctrl >> 4u) & 0xcu));
+	if ((ctrl & 0x10u) == 0 || (wait_op & ~1u) != 0) {
+		return false;
+	}
+	const uint64_t align = is64 ? 0x7u : 0x3u;
+	const uint64_t addr  = (b[1] & ~align) | (static_cast<uint64_t>(b[2] & 0x3ffffu) << 32u);
+	if (addr == 0) {
+		return false;
+	}
+	const uint64_t ref  = is64 ? (b[3] | (static_cast<uint64_t>(b[4]) << 32u)) : b[3];
+	const uint64_t mask = is64 ? (b[5] | (static_cast<uint64_t>(b[6]) << 32u)) : b[4];
+	const bool     mark  = !RenderContext::HoldsRenderer();
+	if (mark) RenderContext::MarkOffLock(true);
+	const uint64_t value = is64 ? *reinterpret_cast<const volatile uint64_t*>(addr)
+	                            : *reinterpret_cast<const volatile uint32_t*>(addr);
+	if (mark) RenderContext::MarkOffLock(false);
+	return !TestWaitRegMemValue(value, ref, mask, ctrl & 0x7u);
 }
 
 template void CommandProcessor::WaitRegMem<uint32_t>(uint32_t, const uint32_t*, uint32_t, uint32_t,
@@ -2348,6 +2410,18 @@ bool GuestGpu::Process(Submission& submission) {
 		}
 	} end_mark {submission};
 
+	// KYTY_LOCK_SKIP: a slice that would only find its stream still blocked at the same
+	// WAIT_REG_MEM (Begin, the wait packet and End: three renderer-mutex acquires and nothing
+	// else) returns as that slice would, without them.
+	if (LockSkipEnabled() && !first_slice &&
+	    ((submission.type == SubmissionType::Compute && !submission.command_complete) ||
+	     (submission.type == SubmissionType::Graphics && submission.constant_complete &&
+	      !submission.command_complete)) &&
+	    CommandProcessor::StillBlockedOnWait(submission.command_execution)) {
+		LockSkipNoteBlockedSlice();
+		return false;
+	}
+
 	{
 		const CpuCost::Phase begin_phase_("Process::Begin");
 		RendererScope renderer_scope(m_renderer);
@@ -2857,7 +2931,11 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			const bool     skip     = LockSkipEnabled() && LockSkipPacket(opcode, packet, remaining_dw);
 			if (skip) {
 				// Touches no renderer state (LockSkipPacket); the registers stay this processor's.
+				// Off-lock: a fault on a tracked page takes the mutex itself.
+				const bool mark = !RenderContext::HoldsRenderer();
+				if (mark) RenderContext::MarkOffLock(true);
 				packet_dw = handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
+				if (mark) RenderContext::MarkOffLock(false);
 			} else {
 				// The other command-processor thread may have bound its registers since.
 				RendererScope renderer_scope(m_renderer);

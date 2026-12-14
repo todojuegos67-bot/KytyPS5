@@ -78,6 +78,9 @@ public:
 	void ApplyContextStateOperation(ContextStateOperation operation);
 
 	void            BufferInit();
+	// KYTY_LOCK_SKIP: the stream is suspended at a WAIT_REG_MEM(_64) whose label still fails its
+	// test, read without the renderer mutex (labels written directly only). False when unsure.
+	[[nodiscard]] static bool StillBlockedOnWait(const Pm4Execution& execution);
 	void            BufferFlush();
 	void            BufferWait();
 	// See CommandScheduler::CompleteReleaseMemWrite -- only safe for a RELEASE_MEM that already
