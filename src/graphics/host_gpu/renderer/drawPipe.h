@@ -103,6 +103,9 @@ void QueueEvent(CommandProcessor& cp, uint32_t event_type, uint32_t event_index,
                 uint32_t event_count_control = 0);
 // Stage A: waits until stage B has run every packet. Nothing when none are in flight.
 void Drain(Reason reason, uint32_t opcode = 0);
+// KYTY_DRAW_PIPE_ASYNC=1 (off by default): the pipe runs with the async-compute thread too
+// (KYTY_ASYNC_THREAD=1); stage A releases the renderer mutex while it waits for stage B.
+[[nodiscard]] bool AsyncAllowed();
 // Any thread: [address, address + size) overlaps the writes of a queued draw stage B has not
 // recorded yet (so the GPU-written tracking does not know them). Cheap when none is queued.
 [[nodiscard]] bool PendingWriteOverlaps(uint64_t address, uint64_t size);

@@ -69,6 +69,7 @@ struct Pipe {
 	uint64_t                                          ranged = 0; // stage A: writers queued with ranges
 	std::chrono::steady_clock::time_point last_log = std::chrono::steady_clock::now();
 	uint32_t                    drain_opcodes[256] = {};
+	uint32_t                    drain_nops[64]     = {}; // IT_NOP drains by R field
 };
 
 Pipe& GetPipe() {
@@ -157,6 +158,23 @@ void WaitFinished(Pipe& pipe, uint64_t target) {
 	if (finished >= target) {
 		return;
 	}
+	// KYTY_DRAW_PIPE_ASYNC: stage A may hold the renderer mutex here (the per-packet scope of the
+	// async-compute mode); stage B needs it for every packet, so it is released while waiting and
+	// this thread's registers are bound again afterwards.
+	struct Released {
+		RenderContext* context = nullptr;
+		uint32_t       depth   = 0;
+		~Released() {
+			if (depth != 0) {
+				context->ReacquireRenderer(depth);
+				GuestGpu::RebindCurrentProcessor();
+			}
+		}
+	} released;
+	if (RenderContext::HoldsRenderer() && pipe.context != nullptr) {
+		released.context = pipe.context;
+		released.depth   = pipe.context->ReleaseRenderer();
+	}
 	const auto begin = std::chrono::steady_clock::now();
 	for (uint32_t spin = 0; finished < target && spin < kSpins; spin++) {
 		CpuRelax();
@@ -204,6 +222,15 @@ void MaybeLog(Pipe& pipe) {
 		pipe.drain_opcodes[best] = 0;
 	}
 	for (auto& count: pipe.drain_opcodes) count = 0;
+	std::string nops;
+	for (uint32_t r = 0; r < 64; r++) {
+		if (pipe.drain_nops[r] == 0) continue;
+		char item[32];
+		std::snprintf(item, sizeof(item), " r%02x:%.0f", r, per_s(pipe.drain_nops[r]));
+		nops += item;
+		pipe.drain_nops[r] = 0;
+	}
+	if (!nops.empty()) top += " | NOP drains:" + nops;
 	const auto& d = pipe.drains;
 	std::fprintf(stderr,
 	             "[draw-pipe] 5 s: pipelined %.0f/s, events %.0f/s, on stage A %.0f/s | drains/s packet %.0f commands %.0f "
@@ -218,17 +245,26 @@ void MaybeLog(Pipe& pipe) {
 
 } // namespace
 
+bool AsyncAllowed() {
+	static const bool allowed = [] {
+		const char* value = std::getenv("KYTY_DRAW_PIPE_ASYNC");
+		return value != nullptr && value[0] == '1';
+	}();
+	return allowed;
+}
+
 bool Enabled() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_DRAW_PIPE");
 		if (value == nullptr || value[0] != '1') {
 			return false;
 		}
-		if (GuestGpu::AsyncThreadConfigured() || RenderStats::IndirectReplayConfigured()) {
+		if ((GuestGpu::AsyncThreadConfigured() && !AsyncAllowed()) || RenderStats::IndirectReplayConfigured()) {
 			std::fprintf(stderr, "[draw-pipe] off: needs the async-compute thread and indirect replay off\n");
 			return false;
 		}
-		std::fprintf(stderr, "[draw-pipe] on: direct draws run on a second thread\n");
+		std::fprintf(stderr, "[draw-pipe] on: direct draws run on a second thread%s\n",
+		             GuestGpu::AsyncThreadConfigured() ? " (with the async-compute thread, KYTY_DRAW_PIPE_ASYNC)" : "");
 		return true;
 	}();
 	return enabled;
@@ -304,6 +340,7 @@ void Drain(Reason reason, uint32_t opcode) {
 	pipe.drains[static_cast<size_t>(reason)]++;
 	if (reason == Reason::Packet) {
 		pipe.drain_opcodes[opcode & 0xffu]++;
+		if ((opcode & 0xffu) == 0x10u) pipe.drain_nops[(opcode >> 8u) & 0x3fu]++;
 	}
 	pipe.drain_waits++;
 	WaitFinished(pipe, published);

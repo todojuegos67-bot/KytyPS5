@@ -2702,7 +2702,8 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			DrawPipe::Drain(DrawPipe::Reason::Slice);
 		}
 	} draw_pipe_slice_end;
-	const bool draw_pipe = DrawPipe::Enabled();
+	// KYTY_DRAW_PIPE_ASYNC: the graphics thread only (the async-compute thread queues no draws).
+	const bool draw_pipe = DrawPipe::Enabled() && !GuestGpu::IsAsyncThread();
 	const bool draw_prep = execution.m_prep_seq != 0 && DrawPrep::Enabled();
 	if (DrawPrep::Enabled() && !draw_prep) {
 		DrawPrep::ClearCurrent();
@@ -2832,7 +2833,8 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		if (draw_pipe) {
 			const bool draw_packet = DrawPipeDrawPacket(opcode);
 			if (!draw_packet && !DrawPipeSafePacket(opcode, packet)) {
-				DrawPipe::Drain(DrawPipe::Reason::Packet, opcode);
+				DrawPipe::Drain(DrawPipe::Reason::Packet,
+				                opcode | (opcode == Pm4::IT_NOP ? KYTY_PM4_R(packet[0]) << 8u : 0u));
 			}
 			DrawPipe::SetDrawPacket(draw_packet);
 		}

@@ -1989,10 +1989,18 @@ bool RenderExecutor::PrepareDrawProgramsForPipe(RenderContext& context, const HW
 	{
 		// Off the renderer mutex the draw thread holds: guest reads of bytes no GPU work wrote are
 		// served from memory, the rest takes the mutex (ReadShaderGuestMemory).
-		RenderContext::MarkOffLock(true);
-		SelectDrawPrograms(context, ctx, sh_ctx, ucfg, false, "pipe", out.color_output_mask,
-		                   out.ps_active, out.programs, out.vertex_info, out.ps_input_info);
-		RenderContext::MarkOffLock(false);
+		// KYTY_DRAW_PIPE_ASYNC: the packet's renderer scope is held here; it is released for the
+		// selection (the async-compute thread and stage B record meanwhile) and taken again after.
+		if (RenderContext::HoldsRenderer()) {
+			const RenderContext::UnlockedScope unlocked(context);
+			SelectDrawPrograms(context, ctx, sh_ctx, ucfg, false, "pipe", out.color_output_mask,
+			                   out.ps_active, out.programs, out.vertex_info, out.ps_input_info);
+		} else {
+			RenderContext::MarkOffLock(true);
+			SelectDrawPrograms(context, ctx, sh_ctx, ucfg, false, "pipe", out.color_output_mask,
+			                   out.ps_active, out.programs, out.vertex_info, out.ps_input_info);
+			RenderContext::MarkOffLock(false);
+		}
 	}
 	const auto writes = [](const ShaderStageRuntime& runtime) {
 		return runtime.program != nullptr &&
