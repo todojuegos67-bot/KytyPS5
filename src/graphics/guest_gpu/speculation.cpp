@@ -1777,6 +1777,27 @@ void Speculation::After(Result& result, size_t index) {
 		const auto& range = state.written[i];
 		buffers.NoteSpeculativeWrite(range.begin, range.end - range.begin);
 	}
+	// (corte-acb4, KYTY_CORTE_ACB) Lo que este segmento escribe en la GPU, a los registros de efectos de las OTRAS
+	// especulaciones en vuelo (la de la cola grafica y los modos 4 de las colas de computo), como la traduccion normal
+	// (ObtainBuffer -> Spec::NoteGpuWrite). Sin esto, una DCB de un trabajador que copio en la CPU (CopyBuffer: NoteCpuCopy)
+	// o leyo del anillo (NoteCleanRead) memoria que una ACB anterior en orden escribe en la GPU no paraba en su entrega
+	// (y al reves): GIScene::ReadbackOcclusionResults (eboot 0x9a4330) leia una copia vieja del CBuffer de oclusion ->
+	// cuenta basura -> crash 0x9a44c8 (log 20261214-042809-857). El propio registro no: su cadena (previous/record) lo ve.
+	// Sin KYTY_CORTE_ACB (ningun registro de computo y no es una cola de computo): nada, identico.
+	if (from.written != to.written &&
+	    (m_compute || std::ranges::any_of(Spec::t_effects_c, [](const auto* log) { return log != nullptr; }))) {
+		auto* const own = &m_log;
+		auto* const e1  = Spec::t_effects;
+		auto* const e2  = Spec::t_effects2;
+		const auto  ec  = Spec::t_effects_c;
+		if (Spec::t_effects == own) Spec::t_effects = nullptr;
+		if (Spec::t_effects2 == own) Spec::t_effects2 = nullptr;
+		for (auto*& log: Spec::t_effects_c)
+			if (log == own) log = nullptr;
+		for (size_t i = from.written; i < to.written; ++i)
+			Spec::NoteGpuWrite(state.written[i].begin, state.written[i].end - state.written[i].begin);
+		Spec::t_effects = e1, Spec::t_effects2 = e2, Spec::t_effects_c = ec;
+	}
 	for (auto& use: state.closed[index].images) {
 		const Image::StateLock lock(*use.image);
 		use.image->backing.state              = use.left;
