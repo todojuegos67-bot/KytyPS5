@@ -1972,6 +1972,25 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// (11-13) PCs of 20 GB or less: the image upload ring (host-visible memory the driver charges to commit) 128 MiB
 	// instead of 256, set at creation; per-frame uploads are 6-30 MB. Nothing moved at runtime.
 	if ((pc.ram_gb > 0 && pc.ram_gb <= 20) || s.sim_ram == "8" || s.sim_ram == "16") env.Default("KYTY_STAGING_RING_MB", "128"); // (sim-ram4: simulated RAM too)
+	// (MH-COPIAS, 12-14) KYTY_MH_COPIAS=1 (APAGADO por defecto; docs/MH-COPIAS.md): "una sola copia de cada dato".
+	// Solo enciende eliminaciones ya existentes cuya vuelta atras es segura, sin pisar lo que el jugador ponga a mano:
+	//  - KYTY_NATIVO_SIN_DUP=1: borra bufferes de la cache del emulador cuyo rango ya es nativo (malla en su VkBuffer),
+	//    sin uso >=120 fotogramas, sin bytes de la GPU ni BDA; si se vuelven a pedir se recrean desde la RAM del juego
+	//    (intacta). Ahorro VRAM = lo que diga [nativo-dup] (log 20261214-055251-490: 0 MiB en ese sitio).
+	//  - KYTY_STAGING_RING_MB=256: anillo de subida de imagenes 768 -> 256 MiB de RAM visible por la GPU (-512 MiB de
+	//    commit/RAM). Con KYTY_SYNC_PRONTO=1 una imagen no espera al anillo lleno; el log de medida dio 61 MB/30 s de subidas
+	//    y "anillo lleno 0". El tiron de 622 ms que trajo los 768 MiB (tiron9) fue andando: validar andando con
+	//    "[sync-pronto] ... anillo de staging lleno" = 0 antes de encenderlo por defecto. Los PCs de <=20 GB ya usan 128.
+	if (const char* mh = std::getenv("KYTY_MH_COPIAS"); (mh != nullptr && mh[0] == '1') ||
+	                                                    (env.Has("KYTY_MH_COPIAS") && env.Get("KYTY_MH_COPIAS").rfind('1', 0) == 0)) {
+		const bool ring_ours = !env.Has("KYTY_STAGING_RING_MB") && std::getenv("KYTY_STAGING_RING_MB") == nullptr;
+		env.Default("KYTY_NATIVO_SIN_DUP", "1");
+		if (ring_ours) env.Default("KYTY_STAGING_RING_MB", "256");
+		std::printf("[mh-copias] KYTY_MH_COPIAS=1: KYTY_NATIVO_SIN_DUP=%s, KYTY_STAGING_RING_MB=%s (ahorro esperado: RAM %d MiB "
+		            "por el anillo, VRAM = linea [nativo-dup])\n",
+		            env.Get("KYTY_NATIVO_SIN_DUP").c_str(), env.Get("KYTY_STAGING_RING_MB").c_str(),
+		            ring_ours ? 512 : 0);
+	}
 	// -Ram16 (10-24): "Optimizacion equipos 16 GB RAM" on a PC of 20 GB of RAM or less (or simulated) only.
 	if (low_ram) { // (10-27b) on low-RAM PCs only, whatever the old box says
 		env.Default("KYTY_RESIDENT_MB", "8192"); // (picos5) 8 GB: with 7 the ~200 MB buffer uploads read paged-out guest memory (backing_read 60-120 ms every few s); (picos4) 7 GB, was 6: the game holds ~8 GB while playing; Windows paged the rest out
