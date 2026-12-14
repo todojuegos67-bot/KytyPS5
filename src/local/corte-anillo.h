@@ -46,20 +46,77 @@ template <typename Ring>
 	return true;
 }
 
+// (velo) Copias repetidas del MISMO rango (direccion, tamano y hash de lo copiado iguales) dentro de una entrega: los bytes
+// de ahora se leen y se hashean una sola vez; si cambiaron, se copian a cada sitio del anillo igual que antes.
+inline std::atomic<uint64_t> g_dups {0};
+
 // La entrega (hilo de render), antes del segmento: las copias [from, to) con los bytes de ahora. Devuelve las recopiadas.
 inline uint64_t Refresh(const std::vector<Libs::Graphics::Spec::RingCopy>& copies, size_t from, size_t to) {
 	if (from >= to) return 0;
 	static thread_local std::vector<uint8_t> tmp;
-	uint64_t n = 0, bytes = 0;
+	// (velo) Tabla abierta por rango: indice de la copia ya leida + 1 (0 = libre), y si cambio (sus bytes nuevos en `seen`).
+	struct Slot {
+		uint64_t address = 0, hash = 0;
+		uint32_t size = 0, idx = 0; // idx: posicion en `seen` + 1
+	};
+	static thread_local std::vector<Slot>    table(1024);
+	static thread_local std::vector<uint32_t> used;
+	struct Seen {
+		bool     changed = false;
+		uint32_t off     = 0; // en `fresh`
+	};
+	static thread_local std::vector<Seen>    seen;
+	static thread_local std::vector<uint8_t> fresh; // bytes nuevos de los rangos que cambiaron
+	seen.clear();
+	fresh.clear();
+	uint64_t n = 0, bytes = 0, dups = 0;
 	for (size_t i = from; i < to && i < copies.size(); ++i) {
 		const auto& c = copies[i];
+		// (velo) Ya visto en esta entrega con los mismos bytes de origen: su resultado.
+		const uint64_t key = (c.address * 0x9e3779b97f4a7c15ull) ^ (c.hash + c.size);
+		size_t         at  = (key >> 22u) & (table.size() - 1);
+		Slot*          hit = nullptr;
+		for (size_t probe = 0; probe < 16; ++probe, at = (at + 1) & (table.size() - 1)) {
+			auto& sl = table[at];
+			if (sl.idx == 0) break;
+			if (sl.address == c.address && sl.size == c.size && sl.hash == c.hash) {
+				hit = &sl;
+				break;
+			}
+		}
+		if (hit != nullptr) {
+			const auto& sn = seen[hit->idx - 1];
+			++dups;
+			if (sn.changed) {
+				std::memcpy(c.host, fresh.data() + sn.off, c.size);
+				++n, bytes += c.size;
+			}
+			continue;
+		}
 		if (tmp.size() < c.size) tmp.resize(c.size);
 		if (!Libs::LibKernel::Memory::TryReadBackingToHost(c.address, tmp.data(), c.size)) continue;
-		if (Libs::Graphics::Spec::RingHash(tmp.data(), c.size) == c.hash) continue;
-		std::memcpy(c.host, tmp.data(), c.size);
-		++n, bytes += c.size;
+		const bool changed = Libs::Graphics::Spec::RingHash(tmp.data(), c.size) != c.hash;
+		Seen       sn {changed, 0};
+		if (changed) {
+			std::memcpy(c.host, tmp.data(), c.size);
+			++n, bytes += c.size;
+			sn.off = static_cast<uint32_t>(fresh.size());
+			fresh.insert(fresh.end(), tmp.data(), tmp.data() + c.size);
+		}
+		seen.push_back(sn);
+		// (velo) Apuntada si hay sitio cerca (si no, la siguiente igual se lee otra vez, como antes).
+		at = (key >> 22u) & (table.size() - 1);
+		for (size_t probe = 0; probe < 16; ++probe, at = (at + 1) & (table.size() - 1))
+			if (table[at].idx == 0) {
+				table[at] = {c.address, c.hash, static_cast<uint32_t>(c.size), static_cast<uint32_t>(seen.size())};
+				used.push_back(static_cast<uint32_t>(at));
+				break;
+			}
 	}
+	for (const auto u: used) table[u].idx = 0;
+	used.clear();
 	g_checked.fetch_add(to - from, std::memory_order_relaxed);
+	if (dups != 0) g_dups.fetch_add(dups, std::memory_order_relaxed);
 	if (n != 0) {
 		g_refreshed.fetch_add(n, std::memory_order_relaxed);
 		g_refreshed_bytes.fetch_add(bytes, std::memory_order_relaxed);

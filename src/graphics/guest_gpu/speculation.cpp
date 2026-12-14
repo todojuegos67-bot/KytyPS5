@@ -3,6 +3,7 @@
 #include "local/live-census.h" // (par3-medida)
 #include "local/frame-nativo2.h" // (FRAME-NATIVO2 v19f: pendientes -> tick real)
 #include "local/corte.h"       // (corte-par, KYTY_CORTE_PAR)
+#include "local/velo.h"       // (velo: medida por fases del trabajo en serie)
 #include "local/corte-anillo.h" // (corte-anillo: copias del anillo de los trabajadores, recopiadas en la entrega)
 #include "local/par-queues.h"  // (corte-lote: no con KYTY_PAR_QUEUES)
 #include "local/par-render.h"  // (par-render: DCB en vuelo, parte empujada)
@@ -566,8 +567,24 @@ bool Speculation::StatePass(const Job& job, uint64_t which) {
 		// A chunk from here: where it starts, and its record, which reads through the one before while that is not done.
 		Chunk chunk;
 		const uint32_t first_work = m_state->ChunkTotal(); // (corte-par: the chunk's first draw/dispatch index)
-		chunk.start = std::make_unique<CommandProcessor>(m_renderer, m_queue_event_id);
+		// (velo) The chunk's start state from the pool (AheadRun gives it back after its translation): no new 48 KiB+
+		// processor zeroed and freed per chunk on the pass, which the workers' first chunks wait for.
+		const auto prep_t0 = NowNs();
+		{
+			std::lock_guard lock(m_mutex);
+			if (!m_free_starts.empty()) {
+				chunk.start = std::move(m_free_starts.back());
+				m_free_starts.pop_back();
+			}
+		}
+		if (chunk.start) Velo::g_pool_hit.fetch_add(1, std::memory_order_relaxed);
+		else {
+			chunk.start = std::make_unique<CommandProcessor>(m_renderer, m_queue_event_id);
+			Velo::g_pool_new.fetch_add(1, std::memory_order_relaxed);
+		}
 		chunk.start->CopyStateFrom(*m_state, false);
+		Velo::g_pass_prep_ns.fetch_add(NowNs() - prep_t0, std::memory_order_relaxed);
+		Velo::g_pass_chunks.fetch_add(1, std::memory_order_relaxed);
 		chunk.at = execution;
 		{
 			std::lock_guard lock(m_mutex);
@@ -719,8 +736,16 @@ void Speculation::AheadRun(Translator& translator) {
 					Retire(std::move(record));
 				}
 			pass->chunks.clear();
+			const auto pushed_ns = pass->pushed_ns; // (velo)
 			lock.unlock();
+			const auto pass_t0   = NowNs();
 			const bool followed = StatePass(job, which);
+			if (!m_compute) { // (velo: la cola grafica)
+				const auto pass_t1 = NowNs();
+				Velo::g_pass_ns.fetch_add(pass_t1 - pass_t0, std::memory_order_relaxed);
+				Velo::g_pass_dcb.fetch_add(1, std::memory_order_relaxed);
+				if (pushed_ns != 0 && pass_t0 > pushed_ns) Velo::g_push_pass_ns.fetch_add(pass_t0 - pushed_ns, std::memory_order_relaxed);
+			}
 			lock.lock();
 			translator.since = 0;
 			m_state_busy     = false;
@@ -774,6 +799,7 @@ void Speculation::AheadRun(Translator& translator) {
 		result->cat    = cat;       // (corte-par2)
 		Spec::LeavePackets();
 		lock.lock();
+		if (start && m_free_starts.size() < 64) m_free_starts.push_back(std::move(start)); // (velo: pool, state pass)
 		{
 			const auto took = NowNs() - began;
 			const auto ms   = took / 1000000.0;
@@ -2200,9 +2226,11 @@ void Speculation::Report() {
 		             by = t(CorteAnillo::g_refreshed_bytes), sg = t(CorteAnillo::g_segs), ns = t(CorteAnillo::g_ns);
 		std::printf("[corte-anillo] por fotograma: copias de memoria del juego al anillo hechas por los trabajadores %.1f, "
 		            "revisadas en la entrega %.1f, RECOPIADAS porque la CPU las cambio tras traducir %.2f (%.1f KB, en %.2f "
-		            "segmentos) = destellos evitados; coste en el hilo de render %.3f ms\n",
-		            no / frames, ch / frames, rf / frames, by / frames / 1024.0, sg / frames, ns / frames / 1e6);
+		            "segmentos) = destellos evitados; coste en el hilo de render %.3f ms; repetidas leidas una vez (velo) %.1f\n",
+		            no / frames, ch / frames, rf / frames, by / frames / 1024.0, sg / frames, ns / frames / 1e6,
+		            t(CorteAnillo::g_dups) / frames);
 	}
+	if (Corte::ParOn() && !m_compute) Velo::Report(frames); // (velo)
 	std::printf("[par-expo] KYTY_PAR_EXPO=%d: DCB con la cadena de la exposicion (TAA, ComputeExposure 0x9e5570, "
 	            "R_SUPER_RESOLUTION, postproceso) traducidas en el hilo de render %.2f/frame (%.1f trozos/frame)\n",
 	            ParRender::ExposureMain() ? 1 : 0,

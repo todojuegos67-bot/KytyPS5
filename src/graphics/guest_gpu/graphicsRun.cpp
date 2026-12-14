@@ -1,3 +1,4 @@
+#include "local/velo.h" // (velo)
 #include "local/rend-peq.h" // (rend-peq, KYTY_REND_PEQ / _AB)
 #include "local/corte-acb.h" // (corte-acb, KYTY_CORTE_ACB)
 #include "local/lote-temprano.h" // (lote-temprano, KYTY_LOTE_TEMPRANO / _AB: medida por fotograma)
@@ -3159,7 +3160,13 @@ bool GuestGpu::Process(Submission& submission) {
 					cp.SetStopAt(submission.spec_end ? &*submission.spec_end : nullptr);
 					const auto normal_t0 = Speculation::NowNs(); // (espera-pase: el "rest" del informe, la parte normal)
 					const auto processed = cp.Process(submission.command_execution, submission.commands);
-					m_speculation->NoteNormalTime(Speculation::NowNs() - normal_t0);
+					{
+						const auto normal_ns = Speculation::NowNs() - normal_t0;
+						m_speculation->NoteNormalTime(normal_ns);
+						// (velo) Con fin conocido: un segmento del render; sin el: la cola entera (la pasada no habia cortado).
+						(submission.spec_end ? Velo::g_norm_end_ns : Velo::g_norm_tail_ns).fetch_add(normal_ns, std::memory_order_relaxed);
+						(submission.spec_end ? Velo::g_norm_end_n : Velo::g_norm_tail_n).fetch_add(1, std::memory_order_relaxed);
+					}
 					if (CorteAcb::Wanted()) { // (corte-acb, medida: el "resto" por causa)
 						const auto miss = std::min<uint32_t>(m_speculation->LastMiss(), CorteAcb::MissKinds - 1);
 						CorteAcb::Add(CorteAcb::g.miss_ns[miss], Speculation::NowNs() - normal_t0);
