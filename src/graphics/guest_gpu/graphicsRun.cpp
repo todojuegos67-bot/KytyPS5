@@ -2081,6 +2081,10 @@ void GuestGpu::ParPush(Speculation* ahead, Submission& submission) {
 		const uint32_t entera = ParRender::ShadowOnly() ? 0u : ParRender::EnteraUmbral(); // (par-entera)
 		submission.par_whole  = entera != 0 && submission.par_work < entera;
 		submission.par_light  = !submission.par_whole && limit != 0 && !ParRender::ShadowOnly() && submission.par_work < limit;
+		if (Corte::ParOn()) { // (corte-par) light = no big safe segment: the state pass's record only, the render thread
+			submission.par_whole = false;
+			submission.par_light = !Corte::HasBig(submission.commands, submission.reset_processor);
+		}
 		if (submission.par_whole) {
 			ParRender::g_ent_dcb.fetch_add(1, std::memory_order_relaxed);
 			ParRender::g_ent_draws.fetch_add(submission.par_work, std::memory_order_relaxed);
@@ -2138,7 +2142,12 @@ void GuestGpu::Enqueue(Submission submission) {
 	    ahead != nullptr && submission.queue_id == 0 && ParRender::PushNow()) {
 		// (par-ligero 2, par-render.h invariants I1-I3; all under m_queue_mutex)
 		bool bypass = false;
-		if (ParRender::LigeroTotal() && m_par_deferred == 0 &&
+		if (Corte::ParOn() && m_par_deferred == 0 && ParRender::g_inflight.load(std::memory_order_acquire) == 0) {
+			// (corte-par) With nothing in flight, only a DCB with a big safe segment is pushed; the rest (flips, light DCB)
+			// go unarmed: the base path with all its shortcuts (a light frame is the base exactly).
+			const bool graphics = submission.type == SubmissionType::Graphics && submission.constant_commands.empty();
+			bypass = !graphics || !Corte::HasBig(submission.commands, submission.reset_processor);
+		} else if (ParRender::LigeroTotal() && m_par_deferred == 0 &&
 		    ParRender::g_inflight.load(std::memory_order_acquire) == 0) {
 			const bool graphics = submission.type == SubmissionType::Graphics && submission.constant_commands.empty();
 			const uint32_t work = graphics ? CountChunkWork(submission.commands) : 0;
@@ -4523,6 +4532,17 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 			if (m_chunk_work == 0) m_chunk_class = cls;
 			++m_chunk_work;
 		} else if (m_chunk_every != 0 && IsChunkWork(opcode)) {
+			// (corte-par) A safe cut point: the chunk ends before it (C1: a chunk never spans one). The packet runs again
+			// when the pass resumes; m_cut_next is past it then and m_chunk_work 0, so it is not cut twice.
+			if (m_cut_next < m_cuts_n && m_chunk_total >= m_cuts[m_cut_next]) {
+				while (m_cut_next < m_cuts_n && m_chunk_total >= m_cuts[m_cut_next]) ++m_cut_next;
+				if (m_chunk_work != 0) {
+					m_chunk_work          = 0;
+					m_at_boundary         = true;
+					execution.m_suspended = true;
+					return;
+				}
+			}
 			if (m_chunk_work >= m_chunk_every &&
 			    !(opcode == Pm4::IT_DRAW_INDEX_INDIRECT && m_chunk_last_opcode == Pm4::IT_DRAW_INDEX_INDIRECT)) {
 				m_chunk_work          = 0;
@@ -4531,6 +4551,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 				return;
 			}
 			++m_chunk_work;
+			++m_chunk_total; // (corte-par)
 		}
 		m_chunk_last_opcode = opcode;
 		if (spec != nullptr) {

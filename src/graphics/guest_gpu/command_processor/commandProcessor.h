@@ -92,7 +92,19 @@ public:
 		m_chunk_last_opcode = 0;
 		m_chunk_shadow      = shadow && every != 0;
 		m_chunk_class       = 0;
+		m_chunk_total       = 0; // (corte-par)
+		m_cuts              = nullptr;
+		m_cuts_n = m_cut_next = 0;
 	}
+	// (corte-par, KYTY_CORTE_PAR) With chunking on (after SetChunking): a chunk also ends before the draw/dispatch whose
+	// index in the command buffer (counted from 0) is in `cuts` (increasing; kept alive by the caller while the pass runs):
+	// the safe cut points (local/corte.h Plan). ChunkTotal: draws/dispatches the pass went past (a chunk's start index).
+	void SetChunkCuts(const uint32_t* cuts, uint32_t n) noexcept {
+		m_cuts     = cuts;
+		m_cuts_n   = m_chunk_every != 0 ? n : 0;
+		m_cut_next = 0;
+	}
+	[[nodiscard]] uint32_t ChunkTotal() const noexcept { return m_chunk_total; }
 	// (sombras-hilo, KYTY_SOMBRAS_HILO=3) With `shadow` chunking: chunks are also cut where "depth-only draw" changes
 	// (no colour target written, depth written); a depth-only chunk is cut every `every` draws, the others are not.
 	// The class of the chunk the pass just passed (1: depth-only draws, 0: other or no draw).
@@ -231,6 +243,8 @@ private:
 	uint32_t            m_rn_dw      = 0;
 	uint32_t            m_chunk_every = 0, m_chunk_work = 0, m_chunk_last_opcode = 0;
 	uint32_t            m_chunk_class = 0;     // (sombras-hilo)
+	uint32_t            m_chunk_total = 0, m_cuts_n = 0, m_cut_next = 0; // (corte-par)
+	const uint32_t*     m_cuts        = nullptr;                          // (corte-par)
 	bool                m_chunk_shadow = false; // (sombras-hilo)
 	bool                m_at_boundary = false, m_stop_reached = false;
 	const Pm4Execution* m_stop_at = nullptr;

@@ -26,6 +26,7 @@
 #include <algorithm>
 
 #include "local/ab-interruptores.h"
+#include "local/corte.h" // (corte-par, KYTY_CORTE_PAR)
 
 extern "C" {
 extern volatile std::atomic_uint32_t kyty_local_speculate_mode; // (misma linkage C que speculation.h)
@@ -121,8 +122,13 @@ inline std::atomic<uint64_t> g_efectos_huecos {0};
 inline std::atomic<int>  g_ef_todos_modo {-1}, g_ef_cadena_modo {-1};
 inline std::atomic<int>* g_ef_todos_slot  = nullptr;
 inline std::atomic<int>* g_ef_cadena_slot = nullptr;
-[[nodiscard]] inline bool EfectosTodos() { return InterruptorAb(g_ef_todos_modo, g_ef_todos_slot, "KYTY_PAR_EFECTOS_TODOS"); }
-[[nodiscard]] inline bool EfectosCadena() { return InterruptorAb(g_ef_cadena_modo, g_ef_cadena_slot, "KYTY_PAR_EFECTOS_CADENA"); }
+// (corte-par: both on with KYTY_CORTE_PAR: indirect draws after a dispatch of their DCB are translated in order.)
+[[nodiscard]] inline bool EfectosTodos() {
+	return Corte::ParOn() || InterruptorAb(g_ef_todos_modo, g_ef_todos_slot, "KYTY_PAR_EFECTOS_TODOS");
+}
+[[nodiscard]] inline bool EfectosCadena() {
+	return Corte::ParOn() || InterruptorAb(g_ef_cadena_modo, g_ef_cadena_slot, "KYTY_PAR_EFECTOS_CADENA");
+}
 // Vistos no indexados / indexados; huecos T / C; RIESGO: indexados cuyos argumentos no ve la cache escritos por la GPU
 // y que ninguna regla cubre (si sale 0 con T+C, no queda ningun draw que lea en la CPU argumentos de la GPU sin entregar
 // de su cadena).
@@ -193,7 +199,11 @@ inline void NotaEscritoGpu(uint64_t vaddr, uint64_t size) noexcept {
 	return on;
 }
 [[nodiscard]] inline bool Verifica() {
-	if (VerificaEntorno()) return true;
+	if (VerificaEntorno() || Corte::VerificaEnv()) return true; // (corte-par: KYTY_CORTE_VERIFICA=1)
+	if (Corte::VerificaAb()) {
+		static std::atomic<int>* cslot = nullptr;
+		if (AbInterruptores::Cached(cslot, "KYTY_CORTE_VERIFICA") != 0) return true;
+	}
 	if (!VerificaPedida()) return false;
 	static std::atomic<int>* slot = nullptr;
 	return AbInterruptores::Cached(slot, "KYTY_PAR_VERIFICA") != 0;
@@ -230,6 +240,7 @@ inline std::atomic<uint32_t>                g_vf_logs {0};
 	static const uint32_t n = [] {
 		const char* v = std::getenv("KYTY_PAR_RENDER");
 		if ((v == nullptr || *v == '\0') && ShadowOnly()) return 2u;
+		if ((v == nullptr || *v == '\0') && Corte::ParOn()) return Corte::Hilos(); // (corte-par)
 		if (v == nullptr || *v == '\0') return 0u;
 		const long k = std::strtol(v, nullptr, 10);
 		return k <= 0 ? 0u : k > 8 ? 8u : static_cast<uint32_t>(k);
@@ -241,7 +252,8 @@ inline std::atomic<uint32_t>                g_vf_logs {0};
 [[nodiscard]] inline bool AbConfigured() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_CONVAR_AB");
-		return v != nullptr && std::strstr(v, "KYTY_PAR_RENDER_AB") != nullptr;
+		// (corte-par) KYTY_CORTE_PAR always uses the latch: unarmed slices (all base shortcuts) with nothing in flight.
+		return (v != nullptr && std::strstr(v, "KYTY_PAR_RENDER_AB") != nullptr) || Corte::ParOn();
 	}();
 	return on;
 }
@@ -319,9 +331,13 @@ inline std::atomic<uint64_t> g_slices {0}, g_slices_unarmed_b {0};
 inline void Latch(bool pushed = true) {
 	if (!ModeOn() || !AbConfigured()) return;
 	static std::atomic<int>* slot = nullptr;
-	const bool b = AbInterruptores::Cached(slot, "KYTY_PAR_RENDER_AB") != 0;
+	// (corte-par) Window: KYTY_CORTE_PAR_AB in KYTY_CONVAR_AB windows; KYTY_CORTE_PAR without it: always B. A slice is armed
+	// only while something is in flight or it was pushed itself (decided per DCB in Enqueue by Corte::HasBig).
+	const bool corte = Corte::ParOn();
+	const bool b     = corte ? (!Corte::ParAbConfigured() || AbInterruptores::Cached(slot, "KYTY_CORTE_PAR_AB") != 0)
+	                         : AbInterruptores::Cached(slot, "KYTY_PAR_RENDER_AB") != 0;
 	g_latch_b.store(b, std::memory_order_relaxed);
-	const bool armed = g_inflight.load(std::memory_order_acquire) > 0 || (b && (pushed || !LigeroTotal()));
+	const bool armed = g_inflight.load(std::memory_order_acquire) > 0 || (b && (pushed || (!corte && !LigeroTotal())));
 	g_armed.store(armed, std::memory_order_relaxed);
 	g_slice_unarmed = !armed;
 	g_slices.fetch_add(1, std::memory_order_relaxed);
@@ -361,7 +377,10 @@ inline void LigeroTotalFrame() {
 // en vivo; sin modo 4 ni eso).
 inline std::atomic<int>  g_tr_modo {-1};
 inline std::atomic<int>* g_tr_slot = nullptr;
-[[nodiscard]] inline bool Transicion() { return ModeOn() && InterruptorAb(g_tr_modo, g_tr_slot, "KYTY_PAR_TRANSICION"); }
+// (corte-par: always on with KYTY_CORTE_PAR, which switches unarmed <-> armed every heavy frame.)
+[[nodiscard]] inline bool Transicion() {
+	return ModeOn() && (Corte::ParOn() || InterruptorAb(g_tr_modo, g_tr_slot, "KYTY_PAR_TRANSICION"));
+}
 inline constexpr uint32_t EtiqPendSlots = 1u << 14;
 inline std::array<std::atomic<uint32_t>, EtiqPendSlots> g_etiq_pend {};
 [[nodiscard]] inline uint32_t EtiqPendSlot(uint64_t g) noexcept {
@@ -459,6 +478,11 @@ inline void Apply(volatile std::atomic_uint32_t& mode, volatile std::atomic_uint
 	}
 	mode.store(4, std::memory_order_relaxed);
 	threads.store(n, std::memory_order_relaxed);
+	if (Corte::ParOn())
+		std::printf("[corte-par] KYTY_CORTE_PAR=1: cortes seguros, segmentos >= %u draws+dispatches a %u trabajadores, el resto "
+		            "en el render por el camino normal; %s; verificacion %s\n",
+		            Corte::MinWork(), n, Corte::ParAbConfigured() ? "en vivo en las ventanas KYTY_CORTE_PAR_AB=1" : "siempre",
+		            Corte::VerificaEnv() ? "KYTY_CORTE_VERIFICA=1 siempre" : Corte::VerificaAb() ? "en ventanas" : "apagada");
 	if (ShadowOnly())
 		std::printf("[sombras-hilo] KYTY_SOMBRAS_HILO=3: los tramos de draws solo-profundidad (cascadas de sombra) se "
 		            "traducen en %u hilos; el resto, en el hilo de render como siempre\n", n);

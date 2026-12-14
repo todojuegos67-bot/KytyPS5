@@ -19,7 +19,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <span>
+#include <vector>
 
 #include "graphics/guest_gpu/pm4.h"
 
@@ -134,5 +136,139 @@ inline void OnDcb(std::span<const uint32_t> cmds, bool reset_processor) {
 	if (sh_inherit) g.sh_hereda.fetch_add(1, std::memory_order_relaxed);
 	Report();
 }
+
+// ===================================================================================================================
+// (corte-par, 12-14) KYTY_CORTE_PAR=1 (apagado por defecto): FASE 1 = traduccion paralela por CORTES SEGUROS.
+// Medida de partida (log 20261214-012933-282, KYTY_CORTE=1): zona pesada 94.3 % del trabajo en segmentos >= 256 que
+// empiezan en un reinicio sin herencia de SH (sh_hereda=0), ~9 cortes internos por fotograma; zona ligera 61.8 %.
+// Diseno (sobre la infraestructura del modo 4, speculation.h; nada de su especulacion "adivinada"):
+//   - La pasada de estado corta cada DCB en los cortes seguros (Plan: reinicio de contexto con SH reescrito antes del
+//     primer draw/dispatch). Un segmento seguro con >= MinWork() de trabajo va a los trabajadores (troceado en
+//     ChunkWorkSize para no esperar al primero); los demas (pequenos, o que heredan SH / estado previo) los traduce el
+//     hilo de render por el camino normal en su posicion. Decidido por segmento al pasar la pasada, al instante.
+//   - Una DCB sin ningun segmento grande no se empuja si no hay nada en vuelo (par-ligero 2): su trozo va SIN ARMAR,
+//     con todos los atajos de la base: fotograma ligero = base exacta.
+//   - Memoria: el trabajador no escribe memoria del juego; todo lo que lee en la CPU queda en sus lecturas limpias y se
+//     re-valida en la entrega en orden (EffectsLog del modo 4: escrituras del hilo de render desde que empezo; chain
+//     reads por valor; H1_SUBIR: rangos que la CPU del juego ensucio despues -> subida delante del segmento; esperas =
+//     huecos ejecutados en orden; par-efectos: draw indirecto tras dispatch de su DCB = hueco). Lo que no valida -> el
+//     resto del trozo lo traduce el hilo de render (re-traduccion), nunca se entrega viejo.
+//   - Un unico secuenciador (hilo de render) aplica etiquetas/escrituras visibles y hace vkQueueSubmit en orden.
+// INVARIANTES:
+//   C1 un trozo nunca cruza un corte seguro (SetChunkCuts); asi un trozo de trabajador pertenece a UN segmento seguro.
+//   C2 el estado de inicio de cada trozo es el de la pasada de estado en orden (exacto); en un corte seguro no depende
+//      de lo anterior salvo UCONFIG, que la pasada tambien lleva.
+//   C3 worker=false -> el hilo de render traduce ese trozo por el camino normal (CommitReady None); nada cambia.
+//   C4 los trabajadores no escriben memoria del juego ni estado global visible; solo el secuenciador.
+// Apagado: una carga de un static por gancho.
+[[nodiscard]] inline bool ParOn() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_CORTE_PAR");
+		return v != nullptr && v[0] == '1';
+	}();
+	return on;
+}
+// KYTY_CONVAR_AB nombra KYTY_CORTE_PAR_AB: en vivo por ventanas (B = se empuja).
+[[nodiscard]] inline bool ParAbConfigured() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_CONVAR_AB");
+		return ParOn() && v != nullptr && std::strstr(v, "KYTY_CORTE_PAR_AB") != nullptr;
+	}();
+	return on;
+}
+// KYTY_CORTE_VERIFICA=1 (en entorno o en una ventana de KYTY_CONVAR_AB): par-verifica del modo 4 (re-traduce N segmentos
+// de trabajador por fotograma en el hilo de render y compara por contenido; debe dar 0 diferencias).
+[[nodiscard]] inline bool VerificaEnv() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_CORTE_VERIFICA");
+		return v != nullptr && v[0] == '1';
+	}();
+	return on;
+}
+[[nodiscard]] inline bool VerificaAb() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_CONVAR_AB");
+		return v != nullptr && std::strstr(v, "KYTY_CORTE_VERIFICA=1") != nullptr;
+	}();
+	return on;
+}
+// Trabajadores por defecto con KYTY_CORTE_PAR sin KYTY_PAR_RENDER (KYTY_CORTE_HILOS, 1-8; por defecto 4: con 12 hilos
+// simulados deja sitio a la CPU del juego).
+[[nodiscard]] inline uint32_t Hilos() {
+	static const uint32_t n = [] {
+		const char* v = std::getenv("KYTY_CORTE_HILOS");
+		const long  x = v != nullptr ? std::atol(v) : 0;
+		return x >= 1 && x <= 8 ? static_cast<uint32_t>(x) : 4u;
+	}();
+	return n;
+}
+
+// Plan de una DCB: los segmentos (por indice de draw/dispatch acumulado donde empiezan), su trabajo y si son seguros.
+struct Segment {
+	uint32_t first = 0, work = 0;
+	bool     safe  = false;
+};
+struct PlanOut {
+	std::vector<uint32_t> cuts; // first de cada segmento salvo el 0 (para SetChunkCuts; creciente)
+	std::vector<Segment>  segs;
+	bool                  big = false; // algun segmento seguro con >= MinWork
+	void Clear() { cuts.clear(), segs.clear(), big = false; }
+};
+// Misma lectura que OnDcb (cabeceras PM4 de las ordenes ya copiadas, inmutables). Un paquete desconocido (tipo 0/1) o un
+// INDIRECT_BUFFER (ordenes fuera de la DCB) -> nada seguro desde ahi (lo que queda es un segmento no seguro).
+inline void Plan(std::span<const uint32_t> cmds, bool reset_processor, PlanOut& out) {
+	using namespace Libs::Graphics::Pm4;
+	out.Clear();
+	Segment seg;
+	seg.safe          = reset_processor; // (una DCB que empieza con el procesador reiniciado: reinicio)
+	bool sh_since_cut = reset_processor, opaque = false;
+	uint32_t total    = 0;
+	auto close = [&] {
+		if (seg.work >= MinWork() && seg.safe) out.big = true;
+		out.segs.push_back(seg);
+	};
+	for (size_t at = 0; at < cmds.size();) {
+		const uint32_t h = cmds[at];
+		if ((h >> 30u) == 2u) { ++at; continue; }
+		if ((h >> 30u) != 3u) { opaque = true; break; }
+		const uint32_t op  = (h >> 8u) & 0xffu;
+		const size_t   len = ((h >> 16u) & 0x3fffu) + 2u;
+		const bool reset = op == IT_CLEAR_STATE ||
+		                   (op == IT_NOP && at + 1 < cmds.size() && ((h >> 16u) & 0x3fffu) >= 1u &&
+		                    ((h >> 2u) & (R_NUM - 1u)) == R_CONTEXT_STATE && (cmds[at + 1] == 0u || cmds[at + 1] == 3u));
+		if (op == IT_INDIRECT_BUFFER) opaque = true;
+		if (op == IT_SET_SH_REG || op == IT_SET_SH_REG_INDIRECT) sh_since_cut = true;
+		else if (IsWork(op)) {
+			if (seg.work == 0 && !sh_since_cut) seg.safe = false; // hereda SH de antes del reinicio
+			if (opaque) seg.safe = false;
+			++seg.work, ++total;
+		}
+		if (reset && !opaque) {
+			if (seg.work != 0) {
+				close();
+				seg = Segment {};
+				seg.first = total;
+				out.cuts.push_back(total);
+			}
+			seg.safe = true, sh_since_cut = false;
+		}
+		at += len;
+	}
+	if (opaque) seg.safe = false;
+	close();
+}
+// La DCB tiene algun segmento seguro grande (Enqueue: se empuja aunque no haya nada en vuelo).
+[[nodiscard]] inline bool HasBig(std::span<const uint32_t> cmds, bool reset_processor) {
+	thread_local PlanOut p;
+	Plan(cmds, reset_processor, p);
+	return p.big;
+}
+
+// Contadores [corte-par] (atomicos relajados; los escribe la pasada de estado y el hilo de render).
+struct ParTotals {
+	std::atomic<uint64_t> seg_worker {0}, seg_render {0}, trozos_worker {0}, trozos_render {0}, work_worker {0},
+	    work_render {0}, dcb_big {0}, dcb_small {0};
+};
+inline ParTotals gp;
 
 } // namespace Corte

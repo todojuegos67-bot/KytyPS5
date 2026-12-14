@@ -2,6 +2,7 @@
 #include "local/buffercache-par.h" // (buffercache-par, KYTY_BC_PAR)
 #include "local/live-census.h" // (par3-medida)
 #include "local/frame-nativo2.h" // (FRAME-NATIVO2 v19f: pendientes -> tick real)
+#include "local/corte.h"       // (corte-par, KYTY_CORTE_PAR)
 #include "local/par-render.h"  // (par-render: DCB en vuelo, parte empujada)
 #include "local/espera-pase.h" // (espera-pase, KYTY_PAR_ESPERA_PASE)
 #include "local/par-ccd.h"     // (par-ccd: trabajadores fuera de las CPU del juego, KYTY_PAR_CCD)
@@ -462,6 +463,21 @@ bool Speculation::StatePass(const Job& job, uint64_t which) {
 	// (par-ligero) A light one: no boundaries, one chunk, the whole of it, for its record only (not for the workers).
 	if (job.light || job.whole) m_state->SetChunking(0); // (par-entera: whole, one chunk, for a worker)
 	else m_state->SetChunking(size, shadow_only);
+	// (corte-par, KYTY_CORTE_PAR=1, local/corte.h) Chunks end at the safe cut points too (C1); a chunk goes to a worker
+	// only when its segment is safe and big (>= Corte::MinWork). Which chunk goes where is a cost decision only: a worker
+	// chunk is committed through the same validation as any mode-4 chunk (C3/C4), so a misclassified one is not wrong.
+	const bool corte = Corte::ParOn() && !shadow_only && !job.light && !job.whole;
+	static Corte::PlanOut plan; // (the state pass: one thread at a time, m_state_busy)
+	if (corte) {
+		Corte::Plan(job.commands, job.reset, plan);
+		m_state->SetChunkCuts(plan.cuts.data(), static_cast<uint32_t>(plan.cuts.size()));
+		(plan.big ? Corte::gp.dcb_big : Corte::gp.dcb_small).fetch_add(1, std::memory_order_relaxed);
+		for (const auto& sg: plan.segs) {
+			const bool w = sg.safe && sg.work >= Corte::MinWork();
+			(w ? Corte::gp.seg_worker : Corte::gp.seg_render).fetch_add(1, std::memory_order_relaxed);
+			(w ? Corte::gp.work_worker : Corte::gp.work_render).fetch_add(sg.work, std::memory_order_relaxed);
+		}
+	}
 	// (par-expo) The DCB with the exposure chain: every chunk of it to the GPU thread, in order (local/par-render.h).
 	const bool expo_main = !job.light && ParRender::ExposureMain() && HoldsExposureChain(job.commands);
 	if (expo_main) ParRender::g_expo_dcb.fetch_add(1, std::memory_order_relaxed);
@@ -469,6 +485,7 @@ bool Speculation::StatePass(const Job& job, uint64_t which) {
 	for (;;) {
 		// A chunk from here: where it starts, and its record, which reads through the one before while that is not done.
 		Chunk chunk;
+		const uint32_t first_work = m_state->ChunkTotal(); // (corte-par: the chunk's first draw/dispatch index)
 		chunk.start = std::make_unique<CommandProcessor>(m_renderer, 0);
 		chunk.start->CopyStateFrom(*m_state, false);
 		chunk.at = execution;
@@ -491,6 +508,13 @@ bool Speculation::StatePass(const Job& job, uint64_t which) {
 		if (shadow_only) { // (sombras-hilo) only the depth-only chunks go to the workers
 			chunk.worker = m_state->ChunkClass() == 1;
 			(chunk.worker ? ParRender::g_tramos_sombra : ParRender::g_tramos_otros).fetch_add(1, std::memory_order_relaxed);
+		}
+		if (corte) { // (corte-par) the segment the chunk starts in (C1: it does not leave it)
+			const auto it = std::upper_bound(plan.segs.begin(), plan.segs.end(), first_work,
+			                                 [](uint32_t w, const Corte::Segment& sg) { return w < sg.first; });
+			const bool w  = it != plan.segs.begin() && std::prev(it)->safe && std::prev(it)->work >= Corte::MinWork();
+			chunk.worker  = w;
+			(w ? Corte::gp.trozos_worker : Corte::gp.trozos_render).fetch_add(1, std::memory_order_relaxed);
 		}
 		if (job.light) chunk.worker = false; // (par-ligero)
 		if (expo_main) {
@@ -1802,6 +1826,27 @@ void Speculation::Report() {
 	            ms(m_queue_ns > m_commit_ns + m_wait_ns ? m_queue_ns - m_commit_ns - m_wait_ns : 0),
 	            ms(m_kept_ns + m_lost_ns), ms(m_kept_ns), ms(m_lost_ns), static_cast<double>(m_chunks_committed) / frames,
 	            ChunkWorkSize());
+	if (Corte::ParOn()) { // (corte-par) per frame of a pushed window
+		static uint64_t vram_before = 0;
+		uint64_t        vram = 0, budget = 0;
+		const bool      have = LocalPlatform::QueryVideoMemory(&vram, &budget);
+		const double    dv   = have && vram_before != 0 ? (static_cast<double>(vram) - static_cast<double>(vram_before)) / 1048576.0 : 0.0;
+		if (have) vram_before = vram;
+		auto take = [](std::atomic<uint64_t>& a) { return static_cast<double>(a.exchange(0, std::memory_order_relaxed)); };
+		const double sw = take(Corte::gp.seg_worker), sr = take(Corte::gp.seg_render), tw = take(Corte::gp.trozos_worker),
+		             tr = take(Corte::gp.trozos_render), ww = take(Corte::gp.work_worker), wr = take(Corte::gp.work_render),
+		             db = take(Corte::gp.dcb_big), ds = take(Corte::gp.dcb_small);
+		const double main_cost = ms(m_prepare_ns + m_submit_ns + m_after_ns + m_hole_ns + m_wait_ns);
+		std::printf("[corte-par] por fotograma: segmentos a trabajadores %.1f (trozos %.1f, trabajo %.0f) / al render %.1f (trozos "
+		            "%.1f, trabajo %.0f); DCB con segmento grande %.1f, sin %.1f; trabajadores %.2f ms (conservado %.2f, re-traducido "
+		            "en el render %.2f); render ahorrado ~%.2f ms (conservado - entrega %.2f: preparar+enviar+despues+huecos+esperas); "
+		            "esperas del secuenciador %.2f ms; re-validaciones: paradas %.2f (re-traduccion), subidas H1 %.2f; VRAM %+.0f MB "
+		            "desde el informe anterior\n",
+		            sw / frames, tw / frames, ww / frames, sr / frames, tr / frames, wr / frames, db / frames, ds / frames,
+		            ms(m_kept_ns + m_lost_ns), ms(m_kept_ns), ms(m_lost_ns), ms(m_kept_ns) - main_cost, main_cost, ms(m_wait_ns),
+		            static_cast<double>(m_stopped) / frames,
+		            static_cast<double>(ParRender::g_h1_up.load(std::memory_order_relaxed)) / frames, dv);
+	}
 	// (espera-pase) What bounds the render in the parallel region: whole submission tails translated the normal way
 	// because the render got to a chunk before the state pass cut it, and the waits for the pass (KYTY_PAR_ESPERA_PASE).
 	std::printf("[espera-pase] %s, por fotograma: traduccion normal en la region %.2f ms; trozos sin cortar al llegar el render: "
