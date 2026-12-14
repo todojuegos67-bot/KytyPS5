@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/renderer/cache/padIcons.h"
 namespace PadIcons = ::Kyty::Graphics::PadIcons;
 #include "graphics/host_gpu/timeline.h"
@@ -644,8 +645,33 @@ void TextureCache::FreeImage(ImageId id) {
 
 void TextureCache::TouchImage(Image& image) {
 	image.frame_accessed_last = m_graphics.presented_frames.load(std::memory_order_relaxed);
+	// KYTY_MT>=3 (tranche B2): off the GPU thread the LRU (one shared list) is touched later, by the
+	// GPU thread's collector, in the order the touches came. On the GPU thread, as always.
+	if (Common::SlotRetire::Deferred() && !GuestGpu::IsGpuThread()) [[unlikely]] {
+		std::lock_guard lock(m_touch_mutex);
+		m_touch_pending.push_back(image.self_id);
+		m_touch_deferred++;
+		return;
+	}
 	if (image.registered) {
 		m_lru_cache.Touch(image.lru_id, LruClock());
+	}
+}
+
+void TextureCache::ApplyDeferredTouches() {
+	std::vector<ImageId> pending;
+	{
+		std::lock_guard lock(m_touch_mutex);
+		if (m_touch_pending.empty()) {
+			return;
+		}
+		pending.swap(m_touch_pending);
+	}
+	const uint64_t clock = LruClock();
+	for (const auto id: pending) {
+		if (auto* image = m_slot_images.try_get(id); image != nullptr && image->registered) {
+			m_lru_cache.Touch(image->lru_id, clock);
+		}
 	}
 }
 
@@ -3190,6 +3216,9 @@ void TextureCache::ReleaseDroppedByGuest(ImageId id) {
 
 void TextureCache::RunGarbageCollector() {
 	std::scoped_lock lock {m_lock};
+	if (Common::SlotRetire::Deferred()) [[unlikely]] {
+		ApplyDeferredTouches(); // (KYTY_MT>=3: before any eviction decision)
+	}
 	m_gc_tick++;
 	const uint64_t clock = LruClock();
 	// Evictions whose write-back has landed: free the image now, unless it was used since (then

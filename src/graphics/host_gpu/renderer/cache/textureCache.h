@@ -5,6 +5,7 @@
 #include "common/abi.h"
 #include "common/common.h"
 #include "common/lruCache.h"
+#include <mutex>
 #include "common/slotVector.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionManager.h"
@@ -255,6 +256,11 @@ private:
 	void                      ReleaseImage(ImageId id);
 	void                      FreeImage(ImageId id);
 	void                      TouchImage(Image& image);
+	// KYTY_MT>=3 (B2): LRU touches made off the GPU thread, applied by its collector.
+	void                      ApplyDeferredTouches();
+	std::mutex                m_touch_mutex;
+	std::vector<ImageId>      m_touch_pending;
+	uint64_t                  m_touch_deferred = 0;
 	void                      TrackImage(ImageId id);
 	void                      TrackImageHead(ImageId id);
 	void                      TrackImageTail(ImageId id);

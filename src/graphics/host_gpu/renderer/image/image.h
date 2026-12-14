@@ -194,6 +194,43 @@ public:
 	// empty). Nothing to do for an image that is not sparse.
 	bool EnsureSparseLevels(uint32_t first, bool upload_again = true);
 	ImageId          self_id {}; // set by TextureCache::InsertImage
+	// KYTY_MT>=3 (tranche B2): guards backing.state / backing.subresource_states (GetBarriers resizes
+	// and clears the vector) against another thread's transition or read. Off: never taken.
+	mutable std::atomic_flag state_lock = ATOMIC_FLAG_INIT;
+	class StateGuard {
+	public:
+		explicit StateGuard(const Image& image) noexcept
+		    : m_lock(Common::SlotRetire::Deferred() ? &image.state_lock : nullptr) {
+			if (m_lock != nullptr) {
+				while (m_lock->test_and_set(std::memory_order_acquire)) {
+					g_state_lock_spins.fetch_add(1, std::memory_order_relaxed);
+					m_lock->wait(true, std::memory_order_relaxed);
+				}
+			}
+		}
+		~StateGuard() {
+			if (m_lock != nullptr) {
+				m_lock->clear(std::memory_order_release);
+				m_lock->notify_one();
+			}
+		}
+		StateGuard(const StateGuard&)            = delete;
+		StateGuard& operator=(const StateGuard&) = delete;
+
+	private:
+		std::atomic_flag* m_lock;
+	};
+	static inline std::atomic<uint64_t> g_state_lock_spins {0}; // contended acquisitions (B2 stats)
+	// The whole image's layout, read under the state lock (KYTY_MT>=3; otherwise a plain read).
+	[[nodiscard]] vk::ImageLayout StateLayout() const noexcept {
+		const StateGuard guard(*this);
+		return backing.state.layout;
+	}
+	// No per-subresource state and the whole image in `layout`.
+	[[nodiscard]] bool WholeStateIs(vk::ImageLayout layout) const noexcept {
+		const StateGuard guard(*this);
+		return backing.subresource_states.empty() && backing.state.layout == layout;
+	}
 	mutable uint32_t query_epoch    = 0;
 	uint64_t         track_addr     = 0;
 	uint64_t         track_addr_end = 0;

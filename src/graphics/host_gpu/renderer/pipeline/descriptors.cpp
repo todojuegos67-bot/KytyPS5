@@ -5199,7 +5199,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				const auto layout = image->info.IsDepth()
 				                        ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
 				                        : vk::ImageLayout::eShaderReadOnlyOptimal;
-				if (image->backing.state.layout != layout) {
+				if (image->StateLayout() != layout) {
 					image->Transit(layout, vk::AccessFlagBits2::eShaderRead, {}, vk_buffer);
 				}
 			};
@@ -5248,7 +5248,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				const auto layout = image->info.IsDepth()
 				                        ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
 				                        : vk::ImageLayout::eShaderReadOnlyOptimal;
-				if (image->backing.state.layout != layout) {
+				if (image->StateLayout() != layout) {
 					if (verify && i < skipped) {
 						EXIT("bindless: image %u of heap 0x%016" PRIx64
 						     " changed layout without a state generation change\n",
@@ -5334,8 +5334,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
 				              range, vk_buffer);
 			} else if (!image.info.IsDepth() && Image::GeneralGuestEnabled() &&
-			           image.backing.subresource_states.empty() &&
-			           image.backing.state.layout == vk::ImageLayout::eGeneral) {
+			           image.WholeStateIs(vk::ImageLayout::eGeneral)) {
 				// KYTY_GENERAL_GUEST (image.cpp): an image the game also stores to stays general.
 				image.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead, range, vk_buffer);
 			} else {
@@ -5343,7 +5342,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				                                   : vk::ImageLayout::eShaderReadOnlyOptimal,
 				              vk::AccessFlagBits2::eShaderRead, range, vk_buffer);
 			}
-			binding.layout = image.backing.state.layout;
+			binding.layout = image.StateLayout();
 			if (binding.dynamic_class) {
 				// The null image of the other class (v429): never a target, empty data.
 				auto&      null_image = m_context.GetTextureCache().GetImage(binding.alt_image_id);
@@ -5352,7 +5351,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				                   ImageSubresourceRange {null_view.base_level, null_view.level_count,
 				                                          null_view.base_layer, null_view.layer_count},
 				                   vk_buffer);
-				binding.alt_layout = null_image.backing.state.layout;
+				binding.alt_layout = null_image.StateLayout();
 			}
 		}
 

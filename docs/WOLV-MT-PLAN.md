@@ -135,3 +135,18 @@ diferencias. Todos los fabricantes (sólo Vulkan estándar). No se reduce el RT.
   trabajadores (B4), y es entonces cuando se mide y se decide qué partes se separan.
 - KYTY_MT=3 hace además lo de KYTY_MT=2 (grabador en orden), y la línea `[mt] fase2a` añade
   `B1 slots retirados / recuperados / pins_llenos`.
+
+## 8. Tramo B2 (hecho en código, KYTY_MT=3)
+
+- Estado de barreras por imagen con su cerrojo (`Image::state_lock`, `Image::StateGuard`): `GetBarriers`
+  (redimensiona y vacía `subresource_states`) y las lecturas de `descriptors.cpp` (`StateLayout()`,
+  `WholeStateIs()`) lo toman. Sólo con KYTY_MT>=3; apagado no se toca (mismo código, lectura directa).
+- LRU diferido: `TextureCache::TouchImage` fuera del hilo GPU (con KYTY_MT>=3) apunta el id en una
+  lista; el recolector del hilo GPU la aplica antes de decidir desalojos (`ApplyDeferredTouches`). En el
+  hilo GPU, igual que siempre.
+- PageWatchers: ya eran seguros para varios hilos (los usan los manejadores de fallos de los hilos del
+  juego): tabla de regiones atómica con creación bajo `region_mutex` (`GetOrCreateRegion`) y spinlock
+  por región en `UpdateRegionWatchers`. No hace falta cambio.
+- Lo que B2 NO resuelve (va con los trabajadores, B4): el orden semántico de transiciones de una misma
+  imagen entre DCB traducidos a la vez (DS: suposición de entrada + prólogo de corrección al entregar).
+- `[mt]` añade `B2 esperas_cerrojo_imagen` (0 sin trabajadores).

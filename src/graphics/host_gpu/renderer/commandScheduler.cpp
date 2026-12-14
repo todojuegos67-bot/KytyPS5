@@ -6,6 +6,7 @@
 #include "graphics/host_gpu/renderer/syncToggle.h"
 #include "graphics/host_gpu/renderer/barrierMerge.h"
 #include "graphics/host_gpu/renderer/drawPipe.h"
+#include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/pageManager.h"
 
 #include "common/assert.h"
@@ -1853,11 +1854,11 @@ bool CommandScheduler::MtBeginInOrder() {
 		std::fprintf(stderr,
 		             "[mt] fase2a ventana=%s sesiones=%llu envios=%llu buffers=%llu record_ya=%llu saltadas=%llu "
 		             "ab_off=%llu | orden ok=%llu MAL=%llu | rechazos=%llu (deben ser 0) | B1 slots retirados=%llu "
-		             "recuperados=%llu pins_llenos=%llu\n",
+		             "recuperados=%llu pins_llenos=%llu | B2 esperas_cerrojo_imagen=%llu\n",
 		             ab_on ? "ON" : "OFF", g(g_mt.sessions), g(g_mt.splits), g(g_mt.buffers), g(g_mt.record_now),
 		             g(g_mt.skipped), g(g_mt.ab_off), g(g_mt.order_ok), g(g_mt.order_bad), g(g_mt.refused),
 		             g(Common::SlotRetire::g_retired), g(Common::SlotRetire::g_reclaimed),
-		             g(Common::SlotRetire::g_pin_full));
+		             g(Common::SlotRetire::g_pin_full), g(Image::g_state_lock_spins));
 	}
 	if (!ab_on) {
 		g_mt.ab_off.fetch_add(1, std::memory_order_relaxed);
