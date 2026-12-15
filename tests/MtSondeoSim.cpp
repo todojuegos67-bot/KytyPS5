@@ -50,11 +50,14 @@ enum class Error {
 	NoComparaVista,  // la materializacion no compara id/vista/layout del ticket
 	NoMiraSello,     // la materializacion no revisa los sellos (con la CPU escribiendo)
 	NoCortaFallo,    // el sondeo da por bueno un fallo de pipeline (graba sin pipeline)
-	MAnticipada      // (nuevo) la M de un acierto que escribe la imagen (limpieza) se hace antes de draws ya grabadas
+	MAnticipada,     // (nuevo) la M de un acierto que escribe la imagen (limpieza) se hace antes de draws ya grabadas
+	OrdenGanchos,    // (5-1b) los ganchos de observacion del segmento, en otro orden
+	DatoGanchoMal    // (5-1b) el traductor captura para el gancho el dato de otra draw
 };
 
 struct Elem {
-	enum Tipo : uint8_t { Draw, EscribeCpu, Marca, Modo, Especial } tipo = Draw;
+	enum Tipo : uint8_t { Draw, EscribeCpu, Marca, Modo, Especial, Flip } tipo = Draw;
+	uint64_t vs_hash = 0; // (5-1b: lo que leen los ganchos de observacion)
 	uint32_t                            k = 0; // EscribeCpu: bufer; Marca/Modo: imagen
 	std::vector<std::pair<uint8_t, uint8_t>> imgs; // (clave, uso)
 	std::vector<uint8_t>                bufs, lect;
@@ -91,6 +94,20 @@ struct Mundo {
 	uint64_t              vista_liberada_exec = 0;
 	std::atomic<uint64_t> vista_liberada_t {0};
 	bool                  con_versiones = true;
+	// (5-1b) Ganchos de observacion (FrameGen/SSR/camara...): leen la draw y su propio estado global (la camara del
+	// fotograma: la primera draw de G-buffer; el contador de flips). La secuencia de llamadas debe ser la del serial.
+	std::vector<uint64_t> ganchos;
+	uint64_t              flip = 0, cam = 0;
+	bool                  cam_valida = false;
+	void Gancho(size_t elem, const Elem& x, const std::vector<TexMt::VistaMt>& vs, uint64_t srt) {
+		uint64_t h = 0x9E3779B97F4A7C15ull ^ elem;
+		auto     mz = [&](uint64_t v) { h = (h ^ v) * 0x100000001b3ull; };
+		mz(x.vs_hash), mz(srt), mz(flip), mz(cam_valida ? cam : 0);
+		for (const auto& v: vs) mz(v.serial);
+		ganchos.push_back(h);
+		if (x.vs_hash % 3 == 0 && !cam_valida) cam = srt, cam_valida = true; // (OnDraw: la camara, una vez por fotograma)
+	}
+	static uint64_t Srt(size_t elem, const Elem& x) { return x.vs_hash * 31 + elem; }
 
 	Mundo() {
 		for (auto& e: cpu_epoca) e.store(1);
@@ -240,6 +257,7 @@ struct Mundo {
 		const uint64_t pid = x.pipe >= 0 ? Pipe(static_cast<uint32_t>(x.pipe)) : 0;
 		std::vector<int> lect;
 		for (uint8_t k: x.lect) lect.push_back(k % 3 == 0 ? 1000 + k : 2000 + k);
+		Gancho(elem, x, vs, Srt(elem, x)); // (el camino de siempre: en la draw)
 		Ejecuta(elem, x, vs, bs, pid, lect);
 	}
 	void EnOrden(size_t elem, const Elem& x) {
@@ -249,6 +267,7 @@ struct Mundo {
 				if (id_img[x.k].load(std::memory_order_relaxed) != 0) pendiente[x.k] = true;
 				break;
 			case Elem::Modo: CambiaModo(x.k); break;
+			case Elem::Flip: ++flip, cam_valida = false; break;
 			default: DrawSerial(elem, x); break;
 		}
 	}
@@ -316,6 +335,7 @@ struct Backend {
 	struct Grab {
 		size_t                       elem = 0;
 		Sondeo::PlanDraw<CacheT>     plan;
+		uint64_t                     srt = 0; // (5-1b: lo que el gancho leera, capturado en T)
 	};
 	struct Segmento {
 		TexMt::Seccion     sec;
@@ -366,6 +386,7 @@ struct Backend {
 				pet = {i, m};
 				return i;
 			}
+			g.srt = Mundo::Srt(err == Error::DatoGanchoMal && (i % 7) == 3 ? i + 1 : i, x);
 			c->grabadas.fetch_add(1, std::memory_order_relaxed);
 			s.draws.push_back(std::move(g)); // (fase 2, "grabar": solo con el plan)
 		}
@@ -395,6 +416,11 @@ struct Backend {
 	void EjecutaSeg(Segmento& s) {
 		if (s.hecho) return;
 		for (const auto& ef: s.layouts.Efectos()) w->layout_real[ef.serial] = ef.layout;
+		// (5-1b) Los ganchos de observacion de sus draws, en orden, antes de ejecutar el segmento.
+		if (err == Error::OrdenGanchos)
+			for (auto it = s.draws.rbegin(); it != s.draws.rend(); ++it) w->Gancho(it->elem, todos[it->elem], it->plan.vistas, it->srt);
+		else
+			for (const auto& g: s.draws) w->Gancho(g.elem, todos[g.elem], g.plan.vistas, g.srt);
 		for (const auto& g: s.draws) {
 			const Elem& x = todos[g.elem];
 			std::vector<std::pair<uint64_t, uint64_t>> bs;
@@ -476,6 +502,8 @@ std::vector<Elem> Genera(std::mt19937_64& r) {
 		else if (t < 9) x.tipo = Elem::Marca, x.k = r() % KI;
 		else if (t < 11) x.tipo = Elem::Modo, x.k = r() % KI;
 		else if (t < 12) x.tipo = Elem::Especial;
+		else if (t < 14) x.tipo = Elem::Flip;
+		x.vs_hash = r() % 64;
 		if (x.tipo == Elem::Draw || x.tipo == Elem::Especial) {
 			const uint32_t ni = r() % 4;
 			for (uint32_t i = 0; i < ni; ++i)
@@ -491,6 +519,7 @@ std::vector<Elem> Genera(std::mt19937_64& r) {
 }
 
 struct Total {
+	uint64_t dif_ganchos = 0;
 	uint64_t casos = 0, dif = 0, draws = 0, grabadas = 0, viejos = 0, liberada = 0, ver_dif = 0, verificados = 0;
 	uint64_t en_serie = 0, descartes = 0, cortes_orq = 0;
 	std::array<uint64_t, static_cast<size_t>(Trad::Motivo::Num)> cortes {};
@@ -543,6 +572,7 @@ void Caso(uint64_t semilla, bool multi, Error err, bool cpu_conc, Total& t) {
 	parar = true;
 	if (cpu.joinable()) cpu.join();
 	if (w.registro != ref.registro || w.registro_elem != ref.registro_elem) ++t.dif;
+	if (w.ganchos != ref.ganchos) ++t.dif, ++t.dif_ganchos;
 	++t.casos;
 	t.draws += ref.registro.size();
 	t.grabadas += c.grabadas.load();
@@ -564,6 +594,8 @@ const char* NombreErr(Error e) {
 		case Error::NoMiraSello: return "no revisa sellos (CPU concurrente)";
 		case Error::NoCortaFallo: return "sondeo no corta ante fallo de pipeline";
 		case Error::MAnticipada: return "M de un acierto que escribe, antes de draws del mismo secundario (nuevo)";
+		case Error::OrdenGanchos: return "ganchos de observacion en otro orden (5-1b)";
+		case Error::DatoGanchoMal: return "gancho con un dato capturado mal (5-1b)";
 		default: return "ninguno";
 	}
 }
@@ -609,16 +641,17 @@ int main(int argc, char** argv) {
 		}
 	// Controles: cada error metido a proposito tiene que dar diferencias (o datos viejos).
 	const Error errs[] = {Error::NoCortaLayout, Error::EjecutaEnUnir, Error::NoComparaVista, Error::NoMiraSello,
-	                      Error::NoCortaFallo, Error::MAnticipada};
+	                      Error::NoCortaFallo, Error::MAnticipada, Error::OrdenGanchos, Error::DatoGanchoMal};
 	for (Error er: errs) {
 		Total      t;
 		const bool conc = er == Error::NoMiraSello;
 		const uint64_t n = conc ? 600 : er == Error::NoComparaVista ? 4000 : 400;
 		for (uint64_t i = 0; i < n; ++i) Caso(99991ull + i, true, er, conc, t);
 		const bool detectado = t.dif != 0 || t.viejos != 0 || t.ver_dif != 0;
-		std::printf("CONTROL %s: %s (diferencias %llu de %llu casos, datos viejos %llu, verificador %llu)\n", NombreErr(er),
-		            detectado ? "DETECTADO" : "NO DETECTADO", (unsigned long long)t.dif, (unsigned long long)t.casos,
-		            (unsigned long long)t.viejos, (unsigned long long)t.ver_dif);
+		std::printf("CONTROL %s: %s (diferencias %llu de %llu casos, en ganchos %llu, datos viejos %llu, verificador %llu)\n",
+		            NombreErr(er), detectado ? "DETECTADO" : "NO DETECTADO", (unsigned long long)t.dif,
+		            (unsigned long long)t.casos, (unsigned long long)t.dif_ganchos, (unsigned long long)t.viejos,
+		            (unsigned long long)t.ver_dif);
 		ok = ok && detectado;
 	}
 	std::printf(ok ? "RESULTADO: OK\n" : "RESULTADO: FALLO\n");

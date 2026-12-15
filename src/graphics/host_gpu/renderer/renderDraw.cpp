@@ -46,6 +46,7 @@
 #include "local/sync-stats.h"
 #include "graphics/host_gpu/renderer/renderDraw.h"
 #include "graphics/host_gpu/renderer/rangosVertices.h" // (mt paso 5-1)
+#include "graphics/host_gpu/renderer/observacionDraw.h" // (mt paso 5-1b)
 #include "native/native-render.h" // (f5b: verified passes' targets, KYTY_NATIVE_PASSES)
 #include "live-trace-gpu.h"
 
@@ -1707,6 +1708,60 @@ static void BindStatsFrame(uint64_t frame) {
 
 #include "graphics/host_gpu/renderer/rnEscena.inc" // (ESCENA NATIVA, KYTY_ESCENA_NATIVA=2/3: recetas, grabador, ANTES)
 
+// (mt paso 5-1b) Los ganchos de observacion de una draw (grupo 1: FrameGen/SSR/sombras/sol RT/camara/agua), sacados sin
+// cambios de ExecutePreparedDraw. El camino de siempre los llama aqui con el estado de la draw, en el mismo sitio que antes;
+// el orquestador, en la materializacion, en el orden del juego y antes de ejecutar el segmento, con lo que capturo el
+// traductor (programas y recursos ya comparados en M) y los ids ya materializados. Ninguna funcion de FrameGen cambia.
+void ObservaDraw(const ObservacionDraw& o) {
+	const uint32_t color_count = static_cast<uint32_t>(o.colors.size());
+	if (o.vs->program != nullptr) FrameGen::NoteShader(o.vs->program->shader_hash, 'v');
+	if (o.ps_active && o.ps->program != nullptr)
+		FrameGen::NoteShader(o.ps->program->shader_hash, 'p');
+	if (o.ps_active && o.ps->program != nullptr && FrameGen::RtWaterIsWaterPs(o.ps->program->shader_hash))
+		FrameGen::RtWaterNoteNormalDraw(); // (KYTY_HWRT_WATER: a water draw the table path did not take: not captured)
+	if (FrameGen::ContactShadowsWanted() && o.vs->program != nullptr) {
+		const auto& info   = (*o.depth).desc.info;
+		const bool  target = (*o.depth).image_id && color_count == 0 && info.resources.layers >= 4 &&
+		                    info.extent.width == info.extent.height && info.extent.width >= 512;
+		FrameGen::OnShadowDraw(o.vs->program->shader_hash, o.vs->resources.flattened_srt,
+		                       target);
+		// (KYTY_RT_SUN: a sun cascade's draw: its layer and light matrix)
+		if (target && FrameGen::RtSunWanted())
+			FrameGen::OnSunCascadeDraw(o.vs->program->shader_hash, o.vs->resources.flattened_srt,
+			                           (*o.depth).desc.view_info.base_layer, info.data.address);
+	}
+	if (FrameGen::SsrWanted() && o.vs->program != nullptr) {
+		// (KYTY_SSR, read only: the camera for its up direction, and the G-buffer draws' color targets.)
+		const uint64_t vs_hash = o.vs->program->shader_hash;
+		FrameGen::OnSsrDraw(vs_hash, o.vs->resources.flattened_srt);
+		if (FrameGen::IsGbufferVertexShader(vs_hash) && color_count > 0) {
+			std::array<FrameGen::SsrTarget, RENDER_COLOR_ATTACHMENTS_MAX> targets {};
+			uint32_t                                                     n = 0;
+			for (uint32_t i = 0; i < color_count && i < RENDER_COLOR_ATTACHMENTS_MAX; ++i) {
+				const auto& color = o.colors[i];
+				auto&       t     = targets[n++];
+				const auto  ext   = color.Extent();
+				t.id      = color.image_id;
+				t.address = color.desc.info.data.address;
+				t.width   = ext.width;
+				t.height  = ext.height;
+				t.view    = color.desc.view_info;
+			}
+			FrameGen::OnSsrGbuffer(vs_hash,
+			                       o.ps_active && o.ps->program != nullptr
+			                           ? o.ps->program->shader_hash
+			                           : 0,
+			                       std::span<const FrameGen::SsrTarget>(targets.data(), n));
+		}
+	}
+	if (HwScene::Active() && o.vs->program != nullptr) // (KYTY_HWRT: the camera)
+		HwScene::NoteCamera(o.vs->program->shader_hash, o.vs->resources.flattened_srt);
+	if (FrameGen::Capturing() && o.vs->program != nullptr) {
+		FrameGen::OnDraw(o.vs->program->shader_hash,
+		                 o.vs->resources.flattened_srt);
+	}
+}
+
 bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buffer,
                                          const DrawCallInfo& draw, DrawRenderState& state,
                                          vk::PrimitiveTopology topology, const DrawEmitInfo& emit,
@@ -1756,52 +1811,8 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	if (FrameCapture::Active()) {
 		CaptureFrameDraw(buffer, draw, state, bindings.vertex, bindings.pixel);
 	}
-	if (state.vs_input_info.stage.program != nullptr) FrameGen::NoteShader(state.vs_input_info.stage.program->shader_hash, 'v');
-	if (state.ps_active && state.ps_input_info.stage.program != nullptr)
-		FrameGen::NoteShader(state.ps_input_info.stage.program->shader_hash, 'p');
-	if (state.ps_active && state.ps_input_info.stage.program != nullptr && FrameGen::RtWaterIsWaterPs(state.ps_input_info.stage.program->shader_hash))
-		FrameGen::RtWaterNoteNormalDraw(); // (KYTY_HWRT_WATER: a water draw the table path did not take: not captured)
-	if (FrameGen::ContactShadowsWanted() && state.vs_input_info.stage.program != nullptr) {
-		const auto& info   = state.depth_info.desc.info;
-		const bool  target = state.depth_info.image_id && state.color_count == 0 && info.resources.layers >= 4 &&
-		                    info.extent.width == info.extent.height && info.extent.width >= 512;
-		FrameGen::OnShadowDraw(state.vs_input_info.stage.program->shader_hash, state.vs_input_info.stage.resources.flattened_srt,
-		                       target);
-		// (KYTY_RT_SUN: a sun cascade's draw: its layer and light matrix)
-		if (target && FrameGen::RtSunWanted())
-			FrameGen::OnSunCascadeDraw(state.vs_input_info.stage.program->shader_hash, state.vs_input_info.stage.resources.flattened_srt,
-			                           state.depth_info.desc.view_info.base_layer, info.data.address);
-	}
-	if (FrameGen::SsrWanted() && state.vs_input_info.stage.program != nullptr) {
-		// (KYTY_SSR, read only: the camera for its up direction, and the G-buffer draws' color targets.)
-		const uint64_t vs_hash = state.vs_input_info.stage.program->shader_hash;
-		FrameGen::OnSsrDraw(vs_hash, state.vs_input_info.stage.resources.flattened_srt);
-		if (FrameGen::IsGbufferVertexShader(vs_hash) && state.color_count > 0) {
-			std::array<FrameGen::SsrTarget, RENDER_COLOR_ATTACHMENTS_MAX> targets {};
-			uint32_t                                                     n = 0;
-			for (uint32_t i = 0; i < state.color_count && i < RENDER_COLOR_ATTACHMENTS_MAX; ++i) {
-				const auto& color = state.color_info[i];
-				auto&       t     = targets[n++];
-				const auto  ext   = color.Extent();
-				t.id      = color.image_id;
-				t.address = color.desc.info.data.address;
-				t.width   = ext.width;
-				t.height  = ext.height;
-				t.view    = color.desc.view_info;
-			}
-			FrameGen::OnSsrGbuffer(vs_hash,
-			                       state.ps_active && state.ps_input_info.stage.program != nullptr
-			                           ? state.ps_input_info.stage.program->shader_hash
-			                           : 0,
-			                       std::span<const FrameGen::SsrTarget>(targets.data(), n));
-		}
-	}
-	if (HwScene::Active() && state.vs_input_info.stage.program != nullptr) // (KYTY_HWRT: the camera)
-		HwScene::NoteCamera(state.vs_input_info.stage.program->shader_hash, state.vs_input_info.stage.resources.flattened_srt);
-	if (FrameGen::Capturing() && state.vs_input_info.stage.program != nullptr) {
-		FrameGen::OnDraw(state.vs_input_info.stage.program->shader_hash,
-		                 state.vs_input_info.stage.resources.flattened_srt);
-	}
+	ObservaDraw({&state.vs_input_info.stage, state.ps_active, &state.ps_input_info.stage,
+	             std::span<const RenderColorInfo> {state.color_info, state.color_count}, &state.depth_info}); // (mt 5-1b)
 	if (XprCapture::g_state.pending) {
 		CaptureXprTargets(state, bindings);
 	}
