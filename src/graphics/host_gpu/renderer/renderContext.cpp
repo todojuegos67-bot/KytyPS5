@@ -489,16 +489,18 @@ void RenderContext::BufSingleRestore(uint64_t vaddr, uint64_t size, BufSingle::K
 	if (!BufSingle::Overlaps(vaddr, size)) {
 		return;
 	}
-	if (GuestGpu::IsGpuThread() || HoldsRenderer()) {
-		m_buffer_cache.BufSingleRestoreRange(vaddr, size, kind);
-		return;
-	}
+	// A command-processor thread in an off-lock window (a read delegate, possibly the GPU thread itself) takes the
+	// renderer back first, as HandleFault does; then the GPU thread or a holder of the renderer restores at once.
 	if (RendererReleased()) {
-		// An off-lock command-processor window: the renderer back for the restore, as HandleFault does.
 		const ReacquireScope reacquire(*this);
 		m_buffer_cache.BufSingleRestoreRange(vaddr, size, kind);
 		return;
 	}
+	if (GuestGpu::IsGpuThread() || HoldsRenderer()) {
+		m_buffer_cache.BufSingleRestoreRange(vaddr, size, kind);
+		return;
+	}
+	// Any other thread (DrawPrepScanner, game threads): through the GPU thread, which never waits for them.
 	GetGpu().SendCommandSync([this, vaddr, size, kind] { m_buffer_cache.BufSingleRestoreRange(vaddr, size, kind); });
 }
 
