@@ -47,6 +47,7 @@
 #include "graphics/host_gpu/renderer/renderDraw.h"
 #include "graphics/host_gpu/renderer/rangosVertices.h" // (mt paso 5-1)
 #include "graphics/host_gpu/renderer/observacionDraw.h" // (mt paso 5-1b)
+#include "graphics/host_gpu/renderer/topologiaDraw.h"   // (mt paso 5-1b)
 #include "native/native-render.h" // (f5b: verified passes' targets, KYTY_NATIVE_PASSES)
 #include "live-trace-gpu.h"
 
@@ -1280,92 +1281,7 @@ static void SetDrawDebugPhase(CommandBuffer& buffer, uint64_t submit_id, const D
 	                    draw.instance_count, draw.first_instance);
 }
 
-static bool GetDrawTopology(const HW::UserConfig& ucfg, bool auto_draw,
-                            vk::PrimitiveTopology& topology) {
-
-	topology = vk::PrimitiveTopology::ePointList;
-
-	switch (ucfg.GetPrimType()) {
-		case Prospero::PrimitiveType::kNone: return false;
-		case Prospero::PrimitiveType::kPointList:
-			topology = vk::PrimitiveTopology::ePointList;
-			break;
-		case Prospero::PrimitiveType::kLineList: topology = vk::PrimitiveTopology::eLineList; break;
-		case Prospero::PrimitiveType::kLineStrip:
-			topology = vk::PrimitiveTopology::eLineStrip;
-			break;
-		case Prospero::PrimitiveType::kTriList:
-			topology = vk::PrimitiveTopology::eTriangleList;
-			break;
-		case Prospero::PrimitiveType::kTriFan:
-			topology = vk::PrimitiveTopology::eTriangleFan;
-			break;
-		case Prospero::PrimitiveType::kTriStrip:
-			topology = vk::PrimitiveTopology::eTriangleStrip;
-			break;
-		case Prospero::PrimitiveType::kRectList:
-			topology = vk::PrimitiveTopology::ePatchList;
-			break;
-		case Prospero::PrimitiveType::kRectListLegacy:
-			if (!auto_draw) {
-				EXIT("unknown primitive type: %u\n", static_cast<uint32_t>(ucfg.GetPrimType()));
-			}
-			topology = vk::PrimitiveTopology::eTriangleStrip;
-			break;
-		case Prospero::PrimitiveType::kQuadListLegacy:
-			topology = vk::PrimitiveTopology::eTriangleFan;
-			break;
-		default: {
-			static std::atomic_bool logged = false;
-			if (!logged.exchange(true, std::memory_order_relaxed)) {
-				std::printf("Skipping draw with unknown primitive type: %u\n",
-				            static_cast<uint32_t>(ucfg.GetPrimType()));
-			}
-			return false;
-		}
-	}
-
-	return true;
-}
-
-static bool ResolvePrimitiveRestart(const CommandBuffer& buffer,
-                                    const DrawIndexBufferSource& source) {
-	const auto control = buffer.GetUserConfig().GetPrimitiveResetControl();
-	EXIT_NOT_IMPLEMENTED((control & ~0x3u) != 0);
-	if ((control & 0x1u) == 0) {
-		return false;
-	}
-	switch (buffer.GetUserConfig().GetPrimType()) {
-		case Prospero::PrimitiveType::kLineStrip:
-		case Prospero::PrimitiveType::kTriFan:
-		case Prospero::PrimitiveType::kTriStrip: break;
-		default: return false;
-	}
-
-	const auto element_size = source.guest_element_size;
-	const auto index_mask   = UINT32_MAX >> ((4 - element_size) * 8);
-	const auto reset_index  = buffer.GetRegisters().GetPrimitiveResetIndex();
-	if ((control & 0x2u) != 0 && (reset_index & ~index_mask) != 0) {
-		return false;
-	}
-	const auto restart_index = reset_index & index_mask;
-	if (restart_index == index_mask) {
-		// Use native restart; the 8-bit path widens its marker to 0xffff.
-		return true;
-	}
-
-	// A game can set a custom reset value without using it in the index buffer.
-	// Keep restart off in that case; fail if we actually find the value.
-	// Scan before preparing draw resources: readback can restart the command buffer.
-	EXIT_NOT_IMPLEMENTED(source.address == 0);
-	const auto* indices = reinterpret_cast<const uint8_t*>(source.address);
-	for (uint64_t offset = 0; offset < source.size; offset += element_size) {
-		uint32_t index = 0;
-		std::memcpy(&index, indices + offset, element_size);
-		EXIT_NOT_IMPLEMENTED(index == restart_index);
-	}
-	return false;
-}
+// (GetDrawTopology / ResolvePrimitiveRestart: en topologiaDraw.h, mt paso 5-1b)
 
 bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCallInfo& draw,
                                             uint32_t            render_target_slice_offset,
@@ -2454,7 +2370,7 @@ bool RenderExecutor::TryDrawIndexRun(uint64_t submit_id, CommandBuffer& buffer,
 	    !DrawHasValidVertexShader(buffer.GetShaders()))
 		return false;
 	DrawIndexRun run;
-	if (!BuildDrawIndexRun(draws, run) || ResolvePrimitiveRestart(buffer, run.indices))
+	if (!BuildDrawIndexRun(draws, run) || ResolvePrimitiveRestart(buffer.GetUserConfig(), buffer.GetRegisters(), run.indices))
 		return false;
 	if (!m_context.GetGpuResources().IsMapped(run.indices.address, run.indices.size)) return false;
 	m_context.GetCommandScheduler().PopPendingOperations();
@@ -2857,7 +2773,7 @@ bool RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 		default: EXIT("unknown index_type_and_size: %u\n", args.index_type_and_size);
 	}
 	index_source.size = static_cast<uint64_t>(args.index_count) * index_source.guest_element_size;
-	const bool primitive_restart = ResolvePrimitiveRestart(buffer, index_source);
+	const bool primitive_restart = ResolvePrimitiveRestart(buffer.GetUserConfig(), buffer.GetRegisters(), index_source);
 
 	std::vector<uint16_t> expanded_indices;
 	if (index_source.guest_element_size == 1) {
