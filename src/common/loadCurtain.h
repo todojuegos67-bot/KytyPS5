@@ -21,8 +21,9 @@
 // - Se abre en el primer fotograma 3D tras una racha 2D con 4 fotogramas de mas de 100 ms, o con
 //   8 fotogramas y 512 MB de texturas creadas. Un menu de pausa (2D, rapido, sin texturas nuevas) no
 //   la abre; un tiron de juego (3D) tampoco.
-// - Se cierra con 3 fotogramas 3D retenidos y 4 rondas de feedback seguidas sin claves pendientes ni
-//   rafaga (1 clave nueva o ninguna), o a los KYTY_LOAD_CURTAIN_MS (por defecto 30000).
+// - Se cierra con 3 fotogramas 3D retenidos y 8 fotogramas seguidos con rondas sin claves pendientes ni
+//   rafaga (2 claves nuevas como mucho), o a los KYTY_LOAD_CURTAIN_MS (por defecto 30000).
+// Mientras esta puesta, el recorte de VRAM libera hasta 1024 MB/s (textureCache.cpp).
 // Sin el contador de dibujos (KYTY_FLOOR_LOG=0) todo cuenta como 2D y nunca se abre.
 namespace Common::LoadCurtain {
 
@@ -51,14 +52,23 @@ inline State& Get() {
 }
 
 // Hilo de la GPU, tras cada ronda de feedback mientras la cortina esta puesta.
-inline void NoteRound(uint64_t left, uint64_t new_keys) {
+// Cuenta como mucho una ronda tranquila por fotograma presentado (hasta 4 rondas por fotograma:
+// lo resuelto en una se publica en el siguiente).
+inline void NoteRound(uint64_t frame, uint64_t left, uint64_t new_keys, uint64_t bytes) {
 	auto& s = Get();
 	if (!s.holding.load(std::memory_order_relaxed)) {
 		return;
 	}
-	if (left == 0 && new_keys <= 1u) {
-		s.calm.fetch_add(1, std::memory_order_acq_rel);
+	static uint64_t calm_frame = UINT64_MAX;
+	// Ronda tranquila: nada pendiente, 2 claves nuevas como mucho y 32 MB subidos como mucho (el fotograma
+	// en que se quita la cortina no carga mas de lo que sube el juego normal).
+	if (left == 0 && new_keys <= 2u && bytes <= (32ull << 20u)) {
+		if (frame != calm_frame) {
+			calm_frame = frame;
+			s.calm.fetch_add(1, std::memory_order_acq_rel);
+		}
 	} else {
+		calm_frame = UINT64_MAX;
 		s.calm.store(0, std::memory_order_release);
 	}
 }
@@ -112,7 +122,7 @@ inline bool OnFlip() {
 	}
 	held3d += d >= 400u ? 1u : 0u;
 	const auto held_ms = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now - hold_start).count());
-	const bool ready   = held3d >= 3u && s.calm.load(std::memory_order_acquire) >= 4u;
+	const bool ready   = held3d >= 3u && s.calm.load(std::memory_order_acquire) >= 8u;
 	if (ready || held_ms > limit_ms) {
 		s.holding.store(false, std::memory_order_release);
 		s.last_ms.store(held_ms, std::memory_order_relaxed);

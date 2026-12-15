@@ -1,3 +1,4 @@
+#include "common/loadCurtain.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/cache/padIcons.h"
 namespace PadIcons = ::Kyty::Graphics::PadIcons;
@@ -3191,6 +3192,10 @@ uint64_t TrimBytesPerSecond() {
 	static const uint64_t v = EnvMb("KYTY_VRAM_TRIM_MB_PER_S", 256);
 	return v;
 }
+uint64_t CurtainTrimBytesPerSecond() {
+	static const uint64_t v = EnvMb("KYTY_LOAD_CURTAIN_TRIM_MB_PER_S", 1024);
+	return v;
+}
 bool TrimUsesMarks() {
 	static const bool v = Libs::Graphics::VramHysteresis() && std::getenv("KYTY_VRAM_TRIM_PERCENT") == nullptr;
 	return v;
@@ -3271,7 +3276,11 @@ void TextureCache::RunGarbageCollector() {
 		m_trim_freed_second = 0;
 	}
 	if (trim_excess != 0 && shared_shortfall == 0 && TrimUsesMarks() &&
-	    m_trim_freed_second >= TrimBytesPerSecond()) {
+	    m_trim_freed_second >= (Common::LoadCurtain::Enabled() && Common::LoadCurtain::Holding()
+	                                 // KYTY_LOAD_CURTAIN: con la imagen de carga retenida no hay fotogramas que proteger:
+	                                 // el recorte libera hasta KYTY_LOAD_CURTAIN_TRIM_MB_PER_S (1024) para hacer sitio.
+	                                 ? std::max(TrimBytesPerSecond(), CurtainTrimBytesPerSecond())
+	                                 : TrimBytesPerSecond())) {
 		trim_excess = 0; // v1a4165: this second's trim allowance is spent
 	}
 	if (trim_excess != 0 && shared_shortfall == 0 && now_steady < m_trim_backoff_until) {
