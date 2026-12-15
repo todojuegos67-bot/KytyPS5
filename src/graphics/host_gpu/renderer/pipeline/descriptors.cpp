@@ -67,6 +67,7 @@
 #include <vector>
 #include <vulkan/vulkan_format_traits.hpp>
 #include <xxhash.h>
+#include "graphics/host_gpu/renderer/blackBox.h"
 
 #ifdef min
 #undef min
@@ -1709,6 +1710,8 @@ bool RenderExecutor::ResolveBindlessKey(BindlessTable::Heap& heap, uint32_t key)
 	auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(value);
 	if (!BindlessCompatible(descriptor, heap.binding)) {
 		LogBindlessKey(heap, key, "incompatible", &descriptor);
+		BlackBox::NoteBindless(true, key, heap.binding, static_cast<uint32_t>(descriptor.Format()), // KYTY_CAJA_NEGRA
+		                       static_cast<uint32_t>(descriptor.Width5()) + 1u, static_cast<uint32_t>(descriptor.Height5()) + 1u);
 		if (BindlessStatsEnabled()) {
 			if (descriptor.IsNull()) {
 				BindlessStat(StatNullDesc);
@@ -3125,6 +3128,10 @@ void RenderExecutor::ResolveBindlessRequests() {
 		const auto key = w.key;
 		if (heap.settled[key] != 0) {
 			continue;
+		}
+		if (BlackBox::On()) { // KYTY_CAJA_NEGRA: se muestreo el hueco de reserva
+			BlackBox::NoteBindless(false, key, heap.binding, static_cast<uint32_t>(w.desc.Format()),
+			                       static_cast<uint32_t>(w.desc.Width5()) + 1u, static_cast<uint32_t>(w.desc.Height5()) + 1u);
 		}
 		if (pending_stats) {
 			ps.sampled++;

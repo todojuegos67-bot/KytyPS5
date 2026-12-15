@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/upscaler/dlssg.h"
 #include "graphics/host_gpu/renderer/fsr3FrameGen.h"
 #include "graphics/host_gpu/renderer/pickShader.h"
+#include "graphics/host_gpu/renderer/blackBox.h"
 #include "graphics/presentation/window.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderPrecompileProgress.h"
 
@@ -283,6 +284,12 @@ static void GameEventKeyboard(const EventKeyboard& key) {
 						fx = fy = 0.5f;
 					}
 					Libs::Graphics::PickShader::Request(fx, fy);
+				}
+				break;
+			case SDLK_F10:
+				// KYTY_CAJA_NEGRA=1: "lo acabo de ver": vuelca los ultimos ~3 s de la caja negra.
+				if (!key.repeat && Libs::Graphics::BlackBox::On()) {
+					Libs::Graphics::BlackBox::RequestDump();
 				}
 				break;
 			case SDLK_F8:

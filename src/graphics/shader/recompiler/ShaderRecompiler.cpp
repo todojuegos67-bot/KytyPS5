@@ -34,6 +34,7 @@
 #include <set>
 #include <span>
 #include <utility>
+#include "graphics/host_gpu/renderer/blackBox.h"
 
 namespace Libs::Graphics::ShaderRecompiler {
 
@@ -64,6 +65,7 @@ void DumpGaveUpCode(const CompileOptions& options, std::span<const uint32_t> cod
 void ReportGaveUp(const CompileOptions& options, Profiler::Phases& phases, const char* reason) {
 	phases.Color(Profiler::MessageFailure);
 	Profiler::Add(Profiler::Counter::ShadersGaveUp);
+	Libs::Graphics::BlackBox::NoteShader("gave-up", options.shader_hash); // KYTY_CAJA_NEGRA
 	Profiler::Message(Profiler::MessageFailure, "Shader gave up: %s 0x%016" PRIx64 ": %s",
 	                  StageName(options.stage), options.shader_hash, reason);
 	// Also to stderr (first 256): a shader that gives up skips its draws or dispatches for good.
@@ -99,6 +101,7 @@ const char* StageName(ShaderType stage) {
 }
 
 void LogDispatcherFallback(const CompileOptions& options, const CFG::Graph& cfg, const char* phase) {
+	Libs::Graphics::BlackBox::NoteShader("fallback", options.shader_hash); // KYTY_CAJA_NEGRA
 	// Also to stderr (first 256): a dispatcher shader stops after a bounded number of block
 	// transitions (KYTY_DISPATCHER_MAX_TRANSITIONS), which can cut long per-pixel loops short.
 	static std::atomic<uint32_t> reported {0};

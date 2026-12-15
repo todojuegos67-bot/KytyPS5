@@ -25,6 +25,9 @@
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/presentRt.h"
 #include "graphics/host_gpu/renderer/sync.h"
+#include "graphics/host_gpu/renderer/blackBox.h"
+#include "graphics/presentation/window/glitchCore.h"
+namespace GlitchCore = Kyty::GlitchCore;
 
 // A private copy for the frame dump (libPngEnc.cpp has its own, without file output).
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -37,6 +40,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cinttypes>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -773,6 +781,340 @@ private:
 	std::array<Slot, Slots>  m_slots {};
 };
 
+// KYTY_DETECTOR_GLITCH=1 (diagnostico, apagado por defecto): cada fotograma presentado se reduce a
+// 320x180 (blit lineal en la GPU) y se copia a un bufer del host (anillo de 4, se lee cuando su
+// present termino, nunca se espera). Un hilo aparte (no el de presentacion) juzga con GlitchCore el
+// fotograma anterior (colores de reserva, planos anomalos, rayas, negro/blanco de un fotograma, NaN
+// negro, parpadeo de ida y vuelta). Al detectar: linea [glitch] con tipo y rectangulo, las imagenes
+// reducidas n-2, n-1, n en glitch/g-<flip>-<tipo>-{a,b,c}.bmp (170 KB cada una) y, si
+// KYTY_CAJA_NEGRA=1 tambien esta, glitch/g-<flip>-<tipo>-caja.txt con los eventos de la caja negra
+// de ese flip y los 3 anteriores (primero los que cruzan el rectangulo). Maximo KYTY_DETECTOR_GLITCH_MIN
+// capturas por minuto (6 por defecto). Tambien se crea solo con KYTY_CAJA_NEGRA (sin juzgar nada)
+// para que F10 guarde las ultimas 8 imagenes reducidas junto al volcado.
+class GlitchProbe final {
+public:
+	static constexpr uint32_t Width = GlitchCore::Width, Height = GlitchCore::Height, Slots = 4,
+	                          History = 8;
+
+	static std::unique_ptr<GlitchProbe> FromEnvironment(GraphicContext& graphics) {
+		const char* value  = std::getenv("KYTY_DETECTOR_GLITCH");
+		const bool  detect = value != nullptr && value[0] == '1';
+		if (!detect && !BlackBox::On()) {
+			return nullptr;
+		}
+		uint32_t    per_minute = 6;
+		const char* limit      = std::getenv("KYTY_DETECTOR_GLITCH_MIN");
+		if (limit != nullptr && std::atoi(limit) > 0) per_minute = static_cast<uint32_t>(std::atoi(limit));
+		if (detect) {
+			std::error_code ec;
+			std::filesystem::create_directories("glitch", ec);
+			std::fprintf(stderr, "[glitch] detector activo: imagen reducida %ux%u, maximo %u capturas/min en glitch/%s\n",
+			             Width, Height, per_minute, BlackBox::On() ? " (cruzado con la caja negra)" : "");
+		}
+		return std::make_unique<GlitchProbe>(graphics, detect, per_minute);
+	}
+
+	GlitchProbe(GraphicContext& graphics, bool detect, uint32_t per_minute)
+	    : m_graphics(graphics), m_detect(detect), m_per_minute(per_minute),
+	      m_start(std::chrono::steady_clock::now()) {
+		vk::ImageCreateInfo create {};
+		create.sType         = vk::StructureType::eImageCreateInfo;
+		create.imageType     = vk::ImageType::e2D;
+		create.extent        = vk::Extent3D {Width, Height, 1};
+		create.mipLevels     = 1;
+		create.arrayLayers   = 1;
+		create.format        = vk::Format::eR8G8B8A8Unorm;
+		create.tiling        = vk::ImageTiling::eOptimal;
+		create.initialLayout = vk::ImageLayout::eUndefined;
+		create.usage = vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst;
+		create.sharingMode = vk::SharingMode::eExclusive;
+		create.samples     = vk::SampleCountFlagBits::e1;
+		if (!m_graphics.CreateImage(create, m_image)) {
+			EXIT("failed to allocate the glitch probe image\n");
+		}
+		for (auto& slot: m_slots) {
+			vk::BufferCreateInfo buffer {};
+			buffer.size  = static_cast<vk::DeviceSize>(Width) * Height * 4u;
+			buffer.usage = vk::BufferUsageFlagBits::eTransferDst;
+			VmaAllocationCreateInfo allocate {};
+			allocate.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+			allocate.flags =
+			    VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+			VmaAllocationInfo info {};
+			const auto        raw = static_cast<VkBufferCreateInfo>(buffer);
+			RequireVulkanSuccess(static_cast<vk::Result>(vmaCreateBuffer(
+			                         m_graphics.allocator, &raw, &allocate, &slot.buffer,
+			                         &slot.allocation, &info)),
+			                     "allocate glitch probe buffer");
+			slot.mapped = info.pMappedData;
+		}
+		for (auto& h: m_history) h.rgba.resize(static_cast<size_t>(Width) * Height * 4u);
+		for (uint32_t i = 0; i < 6; i++) m_free.emplace_back(static_cast<size_t>(Width) * Height * 4u);
+		m_dumps_seen = BlackBox::DumpGeneration();
+		m_worker     = std::thread([this] { Worker(); });
+	}
+	~GlitchProbe() {
+		{
+			std::lock_guard lock(m_mutex);
+			m_stop = true;
+		}
+		m_cv.notify_one();
+		if (m_worker.joinable()) m_worker.join();
+		m_graphics.DeleteImage(m_image);
+		for (auto& slot: m_slots) {
+			vmaDestroyBuffer(m_graphics.allocator, slot.buffer, slot.allocation);
+		}
+		if (m_detect) {
+			std::fprintf(stderr, "[glitch] final: %" PRIu64 " fotogramas juzgados, %" PRIu64
+			             " con glitch, %" PRIu64 " capturas guardadas (%" PRIu64 " sobre el limite), %" PRIu64
+			             " sin analizar (analisis atrasado)\n",
+			             m_judged, m_found, m_saved, m_limited, m_dropped);
+		}
+	}
+	KYTY_CLASS_NO_COPY(GlitchProbe);
+
+	int Record(CommandScheduler& scheduler, vk::CommandBuffer command, Presenter::Frame& source,
+	           uint64_t presented) {
+		Harvest(scheduler);
+		int free = -1;
+		for (uint32_t i = 0; i < Slots; i++) {
+			if (!m_slots[i].busy) {
+				free = static_cast<int>(i);
+				break;
+			}
+		}
+		if (free < 0) {
+			return -1;
+		}
+		auto&                  slot = m_slots[static_cast<size_t>(free)];
+		vk::ImageMemoryBarrier to_transfer {};
+		to_transfer.sType               = vk::StructureType::eImageMemoryBarrier;
+		to_transfer.srcAccessMask       = vk::AccessFlagBits::eTransferRead;
+		to_transfer.dstAccessMask       = vk::AccessFlagBits::eTransferWrite;
+		to_transfer.oldLayout           = vk::ImageLayout::eUndefined;
+		to_transfer.newLayout           = vk::ImageLayout::eTransferDstOptimal;
+		to_transfer.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		to_transfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		to_transfer.image               = m_image.image;
+		to_transfer.subresourceRange    = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+		command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+		                        vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlags {}, 0,
+		                        nullptr, 0, nullptr, 1, &to_transfer);
+		vk::ImageBlit region {};
+		region.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+		region.srcOffsets[1]  = vk::Offset3D {static_cast<int>(source.image.extent.width),
+                                             static_cast<int>(source.image.extent.height), 1};
+		region.dstSubresource = region.srcSubresource;
+		region.dstOffsets[1]  = vk::Offset3D {static_cast<int>(Width), static_cast<int>(Height), 1};
+		command.blitImage(source.image.image, vk::ImageLayout::eTransferSrcOptimal, m_image.image,
+		                  vk::ImageLayout::eTransferDstOptimal, 1, &region, vk::Filter::eLinear);
+		auto to_source          = to_transfer;
+		to_source.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+		to_source.dstAccessMask = vk::AccessFlagBits::eTransferRead;
+		to_source.oldLayout     = vk::ImageLayout::eTransferDstOptimal;
+		to_source.newLayout     = vk::ImageLayout::eTransferSrcOptimal;
+		command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+		                        vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlags {}, 0,
+		                        nullptr, 0, nullptr, 1, &to_source);
+		vk::BufferImageCopy copy {};
+		copy.imageSubresource = region.srcSubresource;
+		copy.imageExtent      = vk::Extent3D {Width, Height, 1};
+		command.copyImageToBuffer(m_image.image, vk::ImageLayout::eTransferSrcOptimal,
+		                          vk::Buffer(slot.buffer), 1, &copy);
+		vk::BufferMemoryBarrier to_host {};
+		to_host.sType               = vk::StructureType::eBufferMemoryBarrier;
+		to_host.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
+		to_host.dstAccessMask       = vk::AccessFlagBits::eHostRead;
+		to_host.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		to_host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		to_host.buffer              = vk::Buffer(slot.buffer);
+		to_host.size                = VK_WHOLE_SIZE;
+		command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+		                        vk::PipelineStageFlagBits::eHost, vk::DependencyFlags {}, 0, nullptr,
+		                        1, &to_host, 0, nullptr);
+		slot.busy       = true;
+		slot.presented  = presented;
+		slot.guest_flip = source.guest_flip;
+		slot.tick       = 0;
+		return free;
+	}
+	void SetTick(int slot, uint64_t tick) {
+		if (slot >= 0) {
+			m_slots[static_cast<size_t>(slot)].tick = tick;
+		}
+	}
+
+private:
+	struct Slot {
+		VkBuffer      buffer     = VK_NULL_HANDLE;
+		VmaAllocation allocation = nullptr;
+		void*         mapped     = nullptr;
+		bool          busy       = false;
+		uint64_t      tick       = 0;
+		uint64_t      presented  = 0;
+		uint64_t      guest_flip = 0;
+	};
+	struct Shot {
+		std::vector<uint8_t>   rgba;
+		GlitchCore::FrameStats stats;
+		uint64_t               presented  = 0;
+		uint64_t               guest_flip = 0;
+	};
+
+	// Los huecos terminados, en orden de presentacion: copia (230 KB) y a la cola del hilo de
+	// analisis. El hilo de presentacion no mide ni escribe nada.
+	void Harvest(CommandScheduler& scheduler) {
+		for (;;) {
+			Slot* next = nullptr;
+			for (auto& slot: m_slots) {
+				if (slot.busy && slot.tick != 0 && scheduler.IsFree(slot.tick) &&
+				    (next == nullptr || slot.presented < next->presented)) {
+					next = &slot;
+				}
+			}
+			if (next == nullptr) break;
+			(void)vmaInvalidateAllocation(m_graphics.allocator, next->allocation, 0, VK_WHOLE_SIZE);
+			{
+				std::lock_guard lock(m_mutex);
+				if (m_free.empty()) {
+					m_dropped++; // el analisis va atrasado: se salta (el siguiente no se compara con este)
+				} else {
+					auto buffer = std::move(m_free.back());
+					m_free.pop_back();
+					std::memcpy(buffer.data(), next->mapped, buffer.size());
+					m_queue.push_back({std::move(buffer), next->presented, next->guest_flip});
+				}
+			}
+			m_cv.notify_one();
+			next->busy = false;
+		}
+	}
+
+	void Worker() {
+		for (;;) {
+			Queued q;
+			{
+				std::unique_lock lock(m_mutex);
+				m_cv.wait_for(lock, std::chrono::milliseconds(100), [&] { return m_stop || !m_queue.empty(); });
+				if (m_stop && m_queue.empty()) return;
+				if (m_queue.empty()) {
+					lock.unlock();
+					CheckDump();
+					continue;
+				}
+				q = std::move(m_queue.front());
+				m_queue.pop_front();
+			}
+			if (m_count > 0 && q.presented != m_history[(m_count - 1u) % History].presented + 1u) {
+				m_run = 0; // hueco: n-2, n-1, n deben ser seguidos
+			}
+			Shot& shot = m_history[m_count % History];
+			std::swap(shot.rgba, q.rgba);
+			shot.presented   = q.presented;
+			shot.guest_flip  = q.guest_flip;
+			shot.stats.valid = false;
+			if (m_detect) GlitchCore::Measure(shot.rgba.data(), shot.stats);
+			m_count++;
+			m_run++;
+			{
+				std::lock_guard lock(m_mutex);
+				m_free.push_back(std::move(q.rgba));
+			}
+			if (m_detect && m_run >= 3) Judge();
+			CheckDump();
+		}
+	}
+
+	void CheckDump() {
+		const uint32_t dumps = BlackBox::DumpGeneration();
+		if (dumps != m_dumps_seen) {
+			m_dumps_seen = dumps;
+			const std::string base = BlackBox::LastDumpBase();
+			for (uint32_t k = 0; k < History && k < m_count; k++) {
+				const Shot& s = m_history[(m_count - 1u - k) % History];
+				WriteBmp(base + "-img" + std::to_string(k) + "-f" + std::to_string(s.guest_flip) + ".bmp", s);
+			}
+		}
+	}
+
+	void Judge() {
+		const Shot& prev = m_history[(m_count - 3u) % History];
+		const Shot& mid  = m_history[(m_count - 2u) % History];
+		const Shot& next = m_history[(m_count - 1u) % History];
+		m_judged++;
+		const auto r = GlitchCore::Judge(prev.stats, mid.stats, next.stats);
+		if (r.kinds == 0) return;
+		m_found++;
+		const auto now_min = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::minutes>(
+		                                               std::chrono::steady_clock::now() - m_start)
+		                                               .count());
+		if (now_min != m_minute) {
+			m_minute       = now_min;
+			m_minute_saved = 0;
+		}
+		std::string kinds;
+		for (uint32_t k = 1; k <= GlitchCore::KindFlicker; k <<= 1u) {
+			if ((r.kinds & k) != 0) kinds += std::string(kinds.empty() ? "" : "+") + GlitchCore::KindName(k);
+		}
+		const auto     cw = static_cast<double>(GlitchCore::CellsX), ch = static_cast<double>(GlitchCore::CellsY);
+		const double   fx0 = r.x0 / cw, fy0 = r.y0 / ch, fx1 = (r.x1 + 1u) / cw, fy1 = (r.y1 + 1u) / ch;
+		if (m_minute_saved >= m_per_minute) {
+			m_limited++;
+			return;
+		}
+		m_minute_saved++;
+		m_saved++;
+		char base[96];
+		std::snprintf(base, sizeof(base), "glitch/g-%06" PRIu64 "-%s", mid.guest_flip, kinds.c_str());
+		uint32_t crossed = 0;
+		if (BlackBox::On()) {
+			const auto q = [](double v) { return static_cast<uint16_t>(std::clamp(v, 0.0, 1.0) * 65535.0); };
+			crossed = BlackBox::DumpForGlitch((std::string(base) + "-caja.txt").c_str(),
+			                                  mid.guest_flip > 3 ? mid.guest_flip - 3 : 0, mid.guest_flip,
+			                                  q(fx0), q(fy0), q(fx1), q(fy1));
+		}
+		WriteBmp(std::string(base) + "-a-antes.bmp", prev);
+		WriteBmp(std::string(base) + "-b-glitch.bmp", mid);
+		WriteBmp(std::string(base) + "-c-despues.bmp", next);
+		std::fprintf(stderr, "[glitch] flip=%" PRIu64 " presentado=%" PRIu64 " %s rect=%.2f,%.2f-%.2f,%.2f celdas=%u%s -> %s-*\n",
+		             mid.guest_flip, mid.presented, kinds.c_str(), fx0, fy0, fx1, fy1, r.cells,
+		             BlackBox::On() ? (" eventos-caja-negra=" + std::to_string(crossed)).c_str() : "", base);
+	}
+
+	static void WriteBmp(const std::string& path, const Shot& s) {
+		std::vector<uint8_t> rgb(static_cast<size_t>(Width) * Height * 3u);
+		for (size_t p = 0; p < static_cast<size_t>(Width) * Height; p++) {
+			rgb[p * 3u + 0u] = s.rgba[p * 4u + 0u];
+			rgb[p * 3u + 1u] = s.rgba[p * 4u + 1u];
+			rgb[p * 3u + 2u] = s.rgba[p * 4u + 2u];
+		}
+		(void)stbi_write_bmp(path.c_str(), static_cast<int>(Width), static_cast<int>(Height), 3, rgb.data());
+	}
+
+	GraphicContext&                       m_graphics;
+	bool                                  m_detect     = false;
+	uint32_t                              m_per_minute = 6;
+	std::chrono::steady_clock::time_point m_start;
+	VulkanImage                           m_image;
+	std::array<Slot, Slots>               m_slots {};
+	std::array<Shot, History>             m_history {};
+	uint64_t                              m_count = 0, m_judged = 0, m_found = 0, m_saved = 0, m_limited = 0;
+	uint64_t                              m_minute = 0, m_minute_saved = 0;
+	uint32_t                              m_dumps_seen = 0;
+	struct Queued {
+		std::vector<uint8_t> rgba;
+		uint64_t             presented  = 0;
+		uint64_t             guest_flip = 0;
+	};
+	uint64_t                          m_run = 0, m_dropped = 0;
+	std::mutex                        m_mutex;
+	std::condition_variable           m_cv;
+	std::deque<Queued>                m_queue;
+	std::vector<std::vector<uint8_t>> m_free;
+	bool                              m_stop = false;
+	std::thread                       m_worker;
+};
+
 class Swapchain final {
 public:
 	enum class Status : uint8_t { Success, Recreate, SurfaceLost };
@@ -847,6 +1189,7 @@ struct Presenter::Impl {
 		frames.Initialize(swapchain.ImageCount(), swapchain.Format());
 		frame_dump  = FrameDump::FromEnvironment(owner.graphic_ctx);
 		frame_probe = FrameProbe::FromEnvironment(owner.graphic_ctx);
+		glitch_probe = GlitchProbe::FromEnvironment(owner.graphic_ctx); // KYTY_DETECTOR_GLITCH / KYTY_CAJA_NEGRA
 	}
 
 	void RecoverSwapchain(Swapchain::Status status) {
@@ -893,6 +1236,7 @@ struct Presenter::Impl {
 	// Declared last: destroyed first, while the device is still alive.
 	std::unique_ptr<FrameDump>  frame_dump;
 	std::unique_ptr<FrameProbe> frame_probe;
+	std::unique_ptr<GlitchProbe> glitch_probe;
 };
 
 void Swapchain::Create() {
@@ -1797,9 +2141,18 @@ void Presenter::Impl::Present(bool repeat) {
 				    present_scheduler, command.Handle(), *layers[0].frame,
 				    window.graphic_ctx.presented_frames.load(std::memory_order_relaxed));
 			}
+			int glitch_slot = -1;
+			if (glitch_probe != nullptr && layers[0].frame != nullptr) {
+				glitch_slot = glitch_probe->Record(
+				    present_scheduler, command.Handle(), *layers[0].frame,
+				    window.graphic_ctx.presented_frames.load(std::memory_order_relaxed));
+			}
 			const auto tick = swapchain.Submit(present_scheduler);
 			if (frame_probe != nullptr) {
 				frame_probe->SetTick(probe_slot, tick);
+			}
+			if (glitch_probe != nullptr) {
+				glitch_probe->SetTick(glitch_slot, tick);
 			}
 			for (const auto& layer: layers) {
 				if (layer.frame != nullptr) {

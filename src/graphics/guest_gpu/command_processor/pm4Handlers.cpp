@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstring>
 #include "graphics/host_gpu/renderer/passCost.h"
+#include "graphics/host_gpu/renderer/blackBox.h"
 #include "graphics/host_gpu/renderer/wolverineHudless.h"
 #include <vector>
 #include <mutex>
@@ -2436,6 +2437,7 @@ KYTY_CP_OP_PARSER(CpOpPopMarker) {
 		LOGF("Pop marker\n");
 	}
 	PassCost::PopMarker(); // KYTY_PASS_COST: the pass ends
+	BlackBox::PopMarker(); // KYTY_CAJA_NEGRA: pase de cada evento
 	WolverineHudless::PopMarker();
 
 	return dw_num + 1;
@@ -2453,6 +2455,7 @@ KYTY_CP_OP_PARSER(CpOpPushMarker) {
 		LOGF("Push marker: %s\n", str);
 	}
 	PassCost::PushMarker(str, dw_num * 4u); // KYTY_PASS_COST: the game's pass name
+	BlackBox::PushMarker(str, dw_num * 4u); // KYTY_CAJA_NEGRA: pase de cada evento
 	WolverineHudless::PushMarker(str, dw_num * 4u); // frame generation's HUD-less image
 
 	return dw_num + 1;

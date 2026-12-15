@@ -79,6 +79,7 @@
 #include <vector>
 #include <unordered_map>
 #include <xxhash.h>
+#include "graphics/host_gpu/renderer/blackBox.h"
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
@@ -87,6 +88,9 @@ namespace {
 // KYTY_LOG_SKIPS=<n>: log the first n skipped draws/dispatches (resource materialization failed or
 // gave up) with the guest flip, to see what a scene drops (stderr).
 void LogSkip(const char* why, const char* stage, uint64_t hash, int line) {
+	if (Libs::Graphics::BlackBox::On()) {
+		Libs::Graphics::BlackBox::NoteShader(why, hash); // KYTY_CAJA_NEGRA
+	}
 	// KYTY_LOG_SKIPS=<n>[:<from guest flip>]
 	static uint64_t       from_flip = 0;
 	static const uint32_t budget    = [] {
@@ -3325,6 +3329,9 @@ struct PipelineCache::ProgramCache {
 		auto result = ShaderRecompiler::CompileProgram(std::move(translated), options,
 		                                               specialization, push_data_start_dword);
 		last_spirv_words = result.spirv.size();
+		if (BlackBox::On() && result.program.dispatcher_fallback) {
+			BlackBox::NoteShader("fallback", options.shader_hash); // KYTY_CAJA_NEGRA: traduccion de respaldo
+		}
 		return {.spirv             = std::move(result.spirv),
 		        .program           = std::move(result.program).TakeCompiledInfo(),
 		        .rt_callable_spirv   = std::move(result.rt_callable_spirv),

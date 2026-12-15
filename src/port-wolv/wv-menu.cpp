@@ -50,6 +50,7 @@
 #include <dxgi1_4.h>
 #include <psapi.h>
 #endif
+#include "graphics/host_gpu/renderer/blackBox.h"
 
 // Frank's frame generation switch (graphics/host_gpu/renderer/fsr3FrameGen.h; declared here to keep FidelityFX's
 // headers out of the port).
@@ -2772,6 +2773,11 @@ bool OnEvent(const SDL_Event& e) {
 	if (e.type == SDL_EVENT_KEY_UP && e.key.key == SDLK_F8) return true;
 	// F10: the live profiler (ProfPanel); on the pad, L3 + R3 held is the menu, so the pad toggles it from F1 > Juego.
 	if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_F10) {
+		// KYTY_CAJA_NEGRA=1: F10 es "lo acabo de ver" (vuelca la caja negra), no el perfilador.
+		if (::Libs::Graphics::BlackBox::On()) {
+			if (!e.key.repeat) ::Libs::Graphics::BlackBox::RequestDump();
+			return true;
+		}
 		if (!e.key.repeat) ProfPanel::Toggle();
 		Touch();
 		return true;

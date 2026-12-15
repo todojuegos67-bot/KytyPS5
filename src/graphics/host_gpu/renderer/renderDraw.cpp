@@ -55,6 +55,7 @@
 #include "graphics/host_gpu/renderer/occlusionQueries.h"
 #include "graphics/host_gpu/renderer/paintDraws.h"
 #include "graphics/host_gpu/renderer/pickShader.h"
+#include "graphics/host_gpu/renderer/blackBox.h"
 #include "graphics/host_gpu/renderer/renderStats.h"
 #include "graphics/shader/shaderCompiler.h"
 #include "graphics/host_gpu/renderer/passCost.h"
@@ -1031,6 +1032,10 @@ static void SetGraphicsDynamicParams(const CommandBuffer& buffer, const CommandR
 	vk_buffer.setScissorWithCount(viewport_count, scissors.data());
 	if (PickShader::Active()) {
 		PickShader::NoteScissors(viewport_count, scissors.data(), framebuffer_extent);
+	}
+	if (BlackBox::On() && viewport_count > 0) { // KYTY_CAJA_NEGRA: rectangulo de los eventos
+		BlackBox::NoteScissor(scissors[0].offset.x, scissors[0].offset.y, scissors[0].extent.width,
+		                      scissors[0].extent.height, framebuffer_extent.width, framebuffer_extent.height);
 	}
 
 	float line_width = ctx.GetLineWidth();
@@ -4073,6 +4078,19 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		info.bindless   = static_cast<uint32_t>(m_draw_bindless_regions.size());
 		PickShader::End(buffer, info);
 	}
+	if (BlackBox::On()) { // KYTY_CAJA_NEGRA
+		uint32_t rt_fmt = 0, rt_w = 0, rt_h = 0;
+		const bool has_rt = state.color_count > 0 && static_cast<bool>(state.color_info[0].image_id);
+		if (has_rt) {
+			const auto& image = m_context.GetTextureCache().GetImage(state.color_info[0].image_id);
+			rt_fmt            = static_cast<uint32_t>(image.info.pixel_format);
+			rt_w              = image.info.extent.width;
+			rt_h              = image.info.extent.height;
+		}
+		BlackBox::NoteDraw(vertex_stages.back().stage.program->shader_hash,
+		                   state.ps_active ? state.ps_input_info.stage.program->shader_hash : 0, rt_fmt,
+		                   rt_w, rt_h, has_rt);
+	}
 	Occlusion::End(m_context, buffer);
 	if (DrawStats::Enabled()) {
 		DrawStats::Info info;
@@ -5025,6 +5043,9 @@ bool RenderExecutor::ReplayIndirectDraw(uint64_t submit_id, CommandBuffer& buffe
 	             base.ps_shader_hash);
 	SetNextDrawSafe(false);
 	Profiler::Add(Profiler::Counter::Draws);
+	if (BlackBox::On()) { // KYTY_CAJA_NEGRA
+		BlackBox::NoteDraw(base.vs_shader_hash, base.ps_shader_hash, 0, 0, 0, false);
+	}
 	RenderStats::NoteIndirectReplay(RenderStats::IndirectReplayNote::Replayed);
 	return true;
 }
@@ -5166,6 +5187,9 @@ bool RenderExecutor::ReplayMultiDraw(uint64_t submit_id, CommandBuffer& buffer,
 		groups_done += groups;
 	} while (groups_done < mesh_groups);
 	Profiler::Add(Profiler::Counter::Draws);
+	if (BlackBox::On()) { // KYTY_CAJA_NEGRA
+		BlackBox::NoteDraw(base.vs_shader_hash, base.ps_shader_hash, 0, 0, 0, false);
+	}
 	return true;
 }
 

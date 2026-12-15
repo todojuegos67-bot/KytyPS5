@@ -49,6 +49,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include "graphics/host_gpu/renderer/blackBox.h"
 #include <type_traits>
 
 #include <xxhash.h>
@@ -3232,6 +3233,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 			return value == nullptr || value[0] != '0';
 		}();
 		const auto hash = input_info.stage.program->shader_hash;
+		BlackBox::NoteShader("cs-fallo", hash); // KYTY_CAJA_NEGRA
 		std::fprintf(stderr, "[cs-fallo] shader %016llx: vkCreateComputePipelines %s (wave %u, bindless %d, bindings %zu)\n",
 		             static_cast<unsigned long long>(hash), vk::to_string(result).c_str(), wave_size,
 		             pipeline.uses_bindless ? 1 : 0, descriptor_bindings.size());
