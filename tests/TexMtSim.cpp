@@ -228,6 +228,7 @@ struct Backend {
 	Error                  err = Error::Ninguno;
 	Contadores*            c   = nullptr;
 	std::vector<uint64_t>* salida = nullptr;
+	const Elem*            base   = nullptr; // (primer elemento del envio: indice de TraducirUnoEnSerie)
 
 	bool EnOrden(const Elem& x) const { return x.tipo == Elem::Evento; }
 
@@ -286,6 +287,22 @@ struct Backend {
 		w->EraseRetired();
 	}
 	void TraducirEnOrden(const Elem& x, Salida&) { w->Evento(x); }
+	// (paso 4b del orquestador) M: un elemento por el camino serial dentro del trozo (FindImage + Find* en el momento),
+	// en su propio segmento (lleva su barrera real); lo que sigue abre otro.
+	void TraducirUnoEnSerie(const Elem& x, Salida& out) {
+		const size_t i  = static_cast<size_t>(&x - base);
+		Img&         m  = *w->FindImage(x.k);
+		const auto   vl = w->FindStar(m, x.v, x.uso);
+		TexMt::VistaMt vm;
+		vm.vista  = vl.first;
+		vm.serial = m.serial;
+		vm.layout = vl.second;
+		out.segs.push_back({i, {}});
+		out.draws.push_back({i, x.k, x.v, x.uso, m.id, vm});
+		out.mat        = out.draws.size();
+		out.corte_capa = i + 1;
+		w->EraseRetired();
+	}
 	// M: cada draw grabada, en orden: MaterializeImage + Find*; si la epoca, el id, la vista o el layout cambiaron,
 	// se descarta desde esa draw.
 	size_t MaterializarAciertos(Salida& out) {
@@ -368,7 +385,7 @@ Resultado Corre(uint64_t semilla, uint32_t casos, uint32_t hilos_min, uint32_t h
 		Contadores            c;
 		std::vector<uint64_t> got;
 		Backend               be;
-		be.w = &w, be.err = err, be.c = &c, be.salida = &got;
+		be.w = &w, be.err = err, be.c = &c, be.salida = &got, be.base = e.data();
 		Orquestador<Backend>::Medida m;
 		{ // 1a pasada: mundo frio
 			Orquestador<Backend> o(be, cfg);
