@@ -3858,43 +3858,55 @@ void TextureCache::ProcessDownloadImages() {
 namespace {
 constexpr uint64_t OffloadPage = 0x1000;
 // Fotogramas sin cambios antes de comprobar una imagen (los render targets que se redibujan no entran).
-constexpr uint64_t OffloadQuietFrames = 60;
-// Por pasada (cada 8 fotogramas): bytes de imagenes puestos a comprobar (una descarga, un memset y un memcmp
-// cada una en el hilo de la GPU: tope bajo para no dar tirones).
-constexpr uint64_t OffloadCheckBudget = 32ull << 20u;
+constexpr uint64_t OffloadQuietFrames = 120;
+// Anillo de comprobacion: un bufer de lectura de 64 MB hecho una vez (ninguna reserva por imagen en el hilo de la
+// GPU). Por fotograma se graban como mucho 8 MB de descargas (copias de la GPU dentro del cmdbuf normal; la
+// comparacion la hace el trabajador cuando la marca termino). Una imagen mayor que el anillo no entra ("grande").
+constexpr uint64_t OffloadRingBytes   = 64ull << 20u;
+constexpr uint64_t OffloadFrameBudget = 8ull << 20u;
+constexpr uint64_t OffloadMaxArmsPerFrame = 32;
+uint64_t OffloadNowUs() {
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+	                                 std::chrono::steady_clock::now().time_since_epoch())
+	                                 .count());
+}
 } // namespace
 
-std::shared_ptr<Buffer> TextureCache::OffloadRecordDownload(Image& image) {
+bool TextureCache::OffloadRecordDownload(Image& image, Buffer& destination, uint64_t offset) {
 	if (!m_scheduler.Active() || m_scheduler.Current().IsInvalid()) {
-		return nullptr;
+		return false;
 	}
 	auto transfer = BuildDownload(image);
 	if (!transfer.valid || transfer.depth_target) {
-		return nullptr;
+		return false;
 	}
-	const auto size    = image.info.data.size;
-	auto       staging = std::make_shared<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0, AllFlags, size);
-	if (staging->Mapped().data() == nullptr) {
-		return nullptr;
-	}
-	// Cero en lo que la descarga no escribe (relleno): la comprobacion y la vuelta parten de lo mismo.
-	std::memset(staging->Mapped().data(), 0, size);
-	staging->Flush(0, size);
-	DownloadImage(image, *staging, 0, size, std::move(transfer));
+	const auto size = image.info.data.size;
+	m_scheduler.EndRendering();
+	auto recorder = m_scheduler.Current().Recorder();
+	// Cero en lo que la descarga no escribe (relleno), en la GPU: la comprobacion y la vuelta parten de lo mismo.
+	recorder.fillBuffer(destination.Handle(), offset, Common::AlignUp(size, 4), 0);
+	vk::MemoryBarrier fill_done {};
+	fill_done.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+	fill_done.dstAccessMask = vk::AccessFlagBits::eTransferWrite | vk::AccessFlagBits::eShaderWrite |
+	                          vk::AccessFlagBits::eShaderRead;
+	recorder.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                         vk::PipelineStageFlagBits::eTransfer | vk::PipelineStageFlagBits::eComputeShader, {}, 1,
+	                         &fill_done, 0, nullptr, 0, nullptr);
+	DownloadImage(image, destination, offset, size, std::move(transfer));
 	vk::BufferMemoryBarrier barrier {};
 	barrier.srcAccessMask = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eTransferWrite |
 	                        vk::AccessFlagBits::eShaderWrite;
 	barrier.dstAccessMask       = vk::AccessFlagBits::eHostRead;
 	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	barrier.buffer              = staging->Handle();
-	barrier.offset              = 0;
-	barrier.size                = size;
+	barrier.buffer              = destination.Handle();
+	barrier.offset              = offset;
+	barrier.size                = Common::AlignUp(size, 4);
 	m_scheduler.EndRendering();
 	m_scheduler.Current().Recorder().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
 	                                               vk::PipelineStageFlagBits::eHost, {}, 0, nullptr, 1, &barrier, 0,
 	                                               nullptr);
-	return staging;
+	return true;
 }
 
 void TextureCache::OffloadGuard(Image& image, TexOffload::Kind kind) {
@@ -3911,6 +3923,23 @@ void TextureCache::OffloadGuard(Image& image, TexOffload::Kind kind) {
 	image.offload_state = 0;
 }
 
+void TextureCache::OffloadForget(uint64_t begin) {
+	const auto it = m_offload_dropped.find(begin);
+	if (it == m_offload_dropped.end()) {
+		return;
+	}
+	const uint64_t bytes = it->second.end - begin;
+	if (auto* image = m_slot_images.try_get(it->second.id); image != nullptr && image->offload_state == 2) {
+		image->offload_state = 0;
+	}
+	{
+		ProtectReasonScope reason {"tex-offload"};
+		m_page_manager.UpdateAccessWatchers<false>(begin, bytes);
+	}
+	TexOffload::Remove(begin);
+	m_offload_dropped.erase(it);
+}
+
 bool TextureCache::OffloadStartRestore(uint64_t begin, TexOffload::Kind kind) {
 	if (m_offload_restoring.contains(begin)) {
 		return true;
@@ -3918,6 +3947,14 @@ bool TextureCache::OffloadStartRestore(uint64_t begin, TexOffload::Kind kind) {
 	const auto it = m_offload_dropped.find(begin);
 	if (it == m_offload_dropped.end()) {
 		return false;
+	}
+	auto&           state = *it->second.state;
+	std::lock_guard state_lock(state.mutex); // (el trabajador lo toma solo para su hash + soltar)
+	if (state.state.load() != TexOffload::State::Dropped) {
+		// Aun no soltada (o el trabajador no la solto): la RAM vale. Se anula, sin descarga.
+		state.state.store(TexOffload::State::Cancelled);
+		OffloadForget(begin);
+		return true;
 	}
 	auto* image = m_slot_images.try_get(it->second.id);
 	if (image == nullptr || image->offload_state != 2) {
@@ -3927,11 +3964,13 @@ bool TextureCache::OffloadStartRestore(uint64_t begin, TexOffload::Kind kind) {
 	}
 	OffloadRestore restore;
 	restore.start   = std::chrono::steady_clock::now();
-	restore.staging = OffloadRecordDownload(*image);
-	if (restore.staging == nullptr) {
+	restore.staging = std::make_shared<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0, AllFlags,
+	                                           Common::AlignUp(image->info.data.size, 4));
+	if (restore.staging->Mapped().data() == nullptr || !OffloadRecordDownload(*image, *restore.staging, 0)) {
 		TexOffload::NoteLost(begin, it->second.end - begin);
 		return false;
 	}
+	state.state.store(TexOffload::State::Restoring);
 	restore.end        = it->second.end;
 	restore.image_addr = it->second.image_addr;
 	restore.tick       = m_scheduler.CurrentTick();
@@ -3952,7 +3991,7 @@ void TextureCache::OffloadFinishRestore(uint64_t begin, bool wait) {
 		if (!wait) {
 			return;
 		}
-		m_scheduler.Wait(r.tick); // (la marca abierta: se envia y se espera, como las demas lecturas)
+		m_scheduler.Wait(r.tick); // (solo cuando alguien necesita los bytes ya: fallo de CPU o lectura del emulador)
 	}
 	const uint64_t bytes = r.end - begin;
 	r.staging->Invalidate(begin - r.image_addr, bytes);
@@ -3974,7 +4013,6 @@ void TextureCache::OffloadFinishRestore(uint64_t begin, bool wait) {
 	                        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
 	                                                  std::chrono::steady_clock::now() - r.start)
 	                                                  .count()));
-	// La copia de la GPU se suelta cuando la marca este libre (ya lo esta).
 	m_scheduler.DeferOperation([staging = std::move(r.staging)]() mutable { staging.reset(); });
 	m_offload_restoring.erase(it);
 }
@@ -4015,123 +4053,91 @@ void TextureCache::OffloadSkip(Image& image, TexOffload::Skip skip) {
 	}
 }
 
+// Solo comprobaciones baratas (sin mutex de la memoria fisica ni de AMPR: esas van en el trabajador).
 bool TextureCache::OffloadEligible(Image& image, uint64_t frame) {
 	using TexOffload::Skip;
 	if (!image.registered || image.offload_state != 0 || image.info.data.Empty() || image.backing.image == nullptr ||
 	    image.IsCpuDirty() || image.IsBufferModified() || image.binding.is_target ||
 	    frame < image.offload_quiet_frame + OffloadQuietFrames || image.offload_skip_epoch == image.offload_epoch) {
-		return false; // (todavia no: se mira en otra pasada; lo ya excluido no se repite hasta que cambie)
+		return false;
 	}
 	const uint64_t addr  = image.info.data.address;
 	const uint64_t size  = image.info.data.size;
 	const uint64_t begin = Common::AlignUp(addr, OffloadPage);
 	const uint64_t end   = Common::AlignDown(addr + size, OffloadPage);
 	if (image.sparse.sparse) {
-		OffloadSkip(image, Skip::Sparse); // niveles con y sin memoria: no hay un respaldo contiguo que reproducir
+		OffloadSkip(image, Skip::Sparse);
 		return false;
 	}
 	if (image.depth_id || image.info.IsDepth() || image.info.HasStencil() || image.usage.depth_target) {
-		OffloadSkip(image, Skip::DepthStencil); // planos de profundidad/estencil convertidos al descargar
-		return false;
-	}
-	if (!BuildDownload(image).valid) {
-		OffloadSkip(image, Skip::NoDownload); // MSAA o comprimida con metadatos: no hay descarga
+		OffloadSkip(image, Skip::DepthStencil);
 		return false;
 	}
 	if (end <= begin) {
-		OffloadSkip(image, Skip::NoPage); // ni una pagina entera suya: soltar tocaria bytes ajenos
+		OffloadSkip(image, Skip::NoPage);
 		return false;
 	}
-	// Otra imagen en sus paginas: su subida leeria bytes que solo esta imagen sabe devolver, y escribirlas en
-	// la GPU cambiaria lo que esta debe devolver.
+	if (Common::AlignUp(size, 256) > OffloadRingBytes) {
+		OffloadSkip(image, Skip::TooBig);
+		return false;
+	}
 	if (FindImagesInRegion(addr, size, true).size() != 1) {
 		OffloadSkip(image, Skip::Overlap);
 		return false;
 	}
-	if (!LibKernel::Memory::TexOffloadBackingOk(begin, end - begin)) {
-		OffloadSkip(image, Skip::Alias); // otra direccion de la misma memoria: leeria sin fallar aqui
-		return false;
-	}
 	switch (m_buffer_cache.TexOffloadConflict(addr, size)) {
-		case 1: OffloadSkip(image, Skip::Shared); return false; // la GPU lee la RAM del juego directamente
-		case 2: OffloadSkip(image, Skip::GpuDirty); return false; // bufer en el rango: sus lecturas/escrituras de GPU
+		case 1: OffloadSkip(image, Skip::Shared); return false;
+		case 2: OffloadSkip(image, Skip::GpuDirty); return false;
 		default: break;
 	}
-	int busy = 0;
-	if (TexOffloadAmprBusy(begin, end - begin, &busy)) {
-		TexOffload::NoteSkip(busy == 1 ? Skip::Amm : Skip::Apr); // (pasajero: se reintenta, sin marcar)
+	if (!BuildDownload(image).valid) {
+		OffloadSkip(image, Skip::NoDownload);
 		return false;
 	}
 	return !TexOffload::Overlaps(begin, end - begin);
 }
 
-void TextureCache::OffloadCommit(OffloadCheck& check) {
+void TextureCache::OffloadArm(OffloadCheck& check, const TexOffload::CheckResult& result) {
 	using TexOffload::Skip;
 	auto* image = m_slot_images.try_get(check.id);
-	if (image == nullptr || image->offload_state != 1 || image->offload_epoch != check.epoch || !image->registered) {
-		if (image != nullptr && image->offload_state == 1) {
-			image->offload_state = 0;
-		}
+	const bool same = image != nullptr && image->offload_state == 1 && image->offload_epoch == check.epoch;
+	if (image != nullptr && image->offload_state == 1) {
+		image->offload_state = 0;
+	}
+	if (!same) {
 		TexOffload::NoteSkip(Skip::Changed);
 		return;
 	}
-	image->offload_state = 0;
-	const uint64_t addr  = image->info.data.address;
-	const uint64_t size  = image->info.data.size;
-	const uint64_t begin = Common::AlignUp(addr, OffloadPage);
-	const uint64_t end   = Common::AlignDown(addr + size, OffloadPage);
-	check.staging->Invalidate(0, size);
-	const uint8_t* gpu = check.staging->Mapped().data();
-	// 1) La descarga reproduce la RAM entera de la imagen (bordes incluidos).
-	{
-		const uint8_t* ram = LibKernel::Memory::FindBacking(addr, size);
-		if (ram == nullptr) {
-			OffloadSkip(*image, Skip::Alias);
-			return;
-		}
-		if (std::memcmp(ram, gpu, size) != 0) {
-			OffloadSkip(*image, Skip::Inexact);
-			return;
-		}
-	}
-	// Las condiciones otra vez, ahora (pudo cambiar algo mientras la GPU descargaba).
-	const auto saved_skip = image->offload_skip_epoch;
-	image->offload_quiet_frame = 0;
-	const bool eligible        = OffloadEligible(*image, UINT64_MAX / 2);
-	image->offload_quiet_frame = m_graphics.presented_frames.load(std::memory_order_relaxed);
-	if (!eligible) {
-		if (image->offload_skip_epoch == saved_skip) {
-			TexOffload::NoteSkip(Skip::Changed);
+	if (!result.ok) {
+		if (result.skip == Skip::Amm || result.skip == Skip::Apr) {
+			TexOffload::NoteSkip(result.skip); // pasajero: se reintenta
+		} else {
+			OffloadSkip(*image, result.skip);
 		}
 		return;
 	}
-	// 2) Sin acceso: desde aqui toda escritura de la CPU falla y espera a este hilo.
-	TexOffload::Add({begin, end, static_cast<uint32_t>(check.id.index)});
-	m_offload_dropped[begin] = {check.id, end, addr, size};
+	// Otra vez lo barato (pudo cambiar algo mientras la GPU descargaba y el trabajador comparaba).
+	const auto saved_quiet     = image->offload_quiet_frame;
+	image->offload_quiet_frame = 0;
+	const bool eligible        = OffloadEligible(*image, UINT64_MAX / 2);
+	image->offload_quiet_frame = saved_quiet;
+	if (!eligible) {
+		return;
+	}
+	const uint64_t addr  = image->info.data.address;
+	const uint64_t begin = Common::AlignUp(addr, OffloadPage);
+	const uint64_t end   = Common::AlignDown(addr + image->info.data.size, OffloadPage);
+	// Vigiladas (la proteccion la aplica el ayudante, sin esperar aqui); el trabajador espera al ayudante, vuelve
+	// a comparar (hash) y suelta. Toda vuelta antes de eso solo anula (la RAM aun vale).
+	TexOffload::Entry entry {begin, end, static_cast<uint32_t>(check.id.index), std::make_shared<TexOffload::EntryState>()};
+	TexOffload::Add(entry);
+	m_offload_dropped[begin] = {check.id, end, addr, image->info.data.size, entry.state};
 	image->offload_state     = 2;
 	{
 		ProtectReasonScope reason {"tex-offload"};
 		m_page_manager.UpdateAccessWatchers<true>(begin, end - begin);
 	}
-	DrainProtectionHelper(ProtectDrainReason::SynchronousProtection);
-	// 3) Ultima comparacion (una escritura entre 1 y 2) y soltar.
-	TexOffload::t_restoring = true; // (lectura propia: sin gancho)
-	const uint8_t* ram      = LibKernel::Memory::FindBacking(begin, end - begin);
-	TexOffload::t_restoring = false;
-	const bool     same = ram != nullptr && std::memcmp(ram, gpu + (begin - addr), end - begin) == 0;
-	if (!same || !LibKernel::Memory::TexOffloadDiscard(begin, end - begin)) {
-		// Nada se solto (o el sistema no lo hizo): la RAM sigue valida, solo se quita la vigilancia.
-		m_offload_dropped.erase(begin);
-		image->offload_state = 0;
-		{
-			ProtectReasonScope reason {"tex-offload"};
-			m_page_manager.UpdateAccessWatchers<false>(begin, end - begin);
-		}
-		TexOffload::Remove(begin);
-		OffloadSkip(*image, same ? Skip::Os : Skip::Changed);
-		return;
-	}
-	TexOffload::NoteDropped(end - begin);
+	TexOffload::PostDrop(entry, result.hash_lo, result.hash_hi);
 }
 
 void TextureCache::RunTexOffload() {
@@ -4149,53 +4155,112 @@ void TextureCache::RunTexOffload() {
 	if (off) {
 		return;
 	}
+	const uint64_t   t0 = OffloadNowUs();
+	uint64_t         arm_us = 0;
 	std::scoped_lock lock {m_lock};
-	// Vueltas que ya llegaron.
+	// Vueltas que ya llegaron (sin esperar).
 	for (auto it = m_offload_restoring.begin(); it != m_offload_restoring.end();) {
 		const auto begin = it->first;
 		++it;
 		OffloadFinishRestore(begin, false);
 	}
-	// Comprobaciones que ya llegaron.
-	for (auto it = m_offload_checks.begin(); it != m_offload_checks.end();) {
-		if (!m_scheduler.IsFree(it->tick)) {
-			++it;
+	// Lo que el trabajador no solto: la RAM vale, fuera la vigilancia.
+	for (uint64_t begin = 0; TexOffload::TakeCancelled(&begin);) {
+		const auto it = m_offload_dropped.find(begin);
+		if (it != m_offload_dropped.end() && it->second.state->state.load() == TexOffload::State::Cancelled) {
+			OffloadForget(begin);
+		}
+	}
+	if (m_offload_ring == nullptr) {
+		m_offload_ring = std::make_shared<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0, AllFlags, OffloadRingBytes);
+		if (m_offload_ring->Mapped().data() == nullptr) {
+			std::fprintf(stderr, "[tex-offload] apagado: sin anillo de lectura\n");
+			m_offload_ring.reset();
+			return;
+		}
+	}
+	// Descargas terminadas: al trabajador (sin esperar ninguna).
+	for (auto& c: m_offload_checks) {
+		if (c.posted) {
 			continue;
 		}
-		{
-			// (la comparacion lee el respaldo: ninguna entrada se solapa aun, el gancho no actua)
-			OffloadCommit(*it);
+		if (!m_scheduler.IsFree(c.tick)) {
+			break; // (en orden de marca)
 		}
-		m_scheduler.DeferOperation([staging = std::move(it->staging)]() mutable { staging.reset(); });
-		it = m_offload_checks.erase(it);
+		const auto& image = m_slot_images.try_get(c.id);
+		c.posted          = true;
+		uint64_t addr = 0, size = 0;
+		if (image != nullptr) {
+			addr = image->info.data.address;
+			size = image->info.data.size;
+		}
+		m_offload_ring->Invalidate(c.offset, c.bytes);
+		TexOffload::PostCheck({c.token, addr, size, Common::AlignUp(addr, OffloadPage), Common::AlignDown(addr + size, OffloadPage),
+		                       m_offload_ring->Mapped().data() + c.offset});
+		if (image == nullptr || size == 0) {
+			// (se va: el trabajador contestara "alias" o "cambio"; la epoca ya no coincide)
+		}
 	}
-	if (!m_offload_dropped.empty() || !m_offload_restoring.empty()) {
-		DrainProtectionHelper(ProtectDrainReason::SynchronousProtection);
-	}
-	// Nuevas comprobaciones, cada 8 fotogramas, con un tope de bytes (una imagen mayor que el tope va sola).
-	const uint64_t frame = m_graphics.presented_frames.load(std::memory_order_relaxed);
-	if (frame >= m_offload_scan_frame + 8 && m_offload_checks.empty()) {
-		m_offload_scan_frame = frame;
-		uint64_t             budget = 0;
-		std::vector<ImageId> picked;
-		m_slot_images.ForEach([&](ImageId id, Image& image) {
-			if (budget < OffloadCheckBudget && OffloadEligible(image, frame)) {
-				picked.push_back(id);
-				budget += image.info.data.size;
-			}
-		});
-		for (const auto id: picked) {
-			auto& image   = m_slot_images[id];
-			auto  staging = OffloadRecordDownload(image);
-			if (staging == nullptr) {
-				OffloadSkip(image, TexOffload::Skip::NoDownload);
+	// Resultados (FIFO): el anillo se libera en orden; las buenas se arman.
+	{
+		const uint64_t a0 = OffloadNowUs();
+		uint64_t       armed = 0;
+		for (TexOffload::CheckResult r; armed < OffloadMaxArmsPerFrame && TexOffload::TakeCheckResult(&r); armed++) {
+			if (m_offload_checks.empty() || m_offload_checks.front().token != r.token) {
+				std::fprintf(stderr, "[tex-offload] ERROR: resultado fuera de orden\n");
 				continue;
 			}
-			image.offload_state = 1;
-			TexOffload::NoteVerify(image.info.data.size);
-			m_offload_checks.push_back({id, image.offload_epoch, m_scheduler.CurrentTick(), std::move(staging)});
+			auto check = m_offload_checks.front();
+			m_offload_checks.pop_front();
+			m_offload_ring_tail += check.bytes;
+			OffloadArm(check, r);
 		}
+		arm_us = OffloadNowUs() - a0;
 	}
+	// Nuevas comprobaciones: candidatas buscadas cada 8 fotogramas; grabadas como mucho 8 MB por fotograma.
+	const uint64_t frame = m_graphics.presented_frames.load(std::memory_order_relaxed);
+	if (m_offload_candidates.empty() && frame >= m_offload_scan_frame + 8) {
+		m_offload_scan_frame = frame;
+		uint64_t picked      = 0;
+		m_slot_images.ForEach([&](ImageId id, Image& image) {
+			if (picked < 4 * OffloadFrameBudget && OffloadEligible(image, frame)) {
+				m_offload_candidates.push_back(id);
+				picked += image.info.data.size;
+			}
+		});
+		std::reverse(m_offload_candidates.begin(), m_offload_candidates.end());
+	}
+	for (uint64_t recorded = 0; !m_offload_candidates.empty() && recorded < OffloadFrameBudget;) {
+		const auto id    = m_offload_candidates.back();
+		auto*      image = m_slot_images.try_get(id);
+		if (image == nullptr || !OffloadEligible(*image, frame)) {
+			m_offload_candidates.pop_back();
+			continue;
+		}
+		const uint64_t bytes = Common::AlignUp(image->info.data.size, 256);
+		// Sitio contiguo en el anillo (lo que no cabe al final salta al principio, contando el hueco).
+		uint64_t at  = m_offload_ring_head % OffloadRingBytes;
+		uint64_t pad = at + bytes > OffloadRingBytes ? OffloadRingBytes - at : 0;
+		if (m_offload_ring_head + pad + bytes - m_offload_ring_tail > OffloadRingBytes) {
+			break; // anillo lleno: el trabajador aun no contesto
+		}
+		if (pad != 0) {
+			// El hueco se libera con la comprobacion anterior: se suma a la siguiente que se encola.
+			at = 0;
+		}
+		if (!OffloadRecordDownload(*image, *m_offload_ring, at)) {
+			OffloadSkip(*image, TexOffload::Skip::NoDownload);
+			m_offload_candidates.pop_back();
+			continue;
+		}
+		m_offload_ring_head += pad + bytes;
+		image->offload_state = 1;
+		TexOffload::NoteVerify(image->info.data.size);
+		m_offload_checks.push_back({++m_offload_token, id, image->offload_epoch, m_scheduler.CurrentTick(), at, pad + bytes, false});
+		m_offload_candidates.pop_back();
+		recorded += bytes;
+	}
+	TexOffload::NoteGpuThreadFrame(OffloadNowUs() - t0 - arm_us, arm_us);
 	TexOffload::Report();
 }
 

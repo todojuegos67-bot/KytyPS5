@@ -22,6 +22,8 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <vector>
 
 namespace Libs {
@@ -60,6 +62,7 @@ enum class Skip : uint8_t {
 	Changed,     // cambio la imagen o la RAM durante la comprobacion
 	Os,          // el sistema no solto las paginas
 	NoPage,      // ninguna pagina entera dentro del rango
+	TooBig,      // mayor que el anillo de comprobacion (64 MB): pediria una reserva de memoria en el hilo de la GPU
 	Count
 };
 
@@ -75,11 +78,42 @@ struct HelperScope {
 	HelperScope& operator=(const HelperScope&) = delete;
 };
 
+// Estado de una entrada: Arming (vigilada, el trabajador aun no solto), Dropped, Restoring (la GPU la descarga),
+// Cancelled (no se solto: la RAM vale). Cambia bajo `mutex`; el trabajador lo toma solo para su hash + soltar.
+enum class State : uint8_t { Arming, Dropped, Restoring, Cancelled };
+struct EntryState {
+	std::mutex         mutex;
+	std::atomic<State> state {State::Arming};
+};
+
 struct Entry {
 	uint64_t begin = 0; // paginas soltadas [begin, end)
 	uint64_t end   = 0;
 	uint32_t image = 0; // ImageId.index
+	std::shared_ptr<EntryState> state;
 };
+
+// Trabajador (un hilo aparte, nunca el de la GPU): comparaciones y soltar. FIFO.
+struct CheckJob {
+	uint64_t       token = 0; // lo elige el que encola (FIFO: vuelve en el mismo orden)
+	uint64_t       addr = 0, size = 0, begin = 0, end = 0;
+	const uint8_t* staging = nullptr; // bytes descargados (anillo, valido hasta que se toma el resultado)
+};
+struct CheckResult {
+	uint64_t token = 0;
+	bool     ok    = false;
+	Skip     skip  = Skip::Inexact;
+	uint64_t hash_lo = 0, hash_hi = 0; // XXH3-128 de las paginas enteras
+	uint64_t us = 0;
+};
+void PostCheck(const CheckJob& job);
+[[nodiscard]] bool TakeCheckResult(CheckResult* out);
+// Vigiladas ya (proteccion encolada): espera al ayudante, compara el hash y suelta, todo bajo el mutex de la entrada.
+void PostDrop(const Entry& entry, uint64_t hash_lo, uint64_t hash_hi);
+// Entradas que el trabajador no solto (Cancelled): el hilo de la GPU les quita la vigilancia.
+[[nodiscard]] bool TakeCancelled(uint64_t* begin);
+// Tiempos del hilo de la GPU (comprobar = grabar descargas y leer resultados; armar = vigilar) por fotograma.
+void NoteGpuThreadFrame(uint64_t check_us, uint64_t arm_us) noexcept;
 
 // Registro (cualquier hilo).
 [[nodiscard]] bool Overlaps(uint64_t vaddr, uint64_t size) noexcept;

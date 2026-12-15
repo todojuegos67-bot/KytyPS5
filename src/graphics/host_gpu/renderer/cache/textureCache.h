@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -320,6 +321,7 @@ private:
 		uint64_t end        = 0;
 		uint64_t image_addr = 0;
 		uint64_t image_size = 0;
+		std::shared_ptr<TexOffload::EntryState> state;
 	};
 	struct OffloadRestore {
 		std::shared_ptr<Buffer> staging;
@@ -330,19 +332,23 @@ private:
 		std::chrono::steady_clock::time_point start;
 	};
 	struct OffloadCheck {
-		ImageId                 id;
-		uint32_t                epoch = 0;
-		uint64_t                tick  = 0;
-		std::shared_ptr<Buffer> staging;
+		uint64_t token = 0;
+		ImageId  id;
+		uint32_t epoch  = 0;
+		uint64_t tick   = 0;
+		uint64_t offset = 0; // in the check ring
+		uint64_t bytes  = 0; // ring bytes held (aligned)
+		bool     posted = false;
 	};
-	// Records the download of `image` into a zeroed staging buffer of its guest size (nullptr: not possible).
-	[[nodiscard]] std::shared_ptr<Buffer> OffloadRecordDownload(Image& image);
+	// Records the download of `image` (zeroed first on the GPU) into destination at offset.
+	[[nodiscard]] bool OffloadRecordDownload(Image& image, Buffer& destination, uint64_t offset);
 	bool OffloadStartRestore(uint64_t begin, TexOffload::Kind kind); // caller holds m_lock
 	void OffloadFinishRestore(uint64_t begin, bool wait);             // caller holds m_lock
 	void OffloadRestoreRangeLocked(uint64_t vaddr, uint64_t size, TexOffload::Kind kind);
+	void OffloadForget(uint64_t begin);                               // unwatched, RAM valid
 	void OffloadSkip(Image& image, TexOffload::Skip skip);
 	[[nodiscard]] bool OffloadEligible(Image& image, uint64_t frame);
-	void OffloadCommit(OffloadCheck& check);
+	void OffloadArm(OffloadCheck& check, const TexOffload::CheckResult& result);
 
 	void               InvalidateCpuAliases(uint64_t address, uint64_t size);
 	// evicting: the collector writes the image back before freeing it; the write is dropped if
@@ -424,7 +430,11 @@ private:
 	// [tex-offload]: by first dropped page.
 	std::map<uint64_t, OffloadDropped>                m_offload_dropped;
 	std::map<uint64_t, OffloadRestore>                m_offload_restoring;
-	std::vector<OffloadCheck>                         m_offload_checks;
+	std::deque<OffloadCheck>                          m_offload_checks; // FIFO, as the worker answers
+	std::vector<ImageId>                              m_offload_candidates;
+	std::shared_ptr<Buffer>                           m_offload_ring; // 64 MB, host-visible, made once
+	uint64_t                                          m_offload_ring_head = 0, m_offload_ring_tail = 0;
+	uint64_t                                          m_offload_token     = 0;
 	uint64_t                                          m_offload_scan_frame = 0;
 	std::unordered_set<ImageId>                       m_bindless_evictable;
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;

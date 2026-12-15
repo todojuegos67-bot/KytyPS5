@@ -1,4 +1,12 @@
 #include "graphics/host_gpu/renderer/cache/texOffload.h"
+#include "graphics/host_gpu/pageManager.h"
+#include "kernel/memory.h"
+
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <thread>
+#include <xxhash.h>
 
 #include <algorithm>
 #include <array>
@@ -32,8 +40,8 @@ constexpr const char* KindName(size_t k) {
 	return names[k];
 }
 constexpr const char* SkipName(size_t k) {
-	constexpr const char* names[] = {"dispersa", "profundidad", "sin-descarga", "solapada", "alias",    "compartida", "gpu-sucia",
-	                                 "amm",      "apr",         "no-exacta",    "cambio",   "so-rechaza", "sin-pagina"};
+	constexpr const char* names[] = {"dispersa", "profundidad", "sin-descarga", "solapada", "alias",      "compartida", "gpu-sucia",
+	                                 "amm",      "apr",         "no-exacta",    "cambio",   "so-rechaza", "sin-pagina", "grande"};
 	return names[k];
 }
 
@@ -43,7 +51,182 @@ void AtomicMax(std::atomic<uint64_t>& a, uint64_t v) {
 	}
 }
 
+// Tiempos: hilo de la GPU por fotograma (comprobar / armar) y trabajador por tarea (comparar / soltar).
+std::atomic<uint64_t> g_gpu_check_us {0}, g_gpu_arm_us {0}, g_gpu_frames {0}, g_gpu_worst_us {0};
+std::atomic<uint64_t> g_w_cmp_us {0}, g_w_cmp_n {0}, g_w_cmp_worst {0}, g_w_drop_us {0}, g_w_drop_n {0}, g_w_drop_worst {0};
+
+uint64_t NowUs() {
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+	                                 std::chrono::steady_clock::now().time_since_epoch())
+	                                 .count());
+}
+
+// El trabajador: un hilo, una cola FIFO de tareas (comparar o soltar). Nunca bloquea al hilo de la GPU: este solo
+// encola y recoge resultados.
+struct DropJob {
+	Entry    entry;
+	uint64_t hash_lo = 0, hash_hi = 0;
+};
+struct Job {
+	bool     drop = false;
+	CheckJob check;
+	DropJob  drop_job;
+};
+class Worker {
+public:
+	static Worker& Get() {
+		static Worker* w = new Worker; // (vive hasta el final: sin orden de destruccion)
+		return *w;
+	}
+	void Post(Job job) {
+		{
+			std::lock_guard lock(m_mutex);
+			m_jobs.push_back(std::move(job));
+		}
+		m_cv.notify_one();
+	}
+	bool TakeResult(CheckResult* out) {
+		std::lock_guard lock(m_mutex);
+		if (m_results.empty()) {
+			return false;
+		}
+		*out = m_results.front();
+		m_results.pop_front();
+		return true;
+	}
+	bool TakeCancelled(uint64_t* begin) {
+		std::lock_guard lock(m_mutex);
+		if (m_cancelled.empty()) {
+			return false;
+		}
+		*begin = m_cancelled.front();
+		m_cancelled.pop_front();
+		return true;
+	}
+
+private:
+	Worker() {
+		std::thread([this] { Run(); }).detach();
+	}
+	void Run() {
+		t_helper    = true; // (sus lecturas del respaldo no piden vueltas)
+		t_restoring = true; // (y no pasan por el gancho: lee a sabiendas las paginas que ella misma vigila)
+		for (;;) {
+			Job job;
+			{
+				std::unique_lock lock(m_mutex);
+				m_cv.wait(lock, [this] { return !m_jobs.empty(); });
+				job = std::move(m_jobs.front());
+				m_jobs.pop_front();
+			}
+			if (job.drop) {
+				Drop(job.drop_job);
+			} else {
+				auto r = Compare(job.check);
+				std::lock_guard lock(m_mutex);
+				m_results.push_back(r);
+			}
+		}
+	}
+	static CheckResult Compare(const CheckJob& job) {
+		const uint64_t t0 = NowUs();
+		CheckResult    r;
+		r.token = job.token;
+		// Otra direccion virtual de la misma memoria directa (el juego leeria por ahi sin fallar), o sin un solo
+		// respaldo. (Aqui y no en el hilo de la GPU: toma el mutex de la memoria fisica.)
+		const uint8_t* ram = Libs::LibKernel::Memory::TexOffloadBackingOk(job.begin, job.end - job.begin)
+		                         ? Libs::LibKernel::Memory::FindBacking(job.addr, job.size)
+		                         : nullptr;
+		int busy = 0;
+		if (ram == nullptr) {
+			r.skip = Skip::Alias;
+		} else if (Libs::TexOffloadAmprBusy(job.begin, job.end - job.begin, &busy)) {
+			r.skip = busy == 1 ? Skip::Amm : Skip::Apr;
+		} else if (std::memcmp(ram, job.staging, job.size) != 0) {
+			r.skip = Skip::Inexact;
+		} else {
+			const auto h = XXH3_128bits(job.staging + (job.begin - job.addr), job.end - job.begin);
+			r.ok         = true;
+			r.hash_lo    = h.low64;
+			r.hash_hi    = h.high64;
+		}
+		r.us = NowUs() - t0;
+		g_w_cmp_us.fetch_add(r.us, std::memory_order_relaxed);
+		g_w_cmp_n.fetch_add(1, std::memory_order_relaxed);
+		AtomicMax(g_w_cmp_worst, r.us);
+		return r;
+	}
+	void Drop(const DropJob& job) {
+		const uint64_t t0 = NowUs();
+		// La proteccion que el hilo de la GPU encolo, aplicada: desde aqui toda escritura de la CPU falla.
+		Libs::Graphics::DrainProtectionHelper(Libs::Graphics::ProtectDrainReason::SynchronousProtection);
+		const auto& e = job.entry;
+		bool        cancelled = false;
+		{
+			std::lock_guard lock(e.state->mutex);
+			if (e.state->state.load() == State::Arming) {
+				const uint8_t* ram  = Libs::LibKernel::Memory::FindBacking(e.begin, e.end - e.begin);
+				bool           same = false;
+				if (ram != nullptr) {
+					const auto h = XXH3_128bits(ram, e.end - e.begin);
+					same         = h.low64 == job.hash_lo && h.high64 == job.hash_hi;
+				}
+				if (same && Libs::LibKernel::Memory::TexOffloadDiscard(e.begin, e.end - e.begin)) {
+					e.state->state.store(State::Dropped);
+					NoteDropped(e.end - e.begin);
+				} else {
+					e.state->state.store(State::Cancelled);
+					NoteSkip(same ? Skip::Os : Skip::Changed);
+					cancelled = true;
+				}
+			}
+		}
+		if (cancelled) {
+			std::lock_guard lock(m_mutex);
+			m_cancelled.push_back(e.begin);
+		}
+		const uint64_t us = NowUs() - t0;
+		g_w_drop_us.fetch_add(us, std::memory_order_relaxed);
+		g_w_drop_n.fetch_add(1, std::memory_order_relaxed);
+		AtomicMax(g_w_drop_worst, us);
+	}
+
+	std::mutex              m_mutex;
+	std::condition_variable m_cv;
+	std::deque<Job>         m_jobs;
+	std::deque<CheckResult> m_results;
+	std::deque<uint64_t>    m_cancelled;
+};
+
 } // namespace
+
+void PostCheck(const CheckJob& job) {
+	Job j;
+	j.check = job;
+	Worker::Get().Post(std::move(j));
+}
+
+bool TakeCheckResult(CheckResult* out) {
+	return Worker::Get().TakeResult(out);
+}
+
+void PostDrop(const Entry& entry, uint64_t hash_lo, uint64_t hash_hi) {
+	Job j;
+	j.drop     = true;
+	j.drop_job = {entry, hash_lo, hash_hi};
+	Worker::Get().Post(std::move(j));
+}
+
+bool TakeCancelled(uint64_t* begin) {
+	return Worker::Get().TakeCancelled(begin);
+}
+
+void NoteGpuThreadFrame(uint64_t check_us, uint64_t arm_us) noexcept {
+	g_gpu_check_us.fetch_add(check_us, std::memory_order_relaxed);
+	g_gpu_arm_us.fetch_add(arm_us, std::memory_order_relaxed);
+	g_gpu_frames.fetch_add(1, std::memory_order_relaxed);
+	AtomicMax(g_gpu_worst_us, check_us + arm_us);
+}
 
 bool Enabled() noexcept {
 	static const bool on = [] {
@@ -157,7 +340,7 @@ void Report() {
 		return;
 	}
 	last = now;
-	char        line[2048];
+	char        line[3072];
 	int         n  = 0;
 	const auto  mb = [](uint64_t b) { return static_cast<double>(b) / (1024.0 * 1024.0); };
 	n += std::snprintf(line + n, sizeof(line) - n,
@@ -175,6 +358,21 @@ void Report() {
 		n += std::snprintf(line + n, sizeof(line) - n, " %s %llu (%.1f MB, %.2f ms, peor %.2f ms)", KindName(k),
 		                   static_cast<unsigned long long>(count), mb(bytes), static_cast<double>(us) / 1000.0,
 		                   static_cast<double>(worst) / 1000.0);
+	}
+	{
+		const auto frames = std::max<uint64_t>(1, g_gpu_frames.exchange(0));
+		const auto cmp_n  = std::max<uint64_t>(1, g_w_cmp_n.exchange(0));
+		const auto drop_n = std::max<uint64_t>(1, g_w_drop_n.exchange(0));
+		n += std::snprintf(line + n, sizeof(line) - n,
+		                   " | hilo GPU por fotograma: comprobar %.3f ms, soltar(armar) %.3f ms, peor %.2f ms"
+		                   " | trabajador: comparar %.2f ms/tarea (peor %.2f), soltar %.2f ms/tarea (peor %.2f)",
+		                   static_cast<double>(g_gpu_check_us.exchange(0)) / 1000.0 / static_cast<double>(frames),
+		                   static_cast<double>(g_gpu_arm_us.exchange(0)) / 1000.0 / static_cast<double>(frames),
+		                   static_cast<double>(g_gpu_worst_us.exchange(0)) / 1000.0,
+		                   static_cast<double>(g_w_cmp_us.exchange(0)) / 1000.0 / static_cast<double>(cmp_n),
+		                   static_cast<double>(g_w_cmp_worst.exchange(0)) / 1000.0,
+		                   static_cast<double>(g_w_drop_us.exchange(0)) / 1000.0 / static_cast<double>(drop_n),
+		                   static_cast<double>(g_w_drop_worst.exchange(0)) / 1000.0);
 	}
 	n += std::snprintf(line + n, sizeof(line) - n, " | excluidas (total):");
 	for (size_t k = 0; k < g_skip.size(); k++) {
