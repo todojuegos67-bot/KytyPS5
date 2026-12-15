@@ -80,9 +80,14 @@ struct Pasada {
 	bool                               verifica = false;
 	Rastro                             rastro_pasada, rastro_serie;
 	std::vector<uint32_t>              tabla; // (un bloque indirecto leido a traves del registro de la pasada)
+	// (revision bd82e0f5f, 3) Las tablas de los bloques indirectos de la DCB (y de sus IB), miradas en el hilo de render al
+	// empezar la DCB: escritas por la GPU sin descargar (`sucias`) o no. La pasada decide SOLO con esto (determinista): una
+	// tabla sucia o que el escaneo no vio (rama de IB, IB anidado de mas) para la pasada.
+	std::vector<uint64_t> tablas_limpias, tablas_sucias;
+	std::atomic<bool>     parar {false}, salido {false}; // (cierre del juego: el hilo sale del bucle)
 	// Contadores del hilo de la pasada; el render los suma a Stats cuando `lista` (acquire).
 	uint64_t w_ns = 0, w_fotos = 0, w_dcbs = 0, w_incompletas = 0, w_sobre_tope = 0, w_parcheadas = 0, w_corte_gpu = 0,
-	         w_corte_escrita = 0;
+	         w_corte_escrita = 0, w_corte_sin_escanear = 0;
 };
 
 } // namespace Libs::Graphics::Mt::Foto

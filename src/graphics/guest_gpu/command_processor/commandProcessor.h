@@ -237,6 +237,7 @@ public:
 	// toma la foto de cada draw/dispatch; con KYTY_MT_VERIFICA=1 la serie la compara en cada uno. `sin_ccb` false: nada. // [MT-FOTO]
 	void FotoMtEmpieza(std::span<const uint32_t> commands, bool sin_ccb); // [MT-FOTO]
 	void FotoMtSuelta() noexcept { m_foto_mt = nullptr; } // [MT-FOTO]
+	void FotoMtTermina() noexcept; // [MT-FOTO]
 
 	[[nodiscard]] uint64_t GetSubmitId() const { return m_submit_id; }
 	void                   SetSubmitId(uint64_t submit_id) { m_submit_id = submit_id; }
@@ -250,6 +251,7 @@ private:
 	void FotoMtAnota(const uint32_t* packet, uint32_t opcode) noexcept; // [MT-FOTO]
 	[[nodiscard]] bool FotoMtMarcador(const uint32_t* packet, uint32_t remaining_dw) noexcept; // [MT-FOTO]
 	[[nodiscard]] int  FotoMtIndirecto(const uint32_t* packet, uint32_t remaining_dw, uint32_t opcode); // [MT-FOTO]
+	void FotoMtEscanea(Mt::Foto::Pasada& p, std::span<const uint32_t> commands, uint32_t nivel); // [MT-FOTO]
 	void FotoMtToma(Mt::Foto::Estado& e) const; // [MT-FOTO]
 	[[nodiscard]] bool FotoMtIgual(const Mt::Foto::Estado& e) const; // [MT-FOTO]
 	// (rn-envio) La lista nativa de un tramo de DCB parada en un WAIT_REG_MEM: se reanuda al volver a `m_rn_paquete`.

@@ -825,3 +825,14 @@ de linea).
 - FotoEstadoSim: control "la pasada lee el bloque indirecto sin su registro" (el rastro del log: WRITE_DATA y luego SET
   indirecto) detectado; tablas de la GPU sin descargar: la pasada para y 0 diferencias; la pasada en su hilo con el mismo
   protocolo: mismas comparaciones que sin hilo y 0 diferencias; TSan 0 avisos, control TSan (publicar antes de escribir) 23.
+- (revision de bd82e0f5f) 1: al salir de CADA parte de una DCB con foto (RAII en GuestGpu::Process, antes de que el
+  llamante la de por completa: EOP) el render espera a que la pasada acabe (`FotoMtTermina`): la pasada nunca lee una DCB
+  ya completa (memoria reescrita/liberada). Sin KYTY_MT_VERIFICA=1 no se lanza la pasada (nadie usa las fotos todavia).
+  2: la pasada no se destruye nunca (puntero sin liberar); un `atexit` (registrado tras crear el hilo: corre antes de los
+  destructores estaticos de antes) espera la DCB en curso, pide parar y espera a que el hilo salga del bucle.
+  3: determinista: las tablas de los bloques indirectos de la DCB y de sus IB (hasta 4 niveles; una rama de IB no se
+  sigue) se miran en el hilo de render AL EMPEZAR la DCB (`FotoMtEscanea`: sucias = escritas por la GPU sin descargar); la
+  pasada decide solo con eso: tabla sucia o no escaneada -> para. 4: log con el hilo de render desglosado: lanzar y
+  escanear, esperar a la pasada al empezar y al acabar la DCB, comparar y esperar fotos.
+  Simulacion con TSan: 0 avisos; controles FOTO_CONTROL=liberada (reescribir la DCB sin esperar a la pasada) 13 avisos,
+  FOTO_CONTROL=cierre (liberar las fotos a mitad de pasada) 6 avisos, FOTO_CONTROL_TSAN=1 (publicar antes de escribir) 23.

@@ -9,7 +9,8 @@
 // durante la DCB (lo que la pasada no puede ver: el riesgo real que mide el verificador), pasada antes del reseteo de la DCB
 // (Reset/ResetDeCe) y ventana sin resincronizar. Ademas: tramos de mas de 256 draws saltados (resincroniza) y el tope.
 //   g++ -std=c++20 -O2 -pthread -I src tests/FotoEstadoSim.cpp -o foto && ./foto 3000000 3
-//   TSan: -O1 -g -fsanitize=thread; FOTO_CONTROL_TSAN=1 publica la foto antes de escribirla (control: avisos de TSan).
+//   TSan: -O1 -g -fsanitize=thread; controles (avisos de TSan): FOTO_CONTROL_TSAN=1 publica la foto antes de escribirla,
+//   FOTO_CONTROL=liberada reescribe la DCB sin esperar a la pasada, FOTO_CONTROL=cierre libera las fotos a mitad de pasada.
 #include "graphics/guest_gpu/mt/fotoBusca.h"
 
 #include <array>
@@ -238,10 +239,23 @@ Res Caso(uint64_t semilla, size_t paquetes, const Opc& o, bool hilo = false) {
 			pasada.Run(dcb, false);
 			lista.store(true, std::memory_order_release);
 		});
+		static const char* control = std::getenv("FOTO_CONTROL");
+		if (control != nullptr && std::strcmp(control, "cierre") == 0) { // (cierre a mitad de pasada sin pararla)
+			for (auto& f: fotos) f.reset();
+			t.join();
+			return res;
+		}
 		Proc serie;
 		serie.s = serie0, serie.mem = &mem, serie.ibs = &ibs, serie.o = &o, serie.fotos = &fotos, serie.res = &res;
 		serie.publicadas = &publicadas, serie.lista = &lista;
 		serie.Run(dcb, true);
+		// (revision bd82e0f5f) Antes de dar la DCB por completa y reescribir su memoria, esperar a la pasada (`lista`), y al
+		// cerrar, pararla antes de liberar sus fotos. Controles (con TSan): FOTO_CONTROL=liberada / cierre no esperan.
+		if (control != nullptr && std::strcmp(control, "liberada") == 0) {
+			for (auto& w: const_cast<std::vector<uint32_t>&>(dcb)) w = H(NOP, 1); // (la DCB reescrita tras completar)
+		} else {
+			while (!lista.load(std::memory_order_acquire)) std::this_thread::yield();
+		}
 		t.join();
 		res.fotos = pasada.n, res.paradas = pasada.parada, res.sobre_tope = res_pasada.sobre_tope;
 		return res;
