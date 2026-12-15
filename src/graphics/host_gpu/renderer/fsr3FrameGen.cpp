@@ -847,15 +847,21 @@ vk::Result Present(vk::Queue queue, const vk::PresentInfoKHR& present) {
 	return static_cast<vk::Result>(result);
 }
 
+static std::atomic<bool> g_reset_next {false};
+void ResetNext() {
+	g_reset_next.store(true);
+}
+
 void Configure(vk::SwapchainKHR swapchain, uint64_t frame, vk::Rect2D rect, vk::Image hudless,
                const DumpGenerated& dump) {
 	FfxFrameGenerationConfig config {};
 	{
 		std::lock_guard lock(g_mutex);
 		const bool repeat = frame == g_last_configured;
+		const bool forced = !repeat && g_reset_next.exchange(false);
 		if (frame != 0 && g_prepared[frame % g_prepared.size()].id == frame) {
 			// A repeated frame has nothing new: generate from a reset, which copies it.
-			g_prepared[frame % g_prepared.size()].reset |= repeat;
+			g_prepared[frame % g_prepared.size()].reset |= repeat || forced;
 		}
 		g_last_configured = frame;
 		g_dump            = dump ? &dump : nullptr;

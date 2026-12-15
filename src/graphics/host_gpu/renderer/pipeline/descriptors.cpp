@@ -2067,6 +2067,84 @@ static uint64_t BindlessLoadingBytes() {
 }
 static uint64_t g_bindless_loading_frames = 0; // para [bindless-pending]
 
+// KYTY_BINDLESS_LOAD_EXIT=1 (apagado por defecto): ventana de salida de carga. Medido en
+// texturas-20261214-095645: las 177 esperas de 6-10 fotogramas son todas por presupuesto y caen en
+// los fotogramas 1017-1028, los primeros del 3D tras la carga (1,25 GB pedidos de golpe, fotogramas
+// de 30-140 ms); en juego estable todas las esperas son de 2 (el minimo). Son claves que un dibujo
+// ya muestrea (no las del heap entero como el write-ahead, que lleno la VRAM): los mismos bytes se
+// suben igual unos fotogramas despues, la ventana solo los adelanta.
+// - Se abre con 3 fotogramas seguidos de mas de 100 ms (carga: 150-900 ms; un tiron aislado de juego no).
+// - Se cierra con 20 fotogramas seguidos de menos de 45 ms, con 10 rondas seguidas que no la necesitan
+//   (<= 24 MB, lo que ya cabe en la via rapida) o a los 150 fotogramas del ultimo lento.
+// - Dentro, el tope no son MB fijos sino tiempo: KYTY_BINDLESS_LOAD_EXIT_MS (por defecto 250) entre
+//   el coste medido por MB (subida + detiling, media movil; empieza en 0,3 ms/MB).
+// - Tope de VRAM: nada por la ventana si la memoria del dispositivo (VK_EXT_memory_budget) pasaria
+//   de KYTY_BINDLESS_LOAD_EXIT_VRAM (por defecto 90 %) del presupuesto; sin informe de memoria, no se abre.
+// Fuera de la ventana todo sigue igual (presupuesto, via rapida, forzadas).
+static bool BindlessLoadExitEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_BINDLESS_LOAD_EXIT");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
+}
+static double BindlessLoadExitMillis() {
+	static const double ms = [] {
+		const char* value  = std::getenv("KYTY_BINDLESS_LOAD_EXIT_MS");
+		const auto  parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0ull;
+		return static_cast<double>(parsed != 0 ? parsed : 250ull);
+	}();
+	return ms;
+}
+static uint32_t BindlessLoadExitVramPercent() {
+	static const uint32_t percent = [] {
+		const char* value  = std::getenv("KYTY_BINDLESS_LOAD_EXIT_VRAM");
+		const auto  parsed = value != nullptr ? std::strtoul(value, nullptr, 10) : 0ul;
+		return parsed != 0 && parsed <= 95ul ? static_cast<uint32_t>(parsed) : 90u;
+	}();
+	return percent;
+}
+struct BindlessLoadExitState {
+	uint64_t                              last_frame = UINT64_MAX;
+	std::chrono::steady_clock::time_point last_change {};
+	uint32_t                              slow_run = 0, quick_run = 0, age = 0;
+	uint32_t                              calm_run = 0; // rondas seguidas que la ventana no necesito (<= 24 MB)
+	bool                                  open = false;
+	double                                ms_per_mb = 0.3; // medido: ~0,3 ms/MB; se ajusta solo
+	// KYTY_BINDLESS_STATS: [bindless-salida]
+	uint64_t windows = 0, frames = 0, keys = 0, bytes = 0, vram_stops = 0, time_stops = 0;
+	double   max_ms = 0.0;
+};
+static BindlessLoadExitState g_load_exit;
+static bool BindlessLoadExitWindow(uint64_t frame) {
+	auto& st = g_load_exit;
+	if (frame != st.last_frame) {
+		const auto now = std::chrono::steady_clock::now();
+		const auto ms  = std::chrono::duration_cast<std::chrono::milliseconds>(now - st.last_change).count();
+		// Solo saltos de un fotograma (como BindlessLoadingFrame): una pausa sin bindless no cuenta.
+		if (st.last_frame != UINT64_MAX && frame == st.last_frame + 1u) {
+			st.slow_run  = ms > 100 ? st.slow_run + 1u : 0u;
+			st.quick_run = ms < 45 ? st.quick_run + 1u : 0u;
+		}
+		if (st.slow_run >= 3u) {
+			st.windows += st.open ? 0u : 1u;
+			st.open     = true;
+			st.age      = 0;
+			st.calm_run = 0;
+		} else if (st.open) {
+			st.age++;
+			// Rafaga terminada (10 rondas seguidas con lo que cabe sin ventana), juego fluido o 150 fotogramas.
+			if (st.quick_run >= 20u || st.calm_run >= 10u || st.age > 150u) {
+				st.open = false;
+			}
+		}
+		st.frames += st.open ? 1u : 0u;
+		st.last_frame  = frame;
+		st.last_change = now;
+	}
+	return st.open;
+}
+
 // Asentado por escritura (KYTY_BINDLESS_WRITE_AHEAD=1; apagado por defecto): cada entrada nueva que el
 // juego escribe en un heap bindless (write watch, SyncWrittenBindlessEntries) se encola por orden
 // de escritura y se asienta antes de que un dibujo la pida, como el prescan del heap RT.
@@ -3141,21 +3219,30 @@ void RenderExecutor::ResolveBindlessRequests() {
 	// Sin informe de memoria la cortina sigue (y se quita por las rondas), pero las subidas van por el camino de siempre.
 	const bool    curtain_on = Common::LoadCurtain::Enabled() && Common::LoadCurtain::Holding();
 	const bool    curtain    = curtain_on && m_context.GetGraphics().CanReportMemoryUsage();
-	uint64_t curtain_cap = 0, curtain_room = 0, curtain_spent = 0, curtain_left = 0, curtain_new = 0;
+	Common::LoadCurtain::Gate gate;
+	uint64_t curtain_left = 0, curtain_new = 0;
 	const auto curtain_t0 = curtain ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 	if (curtain) {
-		const auto& gfx    = m_context.GetGraphics();
-		const auto  budget = gfx.GetTotalMemoryBudget();
-		const auto  used   = gfx.GetDeviceMemoryUsage();
-		const auto  top    = budget > (256ull << 20u) ? budget - (256ull << 20u) : 0ull;
-		curtain_room       = top > used ? top - used : 0u;
-		curtain_cap        = static_cast<uint64_t>(250.0 / std::max(curtain_ms_per_mb, 0.05) * 1048576.0);
+		const auto& gfx = m_context.GetGraphics();
+		gate            = Common::LoadCurtain::Gate::Make(gfx.GetTotalMemoryBudget(), gfx.GetDeviceMemoryUsage(), curtain_ms_per_mb);
 	}
 	if (curtain_on) {
 		for (const auto& w: wants) {
 			curtain_new += w.first == snapshot_frame ? 1u : 0u;
 		}
 	}
+	// Ventana de salida de carga (KYTY_BINDLESS_LOAD_EXIT=1): tope por tiempo y por VRAM real.
+	const bool exit_window = !curtain_on && BindlessLoadExitEnabled() && BindlessLoadExitWindow(frame) &&
+	                         m_context.GetGraphics().CanReportMemoryUsage();
+	uint64_t exit_cap = 0, exit_headroom = 0, exit_spent = 0;
+	if (exit_window) {
+		const auto& gfx       = m_context.GetGraphics();
+		const auto  vram_top  = gfx.GetTotalMemoryBudget() / 100u * BindlessLoadExitVramPercent();
+		const auto  vram_used = gfx.GetDeviceMemoryUsage();
+		exit_headroom         = vram_top > vram_used ? vram_top - vram_used : 0u;
+		exit_cap = static_cast<uint64_t>(BindlessLoadExitMillis() / std::max(g_load_exit.ms_per_mb, 0.05) * 1048576.0);
+	}
+	const auto exit_t0 = exit_window ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 	for (auto& w: wants) {
 		auto& heap = *w.heap;
 		const auto key = w.key;
@@ -3171,8 +3258,7 @@ void RenderExecutor::ResolveBindlessRequests() {
 			ps.sampled_frame++;
 		}
 		if (curtain) {
-			const bool fits = w.bytes <= curtain_room && (curtain_spent == 0 || curtain_spent + w.bytes <= curtain_cap);
-			if (!fits) {
+			if (!gate.Admit(w.bytes)) {
 				curtain_left++;
 				note_left(*w.seen, w.bytes);
 				continue;
@@ -3180,15 +3266,38 @@ void RenderExecutor::ResolveBindlessRequests() {
 			auto&      counter = m_context.GetTextureCache().uploaded_bytes_total;
 			const auto before  = counter.load(std::memory_order_relaxed);
 			const bool ok      = ResolveBindlessKey(heap, key);
-			const auto charged = std::max<uint64_t>(counter.load(std::memory_order_relaxed) - before, ok ? w.bytes : 0u);
-			curtain_spent += charged;
-			curtain_room -= std::min(curtain_room, charged);
+			gate.Charge(std::max<uint64_t>(counter.load(std::memory_order_relaxed) - before, ok ? w.bytes : 0u));
 			if (ok) {
 				note_resolved(heap, key, w.bytes, w.desc);
 			} else {
-				w.seen->failed++; // sin datos: igual que sin cortina (no retiene 30 s por una clave rota)
+				w.seen->failed++; // sin datos: igual que sin cortina (no retiene por una clave rota)
 			}
 			continue;
+		}
+		if (exit_window && w.bytes != 0) {
+			const bool fits_vram = w.bytes <= exit_headroom;
+			const bool fits_time = exit_spent == 0 || exit_spent + w.bytes <= exit_cap;
+			if (fits_vram && fits_time) {
+				auto&      counter = m_context.GetTextureCache().uploaded_bytes_total;
+				const auto before  = counter.load(std::memory_order_relaxed);
+				const bool ok      = ResolveBindlessKey(heap, key);
+				const auto up      = counter.load(std::memory_order_relaxed) - before;
+				const auto charged = std::max<uint64_t>(up, ok ? w.bytes : 0u);
+				exit_spent += charged;
+				FeedbackFrame(frame);
+				g_feedback_spent += charged; // el camino de siempre ve lo ya gastado (como en la simulacion)
+				exit_headroom -= std::min(exit_headroom, charged);
+				if (ok) {
+					g_load_exit.keys++;
+					g_load_exit.bytes += up;
+					note_resolved(heap, key, w.bytes, w.desc);
+				} else {
+					w.seen->failed++;
+				}
+				continue;
+			}
+			// No cabe: sigue por el camino de siempre (mismos topes que sin la ventana).
+			(fits_vram ? g_load_exit.time_stops : g_load_exit.vram_stops)++;
 		}
 		const bool fast_lane = w.bytes != 0 && w.bytes <= fast_cut && fast_spent + w.bytes <= fast_budget;
 		// Fotograma de carga: todas las pedidas que quepan en KYTY_BINDLESS_LOAD_MB y 1024 claves.
@@ -3229,13 +3338,20 @@ void RenderExecutor::ResolveBindlessRequests() {
 		}
 	}
 	if (curtain) {
-		if (curtain_spent >= (8u << 20u)) {
-			const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - curtain_t0).count();
-			curtain_ms_per_mb = 0.8 * curtain_ms_per_mb + 0.2 * (ms / (static_cast<double>(curtain_spent) / 1048576.0));
-		}
+		const double ms   = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - curtain_t0).count();
+		curtain_ms_per_mb = Common::LoadCurtain::UpdateMsPerMb(curtain_ms_per_mb, ms, gate.spent);
 	}
 	if (curtain_on) {
-		Common::LoadCurtain::NoteRound(frame, curtain ? curtain_left : round_left, curtain_new, curtain_spent);
+		Common::LoadCurtain::NoteRound(frame, curtain ? curtain_left : round_left, curtain_new, gate.spent);
+	}
+	if (exit_window) {
+		g_load_exit.calm_run = exit_spent <= (24u << 20u) ? g_load_exit.calm_run + 1u : 0u;
+	}
+	if (exit_window && exit_spent >= (8u << 20u)) {
+		// Coste real de la ronda (subida + detiling en este hilo) por MB, media movil.
+		const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - exit_t0).count();
+		g_load_exit.ms_per_mb = 0.8 * g_load_exit.ms_per_mb + 0.2 * (ms / (static_cast<double>(exit_spent) / 1048576.0));
+		g_load_exit.max_ms    = std::max(g_load_exit.max_ms, ms);
 	}
 	g_feedback_backlog = round_left != 0;
 	if (ps.first_seen.size() > 16384) {
@@ -3289,6 +3405,16 @@ void RenderExecutor::ResolveBindlessRequests() {
 			                 : 0.0,
 			             ps.exit_backlog, ps.exit_vram, ps.exit_time, ps.exit_quota, ps.queue_dropped);
 			ps.exit_backlog = ps.exit_vram = ps.exit_time = ps.exit_quota = ps.queue_dropped = 0;
+			if (BindlessLoadExitEnabled()) {
+				auto& le = g_load_exit;
+				std::fprintf(stderr,
+				             "[bindless-salida] ventanas=%" PRIu64 " abierta=%d fotogramas=%" PRIu64 " claves=%" PRIu64
+				             " MB=%" PRIu64 " ms/MB=%.3f ronda_max=%.1f ms topes: vram=%" PRIu64 " tiempo=%" PRIu64 "\n",
+				             le.windows, le.open ? 1 : 0, le.frames, le.keys, le.bytes >> 20u, le.ms_per_mb, le.max_ms,
+				             le.vram_stops, le.time_stops);
+				le.frames = le.keys = le.bytes = le.vram_stops = le.time_stops = 0;
+				le.max_ms = 0.0;
+			}
 			ps.ahead = ps.ahead_bytes = ps.ahead_dropped = ps.first_requests = 0;
 			g_bindless_loading_frames = 0;
 			std::fflush(stderr);
