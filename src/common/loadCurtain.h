@@ -17,15 +17,17 @@
 // Deteccion ([long-frame] de texturas-20261214-095645, -092213 y partida-20261214-222958): la pantalla
 // de carga tiene 2-30 dibujos por fotograma, 50-900 ms, crea 100-1200 MB de texturas y hace lotes de
 // AMM (0-29 por fotograma); el 3D tiene siempre 950-3700 dibujos, tambien en los tirones de juego.
-// Una racha 2D es una serie de fotogramas de menos de 128 dibujos; cualquier fotograma de 128 o mas la
-// corta. La cortina se pone en el primer fotograma de 400 dibujos o mas si la racha tuvo una carga:
-// 3 o mas fotogramas SEGUIDOS de mas de 50 ms (en [ft] de la carga: 223 134 215 59.9 150) que entre
-// ellos crearon 512 MB de texturas e hicieron 8 lotes de AMM (senal positiva: un menu no los crea).
+// Tramo sin 3D: fotogramas de menos de 400 dibujos (la pantalla de carga tiene fotogramas de hasta 188
+// en reaparecer-20261215-092816). La cortina se pone en el primer fotograma 3D si en ese tramo hubo
+// una carga: en una ventana de 3 s (por tiempo, no por fotogramas seguidos) se crearon 1 GB de
+// texturas y hubo 16 lotes de AMM. Un menu o una pausa no crean eso; un tiron de juego es 3D.
 // Se quita cuando hay 9 fotogramas 3D retenidos (el 3D pide algunas texturas de la escena unos fotogramas tarde) y 4 fotogramas seguidos con una ronda tranquila de
-// bindless (nada pendiente, 2 claves nuevas como mucho, 32 MB subidos como mucho), o a los
+// bindless (nada pendiente, 32 MB subidos como mucho) y la ultima sin claves nuevas (o 12 tranquilos), o a los
 // KYTY_LOAD_CURTAIN_MS (por defecto 5000: el juego sigue corriendo detras de la imagen).
 // Frame generation: mientras esta puesta no se genera contra la imagen retenida (FSR: repeticion =
 // copia; DLSS-G: sin fotograma nuevo) y los 2 primeros fotogramas reales van con reset (TakeFgReset).
+// Si se agota el tope, lo que quedo pendiente sube despues sin rafagas: como mucho 1 ms por ronda
+// (DrainGate), y una clave mayor que eso sola, cuando la ronda no ha subido nada mas.
 // Mientras esta puesta, el recorte de VRAM libera hasta KYTY_LOAD_CURTAIN_TRIM_MB_PER_S (4096).
 // Sin el contador de dibujos (KYTY_FLOOR_LOG=0) todo cuenta como 2D y nunca se pone.
 namespace Common::LoadCurtain {
@@ -46,8 +48,10 @@ inline uint64_t EnvU64(const char* name, uint64_t fallback) {
 
 struct State {
 	std::atomic<bool>     holding {false};
-	std::atomic<uint32_t> calm {0};     // fotogramas seguidos con ronda tranquila (hilo de la GPU)
+	std::atomic<uint32_t> calm {0};
+	std::atomic<uint64_t> last_new {1}; // claves nuevas de la ultima ronda     // fotogramas seguidos con ronda tranquila (hilo de la GPU)
 	std::atomic<uint32_t> fg_reset {0}; // presentaciones reales que aun van con reset de la FG
+	std::atomic<bool>     drain {false}; // tras el tope: lo pendiente de la cortina sube sin rafagas
 	std::atomic<uint64_t> holds {0}, timeouts {0}, held_frames {0}, last_ms {0};
 };
 
@@ -86,6 +90,17 @@ struct Gate {
         room -= std::min(room, bytes);
 	}
 };
+// Tras el tope: claves pedidas antes de quitar la cortina, como mucho 1 ms de subida por ronda.
+struct DrainGate {
+	uint64_t cap = 0, spent = 0;
+	static DrainGate Make(double ms_per_mb) {
+		DrainGate g;
+		g.cap = static_cast<uint64_t>(1.0 / std::max(ms_per_mb, 0.05) * 1048576.0);
+		return g;
+	}
+	[[nodiscard]] bool Admit(uint64_t bytes) const { return spent == 0 || spent + bytes <= cap; }
+	void               Charge(uint64_t bytes) { spent += bytes; }
+};
 inline double UpdateMsPerMb(double current, double round_ms, uint64_t bytes) {
 	return bytes < (8u << 20u) ? current : 0.8 * current + 0.2 * (round_ms / (static_cast<double>(bytes) / 1048576.0));
 }
@@ -105,7 +120,10 @@ inline void NoteRound(uint64_t frame, uint64_t left, uint64_t new_keys, uint64_t
 		return;
 	}
 	static uint64_t calm_frame = UINT64_MAX;
-	if (left == 0 && new_keys <= 2u && bytes <= (32ull << 20u)) {
+	// El streaming normal trae 0-5 claves por fotograma: no corta la calma, pero la cortina solo se
+	// quita tras una ronda sin claves nuevas (nada pedido en el ultimo fotograma retenido).
+	s.last_new.store(new_keys, std::memory_order_release);
+	if (left == 0 && bytes <= (32ull << 20u)) {
 		if (frame != calm_frame) {
 			calm_frame = frame;
 			s.calm.fetch_add(1, std::memory_order_acq_rel);
@@ -122,17 +140,24 @@ inline bool OnFlip() {
 	static uint64_t          last_draws = 0, last_tex = 0, last_amm = 0;
 	static Clock::time_point last_time {}, hold_start {};
 	static bool              first = true;
-	static uint32_t          run2d = 0, slow_seq = 0, held3d = 0;
-	static uint64_t          seq_tex = 0, seq_amm = 0;
-	static bool              loaded = false; // la racha 2D tuvo una carga (ver arriba)
-	static const uint64_t    limit_ms = EnvU64("KYTY_LOAD_CURTAIN_MS", 5000);
-	auto&                    c        = FloorStats::Get();
-	auto&                    s        = Get();
-	const uint64_t           draws    = c.draws.load(std::memory_order_relaxed);
-	const uint64_t           tex      = c.tex_created_bytes.load(std::memory_order_relaxed);
-	const uint64_t           amm      = c.amm_batches.load(std::memory_order_relaxed);
-	const auto               now      = Clock::now();
-	const uint64_t           d        = draws - last_draws;
+	static uint32_t          held3d = 0;
+	static bool              loaded = false; // el tramo sin 3D tuvo una carga
+	struct Sample {
+		int64_t  ms;
+		uint64_t tex, amm;
+	};
+	static Sample   window[256];
+	static uint32_t w_head = 0, w_count = 0;
+	static int64_t  w_ms = 0;
+	static uint64_t w_tex = 0, w_amm = 0;
+	static const uint64_t limit_ms = EnvU64("KYTY_LOAD_CURTAIN_MS", 5000);
+	auto&                 c        = FloorStats::Get();
+	auto&                 s        = Get();
+	const uint64_t        draws    = c.draws.load(std::memory_order_relaxed);
+	const uint64_t        tex      = c.tex_created_bytes.load(std::memory_order_relaxed);
+	const uint64_t        amm      = c.amm_batches.load(std::memory_order_relaxed);
+	const auto            now      = Clock::now();
+	const uint64_t        d        = draws - last_draws;
 	const auto ms = first ? int64_t {0} : static_cast<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now - last_time).count());
 	const uint64_t t = tex - last_tex;
 	const uint64_t a = amm - last_amm;
@@ -142,43 +167,60 @@ inline bool OnFlip() {
 	last_amm   = amm;
 	last_time  = now;
 	bool holding = s.holding.load(std::memory_order_relaxed);
-	if (d < 128u) {
-		run2d++;
-		if (ms > 50) {
-			slow_seq++;
-			seq_tex += t;
-			seq_amm += a;
-		} else {
-			slow_seq = 0;
-			seq_tex = seq_amm = 0;
+	if (d < 400u) {
+		// Tramo sin 3D: ventana de los ultimos 3 s (por tiempo, no por fotogramas seguidos).
+		if (w_count == 256u) {
+			const auto& old = window[(w_head + 256u - w_count) % 256u];
+			w_ms -= old.ms;
+			w_tex -= old.tex;
+			w_amm -= old.amm;
+			w_count--;
 		}
-		loaded = loaded || (slow_seq >= 3u && seq_tex >= (512ull << 20u) && seq_amm >= 8u);
+		window[w_head] = {ms, t, a};
+		w_head         = (w_head + 1u) % 256u;
+		w_count++;
+		w_ms += ms;
+		w_tex += t;
+		w_amm += a;
+		while (w_count > 1u && w_ms - window[(w_head + 256u - w_count) % 256u].ms >= 3000) {
+			const auto& old = window[(w_head + 256u - w_count) % 256u];
+			w_ms -= old.ms;
+			w_tex -= old.tex;
+			w_amm -= old.amm;
+			w_count--;
+		}
+		loaded = loaded || (w_tex >= (1024ull << 20u) && w_amm >= 16u);
 	} else {
-		if (d >= 400u && !holding && loaded) {
+		if (!holding && loaded) {
 			holding    = true;
 			held3d     = 0;
 			hold_start = now;
 			s.calm.store(0, std::memory_order_release);
+			s.last_new.store(1, std::memory_order_release);
 			s.holds.fetch_add(1, std::memory_order_relaxed);
 			s.holding.store(true, std::memory_order_release);
-			std::fprintf(stderr, "[cortina] puesta: racha 2D de %u fotogramas con carga\n", run2d);
+			std::fprintf(stderr, "[cortina] puesta: carga sin 3D con 1 GB de texturas y 16 lotes AMM en 3 s\n");
 		}
-		run2d = slow_seq = 0;
-		seq_tex = seq_amm = 0;
 		loaded  = false;
+		w_count = 0;
+		w_ms    = 0;
+		w_tex = w_amm = 0;
 	}
 	if (!holding) {
 		return false;
 	}
 	held3d += d >= 400u ? 1u : 0u;
 	const auto held_ms = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now - hold_start).count());
-	const bool ready   = held3d >= 9u && s.calm.load(std::memory_order_acquire) >= 4u;
+	// Con 12 fotogramas tranquilos la rafaga de la carga ya paso: lo nuevo es streaming normal.
+	const auto calm    = s.calm.load(std::memory_order_acquire);
+	const bool ready   = held3d >= 9u && calm >= 4u && (s.last_new.load(std::memory_order_acquire) == 0u || calm >= 12u);
 	if (ready || held_ms > limit_ms) {
 		s.holding.store(false, std::memory_order_release);
 		s.fg_reset.store(2, std::memory_order_release); // los 2 primeros reales, sin interpolar contra la carga
 		s.last_ms.store(held_ms, std::memory_order_relaxed);
 		if (!ready) {
 			s.timeouts.fetch_add(1, std::memory_order_relaxed);
+			s.drain.store(true, std::memory_order_release);
 		}
 		std::fprintf(stderr, "[cortina] quitada: %s tras %llu ms, %u fotogramas 3D retenidos\n",
 		             ready ? "texturas listas" : "TOPE DE TIEMPO", static_cast<unsigned long long>(held_ms), held3d);

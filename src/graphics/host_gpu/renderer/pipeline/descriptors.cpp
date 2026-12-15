@@ -3226,6 +3226,15 @@ void RenderExecutor::ResolveBindlessRequests() {
 		const auto& gfx = m_context.GetGraphics();
 		gate            = Common::LoadCurtain::Gate::Make(gfx.GetTotalMemoryBudget(), gfx.GetDeviceMemoryUsage(), curtain_ms_per_mb);
 	}
+	// Tras el tope de la cortina: lo que se pidio antes de quitarla sube sin rafagas (DrainGate).
+	static uint64_t drain_frame = UINT64_MAX;
+	const bool      drain       = !curtain_on && Common::LoadCurtain::Enabled() &&
+	                   Common::LoadCurtain::Get().drain.load(std::memory_order_acquire);
+	if (drain && drain_frame == UINT64_MAX) {
+		drain_frame = snapshot_frame;
+	}
+	Common::LoadCurtain::DrainGate drain_gate = Common::LoadCurtain::DrainGate::Make(curtain_ms_per_mb);
+	uint64_t                       drain_keys = 0;
 	if (curtain_on) {
 		for (const auto& w: wants) {
 			curtain_new += w.first == snapshot_frame ? 1u : 0u;
@@ -3271,6 +3280,23 @@ void RenderExecutor::ResolveBindlessRequests() {
 				note_resolved(heap, key, w.bytes, w.desc);
 			} else {
 				w.seen->failed++; // sin datos: igual que sin cortina (no retiene por una clave rota)
+			}
+			continue;
+		}
+		if (drain && w.first <= drain_frame) {
+			drain_keys++;
+			if (!drain_gate.Admit(w.bytes)) {
+				note_left(*w.seen, w.bytes);
+				continue;
+			}
+			auto&      counter = m_context.GetTextureCache().uploaded_bytes_total;
+			const auto before  = counter.load(std::memory_order_relaxed);
+			const bool ok      = ResolveBindlessKey(heap, key);
+			drain_gate.Charge(std::max<uint64_t>(counter.load(std::memory_order_relaxed) - before, ok ? w.bytes : 0u));
+			if (ok) {
+				note_resolved(heap, key, w.bytes, w.desc);
+			} else {
+				w.seen->failed++;
 			}
 			continue;
 		}
@@ -3340,6 +3366,10 @@ void RenderExecutor::ResolveBindlessRequests() {
 	if (curtain) {
 		const double ms   = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - curtain_t0).count();
 		curtain_ms_per_mb = Common::LoadCurtain::UpdateMsPerMb(curtain_ms_per_mb, ms, gate.spent);
+	}
+	if (drain && drain_keys == 0) {
+		drain_frame = UINT64_MAX; // nada de antes de quitar la cortina: fin del drenaje
+		Common::LoadCurtain::Get().drain.store(false, std::memory_order_release);
 	}
 	if (curtain_on) {
 		Common::LoadCurtain::NoteRound(frame, curtain ? curtain_left : round_left, curtain_new, gate.spent);
