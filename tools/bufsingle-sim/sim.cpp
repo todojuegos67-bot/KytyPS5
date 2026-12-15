@@ -605,13 +605,15 @@ static void DelegateThread(uint64_t seed) {
 			bool dropped = false;
 			auto before = DropsNow(a, s, &dropped);
 			std::memcpy(buf.data(), W.ram.data() + (a - W.base), s);
+			// (lo soltado durante la copia se ve aqui; lo soltado despues de copiar no afecta a los bytes copiados)
+			bool dropped2 = false;
+			(void)DropsNow(a, s, &dropped2);
+			const bool changed = !DropsSame(a, s, before);
 			bool ok = true;
 #ifndef OLD_DELEGATE
 			ok = BufSingle::Generation() == gen && !BufSingle::Overlaps(a, s);
 #endif
-			bool dropped2 = false;
-			(void)DropsNow(a, s, &dropped2);
-			if (ok && (dropped || dropped2 || !DropsSame(a, s, before))) V("delegado copio RAM soltada (lectura validada)", a, s);
+			if (ok && (dropped || dropped2 || changed)) V("delegado copio RAM soltada (lectura validada)", a, s);
 			g_del_valid++;
 		} else { // acceso directo / lectura no limpia: pide la vuelta (SendCommandSync), a veces dentro de un recorrido
 			std::unique_ptr<TexOffload::CleanReadScope> scope;
