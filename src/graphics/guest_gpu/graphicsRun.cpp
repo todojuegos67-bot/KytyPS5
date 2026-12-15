@@ -1141,7 +1141,12 @@ void CommandProcessor::FotoMtEscanea(Mt::Foto::Pasada& p, std::span<const uint32
 		} else if (op == Pm4::IT_INDIRECT_BUFFER && len == 4u && nivel < 4) { // (una rama, len 14: no se sigue) // [MT-FOTO]
 			const auto* ib = reinterpret_cast<const uint32_t*>(b[0] | (static_cast<uint64_t>(b[1]) << 32u)); // [MT-FOTO]
 			const uint32_t n = b[2] & 0xfffffu; // [MT-FOTO]
-			if (ib != nullptr && n != 0) FotoMtEscanea(p, std::span<const uint32_t>(ib, n), nivel + 1); // [MT-FOTO]
+			if (ib == nullptr || n == 0) { // [MT-FOTO]
+			} else if (!GetGpuResources().IsMapped(reinterpret_cast<uint64_t>(ib), uint64_t {n} * 4u)) { // [MT-FOTO]
+				return; // (IB sin mapear: no se lee; lo de despues, sin escanear: la pasada para en sus tablas) // [MT-FOTO]
+			} else { // [MT-FOTO]
+				FotoMtEscanea(p, std::span<const uint32_t>(ib, n), nivel + 1); // [MT-FOTO]
+			} // [MT-FOTO]
 		} // [MT-FOTO]
 		at += len; // [MT-FOTO]
 	} // [MT-FOTO]
@@ -1150,7 +1155,7 @@ void CommandProcessor::FotoMtEscanea(Mt::Foto::Pasada& p, std::span<const uint32
 // (hilo de render, al acabar cada parte de una DCB con foto) La pasada ya no lee la DCB: antes de que se de por completa // [MT-FOTO]
 // (EOP) y su memoria se pueda reescribir o liberar. // [MT-FOTO]
 void CommandProcessor::FotoMtTermina() noexcept { // [MT-FOTO]
-	if (m_foto_mt == nullptr || m_foto_mt->lista.load(std::memory_order_acquire)) return; // [MT-FOTO]
+	if (m_foto_mt == nullptr || this == m_foto_mt->cp.get() || m_foto_mt->lista.load(std::memory_order_acquire)) return; // (la pasada misma: nada) // [MT-FOTO]
 	const auto e0 = std::chrono::steady_clock::now(); // [MT-FOTO]
 	m_foto_mt->lista.wait(false, std::memory_order_acquire); // [MT-FOTO]
 	Mt::Foto::S().espera_cierre_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - e0).count()); // [MT-FOTO]
@@ -1209,6 +1214,7 @@ void CommandProcessor::FotoMtEmpieza(std::span<const uint32_t> commands, bool si
 		}); // [MT-FOTO]
 	} // [MT-FOTO]
 	auto& p = *g_foto_mt; // [MT-FOTO]
+	if (p.parar.load(std::memory_order_acquire)) return; // (el juego se cierra: no se lanza otra pasada) // [MT-FOTO]
 	if (!p.lista.load(std::memory_order_acquire)) { // (la DCB anterior aun en la pasada: se espera; no deberia: FotoMtTermina) // [MT-FOTO]
 		const auto e0 = std::chrono::steady_clock::now(); // [MT-FOTO]
 		p.lista.wait(false, std::memory_order_acquire); // [MT-FOTO]
@@ -2385,6 +2391,7 @@ static bool MascaraAtLabel(void* dst, const uint32_t* src, CommandScheduler& sch
 
 void CommandProcessor::WriteData(uint32_t* dst, const uint32_t* src, uint32_t dw_num,
                                  uint32_t write_control) {
+	if (m_foto_mt != nullptr) FotoMtTermina(); // (etiqueta/interrupcion: el juego puede reescribir la DCB; la pasada antes acaba) // [MT-FOTO]
 	const uint32_t dst_sel = ((write_control >> 30u) & 0x1u) | ((write_control >> 7u) & 0x1eu);
 	const bool     write_one_address = ((write_control >> 16u) & 0x1u) != 0;
 
@@ -2467,6 +2474,7 @@ void CommandProcessor::DmaData(uint8_t engine, uint8_t dst_sel, uint8_t dst_cach
                                uint64_t src_address_or_offset_or_immediate, uint32_t num_bytes,
                                uint8_t wait_for_previous, uint8_t write_confirm,
                                uint8_t block_engine) {
+	if (m_foto_mt != nullptr) FotoMtTermina(); // (etiqueta/interrupcion: el juego puede reescribir la DCB; la pasada antes acaba) // [MT-FOTO]
 	EXIT_NOT_IMPLEMENTED(engine > 1);
 	if (num_bytes == 0) {
 		return;
@@ -7741,6 +7749,7 @@ void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_wr
                                         uint32_t event_index, uint32_t event_write_source,
                                         void* dst_gpu_addr, T value, uint32_t interrupt_selector,
                                         uint32_t interrupt_context_id) {
+	if (m_foto_mt != nullptr) FotoMtTermina(); // (etiqueta/interrupcion: el juego puede reescribir la DCB; la pasada antes acaba) // [MT-FOTO]
 	if (!m_state_only && Spec::Current() == nullptr) CullNativo::AntesDeEtiqueta(true); // (paso 2: fin de pipe, contado)
 	static_assert(sizeof(T) == sizeof(uint32_t) || sizeof(T) == sizeof(uint64_t));
 
@@ -8090,6 +8099,7 @@ void CommandProcessor::EmitGlobalBarrier() {
 }
 
 void CommandProcessor::TriggerEopEventAtEndOfPipe(uint32_t interrupt_context_id) {
+	if (m_foto_mt != nullptr) FotoMtTermina(); // (etiqueta/interrupcion: el juego puede reescribir la DCB; la pasada antes acaba) // [MT-FOTO]
 	CheckBuffer();
 	// (KYTY_NATIVE_MEMORY: the event tells the game the work before is done: GpuResourceManager::NativeFlushGpuWrites.)
 	if (!m_state_only) GetGpuResources().NativeFlushGpuWrites();
@@ -8195,6 +8205,7 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 }
 
 void CommandProcessor::Flip() {
+	if (m_foto_mt != nullptr) FotoMtTermina(); // (etiqueta/interrupcion: el juego puede reescribir la DCB; la pasada antes acaba) // [MT-FOTO]
 	if (!m_state_only && DsCensoEscena::Mode() != 0) DsCensoEscena::OnFlip(); // (F5 pase 3: [censo-escena] cada 5 s)
 	if (!m_state_only) CensoNativo::OnFlip(); // (censo-nativo: [censo-sombras-xpr] cada 5 s; off: one load)
 	if (!m_state_only) SombrasCascadas::OnFlip(); // (sombras-lejanas: [sombras-cascadas] cada 300 flips; off: one load)
@@ -8228,6 +8239,7 @@ void CommandProcessor::Flip() {
 }
 
 void CommandProcessor::Flip(void* dst_gpu_addr, uint32_t value) {
+	if (m_foto_mt != nullptr) FotoMtTermina(); // (etiqueta/interrupcion: el juego puede reescribir la DCB; la pasada antes acaba) // [MT-FOTO]
 	if (!m_state_only && Spec::Current() == nullptr && Tej::Mode() != 0) Tej::OnRenderFlip(); // (tej F1c: latencia)
 	CheckBuffer();
 	NativeFlipSync(GetGpuResources(), m_state_only);
@@ -8255,6 +8267,7 @@ void CommandProcessor::Flip(void* dst_gpu_addr, uint32_t value) {
 
 void CommandProcessor::FlipWithInterrupt(uint32_t eop_event_type, uint32_t cache_action,
                                          void* dst_gpu_addr, uint32_t value) {
+	if (m_foto_mt != nullptr) FotoMtTermina(); // (etiqueta/interrupcion: el juego puede reescribir la DCB; la pasada antes acaba) // [MT-FOTO]
 	CheckBuffer();
 	NativeFlipSync(GetGpuResources(), m_state_only);
 	RnEnvioGlue::Flip(GetScheduler(), m_state_only); // (rn-envio: fin del fotograma del que envia; apagado: una carga)

@@ -15,6 +15,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <thread>
 #include <cstdio>
 #include <cstdlib>
@@ -25,7 +26,7 @@
 #include <vector>
 
 namespace {
-enum Op : uint32_t { SET = 1, SETIND, IBASE, NINST, WRITE, IB, DRAW, DRAWIND, PUSH, POP, CLEAR, CONDEXEC, NOP, SALTA, INCDE, MARCA };
+enum Op : uint32_t { SET = 1, SETIND, IBASE, NINST, WRITE, IB, DRAW, DRAWIND, PUSH, POP, CLEAR, CONDEXEC, NOP, SALTA, INCDE, MARCA, ETIQUETA };
 constexpr uint32_t NReg = 64, NMem = 256;
 uint32_t H(Op op, uint32_t len) { return (op << 8u) | len; }
 
@@ -80,6 +81,8 @@ struct Proc {
 			if (n >= o->tope) return void(++res->sobre_tope);
 			if (publicadas != nullptr) {
 				static const bool control_tsan = std::getenv("FOTO_CONTROL_TSAN") != nullptr; // (publica ANTES de escribir)
+				static const bool retrasada    = std::getenv("FOTO_PASADA_LENTA") != nullptr; // (la pasada va detras de la serie)
+				if (retrasada && (n & 7u) == 0) std::this_thread::sleep_for(std::chrono::microseconds(20));
 				if (!(*fotos)[n]) (*fotos)[n] = std::make_unique<Foto>();
 				auto& f = *(*fotos)[n];
 				if (control_tsan) publicadas->store(n + 1, std::memory_order_release);
@@ -128,6 +131,14 @@ struct Proc {
 			}
 			switch (op) {
 				case SET: s.r[p[1] % NReg] = p[2], s.tipo[p[1] % NReg] = s.marcador, s.marcador = 0; break;
+				case ETIQUETA: // (una etiqueta que la CPU ve: el juego puede reutilizar lo ya ejecutado de la DCB)
+					if (!pasada && lista != nullptr && salta_tramos) {
+						static const bool sin_esperar = [] { const char* v = std::getenv("FOTO_CONTROL"); return v != nullptr && std::strcmp(v, "etiqueta") == 0; }();
+						if (!sin_esperar) // (FotoMtTermina al principio de WriteAtEndOfPipe / WriteData / Flip...)
+							while (!lista->load(std::memory_order_acquire)) std::this_thread::yield();
+						for (size_t k = 0; k + len < at; ++k) const_cast<uint32_t&>(l[k]) = H(NOP, 1); // (reescrito)
+					}
+					break;
 				case MARCA:
 					if (!(pasada && o->omite_marcador)) s.marcador = p[1];
 					break;
@@ -194,6 +205,7 @@ std::vector<uint32_t> Lista(std::mt19937_64& r, size_t n, uint32_t nib, bool con
 		else if (k < 84) l.insert(l.end(), {H(CLEAR, 1)});
 		else if (k < 85) l.insert(l.end(), {H(INCDE, 1)});
 		else if (k < 86 && con_ib) l.insert(l.end(), {H(MARCA, 2), 1 + static_cast<uint32_t>(r() % 2)});
+		else if (k < 87 && con_ib && r() % 8 == 0) l.insert(l.end(), {H(ETIQUETA, 1)});
 		else if (k < 87) l.insert(l.end(), {H(CONDEXEC, 3), static_cast<uint32_t>(r() % NMem), 1 + static_cast<uint32_t>(r() % 3)});
 		else if (k < 89 && con_salta) { // un tramo de draws solos (sin estado) que la serie salta
 			const uint32_t m = r() % 50 == 0 ? 300 + static_cast<uint32_t>(r() % 300) : 1 + static_cast<uint32_t>(r() % 4); // (a veces > ventana)

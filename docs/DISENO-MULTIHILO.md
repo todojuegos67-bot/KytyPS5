@@ -836,3 +836,11 @@ de linea).
   escanear, esperar a la pasada al empezar y al acabar la DCB, comparar y esperar fotos.
   Simulacion con TSan: 0 avisos; controles FOTO_CONTROL=liberada (reescribir la DCB sin esperar a la pasada) 13 avisos,
   FOTO_CONTROL=cierre (liberar las fotos a mitad de pasada) 6 avisos, FOTO_CONTROL_TSAN=1 (publicar antes de escribir) 23.
+- (re-revision de 0e1c8f583) La serie espera a que la pasada acabe (`FotoMtTermina`) tambien al principio de cada
+  escritura que la CPU puede ver o interrupcion: WriteAtEndOfPipe (EOP/RELEASE_MEM), TriggerEopEventAtEndOfPipe, WriteData,
+  DmaData y los Flip (el juego puede despertar y reescribir la DCB antes del final); la pasada misma no espera (es su cp).
+  Con VERIFICA la serie queda atada a la pasada desde la primera etiqueta de la DCB (la pasada va por delante: coste en
+  "esperar a la pasada"). Sin KYTY_MT=1 + VERIFICA nada de esto corre. Tras `parar` (cierre) no se lanza otra pasada.
+  FotoMtEscanea no lee un IB sin mapear (GpuResourceManager::IsMapped): lo de despues queda sin escanear (la pasada para).
+  Simulacion: etiquetas a mitad de DCB que reutilizan lo ya ejecutado; con la pasada retrasada (FOTO_PASADA_LENTA=1) y la
+  espera: TSan 0; control sin esperar en la etiqueta (FOTO_CONTROL=etiqueta): 11 avisos.
