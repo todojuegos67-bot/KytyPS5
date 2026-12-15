@@ -7,6 +7,7 @@
 #include "gpu_blit_shaders/taa_encode_spv.h"
 #include "graphics/guest_gpu/pssr.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/fgCamera.h"
 #include "graphics/host_gpu/renderer/fsr3FrameGen.h"
 #include "graphics/host_gpu/renderer/barrierMerge.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
@@ -1491,6 +1492,28 @@ bool RenderExecutor::TryTaaUpscale(CommandBuffer& buffer, const HW::ComputeShade
 		return v != nullptr ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0))
 		                    : static_cast<uint32_t>(Pssr::kReverseDepth | Pssr::kAutoExposure);
 	}();
+	// KYTY_FG_CAMARA_REAL=1: solo lectura y log de la camara real (vista +0x000..+0x1000), cada 300 llamadas; no cambia nada.
+	{
+		static const bool camara = [] {
+			const char* v = std::getenv("KYTY_FG_CAMARA_REAL");
+			return v != nullptr && std::string_view(v) == "1";
+		}();
+		static uint32_t camara_n = 0;
+		if (camara && view != 0 && (camara_n++ % 300u) == 0) {
+			static std::array<float, 1024> block {};
+			const auto cam = Taa::At(view, &block) ? FgCamera::Find(block.data(), block.size()) : FgCamera::Camera {};
+			if (cam.ok)
+				Taa::Log("[fg-camara] vista %llx +0x%x (%s): near %.4g far %.4g (0 = infinita) fov %.2f grados aspecto %.3f "
+				         "jitter ndc %.5f %.5f; inventados: near 0.1 far 10000 fov 60\n",
+				         static_cast<unsigned long long>(view), cam.offset, cam.columns ? "columnas" : "filas",
+				         static_cast<double>(cam.znear), static_cast<double>(cam.zfar),
+				         static_cast<double>(cam.fov * 57.29578f), static_cast<double>(cam.aspect),
+				         static_cast<double>(cam.jitter_x), static_cast<double>(cam.jitter_y));
+			else
+				Taa::Log("[fg-camara] vista %llx: sin matriz de proyeccion valida en +0x000..+0x1000\n",
+				         static_cast<unsigned long long>(view));
+		}
+	}
 	static uint64_t last_size = 0;
 	const uint64_t  size_key  = (uint64_t {w} << 48u) | (uint64_t {h} << 32u) | out_d.Base40();
 	request.flags             = flags | (size_key != last_size ? Pssr::kReset : 0u);
