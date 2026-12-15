@@ -289,3 +289,15 @@ id/vista/layout, no revisar sellos, sondeo que no corta ante fallo de pipeline.
   render), ~94 k cortes por plan descargado por semilla. TSan: limpio fuera del control sin EBR. 4 controles detectados.
 - Coste con KYTY_MT=0: una indireccion por acceso al plan (~0,1 ns medidos, 3 accesos por `Get`, frente a los us de
   `MaterializeResources`). Sintaxis (clang): mismos errores de entorno antes y despues en los 7 TU.
+
+## 18. Paso 5b.3 y 5b.2a (15/12)
+
+- 5b.3: `TextureCache::MtEscribeAlMaterializar` (subida pendiente, limpieza DCC/HTile pendiente, huecos dispersos;
+  conservador) y `mt/segmentos.h` (cada segmento se ejecuta antes de cualquier M posterior; la M que escribe la imagen
+  solo en la primera draw del segmento). `ResourceSnapshot::operator==` para que la M compare recursos.
+- 5b.2a: la clave del pipeline de graficos en su unidad (`pipeline/claveGraficos.{h,cpp}`, `ClaveGraficos` =
+  `PipelineCache::GraphicsPipelineKey`). Sin `image_id`: quien llama comprueba las de color (antes de construir: con
+  datos malos cambia solo cual de las salidas fatales sale primero) y dice si hay imagen de profundidad.
+  `tests/ClaveGraficosTest.cpp`: frente a la copia literal del bloque anterior, 3 semillas x 300 000 entradas sinteticas
+  (formatos, muestras, export_mapping, slots, mezcla, recorte, clip, poligonos, atributos, sin adjuntos): 0 diferencias;
+  controles: campo cambiado (~267 k) y profundidad sin imagen dada por buena (~50 k), detectados.

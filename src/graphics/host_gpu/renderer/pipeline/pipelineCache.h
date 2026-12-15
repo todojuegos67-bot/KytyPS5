@@ -121,6 +121,24 @@ struct PipelineVertexInputState {
 	bool operator==(const PipelineVertexInputState&) const = default;
 };
 
+// (mt paso 5b.2a) La clave del pipeline de graficos, fuera de la clase (claveGraficos.h la construye; tests la comparan).
+// Mismos campos, mismo orden y misma igualdad que la antigua PipelineCache::GraphicsPipelineKey (que ahora es este tipo).
+struct ClaveGraficos {
+	PipelineRenderingState   rendering;
+	uint64_t                 vs_shader_id = 0;
+	uint64_t                 ps_shader_id = 0;
+	PipelineVertexInputState vertex_input;
+	PipelineStaticParameters static_params;
+	bool                     native_bindings = false;
+
+	bool operator==(const ClaveGraficos& other) const {
+		return rendering == other.rendering && vs_shader_id == other.vs_shader_id &&
+		       ps_shader_id == other.ps_shader_id && vertex_input == other.vertex_input &&
+		       static_params == other.static_params &&
+		       native_bindings == other.native_bindings;
+	}
+};
+
 struct ShaderParams; // (graphics/shader/shaderCompiler.h)
 
 struct ShaderProgram {
@@ -361,21 +379,7 @@ public:
 private:
 	struct ProgramCache;
 
-	struct GraphicsPipelineKey {
-		PipelineRenderingState   rendering;
-		uint64_t                 vs_shader_id = 0;
-		uint64_t                 ps_shader_id = 0;
-		PipelineVertexInputState vertex_input;
-		PipelineStaticParameters static_params;
-		bool                     native_bindings = false;
-
-		bool operator==(const GraphicsPipelineKey& other) const {
-			return rendering == other.rendering && vs_shader_id == other.vs_shader_id &&
-			       ps_shader_id == other.ps_shader_id && vertex_input == other.vertex_input &&
-			       static_params == other.static_params &&
-			       native_bindings == other.native_bindings;
-		}
-	};
+	using GraphicsPipelineKey = ClaveGraficos; // (mt paso 5b.2a)
 
 	struct PipelineKeyHash {
 		static void Mix(std::size_t& hash, std::size_t value) {
