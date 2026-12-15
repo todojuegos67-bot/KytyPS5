@@ -46,6 +46,11 @@ enum class Motivo : uint8_t {
 	FormatoSinPublicar, // formato de profundidad sin publicar en la tabla sin cerrojo
 	MemoriaSinMapa,     // rango no comprometido entero (Memory::FullyCommittedMt): ClampRangeSize es M
 	Bda,                // lecturas por direccion (uses_dma): PrepareBda es M
+	// (paso 5-2, grabacion T en el secundario: mt/grabacion.h)
+	BarreraEnSegmento,  // la misma imagen como adjunto y textura, o adjunto en dos pases: en serie iria una barrera
+	AnilloLleno,        // anillo del hilo o pools de descriptores sin sitio sin esperar a la GPU
+	GrabacionNoCubierta, // algo que la grabacion T no hace (primitiva legacy invalida, handle nulo, pipeline desalojado)
+	PaseConLimpieza,    // la draw sigue un pase abierto que limpia: en serie una barrera lo reabriria limpiando otra vez
 	Num
 };
 
@@ -79,6 +84,10 @@ enum class Motivo : uint8_t {
 		case Motivo::FormatoSinPublicar: return "formato de profundidad sin publicar";
 		case Motivo::MemoriaSinMapa: return "memoria sin mapa completo (M)";
 		case Motivo::Bda: return "lecturas por direccion (BDA, M)";
+		case Motivo::BarreraEnSegmento: return "barrera dentro del segmento (adjunto y textura, o dos pases)";
+		case Motivo::AnilloLleno: return "anillo o descriptores del hilo sin sitio (sin esperar)";
+		case Motivo::GrabacionNoCubierta: return "grabacion T no cubierta";
+		case Motivo::PaseConLimpieza: return "sigue un pase con limpieza (en serie, reabierto tras una barrera)";
 		default: return "ninguno";
 	}
 }

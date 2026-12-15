@@ -48,6 +48,7 @@
 #include "graphics/host_gpu/renderer/rangosVertices.h" // (mt paso 5-1)
 #include "graphics/host_gpu/renderer/observacionDraw.h" // (mt paso 5-1b)
 #include "graphics/host_gpu/renderer/topologiaDraw.h"   // (mt paso 5-1b)
+#include "graphics/guest_gpu/mt/grabacionKyty.h"       // (mt paso 5-2: ResuelveDinamicoMt)
 #include "native/native-render.h" // (f5b: verified passes' targets, KYTY_NATIVE_PASSES)
 #include "live-trace-gpu.h"
 
@@ -524,7 +525,9 @@ struct ResolvedDynamicState {
 	std::array<vk::Bool32, RENDER_COLOR_ATTACHMENTS_MAX> color_write {};
 };
 
-template<typename Buffer, typename Color, typename Depth>
+// `Publica` (mt paso 5-2): false solo desde un traductor (ResuelveDinamicoMt): calcula lo mismo sin publicar el estado
+// de las cascadas nativas (DsNativoSombras / RnSombras / RnPrepaso), que es un efecto del hilo de render.
+template<typename Buffer, typename Color, typename Depth, bool Publica = true>
 static ResolvedDynamicState ResolveGraphicsDynamicParams(const Buffer& buffer, bool indexed_viewports,
                                                          const Color* colors, uint32_t color_count,
                                                          const Depth& depth) {
@@ -627,6 +630,7 @@ static ResolvedDynamicState ResolveGraphicsDynamicParams(const Buffer& buffer, b
 		                         ? VK_TRUE
 		                         : VK_FALSE;
 	}
+	if constexpr (Publica) {
 	// (F5 pase 2, =3/=1; renderer/dsSombrasNativas.inc) Un draw de un cubo de sombras marcado: su estado, para el dibujo
 	// nativo de esa cascada (el viewport 0: la capa la elige DB_DEPTH_VIEW, no un indice de viewport).
 	if (const uint32_t pass = DsNativoSombras::g_nat_dyn_target.load(std::memory_order_relaxed); pass < 4u) {
@@ -695,6 +699,7 @@ static ResolvedDynamicState ResolveGraphicsDynamicParams(const Buffer& buffer, b
 		                                           mc.cull_back, mc.face, mc.poly_offset_front_enable, mc.poly_offset_back_enable),
 		                       d);
 	}
+	} // (Publica)
 	return out;
 }
 
@@ -3022,5 +3027,58 @@ bool RenderExecutor::ResolveColorTargets(CommandBuffer& buffer, uint32_t render_
 	                    {dst.guest_mip_level, 1, dst.guest_array_layer, 1});
 	return true;
 }
+
+// (mt paso 5-2, mt/grabacionKyty.h) El estado dinamico de una draw desde un traductor: ResolveGraphicsDynamicParams sin
+// publicar nada, con los destinos del plan T (sin ImageId aun: solo cuenta si hay imagen). false: una cascada nativa
+// esta activa (su publicacion es del hilo de render: la draw corta; la M lo vuelve a mirar con PublicacionDinamicaActiva).
+namespace Mt::GrabacionKyty {
+bool PublicacionDinamicaActiva() noexcept {
+	return DsNativoSombras::g_nat_dyn_target.load(std::memory_order_relaxed) < 4u ||
+	       RnSombras::g_dyn_target.load(std::memory_order_relaxed) < 4u ||
+	       RnPrepaso::g_dyn_target.load(std::memory_order_relaxed) < RnPrepaso::Slots;
+}
+
+bool ResuelveDinamicoMt(const HW::Context& regs, const GraphicContext& graphics, const ShaderVertexInputInfo& vs,
+                        const RenderColorInfo* colors, uint32_t color_count, const RenderDepthInfo& depth, bool con_prof,
+                        Grabacion::EstadoDinamico& out) {
+	static_assert(ResolvedDynamicState::ViewportSlots == Grabacion::RanurasViewport);
+	static_assert(sizeof(ResolvedDynamicState::color_write) == sizeof(Grabacion::EstadoDinamico::color_write));
+	if (PublicacionDinamicaActiva() || color_count > RENDER_COLOR_ATTACHMENTS_MAX) return false;
+	struct BufferMt {
+		const HW::Context&    regs;
+		const GraphicContext& graphics;
+		[[nodiscard]] const HW::Context&    GetRegisters() const noexcept { return regs; }
+		[[nodiscard]] const GraphicContext& GetGraphics() const noexcept { return graphics; }
+	};
+	// (Solo se mira si hay imagen: el id lo pone la M. Un id cualquiera valido en las copias.)
+	std::array<RenderColorInfo, RENDER_COLOR_ATTACHMENTS_MAX + 1> c {};
+	for (uint32_t i = 0; i < color_count; ++i) {
+		c[i]          = colors[i];
+		c[i].image_id = ImageId {0u};
+	}
+	RenderDepthInfo d = depth;
+	d.image_id        = con_prof ? ImageId {0u} : ImageId {};
+	const auto s = ResolveGraphicsDynamicParams<BufferMt, RenderColorInfo, RenderDepthInfo, false>(
+	    BufferMt {regs, graphics}, UsesIndexedViewports(vs), c.data(), color_count, d);
+	out.viewport_count    = s.viewport_count;
+	out.viewports         = s.viewports;
+	out.scissors          = s.scissors;
+	out.line_width        = s.line_width;
+	out.blend_constants   = s.blend_constants;
+	out.depth_test        = s.depth_test;
+	out.depth_write       = s.depth_write;
+	out.depth_compare     = s.depth_compare;
+	out.depth_bias_enable = s.depth_bias_enable;
+	out.bias_constant     = s.bias_constant;
+	out.bias_clamp        = s.bias_clamp;
+	out.bias_slope        = s.bias_slope;
+	out.stencil           = s.stencil;
+	out.stencil_front     = s.stencil_front;
+	out.stencil_back      = s.stencil_back;
+	out.color_count       = s.color_count;
+	out.color_write       = s.color_write;
+	return true;
+}
+} // namespace Mt::GrabacionKyty
 
 } // namespace Libs::Graphics

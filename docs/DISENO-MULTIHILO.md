@@ -354,3 +354,73 @@ id/vista/layout, no revisar sellos, sondeo que no corta ante fallo de pipeline.
   cortar, 0 cortes especiales de mas, 0 M desde T (contadas); ~27-37 % compuestas, ~1 % descartes. TSan (3 x 60 000): sin
   avisos. Controles detectados: especial que no corta, M en T, dato de gancho perdido.
   `g++ -std=c++20 -O2 -pthread -I src tests/ExtractorKytySim.cpp -o /tmp/extsim && /tmp/extsim 1000000 3`
+
+## 20. Paso 5-2 (15/12): grabacion T de una draw en el secundario del Lane (`mt/grabacion.h`, `mt/grabacionKyty.{h,cpp}`)
+
+Que graba (`Grabacion::Grabador`, generico: el emulador con `vk::CommandBuffer`, la prueba con un doble), en el orden
+de ExecutePreparedDraw: CommitVertexBuffers -> CommitBindings (push constants, push descriptors o set) ->
+CommitIndexBuffer -> CommitGraphicsState (estado dinamico entero, feedback loop, pipeline) -> BeginRendering (solo si
+cambia el pase, misma regla que SameRendering) -> la draw (EmitDrawPrimitives). Nada de Transit, barreras, M ni cerrojos
+globales; ningun objeto Vulkan creado desde un traductor.
+- Descriptores: `Grabacion::DescHilo` = pools por hilo CREADOS POR LA M al crear el hilo; T solo asigna, escribe
+  (vkUpdateDescriptorSets sobre sets de sus pools) y reinicia los pools cuyas vallas terminaron. Escrituras:
+  `DescriptorSetBuilderMt::BuildWrites` (nuevo: Build sin asignar; Build = BuildWrites + asignar, mismo comportamiento),
+  la misma disposicion que CommitBindings.
+- Anillo: `Grabacion::Anillo` sobre la memoria mapeada del StreamBuffer del traductor; regiones con la valla de su
+  segmento; nunca espera (sin sitio: corte `AnilloLleno`). Valla = tick como el Slot de MhSecondaries (Ocupada /
+  tick de la entrega / Libre si se descarta).
+- Pipeline: el handle de FindGraphicsMt (lectura atomica de `Pipeline::pipeline`; desalojado: corte). El
+  BindPipelineHandle (notas de escena, last_flip, rehacer) es un efecto `UsoPipeline` de la union: si el handle cambio,
+  descarte.
+- Estado dinamico: `ResuelveDinamicoMt` (renderDraw.cpp) = ResolveGraphicsDynamicParams con `Publica = false` (no publica
+  el estado de las cascadas nativas; si alguna esta activa, corte; la union lo vuelve a mirar).
+- Transiciones: el PlanLayouts del sondeo; Graba comprueba que cada uso esta en el plan con su layout (si no, corte).
+
+Decision de Vulkan (punto 6): **el pase se abre y se cierra dentro del secundario.** vkCmdBeginRendering es valido en
+secundarios (Vulkan 1.3 / VK_KHR_dynamic_rendering); el secundario empieza sin RENDER_PASS_CONTINUE
+(`Inheritance{inside_rendering=false}`) y el primario lo ejecuta FUERA de un pase (EndRendering antes de Pools::Execute).
+Descartada la herencia (`VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT` + VkCommandBufferInheritanceRenderingInfo):
+obliga a que el primario conozca el pase de cada secundario antes de ejecutarlo, un secundario por pase, y en ese pase el
+primario no puede grabar nada en linea (sin VK_EXT_nested_command_buffer / maintenance7); los secundarios con pase propio
+son Vulkan 1.3 basico, igual en NVIDIA, AMD e Intel. Coste: un fin/inicio de pase (LOAD/STORE) en cada frontera de
+segmento.
+
+Reglas que encontro la prueba (sin ellas hay diferencias; todas cortan ANTES del primer comando de la draw):
+1. `BarreraEnSegmento`: la misma imagen como adjunto y como textura en el segmento (en cualquier orden o en la misma
+   draw), o adjunto en dos pases distintos del segmento. El sondeo solo mira layouts; en GENERAL o con feedback el layout
+   no cambia pero la serie pone una barrera (y corta el pase).
+2. `PaseConLimpieza`: una draw que SIGUE un pase abierto que limpia (loadOp CLEAR). En serie, si esa draw necesita una
+   transicion, EndRendering + barrera + BeginRendering con la MISMA RenderState vuelve a limpiar; sin barrera no.
+3. Union (`ReabreConLimpieza`): si el primario tiene abierto el mismo pase que el primero del secundario y limpia, la
+   serie no lo reabriria: descarte (las draws en serie). `DejaPaseConLimpieza`: tras el secundario, si su ultimo pase
+   limpia, el primario lo reanuda (ResumeRendering: LOAD) para que la siguiente draw serial no limpie otra vez.
+4. Efectos en orden para la union: `InicioPase` (FrameGen::OnBeginRendering de cada pase del secundario) y `UsoPipeline`.
+   `GrabacionKyty::Ejecuta` hace la union de un segmento (descartes, EndRendering, efectos, Execute, valla,
+   InvalidateGraphicsState, reanudacion). Las transiciones previas las hace quien llama, antes.
+
+Con KYTY_MT=0 no se ejecuta nada nuevo: nadie llama a grabacionKyty.cpp (se compila por el glob); renderDraw.cpp solo
+gana un parametro de plantilla con valor por defecto (`if constexpr (true)`, mismo codigo) y dos funciones que nadie
+llama; Build de DescriptorSetBuilderMt = BuildWrites + lo de antes (mismo resultado, solo lo usa la escena nativa).
+
+Simulacion `tests/GrabacionMtSim.cpp`: doble de Vulkan que anota cada llamada con sus argumentos; referencia = copia
+literal de la ruta serial (EmitGraphicsDynamicParams, CommitVertexBuffers, CommitIndexBuffer, CommitBindings,
+CommitGraphicsState, EmitDrawPrimitives, CommandBuffer::Begin/End/ResumeRendering, Image::Transit) sobre el mismo doble.
+Por segmento: R = serie desde el estado tras los efectos, con el pase cerrado al empezar y al acabar; se exige R sin
+barreras y S == R (sets por contenido, anillos por bytes). De punta a punta: modelo de GPU (contenido de cada imagen con
+limpiezas, cargas y lo muestreado) igual que la serie entera, mismos layouts finales y ganchos de pase; al completar
+cada entrega, el anillo y los sets en vuelo no cambiaron. Traductores en N hilos a la vez que la union en orden.
+- 3 semillas x 3 M draws, N=1 y N=1-8 (18 M draws): 0 diferencias en todo; ~51-54 % de draws en secundarios (el resto
+  corta: layouts, anillo/pools pequenos a proposito, peligros, limpiezas). 250 ejecuciones x 3 semillas x 2 x 20 000:
+  0 fallos. TSan (3 x 60 000, N=1 y 1-8): 0 avisos.
+- Controles, todos detectados (30 repeticiones cada uno): barrera en el secundario, set de otra draw, memoria del anillo
+  compartida entre hilos (estos dos tambien con TSan), sin la regla 1, sin la regla 3, sin la regla 2.
+  `g++ -std=c++20 -O2 -pthread -DFMT_HEADER_ONLY -I src -I <gen> -I <3rd>/fmt/include -I <3rd>/Vulkan-Headers/include
+   tests/GrabacionMtSim.cpp -o /tmp/grabsim && /tmp/grabsim 3000000 3`
+- Sintaxis (clang): mismos errores antes y despues (renderDraw 1/1, descriptors 161/161, extractorKyty 0, mhSecondaries
+  0); grabacionKyty.cpp 0 (clang y gcc).
+
+Pendiente (no hecho aqui): los PreparedBindings en T (PrepareBindingsInto con ResolveTextureMt / ResolveSamplerMt /
+ResolveStorageBufferMt y el SRT/shader data al anillo con `Hilo::Sube`), el traductor que llame a todo esto por trozo, y
+la M que compare la RenderState real (HTile: limpiezas de metadatos) con la prevista. Lectura de `Pipeline::pipeline`:
+atomica en T, pero el hilo de render la escribe sin atomico (BindPipelineHandle al rehacer): hay que pasar esa escritura
+a `std::atomic_ref` antes de encenderlo.

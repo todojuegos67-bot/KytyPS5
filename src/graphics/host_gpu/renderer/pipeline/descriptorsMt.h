@@ -47,6 +47,11 @@ public:
 	// false: algo que no se puede hacer fuera del hilo de render (GDS, imagen sin disposicion, recurso nulo).
 	[[nodiscard]] bool Build(vk::PipelineBindPoint bind_point, const PipelineCache::Pipeline& pipeline,
 	                         std::span<const PreparedBindings* const> prepared, uint64_t tick, Output& out);
+	// (mt paso 5-2) Lo mismo que Build sin asignar ni escribir ningun set: las escrituras (dstSet nulo, validas hasta el
+	// siguiente Build/BuildWrites) y los push constants. Para el grabador T (mt/grabacionKyty.h), que asigna el set en los
+	// pools de su hilo (creados por la M: un traductor no crea objetos Vulkan).
+	[[nodiscard]] bool BuildWrites(vk::PipelineBindPoint bind_point, std::span<const PreparedBindings* const> prepared,
+	                               Output& out);
 	static void        Record(vk::CommandBuffer cb, vk::PipelineBindPoint bind_point,
 	                          const PipelineCache::Pipeline& pipeline, const Output& out);
 

@@ -3044,8 +3044,8 @@ vk::DescriptorSet DescriptorSetBuilderMt::Allocate(vk::DescriptorSetLayout layou
 	return nullptr;
 }
 
-bool DescriptorSetBuilderMt::Build(vk::PipelineBindPoint bind_point, const PipelineCache::Pipeline& pipeline,
-                                   std::span<const PreparedBindings* const> prepared, uint64_t tick, Output& out) {
+bool DescriptorSetBuilderMt::BuildWrites(vk::PipelineBindPoint bind_point, std::span<const PreparedBindings* const> prepared,
+                                         Output& out) {
 	out = Output {};
 	out.push_stages = bind_point == vk::PipelineBindPoint::eGraphics ? vk::ShaderStageFlagBits::eFragment
 	                                                                  : vk::ShaderStageFlags {};
@@ -3118,6 +3118,14 @@ bool DescriptorSetBuilderMt::Build(vk::PipelineBindPoint bind_point, const Pipel
 			out.has_push_data = true;
 		}
 	}
+	out.writes = m_writes;
+	return true;
+}
+
+bool DescriptorSetBuilderMt::Build(vk::PipelineBindPoint bind_point, const PipelineCache::Pipeline& pipeline,
+                                   std::span<const PreparedBindings* const> prepared, uint64_t tick, Output& out) {
+	if (!BuildWrites(bind_point, prepared, out)) return false;
+	out.writes = {};
 	if (m_writes.empty()) return true;
 	if (pipeline.descriptor_set_layout == nullptr) return false;
 	if (pipeline.uses_push_descriptors) {

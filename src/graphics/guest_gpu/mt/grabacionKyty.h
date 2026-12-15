@@ -1,0 +1,147 @@
+#ifndef EMULATOR_SRC_GRAPHICS_GUEST_GPU_MT_GRABACIONKYTY_H_
+#define EMULATOR_SRC_GRAPHICS_GUEST_GPU_MT_GRABACIONKYTY_H_
+// (kyty-base-multihilo, paso 5-2) La grabacion T de mt/grabacion.h con las piezas reales de Kyty (docs/DISENO-MULTIHILO.md
+// §20). Nadie lo llama todavia: con KYTY_MT=0 (y con KYTY_MT=1) el emulador no ejecuta nada de esto.
+//
+// Por hilo de traduccion (Hilo, creado en el hilo de render = M):
+//  - el secundario de su Lane (MhSecondaries::Pools::ForThread), empezado con Inheritance{inside_rendering = false}: el
+//    pase de render se abre y se cierra DENTRO del secundario (vkCmdBeginRendering en un secundario, Vulkan 1.3);
+//  - pools de descriptores creados de antemano (Grabacion::DescHilo; T solo asigna, escribe y reinicia los suyos);
+//  - anillo de subida sobre el StreamBuffer de su traductor (como Speculation::Translator::shader_upload), con vallas
+//    por segmento: nunca espera; sin sitio, corte AnilloLleno;
+//  - el handle del pipeline de FindGraphicsMt (Pipeline::pipeline; desalojado: corte), estado dinamico
+//    (ResuelveDinamicoMt, renderDraw.cpp: el mismo calculo sin publicar), VB/IB de los aciertos del sondeo y la draw.
+// Nada de Transit, barreras, M ni cerrojos globales: las transiciones son el PlanLayouts del segmento (efecto previo).
+//
+// Union (hilo de render, en orden; Ejecuta): si Grabacion::ReabreConLimpieza -> descarte del segmento (sus draws en
+// serie); transiciones previas (PlanLayouts / Segmento::usos con su rol) -> EndRendering del primario -> por cada
+// efecto en orden: InicioPase = FrameGen::OnBeginRendering(state), UsoPipeline = BindPipelineHandle (si el handle
+// cambio: descarte) -> Pools::Execute -> Valla::Marcar(tick) -> InvalidateGraphicsState -> si
+// Grabacion::DejaPaseConLimpieza: ResumeRendering(ultimo).
+#include "graphics/guest_gpu/mt/extractorKyty.h"
+#include "graphics/guest_gpu/mt/grabacion.h"
+#include "graphics/host_gpu/renderer/mhSecondaries.h"
+#include "graphics/host_gpu/renderer/pipeline/descriptorsMt.h"
+
+#include <cstdint>
+#include <memory>
+#include <span>
+
+namespace Libs::Graphics {
+class StreamBuffer;
+class RenderContext;
+class CommandBuffer;
+struct GraphicContext;
+namespace HW {
+class Context;
+class UserConfig;
+} // namespace HW
+} // namespace Libs::Graphics
+
+namespace Libs::Graphics::Mt::GrabacionKyty {
+
+// El "device" de Grabacion::DescHilo / Grabador: vk::Device sobre los pools de UN hilo y su anillo.
+struct Dev {
+	using Pool      = vk::DescriptorPool;
+	using Set       = vk::DescriptorSet;
+	using SetLayout = vk::DescriptorSetLayout;
+	vk::Device    device = nullptr;
+	StreamBuffer* anillo = nullptr;
+	[[nodiscard]] Pool CreaPool();                                   // M
+	[[nodiscard]] bool Asigna(Pool pool, SetLayout layout, Set& out); // T (pool del hilo)
+	void               Reinicia(Pool pool);                          // T (pool del hilo, GPU ya terminada)
+	void               Escribe(uint32_t n, const vk::WriteDescriptorSet* w); // T (sets de sus pools)
+	[[nodiscard]] vk::Buffer AnilloHandle() const;
+	void                     AnilloFlush(uint64_t off, uint64_t tam);
+};
+
+using DrawT = Grabacion::DrawT<vk::DescriptorSet>;
+
+struct SegmentoKyty {
+	MhSecondaries::Recorded sec;
+	Grabacion::Segmento     seg;
+};
+
+// Un hilo de traduccion. Construir y destruir: hilo de render (M; destruir con la GPU parada o tras el tick de su ultimo
+// segmento). Lo demas: solo su hilo.
+class Hilo {
+public:
+	Hilo(RenderContext& context, MhSecondaries::Pools& pools, uint32_t indice, StreamBuffer& anillo, uint32_t num_pools = 8);
+	~Hilo();
+	Hilo(const Hilo&)            = delete;
+	Hilo& operator=(const Hilo&) = delete;
+
+	// T: empieza un segmento (secundario del Lane) con el PlanLayouts del sondeo. `completado`: ultimo tick terminado.
+	void Abre(const TexMt::PlanLayouts* plan, uint64_t completado);
+	// T, antes de preparar una draw: marca del anillo (lo que Sube reserve para ella se devuelve si la draw corta).
+	void IniciaDraw();
+	// T: datos de la draw al anillo (SRT aplanado / shader data de los PreparedBindings T). false: sin sitio.
+	[[nodiscard]] bool Sube(const void* datos, uint64_t tam, uint64_t alin, vk::DescriptorBufferInfo& out);
+	// T: graba la draw. Con corte: nada grabado; quita del plan del segmento y del Ctx lo de `elem` (el sondeo ya lo
+	// habia apuntado) y devuelve el anillo a IniciaDraw.
+	template <class Ctx>
+	[[nodiscard]] Trad::Motivo Graba(const DrawT& d, size_t elem, TexMt::PlanLayouts& plan, Ctx& ctx) {
+		const auto m = GrabaImpl(d, elem);
+		if (m != Trad::Motivo::Ninguno) {
+			plan.DescartarDesde(elem);
+			std::erase_if(ctx.buferes, [&](const auto& b) { return b.first >= elem; });
+			std::erase_if(ctx.imagenes, [&](const auto& t) { return t.first >= elem; });
+		}
+		return m;
+	}
+	// T: cierra el segmento (pase cerrado dentro del secundario) y termina el secundario.
+	[[nodiscard]] SegmentoKyty Cierra(uint64_t orden);
+	// T: lo tira sin ejecutar (Lane::Discard); su anillo y sus sets quedan libres.
+	void Descarta();
+
+	// T: el VkBuffer nulo de los slots de vertices vacios (tomado en la M al crear el hilo).
+	[[nodiscard]] vk::Buffer BuferNulo() const noexcept { return m_nulo; }
+	// T: las escrituras de descriptores de los PreparedBindings T (DescriptorSetBuilderMt::BuildWrites: la misma
+	// disposicion que CommitBindings), copiadas en `d`.
+	[[nodiscard]] bool Escrituras(std::span<const PreparedBindings* const> prepared, DrawT& d);
+
+private:
+	[[nodiscard]] Trad::Motivo GrabaImpl(const DrawT& d, size_t elem);
+
+	RenderContext&                                       m_context;
+	MhSecondaries::Lane&                                 m_lane;
+	Dev                                                  m_dev;
+	Grabacion::DescHilo<Dev>                             m_desc;
+	Grabacion::Anillo                                    m_anillo;
+	Grabacion::Vallas                                    m_vallas;
+	Grabacion::Grabador<vk::CommandBuffer, Dev>          m_g;
+	std::unique_ptr<DescriptorSetBuilderMt>              m_escrituras;
+	std::vector<vk::DescriptorPool>                      m_pools; // (para destruirlos)
+	Grabacion::Anillo::Marca                             m_marca {};
+	Grabacion::Valla*                                    m_valla_draw = nullptr;
+	vk::Buffer                                           m_nulo = nullptr;
+	bool                                                 m_abierto = false;
+};
+
+// Lo que T sabe de la draw (extractor + sondeo) para construir la DrawT.
+struct EntradaDraw {
+	const Extractor::Entrada*                   entrada = nullptr;
+	const ExtractorKyty::Plan*                  plan    = nullptr;
+	const Sondeo::PlanDraw<SondeoKyty::Cache>*  sondeo  = nullptr;
+	const HW::Context*                          regs    = nullptr;
+	const HW::UserConfig*                       ucfg    = nullptr;
+	const GraphicContext*                       graphics = nullptr;
+	vk::Buffer                                  nulo    = nullptr; // Hilo::BuferNulo
+};
+// T: la DrawT de una draw extraida y sondeada, salvo los descriptores (Hilo::Escrituras con los PreparedBindings T).
+[[nodiscard]] Trad::Motivo ConstruyeDrawT(const EntradaDraw& in, DrawT& out);
+
+// renderDraw.cpp: el estado dinamico desde un traductor (ResolveGraphicsDynamicParams sin publicar). false: una cascada
+// nativa activa (corte); la M lo vuelve a mirar con PublicacionDinamicaActiva (si esta activa: descarte).
+[[nodiscard]] bool ResuelveDinamicoMt(const HW::Context& regs, const GraphicContext& graphics,
+                                      const ShaderVertexInputInfo& vs, const RenderColorInfo* colors, uint32_t color_count,
+                                      const RenderDepthInfo& depth, bool con_prof, Grabacion::EstadoDinamico& out);
+[[nodiscard]] bool PublicacionDinamicaActiva() noexcept;
+
+// Union (hilo de render). false: descarte (ReabreConLimpieza, o un pipeline que cambio): las draws del segmento van en
+// serie y el secundario no se ejecuta (su valla queda Libre). Las transiciones previas las hace quien llama, antes.
+[[nodiscard]] bool Ejecuta(CommandBuffer& primario, MhSecondaries::Pools& pools, SegmentoKyty& s, uint64_t tick_entrega);
+
+} // namespace Libs::Graphics::Mt::GrabacionKyty
+
+#endif
