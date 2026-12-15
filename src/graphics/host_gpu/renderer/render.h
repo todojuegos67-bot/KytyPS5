@@ -351,6 +351,13 @@ public:
 	[[nodiscard]] bool ResolveTextureMt(const ShaderRecompiler::IR::ImageResource&   resource,
 	                                    const ShaderRecompiler::IR::DescriptorValue& value, TextureBinding& out,
 	                                    bool paginas = false, int* why = nullptr) const;
+	// (mt paso 5b.2b, T) La desc que el hilo de render publico (desc-mt) para este T# y este recurso, sin decodificar ni
+	// consultar la cache de texturas: la del binding final (con HoldFromBaseLevel / HoldLayerRange ya aplicados). Llamar
+	// dentro de la TexMt::Seccion del trozo. `motivo`: 1 tipo no cubierto (almacenamiento, escrita, atomica, comparacion),
+	// 2 textura sin publicar. La M vuelve a resolver en orden y compara desc e id.
+	[[nodiscard]] bool ResolveTextureDescT(const ShaderRecompiler::IR::ImageResource&   resource,
+	                                       const ShaderRecompiler::IR::DescriptorValue& value, TextureCache::ImageDesc& desc,
+	                                       uint32_t& motivo) const;
 	// Sampler `index` de `program` con las imagenes ya resueltas del draw (`images`, para el LOD bias / AF forzado).
 	[[nodiscard]] bool ResolveSamplerMt(const ShaderRecompiler::IR::CompiledShaderInfo& program, uint32_t index,
 	                                    const ShaderRecompiler::IR::DescriptorValue& value,

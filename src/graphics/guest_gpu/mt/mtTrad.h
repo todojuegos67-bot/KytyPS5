@@ -30,6 +30,8 @@ enum class Motivo : uint8_t {
 	FalloPipeline,    // (paso 5a) sin acierto sin cerrojo (FindGraphicsFast/FindComputeFast): crear es M
 	PlanDescargado,   // (paso 5b.1) el plan de recursos del programa esta fuera de memoria (weak_ptr caducado)
 	FalloPrograma,    // (paso 5b.1) programa de shader sin publicar para esa especializacion: compilar es M
+	TexturaSinPublicar, // (paso 5b.2b) T# sin entrada desc-mt (el hilo de render aun no la resolvio): M
+	TexturaNoCubierta,  // (paso 5b.2b) textura de almacenamiento, escrita, atomica o de comparacion: M
 	Num
 };
 
@@ -48,6 +50,8 @@ enum class Motivo : uint8_t {
 		case Motivo::FalloPipeline: return "fallo de pipeline (M)";
 		case Motivo::PlanDescargado: return "plan de shader descargado (M)";
 		case Motivo::FalloPrograma: return "programa de shader sin publicar (M)";
+		case Motivo::TexturaSinPublicar: return "textura sin publicar (M)";
+		case Motivo::TexturaNoCubierta: return "textura no cubierta: almacenamiento/escrita/atomica/comparacion (M)";
 		default: return "ninguno";
 	}
 }

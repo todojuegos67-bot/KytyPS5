@@ -140,6 +140,36 @@ private:
 	return marca == 0 || minimo_abierto >= marca;
 }
 
+// --------------------------------------------------------------------------------------- Retirados con EBR
+// (paso 5b.2b) Objetos que un traductor pudo ver (p. ej. las entradas de desc-mt) y que el escritor ya quito de donde se
+// leen: cada uno con la marca de su retirada; se liberan cuando ninguna Seccion abierta antes de esa marca sigue abierta.
+// `activo` false (KYTY_MT=0): marca 0, liberable siempre: lo mismo que liberar sin mirar secciones.
+template <class P>
+class Retirados {
+public:
+	explicit Retirados(bool activo): m_activo(activo) {}
+	// Escritor: DESPUES de quitarlo de donde los lectores lo encuentran.
+	void Retira(P p) { m_v.emplace_back(std::move(p), m_activo ? Retirar() : 0); }
+	// Escritor: libera lo que ya no puede verse (y lo que `otro_ok` permita: otra regla de lectores que siga vigente).
+	template <class F>
+	void Recoge(F&& otro_ok) {
+		if (m_v.empty() || !otro_ok()) return;
+		const uint64_t minimo = m_activo ? MinimoAbierto() : UINT64_MAX;
+		std::erase_if(m_v, [&](const std::pair<P, uint64_t>& e) {
+			if (Liberable(e.second, minimo)) return true;
+			++m_aplazados;
+			return false;
+		});
+	}
+	[[nodiscard]] size_t   size() const noexcept { return m_v.size(); }
+	[[nodiscard]] uint64_t Aplazados() const noexcept { return m_aplazados; }
+
+private:
+	bool                              m_activo;
+	std::vector<std::pair<P, uint64_t>> m_v;
+	uint64_t                          m_aplazados = 0;
+};
+
 // --------------------------------------------------------------------------------------------- Vista (handle)
 // Solo lectura. Valores crudos de Vulkan (VkImageView / VkImage / VkImageLayout / VkFormat) para no depender de
 // vulkan.hpp aqui. `serial` = Image::serial (unico por objeto imagen).

@@ -986,7 +986,9 @@ struct RenderExecutor::DescMtState {
 	};
 	std::array<std::atomic<const TexEntry*>, 4096> tex {};
 	std::vector<std::unique_ptr<const TexEntry>>   tex_live; // (solo el hilo de render)
-	std::vector<std::unique_ptr<const TexEntry>>   tex_retired;
+	// (mt paso 5b.2b) Con KYTY_MT=1 un traductor lee las entradas dentro de la Seccion de su trozo (sin `readers`): una
+	// retirada no se libera hasta que ninguna seccion anterior siga abierta. Con KYTY_MT=0: marca 0, como antes.
+	TexMt::Retirados<std::unique_ptr<const TexEntry>> tex_retired {TexMt::VistasMtOn()};
 	mutable std::atomic<int64_t>                   readers {0};
 	std::array<CacheMt::SeqPair, 8192>             sampler_decisions; // (clave, decision | 4)
 
@@ -1586,14 +1588,14 @@ void RenderExecutor::DescMtPublishTexture(uint64_t hash, const ShaderRecompiler:
 		auto it = std::find_if(state->tex_live.begin(), state->tex_live.end(),
 		                       [old](const auto& p) { return p.get() == old; });
 		if (it != state->tex_live.end()) {
-			state->tex_retired.push_back(std::move(*it));
+			state->tex_retired.Retira(std::move(*it));
 			*it = std::move(state->tex_live.back());
 			state->tex_live.pop_back();
 		}
 	}
 	// Ningun lector dentro: ninguno puede tener ya una retirada (las quito de los huecos antes de esta lectura).
-	if (state->tex_retired.size() >= 1024 && state->readers.load(std::memory_order_seq_cst) == 0)
-		state->tex_retired.clear();
+	if (state->tex_retired.size() >= 1024)
+		state->tex_retired.Recoge([&] { return state->readers.load(std::memory_order_seq_cst) == 0; });
 }
 
 bool RenderExecutor::ResolveTextureMt(const ShaderRecompiler::IR::ImageResource&   resource,
@@ -1619,6 +1621,26 @@ bool RenderExecutor::ResolveTextureMt(const ShaderRecompiler::IR::ImageResource&
 		return no(r == 2 ? 4 : 5);
 	out        = e->binding;
 	out.layout = layout;
+	return true;
+}
+
+bool RenderExecutor::ResolveTextureDescT(const ShaderRecompiler::IR::ImageResource&   resource,
+                                         const ShaderRecompiler::IR::DescriptorValue& value, TextureCache::ImageDesc& desc,
+                                         uint32_t& motivo) const {
+	if (resource.written || resource.atomic || resource.depth_compare ||
+	    resource.resource_class != ShaderRecompiler::IR::ImageResourceClass::Sampled) {
+		motivo = 1;
+		return false;
+	}
+	motivo            = 2;
+	// (seq_cst, como la Seccion: la carga del hueco va despues de abrirla y la retirada despues de quitarlo del hueco.)
+	const auto* state = m_desc_mt.load(std::memory_order_seq_cst);
+	if (state == nullptr) return false;
+	const uint64_t hash = TextureResolveHash(resource, value);
+	const auto*    e    = state->tex[(hash ^ (hash >> 32u)) & 4095u].load(std::memory_order_seq_cst);
+	if (e == nullptr || !(e->value == value) || !(e->resource == resource)) return false;
+	desc   = e->binding.desc;
+	motivo = 0;
 	return true;
 }
 
