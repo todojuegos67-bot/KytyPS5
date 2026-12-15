@@ -2267,14 +2267,18 @@ static void LogDrawCensusLine(CommandBuffer& buffer, const char* kind, uint32_t 
 				}
 				std::fprintf(stderr,
 				             "[draw-pair]   rt%u addr=0x%010" PRIx64 " fmt=%u nfmt=%u order=%u %ux%u bypass=%d"
-				             " blend=%d src=%u dst=%u comb=%u sep=%d asrc=%u adst=%u acomb=%u\n",
+				             " blend=%d src=%u dst=%u comb=%u sep=%d asrc=%u adst=%u acomb=%u"
+				             " col_format=%u tmask=0x%x smask=0x%x a2m=%d\n",
 				             i, rt.base.addr, static_cast<uint32_t>(rt.info.format),
 				             static_cast<uint32_t>(rt.info.channel_type),
 				             static_cast<uint32_t>(rt.info.channel_order), rt.attrib2.width + 1,
 				             rt.attrib2.height + 1, rt.info.blend_bypass ? 1 : 0, bc.enable ? 1 : 0,
 				             bc.color_srcblend, bc.color_destblend, bc.color_comb_fcn,
 				             bc.separate_alpha_blend ? 1 : 0, bc.alpha_srcblend, bc.alpha_destblend,
-				             bc.alpha_comb_fcn);
+				             bc.alpha_comb_fcn, regs.GetShaderRegisters().target_output_mode[i],
+				             (regs.GetRenderTargetMask() >> (i * 4u)) & 0xfu,
+				             (regs.GetShaderRegisters().m_cbShaderMask >> (i * 4u)) & 0xfu,
+				             regs.GetAlphaToMask().enable ? 1 : 0);
 			}
 			{
 				const auto& vs = sh.GetVs();
