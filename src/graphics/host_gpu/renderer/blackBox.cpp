@@ -301,7 +301,11 @@ void NoteShader(const char* why, uint64_t hash) {
 	else if (std::strcmp(why, "fallback") == 0) reason = ReasonFallback;
 	else if (std::strcmp(why, "cs-fallo") == 0) reason = ReasonCsFail;
 	// El salto en si (este dibujo no se hizo) y la marca para los dibujos que si se hagan.
-	if (reason != ReasonPipelinePending) S().marks.Mark(hash, reason);
+	static const bool salto_puntual = [] {
+		const char* v = std::getenv("KYTY_CAJA_SALTO_PUNTUAL");
+		return v != nullptr && v[0] == '1';
+	}();
+	if (reason != ReasonPipelinePending && MarkSticky(reason, salto_puntual)) S().marks.Mark(hash, reason);
 	Record(reason, 2, hash, 0, 0, true);
 }
 

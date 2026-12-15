@@ -45,6 +45,16 @@ inline const char* ReasonName(uint32_t r) {
 	return r < ReasonCount ? names[r] : "?";
 }
 
+// KYTY_CAJA_SALTO_PUNTUAL=1: un salto de primer uso o de refresco es de UN dibujo/dispatch (el
+// siguiente uso del shader ya pasa por el refresco y se hace: pipelineCache.cpp, Get). Sin el flag
+// el shader quedaba marcado para siempre y cada dispatch posterior, ya ejecutado, salia como
+// "dibujo-shader-marcado (primer-uso-saltado)" en todos los flips (falso positivo del detector).
+// Con el flag esos dos motivos solo apuntan el salto en si; el resto sigue marcando como antes.
+inline bool MarkSticky(uint32_t reason, bool salto_puntual) {
+	if (!salto_puntual) return true;
+	return reason != ReasonFirstUse && reason != ReasonRefresh;
+}
+
 struct Event {
 	uint64_t a      = 0; // VS o CS (o clave bindless)
 	uint64_t b      = 0; // PS (o formato/binding)
