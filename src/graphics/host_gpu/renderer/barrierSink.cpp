@@ -1,5 +1,4 @@
 #include "graphics/host_gpu/renderer/barrierSink.h"
-#include "graphics/host_gpu/renderer/barrierSkip.h"
 #include "common/fpsLog.h"
 
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -27,7 +26,6 @@ struct CommandState {
 	uint32_t instances = 0; // rendering instances begun since the epoch's full barrier
 	bool     khr_begin = false;
 	VkMemoryBarrier2 barrier {};
-	BarrierSkip::LayerState skip; // KYTY_BARRIER_SKIP (barrierSkipCore.h)
 	VkRenderingInfo  info {};
 	std::array<VkRenderingAttachmentInfo, MaxColors> colors {};
 	VkRenderingAttachmentInfo depth {};
@@ -110,7 +108,6 @@ void Barrier2(VkCommandBuffer command, const VkDependencyInfo* info) {
 }
 
 void NoteFull(CommandState& s) {
-	s.skip.Full();
 	s.epoch     = true;
 	s.instances = 0;
 }
@@ -122,7 +119,6 @@ void RecordPending(VkCommandBuffer command, CommandState& s) {
 	dependency.pMemoryBarriers    = &s.barrier;
 	Barrier2(command, &dependency);
 	s.pending = false;
-	s.skip.pending = false;
 	s.barrier = {};
 	NoteFull(s);
 }
@@ -289,23 +285,10 @@ void PipelineBarrier2(VkCommandBuffer command, const VkDependencyInfo* info, boo
 	auto&      s     = State(command);
 	const bool guest = t_command_guest;
 	t_command_guest  = false;
-	const auto flush_mark = BarrierSkip::TakeCommandFlush();
 	const bool memory_only = info->memoryBarrierCount == 1 && info->bufferMemoryBarrierCount == 0 &&
 	                         info->imageMemoryBarrierCount == 0 && info->pNext == nullptr &&
 	                         info->pMemoryBarriers[0].pNext == nullptr;
-	if (guest && memory_only && flush_mark.tag != 0 && !s.rendering && IsFull(info->pMemoryBarriers[0])) {
-		// KYTY_BARRIER_SKIP: a guest CS_PARTIAL_FLUSH outside rendering; held when only this renderer
-		// thread's judged dispatches ran since the last full barrier (barrierSkipCore.h, LayerState).
-		const bool was_pending = s.pending && s.skip.pending;
-		if ((!s.pending || s.skip.pending) && s.skip.HoldFlush(flush_mark.tag, flush_mark.seq, false)) {
-			if (was_pending) BarrierSkip::NoteSkipped(); // the held one is covered by this one
-			MergePending(s, info->pMemoryBarriers[0]);
-			BarrierSkip::NoteHeld(true);
-			return;
-		}
-		BarrierSkip::NoteHeld(false);
-	}
-	if (guest && memory_only && (flush_mark.tag == 0 || s.rendering)) {
+	if (guest && memory_only) {
 		g_guest.fetch_add(1, std::memory_order_relaxed);
 		if (!s.rendering) {
 			g_guest_outside.fetch_add(1, std::memory_order_relaxed);
@@ -377,21 +360,6 @@ struct Hook<Id, K, R(VKAPI_PTR*)(VkCommandBuffer, A...)> {
 		auto&      s    = State(command);
 		const bool safe = K == Kind::Draw && t_command_draw_safe;
 		t_command_draw_safe = false;
-		// KYTY_BARRIER_SKIP: direct dispatches carry the renderer's verdict; timestamps and query
-		// resets touch no memory.
-		constexpr bool direct_dispatch = Id == 40 || Id == 42;
-		constexpr bool no_memory       = Id == 23 || Id == 24 || Id == 25 || Id == 53;
-		const auto     mark = direct_dispatch ? BarrierSkip::TakeCommandDispatch() : BarrierSkip::Mark {};
-		if (s.pending && s.skip.pending && !s.rendering) {
-			if (no_memory) {
-				return original(command, args...);
-			}
-			if (!s.skip.BeforeAction(mark.tag, mark.seq, mark.independent)) {
-				BarrierSkip::NotePassed();
-				s.skip.AfterAction(mark.tag);
-				return original(command, args...);
-			}
-		}
 		if (K == Kind::Draw) {
 			(safe ? g_draws_safe : g_draws_unsafe).fetch_add(1, std::memory_order_relaxed);
 		}
@@ -407,7 +375,6 @@ struct Hook<Id, K, R(VKAPI_PTR*)(VkCommandBuffer, A...)> {
 		if (!safe) {
 			s.epoch = false;
 		}
-		if (!no_memory) s.skip.AfterAction(mark.tag);
 		return original(command, args...);
 	}
 	static void Install(Fn& slot) {
@@ -441,17 +408,8 @@ void SetCommandGuestBarrier(bool guest) noexcept {
 	t_command_guest = guest;
 }
 
-void BarrierSinkNoteUnhooked(VkCommandBuffer_T* command) {
-	if (!BarrierSkip::Enabled()) return;
-	auto& s = State(command);
-	if (s.pending && s.skip.pending && !s.rendering) {
-		RecordPending(command, s);
-	}
-	s.skip.mixed = true; // the work that follows is not seen: no later flush is held behind it
-}
-
 void InstallBarrierSink() {
-	if (!BarrierSinkEnabled() && !BarrierSkip::Enabled()) {
+	if (!BarrierSinkEnabled()) {
 		return;
 	}
 	auto& d = VULKAN_HPP_DEFAULT_DISPATCHER;
@@ -536,53 +494,6 @@ void InstallBarrierSink() {
 	Hook<62, Kind::OutsideWork, decltype(d.vkCmdWaitEvents)>::Install(d.vkCmdWaitEvents);
 	Hook<63, Kind::OutsideWork, decltype(d.vkCmdSetEvent2)>::Install(d.vkCmdSetEvent2);
 	Hook<64, Kind::OutsideWork, decltype(d.vkCmdWaitEvents2)>::Install(d.vkCmdWaitEvents2);
-	if (BarrierSkip::Enabled()) {
-		// KYTY_BARRIER_SKIP: every command the merge layer hooks is hooked here too (barrierMerge.cpp,
-		// InstallBarrierMerge): none passes a held flush, and each ends the run a flush may be held for.
-		// Work recorded through other pointers (FidelityFX, NGX) is announced with NoteUnhookedCommands
-		// (BarrierSinkNoteUnhooked below).
-		Hook<70, Kind::OutsideWork, decltype(d.vkCmdCopyBuffer2KHR)>::Install(d.vkCmdCopyBuffer2KHR);
-		Hook<71, Kind::OutsideWork, decltype(d.vkCmdCopyImage2KHR)>::Install(d.vkCmdCopyImage2KHR);
-		Hook<72, Kind::OutsideWork, decltype(d.vkCmdCopyBufferToImage2KHR)>::Install(d.vkCmdCopyBufferToImage2KHR);
-		Hook<73, Kind::OutsideWork, decltype(d.vkCmdCopyImageToBuffer2KHR)>::Install(d.vkCmdCopyImageToBuffer2KHR);
-		Hook<74, Kind::OutsideWork, decltype(d.vkCmdBlitImage2KHR)>::Install(d.vkCmdBlitImage2KHR);
-		Hook<75, Kind::OutsideWork, decltype(d.vkCmdResolveImage2KHR)>::Install(d.vkCmdResolveImage2KHR);
-		Hook<76, Kind::OutsideWork, decltype(d.vkCmdBeginRenderPass)>::Install(d.vkCmdBeginRenderPass);
-		Hook<77, Kind::OutsideWork, decltype(d.vkCmdBeginRenderPass2)>::Install(d.vkCmdBeginRenderPass2);
-		Hook<78, Kind::OutsideWork, decltype(d.vkCmdNextSubpass)>::Install(d.vkCmdNextSubpass);
-		Hook<79, Kind::OutsideWork, decltype(d.vkCmdNextSubpass2)>::Install(d.vkCmdNextSubpass2);
-		Hook<80, Kind::OutsideWork, decltype(d.vkCmdEndRenderPass)>::Install(d.vkCmdEndRenderPass);
-		Hook<81, Kind::OutsideWork, decltype(d.vkCmdEndRenderPass2)>::Install(d.vkCmdEndRenderPass2);
-		Hook<82, Kind::OutsideWork, decltype(d.vkCmdResetEvent)>::Install(d.vkCmdResetEvent);
-		Hook<83, Kind::OutsideWork, decltype(d.vkCmdResetEvent2)>::Install(d.vkCmdResetEvent2);
-		Hook<84, Kind::OutsideWork, decltype(d.vkCmdSetEvent2KHR)>::Install(d.vkCmdSetEvent2KHR);
-		Hook<85, Kind::OutsideWork, decltype(d.vkCmdResetEvent2KHR)>::Install(d.vkCmdResetEvent2KHR);
-		Hook<86, Kind::OutsideWork, decltype(d.vkCmdWaitEvents2KHR)>::Install(d.vkCmdWaitEvents2KHR);
-		Hook<87, Kind::OutsideWork, decltype(d.vkCmdWriteBufferMarkerAMD)>::Install(d.vkCmdWriteBufferMarkerAMD);
-		Hook<88, Kind::OutsideWork, decltype(d.vkCmdWriteBufferMarker2AMD)>::Install(d.vkCmdWriteBufferMarker2AMD);
-		Hook<89, Kind::OutsideWork, decltype(d.vkCmdSetCheckpointNV)>::Install(d.vkCmdSetCheckpointNV);
-		Hook<90, Kind::OutsideWork, decltype(d.vkCmdBeginConditionalRenderingEXT)>::Install(
-		    d.vkCmdBeginConditionalRenderingEXT);
-		Hook<91, Kind::OutsideWork, decltype(d.vkCmdEndConditionalRenderingEXT)>::Install(
-		    d.vkCmdEndConditionalRenderingEXT);
-		Hook<92, Kind::OutsideWork, decltype(d.vkCmdTraceRaysKHR)>::Install(d.vkCmdTraceRaysKHR);
-		Hook<93, Kind::OutsideWork, decltype(d.vkCmdTraceRaysIndirectKHR)>::Install(d.vkCmdTraceRaysIndirectKHR);
-		Hook<94, Kind::OutsideWork, decltype(d.vkCmdTraceRaysIndirect2KHR)>::Install(d.vkCmdTraceRaysIndirect2KHR);
-		Hook<95, Kind::OutsideWork, decltype(d.vkCmdBuildAccelerationStructuresKHR)>::Install(
-		    d.vkCmdBuildAccelerationStructuresKHR);
-		Hook<96, Kind::OutsideWork, decltype(d.vkCmdBuildAccelerationStructuresIndirectKHR)>::Install(
-		    d.vkCmdBuildAccelerationStructuresIndirectKHR);
-		Hook<97, Kind::OutsideWork, decltype(d.vkCmdCopyAccelerationStructureKHR)>::Install(
-		    d.vkCmdCopyAccelerationStructureKHR);
-		Hook<98, Kind::OutsideWork, decltype(d.vkCmdWriteAccelerationStructuresPropertiesKHR)>::Install(
-		    d.vkCmdWriteAccelerationStructuresPropertiesKHR);
-		Hook<99, Kind::OutsideWork, decltype(d.vkCmdDrawMultiEXT)>::Install(d.vkCmdDrawMultiEXT);
-		Hook<100, Kind::OutsideWork, decltype(d.vkCmdDrawMultiIndexedEXT)>::Install(d.vkCmdDrawMultiIndexedEXT);
-		Hook<101, Kind::OutsideWork, decltype(d.vkCmdCopyMemoryToAccelerationStructureKHR)>::Install(
-		    d.vkCmdCopyMemoryToAccelerationStructureKHR);
-		Hook<102, Kind::OutsideWork, decltype(d.vkCmdCopyAccelerationStructureToMemoryKHR)>::Install(
-		    d.vkCmdCopyAccelerationStructureToMemoryKHR);
-	}
 	std::fprintf(stderr, "[barrier-sink] guest barriers may stay pending across safe draws\n");
 }
 

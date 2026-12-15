@@ -1833,18 +1833,11 @@ static bool TexOffloadBusyImpl(uint64_t vaddr, uint64_t size, int* why) {
 }
 struct AprInflightScope {
 	std::pair<uint64_t, uint64_t> range;
-	bool                          on;
-	AprInflightScope(uint64_t va, uint64_t sz): range(va, sz), on(Graphics::TexOffload::Enabled()) {
-		if (!on) {
-			return; // (KYTY_TEX_OFFLOAD apagado: nada, ni el mutex)
-		}
+	AprInflightScope(uint64_t va, uint64_t sz): range(va, sz) {
 		std::scoped_lock lock(g_amm_diag_mutex);
 		g_apr_inflight.push_back(range);
 	}
 	~AprInflightScope() {
-		if (!on) {
-			return;
-		}
 		std::scoped_lock lock(g_amm_diag_mutex);
 		if (auto it = std::find(g_apr_inflight.begin(), g_apr_inflight.end(), range); it != g_apr_inflight.end()) {
 			g_apr_inflight.erase(it);

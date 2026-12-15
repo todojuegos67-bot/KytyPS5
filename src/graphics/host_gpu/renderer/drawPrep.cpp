@@ -1,4 +1,3 @@
-#include "graphics/host_gpu/renderer/cache/texOffload.h"
 #include "graphics/host_gpu/renderer/drawPrep.h"
 #include "graphics/host_gpu/renderer/syncToggle.h"
 #include "graphics/host_gpu/timeline.h"
@@ -128,8 +127,6 @@ void ReadSet::Add(uint64_t address, const void* data, uint32_t size) {
 bool ReadSet::Validate() const {
 	const CpuCost::Phase cpu_phase_("DrawPrep::ReadSet::Validate");
 	KYTY_PROFILER_BLOCK("DrawPrep::Validate");
-	// [tex-offload]: the backing pointers mapped below stay valid until the comparison ends (texOffload.h).
-	const TexOffload::CleanReadScope offload_scope;
 	constexpr uint64_t PageSize = 4096;
 	struct Page {
 		uint64_t       page    = UINT64_MAX;

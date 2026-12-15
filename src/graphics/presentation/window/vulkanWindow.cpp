@@ -25,7 +25,6 @@
 #include "graphics/host_gpu/addressBindings.h"
 #include "graphics/host_gpu/renderer/barrierMerge.h"
 #include "graphics/host_gpu/renderer/barrierSink.h"
-#include "graphics/host_gpu/renderer/barrierSkip.h"
 #include "graphics/host_gpu/renderer/barrierStats.h"
 #include "graphics/host_gpu/renderer/staleHooks.h"
 #include "graphics/host_gpu/renderer/fsr3FrameGen.h"
@@ -2048,15 +2047,8 @@ void WindowContext::CreateVulkan() {
 	// Before the barrier and stale hooks: frame generation's swapchain copies the driver's own pointers,
 	// so its command buffers stay out of the hooks' per-command-buffer state.
 	Fsr3::FrameGen::Start(graphic_ctx);
-	if (BarrierSkip::Enabled()) {
-		// KYTY_BARRIER_SKIP: the sink sees each command first (outermost), so a held guest flush and the
-		// dispatch verdicts are read on the call that carries them, before the merge layer coalesces.
-		InstallBarrierMerge();
-		InstallBarrierSink();
-	} else {
-		InstallBarrierSink();
-		InstallBarrierMerge();
-	}
+	InstallBarrierSink();
+	InstallBarrierMerge();
 	InstallBarrierStats();
 	InstallStaleHooks(graphic_ctx.device);
 	if (graphic_ctx.queue_count >= 2) {

@@ -460,18 +460,9 @@ struct CommandScheduler::GpuTimer {
 		if (elapsed >= 5.0) {
 			if (buffers != 0) {
 				const double busy_ms_per_s = busy_ns / 1e6 / elapsed;
-				// Per presented frame: the GPU's busy time (union of the command buffers' spans) and the
-				// frame time, so the line tells whether the GPU is the next limit (busy ms/f close to ms/f).
-				const uint64_t frames_now = graphics.presented_frames.load(std::memory_order_relaxed);
-				const double   frames     = static_cast<double>(frames_now - report_frames);
-				report_frames             = frames_now;
-				const double busy_ms_per_f = frames > 0 ? busy_ns / 1e6 / frames : 0.0;
-				const double frame_ms      = frames > 0 ? elapsed * 1000.0 / frames : 0.0;
-				std::fprintf(stderr,
-				             "[gpu-time] %.1f s: GPU busy %.1f ms/s (%.0f%%), %llu command buffers; %.0f frames: GPU %.2f "
-				             "ms/f of %.2f ms/f (%.0f%% of the frame)\n",
-				             elapsed, busy_ms_per_s, busy_ms_per_s / 10.0, static_cast<unsigned long long>(buffers), frames,
-				             busy_ms_per_f, frame_ms, frame_ms > 0 ? 100.0 * busy_ms_per_f / frame_ms : 0.0);
+				std::fprintf(stderr, "[gpu-time] %.1f s: GPU busy %.1f ms/s (%.0f%%), %llu command buffers\n",
+				             elapsed, busy_ms_per_s, busy_ms_per_s / 10.0,
+				             static_cast<unsigned long long>(buffers));
 				std::fflush(stderr);
 			}
 			busy_ns = 0;
@@ -487,7 +478,6 @@ struct CommandScheduler::GpuTimer {
 
 	GraphicContext&                       graphics;
 	vk::QueryPool                         pool      = nullptr;
-	uint64_t                              report_frames = 0;
 	float                                 period_ns = 1.0f;
 	uint32_t                              next_slot = 0; // recording thread only
 	uint32_t                              open      = 0;

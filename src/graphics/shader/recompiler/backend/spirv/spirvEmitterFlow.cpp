@@ -1,7 +1,6 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
 
 #include "common/logging/log.h"
-#include "graphics/guest_gpu/colorExport.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/ir/BindlessBindings.h"
 #include "graphics/shader/recompiler/ir/passes/ReadLaneElimination.h"
@@ -360,12 +359,9 @@ uint32_t ExportVector(ValueEmitContext& ctx, uint32_t data, const IR::ExportInfo
 			}
 		}
 	} else {
-		// SPI_SHADER_32_AR (gfx10+): A comes from the second dword (Prospero::ExportDwordForComponent).
-		const auto mode = MrtOutputMode(state, exp);
 		for (uint32_t component = 0; component < 4u; component++) {
-			const int dword = Prospero::ExportDwordForComponent(mode, exp.en, component);
-			if (dword >= 0) {
-				raw[component] = ExportRawComponent(ctx, data, static_cast<uint32_t>(dword));
+			if (((exp.en >> component) & 1u) != 0u) {
+				raw[component] = ExportRawComponent(ctx, data, component);
 			}
 		}
 	}

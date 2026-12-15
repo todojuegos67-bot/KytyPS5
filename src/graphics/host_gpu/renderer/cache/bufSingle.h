@@ -14,8 +14,7 @@
 //  2. Zonas escritas por la CPU (KYTY_BUF_SINGLE_HOST_RANGES, por defecto el anillo 0x12c0000000+70 MB):
 //     solo RAM del host importada con VK_EXT_external_memory_host (zonas [host-zone]), sin copia en VRAM ni
 //     vigilancia, si el puntero y el tamano cumplen minImportedHostPointerAlignment. Si no, se queda como hoy.
-//     Apagada por defecto: KYTY_BUF_SINGLE_HOST=1 la enciende (importar ese anillo ya colgo una vez, ver bufferCache.cpp;
-//     es lo unico de buf-single que actua al arrancar, antes de 300 fotogramas).
+//     KYTY_BUF_SINGLE_HOST=0 apaga solo esta parte.
 // Todo lo que cambia el estado corre en el hilo de la GPU (o con el renderizador tomado), en orden.
 
 #include <atomic>
@@ -125,11 +124,6 @@ void               PostCheck(const CheckJob& job);
 void               PostDrop(const Entry& entry, uint64_t hash_lo, uint64_t hash_hi);
 // Entradas que el trabajador no solto (Cancelled): el hilo de la GPU les quita la vigilancia.
 [[nodiscard]] bool TakeCancelled(uint64_t* begin);
-
-// Cambia con cada alta o baja del registro: las lecturas limpias de los delegados se validan con ella (como
-// TexOffload::Generation). Los punteros guardados viven en un TexOffload::CleanReadScope, que el trabajador de
-// [buf-single] tambien espera antes de soltar.
-[[nodiscard]] uint64_t Generation() noexcept;
 
 // Registro (cualquier hilo).
 [[nodiscard]] bool Overlaps(uint64_t vaddr, uint64_t size) noexcept;
