@@ -341,6 +341,10 @@ public:
 	// Stops a warmup still running beside the game, and waits for it (the window's close; not under m_mutex).
 	void StopWarmup();
 	[[nodiscard]] PrefetchProgress GetPrefetchProgress() const;
+	// (mt paso 5a, T) Acierto sin cerrojo de un pipeline de computo para el sondeo de un traductor (mt/sondeoKyty.h):
+	// lo mismo que FindComputeFast (null con KYTY_CACHE_MT=0 o con una promocion pendiente: el traductor corta). Nadie lo
+	// llama con KYTY_MT=0.
+	[[nodiscard]] Pipeline* FindComputeMt(uint64_t id) { return FindComputeFast(id); }
 
 private:
 	struct ProgramCache;

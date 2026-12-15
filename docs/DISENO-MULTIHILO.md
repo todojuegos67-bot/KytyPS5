@@ -234,3 +234,40 @@ Simulación (escrituras de la CPU en orden como efecto + un hilo del juego escri
 casos, N=1 y N=1-8, más 1251 casos por semilla con la CPU concurrente: 0 diferencias, 0 datos distintos de la
 referencia, 0 datos viejos grabados, 0 aciertos sobre páginas sucias, 0 del verificador. TSan limpio. Controles
 detectados: no mirar los sellos, M sin revisar lo sucio (con y sin CPU concurrente), más los 4 anteriores.
+
+## 16. Paso 5a (15/12): dos fases por draw; sondeo T y simulacion
+
+Bloqueo del paso 5 (por eso dos fases): el draw de hoy graba comandos (`image.Transit(..., buffer.Handle())` en
+`AcquireRenderTargets`, BeginRendering...) intercalados con M (`FindImage`, `FindRenderTarget`, `ObtainBuffer`); un corte
+a mitad de draw dejaria medio draw en el secundario, y Vulkan no lo deja quitar. Ademas `RenderColorInfo`,
+`RenderDepthInfo` y `TextureBinding` llevan `ImageId`.
+
+Hecho:
+- `mt/sondeo.h` (generico, sin Vulkan): `Sondear` hace TODAS las busquedas T de una draw/dispatch (imagenes con
+  `Seccion` -> `VistaMt`, buferes, pipeline sin cerrojo, lecturas directas o copia al anillo) y devuelve el plan
+  (`PlanDraw`) o un corte antes del primer comando. Transaccional: nada va al `Ctx` ni al `PlanLayouts` hasta que todo
+  acierta. Choque de layout dentro de la draw o contra el plan del segmento: corte `TransicionLayout`.
+- `mt/sondeoKyty.h`: la cache T real (`LookupBufferMh`, `ResolveImageMt(..., Seccion)`, `FindComputeMt`,
+  `CanReadGuestDirect`). Pasa `clang -fsyntax-only` instanciado con los tipos reales. No lo incluye nadie todavia.
+- `PipelineCache::FindComputeMt` (publico, = `FindComputeFast`). Motivos nuevos: `PaseEspecial`, `MemoriaGpu`,
+  `FalloPipeline`.
+- Con KYTY_MT=0 nada cambia: ningun archivo del emulador llama a lo nuevo; mtTrad.h solo gana valores del enum.
+
+Reglas de materializacion que la simulacion demuestra necesarias (para 5b):
+1. Por segmento, en orden: validar los aciertos de cada draw y EJECUTAR el segmento (transiciones previas + secundario)
+   antes de cualquier M posterior (la M de un corte no puede ir antes que lo ya grabado).
+2. Si la M de un acierto ESCRIBE la imagen (limpieza pendiente, subida) y la draw no es la primera de su segmento:
+   descarte desde esa draw. Hay que preguntarlo antes de llamar a `Find*` (falta un predicado serial en TextureCache).
+3. Una union de buferes durante la draw re-registra una vecina ya resuelta: la referencia es el id final (como el bucle
+   "resolved again" de ExecutePreparedDraw).
+4. Pipeline de graficos: la clave (`CreateGraphicsPipelineImpl`) exige `image_id`; hay que sacar su construccion a una
+   funcion que solo use formatos y muestras (5b). Hasta entonces: corte `FalloPipeline`.
+
+Simulacion `tests/MtSondeoSim.cpp` (orquestador, mtTrad, sondeo, TablaVistas, Seccion y PlanLayouts reales; dobles
+de cache con los contratos de mh-buffers/mh-texturas/pipelines; limpiezas pendientes, modo GENERAL, reciclado de
+imagenes con EBR, uniones de buferes): 3 semillas x 5000 casos, N=1 y N=1-8, mas 1250 por semilla con la CPU
+escribiendo a la vez: 0 diferencias, 0 del verificador, 0 datos viejos, 0 vistas liberadas usadas (~2,27 M draws).
+TSan (3 x 300): sin avisos. Controles detectados: grabar sin cortar ante una transicion (nuevo), M del corte antes que
+lo ya grabado (nuevo), M de un acierto que escribe antes de draws del mismo secundario (nuevo), no comparar
+id/vista/layout, no revisar sellos, sondeo que no corta ante fallo de pipeline.
+  `g++ -std=c++20 -O2 -pthread -I src tests/MtSondeoSim.cpp -o /tmp/sondeosim && /tmp/sondeosim 5000 3`

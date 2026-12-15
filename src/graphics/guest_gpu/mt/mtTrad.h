@@ -25,6 +25,9 @@ enum class Motivo : uint8_t {
 	EfectoCompartido, // etiqueta, MarkGpuWritten, lectura de vuelta, estado compartido
 	VistaNueva,       // (paso 4) acierto sin vista publicada (TexMt::TablaVistas): crearla es M
 	TransicionLayout, // (paso 4) la misma imagen con otro layout en el trozo: barrera dentro del secundario (M)
+	PaseEspecial,     // (paso 5a) etiqueta, WAIT_REG_MEM, modo 4, nativos, sombras, tej: camino actual, en orden
+	MemoriaGpu,       // (paso 5a) lee memoria que escribio la GPU sin sincronizar: en orden
+	FalloPipeline,    // (paso 5a) sin acierto sin cerrojo (FindGraphicsFast/FindComputeFast): crear es M
 	Num
 };
 
@@ -38,6 +41,9 @@ enum class Motivo : uint8_t {
 		case Motivo::EfectoCompartido: return "efecto compartido (M)";
 		case Motivo::VistaNueva: return "vista nueva (M)";
 		case Motivo::TransicionLayout: return "transicion de layout en el trozo (M)";
+		case Motivo::PaseEspecial: return "pase especial (en orden)";
+		case Motivo::MemoriaGpu: return "memoria escrita por la GPU (en orden)";
+		case Motivo::FalloPipeline: return "fallo de pipeline (M)";
 		default: return "ninguno";
 	}
 }
