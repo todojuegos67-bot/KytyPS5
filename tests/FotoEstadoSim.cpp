@@ -38,11 +38,13 @@ struct Foto {
 };
 struct Opc {
 	bool omite_setind = false, ib_no_seguido = false, orden_cambiado = false, gpu_escribe = false;
-	bool pasada_antes_del_reseteo = false, sin_resync = false, omite_marcador = false; // (revision: Reset/ResetDeCe; ventana sin resincronizar)
+	bool pasada_antes_del_reseteo = false, sin_resync = false, omite_marcador = false;
+	bool tabla_sin_registro = false;
+	bool con_sucias = false; // (tablas con datos de la GPU sin descargar: la pasada para; solo la serie base) // (log 20261215-203731: la pasada lee un bloque indirecto sin ver sus escrituras pendientes) // (revision: Reset/ResetDeCe; ventana sin resincronizar)
 	size_t tope = Libs::Graphics::Mt::Foto::TopeFotos;
 };
 struct Res {
-	uint64_t draws = 0, fotos = 0, comparadas = 0, dif = 0, sin_foto = 0, no_usadas = 0, resync = 0, sobre_tope = 0;
+	uint64_t draws = 0, fotos = 0, comparadas = 0, dif = 0, sin_foto = 0, no_usadas = 0, resync = 0, sobre_tope = 0, paradas = 0;
 };
 
 struct Proc {
@@ -55,8 +57,10 @@ struct Proc {
 	std::vector<std::unique_ptr<Foto>>*      fotos = nullptr;
 	size_t                                   n = 0, cursor = 0;
 	Res*                                     res = nullptr;
+	std::vector<uint8_t>* gpu_sucia = nullptr; // (tablas que la GPU escribio: la serie las descarga; la pasada para)
+	bool                  parada    = false;
 	uint32_t Lee(uint32_t a) const {
-		if (record != nullptr)
+		if (record != nullptr && !o->tabla_sin_registro)
 			if (auto it = record->find(a % NMem); it != record->end()) return it->second;
 		return (*mem)[a % NMem];
 	}
@@ -81,7 +85,7 @@ struct Proc {
 		if (!((*fotos)[i]->e == s)) ++res->dif;
 	}
 	void Run(const std::vector<uint32_t>& l, bool salta_tramos) {
-		for (size_t at = 0; at < l.size();) {
+		for (size_t at = 0; at < l.size() && !parada;) {
 			const uint32_t* p   = l.data() + at;
 			const Op        op  = static_cast<Op>(p[0] >> 8u);
 			const uint32_t  len = p[0] & 0xffu;
@@ -102,6 +106,11 @@ struct Proc {
 					break;
 				case SETIND:
 					if (pasada && o->omite_setind) break;
+					if (pasada && gpu_sucia != nullptr) {
+						bool sucia = false;
+						for (uint32_t k = 0; k < p[2]; ++k) sucia = sucia || (*gpu_sucia)[(p[3] + k) % NMem] != 0;
+						if (sucia) return void(parada = true); // (la pasada para: lo de despues, sin foto)
+					}
 					for (uint32_t k = 0; k < p[2]; ++k) s.r[(p[1] + k) % NReg] = Lee(p[3] + k);
 					break;
 				case IBASE: s.ibase = p[1]; break;
@@ -175,6 +184,8 @@ Res Caso(uint64_t semilla, size_t paquetes, const Opc& o) {
 	const auto dcb = Lista(r, paquetes, static_cast<uint32_t>(ibs.size()), true, true);
 	std::vector<uint32_t> mem(NMem);
 	for (auto& x: mem) x = static_cast<uint32_t>(r() % 3);
+	std::vector<uint8_t> gpu_sucia(NMem);
+	for (auto& x: gpu_sucia) x = o.con_sucias && r() % 512 == 0; // (unas pocas palabras con datos de la GPU sin descargar)
 	Estado inicio;
 	for (auto& x: inicio.r) x = static_cast<uint32_t>(r());
 	inicio.de = static_cast<uint32_t>(r() % 9), inicio.pushed = (r() % 2) == 0;
@@ -188,10 +199,11 @@ Res Caso(uint64_t semilla, size_t paquetes, const Opc& o) {
 	std::map<uint32_t, uint32_t>       record;
 	Proc pasada;
 	pasada.s = pasada0, pasada.mem = &mem, pasada.record = &record, pasada.ibs = &ibs, pasada.pasada = true, pasada.o = &o;
-	pasada.fotos = &fotos, pasada.res = &res;
+	pasada.fotos = &fotos, pasada.res = &res, pasada.gpu_sucia = &gpu_sucia;
 	const auto mem0 = mem;
 	pasada.Run(dcb, false);
 	res.fotos = pasada.n;
+	res.paradas = pasada.parada;
 	if (mem != mem0) std::abort(); // (la pasada no escribe la memoria del juego)
 	Proc serie;
 	serie.s = serie0, serie.mem = &mem, serie.ibs = &ibs, serie.o = &o, serie.fotos = &fotos, serie.n = pasada.n, serie.res = &res;
@@ -209,19 +221,20 @@ int main(int argc, char** argv) {
 		std::mt19937_64 r(1000 + s);
 		for (uint64_t hechos = 0; hechos < total;) {
 			const size_t n = 50 + r() % 4000;
-			const Res    x = Caso(r(), n, {});
+			const Res    x = Caso(r(), n, Opc {.con_sucias = true});
 			acc.draws += x.draws, acc.fotos += x.fotos, acc.comparadas += x.comparadas, acc.dif += x.dif;
-			acc.sin_foto += x.sin_foto, acc.no_usadas += x.no_usadas, acc.resync += x.resync;
+			acc.sin_foto += x.sin_foto, acc.no_usadas += x.no_usadas, acc.resync += x.resync, acc.paradas += x.paradas;
 			hechos += n;
 		}
 		std::printf("semilla %u: %llu paquetes, draws en serie %llu, fotos %llu, comparadas %llu, diferencias %llu, sin foto %llu, "
-		            "fotos de tramos saltados (sin usar) %llu, resincronizados %llu\n",
+		            "fotos de tramos saltados (sin usar) %llu, resincronizados %llu, pasadas paradas en tabla de la GPU %llu\n",
 		            s, static_cast<unsigned long long>(total), static_cast<unsigned long long>(acc.draws),
 		            static_cast<unsigned long long>(acc.fotos), static_cast<unsigned long long>(acc.comparadas),
 		            static_cast<unsigned long long>(acc.dif), static_cast<unsigned long long>(acc.sin_foto),
-		            static_cast<unsigned long long>(acc.no_usadas), static_cast<unsigned long long>(acc.resync));
-		ok = ok && acc.dif == 0 && acc.sin_foto == 0 && acc.comparadas == acc.draws && acc.comparadas + acc.no_usadas == acc.fotos &&
-		     acc.resync != 0;
+		            static_cast<unsigned long long>(acc.no_usadas), static_cast<unsigned long long>(acc.resync),
+		            static_cast<unsigned long long>(acc.paradas));
+		ok = ok && acc.dif == 0 && acc.comparadas + acc.sin_foto == acc.draws &&
+		     acc.resync != 0 && acc.paradas != 0 && (acc.sin_foto != 0) == (acc.paradas != 0);
 	}
 	{ // Tope de fotos por DCB (pequeno a proposito): sin diferencias; los draws sobre el tope, sin foto.
 		Res acc;
@@ -249,7 +262,8 @@ int main(int argc, char** argv) {
 	           {"control: memoria escrita por la GPU durante la DCB", {.gpu_escribe = true}},
 	           {"control: pasada antes de Reset/ResetDeCe (la revision de ddb814323)", {.pasada_antes_del_reseteo = true}},
 	           {"control: ventana sin resincronizar (la serie salta mas de 256 draws)", {.sin_resync = true}},
-	           {"control: la pasada no aplica los NOP de marcador de user data (log 20261215-202444)", {.omite_marcador = true}}};
+	           {"control: la pasada no aplica los NOP de marcador de user data (log 20261215-202444)", {.omite_marcador = true}},
+	           {"control: la pasada lee el bloque indirecto sin su registro (log 20261215-203731)", {.tabla_sin_registro = true}}};
 	for (const auto& c: ctl) {
 		Res acc;
 		std::mt19937_64 r(77);

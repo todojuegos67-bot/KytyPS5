@@ -71,6 +71,7 @@ struct Pasada {
 	bool                              tomando = false; // true: en la pasada (toma); false: en la serie (compara)
 	bool                              verifica = false;
 	Rastro                            rastro_pasada, rastro_serie;
+	std::vector<uint32_t>             tabla; // (un bloque indirecto leido a traves del registro de la pasada)
 };
 
 } // namespace Libs::Graphics::Mt::Foto
