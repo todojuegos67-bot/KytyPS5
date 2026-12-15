@@ -485,6 +485,23 @@ void RenderContext::TexOffloadRestore(uint64_t vaddr, uint64_t size, TexOffload:
 	GetGpu().SendCommandSync([this, vaddr, size, kind] { m_texture_cache.OffloadRestoreRange(vaddr, size, kind); });
 }
 
+void RenderContext::BufSingleRestore(uint64_t vaddr, uint64_t size, BufSingle::Kind kind) {
+	if (!BufSingle::Overlaps(vaddr, size)) {
+		return;
+	}
+	if (GuestGpu::IsGpuThread() || HoldsRenderer()) {
+		m_buffer_cache.BufSingleRestoreRange(vaddr, size, kind);
+		return;
+	}
+	if (RendererReleased()) {
+		// An off-lock command-processor window: the renderer back for the restore, as HandleFault does.
+		const ReacquireScope reacquire(*this);
+		m_buffer_cache.BufSingleRestoreRange(vaddr, size, kind);
+		return;
+	}
+	GetGpu().SendCommandSync([this, vaddr, size, kind] { m_buffer_cache.BufSingleRestoreRange(vaddr, size, kind); });
+}
+
 bool RenderContext::CanServeCleanRead(uint64_t fault_vaddr, uint64_t vaddr,
                                       uint64_t size) const noexcept {
 	static const bool stats = std::getenv("KYTY_READBACK_STATS") != nullptr;
@@ -688,6 +705,7 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 		}
 		// [tex-offload] dropped textures back in the memory before it goes (its bytes may be mapped again).
 		m_texture_cache.OffloadRestoreRange(vaddr, size, TexOffload::Kind::Delete);
+		m_buffer_cache.BufSingleRestoreRange(vaddr, size, BufSingle::Kind::Delete); // [buf-single]
 		m_page_manager.ForgetStale(vaddr, size);
 		const std::pair<uint64_t, uint64_t> range {vaddr, size};
 		DrainForUnmap({&range, 1});
@@ -754,6 +772,7 @@ void RenderContext::UnmapMemoryRanges(std::span<const std::pair<uint64_t, uint64
 		DrainForUnmap(mapped);
 		for (const auto& [vaddr, size]: mapped) {
 			m_texture_cache.OffloadRestoreRange(vaddr, size, TexOffload::Kind::Delete); // [tex-offload]
+			m_buffer_cache.BufSingleRestoreRange(vaddr, size, BufSingle::Kind::Delete); // [buf-single]
 			m_page_manager.ForgetStale(vaddr, size);
 			m_buffer_cache.UnmapShared(vaddr, size);
 			m_buffer_cache.InvalidateMemory(vaddr, size);
@@ -919,6 +938,7 @@ void RenderContext::RunGarbageCollector() {
 	m_texture_cache.RunTexOffload(); // [tex-offload] (KYTY_TEX_OFFLOAD=1)
 	m_buffer_cache.RunGarbageCollector();
 	m_buffer_cache.BufCensusReport(); // [buf-censo], KYTY_BUF_CENSUS=1
+	m_buffer_cache.RunBufSingle();    // [buf-single], KYTY_BUF_SINGLE=1
 	// v386 [mem-census] every 10 s (KYTY_MEM_CENSUS=0 turns it off): who holds the video memory, to
 	// find what fills the card over a long session (fps fell to ~6 at ~20 min with 22 GB of 24 in use).
 	static const bool census = [] {

@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/drawPipe.h"
 #include "graphics/host_gpu/renderer/cache/texOffload.h"
+#include "graphics/host_gpu/renderer/cache/bufSingle.h"
 #include "graphics/host_gpu/ringNative.h"
 #include "kernel/guestWait.h"
 #include "kernel/pthread.h"
@@ -1585,7 +1586,26 @@ static thread_local bool t_gpu_read_delegate = false;
 
 // [tex-offload] (KYTY_TEX_OFFLOAD, cache/texOffload.h): una lectura o escritura del emulador sobre el respaldo de
 // una textura soltada la trae de vuelta de la GPU antes (los bytes del respaldo de esas paginas no valen).
+// [buf-single] (KYTY_BUF_SINGLE, cache/bufSingle.h): toda lectura o escritura del emulador sobre el respaldo cuenta
+// como actividad de CPU de su ventana (no se suelta mientras se use), y una ventana soltada vuelve antes de la GPU.
+static void BufSingleTouch(uint64_t vaddr, uint64_t size, bool write) {
+	if (Graphics::TexOffload::t_restoring || !Graphics::BufSingle::Enabled()) {
+		return;
+	}
+	Graphics::BufSingle::NoteCpu(vaddr, size);
+	if (!Graphics::BufSingle::Overlaps(vaddr, size)) {
+		return;
+	}
+	if (Graphics::TexOffload::t_helper || t_gpu_read_delegate || g_gpu_resources == nullptr) {
+		Graphics::BufSingle::NoteHelperMiss(vaddr, size);
+		return;
+	}
+	g_gpu_resources->BufSingleRestore(vaddr, size,
+	                                  write ? Graphics::BufSingle::Kind::EmuWrite : Graphics::BufSingle::Kind::EmuRead);
+}
+
 static void TexOffloadTouch(uint64_t vaddr, uint64_t size, bool write) {
+	BufSingleTouch(vaddr, size, write);
 	if (Graphics::TexOffload::t_restoring || !Graphics::TexOffload::Overlaps(vaddr, size)) {
 		return;
 	}
@@ -1599,16 +1619,30 @@ static void TexOffloadTouch(uint64_t vaddr, uint64_t size, bool write) {
 
 bool HandleTexOffloadFault(uint64_t fault_vaddr) noexcept {
 	const uint64_t page = fault_vaddr & ~uint64_t {0xfff};
-	if (g_gpu_resources == nullptr || !Graphics::TexOffload::Overlaps(page, 0x1000)) {
+	const bool     tex  = Graphics::TexOffload::Overlaps(page, 0x1000);
+	const bool     buf  = Graphics::BufSingle::Overlaps(page, 0x1000); // [buf-single]
+	if (g_gpu_resources == nullptr || (!tex && !buf)) {
 		return false;
 	}
 	if (Graphics::TexOffload::t_helper || t_gpu_read_delegate) {
-		Graphics::TexOffload::NoteHelperMiss(page, 0x1000);
+		if (tex) {
+			Graphics::TexOffload::NoteHelperMiss(page, 0x1000);
+		}
+		if (buf) {
+			Graphics::BufSingle::NoteHelperMiss(page, 0x1000);
+		}
 		return false;
 	}
-	g_gpu_resources->TexOffloadRestore(page, 0x1000, Graphics::TexOffload::Kind::CpuFault);
+	if (tex) {
+		g_gpu_resources->TexOffloadRestore(page, 0x1000, Graphics::TexOffload::Kind::CpuFault);
+	}
+	if (buf) {
+		// Solo la ventana tocada (2 MB como mucho) vuelve de la GPU.
+		Graphics::BufSingle::NoteCpu(page, 0x1000);
+		g_gpu_resources->BufSingleRestore(page, 0x1000, Graphics::BufSingle::Kind::CpuFault);
+	}
 	// Devuelta: el acceso se repite (la pagina ya tiene sus bytes). Si no se pudo, el fallo sigue su camino.
-	return !Graphics::TexOffload::Overlaps(page, 0x1000);
+	return !Graphics::TexOffload::Overlaps(page, 0x1000) && !Graphics::BufSingle::Overlaps(page, 0x1000);
 }
 
 bool TexOffloadBackingOk(uint64_t vaddr, uint64_t size) {
@@ -1929,6 +1963,9 @@ void InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	if (size == 0) {
 		return;
 	}
+	// [buf-single]: la memoria va a cambiar por fuera (APR, mapas): las ventanas soltadas vuelven antes (el tracker
+	// marcara las paginas como escritas por la CPU y una subida leeria la RAM soltada).
+	BufSingleTouch(vaddr, size, true);
 	(void)GetGpuResources().InvalidateMemory(vaddr, size);
 }
 
@@ -2022,6 +2059,7 @@ bool ResolveGpuStaleFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr
 	// the handling below runs on the draw thread's caches (KYTY_DRAW_PIPE).
 	DrawPipeDrainForGpuState();
 	Graphics::BufCensus::NoteFault(fault_vaddr, access == Graphics::PageFaultAccess::Write); // [buf-censo]
+	Graphics::BufSingle::NoteCpu(fault_vaddr & ~uint64_t {0xfff}, 0x1000);                     // [buf-single]
 	return g_gpu_resources != nullptr && g_gpu_resources->ResolveStaleFault(access, fault_vaddr);
 }
 
@@ -5321,6 +5359,7 @@ bool ProtectGuestMemory(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode,
 }
 
 bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode) {
+	Graphics::BufSingle::g_protects.fetch_add(1, std::memory_order_relaxed); // [buf-single] VirtualProtect/s
 	return g_guest_address_space != nullptr &&
 	       g_guest_address_space->ProtectTransient(vaddr, size, mode);
 }

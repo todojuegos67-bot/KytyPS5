@@ -1,4 +1,6 @@
 #include "graphics/host_gpu/renderer/cache/texOffload.h"
+#include "graphics/host_gpu/renderer/cache/bufSingle.h"
+#include "graphics/host_gpu/renderer/drawPipe.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/bufCensus.h"
 #include "graphics/host_gpu/ringNative.h"
@@ -698,12 +700,18 @@ void BufferCache::DeleteBuffer(BufferId id) {
 		for (auto& zone: m_host_zones) {
 			if (zone.has_id && zone.id == id) {
 				zone.has_id = false;
+				if (zone.imported) { // [buf-single]
+					zone.imported = false;
+					BufSingle::NoteHostZone(zone.size, false);
+				}
 			}
 		}
 		std::fprintf(stderr, "[shared-buffer] dropped 0x%llx+%llu KB\n",
 		             static_cast<unsigned long long>(buffer.CpuAddress()),
 		             static_cast<unsigned long long>(buffer.Size() >> 10u));
 	}
+	// [buf-single]: its windows that live only in VRAM are copied out of it now (restored when the copy lands).
+	BufSingleRestoreBuffer(m_slot_buffers[id], false);
 	Unregister(id);
 	// As TextureCache::DeleteImage: earlier command buffers may still use the buffer on the GPU.
 	m_scheduler.DeferRelease([this, id] { ReleaseBuffer(id); });
@@ -1027,7 +1035,7 @@ bool HostZonesEnabled() {
 bool BufferCache::HostZonesInWindows() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_HOST_ZONES_IN_WINDOWS");
-		return HostZonesEnabled() && (value == nullptr || value[0] != '0');
+		return (HostZonesEnabled() || BufSingle::HostEnabled()) && (value == nullptr || value[0] != '0');
 	}();
 	return enabled;
 }
@@ -1069,28 +1077,39 @@ BufferCache::HostZone* BufferCache::FindHostZone(uint64_t vaddr, uint64_t size) 
 			return &m_host_zones.back();
 		}
 	}
-	if (!HostZonesEnabled()) {
+	if (!HostZonesEnabled() && !BufSingle::HostEnabled()) {
 		return nullptr;
 	}
 	if (m_host_zones.empty()) {
-		const char* value = std::getenv("KYTY_HOST_ZONE_RANGES");
-		if (value == nullptr) {
-			value = "10a0000000+800000,11e0000000+400000,11e0400000+400000,11e0800000+400000,"
-			        "11e0c00000+400000";
+		const auto parse = [this](const char* value, bool single) {
+			while (value != nullptr && *value != '\0') {
+				char*      end   = nullptr;
+				const auto begin = std::strtoull(value, &end, 16);
+				uint64_t   bytes = CACHING_PAGESIZE;
+				if (end != nullptr && *end == '+') {
+					bytes = std::strtoull(end + 1, &end, 16);
+				}
+				if (begin % CACHING_PAGESIZE == 0 && bytes % CACHING_PAGESIZE == 0 && bytes != 0 &&
+				    GuestRange {begin, bytes}.Valid()) {
+					m_host_zones.push_back({.begin = begin, .size = bytes, .single = single});
+				}
+				// ',' or ' ' between ranges (a space survives the benchmark scripts' lists).
+				value = end != nullptr && (*end == ',' || *end == ' ') ? end + 1 : nullptr;
+			}
+		};
+		if (HostZonesEnabled()) {
+			const char* value = std::getenv("KYTY_HOST_ZONE_RANGES");
+			parse(value != nullptr ? value
+			                       : "10a0000000+800000,11e0000000+400000,11e0400000+400000,11e0800000+400000,"
+			                         "11e0c00000+400000",
+			      false);
 		}
-		while (value != nullptr && *value != '\0') {
-			char*      end   = nullptr;
-			const auto begin = std::strtoull(value, &end, 16);
-			uint64_t   bytes = CACHING_PAGESIZE;
-			if (end != nullptr && *end == '+') {
-				bytes = std::strtoull(end + 1, &end, 16);
-			}
-			if (begin % CACHING_PAGESIZE == 0 && bytes % CACHING_PAGESIZE == 0 && bytes != 0 &&
-			    GuestRange {begin, bytes}.Valid()) {
-				m_host_zones.push_back({.begin = begin, .size = bytes});
-			}
-			// ',' or ' ' between ranges (a space survives the benchmark scripts' lists).
-			value = end != nullptr && (*end == ',' || *end == ' ') ? end + 1 : nullptr;
+		if (BufSingle::HostEnabled()) {
+			// [buf-single] parte 2: el anillo de constantes que la CPU reescribe (censo: 0x12c0000000+70 MB, CPU
+			// escr 4882/s, la GPU lee 1,1 MB/f). Una zona [buf-single] crece hasta el final de un espejo que la
+			// cruce (CreateHostZoneBuffer, hasta 256 MB).
+			const char* value = std::getenv("KYTY_BUF_SINGLE_HOST_RANGES");
+			parse(value != nullptr ? value : "12c0000000+4600000", true);
 		}
 		std::fprintf(stderr, "[host-zone] %zu zones\n", m_host_zones.size());
 		if (m_host_zones.empty()) {
@@ -1193,6 +1212,10 @@ std::pair<Buffer*, uint64_t> BufferCache::SnapshotZoneCrossing(uint64_t vaddr, u
 
 void BufferCache::DropHostZone(HostZone& zone, const char* reason) {
 	zone.failed = true;
+	if (zone.imported) { // [buf-single]
+		zone.imported = false;
+		BufSingle::NoteHostZone(zone.size, false);
+	}
 	if (zone.has_id && !IsBufferInvalid(zone.id)) {
 		DeleteBuffer(zone.id);
 	}
@@ -1223,6 +1246,11 @@ bool BufferCache::CreateHostZoneBuffer(HostZone& zone) {
 	}
 	const auto* backing = zone.placed ? reinterpret_cast<const uint8_t*>(zone.begin)
 	                                  : Libs::LibKernel::Memory::FindGpuCleanBacking(zone.begin, zone.size);
+	if (backing != nullptr && zone.single && !BufSingleHostAligned(m_graphics, backing, zone.size)) {
+		// [buf-single]: the driver cannot import it (minImportedHostPointerAlignment): it stays as today.
+		DropHostZone(zone, "[buf-single] not aligned to minImportedHostPointerAlignment");
+		return false;
+	}
 	if (backing == nullptr || reinterpret_cast<uint64_t>(backing) % 4096u != 0) {
 		if (zone.waits++ % 256 == 0) {
 			std::fprintf(stderr, "[host-zone] 0x%llx+0x%llx: not in one mapping yet\n",
@@ -1241,6 +1269,17 @@ bool BufferCache::CreateHostZoneBuffer(HostZone& zone) {
 		const auto& buffer = m_slot_buffers[it->second];
 		if (buffer.CpuAddress() + buffer.Size() <= zone.begin) {
 			continue;
+		}
+		if (zone.single && buffer.CpuAddress() >= zone.begin && buffer.CpuAddress() + buffer.Size() > zone.begin + zone.size &&
+		    buffer.CpuAddress() + buffer.Size() - zone.begin <= (256ull << 20u)) {
+			// [buf-single]: the zone grows to the end of the mirror it was measured on (the census rounds sizes);
+			// the backing and its alignment are checked again on the next request.
+			zone.size = Common::AlignUp(buffer.CpuAddress() + buffer.Size() - zone.begin, CACHING_PAGESIZE);
+			std::fprintf(stderr, "[buf-single] zona 0x%llx crece a %llu KB (espejo 0x%llx+%llu KB)\n",
+			             static_cast<unsigned long long>(zone.begin), static_cast<unsigned long long>(zone.size >> 10u),
+			             static_cast<unsigned long long>(buffer.CpuAddress()),
+			             static_cast<unsigned long long>(buffer.Size() >> 10u));
+			return false;
 		}
 		if (buffer.CpuAddress() < zone.begin ||
 		    buffer.CpuAddress() + buffer.Size() > zone.begin + zone.size) {
@@ -1279,6 +1318,10 @@ bool BufferCache::CreateHostZoneBuffer(HostZone& zone) {
 	m_shared_ranges.Add(zone.begin, zone.size);
 	zone.id     = id;
 	zone.has_id = true;
+	if (zone.single && !zone.imported) { // [buf-single]
+		zone.imported = true;
+		BufSingle::NoteHostZone(zone.size, true);
+	}
 	// Lift the write protection: the pages stay CPU-dirty and writable, and syncs of a shared
 	// buffer upload nothing.
 	m_memory_tracker.MarkRegionAsCpuModified(zone.begin, zone.size);
@@ -1566,6 +1609,9 @@ void BufferCache::DownloadBufferCopies(Buffer& buffer, std::vector<vk::BufferCop
 	if (BufCensus::Enabled()) {
 		for (const auto& c: copies) BufCensus::NoteDownload(buffer_address + c.srcOffset, c.size);
 	}
+	if (BufSingle::Enabled()) { // [buf-single] lo que la GPU escribe y la CPU lee: fuera
+		for (const auto& c: copies) BufSingle::NoteReadback(buffer_address + c.srcOffset, c.size);
+	}
 	auto [mapped, offset]     = m_download_buffer.Map(total_size, 64);
 	std::unique_ptr<Buffer> temporary;
 	if (mapped == nullptr) {
@@ -1706,6 +1752,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
       m_download_buffer(graphics, scheduler, MemoryUsage::Download, 64 * MiB),
       m_device_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 128 * MiB),
       m_texture_cache(texture_cache) {
+	m_bs_pages = &page_manager; // [buf-single]
 	if (DirtyFilterConfigured()) {
 		m_gpu_modified_ranges.EnableFilter();
 	}
@@ -5807,6 +5854,16 @@ vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> c
 			m_texture_cache.OffloadRestoreRange(buffer.CpuAddress() + copy.dstOffset, copy.size, TexOffload::Kind::EmuRead);
 		}
 	}
+	// [buf-single]: uploads read guest memory (on worker threads): windows that live only in VRAM come back first,
+	// and an upload is CPU activity on its window.
+	if (BufSingle::Enabled()) {
+		for (const auto& copy: copies) {
+			BufSingle::NoteCpu(buffer.CpuAddress() + copy.dstOffset, copy.size);
+			if (BufSingle::Overlaps(buffer.CpuAddress() + copy.dstOffset, copy.size)) {
+				BufSingleRestoreRange(buffer.CpuAddress() + copy.dstOffset, copy.size, BufSingle::Kind::Upload);
+			}
+		}
+	}
 	Profiler::Add(Profiler::Counter::UploadBytes, static_cast<int64_t>(total_size));
 	if (BufCensus::Enabled()) {
 		for (const auto& c: copies) BufCensus::NoteUpload(buffer.CpuAddress() + c.dstOffset, c.size);
@@ -8893,6 +8950,7 @@ void BufferCache::RunGarbageCollector() {
 			EXIT("BufferCache: garbage collection retained GPU ownership\n");
 		}
 		m_memory_tracker.UntrackMemory(buffer.CpuAddress(), buffer.Size());
+		BufSingleRestoreBuffer(buffer, true); // [buf-single] before the buffer is destroyed right here
 		Unregister(id);
 		m_slot_buffers.erase(id);
 	}
@@ -10132,6 +10190,422 @@ void BufferCache::WaitCopyReadbacks() {
 	}
 }
 
+
+// ---------------------------------------------------------------------------------------------------------------
+// [buf-single] (bufSingle.h, KYTY_BUF_SINGLE=1). Buferes espejo una sola vez: ver bufSingle.h.
+// ---------------------------------------------------------------------------------------------------------------
+
+namespace {
+constexpr uint64_t BsPage = 0x1000;
+uint64_t BsEnv(const char* name, uint64_t fallback, uint64_t lo, uint64_t hi) {
+	const char* v = std::getenv(name);
+	if (v == nullptr || *v == '\0') {
+		return fallback;
+	}
+	const uint64_t n = std::strtoull(v, nullptr, 10);
+	return n < lo ? lo : (n > hi ? hi : n);
+}
+// Fotogramas sin ninguna actividad de CPU/emulador ni descargas antes de comprobar una ventana.
+uint32_t BsQuiet() {
+	static const auto q = static_cast<uint32_t>(BsEnv("KYTY_BUF_SINGLE_QUIET", 300, 30, 100000));
+	return q;
+}
+// Bytes comparados y soltados por fotograma (un memcmp de 2 MB son ~0,1-0,2 ms en el hilo de la GPU).
+uint64_t BsCommitBudget() {
+	static const uint64_t b = BsEnv("KYTY_BUF_SINGLE_MB_PER_FRAME", 4, 2, 256) << 20u;
+	return b;
+}
+// Solo los espejos grandes (los del censo: 16 MB o mas).
+uint64_t BsMinBuffer() {
+	static const uint64_t b = BsEnv("KYTY_BUF_SINGLE_MIN_MB", 16, 2, 65536) << 20u;
+	return b;
+}
+} // namespace
+
+bool BufferCache::BufSingleHostAligned(GraphicContext& graphics, const void* pointer, uint64_t size) {
+	static uint64_t align  = 0;
+	if (align == 0) {
+		align = 4096;
+		if (graphics.external_memory_host_enabled) {
+			vk::PhysicalDeviceExternalMemoryHostPropertiesEXT host_props {};
+			vk::PhysicalDeviceProperties2                     props2 {};
+			props2.pNext = &host_props;
+			graphics.physical_device.getProperties2(&props2);
+			align = std::max<uint64_t>(host_props.minImportedHostPointerAlignment, 1);
+		}
+		std::fprintf(stderr, "[buf-single] VK_EXT_external_memory_host %s, minImportedHostPointerAlignment 0x%llx\n",
+		             graphics.external_memory_host_enabled ? "si" : "no", static_cast<unsigned long long>(align));
+	}
+	return graphics.external_memory_host_enabled && reinterpret_cast<uint64_t>(pointer) % align == 0 && size % align == 0;
+}
+
+Buffer* BufferCache::BufSingleOwner(uint64_t vaddr, uint64_t size) {
+	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
+	if (owner == nullptr || !*owner || IsBufferInvalid(*owner)) {
+		return nullptr;
+	}
+	auto& buffer = m_slot_buffers[*owner];
+	if (buffer.is_deleted || buffer.CpuAddress() > vaddr || buffer.CpuAddress() + buffer.Size() < vaddr + size) {
+		return nullptr;
+	}
+	return &buffer;
+}
+
+std::shared_ptr<Buffer> BufferCache::BufSingleRecordDownload(Buffer& buffer, uint64_t vaddr, uint64_t size) {
+	if (!m_scheduler.Active() || m_scheduler.Current().IsInvalid() || buffer.IsSparse()) {
+		return nullptr;
+	}
+	auto staging = std::make_shared<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
+	                                        vk::BufferUsageFlagBits::eTransferDst, size);
+	if (staging->Mapped().data() == nullptr || !staging->Handle()) {
+		return nullptr;
+	}
+	auto& command = m_scheduler.Current();
+	command.EndRendering();
+	const auto              native = command.Recorder();
+	vk::BufferMemoryBarrier before {};
+	before.srcAccessMask       = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+	before.dstAccessMask       = vk::AccessFlagBits::eTransferRead;
+	before.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	before.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	before.buffer              = buffer.Handle();
+	before.offset              = vaddr - buffer.CpuAddress();
+	before.size                = size;
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {}, 0,
+	                       nullptr, 1, &before, 0, nullptr);
+	const vk::BufferCopy copy {vaddr - buffer.CpuAddress(), 0, size};
+	native.copyBuffer(buffer.Handle(), staging->Handle(), 1, &copy);
+	vk::BufferMemoryBarrier after {};
+	after.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
+	after.dstAccessMask       = vk::AccessFlagBits::eHostRead;
+	after.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	after.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	after.buffer              = staging->Handle();
+	after.offset              = 0;
+	after.size                = size;
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                       vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost, {}, 0, nullptr, 1,
+	                       &after, 0, nullptr);
+	// (el bufer no se destruye antes de que esta copia corra: ReleaseBuffer mira last_use_tick)
+	buffer.last_use_tick = std::max(buffer.last_use_tick, m_scheduler.CurrentTick());
+	return staging;
+}
+
+bool BufferCache::BufSingleStartRestore(uint64_t begin, BufSingle::Kind kind, Buffer* from) {
+	if (m_bs_restoring.contains(begin)) {
+		return true;
+	}
+	const auto it = m_bs_dropped.find(begin);
+	if (it == m_bs_dropped.end()) {
+		return false;
+	}
+	const uint64_t end    = it->second;
+	Buffer*        buffer = from != nullptr ? from : BufSingleOwner(begin, end - begin);
+	BufSingleBack  back;
+	back.start = std::chrono::steady_clock::now();
+	back.end   = end;
+	back.kind  = kind;
+	if (buffer != nullptr) {
+		back.staging = BufSingleRecordDownload(*buffer, begin, end - begin);
+	}
+	if (back.staging == nullptr) {
+		// Sin bufer o sin grabacion: no hay de donde sacar los bytes. Se quita la vigilancia igualmente (el juego no
+		// puede quedarse sin acceso); se cuenta como perdida.
+		BufSingle::NoteLost(begin, end - begin);
+		m_bs_dropped.erase(it);
+		{
+			ProtectReasonScope reason {"buf-single"};
+			m_bs_pages->UpdateAccessWatchers<false>(begin, end - begin);
+		}
+		BufSingle::Remove(begin);
+		BufSingle::NoteReleased(end - begin);
+		return false;
+	}
+	back.tick = m_scheduler.CurrentTick();
+	m_bs_restoring.emplace(begin, std::move(back));
+	m_bs_dropped.erase(it);
+	return true;
+}
+
+void BufferCache::BufSingleFinishRestore(uint64_t begin, bool wait) {
+	const auto it = m_bs_restoring.find(begin);
+	if (it == m_bs_restoring.end()) {
+		return;
+	}
+	auto& r = it->second;
+	if (!m_scheduler.IsFree(r.tick)) {
+		if (!wait) {
+			return;
+		}
+		m_scheduler.Wait(r.tick); // (la marca abierta: se envia y se espera, como las demas lecturas)
+	}
+	const uint64_t bytes = r.end - begin;
+	r.staging->Invalidate(0, bytes);
+	{
+		TexOffload::t_restoring = true; // (escritura propia: sin gancho)
+		const bool ok = LibKernel::Memory::TryWriteBacking(begin, r.staging->Mapped().data(), bytes);
+		TexOffload::t_restoring = false;
+		if (!ok) {
+			BufSingle::NoteError("no se pudo escribir el respaldo de", begin, bytes);
+		}
+	}
+	{
+		ProtectReasonScope reason {"buf-single"};
+		m_bs_pages->UpdateAccessWatchers<false>(begin, bytes);
+	}
+	BufSingle::Remove(begin);
+	BufSingle::NoteReleased(bytes);
+	BufSingle::NoteRestore(r.kind, bytes,
+	                       static_cast<uint64_t>(
+	                           std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - r.start)
+	                               .count()));
+	// La ventana vuelve a contar como tocada: no se suelta otra vez hasta otro periodo quieto.
+	BufSingle::NoteCpu(begin, bytes);
+	m_scheduler.DeferOperation([staging = std::move(r.staging)]() mutable { staging.reset(); });
+	m_bs_restoring.erase(it);
+}
+
+void BufferCache::BufSingleRestoreRange(uint64_t vaddr, uint64_t size, BufSingle::Kind kind) {
+	const auto entries = BufSingle::Find(vaddr, size);
+	if (entries.empty()) {
+		return;
+	}
+	for (const auto& e: entries) {
+		(void)BufSingleStartRestore(e.begin, kind, nullptr);
+	}
+	for (const auto& e: entries) {
+		BufSingleFinishRestore(e.begin, true);
+	}
+	// La proteccion de las paginas devueltas, aplicada antes de volver al que espera (el acceso se repite).
+	DrainProtectionHelper(ProtectDrainReason::Fault);
+}
+
+void BufferCache::BufSingleRestoreBuffer(const Buffer& buffer, bool wait) {
+	if (!BufSingle::Overlaps(buffer.CpuAddress(), buffer.Size())) {
+		return;
+	}
+	const auto entries = BufSingle::Find(buffer.CpuAddress(), buffer.Size());
+	for (const auto& e: entries) {
+		// Las ventanas de este bufer se copian de el ahora, antes de su borrado (su liberacion espera a la marca).
+		const bool inside = e.begin >= buffer.CpuAddress() && e.end <= buffer.CpuAddress() + buffer.Size();
+		(void)BufSingleStartRestore(e.begin, BufSingle::Kind::Delete, inside ? const_cast<Buffer*>(&buffer) : nullptr);
+	}
+	if (wait) {
+		for (const auto& e: entries) {
+			BufSingleFinishRestore(e.begin, true);
+		}
+		DrainProtectionHelper(ProtectDrainReason::SynchronousProtection);
+	}
+}
+
+bool BufferCache::BufSingleEligible(uint64_t begin, uint64_t end, bool count) {
+	using BufSingle::Skip;
+	const auto skip = [count](Skip k) {
+		if (count) {
+			BufSingle::NoteSkip(k);
+		}
+		return false;
+	};
+	const uint64_t size = end - begin;
+	auto*          t    = BufSingle::ActivityTable();
+	if (t == nullptr || begin < BufSingle::kBase || end > BufSingle::kBase + BufSingle::kSpan) {
+		return false;
+	}
+	const auto&    a     = t[(begin - BufSingle::kBase) >> BufSingle::kWinShift];
+	const uint32_t now   = BufSingle::g_frame.load(std::memory_order_relaxed);
+	const uint32_t quiet = BsQuiet();
+	if (now - a.cpu.load(std::memory_order_relaxed) < quiet) {
+		return skip(Skip::Active);
+	}
+	if (now - a.readback.load(std::memory_order_relaxed) < quiet) {
+		return skip(Skip::Readback);
+	}
+	if (m_memory_tracker.IsRegionCpuModified(begin, size)) {
+		return skip(Skip::CpuDirty);
+	}
+	if (HasGpuDirtyBytes(begin, size) || m_memory_tracker.IsRegionGpuModified(begin, size) ||
+	    HasPendingDownload(begin, size)) {
+		return skip(Skip::GpuDirty);
+	}
+	if (IsShared(begin, size) || Graphics::RingNative::Find(begin, size, nullptr)) {
+		return skip(Skip::Shared);
+	}
+	for (const auto& zone: m_host_zones) {
+		if (!zone.failed && zone.size != 0 && begin < zone.begin + zone.size && zone.begin < end) {
+			return skip(Skip::Shared);
+		}
+	}
+	if (TexOffload::Overlaps(begin, size)) {
+		return skip(Skip::Texture);
+	}
+	if (!LibKernel::Memory::TexOffloadBackingOk(begin, size)) {
+		return skip(Skip::Alias);
+	}
+	int busy = 0;
+	if (TexOffloadAmprBusy(begin, size, &busy)) {
+		return skip(busy == 1 ? Skip::Amm : Skip::Apr);
+	}
+	return true;
+}
+
+void BufferCache::BufSingleCommit(BufSingleCheck& check) {
+	using BufSingle::Skip;
+	const uint64_t begin = check.begin;
+	const uint64_t end   = check.end;
+	const uint64_t size  = end - begin;
+	// El bufer sigue ahi (o lo absorbio otro, con los mismos bytes copiados en la VRAM) y nada lo toco desde la
+	// descarga.
+	auto* t = BufSingle::ActivityTable();
+	const auto& a = t[(begin - BufSingle::kBase) >> BufSingle::kWinShift];
+	if (BufSingleOwner(begin, size) == nullptr || BufSingle::Overlaps(begin, size) ||
+	    static_cast<int32_t>(a.cpu.load(std::memory_order_relaxed) - check.frame) >= 0 ||
+	    static_cast<int32_t>(a.readback.load(std::memory_order_relaxed) - check.frame) >= 0 ||
+	    !BufSingleEligible(begin, end, false)) {
+		BufSingle::NoteSkip(Skip::Changed);
+		return;
+	}
+	check.staging->Invalidate(0, size);
+	const uint8_t* gpu = check.staging->Mapped().data();
+	// 1) Sin acceso: desde aqui todo acceso de la CPU falla y espera a este hilo.
+	BufSingle::Add({begin, end});
+	m_bs_dropped[begin] = end;
+	{
+		ProtectReasonScope reason {"buf-single"};
+		m_bs_pages->UpdateAccessWatchers<true>(begin, size);
+	}
+	DrainProtectionHelper(ProtectDrainReason::SynchronousProtection);
+	// 2) Comparacion byte a byte (con las paginas ya cerradas: ninguna escritura puede colarse despues) y soltar.
+	TexOffload::t_restoring = true; // (lectura propia: sin gancho)
+	const uint8_t* ram      = LibKernel::Memory::FindBacking(begin, size);
+	TexOffload::t_restoring = false;
+	const bool same = ram != nullptr && std::memcmp(ram, gpu, size) == 0 && !m_memory_tracker.IsRegionCpuModified(begin, size);
+	if (!same || !LibKernel::Memory::TexOffloadDiscard(begin, size)) {
+		// Nada se solto (o el sistema no lo hizo): la RAM sigue valida, solo se quita la vigilancia.
+		m_bs_dropped.erase(begin);
+		{
+			ProtectReasonScope reason {"buf-single"};
+			m_bs_pages->UpdateAccessWatchers<false>(begin, size);
+		}
+		BufSingle::Remove(begin);
+		DrainProtectionHelper(ProtectDrainReason::SynchronousProtection);
+		BufSingle::NoteSkip(same ? Skip::Os : Skip::Inexact);
+		if (!same) {
+			BufSingle::NoteCpu(begin, size); // (no se vuelve a probar hasta otro periodo quieto)
+		}
+		return;
+	}
+	BufSingle::NoteDropped(size);
+}
+
+void BufferCache::RunBufSingle() {
+	if (!BufSingle::Enabled()) {
+		return;
+	}
+	static const bool off = [] {
+		if (DrawPipe::Enabled()) {
+			std::fprintf(stderr, "[buf-single] apagado: KYTY_DRAW_PIPE=1 (el hilo de dibujo no puede pedir vueltas)\n");
+			return true;
+		}
+		std::fprintf(stderr,
+		             "[buf-single] encendido (KYTY_BUF_SINGLE=1): ventanas de 2 MB solo GPU sin RAM tras comprobarlas "
+		             "(quietas %u fotogramas, %llu MB por fotograma, espejos de %llu MB o mas); zonas de CPU solo host %s\n",
+		             BsQuiet(), static_cast<unsigned long long>(BsCommitBudget() >> 20u),
+		             static_cast<unsigned long long>(BsMinBuffer() >> 20u), BufSingle::HostEnabled() ? "si" : "no");
+		return false;
+	}();
+	if (off) {
+		BufSingle::Report();
+		return;
+	}
+	const uint32_t frame = BufSingle::g_frame.fetch_add(1, std::memory_order_relaxed) + 1;
+	bool           changed = false;
+	// Vueltas que ya llegaron.
+	for (auto it = m_bs_restoring.begin(); it != m_bs_restoring.end();) {
+		const auto begin = it->first;
+		++it;
+		const auto before = m_bs_restoring.size();
+		BufSingleFinishRestore(begin, false);
+		changed |= m_bs_restoring.size() != before;
+	}
+	// Comprobaciones que ya llegaron (con tope de bytes por fotograma: sin tirones).
+	uint64_t committed = 0;
+	for (auto it = m_bs_checks.begin(); it != m_bs_checks.end() && committed < BsCommitBudget();) {
+		if (!m_scheduler.IsFree(it->tick)) {
+			++it;
+			continue;
+		}
+		committed += it->end - it->begin;
+		BufSingleCommit(*it);
+		changed = true;
+		m_scheduler.DeferOperation([staging = std::move(it->staging)]() mutable { staging.reset(); });
+		it = m_bs_checks.erase(it);
+	}
+	if (changed) {
+		DrainProtectionHelper(ProtectDrainReason::SynchronousProtection);
+	}
+	// Nuevas comprobaciones: se recorren los espejos grandes por ventanas desde donde se quedo la pasada anterior,
+	// con a lo sumo 4 fotogramas de presupuesto en vuelo y 64 ventanas vistas por fotograma.
+	uint64_t in_flight = 0;
+	for (const auto& c: m_bs_checks) {
+		in_flight += c.end - c.begin;
+	}
+	if (frame <= BsQuiet() || in_flight >= 4 * BsCommitBudget() || m_buffers.empty()) {
+		BufSingle::Report();
+		return;
+	}
+	auto it = m_buffers.lower_bound(m_bs_cursor);
+	if (it != m_buffers.begin()) {
+		const auto prev = std::prev(it);
+		if (prev->first + m_slot_buffers[prev->second].Size() > m_bs_cursor) {
+			it = prev;
+		}
+	}
+	if (it == m_buffers.end()) {
+		m_bs_cursor = 0;
+		it          = m_buffers.begin();
+	}
+	uint32_t visited = 0;
+	while (it != m_buffers.end() && visited < 64 && in_flight < 4 * BsCommitBudget()) {
+		auto&          buffer = m_slot_buffers[it->second];
+		const uint64_t b0     = buffer.CpuAddress();
+		const uint64_t b1     = b0 + buffer.Size();
+		if (buffer.is_deleted || buffer.Size() < BsMinBuffer() || buffer.IsSparse() || buffer.IsShared() || buffer.lazy_resident ||
+		    b0 < BufSingle::kBase || b1 > BufSingle::kBase + BufSingle::kSpan) {
+			m_bs_cursor = b1;
+			visited++;
+			++it;
+			continue;
+		}
+		uint64_t w = Common::AlignDown(std::max(m_bs_cursor, b0), BufSingle::kWinBytes);
+		for (; w < b1 && visited < 64 && in_flight < 4 * BsCommitBudget(); w += BufSingle::kWinBytes) {
+			m_bs_cursor          = w + BufSingle::kWinBytes;
+			const uint64_t begin = Common::AlignUp(std::max(w, b0), BsPage);
+			const uint64_t end   = Common::AlignDown(std::min(w + BufSingle::kWinBytes, b1), BsPage);
+			if (end <= begin) {
+				continue;
+			}
+			visited++;
+			if (BufSingle::Overlaps(begin, end - begin) || !BufSingleEligible(begin, end, true)) {
+				continue;
+			}
+			auto staging = BufSingleRecordDownload(buffer, begin, end - begin);
+			if (staging == nullptr) {
+				continue;
+			}
+			BufSingle::NoteVerify(end - begin);
+			in_flight += end - begin;
+			m_bs_checks.push_back({begin, end, b0, it->second, frame, m_scheduler.CurrentTick(), std::move(staging)});
+		}
+		if (m_bs_cursor < b1) {
+			break; // (tope alcanzado: se sigue aqui en el proximo fotograma)
+		}
+		++it;
+	}
+	if (it == m_buffers.end()) {
+		m_bs_cursor = 0;
+	}
+	BufSingle::Report();
+}
 
 // [buf-censo] (KYTY_BUF_CENSUS=1): clasificacion de los buferes espejo grandes por pagina de 64 KB.
 // Lo llama el hilo GPU una vez por fotograma (RunGarbageCollector); imprime cada 5 s y pone a cero.

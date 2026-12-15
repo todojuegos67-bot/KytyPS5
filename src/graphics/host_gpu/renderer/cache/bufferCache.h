@@ -7,6 +7,7 @@
 #include "common/slotVector.h"
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/rangeSet.h"
+#include "graphics/host_gpu/renderer/cache/bufSingle.h"
 #include "graphics/host_gpu/renderer/cache/bufferCachePages.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
@@ -284,6 +285,12 @@ public:
 	bool                            PrepareTableRead(uint64_t vaddr, uint64_t size, BufferId id);
 	void                            RunGarbageCollector();
 	void                            BufCensusReport(); // [buf-censo], KYTY_BUF_CENSUS=1, cada 5 s
+	// [buf-single] (bufSingle.h, KYTY_BUF_SINGLE=1), hilo de la GPU: una vez por fotograma (vueltas y comprobaciones
+	// que llegaron, nuevas comprobaciones de ventanas quietas, linea [buf-single]).
+	void                            RunBufSingle();
+	// Hilo de la GPU (o renderizador tomado): toda ventana soltada sobre [vaddr, vaddr + size) vuelve a la RAM del
+	// juego (descargada de la GPU y esperada) antes de volver.
+	void                            BufSingleRestoreRange(uint64_t vaddr, uint64_t size, BufSingle::Kind kind);
 	void                            RtHeapPrescanStep(); // KYTY_RT_HEAP_PRESCAN=1 (GPU thread)
 	// Diagnostics, GPU thread: makes guest memory current for [vaddr, vaddr + size) by
 	// downloading what the GPU wrote there (drains the GPU).
@@ -386,8 +393,40 @@ private:
 		uint32_t waits  = 0; // not mapped (or not in one mapping) yet
 		bool     placed = false; // KYTY_WOLV_RING_NATIVE: over placed video memory
 		void*    memory = nullptr; // its VkDeviceMemory
+		bool     single   = false; // [buf-single] parte 2 (KYTY_BUF_SINGLE_HOST_RANGES)
+		bool     imported = false; // [buf-single]: counted in the [buf-single] line
 	};
 	std::vector<HostZone> m_host_zones;
+	// [buf-single]: ventanas soltadas (begin -> end), vueltas en curso y comprobaciones en curso.
+	struct BufSingleBack {
+		std::shared_ptr<Buffer>               staging;
+		uint64_t                              end  = 0;
+		uint64_t                              tick = 0;
+		BufSingle::Kind                       kind = BufSingle::Kind::Other;
+		std::chrono::steady_clock::time_point start;
+	};
+	struct BufSingleCheck {
+		uint64_t                begin = 0;
+		uint64_t                end   = 0;
+		uint64_t                buffer_addr = 0;
+		BufferId                id    = NULL_BUFFER_ID;
+		uint32_t                frame = 0; // reloj BufSingle::g_frame al grabar la descarga
+		uint64_t                tick  = 0;
+		std::shared_ptr<Buffer> staging;
+	};
+	std::map<uint64_t, uint64_t>       m_bs_dropped;
+	std::map<uint64_t, BufSingleBack>  m_bs_restoring;
+	std::vector<BufSingleCheck>        m_bs_checks;
+	uint64_t                           m_bs_cursor = 0;
+	PageManager*                       m_bs_pages  = nullptr;
+	[[nodiscard]] std::shared_ptr<Buffer> BufSingleRecordDownload(Buffer& buffer, uint64_t vaddr, uint64_t size);
+	[[nodiscard]] Buffer*                 BufSingleOwner(uint64_t vaddr, uint64_t size);
+	bool BufSingleStartRestore(uint64_t begin, BufSingle::Kind kind, Buffer* from);
+	void BufSingleFinishRestore(uint64_t begin, bool wait);
+	void BufSingleRestoreBuffer(const Buffer& buffer, bool wait);
+	[[nodiscard]] bool BufSingleEligible(uint64_t begin, uint64_t end, bool count);
+	void BufSingleCommit(BufSingleCheck& check);
+	[[nodiscard]] static bool BufSingleHostAligned(GraphicContext& graphics, const void* pointer, uint64_t size);
 	uint64_t              m_ring_generation = 0; // RingNative::Generation() the zones reflect
 	void                  SyncRingZones();
 	HostZone*             FindHostZone(uint64_t vaddr, uint64_t size);
