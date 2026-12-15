@@ -236,7 +236,7 @@ bool Enabled() noexcept {
 }
 
 bool HostEnabled() noexcept {
-	static const bool on = Enabled() && EnvOn("KYTY_BUF_SINGLE_HOST", true);
+	static const bool on = Enabled() && EnvOn("KYTY_BUF_SINGLE_HOST", false); // opcional: unico cambio de buf-single que actua al arrancar
 	return on;
 }
 

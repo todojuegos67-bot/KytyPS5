@@ -10604,7 +10604,11 @@ void BufferCache::RunBufSingle() {
 					continue;
 				}
 				visited++;
-				if (BufSingle::Overlaps(begin, end - begin) || !BufSingleEligible(begin, end, true)) {
+				// (ya armada/soltada, o con una comprobacion en curso: dos comprobaciones de la misma ventana harian que
+				// el trabajador leyera la RAM ya soltada por la primera)
+				if (BufSingle::Overlaps(begin, end - begin) ||
+				    std::any_of(m_bs_checks.begin(), m_bs_checks.end(), [begin](const auto& c) { return c.begin == begin; }) ||
+				    !BufSingleEligible(begin, end, true)) {
 					continue;
 				}
 				if (!BufSingleRecordCopy(buffer, begin, end - begin, *m_bs_slots[slot])) {

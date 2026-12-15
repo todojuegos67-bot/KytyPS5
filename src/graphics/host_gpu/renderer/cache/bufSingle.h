@@ -14,7 +14,8 @@
 //  2. Zonas escritas por la CPU (KYTY_BUF_SINGLE_HOST_RANGES, por defecto el anillo 0x12c0000000+70 MB):
 //     solo RAM del host importada con VK_EXT_external_memory_host (zonas [host-zone]), sin copia en VRAM ni
 //     vigilancia, si el puntero y el tamano cumplen minImportedHostPointerAlignment. Si no, se queda como hoy.
-//     KYTY_BUF_SINGLE_HOST=0 apaga solo esta parte.
+//     Apagada por defecto: KYTY_BUF_SINGLE_HOST=1 la enciende (importar ese anillo ya colgo una vez, ver bufferCache.cpp;
+//     es lo unico de buf-single que actua al arrancar, antes de 300 fotogramas).
 // Todo lo que cambia el estado corre en el hilo de la GPU (o con el renderizador tomado), en orden.
 
 #include <atomic>
