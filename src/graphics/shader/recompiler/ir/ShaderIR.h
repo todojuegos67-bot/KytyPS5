@@ -120,6 +120,22 @@ struct MemoryInfo {
 		        (data_bits == 16u && opcode == ValueOpcode::LoadBufferU16));
 	}
 
+	// v447: a raw DWORD x1/x2/x3/x4 store (or 32-bit integer atomic) through a GPU-selected descriptor (a V# built from a
+	// pointer the shader reads from memory: 10 Wolverine compute shaders that write their results
+	// through it, given up before). Written through the address table, as the loads read.
+	[[nodiscard]] bool SupportsIndirectBufferWrite(ValueOpcode opcode) const {
+		// The 32-bit integer atomics too (append counters, flags), on the same DWORD.
+		return !typed && !formatted && data_bits == 32u &&
+		       (opcode == ValueOpcode::StoreBufferU32 || opcode == ValueOpcode::StoreBufferU32x2 ||
+		        opcode == ValueOpcode::StoreBufferU32x3 || opcode == ValueOpcode::StoreBufferU32x4 ||
+		        opcode == ValueOpcode::BufferAtomicSwap32 || opcode == ValueOpcode::BufferAtomicCmpSwap32 ||
+		        opcode == ValueOpcode::BufferAtomicIAdd32 || opcode == ValueOpcode::BufferAtomicISub32 ||
+		        opcode == ValueOpcode::BufferAtomicSMin32 || opcode == ValueOpcode::BufferAtomicUMin32 ||
+		        opcode == ValueOpcode::BufferAtomicSMax32 || opcode == ValueOpcode::BufferAtomicUMax32 ||
+		        opcode == ValueOpcode::BufferAtomicAnd32 || opcode == ValueOpcode::BufferAtomicOr32 ||
+		        opcode == ValueOpcode::BufferAtomicXor32);
+	}
+
 	bool operator==(const MemoryInfo& other) const = default;
 };
 

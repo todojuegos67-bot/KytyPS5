@@ -99,6 +99,15 @@ bool G6Stage(ShaderType stage) {
 	}();
 	return compute && stage == ShaderType::Compute;
 }
+// v447: raw DWORD stores through a GPU-selected descriptor written through the address table
+// (MemoryInfo::SupportsIndirectBufferWrite). KYTY_INDIRECT_STORES=0: given up as before.
+bool IndirectStores() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_INDIRECT_STORES");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled;
+}
 bool G6NoScalar() {
 	static const bool no_scalar = [] {
 		const char* value = std::getenv("KYTY_G6");
@@ -4038,10 +4047,12 @@ private:
 			               memory.resource * 4u, handle, source)) {
 				if (memory.kind != (op == ValueOpcode::ReadConstBuffer ? ResourceKind::ScalarBuffer
 				                                                        : ResourceKind::Buffer) ||
-				    (!memory.SupportsIndirectBufferLoad(op) && !memory.SupportsIndirectSubwordLoad(op))) {
+				    (!memory.SupportsIndirectBufferLoad(op) && !memory.SupportsIndirectSubwordLoad(op) &&
+				     !(IndirectStores() && memory.SupportsIndirectBufferWrite(op)))) {
 					Fail(flags.pc,
 					     "buffer descriptor is not a valid runtime value; GPU-selected access "
-					     "requires a scalar, raw byte/short/DWORD x1/x2/x3/x4, or formatted X load");
+					     "requires a scalar, raw byte/short/DWORD x1/x2/x3/x4, or formatted X load, "
+					     "or a raw DWORD x1/x2/x3/x4 store");
 				}
 				m_program.memory_info[flags.index].kind = ResourceKind::IndirectBuffer;
 				m_info.uses_dma                         = true;

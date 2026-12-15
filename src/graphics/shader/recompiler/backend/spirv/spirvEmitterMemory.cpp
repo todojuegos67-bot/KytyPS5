@@ -1081,6 +1081,46 @@ uint32_t LoadIndirectBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_
 	return components == 1u ? values[0] : ConstructU32Composite(state, components, values);
 }
 
+// v447: a raw DWORD x1/x2/x3/x4 store through a GPU-selected descriptor
+// (MemoryInfo::SupportsIndirectBufferWrite): each DWORD in bounds (the descriptor's own rules, as
+// the loads check them) is written through the address table. A page that is not there is asked
+// for (GetBdaPointer records the fault) and the store is skipped, as a load reads zero; the
+// dispatch recovery then runs the dispatch again with the page present.
+void StoreIndirectBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t components) {
+	auto& state = ctx.state;
+	EmitIfCondition(state, ctx.Arg(inst, inst.NumArgs() - 1), [&]() {
+		const auto buffer = PrepareIndirectBuffer(ctx, inst);
+		const auto data   = ctx.Arg(inst, inst.NumArgs() - 2);
+		const auto valid_format =
+		    Binary(state, spv::OpINotEqual, TypeBool(state), buffer.format, ConstantU32(state, 0));
+		const auto base = Binary(state, spv::OpBitwiseAnd, TypeScalarU64(state), buffer.address,
+		                         ConstantDeviceAddress(state, ~uint64_t {3}));
+		for (uint32_t component = 0; component < components; ++component) {
+			uint32_t value = data;
+			if (components > 1u) {
+				value = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), value, data, component);
+			}
+			const auto address = component == 0u ? base : Binary(
+			    state, spv::OpIAdd, TypeScalarU64(state), base, ConstantDeviceAddress(state, component * 4u));
+			EmitIfCondition(
+			    state,
+			    AndCondition(state, valid_format, IndirectBufferInBounds(state, buffer, component * 4u, 4u, false)),
+			    [&]() {
+				    const auto bda     = GetBdaPointer(state, address);
+				    const auto present = Binary(state, spv::OpINotEqual, TypeBool(state), bda,
+				                                ConstantDeviceAddress(state, 0));
+				    EmitIfCondition(state, present, [&]() {
+					    const auto pointer =
+					        Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), bda);
+					    state.builder.AddFunction(spv::OpStore, pointer, value, spv::MemoryAccessAlignedMask,
+					                              uint32_t {sizeof(uint32_t)});
+				    });
+			    });
+		}
+	});
+}
+
 // One component of a formatted load through a GPU-selected descriptor: the format and the
 // component's destination select (DST_SEL_X/Y/Z/W) come from the descriptor's third word, so
 // every format the hardware knows is decoded behind a switch (about 80 cases, each with its own
@@ -1879,6 +1919,30 @@ void DefineGetBdaPointer(EmitterState& state) {
 
 uint32_t EmitAtomic32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto& mem = ctx.Memory(inst);
+	if (mem.kind == IR::ResourceKind::IndirectBuffer && mem.SupportsIndirectBufferWrite(inst.GetOpcode())) {
+		// v447: through a GPU-selected descriptor, on the DWORD the address table gives (as
+		// StoreIndirectBuffer); out of bounds or not present, nothing changes and it returns 0.
+		auto& state = ctx.state;
+		return EmitValueOrZeroIfCondition(state, ctx.Arg(inst, inst.NumArgs() - 1), [&]() {
+			const auto buffer = PrepareIndirectBuffer(ctx, inst);
+			const auto valid  = AndCondition(
+			    state, Binary(state, spv::OpINotEqual, TypeBool(state), buffer.format, ConstantU32(state, 0)),
+			    IndirectBufferInBounds(state, buffer, 0u, 4u, false));
+			return EmitValueOrZeroIfCondition(state, valid, [&]() {
+				const auto aligned = Binary(state, spv::OpBitwiseAnd, TypeScalarU64(state), buffer.address,
+				                            ConstantDeviceAddress(state, ~uint64_t {3}));
+				const auto bda     = GetBdaPointer(state, aligned);
+				const auto present = Binary(state, spv::OpINotEqual, TypeBool(state), bda,
+				                            ConstantDeviceAddress(state, 0));
+				return EmitValueOrZeroIfCondition(state, present, [&]() {
+					const auto pointer = Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), bda);
+					const auto old     = EmitAtomicOperation(ctx, inst, pointer, spv::ScopeDevice);
+					EmitAtomicMemoryBarrier(state, IR::ResourceKind::Buffer);
+					return old;
+				});
+			});
+		});
+	}
 	return EmitAtomicAccess(ctx, inst, mem, [&](uint32_t pointer) {
 		const auto scope =
 		    mem.kind == IR::ResourceKind::Lds ? LdsMemoryScope(ctx.state) : spv::ScopeDevice;
@@ -2165,7 +2229,9 @@ void EmitStoreMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto  buffer_components = IR::BufferComponentCount(op);
 	const auto  shared_components = IR::SharedComponentCount(op);
 	const auto  type              = inst.Arg(inst.NumArgs() - 2).GetType();
-	if (mem.kind == IR::ResourceKind::FlatLocal)
+	if (mem.kind == IR::ResourceKind::IndirectBuffer && mem.SupportsIndirectBufferWrite(op))
+		StoreIndirectBuffer(ctx, inst, std::max(buffer_components, 1u));
+	else if (mem.kind == IR::ResourceKind::FlatLocal)
 		StoreLocalFlat(ctx, inst);
 	else if (buffer_components > 1u)
 		StoreWideBuffer(ctx, inst, buffer_components);
