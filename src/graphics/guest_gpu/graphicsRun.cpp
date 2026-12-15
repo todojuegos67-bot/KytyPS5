@@ -15,6 +15,7 @@
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/guest_gpu/drawPrepScanner.h"
+#include "graphics/guest_gpu/submitKick.h"
 #include "graphics/host_gpu/renderer/drawPrep.h"
 #include "graphics/host_gpu/renderer/occlusionQueries.h"
 #include "graphics/host_gpu/renderer/queueShare.h"
@@ -1638,6 +1639,21 @@ static bool SrtStatsLogged() {
 	return log;
 }
 
+// [submit-kick] envios adelantados por GPU ociosa (KYTY_SUBMIT_KICK), cada 5 s. Solo hilo de la GPU.
+static void SubmitKickNote() {
+	static uint64_t kicks = 0;
+	static auto     last  = std::chrono::steady_clock::now();
+	kicks++;
+	const auto now = std::chrono::steady_clock::now();
+	if (now - last >= std::chrono::seconds(5)) {
+		const double s = std::chrono::duration<double>(now - last).count();
+		std::fprintf(stderr, "[submit-kick] cada %u draws/dispatches con la GPU ociosa: %.1f envios/s\n",
+		             SubmitKick::Every(), static_cast<double>(kicks) / s);
+		kicks = 0;
+		last  = now;
+	}
+}
+
 static void ReportSrtDeferStats() {
 	auto&      st  = g_srt_defer_stats;
 	const auto now = std::chrono::steady_clock::now();
@@ -2707,6 +2723,9 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
         return value == nullptr || value[0] != '0';
 	}();
 	const bool cpu_cost = packet_phases && CpuCost::Enabled();
+	// Solo el hilo de la GPU y sin KYTY_DRAW_PIPE (sus paquetes en vuelo no se cortan aqui).
+	const uint32_t kick_every = (SubmitKick::Every() != 0 && GuestGpu::IsGpuThread() && !draw_pipe) ? SubmitKick::Every() : 0u;
+	static thread_local SubmitKick::State kick_state;
 	while (!execution.m_buffer_stack.empty()) {
 		if (g_gpu_state != nullptr) {
 			g_gpu_state->ProcessCommands();
@@ -2754,6 +2773,22 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			cursor.offset_dw += packet_dw;
 			execution.m_made_progress = true;
 			continue;
+		}
+
+		// KYTY_SUBMIT_KICK (apagado por defecto): con la GPU ociosa, el cmdbuf abierto sale ya, antes
+		// de este draw/dispatch, en vez de al final del envio del juego (submitKick.h).
+		if (kick_every != 0 &&
+		    SubmitKick::Step(kick_state, kick_every, DrawPrep::CountsAsDrawOrDispatch(opcode), [this] {
+			    auto& scheduler = GetScheduler();
+			    return scheduler.Active() && scheduler.CurrentTick() > 1 &&
+			           scheduler.IsFree(scheduler.CurrentTick() - 1);
+		    })) {
+			if (RenderStats::IndirectReplayConfigured()) {
+				InvalidateReplayBase(m_renderer, RenderStats::IndirectReplayNote::PacketBoundary);
+			}
+			const CpuCost::Phase kick_phase_("SubmitKick::Flush");
+			(KYTY_SUBMIT_REASON(), GetScheduler().Flush());
+			SubmitKickNote();
 		}
 
 		// Draw prep: number the draw and dispatch packets as the scanner does (predicated ones too;
