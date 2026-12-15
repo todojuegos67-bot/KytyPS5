@@ -379,10 +379,30 @@ uint32_t LoadSubwordInBounds(ValueEmitContext& ctx, const MemoryResourceAccess& 
 	              ConstantU32(ctx.state, 32u - bits));
 }
 
+// Cargas crudas de 8/16 bits (buffer_load_ubyte/ushort) de un bufer enlazado: se leen como el
+// DWORD que las contiene, desplazado y enmascarado, en vez de un OpLoad de 8/16 bits por el alias
+// buffers_u8/buffers_u16. El driver de NVIDIA (NVVM) no compilaba el unico compute con cargas de
+// 16 bits de un SSBO (b9a6aa9f70477c6d, adyacencia de triangulos: "NVVM compilation failed: 3",
+// sus dispatches se saltaban). Mismo resultado: los limites del alias ya salen de los DWORD del
+// rango (longitud u16 = dwords << 1). Las escrituras siguen por el alias (no hay RMW sin atomicas).
+// KYTY_SUBWORD_LOAD_NATIVE=1 vuelve al OpLoad de 8/16 bits (diagnostico).
+static bool SubwordLoadThroughDword() {
+	static const bool value = [] {
+		const char* env = std::getenv("KYTY_SUBWORD_LOAD_NATIVE");
+		return env == nullptr || env[0] != '1';
+	}();
+	return value;
+}
+
 uint32_t LoadSubword(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInfo mem, uint32_t bits,
                      bool sign_extend) {
 	return EmitValueOrZeroIfCondition(ctx.state, ctx.Arg(inst, inst.NumArgs() - 1), [&]() {
-		const auto resource = PrepareMemoryResourceAccess(ctx.state, mem);
+		auto resource_mem = mem;
+		if (SubwordLoadThroughDword() && mem.kind == IR::ResourceKind::Buffer && !mem.formatted &&
+		    mem.data_bits < 32u) {
+			resource_mem.data_bits = 32u;
+		}
+		const auto resource = PrepareMemoryResourceAccess(ctx.state, resource_mem);
 		return LoadSubwordPrepared(ctx, inst, mem, resource, bits, sign_extend);
 	});
 }

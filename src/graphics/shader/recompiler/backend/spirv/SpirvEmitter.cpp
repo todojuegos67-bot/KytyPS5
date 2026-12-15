@@ -352,7 +352,17 @@ Emitter::SpirvRequirements Emitter::AnalyzeProgramRequirements(const IR::Program
 					if (memory.resource >= program.info.buffers.size()) {
 						Fail(program, "buffer operation has invalid resource metadata");
 					}
-					const auto bits = StorageBufferElementBits(program, memory);
+					auto bits = StorageBufferElementBits(program, memory);
+					// Las cargas crudas de 8/16 bits se leen por el DWORD (LoadSubword, NVVM): sin
+					// alias de 8/16 bits si solo hay lecturas. KYTY_SUBWORD_LOAD_NATIVE=1: como antes.
+					static const bool subword_load_dword = [] {
+						const char* env = std::getenv("KYTY_SUBWORD_LOAD_NATIVE");
+						return env == nullptr || env[0] != '1';
+					}();
+					if (subword_load_dword && !memory.formatted && bits < 32u &&
+					    IR::BufferAccessOf(inst.GetOpcode()) == IR::BufferAccess::Read) {
+						bits = 32u;
+					}
 					requirements.buffer_u8 |= bits == 8u;
 					requirements.buffer_u16 |= bits == 16u;
 					if ((program.info.buffers[memory.resource].packed_stride & (1u << 20u)) != 0u) {
