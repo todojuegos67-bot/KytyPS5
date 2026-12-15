@@ -100,11 +100,13 @@ bool G6Stage(ShaderType stage) {
 	return compute && stage == ShaderType::Compute;
 }
 // v447: raw DWORD stores through a GPU-selected descriptor written through the address table
-// (MemoryInfo::SupportsIndirectBufferWrite). KYTY_INDIRECT_STORES=0: given up as before.
+// (MemoryInfo::SupportsIndirectBufferWrite). Apagado por defecto: con el encendido, el arranque
+// colgaba la GPU de forma intermitente (ReadInvalid en 0x6400000; 4 de 4 arranques bien con =0).
+// KYTY_INDIRECT_STORES=1 lo enciende.
 bool IndirectStores() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_INDIRECT_STORES");
-		return value == nullptr || value[0] != '0';
+		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
 }
