@@ -105,13 +105,38 @@ void DrainProtectionHelper(ProtectDrainReason) {
 	g_protect_queue.clear();
 }
 
+// Modelo fiel del PageState del PageManager real (pageManager.cpp): read/access watcher de UN bit
+// ("read-watcher overflow" si se pone dos veces) que tambien usa el tracker para las paginas escritas por la GPU,
+// y el bit offload aparte (UpdateOffloadWatchers). Las dos vias de bufSingle (la vieja y la nueva) se modelan.
+std::vector<uint8_t> g_access_bit; // el bit access_watchers del PageState
+std::atomic<uint64_t> g_pm_fatal {0};
+static void AccessBit(uint64_t p, bool add, const char* who) {
+	if (add) {
+		if (g_access_bit[p]) { if (g_pm_fatal.fetch_add(1) < 5) std::fprintf(stderr, "PageManager fatal: read-watcher overflow (%s) pagina %llu\n", who, (unsigned long long)p); V("PageManager: read-watcher overflow", W.base + p * PG); return; }
+		g_access_bit[p] = 1;
+	} else {
+		if (!g_access_bit[p]) { V("PageManager: read-watcher underflow", W.base + p * PG); return; }
+		g_access_bit[p] = 0;
+	}
+}
 struct PageManager {
 	template <bool track>
-	void UpdateAccessWatchers(uint64_t v, uint64_t s) {
+	void UpdateAccessWatchers(uint64_t v, uint64_t s) { // via vieja: el mismo bit que el tracker
 		if (v % PG || s % PG || !W.In(v, s)) V("vigilancia fuera de rango/alineacion", v, s);
 		std::lock_guard l(g_protect_m);
 		for (uint64_t p = W.P(v); p < W.P(v + s); p++) {
+			AccessBit(p, track, "buf-single via access");
 			if (track) W.watch[p]++; else { if (!W.watch[p]) V("watch<0", p); else W.watch[p]--; }
+			g_protect_queue.push_back({p, track ? 1 : 0});
+		}
+	}
+	template <bool track>
+	void UpdateOffloadWatchers(uint64_t v, uint64_t s) { // via nueva: bit propio (Fatal si se pone dos veces)
+		if (v % PG || s % PG || !W.In(v, s)) V("vigilancia fuera de rango/alineacion", v, s);
+		std::lock_guard l(g_protect_m);
+		for (uint64_t p = W.P(v); p < W.P(v + s); p++) {
+			if (track) { if (W.watch[p]) V("offload-watcher overflow", p); W.watch[p]++; }
+			else { if (!W.watch[p]) V("offload-watcher underflow", p); else W.watch[p]--; }
 			g_protect_queue.push_back({p, track ? 1 : 0});
 		}
 	}
@@ -493,6 +518,7 @@ static void Readback(uint64_t v, uint64_t s) {
 		Touch(a, PG, true); // WriteBacking -> gancho
 		Libs::LibKernel::Memory::TryWriteBacking(a, g_dev[b.m_h].mem.data() + (a - b.CpuAddress()), PG);
 		W.gpu_dirty[p] = 0;
+		{ std::lock_guard l2(g_protect_m); AccessBit(p, false, "tracker readback"); }
 	}
 }
 static void CheckRam(uint64_t v, uint64_t s, const char* who) {
@@ -634,6 +660,7 @@ int main(int argc, char** argv) {
 	W.ram.assign(W.size, 0); W.expect.assign(W.size, 0);
 	W.watch.assign(pages, 0); W.applied.assign(pages, 0); W.dropped.assign(pages, 0);
 	W.cpu_dirty.assign(pages, 0); W.gpu_dirty.assign(pages, 0); W.busy_amm.assign(pages, 0);
+	g_access_bit.assign(pages, 0);
 	for (uint64_t i = 0; i < W.size; i++) W.ram[i] = W.expect[i] = uint8_t(i * 131 + seed);
 	BufferCache cache;
 	C = &cache;
@@ -662,7 +689,7 @@ int main(int argc, char** argv) {
 	auto MakeLayout = [&]() {
 		uint64_t at = W.base;
 		while (at + (16ull << 20u) <= W.base + W.size) {
-			uint64_t sz = mode >= 1 ? std::min<uint64_t>(96ull << 20u, W.base + W.size - at) : (16ull + R(17)) << 20u;
+			uint64_t sz = mode == 3 ? (16ull << 20u) : (mode >= 1) ? std::min<uint64_t>(96ull << 20u, W.base + W.size - at) : (16ull + R(17)) << 20u;
 			sz = std::min(sz, W.base + W.size - at);
 			if (sz < (16ull << 20u)) break;
 			live.push_back(cache.Create(at, sz));
@@ -680,10 +707,13 @@ int main(int argc, char** argv) {
 		for (uint64_t k = 0; k < nops; k++, steps++) {
 			ServeDelegate();
 			// modo 2: el perfil del censo tal cual (sin borrados, uniones ni AMM/APR: 276-279 buferes estables en el log)
-			const uint64_t op = mode == 2 ? R(730) : R(1000);
+			// modo 3: arranque (como el log real): muchos espejos de 16 MB y muchas escrituras de la GPU que el
+			// tracker vigila (bit de lectura), con pocos readbacks
+			uint64_t op = mode == 2 ? R(730) : R(1000);
+			if (mode == 3 && R(10) < 3) op = 650;
 			// rango: el modo censo concentra la CPU en el anillo (ultimos 16 MB) y en <1 MB del espejo grande
 			uint64_t a;
-			if (mode >= 1) a = R(10) < 8 ? W.base + W.size - (16ull << 20u) + R(16ull << 20u) : W.base + R(1ull << 20u);
+			if (mode == 1 || mode == 2) a = R(10) < 8 ? W.base + W.size - (16ull << 20u) + R(16ull << 20u) : W.base + R(1ull << 20u);
 			else a = R(20) ? hot + R(hot_size) : W.base + R(W.size);
 			a &= ~(PG - 1);
 			const uint64_t s = PG * (1 + R(4));
@@ -715,13 +745,16 @@ int main(int argc, char** argv) {
 				for (uint64_t p = W.P(a); p < W.P(a + s); p++) W.cpu_dirty[p] = 1;
 			} else if (op < 640 && covered) { // subida (sincronizar el bufer antes de un dispatch)
 				Upload(*idp);
-			} else if (op < 720 && covered && mode == 0) { // dispatch escribe el bufer (graba en orden)
+			} else if (op < 720 && covered && (mode == 0 || mode == 3)) { // dispatch escribe el bufer (graba en orden)
 				Upload(*idp);
 				auto& b = cache.m_slot_buffers[*idp];
 				Cmd c; c.kind = 2; c.src = b.m_h; c.off = a - b.CpuAddress(); c.sz = s; c.seed = uint32_t(R(1 << 30));
 				Rec().push_back(c);
 				for (uint64_t i = 0; i < s; i++) W.expect[a - W.base + i] = uint8_t(c.seed + i * 7);
-				for (uint64_t p = W.P(a); p < W.P(a + s); p++) W.gpu_dirty[p] = 1;
+				for (uint64_t p = W.P(a); p < W.P(a + s); p++) {
+					if (!W.gpu_dirty[p]) { std::lock_guard l2(g_protect_m); AccessBit(p, true, "tracker gpu-escrita"); }
+					W.gpu_dirty[p] = 1;
+				}
 				b.last_use_tick = g_current;
 			} else if (op < 730 && mode == 0) { // descarga explicita (readback de un hilo del juego)
 				Readback(a, s);
