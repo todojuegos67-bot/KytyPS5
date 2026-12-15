@@ -266,7 +266,14 @@ void AllocateBindings(Program& program, uint32_t push_data_start_dword, bool lds
 	           });
 	next.srt_verify = SrtVerifyEnabled() && program.stage == ShaderType::Compute &&
 	                  !program.srt_reads.empty();
-	next.loop_guard = !program.dispatcher_fallback && LoopGuardApplies(program.shader_hash);
+	// KYTY_LOOP_GUARD_COMPUTE=1 (LoopGuard.h): also every compute shader with a loop, outside the
+	// ray-tracing modules (they have their own caps).
+	const bool compute_loop = LoopGuardComputeEnabled() && program.stage == ShaderType::Compute &&
+	                          program.rt_role == RtRole::None &&
+	                          std::ranges::any_of(program.block_info, [](const BlockInfo& info) {
+		                          return info.terminator.loop_header;
+	                          });
+	next.loop_guard = !program.dispatcher_fallback && (LoopGuardApplies(program.shader_hash) || compute_loop);
 	next.clip_space = clip_space && ClipSpaceData();
 	next.buffer_stride_count = BufferStrideAsData() ? static_cast<uint8_t>(std::min<size_t>(program.info.buffers.size(), 0xffu)) : uint8_t {0};
 	next.export_mapping = program.stage == ShaderType::Pixel && ExportMappingData() &&

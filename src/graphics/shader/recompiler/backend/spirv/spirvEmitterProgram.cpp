@@ -234,7 +234,7 @@ void EmitStructuredTerminator(ValueEmitContext& ctx, const IR::Block* block,
 					// Count the decision; past the limit, take the exit. KYTY_LOOP_GUARD_LIMIT
 					// (default 65536) sets the limit (LoopGuard.h; part of the shader cache key).
 					const uint32_t LoopGuardLimit =
-					    st.rt_loop_cap != 0 ? st.rt_loop_cap : IR::LoopGuardLimit(st.program.shader_hash);
+					    st.rt_loop_cap != 0 ? st.rt_loop_cap : IR::LoopGuardLimitFor(st.program.shader_hash);
 					const auto         count          = st.builder.AllocateId();
 					st.builder.AddFunction(spv::OpLoad, TypeU32(st), count, st.loop_guard_variable);
 					const auto next = st.builder.AllocateId();
@@ -825,7 +825,7 @@ void DefineLoopGuardReport(EmitterState& state) {
 	const auto address = DeviceAddressFromWords(state, EmitShaderDataDwordLoad(state, dword),
 	                                            EmitShaderDataDwordLoad(state, dword + 1u));
 	const auto reached = Binary(state, spv::OpIEqual, bool_type, decisions,
-	                            ConstantU32(state, IR::LoopGuardReport(state.program.shader_hash)));
+	                            ConstantU32(state, IR::LoopGuardReportFor(state.program.shader_hash)));
 	const auto bound   = Binary(state, spv::OpINotEqual, bool_type, address,
 	                            ConstantDeviceAddress(state, 0));
 	const auto fire    = Binary(state, spv::OpLogicalAnd, bool_type, reached, bound);

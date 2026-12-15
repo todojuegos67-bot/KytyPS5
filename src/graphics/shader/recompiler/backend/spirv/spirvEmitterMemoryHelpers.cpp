@@ -492,6 +492,10 @@ void EmitWriteBitmapMark(EmitterState& state, const MemoryResourceAccess& access
 		}
 		tracked = Binary(state, spv::OpLogicalAnd, TypeBool(state), tracked, usable);
 	}
+	// No bitmap (0) -> no mark: never an atomic at a device address near 0.
+	tracked = Binary(state, spv::OpLogicalAnd, TypeBool(state), tracked,
+	                 Binary(state, spv::OpINotEqual, TypeBool(state), state.write_bitmap_address,
+	                        ConstantDeviceAddress(state, 0)));
 	(void)EmitValueOrZeroIfCondition(state, tracked, [&]() {
 		const auto element = Unary(state, spv::OpUConvert, u64, index);
 		const auto shift   = std::countr_zero(std::max(access.element_bits / 8u, 1u));
@@ -507,14 +511,21 @@ void EmitWriteBitmapMark(EmitterState& state, const MemoryResourceAccess& access
 		    state, spv::OpShiftLeftLogical, TypeU32(state), ConstantU32(state, 1),
 		    Binary(state, spv::OpBitwiseAnd, TypeU32(state), Unary(state, spv::OpUConvert, TypeU32(state), page),
 		           ConstantU32(state, 31)));
+		// The bitmap covers guest pages below 2^40 (BufferCache, WriteBitmapLimit: 2^23 words). A
+		// page past it (a base + index the host did not bound) ORs 0 into word 0 instead of
+		// reading and writing past the bitmap's end (a GPU page fault -> device lost).
+		const auto in_range = Binary(state, spv::OpULessThan, TypeBool(state), word,
+		                             ConstantDeviceAddress(state, uint64_t {1} << 23u));
+		const auto safe_word = Select(state, u64, in_range, word, ConstantDeviceAddress(state, 0));
+		const auto safe_bit  = Select(state, TypeU32(state), in_range, bit, ConstantU32(state, 0));
 		const auto word_address =
 		    Binary(state, spv::OpIAdd, u64, state.write_bitmap_address,
-		           Binary(state, spv::OpShiftLeftLogical, u64, word, ConstantDeviceAddress(state, 2)));
+		           Binary(state, spv::OpShiftLeftLogical, u64, safe_word, ConstantDeviceAddress(state, 2)));
 		const auto pointer = Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state),
 		                           word_address);
 		const auto value   = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpAtomicOr, TypeU32(state), value, pointer,
-		                          ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0), bit);
+		                          ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0), safe_bit);
 		return value;
 	});
 }

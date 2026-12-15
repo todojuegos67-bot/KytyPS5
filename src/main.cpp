@@ -630,6 +630,11 @@ static void ApplyFrankEnvironmentDefaults() {
 	    // Ray traversal (dc76e1223a9bf673) loops without end on our side: a 2048-step cap.
 	    {"KYTY_LOOP_GUARD_HASHES", "dc76e1223a9bf673"},
 	    {"KYTY_LOOP_GUARD_LIMIT", "2048"},
+	    // Compute shaders with a loop get a cap of 1048576 exit decisions per invocation (LoopGuard.h):
+	    // a trip count read from memory still unwritten at start-up cannot loop ~4e9 times and lose
+	    // the device (Wolverine 15/12, intermittent ErrorDeviceLost in the first ticks).
+	    // KYTY_LOOP_GUARD_COMPUTE=0 removes it.
+	    {"KYTY_LOOP_GUARD_COMPUTE", "1"},
 	    // No barriers between dispatches the game's command stream does not order.
 	    {"KYTY_DISPATCH_RUNS", "1"},
 	    // No NVIDIA crash-diagnostic markers per draw and dispatch (they serialize the GPU).

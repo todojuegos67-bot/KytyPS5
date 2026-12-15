@@ -81,6 +81,40 @@ inline uint32_t LoopGuardReport(uint64_t shader_hash) {
 	return LoopGuardParseLimit(text, shader_hash, LoopGuardLimit(shader_hash));
 }
 
+// KYTY_LOOP_GUARD_COMPUTE=1: every compute shader with a loop (no ray-tracing module, no
+// dispatcher fallback) is guarded as well, even when KYTY_LOOP_GUARD_HASHES does not name it: a
+// loop whose trip count comes from memory (a count the GPU has not written yet at start-up, a
+// buffer still at zero or garbage) cannot run ~4e9 times and lose the device (TDR). Its limit is
+// KYTY_LOOP_GUARD_COMPUTE_LIMIT (default 1048576 exit decisions per invocation: far above any
+// legit loop, low enough to finish well inside the 2 s TDR); a trip is logged as [loop-guard].
+// The shaders named in KYTY_LOOP_GUARD_HASHES keep their own limit. Part of the cache key.
+inline bool LoopGuardComputeEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_LOOP_GUARD_COMPUTE");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
+}
+
+inline uint32_t LoopGuardComputeLimit() {
+	static const uint32_t limit = [] {
+		const char* value = std::getenv("KYTY_LOOP_GUARD_COMPUTE_LIMIT");
+		const auto  n     = value != nullptr ? std::strtoul(value, nullptr, 10) : 0ul;
+		return n != 0ul && n <= 0xffffffffull ? static_cast<uint32_t>(n) : (1u << 20u);
+	}();
+	return limit;
+}
+
+// The limit and report threshold of a guarded program: its own (KYTY_LOOP_GUARD_HASHES) or,
+// guarded only through KYTY_LOOP_GUARD_COMPUTE, the compute one.
+inline uint32_t LoopGuardLimitFor(uint64_t shader_hash) {
+	return LoopGuardApplies(shader_hash) ? LoopGuardLimit(shader_hash) : LoopGuardComputeLimit();
+}
+
+inline uint32_t LoopGuardReportFor(uint64_t shader_hash) {
+	return LoopGuardApplies(shader_hash) ? LoopGuardReport(shader_hash) : LoopGuardComputeLimit();
+}
+
 // The guard-trip report (BindingLayout::loop_guard): a host buffer of 1 + 2 * LoopGuardRingSize
 // dwords — word 0 counts trips, then (hash low, hash high) pairs in a ring at 1 + 2 * (n % size).
 inline constexpr uint32_t LoopGuardRingSize = 4096u;
