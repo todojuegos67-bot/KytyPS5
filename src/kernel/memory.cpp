@@ -1,4 +1,5 @@
 #include "kernel/memory.h"
+#include "graphics/host_gpu/renderer/bufCensus.h"
 #include "loader/systemContent.h"
 
 #include "common/assert.h"
@@ -1942,6 +1943,7 @@ bool ResolveGpuStaleFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr
 	// The first step of every tracked-page fault: on the command processor with draws in flight,
 	// the handling below runs on the draw thread's caches (KYTY_DRAW_PIPE).
 	DrawPipeDrainForGpuState();
+	Graphics::BufCensus::NoteFault(fault_vaddr, access == Graphics::PageFaultAccess::Write); // [buf-censo]
 	return g_gpu_resources != nullptr && g_gpu_resources->ResolveStaleFault(access, fault_vaddr);
 }
 

@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/bufCensus.h"
 #include "graphics/host_gpu/ringNative.h"
 #include "common/hostException.h"
 #include "graphics/host_gpu/renderer/reuseProbe.h"
@@ -1561,6 +1562,9 @@ void BufferCache::DownloadBufferCopies(Buffer& buffer, std::vector<vk::BufferCop
 	Profiler::Add(Profiler::Counter::Readbacks);
 	Profiler::Add(Profiler::Counter::ReadbackBytes, static_cast<int64_t>(total_size));
 	const auto buffer_address = buffer.CpuAddress();
+	if (BufCensus::Enabled()) {
+		for (const auto& c: copies) BufCensus::NoteDownload(buffer_address + c.srcOffset, c.size);
+	}
 	auto [mapped, offset]     = m_download_buffer.Map(total_size, 64);
 	std::unique_ptr<Buffer> temporary;
 	if (mapped == nullptr) {
@@ -5794,6 +5798,9 @@ vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> c
 		return nullptr;
 	}
 	Profiler::Add(Profiler::Counter::UploadBytes, static_cast<int64_t>(total_size));
+	if (BufCensus::Enabled()) {
+		for (const auto& c: copies) BufCensus::NoteUpload(buffer.CpuAddress() + c.dstOffset, c.size);
+	}
 
 	auto [mapped, base_offset] = m_staging_buffer.Map(total_size, 4);
 	if (mapped != nullptr) {
@@ -5947,6 +5954,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	auto& buffer = m_slot_buffers[id];
 	TouchBuffer(buffer);
 	buffer.last_use_tick = m_scheduler.CurrentTick();
+	BufCensus::NoteGpuRead(vaddr, size); // [buf-censo]
 	if (is_written) {
 		{
 			std::lock_guard write_lock(m_gpu_write_state_mutex);
@@ -7624,6 +7632,7 @@ void BufferCache::SynchronizeAndMarkWritten(
 }
 
 void BufferCache::MarkGpuWritten(uint64_t vaddr, uint64_t size, bool tracked) {
+	BufCensus::NoteGpuWrite(vaddr, size); // [buf-censo]
 	const CpuCost::Phase cpu_phase_("MarkGpuWritten");
 	KYTY_PROFILER_BLOCK("Obtain::MarkWritten");
 	ProtectReasonScope protect_reason_mark_written {"mark-written"};
@@ -10087,4 +10096,104 @@ void BufferCache::WaitCopyReadbacks() {
 	}
 }
 
+
+// [buf-censo] (KYTY_BUF_CENSUS=1): clasificacion de los buferes espejo grandes por pagina de 64 KB.
+// Lo llama el hilo GPU una vez por fotograma (RunGarbageCollector); imprime cada 5 s y pone a cero.
+void BufferCache::BufCensusReport() {
+	if (!BufCensus::Enabled()) {
+		return;
+	}
+	using namespace BufCensus;
+	FrameTick();
+	static auto last = std::chrono::steady_clock::now();
+	const auto  now  = std::chrono::steady_clock::now();
+	if (now - last < std::chrono::seconds(5)) {
+		return;
+	}
+	const double secs = std::chrono::duration<double>(now - last).count();
+	last              = now;
+	auto&          st     = Get();
+	const uint64_t frames = std::max<uint64_t>(st.frames.exchange(0, std::memory_order_relaxed), 1);
+	std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> big, big_w;
+	{
+		std::lock_guard lock(st.big_mutex);
+		big.swap(st.big);
+		big_w.swap(st.big_w);
+	}
+	constexpr uint64_t P = 1ull << kPageShift;
+	// Totales en paginas de 64 KB.
+	uint64_t t_gpu_only = 0, t_cpu_host = 0, t_mixed = 0, t_cold = 0, t_mb = 0;
+	double   t_cpu_host_read_mb_f = 0, t_mixed_read_mb_f = 0, t_up_mb_f = 0, t_down_mb_f = 0;
+	m_slot_buffers.ForEach([&](BufferId, Buffer& buffer) {
+		const uint64_t base = buffer.CpuAddress();
+		const uint64_t size = buffer.Size();
+		if (size < (16ull << 20u) || base < kBase || base + size > kBase + kSpan) {
+			return;
+		}
+		const uint64_t first = (base - kBase) >> kPageShift;
+		const uint64_t count = (size + P - 1) / P;
+		std::vector<double>   gpu_r(count, 0.0);
+		std::vector<uint32_t> gpu_w(count, 0);
+		auto spread = [&](const auto& map, auto&& add) {
+			for (const auto& [va, e]: map) {
+				const uint64_t lo = std::max(va, base), hi = std::min(va + e.first, base + size);
+				for (uint64_t a = lo; a < hi; a = ((a >> kPageShift) + 1u) << kPageShift) {
+					const uint64_t stop = std::min(hi, ((a >> kPageShift) + 1u) << kPageShift);
+					add((a - base) >> kPageShift, stop - a, e.second);
+				}
+			}
+		};
+		spread(big, [&](uint64_t i, uint64_t b, uint64_t n) { gpu_r[i] += static_cast<double>(b) * static_cast<double>(n); });
+		spread(big_w, [&](uint64_t i, uint64_t, uint64_t n) { gpu_w[i] += static_cast<uint32_t>(n); });
+		uint64_t gpu_only = 0, cpu_host = 0, mixed = 0, cold = 0, cw = 0, cr = 0, gw = 0;
+		double   gr = 0, up = 0, down = 0, host_read = 0, mixed_read = 0;
+		for (uint64_t i = 0; i < count; i++) {
+			auto&          pg = st.pages[first + i];
+			const uint32_t pw = pg.cpu_w.exchange(0, std::memory_order_relaxed);
+			const uint32_t pr = pg.cpu_r.exchange(0, std::memory_order_relaxed);
+			const uint32_t pu = pg.up_kb.exchange(0, std::memory_order_relaxed);
+			const uint32_t pd = pg.down_kb.exchange(0, std::memory_order_relaxed);
+			const uint32_t gwi = pg.gpu_w.exchange(0, std::memory_order_relaxed) + gpu_w[i];
+			const double   gri = static_cast<double>(pg.gpu_r_b.exchange(0, std::memory_order_relaxed)) + gpu_r[i];
+			cw += pw; cr += pr; gw += gwi; gr += gri; up += pu; down += pd;
+			const bool cpu_writes = pw != 0 || pu != 0;
+			const bool cpu_reads  = pr != 0 || pd != 0;
+			const double read_per_frame = gri / static_cast<double>(frames);
+			if (!cpu_writes && !cpu_reads) {
+				(gwi != 0 || gri != 0 ? gpu_only : cold)++;
+			} else if (cpu_writes && gwi == 0 && read_per_frame <= static_cast<double>(P)) {
+				cpu_host++;
+				host_read += read_per_frame;
+			} else {
+				mixed++;
+				mixed_read += read_per_frame;
+			}
+		}
+		const double f = static_cast<double>(frames);
+		if (size >= (64ull << 20u)) {
+			std::fprintf(stderr,
+			             "[buf-censo] 0x%llx+%llu MB: CPU escr %.0f/s lect %.0f/s subido %.1f MB/f bajado %.2f MB/f | GPU escr %.0f/f lee %.1f MB/f"
+			             " | solo GPU %llu MB, CPU->host %llu MB, mixto %llu MB, sin tocar %llu MB\n",
+			             static_cast<unsigned long long>(base), static_cast<unsigned long long>(size >> 20u),
+			             static_cast<double>(cw) / secs, static_cast<double>(cr) / secs, up / 1024.0 / f, down / 1024.0 / f,
+			             static_cast<double>(gw) / f, gr / f / 1048576.0, static_cast<unsigned long long>(gpu_only >> 4u),
+			             static_cast<unsigned long long>(cpu_host >> 4u), static_cast<unsigned long long>(mixed >> 4u),
+			             static_cast<unsigned long long>(cold >> 4u));
+		}
+		t_gpu_only += gpu_only; t_cpu_host += cpu_host; t_mixed += mixed; t_cold += cold; t_mb += size >> 20u;
+		t_cpu_host_read_mb_f += host_read / 1048576.0; t_mixed_read_mb_f += mixed_read / 1048576.0;
+		t_up_mb_f += up / 1024.0 / f; t_down_mb_f += down / 1024.0 / f;
+	});
+	// PCIe a ~25 GB/s: lo que la GPU leeria por fotograma desde RAM del host si la zona CPU->host se importa.
+	const double pcie_ms = t_cpu_host_read_mb_f / 25.0 / 1024.0 * 1000.0;
+	std::fprintf(stderr,
+	             "[buf-censo] TOTAL %.1f s %llu fot. espejos %llu MB | solo GPU %llu MB (a VRAM, fuera de RAM) | CPU->host %llu MB"
+	             " (GPU lee %.1f MB/f = %.2f ms PCIe) | mixto caliente %llu MB (GPU lee %.1f MB/f) | sin tocar %llu MB | subido %.1f MB/f bajado %.2f MB/f"
+	             " | fuera de ventana %llu\n",
+	             secs, static_cast<unsigned long long>(frames), static_cast<unsigned long long>(t_mb),
+	             static_cast<unsigned long long>(t_gpu_only >> 4u), static_cast<unsigned long long>(t_cpu_host >> 4u),
+	             t_cpu_host_read_mb_f, pcie_ms, static_cast<unsigned long long>(t_mixed >> 4u), t_mixed_read_mb_f,
+	             static_cast<unsigned long long>(t_cold >> 4u), t_up_mb_f, t_down_mb_f,
+	             static_cast<unsigned long long>(st.outside.exchange(0, std::memory_order_relaxed)));
+}
 } // namespace Libs::Graphics

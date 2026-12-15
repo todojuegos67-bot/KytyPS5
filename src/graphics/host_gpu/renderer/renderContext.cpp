@@ -897,6 +897,7 @@ void RenderContext::RunGarbageCollector() {
 	m_texture_cache.ProcessDownloadImages();
 	m_texture_cache.RunGarbageCollector();
 	m_buffer_cache.RunGarbageCollector();
+	m_buffer_cache.BufCensusReport(); // [buf-censo], KYTY_BUF_CENSUS=1
 	// v386 [mem-census] every 10 s (KYTY_MEM_CENSUS=0 turns it off): who holds the video memory, to
 	// find what fills the card over a long session (fps fell to ~6 at ~20 min with 22 GB of 24 in use).
 	static const bool census = [] {
