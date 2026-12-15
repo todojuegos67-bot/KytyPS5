@@ -3235,7 +3235,7 @@ void RenderExecutor::ResolveBindlessRequests() {
 		}
 	}
 	if (curtain_on) {
-		Common::LoadCurtain::NoteRound(curtain ? curtain_left : round_left, curtain_new);
+		Common::LoadCurtain::NoteRound(frame, curtain ? curtain_left : round_left, curtain_new, curtain_spent);
 	}
 	g_feedback_backlog = round_left != 0;
 	if (ps.first_seen.size() > 16384) {
