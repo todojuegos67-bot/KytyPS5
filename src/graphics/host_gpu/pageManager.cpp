@@ -594,8 +594,17 @@ struct PageManager::Impl {
 		std::atomic<uint32_t>               stale_count {0}; // read unlocked as a hint
 		uint64_t                            base = 0;        // KYTY_NATIVE_MEMORY
 		std::atomic<uint32_t>               write_watched {0}; // pages with write watchers
+		// [buf-single] (cache/bufSingle.h): pages whose RAM lives only in VRAM. Their own bit, apart from the
+		// counts: the tracker's read watcher is one bit (a GPU-written page already has it), so sharing it overflowed
+		// ("read-watcher overflow"). While set the page is NoAccess whatever the counts say; the counts keep
+		// changing underneath and apply again when it clears.
+		RegionBits                          offload;
+		std::atomic<uint32_t>               offload_count {0};
 
 		[[nodiscard]] Common::VirtualMemory::Mode Perms(size_t index) const noexcept {
+			if (offload_count.load(std::memory_order_relaxed) != 0 && offload.Get(index)) {
+				return Common::VirtualMemory::Mode::NoAccess;
+			}
 			return pages[index].Perms(NativeUnprotected(base / REGION_SIZE));
 		}
 
@@ -1330,6 +1339,68 @@ struct PageManager::Impl {
 		}
 	}
 
+	// [buf-single]: sets (track) or clears the offload bit of every page, one host call per run of pages whose
+	// protection changes (as UpdateRegionWatchers does).
+	template <bool track>
+	void UpdateOffloadWatchers(uint64_t vaddr, uint64_t size) {
+		ValidateRange(vaddr, size);
+		const auto begin = Common::AlignDown(vaddr, PAGE_SIZE);
+		const auto end   = Common::AlignUp(vaddr + size, PAGE_SIZE);
+		for (auto chunk_begin = begin; chunk_begin < end;) {
+			const auto chunk_end   = std::min(end, Common::AlignUp(chunk_begin + 1, REGION_SIZE));
+			const auto region_base = Common::AlignDown(chunk_begin, REGION_SIZE);
+			auto*      region      = track ? GetOrCreateRegion(chunk_begin) : FindRegion(chunk_begin);
+			if (region == nullptr) {
+				Fatal("offload: untracking unknown page 0x%016" PRIx64, chunk_begin);
+			}
+			const auto first = static_cast<size_t>((chunk_begin - region_base) / PAGE_SIZE);
+			const auto last  = static_cast<size_t>((chunk_end - region_base) / PAGE_SIZE);
+			t_protect_kind   = track ? "offload" : "offload-back";
+			{
+				SpinGuard lock(region->lock);
+				size_t    run_begin = SIZE_MAX;
+				auto      run_perms = Common::VirtualMemory::Mode::NoAccess;
+				const auto flush    = [&](size_t upto) {
+					if (run_begin != SIZE_MAX) {
+						Protect(region_base + run_begin * PAGE_SIZE, (upto - run_begin) * PAGE_SIZE, run_perms, region);
+						run_begin = SIZE_MAX;
+					}
+				};
+				for (size_t i = first; i < last; i++) {
+					const auto old_perms = region->HostPerms(i);
+					if (track) {
+						if (region->offload.Get(i)) {
+							Fatal("offload-watcher overflow at 0x%016" PRIx64, region_base + i * PAGE_SIZE);
+						}
+						region->offload.Set(i);
+						region->offload_count.fetch_add(1, std::memory_order_relaxed);
+					} else {
+						if (!region->offload.Get(i)) {
+							Fatal("offload-watcher underflow at 0x%016" PRIx64, region_base + i * PAGE_SIZE);
+						}
+						region->offload.Unset(i);
+						region->offload_count.fetch_sub(1, std::memory_order_relaxed);
+					}
+					const auto new_perms = region->HostPerms(i);
+					if (new_perms == old_perms) {
+						flush(i);
+						continue;
+					}
+					if (run_begin != SIZE_MAX && new_perms != run_perms) {
+						flush(i);
+					}
+					if (run_begin == SIZE_MAX) {
+						run_begin = i;
+						run_perms = new_perms;
+					}
+				}
+				flush(last);
+			}
+			t_protect_kind = nullptr;
+			chunk_begin    = chunk_end;
+		}
+	}
+
 	template <bool track, bool is_read>
 	void UpdatePageWatchers(uint64_t vaddr, uint64_t size) {
 		ValidateRange(vaddr, size);
@@ -1871,6 +1942,14 @@ void PageManager::UpdateAccessWatchers(uint64_t vaddr, uint64_t size) {
 
 template void PageManager::UpdateAccessWatchers<true>(uint64_t, uint64_t);
 template void PageManager::UpdateAccessWatchers<false>(uint64_t, uint64_t);
+
+template <bool track>
+void PageManager::UpdateOffloadWatchers(uint64_t vaddr, uint64_t size) {
+	m_impl->UpdateOffloadWatchers<track>(vaddr, size);
+}
+
+template void PageManager::UpdateOffloadWatchers<true>(uint64_t, uint64_t);
+template void PageManager::UpdateOffloadWatchers<false>(uint64_t, uint64_t);
 
 bool PageManager::IsReadWatched(uint64_t vaddr) const noexcept {
 	const auto* region = m_impl->FindRegion(vaddr);

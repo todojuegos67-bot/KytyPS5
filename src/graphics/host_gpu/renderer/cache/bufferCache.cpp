@@ -10299,7 +10299,7 @@ bool BufferCache::BufSingleRecordCopy(Buffer& buffer, uint64_t vaddr, uint64_t s
 void BufferCache::BufSingleUnwatch(uint64_t begin, uint64_t end) {
 	{
 		ProtectReasonScope reason {"buf-single"};
-		m_bs_pages->UpdateAccessWatchers<false>(begin, end - begin);
+		m_bs_pages->UpdateOffloadWatchers<false>(begin, end - begin);
 	}
 	BufSingle::Remove(begin);
 	m_bs_dropped.erase(begin);
@@ -10400,7 +10400,7 @@ void BufferCache::BufSingleFinishRestore(uint64_t begin, bool wait) {
 	}
 	{
 		ProtectReasonScope reason {"buf-single"};
-		m_bs_pages->UpdateAccessWatchers<false>(begin, bytes);
+		m_bs_pages->UpdateOffloadWatchers<false>(begin, bytes);
 	}
 	BufSingle::Remove(begin);
 	BufSingle::NoteReleased(bytes);
@@ -10594,7 +10594,7 @@ void BufferCache::RunBufSingle() {
 		m_bs_dropped[check.begin] = e;
 		{
 			ProtectReasonScope reason {"buf-single"};
-			m_bs_pages->UpdateAccessWatchers<true>(check.begin, size); // (encolada: el trabajador espera al ayudante)
+			m_bs_pages->UpdateOffloadWatchers<true>(check.begin, size); // (encolada: el trabajador espera al ayudante)
 		}
 		BufSingle::PostDrop(e, r.hash_lo, r.hash_hi);
 	}

@@ -99,6 +99,10 @@ public:
 	// tracking uses them; one host protection change per run of pages (queued to the protection helper).
 	template <bool track>
 	void UpdateAccessWatchers(uint64_t vaddr, uint64_t size);
+	// [buf-single] (cache/bufSingle.h): no access while set, apart from the watcher counts (a page the tracker
+	// read-watches for GPU-written bytes can be offloaded too, and the other way round).
+	template <bool track>
+	void UpdateOffloadWatchers(uint64_t vaddr, uint64_t size);
 
 	// Whether the page holding vaddr is read-protected for tracking. Unlocked: a hint that can
 	// be stale by the time the caller acts on it.
