@@ -228,6 +228,8 @@ bool CreateLocked(FfxDimensions2D max_render, bool inverted) {
 	return true;
 }
 
+uint32_t FgDebug();
+
 // Records optical flow and interpolation for the frame the swapchain presents (its game thread,
 // inside Present).
 FfxErrorCode Generate(const FfxFrameGenerationDispatchDescription* desc, void* /*context*/) {
@@ -309,6 +311,26 @@ FfxErrorCode Generate(const FfxFrameGenerationDispatchDescription* desc, void* /
 	fi.dilatedDepth               = Shared(c, parity + 0);
 	fi.dilatedMotionVectors       = Shared(c, parity + 1);
 	fi.reconstructedPrevDepth     = Shared(c, parity + 2);
+	// KYTY_FG_DEBUG 8: vista de depuracion de FidelityFX en los fotogramas generados (vectores, profundidad,
+	// desoclusion, relleno); 16: lineas de rasgado y de reset. Sin esos bits, flags = 0 como antes.
+	fi.flags = ((FgDebug() & 8u) != 0 ? static_cast<uint32_t>(FFX_FRAMEINTERPOLATION_DISPATCH_DRAW_DEBUG_VIEW) : 0u) |
+	           ((FgDebug() & 16u) != 0 ? static_cast<uint32_t>(FFX_FRAMEINTERPOLATION_DISPATCH_DRAW_DEBUG_TEAR_LINES |
+	                                                           FFX_FRAMEINTERPOLATION_DISPATCH_DRAW_DEBUG_RESET_INDICATORS)
+	                                   : 0u);
+	{
+		static uint64_t diag = 0;
+		if ((diag++ % 600u) == 0) {
+			std::fprintf(stderr,
+			             "[fg-diag] generar: display %ux%u, render %ux%u, color %ux%u, salida %ux%u, HUD-less %ux%u, "
+			             "rect %d,%d %dx%d, depurar %u\n",
+			             c.display.width, c.display.height, prepared.render_width, prepared.render_height,
+			             desc->presentColor.description.width, desc->presentColor.description.height,
+			             desc->outputs[0].description.width, desc->outputs[0].description.height,
+			             g_hudless ? c.display.width : 0u, g_hudless ? c.display.height : 0u, desc->interpolationRect.left,
+			             desc->interpolationRect.top, desc->interpolationRect.width, desc->interpolationRect.height,
+			             FgDebug());
+		}
+	}
 	if (const auto error = ffxFrameInterpolationDispatch(&c.fi, &fi); error != FFX_OK) {
 		Warn("interpolation failed", error);
 		const_cast<FfxFrameGenerationDispatchDescription*>(desc)->numInterpolatedFrames = 0;
@@ -569,7 +591,8 @@ bool Toggle() {
 namespace {
 
 // Bordes oscuros con la FG de AMD (diagnostico): KYTY_FG_DEBUG=bits. 1: sin HUD-less (flujo optico con el color
-// final); 2: vectores de movimiento con el signo cambiado; 4: reset en cada fotograma (copia, sin interpolar).
+// final); 2: vectores de movimiento con el signo cambiado; 4: reset en cada fotograma (copia, sin interpolar);
+// 8: vista de depuracion de FidelityFX; 16: lineas de rasgado/reset.
 // Sin la variable (0) no cambia nada. Siempre deja una linea [fg-diag] con las entradas reales de la FG.
 uint32_t FgDebug() {
 	static const uint32_t bits = [] {
