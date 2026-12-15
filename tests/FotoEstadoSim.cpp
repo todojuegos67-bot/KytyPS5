@@ -39,6 +39,7 @@ struct Estado {
 	uint32_t                   marcador = 0; // (NOP de marcador de user data: el tipo de las SET siguientes)
 	bool     pushed = false;
 	uint32_t ibase = 0, ninst = 1, de = 0;
+	uint32_t cuenta = 0; // (log 20261216-004900: cs_user_sgpr.count, marca maxima id+1 de los SET de compute; el dispatch no la lee)
 	bool operator==(const Estado&) const = default;
 };
 struct Foto {
@@ -49,6 +50,7 @@ struct Opc {
 	bool omite_setind = false, ib_no_seguido = false, orden_cambiado = false, gpu_escribe = false;
 	bool pasada_antes_del_reseteo = false, sin_resync = false, omite_marcador = false;
 	bool tabla_sin_registro = false;
+	bool con_count = false; // (control: compara tambien cs_user_sgpr.count en el dispatch)
 	bool comparar_todo = false; // (control: compara todo el estado en cada draw/dispatch, como antes)
 	bool con_sucias = false; // (tablas con datos de la GPU sin descargar: la pasada para; solo la serie base) // (log 20261215-203731: la pasada lee un bloque indirecto sin ver sus escrituras pendientes) // (revision: Reset/ResetDeCe; ventana sin resincronizar)
 	size_t tope = Libs::Graphics::Mt::Foto::TopeFotos;
@@ -126,6 +128,7 @@ struct Proc {
 		} else if (((p[0] >> 8u) == DISP)) {
 			igual = true;
 			for (uint32_t k = RegCompute; k < RegCompute + UsadasCompute; ++k) igual = igual && f.r[k] == s.r[k] && f.tipo[k] == s.tipo[k];
+			if (o->con_count) igual = igual && f.cuenta == s.cuenta;
 		} else {
 			igual = f.pushed == s.pushed && f.ibase == s.ibase && f.ninst == s.ninst && f.de == s.de && f.marcador == s.marcador;
 			for (uint32_t k = 0; k < RegCompute; ++k)
@@ -156,7 +159,15 @@ struct Proc {
 				continue;
 			}
 			switch (op) {
-				case SET: s.r[p[1] % NReg] = p[2], s.tipo[p[1] % NReg] = s.marcador, s.marcador = 0; break;
+				case SET:
+					if (p[1] % NReg >= RegCompute) {
+						// (log 20261216-004900: la pasada aplica el SET_SH_REG de 12 SGPR; la serie ejecuta con count 2/8 tras el
+						// SET_SH_REG_INDIRECT: las SGPR que el shader no usa no llegan a la serie, y su count queda menor)
+						if (!pasada && p[1] % NReg >= RegCompute + UsadasCompute) { s.marcador = 0; break; }
+						s.cuenta = std::max(s.cuenta, p[1] % NReg - RegCompute + 1);
+					}
+					s.r[p[1] % NReg] = p[2], s.tipo[p[1] % NReg] = s.marcador, s.marcador = 0;
+					break;
 				case ETIQUETA: // (una etiqueta que la CPU ve: el juego puede reutilizar lo ya ejecutado de la DCB)
 					if (!pasada && lista != nullptr && salta_tramos) {
 						static const bool sin_esperar = [] { const char* v = std::getenv("FOTO_CONTROL"); return v != nullptr && std::strcmp(v, "etiqueta") == 0; }();
@@ -195,7 +206,7 @@ struct Proc {
 				case POP:
 					if (s.pushed) s.r = s.guardado, s.pushed = false;
 					break;
-				case CLEAR: s.r = {}, s.ibase = 0, s.ninst = 1; break;
+				case CLEAR: s.r = {}, s.ibase = 0, s.ninst = 1, s.cuenta = 0; break;
 				case INCDE: ++s.de; break;
 				case CONDEXEC:
 					if (Lee(p[1]) == 0) { // salta los `p[2]` paquetes siguientes
@@ -386,7 +397,8 @@ int main(int argc, char** argv) {
 	           {"control: ventana sin resincronizar (la serie salta mas de 256 draws)", {.sin_resync = true}},
 	           {"control: la pasada no aplica los NOP de marcador de user data (log 20261215-202444)", {.omite_marcador = true}},
 	           {"control: la pasada lee el bloque indirecto sin su registro (log 20261215-203731)", {.tabla_sin_registro = true}},
-	           {"control: comparar todo el estado en cada paquete (log 20261215-220559)", {.comparar_todo = true}}};
+	           {"control: comparar todo el estado en cada paquete (log 20261215-220559)", {.comparar_todo = true}},
+	           {"control: comparar cs_user_sgpr.count en el dispatch (log 20261216-004900)", {.con_count = true}}};
 	for (const auto& c: ctl) {
 		Res acc;
 		std::mt19937_64 r(77);

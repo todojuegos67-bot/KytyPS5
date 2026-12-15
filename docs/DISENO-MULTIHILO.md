@@ -858,3 +858,4 @@ de linea).
 - VERIFICA compara ahora por clase (draw = estado grafico; dispatch = estado compute), como SameGraphicsState/SameComputeState. `dif_todo` mantiene la comparacion antigua para medir.
 - Estado efectivo: FotoMtEfectivo() en DispatchDirect compara el estado compute con que el dispatch se ejecuta de verdad contra la foto pendiente (efectivo_comparadas/efectivo_dif).
 - Sim: la serie ejecuta con los valores de sus SET (efectivo); control `comparar todo` contra el m_cs desfasado -> DETECTADO.
+- Log 20261216-004900: las 734 diferencias por clase eran todas `cs_user_sgpr.count` (foto 12, real 2/8) con las SGPR usadas iguales. `count` es una marca maxima (id+1) de HardwareContext; el dispatch lee solo `value[0..cs_regs.user_sgpr)` (shader.cpp ~1085). En compute se comparan solo las SGPR usadas, sin count. Control en la sim: `con_count` -> DETECTADO.
