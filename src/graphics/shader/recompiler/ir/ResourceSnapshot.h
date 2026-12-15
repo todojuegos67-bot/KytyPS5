@@ -35,6 +35,10 @@ struct ResourceSnapshot {
 	std::vector<uint32_t>        flattened_srt;
 	std::vector<uint32_t>        user_data;
 	UniformFill                 uniform_fill;
+
+	// (mt paso 5b) La materializacion compara los recursos que evaluo un traductor (datos congelados al traducir) con
+	// los de Get en orden: distintos = descarte desde esa draw. Nadie lo llama con KYTY_MT=0.
+	bool operator==(const ResourceSnapshot&) const = default;
 };
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR

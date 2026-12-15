@@ -14,6 +14,7 @@
 //   (TSan) g++ -std=c++20 -O1 -g -fsanitize=thread -pthread -I src tests/MtSondeoSim.cpp -o /tmp/sondeosim_tsan
 #include "graphics/guest_gpu/mt/mtTrad.h"
 #include "graphics/guest_gpu/mt/orquestador.h"
+#include "graphics/guest_gpu/mt/segmentos.h"
 #include "graphics/guest_gpu/mt/sondeo.h"
 #include "graphics/host_gpu/renderer/cache/textureCacheMt.h"
 
@@ -444,24 +445,10 @@ struct Backend {
 		if (x.pipe >= 0 && w->pipe[x.pipe].load(std::memory_order_relaxed) != g.plan.pipe) return ++c->descartes_pipe, false;
 		return true;
 	}
-	size_t MaterializarAciertos(Salida& out) {
-		for (size_t si = 0; si < out.segs.size(); ++si) {
-			Segmento& s = out.segs[si];
-			if (s.hecho) continue;
-			for (; s.mat < s.draws.size(); ++s.mat) {
-				if (ValidaDraw(s.draws[s.mat], s.mat == 0)) continue;
-				const size_t elem = s.draws[s.mat].elem;
-				s.draws.resize(s.mat);
-				s.layouts.DescartarDesde(elem);
-				std::erase_if(s.ctx.buferes, [&](const auto& b) { return b.first >= elem; });
-				std::erase_if(s.ctx.imagenes, [&](const auto& t) { return t.first >= elem; });
-				out.segs.resize(si + 1);
-				if (err != Error::EjecutaEnUnir) EjecutaSeg(s);
-				return elem;
-			}
-			if (err != Error::EjecutaEnUnir) EjecutaSeg(s);
-		}
-		return SIZE_MAX;
+	size_t MaterializarAciertos(Salida& out) { // (las dos reglas: codigo real de mt/segmentos.h)
+		return Segmentos::Materializar(
+		    out, [&](Segmento&, const Grab& g, bool primera) { return ValidaDraw(g, primera); },
+		    [&](Segmento& s) { EjecutaSeg(s); }, err != Error::EjecutaEnUnir);
 	}
 	ResultadoVerifica Verificar(std::span<const Elem>, size_t desde, size_t hasta, const Salida&) {
 		if (ref == nullptr || err == Error::EjecutaEnUnir) return {0, true};

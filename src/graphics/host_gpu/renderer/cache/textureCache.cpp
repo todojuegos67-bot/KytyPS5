@@ -5623,6 +5623,30 @@ void TextureCache::MtPublicarVista(ImageId id, const Image& image, const ImageDe
 	(void)m_mt_vistas->Publicar(MtPackId(id), MtClaveVista(desc), v);
 }
 
+// (mt paso 5b.3) Hilo de render, en la materializacion, ANTES del Find* de un acierto: si ese Find* va a escribir el
+// contenido de la imagen (subida por escrituras de la CPU o de un bufer de la GPU, limpieza rapida DCC pendiente, limpieza
+// HTile de una profundidad muestreada, relleno de huecos dispersos). Conservador: ante la duda, true. Si es true y la
+// draw no es la primera de su segmento, el backend descarta desde ella (la escritura iria antes que draws ya grabadas que
+// leen la imagen). Solo lectura del estado: no cambia nada. Nadie lo llama con KYTY_MT=0.
+bool TextureCache::MtEscribeAlMaterializar(ImageId id, const ImageDesc& desc) {
+	const Image* image = m_slot_images.try_get(id);
+	if (image == nullptr || !image->registered) return true;
+	if (RefreshPending(*image, desc)) return true;
+	if (desc.type == BindingType::Texture && TexHuecos::On() && image->IsSparse()) return true;
+	if (desc.info.metadata.kind == ImageMetadataKind::Dcc &&
+	    (desc.type == BindingType::RenderTarget || (desc.type == BindingType::Texture && !image->info.data.Empty()))) {
+		std::scoped_lock lock {m_lock};
+		const auto       found = m_surface_metas.find(desc.info.metadata.range.address);
+		if (found != m_surface_metas.end() && found->second.clear_mask != 0) return true;
+	}
+	if (desc.type == BindingType::Texture && !image->info.data.Empty()) {
+		uint64_t meta    = 0;
+		bool     consume = false;
+		if (SampleHtileClearPending(*image, desc, &meta, &consume)) return true;
+	}
+	return false;
+}
+
 void TextureCache::MtPublicarLayout(ImageId id, const ImageDesc& desc, vk::ImageView view, vk::ImageLayout layout) {
 	TexMt::ForbidOnTranslator("MtPublicarLayout");
 	if (m_mt_vistas == nullptr) return;

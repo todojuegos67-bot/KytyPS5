@@ -134,6 +134,9 @@ public:
 	// Fase serial (donde la draw en orden hace image.Transit para este uso): publica el layout real que deja, para que
 	// la siguiente prediccion acierte. Sin efecto con KYTY_MT=0.
 	void MtPublicarLayout(ImageId id, const ImageDesc& desc, vk::ImageView view, vk::ImageLayout layout);
+	// (mt paso 5b.3, hilo de render, antes del Find* de un acierto) ¿Ese Find* escribe el contenido de la imagen (subida,
+	// limpieza DCC/HTile pendiente, huecos)? Conservador. Si es true y la draw no es la primera de su segmento: descarte.
+	[[nodiscard]] bool MtEscribeAlMaterializar(ImageId id, const ImageDesc& desc);
 	// Contadores: borrados aplazados por secciones abiertas, tabla llena.
 	[[nodiscard]] uint64_t MtVistasAplazadas() const;
 	// Sube con todo cambio del conjunto o la identidad de las imagenes registradas (ver ImageMtEpoch en el .cpp).
