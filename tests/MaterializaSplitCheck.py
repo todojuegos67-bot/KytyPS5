@@ -25,7 +25,10 @@ inv = [
   "	const auto rendering =\n	    AcquireRenderTargets(buffer, state.color_info, state.color_count, state.depth_info,\n	                         bindings.pixel);"),
  ("	m.pipeline = &pipeline;\n", ""),
  ("	int& flip_slot = m.flip_slot;\n", "	int flip_slot = -1;\n"),
- ("	bool& record_draw = m.record_draw;\n", "	bool record_draw = false;\n")]
+ ("	bool& record_draw = m.record_draw;\n", "	bool record_draw = false;\n"),
+ # (pg5, I1) el EXIT_IF de los argumentos indirectos no salta con el modo activo (ObtainBuffer da nulo si pide grabar)
+ ("			EXIT_IF(!::Libs::Graphics::Mt::Prohibido::Activo() && gpu_args.first == nullptr); // (mt §24, pg5: nulo si pidio grabar)\n",
+  "			EXIT_IF(gpu_args.first == nullptr);\n")]
 for a, b in inv:
     assert mb.count(a) >= 1, a[:50]; mb = mb.replace(a, b)
 rec = "	LiveCounters::ScopedUs timed(LiveCounters::DrawUs);\n" + mb + gb + "	return true;\n"

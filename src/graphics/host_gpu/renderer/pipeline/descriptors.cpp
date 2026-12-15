@@ -172,6 +172,7 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	}
 	auto [buffer, offset] = context.GetBufferCache().ObtainBuffer(address, size, resource.written,
 	                                                              resource.formatted, id);
+	if (buffer == nullptr && ::Libs::Graphics::Mt::Prohibido::Activo()) return {}; // (mt §24, pg5: ObtainBuffer pidio grabar; sin efectos)
 	const auto aligned_offset = offset - offset % alignment;
 	const auto adjustment     = offset - aligned_offset;
 	const auto max_range      = graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
@@ -2979,6 +2980,99 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			    nullptr);
 			vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout, 0, 1, &set,
 			                             0, nullptr);
+		}
+	}
+}
+
+// (pg5) GetImage toca la LRU (TouchImage): con el modo activo (prevalidacion), TryGetImage, sin efectos.
+static Image& ImagenCommitMt(TextureCache& cache, ImageId id) {
+	if (::Libs::Graphics::Mt::Prohibido::Activo()) {
+		Image* image = cache.TryGetImage(id);
+		EXIT_IF(image == nullptr);
+		return *image;
+	}
+	return cache.GetImage(id);
+}
+
+// (mt PROHIBIDO GRABAR, pg5, docs §25 B2) Los Transit de TEXTURAS de CommitBindings, sin el resto de CommitBindings: la
+// fase en orden MT los hace al materializar una draw (modo apagado: la misma llamada que la serie, con todos sus efectos
+// sin comando) porque la grabacion T del secundario no transita; y la prevalidacion los consulta con el modo activo (Transit
+// solo pregunta). El bloque es COPIA LITERAL del de CommitBindings (tests/TexturasCommitCheck.py lo compara). `apunta`:
+// binding.layout como CommitBindings (falso al prevalidar: sin efectos). Nadie lo llama con KYTY_MT=0.
+void RenderExecutor::TransitaTexturasCommit(vk::CommandBuffer vk_buffer, vk::PipelineBindPoint pipeline_bind_point,
+                                            std::span<PreparedBindings* const> prepared_bindings, bool apunta) {
+	const TransitGroup transit_group;
+	for (auto* prepared: prepared_bindings) {
+		const auto& program     = *prepared->runtime->program;
+		auto&       descriptors = *prepared;
+		if (descriptors.gds.buffer != nullptr && ::Libs::Graphics::Mt::Prohibido::Necesita(::Libs::Graphics::Mt::Prohibido::Punto::Barrera))
+			return; // (la barrera de GDS de CommitBindings; con el modo apagado la pone CommitBindings, no esto)
+		for (uint32_t i = 0; i < program.info.images.size(); i++) {
+			auto& image   = ImagenCommitMt(m_context.GetTextureCache(), descriptors.images[i].image_id);
+			auto& binding = descriptors.images[i];
+			const auto&                 view = binding.desc.view_info;
+			const ImageSubresourceRange range {view.base_level, view.level_count, view.base_layer,
+			                                   view.layer_count};
+			const bool storage = binding.desc.type == TextureCache::BindingType::Storage;
+			if (image.info.data.Empty()) {
+				image.Transit(vk::ImageLayout::eGeneral,
+				              storage ? vk::AccessFlagBits2::eShaderRead |
+				                            vk::AccessFlagBits2::eShaderWrite
+				                      : vk::AccessFlagBits2::eShaderRead,
+				              range, vk_buffer);
+			} else if (image.binding.is_target) {
+				const auto layout = image.binding.attachment_layout;
+				EXIT_IF(layout == vk::ImageLayout::eUndefined);
+				if (image.info.IsDepth()) {
+					const auto host_view =
+					    std::ranges::find(image.views, binding.image_view, &CachedImageView::view);
+					EXIT_IF(storage || host_view == image.views.end());
+					const auto aspect = host_view->info.aspect;
+					const bool depth_feedback =
+					    layout == vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT &&
+					    program.stage == ShaderType::Pixel;
+					const bool general = layout == vk::ImageLayout::eGeneral;
+					const bool depth_read =
+					    general || depth_feedback || layout == vk::ImageLayout::eDepthReadOnlyOptimal ||
+					    layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
+					    layout == vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal;
+					const bool stencil_read =
+					    general || layout == vk::ImageLayout::eStencilReadOnlyOptimal ||
+					    layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
+					    layout == vk::ImageLayout::eDepthAttachmentStencilReadOnlyOptimal;
+					if ((aspect & vk::ImageAspectFlagBits::eDepth && !depth_read) ||
+					    (aspect & vk::ImageAspectFlagBits::eStencil && !stencil_read)) {
+						EXIT("sampling a writable depth/stencil attachment aspect\n");
+					}
+				}
+				image.Transit(layout,
+				              image.binding.attachment_access | vk::AccessFlagBits2::eShaderRead |
+				                  (image.binding.shader_write ? vk::AccessFlagBits2::eShaderWrite
+				                                              : vk::AccessFlags2 {}),
+				              {}, vk_buffer);
+			} else if (image.binding.force_general && !image.info.IsDepth()) {
+				const vk::AccessFlags2 storage_access = image.binding.shader_write
+				                                            ? vk::AccessFlagBits2::eShaderWrite
+				                                            : vk::AccessFlags2 {};
+				// (velas-amd) A draw's shader reads the image it writes (the deferred decals' G-buffer): ordered after
+				// the last draw's write with KYTY_DRAW_READ_AFTER_WRITE (Image::GetBarriers). A dispatch is ordered by
+				// the game's own barriers.
+				const bool read_after_write =
+				    image.binding.shader_write && pipeline_bind_point == vk::PipelineBindPoint::eGraphics;
+				if (read_after_write) Image::SetDrawReadAfterWrite(true);
+				image.Transit(vk::ImageLayout::eGeneral,
+				              vk::AccessFlagBits2::eShaderRead | storage_access, {}, vk_buffer);
+				if (read_after_write) Image::SetDrawReadAfterWrite(false);
+			} else if (storage) {
+				image.Transit(vk::ImageLayout::eGeneral,
+				              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
+				              range, vk_buffer);
+			} else {
+				image.Transit(image.info.IsDepth() ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+				                                   : vk::ImageLayout::eShaderReadOnlyOptimal,
+				              vk::AccessFlagBits2::eShaderRead, range, vk_buffer);
+			}
+			if (apunta) binding.layout = image.backing.state.layout;
 		}
 	}
 }

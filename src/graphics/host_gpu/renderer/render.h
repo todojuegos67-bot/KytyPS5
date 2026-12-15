@@ -360,6 +360,9 @@ public:
 	void CommitBindings(CommandBuffer& buffer, vk::PipelineBindPoint pipeline_bind_point,
 	                    const PipelineCache::Pipeline&     pipeline,
 	                    std::span<PreparedBindings* const> bindings, bool compute_chain = false);
+	// (mt PROHIBIDO GRABAR, pg5) Solo los Transit de texturas de CommitBindings (copia literal; descriptors.cpp).
+	void TransitaTexturasCommit(vk::CommandBuffer vk_buffer, vk::PipelineBindPoint pipeline_bind_point,
+	                            std::span<PreparedBindings* const> prepared_bindings, bool apunta);
 
 	// (desc-mt, KYTY_CACHE_MT; descriptors.cpp) Descriptores por draw desde CUALQUIER hilo, solo aciertos: no crean nada,
 	// no tocan estado (ni LRU, ni BindImage, ni subidas). true = `out` es exactamente lo que la via normal

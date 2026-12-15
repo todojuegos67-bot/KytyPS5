@@ -20,7 +20,7 @@
 //          termina (m.termina): el SEGMENTO ENTERO va a serie ANTES de materializar nada (el secundario se suelta);
 //       2. SeDescartaria (sin efectos salvo la promocion): descartado -> serie, tampoco se materializa nada;
 //       3. CompruebaUnion (I-a, I-b: prevalidado, I-c) y, KYTY_MT_VERIFICA=0: P::Materializa de cada draw en orden (las
-//          transiciones de AcquireRenderTargets; no graba nada, lo aseguro 1) y GrabacionKyty::Ejecuta (EndRendering,
+//          transiciones de AcquireRenderTargets y de texturas de CommitBindings; no graba nada, lo aseguro 1) y GrabacionKyty::Ejecuta (EndRendering,
 //          efectos en orden, Execute, valla, Invalidate, reanudacion; sin transiciones). Si la materializacion real
 //          termina una draw (incoherente con 1: Viola, el emulador sale) las ya materializadas se graban en serie
 //          (P::GrabaMaterializada) y el resto va por Serie: nunca se materializa dos veces;
@@ -53,8 +53,12 @@
 //   void Informa(const char* linea);         // una linea [mt-verifica] (el emulador: printf)
 //   void Viola(GrabacionKyty::FalloUnion);  // I-a/I-b/I-c incumplida: el emulador sale (EXIT); la prueba lo cuenta
 //   (PROHIBIDO GRABAR)
-//   void Prevalida(const Elemento&, size_t elem, Prevalidacion&);  // M, dentro de un Prohibido::Ambito: SIN efectos
-//   bool Materializa(const Elemento&, size_t elem);                // M: MaterializaDraw real; true = m.termina
+//   void Prevalida(const Elemento&, size_t elem, Prevalidacion&);  // M, dentro de un Prohibido::Ambito: SIN efectos.
+//        Una CONSULTA PROPIA (Kyty: mt/prevalidaKyty.h), NUNCA MaterializaDraw: ObservaDraw/FrameGen, capturas, la espera
+//        del pipeline asincrono y RnEscenaIniciar pasan UNA vez por draw, al materializar.
+//   bool Materializa(const Elemento&, size_t elem);                // M: MaterializaDraw real y, si no termina, los Transit
+//        de texturas de CommitBindings (RenderExecutor::TransitaTexturasCommit, apunta = true; el secundario no
+//        transita); modo apagado; true = m.termina
 //   void GrabaMaterializada(const Elemento&, size_t elem);         // M: GrabaDraw de una ya materializada (incoherencia)
 #include "graphics/guest_gpu/mt/enganche.h"
 #include "graphics/guest_gpu/mt/grabacionKyty.h"
@@ -258,7 +262,7 @@ public:
 				for (const size_t d: it.draws) SerieMedida((*m_e)[d]);
 				continue;
 			}
-			// 3. Materializar en orden (transiciones de AcquireRenderTargets: ninguna graba, lo aseguro la prevalidacion).
+			// 3. Materializar en orden (transiciones de AcquireRenderTargets y de texturas: ninguna graba, lo aseguro la prevalidacion).
 			size_t hechas = 0;
 			bool   termino = false;
 			const size_t tope = m_ctl.particion_mala ? (it.draws.size() + 1) / 2 : it.draws.size();

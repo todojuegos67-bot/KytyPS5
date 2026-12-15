@@ -1239,6 +1239,7 @@ static PreparedVertexBuffers AcquireVertexBuffers(CommandBuffer&               b
 		}
 		range.acquired_end = range.base_address + size;
 		range.binding      = cache.ObtainBuffer(range.base_address, size, false);
+		if (range.binding.first == nullptr && ::Libs::Graphics::Mt::Prohibido::Activo()) continue; // (mt §24, pg5: ObtainBuffer pidio grabar)
 		SetVulkanObjectNameF(
 		    buffer.GetContext().GetGraphics().device, range.binding.first->Handle(),
 		    "Kyty.VertexBufferRange[guest=0x{:016x} size=0x{:x}]", range.base_address, size);
@@ -1379,6 +1380,7 @@ static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffe
 	} else {
 		auto [buffer_ptr, offset] =
 		    buffer.GetContext().GetBufferCache().ObtainBuffer(source.address, source.size, false);
+		if (buffer_ptr == nullptr && ::Libs::Graphics::Mt::Prohibido::Activo()) return prepared; // (mt §24, pg5: ObtainBuffer pidio grabar)
 		prepared.buffer = buffer_ptr->Handle();
 		prepared.offset = offset;
 	}
@@ -1961,7 +1963,7 @@ void RenderExecutor::MaterializaDraw(uint64_t submit_id, CommandBuffer& buffer, 
 			const uint64_t size = emit.indexed ? sizeof(vk::DrawIndexedIndirectCommand) : sizeof(vk::DrawIndirectCommand);
 			gpu_args = buffer_cache.ObtainBuffer(
 			    emit.gpu_args, uint64_t {emit.gpu_args_count - 1u} * emit.gpu_args_stride + size, false);
-			EXIT_IF(gpu_args.first == nullptr);
+			EXIT_IF(!::Libs::Graphics::Mt::Prohibido::Activo() && gpu_args.first == nullptr); // (mt §24, pg5: nulo si pidio grabar)
 		}
 	};
 	acquire_buffers();

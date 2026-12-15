@@ -554,6 +554,9 @@ struct Opciones {
 	// estado (la prevalidacion transita de verdad), una particion mal hecha (media materializada y luego todo a serie),
 	// sin la regla de recursos repetidos.
 	bool punto_sin_comprobar = false, consulta_cambia = false, particion_mala = false, sin_repetidos = false;
+	// (pg5) B1: prevalidar pasando por MaterializaDraw (ObservaDraw dos veces, espera del asincrono al prevalidar);
+	// B2: materializar sin las transiciones de texturas de CommitBindings (el estado de imagen acaba distinto).
+	bool prevalida_por_materializa = false, materializa_sin_texturas = false;
 };
 // (5c) Un elemento de la DCB: una draw (`i`: indice en draws) o un elemento "en orden" (etiqueta, espera: `i` su numero).
 struct ElemD {
@@ -593,7 +596,16 @@ struct DrawD {
 	// comandos, pero la siguiente draw que lo lea lo sube).
 	bool     termina = false, ev_flush = false, ev_endrend = false;
 	uint32_t ev_subida = 0, ev_transit = 0, invalida = 0;
+	bool     asincrono = false; // (pg5, B1) su pipeline se compila aparte: MaterializaDraw ESPERA (efecto que no puede
+	                            // pasar en la prevalidacion)
 };
+// (pg5, B1) Efectos de MaterializaDraw que no son comandos ni estado de imagen/bufer: ObservaDraw / ganchos de FrameGen,
+// CaptureFrameDraw / CaptureXprTargets, RnEscenaIniciar (por draw, exactamente UNA vez) y la espera del pipeline asincrono.
+struct EfectosM {
+	std::vector<uint32_t> observa;
+	uint64_t              esperas = 0;
+};
+thread_local EfectosM* t_ef = nullptr; // (solo la serie de verdad: A y el primario de B; R y el verificador no)
 
 struct Mundo {
 	std::array<bool, NImg + 1>                             general {};
@@ -775,7 +787,8 @@ struct Generador {
 	Mundo&          w;
 	DrawD           pase;
 	bool            hay = false;
-	Generador(uint64_t s, Mundo& m): r(s), w(m) {}
+	bool            repetidos = false; // (control M1: mas invalidaciones, para que la regla de repetidos se note siempre)
+	Generador(uint64_t s, Mundo& m, bool rep = false): r(s), w(m), repetidos(rep) {}
 	uint32_t U(uint32_t n) { return static_cast<uint32_t>(r() % n); }
 	bool     P(uint32_t pct) { return U(100) < pct; }
 	void NuevoPase() {
@@ -871,7 +884,8 @@ struct Generador {
 		d.ev_endrend = U(120) == 0;
 		if (U(120) == 0) d.ev_subida = 1 + U(NBufer);
 		if (U(120) == 0) d.ev_transit = 1 + U(NImg);
-		if (U(6) == 0) d.invalida = 1 + U(NBufer);
+		if (U(repetidos ? 2 : 6) == 0) d.invalida = 1 + U(NBufer);
+		d.asincrono = U(40) == 0;
 		return d;
 	}
 };
@@ -887,7 +901,14 @@ struct Img {
 	vk::ImageLayout  layout = vk::ImageLayout::eUndefined;
 	vk::AccessFlags2 access {};
 	uint64_t         vista = 0;
+	// (pg5, B2) Efectos de Image::Transit que NO graban y se hacen en cada llamada (modo apagado), haya barrera o no:
+	// LaneSync::Note, M7 PushSharedState, transit_writes (aqui: cuenta de llamadas y huella de lo pedido); P7 (primer uso
+	// de una imagen sin definir que lee).
+	uint64_t llamadas = 0, huella = 0, p7 = 0;
 	void Transit(vk::ImageLayout l, vk::AccessFlags2 a, const CommandBuffer& cb) { // [M7] image.cpp
+		++llamadas;
+		huella = Mezcla(huella, (static_cast<uint64_t>(l) << 40) ^ static_cast<uint64_t>(static_cast<VkAccessFlags2>(a)));
+		if (layout == vk::ImageLayout::eUndefined && (a & vk::AccessFlagBits2::eShaderRead)) ++p7;
 		if (layout == l && access == a) return;
 		cb.EndRendering();
 		vk::ImageMemoryBarrier2 b {};
@@ -934,7 +955,9 @@ struct EstadoM {
 	}
 	[[nodiscard]] bool operator==(const EstadoM& o) const {
 		for (size_t i = 0; i < imgs.size(); ++i)
-			if (imgs[i].layout != o.imgs[i].layout || imgs[i].access != o.imgs[i].access) return false;
+			if (imgs[i].layout != o.imgs[i].layout || imgs[i].access != o.imgs[i].access || imgs[i].llamadas != o.imgs[i].llamadas ||
+			    imgs[i].huella != o.imgs[i].huella || imgs[i].p7 != o.imgs[i].p7)
+				return false;
 		return sucio == o.sucio;
 	}
 };
@@ -966,7 +989,11 @@ void BuferesLeidos(const DrawD& d, F&& f) {
 }
 // MaterializaDraw [M6]: lo que la serie hace antes de grabar (eventos forzados del planificador/caches, subidas de buferes
 // sucios, invalidaciones, AcquireRenderTargets). true = termina (no se graba).
-bool MaterializaD(Mundo& w, const DrawD& d, CommandBuffer& cb, EstadoM& e) {
+bool MaterializaD(Mundo& w, const DrawD& d, CommandBuffer& cb, EstadoM& e, uint32_t idx = UINT32_MAX) {
+	if (t_ef != nullptr && idx != UINT32_MAX) { // ObservaDraw/captura/RnEscena (una vez) y espera del asincrono
+		++t_ef->observa[idx];
+		if (d.asincrono) ++t_ef->esperas;
+	}
 	if (d.termina) return true;
 	if (d.ev_flush) Rec(Vk(cb), FLU, {1});
 	if (d.ev_subida != 0) Rec(Vk(cb), SUB, {d.ev_subida - 1});
@@ -982,13 +1009,14 @@ bool MaterializaD(Mundo& w, const DrawD& d, CommandBuffer& cb, EstadoM& e) {
 	TransitsAdjuntos(w, d, [&](uint32_t i, vk::ImageLayout l, vk::AccessFlags2 a) { e.imgs[i].Transit(l, a, cb); });
 	return false;
 }
-void GrabaD(Mundo& w, const DrawD& d, CommandBuffer& cb, std::vector<Img>& imgs, Heap& heap);
-void SerialDraw(Mundo& w, const DrawD& d, CommandBuffer& cb, EstadoM& e, Heap& heap) {
-	if (MaterializaD(w, d, cb, e)) return;
+void GrabaD(Mundo& w, const DrawD& d, CommandBuffer& cb, std::vector<Img>& imgs, Heap& heap, bool texturas = true);
+void SerialDraw(Mundo& w, const DrawD& d, CommandBuffer& cb, EstadoM& e, Heap& heap, uint32_t idx = UINT32_MAX) {
+	if (MaterializaD(w, d, cb, e, idx)) return;
 	GrabaD(w, d, cb, e.imgs, heap);
 }
-// GrabaDraw [M6]: el resto (las transiciones de texturas de CommitBindings van aqui, como en renderDraw.cpp).
-void GrabaD(Mundo& w, const DrawD& d, CommandBuffer& cb, std::vector<Img>& imgs, Heap& heap) {
+// GrabaDraw [M6]: el resto (las transiciones de texturas de CommitBindings van aqui, como en renderDraw.cpp; con
+// `texturas = false` ya las hizo la materializacion MT: RenderExecutor::TransitaTexturasCommit).
+void GrabaD(Mundo& w, const DrawD& d, CommandBuffer& cb, std::vector<Img>& imgs, Heap& heap, bool texturas) {
 	const auto st = EstadoPase(w, d);
 	// PrepareBindingsInto: SRT al anillo del hilo de render (NativeUpload)
 	vk::DescriptorBufferInfo srt {};
@@ -1008,7 +1036,7 @@ void GrabaD(Mundo& w, const DrawD& d, CommandBuffer& cb, std::vector<Img>& imgs,
 		vk_buffer.bindVertexBuffers(0, d.nvb, b.data(), o.data());
 	}
 	// CommitBindings: transiciones de las texturas, push, descriptores
-	TransitsTexturas(w, d, imgs, [&](uint32_t t, vk::ImageLayout l, vk::AccessFlags2 a) { imgs[t].Transit(l, a, cb); });
+	if (texturas) TransitsTexturas(w, d, imgs, [&](uint32_t t, vk::ImageLayout l, vk::AccessFlags2 a) { imgs[t].Transit(l, a, cb); });
 	std::vector<vk::DescriptorBufferInfo> bufs;
 	std::vector<vk::DescriptorImageInfo>  ims;
 	std::vector<vk::WriteDescriptorSet>   esc;
@@ -1156,10 +1184,13 @@ struct Resultado {
 	// draws materializadas 0 o 2+ veces, comandos grabados al materializar una draw prevalidada; e informacion: segmentos a
 	// serie por punto, por recurso repetido y por draw que termina, draws prevalidadas.
 	uint64_t fuera_orden = 0, cambios_prevalida = 0, mat_mal = 0, graba_mat = 0;
+	uint64_t observa_mal = 0, esperas_mal = 0, estado_mal = 0, efectos_prevalida = 0; // (pg5)
 	uint64_t prohibido_seg = 0, repetido_seg = 0, termina_seg = 0, prevalidadas = 0;
 	std::array<uint64_t, 8> puntos {};
 	std::array<uint64_t, static_cast<size_t>(Motivo::Num)> motivos {};
 	void Suma(const Resultado& o) {
+		observa_mal += o.observa_mal, esperas_mal += o.esperas_mal, estado_mal += o.estado_mal;
+		efectos_prevalida += o.efectos_prevalida;
 		fuera_orden += o.fuera_orden, cambios_prevalida += o.cambios_prevalida, mat_mal += o.mat_mal, graba_mat += o.graba_mat;
 		prohibido_seg += o.prohibido_seg, repetido_seg += o.repetido_seg, termina_seg += o.termina_seg;
 		prevalidadas += o.prevalidadas;
@@ -1173,7 +1204,7 @@ struct Resultado {
 	}
 	[[nodiscard]] uint64_t Fallos() const {
 		return dif_seg + barreras_ref + bind_muerto + exec_muerto + dif_firmas + violaciones + verif_dif + cuenta_mal + fuera_orden +
-		       cambios_prevalida + mat_mal + graba_mat;
+		       cambios_prevalida + mat_mal + graba_mat + observa_mal + esperas_mal + estado_mal + efectos_prevalida;
 	}
 };
 
@@ -1205,7 +1236,7 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 		b->*Miembro(TagBufBuf {}) = Hd<vk::Buffer>(IdBufer0 + i);
 		w.buf.push_back(b);
 	}
-	Generador          gen(r(), w);
+	Generador          gen(r(), w, op.sin_repetidos);
 	std::vector<DrawD> draws(n_draws);
 	for (auto& d: draws) d = gen.Draw();
 	res.draws = n_draws;
@@ -1240,16 +1271,20 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 	std::vector<uint8_t> anillo_a(1u << 20), anillo_b(1u << 20), anillo_r(1u << 20);
 	g_d.anillos[IdAnilloRender] = &anillo_a;
 	std::vector<uint64_t> firmas_a, firmas_b, orden_a, orden_b;
+	EfectosM              ef_a, ef_b;
+	ef_a.observa.assign(n_draws, 0), ef_b.observa.assign(n_draws, 0);
+	EstadoM               fin_a;
 	{
 		auto             mem = std::make_unique<CbMem>();
 		CommandBuffer&   cb  = mem->Cb();
 		EstadoM          imgs;
+		t_ef = &ef_a;
 		Heap                  heap {&anillo_a, 0, pool_render()};
 		std::vector<uint64_t> norm;
 		uint64_t              h = 0, pase = 0, limp = 0;
 		for (const auto& el: elems) {
 			if (el.orden) cb.Handle().setLineWidth(static_cast<float>(1000 + el.i));
-			else SerialDraw(w, draws[el.i], cb, imgs, heap);
+			else SerialDraw(w, draws[el.i], cb, imgs, heap, el.i);
 			norm.clear();
 			Normaliza(mem->c.t, norm, true);
 			Firmas(norm, firmas_a, h, pase, limp);
@@ -1257,6 +1292,8 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 			mem->c.t.clear();
 		}
 		cb.EndRendering();
+		t_ef  = nullptr;
+		fin_a = imgs;
 	}
 
 	// ---------- B: el camino entero de un trozo con el codigo real: Orquestador (mt/orquestador.h) + BackendMt
@@ -1429,7 +1466,7 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 		// Un elemento por el camino de siempre (la serie de la prueba) en el primario.
 		void Serie(const ElemD& el) {
 			if (el.orden) prim->Handle().setLineWidth(static_cast<float>(1000 + el.i)); // (marca de un elemento en orden)
-			else ++(*mat)[el.i], SerialDraw(*w, (*draws)[el.i], *prim, *imgs_b, *heap_b);
+			else ++(*mat)[el.i], SerialDraw(*w, (*draws)[el.i], *prim, *imgs_b, *heap_b, el.i);
 			vacia();
 		}
 		// ---- PROHIBIDO GRABAR
@@ -1442,10 +1479,17 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 			const size_t  t0     = traza_p->t.size();
 			const uint64_t cab0  = heap_b->cabeza;
 			const bool     pase0 = prim->IsRendering();
+			const uint32_t obs0  = t_ef->observa[el.i];
+			const uint64_t esp0  = t_ef->esperas;
 			++res->prevalidadas;
+			if (op->prevalida_por_materializa) { // (control B1: lo que MaterializaDraw haria ademas de consultar)
+				++t_ef->observa[el.i];
+				if (d.asincrono) ++t_ef->esperas;
+			}
 			PrevalidaImpl(d, pv);
 			if (!(antes == *imgs_b) || traza_p->t.size() != t0 || heap_b->cabeza != cab0 || prim->IsRendering() != pase0)
 				++res->cambios_prevalida;
+			if (t_ef->observa[el.i] != obs0 || t_ef->esperas != esp0) ++res->efectos_prevalida; // (B1)
 		}
 		void PrevalidaImpl(const DrawD& d, Mt::BackendMt::Prevalidacion& pv) {
 			namespace P = Mt::Prohibido;
@@ -1494,12 +1538,18 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 		bool Materializa(const ElemD& el, size_t) {
 			++(*mat)[el.i];
 			const size_t t0 = traza_p->t.size();
-			const bool   t  = MaterializaD(*w, (*draws)[el.i], *prim, *imgs_b);
+			const DrawD& d  = (*draws)[el.i];
+			const bool   t  = MaterializaD(*w, d, *prim, *imgs_b, el.i);
+			// (B2) RenderExecutor::TransitaTexturasCommit: los Transit de texturas de CommitBindings, en el primario, la
+			// misma llamada que la serie (modo apagado); prevalidados: ninguno pone barrera.
+			if (!t && !op->materializa_sin_texturas)
+				TransitsTexturas(*w, d, imgs_b->imgs,
+				                 [&](uint32_t i, vk::ImageLayout l, vk::AccessFlags2 a) { imgs_b->imgs[i].Transit(l, a, *prim); });
 			if (traza_p->t.size() != t0) ++res->graba_mat; // (prevalidada: no podia grabar nada)
 			return t;
 		}
 		void GrabaMaterializada(const ElemD& el, size_t) {
-			GrabaD(*w, (*draws)[el.i], *prim, imgs_b->imgs, *heap_b);
+			GrabaD(*w, (*draws)[el.i], *prim, imgs_b->imgs, *heap_b, op->materializa_sin_texturas);
 			vacia();
 		}
 		[[nodiscard]] std::unique_lock<std::mutex> AmbitoUnion() { return std::unique_lock<std::mutex>(w->render); }
@@ -1601,6 +1651,7 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 	         &anillo_r, &norm_s, &norm_r, &tick, retraso, vacia, &res, {}, {}};
 	auto& g = Mt::Enganche::G();
 	g     = Mt::Enganche::Estado {g.cfg};
+	t_ef  = &ef_b; // (el hilo de render: la serie, la prevalidacion y la materializacion de B)
 	std::thread rot;
 	{
 		Mt::Config cfg;
@@ -1684,7 +1735,11 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 	if (std::getenv("ENLACE_LOG") != nullptr) Mt::Enganche::Log(true);
 	prim.EndRendering();
 	vacia();
+	t_ef            = nullptr;
 	res.fuera_orden = FueraDeOrden(orden_a, orden_b);
+	for (const auto o: ef_b.observa) res.observa_mal += o != 1; // (B1: ObservaDraw y demas, una vez por draw)
+	res.esperas_mal = ef_a.esperas != ef_b.esperas;
+	res.estado_mal  = !(fin_a == imgs_b); // (B2: layout, acceso, LaneSync/M7/transit_writes y P7 iguales a la serie)
 	if (res.fuera_orden != 0 && std::getenv("ENLACE_DBG") != nullptr) {
 		size_t k = 0;
 		while (k < orden_a.size() && k < orden_b.size() && orden_a[k] == orden_b[k]) ++k;
@@ -1732,9 +1787,12 @@ void Imprime(const char* t, const Resultado& r, double s) {
 	std::printf("  (prohibido grabar) fuera de orden %" PRIu64 ", cambios de estado al prevalidar %" PRIu64
 	            ", materializadas 0 o 2+ veces %" PRIu64 ", comandos al materializar %" PRIu64 "; prevalidadas %" PRIu64
 	            ", segmentos a serie: por punto %" PRIu64 " (barrera %" PRIu64 ", EndRendering %" PRIu64 ", subida %" PRIu64
-	            ", Flush %" PRIu64 "), por recurso repetido %" PRIu64 ", por draw que termina %" PRIu64 "\n  cortes:",
+	            ", Flush %" PRIu64 "), por recurso repetido %" PRIu64 ", por draw que termina %" PRIu64 "\n",
 	            r.fuera_orden, r.cambios_prevalida, r.mat_mal, r.graba_mat, r.prevalidadas, r.prohibido_seg, r.puntos[0],
 	            r.puntos[1], r.puntos[2], r.puntos[4], r.repetido_seg, r.termina_seg);
+	std::printf("  (pg5) ObservaDraw/capturas != 1 vez %" PRIu64 ", esperas distintas %" PRIu64 ", efectos en la prevalidacion %" PRIu64
+	            ", estado de imagen final distinto de la serie %" PRIu64 "\n  cortes:",
+	            r.observa_mal, r.esperas_mal, r.efectos_prevalida, r.estado_mal);
 	for (size_t i = 1; i < r.motivos.size(); ++i)
 		if (r.motivos[i] != 0) std::printf(" [%s] %" PRIu64, Mt::Trad::Nombre(static_cast<Motivo>(i)), r.motivos[i]);
 	std::printf("\n");
@@ -1815,6 +1873,8 @@ int main(int argc, char** argv) {
 	    {"control prohibido: una consulta que cambia estado (transita al prevalidar)", {.consulta_cambia = true}},
 	    {"control prohibido: particion mal hecha (media materializada y luego todo a serie)", {.particion_mala = true}},
 	    {"control prohibido: sin la regla de recursos repetidos", {.sin_repetidos = true}},
+	    {"control pg5 B1: prevalidar pasando por MaterializaDraw", {.prevalida_por_materializa = true}},
+	    {"control pg5 B2: materializar sin los Transit de texturas de CommitBindings", {.materializa_sin_texturas = true}},
 	    {"control 5c: Seccion del trozo cerrada antes de la union (I-c)", {.seccion_cerrada = true}},
 	    {"control 5c: el verificador con un traductor que graba otro dato", {.verifica = true, .control_t_dato = true}},
 	    {"control 5c: el verificador con un gancho/efecto distinto", {.verifica = true, .control_ganchos = true}}};

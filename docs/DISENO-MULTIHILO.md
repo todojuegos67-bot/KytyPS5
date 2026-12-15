@@ -690,3 +690,31 @@ BeginGuestReadback) OK; ProhibidoGrabarTexCheck OK (29 funciones, 34 guardias, 0
 Los otros 32 tests/*.cpp necesitan el emulador entero (no compilan solos aqui; no cambian con esto).
 Sintaxis (clang, 18 TU tocados o que incluyen lo tocado): mismos errores de entorno que 81b9911b3 (texto igual salvo numero
 de linea).
+
+## 26. Revision de PG-4 (15/12, pg5): B1, B2, I1, I2, M1
+
+- **B1**: la prevalidacion NO pasa por MaterializaDraw (ObservaDraw/ganchos de FrameGen, CaptureFrameDraw/CaptureXprTargets,
+  espera del pipeline asincrono, RnEscenaIniciar pasarian dos veces o antes de tiempo). Consulta propia:
+  `mt/prevalidaKyty.h` (`PrevalidaKyty::Prevalida`): `termina_previsto` (sin esperar), ObtainBuffer con el modo activo (la
+  consulta pura de PG-3: LookupBufferMh/sellos), `Image::TransitProhibida` de cada adjunto con el layout y el acceso del
+  plan, y los Transit de texturas con el modo activo (`TransitaTexturasCommit(..., apunta = false)`; sin LRU: TryGetImage).
+  Conservador: textura que es adjunto de la draw o con `binding.is_target` -> Necesita(Otro) (depende de lo que deje
+  AcquireRenderTargets de esa draw). Exige estar dentro de un Ambito (EXIT si no). El backend Kyty aun no existe: nadie lo
+  llama todavia.
+- **B2**: `RenderExecutor::TransitaTexturasCommit` (descriptors.cpp) = los Transit de texturas de CommitBindings, COPIA
+  LITERAL con una sustitucion (GetImage -> ImagenCommitMt: TryGetImage con el modo activo); `tests/TexturasCommitCheck.py`
+  la compara con CommitBindings (OK; 2 controles detectados). P::Materializa = MaterializaDraw + esto (apunta = true, modo
+  apagado): los efectos sin comando de cada Transit (P7, LaneSync::Note, M7, transit_writes) pasan UNA vez, como en serie.
+- **I1**: ObtainBuffer da nulo con el modo activo si pide grabar: renderDraw.cpp (rango de vertices: `continue`, IB:
+  `return prepared`, argumentos indirectos: `EXIT_IF(!Activo() && ...)`) y descriptors.cpp (bufer de almacenamiento:
+  `return {}`). Map/Copy/WaitPendingOperations: sus llamantes de bufferCache.cpp tienen la guardia de PG-3 como primera
+  sentencia (no llegan con el modo activo); Copy en renderDraw/NativeUpload ya salian (§25). MaterializaSplitCheck ajustado
+  (una sustitucion listada): True.
+- **I2**: CompruebaUnion(u, true) va antes de SeDescartaria y de materializar (backendMt.h) y Ejecuta la repite al entrar.
+- **M1**: el control "sin regla de repetidos" genera mas invalidaciones (1 de cada 2 draws): detectado siempre, tambien con
+  TSan.
+- Prueba de enlace: modelo de los efectos de MaterializaDraw (ObservaDraw/capturas/RnEscena por draw y espera del
+  asincrono) y de los efectos sin comando de Transit (llamadas, huella de lo pedido, P7) por imagen. Se exige: ObservaDraw
+  exactamente 1 vez por draw, 0 efectos durante la prevalidacion, mismas esperas que la serie, y el estado de imagen FINAL
+  (layout, acceso, efectos de Transit) igual al de la serie entera. Controles nuevos: prevalidar pasando por MaterializaDraw
+  (B1) y materializar sin los Transit de texturas (B2): detectados.
