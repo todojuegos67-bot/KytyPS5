@@ -191,7 +191,8 @@ static void vs_check(const HW::VertexShaderInfo& vs, const HW::ShaderRegisters& 
 }
 
 static void ps_check(const HW::PsStageRegisters& ps, const HW::ShaderRegisters& sh) {
-	if (sh.target_output_mode[0] != 0 && sh.target_output_mode[0] != 2 &&
+	if (sh.target_output_mode[0] != 0 && sh.target_output_mode[0] != 1 &&
+	    sh.target_output_mode[0] != 2 && sh.target_output_mode[0] != 3 &&
 	    sh.target_output_mode[0] != 4 && sh.target_output_mode[0] != 5 &&
 	    sh.target_output_mode[0] != 7 && sh.target_output_mode[0] != 9) {
 		EXIT("Not implemented (sh.target_output_mode[0] != 0 && sh.target_output_mode[0] != 2 && "
