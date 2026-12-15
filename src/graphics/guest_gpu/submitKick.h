@@ -32,6 +32,12 @@ inline uint32_t Every() {
 	return every;
 }
 
+// Donde se permite: hilo de graficos, sin hilo async configurado (planificador compartido sin el
+// mutex) y sin KYTY_DRAW_PIPE.
+inline bool Allowed(bool gpu_thread, bool async_thread, bool async_configured, bool draw_pipe) {
+	return gpu_thread && !async_thread && !async_configured && !draw_pipe;
+}
+
 struct State {
 	uint32_t since = 0;
 };
