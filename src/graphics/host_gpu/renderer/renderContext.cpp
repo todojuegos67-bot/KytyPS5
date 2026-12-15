@@ -472,13 +472,15 @@ void RenderContext::TexOffloadRestore(uint64_t vaddr, uint64_t size, TexOffload:
 	if (!TexOffload::Overlaps(vaddr, size)) {
 		return;
 	}
-	if (GuestGpu::IsGpuThread() || HoldsRenderer()) {
+	// An off-lock command-processor window first (a read delegate, possibly the GPU thread itself: g_gpu_thread is
+	// set for both command processors): the renderer back for the restore, as HandleFault does. Recording without
+	// it would share the scheduler's command buffer with the other command processor (KYTY_ASYNC_THREAD).
+	if (RendererReleased()) {
+		const ReacquireScope reacquire(*this);
 		m_texture_cache.OffloadRestoreRange(vaddr, size, kind);
 		return;
 	}
-	if (RendererReleased()) {
-		// An off-lock command-processor window: the renderer back for the restore, as HandleFault does.
-		const ReacquireScope reacquire(*this);
+	if (GuestGpu::IsGpuThread() || HoldsRenderer()) {
 		m_texture_cache.OffloadRestoreRange(vaddr, size, kind);
 		return;
 	}

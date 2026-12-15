@@ -161,6 +161,37 @@ struct Sim {
 	void worker_waits_readers() { wait[W][S] = wait[W][D] = wait[W][G] = true; CheckWaits("ciclo de espera con el trabajador (lectores)"); wait[W][S] = wait[W][D] = wait[W][G] = false; }
 	void gpu_waits_entry_mutex() { wait[G][W] = true; CheckWaits("ciclo de espera con el trabajador (mutex)"); wait[G][W] = false; }
 	void gpu_waits_helpers() { wait[G][H] = true; CheckWaits("ciclo de espera con ayudantes"); wait[G][H] = false; }
+	// Dos procesadores de comandos (CP 0 grafico, CP 1 async: KYTY_ASYNC_THREAD) que se pasan el renderizador; los
+	// dos son "hilo de la GPU" (g_gpu_thread). Uno con el renderizador soltado (ventana fuera de cerrojo) puede
+	// pedir una vuelta. Grabar en el cmdbuf del planificador sin tener el renderizador = grabacion concurrente si
+	// el otro CP lo tiene.
+	int  renderer_owner = 0;           // -1 libre, 0 o 1
+	bool released[2]    = {false, false};
+	void cp_record(int cp, const char* what) { if (renderer_owner != cp) VIOL(what); }
+	void cp_restore_request(int cp, Img& im) {
+		// TexOffloadRestore desde el CP `cp`, que tiene el renderizador soltado (released) o no
+		bool is_gpu_thread = true, holds = renderer_owner == cp;
+#ifdef OLD_CP_ORDER
+		if (is_gpu_thread || holds) { cp_record(cp, "grabacion concurrente: vuelta sin el renderizador (CP soltado)"); restore_range(im, 0, true); return; }
+		if (released[cp]) { int prev = renderer_owner; renderer_owner = cp; cp_record(cp, "x"); restore_range(im, 0, true); renderer_owner = prev; return; }
+#else
+		if (released[cp]) { // ReacquireScope: espera a que el otro CP lo suelte y lo toma
+			int prev = renderer_owner; renderer_owner = cp; cp_record(cp, "grabacion concurrente (ReacquireScope)");
+			restore_range(im, 0, true); renderer_owner = prev; return; }
+		if (is_gpu_thread || holds) { cp_record(cp, "grabacion concurrente: vuelta sin el renderizador (CP soltado)"); restore_range(im, 0, true); return; }
+#endif
+	}
+	void cp_step(Img& im) {
+		u64 k = R(4);
+		if (k == 0) { // el CP dueno suelta el renderizador (ventana fuera de cerrojo) y el otro lo toma
+			int o = renderer_owner; if (o >= 0) { released[o] = true; renderer_owner = 1 - o; released[1 - o] = false; }
+		} else if (k == 1) { // un CP graba un draw/dispatch: solo el dueno
+			cp_record(renderer_owner, "grabacion sin dueno");
+		} else { // un CP en su ventana soltada toca una textura soltada (fallo o lectura del respaldo)
+			int cp = released[0] ? 0 : released[1] ? 1 : -1;
+			if (cp >= 0 && (entries.count(im.id) || restoring.count(im.id))) cp_restore_request(cp, im);
+		}
+	}
 	std::deque<u64> cancelled; std::vector<Entry*> orphans; bool e_flipped = false; u64 e_old = 0;
 	void delete_if_orphan(Entry*) {}
 	u64 last_front = 0, stuck = 0;
@@ -246,6 +277,11 @@ struct Sim {
 			} else { // recorrido SRT con puntero guardado (GuestPageReadCache) durante varios pasos
 				walkers.push_back({im.id, (entries.count(im.id) || restoring.count(im.id)) ? false : true, clean_epoch, R(20)}); active[clean_epoch & 1]++;
 			}
+		}
+		else if (r < 392) { // CP grafico / async alternandose el renderizador
+			Img* pick = &im;
+			if (!entries.empty() && P(.6)) { auto e = entries.begin(); std::advance(e, R(entries.size())); auto f = imgs.find(e->first); if (f != imgs.end()) pick = &f->second; }
+			cp_step(*pick);
 		}
 		else if (r < 395) { // StagePrep (KYTY_STAGE_PREP_PARALLEL) lee esa memoria, a menudo una textura soltada
 			Img* pick = &im;
