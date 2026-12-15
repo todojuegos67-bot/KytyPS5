@@ -300,12 +300,16 @@ struct FuenteSim {
 	}
 	bool   PsActivo() const { return r->ps_valido && (r->ps_salida || r->ps_lado); }
 	Motivo EspecialDestinos(const Extractor::Entrada& e, Extractor::Plan<FuenteSim>& p) const {
-		p.epoca_flips = Flips::Epoca(w->flips);
-		if (err != Error::FlipNoCorta)
-			for (uint32_t i = 0; i < p.num_colores; ++i) {
+		for (bool estable = false; !estable;) { // (como extractorKyty.cpp: misma epoca para todos los destinos)
+			p.epoca_flips = Flips::Epoca(w->flips);
+			estable       = true;
+			for (uint32_t i = 0; i < p.num_colores && estable; ++i) {
 				uint64_t ep = 0;
-				if (Flips::Solapa(p.colores[i].desc.addr, PG, ep, w->flips) || ep != p.epoca_flips) return Motivo::PaseNativo;
+				if (Flips::Solapa(p.colores[i].desc.addr, PG, ep, w->flips) && err != Error::FlipNoCorta)
+					return Motivo::PaseNativo;
+				estable = ep == p.epoca_flips;
 			}
+		}
 		const bool full_screen = !e.indirecta && e.gpu_args == 0 && e.cuenta <= 6 && e.instancias <= 1;
 		if (w->rt_particulas && p.num_colores > 0 && r->blend0 && !(p.con_prof && r->zw) && (p.con_prof && r->zt) &&
 		    !full_screen)
@@ -913,8 +917,15 @@ int main(int argc, char** argv) {
 			            t.diferencias, t.especial_sin_cortar, t.especial_de_mas, t.m_en_t, t.flips, t.descartes_flip,
 			            t.secuencia_dif ? "DISTINTA" : "igual");
 			for (size_t i = 0; i < t.por_motivo.size(); ++i) suma[i] += t.por_motivo[i];
-			ok = ok && t.diferencias == 0 && t.especial_de_mas == 0 && t.m_en_t == 0 && t.secuencia_dif == 0 &&
-		     t.compuestas > draws / 20;
+			const auto exige = [&](bool c, const char* que) {
+				if (!c) std::printf("  FALLA (semilla %" PRIu64 " N=%s): %s\n", s, varios ? "1-8" : "1", que);
+				ok = ok && c;
+			};
+			exige(t.diferencias == 0, "diferencias != 0");
+			exige(t.especial_de_mas == 0, "cortes especiales de mas != 0");
+			exige(t.m_en_t == 0, "M en T != 0");
+			exige(t.secuencia_dif == 0, "secuencia de ganchos distinta");
+			exige(t.compuestas > draws / 20, "pocas compuestas (<5 %)");
 		}
 	std::printf("cortes por motivo (todas las pasadas):");
 	for (size_t i = 1; i < suma.size(); ++i)

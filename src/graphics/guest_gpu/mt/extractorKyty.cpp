@@ -218,12 +218,17 @@ bool Fuente::PsActivo() const {
 //  - particulas RT (BeforeSceneDraw): la condicion de "particula" de frame-gen.cpp con los registros, sin `taken` (una vez
 //    por fotograma: superconjunto); con el censo de depuracion, toda draw de color; con VS fijados: EspecialProgramas.
 Motivo Fuente::EspecialDestinos(const Extractor::Entrada& e, Extractor::Plan<Fuente>& p) const {
-	p.epoca_flips = Flips::Epoca();
-	for (uint32_t i = 0; i < p.num_colores; ++i) {
-		uint64_t   epoca = 0;
-		const auto& data = p.colores[i].desc.info.data;
-		if (Flips::Solapa(data.address, data.size, epoca)) return Motivo::PaseNativo;
-		if (epoca != p.epoca_flips) return Motivo::PaseNativo; // (cambio entre dos lecturas: no se sabe)
+	// (Todos los destinos con la misma epoca: si un flip se publica entre dos lecturas, se vuelve a mirar; nada de cortar
+	// "por si acaso". La M descarta si la epoca del plan ya no es la actual.)
+	for (bool estable = false; !estable;) {
+		p.epoca_flips = Flips::Epoca();
+		estable       = true;
+		for (uint32_t i = 0; i < p.num_colores && estable; ++i) {
+			uint64_t    epoca = 0;
+			const auto& data  = p.colores[i].desc.info.data;
+			if (Flips::Solapa(data.address, data.size, epoca)) return Motivo::PaseNativo;
+			estable = epoca == p.epoca_flips;
+		}
 	}
 	if (modos.rt_particulas && p.num_colores > 0) {
 		if (modos.rt_part_censo) return Motivo::PaseNativo;
