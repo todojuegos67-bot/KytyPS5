@@ -143,3 +143,78 @@ Simulación: `tests/TexMtSim.cpp` (ver DISENO-MULTIHILO §14).
 - `clang++ -std=c++20 -fsyntax-only` de `textureCache.cpp` limpio; los otros TU que incluyen `textureCache.h` dan los
   mismos errores que la base (cabeceras generadas que faltan en Linux).
 - Sin medir en partida: falta que el orquestador lo enganche.
+
+## Prohibido grabar (modo de prevalidación, `mt/prohibidoGrabar.h`)
+
+Durante la prevalidación de un segmento (`Mt::Prohibido::Ambito` en el hilo de render), todo punto de
+`textureCache.cpp` que grabaría en el primario (barrera/`Transit`, `EndRendering`, subida, copia/descarga, `Flush`/espera
+del planificador, limpieza) consulta ANTES de tocar estado y, si el modo está activo, avisa (`Necesita(Punto)`) y sale
+con un valor neutro. El llamante (MaterializaDraw) lo ve con `Ambito::necesita()` / `primero()` y manda el segmento
+entero a serie; la caché queda exactamente como estaba.
+
+Dos capas (todas las líneas añadidas llevan `// [PG]`):
+1. **Entradas con consulta pura** (decide sin efectos si la serie grabaría, antes del primer cambio de estado, incluso
+   antes de `TouchImage`): `PgFindImage`, `PgTexturaLocked`, `PgDccLimpiaLocked`, `PgSucia`, `PgInicializa`.
+   Conservadoras: ante la duda avisan (el segmento va a serie sin necesidad, nunca al revés).
+2. **Hojas que graban**: guardia a la entrada, antes de cualquier efecto. Con la capa 1 correcta no saltan; garantizan
+   0 comandos aunque una consulta fallase.
+
+Inventario (24 sitios directos de grabación + `Image::Transit` + subidas/copias/descargas + caminos de `src/local`):
+
+| Función | Qué graba | Cobertura (punto, valor neutro) |
+|---|---|---|
+| `FindImageImpl` (y `FindImage`, `UseImageMt`, `MaterializeImage`) | `DrainGuestReadback` (espera/copia), alta de imagen (+`InitializeImage`), solapes/uniones (`ResolveOverlap`: `CopyImage`, `ExpandImage`, `ResolveBlockTexelOverlap`, `ResolveDepthOverlap`, `ReplaceBlockClassOverlap`, `CopyImageMip`), liberaciones (`FreeImage`, `tex-dedup-cow`, `FreeGuestAliases`), `ReclaimImageMemory` | `PgFindImage` antes de drenar: lectura pendiente → Flush; imagen nula por crear, sin acierto directo `SameBacking`, formato/recursos distintos, `MemAliasBad`, compartida que se separa, alias de invitado → Subida (conservador). Acierto directo limpio o atajo MT válido → no avisa. `{}` |
+| `GetNullImage` | alta + inicialización | guardia antes de `InsertImage` (Subida, `{}`); además cubierta por `PgFindImage` |
+| `FindTexture` | relleno de huecos dispersos (`SparseRellenar` + subida), limpieza DCC (`PrepareDccClear`), subida (`RefreshImage`, `RefreshTextureLevels`, `SubidaRepartida`), limpieza HTile (`ApplyHtileSampleClear`) | `PgTexturaLocked` antes de `TouchImage`: huecos (conservador) → Subida, DCC pendiente en sus capas → Limpieza, sucia (CPU, «quizá», búfer, stencil) → Subida, HTile pendiente → Limpieza. `vk::ImageView{}` |
+| `FindRenderTarget` | limpieza DCC, subida | `PgDccLimpiaLocked` / `PgSucia` antes de `TouchImage` (Limpieza/Subida, `{}`) |
+| `FindDepthTarget` | subida (`RefreshDepthLayers` / `RefreshImage`) | `PgSucia` antes de `TouchImage` (Subida, `{}`); metadatos HTile solo cambian estado si no avisa |
+| `UpdateImage` | subida | `PgSucia` antes de `TouchImage` (Subida) |
+| `ApplyPendingDccClear` | limpieza DCC | `PgDccLimpiaLocked` (Limpieza, `false`) |
+| `PrepareDccClear` | `ClearImage` por capas | `PgDccLimpiaLocked` = sus mismas condiciones, antes de tocar metadata/registro (Limpieza) |
+| `ApplyHtileSampleClear` | `ClearImage` de profundidad | guardia tras localizar el registro (Limpieza) |
+| `RefreshImage` (y `RefreshCopySource`) | subida del stencil, hash «quizá», `InitializeImage` | `PgSucia` antes de `TrackImage` (Subida) |
+| `RefreshTextureLevels`, `SubidaRepartida`, `RefreshDepthLayers` | subidas parciales | solo con la imagen sucia: los llamantes ya avisaron por `PgSucia`; hojas de subida con guardia propia |
+| `InitializeImage` (sitios 3953 `Flush`, 3978/4025 `EndRendering`+`Transit`+`clearColorImage`+`Transit`, `RefillUpload`, todas las subidas, `NativeGuardDirty`/`NativeApplyPending`, `RestoreOffloaded`) | todo lo anterior | `PgInicializa` antes de `NativeGuardDirty`: offload solapado o restaurando → Flush; sucia → Subida; trozos del anillo nativo pendientes en su rango → Subida |
+| `NatLimpiezaTransitar` (785/786) | `EndRendering` + `Transit` (+ subida) | guardia en la imagen elegida, antes de `TrackImage` (Barrera o Subida, `false`) |
+| `NatTexturaTransitar` (970/971) | `EndRendering` + `Transit` (+ subida) | guardia antes de `TrackImage` (Barrera o Subida, `false`) |
+| `ClearImage` (6734/6745/6765/6773/6776) | `EndRendering`, `Transit`, `clearColor/DepthStencilImage` (+ subida parcial) | guardia tras las comprobaciones (`EXIT_IF`), antes de `TrackImage` (Limpieza o Subida) |
+| `ClearImageFromBuffer` | `ClearImage` | guardia antes de `ClearImage` (Limpieza, `false`) |
+| `ReclaimImageMemory` (1631) | `Wait` del planificador, descargas | guardia a la entrada (Flush, `0`) |
+| `CopiaHostPedir` (7035/7045/7046) | `EndRendering`, copia, barrera | guardia a la entrada (Copia, `false`) |
+| `TryDownloadImage` (7122/7123/7143) | `EndRendering`, barrera, `DeferPriorityOperation` | guardia a la entrada (Copia, `false`) |
+| `StageOffloadDownloads` (7181/7185/7186) | `Fill`, descarga, `CopyFrom` | solo desde `OffloadScan`/`RestoreOffloaded` (con guardia) |
+| `OffloadScan` (7298/8001), `RestoreOffloaded` (8140/8207/8229 y el `SendCommandSync` de 573), `RestoreBeforeUpload` (8120) | `Flush`, `Wait`, descargas, `Defer*` | guardia a la entrada (Copia; `RestoreBeforeUpload`: Flush solo si solapa o restaura) |
+| `NativeUploadHostLocked` (8728/8731; `NativeUploadHost`, `NativeApplyPending`) | subida desde el anillo, `Flush` del anillo | guardia a la entrada (Subida, `false`) |
+| `DirectUploadRange` | subida parcial | guardia antes del cerrojo (Subida, `kUploadFailed` = «sigue sucio») |
+| `RamSpillPass` (8972/8982), `NativeRestoreBeforeDelete` (9062/9063), `RntVerify` (10278) | `EndRendering`, barreras, descargas | guardia a la entrada (Copia) |
+| `CopyImage`, `DownloadImageData`, `UploadImage`, `UploadStencil`, `UploadDepthPartial`, `UploadImageSubresources`, `UploadImageChunked`, `UploadImagePartial` | copias, descargas, subidas (`Image::Upload`, detile) | guardia a la entrada (Copia/Subida) |
+| Recolector y descargas (`RunGarbageCollector`, `ProcessDownloadImages`, `DeleteImage`, `UnmapMemory`, `HoldLayers`, `NativeRingCollect`, `NativeDownloadWritten`, `GestorPass`, `RetireStaleImages`...) | solo a través de las hojas de arriba | cubiertos por las guardias de las hojas (0 comandos); no se llaman durante la materialización de una draw |
+| `MarkGpuWritten`, `CommitGpuWrite`, `TrackImageDownload`, `FinishRefresh`, `TouchImage`, `InvalidateMemory`, metadatos | no graban | sin guardia (estado solo) |
+
+Límites conocidos:
+- Conservador: `IsMaybeCpuDirty` avisa aunque el hash diría «limpia»; huecos dispersos con `TexHuecos::On()` avisan
+  siempre; cualquier `FindImage` que no sea acierto directo avisa (vista de formato incluida). En la simulación ~6 % de
+  las llamadas avisan sin que la serie grabase.
+- Los contadores de estadística (`LiveCounters`, `ShadowPoolTrace`, `SlowLog`, `TejLinea`) no cuentan como estado.
+- Las guardias de hojas en los caminos del recolector garantizan 0 comandos, no el estado: esos caminos no deben correr
+  dentro de un `Ambito` (no lo hacen: no se llaman desde MaterializaDraw).
+- `TakeImageCpuWrites` no se mira: `PageManager::TakeCpuWrites` ya no hace nada (ver `FindImageMt`).
+
+Pruebas:
+- `tests/ProhibidoGrabarTexCheck.py <raíz> --original HEAD~:src/graphics/host_gpu/renderer/cache/textureCache.cpp`:
+  quitando las líneas `// [PG]`, `textureCache.cpp` y `.h` son byte a byte los de antes (**KYTY_MT=0: nada cambia**; con
+  el modo apagado `Necesita` solo lee un `thread_local` y devuelve false, y las consultas solo corren con `Activo()`).
+  Cobertura transitiva: 29 funciones que graban, 34 guardias, 0 sin cubrir. Controles: `--inyecta <función>` (un
+  `EndRendering` sin comprobación en `MarkGpuWritten`, `InvalidateMemory`, `TouchSpeculated`, `FindImageFromRange`,
+  `ClearMeta`): detectados; `--control N` (quitar la guardia N): detectado donde ninguna otra guardia la domina
+  (Nat*Transitar, ReclaimImageMemory, CopyImage, UploadImageChunked, FindImageImpl, FindTexture, ClearImage,
+  CopiaHostPedir, TryDownloadImage, OffloadScan, RestoreOffloaded, NativeUploadHostLocked, RamSpillPass,
+  NativeRestoreBeforeDelete, RntVerify); las demás son de estado y las detecta la simulación.
+- `tests/ProhibidoGrabarTexSim.cpp` (doble de caché y de Vulkan con la API real; mismas consultas y colocación):
+  3 semillas × 3 M llamadas en secuencias aleatorias (+ 20 × 500 000): con el modo activo 0 comandos y 0 cambios de
+  estado (instantánea completa) en toda llamada que avisa; sin aviso, igual que la serie; modo apagado idéntico a la
+  serie sin guardias. 6 controles detectados (sin guardia en FindTexture, consulta DCC que no ve la limpieza,
+  Nat*Transitar sin guardia, sin la lectura pendiente, `PgSucia` sin «quizá», guardia de RefreshImage tras `TrackImage`).
+  `g++ -std=c++20 -O2 -I src tests/ProhibidoGrabarTexSim.cpp -o /tmp/pgsim && /tmp/pgsim 3000000 3 [control]`
+- Sintaxis (clang, mismas -I): `textureCache.cpp` 0 errores antes y después; los 8 TU que incluyen `textureCache.h` y
+  renderDraw/descriptors/renderCompute/grabacionKyty: mismos errores de entorno, mismo texto.

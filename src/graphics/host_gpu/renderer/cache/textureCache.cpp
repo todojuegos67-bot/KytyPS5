@@ -11,6 +11,13 @@
 #include <cstdlib>
 #include <thread>
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/guest_gpu/mt/prohibidoGrabar.h" // (modo PROHIBIDO GRABAR) // [PG]
+// (PROHIBIDO GRABAR) Valores de Punto como uint8_t para las consultas (la cabecera de la cache no incluye prohibidoGrabar.h). // [PG]
+namespace PgP { // [PG]
+constexpr uint8_t Barrera = static_cast<uint8_t>(::Kyty::Libs::Graphics::Mt::Prohibido::Punto::Barrera), Subida = static_cast<uint8_t>(::Kyty::Libs::Graphics::Mt::Prohibido::Punto::Subida), // [PG]
+                  Flush = static_cast<uint8_t>(::Kyty::Libs::Graphics::Mt::Prohibido::Punto::Flush), Limpieza = static_cast<uint8_t>(::Kyty::Libs::Graphics::Mt::Prohibido::Punto::Limpieza), // [PG]
+                  Count = static_cast<uint8_t>(::Kyty::Libs::Graphics::Mt::Prohibido::Punto::Count); // [PG]
+} // namespace PgP // [PG]
 #include "gpu-residency.h"
 #include "slow-log.h"
 
@@ -776,6 +783,7 @@ bool TextureCache::NatLimpiezaTransitar(uint64_t address, uint64_t vk_image, uin
 		    reinterpret_cast<uint64_t>(static_cast<VkImage>(im->backing.image)) != vk_image)
 			continue;
 		// (como ClearImage con un rango parcial) datos de la CPU aun sin subir: primero la subida
+		if (Mt::Prohibido::Necesita(im->IsBufferModified() || im->IsCpuDirty() ? Mt::Prohibido::Punto::Subida : Mt::Prohibido::Punto::Barrera)) return false; // [PG]
 		TrackImage(id);
 		if (im->IsBufferModified() || im->IsCpuDirty()) InitializeImage(id);
 		im = m_slot_images.try_get(id);
@@ -960,6 +968,7 @@ bool TextureCache::NatTexturaTransitar(uint32_t id_index, uint32_t gen, uint64_t
 	// (fijada: el hueco no se ha borrado ni reutilizado; aunque se haya desregistrado, su VkImage vive)
 	if (im == nullptr || im->backing.image == nullptr || reinterpret_cast<uint64_t>(static_cast<VkImage>(im->backing.image)) != vk_image)
 		return false;
+	if (Mt::Prohibido::Necesita(im->registered && (im->IsBufferModified() || im->IsCpuDirty()) ? Mt::Prohibido::Punto::Subida : Mt::Prohibido::Punto::Barrera)) return false; // [PG]
 	if (im->registered) {
 		TrackImage(id);
 		if (im->IsBufferModified() || im->IsCpuDirty()) InitializeImage(id);
@@ -1559,6 +1568,7 @@ size_t TextureCache::ReclaimImageMemory(uint64_t bytes, bool all) {
 	constexpr uint64_t UnusedTicks = 16;
 	// (A speculation's recorder cannot wait for the GPU: the GPU thread translates that work again.)
 	if (CommandScheduler::ThreadRecorder() != nullptr) throw CommandScheduler::RecorderRefusal {"ReclaimImageMemory"};
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Flush)) return 0; // [PG]
 	const auto           start        = std::chrono::steady_clock::now();
 	const uint64_t       goal         = all ? UINT64_MAX : std::max(bytes * 2, uint64_t {256} << 20u);
 	const uint64_t       download_max = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download).Size() / 2;
@@ -2773,6 +2783,7 @@ ImageId TextureCache::GetNullImage(const ImageDesc& desc) {
 	info.samples         = 1;
 	info.tile_mode       = Prospero::TileMode::kLinear;
 	info.mip_layout[0]   = {0, info.bytes_per_block, 1, 1};
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Subida)) return {}; // [PG]
 	const auto id        = InsertImage(info);
 	m_null_images.emplace(key, id);
 	return id;
@@ -2894,6 +2905,7 @@ bool TextureCache::CopyD16(Image& destination, Image& source) {
 }
 
 void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Copia)) return; // [PG]
 	RefreshCopySource(source_id);
 	auto& destination = m_slot_images[destination_id];
 	auto& source      = m_slot_images[source_id];
@@ -3684,6 +3696,7 @@ TextureCache::DownloadPlan TextureCache::BuildDownload(const Image& image) const
 }
 
 void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_offset) {
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Subida)) return; // [PG]
 	const auto& info    = image.info;
 	const auto  binding = UploadBinding(image);
 	const auto  upload  = [&](std::vector<vk::BufferImageCopy>& copies, TileManager::Result linear) {
@@ -3769,6 +3782,7 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 }
 
 void TextureCache::UploadStencil(Image& image, Buffer& source, uint64_t source_offset) {
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Subida)) return; // [PG]
 	const auto&     info = image.info;
 	TileBlockLayout block {};
 	if (!info.HasStencil() || info.samples != 1 || image.backing.samples != 1 ||
@@ -3913,6 +3927,8 @@ void TextureCache::InitializeImage(ImageId id) {
 	using Clock = std::chrono::steady_clock;
 	LiveCounters::ScopedUs timed(LiveCounters::ImageInitUs);
 	auto&             image = m_slot_images[id];
+	if (Mt::Prohibido::Activo()) // [PG]
+		if (const auto p = PgInicializa(image); p != PgP::Count && Mt::Prohibido::Necesita(static_cast<Mt::Prohibido::Punto>(p))) return; // [PG]
 	NativeGuardDirty(image); // (N2+N3)
 	Clock::time_point marks[3] {Clock::now()};
 	uint64_t          hole_bytes_before = 0; // (picos1: what the track phase re-watched)
@@ -4362,6 +4378,7 @@ void TextureCache::NoteDepthLayersDirtied(const Image& image, uint64_t begin, ui
 // texture streamer fills from the CPU): only those layers are staged, detiled and copied (of [first_layer, last_layer)
 // only, for RefreshDepthLayers). The whole-image path staged and detiled every layer (320 MiB), 20-65 ms per refresh.
 bool TextureCache::UploadDepthPartial(Image& image, uint32_t first_layer, uint32_t last_layer) {
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Subida)) return false; // [PG]
 	const auto& info = image.info;
 	// What UploadImage's depth path handles without a D16 promotion, one level, whole layers.
 	if (info.samples != 1 || image.backing.samples != 1 || info.HasStencil() || info.IsVolume() ||
@@ -4527,6 +4544,7 @@ bool TextureCache::UploadDepthPartial(Image& image, uint32_t first_layer, uint32
 // The subresources over `ranges` alone, from the source a whole upload of the image takes (ObtainBufferForImage over all
 // of it: the buffer cache sees the same request), detiled only where the ranges are.
 bool TextureCache::UploadImageSubresources(Image& image, const std::vector<std::pair<uint64_t, uint64_t>>& ranges) {
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Subida)) return false; // [PG]
 	RestoreBeforeUpload(image.info.data.address, image.info.data.size); // (ram17)
 	const auto& info    = image.info;
 	const auto  binding = UploadBinding(image);
@@ -4590,6 +4608,7 @@ bool TextureCache::UploadImageSubresources(Image& image, const std::vector<std::
 // pieces copy from that buffer, where its whole detile asked for a scratch buffer of the image's size - a user's 8 GB
 // GPU had neither the video nor the system memory for one of 2 GiB, and the emulator exited, 10-13.)
 bool TextureCache::UploadImageChunked(Image& image, const std::vector<std::pair<uint64_t, uint64_t>>* only) {
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Subida)) return false; // [PG]
 	RestoreBeforeUpload(image.info.data.address, image.info.data.size); // (ram17)
 	const auto& info    = image.info;
 	const auto  binding = UploadBinding(image);
@@ -4710,6 +4729,7 @@ bool TextureCache::UploadImageChunked(Image& image, const std::vector<std::pair<
 }
 
 bool TextureCache::UploadImagePartial(Image& image, uint64_t window_begin, uint64_t window_end) {
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Subida)) return false; // [PG]
 	{ // (ram17) The window inside the image (default: all of it).
 		const uint64_t from = std::max(window_begin, image.info.data.address), to = std::min(window_end, image.info.data.End());
 		if (to > from) RestoreBeforeUpload(from, to - from);
@@ -4963,6 +4983,7 @@ bool TextureCache::SampleHtileClearPending(const Image& image, const ImageDesc& 
 void TextureCache::ApplyHtileSampleClear(ImageId id, const HtileSampleClear& clear) {
 	const auto found = m_surface_metas.find(clear.meta);
 	if (found == m_surface_metas.end() || found->second.type != MetaDataInfo::Type::HTile) return;
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Limpieza)) return; // [PG]
 	auto&          record = found->second;
 	const auto&    image  = m_slot_images[id];
 	vk::ClearValue value {};
@@ -4984,6 +5005,7 @@ void TextureCache::PrepareDccClear(ImageId id, const ImageDesc& desc) {
 		return;
 	}
 	auto&      image       = m_slot_images[id];
+	if (Mt::Prohibido::Activo() && PgDccLimpiaLocked(image, desc) && Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Limpieza)) return; // [PG]
 	bool       changed     = !(image.info.metadata == desc.info.metadata);
 	if (changed) ++image.validity;
 	image.info.metadata    = desc.info.metadata;
@@ -5037,6 +5059,7 @@ void TextureCache::PrepareDccClear(ImageId id, const ImageDesc& desc) {
 }
 
 void TextureCache::RefreshImage(ImageId id) {
+	if (Mt::Prohibido::Activo() && PgSucia(m_slot_images[id]) && Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Subida)) return; // [PG]
 	DeferredImageProtects protects {m_buffer_cache, m_page_manager};
 	protects.Track([&] { TrackImage(id); });
 	auto& image = m_slot_images[id];
@@ -5661,6 +5684,111 @@ uint64_t TextureCache::MtVistasAplazadas() const {
 	return m_mt_vistas->Aplazados();
 }
 
+// (PROHIBIDO GRABAR) Imagen con algo que subir: escrituras de la CPU (seguras o "quiza"), de un bufer de la GPU o del stencil. // [PG]
+bool TextureCache::PgSucia(const Image& image) noexcept { // [PG]
+	return DirtyBits(image) != 0 || image.IsCpuDirty(); // [PG]
+} // [PG]
+// [PG]
+// (PROHIBIDO GRABAR) Si PrepareDccClear(id, desc) grabaria una limpieza: sus mismas condiciones, sin tocar el registro. // [PG]
+bool TextureCache::PgDccLimpiaLocked(const Image& image, const ImageDesc& desc) const { // [PG]
+	if (desc.info.metadata.kind != ImageMetadataKind::Dcc) return false; // [PG]
+	const auto found = m_surface_metas.find(desc.info.metadata.range.address); // [PG]
+	if (found == m_surface_metas.end()) return false; // (alta: clear_mask 0) // [PG]
+	const auto& metadata = found->second; // [PG]
+	if (metadata.type != MetaDataInfo::Type::Dcc && metadata.type != MetaDataInfo::Type::PendingDcc) return false; // (EXIT) // [PG]
+	if (metadata.clear_mask == 0 || image.info.resources.levels != 1 || desc.info.metadata.range.size == 0 || // [PG]
+	    metadata.fill_size < desc.info.metadata.range.size) // [PG]
+		return false; // [PG]
+	vk::ClearValue clear {}; // [PG]
+	if (!DecodeDccClear(desc, image.backing.format, metadata.fill_value, clear.color)) return false; // [PG]
+	const auto& view           = desc.view_info; // [PG]
+	const bool  volume_texture = image.info.IsVolume() && view.type == vk::ImageViewType::e3D; // [PG]
+	const auto  first          = volume_texture ? 0u : view.base_layer; // [PG]
+	const auto  count = volume_texture ? std::max(image.info.extent.depth >> view.base_level, 1u) : view.layer_count; // [PG]
+	if (first >= 32 || count > 32 - first) return false; // [PG]
+	for (uint32_t layer = first; layer < first + count; layer++) // [PG]
+		if ((metadata.clear_mask & (1u << layer)) != 0) return true; // [PG]
+	return false; // [PG]
+} // [PG]
+// [PG]
+// (PROHIBIDO GRABAR) Si FindTexture(id, desc) grabaria algo (m_lock tomado): relleno de huecos dispersos (conservador), // [PG]
+// limpieza DCC, subida (RefreshImage / RefreshTextureLevels / SubidaRepartida) o limpieza HTile de una profundidad muestreada. // [PG]
+uint8_t TextureCache::PgTexturaLocked(const Image& image, const ImageDesc& desc) { // [PG]
+	if (image.info.data.Empty()) return PgP::Count; // [PG]
+	if (TexHuecos::On() && desc.type == BindingType::Texture && image.IsSparse()) return PgP::Subida; // [PG]
+	if (PgDccLimpiaLocked(image, desc)) return PgP::Limpieza; // [PG]
+	if (PgSucia(image)) return PgP::Subida; // [PG]
+	if (desc.type == BindingType::Texture && SampleHtileClearOn() && CommandScheduler::ThreadRecorder() == nullptr && // [PG]
+	    HtileSampleClearLocked(image, desc).slices != 0) // [PG]
+		return PgP::Limpieza; // [PG]
+	return PgP::Count; // [PG]
+} // [PG]
+// [PG]
+// (PROHIBIDO GRABAR) Si FindImageImpl grabaria algo o cambiaria la cache mas alla de un acierto directo: lectura de la // [PG]
+// GPU pendiente (DrainGuestReadback), imagen nula por crear, y todo lo que no sea un acierto directo limpio (vista de // [PG]
+// formato, solapes/uniones, altas, liberaciones, alias): conservador, Subida. Toma m_lock (el llamante no lo tiene). // [PG]
+uint8_t TextureCache::PgFindImage(const ImageDesc& desc, bool exact_format, MtImageHit hint) { // [PG]
+	if (desc.info.data.size != 0 && m_buffer_cache.ReadbackPendingMt(desc.info.data.address, desc.info.data.size)) // [PG]
+		return PgP::Flush; // [PG]
+	if (desc.info.stencil.size != 0 && m_buffer_cache.ReadbackPendingMt(desc.info.stencil.address, desc.info.stencil.size)) // [PG]
+		return PgP::Flush; // [PG]
+	std::scoped_lock lock {m_lock}; // [PG]
+	if (desc.info.data.Empty()) { // [PG]
+		const auto type = desc.info.type == Prospero::ImageType::kColor1D || desc.info.type == Prospero::ImageType::kColor3D // [PG]
+		                      ? desc.info.type // [PG]
+		                      : Prospero::ImageType::kColor2D; // [PG]
+		return m_null_images.contains(std::pair {desc.info.pixel_format, type}) ? PgP::Count // [PG]
+		                                                                         : PgP::Subida; // [PG]
+	} // [PG]
+	if (CacheMt::Mode() == 1 && hint.id && hint.epoch == ImageMtEpoch() && MtHitStillValidLocked(desc, hint)) // [PG]
+		return PgP::Count; // [PG]
+	ImageId result {}; // [PG]
+	if (kyty_local_preparation_lookup_mode.load(std::memory_order_relaxed) != 0) { // [PG]
+		ImagePageTable::PageRange pages {}; // [PG]
+		if (ImagePageTable::TryGetPageRange(desc.info.data.address, desc.info.data.size, pages)) { // [PG]
+			if (const auto* owners = m_image_page_table.Find(pages.first)) { // [PG]
+				owners->ForEach([&](ImageId id) { // [PG]
+					const auto* image = m_slot_images.try_get(id); // [PG]
+					if (image != nullptr && SameBacking(image->info, desc.info, exact_format)) result = id; // [PG]
+				}); // [PG]
+			} // [PG]
+		} // [PG]
+	} // [PG]
+	if (!result) { // [PG]
+		for (const auto id: FindImagesInRegion(desc.info.data.address, desc.info.data.size, false)) // [PG]
+			if (SameBacking(m_slot_images[id].info, desc.info, exact_format)) result = id; // [PG]
+	} // [PG]
+	if (!result) return PgP::Subida; // [PG]
+	const auto& found = m_slot_images[result]; // [PG]
+	if ((exact_format && found.info.pixel_format != desc.info.pixel_format) || !found.info.resources.Contains(desc.info.resources) || // [PG]
+	    found.MemAliasBad()) // [PG]
+		return PgP::Subida; // [PG]
+	if (found.SharedWithOthers() && // [PG]
+	    (desc.type != BindingType::Texture || found.IsCpuDirty() || found.IsBufferModified() || found.IsGpuModified() || // [PG]
+	     found.IsStencilModified() || !GuestTexture(found) || // [PG]
+	     m_buffer_cache.HasGpuDirtyBytes(found.info.data.address, found.info.data.size))) // [PG]
+		return PgP::Subida; // [PG]
+	if (m_guest_aliases != 0 && desc.type != BindingType::Texture) return PgP::Subida; // [PG]
+	return PgP::Count; // [PG]
+} // [PG]
+// [PG]
+// (PROHIBIDO GRABAR) Si InitializeImage grabaria algo: restauracion del offload (Flush/espera), subida o limpieza de RAM // [PG]
+// virgen/relleno, o trozos del anillo nativo pendientes de su rango (NativeApplyPending). Conservador. // [PG]
+uint8_t TextureCache::PgInicializa(const Image& image) const { // [PG]
+	if (image.info.data.Empty()) return PgP::Count; // [PG]
+	if (TextureOffload::Overlaps(image.info.data.address, image.info.data.size) || // [PG]
+	    TextureOffload::IsRestoring(image.info.data.address, image.info.data.size)) // [PG]
+		return PgP::Flush; // [PG]
+	if (image.IsBufferModified() || image.IsCpuDirty()) return PgP::Subida; // [PG]
+	if (TexNativa::On() && image.registered && SparseIsPerLevel(image.backing) && // [PG]
+	    TexNativa::AnyOwned(image.info.data.address, image.info.data.End())) { // [PG]
+		std::lock_guard<std::mutex> plock(TexNativa::PMutex()); // [PG]
+		for (const auto& p: TexNativa::PQueue()) // [PG]
+			if (p.dest < image.info.data.End() && p.dest + p.size > image.info.data.address) return PgP::Subida; // [PG]
+	} // [PG]
+	return PgP::Count; // [PG]
+} // [PG]
+// (fin de las consultas PROHIBIDO GRABAR) // [PG]
 ImageId TextureCache::MaterializeImage(ImageTicket& ticket, uint64_t mapping_epoch_now, ImageDesc& desc_out) {
 	TexMt::ForbidOnTranslator("MaterializeImage");
 	EXIT_IF(!ticket.m_valid || ticket.m_used);
@@ -5690,6 +5818,8 @@ ImageId TextureCache::UseImageMt(ImageDesc& desc, bool exact_format, MtImageHit 
 
 ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool may_fail, MtImageHit hint) {
 	TexMt::ForbidOnTranslator("FindImage");
+	if (Mt::Prohibido::Activo()) // [PG]
+		if (const auto p = PgFindImage(desc, exact_format, hint); p != PgP::Count && Mt::Prohibido::Necesita(static_cast<Mt::Prohibido::Punto>(p))) return {}; // [PG]
 	const TejLinea::SiteScope site(TejLinea::SFindImage);
 	size_t         slow_candidates = 0;
 	SlowLog::Scope slow([&](double ms) {
@@ -6278,6 +6408,7 @@ bool TextureCache::TryReuseSampledImage(ImageId id, const ImageDesc& desc, uint6
 void TextureCache::UpdateImage(ImageId id) {
 	std::scoped_lock lock {m_lock};
 	auto&            image = m_slot_images[id];
+	if (Mt::Prohibido::Activo() && PgSucia(image) && Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Subida)) return; // [PG]
 	TouchImage(image);
 	RefreshImage(id);
 }
@@ -6363,6 +6494,8 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 	                  static_cast<uint32_t>(image.info.tile_mode), image.IsMaybeCpuDirty() ? 1 : 0,
 	                  image.IsCpuDirty() ? 1 : 0, image.IsBufferModified() ? 1 : 0, image.views.size());
     });
+	if (Mt::Prohibido::Activo()) // [PG]
+		if (const auto p = PgTexturaLocked(image, desc); p != PgP::Count && Mt::Prohibido::Necesita(static_cast<Mt::Prohibido::Punto>(p))) return {}; // [PG]
 	TouchImage(image);
 	if (image.info.resources.layers >= 6 && (image.info.IsDepth() || image.depth_array_alias)) {
 		ShadowPoolTrace::Count(ShadowPoolTrace::Find(image.info.data.address, image.info.resources.layers,
@@ -6521,6 +6654,7 @@ bool TextureCache::ApplyPendingDccClear(ImageId id, const ImageDesc& desc) {
 	const auto  layers  = view.base_layer < 32 ? ((view.layer_count >= 32 ? ~0u : ((1u << view.layer_count) - 1u)) << view.base_layer)
 	                                           : 0u;
 	const bool  pending = (found->second.clear_mask & layers) != 0;
+	if (Mt::Prohibido::Activo() && PgDccLimpiaLocked(*image, desc) && Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Limpieza)) return false; // [PG]
 	PrepareDccClear(id, desc);
 	return pending;
 }
@@ -6541,6 +6675,9 @@ vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) 
 	if (!image.registered || image.depth_id || image.binding.needs_rebind) {
 		EXIT("TextureCache: color target requires rediscovery before final acquisition\n");
 	}
+	if (Mt::Prohibido::Activo() && (PgDccLimpiaLocked(image, desc) || PgSucia(image)) && // [PG]
+	    Mt::Prohibido::Necesita(PgDccLimpiaLocked(image, desc) ? Mt::Prohibido::Punto::Limpieza : Mt::Prohibido::Punto::Subida)) // [PG]
+		return {}; // [PG]
 	TouchImage(image);
 	image.MarkGpuModified();
 	if (!image.usage.render_target) ++image.validity;
@@ -6565,6 +6702,7 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 	if (!image.registered || image.depth_id || image.binding.needs_rebind) {
 		EXIT("TextureCache: depth target requires rediscovery before final acquisition\n");
 	}
+	if (Mt::Prohibido::Activo() && PgSucia(image) && Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Subida)) return {}; // [PG]
 	TouchImage(image);
 	image.MarkGpuModified();
 	if (!image.usage.depth_target) ++image.validity;
@@ -6697,6 +6835,7 @@ bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address
 		}
 		clear.depthStencil.stencil = stencil_clear;
 	}
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Limpieza)) return false; // [PG]
 	ClearImage(command, selected,
 	           {aspect, 0, image.info.resources.levels, 0, image.info.TransferLayers()}, clear);
 	return true;
@@ -6724,6 +6863,7 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id,
 	const bool full_image = range.aspectMask == aspects && range.baseMipLevel == 0 &&
 	                        range.levelCount == image.info.resources.levels &&
 	                        range.baseArrayLayer == 0 && range.layerCount == layers;
+	if (Mt::Prohibido::Necesita(!full_image && (image.IsBufferModified() || image.IsCpuDirty()) ? Mt::Prohibido::Punto::Subida : Mt::Prohibido::Punto::Limpieza)) return; // [PG]
 	TrackImage(id);
 	if (!full_image && (image.IsBufferModified() || image.IsCpuDirty())) {
 		InitializeImage(id);
@@ -6892,6 +7032,7 @@ void TextureCache::DownloadDepth(Image& image, Buffer& destination, uint64_t des
 
 void TextureCache::DownloadImageData(Image& image, Buffer& destination, uint64_t destination_offset,
                                      uint64_t destination_size, DownloadPlan plan) {
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Copia)) return; // [PG]
 	if (!plan.valid) {
 		EXIT("TextureCache: invalid image download plan\n");
 	}
@@ -7012,6 +7153,7 @@ CopiaHostEstado g_copia_host;
 
 bool TextureCache::CopiaHostPedir(uint64_t address) {
 	if (g_copia_host.pendiente || address == 0) return false;
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Copia)) return false; // [PG]
 	const ImageId id = FindImageFromRange(address, 1, false);
 	if (!id) return false;
 	std::scoped_lock lock {m_lock};
@@ -7063,6 +7205,7 @@ bool TextureCache::CopiaHostRecoger(std::vector<uint8_t>& out, uint64_t& address
 }
 
 bool TextureCache::TryDownloadImage(ImageId id) {
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Copia)) return false; // [PG]
 	auto& image = m_slot_images[id];
 	if (image.depth_id) {
 		return false;
@@ -7201,6 +7344,7 @@ std::unique_ptr<Buffer> TextureCache::StageOffloadDownloads(std::vector<std::pai
 // a row (GPU work never wrote it, no CPU write since its upload, tracked whole) has its whole pages probed, or dropped
 // once a download of it gave its guest bytes back exactly (checked here first, 16 MiB of images a scan by default).
 void TextureCache::OffloadScan(uint64_t tick) {
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Copia)) return; // [PG]
 #if defined(_WIN32)
 	// (Diagnostics only: the early exits that mark an image "differs" (m_offload_exact = false), counted per 30 s window.)
 	static std::atomic<uint64_t> differs_depth {0}, differs_nobacking {0}, differs_plan {0}, differs_other {0};
@@ -8113,6 +8257,7 @@ void TextureCache::OffloadScan(uint64_t tick) {
 void TextureCache::RestoreBeforeUpload(uint64_t vaddr, uint64_t size) {
 #if defined(_WIN32)
 	if (!TextureOffload::Native() || size == 0) return;
+	if (Mt::Prohibido::Activo() && (TextureOffload::Overlaps(vaddr, size) || TextureOffload::IsRestoring(vaddr, size)) && Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Flush)) return; // [PG]
 	if (TextureOffload::Overlaps(vaddr, size)) RestoreOffloaded(vaddr, size, static_cast<uint8_t>(TextureOffload::Touch::Upload));
 	if (TextureOffload::IsRestoring(vaddr, size)) {
 		if (m_offload_unsubmitted) {
@@ -8128,6 +8273,7 @@ void TextureCache::RestoreBeforeUpload(uint64_t vaddr, uint64_t size) {
 }
 
 void TextureCache::RestoreOffloaded(uint64_t vaddr, uint64_t size, uint8_t touch_value, bool async) {
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Copia)) return; // [PG]
 #if defined(_WIN32)
 	if (CommandScheduler::ThreadRecorder() != nullptr) throw CommandScheduler::RecorderRefusal {"texture offload restore"};
 	const auto touch  = static_cast<TextureOffload::Touch>(touch_value);
@@ -8374,6 +8520,7 @@ bool TextureCache::SmallVramHeap() const {
 int TextureCache::DirectUploadRange(uint64_t address, uint64_t size, uint64_t /*expected_hash*/, uint32_t* diff_fmt,
                                      uint32_t* diff_tile, uint64_t* diff_offset) {
 	if (size == 0 || !GuestRange {address, size}.Valid()) return TexDirecta::kInvalid;
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Subida)) return TexDirecta::kUploadFailed; // [PG]
 	std::scoped_lock lock {m_lock};
 	const auto images = FindImagesInRegion(address, size, false);
 	if (images.empty()) return TexDirecta::kNoImage;
@@ -8619,6 +8766,7 @@ void TextureCache::NativeApplyPending(Image& image) {
 
 bool TextureCache::NativeUploadHostLocked(uint64_t address, uint64_t size, uint64_t ring_offset, uint64_t seq, Image* known,
                                           uint64_t base_hint) {
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Subida)) return false; // [PG]
 	const uint64_t   end  = address + size;
 	// (N2+N3d) Aviso: el juego escribio este trozo en la RAM (anillo lleno): la imagen, sucia ahi; nada que subir aqui.
 	if (ring_offset == TexNativa::kRamWrite) {
@@ -8839,6 +8987,7 @@ static bool On(const GraphicContext& g) {
 void TextureCache::RamSpillPass(uint64_t tick) {
 	using namespace RamSpill;
 	if (!RamSpill::On(m_graphics)) return;
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Copia)) return; // [PG]
 	if (CommandScheduler::ThreadRecorder() != nullptr || CommandScheduler::InDeferredOperation()) return;
 	static const bool ab_on = [] {
 		const char* v = std::getenv("KYTY_VRAM_RAM_SPILL_AB");
@@ -9024,6 +9173,7 @@ void TextureCache::RamSpillPass(uint64_t tick) {
 }
 
 bool TextureCache::NativeRestoreBeforeDelete(Image& image, bool keep_on_fail, uint64_t desde) {
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Copia)) return false; // [PG]
 	const uint64_t base = image.info.data.address, end = image.info.data.End();
 	std::vector<std::pair<uint64_t, uint64_t>> owned;
 	uint64_t                                   epoca = 0; // (WB-EPOCA)
@@ -10180,6 +10330,7 @@ void TextureCache::RntScan(uint64_t tick) {
 // ("DISCREPANCIA" in the "[rnt]" line, the first ones logged). One at a time. Skipped (counted) when an offload holds part
 // of its guest bytes out of RAM (its reference would read them back) or a buffer cannot be had.
 void TextureCache::RntVerify() {
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Copia)) return; // [PG]
 	auto& counters = RamNativeTex::Verify();
 	std::erase_if(m_rnt_checks, [](const std::unique_ptr<RntCheck>& check) { return check->done.load(std::memory_order_acquire); });
 	if (!m_rnt_checks.empty() || !g_offload_alive.load(std::memory_order_acquire) || CommandScheduler::ThreadRecorder() != nullptr)
