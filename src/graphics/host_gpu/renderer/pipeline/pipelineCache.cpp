@@ -17,6 +17,7 @@
 #include "graphics/host_gpu/renderer/pipeline/moduleStore.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineBinaries.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCacheBlobs.h"
+#include "graphics/host_gpu/renderer/pipeline/programasMt.h" // (mt paso 5b.1)
 #include "graphics/host_gpu/renderer/pipeline/shaderReadObserver.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -236,6 +237,32 @@ bool ReadShaderRawGuestMemory(void*, uint64_t address, uint32_t* value) {
 
 uint64_t ShaderMappingEnd(void*, uint64_t address) {
 	return Libs::LibKernel::Memory::MappingEnd(address);
+}
+
+// (mt paso 5b.1) Lectores de un hilo de traduccion para evaluar la SRT (decision 1 del 15/12: datos congelados al
+// traducir). Nunca leen una pagina que falla (memoria escrita por la GPU, vigilada: la leeria el hilo equivocado) ni
+// sincronizan: marcan t_mt_memoria_gpu y el sondeo corta (MemoriaGpu). Lo que la GPU escribio sin vigilancia queda
+// cubierto por la materializacion: M vuelve a evaluar con los lectores de siempre y compara id y recursos.
+thread_local bool t_mt_memoria_gpu = false;
+bool ReadShaderRawGuestMemoryMt(void* userdata, uint64_t address, uint32_t* value) {
+	if (!NoGuestMemory(address, sizeof(*value)) && Libs::LibKernel::Memory::ReadFaults(address, sizeof(*value))) {
+		t_mt_memoria_gpu = true;
+		*value           = 0;
+		return true;
+	}
+	return ReadShaderRawGuestMemory(userdata, address, value);
+}
+bool ReadShaderGuestMemoryMt(void* userdata, uint64_t address, uint32_t* value) {
+	if (ReadShaderGuestMemory(userdata, address, value)) return true;
+	t_mt_memoria_gpu = true;
+	return false;
+}
+bool SyncShaderGuestMemoryMt(void*, uint64_t address, uint64_t size) {
+	if (!NoGuestMemory(address, size) && Libs::LibKernel::Memory::ReadFaults(address, size)) {
+		t_mt_memoria_gpu = true; // (sincronizar es M)
+		return false;
+	}
+	return true;
 }
 
 bool ReadShaderMemorySpan(void*, uint64_t address, uint32_t* values, uint32_t count, bool clean) {
@@ -814,6 +841,48 @@ static std::string SpirvDiskIdentity(const std::string& prefetch_identity) {
 	return id;
 }
 
+// (mt paso 5b.1, decision B) El ResourcePlan de una entrada es compartido: un traductor lo puede tener en la mano (un
+// weak_ptr del indice de programas, mt). Nunca se destruye en un traductor: si el ultimo en soltarlo es uno, va a una cola
+// que vacia el hilo de render (ProgramCache::Get). Con KYTY_MT=0 no hay traductores: se destruye donde siempre (en el
+// trabajador al que la barrida da sus planes, o en el hilo de render).
+namespace {
+std::mutex                                       g_planes_mt_mx;
+std::vector<ShaderRecompiler::IR::ResourcePlan*> g_planes_mt; // (bajo g_planes_mt_mx)
+std::atomic<uint32_t>                            g_planes_mt_n {0};
+struct BorraPlanMt {
+	void operator()(ShaderRecompiler::IR::ResourcePlan* plan) const {
+		if (!TexMt::IsTranslator()) {
+			delete plan;
+			return;
+		}
+		const std::lock_guard lock(g_planes_mt_mx);
+		g_planes_mt.push_back(plan);
+		g_planes_mt_n.fetch_add(1, std::memory_order_release);
+	}
+};
+using PlanCompartido = std::shared_ptr<ShaderRecompiler::IR::ResourcePlan>;
+// Solo al crear o restaurar un plan (nunca por acceso).
+PlanCompartido NuevoPlan(ShaderRecompiler::IR::ResourcePlan plan) {
+	return PlanCompartido(new ShaderRecompiler::IR::ResourcePlan(std::move(plan)), BorraPlanMt {});
+}
+// El plan de una entrada descargada (antes `= {}`): uno vacio compartido, sin reservar memoria en cada barrida.
+const PlanCompartido& PlanVacio() {
+	static const PlanCompartido vacio = NuevoPlan({});
+	return vacio;
+}
+// (hilo de render) Lo que soltaron los traductores.
+void DrenaPlanesMt() {
+	if (g_planes_mt_n.load(std::memory_order_acquire) == 0) return;
+	std::vector<ShaderRecompiler::IR::ResourcePlan*> planes;
+	{
+		const std::lock_guard lock(g_planes_mt_mx);
+		planes.swap(g_planes_mt);
+		g_planes_mt_n.store(0, std::memory_order_relaxed);
+	}
+	for (auto* plan: planes) delete plan;
+}
+} // namespace
+
 struct PipelineCache::ProgramCache {
 	struct ProgramKey {
 		ShaderType            stage           = ShaderType::Unknown;
@@ -1083,9 +1152,10 @@ struct PipelineCache::ProgramCache {
 
 	struct SourceEntry {
 		explicit SourceEntry(ShaderRecompiler::IR::ResourcePlan plan)
-		    : resource_plan(std::move(plan)) {}
+		    : resource_plan(NuevoPlan(std::move(plan))) {}
 
-		ShaderRecompiler::IR::ResourcePlan                resource_plan;
+		// (mt paso 5b.1, decision B) Compartido (nunca nulo): el indice de programas publica un weak_ptr.
+		PlanCompartido                                    resource_plan;
 		ShaderRecompiler::IR::ResourceSpecializationGuard specialization_guard;
 		// ShaderStageRuntime keeps a pointer into a compiled permutation. Later
 		// specializations of the same source must not invalidate an earlier draw.
@@ -1154,7 +1224,7 @@ struct PipelineCache::ProgramCache {
 	void RestorePlan(SourceEntry& source, ShaderRecompiler::IR::ResourcePlan plan) {
 		UnlistPlan(source);
 		plan.linear_srt      = std::move(source.plan_linear);
-		source.resource_plan = std::move(plan);
+		source.resource_plan = NuevoPlan(std::move(plan));
 		// (The guard knows the plan by its address: the same, but it is checked again from the start.)
 		source.specialization_guard = {};
 		source.guarded_permutation  = nullptr;
@@ -1292,16 +1362,18 @@ struct PipelineCache::ProgramCache {
 		std::ranges::sort(idle, {}, [](const SourceEntry* source) { return source->plan_use; });
 		idle.resize(std::min(idle.size(), in_memory - budget));
 		uint32_t writes = 0;
-		auto     freed  = std::make_shared<std::vector<ShaderRecompiler::IR::ResourcePlan>>();
+		auto     freed  = std::make_shared<std::vector<PlanCompartido>>(); // (decision B: los planes, compartidos)
 		for (auto* entry: idle) {
 			auto& source = *entry;
 			if (source.plan_spilled.bytes == 0) {
-				if (writes >= PlanWritesPerSweep || !SpillPlanBytes(source.resource_plan, source.plan_spilled)) continue;
+				if (writes >= PlanWritesPerSweep || !SpillPlanBytes(*source.resource_plan, source.plan_spilled)) continue;
 				writes++;
 			}
-			source.plan_linear = std::move(source.resource_plan.linear_srt);
+			// (decision B) Copia y no movimiento: el objeto del plan no cambia (un traductor puede estar leyendolo); el
+			// LinearSrtPlan queda en plan_linear igual que antes y se suelta del plan cuando este se destruye.
+			source.plan_linear = source.resource_plan->linear_srt;
 			freed->push_back(std::move(source.resource_plan));
-			source.resource_plan = {};
+			source.resource_plan = PlanVacio();
 			source.plan_out       = true;
 			source.plan_preloaded = false;
 			plans_out++;
@@ -1546,7 +1618,7 @@ struct PipelineCache::ProgramCache {
 				preloaded_unused += source.plan_preloaded ? 1 : 0;
 				if (n++ % 16 == 0) {
 					measured++;
-					measured_bytes += PlanBytes(source.resource_plan);
+					measured_bytes += PlanBytes(*source.resource_plan);
 				}
 			}
 			spilled_bytes += source.plan_spilled.bytes;
@@ -2325,7 +2397,7 @@ struct PipelineCache::ProgramCache {
 	                                         uint32_t push_data_cursor) {
 		if (source.prefetched.empty() || prefetch == nullptr) return nullptr;
 		auto compiled = specialization;
-		(void)ShaderRecompiler::IR::PortableFormats(source.resource_plan.info, compiled);
+		(void)ShaderRecompiler::IR::PortableFormats(source.resource_plan->info, compiled);
 		// The exact specialization first (a module of the recording's records: they hold the exact one, as the warmup
 		// compiles them), then the portable one (the static inputs': the precompile's modules).
 		const auto with = [&](const ShaderRecompiler::IR::ResourceSpecialization& wanted) {
@@ -2523,6 +2595,7 @@ struct PipelineCache::ProgramCache {
 		}
 
 		Libs::LibKernel::Memory::g_srt_shader_hash = params.hash;
+		DrenaPlanesMt(); // (mt: planes que soltaron los traductores; sin traductores, una carga atomica)
 		lookup_key.stage           = stage;
 		lookup_key.hash            = params.hash;
 		lookup_key.user_data_count = static_cast<uint32_t>(params.user_data.size());
@@ -2534,9 +2607,14 @@ struct PipelineCache::ProgramCache {
 			    !std::ranges::equal(params.back_code, entry->second.warm_back_code)) {
 				std::erase_if(by_program, [&](const auto& item) { return item.second.first == &entry->second; });
 				ForgetPlanLoads(entry->second);
+				if (mt_indice != nullptr) mt_indice->Retirar(lookup_key); // (mt: fuera del indice; nodos con EBR)
 				// (A warmup beside the game may be making pipelines of its permutations: kept until it is done.)
 				if (warming) {
 					retired.push_back(programs.extract(entry));
+				} else if (mt_indice != nullptr) {
+					// (mt) Un traductor puede tener en la mano un puntero a uno de sus programas: la entrada (y sus
+					// modulos) se destruye cuando ninguna seccion anterior siga abierta (MtRecoger).
+					mt_borrados.emplace_back(programs.extract(entry), TexMt::Retirar());
 				} else {
 					for (const auto& p : entry->second.permutations) {
 						DestroyShaderModule(device, p.handle.module);
@@ -2581,7 +2659,7 @@ struct PipelineCache::ProgramCache {
 		ShaderRecompiler::IR::ResourceSpecialization table_specialization;
 		const auto table_form = [&](const ShaderRecompiler::IR::ResourceSpecialization& value) {
 			table_specialization = value;
-			const auto& buffers  = entry->second.resource_plan.info.buffers;
+			const auto& buffers  = entry->second.resource_plan->info.buffers;
 			for (size_t i = 0; i < table_specialization.buffers.size(); ++i) {
 				auto& buffer            = table_specialization.buffers[i];
 				buffer.byte_base_offset = false;
@@ -2599,7 +2677,7 @@ struct PipelineCache::ProgramCache {
 			const ShaderRecompiler::IR::ResourceSpecialization* borrowed_specialization = nullptr;
 			if (!ReportMaterialization(label, stage, params.hash, report,
 			                           ShaderRecompiler::IR::MaterializeResources(
-			                               entry->second.resource_plan, runtime, resources, specialization,
+			                               *entry->second.resource_plan, runtime, resources, specialization,
 			                               &report, &entry->second.specialization_guard, &borrowed_specialization)))
 				return {};
 			if (table_mode) table_form(borrowed_specialization ? *borrowed_specialization : specialization);
@@ -2632,6 +2710,7 @@ struct PipelineCache::ProgramCache {
 				const auto* selected = source.guarded_permutation;
 				publish_stage(selected->program);
 				selected->program.bindings.AdvancePushData(push_data_cursor);
+				MtPublica(entry->second, *selected);
 				return selected->handle;
 			}
 			if (const auto permutation = find_permutation();
@@ -2645,6 +2724,7 @@ struct PipelineCache::ProgramCache {
 				}
 				publish_stage(permutation->program);
 				permutation->program.bindings.AdvancePushData(push_data_cursor);
+				MtPublica(entry->second, *permutation);
 				return permutation->handle;
 			}
 			if (borrowed_specialization) specialization = *borrowed_specialization;
@@ -2885,7 +2965,7 @@ struct PipelineCache::ProgramCache {
 			// up this draw. The warmup file records the exact specialization, and the next start compiles
 			// its specialized module.
 			auto portable = specialization;
-			if (ShaderRecompiler::IR::PortableFormats(entry->second.resource_plan.info, portable)) {
+			if (ShaderRecompiler::IR::PortableFormats(entry->second.resource_plan->info, portable)) {
 				entry->second.permutations.push_back(CompilePermutation(
 				    params, options, std::move(translated), std::move(portable), push_data_cursor));
 				entry->second.permutations.back().specialization = std::move(specialization);
@@ -2932,6 +3012,7 @@ struct PipelineCache::ProgramCache {
 		            counts[static_cast<size_t>(ShaderType::Pixel)],
 		            counts[static_cast<size_t>(ShaderType::Compute)],
 		            counts[static_cast<size_t>(ShaderType::Mesh)]);
+		MtPublica(entry->second, permutation);
 		return permutation.handle;
 	}
 
@@ -3222,6 +3303,7 @@ struct PipelineCache::ProgramCache {
 	}
 	~ProgramCache() {
 		ReleaseRetired();
+		for (auto& b: mt_borrados) MtDestruye(b.first); // (mt: sin traductores ya)
 		for (const auto& [key, entry]: programs) {
 			(void)key;
 			for (const auto& permutation: entry.permutations) {
@@ -3237,12 +3319,111 @@ struct PipelineCache::ProgramCache {
 	bool                                       warming = false;
 	std::vector<decltype(programs)::node_type> retired;
 	void ReleaseRetired() {
+		if (mt_indice != nullptr && !retired.empty()) { // (mt: un traductor puede tener sus programas en la mano)
+			const uint64_t marca = TexMt::Retirar();
+			for (auto& node: retired) mt_borrados.emplace_back(std::move(node), marca);
+			retired.clear();
+			return;
+		}
 		for (auto& node: retired)
 			for (const auto& permutation: node.mapped().permutations) {
 				DestroyShaderModule(device, permutation.handle.module);
 				if (permutation.handle.module) LiveCounters::g_shader_modules.fetch_sub(1, std::memory_order_relaxed);
 			}
 		retired.clear();
+	}
+
+	// ------------------------------------------------------------------ (mt paso 5b.1) indice para traductores
+	// Solo con KYTY_MT=1 y KYTY_CACHE_MT != 0 (si no, mt_indice es nulo: Get no publica, no retira y nada se aplaza).
+	struct PermMt {
+		ShaderProgram                                   handle;
+		const ShaderRecompiler::IR::CompiledShaderInfo* program = nullptr; // (en el deque de su entrada: estable)
+	};
+	using IndiceMt = ProgMt::Indice<ProgramKey, ProgramKeyHash, std::weak_ptr<const ShaderRecompiler::IR::ResourcePlan>,
+	                                ShaderRecompiler::IR::ResourceSpecialization, PermMt>;
+	std::unique_ptr<IndiceMt> mt_indice = TexMt::VistasMtOn() && CacheMt::Mode() != 0 ? std::make_unique<IndiceMt>() : nullptr;
+	std::vector<std::pair<decltype(programs)::node_type, uint64_t>> mt_borrados; // (entrada borrada, marca EBR)
+	void MtDestruye(decltype(programs)::node_type& node) {
+		for (const auto& permutation: node.mapped().permutations) {
+			DestroyShaderModule(device, permutation.handle.module);
+			if (permutation.handle.module) LiveCounters::g_shader_modules.fetch_sub(1, std::memory_order_relaxed);
+		}
+	}
+	void MtRecoger() {
+		mt_indice->Recoger();
+		if (mt_borrados.empty()) return;
+		const uint64_t minimo = TexMt::MinimoAbierto();
+		std::erase_if(mt_borrados, [&](auto& b) {
+			if (!TexMt::Liberable(b.second, minimo)) return false;
+			MtDestruye(b.first);
+			return true;
+		});
+	}
+	// (hilo de render, bajo m_mutex, al final de un Get con exito) Lo inmutable de la permutacion, para los traductores.
+	void MtPublica(SourceEntry& source, const Permutation& permutation) {
+		if (mt_indice == nullptr || permutation.table_mode || !permutation.handle) return;
+		auto*       node = mt_indice->Clave(lookup_key, std::weak_ptr<const ShaderRecompiler::IR::ResourcePlan>(source.resource_plan));
+		const auto& pub  = IndiceMt::PlanDe(*node);
+		if (pub.owner_before(source.resource_plan) || source.resource_plan.owner_before(pub))
+			mt_indice->CambiarPlan(*node, source.resource_plan); // (el plan se descargo y volvio en otro objeto)
+		mt_indice->Publicar(*node, permutation.specialization, SpecializationHash(permutation.specialization), false,
+		                    PermMt {permutation.handle, &permutation.program},
+		                    [&](const PermMt& p) { return p.handle.id == permutation.handle.id; });
+		MtRecoger();
+	}
+	// T (hilo de traduccion, sin cerrojo, dentro de una TexMt::Seccion abierta que dura hasta unir el trozo): el programa
+	// que Get daria con la memoria de ahora, o vacio con `motivo` (1 fallo, 2 memoria de la GPU, 3 plan descargado). Sin
+	// tabla (table_mode: fallo). input_info.stage.program apunta al programa publicado (vive hasta cerrar la seccion).
+	template <typename InputInfo>
+	ShaderProgram FindMt(const ShaderParams& params, InputInfo& input_info, uint32_t& push_data_cursor, uint32_t& motivo) const {
+		motivo = 1;
+		if (mt_indice == nullptr) return {};
+		ProgramKey key;
+		if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
+			key.stage = input_info.mesh.threads_num[0] != 0 ? ShaderType::Mesh : ShaderType::Vertex;
+		} else if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
+			key.stage = ShaderType::Pixel;
+		} else {
+			static_assert(std::is_same_v<InputInfo, ShaderComputeInputInfo>);
+			key.stage = ShaderType::Compute;
+		}
+		key.hash            = params.hash;
+		key.user_data_count = static_cast<uint32_t>(params.user_data.size());
+		key.code_size       = static_cast<uint32_t>(params.code.size());
+		BuildStageStaticKey(input_info, key.static_state);
+		const auto* node = mt_indice->Buscar(key);
+		if (node == nullptr) return {};
+		// (Se suelta al salir: si fue el ultimo, su deleter lo encola para el hilo de render.)
+		const std::shared_ptr<const ShaderRecompiler::IR::ResourcePlan> plan = IndiceMt::PlanDe(*node).lock();
+		if (plan == nullptr) return motivo = 3, ShaderProgram {};
+		const ShaderRecompiler::IR::SrtRuntime runtime {
+		    .user_data                  = params.user_data,
+		    .shader_base                = params.Base(),
+		    .read_memory                = ReadShaderRawGuestMemoryMt,
+		    .read_specialization_memory = ReadShaderGuestMemoryMt,
+		    .sync_memory                = SyncShaderGuestMemoryMt,
+		    .try_read_memory_span       = ReadShaderMemorySpan,
+		    .mapping_end                = ShaderMappingEnd,
+		};
+		t_mt_memoria_gpu = false;
+		ShaderRecompiler::IR::ResourceSnapshot       resources;
+		ShaderRecompiler::IR::ResourceSpecialization specialization;
+		const bool ok = ShaderRecompiler::IR::MaterializeResources(*plan, runtime, resources, specialization);
+		if (t_mt_memoria_gpu) return motivo = 2, ShaderProgram {};
+		if (!ok) return {};
+		const auto* found = IndiceMt::BuscarPerm(*node, specialization, SpecializationHash(specialization), false,
+		                                         [&](const PermMt& p) {
+			                                         const auto& layout = p.program->bindings;
+			                                         return layout.push_data_start_dword ==
+			                                                ShaderRecompiler::IR::PushData::StartFor(
+			                                                    push_data_cursor, layout.ShaderDataDwords());
+		                                         });
+		if (found == nullptr) return {};
+		input_info.stage.resources = std::move(resources);
+		input_info.stage.program   = found->perm.program;
+		found->perm.program->bindings.AdvancePushData(push_data_cursor);
+		motivo = 0;
+		return found->perm.handle;
 	}
 	// Programs Get translated itself (none the warmup or the prefetch had), and the time it took.
 	uint64_t render_translations = 0;
@@ -5939,7 +6120,7 @@ bool PipelineCache::TraceStage(const ShaderRecompiler::IR::CompiledShaderInfo& p
 	    .try_read_memory_span       = ReadMappedMemorySpan,
 	};
 	cache.EnsurePlan(*found->second.first);
-	return ShaderRecompiler::IR::TraceLinearSrtReads(found->second.first->resource_plan, runtime, trace);
+	return ShaderRecompiler::IR::TraceLinearSrtReads(*found->second.first->resource_plan, runtime, trace);
 }
 
 std::shared_ptr<const ShaderRecompiler::IR::LinearSrtPlan> PipelineCache::LinearPlan(
@@ -5949,7 +6130,7 @@ std::shared_ptr<const ShaderRecompiler::IR::LinearSrtPlan> PipelineCache::Linear
 	const auto        found = FindProgramSource(cache, program);
 	if (found == cache.by_program.end()) return {};
 	cache.EnsurePlan(*found->second.first);
-	return found->second.first->resource_plan.linear_srt;
+	return found->second.first->resource_plan->linear_srt;
 }
 
 ShaderRecompiler::IR::SrtUserDataUse PipelineCache::UserDataUse(const ShaderRecompiler::IR::CompiledShaderInfo& program) {
@@ -5958,7 +6139,7 @@ ShaderRecompiler::IR::SrtUserDataUse PipelineCache::UserDataUse(const ShaderReco
 	const auto        found = FindProgramSource(cache, program);
 	if (found == cache.by_program.end()) return {};
 	cache.EnsurePlan(*found->second.first);
-	return ShaderRecompiler::IR::UserDataUse(found->second.first->resource_plan);
+	return ShaderRecompiler::IR::UserDataUse(*found->second.first->resource_plan);
 }
 
 bool PipelineCache::RematerializeStage(const ShaderRecompiler::IR::CompiledShaderInfo& program,
@@ -5982,7 +6163,7 @@ bool PipelineCache::RematerializeStage(const ShaderRecompiler::IR::CompiledShade
 	ShaderRecompiler::IR::ResourceSpecialization        specialization;
 	const ShaderRecompiler::IR::ResourceSpecialization* borrowed = nullptr;
 	ShaderRecompiler::IR::MaterializeReport             report;
-	if (!ShaderRecompiler::IR::MaterializeResources(source->resource_plan, observed_runtime.Get(),
+	if (!ShaderRecompiler::IR::MaterializeResources(*source->resource_plan, observed_runtime.Get(),
 	                                                resources, specialization, &report,
 	                                                &source->specialization_guard, &borrowed)) {
 		return false;
@@ -6054,6 +6235,20 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 	}
 	result.vertex = m_program_cache->Get(vertex_params, vertex_info, push_data_cursor, table_mode, table_portable[0]);
 	return result;
+}
+
+// (mt paso 5b.1) T: ver ProgramCache::FindMt.
+ShaderProgram PipelineCache::FindProgramMt(const ShaderParams& params, ShaderVertexInputInfo& info, uint32_t& push_cursor,
+                                           uint32_t& motivo) const {
+	return m_program_cache->FindMt(params, info, push_cursor, motivo);
+}
+ShaderProgram PipelineCache::FindProgramMt(const ShaderParams& params, ShaderPixelInputInfo& info, uint32_t& push_cursor,
+                                           uint32_t& motivo) const {
+	return m_program_cache->FindMt(params, info, push_cursor, motivo);
+}
+ShaderProgram PipelineCache::FindProgramMt(const ShaderParams& params, ShaderComputeInputInfo& info, uint32_t& push_cursor,
+                                           uint32_t& motivo) const {
+	return m_program_cache->FindMt(params, info, push_cursor, motivo);
 }
 
 bool PipelineCache::TakeMaterializationFailure() {

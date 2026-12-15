@@ -28,6 +28,8 @@ enum class Motivo : uint8_t {
 	PaseEspecial,     // (paso 5a) etiqueta, WAIT_REG_MEM, modo 4, nativos, sombras, tej: camino actual, en orden
 	MemoriaGpu,       // (paso 5a) lee memoria que escribio la GPU sin sincronizar: en orden
 	FalloPipeline,    // (paso 5a) sin acierto sin cerrojo (FindGraphicsFast/FindComputeFast): crear es M
+	PlanDescargado,   // (paso 5b.1) el plan de recursos del programa esta fuera de memoria (weak_ptr caducado)
+	FalloPrograma,    // (paso 5b.1) programa de shader sin publicar para esa especializacion: compilar es M
 	Num
 };
 
@@ -44,6 +46,8 @@ enum class Motivo : uint8_t {
 		case Motivo::PaseEspecial: return "pase especial (en orden)";
 		case Motivo::MemoriaGpu: return "memoria escrita por la GPU (en orden)";
 		case Motivo::FalloPipeline: return "fallo de pipeline (M)";
+		case Motivo::PlanDescargado: return "plan de shader descargado (M)";
+		case Motivo::FalloPrograma: return "programa de shader sin publicar (M)";
 		default: return "ninguno";
 	}
 }

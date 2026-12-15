@@ -271,3 +271,21 @@ TSan (3 x 300): sin avisos. Controles detectados: grabar sin cortar ante una tra
 lo ya grabado (nuevo), M de un acierto que escribe antes de draws del mismo secundario (nuevo), no comparar
 id/vista/layout, no revisar sellos, sondeo que no corta ante fallo de pipeline.
   `g++ -std=c++20 -O2 -pthread -I src tests/MtSondeoSim.cpp -o /tmp/sondeosim && /tmp/sondeosim 5000 3`
+
+## 17. Paso 5b.1 (15/12): programas de shader para traductores (decisiones 1 y B)
+
+- `pipeline/programasMt.h`: indice sin cerrojo (un escritor, bajo `m_mutex`), nodos inmutables, EBR de `TexMt::Seccion`.
+- `ProgramCache` (pipelineCache.cpp): `resource_plan` pasa a `shared_ptr` (B). `NuevoPlan` solo al crear/restaurar;
+  una entrada descargada apunta a un plan vacio compartido (sin reservar en cada barrida); en la barrida, el
+  `linear_srt` se copia (no se mueve: el objeto del plan no cambia). Deleter `BorraPlanMt`: en un traductor encola y el
+  hilo de render destruye (`DrenaPlanesMt` al empezar `Get`). Con KYTY_MT=1 y KYTY_CACHE_MT != 0: `Get` publica al
+  final (`MtPublica`), retira al borrar una entrada (la entrada y sus modulos se destruyen con EBR, `mt_borrados`),
+  `ReleaseRetired` pasa por la EBR. Con KYTY_MT=0 `mt_indice` es nulo: ni publica, ni retira, ni aplaza nada.
+- T: `PipelineCache::FindProgramMt` (vertex/pixel/compute): clave, `weak_ptr::lock` (caducado: `PlanDescargado`),
+  `MaterializeResources` con lectores T y `shape_guard = nullptr` (pagina que falla o sincronizar: `MemoriaGpu`),
+  permutacion con la regla de `Get`. Sin modo tabla. La M (5c) tiene que comparar id Y recursos con `Get`.
+- Sim `tests/ProgramasMtSim.cpp`: 3 x 3000, N=1 y N=1-8, descargas/recargas de planes y borrados: 0 grabados distintos,
+  0 lecturas de memoria GPU, 0 usos de liberado, 0 planes destruidos en un traductor (~2,5 k soltados y destruidos en el
+  render), ~94 k cortes por plan descargado por semilla. TSan: limpio fuera del control sin EBR. 4 controles detectados.
+- Coste con KYTY_MT=0: una indireccion por acceso al plan (~0,1 ns medidos, 3 accesos por `Get`, frente a los us de
+  `MaterializeResources`). Sintaxis (clang): mismos errores de entorno antes y despues en los 7 TU.

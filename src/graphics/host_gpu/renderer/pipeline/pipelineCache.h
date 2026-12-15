@@ -121,6 +121,8 @@ struct PipelineVertexInputState {
 	bool operator==(const PipelineVertexInputState&) const = default;
 };
 
+struct ShaderParams; // (graphics/shader/shaderCompiler.h)
+
 struct ShaderProgram {
 	uint64_t         id     = 0;
 	vk::ShaderModule module = nullptr;
@@ -345,6 +347,16 @@ public:
 	// lo mismo que FindComputeFast (null con KYTY_CACHE_MT=0 o con una promocion pendiente: el traductor corta). Nadie lo
 	// llama con KYTY_MT=0.
 	[[nodiscard]] Pipeline* FindComputeMt(uint64_t id) { return FindComputeFast(id); }
+	// (mt paso 5b.1, T) El programa que GetGraphicsPrograms/GetComputeProgram darian para `params` (ya preparado con
+	// PrepareProgramInto) con la memoria de ahora, sin cerrojo y sin efectos: indice publicado por Get, SRT evaluada con
+	// lectores que no leen ni sincronizan memoria escrita por la GPU. Vacio con `motivo` 1 (fallo), 2 (memoria de la
+	// GPU) o 3 (plan descargado). Llamar dentro de una TexMt::Seccion abierta. Sin efecto (fallo) con KYTY_MT=0.
+	[[nodiscard]] ShaderProgram FindProgramMt(const ShaderParams& params, ShaderVertexInputInfo& info, uint32_t& push_cursor,
+	                                          uint32_t& motivo) const;
+	[[nodiscard]] ShaderProgram FindProgramMt(const ShaderParams& params, ShaderPixelInputInfo& info, uint32_t& push_cursor,
+	                                          uint32_t& motivo) const;
+	[[nodiscard]] ShaderProgram FindProgramMt(const ShaderParams& params, ShaderComputeInputInfo& info, uint32_t& push_cursor,
+	                                          uint32_t& motivo) const;
 
 private:
 	struct ProgramCache;

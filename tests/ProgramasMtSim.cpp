@@ -37,9 +37,39 @@ struct Clave {
 struct ClaveHash {
 	size_t operator()(const Clave& c) const { return c.k * 0x9E3779B97F4A7C15ull; }
 };
-struct Plan {
+struct PlanReal { // (ResourcePlan)
 	uint32_t a = 0, b = 0; // direcciones que lee la SRT
 };
+// Contadores del deleter (decision B): un plan nunca se destruye en un traductor.
+std::atomic<uint64_t> g_planes_en_traductor {0}, g_planes_encolados {0};
+std::mutex            g_cola_mx;
+std::vector<PlanReal*> g_cola; // (para el hilo de render)
+bool                   g_borra_en_traductor = false; // (control)
+struct BorraPlan {
+	void operator()(PlanReal* p) const {
+		if (TexMt::IsTranslator()) {
+			if (g_borra_en_traductor) {
+				g_planes_en_traductor.fetch_add(1, std::memory_order_relaxed);
+				delete p;
+				return;
+			}
+			g_planes_encolados.fetch_add(1, std::memory_order_relaxed);
+			const std::lock_guard l(g_cola_mx);
+			g_cola.push_back(p);
+			return;
+		}
+		delete p;
+	}
+};
+void DrenaCola() { // (hilo de render)
+	std::vector<PlanReal*> v;
+	{
+		const std::lock_guard l(g_cola_mx);
+		v.swap(g_cola);
+	}
+	for (auto* p: v) delete p;
+}
+using Plan = std::weak_ptr<const PlanReal>;
 struct Spec {
 	uint32_t va = 0, vb = 0;
 	bool     operator==(const Spec&) const = default;
@@ -54,7 +84,7 @@ struct Perm {
 };
 using Indice = ProgMt::Indice<Clave, ClaveHash, Plan, Spec, Perm>;
 
-enum class Error { Ninguno, SinEbr, NoCortaGpu, NoComparaId };
+enum class Error { Ninguno, SinEbr, NoCortaGpu, NoComparaId, BorraEnTraductor };
 
 struct Memoria {
 	std::array<std::atomic<uint32_t>, Dirs> valor {}, ram {}; // valor: lo que vale de verdad; ram: lo que ve la CPU
@@ -64,7 +94,8 @@ struct Memoria {
 // Doble de ProgramCache (solo el hilo de render).
 struct Cache {
 	struct Entrada {
-		Plan             plan;
+		std::shared_ptr<PlanReal> plan; // (SourceEntry::resource_plan, decision B)
+		bool                      fuera = false; // plan descargado (plan_out)
 		uint32_t         version = 0;
 		std::deque<std::pair<Spec, uint64_t>> perms;
 	};
@@ -81,6 +112,17 @@ struct Cache {
 		}
 		return mem->ram[d].load(std::memory_order_relaxed);
 	}
+	static std::shared_ptr<PlanReal> Nuevo(uint32_t k) {
+		return std::shared_ptr<PlanReal>(new PlanReal {(k * 7) % Dirs, (k * 13 + 5) % Dirs}, BorraPlan {});
+	}
+	// Descarga del plan (la barrida de planes): el objeto sale de la entrada (en Kyty va a `freed`, a un trabajador).
+	void Descarga(uint32_t k) {
+		std::lock_guard l(mx);
+		auto it = programas.find(k);
+		if (it == programas.end() || it->second.fuera) return;
+		it->second.plan.reset();
+		it->second.fuera = true;
+	}
 	static uint64_t Hash(const Spec& s) { return (uint64_t {s.va} * 0x100000001b3ull ^ s.vb) | 1; }
 	uint64_t Get(uint32_t k, uint32_t version, bool table_mode, uint32_t push) {
 		std::lock_guard l(mx);
@@ -91,9 +133,13 @@ struct Cache {
 			it = programas.end();
 		}
 		if (it == programas.end())
-			it = programas.try_emplace(k, Entrada {Plan {(k * 7) % Dirs, (k * 13 + 5) % Dirs}, version, {}}).first;
-		auto&      e = it->second;
-		const Spec s {Lee(e.plan.a), Lee(e.plan.b)};
+			it = programas.try_emplace(k, Entrada {Nuevo(k), false, version, {}}).first;
+		auto& e = it->second;
+		if (e.fuera) { // EnsurePlan: RestorePlan en un objeto nuevo
+			e.plan = Nuevo(k);
+			e.fuera = false;
+		}
+		const Spec s {Lee(e.plan->a), Lee(e.plan->b)};
 		uint64_t   id = 0;
 		for (const auto& [sp, i]: e.perms)
 			if (sp == s && (i & 1) == (table_mode ? 1u : 0u) && ((i >> 1) & 3) == push) id = i;
@@ -102,7 +148,9 @@ struct Cache {
 			e.perms.push_back({s, id});
 		}
 		if (indice != nullptr) { // (el enganche: al final de Get, lo inmutable)
-			auto* n = indice->Clave({k, 0}, e.plan);
+			auto* n = indice->Clave({k, 0}, Plan(e.plan));
+			const Plan& pub = Indice::PlanDe(*n);
+			if (pub.owner_before(e.plan) || e.plan.owner_before(pub)) indice->CambiarPlan(*n, Plan(e.plan));
 			indice->Publicar(*n, s, Hash(s), table_mode, Perm {id}, [&](const Perm& q) { return q.id == id; });
 			indice->Recoger();
 		}
@@ -113,7 +161,7 @@ struct Cache {
 // T: el sondeo de un programa. 0 = corte (fallo o memoria de la GPU).
 struct ResT {
 	uint64_t    id = 0;
-	bool        mem_gpu = false;
+	bool        mem_gpu = false, plan_fuera = false;
 	const Perm* perm = nullptr;
 };
 ResT BuscaT(const Indice& ix, Memoria& mem, uint32_t k, bool table_mode, uint32_t push, Error err,
@@ -121,6 +169,11 @@ ResT BuscaT(const Indice& ix, Memoria& mem, uint32_t k, bool table_mode, uint32_
 	ResT r;
 	const auto* n = ix.Buscar({k, 0});
 	if (n == nullptr) return r;
+	const std::shared_ptr<const PlanReal> plan = Indice::PlanDe(*n).lock(); // (se suelta al salir: deleter encola)
+	if (plan == nullptr) {
+		r.plan_fuera = true; // (motivo nuevo: plan descargado)
+		return r;
+	}
 	auto lee = [&](uint32_t d, uint32_t& v) {
 		if (mem.gpu[d].load(std::memory_order_acquire) != 0) {
 			if (err != Error::NoCortaGpu) return false;
@@ -130,7 +183,7 @@ ResT BuscaT(const Indice& ix, Memoria& mem, uint32_t k, bool table_mode, uint32_
 		return true;
 	};
 	Spec s;
-	if (!lee(n->plan.a, s.va) || !lee(n->plan.b, s.vb)) {
+	if (!lee(plan->a, s.va) || !lee(plan->b, s.vb)) {
 		r.mem_gpu = true;
 		return r;
 	}
@@ -143,6 +196,7 @@ ResT BuscaT(const Indice& ix, Memoria& mem, uint32_t k, bool table_mode, uint32_
 }
 
 struct Total {
+	uint64_t cortes_plan = 0, en_traductor = 0, encolados = 0;
 	uint64_t gets = 0, t_aciertos = 0, t_cortes_gpu = 0, t_fallos = 0, dif = 0, dif_grabadas = 0, liberada = 0,
 	         lecturas_gpu = 0, aplazados = 0, retiradas_fin = 0, conc_busquedas = 0;
 };
@@ -160,6 +214,7 @@ void Caso(uint64_t semilla, uint32_t hilos, Error err, Total& t) {
 	std::vector<std::thread> lectores;
 	for (uint32_t h = 0; h < hilos; ++h)
 		lectores.emplace_back([&, h] {
+			const TexMt::ScopedTranslator trad;
 			std::mt19937_64 rr(semilla * 31 + h);
 			while (!parar.load(std::memory_order_relaxed)) {
 				TexMt::Seccion sec = TexMt::Seccion::Abrir(); // (la del trozo)
@@ -189,14 +244,21 @@ void Caso(uint64_t semilla, uint32_t hilos, Error err, Total& t) {
 		} else if (tipo < 16) { // la GPU escribe (la RAM queda vieja hasta la lectura de vuelta)
 			mem.valor[d].store(static_cast<uint32_t>(r() % 4), std::memory_order_relaxed);
 			mem.gpu[d].store(1, std::memory_order_release);
-		} else if (tipo < (err == Error::SinEbr ? 40u : 20u)) { // cambia el codigo de un programa (warm_code distinto en el siguiente Get)
+		} else if (tipo < 26) { // la barrida descarga un plan
+			c.Descarga(static_cast<uint32_t>(r() % K));
+		} else if (tipo < (err == Error::SinEbr ? 46u : 30u)) { // cambia el codigo de un programa (warm_code distinto en el siguiente Get)
 			++version[r() % K];
 		} else { // un draw: T y luego M (Get) en orden; M compara
 			const uint32_t k = static_cast<uint32_t>(r() % K);
 			const bool     tm = (r() % 4) == 0;
 			const uint32_t push = static_cast<uint32_t>(r() % 2);
 			TexMt::Seccion sec = TexMt::Seccion::Abrir();
-			const ResT     x   = BuscaT(ix, mem, k, tm, push, err, lecturas_gpu);
+			ResT           x;
+			{
+				const TexMt::ScopedTranslator trad; // (el sondeo es de un traductor)
+				x = BuscaT(ix, mem, k, tm, push, err, lecturas_gpu);
+			}
+			if (x.plan_fuera) ++t.cortes_plan;
 			const uint64_t g   = c.Get(k, version[k], tm, push);
 			++t.gets;
 			if (x.mem_gpu) ++t.t_cortes_gpu;
@@ -210,6 +272,7 @@ void Caso(uint64_t semilla, uint32_t hilos, Error err, Total& t) {
 			}
 			if (err == Error::NoCortaGpu && x.id != 0 && x.id != g) ++t.dif_grabadas;
 		}
+		DrenaCola(); // (la materializacion: lo que soltaron los traductores se destruye aqui)
 		if (err == Error::SinEbr) { // (control: libera sin mirar las secciones)
 			std::lock_guard l(c.mx);
 			// Recoger con minimo infinito: se simula con secciones cerradas antes de usar (arriba) + recogida normal.
@@ -218,11 +281,14 @@ void Caso(uint64_t semilla, uint32_t hilos, Error err, Total& t) {
 	}
 	parar = true;
 	for (auto& h: lectores) h.join();
+	DrenaCola();
 	{
 		std::lock_guard l(c.mx);
 		ix.Recoger();
 	}
 	t.liberada += liberada.load();
+	t.en_traductor += g_planes_en_traductor.exchange(0);
+	t.encolados += g_planes_encolados.exchange(0);
 	t.lecturas_gpu += lecturas_gpu.load();
 	t.aplazados += ix.Aplazados();
 	t.retiradas_fin += ix.Retirados();
@@ -234,11 +300,15 @@ const char* Nombre(Error e) {
 		case Error::SinEbr: return "seccion cerrada antes de usar el programa (sin EBR)";
 		case Error::NoCortaGpu: return "T lee memoria escrita por la GPU sin cortar (nuevo)";
 		case Error::NoComparaId: return "M no compara el id de T con el de Get (nuevo)";
+		case Error::BorraEnTraductor: return "plan destruido en un traductor (nuevo)";
 		default: return "ninguno";
 	}
 }
 
 void Imprime(const char* que, const Total& t) {
+	std::printf("%s: cortes por plan descargado %llu, planes soltados por traductores %llu (todos destruidos en el render), "
+	            "destruidos en un traductor %llu\n  ",
+	            que, (unsigned long long)t.cortes_plan, (unsigned long long)t.encolados, (unsigned long long)t.en_traductor);
 	std::printf("%s: Get %llu, T aciertos %llu (iguales a Get %llu, distintos %llu: descartados en M), cortes por memoria "
 	            "de la GPU %llu, fallos %llu | grabados distintos %llu, lecturas de memoria GPU en T %llu, usos de "
 	            "programa liberado %llu, busquedas concurrentes %llu, liberaciones aplazadas por EBR %llu, retirados sin "
@@ -267,15 +337,19 @@ int main(int argc, char** argv) {
 			char que[64];
 			std::snprintf(que, sizeof que, "semilla %llu, %s", (unsigned long long)s, multi ? "N=1-8" : "N=1");
 			Imprime(que, t);
-			ok = ok && t.dif_grabadas == 0 && t.lecturas_gpu == 0 && t.liberada == 0 && t.retiradas_fin == 0;
+			ok = ok && t.dif_grabadas == 0 && t.lecturas_gpu == 0 && t.liberada == 0 && t.retiradas_fin == 0 &&
+			     t.en_traductor == 0 && t.cortes_plan != 0;
 		}
-	for (Error e: {Error::SinEbr, Error::NoCortaGpu, Error::NoComparaId}) {
+	for (Error e: {Error::SinEbr, Error::NoCortaGpu, Error::NoComparaId, Error::BorraEnTraductor}) {
 		Total t;
+		g_borra_en_traductor = e == Error::BorraEnTraductor;
 		for (uint64_t i = 0; i < 300; ++i) Caso(77777ull + i, 4, e, t);
-		const bool det = t.liberada != 0 || t.lecturas_gpu != 0 || t.dif_grabadas != 0;
-		std::printf("CONTROL %s: %s (usos de liberado %llu, lecturas GPU %llu, grabados distintos %llu)\n", Nombre(e),
-		            det ? "DETECTADO" : "NO DETECTADO", (unsigned long long)t.liberada, (unsigned long long)t.lecturas_gpu,
-		            (unsigned long long)t.dif_grabadas);
+		g_borra_en_traductor = false;
+		const bool det = t.liberada != 0 || t.lecturas_gpu != 0 || t.dif_grabadas != 0 || t.en_traductor != 0;
+		std::printf("CONTROL %s: %s (usos de liberado %llu, lecturas GPU %llu, grabados distintos %llu, planes destruidos en "
+		            "traductor %llu)\n",
+		            Nombre(e), det ? "DETECTADO" : "NO DETECTADO", (unsigned long long)t.liberada,
+		            (unsigned long long)t.lecturas_gpu, (unsigned long long)t.dif_grabadas, (unsigned long long)t.en_traductor);
 		ok = ok && det;
 	}
 	// KYTY_MT=0: sin indice, Get no publica ni retira; ninguna destruccion se aplaza (ni marcas ni recogida).
