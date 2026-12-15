@@ -247,6 +247,8 @@ private:
 	bool                m_state_only    = false;
 	Mt::Foto::Pasada*   m_foto_mt = nullptr; // [MT-FOTO]
 	void FotoMtPaso(const uint32_t* packet, uint32_t opcode); // [MT-FOTO]
+	void FotoMtAnota(const uint32_t* packet, uint32_t opcode) noexcept; // [MT-FOTO]
+	[[nodiscard]] bool FotoMtMarcador(const uint32_t* packet, uint32_t remaining_dw) noexcept; // [MT-FOTO]
 	void FotoMtToma(Mt::Foto::Estado& e) const; // [MT-FOTO]
 	[[nodiscard]] bool FotoMtIgual(const Mt::Foto::Estado& e) const; // [MT-FOTO]
 	// (rn-envio) La lista nativa de un tramo de DCB parada en un WAIT_REG_MEM: se reanuda al volver a `m_rn_paquete`.

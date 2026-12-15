@@ -76,9 +76,18 @@ print(f'opcodes con manejador: {len(mapa)}, que corre la pasada: {len(pasa)}')
 print(f'cambian estado de la foto y la pasada NO los ejecuta (diferencia prevista; la mide KYTY_MT_VERIFICA=1): {len(r)}')
 for op, h, p in r:
     print(f'  {op} ({h}): ' + '; '.join(p[:3]))
-# control: quitar SET_CONTEXT_REG de la pasada tiene que aparecer
+# (pg6, revision del log 20261215-202444) NOP R_ZERO con marcador 0x6875xxxx (CpOpMarker): los ids que cambian el estado
+# (SetUserDataMarker) tienen que ser los que aplica la pasada de la foto (FotoMtMarcador).
+mk = cuerpo_de(hd, 'KYTY_CP_OP_PARSER(CpOpMarker)')
+ids_serie = set(int(x, 16) for x in re.findall(r'case (0x[0-9a-f]+): cp\.SetUserDataMarker', mk))
+fm = cuerpo_de(gr, 'bool CommandProcessor::FotoMtMarcador(')
+ids_foto = set(int(x, 16) for x in re.findall(r'if \(id == (0x[0-9a-f]+)\) return SetUserDataMarker', fm))
+marcadores_ok = ids_serie == ids_foto and len(ids_serie) != 0
+print(f'marcadores de user data que cambian estado en la serie {sorted(ids_serie)}, que aplica la pasada de la foto {sorted(ids_foto)}:',
+      'IGUALES' if marcadores_ok else 'DISTINTOS')
+# control: quitar NUM_INSTANCES de la pasada tiene que aparecer
 control = informe(pasa - {'IT_NUM_INSTANCES'})
 det = any(op == 'IT_NUM_INSTANCES' for op, _, _ in control)
 print('control (NUM_INSTANCES fuera de la pasada):', 'detectado' if det else 'NO detectado')
-print('OK' if det else 'FALLO')
-sys.exit(0 if det else 1)
+print('OK' if det and marcadores_ok else 'FALLO')
+sys.exit(0 if det and marcadores_ok else 1)

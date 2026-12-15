@@ -21,12 +21,13 @@
 #include <vector>
 
 namespace {
-enum Op : uint32_t { SET = 1, SETIND, IBASE, NINST, WRITE, IB, DRAW, DRAWIND, PUSH, POP, CLEAR, CONDEXEC, NOP, SALTA, INCDE };
+enum Op : uint32_t { SET = 1, SETIND, IBASE, NINST, WRITE, IB, DRAW, DRAWIND, PUSH, POP, CLEAR, CONDEXEC, NOP, SALTA, INCDE, MARCA };
 constexpr uint32_t NReg = 64, NMem = 256;
 uint32_t H(Op op, uint32_t len) { return (op << 8u) | len; }
 
 struct Estado {
-	std::array<uint32_t, NReg> r {}, guardado {};
+	std::array<uint32_t, NReg> r {}, guardado {}, tipo {};
+	uint32_t                   marcador = 0; // (NOP de marcador de user data: el tipo de las SET siguientes)
 	bool     pushed = false;
 	uint32_t ibase = 0, ninst = 1, de = 0;
 	bool operator==(const Estado&) const = default;
@@ -37,7 +38,7 @@ struct Foto {
 };
 struct Opc {
 	bool omite_setind = false, ib_no_seguido = false, orden_cambiado = false, gpu_escribe = false;
-	bool pasada_antes_del_reseteo = false, sin_resync = false; // (revision: Reset/ResetDeCe; ventana sin resincronizar)
+	bool pasada_antes_del_reseteo = false, sin_resync = false, omite_marcador = false; // (revision: Reset/ResetDeCe; ventana sin resincronizar)
 	size_t tope = Libs::Graphics::Mt::Foto::TopeFotos;
 };
 struct Res {
@@ -95,7 +96,10 @@ struct Proc {
 				continue;
 			}
 			switch (op) {
-				case SET: s.r[p[1] % NReg] = p[2]; break;
+				case SET: s.r[p[1] % NReg] = p[2], s.tipo[p[1] % NReg] = s.marcador, s.marcador = 0; break;
+				case MARCA:
+					if (!(pasada && o->omite_marcador)) s.marcador = p[1];
+					break;
 				case SETIND:
 					if (pasada && o->omite_setind) break;
 					for (uint32_t k = 0; k < p[2]; ++k) s.r[(p[1] + k) % NReg] = Lee(p[3] + k);
@@ -153,6 +157,7 @@ std::vector<uint32_t> Lista(std::mt19937_64& r, size_t n, uint32_t nib, bool con
 		else if (k < 83) l.insert(l.end(), {H(POP, 1)});
 		else if (k < 84) l.insert(l.end(), {H(CLEAR, 1)});
 		else if (k < 85) l.insert(l.end(), {H(INCDE, 1)});
+		else if (k < 86 && con_ib) l.insert(l.end(), {H(MARCA, 2), 1 + static_cast<uint32_t>(r() % 2)});
 		else if (k < 87) l.insert(l.end(), {H(CONDEXEC, 3), static_cast<uint32_t>(r() % NMem), 1 + static_cast<uint32_t>(r() % 3)});
 		else if (k < 89 && con_salta) { // un tramo de draws solos (sin estado) que la serie salta
 			const uint32_t m = r() % 50 == 0 ? 300 + static_cast<uint32_t>(r() % 300) : 1 + static_cast<uint32_t>(r() % 4); // (a veces > ventana)
@@ -243,7 +248,8 @@ int main(int argc, char** argv) {
 	           {"control: orden cambiado (dos SET seguidos al reves)", {.orden_cambiado = true}},
 	           {"control: memoria escrita por la GPU durante la DCB", {.gpu_escribe = true}},
 	           {"control: pasada antes de Reset/ResetDeCe (la revision de ddb814323)", {.pasada_antes_del_reseteo = true}},
-	           {"control: ventana sin resincronizar (la serie salta mas de 256 draws)", {.sin_resync = true}}};
+	           {"control: ventana sin resincronizar (la serie salta mas de 256 draws)", {.sin_resync = true}},
+	           {"control: la pasada no aplica los NOP de marcador de user data (log 20261215-202444)", {.omite_marcador = true}}};
 	for (const auto& c: ctl) {
 		Res acc;
 		std::mt19937_64 r(77);

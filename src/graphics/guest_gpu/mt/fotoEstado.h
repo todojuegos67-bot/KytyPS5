@@ -41,9 +41,24 @@ struct Estado {
 	bool             predicate_skip = false;
 };
 
+// Los ultimos paquetes que vio el bucle de ProcessPm4 (direccion y opcode), para saber en la primera diferencia que
+// paquetes recorrio la pasada y cuales la serie antes del mismo draw (uno que la serie toma por otro camino no sale).
+struct Rastro {
+	static constexpr uint32_t N = 16;
+	const uint32_t* p[N] {};
+	uint8_t         op[N] {};
+	uint32_t        i = 0;
+	void            Anota(const uint32_t* q, uint32_t o) noexcept {
+        p[i % N]  = q;
+        op[i % N] = static_cast<uint8_t>(o);
+        ++i;
+	}
+};
+
 struct Foto {
 	const uint32_t* paquete = nullptr; // el draw/dispatch (direccion en la DCB o en su IB)
 	uint32_t        opcode = 0, anterior = 0; // su opcode y el del paquete anterior de la pasada
+	Rastro          rastro; // (con KYTY_MT_VERIFICA=1) los paquetes de la pasada antes de este
 	Estado          e;
 };
 
@@ -54,6 +69,8 @@ struct Pasada {
 	std::vector<std::unique_ptr<Foto>> fotos; // (reutilizadas entre DCB: sin reservar por draw)
 	size_t                            n = 0, cursor = 0;
 	bool                              tomando = false; // true: en la pasada (toma); false: en la serie (compara)
+	bool                              verifica = false;
+	Rastro                            rastro_pasada, rastro_serie;
 };
 
 } // namespace Libs::Graphics::Mt::Foto

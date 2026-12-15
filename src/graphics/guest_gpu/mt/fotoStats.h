@@ -2,8 +2,10 @@
 #define EMULATOR_SRC_GRAPHICS_GUEST_GPU_MT_FOTOSTATS_H_
 // (kyty-base-multihilo, paso 6b, docs §28) Contadores de la FOTO de estado por draw (mt/fotoEstado.h): solo el hilo de
 // render los toca. Sin tipos de Kyty: los imprime el log [mt] (enganche.h).
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 
 namespace Libs::Graphics::Mt::Foto {
 
@@ -18,7 +20,25 @@ struct Stats {
 	uint64_t bytes_max  = 0; // lo maximo que ocupo el vector de fotos de una DCB
 	uint32_t frame = 0, frame_log = 0;
 	bool     hay_primera = false;
-	char     primera[512] {};
+	char     primera[2048] {};
+	// Desglose de las diferencias por parte / campo / opcode del paquete (y hueco de user data con su uso por el shader).
+	struct Clave {
+		char     k[128] {};
+		uint64_t n = 0;
+	};
+	Clave    desglose[48] {};
+	uint64_t desglose_otros = 0;
+	void     Suma(const char* clave) {
+        for (auto& c: desglose) {
+            if (c.n != 0 && std::strcmp(c.k, clave) == 0) return void(++c.n);
+            if (c.n == 0) {
+                std::snprintf(c.k, sizeof c.k, "%s", clave);
+                c.n = 1;
+                return;
+            }
+        }
+        ++desglose_otros;
+	}
 };
 [[nodiscard]] inline Stats& S() {
 	static Stats s;
@@ -43,7 +63,19 @@ inline void Log(double seg, bool verifica) {
 		            static_cast<unsigned long long>(s.diferencias), static_cast<unsigned long long>(s.sin_foto), static_cast<unsigned long long>(s.resync),
 		            static_cast<double>(s.compara_ns) / 1e6 / f);
 	std::printf("\n");
+	if (verifica && s.diferencias != 0) {
+		Stats::Clave orden[48];
+		std::copy(std::begin(s.desglose), std::end(s.desglose), orden);
+		std::sort(std::begin(orden), std::end(orden), [](const Stats::Clave& a, const Stats::Clave& b) { return a.n > b.n; });
+		std::printf("[mt-foto] desglose de diferencias:");
+		for (const auto& c: orden)
+			if (c.n != 0) std::printf(" [%s] %llu", c.k, static_cast<unsigned long long>(c.n));
+		if (s.desglose_otros != 0) std::printf(" [otras claves] %llu", static_cast<unsigned long long>(s.desglose_otros));
+		std::printf("\n");
+	}
 	if (s.hay_primera) std::printf("[mt-foto] primera diferencia: %s\n", s.primera);
+	for (auto& c: s.desglose) c = Stats::Clave {};
+	s.desglose_otros = 0;
 	s.hay_primera = false;
 	s.dcbs = s.dcbs_ccb = s.fotos = s.incompletas = s.sobre_tope = s.resync = s.comparadas = s.iguales = s.diferencias = s.sin_foto = 0;
 	s.pasada_ns = s.compara_ns = s.bytes_max = 0;

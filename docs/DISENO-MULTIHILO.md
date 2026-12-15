@@ -783,3 +783,24 @@ de linea).
   "resincronizados"). Simulacion: controles nuevos "pasada antes del reseteo" y "ventana sin resincronizar", detectados;
   tramos de 300-600 draws saltados resincronizan con 0 diferencias; tope pequeno: 0 diferencias, draws sobre el tope sin
   foto.
+- (log 20261215-202444-694, Boletaria, VERIFICA) ~24 % de draws/dispatches distintos, todas las primeras diferencias en
+  `m_cs.cs_user_sgpr` (palabras +0x3b8 / +0x3d0 de HW::Shader = value[2] / value[8]; offsetof medido) en DISPATCH_DIRECT
+  (0x15) y DRAW_INDEX_AUTO (0x2d), foto con valor y real 0 o distinto.
+  - Encontrado en el codigo (seguro): los NOP R_ZERO de marcador de user data (CpOpMarker 0x6875xxxx, ids 0x4 Vsharp y 0xd
+    Region) cambian `m_user_data_marker` (el TIPO de las user SGPR que se escriben despues) y StatePassRuns no los corre:
+    la foto tenia tipo Unknown. Arreglado SOLO en la pasada de la foto (`FotoMtMarcador`, antes de StatePassRuns; la de
+    KYTY_SPECULATE=4/prep-mt no cambia). FotoPasadaCheck comprueba que los ids son los mismos que CpOpMarker.
+  - NO explicado aun: el VALOR distinto en value[2]/value[8]. Revisado sin encontrar escritor distinto: SET_SH_REG por la
+    via normal, sh-rapido (ShRapidoApply), el carril de registros, compute-puro (aplica los SET_SH_REG con el manejador
+    normal), Port2 (flujos sellados), G1/regfile (bloques indirectos), Reset/R_DISPATCH_RESET. Para cerrarlo, el log
+    nuevo da: desglose de TODAS las diferencias por parte/campo/opcode y, en user data de CS, el hueco y si el shader lo
+    usa (`cs_regs.user_sgpr`); y en la primera, los ultimos 16 paquetes que recorrieron la pasada y la serie antes de ese
+    draw (desplazamiento en palabras:opcode): un paquete que la serie no recorre por el bucle (otro camino) no sale en su
+    rastro. Si los huecos distintos resultan "no usado", la comparacion (y la foto) solo debe mirar las SGPR que el
+    shader lee.
+- Coste medido (mismo log): ~4800 fotos/frame x 6720 B (HW::Shader 1208 B, dos HW::Context), max 10,9 MB/DCB, pasada
+  1,46 ms/frame + comparar 0,85 ms/frame (solo con VERIFICA). Propuesta (no hecha): (1) la pasada en un hilo aparte como
+  prep-mt (fuera del hilo de render: 0 ms ahi, la foto lista antes de que la serie llegue); (2) foto incremental: una
+  base por DCB y, por draw, solo los registros escritos desde la foto anterior (los manejadores escriben por las tablas
+  g_hw_*_func: registrar offset+valor en la pasada; ~decenas de palabras por draw en vez de 6720 B); (3) o solo lo que lee
+  el traductor (extractorKyty: registros del draw, user SGPR usadas por etapa, programa), comparado igual.
