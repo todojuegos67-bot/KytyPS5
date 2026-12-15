@@ -3487,6 +3487,10 @@ struct PipelineCache::ProgramCache {
 		PipelineRecipe::RegisterModule(module, spirv, options.stage != ShaderType::Compute || FinalRecipesEnabled());
 		if (options.stage != ShaderType::Compute) {
 			RegisterBindlessSet3Twin(device, module, spirv);
+		} else {
+			// Copia hasta que su pipeline se cree: si el driver lo rechaza, el ultimo reintento
+			// (spirv-opt) y el volcado _ShaderDump/fallo-* la usan. Se suelta al crear la pipeline.
+			PipelineRecipe::KeepComputeSpirv(module, spirv);
 		}
 		Aftermath::NoteShader(options.shader_hash, spirv.data(), spirv.size());
 		// KYTY_POPS_NOINTERLOCK=1 (v438zh): a pixel shader with a fragment interlock also gets a

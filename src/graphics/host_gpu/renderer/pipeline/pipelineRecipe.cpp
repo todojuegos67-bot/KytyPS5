@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderPrecompileProgress.h"
 
 #include <cstdio>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <deque>
@@ -246,7 +247,28 @@ bool FindModuleHash(vk::ShaderModule module, Hash128& hash) {
 	return true;
 }
 
+static std::mutex                                                   g_compute_spirv_mutex;
+static std::unordered_map<VkShaderModule, std::vector<uint32_t>>    g_compute_spirv;
+
+void KeepComputeSpirv(vk::ShaderModule module, std::span<const uint32_t> spirv) {
+	std::lock_guard lock(g_compute_spirv_mutex);
+	g_compute_spirv[static_cast<VkShaderModule>(module)].assign(spirv.begin(), spirv.end());
+}
+
+void DropComputeSpirv(vk::ShaderModule module) {
+	std::lock_guard lock(g_compute_spirv_mutex);
+	g_compute_spirv.erase(static_cast<VkShaderModule>(module));
+}
+
 bool FindModuleSpirv(vk::ShaderModule module, std::vector<uint32_t>& words) {
+	{
+		std::lock_guard lock(g_compute_spirv_mutex);
+		const auto      found = g_compute_spirv.find(static_cast<VkShaderModule>(module));
+		if (found != g_compute_spirv.end()) {
+			words = found->second;
+			return true;
+		}
+	}
 	Hash128 hash;
 	if (!FindModuleHash(module, hash)) {
 		return false;

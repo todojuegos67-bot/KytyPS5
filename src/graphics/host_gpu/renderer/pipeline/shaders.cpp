@@ -38,6 +38,7 @@
 #include <cstdlib>
 #include <limits>
 #include <cstdio>
+#include <filesystem>
 #include <thread>
 #include <mutex>
 #include <memory>
@@ -2984,6 +2985,22 @@ static bool DriverRetrySpirvEnabled() {
 	return enabled;
 }
 
+// Volcado del SPIR-V de un compute que el driver rechaza: _ShaderDump/fallo-<hash>-<tipo>.spv
+// (orig = el traducido, opt = el reescrito por spirv-opt), para analizarlo fuera del juego.
+static void DumpFailedComputeSpirv(uint64_t hash, const char* kind, const std::vector<uint32_t>& words) {
+	std::error_code ec;
+	std::filesystem::create_directories("_ShaderDump", ec);
+	char name[96];
+	std::snprintf(name, sizeof(name), "_ShaderDump/fallo-%016llx-%s.spv", static_cast<unsigned long long>(hash), kind);
+	FILE* file = std::fopen(name, "wb");
+	const bool ok = file != nullptr && std::fwrite(words.data(), sizeof(uint32_t), words.size(), file) == words.size();
+	if (file != nullptr) {
+		std::fclose(file);
+	}
+	std::fprintf(stderr, "[cs-fallo] shader %016llx: volcado %s (%zu palabras)%s\n", static_cast<unsigned long long>(hash),
+	             name, words.size(), ok ? "" : " FALLO al escribir");
+}
+
 static bool RewriteSpirvForDriver(uint64_t hash, std::vector<uint32_t> words, std::vector<uint32_t>& out) {
 	if (words.size() < 5u || words[0] != 0x07230203u) {
 		return false;
@@ -3031,6 +3048,11 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
                             vk::ShaderModule compute_module, vk::PipelineCache driver_cache) {
 	EXIT_IF(compute_module == nullptr);
 	g_compute_was_prebuilt = false;
+	// La copia del SPIR-V (KeepComputeSpirv) solo hace falta mientras se crea la pipeline.
+	struct DropSpirvCopy {
+		vk::ShaderModule module;
+		~DropSpirvCopy() { PipelineRecipe::DropComputeSpirv(module); }
+	} const drop_spirv_copy_ {compute_module};
 
 	vk::PipelineShaderStageCreateInfo                     comp_shader_stage_info {};
 	vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo comp_subgroup_size {};
@@ -3230,8 +3252,15 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 			// rendimiento), validado. Otra forma del mismo codigo para el compilador del driver.
 			std::vector<uint32_t> words;
 			std::vector<uint32_t> rewritten_words;
-			if (PipelineRecipe::FindModuleSpirv(compute_module, words) &&
-			    RewriteSpirvForDriver(hash, words, rewritten_words)) {
+			const bool have_words = PipelineRecipe::FindModuleSpirv(compute_module, words);
+			if (have_words) {
+				DumpFailedComputeSpirv(hash, "orig", words);
+			}
+			const bool rewrite_ok = have_words && RewriteSpirvForDriver(hash, words, rewritten_words);
+			if (have_words && !rewritten_words.empty()) {
+				DumpFailedComputeSpirv(hash, "opt", rewritten_words);
+			}
+			if (rewrite_ok) {
 				vk::ShaderModuleCreateInfo module_info {};
 				module_info.codeSize = rewritten_words.size() * sizeof(uint32_t);
 				module_info.pCode    = rewritten_words.data();
@@ -3254,8 +3283,8 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 					graphics.device.destroyShaderModule(rewritten_module, nullptr); // la pipeline ya no lo necesita
 					rewritten = result == vk::Result::eSuccess && pipeline.pipeline != nullptr;
 				}
-			} else {
-				std::fprintf(stderr, "[cs-fallo] shader %016llx: sin SPIR-V del almacen para reescribir\n",
+			} else if (!have_words) {
+				std::fprintf(stderr, "[cs-fallo] shader %016llx: sin SPIR-V del modulo para reescribir\n",
 				             static_cast<unsigned long long>(hash));
 			}
 		}
@@ -3925,6 +3954,7 @@ bool ComputeWarmPipeline(GraphicContext& graphics, vk::PipelineCache driver_cach
 	const uint64_t          spirv_hash = PipelineRecipe::HashWords(spirv).low;
 	const vk::PipelineCache shard      = AuxCacheFor(AuxCache::Compute, spirv_hash);
 	g_warm_module_hash                 = spirv_hash;
+	PipelineRecipe::KeepComputeSpirv(module, spirv); // CreatePipelineInternal la suelta al salir
 	CreatePipelineInternal(graphics, pipeline, input_info, module, shard ? shard : driver_cache);
 	g_warm_module_hash = 0;
 	// Diagnosis (v437n, KYTY_WARM_LOG=1): the same pipeline again at once: does the cache serve it?

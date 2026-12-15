@@ -51,6 +51,11 @@ void SetSpirvStore(const std::filesystem::path& directory);
 // The SPIR-V of a registered module, from the SPIR-V store (its queue or its file). False when
 // the store is off or never got it. Used only after a driver failed to compile the module.
 [[nodiscard]] bool             FindModuleSpirv(vk::ShaderModule module, std::vector<uint32_t>& words);
+// Copia en memoria del SPIR-V de un modulo compute recien creado, hasta que su pipeline se crea
+// (DropComputeSpirv): asi el reintento de un compute que el driver rechaza siempre tiene el SPIR-V,
+// sin depender del almacen ni de KYTY_FINAL_RECIPES. FindModuleSpirv la mira primero.
+void KeepComputeSpirv(vk::ShaderModule module, std::span<const uint32_t> spirv);
+void DropComputeSpirv(vk::ShaderModule module);
 
 // v391 (Mac 11-11, "finish 391"): module identities. A recipe names each stage by the hash of its
 // SPIR-V, so a recompiler change (v389's probe) left every recipe naming SPIR-V this build no
