@@ -3,6 +3,7 @@
 // bytes. Interleaves game CPU reads/writes (faults), emulator backing reads/writes, GPU writes (guards), deletes,
 // unmaps, AMM/APR busy windows, worker compare/drop steps, submits and fence completions at random points.
 #include <algorithm>
+#include <functional>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -14,7 +15,7 @@
 #include <vector>
 using u64 = uint64_t;
 static const u64 RING = 64ull << 20, BUDGET = 8ull << 20, PAGE = 4096, QUIET = 120, ARMS = 32;
-static std::map<std::string, u64> V; static u64 C_cleanok=0,C_discard=0,C_inj=0,C_ooo=0,C_drop=0,C_rest=0,C_cancel=0,C_check=0;
+static std::map<std::string, u64> V; static u64 C_spfail=0,C_cleanok=0,C_discard=0,C_inj=0,C_ooo=0,C_drop=0,C_rest=0,C_cancel=0,C_check=0;
 #define VIOL(m) (V[m]++)
 enum Layout { UNDEF, RO, GENERAL, XFER };
 enum class St { Arming, Dropped, Restoring, Cancelled };
@@ -41,7 +42,7 @@ struct Sim {
 	bool P(double p) { return (rng() >> 11) * (1.0 / 9007199254740992.0) < p; }
 	// --- fake device
 	u64 open_cmds = 0;
-	void submit() { done = tick; tick++; open_cmds = 0;
+	void submit() { gpu_waits_helpers(); done = tick; tick++; open_cmds = 0;
 		for (auto it = pending_ring.begin(); it != pending_ring.end();) { if (it->first <= done) { ring_val[it->second.first] = it->second.second; it = pending_ring.erase(it); } else ++it; } }
 	bool record(Img& im, bool ring, u64 off, u64 bufsize, u64* content) {
 		if (im.layout == UNDEF) return false;                 // OffloadRecordDownload refuses
@@ -75,6 +76,7 @@ struct Sim {
 		if (restoring.count(im.id)) return true;
 		auto it = entries.find(im.id); if (it == entries.end()) return false;
 		Entry* e = it->second;
+		gpu_waits_entry_mutex();
 		if (e->st != St::Dropped) { C_cancel++; e->st = St::Cancelled; forget(im.id); return true; }
 		u64 c; if (!record(im, false, 0, (im.size + 3) & ~3ull, &c)) { VIOL("vuelta sin descarga posible"); return false; }
 		C_rest++; e->st = St::Restoring; restoring[im.id] = {tick, c, im.id}; im.state = 0; return true;
@@ -100,6 +102,7 @@ struct Sim {
 		if (!worker_drops.empty() && P(.7)) {
 			auto [e, h] = worker_drops.front();
 			if (!e_flipped) { e_old = clean_epoch++; e_flipped = true; }
+			worker_waits_readers();
 			if (active[e_old & 1] != 0) return;            // WaitCleanReaders: espera (sin bloquear al hilo de la GPU)
 			e_flipped = false; worker_drops.pop_front();
 			auto it = entries.find(e->img);
@@ -119,6 +122,45 @@ struct Sim {
 			auto it = imgs.find(w.id);
 			if (w.mapped && it != imgs.end() && ram[w.id] == DROP) VIOL("recorrido SRT lee por puntero una pagina soltada");
 			if (w.left-- == 0) { active[w.epoch & 1]--; walkers[i] = walkers.back(); walkers.pop_back(); } else ++i; } }
+	// Grafo de espera entre hilos: G (GPU), S (StagePrep), D (delegado: DrawPrepScanner / CP sin renderizador),
+	// H (ayudantes), W (trabajador), C (juego). wait[a][b] = a espera a b en este instante.
+	enum Th { G, S, D, H, W, C, NT };
+	bool wait[NT][NT] = {};
+	bool Cycle() { // DFS
+		int color[NT] = {};
+		std::function<bool(int)> dfs = [&](int u) { color[u] = 1; for (int v = 0; v < NT; v++) if (wait[u][v]) { if (color[v] == 1) return true; if (!color[v] && dfs(v)) return true; } color[u] = 2; return false; };
+		for (int u = 0; u < NT; u++) if (!color[u] && dfs(u)) return true; return false; }
+	void CheckWaits(const char* what) { if (Cycle()) VIOL(what); }
+	// StagePrep: el hilo de la GPU espera su Join con el renderizador tomado mientras el trabajo lee.
+	void stage_prep_job(Img& im) {
+		wait[G][S] = true;
+		bool dropped = entries.count(im.id) || restoring.count(im.id);
+		if (dropped) {
+#ifdef OLD_STAGEPREP
+			wait[S][G] = true; CheckWaits("ciclo de espera G->S->G (StagePrep pide la vuelta con el Join)"); wait[S][G] = false;
+			restore_range(im, 1, true);
+#else
+			C_spfail++; // lectura rechazada: el recorrido se repite en el hilo de la GPU (que si restaura)
+#endif
+		} else {
+			// lectura validada: si a media lectura se arma o suelta, falla
+			u64 g0 = gen; if (P(.3)) { worker_step(); arm_results(); worker_step(); }
+			bool ok = g0 == gen && !(entries.count(im.id) || restoring.count(im.id));
+			if (ok && ram[im.id] == DROP) VIOL("StagePrep lee pagina soltada");
+			if (!ok) C_spfail++;
+		}
+		wait[G][S] = false;
+		// el hilo de la GPU repite el recorrido por el camino exacto: restaura si hace falta
+		if (entries.count(im.id)) restore_range(im, 1, true);
+		if (ram[im.id] == DROP) VIOL("recorrido exacto lee pagina soltada");
+	}
+	// Delegado D (fallo directo): D espera a G por SendCommandSync; G nunca espera a D.
+	void delegate_fault(Img& im) { wait[D][G] = true; CheckWaits("ciclo de espera con el delegado"); restore_range(im, 0, true); wait[D][G] = false; }
+	// Trabajador: espera a los recorridos limpios (S, D, G) sin tener el mutex de la entrada; G solo espera ese
+	// mutex mientras W hace hash+soltar (sin esperar a nadie).
+	void worker_waits_readers() { wait[W][S] = wait[W][D] = wait[W][G] = true; CheckWaits("ciclo de espera con el trabajador (lectores)"); wait[W][S] = wait[W][D] = wait[W][G] = false; }
+	void gpu_waits_entry_mutex() { wait[G][W] = true; CheckWaits("ciclo de espera con el trabajador (mutex)"); wait[G][W] = false; }
+	void gpu_waits_helpers() { wait[G][H] = true; CheckWaits("ciclo de espera con ayudantes"); wait[G][H] = false; }
 	std::deque<u64> cancelled; std::vector<Entry*> orphans; bool e_flipped = false; u64 e_old = 0;
 	void delete_if_orphan(Entry*) {}
 	u64 last_front = 0, stuck = 0;
@@ -199,11 +241,16 @@ struct Sim {
 					bool ok = gen == gen0 && !(entries.count(im.id) || restoring.count(im.id));
 					if (ok && v != im.content && im.state != -1) VIOL("ayudante C lectura limpia incorrecta"); C_cleanok += ok; }
 			} else if (P(.5)) { // acceso directo: fallo -> vuelta (SendCommandSync / ReacquireScope)
-				if (watched[im.id]) restore_range(im, 0, true);
+				if (watched[im.id]) delegate_fault(im);
 				if (ram[im.id] == DROP) VIOL("ayudante C lee pagina soltada");
 			} else { // recorrido SRT con puntero guardado (GuestPageReadCache) durante varios pasos
 				walkers.push_back({im.id, (entries.count(im.id) || restoring.count(im.id)) ? false : true, clean_epoch, R(20)}); active[clean_epoch & 1]++;
 			}
+		}
+		else if (r < 395) { // StagePrep (KYTY_STAGE_PREP_PARALLEL) lee esa memoria, a menudo una textura soltada
+			Img* pick = &im;
+			if (!entries.empty() && P(.6)) { auto e = entries.begin(); std::advance(e, R(entries.size())); auto f = imgs.find(e->first); if (f != imgs.end()) pick = &f->second; }
+			stage_prep_job(*pick);
 		}
 		else if (r < 400) { // hilo ayudante B (delegado): lee cada fotograma la memoria que marco desde su creacion
 			if (im.helper) { im.helper_marked = true; if (ram[im.id] == DROP) VIOL("ayudante B lee pagina soltada"); }
@@ -223,6 +270,6 @@ int main(int argc, char** argv) {
 	std::printf("semillas %llu..%llu casos %llu fotogramas %llu\n", (unsigned long long)first, (unsigned long long)(first + seeds - 1), (unsigned long long)cases, (unsigned long long)frames);
 	if (C_discard > C_inj) VIOL("mas cabezas descartadas que desordenes inyectados");
 	u64 t = 0; for (auto& [k, v] : V) { std::printf("  %s: %llu\n", k.c_str(), (unsigned long long)v); t += v; }
-	std::printf("desordenes inyectados %llu cabezas descartadas %llu lecturas limpias ok %llu ",(unsigned long long)C_inj,(unsigned long long)C_discard,(unsigned long long)C_cleanok); if (C_discard > C_inj) VIOL("mas descartes que desordenes"); std::printf("comprobaciones %llu soltadas %llu vueltas %llu anuladas %llu\n",(unsigned long long)C_check,(unsigned long long)C_drop,(unsigned long long)C_rest,(unsigned long long)C_cancel); std::printf("violaciones %llu\n", (unsigned long long)t);
+	std::printf("lecturas StagePrep rechazadas %llu ",(unsigned long long)C_spfail); std::printf("desordenes inyectados %llu cabezas descartadas %llu lecturas limpias ok %llu ",(unsigned long long)C_inj,(unsigned long long)C_discard,(unsigned long long)C_cleanok); if (C_discard > C_inj) VIOL("mas descartes que desordenes"); std::printf("comprobaciones %llu soltadas %llu vueltas %llu anuladas %llu\n",(unsigned long long)C_check,(unsigned long long)C_drop,(unsigned long long)C_rest,(unsigned long long)C_cancel); std::printf("violaciones %llu\n", (unsigned long long)t);
 	return t != 0;
 }

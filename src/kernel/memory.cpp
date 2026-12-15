@@ -1604,6 +1604,12 @@ static void BufSingleTouch(uint64_t vaddr, uint64_t size, bool write) {
 	                                  write ? Graphics::BufSingle::Kind::EmuWrite : Graphics::BufSingle::Kind::EmuRead);
 }
 
+// [tex-offload] t_no_restore (StagePrep): true si el acceso debe fallar en vez de pedir la vuelta.
+static bool TexOffloadRefused(uint64_t vaddr, uint64_t size) {
+	return Graphics::TexOffload::t_no_restore && !Graphics::TexOffload::t_restoring &&
+	       Graphics::TexOffload::Overlaps(vaddr, size);
+}
+
 static void TexOffloadTouch(uint64_t vaddr, uint64_t size, bool write) {
 	BufSingleTouch(vaddr, size, write);
 	if (Graphics::TexOffload::t_restoring || !Graphics::TexOffload::Enabled()) {
@@ -1617,8 +1623,8 @@ static void TexOffloadTouch(uint64_t vaddr, uint64_t size, bool write) {
 	}
 	// Los delegados de lectura (DrawPrepScanner, CP con el renderizador soltado) piden la vuelta como sus fallos
 	// de GPU (ReacquireScope o SendCommandSync: el hilo de la GPU no los espera). Solo los ayudantes no pueden.
-	if (Graphics::TexOffload::t_helper || g_gpu_resources == nullptr) {
-		Graphics::TexOffload::NoteHelperMiss(vaddr, size);
+	if (Graphics::TexOffload::t_helper || Graphics::TexOffload::t_no_restore || g_gpu_resources == nullptr) {
+		Graphics::TexOffload::NoteHelperMiss(vaddr, size); // (t_no_restore no llega: sus llamadas fallan antes)
 		return;
 	}
 	g_gpu_resources->TexOffloadRestore(vaddr, size,
@@ -1632,7 +1638,7 @@ bool HandleTexOffloadFault(uint64_t fault_vaddr) noexcept {
 	if (g_gpu_resources == nullptr || (!tex && !buf)) {
 		return false;
 	}
-	if (Graphics::TexOffload::t_helper) {
+	if (Graphics::TexOffload::t_helper || Graphics::TexOffload::t_no_restore) {
 		if (tex) {
 			Graphics::TexOffload::NoteHelperMiss(page, 0x1000);
 		}
@@ -1707,6 +1713,9 @@ bool TexOffloadDiscard(uint64_t vaddr, uint64_t size) {
 }
 
 bool TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size) {
+	if (TexOffloadRefused(vaddr, size)) {
+		return false;
+	}
 	TexOffloadTouch(vaddr, size, true);
 	Graphics::DrainProtectionHelper(Graphics::ProtectDrainReason::GuestWrite);
 	return g_guest_address_space != nullptr &&
@@ -1723,6 +1732,16 @@ static void DrawPipeDrainForGpuState() {
 }
 
 bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
+	if (Graphics::TexOffload::t_no_restore && Graphics::TexOffload::Enabled() && !Graphics::TexOffload::t_restoring) {
+		// (StagePrep) validada: falla sobre una textura soltada o si el registro cambio a media lectura.
+		const uint64_t generation = Graphics::TexOffload::Generation();
+		if (Graphics::TexOffload::Overlaps(vaddr, size)) {
+			return false;
+		}
+		BufSingleTouch(vaddr, size, false);
+		return g_guest_address_space != nullptr && g_guest_address_space->TryReadBacking(vaddr, data, size) &&
+		       Graphics::TexOffload::Generation() == generation && !Graphics::TexOffload::Overlaps(vaddr, size);
+	}
 	TexOffloadTouch(vaddr, size, false);
 	return g_guest_address_space != nullptr &&
 	       g_guest_address_space->TryReadBacking(vaddr, data, size);
@@ -1830,6 +1849,9 @@ static bool MaybeGpuDirtyForClean(uint64_t vaddr, uint64_t size) {
 }
 
 const uint8_t* FindBacking(uint64_t vaddr, uint64_t size) {
+	if (TexOffloadRefused(vaddr, size)) {
+		return nullptr;
+	}
 	TexOffloadTouch(vaddr, size, false);
 	return g_guest_address_space != nullptr ? g_guest_address_space->FindBacking(vaddr, size) : nullptr;
 }
@@ -2138,6 +2160,9 @@ static bool IsInPrtAperture(uint64_t address, uint64_t size = 1) {
 }
 
 bool TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size) {
+	if (TexOffloadRefused(vaddr, size)) {
+		return false;
+	}
 	TexOffloadTouch(vaddr, size, false);
 	return g_guest_address_space->TryReadSparseBacking(vaddr, data, size);
 }

@@ -2157,12 +2157,18 @@ private:
 		KYTY_PROFILER_THREAD("StagePrep");
 		Common::PreferPerformanceCores("stage preparation helper");
 		Libs::LibKernel::Memory::SetGpuReadDelegate(true);
+		// [tex-offload]: the GPU thread waits for this thread with the renderer held (Join): it never asks for a
+		// texture back; a read over a dropped one fails and the walk is repeated on the GPU thread.
+		Libs::Graphics::TexOffload::t_no_restore = true;
 		auto last_job = std::chrono::steady_clock::now();
 		while (!m_stop_flag.load(std::memory_order_acquire)) {
 			uint32_t expected = Posted;
 			if (m_state.load(std::memory_order_acquire) == Posted &&
 			    m_state.compare_exchange_strong(expected, Running, std::memory_order_acq_rel)) {
-				m_job(m_context);
+				{
+					const Libs::Graphics::TexOffload::CleanReadScope offload_scope; // (no page dropped mid-job)
+					m_job(m_context);
+				}
 				m_state.store(Done, std::memory_order_release);
 				last_job = std::chrono::steady_clock::now();
 				continue;

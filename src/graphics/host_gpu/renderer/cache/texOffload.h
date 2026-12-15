@@ -71,6 +71,10 @@ inline thread_local bool t_restoring = false; // escribe la propia vuelta: sin g
 // Hilos que el hilo de la GPU espera (prioritarias, envio, grabacion, lectores paralelos): no pueden pedir una
 // vuelta (se bloquearia). Sus rangos se devuelven antes desde el hilo de la GPU; si aun asi tocan uno, se cuenta.
 inline thread_local bool t_helper = false;
+// Hilos que el hilo de la GPU espera con el renderizador tomado (StagePrep, KYTY_STAGE_PREP_PARALLEL): nunca piden
+// una vuelta. Toda lectura o escritura suya del respaldo que toque una textura soltada FALLA (TryReadBacking y
+// compania devuelven false / nullptr) y su recorrido se repite en el hilo de la GPU, que si restaura.
+inline thread_local bool t_no_restore = false;
 struct HelperScope {
 	bool previous;
 	HelperScope() noexcept: previous(t_helper) { t_helper = true; }
