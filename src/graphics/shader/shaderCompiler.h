@@ -45,6 +45,15 @@ void PrepareProgramInto(const HW::VertexShaderInfo& regs, const HW::Context& con
 void PrepareProgramInto(const HW::PixelShaderInfo& regs, const HW::ShaderRegisters& sh,
                         std::span<const Prospero::ColorComponentMapping, 8> target_export_mapping,
                         ShaderPixelInputInfo& input_info, ShaderParams& params);
+// (mt paso 5-1b, T) Como PrepareProgramInto, sin cerrojo y sin leer memoria que falla: comprueba antes el programa (y su
+// mitad GS) en la copia sin cerrojo de los programas registrados. False: no se puede sin el hilo de render (corte).
+[[nodiscard]] bool PrepareProgramIntoMt(const HW::VertexShaderInfo& regs, const HW::Context& context,
+                                        const HW::UserConfig& user_config, ShaderVertexInputInfo& info, ShaderParams& params);
+[[nodiscard]] bool PrepareProgramIntoMt(const HW::PixelShaderInfo& regs, const HW::ShaderRegisters& sh,
+                                        std::span<const Prospero::ColorComponentMapping, 8> target_export_mapping,
+                                        ShaderPixelInputInfo& ps_info, ShaderParams& params);
+[[nodiscard]] bool PrepareProgramIntoMt(const HW::ComputeShaderInfo& regs, const HW::ShaderRegisters& sh,
+                                        ShaderComputeInputInfo& info, ShaderParams& params);
 
 } // namespace Libs::Graphics
 

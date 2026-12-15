@@ -1,4 +1,6 @@
 #include "graphics/shader/shader.h"
+#include "graphics/host_gpu/renderer/cache/textureCacheMt.h" // (mt paso 5-1b: VistasMtOn)
+#include "local/espejo-mt.h"                                  // (mt paso 5-1b)
 #include "native-preparation-state.h"
 
 #include "common/assert.h"
@@ -71,12 +73,32 @@ static std::unique_ptr<std::unordered_map<uint64_t, ShaderMappedData>> g_shader_
 static std::mutex                                                      g_shader_map_mutex;
 // Bumped on every registration: invalidates the per-thread last lookup below.
 static std::atomic<uint64_t> g_shader_map_generation {0};
+// (mt paso 5-1b) Espejo sin cerrojo de g_shader_map para los traductores: solo con KYTY_MT=1 (si no, nulo).
+static std::unique_ptr<EspejoMt::Espejo<ShaderMappedData>> g_shader_mt;
 
 void ShaderInit() {
 	EXIT_IF(g_shader_map != nullptr);
 
 	g_shader_map = std::make_unique<std::unordered_map<uint64_t, ShaderMappedData>>();
+	if (TexMt::VistasMtOn()) g_shader_mt = std::make_unique<EspejoMt::Espejo<ShaderMappedData>>(); // (mt paso 5-1b)
 }
+
+// (mt paso 5-1b) Copia sin cerrojo de g_shader_map para los hilos de traduccion: solo con KYTY_MT=1 (si no, vacia y sin
+// coste). Direccionamiento abierto de capacidad fija; cada valor, un objeto inmutable (uno nuevo si la direccion se
+// registra otra vez; el viejo se guarda hasta el final: las registraciones son de carga, pocas). Llena: no se publica
+// (el traductor corta).
+namespace {
+thread_local bool                                    t_shader_mt = false; // (PrepareProgramIntoMt en curso)
+// (bajo g_shader_map_mutex)
+void ShaderMtPublish(uint64_t addr, const ShaderMappedData& data) {
+	if (g_shader_mt == nullptr || addr == 0) return;
+	(void)g_shader_mt->Publica(addr, data);
+}
+// Cualquier hilo, sin cerrojo. (El espejo se crea en ShaderInit, antes de que exista ningun otro hilo, y solo con KYTY_MT=1.)
+[[nodiscard]] const ShaderMappedData* ShaderMtFind(uint64_t addr) {
+	return g_shader_mt != nullptr ? g_shader_mt->Busca(addr) : nullptr;
+}
+} // namespace
 
 void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data) {
 	EXIT_IF(g_shader_map == nullptr);
@@ -84,6 +106,7 @@ void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data) {
 	std::scoped_lock lock(g_shader_map_mutex);
 
 	(*g_shader_map)[addr] = data;
+	ShaderMtPublish(addr, data); // (mt: solo con KYTY_MT=1)
 	g_shader_map_generation.fetch_add(1, std::memory_order_release);
 }
 
@@ -116,6 +139,13 @@ static ShaderMappedData ShaderGetMappedData(uint64_t addr, const char* label) {
 	if (set[1].addr == addr && set[1].generation == generation) {
 		std::swap(set[0], set[1]);
 		return set[0].data;
+	}
+	if (t_shader_mt) { // (mt: traductor, sin cerrojo; PrepareProgramIntoMt ya comprobo que esta)
+		const auto* found = ShaderMtFind(addr);
+		EXIT_IF(found == nullptr);
+		set[1] = set[0];
+		set[0] = {addr, generation, *found};
+		return *found;
 	}
 
 	std::scoped_lock lock(g_shader_map_mutex);
@@ -965,6 +995,60 @@ void PrepareProgramInto(const HW::VertexShaderInfo& regs, const HW::Context& con
 	mesh.threads_num[0] =
 	    ((mesh.max_vertices + mesh.wave_size - 1u) / mesh.wave_size) * mesh.wave_size;
 	mesh.threads_num[1] = mesh.threads_num[2] = 1u;
+}
+
+// (mt paso 5-1b, T) Lo que PrepareProgramInto leera del programa en `addr`, comprobado antes y sin cerrojo: su entrada en
+// la copia de g_shader_map, y que ni el codigo ni la cabecera con su hash estan en una pagina que falla (memoria escrita
+// por la GPU, vigilada: la leeria el hilo equivocado). False: el traductor corta.
+static bool ShaderMtListo(uint64_t addr) {
+	const auto* data = ShaderMtFind(addr);
+	if (data == nullptr || data->code_size_bytes == 0 || data->code_size_bytes % sizeof(uint32_t) != 0) return false;
+	if (LibKernel::Memory::ReadFaults(addr, data->code_size_bytes)) return false;
+	std::array<uint32_t, 2> code {};
+	std::memcpy(code.data(), reinterpret_cast<const void*>(addr), sizeof(code));
+	if (code[0] == 0xBEEB03FF) {
+		const uint64_t header = addr + static_cast<uint64_t>(code[1] + 1u) * 2u * sizeof(uint32_t) + offsetof(ShaderBinaryInfo, hash0);
+		if (LibKernel::Memory::ReadFaults(header, 2 * sizeof(uint32_t))) return false;
+	}
+	return true;
+}
+
+namespace {
+struct ShaderMtScope { // (el modo traductor de ShaderGetMappedData, solo durante la llamada)
+	ShaderMtScope() noexcept { t_shader_mt = true; }
+	~ShaderMtScope() { t_shader_mt = false; }
+	ShaderMtScope(const ShaderMtScope&)            = delete;
+	ShaderMtScope& operator=(const ShaderMtScope&) = delete;
+};
+} // namespace
+
+bool PrepareProgramIntoMt(const HW::VertexShaderInfo& regs, const HW::Context& context, const HW::UserConfig& user_config,
+                          ShaderVertexInputInfo& info, ShaderParams& params) {
+	if (!ShaderMtListo(regs.es_regs.data_addr)) return false;
+	if ((context.GetShaderStages() & 0x20u) != 0) {
+		const auto* data = ShaderMtFind(regs.es_regs.data_addr);
+		if (data->type == Prospero::ShaderBinaryType::kGsFront && !ShaderMtListo(regs.gs_regs.data_addr)) return false;
+	}
+	const ShaderMtScope scope;
+	PrepareProgramInto(regs, context, user_config, info, params);
+	return true;
+}
+
+bool PrepareProgramIntoMt(const HW::PixelShaderInfo& regs, const HW::ShaderRegisters& sh,
+                          std::span<const Prospero::ColorComponentMapping, 8> target_export_mapping,
+                          ShaderPixelInputInfo& ps_info, ShaderParams& params) {
+	if (!ShaderMtListo(regs.ps_regs.data_addr)) return false;
+	const ShaderMtScope scope;
+	PrepareProgramInto(regs, sh, target_export_mapping, ps_info, params);
+	return true;
+}
+
+bool PrepareProgramIntoMt(const HW::ComputeShaderInfo& regs, const HW::ShaderRegisters& sh, ShaderComputeInputInfo& info,
+                          ShaderParams& params) {
+	if (!ShaderMtListo(regs.cs_regs.data_addr)) return false;
+	const ShaderMtScope scope;
+	PrepareProgramInto(regs, sh, info, params);
+	return true;
 }
 
 ShaderParams PrepareProgram(
