@@ -1,3 +1,4 @@
+#include "common/loadCurtain.h"
 #include "graphics/host_gpu/renderer/upscaler/dlssg.h"
 
 #include "common/logging/log.h"
@@ -576,6 +577,11 @@ void Prepare(GraphicContext& graphics, vk::CommandBuffer command, const Pssr::Re
 	g_prepared         = id;
 }
 
+static std::atomic<bool> g_reset_next {false};
+void ResetNext() {
+	g_reset_next.store(true);
+}
+
 void BeforePresent(vk::Extent2D backbuffer, vk::Format format, uint32_t image_count, vk::Rect2D game_rect,
                    vk::Image hudless, vk::ImageView hudless_view) {
 	if (!g_active) return;
@@ -583,9 +589,13 @@ void BeforePresent(vk::Extent2D backbuffer, vk::Format format, uint32_t image_co
 	const sl::ViewportHandle viewport {0};
 	// A new prepared frame (not one already shown: a repeat gets no generation).
 	const Slot* slot = nullptr;
-	if (g_prepared != 0 && g_prepared != g_presented) {
-		const Slot& latest = g_slots[g_prepared % g_slots.size()];
-		if (latest.id == g_prepared) slot = &latest;
+	// KYTY_LOAD_CURTAIN: con la imagen de carga retenida ningun fotograma preparado es el mostrado.
+	if (g_prepared != 0 && g_prepared != g_presented && !(Common::LoadCurtain::Enabled() && Common::LoadCurtain::Holding())) {
+		Slot& latest = g_slots[g_prepared % g_slots.size()];
+		if (latest.id == g_prepared) {
+			latest.reset |= g_reset_next.exchange(false);
+			slot = &latest;
+		}
 	}
 	const bool usable = slot != nullptr;
 	// On after 10 presents in a row with PSSR's inputs, off after 30 without (menus, movies, loading).
@@ -737,6 +747,7 @@ bool SrUpscale(vk::CommandBuffer, const Pssr::Request&, const Dlss::Inputs&, boo
 void Prepare(GraphicContext&, vk::CommandBuffer, const Pssr::Request&, const Dlss::Inputs&, bool) {}
 void BeforePresent(vk::Extent2D, vk::Format, uint32_t, vk::Rect2D, vk::Image, vk::ImageView) {}
 void AfterPresent() {}
+void ResetNext() {}
 void Shutdown(GraphicContext&) {}
 
 #endif

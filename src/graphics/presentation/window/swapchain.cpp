@@ -4,6 +4,7 @@
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/threads.h"
+#include "common/loadCurtain.h"
 #include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
 #include "gpu_blit_shaders/gpu_video_out_overlay_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -2190,6 +2191,12 @@ void Presenter::Impl::Present(bool repeat) {
 		// Frame generation: which prepared frame this present shows (a repeat gets no motion), and
 		// where the game image lies, and the HUD-less image when the game's UI merge gave one (WolverineHudless).
 		const Fsr3::FrameGen::DumpGenerated dump_generated; // none; lives until swapchain.Present returns
+		// KYTY_LOAD_CURTAIN: los 2 primeros fotogramas reales tras quitar la cortina van con reset de la FG
+		// (nada interpolado contra la imagen retenida; mientras esta puesta, cada presentacion es repeticion).
+		if (!repeat && Common::LoadCurtain::Enabled() && Common::LoadCurtain::TakeFgReset()) {
+			Fsr3::FrameGen::ResetNext();
+			Libs::Graphics::Dlssg::ResetNext();
+		}
 		if (swapchain.FrameGeneration()) {
 			const auto* shown = layers[0].frame;
 			Fsr3::FrameGen::Configure(swapchain.Handle(), shown != nullptr ? shown->fg_frame : 0,

@@ -51,6 +51,8 @@ void Prepare(GraphicContext& graphics, vk::CommandBuffer command, const Pssr::Re
 void BeforePresent(vk::Extent2D backbuffer, vk::Format format, uint32_t image_count, vk::Rect2D game_rect,
                    vk::Image hudless = nullptr, vk::ImageView hudless_view = nullptr);
 void AfterPresent();
+// KYTY_LOAD_CURTAIN: el siguiente fotograma real va con reset (sin interpolar contra la imagen retenida).
+void ResetNext();
 void Shutdown(GraphicContext& graphics);
 
 } // namespace Libs::Graphics::Dlssg

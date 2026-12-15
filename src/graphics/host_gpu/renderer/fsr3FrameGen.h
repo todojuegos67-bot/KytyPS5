@@ -44,6 +44,8 @@ void Prepare(vk::CommandBuffer command, const Pssr::Request& request, const Inpu
 void PrepareBlank(vk::CommandBuffer command);
 // The newest prepared frame; 0 before the first.
 [[nodiscard]] uint64_t LatestFrame();
+// KYTY_LOAD_CURTAIN: el siguiente Configure de un fotograma nuevo genera desde un reset (copia).
+void ResetNext();
 [[nodiscard]] uint64_t Presents(); // every present, real and generated (the window title's rate)
 
 // Presenter: the swapchain, through FidelityFX's replacements. Present wants the image in
