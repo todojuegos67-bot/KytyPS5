@@ -1,0 +1,229 @@
+// (kyty-base-multihilo, paso 6b, docs §28) Simulacion del METODO de la foto de estado por draw (mt/fotoEstado.h): una
+// pasada de estado sobre la DCB (los mismos manejadores, escrituras a memoria a un registro propio, IB seguidos) que apunta
+// el estado antes de cada draw, y la serie que empareja cada draw con su foto (mt/fotoBusca.h, el codigo REAL) y compara.
+// El interprete es un modelo (SET de registros, SET indirecto desde memoria, base de indices, instancias, WRITE_DATA, IB,
+// push/pop/clear de contexto, COND_EXEC, draws directos e indirectos); los manejadores reales de ProcessPm4 no se pueden
+// enlazar aqui: la prueba del emulador real es KYTY_MT_VERIFICA=1 en el juego.
+// Comprueba: 0 diferencias y 0 draws sin foto con IB repetidos (misma direccion dos veces) y tramos que la serie salta;
+// controles (deben detectarse): paquete omitido en la pasada, IB no seguido, orden cambiado, memoria escrita por la GPU
+// durante la DCB (lo que la pasada no puede ver: el riesgo real que mide el verificador).
+//   g++ -std=c++20 -O2 -I src tests/FotoEstadoSim.cpp -o foto && ./foto 3000000 3
+#include "graphics/guest_gpu/mt/fotoBusca.h"
+
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <random>
+#include <vector>
+
+namespace {
+enum Op : uint32_t { SET = 1, SETIND, IBASE, NINST, WRITE, IB, DRAW, DRAWIND, PUSH, POP, CLEAR, CONDEXEC, NOP, SALTA };
+constexpr uint32_t NReg = 64, NMem = 256;
+uint32_t H(Op op, uint32_t len) { return (op << 8u) | len; }
+
+struct Estado {
+	std::array<uint32_t, NReg> r {}, guardado {};
+	bool     pushed = false;
+	uint32_t ibase = 0, ninst = 1;
+	bool operator==(const Estado&) const = default;
+};
+struct Foto {
+	const uint32_t* paquete = nullptr;
+	Estado          e;
+};
+struct Opc {
+	bool omite_setind = false, ib_no_seguido = false, orden_cambiado = false, gpu_escribe = false;
+};
+struct Res {
+	uint64_t draws = 0, fotos = 0, comparadas = 0, dif = 0, sin_foto = 0, no_usadas = 0;
+};
+
+struct Proc {
+	Estado                                   s;
+	std::vector<uint32_t>*                   mem = nullptr;
+	std::map<uint32_t, uint32_t>*            record = nullptr; // (pasada: escrituras a su registro)
+	const std::vector<std::vector<uint32_t>>* ibs = nullptr;
+	bool                                     pasada = false;
+	const Opc*                               o = nullptr;
+	std::vector<std::unique_ptr<Foto>>*      fotos = nullptr;
+	size_t                                   n = 0, cursor = 0;
+	Res*                                     res = nullptr;
+	uint32_t Lee(uint32_t a) const {
+		if (record != nullptr)
+			if (auto it = record->find(a % NMem); it != record->end()) return it->second;
+		return (*mem)[a % NMem];
+	}
+	void Escribe(uint32_t a, uint32_t v) {
+		if (record != nullptr) (*record)[a % NMem] = v;
+		else (*mem)[a % NMem] = v;
+	}
+	void Hook(const uint32_t* p) {
+		if (pasada) {
+			if (n == fotos->size()) fotos->push_back(std::make_unique<Foto>());
+			auto& f = *(*fotos)[n++];
+			f.paquete = p, f.e = s;
+			return;
+		}
+		++res->draws;
+		const size_t i = Libs::Graphics::Mt::Foto::Busca(*fotos, n, cursor, p);
+		if (i == SIZE_MAX) return void(++res->sin_foto);
+		++res->comparadas;
+		if (!((*fotos)[i]->e == s)) ++res->dif;
+	}
+	void Run(const std::vector<uint32_t>& l, bool salta_tramos) {
+		for (size_t at = 0; at < l.size();) {
+			const uint32_t* p   = l.data() + at;
+			const Op        op  = static_cast<Op>(p[0] >> 8u);
+			const uint32_t  len = p[0] & 0xffu;
+			at += len;
+			if (op == DRAW || op == DRAWIND) Hook(p);
+			// (control: orden cambiado) la pasada aplica el SET siguiente antes que este
+			if (pasada && o->orden_cambiado && op == SET && at < l.size() && (l[at] >> 8u) == SET) {
+				const uint32_t* q = l.data() + at;
+				s.r[q[1] % NReg] = q[2];
+				s.r[p[1] % NReg] = p[2];
+				at += l[at] & 0xffu;
+				continue;
+			}
+			switch (op) {
+				case SET: s.r[p[1] % NReg] = p[2]; break;
+				case SETIND:
+					if (pasada && o->omite_setind) break;
+					for (uint32_t k = 0; k < p[2]; ++k) s.r[(p[1] + k) % NReg] = Lee(p[3] + k);
+					break;
+				case IBASE: s.ibase = p[1]; break;
+				case NINST: s.ninst = p[1]; break;
+				case WRITE: Escribe(p[1], p[2]); break;
+				case IB:
+					if (pasada && o->ib_no_seguido) break;
+					Run((*ibs)[p[1]], salta_tramos);
+					break;
+				case DRAW:
+					if (!pasada && o->gpu_escribe && (p[1] & 7u) == 0) (*mem)[p[1] % NMem] ^= 0x5a5a; // (un shader escribe)
+					break;
+				case DRAWIND: s.ninst = Lee(p[1]); break; // (los argumentos indirectos dejan las instancias: estado)
+				case PUSH: s.guardado = s.r, s.pushed = true; break;
+				case POP:
+					if (s.pushed) s.r = s.guardado, s.pushed = false;
+					break;
+				case CLEAR: s.r = {}, s.ibase = 0, s.ninst = 1; break;
+				case CONDEXEC:
+					if (Lee(p[1]) == 0) { // salta los `p[2]` paquetes siguientes
+						for (uint32_t k = 0; k < p[2] && at < l.size(); ++k) at += l[at] & 0xffu;
+					}
+					break;
+				case SALTA: // (un tramo que la serie hace por otro camino: lista nativa; la pasada lo recorre)
+					if (!pasada && salta_tramos) {
+						for (uint32_t k = 0; k < p[1] && at < l.size(); ++k) {
+							const uint32_t* q = l.data() + at;
+							if ((q[0] >> 8u) == DRAW) ++res->no_usadas;
+							at += q[0] & 0xffu;
+						}
+					}
+					break;
+				default: break;
+			}
+		}
+	}
+};
+
+std::vector<uint32_t> Lista(std::mt19937_64& r, size_t n, uint32_t nib, bool con_ib, bool con_salta) {
+	std::vector<uint32_t> l;
+	for (size_t i = 0; i < n; ++i) {
+		const uint32_t k = static_cast<uint32_t>(r() % 100);
+		if (k < 30) l.insert(l.end(), {H(SET, 3), static_cast<uint32_t>(r() % NReg), static_cast<uint32_t>(r())});
+		else if (k < 36) l.insert(l.end(), {H(SETIND, 4), static_cast<uint32_t>(r() % NReg), 1 + static_cast<uint32_t>(r() % 6), static_cast<uint32_t>(r() % NMem)});
+		else if (k < 39) l.insert(l.end(), {H(IBASE, 2), static_cast<uint32_t>(r())});
+		else if (k < 42) l.insert(l.end(), {H(NINST, 2), 1 + static_cast<uint32_t>(r() % 4)});
+		else if (k < 48) l.insert(l.end(), {H(WRITE, 3), static_cast<uint32_t>(r() % NMem), static_cast<uint32_t>(r() % 3)});
+		else if (k < 52 && con_ib && nib != 0) l.insert(l.end(), {H(IB, 2), static_cast<uint32_t>(r() % nib)});
+		else if (k < 74) l.insert(l.end(), {H(DRAW, 2), static_cast<uint32_t>(r() % NMem)});
+		else if (k < 79) l.insert(l.end(), {H(DRAWIND, 2), static_cast<uint32_t>(r() % NMem)});
+		else if (k < 81) l.insert(l.end(), {H(PUSH, 1)});
+		else if (k < 83) l.insert(l.end(), {H(POP, 1)});
+		else if (k < 84) l.insert(l.end(), {H(CLEAR, 1)});
+		else if (k < 87) l.insert(l.end(), {H(CONDEXEC, 3), static_cast<uint32_t>(r() % NMem), 1 + static_cast<uint32_t>(r() % 3)});
+		else if (k < 89 && con_salta) { // un tramo de draws solos (sin estado) que la serie salta
+			const uint32_t m = 1 + static_cast<uint32_t>(r() % 4);
+			l.insert(l.end(), {H(SALTA, 2), m});
+			for (uint32_t j = 0; j < m; ++j) l.insert(l.end(), {H(DRAW, 2), 1});
+		} else l.insert(l.end(), {H(NOP, 1)});
+	}
+	return l;
+}
+
+Res Caso(uint64_t semilla, size_t paquetes, const Opc& o) {
+	std::mt19937_64 r(semilla);
+	std::vector<std::vector<uint32_t>> ibs;
+	for (uint32_t i = 0; i < 6; ++i) ibs.push_back(Lista(r, 5 + r() % 40, 0, false, false)); // (IB sin IB dentro)
+	const auto dcb = Lista(r, paquetes, static_cast<uint32_t>(ibs.size()), true, true);
+	std::vector<uint32_t> mem(NMem);
+	for (auto& x: mem) x = static_cast<uint32_t>(r() % 3);
+	Estado inicio;
+	for (auto& x: inicio.r) x = static_cast<uint32_t>(r());
+	Res                                res;
+	std::vector<std::unique_ptr<Foto>> fotos;
+	std::map<uint32_t, uint32_t>       record;
+	Proc pasada;
+	pasada.s = inicio, pasada.mem = &mem, pasada.record = &record, pasada.ibs = &ibs, pasada.pasada = true, pasada.o = &o;
+	pasada.fotos = &fotos, pasada.res = &res;
+	const auto mem0 = mem;
+	pasada.Run(dcb, false);
+	res.fotos = pasada.n;
+	if (mem != mem0) std::abort(); // (la pasada no escribe la memoria del juego)
+	Proc serie;
+	serie.s = inicio, serie.mem = &mem, serie.ibs = &ibs, serie.o = &o, serie.fotos = &fotos, serie.n = pasada.n, serie.res = &res;
+	serie.Run(dcb, true);
+	return res;
+}
+} // namespace
+
+int main(int argc, char** argv) {
+	const uint64_t total = argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 1000000;
+	const uint32_t sem   = argc > 2 ? static_cast<uint32_t>(std::strtoul(argv[2], nullptr, 10)) : 3;
+	bool           ok    = true;
+	for (uint32_t s = 0; s < sem; ++s) {
+		Res acc;
+		std::mt19937_64 r(1000 + s);
+		for (uint64_t hechos = 0; hechos < total;) {
+			const size_t n = 50 + r() % 4000;
+			const Res    x = Caso(r(), n, {});
+			acc.draws += x.draws, acc.fotos += x.fotos, acc.comparadas += x.comparadas, acc.dif += x.dif;
+			acc.sin_foto += x.sin_foto, acc.no_usadas += x.no_usadas;
+			hechos += n;
+		}
+		std::printf("semilla %u: %llu paquetes, draws en serie %llu, fotos %llu, comparadas %llu, diferencias %llu, sin foto %llu, "
+		            "fotos de tramos saltados (sin usar) %llu\n",
+		            s, static_cast<unsigned long long>(total), static_cast<unsigned long long>(acc.draws),
+		            static_cast<unsigned long long>(acc.fotos), static_cast<unsigned long long>(acc.comparadas),
+		            static_cast<unsigned long long>(acc.dif), static_cast<unsigned long long>(acc.sin_foto),
+		            static_cast<unsigned long long>(acc.no_usadas));
+		ok = ok && acc.dif == 0 && acc.sin_foto == 0 && acc.comparadas == acc.draws && acc.comparadas + acc.no_usadas == acc.fotos;
+	}
+	const struct {
+		const char* n;
+		Opc         o;
+	} ctl[] = {{"control: paquete omitido en la pasada (SET indirecto)", {.omite_setind = true}},
+	           {"control: IB no seguido en la pasada", {.ib_no_seguido = true}},
+	           {"control: orden cambiado (dos SET seguidos al reves)", {.orden_cambiado = true}},
+	           {"control: memoria escrita por la GPU durante la DCB", {.gpu_escribe = true}}};
+	for (const auto& c: ctl) {
+		Res acc;
+		std::mt19937_64 r(77);
+		for (uint64_t hechos = 0; hechos < total / 3 + 1000;) {
+			const size_t n = 50 + r() % 4000;
+			const Res    x = Caso(r(), n, c.o);
+			acc.dif += x.dif, acc.sin_foto += x.sin_foto;
+			hechos += n;
+		}
+		const bool det = acc.dif + acc.sin_foto != 0;
+		std::printf("%s: diferencias %llu, sin foto %llu -> %s\n", c.n, static_cast<unsigned long long>(acc.dif),
+		            static_cast<unsigned long long>(acc.sin_foto), det ? "DETECTADO" : "NO DETECTADO");
+		ok = ok && det;
+	}
+	std::printf("%s\n", ok ? "RESULTADO: OK" : "RESULTADO: FALLO");
+	return ok ? 0 : 1;
+}

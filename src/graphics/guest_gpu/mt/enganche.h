@@ -9,6 +9,7 @@
 // Sin tipos de Kyty: la simulacion lo incluye tal cual.
 #include "graphics/guest_gpu/mt/mtTrad.h"
 #include "graphics/guest_gpu/mt/orquestador.h"
+#include "graphics/guest_gpu/mt/fotoStats.h" // [MT-FOTO]
 
 #include <array>
 #include <chrono>
@@ -137,6 +138,7 @@ inline void Log(bool forzar = false) {
 	            static_cast<unsigned long long>(s.prohibido_punto[5]), static_cast<unsigned long long>(s.prohibido_punto[6]),
 	            static_cast<unsigned long long>(s.repetido_seg), static_cast<unsigned long long>(s.termina_seg),
 	            static_cast<unsigned long long>(s.incoherentes));
+	Foto::Log(seg, s.cfg.verifica); // (paso 6b: la foto de estado por draw) // [MT-FOTO]
 	std::fflush(stdout);
 	s.envios = {};
 	s.cortes = {};

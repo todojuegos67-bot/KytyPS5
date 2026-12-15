@@ -745,3 +745,33 @@ de linea).
   Escrituras -> Graba; Prevalida con las Adjunto/Lectura reales; Materializa = MaterializaDraw + TransitaTexturasCommit;
   GrabaMaterializada = GrabaDraw sin los Transit de texturas), (e) SerieDescartada/NormalizaSecundario reales para
   KYTY_MT_VERIFICA. Sin (a)-(c) el traductor no tiene con que traducir.
+
+## 28. Paso 6b-1 (15/12): foto de estado por draw desde la DCB (KYTY_MT=1), verificada en la serie (KYTY_MT_VERIFICA=1)
+
+- **Como** (no se reescribe ProcessPm4): al empezar cada DCB de la cola 0 sin CCB, en el hilo de render, una PASADA DE
+  ESTADO (`CommandProcessor::SetStateOnly`, la misma de KYTY_SPECULATE=4 y prep-mt: los MISMOS manejadores y `StatePassRuns`;
+  escrituras a memoria a un `Spec::State` propio; sin predecir dispatches; con `g_gpu_state`/`g_gpu_thread` apagados como
+  en el trabajador de prep-mt: ni preambulo ni comandos del juego) recorre la DCB entera con IB, desde el estado real
+  (`CopyStateFrom`). En el punto de corte de trozos de ProcessPm4 (antes de cada draw/dispatch) apunta la foto:
+  `Mt::Foto::Estado` = lo que compara `SameState` (contexto, contexto guardado, uconfig, shader, indices, instancias,
+  contadores, predicacion, push, marcador de user data, draw_run_skip).
+- **KYTY_MT_VERIFICA=1**: en la serie, en ese mismo punto, el estado real se compara con la foto de ese paquete
+  (`mt/fotoBusca.h`: la siguiente con su direccion en una ventana de 256; IB repetidos y tramos que la serie hace por otro
+  camino, p. ej. listas nativas, quedan sin usar). Log `[mt-foto]` cada 5 s: DCB con foto (y sin foto por CCB), fotos por
+  frame, pasadas incompletas, bytes por foto (incluye contextos de shader) y maximo por DCB, ms/frame de la pasada y de la
+  comparacion, comparadas/iguales/DIFERENCIAS/sin foto, y la primera diferencia: foto n de N, direccion y opcode del paquete,
+  opcode anterior en la pasada, parte (contexto/guardado/uconfig/shader/estado de draw), nombres de campo (DiffNames),
+  palabra +offset y valor foto/real.
+- Con KYTY_MT=1 el juego sigue por la serie (la foto solo se calcula y, con VERIFICA, se compara). KYTY_MT=0: nadie crea
+  la pasada; en ProcessPm4 solo corre `m_foto_mt != nullptr` (nulo). `tests/FotoMt0Check.py`: graphicsRun.cpp,
+  commandProcessor.h y enganche.h sin las lineas [MT-FOTO] == 1932a3a11 byte a byte (control detectado).
+- **Diferencia prevista** (`tests/FotoPasadaCheck.py`, analisis estatico de los manejadores que la pasada NO ejecuta):
+  DRAW_INDIRECT, DRAW_INDEX_INDIRECT y sus MULTI escriben `m_num_instances` desde los argumentos en memoria de la GPU; la
+  pasada no los corre. Si en el juego sale ahi, la foto tendra que aplicar ese efecto (y leer los argumentos tras su
+  escritura): lo dira el verificador. Riesgo general: memoria que la GPU escribe durante la DCB y que lee un SET_*_INDIRECT
+  o un COND_EXEC posterior (la pasada lee antes).
+- `tests/FotoEstadoSim.cpp`: el METODO con un interprete modelo (SET, SET indirecto, base de indices, instancias, WRITE_DATA,
+  IB repetidos, push/pop/clear, COND_EXEC, draws directos/indirectos, tramos que la serie salta) y el emparejado REAL
+  (fotoBusca.h): 3 x 3 M paquetes, 0 diferencias, 0 sin foto; controles detectados: paquete omitido, IB no seguido, orden
+  cambiado, memoria escrita por la GPU. No ejecuta los manejadores reales (no se pueden enlazar aqui): la prueba del
+  emulador real es el verificador en el juego. Un solo hilo: sin TSan.

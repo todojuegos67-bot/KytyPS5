@@ -15,6 +15,10 @@ struct Lista; // (rn-envio, native/rn/rn-envio.h)
 } // namespace RnEnvio
 
 namespace Libs::Graphics {
+namespace Mt::Foto { // [MT-FOTO]
+struct Pasada; // [MT-FOTO]
+struct Estado; // [MT-FOTO]
+} // namespace Mt::Foto // [MT-FOTO]
 
 bool TestWaitRegMemValue(uint64_t value, uint64_t ref, uint64_t mask, uint32_t func);
 
@@ -229,6 +233,9 @@ public:
 	void             ProcessIndirectBuffer(std::span<const uint32_t> commands);
 
 	void SetFlip(const FlipInfo& flip) { m_flip = flip; }
+	// (mt paso 6b, KYTY_MT=1; mt/fotoEstado.h, docs §28) Al empezar una DCB de la cola 0 sin CCB: la pasada de estado que // [MT-FOTO]
+	// toma la foto de cada draw/dispatch; con KYTY_MT_VERIFICA=1 la serie la compara en cada uno. `sin_ccb` false: nada. // [MT-FOTO]
+	void FotoMtEmpieza(std::span<const uint32_t> commands, bool sin_ccb); // [MT-FOTO]
 
 	[[nodiscard]] uint64_t GetSubmitId() const { return m_submit_id; }
 	void                   SetSubmitId(uint64_t submit_id) { m_submit_id = submit_id; }
@@ -237,6 +244,10 @@ public:
 private:
 	uint32_t            m_draw_run_skip = 0;
 	bool                m_state_only    = false;
+	Mt::Foto::Pasada*   m_foto_mt = nullptr; // [MT-FOTO]
+	void FotoMtPaso(const uint32_t* packet, uint32_t opcode); // [MT-FOTO]
+	void FotoMtToma(Mt::Foto::Estado& e) const; // [MT-FOTO]
+	[[nodiscard]] bool FotoMtIgual(const Mt::Foto::Estado& e) const; // [MT-FOTO]
 	// (rn-envio) La lista nativa de un tramo de DCB parada en un WAIT_REG_MEM: se reanuda al volver a `m_rn_paquete`.
 	::RnEnvio::Lista*   m_rn_lista   = nullptr;
 	const uint32_t*     m_rn_paquete = nullptr;
