@@ -932,6 +932,7 @@ static bool FotoMtPalabra(const T& foto, const T& real, uint32_t& off, uint32_t&
 void CommandProcessor::FotoMtPaso(const uint32_t* packet, uint32_t opcode) { // [MT-FOTO]
 	auto& p = *m_foto_mt; // [MT-FOTO]
 	if (p.tomando) { // (la pasada: la foto antes de este draw/dispatch) // [MT-FOTO]
+		if (p.n >= Mt::Foto::TopeFotos) return void(++Mt::Foto::S().sobre_tope); // (tope por DCB: sin foto) // [MT-FOTO]
 		if (p.n == p.fotos.size()) p.fotos.push_back(std::make_unique<Mt::Foto::Foto>()); // [MT-FOTO]
 		auto& f = *p.fotos[p.n++]; // [MT-FOTO]
 		f.paquete = packet, f.opcode = opcode, f.anterior = m_chunk_last_opcode; // [MT-FOTO]
@@ -942,7 +943,9 @@ void CommandProcessor::FotoMtPaso(const uint32_t* packet, uint32_t opcode) { // 
 	// recorre aqui, p. ej. una lista nativa, deja fotos sin usar) y el estado real comparado. // [MT-FOTO]
 	auto&          st = Mt::Foto::S(); // [MT-FOTO]
 	const uint64_t t0 = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); // [MT-FOTO]
-	const size_t i = Mt::Foto::Busca(p.fotos, p.n, p.cursor, packet); // [MT-FOTO]
+	bool         resync = false; // [MT-FOTO]
+	const size_t i = Mt::Foto::Busca(p.fotos, p.n, p.cursor, packet, resync); // [MT-FOTO]
+	st.resync += resync; // [MT-FOTO]
 	if (i == SIZE_MAX) { // [MT-FOTO]
 		++st.sin_foto; // [MT-FOTO]
 	} else { // [MT-FOTO]
@@ -1037,6 +1040,10 @@ void CommandProcessor::FotoMtEmpieza(std::span<const uint32_t> commands, bool si
 	++st.dcbs; // [MT-FOTO]
 	st.fotos += p.n; // [MT-FOTO]
 	st.bytes_max = std::max<uint64_t>(st.bytes_max, uint64_t {p.fotos.size()} * sizeof(Mt::Foto::Foto)); // [MT-FOTO]
+	if (p.fotos.size() > Mt::Foto::RecorteFotos && p.fotos.size() > 2 * p.n) { // (sin reservas de una DCB grande) // [MT-FOTO]
+		p.fotos.resize(std::max(p.n, Mt::Foto::RecorteFotos)); // [MT-FOTO]
+		p.fotos.shrink_to_fit(); // [MT-FOTO]
+	} // [MT-FOTO]
 	st.pasada_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()); // [MT-FOTO]
 	if (Mt::Enganche::G().cfg.verifica) m_foto_mt = &p; // (la serie de esta DCB compara) // [MT-FOTO]
 } // [MT-FOTO]
@@ -3345,8 +3352,7 @@ bool GuestGpu::Process(Submission& submission) {
 	const Envio1::AcbScope envio1_acb(submission.queue_id != 0);
 	const Envio2::GpuScope envio2_gpu(submission.queue_id != 0 && m_acb_spec != nullptr); // (envio2)
 	auto& cp = GetProcessor(submission.queue_id);
-	if (mt_on && first_slice && submission.queue_id == 0 && submission.type == SubmissionType::Graphics) // [MT-FOTO]
-		cp.FotoMtEmpieza(submission.commands, submission.constant_commands.empty()); // [MT-FOTO]
+	if (first_slice && submission.queue_id == 0) cp.FotoMtSuelta(); // (una DCB que no llega a la pasada no compara con la anterior) // [MT-FOTO]
 	// (serie1) KYTY_SERIE1=1/2: a queue-0 command buffer of the XPR culling's shape (dispatches and a label, no draw, no
 	// indirect buffer, no flip: local/serie1.h). =1: recorded into a command buffer of the second Vulkan queue (lane 1),
 	// translated here as always (same processor, same order); its semaphore waits are the graphics ticks that last wrote
@@ -3423,6 +3429,9 @@ bool GuestGpu::Process(Submission& submission) {
 		cp.ResetDeCe();
 		cp.SetFlip({});
 	}
+	// (mt paso 6b) Despues de Reset/ResetDeCe/SetFlip, como prep-mt: la pasada parte del estado con el que la serie empieza. // [MT-FOTO]
+	if (mt_on && first_slice && submission.queue_id == 0 && submission.type == SubmissionType::Graphics) // [MT-FOTO]
+		cp.FotoMtEmpieza(submission.commands, submission.constant_commands.empty()); // [MT-FOTO]
 	// (prep-mt, KYTY_PREP_MT) Una DCB de la cola grafica traducida por el camino normal: el trabajador la pasa con el estado
 	// de ahora (despues del barrido de lo que escribio la CPU) y prepara la evaluacion de las tablas de sus draws.
 	const bool prep_dcb = PrepMt::g_mode && submission.queue_id == 0 && submission.type == SubmissionType::Graphics &&

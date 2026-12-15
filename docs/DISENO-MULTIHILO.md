@@ -775,3 +775,11 @@ de linea).
   (fotoBusca.h): 3 x 3 M paquetes, 0 diferencias, 0 sin foto; controles detectados: paquete omitido, IB no seguido, orden
   cambiado, memoria escrita por la GPU. No ejecuta los manejadores reales (no se pueden enlazar aqui): la prueba del
   emulador real es el verificador en el juego. Un solo hilo: sin TSan.
+- (revision de ddb814323) La pasada va DESPUES de `Reset` (reset_processor) y de `ResetDeCe`/`SetFlip` de la primera
+  parte de la DCB, como prep-mt (antes copiaba el estado sin resetear: diferencias falsas en de_count/ce_count y en la
+  primera DCB tras un reseteo); al principio de la parte se suelta la foto anterior (`FotoMtSuelta`: una DCB que no llega
+  a la pasada no compara con la de antes). Tope de 65 536 fotos por DCB (por encima: sin foto, contado) y el vector se
+  recorta a 4096 tras una DCB grande. `Busca` resincroniza fuera de la ventana de 256 si la serie se salta mas (contado:
+  "resincronizados"). Simulacion: controles nuevos "pasada antes del reseteo" y "ventana sin resincronizar", detectados;
+  tramos de 300-600 draws saltados resincronizan con 0 diferencias; tope pequeno: 0 diferencias, draws sobre el tope sin
+  foto.

@@ -236,6 +236,7 @@ public:
 	// (mt paso 6b, KYTY_MT=1; mt/fotoEstado.h, docs §28) Al empezar una DCB de la cola 0 sin CCB: la pasada de estado que // [MT-FOTO]
 	// toma la foto de cada draw/dispatch; con KYTY_MT_VERIFICA=1 la serie la compara en cada uno. `sin_ccb` false: nada. // [MT-FOTO]
 	void FotoMtEmpieza(std::span<const uint32_t> commands, bool sin_ccb); // [MT-FOTO]
+	void FotoMtSuelta() noexcept { m_foto_mt = nullptr; } // [MT-FOTO]
 
 	[[nodiscard]] uint64_t GetSubmitId() const { return m_submit_id; }
 	void                   SetSubmitId(uint64_t submit_id) { m_submit_id = submit_id; }

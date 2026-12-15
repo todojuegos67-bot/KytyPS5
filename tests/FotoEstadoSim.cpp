@@ -6,7 +6,8 @@
 // enlazar aqui: la prueba del emulador real es KYTY_MT_VERIFICA=1 en el juego.
 // Comprueba: 0 diferencias y 0 draws sin foto con IB repetidos (misma direccion dos veces) y tramos que la serie salta;
 // controles (deben detectarse): paquete omitido en la pasada, IB no seguido, orden cambiado, memoria escrita por la GPU
-// durante la DCB (lo que la pasada no puede ver: el riesgo real que mide el verificador).
+// durante la DCB (lo que la pasada no puede ver: el riesgo real que mide el verificador), pasada antes del reseteo de la DCB
+// (Reset/ResetDeCe) y ventana sin resincronizar. Ademas: tramos de mas de 256 draws saltados (resincroniza) y el tope.
 //   g++ -std=c++20 -O2 -I src tests/FotoEstadoSim.cpp -o foto && ./foto 3000000 3
 #include "graphics/guest_gpu/mt/fotoBusca.h"
 
@@ -20,14 +21,14 @@
 #include <vector>
 
 namespace {
-enum Op : uint32_t { SET = 1, SETIND, IBASE, NINST, WRITE, IB, DRAW, DRAWIND, PUSH, POP, CLEAR, CONDEXEC, NOP, SALTA };
+enum Op : uint32_t { SET = 1, SETIND, IBASE, NINST, WRITE, IB, DRAW, DRAWIND, PUSH, POP, CLEAR, CONDEXEC, NOP, SALTA, INCDE };
 constexpr uint32_t NReg = 64, NMem = 256;
 uint32_t H(Op op, uint32_t len) { return (op << 8u) | len; }
 
 struct Estado {
 	std::array<uint32_t, NReg> r {}, guardado {};
 	bool     pushed = false;
-	uint32_t ibase = 0, ninst = 1;
+	uint32_t ibase = 0, ninst = 1, de = 0;
 	bool operator==(const Estado&) const = default;
 };
 struct Foto {
@@ -36,9 +37,11 @@ struct Foto {
 };
 struct Opc {
 	bool omite_setind = false, ib_no_seguido = false, orden_cambiado = false, gpu_escribe = false;
+	bool pasada_antes_del_reseteo = false, sin_resync = false; // (revision: Reset/ResetDeCe; ventana sin resincronizar)
+	size_t tope = Libs::Graphics::Mt::Foto::TopeFotos;
 };
 struct Res {
-	uint64_t draws = 0, fotos = 0, comparadas = 0, dif = 0, sin_foto = 0, no_usadas = 0;
+	uint64_t draws = 0, fotos = 0, comparadas = 0, dif = 0, sin_foto = 0, no_usadas = 0, resync = 0, sobre_tope = 0;
 };
 
 struct Proc {
@@ -62,13 +65,16 @@ struct Proc {
 	}
 	void Hook(const uint32_t* p) {
 		if (pasada) {
+			if (n >= o->tope) return void(++res->sobre_tope);
 			if (n == fotos->size()) fotos->push_back(std::make_unique<Foto>());
 			auto& f = *(*fotos)[n++];
 			f.paquete = p, f.e = s;
 			return;
 		}
 		++res->draws;
-		const size_t i = Libs::Graphics::Mt::Foto::Busca(*fotos, n, cursor, p);
+		bool         rs = false;
+		const size_t i  = Libs::Graphics::Mt::Foto::Busca(*fotos, n, cursor, p, rs, o->sin_resync);
+		res->resync += rs;
 		if (i == SIZE_MAX) return void(++res->sin_foto);
 		++res->comparadas;
 		if (!((*fotos)[i]->e == s)) ++res->dif;
@@ -110,6 +116,7 @@ struct Proc {
 					if (s.pushed) s.r = s.guardado, s.pushed = false;
 					break;
 				case CLEAR: s.r = {}, s.ibase = 0, s.ninst = 1; break;
+				case INCDE: ++s.de; break;
 				case CONDEXEC:
 					if (Lee(p[1]) == 0) { // salta los `p[2]` paquetes siguientes
 						for (uint32_t k = 0; k < p[2] && at < l.size(); ++k) at += l[at] & 0xffu;
@@ -145,9 +152,10 @@ std::vector<uint32_t> Lista(std::mt19937_64& r, size_t n, uint32_t nib, bool con
 		else if (k < 81) l.insert(l.end(), {H(PUSH, 1)});
 		else if (k < 83) l.insert(l.end(), {H(POP, 1)});
 		else if (k < 84) l.insert(l.end(), {H(CLEAR, 1)});
+		else if (k < 85) l.insert(l.end(), {H(INCDE, 1)});
 		else if (k < 87) l.insert(l.end(), {H(CONDEXEC, 3), static_cast<uint32_t>(r() % NMem), 1 + static_cast<uint32_t>(r() % 3)});
 		else if (k < 89 && con_salta) { // un tramo de draws solos (sin estado) que la serie salta
-			const uint32_t m = 1 + static_cast<uint32_t>(r() % 4);
+			const uint32_t m = r() % 50 == 0 ? 300 + static_cast<uint32_t>(r() % 300) : 1 + static_cast<uint32_t>(r() % 4); // (a veces > ventana)
 			l.insert(l.end(), {H(SALTA, 2), m});
 			for (uint32_t j = 0; j < m; ++j) l.insert(l.end(), {H(DRAW, 2), 1});
 		} else l.insert(l.end(), {H(NOP, 1)});
@@ -164,18 +172,24 @@ Res Caso(uint64_t semilla, size_t paquetes, const Opc& o) {
 	for (auto& x: mem) x = static_cast<uint32_t>(r() % 3);
 	Estado inicio;
 	for (auto& x: inicio.r) x = static_cast<uint32_t>(r());
+	inicio.de = static_cast<uint32_t>(r() % 9), inicio.pushed = (r() % 2) == 0;
+	// Lo que la serie hace al empezar la DCB (Reset si reset_processor, siempre ResetDeCe/SetFlip); la pasada parte de AQUI.
+	Estado serie0 = inicio;
+	if (r() % 3 == 0) serie0 = Estado {};
+	serie0.de = 0;
+	const Estado pasada0 = o.pasada_antes_del_reseteo ? inicio : serie0;
 	Res                                res;
 	std::vector<std::unique_ptr<Foto>> fotos;
 	std::map<uint32_t, uint32_t>       record;
 	Proc pasada;
-	pasada.s = inicio, pasada.mem = &mem, pasada.record = &record, pasada.ibs = &ibs, pasada.pasada = true, pasada.o = &o;
+	pasada.s = pasada0, pasada.mem = &mem, pasada.record = &record, pasada.ibs = &ibs, pasada.pasada = true, pasada.o = &o;
 	pasada.fotos = &fotos, pasada.res = &res;
 	const auto mem0 = mem;
 	pasada.Run(dcb, false);
 	res.fotos = pasada.n;
 	if (mem != mem0) std::abort(); // (la pasada no escribe la memoria del juego)
 	Proc serie;
-	serie.s = inicio, serie.mem = &mem, serie.ibs = &ibs, serie.o = &o, serie.fotos = &fotos, serie.n = pasada.n, serie.res = &res;
+	serie.s = serie0, serie.mem = &mem, serie.ibs = &ibs, serie.o = &o, serie.fotos = &fotos, serie.n = pasada.n, serie.res = &res;
 	serie.Run(dcb, true);
 	return res;
 }
@@ -192,16 +206,34 @@ int main(int argc, char** argv) {
 			const size_t n = 50 + r() % 4000;
 			const Res    x = Caso(r(), n, {});
 			acc.draws += x.draws, acc.fotos += x.fotos, acc.comparadas += x.comparadas, acc.dif += x.dif;
-			acc.sin_foto += x.sin_foto, acc.no_usadas += x.no_usadas;
+			acc.sin_foto += x.sin_foto, acc.no_usadas += x.no_usadas, acc.resync += x.resync;
 			hechos += n;
 		}
 		std::printf("semilla %u: %llu paquetes, draws en serie %llu, fotos %llu, comparadas %llu, diferencias %llu, sin foto %llu, "
-		            "fotos de tramos saltados (sin usar) %llu\n",
+		            "fotos de tramos saltados (sin usar) %llu, resincronizados %llu\n",
 		            s, static_cast<unsigned long long>(total), static_cast<unsigned long long>(acc.draws),
 		            static_cast<unsigned long long>(acc.fotos), static_cast<unsigned long long>(acc.comparadas),
 		            static_cast<unsigned long long>(acc.dif), static_cast<unsigned long long>(acc.sin_foto),
-		            static_cast<unsigned long long>(acc.no_usadas));
-		ok = ok && acc.dif == 0 && acc.sin_foto == 0 && acc.comparadas == acc.draws && acc.comparadas + acc.no_usadas == acc.fotos;
+		            static_cast<unsigned long long>(acc.no_usadas), static_cast<unsigned long long>(acc.resync));
+		ok = ok && acc.dif == 0 && acc.sin_foto == 0 && acc.comparadas == acc.draws && acc.comparadas + acc.no_usadas == acc.fotos &&
+		     acc.resync != 0;
+	}
+	{ // Tope de fotos por DCB (pequeno a proposito): sin diferencias; los draws sobre el tope, sin foto.
+		Res acc;
+		std::mt19937_64 r(55);
+		Opc             o;
+		o.tope = 100;
+		for (uint64_t hechos = 0; hechos < total / 3 + 1000;) {
+			const size_t n = 50 + r() % 4000;
+			const Res    x = Caso(r(), n, o);
+			acc.dif += x.dif, acc.sin_foto += x.sin_foto, acc.sobre_tope += x.sobre_tope, acc.draws += x.draws;
+			hechos += n;
+		}
+		const bool bien = acc.dif == 0 && acc.sobre_tope != 0 && acc.sin_foto != 0;
+		std::printf("tope de fotos por DCB = 100: diferencias %llu, sin foto %llu (sobre el tope %llu) -> %s\n",
+		            static_cast<unsigned long long>(acc.dif), static_cast<unsigned long long>(acc.sin_foto),
+		            static_cast<unsigned long long>(acc.sobre_tope), bien ? "OK" : "FALLO");
+		ok = ok && bien;
 	}
 	const struct {
 		const char* n;
@@ -209,7 +241,9 @@ int main(int argc, char** argv) {
 	} ctl[] = {{"control: paquete omitido en la pasada (SET indirecto)", {.omite_setind = true}},
 	           {"control: IB no seguido en la pasada", {.ib_no_seguido = true}},
 	           {"control: orden cambiado (dos SET seguidos al reves)", {.orden_cambiado = true}},
-	           {"control: memoria escrita por la GPU durante la DCB", {.gpu_escribe = true}}};
+	           {"control: memoria escrita por la GPU durante la DCB", {.gpu_escribe = true}},
+	           {"control: pasada antes de Reset/ResetDeCe (la revision de ddb814323)", {.pasada_antes_del_reseteo = true}},
+	           {"control: ventana sin resincronizar (la serie salta mas de 256 draws)", {.sin_resync = true}}};
 	for (const auto& c: ctl) {
 		Res acc;
 		std::mt19937_64 r(77);
