@@ -198,6 +198,16 @@ public:
 		if (m_deferred_protects.load(std::memory_order_acquire) != 0) return 0;
 		return m_cpu_epoch.load(std::memory_order_acquire);
 	}
+	// (mh-buffers, KYTY_MH_BUFFERS; docs/MH-BUFFERS.md) Lock-free, any thread: the raw CPU epoch (moves before any page
+	// of the region becomes CPU-dirty or writable for the CPU) and whether a protection is still queued. No side effects.
+	[[nodiscard]] uint64_t MhCpuEpoch() const noexcept { return m_cpu_epoch.load(std::memory_order_acquire); }
+	// (mh-buffers; region lock held or ReadShared) Every page of [offset, offset + bytes) is CPU-clean and write-protected
+	// (a CPU write to it faults and moves the epoch first), with no protection queued and the region not volatile.
+	[[nodiscard]] bool MhCleanProtected(uint64_t offset, uint64_t bytes) const {
+		if (m_deferred_protects.load(std::memory_order_acquire) != 0 || m_volatile.load(std::memory_order_acquire)) return false;
+		const auto [start, end] = GetPageRange(m_cpu_addr + offset, bytes);
+		return !m_cpu_dirty.AnyInRange(start, end) && !m_writable.AnyInRange(start, end);
+	}
 	// KYTY_ASYNC_REPROTECT: a write protection of pages in this region is queued.
 	void BeginDeferredProtection() noexcept { m_deferred_protects.fetch_add(1, std::memory_order_acq_rel); }
 	[[nodiscard]] bool DeferredProtectionPending() const noexcept {

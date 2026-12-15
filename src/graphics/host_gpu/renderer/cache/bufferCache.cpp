@@ -4718,19 +4718,66 @@ bool BufferCache::LookupBufferMh(uint64_t vaddr, uint64_t size, MhHit& hit) {
 	// escribe el render sin atomicidad; un borrado posterior a la carga lo detecta la epoca en la materializacion.)
 	Buffer* const buffer = m_slot_buffers.try_get(id);
 	if (buffer == nullptr || !buffer->IsInBounds(vaddr, size)) return BcMh::g_misses.fetch_add(1, std::memory_order_relaxed), false;
-	hit = {id, buffer, buffer->Offset(vaddr), epoch};
+	// (§13) Escrituras de la CPU sin subir: cada pagina con el sello del render igual a la epoca actual de su region + 1.
+	// Sello (acquire) antes que la epoca: la epoca leida es >= la que certifico el render; un ensuciado la sube antes de
+	// dejar escribir a la CPU. Una escritura posterior a esta lectura la ve la materializacion (estado real).
+	uint64_t sello = 0;
+	if (!MhRangeClean(vaddr, size, sello, false)) {
+		BcMh::g_dirty_misses.fetch_add(1, std::memory_order_relaxed);
+		return BcMh::g_misses.fetch_add(1, std::memory_order_relaxed), false;
+	}
+	hit = {id, buffer, buffer->Offset(vaddr), epoch, sello};
 	BcMh::g_hits.fetch_add(1, std::memory_order_relaxed);
 	return true;
 }
 
 // (mh-buffers) M: hilo de render, en orden. Igual a FindBuffer en ese punto (ver docs/MH-BUFFERS.md).
 BufferId BufferCache::MaterializeBufferMh(uint64_t vaddr, uint64_t size, const MhHit* hit) {
-	if (hit == nullptr || !hit->id || Spec::Current() != nullptr) return FindBuffer(vaddr, size);
-	DrainGuestReadback(vaddr, size, true); // (lo primero que hace FindBuffer; puede cambiar registros: se mira despues)
+	if (hit == nullptr || !hit->id) return FindBuffer(vaddr, size);
+	BufferId id = hit->id;
 	bool known = false;
-	if (!RegisteredOverlapSince(vaddr, size, hit->epoch, known) && known) return hit->id;
-	BcMh::g_revalidated.fetch_add(1, std::memory_order_relaxed);
-	return FindBuffer(vaddr, size);
+	if (Spec::Current() != nullptr) {
+		id = FindBuffer(vaddr, size); // (traduccion especulativa: sin atajo de epoca, pero tambien con la comprobacion §13)
+	} else {
+		DrainGuestReadback(vaddr, size, true); // (lo primero que hace FindBuffer; puede cambiar registros: se mira despues)
+		if (RegisteredOverlapSince(vaddr, size, hit->epoch, known) || !known) {
+			BcMh::g_revalidated.fetch_add(1, std::memory_order_relaxed);
+			id = FindBuffer(vaddr, size);
+		}
+	}
+	if (id != hit->id) return id; // (id distinto: el orquestador descarta y re-traduce)
+	// (§13) Mismo id: el estado real (bajo el cerrojo de cada region) tiene que seguir limpio, protegido y con los mismos
+	// sellos que vio T. Si no, id distinto: lo grabado con este acierto leeria datos de la CPU sin subir.
+	uint64_t sello = 0;
+	if (MhRangeClean(vaddr, size, sello, true) && sello == hit->sello) return id;
+	BcMh::g_dirty_rejects.fetch_add(1, std::memory_order_relaxed);
+	return BufferId {};
+}
+
+// (§13) Paginas de 16 KiB de [vaddr, vaddr + size): todas con sello == epoca de CPU de su region + 1; `sello` = suma.
+// real = false (T, cualquier hilo): solo cargas atomicas. real = true (M, render): la epoca y el estado limpio/protegido
+// leidos bajo el cerrojo de la region (MemoryTracker::MhCertify).
+bool BufferCache::MhRangeClean(uint64_t vaddr, uint64_t size, uint64_t& sello, bool real) const {
+	sello = 0;
+	if (m_mh_limpia == nullptr) return false;
+	const uint64_t first = vaddr >> CACHING_PAGEBITS, last = (vaddr + size - 1) >> CACHING_PAGEBITS;
+	if (real)
+		return BcMh::StampsClean(*m_mh_limpia, first, last, [&](uint64_t page, uint64_t& e) {
+			return m_memory_tracker.MhCertify(page << CACHING_PAGEBITS, CACHING_PAGESIZE, e);
+		}, sello);
+	return BcMh::StampsClean(*m_mh_limpia, first, last, [&](uint64_t page, uint64_t& e) {
+		return m_memory_tracker.MhRegionEpoch(page << CACHING_PAGEBITS, e);
+	}, sello);
+}
+
+void BufferCache::MhPublishClean(uint64_t vaddr, uint64_t size) {
+	if (m_mh_limpia == nullptr || vaddr == 0 || size == 0 || !GuestRange {vaddr, size}.Valid()) return;
+	const uint64_t first = vaddr >> CACHING_PAGEBITS, last = (vaddr + size - 1) >> CACHING_PAGEBITS;
+	if (last - first >= BcMh::MaxCleanPages) return;
+	for (uint64_t page = first; page <= last; ++page) {
+		uint64_t e = 0;
+		if (m_memory_tracker.MhCertify(page << CACHING_PAGEBITS, CACHING_PAGESIZE, e)) m_mh_limpia->Store(page, e + 1);
+	}
 }
 
 bool BufferCache::FindStorageBufferMt(uint64_t vaddr, uint64_t size, vk::Buffer& handle, uint64_t& offset) {
@@ -4877,6 +4924,14 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 
 bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
                                     bool is_texel_buffer, bool known_cpu_clean) {
+	// (§13, mh-buffers) Al salir, el render sella las paginas que han quedado limpias y protegidas. Apagado: nada.
+	struct MhSello {
+		BufferCache& bc;
+		uint64_t     a, n;
+		~MhSello() {
+			if (bc.m_mh_limpia != nullptr) bc.MhPublishClean(a, n);
+		}
+	} const mh_sello {*this, vaddr, size};
 	if (!is_written && (known_cpu_clean || !m_memory_tracker.IsRegionCpuModified(vaddr, size))) {
 		// CPU cleanliness does not prove that an aliased image is current.
 		return is_texel_buffer && SynchronizeBufferFromImage(buffer, vaddr, size);

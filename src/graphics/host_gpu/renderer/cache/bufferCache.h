@@ -125,17 +125,28 @@ public:
 	// no registra, no drena, no toca la LRU ni protecciones. `buffer` vale mientras el llamante tenga abierta una
 	// BcMh::ReadSection (abrirla antes de la primera busqueda del trozo y cerrarla tras su materializacion). `epoch`: la
 	// epoca de registro con la que la materializacion comprueba que el acierto sigue siendo el mismo.
+	// (§13) Da miss si alguna pagina del rango no esta certificada limpia por el hilo de render (MhPublishClean: sin
+	// escrituras de la CPU pendientes de subir y protegida contra escritura, ni protecciones en cola) con la epoca de CPU
+	// actual de su region, o si hay una lectura de vuelta en curso. `sello`: suma de los sellos vistos (las epocas solo
+	// crecen: cualquier ensuciado posterior la cambia).
 	struct MhHit {
 		BufferId id {};
 		Buffer*  buffer = nullptr;
 		uint64_t offset = 0;
 		uint64_t epoch  = 0;
+		uint64_t sello  = 0;
 	};
 	[[nodiscard]] bool LookupBufferMh(uint64_t vaddr, uint64_t size, MhHit& hit);
 	// M (hilo de render, en la materializacion serial, en orden del juego): lo que FindBuffer(vaddr, size) daria ahora.
 	// Con un acierto de LookupBufferMh sin cambios de registro sobre el rango desde su epoca, ese mismo id (tras el drenaje
 	// de lecturas de vuelta que hace FindBuffer); si no (o hit == nullptr / miss), FindBuffer: crea y registra.
+	// (§13) Con un acierto cuyo rango ya no esta limpio con los mismos sellos (estado real, bajo el cerrojo de la region):
+	// BufferId {} (nunca igual al id del acierto). El orquestador descarta y re-traduce; la re-traduccion da miss y su
+	// peticion M pasa por ObtainBuffer (subida y proteccion, solo en el hilo de render).
 	[[nodiscard]] BufferId MaterializeBufferMh(uint64_t vaddr, uint64_t size, const MhHit* hit);
+	// (§13) Hilo de render: certifica (sella) las paginas de 16 KiB del rango que estan limpias y protegidas ahora.
+	// Lo llama SynchronizeBuffer al salir; con KYTY_MH_BUFFERS=0 no hace nada.
+	void MhPublishClean(uint64_t vaddr, uint64_t size);
 	// (cache-mt, KYTY_CACHE_MT) FindBuffer's hit from any thread, or the null id: the caller then asks the render thread.
 	[[nodiscard]] BufferId FindBufferMt(uint64_t vaddr, uint64_t size);
 	// (desc-mt) FindBufferMt's registered buffer with its VkBuffer and the range's offset in it, read under the same
@@ -719,6 +730,9 @@ private:
 	// (mh-buffers) Espejo sin cerrojo de m_page_table para los hilos de traduccion; solo con KYTY_MH_BUFFERS (0: sin RAM).
 	using MhIndex = BcMh::Index<CACHING_PAGEBITS, 40, 16>;
 	std::unique_ptr<MhIndex> m_mh_index = BcMh::On() ? std::make_unique<MhIndex>() : nullptr;
+	// (§13) Sello por pagina de 16 KiB: epoca de CPU de su region + 1 cuando el render la certifico limpia y protegida.
+	std::unique_ptr<MhIndex> m_mh_limpia = BcMh::On() ? std::make_unique<MhIndex>() : nullptr;
+	[[nodiscard]] bool MhRangeClean(uint64_t vaddr, uint64_t size, uint64_t& sello, bool real) const;
 	RangeSet                                          m_gpu_modified_ranges;
 	std::shared_mutex                                 m_gpu_modified_mutex; // (its changes: HasGpuDirtyBytes)
 	std::atomic<uint64_t>                             m_written_obtain_epoch {1};

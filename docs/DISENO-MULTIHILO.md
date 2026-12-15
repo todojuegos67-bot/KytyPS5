@@ -215,3 +215,22 @@ con veneno. Cada caso: pasada en frío y pasada en caliente contra el camino ser
 
 Pendiente: punto 2 de §13 (mh-buffers) y el traductor Kyty (punto 3), que usará esto en colorRenderTarget.cpp,
 depthRenderTarget.cpp, renderDraw.cpp y descriptors.cpp (y llamará a `MtPublicarLayout` tras cada `Transit`).
+
+## 15. Paso 4b (15/12): LookupBufferMh no acierta con escrituras de la CPU sin subir (desbloquea el punto 2 de §13)
+
+Hecho:
+- Contrato nuevo (docs/MH-BUFFERS.md): `LookupBufferMh` da miss si alguna página de 16 KiB del rango no tiene el sello
+  del hilo de render igual a la época de CPU actual de su región + 1 (sucia, sin proteger, protección en cola) o si hay
+  una lectura de vuelta en curso. Solo cargas atómicas; nada se sube ni se protege desde un traductor.
+- `MaterializeBufferMh` lo vuelve a comprobar con el estado real (cerrojo de la región). Si se ensució entre T y M:
+  `BufferId {}`, el orquestador descarta y re-traduce.
+- Orquestador: si tras la M de un corte se vuelve a cortar en el mismo elemento, o hay dos descartes seguidos en el
+  mismo elemento, ese elemento va por el camino serial (`Backend::TraducirUnoEnSerie`): progreso garantizado aunque la
+  CPU no pare de escribir.
+- Ranuras EBR: se devuelven al terminar el hilo.
+- Con `KYTY_MH_BUFFERS=0` / `KYTY_MT=0`: sin espejo ni sellos; `SynchronizeBuffer` solo añade una comprobación de nulo.
+
+Simulación (escrituras de la CPU en orden como efecto + un hilo del juego escribiendo sin orden), 3 semillas × 5000
+casos, N=1 y N=1-8, más 1251 casos por semilla con la CPU concurrente: 0 diferencias, 0 datos distintos de la
+referencia, 0 datos viejos grabados, 0 aciertos sobre páginas sucias, 0 del verificador. TSan limpio. Controles
+detectados: no mirar los sellos, M sin revisar lo sucio (con y sin CPU concurrente), más los 4 anteriores.

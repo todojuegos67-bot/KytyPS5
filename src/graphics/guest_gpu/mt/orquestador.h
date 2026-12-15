@@ -29,6 +29,10 @@
 //   // (paso 2, KYTY_MT_VERIFICA=1) M: traduce elems[desde, hasta) por el camino serial y compara con `out` (lista
 //   // normalizada de llamadas y efectos). Antes de Unir: los efectos del trozo aun no se han aplicado.
 //   ResultadoVerifica Verificar(std::span<const Elemento>, size_t desde, size_t hasta, const Salida& out);
+//   // (paso 4, §13) M: un elemento normal por el camino serial (ObtainBuffer: sube y protege) dentro de `out`. Se usa
+//   // cuando, tras materializar la peticion de un corte, la re-traduccion vuelve a cortar en ese mismo elemento (la CPU
+//   // ensucio otra vez sus paginas entre medias): garantiza el progreso sin esperar a que la CPU pare.
+//   void TraducirUnoEnSerie(const Elemento&, Salida& out);
 #include <algorithm>
 #include <condition_variable>
 #include <cstdint>
@@ -121,6 +125,7 @@ public:
 	struct Medida {
 		uint64_t trozos = 0, cortes = 0, en_orden = 0, descartes = 0;
 		uint64_t verificados = 0, verifica_omitidos = 0, verifica_diferencias = 0;
+		uint64_t en_serie = 0; // (§13) elementos traducidos en serie por cortar dos veces seguidas en el mismo
 	};
 
 	// Un envio (DCB ya enviada, o la tanda de un fotograma). Vuelve cuando todo esta unido, en orden.
@@ -153,18 +158,44 @@ public:
 			size_t donde = r.alcanzado;
 			Peticion pet = std::move(r.pet);
 			bool     hay_pet = donde < t.hasta;
+			size_t   ultimo_m = SIZE_MAX; // elemento cuya peticion se acaba de materializar
+			size_t   ultimo_d = SIZE_MAX; // elemento del ultimo descarte por id cambiado
 			for (;;) {
 				// 1. Materialize* de cada acierto, en orden; si un id cambio, se descarta desde ese draw y se re-traduce.
 				const size_t cambio = m_be.MaterializarAciertos(out);
-				if (cambio != SIZE_MAX) {
+				if (cambio != SIZE_MAX && cambio == ultimo_d && cambio >= t.desde && cambio < t.hasta) {
+					// 1b. Segundo descarte seguido en el mismo elemento (sus paginas se ensucian otra vez entre T y M):
+					// ese elemento por el camino serial, para avanzar siempre.
 					++m.descartes;
-					donde   = cambio;
-					hay_pet = false;
+					++m.en_serie;
+					m_be.TraducirUnoEnSerie(e[cambio], out);
+					donde    = cambio + 1;
+					hay_pet  = false;
+					ultimo_d = SIZE_MAX;
+					ultimo_m = SIZE_MAX;
+					if (donde >= t.hasta) break;
+				} else if (cambio != SIZE_MAX) {
+					++m.descartes;
+					donde    = cambio;
+					hay_pet  = false;
+					ultimo_d = cambio;
+				} else if (hay_pet && donde == ultimo_m) {
+					// 2b. Vuelve a cortar en el mismo elemento justo tras su M (p. ej. la CPU lo ensucio otra vez): ese
+					// elemento por el camino serial, para avanzar siempre.
+					++m.en_serie;
+					m_be.TraducirUnoEnSerie(e[donde], out);
+					++donde;
+					hay_pet  = false;
+					ultimo_m = SIZE_MAX;
+					ultimo_d = SIZE_MAX;
+					if (donde >= t.hasta) break;
+					continue;
 				} else if (hay_pet) {
 					// 2. Corte (fallo de cache): M de la peticion, el resto se traduce desde ahi (mismo traductor T).
 					++m.cortes;
 					m_be.Materializar(pet);
-					hay_pet = false;
+					hay_pet  = false;
+					ultimo_m = donde;
 				} else if (donde >= t.hasta) {
 					break;
 				}

@@ -64,6 +64,26 @@ public:
 		*bits = manager->PeekPageUnlocked(vaddr);
 		return true;
 	}
+	// (mh-buffers, KYTY_MH_BUFFERS; docs/MH-BUFFERS.md) Lock-free, any thread, no side effects (no HotLazy): the raw CPU
+	// epoch of the region of `vaddr`; false when no region tracks it (untracked memory counts as CPU-dirty).
+	[[nodiscard]] bool MhRegionEpoch(uint64_t vaddr, uint64_t& epoch) const noexcept {
+		if (vaddr >= TRACKER_ADDRESS_SIZE || m_regions == nullptr) return false;
+		const auto* manager = m_regions[vaddr / TRACKER_REGION_SIZE].load(std::memory_order_acquire);
+		if (manager == nullptr || manager->DeferredProtectionPending()) return false;
+		epoch = manager->MhCpuEpoch();
+		return true;
+	}
+	// (mh-buffers) Render thread: [vaddr, vaddr + size) lies in one region whose pages there are all CPU-clean and
+	// write-protected; `epoch` = that region's CPU epoch read under its lock. No side effects.
+	[[nodiscard]] bool MhCertify(uint64_t vaddr, uint64_t size, uint64_t& epoch) const {
+		if (!GuestRange {vaddr, size}.Valid() || vaddr / TRACKER_REGION_SIZE != (vaddr + size - 1) / TRACKER_REGION_SIZE) return false;
+		auto* manager = m_regions[vaddr / TRACKER_REGION_SIZE].load(std::memory_order_acquire);
+		if (manager == nullptr || manager->lock.OwnedByCurrentThread()) return false; // (nunca re-entrar en el cerrojo)
+		std::scoped_lock lock(manager->lock);
+		if (!manager->MhCleanProtected(vaddr % TRACKER_REGION_SIZE, size)) return false;
+		epoch = manager->MhCpuEpoch();
+		return true;
+	}
 	// A write protection of the region's pages is queued (KYTY_ASYNC_REPROTECT): their copies are taken
 	// after it lands, so a write before it is uploaded and one after it faults.
 	[[nodiscard]] bool DeferredProtectionPending(uint64_t vaddr) const {

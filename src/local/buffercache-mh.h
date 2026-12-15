@@ -99,21 +99,44 @@ private:
 
 // ------------------------------------------------------------------------------------------------------ Epocas (EBR)
 inline constexpr uint32_t MaxReaders = 64;
+// (§13) Rango maximo (paginas de 16 KiB) que se comprueba pagina a pagina; mas largo: miss (4 MiB).
+inline constexpr uint64_t MaxCleanPages = 256;
 struct alignas(64) ReaderSlot {
 	std::atomic<uint64_t> epoch {0}; // 0 = fuera de seccion
 	std::atomic<bool>     taken {false};
 };
 inline ReaderSlot            g_readers[MaxReaders];
 alignas(64) inline std::atomic<uint64_t> g_epoch {1};
-inline thread_local int      t_slot  = -1;
-inline thread_local uint32_t t_depth = 0;
+// Ranura del hilo: se toma en la primera seccion y se devuelve al terminar el hilo (destructor thread_local), asi un
+// hilo que nace y muere (p. ej. al rehacer el orquestador) no agota las 64. Un hilo no puede terminar con una seccion
+// abierta (ReadSection es RAII de pila), asi que al devolverla su epoca ya es 0.
+struct ReaderSlotOwner {
+	int slot = -1;
+	ReaderSlotOwner() = default;
+	~ReaderSlotOwner() {
+		if (slot < 0) return;
+		g_readers[slot].epoch.store(0, std::memory_order_seq_cst);
+		g_readers[slot].taken.store(false, std::memory_order_release);
+	}
+	ReaderSlotOwner(const ReaderSlotOwner&)            = delete;
+	ReaderSlotOwner& operator=(const ReaderSlotOwner&) = delete;
+};
+inline thread_local ReaderSlotOwner t_reader_slot;
+inline thread_local uint32_t  t_depth = 0;
+// Ranuras ocupadas ahora (informe y test).
+[[nodiscard]] inline uint32_t SlotsTaken() noexcept {
+	uint32_t n = 0;
+	for (uint32_t i = 0; i < MaxReaders; ++i) n += g_readers[i].taken.load(std::memory_order_acquire) ? 1u : 0u;
+	return n;
+}
 
-// Una ranura por hilo, para toda su vida (los hilos de traduccion son fijos). -1: no quedan (el hilo no puede leer).
+// -1: no quedan (el hilo no puede leer: LookupBufferMh da miss).
 [[nodiscard]] inline int SlotOfThisThread() {
-	if (t_slot >= 0) return t_slot;
+	if (t_reader_slot.slot >= 0) return t_reader_slot.slot;
 	for (uint32_t i = 0; i < MaxReaders; ++i) {
 		bool expected = false;
-		if (g_readers[i].taken.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return t_slot = static_cast<int>(i);
+		if (g_readers[i].taken.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
+			return t_reader_slot.slot = static_cast<int>(i);
 	}
 	return -1;
 }
@@ -135,7 +158,7 @@ public:
 	}
 	~ReadSection() {
 		if (!m_ok) return;
-		if (--t_depth == 0) g_readers[t_slot].epoch.store(0, std::memory_order_release);
+		if (--t_depth == 0) g_readers[t_reader_slot.slot].epoch.store(0, std::memory_order_release);
 	}
 	[[nodiscard]] bool ok() const noexcept { return m_ok; }
 	ReadSection(const ReadSection&)            = delete;
@@ -157,19 +180,45 @@ private:
 	return true;
 }
 
+// -------------------------------------------------------------------------------- Sellos de pagina limpia (§13)
+// El hilo de render certifica una pagina de 16 KiB cuando, bajo el cerrojo de su region del MemoryTracker, todas sus
+// paginas estan limpias de CPU y protegidas contra escritura y no hay protecciones en cola: guarda sello = epoca de CPU
+// de la region + 1 (en un Index aparte). La epoca de la region sube ANTES de que una pagina pase a sucia o se deje
+// escribir, asi que una escritura de la CPU sin subir siempre deja el sello distinto de epoca + 1. Las epocas solo
+// crecen: la suma de los sellos de un rango cambia con cualquier ensuciado + recertificacion posterior.
+// `epoch_of(page, e)`: false si la pagina no se puede probar (sin region, protecciones en cola...).
+// T: epoch_of = carga atomica sin efectos. M: epoch_of = estado real bajo el cerrojo de la region.
+template <class Idx, class EpochOf>
+[[nodiscard]] bool StampsClean(const Idx& stamps, uint64_t first, uint64_t last, EpochOf&& epoch_of, uint64_t& sello) {
+	sello = 0;
+	if (last < first || last - first >= MaxCleanPages) return false;
+	for (uint64_t page = first; page <= last; ++page) {
+		const uint64_t stamp = stamps.Load(page); // (acquire: la epoca leida despues es >= la que certifico el render)
+		if (stamp == 0) return false;
+		uint64_t e = 0;
+		if (!epoch_of(page, e) || stamp != e + 1) return false;
+		sello += stamp;
+	}
+	return true;
+}
+
 // Contadores (por ventana de [mh-buffers]).
 alignas(64) inline std::atomic<uint64_t> g_hits {0};
 inline std::atomic<uint64_t>             g_misses {0}, g_revalidated {0}, g_deferred_erase {0}, g_diffs {0}, g_checks {0};
+// (§13) Fallos por paginas sin certificar limpias (T) y aciertos rechazados en la materializacion por ensuciado (M).
+inline std::atomic<uint64_t> g_dirty_misses {0}, g_dirty_rejects {0};
+
 
 // Ventana de 5 s de [techo] (hilo del informe).
 inline void Window(double frames) {
 	if (!On() || frames <= 0) return;
 	const auto per = [&](std::atomic<uint64_t>& a) { return static_cast<double>(a.exchange(0, std::memory_order_relaxed)) / frames; };
 	const double h = per(g_hits), m = per(g_misses), r = per(g_revalidated), d = per(g_deferred_erase);
+	const double dm = per(g_dirty_misses), dr = per(g_dirty_rejects);
 	const uint64_t diffs = g_diffs.load(std::memory_order_relaxed), checks = g_checks.load(std::memory_order_relaxed);
 	std::printf("[mh-buffers] por fot: aciertos sin cerrojo %.0f, fallos (a la materializacion) %.1f, aciertos revalidados %.1f,"
-	            " borrados aplazados por lectores %.1f",
-	            h, m, r, d);
+	            " borrados aplazados por lectores %.1f, fallos por paginas sin subir %.1f, aciertos ensuciados antes de materializar %.1f",
+	            h, m, r, d, dm, dr);
 	if (Mode() == 2) std::printf(" | verificacion: %llu busquedas, diferencias %llu (debe ser 0)", static_cast<unsigned long long>(checks),
 	                             static_cast<unsigned long long>(diffs));
 	std::printf("\n");
