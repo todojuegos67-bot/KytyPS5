@@ -35,6 +35,8 @@ public:
 	[[nodiscard]] RenderContext& Renderer() const noexcept;
 	void                         Present(Frame& frame);
 	void                         Present(std::span<const Layer> layers);
+	// KYTY_LOAD_CURTAIN: cuenta el flip como presentado pero repite la imagen anterior y suelta las nuevas.
+	[[nodiscard]] bool           PresentHeld(std::span<const Layer> layers);
 	void                         ClearLayer(int bus);
 	void                         Discard(Frame& frame);
 

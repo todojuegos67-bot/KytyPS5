@@ -2096,6 +2096,28 @@ void Presenter::Present(std::span<const Layer> layers) {
 	KytyFpsLogFrame();
 }
 
+bool Presenter::PresentHeld(std::span<const Layer> layers) {
+	Common::LockGuard lock(m_impl->present_mutex);
+	if (m_impl->layers[0].frame == nullptr && m_impl->layers[1].frame == nullptr) {
+		return false; // nada que repetir: se presenta normal
+	}
+	for (const auto& layer: layers) {
+		EXIT_IF(layer.bus < 0 || layer.bus >= static_cast<int>(m_impl->layers.size()));
+		m_impl->frames.ValidateForPresent(layer.frame);
+		if (layer.frame != nullptr && m_impl->layers[layer.bus].frame != layer.frame) {
+			m_impl->frames.Release(layer.frame);
+		}
+	}
+	// El contador sigue avanzando: las rondas de bindless y sus topes van por fotograma presentado.
+	const auto presented =
+	    m_impl->window.graphic_ctx.presented_frames.fetch_add(1, std::memory_order_relaxed) + 1;
+	Timeline::Present(presented);
+	GpuTiming::Present(presented);
+	m_impl->Present(true);
+	KytyFpsLogFrame();
+	return true;
+}
+
 void Presenter::ClearLayer(int bus) {
 	if (static_cast<size_t>(bus) >= m_impl->layers.size()) {
 		return;
