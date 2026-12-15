@@ -710,9 +710,13 @@ void BufferCache::DeleteBuffer(BufferId id) {
 		             static_cast<unsigned long long>(buffer.CpuAddress()),
 		             static_cast<unsigned long long>(buffer.Size() >> 10u));
 	}
-	// [buf-single]: its windows that live only in VRAM are copied out of it now (restored when the copy lands).
-	BufSingleRestoreBuffer(m_slot_buffers[id], false);
+	// [buf-single]: a buffer with windows that live only in its VRAM stays alive, unregistered, until they are back
+	// (one per frame, or at once for the one a CPU access needs); then RunBufSingle releases it.
+	const bool kept = BufSingleRetire(id);
 	Unregister(id);
+	if (kept) {
+		return;
+	}
 	// As TextureCache::DeleteImage: earlier command buffers may still use the buffer on the GPU.
 	m_scheduler.DeferRelease([this, id] { ReleaseBuffer(id); });
 }
@@ -8950,9 +8954,11 @@ void BufferCache::RunGarbageCollector() {
 			EXIT("BufferCache: garbage collection retained GPU ownership\n");
 		}
 		m_memory_tracker.UntrackMemory(buffer.CpuAddress(), buffer.Size());
-		BufSingleRestoreBuffer(buffer, true); // [buf-single] before the buffer is destroyed right here
+		const bool kept = BufSingleRetire(id); // [buf-single]: kept alive until its windows are back
 		Unregister(id);
-		m_slot_buffers.erase(id);
+		if (!kept) {
+			m_slot_buffers.erase(id);
+		}
 	}
 }
 
@@ -10199,7 +10205,8 @@ void BufferCache::WaitCopyReadbacks() {
 // ---------------------------------------------------------------------------------------------------------------
 
 namespace {
-constexpr uint64_t BsPage = 0x1000;
+constexpr uint64_t BsPage          = 0x1000;
+constexpr uint64_t kBsFinishBudget = 2ull << 20u; // una ventana por fotograma
 uint64_t BsEnv(const char* name, uint64_t fallback, uint64_t lo, uint64_t hi) {
 	const char* v = std::getenv(name);
 	if (v == nullptr || *v == '\0') {
@@ -10254,7 +10261,7 @@ Buffer* BufferCache::BufSingleOwner(uint64_t vaddr, uint64_t size) {
 	return &buffer;
 }
 
-bool BufferCache::BufSingleRecordCopy(Buffer& buffer, uint64_t vaddr, uint64_t size, Buffer& dst) {
+bool BufferCache::BufSingleRecordCopy(Buffer& buffer, uint64_t vaddr, uint64_t size, Buffer& dst, uint64_t dst_offset) {
 	if (!m_scheduler.Active() || m_scheduler.Current().IsInvalid() || buffer.IsSparse()) {
 		return false;
 	}
@@ -10271,7 +10278,7 @@ bool BufferCache::BufSingleRecordCopy(Buffer& buffer, uint64_t vaddr, uint64_t s
 	before.size                = size;
 	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {}, 0,
 	                       nullptr, 1, &before, 0, nullptr);
-	const vk::BufferCopy copy {vaddr - buffer.CpuAddress(), 0, size};
+	const vk::BufferCopy copy {vaddr - buffer.CpuAddress(), dst_offset, size};
 	native.copyBuffer(buffer.Handle(), dst.Handle(), 1, &copy);
 	vk::BufferMemoryBarrier after {};
 	after.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
@@ -10279,7 +10286,7 @@ bool BufferCache::BufSingleRecordCopy(Buffer& buffer, uint64_t vaddr, uint64_t s
 	after.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	after.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	after.buffer              = dst.Handle();
-	after.offset              = 0;
+	after.offset              = dst_offset;
 	after.size                = size;
 	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
 	                       vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost, {}, 0, nullptr, 1,
@@ -10296,9 +10303,11 @@ void BufferCache::BufSingleUnwatch(uint64_t begin, uint64_t end) {
 	}
 	BufSingle::Remove(begin);
 	m_bs_dropped.erase(begin);
+	m_bs_zombie_of.erase(begin); // (anulada o perdida: el bufer retirado ya no la guarda)
 }
 
-bool BufferCache::BufSingleStartRestore(uint64_t begin, BufSingle::Kind kind, Buffer* from) {
+bool BufferCache::BufSingleStartRestore(uint64_t begin, BufSingle::Kind kind, Buffer* from,
+                                        const std::shared_ptr<Buffer>& shared, uint64_t shared_offset) {
 	using BufSingle::State;
 	if (m_bs_restoring.contains(begin)) {
 		return true;
@@ -10309,6 +10318,9 @@ bool BufferCache::BufSingleStartRestore(uint64_t begin, BufSingle::Kind kind, Bu
 	}
 	const auto entry  = it->second;
 	bool       ram_ok = false;
+	// Una ventana que alguien necesito de vuelta (o anulo) no se vuelve a soltar en la sesion: como mucho una vuelta
+	// sincrona por ventana (sin tirones repetidos).
+	m_bs_churn.insert(begin >> BufSingle::kWinShift);
 	{
 		std::lock_guard lock(entry.state->mutex);
 		const auto      state = entry.state->state.load();
@@ -10322,18 +10334,29 @@ bool BufferCache::BufSingleStartRestore(uint64_t begin, BufSingle::Kind kind, Bu
 	}
 	if (ram_ok) {
 		BufSingleUnwatch(begin, entry.end);
+		m_bs_zombie_of.erase(begin);
 		return false;
 	}
 	const uint64_t size   = entry.end - begin;
-	Buffer*        buffer = from != nullptr ? from : BufSingleOwner(begin, size);
+	// Origen: el bufer retirado que la tenia (su VRAM no cambia: nadie lo usa ya) o el que cubre ahora el rango.
+	Buffer* buffer = from;
+	if (const auto z = m_bs_zombie_of.find(begin); buffer == nullptr && z != m_bs_zombie_of.end()) {
+		buffer = &m_slot_buffers[z->second];
+	}
+	if (buffer == nullptr) {
+		buffer = BufSingleOwner(begin, size);
+	}
 	BufSingleBack  back;
 	back.start = std::chrono::steady_clock::now();
 	back.end   = entry.end;
 	back.kind  = kind;
 	if (buffer != nullptr) {
-		back.staging = std::make_shared<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
-		                                        vk::BufferUsageFlagBits::eTransferDst, size);
-		if (back.staging->Mapped().data() == nullptr || !BufSingleRecordCopy(*buffer, begin, size, *back.staging)) {
+		back.staging = shared != nullptr ? shared
+		                                 : std::make_shared<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
+		                                                            vk::BufferUsageFlagBits::eTransferDst, size);
+		back.offset  = shared != nullptr ? shared_offset : 0;
+		if (back.staging->Mapped().data() == nullptr ||
+		    !BufSingleRecordCopy(*buffer, begin, size, *back.staging, back.offset)) {
 			back.staging.reset();
 		}
 	}
@@ -10343,9 +10366,11 @@ bool BufferCache::BufSingleStartRestore(uint64_t begin, BufSingle::Kind kind, Bu
 		BufSingle::NoteLost(begin, size);
 		BufSingleUnwatch(begin, entry.end);
 		BufSingle::NoteReleased(size);
+		m_bs_zombie_of.erase(begin);
 		return false;
 	}
 	back.tick = m_scheduler.CurrentTick();
+	m_bs_zombie_of.erase(begin); // (la copia ya esta grabada: el bufer retirado puede irse tras esta marca)
 	m_bs_restoring.emplace(begin, std::move(back));
 	m_bs_dropped.erase(it); // (sigue en el registro hasta que la vuelta termine: los accesos esperan)
 	return true;
@@ -10364,10 +10389,10 @@ void BufferCache::BufSingleFinishRestore(uint64_t begin, bool wait) {
 		m_scheduler.Wait(r.tick); // (alguien necesita los bytes ya: se envia y se espera, como un readback)
 	}
 	const uint64_t bytes = r.end - begin;
-	r.staging->Invalidate(0, bytes);
+	r.staging->Invalidate(r.offset, bytes);
 	{
 		TexOffload::t_restoring = true; // (escritura propia: sin gancho)
-		const bool ok = LibKernel::Memory::TryWriteBacking(begin, r.staging->Mapped().data(), bytes);
+		const bool ok = LibKernel::Memory::TryWriteBacking(begin, r.staging->Mapped().data() + r.offset, bytes);
 		TexOffload::t_restoring = false;
 		if (!ok) {
 			BufSingle::NoteError("no se pudo escribir el respaldo de", begin, bytes);
@@ -10404,22 +10429,32 @@ void BufferCache::BufSingleRestoreRange(uint64_t vaddr, uint64_t size, BufSingle
 	DrainProtectionHelper(ProtectDrainReason::Fault);
 }
 
-void BufferCache::BufSingleRestoreBuffer(const Buffer& buffer, bool wait) {
+bool BufferCache::BufSingleRetire(BufferId id) {
+	const auto& buffer = m_slot_buffers[id];
 	if (!BufSingle::Overlaps(buffer.CpuAddress(), buffer.Size())) {
-		return;
+		return false;
 	}
-	const auto entries = BufSingle::Find(buffer.CpuAddress(), buffer.Size());
-	for (const auto& e: entries) {
-		// Las ventanas de este bufer se copian de el ahora, antes de su borrado (su liberacion espera a la marca).
+	bool kept = false;
+	for (const auto& e: BufSingle::Find(buffer.CpuAddress(), buffer.Size())) {
+		// Un espejo que se borra o se une con ventanas soltadas: no se vuelven a soltar en la sesion (en el log del
+		// 15/12 los espejos grandes no se borran nunca: 276-279 buferes y 4341-4354 MB estables).
+		m_bs_churn.insert(e.begin >> BufSingle::kWinShift);
+		const auto it     = m_bs_dropped.find(e.begin);
 		const bool inside = e.begin >= buffer.CpuAddress() && e.end <= buffer.CpuAddress() + buffer.Size();
-		(void)BufSingleStartRestore(e.begin, BufSingle::Kind::Delete, inside ? const_cast<Buffer*>(&buffer) : nullptr);
-	}
-	if (wait) {
-		for (const auto& e: entries) {
-			BufSingleFinishRestore(e.begin, true);
+		if (it != m_bs_dropped.end() && inside) {
+			// (ya ligada a otro retirado mas viejo: pasa a este, que tiene lo mas nuevo; el viejo se libera solo)
+			// Soltada o armandose: sus bytes viven en la VRAM de este bufer. Se queda vivo; nada se copia ahora.
+			// (Si estaba armandose, la primera vuelta solo la anula.)
+			m_bs_zombie_of[e.begin] = id;
+			if (!kept) {
+				m_bs_zombies.push_back(id);
+			}
+			kept = true;
+		} else if (!m_bs_restoring.contains(e.begin)) {
+			(void)BufSingleStartRestore(e.begin, BufSingle::Kind::Delete, inside ? &m_slot_buffers[id] : nullptr);
 		}
-		DrainProtectionHelper(ProtectDrainReason::SynchronousProtection);
 	}
+	return kept;
 }
 
 bool BufferCache::BufSingleEligible(uint64_t begin, uint64_t end, bool count) {
@@ -10438,7 +10473,7 @@ bool BufferCache::BufSingleEligible(uint64_t begin, uint64_t end, bool count) {
 	const auto&    a     = t[(begin - BufSingle::kBase) >> BufSingle::kWinShift];
 	const uint32_t now   = BufSingle::g_frame.load(std::memory_order_relaxed);
 	const uint32_t quiet = BsQuiet();
-	if (now - a.cpu.load(std::memory_order_relaxed) < quiet) {
+	if (now - a.cpu.load(std::memory_order_relaxed) < quiet || m_bs_churn.contains(begin >> BufSingle::kWinShift)) {
 		return skip(Skip::Active);
 	}
 	if (now - a.readback.load(std::memory_order_relaxed) < quiet) {
@@ -10489,11 +10524,37 @@ void BufferCache::RunBufSingle() {
 	using BufSingle::Skip;
 	const auto     t0    = std::chrono::steady_clock::now();
 	const uint32_t frame = BufSingle::g_frame.fetch_add(1, std::memory_order_relaxed) + 1;
-	// Vueltas que ya llegaron (sin esperar).
-	for (auto it = m_bs_restoring.begin(); it != m_bs_restoring.end();) {
+	// Vueltas que ya llegaron (sin esperar), como mucho 2 MB por fotograma: escribir el respaldo y quitar la
+	// vigilancia de 2 MB son ~0,1-0,3 ms; un borrado de un espejo grande deja decenas a la vez. Las demas siguen
+	// protegidas con su copia ya hecha: un acceso de la CPU solo espera a la suya.
+	uint64_t finished = 0;
+	for (auto it = m_bs_restoring.begin(); it != m_bs_restoring.end() && finished < kBsFinishBudget;) {
 		const auto begin = it->first;
+		const auto bytes = it->second.end - begin;
 		++it;
+		const auto before = m_bs_restoring.size();
 		BufSingleFinishRestore(begin, false);
+		if (m_bs_restoring.size() != before) {
+			finished += bytes;
+		}
+	}
+	// Buferes retirados (borrados o unidos con ventanas soltadas): una ventana por fotograma vuelve de su VRAM (sin
+	// esperar: se escribe cuando llegue, con el tope de arriba); los que ya no tienen ninguna se liberan.
+	if (!m_bs_zombie_of.empty()) {
+		const auto begin = m_bs_zombie_of.begin()->first;
+		if (!BufSingleStartRestore(begin, BufSingle::Kind::Delete, nullptr) && !m_bs_restoring.contains(begin)) {
+			m_bs_zombie_of.erase(begin); // (ya no esta soltada: nada que devolver)
+		}
+	}
+	for (auto z = m_bs_zombies.begin(); z != m_bs_zombies.end();) {
+		const auto id   = *z;
+		const bool used = std::any_of(m_bs_zombie_of.begin(), m_bs_zombie_of.end(), [id](const auto& p) { return p.second == id; });
+		if (used) {
+			++z;
+			continue;
+		}
+		m_scheduler.DeferRelease([this, id] { ReleaseBuffer(id); });
+		z = m_bs_zombies.erase(z);
 	}
 	// Las que el trabajador no solto: fuera la vigilancia.
 	for (uint64_t begin = 0; BufSingle::TakeCancelled(&begin);) {
@@ -10548,13 +10609,10 @@ void BufferCache::RunBufSingle() {
 	}
 	// Nuevas comprobaciones: los espejos grandes por ventanas desde donde se quedo la pasada anterior, en los huecos
 	// libres, con 64 ventanas vistas por fotograma como mucho.
-	if (m_bs_slots.empty() && frame > BsQuiet()) {
-		for (uint32_t i = 0; i < BsSlots(); i++) {
-			auto slot = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
-			                                     vk::BufferUsageFlagBits::eTransferDst, BufSingle::kWinBytes);
-			if (slot->Mapped().data() == nullptr) {
-				break;
-			}
+	if (m_bs_slots.size() < BsSlots() && frame > BsQuiet()) { // (un hueco por fotograma: sin un pico al empezar)
+		auto slot = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
+		                                     vk::BufferUsageFlagBits::eTransferDst, BufSingle::kWinBytes);
+		if (slot->Mapped().data() != nullptr) {
 			m_bs_slots.push_back(std::move(slot));
 			m_bs_slot_busy.push_back(false);
 		}
@@ -10604,7 +10662,11 @@ void BufferCache::RunBufSingle() {
 					continue;
 				}
 				visited++;
-				if (BufSingle::Overlaps(begin, end - begin) || !BufSingleEligible(begin, end, true)) {
+				// (ya armada/soltada, o con una comprobacion en curso: dos comprobaciones de la misma ventana harian que
+				// el trabajador leyera la RAM ya soltada por la primera)
+				if (BufSingle::Overlaps(begin, end - begin) ||
+				    std::any_of(m_bs_checks.begin(), m_bs_checks.end(), [begin](const auto& c) { return c.begin == begin; }) ||
+				    !BufSingleEligible(begin, end, true)) {
 					continue;
 				}
 				if (!BufSingleRecordCopy(buffer, begin, end - begin, *m_bs_slots[slot])) {

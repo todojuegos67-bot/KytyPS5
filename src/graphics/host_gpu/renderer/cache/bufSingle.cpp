@@ -23,6 +23,7 @@ namespace Libs::Graphics::BufSingle {
 namespace {
 
 std::mutex                g_mutex;
+std::atomic<uint64_t>     g_generation {0};
 std::map<uint64_t, Entry> g_entries; // por begin; sin solapes
 std::atomic<uint64_t>     g_count {0};
 std::atomic<uint64_t>     g_lo {UINT64_MAX}, g_hi {0}; // cota rapida
@@ -160,6 +161,9 @@ private:
 		const uint64_t t0 = NowUs();
 		// La proteccion que el hilo de la GPU encolo, aplicada: desde aqui todo acceso de la CPU falla.
 		Libs::Graphics::DrainProtectionHelper(Libs::Graphics::ProtectDrainReason::SynchronousProtection);
+		// Los recorridos limpios (CleanReadScope) que pudieron coger un puntero a estas paginas antes de la entrada,
+		// terminados (los que empiezan despues ven la entrada y fallan).
+		TexOffload::WaitCleanReaders();
 		const auto& e         = job.entry;
 		bool        cancelled = false;
 		{
@@ -236,7 +240,7 @@ bool Enabled() noexcept {
 }
 
 bool HostEnabled() noexcept {
-	static const bool on = Enabled() && EnvOn("KYTY_BUF_SINGLE_HOST", true);
+	static const bool on = Enabled() && EnvOn("KYTY_BUF_SINGLE_HOST", false); // opcional: unico cambio de buf-single que actua al arrancar
 	return on;
 }
 
@@ -264,8 +268,13 @@ bool Overlaps(uint64_t vaddr, uint64_t size) noexcept {
 	return it != g_entries.end() && it->first < end;
 }
 
+uint64_t Generation() noexcept {
+	return g_generation.load(std::memory_order_seq_cst);
+}
+
 void Add(const Entry& entry) {
 	std::lock_guard lock(g_mutex);
+	g_generation.fetch_add(1, std::memory_order_seq_cst);
 	g_entries[entry.begin] = entry;
 	AtomicMax(g_hi, entry.end);
 	uint64_t lo = g_lo.load(std::memory_order_relaxed);
@@ -276,6 +285,7 @@ void Add(const Entry& entry) {
 
 void Remove(uint64_t begin) {
 	std::lock_guard lock(g_mutex);
+	g_generation.fetch_add(1, std::memory_order_seq_cst);
 	g_entries.erase(begin);
 	g_count.store(g_entries.size(), std::memory_order_release);
 }

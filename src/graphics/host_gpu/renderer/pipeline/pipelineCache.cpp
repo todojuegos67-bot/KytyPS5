@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/cache/texOffload.h"
 #include "graphics/host_gpu/renderer/pickShader.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineStats.h"
@@ -707,6 +708,9 @@ void PipelineCacheLog(fmt::format_string<Args...> format, Args&&... args) {
 // the GPU thread nothing marks them GPU-written. A page that is not clean stays on the exact path.
 struct GuestPageReadCache {
 	static constexpr size_t Capacity = 16;
+	// [tex-offload]: the backing pointers kept below stay valid for the whole walk (the offload worker drops
+	// no page while a walk that began before its entry is still running; see texOffload.h).
+	Libs::Graphics::TexOffload::CleanReadScope offload_scope;
 	struct Entry {
 		uint64_t       page    = 0;
 		const uint8_t* backing = nullptr;
@@ -2153,12 +2157,18 @@ private:
 		KYTY_PROFILER_THREAD("StagePrep");
 		Common::PreferPerformanceCores("stage preparation helper");
 		Libs::LibKernel::Memory::SetGpuReadDelegate(true);
+		// [tex-offload]: the GPU thread waits for this thread with the renderer held (Join): it never asks for a
+		// texture back; a read over a dropped one fails and the walk is repeated on the GPU thread.
+		Libs::Graphics::TexOffload::t_no_restore = true;
 		auto last_job = std::chrono::steady_clock::now();
 		while (!m_stop_flag.load(std::memory_order_acquire)) {
 			uint32_t expected = Posted;
 			if (m_state.load(std::memory_order_acquire) == Posted &&
 			    m_state.compare_exchange_strong(expected, Running, std::memory_order_acq_rel)) {
-				m_job(m_context);
+				{
+					const Libs::Graphics::TexOffload::CleanReadScope offload_scope; // (no page dropped mid-job)
+					m_job(m_context);
+				}
 				m_state.store(Done, std::memory_order_release);
 				last_job = std::chrono::steady_clock::now();
 				continue;
@@ -4546,6 +4556,16 @@ struct PipelineCache::ProgramCache {
 					const RenderContext::ReacquireScope reacquire;
 					return Libs::LibKernel::Memory::PeekGpuDword(address);
 				};
+				// KYTY_BDA_SRT_CENSUS=1 (solo log): tramo mapeado para el censo; apagado, nulo.
+				static const bool bda_census = [] {
+					const char* value = std::getenv("KYTY_BDA_SRT_CENSUS");
+					return value != nullptr && value[0] == '1';
+				}();
+				if (bda_census) {
+					runtime.range_mapped = +[](uint64_t address, uint64_t size) {
+						return Libs::LibKernel::Memory::TryClampRangeSize(address, size);
+					};
+				}
 				t_srt_shader_hash = params.hash;
 				bool materialized = false;
 				// v445z: KYTY_SRT_REPEAT_STATS.

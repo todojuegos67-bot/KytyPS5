@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/texOffload.h"
+#include "graphics/host_gpu/renderer/cache/bufSingle.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "kernel/memory.h"
 
@@ -41,7 +42,8 @@ constexpr const char* KindName(size_t k) {
 }
 constexpr const char* SkipName(size_t k) {
 	constexpr const char* names[] = {"dispersa", "profundidad", "sin-descarga", "solapada", "alias",      "compartida", "gpu-sucia",
-	                                 "amm",      "apr",         "no-exacta",    "cambio",   "so-rechaza", "sin-pagina", "grande"};
+	                                 "amm",      "apr",         "no-exacta",    "cambio",   "so-rechaza", "sin-pagina", "ayudante",
+	                                 "grande"};
 	return names[k];
 }
 
@@ -160,6 +162,8 @@ private:
 		const uint64_t t0 = NowUs();
 		// La proteccion que el hilo de la GPU encolo, aplicada: desde aqui toda escritura de la CPU falla.
 		Libs::Graphics::DrainProtectionHelper(Libs::Graphics::ProtectDrainReason::SynchronousProtection);
+		// Los recorridos limpios que pudieron coger un puntero a estas paginas antes de la entrada, terminados.
+		WaitCleanReaders();
 		const auto& e = job.entry;
 		bool        cancelled = false;
 		{
@@ -236,6 +240,90 @@ bool Enabled() noexcept {
 	return on;
 }
 
+namespace {
+constexpr uint64_t HelperGranuleBits = 16; // 64 KB
+constexpr uint64_t HelperBits        = uint64_t {1} << 22u; // 512 KB de mapa
+std::array<std::atomic<uint64_t>, HelperBits / 64> g_helper_bits {};
+uint64_t HelperSlot(uint64_t granule) {
+	return (granule * 0x9e3779b97f4a7c15ull) >> (64u - 22u);
+}
+} // namespace
+
+void NoteHelperRange(uint64_t vaddr, uint64_t size) noexcept {
+	if (size == 0) {
+		return;
+	}
+	const uint64_t last = (vaddr + size - 1) >> HelperGranuleBits;
+	for (uint64_t g = vaddr >> HelperGranuleBits; g <= last; g++) {
+		const uint64_t slot = HelperSlot(g);
+		const uint64_t bit  = uint64_t {1} << (slot & 63u);
+		auto&          word = g_helper_bits[slot >> 6u];
+		if ((word.load(std::memory_order_relaxed) & bit) == 0) {
+			word.fetch_or(bit, std::memory_order_relaxed);
+		}
+	}
+}
+
+bool HelperTouched(uint64_t vaddr, uint64_t size) noexcept {
+	if (size == 0) {
+		return false;
+	}
+	const uint64_t first = vaddr >> HelperGranuleBits;
+	const uint64_t last  = (vaddr + size - 1) >> HelperGranuleBits;
+	for (uint64_t g = first; g <= last; g++) {
+		const uint64_t slot = HelperSlot(g);
+		if ((g_helper_bits[slot >> 6u].load(std::memory_order_relaxed) >> (slot & 63u)) & 1u) {
+			return true;
+		}
+	}
+	return false;
+}
+
+namespace {
+std::atomic<uint64_t> g_generation {0};
+std::atomic<uint64_t> g_clean_epoch {0};
+std::array<std::atomic<uint64_t>, 2> g_clean_active {};
+} // namespace
+
+uint64_t Generation() noexcept {
+	return g_generation.load(std::memory_order_seq_cst);
+}
+
+// (tambien con [buf-single], que espera a los mismos recorridos antes de soltar)
+CleanReadScope::CleanReadScope() noexcept: m_on(Enabled() || BufSingle::Enabled()) {
+	if (!m_on) {
+		return;
+	}
+	for (;;) {
+		const uint64_t epoch = g_clean_epoch.load(std::memory_order_seq_cst);
+		m_parity             = static_cast<uint32_t>(epoch & 1u);
+		g_clean_active[m_parity].fetch_add(1, std::memory_order_seq_cst);
+		if (g_clean_epoch.load(std::memory_order_seq_cst) == epoch) {
+			return;
+		}
+		// (la paridad cambio entre medias: se cuenta en la nueva, sin quedarse en la vieja)
+		g_clean_active[m_parity].fetch_sub(1, std::memory_order_seq_cst);
+	}
+}
+
+CleanReadScope::~CleanReadScope() {
+	if (m_on) {
+		g_clean_active[m_parity].fetch_sub(1, std::memory_order_seq_cst);
+	}
+}
+
+void WaitCleanReaders() {
+	const uint64_t old = g_clean_epoch.fetch_add(1, std::memory_order_seq_cst);
+	auto&          active = g_clean_active[old & 1u];
+	for (uint32_t spin = 0; active.load(std::memory_order_seq_cst) != 0; spin++) {
+		if (spin < 64) {
+			std::this_thread::yield();
+		} else {
+			std::this_thread::sleep_for(std::chrono::microseconds(50));
+		}
+	}
+}
+
 bool Overlaps(uint64_t vaddr, uint64_t size) noexcept {
 	if (g_count.load(std::memory_order_acquire) == 0 || size == 0) {
 		return false;
@@ -257,6 +345,7 @@ bool Overlaps(uint64_t vaddr, uint64_t size) noexcept {
 
 void Add(const Entry& entry) {
 	std::lock_guard lock(g_mutex);
+	g_generation.fetch_add(1, std::memory_order_seq_cst);
 	g_entries[entry.begin] = entry;
 	AtomicMax(g_hi, entry.end);
 	uint64_t lo = g_lo.load(std::memory_order_relaxed);
@@ -267,6 +356,7 @@ void Add(const Entry& entry) {
 
 void Remove(uint64_t begin) {
 	std::lock_guard lock(g_mutex);
+	g_generation.fetch_add(1, std::memory_order_seq_cst);
 	g_entries.erase(begin);
 	g_count.store(g_entries.size(), std::memory_order_release);
 }

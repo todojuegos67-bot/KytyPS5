@@ -3880,6 +3880,13 @@ bool TextureCache::OffloadRecordDownload(Image& image, Buffer& destination, uint
 	if (!transfer.valid || transfer.depth_target) {
 		return false;
 	}
+	// El estado de la imagen como lo dejo su ultimo uso: la descarga la pasa a TransferSrc y aqui se devuelve
+	// a ese mismo estado (las imagenes fijadas en la tabla bindless se muestrean con el suyo sin otra transicion).
+	// Sin estado conocido (nunca inicializada, o por subrecursos) no se descarga.
+	const auto previous = image.backing.state;
+	if (previous.layout == vk::ImageLayout::eUndefined || !image.backing.subresource_states.empty()) {
+		return false;
+	}
 	const auto size = image.info.data.size;
 	m_scheduler.EndRendering();
 	auto recorder = m_scheduler.Current().Recorder();
@@ -3893,6 +3900,10 @@ bool TextureCache::OffloadRecordDownload(Image& image, Buffer& destination, uint
 	                         vk::PipelineStageFlagBits::eTransfer | vk::PipelineStageFlagBits::eComputeShader, {}, 1,
 	                         &fill_done, 0, nullptr, 0, nullptr);
 	DownloadImage(image, destination, offset, size, std::move(transfer));
+	if (previous.layout != vk::ImageLayout::eTransferSrcOptimal || image.backing.state.layout != previous.layout) {
+		image.Transit(previous.layout, previous.access_mask, {}, m_scheduler.Current().Recorder());
+	}
+	NoteBindlessStateChange(image);
 	vk::BufferMemoryBarrier barrier {};
 	barrier.srcAccessMask = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eTransferWrite |
 	                        vk::AccessFlagBits::eShaderWrite;
@@ -4077,6 +4088,10 @@ bool TextureCache::OffloadEligible(Image& image, uint64_t frame) {
 		OffloadSkip(image, Skip::NoPage);
 		return false;
 	}
+	if (TexOffload::HelperTouched(addr, size)) {
+		OffloadSkip(image, Skip::Helper);
+		return false;
+	}
 	if (Common::AlignUp(size, 256) > OffloadRingBytes) {
 		OffloadSkip(image, Skip::TooBig);
 		return false;
@@ -4090,7 +4105,13 @@ bool TextureCache::OffloadEligible(Image& image, uint64_t frame) {
 		case 2: OffloadSkip(image, Skip::GpuDirty); return false;
 		default: break;
 	}
-	if (!BuildDownload(image).valid) {
+	// Solo los caminos de descarga que el emulador ya usa (render targets, storage): formatos sin bloques
+	// comprimidos (BC/ASTC) e imagenes no volumetricas, con un estado conocido. La descarga de texturas
+	// comprimidas o 3D por el tiler nunca se ejercito: un fallo ahi cuelga la GPU (device lost).
+	const auto block = vk::blockExtent(image.backing.format);
+	if (block[0] != 1 || block[1] != 1 || image.info.IsVolume() || image.backing.image_type == vk::ImageType::e3D ||
+	    image.backing.state.layout == vk::ImageLayout::eUndefined || !image.backing.subresource_states.empty() ||
+	    !BuildDownload(image).valid) {
 		OffloadSkip(image, Skip::NoDownload);
 		return false;
 	}
@@ -4206,8 +4227,25 @@ void TextureCache::RunTexOffload() {
 		const uint64_t a0 = OffloadNowUs();
 		uint64_t       armed = 0;
 		for (TexOffload::CheckResult r; armed < OffloadMaxArmsPerFrame && TexOffload::TakeCheckResult(&r); armed++) {
+			// El trabajador contesta en orden (FIFO). Un resultado de una comprobacion ya descartada (token menor que
+			// la cabeza) se ignora; uno posterior a la cabeza dice que las anteriores no tendran respuesta: se
+			// descartan (su hueco del anillo se libera en orden, su imagen vuelve a 0) hasta llegar a la suya.
+			if (m_offload_checks.empty() || r.token < m_offload_checks.front().token) {
+				continue;
+			}
+			while (!m_offload_checks.empty() && m_offload_checks.front().token < r.token) {
+				static std::atomic<uint32_t> told {0};
+				if (told.fetch_add(1) < 8) {
+					std::fprintf(stderr, "[tex-offload] AVISO: comprobacion sin respuesta descartada\n");
+				}
+				const auto head = m_offload_checks.front();
+				m_offload_checks.pop_front();
+				m_offload_ring_tail += head.bytes;
+				if (auto* im = m_slot_images.try_get(head.id); im != nullptr && im->offload_state == 1) {
+					im->offload_state = 0;
+				}
+			}
 			if (m_offload_checks.empty() || m_offload_checks.front().token != r.token) {
-				std::fprintf(stderr, "[tex-offload] ERROR: resultado fuera de orden\n");
 				continue;
 			}
 			auto check = m_offload_checks.front();

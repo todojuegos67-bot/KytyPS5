@@ -47,6 +47,9 @@ struct SrtRuntime {
 	// earlier copy that did not make the host wait (0 when none landed yet). Bounds a binding
 	// whose exact record count the shader reads on the GPU.
 	uint32_t (*peek_gpu_dword)(uint64_t address) = nullptr;
+	// KYTY_BDA_SRT_CENSUS=1 (solo log): bytes mapeados de forma contigua desde address (como mucho
+	// size). Nulo con el flag apagado.
+	uint64_t (*range_mapped)(uint64_t address, uint64_t size) = nullptr;
 };
 
 enum class RuntimeValueType { Any, Integer };

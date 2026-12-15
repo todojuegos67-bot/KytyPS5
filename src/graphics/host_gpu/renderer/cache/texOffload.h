@@ -62,6 +62,7 @@ enum class Skip : uint8_t {
 	Changed,     // cambio la imagen o la RAM durante la comprobacion
 	Os,          // el sistema no solto las paginas
 	NoPage,      // ninguna pagina entera dentro del rango
+	Helper,      // un hilo ayudante (que el hilo de la GPU espera) lee o escribe esa memoria: no podria pedir la vuelta
 	TooBig,      // mayor que el anillo de comprobacion (64 MB): pediria una reserva de memoria en el hilo de la GPU
 	Count
 };
@@ -70,6 +71,10 @@ inline thread_local bool t_restoring = false; // escribe la propia vuelta: sin g
 // Hilos que el hilo de la GPU espera (prioritarias, envio, grabacion, lectores paralelos): no pueden pedir una
 // vuelta (se bloquearia). Sus rangos se devuelven antes desde el hilo de la GPU; si aun asi tocan uno, se cuenta.
 inline thread_local bool t_helper = false;
+// Hilos que el hilo de la GPU espera con el renderizador tomado (StagePrep, KYTY_STAGE_PREP_PARALLEL): nunca piden
+// una vuelta. Toda lectura o escritura suya del respaldo que toque una textura soltada FALLA (TryReadBacking y
+// compania devuelven false / nullptr) y su recorrido se repite en el hilo de la GPU, que si restaura.
+inline thread_local bool t_no_restore = false;
 struct HelperScope {
 	bool previous;
 	HelperScope() noexcept: previous(t_helper) { t_helper = true; }
@@ -114,6 +119,31 @@ void PostDrop(const Entry& entry, uint64_t hash_lo, uint64_t hash_hi);
 [[nodiscard]] bool TakeCancelled(uint64_t* begin);
 // Tiempos del hilo de la GPU (comprobar = grabar descargas y leer resultados; armar = vigilar) por fotograma.
 void NoteGpuThreadFrame(uint64_t check_us, uint64_t arm_us) noexcept;
+
+// Hilos ayudantes (t_helper) y delegados de lectura: no pueden pedir una vuelta (el hilo de la GPU los espera).
+// Lo que tocan se apunta (granulos de 64 KB, en un mapa de bits con hash: un falso positivo solo excluye de mas)
+// y ninguna textura que lo solape se suelta. Lo que ya estaba soltado lo devuelve antes el hilo de la GPU
+// (UploadCopies, ObtainBuffer, ObtainBufferForImage); si aun asi llegan a una, se cuenta (ayudante=).
+void               NoteHelperRange(uint64_t vaddr, uint64_t size) noexcept;
+[[nodiscard]] bool HelperTouched(uint64_t vaddr, uint64_t size) noexcept;
+
+// Lecturas "limpias" de hilos delegados (DrawPrepScanner, StagePrep, recorridos SRT): no piden vueltas; un rango
+// soltado les falla (y repiten por el camino exacto del hilo de la GPU). Un puntero al respaldo que un recorrido
+// guarda (GuestPageReadCache) vive dentro de un CleanReadScope: el trabajador no suelta nada hasta que los
+// recorridos empezados antes de la entrada han terminado (dos contadores por paridad, como un RCU).
+[[nodiscard]] uint64_t Generation() noexcept; // cambia con cada alta o baja del registro
+class CleanReadScope {
+public:
+	CleanReadScope() noexcept;
+	~CleanReadScope();
+	CleanReadScope(const CleanReadScope&)            = delete;
+	CleanReadScope& operator=(const CleanReadScope&) = delete;
+
+private:
+	uint32_t m_parity = 0;
+	bool     m_on     = false;
+};
+void WaitCleanReaders(); // (trabajador) espera a los recorridos empezados antes de la llamada
 
 // Registro (cualquier hilo).
 [[nodiscard]] bool Overlaps(uint64_t vaddr, uint64_t size) noexcept;
