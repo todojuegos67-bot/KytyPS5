@@ -262,6 +262,10 @@ public:
 	}
 	// The image, or null when `id` names no live image (an erased one, kept by a record): not touched.
 	[[nodiscard]] Image*        TryGetImage(ImageId id) noexcept { return m_slot_images.try_get(id); }
+	// (PROHIBIDO GRABAR, pg6) Consultas puras para mt/prevalidaKyty.h (solo con el modo activo): textura (codigo de Punto o // [PG]
+	// el de Count = nada; PgTexturaLocked bajo m_lock) y adjunto (algo que subir o una limpieza DCC pendiente). // [PG]
+	[[nodiscard]] uint8_t PgTexturaMt(const Image& image, const ImageDesc& desc) { std::scoped_lock lock {m_lock}; return PgTexturaLocked(image, desc); } // [PG]
+	[[nodiscard]] bool PgAdjuntoMt(const Image& image, const ImageDesc& desc) { std::scoped_lock lock {m_lock}; return PgSucia(image) || PgDccLimpiaLocked(image, desc); } // [PG]
 	void MarkGpuWritten(ImageId id);
 	// A speculative translation's use of the image, when it is committed (`serial`: the image it used).
 	void TouchSpeculated(Image& image, uint64_t serial);

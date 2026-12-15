@@ -64,6 +64,7 @@
 #include "graphics/guest_gpu/mt/grabacionKyty.h"
 #include "graphics/guest_gpu/mt/mtTrad.h"
 #include "graphics/guest_gpu/mt/orquestador.h"
+#include "graphics/guest_gpu/mt/prevalida.h"
 #include "graphics/guest_gpu/mt/prohibidoGrabar.h"
 #include "graphics/host_gpu/renderer/cache/textureCacheMt.h"
 
@@ -88,22 +89,33 @@ namespace Libs::Graphics::Mt::BackendMt {
 	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
-// (PROHIBIDO GRABAR) Lo que la prevalidacion de una draw devuelve: si termina (m.termina: la serie no la grabaria) y los
-// recursos (imagenes y buferes, con un id unico entre los dos) que su materializacion toca. `asegurado`: la consulta sabe
-// que materializar ese uso no cambia nada que otra draw del segmento consulte (lectura sin subida, adjunto ya en su
-// layout y acceso); si no, el recurso no puede repetirse en otra draw del segmento.
-struct UsoRecurso {
-	uint64_t id        = 0;
-	bool     asegurado = false;
+// (PROHIBIDO GRABAR) UsoRecurso / Prevalidacion: mt/prevalida.h.
+
+// (PROHIBIDO GRABAR) Un uso de la prevalidacion con su draw, y la regla de recursos repetidos: true = el segmento se puede
+// materializar. Un recurso en dos draws: o todos sus usos asegurados, o todos adjuntos (el pase seguido); si no (adjunto en
+// una y textura en otra, cualquier escritura), false: serie. Ordena `usos`.
+struct UsoDraw {
+	uint64_t id;
+	bool     asegurado;
+	bool     adjunto;
+	size_t   draw;
 };
-struct Prevalidacion {
-	bool                    termina = false;
-	std::vector<UsoRecurso> usos;
-	void                    Limpia() {
-                           termina = false;
-                           usos.clear();
+inline bool ReglaRepetidos(std::vector<UsoDraw>& usos) {
+	if (usos.size() < 2) return true;
+	std::sort(usos.begin(), usos.end(), [](const UsoDraw& a, const UsoDraw& b) { return a.id != b.id ? a.id < b.id : a.draw < b.draw; });
+	for (size_t i = 0; i < usos.size();) {
+		size_t j = i + 1;
+		bool   todos = usos[i].asegurado, adj = usos[i].adjunto, dos = false;
+		for (; j < usos.size() && usos[j].id == usos[i].id; ++j) {
+			todos = todos && usos[j].asegurado;
+			adj   = adj && usos[j].adjunto;
+			dos   = dos || usos[j].draw != usos[i].draw;
+		}
+		if (dos && !todos && !adj) return false;
+		i = j;
 	}
-};
+	return true;
+}
 
 // Solo controles de la prueba (error metido a proposito; en el emulador todo false).
 struct Controles {
@@ -401,25 +413,14 @@ private:
 				++g.termina_seg;
 				return false;
 			}
-			for (const auto& x: m_pv.usos) m_usos.push_back({x.id, x.asegurado, d});
+			for (const auto& x: m_pv.usos) m_usos.push_back({x.id, x.asegurado, x.adjunto, d});
 		}
-		if (m_ctl.sin_repetidos || m_usos.size() < 2) return true;
-		std::sort(m_usos.begin(), m_usos.end(), [](const UsoD& a, const UsoD& b) { return a.id != b.id ? a.id < b.id : a.draw < b.draw; });
-		for (size_t i = 0; i < m_usos.size();) {
-			size_t j = i + 1;
-			bool   todos = m_usos[i].asegurado, dos = false;
-			for (; j < m_usos.size() && m_usos[j].id == m_usos[i].id; ++j) {
-				todos = todos && m_usos[j].asegurado;
-				dos   = dos || m_usos[j].draw != m_usos[i].draw;
-			}
-			if (dos && !todos) {
-				++g.repetido_seg;
-				return false;
-			}
-			i = j;
-		}
-		return true;
+		if (m_ctl.sin_repetidos || ReglaRepetidos(m_usos)) return true;
+		++g.repetido_seg;
+		return false;
 	}
+
+	using UsoD = UsoDraw;
 
 	void GrabaMaterializadaMedida(const Elemento& e, size_t elem) {
 		auto&          g  = Enganche::G();
@@ -461,11 +462,6 @@ private:
 	const std::span<const Elemento>*                   m_e = nullptr;
 	uint64_t                                           m_dif_trozo = 0, m_violaciones = 0;
 	std::vector<uint64_t>                              m_s, m_r, m_gs, m_gr;
-	struct UsoD {
-		uint64_t id;
-		bool     asegurado;
-		size_t   draw;
-	};
 	Prevalidacion     m_pv;
 	std::vector<UsoD> m_usos;
 };

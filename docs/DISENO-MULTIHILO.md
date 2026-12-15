@@ -718,3 +718,30 @@ de linea).
   exactamente 1 vez por draw, 0 efectos durante la prevalidacion, mismas esperas que la serie, y el estado de imagen FINAL
   (layout, acceso, efectos de Transit) igual al de la serie entera. Controles nuevos: prevalidar pasando por MaterializaDraw
   (B1) y materializar sin los Transit de texturas (B2): detectados.
+
+## 27. Revision de pg5 (15/12, pg6): I-1, I-2, M-2; estado del backend Kyty real
+
+- **Nucleo comun** `mt/prevalida.h` (`PrevalidaNucleo::Prevalida<F>`, sin tipos de Kyty; `UsoRecurso`/`Prevalidacion` se
+  mueven aqui): lo usan `mt/prevalidaKyty.h` (fuente real: ObtainBuffer en modo activo, `TextureCache::PgAdjuntoMt` y
+  `PgTexturaMt` (nuevas, lineas [PG]: PgSucia/PgDccLimpiaLocked/PgTexturaLocked bajo m_lock), `Image::TransitProhibida`,
+  `TransitaTexturasCommit(apunta = false)`) y la prueba de enlace (fuente sobre su modelo): **M-2**, la prueba ejecuta el
+  mismo codigo de reglas que el emulador.
+- **I-1**: los adjuntos NUNCA asegurados, marcados `adjunto`. Regla (`BackendMt::ReglaRepetidos`, libre y publica): un
+  recurso en dos draws del segmento solo si todos sus usos estan asegurados o todos son adjuntos (el pase seguido);
+  adjunto en j y textura en k, o cualquier escritura -> serie, sin depender del Peligro de T. (Marcar los adjuntos solo
+  como "no asegurado" dejaba cada segmento en 1 draw: 0,5 % en secundario.)
+- **I-2**: textura Storage o shader_write: no asegurada. El modelo de la prueba tiene texturas escritas (General, lectura
+  tras escritura: KYTY_DRAW_READ_AFTER_WRITE) e `image.binding.is_target` por imagen.
+- Prueba: comprobacion directa de la regla sobre el nucleo (adjunto-j/textura-k y escrita-j/leida-k a serie;
+  adjunto-adjunto y lecturas se materializan; controles I-1 y I-2: detectados) y una pasada con el Peligro de T apagado que
+  tiene que dar 0 fallos. En el modelo, esos dos casos los caza tambien la consulta de barrera (acceso de adjunto distinto
+  del de muestreo, lectura tras escritura): por eso los controles I-1/I-2 se comprueban sobre la regla, no por diferencias
+  de salida. El log imprime todos los puntos (barrera, EndRendering, subida, copia, Flush, limpieza, otro).
+- **Backend Kyty real y enganche en GuestGpu::Process (punto 4): NO hecho.** Falta, en el codigo: (a) la "pasada de estado"
+  (foto de los registros HW::Context/UserConfig por draw a lo largo de la DCB: hoy el procesador PM4 los muta al
+  interpretar), (b) la Entrada/Elemento desde los paquetes PM4 y el camino `Serie(e)` de un elemento suelto, (c) los
+  PreparedBindings T (PrepareBindingsInto con ResolveTextureMt/ResolveSamplerMt/ResolveStorageBufferMt y el SRT al anillo:
+  pendiente desde §20), (d) la politica `backendKyty` (Traduce = sondeo -> extractor -> ConstruyeDrawT -> Sube ->
+  Escrituras -> Graba; Prevalida con las Adjunto/Lectura reales; Materializa = MaterializaDraw + TransitaTexturasCommit;
+  GrabaMaterializada = GrabaDraw sin los Transit de texturas), (e) SerieDescartada/NormalizaSecundario reales para
+  KYTY_MT_VERIFICA. Sin (a)-(c) el traductor no tiene con que traducir.

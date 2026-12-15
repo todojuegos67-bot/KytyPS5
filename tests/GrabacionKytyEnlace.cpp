@@ -99,6 +99,11 @@ struct TagBufBuf {
 	friend type Miembro(TagBufBuf);
 };
 template struct Robo<TagBufBuf, &Buffer::m_buffer>;
+struct TagHiloG { // (pg6, I-1: apagar el Peligro de T del grabador del Hilo)
+	using type = Mt::Grabacion::Grabador<vk::CommandBuffer, Mt::GrabacionKyty::Dev> Mt::GrabacionKyty::Hilo::*;
+	friend type Miembro(TagHiloG);
+};
+template struct Robo<TagHiloG, &Mt::GrabacionKyty::Hilo::m_g>;
 
 namespace {
 
@@ -557,6 +562,8 @@ struct Opciones {
 	// (pg5) B1: prevalidar pasando por MaterializaDraw (ObservaDraw dos veces, espera del asincrono al prevalidar);
 	// B2: materializar sin las transiciones de texturas de CommitBindings (el estado de imagen acaba distinto).
 	bool prevalida_por_materializa = false, materializa_sin_texturas = false;
+	// (pg6) I-1: adjunto asegurado (roto) y el Peligro de T (BarreraEnSegmento) apagado; I-2: textura escrita asegurada.
+	bool adjunto_asegurado = false, sin_peligro_t = false, escritura_asegurada = false;
 };
 // (5c) Un elemento de la DCB: una draw (`i`: indice en draws) o un elemento "en orden" (etiqueta, espera: `i` su numero).
 struct ElemD {
@@ -596,6 +603,7 @@ struct DrawD {
 	// comandos, pero la siguiente draw que lo lea lo sube).
 	bool     termina = false, ev_flush = false, ev_endrend = false;
 	uint32_t ev_subida = 0, ev_transit = 0, invalida = 0;
+	uint32_t escribe = 0;       // (pg6, I-2) bit k: la textura k es Storage/shader_write (General, lectura y escritura)
 	bool     asincrono = false; // (pg5, B1) su pipeline se compila aparte: MaterializaDraw ESPERA (efecto que no puede
 	                            // pasar en la prevalidacion)
 };
@@ -788,7 +796,8 @@ struct Generador {
 	DrawD           pase;
 	bool            hay = false;
 	bool            repetidos = false; // (control M1: mas invalidaciones, para que la regla de repetidos se note siempre)
-	Generador(uint64_t s, Mundo& m, bool rep = false): r(s), w(m), repetidos(rep) {}
+	bool            escrituras = false; // (control I-2: mas texturas escritas)
+	Generador(uint64_t s, Mundo& m, bool rep = false, bool esc = false): r(s), w(m), repetidos(rep), escrituras(esc) {}
 	uint32_t U(uint32_t n) { return static_cast<uint32_t>(r() % n); }
 	bool     P(uint32_t pct) { return U(100) < pct; }
 	void NuevoPase() {
@@ -884,8 +893,13 @@ struct Generador {
 		d.ev_endrend = U(120) == 0;
 		if (U(120) == 0) d.ev_subida = 1 + U(NBufer);
 		if (U(120) == 0) d.ev_transit = 1 + U(NImg);
-		if (U(repetidos ? 2 : 6) == 0) d.invalida = 1 + U(NBufer);
+		if (repetidos || U(6) == 0) d.invalida = 1 + U(repetidos ? NBufer / 4 : NBufer); // (M1: siempre, sobre pocos buferes)
 		d.asincrono = U(40) == 0;
+		for (uint32_t k = 0; k < d.tex.size(); ++k) { // (pg6, I-2) texturas que el shader escribe (color en General)
+			const uint32_t t = d.tex[k];
+			const bool target = std::find(d.col.begin(), d.col.begin() + d.nc, t) != d.col.begin() + d.nc || t == d.prof;
+			if (!EsProf(t) && w.general[t] && !target && U(escrituras ? 2 : 6) == 0) d.escribe |= 1u << k;
+		}
 		return d;
 	}
 };
@@ -905,11 +919,20 @@ struct Img {
 	// LaneSync::Note, M7 PushSharedState, transit_writes (aqui: cuenta de llamadas y huella de lo pedido); P7 (primer uso
 	// de una imagen sin definir que lee).
 	uint64_t llamadas = 0, huella = 0, p7 = 0;
-	void Transit(vk::ImageLayout l, vk::AccessFlags2 a, const CommandBuffer& cb) { // [M7] image.cpp
+	// (pg6) `pendiente`: una draw escribio la imagen por el shader (Storage / shader_write); la siguiente que la lea tras
+	// escribirla espera esa escritura (KYTY_DRAW_READ_AFTER_WRITE de GetBarriers): barrera aunque layout y acceso coincidan.
+	// `is_target`: image.binding.is_target (lo deja AcquireRenderTargets de la ultima draw que la materializo).
+	bool pendiente = false, is_target = false;
+	[[nodiscard]] bool Pide(vk::ImageLayout l, vk::AccessFlags2 a, bool raw) const {
+		return layout != l || access != a || (raw && pendiente);
+	}
+	void Transit(vk::ImageLayout l, vk::AccessFlags2 a, const CommandBuffer& cb, bool raw = false) { // [M7] image.cpp
 		++llamadas;
 		huella = Mezcla(huella, (static_cast<uint64_t>(l) << 40) ^ static_cast<uint64_t>(static_cast<VkAccessFlags2>(a)));
 		if (layout == vk::ImageLayout::eUndefined && (a & vk::AccessFlagBits2::eShaderRead)) ++p7;
-		if (layout == l && access == a) return;
+		const bool pide = Pide(l, a, raw);
+		if (a & vk::AccessFlagBits2::eShaderWrite) pendiente = true;
+		if (!pide) return;
 		cb.EndRendering();
 		vk::ImageMemoryBarrier2 b {};
 		b.image = Hd<vk::Image>(vista);
@@ -956,7 +979,8 @@ struct EstadoM {
 	[[nodiscard]] bool operator==(const EstadoM& o) const {
 		for (size_t i = 0; i < imgs.size(); ++i)
 			if (imgs[i].layout != o.imgs[i].layout || imgs[i].access != o.imgs[i].access || imgs[i].llamadas != o.imgs[i].llamadas ||
-			    imgs[i].huella != o.imgs[i].huella || imgs[i].p7 != o.imgs[i].p7)
+			    imgs[i].huella != o.imgs[i].huella || imgs[i].p7 != o.imgs[i].p7 || imgs[i].pendiente != o.imgs[i].pendiente ||
+			    imgs[i].is_target != o.imgs[i].is_target)
 				return false;
 		return sucio == o.sucio;
 	}
@@ -968,18 +992,21 @@ constexpr vk::AccessFlags2 AccForzado = vk::AccessFlagBits2::eTransferWrite;
 // todas las de adjuntos son nulas, asi que el estado actual vale).
 template <class F>
 void TransitsAdjuntos(const Mundo& w, const DrawD& d, F&& f) {
-	for (uint32_t i = 0; i < d.nc; ++i) f(d.col[i], LayoutColor(w, d.col[i]), AccColor);
-	if (d.prof != 0) f(d.prof, LaysProf[d.lay_prof], AccProf);
+	for (uint32_t i = 0; i < d.nc; ++i) f(d.col[i], LayoutColor(w, d.col[i]), AccColor, false);
+	if (d.prof != 0) f(d.prof, LaysProf[d.lay_prof], AccProf, false);
 }
 template <class F>
 void TransitsTexturas(const Mundo& w, const DrawD& d, const std::vector<Img>& imgs, F&& f) {
-	for (const uint32_t t: d.tex) {
-		const bool is_target = std::find(d.col.begin(), d.col.begin() + d.nc, t) != d.col.begin() + d.nc || t == d.prof;
-		if (is_target) f(t, imgs[t].layout, (EsProf(t) ? AccProf : AccColor) | vk::AccessFlagBits2::eShaderRead);
-		else if (w.general[t] && !EsProf(t)) f(t, vk::ImageLayout::eGeneral, vk::AccessFlags2(vk::AccessFlagBits2::eShaderRead));
+	for (uint32_t k = 0; k < d.tex.size(); ++k) {
+		const uint32_t t         = d.tex[k];
+		const bool     is_target = std::find(d.col.begin(), d.col.begin() + d.nc, t) != d.col.begin() + d.nc || t == d.prof;
+		if (is_target) f(t, imgs[t].layout, (EsProf(t) ? AccProf : AccColor) | vk::AccessFlagBits2::eShaderRead, false);
+		else if ((d.escribe >> k) & 1u) // (force_general + shader_write: SetDrawReadAfterWrite)
+			f(t, vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite, true);
+		else if (w.general[t] && !EsProf(t)) f(t, vk::ImageLayout::eGeneral, vk::AccessFlags2(vk::AccessFlagBits2::eShaderRead), false);
 		else
 			f(t, EsProf(t) ? vk::ImageLayout::eDepthStencilReadOnlyOptimal : vk::ImageLayout::eShaderReadOnlyOptimal,
-			  vk::AccessFlags2(vk::AccessFlagBits2::eShaderRead));
+			  vk::AccessFlags2(vk::AccessFlagBits2::eShaderRead), false);
 	}
 }
 template <class F>
@@ -1006,7 +1033,11 @@ bool MaterializaD(Mundo& w, const DrawD& d, CommandBuffer& cb, EstadoM& e, uint3
 		if (e.sucio[b] != 0) Rec(Vk(cb), SUB, {b}), e.sucio[b] = 0;
 	});
 	if (d.invalida != 0) e.sucio[d.invalida - 1] = 1;
-	TransitsAdjuntos(w, d, [&](uint32_t i, vk::ImageLayout l, vk::AccessFlags2 a) { e.imgs[i].Transit(l, a, cb); });
+	for (auto& im: e.imgs) im.is_target = false; // (AcquireRenderTargets: los adjuntos de ESTA draw)
+	TransitsAdjuntos(w, d, [&](uint32_t i, vk::ImageLayout l, vk::AccessFlags2 a, bool) {
+		e.imgs[i].is_target = true;
+		e.imgs[i].Transit(l, a, cb);
+	});
 	return false;
 }
 void GrabaD(Mundo& w, const DrawD& d, CommandBuffer& cb, std::vector<Img>& imgs, Heap& heap, bool texturas = true);
@@ -1036,7 +1067,8 @@ void GrabaD(Mundo& w, const DrawD& d, CommandBuffer& cb, std::vector<Img>& imgs,
 		vk_buffer.bindVertexBuffers(0, d.nvb, b.data(), o.data());
 	}
 	// CommitBindings: transiciones de las texturas, push, descriptores
-	if (texturas) TransitsTexturas(w, d, imgs, [&](uint32_t t, vk::ImageLayout l, vk::AccessFlags2 a) { imgs[t].Transit(l, a, cb); });
+	if (texturas)
+		TransitsTexturas(w, d, imgs, [&](uint32_t t, vk::ImageLayout l, vk::AccessFlags2 a, bool raw) { imgs[t].Transit(l, a, cb, raw); });
 	std::vector<vk::DescriptorBufferInfo> bufs;
 	std::vector<vk::DescriptorImageInfo>  ims;
 	std::vector<vk::WriteDescriptorSet>   esc;
@@ -1185,12 +1217,13 @@ struct Resultado {
 	// serie por punto, por recurso repetido y por draw que termina, draws prevalidadas.
 	uint64_t fuera_orden = 0, cambios_prevalida = 0, mat_mal = 0, graba_mat = 0;
 	uint64_t observa_mal = 0, esperas_mal = 0, estado_mal = 0, efectos_prevalida = 0; // (pg5)
+	uint64_t peligro_ejecutado = 0; // (pg6) segmento ejecutado con un recurso repetido que la regla no deja
 	uint64_t prohibido_seg = 0, repetido_seg = 0, termina_seg = 0, prevalidadas = 0;
 	std::array<uint64_t, 8> puntos {};
 	std::array<uint64_t, static_cast<size_t>(Motivo::Num)> motivos {};
 	void Suma(const Resultado& o) {
 		observa_mal += o.observa_mal, esperas_mal += o.esperas_mal, estado_mal += o.estado_mal;
-		efectos_prevalida += o.efectos_prevalida;
+		efectos_prevalida += o.efectos_prevalida, peligro_ejecutado += o.peligro_ejecutado;
 		fuera_orden += o.fuera_orden, cambios_prevalida += o.cambios_prevalida, mat_mal += o.mat_mal, graba_mat += o.graba_mat;
 		prohibido_seg += o.prohibido_seg, repetido_seg += o.repetido_seg, termina_seg += o.termina_seg;
 		prevalidadas += o.prevalidadas;
@@ -1204,7 +1237,8 @@ struct Resultado {
 	}
 	[[nodiscard]] uint64_t Fallos() const {
 		return dif_seg + barreras_ref + bind_muerto + exec_muerto + dif_firmas + violaciones + verif_dif + cuenta_mal + fuera_orden +
-		       cambios_prevalida + mat_mal + graba_mat + observa_mal + esperas_mal + estado_mal + efectos_prevalida;
+		       cambios_prevalida + mat_mal + graba_mat + observa_mal + esperas_mal + estado_mal + efectos_prevalida +
+		       peligro_ejecutado;
 	}
 };
 
@@ -1236,7 +1270,7 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 		b->*Miembro(TagBufBuf {}) = Hd<vk::Buffer>(IdBufer0 + i);
 		w.buf.push_back(b);
 	}
-	Generador          gen(r(), w, op.sin_repetidos);
+	Generador          gen(r(), w, op.sin_repetidos, op.escritura_asegurada);
 	std::vector<DrawD> draws(n_draws);
 	for (auto& d: draws) d = gen.Draw();
 	res.draws = n_draws;
@@ -1374,7 +1408,9 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 			pz.anillo_mem    = std::span<uint8_t>((*mem_h)[h]);
 			pz.escrituras    = std::make_unique<DescriptorSetBuilderMt>(*reinterpret_cast<RenderContext*>(ctx_falso));
 			sc.push_back(std::make_unique<Scratch>());
-			return std::make_unique<GK::Hilo>(std::move(pz), *pools, h, pequeno ? 2 + static_cast<uint32_t>((*r)() % 3) : 8);
+			auto x = std::make_unique<GK::Hilo>(std::move(pz), *pools, h, pequeno ? 2 + static_cast<uint32_t>((*r)() % 3) : 8);
+			if (op->sin_peligro_t) ((*x).*Miembro(TagHiloG {})).control_sin_peligros = true; // (I-1)
+			return x;
 		}
 		[[nodiscard]] uint64_t Completado() const { return completado->load(std::memory_order_acquire); }
 		// T: lo que la prueba de enlace hacia en su traductor (extractor + sondeo dados por la draw sintetica, ConstruyeDrawT,
@@ -1491,49 +1527,77 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 				++res->cambios_prevalida;
 			if (t_ef->observa[el.i] != obs0 || t_ef->esperas != esp0) ++res->efectos_prevalida; // (B1)
 		}
-		void PrevalidaImpl(const DrawD& d, Mt::BackendMt::Prevalidacion& pv) {
-			namespace P = Mt::Prohibido;
-			if (d.termina) {
-				pv.termina = true;
-				return;
+		// (pg6, M-2) La prevalidacion de la prueba es el NUCLEO REAL (mt/prevalida.h, el mismo que mt/prevalidaKyty.h) con
+		// una fuente sobre el modelo: las consultas puras de cada punto, sin efectos.
+		struct FuenteP {
+			Pol&                         p;
+			const DrawD&                 d;
+			std::vector<uint32_t>        bufs; // (leidos y, al final, el invalidado: escrito)
+			std::vector<uint8_t>         esc;
+			std::vector<std::tuple<uint32_t, vk::ImageLayout, vk::AccessFlags2>> adj;
+			FuenteP(Pol& pp, const DrawD& dd): p(pp), d(dd) {
+				BuferesLeidos(d, [&](uint32_t b) { bufs.push_back(b), esc.push_back(0); });
+				if (d.invalida != 0) bufs.push_back(d.invalida - 1), esc.push_back(1);
+				TransitsAdjuntos(*p.w, d, [&](uint32_t i, vk::ImageLayout l, vk::AccessFlags2 a, bool) { adj.emplace_back(i, l, a); });
 			}
-			if (d.ev_flush && !op->punto_sin_comprobar && P::Necesita(P::Punto::Flush)) return;
-			if (d.ev_subida != 0 && P::Necesita(P::Punto::Subida)) return;
-			if (d.ev_endrend) {
-				prim->EndRendering(); // (REAL, context.cpp: con el modo activo y un pase abierto pide grabar y sale sin efectos)
-				if (P::Necesita(P::Punto::EndRendering)) return;
-			}
-			auto& im = imgs_b->imgs;
-			// (la decision de barrera pura de Image::Transit: layout Y acceso; el control solo mira el layout)
-			const auto barrera = [&](uint32_t i, vk::ImageLayout l, vk::AccessFlags2 a) {
-				const bool b = im[i].layout != l || (!op->consulta_solo_layout && im[i].access != a);
-				if (b && op->consulta_cambia) im[i].Transit(l, a, *prim); // (control: la consulta transita de verdad)
+			std::vector<Img>& Im() { return p.imgs_b->imgs; }
+			// (la decision de barrera pura de Image::Transit: layout, acceso y lectura tras escritura; el control I1 solo
+			// mira el layout; el de "consulta que cambia estado" transita de verdad)
+			bool Barrera(uint32_t i, vk::ImageLayout l, vk::AccessFlags2 a, bool raw) {
+				auto&      im = Im()[i];
+				const bool b  = p.op->consulta_solo_layout ? im.layout != l : im.Pide(l, a, raw);
+				if (b && p.op->consulta_cambia) im.Transit(l, a, *p.prim, raw);
 				return b;
-			};
-			if (d.ev_transit != 0 && barrera(d.ev_transit, vk::ImageLayout::eTransferDstOptimal, AccForzado) &&
-			    P::Necesita(P::Punto::Barrera))
-				return;
-			bool sale = false;
-			BuferesLeidos(d, [&](uint32_t b) {
-				if (sale) return;
-				if (imgs_b->sucio[b] != 0 && P::Necesita(P::Punto::Subida)) sale = true;
-				pv.usos.push_back({(uint64_t {2} << 32) | b, true}); // (lectura sin subida)
-			});
-			if (sale) return;
-			if (d.invalida != 0) pv.usos.push_back({(uint64_t {2} << 32) | (d.invalida - 1), false}); // (la cambia)
-			TransitsAdjuntos(*w, d, [&](uint32_t i, vk::ImageLayout l, vk::AccessFlags2 a) {
-				if (sale) return;
-				if (barrera(i, l, a) && P::Necesita(P::Punto::Barrera)) sale = true;
-				pv.usos.push_back({(uint64_t {1} << 32) | i, true});
-			});
-			if (sale) return;
-			// (sitio que PG-1/2/3 no cubrian: las transiciones de texturas de CommitBindings estan en GRABA, no en
-			// materializa; la prevalidacion las consulta tambien, si no el secundario leeria sin la barrera)
-			TransitsTexturas(*w, d, im, [&](uint32_t i, vk::ImageLayout l, vk::AccessFlags2 a) {
-				if (sale) return;
-				if (barrera(i, l, a) && P::Necesita(P::Punto::Barrera)) sale = true;
-				pv.usos.push_back({(uint64_t {1} << 32) | i, true});
-			});
+			}
+			bool TerminaPrevisto() const { return d.termina; }
+			bool Eventos() {
+				namespace P = Mt::Prohibido;
+				if (d.ev_flush && !p.op->punto_sin_comprobar && P::Necesita(P::Punto::Flush)) return true;
+				if (d.ev_subida != 0 && P::Necesita(P::Punto::Subida)) return true;
+				if (d.ev_endrend) {
+					p.prim->EndRendering(); // (REAL, context.cpp: con el modo activo y un pase abierto pide y sale sin efectos)
+					if (P::Necesita(P::Punto::EndRendering)) return true;
+				}
+				return d.ev_transit != 0 && Barrera(d.ev_transit, vk::ImageLayout::eTransferDstOptimal, AccForzado, false) &&
+				       P::Necesita(P::Punto::Barrera);
+			}
+			size_t NumBuferes() const { return bufs.size(); }
+			bool   Bufer(size_t i, uint64_t& id) {
+				id = (uint64_t {2} << 32) | bufs[i];
+				return esc[i] == 0 && p.imgs_b->sucio[bufs[i]] != 0 && Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Subida);
+			}
+			bool     BuferEscribe(size_t i) const { return esc[i] != 0; }
+			size_t   NumAdjuntos() const { return adj.size(); }
+			bool     AdjuntoPide(size_t i) {
+				const auto [img, l, a] = adj[i];
+				return Barrera(img, l, a, false) && Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Barrera);
+			}
+			uint64_t AdjuntoId(size_t i) const { return (uint64_t {1} << 32) | std::get<0>(adj[i]); }
+			size_t   NumTexturas() const { return d.tex.size(); }
+			bool     TexturaEsAdjunto(size_t k) {
+				const uint32_t t = d.tex[k];
+				bool r = Im()[t].is_target;
+				for (const auto& x: adj) r = r || std::get<0>(x) == t;
+				return r;
+			}
+			bool TexturaPide(size_t k) {
+				bool pide = false;
+				size_t n  = 0;
+				::TransitsTexturas(*p.w, d, Im(), [&](uint32_t i, vk::ImageLayout l, vk::AccessFlags2 a, bool raw) {
+					if (n++ == k) pide = Barrera(i, l, a, raw);
+				});
+				return pide && Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Barrera);
+			}
+			uint64_t TexturaId(size_t k) const { return (uint64_t {1} << 32) | d.tex[k]; }
+			bool     TexturaEscribe(size_t k) const { return ((d.escribe >> k) & 1u) != 0; }
+			bool     TransitsTexturas() { return false; } // (cada una ya consultada en TexturaPide)
+		};
+		void PrevalidaImpl(const DrawD& d, Mt::BackendMt::Prevalidacion& pv) {
+			FuenteP f(*this, d);
+			Mt::PrevalidaNucleo::Controles c;
+			c.adjunto_asegurado   = op->adjunto_asegurado;
+			c.escritura_asegurada = op->escritura_asegurada;
+			Mt::PrevalidaNucleo::Prevalida(f, pv, c);
 		}
 		bool Materializa(const ElemD& el, size_t) {
 			++(*mat)[el.i];
@@ -1543,8 +1607,9 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 			// (B2) RenderExecutor::TransitaTexturasCommit: los Transit de texturas de CommitBindings, en el primario, la
 			// misma llamada que la serie (modo apagado); prevalidados: ninguno pone barrera.
 			if (!t && !op->materializa_sin_texturas)
-				TransitsTexturas(*w, d, imgs_b->imgs,
-				                 [&](uint32_t i, vk::ImageLayout l, vk::AccessFlags2 a) { imgs_b->imgs[i].Transit(l, a, *prim); });
+				TransitsTexturas(*w, d, imgs_b->imgs, [&](uint32_t i, vk::ImageLayout l, vk::AccessFlags2 a, bool raw) {
+					imgs_b->imgs[i].Transit(l, a, *prim, raw);
+				});
 			if (traza_p->t.size() != t0) ++res->graba_mat; // (prevalidada: no podia grabar nada)
 			return t;
 		}
@@ -1581,6 +1646,29 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 		// Tras un Execute: S (el secundario normalizado al ejecutarlo) == R (la serie de esas draws desde aqui).
 		void Ejecutado(uint64_t t, const GK::SegmentoKyty&, std::span<const size_t> elems, std::span<const ElemD> e) {
 			*tick = t;
+			// (pg6) Comprobacion INDEPENDIENTE de la regla de repetidos sobre el segmento ejecutado, desde los datos de las
+			// draws: ningun bufer invalidado por una draw y usado por otra posterior, ninguna imagen adjunto en una y textura
+			// en otra, ninguna textura escrita en una y usada en otra.
+			{
+				std::array<bool, NBufer> inval {};
+				std::array<uint8_t, NImg + 1> uso {}; // bit 0 adjunto, 1 textura leida, 2 textura escrita
+				for (const size_t k: elems) {
+					const DrawD& d = (*draws)[e[k].i];
+					bool          mal = false;
+					BuferesLeidos(d, [&](uint32_t b) { mal = mal || inval[b]; });
+					if (d.invalida != 0) mal = mal || inval[d.invalida - 1];
+					std::array<uint8_t, NImg + 1> mio {};
+					TransitsAdjuntos(*w, d, [&](uint32_t i, vk::ImageLayout, vk::AccessFlags2, bool) { mio[i] |= 1; });
+					for (uint32_t q = 0; q < d.tex.size(); ++q) mio[d.tex[q]] |= ((d.escribe >> q) & 1u) ? 4 : 2;
+					for (uint32_t i = 0; i <= NImg; ++i) {
+						if (mio[i] == 0 || uso[i] == 0) continue;
+						if (!(mio[i] == 1 && uso[i] == 1) && !(mio[i] == 2 && uso[i] == 2)) mal = true;
+					}
+					for (uint32_t i = 0; i <= NImg; ++i) uso[i] |= mio[i];
+					if (d.invalida != 0) inval[d.invalida - 1] = true;
+					res->peligro_ejecutado += mal;
+				}
+			}
 			Serie(e, elems, *norm_r, nullptr, nullptr, true);
 			if (*norm_s != *norm_r) ++res->dif_seg;
 			vacia();
@@ -1787,12 +1875,14 @@ void Imprime(const char* t, const Resultado& r, double s) {
 	std::printf("  (prohibido grabar) fuera de orden %" PRIu64 ", cambios de estado al prevalidar %" PRIu64
 	            ", materializadas 0 o 2+ veces %" PRIu64 ", comandos al materializar %" PRIu64 "; prevalidadas %" PRIu64
 	            ", segmentos a serie: por punto %" PRIu64 " (barrera %" PRIu64 ", EndRendering %" PRIu64 ", subida %" PRIu64
-	            ", Flush %" PRIu64 "), por recurso repetido %" PRIu64 ", por draw que termina %" PRIu64 "\n",
+	            ", copia %" PRIu64 ", Flush %" PRIu64 ", limpieza %" PRIu64 ", otro %" PRIu64 "), por recurso repetido %" PRIu64
+	            ", por draw que termina %" PRIu64 "\n",
 	            r.fuera_orden, r.cambios_prevalida, r.mat_mal, r.graba_mat, r.prevalidadas, r.prohibido_seg, r.puntos[0],
-	            r.puntos[1], r.puntos[2], r.puntos[4], r.repetido_seg, r.termina_seg);
+	            r.puntos[1], r.puntos[2], r.puntos[3], r.puntos[4], r.puntos[5], r.puntos[6], r.repetido_seg, r.termina_seg);
 	std::printf("  (pg5) ObservaDraw/capturas != 1 vez %" PRIu64 ", esperas distintas %" PRIu64 ", efectos en la prevalidacion %" PRIu64
-	            ", estado de imagen final distinto de la serie %" PRIu64 "\n  cortes:",
-	            r.observa_mal, r.esperas_mal, r.efectos_prevalida, r.estado_mal);
+	            ", estado de imagen final distinto de la serie %" PRIu64 "; (pg6) draws en segmento ejecutado con recurso repetido "
+	            "prohibido %" PRIu64 "\n  cortes:",
+	            r.observa_mal, r.esperas_mal, r.efectos_prevalida, r.estado_mal, r.peligro_ejecutado);
 	for (size_t i = 1; i < r.motivos.size(); ++i)
 		if (r.motivos[i] != 0) std::printf(" [%s] %" PRIu64, Mt::Trad::Nombre(static_cast<Motivo>(i)), r.motivos[i]);
 	std::printf("\n");
@@ -1843,6 +1933,67 @@ int main(int argc, char** argv) {
 				std::fflush(stdout);
 				if (r.Fallos() != 0 || r.compuestas == 0 || r.retirados_al_final != 0) ok = false;
 			}
+	// (pg6, I-1/I-2) La regla de repetidos sobre lo que da el NUCLEO (mt/prevalida.h) con una fuente minima: adjunto en j y
+	// textura en k, textura escrita en j y leida en k -> serie; adjunto en j y en k, lecturas -> se materializa. Controles:
+	// adjunto asegurado (I-1 roto) y escritura asegurada (I-2 roto) dejan pasar los dos primeros (detectados).
+	// (En el modelo de la prueba esos casos los caza ademas la consulta de barrera: acceso de adjunto != de muestreo, y la
+	// lectura tras escritura; la regla es la red por si una consulta real no lo ve.)
+	{
+		struct Fm {
+			int      adj = -1, tex = -1; // id del adjunto / textura (o -1)
+			bool     esc = false;
+			bool     TerminaPrevisto() const { return false; }
+			bool     Eventos() const { return false; }
+			size_t   NumBuferes() const { return 0; }
+			bool     Bufer(size_t, uint64_t&) const { return false; }
+			bool     BuferEscribe(size_t) const { return false; }
+			size_t   NumAdjuntos() const { return adj >= 0 ? 1 : 0; }
+			bool     AdjuntoPide(size_t) const { return false; }
+			uint64_t AdjuntoId(size_t) const { return static_cast<uint64_t>(adj); }
+			size_t   NumTexturas() const { return tex >= 0 ? 1 : 0; }
+			bool     TexturaPide(size_t) const { return false; }
+			uint64_t TexturaId(size_t) const { return static_cast<uint64_t>(tex); }
+			bool     TexturaEsAdjunto(size_t) const { return false; }
+			bool     TexturaEscribe(size_t) const { return esc; }
+			bool     TransitsTexturas() const { return false; }
+		};
+		const auto segmento = [](Fm a, Fm b, Mt::PrevalidaNucleo::Controles c) {
+			std::vector<Mt::BackendMt::UsoDraw> u;
+			size_t               draw = 0;
+			for (Fm* f: {&a, &b}) {
+				Mt::BackendMt::Prevalidacion pv;
+				Mt::Prohibido::Ambito        amb;
+				Mt::PrevalidaNucleo::Prevalida(*f, pv, c);
+				for (const auto& x: pv.usos) u.push_back({x.id, x.asegurado, x.adjunto, draw});
+				++draw;
+			}
+			return Mt::BackendMt::ReglaRepetidos(u);
+		};
+		const Mt::PrevalidaNucleo::Controles bien {}, i1 {.adjunto_asegurado = true}, i2 {.escritura_asegurada = true};
+		const bool r1 = !segmento({.adj = 7}, {.tex = 7}, bien), r2 = !segmento({.tex = 7, .esc = true}, {.tex = 7}, bien);
+		const bool r3 = segmento({.adj = 7}, {.adj = 7}, bien), r4 = segmento({.tex = 7}, {.tex = 7}, bien);
+		const bool c1 = segmento({.adj = 7}, {.tex = 7}, i1), c2 = segmento({.tex = 7, .esc = true}, {.tex = 7}, i2);
+		std::printf("regla de repetidos (nucleo): adjunto-j/textura-k a serie %s, escrita-j/leida-k a serie %s, adjunto-j/adjunto-k "
+		            "se materializa %s, lecturas se materializa %s; control I-1 (adjunto asegurado) %s, control I-2 (escritura "
+		            "asegurada) %s\n",
+		            r1 ? "SI" : "NO", r2 ? "SI" : "NO", r3 ? "SI" : "NO", r4 ? "SI" : "NO", c1 ? "DETECTADO" : "NO DETECTADO",
+		            c2 ? "DETECTADO" : "NO DETECTADO");
+		ok = ok && r1 && r2 && r3 && r4 && c1 && c2;
+	}
+	// (pg6, I-1) Sin el Peligro de T (BarreraEnSegmento): la regla de repetidos con los adjuntos no asegurados tiene que
+	// bastar: 0 fallos.
+	if (modo != 'c')
+		for (const bool varios: {false, true}) {
+			const auto t0 = std::chrono::steady_clock::now();
+			Opciones   o;
+			o.sin_peligro_t = true;
+			const auto r    = Serie(base + 57, std::max<uint64_t>(total / 4, 20000), varios, o);
+			char       t[96];
+			std::snprintf(t, sizeof t, "Peligro de T apagado (I-1), N=%s", varios ? "1-8" : "1");
+			Imprime(t, r, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+			std::fflush(stdout);
+			if (r.Fallos() != 0 || r.compuestas == 0) ok = false;
+		}
 	// (5c) KYTY_MT_VERIFICA=1: todo en serie, y cada segmento comparado con la serie en un buffer descartado (0 diferencias).
 	if (modo != 'c')
 		for (uint32_t s = 0; s < semillas; ++s)
