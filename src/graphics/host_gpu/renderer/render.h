@@ -34,6 +34,27 @@ struct Pase; // (ESCENA NATIVA: native/rn/rn-escena.h)
 
 namespace Libs::Graphics {
 
+// (mt materializa, docs §23) Los usos de imagen de una draw tal como los fijo AcquireRenderTargets: la imagen, el rango,
+// el layout y el acceso con que la serie la transita, en el orden de sus Transit. Para I-b (TransitaKyty con la imagen
+// real). Solo se rellena si quien llama lo pide (puntero no nulo): el camino de siempre no lo pide.
+struct MtUsosDraw {
+	struct Uso {
+		ImageId               image {};
+		ImageSubresourceRange range {};
+		vk::ImageLayout       layout = vk::ImageLayout::eUndefined;
+		vk::AccessFlags2      access {};
+		bool                  profundidad = false;
+	};
+	std::array<Uso, RENDER_COLOR_ATTACHMENTS_MAX + 1> usos {};
+	uint32_t                                          num = 0;
+	void Apunta(ImageId image, const ImageSubresourceRange& range, vk::ImageLayout layout, vk::AccessFlags2 access,
+	            bool profundidad) {
+		EXIT_IF(num >= usos.size());
+		usos[num++] = {image, range, layout, access, profundidad};
+	}
+};
+struct DrawMaterializada; // (renderDraw.cpp: lo que MaterializaDraw deja para GrabaDraw)
+
 class Image;  // (render1 F2)
 class Buffer; // (render1 F2)
 
@@ -428,13 +449,27 @@ private:
 	                         const DrawEmitInfo& emit, const DrawIndexBufferSource& index_source,
 	                         bool primitive_restart_enable, bool log_pipeline_phase,
 	                         bool set_bind_debug, bool set_auto_debug);
+	friend struct DrawMaterializada; // (usa GraphicsBindings)
+	// (mt materializa, docs §23) ExecutePreparedDraw = MaterializaDraw y, si no termino, GrabaDraw, en ese orden.
+	// MaterializaDraw: bindings, pipeline, buferes, render targets, NoteDraw/FlipSlot (estado de caches y efectos; las
+	// transiciones y subidas que la serie mete en el primario ANTES de la draw siguen ahi). GrabaDraw: los comandos de la
+	// draw y los ganchos que graban (Upscale, BeforeFlipDraw, RT particulas, AfterDraw, barrera, TableStore...).
+	void MaterializaDraw(uint64_t submit_id, CommandBuffer& buffer, const DrawCallInfo& draw, DrawRenderState& state,
+	                     vk::PrimitiveTopology topology, const DrawEmitInfo& emit,
+	                     const DrawIndexBufferSource& index_source, bool primitive_restart_enable,
+	                     bool log_pipeline_phase, bool set_bind_debug, bool set_auto_debug, DrawMaterializada& m,
+	                     MtUsosDraw* usos);
+	void GrabaDraw(uint64_t submit_id, CommandBuffer& buffer, const DrawCallInfo& draw, DrawRenderState& state,
+	               vk::PrimitiveTopology topology, const DrawEmitInfo& emit, const DrawIndexBufferSource& index_source,
+	               bool primitive_restart_enable, bool set_bind_debug, bool set_auto_debug, DrawMaterializada& m);
 	void CommitGraphicsState(CommandBuffer& buffer, const ShaderVertexInputInfo& input,
 	                         const RenderColorInfo* colors, uint32_t color_count,
 	                         const RenderDepthInfo& depth, vk::Pipeline pipeline,
 	                         vk::ImageAspectFlags feedback_aspects);
 	[[nodiscard]] RenderState AcquireRenderTargets(CommandBuffer& buffer, RenderColorInfo* colors,
 	                                               uint32_t color_count, RenderDepthInfo& depth,
-	                                               const std::optional<PreparedBindings>& pixel = std::nullopt);
+	                                               const std::optional<PreparedBindings>& pixel = std::nullopt,
+	                                               MtUsosDraw* usos = nullptr);
 	[[nodiscard]] bool        ResolveColorTargets(CommandBuffer& buffer,
 	                                              uint32_t render_target_slice_offset);
 	void                      BindImage(ImageId id, bool storage);

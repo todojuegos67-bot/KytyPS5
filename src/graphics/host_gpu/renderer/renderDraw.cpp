@@ -933,7 +933,7 @@ static bool PixelShaderHasDepthOrCoverageSideEffects(const HW::ShaderRegisters& 
 
 RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderColorInfo* colors,
                                                  uint32_t color_count, RenderDepthInfo& depth,
-                                                 const std::optional<PreparedBindings>& pixel) {
+                                                 const std::optional<PreparedBindings>& pixel, MtUsosDraw* usos) {
 	EXIT_IF(colors == nullptr || color_count > RENDER_COLOR_ATTACHMENTS_MAX);
 	auto&       cache = m_context.GetTextureCache();
 	RenderState state {};
@@ -983,6 +983,10 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		image.binding.attachment_layout = layout;
 		image.binding.attachment_access =
 		    vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite;
+		if (usos != nullptr) // (mt materializa: el uso real para I-b, antes de su Transit)
+			usos->Apunta(target.image_id, ImageSubresourceRange {view.base_level, view.level_count, view.base_layer,
+			                                                    view.layer_count},
+			             layout, image.binding.attachment_access, false);
 		image.Transit(layout, image.binding.attachment_access,
 		              ImageSubresourceRange {view.base_level, view.level_count, view.base_layer,
 		                                     view.layer_count},
@@ -1118,6 +1122,10 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		image.binding.attachment_layout = layout;
 		image.binding.attachment_access = access;
 		const auto& view                = depth.desc.view_info;
+		if (usos != nullptr) // (mt materializa: el uso real para I-b, antes de su Transit)
+			usos->Apunta(depth.image_id, ImageSubresourceRange {view.base_level, view.level_count, view.base_layer,
+			                                                   view.layer_count},
+			             layout, access, true);
 		image.Transit(layout, access,
 		              ImageSubresourceRange {view.base_level, view.level_count, view.base_layer,
 		                                     view.layer_count},
@@ -1683,6 +1691,27 @@ void ObservaDraw(const ObservacionDraw& o) {
 	}
 }
 
+// (mt materializa, docs §23) La primera mitad de ExecutePreparedDraw, sin cambiar la logica (tests/MaterializaSplitCheck.py): termina cuando la draw
+// no se graba (m.termina con el resultado de ExecutePreparedDraw); si no, deja en m lo que GrabaDraw usa.
+struct DrawMaterializada {
+	bool                                                     termina   = false;
+	bool                                                     resultado = true;
+	bool                                                     mesh_active = false;
+	uint32_t                                                 mesh_groups = 0;
+	std::optional<NativePreparationScratch<RenderExecutor::GraphicsBindings>> binding_storage;
+	PipelineCache::Pipeline*                                 pipeline = nullptr;
+	PreparedVertexBuffers                                    vertex_bindings;
+	PreparedIndexBuffer                                      index_binding;
+	std::pair<Buffer*, uint64_t>                             gpu_args {};
+	RenderState                                              rendering {};
+	int                                                      flip_slot   = -1;
+	bool                                                     record_draw = false;
+	void Termina(bool r) {
+		termina   = true;
+		resultado = r;
+	}
+};
+
 bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buffer,
                                          const DrawCallInfo& draw, DrawRenderState& state,
                                          vk::PrimitiveTopology topology, const DrawEmitInfo& emit,
@@ -1690,11 +1719,28 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
                                          bool primitive_restart_enable, bool log_pipeline_phase,
                                          bool set_bind_debug, bool set_auto_debug) {
 	LiveCounters::ScopedUs timed(LiveCounters::DrawUs);
+	DrawMaterializada      m;
+	MaterializaDraw(submit_id, buffer, draw, state, topology, emit, index_source, primitive_restart_enable,
+	                log_pipeline_phase, set_bind_debug, set_auto_debug, m, nullptr);
+	if (m.termina) {
+		return m.resultado;
+	}
+	GrabaDraw(submit_id, buffer, draw, state, topology, emit, index_source, primitive_restart_enable, set_bind_debug,
+	          set_auto_debug, m);
+	return true;
+}
+
+void RenderExecutor::MaterializaDraw(uint64_t submit_id, CommandBuffer& buffer, const DrawCallInfo& draw,
+                                     DrawRenderState& state, vk::PrimitiveTopology topology,
+                                     const DrawEmitInfo& emit, const DrawIndexBufferSource& index_source,
+                                     bool primitive_restart_enable, bool log_pipeline_phase, bool set_bind_debug,
+                                     bool set_auto_debug, DrawMaterializada& m, MtUsosDraw* usos) {
 	if (RnEscena::g_ex.load(std::memory_order_relaxed) == nullptr && RnEscena::Modo() >= 2) [[unlikely]]
 		RnEscenaIniciar(); // (ESCENA NATIVA: el grabador, una vez)
 	auto& ucfg = buffer.GetUserConfig();
-	const bool mesh_active = state.vs_input_info.stage.program->stage == ShaderType::Mesh;
-	uint32_t   mesh_groups = 0;
+	m.mesh_active          = state.vs_input_info.stage.program->stage == ShaderType::Mesh;
+	const bool mesh_active = m.mesh_active;
+	uint32_t&  mesh_groups = m.mesh_groups;
 	if (mesh_active) {
 		const auto& mesh = state.vs_input_info.mesh;
 		if (primitive_restart_enable || mesh.primitives_per_group == 0) {
@@ -1703,7 +1749,8 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		}
 		const auto primitives = mesh.InputPrimitiveCount(draw.index_count);
 		if (primitives == 0 || draw.instance_count == 0) {
-			return true;
+			m.Termina(true);
+			return;
 		}
 		mesh_groups        = (primitives - 1u) / mesh.primitives_per_group + 1u;
 		const auto& limits = m_context.GetGraphics().mesh_shader_properties;
@@ -1724,9 +1771,8 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		                              index_source.guest_element_size);
 	}
 	LogDrawPhase(draw.name, "PrepareBindings");
-	NativePreparationScratch<GraphicsBindings> binding_storage(
-	    kyty_local_binding_scratch_mode.load(std::memory_order_relaxed) != 0);
-	auto& bindings = binding_storage.Get();
+	m.binding_storage.emplace(kyty_local_binding_scratch_mode.load(std::memory_order_relaxed) != 0);
+	auto& bindings = m.binding_storage->Get();
 	PrepareGraphicsBindingsInto(state.vs_input_info.stage, state.ps_input_info.stage,
 	                            state.ps_active, bindings);
 	if (FrameCapture::Active()) {
@@ -1764,7 +1810,8 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			return true;
 		};
 		if (!safe_images(bindings.vertex) || (bindings.pixel && !safe_images(*bindings.pixel))) {
-			return false;
+			m.Termina(false);
+			return;
 		}
 	}
 	// KYTY_ASYNC_DRAW_PIPELINES: the pipeline before anything is recorded, so a draw whose pipeline
@@ -1893,12 +1940,13 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 				std::printf("Async draw pipelines: %llu draws skipped while their pipelines compile\n",
 				            static_cast<unsigned long long>(skipped));
 			}
-			return true;
+			m.Termina(true);
+			return;
 		}
 	}
-	PreparedVertexBuffers vertex_bindings;
-	PreparedIndexBuffer   index_binding;
-	std::pair<Buffer*, uint64_t> gpu_args {};
+	auto& vertex_bindings = m.vertex_bindings;
+	auto& index_binding   = m.index_binding;
+	auto& gpu_args        = m.gpu_args;
 	auto&    buffer_cache = m_context.GetBufferCache();
 	uint64_t unregistered = buffer_cache.UnregisterEpoch();
 	const auto acquire_buffers = [&] {
@@ -1918,11 +1966,11 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	if (!emit.direct_run.empty() &&
 	    (m_context.GetGpuResources().MappingEpoch() != emit.run_mapping_epoch ||
 	     m_context.GetGpuResources().PreparationAliasEpoch() != emit.run_alias_epoch)) {
-		return false;
+		m.Termina(false);
+		return;
 	}
-	const auto rendering =
-	    AcquireRenderTargets(buffer, state.color_info, state.color_count, state.depth_info,
-	                         bindings.pixel);
+	m.rendering = AcquireRenderTargets(buffer, state.color_info, state.color_count, state.depth_info,
+	                                   bindings.pixel, usos);
 	// (The vertex, index and argument buffers and the targets' refreshes can join a buffer resolved before them into a new
 	// one, which then no longer owns its bytes: the bindings and these buffers resolved again until nothing was
 	// unregistered meanwhile, as PrepareGraphicsBindingsInto.)
@@ -1949,13 +1997,14 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	                           std::span {state.color_info, state.color_count}, state.depth_info,
 	                           state.vs_input_info, buffer, state.ps_active ? &state.ps_input_info : nullptr,
 	                           topology, primitive_restart_enable, state.programs.vertex, state.programs.pixel);
+	m.pipeline = &pipeline;
 
 	// Resource preparation above may synchronously finish and restart the scheduler. From this
 	// point onward, every operation targets the current command buffer and cannot touch guest
 	// memory.
 	// Frame generation: the draws into each target counted, and the game's final composite into the flip image found
 	// (it is recorded directly: FrameGen::BeforeFlipDraw draws it once more first, without the HUD).
-	int flip_slot = -1;
+	int& flip_slot = m.flip_slot;
 	if (FrameGen::Capturing()) {
 		std::array<ImageId, RENDER_COLOR_ATTACHMENTS_MAX> targets {};
 		for (uint32_t i = 0; i < state.color_count; ++i) targets[i] = state.color_info[i].image_id;
@@ -1963,7 +2012,7 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		if (!mesh_active && bindings.pixel.has_value())
 			flip_slot = FrameGen::FlipSlot(std::span {targets.data(), state.color_count});
 	}
-	bool record_draw = false;
+	bool& record_draw = m.record_draw;
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
 	const auto primitive = ucfg.GetPrimType();
 	record_draw = flip_slot < 0 && LocalVulkanRecording::PacketsEnabled() && !mesh_active && emit.gpu_args == 0 &&
@@ -1978,6 +2027,28 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	     primitive == Prospero::PrimitiveType::kRectList);
 #endif
 	if (flip_slot >= 0) record_draw = false;
+	(void)submit_id;
+	(void)set_bind_debug;
+	(void)set_auto_debug;
+}
+
+void RenderExecutor::GrabaDraw(uint64_t submit_id, CommandBuffer& buffer, const DrawCallInfo& draw,
+                               DrawRenderState& state, vk::PrimitiveTopology topology, const DrawEmitInfo& emit,
+                               const DrawIndexBufferSource& index_source, bool primitive_restart_enable,
+                               bool set_bind_debug, bool set_auto_debug, DrawMaterializada& m) {
+	auto&          ucfg            = buffer.GetUserConfig();
+	const bool     mesh_active     = m.mesh_active;
+	const uint32_t mesh_groups     = m.mesh_groups;
+	auto&          bindings        = m.binding_storage->Get();
+	auto&          pipeline        = *m.pipeline;
+	auto&          vertex_bindings = m.vertex_bindings;
+	auto&          index_binding   = m.index_binding;
+	auto&          gpu_args        = m.gpu_args;
+	const auto&    rendering       = m.rendering;
+	const int      flip_slot       = m.flip_slot;
+	const bool     record_draw     = m.record_draw;
+	(void)topology;
+	(void)primitive_restart_enable;
 	// Upscaling (KYTY_UPSCALE): the game's 3D image upscaled before the composite's descriptors are written.
 	if (flip_slot >= 0 && bindings.pixel.has_value())
 	{
@@ -2258,7 +2329,6 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			LiveCounters::Add(LiveCounters::XprRefuseDraw);
 	}
 #endif
-	return true;
 }
 
 #ifdef KYTY_LOCAL_VULKAN_RECORDING

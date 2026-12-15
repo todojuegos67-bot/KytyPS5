@@ -546,3 +546,42 @@ extractor/sondeo de la prueba da sus salidas directamente (el extractor real se 
 - 10 controles detectados (los 5 de §21 y 5 nuevos: union en cerrojo, transita vacio, Seccion cerrada, el verificador
   con otro dato grabado y con un gancho distinto). TSan 3 x 60 000 (N=1, 1-8, verificador): 0 avisos; control TSan: 8.
   Compilacion: ver la cabecera del test (los mismos objetos; backendMt.h y orquestador.h son cabeceras).
+
+## 23. Paso 6a (15/12): corte de ExecutePreparedDraw en MaterializaDraw + GrabaDraw (solo el corte; el emulador AUN no enruta)
+
+Hecho (renderDraw.cpp, render.h):
+- `ExecutePreparedDraw` = `MaterializaDraw` y, si no termino, `GrabaDraw`, en ese orden. Los locales que cruzan el corte
+  viven en `DrawMaterializada` (mesh, scratch de bindings, pipeline, VB/IB/argumentos, RenderState, flip_slot,
+  record_draw); los `return` de la primera mitad pasan a `m.Termina(resultado)`. El scratch se construye en el mismo
+  punto (emplace) y se destruye al salir de ExecutePreparedDraw, como antes.
+- `MaterializaDraw` = PrepareGraphicsBindingsInto (BindImage, samplers, ObtainBuffer de SRT), FrameCapture/ObservaDraw/
+  Xpr, comprobacion de direct_run, pipeline asincrono (espera y salto), VB/IB/argumentos (ObtainBuffer), 
+  AcquireRenderTargets (FindImage/BindRenderTarget, attachment_layout/access, HTile, NoteTarget, SombraCaida...), el
+  bucle de UnregisterEpoch, CreateGraphicsPipeline, FrameGen::NoteDraw/FlipSlot y record_draw.
+- `GrabaDraw` = todo lo demas: Upscale, Commit*, BeginRendering, la draw, ganchos de FrameGen, barrera de escrituras de
+  shader, NativeXprVerify/TableStore/NativeXprStore.
+- `AcquireRenderTargets(..., MtUsosDraw* usos = nullptr)`: si se pide, apunta cada uso (imagen, rango, layout, acceso,
+  profundidad) justo antes de su `Transit`, en su orden: es lo que I-b necesita para `TransitaKyty`.
+
+Con KYTY_MT=0 es el mismo codigo: `tests/MaterializaSplitCheck.py` reconstruye el cuerpo de antes desde los dos de ahora
+deshaciendo solo las sustituciones de almacenamiento y lo compara byte a byte (True). Controles: una sentencia anadida,
+un efecto movido de materializa a graba y una sustitucion no listada: los tres detectados. `usos` es nullptr en todos los
+llamadores. Sintaxis (clang, 29 TU que incluyen render.h): mismos errores antes y despues.
+
+Lo que la "materializacion" NO es todavia (por que no basta para enrutar):
+- No esta libre de comandos: los `Transit` de AcquireRenderTargets y las subidas/copias de las caches (texturas, buferes,
+  SRT) se graban en el primario. En el orden de la serie van ANTES de la draw, asi que en MT pueden quedarse en el
+  primario antes del Execute; pero entonces `Union::transita` repite el Transit (mismo layout y acceso: sin barrera si
+  Image::Transit no la pone en ese caso; NO comprobado) y una subida o un `EndRendering` del planificador en medio de un
+  segmento rompe el pase del secundario. Hace falta medirlo con el verificador antes de enrutar.
+- La espera del pipeline asincrono y su salto (`Termina(true)`) estan en materializa: una draw saltada no debe grabarse
+  en el secundario (el traductor debe saberlo antes: corte).
+
+Siempre en serie (graba con ganchos que graban o cambian el pase; motivo para el corte): flip_slot >= 0 (Upscale,
+BeforeFlipDraw), FrameGen::Capturing (AfterDraw), RT particulas, ParticleNative, record_draw (paquetes locales), escrituras
+de shader en buferes (EndRendering + barrera dentro de la draw), m_table_xpr / m_native_xpr_store / verify (guardan tras la
+draw y pueden reiniciar el planificador), RnEscena con paquete abierto, mesh, indirectas (gpu_args) y direct_run (la
+grabacion T no los cubre). El % no se puede estimar sin un log del juego con el contador por motivo.
+
+Pendiente (no hecho): el enganche en GuestGpu::Process (Entrada desde PM4, instantanea por trozo, PreparedBindings en T),
+la fase en orden que llama a MaterializaDraw por draw y despues Transita+Ejecuta, y KYTY_MT_VERIFICA en el emulador real.
