@@ -41,7 +41,8 @@ constexpr const char* KindName(size_t k) {
 }
 constexpr const char* SkipName(size_t k) {
 	constexpr const char* names[] = {"dispersa", "profundidad", "sin-descarga", "solapada", "alias",      "compartida", "gpu-sucia",
-	                                 "amm",      "apr",         "no-exacta",    "cambio",   "so-rechaza", "sin-pagina", "grande"};
+	                                 "amm",      "apr",         "no-exacta",    "cambio",   "so-rechaza", "sin-pagina", "ayudante",
+	                                 "grande"};
 	return names[k];
 }
 
@@ -234,6 +235,45 @@ bool Enabled() noexcept {
 		return v != nullptr && v[0] == '1';
 	}();
 	return on;
+}
+
+namespace {
+constexpr uint64_t HelperGranuleBits = 16; // 64 KB
+constexpr uint64_t HelperBits        = uint64_t {1} << 22u; // 512 KB de mapa
+std::array<std::atomic<uint64_t>, HelperBits / 64> g_helper_bits {};
+uint64_t HelperSlot(uint64_t granule) {
+	return (granule * 0x9e3779b97f4a7c15ull) >> (64u - 22u);
+}
+} // namespace
+
+void NoteHelperRange(uint64_t vaddr, uint64_t size) noexcept {
+	if (size == 0) {
+		return;
+	}
+	const uint64_t last = (vaddr + size - 1) >> HelperGranuleBits;
+	for (uint64_t g = vaddr >> HelperGranuleBits; g <= last; g++) {
+		const uint64_t slot = HelperSlot(g);
+		const uint64_t bit  = uint64_t {1} << (slot & 63u);
+		auto&          word = g_helper_bits[slot >> 6u];
+		if ((word.load(std::memory_order_relaxed) & bit) == 0) {
+			word.fetch_or(bit, std::memory_order_relaxed);
+		}
+	}
+}
+
+bool HelperTouched(uint64_t vaddr, uint64_t size) noexcept {
+	if (size == 0) {
+		return false;
+	}
+	const uint64_t first = vaddr >> HelperGranuleBits;
+	const uint64_t last  = (vaddr + size - 1) >> HelperGranuleBits;
+	for (uint64_t g = first; g <= last; g++) {
+		const uint64_t slot = HelperSlot(g);
+		if ((g_helper_bits[slot >> 6u].load(std::memory_order_relaxed) >> (slot & 63u)) & 1u) {
+			return true;
+		}
+	}
+	return false;
 }
 
 bool Overlaps(uint64_t vaddr, uint64_t size) noexcept {

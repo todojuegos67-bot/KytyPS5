@@ -1606,7 +1606,13 @@ static void BufSingleTouch(uint64_t vaddr, uint64_t size, bool write) {
 
 static void TexOffloadTouch(uint64_t vaddr, uint64_t size, bool write) {
 	BufSingleTouch(vaddr, size, write);
-	if (Graphics::TexOffload::t_restoring || !Graphics::TexOffload::Overlaps(vaddr, size)) {
+	if (Graphics::TexOffload::t_restoring || !Graphics::TexOffload::Enabled()) {
+		return;
+	}
+	if (Graphics::TexOffload::t_helper || t_gpu_read_delegate) {
+		Graphics::TexOffload::NoteHelperRange(vaddr, size); // (estas texturas no se sueltan)
+	}
+	if (!Graphics::TexOffload::Overlaps(vaddr, size)) {
 		return;
 	}
 	if (Graphics::TexOffload::t_helper || t_gpu_read_delegate || g_gpu_resources == nullptr) {
@@ -1628,6 +1634,7 @@ bool HandleTexOffloadFault(uint64_t fault_vaddr) noexcept {
 		if (tex) {
 			Graphics::TexOffload::NoteHelperMiss(page, 0x1000);
 		}
+		Graphics::TexOffload::NoteHelperRange(page, 0x1000);
 		if (buf) {
 			Graphics::BufSingle::NoteHelperMiss(page, 0x1000);
 		}

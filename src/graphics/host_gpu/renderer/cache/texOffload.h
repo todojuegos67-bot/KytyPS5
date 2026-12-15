@@ -62,6 +62,7 @@ enum class Skip : uint8_t {
 	Changed,     // cambio la imagen o la RAM durante la comprobacion
 	Os,          // el sistema no solto las paginas
 	NoPage,      // ninguna pagina entera dentro del rango
+	Helper,      // un hilo ayudante (que el hilo de la GPU espera) lee o escribe esa memoria: no podria pedir la vuelta
 	TooBig,      // mayor que el anillo de comprobacion (64 MB): pediria una reserva de memoria en el hilo de la GPU
 	Count
 };
@@ -114,6 +115,13 @@ void PostDrop(const Entry& entry, uint64_t hash_lo, uint64_t hash_hi);
 [[nodiscard]] bool TakeCancelled(uint64_t* begin);
 // Tiempos del hilo de la GPU (comprobar = grabar descargas y leer resultados; armar = vigilar) por fotograma.
 void NoteGpuThreadFrame(uint64_t check_us, uint64_t arm_us) noexcept;
+
+// Hilos ayudantes (t_helper) y delegados de lectura: no pueden pedir una vuelta (el hilo de la GPU los espera).
+// Lo que tocan se apunta (granulos de 64 KB, en un mapa de bits con hash: un falso positivo solo excluye de mas)
+// y ninguna textura que lo solape se suelta. Lo que ya estaba soltado lo devuelve antes el hilo de la GPU
+// (UploadCopies, ObtainBuffer, ObtainBufferForImage); si aun asi llegan a una, se cuenta (ayudante=).
+void               NoteHelperRange(uint64_t vaddr, uint64_t size) noexcept;
+[[nodiscard]] bool HelperTouched(uint64_t vaddr, uint64_t size) noexcept;
 
 // Registro (cualquier hilo).
 [[nodiscard]] bool Overlaps(uint64_t vaddr, uint64_t size) noexcept;

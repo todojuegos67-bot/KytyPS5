@@ -2,6 +2,7 @@
 // Fake device validates each recorded command; a shadow "truth" checks every CPU/emulator access sees the right
 // bytes. Interleaves game CPU reads/writes (faults), emulator backing reads/writes, GPU writes (guards), deletes,
 // unmaps, AMM/APR busy windows, worker compare/drop steps, submits and fence completions at random points.
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -13,13 +14,13 @@
 #include <vector>
 using u64 = uint64_t;
 static const u64 RING = 64ull << 20, BUDGET = 8ull << 20, PAGE = 4096, QUIET = 120, ARMS = 32;
-static std::map<std::string, u64> V; static u64 C_drop=0,C_rest=0,C_cancel=0,C_check=0;
+static std::map<std::string, u64> V; static u64 C_ooo=0,C_drop=0,C_rest=0,C_cancel=0,C_check=0;
 #define VIOL(m) (V[m]++)
 enum Layout { UNDEF, RO, GENERAL, XFER };
 enum class St { Arming, Dropped, Restoring, Cancelled };
-struct Img { u64 id, addr, size; bool comp, vol, bindless; Layout layout, bound; int state = 0; u64 epoch = 0, quiet = 0, content, skip = ~0ull; };
+struct Img { u64 id, addr, size; bool comp, vol, bindless, helper = false, helper_marked = false; Layout layout, bound; int state = 0; u64 epoch = 0, quiet = 0, content, skip = ~0ull; };
 struct Entry { u64 begin, end, img; St st; u64 hash; };
-struct Check { u64 token, id, epoch, tick, off, bytes, pad; bool posted = false; };
+struct Check { u64 token, id, epoch, tick, off, bytes, pad; bool posted = false, answered = false; };
 struct Restore { u64 tick, content, img; };
 struct Sim {
 	std::mt19937_64 rng;
@@ -90,11 +91,12 @@ struct Sim {
 	bool eligible(Img& im, u64 f) {
 		if (im.state != 0 || im.layout == UNDEF || f < im.quiet + QUIET || im.skip == im.epoch) return false;
 		u64 b = (im.addr + PAGE - 1) / PAGE * PAGE, e = (im.addr + im.size) / PAGE * PAGE;
-		if (im.comp || im.vol || e <= b || ((im.size + 255) & ~255ull) > RING) { im.skip = im.epoch; return false; }
+		if (im.comp || im.vol || e <= b || ((im.size + 255) & ~255ull) > RING || im.helper_marked) { im.skip = im.epoch; return false; }
 		return !entries.count(im.id);
 	}
 	void worker_step() {
-		if (!checks.empty() && P(.7)) { for (auto& c : checks) if (c.posted && std::find(results.begin(), results.end(), &c) == results.end()) { results.push_back(&c); break; } }
+		if (results.size() >= 2 && P(.00001)) std::swap(results[0], results[1]); // (desorden inyectado)
+		if (!checks.empty() && P(.7)) { for (auto& c : checks) if (c.posted && !c.answered) { c.answered = true; results.push_back(&c); break; } }
 		if (!worker_drops.empty() && P(.7)) {
 			auto [e, h] = worker_drops.front(); worker_drops.pop_front();
 			auto it = entries.find(e->img);
@@ -108,14 +110,21 @@ struct Sim {
 	}
 	std::deque<u64> cancelled; std::vector<Entry*> orphans;
 	void delete_if_orphan(Entry*) {}
+	u64 last_front = 0, stuck = 0;
 	void run_offload() {
+		if (!checks.empty() && checks.front().token == last_front) { if (++stuck > 2000) { VIOL("anillo atascado"); stuck = 0; } } else { stuck = 0; last_front = checks.empty() ? 0 : checks.front().token; }
 		for (auto it = restoring.begin(); it != restoring.end();) { u64 id = it->first; ++it; finish(id, false); }
 		while (!cancelled.empty()) { u64 id = cancelled.front(); cancelled.pop_front(); auto it = entries.find(id); if (it != entries.end() && it->second->st == St::Cancelled) forget(id); }
 		for (auto& c : checks) { if (c.posted) continue; if (c.tick > done) break; c.posted = true; }
 		u64 armed = 0;
 		while (!results.empty() && armed < ARMS) {
 			Check* r = results.front(); results.pop_front();
-			if (&checks.front() != r) VIOL("resultado fuera de orden");
+			if (r == nullptr) continue;
+			if (&checks.front() != r) { // como el codigo: descartar la cabeza (si ya se envio), sin atascarse
+				C_ooo++;
+				if (checks.front().posted) { Check h = checks.front(); for (auto& x : results) if (x == &checks.front()) x = nullptr;
+					checks.pop_front(); tail += h.bytes; auto hi = imgs.find(h.id); if (hi != imgs.end() && hi->second.state == 1) hi->second.state = 0; }
+				continue; }
 			Check c = checks.front(); checks.pop_front(); tail += c.bytes; armed++;
 			auto it = imgs.find(c.id); if (it == imgs.end()) continue;
 			Img& im = it->second;
@@ -146,7 +155,7 @@ struct Sim {
 		u64 r = R(1000);
 		if (imgs.empty() || (r < 30 && imgs.size() < 400)) {
 			Img im; im.id = ++nid; u64 k = R(3); im.size = k == 0 ? PAGE * (1 + R(64)) : k == 1 ? 1 + R(1 << 20) : (1ull << 20) + R(80ull << 20);
-			im.addr = 0x1000000000ull + im.id * (128ull << 20) + (R(3) == 0 ? 256 : 0); im.comp = P(.4); im.vol = P(.05); im.bindless = P(.5);
+			im.addr = 0x1000000000ull + im.id * (128ull << 20) + (R(3) == 0 ? 256 : 0); im.comp = P(.4); im.vol = P(.05); im.bindless = P(.5); im.helper = P(.1); im.helper_marked = im.helper;
 			im.layout = P(.2) ? UNDEF : RO; im.bound = RO; im.quiet = frame; im.content = rng(); imgs[im.id] = im; ram[im.id] = im.content; return;
 		}
 		auto it = imgs.begin(); std::advance(it, R(imgs.size()));
@@ -156,6 +165,13 @@ struct Sim {
 		else if (r < 330 && P(.1)) { if (entries.count(im.id) || restoring.count(im.id)) restore_range(im, 2, true); guard(im, false); im.content = rng(); ram[im.id] = im.content; } // GPU write via buffer: ObtainBuffer pre-restore, then GPU+download writes RAM
 		else if (r < 345 && P(.1)) { guard(im, true); if (restoring.count(im.id)) finish(im.id, true); if (entries.count(im.id)) VIOL("borrada con entrada viva"); imgs.erase(it); }
 		else if (r < 355) { amm_busy = !amm_busy; }
+		else if (r < 380) { // hilo ayudante A: subida/descarga de un bufer sobre esa memoria (el hilo de la GPU la devuelve antes)
+			if (P(.05)) { if (entries.count(im.id) || restoring.count(im.id)) restore_range(im, 1, true); im.helper_marked = true;
+				if (ram[im.id] == DROP) VIOL("ayudante A lee pagina soltada"); }
+		}
+		else if (r < 400) { // hilo ayudante B (delegado): lee cada fotograma la memoria que marco desde su creacion
+			if (im.helper) { im.helper_marked = true; if (ram[im.id] == DROP) VIOL("ayudante B lee pagina soltada"); }
+		}
 		else if (r < 600) { if (im.layout == UNDEF && P(.5)) im.layout = RO; sample(im); }
 		else if (r < 900) worker_step();
 		else if (r < 990) { /* draw */ in_render = P(.5); }
@@ -170,6 +186,6 @@ int main(int argc, char** argv) {
 	for (u64 s = first; s < first + seeds; s++) { Sim sim; sim.rng.seed(s); for (u64 i = 0; i < steps; i++) sim.step(); frames += sim.frame; cases += steps; }
 	std::printf("semillas %llu..%llu casos %llu fotogramas %llu\n", (unsigned long long)first, (unsigned long long)(first + seeds - 1), (unsigned long long)cases, (unsigned long long)frames);
 	u64 t = 0; for (auto& [k, v] : V) { std::printf("  %s: %llu\n", k.c_str(), (unsigned long long)v); t += v; }
-	std::printf("comprobaciones %llu soltadas %llu vueltas %llu anuladas %llu\n",(unsigned long long)C_check,(unsigned long long)C_drop,(unsigned long long)C_rest,(unsigned long long)C_cancel); std::printf("violaciones %llu\n", (unsigned long long)t);
+	std::printf("desordenes %llu ",(unsigned long long)C_ooo); std::printf("comprobaciones %llu soltadas %llu vueltas %llu anuladas %llu\n",(unsigned long long)C_check,(unsigned long long)C_drop,(unsigned long long)C_rest,(unsigned long long)C_cancel); std::printf("violaciones %llu\n", (unsigned long long)t);
 	return t != 0;
 }
