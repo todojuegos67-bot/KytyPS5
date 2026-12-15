@@ -2386,10 +2386,46 @@ bool Gpu380bOnlyHash() {
 	}();
 	return only;
 }
+// KYTY_BDA_SRT=1 (apagado por defecto, 15/12): la cadena del BVH de PSR (380b6ffba703cef1 ->
+// 48ba2226632e8209 -> 1ca15ea9516b599e / a27bb60b3a21db3c / 06544f382c6b0850) deja de esperar a
+// la GPU. Cada lector se queda con su V# en el host salvo la cuenta (dword 2): el valor plano
+// [0x7c]/[0x80] que escribe la GPU lo copia la GPU en el bufer plano antes del dispatch
+// (SrtGpuFill) y el shader lo lee alli; el host liga [base, base + cota) donde base es un puntero
+// leido tal cual (no escrito por la GPU). Residencia: la cota se recorta a lo mapeado
+// (range_mapped) y si lo mapeado no cubre 2x la mayor cuenta vista (o la cuenta exacta cuando ya
+// se conoce), ese dispatch sigue por el camino de hoy (la espera), nunca a ciegas. Fuera siempre
+// los 5 que colgaban la GPU (bases = s3/s4 + valores planos del mismo bloque).
+// KYTY_BDA_VERIFY=1: ademas lee la cuenta exacta esperando (camino de hoy), la compara con la
+// cota usada y lo anota ([bda-verify]); un fallo devuelve el shader al camino antiguo.
+bool BdaSrtOn() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_BDA_SRT");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on;
+}
+bool BdaVerifyOn() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_BDA_VERIFY");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on && BdaSrtOn();
+}
+bool BdaSrtExcluded(uint64_t shader_hash) {
+	switch (shader_hash) {
+		case 0xc4697eed7b04a21aull: // base = s4 + [0x78]
+		case 0xb8b17176ff277f18ull: // base = s3 + [0x80]*16 + [0x9c]*32 + 0x80
+		case 0x554f62f15e1316edull: // base = s4 + [0x88]
+		case 0x65730dab35e283f7ull: // base = s4 + [0x78], s3 + [0x9c]*32
+		case 0xeabe1303d1488512ull: // base = s3 + [0x80]*16 + [0x9c]*32 + 0x80
+			return true;
+		default: return false;
+	}
+}
 bool Gpu380bOn() {
 	static const bool on = [] {
 		const char* value = std::getenv("KYTY_SRT_GPU_380B");
-		return value != nullptr && (value[0] == '1' || value[0] == '2');
+		return (value != nullptr && (value[0] == '1' || value[0] == '2')) || BdaSrtOn();
 	}();
 	return on;
 }
@@ -2450,6 +2486,9 @@ void NoteChainVerdict(const ResourcePlan& plan) {
 }
 bool Gpu380bEnabled(uint64_t shader_hash) {
 	if (!Gpu380bOn()) {
+		return false;
+	}
+	if (BdaSrtOn() && BdaSrtExcluded(shader_hash)) {
 		return false;
 	}
 	if (shader_hash != 0x380b6ffba703cef1ull) {
@@ -2657,6 +2696,126 @@ uint32_t LearnedRecords(uint64_t shader_hash, uint32_t buffer, uint32_t flat_off
 	const uint64_t unit   = stride == 0u ? 1u : stride;
 	const uint64_t bytes  = std::clamp<uint64_t>(uint64_t {most} * unit * 2u, min_bytes, max_bytes);
 	return static_cast<uint32_t>(std::min<uint64_t>(bytes / unit, UINT32_MAX));
+}
+
+// KYTY_BDA_SRT: residencia y verificacion de una cuenta plana escrita por la GPU (ver BdaSrtOn).
+// Devuelve false cuando el dispatch debe seguir por el camino de hoy y la lectura exacta todavia
+// no ha llegado (la lectura queda diferida: el hilo de la GPU espera como antes y reintenta).
+struct BdaSrtStats {
+	std::atomic<uint64_t> gpu {0}, wait_residency {0}, verify_ok {0}, verify_fail {0};
+	std::atomic<int64_t>  last_log_ns {0};
+};
+BdaSrtStats g_bda_stats;
+void BdaSrtLog(uint64_t shader_hash) {
+	const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                     std::chrono::steady_clock::now().time_since_epoch())
+	                     .count();
+	auto last = g_bda_stats.last_log_ns.load(std::memory_order_relaxed);
+	if (now - last < 5'000'000'000ll ||
+	    !g_bda_stats.last_log_ns.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
+		return;
+	}
+	std::fprintf(stderr,
+	             "[bda-srt] 5 s: camino GPU %llu | espera por residencia %llu | verificacion ok %llu "
+	             "fallos %llu (ultimo %016llx)\n",
+	             static_cast<unsigned long long>(g_bda_stats.gpu.exchange(0)),
+	             static_cast<unsigned long long>(g_bda_stats.wait_residency.exchange(0)),
+	             static_cast<unsigned long long>(g_bda_stats.verify_ok.exchange(0)),
+	             static_cast<unsigned long long>(g_bda_stats.verify_fail.exchange(0)),
+	             static_cast<unsigned long long>(shader_hash));
+}
+bool BdaSrtResidency(uint64_t shader_hash, uint32_t buffer, uint32_t flat_offset, uint32_t add_flat,
+                     uint32_t add, DescriptorValue& value, const SrtRuntime& runtime,
+                     const ResourceSnapshot& snapshot) {
+	if (!BdaSrtOn() || !Gpu380bEnabled(shader_hash)) {
+		return true;
+	}
+	const uint64_t base = value.dwords[0] | (uint64_t {value.dwords[1] & 0xffffu} << 32u);
+	if (base == 0u) {
+		return true; // bufer nulo: lee 0 como el hardware
+	}
+	const uint64_t stride = (value.dwords[1] >> 16u) & 0x3fffu;
+	const uint64_t unit   = stride == 0u ? 1u : stride;
+	const auto     fill_of = [&](uint32_t offset) -> const SrtGpuFill* {
+		for (const auto& fill: snapshot.gpu_fills) {
+			if (fill.flat_offset == offset) return &fill;
+		}
+		return nullptr;
+	};
+	// Valor exacto de una ranura: si la GPU la rellena, leido por el lector de siempre (espera /
+	// diferido); si no, el que el host ya leyo.
+	const auto exact_slot = [&](uint32_t offset, uint64_t& out) -> bool {
+		if (const auto* fill = fill_of(offset); fill != nullptr) {
+			uint32_t word = 0;
+			if (runtime.read_memory == nullptr ||
+			    !runtime.read_memory(runtime.userdata, fill->address, {&word, 1})) {
+				return false;
+			}
+			out = word;
+			return true;
+		}
+		out = offset < snapshot.flattened_srt.size() ? snapshot.flattened_srt[offset] : 0u;
+		return true;
+	};
+	const auto exact_count = [&](uint64_t& out) -> bool {
+		uint64_t a = 0, b = 0;
+		if (!exact_slot(flat_offset, a)) return false;
+		if (add_flat != BufferResource::NoGpuRecords && !exact_slot(add_flat, b)) return false;
+		out = std::min<uint64_t>(a + b + add, UINT32_MAX);
+		return true;
+	};
+	const bool fill_slot = fill_of(flat_offset) != nullptr ||
+	                       (add_flat != BufferResource::NoGpuRecords && fill_of(add_flat) != nullptr);
+	if (!fill_slot) {
+		// La cuenta ya la leyo el host (no esperaba): se usa la exacta, como hoy.
+		uint64_t exact = 0;
+		if (exact_count(exact)) value.dwords[2] = static_cast<uint32_t>(exact);
+		return true;
+	}
+	// Residencia: se liga TODO el tramo mapeado desde la base (hasta KYTY_BDA_SRT_MAX_KB). Una
+	// cuenta valida no puede salir de la memoria de su bloque, asi que la cuenta exacta que el shader
+	// lee en la GPU queda siempre dentro de lo ligado (residente, sin leer fuera ni valores a 0).
+	// Si el tramo es mayor que el tope, o no hay consulta de mapeo, este dispatch sigue por el
+	// camino de hoy (espera la cuenta exacta).
+	static const uint64_t cap = [] {
+		const char* env = std::getenv("KYTY_BDA_SRT_MAX_KB");
+		const auto  kb  = env != nullptr ? std::strtoull(env, nullptr, 10) : 262144ull;
+		return (kb == 0 ? 262144ull : kb) * 1024ull;
+	}();
+	const uint64_t run = runtime.range_mapped != nullptr ? runtime.range_mapped(base, cap + unit) : cap + unit;
+	if (runtime.range_mapped == nullptr || run > cap || run < unit) {
+		g_bda_stats.wait_residency.fetch_add(1, std::memory_order_relaxed);
+		uint64_t exact = 0;
+		if (!exact_count(exact)) {
+			BdaSrtLog(shader_hash);
+			return false; // diferido: el camino de hoy
+		}
+		value.dwords[2] = static_cast<uint32_t>(exact);
+		BdaSrtLog(shader_hash);
+		return true;
+	}
+	value.dwords[2] = static_cast<uint32_t>(std::min<uint64_t>(run / unit, UINT32_MAX));
+	g_bda_stats.gpu.fetch_add(1, std::memory_order_relaxed);
+	if (BdaVerifyOn()) {
+		uint64_t exact = 0;
+		if (!exact_count(exact)) {
+			BdaSrtLog(shader_hash);
+			return false; // la verificacion espera como el camino de hoy
+		}
+		if (exact <= value.dwords[2]) {
+			g_bda_stats.verify_ok.fetch_add(1, std::memory_order_relaxed);
+		} else {
+			g_bda_stats.verify_fail.fetch_add(1, std::memory_order_relaxed);
+			std::fprintf(stderr, "[bda-verify] %016llx buffer %u FALLO: cuenta exacta %llu > cota %u (base 0x%llx)\n",
+			             static_cast<unsigned long long>(shader_hash), buffer,
+			             static_cast<unsigned long long>(exact), value.dwords[2],
+			             static_cast<unsigned long long>(base));
+			Gpu380bFallback(shader_hash, "KYTY_BDA_VERIFY: cuenta exacta por encima de la cota");
+			value.dwords[2] = static_cast<uint32_t>(exact);
+		}
+	}
+	BdaSrtLog(shader_hash);
+	return true;
 }
 
 void NoteGpuSizedBuffer(uint64_t shader_hash) {
@@ -2958,6 +3117,11 @@ bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRuntime& run
 							                                 gpu_records_add_flat, gpu_records_add,
 							                                 value.dwords[1], value.dwords[2],
 							                                 runtime, snapshot);
+							if (!BdaSrtResidency(program.shader_hash, i, gpu_records_flat,
+							                     gpu_records_add_flat, gpu_records_add, value, runtime,
+							                     snapshot)) {
+								return false;
+							}
 						}
 						t_gpu_sized_snapshot = true;
 						NoteGpuSizedBuffer(program.shader_hash);
