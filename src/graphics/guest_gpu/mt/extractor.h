@@ -7,7 +7,7 @@
 //  1. Caminos especiales, SOLO con registros y modos (antes de componer nada): F::EspecialRegistros.
 //  2. Topologia y reinicio (topologiaDraw.h; el reinicio con indice propio lee la memoria del juego: corte).
 //  3. Destinos de color (DecodificaRenderColorTarget) y profundidad (DecodificaRenderDepthTargetMt), pixel shader activo,
-//     draw sin destinos ni PS: vacia.
+//     draw sin destinos ni PS: vacia; grupo 2 por destino (pase de flip, particulas RT): F::EspecialDestinos.
 //  4. Programas (PrepareProgramIntoMt + FindProgramMt, en el orden de GetGraphicsPrograms) y lo que solo se sabe con el
 //     programa (mesh, escrituras de shader, GDS, BDA, rect-list sin salidas): F::EspecialProgramas.
 //  5. Texturas (ResolveTextureDescT) y V# (DecodificaBufer + FullyCommittedMt) por etapa, rangos de vertices
@@ -23,6 +23,8 @@
 //   bool Topologia(const Entrada&, Topo&, bool& reinicio, bool& lee_indices);   // false: sin topologia (vacia)
 //   bool SlotColor(uint32_t slot); bool DecodificaColor(Color&, uint32_t slice, uint32_t slot);
 //   bool DecodificaProf(Prof&, bool& corte); bool PsActivo();
+//   Trad::Motivo EspecialDestinos(const Entrada&, Plan<F>&);   // grupo 2 por destino (flip, particulas RT); pone
+//                                                               // plan.epoca_flips
 //   Trad::Motivo BuscaProgramas(const Color*, uint32_t, bool ps_activo, Programas&);
 //   Trad::Motivo EspecialProgramas(const Entrada&, const Programas&, bool ps_activo, Topo);
 //   uint32_t NumTexturas(const Programas&, uint32_t etapa); bool DescTextura(const Programas&, uint32_t, uint32_t, DescTex&,
@@ -93,6 +95,7 @@ struct Plan {
 	typename F::Clave                                      clave {};
 	Emision                                                emision {};
 	bool                                                   alpha_to_mask = false; // gancho ShaderAlphaToMaskNoteDraw
+	uint64_t epoca_flips = 0; // (mt/flips.h) la leida al decidir el pase de flip: la M descarta la draw si cambio
 	// Orden de Necesidades::imagenes: colores [0, num_colores), profundidad (si con_prof), texturas VS, texturas PS.
 	// Orden de Necesidades::buferes: V# no nulos VS, PS, vertices, indices (el de las M del camino de siempre).
 	void Limpia() {
@@ -128,6 +131,7 @@ template <class F, class Ctx>
 	if (corte_formato) return corta(Motivo::FormatoSinPublicar);
 	p.ps_activo = f.PsActivo();
 	if (p.num_colores == 0 && !p.con_prof && !p.ps_activo) return corta(Motivo::DrawVacia);
+	if (const Motivo m = f.EspecialDestinos(e, p); m != Motivo::Ninguno) return corta(m);
 	// 4. Programas (RefreshShaders) y lo que depende de ellos.
 	if (const Motivo m = f.BuscaProgramas(p.colores.data(), p.num_colores, p.ps_activo, p.prog); m != Motivo::Ninguno)
 		return corta(m);

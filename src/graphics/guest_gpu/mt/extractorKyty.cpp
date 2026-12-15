@@ -4,6 +4,7 @@
 // DepthToColorCopy, renderDraw.cpp ResolveColorTargets, pipelineCache.cpp GetGraphicsPrograms) sin sus M.
 // Nadie lo llama todavia (y no esta en el glob de CMake: graphics/guest_gpu/mt/*.cpp): con KYTY_MT=0 nada cambia.
 #include "graphics/guest_gpu/mt/extractorKyty.h"
+#include "graphics/guest_gpu/mt/flips.h"
 
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -31,12 +32,40 @@
 #endif
 
 #include <algorithm>
+#include <cstdlib>
 #include <array>
 #include <span>
 
 namespace Libs::Graphics::Mt::ExtractorKyty {
 
 using Trad::Motivo;
+
+namespace {
+// FrameGen BeforeSceneDraw: sus dos variables de entorno, leidas igual (frame-gen.cpp, RtParticles).
+const std::vector<uint64_t>& VsFijados() {
+	static const std::vector<uint64_t> pinned = [] {
+		std::vector<uint64_t> out;
+		if (const char* v = std::getenv("KYTY_RT_PARTICLES_VS"); v != nullptr)
+			for (const char* at = v; *at != '\0';) {
+				char*                    end = nullptr;
+				const unsigned long long h   = std::strtoull(at, &end, 16);
+				if (end == at) break;
+				if (h != 0) out.push_back(h);
+				if (*end != ',' && *end != ';') break;
+				at = end + 1;
+			}
+		return out;
+	}();
+	return pinned;
+}
+bool AnyDepth() {
+	static const bool any_depth = [] {
+		const char* v = std::getenv("KYTY_RT_PARTICLES_ANYDEPTH");
+		return v != nullptr && *v == '1';
+	}();
+	return any_depth;
+}
+} // namespace
 
 Modos CapturaModos(const RenderExecutor& ex) {
 	Modos m;
@@ -45,14 +74,17 @@ Modos CapturaModos(const RenderExecutor& ex) {
 	// (XprCapture::g_state es thread_local del hilo de render: por eso aqui. Enabled sin mirar capture_this: conservador.)
 	m.captura = FrameCapture::Active() || XprCapture::Enabled() || XprCapture::g_state.pending != nullptr ||
 	            Kyty::Niebla2::Mode() != 0;
-	// Grupo 2. FrameGen::Capturing: NoteDraw/FlipSlot (composicion, BeforeFlipDraw, UpscaleComposite) y AfterDraw dependen
-	// de que imagenes son el flip, que solo sabe la M: corte mientras capture (docs §19, refinamiento pendiente).
-	m.pase_nativo = FrameGen::Capturing() || FrameGen::RtParticlesWanted() || FrameGen::ParticleNativeWanted() ||
-	                RnEscena::Modo() >= 2;
-	m.efecto_draw = ex.MtModosXpr();
+	m.escena_rn        = RnEscena::Modo() >= 2;
+	m.rt_particulas    = FrameGen::RtParticlesWanted();
+	m.rt_part_censo    = m.rt_particulas && FrameGen::RtParticlesDebug();
+	m.rt_part_fijados  = m.rt_particulas && !VsFijados().empty();
+	m.rt_part_anyprof  = AnyDepth();
+	m.particula_nativa = FrameGen::ParticleNativeWanted();
+	m.efecto_draw      = ex.MtModosXpr();
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
 	m.efecto_draw = m.efecto_draw || LocalVulkanRecording::PacketsEnabled(); // (record_draw)
 #endif
+	m.tabla = ex.MtTablaActiva();
 	return m;
 }
 
@@ -133,7 +165,7 @@ Motivo Fuente::EspecialRegistros(const Extractor::Entrada& e) const {
 	if (e.indirecta || e.gpu_args != 0) return Motivo::Indirecta;
 	if (e.run_directo) return Motivo::EfectoDraw;
 	if (modos.captura) return Motivo::Captura;
-	if (modos.pase_nativo) return Motivo::PaseNativo;
+	if (modos.escena_rn) return Motivo::PaseNativo;
 	if (modos.efecto_draw) return Motivo::EfectoDraw;
 	if (ResolveColorTargetsRegs(ctx, e.slice)) return Motivo::CopiaEspecial; // (PrepareDrawRenderState, lo primero)
 	return Motivo::Ninguno;
@@ -181,6 +213,33 @@ bool Fuente::PsActivo() const {
 	return ShaderAddressValid(regs.sh->GetPs().ps_regs.data_addr) && (has_color_output || side_effects);
 }
 
+// Grupo 2 por destino (ExecutePreparedDraw):
+//  - pase de flip (FlipSlot -> UpscaleComposite/BeforeFlipDraw; AfterDraw): destino de color que solapa un flip publicado;
+//  - particulas RT (BeforeSceneDraw): la condicion de "particula" de frame-gen.cpp con los registros, sin `taken` (una vez
+//    por fotograma: superconjunto); con el censo de depuracion, toda draw de color; con VS fijados: EspecialProgramas.
+Motivo Fuente::EspecialDestinos(const Extractor::Entrada& e, Extractor::Plan<Fuente>& p) const {
+	p.epoca_flips = Flips::Epoca();
+	for (uint32_t i = 0; i < p.num_colores; ++i) {
+		uint64_t   epoca = 0;
+		const auto& data = p.colores[i].desc.info.data;
+		if (Flips::Solapa(data.address, data.size, epoca)) return Motivo::PaseNativo;
+		if (epoca != p.epoca_flips) return Motivo::PaseNativo; // (cambio entre dos lecturas: no se sabe)
+	}
+	if (modos.rt_particulas && p.num_colores > 0) {
+		if (modos.rt_part_censo) return Motivo::PaseNativo;
+		if (!modos.rt_part_fijados) {
+			const auto& hw          = *regs.ctx;
+			const auto& bc          = hw.GetBlendControl(p.colores[0].target_slot);
+			const auto& dc          = hw.GetDepthControl();
+			const bool  depth_test  = p.con_prof && dc.z_enable;
+			const bool  depth_write = p.con_prof && dc.z_write_enable;
+			const bool  full_screen = !e.indirecta && e.gpu_args == 0 && e.cuenta <= 6 && e.instancias <= 1;
+			if (bc.enable && !depth_write && (depth_test || modos.rt_part_anyprof) && !full_screen) return Motivo::PaseNativo;
+		}
+	}
+	return Motivo::Ninguno;
+}
+
 // RefreshShaders + GetGraphicsPrograms con PrepareProgramIntoMt y FindProgramMt (mismo orden: pixel antes que vertex,
 // el mismo cursor de push data).
 Motivo Fuente::BuscaProgramas(const Color* colores, uint32_t num, bool ps_activo, Programas& out) const {
@@ -224,6 +283,12 @@ Motivo Fuente::EspecialProgramas(const Extractor::Entrada& e, const Programas& p
 	const auto* ps = ps_activo ? p.ps.stage.program : nullptr;
 	if (vs == nullptr || (ps_activo && ps == nullptr)) return Motivo::FalloPrograma;
 	if (vs->stage == ShaderType::Mesh) return Motivo::Malla;
+	// Grupo 2 por VS: ParticleNativeCapture y BeforeSceneDraw con KYTY_RT_PARTICLES_VS (lista fija: puro).
+	if (modos.particula_nativa && FrameGen::ParticleNativeVs(vs->shader_hash)) return Motivo::PaseNativo;
+	if (modos.rt_part_fijados) { // (superconjunto: sin mirar si hay destino de color)
+		const auto& fij = VsFijados();
+		if (std::find(fij.begin(), fij.end(), vs->shader_hash) != fij.end()) return Motivo::PaseNativo;
+	}
 	// DrawAuto: rect-list sin salidas del VS y con entradas del PS: saltada.
 	if (!e.indexada && t == vk::PrimitiveTopology::ePatchList && p.vs.buffers_num == 0 && vs->param_export_mask == 0 &&
 	    p.ps.input_num != 0)

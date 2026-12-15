@@ -358,11 +358,12 @@ public:
 	[[nodiscard]] bool ResolveTextureDescT(const ShaderRecompiler::IR::ImageResource&   resource,
 	                                       const ShaderRecompiler::IR::DescriptorValue& value, TextureCache::ImageDesc& desc,
 	                                       uint32_t& motivo) const;
-	// (mt paso 5-1b punto 3, hilo de render) Grupo 3 de ExecutePreparedDraw que el extractor no ve desde los registros:
-	// TableStore (m_table_xpr), NativeXprStore y NativeXprVerify. mt/extractorKyty.cpp corta la draw si es true.
-	[[nodiscard]] bool MtModosXpr() const noexcept {
-		return m_table_xpr != nullptr || m_native_xpr_store || m_native_xpr_verify.record != nullptr;
-	}
+	// (mt paso 5-1b punto 3, hilo de render) Peticiones de un solo uso para la draw siguiente que el extractor no ve desde
+	// los registros: NativeXprStore y NativeXprVerify (graban y comparan tras la draw: M). mt/extractorKyty.cpp corta.
+	[[nodiscard]] bool MtModosXpr() const noexcept { return m_native_xpr_store || m_native_xpr_verify.record != nullptr; }
+	// Modo tabla: TableStore corre tras cada draw del camino normal. Sin TableTry de esa draw (el orquestador no lo hace)
+	// no hay pareja pendiente y queda en StoreSinDraw::Note + NativeXprCaptureState: efecto en orden de la M (docs §19).
+	[[nodiscard]] bool MtTablaActiva() const noexcept { return m_table_xpr != nullptr; }
 	// Sampler `index` de `program` con las imagenes ya resueltas del draw (`images`, para el LOD bias / AF forzado).
 	[[nodiscard]] bool ResolveSamplerMt(const ShaderRecompiler::IR::CompiledShaderInfo& program, uint32_t index,
 	                                    const ShaderRecompiler::IR::DescriptorValue& value,

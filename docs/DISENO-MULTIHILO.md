@@ -327,11 +327,28 @@ id/vista/layout, no revisar sellos, sondeo que no corta ante fallo de pipeline.
   de la M no es el del acierto -> descarte.
 - PipelineCache::FindGraphicsMt (T, = FindGraphicsFast con su hash); SondeoKyty::PetPipeline lleva la clave de graficos.
   RenderExecutor::MtModosXpr (hilo de render). Plan de Kyty: ~16,5 KiB.
-- Limitaciones (cortes conservadores, a refinar en 5c): FrameGen::Capturing (cualquier reescalador) corta todo: FlipSlot/
-  AfterDraw dependen de que imagen es el flip (la M podria preguntar FlipSlot y descartar); con m_table_xpr (modo tabla,
-  build con grabacion) TableStore corre en cada draw: corta todo; texturas pedidas con exact=false, may_fail=true (la M
-  compara id y desc).
-- Sim `tests/ExtractorKytySim.cpp` (extractor real, dobles de caches con sus contratos, la CPU escribiendo, traductores
+- 3b (con reescalador/frame generation): FrameGen::Capturing por si solo NO corta. Los ganchos (ObservaDraw, NoteDraw,
+  AfterDraw) van diferidos en orden en la materializacion. Solo corta el grupo 2 por draw:
+  - pase de flip (FlipSlot -> UpscaleComposite/BeforeFlipDraw, AfterDraw): destino de color que solapa una imagen de flip
+    publicada en `mt/flips.h` (seqlock; el render publica junto a FrameGen::PrepareInputs en swapchain.cpp, solo con
+    KYTY_MT=1; las 8 ultimas direcciones registradas, superconjunto de g_flips). El plan lleva `epoca_flips`; la M
+    descarta si cambio (flip registrado entre traducir y materializar). FrameGen no cambia;
+  - particulas RT (BeforeSceneDraw): la condicion de particula de frame-gen.cpp con registros (mezcla del destino 0, sin
+    escritura de profundidad, con prueba o ANYDEPTH, no pantalla completa), sin `taken`; con KYTY_RT_PARTICLES_VS, por VS;
+    con el censo de depuracion, toda draw de color;
+  - ParticleNativeCapture: por VS (ParticleNativeVs, lista fija); escena RN (Modo >= 2): todo.
+- Modo tabla: TableStore tras cada draw. Analisis: la parte M (store de una pareja pendiente, `table.store`) solo existe
+  si TableTry pidio store para ESA draw; el orquestador no hace TableTry, asi que llega nulo. Lo que queda
+  (StoreSinDraw::Note: mapa de semillas bajo su mutex; NativeXprCaptureState: copia del estado, lee binding/serial de
+  los destinos, que pone la M de esa draw) es un efecto en orden: la M lo llama tras la draw con los registros de la
+  draw (la instantanea del traductor). Ya no corta (Modos::tabla informa). NativeXprStore/Verify (peticiones de un uso)
+  siguen cortando. Texturas: exact=false, may_fail=true (la M compara id y desc).
+- CMake: `graphics/guest_gpu/mt/*.cpp|h` en el glob (extractorKyty.cpp se compila; nadie lo llama). Con KYTY_MT=0 lo
+  unico nuevo que corre es la lectura de `Enganche::Activo()` (static) en cada flip con reescalador.
+- Sim 3b (reescalador activo: flips registrados durante la prueba, particulas RT en semillas impares, ParticleNative),
+  3 x 1 M draws, N=1 y N=1-8: 0 diferencias, secuencia de ganchos y composicion igual, 0 especiales sin cortar, 0 de mas,
+  0 M en T; ~22-29 % compuestas. Control nuevo detectado: draw de flip que no corta. TSan (3 x 60 000): limpio.
+- Sim `tests/ExtractorKytySim.cpp` (primera version: extractor real, dobles de caches con sus contratos, la CPU escribiendo, traductores
   a la vez que la materializacion en orden): 3 semillas x 1 M draws, N=1 y N=1-8: 0 diferencias frente a la composicion
   serial (destinos, programas, topologia, texturas, V#, vertices, indices, pipeline, emision, ganchos), 0 especiales sin
   cortar, 0 cortes especiales de mas, 0 M desde T (contadas); ~27-37 % compuestas, ~1 % descartes. TSan (3 x 60 000): sin

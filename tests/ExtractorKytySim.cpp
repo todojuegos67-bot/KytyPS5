@@ -20,6 +20,7 @@
 //   g++ -std=c++20 -O2 -pthread -I src tests/ExtractorKytySim.cpp -o /tmp/extsim && /tmp/extsim 1000000 3
 //   (TSan) g++ -std=c++20 -O1 -g -fsanitize=thread -pthread -I src tests/ExtractorKytySim.cpp -o /tmp/extsim_t && /tmp/extsim_t 40000 3
 #include "graphics/guest_gpu/mt/extractor.h"
+#include "graphics/guest_gpu/mt/flips.h"
 #include "graphics/guest_gpu/mt/mtTrad.h"
 
 #include <algorithm>
@@ -76,6 +77,7 @@ struct Regs {
 	int32_t  index_offset = 0;
 	uint32_t inst_offset  = 0;
 	bool     alpha = false;
+	bool     blend0 = false, zt = false, zw = false; // (particulas RT: mezcla del destino 0, prueba/escritura de profundidad)
 };
 
 // ---------------- el mundo (caches) ----------------
@@ -103,6 +105,16 @@ struct Mundo {
 	std::array<std::atomic<uint64_t>, KPIPE> pipe_key {};
 	std::array<std::atomic<uint32_t>, KPIPE> pipe_id {};
 	std::atomic<uint64_t>                 m_en_t {0};
+	Flips::Tabla                          flips;      // (codigo real: lo publicado para el extractor)
+	std::array<uint64_t, 4>               gflips {};  // (el doble de FrameGen::g_flips: solo el hilo de render)
+	uint32_t                              gflip_sig = 0;
+	bool                                  rt_particulas = false, particula_nativa = false;
+	// FrameGen::PrepareInputs (hilo de render): registra el flip; con KYTY_MT=1, Flips::Publica.
+	void RegistraFlip(uint64_t dir) {
+		if (std::find(gflips.begin(), gflips.end(), dir) == gflips.end()) gflips[gflip_sig++ % gflips.size()] = dir;
+		Flips::Publica(dir, PG, flips);
+	}
+	bool EsFlip(uint64_t dir) const { return std::find(gflips.begin(), gflips.end(), dir) != gflips.end(); }
 	uint32_t                              pipes = 0; // (solo el hilo de render)
 
 	void NotaM() {
@@ -230,7 +242,8 @@ struct CacheSim {
 };
 using Ctx = Trad::Ctx<CacheSim::HitB, CacheSim::Ticket>;
 
-enum class Error { Ninguno, EspecialNoCorta, MEnT, GanchoPerdido };
+enum class Error { Ninguno, EspecialNoCorta, MEnT, GanchoPerdido, FlipNoCorta };
+constexpr uint64_t FlipDir(uint32_t k) { return PG * (1 + 7 * (k % 3)); } // (las imagenes de flip del juego)
 
 // ---------------- el doble de la Fuente (solo T) ----------------
 struct FuenteSim {
@@ -286,6 +299,19 @@ struct FuenteSim {
 		return true;
 	}
 	bool   PsActivo() const { return r->ps_valido && (r->ps_salida || r->ps_lado); }
+	Motivo EspecialDestinos(const Extractor::Entrada& e, Extractor::Plan<FuenteSim>& p) const {
+		p.epoca_flips = Flips::Epoca(w->flips);
+		if (err != Error::FlipNoCorta)
+			for (uint32_t i = 0; i < p.num_colores; ++i) {
+				uint64_t ep = 0;
+				if (Flips::Solapa(p.colores[i].desc.addr, PG, ep, w->flips) || ep != p.epoca_flips) return Motivo::PaseNativo;
+			}
+		const bool full_screen = !e.indirecta && e.gpu_args == 0 && e.cuenta <= 6 && e.instancias <= 1;
+		if (w->rt_particulas && p.num_colores > 0 && r->blend0 && !(p.con_prof && r->zw) && (p.con_prof && r->zt) &&
+		    !full_screen)
+			return Motivo::PaseNativo;
+		return Motivo::Ninguno;
+	}
 	Motivo BuscaProgramas(const Color*, uint32_t, bool ps_activo, Programas& out) const {
 		const auto busca = [&](uint8_t k, uint32_t& id) {
 			if (err == Error::MEnT) return id = w->Get(k), Motivo::Ninguno; // (control: una M en T)
@@ -304,7 +330,8 @@ struct FuenteSim {
 			if (const Motivo m = busca(r->ps, out.ps); m != Motivo::Ninguno) return m;
 		return busca(r->vs, out.vs);
 	}
-	Motivo EspecialProgramas(const Extractor::Entrada& e, const Programas&, bool ps_activo, Topo t) const {
+	Motivo EspecialProgramas(const Extractor::Entrada& e, const Programas& pr, bool ps_activo, Topo t) const {
+		if (w->particula_nativa && pr.kvs < 2) return Motivo::PaseNativo; // (ParticleNativeVs: lista fija)
 		if (!e.indexada && t == 5 && r->nvb == 0 && r->rect_sin_salidas && ps_activo) return Motivo::DrawVacia;
 		if (r->escribe) return Motivo::EfectoDraw;
 		if (r->gds) return Motivo::MemoriaGpu;
@@ -526,6 +553,14 @@ Compuesta SerialCompone(Mundo& w, const Regs& r, const Extractor::Entrada& e, Re
 		m.buferes.push_back(ver);
 		c.idx = {x, ver};
 	}
+	// Grupo 2 (ExecutePreparedDraw): pase de flip (FlipSlot/BeforeFlipDraw/UpscaleComposite/AfterDraw), particulas RT
+	// (BeforeSceneDraw), ParticleNativeCapture: otro camino.
+	for (uint32_t i = 0; i < nc; ++i)
+		if (w.EsFlip(r.rt[col[i].slot].addr)) return especial();
+	if (w.rt_particulas && nc > 0 && r.blend0 && !(con_prof && r.zw) && (con_prof && r.zt) &&
+	    !(!e.indirecta && e.gpu_args == 0 && e.cuenta <= 6 && e.instancias <= 1))
+		return especial();
+	if (w.particula_nativa && r.vs < 2) return especial();
 	// CreateGraphicsPipeline: con las desc que dejo la M
 	c.pipe = m.pipe = w.CreatePipeline(ClaveDe(col.data(), nc, con_prof, prof.fmt, c.vs, c.ps, topo, reinicio, c.ps_activo));
 	// emision
@@ -643,6 +678,13 @@ void GeneraPlantilla(Gen& g, Regs& r, Extractor::Entrada& e) {
 	r.index_offset = static_cast<int32_t>(g.U(1000)) - 300;
 	r.inst_offset  = g.U(50);
 	r.alpha        = g.P(400);
+	r.blend0       = g.P(300);
+	r.zt           = g.P(600);
+	r.zw           = g.P(500);
+	if (g.P(150)) { // (destino que es una imagen de flip: la composicion y el HUD)
+		r.rt[0]   = {FlipDir(g.U(3)), static_cast<uint8_t>(1 + g.U(3))};
+		r.mascara = static_cast<uint8_t>(r.mascara | 1u);
+	}
 	e.indexada     = g.P(600);
 	e.dir_indices  = g.R(1).dir;
 	e.tipo_indice  = g.P(30) ? 2 + g.U(2) : g.U(2);
@@ -673,7 +715,8 @@ void Varia(Gen& g, Regs& r, Extractor::Entrada& e) {
 // ---------------- un caso: muchos trozos con N traductores, la CPU escribiendo ----------------
 struct Total {
 	uint64_t draws = 0, compuestas = 0, descartes = 0, cortes = 0, cortes_especial = 0, diferencias = 0,
-	         especial_sin_cortar = 0, especial_de_mas = 0, m_en_t = 0, ganchos_dif = 0, pipes = 0;
+	         especial_sin_cortar = 0, especial_de_mas = 0, m_en_t = 0, ganchos_dif = 0, pipes = 0, flips = 0,
+	         secuencia_dif = 0, descartes_flip = 0;
 	std::array<uint64_t, static_cast<size_t>(Motivo::Num)> por_motivo {};
 };
 
@@ -686,9 +729,12 @@ struct Resultado {
 	std::atomic<uint32_t>     listo {0};
 };
 
-void Caso(uint64_t semilla, uint64_t draws, bool varios, Error err, Total& t) {
+void Caso(uint64_t semilla, uint64_t draws, bool varios, Error err, Total& t, bool reescalador = true) {
 	Gen  g(semilla);
 	auto w = std::make_unique<Mundo>();
+	w->rt_particulas    = reescalador && (semilla & 1u) != 0;
+	w->particula_nativa = reescalador;
+	uint64_t seq_ref = 1, seq_mt = 1; // (la secuencia de ganchos y composicion, en orden)
 	for (uint32_t i = 0; i < NP; ++i) w->sin_mapa[i] = g.P(40);
 	for (uint32_t k = 0; k < KV; ++k) w->prog_reg[k] = !g.P(40), w->prog_gpu[k] = g.P(20);
 	std::vector<Regs>               plant_r(80);
@@ -784,9 +830,22 @@ void Caso(uint64_t semilla, uint64_t draws, bool varios, Error err, Total& t) {
 			// El hilo de render: alguna recompilacion, descarga de plan o publicacion entre draws.
 			if (gm.P(3)) w->prog_pub[gm.U(KV)].store(w->next_id.fetch_add(1), std::memory_order_release);
 			if (gm.P(3)) w->prog_desc[gm.U(KV)].store(1, std::memory_order_release);
+			if (reescalador && gm.P(4)) { // (flip del juego: FrameGen::PrepareInputs registra la imagen)
+				w->RegistraFlip(FlipDir(gm.U(3)));
+				++t.flips;
+			}
 			ResultadoM     m;
 			const Compuesta ref = SerialCompone(*w, regs[i], ent[i], m); // la M de la draw, una vez, en orden
 			++t.draws;
+			const auto hg = [](const Compuesta& c) { // ganchos (o la composicion/camino especial) de la draw
+				uint64_t h = c.especial ? 0xC0u : 0x6Au;
+				h = Mezcla(Mezcla(Mezcla(h, c.g.vs), c.g.ps), (c.g.ps_activo ? 2u : 0u) | (c.g.alpha ? 1u : 0u));
+				for (const uint64_t x: c.g.colores) h = Mezcla(h, x);
+				return Mezcla(h, c.g.prof);
+			};
+			seq_ref = Mezcla(seq_ref, hg(ref));
+			const Compuesta* emitida = &ref; // lo que la materializacion emite en esta posicion
+			Compuesta        desde_plan;
 			if (rr.corte != Motivo::Ninguno) {
 				++t.cortes;
 				++t.por_motivo[static_cast<size_t>(rr.corte)];
@@ -794,20 +853,32 @@ void Caso(uint64_t semilla, uint64_t draws, bool varios, Error err, Total& t) {
 					++t.cortes_especial;
 					if (!ref.especial) ++t.especial_de_mas;
 				}
+				seq_mt = Mezcla(seq_mt, hg(*emitida));
+				continue;
+			}
+			if (rr.plan.epoca_flips != Flips::Epoca(w->flips)) { // (un flip registrado desde la traduccion: descarte)
+				++t.descartes;
+				++t.descartes_flip;
+				seq_mt = Mezcla(seq_mt, hg(ref));
 				continue;
 			}
 			if (ref.especial) {
 				++t.especial_sin_cortar;
 				++t.diferencias;
+				Compuesta mal = ref; // (lo que se habria emitido: una draw normal donde iba la composicion)
+				mal.especial = false;
+				seq_mt = Mezcla(seq_mt, hg(mal));
 				continue;
 			}
 			if (rr.img != m.imagenes || rr.buf != m.buferes || rr.plan.prog.vs != m.vs ||
 			    (rr.plan.ps_activo && rr.plan.prog.ps != m.ps) || rr.pipe != m.pipe) {
 				++t.descartes; // (MaterializarAciertos: id distinto -> descarte; la draw queda como la serial)
+				seq_mt = Mezcla(seq_mt, hg(ref));
 				continue;
 			}
 			const Compuesta c = DesdePlan(*w, rr.plan, rr.img, rr.buf, rr.pipe);
 			++t.compuestas;
+			seq_mt = Mezcla(seq_mt, hg(c)); // (ganchos diferidos: ObservaDraw/NoteDraw en la materializacion, en orden)
 			if (!(c == ref)) {
 				++t.diferencias;
 				if (!(c.g == ref.g)) ++t.ganchos_dif;
@@ -816,6 +887,7 @@ void Caso(uint64_t semilla, uint64_t draws, bool varios, Error err, Total& t) {
 		while (hechos.load(std::memory_order_acquire) < hilos_max) std::this_thread::yield();
 	}
 	t.pipes = std::max<uint64_t>(t.pipes, w->pipes);
+	if (seq_ref != seq_mt) ++t.secuencia_dif;
 	parar.store(true, std::memory_order_release);
 	for (auto& th: trad) th.join();
 	cpu.join();
@@ -835,11 +907,14 @@ int main(int argc, char** argv) {
 			Caso(s * 1000003, draws, varios != 0, Error::Ninguno, t);
 			std::printf("semilla %" PRIu64 " N=%s: draws %" PRIu64 ", compuestas por el extractor %" PRIu64 ", descartes %" PRIu64
 			            ", cortes %" PRIu64 " (de camino especial %" PRIu64 "); diferencias %" PRIu64
-			            ", especiales sin cortar %" PRIu64 ", cortes especiales de mas %" PRIu64 ", M en T %" PRIu64 "\n",
+			            ", especiales sin cortar %" PRIu64 ", cortes especiales de mas %" PRIu64 ", M en T %" PRIu64
+			            "; reescalador: flips %" PRIu64 ", descartes por flip %" PRIu64 ", secuencia de ganchos %s\n",
 			            s, varios ? "1-8" : "1", t.draws, t.compuestas, t.descartes, t.cortes, t.cortes_especial,
-			            t.diferencias, t.especial_sin_cortar, t.especial_de_mas, t.m_en_t);
+			            t.diferencias, t.especial_sin_cortar, t.especial_de_mas, t.m_en_t, t.flips, t.descartes_flip,
+			            t.secuencia_dif ? "DISTINTA" : "igual");
 			for (size_t i = 0; i < t.por_motivo.size(); ++i) suma[i] += t.por_motivo[i];
-			ok = ok && t.diferencias == 0 && t.especial_de_mas == 0 && t.m_en_t == 0 && t.compuestas > draws / 20;
+			ok = ok && t.diferencias == 0 && t.especial_de_mas == 0 && t.m_en_t == 0 && t.secuencia_dif == 0 &&
+		     t.compuestas > draws / 20;
 		}
 	std::printf("cortes por motivo (todas las pasadas):");
 	for (size_t i = 1; i < suma.size(); ++i)
@@ -866,6 +941,14 @@ int main(int argc, char** argv) {
 		std::printf("control dato de gancho perdido: diferencias %" PRIu64 " (en ganchos %" PRIu64 ") -> %s\n", t.diferencias,
 		            t.ganchos_dif, t.ganchos_dif ? "detectado" : "NO DETECTADO");
 		ok = ok && t.ganchos_dif != 0;
+	}
+	{
+		Total t;
+		Caso(80, dc, true, Error::FlipNoCorta, t);
+		std::printf("control draw de flip que no corta: especiales sin cortar %" PRIu64 ", secuencia %s -> %s\n",
+		            t.especial_sin_cortar, t.secuencia_dif ? "DISTINTA" : "igual",
+		            t.especial_sin_cortar && t.secuencia_dif ? "detectado" : "NO DETECTADO");
+		ok = ok && t.especial_sin_cortar != 0 && t.secuencia_dif != 0;
 	}
 	std::printf("%s\n", ok ? "OK" : "FALLO");
 	return ok ? 0 : 1;

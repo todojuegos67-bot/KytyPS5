@@ -1,4 +1,6 @@
 #include "local/retardo-ab.h"
+#include "graphics/guest_gpu/mt/enganche.h" // (mt paso 5-1b 3b: Activo)
+#include "graphics/guest_gpu/mt/flips.h"    // (mt paso 5-1b 3b)
 #include <algorithm>
 #include <cstdlib>
 #include "local/port-live.h"
@@ -1721,6 +1723,8 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 	if (FrameGen::Capturing()) {
 		FrameGen::PrepareInputs(m_impl->window.graphic_ctx, m_impl->renderer.GetTextureCache(),
 		                        buffer, frame->fg, image_id, image);
+		// (mt paso 5-1b 3b, solo KYTY_MT=1) El flip que FrameGen acaba de registrar, para el extractor (mt/flips.h).
+		if (Mt::Enganche::Activo()) Mt::Flips::Publica(image.info.data.address, image.info.data.size);
 	}
 	FrameGen::ReflexGuestFlip(frame->fg); // 10-23: DLSS-G's Reflex markers at the guest frame boundary
 	return *frame;

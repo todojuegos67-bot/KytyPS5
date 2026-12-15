@@ -18,7 +18,10 @@
 //    profundidad y layout GENERAL (el layout se compara con MtVistaSigue), NoteTarget, SombraCaida, ShadowPoolTrace;
 //  - pipeline: CreateGraphicsPipeline (o TryCreate) comparado con el acierto de FindGraphicsMt;
 //  - ganchos diferidos en orden: ObservaDraw(Observacion(plan)) (FrameGen sin cambiar una linea) y
-//    ShaderAlphaToMaskNoteDraw si plan.alpha_to_mask; FrameGen::Capturing() corta (NoteDraw/FlipSlot/AfterDraw).
+//    ShaderAlphaToMaskNoteDraw si plan.alpha_to_mask; con FrameGen::Capturing: NoteDraw(destino 0), FlipSlot (da -1:
+//    el destino no es flip, mt/flips.h) y AfterDraw (vuelve sin hacer nada fuera del pase de flip), en orden;
+//  - descartar si Flips::Epoca() != plan.epoca_flips o si CapturaModos cambio desde el trozo;
+//  - modo tabla (Modos::tabla): TableStore(...) tras la draw, en orden, con los registros de la draw (instantanea).
 #include "graphics/guest_gpu/mt/extractor.h"
 #include "graphics/guest_gpu/mt/sondeoKyty.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
@@ -45,10 +48,18 @@ namespace Libs::Graphics::Mt::ExtractorKyty {
 // Lo que el extractor no puede leer desde un traductor (estado del hilo de render, thread_local o del ejecutor): una
 // instantanea por trozo, tomada en el hilo de render (CapturaModos) antes de repartir.
 struct Modos {
-	bool salta_shader     = false; // KYTY_PAINT activo o algun PS saltado (SkipShader)
-	bool captura          = false; // FrameCapture::Active, XprCapture (activa o pendiente), niebla2 (diagnostico)
-	bool pase_nativo      = false; // FrameGen::Capturing / RtParticlesWanted / ParticleNativeWanted, escena RN
-	bool efecto_draw      = false; // paquetes de grabacion local, TableStore / NativeXpr (RenderExecutor::MtModosXpr)
+	bool salta_shader = false; // KYTY_PAINT activo o algun PS saltado (SkipShader)
+	bool captura      = false; // FrameCapture::Active, XprCapture (activa o pendiente), niebla2 (diagnostico)
+	bool escena_rn    = false; // RnEscena::Modo() >= 2 (escena nativa: graba su propia receta por draw)
+	bool efecto_draw  = false; // paquetes de grabacion local; NativeXprStore / NativeXprVerify pedidos
+	// Grupo 2 por draw (FrameGen::Capturing por si solo NO corta: los ganchos se difieren en orden).
+	bool rt_particulas   = false; // FrameGen::RtParticlesWanted (BeforeSceneDraw)
+	bool rt_part_censo   = false; // FrameGen::RtParticlesDebug (censo de toda draw de color conocida: corta las de color)
+	bool rt_part_fijados = false; // KYTY_RT_PARTICLES_VS: la particula es por VS
+	bool rt_part_anyprof = false; // KYTY_RT_PARTICLES_ANYDEPTH=1
+	bool particula_nativa = false; // FrameGen::ParticleNativeWanted (ParticleNativeCapture, por VS)
+	// Informativo para la M (no corta): modo tabla; TableStore va como efecto en orden tras la draw.
+	bool tabla = false;
 };
 // Hilo de render.
 [[nodiscard]] Modos CapturaModos(const RenderExecutor& ex);
@@ -87,6 +98,7 @@ struct Fuente {
 	[[nodiscard]] bool         DecodificaColor(Color& c, uint32_t slice, uint32_t slot) const;
 	[[nodiscard]] bool         DecodificaProf(Prof& p, bool& corte) const;
 	[[nodiscard]] bool         PsActivo() const;
+	[[nodiscard]] Trad::Motivo EspecialDestinos(const Extractor::Entrada& e, Extractor::Plan<Fuente>& p) const;
 	[[nodiscard]] Trad::Motivo BuscaProgramas(const Color* colores, uint32_t num, bool ps_activo, Programas& out) const;
 	[[nodiscard]] Trad::Motivo EspecialProgramas(const Extractor::Entrada& e, const Programas& p, bool ps_activo,
 	                                             Topo t) const;
