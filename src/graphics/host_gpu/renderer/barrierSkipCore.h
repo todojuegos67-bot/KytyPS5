@@ -179,6 +179,13 @@ struct LayerState {
 		pending_seq = seq;
 		return true;
 	}
+	// The sink's rule for a skippable barrier outside rendering (a guest CS_PARTIAL_FLUSH, or with
+	// KYTY_EMU_BARRIER_SKIP the emulator's own barrier around a direct dispatch): held only when nothing
+	// but held skippable barriers is pending (`any_pending`: the layer's pending barrier of any kind).
+	[[nodiscard]] bool TryHold(bool any_pending, uint32_t tag, uint64_t seq, bool rendering) {
+		if (any_pending && !pending) return false;
+		return HoldFlush(tag, seq, rendering);
+	}
 	// An action command; tag 0 = not a judged dispatch of a renderer thread. Returns true when the
 	// held flush must be recorded before it (then Full() is applied by the caller's record).
 	[[nodiscard]] bool BeforeAction(uint32_t tag, uint64_t seq, bool independent) {

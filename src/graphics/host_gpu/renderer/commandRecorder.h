@@ -332,6 +332,30 @@ public:
 			SetBarrierSite(nullptr);
 		});
 	}
+	// KYTY_EMU_BARRIER_SKIP (barrierSkip.h): the emulator's barrier around a judged direct dispatch, as
+	// one full memory barrier (a superset of ShaderWriteHazardBarrier and ShaderAccessBarrier) the layer
+	// may hold like a guest CS_PARTIAL_FLUSH (barrierSink.cpp); `mark` from BarrierSkip::NoteEmuBarrier.
+	void emuDispatchBarrier(BarrierSkip::Mark mark, std::source_location site = std::source_location::current()) const {
+		GpuTiming::Note(GpuTiming::GapBarrier);
+		BarrierReason::NoteSite(site, BarrierReason::SiteBarrier); // KYTY_BARRIER_REASON_STATS
+		vk::MemoryBarrier2 barrier {};
+		barrier.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+		barrier.srcAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+		barrier.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+		barrier.dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+		Run([=](vk::CommandBuffer command) {
+			vk::DependencyInfo copy {};
+			copy.memoryBarrierCount = 1;
+			copy.pMemoryBarriers    = &barrier;
+			SetBarrierSite(&site);
+			SetCommandGuestBarrier(true); // the sink's skippable-barrier path (a tagged mark)
+			BarrierSkip::SetCommandFlush(mark);
+			command.pipelineBarrier2(copy);
+			BarrierSkip::SetCommandFlush({});
+			SetCommandGuestBarrier(false);
+			SetBarrierSite(nullptr);
+		});
+	}
 	void copyBuffer(vk::Buffer source, vk::Buffer destination, uint32_t count,
 	                const vk::BufferCopy* regions, std::source_location site = std::source_location::current()) const {
 		uint64_t bytes = 0;
