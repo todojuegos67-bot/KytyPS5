@@ -11,6 +11,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/drawPipe.h"
+#include "graphics/host_gpu/renderer/cache/texOffload.h"
 #include "graphics/host_gpu/ringNative.h"
 #include "kernel/guestWait.h"
 #include "kernel/pthread.h"
@@ -206,7 +207,12 @@ static void ResyncGpuRangeProtection(uint64_t vaddr, uint64_t size) {
 	GetGpuResources().ResyncHostProtection(vaddr, size);
 }
 
+static void TexOffloadTouch(uint64_t vaddr, uint64_t size, bool write);
+
 static void ForgetGpuProtectionFaults(uint64_t vaddr, uint64_t size) {
+	// [tex-offload]: a guest protection change replaces the host protection of the range (a page left
+	// readable would show dropped bytes): its textures come back first.
+	TexOffloadTouch(vaddr, size, true);
 	if (g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size)) {
 		g_gpu_resources->ForgetProtectionFaults(vaddr, size);
 	}
@@ -1575,7 +1581,78 @@ GuestRamCensus GetGuestRamCensus() {
 	return c;
 }
 
+static thread_local bool t_gpu_read_delegate = false;
+
+// [tex-offload] (KYTY_TEX_OFFLOAD, cache/texOffload.h): una lectura o escritura del emulador sobre el respaldo de
+// una textura soltada la trae de vuelta de la GPU antes (los bytes del respaldo de esas paginas no valen).
+static void TexOffloadTouch(uint64_t vaddr, uint64_t size, bool write) {
+	if (Graphics::TexOffload::t_restoring || !Graphics::TexOffload::Overlaps(vaddr, size)) {
+		return;
+	}
+	if (Graphics::TexOffload::t_helper || t_gpu_read_delegate || g_gpu_resources == nullptr) {
+		Graphics::TexOffload::NoteHelperMiss(vaddr, size);
+		return;
+	}
+	g_gpu_resources->TexOffloadRestore(vaddr, size,
+	                                   write ? Graphics::TexOffload::Kind::EmuWrite : Graphics::TexOffload::Kind::EmuRead);
+}
+
+bool HandleTexOffloadFault(uint64_t fault_vaddr) noexcept {
+	const uint64_t page = fault_vaddr & ~uint64_t {0xfff};
+	if (g_gpu_resources == nullptr || !Graphics::TexOffload::Overlaps(page, 0x1000)) {
+		return false;
+	}
+	if (Graphics::TexOffload::t_helper || t_gpu_read_delegate) {
+		Graphics::TexOffload::NoteHelperMiss(page, 0x1000);
+		return false;
+	}
+	g_gpu_resources->TexOffloadRestore(page, 0x1000, Graphics::TexOffload::Kind::CpuFault);
+	// Devuelta: el acceso se repite (la pagina ya tiene sus bytes). Si no se pudo, el fallo sigue su camino.
+	return !Graphics::TexOffload::Overlaps(page, 0x1000);
+}
+
+bool TexOffloadBackingOk(uint64_t vaddr, uint64_t size) {
+	if (g_guest_address_space == nullptr || g_guest_address_space->FindBacking(vaddr, size) == nullptr) {
+		return false;
+	}
+	// Memoria directa con otro mapeo virtual: el juego podria leerla por la otra direccion sin fallar aqui.
+	return FindDirectMemoryAliases(vaddr, size).size() <= 1;
+}
+
+bool TexOffloadDiscard(uint64_t vaddr, uint64_t size) {
+	if (g_guest_address_space == nullptr || size == 0) {
+		return false;
+	}
+	auto* backing = const_cast<uint8_t*>(g_guest_address_space->FindBacking(vaddr, size));
+	if (backing == nullptr || (reinterpret_cast<uint64_t>(backing) & 0xfffu) != 0) {
+		return false;
+	}
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	// DiscardVirtualMemory (8.1+, buscada en tiempo de ejecucion) o MEM_RESET: el contenido deja de importar y no
+	// va al archivo de paginacion; fuera del working set de las dos vistas (respaldo y juego) se libera ya.
+	using DiscardFn         = DWORD(WINAPI*)(PVOID, SIZE_T);
+	static const auto discard = reinterpret_cast<DiscardFn>(
+	    reinterpret_cast<void*>(GetProcAddress(GetModuleHandleA("kernel32.dll"), "DiscardVirtualMemory")));
+	bool done = discard != nullptr && discard(backing, size) == ERROR_SUCCESS;
+	if (!done) {
+		done = VirtualAlloc(backing, size, MEM_RESET, PAGE_READWRITE) != nullptr;
+	}
+	if (done) {
+		(void)VirtualUnlock(backing, size);                       // (falla "no bloqueada": sale del working set)
+		(void)VirtualUnlock(reinterpret_cast<void*>(vaddr), size); // (vista del juego, sin acceso: puede fallar)
+	}
+	return done;
+#elif defined(__APPLE__)
+	(void)vaddr;
+	return false;
+#else
+	(void)vaddr;
+	return madvise(backing, size, MADV_REMOVE) == 0;
+#endif
+}
+
 bool TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size) {
+	TexOffloadTouch(vaddr, size, true);
 	Graphics::DrainProtectionHelper(Graphics::ProtectDrainReason::GuestWrite);
 	return g_guest_address_space != nullptr &&
 	       g_guest_address_space->TryWriteBacking(vaddr, data, size);
@@ -1591,6 +1668,7 @@ static void DrawPipeDrainForGpuState() {
 }
 
 bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
+	TexOffloadTouch(vaddr, size, false);
 	return g_guest_address_space != nullptr &&
 	       g_guest_address_space->TryReadBacking(vaddr, data, size);
 }
@@ -1645,8 +1723,6 @@ uint32_t PeekGpuDword(uint64_t vaddr) {
 	return GetGpuResources().GetBufferCache().PeekDword(vaddr);
 }
 
-static thread_local bool t_gpu_read_delegate = false;
-
 bool IsGpuBufferWritten(uint64_t vaddr, uint64_t size) {
 	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size)) {
 		return false;
@@ -1699,6 +1775,7 @@ static bool MaybeGpuDirtyForClean(uint64_t vaddr, uint64_t size) {
 }
 
 const uint8_t* FindBacking(uint64_t vaddr, uint64_t size) {
+	TexOffloadTouch(vaddr, size, false);
 	return g_guest_address_space != nullptr ? g_guest_address_space->FindBacking(vaddr, size) : nullptr;
 }
 
@@ -1706,6 +1783,7 @@ const uint8_t* FindGpuCleanBacking(uint64_t vaddr, uint64_t size) {
 	if (g_guest_address_space == nullptr || MaybeGpuDirtyForClean(vaddr, size)) {
 		return nullptr;
 	}
+	TexOffloadTouch(vaddr, size, false);
 	return g_guest_address_space->FindBacking(vaddr, size);
 }
 
@@ -1979,6 +2057,7 @@ static bool IsInPrtAperture(uint64_t address, uint64_t size = 1) {
 }
 
 bool TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size) {
+	TexOffloadTouch(vaddr, size, false);
 	return g_guest_address_space->TryReadSparseBacking(vaddr, data, size);
 }
 

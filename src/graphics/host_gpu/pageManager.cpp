@@ -1864,6 +1864,14 @@ void PageManager::UpdatePageWatchers(uint64_t vaddr, uint64_t size) {
 template void PageManager::UpdatePageWatchers<true>(uint64_t, uint64_t);
 template void PageManager::UpdatePageWatchers<false>(uint64_t, uint64_t);
 
+template <bool track>
+void PageManager::UpdateAccessWatchers(uint64_t vaddr, uint64_t size) {
+	m_impl->UpdatePageWatchers<track, true>(vaddr, size);
+}
+
+template void PageManager::UpdateAccessWatchers<true>(uint64_t, uint64_t);
+template void PageManager::UpdateAccessWatchers<false>(uint64_t, uint64_t);
+
 bool PageManager::IsReadWatched(uint64_t vaddr) const noexcept {
 	const auto* region = m_impl->FindRegion(vaddr);
 	if (region == nullptr) {

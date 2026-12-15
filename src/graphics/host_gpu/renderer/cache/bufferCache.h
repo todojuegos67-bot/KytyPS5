@@ -191,6 +191,10 @@ public:
 	// Whether an asynchronous download of bytes in the range is still in flight: those bytes are
 	// no longer GPU-dirty, but guest memory holds them only once the download is published.
 	[[nodiscard]] bool              HasPendingDownload(uint64_t vaddr, uint64_t size);
+	// [tex-offload] (texOffload.h), GPU thread: 1 the GPU reads guest memory directly over the range (shared
+	// buffer, host zone, placed ring memory), 2 a buffer is registered there or holds GPU-written or downloading
+	// bytes, 0 none.
+	[[nodiscard]] int               TexOffloadConflict(uint64_t vaddr, uint64_t size);
 	// GPU thread: waits until no download of bytes in the range is in flight (published).
 	void                            WaitDownloadsLanded(uint64_t vaddr, uint64_t size);
 	// GPU thread, before it reads guest bytes on the host (indirect arguments, COND_EXEC): shared

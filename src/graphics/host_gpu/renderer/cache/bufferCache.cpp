@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/cache/texOffload.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/bufCensus.h"
 #include "graphics/host_gpu/ringNative.h"
@@ -5668,6 +5669,7 @@ private:
 	UploadWorker() {
 		std::thread([this] {
 			Profiler::SetThreadName("UploadWorker");
+			TexOffload::t_helper = true; // [tex-offload]
 			uint64_t tail = 0;
 			for (;;) {
 				uint64_t head = m_head.load(std::memory_order_acquire);
@@ -5743,6 +5745,7 @@ static void ReadGuestForUploadParallel(uint64_t buffer_address, uint8_t* mapped,
 		failed[i].store(false, std::memory_order_relaxed);
 	}
 	const auto work = [&] {
+		const TexOffload::HelperScope helper_; // [tex-offload] (the caller restored the ranges before)
 		for (;;) {
 			const auto index = next.fetch_add(1, std::memory_order_relaxed);
 			if (index >= jobs.size()) {
@@ -5796,6 +5799,13 @@ vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> c
                                      uint64_t total_size) {
 	if (copies.empty()) {
 		return nullptr;
+	}
+	// [tex-offload]: textures dropped from RAM under the copies come back here, on this thread, before any
+	// worker or recorded read touches their bytes.
+	if (TexOffload::Enabled()) {
+		for (const auto& copy: copies) {
+			m_texture_cache.OffloadRestoreRange(buffer.CpuAddress() + copy.dstOffset, copy.size, TexOffload::Kind::EmuRead);
+		}
 	}
 	Profiler::Add(Profiler::Counter::UploadBytes, static_cast<int64_t>(total_size));
 	if (BufCensus::Enabled()) {
@@ -5883,6 +5893,11 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
                                                        BufferId id, bool needs_device_address) {
 	const CpuCost::Phase cpu_phase_("ObtainBuffer");
 	QueueShare::NoteBuffer(vaddr, size, is_written); // KYTY_QUEUE_STATS, [queue-share]
+	// [tex-offload]: a buffer over a texture that lives only in VRAM: the texture's bytes back in RAM first
+	// (before any lock of this cache: the restore may submit and wait).
+	if (TexOffload::Overlaps(vaddr, size)) {
+		m_texture_cache.OffloadRestoreRange(vaddr, size, is_written ? TexOffload::Kind::GpuWrite : TexOffload::Kind::EmuRead);
+	}
 	auto& command = m_scheduler.Current();
 	if (command.IsInvalid() || !GuestRange {vaddr, size}.Valid()) {
 		EXIT("BufferCache: buffer request requires a recording command buffer\n");
@@ -7736,10 +7751,30 @@ void BufferCache::MarkGpuWritten(uint64_t vaddr, uint64_t size, bool tracked) {
 	WatchGpuWriteDiag(vaddr, size, false);
 }
 
+int BufferCache::TexOffloadConflict(uint64_t vaddr, uint64_t size) {
+	// The GPU reads or writes guest memory itself there (shared buffers, host zones, placed ring memory).
+	if (IsShared(vaddr, size) || Graphics::RingNative::Find(vaddr, size, nullptr)) {
+		return 1;
+	}
+	for (const auto& zone: m_host_zones) {
+		if (!zone.failed && zone.size != 0 && vaddr < zone.begin + zone.size && zone.begin < vaddr + size) {
+			return 1;
+		}
+	}
+	// A buffer over the range: its syncs, GPU writes and downloads would run under this cache's locks.
+	if (IsRegionRegistered(vaddr, size) || HasGpuDirtyBytes(vaddr, size) || HasPendingDownload(vaddr, size)) {
+		return 2;
+	}
+	return 0;
+}
+
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, uint64_t size) {
 	const ObtainPath path_("ObtainBufferForImage");
 	if (!GuestRange {vaddr, size}.Valid()) {
 		EXIT("BufferCache: invalid image source\n");
+	}
+	if (TexOffload::Overlaps(vaddr, size)) { // [tex-offload]
+		m_texture_cache.OffloadRestoreRange(vaddr, size, TexOffload::Kind::EmuRead);
 	}
 	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
 	if (owner != nullptr && *owner) {
@@ -9267,6 +9302,7 @@ private:
 	ReadbackSubmitWorker() {
 		std::thread([this] {
 			Profiler::SetThreadName("ReadbackSubmit");
+			TexOffload::t_helper = true; // [tex-offload]
 			static const uint32_t spins = [] {
 				const char* value = std::getenv("KYTY_READBACK_SUBMIT_SPIN");
 				return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 2000u;

@@ -13,6 +13,7 @@
 #include "libs/errno.h"
 #include "libs/libs.h"
 #include "loader/symbolDatabase.h"
+#include "graphics/host_gpu/renderer/cache/texOffload.h"
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #define WIN32_LEAN_AND_MEAN
@@ -1807,6 +1808,45 @@ static void AmmDiagDone(uint64_t token) {
 	}
 }
 
+// [tex-offload] (KYTY_TEX_OFFLOAD, graphics/host_gpu/renderer/cache/texOffload.h): una textura no se suelta
+// mientras un mapa AMM encolado (aun sin ejecutar: [amm-queued]) o una lectura APR en curso toca su rango; se
+// reintenta cuando el lote AMM termino (AmmDiagDone lo saca de la cola) o la lectura acabo.
+static std::vector<std::pair<uint64_t, uint64_t>> g_apr_inflight;
+static bool TexOffloadBusyImpl(uint64_t vaddr, uint64_t size, int* why) {
+	const auto hit = [vaddr, size](uint64_t va, uint64_t sz) { return va < vaddr + size && vaddr < va + sz; };
+	std::scoped_lock lock(g_amm_diag_mutex);
+	for (const auto& queued: g_amm_queued) {
+		for (const auto& [va, sz]: queued.ranges) {
+			if (hit(va, sz)) {
+				*why = 1;
+				return true;
+			}
+		}
+	}
+	for (const auto& [va, sz]: g_apr_inflight) {
+		if (hit(va, sz)) {
+			*why = 2;
+			return true;
+		}
+	}
+	return false;
+}
+struct AprInflightScope {
+	std::pair<uint64_t, uint64_t> range;
+	AprInflightScope(uint64_t va, uint64_t sz): range(va, sz) {
+		std::scoped_lock lock(g_amm_diag_mutex);
+		g_apr_inflight.push_back(range);
+	}
+	~AprInflightScope() {
+		std::scoped_lock lock(g_amm_diag_mutex);
+		if (auto it = std::find(g_apr_inflight.begin(), g_apr_inflight.end(), range); it != g_apr_inflight.end()) {
+			g_apr_inflight.erase(it);
+		}
+	}
+	AprInflightScope(const AprInflightScope&)            = delete;
+	AprInflightScope& operator=(const AprInflightScope&) = delete;
+};
+
 // This thread's total time in batch waits (address and counter), for the [amm-batch] report.
 static thread_local uint64_t t_wait_total_us = 0;
 static thread_local uint64_t t_wait_begin_us = 0;
@@ -2619,6 +2659,7 @@ static int ReadHostFileToGuest(const std::string& host_path, uint64_t file_offse
 	// lands as zeros (seen as PAGE_READONLY + ERROR_NOACCESS). Reading into a host chunk and
 	// copying takes the tracked-page fault like any CPU write, so the tracker unprotects the
 	// page and marks it dirty, and the bytes land.
+	const AprInflightScope apr_inflight(destination, readable); // [tex-offload]
 	LibKernel::Memory::InvalidateMemory(destination, readable);
 	thread_local std::vector<uint8_t> chunk;
 	if (chunk.size() < APR_HOST_READ_CHUNK_SIZE) {
@@ -3848,5 +3889,10 @@ LIB_DEFINE(InitAmpr_1) {
 }
 
 } // namespace LibAmpr
+
+bool TexOffloadAmprBusy(uint64_t vaddr, uint64_t size, int* why) {
+	int dummy = 0;
+	return LibAmpr::Ampr::TexOffloadBusyImpl(vaddr, size, why != nullptr ? why : &dummy);
+}
 
 } // namespace Libs

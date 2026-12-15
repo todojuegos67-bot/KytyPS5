@@ -1,0 +1,103 @@
+#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_TEXOFFLOAD_H_
+#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_TEXOFFLOAD_H_
+
+// KYTY_TEX_OFFLOAD=1 ([tex-offload], apagado por defecto): las texturas viven solo en la VRAM.
+// Portado del ram15 de Demon's Souls (KYTY_NATIVE_TEXTURE_OFFLOAD / KYTY_TEXNATIVO: NativeOffloadDrop /
+// NativeOffloadWrite / NativeOffloadOpen y TextureOffload::OnFault), rehecho sobre las estructuras de este
+// arbol (PageManager, TextureCache, BufferCache, GuestBackingStore):
+//  1. Comprobacion: una imagen quieta (sin escrituras de CPU ni de GPU en 60 fotogramas) se descarga de la GPU a
+//     un bufer puesto a cero y se compara byte a byte con la RAM del juego. Solo si coincide entera, la
+//     re-descarga posterior devolvera exactamente los mismos bytes (formatos con conversion, relleno no nulo,
+//     iconos cambiados por el port, etc. no coinciden y se quedan en RAM: "no-exacta").
+//  2. Soltar: las paginas enteras de su rango quedan sin acceso (PageManager, vigilancia de acceso, un
+//     VirtualProtect por tramo, agrupado por el ayudante de proteccion), se compara otra vez y se sueltan
+//     (DiscardVirtualMemory / MEM_RESET + fuera del working set en Windows; MADV_REMOVE en Linux).
+//  3. Volver: cualquier acceso de la CPU (fallo de pagina en cualquier hilo), cualquier lectura o escritura del
+//     emulador sobre el respaldo (TryReadBacking/FindBacking/WriteBacking...), y cualquier cambio de la imagen
+//     (escritura de GPU, render target, copia, limpieza, borrado, desmapeo, AMM) descarga la imagen de la GPU,
+//     escribe los bytes en el respaldo y quita la vigilancia ANTES de seguir: el acceso ve los bytes correctos.
+// Todo lo que cambia el estado corre en el hilo de la GPU (o con el renderizador tomado), en orden.
+
+#include "common/common.h"
+
+#include <atomic>
+#include <cstdint>
+#include <vector>
+
+namespace Libs {
+// libAmpr.cpp: un mapa AMM encolado o una lectura APR en curso toca [vaddr, vaddr + size).
+// why: 1 = AMM, 2 = APR.
+bool TexOffloadAmprBusy(uint64_t vaddr, uint64_t size, int* why);
+} // namespace Libs
+
+namespace Libs::Graphics::TexOffload {
+
+[[nodiscard]] bool Enabled() noexcept;
+
+// Por que vuelve una textura a la RAM.
+enum class Kind : uint8_t {
+	CpuFault,   // fallo de pagina de la CPU (juego o emulador)
+	EmuRead,    // lectura del respaldo por el emulador
+	EmuWrite,   // escritura del respaldo por el emulador (descargas de la GPU, etc.)
+	GpuWrite,   // la GPU va a escribir la imagen o su memoria (RT, storage, copia, limpieza, bufer)
+	Delete,     // la imagen se borra (recolector, expansion, desmapeo, AMM)
+	Other,
+	Count
+};
+
+// Motivos de exclusion (cada imagen cuenta una vez por cambio de contenido).
+enum class Skip : uint8_t {
+	Sparse,      // imagen dispersa: niveles con y sin memoria, sin un respaldo contiguo fiable
+	DepthStencil,// profundidad/estencil: planos convertidos (D16/D32 + estencil aparte), HTILE
+	NoDownload,  // sin camino de descarga (MSAA, comprimida con metadatos DCC/CMask)
+	Overlap,     // otra imagen comparte sus paginas: una descarga no puede representar a las dos
+	Alias,       // memoria directa mapeada en otra direccion, o sin un solo respaldo
+	Shared,      // bufer compartido / zona host / anillo nativo: la GPU lee la RAM del juego directamente
+	GpuDirty,    // el BufferCache tiene bytes escritos por la GPU o descargas en curso en el rango
+	Amm,         // mapa AMM encolado sobre el rango (se reintenta al acabar el lote)
+	Apr,         // lectura APR en curso sobre el rango (se reintenta)
+	Inexact,     // la descarga de la GPU no reproduce los bytes de la RAM
+	Changed,     // cambio la imagen o la RAM durante la comprobacion
+	Os,          // el sistema no solto las paginas
+	NoPage,      // ninguna pagina entera dentro del rango
+	Count
+};
+
+inline thread_local bool t_restoring = false; // escribe la propia vuelta: sin ganchos
+// Hilos que el hilo de la GPU espera (prioritarias, envio, grabacion, lectores paralelos): no pueden pedir una
+// vuelta (se bloquearia). Sus rangos se devuelven antes desde el hilo de la GPU; si aun asi tocan uno, se cuenta.
+inline thread_local bool t_helper = false;
+struct HelperScope {
+	bool previous;
+	HelperScope() noexcept: previous(t_helper) { t_helper = true; }
+	~HelperScope() { t_helper = previous; }
+	HelperScope(const HelperScope&)            = delete;
+	HelperScope& operator=(const HelperScope&) = delete;
+};
+
+struct Entry {
+	uint64_t begin = 0; // paginas soltadas [begin, end)
+	uint64_t end   = 0;
+	uint32_t image = 0; // ImageId.index
+};
+
+// Registro (cualquier hilo).
+[[nodiscard]] bool Overlaps(uint64_t vaddr, uint64_t size) noexcept;
+void               Add(const Entry& entry);
+void               Remove(uint64_t begin);
+[[nodiscard]] std::vector<Entry> Find(uint64_t vaddr, uint64_t size);
+
+// Contadores.
+void NoteRestore(Kind kind, uint64_t bytes, uint64_t us) noexcept;
+void NoteSkip(Skip skip) noexcept;
+void NoteDropped(uint64_t bytes) noexcept;
+void NoteReleased(uint64_t bytes) noexcept; // vuelta o anulada: ya no esta soltada
+void NoteHelperMiss(uint64_t vaddr, uint64_t size) noexcept;
+void NoteLost(uint64_t vaddr, uint64_t size) noexcept;
+void NoteVerify(uint64_t bytes) noexcept;
+// [tex-offload] cada 5 s (hilo de la GPU).
+void Report();
+
+} // namespace Libs::Graphics::TexOffload
+
+#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_TEXOFFLOAD_H_

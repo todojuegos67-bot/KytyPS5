@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/cache/texOffload.h"
 #include "common/sampler.h"
 #include "common/floorStats.h"
 #include "common/fpsLog.h"
@@ -923,6 +924,7 @@ void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& ope
 
 void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 	Common::Sampler::RegisterCurrentThread("prio-ops");
+	TexOffload::t_helper = true; // [tex-offload] the GPU thread waits for this one
 	while (!stop.stop_requested()) {
 		PendingOperation operation;
 		{
@@ -1290,6 +1292,7 @@ void CommandScheduler::EnableAsyncSubmit() {
 
 void CommandScheduler::SubmitThread(std::stop_token stop) {
 	KYTY_PROFILER_THREAD("GpuQueueSubmit");
+	TexOffload::t_helper = true; // [tex-offload]
 	for (;;) {
 		SubmitJob job;
 		{
@@ -1406,6 +1409,7 @@ vk::CommandBuffer CommandScheduler::DrainRecording() {
 void CommandScheduler::RecordingThread(std::stop_token stop) {
 	KYTY_PROFILER_THREAD("GpuRecord");
 	Common::Sampler::RegisterCurrentThread("record");
+	TexOffload::t_helper = true; // [tex-offload]
 	SetBarrierMergeThread();
 	Common::PreferPerformanceCores("Vulkan recording thread");
 	Common::RaiseGpuThreadPriority();

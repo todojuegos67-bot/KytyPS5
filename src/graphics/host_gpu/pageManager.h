@@ -95,6 +95,11 @@ public:
 	template <bool track, bool is_read = false>
 	void UpdatePageWatchersForRegion(uint64_t base_addr, RegionBits& mask);
 
+	// [tex-offload] (cache/texOffload.h): access watchers (no access) over whole pages, as the GPU-written
+	// tracking uses them; one host protection change per run of pages (queued to the protection helper).
+	template <bool track>
+	void UpdateAccessWatchers(uint64_t vaddr, uint64_t size);
+
 	// Whether the page holding vaddr is read-protected for tracking. Unlocked: a hint that can
 	// be stale by the time the caller acts on it.
 	[[nodiscard]] bool IsReadWatched(uint64_t vaddr) const noexcept;

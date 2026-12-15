@@ -193,6 +193,13 @@ public:
 	// with `upload_again` the image is then uploaded again from guest memory (the new levels are
 	// empty). Nothing to do for an image that is not sparse.
 	bool EnsureSparseLevels(uint32_t first, bool upload_again = true);
+	// [tex-offload] (cache/texOffload.h, KYTY_TEX_OFFLOAD): 0 in RAM, 1 being checked, 2 RAM dropped (lives only in
+	// VRAM). The epoch moves with every change of the contents (TextureCache::OffloadGuard); the quiet frame is
+	// the presented frame of the last change; skip_epoch: the epoch an exclusion was counted for (once each).
+	uint8_t          offload_state      = 0;
+	uint32_t         offload_epoch      = 0;
+	uint32_t         offload_skip_epoch = UINT32_MAX;
+	uint64_t         offload_quiet_frame = 0;
 	ImageId          self_id {}; // set by TextureCache::InsertImage
 	mutable uint32_t query_epoch    = 0;
 	uint64_t         track_addr     = 0;

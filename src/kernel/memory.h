@@ -218,6 +218,12 @@ void SetQueuedMapResolver(bool (*resolver)(uint64_t vaddr));
 void                   WriteBacking(uint64_t vaddr, const void* data, uint64_t size) noexcept;
 void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
 void                   InstallGpuResources(Graphics::RenderContext* renderer) noexcept;
+// [tex-offload] (cache/texOffload.h): fallo de la CPU en una textura soltada: vuelve de la GPU (true: repetir).
+[[nodiscard]] bool HandleTexOffloadFault(uint64_t fault_vaddr) noexcept;
+// Un solo respaldo y sin otro mapeo virtual de la misma memoria directa.
+[[nodiscard]] bool TexOffloadBackingOk(uint64_t vaddr, uint64_t size);
+// Suelta la RAM de las paginas (alineadas) del respaldo de [vaddr, vaddr + size).
+[[nodiscard]] bool TexOffloadDiscard(uint64_t vaddr, uint64_t size);
 [[nodiscard]] bool HandleGpuFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr) noexcept;
 // A fault on a page the tracker left stricter than needed (KYTY_LAZY_READ_RELEASE): fixed, retry.
 [[nodiscard]] bool ResolveGpuStaleFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr) noexcept;

@@ -59,6 +59,10 @@ public:
 		}
 		m_owner.store(thread, std::memory_order_relaxed);
 	}
+	// [tex-offload]: whether the calling thread holds the lock (a restore from inside the cache's own code).
+	[[nodiscard]] bool HeldByThisThread() const noexcept {
+		return m_lock.test(std::memory_order_relaxed) && m_owner.load(std::memory_order_relaxed) == CurrentThread();
+	}
 	void unlock() noexcept {
 		EXIT_NOT_IMPLEMENTED(m_owner.load(std::memory_order_relaxed) != CurrentThread());
 		m_owner.store(0, std::memory_order_relaxed);

@@ -108,6 +108,10 @@ public:
 	RenderExecutor&     GetRenderExecutor() { return m_render_executor; }
 
 	[[nodiscard]] bool HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept;
+	// [tex-offload] (cache/texOffload.h): every texture of [vaddr, vaddr + size) that lives only in VRAM is back
+	// in guest memory when this returns. Any thread but the GPU thread's helpers: on the GPU thread (or with the
+	// renderer held) at once, otherwise through the GPU thread (SendCommandSync), as a readback.
+	void TexOffloadRestore(uint64_t vaddr, uint64_t size, TexOffload::Kind kind);
 	// PageManager::ResolveStale, before the fault is emulated or handled.
 	[[nodiscard]] bool ResolveStaleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept {
 		return m_page_manager.ResolveStale(fault_vaddr, access);

@@ -468,6 +468,23 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 	return true;
 }
 
+void RenderContext::TexOffloadRestore(uint64_t vaddr, uint64_t size, TexOffload::Kind kind) {
+	if (!TexOffload::Overlaps(vaddr, size)) {
+		return;
+	}
+	if (GuestGpu::IsGpuThread() || HoldsRenderer()) {
+		m_texture_cache.OffloadRestoreRange(vaddr, size, kind);
+		return;
+	}
+	if (RendererReleased()) {
+		// An off-lock command-processor window: the renderer back for the restore, as HandleFault does.
+		const ReacquireScope reacquire(*this);
+		m_texture_cache.OffloadRestoreRange(vaddr, size, kind);
+		return;
+	}
+	GetGpu().SendCommandSync([this, vaddr, size, kind] { m_texture_cache.OffloadRestoreRange(vaddr, size, kind); });
+}
+
 bool RenderContext::CanServeCleanRead(uint64_t fault_vaddr, uint64_t vaddr,
                                       uint64_t size) const noexcept {
 	static const bool stats = std::getenv("KYTY_READBACK_STATS") != nullptr;
@@ -669,6 +686,8 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 		if (Common::FloorStats::Enabled()) {
 			Common::FloorStats::Add(Common::FloorStats::Get().gpu_unmaps, 1);
 		}
+		// [tex-offload] dropped textures back in the memory before it goes (its bytes may be mapped again).
+		m_texture_cache.OffloadRestoreRange(vaddr, size, TexOffload::Kind::Delete);
 		m_page_manager.ForgetStale(vaddr, size);
 		const std::pair<uint64_t, uint64_t> range {vaddr, size};
 		DrainForUnmap({&range, 1});
@@ -734,6 +753,7 @@ void RenderContext::UnmapMemoryRanges(std::span<const std::pair<uint64_t, uint64
 		}
 		DrainForUnmap(mapped);
 		for (const auto& [vaddr, size]: mapped) {
+			m_texture_cache.OffloadRestoreRange(vaddr, size, TexOffload::Kind::Delete); // [tex-offload]
 			m_page_manager.ForgetStale(vaddr, size);
 			m_buffer_cache.UnmapShared(vaddr, size);
 			m_buffer_cache.InvalidateMemory(vaddr, size);
@@ -896,6 +916,7 @@ void RenderContext::RunGarbageCollector() {
 	}
 	m_texture_cache.ProcessDownloadImages();
 	m_texture_cache.RunGarbageCollector();
+	m_texture_cache.RunTexOffload(); // [tex-offload] (KYTY_TEX_OFFLOAD=1)
 	m_buffer_cache.RunGarbageCollector();
 	m_buffer_cache.BufCensusReport(); // [buf-censo], KYTY_BUF_CENSUS=1
 	// v386 [mem-census] every 10 s (KYTY_MEM_CENSUS=0 turns it off): who holds the video memory, to

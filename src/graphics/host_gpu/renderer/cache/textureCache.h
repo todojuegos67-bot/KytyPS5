@@ -9,6 +9,7 @@
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionManager.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
+#include "graphics/host_gpu/renderer/cache/texOffload.h"
 #include "graphics/host_gpu/renderer/image/blitHelper.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/image/tiler.h"
@@ -110,6 +111,12 @@ public:
 	}
 
 	void UnmapMemory(uint64_t address, uint64_t size);
+	// [tex-offload] (texOffload.h, KYTY_TEX_OFFLOAD=1): once a frame on the GPU thread: finishes restores and
+	// checks, starts the check of quiet images, drops the RAM of the checked ones, prints [tex-offload].
+	void RunTexOffload();
+	// GPU thread (or the renderer held): every dropped texture over [vaddr, vaddr + size) back in guest memory
+	// (downloaded from the GPU, waited for) before this returns. Takes m_lock unless this thread holds it.
+	void OffloadRestoreRange(uint64_t vaddr, uint64_t size, TexOffload::Kind kind);
 	void ProcessDownloadImages();
 	void RunGarbageCollector();
 	// The guest no longer refers to this bindless image from any heap entry (it replaced or
@@ -305,6 +312,38 @@ private:
 	void CopyImageMip(ImageId destination, ImageId source, uint32_t mip, uint32_t layer);
 	void ValidateImageDesc(const ImageDesc& desc) const;
 
+	// [tex-offload]. Caller holds m_lock. Every change of an image's contents passes here first: a dropped
+	// image starts its restore (download recorded before the change), a check in flight is void.
+	void OffloadGuard(Image& image, TexOffload::Kind kind = TexOffload::Kind::GpuWrite);
+	struct OffloadDropped {
+		ImageId  id;
+		uint64_t end        = 0;
+		uint64_t image_addr = 0;
+		uint64_t image_size = 0;
+	};
+	struct OffloadRestore {
+		std::shared_ptr<Buffer> staging;
+		uint64_t                end        = 0;
+		uint64_t                image_addr = 0;
+		uint64_t                tick       = 0;
+		TexOffload::Kind        kind       = TexOffload::Kind::Other;
+		std::chrono::steady_clock::time_point start;
+	};
+	struct OffloadCheck {
+		ImageId                 id;
+		uint32_t                epoch = 0;
+		uint64_t                tick  = 0;
+		std::shared_ptr<Buffer> staging;
+	};
+	// Records the download of `image` into a zeroed staging buffer of its guest size (nullptr: not possible).
+	[[nodiscard]] std::shared_ptr<Buffer> OffloadRecordDownload(Image& image);
+	bool OffloadStartRestore(uint64_t begin, TexOffload::Kind kind); // caller holds m_lock
+	void OffloadFinishRestore(uint64_t begin, bool wait);             // caller holds m_lock
+	void OffloadRestoreRangeLocked(uint64_t vaddr, uint64_t size, TexOffload::Kind kind);
+	void OffloadSkip(Image& image, TexOffload::Skip skip);
+	[[nodiscard]] bool OffloadEligible(Image& image, uint64_t frame);
+	void OffloadCommit(OffloadCheck& check);
+
 	void               InvalidateCpuAliases(uint64_t address, uint64_t size);
 	// evicting: the collector writes the image back before freeing it; the write is dropped if
 	// the guest bytes change before it lands (KYTY_EVICT_WRITEBACK_GUARD).
@@ -382,6 +421,11 @@ private:
 	std::map<std::pair<vk::Format, Prospero::ImageType>, ImageId> m_null_images;
 	Common::LeastRecentlyUsedCache<ImageId, uint64_t> m_lru_cache;
 	std::unordered_set<ImageId>                       m_download_images;
+	// [tex-offload]: by first dropped page.
+	std::map<uint64_t, OffloadDropped>                m_offload_dropped;
+	std::map<uint64_t, OffloadRestore>                m_offload_restoring;
+	std::vector<OffloadCheck>                         m_offload_checks;
+	uint64_t                                          m_offload_scan_frame = 0;
 	std::unordered_set<ImageId>                       m_bindless_evictable;
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
 	std::atomic<size_t>                               m_meta_count {0};

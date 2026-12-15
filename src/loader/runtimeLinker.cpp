@@ -808,6 +808,12 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 		return true;
 	}
 
+	// [tex-offload] (KYTY_TEX_OFFLOAD): una textura que vive solo en la VRAM vuelve de la GPU antes que nada
+	// (antes que las lecturas emuladas desde el respaldo, que en esas paginas no vale).
+	if (info->type == Common::HostException::ExceptionType::AccessViolation &&
+	    Libs::LibKernel::Memory::HandleTexOffloadFault(info->access_violation_vaddr)) {
+		return true;
+	}
 	if (info->type == Common::HostException::ExceptionType::AccessViolation) {
 		using CoreAccess = Common::HostException::AccessViolationType;
 		using GpuAccess  = Libs::Graphics::PageFaultAccess;
