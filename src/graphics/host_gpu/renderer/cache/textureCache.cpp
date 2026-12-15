@@ -4227,21 +4227,25 @@ void TextureCache::RunTexOffload() {
 		const uint64_t a0 = OffloadNowUs();
 		uint64_t       armed = 0;
 		for (TexOffload::CheckResult r; armed < OffloadMaxArmsPerFrame && TexOffload::TakeCheckResult(&r); armed++) {
-			if (m_offload_checks.empty() || m_offload_checks.front().token != r.token) {
-				// No pasa (un solo trabajador, FIFO). Si pasara: la cabeza se descarta (su imagen vuelve a 0 y el
-				// hueco del anillo se libera en orden), nunca se queda atascada; el resultado suelto no se usa.
+			// El trabajador contesta en orden (FIFO). Un resultado de una comprobacion ya descartada (token menor que
+			// la cabeza) se ignora; uno posterior a la cabeza dice que las anteriores no tendran respuesta: se
+			// descartan (su hueco del anillo se libera en orden, su imagen vuelve a 0) hasta llegar a la suya.
+			if (m_offload_checks.empty() || r.token < m_offload_checks.front().token) {
+				continue;
+			}
+			while (!m_offload_checks.empty() && m_offload_checks.front().token < r.token) {
 				static std::atomic<uint32_t> told {0};
 				if (told.fetch_add(1) < 8) {
-					std::fprintf(stderr, "[tex-offload] ERROR: resultado fuera de orden (cabeza descartada)\n");
+					std::fprintf(stderr, "[tex-offload] AVISO: comprobacion sin respuesta descartada\n");
 				}
-				if (!m_offload_checks.empty() && m_offload_checks.front().posted) {
-					auto head = m_offload_checks.front();
-					m_offload_checks.pop_front();
-					m_offload_ring_tail += head.bytes;
-					if (auto* im = m_slot_images.try_get(head.id); im != nullptr && im->offload_state == 1) {
-						im->offload_state = 0;
-					}
+				const auto head = m_offload_checks.front();
+				m_offload_checks.pop_front();
+				m_offload_ring_tail += head.bytes;
+				if (auto* im = m_slot_images.try_get(head.id); im != nullptr && im->offload_state == 1) {
+					im->offload_state = 0;
 				}
+			}
+			if (m_offload_checks.empty() || m_offload_checks.front().token != r.token) {
 				continue;
 			}
 			auto check = m_offload_checks.front();

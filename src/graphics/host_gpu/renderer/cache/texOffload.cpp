@@ -161,6 +161,8 @@ private:
 		const uint64_t t0 = NowUs();
 		// La proteccion que el hilo de la GPU encolo, aplicada: desde aqui toda escritura de la CPU falla.
 		Libs::Graphics::DrainProtectionHelper(Libs::Graphics::ProtectDrainReason::SynchronousProtection);
+		// Los recorridos limpios que pudieron coger un puntero a estas paginas antes de la entrada, terminados.
+		WaitCleanReaders();
 		const auto& e = job.entry;
 		bool        cancelled = false;
 		{
@@ -276,6 +278,50 @@ bool HelperTouched(uint64_t vaddr, uint64_t size) noexcept {
 	return false;
 }
 
+namespace {
+std::atomic<uint64_t> g_generation {0};
+std::atomic<uint64_t> g_clean_epoch {0};
+std::array<std::atomic<uint64_t>, 2> g_clean_active {};
+} // namespace
+
+uint64_t Generation() noexcept {
+	return g_generation.load(std::memory_order_seq_cst);
+}
+
+CleanReadScope::CleanReadScope() noexcept: m_on(Enabled()) {
+	if (!m_on) {
+		return;
+	}
+	for (;;) {
+		const uint64_t epoch = g_clean_epoch.load(std::memory_order_seq_cst);
+		m_parity             = static_cast<uint32_t>(epoch & 1u);
+		g_clean_active[m_parity].fetch_add(1, std::memory_order_seq_cst);
+		if (g_clean_epoch.load(std::memory_order_seq_cst) == epoch) {
+			return;
+		}
+		// (la paridad cambio entre medias: se cuenta en la nueva, sin quedarse en la vieja)
+		g_clean_active[m_parity].fetch_sub(1, std::memory_order_seq_cst);
+	}
+}
+
+CleanReadScope::~CleanReadScope() {
+	if (m_on) {
+		g_clean_active[m_parity].fetch_sub(1, std::memory_order_seq_cst);
+	}
+}
+
+void WaitCleanReaders() {
+	const uint64_t old = g_clean_epoch.fetch_add(1, std::memory_order_seq_cst);
+	auto&          active = g_clean_active[old & 1u];
+	for (uint32_t spin = 0; active.load(std::memory_order_seq_cst) != 0; spin++) {
+		if (spin < 64) {
+			std::this_thread::yield();
+		} else {
+			std::this_thread::sleep_for(std::chrono::microseconds(50));
+		}
+	}
+}
+
 bool Overlaps(uint64_t vaddr, uint64_t size) noexcept {
 	if (g_count.load(std::memory_order_acquire) == 0 || size == 0) {
 		return false;
@@ -297,6 +343,7 @@ bool Overlaps(uint64_t vaddr, uint64_t size) noexcept {
 
 void Add(const Entry& entry) {
 	std::lock_guard lock(g_mutex);
+	g_generation.fetch_add(1, std::memory_order_seq_cst);
 	g_entries[entry.begin] = entry;
 	AtomicMax(g_hi, entry.end);
 	uint64_t lo = g_lo.load(std::memory_order_relaxed);
@@ -307,6 +354,7 @@ void Add(const Entry& entry) {
 
 void Remove(uint64_t begin) {
 	std::lock_guard lock(g_mutex);
+	g_generation.fetch_add(1, std::memory_order_seq_cst);
 	g_entries.erase(begin);
 	g_count.store(g_entries.size(), std::memory_order_release);
 }

@@ -1609,13 +1609,15 @@ static void TexOffloadTouch(uint64_t vaddr, uint64_t size, bool write) {
 	if (Graphics::TexOffload::t_restoring || !Graphics::TexOffload::Enabled()) {
 		return;
 	}
-	if (Graphics::TexOffload::t_helper || t_gpu_read_delegate) {
+	if (Graphics::TexOffload::t_helper) {
 		Graphics::TexOffload::NoteHelperRange(vaddr, size); // (estas texturas no se sueltan)
 	}
 	if (!Graphics::TexOffload::Overlaps(vaddr, size)) {
 		return;
 	}
-	if (Graphics::TexOffload::t_helper || t_gpu_read_delegate || g_gpu_resources == nullptr) {
+	// Los delegados de lectura (DrawPrepScanner, CP con el renderizador soltado) piden la vuelta como sus fallos
+	// de GPU (ReacquireScope o SendCommandSync: el hilo de la GPU no los espera). Solo los ayudantes no pueden.
+	if (Graphics::TexOffload::t_helper || g_gpu_resources == nullptr) {
 		Graphics::TexOffload::NoteHelperMiss(vaddr, size);
 		return;
 	}
@@ -1630,7 +1632,7 @@ bool HandleTexOffloadFault(uint64_t fault_vaddr) noexcept {
 	if (g_gpu_resources == nullptr || (!tex && !buf)) {
 		return false;
 	}
-	if (Graphics::TexOffload::t_helper || t_gpu_read_delegate) {
+	if (Graphics::TexOffload::t_helper) {
 		if (tex) {
 			Graphics::TexOffload::NoteHelperMiss(page, 0x1000);
 		}
@@ -1639,6 +1641,18 @@ bool HandleTexOffloadFault(uint64_t fault_vaddr) noexcept {
 			Graphics::BufSingle::NoteHelperMiss(page, 0x1000);
 		}
 		return false;
+	}
+	if (t_gpu_read_delegate) {
+		// [tex-offload] un delegado (DrawPrepScanner, CP con el renderizador soltado) restaura como en sus fallos de
+		// GPU; [buf-single] sigue como estaba (lo decide su modulo).
+		if (tex) {
+			g_gpu_resources->TexOffloadRestore(page, 0x1000, Graphics::TexOffload::Kind::CpuFault);
+		}
+		if (buf) {
+			Graphics::BufSingle::NoteHelperMiss(page, 0x1000);
+			return false;
+		}
+		return !Graphics::TexOffload::Overlaps(page, 0x1000);
 	}
 	if (tex) {
 		g_gpu_resources->TexOffloadRestore(page, 0x1000, Graphics::TexOffload::Kind::CpuFault);
@@ -1824,18 +1838,40 @@ const uint8_t* FindGpuCleanBacking(uint64_t vaddr, uint64_t size) {
 	if (g_guest_address_space == nullptr || MaybeGpuDirtyForClean(vaddr, size)) {
 		return nullptr;
 	}
-	TexOffloadTouch(vaddr, size, false);
+	// [tex-offload] una textura soltada no es "limpia": el que lee repite por el camino exacto. El puntero que se
+	// devuelve vive dentro de un TexOffload::CleanReadScope (el trabajador no suelta hasta que el recorrido acaba).
+	if (Graphics::TexOffload::Overlaps(vaddr, size)) {
+		return nullptr;
+	}
+	BufSingleTouch(vaddr, size, false);
 	return g_guest_address_space->FindBacking(vaddr, size);
 }
 
+// [tex-offload]: lectura validada: falla si una textura soltada solapa el rango o el registro cambio mientras se
+// leia (una entrada nueva puede soltar las paginas a media lectura).
+static bool TexOffloadCleanRead(uint64_t vaddr, void* data, uint64_t size) {
+	if (!Graphics::TexOffload::Enabled()) {
+		return TryReadBacking(vaddr, data, size);
+	}
+	const uint64_t generation = Graphics::TexOffload::Generation();
+	if (Graphics::TexOffload::Overlaps(vaddr, size)) {
+		return false;
+	}
+	BufSingleTouch(vaddr, size, false);
+	if (g_guest_address_space == nullptr || !g_guest_address_space->TryReadBacking(vaddr, data, size)) {
+		return false;
+	}
+	return Graphics::TexOffload::Generation() == generation && !Graphics::TexOffload::Overlaps(vaddr, size);
+}
+
 bool TryReadGpuCleanBacking(uint64_t vaddr, void* data, uint64_t size) {
-	return !MaybeGpuDirtyForClean(vaddr, size) && TryReadBacking(vaddr, data, size);
+	return !MaybeGpuDirtyForClean(vaddr, size) && TexOffloadCleanRead(vaddr, data, size);
 }
 
 bool TryReadCleanFaultingBytes(uint64_t fault_vaddr, uint64_t vaddr, void* data, uint64_t size) {
 	return g_gpu_resources != nullptr &&
 	       g_gpu_resources->CanServeCleanRead(fault_vaddr, vaddr, size) &&
-	       TryReadBacking(vaddr, data, size);
+	       TexOffloadCleanRead(vaddr, data, size);
 }
 
 int TryLiftCleanFaultingPage(uint64_t fault_vaddr) noexcept {

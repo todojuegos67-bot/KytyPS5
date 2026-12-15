@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/cache/texOffload.h"
 #include "graphics/host_gpu/renderer/pickShader.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineStats.h"
@@ -707,6 +708,9 @@ void PipelineCacheLog(fmt::format_string<Args...> format, Args&&... args) {
 // the GPU thread nothing marks them GPU-written. A page that is not clean stays on the exact path.
 struct GuestPageReadCache {
 	static constexpr size_t Capacity = 16;
+	// [tex-offload]: the backing pointers kept below stay valid for the whole walk (the offload worker drops
+	// no page while a walk that began before its entry is still running; see texOffload.h).
+	Libs::Graphics::TexOffload::CleanReadScope offload_scope;
 	struct Entry {
 		uint64_t       page    = 0;
 		const uint8_t* backing = nullptr;

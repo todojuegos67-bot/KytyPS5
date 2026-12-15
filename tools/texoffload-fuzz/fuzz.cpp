@@ -14,7 +14,7 @@
 #include <vector>
 using u64 = uint64_t;
 static const u64 RING = 64ull << 20, BUDGET = 8ull << 20, PAGE = 4096, QUIET = 120, ARMS = 32;
-static std::map<std::string, u64> V; static u64 C_ooo=0,C_drop=0,C_rest=0,C_cancel=0,C_check=0;
+static std::map<std::string, u64> V; static u64 C_cleanok=0,C_discard=0,C_inj=0,C_ooo=0,C_drop=0,C_rest=0,C_cancel=0,C_check=0;
 #define VIOL(m) (V[m]++)
 enum Layout { UNDEF, RO, GENERAL, XFER };
 enum class St { Arming, Dropped, Restoring, Cancelled };
@@ -31,7 +31,7 @@ struct Sim {
 	std::unordered_map<u64, u64> ring_val;      // ring offset -> downloaded content (valid when tick done)
 	std::vector<std::pair<u64, std::pair<u64, u64>>> pending_ring; // tick, off, content
 	std::deque<Check> checks;
-	std::deque<Check*> results;                 // worker answered (FIFO)
+	std::deque<Check*> results; // (punteros a checks: deque estable en pop_front)                 // worker answered (FIFO)
 	std::deque<std::pair<Entry*, u64>> worker_drops;
 	std::map<u64, Entry*> entries;              // by img (one entry per image range)
 	std::map<u64, Restore> restoring;
@@ -70,7 +70,7 @@ struct Sim {
 	}
 	void emu_access(Img& im) { if (entries.count(im.id)) restore_range(im, 1, true); if (ram[im.id] == DROP) VIOL("emulador lee pagina soltada"); }
 	// --- texture cache logic
-	void forget(u64 id) { auto it = entries.find(id); if (it == entries.end()) return; watched[id] = false; imgs[id].state = imgs[id].state == 2 ? 0 : imgs[id].state; delete it->second; entries.erase(it); }
+	void forget(u64 id) { auto it = entries.find(id); if (it == entries.end()) return; gen++; watched[id] = false; imgs[id].state = imgs[id].state == 2 ? 0 : imgs[id].state; delete it->second; entries.erase(it); }
 	bool start_restore(Img& im) {
 		if (restoring.count(im.id)) return true;
 		auto it = entries.find(im.id); if (it == entries.end()) return false;
@@ -83,7 +83,7 @@ struct Sim {
 		auto it = restoring.find(id); if (it == restoring.end()) return;
 		if (it->second.tick > done) { if (!wait) return; submit(); }
 		ram[id] = it->second.content; watched[id] = false;
-		auto e = entries.find(id); if (e != entries.end()) { delete e->second; entries.erase(e); }
+		auto e = entries.find(id); if (e != entries.end()) { delete e->second; entries.erase(e); gen++; }
 		restoring.erase(it);
 	}
 	void restore_range(Img& im, int, bool wait) { if (!restoring.count(im.id)) start_restore(im); finish(im.id, wait); if (entries.count(im.id) && !restoring.count(im.id)) VIOL("entrada colgada"); }
@@ -95,10 +95,13 @@ struct Sim {
 		return !entries.count(im.id);
 	}
 	void worker_step() {
-		if (results.size() >= 2 && P(.00001)) std::swap(results[0], results[1]); // (desorden inyectado)
+		if (results.size() >= 2 && P(.0001)) { std::swap(results[0], results[1]); C_inj++; } // (desorden inyectado)
 		if (!checks.empty() && P(.7)) { for (auto& c : checks) if (c.posted && !c.answered) { c.answered = true; results.push_back(&c); break; } }
 		if (!worker_drops.empty() && P(.7)) {
-			auto [e, h] = worker_drops.front(); worker_drops.pop_front();
+			auto [e, h] = worker_drops.front();
+			if (!e_flipped) { e_old = clean_epoch++; e_flipped = true; }
+			if (active[e_old & 1] != 0) return;            // WaitCleanReaders: espera (sin bloquear al hilo de la GPU)
+			e_flipped = false; worker_drops.pop_front();
 			auto it = entries.find(e->img);
 			if (it == entries.end() || it->second != e) { delete_if_orphan(e); return; }
 			if (e->st == St::Arming) {
@@ -108,23 +111,27 @@ struct Sim {
 			}
 		}
 	}
-	std::deque<u64> cancelled; std::vector<Entry*> orphans;
+	u64 gen = 0, clean_epoch = 0, active[2] = {0, 0}; u64 C_cleanok_unused = 0;
+	struct Walker { u64 id; bool mapped; u64 epoch; u64 left; };
+	std::vector<Walker> walkers;
+	void walkers_step() {
+		for (size_t i = 0; i < walkers.size();) { auto& w = walkers[i];
+			auto it = imgs.find(w.id);
+			if (w.mapped && it != imgs.end() && ram[w.id] == DROP) VIOL("recorrido SRT lee por puntero una pagina soltada");
+			if (w.left-- == 0) { active[w.epoch & 1]--; walkers[i] = walkers.back(); walkers.pop_back(); } else ++i; } }
+	std::deque<u64> cancelled; std::vector<Entry*> orphans; bool e_flipped = false; u64 e_old = 0;
 	void delete_if_orphan(Entry*) {}
 	u64 last_front = 0, stuck = 0;
-	void run_offload() {
-		if (!checks.empty() && checks.front().token == last_front) { if (++stuck > 2000) { VIOL("anillo atascado"); stuck = 0; } } else { stuck = 0; last_front = checks.empty() ? 0 : checks.front().token; }
-		for (auto it = restoring.begin(); it != restoring.end();) { u64 id = it->first; ++it; finish(id, false); }
-		while (!cancelled.empty()) { u64 id = cancelled.front(); cancelled.pop_front(); auto it = entries.find(id); if (it != entries.end() && it->second->st == St::Cancelled) forget(id); }
-		for (auto& c : checks) { if (c.posted) continue; if (c.tick > done) break; c.posted = true; }
+	void arm_results() {
 		u64 armed = 0;
 		while (!results.empty() && armed < ARMS) {
-			Check* r = results.front(); results.pop_front();
-			if (r == nullptr) continue;
-			if (&checks.front() != r) { // como el codigo: descartar la cabeza (si ya se envio), sin atascarse
-				C_ooo++;
-				if (checks.front().posted) { Check h = checks.front(); for (auto& x : results) if (x == &checks.front()) x = nullptr;
-					checks.pop_front(); tail += h.bytes; auto hi = imgs.find(h.id); if (hi != imgs.end() && hi->second.state == 1) hi->second.state = 0; }
-				continue; }
+			Check* rp = results.front(); results.pop_front();
+			u64 rtok = rp->token; (void)rp;
+			if (checks.empty() || rtok < checks.front().token) continue;      // ya descartada: se ignora
+			while (!checks.empty() && checks.front().token < rtok) {           // sin respuesta: descartar
+				C_discard++; Check h = checks.front(); checks.pop_front(); tail += h.bytes;
+				auto hi = imgs.find(h.id); if (hi != imgs.end() && hi->second.state == 1) hi->second.state = 0; }
+			if (checks.empty() || checks.front().token != rtok) continue;
 			Check c = checks.front(); checks.pop_front(); tail += c.bytes; armed++;
 			auto it = imgs.find(c.id); if (it == imgs.end()) continue;
 			Img& im = it->second;
@@ -135,8 +142,18 @@ struct Sim {
 			if (!exact) { if (ram[im.id] == im.content) VIOL("comparacion fallida con datos iguales"); continue; }
 			if (!eligible(im, ~0ull >> 1) && !(im.quiet + QUIET > frame)) continue;
 			Entry* e = new Entry {0, 0, im.id, St::Arming, im.content};
-			entries[im.id] = e; watched[im.id] = true; im.state = 2; worker_drops.push_back({e, im.content});
+			entries[im.id] = e; gen++; watched[im.id] = true; im.state = 2; worker_drops.push_back({e, im.content});
 		}
+	}
+	void run_offload_arm_only() { // los resultados listos se arman ya (como en el hilo de la GPU) y el trabajador suelta
+		for (auto& c : checks) { if (c.posted) continue; if (c.tick > done) break; c.posted = true; }
+		worker_step(); arm_results(); worker_step(); worker_step(); }
+	void run_offload() {
+		if (!checks.empty() && checks.front().token == last_front) { if (++stuck > 2000) { VIOL("anillo atascado"); stuck = 0; } } else { stuck = 0; last_front = checks.empty() ? 0 : checks.front().token; }
+		for (auto it = restoring.begin(); it != restoring.end();) { u64 id = it->first; ++it; finish(id, false); }
+		while (!cancelled.empty()) { u64 id = cancelled.front(); cancelled.pop_front(); auto it = entries.find(id); if (it != entries.end() && it->second->st == St::Cancelled) forget(id); }
+		for (auto& c : checks) { if (c.posted) continue; if (c.tick > done) break; c.posted = true; }
+		arm_results();
 		u64 rec = 0;
 		std::vector<u64> ids; for (auto& [id, im] : imgs) ids.push_back(id);
 		for (u64 id : ids) {
@@ -152,6 +169,7 @@ struct Sim {
 		}
 	}
 	void step() {
+		walkers_step();
 		u64 r = R(1000);
 		if (imgs.empty() || (r < 30 && imgs.size() < 400)) {
 			Img im; im.id = ++nid; u64 k = R(3); im.size = k == 0 ? PAGE * (1 + R(64)) : k == 1 ? 1 + R(1 << 20) : (1ull << 20) + R(80ull << 20);
@@ -169,6 +187,24 @@ struct Sim {
 			if (P(.05)) { if (entries.count(im.id) || restoring.count(im.id)) restore_range(im, 1, true); im.helper_marked = true;
 				if (ram[im.id] == DROP) VIOL("ayudante A lee pagina soltada"); }
 		}
+		else if (r < 390) { // ayudante C (delegado: DrawPrepScanner / CP sin renderizador) sobre una textura cualquiera,
+			// a menudo justo la que se esta armando o ya esta soltada (lo mas peligroso)
+			Img* pick = &im;
+			if (!checks.empty() && P(.4)) { auto f = imgs.find(checks[R(checks.size())].id); if (f != imgs.end()) pick = &f->second; }
+			else if (!entries.empty() && P(.6)) { auto e = entries.begin(); std::advance(e, R(entries.size())); auto f = imgs.find(e->first); if (f != imgs.end()) pick = &f->second; }
+			Img& im = *pick;
+			if (P(.3)) { // lectura limpia validada: falla si solapa o si el registro cambio durante la lectura
+				u64 gen0 = gen; bool ov = entries.count(im.id) || restoring.count(im.id);
+				if (!ov) { if (P(.5)) { worker_step(); run_offload_arm_only(); } u64 v = ram[im.id]; // (alta y soltar a media lectura)
+					bool ok = gen == gen0 && !(entries.count(im.id) || restoring.count(im.id));
+					if (ok && v != im.content && im.state != -1) VIOL("ayudante C lectura limpia incorrecta"); C_cleanok += ok; }
+			} else if (P(.5)) { // acceso directo: fallo -> vuelta (SendCommandSync / ReacquireScope)
+				if (watched[im.id]) restore_range(im, 0, true);
+				if (ram[im.id] == DROP) VIOL("ayudante C lee pagina soltada");
+			} else { // recorrido SRT con puntero guardado (GuestPageReadCache) durante varios pasos
+				walkers.push_back({im.id, (entries.count(im.id) || restoring.count(im.id)) ? false : true, clean_epoch, R(20)}); active[clean_epoch & 1]++;
+			}
+		}
 		else if (r < 400) { // hilo ayudante B (delegado): lee cada fotograma la memoria que marco desde su creacion
 			if (im.helper) { im.helper_marked = true; if (ram[im.id] == DROP) VIOL("ayudante B lee pagina soltada"); }
 		}
@@ -185,7 +221,8 @@ int main(int argc, char** argv) {
 	u64 frames = 0, cases = 0;
 	for (u64 s = first; s < first + seeds; s++) { Sim sim; sim.rng.seed(s); for (u64 i = 0; i < steps; i++) sim.step(); frames += sim.frame; cases += steps; }
 	std::printf("semillas %llu..%llu casos %llu fotogramas %llu\n", (unsigned long long)first, (unsigned long long)(first + seeds - 1), (unsigned long long)cases, (unsigned long long)frames);
+	if (C_discard > C_inj) VIOL("mas cabezas descartadas que desordenes inyectados");
 	u64 t = 0; for (auto& [k, v] : V) { std::printf("  %s: %llu\n", k.c_str(), (unsigned long long)v); t += v; }
-	std::printf("desordenes %llu ",(unsigned long long)C_ooo); std::printf("comprobaciones %llu soltadas %llu vueltas %llu anuladas %llu\n",(unsigned long long)C_check,(unsigned long long)C_drop,(unsigned long long)C_rest,(unsigned long long)C_cancel); std::printf("violaciones %llu\n", (unsigned long long)t);
+	std::printf("desordenes inyectados %llu cabezas descartadas %llu lecturas limpias ok %llu ",(unsigned long long)C_inj,(unsigned long long)C_discard,(unsigned long long)C_cleanok); if (C_discard > C_inj) VIOL("mas descartes que desordenes"); std::printf("comprobaciones %llu soltadas %llu vueltas %llu anuladas %llu\n",(unsigned long long)C_check,(unsigned long long)C_drop,(unsigned long long)C_rest,(unsigned long long)C_cancel); std::printf("violaciones %llu\n", (unsigned long long)t);
 	return t != 0;
 }

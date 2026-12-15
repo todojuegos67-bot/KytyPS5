@@ -123,6 +123,24 @@ void NoteGpuThreadFrame(uint64_t check_us, uint64_t arm_us) noexcept;
 void               NoteHelperRange(uint64_t vaddr, uint64_t size) noexcept;
 [[nodiscard]] bool HelperTouched(uint64_t vaddr, uint64_t size) noexcept;
 
+// Lecturas "limpias" de hilos delegados (DrawPrepScanner, StagePrep, recorridos SRT): no piden vueltas; un rango
+// soltado les falla (y repiten por el camino exacto del hilo de la GPU). Un puntero al respaldo que un recorrido
+// guarda (GuestPageReadCache) vive dentro de un CleanReadScope: el trabajador no suelta nada hasta que los
+// recorridos empezados antes de la entrada han terminado (dos contadores por paridad, como un RCU).
+[[nodiscard]] uint64_t Generation() noexcept; // cambia con cada alta o baja del registro
+class CleanReadScope {
+public:
+	CleanReadScope() noexcept;
+	~CleanReadScope();
+	CleanReadScope(const CleanReadScope&)            = delete;
+	CleanReadScope& operator=(const CleanReadScope&) = delete;
+
+private:
+	uint32_t m_parity = 0;
+	bool     m_on     = false;
+};
+void WaitCleanReaders(); // (trabajador) espera a los recorridos empezados antes de la llamada
+
 // Registro (cualquier hilo).
 [[nodiscard]] bool Overlaps(uint64_t vaddr, uint64_t size) noexcept;
 void               Add(const Entry& entry);
