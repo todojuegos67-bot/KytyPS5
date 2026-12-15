@@ -29,6 +29,7 @@
 #include "graphics/host_gpu/renderer/gpuTiming.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
+#include "graphics/guest_gpu/colorExport.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderDiskCache.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderLedger.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderListHints.h"
@@ -8428,8 +8429,15 @@ PipelineCache::Pipeline* PipelineCache::TryGetGraphicsPipeline(
 		EXIT_IF(slot >= RENDER_COLOR_ATTACHMENTS_MAX);
 		rendering.color_count = std::max(rendering.color_count, slot + 1);
 		EXIT_IF(!colors[i].image_id || colors[i].desc.view_info.format == vk::Format::eUndefined);
+		// CB_TARGET_MASK and CB_SHADER_MASK together: a shader that exports only some components
+		// (decals writing one G-buffer channel, RG-only compressed exports) leaves the others as
+		// they were instead of writing the 0 / 1 defaults over them.
 		static_params.color_mask[slot] = colors[i].export_mapping.ApplyMask(
-		    render_target_mask_slot(ctx.GetRenderTargetMask(), colors[i].target_slot));
+		    Prospero::EffectiveMrtWriteMask(
+		        render_target_mask_slot(ctx.GetRenderTargetMask(), colors[i].target_slot),
+		        render_target_mask_slot(ctx.GetShaderRegisters().m_cbShaderMask,
+		                                colors[i].target_slot),
+		        Prospero::HonorCbShaderMask()));
 		rendering.color_formats[slot] = colors[i].desc.view_info.format;
 		if (attachment_samples == 0) {
 			attachment_samples = colors[i].desc.info.samples;
