@@ -13,6 +13,13 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace Libs::LibKernel::GuestWait {
 
 namespace {
@@ -108,7 +115,36 @@ struct ThreadTable {
 	uint64_t last_readback_ns = 0;
 	uint32_t records          = 0;
 	bool     suppress_gpu_sync = false;
+	// v445t: the thread's own CPU time (user + kernel), read by the report: busy = cpu, the
+	// rest of the frame = blocked in the emulator (the prims above) or ready but not running.
+	std::atomic<void*>    os_handle {nullptr};
+	uint64_t              last_cpu_100ns = 0; // report only
+	std::atomic<bool>     cpu_reset {false};
 };
+
+uint64_t ThreadCpu100ns(void* handle) noexcept {
+#ifdef _WIN32
+	FILETIME c {}, e {}, k {}, u {};
+	if (handle != nullptr && GetThreadTimes(static_cast<HANDLE>(handle), &c, &e, &k, &u) != 0) {
+		return ((static_cast<uint64_t>(k.dwHighDateTime) << 32u) | k.dwLowDateTime) +
+		       ((static_cast<uint64_t>(u.dwHighDateTime) << 32u) | u.dwLowDateTime);
+	}
+#else
+	(void)handle;
+#endif
+	return 0;
+}
+
+void* OpenSelfHandle() noexcept {
+#ifdef _WIN32
+	HANDLE handle = nullptr;
+	if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &handle,
+	                    THREAD_QUERY_LIMITED_INFORMATION, FALSE, 0) != 0) {
+		return handle;
+	}
+#endif
+	return nullptr;
+}
 
 ThreadTable*          g_tables = nullptr;
 std::atomic<uint32_t> g_tables_used {0};
@@ -193,6 +229,12 @@ ThreadTable* ClaimTable() noexcept {
 				table.last_readback_ns  = 0;
 				table.records           = 0;
 				table.suppress_gpu_sync = false;
+				if (void* old = table.os_handle.exchange(OpenSelfHandle(), std::memory_order_acq_rel); old != nullptr) {
+#ifdef _WIN32
+					CloseHandle(static_cast<HANDLE>(old));
+#endif
+				}
+				table.cpu_reset.store(true, std::memory_order_release);
 				NameTable(table);
 				auto current = g_tables_used.load(std::memory_order_relaxed);
 				while (current < i + 1 &&
@@ -295,6 +337,7 @@ void Report(double seconds, uint64_t frames) {
 		uint64_t           n[PrimCount];
 		uint64_t           ns[PrimCount];
 		uint64_t           total_ns;
+		uint64_t           cpu_ns;
 	};
 	struct ObjectRow {
 		const ThreadTable* table;
@@ -314,14 +357,27 @@ void Report(double seconds, uint64_t frames) {
 	std::vector<ThreadRow> threads;
 	std::vector<ObjectRow> objects;
 	std::vector<SubmitRow> submits;
-	uint64_t               guest_total_ns = 0, host_total_ns = 0, objects_dropped = 0;
+	uint64_t               guest_total_ns = 0, host_total_ns = 0, objects_dropped = 0, guest_cpu_ns = 0;
 	uint64_t               prim_all_ns[PrimCount] {}, prim_all_n[PrimCount] {};
 	for (uint32_t t = 0; t < used; t++) {
 		auto& table = g_tables[t];
-		if (!table.dirty.exchange(false, std::memory_order_relaxed)) {
+		// CPU time first: a thread that ran without waiting is still shown.
+		uint64_t cpu_ns = 0;
+		if (void* handle = table.os_handle.load(std::memory_order_acquire); handle != nullptr) {
+			const auto now_cpu = ThreadCpu100ns(handle);
+			if (table.cpu_reset.exchange(false, std::memory_order_acq_rel)) {
+				table.last_cpu_100ns = 0;
+			}
+			cpu_ns               = now_cpu > table.last_cpu_100ns ? (now_cpu - table.last_cpu_100ns) * 100u : 0;
+			table.last_cpu_100ns = now_cpu;
+		}
+		if (cpu_ns != 0 && table.guest.load(std::memory_order_relaxed)) {
+			guest_cpu_ns += cpu_ns;
+		}
+		if (!table.dirty.exchange(false, std::memory_order_relaxed) && cpu_ns == 0) {
 			continue;
 		}
-		ThreadRow row {&table, {}, {}, 0};
+		ThreadRow row {&table, {}, {}, 0, cpu_ns};
 		for (size_t p = 0; p < PrimCount; p++) {
 			row.n[p]  = Take(table.prim_n[p]);
 			row.ns[p] = Take(table.prim_ns[p]);
@@ -333,7 +389,7 @@ void Report(double seconds, uint64_t frames) {
 			}
 		}
 		(table.guest.load(std::memory_order_relaxed) ? guest_total_ns : host_total_ns) += row.total_ns;
-		if (row.total_ns != 0) {
+		if (row.total_ns != 0 || row.cpu_ns != 0) {
 			threads.push_back(row);
 		}
 		objects_dropped += Take(table.objects_dropped);
@@ -431,8 +487,8 @@ void Report(double seconds, uint64_t frames) {
 			rest_ns += row.total_ns;
 			continue;
 		}
-		std::snprintf(line, sizeof(line), "[guest-wait]   %s: %.2f ms/f |", ThreadLabel(*row.table).c_str(),
-		              ms_f(row.total_ns));
+		std::snprintf(line, sizeof(line), "[guest-wait]   %s: %.2f ms/f (cpu %.2f ms/f) |",
+		              ThreadLabel(*row.table).c_str(), ms_f(row.total_ns), ms_f(row.cpu_ns));
 		text += line;
 		std::array<size_t, PrimCount> order {};
 		for (size_t p = 0; p < PrimCount; p++) {
@@ -469,6 +525,28 @@ void Report(double seconds, uint64_t frames) {
 		              "[guest-wait]   %llu waits not itemised (a thread's object table was full; the totals have them)\n",
 		              static_cast<unsigned long long>(objects_dropped));
 		text += line;
+	}
+
+	// [guest-cpu] v445t: each thread's frame = cpu (running: guest code + the emulator's HLE and
+	// fault handlers, whose blocked part is in [guest-wait]) + blocked + ready-not-running.
+	{
+		std::sort(threads.begin(), threads.end(),
+		          [](const ThreadRow& a, const ThreadRow& b) { return a.cpu_ns > b.cpu_ns; });
+		const double frame_ms = frames != 0 ? seconds * 1000.0 / static_cast<double>(frames) : 0.0;
+		std::snprintf(line, sizeof(line),
+		              "[guest-cpu] frame %.2f ms | all guest threads cpu %.2f ms/f | per thread: cpu / blocked / "
+		              "rest (ready or in guest spin) ms/f\n",
+		              frame_ms, ms_f(guest_cpu_ns));
+		text += line;
+		for (size_t i = 0; i < threads.size() && i < top; i++) {
+			const auto&  row  = threads[i];
+			const double cpu  = ms_f(row.cpu_ns);
+			const double blk  = ms_f(row.total_ns);
+			const double rest = frame_ms - cpu - blk;
+			std::snprintf(line, sizeof(line), "[guest-cpu]   %s: cpu %.2f | blocked %.2f | rest %.2f\n",
+			              ThreadLabel(*row.table).c_str(), cpu, blk, rest > 0.0 ? rest : 0.0);
+			text += line;
+		}
 	}
 
 	// [guest-submit]
