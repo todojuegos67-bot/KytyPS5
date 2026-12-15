@@ -1,0 +1,153 @@
+#ifndef EMULATOR_SRC_GRAPHICS_GUEST_GPU_MT_ENGANCHE_H_
+#define EMULATOR_SRC_GRAPHICS_GUEST_GPU_MT_ENGANCHE_H_
+// (kyty-base-multihilo, paso 3) Enganche del orquestador en el hilo de render (GuestGpu::Process).
+//
+// KYTY_MT=0 (por defecto): `Activo()` es false; GuestGpu::Process no llama a nada de aqui (camino actual, byte a byte).
+// KYTY_MT=1: cada envio se clasifica UNA vez (primer trozo) y se cuenta con su motivo. En este paso ningun envio entra al
+// orquestador: el traductor Kyty no puede grabar ninguna draw con seguridad (docs/DISENO-MULTIHILO.md §13, motivo
+// "imagen sin vista hasta materializar"), asi que todo sigue por el camino actual y el log [mt] dice por que.
+// Sin tipos de Kyty: la simulacion lo incluye tal cual.
+#include "graphics/guest_gpu/mt/mtTrad.h"
+#include "graphics/guest_gpu/mt/orquestador.h"
+
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+
+namespace Libs::Graphics::Mt::Enganche {
+
+// Por que un envio va por el camino actual. Indices fijos de los contadores.
+enum class Camino : uint8_t {
+	Orquestador = 0, // (no se da en este paso)
+	DcbSinTraductor,  // DCB grafica: el traductor no puede grabar draws (ticket de imagen opaco)
+	DcbConCcb,        // DCB con constant commands (CE): no particionable aun
+	Acb,              // cola de computo
+	Especulacion,     // KYTY_SPECULATE (modos 1/3/4) activo: su propio camino
+	Tej,              // KYTY_TEJ activo
+	Otro,             // flip, frontera de fotograma
+	Num
+};
+
+[[nodiscard]] inline const char* Nombre(Camino c) noexcept {
+	switch (c) {
+		case Camino::Orquestador: return "orquestador";
+		case Camino::DcbSinTraductor: return "dcb: traductor sin vista de imagen";
+		case Camino::DcbConCcb: return "dcb con CE";
+		case Camino::Acb: return "acb";
+		case Camino::Especulacion: return "especulacion (modo 1/3/4)";
+		case Camino::Tej: return "tej";
+		case Camino::Otro: return "flip/frontera";
+		default: return "?";
+	}
+}
+
+struct Envio {
+	bool     graficos   = false; // SubmissionType::Graphics
+	bool     computo    = false; // SubmissionType::Compute
+	uint32_t cola       = 0;     // queue_id (0 = grafica)
+	bool     con_ccb    = false; // constant_commands no vacio
+	uint32_t modo_spec  = 0;     // kyty_local_speculate_mode
+	uint32_t modo_tej   = 0;     // Tej::Mode()
+};
+
+// Pura y determinista. Lo que no se sabe hacer seguro va por el camino actual con su motivo.
+[[nodiscard]] inline Camino Clasifica(const Envio& e) noexcept {
+	if (e.computo || e.cola != 0) return Camino::Acb;
+	if (!e.graficos) return Camino::Otro;
+	if (e.modo_spec != 0) return Camino::Especulacion;
+	if (e.modo_tej != 0) return Camino::Tej;
+	if (e.con_ccb) return Camino::DcbConCcb;
+	return Camino::DcbSinTraductor;
+}
+
+// Estado del enganche: solo lo toca el hilo de render (sin atomicos: un hilo).
+struct Estado {
+	Config                                                       cfg;
+	std::array<uint64_t, static_cast<size_t>(Camino::Num)>       envios {};
+	std::array<uint64_t, static_cast<size_t>(Trad::Motivo::Num)> cortes {};
+	uint64_t trozos = 0, descartes = 0, verificados = 0, diferencias = 0;
+	uint64_t draws_orq = 0, draws_total = 0; // (draws_total: lo cuenta quien sepa; 0 = no medido)
+	uint64_t render_ns = 0, render_n = 0;
+	std::chrono::steady_clock::time_point ultimo = std::chrono::steady_clock::now();
+	bool                                  anunciado = false;
+};
+
+[[nodiscard]] inline Estado& G() {
+	static Estado s {Config::DesdeEntorno()};
+	return s;
+}
+
+// Leido una vez: con KYTY_MT=0 el render no entra aqui.
+[[nodiscard]] inline bool Activo() {
+	static const bool on = G().cfg.activo;
+	return on;
+}
+
+// (hilo de render) Escribe [mt] si pasaron 5 s; `forzar` para la simulacion.
+inline void Log(bool forzar = false) {
+	Estado&    s   = G();
+	const auto now = std::chrono::steady_clock::now();
+	if (!s.anunciado) {
+		s.anunciado = true;
+		std::printf("[mt] KYTY_MT=1 hilos=%u trozo=%u verifica=%d: paso 3, el traductor Kyty no graba draws aun "
+		            "(ticket de imagen opaco): todo va por el camino actual\n",
+		            s.cfg.hilos, s.cfg.tam_trozo, s.cfg.verifica ? 1 : 0);
+	}
+	const double seg = std::chrono::duration<double>(now - s.ultimo).count();
+	if (!forzar && seg < 5.0) return;
+	uint64_t total = 0;
+	for (auto n: s.envios) total += n;
+	std::printf("[mt] %.1f s: envios %llu (orquestador %llu", seg, static_cast<unsigned long long>(total),
+	            static_cast<unsigned long long>(s.envios[0]));
+	for (size_t i = 1; i < s.envios.size(); ++i)
+		if (s.envios[i] != 0)
+			std::printf(", %s %llu", Nombre(static_cast<Camino>(i)), static_cast<unsigned long long>(s.envios[i]));
+	std::printf("); trozos %llu, cortes", static_cast<unsigned long long>(s.trozos));
+	for (size_t i = 1; i < s.cortes.size(); ++i)
+		std::printf(" %s=%llu", Trad::Nombre(static_cast<Trad::Motivo>(i)), static_cast<unsigned long long>(s.cortes[i]));
+	const double pct = s.draws_total != 0 ? 100.0 * static_cast<double>(s.draws_orq) / static_cast<double>(s.draws_total) : 0.0;
+	std::printf("; descartes %llu, verificados %llu, diferencias %llu; draws por el orquestador %.1f %%; render %.2f ms/s "
+	            "(%.3f ms por pasada de envio grafico)\n",
+	            static_cast<unsigned long long>(s.descartes), static_cast<unsigned long long>(s.verificados),
+	            static_cast<unsigned long long>(s.diferencias), pct, seg > 0 ? static_cast<double>(s.render_ns) / 1e6 / seg : 0.0,
+	            s.render_n != 0 ? static_cast<double>(s.render_ns) / 1e6 / static_cast<double>(s.render_n) : 0.0);
+	std::fflush(stdout);
+	s.envios = {};
+	s.cortes = {};
+	s.trozos = s.descartes = s.verificados = s.diferencias = s.draws_orq = s.draws_total = 0;
+	s.render_ns = s.render_n = 0;
+	s.ultimo                 = now;
+}
+
+// (hilo de render, primer trozo de un envio) Cuenta el envio. Devuelve si va por el orquestador (en este paso: nunca).
+[[nodiscard]] inline bool Nota(const Envio& e) {
+	const Camino c = Clasifica(e);
+	++G().envios[static_cast<size_t>(c)];
+	return c == Camino::Orquestador;
+}
+
+// (hilo de render) Mide el tiempo de cada trozo de un envio grafico de la cola 0 (todo GuestGpu::Process).
+class Tiempo {
+public:
+	explicit Tiempo(bool medir): m_on(medir) {
+		if (m_on) m_t0 = std::chrono::steady_clock::now();
+	}
+	~Tiempo() {
+		if (!m_on) return;
+		G().render_ns += static_cast<uint64_t>(
+		    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - m_t0).count());
+		++G().render_n;
+		Log();
+	}
+	Tiempo(const Tiempo&)            = delete;
+	Tiempo& operator=(const Tiempo&) = delete;
+
+private:
+	bool                                  m_on;
+	std::chrono::steady_clock::time_point m_t0 {};
+};
+
+} // namespace Libs::Graphics::Mt::Enganche
+
+#endif

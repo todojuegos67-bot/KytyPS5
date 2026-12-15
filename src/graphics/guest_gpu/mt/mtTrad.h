@@ -1,0 +1,106 @@
+#ifndef EMULATOR_SRC_GRAPHICS_GUEST_GPU_MT_MTTRAD_H_
+#define EMULATOR_SRC_GRAPHICS_GUEST_GPU_MT_MTTRAD_H_
+// (kyty-base-multihilo, paso 3) Contexto del hilo de traduccion (docs/DISENO-MULTIHILO.md §8, §13).
+//
+// Un traductor solo hace llamadas T. Cada acierto que usa se apunta aqui (para MaterializarAciertos, en orden); el primer
+// fallo o la primera llamada que no es T corta el trozo en ese elemento y guarda el motivo. Generico: no depende de tipos
+// de Kyty (HitB / TicketI los pone quien lo usa), asi la simulacion (tests/MtOrquestadorSim.cpp) ejerce este mismo codigo.
+//
+// Sin un `Ambito` abierto en el hilo (siempre, con KYTY_MT=0) `Activo()` es false y nada de esto hace nada.
+#include <cstddef>
+#include <cstdint>
+#include <utility>
+#include <vector>
+
+namespace Libs::Graphics::Mt::Trad {
+
+// Motivos de corte (y de "camino actual"). Orden fijo: son indices de los contadores del log [mt].
+enum class Motivo : uint8_t {
+	Ninguno = 0,
+	FalloBufer,      // LookupBufferMh: miss
+	FalloImagen,     // ResolveImageMt: sin acierto
+	ImagenOpaca,     // el ticket no da vista: la draw no se puede grabar antes de MaterializeImage
+	SubidaBufer,     // ObtainBuffer sube datos y protege paginas: es M
+	Pipeline,        // crear o esperar un pipeline: es M
+	EfectoCompartido, // etiqueta, MarkGpuWritten, lectura de vuelta, estado compartido
+	Num
+};
+
+[[nodiscard]] inline const char* Nombre(Motivo m) noexcept {
+	switch (m) {
+		case Motivo::FalloBufer: return "fallo de bufer";
+		case Motivo::FalloImagen: return "fallo de imagen";
+		case Motivo::ImagenOpaca: return "imagen sin vista hasta materializar";
+		case Motivo::SubidaBufer: return "subida de bufer (M)";
+		case Motivo::Pipeline: return "pipeline (M)";
+		case Motivo::EfectoCompartido: return "efecto compartido (M)";
+		default: return "ninguno";
+	}
+}
+
+template <class HitB, class TicketI>
+struct Ctx {
+	std::vector<std::pair<size_t, HitB>>    buferes;  // (elemento, acierto)
+	std::vector<std::pair<size_t, TicketI>> imagenes; // (elemento, ticket)
+	Motivo                                  corte    = Motivo::Ninguno;
+	size_t                                  elem     = 0; // elemento que se traduce ahora
+	size_t                                  elem_corte = 0;
+
+	void Limpia() {
+		buferes.clear();
+		imagenes.clear();
+		corte      = Motivo::Ninguno;
+		elem       = 0;
+		elem_corte = 0;
+	}
+};
+
+// Puntero opaco al Ctx del hilo (uno por hilo; nunca compartido). Nulo fuera de un traductor.
+inline thread_local void* t_ctx = nullptr;
+
+[[nodiscard]] inline bool Activo() noexcept { return t_ctx != nullptr; }
+
+template <class HitB, class TicketI>
+[[nodiscard]] inline Ctx<HitB, TicketI>& Actual() noexcept {
+	return *static_cast<Ctx<HitB, TicketI>*>(t_ctx);
+}
+
+// RAII: instala el Ctx del trozo en este hilo y lo quita al salir (anidar no se permite: un traductor, un trozo).
+template <class HitB, class TicketI>
+class Ambito {
+public:
+	explicit Ambito(Ctx<HitB, TicketI>& c) noexcept: m_prev(t_ctx) { t_ctx = &c; }
+	~Ambito() { t_ctx = m_prev; }
+	Ambito(const Ambito&)            = delete;
+	Ambito& operator=(const Ambito&) = delete;
+
+private:
+	void* m_prev;
+};
+
+// Corta el trozo en el elemento actual (el primer motivo gana). Devuelve false para encadenar con `return`.
+template <class HitB, class TicketI>
+inline bool Cortar(Motivo m) noexcept {
+	auto& c = Actual<HitB, TicketI>();
+	if (c.corte == Motivo::Ninguno) {
+		c.corte      = m;
+		c.elem_corte = c.elem;
+	}
+	return false;
+}
+
+template <class HitB, class TicketI>
+inline void ApuntaBufer(const HitB& h) {
+	auto& c = Actual<HitB, TicketI>();
+	c.buferes.emplace_back(c.elem, h);
+}
+
+template <class HitB, class TicketI>
+inline void ApuntaImagen(TicketI t) {
+	auto& c = Actual<HitB, TicketI>();
+	c.imagenes.emplace_back(c.elem, std::move(t));
+}
+
+} // namespace Libs::Graphics::Mt::Trad
+
+#endif

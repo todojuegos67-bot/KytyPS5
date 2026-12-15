@@ -160,6 +160,7 @@
 #include "local/gpu-pm4.h" // (gpu-pm4, KYTY_GPU_PM4: etiquetas escritas por la GPU)
 #include "local/repite-medida.h" // (repite-medida, KYTY_REPITE_MEDIDA=1)
 #include "local/modo4-mezcla.h" // (modo4-mezcla, KYTY_MODO4_MEZCLA)
+#include "graphics/guest_gpu/mt/enganche.h" // (mt paso 3, KYTY_MT)
 #include <string>
 #include <vector>
 
@@ -3148,6 +3149,14 @@ bool GuestGpu::Process(Submission& submission) {
 		~RepiteDone() { scope.Complete(s.command_complete); }
 	} repite_done {repite_dcb, submission};
 	const bool first_slice = !submission.started;
+	// (mt paso 3, KYTY_MT=1; mt/enganche.h) Cada envio se cuenta una vez con su camino y su motivo; en este paso ninguno entra
+	// al orquestador (todo sigue por el camino actual de abajo). Con KYTY_MT=0 Activo() es false: no hace nada.
+	const bool mt_on = Mt::Enganche::Activo() && GuestGpu::IsGpuThread();
+	if (mt_on && first_slice)
+		(void)Mt::Enganche::Nota({submission.type == SubmissionType::Graphics, submission.type == SubmissionType::Compute,
+		                          submission.queue_id, !submission.constant_commands.empty(),
+		                          kyty_local_speculate_mode.load(std::memory_order_relaxed), static_cast<uint32_t>(Tej::Mode())});
+	const Mt::Enganche::Tiempo mt_tiempo(mt_on && submission.queue_id == 0 && submission.type == SubmissionType::Graphics);
 	const PrepMt::ProcessTimer prep_timer; // (prep-mt: ms/fot del render en Process, A/B)
 	// (cola1, KYTY_COLA1=1: solo mide) el trozo, con su tipo; un cull de la cola 0 lleva sus marcas de GPU.
 	const bool cola1_q0 = Cola1::On() && submission.queue_id == 0 && submission.type == SubmissionType::Graphics &&

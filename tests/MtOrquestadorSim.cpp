@@ -9,6 +9,8 @@
 // y ejerce el verificador KYTY_MT_VERIFICA del orquestador. Controles con errores metidos a proposito.
 //   g++ -std=c++20 -O2 -pthread -I src tests/MtOrquestadorSim.cpp -o /tmp/mtsim && /tmp/mtsim 5000 3
 //   (TSan) g++ -std=c++20 -O1 -g -fsanitize=thread -pthread -I src tests/MtOrquestadorSim.cpp -o /tmp/mtsim_tsan
+#include "graphics/guest_gpu/mt/enganche.h" // (paso 3: Clasifica y log [mt] reales)
+#include "graphics/guest_gpu/mt/mtTrad.h"   // (paso 3: contexto real del traductor)
 #include "graphics/guest_gpu/mt/orquestador.h"
 #include "local/buffercache-mh.h"
 
@@ -34,7 +36,7 @@ struct Elem {
 };
 
 // Errores metidos a proposito (controles).
-enum class Error { Ninguno, NoCorta, NoComparaId, EfectosFueraDeOrden };
+enum class Error { Ninguno, NoCorta, NoComparaId, EfectosFueraDeOrden, CtxSinLimpiar };
 
 // Estado del emulador simulado. Las caches solo se escriben en M (hilo orquestador); T lee sin cerrojo.
 struct Mundo {
@@ -152,27 +154,62 @@ struct Backend {
 
 	bool EnOrden(const Elem& e) const { return e.tipo == Elem::Espera || e.tipo == Elem::LeeMem; }
 
-	// T: graba en el secundario de su Lane; solo llamadas T. Fallo de cache -> corte.
+	// T: graba en el secundario de su Lane; solo llamadas T. Los aciertos y el corte van por el contexto REAL del
+	// traductor (mt/mtTrad.h: Ctx, Ambito, Cortar, ApuntaBufer/ApuntaImagen), uno por hilo; de ahi salen los aciertos.
+	using CtxS = Trad::Ctx<HitB, Ticket>;
 	size_t Traducir(std::span<const Elem> e, size_t desde, size_t hasta, Salida& out, Peticion& pet) const {
+		static thread_local CtxS ctx;
+		static thread_local CtxS anterior; // (control: los aciertos que apunto la llamada anterior de este hilo)
+		ctx.Limpia();
+		if (err == Error::CtxSinLimpiar) { // (control: no limpia lo del trozo anterior; acotado a una llamada)
+			ctx.buferes  = anterior.buferes;
+			ctx.imagenes = anterior.imagenes;
+		}
+		const size_t viejos = ctx.buferes.size();
+		const Trad::Ambito<HitB, Ticket> ambito(ctx);
+		struct Pos {
+			size_t elem, cmd, ef;
+		};
+		std::vector<Pos> pos;
 		out.secundario = true;
+		size_t fin     = hasta;
 		for (size_t i = desde; i < hasta; ++i) {
 			const Elem& x = e[i];
+			ctx.elem      = i;
 			if (x.tipo == Elem::Draw) {
 				HitB         hb;
 				const bool   okb = LookupBufferMh(*w, x.kb, hb);
 				const Ticket ti  = ResolveImageMt(*w, x.ki);
-				if ((!okb || ti.id == 0) && err != Error::NoCorta) {
+				if (!okb) (void)Trad::Cortar<HitB, Ticket>(Trad::Motivo::FalloBufer);
+				if (ti.id == 0) (void)Trad::Cortar<HitB, Ticket>(Trad::Motivo::FalloImagen);
+				if (ctx.corte != Trad::Motivo::Ninguno && err != Error::NoCorta) {
 					pet = {x.kb, x.ki};
-					return i;
+					fin = i;
+					break;
 				}
-				out.aciertos.push_back({i, out.cmds.size(), out.efectos.size(), x.kb, x.ki, hb, ti});
+				ctx.corte = Trad::Motivo::Ninguno;
+				Trad::ApuntaBufer<HitB, Ticket>(hb);
+				Trad::ApuntaImagen<HitB, Ticket>(ti);
+				pos.push_back({i, out.cmds.size(), out.efectos.size()});
 				out.cmds.push_back(CmdDraw(x.kb, hb.id, x.ki, ti.id));
 			} else if (x.tipo == Elem::Etiqueta) {
 				out.cmds.push_back(Cmd(2, x.dir, x.valor));
 				out.efectos.push_back(Cmd(2, x.dir, x.valor));
 			}
 		}
-		return hasta;
+		if (err == Error::CtxSinLimpiar) {
+			anterior.buferes.assign(ctx.buferes.begin() + static_cast<std::ptrdiff_t>(viejos), ctx.buferes.end());
+			anterior.imagenes.assign(ctx.imagenes.begin() + static_cast<std::ptrdiff_t>(viejos), ctx.imagenes.end());
+		}
+		// Aciertos apuntados -> lista para MaterializarAciertos (en orden; bufer e imagen del mismo elemento).
+		const size_t nb = ctx.buferes.size(), np = pos.size();
+		for (size_t j = 0; j < nb && j < ctx.imagenes.size(); ++j) {
+			const size_t el = ctx.buferes[j].first;
+			const Pos&   p  = j + np >= nb ? pos[j + np - nb] : Pos {el, 0, 0}; // (los del trozo son los ultimos np)
+			const Elem   xe = el < e.size() ? e[el] : Elem {}; // (control: un acierto viejo puede ser de otro envio)
+			out.aciertos.push_back({el, p.cmd, p.ef, xe.kb, xe.ki, ctx.buferes[j].second, ctx.imagenes[j].second});
+		}
+		return fin;
 	}
 	void Materializar(const Peticion& p) {
 		(void)MaterializeBufferMh(*w, p.kb, nullptr, err);
@@ -378,8 +415,27 @@ int main(int argc, char** argv) {
 	const Totales c3 = Correr(cc, 777, Error::EfectosFueraDeOrden, false, 4);
 	Imprime("CONTROL no corta ante fallo   ", 777, c1);
 	Imprime("CONTROL no compara el id      ", 777, c2);
+	const Totales c4 = Correr(cc, 777, Error::CtxSinLimpiar, true, 4);
 	Imprime("CONTROL efectos fuera de orden", 777, c3);
-	const bool controles = c1.diferencias > 0 && c1.verif_dif > 0 && c2.diferencias > 0 && c2.verif_dif > 0 && c3.diferencias > 0;
+	Imprime("CONTROL contexto sin limpiar  ", 777, c4);
+	// Enganche (mt/enganche.h): en el paso 3 ningun envio entra al orquestador; todas las combinaciones tienen motivo.
+	uint64_t combinaciones = 0, al_orquestador = 0;
+	for (int g = 0; g < 2; ++g)
+		for (int c = 0; c < 2; ++c)
+			for (uint32_t q = 0; q < 3; ++q)
+				for (int ccb = 0; ccb < 2; ++ccb)
+					for (uint32_t sp = 0; sp < 5; ++sp)
+						for (uint32_t tj = 0; tj < 3; ++tj) {
+							const Enganche::Envio env {g == 1, c == 1, q, ccb == 1, sp, tj};
+							++combinaciones;
+							if (Enganche::Nota(env)) ++al_orquestador;
+						}
+	Enganche::Log(true);
+	std::printf("[mt-sim] enganche: %llu combinaciones, al orquestador %llu (debe ser 0 en el paso 3)\n",
+	            static_cast<unsigned long long>(combinaciones), static_cast<unsigned long long>(al_orquestador));
+	ok = ok && al_orquestador == 0;
+	const bool controles = c1.diferencias > 0 && c1.verif_dif > 0 && c2.diferencias > 0 && c2.verif_dif > 0 && c3.diferencias > 0 &&
+	                       (c4.diferencias > 0 || c4.verif_dif > 0);
 	std::printf("[mt-sim] resultado: %s; controles detectados: %s\n", ok ? "0 diferencias" : "HAY DIFERENCIAS",
 	            controles ? "si" : "NO");
 	return ok && controles ? 0 : 1;

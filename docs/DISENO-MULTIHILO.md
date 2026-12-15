@@ -152,3 +152,37 @@ Falta (no conectado al hilo de render): el traductor Kyty que grabe un trozo en 
 Hoy el camino de draw llama a M directamente: `renderDraw.cpp` 949, 1273, 1497, 1794, 1940, 2028; `renderCompute.cpp`
 810, 1795, 1822, 1834, 1853, 2069; `depthRenderTarget.cpp` 338, 368, 370, 447; `colorRenderTarget.cpp` 361; además los
 anillos/descriptores por hilo y `Spec::State` (rechazos) del modo 4. Cada sitio tiene que pasar a T + acierto apuntado.
+
+## 13. Paso 3 (15/12): enganche y contexto del traductor; el traductor Kyty NO graba draws todavia
+
+Hecho:
+- `mt/mtTrad.h`: contexto por hilo del traductor (`Ctx`, `Ambito`, `Cortar(motivo)`, `ApuntaBufer`, `ApuntaImagen`),
+  generico. La simulacion lo usa tal cual (los aciertos de `MaterializarAciertos` salen de el).
+- `mt/enganche.h` + `GuestGpu::Process` (graphicsRun.cpp): con `KYTY_MT=1` cada envio se clasifica una vez y se cuenta
+  con su motivo; log `[mt]` cada 5 s. **Ningun envio entra al orquestador** en este paso. Con `KYTY_MT=0`, `Activo()` es
+  un `static const bool` falso: no se llama a nada mas.
+- Simulacion: 3 semillas x 5000 casos, N=1 y N=1-8, 0 diferencias; TSan limpio; 4 controles detectados (nuevo:
+  contexto sin limpiar entre trozos).
+
+Bloqueo encontrado (por eso 0 % de draws):
+- `TextureCache::ImageTicket` es opaco: el traductor no tiene `ImageId`, `Image&` ni vista hasta `MaterializeImage`.
+  Toda draw liga al menos un render target (colorRenderTarget.cpp 361, depthRenderTarget.cpp 338/368/370/447,
+  renderDraw.cpp 949/952) y casi todas muestrean texturas (descriptors.cpp 1638, 1674, 1792, 1997, 2545). Sin
+  `VkImageView` no se puede grabar el secundario. Cortar ahi = cortar en el primer elemento de cada draw.
+- `ObtainBuffer` (renderDraw.cpp 1273, 1497, 2028; descriptors.cpp 171, 1248; renderCompute.cpp 810;
+  renderSuperResolution.cpp 500; graphicsRun.cpp 4555) sube datos y protege paginas: es M. `LookupBufferMh` no dice si
+  el rango tiene escrituras de la CPU pendientes de subir, asi que un acierto no basta para grabar.
+- Pipelines (renderDraw.cpp 1940; renderCompute.cpp 1795, 1822, 1834, 1853): crean o esperan; los aciertos sin cerrojo
+  (`FindGraphicsFast` / `FindComputeFast`) existen, pero sin imagen la draw corta antes.
+- `MarkGpuWritten` (depthRenderTarget.cpp 374, 472; renderDraw.cpp 3139) y `FindBuffer` de registro (renderDraw.cpp
+  1794, renderCompute.cpp 2069, descriptors.cpp 2401) son M.
+- Los sitios no se han tocado: sin un traductor que los recorra, una rama T seria codigo sin ejercitar.
+
+Para desbloquear (decision de diseno, no de este paso):
+1. mh-texturas: que el ticket con acierto de una imagen ya registrada y sin cambios de epoca de un handle de vista
+   (solo lectura, valido mientras dure una seccion EBR como la de mh-buffers); `MaterializeImage` compara y, si cambio,
+   descarta desde ese draw (lo que ya hace `MaterializarAciertos`).
+2. mh-buffers: `LookupBufferMh` debe dar miss si el rango tiene escrituras de la CPU sin subir (o devolver la subida
+   como peticion M que va antes del secundario en la union, §4 paso 2).
+3. Con 1 y 2: traductor = ejecutor lector (`ReadCatalogOf`) + `CommandProcessor` propio desde la instantanea de
+   `SetStateOnly`, grabando en `Lane::Begin` con el `Ctx` instalado; los sitios de arriba pasan a T + `Apunta*`.
