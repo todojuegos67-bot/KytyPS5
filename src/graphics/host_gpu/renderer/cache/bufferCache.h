@@ -401,8 +401,9 @@ private:
 	// huecos fijos de descarga de 2 MB (hechos una vez: sin reservas en el hilo de la GPU por ventana).
 	struct BufSingleBack {
 		std::shared_ptr<Buffer>               staging;
-		uint64_t                              end  = 0;
-		uint64_t                              tick = 0;
+		uint64_t                              end    = 0;
+		uint64_t                              offset = 0; // en staging (compartido por las ventanas de un borrado)
+		uint64_t                              tick   = 0;
 		BufSingle::Kind                       kind = BufSingle::Kind::Other;
 		std::chrono::steady_clock::time_point start;
 	};
@@ -421,14 +422,20 @@ private:
 	std::vector<std::unique_ptr<Buffer>>  m_bs_slots;
 	std::vector<bool>                     m_bs_slot_busy;
 	uint64_t                              m_bs_token  = 0;
+	std::unordered_set<uint64_t>          m_bs_churn;
+	std::map<uint64_t, BufferId>          m_bs_zombie_of; // ventana -> bufer retirado que la tiene en VRAM
+	std::vector<BufferId>                 m_bs_zombies; // ventanas de espejos borrados/unidos: no se sueltan mas
 	uint64_t                              m_bs_cursor = 0;
 	PageManager*                          m_bs_pages  = nullptr;
-	[[nodiscard]] bool                    BufSingleRecordCopy(Buffer& buffer, uint64_t vaddr, uint64_t size, Buffer& dst);
+	[[nodiscard]] bool                    BufSingleRecordCopy(Buffer& buffer, uint64_t vaddr, uint64_t size, Buffer& dst, uint64_t dst_offset = 0);
 	[[nodiscard]] Buffer*                 BufSingleOwner(uint64_t vaddr, uint64_t size);
-	bool BufSingleStartRestore(uint64_t begin, BufSingle::Kind kind, Buffer* from);
+	bool BufSingleStartRestore(uint64_t begin, BufSingle::Kind kind, Buffer* from,
+	                           const std::shared_ptr<Buffer>& shared = nullptr, uint64_t shared_offset = 0);
 	void BufSingleFinishRestore(uint64_t begin, bool wait);
 	void BufSingleUnwatch(uint64_t begin, uint64_t end);
-	void BufSingleRestoreBuffer(const Buffer& buffer, bool wait);
+	// Borrado/recolector: true = el bufer tiene ventanas que solo viven en su VRAM; queda vivo (sin registrar) hasta
+	// que vuelvan y RunBufSingle lo libera. El que llama no lo libera.
+	[[nodiscard]] bool BufSingleRetire(BufferId id);
 	[[nodiscard]] bool BufSingleEligible(uint64_t begin, uint64_t end, bool count);
 	[[nodiscard]] static bool BufSingleHostAligned(GraphicContext& graphics, const void* pointer, uint64_t size);
 	uint64_t              m_ring_generation = 0; // RingNative::Generation() the zones reflect

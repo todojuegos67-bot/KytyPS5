@@ -18,6 +18,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <thread>
 #include "graphics/host_gpu/pageManager.h"
@@ -135,6 +136,15 @@ std::deque<TickCmds> g_pending; // grabados o enviados, sin ejecutar
 uint64_t             g_current = 1, g_completed = 0;
 std::vector<std::pair<uint64_t, std::function<void()>>> g_deferred;
 static uint64_t g_cmds_validated = 0;
+uint64_t g_hook_us = 0, g_sync_worst = 0;
+#include <time.h>
+static uint64_t ThreadCpuUs() { timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return uint64_t(t.tv_sec) * 1000000 + t.tv_nsec / 1000; }
+struct HookTimer {
+	uint64_t  t0 = ThreadCpuUs();
+	uint64_t* acc;
+	explicit HookTimer(uint64_t* a) : acc(a) {}
+	~HookTimer() { *acc += ThreadCpuUs() - t0; }
+};
 std::atomic<uint64_t> g_discards{0}, g_backwrites{0};
 
 void ExecTick(TickCmds& t) {
@@ -221,6 +231,7 @@ struct CommandScheduler {
 		if (t >= g_current) Submit();
 		GpuRun(t);
 	}
+	template <typename F> void DeferRelease(F&& f) { g_deferred.push_back({g_current, std::function<void()>(std::move(f))}); }
 	template <typename F> void DeferOperation(F&& f) { g_deferred.push_back({g_current, std::function<void()>(std::move(f))}); }
 };
 
@@ -307,8 +318,9 @@ public:
 	// ---- copiado de bufferCache.h (miembros [buf-single])
 	struct BufSingleBack {
 		std::shared_ptr<Buffer>               staging;
-		uint64_t                              end  = 0;
-		uint64_t                              tick = 0;
+		uint64_t                              end    = 0;
+		uint64_t                              offset = 0;
+		uint64_t                              tick   = 0;
 		BufSingle::Kind                       kind = BufSingle::Kind::Other;
 		std::chrono::steady_clock::time_point start;
 	};
@@ -324,13 +336,18 @@ public:
 	std::vector<std::unique_ptr<Buffer>> m_bs_slots;
 	std::vector<bool>                    m_bs_slot_busy;
 	uint64_t                             m_bs_token = 0, m_bs_cursor = 0;
+	std::unordered_set<uint64_t>         m_bs_churn;
 	PageManager*                         m_bs_pages = nullptr;
-	bool    BufSingleRecordCopy(Buffer& buffer, uint64_t vaddr, uint64_t size, Buffer& dst);
+	bool    BufSingleRecordCopy(Buffer& buffer, uint64_t vaddr, uint64_t size, Buffer& dst, uint64_t dst_offset = 0);
 	Buffer* BufSingleOwner(uint64_t vaddr, uint64_t size);
-	bool    BufSingleStartRestore(uint64_t begin, BufSingle::Kind kind, Buffer* from);
+	bool    BufSingleStartRestore(uint64_t begin, BufSingle::Kind kind, Buffer* from, const std::shared_ptr<Buffer>& shared = nullptr, uint64_t shared_offset = 0);
+
 	void    BufSingleFinishRestore(uint64_t begin, bool wait);
 	void    BufSingleUnwatch(uint64_t begin, uint64_t end);
-	void    BufSingleRestoreBuffer(const Buffer& buffer, bool wait);
+	bool    BufSingleRetire(BufferId id);
+	std::map<uint64_t, BufferId>         m_bs_zombie_of;
+	std::vector<BufferId>                m_bs_zombies;
+	void ReleaseBuffer(BufferId id) { m_slot_buffers.m.erase(id.index); }
 	bool    BufSingleEligible(uint64_t begin, uint64_t end, bool count);
 	static bool BufSingleHostAligned(GraphicContext& graphics, const void* pointer, uint64_t size);
 	void    RunBufSingle();
@@ -352,21 +369,22 @@ public:
 		m_buffers.erase(b.CpuAddress());
 	}
 	void DeleteBuffer(BufferId id) {
-		BufSingleRestoreBuffer(m_slot_buffers[id], false);
+		bool kept;
+		{ HookTimer ht(&g_hook_us); kept = BufSingleRetire(id); }
 		Unregister(id);
-		m_slot_buffers[id].is_deleted = true;
+		if (kept) return;
 		auto owned = std::move(m_slot_buffers.m[id.index]);
 		m_slot_buffers.m.erase(id.index);
 		// DeferRelease: hasta que la marca actual acabe
 		auto* raw = owned.release();
 		m_scheduler.DeferOperation([raw] { delete raw; });
 	}
-	void GcErase(BufferId id) { // camino del recolector que borra en el acto tras esperar
+	void GcErase(BufferId id) { // camino del recolector: graba antes de su espera y borra en el acto despues
 		m_scheduler.Wait(g_current);
-		auto& b = m_slot_buffers[id];
-		BufSingleRestoreBuffer(b, true);
+		bool kept;
+		{ HookTimer ht(&g_hook_us); kept = BufSingleRetire(id); }
 		Unregister(id);
-		m_slot_buffers.m.erase(id.index);
+		if (!kept) m_slot_buffers.m.erase(id.index);
 	}
 };
 
@@ -417,6 +435,8 @@ bool TryWriteBacking(uint64_t v, const void* d, uint64_t s) {
 // ------------------------------------------------------------------ escenario
 using namespace Libs::Graphics;
 static BufferCache* C;
+static uint64_t g_frame_worst = 0, g_fault_worst = 0, g_frames_over1 = 0, g_frames_over05 = 0;
+static std::vector<uint64_t> g_frame_us;
 
 // Ganchos de memory.cpp (misma logica): BufSingleTouch / HandleTexOffloadFault.
 static bool Blocked(uint64_t p) { std::lock_guard l(g_protect_m); return W.applied[p] != 0; }
@@ -433,7 +453,9 @@ static void Fault(uint64_t page) {
 		return;
 	}
 	BufSingle::NoteCpu(page, PG);
+	const auto t0 = std::chrono::steady_clock::now();
 	C->BufSingleRestoreRange(page, PG, BufSingle::Kind::CpuFault);
+	g_fault_worst = std::max<uint64_t>(g_fault_worst, std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
 	if (BufSingle::Overlaps(page, PG)) V("fallo no resuelto", page);
 }
 
@@ -491,7 +513,11 @@ int main(int argc, char** argv) {
 			uint64_t p = W.P(a);
 			if (!W.cpu_dirty[p]) continue;
 			BufSingle::NoteCpu(a, PG);
-			if (BufSingle::Overlaps(a, PG)) cache.BufSingleRestoreRange(a, PG, BufSingle::Kind::Upload);
+			if (BufSingle::Overlaps(a, PG)) {
+				const auto t0 = std::chrono::steady_clock::now();
+				cache.BufSingleRestoreRange(a, PG, BufSingle::Kind::Upload);
+				g_sync_worst = std::max<uint64_t>(g_sync_worst, std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+			}
 			CheckRam(a, PG, "subida: RAM distinta del valor logico");
 			std::lock_guard l(W.m);
 			std::memcpy(g_dev[b.m_h].mem.data() + (a - b.CpuAddress()), &W.ram[p * PG], PG);
@@ -601,7 +627,17 @@ int main(int argc, char** argv) {
 				DrainProtectionHelper(ProtectDrainReason::Fault);
 			}
 		}
-		cache.RunBufSingle();
+		{
+			// tiempo de CPU del hilo (no de pared): en esta VM de 2 nucleos el trabajador y el SO le quitan el nucleo
+			const uint64_t c0 = ThreadCpuUs();
+			cache.RunBufSingle();
+			const uint64_t us = g_hook_us + (ThreadCpuUs() - c0);
+			g_frame_worst = std::max(g_frame_worst, us);
+			g_frames_over1 += us > 1000;
+			g_frames_over05 += us > 500;
+			g_frame_us.push_back(us);
+			g_hook_us = 0;
+		}
 		// envio y avance asincrono de la GPU (0-3 marcas de retraso)
 		cache.m_scheduler.Submit();
 		const uint64_t lag = R(4);
@@ -622,6 +658,10 @@ int main(int argc, char** argv) {
 	Readback(W.base, W.size);
 	CheckRam(W.base, W.size, "final: RAM distinta del valor logico");
 	for (uint64_t p = 0; p < pages; p++) if (W.dropped[p]) { V("final: pagina soltada", W.base + p * PG); break; }
+	std::sort(g_frame_us.begin(), g_frame_us.end());
+	if (!g_frame_us.empty()) std::printf("hilo GPU por fotograma: p50 %.3f ms p99 %.3f ms p99.9 %.3f ms, >0,5 ms %llu, >1 ms %llu fotogramas\n", g_frame_us[g_frame_us.size()/2]/1000.0, g_frame_us[g_frame_us.size()*99/100]/1000.0, g_frame_us[g_frame_us.size()*999/1000]/1000.0, (unsigned long long)g_frames_over05, (unsigned long long)g_frames_over1);
+	std::printf("peor hilo GPU por fotograma (RunBufSingle + borrados/recolector) %.2f ms | peor vuelta por fallo %.2f ms | peor vuelta por subida %.2f ms\n",
+	            g_frame_worst / 1000.0, g_fault_worst / 1000.0, g_sync_worst / 1000.0);
 	std::printf("semilla %llu modo %d: fotogramas %llu pasos %llu comandos validados %llu soltadas %llu paginas-devueltas %llu violaciones %llu\n",
 	            (unsigned long long)seed, mode, (unsigned long long)frames, (unsigned long long)steps,
 	            (unsigned long long)g_cmds_validated, (unsigned long long)g_discards.load(), (unsigned long long)g_backwrites.load(), (unsigned long long)g_viol.load());
