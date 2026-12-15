@@ -4550,6 +4550,16 @@ struct PipelineCache::ProgramCache {
 					const RenderContext::ReacquireScope reacquire;
 					return Libs::LibKernel::Memory::PeekGpuDword(address);
 				};
+				// KYTY_BDA_SRT_CENSUS=1 (solo log): tramo mapeado para el censo; apagado, nulo.
+				static const bool bda_census = [] {
+					const char* value = std::getenv("KYTY_BDA_SRT_CENSUS");
+					return value != nullptr && value[0] == '1';
+				}();
+				if (bda_census) {
+					runtime.range_mapped = +[](uint64_t address, uint64_t size) {
+						return Libs::LibKernel::Memory::TryClampRangeSize(address, size);
+					};
+				}
 				t_srt_shader_hash = params.hash;
 				bool materialized = false;
 				// v445z: KYTY_SRT_REPEAT_STATS.

@@ -22,6 +22,9 @@
 #include <fmt/format.h>
 #include <functional>
 #include <numeric>
+#include <map>
+#include <string>
+#include <tuple>
 #include <unordered_set>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
@@ -2668,6 +2671,93 @@ void NoteGpuSizedBuffer(uint64_t shader_hash) {
 	}
 }
 
+namespace {
+// KYTY_BDA_SRT_CENSUS=1 (apagado por defecto, solo log): censo de la cadena del BVH de PSR
+// (380b6ffba703cef1, 48ba2226632e8209, 1ca15ea9516b599e, a27bb60b3a21db3c) para decidir la
+// residencia del camino BDA. Solo usa los V# que el host ya evalua hoy (tras la espera de hoy si
+// la cuenta la escribe la GPU): sin lecturas, esperas ni sincronizaciones nuevas. Cada 5 s, por
+// shader, bufer y base: cuenta exacta (min, max, histograma log2), stride, bytes que tocaria la
+// cuenta maxima, tramo mapeado contiguo desde la base y cuantas veces cambio la cuenta en esa base.
+bool BdaCensusOn() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_BDA_SRT_CENSUS");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on;
+}
+bool BdaCensusShader(uint64_t shader_hash) {
+	return shader_hash == 0x380b6ffba703cef1ull || shader_hash == 0x48ba2226632e8209ull ||
+	       shader_hash == 0x1ca15ea9516b599eull || shader_hash == 0xa27bb60b3a21db3cull;
+}
+struct BdaCensusEntry {
+	uint64_t                 obs = 0, changes = 0, min = UINT64_MAX, max = 0, last = UINT64_MAX;
+	uint64_t                 stride = 0, mapped = 0, mapped_min = UINT64_MAX;
+	uint32_t                 written = 0, sized = 0, windows = 0;
+	std::array<uint32_t, 33> hist {};
+};
+std::mutex                                              g_census_mutex;
+std::map<std::tuple<uint64_t, uint32_t, uint64_t>, BdaCensusEntry> g_census;
+std::chrono::steady_clock::time_point                   g_census_last {};
+void BdaCensusNote(uint64_t shader_hash, uint32_t buffer, const DescriptorValue& value, bool written,
+                   bool sized, const SrtRuntime& runtime) {
+	const uint64_t base    = value.dwords[0] | (uint64_t {value.dwords[1] & 0xffffu} << 32u);
+	const uint64_t stride  = (value.dwords[1] >> 16u) & 0x3fffu;
+	const uint64_t records = value.dwords[2];
+	const uint64_t bytes   = records * (stride == 0u ? 1u : stride);
+	// Tramo mapeado contiguo: consulta de la tabla de rangos (cache por hilo), sin tocar la GPU.
+	const uint64_t mapped = runtime.range_mapped != nullptr && base != 0u
+	                            ? runtime.range_mapped(base, uint64_t {4} << 30u)
+	                            : 0u;
+	std::lock_guard lock(g_census_mutex);
+	auto&           e = g_census[{shader_hash, buffer, base}];
+	e.obs++;
+	e.written = written ? 1u : 0u;
+	e.stride  = stride;
+	if (sized) {
+		e.sized++; // cuenta conservadora (no exacta): no entra en min/max
+	} else {
+		if (e.last != UINT64_MAX && e.last != records) e.changes++;
+		e.last = records;
+		e.min  = std::min(e.min, records);
+		e.max  = std::max(e.max, records);
+		e.hist[records == 0u ? 0u : 64u - static_cast<uint32_t>(std::countl_zero(records))]++;
+		(void)bytes;
+	}
+	e.mapped     = std::max(e.mapped, mapped);
+	e.mapped_min = std::min(e.mapped_min, mapped);
+	const auto now = std::chrono::steady_clock::now();
+	if (g_census_last.time_since_epoch().count() == 0) g_census_last = now;
+	if (now - g_census_last < std::chrono::seconds(5)) return;
+	g_census_last = now;
+	std::string text;
+	std::map<uint64_t, uint32_t> bases_per_shader;
+	for (const auto& [key, c]: g_census) bases_per_shader[std::get<0>(key)]++;
+	for (const auto& [hash, n]: bases_per_shader) {
+		text += fmt::format("[bda-censo] {:016x}: {} bases distintas en 5 s\n", hash, n);
+	}
+	uint32_t lines = 0;
+	for (const auto& [key, c]: g_census) {
+		if (++lines > 64) {
+			text += fmt::format("[bda-censo] ... {} entradas mas\n", g_census.size() - 64);
+			break;
+		}
+		const uint64_t unit = c.stride == 0u ? 1u : c.stride;
+		std::string    hist;
+		for (uint32_t b = 0; b < c.hist.size(); b++) {
+			if (c.hist[b] != 0u) hist += fmt::format(" <2^{}:{}", b, c.hist[b]);
+		}
+		text += fmt::format(
+		    "[bda-censo] {:016x} bufer {} base 0x{:x} escrito={} stride {} | dispatches {} (cuenta conservadora {}) | "
+		    "cuenta min {} max {} cambios {} | bytes con la cuenta max {} | tramo mapeado {}..{} B |{}\n",
+		    std::get<0>(key), std::get<1>(key), std::get<2>(key), c.written, c.stride, c.obs, c.sized,
+		    c.min == UINT64_MAX ? 0 : c.min, c.max, c.changes, c.max * unit,
+		    c.mapped_min == UINT64_MAX ? 0 : c.mapped_min, c.mapped, hist);
+	}
+	std::fputs(text.c_str(), stderr);
+	g_census.clear();
+}
+} // namespace
+
 bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRuntime& runtime,
                               ResourceSnapshot& snapshot, ResourceSpecialization& specialization,
                               bool& served) {
@@ -2754,6 +2844,7 @@ bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRuntime& run
 	for (uint32_t i = 0; i < snapshot.buffers.size(); ++i) {
 		// KYTY_GPU_SIZED_DYNAMIC: the flat SRT dword holding this buffer's exact record count.
 		uint32_t gpu_records_flat = BufferResource::NoGpuRecords;
+		bool     census_sized     = false; // KYTY_BDA_SRT_CENSUS: cuenta conservadora, no exacta
 		uint32_t gpu_records_add_flat = BufferResource::NoGpuRecords;
 		uint32_t gpu_records_add      = 0;
 		bool     gpu_records_ssa      = false;
@@ -2929,6 +3020,7 @@ bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRuntime& run
 					}
 					if (ok && sized) {
 						value.dwords[2] = GpuSizedRecords(value.dwords[1], base.written);
+						census_sized = true;
 						// KYTY_BVH_SORT_KB (diagnostico, apagado): cota de los buferes leidos de la
 						// ordenacion de claves del BVH de PSR (18cee445, d5ce21b1, 45d596b9). Su
 						// cuenta la lee el shader de memoria (buffer_load, num_records=1), no del
@@ -2971,6 +3063,9 @@ bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRuntime& run
 			}
 		}
 		auto&                descriptor_value = snapshot.buffers[i];
+		if (BdaCensusOn() && BdaCensusShader(program.shader_hash)) [[unlikely]] {
+			BdaCensusNote(program.shader_hash, i, descriptor_value, base.written, census_sized, runtime);
+		}
 		ShaderBufferResource descriptor;
 		if (!DecodeBufferDescriptor(descriptor_value, descriptor)) {
 			return SpecializationFail(fmt::format("buffer descriptor {} has invalid width", i));
