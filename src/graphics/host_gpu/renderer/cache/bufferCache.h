@@ -397,7 +397,8 @@ private:
 		bool     imported = false; // [buf-single]: counted in the [buf-single] line
 	};
 	std::vector<HostZone> m_host_zones;
-	// [buf-single]: ventanas soltadas (begin -> end), vueltas en curso y comprobaciones en curso.
+	// [buf-single]: ventanas vigiladas o soltadas (begin -> entrada), vueltas en curso, comprobaciones en curso y los
+	// huecos fijos de descarga de 2 MB (hechos una vez: sin reservas en el hilo de la GPU por ventana).
 	struct BufSingleBack {
 		std::shared_ptr<Buffer>               staging;
 		uint64_t                              end  = 0;
@@ -406,26 +407,29 @@ private:
 		std::chrono::steady_clock::time_point start;
 	};
 	struct BufSingleCheck {
-		uint64_t                begin = 0;
-		uint64_t                end   = 0;
-		uint64_t                buffer_addr = 0;
-		BufferId                id    = NULL_BUFFER_ID;
-		uint32_t                frame = 0; // reloj BufSingle::g_frame al grabar la descarga
-		uint64_t                tick  = 0;
-		std::shared_ptr<Buffer> staging;
+		uint64_t token  = 0;
+		uint64_t begin  = 0;
+		uint64_t end    = 0;
+		uint32_t slot   = 0;
+		uint32_t frame  = 0; // reloj BufSingle::g_frame al grabar la descarga
+		uint64_t tick   = 0;
+		bool     posted = false; // en el trabajador
 	};
-	std::map<uint64_t, uint64_t>       m_bs_dropped;
-	std::map<uint64_t, BufSingleBack>  m_bs_restoring;
-	std::vector<BufSingleCheck>        m_bs_checks;
-	uint64_t                           m_bs_cursor = 0;
-	PageManager*                       m_bs_pages  = nullptr;
-	[[nodiscard]] std::shared_ptr<Buffer> BufSingleRecordDownload(Buffer& buffer, uint64_t vaddr, uint64_t size);
+	std::map<uint64_t, BufSingle::Entry>  m_bs_dropped;
+	std::map<uint64_t, BufSingleBack>     m_bs_restoring;
+	std::vector<BufSingleCheck>           m_bs_checks;
+	std::vector<std::unique_ptr<Buffer>>  m_bs_slots;
+	std::vector<bool>                     m_bs_slot_busy;
+	uint64_t                              m_bs_token  = 0;
+	uint64_t                              m_bs_cursor = 0;
+	PageManager*                          m_bs_pages  = nullptr;
+	[[nodiscard]] bool                    BufSingleRecordCopy(Buffer& buffer, uint64_t vaddr, uint64_t size, Buffer& dst);
 	[[nodiscard]] Buffer*                 BufSingleOwner(uint64_t vaddr, uint64_t size);
 	bool BufSingleStartRestore(uint64_t begin, BufSingle::Kind kind, Buffer* from);
 	void BufSingleFinishRestore(uint64_t begin, bool wait);
+	void BufSingleUnwatch(uint64_t begin, uint64_t end);
 	void BufSingleRestoreBuffer(const Buffer& buffer, bool wait);
 	[[nodiscard]] bool BufSingleEligible(uint64_t begin, uint64_t end, bool count);
-	void BufSingleCommit(BufSingleCheck& check);
 	[[nodiscard]] static bool BufSingleHostAligned(GraphicContext& graphics, const void* pointer, uint64_t size);
 	uint64_t              m_ring_generation = 0; // RingNative::Generation() the zones reflect
 	void                  SyncRingZones();

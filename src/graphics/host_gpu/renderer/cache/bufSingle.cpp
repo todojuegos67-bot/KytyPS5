@@ -1,4 +1,7 @@
 #include "graphics/host_gpu/renderer/cache/bufSingle.h"
+#include "graphics/host_gpu/renderer/cache/texOffload.h"
+#include "graphics/host_gpu/pageManager.h"
+#include "kernel/memory.h"
 
 #include <algorithm>
 #include <array>
@@ -9,6 +12,11 @@
 #include <iterator>
 #include <map>
 #include <mutex>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <thread>
+#include <xxhash.h>
 
 namespace Libs::Graphics::BufSingle {
 
@@ -49,7 +57,178 @@ bool EnvOn(const char* name, bool fallback) {
 	return v == nullptr ? fallback : v[0] == '1';
 }
 
+std::atomic<uint64_t> g_gpu_us {0}, g_gpu_frames {0}, g_gpu_worst {0};
+std::atomic<uint64_t> g_w_cmp_us {0}, g_w_cmp_n {0}, g_w_cmp_worst {0}, g_w_drop_us {0}, g_w_drop_n {0}, g_w_drop_worst {0};
+
+uint64_t NowUs() {
+	return static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+struct Job {
+	bool        drop = false;
+	CheckJob    check;
+	Entry       entry;
+	uint64_t    hash_lo = 0, hash_hi = 0;
+};
+
+// Como el trabajador de texOffload: el hilo de la GPU solo encola y recoge resultados.
+class Worker {
+public:
+	static Worker& Get() {
+		static Worker* w = new Worker; // (vive hasta el final: sin orden de destruccion)
+		return *w;
+	}
+	void Post(Job job) {
+		{
+			std::lock_guard lock(m_mutex);
+			m_jobs.push_back(std::move(job));
+		}
+		m_cv.notify_one();
+	}
+	bool TakeResult(CheckResult* out) {
+		std::lock_guard lock(m_mutex);
+		if (m_results.empty()) {
+			return false;
+		}
+		*out = m_results.front();
+		m_results.pop_front();
+		return true;
+	}
+	bool TakeCancelled(uint64_t* begin) {
+		std::lock_guard lock(m_mutex);
+		if (m_cancelled.empty()) {
+			return false;
+		}
+		*begin = m_cancelled.front();
+		m_cancelled.pop_front();
+		return true;
+	}
+
+private:
+	Worker() {
+		std::thread([this] { Run(); }).detach();
+	}
+	void Run() {
+		TexOffload::t_helper    = true; // (sus lecturas del respaldo no piden vueltas)
+		TexOffload::t_restoring = true; // (ni pasan por el gancho: lee a sabiendas las paginas que vigila)
+		for (;;) {
+			Job job;
+			{
+				std::unique_lock lock(m_mutex);
+				m_cv.wait(lock, [this] { return !m_jobs.empty(); });
+				job = std::move(m_jobs.front());
+				m_jobs.pop_front();
+			}
+			if (job.drop) {
+				Drop(job);
+			} else {
+				auto            r = Compare(job.check);
+				std::lock_guard lock(m_mutex);
+				m_results.push_back(r);
+			}
+		}
+	}
+	static CheckResult Compare(const CheckJob& job) {
+		const uint64_t t0   = NowUs();
+		const uint64_t size = job.end - job.begin;
+		CheckResult    r;
+		r.token = job.token;
+		const uint8_t* ram  = Libs::LibKernel::Memory::TexOffloadBackingOk(job.begin, size)
+		                          ? Libs::LibKernel::Memory::FindBacking(job.begin, size)
+		                          : nullptr;
+		int busy = 0;
+		if (ram == nullptr) {
+			r.skip = Skip::Alias;
+		} else if (Libs::TexOffloadAmprBusy(job.begin, size, &busy)) {
+			r.skip = busy == 1 ? Skip::Amm : Skip::Apr;
+		} else if (std::memcmp(ram, job.staging, size) != 0) {
+			r.skip = Skip::Inexact;
+		} else {
+			const auto h = XXH3_128bits(job.staging, size);
+			r.ok         = true;
+			r.hash_lo    = h.low64;
+			r.hash_hi    = h.high64;
+		}
+		const uint64_t us = NowUs() - t0;
+		g_w_cmp_us.fetch_add(us, std::memory_order_relaxed);
+		g_w_cmp_n.fetch_add(1, std::memory_order_relaxed);
+		AtomicMax(g_w_cmp_worst, us);
+		return r;
+	}
+	void Drop(const Job& job) {
+		const uint64_t t0 = NowUs();
+		// La proteccion que el hilo de la GPU encolo, aplicada: desde aqui todo acceso de la CPU falla.
+		Libs::Graphics::DrainProtectionHelper(Libs::Graphics::ProtectDrainReason::SynchronousProtection);
+		const auto& e         = job.entry;
+		bool        cancelled = false;
+		{
+			std::lock_guard lock(e.state->mutex);
+			if (e.state->state.load() == State::Arming) {
+				// Segunda comparacion, con las paginas ya cerradas: ninguna escritura puede colarse despues.
+				const uint8_t* ram  = Libs::LibKernel::Memory::FindBacking(e.begin, e.end - e.begin);
+				bool           same = false;
+				if (ram != nullptr) {
+					const auto h = XXH3_128bits(ram, e.end - e.begin);
+					same         = h.low64 == job.hash_lo && h.high64 == job.hash_hi;
+				}
+				if (same && Libs::LibKernel::Memory::TexOffloadDiscard(e.begin, e.end - e.begin)) {
+					e.state->state.store(State::Dropped);
+					NoteDropped(e.end - e.begin);
+				} else {
+					e.state->state.store(State::Cancelled);
+					NoteSkip(same ? Skip::Os : Skip::Changed);
+					cancelled = true;
+				}
+			}
+		}
+		if (cancelled) {
+			std::lock_guard lock(m_mutex);
+			m_cancelled.push_back(e.begin);
+		}
+		const uint64_t us = NowUs() - t0;
+		g_w_drop_us.fetch_add(us, std::memory_order_relaxed);
+		g_w_drop_n.fetch_add(1, std::memory_order_relaxed);
+		AtomicMax(g_w_drop_worst, us);
+	}
+
+	std::mutex              m_mutex;
+	std::condition_variable m_cv;
+	std::deque<Job>         m_jobs;
+	std::deque<CheckResult> m_results;
+	std::deque<uint64_t>    m_cancelled;
+};
+
 } // namespace
+
+void PostCheck(const CheckJob& job) {
+	Job j;
+	j.check = job;
+	Worker::Get().Post(std::move(j));
+}
+
+bool TakeCheckResult(CheckResult* out) {
+	return Worker::Get().TakeResult(out);
+}
+
+void PostDrop(const Entry& entry, uint64_t hash_lo, uint64_t hash_hi) {
+	Job j;
+	j.drop    = true;
+	j.entry   = entry;
+	j.hash_lo = hash_lo;
+	j.hash_hi = hash_hi;
+	Worker::Get().Post(std::move(j));
+}
+
+bool TakeCancelled(uint64_t* begin) {
+	return Worker::Get().TakeCancelled(begin);
+}
+
+void NoteGpuThreadFrame(uint64_t us) noexcept {
+	g_gpu_us.fetch_add(us, std::memory_order_relaxed);
+	g_gpu_frames.fetch_add(1, std::memory_order_relaxed);
+	AtomicMax(g_gpu_worst, us);
+}
 
 bool Enabled() noexcept {
 	static const bool on = EnvOn("KYTY_BUF_SINGLE", false);
@@ -193,7 +372,7 @@ void Report() {
 	const uint64_t protects = g_protects.load();
 	const double   vp_s     = static_cast<double>(protects - last_protects) / secs;
 	last_protects           = protects;
-	char       line[2048];
+	char       line[3072];
 	int        n  = 0;
 	const auto mb = [](uint64_t b) { return static_cast<double>(b) / (1024.0 * 1024.0); };
 	n += std::snprintf(line + n, sizeof(line) - n,
@@ -219,6 +398,20 @@ void Report() {
 	for (size_t k = 0; k < g_skip.size() && n < static_cast<int>(sizeof(line)); k++) {
 		n += std::snprintf(line + n, sizeof(line) - n, " %s=%llu", SkipName(k),
 		                   static_cast<unsigned long long>(g_skip[k].exchange(0)));
+	}
+	if (n < static_cast<int>(sizeof(line))) {
+		const auto cmp_n  = std::max<uint64_t>(1, g_w_cmp_n.exchange(0));
+		const auto drop_n = std::max<uint64_t>(1, g_w_drop_n.exchange(0));
+		const auto frames = std::max<uint64_t>(1, g_gpu_frames.exchange(0));
+		n += std::snprintf(line + n, sizeof(line) - n, " | hilo GPU %.3f ms/fotograma (peor %.2f ms)",
+		                   static_cast<double>(g_gpu_us.exchange(0)) / 1000.0 / static_cast<double>(frames),
+		                   static_cast<double>(g_gpu_worst.exchange(0)) / 1000.0);
+		n += std::snprintf(line + n, sizeof(line) - n,
+		                   " | trabajador: comparar %.2f ms/ventana (peor %.2f), soltar %.2f ms/ventana (peor %.2f)",
+		                   static_cast<double>(g_w_cmp_us.exchange(0)) / 1000.0 / static_cast<double>(cmp_n),
+		                   static_cast<double>(g_w_cmp_worst.exchange(0)) / 1000.0,
+		                   static_cast<double>(g_w_drop_us.exchange(0)) / 1000.0 / static_cast<double>(drop_n),
+		                   static_cast<double>(g_w_drop_worst.exchange(0)) / 1000.0);
 	}
 	if (n < static_cast<int>(sizeof(line))) {
 		std::snprintf(line + n, sizeof(line) - n, " | ayudante=%llu perdidas=%llu errores=%llu",

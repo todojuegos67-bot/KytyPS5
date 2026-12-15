@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 namespace Libs::Graphics::BufSingle {
@@ -90,10 +91,39 @@ inline void NoteReadback(uint64_t vaddr, uint64_t size) noexcept { NoteRange(vad
 // Llamadas de proteccion del host (VirtualProtect / mprotect), para VirtualProtect/s.
 inline std::atomic<uint64_t> g_protects {0};
 
+// Estado de una entrada (como texOffload): Arming (vigilada, el trabajador aun no solto), Dropped, Restoring (la GPU
+// la descarga), Cancelled (no se solto: la RAM vale). Cambia bajo `mutex`; el trabajador lo toma para hash + soltar.
+enum class State : uint8_t { Arming, Dropped, Restoring, Cancelled };
+struct EntryState {
+	std::mutex         mutex;
+	std::atomic<State> state {State::Arming};
+};
+
 struct Entry {
 	uint64_t begin = 0; // paginas soltadas [begin, end)
 	uint64_t end   = 0;
+	std::shared_ptr<EntryState> state;
 };
+
+// Trabajador (un hilo aparte, nunca el de la GPU): comparaciones y soltar. FIFO. Las lecturas del respaldo, el
+// mutex de la memoria fisica (alias) y los de AMM/APR van aqui, no en el hilo de la GPU.
+struct CheckJob {
+	uint64_t       token   = 0;
+	uint64_t       begin   = 0, end = 0;
+	const uint8_t* staging = nullptr; // bytes descargados (hueco fijo, valido hasta que se toma el resultado)
+};
+struct CheckResult {
+	uint64_t token   = 0;
+	bool     ok      = false;
+	Skip     skip    = Skip::Inexact;
+	uint64_t hash_lo = 0, hash_hi = 0; // XXH3-128 de la ventana
+};
+void               PostCheck(const CheckJob& job);
+[[nodiscard]] bool TakeCheckResult(CheckResult* out);
+// Vigilada ya (proteccion encolada): espera al ayudante, compara el hash de la RAM y suelta, bajo el mutex de la entrada.
+void               PostDrop(const Entry& entry, uint64_t hash_lo, uint64_t hash_hi);
+// Entradas que el trabajador no solto (Cancelled): el hilo de la GPU les quita la vigilancia.
+[[nodiscard]] bool TakeCancelled(uint64_t* begin);
 
 // Registro (cualquier hilo).
 [[nodiscard]] bool Overlaps(uint64_t vaddr, uint64_t size) noexcept;
@@ -111,6 +141,7 @@ void NoteLost(uint64_t vaddr, uint64_t size) noexcept;
 void NoteError(const char* what, uint64_t vaddr, uint64_t size) noexcept;
 void NoteVerify(uint64_t bytes) noexcept;
 void NoteHostZone(uint64_t bytes, bool imported) noexcept;
+void NoteGpuThreadFrame(uint64_t us) noexcept; // trabajo de [buf-single] en el hilo de la GPU en un fotograma
 // [buf-single] cada 5 s (hilo de la GPU).
 void Report();
 
