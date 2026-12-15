@@ -361,9 +361,16 @@ uint32_t ExportVector(ValueEmitContext& ctx, uint32_t data, const IR::ExportInfo
 		}
 	} else {
 		// SPI_SHADER_32_AR (gfx10+): A comes from the second dword (Prospero::ExportDwordForComponent).
-		const auto mode = MrtOutputMode(state, exp);
+		// Only for a pixel shader's colour (MRT) export with a known format: MrtOutputMode returns 0 for
+		// position and parameter exports (and for an MRT without format), and format ZERO would drop every
+		// component -> positions (0,0,0,1) and all parameters 0 (whole frame black). Those keep component n
+		// from dword n, as before 62899444b.
+		const auto mode    = MrtOutputMode(state, exp);
+		const bool col_fmt = state.program.stage == ShaderType::Pixel && exp.kind == IR::ExportTargetKind::Mrt &&
+		                     mode != Prospero::kColFormatZero;
 		for (uint32_t component = 0; component < 4u; component++) {
-			const int dword = Prospero::ExportDwordForComponent(mode, exp.en, component);
+			const int dword = col_fmt ? Prospero::ExportDwordForComponent(mode, exp.en, component)
+			                          : (((exp.en >> component) & 1u) != 0u ? static_cast<int>(component) : -1);
 			if (dword >= 0) {
 				raw[component] = ExportRawComponent(ctx, data, static_cast<uint32_t>(dword));
 			}
