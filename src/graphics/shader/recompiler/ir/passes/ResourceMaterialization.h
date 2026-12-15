@@ -64,6 +64,8 @@ struct ResourceSpecialization {
 // Un pipeline de computo que el driver no compila: si es la variante GPU de 380b
 // (KYTY_SRT_GPU_380B), ese shader vuelve al camino antiguo.
 void NoteComputePipelineFailed(uint64_t shader_hash);
+// KYTY_BDA_SRT: el shader informo una cuenta por encima de la cota (no hizo nada): vuelve la espera.
+void NoteBdaSrtMiss(uint64_t shader_hash);
 
 // Extracts the descriptor/SRT value graph before resource specialization. The returned plan owns
 // its values and is independent of the translated shader CFG.

@@ -264,8 +264,8 @@ void AllocateBindings(Program& program, uint32_t push_data_start_dword, bool lds
 		           return resource < program.info.buffers.size() &&
 		                  program.info.buffers[resource].write_tracked;
 	           });
-	next.srt_verify = SrtVerifyEnabled() && program.stage == ShaderType::Compute &&
-	                  !program.srt_reads.empty();
+	next.srt_verify = (SrtVerifyEnabled() || BdaSrtProgram(program.shader_hash)) &&
+	                  program.stage == ShaderType::Compute && !program.srt_reads.empty();
 	next.loop_guard = !program.dispatcher_fallback && LoopGuardApplies(program.shader_hash);
 	next.clip_space = clip_space && ClipSpaceData();
 	next.buffer_stride_count = BufferStrideAsData() ? static_cast<uint8_t>(std::min<size_t>(program.info.buffers.size(), 0xffu)) : uint8_t {0};

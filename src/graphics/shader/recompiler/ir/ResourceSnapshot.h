@@ -92,6 +92,10 @@ struct SrtGpuFill {
 struct SrtVerify {
 	uint64_t address  = 0;
 	uint32_t expected = 0;
+	// KYTY_BDA_SRT: 1 = cota, no igualdad: el shader exige valor de la GPU <= expected (la cuenta
+	// plana cabe en lo ligado); si no, el dispatch no hace nada y lo informa (vuelve la espera).
+	// Estas entradas van siempre delante de las de igualdad.
+	uint32_t bound    = 0;
 
 	bool operator==(const SrtVerify& other) const = default;
 };
@@ -104,6 +108,24 @@ inline bool SrtVerifyEnabled() {
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
+}
+
+// KYTY_BDA_SRT=1: lista blanca exacta de la cadena del BVH de PSR que lee la cuenta plana escrita
+// por la GPU sin esperar (ResourceMaterialization.cpp, BdaSrtResidency). Sus programas llevan la
+// comprobacion de SrtVerify (BindingLayout::srt_verify) para las cotas.
+inline bool BdaSrtEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_BDA_SRT");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
+}
+inline bool BdaSrtListed(uint64_t shader_hash) {
+	return shader_hash == 0x380b6ffba703cef1ull || shader_hash == 0x48ba2226632e8209ull ||
+	       shader_hash == 0x1ca15ea9516b599eull || shader_hash == 0xa27bb60b3a21db3cull;
+}
+inline bool BdaSrtProgram(uint64_t shader_hash) {
+	return BdaSrtEnabled() && BdaSrtListed(shader_hash);
 }
 
 // Most recorded dwords per refresh; past it, reads wait as before.

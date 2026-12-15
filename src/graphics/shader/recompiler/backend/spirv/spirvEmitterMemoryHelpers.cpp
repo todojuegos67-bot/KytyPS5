@@ -381,7 +381,11 @@ void EmitSrtVerify(EmitterState& state) {
 	const auto bool_type = TypeBool(state);
 	const auto first     = state.program.bindings.VerifyDword();
 	const auto base      = EmitShaderDataDwordLoad(state, first);
-	const auto count     = EmitShaderDataDwordLoad(state, first + 1u);
+	// Dword first+1: pares en los 16 bits bajos; en los altos, cuantos de los primeros son cotas
+	// (KYTY_BDA_SRT, SrtVerify::bound): GPU <= esperado en vez de igualdad.
+	const auto packed    = EmitShaderDataDwordLoad(state, first + 1u);
+	const auto count     = EmitBinaryU32(state, spv::OpBitwiseAnd, packed, ConstantU32(state, 0xffffu));
+	const auto bounds    = EmitBinaryU32(state, spv::OpShiftRightLogical, packed, ConstantU32(state, 16u));
 	const auto load_flat = [&](uint32_t index) {
 		const auto pointer = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state),
@@ -423,7 +427,13 @@ void EmitSrtVerify(EmitterState& state) {
 	                                                  ConstantU32(state, 1)));
 	const auto expected = load_flat(at);
 	const auto actual   = load_flat(EmitBinaryU32(state, spv::OpIAdd, at, ConstantU32(state, 1)));
-	const auto differs  = Binary(state, spv::OpINotEqual, bool_type, expected, actual);
+	const auto is_bound = Binary(state, spv::OpULessThan, bool_type, index, bounds);
+	const auto differs  = Binary(
+	    state, spv::OpLogicalOr, bool_type,
+	    Binary(state, spv::OpLogicalAnd, bool_type, is_bound,
+	           Binary(state, spv::OpUGreaterThan, bool_type, actual, expected)),
+	    Binary(state, spv::OpLogicalAnd, bool_type, Unary(state, spv::OpLogicalNot, bool_type, is_bound),
+	           Binary(state, spv::OpINotEqual, bool_type, expected, actual)));
 	state.builder.AddFunction(spv::OpLogicalOr, bool_type, miss_out, miss, differs);
 	const auto first_bad = Binary(state, spv::OpLogicalAnd, bool_type, differs,
 	                              Unary(state, spv::OpLogicalNot, bool_type, miss));

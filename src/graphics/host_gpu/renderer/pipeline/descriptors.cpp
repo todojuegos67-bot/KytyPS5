@@ -4453,6 +4453,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 			             static_cast<unsigned long long>(missed), detail[0], detail[1], detail[2],
 			             static_cast<unsigned long long>(used != nullptr ? used->address : 0));
 			SrtVerifyReportMiss(missed);
+			ShaderRecompiler::IR::NoteBdaSrtMiss(missed); // KYTY_BDA_SRT: vuelve la espera
 		}
 		static const bool keep_used = Common::FpsLogDiagnostics();
 		if (keep_used && !snapshot.srt_verify.empty()) {
@@ -4464,7 +4465,11 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		if (report == 0) {
 			EXIT_IF(!verify.empty());
 		}
-		prepared.shader_data[layout.VerifyDword() + 1u] = static_cast<uint32_t>(verify.size());
+		// KYTY_BDA_SRT: las cotas (SrtVerify::bound) van delante; su numero en los 16 bits altos.
+		const auto bound_pairs = static_cast<uint32_t>(std::count_if(
+		    verify.begin(), verify.end(), [](const auto& entry) { return entry.bound != 0u; }));
+		prepared.shader_data[layout.VerifyDword() + 1u] =
+		    static_cast<uint32_t>(verify.size()) | (bound_pairs << 16u);
 		prepared.shader_data[layout.VerifyDword() + 2u] = static_cast<uint32_t>(report);
 		prepared.shader_data[layout.VerifyDword() + 3u] = static_cast<uint32_t>(report >> 32u);
 	} else if (!snapshot.srt_verify.empty()) {
