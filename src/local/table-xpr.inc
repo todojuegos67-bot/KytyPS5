@@ -4963,8 +4963,8 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 	// valid until TableSweepPairs, which drops this one; the main executor's own catalog only.)
 	const bool own   = Role() == 0 && catalog == m_table_xpr.get();
 	// (mh-pipelines) A reader keeps the same memo in its own table (DropStaleCatalog clears it when the owner's epoch moved).
-	auto*      memo  = own ? catalog : (Role() != 0 ? &OwnTable() : nullptr);
-	auto*      known = memo != nullptr && memo->found_dispatch_key == words ? memo->found_dispatch : nullptr;
+	auto*      memo_cat  = own ? catalog : (Role() != 0 ? &OwnTable() : nullptr);
+	auto*      known = memo_cat != nullptr && memo_cat->found_dispatch_key == words ? memo_cat->found_dispatch : nullptr;
 	if (known == nullptr) {
 		const auto found = catalog->dispatches.find(TableDispatchKey(words));
 		// (Another executor's: a pair with its programs and pipeline had its sightings.)
@@ -4973,9 +4973,9 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 			return m_dispatch_declined = "dispatch: not seen", false;
 		}
 		known = &found->second;
-		if (memo != nullptr) {
-			memo->found_dispatch_key = words;
-			memo->found_dispatch     = known;
+		if (memo_cat != nullptr) {
+			memo_cat->found_dispatch_key = words;
+			memo_cat->found_dispatch     = known;
 		}
 	}
 	if (known->refused)
