@@ -297,7 +297,7 @@ void PipelineBarrier2(VkCommandBuffer command, const VkDependencyInfo* info, boo
 		// KYTY_BARRIER_SKIP: a guest CS_PARTIAL_FLUSH outside rendering; held when only this renderer
 		// thread's judged dispatches ran since the last full barrier (barrierSkipCore.h, LayerState).
 		const bool was_pending = s.pending && s.skip.pending;
-		if ((!s.pending || s.skip.pending) && s.skip.HoldFlush(flush_mark.tag, flush_mark.seq, false)) {
+		if (s.skip.TryHold(s.pending, flush_mark.tag, flush_mark.seq, false)) {
 			if (was_pending) BarrierSkip::NoteSkipped(); // the held one is covered by this one
 			MergePending(s, info->pMemoryBarriers[0]);
 			BarrierSkip::NoteHeld(true);

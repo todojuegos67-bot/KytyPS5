@@ -2332,6 +2332,10 @@ void RenderExecutor::DispatchDirectRecord(uint64_t submit_id, CommandBuffer& buf
 		NoteFaultMapBindings(true);
 		KYTY_PROFILER_BLOCK("Dispatch::Record");
 		std::optional<CpuCost::Phase> barrier_phase_(std::in_place, "Dispatch::BarrierBefore");
+		// KYTY_EMU_BARRIER_SKIP (barrierSkip.h): this dispatch is judged (the same condition as the
+		// JudgeDispatch call below), so its own barriers may be held by the layer and passed.
+		const bool emu_barriers =
+		    BarrierSkip::EmuEnabled() && !WolverineHudless::Wanted() && !pipeline.ray_tracing;
 		bool has_storage_writes = bindings.shared_memory.buffer != nullptr ||
 		    HasShaderBufferWrites(input_info.stage);
 		has_storage_writes =
@@ -2346,7 +2350,13 @@ void RenderExecutor::DispatchDirectRecord(uint64_t submit_id, CommandBuffer& buf
 			// A host fence used to serialize every dispatch. Preserve its read-before-write ordering
 			// while allowing the queue to execute asynchronously.
 			const BarrierReason::Tag reason_tag_(BarrierReason::OwnPre);
-			if (DispatchSyncEnabled() && !SyncToggle::SkipDispatchBarrier() && !RunSkipsBarrierBefore()) ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+			if (DispatchSyncEnabled() && !SyncToggle::SkipDispatchBarrier() && !RunSkipsBarrierBefore()) {
+				if (emu_barriers) {
+					vk_buffer.emuDispatchBarrier(BarrierSkip::NoteEmuBarrier());
+				} else {
+					ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+				}
+			}
 		}
 		if (t_run_excluded && DispatchRunsEnabled() && DispatchRun().continues &&
 		    DispatchSyncEnabled()) {
@@ -2555,7 +2565,11 @@ void RenderExecutor::DispatchDirectRecord(uint64_t submit_id, CommandBuffer& buf
 		const CpuCost::Phase barrier_after_phase_("Dispatch::BarrierAfter");
 		if (DispatchSyncEnabled() && !SyncToggle::SkipDispatchBarrier() && !RunSkipsBarrierAfter()) {
 			const BarrierReason::Tag reason_tag_(BarrierReason::OwnPost);
-			ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+			if (emu_barriers) {
+				vk_buffer.emuDispatchBarrier(BarrierSkip::NoteEmuBarrier());
+			} else {
+				ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+			}
 			if (DispatchRunsEnabled()) DispatchRun().pending_post = false;
 		}
 	} while ([&recovery] {

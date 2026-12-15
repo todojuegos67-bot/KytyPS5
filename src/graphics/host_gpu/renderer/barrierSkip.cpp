@@ -15,6 +15,7 @@ thread_local Mark     t_next_dispatch;
 thread_local Mark     t_command_dispatch;
 thread_local Mark     t_command_flush;
 
+std::atomic<uint64_t> g_emu {0};
 std::atomic<uint64_t> g_flushes {0}, g_held {0}, g_now {0}, g_judged {0}, g_independent {0}, g_unjudgeable {0},
     g_passed {0}, g_skipped {0};
 std::atomic<int64_t> g_last {0};
@@ -42,14 +43,28 @@ void Report() {
 	             static_cast<double>(g_now.exchange(0)) / s, static_cast<double>(g_skipped.exchange(0)) / s,
 	             static_cast<double>(g_judged.exchange(0)) / s, static_cast<double>(g_independent.exchange(0)) / s,
 	             static_cast<double>(g_unjudgeable.exchange(0)) / s, static_cast<double>(g_passed.exchange(0)) / s);
+	if (EmuEnabled()) {
+		std::fprintf(stderr, "[barrier-skip] emulator dispatch barriers %.0f/s (counted with the flushes above)\n",
+		             static_cast<double>(g_emu.exchange(0)) / s);
+	}
 	std::fflush(stderr);
 }
 } // namespace
 
+bool EmuEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_EMU_BARRIER_SKIP");
+		const bool  on    = value != nullptr && value[0] == '1';
+		if (on) std::fprintf(stderr, "[barrier-skip] emulator dispatch barriers on (KYTY_EMU_BARRIER_SKIP=1)\n");
+		return on;
+	}();
+	return enabled;
+}
+
 bool Enabled() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_BARRIER_SKIP");
-		const bool  on    = value != nullptr && value[0] == '1';
+		const bool  on    = (value != nullptr && value[0] == '1') || EmuEnabled();
 		if (on) std::fprintf(stderr, "[barrier-skip] on (KYTY_BARRIER_SKIP=1)\n");
 		return on;
 	}();
@@ -62,6 +77,10 @@ Mark NoteFlush() {
 	m.tag = Tag();
 	m.seq = t_core.Flush();
 	return m;
+}
+Mark NoteEmuBarrier() {
+	g_emu.fetch_add(1, std::memory_order_relaxed);
+	return NoteFlush();
 }
 void NoteFullBarrier() {
 	t_core.FullBarrier();

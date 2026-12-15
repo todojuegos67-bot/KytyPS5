@@ -14,7 +14,15 @@
 // Line [barrier-skip] every 5 s.
 namespace Libs::Graphics::BarrierSkip {
 
-[[nodiscard]] bool Enabled();
+[[nodiscard]] bool Enabled(); // KYTY_BARRIER_SKIP=1 or KYTY_EMU_BARRIER_SKIP=1
+
+// KYTY_EMU_BARRIER_SKIP=1 (off by default, implies KYTY_BARRIER_SKIP): the emulator's own barriers
+// around a judged direct dispatch (ShaderWriteHazardBarrier before a writing dispatch, ShaderAccessBarrier
+// after every dispatch) are recorded as full barriers that the layer may hold exactly like a guest
+// CS_PARTIAL_FLUSH: each one is a Flush() of this thread's core, so a dispatch passes everything held
+// (emulator barriers and the guest flush between them) only when it is independent of all the work since
+// the last recorded barrier; otherwise one barrier covering all of it is recorded right before it.
+[[nodiscard]] bool EmuEnabled();
 
 struct Mark {
 	uint32_t tag         = 0; // 0: none (not a judged dispatch)
@@ -25,6 +33,7 @@ struct Mark {
 // Renderer thread.
 [[nodiscard]] Mark NoteFlush();       // guest CS_PARTIAL_FLUSH: the barrier's tag and seq
 void               NoteFullBarrier(); // any other guest barrier, recorded at once
+[[nodiscard]] Mark NoteEmuBarrier();  // KYTY_EMU_BARRIER_SKIP: an emulator dispatch barrier (see EmuEnabled)
 [[nodiscard]] Mark JudgeDispatch(const Access& access);
 void               SetNextDispatch(const Mark& mark) noexcept; // right before Recorder().dispatch
 [[nodiscard]] Mark TakeNextDispatch() noexcept;                // CommandRecorder::dispatch
