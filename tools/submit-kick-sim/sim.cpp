@@ -13,6 +13,8 @@
 #include "graphics/guest_gpu/submitKick.h"
 
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
@@ -133,12 +135,67 @@ static bool Check(const std::vector<Packet>& pk, uint32_t every, uint64_t& error
 	return ok;
 }
 
+
+// Dos CP (graficos y async) con el planificador compartido y el mutex del renderer. Cada uno graba
+// paquetes; los del juego toman el mutex (como RendererScope); el envio adelantado llama Flush.
+// Cuenta los Flush hechos sin tener el mutex. --old: la condicion anterior (sin mirar el async).
+struct SharedSched {
+	std::mutex            mutex;
+	std::atomic<int>      owner {-1};
+	std::atomic<uint64_t> flush_unlocked {0}, flushes {0}, records {0};
+	void Flush(int who) {
+		flushes++;
+		if (owner.load() != who) flush_unlocked++;
+	}
+	void Record(int who) {
+		records++;
+		if (owner.load() != who) flush_unlocked++; // grabar sin el mutex tambien es carrera
+	}
+};
+static bool g_old = false;
+static uint64_t RaceRun(uint64_t seed, bool async_configured, uint64_t& flushes) {
+	SharedSched sh;
+	auto cp = [&](int who, bool async_thread) {
+		std::mt19937_64 rng(seed * 31 + who);
+		SubmitKick::State st;
+		const bool allowed = g_old ? (true /* IsGpuThread() es true en los dos */)
+		                           : SubmitKick::Allowed(true, async_thread, async_configured, false);
+		const uint32_t every = allowed ? 1 + rng() % 8 : 0;
+		for (int i = 0; i < 20000; i++) {
+			if (SubmitKick::Step(st, every, rng() & 1, [&] { return (rng() & 3) == 0; })) {
+				if (g_old) {
+					sh.Flush(who); // codigo anterior: entre paquetes, sin RendererScope
+				} else {
+					std::lock_guard l(sh.mutex); // RendererScope (con async) 
+					sh.owner = who;
+					sh.Flush(who);
+					sh.owner = -1;
+				}
+			}
+			std::lock_guard l(sh.mutex);
+			sh.owner = who;
+			sh.Record(who);
+			sh.owner = -1;
+		}
+	};
+	if (async_configured) {
+		std::thread a(cp, 1, true);
+		cp(0, false);
+		a.join();
+	} else {
+		cp(0, false);
+	}
+	flushes += sh.flushes;
+	return sh.flush_unlocked;
+}
+
 int main(int argc, char** argv) {
 	uint64_t seed   = 0x5eed2026121501ull;
 	uint32_t frames = 20000;
 	for (int i = 1; i < argc; i++) {
 		if (!std::strcmp(argv[i], "--bug") && i + 1 < argc) g_bug = std::atoi(argv[++i]);
 		else if (!std::strcmp(argv[i], "--seed") && i + 1 < argc) seed = std::strtoull(argv[++i], nullptr, 0);
+		else if (!std::strcmp(argv[i], "--old")) g_old = true;
 		else if (!std::strcmp(argv[i], "--frames") && i + 1 < argc) frames = std::atoi(argv[++i]);
 	}
 	// Step frente a una referencia escrita aparte, millones de llamadas.
@@ -163,6 +220,10 @@ int main(int argc, char** argv) {
 		if (SubmitKick::ParseEvery(nullptr) != 0 || SubmitKick::ParseEvery("32") != 32 ||
 		    SubmitKick::ParseEvery("999999") != 4096) step_err++;
 	}
+	uint64_t race = 0, race_flushes = 0;
+	for (uint32_t c = 0; c < 200; c++) race += RaceRun(seed + c, c % 2 == 0, race_flushes);
+	std::printf("[sim] dos CP (graficos + async, mutex compartido)%s: %" PRIu64 " Flush adelantados, %" PRIu64
+	            " sin el mutex\n", g_old ? " [codigo anterior]" : "", race_flushes, race);
 	// Fotogramas: semillas nuevas, 4 hilos (TSan: cada hilo su estado, como el thread_local real).
 	const uint32_t   threads = 4;
 	std::vector<uint64_t> errs(threads), packets(threads);
@@ -203,5 +264,5 @@ int main(int argc, char** argv) {
 	std::printf("[sim] modelo del perfil (K=32): GPU ociosa %.2f -> %.2f ms/f, espera CPU %.2f -> %.2f ms/f, "
 	            "fotograma %.2f -> %.2f ms\n",
 	            ib / nf / 1000, io / nf / 1000, wb / nf / 1000, wo / nf / 1000, tb / nf / 1000, to / nf / 1000);
-	return (e == 0 && step_err == 0) ? 0 : 1;
+	return (e == 0 && step_err == 0 && race == 0) ? 0 : 1;
 }

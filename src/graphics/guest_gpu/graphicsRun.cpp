@@ -2723,8 +2723,13 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
         return value == nullptr || value[0] != '0';
 	}();
 	const bool cpu_cost = packet_phases && CpuCost::Enabled();
-	// Solo el hilo de la GPU y sin KYTY_DRAW_PIPE (sus paquetes en vuelo no se cortan aqui).
-	const uint32_t kick_every = (SubmitKick::Every() != 0 && GuestGpu::IsGpuThread() && !draw_pipe) ? SubmitKick::Every() : 0u;
+	// Solo el hilo de graficos, sin KYTY_DRAW_PIPE (sus paquetes en vuelo no se cortan aqui) y sin
+	// hilo async configurado (KYTY_ASYNC_THREAD o KYTY_SYNC_TOGGLE_MODE=async, tambien en caliente:
+	// AsyncThreadEnabled es la configuracion, no la ventana): el planificador es compartido.
+	const uint32_t kick_every = (SubmitKick::Every() != 0 && SubmitKick::Allowed(GuestGpu::IsGpuThread(), GuestGpu::IsAsyncThread(),
+	                                                                     AsyncThreadEnabled(), draw_pipe))
+	                                ? SubmitKick::Every()
+	                                : 0u;
 	static thread_local SubmitKick::State kick_state;
 	while (!execution.m_buffer_stack.empty()) {
 		if (g_gpu_state != nullptr) {
@@ -2787,6 +2792,11 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 				InvalidateReplayBase(m_renderer, RenderStats::IndirectReplayNote::PacketBoundary);
 			}
 			const CpuCost::Phase kick_phase_("SubmitKick::Flush");
+			// Como los paquetes con el async (sin async es un no-op): mutex del renderer y registros propios.
+			RendererScope renderer_scope(m_renderer);
+			if (g_bound_cp != this) {
+				BufferInit();
+			}
 			(KYTY_SUBMIT_REASON(), GetScheduler().Flush());
 			SubmitKickNote();
 		}

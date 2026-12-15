@@ -21,7 +21,7 @@ g++ -O2 -std=c++20 -pthread -I"$R/src" -o "$O/sim" "$R/tools/submit-kick-sim/sim
 "$O/sim" --seed "${1:-$RANDOM$RANDOM}" --frames 20000 | head -1
 echo "2) simulacion: 0 diferencias (comprobacion 4 = apagado identico al camino normal)"
 BASE=${BASE:-origin/wolv-base-v2}
-added=$(git -C "$R" diff "$BASE" -- src/graphics/guest_gpu/graphicsRun.cpp | grep '^+[^+]' | grep -vE 'kick|Kick|^\+\s*(//.*)?$|^\+\s*[{}]\)?;?$|SubmitKickNote|kicks|last|now|std::fprintf|SubmitKick::Every|static_cast<double>|\[submit-kick\]|InvalidateReplayBase|IndirectReplayConfigured|scheduler|GetScheduler|^\+\s*}\)\) \{$' || true)
+added=$(git -C "$R" diff "$BASE" -- src/graphics/guest_gpu/graphicsRun.cpp | grep '^+[^+]' | grep -vE 'kick|Kick|^\+\s*(//.*)?$|^\+\s*[{}]\)?;?$|SubmitKickNote|kicks|last|now|std::fprintf|SubmitKick::Every|static_cast<double>|\[submit-kick\]|InvalidateReplayBase|RendererScope|g_bound_cp|BufferInit|Allowed|AsyncThreadEnabled|IsAsyncThread|^\+\s*: (0u;\|SubmitKick)|0u;|IndirectReplayConfigured|scheduler|GetScheduler|^\+\s*}\)\) \{$' || true)
 [ -z "$added" ] || { echo "FALLO: lineas nuevas fuera del bloque protegido:"; echo "$added"; exit 1; }
 echo "3) codigo: todo lo anadido en graphicsRun.cpp esta tras kick_every != 0 (o es la estadistica que solo llama ese bloque)"
 echo "APAGADO = IDENTICO: OK"
