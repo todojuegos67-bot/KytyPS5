@@ -551,6 +551,130 @@ bool GuestGpu::TrySendCommand(Common::UniqueFunction<void>&& command) {
 }
 
 namespace {
+// KYTY_LATENCIA=1 (solo medida, apagado no cambia nada): cadena de latencia de los labels que
+// espera el juego (Wolverine: PushBuffer::WaitForFrame, game+0x3f013f0, sondea [obj+0x40] con
+// obj = 0x1200006850 -> label 0x1200006890). Sin KYTY_LABELS_AT_COMPLETION el label se escribe
+// cuando el hilo de la GPU del emulador TRADUCE el RELEASE_MEM/EOP/WRITE_DATA (no al acabar la GPU):
+// la latencia es submit del juego -> el hilo de la GPU empieza ese submit -> escribe el label.
+// Por fotograma (entre flips): espera del hilo a la GPU por el SRT (Thread::WaitSrtDownload),
+// cola (submit -> inicio) y submit -> label, media y maximo. KYTY_LATENCIA_DIR: label vigilado.
+struct LatStats {
+	std::mutex mutex;
+	int64_t    last_report_ns = 0;
+	// por fotograma
+	double f_stall = 0, f_queue_max = 0, f_label_max = 0, f_target_max = 0;
+	uint32_t f_labels = 0, f_target = 0;
+	// ventana
+	uint64_t frames = 0, labels = 0, target_writes = 0, target_frames = 0, starts = 0;
+	uint64_t eop = 0, wdata = 0;
+	double stall_sum = 0, stall_max = 0, queue_sum = 0, queue_max = 0, label_sum = 0, label_max = 0,
+	       target_sum = 0, target_max = 0, target_frame_max_sum = 0;
+};
+LatStats g_lat;
+thread_local int64_t t_lat_sub_ns = 0;
+int64_t LatNow() {
+	return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+	    .count();
+}
+bool LatEnabled() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_LATENCIA");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on;
+}
+uint64_t LatTarget() {
+	static const uint64_t addr = [] {
+		const char* value = std::getenv("KYTY_LATENCIA_DIR");
+		return value != nullptr ? std::strtoull(value, nullptr, 16) : 0x1200006890ull;
+	}();
+	return addr;
+}
+void LatSubmissionStart(int64_t enqueue_ns) {
+	t_lat_sub_ns = enqueue_ns;
+	if (enqueue_ns == 0) {
+		return;
+	}
+	const double ms = static_cast<double>(LatNow() - enqueue_ns) / 1e6;
+	std::lock_guard lock(g_lat.mutex);
+	g_lat.starts++;
+	g_lat.queue_sum += ms;
+	g_lat.queue_max   = std::max(g_lat.queue_max, ms);
+	g_lat.f_queue_max = std::max(g_lat.f_queue_max, ms);
+}
+// eop: RELEASE_MEM / EVENT_WRITE_EOP; si no, WRITE_DATA.
+void LatNoteLabel(uint64_t addr, uint32_t size, bool eop) {
+	if (!LatEnabled() || t_lat_sub_ns == 0) {
+		return;
+	}
+	const double ms     = static_cast<double>(LatNow() - t_lat_sub_ns) / 1e6;
+	const uint64_t tgt  = LatTarget();
+	const bool   target = addr <= tgt && tgt < addr + size;
+	std::lock_guard lock(g_lat.mutex);
+	g_lat.labels++;
+	(eop ? g_lat.eop : g_lat.wdata)++;
+	g_lat.label_sum += ms;
+	g_lat.label_max   = std::max(g_lat.label_max, ms);
+	g_lat.f_label_max = std::max(g_lat.f_label_max, ms);
+	g_lat.f_labels++;
+	if (target) {
+		g_lat.target_writes++;
+		g_lat.target_sum += ms;
+		g_lat.target_max   = std::max(g_lat.target_max, ms);
+		g_lat.f_target_max = std::max(g_lat.f_target_max, ms);
+		g_lat.f_target++;
+	}
+}
+void LatNoteStall(int64_t ns) {
+	std::lock_guard lock(g_lat.mutex);
+	g_lat.f_stall += static_cast<double>(ns) / 1e6;
+}
+void LatFrame() {
+	if (!LatEnabled()) {
+		return;
+	}
+	const int64_t now = LatNow();
+	std::lock_guard lock(g_lat.mutex);
+	auto& l = g_lat;
+	l.frames++;
+	l.stall_sum += l.f_stall;
+	l.stall_max = std::max(l.stall_max, l.f_stall);
+	if (l.f_target != 0) {
+		l.target_frames++;
+		l.target_frame_max_sum += l.f_target_max;
+	}
+	l.f_stall = l.f_queue_max = l.f_label_max = l.f_target_max = 0;
+	l.f_labels = l.f_target = 0;
+	if (l.last_report_ns == 0) {
+		l.last_report_ns = now;
+		return;
+	}
+	if (now - l.last_report_ns < 5'000'000'000ll || l.frames == 0) {
+		return;
+	}
+	const double f = static_cast<double>(l.frames);
+	std::fprintf(stderr,
+	             "[latencia] %llu fotogramas | espera SRT del hilo de la GPU (WaitSrtDownload) %.2f ms/f, max %.2f | "
+	             "cola submit->traduccion media %.2f max %.2f ms | submit->label media %.2f max %.2f ms (%.0f labels/f: "
+	             "eop %.0f, write_data %.0f) | label 0x%llx: %.1f escrituras/f, %.0f%% de fotogramas, submit->label media "
+	             "%.2f max %.2f ms, peor por fotograma media %.2f\n",
+	             static_cast<unsigned long long>(l.frames), l.stall_sum / f, l.stall_max,
+	             l.starts != 0 ? l.queue_sum / static_cast<double>(l.starts) : 0.0, l.queue_max,
+	             l.labels != 0 ? l.label_sum / static_cast<double>(l.labels) : 0.0, l.label_max,
+	             static_cast<double>(l.labels) / f, static_cast<double>(l.eop) / f, static_cast<double>(l.wdata) / f,
+	             static_cast<unsigned long long>(LatTarget()), static_cast<double>(l.target_writes) / f,
+	             100.0 * static_cast<double>(l.target_frames) / f,
+	             l.target_writes != 0 ? l.target_sum / static_cast<double>(l.target_writes) : 0.0, l.target_max,
+	             l.target_frames != 0 ? l.target_frame_max_sum / static_cast<double>(l.target_frames) : 0.0);
+	const int64_t keep = now;
+	l.frames = l.labels = l.target_writes = l.target_frames = l.starts = l.eop = l.wdata = 0;
+	l.stall_sum = l.stall_max = l.queue_sum = l.queue_max = l.label_sum = l.label_max = 0;
+	l.target_sum = l.target_max = l.target_frame_max_sum = 0;
+	l.last_report_ns = keep;
+}
+} // namespace
+
+namespace {
 std::atomic<bool> g_labels_deferred {false};
 } // namespace
 
@@ -1211,6 +1335,7 @@ static bool CpWriteTraced(uint64_t dst, uint64_t bytes) {
 
 void CommandProcessor::WriteData(uint32_t* dst, const uint32_t* src, uint32_t dw_num,
                                  uint32_t write_control) {
+	LatNoteLabel(reinterpret_cast<uint64_t>(dst), dw_num * 4u, false);
 	const uint32_t dst_sel = ((write_control >> 30u) & 0x1u) | ((write_control >> 7u) & 0x1eu);
 	const bool     write_one_address = ((write_control >> 16u) & 0x1u) != 0;
 
@@ -1374,6 +1499,9 @@ void GuestGpu::Enqueue(Submission submission) {
 		               : submission.type == SubmissionType::FlipPreparation ? GW::Submit::FlipPrep
 		                                                                    : GW::Submit::SuspendPoint,
 		               role != 1 || !AsyncThreadAlways());
+	}
+	if (LatEnabled() && submission.lat_enqueue_ns == 0) [[unlikely]] {
+		submission.lat_enqueue_ns = LatNow();
 	}
 	m_queues[submission.queue_id].push_back(std::move(submission));
 	m_submission_count++;
@@ -2001,6 +2129,11 @@ void GuestGpu::ThreadRunRole(GuestGpu* gpu, uint32_t role) {
 					    std::chrono::duration_cast<std::chrono::nanoseconds>(
 					        std::chrono::steady_clock::now() - wait_begin)
 					        .count());
+					if (LatEnabled()) [[unlikely]] {
+						LatNoteStall(std::chrono::duration_cast<std::chrono::nanoseconds>(
+						                 std::chrono::steady_clock::now() - wait_begin)
+						                 .count());
+					}
 					continue;
 				}
 				if (selected_queue >= 0 && tick_pending) {
@@ -2095,6 +2228,9 @@ void GuestGpu::ThreadRunRole(GuestGpu* gpu, uint32_t role) {
 		}
 
 		EXIT_IF(!has_submission);
+		if (LatEnabled()) [[unlikely]] {
+			LatSubmissionStart(submission.lat_enqueue_ns);
+		}
 		if (submission.srt_wait_tick != 0) {
 			// Its downloads are complete; their publication runs as a priority operation.
 			gpu->m_renderer.GetCommandScheduler().WaitPriorityOperations(
@@ -4694,6 +4830,7 @@ void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_wr
 			SettleUploadReads();
 			std::memcpy(dst, &data, sizeof(data));
 			LibKernel::GuestWait::NoteEvent(LibKernel::GuestWait::Event::Label);
+			LatNoteLabel(reinterpret_cast<uint64_t>(dst), sizeof(data), true);
 		}
 
 		const CpuCost::Phase record_phase_("Eop::Record");
@@ -4757,6 +4894,7 @@ void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_wr
 						SettleUploadReads();
 						std::memcpy(dst, &value, sizeof(value));
 						LibKernel::GuestWait::NoteEvent(LibKernel::GuestWait::Event::Label);
+						LatNoteLabel(reinterpret_cast<uint64_t>(dst), sizeof(value), true);
 					}
 					const CpuCost::Phase record_phase_("Eop::Record");
 
@@ -5066,6 +5204,7 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 }
 
 void CommandProcessor::Flip() {
+	LatFrame();
 	if (GraphicsRunDebugDumpEnabled()) {
 		LOGF("CommandProcessor::Flip()\n");
 	}
