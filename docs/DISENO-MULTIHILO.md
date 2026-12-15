@@ -301,3 +301,39 @@ id/vista/layout, no revisar sellos, sondeo que no corta ante fallo de pipeline.
   `tests/ClaveGraficosTest.cpp`: frente a la copia literal del bloque anterior, 3 semillas x 300 000 entradas sinteticas
   (formatos, muestras, export_mapping, slots, mezcla, recorte, clip, poligonos, atributos, sin adjuntos): 0 diferencias;
   controles: campo cambiado (~267 k) y profundidad sin imagen dada por buena (~50 k), detectados.
+
+## 19. Paso 5-1b punto 3 (15/12): extractor T de una draw (`mt/extractor.h`, `mt/extractorKyty.{h,cpp}`)
+
+- `Extractor::Extraer` (generico) compone, en el orden de DrawIndex/DrawAuto, las piezas T: caminos especiales solo con
+  registros y modos -> topologia y reinicio -> destinos de color y profundidad, PS activo -> programas
+  (PrepareProgramIntoMt + FindProgramMt, pixel antes que vertex) -> especiales que dependen del programa -> texturas
+  (ResolveTextureDescT) y V# (DecodificaBufer + FullyCommittedMt) por etapa, rangos de vertices, indices -> clave
+  (ConstruyeClaveGraficos) -> emision -> ganchos. Devuelve `Sondeo::Necesidades` + `Plan` o un corte (transaccional: nada
+  va al Ctx). `ExtractorKyty::Extraer` lo hace con las piezas reales y sondea despues. Nadie lo llama: `graphics/guest_gpu/
+  mt/*.cpp` no esta en el glob de CMake; con KYTY_MT=0 (y con 1) el emulador no cambia.
+- Cortes (motivos nuevos en mtTrad.h): SaltoShader, DrawVacia, CopiaEspecial (metadatos 2/5/6, prof->color,
+  prof-stencil, resolve modo 3), IndicesNoCubiertos (8 bits/otro), Indirecta, Malla, Captura (FrameCapture, XprCapture,
+  niebla2), PaseNativo (FrameGen::Capturing, RtParticles, ParticleNative, escena RN), EfectoDraw (direct_run,
+  record_draw/paquetes, escrituras de shader, TableStore/NativeXpr), LecturaIndices (reinicio con indice propio),
+  FormatoSinPublicar, MemoriaSinMapa (rango no comprometido entero), Bda (uses_dma); GDS -> MemoriaGpu. Lo que no se ve
+  desde un traductor (thread_local del render, estado del ejecutor) va en `Modos`, tomado en el hilo de render por trozo
+  (`CapturaModos`); la M debe volver a tomarlo y descartar si cambio.
+- Hallado en DrawIndex/ExecutePreparedDraw/AcquireRenderTargets y dejado a la M (en orden, comparando con el acierto):
+  PopPendingOperations, TexAnticipadaDrain, uc_check/hw_check, FindImage+BindRenderTarget (m_ds_last_depth_*),
+  FrameNativo2Pump, BindImage, samplers (NativeSampler/LodBias/AF), re-FindImage de un destino no registrado, metadatos
+  HTile (ClearMeta/IsMetaCleared/TouchMeta: solo valores de limpieza de la RenderState, no la clave), realimentacion de
+  profundidad y layout GENERAL (los compara MtVistaSigue), NoteTarget, SombraCaida, ShadowPoolTrace, bucle de
+  UnregisterEpoch. La M de destinos va EN SITIO sobre el plan (FindImage ajusta la desc): si cambia la clave, el pipeline
+  de la M no es el del acierto -> descarte.
+- PipelineCache::FindGraphicsMt (T, = FindGraphicsFast con su hash); SondeoKyty::PetPipeline lleva la clave de graficos.
+  RenderExecutor::MtModosXpr (hilo de render). Plan de Kyty: ~16,5 KiB.
+- Limitaciones (cortes conservadores, a refinar en 5c): FrameGen::Capturing (cualquier reescalador) corta todo: FlipSlot/
+  AfterDraw dependen de que imagen es el flip (la M podria preguntar FlipSlot y descartar); con m_table_xpr (modo tabla,
+  build con grabacion) TableStore corre en cada draw: corta todo; texturas pedidas con exact=false, may_fail=true (la M
+  compara id y desc).
+- Sim `tests/ExtractorKytySim.cpp` (extractor real, dobles de caches con sus contratos, la CPU escribiendo, traductores
+  a la vez que la materializacion en orden): 3 semillas x 1 M draws, N=1 y N=1-8: 0 diferencias frente a la composicion
+  serial (destinos, programas, topologia, texturas, V#, vertices, indices, pipeline, emision, ganchos), 0 especiales sin
+  cortar, 0 cortes especiales de mas, 0 M desde T (contadas); ~27-37 % compuestas, ~1 % descartes. TSan (3 x 60 000): sin
+  avisos. Controles detectados: especial que no corta, M en T, dato de gancho perdido.
+  `g++ -std=c++20 -O2 -pthread -I src tests/ExtractorKytySim.cpp -o /tmp/extsim && /tmp/extsim 1000000 3`

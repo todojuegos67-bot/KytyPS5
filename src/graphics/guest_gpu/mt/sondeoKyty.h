@@ -34,11 +34,11 @@ struct PetImagen {
 struct PetBufer {
 	uint64_t vaddr = 0, size = 0;
 };
-// (5a: solo computo. El de graficos necesita la clave de PipelineCache::CreateGraphicsPipelineImpl, que hoy exige
-// image_id; su construccion sin imagen (solo formatos y muestras) es del paso 5b. Sin clave: corte FalloPipeline.)
+// Computo: el id del programa. Graficos (paso 5-1b punto 3): la clave de ConstruyeClaveGraficos (mt/extractorKyty.cpp).
 struct PetPipeline {
-	bool     computo = false;
-	uint64_t id      = 0; // ShaderProgram::id del compute
+	bool          computo = false;
+	uint64_t      id      = 0; // ShaderProgram::id del compute
+	ClaveGraficos clave {};    // graficos
 };
 
 struct Cache {
@@ -61,7 +61,7 @@ struct Cache {
 		return textures->ResolveImageMt(p.desc, p.exact, p.may_fail, map_ep, seccion);
 	}
 	[[nodiscard]] bool Pipeline(const PetPipeline& p, Pipe& out) const {
-		out = p.computo ? pipelines->FindComputeMt(p.id) : nullptr;
+		out = p.computo ? pipelines->FindComputeMt(p.id) : pipelines->FindGraphicsMt(p.clave);
 		return out != nullptr;
 	}
 	[[nodiscard]] Directa Lectura(const PetBufer& p) const { return MhCopias::CanReadGuestDirect(p.vaddr, p.size); }

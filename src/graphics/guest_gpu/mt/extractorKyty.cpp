@@ -1,0 +1,341 @@
+// (kyty-base-multihilo, paso 5-1b punto 3) Extractor T de una draw con las piezas reales de Kyty (mt/extractorKyty.h,
+// docs/DISENO-MULTIHILO.md §19). Cada comprobacion de registros es la del camino de siempre (renderDraw.cpp DrawIndex /
+// DrawAuto / PrepareDrawRenderState / RefreshShaders / ExecutePreparedDraw, depthRenderTarget.cpp DepthStencilCopy /
+// DepthToColorCopy, renderDraw.cpp ResolveColorTargets, pipelineCache.cpp GetGraphicsPrograms) sin sus M.
+// Nadie lo llama todavia (y no esta en el glob de CMake: graphics/guest_gpu/mt/*.cpp): con KYTY_MT=0 nada cambia.
+#include "graphics/guest_gpu/mt/extractorKyty.h"
+
+#include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/debug.h"
+#include "graphics/host_gpu/renderer/decodificaColor.h"
+#include "graphics/host_gpu/renderer/decodificaProfundidad.h"
+#include "graphics/host_gpu/renderer/pipeline/claveGraficos.h"
+#include "graphics/host_gpu/renderer/pipeline/decodificaBufer.h"
+#include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
+#include "graphics/host_gpu/renderer/rangosVertices.h"
+#include "graphics/host_gpu/renderer/renderDraw.h"
+#include "graphics/host_gpu/renderer/topologiaDraw.h"
+#include "graphics/shader/recompiler/ir/passes/BindingLayout.h"
+#include "graphics/shader/shaderCompiler.h"
+#include "kernel/memory.h"
+#include "local/frame-capture.h"
+#include "local/frame-gen.h"
+#include "local/native-preparation-state.h"
+#include "local/niebla2.h"
+#include "local/skip-shader.h"
+#include "local/xpr-capture.h"
+#include "native/rn/rn-escena.h"
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+#include "local/vulkan-recording.h"
+#endif
+
+#include <algorithm>
+#include <array>
+#include <span>
+
+namespace Libs::Graphics::Mt::ExtractorKyty {
+
+using Trad::Motivo;
+
+Modos CapturaModos(const RenderExecutor& ex) {
+	Modos m;
+	// SkipShader::Paint::SkipDraw no salta nada sin `active`; SkipShader::Skipped, nada sin g_any.
+	m.salta_shader = SkipShader::Paint::Get().active || SkipShader::g_any.load(std::memory_order_relaxed);
+	// (XprCapture::g_state es thread_local del hilo de render: por eso aqui. Enabled sin mirar capture_this: conservador.)
+	m.captura = FrameCapture::Active() || XprCapture::Enabled() || XprCapture::g_state.pending != nullptr ||
+	            Kyty::Niebla2::Mode() != 0;
+	// Grupo 2. FrameGen::Capturing: NoteDraw/FlipSlot (composicion, BeforeFlipDraw, UpscaleComposite) y AfterDraw dependen
+	// de que imagenes son el flip, que solo sabe la M: corte mientras capture (docs §19, refinamiento pendiente).
+	m.pase_nativo = FrameGen::Capturing() || FrameGen::RtParticlesWanted() || FrameGen::ParticleNativeWanted() ||
+	                RnEscena::Modo() >= 2;
+	m.efecto_draw = ex.MtModosXpr();
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+	m.efecto_draw = m.efecto_draw || LocalVulkanRecording::PacketsEnabled(); // (record_draw)
+#endif
+	return m;
+}
+
+namespace {
+
+// renderDraw.cpp ConsumeMetadataColorOperation (CbColorMode 2, 5, 6).
+bool ConsumeMetadataColorOperationRegs(const HW::Context& ctx) {
+	const auto mode = ctx.GetColorControl().mode;
+	return mode == 2u || mode == 5u || mode == 6u;
+}
+
+// depthRenderTarget.cpp DepthToColorCopy: con cualquiera de los dos bits la draw se consume (copia o salto).
+bool DepthToColorCopyRegs(const HW::Context& hw) {
+	const auto& rc = hw.GetRenderControl();
+	return rc.copy_depth_to_color || rc.copy_stencil_to_color;
+}
+
+// depthRenderTarget.cpp DepthStencilCopy, hasta su `return false`.
+bool DepthStencilCopyRegs(const HW::Context& hw) {
+	const auto& z        = hw.GetDepthRenderTarget();
+	const auto& override = hw.GetDepthRenderOverride();
+	if (hw.GetColorControl().mode != 0) {
+		return false;
+	}
+	const bool depth_copy = override.force_z_dirty && override.force_z_valid &&
+	                        z.z_info.format != Prospero::DepthFormat::kInvalid && z.z_read_base_addr != 0 &&
+	                        z.z_write_base_addr != 0 && z.z_read_base_addr != z.z_write_base_addr;
+	const bool stencil_copy = override.force_stencil_dirty && override.force_stencil_valid &&
+	                          z.stencil_info.format != Prospero::StencilFormat::kInvalid &&
+	                          z.stencil_read_base_addr != 0 && z.stencil_write_base_addr != 0 &&
+	                          z.stencil_read_base_addr != z.stencil_write_base_addr;
+	return depth_copy || stencil_copy;
+}
+
+// renderDraw.cpp ResolveColorTargets: true cuando consume la draw (los dos destinos decodifican; FindImage no falla).
+bool ResolveColorTargetsRegs(const HW::Context& hw, uint32_t slice) {
+	if (hw.GetColorControl().mode != 3) return false;
+	if (hw.GetRenderTarget(0).base.addr == 0 || hw.GetRenderTarget(1).base.addr == 0) return false;
+	RenderColorInfo src {};
+	RenderColorInfo dst {};
+	return DecodificaRenderColorTarget(hw, src, slice, 0, true) && DecodificaRenderColorTarget(hw, dst, slice, 1, true);
+}
+
+bool IndiceConocido(uint32_t tipo, uint32_t& tam) {
+	switch (static_cast<Prospero::IndexType>(tipo)) {
+		case Prospero::IndexType::kIndex16: tam = 2; return true;
+		case Prospero::IndexType::kIndex32: tam = 4; return true;
+		default: tam = 0; return false; // (8 bits: expandidos en la CPU; otro: salida fatal del camino de siempre)
+	}
+}
+
+Motivo DeProgramaMt(uint32_t motivo) {
+	switch (motivo) {
+		case 2: return Motivo::MemoriaGpu;
+		case 3: return Motivo::PlanDescargado;
+		default: return Motivo::FalloPrograma;
+	}
+}
+
+const ShaderStageRuntime& Etapa(const Fuente::Programas& p, uint32_t etapa) {
+	return etapa == 0 ? p.vs.stage : p.ps.stage;
+}
+
+} // namespace
+
+Motivo Fuente::EspecialRegistros(const Extractor::Entrada& e) const {
+	const auto& ctx = *regs.ctx;
+	// DrawIndex / DrawAuto, en su orden.
+	if (modos.salta_shader) return Motivo::SaltoShader;
+	if (e.cuenta == 0 || e.instancias == 0) return Motivo::DrawVacia;
+	if (ConsumeMetadataColorOperationRegs(ctx) || DepthToColorCopyRegs(ctx) || DepthStencilCopyRegs(ctx))
+		return Motivo::CopiaEspecial;
+	if (!ShaderAddressValid(regs.sh->GetVs().es_regs.data_addr)) return Motivo::DrawVacia; // DrawHasValidVertexShader
+	if (e.indexada) {
+		uint32_t tam = 0;
+		if (!IndiceConocido(e.tipo_indice, tam)) return Motivo::IndicesNoCubiertos;
+	}
+	if (e.indirecta || e.gpu_args != 0) return Motivo::Indirecta;
+	if (e.run_directo) return Motivo::EfectoDraw;
+	if (modos.captura) return Motivo::Captura;
+	if (modos.pase_nativo) return Motivo::PaseNativo;
+	if (modos.efecto_draw) return Motivo::EfectoDraw;
+	if (ResolveColorTargetsRegs(ctx, e.slice)) return Motivo::CopiaEspecial; // (PrepareDrawRenderState, lo primero)
+	return Motivo::Ninguno;
+}
+
+bool Fuente::Topologia(const Extractor::Entrada& e, Topo& t, bool& reinicio, bool& lee_indices) const {
+	reinicio    = false;
+	lee_indices = false;
+	if (!GetDrawTopology(*regs.ucfg, !e.indexada, t)) return false;
+	if (!e.indexada) return true; // (DrawAuto: sin reinicio)
+	DrawIndexBufferSource source {};
+	source.address = e.dir_indices;
+	uint32_t tam   = 0;
+	(void)IndiceConocido(e.tipo_indice, tam);
+	source.type               = tam == 4 ? vk::IndexType::eUint32 : vk::IndexType::eUint16;
+	source.guest_element_size = tam;
+	source.size               = static_cast<uint64_t>(e.cuenta) * tam;
+	reinicio                  = ResolvePrimitiveRestart(*regs.ucfg, *regs.ctx, source, &lee_indices);
+	return true;
+}
+
+bool Fuente::SlotColor(uint32_t slot) const {
+	const auto& ctx = *regs.ctx;
+	return slot == 0 ||
+	       (render_target_mask_slot(ctx.GetRenderTargetMask(), slot) != 0 && ctx.GetRenderTarget(slot).base.addr != 0);
+}
+
+bool Fuente::DecodificaColor(Color& c, uint32_t slice, uint32_t slot) const {
+	return DecodificaRenderColorTarget(*regs.ctx, c, slice, slot, false);
+}
+
+bool Fuente::DecodificaProf(Prof& p, bool& corte) const {
+	corte = false;
+	return DecodificaRenderDepthTargetMt(*graphics, *regs.ctx, p, corte);
+}
+
+// renderDraw.cpp DrawHasActivePixelShader + PixelShaderHasDepthOrCoverageSideEffects.
+bool Fuente::PsActivo() const {
+	const auto& ctx              = *regs.ctx;
+	const auto& sh_regs          = ctx.GetShaderRegisters();
+	const bool  has_color_output = (ctx.GetRenderTargetMask() & sh_regs.m_cbShaderMask) != 0;
+	const auto& db               = sh_regs.db_shader_control;
+	const bool  side_effects     = db.shader_kill_enable || db.shader_z_export_enable || db.shader_mask_export_enable ||
+	                          db.shader_dual_export_enable || db.shader_execute_on_noop;
+	return ShaderAddressValid(regs.sh->GetPs().ps_regs.data_addr) && (has_color_output || side_effects);
+}
+
+// RefreshShaders + GetGraphicsPrograms con PrepareProgramIntoMt y FindProgramMt (mismo orden: pixel antes que vertex,
+// el mismo cursor de push data).
+Motivo Fuente::BuscaProgramas(const Color* colores, uint32_t num, bool ps_activo, Programas& out) const {
+	out.prog = {};
+	ResetNativeStageInput(out.ps);
+	std::array<Prospero::ColorComponentMapping, RENDER_COLOR_ATTACHMENTS_MAX> target_export_mapping {};
+	for (uint32_t i = 0; i < num; i++) target_export_mapping[colores[i].target_slot] = colores[i].export_mapping;
+	const auto&               ctx = *regs.ctx;
+	thread_local ShaderParams vertex_params, pixel_params;
+	if (!PrepareProgramIntoMt(regs.sh->GetVs(), ctx, *regs.ucfg, out.vs, vertex_params)) return Motivo::FalloPrograma;
+	if (out.vs.mesh.threads_num[0] != 0) return Motivo::Malla;
+	if (ps_activo &&
+	    !PrepareProgramIntoMt(regs.sh->GetPs(), ctx.GetShaderRegisters(), target_export_mapping, out.ps, pixel_params))
+		return Motivo::FalloPrograma;
+	if (ctx.GetClipControl().clip_disable) {
+		const auto& viewport = ctx.GetScreenViewport().viewports[0];
+		const auto& limits   = graphics->GetPhysicalDeviceProperties().limits;
+		auto&       clip     = out.vs.clip_space;
+		clip.scale[0]        = viewport.xscale;
+		clip.scale[1]        = viewport.yscale;
+		clip.offset[0]       = viewport.xoffset;
+		clip.offset[1]       = viewport.yoffset;
+		clip.half_extent[0]  = static_cast<float>(std::min(limits.maxViewportDimensions[0], 16384u)) * 0.5f;
+		clip.half_extent[1]  = static_cast<float>(std::min(limits.maxViewportDimensions[1], 16384u)) * 0.5f;
+		clip.enabled         = true;
+	}
+	uint32_t push_data_cursor = 0;
+	uint32_t motivo           = 0;
+	if (ps_activo) {
+		out.ps.lod_stats_subgroup = graphics->fragment_subgroup_reduction;
+		out.prog.pixel            = pipelines->FindProgramMt(pixel_params, out.ps, push_data_cursor, motivo);
+		if (!out.prog.pixel) return DeProgramaMt(motivo);
+	}
+	out.prog.vertex = pipelines->FindProgramMt(vertex_params, out.vs, push_data_cursor, motivo);
+	if (!out.prog.vertex) return DeProgramaMt(motivo);
+	return Motivo::Ninguno;
+}
+
+Motivo Fuente::EspecialProgramas(const Extractor::Entrada& e, const Programas& p, bool ps_activo, Topo t) const {
+	const auto* vs = p.vs.stage.program;
+	const auto* ps = ps_activo ? p.ps.stage.program : nullptr;
+	if (vs == nullptr || (ps_activo && ps == nullptr)) return Motivo::FalloPrograma;
+	if (vs->stage == ShaderType::Mesh) return Motivo::Malla;
+	// DrawAuto: rect-list sin salidas del VS y con entradas del PS: saltada.
+	if (!e.indexada && t == vk::PrimitiveTopology::ePatchList && p.vs.buffers_num == 0 && vs->param_export_mask == 0 &&
+	    p.ps.input_num != 0)
+		return Motivo::DrawVacia;
+	// ExecutePreparedDraw: barrera de escrituras de shader (EndRendering + ShaderWriteBarrier).
+	if (HasShaderBufferWrites(p.vs.stage) || (ps_activo && HasShaderBufferWrites(p.ps.stage))) return Motivo::EfectoDraw;
+	// PrepareBindingsInto: GDS (memoria de la GPU compartida, sin orden con el traductor).
+	using ShaderRecompiler::IR::DescriptorBindingKind;
+	if (ShaderRecompiler::IR::FindBinding(vs->bindings, DescriptorBindingKind::Gds) != nullptr ||
+	    (ps != nullptr && ShaderRecompiler::IR::FindBinding(ps->bindings, DescriptorBindingKind::Gds) != nullptr))
+		return Motivo::MemoriaGpu;
+	// PrepareBdaBindings: PrepareBdaReadRanges / PrepareBda son M.
+	if (vs->info.uses_dma || (ps != nullptr && ps->info.uses_dma)) return Motivo::Bda;
+	return Motivo::Ninguno;
+}
+
+uint32_t Fuente::NumTexturas(const Programas& p, uint32_t etapa) const {
+	return static_cast<uint32_t>(Etapa(p, etapa).program->info.images.size());
+}
+
+bool Fuente::DescTextura(const Programas& p, uint32_t etapa, uint32_t i, DescTex& d, uint32_t& motivo) const {
+	const auto& s = Etapa(p, etapa);
+	return ex->ResolveTextureDescT(s.program->info.images[i], s.resources.images[i], d, motivo);
+}
+
+uint32_t Fuente::NumBuferes(const Programas& p, uint32_t etapa) const {
+	return static_cast<uint32_t>(Etapa(p, etapa).program->info.buffers.size());
+}
+
+Extractor::Rango Fuente::VSharp(const Programas& p, uint32_t etapa, uint32_t i) const {
+	const auto [dir, tam] = DecodificaBufer(Etapa(p, etapa).resources.buffers[i]);
+	return {dir, tam};
+}
+
+void Fuente::RangosVertices(const Programas& p, std::vector<Extractor::Rango>& out) const {
+	EXIT_IF(p.vs.buffers_num < 0 || p.vs.buffers_num > ShaderVertexInputInfo::RES_MAX); // (AcquireVertexBuffers)
+	std::array<RangoVertices, ShaderVertexInputInfo::RES_MAX> r {};
+	const uint32_t                                            n = PlanificaRangosVertices(p.vs, r);
+	out.clear();
+	for (uint32_t i = 0; i < n; ++i) out.push_back({r[i].base_address, r[i].requested_end - r[i].base_address});
+}
+
+uint32_t Fuente::TamIndice(const Extractor::Entrada& e) const {
+	uint32_t tam = 0;
+	(void)IndiceConocido(e.tipo_indice, tam);
+	return tam;
+}
+
+bool Fuente::Comprometida(uint64_t dir, uint64_t tam) const {
+	return Libs::LibKernel::Memory::FullyCommittedMt(dir, tam);
+}
+
+// Destinos: FindImage(desc) con exact_format = false (ResolveRenderColorTarget / ResolveRenderDepthTarget).
+Fuente::PetImagen Fuente::PetColor(const Color& c) const {
+	return {c.desc, false, false};
+}
+Fuente::PetImagen Fuente::PetProf(const Prof& p) const {
+	return {p.desc, false, false};
+}
+// Texturas: la desc del binding final (desc-mt). La M (ResolveTexture) compara desc e id.
+Fuente::PetImagen Fuente::PetTextura(const DescTex& d) const {
+	return {d, false, true};
+}
+Fuente::PetBuferT Fuente::PetBufer(Extractor::Rango r) const {
+	return {r.dir, r.tam};
+}
+
+// CreateGraphicsPipelineImpl: la clave sin image_id; profundidad "con imagen" si decodifico (la M siempre da imagen).
+void Fuente::ConstruyeClave(const Extractor::Plan<Fuente>& p, Clave& k) const {
+	ConstruyeClaveGraficos(k, std::span<const RenderColorInfo> {p.colores.data(), p.num_colores}, p.prof, p.con_prof,
+	                       *regs.ctx, p.prog.vs, p.ps_activo ? &p.prog.ps : nullptr, p.topologia, p.reinicio,
+	                       p.prog.prog.vertex.id, p.ps_activo ? p.prog.prog.pixel.id : 0, false,
+	                       ClaveGraficosLimites {graphics->GetPhysicalDeviceProperties().limits.framebufferNoAttachmentsSampleCounts,
+	                                             graphics->sample_rate_shading_enabled});
+}
+
+SondeoKyty::PetPipeline Fuente::PetPipe(const Clave& k) const {
+	SondeoKyty::PetPipeline p;
+	p.computo = false;
+	p.clave   = k;
+	return p;
+}
+
+// DrawIndex / DrawAuto sin argumentos indirectos (cortados).
+void Fuente::Emision(const Extractor::Entrada& e, const Programas& p, Extractor::Emision& out) const {
+	out             = {};
+	const auto base = ResolveVertexOffset(regs.ucfg->GetIndexOffset(), p.vs);
+	out.first_instance = ResolveInstanceOffset(p.vs);
+	if (e.indexada) {
+		out.indexada      = true;
+		out.state_offsets = e.base_vertex == 0;
+		out.vertex_offset = base + e.base_vertex;
+	} else {
+		out.first_vertex = static_cast<uint32_t>(base + static_cast<int32_t>(e.primer_vertice));
+	}
+}
+
+bool Fuente::AlphaToMask(const Programas& p, bool ps_activo) const {
+	return ps_activo && p.ps.ps_alpha_to_mask != 0u;
+}
+
+Motivo Extraer(const Fuente& f, const SondeoKyty::Cache& c, const Extractor::Entrada& e, const TexMt::Seccion& seccion,
+               TexMt::PlanLayouts& layouts, Trad::Ctx<SondeoKyty::Cache::HitB, SondeoKyty::Cache::Ticket>& ctx,
+               size_t elem, Sondeo::Necesidades<SondeoKyty::Cache>& n, Plan& plan, Sondeo::PlanDraw<SondeoKyty::Cache>& out) {
+	out.Limpia();
+	if (const Motivo m = Extractor::Extraer(f, e, ctx, elem, n, plan); m != Motivo::Ninguno) return m;
+	return SondeoKyty::Sondear(c, n, seccion, layouts, ctx, elem, out);
+}
+
+ObservacionDraw Observacion(const Plan& p) {
+	return {&p.prog.vs.stage, p.ps_activo, &p.prog.ps.stage,
+	        std::span<const RenderColorInfo> {p.colores.data(), p.num_colores}, &p.prof};
+}
+
+} // namespace Libs::Graphics::Mt::ExtractorKyty

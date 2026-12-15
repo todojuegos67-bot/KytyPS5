@@ -6232,6 +6232,12 @@ ShaderProgram PipelineCache::FindProgramMt(const ShaderParams& params, ShaderCom
 	return m_program_cache->FindMt(params, info, push_cursor, motivo);
 }
 
+// (mt paso 5-1b punto 3) T: el acierto sin cerrojo de CreateGraphicsPipelineImpl, con la misma clave y el mismo hash.
+PipelineCache::Pipeline* PipelineCache::FindGraphicsMt(const ClaveGraficos& key) {
+	if (CacheMt::Mode() == 0) return nullptr;
+	return FindGraphicsFast(key, NativeGraphicsPipelineKeyHash {}(key));
+}
+
 bool PipelineCache::TakeMaterializationFailure() {
 	return std::exchange(g_materialization_failed, false);
 }

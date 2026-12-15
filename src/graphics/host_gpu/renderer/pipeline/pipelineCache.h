@@ -365,6 +365,10 @@ public:
 	// lo mismo que FindComputeFast (null con KYTY_CACHE_MT=0 o con una promocion pendiente: el traductor corta). Nadie lo
 	// llama con KYTY_MT=0.
 	[[nodiscard]] Pipeline* FindComputeMt(uint64_t id) { return FindComputeFast(id); }
+	// (mt paso 5-1b punto 3, T) Lo mismo para graficos: FindGraphicsFast con la clave de ConstruyeClaveGraficos (el
+	// extractor, mt/extractorKyty.cpp). Null con KYTY_CACHE_MT=0 o con una promocion pendiente: el traductor corta. Nadie
+	// lo llama con KYTY_MT=0.
+	[[nodiscard]] Pipeline* FindGraphicsMt(const ClaveGraficos& key);
 	// (mt paso 5b.1, T) El programa que GetGraphicsPrograms/GetComputeProgram darian para `params` (ya preparado con
 	// PrepareProgramInto) con la memoria de ahora, sin cerrojo y sin efectos: indice publicado por Get, SRT evaluada con
 	// lectores que no leen ni sincronizan memoria escrita por la GPU. Vacio con `motivo` 1 (fallo), 2 (memoria de la

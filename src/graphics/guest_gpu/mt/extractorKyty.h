@@ -1,0 +1,128 @@
+#ifndef EMULATOR_SRC_GRAPHICS_GUEST_GPU_MT_EXTRACTORKYTY_H_
+#define EMULATOR_SRC_GRAPHICS_GUEST_GPU_MT_EXTRACTORKYTY_H_
+// (kyty-base-multihilo, paso 5-1b punto 3) El extractor de mt/extractor.h con las piezas T reales de Kyty
+// (docs/DISENO-MULTIHILO.md §19). Nadie lo llama todavia: con KYTY_MT=0 (y con KYTY_MT=1) el emulador no cambia.
+//
+// Piezas (todas T): DecodificaRenderColorTarget, DecodificaRenderDepthTargetMt, PrepareProgramIntoMt + FindProgramMt,
+// RenderExecutor::ResolveTextureDescT, DecodificaBufer + Memory::FullyCommittedMt, PlanificaRangosVertices,
+// GetDrawTopology + ResolvePrimitiveRestart(necesita_memoria), ConstruyeClaveGraficos (+ FindGraphicsMt en el sondeo),
+// ResolveVertexOffset / ResolveInstanceOffset. Sin M: nada crea, sube, protege, transita ni toma cerrojos globales.
+//
+// Lo que se queda para la materializacion (hilo de render, en orden; NO lo hace el extractor):
+//  - al empezar la draw: PopPendingOperations, TexAnticipadaDrain, uc_check/hw_check (salidas fatales de registros);
+//  - FindImage + BindRenderTarget de color y profundidad (m_ds_last_depth_*), PrepareBindingsInto (FrameNativo2Pump,
+//    BindImage, samplers: NativeSampler / LodBias / AF), FindBuffers / RebindBuffers / RebindImages, ObtainBuffer de
+//    vertices e indices; cada id comparado con el acierto (descarte si difiere);
+//  - AcquireRenderTargets entero: re-FindImage si la imagen ya no esta registrada, FindRenderTarget/FindDepthTarget,
+//    metadatos HTile (ClearMeta / IsMetaCleared / TouchMeta: valores de limpieza de la RenderState), realimentacion de
+//    profundidad y layout GENERAL (el layout se compara con MtVistaSigue), NoteTarget, SombraCaida, ShadowPoolTrace;
+//  - pipeline: CreateGraphicsPipeline (o TryCreate) comparado con el acierto de FindGraphicsMt;
+//  - ganchos diferidos en orden: ObservaDraw(Observacion(plan)) (FrameGen sin cambiar una linea) y
+//    ShaderAlphaToMaskNoteDraw si plan.alpha_to_mask; FrameGen::Capturing() corta (NoteDraw/FlipSlot/AfterDraw).
+#include "graphics/guest_gpu/mt/extractor.h"
+#include "graphics/guest_gpu/mt/sondeoKyty.h"
+#include "graphics/host_gpu/renderer/colorRenderTarget.h"
+#include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/observacionDraw.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/render.h"
+#include "graphics/shader/shader.h"
+
+#include <cstdint>
+#include <vector>
+
+namespace Libs::Graphics {
+struct GraphicContext;
+namespace HW {
+class Context;
+class UserConfig;
+class Shader;
+} // namespace HW
+} // namespace Libs::Graphics
+
+namespace Libs::Graphics::Mt::ExtractorKyty {
+
+// Lo que el extractor no puede leer desde un traductor (estado del hilo de render, thread_local o del ejecutor): una
+// instantanea por trozo, tomada en el hilo de render (CapturaModos) antes de repartir.
+struct Modos {
+	bool salta_shader     = false; // KYTY_PAINT activo o algun PS saltado (SkipShader)
+	bool captura          = false; // FrameCapture::Active, XprCapture (activa o pendiente), niebla2 (diagnostico)
+	bool pase_nativo      = false; // FrameGen::Capturing / RtParticlesWanted / ParticleNativeWanted, escena RN
+	bool efecto_draw      = false; // paquetes de grabacion local, TableStore / NativeXpr (RenderExecutor::MtModosXpr)
+};
+// Hilo de render.
+[[nodiscard]] Modos CapturaModos(const RenderExecutor& ex);
+
+// Los registros de la draw (los de su CommandBuffer en la instantanea del traductor).
+struct Registros {
+	const HW::Context*    ctx  = nullptr;
+	const HW::UserConfig* ucfg = nullptr;
+	const HW::Shader*     sh   = nullptr;
+};
+
+struct Fuente {
+	using Cache       = SondeoKyty::Cache;
+	using PetImagen   = SondeoKyty::PetImagen;
+	using PetBuferT   = SondeoKyty::PetBufer;
+	using Color       = RenderColorInfo;
+	using Prof        = RenderDepthInfo;
+	using Topo        = vk::PrimitiveTopology;
+	using DescTex     = TextureCache::ImageDesc;
+	using Clave       = ClaveGraficos;
+	struct Programas {
+		ShaderVertexInputInfo           vs;
+		ShaderPixelInputInfo            ps;
+		PipelineCache::GraphicsPrograms prog;
+	};
+
+	Registros             regs;
+	Modos                 modos;
+	const GraphicContext* graphics  = nullptr;
+	const RenderExecutor* ex        = nullptr; // ResolveTextureDescT (const, T)
+	const PipelineCache*  pipelines = nullptr; // FindProgramMt (const, T)
+
+	[[nodiscard]] Trad::Motivo EspecialRegistros(const Extractor::Entrada& e) const;
+	[[nodiscard]] bool         Topologia(const Extractor::Entrada& e, Topo& t, bool& reinicio, bool& lee_indices) const;
+	[[nodiscard]] bool         SlotColor(uint32_t slot) const;
+	[[nodiscard]] bool         DecodificaColor(Color& c, uint32_t slice, uint32_t slot) const;
+	[[nodiscard]] bool         DecodificaProf(Prof& p, bool& corte) const;
+	[[nodiscard]] bool         PsActivo() const;
+	[[nodiscard]] Trad::Motivo BuscaProgramas(const Color* colores, uint32_t num, bool ps_activo, Programas& out) const;
+	[[nodiscard]] Trad::Motivo EspecialProgramas(const Extractor::Entrada& e, const Programas& p, bool ps_activo,
+	                                             Topo t) const;
+	[[nodiscard]] uint32_t     NumTexturas(const Programas& p, uint32_t etapa) const;
+	[[nodiscard]] bool DescTextura(const Programas& p, uint32_t etapa, uint32_t i, DescTex& d, uint32_t& motivo) const;
+	[[nodiscard]] uint32_t         NumBuferes(const Programas& p, uint32_t etapa) const;
+	[[nodiscard]] Extractor::Rango VSharp(const Programas& p, uint32_t etapa, uint32_t i) const;
+	void                           RangosVertices(const Programas& p, std::vector<Extractor::Rango>& out) const;
+	[[nodiscard]] uint32_t         TamIndice(const Extractor::Entrada& e) const;
+	[[nodiscard]] bool             Comprometida(uint64_t dir, uint64_t tam) const;
+	[[nodiscard]] PetImagen        PetColor(const Color& c) const;
+	[[nodiscard]] PetImagen        PetProf(const Prof& p) const;
+	[[nodiscard]] PetImagen        PetTextura(const DescTex& d) const;
+	[[nodiscard]] PetBuferT        PetBufer(Extractor::Rango r) const;
+	void ConstruyeClave(const Extractor::Plan<Fuente>& p, Clave& k) const;
+	[[nodiscard]] SondeoKyty::PetPipeline PetPipe(const Clave& k) const;
+	void Emision(const Extractor::Entrada& e, const Programas& p, Extractor::Emision& out) const;
+	[[nodiscard]] bool AlphaToMask(const Programas& p, bool ps_activo) const;
+};
+
+using Plan = Extractor::Plan<Fuente>;
+
+// T, dentro de la TexMt::Seccion del trozo (FindProgramMt, ResolveTextureDescT y el sondeo lo piden). Compone y, si no
+// corta, sondea (mt/sondeo.h). Motivo::Ninguno: `n`, `plan` y `out` listos; si no, el corte (ctx.corte/elem_corte).
+[[nodiscard]] Trad::Motivo Extraer(const Fuente& f, const SondeoKyty::Cache& c, const Extractor::Entrada& e,
+                                   const TexMt::Seccion& seccion, TexMt::PlanLayouts& layouts,
+                                   Trad::Ctx<SondeoKyty::Cache::HitB, SondeoKyty::Cache::Ticket>& ctx, size_t elem,
+                                   Sondeo::Necesidades<SondeoKyty::Cache>& n, Plan& plan,
+                                   Sondeo::PlanDraw<SondeoKyty::Cache>& out);
+
+// Hilo de render, al materializar la draw (en orden): lo que leen los ganchos de observacion (ObservaDraw), sin copias:
+// referencias al plan, que vive hasta ejecutar el segmento (y no mas que la TexMt::Seccion del trozo: stage.program es
+// del indice de programas). Antes, la M de destinos tiene que haber trabajado EN SITIO sobre plan.colores / plan.prof
+// (FindImage pone image_id y puede ajustar la desc, como en el camino de siempre): los ganchos leen ids y desc.
+[[nodiscard]] ObservacionDraw Observacion(const Plan& p);
+
+} // namespace Libs::Graphics::Mt::ExtractorKyty
+
+#endif
