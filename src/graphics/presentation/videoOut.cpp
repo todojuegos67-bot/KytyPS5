@@ -1,6 +1,7 @@
 #include "graphics/presentation/videoOut.h"
 #include "graphics/host_gpu/renderer/syncToggle.h"
 #include "common/floorStats.h"
+#include "common/loadCurtain.h"
 #include "common/fpsLog.h"
 #include "common/sampler.h"
 
@@ -1380,7 +1381,12 @@ bool FlipQueue::Flip(uint32_t micros, bool off_vblank) {
 		layers[i] = {r.frame, r.cfg->bus, r.premultiplied_alpha};
 	}
 	if (due) {
-		m_presenter.Present(std::span(layers.data(), count));
+		// KYTY_LOAD_CURTAIN=1: tras una carga, la imagen de carga sigue en pantalla hasta que las texturas
+		// del 3D estan listas; el flip del juego se completa igual (no se bloquea).
+		if (!(Common::LoadCurtain::Enabled() && Common::LoadCurtain::OnFlip() &&
+		      m_presenter.PresentHeld(std::span(layers.data(), count)))) {
+			m_presenter.Present(std::span(layers.data(), count));
+		}
 		Profiler::MarkFrame();
 	} else {
 		Common::FloorStats::Add(Common::FloorStats::Get().flip_held, 1); // v438zk: [long-frame]
