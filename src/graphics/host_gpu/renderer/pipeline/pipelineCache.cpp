@@ -621,6 +621,7 @@ public:
 	// (ram8) Whether a record of `key` is on disk (any thread; it may still be found bad when read).
 	[[nodiscard]] bool Contains(uint64_t key) {
 		std::lock_guard lock(m_mutex);
+		const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 		const auto      it = m_index.find(key);
 		return it != m_index.end() && it->second.len != 0;
 	}
@@ -632,6 +633,7 @@ public:
 		Entry      entry;
 		{
 			std::lock_guard lock(m_mutex);
+			const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 			const auto      it = m_index.find(key);
 			if (it == m_index.end()) {
 				m_misses.fetch_add(1, std::memory_order_relaxed);
@@ -663,6 +665,7 @@ public:
 	void Forget(uint64_t key) {
 		m_rejected.fetch_add(1, std::memory_order_relaxed);
 		std::lock_guard lock(m_mutex);
+		const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 		m_index.erase(key);
 	}
 	// Queued for the writer thread (any thread; never waits for the disk). Over the queue's limit: left out.
@@ -670,6 +673,7 @@ public:
 		if (payload.size() > UINT32_MAX) return;
 		{
 			std::lock_guard lock(m_mutex);
+			const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 			if (m_index.contains(key)) return;
 		}
 		{
@@ -746,6 +750,7 @@ private:
 			m_written.fetch_add(written.size(), std::memory_order_relaxed);
 			{
 				std::lock_guard lock(m_mutex);
+				const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 				for (const auto& [key, entry]: written) m_index.emplace(key, entry);
 			}
 			bool empty = false;
@@ -3463,6 +3468,7 @@ public:
 	~CompileWorkers() {
 		{
 			std::lock_guard lock(m_mutex);
+			const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 			m_stop = true;
 		}
 		m_wake.notify_all();
@@ -3472,6 +3478,7 @@ public:
 	void Push(std::function<void()> job) {
 		{
 			std::lock_guard lock(m_mutex);
+			const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 			m_jobs.push_back(std::move(job));
 		}
 		m_wake.notify_one();
@@ -3480,6 +3487,7 @@ public:
 	void PushFront(std::function<void()> job) {
 		{
 			std::lock_guard lock(m_mutex);
+			const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 			m_jobs.push_front(std::move(job));
 		}
 		m_wake.notify_one();
@@ -3591,6 +3599,7 @@ void PipelineCache::BuildOptimized(Pipeline& pipeline, std::function<void(Pipeli
 
 void PipelineCache::PromoteFinished() {
 	Common::LockGuard lock(m_mutex);
+	const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 	PromoteOptimized();
 	m_program_cache->SweepPlans();
 	m_program_cache->RamCensus(m_graphics_pipelines.size(), m_compute_pipelines.size(),
@@ -4061,6 +4070,7 @@ void PipelineCache::MainPipelineDone() {
 // process may end without this cache's destructor: the lines were never written, issue #20) or in the destructor.
 void PipelineCache::ReportSession() {
 	Common::LockGuard lock(m_mutex);
+	const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 	if (m_session_reported) return;
 	m_session_reported = true;
 	if (const auto& prefetch = m_program_cache->prefetch; prefetch != nullptr && prefetch->ready.load(std::memory_order_acquire)) {
@@ -4488,11 +4498,13 @@ void PipelineCache::RunWarmup(WarmupSettings settings) {
 		} else {
 			{
 				Common::LockGuard lock(m_mutex);
+				const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 				pipelines_loaded = m_graphics_pipelines.size() + m_compute_pipelines.size();
 			}
 			WarmPipelines(m_warm_cache_only ? UINT64_MAX : settings.compute_video, settings.background);
 			{
 				Common::LockGuard lock(m_mutex);
+				const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 				pipelines_loaded = m_graphics_pipelines.size() + m_compute_pipelines.size() - pipelines_loaded;
 			}
 			if (m_warm_cache_only && !m_warmup_stop.load(std::memory_order_relaxed) && m_driver_cache != nullptr) {
@@ -4514,6 +4526,7 @@ void PipelineCache::RunWarmup(WarmupSettings settings) {
 	programs.warm_records      = {};
 	if (m_warm_cache_only) {
 		Common::LockGuard lock(m_mutex);
+		const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 		programs.static_warm.records   = {};
 		programs.static_warm.pipelines = {};
 	}
@@ -4523,6 +4536,7 @@ void PipelineCache::RunWarmup(WarmupSettings settings) {
 	                 pipelines_loaded, recipes_recorded, by_scene ? "by scene: the rest as each world loads" : "all at start-up");
 	if (settings.background) {
 		Common::LockGuard lock(m_mutex);
+		const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 		programs.warming = false;
 		programs.ReleaseRetired();
 		programs.warm_phase.store(0, std::memory_order_release);
@@ -4545,6 +4559,7 @@ void PipelineCache::RunWarmup(WarmupSettings settings) {
 		m_graphics.LogVideoMemory("warmup");
 		{
 			Common::LockGuard lock(m_mutex);
+			const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 			programs.warmup.ReleaseLoaded(); // (the recording's words: read from its file from now on)
 		}
 		programs.warmup.StartWriter();
@@ -4610,6 +4625,7 @@ void PipelineCache::WarmBoot(uint64_t compute_video) {
 	size_t before = 0;
 	{
 		Common::LockGuard lock(m_mutex);
+		const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 		before = m_compute_pipelines.size() + m_graphics_pipelines.size();
 	}
 	programs.TranslateWarmup(m_mutex, true, m_warmup_stop, &needed);
@@ -4617,6 +4633,7 @@ void PipelineCache::WarmBoot(uint64_t compute_video) {
 	size_t made = 0;
 	{
 		Common::LockGuard lock(m_mutex);
+		const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 		made = m_compute_pipelines.size() + m_graphics_pipelines.size() - std::min(before, m_compute_pipelines.size() + m_graphics_pipelines.size());
 	}
 	const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count();
@@ -4672,6 +4689,7 @@ void PipelineCache::WarmScene(uint32_t scene, uint64_t compute_video, bool in_me
 			if (LocalShaderWarmup::Visit(reader, record)) decoded.emplace_back(i, std::move(record));
 		}
 		Common::LockGuard lock(m_mutex);
+		const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 		programs.warming = true;
 		programs.warm_permutations.assign(records.size(), nullptr);
 		for (const auto& [index, record]: decoded) programs.warm_permutations[index] = programs.FindRecorded(record);
@@ -4700,6 +4718,7 @@ void PipelineCache::WarmScene(uint32_t scene, uint64_t compute_video, bool in_me
 	WarmPipelines(compute_video, true, known || !in_memory ? &only : nullptr);
 	if (!in_memory) {
 		Common::LockGuard lock(m_mutex);
+		const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 		programs.warming = false;
 		programs.ReleaseRetired();
 		programs.warm_phase.store(0, std::memory_order_release);
@@ -4751,6 +4770,7 @@ void PipelineCache::StartShaderPrefetch(std::vector<std::vector<uint32_t>> recor
 		}
 	}
 	Common::LockGuard lock(m_mutex);
+	const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 	m_program_cache->StartPrefetch(StaticInputsPath(), std::move(identity), std::move(m_program_cache->warm_keys),
 	                               std::move(recorded_inputs), std::move(released),
 	                               m_graphics.SupportsComputeWave64() ? 64u : 32u);
@@ -4894,6 +4914,7 @@ void PipelineCache::Tiron1WarmCompute(uint64_t compute_video) {
 	std::vector<const Pipeline*>        uso_compute, uso_graphics; // (tiron6-uso: the warm's, with a recipe)
 	{
 		Common::LockGuard lock(m_mutex);
+		const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 		programs.warming = true;
 		programs.warm_records.assign(records.begin(), records.end());
 		programs.warm_recipes = std::move(compute);
@@ -4908,6 +4929,7 @@ void PipelineCache::Tiron1WarmCompute(uint64_t compute_video) {
 	size_t translated = 0;
 	{
 		Common::LockGuard lock(m_mutex);
+		const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 		for (size_t i = 0; i < needed.size() && i < programs.warm_permutations.size(); ++i)
 			translated += needed[i] != 0 && programs.warm_permutations[i] != nullptr ? 1 : 0;
 	}
@@ -4917,6 +4939,7 @@ void PipelineCache::Tiron1WarmCompute(uint64_t compute_video) {
 	size_t made = 0;
 	{
 		Common::LockGuard lock(m_mutex);
+		const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 		made = m_compute_pipelines.size() - std::min(m_compute_pipelines.size(), pipelines_before);
 		if (Tiron6Uso::On()) {
 			for (const auto& [key, pipeline]: m_compute_pipelines)
@@ -5112,6 +5135,7 @@ void PipelineCache::PicosZonaWarm(uint32_t scene, uint64_t compute_video) {
 	size_t     graphics_before = 0, compute_before = 0;
 	{
 		Common::LockGuard lock(m_mutex);
+		const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 		programs.warming = true;
 		programs.warm_records.assign(records.begin(), records.end());
 		programs.warm_recipes = std::move(mine);
@@ -5130,6 +5154,7 @@ void PipelineCache::PicosZonaWarm(uint32_t scene, uint64_t compute_video) {
 	size_t graphics_made = 0, compute_made = 0;
 	{
 		Common::LockGuard lock(m_mutex);
+		const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 		graphics_made = m_graphics_pipelines.size() - std::min(m_graphics_pipelines.size(), graphics_before);
 		compute_made  = m_compute_pipelines.size() - std::min(m_compute_pipelines.size(), compute_before);
 		programs.warming = false;
@@ -5217,6 +5242,7 @@ void PipelineCache::WarmPipelines(uint64_t compute_video, bool background, const
 	if (only != nullptr) {
 		// (A later scene's: what an earlier one made, or the game, stays.)
 		Common::LockGuard lock(m_mutex);
+		const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 		std::erase_if(jobs, [&](const Job& job) {
 			return job.compute != nullptr ? m_compute_pipelines.contains(job.compute->handle.id) : m_graphics_pipelines.contains(job.key);
 		});
@@ -5315,6 +5341,7 @@ void PipelineCache::WarmPipelines(uint64_t compute_video, bool background, const
 				}
 			} else {
 				Common::LockGuard lock(m_mutex);
+				const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 				for (auto& [n, pipeline]: batch) {
 					const auto& job   = jobs[n];
 					pipeline->recipe  = job.recipe_key;
@@ -6061,6 +6088,7 @@ bool PipelineCache::SaveDriverCache(vk::PipelineCache cache, const std::filesyst
 
 bool PipelineCache::Save() {
 	Common::LockGuard lock(m_mutex);
+	const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 	if (m_scene_warmup && !SceneTags::Save()) PipelineCacheLog("Scene warmup: saving the scene tags failed");
 	const bool inputs_saved = m_program_cache->warmup.Save();
 	if (m_program_cache->table_recording.Enabled()) { // (TABLA-PRECARGA)
@@ -6108,6 +6136,7 @@ bool PipelineCache::TraceStage(const ShaderRecompiler::IR::CompiledShaderInfo& p
                                std::span<const uint32_t> user_data, uint64_t shader_base,
                                ShaderRecompiler::IR::SrtReadTrace& trace) {
 	Common::LockGuard lock(m_mutex);
+	const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 	auto&             cache = *m_program_cache;
 	const auto        found = FindProgramSource(cache, program);
 	if (found == cache.by_program.end()) return false;
@@ -6126,6 +6155,7 @@ bool PipelineCache::TraceStage(const ShaderRecompiler::IR::CompiledShaderInfo& p
 std::shared_ptr<const ShaderRecompiler::IR::LinearSrtPlan> PipelineCache::LinearPlan(
     const ShaderRecompiler::IR::CompiledShaderInfo& program) {
 	Common::LockGuard lock(m_mutex);
+	const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 	auto&             cache = *m_program_cache;
 	const auto        found = FindProgramSource(cache, program);
 	if (found == cache.by_program.end()) return {};
@@ -6135,6 +6165,7 @@ std::shared_ptr<const ShaderRecompiler::IR::LinearSrtPlan> PipelineCache::Linear
 
 ShaderRecompiler::IR::SrtUserDataUse PipelineCache::UserDataUse(const ShaderRecompiler::IR::CompiledShaderInfo& program) {
 	Common::LockGuard lock(m_mutex);
+	const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 	auto&             cache = *m_program_cache;
 	const auto        found = FindProgramSource(cache, program);
 	if (found == cache.by_program.end()) return {};
@@ -6146,6 +6177,7 @@ bool PipelineCache::RematerializeStage(const ShaderRecompiler::IR::CompiledShade
                                        std::span<const uint32_t> user_data, uint64_t shader_base,
                                        ShaderRecompiler::IR::ResourceSnapshot& resources) {
 	Common::LockGuard lock(m_mutex);
+	const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 	auto&             cache = *m_program_cache;
 	const auto        found = FindProgramSource(cache, program);
 	if (found == cache.by_program.end()) return false;
@@ -6226,6 +6258,7 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 		clip.enabled = true;
 	}
 	Common::LockGuard lock(m_mutex);
+	const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 	uint32_t          push_data_cursor =
 	    mesh_active ? ShaderRecompiler::IR::PushData::MeshDrawDwordCount : 0;
 	GraphicsPrograms  result;
@@ -6253,7 +6286,10 @@ ShaderProgram PipelineCache::FindProgramMt(const ShaderParams& params, ShaderCom
 
 // (mt paso 5-1b punto 3) T: el acierto sin cerrojo de CreateGraphicsPipelineImpl, con la misma clave y el mismo hash.
 void PipelineCache::PromueveMt() {
+	// (5c, I-a) Nunca dentro de un cerrojo de la cache ni de los compiladores (la union lo llama desde el orquestador).
+	if (PipelineMt::CerrojosEnEsteHilo() != 0) EXIT("[mt] I-a: PromueveMt dentro de un cerrojo de la cache (%u)\n", PipelineMt::CerrojosEnEsteHilo());
 	Common::LockGuard lock(m_mutex);
+	const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 	PromoteOptimized();
 }
 
@@ -6297,6 +6333,7 @@ ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs
 		}
 	}
 	Common::LockGuard lock(m_mutex);
+	const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 	// With KYTY_PAINT_LIVE: each compute program's guest address and hash, once (the live groups
 	// name addresses; KYTY_SHADER_DUMP_ONLY takes hashes).
 	{
@@ -6393,6 +6430,7 @@ PipelineCache::Pipeline* PipelineCache::CreateGraphicsPipelineImpl(
 	if (fast != nullptr && CacheMt::Mode() == 1) return CacheMt::Note(true, CacheMt::GraphicsPipelines), fast;
 
 	Common::LockGuard lock(m_mutex);
+	const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 	PromoteOptimized();
 
 	const bool indexed = kyty_local_pipeline_index_mode.load(std::memory_order_relaxed) != 0;
@@ -6585,6 +6623,7 @@ PipelineCache::CreateComputePipeline(const ShaderComputeInputInfo& input_info,
 	if (fast != nullptr && CacheMt::Mode() == 1) return CacheMt::Note(true), *fast;
 
 	Common::LockGuard lock(m_mutex);
+	const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 	PromoteOptimized();
 
 	if (auto* hit = ComputeLockedHit(compute_program.id, fast)) return *hit;
@@ -6652,6 +6691,7 @@ PipelineCache::Pipeline* PipelineCache::TryCreateComputePipeline(const ShaderCom
 	Pipeline* const fast = FindComputeFast(compute_program.id); // (cache-mt)
 	if (fast != nullptr && CacheMt::Mode() == 1) return CacheMt::Note(true), fast;
 	Common::LockGuard lock(m_mutex);
+	const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 	PromoteOptimized();
 	if (auto* hit = ComputeLockedHit(compute_program.id, fast)) return hit;
 	if (auto pending = m_pending_compute_pipelines.find(compute_program.id);
@@ -6707,6 +6747,7 @@ PipelineCache::Pipeline* PipelineCache::TryCreateComputePipelineAsync(const Shad
 	if (fast != nullptr && CacheMt::Mode() == 1) return CacheMt::Note(true), fast;
 	{
 		Common::LockGuard lock(m_mutex);
+		const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 		PromoteOptimized();
 		if (auto* hit = ComputeLockedHit(compute_program.id, fast)) {
 			// (Made meanwhile by CreateComputePipeline: the worker's copy, if any, stays with its job until the end.)
@@ -6758,6 +6799,7 @@ PipelineCache::Pipeline* PipelineCache::TryCreateComputePipelineAsync(const Shad
 		std::this_thread::yield();
 	}
 	Common::LockGuard lock(m_mutex);
+	const PipelineMt::CuentaCerrojo cuenta_mt; // (5c, I-a)
 	if (auto iter = m_compute_pipelines.find(compute_program.id); iter != m_compute_pipelines.end()) return iter->second.get();
 	auto pending = m_pending_normal_compute_pipelines.find(compute_program.id);
 	// (Only the GPU thread takes jobs in: the job is still there.)

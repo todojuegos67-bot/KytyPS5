@@ -35,6 +35,8 @@ class Buffer;
 class BufferCache;
 class RenderContext;
 class CommandBuffer;
+class Image;
+struct ImageSubresourceRange;
 struct GraphicContext;
 namespace HW {
 class Context;
@@ -164,12 +166,35 @@ struct Union {
 	std::function<void(const Grabacion::UsoImagen&)> transita;
 	// (M2) Los globales del BufferCache de ahora (GlobalesActuales).
 	Grabacion::Globales globales {};
+	// (5c, I-c) La TexMt::Seccion del trozo del segmento: tiene que seguir ABIERTA durante la union y el Execute (los
+	// handles de vistas y pipelines que grabo T no se destruyen antes de cerrarla). Ejecuta sale con EXIT si es nula o
+	// esta cerrada; el orquestador la cierra en Unir, despues de ejecutar todos los segmentos del trozo.
+	const TexMt::Seccion* seccion = nullptr;
 	// (SOLO controles de la prueba de enlace: error metido a proposito; en el emulador siempre false.)
 	bool control_compara_handle = false; // compara el handle (ABA) en vez de la generacion
 	bool control_sin_promover   = false; // no promueve antes de comparar
 };
+// (5c) Las condiciones de la union, comprobadas al entrar en Ejecuta (y por el verificador, que no ejecuta): I-a, ningun
+// cerrojo de la cache de pipelines ni de los compiladores tomado en este hilo (PipelineMt::CerrojosEnEsteHilo() == 0);
+// I-b, `transita` puesto (se llama para cada uso, en el primario, antes del Execute); I-c, `seccion` abierta. Sale con
+// EXIT (activo tambien con KYTY_FINAL) y el motivo; `sin_salir` (solo las pruebas) devuelve el motivo en vez de salir.
+enum class FalloUnion : uint8_t { Ninguno = 0, DentroDeCerrojo, SinTransita, SeccionCerrada };
+[[nodiscard]] const char* Nombre(FalloUnion f) noexcept;
+FalloUnion CompruebaUnion(const Union& u, bool sin_salir = false);
+
+// (5c, I-b) El Transit de la serie para un uso del segmento, en el primario: el `Image::Transit` real con el layout y el
+// acceso del plan y el rango de la vista materializada (el mismo que pasa AcquireRenderTargets / CommitBindings). Lo usa
+// `Union::transita` del backend Kyty con la imagen y el rango que da la materializacion de los aciertos.
+void TransitaKyty(Image& image, const ImageSubresourceRange& rango, const Grabacion::UsoImagen& uso, CommandBuffer& primario);
+
 // Hilo de render: los globales que AppendNativeWrites leeria ahora.
 [[nodiscard]] Grabacion::Globales GlobalesActuales(BufferCache& cache);
+
+// (5c) Hilo de render: si la union descartaria el segmento (sin efectos salvo la promocion de Union::promueve, que la serie
+// haria igual). El verificador lo usa para no comparar lo que la union no ejecutaria.
+[[nodiscard]] bool SeDescartaria(const CommandBuffer& primario, const SegmentoKyty& s, const Union& u);
+// (5c) Hilo de render: el segmento no se ejecuta (su valla y su Slot quedan libres; el secundario no llega a la GPU).
+void Suelta(SegmentoKyty& s);
 
 // Union (hilo de render). false: descarte (ReabreConLimpieza, publicacion dinamica, globales o generacion de un pipeline
 // distintos): las draws del segmento van en serie y el secundario no se ejecuta (su valla queda Libre).

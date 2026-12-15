@@ -61,6 +61,20 @@ inline void Escribe(H& campo, uint64_t& generacion, H nuevo) noexcept {
 	g.store(g0 + 2, std::memory_order_release);
 }
 
+// (5c, condicion I-a) Cerrojos de la cache de pipelines y de los compiladores que tiene ESTE hilo: PipelineCache::m_mutex
+// (y el de ProgramCache), la cola de CompileWorkers y la cache de disco de SPIR-V (pipelineCache.cpp: cada sitio que los
+// toma pone un CuentaCerrojo justo despues). La union (GrabacionKyty::Ejecuta) y PipelineCache::PromueveMt salen con EXIT
+// si no es 0: nunca se llaman dentro de un cerrojo de la cache ni de los compiladores. Con KYTY_MT=0 solo se suma y
+// resta un entero del hilo en cada toma (nadie lo lee).
+inline thread_local uint32_t t_cerrojos_pc = 0;
+struct CuentaCerrojo {
+	CuentaCerrojo() noexcept { ++t_cerrojos_pc; }
+	~CuentaCerrojo() { --t_cerrojos_pc; }
+	CuentaCerrojo(const CuentaCerrojo&)            = delete;
+	CuentaCerrojo& operator=(const CuentaCerrojo&) = delete;
+};
+[[nodiscard]] inline uint32_t CerrojosEnEsteHilo() noexcept { return t_cerrojos_pc; }
+
 // Union (hilo de render, el escritor): la generacion actual (el escritor no puede estar a mitad en su propio hilo).
 [[nodiscard]] inline uint64_t Generacion(const uint64_t& generacion) noexcept {
 	return std::atomic_ref<uint64_t>(const_cast<uint64_t&>(generacion)).load(std::memory_order_acquire);

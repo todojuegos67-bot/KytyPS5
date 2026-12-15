@@ -6,6 +6,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+#include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/rangosVertices.h"
@@ -324,38 +325,71 @@ Grabacion::Globales GlobalesActuales(BufferCache& cache) {
 	return g;
 }
 
-bool Ejecuta(CommandBuffer& primario, MhSecondaries::Pools& pools, SegmentoKyty& s, uint64_t tick_entrega, const Union& u) {
-	auto& seg = s.seg;
-	if (!seg.draws) {
-		seg.valla->Marcar(Grabacion::Libre);
-		return true;
+const char* Nombre(FalloUnion f) noexcept {
+	switch (f) {
+		case FalloUnion::DentroDeCerrojo: return "I-a: union dentro de un cerrojo de la cache de pipelines o de los compiladores";
+		case FalloUnion::SinTransita: return "I-b: union sin Union::transita (las transiciones de la serie no se harian)";
+		case FalloUnion::SeccionCerrada: return "I-c: TexMt::Seccion del trozo nula o cerrada antes de su union y Execute";
+		default: return "ninguno";
 	}
-	const auto descarta = [&] {
-		seg.valla->Marcar(Grabacion::Libre);
-		if (s.sec.tick != nullptr) s.sec.tick->store(0, std::memory_order_release); // (el Slot vuelve libre)
-		return false;
-	};
-	if (Grabacion::ReabreConLimpieza(primario.IsRendering(), primario.CurrentRenderState(), seg.primer_pase)) return descarta();
-	if (PublicacionDinamicaActiva()) return descarta();
+}
+
+FalloUnion CompruebaUnion(const Union& u, bool sin_salir) {
+	FalloUnion f = FalloUnion::Ninguno;
+	if (PipelineMt::CerrojosEnEsteHilo() != 0) f = FalloUnion::DentroDeCerrojo;
+	else if (!u.transita) f = FalloUnion::SinTransita;
+	else if (u.seccion == nullptr || !u.seccion->ok()) f = FalloUnion::SeccionCerrada;
+	if (f != FalloUnion::Ninguno && !sin_salir) EXIT("[mt] %s\n", Nombre(f));
+	return f;
+}
+
+void TransitaKyty(Image& image, const ImageSubresourceRange& rango, const Grabacion::UsoImagen& uso, CommandBuffer& primario) {
+	image.Transit(static_cast<vk::ImageLayout>(uso.layout), vk::AccessFlags2(static_cast<VkAccessFlags2>(uso.acceso)), rango,
+	              primario.Handle());
+}
+
+bool SeDescartaria(const CommandBuffer& primario, const SegmentoKyty& s, const Union& u) {
+	const auto& seg = s.seg;
+	if (Grabacion::ReabreConLimpieza(primario.IsRendering(), primario.CurrentRenderState(), seg.primer_pase)) return true;
+	if (PublicacionDinamicaActiva()) return true;
 	// (M2) Los buferes globales que AppendNativeWrites leyo en T (tabla BDA crecida: otra generacion).
-	if (seg.hay_globales && !(seg.globales == u.globales)) return descarta();
+	if (seg.hay_globales && !(seg.globales == u.globales)) return true;
 	// (B1) Pipelines: primero la promocion que haria la serie (FindGraphics con cerrojo -> PromoteOptimized); luego se
 	// compara la GENERACION apuntada en T con la de ahora (desalojado, rehecho o promovido: descarte; el valor del handle
-	// no sirve: ABA). Sin efectos hasta aqui. Luego, en orden, los efectos de BindPipelineHandle (notas de escena,
-	// last_flip) y de BeginRendering (FrameGen), como al grabar en serie.
+	// no sirve: ABA).
 	if (u.promueve && !u.control_sin_promover) u.promueve();
 	for (const auto& ef: seg.efectos) {
 		if (ef.tipo != Grabacion::Efecto::Tipo::UsoPipeline) continue;
 		const auto& p = *static_cast<const PipelineCache::Pipeline*>(ef.pipeline_obj);
 		if (u.control_compara_handle ? p.pipeline != ef.pipeline : PipelineMt::Generacion(p.mt_generacion) != ef.generacion)
-			return descarta();
+			return true;
+	}
+	return false;
+}
+
+void Suelta(SegmentoKyty& s) {
+	s.seg.valla->Marcar(Grabacion::Libre);
+	if (s.sec.tick != nullptr) s.sec.tick->store(0, std::memory_order_release); // (el Slot vuelve libre)
+}
+
+bool Ejecuta(CommandBuffer& primario, MhSecondaries::Pools& pools, SegmentoKyty& s, uint64_t tick_entrega, const Union& u) {
+	(void)CompruebaUnion(u); // (5c: I-a, I-b, I-c; EXIT si falla, antes de tocar nada)
+	auto& seg = s.seg;
+	if (!seg.draws) {
+		seg.valla->Marcar(Grabacion::Libre);
+		return true;
+	}
+	// Descartes sin efectos (salvo la promocion, que la serie haria igual en su FindGraphics). Luego, en orden, los efectos
+	// de BindPipelineHandle (notas de escena, last_flip) y de BeginRendering (FrameGen), como al grabar en serie.
+	if (SeDescartaria(primario, s, u)) {
+		Suelta(s);
+		return false;
 	}
 	primario.EndRendering();
 	// (I1) Las transiciones de la serie para cada uso del segmento (PlanLayouts: layout + acceso), aunque el layout ya
 	// coincida: vkCmdExecuteCommands no sincroniza nada, y Transit pone la barrera por el cambio de acceso.
-	if (u.transita)
-		for (const auto& uso: seg.usos)
-			u.transita(uso);
+	for (const auto& uso: seg.usos) // (I-b: transita existe, CompruebaUnion)
+		u.transita(uso);
 	for (const auto& ef: seg.efectos) {
 		if (ef.tipo == Grabacion::Efecto::Tipo::UsoPipeline)
 			(void)BindPipelineHandle(*static_cast<const PipelineCache::Pipeline*>(ef.pipeline_obj));

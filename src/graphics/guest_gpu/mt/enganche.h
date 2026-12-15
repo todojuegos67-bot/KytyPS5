@@ -32,7 +32,7 @@ enum class Camino : uint8_t {
 [[nodiscard]] inline const char* Nombre(Camino c) noexcept {
 	switch (c) {
 		case Camino::Orquestador: return "orquestador";
-		case Camino::DcbSinTraductor: return "dcb: traductor sin vista de imagen";
+		case Camino::DcbSinTraductor: return "dcb: sin materializacion sin grabar (5c)";
 		case Camino::DcbConCcb: return "dcb con CE";
 		case Camino::Acb: return "acb";
 		case Camino::Especulacion: return "especulacion (modo 1/3/4)";
@@ -69,6 +69,11 @@ struct Estado {
 	uint64_t trozos = 0, descartes = 0, verificados = 0, diferencias = 0;
 	uint64_t draws_orq = 0, draws_total = 0; // (draws_total: lo cuenta quien sepa; 0 = no medido)
 	uint64_t render_ns = 0, render_n = 0;
+	// (5c, mt/backendMt.h) draws que fueron en serie (cortes, descartes, en orden, todas con el verificador), segmentos
+	// ejecutados, y el tiempo: T en los hilos traductores (suma), y en el hilo de render espera de trozos, union
+	// (Ejecuta y comprobaciones) y serie (camino de siempre de las draws no compuestas).
+	uint64_t draws_serie = 0, segmentos = 0, en_orden = 0;
+	uint64_t t_ns = 0, espera_ns = 0, union_ns = 0, serie_ns = 0;
 	std::chrono::steady_clock::time_point ultimo = std::chrono::steady_clock::now();
 	bool                                  anunciado = false;
 };
@@ -90,8 +95,8 @@ inline void Log(bool forzar = false) {
 	const auto now = std::chrono::steady_clock::now();
 	if (!s.anunciado) {
 		s.anunciado = true;
-		std::printf("[mt] KYTY_MT=1 hilos=%u trozo=%u verifica=%d: paso 3, el traductor Kyty no graba draws aun "
-		            "(ticket de imagen opaco): todo va por el camino actual\n",
+		std::printf("[mt] KYTY_MT=1 hilos=%u trozo=%u verifica=%d: paso 5c, el orquestador (mt/backendMt.h) aun no recibe "
+		            "envios del juego (falta la materializacion sin grabar de DrawIndex): todo va por el camino actual\n",
 		            s.cfg.hilos, s.cfg.tam_trozo, s.cfg.verifica ? 1 : 0);
 	}
 	const double seg = std::chrono::duration<double>(now - s.ultimo).count();
@@ -107,16 +112,22 @@ inline void Log(bool forzar = false) {
 	for (size_t i = 1; i < s.cortes.size(); ++i)
 		std::printf(" %s=%llu", Trad::Nombre(static_cast<Trad::Motivo>(i)), static_cast<unsigned long long>(s.cortes[i]));
 	const double pct = s.draws_total != 0 ? 100.0 * static_cast<double>(s.draws_orq) / static_cast<double>(s.draws_total) : 0.0;
-	std::printf("; descartes %llu, verificados %llu, diferencias %llu; draws por el orquestador %.1f %%; render %.2f ms/s "
-	            "(%.3f ms por pasada de envio grafico)\n",
-	            static_cast<unsigned long long>(s.descartes), static_cast<unsigned long long>(s.verificados),
-	            static_cast<unsigned long long>(s.diferencias), pct, seg > 0 ? static_cast<double>(s.render_ns) / 1e6 / seg : 0.0,
-	            s.render_n != 0 ? static_cast<double>(s.render_ns) / 1e6 / static_cast<double>(s.render_n) : 0.0);
+	const auto ms = [&](uint64_t ns) { return seg > 0 ? static_cast<double>(ns) / 1e6 / seg : 0.0; };
+	std::printf("; descartes %llu, draws en serie %llu, segmentos %llu, en orden %llu, verificados %llu, diferencias %llu; "
+	            "draws por el orquestador %.1f %% (%llu de %llu); render %.2f ms/s (%.3f ms por pasada de envio grafico); "
+	            "hilo de render ms/s: espera T %.2f, union %.2f, serie %.2f; T en los traductores %.2f ms/s\n",
+	            static_cast<unsigned long long>(s.descartes), static_cast<unsigned long long>(s.draws_serie),
+	            static_cast<unsigned long long>(s.segmentos), static_cast<unsigned long long>(s.en_orden),
+	            static_cast<unsigned long long>(s.verificados), static_cast<unsigned long long>(s.diferencias), pct,
+	            static_cast<unsigned long long>(s.draws_orq), static_cast<unsigned long long>(s.draws_total), ms(s.render_ns),
+	            s.render_n != 0 ? static_cast<double>(s.render_ns) / 1e6 / static_cast<double>(s.render_n) : 0.0,
+	            ms(s.espera_ns), ms(s.union_ns), ms(s.serie_ns), ms(s.t_ns));
 	std::fflush(stdout);
 	s.envios = {};
 	s.cortes = {};
 	s.trozos = s.descartes = s.verificados = s.diferencias = s.draws_orq = s.draws_total = 0;
 	s.render_ns = s.render_n = 0;
+	s.draws_serie = s.segmentos = s.en_orden = s.t_ns = s.espera_ns = s.union_ns = s.serie_ns = 0;
 	s.ultimo                 = now;
 }
 

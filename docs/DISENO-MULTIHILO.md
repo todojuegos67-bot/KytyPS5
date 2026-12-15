@@ -496,3 +496,53 @@ Resultados (15/12, Linux, clang 18 / gcc 13):
 - Sintaxis (clang, mismas -I que el emulador, cabeceras generadas de relleno): los 17 TU que incluyen lo cambiado, los
   mismos errores de entorno antes y despues (mismo texto); con -fms-compatibility tambien iguales; gcc: grabacionKyty.cpp
   y extractorKyty.cpp 0 errores. (MSVC real no disponible aqui.)
+
+## 22. Paso 5c (15/12): backend del orquestador sobre las piezas reales (`mt/backendMt.h`); el emulador AUN no le da envios
+
+Hecho:
+- `mt/backendMt.h` (`BackendMt::Backend<P>`): el Backend del contrato de `orquestador.h` sobre `GrabacionKyty::Hilo` (uno
+  por hilo traductor, creados UNA vez con el backend; cada hilo del orquestador toma el suyo la primera vez) y la union
+  real `GrabacionKyty::Ejecuta`. Trozo: el traductor abre la `TexMt::Seccion` del trozo (queda en la Salida), graba cada
+  draw con la cadena T de la politica en el segmento abierto; un corte cierra el segmento, apunta el elemento con su
+  motivo y el trozo sigue (nunca devuelve Peticion: la M de un corte es el camino de siempre de ese elemento, en orden).
+  Fase en orden (`MaterializarAciertos`, hilo de render): corte -> serie; segmento -> `CompruebaUnion` -> `Ejecuta`
+  (descartado: sus draws en serie). `Unir` cierra la Seccion despues de unir y ejecutar TODOS los segmentos del trozo.
+- Condiciones del revisor, en el codigo real (`grabacionKyty.cpp`, `CompruebaUnion`, llamada al entrar en `Ejecuta` y por
+  el verificador; `EXIT`, activo tambien con KYTY_FINAL):
+  - **I-a**: `PipelineMt::CerrojosEnEsteHilo() == 0`. Contador por hilo (`pipelineMt.h`, `CuentaCerrojo`) puesto justo
+    despues de CADA toma de `m_mutex` en pipelineCache.cpp (40 sitios: PipelineCache y ProgramCache, cola de
+    CompileWorkers, cache de SPIR-V en disco). `PromueveMt` tambien sale con EXIT si se llama dentro de uno.
+  - **I-b**: `Union::transita` obligatorio; se llama para CADA uso del segmento en el primario antes del Execute.
+    `GrabacionKyty::TransitaKyty(Image&, rango, uso, primario)` = `Image::Transit` real con layout y acceso del plan.
+  - **I-c**: `Union::seccion` (la del trozo) no nula y abierta.
+- `KYTY_MT_VERIFICA=1`: el juego usa SIEMPRE la salida serial. Cada segmento que la union no descartaria
+  (`SeDescartaria`, sin efectos salvo la promocion) se compara con la serie de sus draws en un command buffer descartado,
+  desde el estado de ahora con las transiciones de la union aplicadas en una copia: lista normalizada de llamadas Vulkan
+  y secuencia de efectos/ganchos (inicio de pase, uso de pipeline). Cada diferencia: linea `[mt-verifica]` con el trozo,
+  los elementos y la causa (primera llamada distinta). Luego el secundario se suelta (`Suelta`: nunca llega a la GPU).
+- Log `[mt]` (enganche.h): % de draws por el orquestador (n de total), cortes por motivo, descartes, draws en serie,
+  segmentos, en orden, verificados y diferencias, y ms/s del hilo de render (espera de T, union, serie) y de T en los
+  traductores.
+
+**Bloqueo (por eso el emulador no enruta todavia ninguna DCB al orquestador; con KYTY_MT=1 sigue el log del paso 3):**
+la politica Kyty necesita la MATERIALIZACION SIN GRABAR de DrawIndex: todo lo que la serie hace por draw ademas de grabar
+(FindImage/BindRenderTarget, AcquireRenderTargets: `binding.attachment_layout/access`, metadatos HTile, MarkGpuWritten,
+NoteTarget, SombraCaida...; ObtainBuffer; PrepareBindingsInto con BindImage y samplers; ganchos y TableStore) separado de
+la grabacion, para ejecutar el secundario EN LUGAR de grabar en serie. Tambien: la instantanea de estado por trozo
+(pasada de estado), la `Entrada` desde el paquete PM4, los PreparedBindings T y, para `TransitaKyty`, la imagen y el rango
+de cada uso (los da esa materializacion). Ejecutar el secundario sin esa M romperia la imagen (estado de imagenes y
+buferes sin actualizar); ejecutarlo ademas de la serie grabaria dos veces. Es el siguiente paso.
+
+Con KYTY_MT=0 cambia: +1/-1 de un entero `thread_local` en cada toma de los cerrojos de pipelineCache.cpp (nadie lo lee);
+`Ejecuta`/`CompruebaUnion` y backendMt.h no los llama nadie; el log solo cambia de texto con KYTY_MT=1.
+
+Prueba de enlace ampliada (`tests/GrabacionKytyEnlace.cpp`): el camino entero de un trozo con codigo real enlazado:
+`Orquestador` + `BackendMt` + `Hilo`/`ConstruyeDrawT`/`Sube`/`Escrituras`/`Graba`/`Ejecuta`/`CompruebaUnion` +
+mhSecondaries + CommandBuffer real, con la rotacion de pipelines concurrente y elementos "en orden" entre las draws. El
+extractor/sondeo de la prueba da sus salidas directamente (el extractor real se prueba en ExtractorKytySim).
+- 3 semillas x 1 M draws, N=1 y N=1-8: S!=R 0, barreras en R 0, pipeline destruido grabado/ejecutado 0, firmas de punta
+  a punta distintas 0, violaciones 0, recuento de draws 0 distinto; 17,6-25,6 % de draws en secundario.
+- Verificador, 3 x 250 000, N=1 y 1-8: ~6 000 segmentos comparados por serie, 0 diferencias.
+- 10 controles detectados (los 5 de §21 y 5 nuevos: union en cerrojo, transita vacio, Seccion cerrada, el verificador
+  con otro dato grabado y con un gancho distinto). TSan 3 x 60 000 (N=1, 1-8, verificador): 0 avisos; control TSan: 8.
+  Compilacion: ver la cabecera del test (los mismos objetos; backendMt.h y orquestador.h son cabeceras).

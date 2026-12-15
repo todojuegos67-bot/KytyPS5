@@ -1,4 +1,6 @@
-// (kyty-base-multihilo, revision I2) Prueba de ENLACE de la grabacion T con el codigo real de Kyty:
+// (kyty-base-multihilo, revision I2; ampliada en el paso 5c: el camino B va por el Orquestador real y BackendMt, con el
+// verificador KYTY_MT_VERIFICA=1 y los controles I-a/I-b/I-c: docs/DISENO-MULTIHILO.md §22)
+// Prueba de ENLACE de la grabacion T con el codigo real de Kyty:
 //   ENLAZADO (objetos compilados del emulador, sin copiar):
 //     src/graphics/guest_gpu/mt/grabacionKyty.cpp  -> ConstruyeDrawT, Hilo (Abre, IniciaDraw, Sube, Escrituras, Graba,
 //                                                     Cierra), Ejecuta (la union: descartes, promocion, generaciones,
@@ -50,7 +52,9 @@
 //            src/common/threads.cpp tests/GrabacionKytyEnlace.cpp; do clang++ $F -c $f -o o/$(basename $f .cpp).o; done
 //   clang++ -pthread o/*.o -o enlace && ./enlace 1000000 3      (TSan: -O1 -g -fsanitize=thread; enlazar con g++)
 #include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/guest_gpu/mt/backendMt.h"
 #include "graphics/guest_gpu/mt/grabacionKyty.h"
+#include "graphics/guest_gpu/mt/orquestador.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
@@ -66,6 +70,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <random>
 #include <thread>
@@ -187,6 +192,18 @@ void CodificaEscritura(const VkWriteDescriptorSet& w, std::vector<uint64_t>& out
 	}
 }
 
+const char* NombreOp(uint64_t op) {
+	static const char* const n[] = {"?", "vkCmdBindVertexBuffers", "vkCmdPushConstants", "vkCmdPushDescriptorSetKHR",
+	                                "vkCmdBindDescriptorSets", "vkCmdBindIndexBuffer", "vkCmdSetViewportWithCount",
+	                                "vkCmdSetScissorWithCount", "vkCmdSetLineWidth", "vkCmdSetBlendConstants",
+	                                "vkCmdSetDepthTestEnable", "vkCmdSetDepthWriteEnable", "vkCmdSetDepthCompareOp",
+	                                "vkCmdSetDepthBiasEnable", "vkCmdSetDepthBias", "vkCmdSetStencilCompareMask",
+	                                "vkCmdSetStencilWriteMask", "vkCmdSetStencilReference", "vkCmdSetColorWriteEnableEXT",
+	                                "vkCmdSetAttachmentFeedbackLoopEnableEXT", "vkCmdBindPipeline", "vkCmdBeginRendering",
+	                                "vkCmdEndRendering", "vkCmdDraw", "vkCmdDrawIndexed", "vkCmdPipelineBarrier2",
+	                                "vkCmdExecuteCommands"};
+	return op < std::size(n) ? n[op] : "?";
+}
 Traza& T(VkCommandBuffer cb) { return reinterpret_cast<Cmd*>(cb)->t; }
 void   Rec(VkCommandBuffer cb, Op op, std::initializer_list<uint64_t> a) {
     auto& t = T(cb);
@@ -528,6 +545,14 @@ struct Opciones {
 	bool sin_ebr = false, compara_handle = false, sin_promover = false, sin_globales = false, transita_si_cambia = false;
 	bool rotacion = true;
 	bool escribe_sin_atomico = false; // (control para TSan: el fallo B1 original, escritura del handle sin atomic_ref)
+	// (5c) KYTY_MT_VERIFICA=1 y controles nuevos de la union (I-a, I-b, I-c) y del verificador.
+	bool verifica = false, control_t_dato = false, control_ganchos = false;
+	bool union_en_cerrojo = false, transita_vacio = false, seccion_cerrada = false;
+};
+// (5c) Un elemento de la DCB: una draw (`i`: indice en draws) o un elemento "en orden" (etiqueta, espera: `i` su numero).
+struct ElemD {
+	uint32_t i     = 0;
+	bool     orden = false;
 };
 
 struct DescW {
@@ -631,15 +656,33 @@ int DbgNotImplementedHandler(const char* c, const char* f, int l) {
 }
 } // namespace Common
 namespace Libs::Graphics {
-thread_local std::vector<RenderState>* t_ganchos = nullptr;
+// (5c, verificador) Los ganchos de la serie R en un buffer descartado: inicio de pase (FrameGen::OnBeginRendering) y uso de
+// pipeline (BindPipelineHandle), en orden; los del secundario salen de sus efectos (mismo codigo).
+thread_local std::vector<uint64_t>* t_ganchos_r = nullptr;
+uint64_t                            g_informes  = 0; // ([mt-verifica] impresas en la serie de casos actual)
+void CodificaPase(const RenderState& s, std::vector<uint64_t>& out) {
+	out.push_back(1);
+	out.push_back((uint64_t {s.width} << 32) | s.height);
+	out.push_back((uint64_t {s.num_layers} << 32) | s.num_color_attachments);
+	const auto adj = [&](const RenderAttachment& a) {
+		out.push_back(reinterpret_cast<uint64_t>(static_cast<VkImageView>(a.image_view)));
+		out.push_back(static_cast<uint64_t>(a.image_layout));
+		out.push_back((uint64_t {a.clear_value[0]} << 32) | a.clear_value[1]);
+		out.push_back(uint64_t {a.has_depth} | uint64_t {a.depth_clear} << 1 | uint64_t {a.has_stencil} << 2 |
+		              uint64_t {a.stencil_clear} << 3 | uint64_t {a.is_clear} << 4);
+	};
+	for (uint32_t i = 0; i < s.num_color_attachments; ++i) adj(s.color_attachments[i]);
+	adj(s.depth_stencil_attachment);
+}
 namespace FrameGen {
 void OnBeginRendering(CommandBuffer&, const RenderState& s) {
-	if (t_ganchos != nullptr) t_ganchos->push_back(s);
+	if (t_ganchos_r != nullptr) CodificaPase(s, *t_ganchos_r);
 }
 } // namespace FrameGen
 void ShaderAccessBarrier(vk::CommandBuffer, vk::PipelineStageFlags) { std::abort(); }
 void SombrasXprMedirAlCerrar(CommandBuffer&) { std::abort(); }
 vk::ImageAspectFlags Image::FullAspectMask(vk::Format) noexcept { std::abort(); }
+void Image::Transit(vk::ImageLayout, vk::AccessFlags2, std::optional<ImageSubresourceRange>, vk::CommandBuffer) { std::abort(); }
 void Buffer::Flush(uint64_t, uint64_t) { std::abort(); }
 vk::Pipeline BindPipelineHandle(const PipelineCache::Pipeline& pipeline) { // [M1]
 	if (pipeline.pipeline != nullptr || pipeline.remake == nullptr) return pipeline.pipeline;
@@ -948,6 +991,7 @@ void SerialDraw(Mundo& w, const DrawD& d, CommandBuffer& cb, std::vector<Img>& i
 		                                                 ? vk::ImageAspectFlags {vk::ImageAspectFlagBits::eDepth}
 		                                                 : vk::ImageAspectFlags {});
 	Promueve(w); // [M8] la busqueda con cerrojo de la serie promueve antes
+	if (t_ganchos_r != nullptr) t_ganchos_r->push_back(2), t_ganchos_r->push_back(d.pipe); // (verificador)
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, BindPipelineHandle(p));
 	cb.BeginRendering(st); // (REAL: context.cpp)
 	// EmitDrawPrimitives
@@ -1018,14 +1062,19 @@ struct Trozo {
 struct Resultado {
 	uint64_t draws = 0, compuestas = 0, segmentos = 0, descartes = 0, cortes = 0, rotaciones = 0;
 	uint64_t dif_seg = 0, barreras_ref = 0, bind_muerto = 0, exec_muerto = 0, dif_firmas = 0, retirados_al_final = 0;
+	uint64_t violaciones = 0, verificados = 0, verif_dif = 0, draws_serie = 0, en_orden = 0, cuenta_mal = 0; // (5c)
 	std::array<uint64_t, static_cast<size_t>(Motivo::Num)> motivos {};
 	void Suma(const Resultado& o) {
+		violaciones += o.violaciones, verificados += o.verificados, verif_dif += o.verif_dif, draws_serie += o.draws_serie;
+		en_orden += o.en_orden, cuenta_mal += o.cuenta_mal;
 		draws += o.draws, compuestas += o.compuestas, segmentos += o.segmentos, descartes += o.descartes, cortes += o.cortes;
 		rotaciones += o.rotaciones, dif_seg += o.dif_seg, barreras_ref += o.barreras_ref, bind_muerto += o.bind_muerto;
 		exec_muerto += o.exec_muerto, dif_firmas += o.dif_firmas, retirados_al_final += o.retirados_al_final;
 		for (size_t i = 0; i < motivos.size(); ++i) motivos[i] += o.motivos[i];
 	}
-	[[nodiscard]] uint64_t Fallos() const { return dif_seg + barreras_ref + bind_muerto + exec_muerto + dif_firmas; }
+	[[nodiscard]] uint64_t Fallos() const {
+		return dif_seg + barreras_ref + bind_muerto + exec_muerto + dif_firmas + violaciones + verif_dif + cuenta_mal;
+	}
 };
 
 Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones& op) {
@@ -1060,6 +1109,11 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 	std::vector<DrawD> draws(n_draws);
 	for (auto& d: draws) d = gen.Draw();
 	res.draws = n_draws;
+	std::vector<ElemD> elems;
+	for (uint32_t k = 0, marca = 0; k < n_draws; ++k) {
+		if (r() % 64 == 0) elems.push_back({marca++, true});
+		elems.push_back({k, false});
+	}
 	GraphicContext graphics {};
 	graphics.attachment_feedback_loop_enabled = w.feedback_ext;
 	graphics.device                           = Hd<vk::Device>(0xDE1);
@@ -1094,8 +1148,9 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 		Heap                  heap {&anillo_a, 0, pool_render()};
 		std::vector<uint64_t> norm;
 		uint64_t              h = 0, pase = 0, limp = 0;
-		for (const auto& d: draws) {
-			SerialDraw(w, d, cb, imgs, heap);
+		for (const auto& el: elems) {
+			if (el.orden) cb.Handle().setLineWidth(static_cast<float>(1000 + el.i));
+			else SerialDraw(w, draws[el.i], cb, imgs, heap);
 			norm.clear();
 			Normaliza(mem->c.t, norm, true);
 			Firmas(norm, firmas_a, h, pase, limp);
@@ -1104,208 +1159,24 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 		cb.EndRendering();
 	}
 
-	// ---------- B: N traductores + la rotacion + la union en orden
+	// ---------- B: el camino entero de un trozo con el codigo real: Orquestador (mt/orquestador.h) + BackendMt
+	// (mt/backendMt.h) + Hilo/ConstruyeDrawT/Graba/Ejecuta (grabacionKyty.cpp) + la union en orden, con la rotacion.
 	g_d.anillos[IdAnilloRender] = &anillo_b;
 	g_d.anillos[IdAnilloRender + 1] = &anillo_r;
 	MhSecondaries::Pools pools(graphics.device, 0);
 	const bool     pequeno    = (r() % 2) == 0;
 	const uint64_t cap_anillo = pequeno ? (uint64_t {16} + r() % 48) << 10 : uint64_t {2} << 20;
-	std::vector<std::vector<uint8_t>>   mem_h(hilos);
-	std::vector<std::unique_ptr<GK::Hilo>> hs;
-	alignas(16) static uint8_t ctx_falso[64] {};
+	std::vector<std::vector<uint8_t>> mem_h(hilos);
 	for (uint32_t h = 0; h < hilos; ++h) {
 		mem_h[h].resize(cap_anillo);
 		g_d.anillos[IdAnillo0 + h] = &mem_h[h];
-		GK::PiezasHilo pz;
-		pz.device        = graphics.device;
-		pz.nulo          = Hd<vk::Buffer>(IdBufer0 + 0xFFF);
-		pz.anillo_handle = Hd<vk::Buffer>(IdAnillo0 + h);
-		pz.anillo_mem    = std::span<uint8_t>(mem_h[h]);
-		pz.escrituras    = std::make_unique<DescriptorSetBuilderMt>(*reinterpret_cast<RenderContext*>(ctx_falso));
-		hs.push_back(std::make_unique<GK::Hilo>(std::move(pz), pools, h, pequeno ? 2 + static_cast<uint32_t>(r() % 3) : 8));
 	}
-	std::deque<Trozo> trozos;
-	for (size_t a = 0; a < n_draws;) {
-		const size_t b = std::min(n_draws, a + 8 + static_cast<size_t>(r() % 300));
-		auto&        t = trozos.emplace_back();
-		t.a = a, t.b = b;
-		a = b;
-	}
+	alignas(16) static uint8_t ctx_falso[64] {};
 	std::atomic<uint64_t> completado {0};
-	std::atomic<size_t>   siguiente {0};
 	std::atomic<bool>     fin_rotacion {false};
-	const auto traductor = [&](uint32_t h) {
-		auto&                         x = *hs[h];
-		HW::Context                   regs;
-		HW::UserConfig                ucfg;
-		Mt::Extractor::Entrada        e;
-		Mt::ExtractorKyty::Plan       plan_e;
-		Mt::Sondeo::PlanDraw<Mt::SondeoKyty::Cache> son;
-		GK::DrawT                     dt;
-		TexMt::PlanLayouts            plan;
-		Mt::Trad::Ctx<int, int>       ctx;
-		for (;;) {
-			const size_t k = siguiente.fetch_add(1);
-			if (k >= trozos.size()) return;
-			auto& tz = trozos[k];
-			tz.sec   = TexMt::Seccion::Abrir();
-			Item cur;
-			const auto abre = [&] {
-				cur = Item {};
-				plan.Limpia();
-				x.Abre(&plan, completado.load(std::memory_order_acquire));
-			};
-			const auto cierra = [&] {
-				cur.seg = x.Cierra(k);
-				tz.items.push_back(std::move(cur));
-			};
-			abre();
-			for (size_t i = tz.a; i < tz.b; ++i) {
-				const DrawD& d = draws[i];
-				t_draw         = &d;
-				Motivo m       = Motivo::Ninguno;
-				// [M8] FindGraphicsFast: sin acierto con una promocion pendiente
-				if (w.builds.load(std::memory_order_acquire) != w.promovidos.load(std::memory_order_acquire)) m = Motivo::FalloPipeline;
-				// extractor + sondeo (lo que dan a ConstruyeDrawT)
-				if (m == Motivo::Ninguno) {
-					e            = {};
-					e.indexada   = d.indexada;
-					e.cuenta     = d.cuenta;
-					e.instancias = d.instancias;
-					plan_e.num_colores = d.nc;
-					plan_e.con_prof    = d.prof != 0;
-					son.Limpia();
-					for (uint32_t c = 0; c < d.nc; ++c) {
-						auto& ci                     = plan_e.colores[c];
-						ci.desc.info.extent          = vk::Extent3D {d.ancho, d.alto, 1};
-						ci.desc.view_info.layer_count = d.capas;
-						ci.guest_mip_level           = 0;
-						son.vistas.push_back({IdVista0 + d.col[c], 0, d.col[c], static_cast<uint32_t>(LayoutColor(w, d.col[c]))});
-					}
-					if (d.prof != 0) {
-						auto& pi                      = plan_e.prof;
-						pi.desc.info.extent           = vk::Extent3D {d.ancho, d.alto, 1};
-						pi.desc.view_info.layer_count = d.capas;
-						pi.desc.view_info.format      = d.stencil ? vk::Format::eD32SfloatS8Uint : vk::Format::eD32Sfloat;
-						pi.depth_clear_value          = static_cast<float>(d.dclear_val);
-						pi.stencil_clear_value        = d.sclear_val;
-						pi.depth_clear_enable         = d.dclear;
-						pi.stencil_clear_enable       = d.sclear;
-						son.vistas.push_back({IdVista0 + d.prof, 0, d.prof, static_cast<uint32_t>(LaysProf[d.lay_prof])});
-					}
-					for (const uint32_t t: d.tex) son.vistas.push_back({IdVista0 + t, 0, t, static_cast<uint32_t>(LayoutMuestreo(w, t))});
-					plan_e.buferes[0].clear(), plan_e.buferes[1].clear();
-					plan_e.vertices.clear();
-					auto& vs       = plan_e.prog.vs;
-					vs.buffers_num = static_cast<int>(d.nvb);
-					for (uint32_t v = 0; v < d.nvb; ++v) {
-						vs.buffers[v]       = {};
-						vs.buffers[v].addr  = (uint64_t {v + 1} << 32) + 0x1000;
-						vs.buffers[v].stride = 16;
-						vs.buffers[v].num_records = d.vb_num[v];
-						plan_e.vertices.push_back({vs.buffers[v].addr, 16ull * d.vb_num[v]});
-						son.buferes.push_back({{}, w.buf[d.vb_buf[v]], d.vb_off[v]});
-					}
-					plan_e.indices = {};
-					if (d.indexada) {
-						plan_e.indices = {0x9000, uint64_t {d.cuenta} * (d.ib32 ? 4 : 2)};
-						son.buferes.push_back({{}, w.buf[d.ib_buf], d.ib_off});
-					}
-					plan_e.emision = {d.indexada, false, d.vertex_offset, d.first_vertex, d.first_instance};
-					son.pipe       = w.pipes[d.pipe].get();
-					ucfg.SetPrimitiveType(d.prim);
-					const GK::EntradaDraw in {&e, &plan_e, &son, &regs, &ucfg, &graphics, x.BuferNulo()};
-					x.IniciaDraw();
-					m = GK::ConstruyeDrawT(in, dt); // (REAL)
-				}
-				// SRT al anillo del hilo (Hilo::Sube, REAL) y escrituras (Hilo::Escrituras, REAL; BuildWrites [M4])
-				if (m == Motivo::Ninguno) {
-					t_srt = vk::DescriptorBufferInfo();
-					if (!d.srt.empty() && !x.Sube(d.srt.data(), d.srt.size(), 256, t_srt)) m = Motivo::AnilloLleno;
-				}
-				if (m == Motivo::Ninguno) {
-					const PreparedBindings* pb[] {reinterpret_cast<const PreparedBindings*>(&d)};
-					if (!x.Escrituras(pb, dt)) m = Motivo::GrabacionNoCubierta;
-				}
-				// sondeo de layouts (transaccional) y Graba (REAL)
-				if (m == Motivo::Ninguno) {
-					for (size_t a = 0; a < dt.usos.size() && m == Motivo::Ninguno; ++a) {
-						if (Mt::Sondeo::ChocaConPlan(plan, dt.usos[a].serial, dt.usos[a].layout)) m = Motivo::TransicionLayout;
-						for (size_t b = 0; b < a; ++b)
-							if (dt.usos[b].serial == dt.usos[a].serial && dt.usos[b].layout != dt.usos[a].layout)
-								m = Motivo::TransicionLayout;
-					}
-					if (m == Motivo::Ninguno) {
-						for (const auto& u: dt.usos) (void)plan.Requerir(u.serial, u.layout, i);
-						m = x.Graba(dt, i, plan, ctx);
-					}
-				}
-				if (m == Motivo::Ninguno) {
-					cur.draws.push_back(i);
-					continue;
-				}
-				cierra();
-				Item c;
-				c.corte = true, c.elem = i;
-				c.motivo = m;
-				tz.items.push_back(std::move(c));
-				abre();
-			}
-			cierra();
-			tz.hecho.store(true, std::memory_order_release);
-		}
-	};
-	// La rotacion: lo que hace el hilo de render con los pipelines (un escritor: el cerrojo de la union).
-	const auto rotacion = [&](uint64_t s) {
-		std::mt19937_64 rr(s);
-		while (!fin_rotacion.load(std::memory_order_acquire)) {
-			const uint32_t i = static_cast<uint32_t>(rr() % NPipe);
-			const uint32_t a = static_cast<uint32_t>(rr() % 100);
-			// (en el control "sin promover", mas builds terminados: mas promociones pendientes al unir)
-			if (a < (op.sin_promover ? 40u : 15u)) { // build optimizado terminado (un trabajador; sin el cerrojo del render)
-				std::lock_guard l(w.render);
-				if (!w.opt[i]) {
-					w.opt[i] = NuevoHandle(i);
-					w.builds.fetch_add(1, std::memory_order_release);
-				}
-			} else {
-				std::lock_guard l(w.render);
-				++w.paso;
-				if (a < 45) { // [M3] desalojo
-					auto& p = *w.pipes[i];
-					if (p.pipeline && !w.opt[i]) {
-						const vk::Pipeline h = p.pipeline;
-						Escribe(p, nullptr);
-						w.retirados->Retira(h, Destruye);
-					}
-				} else if (a < 65) { // rehacer (BindPipelineHandle de una draw serial)
-					(void)BindPipelineHandle(*w.pipes[i]);
-				} else if (a < 80) { // [M2] promocion
-					Promueve(w);
-				} else if (a < 90) { // [M3] RamDiet: los reemplazados de hace un rato
-					while (!w.reemplazados.empty() && w.reemplazados.front().second + 8 < w.paso) {
-						w.retirados->Retira(w.reemplazados.front().first, Destruye);
-						w.reemplazados.erase(w.reemplazados.begin());
-					}
-				} else if (a < 93) { // GrowBdaTable: tabla nueva y luego la generacion
-					w.bda_ptr.fetch_add(1, std::memory_order_release);
-					w.bda_gen.fetch_add(1, std::memory_order_acq_rel);
-				}
-				w.retirados->Recoge(Destruye);
-				++res.rotaciones;
-			}
-			// (ritmo: unas decenas de cambios por cada cientos de draws; sin pausa la promocion pendiente cortaria casi todo)
-			std::this_thread::sleep_for(std::chrono::microseconds(rr() % 40));
-		}
-	};
-	std::vector<std::thread> th;
-	for (uint32_t h = 0; h < hilos; ++h) th.emplace_back(traductor, h);
-	std::thread rot;
-	if (op.rotacion && std::getenv("ENLACE_SIN_ROT") == nullptr) rot = std::thread(rotacion, r());
-
-	auto             mem_p = std::make_unique<CbMem>();
-	CommandBuffer&   prim  = mem_p->Cb();
-	std::vector<Img> imgs_b(NImg + 1);
+	auto                  mem_p = std::make_unique<CbMem>();
+	CommandBuffer&        prim  = mem_p->Cb();
+	std::vector<Img>      imgs_b(NImg + 1);
 	for (uint32_t i = 0; i <= NImg; ++i) imgs_b[i].vista = IdVista0 + i;
 	Heap                  heap_b {&anillo_b, 0, pool_render()}, heap_r {&anillo_r, 0, pool_render(), IdAnilloRender + 1};
 	std::vector<uint64_t> norm, norm_s, norm_r;
@@ -1318,80 +1189,325 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 		Firmas(norm, firmas_b, fh, fpase, flimp);
 		mem_p->c.t.clear();
 	};
-	for (auto& tz: trozos) {
-		while (!tz.hecho.load(std::memory_order_acquire)) std::this_thread::yield();
-		for (auto& it: tz.items) {
-			std::lock_guard l(w.render);
-			if (it.corte) {
-				++res.cortes;
-				++res.motivos[static_cast<size_t>(it.motivo)];
-				SerialDraw(w, draws[it.elem], prim, imgs_b, heap_b);
-				vacia();
-				continue;
+	// La politica de la prueba (la del emulador: el backend Kyty, docs §22).
+	struct Scratch {
+		HW::Context                                 regs;
+		HW::UserConfig                              ucfg;
+		Mt::Extractor::Entrada                      e;
+		Mt::ExtractorKyty::Plan                     plan_e;
+		Mt::Sondeo::PlanDraw<Mt::SondeoKyty::Cache> son;
+		GK::DrawT                                   dt;
+		Mt::Trad::Ctx<int, int>                     ctx;
+	};
+	struct Pol {
+		using Elemento = ElemD;
+		Mundo*                                  w;
+		const Opciones*                         op;
+		const std::vector<DrawD>*               draws;
+		GraphicContext*                         graphics;
+		MhSecondaries::Pools*                   pools;
+		std::vector<std::vector<uint8_t>>*      mem_h;
+		bool                                    pequeno;
+		std::mt19937_64*                        r;
+		std::atomic<uint64_t>*                  completado;
+		CommandBuffer*                          prim;
+		std::vector<Img>*                       imgs_b;
+		Heap*                                   heap_b;
+		Heap*                                   heap_r;
+		std::vector<uint8_t>*                   anillo_r;
+		std::vector<uint64_t>*                  norm_s;
+		std::vector<uint64_t>*                  norm_r;
+		uint64_t*                               tick;
+		uint64_t                                retraso;
+		std::function<void()>                   vacia;
+		Resultado*                              res;
+		std::vector<std::unique_ptr<Scratch>>   sc;
+		std::array<uint64_t, 4>                 violaciones {};
+
+		[[nodiscard]] bool EnOrden(const ElemD& x) const { return x.orden; }
+		[[nodiscard]] bool EsDraw(const ElemD& x) const { return !x.orden; }
+		std::unique_ptr<GK::Hilo> CreaHilo(uint32_t h) {
+			GK::PiezasHilo pz;
+			pz.device        = graphics->device;
+			pz.nulo          = Hd<vk::Buffer>(IdBufer0 + 0xFFF);
+			pz.anillo_handle = Hd<vk::Buffer>(IdAnillo0 + h);
+			pz.anillo_mem    = std::span<uint8_t>((*mem_h)[h]);
+			pz.escrituras    = std::make_unique<DescriptorSetBuilderMt>(*reinterpret_cast<RenderContext*>(ctx_falso));
+			sc.push_back(std::make_unique<Scratch>());
+			return std::make_unique<GK::Hilo>(std::move(pz), *pools, h, pequeno ? 2 + static_cast<uint32_t>((*r)() % 3) : 8);
+		}
+		[[nodiscard]] uint64_t Completado() const { return completado->load(std::memory_order_acquire); }
+		// T: lo que la prueba de enlace hacia en su traductor (extractor + sondeo dados por la draw sintetica, ConstruyeDrawT,
+		// Sube, Escrituras, plan de layouts y Graba REALES).
+		[[nodiscard]] Motivo Traduce(uint32_t h, GK::Hilo& x, const ElemD& el, size_t i, TexMt::PlanLayouts& plan,
+		                             const TexMt::Seccion&) const {
+			auto&        s = *sc[h];
+			const DrawD& d = (*draws)[el.i];
+			t_draw         = &d;
+			Motivo m       = Motivo::Ninguno;
+			// [M8] FindGraphicsFast: sin acierto con una promocion pendiente
+			if (w->builds.load(std::memory_order_acquire) != w->promovidos.load(std::memory_order_acquire)) return Motivo::FalloPipeline;
+			s.e              = {};
+			s.e.indexada     = d.indexada;
+			s.e.cuenta       = d.cuenta;
+			s.e.instancias   = d.instancias;
+			auto& plan_e     = s.plan_e;
+			auto& son        = s.son;
+			plan_e.num_colores = d.nc;
+			plan_e.con_prof    = d.prof != 0;
+			son.Limpia();
+			for (uint32_t c = 0; c < d.nc; ++c) {
+				auto& ci                      = plan_e.colores[c];
+				ci.desc.info.extent           = vk::Extent3D {d.ancho, d.alto, 1};
+				ci.desc.view_info.layer_count = d.capas;
+				ci.guest_mip_level            = 0;
+				son.vistas.push_back({IdVista0 + d.col[c], 0, d.col[c], static_cast<uint32_t>(LayoutColor(*w, d.col[c]))});
 			}
-			if (!it.seg.seg.draws) {
-				it.seg.seg.valla->Marcar(G::Libre);
-				if (it.seg.sec.tick != nullptr) it.seg.sec.tick->store(0, std::memory_order_release);
-				continue;
+			if (d.prof != 0) {
+				auto& pi                      = plan_e.prof;
+				pi.desc.info.extent           = vk::Extent3D {d.ancho, d.alto, 1};
+				pi.desc.view_info.layer_count = d.capas;
+				pi.desc.view_info.format      = d.stencil ? vk::Format::eD32SfloatS8Uint : vk::Format::eD32Sfloat;
+				pi.depth_clear_value          = static_cast<float>(d.dclear_val);
+				pi.stencil_clear_value        = d.sclear_val;
+				pi.depth_clear_enable         = d.dclear;
+				pi.stencil_clear_enable       = d.sclear;
+				son.vistas.push_back({IdVista0 + d.prof, 0, d.prof, static_cast<uint32_t>(LaysProf[d.lay_prof])});
 			}
-			// Un build optimizado que termina justo entre la traduccion y la union (la carrera de FindGraphicsFast, B1): a
-			// veces, para un pipeline del segmento. La union tiene que promover (como la serie) y descartar.
-			if (r() % 32 == 0)
-				for (const auto& ef: it.seg.seg.efectos) {
+			for (const uint32_t t: d.tex) son.vistas.push_back({IdVista0 + t, 0, t, static_cast<uint32_t>(LayoutMuestreo(*w, t))});
+			plan_e.buferes[0].clear(), plan_e.buferes[1].clear();
+			plan_e.vertices.clear();
+			auto& vs       = plan_e.prog.vs;
+			vs.buffers_num = static_cast<int>(d.nvb);
+			for (uint32_t v = 0; v < d.nvb; ++v) {
+				vs.buffers[v]             = {};
+				vs.buffers[v].addr        = (uint64_t {v + 1} << 32) + 0x1000;
+				vs.buffers[v].stride      = 16;
+				vs.buffers[v].num_records = d.vb_num[v];
+				plan_e.vertices.push_back({vs.buffers[v].addr, 16ull * d.vb_num[v]});
+				son.buferes.push_back({{}, w->buf[d.vb_buf[v]], d.vb_off[v]});
+			}
+			plan_e.indices = {};
+			if (d.indexada) {
+				plan_e.indices = {0x9000, uint64_t {d.cuenta} * (d.ib32 ? 4 : 2)};
+				son.buferes.push_back({{}, w->buf[d.ib_buf], d.ib_off});
+			}
+			plan_e.emision = {d.indexada, false, d.vertex_offset, d.first_vertex, d.first_instance};
+			son.pipe       = w->pipes[d.pipe].get();
+			s.ucfg.SetPrimitiveType(d.prim);
+			const GK::EntradaDraw in {&s.e, &plan_e, &son, &s.regs, &s.ucfg, graphics, x.BuferNulo()};
+			x.IniciaDraw();
+			m = GK::ConstruyeDrawT(in, s.dt); // (REAL)
+			if (m == Motivo::Ninguno) {
+				t_srt = vk::DescriptorBufferInfo();
+				if (!d.srt.empty() && !x.Sube(d.srt.data(), d.srt.size(), 256, t_srt)) m = Motivo::AnilloLleno;
+			}
+			if (m == Motivo::Ninguno) {
+				const PreparedBindings* pb[] {reinterpret_cast<const PreparedBindings*>(&d)};
+				if (!x.Escrituras(pb, s.dt)) m = Motivo::GrabacionNoCubierta;
+			}
+			if (m == Motivo::Ninguno && op->control_t_dato && s.dt.hay_push && !s.dt.push.empty() && el.i % 41 == 0)
+				s.dt.push[0] ^= 1; // (control del verificador: T graba otro dato)
+			if (m == Motivo::Ninguno) {
+				auto& dt = s.dt;
+				for (size_t a = 0; a < dt.usos.size() && m == Motivo::Ninguno; ++a) {
+					if (Mt::Sondeo::ChocaConPlan(plan, dt.usos[a].serial, dt.usos[a].layout)) m = Motivo::TransicionLayout;
+					for (size_t b = 0; b < a; ++b)
+						if (dt.usos[b].serial == dt.usos[a].serial && dt.usos[b].layout != dt.usos[a].layout)
+							m = Motivo::TransicionLayout;
+				}
+				if (m == Motivo::Ninguno) {
+					for (const auto& u: dt.usos) (void)plan.Requerir(u.serial, u.layout, i);
+					m = x.Graba(dt, i, plan, s.ctx);
+				}
+			}
+			return m;
+		}
+		// Un elemento por el camino de siempre (la serie de la prueba) en el primario.
+		void Serie(const ElemD& el) {
+			if (el.orden) prim->Handle().setLineWidth(static_cast<float>(1000 + el.i)); // (marca de un elemento en orden)
+			else SerialDraw(*w, (*draws)[el.i], *prim, *imgs_b, *heap_b);
+			vacia();
+		}
+		[[nodiscard]] std::unique_lock<std::mutex> AmbitoUnion() { return std::unique_lock<std::mutex>(w->render); }
+		CommandBuffer&                             Primario() { return *prim; }
+		GK::Union Union() {
+			// Un build optimizado que termina justo entre la traduccion y la union (la carrera de FindGraphicsFast, B1).
+			GK::Union u;
+			u.promueve = [this] { Promueve(*w); };
+			u.transita = [this](const G::UsoImagen& x) {
+				auto& im = (*imgs_b)[x.serial];
+				if (op->transita_si_cambia && im.layout == static_cast<vk::ImageLayout>(x.layout)) return;
+				im.Transit(static_cast<vk::ImageLayout>(x.layout), vk::AccessFlags2(static_cast<VkAccessFlags2>(x.acceso)), *prim);
+			};
+			u.globales.v = {w->bda_gen.load(), w->bda_ptr.load(), IdFallo, IdLod};
+			u.control_compara_handle = op->compara_handle;
+			u.control_sin_promover   = op->sin_promover;
+			return u;
+		}
+		void AntesDeUnir(GK::SegmentoKyty& s, GK::Union& u) {
+			if ((*r)() % 32 == 0)
+				for (const auto& ef: s.seg.efectos) {
 					if (ef.tipo != G::Efecto::Tipo::UsoPipeline) continue;
 					for (uint32_t i = 0; i < NPipe; ++i)
-						if (w.pipes[i].get() == ef.pipeline_obj && !w.opt[i]) {
-							w.opt[i] = NuevoHandle(i);
-							w.builds.fetch_add(1, std::memory_order_release);
+						if (w->pipes[i].get() == ef.pipeline_obj && !w->opt[i]) {
+							w->opt[i] = NuevoHandle(i);
+							w->builds.fetch_add(1, std::memory_order_release);
 						}
 					break;
 				}
-			GK::Union u;
-			u.promueve = [&] { Promueve(w); };
-			u.transita = [&](const G::UsoImagen& x) {
-				auto& im = imgs_b[x.serial];
-				if (op.transita_si_cambia && im.layout == static_cast<vk::ImageLayout>(x.layout)) return;
-				im.Transit(static_cast<vk::ImageLayout>(x.layout), vk::AccessFlags2(static_cast<VkAccessFlags2>(x.acceso)), prim);
-			};
-			u.globales.v = {w.bda_gen.load(), w.bda_ptr.load(), IdFallo, IdLod};
-			if (op.sin_globales) u.globales = it.seg.seg.globales;
-			u.control_compara_handle = op.compara_handle;
-			u.control_sin_promover   = op.sin_promover;
-			norm_s.clear();
-			const bool ok = GK::Ejecuta(prim, pools, it.seg, tick + 1, u); // (REAL)
-			if (!ok) {
-				++res.descartes;
-				for (const size_t e: it.draws) {
-					SerialDraw(w, draws[e], prim, imgs_b, heap_b);
-					vacia();
-				}
-				continue;
-			}
-			++tick;
-			// R: la serie de estas draws desde aqui (estado tras las transiciones de la union), pase cerrado al empezar
-			{
-				auto             mem_r = std::make_unique<CbMem>();
-				CommandBuffer&   cr    = mem_r->Cb();
-				auto             imgs_r = imgs_b;
-				g_d.anillos[IdAnilloRender + 1] = &anillo_r;
-				Heap hr {&anillo_r, heap_r.cabeza, heap_r.pool, IdAnilloRender + 1};
-				for (const size_t e: it.draws) SerialDraw(w, draws[e], cr, imgs_r, hr);
-				cr.EndRendering();
-				for (size_t i = 0; i < mem_r->c.t.size(); i += 2 + mem_r->c.t[i + 1]) res.barreras_ref += mem_r->c.t[i] == BAR2;
-				norm_r.clear();
-				Normaliza(mem_r->c.t, norm_r, false); // (anillos por bytes: el de R tiene otro handle)
-			}
-			if (norm_s != norm_r) ++res.dif_seg;
-			vacia();
-			++res.segmentos;
-			res.compuestas += it.draws.size();
-			if (tick > retraso) completado.store(tick - retraso, std::memory_order_release);
+			if (op->sin_globales) u.globales = s.seg.globales;
+			norm_s->clear();
 		}
-		tz.sec.Cerrar(); // (el trozo ya esta unido)
+		[[nodiscard]] uint64_t TickEntrega() const { return *tick + 1; }
+		// Tras un Execute: S (el secundario normalizado al ejecutarlo) == R (la serie de esas draws desde aqui).
+		void Ejecutado(uint64_t t, const GK::SegmentoKyty&, std::span<const size_t> elems, std::span<const ElemD> e) {
+			*tick = t;
+			Serie(e, elems, *norm_r);
+			if (*norm_s != *norm_r) ++res->dif_seg;
+			vacia();
+			if (*tick > retraso) completado->store(*tick - retraso, std::memory_order_release);
+		}
+		// R: la serie de esas draws desde el estado de ahora (tras las transiciones), pase cerrado al empezar y al acabar.
+		void Serie(std::span<const ElemD> e, std::span<const size_t> elems, std::vector<uint64_t>& out,
+		           std::vector<Img>* imgs = nullptr, std::vector<uint64_t>* ganchos = nullptr) {
+			auto           mem_r  = std::make_unique<CbMem>();
+			CommandBuffer& cr     = mem_r->Cb();
+			auto           imgs_r = imgs != nullptr ? *imgs : *imgs_b;
+			Heap           hr {anillo_r, heap_r->cabeza, heap_r->pool, IdAnilloRender + 1};
+			t_ganchos_r = ganchos;
+			for (const size_t k: elems) SerialDraw(*w, (*draws)[e[k].i], cr, imgs_r, hr);
+			t_ganchos_r = nullptr;
+			cr.EndRendering();
+			for (size_t i = 0; i < mem_r->c.t.size(); i += 2 + mem_r->c.t[i + 1]) res->barreras_ref += mem_r->c.t[i] == BAR2;
+			out.clear();
+			Normaliza(mem_r->c.t, out, false); // (anillos por bytes: el de R tiene otro handle)
+		}
+		// ---- verificador (KYTY_MT_VERIFICA=1)
+		void NormalizaSecundario(const GK::SegmentoKyty& s, std::vector<uint64_t>& llamadas, std::vector<uint64_t>& ganchos) {
+			Normaliza(T(static_cast<VkCommandBuffer>(s.sec.handle)), llamadas, false);
+			for (const auto& ef: s.seg.efectos) {
+				if (ef.tipo == G::Efecto::Tipo::UsoPipeline) {
+					uint64_t idx = 0xDEAD;
+					for (uint32_t i = 0; i < NPipe; ++i)
+						if (w->pipes[i].get() == ef.pipeline_obj) idx = i;
+					ganchos.push_back(2), ganchos.push_back(idx);
+				} else {
+					CodificaPase(ef.pase, ganchos);
+				}
+			}
+			if (op->control_ganchos && !ganchos.empty() && (*r)() % 8 == 0) ganchos.back() ^= 1; // (control: un gancho distinto)
+		}
+		void SerieDescartada(const GK::SegmentoKyty& s, std::span<const ElemD> e, std::span<const size_t> elems,
+		                     std::vector<uint64_t>& llamadas, std::vector<uint64_t>& ganchos) {
+			// Desde el estado de ahora con las transiciones de la union aplicadas en una copia (en un buffer descartado).
+			auto imgs = *imgs_b;
+			{
+				auto           mem_t = std::make_unique<CbMem>();
+				CommandBuffer& ct    = mem_t->Cb();
+				for (const auto& x: s.seg.usos)
+					imgs[x.serial].Transit(static_cast<vk::ImageLayout>(x.layout), vk::AccessFlags2(static_cast<VkAccessFlags2>(x.acceso)), ct);
+			}
+			Serie(e, elems, llamadas, &imgs, &ganchos);
+		}
+		[[nodiscard]] std::string Diferencia(const std::vector<uint64_t>& s, const std::vector<uint64_t>& rr) const {
+			size_t i = 0, k = 0;
+			for (; i < s.size() && i < rr.size(); i += 2 + s[i + 1], ++k)
+				if (s[i] != rr[i] || s[i + 1] != rr[i + 1] || !std::equal(s.begin() + i + 2, s.begin() + i + 2 + s[i + 1], rr.begin() + i + 2))
+					break;
+			char b[160];
+			if (i >= s.size() || i >= rr.size())
+				std::snprintf(b, sizeof b, "llamada %zu: una lista acaba antes (secundario %zu, serie %zu palabras)", k, s.size(), rr.size());
+			else
+				std::snprintf(b, sizeof b, "llamada %zu: secundario %s, serie %s", k, NombreOp(s[i]), NombreOp(rr[i]));
+			return b;
+		}
+		void Informa(const char* linea) { // (la prueba: las 3 primeras de cada serie de casos)
+			if (++g_informes <= 3) std::fputs(linea, stdout);
+		}
+		void Viola(GK::FalloUnion f) { ++violaciones[static_cast<size_t>(f)]; }
+	};
+	// Los elementos: las draws y, a veces, un elemento "en orden" (etiqueta, espera: trozo propio, camino de siempre).
+	Pol pol {&w, &op, &draws, &graphics, &pools, &mem_h, pequeno, &r, &completado, &prim, &imgs_b, &heap_b, &heap_r,
+	         &anillo_r, &norm_s, &norm_r, &tick, retraso, vacia, &res, {}, {}};
+	auto& g = Mt::Enganche::G();
+	g     = Mt::Enganche::Estado {g.cfg};
+	std::thread rot;
+	{
+		Mt::Config cfg;
+		cfg.hilos     = hilos;
+		cfg.tam_trozo = 8 + static_cast<uint32_t>(r() % 300);
+		cfg.verifica  = op.verifica;
+		cfg.activo    = true;
+		Mt::BackendMt::Backend<Pol> be(pol, pools, hilos, op.verifica);
+		Mt::BackendMt::Controles    ctl;
+		ctl.union_en_cerrojo = op.union_en_cerrojo;
+		ctl.transita_vacio   = op.transita_vacio;
+		ctl.seccion_cerrada  = op.seccion_cerrada;
+		be.SetControles(ctl);
+		Mt::Orquestador<Mt::BackendMt::Backend<Pol>> orq(be, cfg);
+		// La rotacion: lo que hace el hilo de render con los pipelines (un escritor: el cerrojo de la union).
+		const auto rotacion = [&](uint64_t s) {
+			std::mt19937_64 rr(s);
+			while (!fin_rotacion.load(std::memory_order_acquire)) {
+				const uint32_t i = static_cast<uint32_t>(rr() % NPipe);
+				const uint32_t a = static_cast<uint32_t>(rr() % 100);
+				if (a < (op.sin_promover ? 40u : 15u)) {
+					std::lock_guard l(w.render);
+					if (!w.opt[i]) {
+						w.opt[i] = NuevoHandle(i);
+						w.builds.fetch_add(1, std::memory_order_release);
+					}
+				} else {
+					std::lock_guard l(w.render);
+					++w.paso;
+					if (a < 45) { // [M3] desalojo
+						auto& p = *w.pipes[i];
+						if (p.pipeline && !w.opt[i]) {
+							const vk::Pipeline h = p.pipeline;
+							Escribe(p, nullptr);
+							w.retirados->Retira(h, Destruye);
+						}
+					} else if (a < 65) { // rehacer (BindPipelineHandle de una draw serial)
+						(void)BindPipelineHandle(*w.pipes[i]);
+					} else if (a < 80) { // [M2] promocion
+						Promueve(w);
+					} else if (a < 90) { // [M3] RamDiet
+						while (!w.reemplazados.empty() && w.reemplazados.front().second + 8 < w.paso) {
+							w.retirados->Retira(w.reemplazados.front().first, Destruye);
+							w.reemplazados.erase(w.reemplazados.begin());
+						}
+					} else if (a < 93) { // GrowBdaTable
+						w.bda_ptr.fetch_add(1, std::memory_order_release);
+						w.bda_gen.fetch_add(1, std::memory_order_acq_rel);
+					}
+					w.retirados->Recoge(Destruye);
+					++res.rotaciones;
+				}
+				std::this_thread::sleep_for(std::chrono::microseconds(rr() % 40));
+			}
+		};
+		if (op.rotacion && std::getenv("ENLACE_SIN_ROT") == nullptr) rot = std::thread(rotacion, r());
+		// Los envios (DCB): rangos de elementos, cada uno por Procesar.
+		for (size_t a = 0; a < elems.size();) {
+			const size_t b = std::min(elems.size(), a + 1 + static_cast<size_t>(r() % 1500));
+			be.Procesa(orq, std::span<const ElemD>(elems.data() + a, b - a));
+			a = b;
+		}
+		fin_rotacion.store(true, std::memory_order_release);
+		if (rot.joinable()) rot.join();
+		res.violaciones = be.Violaciones();
 	}
-	for (auto& t: th) t.join();
-	fin_rotacion.store(true, std::memory_order_release);
-	if (rot.joinable()) rot.join();
+	res.compuestas = g.draws_orq;
+	res.segmentos  = g.segmentos;
+	res.descartes  = g.descartes;
+	for (size_t i = 0; i < res.motivos.size(); ++i) res.motivos[i] = g.cortes[i], res.cortes += g.cortes[i];
+	res.verificados = g.verificados;
+	res.verif_dif   = g.diferencias;
+	res.draws_serie = g.draws_serie;
+	res.en_orden    = g.en_orden;
+	res.cuenta_mal  = g.draws_total != n_draws;
+	if (std::getenv("ENLACE_LOG") != nullptr) Mt::Enganche::Log(true);
 	prim.EndRendering();
 	vacia();
 	if (firmas_a != firmas_b) {
@@ -1428,8 +1544,11 @@ void Imprime(const char* t, const Resultado& r, double s) {
 	            r.rotaciones, s);
 	std::printf("  segmento S!=R %" PRIu64 ", barreras en R %" PRIu64 ", pipeline destruido grabado %" PRIu64
 	            ", ejecutado %" PRIu64 ", firmas de punta a punta distintas %" PRIu64 ", retirados sin destruir al final %" PRIu64
-	            "\n  cortes:",
+	            "\n",
 	            r.dif_seg, r.barreras_ref, r.bind_muerto, r.exec_muerto, r.dif_firmas, r.retirados_al_final);
+	std::printf("  (5c) en serie %" PRIu64 ", en orden %" PRIu64 ", violaciones I-a/I-b/I-c %" PRIu64 ", verificados %" PRIu64
+	            ", diferencias del verificador %" PRIu64 ", recuento de draws distinto %" PRIu64 "\n  cortes:",
+	            r.draws_serie, r.en_orden, r.violaciones, r.verificados, r.verif_dif, r.cuenta_mal);
 	for (size_t i = 1; i < r.motivos.size(); ++i)
 		if (r.motivos[i] != 0) std::printf(" [%s] %" PRIu64, Mt::Trad::Nombre(static_cast<Motivo>(i)), r.motivos[i]);
 	std::printf("\n");
@@ -1437,6 +1556,7 @@ void Imprime(const char* t, const Resultado& r, double s) {
 
 Resultado Serie(uint64_t semilla, uint64_t total, bool varios, const Opciones& op) {
 	Resultado       acc;
+	g_informes = 0;
 	std::mt19937_64 r(semilla);
 	for (uint64_t hechos = 0; hechos < total;) {
 		const size_t   n     = std::min<uint64_t>(total - hechos, 300 + r() % 2500);
@@ -1479,6 +1599,20 @@ int main(int argc, char** argv) {
 				std::fflush(stdout);
 				if (r.Fallos() != 0 || r.compuestas == 0 || r.retirados_al_final != 0) ok = false;
 			}
+	// (5c) KYTY_MT_VERIFICA=1: todo en serie, y cada segmento comparado con la serie en un buffer descartado (0 diferencias).
+	if (modo != 'c')
+		for (uint32_t s = 0; s < semillas; ++s)
+			for (const bool varios: {false, true}) {
+				const auto t0 = std::chrono::steady_clock::now();
+				Opciones   o;
+				o.verifica   = true;
+				const auto r = Serie(base + 31 + s * 7919, std::max<uint64_t>(total / 4, 20000), varios, o);
+				char       t[80];
+				std::snprintf(t, sizeof t, "verificador, semilla %u, N=%s", s, varios ? "1-8" : "1");
+				Imprime(t, r, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+				std::fflush(stdout);
+				if (r.Fallos() != 0 || r.verificados == 0 || r.compuestas != 0) ok = false;
+			}
 	struct C {
 		const char* nombre;
 		Opciones    op;
@@ -1488,7 +1622,12 @@ int main(int argc, char** argv) {
 	    {"control: la union compara el handle (ABA), sin EBR para que el valor se reutilice", {.sin_ebr = true, .compara_handle = true}},
 	    {"control: la union no promueve antes de comparar", {.sin_promover = true}},
 	    {"control: la union no mira los globales del BufferCache (tabla BDA)", {.sin_globales = true}},
-	    {"control: la union transita solo si cambia el layout", {.transita_si_cambia = true}}};
+	    {"control: la union transita solo si cambia el layout", {.transita_si_cambia = true}},
+	    {"control 5c: union dentro de un cerrojo de la cache (I-a, simulado)", {.union_en_cerrojo = true}},
+	    {"control 5c: Union::transita vacio (I-b)", {.transita_vacio = true}},
+	    {"control 5c: Seccion del trozo cerrada antes de la union (I-c)", {.seccion_cerrada = true}},
+	    {"control 5c: el verificador con un traductor que graba otro dato", {.verifica = true, .control_t_dato = true}},
+	    {"control 5c: el verificador con un gancho/efecto distinto", {.verifica = true, .control_ganchos = true}}};
 	// (modo 'a': solo el control de TSan; se detecta con -fsanitize=thread, no por las comparaciones)
 	if (modo == 'a') {
 		Opciones o;
