@@ -612,6 +612,14 @@ private:
 	[[nodiscard]] bool HtileWouldClearLocked(uint64_t meta, bool stencil_compressed, Spec::State* spec, HtileSampleClear* clear);
 	[[nodiscard]] HtileSampleClear        HtileSampleClearLocked(const Image& image, const ImageDesc& desc);
 	void                                  ApplyHtileSampleClear(ImageId id, const HtileSampleClear& clear);
+	// Modo PROHIBIDO GRABAR (mt/prohibidoGrabar.h, docs/MH-TEXTURAS.md): consultas PURAS de si un Find*/refresco/alta // [PG]
+	// grabaria algo en el primario. valor de Mt::Prohibido::Punto (Count = nada); sin la cabecera // [PG]
+	// aqui (no mete el espacio Kyty en quien incluye esto). Solo se llaman con Mt::Prohibido::Activo() (KYTY_MT=0: nunca). // [PG]
+	[[nodiscard]] static bool             PgSucia(const Image& image) noexcept; // [PG]
+	[[nodiscard]] bool                    PgDccLimpiaLocked(const Image& image, const ImageDesc& desc) const; // [PG]
+	[[nodiscard]] uint8_t                 PgTexturaLocked(const Image& image, const ImageDesc& desc); // [PG]
+	[[nodiscard]] uint8_t                 PgFindImage(const ImageDesc& desc, bool exact_format, MtImageHit hint); // [PG]
+	[[nodiscard]] uint8_t                 PgInicializa(const Image& image) const; // [PG]
 
 public:
 	// KYTY_SAMPLE_PENDING_HTILE_CLEAR (default 1; read once): on.
