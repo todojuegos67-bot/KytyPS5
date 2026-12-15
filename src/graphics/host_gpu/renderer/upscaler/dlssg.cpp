@@ -1,5 +1,5 @@
-#include "common/loadCurtain.h"
 #include "graphics/host_gpu/renderer/upscaler/dlssg.h"
+#include "common/loadCurtain.h"
 
 #include "common/logging/log.h"
 #include "common/proConfig.h"

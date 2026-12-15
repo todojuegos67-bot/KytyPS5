@@ -22,7 +22,7 @@
 // una carga: en una ventana de 3 s (por tiempo, no por fotogramas seguidos) se crearon 1 GB de
 // texturas y hubo 16 lotes de AMM. Un menu o una pausa no crean eso; un tiron de juego es 3D.
 // Se quita cuando hay 9 fotogramas 3D retenidos (el 3D pide algunas texturas de la escena unos fotogramas tarde) y 4 fotogramas seguidos con una ronda tranquila de
-// bindless (nada pendiente, 32 MB subidos como mucho) y la ultima sin claves nuevas (o 12 tranquilos), o a los
+// bindless (nada pendiente, 32 MB subidos como mucho) y la ultima sin claves nuevas (o 16 fotogramas 3D retenidos), o a los
 // KYTY_LOAD_CURTAIN_MS (por defecto 5000: el juego sigue corriendo detras de la imagen).
 // Frame generation: mientras esta puesta no se genera contra la imagen retenida (FSR: repeticion =
 // copia; DLSS-G: sin fotograma nuevo) y los 2 primeros fotogramas reales van con reset (TakeFgReset).
@@ -81,13 +81,13 @@ struct Gate {
 		Gate       g;
 		const auto top = budget > (256ull << 20u) ? budget - (256ull << 20u) : 0ull;
 		g.room         = top > used ? top - used : 0u;
-		g.cap          = static_cast<uint64_t>(500.0 / std::max(ms_per_mb, 0.05) * 1048576.0);
+		g.cap          = static_cast<uint64_t>(500.0 / (std::max)(ms_per_mb, 0.05) * 1048576.0);
 		return g;
 	}
 	[[nodiscard]] bool Admit(uint64_t bytes) const { return bytes <= room && (spent == 0 || spent + bytes <= cap); }
 	void               Charge(uint64_t bytes) {
         spent += bytes;
-        room -= std::min(room, bytes);
+        room -= (std::min)(room, bytes);
 	}
 };
 // Tras el tope: claves pedidas antes de quitar la cortina, como mucho 1 ms de subida por ronda.
@@ -95,7 +95,7 @@ struct DrainGate {
 	uint64_t cap = 0, spent = 0;
 	static DrainGate Make(double ms_per_mb) {
 		DrainGate g;
-		g.cap = static_cast<uint64_t>(1.0 / std::max(ms_per_mb, 0.05) * 1048576.0);
+		g.cap = static_cast<uint64_t>(1.0 / (std::max)(ms_per_mb, 0.05) * 1048576.0);
 		return g;
 	}
 	[[nodiscard]] bool Admit(uint64_t bytes) const { return spent == 0 || spent + bytes <= cap; }
@@ -108,7 +108,7 @@ inline double UpdateMsPerMb(double current, double round_ms, uint64_t bytes) {
 // Recorte de VRAM (textureCache.cpp): bytes por segundo, mas con la cortina puesta.
 inline uint64_t TrimBytesPerSecond(uint64_t normal) {
 	static const uint64_t curtain = EnvU64("KYTY_LOAD_CURTAIN_TRIM_MB_PER_S", 4096) << 20u;
-	return Enabled() && Holding() ? std::max(normal, curtain) : normal;
+	return Enabled() && Holding() ? (std::max)(normal, curtain) : normal;
 }
 
 // Hilo de la GPU, tras cada ronda de feedback mientras la cortina esta puesta. Cuenta como mucho un
@@ -211,9 +211,10 @@ inline bool OnFlip() {
 	}
 	held3d += d >= 400u ? 1u : 0u;
 	const auto held_ms = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now - hold_start).count());
-	// Con 12 fotogramas tranquilos la rafaga de la carga ya paso: lo nuevo es streaming normal.
+	// Pasados 16 fotogramas 3D la rafaga de la carga ya llego (llega en los 8 primeros): lo nuevo es
+	// streaming normal y no hace falta esperar a una ronda sin claves nuevas.
 	const auto calm    = s.calm.load(std::memory_order_acquire);
-	const bool ready   = held3d >= 9u && calm >= 4u && (s.last_new.load(std::memory_order_acquire) == 0u || calm >= 12u);
+	const bool ready   = calm >= 4u && held3d >= 9u && (s.last_new.load(std::memory_order_acquire) == 0u || held3d >= 16u);
 	if (ready || held_ms > limit_ms) {
 		s.holding.store(false, std::memory_order_release);
 		s.fg_reset.store(2, std::memory_order_release); // los 2 primeros reales, sin interpolar contra la carga
