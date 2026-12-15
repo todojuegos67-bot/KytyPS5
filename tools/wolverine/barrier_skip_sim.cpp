@@ -26,7 +26,10 @@ using namespace Libs::Graphics::BarrierSkip;
 
 namespace {
 
-enum class Op { Dispatch, IndirectDispatch, Draw, Copy, Timestamp, GuestCsFlush, GuestFull, EmuBarrier, EndCmd };
+// RtAs: trace rays, acceleration-structure builds/copies, buffer markers, events, render passes, multi
+// draws (hooked by the sink since the review; `unhooked_rt` plays the old layer that let them pass).
+// Native: FidelityFX/NGX recording through their own pointers, announced with NoteUnhookedCommands.
+enum class Op { Dispatch, IndirectDispatch, Draw, Copy, Timestamp, GuestCsFlush, GuestFull, EmuBarrier, EndCmd, RtAs, Native };
 
 struct Cmd {
 	Op                 op     = Op::Dispatch;
@@ -58,7 +61,8 @@ Range RandRange(std::mt19937_64& rng, uint64_t space) {
 }
 
 struct Policy {
-	bool naive = false;
+	bool naive       = false;
+	bool unhooked_rt = false; // the layer before the review: RtAs commands not hooked
 };
 
 // Plays the stream through the renderer cores + layer; returns recorded events.
@@ -156,6 +160,24 @@ std::vector<Event> Record(const std::vector<Cmd>& cmds, int threads, Policy p, R
 					flush_pending();
 				}
 				out.push_back({false, i});
+				break;
+			case Op::RtAs:
+				end_rendering();
+				if (!p.naive && !p.unhooked_rt) {
+					flush_pending(); // Hook<70..102>, OutsideWork
+					layer.AfterAction(0);
+				}
+				out.push_back({false, i});
+				break;
+			case Op::Native:
+				end_rendering();
+				if (!p.naive) {
+					// BarrierSinkNoteUnhooked before and after the native work
+					flush_pending();
+					layer.mixed = true;
+				}
+				out.push_back({false, i});
+				if (!p.naive) layer.mixed = true;
 				break;
 			case Op::Copy:
 			case Op::IndirectDispatch:
@@ -289,7 +311,9 @@ std::vector<Cmd> RandomStream(std::mt19937_64& rng, int threads, int length, uin
 		Cmd      c;
 		c.thread       = static_cast<int>(rng() % threads);
 		const auto k   = rng() % 100;
-		c.op = k < 45 ? Op::Dispatch
+		c.op = k < 41 ? Op::Dispatch
+		       : k < 44 ? Op::RtAs
+		       : k < 45 ? Op::Native
 		       : k < 50 ? Op::IndirectDispatch
 		       : k < 58 ? Op::Draw
 		       : k < 64 ? Op::Copy
@@ -298,7 +322,8 @@ std::vector<Cmd> RandomStream(std::mt19937_64& rng, int threads, int length, uin
 		       : k < 93 ? Op::GuestFull
 		       : k < 97 ? Op::EmuBarrier
 		                : Op::EndCmd;
-		if (c.op == Op::Dispatch || c.op == Op::IndirectDispatch || c.op == Op::Draw || c.op == Op::Copy) {
+		if (c.op == Op::Dispatch || c.op == Op::IndirectDispatch || c.op == Op::Draw || c.op == Op::Copy ||
+		    c.op == Op::RtAs || c.op == Op::Native) {
 			const int nr = static_cast<int>(rng() % 3), nw = static_cast<int>(rng() % 3);
 			for (int j = 0; j < nr; j++) c.real_r.push_back(RandRange(rng, space));
 			for (int j = 0; j < nw; j++) c.real_w.push_back(RandRange(rng, space));
@@ -337,6 +362,21 @@ std::vector<Cmd> FrameStream(std::mt19937_64& rng, int flushes) {
 			if (recent.size() > 8) recent.erase(recent.begin());
 			cmds.push_back(c);
 			if (rng() % 3 == 0) cmds.push_back({Op::Timestamp});
+		}
+		if (rng() % 30 == 0 && !recent.empty()) {
+			// skinning wrote X, flush, then BuildAS / TraceRays reads X (the reviewer's case)
+			Cmd c;
+			c.op = Op::RtAs;
+			c.real_r.push_back(recent.back());
+			c.real_w.push_back(alloc(128));
+			cmds.push_back(c);
+		}
+		if (rng() % 80 == 0) {
+			Cmd c;
+			c.op = Op::Native;
+			c.real_r.push_back(recent.empty() ? alloc(16) : recent.back());
+			c.real_w.push_back(alloc(64));
+			cmds.push_back(c);
 		}
 		if (rng() % 40 == 0) {
 			Cmd c;
@@ -408,7 +448,8 @@ int main(int argc, char** argv) {
 		}
 	}
 
-	Result naive_res, res;
+	Result naive_res, res, old_res;
+	uint64_t old_viol = 0, old_pairs = 0;
 	uint64_t naive_viol = 0, viol = 0, pairs = 0, naive_pairs = 0, cmds_total = 0;
 	for (uint64_t s = 0; s < streams; s++) {
 		const int  threads = 1 + static_cast<int>(rng() % 3);
@@ -419,12 +460,17 @@ int main(int argc, char** argv) {
 		const auto ref = Reference(cmds);
 		viol += Check(cmds, ref, Record(cmds, threads, {false}, res), space, pairs);
 		naive_viol += Check(cmds, ref, Record(cmds, threads, {true}, naive_res), space, naive_pairs);
+		Policy old;
+		old.unhooked_rt = true;
+		old_viol += Check(cmds, ref, Record(cmds, threads, old, old_res), space, old_pairs);
 	}
 	std::printf("random: seed %llu, %llu streams, %llu commands, %llu ordered conflicting pairs checked\n",
 	            (unsigned long long)seed, (unsigned long long)streams, (unsigned long long)cmds_total,
 	            (unsigned long long)pairs);
 	std::printf("  naive (declared ranges only): %llu violations; flushes recorded %.1f%%\n",
 	            (unsigned long long)naive_viol, 100.0 * naive_res.flushes_recorded / std::max<uint64_t>(1, naive_res.flushes));
+	std::printf("  layer before the review (RT/AS/markers/events/render passes unhooked): %llu violations\n",
+	            (unsigned long long)old_viol);
 	std::printf("  shipped rules:                %llu violations; flushes recorded %.1f%%\n", (unsigned long long)viol,
 	            100.0 * res.flushes_recorded / std::max<uint64_t>(1, res.flushes));
 
