@@ -57,8 +57,35 @@ struct Rastro {
 	}
 };
 
+// (log 20261215-211504) Rastro EXACTO de escrituras: los campos vigilados (lo que difiere en el log: shader de CS, user data
+// de CS 0..15 y su count, draw_run_skip, num_instances). En cada paquete que decodifica el bucle (y antes de cada
+// draw) se compara con lo anterior; cada cambio se apunta con el tramo de paquetes que lo hizo (desde el anterior
+// decodificado hasta este: un tramo de varios paquetes es un camino que no pasa por el bucle: carril de registros,
+// compute-puro, Port2, regfile/G1 dentro de un manejador...).
+struct Vigila {
+	uint64_t data_addr = 0;
+	uint32_t ud[16] {};
+	uint32_t count = 0, run_skip = 0, ninst = 0;
+};
+enum CampoVigila : uint8_t { VData = 0, VUd0 = 1, VCount = 17, VRunSkip = 18, VNinst = 19, VNum = 20 };
+struct Escritura {
+	const uint32_t* desde = nullptr; // paquete decodificado antes del tramo
+	const uint32_t* hasta = nullptr; // paquete decodificado al ver el cambio (o el draw)
+	uint8_t         op_desde = 0, op_hasta = 0, campo = 0;
+	uint64_t        valor = 0;
+};
+struct RastroEscrituras {
+	static constexpr uint32_t Cap = 4096;
+	Escritura e[Cap];
+	uint32_t  n = 0;
+	Vigila    prev;
+	const uint32_t* ult = nullptr;
+	uint8_t         ult_op = 0;
+};
+
 struct Foto {
 	const uint32_t* paquete = nullptr; // el draw/dispatch (direccion en la DCB o en su IB)
+	uint32_t        n_escrituras = 0; // (con VERIFICA) cuantas llevaba el rastro de la pasada al tomar la foto
 	uint32_t        opcode = 0, anterior = 0; // su opcode y el del paquete anterior de la pasada
 	Rastro          rastro; // (con KYTY_MT_VERIFICA=1) los paquetes de la pasada antes de este
 	Estado          e;
@@ -80,6 +107,8 @@ struct Pasada {
 	bool                               verifica = false;
 	Rastro                             rastro_pasada, rastro_serie;
 	std::vector<uint32_t>              tabla; // (un bloque indirecto leido a traves del registro de la pasada)
+	std::unique_ptr<RastroEscrituras>  esc_pasada = std::make_unique<RastroEscrituras>(), esc_serie = std::make_unique<RastroEscrituras>();
+	bool                               dcb_volcada = false; // (la primera diferencia de esta DCB ya volcada)
 	// (revision bd82e0f5f, 3) Las tablas de los bloques indirectos de la DCB (y de sus IB), miradas en el hilo de render al
 	// empezar la DCB: escritas por la GPU sin descargar (`sucias`) o no. La pasada decide SOLO con esto (determinista): una
 	// tabla sucia o que el escaneo no vio (rama de IB, IB anidado de mas) para la pasada.

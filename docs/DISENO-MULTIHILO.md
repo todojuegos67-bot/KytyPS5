@@ -844,3 +844,11 @@ de linea).
   FotoMtEscanea no lee un IB sin mapear (GpuResourceManager::IsMapped): lo de despues queda sin escanear (la pasada para).
   Simulacion: etiquetas a mitad de DCB que reutilizan lo ya ejecutado; con la pasada retrasada (FOTO_PASADA_LENTA=1) y la
   espera: TSan 0; control sin esperar en la etiqueta (FOTO_CONTROL=etiqueta): 11 avisos.
+- (log 20261215-211504-173) El arreglo de los bloques indirectos no era la causa (tablas leidas por el registro 0). Sin
+  adivinar mas: RASTRO EXACTO de escrituras (solo con VERIFICA). En pasada y serie, en cada paquete que decodifica el bucle
+  y antes de cada draw, se comparan los campos vigilados (cs_regs.data_addr, cs_user_sgpr[0..15] y count, draw_run_skip,
+  num_instances) con lo anterior y cada cambio se apunta con su tramo [paquete decodificado antes .. este] y el valor (un
+  tramo de varios paquetes es un camino fuera del bucle: carril de registros, compute-puro, Port2, regfile/G1; un tramo
+  "..draw" es algo que la serie hace entre decodificar el draw y comparar). En la primera diferencia de cada DCB (20 por
+  partida) se vuelcan en lineas [mt-foto-escrituras] TODAS las escrituras del campo distinto desde el inicio de la DCB, de
+  la pasada (hasta la foto) y de la serie (hasta el draw), en palabras desde el draw.

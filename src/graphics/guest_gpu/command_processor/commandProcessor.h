@@ -18,6 +18,7 @@ namespace Libs::Graphics {
 namespace Mt::Foto { // [MT-FOTO]
 struct Pasada; // [MT-FOTO]
 struct Estado; // [MT-FOTO]
+struct RastroEscrituras; // [MT-FOTO]
 } // namespace Mt::Foto // [MT-FOTO]
 
 bool TestWaitRegMemValue(uint64_t value, uint64_t ref, uint64_t mask, uint32_t func);
@@ -249,6 +250,7 @@ private:
 	Mt::Foto::Pasada*   m_foto_mt = nullptr; // [MT-FOTO]
 	void FotoMtPaso(const uint32_t* packet, uint32_t opcode); // [MT-FOTO]
 	void FotoMtAnota(const uint32_t* packet, uint32_t opcode) noexcept; // [MT-FOTO]
+	void FotoMtVigilaPaso(Mt::Foto::RastroEscrituras& r, const uint32_t* packet, uint32_t opcode) noexcept; // [MT-FOTO]
 	[[nodiscard]] bool FotoMtMarcador(const uint32_t* packet, uint32_t remaining_dw) noexcept; // [MT-FOTO]
 	[[nodiscard]] int  FotoMtIndirecto(const uint32_t* packet, uint32_t remaining_dw, uint32_t opcode); // [MT-FOTO]
 	void FotoMtEscanea(Mt::Foto::Pasada& p, std::span<const uint32_t> commands, uint32_t nivel); // [MT-FOTO]
