@@ -416,12 +416,16 @@ void OriginReport() noexcept {
 	const double single  = static_cast<double>(g_fault_single.exchange(0, std::memory_order_relaxed)) / secs;
 	const double widened = static_cast<double>(g_fault_widened.exchange(0, std::memory_order_relaxed)) / secs;
 	const double extra   = static_cast<double>(g_fault_widened_pages.exchange(0, std::memory_order_relaxed)) / secs;
+	const double f_ring   = static_cast<double>(g_fault_ring.exchange(0, std::memory_order_relaxed)) / secs;
+	const double f_repeat = static_cast<double>(g_fault_repeat.exchange(0, std::memory_order_relaxed)) / secs;
+	const double f_other  = static_cast<double>(g_fault_other.exchange(0, std::memory_order_relaxed)) / secs;
 	// Before (upper bound): every extra page a widened fault opened would have been one more fault
 	// and one more cpu-dirty call.
 	std::fprintf(stderr,
 	             "[protect-origen] %.1f s: llamadas VirtualProtect %.0f/s (antes, max. estimado %.0f/s)%s | "
-	             "fallos de escritura %.0f/s: de una pagina %.0f, ensanchados %.0f (+%.0f paginas/s abiertas de una vez)\n",
-	             secs, total, total + extra, line.c_str(), single + widened, single, widened, extra);
+	             "fallos de escritura %.0f/s: de una pagina %.0f, ensanchados %.0f (+%.0f paginas/s abiertas de una vez) | por region: anillo %.0f, repetidos %.0f, resto %.0f\n",
+	             secs, total, total + extra, line.c_str(), single + widened, single, widened, extra, f_ring, f_repeat,
+	             f_other);
 }
 
 void NoteProtectOrigin(ProtectOrigin origin) noexcept {

@@ -46,6 +46,11 @@ inline std::atomic<uint64_t> g_tracker_protect_calls {0};
 inline std::atomic<uint64_t> g_fault_single {0};
 inline std::atomic<uint64_t> g_fault_widened {0};
 inline std::atomic<uint64_t> g_fault_widened_pages {0};
+// [protect-origen] write faults by region: the game's per-frame ring (KYTY_WOLV_RING_NATIVE_RANGE),
+// a granule widened by the repeat check, anything else.
+inline std::atomic<uint64_t> g_fault_ring {0};
+inline std::atomic<uint64_t> g_fault_repeat {0};
+inline std::atomic<uint64_t> g_fault_other {0};
 static_assert(sizeof(RegionBits) == TRACKER_REGION_PAGES / 8);
 
 } // namespace Libs::Graphics

@@ -337,9 +337,16 @@ const uint64_t g_fault_granule = FaultGranuleFromEnv();
 // (FUN_03f0a8c0: [rbx+0x18] vtable+0x38). jugar-1ba1a53: 110-121k write faults/s, ~80 % in this
 // ring (fault-pcs: 3dc951d 48k/s): one page per fault. With 64 KB, one fault per 16 pages.
 // Pages holding GPU-written bytes keep the single page (same check as KYTY_FAULT_GRANULE_KB).
+// 15/12 (KYTY_GUEST_WAIT_STATS, presentation, no DLSS): still 41k write faults/s = 790/frame,
+// 3.2 ms/f of guest time in the handler (~4 us each); 40.2k/s were widened and only 2.1k/s of
+// those by the repeat granule (+32k pages/s / 15), so ~38k/s (~93 %) are this ring at one fault
+// per 64 KB (~47 MB written a frame). Default 1024 KB: one fault per 256 pages (16x fewer); a
+// 1 MB granule holding GPU-written bytes falls back to 64 KB, then to the single page. Extra pages
+// only become CPU-dirty (uploaded when bound, re-armed later): no write is missed.
+// KYTY_WOLV_RING_GRANULE_KB=64 restores the previous behaviour.
 uint64_t RingGranuleFromEnv() {
 	const char*    value = std::getenv("KYTY_WOLV_RING_GRANULE_KB");
-	const uint64_t bytes = (value != nullptr ? std::strtoull(value, nullptr, 10) : 64) << 10u;
+	const uint64_t bytes = (value != nullptr ? std::strtoull(value, nullptr, 10) : 1024) << 10u;
 	return bytes >= 4096 && (bytes & (bytes - 1)) == 0 ? bytes : 0;
 }
 const uint64_t g_ring_granule = RingGranuleFromEnv();
@@ -425,19 +432,24 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 		    fault_vaddr < g_ring_range.second) {
 			granule = g_ring_granule;
 		}
+		const bool in_ring = fault_vaddr >= g_ring_range.first && fault_vaddr < g_ring_range.second;
 		bool repeat = false;
 		if (granule == 0 && g_repeat_granule != 0 &&
 		    RepeatFaultGranule(fault_vaddr, GetGraphics().presented_frames.load(std::memory_order_relaxed))) {
 			granule = g_repeat_granule;
 			repeat  = true;
 		}
-		if (granule != 0) {
-			const uint64_t base = fault_vaddr & ~(granule - 1);
-			if (IsMapped(base, granule) && !m_buffer_cache.IsRegionGpuModified(base, granule)) {
+		// Largest granule first; one with GPU-written bytes falls back to 64 KB (ring only), then
+		// to the single page.
+		for (uint64_t g = granule; g >= TRACKER_PAGE_SIZE * 2; g = (in_ring && g > (64u << 10u)) ? (64u << 10u) : 0) {
+			const uint64_t base = fault_vaddr & ~(g - 1);
+			if (IsMapped(base, g) && !m_buffer_cache.IsRegionGpuModified(base, g)) {
 				vaddr = base;
-				size  = granule;
+				size  = g;
+				break;
 			}
 		}
+		(in_ring ? g_fault_ring : repeat ? g_fault_repeat : g_fault_other).fetch_add(1, std::memory_order_relaxed);
 		if (size > TRACKER_PAGE_SIZE) {
 			g_fault_widened.fetch_add(1, std::memory_order_relaxed);
 			if (repeat) {

@@ -478,6 +478,27 @@ void Report(double seconds, uint64_t frames) {
 		}
 	}
 	text += "\n";
+	// fault-write by thread (ms/f, faults/f), the 6 largest: which game thread pays the CPU write
+	// faults of the emulator's page watcher (Render Thread, MainThread, jobs...).
+	{
+		constexpr size_t fw = static_cast<size_t>(Prim::FaultWrite);
+		std::vector<const ThreadRow*> rows;
+		for (const auto& row: threads) {
+			if (row.n[fw] != 0) {
+				rows.push_back(&row);
+			}
+		}
+		std::sort(rows.begin(), rows.end(), [](const ThreadRow* a, const ThreadRow* b) { return a->ns[fw] > b->ns[fw]; });
+		if (!rows.empty()) {
+			text += "[guest-wait]   fault-write por hilo (ms/f, fallos/f):";
+			for (size_t i = 0; i < rows.size() && i < 6; i++) {
+				std::snprintf(line, sizeof(line), " %s %.2f (%.1f) |", ThreadLabel(*rows[i]->table).c_str(),
+				              ms_f(rows[i]->ns[fw]), n_f(rows[i]->n[fw]));
+				text += line;
+			}
+			text += "\n";
+		}
+	}
 	std::sort(threads.begin(), threads.end(),
 	          [](const ThreadRow& a, const ThreadRow& b) { return a.total_ns > b.total_ns; });
 	uint64_t rest_ns = 0;
