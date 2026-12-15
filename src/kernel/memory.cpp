@@ -1303,6 +1303,11 @@ public:
 		return vma_end;
 	}
 
+	// (mt paso 5b.2b, T) El atajo sin cerrojo de ClampRangeSize: true solo si el rango entero esta comprometido (entonces
+	// ClampRangeSize daria `size`). False: no se sabe sin cerrojo (el traductor corta).
+	[[nodiscard]] bool FullyCommittedMt(uint64_t virtual_addr, uint64_t size) const {
+		return virtual_addr != 0 && size != 0 && size <= UINT64_MAX - virtual_addr && FullyCommitted(virtual_addr, size);
+	}
 	uint64_t ClampRangeSize(uint64_t virtual_addr, uint64_t size) {
 		if (virtual_addr == 0 || size == 0 || size > UINT64_MAX - virtual_addr) {
 			return 0;
@@ -3187,6 +3192,10 @@ uint32_t RaizSettleRange(uint64_t vaddr, uint64_t size, uint32_t site, int mode)
 
 uint64_t MappingEnd(uint64_t vaddr) {
 	return g_virtual_ranges != nullptr ? g_virtual_ranges->MappingEnd(vaddr) : 0;
+}
+
+bool FullyCommittedMt(uint64_t vaddr, uint64_t size) {
+	return g_virtual_ranges != nullptr && g_virtual_ranges->FullyCommittedMt(vaddr, size);
 }
 
 uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size) {

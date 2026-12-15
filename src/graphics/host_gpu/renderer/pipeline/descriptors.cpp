@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
+#include "graphics/host_gpu/renderer/pipeline/decodificaBufer.h" // (mt paso 5b.2b)
 #include "graphics/host_gpu/renderer/pipeline/descriptorsMt.h"
 #include "local/cache-mt.h" // (desc-mt: KYTY_CACHE_MT)
 #include "slow-log.h"
@@ -2405,12 +2406,8 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 	prepared.buffer_sources.clear();
 	prepared.buffer_sources.reserve(program.info.buffers.size());
 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
-		auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[i]);
-		const auto address = descriptor.Base48();
-		const auto stride  = descriptor.Stride();
-		const auto records = descriptor.NumRecords();
-		// The descriptor has a 14-bit stride and 32-bit record count, so the product fits u64.
-		const auto requested_size = stride != 0 ? static_cast<uint64_t>(stride) * records : records;
+		// (mt paso 5b.2b) La decodificacion del V# (pura) en decodificaBufer.h: la usa tambien el traductor.
+		const auto [address, requested_size] = DecodificaBufer(snapshot.buffers[i]);
 		if (address == 0 || requested_size == 0) {
 			prepared.buffer_sources.push_back({});
 			continue;
