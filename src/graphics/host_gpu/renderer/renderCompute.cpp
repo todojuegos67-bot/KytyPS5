@@ -13,6 +13,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/barrierSkip.h"
 #include "graphics/host_gpu/renderer/chainWatch.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/barrierReason.h"
@@ -1918,6 +1919,65 @@ private:
 };
 } // namespace
 
+
+// KYTY_BARRIER_SKIP (barrierSkip.h): the guest ranges a direct dispatch reads and writes, from the
+// bindings it is recorded with. Anything the bindings do not fully describe makes it unjudgeable.
+static BarrierSkip::Access BarrierSkipAccess(RenderContext& context, const ShaderRecompiler::IR::ShaderInfo& info,
+                                             const PreparedBindings& bindings, bool ray_tracing) {
+	BarrierSkip::Access a;
+	auto unjudgeable = [&a] {
+		a.judgeable = false;
+		return a;
+	};
+	if (ray_tracing || info.uses_dma || bindings.gds.buffer || bindings.shared_memory.buffer ||
+	    !bindings.bindless_heaps.empty() || !bindings.bindless_patches.empty() ||
+	    bindings.buffer_sources.size() != info.buffers.size() || bindings.images.size() < info.images.size()) {
+		return unjudgeable();
+	}
+	for (size_t i = 0; i < info.buffers.size(); i++) {
+		const auto& b = info.buffers[i];
+		if (b.table_read || b.indirect_root != ShaderRecompiler::IR::BufferResource::NoIndirectBuffer ||
+		    b.image_alias != ShaderRecompiler::IR::BufferResource::NoImageAlias || !b.indirect_resources.empty()) {
+			return unjudgeable();
+		}
+		const auto& src = bindings.buffer_sources[i];
+		if (src.size == 0) {
+			if (src.address != 0) return unjudgeable();
+			continue;
+		}
+		const BarrierSkip::Range r {src.address, src.address + src.size};
+		if (r.end < r.begin) return unjudgeable();
+		if (b.written || b.atomic) a.writes.push_back(r);
+		if (b.read || b.atomic || !b.written) a.reads.push_back(r);
+	}
+	auto& cache = context.GetTextureCache();
+	for (size_t i = 0; i < info.images.size(); i++) {
+		const auto& im = info.images[i];
+		if (im.bindless || im.bindless_address || im.bindless_value) return unjudgeable();
+		const Image* image = cache.TryGetImage(bindings.images[i].image_id);
+		if (image == nullptr || !image->info.data.Valid()) return unjudgeable();
+		const bool write = im.written || im.atomic || im.atomic64;
+		auto       add   = [&](const GuestRange& g) {
+			if (!g.Valid()) return;
+			const BarrierSkip::Range r {g.address, g.address + g.size};
+			(write ? a.writes : a.reads).push_back(r);
+			if (write) a.reads.push_back(r);
+		};
+		add(image->info.data);
+		add(image->info.stencil);
+		add(image->info.metadata.range);
+		if (bindings.images[i].dynamic_class) {
+			const Image* alt = cache.TryGetImage(bindings.images[i].alt_image_id);
+			if (alt != nullptr) {
+				add(alt->info.data);
+				add(alt->info.stencil);
+				add(alt->info.metadata.range);
+			}
+		}
+	}
+	return a;
+}
+
 void RenderExecutor::DispatchDirectRecord(uint64_t submit_id, CommandBuffer& buffer,
                                           const HW::ComputeShaderInfo& cs_regs,
                                           ShaderComputeInputInfo&      input_info,
@@ -2464,6 +2524,11 @@ void RenderExecutor::DispatchDirectRecord(uint64_t submit_id, CommandBuffer& buf
 				// Frame generation's HUD-less image: the UI merge once more without the UI layer (wolverineHudless.h).
 				WolverineHudless::BeforeDispatch(buffer, program.shader_hash, program.info.images, bindings.images,
 				                                 [&] { vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z); });
+			}
+			if (BarrierSkip::Enabled() && !WolverineHudless::Wanted()) {
+				// Right before the recorder takes it: nothing is recorded between the verdict and the dispatch.
+				BarrierSkip::SetNextDispatch(BarrierSkip::JudgeDispatch(
+				    BarrierSkipAccess(m_context, program.info, bindings, pipeline.ray_tracing)));
 			}
 			vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
 		}

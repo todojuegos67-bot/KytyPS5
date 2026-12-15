@@ -131,6 +131,8 @@ public:
 	void EmitGlobalBarrier(std::source_location site = std::source_location::current());
 	// The guest's flush/release/suspend barriers: none with SyncToggle::NoGuestBarriers().
 	void EmitGuestBarrier(std::source_location site = std::source_location::current());
+	// KYTY_BARRIER_SKIP: a CS_PARTIAL_FLUSH the Vulkan layer may hold (barrierSkip.h).
+	void EmitSkippableCsFlush(std::source_location site);
 	// v307: a guest partial flush (CS/VS/PS_PARTIAL_FLUSH) as a barrier whose source is the
 	// stage it waits for, when KYTY_PRECISE_FLUSHES=1 or the sync toggle's mode "precise" is on;
 	// otherwise the global barrier.
