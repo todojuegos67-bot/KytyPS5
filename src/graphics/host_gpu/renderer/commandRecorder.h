@@ -6,6 +6,7 @@
 #include "graphics/host_gpu/renderer/barrierSkip.h"
 #include "graphics/host_gpu/renderer/barrierStats.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/gpuProfile.h"
 #include "graphics/host_gpu/renderer/gpuTiming.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
@@ -84,7 +85,7 @@ public:
 	          uint32_t first_instance) const {
 		GpuTiming::Note(GpuTiming::GapDraw);
 		const bool safe = NextDrawSafe();
-		Run([=](vk::CommandBuffer command) {
+		RunLabeled([=](vk::CommandBuffer command) {
 			SetCommandDrawSafe(safe);
 			command.draw(vertices, instances, first_vertex, first_instance);
 		});
@@ -93,7 +94,7 @@ public:
 	                 uint32_t first_instance) const {
 		GpuTiming::Note(GpuTiming::GapDraw);
 		const bool safe = NextDrawSafe();
-		Run([=](vk::CommandBuffer command) {
+		RunLabeled([=](vk::CommandBuffer command) {
 			SetCommandDrawSafe(safe);
 			command.drawIndexed(indices, instances, first_index, offset, first_instance);
 		});
@@ -102,7 +103,7 @@ public:
 	                  uint32_t stride) const {
 		GpuTiming::Note(GpuTiming::GapDraw);
 		const bool safe = NextDrawSafe();
-		Run([=](vk::CommandBuffer command) {
+		RunLabeled([=](vk::CommandBuffer command) {
 			SetCommandDrawSafe(safe);
 			command.drawIndirect(buffer, offset, count, stride);
 		});
@@ -111,7 +112,7 @@ public:
 	                         uint32_t stride) const {
 		GpuTiming::Note(GpuTiming::GapDraw);
 		const bool safe = NextDrawSafe();
-		Run([=](vk::CommandBuffer command) {
+		RunLabeled([=](vk::CommandBuffer command) {
 			SetCommandDrawSafe(safe);
 			command.drawIndexedIndirect(buffer, offset, count, stride);
 		});
@@ -119,7 +120,7 @@ public:
 	void drawMeshTasksEXT(uint32_t x, uint32_t y, uint32_t z) const {
 		GpuTiming::Note(GpuTiming::GapDraw);
 		const bool safe = NextDrawSafe();
-		Run([=](vk::CommandBuffer command) {
+		RunLabeled([=](vk::CommandBuffer command) {
 			SetCommandDrawSafe(safe);
 			command.drawMeshTasksEXT(x, y, z);
 		});
@@ -128,7 +129,7 @@ public:
 	                              uint32_t stride) const {
 		GpuTiming::Note(GpuTiming::GapDraw);
 		const bool safe = NextDrawSafe();
-		Run([=](vk::CommandBuffer command) {
+		RunLabeled([=](vk::CommandBuffer command) {
 			SetCommandDrawSafe(safe);
 			command.drawMeshTasksIndirectEXT(buffer, offset, count, stride);
 		});
@@ -136,7 +137,7 @@ public:
 	void dispatch(uint32_t x, uint32_t y, uint32_t z, std::source_location site = std::source_location::current()) const {
 		const BarrierSkip::Mark mark = BarrierSkip::TakeNextDispatch(); // KYTY_BARRIER_SKIP
 		InternalWork(GpuTiming::WorkDispatch, GpuTiming::GapDispatch, uint64_t {x} * y * z, site, [&] {
-			Run([=](vk::CommandBuffer command) {
+			RunLabeled([=](vk::CommandBuffer command) {
 				BarrierSkip::SetCommandDispatch(mark);
 				command.dispatch(x, y, z);
 				BarrierSkip::SetCommandDispatch({});
@@ -165,7 +166,7 @@ public:
 	}
 	void dispatchIndirect(vk::Buffer buffer, vk::DeviceSize offset, std::source_location site = std::source_location::current()) const {
 		InternalWork(GpuTiming::WorkDispatch, GpuTiming::GapDispatch, 0, site, [&] {
-			Run([=](vk::CommandBuffer command) { command.dispatchIndirect(buffer, offset); });
+			RunLabeled([=](vk::CommandBuffer command) { command.dispatchIndirect(buffer, offset); });
 		});
 	}
 	void bindIndexBuffer(vk::Buffer buffer, vk::DeviceSize offset, vk::IndexType type) const {
@@ -654,6 +655,21 @@ public:
 	}
 
 private:
+	// A game draw/dispatch: with KYTY_GPU_PROFILE its label (pass, shader) reaches the recording
+	// thread with it (gpuProfile.h). Off: exactly Run.
+	template <typename F>
+	void RunLabeled(F&& fn) const {
+		if (!GpuProfile::Enabled()) {
+			Run(std::forward<F>(fn));
+			return;
+		}
+		const GpuProfile::Label label = GpuProfile::NextLabel();
+		Run([label, fn](vk::CommandBuffer command) {
+			GpuProfile::SetCommandLabel(label);
+			fn(command);
+			GpuProfile::SetCommandLabel({});
+		});
+	}
 	template <typename F>
 	void Run(F&& fn) const {
 		if (!Threaded()) {

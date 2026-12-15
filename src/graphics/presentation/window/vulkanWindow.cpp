@@ -26,6 +26,7 @@
 #include "graphics/host_gpu/renderer/barrierMerge.h"
 #include "graphics/host_gpu/renderer/barrierSink.h"
 #include "graphics/host_gpu/renderer/barrierSkip.h"
+#include "graphics/host_gpu/renderer/gpuProfile.h"
 #include "graphics/host_gpu/renderer/barrierStats.h"
 #include "graphics/host_gpu/renderer/staleHooks.h"
 #include "graphics/host_gpu/renderer/fsr3FrameGen.h"
@@ -680,7 +681,7 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 
 	auto features12 = WindowContext::RequiredVulkan12Features();
 	features12.shaderSharedInt64Atomics = supported_features12.shaderSharedInt64Atomics;
-	if ((Config::ProfilerEnabled() || PassCost::Enabled() || PickShader::Enabled()) && supported_features12.hostQueryReset == VK_TRUE) {
+	if ((Config::ProfilerEnabled() || PassCost::Enabled() || PickShader::Enabled() || GpuProfile::Enabled()) && supported_features12.hostQueryReset == VK_TRUE) {
 		// The host GPU timeline (and KYTY_PASS_COST) resets its timestamp queries from the host.
 		features12.hostQueryReset         = VK_TRUE;
 		graphics.host_query_reset_enabled = true;
@@ -2048,6 +2049,9 @@ void WindowContext::CreateVulkan() {
 	// Before the barrier and stale hooks: frame generation's swapchain copies the driver's own pointers,
 	// so its command buffers stay out of the hooks' per-command-buffer state.
 	Fsr3::FrameGen::Start(graphic_ctx);
+	// KYTY_GPU_PROFILE: the innermost hook layer (the sink and merge wrap it), so it sees what the driver gets.
+	GpuProfile::Install(static_cast<VkDevice>(graphic_ctx.device),
+	                    graphic_ctx.physical_device_properties.limits.timestampPeriod, graphic_ctx.host_query_reset_enabled);
 	if (BarrierSkip::Enabled()) {
 		// KYTY_BARRIER_SKIP: the sink sees each command first (outermost), so a held guest flush and the
 		// dispatch verdicts are read on the call that carries them, before the merge layer coalesces.

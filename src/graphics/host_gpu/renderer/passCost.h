@@ -19,6 +19,8 @@
 
 #include <vulkan/vulkan.hpp>
 
+#include "graphics/host_gpu/renderer/gpuProfile.h"
+
 // KYTY_PASS_COST=1 (off by default; a measuring cmd turns it on): what each pass of the game costs
 // per frame, "[pass-cost]" every 5 s with the top 15 by GPU ms and the top 15 by CPU ms.
 // A pass is the innermost Agc marker (sceAgcDcbPushMarker/PopMarker, PM4 NOP R_PUSH_MARKER, its
@@ -89,7 +91,7 @@ inline uint64_t HashName(const char* s) {
 
 // CpOpPushMarker / CpOpPopMarker (pm4Handlers.cpp).
 inline void PushMarker(const char* name, uint32_t max_chars) {
-	if (!Enabled()) return;
+	if (!Enabled() && !GpuProfile::Enabled()) return; // KYTY_GPU_PROFILE names passes too
 	std::string text(name, strnlen(name, max_chars));
 	const uint64_t key = Detail::HashName(text.c_str());
 	std::lock_guard lock(Detail::g_marker_mutex);
@@ -102,7 +104,7 @@ inline void PushMarker(const char* name, uint32_t max_chars) {
 	Detail::g_markers_seen.fetch_add(1, std::memory_order_relaxed);
 }
 inline void PopMarker() {
-	if (!Enabled()) return;
+	if (!Enabled() && !GpuProfile::Enabled()) return;
 	std::lock_guard lock(Detail::g_marker_mutex);
 	if (!Detail::g_marker_stack.empty()) Detail::g_marker_stack.pop_back();
 	const uint64_t top = Detail::g_marker_stack.empty() ? 0 : Detail::g_marker_stack.back();
@@ -654,6 +656,10 @@ struct CpuScope {
 	const std::atomic<uint64_t>*          frame = nullptr;
 	std::chrono::steady_clock::time_point begin {};
 	CpuScope(const std::atomic<uint64_t>* frames, uint32_t kind, uint64_t hash) {
+		if (GpuProfile::Enabled()) { // KYTY_GPU_PROFILE: the label of what is recorded in this scope
+			GpuProfile::SetNextLabel({Detail::g_marker_top.load(std::memory_order_relaxed),
+			                          (hash & 0x1fffffffffffffffull) | (static_cast<uint64_t>(kind & 3u) << 61u)});
+		}
 		if (!Enabled() || !Meter::Sample()) return;
 		on    = true;
 		key   = Key(kind, hash);
@@ -662,6 +668,7 @@ struct CpuScope {
 		begin = std::chrono::steady_clock::now();
 	}
 	~CpuScope() {
+		if (GpuProfile::Enabled()) GpuProfile::SetNextLabel({});
 		if (!on) return;
 		const auto ns = static_cast<uint64_t>(
 		    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin).count());
