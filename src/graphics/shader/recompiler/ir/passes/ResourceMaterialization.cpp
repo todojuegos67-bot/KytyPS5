@@ -2671,6 +2671,15 @@ constexpr uint32_t                            BdaSrtMissWaitRuns = 600;
 constexpr uint32_t                            BdaSrtRevalidate   = 120;
 } // namespace
 
+// 0 desconocido, 1 hay informe, 2 no hay (KYTY_BDA_SRT apagado solo para siempre).
+std::atomic<uint32_t> g_bda_report {0};
+void SetBdaSrtReport(bool available) {
+	uint32_t expected = 0;
+	if (g_bda_report.compare_exchange_strong(expected, available ? 1u : 2u) && !available) {
+		std::fprintf(stderr, "[bda-srt] sin bufer de informes de SrtVerify: KYTY_BDA_SRT se apaga, sigue la espera\n");
+	}
+}
+
 void NoteBdaSrtMiss(uint64_t shader_hash) {
 	if (!BdaSrtProgram(shader_hash)) {
 		return;
@@ -2777,7 +2786,7 @@ bool BdaSrtResidency(uint64_t shader_hash, uint32_t buffer, uint32_t flat_offset
 		BdaSrtLog(shader_hash);
 		return true;
 	};
-	if (runtime.range_mapped == nullptr) {
+	if (runtime.range_mapped == nullptr || g_bda_report.load(std::memory_order_relaxed) != 1u) {
 		return wait_path();
 	}
 	uint64_t                bound = UINT64_MAX;

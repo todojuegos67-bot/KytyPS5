@@ -66,6 +66,8 @@ struct ResourceSpecialization {
 void NoteComputePipelineFailed(uint64_t shader_hash);
 // KYTY_BDA_SRT: el shader informo una cuenta por encima de la cota (no hizo nada): vuelve la espera.
 void NoteBdaSrtMiss(uint64_t shader_hash);
+// KYTY_BDA_SRT: si existe el bufer de informes de SrtVerify (sin el, se apaga solo: la espera).
+void SetBdaSrtReport(bool available);
 
 // Extracts the descriptor/SRT value graph before resource specialization. The returned plan owns
 // its values and is independent of the translated shader CFG.

@@ -4462,8 +4462,17 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		}
 		const auto report = cache.SrtVerifyReportAddress();
 		verify            = snapshot.srt_verify;
-		if (report == 0) {
-			EXIT_IF(!verify.empty());
+		// KYTY_BDA_SRT: sin informe no hay comprobacion de cotas -> se apaga solo y sigue la espera.
+		// Se decide aqui, en los dispatches de aprendizaje (camino de espera), antes de que haya
+		// ninguna cota: BdaSrtResidency no liga cotas hasta saber que el informe existe.
+		if (ShaderRecompiler::IR::BdaSrtProgram(program.shader_hash)) {
+			ShaderRecompiler::IR::SetBdaSrtReport(report != 0);
+		}
+		if (report == 0 && !verify.empty()) {
+			const bool only_bounds = std::all_of(verify.begin(), verify.end(),
+			                                     [](const auto& entry) { return entry.bound != 0u; });
+			EXIT_IF(!only_bounds); // KYTY_SRT_VERIFY sin informe: como antes
+			verify = {}; // inalcanzable (ver arriba); nunca EXIT por KYTY_BDA_SRT
 		}
 		// KYTY_BDA_SRT: las cotas (SrtVerify::bound) van delante; su numero en los 16 bits altos.
 		const auto bound_pairs = static_cast<uint32_t>(std::count_if(
