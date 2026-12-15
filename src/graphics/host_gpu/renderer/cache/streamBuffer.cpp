@@ -1,3 +1,4 @@
+#include "graphics/guest_gpu/mt/prohibidoGrabar.h" // (PROHIBIDO GRABAR: docs/MH-BUFFERS.md)
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 
 #include "common/assert.h"
@@ -27,6 +28,7 @@
 
 #define VRAM_EMU_OWNER ::VramEmu::kOtro
 #include "local/vram-emu.h" // (VRAM-EMU) cada Buffer apuntado por su uso (Buffer::Buffer, SetNext)
+namespace PGrab = ::Kyty::Libs::Graphics::Mt::Prohibido; // (PROHIBIDO GRABAR)
 
 extern "C" {
 // KYTY_BUFFER_RECLAIM: 1: a retired buffer's memory is freed on a worker thread. Freeing a
@@ -478,6 +480,7 @@ Buffer::~Buffer() {
 }
 
 void FlushBufferReclaimer() {
+	if (PGrab::Necesita(PGrab::Punto::Flush)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	Reclaimer().Flush();
 }
 
@@ -499,12 +502,14 @@ bool Buffer::IsInBounds(uint64_t address, uint64_t size) const noexcept {
 }
 
 void Buffer::Write(uint64_t offset, const void* source, uint64_t size) {
+	if (PGrab::Necesita(PGrab::Punto::Subida)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	EXIT_IF(source == nullptr || m_mapped.empty() || offset > Size() || size > Size() - offset);
 	std::memcpy(m_mapped.data() + offset, source, static_cast<size_t>(size));
 	Flush(offset, size);
 }
 
 void Buffer::Flush(uint64_t offset, uint64_t size) {
+	if (PGrab::Necesita(PGrab::Punto::Flush)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	EXIT_IF(m_mapped.empty() || offset > Size() || size > Size() - offset);
 	if (!IsCoherent() && size != 0) {
 		const auto result =
@@ -544,6 +549,7 @@ void Buffer::CopyFrom(CommandBuffer& command, const Buffer& source, uint64_t sou
                       uint64_t destination_offset, uint64_t size, vk::AccessFlags source_before,
                       vk::AccessFlags destination_before, vk::AccessFlags source_after,
                       vk::AccessFlags destination_after) {
+	if (PGrab::Necesita(PGrab::Punto::Copia)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	if (size == 0 || source_offset > source.Size() || size > source.Size() - source_offset ||
 	    destination_offset > Size() || size > Size() - destination_offset) {
 		EXIT("Buffer: invalid copy range\n");
@@ -582,6 +588,7 @@ void Buffer::CopyFrom(CommandBuffer& command, const Buffer& source, uint64_t sou
 
 void Buffer::CopyInRun(CommandBuffer& command, const Buffer& source, uint64_t source_offset,
                        uint64_t destination_offset, uint64_t size) {
+	if (PGrab::Necesita(PGrab::Punto::Copia)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	if (size == 0 || source_offset > source.Size() || size > source.Size() - source_offset ||
 	    destination_offset > Size() || size > Size() - destination_offset) {
 		EXIT("Buffer: invalid copy range\n");
@@ -598,6 +605,7 @@ void Buffer::CopyInRun(CommandBuffer& command, const Buffer& source, uint64_t so
 }
 
 void Buffer::Fill(uint64_t offset, uint64_t size, uint32_t value) {
+	if (PGrab::Necesita(PGrab::Punto::Limpieza)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	if (((offset | size) & 3u) != 0) {
 		EXIT("Buffer: fill range must be dword aligned\n");
 	}
@@ -620,6 +628,7 @@ void Buffer::Fill(uint64_t offset, uint64_t size, uint32_t value) {
 }
 
 void Buffer::MakeResident(uint64_t offset, uint64_t size) {
+	if (PGrab::Necesita(PGrab::Punto::Otro)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	if (!m_sparse || size == 0 || offset >= m_size) return;
 	auto&          sparse = *m_sparse;
 	const uint64_t first  = offset / sparse.page_size;
@@ -706,6 +715,7 @@ bool StreamBuffer::NormalizeReservation(bool coherent, uint64_t atom, uint64_t& 
 
 std::pair<uint8_t*, uint64_t> StreamBuffer::Map(uint64_t size, uint64_t alignment,
                                                 bool allow_wait) {
+	if (PGrab::Necesita(PGrab::Punto::Subida)) return std::pair<uint8_t*, uint64_t> {nullptr, 0}; // (PROHIBIDO GRABAR: antes de tocar estado)
 	if (Mapped().empty()) {
 		return {nullptr, 0};
 	}
@@ -751,6 +761,7 @@ std::pair<uint8_t*, uint64_t> StreamBuffer::Map(uint64_t size, uint64_t alignmen
 }
 
 void StreamBuffer::Commit() {
+	if (PGrab::Necesita(PGrab::Punto::Subida)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	if (Usage() != MemoryUsage::Download && m_mapped_size != 0) {
 		Flush(m_offset, m_mapped_size);
 	}
@@ -770,12 +781,14 @@ void StreamBuffer::Commit() {
 }
 
 void StreamBuffer::ResolvePendingTicks(uint64_t pending, uint64_t tick) noexcept {
+	if (PGrab::Necesita(PGrab::Punto::Otro)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	for (auto* watches: {&m_current_watches, &m_previous_watches})
 		for (auto& watch: *watches)
 			if (watch.tick == pending) watch.tick = tick;
 }
 
 uint64_t StreamBuffer::Copy(const void* source, uint64_t size, uint64_t alignment) {
+	if (PGrab::Necesita(PGrab::Punto::Subida)) return 0; // (PROHIBIDO GRABAR: antes de tocar estado)
 	EXIT_IF(source == nullptr);
 	const auto [data, offset] = Map(size, alignment);
 	EXIT_IF(data == nullptr);
@@ -796,6 +809,7 @@ bool StreamBuffer::WaitPendingOperations(const std::vector<Watch>& watches,
                                          std::optional<size_t>     invalidation_mark,
                                          uint64_t requested_upper_bound, bool allow_wait,
                                          size_t& wait_cursor, uint64_t& wait_bound) {
+	if (PGrab::Necesita(PGrab::Punto::Otro)) return false; // (PROHIBIDO GRABAR: antes de tocar estado)
 	if (!invalidation_mark.has_value()) {
 		return true;
 	}

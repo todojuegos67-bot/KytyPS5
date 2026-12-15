@@ -1,3 +1,4 @@
+#include "graphics/guest_gpu/mt/prohibidoGrabar.h" // (PROHIBIDO GRABAR: docs/MH-BUFFERS.md)
 #include "local/acb-diag.h" // (acb-diag, KYTY_ACB_DIAG: solo medida)
 #include "local/par-render.h" // (par-efectos 2)
 #include "local/obtain-rapido.h"
@@ -153,6 +154,7 @@ uint64_t g_bufvram_evicted = 0, g_bufvram_evicted_bytes = 0, g_bufvram_dirty = 0
 #include "local/mundo-retiro.h" // (mundo-retiro: KYTY_MUNDO_RETIRO)
 #include "local/redundancia.h" // (redundancia, KYTY_REDUNDANCIA: censo)
 #include "local/prot-crece.h"  // (mundo-retiro: paginas vigiladas y ms de fallos en su linea)
+namespace PGrab = ::Kyty::Libs::Graphics::Mt::Prohibido; // (PROHIBIDO GRABAR)
 
 namespace Libs::Graphics {
 
@@ -206,6 +208,7 @@ struct NativeBufferDownloadScope {
 
 void BufferCache::WriteDataBuffer(Buffer& buffer, uint64_t address, const void* source,
                                   uint64_t size) {
+	if (PGrab::Necesita(PGrab::Punto::Subida)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	auto* bytes = static_cast<const uint8_t*>(source);
 	while (size != 0) {
 		const auto chunk  = std::min(size, m_staging_buffer.Size());
@@ -278,6 +281,7 @@ static bool GuestReadbacksEnabled() {
 
 std::shared_ptr<BufferCache::GuestReadback> BufferCache::BeginGuestReadback(
     uint64_t address, uint64_t size, bool* completed) {
+	if (PGrab::Necesita(PGrab::Punto::Copia)) return nullptr; // (PROHIBIDO GRABAR: antes de tocar estado)
 	if (completed) *completed = false;
 	constexpr uint64_t WindowSize = 512 * 1024;
 	constexpr uint64_t Capacity = 2 * WindowSize;
@@ -1074,6 +1078,7 @@ void BufferCache::DrainGuestReadback(uint64_t address, uint64_t size, bool gpu_r
 }
 
 void BufferCache::FinishGuestReadback(size_t slot, bool detach) {
+	if (PGrab::Necesita(PGrab::Punto::Flush)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	auto request = m_guest_readbacks[slot];
 	if (!request) return;
 	MoveWrittenObtainEpoch();
@@ -1377,6 +1382,7 @@ uint64_t BufferCache::NativeWriteBackAll(uint64_t* bytes) {
 }
 
 void BufferCache::ScheduleCopyFeedback(uint64_t vaddr, uint64_t size) {
+	if (PGrab::Necesita(PGrab::Punto::Copia)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	if (kyty_local_copy_feedback_mode.load(std::memory_order_relaxed) == 0) return;
 	if (auto* spec = Spec::Current()) return void(spec->feedbacks.push_back({vaddr, vaddr + size})); // (at its commit)
 	const auto mapping_epoch = m_resources ? m_resources->MappingEpoch() : 0;
@@ -1554,6 +1560,7 @@ bool BufferCache::VerifyEagerFeedback(const EagerFeedback& entry) {
 }
 
 void BufferCache::FlushFeedbackBatch(CommandBuffer& command) {
+	if (PGrab::Necesita(PGrab::Punto::Copia)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	if (m_feedback_batch.empty()) return;
 	const auto native = command.Handle();
 	// As Buffer::CopyFrom's barriers, once for the batch: what wrote the sources (and the host's reads of the slots)
@@ -1959,6 +1966,7 @@ void BufferCache::WriteBackGpuOwned(uint64_t address, const uint8_t* data, uint6
 }
 
 void BufferCache::DownloadBufferMemory(std::span<const DownloadCopy> copies) {
+	if (PGrab::Necesita(PGrab::Punto::Copia)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	NativeBufferDownloadScope native_download_scope;
 	std::vector<DownloadCopy> batch;
 	batch.reserve(copies.size());
@@ -2072,6 +2080,7 @@ void BufferCache::DownloadBufferMemory(std::span<const DownloadCopy> copies) {
 }
 
 bool BufferCache::TryReportLodStatsOnGpu(uint64_t address, bool reset) {
+	if (PGrab::Necesita(PGrab::Punto::Barrera)) return false; // (PROHIBIDO GRABAR: antes de tocar estado)
     constexpr uint64_t ReportSize = 0x840;
     if (address % 4 || !m_resources || !m_resources->IsMapped(address, ReportSize) ||
         !LibKernel::Memory::IsUniqueGuestBackingRange(address, ReportSize) ||
@@ -2140,6 +2149,7 @@ bool BufferCache::TryReportLodStatsOnGpu(uint64_t address, bool reset) {
 }
 
 void BufferCache::ReportLodStats(void* dst, uint32_t size, bool reset) {
+	if (PGrab::Necesita(PGrab::Punto::Barrera)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	// Pack the 64-byte completion header and 256 eight-byte LOD counters.
 	// The command processor keeps other packet layouts on the existing path.
 	EXIT_IF(dst == nullptr || size != 0x840);
@@ -3521,6 +3531,7 @@ void BufferCache::FrameNativo2Native6() {
 // covers and zero past it, as before, never a freed buffer's; native records and table sets made before are made again
 // before their next use (their generation: NativeXprValidate, NativeXprDraw, TableValidateSet).
 void BufferCache::GrowBdaTable(uint64_t entries) {
+	if (PGrab::Necesita(PGrab::Punto::Copia)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	if (!m_bda_zeroed) WriteBdaEntries(0, 0, nullptr);
 	auto*    old   = GetBdaPageTableBuffer();
 	uint64_t bytes = old->Size();
@@ -3969,6 +3980,7 @@ void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 // 4 MiB into memory GPU work had written, each read back first on the GPU thread (~200 us of its time: the copy and the
 // wait for it) for bytes the memmove then overwrote.
 void BufferCache::InvalidateMemoryForWrite(uint64_t vaddr, uint64_t size) {
+	if (PGrab::Necesita(PGrab::Punto::Otro)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	if (!GuestRange {vaddr, size}.Valid()) {
 		EXIT("BufferCache: invalid memory-invalidation range\n");
 	}
@@ -4107,6 +4119,7 @@ void BufferCache::DeleteUnmappedBuffers(uint64_t vaddr, uint64_t size) {
 // the bytes freed. Its unmapped bytes are nobody's: their GPU-owned ones were read back when unmapped (InvalidateMemory),
 // and a buffer with some there left is kept as it is.
 void BufferCache::SplitUnmappedBuffers(uint64_t vaddr, uint64_t size) {
+	if (PGrab::Necesita(PGrab::Punto::Copia)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	if (m_resources == nullptr || size == 0 || UINT64_MAX - vaddr < size) return;
 	const auto            end = vaddr + size;
 	std::vector<BufferId> candidates;
@@ -4177,6 +4190,7 @@ void BufferCache::SplitUnmappedBuffers(uint64_t vaddr, uint64_t size) {
 }
 
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
+	if (PGrab::Necesita(PGrab::Punto::Copia)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	if (!GuestGpu::IsGpuThread() && CommandScheduler::InDeferredOperation()) {
 		EXIT("unsupported buffer readback from an asynchronous GPU completion, "
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
@@ -4377,6 +4391,7 @@ uint32_t BufferCache::PrefetchGuestRead(uint64_t vaddr, uint64_t size, int64_t l
 
 // (E2) GPU thread.
 void BufferCache::PrefetchMarca(uint64_t marca, bool flush) {
+	if (PGrab::Necesita(PGrab::Punto::Flush)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	if (marca == 0) return;
 	if (flush && m_scheduler.Active()) m_scheduler.Flush();
 	{
@@ -4608,6 +4623,12 @@ BufferId BufferCache::RegisteredBufferShared(uint64_t vaddr, uint64_t size) {
 }
 
 BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
+	// (PROHIBIDO GRABAR) Consulta pura: solo el acierto sin efectos de LookupBufferMh; crear/registrar/unir -> Necesita.
+	if (PGrab::Activo()) {
+		MhHit hit;
+		if (LookupBufferMh(vaddr, size, hit)) return hit.id;
+		if (PGrab::Necesita(PGrab::Punto::Copia)) return BufferId {};
+	}
 	auto* const spec = Spec::Current();
 	// Registration changes still drain separately before retiring an owner. (Not a speculation's: its work reads the
 	// buffer on the GPU, after its commit.)
@@ -4883,6 +4904,7 @@ BufferCache::OverlapResult BufferCache::ResolveOverlaps(uint64_t vaddr, uint64_t
 }
 
 void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumulate_stream_score) {
+	if (PGrab::Necesita(PGrab::Punto::Copia)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	auto& new_buffer = m_slot_buffers[new_id];
 	auto& overlap    = m_slot_buffers[overlap_id];
 	if (accumulate_stream_score) {
@@ -4900,6 +4922,7 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
 }
 
 BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
+	if (PGrab::Necesita(PGrab::Punto::Copia)) return BufferId {}; // (PROHIBIDO GRABAR: antes de tocar estado)
 	const Envio1::Scope envio1_miss(Envio1::BufMiss); // (envio1: registration and merge)
 	EXIT_IF(m_scheduler.Current().IsInvalid());
 	const auto end = (vaddr + size + CACHING_PAGESIZE - 1) & ~(CACHING_PAGESIZE - 1);
@@ -4924,6 +4947,14 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 
 bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
                                     bool is_texel_buffer, bool known_cpu_clean) {
+	// (PROHIBIDO GRABAR) Consulta pura, antes del sello (MhSello) y de toda subida: limpio y sin imagen -> nada que hacer
+	// (lo mismo que devolveria); si no, Necesita y salida sin efectos. Limpio = known_cpu_clean o los sellos §13 (solo
+	// cargas atomicas; IsRegionCpuModified no vale: HotLazy cambia estado).
+	if (PGrab::Activo()) {
+		uint64_t sello = 0;
+		if (!is_written && !is_texel_buffer && (known_cpu_clean || (size != 0 && MhRangeClean(vaddr, size, sello, false)))) return false;
+		if (PGrab::Necesita(PGrab::Punto::Subida)) return false;
+	}
 	// (§13, mh-buffers) Al salir, el render sella las paginas que han quedado limpias y protegidas. Apagado: nada.
 	struct MhSello {
 		BufferCache& bc;
@@ -4971,6 +5002,7 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 
 // The CPU-dirty pages of a mapped range copied into the buffer (the written ones then GPU-owned).
 void BufferCache::UploadDirtyRanges(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written) {
+	if (PGrab::Necesita(PGrab::Punto::Subida)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	const Envio1::Scope envio1_dirty(Envio1::Dirty); // (envio1)
 	// (censo-coh) Apagado: una carga relajada. Encendido: ns del hilo de render por etiqueta y el tick de esta subida.
 	const bool            censo = ::CensoCoh::On();
@@ -5118,6 +5150,7 @@ void ReplayIndirectCopies(std::span<const LocalVulkanRecording::Segment> segment
 // The closing upload prologue's copies (UploadDirtyRanges), from a list in the table ring, as one command recorded in
 // order with the prologue's other commands (the recording worker replays it).
 void BufferCache::FlushPrologueCopies(vk::CommandBuffer command) {
+	if (PGrab::Necesita(PGrab::Punto::Copia)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	if (m_prologue_copies.empty()) return;
 	const auto bytes          = m_prologue_copies.size() * sizeof(VkCopyMemoryIndirectCommandNV);
 	auto [mapped, offset]     = m_table_upload.Map(bytes, 16);
@@ -5232,6 +5265,7 @@ static void ReadUploadSourceDynamic(uint8_t* destination, uint64_t address, uint
 
 vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> copies,
                                      uint64_t total_size, const Buffer** ring_used) {
+	if (PGrab::Necesita(PGrab::Punto::Subida)) return vk::Buffer {}; // (PROHIBIDO GRABAR: antes de tocar estado)
 	if (copies.empty()) {
 		return nullptr;
 	}
@@ -5409,6 +5443,7 @@ void BufferCache::FrameNativo2Pump() {
 }
 
 void BufferCache::EnsureBdaReadable(std::span<const GuestRange> ranges) {
+	if (PGrab::Necesita(PGrab::Punto::Subida)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	constexpr uint64_t HeadBytes = uint64_t {64} << 10u;
 	// (v18d) Fuera del hilo de la GPU, solo con las entradas BDA al dia (frame-nativo2.h BdaReady).
 	const bool         gpu_thread = !AsyncUpload::t_worker && !CommandScheduler::InDeferredOperation() &&
@@ -6307,6 +6342,7 @@ void BufferCache::PolicyBdaReadSlow(uint64_t vaddr, uint64_t size) const {
 }
 
 void BufferCache::EnsureBufferContents(uint64_t vaddr, uint64_t size) {
+	if (PGrab::Necesita(PGrab::Punto::Subida)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	PolicyBeforeUse(vaddr, size, false); // (policy1)
 	if (auto* spec = Spec::Current()) {
 		// Made current when the speculative translation is committed (an earlier segment's guest memory writes
@@ -6474,6 +6510,7 @@ static void MallaDiscard(GraphicContext* g, void* opaque) {
 // (F5 pase 2, sombras nativas) Solo MALLA-NATIVA: el VkBuffer del bloque de malla que contiene [vaddr, vaddr + size)
 // y su desplazamiento, por el mismo Lookup que ObtainBuffer; {nullptr, 0} si no lo hay ahora (sin camino normal).
 std::pair<Buffer*, uint64_t> BufferCache::ObtainMallaNativa(uint64_t vaddr, uint64_t size) {
+	if (PGrab::Necesita(PGrab::Punto::Subida)) return std::pair<Buffer*, uint64_t> {nullptr, 0}; // (PROHIBIDO GRABAR: antes de tocar estado)
 	if (!MallaNativa::On()) return {nullptr, 0};
 	if (Spec::Current() != nullptr || CommandScheduler::ThreadRecorder() != nullptr) return {nullptr, 0};
 	if (!MallaNativa::Get().backend.load(std::memory_order_acquire)) return {nullptr, 0}; // (aun sin preparar: ObtainBuffer lo hace)
@@ -6508,6 +6545,14 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainMallaNativa(uint64_t vaddr, uint
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t size,
                                                        bool is_written, bool is_texel_buffer,
                                                        BufferId id) {
+	// (PROHIBIDO GRABAR) Consulta pura antes de cualquier efecto (censos, LRU, subidas, protecciones, MarkGpuWritten):
+	// solo un acierto limpio de lectura (LookupBufferMh: sello == epoca + 1, sin lectura de vuelta). Lo demas -> Necesita.
+	if (PGrab::Activo()) {
+		MhHit hit;
+		if (!is_written && !is_texel_buffer && id == BufferId {} && LookupBufferMh(vaddr, size, hit))
+			return {hit.buffer, hit.offset};
+		if (PGrab::Necesita(PGrab::Punto::Subida)) return {nullptr, 0};
+	}
 	const ObtainRapido::Muestra obtain_rapido_muestra; // (obtain-rapido: medida 1/64)
 	const FrameNativo2::ObtainTimer fn2_obtain_timer; // (FRAME-NATIVO2 v13, =6: coste por uso; nada con otros modos)
 	if (::CensoCoh::On()) ::CensoCoh::Add(vaddr, ::CensoCoh::UsoVs, 1); // (censo-coh)
@@ -6807,6 +6852,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 // GPU-owned: SynchronizeBuffer would return at once, the Add would add nothing).
 bool BufferCache::Trad1RenoteWritten(BufferId id, const Buffer* expect, uint64_t vaddr, uint64_t size,
                                      uint64_t registration, uint64_t coverage) {
+	if (PGrab::Necesita(PGrab::Punto::Otro)) return false; // (PROHIBIDO GRABAR: antes de tocar estado)
 	if (Spec::Current() != nullptr || size == 0) return false;
 	PolicyBeforeUse(vaddr, size, true); // (policy1)
 	DrainGuestReadback(vaddr, size, false, true);
@@ -7068,6 +7114,7 @@ std::pair<Buffer*, uint64_t> Tiron7Import(GraphicContext& graphics, CommandSched
 } // namespace
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, uint64_t size, bool* refillable) {
+	if (PGrab::Necesita(PGrab::Punto::Subida)) return std::pair<Buffer*, uint64_t> {nullptr, 0}; // (PROHIBIDO GRABAR: antes de tocar estado)
 	PolicyBeforeUse(vaddr, size, false); // (policy1)
 	using Clock = std::chrono::steady_clock;
 	Clock::time_point marks[4] {Clock::now()};
@@ -7300,6 +7347,7 @@ bool BufferCache::RefillImageStaging(const Buffer& ring, uint64_t offset, uint64
 
 std::pair<Buffer*, uint64_t> BufferCache::StageImagePieces(const std::vector<StagingPiece>& pieces,
                                                            uint64_t total, const char** why) {
+	if (PGrab::Necesita(PGrab::Punto::Subida)) return std::pair<Buffer*, uint64_t> {nullptr, 0}; // (PROHIBIDO GRABAR: antes de tocar estado)
 	static std::atomic<uint32_t> reports {0};
 	const auto refuse = [&](const char* reason, uint64_t vaddr, uint64_t size, const Buffer* owner) {
 		if (why != nullptr) *why = reason;
@@ -7386,6 +7434,7 @@ std::pair<Buffer*, uint64_t> BufferCache::StageImagePieces(const std::vector<Sta
 }
 
 void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds) {
+	if (PGrab::Necesita(PGrab::Punto::Limpieza)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	if ((vaddr & 3u) != 0 || size == 0 || (size & 3u) != 0 || size > UINT64_MAX - vaddr) {
 		EXIT("BufferCache: fill range must be dword aligned\n");
 	}
@@ -7420,6 +7469,7 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 
 void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
                              bool src_gds) {
+	if (PGrab::Necesita(PGrab::Punto::Copia)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	const bool dst_memory = !dst_gds;
 	const bool src_memory = !src_gds;
 	if ((dst_memory && dst_vaddr == 0) || (src_memory && src_vaddr == 0) || size == 0 ||
@@ -7492,6 +7542,7 @@ CopiaLinealStats g_copia_lineal;
 } // namespace
 
 void BufferCache::CopyLinear(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size) {
+	if (PGrab::Necesita(PGrab::Punto::Copia)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	using Clock   = std::chrono::steady_clock;
 	auto&      st = g_copia_lineal;
 	const auto t0 = Clock::now();
@@ -7614,6 +7665,7 @@ static void DrainCopyDestination(uint64_t vaddr, uint64_t size) {
 }
 
 void BufferCache::CopyGuestMemory(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size) {
+	if (PGrab::Necesita(PGrab::Punto::Copia)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	// The game's linear copies mostly rewrite what the destination already holds (95% of the bytes in the fixed
 	// scene): only the destination pages whose bytes differ are written, so the others stay clean (no upload of their
 	// bytes to the GPU again). A run of them with a write-protected page (uploaded since it was last written) is marked
@@ -8247,6 +8299,7 @@ void BufferCache::NativoDupPass() {
 }
 
 void BufferCache::BufRamPass(uint64_t tick) {
+	if (PGrab::Necesita(PGrab::Punto::Copia)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	const Par2::Immediate par2_now; // (par2 fase 2: drena la LRU diferida; aqui dentro todo al momento)
 	// (VG-AB, 11-25) 5 s -> 30 s: log 102943 migro 616 MiB en 30 s y volvieron ~540 (en RAM 73 MiB a los 60 s; el
 	// recolector borro 582 MiB vs 154 sin el grupo) y [buf-vram] daba "sin usar >30 s" 0 MiB: eran bufferes en uso.
@@ -8444,6 +8497,7 @@ void BufferCache::EraseRetired() {
 }
 
 bool BufferCache::MoveSpilledBufferBack() {
+	if (PGrab::Necesita(PGrab::Punto::Copia)) return false; // (PROHIBIDO GRABAR: antes de tocar estado)
 	const Par2::Immediate par2_now; // (par2 fase 2: drena la LRU diferida; aqui dentro todo al momento)
 	// What a buffer moved back leaves of the budget: VMA's largest new block and the next frames' allocations. (A game
 	// buffer in system memory is read over the bus every frame: 28 fps where there were 60 on a 16 GB GPU, until a
@@ -8509,6 +8563,7 @@ bool BufferCache::MoveSpilledBufferBack() {
 // worker thread ends the pass: VMA frees their memory then and the blocks left empty (a driver call each, up to 18 ms on
 // the GPU thread).
 void BufferCache::Defragment(uint64_t tick) {
+	if (PGrab::Necesita(PGrab::Punto::Copia)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	constexpr uint64_t PassBytes = uint64_t {32} << 20u;
 	// (BUF-VRAM) 64 MiB free start a compaction (256 before: the ~210 MiB free between compactions stayed).
 	// (VRAM-EMU, KYTY_EMU_POOL_MINFREE_MB, por defecto 32; =64 como antes) Log 20261125-202747: tras cada compactacion
@@ -8712,6 +8767,7 @@ void BufferCache::EndDefragmentation() {
 }
 
 void BufferCache::RunGarbageCollector(bool collect) {
+	if (PGrab::Necesita(PGrab::Punto::Otro)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	const Par2::Immediate par2_now; // (par2 fase 2: drena la LRU diferida; aqui dentro todo al momento)
 	ReleaseOverflowStaging(); // (sync-pronto)
 	Rascar1::AnotarFotograma(); // (rascar1: KYTY_SELLO_BDA, el ms de este fotograma para los sellos de uso BDA)
@@ -9088,6 +9144,7 @@ bool BufferCache::TakeRegistrationSpans(std::vector<GuestRange>& spans) {
 }
 
 void BufferCache::SynchronizeRegionRequest(SyncRegionRequest& request) {
+	if (PGrab::Necesita(PGrab::Punto::Subida)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	SlowLog::Scope slow([&](double ms) {
 		std::printf("SLOW SynchronizeRegionRequest %.1f ms addr=0x%llx size=0x%llx\n", ms,
 		            static_cast<unsigned long long>(request.address), static_cast<unsigned long long>(request.size));
@@ -9246,6 +9303,7 @@ bool BufferCache::ApplySyncChanges() {
 }
 
 void BufferCache::SynchronizeBuffersInRange(uint64_t vaddr, uint64_t size) {
+	if (PGrab::Necesita(PGrab::Punto::Subida)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	DrainGuestReadback(vaddr, size, true);
 	if (!m_sync_buffers_valid && !m_sync_changes_lost && ApplySyncChanges()) {
 		m_sync_changes.clear();

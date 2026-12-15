@@ -88,3 +88,55 @@ Resultado: 0 errores y TSan sin avisos. Con -O2 hizo 347 M lecturas con 0 errore
 §13 (sellos): 2 hilos del juego escribiendo, el render subiendo y sellando, 6 lectores; 3 semillas × 2 s: 0 aciertos
 sobre páginas sucias (≈4,8 M aciertos de ≈21 M búsquedas, ≈15 M escrituras). Control que no mira la época: 3,4 M
 aciertos sobre páginas sucias (detectado). TSan limpio.
+
+## Prohibido grabar (rama `pg3`, API `mt/prohibidoGrabar.h`, docs/DISENO-MULTIHILO.md §24)
+
+Durante la prevalidación de un segmento (un `Mt::Prohibido::Ambito` abierto en el hilo), todo punto de
+`bufferCache.cpp` y `streamBuffer.cpp` que grabaría en el primario (subida, copia, barrera, Flush, limpieza, espera o
+cambio del planificador) comprueba lo PRIMERO del cuerpo, antes de cualquier efecto (censos, LRU, protecciones, sellos,
+épocas, cursores del anillo, registro): `if (PGrab::Necesita(Punto)) return <neutro>;`. El llamante mira
+`Ambito::necesita()` y manda el segmento entero a serie.
+
+Consultas puras (con el modo activo no cambian nada; si hace falta grabar, `Necesita` y salida neutra):
+- `ObtainBuffer`: solo un acierto de lectura limpio de `LookupBufferMh` (sin escritura ni texel ni id dado) devuelve
+  `{buffer, offset}`; lo demás `Necesita(Subida)` → `{nullptr, 0}` (sin MarkGpuWritten, sin LRU, sin subidas).
+- `FindBuffer`: acierto de `LookupBufferMh` → su id; si crearía, registraría o uniría: `Necesita(Copia)` → `BufferId {}`.
+- `SynchronizeBuffer`: lectura sin texel y limpia (`known_cpu_clean` o sellos §13 con cargas atómicas; no
+  `IsRegionCpuModified`, cuyo HotLazy cambia estado) → `false` sin sellar; lo demás `Necesita(Subida)` → `false`.
+  (Única huella de una consulta pura: la ranura EBR de `ReadSection` y los contadores de estadística de BcMh.)
+
+Inventario (49 sitios; `tests/ProhibidoGrabarBuffersCheck.py` comprueba que la comprobación es la primera sentencia):
+
+| Archivo | Sitio | Punto | Salida |
+|---|---|---|---|
+| bufferCache | ObtainBuffer, FindBuffer, SynchronizeBuffer | Subida / Copia / Subida | consulta pura (arriba) |
+| bufferCache | CreateBuffer, JoinOverlap (uniones), SplitUnmappedBuffers | Copia | `BufferId {}` / nada |
+| bufferCache | UploadDirtyRanges, UploadCopies, WriteDataBuffer, ObtainMallaNativa, ObtainBufferForImage, StageImagePieces, EnsureBdaReadable, EnsureBufferContents, SynchronizeRegionRequest, SynchronizeBuffersInRange | Subida | nada / `{nullptr, 0}` / `vk::Buffer {}` |
+| bufferCache | BeginGuestReadback, DownloadBufferMemory, ReadMemory (lecturas de vuelta) | Copia | `nullptr` / nada |
+| bufferCache | FinishGuestReadback, PrefetchMarca (Flush del planificador, bufferCache.cpp:527/579/1104) | Flush | nada |
+| bufferCache | TryReportLodStatsOnGpu, ReportLodStats (EndRendering + barreras + Finish) | Barrera | `false` / nada |
+| bufferCache | GrowBdaTable, FillBuffer (Limpieza), CopyBuffer, CopyLinear, CopyGuestMemory, ScheduleCopyFeedback | Copia | nada |
+| bufferCache | Defragment, BufRamPass, MoveSpilledBufferBack (desfragmentación) | Copia | nada / `false` |
+| bufferCache | Trad1RenoteWritten (MarkGpuWritten), InvalidateMemoryForWrite, RunGarbageCollector | Otro | `false` / nada |
+| bufferCache | FlushFeedbackBatch, FlushPrologueCopies (ganchos del envío) | Copia | nada |
+| streamBuffer | StreamBuffer::Map, Commit, Copy (cursores del anillo, vigilancias) | Subida | `{nullptr, 0}` / nada / `0` |
+| streamBuffer | WaitPendingOperations, ResolvePendingTicks | Otro | `false` / nada |
+| streamBuffer | Buffer::Write, Flush, FlushBufferReclaimer | Subida / Flush | nada |
+| streamBuffer | Buffer::CopyFrom, CopyInRun, Fill, MakeResident | Copia / Limpieza / Otro | nada |
+
+Cubiertas sin comprobación propia (motivo en el script): constructor de BufferCache, WriteBufferReport (diagnóstico),
+PrefetchHelperRun (su hilo, sin Ambito), `Buffer::~Buffer`, `BufferReclaimer::Flush` (la llama FlushBufferReclaimer).
+
+Con KYTY_MT=0 nadie abre un Ambito: `Necesita`/`Activo` leen un `thread_local` falso y devuelven false; el resto del
+código es byte a byte el de antes (el script lo reconstruye quitando solo lo añadido: igual a `origin/pg-api`).
+
+Pruebas (15/12, gcc 13):
+- `tests/ProhibidoGrabarBuffersCheck.py . origin/pg-api`: 49 sitios con la comprobación como primera sentencia, 0
+  funciones que graben sin comprobación ni motivo; reconstrucción == base; 4 controles detectados (sin comprobación,
+  comprobación tras un efecto, grabación nueva sin comprobación, reconstrucción con un cambio de más).
+- `tests/ProhibidoGrabarBuffersSim.cpp` (doble con la API real; páginas, sellos, épocas, registro, LRU, anillo y
+  comandos): 9 M pasos (3 semillas × 8 hilos a la vez), 2,8 M avisos y 121 000 consultas puras con el modo activo:
+  0 cambios de estado, 0 comandos; modo apagado == referencia sin comprobaciones en los 9 M pasos; contadores de la
+  API >= avisos. Control: cada uno de los 39 sitios del doble sin su comprobación, 39 de 39 detectados. TSan
+  (2 × 8 hilos): 0 avisos.
+  `g++ -std=c++20 -O2 -pthread -I src tests/ProhibidoGrabarBuffersSim.cpp -o /tmp/pgsim && /tmp/pgsim 3000000 3 8`
