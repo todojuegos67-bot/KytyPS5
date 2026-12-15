@@ -35,6 +35,10 @@
 
 namespace Libs::Graphics {
 
+// (mt paso 5b.2b) Modo traductor: la consulta de formatos va a la tabla sin cerrojo; si falta, se anota (corte).
+static thread_local bool t_mt_formatos      = false;
+static thread_local bool t_mt_falta_formato = false;
+
 [[noreturn]] void DepthFatal(const char* format, ...) {
 	std::fputs("Depth target fatal: ", stderr);
 	va_list args;
@@ -87,6 +91,16 @@ bool UsesStencilOpValue(uint8_t fail, uint8_t pass, uint8_t depth_fail) {
 	const auto required_samples = vulkan_sample_count(samples);
 	const auto supports         = [&](vk::Format format) {
 		vk::ImageFormatProperties properties {};
+		if (t_mt_formatos && format != vk::Format::eUndefined) { // (mt paso 5b.2b: traductor, sin cerrojo)
+			vk::Result result = vk::Result::eSuccess;
+			if (!graphics.TryGetImageFormatPropertiesMt(format, vk::ImageType::e2D, vk::ImageTiling::eOptimal,
+			                                            DepthTargetImageUsage(), vk::ImageCreateFlags {}, result,
+			                                            &properties)) {
+				t_mt_falta_formato = true; // (se da por bueno para no parar; el traductor corta)
+				return true;
+			}
+			return result == vk::Result::eSuccess && static_cast<bool>(properties.sampleCounts & required_samples);
+		}
 		return format != vk::Format::eUndefined &&
 		       graphics.GetImageFormatProperties(
 		           format, vk::ImageType::e2D, vk::ImageTiling::eOptimal, DepthTargetImageUsage(),
@@ -233,7 +247,7 @@ TextureCache::ImageDesc MakeDepthTargetDesc(const GraphicContext& graphics,
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-bool DecodificaRenderDepthTarget(const GraphicContext& graphics, const HW::Context& hw, RenderDepthInfo& r) {
+static bool DecodificaImpl(const GraphicContext& graphics, const HW::Context& hw, RenderDepthInfo& r) {
 	const auto& z           = hw.GetDepthRenderTarget();
 	const auto& rc          = hw.GetRenderControl();
 	const auto& dc          = hw.GetDepthControl();
@@ -338,6 +352,37 @@ bool DecodificaRenderDepthTarget(const GraphicContext& graphics, const HW::Conte
 		}
 	}
 	return true;
+}
+
+bool DecodificaRenderDepthTarget(const GraphicContext& graphics, const HW::Context& hw, RenderDepthInfo& r) {
+	t_mt_formatos = false; // (camino de siempre: GetImageFormatProperties)
+	return DecodificaImpl(graphics, hw, r);
+}
+
+bool DecodificaRenderDepthTargetMt(const GraphicContext& graphics, const HW::Context& hw, RenderDepthInfo& r, bool& corte) {
+	// Antes de decodificar: todos los formatos que podria preguntar tienen que estar publicados (si faltara uno a mitad,
+	// la decodificacion seguiria con un dato supuesto y podria parar donde el camino de siempre no para).
+	corte = false;
+	if (const auto* policy = FindDepthFormatPolicy(hw.GetDepthRenderTarget().z_info.format); policy != nullptr) {
+		const auto hay_formato = [&](vk::Format f) {
+			vk::Result result = vk::Result::eSuccess;
+			return f == vk::Format::eUndefined ||
+			       graphics.TryGetImageFormatPropertiesMt(f, vk::ImageType::e2D, vk::ImageTiling::eOptimal,
+			                                              DepthTargetImageUsage(), vk::ImageCreateFlags {}, result, nullptr);
+		};
+		bool todos = hay_formato(policy->depth_attachment_format);
+		for (const auto f: policy->stencil_attachment_formats) todos = todos && hay_formato(f);
+		if (!todos) {
+			corte = true;
+			return false;
+		}
+	}
+	t_mt_formatos      = true;
+	t_mt_falta_formato = false;
+	const bool hay     = DecodificaImpl(graphics, hw, r);
+	t_mt_formatos      = false;
+	corte              = t_mt_falta_formato;
+	return hay && !corte;
 }
 
 } // namespace Libs::Graphics

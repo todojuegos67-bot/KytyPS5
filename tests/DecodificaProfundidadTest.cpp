@@ -431,6 +431,7 @@ bool Igual(const RenderDepthInfo& a, const RenderDepthInfo& b) {
 // La cache de formatos de GraphicContext, rellenada (lo que diria el dispositivo), para no llamar a Vulkan.
 void Formatos(GraphicContext& g, std::mt19937_64& r) {
 	g.m_image_format_properties.clear();
+	g.m_formatos_mt_n.store(0); // (la tabla sin cerrojo: a veces le falta alguno)
 	for (const auto f: {vk::Format::eD16Unorm, vk::Format::eD32Sfloat, vk::Format::eD16UnormS8Uint, vk::Format::eD24UnormS8Uint,
 	                    vk::Format::eD32SfloatS8Uint}) {
 		vk::ImageFormatProperties p {};
@@ -438,6 +439,12 @@ void Formatos(GraphicContext& g, std::mt19937_64& r) {
 		const vk::Result res = (r() % 16) == 0 ? vk::Result::eErrorFormatNotSupported : vk::Result::eSuccess;
 		g.m_image_format_properties[{f, vk::ImageType::e2D, vk::ImageTiling::eOptimal, DepthTargetImageUsage(),
 		                             vk::ImageCreateFlags {}}] = {res, p};
+		if ((r() % 6) != 0) {
+			const uint32_t n = g.m_formatos_mt_n.load();
+			g.m_formatos_mt[n] = {f, vk::ImageType::e2D, vk::ImageTiling::eOptimal, DepthTargetImageUsage(),
+			                      vk::ImageCreateFlags {}, res, p};
+			g.m_formatos_mt_n.store(n + 1);
+		}
 	}
 }
 } // namespace
@@ -445,7 +452,7 @@ void Formatos(GraphicContext& g, std::mt19937_64& r) {
 int main(int argc, char** argv) {
 	const uint64_t casos   = argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 200000;
 	const uint64_t semilla = argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 1;
-	uint64_t       dif = 0, dif_control = 0, decod = 0, fatales = 0, vacios = 0;
+	uint64_t       dif = 0, dif_control = 0, decod = 0, fatales = 0, vacios = 0, cortes_mt = 0, dif_mt = 0;
 	static GraphicContext g;
 	for (int control = 0; control < 2; ++control) {
 		std::mt19937_64 r(semilla);
@@ -512,6 +519,15 @@ int main(int argc, char** argv) {
 			Res a, b;
 			Corre([&](RenderDepthInfo& o) { return viejo::Decod(cb, o); }, a);
 			Corre([&](RenderDepthInfo& o) { return DecodificaRenderDepthTarget(g, ctx, o); }, b);
+			// (T) sin cerrojo: si no corta (falta un formato en la tabla), igual que la copia literal.
+			Res  c;
+			bool corte = false;
+			Corre([&](RenderDepthInfo& o) { return DecodificaRenderDepthTargetMt(g, ctx, o, corte); }, c);
+			if (control == 0) {
+				if (corte) ++cortes_mt;
+				else if (!(a.fatal == c.fatal && a.texto == c.texto && a.salida == c.salida && (a.fatal || Igual(a.r, c.r))))
+					++dif_mt;
+			}
 			if (control == 1 && b.salida && !b.fatal) b.r.desc.info.pitch ^= 1u; // (control: un campo cambiado)
 			const bool igual = a.fatal == b.fatal && a.texto == b.texto && a.salida == b.salida && (a.fatal || Igual(a.r, b.r));
 			if (control == 0) {
@@ -530,7 +546,9 @@ int main(int argc, char** argv) {
 	            (unsigned long long)semilla, (unsigned long long)casos, (unsigned long long)decod, (unsigned long long)vacios,
 	            (unsigned long long)fatales, (unsigned long long)dif, (unsigned long long)dif_control,
 	            dif_control != 0 ? "DETECTADO" : "NO DETECTADO");
-	const bool ok = dif == 0 && dif_control != 0;
+	std::printf("[decodifica-profundidad] T sin cerrojo: cortes por formato sin publicar %llu, DIFERENCIAS %llu\n",
+	            (unsigned long long)cortes_mt, (unsigned long long)dif_mt);
+	const bool ok = dif == 0 && dif_control != 0 && dif_mt == 0 && cortes_mt != 0;
 	std::printf(ok ? "RESULTADO: OK\n" : "RESULTADO: FALLO\n");
 	return ok ? 0 : 1;
 }

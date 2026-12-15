@@ -6,6 +6,8 @@
 #include "common/threads.h"
 #include "graphics/host_gpu/vulkanCommon.h" // IWYU pragma: export
 
+#include <array>
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <tuple>
@@ -125,6 +127,23 @@ struct GraphicContext {
 		return it->second;
 	}
 
+	// (mt paso 5b.2b, T) Lo mismo que GetImageFormatProperties, sin cerrojo y sin llamar a Vulkan: solo lo que ya se
+	// pregunto alguna vez (tabla de solo insercion, publicada con release). False: no esta (el traductor corta).
+	[[nodiscard]] bool TryGetImageFormatPropertiesMt(vk::Format format, vk::ImageType type, vk::ImageTiling tiling,
+	                                                 vk::ImageUsageFlags usage, vk::ImageCreateFlags flags,
+	                                                 vk::Result& result, vk::ImageFormatProperties* properties) const {
+		const uint32_t n = m_formatos_mt_n.load(std::memory_order_acquire);
+		for (uint32_t i = 0; i < n; i++) {
+			const auto& e = m_formatos_mt[i];
+			if (e.format == format && e.type == type && e.tiling == tiling && e.usage == usage && e.flags == flags) {
+				result = e.result;
+				if (properties != nullptr) *properties = e.properties;
+				return true;
+			}
+		}
+		return false;
+	}
+
 	[[nodiscard]] vk::Result GetImageFormatProperties(vk::Format format, vk::ImageType type,
 	                                                  vk::ImageTiling            tiling,
 	                                                  vk::ImageUsageFlags        usage,
@@ -138,6 +157,12 @@ struct GraphicContext {
 		if (inserted) {
 			it->second.first = physical_device.getImageFormatProperties(format, type, tiling, usage,
 			                                                            flags, &it->second.second);
+			// (mt paso 5b.2b) Tambien en la tabla sin cerrojo de los traductores (solo insercion; llena: no se publica).
+			const uint32_t n = m_formatos_mt_n.load(std::memory_order_relaxed);
+			if (n < kFormatosMt) {
+				m_formatos_mt[n] = {format, type, tiling, usage, flags, it->second.first, it->second.second};
+				m_formatos_mt_n.store(n + 1, std::memory_order_release);
+			}
 		}
 		if (properties != nullptr) {
 			*properties = it->second.second;
@@ -233,6 +258,19 @@ private:
 	                            vk::ImageCreateFlags>,
 	                 std::pair<vk::Result, vk::ImageFormatProperties>>
 	    m_image_format_properties;
+	// (mt paso 5b.2b) Copia sin cerrojo de m_image_format_properties (las entradas no cambian una vez publicadas).
+	struct FormatoMt {
+		vk::Format                format = vk::Format::eUndefined;
+		vk::ImageType             type   = vk::ImageType::e2D;
+		vk::ImageTiling           tiling = vk::ImageTiling::eOptimal;
+		vk::ImageUsageFlags       usage {};
+		vk::ImageCreateFlags      flags {};
+		vk::Result                result = vk::Result::eSuccess;
+		vk::ImageFormatProperties properties {};
+	};
+	static constexpr uint32_t        kFormatosMt = 256;
+	mutable std::array<FormatoMt, kFormatosMt> m_formatos_mt {};
+	mutable std::atomic<uint32_t>    m_formatos_mt_n {0};
 };
 
 struct VulkanImageState {

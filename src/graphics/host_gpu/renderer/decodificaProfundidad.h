@@ -16,6 +16,10 @@ struct DepthRenderTarget;
 } // namespace HW
 
 [[nodiscard]] bool DecodificaRenderDepthTarget(const GraphicContext& graphics, const HW::Context& hw, RenderDepthInfo& r);
+// (T, traductor) Igual, sin ningun cerrojo: los formatos del dispositivo de la tabla publicada
+// (GraphicContext::TryGetImageFormatPropertiesMt). `corte`: falta un formato en la tabla (devuelve false; la M lo pregunta).
+[[nodiscard]] bool DecodificaRenderDepthTargetMt(const GraphicContext& graphics, const HW::Context& hw, RenderDepthInfo& r,
+                                                 bool& corte);
 
 // Ayudantes (antes static en depthRenderTarget.cpp).
 [[noreturn]] void DepthFatal(const char* format, ...);
