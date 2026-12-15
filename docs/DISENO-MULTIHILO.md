@@ -636,3 +636,57 @@ serie antes de materializar nada. Con KYTY_MT=0 nadie crea un Ambito: `Necesita(
 pathtrace, swapchain: fuera del camino de draws o de computo) no pasa por el planificador; `Sparse*` de Image (Otro, no
 guardados). Las guardias de Upload/Copy son de respaldo: el llamante (textureCache, PG-2) debe llamar a `Necesita` antes de
 marcar la imagen como subida/limpia, o la pasada en serie no la subiria.
+
+## 25. PROHIBIDO GRABAR, integracion (15/12, PG-4): fase en orden, pg1+pg2+pg3 fusionadas, sitios extra
+
+Fase en orden (`mt/backendMt.h`, `MaterializarAciertos`), por segmento:
+1. **Prevalidacion**: cada draw con `P::Prevalida` (MaterializaDraw en modo prohibido) dentro de un `Mt::Prohibido::Ambito`,
+   contra el estado actual y sin efectos. El segmento ENTERO va a serie, sin materializar nada, si: algun punto pide grabar
+   (`Ambito::necesita()`; contador por `Punto`), alguna draw termina (`m.termina`), o el mismo recurso (imagen o bufer, id
+   unico) aparece en dos draws con algun uso que la consulta no asegura (`UsoRecurso::asegurado = false`: lo que
+   materializar una cambia lo que la otra consulto).
+2. `SeDescartaria` ANTES de materializar (descartado: serie entera).
+3. `CompruebaUnion` (I-b nuevo: `Union::prevalidado`; para ejecutar, ademas `Union::materializado`) -> `P::Materializa` de
+   cada draw en orden (transiciones de AcquireRenderTargets) -> `Ejecuta`. **Ejecuta ya no transita** (`Union::transita` y
+   `TransitaKyty` quitados). Si la materializacion real termina una draw tras prevalidar (incoherente: `Viola`,
+   `FalloUnion::PrevalidaIncoherente`; el emulador sale) las ya materializadas se graban con `P::GrabaMaterializada` y el
+   resto va por Serie: nunca se materializa dos veces.
+Log `[mt] prohibido grabar: ...` (segmentos a serie por punto, por repetido, por termina; incoherentes).
+
+Sitios que grababan y no cubrian PG-1/2/3 (cubiertos aqui):
+- `Image::Transit` con el modo activo sale SIEMPRE sin efectos (tambien sin barrera: P7, LaneSync::Note, LiveTrace,
+  Envio1, PushSharedState/M7 de GetBarriers los hace la materializacion real). BarreraPuraCheck.py ajustado: OK.
+- `CommandBuffer::EndRendering` (context.cpp): con pase abierto, `Necesita(EndRendering)`. Cubre renderCompute.cpp:1082
+  (`DsShadowCopyLayer`: nadie la llama) y 1883 (dispatch de compute, no esta en MaterializaDraw), y cualquier otro llamante.
+- `Image::SparseUpdate` / `SparseRellenar`: `Necesita(Otro)` (ligados de memoria; los llama textureCache).
+- Copy neutro: `renderDraw.cpp` (IB con host_data) y `NativeUpload` (descriptors.cpp) salen si el modo esta activo (no usan
+  el 0). `BeginGuestReadback` nulo por el modo: sus dos llamantes de bufferCache.cpp salen (no leen por GPU ni dicen
+  "rechazado" por otra causa). ProhibidoGrabarBuffersCheck.py ajustado: OK.
+- Las transiciones de TEXTURAS de CommitBindings estan en GrabaDraw, no en MaterializaDraw: la prevalidacion del backend
+  Kyty tiene que consultarlas tambien (la prueba de enlace lo hace: `TransitsTexturas`). Pendiente en el backend Kyty real.
+
+KYTY_MT=0: nadie crea un Ambito; las guardias nuevas leen un thread_local falso. Coste en la prueba: ~25 % -> ~3 % de draws
+en secundario (los segmentos que antes transitaba la union ahora van a serie).
+
+Prueba de enlace ampliada (`tests/GrabacionKytyEnlace.cpp`): la serie se parte en MaterializaD (eventos forzados a mitad de
+segmento: subida, Flush, EndRendering del planificador con el `CommandBuffer::EndRendering` REAL, Transit forzado; buferes
+invalidados que la siguiente draw sube; draws que terminan; transiciones de adjuntos) y GrabaD; la politica implementa
+Prevalida (consulta pura con Necesita), Materializa y GrabaMaterializada. Comprueba, ademas de lo de §21-§22: ORDEN de punta
+a punta (barreras, subidas, Flush, EndRendering forzados y draws, EXEC por dentro) igual a la serie entera; 0 cambios de
+estado durante cada prevalidacion (imagenes, buferes sucios, primario, anillo, pase abierto); cada draw materializada
+exactamente una vez; 0 comandos al materializar una draw prevalidada.
+Resultados (15/12, clang 18): 3 semillas x 1 M draws, N=1 y N=1-8 (6 M) y verificador 3 x 250 000 x 2: fuera de orden 0,
+cambios al prevalidar 0, materializadas 0/2+ veces 0, comandos al materializar 0, S!=R 0, barreras en R 0, firmas 0,
+violaciones 0, diferencias del verificador 0 (~6 000 segmentos comparados por caso); 1,2-2,5 % de draws en secundario.
+150 repeticiones: 0 fallos. 14 controles, 20 de 20 repeticiones cada uno detectados, entre ellos los nuevos: punto sin
+comprobacion (Flush), consulta que cambia estado, particion mal hecha (media materializada y luego serie), sin la regla de
+repetidos, consulta de barrera solo por layout (I1), union sin prevalidar (I-b). TSan: 3 x 60 000 0 avisos; controles 0
+avisos y 14/14 detectados; control TSan (modo a) 10 avisos (detectado).
+Resto de tests/ que compilan aqui (16: GrabacionMtSim 3x1M, TexMtSim, MtSondeoSim, MtOrquestadorSim, ExtractorKytySim
+3x1M, ProgramasMtSim, ProhibidoGrabarBuffersSim, ProhibidoGrabarTexSim, DescMtEbrSim, EspejoMtSim, BufferCacheMhTests,
+AudioLatency, BitArray, DemonsSoulsCopy/Idle, SaveDataCapacity): todos OK. Scripts: BarreraPuraCheck (ajustado a la guardia
+nueva de Transit y Sparse*) OK + BarreraPuraSim 3 M OK; ProhibidoGrabarBuffersCheck (ajustado a los dos llamantes de
+BeginGuestReadback) OK; ProhibidoGrabarTexCheck OK (29 funciones, 34 guardias, 0 sin cubrir); MaterializaSplitCheck True.
+Los otros 32 tests/*.cpp necesitan el emulador entero (no compilan solos aqui; no cambian con esto).
+Sintaxis (clang, 18 TU tocados o que incluyen lo tocado): mismos errores de entorno que 81b9911b3 (texto igual salvo numero
+de linea).

@@ -12,9 +12,18 @@
 //     se para: los cortes van en serie en la fase en orden). Nunca devuelve una Peticion: la M de un corte ES el camino
 //     de siempre de ese elemento, en orden.
 //   En orden (hilo de render, MaterializarAciertos; el orquestador lo llama una vez por trozo, en el orden del juego): por
-//     cada elemento apuntado: corte -> camino de siempre (Serie); segmento -> CompruebaUnion (I-a, I-b, I-c), y
-//       - KYTY_MT_VERIFICA=0: GrabacionKyty::Ejecuta (descartes de la union, EndRendering, Transit de cada uso con
-//         Union::transita, efectos en orden, Execute, valla, Invalidate, reanudacion); descartado: sus draws en serie;
+//     cada elemento apuntado: corte -> camino de siempre (Serie); segmento ->
+//       1. PROHIBIDO GRABAR (docs §24): cada draw se PREVALIDA (P::Prevalida = MaterializaDraw en modo prohibido) dentro
+//          de un Mt::Prohibido::Ambito contra el estado actual, sin efectos. Si algun punto pide grabar en el primario
+//          (barrera, EndRendering, subida, copia, Flush, limpieza), si la misma imagen o bufer aparece en dos draws con un
+//          uso que la consulta no asegura (lo que materializa una cambia lo que la otra consulto) o si alguna draw
+//          termina (m.termina): el SEGMENTO ENTERO va a serie ANTES de materializar nada (el secundario se suelta);
+//       2. SeDescartaria (sin efectos salvo la promocion): descartado -> serie, tampoco se materializa nada;
+//       3. CompruebaUnion (I-a, I-b: prevalidado, I-c) y, KYTY_MT_VERIFICA=0: P::Materializa de cada draw en orden (las
+//          transiciones de AcquireRenderTargets; no graba nada, lo aseguro 1) y GrabacionKyty::Ejecuta (EndRendering,
+//          efectos en orden, Execute, valla, Invalidate, reanudacion; sin transiciones). Si la materializacion real
+//          termina una draw (incoherente con 1: Viola, el emulador sale) las ya materializadas se graban en serie
+//          (P::GrabaMaterializada) y el resto va por Serie: nunca se materializa dos veces;
 //       - KYTY_MT_VERIFICA=1: el juego usa SIEMPRE la salida serial. Si la union no lo descartaria, se compara la lista
 //         normalizada de llamadas Vulkan del secundario y sus efectos/ganchos con la serie de esas draws en un command
 //         buffer descartado (la politica: SerieDescartada) y cada diferencia sale como [mt-verifica] con su causa; luego
@@ -43,10 +52,15 @@
 //   std::string Diferencia(const std::vector<uint64_t>& s, const std::vector<uint64_t>& r) const; // causa legible
 //   void Informa(const char* linea);         // una linea [mt-verifica] (el emulador: printf)
 //   void Viola(GrabacionKyty::FalloUnion);  // I-a/I-b/I-c incumplida: el emulador sale (EXIT); la prueba lo cuenta
+//   (PROHIBIDO GRABAR)
+//   void Prevalida(const Elemento&, size_t elem, Prevalidacion&);  // M, dentro de un Prohibido::Ambito: SIN efectos
+//   bool Materializa(const Elemento&, size_t elem);                // M: MaterializaDraw real; true = m.termina
+//   void GrabaMaterializada(const Elemento&, size_t elem);         // M: GrabaDraw de una ya materializada (incoherencia)
 #include "graphics/guest_gpu/mt/enganche.h"
 #include "graphics/guest_gpu/mt/grabacionKyty.h"
 #include "graphics/guest_gpu/mt/mtTrad.h"
 #include "graphics/guest_gpu/mt/orquestador.h"
+#include "graphics/guest_gpu/mt/prohibidoGrabar.h"
 #include "graphics/host_gpu/renderer/cache/textureCacheMt.h"
 
 #include "common/assert.h"
@@ -59,6 +73,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <algorithm>
 #include <utility>
 #include <vector>
 
@@ -69,11 +84,31 @@ namespace Libs::Graphics::Mt::BackendMt {
 	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
+// (PROHIBIDO GRABAR) Lo que la prevalidacion de una draw devuelve: si termina (m.termina: la serie no la grabaria) y los
+// recursos (imagenes y buferes, con un id unico entre los dos) que su materializacion toca. `asegurado`: la consulta sabe
+// que materializar ese uso no cambia nada que otra draw del segmento consulte (lectura sin subida, adjunto ya en su
+// layout y acceso); si no, el recurso no puede repetirse en otra draw del segmento.
+struct UsoRecurso {
+	uint64_t id        = 0;
+	bool     asegurado = false;
+};
+struct Prevalidacion {
+	bool                    termina = false;
+	std::vector<UsoRecurso> usos;
+	void                    Limpia() {
+                           termina = false;
+                           usos.clear();
+	}
+};
+
 // Solo controles de la prueba (error metido a proposito; en el emulador todo false).
 struct Controles {
 	bool union_en_cerrojo  = false; // la union dentro de un cerrojo de la cache (I-a)
-	bool transita_vacio    = false; // Union::transita sin poner (I-b)
+	bool sin_prevalidar    = false; // la union sin marcar el segmento prevalidado (I-b)
 	bool seccion_cerrada   = false; // la Seccion del trozo cerrada antes de su union (I-c)
+	bool particion_mala    = false; // materializar la mitad del segmento y luego mandarlo entero a serie
+	bool sin_repetidos     = false; // sin la regla de recursos repetidos entre draws del segmento
+	bool sin_ambito        = false; // prevalidar sin Prohibido::Ambito (los puntos graban y nadie avisa)
 };
 
 template <class P>
@@ -181,10 +216,18 @@ public:
 				continue;
 			}
 			const uint64_t t0 = AhoraNs();
+			// 1. PROHIBIDO GRABAR: prevalidar todas las draws sin efectos; si algo pide grabar, el segmento entero a serie
+			// antes de materializar nada.
+			if (!Prevalida(it)) {
+				GrabacionKyty::Suelta(it.seg);
+				g.union_ns += AhoraNs() - t0;
+				for (const size_t d: it.draws) SerieMedida((*m_e)[d]);
+				continue;
+			}
 			GrabacionKyty::Union u = m_p.Union();
 			u.seccion               = &out.sec;
+			u.prevalidado           = !m_ctl.sin_prevalidar;
 			m_p.AntesDeUnir(it.seg, u);
-			if (m_ctl.transita_vacio) u.transita = nullptr;
 			std::optional<PipelineMt::CuentaCerrojo> cerrojo; // (control I-a: un cerrojo de la cache tomado)
 			if (m_ctl.union_en_cerrojo) cerrojo.emplace();
 			const auto fallo = GrabacionKyty::CompruebaUnion(u, true);
@@ -205,13 +248,49 @@ public:
 				for (const size_t d: it.draws) SerieMedida((*m_e)[d]);
 				continue;
 			}
+			// 2. Descartes de la union (sin efectos salvo la promocion): ANTES de materializar, para que sus draws vayan
+			// enteras por la serie.
+			if (GrabacionKyty::SeDescartaria(m_p.Primario(), it.seg, u)) {
+				cerrojo.reset();
+				++g.descartes;
+				GrabacionKyty::Suelta(it.seg);
+				g.union_ns += AhoraNs() - t0;
+				for (const size_t d: it.draws) SerieMedida((*m_e)[d]);
+				continue;
+			}
+			// 3. Materializar en orden (transiciones de AcquireRenderTargets: ninguna graba, lo aseguro la prevalidacion).
+			size_t hechas = 0;
+			bool   termino = false;
+			const size_t tope = m_ctl.particion_mala ? (it.draws.size() + 1) / 2 : it.draws.size();
+			for (; hechas < tope && !termino; ++hechas) termino = m_p.Materializa((*m_e)[it.draws[hechas]], it.draws[hechas]);
+			if (m_ctl.particion_mala && !termino) { // (control: media materializada y luego TODO a serie)
+				cerrojo.reset();
+				GrabacionKyty::Suelta(it.seg);
+				g.union_ns += AhoraNs() - t0;
+				for (const size_t d: it.draws) SerieMedida((*m_e)[d]);
+				continue;
+			}
+			if (termino) { // (incoherente con la prevalidacion: no deberia pasar nunca)
+				cerrojo.reset();
+				++g.incoherentes;
+				++m_violaciones;
+				m_p.Viola(GrabacionKyty::FalloUnion::PrevalidaIncoherente); // (el emulador sale aqui)
+				GrabacionKyty::Suelta(it.seg);
+				g.union_ns += AhoraNs() - t0;
+				for (size_t k = 0; k + 1 < hechas; ++k) GrabaMaterializadaMedida((*m_e)[it.draws[k]], it.draws[k]);
+				if (m_p.EsDraw((*m_e)[it.draws[hechas - 1]])) ++g.draws_serie, ++g.draws_total; // (la que termino)
+				for (size_t k = hechas; k < it.draws.size(); ++k) SerieMedida((*m_e)[it.draws[k]]);
+				continue;
+			}
+			u.materializado     = true;
 			const uint64_t tick = m_p.TickEntrega();
 			const bool     ok   = GrabacionKyty::Ejecuta(m_p.Primario(), m_pools, it.seg, tick, u);
 			cerrojo.reset();
 			g.union_ns += AhoraNs() - t0;
-			if (!ok) {
+			if (!ok) { // (no deberia: SeDescartaria ya dio false y nada cambio; las draws ya estan materializadas)
 				++g.descartes;
-				for (const size_t d: it.draws) SerieMedida((*m_e)[d]);
+				++g.incoherentes;
+				for (const size_t d: it.draws) GrabaMaterializadaMedida((*m_e)[d], d);
 				continue;
 			}
 			m_p.Ejecutado(tick, it.seg, it.draws, *m_e);
@@ -292,6 +371,61 @@ private:
 		}
 	}
 
+	// (PROHIBIDO GRABAR) Prevalida las draws del segmento contra el estado actual, sin efectos. true: se puede materializar
+	// y ejecutar; false: el segmento entero a serie (y por que, en los contadores).
+	bool Prevalida(const Item& it) {
+		auto& g = Enganche::G();
+		m_usos.clear();
+		for (const size_t d: it.draws) {
+			m_pv.Limpia();
+			bool         pidio = false;
+			Prohibido::Punto punto = Prohibido::Punto::Otro;
+			if (m_ctl.sin_ambito) {
+				m_p.Prevalida((*m_e)[d], d, m_pv);
+			} else {
+				Prohibido::Ambito a;
+				m_p.Prevalida((*m_e)[d], d, m_pv);
+				pidio = a.necesita();
+				punto = a.primero();
+			}
+			if (pidio) {
+				++g.prohibido_seg;
+				++g.prohibido_punto[std::min<size_t>(static_cast<size_t>(punto), g.prohibido_punto.size() - 1)];
+				return false;
+			}
+			if (m_pv.termina) {
+				++g.termina_seg;
+				return false;
+			}
+			for (const auto& x: m_pv.usos) m_usos.push_back({x.id, x.asegurado, d});
+		}
+		if (m_ctl.sin_repetidos || m_usos.size() < 2) return true;
+		std::sort(m_usos.begin(), m_usos.end(), [](const UsoD& a, const UsoD& b) { return a.id != b.id ? a.id < b.id : a.draw < b.draw; });
+		for (size_t i = 0; i < m_usos.size();) {
+			size_t j = i + 1;
+			bool   todos = m_usos[i].asegurado, dos = false;
+			for (; j < m_usos.size() && m_usos[j].id == m_usos[i].id; ++j) {
+				todos = todos && m_usos[j].asegurado;
+				dos   = dos || m_usos[j].draw != m_usos[i].draw;
+			}
+			if (dos && !todos) {
+				++g.repetido_seg;
+				return false;
+			}
+			i = j;
+		}
+		return true;
+	}
+
+	void GrabaMaterializadaMedida(const Elemento& e, size_t elem) {
+		auto&          g  = Enganche::G();
+		const uint64_t t0 = AhoraNs();
+		m_p.GrabaMaterializada(e, elem);
+		g.serie_ns += AhoraNs() - t0;
+		++g.draws_serie;
+		++g.draws_total;
+	}
+
 	void Verifica(const Salida& out, Item& it, const GrabacionKyty::Union& u) {
 		if (GrabacionKyty::SeDescartaria(m_p.Primario(), it.seg, u)) { // (la union no lo ejecutaria: nada que comparar)
 			++Enganche::G().descartes;
@@ -323,6 +457,13 @@ private:
 	const std::span<const Elemento>*                   m_e = nullptr;
 	uint64_t                                           m_dif_trozo = 0, m_violaciones = 0;
 	std::vector<uint64_t>                              m_s, m_r, m_gs, m_gr;
+	struct UsoD {
+		uint64_t id;
+		bool     asegurado;
+		size_t   draw;
+	};
+	Prevalidacion     m_pv;
+	std::vector<UsoD> m_usos;
 };
 
 } // namespace Libs::Graphics::Mt::BackendMt

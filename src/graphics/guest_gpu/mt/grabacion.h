@@ -243,8 +243,8 @@ struct CopiaAnillo {
 	uint32_t    bufer = 0;
 };
 
-// (revision I1) El rol y el acceso de cada uso van al PlanLayouts del segmento: la union transita cada imagen con el mismo
-// Transit que la serie (layout + acceso), aunque el layout coincida.
+// (revision I1) El rol y el acceso de cada uso van al PlanLayouts del segmento. (PROHIBIDO GRABAR, §24) Ya no transita la
+// union: el Transit de la serie (layout + acceso) lo hace MaterializaDraw, y la prevalidacion exige que no ponga barrera.
 enum class Rol : uint8_t { Adjunto = 0, Muestreo = 1, AdjuntoProf = 2, Almacenamiento = 3 };
 [[nodiscard]] constexpr bool EsAdjunto(Rol r) noexcept { return r == Rol::Adjunto || r == Rol::AdjuntoProf; }
 struct UsoImagen {

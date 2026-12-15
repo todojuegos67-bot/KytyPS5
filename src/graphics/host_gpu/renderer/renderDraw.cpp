@@ -1,3 +1,4 @@
+#include "graphics/guest_gpu/mt/prohibidoGrabar.h" // (mt PROHIBIDO GRABAR)
 #include "local/prep-mt.h" // (prep-mt, KYTY_PREP_MT)
 #include "local/dispatch-camino.h"
 #include "local/huecos.h" // (huecos: table-xpr.inc / native-xpr.inc)
@@ -1373,6 +1374,7 @@ static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffe
 	if (source.host_data != nullptr) {
 		auto& stream = buffer.GetContext().GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
 		prepared.offset = stream.Copy(source.host_data, source.size, 16);
+		if (::Libs::Graphics::Mt::Prohibido::Activo()) return prepared; // (mt §24, pg4: Copy pidio grabar y dio 0; el valor no se usa)
 		prepared.buffer = stream.Handle();
 	} else {
 		auto [buffer_ptr, offset] =

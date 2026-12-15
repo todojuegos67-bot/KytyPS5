@@ -1,3 +1,4 @@
+#include "graphics/guest_gpu/mt/prohibidoGrabar.h" // (mt PROHIBIDO GRABAR)
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/decodificaBufer.h" // (mt paso 5b.2b)
 #include "graphics/host_gpu/renderer/pipeline/descriptorsMt.h"
@@ -2255,6 +2256,7 @@ static vk::DescriptorBufferInfo NativeUpload(RenderContext&            context,
 	EXIT_IF(command_buffer.IsInvalid());
 	auto&      buffer = context.GetBufferCache().GetShaderUploadBuffer();
 	const auto offset = buffer.Copy(data.data(), data.size_bytes(), 256);
+	if (::Libs::Graphics::Mt::Prohibido::Activo()) return {}; // (mt §24, pg4: Copy pidio grabar y dio 0; el valor no se usa)
 	return {buffer.Handle(), offset, data.size_bytes()};
 }
 

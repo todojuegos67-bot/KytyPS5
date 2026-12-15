@@ -4231,6 +4231,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			if (TryGuestReadFromFeedback(vaddr, size, is_write)) return;
 			bool completed = false;
 			request = BeginGuestReadback(vaddr, size, &completed);
+			if (!request && PGrab::Activo()) return; // (mt §24, pg4: nullptr por el modo, no por "nada que leer")
 			if (!request && (is_write || !completed)) {
 				LiveCounters::Add(LiveCounters::SyncReadsGuest);
 				drained = true;
@@ -4372,6 +4373,7 @@ uint32_t BufferCache::PrefetchGuestRead(uint64_t vaddr, uint64_t size, int64_t l
 	}
 	bool completed = false;
 	auto request   = BeginGuestReadback(vaddr, size, &completed);
+	if (!request && PGrab::Activo()) return Parpadeo7::PrefetchRefused; // (mt §24, pg4: nullptr por el modo)
 	if (!request) return completed ? Parpadeo7::PrefetchNothing : Parpadeo7::PrefetchRefused;
 	if (request->copying.load(std::memory_order_acquire)) return Parpadeo7::PrefetchInflight;
 	auto& helper = *m_prefetch_helper;

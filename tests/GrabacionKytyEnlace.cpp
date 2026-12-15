@@ -127,7 +127,8 @@ constexpr uint64_t IdVista0 = 0x20000, IdLayout0 = 0x40000, IdSetLayout0 = 0x500
 
 // ======================================================================================== el doble de Vulkan
 enum Op : uint64_t {
-	BVB = 1, PC, PDS, BDS, BIB, VP, SC, LW, BC, DTE, DWE, DCO, DBE, DB, SCM, SWM, SR, CWE, FL, BP, BR, ER, DR, DI, BAR2, EXEC
+	BVB = 1, PC, PDS, BDS, BIB, VP, SC, LW, BC, DTE, DWE, DCO, DBE, DB, SCM, SWM, SR, CWE, FL, BP, BR, ER, DR, DI, BAR2, EXEC,
+	SUB, FLU, EFZ // (PROHIBIDO GRABAR) subida/copia de una cache, Flush, EndRendering forzado del planificador (marcas)
 };
 using Traza = std::vector<uint64_t>;
 struct Cmd {
@@ -201,7 +202,7 @@ const char* NombreOp(uint64_t op) {
 	                                "vkCmdSetStencilWriteMask", "vkCmdSetStencilReference", "vkCmdSetColorWriteEnableEXT",
 	                                "vkCmdSetAttachmentFeedbackLoopEnableEXT", "vkCmdBindPipeline", "vkCmdBeginRendering",
 	                                "vkCmdEndRendering", "vkCmdDraw", "vkCmdDrawIndexed", "vkCmdPipelineBarrier2",
-	                                "vkCmdExecuteCommands"};
+	                                "vkCmdExecuteCommands", "subida", "Flush", "EndRendering forzado"};
 	return op < std::size(n) ? n[op] : "?";
 }
 Traza& T(VkCommandBuffer cb) { return reinterpret_cast<Cmd*>(cb)->t; }
@@ -542,12 +543,17 @@ constexpr uint32_t NColor = 14, NProf = 6, NImg = NColor + NProf, NPipe = 20, NB
 bool EsProf(uint32_t img) { return img > NColor; }
 
 struct Opciones {
-	bool sin_ebr = false, compara_handle = false, sin_promover = false, sin_globales = false, transita_si_cambia = false;
+	bool sin_ebr = false, compara_handle = false, sin_promover = false, sin_globales = false;
+	bool consulta_solo_layout = false; // (I1 con PROHIBIDO GRABAR) la consulta de barrera mira el layout y no el acceso
 	bool rotacion = true;
 	bool escribe_sin_atomico = false; // (control para TSan: el fallo B1 original, escritura del handle sin atomic_ref)
 	// (5c) KYTY_MT_VERIFICA=1 y controles nuevos de la union (I-a, I-b, I-c) y del verificador.
 	bool verifica = false, control_t_dato = false, control_ganchos = false;
-	bool union_en_cerrojo = false, transita_vacio = false, seccion_cerrada = false;
+	bool union_en_cerrojo = false, sin_prevalidar = false, seccion_cerrada = false;
+	// (PROHIBIDO GRABAR) controles: un punto sin comprobacion (el Flush no llama a Necesita), una consulta que cambia
+	// estado (la prevalidacion transita de verdad), una particion mal hecha (media materializada y luego todo a serie),
+	// sin la regla de recursos repetidos.
+	bool punto_sin_comprobar = false, consulta_cambia = false, particion_mala = false, sin_repetidos = false;
 };
 // (5c) Un elemento de la DCB: una draw (`i`: indice en draws) o un elemento "en orden" (etiqueta, espera: `i` su numero).
 struct ElemD {
@@ -581,6 +587,12 @@ struct DrawD {
 	Prospero::PrimitiveType     prim = Prospero::PrimitiveType::kTriList;
 	uint32_t                    cuenta = 3, instancias = 1, first_vertex = 0, first_instance = 0;
 	int32_t                     vertex_offset = 0;
+	// (PROHIBIDO GRABAR) lo que la materializacion de esta draw hace ademas de las transiciones de AcquireRenderTargets:
+	// termina (pipeline asincrono saltado: m.Termina), subida forzada (bufer+1), Flush, EndRendering del planificador,
+	// Transit forzado de una imagen (img), y una invalidacion de un bufer (bufer+1: MarkGpuWritten/proteccion; sin
+	// comandos, pero la siguiente draw que lo lea lo sube).
+	bool     termina = false, ev_flush = false, ev_endrend = false;
+	uint32_t ev_subida = 0, ev_transit = 0, invalida = 0;
 };
 
 struct Mundo {
@@ -854,6 +866,12 @@ struct Generador {
 		else d.cuenta = 1 + U(3000);
 		d.instancias = 1 + U(3), d.vertex_offset = static_cast<int32_t>(U(1000)) - 100, d.first_vertex = U(100),
 		d.first_instance = U(4);
+		d.termina    = U(150) == 0;
+		d.ev_flush   = U(60) == 0;
+		d.ev_endrend = U(120) == 0;
+		if (U(120) == 0) d.ev_subida = 1 + U(NBufer);
+		if (U(120) == 0) d.ev_transit = 1 + U(NImg);
+		if (U(6) == 0) d.invalida = 1 + U(NBufer);
 		return d;
 	}
 };
@@ -907,11 +925,71 @@ RenderState EstadoPase(const Mundo&, const DrawD& d) { // [M6] AcquireRenderTarg
 	}
 	return st;
 }
-void SerialDraw(Mundo& w, const DrawD& d, CommandBuffer& cb, std::vector<Img>& imgs, Heap& heap) {
-	// AcquireRenderTargets
+// (PROHIBIDO GRABAR) El estado que materializar cambia: imagenes (layout, acceso) y buferes sucios (pendientes de subir).
+struct EstadoM {
+	std::vector<Img>     imgs;
+	std::vector<uint8_t> sucio;
+	EstadoM(): imgs(NImg + 1), sucio(NBufer, 0) {
+		for (uint32_t i = 0; i <= NImg; ++i) imgs[i].vista = IdVista0 + i;
+	}
+	[[nodiscard]] bool operator==(const EstadoM& o) const {
+		for (size_t i = 0; i < imgs.size(); ++i)
+			if (imgs[i].layout != o.imgs[i].layout || imgs[i].access != o.imgs[i].access) return false;
+		return sucio == o.sucio;
+	}
+};
+VkCommandBuffer Vk(const CommandBuffer& cb) { return static_cast<VkCommandBuffer>(cb.Handle()); }
+constexpr vk::AccessFlags2 AccForzado = vk::AccessFlagBits2::eTransferWrite;
+// Las transiciones de la serie para la draw, en su orden: adjuntos (AcquireRenderTargets) y texturas (CommitBindings) con
+// layout y acceso. Las de texturas dependen del estado tras las de adjuntos (`imgs` ya transitado; en la prevalidacion
+// todas las de adjuntos son nulas, asi que el estado actual vale).
+template <class F>
+void TransitsAdjuntos(const Mundo& w, const DrawD& d, F&& f) {
+	for (uint32_t i = 0; i < d.nc; ++i) f(d.col[i], LayoutColor(w, d.col[i]), AccColor);
+	if (d.prof != 0) f(d.prof, LaysProf[d.lay_prof], AccProf);
+}
+template <class F>
+void TransitsTexturas(const Mundo& w, const DrawD& d, const std::vector<Img>& imgs, F&& f) {
+	for (const uint32_t t: d.tex) {
+		const bool is_target = std::find(d.col.begin(), d.col.begin() + d.nc, t) != d.col.begin() + d.nc || t == d.prof;
+		if (is_target) f(t, imgs[t].layout, (EsProf(t) ? AccProf : AccColor) | vk::AccessFlagBits2::eShaderRead);
+		else if (w.general[t] && !EsProf(t)) f(t, vk::ImageLayout::eGeneral, vk::AccessFlags2(vk::AccessFlagBits2::eShaderRead));
+		else
+			f(t, EsProf(t) ? vk::ImageLayout::eDepthStencilReadOnlyOptimal : vk::ImageLayout::eShaderReadOnlyOptimal,
+			  vk::AccessFlags2(vk::AccessFlagBits2::eShaderRead));
+	}
+}
+template <class F>
+void BuferesLeidos(const DrawD& d, F&& f) {
+	for (uint32_t i = 0; i < d.nvb; ++i) f(d.vb_buf[i]);
+	if (d.indexada) f(d.ib_buf);
+}
+// MaterializaDraw [M6]: lo que la serie hace antes de grabar (eventos forzados del planificador/caches, subidas de buferes
+// sucios, invalidaciones, AcquireRenderTargets). true = termina (no se graba).
+bool MaterializaD(Mundo& w, const DrawD& d, CommandBuffer& cb, EstadoM& e) {
+	if (d.termina) return true;
+	if (d.ev_flush) Rec(Vk(cb), FLU, {1});
+	if (d.ev_subida != 0) Rec(Vk(cb), SUB, {d.ev_subida - 1});
+	if (d.ev_endrend) {
+		cb.EndRendering();
+		Rec(Vk(cb), EFZ, {});
+	}
+	if (d.ev_transit != 0) e.imgs[d.ev_transit].Transit(vk::ImageLayout::eTransferDstOptimal, AccForzado, cb);
+	BuferesLeidos(d, [&](uint32_t b) {
+		if (e.sucio[b] != 0) Rec(Vk(cb), SUB, {b}), e.sucio[b] = 0;
+	});
+	if (d.invalida != 0) e.sucio[d.invalida - 1] = 1;
+	TransitsAdjuntos(w, d, [&](uint32_t i, vk::ImageLayout l, vk::AccessFlags2 a) { e.imgs[i].Transit(l, a, cb); });
+	return false;
+}
+void GrabaD(Mundo& w, const DrawD& d, CommandBuffer& cb, std::vector<Img>& imgs, Heap& heap);
+void SerialDraw(Mundo& w, const DrawD& d, CommandBuffer& cb, EstadoM& e, Heap& heap) {
+	if (MaterializaD(w, d, cb, e)) return;
+	GrabaD(w, d, cb, e.imgs, heap);
+}
+// GrabaDraw [M6]: el resto (las transiciones de texturas de CommitBindings van aqui, como en renderDraw.cpp).
+void GrabaD(Mundo& w, const DrawD& d, CommandBuffer& cb, std::vector<Img>& imgs, Heap& heap) {
 	const auto st = EstadoPase(w, d);
-	for (uint32_t i = 0; i < d.nc; ++i) imgs[d.col[i]].Transit(LayoutColor(w, d.col[i]), AccColor, cb);
-	if (d.prof != 0) imgs[d.prof].Transit(LaysProf[d.lay_prof], AccProf, cb);
 	// PrepareBindingsInto: SRT al anillo del hilo de render (NativeUpload)
 	vk::DescriptorBufferInfo srt {};
 	if (!d.srt.empty()) {
@@ -930,15 +1008,7 @@ void SerialDraw(Mundo& w, const DrawD& d, CommandBuffer& cb, std::vector<Img>& i
 		vk_buffer.bindVertexBuffers(0, d.nvb, b.data(), o.data());
 	}
 	// CommitBindings: transiciones de las texturas, push, descriptores
-	for (const uint32_t t: d.tex) {
-		auto&      im        = imgs[t];
-		const bool is_target = std::find(d.col.begin(), d.col.begin() + d.nc, t) != d.col.begin() + d.nc || t == d.prof;
-		if (is_target) im.Transit(im.layout, (EsProf(t) ? AccProf : AccColor) | vk::AccessFlagBits2::eShaderRead, cb);
-		else if (w.general[t] && !EsProf(t)) im.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead, cb);
-		else
-			im.Transit(EsProf(t) ? vk::ImageLayout::eDepthStencilReadOnlyOptimal : vk::ImageLayout::eShaderReadOnlyOptimal,
-			           vk::AccessFlagBits2::eShaderRead, cb);
-	}
+	TransitsTexturas(w, d, imgs, [&](uint32_t t, vk::ImageLayout l, vk::AccessFlags2 a) { imgs[t].Transit(l, a, cb); });
 	std::vector<vk::DescriptorBufferInfo> bufs;
 	std::vector<vk::DescriptorImageInfo>  ims;
 	std::vector<vk::WriteDescriptorSet>   esc;
@@ -1045,6 +1115,25 @@ void Firmas(const std::vector<uint64_t>& n, std::vector<uint64_t>& out, uint64_t
 	}
 }
 
+// (PROHIBIDO GRABAR) El ORDEN de punta a punta: cada comando que no es de pase (barreras, subidas, Flush, EndRendering
+// forzado, draws) en su orden, con sus argumentos, recorriendo los EXEC por dentro. Tiene que ser IGUAL al de la serie
+// entera: una subida, barrera o Flush grabado en el primario a mitad de un segmento sale antes de draws que en serie iban
+// antes que el.
+void Orden(const std::vector<uint64_t>& n, std::vector<uint64_t>& out) {
+	for (size_t i = 0; i < n.size();) {
+		const uint64_t  op = n[i], k = n[i + 1];
+		const uint64_t* a  = n.data() + i + 2;
+		if (op == EXEC) Orden(std::vector<uint64_t>(a, a + k), out);
+		else if (op == BAR2 || op == SUB || op == FLU || op == EFZ || op == DR || op == DI) out.push_back(Mezcla(op, Fnv(a, k * 8)));
+		i += 2 + k;
+	}
+}
+uint64_t FueraDeOrden(const std::vector<uint64_t>& a, const std::vector<uint64_t>& b) {
+	uint64_t n = a.size() > b.size() ? a.size() - b.size() : b.size() - a.size();
+	for (size_t i = 0; i < a.size() && i < b.size(); ++i) n += a[i] != b[i];
+	return n;
+}
+
 // ======================================================================================== traductores y union
 struct Item {
 	bool                 corte = false;
@@ -1063,8 +1152,18 @@ struct Resultado {
 	uint64_t draws = 0, compuestas = 0, segmentos = 0, descartes = 0, cortes = 0, rotaciones = 0;
 	uint64_t dif_seg = 0, barreras_ref = 0, bind_muerto = 0, exec_muerto = 0, dif_firmas = 0, retirados_al_final = 0;
 	uint64_t violaciones = 0, verificados = 0, verif_dif = 0, draws_serie = 0, en_orden = 0, cuenta_mal = 0; // (5c)
+	// (PROHIBIDO GRABAR) fallos: comandos fuera de orden frente a la serie, cambios de estado durante una prevalidacion,
+	// draws materializadas 0 o 2+ veces, comandos grabados al materializar una draw prevalidada; e informacion: segmentos a
+	// serie por punto, por recurso repetido y por draw que termina, draws prevalidadas.
+	uint64_t fuera_orden = 0, cambios_prevalida = 0, mat_mal = 0, graba_mat = 0;
+	uint64_t prohibido_seg = 0, repetido_seg = 0, termina_seg = 0, prevalidadas = 0;
+	std::array<uint64_t, 8> puntos {};
 	std::array<uint64_t, static_cast<size_t>(Motivo::Num)> motivos {};
 	void Suma(const Resultado& o) {
+		fuera_orden += o.fuera_orden, cambios_prevalida += o.cambios_prevalida, mat_mal += o.mat_mal, graba_mat += o.graba_mat;
+		prohibido_seg += o.prohibido_seg, repetido_seg += o.repetido_seg, termina_seg += o.termina_seg;
+		prevalidadas += o.prevalidadas;
+		for (size_t i = 0; i < puntos.size(); ++i) puntos[i] += o.puntos[i];
 		violaciones += o.violaciones, verificados += o.verificados, verif_dif += o.verif_dif, draws_serie += o.draws_serie;
 		en_orden += o.en_orden, cuenta_mal += o.cuenta_mal;
 		draws += o.draws, compuestas += o.compuestas, segmentos += o.segmentos, descartes += o.descartes, cortes += o.cortes;
@@ -1073,7 +1172,8 @@ struct Resultado {
 		for (size_t i = 0; i < motivos.size(); ++i) motivos[i] += o.motivos[i];
 	}
 	[[nodiscard]] uint64_t Fallos() const {
-		return dif_seg + barreras_ref + bind_muerto + exec_muerto + dif_firmas + violaciones + verif_dif + cuenta_mal;
+		return dif_seg + barreras_ref + bind_muerto + exec_muerto + dif_firmas + violaciones + verif_dif + cuenta_mal + fuera_orden +
+		       cambios_prevalida + mat_mal + graba_mat;
 	}
 };
 
@@ -1139,12 +1239,11 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 	// ---------- A: la serie entera (sin rotacion)
 	std::vector<uint8_t> anillo_a(1u << 20), anillo_b(1u << 20), anillo_r(1u << 20);
 	g_d.anillos[IdAnilloRender] = &anillo_a;
-	std::vector<uint64_t> firmas_a, firmas_b;
+	std::vector<uint64_t> firmas_a, firmas_b, orden_a, orden_b;
 	{
 		auto             mem = std::make_unique<CbMem>();
 		CommandBuffer&   cb  = mem->Cb();
-		std::vector<Img> imgs(NImg + 1);
-		for (uint32_t i = 0; i <= NImg; ++i) imgs[i].vista = IdVista0 + i;
+		EstadoM          imgs;
 		Heap                  heap {&anillo_a, 0, pool_render()};
 		std::vector<uint64_t> norm;
 		uint64_t              h = 0, pase = 0, limp = 0;
@@ -1154,6 +1253,7 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 			norm.clear();
 			Normaliza(mem->c.t, norm, true);
 			Firmas(norm, firmas_a, h, pase, limp);
+			Orden(norm, orden_a);
 			mem->c.t.clear();
 		}
 		cb.EndRendering();
@@ -1176,8 +1276,8 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 	std::atomic<bool>     fin_rotacion {false};
 	auto                  mem_p = std::make_unique<CbMem>();
 	CommandBuffer&        prim  = mem_p->Cb();
-	std::vector<Img>      imgs_b(NImg + 1);
-	for (uint32_t i = 0; i <= NImg; ++i) imgs_b[i].vista = IdVista0 + i;
+	EstadoM               imgs_b;
+	std::vector<uint32_t> mat(n_draws, 0); // (PROHIBIDO GRABAR) veces que se materializo cada draw (tiene que ser 1)
 	Heap                  heap_b {&anillo_b, 0, pool_render()}, heap_r {&anillo_r, 0, pool_render(), IdAnilloRender + 1};
 	std::vector<uint64_t> norm, norm_s, norm_r;
 	uint64_t              fh = 0, fpase = 0, flimp = 0, tick = 0;
@@ -1187,6 +1287,7 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 		norm.clear();
 		Normaliza(mem_p->c.t, norm, true);
 		Firmas(norm, firmas_b, fh, fpase, flimp);
+		Orden(norm, orden_b);
 		mem_p->c.t.clear();
 	};
 	// La politica de la prueba (la del emulador: el backend Kyty, docs §22).
@@ -1211,7 +1312,9 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 		std::mt19937_64*                        r;
 		std::atomic<uint64_t>*                  completado;
 		CommandBuffer*                          prim;
-		std::vector<Img>*                       imgs_b;
+		EstadoM*                                imgs_b;
+		std::vector<uint32_t>*                  mat;
+		Cmd*                                    traza_p;
 		Heap*                                   heap_b;
 		Heap*                                   heap_r;
 		std::vector<uint8_t>*                   anillo_r;
@@ -1222,7 +1325,7 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 		std::function<void()>                   vacia;
 		Resultado*                              res;
 		std::vector<std::unique_ptr<Scratch>>   sc;
-		std::array<uint64_t, 4>                 violaciones {};
+		std::array<uint64_t, 8>                 violaciones {}; // (por FalloUnion: 6 valores)
 
 		[[nodiscard]] bool EnOrden(const ElemD& x) const { return x.orden; }
 		[[nodiscard]] bool EsDraw(const ElemD& x) const { return !x.orden; }
@@ -1326,7 +1429,77 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 		// Un elemento por el camino de siempre (la serie de la prueba) en el primario.
 		void Serie(const ElemD& el) {
 			if (el.orden) prim->Handle().setLineWidth(static_cast<float>(1000 + el.i)); // (marca de un elemento en orden)
-			else SerialDraw(*w, (*draws)[el.i], *prim, *imgs_b, *heap_b);
+			else ++(*mat)[el.i], SerialDraw(*w, (*draws)[el.i], *prim, *imgs_b, *heap_b);
+			vacia();
+		}
+		// ---- PROHIBIDO GRABAR
+		// Prevalidacion (dentro del Prohibido::Ambito del backend): la consulta pura de lo que MaterializaD haria, contra el
+		// estado actual; cada punto que grabaria llama a Necesita y sale sin efectos. Se comprueba que no cambia NADA.
+		void Prevalida(const ElemD& el, size_t, Mt::BackendMt::Prevalidacion& pv) {
+			namespace P          = Mt::Prohibido;
+			const DrawD&  d      = (*draws)[el.i];
+			const EstadoM antes  = *imgs_b;
+			const size_t  t0     = traza_p->t.size();
+			const uint64_t cab0  = heap_b->cabeza;
+			const bool     pase0 = prim->IsRendering();
+			++res->prevalidadas;
+			PrevalidaImpl(d, pv);
+			if (!(antes == *imgs_b) || traza_p->t.size() != t0 || heap_b->cabeza != cab0 || prim->IsRendering() != pase0)
+				++res->cambios_prevalida;
+		}
+		void PrevalidaImpl(const DrawD& d, Mt::BackendMt::Prevalidacion& pv) {
+			namespace P = Mt::Prohibido;
+			if (d.termina) {
+				pv.termina = true;
+				return;
+			}
+			if (d.ev_flush && !op->punto_sin_comprobar && P::Necesita(P::Punto::Flush)) return;
+			if (d.ev_subida != 0 && P::Necesita(P::Punto::Subida)) return;
+			if (d.ev_endrend) {
+				prim->EndRendering(); // (REAL, context.cpp: con el modo activo y un pase abierto pide grabar y sale sin efectos)
+				if (P::Necesita(P::Punto::EndRendering)) return;
+			}
+			auto& im = imgs_b->imgs;
+			// (la decision de barrera pura de Image::Transit: layout Y acceso; el control solo mira el layout)
+			const auto barrera = [&](uint32_t i, vk::ImageLayout l, vk::AccessFlags2 a) {
+				const bool b = im[i].layout != l || (!op->consulta_solo_layout && im[i].access != a);
+				if (b && op->consulta_cambia) im[i].Transit(l, a, *prim); // (control: la consulta transita de verdad)
+				return b;
+			};
+			if (d.ev_transit != 0 && barrera(d.ev_transit, vk::ImageLayout::eTransferDstOptimal, AccForzado) &&
+			    P::Necesita(P::Punto::Barrera))
+				return;
+			bool sale = false;
+			BuferesLeidos(d, [&](uint32_t b) {
+				if (sale) return;
+				if (imgs_b->sucio[b] != 0 && P::Necesita(P::Punto::Subida)) sale = true;
+				pv.usos.push_back({(uint64_t {2} << 32) | b, true}); // (lectura sin subida)
+			});
+			if (sale) return;
+			if (d.invalida != 0) pv.usos.push_back({(uint64_t {2} << 32) | (d.invalida - 1), false}); // (la cambia)
+			TransitsAdjuntos(*w, d, [&](uint32_t i, vk::ImageLayout l, vk::AccessFlags2 a) {
+				if (sale) return;
+				if (barrera(i, l, a) && P::Necesita(P::Punto::Barrera)) sale = true;
+				pv.usos.push_back({(uint64_t {1} << 32) | i, true});
+			});
+			if (sale) return;
+			// (sitio que PG-1/2/3 no cubrian: las transiciones de texturas de CommitBindings estan en GRABA, no en
+			// materializa; la prevalidacion las consulta tambien, si no el secundario leeria sin la barrera)
+			TransitsTexturas(*w, d, im, [&](uint32_t i, vk::ImageLayout l, vk::AccessFlags2 a) {
+				if (sale) return;
+				if (barrera(i, l, a) && P::Necesita(P::Punto::Barrera)) sale = true;
+				pv.usos.push_back({(uint64_t {1} << 32) | i, true});
+			});
+		}
+		bool Materializa(const ElemD& el, size_t) {
+			++(*mat)[el.i];
+			const size_t t0 = traza_p->t.size();
+			const bool   t  = MaterializaD(*w, (*draws)[el.i], *prim, *imgs_b);
+			if (traza_p->t.size() != t0) ++res->graba_mat; // (prevalidada: no podia grabar nada)
+			return t;
+		}
+		void GrabaMaterializada(const ElemD& el, size_t) {
+			GrabaD(*w, (*draws)[el.i], *prim, imgs_b->imgs, *heap_b);
 			vacia();
 		}
 		[[nodiscard]] std::unique_lock<std::mutex> AmbitoUnion() { return std::unique_lock<std::mutex>(w->render); }
@@ -1335,11 +1508,6 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 			// Un build optimizado que termina justo entre la traduccion y la union (la carrera de FindGraphicsFast, B1).
 			GK::Union u;
 			u.promueve = [this] { Promueve(*w); };
-			u.transita = [this](const G::UsoImagen& x) {
-				auto& im = (*imgs_b)[x.serial];
-				if (op->transita_si_cambia && im.layout == static_cast<vk::ImageLayout>(x.layout)) return;
-				im.Transit(static_cast<vk::ImageLayout>(x.layout), vk::AccessFlags2(static_cast<VkAccessFlags2>(x.acceso)), *prim);
-			};
 			u.globales.v = {w->bda_gen.load(), w->bda_ptr.load(), IdFallo, IdLod};
 			u.control_compara_handle = op->compara_handle;
 			u.control_sin_promover   = op->sin_promover;
@@ -1363,20 +1531,27 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 		// Tras un Execute: S (el secundario normalizado al ejecutarlo) == R (la serie de esas draws desde aqui).
 		void Ejecutado(uint64_t t, const GK::SegmentoKyty&, std::span<const size_t> elems, std::span<const ElemD> e) {
 			*tick = t;
-			Serie(e, elems, *norm_r);
+			Serie(e, elems, *norm_r, nullptr, nullptr, true);
 			if (*norm_s != *norm_r) ++res->dif_seg;
 			vacia();
 			if (*tick > retraso) completado->store(*tick - retraso, std::memory_order_release);
 		}
 		// R: la serie de esas draws desde el estado de ahora (tras las transiciones), pase cerrado al empezar y al acabar.
+		// `ya_materializadas`: tras un Execute, R es solo la GRABACION (GrabaD) de esas draws: su materializacion ya se hizo
+		// en el primario (rehacerla desde el estado de despues daria, p. ej., la subida de un bufer que la propia draw
+		// invalida despues de leerlo).
 		void Serie(std::span<const ElemD> e, std::span<const size_t> elems, std::vector<uint64_t>& out,
-		           std::vector<Img>* imgs = nullptr, std::vector<uint64_t>* ganchos = nullptr) {
+		           std::vector<Img>* imgs = nullptr, std::vector<uint64_t>* ganchos = nullptr, bool ya_materializadas = false) {
 			auto           mem_r  = std::make_unique<CbMem>();
 			CommandBuffer& cr     = mem_r->Cb();
-			auto           imgs_r = imgs != nullptr ? *imgs : *imgs_b;
+			EstadoM        imgs_r = *imgs_b;
+			if (imgs != nullptr) imgs_r.imgs = *imgs;
 			Heap           hr {anillo_r, heap_r->cabeza, heap_r->pool, IdAnilloRender + 1};
 			t_ganchos_r = ganchos;
-			for (const size_t k: elems) SerialDraw(*w, (*draws)[e[k].i], cr, imgs_r, hr);
+			for (const size_t k: elems) {
+				if (ya_materializadas) GrabaD(*w, (*draws)[e[k].i], cr, imgs_r.imgs, hr);
+				else SerialDraw(*w, (*draws)[e[k].i], cr, imgs_r, hr);
+			}
 			t_ganchos_r = nullptr;
 			cr.EndRendering();
 			for (size_t i = 0; i < mem_r->c.t.size(); i += 2 + mem_r->c.t[i + 1]) res->barreras_ref += mem_r->c.t[i] == BAR2;
@@ -1400,15 +1575,9 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 		}
 		void SerieDescartada(const GK::SegmentoKyty& s, std::span<const ElemD> e, std::span<const size_t> elems,
 		                     std::vector<uint64_t>& llamadas, std::vector<uint64_t>& ganchos) {
-			// Desde el estado de ahora con las transiciones de la union aplicadas en una copia (en un buffer descartado).
-			auto imgs = *imgs_b;
-			{
-				auto           mem_t = std::make_unique<CbMem>();
-				CommandBuffer& ct    = mem_t->Cb();
-				for (const auto& x: s.seg.usos)
-					imgs[x.serial].Transit(static_cast<vk::ImageLayout>(x.layout), vk::AccessFlags2(static_cast<VkAccessFlags2>(x.acceso)), ct);
-			}
-			Serie(e, elems, llamadas, &imgs, &ganchos);
+			// Desde el estado de ahora (prevalidado: ninguna transicion ni subida pendiente), en un buffer descartado.
+			(void)s;
+			Serie(e, elems, llamadas, nullptr, &ganchos);
 		}
 		[[nodiscard]] std::string Diferencia(const std::vector<uint64_t>& s, const std::vector<uint64_t>& rr) const {
 			size_t i = 0, k = 0;
@@ -1428,7 +1597,7 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 		void Viola(GK::FalloUnion f) { ++violaciones[static_cast<size_t>(f)]; }
 	};
 	// Los elementos: las draws y, a veces, un elemento "en orden" (etiqueta, espera: trozo propio, camino de siempre).
-	Pol pol {&w, &op, &draws, &graphics, &pools, &mem_h, pequeno, &r, &completado, &prim, &imgs_b, &heap_b, &heap_r,
+	Pol pol {&w, &op, &draws, &graphics, &pools, &mem_h, pequeno, &r, &completado, &prim, &imgs_b, &mat, &mem_p->c, &heap_b, &heap_r,
 	         &anillo_r, &norm_s, &norm_r, &tick, retraso, vacia, &res, {}, {}};
 	auto& g = Mt::Enganche::G();
 	g     = Mt::Enganche::Estado {g.cfg};
@@ -1442,7 +1611,9 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 		Mt::BackendMt::Backend<Pol> be(pol, pools, hilos, op.verifica);
 		Mt::BackendMt::Controles    ctl;
 		ctl.union_en_cerrojo = op.union_en_cerrojo;
-		ctl.transita_vacio   = op.transita_vacio;
+		ctl.sin_prevalidar   = op.sin_prevalidar;
+		ctl.particion_mala   = op.particion_mala;
+		ctl.sin_repetidos    = op.sin_repetidos;
 		ctl.seccion_cerrada  = op.seccion_cerrada;
 		be.SetControles(ctl);
 		Mt::Orquestador<Mt::BackendMt::Backend<Pol>> orq(be, cfg);
@@ -1507,9 +1678,18 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 	res.draws_serie = g.draws_serie;
 	res.en_orden    = g.en_orden;
 	res.cuenta_mal  = g.draws_total != n_draws;
+	res.prohibido_seg = g.prohibido_seg, res.repetido_seg = g.repetido_seg, res.termina_seg = g.termina_seg;
+	for (size_t i = 0; i < res.puntos.size(); ++i) res.puntos[i] = g.prohibido_punto[i];
+	for (const auto m: mat) res.mat_mal += m != 1;
 	if (std::getenv("ENLACE_LOG") != nullptr) Mt::Enganche::Log(true);
 	prim.EndRendering();
 	vacia();
+	res.fuera_orden = FueraDeOrden(orden_a, orden_b);
+	if (res.fuera_orden != 0 && std::getenv("ENLACE_DBG") != nullptr) {
+		size_t k = 0;
+		while (k < orden_a.size() && k < orden_b.size() && orden_a[k] == orden_b[k]) ++k;
+		std::printf("  orden: %zu/%zu, primero distinto %zu\n", orden_a.size(), orden_b.size(), k);
+	}
 	if (firmas_a != firmas_b) {
 		++res.dif_firmas;
 		if (std::getenv("ENLACE_DBG") != nullptr) {
@@ -1547,8 +1727,14 @@ void Imprime(const char* t, const Resultado& r, double s) {
 	            "\n",
 	            r.dif_seg, r.barreras_ref, r.bind_muerto, r.exec_muerto, r.dif_firmas, r.retirados_al_final);
 	std::printf("  (5c) en serie %" PRIu64 ", en orden %" PRIu64 ", violaciones I-a/I-b/I-c %" PRIu64 ", verificados %" PRIu64
-	            ", diferencias del verificador %" PRIu64 ", recuento de draws distinto %" PRIu64 "\n  cortes:",
+	            ", diferencias del verificador %" PRIu64 ", recuento de draws distinto %" PRIu64 "\n",
 	            r.draws_serie, r.en_orden, r.violaciones, r.verificados, r.verif_dif, r.cuenta_mal);
+	std::printf("  (prohibido grabar) fuera de orden %" PRIu64 ", cambios de estado al prevalidar %" PRIu64
+	            ", materializadas 0 o 2+ veces %" PRIu64 ", comandos al materializar %" PRIu64 "; prevalidadas %" PRIu64
+	            ", segmentos a serie: por punto %" PRIu64 " (barrera %" PRIu64 ", EndRendering %" PRIu64 ", subida %" PRIu64
+	            ", Flush %" PRIu64 "), por recurso repetido %" PRIu64 ", por draw que termina %" PRIu64 "\n  cortes:",
+	            r.fuera_orden, r.cambios_prevalida, r.mat_mal, r.graba_mat, r.prevalidadas, r.prohibido_seg, r.puntos[0],
+	            r.puntos[1], r.puntos[2], r.puntos[4], r.repetido_seg, r.termina_seg);
 	for (size_t i = 1; i < r.motivos.size(); ++i)
 		if (r.motivos[i] != 0) std::printf(" [%s] %" PRIu64, Mt::Trad::Nombre(static_cast<Motivo>(i)), r.motivos[i]);
 	std::printf("\n");
@@ -1622,9 +1808,13 @@ int main(int argc, char** argv) {
 	    {"control: la union compara el handle (ABA), sin EBR para que el valor se reutilice", {.sin_ebr = true, .compara_handle = true}},
 	    {"control: la union no promueve antes de comparar", {.sin_promover = true}},
 	    {"control: la union no mira los globales del BufferCache (tabla BDA)", {.sin_globales = true}},
-	    {"control: la union transita solo si cambia el layout", {.transita_si_cambia = true}},
+	    {"control I1: la consulta de barrera mira el layout y no el acceso", {.consulta_solo_layout = true}},
 	    {"control 5c: union dentro de un cerrojo de la cache (I-a, simulado)", {.union_en_cerrojo = true}},
-	    {"control 5c: Union::transita vacio (I-b)", {.transita_vacio = true}},
+	    {"control I-b: union sin prevalidar", {.sin_prevalidar = true}},
+	    {"control prohibido: un punto sin comprobacion (Flush)", {.punto_sin_comprobar = true}},
+	    {"control prohibido: una consulta que cambia estado (transita al prevalidar)", {.consulta_cambia = true}},
+	    {"control prohibido: particion mal hecha (media materializada y luego todo a serie)", {.particion_mala = true}},
+	    {"control prohibido: sin la regla de recursos repetidos", {.sin_repetidos = true}},
 	    {"control 5c: Seccion del trozo cerrada antes de la union (I-c)", {.seccion_cerrada = true}},
 	    {"control 5c: el verificador con un traductor que graba otro dato", {.verifica = true, .control_t_dato = true}},
 	    {"control 5c: el verificador con un gancho/efecto distinto", {.verifica = true, .control_ganchos = true}}};

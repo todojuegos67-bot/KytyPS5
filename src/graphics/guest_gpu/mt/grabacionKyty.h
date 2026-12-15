@@ -15,10 +15,13 @@
 //
 // Union (hilo de render, en orden; Ejecuta): descartes sin efectos (Grabacion::ReabreConLimpieza; publicacion dinamica;
 // globales del BufferCache distintos (M2); promocion pendiente hecha y generacion de algun pipeline distinta (B1)) ->
-// EndRendering del primario -> transiciones de TODOS los usos del segmento (PlanLayouts: layout + acceso, el mismo
-// Transit que la serie aunque el layout coincida; I1) -> por cada efecto en orden: InicioPase =
+// EndRendering del primario -> por cada efecto en orden: InicioPase =
 // FrameGen::OnBeginRendering(state), UsoPipeline = BindPipelineHandle -> Pools::Execute -> Valla::Marcar(tick) ->
 // InvalidateGraphicsState -> si Grabacion::DejaPaseConLimpieza: ResumeRendering(ultimo).
+// (PROHIBIDO GRABAR, docs §24) Las transiciones NO las hace la union: las hace AcquireRenderTargets en MaterializaDraw,
+// draw a draw, en la fase en orden de backendMt.h; antes, la prevalidacion (Mt::Prohibido::Ambito) asegura que ninguna
+// draw del segmento necesita grabar nada en el primario (barrera, EndRendering, subida, copia, Flush, limpieza): si alguna
+// lo necesita, el segmento entero va a serie sin materializar nada.
 #include "graphics/guest_gpu/mt/extractorKyty.h"
 #include "graphics/guest_gpu/mt/grabacion.h"
 #include "graphics/host_gpu/renderer/mhSecondaries.h"
@@ -161,9 +164,12 @@ struct EntradaDraw {
 struct Union {
 	// (B1) PipelineCache::PromueveMt: m_mutex + PromoteOptimized, como la busqueda con cerrojo de la serie.
 	std::function<void()> promueve;
-	// (I1) El Transit de la serie para un uso del segmento (image.Transit(layout, acceso, ..., primario)): se llama para
-	// CADA uso, aunque el layout ya coincida (Transit decide la barrera por layout Y acceso, como en serie).
-	std::function<void(const Grabacion::UsoImagen&)> transita;
+	// (I-b, PROHIBIDO GRABAR) `prevalidado`: todas las draws del segmento pasaron la prevalidacion (MaterializaDraw con
+	// Mt::Prohibido::Ambito contra el estado actual: ningun punto pidio grabar, ningun recurso repetido sin asegurar,
+	// ninguna termina). `materializado`: despues, MaterializaDraw real de todas, en orden (sus Transit de
+	// AcquireRenderTargets ya hechos, sin grabar nada). La union ya no transita nada.
+	bool prevalidado   = false;
+	bool materializado = false;
 	// (M2) Los globales del BufferCache de ahora (GlobalesActuales).
 	Grabacion::Globales globales {};
 	// (5c, I-c) La TexMt::Seccion del trozo del segmento: tiene que seguir ABIERTA durante la union y el Execute (los
@@ -176,16 +182,12 @@ struct Union {
 };
 // (5c) Las condiciones de la union, comprobadas al entrar en Ejecuta (y por el verificador, que no ejecuta): I-a, ningun
 // cerrojo de la cache de pipelines ni de los compiladores tomado en este hilo (PipelineMt::CerrojosEnEsteHilo() == 0);
-// I-b, `transita` puesto (se llama para cada uso, en el primario, antes del Execute); I-c, `seccion` abierta. Sale con
-// EXIT (activo tambien con KYTY_FINAL) y el motivo; `sin_salir` (solo las pruebas) devuelve el motivo en vez de salir.
-enum class FalloUnion : uint8_t { Ninguno = 0, DentroDeCerrojo, SinTransita, SeccionCerrada };
+// I-b (PROHIBIDO GRABAR), el segmento prevalidado y, para ejecutar (`para_ejecutar`), sus draws ya materializadas; I-c,
+// `seccion` abierta. Sale con EXIT (activo tambien con KYTY_FINAL) y el motivo; `sin_salir` (solo las pruebas) devuelve el
+// motivo en vez de salir. PrevalidaIncoherente: la usa backendMt.h si la materializacion real termina tras prevalidar.
+enum class FalloUnion : uint8_t { Ninguno = 0, DentroDeCerrojo, SinPrevalidar, SinMaterializar, SeccionCerrada, PrevalidaIncoherente };
 [[nodiscard]] const char* Nombre(FalloUnion f) noexcept;
-FalloUnion CompruebaUnion(const Union& u, bool sin_salir = false);
-
-// (5c, I-b) El Transit de la serie para un uso del segmento, en el primario: el `Image::Transit` real con el layout y el
-// acceso del plan y el rango de la vista materializada (el mismo que pasa AcquireRenderTargets / CommitBindings). Lo usa
-// `Union::transita` del backend Kyty con la imagen y el rango que da la materializacion de los aciertos.
-void TransitaKyty(Image& image, const ImageSubresourceRange& rango, const Grabacion::UsoImagen& uso, CommandBuffer& primario);
+FalloUnion CompruebaUnion(const Union& u, bool sin_salir = false, bool para_ejecutar = false);
 
 // Hilo de render: los globales que AppendNativeWrites leeria ahora.
 [[nodiscard]] Grabacion::Globales GlobalesActuales(BufferCache& cache);

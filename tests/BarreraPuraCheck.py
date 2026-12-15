@@ -48,7 +48,14 @@ blk = cut(n, "namespace {\n// (mt PROHIBIDO GRABAR) Las etapas destino", "\n}\n\
 stage_body = cut(blk, "	const auto transfer_access =", "	return destination_stage;\n", False)
 reads_new = cut(blk, "constexpr vk::AccessFlags2 kTransitReads =", ";\n")
 n = n.replace(blk, "", 1)
-guard_transit = "	if (Mt::Prohibido::Activo() && TransitProhibida(destination_layout, destination_access, range)) return; // (mt §24)\n"
+# (pg4, integracion) Con el modo activo Transit solo pregunta y sale sin efectos aunque no haga falta barrera.
+guard_transit = ("	// (mt §24) Con el modo activo (prevalidacion) Transit solo PREGUNTA y sale sin efectos, haga falta barrera o no: los\n"
+                 "	// efectos sin comando (P7, LaneSync::Note, LiveTrace, Envio1, PushSharedState/M7 de GetBarriers) los hace la\n"
+                 "	// materializacion real, con el modo apagado.\n"
+                 "	if (Mt::Prohibido::Activo()) {\n"
+                 "		(void)TransitProhibida(destination_layout, destination_access, range);\n"
+                 "		return;\n"
+                 "	}\n")
 if n.count(guard_transit) != 1: fail("guardia de Transit")
 n = n.replace(guard_transit, "", 1)
 n = n.replace("	const vk::PipelineStageFlags2 destination_stage = TransitStage(destination_access);\n", stage_body, 1)
@@ -58,6 +65,9 @@ norm = lambda s: re.sub(r"\s+", " ", s.split("=", 1)[1])
 if norm(reads_old) != norm(reads_new): fail("kTransitReads != reads de Transit")
 guards = re.findall(r"\tif \(Mt::Prohibido::Necesita\(Mt::Prohibido::Punto::\w+\)\) return[ a-z]*; // \(mt PROHIBIDO GRABAR, §24\)\n", n)
 for g in guards: n = n.replace(g, "", 1)
+# (pg4) guardias de SparseRellenar / SparseUpdate (ligados de memoria y cola)
+for g in re.findall(r"\tif \(Mt::Prohibido::Necesita\(Mt::Prohibido::Punto::Otro\)\) return[ 0]*; // \(mt §24, pg4: ligados de memoria / cola\)\n", n):
+    n = n.replace(g, "", 1)
 print("image.cpp: guardias de punto quitadas:", len(guards))
 # Declaraciones nuevas de image.h no estan en image.cpp. Comparacion del archivo entero:
 r1 = n == io

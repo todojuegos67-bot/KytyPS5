@@ -856,7 +856,13 @@ bool Image::TransitProhibida(vk::ImageLayout destination_layout, vk::AccessFlags
 
 void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
                     std::optional<ImageSubresourceRange> range, vk::CommandBuffer command_buffer) {
-	if (Mt::Prohibido::Activo() && TransitProhibida(destination_layout, destination_access, range)) return; // (mt §24)
+	// (mt §24) Con el modo activo (prevalidacion) Transit solo PREGUNTA y sale sin efectos, haga falta barrera o no: los
+	// efectos sin comando (P7, LaneSync::Note, LiveTrace, Envio1, PushSharedState/M7 de GetBarriers) los hace la
+	// materializacion real, con el modo apagado.
+	if (Mt::Prohibido::Activo()) {
+		(void)TransitProhibida(destination_layout, destination_access, range);
+		return;
+	}
 	Envio1::Scope  envio1_layout(Envio1::TexLayout); // (envio1: a transition that records a barrier)
 	constexpr auto writes = vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eShaderStorageWrite |
 	                        vk::AccessFlagBits2::eColorAttachmentWrite |
@@ -1540,6 +1546,7 @@ void Image::NegrasMagentaFill(uint32_t levels) {
 }
 
 uint32_t Image::SparseRellenar(uint32_t first, uint32_t last) {
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Otro)) return 0; // (mt §24, pg4: ligados de memoria / cola)
 	if (!SparseIsPerLevel(backing) || info.data.Empty()) return 0;
 	const uint32_t levels = std::min<uint32_t>(info.resources.levels, static_cast<uint32_t>(info.mip_layout.size()));
 	uint64_t       offsets[16] {}, sizes[16] {};
@@ -1552,6 +1559,7 @@ uint32_t Image::SparseRellenar(uint32_t first, uint32_t last) {
 }
 
 void Image::SparseUpdate(uint64_t begin, uint64_t end, uint64_t gone_begin, uint64_t gone_end) {
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Otro)) return; // (mt §24, pg4: ligados de memoria / cola)
 	if (backing.sparse == nullptr || info.data.Empty() || info.resources.layers == 0) return;
 	// (N1, KYTY_TEX_NATIVA) Textura nativa: memoria de video por mip, la de los mips que el juego tiene comprometidos.
 	if (SparseIsPerLevel(backing)) {

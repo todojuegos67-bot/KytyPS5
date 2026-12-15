@@ -1,4 +1,5 @@
 #include "common/assert.h"
+#include "graphics/guest_gpu/mt/prohibidoGrabar.h" // (mt PROHIBIDO GRABAR)
 #include "local/tej-coser-sonda.h" // (tej-corte)
 #include "local/tej-gancho.h"      // (tej-end: clave del rendering)
 #include "local/sombras-xpr-medir.h" // (sombras-xpr-args, KYTY_SOMBRAS_XPR_MEDIR=1)
@@ -311,6 +312,7 @@ void CommandBuffer::EndRendering() const {
 	if (!m_rendering) {
 		return;
 	}
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::EndRendering)) return; // (mt §24, pg4: graba vkCmdEndRendering)
 	TejCoser::t_end_key = TejGancho::Key(m_render_state); // (tej-end)
 	TejMismo::t_end_state = m_render_state, TejMismo::t_end_valid = true; // (tej-mismo)
 	Handle().endRendering();

@@ -74,6 +74,12 @@ struct Estado {
 	// (Ejecuta y comprobaciones) y serie (camino de siempre de las draws no compuestas).
 	uint64_t draws_serie = 0, segmentos = 0, en_orden = 0;
 	uint64_t t_ns = 0, espera_ns = 0, union_ns = 0, serie_ns = 0;
+	// (PROHIBIDO GRABAR, fase en orden de backendMt.h, docs §24) segmentos enteros a serie ANTES de materializar: por un
+	// punto que pidio grabar en la prevalidacion (y cual fue el primero), por un recurso repetido entre draws con un uso que
+	// la consulta no asegura, y por una draw que termina (m.termina); prevalidaciones incoherentes (materializar grabo o
+	// termino tras prevalidar sin aviso: 0 siempre).
+	uint64_t prohibido_seg = 0, repetido_seg = 0, termina_seg = 0, incoherentes = 0;
+	std::array<uint64_t, 8> prohibido_punto {};
 	std::chrono::steady_clock::time_point ultimo = std::chrono::steady_clock::now();
 	bool                                  anunciado = false;
 };
@@ -122,12 +128,23 @@ inline void Log(bool forzar = false) {
 	            static_cast<unsigned long long>(s.draws_orq), static_cast<unsigned long long>(s.draws_total), ms(s.render_ns),
 	            s.render_n != 0 ? static_cast<double>(s.render_ns) / 1e6 / static_cast<double>(s.render_n) : 0.0,
 	            ms(s.espera_ns), ms(s.union_ns), ms(s.serie_ns), ms(s.t_ns));
+	std::printf("[mt] prohibido grabar: segmentos a serie por punto %llu (barrera %llu, EndRendering %llu, subida %llu, "
+	            "copia %llu, Flush %llu, limpieza %llu, otro %llu), por recurso repetido %llu, por draw que termina %llu, "
+	            "incoherentes %llu\n",
+	            static_cast<unsigned long long>(s.prohibido_seg), static_cast<unsigned long long>(s.prohibido_punto[0]),
+	            static_cast<unsigned long long>(s.prohibido_punto[1]), static_cast<unsigned long long>(s.prohibido_punto[2]),
+	            static_cast<unsigned long long>(s.prohibido_punto[3]), static_cast<unsigned long long>(s.prohibido_punto[4]),
+	            static_cast<unsigned long long>(s.prohibido_punto[5]), static_cast<unsigned long long>(s.prohibido_punto[6]),
+	            static_cast<unsigned long long>(s.repetido_seg), static_cast<unsigned long long>(s.termina_seg),
+	            static_cast<unsigned long long>(s.incoherentes));
 	std::fflush(stdout);
 	s.envios = {};
 	s.cortes = {};
 	s.trozos = s.descartes = s.verificados = s.diferencias = s.draws_orq = s.draws_total = 0;
 	s.render_ns = s.render_n = 0;
 	s.draws_serie = s.segmentos = s.en_orden = s.t_ns = s.espera_ns = s.union_ns = s.serie_ns = 0;
+	s.prohibido_seg = s.repetido_seg = s.termina_seg = s.incoherentes = 0;
+	s.prohibido_punto = {};
 	s.ultimo                 = now;
 }
 

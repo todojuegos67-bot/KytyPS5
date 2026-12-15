@@ -191,6 +191,9 @@ def reconstruye(texto):
         if 'PROHIBIDO GRABAR' in l and (l.startswith('#include') or l.startswith('namespace PGrab') or 'PGrab::Necesita' in l):
             i += 1
             continue
+        if 'PGrab::Activo()' in l and '(mt §24, pg4:' in l: # (pg4, integracion: llamantes de BeginGuestReadback)
+            i += 1
+            continue
         if l.strip().startswith('// (PROHIBIDO GRABAR)'):
             while not L[i].strip().startswith('if (PGrab::Activo())'):
                 i += 1

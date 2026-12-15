@@ -235,7 +235,8 @@ Motivo ConstruyeDrawT(const EntradaDraw& in, DrawT& out) {
 		st.height        = std::min(st.height, d.desc.info.extent.height);
 		st.num_layers    = std::min(st.num_layers, d.desc.view_info.layer_count);
 		// (I1) El acceso base de la serie (AcquireRenderTargets); el eShaderRead que la serie anade segun el estado actual
-		// de la imagen lo vuelve a decidir la M en `Union::transita` (estado real, como la serie).
+		// de la imagen lo decide la M en AcquireRenderTargets (MaterializaDraw, estado real, como la serie); la prevalidacion
+		// (PROHIBIDO GRABAR) manda el segmento a serie si ese Transit pondria una barrera.
 		out.usos.push_back({v.serial, v.layout, Grabacion::Rol::AdjuntoProf,
 		                    static_cast<uint64_t>(static_cast<VkAccessFlags2>(vk::AccessFlagBits2::eDepthStencilAttachmentRead |
 		                                                                      vk::AccessFlagBits2::eDepthStencilAttachmentWrite))});
@@ -328,24 +329,23 @@ Grabacion::Globales GlobalesActuales(BufferCache& cache) {
 const char* Nombre(FalloUnion f) noexcept {
 	switch (f) {
 		case FalloUnion::DentroDeCerrojo: return "I-a: union dentro de un cerrojo de la cache de pipelines o de los compiladores";
-		case FalloUnion::SinTransita: return "I-b: union sin Union::transita (las transiciones de la serie no se harian)";
+		case FalloUnion::SinPrevalidar: return "I-b: union de un segmento sin prevalidar (PROHIBIDO GRABAR)";
+		case FalloUnion::SinMaterializar: return "I-b: Execute de un segmento sin materializar sus draws (MaterializaDraw)";
+		case FalloUnion::PrevalidaIncoherente:
+			return "I-b: la materializacion real termino una draw que la prevalidacion dio por buena";
 		case FalloUnion::SeccionCerrada: return "I-c: TexMt::Seccion del trozo nula o cerrada antes de su union y Execute";
 		default: return "ninguno";
 	}
 }
 
-FalloUnion CompruebaUnion(const Union& u, bool sin_salir) {
+FalloUnion CompruebaUnion(const Union& u, bool sin_salir, bool para_ejecutar) {
 	FalloUnion f = FalloUnion::Ninguno;
 	if (PipelineMt::CerrojosEnEsteHilo() != 0) f = FalloUnion::DentroDeCerrojo;
-	else if (!u.transita) f = FalloUnion::SinTransita;
+	else if (!u.prevalidado) f = FalloUnion::SinPrevalidar;
+	else if (para_ejecutar && !u.materializado) f = FalloUnion::SinMaterializar;
 	else if (u.seccion == nullptr || !u.seccion->ok()) f = FalloUnion::SeccionCerrada;
 	if (f != FalloUnion::Ninguno && !sin_salir) EXIT("[mt] %s\n", Nombre(f));
 	return f;
-}
-
-void TransitaKyty(Image& image, const ImageSubresourceRange& rango, const Grabacion::UsoImagen& uso, CommandBuffer& primario) {
-	image.Transit(static_cast<vk::ImageLayout>(uso.layout), vk::AccessFlags2(static_cast<VkAccessFlags2>(uso.acceso)), rango,
-	              primario.Handle());
 }
 
 bool SeDescartaria(const CommandBuffer& primario, const SegmentoKyty& s, const Union& u) {
@@ -373,7 +373,7 @@ void Suelta(SegmentoKyty& s) {
 }
 
 bool Ejecuta(CommandBuffer& primario, MhSecondaries::Pools& pools, SegmentoKyty& s, uint64_t tick_entrega, const Union& u) {
-	(void)CompruebaUnion(u); // (5c: I-a, I-b, I-c; EXIT si falla, antes de tocar nada)
+	(void)CompruebaUnion(u, false, true); // (5c: I-a, I-b, I-c; EXIT si falla, antes de tocar nada)
 	auto& seg = s.seg;
 	if (!seg.draws) {
 		seg.valla->Marcar(Grabacion::Libre);
@@ -386,10 +386,8 @@ bool Ejecuta(CommandBuffer& primario, MhSecondaries::Pools& pools, SegmentoKyty&
 		return false;
 	}
 	primario.EndRendering();
-	// (I1) Las transiciones de la serie para cada uso del segmento (PlanLayouts: layout + acceso), aunque el layout ya
-	// coincida: vkCmdExecuteCommands no sincroniza nada, y Transit pone la barrera por el cambio de acceso.
-	for (const auto& uso: seg.usos) // (I-b: transita existe, CompruebaUnion)
-		u.transita(uso);
+	// (PROHIBIDO GRABAR) Sin transiciones aqui: las hizo AcquireRenderTargets en MaterializaDraw, y la prevalidacion
+	// aseguro que ningun Transit de las draws del segmento (adjuntos y texturas, layout Y acceso: I1) grababa una barrera.
 	for (const auto& ef: seg.efectos) {
 		if (ef.tipo == Grabacion::Efecto::Tipo::UsoPipeline)
 			(void)BindPipelineHandle(*static_cast<const PipelineCache::Pipeline*>(ef.pipeline_obj));
