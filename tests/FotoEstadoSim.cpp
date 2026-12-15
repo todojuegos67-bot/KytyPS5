@@ -26,7 +26,11 @@
 #include <vector>
 
 namespace {
-enum Op : uint32_t { SET = 1, SETIND, IBASE, NINST, WRITE, IB, DRAW, DRAWIND, PUSH, POP, CLEAR, CONDEXEC, NOP, SALTA, INCDE, MARCA, ETIQUETA };
+enum Op : uint32_t { SET = 1, SETIND, IBASE, NINST, WRITE, IB, DRAW, DRAWIND, PUSH, POP, CLEAR, CONDEXEC, NOP, SALTA, INCDE, MARCA, ETIQUETA, DISP };
+// (log 20261215-220559) Registros 48..63: los de compute; un dispatch lee 48..51 (sus "SGPR usadas"). La serie del
+// modelo los deja a 0 tras cada dispatch (como la serie del emulador, que no conserva el estado de compute que leeria un
+// draw): un draw no lee compute ni un dispatch el grafico; la comparacion es por clase (FotoMtIgualClase).
+constexpr uint32_t RegCompute = 48, UsadasCompute = 4;
 constexpr uint32_t NReg = 64, NMem = 256;
 uint32_t H(Op op, uint32_t len) { return (op << 8u) | len; }
 
@@ -45,6 +49,7 @@ struct Opc {
 	bool omite_setind = false, ib_no_seguido = false, orden_cambiado = false, gpu_escribe = false;
 	bool pasada_antes_del_reseteo = false, sin_resync = false, omite_marcador = false;
 	bool tabla_sin_registro = false;
+	bool comparar_todo = false; // (control: compara todo el estado en cada draw/dispatch, como antes)
 	bool con_sucias = false; // (tablas con datos de la GPU sin descargar: la pasada para; solo la serie base) // (log 20261215-203731: la pasada lee un bloque indirecto sin ver sus escrituras pendientes) // (revision: Reset/ResetDeCe; ventana sin resincronizar)
 	size_t tope = Libs::Graphics::Mt::Foto::TopeFotos;
 };
@@ -112,7 +117,28 @@ struct Proc {
 		res->resync += rs;
 		if (i == SIZE_MAX) return void(++res->sin_foto);
 		++res->comparadas;
-		if (!((*fotos)[i]->e == s)) ++res->dif;
+		const Estado& f = (*fotos)[i]->e;
+		bool          igual;
+		if (o->comparar_todo) {
+			Estado m_cs = s; // (lo que la serie deja en m_cs: los SET del dispatch no llegan)
+			for (uint32_t k = RegCompute; k < NReg; ++k) m_cs.r[k] = 0, m_cs.tipo[k] = 0;
+			igual = f == m_cs;
+		} else if (((p[0] >> 8u) == DISP)) {
+			igual = true;
+			for (uint32_t k = RegCompute; k < RegCompute + UsadasCompute; ++k) igual = igual && f.r[k] == s.r[k] && f.tipo[k] == s.tipo[k];
+		} else {
+			igual = f.pushed == s.pushed && f.ibase == s.ibase && f.ninst == s.ninst && f.de == s.de && f.marcador == s.marcador;
+			for (uint32_t k = 0; k < RegCompute; ++k)
+				igual = igual && f.r[k] == s.r[k] && f.tipo[k] == s.tipo[k] && f.guardado[k] == s.guardado[k];
+		}
+		if (!igual) {
+			++res->dif;
+			if (std::getenv("FOTO_DBG") != nullptr && res->dif < 4) {
+				std::printf("dif en op %u:", p[0] >> 8u);
+				for (uint32_t k = 0; k < NReg; ++k) if (f.r[k] != s.r[k] || f.tipo[k] != s.tipo[k]) std::printf(" r%u %x/%x t%u/%u", k, f.r[k], s.r[k], f.tipo[k], s.tipo[k]);
+				std::printf(" pushed %d/%d ninst %u/%u de %u/%u marc %u/%u ibase %u/%u\n", f.pushed, s.pushed, f.ninst, s.ninst, f.de, s.de, f.marcador, s.marcador, f.ibase, s.ibase);
+			}
+		}
 	}
 	void Run(const std::vector<uint32_t>& l, bool salta_tramos) {
 		for (size_t at = 0; at < l.size() && !parada;) {
@@ -120,7 +146,7 @@ struct Proc {
 			const Op        op  = static_cast<Op>(p[0] >> 8u);
 			const uint32_t  len = p[0] & 0xffu;
 			at += len;
-			if (op == DRAW || op == DRAWIND) Hook(p);
+			if (op == DRAW || op == DRAWIND || op == DISP) Hook(p);
 			// (control: orden cambiado) la pasada aplica el SET siguiente antes que este
 			if (pasada && o->orden_cambiado && op == SET && at < l.size() && (l[at] >> 8u) == SET) {
 				const uint32_t* q = l.data() + at;
@@ -138,6 +164,9 @@ struct Proc {
 							while (!lista->load(std::memory_order_acquire)) std::this_thread::yield();
 						for (size_t k = 0; k + len < at; ++k) const_cast<uint32_t&>(l[k]) = H(NOP, 1); // (reescrito)
 					}
+					break;
+				case DISP:
+					// (la serie ejecuta con los valores de sus SET: ese es el estado efectivo; lo que no guarda es m_cs, ver Hook)
 					break;
 				case MARCA:
 					if (!(pasada && o->omite_marcador)) s.marcador = p[1];
@@ -206,6 +235,11 @@ std::vector<uint32_t> Lista(std::mt19937_64& r, size_t n, uint32_t nib, bool con
 		else if (k < 85) l.insert(l.end(), {H(INCDE, 1)});
 		else if (k < 86 && con_ib) l.insert(l.end(), {H(MARCA, 2), 1 + static_cast<uint32_t>(r() % 2)});
 		else if (k < 87 && con_ib && r() % 8 == 0) l.insert(l.end(), {H(ETIQUETA, 1)});
+		else if (k >= 95 && con_ib) { // un dispatch con sus SGPR usadas escritas antes (y a veces otra de compute no usada)
+			for (uint32_t j = 0; j < UsadasCompute; ++j) l.insert(l.end(), {H(SET, 3), RegCompute + j, static_cast<uint32_t>(r())});
+			if (r() % 2 == 0) l.insert(l.end(), {H(SET, 3), RegCompute + UsadasCompute + static_cast<uint32_t>(r() % 12), static_cast<uint32_t>(r())});
+			l.insert(l.end(), {H(DISP, 1)});
+		}
 		else if (k < 87) l.insert(l.end(), {H(CONDEXEC, 3), static_cast<uint32_t>(r() % NMem), 1 + static_cast<uint32_t>(r() % 3)});
 		else if (k < 89 && con_salta) { // un tramo de draws solos (sin estado) que la serie salta
 			const uint32_t m = r() % 50 == 0 ? 300 + static_cast<uint32_t>(r() % 300) : 1 + static_cast<uint32_t>(r() % 4); // (a veces > ventana)
@@ -351,7 +385,8 @@ int main(int argc, char** argv) {
 	           {"control: pasada antes de Reset/ResetDeCe (la revision de ddb814323)", {.pasada_antes_del_reseteo = true}},
 	           {"control: ventana sin resincronizar (la serie salta mas de 256 draws)", {.sin_resync = true}},
 	           {"control: la pasada no aplica los NOP de marcador de user data (log 20261215-202444)", {.omite_marcador = true}},
-	           {"control: la pasada lee el bloque indirecto sin su registro (log 20261215-203731)", {.tabla_sin_registro = true}}};
+	           {"control: la pasada lee el bloque indirecto sin su registro (log 20261215-203731)", {.tabla_sin_registro = true}},
+	           {"control: comparar todo el estado en cada paquete (log 20261215-220559)", {.comparar_todo = true}}};
 	for (const auto& c: ctl) {
 		Res acc;
 		std::mt19937_64 r(77);

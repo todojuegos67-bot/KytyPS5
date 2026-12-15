@@ -108,6 +108,7 @@ struct Pasada {
 	Rastro                             rastro_pasada, rastro_serie;
 	std::vector<uint32_t>              tabla; // (un bloque indirecto leido a traves del registro de la pasada)
 	std::unique_ptr<RastroEscrituras>  esc_pasada = std::make_unique<RastroEscrituras>(), esc_serie = std::make_unique<RastroEscrituras>();
+	size_t                             pendiente = SIZE_MAX; // (serie) foto del dispatch cuyo DispatchDirect/Indirect aun no corrio
 	bool                               dcb_volcada = false; // (la primera diferencia de esta DCB ya volcada)
 	// (revision bd82e0f5f, 3) Las tablas de los bloques indirectos de la DCB (y de sus IB), miradas en el hilo de render al
 	// empezar la DCB: escritas por la GPU sin descargar (`sucias`) o no. La pasada decide SOLO con esto (determinista): una

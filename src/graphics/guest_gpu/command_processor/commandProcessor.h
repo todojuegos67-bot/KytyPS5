@@ -256,6 +256,8 @@ private:
 	void FotoMtEscanea(Mt::Foto::Pasada& p, std::span<const uint32_t> commands, uint32_t nivel); // [MT-FOTO]
 	void FotoMtToma(Mt::Foto::Estado& e) const; // [MT-FOTO]
 	[[nodiscard]] bool FotoMtIgual(const Mt::Foto::Estado& e) const; // [MT-FOTO]
+	[[nodiscard]] bool FotoMtIgualClase(const Mt::Foto::Estado& e, uint32_t clase) const; // [MT-FOTO]
+	void FotoMtEfectivo() noexcept; // [MT-FOTO]
 	// (rn-envio) La lista nativa de un tramo de DCB parada en un WAIT_REG_MEM: se reanuda al volver a `m_rn_paquete`.
 	::RnEnvio::Lista*   m_rn_lista   = nullptr;
 	const uint32_t*     m_rn_paquete = nullptr;

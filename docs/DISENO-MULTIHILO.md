@@ -852,3 +852,9 @@ de linea).
   "..draw" es algo que la serie hace entre decodificar el draw y comparar). En la primera diferencia de cada DCB (20 por
   partida) se vuelcan en lineas [mt-foto-escrituras] TODAS las escrituras del campo distinto desde el inicio de la DCB, de
   la pasada (hasta la foto) y de la serie (hasta el draw), en palabras desde el draw.
+
+### 28.x Log 20261215-220559: comparacion por clase y estado efectivo del dispatch
+- La serie consume SET_SH_REG(0x76)/SET_SH_REG_INDIRECT/DISPATCH fuera del bucle principal (lane, Port2, compute-puro, tramos RnEnvio); su m_cs no refleja los cs_user_sgpr con que el dispatch se ejecuta. m_cs no es la fuente de verdad.
+- VERIFICA compara ahora por clase (draw = estado grafico; dispatch = estado compute), como SameGraphicsState/SameComputeState. `dif_todo` mantiene la comparacion antigua para medir.
+- Estado efectivo: FotoMtEfectivo() en DispatchDirect compara el estado compute con que el dispatch se ejecuta de verdad contra la foto pendiente (efectivo_comparadas/efectivo_dif).
+- Sim: la serie ejecuta con los valores de sus SET (efectivo); control `comparar todo` contra el m_cs desfasado -> DETECTADO.

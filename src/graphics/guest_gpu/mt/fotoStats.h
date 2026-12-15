@@ -16,7 +16,9 @@ struct Stats {
 	uint64_t parcheadas = 0, corte_gpu = 0, corte_escrita = 0, corte_sin_escanear = 0;
 	uint64_t espera_inicio_ns = 0, espera_cierre_ns = 0, escaneo_ns = 0; // hilo de render: esperar a la pasada al empezar/acabar una DCB; escanear sus tablas // bloques indirectos: leidos por el registro / pasada parada
 	uint64_t sobre_tope = 0, resync = 0; // draws sin foto por el tope por DCB; emparejados fuera de la ventana
-	uint64_t comparadas = 0, iguales = 0, diferencias = 0, sin_foto = 0; // (KYTY_MT_VERIFICA=1)
+	uint64_t comparadas = 0, iguales = 0, diferencias = 0, sin_foto = 0;
+	uint64_t dif_todo = 0; // (diferencias si se compara TODO el estado, como antes)
+	uint64_t efectivo_comparadas = 0, efectivo_dif = 0, efectivo_sin_ejecutar = 0; // dispatch: estado con que corre DispatchDirect/Indirect // (KYTY_MT_VERIFICA=1)
 	uint64_t pasada_ns = 0, compara_ns = 0, espera_ns = 0, render_ns = 0; // pasada (en su hilo); en el hilo de render: comparar, esperar fotos, lanzar
 	uint64_t bytes_foto = 0; // sizeof de una foto (registros de contexto, guardados, uconfig, shader y estado de draw)
 	uint64_t bytes_max  = 0; // lo maximo que ocupo el vector de fotos de una DCB
@@ -64,9 +66,11 @@ inline void Log(double seg, bool verifica) {
 	            static_cast<double>(s.render_ns) / 1e6 / f, static_cast<double>(s.espera_inicio_ns) / 1e6 / f,
 	            static_cast<double>(s.espera_cierre_ns) / 1e6 / f);
 	if (verifica)
-		std::printf("; VERIFICA: comparadas %llu, iguales %llu, DIFERENCIAS %llu, sin foto %llu, resincronizados %llu, comparar %.3f ms/frame (esperando fotos %.3f)",
+		std::printf("; VERIFICA (por clase: draw = estado grafico, dispatch = compute): comparadas %llu, iguales %llu, DIFERENCIAS %llu (comparando todo %llu), dispatches al ejecutarse %llu con %llu distintos (%llu sin pasar por DispatchDirect), sin foto %llu, resincronizados %llu, comparar %.3f ms/frame (esperando fotos %.3f)",
 		            static_cast<unsigned long long>(s.comparadas), static_cast<unsigned long long>(s.iguales),
-		            static_cast<unsigned long long>(s.diferencias), static_cast<unsigned long long>(s.sin_foto), static_cast<unsigned long long>(s.resync),
+		            static_cast<unsigned long long>(s.diferencias), static_cast<unsigned long long>(s.dif_todo),
+		            static_cast<unsigned long long>(s.efectivo_comparadas), static_cast<unsigned long long>(s.efectivo_dif),
+		            static_cast<unsigned long long>(s.efectivo_sin_ejecutar), static_cast<unsigned long long>(s.sin_foto), static_cast<unsigned long long>(s.resync),
 		            static_cast<double>(s.compara_ns) / 1e6 / f, static_cast<double>(s.espera_ns) / 1e6 / f);
 	std::printf("\n");
 	if (verifica && s.diferencias != 0) {
@@ -84,6 +88,7 @@ inline void Log(double seg, bool verifica) {
 	s.desglose_otros = 0;
 	s.hay_primera = false;
 	s.dcbs = s.dcbs_ccb = s.fotos = s.incompletas = s.parcheadas = s.corte_gpu = s.corte_escrita = s.corte_sin_escanear = s.sobre_tope = s.resync = s.comparadas = s.iguales = s.diferencias = s.sin_foto = 0;
+	s.dif_todo = s.efectivo_comparadas = s.efectivo_dif = s.efectivo_sin_ejecutar = 0;
 	s.pasada_ns = s.compara_ns = s.espera_ns = s.render_ns = s.bytes_max = 0;
 	s.espera_inicio_ns = s.espera_cierre_ns = s.escaneo_ns = 0;
 	s.frame_log = s.frame;
