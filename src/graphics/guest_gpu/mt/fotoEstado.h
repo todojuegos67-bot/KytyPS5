@@ -16,9 +16,11 @@
 #include "graphics/guest_gpu/mt/fotoStats.h"
 #include "local/speculation-state.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -62,16 +64,25 @@ struct Foto {
 	Estado          e;
 };
 
-// Una por procesador de la cola 0 (hilo de render).
+// Una para la cola 0. La PASADA corre en su propio hilo (Kyty.Foto, opcion 1 de §28: fuera del hilo de render): el render
+// le da la DCB y sigue; el hilo publica las fotos en orden (`publicadas`, release). La serie (KYTY_MT_VERIFICA=1) busca la
+// foto de cada draw entre las publicadas y, si aun no esta, espera a que el hilo la publique o acabe (`lista`).
 struct Pasada {
-	std::unique_ptr<CommandProcessor> cp; // (estado solo)
-	Spec::State                       record;
-	std::vector<std::unique_ptr<Foto>> fotos; // (reutilizadas entre DCB: sin reservar por draw)
-	size_t                            n = 0, cursor = 0;
-	bool                              tomando = false; // true: en la pasada (toma); false: en la serie (compara)
-	bool                              verifica = false;
-	Rastro                            rastro_pasada, rastro_serie;
-	std::vector<uint32_t>             tabla; // (un bloque indirecto leido a traves del registro de la pasada)
+	std::unique_ptr<CommandProcessor>  cp; // (estado solo; solo lo toca el hilo de la pasada mientras `lista` es false)
+	Spec::State                        record;
+	std::vector<std::unique_ptr<Foto>> fotos; // (TopeFotos punteros desde el principio: el vector nunca se mueve)
+	std::atomic<size_t>                publicadas {0};
+	std::atomic<bool>                  lista {true};
+	std::atomic<uint64_t>              pedido {0};
+	std::span<const uint32_t>          commands;
+	size_t                             n = 0;      // (hilo de la pasada)
+	size_t                             cursor = 0; // (hilo de render)
+	bool                               verifica = false;
+	Rastro                             rastro_pasada, rastro_serie;
+	std::vector<uint32_t>              tabla; // (un bloque indirecto leido a traves del registro de la pasada)
+	// Contadores del hilo de la pasada; el render los suma a Stats cuando `lista` (acquire).
+	uint64_t w_ns = 0, w_fotos = 0, w_dcbs = 0, w_incompletas = 0, w_sobre_tope = 0, w_parcheadas = 0, w_corte_gpu = 0,
+	         w_corte_escrita = 0;
 };
 
 } // namespace Libs::Graphics::Mt::Foto

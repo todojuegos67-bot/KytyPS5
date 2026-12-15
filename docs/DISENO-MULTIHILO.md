@@ -804,3 +804,24 @@ de linea).
   base por DCB y, por draw, solo los registros escritos desde la foto anterior (los manejadores escriben por las tablas
   g_hw_*_func: registrar offset+valor en la pasada; ~decenas de palabras por draw en vez de 6720 B); (3) o solo lo que lee
   el traductor (extractorKyty: registros del draw, user SGPR usadas por etapa, programa), comparado igual.
+- (log 20261215-203731-145, rapidos encendidos) Diferencias dominantes en `m_cs.cs_regs` (+0x380 = data_addr del shader de
+  CS) y user data de CS hueco 0 USADO, en draws/dispatches tras un SET_SH_REG_INDIRECT (0x63) o SET_CONTEXT_REG_INDIRECT
+  (0x9f) precedido de un WRITE_DATA (0x37) en la misma DCB (rastros de pasada y serie). **Causa (codigo)**: la pasada de
+  estado guarda las escrituras de la DCB en su `Spec::State` (WriteData/DmaData: `record->Journal`), pero los manejadores
+  de los bloques indirectos (CpOpIndirect*Regs) leen la tabla DIRECTAMENTE de la memoria del juego: la pasada leia la tabla
+  sin la escritura que la serie ya habia hecho. Arreglo (solo la pasada de la foto, `FotoMtIndirecto`): si la tabla cruza
+  lo escrito en el registro, se lee palabra a palabra por `State::ReadWord` y el manejador corre sobre esa copia; si una
+  palabra es de valor desconocido (NoteWritten) o la tabla la escribio la GPU y no esta descargada (IsRegionGpuModified /
+  HasGpuDirtyBytes: la serie la descarga antes), la pasada PARA (lo de despues, sin foto; contado). Riesgo que queda: una
+  tabla que escribe un dispatch de la MISMA DCB (la pasada no lo sabe) y memoria que la CPU reescribe durante la DCB.
+- Huecos no usados: la foto y la comparacion miran solo las user SGPR que la etapa lee (CS `cs_regs.user_sgpr`; PS/HS/GS
+  `rsrc2.user_sgpr`), con su tipo, y `count` igual (lo lee hud-anchor). El desglose dice "user data CS hueco k de n usados".
+- **Opcion 1 hecha: la pasada en su propio hilo (Kyty.Foto)**. El render copia el estado y le da la DCB (`pedido`); el
+  hilo publica las fotos en orden (`publicadas`, release; vector de punteros fijo de TopeFotos: no se mueve) y marca
+  `lista`. Sin VERIFICA el hilo de render solo lanza (y espera si la DCB anterior aun esta en la pasada). Con VERIFICA la
+  serie busca entre las publicadas y espera a la que falte. Log: "pasada X ms/frame EN SU HILO, hilo de render Y" y
+  "esperando fotos". Los contadores del hilo se suman en el render tras `lista` (acquire). El hilo lee la memoria del
+  juego y las caches (IsRegionGpuModified/HasGpuDirtyBytes) a la vez que la serie, como los hilos de prep-mt y tej.
+- FotoEstadoSim: control "la pasada lee el bloque indirecto sin su registro" (el rastro del log: WRITE_DATA y luego SET
+  indirecto) detectado; tablas de la GPU sin descargar: la pasada para y 0 diferencias; la pasada en su hilo con el mismo
+  protocolo: mismas comparaciones que sin hilo y 0 diferencias; TSan 0 avisos, control TSan (publicar antes de escribir) 23.

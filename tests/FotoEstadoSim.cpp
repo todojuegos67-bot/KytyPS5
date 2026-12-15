@@ -8,10 +8,13 @@
 // controles (deben detectarse): paquete omitido en la pasada, IB no seguido, orden cambiado, memoria escrita por la GPU
 // durante la DCB (lo que la pasada no puede ver: el riesgo real que mide el verificador), pasada antes del reseteo de la DCB
 // (Reset/ResetDeCe) y ventana sin resincronizar. Ademas: tramos de mas de 256 draws saltados (resincroniza) y el tope.
-//   g++ -std=c++20 -O2 -I src tests/FotoEstadoSim.cpp -o foto && ./foto 3000000 3
+//   g++ -std=c++20 -O2 -pthread -I src tests/FotoEstadoSim.cpp -o foto && ./foto 3000000 3
+//   TSan: -O1 -g -fsanitize=thread; FOTO_CONTROL_TSAN=1 publica la foto antes de escribirla (control: avisos de TSan).
 #include "graphics/guest_gpu/mt/fotoBusca.h"
 
 #include <array>
+#include <atomic>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -58,6 +61,9 @@ struct Proc {
 	size_t                                   n = 0, cursor = 0;
 	Res*                                     res = nullptr;
 	std::vector<uint8_t>* gpu_sucia = nullptr; // (tablas que la GPU escribio: la serie las descarga; la pasada para)
+	// (con hilo: el protocolo del emulador, graphicsRun.cpp FotoMtPaso/FotoMtEmpieza) publicadas en orden, lista al acabar.
+	std::atomic<size_t>* publicadas = nullptr;
+	std::atomic<bool>*   lista      = nullptr;
 	bool                  parada    = false;
 	uint32_t Lee(uint32_t a) const {
 		if (record != nullptr && !o->tabla_sin_registro)
@@ -71,14 +77,34 @@ struct Proc {
 	void Hook(const uint32_t* p) {
 		if (pasada) {
 			if (n >= o->tope) return void(++res->sobre_tope);
+			if (publicadas != nullptr) {
+				static const bool control_tsan = std::getenv("FOTO_CONTROL_TSAN") != nullptr; // (publica ANTES de escribir)
+				if (!(*fotos)[n]) (*fotos)[n] = std::make_unique<Foto>();
+				auto& f = *(*fotos)[n];
+				if (control_tsan) publicadas->store(n + 1, std::memory_order_release);
+				f.paquete = p, f.e = s;
+				publicadas->store(++n, std::memory_order_release);
+				return;
+			}
 			if (n == fotos->size()) fotos->push_back(std::make_unique<Foto>());
 			auto& f = *(*fotos)[n++];
 			f.paquete = p, f.e = s;
 			return;
 		}
 		++res->draws;
-		bool         rs = false;
-		const size_t i  = Libs::Graphics::Mt::Foto::Busca(*fotos, n, cursor, p, rs, o->sin_resync);
+		bool   rs = false;
+		size_t i  = SIZE_MAX;
+		if (publicadas != nullptr) {
+			i = Libs::Graphics::Mt::Foto::Busca(*fotos, publicadas->load(std::memory_order_acquire), cursor, p, rs, o->sin_resync);
+			for (uint32_t k = 0; i == SIZE_MAX; ++k) {
+				const bool acabada = lista->load(std::memory_order_acquire);
+				i = Libs::Graphics::Mt::Foto::Busca(*fotos, publicadas->load(std::memory_order_acquire), cursor, p, rs, o->sin_resync);
+				if (acabada) break;
+				if (k > 64) std::this_thread::yield();
+			}
+		} else {
+			i = Libs::Graphics::Mt::Foto::Busca(*fotos, n, cursor, p, rs, o->sin_resync);
+		}
 		res->resync += rs;
 		if (i == SIZE_MAX) return void(++res->sin_foto);
 		++res->comparadas;
@@ -177,7 +203,7 @@ std::vector<uint32_t> Lista(std::mt19937_64& r, size_t n, uint32_t nib, bool con
 	return l;
 }
 
-Res Caso(uint64_t semilla, size_t paquetes, const Opc& o) {
+Res Caso(uint64_t semilla, size_t paquetes, const Opc& o, bool hilo = false) {
 	std::mt19937_64 r(semilla);
 	std::vector<std::vector<uint32_t>> ibs;
 	for (uint32_t i = 0; i < 6; ++i) ibs.push_back(Lista(r, 5 + r() % 40, 0, false, false)); // (IB sin IB dentro)
@@ -201,6 +227,25 @@ Res Caso(uint64_t semilla, size_t paquetes, const Opc& o) {
 	pasada.s = pasada0, pasada.mem = &mem, pasada.record = &record, pasada.ibs = &ibs, pasada.pasada = true, pasada.o = &o;
 	pasada.fotos = &fotos, pasada.res = &res, pasada.gpu_sucia = &gpu_sucia;
 	const auto mem0 = mem;
+	if (hilo) { // la pasada en su hilo, a la vez que la serie (sobre una copia de la memoria: ver la cabecera)
+		std::vector<uint32_t> mem_pasada = mem;
+		Res                   res_pasada;
+		std::atomic<size_t>   publicadas {0};
+		std::atomic<bool>     lista {false};
+		fotos.resize(o.tope < 100000 ? o.tope : 100000);
+		pasada.mem = &mem_pasada, pasada.res = &res_pasada, pasada.publicadas = &publicadas;
+		std::thread t([&] {
+			pasada.Run(dcb, false);
+			lista.store(true, std::memory_order_release);
+		});
+		Proc serie;
+		serie.s = serie0, serie.mem = &mem, serie.ibs = &ibs, serie.o = &o, serie.fotos = &fotos, serie.res = &res;
+		serie.publicadas = &publicadas, serie.lista = &lista;
+		serie.Run(dcb, true);
+		t.join();
+		res.fotos = pasada.n, res.paradas = pasada.parada, res.sobre_tope = res_pasada.sobre_tope;
+		return res;
+	}
 	pasada.Run(dcb, false);
 	res.fotos = pasada.n;
 	res.paradas = pasada.parada;
@@ -235,6 +280,23 @@ int main(int argc, char** argv) {
 		            static_cast<unsigned long long>(acc.paradas));
 		ok = ok && acc.dif == 0 && acc.comparadas + acc.sin_foto == acc.draws &&
 		     acc.resync != 0 && acc.paradas != 0 && (acc.sin_foto != 0) == (acc.paradas != 0);
+	}
+	{ // La pasada en su hilo (el protocolo del emulador): mismos resultados que en serie; con TSan, 0 avisos.
+		std::mt19937_64 r(99);
+		uint64_t        dif_hilo = 0, dif_ref = 0, comp_hilo = 0, comp_ref = 0;
+		for (uint64_t hechos = 0; hechos < total / 3 + 1000;) {
+			const size_t   n  = 50 + r() % 4000;
+			const uint64_t sm = r();
+			const Res      a  = Caso(sm, n, Opc {.con_sucias = true}, true);
+			const Res      b  = Caso(sm, n, Opc {.con_sucias = true}, false);
+			dif_hilo += a.dif, dif_ref += b.dif, comp_hilo += a.comparadas, comp_ref += b.comparadas;
+			hechos += n;
+		}
+		const bool bien = dif_hilo == 0 && comp_hilo == comp_ref && dif_ref == 0;
+		std::printf("pasada en su hilo: comparadas %llu (sin hilo %llu), diferencias %llu -> %s\n",
+		            static_cast<unsigned long long>(comp_hilo), static_cast<unsigned long long>(comp_ref),
+		            static_cast<unsigned long long>(dif_hilo), bien ? "OK" : "FALLO");
+		ok = ok && bien;
 	}
 	{ // Tope de fotos por DCB (pequeno a proposito): sin diferencias; los draws sobre el tope, sin foto.
 		Res acc;
