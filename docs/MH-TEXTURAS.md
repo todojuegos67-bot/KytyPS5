@@ -81,6 +81,63 @@ TextureCache::ImageDesc d;
 ImageId id = textures.MaterializeImage(ticket, resources.MappingEpoch(), d);
 ```
 
+## Vista de solo lectura para grabar (paso 4, 15/12)
+
+Con el ticket opaco un traductor no podía grabar ninguna draw (DISENO-MULTIHILO §13). Ahora, **solo con acierto**, el
+ticket lleva un handle de solo lectura (`ImageTicket::Vista()` → `TexMt::VistaMt`): `VkImageView`, `VkImage`, `serial`,
+layout esperado, formato de la vista, ancho, alto, capas y muestras (lo que necesitan un descriptor y un render target).
+
+```cpp
+// traductor: la seccion es del TROZO (se guarda en su salida), no del hilo
+out.seccion = TexMt::Seccion::Abrir();                                   // antes de la primera busqueda
+auto t = textures.ResolveImageMt(desc, exact, may_fail, resources.MappingEpoch(), out.seccion);
+const TexMt::VistaMt* v = t.Vista();
+if (v == nullptr) return Cortar(t.HadHit() ? Motivo::VistaNueva : Motivo::FalloImagen);
+if (!plan.Requerir(v->serial, v->layout, elem)) return Cortar(Motivo::TransicionLayout);
+// ... graba con v->vista / v->layout (descriptor, VkRenderingAttachmentInfo)
+// materializacion (hilo de render, en orden)
+ImageId id = textures.MaterializeImage(t, resources.MappingEpoch(), d);
+vk::ImageView view = textures.FindTexture(id, d);   // (o FindRenderTarget / FindDepthTarget): subidas, limpiezas: M
+// ... image.Transit(...) del uso, como hoy
+if (!TextureCache::MtVistaSigue(t, id, view, image.backing.state.layout)) -> descartar desde esa draw (MaterializarAciertos)
+// Unir: transiciones previas del plan, secundario; despues out.seccion.Cerrar()
+```
+
+- **Dónde sale la vista.** `TexMt::TablaVistas` (textureCacheMt.h): (id empaquetado, clave de la vista) → `VistaMt`,
+  publicada por el hilo de render en `FindTexture`/`FindRenderTarget`/`FindDepthTarget` (la vista que ya creó
+  `Image::FindView`) y leída sin cerrojo (secuencia por entrada, todo atómico). Un traductor **no crea vistas**: si la
+  vista de esa imagen con ese `view_info` y ese tipo de enlace no está publicada, no hay handle y corta (`VistaNueva`).
+  Una colisión de clave solo podría dar otra vista viva; la materialización la compara y la tira.
+- **Vida (EBR).** Mismo protocolo que `BcMh::ReadSection`, pero la `TexMt::Seccion` pertenece al trozo (la abre el
+  traductor, la cierra el orquestador tras unir; puede cerrarse desde otro hilo). `UnregisterImage` quita las vistas de
+  la imagen de la tabla **después** de subir la época y toma una marca (`Retirar`). `EraseRetired` no destruye la imagen
+  (ni sus vistas, que solo destruye `~Image`) mientras haya una sección abierta con época menor que la marca
+  (`TablaVistas::Destruible`, `MinimoAbierto` leído una vez por pasada; si aún quedaba algo publicado, se quita y se
+  aplaza a la pasada siguiente). Una imagen aparcada (`ParkImage`) no se destruye: su vista sigue siendo válida; su
+  re-registro sube la época y la materialización lo ve.
+- **Materialización.** `MaterializarAciertos` del backend: `MaterializeImage` + el `Find*` en orden + la transición del
+  uso; `MtVistaSigue(ticket, id, view, layout)` exige mismo id (y por tanto ninguna época cambiada: si cambió, el atajo no
+  se toma y `FindImage` da otro id o el mismo con otra vista), misma vista y mismo layout. Si no, se descarta lo grabado
+  desde esa draw y se re-traduce (ya está en el orquestador).
+- **Layout esperado.** Es una predicción: `MtLayoutEsperado` (las mismas reglas que descriptors.cpp ~2848-2905 y
+  renderDraw.cpp ~973) en el momento de publicar; el backend debe llamar a `MtPublicarLayout(id, desc, view, layout)`
+  donde la draw en orden hace `image.Transit` para corregirla. Fallar la predicción solo cuesta una re-traducción.
+- **Transiciones que dependen del uso = efecto en orden.** El traductor nunca graba barreras. `TexMt::PlanLayouts`
+  (uno por secundario): el primer uso de cada imagen en el trozo apunta el efecto «transición previa» (serial, layout,
+  elemento); en la unión, la fase en orden emite esas barreras en el primario, fuera del render pass y antes de
+  ejecutar el secundario, desde el estado real de la imagen en ese momento (`Image::Transit` como hoy). Un uso posterior
+  de la **misma** imagen en el mismo trozo con **otro** layout necesitaría una barrera dentro del secundario: `Requerir`
+  da false y el traductor corta (`TransicionLayout`); tras el corte, lo que sigue va en otro secundario con su propio
+  plan. Al descartar desde una draw, `DescartarDesde(elem)` quita también sus efectos.
+- **Prohibido en un traductor** (sin cambios): crear vistas, cambiar layouts, subir datos. `MtPublicarLayout` aborta
+  desde un traductor (`ForbidOnTranslator`).
+- **Apagado.** `m_mt_vistas` solo existe con `KYTY_MT=1` y `KYTY_CACHE_MT` != 0. Con cualquiera de los dos a 0: ni
+  tabla (0 bytes), ni publicación, ni marcas; `EraseRetired` igual que antes (mínimo `UINT64_MAX`, sin consulta) y el
+  `ResolveImageMt` de 5 argumentos devuelve el ticket sin vista.
+- RAM con KYTY_MT=1: tabla de 16384 entradas (~1,3 MiB) + índice por imagen.
+
+Simulación: `tests/TexMtSim.cpp` (ver DISENO-MULTIHILO §14).
+
 ## Comprobado
 
 - `clang++ -std=c++20 -fsyntax-only` de `textureCache.cpp` limpio; los otros TU que incluyen `textureCache.h` dan los

@@ -186,3 +186,32 @@ Para desbloquear (decision de diseno, no de este paso):
    como peticion M que va antes del secundario en la union, §4 paso 2).
 3. Con 1 y 2: traductor = ejecutor lector (`ReadCatalogOf`) + `CommandProcessor` propio desde la instantanea de
    `SetStateOnly`, grabando en `Lane::Begin` con el `Ctx` instalado; los sitios de arriba pasan a T + `Apunta*`.
+
+## 14. Paso 4 (15/12): el ticket de imagen da vista de solo lectura (desbloquea el punto 1 de §13)
+
+Hecho (detalle en `docs/MH-TEXTURAS.md`, «Vista de solo lectura para grabar»):
+- `ResolveImageMt(..., const TexMt::Seccion&)`: con acierto y vista publicada, el ticket lleva `TexMt::VistaMt`
+  (VkImageView, VkImage, serial, layout esperado, formato, ancho, alto, capas, muestras). Sin vista publicada: corte
+  `VistaNueva`. Nada se crea ni se transita desde un traductor.
+- Vida: `TexMt::Seccion` (EBR como `BcMh::ReadSection`, pero del trozo: se abre al traducir y se cierra tras unir).
+  `UnregisterImage` quita las vistas y marca; `EraseRetired` no destruye hasta que ninguna sección anterior siga abierta.
+- Materialización: `TextureCache::MtVistaSigue(ticket, id, view, layout)`; si falla, `MaterializarAciertos` descarta
+  desde esa draw (ya existente).
+- Transiciones de layout: efecto «transición previa» por secundario (`TexMt::PlanLayouts`), aplicado en la unión antes
+  de ejecutar el secundario; otro layout de la misma imagen en el trozo: corte `TransicionLayout`.
+- Nuevos motivos en `mtTrad.h`: `VistaNueva`, `TransicionLayout` (salen en el log `[mt]`).
+- Con `KYTY_MT=0` o `KYTY_CACHE_MT=0` no cambia nada (ni tabla, ni publicación, ni espera de borrado).
+
+Simulación `tests/TexMtSim.cpp` (código real: TablaVistas, Seccion/Retirar/MinimoAbierto, PlanLayouts, Orquestador,
+mtTrad): traductores concurrentes, registros y bajas, alias, remapeos, cambio de modo de imagen (layout) y destrucción
+con veneno. Cada caso: pasada en frío y pasada en caliente contra el camino serial.
+- 3 semillas × 5000 casos, N=1 y N=1-8: 0 diferencias, 0 usos de vista liberada, 0 layouts mezclados en un
+  secundario, 0 secciones abiertas y 0 imágenes retiradas sin destruir al final (≈3,6 M draws con vista por semilla y
+  N; ≈187 k descartes; ≈260 k imágenes destruidas).
+- TSan (3 × 600, N=1-8, y los 4 controles): sin avisos.
+- Controles detectados: sin EBR (≈13 k usos de vista liberada), sección cerrada antes de materializar (≈13 k), no
+  comparar vista ni layout (2444 diferencias), sin plan de layouts (22 671 layouts mezclados).
+  `g++ -std=c++20 -O2 -pthread -I src tests/TexMtSim.cpp -o /tmp/texmtsim && /tmp/texmtsim 5000 3`
+
+Pendiente: punto 2 de §13 (mh-buffers) y el traductor Kyty (punto 3), que usará esto en colorRenderTarget.cpp,
+depthRenderTarget.cpp, renderDraw.cpp y descriptors.cpp (y llamará a `MtPublicarLayout` tras cada `Transit`).

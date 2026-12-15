@@ -98,13 +98,19 @@ public:
 	public:
 		[[nodiscard]] const ImageDesc& Desc() const { return m_desc; }
 		[[nodiscard]] bool             HadHit() const { return static_cast<bool>(m_hit.id); } // (solo estadistica)
+		// (paso 4) Vista de solo lectura para grabar, o null: solo con acierto, KYTY_MT=1 y pedido con una
+		// TexMt::Seccion abierta. Vale (no se destruye) mientras esa seccion siga abierta; la materializacion la
+		// compara (MtVistaSigue) y, si cambio, el orquestador descarta lo grabado desde esa draw.
+		[[nodiscard]] const TexMt::VistaMt* Vista() const { return m_tiene_vista ? &m_vista : nullptr; }
 
 	private:
 		friend class TextureCache;
-		ImageDesc  m_desc {};
-		MtImageHit m_hit {};
-		uint64_t   m_mapping_epoch = 0, m_meta_epoch = 0;
-		bool       m_exact_format = false, m_may_fail = false, m_valid = false, m_used = false;
+		ImageDesc      m_desc {};
+		MtImageHit     m_hit {};
+		TexMt::VistaMt m_vista {};
+		uint64_t       m_mapping_epoch = 0, m_meta_epoch = 0;
+		bool           m_exact_format = false, m_may_fail = false, m_valid = false, m_used = false;
+		bool           m_tiene_vista = false;
 	};
 	// Cualquier hilo, sin cerrojo y sin efectos: la peticion y lo que se ve de ella ahora. `mapping_epoch`:
 	// GpuResourceManager::MappingEpoch() leido por el llamador antes de esta llamada.
@@ -114,6 +120,22 @@ public:
 	// llamado aqui: atajo solo con las tres epocas iguales y el acierto valido bajo m_lock; si no, FindImage de cero.
 	// `desc_out` recibe la peticion (FindImage puede ajustarla, como siempre). Un ticket se materializa una sola vez.
 	[[nodiscard]] ImageId MaterializeImage(ImageTicket& ticket, uint64_t mapping_epoch_now, ImageDesc& desc_out);
+	// (paso 4, docs/MH-TEXTURAS.md) Como ResolveImageMt y, si acierta y hay vista publicada para esa imagen y esa
+	// vista (desc.view_info, desc.type), el ticket lleva su VistaMt (Vista()). `seccion` debe seguir abierta hasta que el
+	// trozo se haya materializado y unido. Sin cerrojo, sin crear nada, sin cambiar layouts: una vista que no esta
+	// publicada es "sin vista" (el traductor corta).
+	[[nodiscard]] ImageTicket ResolveImageMt(const ImageDesc& desc, bool exact_format, bool may_fail,
+	                                         uint64_t mapping_epoch, const TexMt::Seccion& seccion) const;
+	// Fase serial, tras MaterializeImage(ticket) == id y el Find* (FindTexture/FindRenderTarget/FindDepthTarget) en
+	// orden que dio `view` y, ya transitada, `layout`: lo grabado con ticket.Vista() sigue valiendo (mismo id, misma vista,
+	// mismo layout). false: descartar desde esa draw y re-traducir.
+	[[nodiscard]] static bool MtVistaSigue(const ImageTicket& ticket, ImageId id, vk::ImageView view,
+	                                       vk::ImageLayout layout) noexcept;
+	// Fase serial (donde la draw en orden hace image.Transit para este uso): publica el layout real que deja, para que
+	// la siguiente prediccion acierte. Sin efecto con KYTY_MT=0.
+	void MtPublicarLayout(ImageId id, const ImageDesc& desc, vk::ImageView view, vk::ImageLayout layout);
+	// Contadores: borrados aplazados por secciones abiertas, tabla llena.
+	[[nodiscard]] uint64_t MtVistasAplazadas() const;
 	// Sube con todo cambio del conjunto o la identidad de las imagenes registradas (ver ImageMtEpoch en el .cpp).
 	[[nodiscard]] uint64_t ImageMtEpoch() const {
 		return m_resolution_epoch.load(std::memory_order_acquire) +
@@ -422,6 +444,16 @@ private:
 	[[nodiscard]] bool            MtHitStillValidLocked(const ImageDesc& desc, MtImageHit hit);
 	void MtRecordLocked(const ImageDesc& desc, bool exact_format, bool page_mode, ImageId id, uint64_t epoch);
 	CacheMt::InsertOnlyIndex<MtImageEntry>        m_mt_images;
+	// (paso 4) Vistas publicadas para los traductores (null con KYTY_MT=0 o KYTY_CACHE_MT=0: ni RAM ni trabajo).
+	// Escritor: el hilo de render, bajo m_mt_vistas_lock (Find*, UnregisterImage, EraseRetired).
+	std::unique_ptr<TexMt::TablaVistas<14>>       m_mt_vistas;
+	mutable std::mutex                            m_mt_vistas_lock;
+	[[nodiscard]] static uint64_t MtPackId(ImageId id) noexcept {
+		return (static_cast<uint64_t>(id.generation) << 32u) | id.index;
+	}
+	[[nodiscard]] static uint64_t MtClaveVista(const ImageDesc& desc) noexcept;
+	void MtPublicarVista(ImageId id, const Image& image, const ImageDesc& desc, vk::ImageView view, vk::ImageLayout layout);
+	[[nodiscard]] static vk::ImageLayout MtLayoutEsperado(const Image& image, BindingType type) noexcept;
 	std::vector<std::unique_ptr<MtImageEntry>>    m_mt_image_entries; // (dueno de las entradas; nunca se borran)
 	static constexpr size_t                       MtImageMaxEntries = size_t {1} << 14u; // (~0,5 KiB cada una: <= ~8 MiB, solo con KYTY_CACHE_MT)
 	[[nodiscard]] ImageId     InsertImage(const ImageInfo& info, bool may_fail = false);

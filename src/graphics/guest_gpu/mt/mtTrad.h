@@ -23,6 +23,8 @@ enum class Motivo : uint8_t {
 	SubidaBufer,     // ObtainBuffer sube datos y protege paginas: es M
 	Pipeline,        // crear o esperar un pipeline: es M
 	EfectoCompartido, // etiqueta, MarkGpuWritten, lectura de vuelta, estado compartido
+	VistaNueva,       // (paso 4) acierto sin vista publicada (TexMt::TablaVistas): crearla es M
+	TransicionLayout, // (paso 4) la misma imagen con otro layout en el trozo: barrera dentro del secundario (M)
 	Num
 };
 
@@ -34,6 +36,8 @@ enum class Motivo : uint8_t {
 		case Motivo::SubidaBufer: return "subida de bufer (M)";
 		case Motivo::Pipeline: return "pipeline (M)";
 		case Motivo::EfectoCompartido: return "efecto compartido (M)";
+		case Motivo::VistaNueva: return "vista nueva (M)";
+		case Motivo::TransicionLayout: return "transicion de layout en el trozo (M)";
 		default: return "ninguno";
 	}
 }

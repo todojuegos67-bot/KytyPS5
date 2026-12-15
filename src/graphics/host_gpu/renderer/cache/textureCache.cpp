@@ -544,6 +544,8 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
 	(void)BlockClassOverlapReplaceOn(); // (its start-up line)
 	(void)SampleHtileClearOn();         // (its start-up line)
 	m_image_granules.assign((ImageGranuleSpace >> ImageGranuleBits) / 64, 0);
+	// (paso 4, mh-texturas) Vistas para los traductores solo con KYTY_MT=1 y KYTY_CACHE_MT != 0.
+	if (TexMt::VistasMtOn() && CacheMt::Mode() != 0) m_mt_vistas = std::make_unique<TexMt::TablaVistas<14>>();
 	g_report_cache               = this;
 	LiveCounters::g_image_report = [](const char* path) {
 		if (g_report_cache != nullptr) g_report_cache->WriteReport(path);
@@ -1850,6 +1852,10 @@ void TextureCache::UnregisterImage(ImageId id) {
 		}
 	}
 	StampRegistrationPages(image, m_resolution_epoch.fetch_add(1, std::memory_order_release) + 1, false);
+	if (m_mt_vistas != nullptr) { // (paso 4) sus vistas fuera de la tabla (despues de subir la epoca) y marca EBR
+		std::scoped_lock vl {m_mt_vistas_lock};
+		(void)m_mt_vistas->Quitar(MtPackId(id));
+	}
 	++m_image_granule_releases;
 	UntrackImage(id, "unregister");
 	ImagePageTable::PageRange pages {};
@@ -5541,6 +5547,96 @@ TextureCache::ImageTicket TextureCache::ResolveImageMt(const ImageDesc& desc, bo
 	return t;
 }
 
+TextureCache::ImageTicket TextureCache::ResolveImageMt(const ImageDesc& desc, bool exact_format, bool may_fail,
+                                                     uint64_t mapping_epoch, const TexMt::Seccion& seccion) const {
+	ImageTicket t = ResolveImageMt(desc, exact_format, may_fail, mapping_epoch);
+	if (!t.m_hit.id || !seccion.ok() || m_mt_vistas == nullptr) return t;
+	TexMt::VistaMt v;
+	// La seccion ya estaba abierta antes de esta lectura: si la vista estaba en la tabla, su imagen no se destruye hasta
+	// cerrarla. La epoca de imagenes se vuelve a mirar despues: una vista leida tras un (des)registro no se da.
+	if (!m_mt_vistas->Buscar(MtPackId(t.m_hit.id), MtClaveVista(desc), v) || v.vista == 0) return t;
+	if (ImageMtEpoch() != t.m_hit.epoch) return t;
+	t.m_vista       = v;
+	t.m_tiene_vista = true;
+	return t;
+}
+
+bool TextureCache::MtVistaSigue(const ImageTicket& ticket, ImageId id, vk::ImageView view, vk::ImageLayout layout) noexcept {
+	return ticket.m_tiene_vista && ticket.m_used && ticket.m_hit.id == id &&
+	       ticket.m_vista.vista == reinterpret_cast<uint64_t>(static_cast<VkImageView>(view)) &&
+	       ticket.m_vista.layout == static_cast<uint32_t>(layout);
+}
+
+uint64_t TextureCache::MtClaveVista(const ImageDesc& desc) noexcept {
+	const auto& v = desc.view_info;
+	uint64_t    h = 0xCBF29CE484222325ull;
+	const auto  mezcla = [&](uint64_t x) {
+		h ^= x;
+		h *= 0x100000001B3ull;
+		h ^= h >> 29u;
+	};
+	mezcla(static_cast<uint64_t>(desc.type));
+	mezcla(static_cast<uint64_t>(v.format));
+	mezcla(static_cast<uint64_t>(v.type));
+	mezcla(static_cast<uint64_t>(static_cast<vk::ImageAspectFlags::MaskType>(v.aspect)));
+	mezcla(uint64_t {v.base_level} | (uint64_t {v.level_count} << 32u));
+	mezcla(uint64_t {v.base_layer} | (uint64_t {v.layer_count} << 32u));
+	mezcla(static_cast<uint64_t>(v.mapping.r) | (static_cast<uint64_t>(v.mapping.g) << 16u) |
+	       (static_cast<uint64_t>(v.mapping.b) << 32u) | (static_cast<uint64_t>(v.mapping.a) << 48u));
+	mezcla(static_cast<uint64_t>(static_cast<vk::ImageUsageFlags::MaskType>(v.usage)));
+	return h == 0 ? 1 : h;
+}
+
+// La disposicion con la que la draw en orden liga este uso (descriptors.cpp ~2848-2905, renderDraw.cpp ~973). Es una
+// prediccion: la materializacion compara con el layout real (MtVistaSigue) y MtPublicarLayout la corrige.
+vk::ImageLayout TextureCache::MtLayoutEsperado(const Image& image, BindingType type) noexcept {
+	switch (type) {
+		case BindingType::RenderTarget:
+			return image.binding.is_bound ? vk::ImageLayout::eGeneral : vk::ImageLayout::eColorAttachmentOptimal;
+		case BindingType::DepthTarget:
+			return image.binding.attachment_layout != vk::ImageLayout::eUndefined ? image.binding.attachment_layout
+			                                                                     : vk::ImageLayout::eDepthStencilAttachmentOptimal;
+		case BindingType::Storage: return vk::ImageLayout::eGeneral;
+		case BindingType::Texture:
+			if (image.info.data.Empty()) return vk::ImageLayout::eGeneral;
+			if (image.binding.is_target) return image.binding.attachment_layout;
+			if (image.binding.force_general && !image.info.IsDepth()) return vk::ImageLayout::eGeneral;
+			return image.info.IsDepth() ? vk::ImageLayout::eDepthStencilReadOnlyOptimal : vk::ImageLayout::eShaderReadOnlyOptimal;
+		default: return vk::ImageLayout::eUndefined;
+	}
+}
+
+void TextureCache::MtPublicarVista(ImageId id, const Image& image, const ImageDesc& desc, vk::ImageView view,
+                                   vk::ImageLayout layout) {
+	if (m_mt_vistas == nullptr || !view || !image.registered || layout == vk::ImageLayout::eUndefined) return;
+	TexMt::VistaMt v;
+	v.vista    = reinterpret_cast<uint64_t>(static_cast<VkImageView>(view));
+	v.imagen   = reinterpret_cast<uint64_t>(static_cast<VkImage>(image.backing.image));
+	v.serial   = image.serial;
+	v.layout   = static_cast<uint32_t>(layout);
+	v.formato  = static_cast<uint32_t>(desc.view_info.format);
+	v.ancho    = image.info.extent.width;
+	v.alto     = image.info.extent.height;
+	v.capas    = desc.view_info.layer_count;
+	v.muestras = image.info.samples;
+	std::scoped_lock vl {m_mt_vistas_lock};
+	(void)m_mt_vistas->Publicar(MtPackId(id), MtClaveVista(desc), v);
+}
+
+void TextureCache::MtPublicarLayout(ImageId id, const ImageDesc& desc, vk::ImageView view, vk::ImageLayout layout) {
+	TexMt::ForbidOnTranslator("MtPublicarLayout");
+	if (m_mt_vistas == nullptr) return;
+	const auto* image = m_slot_images.try_get(id);
+	if (image == nullptr) return;
+	MtPublicarVista(id, *image, desc, view, layout);
+}
+
+uint64_t TextureCache::MtVistasAplazadas() const {
+	if (m_mt_vistas == nullptr) return 0;
+	std::scoped_lock vl {m_mt_vistas_lock};
+	return m_mt_vistas->Aplazados();
+}
+
 ImageId TextureCache::MaterializeImage(ImageTicket& ticket, uint64_t mapping_epoch_now, ImageDesc& desc_out) {
 	TexMt::ForbidOnTranslator("MaterializeImage");
 	EXIT_IF(!ticket.m_valid || ticket.m_used);
@@ -6375,6 +6471,7 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 	}
 	const auto view = image.FindView(desc.view_info);
 	NameImageBinding(m_graphics, image, view, desc.type, desc.view_info);
+	if (m_mt_vistas != nullptr) MtPublicarVista(id, image, desc, view, MtLayoutEsperado(image, desc.type)); // (paso 4)
 	// (12-10m) TEXTURAS AL MOMENTO: la vista 2D muestreada queda publicada sin cerrojo para el hilo del juego (escena / sombras)
 	if (view && desc.type == BindingType::Texture && desc.view_info.type == vk::ImageViewType::e2D && desc.view_info.base_layer == 0 &&
 	    desc.view_info.layer_count == 1 && desc.view_info.usage == vk::ImageUsageFlagBits::eSampled &&
@@ -6431,6 +6528,7 @@ vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) 
 	TrackImageDownload(id, image);
 	const auto view = image.FindView(desc.view_info);
 	NameImageBinding(m_graphics, image, view, desc.type, desc.view_info);
+	if (m_mt_vistas != nullptr) MtPublicarVista(id, image, desc, view, MtLayoutEsperado(image, desc.type)); // (paso 4)
 	return view;
 }
 
@@ -6482,6 +6580,7 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 	}
 	const auto view = image.FindView(desc.view_info);
 	NameImageBinding(m_graphics, image, view, desc.type, desc.view_info);
+	if (m_mt_vistas != nullptr) MtPublicarVista(id, image, desc, view, MtLayoutEsperado(image, desc.type)); // (paso 4)
 	return view;
 }
 
@@ -9499,9 +9598,17 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 }
 
 void TextureCache::EraseRetired() {
+	// (paso 4) Una imagen cuya vista pudo ver un traductor no se destruye mientras siga abierta una seccion de antes de
+	// su marca (TexMt::Seccion; con KYTY_MT=0 m_mt_vistas es null y nada cambia).
+	const uint64_t minimo = m_mt_vistas != nullptr ? TexMt::MinimoAbierto() : UINT64_MAX;
+	const auto     destruible = [&](ImageId id) {
+		std::scoped_lock vl {m_mt_vistas_lock};
+		return m_mt_vistas->Destruible(MtPackId(id), minimo);
+	};
 	std::erase_if(m_retired, [&](const auto& retired) {
 		if (!Spec::PacketsPassed(retired.second)) return false;
 		if (NatFijada(retired.first.index)) return false; // (sombras-puras: una lista nativa aun la muestrea)
+		if (m_mt_vistas != nullptr && !destruible(retired.first)) return false;
 		if (const auto* gone = m_slot_images.try_get(retired.first)) RtNativo::Baja(gone->serial); // (RT-NATIVO)
 		m_slot_images.erase(retired.first);
 		m_erase_epoch.fetch_add(1, std::memory_order_release);
