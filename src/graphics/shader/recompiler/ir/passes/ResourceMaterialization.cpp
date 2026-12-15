@@ -1596,6 +1596,7 @@ bool BoundableWriteOperand(const Program& program, Value value, Value predicate,
 
 namespace {
 bool GpuSizedWrittenEnabled(uint64_t shader_hash);
+void NoteChainVerdict(const ResourcePlan& plan);
 bool GpuSizedDynamicEnabled();
 bool GpuSizedDynamicDefault();
 
@@ -1944,6 +1945,8 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 	for (const auto& read: program.srt_reads) {
 		plan.srt_reads.push_back({Clone(read.value), read.flat_offset});
 	}
+	// KYTY_SRT_GPU_380B=1: veredicto de la regla automatica antes de las decisiones de abajo.
+	NoteChainVerdict(plan);
 	// A proven uniform factor can decide a branch even when its other lanes are unknown.
 	// Keep only that Boolean structure, never the varying shader dependency graph.
 	Value unknown;
@@ -2363,27 +2366,97 @@ bool GpuSizedDynamicEnabled() {
 std::mutex                   g_380b_mutex;
 std::unordered_set<uint64_t> g_380b_fallback;
 std::atomic<uint32_t>        g_380b_fallback_count {0};
+// Regla automatica (15/12, desensamblado de los 7 CS): con KYTY_SRT_GPU_380B=1 el camino GPU vale
+// para un shader solo si NINGUNA direccion base de sus V# de bufer (dword 0) se calcula con un valor
+// leido del SRT (suma, resta, producto o desplazamiento sobre una lectura plana): las bases deben
+// ser punteros leidos tal cual, datos de usuario o inmediatos. 380b6ffba703cef1 y 48ba2226632e8209
+// lo cumplen (bases = s_load_dwordx2 de 0x48/0x50/0x58/0x60/0xb0/0x18; las cuentas planas 0x7c/0x80
+// solo van a num_records, comparaciones en la GPU y datos guardados). Los 5 del tick colgado con
+// KYTY_SRT_GPU_CADENA (c4697eed: base = s4 + [0x78]; b8b17176 y eabe1303: base = s3 + [0x80]*16 +
+// [0x9c]*32 + 0x80; 554f62f1: base = s4 + [0x88]; 65730dab: base = s4 + [0x78] y s3 + [0x9c]*32)
+// sacan la direccion de sus sub-arrays de cuentas del mismo bloque que escribe la GPU: con la cota
+// fija de 64 MB su extension escrita y sus lecturas dejan de corresponder al reparto real -> se
+// quedan en el camino antiguo (espera exacta). KYTY_SRT_GPU_380B=2: solo 380b, como en 8df04c6bc.
+std::mutex                             g_chain_mutex;
+std::unordered_map<uint64_t, uint8_t> g_chain_verdict; // 1 seguro, 2 rechazado
+bool Gpu380bOnlyHash() {
+	static const bool only = [] {
+		const char* value = std::getenv("KYTY_SRT_GPU_380B");
+		return value != nullptr && value[0] == '2';
+	}();
+	return only;
+}
 bool Gpu380bOn() {
 	static const bool on = [] {
 		const char* value = std::getenv("KYTY_SRT_GPU_380B");
-		return value != nullptr && value[0] == '1';
+		return value != nullptr && (value[0] == '1' || value[0] == '2');
 	}();
 	return on;
 }
-// KYTY_SRT_GPU_CADENA=1 (apagado): la generalizacion a cualquier shader con cuenta plana. Con ella
-// se perdio el dispositivo a los ~60 s (srt-20261214-222615: cuelgue por tiempo, no por fallo de
-// pagina, en un tick con c4697eed/b8b17176/554f62f1/65730dab/eabe1303 recien ligados sin esperar).
-// Sin ella, KYTY_SRT_GPU_380B solo vale para 380b6ffba703cef1 (8df04c6bc, sin cuelgues).
-bool Gpu380bChain() {
-	static const bool on = [] {
-		const char* value = std::getenv("KYTY_SRT_GPU_CADENA");
-		return value != nullptr && value[0] == '1';
-	}();
-	return on;
+// Una base de V# calculada a partir de una lectura plana del SRT (no un puntero leido tal cual).
+bool FlatDerivedAddress(Value value) {
+	value = value.Resolve();
+	const auto* root = value.TryInstruction();
+	if (root == nullptr || root->GetOpcode() == ValueOpcode::ReadConst) {
+		return false;
+	}
+	bool                            arithmetic = false;
+	bool                            flat       = false;
+	std::vector<Value>              stack {value};
+	std::unordered_set<const Inst*> seen;
+	while (!stack.empty()) {
+		if (seen.size() >= 256u) return true; // demasiado grande: no se sabe -> rechazado
+		const auto* inst = stack.back().Resolve().TryInstruction();
+		stack.pop_back();
+		if (inst == nullptr || !seen.insert(inst).second) continue;
+		switch (inst->GetOpcode()) {
+			case ValueOpcode::ReadConst: flat = true; continue; // no se baja a su direccion
+			case ValueOpcode::IAdd32:
+			case ValueOpcode::IAdd64:
+			case ValueOpcode::IAddCarry32:
+			case ValueOpcode::ISub32:
+			case ValueOpcode::ISub64:
+			case ValueOpcode::IMul32:
+			case ValueOpcode::IMul64:
+			case ValueOpcode::ShiftLeftLogical32:
+			case ValueOpcode::ShiftLeftLogical64: arithmetic = true; break;
+			default: break;
+		}
+		for (size_t arg = 0; arg < inst->NumArgs(); arg++) stack.push_back(inst->Arg(arg));
+	}
+	return arithmetic && flat;
+}
+void NoteChainVerdict(const ResourcePlan& plan) {
+	if (!Gpu380bOn() || Gpu380bOnlyHash()) return;
+	{
+		std::lock_guard lock(g_chain_mutex);
+		if (g_chain_verdict.count(plan.shader_hash) != 0) return;
+	}
+	const char* why = nullptr;
+	for (const auto& buffer: plan.info.buffers) {
+		if (buffer.source >= plan.descriptor_sources.size()) continue;
+		const auto& src = plan.descriptor_sources[buffer.source];
+		if (src.indirect_descriptor.has_value()) continue;
+		if (src.dword_count == 0u || FlatDerivedAddress(src.dwords[0])) {
+			why = "base de V# calculada con un valor del SRT";
+			break;
+		}
+	}
+	std::lock_guard lock(g_chain_mutex);
+	if (g_chain_verdict.emplace(plan.shader_hash, why == nullptr ? 1u : 2u).second) {
+		std::fprintf(stderr, "[srt-380b] %016llx %s\n", static_cast<unsigned long long>(plan.shader_hash),
+		             why == nullptr ? "camino GPU permitido (bases = punteros tal cual)" : why);
+	}
 }
 bool Gpu380bEnabled(uint64_t shader_hash) {
-	if (!Gpu380bOn() || (!Gpu380bChain() && shader_hash != 0x380b6ffba703cef1ull)) {
+	if (!Gpu380bOn()) {
 		return false;
+	}
+	if (shader_hash != 0x380b6ffba703cef1ull) {
+		if (Gpu380bOnlyHash()) return false;
+		std::lock_guard lock(g_chain_mutex);
+		const auto      it = g_chain_verdict.find(shader_hash);
+		if (it == g_chain_verdict.end() || it->second != 1u) return false;
 	}
 	if (g_380b_fallback_count.load(std::memory_order_relaxed) == 0) {
 		return true;
@@ -2598,6 +2671,7 @@ void NoteGpuSizedBuffer(uint64_t shader_hash) {
 bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRuntime& runtime,
                               ResourceSnapshot& snapshot, ResourceSpecialization& specialization,
                               bool& served) {
+	NoteChainVerdict(program); // planes de la cache de disco
 	served                  = false;
 	g_indirect_failure_line = 0;
 	t_gpu_sized_snapshot    = false;
