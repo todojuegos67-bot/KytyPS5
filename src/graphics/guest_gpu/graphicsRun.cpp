@@ -1268,16 +1268,19 @@ T CommandProcessor::ReadLabel(const volatile T* addr) const {
 	if (SyncBigMemoBytes() != 0) {
 		// KYTY_SYNC_BIG_MEMO: a label that changed value may announce data the game finished
 		// writing; the next bind of a big range walks again. Same value as last read: no news.
-		struct LabelSeen {
-			uint64_t address = 0;
-			uint64_t value   = 0;
-		};
-		static thread_local std::array<LabelSeen, 64> seen {};
 		const auto address = reinterpret_cast<uint64_t>(addr);
-		auto&      entry   = seen[(address >> 2u) & 63u];
-		if (entry.address != address || entry.value != static_cast<uint64_t>(value)) {
-			entry = LabelSeen {address, static_cast<uint64_t>(value)};
-			BumpSyncGeneration();
+		if (SyncLabelExact()) {
+			// KYTY_SYNC_LABEL_EXACT (regionManager.h): no bumps from slot collisions.
+			static thread_local SyncLabelSeen seen_exact[SyncLabelSlots] {};
+			if (SyncLabelNote<SyncLabelSlots, SyncLabelSlot>(seen_exact, address, static_cast<uint64_t>(value))) {
+				g_sync_label_bumps.fetch_add(1, std::memory_order_relaxed);
+				BumpSyncGeneration();
+			}
+		} else {
+			static thread_local SyncLabelSeen seen[64] {};
+			if (SyncLabelNote<64, SyncLabelSlotLegacy>(seen, address, static_cast<uint64_t>(value))) {
+				BumpSyncGeneration();
+			}
 		}
 	}
 	// A label the CPU wrote (its page is CPU-dirty) may follow data it wrote (KYTY_HOT_PAGES);

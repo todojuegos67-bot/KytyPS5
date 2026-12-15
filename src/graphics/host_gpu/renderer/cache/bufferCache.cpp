@@ -5288,6 +5288,14 @@ static void ReportBigSync() {
 	             hits + walks != 0 ? 100.0 * static_cast<double>(hits) / static_cast<double>(hits + walks) : 0.0,
 	             static_cast<double>(walks) / s, static_cast<double>(uploads) / s, static_cast<double>(ns) / 1e6 / s,
 	             static_cast<double>(gens) / s);
+	if (SyncLabelExact()) {
+		// KYTY_SYNC_LABEL_EXACT: of those generations, how many a label read started.
+		static uint64_t label_last = 0;
+		const auto      label_now  = g_sync_label_bumps.load(std::memory_order_relaxed);
+		std::fprintf(stderr, "[sync-big] label-exact: generations from labels %.0f/s\n",
+		             static_cast<double>(label_now - label_last) / s);
+		label_last = label_now;
+	}
 }
 
 bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,

@@ -204,6 +204,42 @@ inline uint64_t SyncBigMemoBytes() {
 	return bytes;
 }
 inline std::atomic<uint64_t> g_sync_generation {1};
+// KYTY_SYNC_LABEL_EXACT=1 (off by default): the label table of CommandProcessor::ReadLabel that
+// decides "a label changed value -> new sync generation" had 64 slots indexed by (address >> 2) & 63:
+// labels 256 bytes apart (or page-aligned ones) share a slot, and reading two of them in turn
+// started a generation on every read although neither value changed. With the flag: 4096 slots,
+// indexed with the page bits mixed in, same rule (a bump whenever the slot does not hold this
+// address with this value), so a real change still bumps; only collisions bump less.
+inline bool SyncLabelExact() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_SYNC_LABEL_EXACT");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
+}
+struct SyncLabelSeen {
+	uint64_t address = 0;
+	uint64_t value   = 0;
+};
+constexpr size_t SyncLabelSlots = 4096;
+[[nodiscard]] constexpr size_t SyncLabelSlot(uint64_t address) noexcept {
+	return static_cast<size_t>(((address >> 2u) ^ (address >> 12u) ^ (address >> 22u)) & (SyncLabelSlots - 1u));
+}
+[[nodiscard]] constexpr size_t SyncLabelSlotLegacy(uint64_t address) noexcept {
+	return static_cast<size_t>((address >> 2u) & 63u);
+}
+// True when the read must start a generation; updates the slot (both tables, same rule).
+template <size_t N, size_t (*Slot)(uint64_t)>
+[[nodiscard]] inline bool SyncLabelNote(SyncLabelSeen (&seen)[N], uint64_t address, uint64_t value) noexcept {
+	auto& entry = seen[Slot(address)];
+	if (entry.address != address || entry.value != value) {
+		entry = SyncLabelSeen {address, value};
+		return true;
+	}
+	return false;
+}
+inline std::atomic<uint64_t> g_sync_label_bumps {0}; // KYTY_SYNC_LABEL_EXACT: generations from labels
+
 // Set on the GPU thread (the thread that processes guest submissions, HotPagesSlice).
 inline thread_local bool t_sync_gpu_thread = false;
 inline void BumpSyncGeneration() {
