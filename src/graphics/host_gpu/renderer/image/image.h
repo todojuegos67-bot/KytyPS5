@@ -110,6 +110,14 @@ public:
 	static void SetDrawReadAfterWrite(bool on);
 	// (p7, KYTY_P7_C7) A new image's contents cleared to 0 before its first use that may read them (Transit).
 	bool ClearUndefined(vk::CommandBuffer command_buffer);
+	// (mt PROHIBIDO GRABAR, docs §24) Consultas puras (const, sin cerrojo, epoch, contadores ni estado): si la transicion
+	// grabaria una barrera o cambiaria estado (conservadora: especulacion, mem_alias o cualquier via no rapida = true), y
+	// si Transit limpiaria la imagen (P7 C7) antes. TransitProhibida: con el modo activo, Necesita(...) si hace falta.
+	[[nodiscard]] bool ConsultaBarrera(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
+	                                   vk::PipelineStageFlags2 destination_stage, std::optional<ImageSubresourceRange> range) const;
+	[[nodiscard]] bool ConsultaLimpieza(vk::AccessFlags2 destination_access) const;
+	[[nodiscard]] bool TransitProhibida(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
+	                                    const std::optional<ImageSubresourceRange>& range) const;
 	// The whole-image barrier state the calling thread's next transition starts from (a speculative translation's
 	// own once it used the image: speculation-state.h).
 	[[nodiscard]] const VulkanImageState& CurrentState() const;

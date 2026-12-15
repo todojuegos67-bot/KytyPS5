@@ -585,3 +585,54 @@ grabacion T no los cubre). El % no se puede estimar sin un log del juego con el 
 
 Pendiente (no hecho): el enganche en GuestGpu::Process (Entrada desde PM4, instantanea por trozo, PreparedBindings en T),
 la fase en orden que llama a MaterializaDraw por draw y despues Transita+Ejecuta, y KYTY_MT_VERIFICA en el emulador real.
+
+## 24. Modo PROHIBIDO GRABAR (15/12, PG-1): API, decision de barrera pura, image.cpp y planificador
+
+La fase en orden prevalida un segmento sin efectos: con `Mt::Prohibido::Ambito` en el hilo, todo punto que grabaria en el
+primario llama a `Necesita(Punto)` ANTES de tocar estado y, si devuelve true, sale sin efectos; el segmento entero va a
+serie antes de materializar nada. Con KYTY_MT=0 nadie crea un Ambito: `Necesita()` lee un thread_local y devuelve false.
+
+- **API** `src/graphics/guest_gpu/mt/prohibidoGrabar.h` (rama `pg-api`): `Punto {Barrera, EndRendering, Subida, Copia, Flush,
+  Limpieza, Otro, Count}`, `t_activo/t_necesita/t_primero`, `Activo()`, `Necesita(p)`, `Ambito` (activa y restaura el
+  anterior, anidable), contadores atomicos por Punto (`Contador`, `LeeContador`, `Nombre`). Espacio
+  `Kyty::Libs::Graphics::Mt::Prohibido` con alias `Libs::Graphics::Mt::Prohibido` (el del emulador).
+- **Decision de barrera pura** `renderer/image/barrierDecision.h`: `EvalInPlace` (el in_place de GetBarriers, sin contar),
+  `PartialReadInPlace` (via rapida parcial de solo lectura) y `NeedsBarrier` (conservadora). GetBarriers usa las dos
+  primeras y cuenta P7 con lo que devuelven. `Image::ConsultaBarrera` (const): true con especulacion
+  (`Spec::Current()`), `mem_alias`, o si no sale por una de las dos vias rapidas de GetBarriers (todo lo demas toma el
+  cerrojo, mueve el epoch o cambia estado). `Image::ConsultaLimpieza` (const): la condicion P7 C7 de Transit.
+- **Pruebas**: `tests/BarreraPuraCheck.py` (image.cpp y commandScheduler.cpp de ahora, deshechas solo las sustituciones
+  listadas, == 81b9911b3 archivo entero; ConsultaBarrera repite literal las 6 expresiones de GetBarriers; escribe
+  BarreraGen.inc con el texto literal de antes y de ahora). `tests/BarreraPuraSim.cpp` (3 x 3 M estados, g++ y clang):
+  antes == ahora (via, respuesta final, contadores P7, llamadas a RecordedWritesNow); consulta "no barrera" <=> via
+  rapida sin efectos (exacta sin especulacion; con especulacion siempre barrera); la consulta no cambia estado ni
+  contadores. Controles detectados: K1 consulta que escribe estado, K2 decision sin `precise`, K3 consulta que ignora
+  subrecursos.
+
+**Puntos cubiertos (Necesita y salida sin efectos):**
+
+| Sitio | Punto | Nota |
+|---|---|---|
+| `Image::Transit` | Limpieza / Barrera | con `Activo()`: `TransitProhibida` (consultas puras) antes de Envio1, LiveTrace, P7, SpeculativeEntry, GetBarriers, LaneSync |
+| `Image::ClearUndefined` | Limpieza | devuelve false sin tocar nada |
+| `Image::RestoreState` | Barrera | |
+| `Image::Upload` | Subida | |
+| `Image::Download`, `CopyImage`, `Resolve`, `CopyImageWithBuffer`, `CopyMip` | Copia | |
+| `Image::NegrasMagentaFill` | Limpieza | |
+| `CommandScheduler::EndRendering` | EndRendering | solo si hay rendering abierto (si no, no graba) |
+| `CommandScheduler::Flush()`, `Flush(SubmitInfo&)`, `FlushAndWait`, `Finish`, `DeferrableFlush`, `FlushedDeferred` | Flush | FlushedDeferred: tras `!m_flush_deferred` y antes de tocar `m_deferred_checks` |
+| `CommandScheduler::FlushDeferred` | Flush | via `Flush()` |
+| `CommandScheduler::BeginNext` (reinicio) | Otro | |
+
+**Revisados, no graban en el primario:**
+- Transit con consulta "no barrera": sigue normal; GetBarriers sale por via rapida (sin barrera, cerrojo, epoch ni cambio
+  de estado de la imagen). Efectos que quedan, ninguno en el primario: contadores P7 de la via rapida y `UndefinedReads`,
+  `PushSharedState` (M7, copia el mismo estado al grupo), `LaneSync::Note`, LiveTrace, Envio1.
+- `GetBarriers` llamado directo: solo desde Transit, ClearUndefined, Upload, Download (todos guardados antes).
+- `SetDrawReadAfterWrite`, `CurrentState`, `SpeculativeEntry` (no se llama con el modo activo y barrera necesaria).
+- `CommandScheduler::Submit`/`SubmitBuffers`: solo via Flush*/Finish (guardados) y del presentador (otro hilo).
+
+**Pendiente para otros (no es de PG-1):** `CommandBuffer::EndRendering` directo (renderCompute.cpp:1082/1883, frame-gen,
+pathtrace, swapchain: fuera del camino de draws o de computo) no pasa por el planificador; `Sparse*` de Image (Otro, no
+guardados). Las guardias de Upload/Copy son de respaldo: el llamante (textureCache, PG-2) debe llamar a `Necesita` antes de
+marcar la imagen como subida/limpia, o la pasada en serie no la subiria.

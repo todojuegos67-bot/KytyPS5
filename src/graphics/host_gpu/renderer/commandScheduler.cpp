@@ -2,6 +2,7 @@
 #include "local/acb-diag.h" // (acb-diag, KYTY_ACB_DIAG: solo medida)
 #include <optional>
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/guest_gpu/mt/prohibidoGrabar.h" // (mt PROHIBIDO GRABAR, docs §24)
 
 #include "common/assert.h"
 #include "common/logging/log.h"
@@ -348,6 +349,7 @@ bool CommandScheduler::KeepHolding() {
 // (Ended as a submission ends it: the render pass and a compute chain's pending barrier, so the commands after it are
 // recorded as they would be into the next buffer.)
 void CommandScheduler::DeferrableFlush() {
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Flush)) return; // (mt §24)
 	if (CullFlushNow()) return; // (cull-flush: a writer of the culling bits' pages goes now, not held open)
 	if (const auto backlog = kyty_local_flush_defer.load(std::memory_order_relaxed);
 	    backlog != 0 && t_recorder == nullptr && !m_command.IsInvalid() && BacklogAtLeast(backlog)) {
@@ -389,13 +391,14 @@ bool CommandScheduler::DeferWouldHold() {
 }
 
 void CommandScheduler::FlushDeferred() {
-	if (m_flush_deferred) Flush();
+	if (m_flush_deferred) Flush(); // (mt §24: Flush() lo comprueba)
 }
 
 // While a flush is deferred, every 16 draws (or 4 dispatches: `weight`) whether the GPU is down to its last submission:
 // then the open buffer is submitted (true).
 bool CommandScheduler::FlushedDeferred(uint32_t weight) {
 	if (!m_flush_deferred) return false;
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Flush)) return false; // (mt §24)
 	if ((m_deferred_checks += weight) < 16) return false;
 	m_deferred_checks = 0;
 	if (BacklogAtLeast(2)) return false;
@@ -618,6 +621,7 @@ static void Flush(CommandScheduler& scheduler, CommandBuffer& command) {
 void CommandScheduler::EndRendering() {
 	auto& command = t_recorder != nullptr ? *t_recorder->command : m_command;
 	if (Active() && !command.IsInvalid()) {
+		if (command.IsRendering() && Mt::Prohibido::Necesita(Mt::Prohibido::Punto::EndRendering)) return; // (mt §24)
 		command.EndRendering();
 	}
 }
@@ -651,6 +655,7 @@ inline void Anota(uint64_t tick, const void* desde) {
 } // namespace StallOrigen
 
 void CommandScheduler::Flush() {
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Flush)) return; // (mt §24)
 	SubmitInfo submit;
 	if (DeviceFault::g_stall_state_ctx.load(std::memory_order_relaxed) == nullptr) { // (cuelgue-025925) el primero
 		void* expected = nullptr;
@@ -666,12 +671,14 @@ void CommandScheduler::Flush() {
 }
 
 void CommandScheduler::Flush(SubmitInfo& submit) {
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Flush)) return; // (mt §24)
 	if (t_recorder == nullptr) StallOrigen::Anota(m_master.CurrentTick(), __builtin_return_address(0));
 	Submit(submit);
 	BeginNext();
 }
 
 void CommandScheduler::FlushAndWait() {
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Flush)) return; // (mt §24)
 	if (t_recorder != nullptr) throw RecorderRefusal {"FlushAndWait"};
 	const auto tick = Submit();
 	m_master.Wait(tick);
@@ -679,6 +686,7 @@ void CommandScheduler::FlushAndWait() {
 }
 
 void CommandScheduler::Finish() {
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Flush)) return; // (mt §24)
 	if (t_recorder != nullptr) throw RecorderRefusal {"Finish"};
 	CheckActive();
 	if (!m_command.IsInvalid()) {
@@ -1792,6 +1800,7 @@ void CommandScheduler::DiscardRecorded(Recorder& recorder) {
 }
 
 void CommandScheduler::BeginNext() {
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Otro)) return; // (mt §24)
 	CheckActive();
 	BeginCommand();
 	if (m_lanes) LaneSync::g_cur_tick = m_master.CurrentTick();

@@ -1,4 +1,6 @@
 #include "graphics/host_gpu/renderer/image/image.h"
+#include "graphics/host_gpu/renderer/image/barrierDecision.h" // (mt PROHIBIDO GRABAR)
+#include "graphics/guest_gpu/mt/prohibidoGrabar.h"         // (mt PROHIBIDO GRABAR)
 #include "local/cache-mt.h" // (cache-mt: g_image_extra_epoch)
 #include "local/envio1.h"
 #include "local/fmt-amd.h"
@@ -574,25 +576,21 @@ const Image::Barriers& Image::GetBarriers(vk::ImageLayout                      d
 	// KYTY_P7=0; with KYTY_P7_C2 the barrier is recorded. `is_final`: the caller takes a false as the answer (the fast path
 	// asks again under the lock: counted there).
 	const bool     precise      = P7::PreciseBarriers();
+	// (mt PROHIBIDO GRABAR) La decision, pura (barrierDecision.h); aqui solo se cuenta con lo que devuelve. El contexto se
+	// lee en cada llamada (transit_writes bajo el cerrojo en la final, como antes).
 	const auto     in_place     = [&](const VulkanImageState& state, uint64_t group, bool is_final) {
-		if (state.layout != destination_layout || state.access_mask != destination_access) return false;
-		// The old rule's answer first.
-		const bool repeated_write = static_cast<bool>(state.access_mask & write_access);
-		const bool by_guest       = !repeated_write || (guest && state.guest && !raw);
-		const bool by_dedupe      = !by_guest && !raw && DedupeTransitGroups() && g_transit_group != 0 && group == g_transit_group;
-		if (!by_guest && !by_dedupe) return false;
-		const bool     uncovered = !StagesCover(state.pl_stage, destination_stage);
-		const uint64_t now       = by_dedupe ? RecordedWritesNow() : 0;
-		const bool     unproven  = by_dedupe && !(entry == nullptr && !partial && now != UINT64_MAX && transit_writes == now);
-		const bool     in        = !(precise && (uncovered || unproven));
+		const BarrierDecision::Ctx ctx {guest, g_transit_group, raw, DedupeTransitGroups(), precise, entry != nullptr,
+		                                partial, transit_writes};
+		const auto r = BarrierDecision::EvalInPlace(state, group, destination_layout, destination_access, destination_stage,
+		                                            write_access, ctx, StagesCover, RecordedWritesNow);
 		// (Counted once: where the answer is true, or final.)
-		if ((in || is_final) && P7::Tracking()) {
-			if (by_dedupe) P7::Add(P7::DedupeDrops);
-			if (uncovered) P7::Add(P7::StageUncovered);
-			if (unproven) P7::Add(P7::DedupeUnproven);
-			if (!in) P7::Add(P7::PreciseAdded);
+		if (r.evaluated && (r.in || is_final) && P7::Tracking()) {
+			if (r.by_dedupe) P7::Add(P7::DedupeDrops);
+			if (r.uncovered) P7::Add(P7::StageUncovered);
+			if (r.unproven) P7::Add(P7::DedupeUnproven);
+			if (!r.in) P7::Add(P7::PreciseAdded);
 		}
-		return in;
+		return r.in;
 	};
 	// An image already in the layout and access as a whole (a table draw's textures, every draw): nothing changes, so
 	// neither the state lock nor the state epoch, which moving made every table draw after it check and transit its
@@ -606,22 +604,10 @@ const Image::Barriers& Image::GetBarriers(vk::ImageLayout                      d
 	// (every table draw after it checked and transited its images again) and split a uniform image into subresource
 	// states for good, which every later transition of it walked.
 	if (entry == nullptr && partial && !static_cast<bool>(destination_access & write_access) &&
-	    backing.state.layout == destination_layout && backing.state.access_mask == destination_access &&
-	    (!precise || StagesCover(backing.state.pl_stage, destination_stage))) {
-		bool all = true;
-		for (uint32_t level = range->base_level;
-		     all && !backing.subresource_states.empty() && level < range->base_level + range->level_count; ++level)
-			for (uint32_t layer = range->base_layer; layer < range->base_layer + range->layer_count; ++layer) {
-				const auto index = level * info.resources.layers + layer;
-				if (index >= backing.subresource_states.size() || backing.subresource_states[index].layout != destination_layout ||
-				    backing.subresource_states[index].access_mask != destination_access ||
-				    (precise && !StagesCover(backing.subresource_states[index].pl_stage, destination_stage))) {
-					all = false;
-					break;
-				}
-			}
-		if (all) return barriers;
-	}
+	    BarrierDecision::PartialReadInPlace(backing.state, backing.subresource_states, info.resources.layers,
+	                                        range->base_level, range->level_count, range->base_layer, range->layer_count,
+	                                        destination_layout, destination_access, destination_stage, precise, StagesCover))
+		return barriers;
 	std::optional<StateLock> lock;
 	if (entry == nullptr) {
 		lock.emplace(*this);
@@ -737,6 +723,7 @@ const VulkanImageState& Image::CurrentState() const {
 
 void Image::RestoreState(const VulkanImageState& state, const std::vector<VulkanImageState>& subresources,
                          vk::CommandBuffer command_buffer) {
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Barrera)) return; // (mt PROHIBIDO GRABAR, §24)
 	const SharePush       share_push(*this, true); // (M7) tras soltar el StateLock
 	const StateLock       lock(*this);
 	MoveImageStateEpoch();
@@ -803,19 +790,9 @@ void EndTransitGroup() noexcept {
 	g_transit_group = 0;
 }
 
-void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
-                    std::optional<ImageSubresourceRange> range, vk::CommandBuffer command_buffer) {
-	Envio1::Scope  envio1_layout(Envio1::TexLayout); // (envio1: a transition that records a barrier)
-	constexpr auto writes = vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eShaderStorageWrite |
-	                        vk::AccessFlagBits2::eColorAttachmentWrite |
-	                        vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
-	                        vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eMemoryWrite;
-	if (LiveTrace::WriteTicks()) {
-		LiveTrace::Event(LiveTrace::ImageUse, info.data.address,
-		                 (info.data.size & 0xffffffffu) |
-		                     (static_cast<bool>(destination_access & writes) ? uint64_t {1} << 63u : 0) |
-		                     static_cast<uint64_t>(destination_layout) << 32u);
-	}
+namespace {
+// (mt PROHIBIDO GRABAR) Las etapas destino y los accesos de lectura de Transit, compartidos con TransitProhibida.
+[[nodiscard]] vk::PipelineStageFlags2 TransitStage(vk::AccessFlags2 destination_access) noexcept {
 	const auto transfer_access =
 	    vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite;
 	vk::PipelineStageFlags2 destination_stage {};
@@ -827,12 +804,74 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
 		destination_stage |=
 		    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader;
 	}
+	return destination_stage;
+}
+constexpr vk::AccessFlags2 kTransitReads = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderSampledRead |
+                                         vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eColorAttachmentRead |
+                                         vk::AccessFlagBits2::eDepthStencilAttachmentRead | vk::AccessFlagBits2::eTransferRead |
+                                         vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eInputAttachmentRead;
+} // namespace
+
+bool Image::ConsultaBarrera(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
+                            vk::PipelineStageFlags2 destination_stage, std::optional<ImageSubresourceRange> range) const {
+	if (Spec::Current() != nullptr) return true;                                // GetBarriers: SpeculativeEntry (efectos)
+	if (mem_alias.load(std::memory_order_relaxed) != nullptr) return true;     // GetBarriers: MemAliasBeforeUse (graba)
+	// Lo mismo que GetBarriers lee, con las mismas expresiones (tests/BarreraPuraCheck.py las compara).
+	if (range && info.IsVolume()) {
+		range->base_layer  = 0;
+		range->layer_count = 1;
+	}
+	const bool partial =
+	    range && (range->base_level != 0 || range->level_count != info.resources.levels ||
+	              range->base_layer != 0 || range->layer_count != info.resources.layers);
+	const bool     guest        = g_transit_group != 0;
+	constexpr auto write_access = vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eShaderWrite |
+	                              vk::AccessFlagBits2::eMemoryWrite;
+	const bool     raw          = g_draw_read_after_write &&
+	                              kyty_local_draw_read_after_write.load(std::memory_order_relaxed) != 0;
+	const bool     precise      = P7::PreciseBarriers();
+	const BarrierDecision::Ctx ctx {guest, g_transit_group, raw, DedupeTransitGroups(), precise, false, partial,
+	                                transit_writes};
+	return BarrierDecision::NeedsBarrier(backing.state, backing.subresource_states, transit_group, info.resources.layers,
+	                                     partial ? range->base_level : 0, partial ? range->level_count : 0,
+	                                     partial ? range->base_layer : 0, partial ? range->layer_count : 0,
+	                                     destination_layout, destination_access, destination_stage, write_access, ctx,
+	                                     StagesCover, RecordedWritesNow);
+}
+
+bool Image::ConsultaLimpieza(vk::AccessFlags2 destination_access) const {
+	// La condicion de Transit (P7 C7) con SpeculativeEntry() == nullptr leido sin efectos.
+	return backing.state.layout == vk::ImageLayout::eUndefined && backing.subresource_states.empty() &&
+	       backing.image != nullptr && static_cast<bool>(destination_access & kTransitReads) && Spec::Current() == nullptr &&
+	       P7::ClearNewImages();
+}
+
+bool Image::TransitProhibida(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
+                             const std::optional<ImageSubresourceRange>& range) const {
+	if (ConsultaLimpieza(destination_access)) return Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Limpieza);
+	if (ConsultaBarrera(destination_layout, destination_access, TransitStage(destination_access), range))
+		return Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Barrera);
+	return false;
+}
+
+void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
+                    std::optional<ImageSubresourceRange> range, vk::CommandBuffer command_buffer) {
+	if (Mt::Prohibido::Activo() && TransitProhibida(destination_layout, destination_access, range)) return; // (mt §24)
+	Envio1::Scope  envio1_layout(Envio1::TexLayout); // (envio1: a transition that records a barrier)
+	constexpr auto writes = vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eShaderStorageWrite |
+	                        vk::AccessFlagBits2::eColorAttachmentWrite |
+	                        vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
+	                        vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eMemoryWrite;
+	if (LiveTrace::WriteTicks()) {
+		LiveTrace::Event(LiveTrace::ImageUse, info.data.address,
+		                 (info.data.size & 0xffffffffu) |
+		                     (static_cast<bool>(destination_access & writes) ? uint64_t {1} << 63u : 0) |
+		                     static_cast<uint64_t>(destination_layout) << 32u);
+	}
+	const vk::PipelineStageFlags2 destination_stage = TransitStage(destination_access);
 	// (p7, C7: local/p7-compat.h) The first use of a new image (fresh or from the pool: undefined contents) that may read
 	// it: counted in any mode; with KYTY_P7_C7 the image is cleared to 0 first (AMD's DCC metadata undefined otherwise).
-	constexpr auto reads = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderSampledRead |
-	                       vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eColorAttachmentRead |
-	                       vk::AccessFlagBits2::eDepthStencilAttachmentRead | vk::AccessFlagBits2::eTransferRead |
-	                       vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eInputAttachmentRead;
+	constexpr auto reads = kTransitReads;
 	if (backing.state.layout == vk::ImageLayout::eUndefined && backing.subresource_states.empty() &&
 	    backing.image != nullptr && static_cast<bool>(destination_access & reads) && SpeculativeEntry() == nullptr) {
 		P7::Add(P7::UndefinedReads);
@@ -857,6 +896,7 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
 // says so: the caller's transition goes on from there). False when it cannot be cleared that way (no transfer
 // destination use, a block-compatible view format).
 bool Image::ClearUndefined(vk::CommandBuffer command_buffer) {
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Limpieza)) return false; // (mt PROHIBIDO GRABAR, §24)
 	if (!(backing.usage & vk::ImageUsageFlagBits::eTransferDst) ||
 	    static_cast<bool>(backing.flags & vk::ImageCreateFlagBits::eBlockTexelViewCompatible) || info.IsBlock())
 		return false;
@@ -885,6 +925,7 @@ bool Image::ClearUndefined(vk::CommandBuffer command_buffer) {
 
 void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer, uint64_t offset,
                    uint64_t size) {
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Subida)) return; // (mt PROHIBIDO GRABAR, §24)
 	NoteLateWrite(); // (M7, TEX-DEDUP)
 	const Envio1::Scope envio1_dirty(Envio1::Dirty); // (envio1: a texture's dirty data)
 	EXIT_IF(copies.empty() || buffer == nullptr || size == 0);
@@ -926,6 +967,7 @@ void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffe
 
 void Image::Download(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer,
                      uint64_t offset, uint64_t size) {
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Copia)) return; // (mt PROHIBIDO GRABAR, §24)
 	EXIT_IF(copies.empty() || buffer == nullptr || size == 0);
 	m_scheduler.EndRendering();
 	vk::BufferMemoryBarrier2 buffer_barrier {};
@@ -985,6 +1027,7 @@ std::pair<uint32_t, uint32_t> Image::SanitizeCopyLayers(const Image& source,
 }
 
 void Image::CopyImage(Image& source) {
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Copia)) return; // (mt PROHIBIDO GRABAR, §24)
 	NoteLateWrite(); // (M7, TEX-DEDUP)
 	EXIT_IF(source.backing.samples != backing.samples);
 	m_scheduler.EndRendering();
@@ -1039,6 +1082,7 @@ void Image::CopyImage(Image& source) {
 
 void Image::Resolve(Image& source, const ImageSubresourceRange& source_range,
                     const ImageSubresourceRange& destination_range) {
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Copia)) return; // (mt PROHIBIDO GRABAR, §24)
 	NoteLateWrite(); // (M7, TEX-DEDUP)
 	EXIT_IF(backing.samples != 1 || source.backing.image_type != vk::ImageType::e2D ||
 	        backing.image_type != vk::ImageType::e2D || source_range.level_count != 1 ||
@@ -1105,6 +1149,7 @@ uint32_t Image::CopyRows(uint64_t row_size, uint32_t rows, uint64_t capacity) no
 }
 
 void Image::CopyImageWithBuffer(Image& source, Buffer& buffer) {
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Copia)) return; // (mt PROHIBIDO GRABAR, §24)
 	NoteLateWrite(); // (M7, TEX-DEDUP)
 	EXIT_IF(buffer.Handle() == nullptr || source.backing.samples != 1 || backing.samples != 1);
 	m_scheduler.EndRendering();
@@ -1197,6 +1242,7 @@ void Image::CopyImageWithBuffer(Image& source, Buffer& buffer) {
 }
 
 void Image::CopyMip(Image& source, uint32_t mip, uint32_t layer) {
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Copia)) return; // (mt PROHIBIDO GRABAR, §24)
 	NoteLateWrite(); // (M7, TEX-DEDUP)
 	EXIT_IF(source.backing.samples != backing.samples || mip >= backing.mip_levels ||
 	        layer >= backing.layers);
@@ -1452,6 +1498,7 @@ void Image::PrepareReuse(const ImageInfo& image_info) {
 // BC2/BC3, magenta y blanco en BC1; visible, no negro, en los demas BC). El ligado esta pendiente y la entrega que lleva esta copia lo espera
 // (SparseFlushPendingBinds). Lo que siga negro en pantalla no es "ligado sin datos": son ceros subidos o un mip sin ligar.
 void Image::NegrasMagentaFill(uint32_t levels) {
+	if (Mt::Prohibido::Necesita(Mt::Prohibido::Punto::Limpieza)) return; // (mt PROHIBIDO GRABAR, §24)
 	const uint32_t bpb = Prospero::BlockCompressedBytesPerBlock(info.guest_format);
 	if (bpb != 8 && bpb != 16) return;
 	if (!GuestGpu::IsGpuThread() || CommandScheduler::ThreadRecorder() != nullptr || CommandScheduler::InDeferredOperation())
