@@ -45,6 +45,7 @@
 #include "local/rt-water.h"
 #include "local/sync-stats.h"
 #include "graphics/host_gpu/renderer/renderDraw.h"
+#include "graphics/host_gpu/renderer/rangosVertices.h" // (mt paso 5-1)
 #include "native/native-render.h" // (f5b: verified passes' targets, KYTY_NATIVE_PASSES)
 #include "live-trace-gpu.h"
 
@@ -1181,26 +1182,6 @@ struct PreparedIndexBuffer {
 	vk::IndexType  type   = vk::IndexType::eUint16;
 };
 
-static uint64_t VertexBufferDescriptorSize(const ShaderVertexInputBuffer& buffer,
-                                           const ShaderVertexInputInfo& info) {
-	if (buffer.stride != 0 || buffer.num_records == 0) {
-		return static_cast<uint64_t>(buffer.stride) * buffer.num_records;
-	}
-
-	uint64_t size = 0;
-	for (int i = 0; i < buffer.attr_num; i++) {
-		const auto& resource = info.resources[buffer.attr_indices[i]];
-		// RDNA2 OOB_SELECT=2 only checks NumRecords != 0. A constant attribute still
-		// fetches its entire format; NumRecords is not a byte count in this mode.
-		const uint64_t extent = resource.OutOfBounds() == 2
-		                            ? static_cast<uint64_t>(buffer.attr_offsets[i]) +
-		                                  ShaderRecompiler::Format::GetFormatInfo(resource.Format()).byte_size
-		                            : buffer.num_records;
-		size = std::max(size, extent);
-	}
-	return size;
-}
-
 struct VertexBufferRange {
 	uint64_t                     base_address  = 0;
 	uint64_t                     requested_end = 0;
@@ -1223,40 +1204,11 @@ static PreparedVertexBuffers AcquireVertexBuffers(CommandBuffer&               b
 	EXIT_IF(vs_input_info.buffers_num < 0 ||
 	        vs_input_info.buffers_num > ShaderVertexInputInfo::RES_MAX);
 
-	// Collect the non-empty guest vertex ranges.
-	std::array<VertexBufferRange, ShaderVertexInputInfo::RES_MAX> ranges {};
-	uint32_t                                                      range_count = 0;
-	for (int i = 0; i < vs_input_info.buffers_num; i++) {
-		const auto& vertex = vs_input_info.buffers[i];
-		const auto  size   = VertexBufferDescriptorSize(vertex, vs_input_info);
-		if (size == 0) {
-			continue;
-		}
-		if (vertex.addr == 0 || size > UINT64_MAX - vertex.addr) {
-			EXIT("invalid vertex buffer range: addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
-			     vertex.addr, size);
-		}
-		ranges[range_count++] = {vertex.addr, vertex.addr + size};
-	}
-
-	std::sort(ranges.begin(), ranges.begin() + range_count,
-	          [](const VertexBufferRange& left, const VertexBufferRange& right) {
-		          return left.base_address < right.base_address;
-	          });
-
-	// Merge overlapping or touching ranges before acquiring host buffers.
+	// (mt paso 5-1) Recogida, orden y union de rangos en rangosVertices.h (los usa tambien el traductor).
+	std::array<RangoVertices, ShaderVertexInputInfo::RES_MAX> planned {};
+	const uint32_t merged_count = PlanificaRangosVertices(vs_input_info, planned);
 	std::array<VertexBufferRange, ShaderVertexInputInfo::RES_MAX> merged_ranges {};
-	uint32_t                                                      merged_count = 0;
-	for (uint32_t i = 0; i < range_count; i++) {
-		const auto& range = ranges[i];
-		if (merged_count != 0 &&
-		    merged_ranges[merged_count - 1].requested_end >= range.base_address) {
-			merged_ranges[merged_count - 1].requested_end =
-			    std::max(merged_ranges[merged_count - 1].requested_end, range.requested_end);
-			continue;
-		}
-		merged_ranges[merged_count++] = {range.base_address, range.requested_end};
-	}
+	for (uint32_t i = 0; i < merged_count; i++) merged_ranges[i] = {planned[i].base_address, planned[i].requested_end};
 
 	auto& cache = buffer.GetContext().GetBufferCache();
 	for (uint32_t i = 0; i < merged_count; i++) {
