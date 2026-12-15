@@ -415,9 +415,48 @@ bool ResolveCalls(const ShaderAnalysis& analysis, uint64_t base,
                   std::set<uint32_t>& dependencies, std::string& reason) {
 	const auto& program = analysis.program;
 	const auto& labels  = analysis.labels;
+	// v447: the only write of a register before an instruction, when it is in the entry block (no
+	// label and no branch before it, so it runs once, first) and no backward branch can bring the
+	// program from the instruction or after it back to the instruction: the register then holds that
+	// write's value there, whatever blocks lie between. 5a1851f2ec4dcd7f copies its user-data call
+	// target (s[0:1]) to s[14:15] at the top and calls through it after a branch
+	// (s_swappc_b64 s[14:15], s[14:15]); the walk stopped at the block's label.
+	const auto entry_writer = [&](uint32_t reg, size_t before) -> std::optional<size_t> {
+		const auto& insts = program.instructions;
+		if (before >= insts.size()) return {};
+		const auto at_pc = insts[before].pc;
+		for (const auto& inst: insts) {
+			if (IsDirectBranch(inst.opcode) && inst.pc >= at_pc && inst.branch_target <= at_pc) return {};
+		}
+		std::optional<size_t> writer;
+		for (size_t i = 0; i < before; i++) {
+			if (Writes(insts[i], reg, wave_size)) {
+				if (writer) return {};
+				writer = i;
+			}
+		}
+		if (!writer) return {};
+		for (size_t i = *writer + 1u; i < before; i++) {
+			// A call between could change it (its callee's writes are not seen here).
+			if (IsCall(insts[i].raw[0])) return {};
+		}
+		for (size_t i = 0; i <= *writer; i++) {
+			if ((i != 0 && labels.contains(insts[i].pc)) ||
+			    (i < *writer && (IsDirectBranch(insts[i].opcode) || IsCall(insts[i].raw[0]) ||
+			                     insts[i].opcode == Opcode::S_ENDPGM)))
+				return {};
+		}
+		return writer;
+	};
 	const auto resolve = [&](auto&& self, uint32_t reg, size_t before, size_t first, uint32_t depth,
 	                         bool load_memory = false) -> std::optional<uint32_t> {
 		if (reg >= 128 || depth > 32) return {};
+		const auto from_entry = [&]() -> std::optional<uint32_t> {
+			if (const auto writer = entry_writer(reg, before); writer) {
+				return self(self, reg, *writer + 1u, *writer, depth + 1, load_memory);
+			}
+			return {};
+		};
 		const bool initial =
 		    reg < user_data.size() &&
 		    std::none_of(
@@ -429,7 +468,8 @@ bool ResolveCalls(const ShaderAnalysis& analysis, uint64_t base,
 		}
 		for (size_t i = before; i > first;) {
 			const auto& inst = program.instructions[--i];
-			if (IsDirectBranch(inst.opcode) || IsCall(inst.raw[0])) return {};
+			if (IsDirectBranch(inst.opcode)) return from_entry();
+			if (IsCall(inst.raw[0])) return {};
 			if (Writes(inst, reg, wave_size)) {
 				if (inst.opcode == Opcode::S_GETPC_B64 && inst.dst.kind == OperandKind::Sgpr) {
 					const auto pc = base + inst.pc + 4u;
@@ -462,9 +502,9 @@ bool ResolveCalls(const ShaderAnalysis& analysis, uint64_t base,
 					return inst.src0.value;
 				return {};
 			}
-			if (labels.contains(inst.pc)) return {};
+			if (labels.contains(inst.pc)) return from_entry();
 		}
-		return {};
+		return from_entry();
 	};
 	// Follow only straight-line scalar copies back to one buffer load. The
 	// runtime load and its data arguments are retained in the expanded program.
