@@ -135,3 +135,20 @@ Fuentes: `general.md`, `docs/PLAN-NATIVO-MT.md`, `docs/RENDER-SPLIT-NOTES.md`.
   - el `CommandBuffer` del `CommandScheduler` sobre el secundario del `Lane`;
   - `EndRendering` antes de `Pools::Execute` e `InvalidateGraphicsState` después;
   - el traductor por hilo de §11.
+
+## 12. Paso 2 (15/12): núcleo del orquestador listo; backend Kyty pendiente
+
+Hecho en `orquestador.h` (sin incluir aún en el emulador: la build de Windows no cambia):
+- `Config::activo` = `KYTY_MT` (0 por defecto). Único interruptor nuevo.
+- Unión por trozo: `MaterializarAciertos` (Materialize* de cada acierto en orden; si el id difiere, descarta lo grabado
+  desde ese draw y lo re-traduce), corte por fallo (M de la petición y re-traducción), `Verificar` (KYTY_MT_VERIFICA=1)
+  antes de `Unir` (efectos en orden; EndRendering → Pools::Execute → InvalidateGraphicsState en el backend).
+- `tests/MtOrquestadorSim.cpp`: dobles con el índice real `BcMh::Index`/`ReadSection` de mh-buffers, épocas por página,
+  tickets de imagen con época de mapeo, uniones y alias que invalidan aciertos. 3 semillas × 5000 casos, N=1 y N=1-8:
+  0 diferencias, 0 del verificador (≈3,6 M trozos, ≈63 k descartes por id cambiado). TSan limpio. Controles detectados:
+  no cortar ante fallo, no comparar el id, efectos fuera de orden.
+
+Falta (no conectado al hilo de render): el traductor Kyty que grabe un trozo en el secundario del Lane solo con T.
+Hoy el camino de draw llama a M directamente: `renderDraw.cpp` 949, 1273, 1497, 1794, 1940, 2028; `renderCompute.cpp`
+810, 1795, 1822, 1834, 1853, 2069; `depthRenderTarget.cpp` 338, 368, 370, 447; `colorRenderTarget.cpp` 361; además los
+anillos/descriptores por hilo y `Spec::State` (rechazos) del modo 4. Cada sitio tiene que pasar a T + acierto apuntado.

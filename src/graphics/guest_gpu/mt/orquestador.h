@@ -22,6 +22,13 @@
 //   void Materializar(const Peticion&);                          // M: solo en el hilo orquestador
 //   void TraducirEnOrden(const Elemento&, Salida& out);          // M: elemento en orden, con efectos ya visibles
 //   void Unir(Salida&& trozo);                                   // M: aplica salida+efectos del trozo en orden
+//   // (paso 2) M: materializa en orden cada acierto apuntado en `out` (Materialize*). Si el id materializado difiere del
+//   // que vio el traductor, descarta de `out` todo lo grabado desde ese draw (comandos y efectos) y devuelve su indice
+//   // de elemento; si todos coinciden, SIZE_MAX. Lo que queda en `out` ya no tiene aciertos pendientes.
+//   size_t MaterializarAciertos(Salida& out);
+//   // (paso 2, KYTY_MT_VERIFICA=1) M: traduce elems[desde, hasta) por el camino serial y compara con `out` (lista
+//   // normalizada de llamadas y efectos). Antes de Unir: los efectos del trozo aun no se han aplicado.
+//   ResultadoVerifica Verificar(std::span<const Elemento>, size_t desde, size_t hasta, const Salida& out);
 #include <algorithm>
 #include <condition_variable>
 #include <cstdint>
@@ -40,6 +47,7 @@ struct Config {
 	uint32_t hilos     = 1;  // KYTY_MT_HILOS (1..32)
 	uint32_t tam_trozo = 128; // KYTY_MT_TROZO (8..4096)
 	bool     verifica  = false; // KYTY_MT_VERIFICA=1
+	bool     activo    = false; // KYTY_MT=1 (0 por defecto: el hilo de render como siempre)
 
 	static Config DesdeEntorno() {
 		Config c;
@@ -51,8 +59,14 @@ struct Config {
 		c.hilos     = static_cast<uint32_t>(leer("KYTY_MT_HILOS", 1, 1, 32));
 		c.tam_trozo = static_cast<uint32_t>(leer("KYTY_MT_TROZO", 128, 8, 4096));
 		c.verifica  = leer("KYTY_MT_VERIFICA", 0, 0, 1) == 1;
+		c.activo    = leer("KYTY_MT", 0, 0, 1) == 1;
 		return c;
 	}
+};
+
+struct ResultadoVerifica {
+	uint64_t diferencias = 0; // llamadas o efectos distintos del camino serial (debe ser 0)
+	bool     omitido     = false; // no comparable (el backend dice por que en su log)
 };
 
 struct Trozo {
@@ -97,11 +111,16 @@ public:
 		m_cv.notify_all();
 		for (auto& h : m_hilos) h.join();
 	}
+	// (hilo orquestador, entre envios) Cambia el tamano de trozo o el verificador sin rehacer los hilos.
+	void SetTamTrozo(uint32_t tam) noexcept { m_cfg.tam_trozo = std::clamp<uint32_t>(tam, 1, 4096); }
+	void SetVerifica(bool v) noexcept { m_cfg.verifica = v; }
+	[[nodiscard]] const Config& Cfg() const noexcept { return m_cfg; }
 	Orquestador(const Orquestador&)            = delete;
 	Orquestador& operator=(const Orquestador&) = delete;
 
 	struct Medida {
-		uint64_t trozos = 0, cortes = 0, en_orden = 0;
+		uint64_t trozos = 0, cortes = 0, en_orden = 0, descartes = 0;
+		uint64_t verificados = 0, verifica_omitidos = 0, verifica_diferencias = 0;
 	};
 
 	// Un envio (DCB ya enviada, o la tanda de un fotograma). Vuelve cuando todo esta unido, en orden.
@@ -133,13 +152,34 @@ public:
 			out          = std::move(r.out);
 			size_t donde = r.alcanzado;
 			Peticion pet = std::move(r.pet);
-			while (donde < t.hasta) { // corte: M de la peticion, el resto se traduce desde ahi (mismo traductor T)
-				++m.cortes;
-				m_be.Materializar(pet);
+			bool     hay_pet = donde < t.hasta;
+			for (;;) {
+				// 1. Materialize* de cada acierto, en orden; si un id cambio, se descarta desde ese draw y se re-traduce.
+				const size_t cambio = m_be.MaterializarAciertos(out);
+				if (cambio != SIZE_MAX) {
+					++m.descartes;
+					donde   = cambio;
+					hay_pet = false;
+				} else if (hay_pet) {
+					// 2. Corte (fallo de cache): M de la peticion, el resto se traduce desde ahi (mismo traductor T).
+					++m.cortes;
+					m_be.Materializar(pet);
+					hay_pet = false;
+				} else if (donde >= t.hasta) {
+					break;
+				}
 				Peticion siguiente {};
-				donde = m_be.Traducir(e, donde, t.hasta, out, siguiente);
-				pet   = std::move(siguiente);
+				donde   = m_be.Traducir(e, donde, t.hasta, out, siguiente);
+				pet     = std::move(siguiente);
+				hay_pet = donde < t.hasta;
 			}
+			if (m_cfg.verifica) {
+				const ResultadoVerifica v = m_be.Verificar(e, t.desde, t.hasta, out);
+				if (v.omitido) ++m.verifica_omitidos;
+				else ++m.verificados;
+				m.verifica_diferencias += v.diferencias;
+			}
+			// 3. Union: secundario y efectos en el orden del juego (EndRendering / Execute / Invalidate en el backend).
 			m_be.Unir(std::move(out));
 		}
 		return m;
