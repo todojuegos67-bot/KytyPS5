@@ -680,6 +680,7 @@ void SetBarrierMergeThread() noexcept {
 
 void NoteUnhookedCommands(vk::CommandBuffer command) {
 	const auto handle = static_cast<VkCommandBuffer>(command);
+	BarrierSinkNoteUnhooked(handle); // KYTY_BARRIER_SKIP: before the merge layer's own state
 	RecordPendingBefore(handle, false);
 	NoteCommand(handle);
 }

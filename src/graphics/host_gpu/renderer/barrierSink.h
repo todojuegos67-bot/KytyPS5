@@ -1,6 +1,8 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_BARRIERSINK_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_BARRIERSINK_H_
 
+struct VkCommandBuffer_T;
+
 namespace Libs::Graphics {
 
 // Guest barrier sinking (KYTY_BARRIER_SINK=1). The game's partial flushes (EVENT_WRITE
@@ -29,6 +31,9 @@ namespace Libs::Graphics {
 // begins R again with its attachments loaded.
 [[nodiscard]] bool BarrierSinkEnabled();
 void               InstallBarrierSink();
+// KYTY_BARRIER_SKIP: work is about to be recorded into `command` through pointers the hooks do not
+// see (NoteUnhookedCommands): a held flush is recorded first and none is held behind that work.
+void BarrierSinkNoteUnhooked(VkCommandBuffer_T* command);
 
 // Recording side: the renderer marks the draw it records next as safe (see (b)) on its own thread;
 // CommandRecorder carries the mark to the thread that records the Vulkan command.
