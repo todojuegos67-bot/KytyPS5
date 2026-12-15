@@ -26,6 +26,10 @@
 #include "graphics/host_gpu/renderer/cache/texOffload.h"
 #include "graphics/host_gpu/renderer/cache/bufSingle.h"
 
+#include <time.h>
+static uint64_t ThreadCpuUs() { timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return uint64_t(t.tv_sec) * 1000000 + t.tv_nsec / 1000; }
+// Coste del falso dispositivo (reservar/rellenar memoria, recorrer la cola): se resta del tiempo del hilo.
+static uint64_t g_mock_us = 0;
 // ------------------------------------------------------------------ violaciones
 static std::atomic<uint64_t> g_viol {0};
 static std::mutex            g_viol_m;
@@ -137,13 +141,14 @@ uint64_t             g_current = 1, g_completed = 0;
 std::vector<std::pair<uint64_t, std::function<void()>>> g_deferred;
 static uint64_t g_cmds_validated = 0;
 uint64_t g_hook_us = 0, g_sync_worst = 0;
-#include <time.h>
-static uint64_t ThreadCpuUs() { timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return uint64_t(t.tv_sec) * 1000000 + t.tv_nsec / 1000; }
+static uint64_t ThreadCpuUs_unused() { timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return uint64_t(t.tv_sec) * 1000000 + t.tv_nsec / 1000; }
+uint64_t g_hook_mock_acc = 0;
 struct HookTimer {
 	uint64_t  t0 = ThreadCpuUs();
+	uint64_t  m0 = g_mock_us;
 	uint64_t* acc;
 	explicit HookTimer(uint64_t* a) : acc(a) {}
-	~HookTimer() { *acc += ThreadCpuUs() - t0; }
+	~HookTimer() { *acc += ThreadCpuUs() - t0; g_hook_mock_acc += g_mock_us - m0; }
 };
 std::atomic<uint64_t> g_discards{0}, g_backwrites{0};
 
@@ -239,8 +244,10 @@ class Buffer {
 public:
 	// Bufer de descarga (host visible)
 	Buffer(GraphicContext&, CommandScheduler&, MemoryUsage, int, vk::BufferUsageFlagBits, uint64_t size) : m_size(size) {
+		const uint64_t t0 = ThreadCpuUs();
 		m_h = g_next_handle++;
 		g_dev[m_h].mem.assign(size, 0xEE);
+		g_mock_us += ThreadCpuUs() - t0;
 	}
 	// Espejo
 	Buffer(uint64_t cpu, uint64_t size) : m_cpu(cpu), m_size(size) {
@@ -248,6 +255,8 @@ public:
 		g_dev[m_h].mem.assign(size, 0);
 	}
 	~Buffer() {
+		const uint64_t t0 = ThreadCpuUs();
+		struct Acc { uint64_t t0; ~Acc() { g_mock_us += ThreadCpuUs() - t0; } } acc {t0};
 		auto& d = g_dev[m_h];
 		// nadie puede tener una copia pendiente que lo use
 		for (auto& t: g_pending) for (auto& c: t.cmds) if ((c.kind == 1 || c.kind == 3 || c.kind == 2) && (c.src == m_h || c.dst == m_h)) V("bufer destruido con comandos pendientes", m_h, t.tick);
@@ -261,8 +270,10 @@ public:
 	vk::Buffer         Handle() const { return {m_h}; }
 	std::span<uint8_t> Mapped() const { return {g_dev[m_h].mem.data(), g_dev[m_h].mem.size()}; }
 	void               Invalidate(uint64_t, uint64_t) {
+		const uint64_t t0 = ThreadCpuUs();
 		// el host solo lee cuando no queda ninguna copia pendiente hacia el
 		for (auto& t: g_pending) for (auto& c: t.cmds) if (c.kind == 1 && c.dst == m_h) V("host lee antes de que la GPU acabe", m_h, t.tick);
+		g_mock_us += ThreadCpuUs() - t0;
 	}
 	bool     is_deleted    = false;
 	bool     lazy_resident = false;
@@ -435,6 +446,7 @@ bool TryWriteBacking(uint64_t v, const void* d, uint64_t s) {
 // ------------------------------------------------------------------ escenario
 using namespace Libs::Graphics;
 static BufferCache* C;
+static uint64_t g_raw_worst = 0, g_hook_mock = 0, g_sync_n = 0;
 static uint64_t g_frame_worst = 0, g_fault_worst = 0, g_frames_over1 = 0, g_frames_over05 = 0;
 static std::vector<uint64_t> g_frame_us;
 
@@ -442,7 +454,7 @@ static std::vector<uint64_t> g_frame_us;
 static bool Blocked(uint64_t p) { std::lock_guard l(g_protect_m); return W.applied[p] != 0; }
 static void Touch(uint64_t v, uint64_t s, bool write) {
 	BufSingle::NoteCpu(v, s);
-	if (BufSingle::Overlaps(v, s)) C->BufSingleRestoreRange(v, s, write ? BufSingle::Kind::EmuWrite : BufSingle::Kind::EmuRead);
+	if (BufSingle::Overlaps(v, s)) { g_sync_n++; C->BufSingleRestoreRange(v, s, write ? BufSingle::Kind::EmuWrite : BufSingle::Kind::EmuRead); }
 	if (BufSingle::Overlaps(v, s)) V("gancho: sigue soltada tras la vuelta", v);
 }
 static void Fault(uint64_t page) {
@@ -454,6 +466,7 @@ static void Fault(uint64_t page) {
 	}
 	BufSingle::NoteCpu(page, PG);
 	const auto t0 = std::chrono::steady_clock::now();
+	g_sync_n++;
 	C->BufSingleRestoreRange(page, PG, BufSingle::Kind::CpuFault);
 	g_fault_worst = std::max<uint64_t>(g_fault_worst, std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
 	if (BufSingle::Overlaps(page, PG)) V("fallo no resuelto", page);
@@ -493,7 +506,7 @@ int main(int argc, char** argv) {
 	setenv("KYTY_BUF_SINGLE_HOST", "0", 1);
 	const uint64_t seed   = argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 1;
 	const uint64_t frames = argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 2000;
-	const int      mode   = argc > 3 ? std::atoi(argv[3]) : 0; // 0 aleatorio, 1 censo (presentacion)
+	const int      mode   = argc > 3 ? std::atoi(argv[3]) : 0; // 0 aleatorio, 1 censo con borrados, 2 censo tal cual
 	std::mt19937_64 rng(seed);
 	auto R = [&](uint64_t n) { return n ? rng() % n : 0; };
 	W.base = 0x1210000000ull; // espejo real del censo
@@ -515,6 +528,7 @@ int main(int argc, char** argv) {
 			BufSingle::NoteCpu(a, PG);
 			if (BufSingle::Overlaps(a, PG)) {
 				const auto t0 = std::chrono::steady_clock::now();
+				g_sync_n++;
 				cache.BufSingleRestoreRange(a, PG, BufSingle::Kind::Upload);
 				g_sync_worst = std::max<uint64_t>(g_sync_worst, std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
 			}
@@ -527,7 +541,7 @@ int main(int argc, char** argv) {
 	auto MakeLayout = [&]() {
 		uint64_t at = W.base;
 		while (at + (16ull << 20u) <= W.base + W.size) {
-			uint64_t sz = mode == 1 ? std::min<uint64_t>(96ull << 20u, W.base + W.size - at) : (16ull + R(17)) << 20u;
+			uint64_t sz = mode >= 1 ? std::min<uint64_t>(96ull << 20u, W.base + W.size - at) : (16ull + R(17)) << 20u;
 			sz = std::min(sz, W.base + W.size - at);
 			if (sz < (16ull << 20u)) break;
 			live.push_back(cache.Create(at, sz));
@@ -537,16 +551,17 @@ int main(int argc, char** argv) {
 	};
 	MakeLayout();
 	uint64_t steps = 0;
-	const uint64_t ops_per_frame = mode == 1 ? 40 : 60;
+	const uint64_t ops_per_frame = mode >= 1 ? 40 : 60;
 	uint64_t hot = W.base, hot_size = 8ull << 20u;
 	for (uint64_t f = 0; f < frames; f++) {
 		if (f % 300 == 0) { hot_size = (2ull + R(14)) << 20u; hot = W.base + R(W.size - hot_size); }
-		const uint64_t nops = mode == 1 ? ops_per_frame : R(ops_per_frame);
+		const uint64_t nops = mode >= 1 ? ops_per_frame : R(ops_per_frame);
 		for (uint64_t k = 0; k < nops; k++, steps++) {
-			const uint64_t op = R(1000);
+			// modo 2: el perfil del censo tal cual (sin borrados, uniones ni AMM/APR: 276-279 buferes estables en el log)
+			const uint64_t op = mode == 2 ? R(730) : R(1000);
 			// rango: el modo censo concentra la CPU en el anillo (ultimos 16 MB) y en <1 MB del espejo grande
 			uint64_t a;
-			if (mode == 1) a = R(10) < 8 ? W.base + W.size - (16ull << 20u) + R(16ull << 20u) : W.base + R(1ull << 20u);
+			if (mode >= 1) a = R(10) < 8 ? W.base + W.size - (16ull << 20u) + R(16ull << 20u) : W.base + R(1ull << 20u);
 			else a = R(20) ? hot + R(hot_size) : W.base + R(W.size);
 			a &= ~(PG - 1);
 			const uint64_t s = PG * (1 + R(4));
@@ -630,8 +645,14 @@ int main(int argc, char** argv) {
 		{
 			// tiempo de CPU del hilo (no de pared): en esta VM de 2 nucleos el trabajador y el SO le quitan el nucleo
 			const uint64_t c0 = ThreadCpuUs();
+			const uint64_t m0 = g_mock_us;
 			cache.RunBufSingle();
-			const uint64_t us = g_hook_us + (ThreadCpuUs() - c0);
+			const uint64_t raw  = g_hook_us + (ThreadCpuUs() - c0);
+			const uint64_t mock = (g_mock_us - m0) + g_hook_mock_acc;
+			const uint64_t us   = raw > mock ? raw - mock : 0;
+			g_raw_worst = std::max(g_raw_worst, raw);
+			g_hook_mock = 0;
+			g_hook_mock_acc = 0;
 			g_frame_worst = std::max(g_frame_worst, us);
 			g_frames_over1 += us > 1000;
 			g_frames_over05 += us > 500;
@@ -657,9 +678,15 @@ int main(int argc, char** argv) {
 	DrainProtectionHelper(ProtectDrainReason::Fault);
 	Readback(W.base, W.size);
 	CheckRam(W.base, W.size, "final: RAM distinta del valor logico");
+
 	for (uint64_t p = 0; p < pages; p++) if (W.dropped[p]) { V("final: pagina soltada", W.base + p * PG); break; }
+	for (int i = 0; i < 64; i++) { cache.RunBufSingle(); cache.m_scheduler.Wait(g_current); }
+	if (!cache.m_bs_zombie_of.empty() || !cache.m_bs_zombies.empty()) V("final: bufer retirado sin liberar", cache.m_bs_zombie_of.size(), cache.m_bs_zombies.size());
+	if (!cache.m_bs_restoring.empty()) V("final: vueltas sin terminar", cache.m_bs_restoring.size());
 	std::sort(g_frame_us.begin(), g_frame_us.end());
 	if (!g_frame_us.empty()) std::printf("hilo GPU por fotograma: p50 %.3f ms p99 %.3f ms p99.9 %.3f ms, >0,5 ms %llu, >1 ms %llu fotogramas\n", g_frame_us[g_frame_us.size()/2]/1000.0, g_frame_us[g_frame_us.size()*99/100]/1000.0, g_frame_us[g_frame_us.size()*999/1000]/1000.0, (unsigned long long)g_frames_over05, (unsigned long long)g_frames_over1);
+	std::printf("peor bruto (con el falso dispositivo) %.2f ms | vueltas sincronas %llu (%.1f por minuto a 60 fps)\n", g_raw_worst / 1000.0,
+	            (unsigned long long)g_sync_n, g_sync_n / (frames / 3600.0));
 	std::printf("peor hilo GPU por fotograma (RunBufSingle + borrados/recolector) %.2f ms | peor vuelta por fallo %.2f ms | peor vuelta por subida %.2f ms\n",
 	            g_frame_worst / 1000.0, g_fault_worst / 1000.0, g_sync_worst / 1000.0);
 	std::printf("semilla %llu modo %d: fotogramas %llu pasos %llu comandos validados %llu soltadas %llu paginas-devueltas %llu violaciones %llu\n",

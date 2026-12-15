@@ -10303,6 +10303,7 @@ void BufferCache::BufSingleUnwatch(uint64_t begin, uint64_t end) {
 	}
 	BufSingle::Remove(begin);
 	m_bs_dropped.erase(begin);
+	m_bs_zombie_of.erase(begin); // (anulada o perdida: el bufer retirado ya no la guarda)
 }
 
 bool BufferCache::BufSingleStartRestore(uint64_t begin, BufSingle::Kind kind, Buffer* from,
@@ -10537,7 +10538,10 @@ void BufferCache::RunBufSingle() {
 	// Buferes retirados (borrados o unidos con ventanas soltadas): una ventana por fotograma vuelve de su VRAM (sin
 	// esperar: se escribe cuando llegue, con el tope de arriba); los que ya no tienen ninguna se liberan.
 	if (!m_bs_zombie_of.empty()) {
-		(void)BufSingleStartRestore(m_bs_zombie_of.begin()->first, BufSingle::Kind::Delete, nullptr);
+		const auto begin = m_bs_zombie_of.begin()->first;
+		if (!BufSingleStartRestore(begin, BufSingle::Kind::Delete, nullptr) && !m_bs_restoring.contains(begin)) {
+			m_bs_zombie_of.erase(begin); // (ya no esta soltada: nada que devolver)
+		}
 	}
 	for (auto z = m_bs_zombies.begin(); z != m_bs_zombies.end();) {
 		const auto id   = *z;
