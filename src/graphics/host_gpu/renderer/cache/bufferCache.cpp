@@ -10318,6 +10318,9 @@ bool BufferCache::BufSingleStartRestore(uint64_t begin, BufSingle::Kind kind, Bu
 	}
 	const auto entry  = it->second;
 	bool       ram_ok = false;
+	// Una ventana que alguien necesito de vuelta (o anulo) no se vuelve a soltar en la sesion: como mucho una vuelta
+	// sincrona por ventana (sin tirones repetidos).
+	m_bs_churn.insert(begin >> BufSingle::kWinShift);
 	{
 		std::lock_guard lock(entry.state->mutex);
 		const auto      state = entry.state->state.load();

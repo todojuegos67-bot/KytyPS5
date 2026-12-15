@@ -21,6 +21,7 @@
 #include <unordered_set>
 #include <vector>
 #include <thread>
+#include <condition_variable>
 #include "graphics/host_gpu/pageManager.h"
 #include "kernel/memory.h"
 #include "graphics/host_gpu/renderer/cache/texOffload.h"
@@ -151,6 +152,7 @@ struct HookTimer {
 	~HookTimer() { *acc += ThreadCpuUs() - t0; g_hook_mock_acc += g_mock_us - m0; }
 };
 std::atomic<uint64_t> g_discards{0}, g_backwrites{0};
+std::unique_ptr<std::atomic<uint32_t>[]> g_dropgen;
 
 void ExecTick(TickCmds& t) {
 	const vk::BufferMemoryBarrier* last_bar = nullptr;
@@ -431,6 +433,7 @@ bool TexOffloadDiscard(uint64_t v, uint64_t s) {
 		W.dropped[p] = 1;
 	}
 	Libs::Graphics::g_discards++;
+	for (uint64_t p = W.P(v); p < W.P(v + s); p++) Libs::Graphics::g_dropgen[p].fetch_add(1);
 	std::memset(W.ram.data() + (v - W.base), 0xCD, s); // basura: si alguien lo lee, se ve
 	return true;
 }
@@ -446,6 +449,7 @@ bool TryWriteBacking(uint64_t v, const void* d, uint64_t s) {
 // ------------------------------------------------------------------ escenario
 using namespace Libs::Graphics;
 static BufferCache* C;
+static uint64_t g_zmax = 0, g_live_bufs_max = 0;
 static uint64_t g_raw_worst = 0, g_hook_mock = 0, g_sync_n = 0;
 static uint64_t g_frame_worst = 0, g_fault_worst = 0, g_frames_over1 = 0, g_frames_over05 = 0;
 static std::vector<uint64_t> g_frame_us;
@@ -500,6 +504,121 @@ static void CheckRam(uint64_t v, uint64_t s, const char* who) {
 	}
 }
 
+// ------------------------------------------------------------------ hilo delegado (DrawPrepScanner / CP soltado)
+// Replicas de memory.cpp: lecturas limpias (FindGpuCleanBacking dentro de un CleanReadScope, TexOffloadCleanRead
+// validada con la generacion) y accesos directos que piden la vuelta por SendCommandSync al hilo de la GPU (main).
+// Con -DOLD_DELEGATE: el codigo anterior (el delegado solo contaba NoteHelperMiss y leia el respaldo).
+static std::mutex              g_req_m;
+static std::condition_variable g_req_cv;
+struct Req { uint64_t v = 0, s = 0; bool done = false; };
+static std::deque<Req*>        g_reqs;
+static std::atomic<bool>       g_stop {false}, g_delegate_done {false};
+static std::atomic<uint64_t>   g_del_clean {0}, g_del_refused {0}, g_del_valid {0}, g_del_direct {0};
+static std::atomic<uint64_t>   g_wait_worst_us {0};
+static void ServeDelegate() { // hilo de la GPU: atiende los SendCommandSync pendientes
+	std::unique_lock l(g_req_m);
+	while (!g_reqs.empty()) {
+		Req* r = g_reqs.front();
+		g_reqs.pop_front();
+		l.unlock();
+		C->BufSingleRestoreRange(r->v, r->s, BufSingle::Kind::EmuRead);
+		DrainProtectionHelper(ProtectDrainReason::Fault);
+		l.lock();
+		r->done = true;
+		g_req_cv.notify_all();
+	}
+}
+static bool DropsSame(uint64_t a, uint64_t s, const std::vector<uint32_t>& before) {
+	for (uint64_t p = W.P(a), i = 0; p < W.P(a + s); p++, i++) if (g_dropgen[p].load() != before[i]) return false;
+	return true;
+}
+static std::vector<uint32_t> DropsNow(uint64_t a, uint64_t s, bool* any_dropped) {
+	std::vector<uint32_t> v;
+	std::lock_guard l(W.m);
+	*any_dropped = false;
+	for (uint64_t p = W.P(a); p < W.P(a + s); p++) { v.push_back(g_dropgen[p].load()); *any_dropped |= W.dropped[p] != 0; }
+	return v;
+}
+static void DelegateThread(uint64_t seed) {
+	std::mt19937_64 rng(seed ^ 0x9e3779b97f4a7c15ull);
+	volatile uint8_t sink = 0;
+	while (!g_stop.load()) {
+		const uint64_t a = (W.base + rng() % W.size) & ~(PG - 1);
+		const uint64_t s = PG * (1 + rng() % 8);
+		if (!W.In(a, s)) continue;
+		const int op = int(rng() % 3);
+		if (op == 0) { // FindGpuCleanBacking + recorrido que guarda el puntero
+			TexOffload::CleanReadScope scope;
+			const uint8_t* ptr = nullptr;
+#ifdef OLD_DELEGATE
+			BufSingle::NoteCpu(a, s);
+			if (BufSingle::Overlaps(a, s)) BufSingle::NoteHelperMiss(a, s);
+			ptr = W.ram.data() + (a - W.base);
+#else
+			if (!BufSingle::Overlaps(a, s)) { BufSingle::NoteCpu(a, s); ptr = W.ram.data() + (a - W.base); }
+#endif
+			if (ptr == nullptr) { g_del_refused++; continue; }
+			bool dropped = false;
+			auto before = DropsNow(a, s, &dropped);
+			for (int rep = 0; rep < 4; rep++) for (uint64_t i = 0; i < s; i += 64) sink ^= ptr[i];
+			if (rng() % 4 == 0) std::this_thread::yield();
+			bool dropped2 = false;
+			(void)DropsNow(a, s, &dropped2);
+			if (dropped || dropped2 || !DropsSame(a, s, before)) V("delegado leyo RAM soltada (puntero limpio)", a, s);
+			g_del_clean++;
+		} else if (op == 1) { // TryReadGpuCleanBacking (copia validada)
+			std::vector<uint8_t> buf(s);
+#ifdef OLD_DELEGATE
+			const uint64_t gen = 0;
+			const bool pre = false;
+#else
+			const uint64_t gen = BufSingle::Generation();
+			const bool pre = BufSingle::Overlaps(a, s);
+#endif
+			if (pre) { g_del_refused++; continue; }
+			bool dropped = false;
+			auto before = DropsNow(a, s, &dropped);
+			std::memcpy(buf.data(), W.ram.data() + (a - W.base), s);
+			bool ok = true;
+#ifndef OLD_DELEGATE
+			ok = BufSingle::Generation() == gen && !BufSingle::Overlaps(a, s);
+#endif
+			bool dropped2 = false;
+			(void)DropsNow(a, s, &dropped2);
+			if (ok && (dropped || dropped2 || !DropsSame(a, s, before))) V("delegado copio RAM soltada (lectura validada)", a, s);
+			g_del_valid++;
+		} else { // acceso directo / lectura no limpia: pide la vuelta (SendCommandSync), a veces dentro de un recorrido
+			std::unique_ptr<TexOffload::CleanReadScope> scope;
+			if (rng() % 2) scope = std::make_unique<TexOffload::CleanReadScope>();
+			BufSingle::NoteCpu(a, s);
+			if (BufSingle::Overlaps(a, s)) {
+#ifdef OLD_DELEGATE
+				BufSingle::NoteHelperMiss(a, s);
+#else
+				Req r {a, s, false};
+				const auto t0 = std::chrono::steady_clock::now();
+				std::unique_lock l(g_req_m);
+				g_reqs.push_back(&r);
+				while (!r.done) {
+					if (g_req_cv.wait_for(l, std::chrono::seconds(10)) == std::cv_status::timeout && !r.done) {
+						V("bloqueo: el delegado espera al hilo de la GPU >10 s (ciclo de espera)", a, s);
+						break;
+					}
+				}
+				const uint64_t us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+				uint64_t cur = g_wait_worst_us.load();
+				while (cur < us && !g_wait_worst_us.compare_exchange_weak(cur, us)) {}
+#endif
+			}
+			bool dropped = false;
+			(void)DropsNow(a, s, &dropped);
+			if (dropped) V("acceso directo del delegado a RAM soltada", a, s);
+			g_del_direct++;
+		}
+	}
+	g_delegate_done = true;
+}
+
 int main(int argc, char** argv) {
 	setenv("KYTY_BUF_SINGLE", "1", 1);
 	setenv("KYTY_BUF_SINGLE_QUIET", "30", 1);
@@ -518,6 +637,8 @@ int main(int argc, char** argv) {
 	for (uint64_t i = 0; i < W.size; i++) W.ram[i] = W.expect[i] = uint8_t(i * 131 + seed);
 	BufferCache cache;
 	C = &cache;
+	g_dropgen.reset(new std::atomic<uint32_t>[pages]());
+	std::thread delegate(DelegateThread, seed);
 	// buferes: 4 espejos de 16-32 MB alineados a 64 KB (en el modo censo: uno de 96 MB solo GPU y un anillo de CPU)
 	std::vector<BufferId> live;
 	auto Upload = [&](BufferId id) { // SynchronizeBuffer/UploadCopies del bufer entero (paginas CPU-sucias)
@@ -557,6 +678,7 @@ int main(int argc, char** argv) {
 		if (f % 300 == 0) { hot_size = (2ull + R(14)) << 20u; hot = W.base + R(W.size - hot_size); }
 		const uint64_t nops = mode >= 1 ? ops_per_frame : R(ops_per_frame);
 		for (uint64_t k = 0; k < nops; k++, steps++) {
+			ServeDelegate();
 			// modo 2: el perfil del censo tal cual (sin borrados, uniones ni AMM/APR: 276-279 buferes estables en el log)
 			const uint64_t op = mode == 2 ? R(730) : R(1000);
 			// rango: el modo censo concentra la CPU en el anillo (ultimos 16 MB) y en <1 MB del espejo grande
@@ -659,6 +781,8 @@ int main(int argc, char** argv) {
 			g_frame_us.push_back(us);
 			g_hook_us = 0;
 		}
+		g_zmax = std::max<uint64_t>(g_zmax, cache.m_bs_zombies.size());
+		g_live_bufs_max = std::max<uint64_t>(g_live_bufs_max, cache.m_slot_buffers.m.size());
 		// envio y avance asincrono de la GPU (0-3 marcas de retraso)
 		cache.m_scheduler.Submit();
 		const uint64_t lag = R(4);
@@ -667,6 +791,10 @@ int main(int argc, char** argv) {
 		// dejar que el trabajador avance a veces (concurrencia real)
 		if (R(3) == 0) std::this_thread::yield();
 	}
+	// el delegado para (el hilo de la GPU le atiende hasta que sale)
+	g_stop = true;
+	while (!g_delegate_done.load()) { ServeDelegate(); std::this_thread::sleep_for(std::chrono::microseconds(100)); }
+	delegate.join();
 	// final: todo vuelve; la RAM tiene que ser identica al valor logico
 	cache.BufSingleRestoreRange(W.base, W.size, BufSingle::Kind::Other);
 	cache.m_scheduler.Wait(g_current);
@@ -689,6 +817,10 @@ int main(int argc, char** argv) {
 	            (unsigned long long)g_sync_n, g_sync_n / (frames / 3600.0));
 	std::printf("peor hilo GPU por fotograma (RunBufSingle + borrados/recolector) %.2f ms | peor vuelta por fallo %.2f ms | peor vuelta por subida %.2f ms\n",
 	            g_frame_worst / 1000.0, g_fault_worst / 1000.0, g_sync_worst / 1000.0);
+	std::printf("retirados a la vez (max) %llu, buferes vivos (max) %llu, entradas del dispositivo %zu\n", (unsigned long long)g_zmax, (unsigned long long)g_live_bufs_max, g_dev.size());
+	std::printf("delegado: punteros limpios %llu, copias validadas %llu, rechazadas %llu, accesos directos %llu (peor espera %.2f ms)\n",
+	            (unsigned long long)g_del_clean.load(), (unsigned long long)g_del_valid.load(), (unsigned long long)g_del_refused.load(),
+	            (unsigned long long)g_del_direct.load(), g_wait_worst_us.load() / 1000.0);
 	std::printf("semilla %llu modo %d: fotogramas %llu pasos %llu comandos validados %llu soltadas %llu paginas-devueltas %llu violaciones %llu\n",
 	            (unsigned long long)seed, mode, (unsigned long long)frames, (unsigned long long)steps,
 	            (unsigned long long)g_cmds_validated, (unsigned long long)g_discards.load(), (unsigned long long)g_backwrites.load(), (unsigned long long)g_viol.load());

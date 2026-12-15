@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/texOffload.h"
+#include "graphics/host_gpu/renderer/cache/bufSingle.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "kernel/memory.h"
 
@@ -288,7 +289,8 @@ uint64_t Generation() noexcept {
 	return g_generation.load(std::memory_order_seq_cst);
 }
 
-CleanReadScope::CleanReadScope() noexcept: m_on(Enabled()) {
+// (tambien con [buf-single], que espera a los mismos recorridos antes de soltar)
+CleanReadScope::CleanReadScope() noexcept: m_on(Enabled() || BufSingle::Enabled()) {
 	if (!m_on) {
 		return;
 	}
