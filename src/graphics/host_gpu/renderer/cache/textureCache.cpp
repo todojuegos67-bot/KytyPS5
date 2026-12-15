@@ -1,5 +1,5 @@
-#include "common/loadCurtain.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "common/loadCurtain.h"
 #include "graphics/host_gpu/renderer/cache/padIcons.h"
 namespace PadIcons = ::Kyty::Graphics::PadIcons;
 #include "graphics/host_gpu/timeline.h"

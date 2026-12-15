@@ -80,7 +80,7 @@ static void Run(const std::vector<Fr>& S, uint64_t seed, double budget, double v
 		auto& c=FloorStats::Get(); c.draws+=F.draws; c.tex_created_bytes+=F.tex; c.amm_batches+=F.amm;
 		std::chrono::fake_clock::t += (int64_t)(fms*1e6);
 		bool held=false; uint64_t th=st.holds.load(), tt=st.timeouts.load();
-		if(fix){ held=LoadCurtain::OnFlip(); }
+		if(fix && LoadCurtain::Enabled()){ held=LoadCurtain::OnFlip(); } // videoOut.cpp: solo con la cortina encendida
 		if(fix && st.holds.load()!=th){ O.holds++; if(!F.is_load && !(f>0&&S[f-1].is_load)) { bool after_load=false; for(size_t g=f; g>0 && g+40>f; g--) if(S[g-1].is_load) after_load=true; if(!after_load) O.holds_bad++; } hold_start_f=f; }
 		if(fix && st.timeouts.load()!=tt){ O.timeouts++; double pend=0; for(auto&k:q) pend+=k.b/MB; if(pend > (budget-256-vram) + evictable) O.imposs++; else if(getenv("DBG")){ fprintf(stderr,"TOPE con sitio f=%zu pend=%.0f vram=%.0f budget=%.0f ev=%.0f calm=%u q=%zu msmb=%.2f\n",f,pend,vram,budget,evictable,st.calm.load(),q.size(),msmb); for(size_t g=(f>40?f-40:0); g<=f; g++) fprintf(stderr,"[%zu d%d a%d up%.0f sh%d] ",g,S[g].draws,S[g].arrivals,O.up.size()>g?O.up[g]:-1.0,O.shown.size()>g?(int)O.shown[g]:-1); fprintf(stderr,"\n"); } }
 		bool holding_now=fix&&LoadCurtain::Holding();
@@ -124,7 +124,7 @@ static std::vector<Fr> Script(Rng& r, int sc, uint64_t& loads){
 	return S;
 }
 int main(int argc,char**argv){
-	setenv("KYTY_LOAD_CURTAIN","1",1);
+	const bool off = getenv("CORTINA_APAGADA")!=nullptr; if(!off) setenv("KYTY_LOAD_CURTAIN","1",1); uint64_t diffs=0, frames_cmp=0;
 	uint64_t s0=strtoull(argv[1],0,10), s1=strtoull(argv[2],0,10); int per=atoi(argv[3]); int only=argc>4?atoi(argv[4]):-1;
 	const char* nm[5]={"primera_carga","reaparecer","juego_tirones","pausa_menu_tirones","menu_mapa_texturas_tirones"};
 	for(int sc=0;sc<5;sc++){ if(only>=0&&sc!=only) continue;
@@ -133,6 +133,7 @@ int main(int argc,char**argv){
 			uint64_t seed=s*1000003ull+c*7919ull+sc*31ull; Rng r(seed); auto S=Script(r,sc,loads);
 			int ri=r.i(0,58); double budget=kBudget[ri], v0=budget*kPct[ri]/100.0, ev=kEvict[ri], msmb=0.2+0.25*r.u(); bool fg=r.u()<0.5;
 			Out A,B; Run(S,seed^0x55,budget,v0,ev,msmb,false,fg,A); Run(S,seed^0x55,budget,v0,ev,msmb,true,fg,B); cases++;
+			if(off){ for(size_t f=0;f<S.size();f++){ frames_cmp++; if(A.up[f]!=B.up[f]||A.shown[f]!=B.shown[f]||A.over[f]!=B.over[f]) diffs++; } }
 			bvA+=A.burst_vis; bvB+=B.burst_vis; holds+=B.holds; bad+=B.holds_bad; tos+=B.timeouts; imp+=B.imposs; if(B.timeouts){ bvT+=B.burst_vis; bvTA+=A.burst_vis; for(size_t f=0;f<S.size();f++){ overTA+=A.over[f]; overTB+=B.over[f]; } }  fgbad+=B.fg_bad; after+=B.after; v2+=A.viol2+B.viol2; hd.insert(hd.end(),B.hdur.begin(),B.hdur.end()); if(B.timeouts==0) hdok.insert(hdok.end(),B.hdur.begin(),B.hdur.end()); nohold += (sc<=1 && B.holds==0 && sc==0) ? 1:0;
 			uint64_t tc=0; double xc=0;
 			for(size_t f=0;f<S.size();f++){ if(B.over[f]&&!A.over[f]) vnew++; if(B.game[f]){ gf++; double am=0; for(size_t g=(f>8?f-8:0); g<std::min(S.size(),f+9); g++) am=std::max(am,A.up[g]); if(B.up[f]>am+1.0){ tc++; xc=std::max(xc,B.up[f]-am);} } }
@@ -143,6 +144,7 @@ int main(int argc,char**argv){
 		printf("[sin tope: casos=%llu reserva=%llu tirones=%llu tras_cortina=%llu | con tope: tirones=%llu tras_cortina=%llu] ",(unsigned long long)okc,(unsigned long long)bvOK,(unsigned long long)tiron,(unsigned long long)afterOK,(unsigned long long)tironT,(unsigned long long)afterT);
 		printf("%s casos=%llu cargas=%llu | reserva_visible_carga ACTUAL=%llu NUEVO=%llu | cortinas=%llu sin_carga=%llu tope=%llu (sin_sitio_en_vram=%llu, reserva_en_esos=%llu frente a ACTUAL %llu; fotogramas sobre presupuesto ACTUAL %llu NUEVO %llu) | retencion p50=%.0f p99=%.0f max=%.0f ms | vram_nuevos_sobre_presupuesto=%llu | juego>1ms(+-8)=%llu (%.1fms) de %llu | fg_contra_retenida=%llu | carga_subida_tras_cortina=%llu | viol_min2=%llu\n",
 		  nm[sc],(unsigned long long)cases,(unsigned long long)loads,(unsigned long long)bvA,(unsigned long long)bvB,(unsigned long long)holds,(unsigned long long)bad,(unsigned long long)tos,(unsigned long long)imp,(unsigned long long)bvT,(unsigned long long)bvTA,(unsigned long long)overTA,(unsigned long long)overTB,P(0.5),P(0.99),hd.empty()?0:hd.back(),(unsigned long long)vnew,(unsigned long long)tiron,xmax,(unsigned long long)gf,(unsigned long long)fgbad,(unsigned long long)after,(unsigned long long)v2);
+		if(off) printf("APAGADO %s: fotogramas comparados=%llu diferencias=%llu\n", nm[sc], (unsigned long long)frames_cmp,(unsigned long long)diffs);
 		fflush(stdout);
 	}
 }
