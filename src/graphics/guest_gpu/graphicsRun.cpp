@@ -1,4 +1,5 @@
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/renderer/barrierSkip.h"
 #include "graphics/host_gpu/renderer/drawPipe.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "common/floorStats.h"
@@ -5022,6 +5023,9 @@ void CommandProcessor::EmitGlobalBarrier(std::source_location site) {
 	vk::DependencyInfo dependency {};
 	dependency.memoryBarrierCount = 1;
 	dependency.pMemoryBarriers    = &barrier;
+	if (BarrierSkip::Enabled()) {
+		BarrierSkip::NoteFullBarrier(); // recorded now: orders everything before it
+	}
 	if (BarrierSinkEnabled()) {
 		// Rendering ends there only if the barrier cannot stay pending (barrierSink.h).
 		CurrentBuffer().Recorder().guestPipelineBarrier2(dependency, site);
@@ -5029,6 +5033,24 @@ void CommandProcessor::EmitGlobalBarrier(std::source_location site) {
 	}
 	GetScheduler().EndRendering();
 	CurrentBuffer().Recorder().pipelineBarrier2(dependency, site);
+}
+
+void CommandProcessor::EmitSkippableCsFlush(std::source_location site) {
+	Common::LockGuard lock(m_renderer.GetMutex());
+
+	vk::MemoryBarrier2 barrier {};
+	barrier.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+	barrier.srcAccessMask = vk::AccessFlagBits2::eMemoryWrite;
+	barrier.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+	barrier.dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+
+	vk::DependencyInfo dependency {};
+	dependency.memoryBarrierCount = 1;
+	dependency.pMemoryBarriers    = &barrier;
+	// Outside rendering (the layer holds flushes only there); the same full barrier as
+	// EmitGlobalBarrier, tagged with this thread's flush number.
+	GetScheduler().EndRendering();
+	CurrentBuffer().Recorder().guestPipelineBarrier2(dependency, site, BarrierSkip::NoteFlush());
 }
 
 void CommandProcessor::EmitGuestBarrier(std::source_location site) {
@@ -5047,6 +5069,10 @@ void CommandProcessor::EmitPartialFlushBarrier(uint32_t event_type, std::source_
 		return value != nullptr && value[0] == '1';
 	}();
 	if (!precise_env && !SyncToggle::PreciseFlushWindow()) {
+		if (event_type == 0x00000007 && BarrierSkip::Enabled()) {
+			EmitSkippableCsFlush(site);
+			return;
+		}
 		EmitGlobalBarrier(site);
 		return;
 	}
@@ -5075,6 +5101,9 @@ void CommandProcessor::EmitPartialFlushBarrier(uint32_t event_type, std::source_
 	vk::DependencyInfo dependency {};
 	dependency.memoryBarrierCount = 1;
 	dependency.pMemoryBarriers    = &barrier;
+	if (BarrierSkip::Enabled()) {
+		BarrierSkip::NoteFullBarrier(); // recorded now: orders everything before it
+	}
 	if (BarrierSinkEnabled()) {
 		CurrentBuffer().Recorder().guestPipelineBarrier2(dependency, site);
 		return;
