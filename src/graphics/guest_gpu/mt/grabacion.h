@@ -243,11 +243,22 @@ struct CopiaAnillo {
 	uint32_t    bufer = 0;
 };
 
-enum class Rol : uint8_t { Adjunto = 0, Muestreo = 1 };
+// (revision I1) El rol y el acceso de cada uso van al PlanLayouts del segmento: la union transita cada imagen con el mismo
+// Transit que la serie (layout + acceso), aunque el layout coincida.
+enum class Rol : uint8_t { Adjunto = 0, Muestreo = 1, AdjuntoProf = 2, Almacenamiento = 3 };
+[[nodiscard]] constexpr bool EsAdjunto(Rol r) noexcept { return r == Rol::Adjunto || r == Rol::AdjuntoProf; }
 struct UsoImagen {
 	uint64_t serial = 0; // Image::serial (VistaMt::serial)
 	uint32_t layout = 0; // el del plan del sondeo
 	Rol      rol    = Rol::Muestreo;
+	uint64_t acceso = 0; // VkAccessFlags2 del uso (el que la serie pasa a Image::Transit)
+};
+
+// (revision M2) Lo que AppendNativeWrites lee del BufferCache desde T (bufer de la tabla BDA y su generacion, bufer de
+// fallos, bufer de estadisticas de LOD): se apunta por draw y la union lo compara con lo actual (distinto: descarte).
+struct Globales {
+	std::array<uint64_t, 4> v {}; // {BdaTableGeneration, GetBdaPageTableBuffer, GetFaultBuffer, GetLodStatsBuffer}
+	[[nodiscard]] bool operator==(const Globales& o) const noexcept { return v == o.v; }
 };
 
 enum class Primitiva : uint8_t { Normal = 0, RectListLegacy, QuadListLegacy, Desconocida };
@@ -286,7 +297,9 @@ struct DrawT {
 	std::vector<uint32_t>                    push; // (PushData entera: sizeof(PushData) / 4 dwords)
 	EstadoDinamico                           din {};
 	vk::Pipeline                             pipeline = nullptr;
+	uint64_t                                 pipeline_gen = 0;       // (B1) generacion leida con el handle (LeePipelineMt)
 	const void*                              pipeline_obj = nullptr; // (PipelineCache::Pipeline*: la M lo vuelve a ligar)
+	Globales                                 globales {};            // (M2) los del BufferCache que leyo BuildWrites
 	Emision                                  em {};
 	std::vector<UsoImagen>                   usos;
 	void Limpia() { *this = DrawT {}; }
@@ -298,8 +311,9 @@ struct Efecto {
 	Tipo        tipo = Tipo::InicioPase;
 	size_t      elem = 0;
 	RenderState pase {};            // InicioPase: FrameGen::OnBeginRendering(state) (y el contador de pases)
-	const void* pipeline_obj = nullptr; // UsoPipeline: BindPipelineHandle(pipeline) == `pipeline` o descarte
+	const void* pipeline_obj = nullptr; // UsoPipeline: la generacion de ahora == `generacion` o descarte (B1: no el handle)
 	vk::Pipeline pipeline = nullptr;
+	uint64_t     generacion = 0;
 };
 
 // ------------------------------------------------------------------------------------------------------ Pases
@@ -355,7 +369,9 @@ struct Segmento {
 	RenderState            primer_pase {}, ultimo_pase {};
 	Valla*                 valla = nullptr;
 	std::vector<Efecto>    efectos;
-	std::vector<UsoImagen> usos; // primer uso de cada imagen, en orden (para las transiciones previas, con su rol)
+	std::vector<UsoImagen> usos; // = efectos del PlanLayouts del segmento (un rol y un acceso por imagen), en orden
+	bool                   hay_globales = false;
+	Globales               globales {};  // (M2) los de todas sus draws (iguales; si no, corte)
 };
 
 // ------------------------------------------------------------------------------------------------------ Grabador
@@ -374,7 +390,7 @@ public:
 	Grabador& operator=(const Grabador&) = delete;
 
 	// T, al empezar un segmento (el secundario ya empezado: Lane::Begin). `plan`: el PlanLayouts del segmento (sondeo).
-	void Abre(CB cb, const TexMt::PlanLayouts* plan, uint64_t completado) {
+	void Abre(CB cb, TexMt::PlanLayouts* plan, uint64_t completado) {
 		m_anillo.Recicla(completado);
 		m_desc.Recicla(completado);
 		m_cb    = cb;
@@ -406,18 +422,21 @@ public:
 		}
 		for (const auto& c: d.copias)
 			if (c.datos == nullptr || c.bufer >= d.buferes.size()) return Motivo::GrabacionNoCubierta;
-		// Layouts: cada uso, en el plan del segmento con ese layout (lo garantiza el sondeo; se comprueba).
-		if (m_plan != nullptr)
-			for (const auto& u: d.usos) {
-				bool esta = false;
-				for (const auto& e: m_plan->Efectos())
-					if (e.serial == u.serial) {
-						if (e.layout != u.layout) return Motivo::TransicionLayout;
-						esta = true;
-						break;
-					}
-				if (!esta) return Motivo::TransicionLayout;
-			}
+		// Layouts: cada uso, en el plan del segmento con ese layout (lo garantiza el sondeo; se comprueba). Acceso (I1): un
+		// uso con otro rol u otro acceso que el ya grabado pediria una barrera dentro del secundario.
+		if (m_plan == nullptr) return Motivo::GrabacionNoCubierta;
+		for (size_t i = 0; i < d.usos.size(); ++i) {
+			const auto&   u = d.usos[i];
+			const auto*   e = m_plan->Busca(u.serial);
+			if (e == nullptr || e->layout != u.layout) return Motivo::TransicionLayout;
+			if (!control_sin_acceso && m_plan->ChocaAcceso(u.serial, static_cast<uint32_t>(u.rol), u.acceso))
+				return Motivo::BarreraEnSegmento;
+			for (size_t j = 0; j < i; ++j)
+				if (!control_sin_acceso && d.usos[j].serial == u.serial && (d.usos[j].rol != u.rol || d.usos[j].acceso != u.acceso))
+					return Motivo::BarreraEnSegmento;
+		}
+		// Globales del BufferCache (M2): todas las draws del segmento con los mismos (la union compara una vez).
+		if (m_seg.hay_globales && !(m_seg.globales == d.globales)) return Motivo::GlobalesCambio;
 		// Peligros: lo que en serie pondria una barrera dentro del segmento.
 		const bool     nuevo_pase = !m_abierto || !MismoPase(m_pase, d.pase);
 		const uint32_t instancia  = nuevo_pase ? m_instancia + 1 : m_instancia;
@@ -476,11 +495,11 @@ public:
 		EmiteDinamico(d.din);
 		if (d.feedback_ext) m_cb.setAttachmentFeedbackLoopEnableEXT(d.feedback);
 		m_cb.bindPipeline(vk::PipelineBindPoint::eGraphics, d.pipeline);
-		m_seg.efectos.push_back({Efecto::Tipo::UsoPipeline, elem, {}, d.pipeline_obj, d.pipeline});
+		m_seg.efectos.push_back({Efecto::Tipo::UsoPipeline, elem, {}, d.pipeline_obj, d.pipeline, d.pipeline_gen});
 		if (nuevo_pase) {
 			if (m_abierto) m_cb.endRendering();
 			EmpiezaPase(d.pase);
-			m_seg.efectos.push_back({Efecto::Tipo::InicioPase, elem, d.pase, nullptr, nullptr});
+			m_seg.efectos.push_back({Efecto::Tipo::InicioPase, elem, d.pase, nullptr, nullptr, 0});
 			if (!m_seg.hay_pase) m_seg.primer_pase = d.pase;
 			m_seg.hay_pase = true;
 			m_pase         = d.pase;
@@ -496,7 +515,10 @@ public:
 				m_imgs.push_back({u.serial, u.rol, instancia});
 				m_seg.usos.push_back(u);
 			}
+			m_plan->FijaAcceso(u.serial, static_cast<uint32_t>(u.rol), u.acceso);
 		}
+		m_seg.hay_globales = true;
+		m_seg.globales     = d.globales;
 		m_seg.draws = true;
 		return Motivo::Ninguno;
 	}
@@ -525,6 +547,7 @@ public:
 	bool control_set_anterior = false;
 	bool control_sin_peligros = false;
 	bool control_sin_pase_limpieza = false;
+	bool control_sin_acceso        = false; // (I1) no mira rol/acceso del plan
 	// (Solo para el control de la simulacion: graba una barrera en el secundario. Nunca se usa en el emulador.)
 	void ControlBarrera() {
 		vk::MemoryBarrier b {};
@@ -565,7 +588,7 @@ private:
 			for (const auto& m: m_imgs) {
 				if (m.serial != u.serial) continue;
 				if (m.rol != u.rol) return true;
-				if (u.rol == Rol::Adjunto && m.instancia != instancia) return true;
+				if (EsAdjunto(u.rol) && m.instancia != instancia) return true;
 			}
 		}
 		return false;
@@ -649,7 +672,7 @@ private:
 	Anillo&                               m_anillo;
 	Vallas&                               m_vallas;
 	CB                                    m_cb {};
-	const TexMt::PlanLayouts*             m_plan = nullptr;
+	TexMt::PlanLayouts*                   m_plan = nullptr;
 	Segmento                              m_seg;
 	bool                                  m_listo   = false;
 	bool                                  m_abierto = false;

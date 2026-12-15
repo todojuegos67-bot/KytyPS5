@@ -3047,6 +3047,9 @@ vk::DescriptorSet DescriptorSetBuilderMt::Allocate(vk::DescriptorSetLayout layou
 bool DescriptorSetBuilderMt::BuildWrites(vk::PipelineBindPoint bind_point, std::span<const PreparedBindings* const> prepared,
                                          Output& out) {
 	out = Output {};
+	// (mt, revision M2) La generacion de la tabla BDA ANTES de leer nada (GrowBdaTable publica la tabla y luego sube la
+	// generacion): si la tabla cambia despues, la union ve otra generacion y descarta.
+	out.globales[0] = BufferCache::BdaTableGeneration();
 	out.push_stages = bind_point == vk::PipelineBindPoint::eGraphics ? vk::ShaderStageFlagBits::eFragment
 	                                                                  : vk::ShaderStageFlags {};
 	size_t descriptor_count = 0, write_count = 0;
@@ -3119,6 +3122,12 @@ bool DescriptorSetBuilderMt::BuildWrites(vk::PipelineBindPoint bind_point, std::
 		}
 	}
 	out.writes = m_writes;
+	{
+		auto& cache     = m_context.GetBufferCache();
+		out.globales[1] = reinterpret_cast<uintptr_t>(cache.GetBdaPageTableBuffer());
+		out.globales[2] = reinterpret_cast<uintptr_t>(cache.GetFaultBuffer());
+		out.globales[3] = reinterpret_cast<uintptr_t>(cache.GetLodStatsBuffer());
+	}
 	return true;
 }
 

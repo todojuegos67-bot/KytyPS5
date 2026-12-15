@@ -421,6 +421,78 @@ cada entrega, el anillo y los sets en vuelo no cambiaron. Traductores en N hilos
 
 Pendiente (no hecho aqui): los PreparedBindings en T (PrepareBindingsInto con ResolveTextureMt / ResolveSamplerMt /
 ResolveStorageBufferMt y el SRT/shader data al anillo con `Hilo::Sube`), el traductor que llame a todo esto por trozo, y
-la M que compare la RenderState real (HTile: limpiezas de metadatos) con la prevista. Lectura de `Pipeline::pipeline`:
-atomica en T, pero el hilo de render la escribe sin atomico (BindPipelineHandle al rehacer): hay que pasar esa escritura
-a `std::atomic_ref` antes de encenderlo.
+la M que compare la RenderState real (HTile: limpiezas de metadatos) con la prevista. (La escritura sin atomico de
+`Pipeline::pipeline` quedo resuelta en §21, B1.)
+
+## 21. Revision independiente del paso 5-2 (15/12): B1, I1, I2, I3, M1, M2, M3
+
+**B1 (bloqueante): ciclo de vida del handle del pipeline** (`pipeline/pipelineMt.h`, generico).
+- `Pipeline::mt_generacion`: seqlock (par estable, impar escribiendo); cada cambio del handle la sube en 2.
+  `EscribePipelineMt` (atomic_ref, release) en las tres escrituras: rehacer (BindPipelineHandle), desalojo
+  (EvictIdlePipelines, `nullptr` antes de retirarlo) y promocion (PromoteOptimized). T: `LeePipelineMt` (par coherente
+  o corte) en ConstruyeDrawT; `DrawT::pipeline_gen` -> `Efecto::generacion`.
+- Toda destruccion de un VkPipeline que T pudo ver (desalojo y RamDiet) va por `PipelineMt::Retirados` con la EBR de
+  `TexMt::Seccion`: marca `TexMt::Retirar` al retirarlo, destroyPipeline solo cuando `Liberable`
+  (`RecogePipelinesMt` al empezar cada EvictIdlePipelines; lo que quede, en el destructor de la cache).
+- Union (`Ejecuta`): primero `Union::promueve` (= `PipelineCache::PromueveMt`: m_mutex + PromoteOptimized, lo que haria
+  la busqueda con cerrojo de la serie; cubre la carrera de FindGraphicsFast entre su comprobacion y el uso), luego compara
+  GENERACIONES (no handles: ABA). La promocion no invalida nada ya ejecutado: si cambio antes de la union, la generacion
+  difiere y se descarta; el reemplazado vive en m_replaced hasta RamDiet, que tambien pasa por la EBR.
+
+**I1: sincronizacion entre segmentos.** `TexMt::PlanLayouts::Efecto` lleva rol y acceso (VkAccessFlags2) del uso en el
+segmento (`Grabacion::Rol`: Adjunto, AdjuntoProf, Muestreo, Almacenamiento; `UsoImagen::acceso`). El grabador fija el
+primero (`FijaAcceso`) y corta (`BarreraEnSegmento`) si otro uso pide otro rol u otro acceso (`ChocaAcceso`). La union
+llama a `Union::transita` (el `Image::Transit` de la serie con layout + acceso) para CADA uso antes del Execute, aunque
+el layout coincida: Transit pone la barrera por el cambio de acceso, como en serie (vkCmdExecuteCommands no sincroniza).
+
+**I2: prueba de enlace** `tests/GrabacionKytyEnlace.cpp`: enlaza grabacionKyty.cpp (ConstruyeDrawT, Hilo, Sube,
+Escrituras, Graba, Cierra, Ejecuta), mhSecondaries.cpp, context.cpp (CommandBuffer real: los pases de la union Y de la
+referencia serial) e imageView.cpp, con un doble de Vulkan detras del cargador dinamico de vulkan.hpp. Un hilo de
+rotacion desaloja, rehace, promueve, retira (RamDiet) y hace crecer la tabla BDA a la vez que los traductores (con el
+cerrojo de la union: un solo escritor, como el hilo de render). Los sitios mantenidos a mano estan listados en la
+cabecera del test ([M1]-[M8]: BindPipelineHandle, PromoteOptimized, desalojo/RamDiet, BuildWrites/AppendNativeWrites,
+ResolveGraphicsDynamicParams, la grabacion serial de ExecutePreparedDraw, Image::Transit, FindGraphicsFast).
+Comprueba S == R por segmento (objeto de pipeline, sets por contenido, anillos por bytes), R sin barreras, ningun
+pipeline destruido grabado ni ejecutado, firmas de punta a punta iguales a la serie entera.
+  `tests/GrabacionKytyEnlace.cpp` (compilacion: ver la cabecera; objetos con las mismas -I que el emulador y
+  -DFMT_HEADER_ONLY; enlazar con src/common/threads.cpp).
+
+**I3:** `mt/especialDestinos.h` (`Extractor::EspecialDestinos`, plantilla): la usan extractorKyty.cpp y
+ExtractorKytySim.cpp.
+
+**M1:** renderDraw.cpp, aviso del ancho de linea: `std::atomic<bool>::exchange`.
+
+**M2:** `DescriptorSetBuilderMt::Output::globales` = {BdaTableGeneration leida ANTES, GetBdaPageTableBuffer,
+GetFaultBuffer, GetLodStatsBuffer}; `DrawT::globales` -> `Segmento::globales` (otra en el mismo segmento: corte
+`GlobalesCambio`); la union compara con `GlobalesActuales(BufferCache&)` y descarta si difieren.
+
+**M3:** TexMtSim: la union apunta el layout EFECTIVO de cada draw en el secundario (el de la transicion previa); el
+control "sin plan de layouts" se detecta por diferencias de salida.
+
+**Con KYTY_MT=0 no cambia nada** (por hallazgo): B1: las escrituras son stores (release = mov en x64) mas dos stores de
+`mt_generacion`, que nadie lee; `Retirados(false)` destruye en el acto con las mismas llamadas y en el mismo orden
+(ForgetPipeline + destroyPipeline; comprobado en la prueba de enlace), `RecogePipelinesMt` vuelve al instante, nadie llama
+a `PromueveMt`; +8 bytes por Pipeline. I1/I2: solo codigo MT (nadie llama a Ejecuta ni construye un Hilo) y pruebas.
+I3: la misma logica movida (extractorKyty.cpp no lo llama nadie con KYTY_MT=0). M1: el aviso sale una vez, como antes.
+M2: BuildWrites solo LEE cuatro valores mas (Build y la escena nativa dan las mismas escrituras). M3: prueba.
+
+Resultados (15/12, Linux, clang 18 / gcc 13):
+- `GrabacionKytyEnlace` (codigo real enlazado + rotacion concurrente): 3 semillas x 1 M draws, N=1 y N=1-8 (6 M draws):
+  S!=R 0, barreras en R 0, pipeline destruido grabado 0 / ejecutado 0, firmas de punta a punta distintas 0, retirados
+  sin destruir al final 0 (~25 % de draws en secundario con N=1 y ~8 % con N=1-8: la rotacion desaloja, rehace y
+  promueve sin parar). 150 repeticiones (2 x 20 000): 0 fallos. Controles (600 000 draws cada uno), todos detectados y
+  20 de 20 repeticiones: sin EBR (130 pipelines destruidos grabados), ABA comparando el handle (3667 S!=R, 4337
+  ejecutados destruidos), sin promover (603 S!=R), sin globales (1116 S!=R), transitar solo si cambia el layout (13 908
+  S!=R, 16 937 barreras en R). KYTY_MT=0: Retirados destruye en el acto, en orden, sin marcas.
+- TSan (3 x 60 000, N=1 y 1-8, y los 5 controles): 0 avisos. Control TSan (escritura del handle sin atomic_ref, el B1
+  original): 6 avisos (detectado).
+- `GrabacionMtSim`: 3 x 1 M draws, N=1 y N=1-8: 0 diferencias en todo, sincronizacion (riesgos) igual a la serie en
+  todos los casos; 150 repeticiones (2 x 20 000): 0 fallos; 7 controles detectados (el nuevo I1: sincronizacion distinta
+  46, 12 003 barreras en R). TSan (3 x 60 000): 0 avisos fuera de los controles (los 4 avisos salen en los controles de
+  set de otra draw y de anillo compartido, como antes).
+- `TexMtSim` 3 x 5000, N=1 y N=1-8: 0 diferencias; control "sin plan de layouts": 2428 diferencias de salida (M3). TSan
+  limpio. `ExtractorKytySim` 3 x 1 M, `MtSondeoSim` 3 x 5000, `MtOrquestadorSim`, `ProgramasMtSim` 3 x 3000: OK, sus
+  controles detectados.
+- Sintaxis (clang, mismas -I que el emulador, cabeceras generadas de relleno): los 17 TU que incluyen lo cambiado, los
+  mismos errores de entorno antes y despues (mismo texto); con -fms-compatibility tambien iguales; gcc: grabacionKyty.cpp
+  y extractorKyty.cpp 0 errores. (MSVC real no disponible aqui.)

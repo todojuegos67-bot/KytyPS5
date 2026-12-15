@@ -328,18 +328,45 @@ private:
 // EFECTO "transicion previa" (la fase en orden emite la barrera en el primario, fuera del render pass, antes de ejecutar
 // el secundario, desde el estado real que tenga entonces la imagen). Un uso posterior de la MISMA imagen en el trozo con
 // OTRO layout necesitaria una barrera dentro del secundario: Requerir da false y el traductor corta en esa draw.
+//
+// (revision I1) El layout solo no basta: vkCmdExecuteCommands no sincroniza nada, y la serie pone una barrera tambien con
+// el MISMO layout si cambia el acceso (adjunto escrito en un segmento y muestreado en el siguiente, en GENERAL o en un
+// layout de solo lectura de profundidad). Cada efecto lleva tambien el ROL y el ACCESO (VkAccessFlags2 crudo) del uso
+// de la imagen en el segmento; la union llama, antes de cada secundario y para cada efecto, al mismo Transit que la serie
+// con ese layout y ese acceso, aunque el layout coincida (Transit decide la barrera como en la serie). El grabador fija
+// el acceso del primer uso grabado (FijaAcceso) y corta si otro uso del segmento pide otro (ChocaAcceso: en serie habria
+// una barrera dentro del secundario).
 class PlanLayouts {
 public:
+	// Roles (los de Grabacion::Rol, mt/grabacion.h).
+	static constexpr uint32_t RolNinguno = 0xFF;
 	struct Efecto {
 		uint64_t serial = 0; // imagen (Image::serial)
 		uint32_t layout = 0; // layout que la fase en orden deja puesto antes del secundario
 		size_t   elem   = 0; // primer elemento del trozo que lo usa
+		uint32_t rol    = RolNinguno; // rol del uso en el segmento (RolNinguno: sin grabar aun)
+		uint64_t acceso = 0;          // VkAccessFlags2 de ese uso (el de la serie)
 	};
 	[[nodiscard]] bool Requerir(uint64_t serial, uint32_t layout, size_t elem) {
 		for (const auto& e: m_efectos)
 			if (e.serial == serial) return e.layout == layout;
 		m_efectos.push_back({serial, layout, elem});
 		return true;
+	}
+	[[nodiscard]] const Efecto* Busca(uint64_t serial) const noexcept {
+		for (const auto& e: m_efectos)
+			if (e.serial == serial) return &e;
+		return nullptr;
+	}
+	// ¿Ya hay un uso grabado de `serial` en el segmento con otro rol u otro acceso? (en serie: barrera entre los dos)
+	[[nodiscard]] bool ChocaAcceso(uint64_t serial, uint32_t rol, uint64_t acceso) const noexcept {
+		const Efecto* e = Busca(serial);
+		return e != nullptr && e->rol != RolNinguno && (e->rol != rol || e->acceso != acceso);
+	}
+	// El primer uso grabado fija rol y acceso (los siguientes deben coincidir: ChocaAcceso antes).
+	void FijaAcceso(uint64_t serial, uint32_t rol, uint64_t acceso) noexcept {
+		for (auto& e: m_efectos)
+			if (e.serial == serial && e.rol == RolNinguno) e.rol = rol, e.acceso = acceso;
 	}
 	// Al descartar lo grabado desde `elem` (MaterializarAciertos / corte): los efectos de esos elementos se van tambien.
 	void DescartarDesde(size_t elem) {

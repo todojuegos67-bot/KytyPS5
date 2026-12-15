@@ -51,6 +51,7 @@ enum class Motivo : uint8_t {
 	AnilloLleno,        // anillo del hilo o pools de descriptores sin sitio sin esperar a la GPU
 	GrabacionNoCubierta, // algo que la grabacion T no hace (primitiva legacy invalida, handle nulo, pipeline desalojado)
 	PaseConLimpieza,    // la draw sigue un pase abierto que limpia: en serie una barrera lo reabriria limpiando otra vez
+	GlobalesCambio,     // (revision M2) la tabla BDA (u otro bufer global de AppendNativeWrites) cambio dentro del segmento
 	Num
 };
 
@@ -88,6 +89,7 @@ enum class Motivo : uint8_t {
 		case Motivo::AnilloLleno: return "anillo o descriptores del hilo sin sitio (sin esperar)";
 		case Motivo::GrabacionNoCubierta: return "grabacion T no cubierta";
 		case Motivo::PaseConLimpieza: return "sigue un pase con limpieza (en serie, reabierto tras una barrera)";
+		case Motivo::GlobalesCambio: return "bufer global de descriptores cambiado en el segmento (tabla BDA)";
 		default: return "ninguno";
 	}
 }

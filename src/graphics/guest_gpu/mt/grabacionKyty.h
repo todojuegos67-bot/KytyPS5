@@ -13,22 +13,26 @@
 //    (ResuelveDinamicoMt, renderDraw.cpp: el mismo calculo sin publicar), VB/IB de los aciertos del sondeo y la draw.
 // Nada de Transit, barreras, M ni cerrojos globales: las transiciones son el PlanLayouts del segmento (efecto previo).
 //
-// Union (hilo de render, en orden; Ejecuta): si Grabacion::ReabreConLimpieza -> descarte del segmento (sus draws en
-// serie); transiciones previas (PlanLayouts / Segmento::usos con su rol) -> EndRendering del primario -> por cada
-// efecto en orden: InicioPase = FrameGen::OnBeginRendering(state), UsoPipeline = BindPipelineHandle (si el handle
-// cambio: descarte) -> Pools::Execute -> Valla::Marcar(tick) -> InvalidateGraphicsState -> si
-// Grabacion::DejaPaseConLimpieza: ResumeRendering(ultimo).
+// Union (hilo de render, en orden; Ejecuta): descartes sin efectos (Grabacion::ReabreConLimpieza; publicacion dinamica;
+// globales del BufferCache distintos (M2); promocion pendiente hecha y generacion de algun pipeline distinta (B1)) ->
+// EndRendering del primario -> transiciones de TODOS los usos del segmento (PlanLayouts: layout + acceso, el mismo
+// Transit que la serie aunque el layout coincida; I1) -> por cada efecto en orden: InicioPase =
+// FrameGen::OnBeginRendering(state), UsoPipeline = BindPipelineHandle -> Pools::Execute -> Valla::Marcar(tick) ->
+// InvalidateGraphicsState -> si Grabacion::DejaPaseConLimpieza: ResumeRendering(ultimo).
 #include "graphics/guest_gpu/mt/extractorKyty.h"
 #include "graphics/guest_gpu/mt/grabacion.h"
 #include "graphics/host_gpu/renderer/mhSecondaries.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptorsMt.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 
 namespace Libs::Graphics {
 class StreamBuffer;
+class Buffer;
+class BufferCache;
 class RenderContext;
 class CommandBuffer;
 struct GraphicContext;
@@ -45,8 +49,9 @@ struct Dev {
 	using Pool      = vk::DescriptorPool;
 	using Set       = vk::DescriptorSet;
 	using SetLayout = vk::DescriptorSetLayout;
-	vk::Device    device = nullptr;
-	StreamBuffer* anillo = nullptr;
+	vk::Device device        = nullptr;
+	Buffer*    anillo        = nullptr; // (el StreamBuffer del traductor; nulo: memoria coherente, sin Flush)
+	vk::Buffer anillo_handle = nullptr;
 	[[nodiscard]] Pool CreaPool();                                   // M
 	[[nodiscard]] bool Asigna(Pool pool, SetLayout layout, Set& out); // T (pool del hilo)
 	void               Reinicia(Pool pool);                          // T (pool del hilo, GPU ya terminada)
@@ -62,17 +67,30 @@ struct SegmentoKyty {
 	Grabacion::Segmento     seg;
 };
 
+// Lo que un Hilo toma del emulador (M, en el hilo de render). `Piezas(context, anillo)` lo saca del RenderContext; la
+// prueba de enlace (tests/GrabacionKytyEnlace.cpp) lo da con su doble de Vulkan.
+struct PiezasHilo {
+	vk::Device                              device = nullptr;
+	vk::Buffer                              nulo   = nullptr; // BufferCache::GetBuffer(NULL_BUFFER_ID).Handle()
+	Buffer*                                 anillo = nullptr; // su StreamBuffer (Flush); nulo: coherente
+	vk::Buffer                              anillo_handle = nullptr;
+	std::span<uint8_t>                      anillo_mem;
+	std::unique_ptr<DescriptorSetBuilderMt> escrituras;
+};
+[[nodiscard]] PiezasHilo Piezas(RenderContext& context, StreamBuffer& anillo);
+
 // Un hilo de traduccion. Construir y destruir: hilo de render (M; destruir con la GPU parada o tras el tick de su ultimo
 // segmento). Lo demas: solo su hilo.
 class Hilo {
 public:
 	Hilo(RenderContext& context, MhSecondaries::Pools& pools, uint32_t indice, StreamBuffer& anillo, uint32_t num_pools = 8);
+	Hilo(PiezasHilo piezas, MhSecondaries::Pools& pools, uint32_t indice, uint32_t num_pools = 8);
 	~Hilo();
 	Hilo(const Hilo&)            = delete;
 	Hilo& operator=(const Hilo&) = delete;
 
 	// T: empieza un segmento (secundario del Lane) con el PlanLayouts del sondeo. `completado`: ultimo tick terminado.
-	void Abre(const TexMt::PlanLayouts* plan, uint64_t completado);
+	void Abre(TexMt::PlanLayouts* plan, uint64_t completado);
 	// T, antes de preparar una draw: marca del anillo (lo que Sube reserve para ella se devuelve si la draw corta).
 	void IniciaDraw();
 	// T: datos de la draw al anillo (SRT aplanado / shader data de los PreparedBindings T). false: sin sitio.
@@ -103,7 +121,6 @@ public:
 private:
 	[[nodiscard]] Trad::Motivo GrabaImpl(const DrawT& d, size_t elem);
 
-	RenderContext&                                       m_context;
 	MhSecondaries::Lane&                                 m_lane;
 	Dev                                                  m_dev;
 	Grabacion::DescHilo<Dev>                             m_desc;
@@ -138,9 +155,26 @@ struct EntradaDraw {
                                       const RenderDepthInfo& depth, bool con_prof, Grabacion::EstadoDinamico& out);
 [[nodiscard]] bool PublicacionDinamicaActiva() noexcept;
 
-// Union (hilo de render). false: descarte (ReabreConLimpieza, o un pipeline que cambio): las draws del segmento van en
-// serie y el secundario no se ejecuta (su valla queda Libre). Las transiciones previas las hace quien llama, antes.
-[[nodiscard]] bool Ejecuta(CommandBuffer& primario, MhSecondaries::Pools& pools, SegmentoKyty& s, uint64_t tick_entrega);
+// Lo que la union necesita del emulador (hilo de render).
+struct Union {
+	// (B1) PipelineCache::PromueveMt: m_mutex + PromoteOptimized, como la busqueda con cerrojo de la serie.
+	std::function<void()> promueve;
+	// (I1) El Transit de la serie para un uso del segmento (image.Transit(layout, acceso, ..., primario)): se llama para
+	// CADA uso, aunque el layout ya coincida (Transit decide la barrera por layout Y acceso, como en serie).
+	std::function<void(const Grabacion::UsoImagen&)> transita;
+	// (M2) Los globales del BufferCache de ahora (GlobalesActuales).
+	Grabacion::Globales globales {};
+	// (SOLO controles de la prueba de enlace: error metido a proposito; en el emulador siempre false.)
+	bool control_compara_handle = false; // compara el handle (ABA) en vez de la generacion
+	bool control_sin_promover   = false; // no promueve antes de comparar
+};
+// Hilo de render: los globales que AppendNativeWrites leeria ahora.
+[[nodiscard]] Grabacion::Globales GlobalesActuales(BufferCache& cache);
+
+// Union (hilo de render). false: descarte (ReabreConLimpieza, publicacion dinamica, globales o generacion de un pipeline
+// distintos): las draws del segmento van en serie y el secundario no se ejecuta (su valla queda Libre).
+[[nodiscard]] bool Ejecuta(CommandBuffer& primario, MhSecondaries::Pools& pools, SegmentoKyty& s, uint64_t tick_entrega,
+                           const Union& u);
 
 } // namespace Libs::Graphics::Mt::GrabacionKyty
 

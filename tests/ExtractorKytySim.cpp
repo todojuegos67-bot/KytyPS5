@@ -19,6 +19,7 @@
 // llamada en T (Get en vez de FindProgramMt), un dato de gancho perdido (alpha_to_mask).
 //   g++ -std=c++20 -O2 -pthread -I src tests/ExtractorKytySim.cpp -o /tmp/extsim && /tmp/extsim 1000000 3
 //   (TSan) g++ -std=c++20 -O1 -g -fsanitize=thread -pthread -I src tests/ExtractorKytySim.cpp -o /tmp/extsim_t && /tmp/extsim_t 40000 3
+#include "graphics/guest_gpu/mt/especialDestinos.h"
 #include "graphics/guest_gpu/mt/extractor.h"
 #include "graphics/guest_gpu/mt/flips.h"
 #include "graphics/guest_gpu/mt/mtTrad.h"
@@ -299,22 +300,15 @@ struct FuenteSim {
 		return true;
 	}
 	bool   PsActivo() const { return r->ps_valido && (r->ps_salida || r->ps_lado); }
+	// (revision I3) La MISMA plantilla que extractorKyty.cpp (mt/especialDestinos.h), con los registros del doble.
 	Motivo EspecialDestinos(const Extractor::Entrada& e, Extractor::Plan<FuenteSim>& p) const {
-		for (bool estable = false; !estable;) { // (como extractorKyty.cpp: misma epoca para todos los destinos)
-			p.epoca_flips = Flips::Epoca(w->flips);
-			estable       = true;
-			for (uint32_t i = 0; i < p.num_colores && estable; ++i) {
-				uint64_t ep = 0;
-				if (Flips::Solapa(p.colores[i].desc.addr, PG, ep, w->flips) && err != Error::FlipNoCorta)
-					return Motivo::PaseNativo;
-				estable = ep == p.epoca_flips;
-			}
-		}
-		const bool full_screen = !e.indirecta && e.gpu_args == 0 && e.cuenta <= 6 && e.instancias <= 1;
-		if (w->rt_particulas && p.num_colores > 0 && r->blend0 && !(p.con_prof && r->zw) && (p.con_prof && r->zt) &&
-		    !full_screen)
-			return Motivo::PaseNativo;
-		return Motivo::Ninguno;
+		struct {
+			bool rt_particulas = false, rt_part_censo = false, rt_part_fijados = false, rt_part_anyprof = false;
+		} modos;
+		modos.rt_particulas = w->rt_particulas;
+		return Extractor::EspecialDestinos(
+		    e, p, modos, [&](uint32_t i, uint64_t& dir, uint64_t& tam) { dir = p.colores[i].desc.addr, tam = PG; },
+		    [&] { return Extractor::DatosParticula {r->blend0, r->zt, r->zw}; }, w->flips, err == Error::FlipNoCorta);
 	}
 	Motivo BuscaProgramas(const Color*, uint32_t, bool ps_activo, Programas& out) const {
 		const auto busca = [&](uint8_t k, uint32_t& id) {

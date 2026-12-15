@@ -5,6 +5,7 @@
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/threads.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineMt.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
@@ -228,6 +229,11 @@ public:
 	struct Pipeline {
 		vk::PipelineLayout      pipeline_layout       = nullptr;
 		vk::Pipeline            pipeline              = nullptr;
+		// (mt, revision B1; pipelineMt.h) Generacion de `pipeline`: sube en 2 con cada rehecho (BindPipelineHandle),
+		// desalojo (EvictIdlePipelines) o promocion (PromoteOptimized); impar mientras el hilo de render lo cambia. Un
+		// traductor lee el par con LeePipelineMt y la union compara la generacion (no el handle: ABA). Solo el hilo de
+		// render escribe (EscribePipelineMt); la copia de un Pipeline (BuildOptimized) se hace en ese hilo.
+		alignas(8) mutable uint64_t mt_generacion = 0;
 		vk::DescriptorSetLayout descriptor_set_layout = nullptr;
 		bool                    uses_push_descriptors = false;
 		// Native XPR variant: ordinary set, flattened SRT/shader data dynamic.
@@ -369,6 +375,11 @@ public:
 	// extractor, mt/extractorKyty.cpp). Null con KYTY_CACHE_MT=0 o con una promocion pendiente: el traductor corta. Nadie
 	// lo llama con KYTY_MT=0.
 	[[nodiscard]] Pipeline* FindGraphicsMt(const ClaveGraficos& key);
+	// (mt, revision B1) Union (hilo de render), antes de comparar las generaciones de los pipelines de un segmento: lo que
+	// haria la busqueda con cerrojo de la serie (m_mutex + PromoteOptimized). FindGraphicsFast solo acierta sin
+	// promociones pendientes, pero una puede terminar entre su comprobacion y la union: aqui se promueve y, si el pipeline
+	// apuntado cambio, su generacion ya no es la del traductor (descarte). Nadie lo llama con KYTY_MT=0.
+	void PromueveMt();
 	// (mt paso 5b.1, T) El programa que GetGraphicsPrograms/GetComputeProgram darian para `params` (ya preparado con
 	// PrepareProgramInto) con la memoria de ahora, sin cerrojo y sin efectos: indice publicado por Get, SRT evaluada con
 	// lectores que no leen ni sincronizan memoria escrita por la GPU. Vacio con `motivo` 1 (fallo), 2 (memoria de la
@@ -506,6 +517,9 @@ private:
 	Pipeline* FindGraphicsFast(const GraphicsPipelineKey& key, uint64_t hash);
 	void      GraphicsLockedHit(const GraphicsPipelineKey& key, Pipeline* found, uint64_t hash, Pipeline* fast); // (under m_mutex)
 	std::atomic<bool>         m_stopping {false};     // optimized builds not started yet are skipped
+	// (mt, revision B1) Handles retirados a la espera de la EBR de TexMt::Seccion (con KYTY_MT=0 no guarda nada: destruye
+	// en el acto).
+	PipelineMt::Retirados<vk::Pipeline> m_pipelines_retirados {TexMt::VistasMtOn()};
 	// Table mode pipelines' driver cache (InitializeDriverCache), saved by m_table_cache_saver once their compiles
 	// settle: the jobs queued or running, those done and when the last one finished (steady clock ticks).
 	vk::PipelineCache     m_table_cache = nullptr;
@@ -572,6 +586,13 @@ private:
 	CompileWorkers& OptimizeWorkers();
 	void            BuildOptimized(Pipeline& pipeline, std::function<void(Pipeline&)> build);
 	void            PromoteOptimized();
+	// (mt, revision B1) Un handle que ya no esta en ningun Pipeline (desalojado; el reemplazado de RamDiet): con KYTY_MT=1
+	// espera a que ninguna TexMt::Seccion abierta antes de esta retirada siga abierta (un traductor pudo leerlo); con
+	// KYTY_MT=0 se destruye aqui mismo, como antes (ForgetPipeline + destroyPipeline). RecogePipelinesMt: los ya
+	// liberables (cada flip, al empezar EvictIdlePipelines; sin nada retirado no hace nada).
+	void            RetiraPipelineMt(vk::Pipeline pipeline);
+	void            RecogePipelinesMt();
+	void            DestruyePipeline(vk::Pipeline pipeline);
 	// At each flip: with the video memory in use near the GPU's budget, the pipelines no binding used for a while leave
 	// it (their handles destroyed; BindPipelineHandle makes one again from the static store when it is bound); and a
 	// while after the game changed its world (SceneTags), those of the worlds it left.
@@ -642,6 +663,16 @@ const char* LastPipelineStoreOutcome();
 // The pipeline's handle for a binding now (the GPU thread): the flip noted, and the pipeline made again first when it was
 // evicted (PipelineCache::EvictIdlePipelines).
 vk::Pipeline BindPipelineHandle(const PipelineCache::Pipeline& pipeline);
+// (mt, revision B1; pipelineMt.h) T: el par (handle, generacion) de `pipeline` sin cerrojo (false: el hilo de render lo
+// cambiaba: corte). Hilo de render: el unico que cambia `pipeline.pipeline` (sube la generacion en 2).
+[[nodiscard]] inline bool LeePipelineMt(const PipelineCache::Pipeline& pipeline, PipelineMt::Lectura<VkPipeline>& out) noexcept {
+	static_assert(sizeof(vk::Pipeline) == sizeof(VkPipeline));
+	return PipelineMt::Lee(*reinterpret_cast<const VkPipeline*>(&pipeline.pipeline), pipeline.mt_generacion, out);
+}
+inline void EscribePipelineMt(const PipelineCache::Pipeline& pipeline, vk::Pipeline nuevo) noexcept {
+	PipelineMt::Escribe(*reinterpret_cast<VkPipeline*>(const_cast<vk::Pipeline*>(&pipeline.pipeline)), pipeline.mt_generacion,
+	                    static_cast<VkPipeline>(nuevo));
+}
 // zstd on the calling thread's own contexts (shaders.cpp): ZSTD_compress and ZSTD_decompress make one for every call, the
 // compressor's ~0.5 MiB (the shader prefetch's threads allocated 2.9 GB of them a minute, memory the system zero-fills).
 // ZstdPack: `data` compressed into the thread's buffer, valid until the thread's next ZstdPack (it only grows, and is not

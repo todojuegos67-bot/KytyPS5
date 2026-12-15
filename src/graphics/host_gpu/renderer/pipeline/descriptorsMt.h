@@ -16,6 +16,7 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <span>
@@ -35,6 +36,10 @@ public:
 		ShaderRecompiler::IR::PushData          push_data;
 		bool                                    has_push_data = false;
 		vk::ShaderStageFlags                    push_stages;
+		// (mt, revision M2) Lo que AppendNativeWrites leyo del BufferCache (desde T): {BdaTableGeneration leida ANTES,
+		// GetBdaPageTableBuffer, GetFaultBuffer, GetLodStatsBuffer} (punteros como enteros). La union los compara con los
+		// de ahora (Mt::GrabacionKyty::GlobalesActuales) y descarta si difieren.
+		std::array<uint64_t, 4>                 globales {};
 	};
 
 	explicit DescriptorSetBuilderMt(RenderContext& context);

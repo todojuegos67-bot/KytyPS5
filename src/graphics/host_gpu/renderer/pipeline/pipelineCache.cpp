@@ -3757,7 +3757,7 @@ vk::Pipeline BindPipelineHandle(const PipelineCache::Pipeline& pipeline) {
 	(*pipeline.remake)(made);
 	EXIT_IF(made.pipeline == nullptr || made.pipeline_layout != pipeline.pipeline_layout ||
 	        made.descriptor_set_layout != pipeline.descriptor_set_layout);
-	const_cast<PipelineCache::Pipeline&>(pipeline).pipeline = made.pipeline;
+	EscribePipelineMt(pipeline, made.pipeline); // (mt B1: atomic_ref release, generacion + 2)
 	const auto us = static_cast<uint64_t>(
 	    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
 	g_pipeline_evictions.remade.fetch_add(1, std::memory_order_relaxed);
@@ -3776,7 +3776,25 @@ vk::Pipeline BindPipelineHandle(const PipelineCache::Pipeline& pipeline) {
 // speculative translation records ahead (KYTY_SPECULATE). The time since a pipeline's last binding is what keeps its
 // handle out of commands still to run: GPU work is never minutes behind. Only pipelines in this cache's maps: a worker's
 // result enters them on this thread, its remake set before (PipelineEvictSettings, KeepsRemake).
+// (mt, revision B1) Destruccion de un handle retirado: lo de siempre (DeviceFault primero, luego el driver).
+void PipelineCache::DestruyePipeline(vk::Pipeline pipeline) {
+	DeviceFault::ForgetPipeline(static_cast<VkPipeline>(pipeline));
+	m_graphics.device.destroyPipeline(pipeline, nullptr);
+}
+
+// (mt, revision B1; PipelineMt::Retirados) Con KYTY_MT=0 (TexMt::VistasMtOn() falso) se destruye en el acto: las mismas
+// llamadas, en el mismo orden y en el mismo sitio que antes. Con KYTY_MT=1, marca EBR (TexMt::Retirar, despues de
+// quitarlo del Pipeline) y se destruye cuando TexMt::Liberable (ninguna Seccion abierta antes de la marca sigue abierta).
+void PipelineCache::RetiraPipelineMt(vk::Pipeline pipeline) {
+	m_pipelines_retirados.Retira(pipeline, [this](vk::Pipeline p) { DestruyePipeline(p); });
+}
+
+void PipelineCache::RecogePipelinesMt() {
+	m_pipelines_retirados.Recoge([this](vk::Pipeline p) { DestruyePipeline(p); });
+}
+
 void PipelineCache::EvictIdlePipelines() {
+	RecogePipelinesMt(); // (mt B1; vacio con KYTY_MT=0)
 	const auto& settings = PipelineEvictSettings();
 	constexpr uint32_t CheckFlips   = 60;
 	constexpr size_t   MaxEvictions = 256;
@@ -3871,8 +3889,7 @@ void PipelineCache::EvictIdlePipelines() {
 		const auto old = (now - std::chrono::seconds(RamDietReplacedSeconds)).time_since_epoch().count();
 		size_t     done = 0;
 		while (done < m_replaced_at.size() && m_replaced_at[done] <= old) {
-			DeviceFault::ForgetPipeline(static_cast<VkPipeline>(m_replaced_pipelines[done]));
-			m_graphics.device.destroyPipeline(m_replaced_pipelines[done], nullptr);
+			RetiraPipelineMt(m_replaced_pipelines[done]); // (mt B1: KYTY_MT=0 -> ForgetPipeline + destroyPipeline aqui)
 			done++;
 		}
 		if (done != 0) {
@@ -3922,9 +3939,9 @@ void PipelineCache::EvictIdlePipelines() {
 		const bool idle  = pipeline.last_flip < below;
 		const bool other = scene_left && pipeline.last_flip < m_prev_scene_flip && !scene_recipes.contains(pipeline.recipe);
 		if (!idle && !other) return;
-		DeviceFault::ForgetPipeline(static_cast<VkPipeline>(pipeline.pipeline));
-		m_graphics.device.destroyPipeline(pipeline.pipeline, nullptr);
-		pipeline.pipeline = nullptr;
+		const vk::Pipeline handle = pipeline.pipeline;
+		EscribePipelineMt(pipeline, nullptr); // (mt B1: fuera del Pipeline antes de retirarlo; generacion + 2)
+		RetiraPipelineMt(handle);              // (KYTY_MT=0: ForgetPipeline + destroyPipeline aqui, como antes)
 		evicted++;
 		left += idle ? 0 : 1;
 		if (settings.budget_us > 0 &&
@@ -3976,7 +3993,7 @@ void PipelineCache::PromoteOptimized() {
 		if (build.pipeline != nullptr) {
 			m_replaced_pipelines.push_back(pipeline->pipeline);
 			if (RamDietEnabled()) m_replaced_at.push_back(std::chrono::steady_clock::now().time_since_epoch().count());
-			pipeline->pipeline    = build.pipeline;
+			EscribePipelineMt(*pipeline, build.pipeline); // (mt B1: atomic_ref release, generacion + 2)
 			pipeline->unoptimized = false;
 		}
 		pipeline->optimized.reset();
@@ -5367,6 +5384,8 @@ PipelineCache::~PipelineCache() {
 	for (const auto pipeline: m_replaced_pipelines) {
 		m_graphics.device.destroyPipeline(pipeline, nullptr);
 	}
+	// (mt B1) Retirados aun sin liberar (solo con KYTY_MT=1): sin traductores ni GPU ya.
+	m_pipelines_retirados.Todos([this](vk::Pipeline p) { m_graphics.device.destroyPipeline(p, nullptr); });
 	if (m_driver_cache != nullptr) {
 		m_graphics.device.destroyPipelineCache(m_driver_cache, nullptr);
 	}
@@ -6233,6 +6252,11 @@ ShaderProgram PipelineCache::FindProgramMt(const ShaderParams& params, ShaderCom
 }
 
 // (mt paso 5-1b punto 3) T: el acierto sin cerrojo de CreateGraphicsPipelineImpl, con la misma clave y el mismo hash.
+void PipelineCache::PromueveMt() {
+	Common::LockGuard lock(m_mutex);
+	PromoteOptimized();
+}
+
 PipelineCache::Pipeline* PipelineCache::FindGraphicsMt(const ClaveGraficos& key) {
 	if (CacheMt::Mode() == 0) return nullptr;
 	return FindGraphicsFast(key, NativeGraphicsPipelineKeyHash {}(key));

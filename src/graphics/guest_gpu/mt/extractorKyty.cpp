@@ -4,6 +4,7 @@
 // DepthToColorCopy, renderDraw.cpp ResolveColorTargets, pipelineCache.cpp GetGraphicsPrograms) sin sus M.
 // Nadie lo llama todavia (y no esta en el glob de CMake: graphics/guest_gpu/mt/*.cpp): con KYTY_MT=0 nada cambia.
 #include "graphics/guest_gpu/mt/extractorKyty.h"
+#include "graphics/guest_gpu/mt/especialDestinos.h"
 #include "graphics/guest_gpu/mt/flips.h"
 
 #include "graphics/guest_gpu/hardwareContext.h"
@@ -213,36 +214,22 @@ bool Fuente::PsActivo() const {
 	return ShaderAddressValid(regs.sh->GetPs().ps_regs.data_addr) && (has_color_output || side_effects);
 }
 
-// Grupo 2 por destino (ExecutePreparedDraw):
-//  - pase de flip (FlipSlot -> UpscaleComposite/BeforeFlipDraw; AfterDraw): destino de color que solapa un flip publicado;
-//  - particulas RT (BeforeSceneDraw): la condicion de "particula" de frame-gen.cpp con los registros, sin `taken` (una vez
-//    por fotograma: superconjunto); con el censo de depuracion, toda draw de color; con VS fijados: EspecialProgramas.
+// Grupo 2 por destino (ExecutePreparedDraw): la plantilla de mt/especialDestinos.h (la misma que usa la simulacion).
 Motivo Fuente::EspecialDestinos(const Extractor::Entrada& e, Extractor::Plan<Fuente>& p) const {
-	// (Todos los destinos con la misma epoca: si un flip se publica entre dos lecturas, se vuelve a mirar; nada de cortar
-	// "por si acaso". La M descarta si la epoca del plan ya no es la actual.)
-	for (bool estable = false; !estable;) {
-		p.epoca_flips = Flips::Epoca();
-		estable       = true;
-		for (uint32_t i = 0; i < p.num_colores && estable; ++i) {
-			uint64_t    epoca = 0;
-			const auto& data  = p.colores[i].desc.info.data;
-			if (Flips::Solapa(data.address, data.size, epoca)) return Motivo::PaseNativo;
-			estable = epoca == p.epoca_flips;
-		}
-	}
-	if (modos.rt_particulas && p.num_colores > 0) {
-		if (modos.rt_part_censo) return Motivo::PaseNativo;
-		if (!modos.rt_part_fijados) {
-			const auto& hw          = *regs.ctx;
-			const auto& bc          = hw.GetBlendControl(p.colores[0].target_slot);
-			const auto& dc          = hw.GetDepthControl();
-			const bool  depth_test  = p.con_prof && dc.z_enable;
-			const bool  depth_write = p.con_prof && dc.z_write_enable;
-			const bool  full_screen = !e.indirecta && e.gpu_args == 0 && e.cuenta <= 6 && e.instancias <= 1;
-			if (bc.enable && !depth_write && (depth_test || modos.rt_part_anyprof) && !full_screen) return Motivo::PaseNativo;
-		}
-	}
-	return Motivo::Ninguno;
+	return Extractor::EspecialDestinos(
+	    e, p, modos,
+	    [&](uint32_t i, uint64_t& dir, uint64_t& tam) {
+		    const auto& data = p.colores[i].desc.info.data;
+		    dir              = data.address;
+		    tam              = data.size;
+	    },
+	    [&] {
+		    const auto& hw = *regs.ctx;
+		    const auto& bc = hw.GetBlendControl(p.colores[0].target_slot);
+		    const auto& dc = hw.GetDepthControl();
+		    return Extractor::DatosParticula {static_cast<bool>(bc.enable), static_cast<bool>(dc.z_enable),
+		                                      static_cast<bool>(dc.z_write_enable)};
+	    });
 }
 
 // RefreshShaders + GetGraphicsPrograms con PrepareProgramIntoMt y FindProgramMt (mismo orden: pixel antes que vertex,

@@ -1,0 +1,1512 @@
+// (kyty-base-multihilo, revision I2) Prueba de ENLACE de la grabacion T con el codigo real de Kyty:
+//   ENLAZADO (objetos compilados del emulador, sin copiar):
+//     src/graphics/guest_gpu/mt/grabacionKyty.cpp  -> ConstruyeDrawT, Hilo (Abre, IniciaDraw, Sube, Escrituras, Graba,
+//                                                     Cierra), Ejecuta (la union: descartes, promocion, generaciones,
+//                                                     globales, transiciones, efectos, Pools::Execute, valla, reanudacion)
+//     src/graphics/host_gpu/renderer/mhSecondaries.cpp -> Lane/Pools reales (secundarios por hilo, Execute en orden)
+//     src/graphics/host_gpu/renderer/context.cpp       -> CommandBuffer real (BeginRendering/EndRendering/
+//                                                         ResumeRendering/SameRendering/DepthStoreOp...): la union y la
+//                                                         REFERENCIA SERIAL abren y cierran los pases con este codigo
+//     src/graphics/host_gpu/renderer/image/imageView.cpp -> ImageViewOps::DepthAspectMask
+//   y las cabeceras reales: mt/grabacion.h (Grabador, DescHilo, Anillo, Vallas), pipeline/pipelineMt.h (seqlock de la
+//   generacion y Retirados con la EBR de TexMt::Seccion), textureCacheMt.h (Seccion, PlanLayouts), LeePipelineMt /
+//   EscribePipelineMt (pipelineCache.h).
+//   Vulkan: un DOBLE detras del cargador dinamico de vulkan.hpp (VULKAN_HPP_DEFAULT_DISPATCHER): cada vkCmd* anota la
+//   llamada con todos sus argumentos; vkCreate/Destroy de pipelines, pools, sets y command buffers con su estado.
+//
+// MANTENIDO A MANO (no se puede enlazar: cada uno arrastra la cache entera, VMA o el ejecutor del emulador). Cada sitio
+// es una copia del original citado; si el original cambia, hay que cambiar la copia:
+//   [M1] BindPipelineHandle (pipelineCache.cpp): solo la parte que importa aqui (rehacer con EscribePipelineMt).
+//   [M2] PipelineCache::PromoteOptimized (pipelineCache.cpp): m_replaced + EscribePipelineMt(build.pipeline).
+//   [M3] PipelineCache::EvictIdlePipelines / RamDiet: EscribePipelineMt(nullptr) + Retirados::Retira (el mismo
+//        PipelineMt::Retirados que la cache; solo la decision de cuando desalojar es de la prueba: al azar).
+//   [M4] DescriptorSetBuilderMt::BuildWrites + AppendNativeWrites (descriptors.cpp): las escrituras de la draw (EscriturasDe)
+//        y los globales (generacion BDA antes, punteros despues).
+//   [M5] ResuelveDinamicoMt / ResolveGraphicsDynamicParams (renderDraw.cpp): el estado dinamico ya resuelto de la draw.
+//   [M6] Referencia serial (renderDraw.cpp ExecutePreparedDraw: CommitVertexBuffers, CommitBindings, CommitIndexBuffer,
+//        EmitGraphicsDynamicParams, CommitGraphicsState, EmitDrawPrimitives; AcquireRenderTargets: el RenderState).
+//        Los pases (BeginRendering...) son los REALES de context.cpp.
+//   [M7] Image::Transit (image.cpp): si cambia layout o acceso, EndRendering + barrera de esa imagen.
+//   [M8] FindGraphicsFast (pipelineCache.cpp): sin acierto con una promocion pendiente (m_optimized_builds !=
+//        m_promoted_pub).
+//   Ademas (sin efecto aqui): FrameGen::OnBeginRendering (apunta), PublicacionDinamicaActiva (false), Buffer::Flush (no
+//   se llama: anillo coherente), ShaderAccessBarrier / SombrasXprMedirAlCerrar (no se llaman).
+//
+// Que comprueba, con N traductores a la vez que un hilo de "rotacion" que desaloja, rehace, promueve, retira (RamDiet) y
+// hace crecer la tabla BDA (todo lo que hace el hilo de render, con su mismo cerrojo que la union: un solo escritor):
+//   - por segmento ejecutado: S (el secundario, normalizado al ejecutarlo) == R (la ruta serial de esas draws desde ese
+//     estado, con el pipeline que la serie ligaria AHORA: promocion + BindPipelineHandle), con el OBJETO de pipeline (no
+//     el valor del handle) y los sets por contenido; R sin barreras;
+//   - ningun pipeline destruido grabado ni ejecutado (vkCmdBindPipeline y vkCmdExecuteCommands miran el objeto);
+//   - de punta a punta: la firma de cada draw (lo grabado para ella, su pase, las limpiezas antes) igual que la serie
+//     entera sin rotacion (pipelines por indice, tabla BDA por clase).
+// Controles (deben detectarse): sin EBR; comparar el handle en vez de la generacion (ABA, con EBR quitada para que el
+// valor se reutilice); union sin promover; union sin mirar los globales; union que transita solo si cambia el layout.
+// Ademas: un build optimizado que termina entre la traduccion y la union (1 de cada 32 segmentos), y KYTY_MT=0
+// (Retirados inactivo destruye en el acto, sin marcas EBR). Modo 'a': control para TSan (escritura sin atomic_ref).
+//   F="-std=c++20 -O2 -DFMT_HEADER_ONLY -DNOMINMAX -DKYTY_PLATFORM_LINUX -DTRACY_ENABLE <las -I del emulador>"
+//   for f in src/graphics/guest_gpu/mt/grabacionKyty.cpp src/graphics/host_gpu/renderer/mhSecondaries.cpp \
+//            src/graphics/host_gpu/renderer/context.cpp src/graphics/host_gpu/renderer/image/imageView.cpp \
+//            src/common/threads.cpp tests/GrabacionKytyEnlace.cpp; do clang++ $F -c $f -o o/$(basename $f .cpp).o; done
+//   clang++ -pthread o/*.o -o enlace && ./enlace 1000000 3      (TSan: -O1 -g -fsanitize=thread; enlazar con g++)
+#include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/guest_gpu/mt/grabacionKyty.h"
+#include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+#include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/image/imageView.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/render.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <random>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+VULKAN_HPP_DEFAULT_DISPATCH_LOADER_DYNAMIC_STORAGE
+
+using namespace Libs::Graphics;
+namespace G  = Mt::Grabacion;
+namespace GK = Mt::GrabacionKyty;
+using Mt::Trad::Motivo;
+
+// ======================================================================= acceso a miembros privados (instanciacion explicita)
+template <class Tag, typename Tag::type M>
+struct Robo {
+	friend typename Tag::type Miembro(Tag) { return M; }
+};
+struct TagCbBuf {
+	using type = vk::CommandBuffer CommandBuffer::*;
+	friend type Miembro(TagCbBuf);
+};
+template struct Robo<TagCbBuf, &CommandBuffer::m_buffer>;
+struct TagBufBuf {
+	using type = vk::Buffer Buffer::*;
+	friend type Miembro(TagBufBuf);
+};
+template struct Robo<TagBufBuf, &Buffer::m_buffer>;
+
+namespace {
+
+uint64_t Mezcla(uint64_t a, uint64_t b) {
+	a ^= b + 0x9e3779b97f4a7c15ull + (a << 6) + (a >> 2);
+	a ^= a >> 31;
+	a *= 0xbf58476d1ce4e5b9ull;
+	return a ^ (a >> 29);
+}
+uint64_t Fnv(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
+	const auto* b = static_cast<const uint8_t*>(p);
+	for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
+	return h;
+}
+template <class H>
+uint64_t Id(H h) {
+	return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(static_cast<typename H::CType>(h)));
+}
+template <class H>
+H Hd(uint64_t id) {
+	return H(reinterpret_cast<typename H::CType>(static_cast<uintptr_t>(id)));
+}
+constexpr uint64_t IdVista0 = 0x20000, IdLayout0 = 0x40000, IdSetLayout0 = 0x50000, IdSampler0 = 0x60000,
+                   IdBufer0 = 0x10000, IdAnillo0 = 0xA0000, IdAnilloRender = 0xAFFFF, IdBda0 = 0xB00000, IdFallo = 0xC0000,
+                   IdLod = 0xC0001, IdPipe0 = 0x1000000;
+
+// ======================================================================================== el doble de Vulkan
+enum Op : uint64_t {
+	BVB = 1, PC, PDS, BDS, BIB, VP, SC, LW, BC, DTE, DWE, DCO, DBE, DB, SCM, SWM, SR, CWE, FL, BP, BR, ER, DR, DI, BAR2, EXEC
+};
+using Traza = std::vector<uint64_t>;
+struct Cmd {
+	Traza t;
+	bool  secundario = false;
+};
+
+struct Doble {
+	std::mutex m;
+	// pipelines: valor del handle -> objeto vivo (el valor se reutiliza: ABA posible si alguien destruye antes de tiempo)
+	std::unordered_map<uint64_t, uint64_t> handle_obj; // handle -> objeto (vivo)
+	std::unordered_map<uint64_t, uint32_t> obj_pipe;   // objeto -> indice de Pipeline (para la comparacion de punta a punta)
+	std::unordered_map<uint64_t, bool>     obj_vivo;
+	std::vector<uint64_t>                  libres; // valores de handle liberados (se reutilizan primero: LIFO)
+	uint64_t                               sig_handle = IdPipe0, sig_obj = 0;
+	// descriptores
+	std::unordered_map<uint64_t, std::vector<uint64_t>> sets;     // set -> escrituras codificadas
+	std::unordered_map<uint64_t, std::vector<uint64_t>> pool_sets; // pool -> sets
+	std::unordered_map<uint64_t, uint32_t>              pool_cap;
+	uint64_t                                            sig_set = 1, sig_pool = 0x70000;
+	// anillos: handle -> memoria (registrados antes de lanzar hilos)
+	std::unordered_map<uint64_t, std::vector<uint8_t>*> anillos;
+	std::atomic<uint64_t>                               bind_muerto {0}, exec_muerto {0};
+	std::deque<Cmd>                                     cmds;
+	std::vector<uint64_t>*                              ultimo_exec = nullptr; // (S normalizado del ultimo Execute)
+};
+Doble g_d;
+
+vk::Pipeline NuevoHandle(uint32_t pipe) {
+	std::lock_guard l(g_d.m);
+	uint64_t h;
+	if (!g_d.libres.empty()) {
+		h = g_d.libres.back();
+		g_d.libres.pop_back();
+	} else {
+		h = g_d.sig_handle++;
+	}
+	const uint64_t o   = ++g_d.sig_obj;
+	g_d.handle_obj[h]  = o;
+	g_d.obj_pipe[o]    = pipe;
+	g_d.obj_vivo[o]    = true;
+	return Hd<vk::Pipeline>(h);
+}
+
+void CodificaEscritura(const VkWriteDescriptorSet& w, std::vector<uint64_t>& out) {
+	out.push_back(0xE5C);
+	out.push_back(w.dstBinding);
+	out.push_back(w.dstArrayElement);
+	out.push_back(static_cast<uint64_t>(w.descriptorType));
+	out.push_back(w.descriptorCount);
+	out.push_back(w.pBufferInfo != nullptr ? 0 : (w.pImageInfo != nullptr ? 1 : 2));
+	for (uint32_t i = 0; i < w.descriptorCount; ++i) {
+		if (w.pBufferInfo != nullptr) {
+			out.push_back(reinterpret_cast<uintptr_t>(w.pBufferInfo[i].buffer));
+			out.push_back(w.pBufferInfo[i].offset);
+			out.push_back(w.pBufferInfo[i].range);
+		} else if (w.pImageInfo != nullptr) {
+			out.push_back(reinterpret_cast<uintptr_t>(w.pImageInfo[i].sampler));
+			out.push_back(reinterpret_cast<uintptr_t>(w.pImageInfo[i].imageView));
+			out.push_back(static_cast<uint64_t>(w.pImageInfo[i].imageLayout));
+		}
+	}
+}
+
+Traza& T(VkCommandBuffer cb) { return reinterpret_cast<Cmd*>(cb)->t; }
+void   Rec(VkCommandBuffer cb, Op op, std::initializer_list<uint64_t> a) {
+    auto& t = T(cb);
+    t.push_back(op);
+    t.push_back(a.size());
+    t.insert(t.end(), a.begin(), a.end());
+}
+size_t Abre(VkCommandBuffer cb, Op op) {
+	auto& t = T(cb);
+	t.push_back(op);
+	t.push_back(0);
+	return t.size();
+}
+void Cierra(VkCommandBuffer cb, size_t at) { T(cb)[at - 1] = T(cb).size() - at; }
+uint64_t F(float f) { return std::bit_cast<uint32_t>(f); }
+void Adj(const VkRenderingAttachmentInfo* a, Traza& t) {
+	if (a == nullptr) return t.push_back(0);
+	t.push_back(1);
+	t.push_back(reinterpret_cast<uintptr_t>(a->imageView));
+	t.push_back(static_cast<uint64_t>(a->imageLayout));
+	t.push_back(static_cast<uint64_t>(a->loadOp));
+	t.push_back(static_cast<uint64_t>(a->storeOp));
+	t.push_back(Fnv(&a->clearValue, sizeof(a->clearValue)));
+}
+
+// Normaliza: sets -> contenido; infos de bufer en un anillo -> bytes; BP -> objeto (y su indice de pipeline si
+// `por_indice`); bufer BDA -> su clase si `por_indice`.
+void NormEscrituras(const uint64_t*& p, uint64_t n_esc, std::vector<uint64_t>& out, bool por_indice) {
+	for (uint64_t k = 0; k < n_esc; ++k) {
+		out.push_back(*p++);
+		const uint64_t b = *p++, e = *p++, ty = *p++, n = *p++, cl = *p++;
+		out.insert(out.end(), {b, e, ty, n, cl});
+		for (uint64_t i = 0; i < n; ++i) {
+			if (cl == 0) {
+				const uint64_t buf = *p++, off = *p++, rango = *p++;
+				const auto     it  = g_d.anillos.find(buf);
+				if (it != g_d.anillos.end()) {
+					const auto& m = *it->second;
+					out.push_back(0xA1);
+					out.push_back(off + rango <= m.size() ? Fnv(m.data() + off, rango) : 0xBAD);
+					out.push_back(rango);
+				} else {
+					out.insert(out.end(), {0xB0, por_indice && buf >= IdBda0 && buf < IdBda0 + 0x100000 ? IdBda0 : buf, off, rango});
+				}
+			} else if (cl == 1) {
+				out.insert(out.end(), {p[0], p[1], p[2]});
+				p += 3;
+			}
+		}
+	}
+}
+void Normaliza(const Traza& t, std::vector<uint64_t>& out, bool por_indice) {
+	for (size_t i = 0; i < t.size();) {
+		const uint64_t  op = t[i], n = t[i + 1];
+		const uint64_t* a  = t.data() + i + 2;
+		std::vector<uint64_t> x;
+		if (op == PDS) {
+			x.insert(x.end(), a, a + 4);
+			const uint64_t* p = a + 4;
+			NormEscrituras(p, a[3], x, por_indice);
+		} else if (op == BDS) {
+			x.insert(x.end(), a, a + 4);
+			for (uint64_t k = 0; k < a[3]; ++k) {
+				std::lock_guard l(g_d.m);
+				const auto it = g_d.sets.find(a[4 + k]);
+				if (it == g_d.sets.end()) {
+					x.push_back(0xDEAD);
+					continue;
+				}
+				const uint64_t* p   = it->second.data();
+				const uint64_t* fin = p + it->second.size();
+				while (p < fin) NormEscrituras(p, 1, x, por_indice);
+			}
+			x.insert(x.end(), a + 4 + a[3], a + n);
+		} else if (op == BP) {
+			x = {a[0], a[2]}; // (bind point, objeto)
+			if (por_indice) {
+				std::lock_guard l(g_d.m);
+				x[1] = g_d.obj_pipe.count(a[2]) ? g_d.obj_pipe[a[2]] : 0xDEAD;
+			}
+		} else {
+			x.assign(a, a + n);
+		}
+		out.push_back(op);
+		out.push_back(x.size());
+		out.insert(out.end(), x.begin(), x.end());
+		i += 2 + n;
+	}
+}
+
+// ---- funciones del doble (las que llama vulkan.hpp por el cargador dinamico)
+VKAPI_ATTR void VKAPI_CALL CmdBindVertexBuffers(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkBuffer* b,
+                                                 const VkDeviceSize* o) {
+	const auto at = Abre(cb, BVB);
+	T(cb).push_back(first);
+	T(cb).push_back(n);
+	for (uint32_t i = 0; i < n; ++i) T(cb).push_back(reinterpret_cast<uintptr_t>(b[i])), T(cb).push_back(o[i]);
+	Cierra(cb, at);
+}
+VKAPI_ATTR void VKAPI_CALL CmdPushConstants(VkCommandBuffer cb, VkPipelineLayout l, VkShaderStageFlags st, uint32_t off,
+                                             uint32_t size, const void* d) {
+	const auto at = Abre(cb, PC);
+	T(cb).insert(T(cb).end(), {reinterpret_cast<uintptr_t>(l), st, off, size});
+	for (uint32_t i = 0; i < size / 4; ++i) {
+		uint32_t w;
+		std::memcpy(&w, static_cast<const uint8_t*>(d) + i * 4, 4);
+		T(cb).push_back(w);
+	}
+	Cierra(cb, at);
+}
+VKAPI_ATTR void VKAPI_CALL CmdPushDescriptorSet(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout l, uint32_t set,
+                                                 uint32_t n, const VkWriteDescriptorSet* w) {
+	const auto at = Abre(cb, PDS);
+	T(cb).insert(T(cb).end(), {static_cast<uint64_t>(bp), reinterpret_cast<uintptr_t>(l), set, n});
+	for (uint32_t i = 0; i < n; ++i) CodificaEscritura(w[i], T(cb));
+	Cierra(cb, at);
+}
+VKAPI_ATTR void VKAPI_CALL CmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout l,
+                                                  uint32_t first, uint32_t n, const VkDescriptorSet* s, uint32_t dc,
+                                                  const uint32_t* dyn) {
+	const auto at = Abre(cb, BDS);
+	T(cb).insert(T(cb).end(), {static_cast<uint64_t>(bp), reinterpret_cast<uintptr_t>(l), first, n});
+	for (uint32_t i = 0; i < n; ++i) T(cb).push_back(reinterpret_cast<uintptr_t>(s[i]));
+	T(cb).push_back(dc);
+	for (uint32_t i = 0; i < dc; ++i) T(cb).push_back(dyn[i]);
+	Cierra(cb, at);
+}
+VKAPI_ATTR void VKAPI_CALL CmdBindIndexBuffer(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkIndexType ty) {
+	Rec(cb, BIB, {reinterpret_cast<uintptr_t>(b), o, static_cast<uint64_t>(ty)});
+}
+VKAPI_ATTR void VKAPI_CALL CmdSetViewportWithCount(VkCommandBuffer cb, uint32_t n, const VkViewport* v) {
+	const auto at = Abre(cb, VP);
+	T(cb).push_back(n);
+	for (uint32_t i = 0; i < n; ++i) T(cb).push_back(Fnv(&v[i], sizeof(VkViewport)));
+	Cierra(cb, at);
+}
+VKAPI_ATTR void VKAPI_CALL CmdSetScissorWithCount(VkCommandBuffer cb, uint32_t n, const VkRect2D* v) {
+	const auto at = Abre(cb, SC);
+	T(cb).push_back(n);
+	for (uint32_t i = 0; i < n; ++i) T(cb).push_back(Fnv(&v[i], sizeof(VkRect2D)));
+	Cierra(cb, at);
+}
+VKAPI_ATTR void VKAPI_CALL CmdSetLineWidth(VkCommandBuffer cb, float w) { Rec(cb, LW, {F(w)}); }
+VKAPI_ATTR void VKAPI_CALL CmdSetBlendConstants(VkCommandBuffer cb, const float c[4]) {
+	Rec(cb, BC, {F(c[0]), F(c[1]), F(c[2]), F(c[3])});
+}
+VKAPI_ATTR void VKAPI_CALL CmdSetDepthTestEnable(VkCommandBuffer cb, VkBool32 b) { Rec(cb, DTE, {b}); }
+VKAPI_ATTR void VKAPI_CALL CmdSetDepthWriteEnable(VkCommandBuffer cb, VkBool32 b) { Rec(cb, DWE, {b}); }
+VKAPI_ATTR void VKAPI_CALL CmdSetDepthCompareOp(VkCommandBuffer cb, VkCompareOp o) { Rec(cb, DCO, {static_cast<uint64_t>(o)}); }
+VKAPI_ATTR void VKAPI_CALL CmdSetDepthBiasEnable(VkCommandBuffer cb, VkBool32 b) { Rec(cb, DBE, {b}); }
+VKAPI_ATTR void VKAPI_CALL CmdSetDepthBias(VkCommandBuffer cb, float a, float b, float c) { Rec(cb, DB, {F(a), F(b), F(c)}); }
+VKAPI_ATTR void VKAPI_CALL CmdSetStencilCompareMask(VkCommandBuffer cb, VkStencilFaceFlags f, uint32_t v) { Rec(cb, SCM, {f, v}); }
+VKAPI_ATTR void VKAPI_CALL CmdSetStencilWriteMask(VkCommandBuffer cb, VkStencilFaceFlags f, uint32_t v) { Rec(cb, SWM, {f, v}); }
+VKAPI_ATTR void VKAPI_CALL CmdSetStencilReference(VkCommandBuffer cb, VkStencilFaceFlags f, uint32_t v) { Rec(cb, SR, {f, v}); }
+VKAPI_ATTR void VKAPI_CALL CmdSetColorWriteEnable(VkCommandBuffer cb, uint32_t n, const VkBool32* v) {
+	const auto at = Abre(cb, CWE);
+	T(cb).push_back(n);
+	for (uint32_t i = 0; i < n; ++i) T(cb).push_back(v[i]);
+	Cierra(cb, at);
+}
+VKAPI_ATTR void VKAPI_CALL CmdSetFeedbackLoop(VkCommandBuffer cb, VkImageAspectFlags a) { Rec(cb, FL, {a}); }
+VKAPI_ATTR void VKAPI_CALL CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p) {
+	const uint64_t h = reinterpret_cast<uintptr_t>(p);
+	uint64_t       o = 0;
+	{
+		std::lock_guard l(g_d.m);
+		const auto      it = g_d.handle_obj.find(h);
+		if (it != g_d.handle_obj.end()) o = it->second;
+	}
+	if (o == 0) g_d.bind_muerto.fetch_add(1, std::memory_order_relaxed); // (handle destruido: uso tras liberar)
+	Rec(cb, BP, {static_cast<uint64_t>(bp), h, o});
+}
+VKAPI_ATTR void VKAPI_CALL CmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo* r) {
+	const auto at = Abre(cb, BR);
+	auto&      t  = T(cb);
+	t.push_back(r->flags);
+	t.push_back(Fnv(&r->renderArea, sizeof(r->renderArea)));
+	t.push_back(r->layerCount);
+	t.push_back(r->viewMask);
+	t.push_back(r->colorAttachmentCount);
+	for (uint32_t i = 0; i < r->colorAttachmentCount; ++i) Adj(&r->pColorAttachments[i], t);
+	Adj(r->pDepthAttachment, t);
+	Adj(r->pStencilAttachment, t);
+	Cierra(cb, at);
+}
+VKAPI_ATTR void VKAPI_CALL CmdEndRendering(VkCommandBuffer cb) { Rec(cb, ER, {}); }
+VKAPI_ATTR void VKAPI_CALL CmdDraw(VkCommandBuffer cb, uint32_t a, uint32_t b, uint32_t c, uint32_t d) { Rec(cb, DR, {a, b, c, d}); }
+VKAPI_ATTR void VKAPI_CALL CmdDrawIndexed(VkCommandBuffer cb, uint32_t a, uint32_t b, uint32_t c, int32_t d, uint32_t e) {
+	Rec(cb, DI, {a, b, c, static_cast<uint32_t>(d), e});
+}
+VKAPI_ATTR void VKAPI_CALL CmdPipelineBarrier2(VkCommandBuffer cb, const VkDependencyInfo* d) {
+	const auto at = Abre(cb, BAR2);
+	for (uint32_t i = 0; i < d->imageMemoryBarrierCount; ++i)
+		T(cb).push_back(reinterpret_cast<uintptr_t>(d->pImageMemoryBarriers[i].image));
+	Cierra(cb, at);
+}
+VKAPI_ATTR void VKAPI_CALL CmdExecuteCommands(VkCommandBuffer cb, uint32_t n, const VkCommandBuffer* s) {
+	for (uint32_t k = 0; k < n; ++k) {
+		const auto& st = T(s[k]);
+		// Cada pipeline ligado en el secundario: su objeto vivo al ejecutar.
+		for (size_t i = 0; i < st.size(); i += 2 + st[i + 1])
+			if (st[i] == BP) {
+				std::lock_guard l(g_d.m);
+				if (st[i + 4] == 0 || !g_d.obj_vivo[st[i + 4]]) g_d.exec_muerto.fetch_add(1, std::memory_order_relaxed);
+			}
+		std::vector<uint64_t> norm;
+		if (g_d.ultimo_exec != nullptr) Normaliza(st, *g_d.ultimo_exec, false); // (S: por objeto)
+		Normaliza(st, norm, true); // (de punta a punta: por indice de pipeline)
+		// (en el primario: el contenido ya normalizado, como un bloque)
+		auto& t = T(cb);
+		t.push_back(EXEC);
+		t.push_back(norm.size());
+		t.insert(t.end(), norm.begin(), norm.end());
+	}
+}
+// device
+VKAPI_ATTR VkResult VKAPI_CALL CreateCommandPool(VkDevice, const VkCommandPoolCreateInfo*, const VkAllocationCallbacks*,
+                                                 VkCommandPool* out) {
+	std::lock_guard l(g_d.m);
+	*out = reinterpret_cast<VkCommandPool>(static_cast<uintptr_t>(++g_d.sig_pool));
+	return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL DestroyCommandPool(VkDevice, VkCommandPool, const VkAllocationCallbacks*) {}
+VKAPI_ATTR VkResult VKAPI_CALL AllocateCommandBuffers(VkDevice, const VkCommandBufferAllocateInfo* a, VkCommandBuffer* out) {
+	std::lock_guard l(g_d.m);
+	for (uint32_t i = 0; i < a->commandBufferCount; ++i) {
+		auto& c      = g_d.cmds.emplace_back();
+		c.secundario = a->level == VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+		out[i]       = reinterpret_cast<VkCommandBuffer>(&c);
+	}
+	return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL FreeCommandBuffers(VkDevice, VkCommandPool, uint32_t, const VkCommandBuffer*) {}
+VKAPI_ATTR VkResult VKAPI_CALL BeginCommandBuffer(VkCommandBuffer cb, const VkCommandBufferBeginInfo*) {
+	T(cb).clear();
+	return VK_SUCCESS;
+}
+VKAPI_ATTR VkResult VKAPI_CALL EndCommandBuffer(VkCommandBuffer) { return VK_SUCCESS; }
+VKAPI_ATTR VkResult VKAPI_CALL ResetCommandBuffer(VkCommandBuffer cb, VkCommandBufferResetFlags) {
+	T(cb).clear();
+	return VK_SUCCESS;
+}
+VKAPI_ATTR VkResult VKAPI_CALL CreateDescriptorPool(VkDevice, const VkDescriptorPoolCreateInfo* c, const VkAllocationCallbacks*,
+                                                    VkDescriptorPool* out) {
+	std::lock_guard l(g_d.m);
+	const uint64_t  id = ++g_d.sig_pool;
+	g_d.pool_cap[id]   = c->maxSets;
+	*out               = reinterpret_cast<VkDescriptorPool>(static_cast<uintptr_t>(id));
+	return VK_SUCCESS;
+}
+VKAPI_ATTR VkResult VKAPI_CALL AllocateDescriptorSets(VkDevice, const VkDescriptorSetAllocateInfo* a, VkDescriptorSet* out) {
+	std::lock_guard l(g_d.m);
+	const uint64_t  pool = reinterpret_cast<uintptr_t>(a->descriptorPool);
+	auto&           v    = g_d.pool_sets[pool];
+	if (v.size() >= g_d.pool_cap[pool]) return VK_ERROR_OUT_OF_POOL_MEMORY;
+	const uint64_t id = (uint64_t {1} << 48) | g_d.sig_set++;
+	v.push_back(id);
+	g_d.sets[id].clear();
+	*out = reinterpret_cast<VkDescriptorSet>(static_cast<uintptr_t>(id));
+	return VK_SUCCESS;
+}
+VKAPI_ATTR VkResult VKAPI_CALL ResetDescriptorPool(VkDevice, VkDescriptorPool p, VkDescriptorPoolResetFlags) {
+	std::lock_guard l(g_d.m);
+	for (const auto id: g_d.pool_sets[reinterpret_cast<uintptr_t>(p)]) g_d.sets.erase(id);
+	g_d.pool_sets[reinterpret_cast<uintptr_t>(p)].clear();
+	return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL UpdateDescriptorSets(VkDevice, uint32_t n, const VkWriteDescriptorSet* w, uint32_t, const VkCopyDescriptorSet*) {
+	std::lock_guard l(g_d.m);
+	for (uint32_t i = 0; i < n; ++i) CodificaEscritura(w[i], g_d.sets[reinterpret_cast<uintptr_t>(w[i].dstSet)]);
+}
+VKAPI_ATTR void VKAPI_CALL DestroyPipeline(VkDevice, VkPipeline p, const VkAllocationCallbacks*) {
+	std::lock_guard l(g_d.m);
+	const uint64_t  h  = reinterpret_cast<uintptr_t>(p);
+	const auto      it = g_d.handle_obj.find(h);
+	if (it == g_d.handle_obj.end()) std::abort(); // (doble destruccion)
+	g_d.obj_vivo[it->second] = false;
+	g_d.handle_obj.erase(it);
+	g_d.libres.push_back(h);
+}
+
+void InstalaDoble() {
+	auto& d                              = VULKAN_HPP_DEFAULT_DISPATCHER;
+	d.vkCmdBindVertexBuffers             = CmdBindVertexBuffers;
+	d.vkCmdPushConstants                 = CmdPushConstants;
+	d.vkCmdPushDescriptorSetKHR          = CmdPushDescriptorSet;
+	d.vkCmdPushDescriptorSet             = CmdPushDescriptorSet;
+	d.vkCmdBindDescriptorSets            = CmdBindDescriptorSets;
+	d.vkCmdBindIndexBuffer               = CmdBindIndexBuffer;
+	d.vkCmdSetViewportWithCount          = CmdSetViewportWithCount;
+	d.vkCmdSetViewportWithCountEXT       = CmdSetViewportWithCount;
+	d.vkCmdSetScissorWithCount           = CmdSetScissorWithCount;
+	d.vkCmdSetScissorWithCountEXT        = CmdSetScissorWithCount;
+	d.vkCmdSetLineWidth                  = CmdSetLineWidth;
+	d.vkCmdSetBlendConstants             = CmdSetBlendConstants;
+	d.vkCmdSetDepthTestEnable            = CmdSetDepthTestEnable;
+	d.vkCmdSetDepthTestEnableEXT         = CmdSetDepthTestEnable;
+	d.vkCmdSetDepthWriteEnable           = CmdSetDepthWriteEnable;
+	d.vkCmdSetDepthWriteEnableEXT        = CmdSetDepthWriteEnable;
+	d.vkCmdSetDepthCompareOp             = CmdSetDepthCompareOp;
+	d.vkCmdSetDepthCompareOpEXT          = CmdSetDepthCompareOp;
+	d.vkCmdSetDepthBiasEnable            = CmdSetDepthBiasEnable;
+	d.vkCmdSetDepthBiasEnableEXT         = CmdSetDepthBiasEnable;
+	d.vkCmdSetDepthBias                  = CmdSetDepthBias;
+	d.vkCmdSetStencilCompareMask         = CmdSetStencilCompareMask;
+	d.vkCmdSetStencilWriteMask           = CmdSetStencilWriteMask;
+	d.vkCmdSetStencilReference           = CmdSetStencilReference;
+	d.vkCmdSetColorWriteEnableEXT        = CmdSetColorWriteEnable;
+	d.vkCmdSetAttachmentFeedbackLoopEnableEXT = CmdSetFeedbackLoop;
+	d.vkCmdBindPipeline                  = CmdBindPipeline;
+	d.vkCmdBeginRendering                = CmdBeginRendering;
+	d.vkCmdBeginRenderingKHR             = CmdBeginRendering;
+	d.vkCmdEndRendering                  = CmdEndRendering;
+	d.vkCmdEndRenderingKHR               = CmdEndRendering;
+	d.vkCmdDraw                          = CmdDraw;
+	d.vkCmdDrawIndexed                   = CmdDrawIndexed;
+	d.vkCmdPipelineBarrier2              = CmdPipelineBarrier2;
+	d.vkCmdPipelineBarrier2KHR           = CmdPipelineBarrier2;
+	d.vkCmdExecuteCommands               = CmdExecuteCommands;
+	d.vkCreateCommandPool                = CreateCommandPool;
+	d.vkDestroyCommandPool               = DestroyCommandPool;
+	d.vkAllocateCommandBuffers           = AllocateCommandBuffers;
+	d.vkFreeCommandBuffers               = FreeCommandBuffers;
+	d.vkBeginCommandBuffer               = BeginCommandBuffer;
+	d.vkEndCommandBuffer                 = EndCommandBuffer;
+	d.vkResetCommandBuffer               = ResetCommandBuffer;
+	d.vkCreateDescriptorPool             = CreateDescriptorPool;
+	d.vkAllocateDescriptorSets           = AllocateDescriptorSets;
+	d.vkResetDescriptorPool              = ResetDescriptorPool;
+	d.vkUpdateDescriptorSets             = UpdateDescriptorSets;
+	d.vkDestroyPipeline                  = DestroyPipeline;
+}
+
+// ======================================================================================== el mundo
+constexpr uint32_t NColor = 14, NProf = 6, NImg = NColor + NProf, NPipe = 20, NBufer = 32, NLayout = 5;
+bool EsProf(uint32_t img) { return img > NColor; }
+
+struct Opciones {
+	bool sin_ebr = false, compara_handle = false, sin_promover = false, sin_globales = false, transita_si_cambia = false;
+	bool rotacion = true;
+	bool escribe_sin_atomico = false; // (control para TSan: el fallo B1 original, escritura del handle sin atomic_ref)
+};
+
+struct DescW {
+	uint8_t                 clase = 0; // 0 bufer, 1 SRT al anillo, 2 textura, 3 sampler, 4 tabla BDA, 5 fallos, 6 LOD
+	uint32_t                binding = 0, cuenta = 1;
+	std::array<uint32_t, 2> ref {}, off {}, rango {};
+};
+struct DrawD {
+	uint32_t                    nc = 0;
+	std::array<uint32_t, 4>     col {};
+	uint32_t                    prof = 0, lay_prof = 0;
+	bool                        stencil = false, dclear = false, sclear = false;
+	uint32_t                    dclear_val = 0, sclear_val = 0;
+	uint32_t                    ancho = 64, alto = 64, capas = 1;
+	std::vector<uint32_t>       tex;
+	uint32_t                    nvb = 0;
+	std::array<uint32_t, 4>     vb_buf {}, vb_off {}, vb_num {};
+	bool                        indexada = false, ib32 = false;
+	uint32_t                    ib_buf = 0, ib_off = 0;
+	uint32_t                    pipe = 0;
+	std::vector<DescW>          desc;
+	std::vector<uint8_t>        srt;
+	bool                        hay_push = false;
+	std::array<uint32_t, 8>     push {};
+	G::EstadoDinamico           din {};
+	Prospero::PrimitiveType     prim = Prospero::PrimitiveType::kTriList;
+	uint32_t                    cuenta = 3, instancias = 1, first_vertex = 0, first_instance = 0;
+	int32_t                     vertex_offset = 0;
+};
+
+struct Mundo {
+	std::array<bool, NImg + 1>                             general {};
+	bool                                                   feedback_ext = false;
+	std::vector<std::unique_ptr<PipelineCache::Pipeline>>  pipes;
+	std::vector<std::unique_ptr<std::array<uint8_t, 4096>>> bufs; // (almacenamiento de Buffer sin construir)
+	std::vector<Buffer*>                                   buf;
+	// rotacion (el "hilo de render": un escritor; mismo cerrojo que la union)
+	std::mutex                                             render;
+	std::array<vk::Pipeline, NPipe>                        opt {};    // build optimizado terminado (sin promover)
+	std::atomic<uint32_t>                                  builds {0}, promovidos {0};
+	std::vector<std::pair<vk::Pipeline, uint64_t>>         reemplazados; // (RamDiet) con el paso de la rotacion
+	std::unique_ptr<PipelineMt::Retirados<vk::Pipeline>>   retirados;
+	std::atomic<uint64_t>                                  bda_gen {1}, bda_ptr {IdBda0};
+	uint64_t                                               paso = 0;
+};
+
+vk::ImageLayout LayoutColor(const Mundo& w, uint32_t img) {
+	return w.general[img] ? vk::ImageLayout::eGeneral : vk::ImageLayout::eColorAttachmentOptimal;
+}
+vk::ImageLayout LayoutMuestreo(const Mundo& w, uint32_t img) {
+	if (!EsProf(img) && w.general[img]) return vk::ImageLayout::eGeneral;
+	return EsProf(img) ? vk::ImageLayout::eDepthStencilReadOnlyOptimal : vk::ImageLayout::eShaderReadOnlyOptimal;
+}
+constexpr vk::ImageLayout LaysProf[] = {
+    vk::ImageLayout::eDepthStencilAttachmentOptimal, vk::ImageLayout::eDepthStencilAttachmentOptimal,
+    vk::ImageLayout::eDepthStencilReadOnlyOptimal, vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal,
+    vk::ImageLayout::eGeneral, vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT};
+constexpr vk::AccessFlags2 AccColor = vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite;
+constexpr vk::AccessFlags2 AccProf =
+    vk::AccessFlagBits2::eDepthStencilAttachmentRead | vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+
+// [M1] BindPipelineHandle (pipelineCache.cpp): rehacer el desalojado (el resto: notas de escena, sin efecto aqui).
+// [M2] PromoteOptimized. [M3] desalojo / RamDiet. Hilo de render (con w.render tomado).
+Mundo* g_w = nullptr;
+bool   g_sin_atomico = false;
+void   Escribe(const PipelineCache::Pipeline& p, vk::Pipeline h) {
+    if (!g_sin_atomico) return EscribePipelineMt(p, h);
+    const_cast<PipelineCache::Pipeline&>(p).pipeline = h; // (control: como antes de la revision B1)
+    p.mt_generacion += 2;
+}
+void Promueve(Mundo& w) {
+	const uint32_t fin = w.builds.load(std::memory_order_acquire);
+	if (fin == w.promovidos.load(std::memory_order_relaxed)) return;
+	for (uint32_t i = 0; i < NPipe; ++i)
+		if (w.opt[i]) {
+			auto& p = *w.pipes[i];
+			if (p.pipeline) w.reemplazados.emplace_back(p.pipeline, w.paso);
+			Escribe(p, w.opt[i]);
+			w.opt[i] = nullptr;
+		}
+	w.promovidos.store(fin, std::memory_order_release);
+}
+void Destruye(vk::Pipeline p) { DestroyPipeline(nullptr, static_cast<VkPipeline>(p), nullptr); }
+
+} // namespace
+
+// ======================================================================================== stubs (enlace)
+namespace Common {
+void DbgExit(int) { std::abort(); }
+int  DbgExitHandler(const char* f, int l, std::string_view m) {
+    std::printf("EXIT %s:%d %.*s\n", f, l, static_cast<int>(m.size()), m.data());
+    std::abort();
+}
+int DbgExitIfHandler(const char* c, const char* f, int l) {
+	std::printf("EXIT_IF %s:%d %s\n", f, l, c);
+	std::abort();
+}
+int DbgNotImplementedHandler(const char* c, const char* f, int l) {
+	std::printf("NOT_IMPLEMENTED %s:%d %s\n", f, l, c);
+	std::abort();
+}
+} // namespace Common
+namespace Libs::Graphics {
+thread_local std::vector<RenderState>* t_ganchos = nullptr;
+namespace FrameGen {
+void OnBeginRendering(CommandBuffer&, const RenderState& s) {
+	if (t_ganchos != nullptr) t_ganchos->push_back(s);
+}
+} // namespace FrameGen
+void ShaderAccessBarrier(vk::CommandBuffer, vk::PipelineStageFlags) { std::abort(); }
+void SombrasXprMedirAlCerrar(CommandBuffer&) { std::abort(); }
+vk::ImageAspectFlags Image::FullAspectMask(vk::Format) noexcept { std::abort(); }
+void Buffer::Flush(uint64_t, uint64_t) { std::abort(); }
+vk::Pipeline BindPipelineHandle(const PipelineCache::Pipeline& pipeline) { // [M1]
+	if (pipeline.pipeline != nullptr || pipeline.remake == nullptr) return pipeline.pipeline;
+	PipelineCache::Pipeline made;
+	(*pipeline.remake)(made);
+	EscribePipelineMt(pipeline, made.pipeline);
+	return pipeline.pipeline;
+}
+namespace {
+thread_local const DrawD*         t_draw = nullptr;
+thread_local vk::DescriptorBufferInfo t_srt {};
+} // namespace
+// [M4] AppendNativeWrites: las escrituras de la draw (mismo orden y disposicion que la serie de la prueba).
+void EscriturasDe(const DrawD& d, const vk::DescriptorBufferInfo& srt, uint64_t bda, std::vector<vk::DescriptorBufferInfo>& bufs,
+                  std::vector<vk::DescriptorImageInfo>& imgs, std::vector<vk::WriteDescriptorSet>& esc, const Mundo& w) {
+	bufs.clear(), imgs.clear(), esc.clear();
+	bufs.reserve(64), imgs.reserve(64);
+	for (const auto& e: d.desc) {
+		vk::WriteDescriptorSet x {};
+		x.dstBinding      = e.binding;
+		x.descriptorCount = e.cuenta;
+		const auto b0 = bufs.size(), i0 = imgs.size();
+		for (uint32_t k = 0; k < e.cuenta; ++k) {
+			switch (e.clase) {
+				case 0: bufs.push_back({Hd<vk::Buffer>(IdBufer0 + e.ref[k]), e.off[k], e.rango[k]}); break;
+				case 1: bufs.push_back(srt); break;
+				case 4: bufs.push_back({Hd<vk::Buffer>(bda), 0, 4096}); break;
+				case 5: bufs.push_back({Hd<vk::Buffer>(IdFallo), 0, 256}); break;
+				case 6: bufs.push_back({Hd<vk::Buffer>(IdLod), 0, 4096}); break;
+				case 2: {
+					const uint32_t img = d.tex[e.ref[k]];
+					imgs.push_back({nullptr, Hd<vk::ImageView>(IdVista0 + img), LayoutMuestreo(w, img)});
+					break;
+				}
+				default: imgs.push_back({Hd<vk::Sampler>(IdSampler0 + e.ref[k]), nullptr, vk::ImageLayout::eUndefined});
+			}
+		}
+		x.descriptorType = e.clase == 2 ? vk::DescriptorType::eSampledImage
+		                   : e.clase == 3 ? vk::DescriptorType::eSampler
+		                                  : vk::DescriptorType::eStorageBuffer;
+		if (bufs.size() != b0) x.pBufferInfo = bufs.data() + b0;
+		if (imgs.size() != i0) x.pImageInfo = imgs.data() + i0;
+		esc.push_back(x);
+	}
+}
+DescriptorSetBuilderMt::DescriptorSetBuilderMt(RenderContext& c): m_context(c) {}
+DescriptorSetBuilderMt::~DescriptorSetBuilderMt() = default;
+bool DescriptorSetBuilderMt::BuildWrites(vk::PipelineBindPoint, std::span<const PreparedBindings* const> prepared,
+                                         Output& out) { // [M4]
+	out             = Output {};
+	out.globales[0] = g_w->bda_gen.load(std::memory_order_acquire); // (generacion ANTES, como descriptors.cpp)
+	const DrawD& d  = *reinterpret_cast<const DrawD*>(prepared[0]);
+	EscriturasDe(d, t_srt, g_w->bda_ptr.load(std::memory_order_acquire), m_buffers, m_images, m_writes, *g_w);
+	out.writes        = m_writes;
+	out.has_push_data = d.hay_push;
+	out.push_stages   = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment;
+	std::copy(d.push.begin(), d.push.end(), out.push_data.dwords.begin());
+	out.globales[1] = g_w->bda_ptr.load(std::memory_order_acquire);
+	out.globales[2] = IdFallo;
+	out.globales[3] = IdLod;
+	return true;
+}
+namespace Mt::GrabacionKyty {
+bool ResuelveDinamicoMt(const HW::Context&, const GraphicContext&, const ShaderVertexInputInfo&, const RenderColorInfo*,
+                        uint32_t, const RenderDepthInfo&, bool, Grabacion::EstadoDinamico& out) { // [M5]
+	out = t_draw->din;
+	return true;
+}
+bool PublicacionDinamicaActiva() noexcept { return false; }
+} // namespace Mt::GrabacionKyty
+} // namespace Libs::Graphics
+
+namespace {
+
+// ======================================================================================== generador
+struct Generador {
+	std::mt19937_64 r;
+	Mundo&          w;
+	DrawD           pase;
+	bool            hay = false;
+	Generador(uint64_t s, Mundo& m): r(s), w(m) {}
+	uint32_t U(uint32_t n) { return static_cast<uint32_t>(r() % n); }
+	bool     P(uint32_t pct) { return U(100) < pct; }
+	void NuevoPase() {
+		pase    = DrawD {};
+		pase.nc = U(4);
+		std::array<bool, NImg + 1> usado {};
+		for (uint32_t i = 0; i < pase.nc; ++i) {
+			uint32_t img = 1 + U(NColor);
+			while (usado[img]) img = 1 + U(NColor);
+			usado[img] = true, pase.col[i] = img;
+		}
+		pase.prof = (pase.nc == 0 || P(60)) ? NColor + 1 + U(NProf) : 0;
+		if (pase.prof != 0) {
+			pase.lay_prof   = U(w.feedback_ext ? 6 : 5);
+			pase.stencil    = P(50);
+			pase.dclear     = P(25);
+			pase.sclear     = pase.stencil && P(10);
+			pase.dclear_val = U(4), pase.sclear_val = U(256);
+		}
+		pase.ancho = 64 + U(4) * 64, pase.alto = 64 + U(4) * 64, pase.capas = 1 + U(2);
+		hay        = true;
+	}
+	DrawD Draw() {
+		if (!hay || P(10)) NuevoPase();
+		else if (P(35)) pase.dclear = pase.sclear = false;
+		DrawD d = pase;
+		for (uint32_t i = 0, nt = U(4); i < nt; ++i) {
+			uint32_t img = 1 + U(NImg);
+			if (P(4) && d.nc > 0) img = d.col[U(d.nc)];
+			if (P(3) && d.prof != 0) img = d.prof;
+			if (std::find(d.tex.begin(), d.tex.end(), img) != d.tex.end()) continue;
+			if (img == d.prof && LaysProf[d.lay_prof] != vk::ImageLayout::eDepthStencilReadOnlyOptimal &&
+			    LaysProf[d.lay_prof] != vk::ImageLayout::eGeneral && LaysProf[d.lay_prof] != vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT)
+				continue;
+			d.tex.push_back(img);
+		}
+		d.nvb = U(4);
+		for (uint32_t i = 0; i < d.nvb; ++i) d.vb_buf[i] = U(NBufer), d.vb_off[i] = U(16) * 256, d.vb_num[i] = 1 + U(100);
+		d.indexada = P(60);
+		if (d.indexada) d.ib_buf = U(NBufer), d.ib_off = U(16) * 64, d.ib32 = P(50);
+		d.pipe = U(NPipe);
+		uint32_t b = 0;
+		for (uint32_t i = 0, n = U(3); i < n; ++i) {
+			DescW e;
+			e.clase = 0, e.binding = b++, e.cuenta = 1 + U(2);
+			for (uint32_t k = 0; k < e.cuenta; ++k) e.ref[k] = 1 + U(NBufer), e.off[k] = U(64) * 256, e.rango[k] = 16 + U(64) * 16;
+			d.desc.push_back(e);
+		}
+		if (P(50)) {
+			d.srt.resize(16 * (1 + U(32)));
+			for (auto& x: d.srt) x = static_cast<uint8_t>(r());
+			DescW e;
+			e.clase = 1, e.binding = b++;
+			d.desc.push_back(e);
+		}
+		for (uint32_t i = 0; i < d.tex.size();) {
+			DescW e;
+			e.clase = 2, e.binding = b++, e.cuenta = (i + 1 < d.tex.size() && P(50)) ? 2 : 1;
+			for (uint32_t k = 0; k < e.cuenta; ++k) e.ref[k] = i + k;
+			i += e.cuenta;
+			d.desc.push_back(e);
+		}
+		if (P(50)) {
+			DescW e;
+			e.clase = 3, e.binding = b++, e.ref[0] = 1 + U(8);
+			d.desc.push_back(e);
+		}
+		if (P(25)) d.desc.push_back({static_cast<uint8_t>(4 + U(3)), b++});
+		d.hay_push = P(50);
+		for (auto& x: d.push) x = static_cast<uint32_t>(r());
+		auto& s          = d.din;
+		s.viewport_count = P(80) ? 1 : 16;
+		for (uint32_t i = 0; i < s.viewport_count; ++i) {
+			s.viewports[i] = vk::Viewport {0, 0, static_cast<float>(1 + U(4) * 64), static_cast<float>(1 + U(4) * 64), 0, 1};
+			s.scissors[i]  = vk::Rect2D {{0, 0}, {U(512), U(512)}};
+		}
+		s.blend_constants   = {static_cast<float>(U(3)), 0.5f, 0, 1};
+		s.depth_test        = P(60), s.depth_write = P(40), s.depth_compare = static_cast<vk::CompareOp>(U(8));
+		s.depth_bias_enable = P(20);
+		if (s.depth_bias_enable) s.bias_constant = static_cast<float>(U(100)), s.bias_slope = 1.5f;
+		s.stencil = P(25);
+		if (s.stencil) s.stencil_front = {U(256), U(256), U(256)}, s.stencil_back = {U(256), U(256), U(256)};
+		s.color_count = d.nc;
+		for (uint32_t i = 0; i < d.nc; ++i) s.color_write[i] = P(90);
+		const uint32_t pk = U(100);
+		if (pk < 4 && !d.indexada) d.prim = Prospero::PrimitiveType::kRectListLegacy, d.cuenta = 3, d.nvb = 0;
+		else if (pk < 8) d.prim = Prospero::PrimitiveType::kQuadListLegacy, d.cuenta = 4 * (1 + U(4));
+		else d.cuenta = 1 + U(3000);
+		d.instancias = 1 + U(3), d.vertex_offset = static_cast<int32_t>(U(1000)) - 100, d.first_vertex = U(100),
+		d.first_instance = U(4);
+		return d;
+	}
+};
+
+ShaderRecompiler::IR::PushData PushDe(const DrawD& d) {
+	DescriptorSetBuilderMt::Output o {};
+	std::copy(d.push.begin(), d.push.end(), o.push_data.dwords.begin());
+	return o.push_data;
+}
+
+// ======================================================================================== serie (referencia) [M6] [M7]
+struct Img {
+	vk::ImageLayout  layout = vk::ImageLayout::eUndefined;
+	vk::AccessFlags2 access {};
+	uint64_t         vista = 0;
+	void Transit(vk::ImageLayout l, vk::AccessFlags2 a, const CommandBuffer& cb) { // [M7] image.cpp
+		if (layout == l && access == a) return;
+		cb.EndRendering();
+		vk::ImageMemoryBarrier2 b {};
+		b.image = Hd<vk::Image>(vista);
+		vk::DependencyInfo dep {};
+		dep.imageMemoryBarrierCount = 1, dep.pImageMemoryBarriers = &b;
+		cb.Handle().pipelineBarrier2(dep);
+		layout = l, access = a;
+	}
+};
+struct Heap { // DescriptorHeap + anillo de subida del hilo de render
+	std::vector<uint8_t>* anillo = nullptr;
+	uint64_t              cabeza = 0;
+	uint64_t              pool   = 0;
+	uint64_t              handle = IdAnilloRender;
+};
+RenderState EstadoPase(const Mundo&, const DrawD& d) { // [M6] AcquireRenderTargets
+	RenderState st;
+	st.width = st.height = st.num_layers = UINT32_MAX;
+	st.num_color_attachments             = d.nc;
+	for (uint32_t i = 0; i < d.nc; ++i) {
+		auto& a        = st.color_attachments[i];
+		a.image_view   = Hd<vk::ImageView>(IdVista0 + d.col[i]);
+		a.image_layout = LayoutColor(*g_w, d.col[i]);
+		st.width = std::min(st.width, d.ancho), st.height = std::min(st.height, d.alto), st.num_layers = std::min(st.num_layers, d.capas);
+	}
+	if (d.prof != 0) {
+		auto& a          = st.depth_stencil_attachment;
+		a.image_view     = Hd<vk::ImageView>(IdVista0 + d.prof);
+		a.image_layout   = LaysProf[d.lay_prof];
+		a.clear_value[0] = std::bit_cast<uint32_t>(static_cast<float>(d.dclear_val));
+		a.clear_value[1] = d.sclear_val;
+		a.has_depth = true, a.depth_clear = d.dclear, a.has_stencil = d.stencil, a.stencil_clear = d.sclear;
+		st.width = std::min(st.width, d.ancho), st.height = std::min(st.height, d.alto), st.num_layers = std::min(st.num_layers, d.capas);
+	}
+	return st;
+}
+void SerialDraw(Mundo& w, const DrawD& d, CommandBuffer& cb, std::vector<Img>& imgs, Heap& heap) {
+	// AcquireRenderTargets
+	const auto st = EstadoPase(w, d);
+	for (uint32_t i = 0; i < d.nc; ++i) imgs[d.col[i]].Transit(LayoutColor(w, d.col[i]), AccColor, cb);
+	if (d.prof != 0) imgs[d.prof].Transit(LaysProf[d.lay_prof], AccProf, cb);
+	// PrepareBindingsInto: SRT al anillo del hilo de render (NativeUpload)
+	vk::DescriptorBufferInfo srt {};
+	if (!d.srt.empty()) {
+		uint64_t off = (heap.cabeza + 255) & ~uint64_t {255};
+		if (off + d.srt.size() > heap.anillo->size()) off = 0;
+		std::memcpy(heap.anillo->data() + off, d.srt.data(), d.srt.size());
+		heap.cabeza = off + d.srt.size();
+		srt         = vk::DescriptorBufferInfo(Hd<vk::Buffer>(heap.handle), off, d.srt.size());
+	}
+	const auto vk_buffer = cb.Handle();
+	// CommitVertexBuffers
+	if (d.nvb != 0) {
+		std::array<vk::Buffer, 4>     b {};
+		std::array<vk::DeviceSize, 4> o {};
+		for (uint32_t i = 0; i < d.nvb; ++i) b[i] = Hd<vk::Buffer>(IdBufer0 + d.vb_buf[i]), o[i] = d.vb_off[i];
+		vk_buffer.bindVertexBuffers(0, d.nvb, b.data(), o.data());
+	}
+	// CommitBindings: transiciones de las texturas, push, descriptores
+	for (const uint32_t t: d.tex) {
+		auto&      im        = imgs[t];
+		const bool is_target = std::find(d.col.begin(), d.col.begin() + d.nc, t) != d.col.begin() + d.nc || t == d.prof;
+		if (is_target) im.Transit(im.layout, (EsProf(t) ? AccProf : AccColor) | vk::AccessFlagBits2::eShaderRead, cb);
+		else if (w.general[t] && !EsProf(t)) im.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead, cb);
+		else
+			im.Transit(EsProf(t) ? vk::ImageLayout::eDepthStencilReadOnlyOptimal : vk::ImageLayout::eShaderReadOnlyOptimal,
+			           vk::AccessFlagBits2::eShaderRead, cb);
+	}
+	std::vector<vk::DescriptorBufferInfo> bufs;
+	std::vector<vk::DescriptorImageInfo>  ims;
+	std::vector<vk::WriteDescriptorSet>   esc;
+	EscriturasDe(d, srt, w.bda_ptr.load(), bufs, ims, esc, w);
+	const auto& p      = *w.pipes[d.pipe];
+	const auto  layout = p.pipeline_layout;
+	if (d.hay_push)
+		vk_buffer.pushConstants(layout, vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0,
+		                        sizeof(ShaderRecompiler::IR::PushData), PushDe(d).dwords.data());
+	if (!esc.empty()) {
+		if (p.uses_push_descriptors) {
+			vk_buffer.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, layout, 0, static_cast<uint32_t>(esc.size()), esc.data());
+		} else {
+			VkDescriptorSet            set;
+			VkDescriptorSetAllocateInfo a {};
+			a.descriptorPool = reinterpret_cast<VkDescriptorPool>(static_cast<uintptr_t>(heap.pool));
+			if (AllocateDescriptorSets(nullptr, &a, &set) != VK_SUCCESS) std::abort();
+			for (auto& x: esc) x.dstSet = set;
+			UpdateDescriptorSets(nullptr, static_cast<uint32_t>(esc.size()), reinterpret_cast<const VkWriteDescriptorSet*>(esc.data()),
+			                     0, nullptr);
+			const vk::DescriptorSet s(set);
+			vk_buffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout, 0, 1, &s, 0, nullptr);
+		}
+	}
+	// CommitIndexBuffer
+	if (d.indexada)
+		vk_buffer.bindIndexBuffer(Hd<vk::Buffer>(IdBufer0 + d.ib_buf), d.ib_off, d.ib32 ? vk::IndexType::eUint32 : vk::IndexType::eUint16);
+	// CommitGraphicsState: EmitGraphicsDynamicParams (todo), feedback loop, pipeline (FindGraphics: promocion; Bind)
+	const auto& s = d.din;
+	vk_buffer.setViewportWithCount(s.viewport_count, s.viewports.data());
+	vk_buffer.setScissorWithCount(s.viewport_count, s.scissors.data());
+	vk_buffer.setLineWidth(s.line_width);
+	vk_buffer.setBlendConstants(s.blend_constants.data());
+	vk_buffer.setDepthTestEnable(s.depth_test);
+	vk_buffer.setDepthWriteEnable(s.depth_write);
+	vk_buffer.setDepthCompareOp(s.depth_compare);
+	vk_buffer.setDepthBiasEnable(s.depth_bias_enable);
+	if (s.depth_bias_enable) vk_buffer.setDepthBias(s.bias_constant, s.bias_clamp, s.bias_slope);
+	if (s.stencil) {
+		vk_buffer.setStencilCompareMask(vk::StencilFaceFlagBits::eFront, s.stencil_front.compareMask);
+		vk_buffer.setStencilWriteMask(vk::StencilFaceFlagBits::eFront, s.stencil_front.writeMask);
+		vk_buffer.setStencilReference(vk::StencilFaceFlagBits::eFront, s.stencil_front.reference);
+		vk_buffer.setStencilCompareMask(vk::StencilFaceFlagBits::eBack, s.stencil_back.compareMask);
+		vk_buffer.setStencilWriteMask(vk::StencilFaceFlagBits::eBack, s.stencil_back.writeMask);
+		vk_buffer.setStencilReference(vk::StencilFaceFlagBits::eBack, s.stencil_back.reference);
+	}
+	if (s.color_count != 0) vk_buffer.setColorWriteEnableEXT(s.color_count, s.color_write.data());
+	if (w.feedback_ext)
+		vk_buffer.setAttachmentFeedbackLoopEnableEXT(d.prof != 0 && LaysProf[d.lay_prof] == vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
+		                                                 ? vk::ImageAspectFlags {vk::ImageAspectFlagBits::eDepth}
+		                                                 : vk::ImageAspectFlags {});
+	Promueve(w); // [M8] la busqueda con cerrojo de la serie promueve antes
+	vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, BindPipelineHandle(p));
+	cb.BeginRendering(st); // (REAL: context.cpp)
+	// EmitDrawPrimitives
+	switch (d.prim) {
+		case Prospero::PrimitiveType::kRectListLegacy: vk_buffer.draw(4, d.instancias, d.first_vertex, d.first_instance); break;
+		case Prospero::PrimitiveType::kQuadListLegacy:
+			for (uint32_t i = 0; i < d.cuenta; i += 4) {
+				if (d.indexada) vk_buffer.drawIndexed(4, d.instancias, i, d.vertex_offset, d.first_instance);
+				else vk_buffer.draw(4, d.instancias, i + d.first_vertex, d.first_instance);
+			}
+			break;
+		default:
+			if (d.indexada) vk_buffer.drawIndexed(d.cuenta, d.instancias, 0, d.vertex_offset, d.first_instance);
+			else vk_buffer.draw(d.cuenta, d.instancias, d.first_vertex, d.first_instance);
+	}
+}
+
+} // namespace
+
+namespace {
+
+// ======================================================================================== firma de punta a punta
+// Por draw: lo grabado desde la draw anterior (sin pases ni barreras), su pase (sin loadOp) y las limpiezas desde la draw
+// anterior (un pase que se vuelve a empezar con LOAD no cambia nada; uno que limpia, si). Los EXEC se recorren por dentro.
+void Firmas(const std::vector<uint64_t>& n, std::vector<uint64_t>& out, uint64_t& h, uint64_t& pase, uint64_t& limp) {
+	for (size_t i = 0; i < n.size();) {
+		const uint64_t  op = n[i], k = n[i + 1];
+		const uint64_t* a  = n.data() + i + 2;
+		if (op == EXEC) {
+			Firmas(std::vector<uint64_t>(a, a + k), out, h, pase, limp);
+		} else if (op == BR) {
+			// flags, area, capas, viewmask, ncol, [1, vista, layout, load, store, clear]...
+			pase = Mezcla(Fnv(a, 5 * 8), 0);
+			for (size_t j = 5; j < k;) {
+				if (a[j] == 0) {
+					pase = Mezcla(pase, 0), ++j;
+					continue;
+				}
+				pase = Mezcla(pase, Mezcla(a[j + 1], Mezcla(a[j + 2], a[j + 4])));
+				if (a[j + 3] == static_cast<uint64_t>(vk::AttachmentLoadOp::eClear)) limp = Mezcla(limp, Mezcla(a[j + 1], a[j + 5]));
+				j += 6;
+			}
+		} else if (op == ER || op == BAR2) {
+		} else if (op == DR || op == DI) {
+			out.push_back(Mezcla(Mezcla(h, Fnv(a, k * 8) ^ op), Mezcla(pase, limp)));
+			h = limp = 0;
+		} else {
+			h = Mezcla(h, Fnv(a, k * 8) ^ (op << 56));
+		}
+		i += 2 + k;
+	}
+}
+
+// ======================================================================================== traductores y union
+struct Item {
+	bool                 corte = false;
+	size_t               elem  = 0;
+	Motivo               motivo = Motivo::Ninguno;
+	GK::SegmentoKyty     seg;
+	std::vector<size_t>  draws;
+};
+struct Trozo {
+	size_t              a = 0, b = 0;
+	std::vector<Item>   items;
+	TexMt::Seccion      sec;
+	std::atomic<bool>   hecho {false};
+};
+struct Resultado {
+	uint64_t draws = 0, compuestas = 0, segmentos = 0, descartes = 0, cortes = 0, rotaciones = 0;
+	uint64_t dif_seg = 0, barreras_ref = 0, bind_muerto = 0, exec_muerto = 0, dif_firmas = 0, retirados_al_final = 0;
+	std::array<uint64_t, static_cast<size_t>(Motivo::Num)> motivos {};
+	void Suma(const Resultado& o) {
+		draws += o.draws, compuestas += o.compuestas, segmentos += o.segmentos, descartes += o.descartes, cortes += o.cortes;
+		rotaciones += o.rotaciones, dif_seg += o.dif_seg, barreras_ref += o.barreras_ref, bind_muerto += o.bind_muerto;
+		exec_muerto += o.exec_muerto, dif_firmas += o.dif_firmas, retirados_al_final += o.retirados_al_final;
+		for (size_t i = 0; i < motivos.size(); ++i) motivos[i] += o.motivos[i];
+	}
+	[[nodiscard]] uint64_t Fallos() const { return dif_seg + barreras_ref + bind_muerto + exec_muerto + dif_firmas; }
+};
+
+Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones& op) {
+	Resultado       res;
+	std::mt19937_64 r(semilla);
+	Mundo           w;
+	g_w = &w;
+	for (uint32_t i = 1; i <= NImg; ++i) w.general[i] = (r() % 4) == 0;
+	w.feedback_ext = (r() % 2) == 0;
+	w.retirados    = std::make_unique<PipelineMt::Retirados<vk::Pipeline>>(!op.sin_ebr);
+	g_sin_atomico  = op.escribe_sin_atomico;
+	for (uint32_t i = 0; i < NPipe; ++i) {
+		auto p                   = std::make_unique<PipelineCache::Pipeline>();
+		p->pipeline_layout       = Hd<vk::PipelineLayout>(IdLayout0 + i % NLayout);
+		p->descriptor_set_layout = Hd<vk::DescriptorSetLayout>(IdSetLayout0 + i % NLayout);
+		p->uses_push_descriptors = (i % 3) == 0;
+		p->pipeline              = NuevoHandle(i);
+		p->remake = std::make_shared<const std::function<void(PipelineCache::Pipeline&)>>([i](PipelineCache::Pipeline& m) {
+			m.pipeline = NuevoHandle(i);
+		});
+		w.pipes.push_back(std::move(p));
+	}
+	for (uint32_t i = 0; i < NBufer; ++i) {
+		w.bufs.push_back(std::make_unique<std::array<uint8_t, 4096>>());
+		w.bufs.back()->fill(0);
+		auto* b = reinterpret_cast<Buffer*>(w.bufs.back()->data());
+		static_assert(sizeof(Buffer) <= 4096 && alignof(Buffer) <= 16);
+		b->*Miembro(TagBufBuf {}) = Hd<vk::Buffer>(IdBufer0 + i);
+		w.buf.push_back(b);
+	}
+	Generador          gen(r(), w);
+	std::vector<DrawD> draws(n_draws);
+	for (auto& d: draws) d = gen.Draw();
+	res.draws = n_draws;
+	GraphicContext graphics {};
+	graphics.attachment_feedback_loop_enabled = w.feedback_ext;
+	graphics.device                           = Hd<vk::Device>(0xDE1);
+
+	// CommandBuffer real sin CommandScheduler (constructor privado): memoria a cero y su m_buffer (el doble).
+	struct CbMem {
+		alignas(alignof(CommandBuffer)) uint8_t m[sizeof(CommandBuffer)] {};
+		Cmd                                      c;
+		CommandBuffer& Cb() {
+			auto& cb                        = *reinterpret_cast<CommandBuffer*>(m);
+			cb.*Miembro(TagCbBuf {})        = vk::CommandBuffer(reinterpret_cast<VkCommandBuffer>(&c));
+			return cb;
+		}
+	};
+	const auto pool_render = [] {
+		VkDescriptorPoolCreateInfo c {};
+		c.maxSets = 1u << 30;
+		VkDescriptorPool p;
+		(void)CreateDescriptorPool(nullptr, &c, nullptr, &p);
+		return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p));
+	};
+
+	// ---------- A: la serie entera (sin rotacion)
+	std::vector<uint8_t> anillo_a(1u << 20), anillo_b(1u << 20), anillo_r(1u << 20);
+	g_d.anillos[IdAnilloRender] = &anillo_a;
+	std::vector<uint64_t> firmas_a, firmas_b;
+	{
+		auto             mem = std::make_unique<CbMem>();
+		CommandBuffer&   cb  = mem->Cb();
+		std::vector<Img> imgs(NImg + 1);
+		for (uint32_t i = 0; i <= NImg; ++i) imgs[i].vista = IdVista0 + i;
+		Heap                  heap {&anillo_a, 0, pool_render()};
+		std::vector<uint64_t> norm;
+		uint64_t              h = 0, pase = 0, limp = 0;
+		for (const auto& d: draws) {
+			SerialDraw(w, d, cb, imgs, heap);
+			norm.clear();
+			Normaliza(mem->c.t, norm, true);
+			Firmas(norm, firmas_a, h, pase, limp);
+			mem->c.t.clear();
+		}
+		cb.EndRendering();
+	}
+
+	// ---------- B: N traductores + la rotacion + la union en orden
+	g_d.anillos[IdAnilloRender] = &anillo_b;
+	g_d.anillos[IdAnilloRender + 1] = &anillo_r;
+	MhSecondaries::Pools pools(graphics.device, 0);
+	const bool     pequeno    = (r() % 2) == 0;
+	const uint64_t cap_anillo = pequeno ? (uint64_t {16} + r() % 48) << 10 : uint64_t {2} << 20;
+	std::vector<std::vector<uint8_t>>   mem_h(hilos);
+	std::vector<std::unique_ptr<GK::Hilo>> hs;
+	alignas(16) static uint8_t ctx_falso[64] {};
+	for (uint32_t h = 0; h < hilos; ++h) {
+		mem_h[h].resize(cap_anillo);
+		g_d.anillos[IdAnillo0 + h] = &mem_h[h];
+		GK::PiezasHilo pz;
+		pz.device        = graphics.device;
+		pz.nulo          = Hd<vk::Buffer>(IdBufer0 + 0xFFF);
+		pz.anillo_handle = Hd<vk::Buffer>(IdAnillo0 + h);
+		pz.anillo_mem    = std::span<uint8_t>(mem_h[h]);
+		pz.escrituras    = std::make_unique<DescriptorSetBuilderMt>(*reinterpret_cast<RenderContext*>(ctx_falso));
+		hs.push_back(std::make_unique<GK::Hilo>(std::move(pz), pools, h, pequeno ? 2 + static_cast<uint32_t>(r() % 3) : 8));
+	}
+	std::deque<Trozo> trozos;
+	for (size_t a = 0; a < n_draws;) {
+		const size_t b = std::min(n_draws, a + 8 + static_cast<size_t>(r() % 300));
+		auto&        t = trozos.emplace_back();
+		t.a = a, t.b = b;
+		a = b;
+	}
+	std::atomic<uint64_t> completado {0};
+	std::atomic<size_t>   siguiente {0};
+	std::atomic<bool>     fin_rotacion {false};
+	const auto traductor = [&](uint32_t h) {
+		auto&                         x = *hs[h];
+		HW::Context                   regs;
+		HW::UserConfig                ucfg;
+		Mt::Extractor::Entrada        e;
+		Mt::ExtractorKyty::Plan       plan_e;
+		Mt::Sondeo::PlanDraw<Mt::SondeoKyty::Cache> son;
+		GK::DrawT                     dt;
+		TexMt::PlanLayouts            plan;
+		Mt::Trad::Ctx<int, int>       ctx;
+		for (;;) {
+			const size_t k = siguiente.fetch_add(1);
+			if (k >= trozos.size()) return;
+			auto& tz = trozos[k];
+			tz.sec   = TexMt::Seccion::Abrir();
+			Item cur;
+			const auto abre = [&] {
+				cur = Item {};
+				plan.Limpia();
+				x.Abre(&plan, completado.load(std::memory_order_acquire));
+			};
+			const auto cierra = [&] {
+				cur.seg = x.Cierra(k);
+				tz.items.push_back(std::move(cur));
+			};
+			abre();
+			for (size_t i = tz.a; i < tz.b; ++i) {
+				const DrawD& d = draws[i];
+				t_draw         = &d;
+				Motivo m       = Motivo::Ninguno;
+				// [M8] FindGraphicsFast: sin acierto con una promocion pendiente
+				if (w.builds.load(std::memory_order_acquire) != w.promovidos.load(std::memory_order_acquire)) m = Motivo::FalloPipeline;
+				// extractor + sondeo (lo que dan a ConstruyeDrawT)
+				if (m == Motivo::Ninguno) {
+					e            = {};
+					e.indexada   = d.indexada;
+					e.cuenta     = d.cuenta;
+					e.instancias = d.instancias;
+					plan_e.num_colores = d.nc;
+					plan_e.con_prof    = d.prof != 0;
+					son.Limpia();
+					for (uint32_t c = 0; c < d.nc; ++c) {
+						auto& ci                     = plan_e.colores[c];
+						ci.desc.info.extent          = vk::Extent3D {d.ancho, d.alto, 1};
+						ci.desc.view_info.layer_count = d.capas;
+						ci.guest_mip_level           = 0;
+						son.vistas.push_back({IdVista0 + d.col[c], 0, d.col[c], static_cast<uint32_t>(LayoutColor(w, d.col[c]))});
+					}
+					if (d.prof != 0) {
+						auto& pi                      = plan_e.prof;
+						pi.desc.info.extent           = vk::Extent3D {d.ancho, d.alto, 1};
+						pi.desc.view_info.layer_count = d.capas;
+						pi.desc.view_info.format      = d.stencil ? vk::Format::eD32SfloatS8Uint : vk::Format::eD32Sfloat;
+						pi.depth_clear_value          = static_cast<float>(d.dclear_val);
+						pi.stencil_clear_value        = d.sclear_val;
+						pi.depth_clear_enable         = d.dclear;
+						pi.stencil_clear_enable       = d.sclear;
+						son.vistas.push_back({IdVista0 + d.prof, 0, d.prof, static_cast<uint32_t>(LaysProf[d.lay_prof])});
+					}
+					for (const uint32_t t: d.tex) son.vistas.push_back({IdVista0 + t, 0, t, static_cast<uint32_t>(LayoutMuestreo(w, t))});
+					plan_e.buferes[0].clear(), plan_e.buferes[1].clear();
+					plan_e.vertices.clear();
+					auto& vs       = plan_e.prog.vs;
+					vs.buffers_num = static_cast<int>(d.nvb);
+					for (uint32_t v = 0; v < d.nvb; ++v) {
+						vs.buffers[v]       = {};
+						vs.buffers[v].addr  = (uint64_t {v + 1} << 32) + 0x1000;
+						vs.buffers[v].stride = 16;
+						vs.buffers[v].num_records = d.vb_num[v];
+						plan_e.vertices.push_back({vs.buffers[v].addr, 16ull * d.vb_num[v]});
+						son.buferes.push_back({{}, w.buf[d.vb_buf[v]], d.vb_off[v]});
+					}
+					plan_e.indices = {};
+					if (d.indexada) {
+						plan_e.indices = {0x9000, uint64_t {d.cuenta} * (d.ib32 ? 4 : 2)};
+						son.buferes.push_back({{}, w.buf[d.ib_buf], d.ib_off});
+					}
+					plan_e.emision = {d.indexada, false, d.vertex_offset, d.first_vertex, d.first_instance};
+					son.pipe       = w.pipes[d.pipe].get();
+					ucfg.SetPrimitiveType(d.prim);
+					const GK::EntradaDraw in {&e, &plan_e, &son, &regs, &ucfg, &graphics, x.BuferNulo()};
+					x.IniciaDraw();
+					m = GK::ConstruyeDrawT(in, dt); // (REAL)
+				}
+				// SRT al anillo del hilo (Hilo::Sube, REAL) y escrituras (Hilo::Escrituras, REAL; BuildWrites [M4])
+				if (m == Motivo::Ninguno) {
+					t_srt = vk::DescriptorBufferInfo();
+					if (!d.srt.empty() && !x.Sube(d.srt.data(), d.srt.size(), 256, t_srt)) m = Motivo::AnilloLleno;
+				}
+				if (m == Motivo::Ninguno) {
+					const PreparedBindings* pb[] {reinterpret_cast<const PreparedBindings*>(&d)};
+					if (!x.Escrituras(pb, dt)) m = Motivo::GrabacionNoCubierta;
+				}
+				// sondeo de layouts (transaccional) y Graba (REAL)
+				if (m == Motivo::Ninguno) {
+					for (size_t a = 0; a < dt.usos.size() && m == Motivo::Ninguno; ++a) {
+						if (Mt::Sondeo::ChocaConPlan(plan, dt.usos[a].serial, dt.usos[a].layout)) m = Motivo::TransicionLayout;
+						for (size_t b = 0; b < a; ++b)
+							if (dt.usos[b].serial == dt.usos[a].serial && dt.usos[b].layout != dt.usos[a].layout)
+								m = Motivo::TransicionLayout;
+					}
+					if (m == Motivo::Ninguno) {
+						for (const auto& u: dt.usos) (void)plan.Requerir(u.serial, u.layout, i);
+						m = x.Graba(dt, i, plan, ctx);
+					}
+				}
+				if (m == Motivo::Ninguno) {
+					cur.draws.push_back(i);
+					continue;
+				}
+				cierra();
+				Item c;
+				c.corte = true, c.elem = i;
+				c.motivo = m;
+				tz.items.push_back(std::move(c));
+				abre();
+			}
+			cierra();
+			tz.hecho.store(true, std::memory_order_release);
+		}
+	};
+	// La rotacion: lo que hace el hilo de render con los pipelines (un escritor: el cerrojo de la union).
+	const auto rotacion = [&](uint64_t s) {
+		std::mt19937_64 rr(s);
+		while (!fin_rotacion.load(std::memory_order_acquire)) {
+			const uint32_t i = static_cast<uint32_t>(rr() % NPipe);
+			const uint32_t a = static_cast<uint32_t>(rr() % 100);
+			// (en el control "sin promover", mas builds terminados: mas promociones pendientes al unir)
+			if (a < (op.sin_promover ? 40u : 15u)) { // build optimizado terminado (un trabajador; sin el cerrojo del render)
+				std::lock_guard l(w.render);
+				if (!w.opt[i]) {
+					w.opt[i] = NuevoHandle(i);
+					w.builds.fetch_add(1, std::memory_order_release);
+				}
+			} else {
+				std::lock_guard l(w.render);
+				++w.paso;
+				if (a < 45) { // [M3] desalojo
+					auto& p = *w.pipes[i];
+					if (p.pipeline && !w.opt[i]) {
+						const vk::Pipeline h = p.pipeline;
+						Escribe(p, nullptr);
+						w.retirados->Retira(h, Destruye);
+					}
+				} else if (a < 65) { // rehacer (BindPipelineHandle de una draw serial)
+					(void)BindPipelineHandle(*w.pipes[i]);
+				} else if (a < 80) { // [M2] promocion
+					Promueve(w);
+				} else if (a < 90) { // [M3] RamDiet: los reemplazados de hace un rato
+					while (!w.reemplazados.empty() && w.reemplazados.front().second + 8 < w.paso) {
+						w.retirados->Retira(w.reemplazados.front().first, Destruye);
+						w.reemplazados.erase(w.reemplazados.begin());
+					}
+				} else if (a < 93) { // GrowBdaTable: tabla nueva y luego la generacion
+					w.bda_ptr.fetch_add(1, std::memory_order_release);
+					w.bda_gen.fetch_add(1, std::memory_order_acq_rel);
+				}
+				w.retirados->Recoge(Destruye);
+				++res.rotaciones;
+			}
+			// (ritmo: unas decenas de cambios por cada cientos de draws; sin pausa la promocion pendiente cortaria casi todo)
+			std::this_thread::sleep_for(std::chrono::microseconds(rr() % 40));
+		}
+	};
+	std::vector<std::thread> th;
+	for (uint32_t h = 0; h < hilos; ++h) th.emplace_back(traductor, h);
+	std::thread rot;
+	if (op.rotacion && std::getenv("ENLACE_SIN_ROT") == nullptr) rot = std::thread(rotacion, r());
+
+	auto             mem_p = std::make_unique<CbMem>();
+	CommandBuffer&   prim  = mem_p->Cb();
+	std::vector<Img> imgs_b(NImg + 1);
+	for (uint32_t i = 0; i <= NImg; ++i) imgs_b[i].vista = IdVista0 + i;
+	Heap                  heap_b {&anillo_b, 0, pool_render()}, heap_r {&anillo_r, 0, pool_render(), IdAnilloRender + 1};
+	std::vector<uint64_t> norm, norm_s, norm_r;
+	uint64_t              fh = 0, fpase = 0, flimp = 0, tick = 0;
+	const uint64_t        retraso = r() % 6;
+	g_d.ultimo_exec               = &norm_s;
+	const auto vacia = [&] {
+		norm.clear();
+		Normaliza(mem_p->c.t, norm, true);
+		Firmas(norm, firmas_b, fh, fpase, flimp);
+		mem_p->c.t.clear();
+	};
+	for (auto& tz: trozos) {
+		while (!tz.hecho.load(std::memory_order_acquire)) std::this_thread::yield();
+		for (auto& it: tz.items) {
+			std::lock_guard l(w.render);
+			if (it.corte) {
+				++res.cortes;
+				++res.motivos[static_cast<size_t>(it.motivo)];
+				SerialDraw(w, draws[it.elem], prim, imgs_b, heap_b);
+				vacia();
+				continue;
+			}
+			if (!it.seg.seg.draws) {
+				it.seg.seg.valla->Marcar(G::Libre);
+				if (it.seg.sec.tick != nullptr) it.seg.sec.tick->store(0, std::memory_order_release);
+				continue;
+			}
+			// Un build optimizado que termina justo entre la traduccion y la union (la carrera de FindGraphicsFast, B1): a
+			// veces, para un pipeline del segmento. La union tiene que promover (como la serie) y descartar.
+			if (r() % 32 == 0)
+				for (const auto& ef: it.seg.seg.efectos) {
+					if (ef.tipo != G::Efecto::Tipo::UsoPipeline) continue;
+					for (uint32_t i = 0; i < NPipe; ++i)
+						if (w.pipes[i].get() == ef.pipeline_obj && !w.opt[i]) {
+							w.opt[i] = NuevoHandle(i);
+							w.builds.fetch_add(1, std::memory_order_release);
+						}
+					break;
+				}
+			GK::Union u;
+			u.promueve = [&] { Promueve(w); };
+			u.transita = [&](const G::UsoImagen& x) {
+				auto& im = imgs_b[x.serial];
+				if (op.transita_si_cambia && im.layout == static_cast<vk::ImageLayout>(x.layout)) return;
+				im.Transit(static_cast<vk::ImageLayout>(x.layout), vk::AccessFlags2(static_cast<VkAccessFlags2>(x.acceso)), prim);
+			};
+			u.globales.v = {w.bda_gen.load(), w.bda_ptr.load(), IdFallo, IdLod};
+			if (op.sin_globales) u.globales = it.seg.seg.globales;
+			u.control_compara_handle = op.compara_handle;
+			u.control_sin_promover   = op.sin_promover;
+			norm_s.clear();
+			const bool ok = GK::Ejecuta(prim, pools, it.seg, tick + 1, u); // (REAL)
+			if (!ok) {
+				++res.descartes;
+				for (const size_t e: it.draws) {
+					SerialDraw(w, draws[e], prim, imgs_b, heap_b);
+					vacia();
+				}
+				continue;
+			}
+			++tick;
+			// R: la serie de estas draws desde aqui (estado tras las transiciones de la union), pase cerrado al empezar
+			{
+				auto             mem_r = std::make_unique<CbMem>();
+				CommandBuffer&   cr    = mem_r->Cb();
+				auto             imgs_r = imgs_b;
+				g_d.anillos[IdAnilloRender + 1] = &anillo_r;
+				Heap hr {&anillo_r, heap_r.cabeza, heap_r.pool, IdAnilloRender + 1};
+				for (const size_t e: it.draws) SerialDraw(w, draws[e], cr, imgs_r, hr);
+				cr.EndRendering();
+				for (size_t i = 0; i < mem_r->c.t.size(); i += 2 + mem_r->c.t[i + 1]) res.barreras_ref += mem_r->c.t[i] == BAR2;
+				norm_r.clear();
+				Normaliza(mem_r->c.t, norm_r, false); // (anillos por bytes: el de R tiene otro handle)
+			}
+			if (norm_s != norm_r) ++res.dif_seg;
+			vacia();
+			++res.segmentos;
+			res.compuestas += it.draws.size();
+			if (tick > retraso) completado.store(tick - retraso, std::memory_order_release);
+		}
+		tz.sec.Cerrar(); // (el trozo ya esta unido)
+	}
+	for (auto& t: th) t.join();
+	fin_rotacion.store(true, std::memory_order_release);
+	if (rot.joinable()) rot.join();
+	prim.EndRendering();
+	vacia();
+	if (firmas_a != firmas_b) {
+		++res.dif_firmas;
+		if (std::getenv("ENLACE_DBG") != nullptr) {
+			size_t k = 0;
+			while (k < firmas_a.size() && k < firmas_b.size() && firmas_a[k] == firmas_b[k]) ++k;
+			std::printf("  firmas: %zu/%zu, primera distinta %zu\n", firmas_a.size(), firmas_b.size(), k);
+		}
+	}
+	{
+		std::lock_guard l(w.render);
+		w.retirados->Recoge(Destruye);
+		res.retirados_al_final = w.retirados->size(); // (todas las secciones cerradas: 0)
+	}
+	res.bind_muerto = g_d.bind_muerto.exchange(0);
+	res.exec_muerto = g_d.exec_muerto.exchange(0);
+	g_d.ultimo_exec = nullptr;
+	g_d.anillos.clear();
+	g_w = nullptr;
+	// (memoria del doble entre casos: los hilos ya terminaron; los Lanes y Pools se destruyen al salir y no tocan esto)
+	{
+		std::lock_guard l(g_d.m);
+		g_d.sets.clear(), g_d.pool_sets.clear(), g_d.pool_cap.clear(), g_d.handle_obj.clear(), g_d.obj_pipe.clear();
+		g_d.obj_vivo.clear(), g_d.libres.clear(), g_d.cmds.clear();
+	}
+	return res;
+}
+
+void Imprime(const char* t, const Resultado& r, double s) {
+	std::printf("%s: draws %" PRIu64 ", en secundario %" PRIu64 " (%.1f %%), segmentos %" PRIu64 ", descartes %" PRIu64
+	            ", cortes %" PRIu64 ", operaciones de rotacion %" PRIu64 " [%.1f s]\n",
+	            t, r.draws, r.compuestas, r.draws ? 100.0 * r.compuestas / r.draws : 0.0, r.segmentos, r.descartes, r.cortes,
+	            r.rotaciones, s);
+	std::printf("  segmento S!=R %" PRIu64 ", barreras en R %" PRIu64 ", pipeline destruido grabado %" PRIu64
+	            ", ejecutado %" PRIu64 ", firmas de punta a punta distintas %" PRIu64 ", retirados sin destruir al final %" PRIu64
+	            "\n  cortes:",
+	            r.dif_seg, r.barreras_ref, r.bind_muerto, r.exec_muerto, r.dif_firmas, r.retirados_al_final);
+	for (size_t i = 1; i < r.motivos.size(); ++i)
+		if (r.motivos[i] != 0) std::printf(" [%s] %" PRIu64, Mt::Trad::Nombre(static_cast<Motivo>(i)), r.motivos[i]);
+	std::printf("\n");
+}
+
+Resultado Serie(uint64_t semilla, uint64_t total, bool varios, const Opciones& op) {
+	Resultado       acc;
+	std::mt19937_64 r(semilla);
+	for (uint64_t hechos = 0; hechos < total;) {
+		const size_t   n     = std::min<uint64_t>(total - hechos, 300 + r() % 2500);
+		const uint32_t hilos = varios ? 1 + static_cast<uint32_t>(r() % 8) : 1;
+		acc.Suma(Caso(r(), n, hilos, op));
+		hechos += n;
+	}
+	return acc;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+	InstalaDoble();
+	const uint64_t total    = argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 100000;
+	const uint32_t semillas = argc > 2 ? static_cast<uint32_t>(std::strtoul(argv[2], nullptr, 10)) : 3;
+	const uint64_t base     = argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 0xE1ACE;
+	const char     modo     = argc > 4 ? argv[4][0] : 't'; // t: todo, n: sin controles, c: solo controles
+	bool           ok       = true;
+	{ // KYTY_MT=0 (Retirados inactivo): destruye en el acto, sin marca EBR ni MinimoAbierto (lo mismo que antes de B1)
+		const uint64_t                      e0 = TexMt::g_epoca.load();
+		PipelineMt::Retirados<vk::Pipeline> r0(false);
+		std::vector<uint64_t>               destruidos;
+		const auto d = [&](vk::Pipeline p) { destruidos.push_back(Id(p)); };
+		r0.Retira(Hd<vk::Pipeline>(0x77), d);
+		r0.Retira(Hd<vk::Pipeline>(0x78), d);
+		r0.Recoge(d);
+		const bool igual = destruidos == std::vector<uint64_t> {0x77, 0x78} && r0.size() == 0 && TexMt::g_epoca.load() == e0;
+		std::printf("KYTY_MT=0: Retirados destruye en el acto, en orden, sin marcas: %s\n", igual ? "SI" : "NO");
+		ok = ok && igual;
+	}
+	if (modo != 'c')
+		for (uint32_t s = 0; s < semillas; ++s)
+			for (const bool varios: {false, true}) {
+				const auto t0 = std::chrono::steady_clock::now();
+				const auto r  = Serie(base + s * 7919, total, varios, {});
+				char       t[64];
+				std::snprintf(t, sizeof t, "semilla %u, N=%s", s, varios ? "1-8" : "1");
+				Imprime(t, r, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+				std::fflush(stdout);
+				if (r.Fallos() != 0 || r.compuestas == 0 || r.retirados_al_final != 0) ok = false;
+			}
+	struct C {
+		const char* nombre;
+		Opciones    op;
+	};
+	const C controles[] = {
+	    {"control: sin EBR (el handle se destruye al retirarlo)", {.sin_ebr = true}},
+	    {"control: la union compara el handle (ABA), sin EBR para que el valor se reutilice", {.sin_ebr = true, .compara_handle = true}},
+	    {"control: la union no promueve antes de comparar", {.sin_promover = true}},
+	    {"control: la union no mira los globales del BufferCache (tabla BDA)", {.sin_globales = true}},
+	    {"control: la union transita solo si cambia el layout", {.transita_si_cambia = true}}};
+	// (modo 'a': solo el control de TSan; se detecta con -fsanitize=thread, no por las comparaciones)
+	if (modo == 'a') {
+		Opciones o;
+		o.escribe_sin_atomico = true;
+		const auto r          = Serie(base + 23, total, true, o);
+		Imprime("control TSan: escritura del handle sin atomico (B1 original)", r, 0);
+		return 0;
+	}
+	if (modo != 'n')
+		for (const auto& c: controles) {
+			const auto t0 = std::chrono::steady_clock::now();
+			const auto r  = Serie(base + 17, std::max<uint64_t>(total * 3 / 5, 60000), true, c.op);
+			Imprime(c.nombre, r, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+			const bool det = r.Fallos() != 0;
+			std::printf("  -> %s\n", det ? "DETECTADO" : "NO DETECTADO");
+			std::fflush(stdout);
+			ok = ok && det;
+		}
+	std::printf("%s\n", ok ? "RESULTADO: OK" : "RESULTADO: FALLO");
+	return ok ? 0 : 1;
+}

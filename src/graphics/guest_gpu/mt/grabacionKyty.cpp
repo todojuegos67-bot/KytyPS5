@@ -67,24 +67,39 @@ void Dev::Escribe(uint32_t n, const vk::WriteDescriptorSet* w) {
 	device.updateDescriptorSets(n, w, 0, nullptr);
 }
 
-vk::Buffer Dev::AnilloHandle() const { return anillo->Handle(); }
+vk::Buffer Dev::AnilloHandle() const { return anillo_handle; }
 
-void Dev::AnilloFlush(uint64_t off, uint64_t tam) { anillo->Flush(off, tam); } // (vmaFlushAllocation: con su propio cerrojo)
+void Dev::AnilloFlush(uint64_t off, uint64_t tam) { // (vmaFlushAllocation: con su propio cerrojo)
+	if (anillo != nullptr) anillo->Flush(off, tam);
+}
 
 // ------------------------------------------------------------------------------------------------------ Hilo
+PiezasHilo Piezas(RenderContext& context, StreamBuffer& anillo) {
+	PiezasHilo p;
+	p.device        = context.GetGraphics().device;
+	p.nulo          = context.GetBufferCache().GetBuffer(NULL_BUFFER_ID).Handle();
+	p.anillo        = &anillo;
+	p.anillo_handle = anillo.Handle();
+	p.anillo_mem    = anillo.Mapped();
+	p.escrituras    = std::make_unique<DescriptorSetBuilderMt>(context);
+	return p;
+}
+
 Hilo::Hilo(RenderContext& context, MhSecondaries::Pools& pools, uint32_t indice, StreamBuffer& anillo, uint32_t num_pools)
-    : m_context(context), m_lane(pools.ForThread(indice)), m_dev {context.GetGraphics().device, &anillo},
-      m_g(m_dev, m_desc, m_anillo, m_vallas), m_escrituras(std::make_unique<DescriptorSetBuilderMt>(context)) {
+    : Hilo(Piezas(context, anillo), pools, indice, num_pools) {}
+
+Hilo::Hilo(PiezasHilo piezas, MhSecondaries::Pools& pools, uint32_t indice, uint32_t num_pools)
+    : m_lane(pools.ForThread(indice)), m_dev {piezas.device, piezas.anillo, piezas.anillo_handle},
+      m_g(m_dev, m_desc, m_anillo, m_vallas), m_escrituras(std::move(piezas.escrituras)) {
 	// M: todo lo que crea objetos Vulkan o lee la cache de buferes, aqui (hilo de render).
 	m_desc.Crea(m_dev, num_pools);
-	const auto mem = anillo.Mapped();
-	m_anillo.Configura(mem.data(), mem.size());
-	m_nulo = context.GetBufferCache().GetBuffer(NULL_BUFFER_ID).Handle();
+	m_anillo.Configura(piezas.anillo_mem.data(), piezas.anillo_mem.size());
+	m_nulo = piezas.nulo;
 }
 
 Hilo::~Hilo() = default; // (los pools: con el device; el dueno espera a la GPU antes, como con los Lanes)
 
-void Hilo::Abre(const TexMt::PlanLayouts* plan, uint64_t completado) {
+void Hilo::Abre(TexMt::PlanLayouts* plan, uint64_t completado) {
 	MhSecondaries::Inheritance herencia {}; // (inside_rendering = false: el pase va dentro del secundario)
 	const vk::CommandBuffer    cb = m_lane.Begin(herencia, completado);
 	m_g.Abre(cb, plan, completado);
@@ -127,6 +142,7 @@ bool Hilo::Escrituras(std::span<const PreparedBindings* const> prepared, DrawT& 
 	d.hay_push    = o.has_push_data;
 	d.push_etapas = o.push_stages;
 	d.push.assign(o.push_data.dwords.begin(), o.push_data.dwords.end());
+	d.globales.v = o.globales; // (M2)
 	return true;
 }
 
@@ -196,7 +212,10 @@ Motivo ConstruyeDrawT(const EntradaDraw& in, DrawT& out) {
 		st.width       = std::min(st.width, ext.width);
 		st.height      = std::min(st.height, ext.height);
 		st.num_layers  = std::min(st.num_layers, c.desc.view_info.layer_count);
-		out.usos.push_back({v.serial, v.layout, Grabacion::Rol::Adjunto});
+		// (I1) El acceso de la serie (AcquireRenderTargets: attachment_access de color).
+		out.usos.push_back({v.serial, v.layout, Grabacion::Rol::Adjunto,
+		                    static_cast<uint64_t>(static_cast<VkAccessFlags2>(vk::AccessFlagBits2::eColorAttachmentRead |
+		                                                                      vk::AccessFlagBits2::eColorAttachmentWrite))});
 	}
 	if (p.con_prof) {
 		const auto& d  = p.prof;
@@ -214,7 +233,11 @@ Motivo ConstruyeDrawT(const EntradaDraw& in, DrawT& out) {
 		st.width         = std::min(st.width, d.desc.info.extent.width);
 		st.height        = std::min(st.height, d.desc.info.extent.height);
 		st.num_layers    = std::min(st.num_layers, d.desc.view_info.layer_count);
-		out.usos.push_back({v.serial, v.layout, Grabacion::Rol::Adjunto});
+		// (I1) El acceso base de la serie (AcquireRenderTargets); el eShaderRead que la serie anade segun el estado actual
+		// de la imagen lo vuelve a decidir la M en `Union::transita` (estado real, como la serie).
+		out.usos.push_back({v.serial, v.layout, Grabacion::Rol::AdjuntoProf,
+		                    static_cast<uint64_t>(static_cast<VkAccessFlags2>(vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+		                                                                      vk::AccessFlagBits2::eDepthStencilAttachmentWrite))});
 		if (a.image_layout == vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT) out.feedback = vk::ImageAspectFlagBits::eDepth;
 	}
 	if (p.num_colores == 0 && !p.con_prof) {
@@ -226,8 +249,9 @@ Motivo ConstruyeDrawT(const EntradaDraw& in, DrawT& out) {
 	if (st.width == 0 || st.height == 0 || st.width == std::numeric_limits<uint32_t>::max() ||
 	    st.height == std::numeric_limits<uint32_t>::max())
 		return Motivo::GrabacionNoCubierta;
-	for (size_t i = n_dest; i < s.vistas.size(); ++i)
-		out.usos.push_back({s.vistas[i].serial, s.vistas[i].layout, Grabacion::Rol::Muestreo});
+	for (size_t i = n_dest; i < s.vistas.size(); ++i) // (CommitBindings: textura de lectura -> eShaderRead)
+		out.usos.push_back({s.vistas[i].serial, s.vistas[i].layout, Grabacion::Rol::Muestreo,
+		                    static_cast<uint64_t>(static_cast<VkAccessFlags2>(vk::AccessFlagBits2::eShaderRead))});
 	out.feedback_ext = in.graphics->attachment_feedback_loop_enabled;
 
 	// ---- Vertices (AcquireVertexBuffers con los aciertos: rangos enteros, FullyCommittedMt).
@@ -262,14 +286,15 @@ Motivo ConstruyeDrawT(const EntradaDraw& in, DrawT& out) {
 		out.ib_off  = h.offset;
 		out.ib_tipo = p.indices.tam == uint64_t {e.cuenta} * 4 ? vk::IndexType::eUint32 : vk::IndexType::eUint16;
 	}
-	// ---- Pipeline (FindGraphicsMt). El handle desalojado lo rehace BindPipelineHandle: es M (corte).
+	// ---- Pipeline (FindGraphicsMt). El handle desalojado lo rehace BindPipelineHandle: es M (corte). (B1) El par
+	// (handle, generacion) coherente (seqlock, pipelineMt.h), leido dentro de la Seccion del trozo: el handle no se
+	// destruye antes de cerrarla (EBR de RetiraPipelineMt); la union compara la generacion.
 	const PipelineCache::Pipeline* pipe = s.pipe;
 	if (pipe == nullptr) return Motivo::FalloPipeline;
-	const VkPipeline handle = std::atomic_ref<VkPipeline>(*reinterpret_cast<VkPipeline*>(
-	                                                          const_cast<vk::Pipeline*>(&pipe->pipeline)))
-	                              .load(std::memory_order_acquire);
-	if (handle == VK_NULL_HANDLE) return Motivo::GrabacionNoCubierta;
-	out.pipeline     = vk::Pipeline(handle);
+	PipelineMt::Lectura<VkPipeline> lect;
+	if (!LeePipelineMt(*pipe, lect) || lect.handle == VK_NULL_HANDLE) return Motivo::GrabacionNoCubierta;
+	out.pipeline     = vk::Pipeline(lect.handle);
+	out.pipeline_gen = lect.generacion;
 	out.pipeline_obj = pipe;
 	out.layout       = pipe->pipeline_layout;
 	out.set_layout   = pipe->descriptor_set_layout;
@@ -290,7 +315,16 @@ Motivo ConstruyeDrawT(const EntradaDraw& in, DrawT& out) {
 }
 
 // ------------------------------------------------------------------------------------------------------ Union
-bool Ejecuta(CommandBuffer& primario, MhSecondaries::Pools& pools, SegmentoKyty& s, uint64_t tick_entrega) {
+Grabacion::Globales GlobalesActuales(BufferCache& cache) {
+	Grabacion::Globales g;
+	g.v[0] = BufferCache::BdaTableGeneration();
+	g.v[1] = reinterpret_cast<uintptr_t>(cache.GetBdaPageTableBuffer());
+	g.v[2] = reinterpret_cast<uintptr_t>(cache.GetFaultBuffer());
+	g.v[3] = reinterpret_cast<uintptr_t>(cache.GetLodStatsBuffer());
+	return g;
+}
+
+bool Ejecuta(CommandBuffer& primario, MhSecondaries::Pools& pools, SegmentoKyty& s, uint64_t tick_entrega, const Union& u) {
 	auto& seg = s.seg;
 	if (!seg.draws) {
 		seg.valla->Marcar(Grabacion::Libre);
@@ -303,13 +337,25 @@ bool Ejecuta(CommandBuffer& primario, MhSecondaries::Pools& pools, SegmentoKyty&
 	};
 	if (Grabacion::ReabreConLimpieza(primario.IsRendering(), primario.CurrentRenderState(), seg.primer_pase)) return descarta();
 	if (PublicacionDinamicaActiva()) return descarta();
-	// Pipelines: primero se compara sin efectos (un pipeline desalojado o rehecho: descarte); luego, en orden, los efectos
-	// de BindPipelineHandle (notas de escena, last_flip) y de BeginRendering (FrameGen), como al grabar en serie.
-	for (const auto& ef: seg.efectos)
-		if (ef.tipo == Grabacion::Efecto::Tipo::UsoPipeline &&
-		    static_cast<const PipelineCache::Pipeline*>(ef.pipeline_obj)->pipeline != ef.pipeline)
+	// (M2) Los buferes globales que AppendNativeWrites leyo en T (tabla BDA crecida: otra generacion).
+	if (seg.hay_globales && !(seg.globales == u.globales)) return descarta();
+	// (B1) Pipelines: primero la promocion que haria la serie (FindGraphics con cerrojo -> PromoteOptimized); luego se
+	// compara la GENERACION apuntada en T con la de ahora (desalojado, rehecho o promovido: descarte; el valor del handle
+	// no sirve: ABA). Sin efectos hasta aqui. Luego, en orden, los efectos de BindPipelineHandle (notas de escena,
+	// last_flip) y de BeginRendering (FrameGen), como al grabar en serie.
+	if (u.promueve && !u.control_sin_promover) u.promueve();
+	for (const auto& ef: seg.efectos) {
+		if (ef.tipo != Grabacion::Efecto::Tipo::UsoPipeline) continue;
+		const auto& p = *static_cast<const PipelineCache::Pipeline*>(ef.pipeline_obj);
+		if (u.control_compara_handle ? p.pipeline != ef.pipeline : PipelineMt::Generacion(p.mt_generacion) != ef.generacion)
 			return descarta();
+	}
 	primario.EndRendering();
+	// (I1) Las transiciones de la serie para cada uso del segmento (PlanLayouts: layout + acceso), aunque el layout ya
+	// coincida: vkCmdExecuteCommands no sincroniza nada, y Transit pone la barrera por el cambio de acceso.
+	if (u.transita)
+		for (const auto& uso: seg.usos)
+			u.transita(uso);
 	for (const auto& ef: seg.efectos) {
 		if (ef.tipo == Grabacion::Efecto::Tipo::UsoPipeline)
 			(void)BindPipelineHandle(*static_cast<const PipelineCache::Pipeline*>(ef.pipeline_obj));

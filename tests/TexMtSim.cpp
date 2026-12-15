@@ -325,21 +325,22 @@ struct Backend {
 		return SIZE_MAX;
 	}
 	ResultadoVerifica Verificar(std::span<const Elem>, size_t, size_t, const Salida&) { return {0, true}; }
-	// M: union. Cada segmento: sus transiciones previas (efectos, en el primario) y su secundario. Comprueba que dentro de
-	// un segmento cada imagen tiene un solo layout (si no, haria falta una barrera dentro del secundario).
+	// M: union. Cada segmento: sus transiciones previas (efectos, en el primario) y su secundario. Dentro de un secundario
+	// no hay barreras: cada imagen esta, para TODAS sus draws, en el layout que dejo la transicion previa (el del primer uso
+	// en el segmento). La salida apunta ese layout EFECTIVO (lo que la GPU ve), no el pedido (revision M3): si el plan no
+	// corta un segundo layout de la misma imagen en el segmento, la salida difiere de la serie. (Y se cuenta aparte.)
 	void Unir(Salida&& out) {
-		for (size_t s = 0; s < out.segs.size(); ++s) {
-			const size_t desde = out.segs[s].desde, hasta = s + 1 < out.segs.size() ? out.segs[s + 1].desde : SIZE_MAX;
-			std::unordered_map<uint64_t, uint32_t> lay;
-			for (const auto& d: out.draws) {
-				if (d.elem < desde || d.elem >= hasta) continue;
-				auto [it, nuevo] = lay.try_emplace(d.vm.serial, d.vm.layout);
-				if (!nuevo && it->second != d.vm.layout) c->viol_layout.fetch_add(1, std::memory_order_relaxed);
-			}
-		}
+		size_t s = 0;
+		std::unordered_map<uint64_t, uint32_t> lay;
 		for (const auto& d: out.draws) {
+			while (s + 1 < out.segs.size() && d.elem >= out.segs[s + 1].desde) {
+				++s;
+				lay.clear();
+			}
+			auto [it, nuevo] = lay.try_emplace(d.vm.serial, d.vm.layout);
+			if (!nuevo && it->second != d.vm.layout) c->viol_layout.fetch_add(1, std::memory_order_relaxed);
 			Mira(*c, d.vm.vista);
-			salida->push_back(Cmd(d.elem, d.vm.serial, d.v, d.uso, d.vm.layout));
+			salida->push_back(Cmd(d.elem, d.vm.serial, d.v, d.uso, it->second));
 		}
 		out.sec.Cerrar(); // (el trozo ya esta unido: su seccion se cierra)
 		w->EraseRetired();
@@ -471,9 +472,9 @@ int main(int argc, char** argv) {
 			const Resultado r = Corre(0xC0117201ull, std::max<uint32_t>(casos / 4, 200), 4, 8, e);
 			std::string     t = std::string("control ") + NombreError(e);
 			Imprime(t.c_str(), r);
-			const bool detectado = (e == Error::SinEbr || e == Error::CierraAntes)   ? r.veneno > 0
-			                       : e == Error::NoComparaVista                       ? r.dif > 0
-			                                                                          : r.viol > 0;
+			// (M3) "sin plan de layouts" se detecta por una DIFERENCIA DE SALIDA (layout efectivo en el secundario), no por
+			// el contador de layouts mezclados.
+			const bool detectado = (e == Error::SinEbr || e == Error::CierraAntes) ? r.veneno > 0 : r.dif > 0;
 			std::printf("  -> %s\n", detectado ? "DETECTADO" : "NO DETECTADO");
 			ok &= detectado;
 		}

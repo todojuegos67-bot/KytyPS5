@@ -582,12 +582,12 @@ static ResolvedDynamicState ResolveGraphicsDynamicParams(const Buffer& buffer, b
 	}
 	float line_width = ctx.GetLineWidth();
 	if (line_width != 1.0f) {
-		static bool logged = false;
-		if (!logged) {
+		// (mt, revision M1) Tambien la llama un traductor (ResuelveDinamicoMt): bandera atomica, el aviso una sola vez.
+		static std::atomic<bool> logged {false};
+		if (!logged.exchange(true, std::memory_order_relaxed)) {
 			LOGF("Render: temporary: clamping Vulkan line width %f to 1.0 because wideLines is "
 			     "not enabled\n",
 			     line_width);
-			logged = true;
 		}
 		line_width = 1.0f;
 	}

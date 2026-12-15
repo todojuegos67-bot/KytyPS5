@@ -15,9 +15,14 @@
 // (efectos + secundarios + draws cortadas en serie) que en la ruta serial entera; mismos layouts finales; misma secuencia
 // de ganchos de inicio de pase. Al completar la GPU cada entrega, el secundario se vuelve a normalizar: el anillo y los
 // sets en vuelo no pueden haber cambiado (ni pools reiniciados).
+// (revision I1) El plan de layouts lleva rol y acceso; la union transita cada uso con layout + acceso (como
+// GrabacionKyty::Ejecuta con Union::transita), aunque el layout coincida. El modelo de GPU apunta los RIESGOS (una draw
+// que muestrea una vista escrita sin una barrera de su imagen despues): la lista tiene que ser la de la serie. Las
+// imagenes de color con `general` se muestrean en GENERAL (force_general), el mismo layout que como adjunto.
 // Controles (error metido a proposito; todos deben detectarse): una barrera grabada en el secundario; el set de otra
-// draw ligado; el anillo compartido entre hilos; (extra) sin la regla de peligros; (extra) sin la regla de limpieza de
-// la union.
+// draw ligado; el anillo compartido entre hilos; (extra) sin las reglas de peligros ni de rol/acceso; (extra) sin la
+// regla de limpieza de la union; (extra) seguir un pase con limpieza; (I1) la union transita solo si cambia el layout
+// (escritura en un segmento y muestreo en el siguiente sin barrera).
 //   g++ -std=c++20 -O2 -pthread -DFMT_HEADER_ONLY -DKYTY_PLATFORM_LINUX -I src -I <gen> -I <3rd>/fmt/include
 //       -I <3rd>/Vulkan-Headers/include tests/GrabacionMtSim.cpp -o /tmp/grabsim && /tmp/grabsim 1000000 3
 #include "graphics/guest_gpu/mt/grabacion.h"
@@ -296,6 +301,12 @@ struct FakeCmd {
 	void pipelineBarrier(const A&...) const { Rec(BAR, {}); }
 	template <class... A>
 	void pipelineBarrier2(const A&...) const { Rec(BAR2, {}); }
+	// (revision I1) La barrera de Image::Transit: con las imagenes que cubre (el modelo de GPU mira la sincronizacion).
+	void pipelineBarrier2(const vk::DependencyInfo& d) const {
+		const auto at = Abre(BAR2);
+		for (uint32_t i = 0; i < d.imageMemoryBarrierCount; ++i) t->push_back(Id(d.pImageMemoryBarriers[i].image));
+		Cierra(at);
+	}
 };
 
 // Normaliza una traza: sets -> contenido; infos de bufer en un anillo -> bytes. `vivo`: false si algun set ya no existe.
@@ -612,10 +623,15 @@ struct Image {
 	vk::ImageLayout  layout = vk::ImageLayout::eUndefined;
 	vk::AccessFlags2 access {};
 	bool             depth = false;
+	uint64_t         vista = 0; // (el doble: la barrera de imagen lleva su VkImage = su vista)
 	void Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access, const CommandBuffer& scheduler) {
 		if (layout == destination_layout && access == destination_access) return;
 		scheduler.EndRendering();
+		vk::ImageMemoryBarrier2 barrier {}; // (GetBarriers: una barrera de ESTA imagen)
+		barrier.image = Hd<vk::Image>(vista);
 		vk::DependencyInfo dependency {};
+		dependency.imageMemoryBarrierCount = 1;
+		dependency.pImageMemoryBarriers    = &barrier;
 		scheduler.Handle().pipelineBarrier2(dependency);
 		layout = destination_layout;
 		access = destination_access;
@@ -738,7 +754,11 @@ vk::ImageLayout LayoutColor(const Mundo& w, uint32_t img) {
 	return w.general[img] ? vk::ImageLayout::eGeneral : vk::ImageLayout::eColorAttachmentOptimal;
 }
 bool EsProf(uint32_t img) { return img > NColor; }
-vk::ImageLayout LayoutMuestreo(uint32_t img) {
+// (revision I1) Una imagen de color con force_general (aqui: las de `general`) se muestrea en GENERAL, el MISMO layout que
+// como adjunto (descriptors.cpp: force_general && !IsDepth -> Transit(GENERAL, eShaderRead)): adjunto escrito en un
+// segmento y muestreado en el siguiente con el mismo layout; la serie pone la barrera por el cambio de acceso.
+vk::ImageLayout LayoutMuestreo(const Mundo& w, uint32_t img) {
+	if (!EsProf(img) && w.general[img]) return vk::ImageLayout::eGeneral;
 	return EsProf(img) ? vk::ImageLayout::eDepthStencilReadOnlyOptimal : vk::ImageLayout::eShaderReadOnlyOptimal;
 }
 constexpr vk::AccessFlags2 AccColor = vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite;
@@ -941,6 +961,8 @@ void SerialDraw(const Mundo& w, const DrawS& d, Serial::CommandBuffer& buffer, s
 		if (is_target) {
 			const auto layout = image.layout; // attachment_layout
 			image.Transit(layout, (EsProf(d.tex[i]) ? AccProf : AccColor) | vk::AccessFlagBits2::eShaderRead, buffer);
+		} else if (w.general[d.tex[i]] && !EsProf(d.tex[i])) { // (force_general && !IsDepth)
+			image.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead, buffer);
 		} else {
 			image.Transit(EsProf(d.tex[i]) ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
 			                               : vk::ImageLayout::eShaderReadOnlyOptimal,
@@ -1054,7 +1076,7 @@ void ATiempoT(const Mundo& w, const DrawS& d, DrawT& t) {
 				if (e.clase == 2) {
 					x.w.descriptorType = vk::DescriptorType::eSampledImage;
 					const uint32_t img = d.tex[e.ref[k]];
-					t.imagenes.push_back({nullptr, Hd<vk::ImageView>(IdVista0 + img), LayoutMuestreo(img)});
+					t.imagenes.push_back({nullptr, Hd<vk::ImageView>(IdVista0 + img), LayoutMuestreo(w, img)});
 				} else {
 					x.w.descriptorType = vk::DescriptorType::eSampler;
 					t.imagenes.push_back({Hd<vk::Sampler>(IdSampler0 + e.ref[k]), nullptr, vk::ImageLayout::eUndefined});
@@ -1085,11 +1107,16 @@ void ATiempoT(const Mundo& w, const DrawS& d, DrawT& t) {
 	t.em.indexada = d.em.indexed, t.em.cuenta = d.dc.index_count, t.em.instancias = d.dc.instance_count;
 	t.em.vertex_offset = d.em.vertex_offset, t.em.first_vertex = d.em.first_vertex, t.em.first_instance = d.em.first_instance;
 	t.em.buffers_num = d.buffers_num;
+	// (I1) rol y acceso de cada uso: los de la serie (AcquireRenderTargets / CommitBindings).
+	const auto acc = [](vk::AccessFlags2 a) { return static_cast<uint64_t>(static_cast<VkAccessFlags2>(a)); };
 	for (uint32_t i = 0; i < d.pase.num_color_attachments; ++i)
-		t.usos.push_back({d.col_img[i], static_cast<uint32_t>(d.pase.color_attachments[i].image_layout), G::Rol::Adjunto});
+		t.usos.push_back({d.col_img[i], static_cast<uint32_t>(d.pase.color_attachments[i].image_layout), G::Rol::Adjunto,
+		                  acc(AccColor)});
 	if (d.prof_img != 0)
-		t.usos.push_back({d.prof_img, static_cast<uint32_t>(d.pase.depth_stencil_attachment.image_layout), G::Rol::Adjunto});
-	for (const uint32_t img: d.tex) t.usos.push_back({img, static_cast<uint32_t>(LayoutMuestreo(img)), G::Rol::Muestreo});
+		t.usos.push_back({d.prof_img, static_cast<uint32_t>(d.pase.depth_stencil_attachment.image_layout),
+		                  G::Rol::AdjuntoProf, acc(AccProf)});
+	for (const uint32_t img: d.tex)
+		t.usos.push_back({img, static_cast<uint32_t>(LayoutMuestreo(w, img)), G::Rol::Muestreo, acc(AccMuestreo)});
 }
 
 // ---------------------------------------------------------------------------------- modelo de GPU (contenido)
@@ -1099,6 +1126,12 @@ struct Gpu {
 	uint64_t                               ligado = 0; // lo ligado desde la ultima draw
 	uint64_t                               draws  = 0;
 	std::vector<uint64_t>*                 registro = nullptr; // (depuracion: firma+pase de cada draw)
+	// (revision I1) Sincronizacion: vistas escritas (adjunto que guarda, o limpiado) sin una barrera de su imagen despues.
+	// Una draw que muestrea una de ellas es un riesgo (lectura tras escritura sin barrera). Se apunta (draw, vista): la
+	// lista tiene que ser la misma que la de la serie entera.
+	std::unordered_map<uint64_t, bool>     sucio;
+	std::vector<uint64_t>                  pase_escribe;
+	std::vector<std::pair<uint64_t, uint64_t>> riesgos;
 	void Ejecuta(const std::vector<uint64_t>& n) {
 		// (formato normalizado: op, args..., 0xFFFF0000|op)
 		size_t i = 0;
@@ -1110,6 +1143,7 @@ struct Gpu {
 			const size_t    na = j - i - 1;
 			if (op == BR) {
 				pase.clear();
+				pase_escribe.clear();
 				// flags, area, capas, viewmask, ncol, [adj: 1, vista, layout, resolve, load, store, clear]...
 				size_t k = 5;
 				const uint64_t ncol = a[4];
@@ -1118,18 +1152,26 @@ struct Gpu {
 						++k;
 						continue;
 					}
-					const uint64_t vista = a[k + 1], load = a[k + 4], clear = a[k + 6];
-					if (load == static_cast<uint64_t>(vk::AttachmentLoadOp::eClear)) contenido[vista] = Mezcla(clear, c >= ncol ? c : 99);
+					const uint64_t vista = a[k + 1], load = a[k + 4], store = a[k + 5], clear = a[k + 6];
+					if (load == static_cast<uint64_t>(vk::AttachmentLoadOp::eClear)) {
+						contenido[vista] = Mezcla(clear, c >= ncol ? c : 99);
+						sucio[vista]     = true;
+					}
 					if (std::find(pase.begin(), pase.end(), vista) == pase.end()) pase.push_back(vista);
+					if (store == static_cast<uint64_t>(vk::AttachmentStoreOp::eStore)) pase_escribe.push_back(vista);
 					k += 7;
 				}
 			} else if (op == ER) {
 				pase.clear();
+				pase_escribe.clear();
 			} else if (op == DR || op == DI) {
 				uint64_t firma = Mezcla(ligado, Fnv(a, na * 8));
 				// lo que muestrea: las vistas de las imagenes de los descriptores (en `ligado` ya va su identidad)
 				for (const uint64_t v: muestreo) firma = Mezcla(firma, contenido[v]);
+				for (const uint64_t v: muestreo)
+					if (sucio[v]) riesgos.emplace_back(draws, v);
 				for (const uint64_t v: pase) contenido[v] = Mezcla(contenido[v], firma);
+				for (const uint64_t v: pase_escribe) sucio[v] = true;
 				if (registro != nullptr) {
 					uint64_t pc = firma;
 					for (const uint64_t v: pase) pc = Mezcla(pc, Mezcla(v, contenido[v]));
@@ -1138,8 +1180,11 @@ struct Gpu {
 				ligado = 0;
 				muestreo.clear();
 				++draws;
-			} else if (op == BAR || op == BAR2) {
-				// (sin efecto en el contenido)
+			} else if (op == BAR) {
+				sucio.clear(); // (barrera de memoria entera)
+			} else if (op == BAR2) {
+				if (na == 0) sucio.clear();
+				for (size_t k = 0; k < na; ++k) sucio[a[k]] = false; // (barrera de esas imagenes)
 			} else {
 				ligado = Mezcla(ligado, Fnv(a, na * 8) ^ op);
 				if (op == PDS || op == BDS) Muestreo(a, na);
@@ -1166,6 +1211,8 @@ struct Gpu {
 struct Opciones {
 	bool control_barrera = false, control_set = false, control_anillo = false, control_peligros = false,
 	     control_limpieza = false, control_pase_limpieza = false;
+	bool control_transita_si_cambia = false; // (I1) la union transita solo si cambia el layout (sin acceso)
+	bool control_sin_acceso         = false; // (I1) el grabador no mira rol/acceso del plan
 };
 
 struct Item {
@@ -1175,6 +1222,7 @@ struct Item {
 	G::Segmento          seg;
 	Traza                traza;
 	std::vector<size_t>  draws; // elementos grabados en el segmento
+	TexMt::PlanLayouts   plan;  // (I1) el plan del segmento al cerrarlo (layout + rol + acceso por imagen)
 };
 struct Trozo {
 	size_t                  a = 0, b = 0;
@@ -1194,7 +1242,7 @@ struct Hilo {
 struct Resultado {
 	uint64_t draws = 0, compuestas = 0, segmentos = 0, cortes = 0, descartes_limpieza = 0, reanudaciones = 0;
 	uint64_t dif_segmento = 0, barreras_ref = 0, barreras_sec = 0, dif_gpu = 0, dif_layouts = 0, dif_ganchos = 0;
-	uint64_t en_vuelo_cambiado = 0, sets_muertos = 0;
+	uint64_t en_vuelo_cambiado = 0, sets_muertos = 0, dif_riesgos = 0, riesgos = 0, plan_distinto = 0;
 	std::array<uint64_t, static_cast<size_t>(Motivo::Num)> motivos {};
 	void Suma(const Resultado& o) {
 		draws += o.draws, compuestas += o.compuestas, segmentos += o.segmentos, cortes += o.cortes;
@@ -1202,11 +1250,12 @@ struct Resultado {
 		dif_segmento += o.dif_segmento, barreras_ref += o.barreras_ref, barreras_sec += o.barreras_sec;
 		dif_gpu += o.dif_gpu, dif_layouts += o.dif_layouts, dif_ganchos += o.dif_ganchos;
 		en_vuelo_cambiado += o.en_vuelo_cambiado, sets_muertos += o.sets_muertos;
+		dif_riesgos += o.dif_riesgos, riesgos += o.riesgos, plan_distinto += o.plan_distinto;
 		for (size_t i = 0; i < motivos.size(); ++i) motivos[i] += o.motivos[i];
 	}
 	[[nodiscard]] uint64_t Fallos() const {
 		return dif_segmento + barreras_ref + barreras_sec + dif_gpu + dif_layouts + dif_ganchos + en_vuelo_cambiado +
-		       sets_muertos;
+		       sets_muertos + dif_riesgos + plan_distinto;
 	}
 };
 
@@ -1243,6 +1292,7 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 	gpu_a.registro = &reg_a;
 	std::vector<RenderState> ganchos_a, ganchos_b;
 	std::vector<Serial::Image> imgs_a(NImg + 1);
+	for (uint32_t i = 0; i <= NImg; ++i) imgs_a[i].vista = IdVista0 + i;
 	{
 		Traza                 t;
 		std::vector<uint64_t> norm;
@@ -1287,6 +1337,7 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 		x.g->control_set_anterior = op.control_set;
 		x.g->control_sin_peligros = op.control_peligros;
 		x.g->control_sin_pase_limpieza = op.control_pase_limpieza;
+		x.g->control_sin_acceso        = op.control_sin_acceso;
 	}
 	// trozos
 	std::deque<Trozo> trozos;
@@ -1315,7 +1366,8 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
                 x.g->Abre(FakeCmd {&cur.traza}, &plan, completado.load(std::memory_order_acquire));
             };
             auto cierra = [&] {
-                cur.seg = x.g->Cierra();
+                cur.seg  = x.g->Cierra();
+                cur.plan = plan;
                 tz.items.push_back(std::move(cur));
             };
             abre();
@@ -1363,6 +1415,7 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 	Gpu        gpu_b;
 	gpu_b.registro = &reg_b;
 	std::vector<Serial::Image> imgs_b(NImg + 1);
+	for (uint32_t i = 0; i <= NImg; ++i) imgs_b[i].vista = IdVista0 + i;
 	Traza                      tp;
 	Serial::CommandBuffer      prim {FakeCmd {&tp}, false, {}, &ganchos_b};
 	std::vector<uint64_t>      norm, norm_r;
@@ -1421,11 +1474,15 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 				for (const size_t e: it.draws) serial_b(e);
 				continue;
 			}
-			// efectos previos: transiciones de los usos (con el acceso de su rol), en el primario
+			// efectos previos (I1): el Transit de la serie para CADA uso del segmento (layout + acceso del plan), aunque el
+			// layout ya coincida (= GrabacionKyty::Ejecuta con Union::transita). El plan del segmento lo lleva: se comprueba.
 			for (const auto& u: it.seg.usos) {
-				const vk::AccessFlags2 acc =
-				    u.rol == G::Rol::Muestreo ? AccMuestreo : (EsProf(static_cast<uint32_t>(u.serial)) ? AccProf : AccColor);
-				imgs_b[u.serial].Transit(static_cast<vk::ImageLayout>(u.layout), acc, prim);
+				const auto* e = it.plan.Busca(u.serial);
+				if (e == nullptr || e->layout != u.layout || e->rol != static_cast<uint32_t>(u.rol) || e->acceso != u.acceso)
+					++res.plan_distinto;
+				auto& img = imgs_b[u.serial];
+				if (op.control_transita_si_cambia && img.layout == static_cast<vk::ImageLayout>(u.layout)) continue;
+				img.Transit(static_cast<vk::ImageLayout>(u.layout), vk::AccessFlags2(static_cast<VkAccessFlags2>(u.acceso)), prim);
 			}
 			// referencia R: la ruta serial de estas draws desde aqui, pase cerrado al empezar y al acabar
 			{
@@ -1485,6 +1542,9 @@ Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones&
 	for (uint32_t i = 1; i <= NImg; ++i)
 		if (imgs_a[i].layout != imgs_b[i].layout) ++res.dif_layouts;
 	if (Colapsa(ganchos_a) != Colapsa(ganchos_b)) ++res.dif_ganchos;
+	// (I1) sincronizacion: los mismos riesgos (lectura tras escritura sin barrera) que la serie entera
+	if (gpu_a.riesgos != gpu_b.riesgos) ++res.dif_riesgos;
+	res.riesgos += gpu_b.riesgos.size();
 	// limpieza del almacen (sets de los hilos)
 	for (auto& x: hs)
 		for (auto& p: x->dev.pools)
@@ -1500,9 +1560,10 @@ void Imprime(const char* titulo, const Resultado& r, double s) {
 	            r.descartes_limpieza, r.reanudaciones, s);
 	std::printf("  diferencias segmento %" PRIu64 ", barreras en la referencia %" PRIu64 ", barreras en secundarios %" PRIu64
 	            ", GPU %" PRIu64 ", layouts %" PRIu64 ", ganchos %" PRIu64 ", en vuelo cambiado %" PRIu64
-	            ", sets liberados en vuelo %" PRIu64 "\n",
+	            ", sets liberados en vuelo %" PRIu64 ", sincronizacion distinta %" PRIu64 " (riesgos %" PRIu64
+	            "), plan sin rol/acceso %" PRIu64 "\n",
 	            r.dif_segmento, r.barreras_ref, r.barreras_sec, r.dif_gpu, r.dif_layouts, r.dif_ganchos,
-	            r.en_vuelo_cambiado, r.sets_muertos);
+	            r.en_vuelo_cambiado, r.sets_muertos, r.dif_riesgos, r.riesgos, r.plan_distinto);
 	std::printf("  cortes:");
 	for (size_t i = 0; i < r.motivos.size(); ++i)
 		if (r.motivos[i] != 0) std::printf(" [%s] %" PRIu64, Mt::Trad::Nombre(static_cast<Motivo>(i)), r.motivos[i]);
@@ -1557,9 +1618,14 @@ int main(int argc, char** argv) {
 	const C controles[] = {{"control: barrera grabada en el secundario", {.control_barrera = true}},
 	                       {"control: set de descriptores de otra draw", {.control_set = true}},
 	                       {"control: anillo compartido entre hilos", {.control_anillo = true}},
-	                       {"control (extra): sin la regla de peligros de barrera", {.control_peligros = true}},
+	                       // (I1: la regla de peligros y la de rol/acceso del plan cubren lo mismo por separado; el control
+	                       // las quita las dos.)
+	                       {"control (extra): sin las reglas de peligros de barrera ni de rol/acceso",
+	                        {.control_peligros = true, .control_sin_acceso = true}},
 	                       {"control (extra): sin la regla de limpieza de la union", {.control_limpieza = true}},
-	                       {"control (extra): seguir un pase con limpieza en el segmento", {.control_pase_limpieza = true}}};
+	                       {"control (extra): seguir un pase con limpieza en el segmento", {.control_pase_limpieza = true}},
+	                       {"control (I1): union que transita solo si cambia el layout (escritura -> muestreo sin barrera)",
+	                        {.control_transita_si_cambia = true}}};
 	const uint64_t tc = std::max<uint64_t>(total / 10, 20000);
 	const bool     sin_controles = argc > 4 && argv[4][0] == 'n';
 	for (const auto& c: controles) {
