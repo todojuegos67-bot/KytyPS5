@@ -1691,6 +1691,11 @@ bool RenderExecutor::ResolveBindlessKey(BindlessTable::Heap& heap, uint32_t key)
 	ShaderRecompiler::IR::DescriptorValue value {};
 	value.dword_count  = 8u;
 	const auto address = heap.base + heap.table_offset + static_cast<uint64_t>(key) * 32u;
+	// KYTY_BINDLESS_STATS: el T# con que estaba asentada la clave (0 = primera vez, por peticion
+	// de un dibujo; otro = el juego reescribio una clave ya asentada).
+	const uint32_t prev_word0 = heap.descriptors[key][0];
+	const uint64_t prev_base =
+	    ((uint64_t {heap.descriptors[key][0]} | (uint64_t {heap.descriptors[key][1]} << 32u)) & 0xFFFFFFFFFFull) << 8u;
 	heap.settled[key]  = 1;
 	heap.stale[key]    = 0;
 	if (heap.value) {
@@ -1721,13 +1726,16 @@ bool RenderExecutor::ResolveBindlessKey(BindlessTable::Heap& heap, uint32_t key)
 				BindlessFmtStat(0, descriptor);
 				std::fprintf(stderr,
 				             "[bindless-notfloat] key=%u binding=%u format=%u type=%u %ux%u "
-				             "resource_numeric=%u base=0x%llx\n",
+				             "resource_numeric=%u base=0x%llx heap=0x%llx+0x%x value=%u prev_w0=0x%08x "
+				             "prev_base=0x%llx\n",
 				             key, heap.binding, static_cast<uint32_t>(descriptor.Format()),
 				             static_cast<uint32_t>(descriptor.Type()),
 				             static_cast<uint32_t>(descriptor.Width5()) + 1u,
 				             static_cast<uint32_t>(descriptor.Height5()) + 1u,
 				             static_cast<uint32_t>(heap.resource.numeric_class),
-				             static_cast<unsigned long long>(descriptor.Base40()));
+				             static_cast<unsigned long long>(descriptor.Base40()),
+				             static_cast<unsigned long long>(heap.base), heap.table_offset,
+				             heap.value ? 1u : 0u, prev_word0, static_cast<unsigned long long>(prev_base));
 			} else {
 				BindlessStat(StatBadType);
 				BindlessFmtStat(1, descriptor);
