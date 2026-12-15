@@ -1,9 +1,9 @@
+#include "graphics/host_gpu/vulkanCommon.h" // primero: define VULKAN_HPP_DISPATCH_LOADER_DYNAMIC antes de vulkan.hpp
 #include "graphics/host_gpu/renderer/gpuProfile.h"
 
 #include "graphics/host_gpu/renderer/barrierStats.h"
 #include "graphics/host_gpu/renderer/gpuProfileCore.h"
 #include "graphics/host_gpu/renderer/passCost.h"
-#include "graphics/host_gpu/vulkanCommon.h"
 
 #include <algorithm>
 #include <chrono>
