@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/barrierSink.h"
+#include "graphics/host_gpu/renderer/barrierSkip.h"
 #include "common/fpsLog.h"
 
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -26,6 +27,7 @@ struct CommandState {
 	uint32_t instances = 0; // rendering instances begun since the epoch's full barrier
 	bool     khr_begin = false;
 	VkMemoryBarrier2 barrier {};
+	BarrierSkip::LayerState skip; // KYTY_BARRIER_SKIP (barrierSkipCore.h)
 	VkRenderingInfo  info {};
 	std::array<VkRenderingAttachmentInfo, MaxColors> colors {};
 	VkRenderingAttachmentInfo depth {};
@@ -108,6 +110,7 @@ void Barrier2(VkCommandBuffer command, const VkDependencyInfo* info) {
 }
 
 void NoteFull(CommandState& s) {
+	s.skip.Full();
 	s.epoch     = true;
 	s.instances = 0;
 }
@@ -119,6 +122,7 @@ void RecordPending(VkCommandBuffer command, CommandState& s) {
 	dependency.pMemoryBarriers    = &s.barrier;
 	Barrier2(command, &dependency);
 	s.pending = false;
+	s.skip.pending = false;
 	s.barrier = {};
 	NoteFull(s);
 }
@@ -285,10 +289,23 @@ void PipelineBarrier2(VkCommandBuffer command, const VkDependencyInfo* info, boo
 	auto&      s     = State(command);
 	const bool guest = t_command_guest;
 	t_command_guest  = false;
+	const auto flush_mark = BarrierSkip::TakeCommandFlush();
 	const bool memory_only = info->memoryBarrierCount == 1 && info->bufferMemoryBarrierCount == 0 &&
 	                         info->imageMemoryBarrierCount == 0 && info->pNext == nullptr &&
 	                         info->pMemoryBarriers[0].pNext == nullptr;
-	if (guest && memory_only) {
+	if (guest && memory_only && flush_mark.tag != 0 && !s.rendering && IsFull(info->pMemoryBarriers[0])) {
+		// KYTY_BARRIER_SKIP: a guest CS_PARTIAL_FLUSH outside rendering; held when only this renderer
+		// thread's judged dispatches ran since the last full barrier (barrierSkipCore.h, LayerState).
+		const bool was_pending = s.pending && s.skip.pending;
+		if ((!s.pending || s.skip.pending) && s.skip.HoldFlush(flush_mark.tag, flush_mark.seq, false)) {
+			if (was_pending) BarrierSkip::NoteSkipped(); // the held one is covered by this one
+			MergePending(s, info->pMemoryBarriers[0]);
+			BarrierSkip::NoteHeld(true);
+			return;
+		}
+		BarrierSkip::NoteHeld(false);
+	}
+	if (guest && memory_only && (flush_mark.tag == 0 || s.rendering)) {
 		g_guest.fetch_add(1, std::memory_order_relaxed);
 		if (!s.rendering) {
 			g_guest_outside.fetch_add(1, std::memory_order_relaxed);
@@ -360,6 +377,21 @@ struct Hook<Id, K, R(VKAPI_PTR*)(VkCommandBuffer, A...)> {
 		auto&      s    = State(command);
 		const bool safe = K == Kind::Draw && t_command_draw_safe;
 		t_command_draw_safe = false;
+		// KYTY_BARRIER_SKIP: direct dispatches carry the renderer's verdict; timestamps and query
+		// resets touch no memory.
+		constexpr bool direct_dispatch = Id == 40 || Id == 42;
+		constexpr bool no_memory       = Id == 23 || Id == 24 || Id == 25 || Id == 53;
+		const auto     mark = direct_dispatch ? BarrierSkip::TakeCommandDispatch() : BarrierSkip::Mark {};
+		if (s.pending && s.skip.pending && !s.rendering) {
+			if (no_memory) {
+				return original(command, args...);
+			}
+			if (!s.skip.BeforeAction(mark.tag, mark.seq, mark.independent)) {
+				BarrierSkip::NotePassed();
+				s.skip.AfterAction(mark.tag);
+				return original(command, args...);
+			}
+		}
 		if (K == Kind::Draw) {
 			(safe ? g_draws_safe : g_draws_unsafe).fetch_add(1, std::memory_order_relaxed);
 		}
@@ -375,6 +407,7 @@ struct Hook<Id, K, R(VKAPI_PTR*)(VkCommandBuffer, A...)> {
 		if (!safe) {
 			s.epoch = false;
 		}
+		if (!no_memory) s.skip.AfterAction(mark.tag);
 		return original(command, args...);
 	}
 	static void Install(Fn& slot) {
@@ -409,7 +442,7 @@ void SetCommandGuestBarrier(bool guest) noexcept {
 }
 
 void InstallBarrierSink() {
-	if (!BarrierSinkEnabled()) {
+	if (!BarrierSinkEnabled() && !BarrierSkip::Enabled()) {
 		return;
 	}
 	auto& d = VULKAN_HPP_DEFAULT_DISPATCHER;

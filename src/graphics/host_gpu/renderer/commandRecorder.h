@@ -3,6 +3,7 @@
 
 #include "common/assert.h"
 #include "graphics/host_gpu/renderer/barrierSink.h"
+#include "graphics/host_gpu/renderer/barrierSkip.h"
 #include "graphics/host_gpu/renderer/barrierStats.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/gpuTiming.h"
@@ -133,8 +134,13 @@ public:
 		});
 	}
 	void dispatch(uint32_t x, uint32_t y, uint32_t z, std::source_location site = std::source_location::current()) const {
+		const BarrierSkip::Mark mark = BarrierSkip::TakeNextDispatch(); // KYTY_BARRIER_SKIP
 		InternalWork(GpuTiming::WorkDispatch, GpuTiming::GapDispatch, uint64_t {x} * y * z, site, [&] {
-			Run([=](vk::CommandBuffer command) { command.dispatch(x, y, z); });
+			Run([=](vk::CommandBuffer command) {
+				BarrierSkip::SetCommandDispatch(mark);
+				command.dispatch(x, y, z);
+				BarrierSkip::SetCommandDispatch({});
+			});
 		});
 	}
 	// v440 M3: a callable split's launch (KYTY_RT_CALLABLES); the regions are copied.
@@ -306,7 +312,8 @@ public:
 	// The guest's own barrier (CommandProcessor::EmitGlobalBarrier): with KYTY_BARRIER_SINK it may be
 	// requested inside rendering and stay pending (barrierSink.h).
 	void guestPipelineBarrier2(const vk::DependencyInfo& dependency,
-	                           std::source_location site = std::source_location::current()) const {
+	                           std::source_location site = std::source_location::current(),
+	                           BarrierSkip::Mark flush_mark = {}) const {
 		GpuTiming::Note(GpuTiming::GapGuestBarrier);
 		BarrierReason::NoteSite(site, BarrierReason::SiteGuestBarrier); // KYTY_BARRIER_REASON_STATS
 		EXIT_IF(dependency.pNext != nullptr || dependency.memoryBarrierCount != 1 ||
@@ -318,7 +325,9 @@ public:
 			copy.pMemoryBarriers    = &barrier;
 			SetBarrierSite(&site);
 			SetCommandGuestBarrier(true);
+			BarrierSkip::SetCommandFlush(flush_mark); // KYTY_BARRIER_SKIP: a skippable CS_PARTIAL_FLUSH
 			command.pipelineBarrier2(copy);
+			BarrierSkip::SetCommandFlush({});
 			SetCommandGuestBarrier(false);
 			SetBarrierSite(nullptr);
 		});
