@@ -48,6 +48,9 @@ void RegisterModule(vk::ShaderModule module, std::span<const uint32_t> spirv, bo
 // The SPIR-V store's directory (set once at startup, before any module is registered).
 void SetSpirvStore(const std::filesystem::path& directory);
 [[nodiscard]] bool             FindModuleHash(vk::ShaderModule module, Hash128& hash);
+// The SPIR-V of a registered module, from the SPIR-V store (its queue or its file). False when
+// the store is off or never got it. Used only after a driver failed to compile the module.
+[[nodiscard]] bool             FindModuleSpirv(vk::ShaderModule module, std::vector<uint32_t>& words);
 
 // v391 (Mac 11-11, "finish 391"): module identities. A recipe names each stage by the hash of its
 // SPIR-V, so a recompiler change (v389's probe) left every recipe naming SPIR-V this build no

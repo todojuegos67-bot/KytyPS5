@@ -246,6 +246,24 @@ bool FindModuleHash(vk::ShaderModule module, Hash128& hash) {
 	return true;
 }
 
+bool FindModuleSpirv(vk::ShaderModule module, std::vector<uint32_t>& words) {
+	Hash128 hash;
+	if (!FindModuleHash(module, hash)) {
+		return false;
+	}
+	{
+		auto&           store = Spirv();
+		std::lock_guard lock(store.mutex);
+		for (const auto& [queued, spirv]: store.queue) {
+			if (queued == hash) {
+				words = spirv;
+				return true;
+			}
+		}
+	}
+	return LoadSpirv(hash, words);
+}
+
 vk::ShaderModule FindModule(const Hash128& hash) {
 	std::lock_guard lock(g_modules_mutex);
 	const auto      found = g_modules_by_hash.find(hash);

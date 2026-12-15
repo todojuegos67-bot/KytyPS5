@@ -25,6 +25,8 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/rectListShader.h"
 #include "graphics/shader/shader.h"
+#include "spirv-tools/libspirv.hpp"
+#include "spirv-tools/optimizer.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -2967,6 +2969,62 @@ vk::Result BuildLinkedFromRecipe(GraphicContext& graphics, GraphicsPipelineBuild
 	return result;
 }
 
+// Compute que el compilador del driver rechaza (NVIDIA: "NVVM compilation failed: 3", b9a6aa9f70477c6d
+// sigue igual sin cargas de 16 bits): el SPIR-V es valido (spirv-val), asi que el fallo es del
+// compilador con esa forma concreta del codigo. Se le da otra forma del mismo programa: se quita
+// DontInline (las funciones auxiliares como bound_formatted pasan a linea) y se pasan los pases de
+// rendimiento de spirv-opt (mem2reg, plegado, ramas muertas, fusion de bloques, OpPhi simplificados).
+// Solo se usa tras fallar los reintentos normales; el resultado se valida antes de darselo al
+// driver. Vale para cualquier driver y cualquier shader. KYTY_CS_SPIRV_RETRY=0 lo apaga.
+static bool DriverRetrySpirvEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_CS_SPIRV_RETRY");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled;
+}
+
+static bool RewriteSpirvForDriver(uint64_t hash, std::vector<uint32_t> words, std::vector<uint32_t>& out) {
+	if (words.size() < 5u || words[0] != 0x07230203u) {
+		return false;
+	}
+	uint32_t inlined = 0;
+	for (size_t i = 5; i < words.size();) {
+		const uint32_t count = words[i] >> 16u;
+		if (count == 0u || i + count > words.size()) {
+			return false;
+		}
+		if ((words[i] & 0xffffu) == 54u /* OpFunction */ && count >= 4u &&
+		    (words[i + 3] & 2u) != 0u /* DontInline */) {
+			words[i + 3] &= ~2u;
+			inlined++;
+		}
+		i += count;
+	}
+	std::string             messages;
+	const auto              consumer = [&messages](spv_message_level_t level, const char*, const spv_position_t&,
+	                                               const char* message) {
+		if (level <= SPV_MSG_ERROR && messages.size() < 512u) {
+			messages += message;
+			messages += "; ";
+		}
+	};
+	spvtools::Optimizer optimizer(SPV_ENV_VULKAN_1_3);
+	optimizer.SetMessageConsumer(consumer);
+	optimizer.RegisterPerformancePasses();
+	out.clear();
+	bool ok = optimizer.Run(words.data(), words.size(), &out);
+	if (ok) {
+		spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
+		tools.SetMessageConsumer(consumer);
+		ok = tools.Validate(out);
+	}
+	std::fprintf(stderr, "[cs-fallo] shader %016llx: SPIR-V reescrito por spirv-opt %s (%zu -> %zu palabras, %u funciones en linea)%s%s\n",
+	             static_cast<unsigned long long>(hash), ok ? "valido" : "NO valido", words.size(), out.size(), inlined,
+	             messages.empty() ? "" : ": ", messages.c_str());
+	return ok;
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const ShaderComputeInputInfo& input_info,
@@ -3166,6 +3224,41 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 			info.flags |= vk::PipelineCreateFlagBits::eDisableOptimization;
 			result = graphics.device.createComputePipelines(nullptr, 1, &info, nullptr, &pipeline.pipeline);
 		}
+		bool rewritten = false;
+		if ((result != vk::Result::eSuccess || pipeline.pipeline == nullptr) && DriverRetrySpirvEnabled()) {
+			// Ultimo intento: el mismo programa reescrito por spirv-opt (funciones en linea y pases de
+			// rendimiento), validado. Otra forma del mismo codigo para el compilador del driver.
+			std::vector<uint32_t> words;
+			std::vector<uint32_t> rewritten_words;
+			if (PipelineRecipe::FindModuleSpirv(compute_module, words) &&
+			    RewriteSpirvForDriver(hash, words, rewritten_words)) {
+				vk::ShaderModuleCreateInfo module_info {};
+				module_info.codeSize = rewritten_words.size() * sizeof(uint32_t);
+				module_info.pCode    = rewritten_words.data();
+				vk::ShaderModule rewritten_module;
+				if (graphics.device.createShaderModule(&module_info, nullptr, &rewritten_module) == vk::Result::eSuccess) {
+					info.stage.module = rewritten_module;
+					for (const bool no_opt: {false, true}) {
+						pipeline.pipeline = nullptr;
+						if (no_opt) {
+							info.flags |= vk::PipelineCreateFlagBits::eDisableOptimization;
+						} else {
+							info.flags &= ~vk::PipelineCreateFlagBits::eDisableOptimization;
+						}
+						result = graphics.device.createComputePipelines(nullptr, 1, &info, nullptr, &pipeline.pipeline);
+						if (result == vk::Result::eSuccess && pipeline.pipeline != nullptr) {
+							break;
+						}
+					}
+					info.stage.module = compute_module;
+					graphics.device.destroyShaderModule(rewritten_module, nullptr); // la pipeline ya no lo necesita
+					rewritten = result == vk::Result::eSuccess && pipeline.pipeline != nullptr;
+				}
+			} else {
+				std::fprintf(stderr, "[cs-fallo] shader %016llx: sin SPIR-V del almacen para reescribir\n",
+				             static_cast<unsigned long long>(hash));
+			}
+		}
 		if (result != vk::Result::eSuccess || pipeline.pipeline == nullptr) {
 			pipeline.pipeline = nullptr;
 			ShaderRecompiler::IR::NoteComputePipelineFailed(hash);
@@ -3173,7 +3266,8 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 			             static_cast<unsigned long long>(hash));
 			return;
 		}
-		std::fprintf(stderr, "[cs-fallo] shader %016llx: hecho al reintentar (%s)\n", static_cast<unsigned long long>(hash),
+		std::fprintf(stderr, "[cs-fallo] shader %016llx: hecho al reintentar (%s%s)\n", static_cast<unsigned long long>(hash),
+		             rewritten ? "SPIR-V reescrito por spirv-opt, " : "",
 		             (info.flags & vk::PipelineCreateFlagBits::eDisableOptimization) ? "sin optimizar" : "sin cache del driver");
 		return; // no se graba receta: la precarga volveria a fallar con ella
 	}
