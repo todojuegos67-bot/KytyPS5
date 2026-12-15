@@ -126,11 +126,6 @@ void               PostDrop(const Entry& entry, uint64_t hash_lo, uint64_t hash_
 // Entradas que el trabajador no solto (Cancelled): el hilo de la GPU les quita la vigilancia.
 [[nodiscard]] bool TakeCancelled(uint64_t* begin);
 
-// Cambia con cada alta o baja del registro: las lecturas limpias de los delegados se validan con ella (como
-// TexOffload::Generation). Los punteros guardados viven en un TexOffload::CleanReadScope, que el trabajador de
-// [buf-single] tambien espera antes de soltar.
-[[nodiscard]] uint64_t Generation() noexcept;
-
 // Registro (cualquier hilo).
 [[nodiscard]] bool Overlaps(uint64_t vaddr, uint64_t size) noexcept;
 void               Add(const Entry& entry);
