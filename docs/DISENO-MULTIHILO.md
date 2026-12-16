@@ -1234,3 +1234,23 @@ avisos de uso tras liberar del control de cierre. FotoMt0Check OK. Sintaxis clan
   (VMA_MEMORY_USAGE_AUTO_PREFER_HOST): no ocupan VRAM. BUF-MEM saca a RAM bufferes "frios" (sin TouchBuffer en la LRU en
   ColdFrames) SIN presion de VRAM y solo los devuelve si la LRU los toca despues; los aciertos de LookupBufferMh (T y
   la consulta pura de PGrab) no tocan la LRU. Falta el log para ver quien deja de tocarla con 0 draws ejecutadas.
+## 41. (16/12, rama int-cachet) Por que T corta: los recursos EXISTEN, la serie no los publica (ruta de tabla). Desglose en [mt-3a]
+
+- Datos (log 071328-674, 17311ad65): table_draws 10 930/fot (casi todas las draws van por la ruta de tabla, local/table-xpr.inc),
+  pero [mt-coste] da desc-publica ~120/fot, mh-indice ~1-10/fot y mh-sellos ~3 650/fot. La ruta de tabla liga conjuntos
+  probados (ids de imagen/bufer guardados) SIN ResolveTexture/FindBuffer: nunca publica en desc-mt ni en el indice mh.
+  "fallo de imagen" 5,5 % (la imagen no esta) es lo unico que crear en T arreglaria en texturas.
+- La desc final de una textura depende del estado de la cache (HoldFromBaseLevel/HoldLayerRange: HoldsImage, VRAM, reduccion
+  en vivo; IsRegionGpuModified en arrays): T no puede calcularla solo sin reimplementar ese estado; crear en T daria
+  OBJETOS DUPLICADOS de recursos que la serie ya tiene. Por eso cacheT.h NO se engancha a TextureCache/BufferCache aun.
+- Memoria escrita por la GPU (FindMt motivo 2, GDS): T leeria en la CPU bytes que una escritura ANTERIOR de la GPU aun no
+  ha producido; ejecutar el secundario en orden ordena la GPU, no lo que T decodifico en la CPU. No demostrable: sigue hueco.
+- Nuevo (solo KYTY_MT=1, lineas [MT-EJECUTA]): mt/cortesDetalle.h; BufferCache::DiagnosticaFalloMh y
+  RenderExecutor::DiagnosticaTexturaT (repiten las comprobaciones tras un fallo); [mt-3a] "DESGLOSE textura sin publicar"
+  (desc-mt sin crear / T# nunca resuelto por la serie / hueco con otro T# / publicado entre medias) y "fallo de bufer"
+  (indice sin crear / rango / ranura EBR / lectura de vuelta / pagina sin bufer / no cubre / sucias sello 13 / carrera),
+  "creados por T" (0).
+- Siguiente paso con ese desglose: si domina "pagina sin bufer" o "T# nunca resuelto", publicar desde la ruta de tabla
+  (al ligar un conjunto: ids ya probados, sin crear); si domina "sucias", la subida en orden (no la creacion).
+- Validacion: FotoMt0Check 1932a3a11 y EjecutaMt0Check 01956ca22 OK; clang y -fms de graphicsRun/descriptors/bufferCache/
+  extractorKyty: mismos errores que 17311ad65.
