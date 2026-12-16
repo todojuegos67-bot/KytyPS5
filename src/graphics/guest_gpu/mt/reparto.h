@@ -17,15 +17,27 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 namespace Libs::Graphics::Mt::Reparto {
 
-enum Estado : uint8_t { Libre = 0, EnCurso = 1, Hecho = 2, Tomado = 3, Tarde = 4 };
+enum Estado : uint8_t { Libre = 0, EnCurso = 1, Hecho = 2, Tomado = 3, Tarde = 4, Empalme = 5 };
+// (int-weave, docs §39) Corte por prefijo y empalme tardio (idea del "weave" de DSW reimplementada aqui, sin su codigo):
+//  - el hilo T cierra un SUBSEGMENTO cada `SubsegDraws` draws grabadas (ademas de en cada draw que no graba): cada
+//    subsegmento se prevalida y ejecuta solo (todo o nada a su nivel); un fallo solo devuelve ese subsegmento.
+//  - `Listas`: el hilo T publica (seq_cst) cuantas draws del tramo, desde su primera, estan YA en subsegmentos cerrados o
+//    no grabadas. Fotos por debajo de `listas` no se vuelven a escribir.
+//  - la serie, en la primera draw del tramo, si esta EnCurso espera como mucho `EsperaNs` (20 us) a que este Hecho; si
+//    sigue EnCurso lo pasa a Empalme: el T sigue grabando y la serie usa cada subsegmento cuya primera draw este por
+//    debajo de `listas` cuando llega a ella (empalme tardio). La serie publica su posicion (Pos) y el T deja el tramo en
+//    cuanto la serie le adelanta (lo que grabase ya no se usaria).
 
 inline constexpr uint32_t Ninguno     = UINT32_MAX;
 inline constexpr uint32_t TopeTramos  = 8192; // por DCB (por encima: sin tramo, la serie graba)
 inline constexpr uint32_t DrawsTramo  = 48;   // tope de draws por tramo (cuanto antes se cierra, antes puede estar a tiempo)
+inline constexpr uint32_t SubsegDraws = 12;   // (§39) draws grabadas por subsegmento (KYTY_MT_SUBSEG, 1-48; 48 = como antes)
+inline constexpr uint64_t EsperaNs    = 20000; // (§39) espera maxima de la serie en la primera draw de un tramo EnCurso
 
 // KYTY_MT_HILOS: por defecto 2 con <= 12 hilos logicos, 3 con <= 16, 4 con mas.
 [[nodiscard]] inline uint32_t HilosPorDefecto(uint32_t logicos) { return logicos <= 12 ? 2u : logicos <= 16 ? 3u : 4u; }
@@ -36,6 +48,8 @@ struct Tramo {
 	uint32_t             trabajo = 0; // indice de su primer trabajo (el del llamador)
 	std::atomic<uint8_t> estado {Libre};
 	uint32_t             hilo    = Ninguno; // hilo T que lo grabo (informativo)
+	std::atomic<uint32_t> listas {0};       // (§39) draws (desde `primera`) ya definitivas: en subsegmentos cerrados o no grabadas
+	std::atomic<uint32_t> nsegs {0};        // (§39) subsegmentos cerrados (los escribe el T antes de `listas`)
 };
 
 class Cola {
@@ -60,6 +74,7 @@ public:
 			auto& t = m_t[m_n];
 			t.primera = foto, t.n = 0, t.trabajo = trabajo, t.hilo = Ninguno;
 			t.estado.store(Libre, std::memory_order_relaxed);
+			t.listas.store(0, std::memory_order_relaxed), t.nsegs.store(0, std::memory_order_relaxed);
 			m_abierto = true;
 		}
 		++m_t[m_n].n;
@@ -130,12 +145,37 @@ public:
 		uint8_t e = EnCurso;
 		return m_t[t].estado.compare_exchange_strong(e, Hecho, control_sin_release ? std::memory_order_relaxed : std::memory_order_acq_rel);
 	}
+	// (§39) Hilo T: las draws [primera, primera + n) ya son definitivas (fotos escritas, subsegmentos cerrados: `nsegs`).
+	// `control_antes`: (solo la simulacion) publica sin el orden seq_cst (relaxed).
+	void Listas(uint32_t t, uint32_t n, uint32_t nsegs, bool control_relaxed = false) noexcept {
+		const auto o = control_relaxed ? std::memory_order_relaxed : std::memory_order_seq_cst;
+		m_t[t].nsegs.store(nsegs, o);
+		m_t[t].listas.store(n, o);
+	}
+	// (§39) Hilo T, antes de cada draw `k` (indice de foto): false = la serie ya llego a ella o la paso (dejar el tramo).
+	[[nodiscard]] bool Sigue(uint32_t t, uint32_t k) const noexcept {
+		const uint8_t e = m_t[t].estado.load(std::memory_order_acquire);
+		if (e == Tarde) return false;
+		return e != Empalme || m_pos.load(std::memory_order_seq_cst) < k;
+	}
+	// (§39) Hilo de render: la serie llega a la draw de foto `i` de un tramo en Empalme. Devuelve cuantas draws del tramo
+	// eran definitivas al llegar (Dekker con Listas: posicion seq_cst y luego listas seq_cst).
+	[[nodiscard]] uint32_t Llega(uint32_t t, uint32_t i) noexcept {
+		m_pos.store(i, std::memory_order_seq_cst);
+		return m_t[t].listas.load(std::memory_order_seq_cst);
+	}
+	[[nodiscard]] uint32_t Nsegs(uint32_t t) const noexcept { return m_t[t].nsegs.load(std::memory_order_acquire); }
 	// Hilo de render, al lanzar la pasada de una DCB (antes de darsela): nada reclamado.
-	void EmpiezaSerie() noexcept { m_reclamado = Ninguno; }
+	void EmpiezaSerie() noexcept { m_reclamado = Ninguno, m_pos.store(0, std::memory_order_relaxed); }
 	// Hilo de render: la serie llega a una draw del tramo `t`; `es_primera` = es la primera draw del tramo. true: a tiempo
 	// (Tomado; sus fotos ya escritas). Un tramo se decide UNA vez; despues devuelve lo decidido.
 	// `control_sin_estado`: (solo la simulacion) toma el tramo sin mirar si esta Hecho.
-	[[nodiscard]] bool Reclama(uint32_t t, bool es_primera, bool* nuevo = nullptr, bool control_sin_estado = false) noexcept {
+	// (§39) `espera`: (int-weave) espera hasta EsperaNs a un tramo EnCurso y, si no acaba, lo deja en Empalme (devuelve
+	// false; la serie mira cada subsegmento con Llega). `ahora` = reloj en ns (la simulacion pasa el suyo). Sin `espera`:
+	// la regla de antes (EnCurso -> Tarde).
+	using Reloj = uint64_t (*)();
+	[[nodiscard]] bool Reclama(uint32_t t, bool es_primera, bool* nuevo = nullptr, bool control_sin_estado = false, bool espera = false,
+	                           Reloj ahora = nullptr, uint64_t* esperado_ns = nullptr) noexcept {
 		if (nuevo != nullptr) *nuevo = false;
 		if (t >= TopeTramos) return false;
 		auto& e = m_t[t].estado;
@@ -144,8 +184,14 @@ public:
 		if (nuevo != nullptr) *nuevo = true;
 		if (control_sin_estado) return e.store(Tomado, std::memory_order_relaxed), true;
 		uint8_t v = e.load(std::memory_order_acquire);
+		if (espera && es_primera && v == EnCurso && ahora != nullptr) {
+			const uint64_t t0 = ahora();
+			uint64_t       t1 = t0;
+			while ((v = e.load(std::memory_order_acquire)) == EnCurso && (t1 = ahora()) - t0 < EsperaNs) {}
+			if (esperado_ns != nullptr) *esperado_ns += t1 - t0;
+		}
 		for (;;) {
-			const uint8_t a = (v == Hecho && es_primera) ? Tomado : Tarde;
+			const uint8_t a = (v == Hecho && es_primera) ? Tomado : (espera && es_primera && v == EnCurso) ? Empalme : Tarde;
 			if (e.compare_exchange_weak(v, a, std::memory_order_acq_rel)) return a == Tomado;
 		}
 	}
@@ -162,6 +208,7 @@ private:
 	uint32_t              m_reclamado = Ninguno; // (hilo de render)
 	std::atomic<uint32_t> m_publicados {0}, m_siguiente {0}, m_acabados {0}, m_senal {0};
 	std::atomic<uint64_t> m_dcb {0};
+	std::atomic<uint32_t> m_pos {0}; // (§39) foto en la que esta la serie (para que el T deje un tramo en Empalme)
 	std::atomic<bool>     m_fin {false};
 };
 
@@ -179,8 +226,37 @@ struct Copia {
 	// `rechazo`: opcode del primer paquete que la hizo no copiable (0x100: paquete no tipo 3 o cortado).
 	uint32_t rechazo = 0;
 	using Opaco      = uint32_t (*)(const uint32_t* p, size_t quedan);
-	bool Toma(const uint32_t* cmds, size_t n, Opaco opaco = nullptr) {
+	// (int-weave, docs §39) Tablas de registros indirectos (0x63 SH, 0x64 UCONFIG, 0x9f CONTEXT, 5 palabras: direccion de
+	// pares (registro, valor) y su numero). Con `tabla` (devuelve los bytes legibles y limpios de esa direccion; 0 = no)
+	// la copia guarda una INSTANTANEA de cada tabla y apunta el paquete de la copia a ella: la pasada lee la instantanea.
+	// La serie, al llegar al paquete real, compara la memoria del juego con la instantanea (`Igual`); si difiere, nada de
+	// lo que la pasada hizo despues vale (el llamador descarta el resto de la DCB). Sin `tabla`: como antes (no copiable).
+	struct Instantanea {
+		size_t   at    = 0; // palabra del paquete en la DCB
+		uint64_t dir   = 0;
+		uint32_t bytes = 0;
+		size_t   desde = 0; // en `tablas` (palabras)
+	};
+	using Tabla = bool (*)(uint64_t dir, uint32_t bytes);
+	std::vector<Instantanea> inst;
+	std::vector<uint32_t>    tablas;
+	// La serie en el paquete `en_orig` (direccion en la DCB original): true si no es una tabla con instantanea o si la
+	// memoria sigue igual. `control_sin_comparar`: (solo la simulacion) no compara.
+	[[nodiscard]] bool Igual(const uint32_t* en_orig, bool control_sin_comparar = false) const noexcept {
+		if (!ok || orig == nullptr || en_orig < orig || en_orig >= orig + datos.size() || inst.empty()) return true;
+		const size_t at = static_cast<size_t>(en_orig - orig);
+		size_t       lo = 0, hi = inst.size();
+		while (lo < hi) { const size_t m = (lo + hi) / 2; if (inst[m].at < at) lo = m + 1; else hi = m; }
+		if (lo == inst.size() || inst[lo].at != at || control_sin_comparar) return true;
+		const auto& x = inst[lo];
+		// (la direccion del paquete original tambien: el juego podria reescribirlo apuntando a otra tabla)
+		const uint64_t d = (static_cast<uint64_t>(en_orig[1]) & 0xfffffffcu) | (static_cast<uint64_t>(en_orig[2]) << 32u);
+		if (d != x.dir || uint64_t {en_orig[4] & 0x3fffu} * 8u != x.bytes) return false;
+		return std::memcmp(reinterpret_cast<const void*>(x.dir), tablas.data() + x.desde, x.bytes) == 0;
+	}
+	bool Toma(const uint32_t* cmds, size_t n, Opaco opaco = nullptr, Tabla tabla = nullptr) {
 		ok = false, orig = cmds, rechazo = 0;
+		inst.clear(), tablas.clear();
 		for (size_t at = 0; at < n;) {
 			const uint32_t h = cmds[at];
 			if (h == 0x80000000u) { ++at; continue; }
@@ -191,10 +267,27 @@ struct Copia {
 				if (salta != 0 && salta <= n - at) { at += salta; continue; }
 			}
 			const uint32_t op = (h >> 8u) & 0xffu;
+			if (tabla != nullptr && (op == 0x63u || op == 0x64u || op == 0x9fu) && len == 5u) {
+				const uint64_t dir   = (static_cast<uint64_t>(cmds[at + 1]) & 0xfffffffcu) | (static_cast<uint64_t>(cmds[at + 2]) << 32u);
+				const uint32_t bytes = (cmds[at + 4] & 0x3fffu) * 8u;
+				if (dir != 0 && bytes != 0 && tabla(dir, bytes)) {
+					inst.push_back({at, dir, bytes, tablas.size()});
+					const size_t base = tablas.size();
+					tablas.resize(base + bytes / 4u);
+					std::memcpy(tablas.data() + base, reinterpret_cast<const void*>(dir), bytes);
+					at += len;
+					continue;
+				}
+			}
 			if (op == 0x3fu || op == 0x63u || op == 0x64u || op == 0x9fu || op == 0x20u || op == 0x22u) return rechazo = op, false;
 			at += len;
 		}
 		datos.assign(cmds, cmds + n);
+		for (const auto& x: inst) { // (tablas ya no se mueve: la copia apunta a la instantanea)
+			const auto a = reinterpret_cast<uint64_t>(tablas.data() + x.desde);
+			datos[x.at + 1] = (datos[x.at + 1] & 0x3u) | static_cast<uint32_t>(a & 0xfffffffcu);
+			datos[x.at + 2] = static_cast<uint32_t>(a >> 32u);
+		}
 		return ok = true;
 	}
 	// Direccion original de un paquete de la copia.

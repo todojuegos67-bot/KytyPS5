@@ -1115,3 +1115,19 @@ avisos de uso tras liberar del control de cierre. FotoMt0Check OK. Sintaxis clan
 - tests/GanchoCopiaSim.cpp: 3 x 1 M DCB (~188 M draws): 0 violaciones, 0 lecturas de 0x63, copiable <=> todos los 0x63 en
   anuncios sellados; 4 controles detectados; TSan 3 x 20 000: OK. EjecutaSegSim/RepartoSim/CorteDatosSim OK.
   FotoMt0Check / EjecutaMt0Check OK; sintaxis clang y -fms: mismos errores que c20ef3ac6.
+
+## 39. (16/12, rama int-weave) Sin espera nunca al acabar la DCB; tablas indirectas fotografiadas; empalme por prefijo (solo en reparto.h)
+
+- Causa (log 061043-280, 58e407c5c): todas las DCB con foto eran no copiables (0x9f 1678, 0x63 840 por 5 s): la pasada
+  leia la original y FotoMtTermina la esperaba 10,8 ms/fot (render 29,2 ms/fot).
+- Ahora con EJECUTA: DCB no copiable = SIN pasada (m_foto_mt nulo, ni fotos ni espera; contada `sin pasada`).
+- 0x63/0x64/0x9f (5 palabras): `Reparto::Copia::Toma(..., tabla)` hace una INSTANTANEA de la tabla (si esta mapeada y sin
+  bytes de la GPU) y apunta el paquete de la copia a ella (anadida a tablas_limpias de la pasada). La serie, en el paquete
+  real, `Copia::Igual` (direccion, tamano y bytes); si difiere, el resto de la DCB va a la serie (`g_rep_tabla_mal`; la
+  pasada ya corta el tramo en ese paquete). Log `[mt-ejecuta] ... (int-weave)`.
+- reparto.h (sin enganchar aun en graphicsRun): subsegmentos (`SubsegDraws` 12), `Listas`/`Nsegs` del T, estado
+  `Empalme`, `Reclama(..., espera)` con espera <= 20 us, `Llega`/`Sigue`. Idea del weave de DSW (GPL-2: no se copia codigo).
+- tests/TablaCopiaSim.cpp 3 x 1 M DCB: 0 fallos; controles 1 (sin comparar) y 2 (sin reapuntar) detectados.
+  tests/EmpalmeSim.cpp (hilos reales) 9 x ~5,2 M draws (W 2/3/4): 0 fallos; 4 controles detectados; TSan 0 avisos.
+  Misma velocidad: 8,4 % de draws desde T (regla vieja) -> 13,2 % (K 12 + espera + empalme).
+- Apagado: EjecutaMt0Check 01956ca22 y FotoMt0Check 1932a3a11 OK; sintaxis clang y -fms: mismos errores que 58e407c5c.
