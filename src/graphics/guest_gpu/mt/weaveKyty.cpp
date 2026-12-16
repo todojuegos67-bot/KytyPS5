@@ -36,6 +36,11 @@ struct Ejecutor {
 	uint32_t                              indice = 0;
 	bool                                  nombrado = false;
 	std::vector<Trad1Dif::Uso>            usos;
+	// (int-weave2-b3) Su vista de CommandBuffer (registros de la foto de cada draw, handle marcador) y sus copias.
+	std::unique_ptr<CommandBuffer>        vista;
+	std::unique_ptr<HW::Context>          ctx;
+	std::unique_ptr<HW::UserConfig>       ucfg;
+	std::unique_ptr<HW::Shader>           sh;
 	void Hace(ParcelaK& p, Weave::Constructor<BytesImagen>& c, Weave::MideWorker& m);
 };
 
@@ -51,6 +56,16 @@ struct Estado {
 	Safepoint::Ebr   ebr; // (lector 0 = la serie; 1 + i = worker i)
 	// El lector (solo su hilo): las copias de los HW::Shader por ranura y la parcela abierta.
 	std::array<std::unique_ptr<HW::Shader[]>, Ranuras> copias;
+	// (int-weave2-b3) Copias del lector del estado entero y la draw decodificada; la grabacion aparte y sus tramos por ranura.
+	std::array<std::unique_ptr<HW::Context[]>, Ranuras>    ctxs;
+	std::array<std::unique_ptr<HW::UserConfig[]>, Ranuras> ucfgs;
+	std::array<std::unique_ptr<DrawW[]>, Ranuras>          dws;
+	struct B3 {
+		RenderExecutor::WeaveGrabacion grab;
+		std::vector<TramoW>            tramos;
+		int16_t                        tramo_de[Weave::LlamadasMax] {}; // (indice k -> tramo que empieza ahi, -1)
+	};
+	std::array<B3, Ranuras> b3;
 	uint64_t  sig = 0, dcb = 0;
 	ParcelaK* abierta = nullptr;
 	uint32_t  n_abierta = 0, foto_ini = 0;
@@ -75,6 +90,12 @@ void Ejecutor::Hace(ParcelaK& p, Weave::Constructor<BytesImagen>& c, Weave::Mide
 		nombrado = true;
 	}
 	Lado& l = g_e->lado[p.serie % Ranuras];
+	auto& b = g_e->b3[p.serie % Ranuras]; // (int-weave2-b3)
+	b.grab.Empieza(), b.tramos.clear();
+	for (auto& t: b.tramo_de) t = -1;
+	ex->WeaveGraba(&b.grab);
+	ex->WeaveEmpiezaTramo(*vista);
+	int32_t ult_ok = -2;
 	l.notas.Limpia();
 	l.resueltas = 0;
 	p.r.Empieza(g_e->escrituras_gpu, g_e->liberados); // (relojes ANTES de leer nada)
@@ -106,12 +127,30 @@ void Ejecutor::Hace(ParcelaK& p, Weave::Constructor<BytesImagen>& c, Weave::Mide
 				} else {
 					ex->WeaveNotas(&l.notas, k);
 					ex->WeaveUsos(&usos);
-					ok = ex->WeaveTablaDraw(*e.sh, bloques, &escribe);
+					if (e.dw == nullptr || e.dw->forma == 0 || e.ctx == nullptr || e.ucfg == nullptr) { // (int-weave2-b3)
+						Aparte::Nota(Aparte::HForma);
+					} else {
+						if (ult_ok != static_cast<int32_t>(k) - 1) ex->WeaveEmpiezaTramo(*vista); // (tramo nuevo: nada ligado)
+						*ctx = *e.ctx, *ucfg = *e.ucfg, *sh = *e.sh;
+						vista->WeaveFija(*ctx, *ucfg, *sh);
+						const DrawW& dw   = *e.dw;
+						const auto   tipo = dw.tipo == 0 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
+						const RenderExecutor::NativeXprDirectDraw dd {dw.indices, dw.cuenta, dw.instancias};
+						ok = dw.forma == 1 ? ex->WeaveDrawTry(*vista, {}, dw.indices, dw.bytes_indices, tipo, &dd)
+						                             : ex->WeaveDrawTry(*vista, {dw.args, dw.n_args}, dw.indices, dw.bytes_indices, tipo, nullptr);
+					}
+					(void)escribe;
 					ex->WeaveUsos(nullptr);
 					ex->WeaveNotas(nullptr, 0);
 				}
 			}
 			g_e->ebr.Sale(1 + indice);
+		}
+		if (ok) { // (int-weave2-b3) el tramo grabado: seguido del anterior, o uno nuevo desde esta foto
+			const uint32_t llamada = b.grab.Llamadas() - 1;
+			if (ult_ok == static_cast<int32_t>(k) - 1 && !b.tramos.empty()) ++b.tramos.back().n;
+			else b.tramo_de[k] = static_cast<int16_t>(b.tramos.size()), b.tramos.push_back({&b.grab, e.paquete, llamada, 1, k});
+			ult_ok = static_cast<int32_t>(k);
 		}
 		if (!ok) {
 			l.notas.v.resize(l.notas_de[k][0]);
@@ -137,6 +176,8 @@ void Ejecutor::Hace(ParcelaK& p, Weave::Constructor<BytesImagen>& c, Weave::Mide
 		}
 		m.ns_llamada.fetch_add(Weave::AhoraNs() - t0, std::memory_order_relaxed);
 	}
+	ex->WeaveGraba(nullptr);
+	b.grab.Publica(); // (int-weave2-b3) la serie la lee tras el estado Hecha (acquire)
 }
 
 bool Pedido() noexcept {
@@ -169,6 +210,8 @@ uint32_t Arranca(RenderContext& r, const char* incompatible) {
 		                                           TablaPol::RingBytes,
 		                                           AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress);
 		e->ex->WeaveHazWorker(e->anillo.get());
+		e->vista = CommandBuffer::WeaveVista(r.GetCommandScheduler()); // (int-weave2-b3)
+		e->ctx = std::make_unique<HW::Context>(), e->ucfg = std::make_unique<HW::UserConfig>(), e->sh = std::make_unique<HW::Shader>();
 		e->pools = std::make_unique<MhSecondaries::Pools>(r.GetGraphics().device, r.GetGraphics().queue_family);
 		e->lane  = &e->pools->ForThread(0);
 		ptr.push_back(e.get());
@@ -199,7 +242,8 @@ void LectorCorta() {
 	g_e->rep.Publica(p.serie);
 }
 
-void LectorDraw(const HW::Shader& sh, uint32_t foto, uint64_t ib, uint64_t ib_bytes, uint64_t args, uint64_t args_bytes) {
+void LectorDraw(const HW::Shader& sh, uint32_t foto, uint64_t ib, uint64_t ib_bytes, uint64_t args, uint64_t args_bytes,
+                const HW::Context* ctx, const HW::UserConfig* ucfg, const DrawW* dw) {
 	if (!Activo()) return;
 	auto& e = *g_e;
 	if (e.abierta != nullptr && foto != e.foto_ini + e.n_abierta) LectorCorta(); // (no seguidas: otra parcela)
@@ -219,11 +263,20 @@ void LectorDraw(const HW::Shader& sh, uint32_t foto, uint64_t ib, uint64_t ib_by
 		p.refs.store(g_render_consume.load(std::memory_order_relaxed) ? 2 : 1, std::memory_order_relaxed);
 		e.lado[k % Ranuras].dcb = e.dcb;
 		if (!e.copias[k % Ranuras]) e.copias[k % Ranuras] = std::make_unique<HW::Shader[]>(Weave::LlamadasMax);
+		if (!e.ctxs[k % Ranuras]) { // (int-weave2-b3)
+			e.ctxs[k % Ranuras]  = std::make_unique<HW::Context[]>(Weave::LlamadasMax);
+			e.ucfgs[k % Ranuras] = std::make_unique<HW::UserConfig[]>(Weave::LlamadasMax);
+			e.dws[k % Ranuras]   = std::make_unique<DrawW[]>(Weave::LlamadasMax);
+		}
 		e.abierta = &p, e.n_abierta = 0, e.foto_ini = foto;
 	}
 	const uint64_t k = e.abierta->serie;
 	e.copias[k % Ranuras][e.n_abierta] = sh;
-	e.lado[k % Ranuras].e[e.n_abierta] = {&e.copias[k % Ranuras][e.n_abierta], foto, ib, ib_bytes, args, args_bytes};
+	const uint32_t j = e.n_abierta;
+	const bool     b3 = ctx != nullptr && ucfg != nullptr && dw != nullptr && dw->forma != 0; // (int-weave2-b3)
+	if (b3) e.ctxs[k % Ranuras][j] = *ctx, e.ucfgs[k % Ranuras][j] = *ucfg, e.dws[k % Ranuras][j] = *dw;
+	e.lado[k % Ranuras].e[j] = {&e.copias[k % Ranuras][j], b3 ? &e.ctxs[k % Ranuras][j] : nullptr, b3 ? &e.ucfgs[k % Ranuras][j] : nullptr,
+	                            b3 ? &e.dws[k % Ranuras][j] : nullptr, foto, ib, ib_bytes, args, args_bytes};
 	if (++e.n_abierta == Weave::LlamadasMax) LectorCorta();
 }
 
@@ -237,6 +290,15 @@ ParcelaK* RenderParcela(uint64_t serie) noexcept {
 	if (g_e == nullptr || g_e->rep.Publicadas() <= serie) return nullptr;
 	auto& p = g_e->rep.Ranura(serie);
 	return p.serie == serie ? &p : nullptr;
+}
+bool RenderTramo(uint64_t serie, uint32_t foto, TramoW& t) noexcept {
+	auto* p = RenderParcela(serie);
+	if (p == nullptr || p->estado.load(std::memory_order_acquire) != ParcelaK::Hecha || foto < p->ini || foto >= p->fin) return false;
+	const auto& b = g_e->b3[serie % Ranuras];
+	const int16_t i = b.tramo_de[foto - p->ini];
+	if (i < 0 || static_cast<size_t>(i) >= b.tramos.size()) return false;
+	t = b.tramos[static_cast<size_t>(i)];
+	return t.foto == foto;
 }
 void RenderSuelta(uint64_t serie) noexcept {
 	if (auto* p = RenderParcela(serie); p != nullptr) {

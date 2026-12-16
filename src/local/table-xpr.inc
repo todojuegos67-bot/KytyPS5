@@ -904,6 +904,7 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 		last_frame = frame;
 	};
 	const auto request_store = [&] {
+		if (m_weave_grab != nullptr) return Mt::Aparte::Nota(Mt::Aparte::HStore), TableResult::Native; // [MT-WEAVE] (un worker no pide stores)
 		if (Spec::Current() != nullptr) return Spec::Refuse("table store"), TableResult::Native;
 		if (pair.waiting) {
 			if (!pair.waiting->load(std::memory_order_acquire)) {
@@ -1116,8 +1117,12 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 	}
 	const auto& draw_state = *cache.last_state;
 	TablePrefetchArrays(pair, pair.last_set[Role()]);
+	if (m_weave_grab != nullptr) { // [MT-WEAVE] (worker: solo los adjuntos ya probados con la epoca de ahora; NativeXprTargetsCurrent escribe)
+		if (draw_state.targets_checked != m_context.GetTextureCache().ResolutionEpoch()) return Mt::Aparte::Nota(Mt::Aparte::HAdjuntos), TableResult::Native; // [MT-WEAVE]
+	} else // [MT-WEAVE]
 	if (!NativeXprTargetsCurrent(draw_state)) return LiveCounters::Add(LiveCounters::TableStoreTargets), request_store();
 	stat_lookup.reset();
+	if (m_weave_grab != nullptr) return TableDrawWeave(buffer, pair, *variant, draw_state, commands, index_base, index_bytes, index_type, direct); // [MT-WEAVE]
 	return TableDraw(buffer, pair, *variant, draw_state, commands, index_base, index_bytes, index_type, direct);
 }
 
@@ -3228,6 +3233,7 @@ bool RenderExecutor::TableBlocksT(TablePair& pair, std::array<std::span<const ui
 							}
 							if (spec != nullptr) spec->NoteCleanReadRing(address, size);
 							device = upload.BufferDeviceAddress() + offset;
+							if constexpr (Pol::worker) m_weave_copias.push_back({address, size, cpu}); // [MT-WEAVE] (int-weave2-b3: su epoca ANTES de la copia, para TableDrawWeave)
 							LiveCounters::Add(LiveCounters::TableRingCopies);
 							LiveCounters::Add(LiveCounters::TableRingBytes, size);
 							F0Measure::NoteRingCopy(address, size); // (f0)
@@ -3947,7 +3953,7 @@ RenderExecutor::TableResult RenderExecutor::TableDrawT(CommandBuffer& buffer, Ta
 			note_guest(held.buffer, held.buffer->Offset(address), address, size);
 			return {held.buffer, held.buffer->Offset(address)};
 		}
-		if constexpr (Pol::worker) return Mt::Aparte::Nota(Mt::Aparte::HIndices), std::pair<Buffer*, uint64_t> {nullptr, 0}; // [MT-WEAVE] (ObtainBuffer: de la serie)
+		if constexpr (Pol::worker) return WeaveObtiene(address, size); // [MT-WEAVE] (sin ObtainBuffer: bufer limpio del indice MH o copia al anillo del worker)
 		held = {};
 		LiveCensus::Scope miss(LiveCensus::DrawPhase, 0x7ab1e, &held == &table.args ? 10 : 11);
 		prepare();
@@ -4560,7 +4566,7 @@ RenderExecutor::TableResult RenderExecutor::TableDrawT(CommandBuffer& buffer, Ta
 		FrameGen::NoteOtherPathDraw(draw_state.targets[0].requested.data.address, 0, false, 1);
 	if (Render5Flags::Capturing()) FrameGen::AfterDraw(buffer); // (frame generation's HUD-less image)
 	// As the normal path's: shaders that write buffers end the rendering, and a barrier orders their writes.
-	if constexpr (Pol::worker) { if (writes) m_weave_grab->Acciona(Mt::Aparte::Accion::Barrera); } else // [MT-WEAVE]
+	if constexpr (Pol::worker) { if (writes) return Mt::Aparte::Nota(Mt::Aparte::HEscribe), TableResult::Native; } else // [MT-WEAVE] (sus marcas de escritura de la GPU son de la serie)
 	if (writes) {
 		const CensoNativo::SBarrera censo_barrera; // (censo-nativo: barreras en las cascadas de sombra)
 		m_context.GetCommandScheduler().EndRendering();
@@ -5725,19 +5731,102 @@ RenderExecutor::TableResult RenderExecutor::TableDrawWeave(CommandBuffer& buffer
                                                            uint64_t index_base, uint64_t index_bytes, vk::IndexType index_type, // [MT-WEAVE]
                                                            const NativeXprDirectDraw* direct) { // [MT-WEAVE]
 	if (m_weave_grab == nullptr) return Mt::Aparte::Nota(Mt::Aparte::HGrabacion), TableResult::Native; // [MT-WEAVE]
-	const uint32_t llamada = m_weave_grab->Llamadas(); // [MT-WEAVE] (sus notas trad1 llevan este numero)
-	const size_t   notas0  = m_weave_trad1 != nullptr ? m_weave_trad1->v.size() : 0; // [MT-WEAVE]
-	m_weave_llamada        = llamada; // [MT-WEAVE]
-	const auto r = TableDrawT<Mt::TablaPol::Politica::Worker>(buffer, pair, variant, draw_state, commands, index_base, index_bytes, // [MT-WEAVE]
-	                                                          index_type, direct); // [MT-WEAVE]
-	if (r == TableResult::Drawn && !m_weave_grab->Fallo()) m_weave_grab->Parte(); // [MT-WEAVE]
-	else { // [MT-WEAVE] (hueco: nada de esta llamada queda grabado; su cache de emision ya no es la del flujo)
-		if (m_weave_grab->Fallo()) Mt::Aparte::Nota(Mt::Aparte::HGrabacion); // [MT-WEAVE]
-		m_weave_grab->Deshaz(); // [MT-WEAVE]
-		if (m_weave_trad1 != nullptr) m_weave_trad1->v.resize(notas0); // [MT-WEAVE] (sus notas trad1 tampoco)
-		WeaveEmpiezaTramo(buffer); // [MT-WEAVE]
+	auto&        bc     = m_context.GetBufferCache(); // [MT-WEAVE]
+	const size_t notas0 = m_weave_trad1 != nullptr ? m_weave_trad1->v.size() : 0; // [MT-WEAVE]
+	// La prueba de la llamada, ANTES de leer nada: registros de buferes y epoca de observacion del juego (la serie, en // [MT-WEAVE]
+	// orden, exige las dos iguales: mismos buferes vivos y ninguna reescritura de paginas sucias -copias al anillo-). // [MT-WEAVE]
+	m_weave_grab->Acciona(Mt::Aparte::Accion::Prueba, bc.RegistrationEpoch(), PageManager::ObservationEpoch()); // [MT-WEAVE]
+	m_weave_copias.clear(); // [MT-WEAVE]
+	auto r = TableDrawT<Mt::TablaPol::Politica::Worker>(buffer, pair, variant, draw_state, commands, index_base, index_bytes, // [MT-WEAVE]
+	                                                    index_type, direct); // [MT-WEAVE]
+	// Cada rango que la draw lee (V# de sus bloques, indices, argumentos): su epoca de CPU AHORA (e1) y, en la serie, la // [MT-WEAVE]
+	// misma y sin escritura de la GPU. Un rango sucio solo si el worker lo copio al anillo con esa misma epoca ANTES de la // [MT-WEAVE]
+	// copia (si no, una escritura entre la copia y e1 no se veria). // [MT-WEAVE]
+	const auto rango = [&](uint64_t dir, uint64_t tam) { // [MT-WEAVE]
+		if (dir == 0 || tam == 0) return true; // [MT-WEAVE]
+		const uint64_t e1 = bc.CpuModificationEpoch(dir, tam); // [MT-WEAVE]
+		if (e1 == 0) return Mt::Aparte::Nota(Mt::Aparte::HEpoca), false; // [MT-WEAVE]
+		if (bc.IsRegionGpuModified(dir, tam)) return Mt::Aparte::Nota(Mt::Aparte::HGpu), false; // [MT-WEAVE]
+		if (bc.IsRegionCpuModified(dir, tam)) { // [MT-WEAVE]
+			bool copiado = false; // [MT-WEAVE]
+			for (const auto& c: m_weave_copias) copiado |= dir >= c[0] && dir + tam <= c[0] + c[1] && c[2] == e1; // [MT-WEAVE]
+			if (!copiado) return Mt::Aparte::Nota(Mt::Aparte::HSucio), false; // [MT-WEAVE]
+		} // [MT-WEAVE]
+		m_weave_grab->Acciona(Mt::Aparte::Accion::Rango, dir, tam, nullptr, e1); // [MT-WEAVE]
+		return true; // [MT-WEAVE]
+	}; // [MT-WEAVE]
+	if (r == TableResult::Drawn && !m_weave_grab->Fallo()) { // [MT-WEAVE]
+		bool ok = true; // [MT-WEAVE]
+		if (m_weave_usos != nullptr) // [MT-WEAVE]
+			for (const auto& u: *m_weave_usos) { // [MT-WEAVE]
+				if (u.escrito) { ok = (Mt::Aparte::Nota(Mt::Aparte::HEscribe), false); break; } // [MT-WEAVE]
+				if (!(ok = rango(u.address, u.size))) break; // [MT-WEAVE]
+			} // [MT-WEAVE]
+		const bool indexed = direct == nullptr || direct->indexed; // [MT-WEAVE]
+		if (ok && indexed) ok = rango(index_base != 0 ? index_base : direct != nullptr ? direct->index_address : 0, index_bytes); // [MT-WEAVE]
+		for (size_t i = 0; ok && i < commands.size(); ++i) ok = rango(commands[i], sizeof(vk::DrawIndexedIndirectCommand)); // [MT-WEAVE]
+		if (ok && direct != nullptr && direct->indirect_args != 0) ok = rango(direct->indirect_args, sizeof(vk::DrawIndirectCommand)); // [MT-WEAVE]
+		if (!ok) r = TableResult::Native; // [MT-WEAVE]
 	} // [MT-WEAVE]
-	return r == TableResult::Drawn ? r : TableResult::Native; // [MT-WEAVE]
+	if (r == TableResult::Drawn && !m_weave_grab->Fallo()) { // [MT-WEAVE]
+		m_weave_grab->Parte(); // [MT-WEAVE]
+		Mt::Aparte::Nota(Mt::Aparte::HResueltas); // [MT-WEAVE]
+		return r; // [MT-WEAVE]
+	} // [MT-WEAVE]
+	if (m_weave_grab->Fallo()) Mt::Aparte::Nota(Mt::Aparte::HGrabacion); // [MT-WEAVE]
+	m_weave_grab->Deshaz(); // [MT-WEAVE] (hueco: nada de esta llamada queda grabado; su cache de emision ya no es la del flujo)
+	if (m_weave_trad1 != nullptr) m_weave_trad1->v.resize(notas0); // [MT-WEAVE] (sus notas trad1 tampoco)
+	WeaveEmpiezaTramo(buffer); // [MT-WEAVE]
+	return TableResult::Native; // [MT-WEAVE]
+} // [MT-WEAVE]
+// El IB o los argumentos de un worker, sin ObtainBuffer: escritos por la GPU -> hueco; limpios -> el bufer registrado del // [MT-WEAVE]
+// indice sin cerrojo (LookupBufferMh: sellos por pagina del render); escritos por la CPU y pequenos -> copia a SU anillo con // [MT-WEAVE]
+// la prueba de mt/copiaT.h (epoca de CPU y de observacion antes y despues de la copia, iguales). // [MT-WEAVE]
+std::pair<Buffer*, uint64_t> RenderExecutor::WeaveObtiene(uint64_t address, uint64_t size) { // [MT-WEAVE]
+	auto& bc = m_context.GetBufferCache(); // [MT-WEAVE]
+	if (address == 0 || size == 0) return {nullptr, 0}; // [MT-WEAVE]
+	if (bc.IsRegionGpuModified(address, size)) return Mt::Aparte::Nota(Mt::Aparte::HGpu), std::pair<Buffer*, uint64_t> {nullptr, 0}; // [MT-WEAVE]
+	if (!bc.IsRegionCpuModified(address, size)) { // [MT-WEAVE]
+		BufferCache::MhHit hit; // [MT-WEAVE]
+		if (bc.LookupBufferMh(address, size, hit)) return {hit.buffer, hit.offset}; // [MT-WEAVE]
+		return Mt::Aparte::Nota(Mt::Aparte::HIndices), std::pair<Buffer*, uint64_t> {nullptr, 0}; // [MT-WEAVE]
+	} // [MT-WEAVE]
+	if (m_weave_ring == nullptr || size > Mt::TablaPol::TopeAnillo) return Mt::Aparte::Nota(Mt::Aparte::HSucio), std::pair<Buffer*, uint64_t> {nullptr, 0}; // [MT-WEAVE]
+	const uint64_t obs0 = PageManager::ObservationEpoch(), cpu0 = bc.CpuModificationEpoch(address, size); // [MT-WEAVE] (antes de la copia)
+	if (cpu0 == 0) return Mt::Aparte::Nota(Mt::Aparte::HEpoca), std::pair<Buffer*, uint64_t> {nullptr, 0}; // [MT-WEAVE]
+	auto [mapped, offset] = m_weave_ring->Map(size, 16, false); // [MT-WEAVE]
+	if (mapped == nullptr) return Mt::TablaPol::Nota(Mt::TablaPol::AnilloLleno), std::pair<Buffer*, uint64_t> {nullptr, 0}; // [MT-WEAVE]
+	if (!Libs::LibKernel::Memory::TryReadBackingToHost(address, mapped, size)) return Mt::Aparte::Nota(Mt::Aparte::HSucio), std::pair<Buffer*, uint64_t> {nullptr, 0}; // [MT-WEAVE]
+	if (PageManager::ObservationEpoch() != obs0 || bc.CpuModificationEpoch(address, size) != cpu0) // [MT-WEAVE] (copia a medias)
+		return Mt::Aparte::Nota(Mt::Aparte::HEpoca), std::pair<Buffer*, uint64_t> {nullptr, 0}; // [MT-WEAVE]
+	m_weave_ring->Commit(); // [MT-WEAVE]
+	m_weave_copias.push_back({address, size, cpu0}); // [MT-WEAVE]
+	return {m_weave_ring, offset}; // [MT-WEAVE]
+} // [MT-WEAVE]
+// El worker, una draw del lector: la clave del estado de dibujo (como NativeXprStateKey, entera: la vista cambia de estado en // [MT-WEAVE]
+// cada draw) y TableTry con la vista (Role != 0: lee el catalogo de la serie compartido; TableDraw -> TableDrawWeave). // [MT-WEAVE]
+bool RenderExecutor::WeaveDrawTry(CommandBuffer& vista, std::span<const uint64_t> commands, uint64_t index_base, // [MT-WEAVE]
+                                                         uint64_t index_bytes, vk::IndexType index_type, // [MT-WEAVE]
+                                                         const NativeXprDirectDraw* direct) { // [MT-WEAVE]
+	if (m_weave_grab == nullptr || Role() == 0 || kyty_local_table_xpr_mode.load(std::memory_order_relaxed) == 0) // [MT-WEAVE]
+		return Mt::Aparte::Nota(Mt::Aparte::HGrabacion), false; // [MT-WEAVE]
+	auto&       cache = *m_native_xpr; // [MT-WEAVE]
+	const auto& ctx   = vista.GetRegisters(); // [MT-WEAVE]
+	const auto& cfg   = vista.GetUserConfig(); // [MT-WEAVE]
+	const auto& vs    = vista.GetShaders().GetVs(); // [MT-WEAVE]
+	const auto& ps    = vista.GetShaders().GetPs(); // [MT-WEAVE]
+	auto hash = XXH3_64bits_withSeed(&cfg, sizeof(cfg), XXH3_64bits(&ctx, sizeof(ctx))); // [MT-WEAVE] (NativeXprStateKey: cfg con la semilla del contexto)
+	hash      = XXH3_64bits_withSeed(&vs.es_regs, sizeof(vs.es_regs), hash); // [MT-WEAVE]
+	hash      = XXH3_64bits_withSeed(&vs.ls_regs, sizeof(vs.ls_regs), hash); // [MT-WEAVE]
+	hash      = XXH3_64bits_withSeed(&vs.hs_regs, sizeof(vs.hs_regs), hash); // [MT-WEAVE]
+	hash      = XXH3_64bits_withSeed(&vs.gs_regs, sizeof(vs.gs_regs), hash); // [MT-WEAVE]
+	hash      = XXH3_64bits_withSeed(&ps.ps_regs, sizeof(ps.ps_regs), hash); // [MT-WEAVE]
+	for (const auto* sgprs: {&vs.hs_user_sgpr, &vs.gs_user_sgpr, &ps.ps_user_sgpr}) { // [MT-WEAVE]
+		hash = XXH3_64bits_withSeed(sgprs->type, sizeof(sgprs->type), hash); // [MT-WEAVE]
+		hash = XXH3_64bits_withSeed(&sgprs->count, sizeof(sgprs->count), hash); // [MT-WEAVE]
+	} // [MT-WEAVE]
+	cache.state_key = hash, cache.state_key_valid = true; // [MT-WEAVE]
+	return TableTry(vista, commands, index_base, index_bytes, index_type, direct) == TableResult::Drawn; // [MT-WEAVE]
 } // [MT-WEAVE]
 void RenderExecutor::WeaveEmpiezaTramo(CommandBuffer& buffer) { // [MT-WEAVE]
 	buffer.InvalidateGraphicsState(); // [MT-WEAVE] (GraphicsGeneration: same_command false en su draw siguiente)
@@ -5761,6 +5850,12 @@ bool RenderExecutor::WeaveAplica(const Mt::Aparte::Orden<WeaveVk>& o, vk::Comman
 		return true; // [MT-WEAVE]
 	} // [MT-WEAVE]
 	case A::Comienza: m_context.GetCommandScheduler().BeginRendering(ds->rendering); return true; // [MT-WEAVE]
+	case A::Prueba: // [MT-WEAVE] (al empezar la llamada: mismos buferes registrados, ninguna reescritura del juego)
+		return m_context.GetBufferCache().RegistrationEpoch() == o.x && PageManager::ObservationEpoch() == o.y; // [MT-WEAVE]
+	case A::Rango: { // [MT-WEAVE] (lo que la draw lee: misma epoca de CPU y sin escritura de la GPU desde el worker)
+		auto& bc = m_context.GetBufferCache(); // [MT-WEAVE]
+		return bc.CpuModificationEpoch(o.x, o.y) == o.z && !bc.IsRegionGpuModified(o.x, o.y); // [MT-WEAVE]
+	} // [MT-WEAVE]
 	case A::Dinamico: NativeXprEmitDynamic(*m_native_xpr, vk_buffer, *ds, o.x != 0); return true; // [MT-WEAVE]
 	case A::Barrera: { // [MT-WEAVE]
 		const CensoNativo::SBarrera censo_barrera; // [MT-WEAVE]

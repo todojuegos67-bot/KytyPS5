@@ -18,6 +18,8 @@ class RenderContext;
 class RenderExecutor;
 namespace HW {
 class Shader;
+class Context;
+class UserConfig;
 } // namespace HW
 } // namespace Libs::Graphics
 
@@ -26,9 +28,21 @@ namespace Libs::Graphics::Mt::WeaveKyty {
 inline constexpr uint32_t BytesImagen = 1024, Ranuras = 16; // (16: cada ranura guarda 128 HW::Shader copiados)
 using ParcelaK = Weave::Parcela<BytesImagen>;
 
+// (int-weave2-b3) La draw tal como la serie se la pasa a NativeXprTry (TryNativeDirectDraw / TryNativeXprDraws /
+// TryNativeMultiDraw), decodificada por el lector con las MISMAS condiciones. forma 0: el worker no la intenta.
+struct DrawW {
+	uint8_t  forma = 0;       // 1 directa indexada (DRAW_INDEX_2 / OFFSET_2), 2 indirecta indexada (una o MULTI)
+	uint8_t  tipo  = 0;       // 0 u16, 1 u32
+	uint32_t cuenta = 0, instancias = 1, n_args = 0;
+	uint64_t indices = 0, bytes_indices = 0;
+	uint64_t args[64] {};     // (forma 2) direcciones de los argumentos (stride 20)
+};
 // Lo que el lector (A) deja por llamada de la parcela (indice i - ini). sh nulo = la llamada no es una draw de tabla.
 struct Entrada {
 	const HW::Shader* sh = nullptr;
+	const HW::Context*    ctx  = nullptr; // (int-weave2-b3) copias del lector: el estado entero ANTES de la draw
+	const HW::UserConfig* ucfg = nullptr;
+	const DrawW*          dw   = nullptr;
 	uint32_t          paquete = 0; // su paquete en el flujo (Hecho: [paquete, paquete + 1))
 	uint64_t          ib = 0, ib_bytes = 0; // el bufer de indices que lee (Hecho: Lee sus paginas)
 	uint64_t          args = 0, args_bytes = 0; // argumentos indirectos que lee la GPU
@@ -52,7 +66,16 @@ uint32_t Arranca(RenderContext& r, const char* incompatible);
 // ---- El lector (A, hilo Kyty.Foto): una parcela por <= 128 draws seguidas de una DCB ----
 void LectorEmpiezaDcb(uint64_t dcb);
 // Una draw de la pasada: `sh` el estado ANTES de la draw (se copia); `foto` su indice en la DCB.
-void LectorDraw(const HW::Shader& sh, uint32_t foto, uint64_t ib, uint64_t ib_bytes, uint64_t args, uint64_t args_bytes);
+void LectorDraw(const HW::Shader& sh, uint32_t foto, uint64_t ib, uint64_t ib_bytes, uint64_t args, uint64_t args_bytes,
+                const HW::Context* ctx = nullptr, const HW::UserConfig* ucfg = nullptr, const DrawW* dw = nullptr);
+// (int-weave2-b3) Un tramo grabado por el worker en la parcela: las draws (fotos) [foto, foto + n) seguidas, llamadas
+// [llamada, llamada + n) de su grabacion aparte (RenderExecutor::WeaveGrabacion), indice k de la primera en la parcela.
+struct TramoW {
+	void*    grabacion = nullptr;
+	uint32_t foto = 0, llamada = 0, n = 0, k = 0;
+};
+// La parcela `serie` si ya esta Hecha (acquire) y su tramo que empieza en la foto `foto`. Vale hasta RenderSuelta(serie).
+[[nodiscard]] bool RenderTramo(uint64_t serie, uint32_t foto, TramoW& t) noexcept;
 // Corta la parcela abierta (un dispatch, el final de la DCB) y la publica a los workers.
 void LectorCorta();
 

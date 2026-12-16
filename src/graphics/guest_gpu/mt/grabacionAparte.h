@@ -46,6 +46,8 @@ enum class Accion : uint16_t {
 	Dinamico,     // estado dinamico de la draw (NativeXprEmitDynamic con el `same_command` del worker, x)
 	Transita,     // NativeXprEmitTargets + TableTransit cuando no esta "en su sitio" (dato = draw state, y = set)
 	Comienza,     // BeginRendering(draw_state.rendering) (dato = draw state)
+	Prueba,       // al empezar la llamada: x = epoca de registro de buferes, y = epoca de observacion (iguales en la serie)
+	Rango,        // un rango que la draw lee: x direccion, y bytes, z epoca de CPU (igual en la serie, sin escritura de GPU)
 	Otra,
 };
 
@@ -56,7 +58,7 @@ struct Orden {
 	uint32_t                 a    = 0, b = 0, c = 0, d = 0;
 	int32_t                  e    = 0;
 	uint32_t                 push = 0; // (Push) primera palabra en `datos`
-	uint64_t                 x = 0, y = 0;
+	uint64_t                 x = 0, y = 0, z = 0;
 	const void*              dato = nullptr;
 	typename T::Pipeline     pipeline {};
 	typename T::Layout       layout {};
@@ -132,9 +134,9 @@ public:
 		Mete(o);
 	}
 	// Efecto diferido en su sitio del orden.
-	void Acciona(Accion ac, uint64_t x = 0, uint64_t y = 0, const void* dato = nullptr) {
+	void Acciona(Accion ac, uint64_t x = 0, uint64_t y = 0, const void* dato = nullptr, uint64_t z = 0) {
 		O o;
-		o.op = Op::Accion, o.acc = ac, o.x = x, o.y = y, o.dato = dato;
+		o.op = Op::Accion, o.acc = ac, o.x = x, o.y = y, o.z = z, o.dato = dato;
 		Mete(o);
 	}
 	// Fin de la llamada (draw de la tabla) numero `llamada` del tramo: las ordenes hasta aqui son suyas.
@@ -157,7 +159,7 @@ public:
 	[[nodiscard]] uint32_t Cerradas() const noexcept { return m_cerradas.load(std::memory_order_acquire); }
 	// Las llamadas [ini, fin) como la parte siguiente: empieza donde acabo la anterior y estan publicadas.
 	[[nodiscard]] bool Toma(uint32_t ini, uint32_t fin) {
-		if (m_fallo || ini != m_tomado || ini >= fin || fin > Cerradas()) return false;
+		if (m_fallo || ini < m_tomado || ini >= fin || fin > Cerradas()) return false; // (las saltadas no se ejecutan)
 		m_tomado = fin;
 		return true;
 	}
@@ -234,7 +236,7 @@ struct ParteHecha {
 	G*              grabacion = nullptr;
 	const void*     notas     = nullptr; // (efectos diferidos por llamada, p. ej. Trad1Dif::Notas; null: ninguno)
 	const uint32_t* paquete   = nullptr; // paquete ORIGINAL de la draw foto_ini (una entrada de otra DCB no casa)
-	uint32_t        foto_ini = 0, foto_fin = 0, llamadas = 0;
+	uint32_t        foto_ini = 0, foto_fin = 0, llamadas = 0, llamada_ini = 0; // (llamadas [llamada_ini, +llamadas) de la grabacion)
 	bool        (*valida)(const void* ctx) = nullptr; // (null: no validada: no se toma)
 	// Efectos diferidos de la llamada k antes de reproducirla (p. ej. WeaveKyty::AplicaTrad1Llamada); false: esa draw y
 	// las siguientes, la serie. null: ninguno (o `notas`).
@@ -277,13 +279,19 @@ enum Hueco : uint32_t {
 	HEscribe,    // la draw escribe (barrera y fin de pasada: de la serie)
 	HGrabacion,  // la grabacion fallo (orden no grabable) o el executor no es un worker
 	HBda,        // la draw lee memoria global: PrepareBda (tabla de paginas) es de la serie
+	HStore,      // el par/estado aun sin variante (store: de la serie)
+	HGpu,        // lee memoria escrita por la GPU (IB, argumentos, V#)
+	HSucio,      // lee memoria escrita por la CPU sin copia propia probada (o mayor que el anillo)
+	HEpoca,      // epoca de CPU no demostrable (0) o movida durante la copia
+	HForma,      // forma de draw que el worker no intenta (decal, otra forma de paquete, captura)
+	HResueltas,  // (no es hueco) draws grabadas por un worker
 	NumHuecos
 };
 inline std::atomic<uint64_t> g_huecos[NumHuecos] {};
 inline void Nota(Hueco h) noexcept { g_huecos[h].fetch_add(1, std::memory_order_relaxed); }
 inline const char* Nombre(uint32_t h) {
 	static const char* n[] = {"ninguno", "modo de medida", "evaluacion compartida", "set", "bloques", "indices/argumentos",
-	                          "pipeline", "adjuntos", "escribe", "grabacion", "tabla BDA"};
+	                          "pipeline", "adjuntos", "escribe", "grabacion", "tabla BDA", "store", "memoria GPU", "sucio sin copia", "epoca", "forma", "RESUELTAS"};
 	return h < NumHuecos ? n[h] : "?";
 }
 

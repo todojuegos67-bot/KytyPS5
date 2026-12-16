@@ -214,6 +214,15 @@ public:
 	[[nodiscard]] HW::UserConfig&   GetUserConfig() const noexcept { return *m_user_config; }
 	[[nodiscard]] HW::Shader&       GetShaders() const noexcept { return *m_shaders; }
 
+	// (int-weave2-b3) La vista de un worker del weave: los registros de la foto y un handle marcador (nadie graba en el: las // [MT-WEAVE]
+	// ordenes del worker van a su grabacion aparte). // [MT-WEAVE]
+	[[nodiscard]] static std::unique_ptr<CommandBuffer> WeaveVista(CommandScheduler& scheduler) { // [MT-WEAVE]
+		static char marca = 0; // [MT-WEAVE]
+		std::unique_ptr<CommandBuffer> b(new CommandBuffer(scheduler)); // [MT-WEAVE]
+		b->m_buffer = vk::CommandBuffer(reinterpret_cast<VkCommandBuffer>(&marca)); // [MT-WEAVE]
+		return b; // [MT-WEAVE]
+	} // [MT-WEAVE]
+	void WeaveFija(HW::Context& registers, HW::UserConfig& user_config, HW::Shader& shaders) noexcept { Bind(registers, user_config, shaders); } // [MT-WEAVE]
 private:
 	explicit CommandBuffer(CommandScheduler& scheduler);
 	void Bind(HW::Context& registers, HW::UserConfig& user_config, HW::Shader& shaders) noexcept {
@@ -760,12 +769,18 @@ public: // [MT-WEAVE]
 	// la purga de estado dinamico y las caches de emision invalidadas despues. Devuelve las llamadas reproducidas enteras. // [MT-WEAVE]
 	// `notas` (int-weave2-b2): las notas trad1 de la grabacion (por llamada, en orden): WeaveAplicaTrad1 antes de cada // [MT-WEAVE]
 	// llamada; si una falla, se para ahi (esa draw y las siguientes, la serie). // [MT-WEAVE]
+	// Worker: una draw del lector con su vista (CommandBuffer::WeaveVista con el estado de la foto). Drawn: grabada. // [MT-WEAVE]
+	bool WeaveDrawTry(CommandBuffer& vista, std::span<const uint64_t> commands, uint64_t index_base, uint64_t index_bytes, // [MT-WEAVE]
+	                         vk::IndexType index_type, const NativeXprDirectDraw* direct); // [MT-WEAVE]
+	void WeaveGraba(WeaveGrabacion* g) noexcept { m_weave_grab = g; } // [MT-WEAVE]
 	uint32_t WeaveReproduce(const WeaveGrabacion& g, uint32_t ini, uint32_t fin, CommandBuffer& buffer, // [MT-WEAVE]
 	                        const Mt::Trad1Dif::Notas* notas = nullptr, bool (*antes)(const void*, uint32_t) = nullptr, // [MT-WEAVE]
 	                        const void* ctx = nullptr); // [MT-WEAVE] (antes: p. ej. WeaveKyty::AplicaTrad1Llamada por llamada)
 private: // [MT-WEAVE]
 	[[nodiscard]] bool WeaveAplica(const Mt::Aparte::Orden<WeaveVk>& o, vk::CommandBuffer vk_buffer); // [MT-WEAVE]
 	[[nodiscard]] TableImageSet* TableSetWeave(TablePair& pair); // [MT-WEAVE]
+	[[nodiscard]] std::pair<Buffer*, uint64_t> WeaveObtiene(uint64_t address, uint64_t size); // [MT-WEAVE] (int-weave2-b3: IB/argumentos del worker)
+	std::vector<std::array<uint64_t, 3>> m_weave_copias; // [MT-WEAVE] (dir, bytes, epoca de CPU antes de la copia) de la llamada en curso
 	[[nodiscard]] TableImageSet* TableResolveSet(CommandBuffer& buffer, TablePair& pair, const TableVariant* variant,
 	                                             const NativeXprDrawState* draw_state, std::span<const uint32_t> words);
 	[[nodiscard]] bool           TableValidateSet(TableImageSet& set);
