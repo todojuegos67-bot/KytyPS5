@@ -168,6 +168,17 @@ public:
 	// first: their hit is then the render thread's). False with KYTY_CACHE_MT=0 (nothing is published).
 	[[nodiscard]] bool ReadbackPendingMt(uint64_t vaddr, uint64_t size) const;
 	void                   EnsureBufferContents(uint64_t vaddr, uint64_t size);
+	// (Traslado weave P4, de DevList1454/KytyPS5-DSW, GPL-2.) The weave's turn (GPU thread): a read range of a live buffer
+	// made current as ObtainBuffer makes it for a read (EnsureBufferContents' body).
+	void SynchronizeAtTurn(uint64_t vaddr, uint64_t size) { EnsureBufferContents(vaddr, size); }
+	void EnsureTexelContents(uint64_t vaddr, uint64_t size); // (traslado weave P4, de DSW)
+	// Whether a buffer registered or unregistered after registration epoch `epoch` spans any of [vaddr, vaddr + size):
+	// 0 none, 1 one does, 2 the log doesn't reach back. Nuestro: sobre el anillo de tej-cos (RegisteredOverlapSince).
+	[[nodiscard]] uint32_t RegisteredOverSince(uint64_t epoch, uint64_t vaddr, uint64_t size) const {
+		bool       known = true;
+		const bool over  = RegisteredOverlapSince(vaddr, size, epoch, known);
+		return !known ? 2u : over ? 1u : 0u;
+	}
 	// The start of each range shaders read through pointers held by a buffer with the guest's bytes (see the definition).
 	void                   EnsureBdaReadable(std::span<const GuestRange> ranges);
 	void                   FrameNativo2Pump(); // (v19, =6: pendientes de FN2 antes de resolver imagenes; hilo de la GPU)
@@ -643,6 +654,17 @@ private:
 	std::atomic<uint32_t> m_mt_readbacks {0};
 	std::array<std::atomic<uint64_t>, GuestReadbackSlots> m_mt_readback_begin {}, m_mt_readback_end {};
 	void PublishReadbackMt(size_t slot);
+	// (Traslado weave P4, de DevList1454/KytyPS5-DSW, GPL-2.) While the weave is enabled: the pending readbacks published
+	// for a weave thread (bufferCache.cpp's copy), and a weave thread's GuestReadbackOver read from it.
+	void               PublishGuestReadbacks();
+	[[nodiscard]] bool PublishedReadbackOver(uint64_t vaddr, uint64_t size) const;
+
+public:
+	// A pending guest readback holds pages of the range. Read only. On a weave thread (Weave::OffGpuThread) it reads
+	// the copy the GPU thread publishes at each change of the readback slots; on the GPU thread, the slots.
+	[[nodiscard]] bool GuestReadbackOver(uint64_t vaddr, uint64_t size) const;
+
+private:
 	struct CopyFeedback;
 	void InvalidateCopyFeedback(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool TryReadCopyFeedback(Buffer& buffer, uint64_t vaddr, uint64_t size);

@@ -9,6 +9,7 @@
 #include "local/envio1.h"
 #include <algorithm>
 #include <chrono>
+#include <immintrin.h>
 #include <cstdlib>
 #include <thread>
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
@@ -69,6 +70,7 @@ std::atomic<uint64_t>& H1TexVmBytes() { // (H1, KYTY_H1_TEX_VM) bytes tomados po
 #include "tex-nativa.h" // (N1-N3: KYTY_TEX_NATIVA)
 #include "tex-huecos.h" // (TEX-HUECOS)
 #include "subida-rep.h" // (SUBIDA-REP: KYTY_SUBIDA_REPARTO)
+#include "weave.h" // (traslado weave P4)
 #include "vram-drv.h" // (VRAM-DRV: desglose medido y techo propio del recolector)
 #include "vram-juego.h" // (VRAM-JUEGO: KYTY_VRAM_JUEGO, pool de streaming del juego)
 #include "async-mundo.h" // (ASYNC-MUNDO: enableAsyncCompute=false solo en Latria)
@@ -139,6 +141,37 @@ void DrainImageDestroys(); // (DESTRUIR-HILO, vma.cpp)
 uint64_t BufferCacheStagingRingSize(); // bufferCache.cpp
 
 namespace {
+
+// (Traslado weave P4, copiado de DevList1454/KytyPS5-DSW, GPL-2.) The longest the weave's reader or a worker waits for
+// m_lock before its question gives the answer that declines.
+constexpr auto AskWait = std::chrono::microseconds {5};
+
+// m_lock for a question the weave's reader or one of its workers asks (Weave::OffGpuThread): waited for at most AskWait
+// there, never without limit, since the GPU thread may hold it while it keeps a slot a worker's draw holds
+// (EraseRetired, Weave::HoldsSlot). False: still held after the wait, and the caller gives the answer that declines.
+// Every other thread takes it as before (KYTY_WEAVE=0: always).
+template <typename Lock>
+[[nodiscard]] bool LockToAsk(std::unique_lock<Lock>& lock) {
+	if (!Weave::OffGpuThread()) {
+		lock.lock();
+		return true;
+	}
+	if (lock.try_lock()) return true;
+	const auto until = std::chrono::steady_clock::now() + AskWait;
+	do {
+		for (int i = 0; i < 4; ++i) _mm_pause();
+		if (lock.try_lock()) return true;
+	} while (std::chrono::steady_clock::now() < until);
+	return false;
+}
+// The lock-free first look of such a question: on the reader or a worker, a holder inside reads as `held`.
+template <typename Lock, typename Read>
+[[nodiscard]] bool ReadToAsk(Lock& lock, Read&& read, bool held) {
+	if (!Weave::OffGpuThread()) return lock.ReadShared(read);
+	bool result = held;
+	return lock.TryReadShared(read, result) ? result : held;
+}
+
 
 // Guest frames an overlapping image must stay unused before a lookup of another image may delete
 // it. (Compared with scheduler ticks before, dozens a frame: a 4K target and a 2560x1440 one the
@@ -6259,7 +6292,8 @@ bool TextureCache::IsSampledDepthCurrent(ImageId id, const ImageDesc& desc, uint
 }
 
 bool TextureCache::IsTargetCurrent(ImageId id, const ImageInfo& requested, uint64_t& epoch) {
-	std::scoped_lock lock {m_lock};
+	std::unique_lock lock {m_lock, std::defer_lock};
+	if (!LockToAsk(lock)) return false; // (traslado weave P4: a weave worker's: not proven)
 	const auto current = m_resolution_epoch.load(std::memory_order_relaxed);
 	// FindImage takes the last owner with the requested backing (on the first page or in the region);
 	// only without one does it resolve an overlap (a target found as part of another image).
@@ -6422,8 +6456,9 @@ void TextureCache::UpdateImage(ImageId id) {
 
 bool TextureCache::HasImageStartingAt(uint64_t address) {
 	// (The bucket bits are written under m_lock: a clear one needs neither the lock nor the map.)
-	if (!m_lock.ReadShared([&] { return MayStartAt(address); })) return false;
-	std::scoped_lock lock {m_lock};
+	if (!ReadToAsk(m_lock, [&] { return MayStartAt(address); }, true)) return false;
+	std::unique_lock lock {m_lock, std::defer_lock};
+	if (!LockToAsk(lock)) return true; // (traslado weave P4: a weave worker's: one may)
 	return MayStartAt(address) && m_image_starts.contains(address);
 }
 
@@ -9426,8 +9461,9 @@ bool TextureCache::IsRegionGpuModified(uint64_t address, uint64_t size) {
 	// No image over the range: neither the lock nor the page walk. (The command processor asks for every indirect
 	// register table, ~11K a frame at 1-1, in memory the CPU writes; the locked instruction alone was 0.7% of the GPU
 	// thread.) A registration racing a reader without the lock makes no image the GPU wrote.
-	if (!m_lock.ReadShared([&] { return MayHaveImagesRead(address, size); })) return false;
-	std::scoped_lock lock {m_lock};
+	if (!ReadToAsk(m_lock, [&] { return MayHaveImagesRead(address, size); }, true)) return false;
+	std::unique_lock lock {m_lock, std::defer_lock};
+	if (!LockToAsk(lock)) return true; // (traslado weave P4: the weave reader's or a worker's: one may be)
 	for (const auto id: FindImagesInRegion(address, size, false)) {
 		const auto& image = m_slot_images[id];
 		// Guest memory holds the CPU's write into the image, and the image can no longer
@@ -9529,7 +9565,7 @@ bool TextureCache::IsMeta(uint64_t address) {
 }
 
 bool TextureCache::IsMetaCleared(uint64_t address, uint32_t slice, uint32_t* fill_value,
-                                 bool* fill_known) {
+                                 bool* fill_known, [[maybe_unused]] bool dcc_ok) {
 	// A speculation's answer is as after its holes; one it relies on is noted (speculation-state.h).
 	auto* spec = slice < 32 && fill_value == nullptr && fill_known == nullptr ? Spec::Current() : nullptr;
 	if (spec != nullptr)
@@ -9539,7 +9575,8 @@ bool TextureCache::IsMetaCleared(uint64_t address, uint32_t slice, uint32_t* fil
 		return false;
 	};
 	if (!MetaFilterMayHold(address)) return not_cleared();
-	std::scoped_lock lock {m_lock};
+	std::unique_lock lock {m_lock, std::defer_lock};
+	if (!LockToAsk(lock)) return true; // (traslado weave P4: a weave worker's: one may be pending)
 	const auto       found = m_surface_metas.find(address);
 	if (found == m_surface_metas.end() || found->second.type == MetaDataInfo::Type::PendingDcc ||
 	    slice >= 32) {
@@ -9789,6 +9826,9 @@ void TextureCache::EraseRetired() {
 	std::erase_if(m_retired, [&](const auto& retired) {
 		if (!Spec::PacketsPassed(retired.second)) return false;
 		if (NatFijada(retired.first.index)) return false; // (sombras-puras: una lista nativa aun la muestrea)
+		// (Traslado weave P4, de DSW: a weave worker inside a draw may have found it by its id: kept until that draw ends.)
+		if (Weave::Active() && Weave::HoldsSlot(Weave::Slot::Image, retired.first.index, retired.first.generation))
+			return false;
 		if (m_mt_vistas != nullptr && !destruible(retired.first)) return false;
 		if (const auto* gone = m_slot_images.try_get(retired.first)) RtNativo::Baja(gone->serial); // (RT-NATIVO)
 		m_slot_images.erase(retired.first);

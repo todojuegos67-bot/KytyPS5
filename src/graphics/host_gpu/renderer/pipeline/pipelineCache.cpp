@@ -1,3 +1,4 @@
+#include "weave.h" // (traslado weave P4)
 #include "local/frame-gen.h" // (cs-fondo: the TAA pass stays on the render thread)
 #include "local/cs-fondo.h" // (cs-fondo: KYTY_CS_FONDO)
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -93,6 +94,13 @@ volatile std::atomic<uint32_t> kyty_local_pipeline_index_mode {0};
 // (performance-switches.h, KYTY_SPECULATE) Speculative translation records ahead on other threads.
 extern volatile std::atomic_uint32_t kyty_local_speculate_mode;
 }
+extern "C" {
+// (Traslado weave P4, de DevList1454/KytyPS5-DSW, GPL-2.) Weave workers recording pipelines now (weave-worker.inc's
+// Recording), and EvictIdlePipelines' flag while it destroys handles.
+volatile std::atomic_uint32_t kyty_local_pipeline_recordings {0};
+volatile std::atomic_uint32_t kyty_local_pipelines_evicting {0};
+}
+
 
 // (arranque-ligero 2) Graphics pipelines made before play by the light start (renderDraw.cpp prints them).
 std::atomic<uint64_t> g_kyty_ligero_precreados {0};
@@ -3704,6 +3712,13 @@ bool KeepsRemake(GraphicContext& graphics, PipelineCache::Pipeline& pipeline, bo
 }
 } // namespace
 
+// (Traslado weave P4, de DSW.) EvictIdlePipelines adds to the count, a release, after it destroyed the handles: a weave
+// worker that reads it before its first handle read, and finds it unmoved at the turn, read no handle an eviction
+// cleared.
+uint64_t PipelineEvictionCount() {
+	return g_pipeline_evictions.evicted.load(std::memory_order_acquire);
+}
+
 // What a graphics pipeline is made of, as its remake keeps it, without the draw's resource values
 // (ShaderStageRuntime::resources: no part of the pipeline). Cold memory once made.
 struct PipelineCache::GraphicsMakeInputs {
@@ -3958,8 +3973,22 @@ void PipelineCache::EvictIdlePipelines() {
 			out_of_time = true;
 		if (RamDietEnabled()) g_ram_diet_evicted.fetch_add(1, std::memory_order_relaxed);
 	};
+	// (Traslado weave P4, de DevList1454/KytyPS5-DSW, GPL-2: no worker records while the flag is up; one recording puts
+	// the check off to the next flip. Solo con el weave: con KYTY_WEAVE=0 nada cambia.)
+	const bool weave_flag = Weave::Enabled();
+	if (weave_flag) {
+		kyty_local_pipelines_evicting.store(1, std::memory_order_seq_cst);
+		if (kyty_local_pipeline_recordings.load(std::memory_order_seq_cst) != 0) {
+			kyty_local_pipelines_evicting.store(0, std::memory_order_seq_cst);
+			return; // (a la siguiente comprobacion)
+		}
+	}
 	for (auto& [key, pipeline]: m_graphics_pipelines) evict(*pipeline);
 	for (auto& [id, pipeline]: m_compute_pipelines) evict(*pipeline);
+	// (Release, for PipelineEvictionCount: counted before the flag goes down. Antes relaxed, mas abajo: en x86-64 la
+	// misma instruccion.)
+	const auto total = g_pipeline_evictions.evicted.fetch_add(evicted, std::memory_order_release) + evicted;
+	if (weave_flag) kyty_local_pipelines_evicting.store(0, std::memory_order_seq_cst);
 	if (scene_left && evicted < MaxEvictions && !out_of_time) m_scene_swept = true;
 	g_pipeline_evictions.scene.fetch_add(left, std::memory_order_relaxed);
 	if (scene_left && m_scene_swept) {
@@ -3971,11 +4000,7 @@ void PipelineCache::EvictIdlePipelines() {
 		            static_cast<double>(g_pipeline_evictions.remake_us.load(std::memory_order_relaxed)) / 1000.0);
 		std::fflush(stdout);
 	}
-	if (evicted == left) {
-		(void)g_pipeline_evictions.evicted.fetch_add(evicted, std::memory_order_relaxed);
-		return;
-	}
-	const auto total = g_pipeline_evictions.evicted.fetch_add(evicted, std::memory_order_relaxed) + evicted;
+	if (evicted == left) return;
 	// (A line at most every 30 s: the totals so far.)
 	static auto logged = std::chrono::steady_clock::time_point {};
 	if (now - logged < std::chrono::seconds(30)) return;

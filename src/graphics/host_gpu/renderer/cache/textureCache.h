@@ -334,8 +334,9 @@ public:
 		       m_meta_epoch.load(std::memory_order_acquire) + Image::CpuDirtyEpoch();
 	}
 	[[nodiscard]] uint8_t MetaClearOrigin(uint64_t address); // (spec5)
+	// (Traslado weave P4, de DSW: `dcc_ok`, el quinto argumento del weave; aqui sin efecto, no hay spec_predict_dcc.)
 	[[nodiscard]] bool IsMetaCleared(uint64_t address, uint32_t slice,
-	                                 uint32_t* fill_value = nullptr, bool* fill_known = nullptr);
+	                                 uint32_t* fill_value = nullptr, bool* fill_known = nullptr, bool dcc_ok = true);
 	[[nodiscard]] bool ClearMeta(uint64_t address);
 	// Record deferred DCC state while the original guest dispatch writes the metadata.
 	bool               TrackDccFill(uint64_t address, uint64_t size, uint32_t fill_value); // (spec6: cleared a DCC surface)

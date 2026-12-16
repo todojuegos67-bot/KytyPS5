@@ -705,6 +705,13 @@ uint64_t GraphicsPipelineIdentity(uint64_t vertex_spirv, uint64_t pixel_spirv, c
                                   bool native_bindings);
 uint64_t ComputePipelineIdentity(uint64_t spirv, const ShaderComputeInputInfo& input_info, bool native_bindings);
 
+// (Traslado weave P4, de DevList1454/KytyPS5-DSW, GPL-2.) The pipelines EvictIdlePipelines destroyed so far (acquire).
+[[nodiscard]] uint64_t PipelineEvictionCount();
+extern "C" {
+extern volatile std::atomic_uint32_t kyty_local_pipeline_recordings;
+extern volatile std::atomic_uint32_t kyty_local_pipelines_evicting;
+}
+
 } // namespace Libs::Graphics
 
 #endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINECACHE_H_

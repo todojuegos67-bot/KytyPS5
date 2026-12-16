@@ -108,6 +108,18 @@ public:
 	// A read of state only holders of this lock write, without taking it: valid when no holder
 	// was inside while it ran (the sequence even and unchanged), else done again under the lock.
 	// The query then costs no locked instruction and leaves the lock's line to the writers.
+	// (Traslado weave P4, de DevList1454/KytyPS5-DSW, GPL-2.) ReadShared's read without the lock: false (`result`
+	// untouched) when a holder was inside. Solo lo usan los hilos del weave (TextureCache ReadToAsk).
+	template <typename Read, typename Result>
+	[[nodiscard]] bool TryReadShared(Read&& read, Result& result) {
+		const auto before = m_seq.load(std::memory_order_acquire);
+		if ((before & 1u) != 0) return false;
+		auto value = read();
+		std::atomic_thread_fence(std::memory_order_acquire);
+		if (m_seq.load(std::memory_order_relaxed) != before) return false;
+		result = value;
+		return true;
+	}
 	template <typename Read>
 	auto ReadShared(Read&& read) {
 		const auto before = m_seq.load(std::memory_order_acquire);
