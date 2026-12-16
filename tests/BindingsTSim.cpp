@@ -24,9 +24,10 @@ using namespace Libs::Graphics::Mt;
 
 constexpr uint32_t NTex = 128, NSmp = 512, NBuf = 64;
 
+// (log 20261216-011931) La vista la crea la M (AcquireImages) despues; T da id y rango de vista. `vista` no se compara
+// salvo en el control `con_vista` (lo que hacia d48498552: 167 987 diferencias).
 struct Img {
-	uint32_t id = 0, vista = 0;
-	bool operator==(const Img&) const = default;
+	uint32_t id = 0, rango = 0, vista = 0;
 };
 struct Src {
 	uint64_t address = 0, size = 0;
@@ -43,16 +44,26 @@ struct Prep {
 	std::vector<Src>      buffer_sources;
 	std::vector<Vista>    buffers;
 	std::vector<uint32_t> shader_data;
-	bool operator==(const Prep&) const = default;
+	bool con_vista = false;
+	bool operator==(const Prep& b) const {
+		if (images.size() != b.images.size()) return false;
+		for (size_t i = 0; i < images.size(); ++i)
+			if (images[i].id != b.images[i].id || images[i].rango != b.images[i].rango || (con_vista && images[i].vista != b.images[i].vista))
+				return false;
+		return samplers == b.samplers && buffer_sources == b.buffer_sources && buffers == b.buffers && shader_data == b.shader_data;
+	}
 };
 struct Draw {
 	std::vector<uint32_t> tex, smp, ud;
 	std::vector<uint64_t> buf; // direccion
+	std::vector<bool>     fmt; // con formato (texel): ObtainBuffer no prueba los caminos nativos
 };
 
 struct Opc {
 	bool sin_epoca = false, sampler_sin_imagenes = false, desp_mal = false, bufer_borrado = false, sin_palabras = false;
 	bool tabla_plana = false;
+	bool con_vista = false;   // (control, log 20261216-011931: comparar la vista que pone la M)
+	bool sin_nativo = false;  // (control, log 20261216-011931: componer V# que la serie toma de MallaNativa/FrameNativo2)
 };
 
 // Lo publicado por la serie (cualquier hilo lo lee). Una entrada de 64 bits: atomica (o plana en el control de TSan).
@@ -67,6 +78,7 @@ struct Tabla {
 };
 
 // Lo que la serie haria: resolver creando (y publicando).
+inline bool Nativa(uint64_t a) { return a != 0 && (a / 4096u) % 10u == 0; } // (bloque de malla / arena importado)
 struct Serie {
 	Tabla&      t;
 	const Opc&  o;
@@ -84,7 +96,7 @@ struct Serie {
 		t.tex_epoca[k].store(ep, std::memory_order_relaxed);
 		t.tex[k].store((uint64_t {v} << 32u) | id, std::memory_order_release);
 		if (o.tabla_plana) t.plano[k] = (uint64_t {v} << 32u) | id;
-		return {id, id * 7u};
+		return {id, v % 5u, 0};
 	}
 	static uint64_t ClaveSmp(uint32_t v, const std::vector<Img>& im, bool con_imagenes) {
 		uint64_t h = v * 0x9e3779b97f4a7c15ull;
@@ -109,6 +121,7 @@ struct Serie {
 	Prep Resuelve(const Draw& d) {
 		Prep p;
 		for (const auto v: d.tex) p.images.push_back(Textura(v));
+		p.con_vista = o.con_vista;
 		for (const auto v: d.smp) p.samplers.push_back(Sampler(v, p.images));
 		p.shader_data = d.ud;
 		p.shader_data.resize(d.ud.size() + 1 + d.buf.size());
@@ -124,10 +137,14 @@ struct Serie {
 		for (size_t i = 0; i < d.buf.size(); ++i) {
 			const auto&    s    = p.buffer_sources[i];
 			const uint32_t desp = static_cast<uint32_t>(s.address % 64u);
-			p.buffers.push_back(s.address == 0 ? Vista {1, 0, 16} : Vista {uint64_t {s.id} * 1000u, s.address - desp, s.size + desp});
+			if (Nativa(s.address) && !d.fmt[i]) // (ObtainBuffer: MallaNativa::Lookup / FrameNativo2Obtain, su VkBuffer propio)
+				p.buffers.push_back(Vista {0xabc000000ull + s.address / 4096u, s.address % 4096u - desp, s.size + desp});
+			else
+				p.buffers.push_back(s.address == 0 ? Vista {1, 0, 16} : Vista {uint64_t {s.id} * 1000u, s.address - desp, s.size + desp});
 			p.shader_data[mo + i / 4u] |= desp << ((i % 4u) * 8u);
 		}
 		for (size_t i = 0; i < d.buf.size(); ++i) p.shader_data[mo + 1 + i] = static_cast<uint32_t>(d.buf[i] * 3u);
+		for (auto& im: p.images) im.vista = im.id * 7u + 1u; // (RebindImages/AcquireImages: FindTexture crea la vista, M)
 		return p;
 	}
 };
@@ -145,7 +162,7 @@ struct FuenteT {
         const uint64_t e = o.tabla_plana ? t.plano[k] : t.tex[k].load(std::memory_order_acquire);
         if ((e >> 32u) != v || (e & 0xffffffffu) == 0) return false;
         if (!o.sin_epoca && t.tex_epoca[k].load(std::memory_order_acquire) != t.epoca[k].load(std::memory_order_acquire)) return false;
-        out = {static_cast<uint32_t>(e), static_cast<uint32_t>(e) * 7u};
+        out = {static_cast<uint32_t>(e), v % 5u, 0}; // (lo publicado: sin vista)
         return true;
 	}
 	bool Sampler(uint32_t i, const Prep& p, uint64_t& out) const {
@@ -167,6 +184,8 @@ struct FuenteT {
 		s = {a, 256, static_cast<uint32_t>(e >> 1u)};
 		return true;
 	}
+	// Como descriptors.cpp: con MallaNativa/FrameNativo2 encendidos, todo V# de solo lectura sin formato puede ir por ellos.
+	bool Nativo(uint32_t i, const Src& s) const { return !o.sin_nativo && s.address != 0 && !d.fmt[i]; }
 	bool Bufer(uint32_t, const Src& s, Vista& v, uint32_t& desp) const {
 		desp = static_cast<uint32_t>(s.address % 64u);
 		v    = s.address == 0 ? Vista {1, 0, 16} : Vista {uint64_t {s.id} * 1000u, s.address - desp, s.size + desp};
@@ -187,7 +206,7 @@ Draw Genera(std::mt19937_64& r) {
 	for (uint32_t i = 0; i < nt; ++i) d.tex.push_back(1 + static_cast<uint32_t>(r() % 160));
 	for (uint32_t i = 0; i < ns; ++i) d.smp.push_back(1 + static_cast<uint32_t>(r() % 40));
 	for (uint32_t i = 0; i < nu; ++i) d.ud.push_back(static_cast<uint32_t>(r()));
-	for (uint32_t i = 0; i < nb; ++i) d.buf.push_back(r() % 9 == 0 ? 0 : 4096u * (1 + r() % 200) + r() % 4096u);
+	for (uint32_t i = 0; i < nb; ++i) d.buf.push_back(r() % 9 == 0 ? 0 : 4096u * (1 + r() % 200) + r() % 4096u), d.fmt.push_back(r() % 2 == 0);
 	return d;
 }
 
@@ -218,7 +237,8 @@ Res Secuencial(uint64_t semilla, uint64_t n, const Opc& o) {
 		const Draw  d = Genera(r);
 		FuenteT     f {d, t, o};
 		const auto  m = BindingsT::Compone(f, pt);
-		const Prep  ps = s.Resuelve(d);
+		Prep        ps = s.Resuelve(d);
+		pt.con_vista   = o.con_vista;
 		++res.etapas, ++res.motivos[m];
 		if (m != BindingsT::Ok) continue;
 		++res.compuestas;
@@ -293,7 +313,7 @@ int main(int argc, char** argv) {
 		            k, (unsigned long long)x.etapas, (unsigned long long)x.compuestas, (unsigned long long)x.iguales,
 		            (unsigned long long)x.dif, (unsigned long long)x.motivos[BindingsT::Textura],
 		            (unsigned long long)x.motivos[BindingsT::Sampler], (unsigned long long)x.motivos[BindingsT::BuferFuente]);
-		ok = ok && x.dif == 0 && x.compuestas > x.etapas / 10;
+		ok = ok && x.dif == 0 && x.compuestas > x.etapas / 50;
 	}
 	{
 		const Res x = Hilos(7, n / 3 + 1000, {});
@@ -308,7 +328,9 @@ int main(int argc, char** argv) {
 	           {"control: decision de sampler sin las imagenes en la clave", {.sampler_sin_imagenes = true}},
 	           {"control: desplazamiento de V# empaquetado mal", {.desp_mal = true}},
 	           {"control: bufer borrado aceptado", {.bufer_borrado = true}},
-	           {"control: palabras de V# sin escribir", {.sin_palabras = true}}};
+	           {"control: palabras de V# sin escribir", {.sin_palabras = true}},
+	           {"control (log 20261216-011931): comparar la vista que crea la M", {.con_vista = true}},
+	           {"control (log 20261216-011931): componer V# que la serie toma de MallaNativa/FrameNativo2", {.sin_nativo = true}}};
 	for (const auto& c: ctl) {
 		const Res  x   = Secuencial(99, n / 3 + 1000, c.o);
 		const bool det = x.dif != 0;

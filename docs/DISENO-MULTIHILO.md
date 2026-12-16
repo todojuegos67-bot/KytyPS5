@@ -882,3 +882,11 @@ de linea).
 - Modelo `tests/BindingsTSim.cpp` (prueba el MISMO Compone): 3 x 1M etapas 0 diferencias; T en su hilo por delante (como
   la foto) 0 diferencias sin cambios por medio; controles detectados: textura sin epoca, sampler sin imagenes en la
   clave, desplazamiento mal, bufer borrado aceptado, palabras sin escribir; TSan 0 avisos y control tabla plana detectado.
+- Logs 20261216-011931 y -012324 (KYTY_MT_BINDT=1): DIFERENCIAS "vista/mips" (167 987 / 221 292) = comparacion mal
+  planteada: image_view/mip_views los pone AcquireImages (RebindImages -> FindTexture, crea vistas: M) despues de
+  resolver; desc-mt publica lo de ResolveTexture, sin vistas. Ahora se comparan id, desc.view_info y tipo (la vista es de
+  la M). "V# (VkBuffer/desp)" (31 038 / 33 861): ObtainBuffer de un V# de solo lectura sin formato prueba antes
+  MallaNativa::Lookup y FrameNativo2Obtain (VkBuffer propio del bloque de malla / arena importado; preparan/importan = M),
+  encendidos por defecto en Demon's Souls; T (FindStorageBufferMt) da el de la pagina. Ahora T no compone esos V#
+  (motivo BuferNativo). Detalle por motivo en el log (textura: why de ResolveTextureMt; V#: escrito/atomico/sin registro).
+  Rastro de diferencias con el primer elemento distinto y los dos valores. Sim: controles con_vista y sin_nativo.

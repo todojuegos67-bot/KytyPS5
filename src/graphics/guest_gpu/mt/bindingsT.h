@@ -12,14 +12,19 @@
 namespace Libs::Graphics::Mt::BindingsT {
 
 // Por que no se pudo componer en T (el primero que falla).
-enum Motivo : uint32_t { Ok = 0, Textura, Sampler, BuferFuente, Bufer, NumMotivos };
+enum Motivo : uint32_t { Ok = 0, Textura, Sampler, BuferFuente, Bufer, BuferNativo, NumMotivos };
+// Detalle por motivo (la Fuente lo deja en `detalle`): textura = `why` de ResolveTextureMt (1 no muestreada: almacenamiento,
+// escrita, atomica o comparacion; 2 sin estado; 3 sin entrada publicada u otro T# en su hueco; 4 epoca; 5 la imagen ya no
+// vale); V# = 1 escrito, 2 atomico, 3 sin VkBuffer registrado / lectura de vuelta, 4 rango (alineacion / maximo).
+constexpr uint32_t NumDetalles = 8;
 inline const char* NombreMotivo(uint32_t m) {
 	switch (m) {
 		case Ok: return "ok";
 		case Textura: return "textura sin acierto";
 		case Sampler: return "sampler sin decision publicada";
 		case BuferFuente: return "V# no comprometido o sin bufer registrado";
-		case Bufer: return "V# sin VkBuffer (escrito/atomico/rango)";
+		case Bufer: return "V# sin VkBuffer";
+		case BuferNativo: return "V# de solo lectura por camino nativo posible (MallaNativa/FrameNativo2: M)";
 		default: return "?";
 	}
 }
@@ -27,6 +32,8 @@ inline const char* NombreMotivo(uint32_t m) {
 // F: Fuente con
 //   uint32_t NumImagenes(), NumSamplers(), NumBuferes();
 //   bool Imagen(i, Img&), Sampler(i, const Prep&, Smp&), FuenteBufer(i, Src&), Bufer(i, const Src&, Vista&, uint32_t& desp);
+//   bool Nativo(i, const Src&): la serie podria tomar ese V# de otro sitio que la cache (ObtainBuffer: MallaNativa::Lookup,
+//   FrameNativo2Obtain: crean/importan = M) -> no se compone;
 //   void Datos(Prep&) (shader_data sin desplazamientos), void Desplazamiento(Prep&, i, desp), void Palabras(Prep&)
 // P: el PreparedBindings (o el del modelo) con images / samplers / buffer_sources / buffers (vectores).
 template <typename F, typename P>
@@ -48,6 +55,7 @@ Motivo Compone(F& f, P& out) {
 	out.buffers.resize(nb);
 	for (uint32_t i = 0; i < nb; ++i) {
 		uint32_t desp = 0;
+		if (f.Nativo(i, out.buffer_sources[i])) return BuferNativo;
 		if (!f.Bufer(i, out.buffer_sources[i], out.buffers[i], desp)) return Bufer;
 		f.Desplazamiento(out, i, desp);
 	}
@@ -58,16 +66,17 @@ Motivo Compone(F& f, P& out) {
 // Lo que cuenta el verificador (hilo de render). Campo de la primera diferencia: 0 nada.
 enum Campo : uint32_t { Igual = 0, CImagen, CVista, CSampler, CFuente, CBufer, CDatos, CGds, NumCampos };
 inline const char* NombreCampo(uint32_t c) {
-	static const char* n[] = {"igual", "imagen", "vista/mips", "sampler", "V# (direccion/tam/id)", "V# (VkBuffer/desp)",
+	static const char* n[] = {"igual", "imagen", "rango de vista (desc.view_info)", "sampler", "V# (direccion/tam/id)", "V# (VkBuffer/desp)",
 	                          "shader_data", "gds"};
 	return c < NumCampos ? n[c] : "?";
 }
 struct Stats {
 	uint64_t etapas = 0, compuestas = 0, iguales = 0, dif = 0;
 	uint64_t motivo[NumMotivos] {};
+	uint64_t detalle[NumMotivos][NumDetalles] {};
 	uint64_t campo[NumCampos] {};
-	void Nota(Motivo m, Campo c) {
-		++etapas, ++motivo[m];
+	void Nota(Motivo m, Campo c, uint32_t det = 0) {
+		++etapas, ++motivo[m], ++detalle[m][det < NumDetalles ? det : 0];
 		if (m != Ok) return;
 		++compuestas, ++campo[c];
 		if (c == Igual) ++iguales;
@@ -82,7 +91,12 @@ struct Stats {
 			if (campo[c] != 0) std::printf(" [%s %llu]", NombreCampo(c), static_cast<unsigned long long>(campo[c]));
 		std::printf(" | sin componer:");
 		for (uint32_t m = 1; m < NumMotivos; ++m)
-			if (motivo[m] != 0) std::printf(" [%s %llu]", NombreMotivo(m), static_cast<unsigned long long>(motivo[m]));
+			if (motivo[m] != 0) {
+				std::printf(" [%s %llu", NombreMotivo(m), static_cast<unsigned long long>(motivo[m]));
+				for (uint32_t d = 1; d < NumDetalles; ++d)
+					if (detalle[m][d] != 0) std::printf(" d%u:%llu", d, static_cast<unsigned long long>(detalle[m][d]));
+				std::printf("]");
+			}
 		std::printf("\n");
 		std::fflush(stdout);
 	}
