@@ -2759,6 +2759,7 @@ bool RenderExecutor::TableBlocksT(TablePair& pair, std::array<std::span<const ui
 			const auto& resource  = program.info.buffers[i];
 			const bool  formatted = resource.formatted;
 			if ((resource.written || resource.atomic) != (n < plan.buffers.size())) continue;
+			if constexpr (Pol::worker) if (formatted) return Mt::TablaPol::Nota(Mt::TablaPol::Imagen), false; // [MT-WEAVE] (int-weave2-b2: HasImageStartingAt/InvalidateMemoryFromGPU son de la serie)
 			if constexpr (Pol::worker) if (m_weave_usos != nullptr) { const auto [wa, ws] = range_of(words4); if (ws != 0) m_weave_usos->push_back({wa, ws, resource.written || resource.atomic}); } // [MT-WEAVE] (int-weave2-b2: lo que la draw lee/escribe, para Hecho)
 			if (bn_on && !(resource.written || resource.atomic)) {
 				const auto [bn_address, bn_size] = range_of(words4);
@@ -3373,6 +3374,7 @@ bool RenderExecutor::WeaveTrad1Worker(uint64_t address, uint64_t size, bool form
 // TableBlocksT<Worker> con los user data de ESTE estado. Lo que TableBlocksT no deja hacer es hueco con motivo. // [MT-WEAVE]
 bool RenderExecutor::WeaveTablaDraw(const HW::Shader& sh, std::array<vk::DeviceAddress, 2>& blocks, bool* writes) { // [MT-WEAVE]
 	const auto& vs = sh.GetVs(); // [MT-WEAVE]
+	if (LaneSync::g_on || ::Loader::DemonsSoulsWriteAudit::SplitOn()) return Mt::TablaPol::Nota(Mt::TablaPol::Concurrente), false; // [MT-WEAVE] (escriben en la cache al leer)
 	if (m_catalog == nullptr || vs.es_regs.data_addr == 0 || vs.ls_regs.data_addr != 0 || vs.hs_regs.data_addr != 0) // [MT-WEAVE]
 		return Mt::TablaPol::Nota(Mt::TablaPol::Obtener), false; // [MT-WEAVE]
 	const std::array<uint64_t, 3> pair_key {vs.es_regs.data_addr, sh.GetPs().ps_regs.data_addr, // [MT-WEAVE]

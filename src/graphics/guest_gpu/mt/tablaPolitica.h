@@ -50,6 +50,8 @@ enum Motivo : uint32_t {
 	Grande,       // copia mayor que la parcela
 	Invalida,     // la validacion en orden fallo (cambio entre medias)
 	Tarde,        // el worker no llego a tiempo: el segmento lo hizo la serie
+	Imagen,       // (b2) V# con formato: la cache de texturas no se lee desde el worker
+	Concurrente,  // (b2) lectura que no se puede proteger con EBR (KYTY_ASYNC_COMPUTE, policy1 split) o sin seccion
 	NumMotivos
 };
 // Huecos del worker por motivo (TableBlocksT<Worker>; los lee el log [mt-weave]).
@@ -57,7 +59,8 @@ inline std::array<std::atomic<uint64_t>, NumMotivos> g_huecos {};
 inline void Nota(Motivo m) noexcept { g_huecos[m].fetch_add(1, std::memory_order_relaxed); }
 inline const char* Nombre(uint32_t m) {
 	static const char* n[] = {"ninguno", "obtener (estructural)", "memoria escrita por la GPU", "anillo lleno",
-	                          "punto seguro", "copia grande", "validacion en orden", "tarde"};
+	                          "punto seguro", "copia grande", "validacion en orden", "tarde",
+	                          "formateado (cache de texturas)", "sin proteccion concurrente"};
 	return m < NumMotivos ? n[m] : "?";
 }
 

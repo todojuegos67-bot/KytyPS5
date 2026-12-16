@@ -2095,7 +2095,7 @@ void CommandProcessor::FotoMtPaso(const uint32_t* packet, uint32_t opcode) { // 
 				if (p.n == 0) g_salto_reg->Empieza(&vig); // [MT-EJECUTA]
 				g_salto_reg->Apunta(static_cast<uint32_t>(p.n), &vig, nullptr, g_salto_paq); // [MT-EJECUTA]
 				g_salto_ind[p.n] = Mt::Salto::Ind {f.paquete, f.tramo, static_cast<uint16_t>(std::min<uint32_t>(KYTY_PM4_LEN(packet[0]), 0xffffu)), 0}; // [MT-EJECUTA]
-				if (Pm4ClassOf(opcode) == LiveCensus::Pm4Draw) Mt::WeaveKyty::LectorDraw(vig.sh, static_cast<uint32_t>(p.n)); else Mt::WeaveKyty::LectorCorta(); // (int-weave2-b2: la draw a la parcela de los workers) // [MT-WEAVE]
+				if (Pm4ClassOf(opcode) == LiveCensus::Pm4Draw) { Mt::Extractor::Entrada w_en; const Mt::EntradaPm4::Estado w_es {vig.index_type_and_size, vig.num_instances, vig.index_base_addr, vig.draw_indirect_args_base_addr}; const uint64_t w_t = (vig.index_type_and_size & 3u) == 0 ? 2u : (vig.index_type_and_size & 3u) == 1 ? 4u : 1u; if (Mt::EntradaPm4::Decodifica(packet, w_es, w_en) != Mt::EntradaPm4::Bien) Mt::WeaveKyty::LectorCorta(); else Mt::WeaveKyty::LectorDraw(vig.sh, static_cast<uint32_t>(p.n), w_en.indexada ? w_en.dir_indices : 0, !w_en.indexada ? 0 : w_en.indirecta ? uint64_t {vig.index_buffer_size} * w_t : uint64_t {w_en.cuenta} * w_t, w_en.indirecta ? w_en.gpu_args : 0, w_en.indirecta ? 20u : 0u); } else Mt::WeaveKyty::LectorCorta(); // (int-weave2-b2: la draw a la parcela de los workers) // [MT-WEAVE]
 			} // [MT-EJECUTA]
 			p.publicadas.store(++p.n, std::memory_order_release); // [MT-EJECUTA]
 			return; // [MT-EJECUTA]

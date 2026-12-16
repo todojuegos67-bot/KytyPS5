@@ -12,6 +12,8 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "local/local-platform.h"
+#include "local/buffercache-mh.h"
+#include "graphics/guest_gpu/mt/safepoint.h"
 
 #include <chrono>
 #include <cstdio>
@@ -46,6 +48,7 @@ struct Estado {
 	// (Los relojes de C: los escribe el render; aqui solo se leen antes de cada parcela.)
 	Weave::Anillo    escrituras_gpu;
 	Weave::Liberados liberados;
+	Safepoint::Ebr   ebr; // (lector 0 = la serie; 1 + i = worker i)
 	// El lector (solo su hilo): las copias de los HW::Shader por ranura y la parcela abierta.
 	std::array<std::unique_ptr<HW::Shader[]>, Ranuras> copias;
 	uint64_t  sig = 0, dcb = 0;
@@ -92,11 +95,24 @@ void Ejecutor::Hace(ParcelaK& p, Weave::Constructor<BytesImagen>& c, Weave::Mide
 		std::array<vk::DeviceAddress, 2> bloques {};
 		bool                             escribe = false;
 		usos.clear();
-		ex->WeaveNotas(&l.notas, k);
-		ex->WeaveUsos(&usos);
-		const bool ok = ex->WeaveTablaDraw(*e.sh, bloques, &escribe);
-		ex->WeaveUsos(nullptr);
-		ex->WeaveNotas(nullptr, 0);
+		bool ok = false;
+		if (!g_e->ebr.Entra(1 + indice)) { // (la serie pidio un punto seguro: esta draw la hace ella)
+			TablaPol::Nota(TablaPol::Parada);
+		} else {
+			{
+				const BcMh::ReadSection seccion; // (ningun Buffer que se vea aqui se destruye hasta salir)
+				if (!seccion.ok()) {
+					TablaPol::Nota(TablaPol::Concurrente);
+				} else {
+					ex->WeaveNotas(&l.notas, k);
+					ex->WeaveUsos(&usos);
+					ok = ex->WeaveTablaDraw(*e.sh, bloques, &escribe);
+					ex->WeaveUsos(nullptr);
+					ex->WeaveNotas(nullptr, 0);
+				}
+			}
+			g_e->ebr.Sale(1 + indice);
+		}
 		if (!ok) {
 			l.notas.v.resize(l.notas_de[k][0]);
 			c.Descarta();
@@ -107,6 +123,8 @@ void Ejecutor::Hace(ParcelaK& p, Weave::Constructor<BytesImagen>& c, Weave::Mide
 			if (!c.Abierto()) (void)c.Abre(p.inicio);
 			// Las paginas que la draw lee (la prueba de C encuentra una escritura de la GPU posterior) y las que escribe.
 			bool sitio = true;
+			for (const auto& [dir, tam]: {std::pair {e.ib, e.ib_bytes}, std::pair {e.args, e.args_bytes}}) // IB y argumentos
+				for (uint64_t pg = dir >> 12u; tam != 0 && pg <= (dir + tam - 1) >> 12u; ++pg) c.Lee(pg);
 			for (const auto& u: usos)
 				for (uint64_t pg = u.address >> 12u; pg <= (u.address + u.size - 1) >> 12u && sitio; ++pg) {
 					c.Lee(pg);
@@ -128,6 +146,7 @@ bool Pedido() noexcept {
 
 uint32_t Arranca(RenderContext& r, const char* incompatible) {
 	if (g_e != nullptr || !Pedido()) return 0;
+	if (incompatible == nullptr && !BcMh::IndexOn()) incompatible = "falta KYTY_MT=1 (la EBR de la cache de buferes)";
 	if (incompatible != nullptr) {
 		static bool dicho = false;
 		if (!std::exchange(dicho, true)) {
@@ -180,7 +199,7 @@ void LectorCorta() {
 	g_e->rep.Publica(p.serie);
 }
 
-void LectorDraw(const HW::Shader& sh, uint32_t foto) {
+void LectorDraw(const HW::Shader& sh, uint32_t foto, uint64_t ib, uint64_t ib_bytes, uint64_t args, uint64_t args_bytes) {
 	if (!Activo()) return;
 	auto& e = *g_e;
 	if (e.abierta != nullptr && foto != e.foto_ini + e.n_abierta) LectorCorta(); // (no seguidas: otra parcela)
@@ -204,8 +223,13 @@ void LectorDraw(const HW::Shader& sh, uint32_t foto) {
 	}
 	const uint64_t k = e.abierta->serie;
 	e.copias[k % Ranuras][e.n_abierta] = sh;
-	e.lado[k % Ranuras].e[e.n_abierta] = {&e.copias[k % Ranuras][e.n_abierta], foto};
+	e.lado[k % Ranuras].e[e.n_abierta] = {&e.copias[k % Ranuras][e.n_abierta], foto, ib, ib_bytes, args, args_bytes};
 	if (++e.n_abierta == Weave::LlamadasMax) LectorCorta();
+}
+
+bool ParaWorkers() noexcept { return g_e == nullptr || !Activo() || g_e->ebr.Para(0, Safepoint::TopeNs); }
+void SigueWorkers() noexcept {
+	if (g_e != nullptr) g_e->ebr.Sigue();
 }
 
 void      RenderConsume(bool si) noexcept { g_render_consume.store(si, std::memory_order_relaxed); }
@@ -275,7 +299,9 @@ namespace Libs::Graphics::Mt::WeaveKyty {
 bool                                  Pedido() noexcept { return false; }
 uint32_t                              Arranca(RenderContext&, const char*) { return 0; }
 void                                  LectorEmpiezaDcb(uint64_t) {}
-void                                  LectorDraw(const HW::Shader&, uint32_t) {}
+void                                  LectorDraw(const HW::Shader&, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t) {}
+bool                                  ParaWorkers() noexcept { return true; }
+void                                  SigueWorkers() noexcept {}
 void                                  LectorCorta() {}
 void                                  RenderConsume(bool) noexcept {}
 ParcelaK*                             RenderParcela(uint64_t) noexcept { return nullptr; }

@@ -1388,3 +1388,21 @@ Adaptado de DevList1454/KytyPS5 (weave-base, GPL-2): weave-draw.inc, weave-recor
 - PENDIENTE (no hecho aqui): el bucle de parcelas de B2 llama a WeaveTablaDraw (solo bloques); para que haya partes que
   saltar tiene que llamar a TableDrawWeave (con pair/variant/draw_state y una vista de CommandBuffer del worker) y publicar
   ParteHecha. Sin eso el enganche no se activa (0 partes; MT=0 y KYTY_MT=1 iguales que antes).
+
+- (3.a tanda) Lecturas concurrentes del worker, una por una:
+  * Cada draw del worker va dentro de su seccion Safepoint::Ebr (WeaveKyty, lector 1+i; parada pedida -> hueco Parada)
+    y de una BcMh::ReadSection: la serie no destruye ningun Buffer que el worker pueda ver (EraseRetired lo difiere).
+    Sin KYTY_MT=1 (sin esa EBR) el weave no arranca y el log lo dice.
+  * Cache de texturas (HasImageStartingAt, InvalidateMemoryFromGPU): el worker no la lee; V# con formato = hueco "Imagen".
+  * KYTY_ASYNC_COMPUTE (GetBufferIfLive escribe lane_marks) y policy1 split (PolicyBeforeUse escribe): hueco "Concurrente".
+  * Catalogo: CatalogRead compartido del worker contra el CatalogWrite exclusivo de la serie (ya existia).
+  * Epocas de regiones/registro, RegistrationEpoch, StartEpoch: atomicas. Tabla trad1 de la serie: lectura relajada de
+    campos de 8 B; una lectura rota no puede pasar la validacion en orden (compara todos los campos), pero formalmente
+    es una carrera con las escrituras normales de la serie (no se cambiaron para no tocar MT=0).
+  * WeaveKyty::ParaWorkers / SigueWorkers (<= 40 us) para la escritura estructural que lo necesite; hoy ninguna de la
+    serie lo necesita por lo anterior.
+- Hecho anota tambien las paginas del IB (Decodifica del paquete: indice directo = cuenta x tamano; indirecto = el IB
+  entero) y de los argumentos indirectos (20 B). Los VB de las draws de tabla son V# (ya en m_weave_usos).
+- tests/WeaveEbrSim.cpp: cache modelada (tabla de nodos reescritos y retirados; rehecha EN SU SITIO bajo Para), W 2/4,
+  3 M operaciones: 0 lecturas de liberados, 0 incoherentes, espera de la serie <= 49,6 us (< 50). Control 1 (worker sin
+  seccion EBR): 35 528 lecturas de liberados, DETECTADO. Control 2 (serie sin Para): 33 888, DETECTADO. TSan 0 avisos.
