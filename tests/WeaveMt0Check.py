@@ -16,12 +16,20 @@ sustituidas = {
         'bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data,',
         '                                 std::array<vk::DeviceAddress, 2>& blocks, bool* writes) {',
         '\tauto&      upload       = buffer_cache.GetTableUploadBuffer();',
-        # (int-weave2-b3) TableDraw -> TableDrawT<Serie>: su firma (cuerpo igual)
+        '\t\t\t\t\t\t\t\t\t\trange->coverage = buffer_cache.GpuCoverageEpoch();',
+        '\t\t\t\t\t\t\tif (eligible) range->registration = buffer_cache.RegistrationEpoch(); // (bloques-rapido)',
+        '\t\t\t\t\t\t\t\t\trange->used = ++table.trad1_clock;',
+        '\t\t\t\t\t\t\t\t*range = {.address      = address,',
+        '\t\t\t\t\t\t\t\t          .size         = size,',
+        '\t\t\t\t\t\t\t\t          .device       = device,',
+        '\t\t\t\t\t\t\t\t          .owner        = id,',
+        '\t\t\t\t\t\t\t\t          .owner_buffer = owner,',
+        '\t\t\t\t\t\t\t\t          .registration = buffer_cache.RegistrationEpoch(),',
+        '\t\t\t\t\t\t\t\t          .coverage     = buffer_cache.GpuCoverageEpoch(),',
         'RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, TablePair& pair, TableVariant& variant,',
         '                                                      const NativeXprDrawState& draw_state,',
         '                                                      std::span<const uint64_t> commands, uint64_t index_base,',
-        '                                                      uint64_t index_bytes, vk::IndexType index_type,',
-        '                                                      const NativeXprDirectDraw* direct) {'],
+        '                                                      uint64_t index_bytes, vk::IndexType index_type,'],
 }
 ok = True
 for a in archivos:

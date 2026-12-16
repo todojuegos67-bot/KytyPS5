@@ -1426,3 +1426,7 @@ Adaptado de DevList1454/KytyPS5 (weave-base, GPL-2): weave-draw.inc, weave-recor
   y huecos por motivo (forma, store, adjuntos, set, bloques, indices/argumentos, memoria GPU, sucio sin copia, epoca...).
 - Riesgos que quedan sin prueba en el juego: TableEvaluate se ejecuta por primera vez con Role != 0 sin Spec; si una
   parte se reproduce en otro tick que el del worker se corta (Prueba), lo que puede bajar la cobertura.
+- (4.a tanda) Carrera trad1 cerrada: las escrituras de la serie a TableXpr::Trad1Range van por atomic_ref relajado
+  (TableXpr::T1St / Trad1Store, campo a campo, la direccion la ultima; lineas [MT-WEAVE]) y las lecturas del worker
+  tambien (Trad1Peek / Trad1Dif::LeeEntrada). En x86 es el mismo mov: MT=0 igual. WeaveMt0Check acepta exactamente
+  esas lineas sustituidas (lista `sustituidas`); su control sigue detectando una linea sin marca.

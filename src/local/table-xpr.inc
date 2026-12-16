@@ -464,6 +464,14 @@ struct RenderExecutor::TableXpr {
 	}
 	// (int-weave2-b2) Las entradas trad1 publicadas para los workers del weave (solo lectura; Trad1Peek). // [MT-WEAVE]
 	std::atomic<Trad1Range*> weave_trad1 {nullptr}; // [MT-WEAVE]
+	// (int-weave2-b2) Escrituras de la serie a las entradas trad1: relajadas atomicas (los workers las leen igual; en x86 // [MT-WEAVE]
+	// es el mismo mov). Campo a campo; la direccion la ultima. // [MT-WEAVE]
+	template <class T> static void T1St(T& campo, T v) noexcept { std::atomic_ref<T>(campo).store(v, std::memory_order_relaxed); } // [MT-WEAVE]
+	static void Trad1Store(Trad1Range& r, const Trad1Range& v) noexcept { // [MT-WEAVE]
+		T1St(r.size, v.size), T1St(r.device, v.device), T1St(r.owner.index, v.owner.index), T1St(r.owner.generation, v.owner.generation); // [MT-WEAVE]
+		T1St(r.owner_buffer, v.owner_buffer), T1St(r.registration, v.registration), T1St(r.coverage, v.coverage), T1St(r.used, v.used); // [MT-WEAVE]
+		T1St(r.address, v.address); // [MT-WEAVE]
+	} // [MT-WEAVE]
 	[[nodiscard]] const Trad1Range* Trad1Peek(uint64_t address, uint64_t size) const { // [MT-WEAVE] (como Trad1Find, sin escribir)
 		const Trad1Range* r = weave_trad1.load(std::memory_order_acquire); // [MT-WEAVE]
 		if (r == nullptr) return nullptr; // [MT-WEAVE]
@@ -2895,13 +2903,13 @@ bool RenderExecutor::TableBlocksT(TablePair& pair, std::array<std::span<const ui
 									const bool exact = buffer_cache.Trad1CoverageExact(address, size);
 									if (Techo::On()) Trad1Prueba::Count(exact ? Trad1Prueba::CCovExactOk : Trad1Prueba::CCovReal);
 									if (active && exact) {
-										range->coverage = buffer_cache.GpuCoverageEpoch();
+										TableXpr::T1St(range->coverage, buffer_cache.GpuCoverageEpoch()); // [MT-WEAVE]
 										eligible        = true;
 										if (Techo::On()) Trad1Prueba::Count(Trad1Prueba::CCovWon);
 									}
 								}
 							} else eligible = true;
-							if (eligible) range->registration = buffer_cache.RegistrationEpoch(); // (bloques-rapido)
+							if (eligible) TableXpr::T1St(range->registration, buffer_cache.RegistrationEpoch()); // (bloques-rapido) [MT-WEAVE]
 							if (eligible && trad1 == 1) {
 								const bool     sample = Trad1::SampleFast(tg);
 								const uint64_t start  = sample ? __rdtsc() : 0;
@@ -2910,7 +2918,7 @@ bool RenderExecutor::TableBlocksT(TablePair& pair, std::array<std::span<const ui
 								                                    range->registration, range->coverage)) {
 									taken       = true;
 									device      = range->device;
-									range->used = ++table.trad1_clock;
+									TableXpr::T1St(range->used, ++table.trad1_clock); // [MT-WEAVE]
 									++tg.hits;
 									region_epochs.fill({UINT64_MAX, 0}); // (the drain may have moved them)
 									// (trad1-fmt) as the full path's after ObtainBuffer: the images over it are stale.
@@ -3005,14 +3013,14 @@ bool RenderExecutor::TableBlocksT(TablePair& pair, std::array<std::span<const ui
 							}
 							if (trad1 != 0) Trad1Prueba::NoteKept(address, size); // (trad1-prueba, solo TECHO)
 							if (trad1 != 0)
-								*range = {.address      = address,
-								          .size         = size,
-								          .device       = device,
-								          .owner        = id,
-								          .owner_buffer = owner,
-								          .registration = buffer_cache.RegistrationEpoch(),
-								          .coverage     = buffer_cache.GpuCoverageEpoch(),
-								          .used         = ++table.trad1_clock};
+								TableXpr::Trad1Store(*range, {.address      = address, // [MT-WEAVE]
+								          .size         = size, // [MT-WEAVE]
+								          .device       = device, // [MT-WEAVE]
+								          .owner        = id, // [MT-WEAVE]
+								          .owner_buffer = owner, // [MT-WEAVE]
+								          .registration = buffer_cache.RegistrationEpoch(), // [MT-WEAVE]
+								          .coverage     = buffer_cache.GpuCoverageEpoch(), // [MT-WEAVE]
+								          .used         = ++table.trad1_clock}); // [MT-WEAVE]
 						}
 						if (trad1 != 0 && !formatted) Trad1::MaybeReport(LiveControl::g_flips.load(std::memory_order_relaxed));
 						if (trad1 != 0 && formatted) Trad1Fmt::MaybeReport(LiveControl::g_flips.load(std::memory_order_relaxed));
@@ -3416,10 +3424,10 @@ bool RenderExecutor::WeaveAplicaTrad1(const Mt::Trad1Dif::Nota& n) { // [MT-WEAV
 	    buffer_cache.GetBufferIfLive(range.owner) != range.owner_buffer || // [MT-WEAVE]
 	    buffer_cache.Trad1CoverageMoved(n.address, n.size, range.coverage)) // [MT-WEAVE]
 		return false; // [MT-WEAVE]
-	range.registration = buffer_cache.RegistrationEpoch(); // [MT-WEAVE]
+	TableXpr::T1St(range.registration, buffer_cache.RegistrationEpoch()); // [MT-WEAVE]
 	if (!buffer_cache.Trad1RenoteWritten(range.owner, range.owner_buffer, n.address, n.size, range.registration, range.coverage)) // [MT-WEAVE]
 		return false; // [MT-WEAVE]
-	range.used = ++table.trad1_clock; // [MT-WEAVE]
+	TableXpr::T1St(range.used, ++table.trad1_clock); // [MT-WEAVE]
 	++Trad1::g.hits; // [MT-WEAVE]
 	return true; // [MT-WEAVE]
 } // [MT-WEAVE]
