@@ -113,10 +113,11 @@ struct Lector { // (Kyty.Foto con el trabajo del lector: copia + fotos + registr
 int main(int argc, char** argv) {
 	const uint64_t total = argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 1000000;
 	const int      ctrl  = argc > 2 ? std::atoi(argv[2]) : 0;
+	const bool     al_ultimo = argc > 4 && std::atoi(argv[4]) == 1; // (modo del emulador: al paquete de la ULTIMA draw, que la serie recorre marcada)
 	std::mt19937_64 r(argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 1234);
 	auto lec = std::make_unique<Lector>();
 	std::thread th([&] { lec->Bucle(); });
-	uint64_t draws = 0, saltos = 0, saltadas = 0, traducidas_en_saltos = 0, difs = 0, difs_cuenta = 0, bloques_ap = 0, bloques_reg = 0;
+	uint64_t traducidas_ultima = 0, draws = 0, saltos = 0, saltadas = 0, traducidas_en_saltos = 0, difs = 0, difs_cuenta = 0, bloques_ap = 0, bloques_reg = 0;
 	Img      serie {}, ref {};
 	for (auto& x: serie.w) x = static_cast<uint32_t>(r());
 	ref = serie;
@@ -151,6 +152,7 @@ int main(int argc, char** argv) {
 					const auto t0 = std::chrono::steady_clock::now();
 					// SALTO: estado de la foto i (= el de la serie aqui) -> bloques (i, L] -> efecto del ultimo draw
 					uint32_t ap = 0, nb = 0;
+					const uint32_t Lr = al_ultimo ? L : L; (void)Lr;
 					const bool ok = lec->reg.Aplica(i, L, [&](uint32_t off, const uint8_t* b, uint32_t n) {
 						if (ctrl == 1 && nb++ == 3) return; // control 1: un bloque sin aplicar
 						std::memcpy(reinterpret_cast<uint8_t*>(serie.w) + off, b, n);
@@ -159,14 +161,15 @@ int main(int argc, char** argv) {
 						(void)lec->reg.Aplica(i, i + 1 <= L ? i + 1 : L, [&](uint32_t off, const uint8_t* b, uint32_t n) { std::memcpy(reinterpret_cast<uint8_t*>(serie.w) + off, b, n); });
 					if (ok) {
 						const auto& last = lec->ind[L];
-						serie.w[PalSgpr] = last.paquete[1], serie.w[PalRunSkip] = 0;
 						uint32_t cp = 0, cd = 0;
 						lec->reg.Cuentas(i, L, cp, cd);
 						if (ctrl == 3) ++cp; // control 3: cuentas mal sumadas
-						paq_s += cp + 1, dr_s += cd + 1; // (+1: el paquete del primer draw i)
+						if (al_ultimo) paq_s += cp, dr_s += cd; // (draws i..L-1 y sus paquetes; la L la recorre la serie)
+						else serie.w[PalSgpr] = last.paquete[1], serie.w[PalRunSkip] = 0, paq_s += cp + 1, dr_s += cd + 1; // (+1: el paquete del primer draw i)
 						bloques_ap += ap, ++saltos, saltadas += L - i + 1;
-						at = static_cast<size_t>(last.paquete - d.w.data()) + last.len;
-						k = L + 1;
+						at = static_cast<size_t>(last.paquete - d.w.data()) + (al_ultimo ? 0u : last.len);
+						k = al_ultimo ? L : L + 1;
+						if (al_ultimo) Ejecuta(last.paquete, serie, paq_s, dr_s), at += last.len, k = L + 1, ++traducidas_ultima;
 						ns_salto += std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
 						// comprobacion: el estado tras el salto == referencia en el mismo punto
 						Img chk = lec->inicial; uint32_t a = 0, b = 0;
@@ -193,6 +196,7 @@ int main(int argc, char** argv) {
 	}
 	lec->parar.store(true), lec->pedido.fetch_add(1), lec->pedido.notify_one();
 	th.join();
+	if (al_ultimo) std::printf("(modo emulador: la ultima draw de cada parte la recorre la serie marcada: %llu = 1 por salto; las de en medio, 0)\n", (unsigned long long)traducidas_ultima);
 	std::printf("SaltoSim control %d: draws %llu, saltos %llu, draws en partes saltadas %llu (%.1f %%), draws TRADUCIDOS por la serie en partes saltadas %llu, "
 	            "bloques aplicados por salto %.1f, salto %.0f ns de media; DIFERENCIAS de estado %llu, de cuentas %llu\n",
 	            ctrl, (unsigned long long)draws, (unsigned long long)saltos, (unsigned long long)saltadas, 100.0 * saltadas / draws,

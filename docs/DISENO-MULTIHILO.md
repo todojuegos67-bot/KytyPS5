@@ -1291,3 +1291,20 @@ comparados, ultima escritura por bloque de 64 B), `weave-reader.inc` (128 llamad
   ~605/fot) grabado por el worker como Accion: 99,3 % empalmadas y 57,0 draws/parte (cumple >= 80 % y >= 30). Si el
   gancho queda como Hueco: 99,3 % pero 13,8 draws/parte (NO cumple). La parte B debe grabar el gancho en orden.
 - NO enganchado aun al emulador (graphicsRun.cpp sin tocar): FotoMt0Check 1932a3a11 y EjecutaMt0Check 01956ca22 OK.
+
+### 42.2 (int-weave2-a) Lector, ruta rapida y salto (adaptado de DevList1454/KytyPS5 weave-base, GPL-2)
+- Lector: el hilo Kyty.Foto copia la DCB (Copia::Toma), escanea tablas e IB y ordena, ANTES de la pasada; el render solo
+  copia el estado inicial y encola el puntero (`Pasada::leer`). Termina/Etiqueta/tablas indirectas esperan `g_rep_copiada`.
+- Ruta rapida (KYTY_MT=1 sin verificador; KYTY_MT_SALTO=0 la quita): por paquete solo la marca y, en tablas indirectas, la
+  comparacion con la instantanea; por draw el indice compacto `Salto::Ind` (16 B): sin foto, sin tramo o tramo perdido ->
+  exactamente MT=0 (Reclama una vez por tramo).
+- Salto (`mt/salto.h`, su RegisterLog/WeaveSkip): en la primera draw de un segmento EJECUTADO la serie salta al paquete de
+  la ULTIMA draw, con la ultima escritura de cada bloque de 64 B de las fotos (i, L] y las cuentas por sumas prefijas;
+  las draws i..L-1 no se traducen ni se anotan. La ultima se recorre marcada (sin grabar) para que su AcquireRenderTargets
+  deje los adjuntos; solo se salta si los usos de las de en medio son solo lectura o adjuntos que la ultima tambien usa, sin
+  FrameGen capturando y dentro de la misma IB. (Su weave salta tambien la ultima: requiere sus "acciones" de cache.)
+- Pruebas: tests/SaltoSim.cpp 3 M draws, 0 diferencias de estado y de cuentas (modo DSW y modo emulador), controles 1-3
+  detectados; TSan 0 avisos. tests/SerieRapidaBench.cpp con las llamadas del log 080339 (15 DCB, 15 500 paquetes,
+  6 700 draws, 0 ejecutadas): 0,06-0,08 ms/fot (antes 2,7-3,0). FotoMt0Check/EjecutaMt0Check OK; clang y -fms igual.
+- Pendiente: enganchar Hecho::fin / AplicaLog de mt/weaveParcela.h cuando exista el worker de la parte B (hoy el salto
+  usa los segmentos de T existentes; misma semantica: ultima escritura por bloque y salto del cursor).

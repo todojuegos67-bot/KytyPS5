@@ -130,6 +130,7 @@ struct Ind {
 // con esa direccion en las <= Ventana publicadas por delante. Ninguno: sin foto (la ruta es la de MT=0).
 inline constexpr uint32_t Ventana = 256;
 [[nodiscard]] inline uint32_t Busca(const Ind* ind, uint32_t pub, uint32_t k, const uint32_t* paquete) noexcept {
+	if (k >= pub) return Ninguno; // (nada publicado por delante: sin leer lo que la pasada aun escribe)
 	for (uint32_t j = k, fin = pub - k > Ventana ? k + Ventana : pub; j < fin; ++j)
 		if (ind[j].paquete == paquete) return j;
 	return Ninguno;
