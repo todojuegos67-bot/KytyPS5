@@ -779,7 +779,7 @@ static BufRes ModeloBuferes(uint64_t draws, uint64_t seed, int control) {
 // sube); =2 argumentos sucios tomados (el turno no sube argumentos); =3 lee-escribe en el worker con la bandera encendida
 // (falta la barrera por draw que hace la serie).
 struct SetRes { uint64_t draws = 0, made = 0, stale = 0, uploads = 0, cut = 0; };
-static SetRes ModeloSet(uint64_t draws, uint64_t seed, int control, double f_raw, double f_idx, bool raw_flag) {
+static SetRes ModeloSet(uint64_t draws, uint64_t seed, int control, double f_raw, double f_idx, bool raw_flag, bool raw_worker = false) {
 	std::mt19937_64                        rng(seed);
 	std::uniform_real_distribution<double> u(0, 1);
 	SetRes                                 r;
@@ -791,6 +791,7 @@ static SetRes ModeloSet(uint64_t draws, uint64_t seed, int control, double f_raw
 		if (u(rng) < p_set / (1 - p_pkt - p_var)) {
 			const bool raw = u(rng) < f_raw;
 			if (!raw) continue;                                   // no existe / rechazado / bda: sigue hueco
+			if (!raw_worker && control != 3) continue;            // (sin KYTY_WEAVE_RAW_WORKER=1: hueco, como 0138278b3)
 			if (raw_flag && control != 3) continue;               // bandera: hueco, como el fork
 			if (raw_flag && control == 3) { ++r.stale; continue; } // sin la barrera de la serie
 		}
@@ -844,11 +845,12 @@ int main(int argc, char** argv) {
 		const uint64_t n   = uint64_t(frames) * 100000ull;
 		for (const double f_raw: {0.0, 0.5, 1.0})
 			for (const double f_idx: {0.0, 0.5, 1.0})
-				for (const bool flag: {false, true}) {
-					const auto r = ModeloSet(n, seed + uint64_t(f_raw * 10 + f_idx * 100 + flag), control, f_raw, f_idx, flag);
-					std::printf("SET f_raw %.1f f_idx %.1f bandera %d: hechas por workers %.1f %% del TOTAL (log: 18 %%) | subidas "
+				for (const bool flag: {false, true})
+				for (const bool rw: {false, true}) {
+					const auto r = ModeloSet(n, seed + uint64_t(f_raw * 10 + f_idx * 100 + flag), control, f_raw, f_idx, flag, rw);
+					std::printf("SET f_raw %.1f f_idx %.1f bandera %d raw-worker %d: hechas por workers %.1f %% del TOTAL (log: 18 %%) | subidas "
 					            "en el turno %.1f %% | cortes %.2f %% | viejas %llu\n",
-					            f_raw, f_idx, flag, 100.0 * r.made / r.draws, 100.0 * r.uploads / r.draws, 100.0 * r.cut / r.draws,
+					            f_raw, f_idx, flag, rw, 100.0 * r.made / r.draws, 100.0 * r.uploads / r.draws, 100.0 * r.cut / r.draws,
 					            (unsigned long long)r.stale);
 					bad |= r.stale != 0;
 				}

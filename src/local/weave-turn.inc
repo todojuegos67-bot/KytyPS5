@@ -175,8 +175,13 @@ bool RenderExecutor::WeaveOpen(Weave::Parcel& parcel, bool copies_matched,
 	// Nothing of it to open: its walk spoiled, no draw made, no slab, or a pipeline evicted since it began (a handle
 	// its binds recorded may be gone; one evicted later is the strand test's).
 	if (r.spoiled || r.lost || r.made.empty() || r.slab.ring < 0 || begun.slab < 0 ||
-	    PipelineEvictionCount() != r.evictions)
+	    PipelineEvictionCount() != r.evictions) {
+		Weave::Cuenta(Weave::g_abre_why, r.spoiled || r.lost ? Weave::AbreWhy::Estropeada
+		                                 : r.made.empty()     ? Weave::AbreWhy::SinDraws
+		                                 : r.slab.ring < 0 || begun.slab < 0 ? Weave::AbreWhy::SinLosa
+		                                                                     : Weave::AbreWhy::Pipelines); // ([weave-abre])
 		return false;
+	}
 	// (Its worker's page chains filled its page table, so it noted the rest today's way: counted for each parcel
 	// tested.)
 	if (r.chains_fell_back) LiveCounters::Add(LiveCounters::WeavePageChainsFallbacks);

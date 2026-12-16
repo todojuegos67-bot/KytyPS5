@@ -478,6 +478,17 @@ static void WeaveLiveLine() {
 	            (unsigned long long)vw[4], (unsigned long long)iw[0], (unsigned long long)iw[1], (unsigned long long)iw[2],
 	            (unsigned long long)(cpu - prev_cpu));
 	prev_val = val, prev_cpu = cpu;
+	// (int-traslado-worker, [weave-abre]) Cada parcela cortada no abierta, por su motivo: los rechazos de [weave], las
+	// estropeadas por el lector y estos (antes callados).
+	constexpr uint32_t nab = static_cast<uint32_t>(Weave::AbreWhy::Count);
+	static uint64_t    prev_ab[nab] {};
+	uint64_t           ab[nab] {};
+	delta(Weave::g_abre_why, prev_ab, nab, ab);
+	std::printf("[weave-abre] no abiertas sin rechazo: detras %llu desconfiada %llu sin-terminar %llu saltada %llu estropeada %llu "
+	            "sin-draws %llu sin-losa %llu pipelines %llu sin-empezar %llu\n",
+	            (unsigned long long)ab[0], (unsigned long long)ab[1], (unsigned long long)ab[2], (unsigned long long)ab[3],
+	            (unsigned long long)ab[4], (unsigned long long)ab[5], (unsigned long long)ab[6], (unsigned long long)ab[7],
+	            (unsigned long long)ab[8]);
 	std::fflush(stdout);
 }
 
@@ -536,6 +547,9 @@ bool CommandProcessor::WeaveAt(Pm4Execution& execution) {
 		// makes it today's way.)
 		if (state == Weave::Parcel::Taken || state == Weave::Parcel::Cut)
 			LiveCounters::Add(LiveCounters::WeaveParcelsRefusedLate);
+		else
+			Weave::Cuenta(Weave::g_abre_why, state == Weave::Parcel::Free || state == Weave::Parcel::Filling
+			                                     ? Weave::AbreWhy::SinTerminar : Weave::AbreWhy::Saltada); // ([weave-abre])
 		Weave::PassParcel(parcel);
 		return false;
 	}
@@ -586,6 +600,7 @@ int64_t CommandProcessor::WeaveFind(const Pm4Execution::BufferCursor& cursor) {
 		    parcel.sequence < g_weave_order.sequence ||
 		    (parcel.sequence == g_weave_order.sequence && (parcel.guest != base || parcel.first < packet));
 		if (!behind && !distrusted) break;
+		Weave::Cuenta(Weave::g_abre_why, distrusted ? Weave::AbreWhy::Desconfiada : Weave::AbreWhy::Detras); // ([weave-abre])
 		Weave::PassParcel(parcel);
 	}
 	if (order.cursor < published) {

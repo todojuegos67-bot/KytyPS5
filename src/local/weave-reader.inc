@@ -582,6 +582,7 @@ void CommandProcessor::WeaveWalk(uint32_t worker, Weave::Parcel& parcel) {
 	WeaveCopiesList(parcel);
 	if (!executor.WeaveParcelBegin(worker, parcel, m_ctx, m_ucfg, m_sh_ctx)) {
 		if (parcel.result) parcel.result->spoiled = true; // (nothing of it made: never opened)
+		Weave::Cuenta(Weave::g_abre_why, Weave::AbreWhy::SinEmpezar); // ([weave-abre])
 		return;
 	}
 	// The register log, by made draw: the image's 64-byte blocks that changed since the last made draw's end (`at_last`

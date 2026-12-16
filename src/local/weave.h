@@ -250,6 +250,11 @@ inline std::atomic<uint64_t> g_set_why[static_cast<uint32_t>(SetWhy::Count)] {};
 inline std::atomic<uint64_t> g_var_why[static_cast<uint32_t>(VarWhy::Count)] {};
 inline std::atomic<uint64_t> g_ia_why[static_cast<uint32_t>(IaWhy::Count)] {};
 inline std::atomic<uint64_t> g_set_validar {0}, g_ia_cpu_tomados {0}; // (sets sin probar validados por el turno; IB de la CPU subidos por el turno)
+// (int-traslado-worker, linea [weave-abre]) Por que una parcela cortada no se abrio, en los caminos que antes no se
+// contaban: el hilo de la GPU ya paso su primer paquete (detras) o desconfiaba de ella; su worker no la tomo o la
+// solto (sin-terminar: Free/Filling; saltada: Skipped/Releasing); y los motivos callados de WeaveOpen y WeaveWalk.
+enum class AbreWhy : uint8_t { Detras, Desconfiada, SinTerminar, Saltada, Estropeada, SinDraws, SinLosa, Pipelines, SinEmpezar, Count };
+inline std::atomic<uint64_t> g_abre_why[static_cast<uint32_t>(AbreWhy::Count)] {};
 template <class E>
 inline void Cuenta(std::atomic<uint64_t>* tabla, E e) noexcept { tabla[static_cast<uint32_t>(e)].fetch_add(1, std::memory_order_relaxed); }
 
