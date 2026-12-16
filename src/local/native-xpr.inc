@@ -3489,6 +3489,96 @@ bool RenderExecutor::NativeXprTargetsCurrent(const NativeXprDrawState& draw_stat
 	return true;
 }
 
+// (int-traslado-worker) NativeXprTargetsProve: de DevList1454/KytyPS5-DSW (GPL-2-only), native-xpr.inc; la prueba de
+// NativeXprTargetsCurrent sin escribir en el estado de la draw (el de un worker). // [MT-WEAVE]
+bool RenderExecutor::NativeXprTargetsProve(const NativeXprDrawState& draw_state, NativeXprTargetsProof& proof, // [MT-WEAVE]
+                                           bool shortcut_allowed) { // [MT-WEAVE]
+	auto&      textures = m_context.GetTextureCache(); // [MT-WEAVE]
+	const auto checked  = textures.ResolutionEpoch(); // [MT-WEAVE]
+	// (A live id is the same object: an erase moves its slot's generation, which the id names. The image itself, a cold
+	// line per target, is not read; nor the slots while no image was erased since the last check.)
+	const auto mode     = kyty_local_targets_shortcut.load(std::memory_order_relaxed); // [MT-WEAVE]
+	const bool shortcut = mode != 0 && shortcut_allowed; // [MT-WEAVE]
+	const auto erased   = textures.EraseEpoch(); // [MT-WEAVE]
+	const auto mismatch = [&](const char* what) { // [MT-WEAVE]
+		static std::atomic<uint32_t> reports {0}; // [MT-WEAVE]
+		LiveCounters::Add(LiveCounters::ShortcutMismatches); // [MT-WEAVE]
+		if (reports.fetch_add(1, std::memory_order_relaxed) < 32) std::printf("TARGETS-SHORTCUT MISMATCH: %s\n", what); // [MT-WEAVE]
+	}; // [MT-WEAVE]
+	if (!shortcut || draw_state.targets_erased != erased) { // [MT-WEAVE]
+		for (const auto& target: draw_state.targets) // [MT-WEAVE]
+			if (!textures.m_slot_images.is_allocated(target.id)) return false; // [MT-WEAVE]
+	} else if (mode == 2) { // [MT-WEAVE]
+		for (const auto& target: draw_state.targets) // [MT-WEAVE]
+			if (!textures.m_slot_images.is_allocated(target.id)) { // [MT-WEAVE]
+				mismatch("an erased target with no erase since the last check"); // [MT-WEAVE]
+				return false; // [MT-WEAVE]
+			} // [MT-WEAVE]
+	} // [MT-WEAVE]
+	auto epoch      = draw_state.targets_epoch; // [MT-WEAVE]
+	auto span_begin = draw_state.targets_span_begin; // [MT-WEAVE]
+	auto span_end   = draw_state.targets_span_end; // [MT-WEAVE]
+	// No registration over the targets' span since they were proven (the log's): each target's first page saw none,
+	// as IsTargetCurrent would find. (The epoch moves a few times a frame somewhere; each state used after it read its
+	// targets and their pages' stamps, ~1% of the render thread at Latria.)
+	if (shortcut && epoch != 0 && epoch != textures.ResolutionEpoch()) { // [MT-WEAVE]
+		if (span_end == 0 && !draw_state.targets.empty()) { // [MT-WEAVE]
+			span_begin = UINT64_MAX; // [MT-WEAVE]
+			for (const auto& target: draw_state.targets) { // [MT-WEAVE]
+				span_begin = std::min(span_begin, target.requested.data.address); // [MT-WEAVE]
+				span_end   = std::max(span_end, target.requested.data.address + 1); // [MT-WEAVE]
+			} // [MT-WEAVE]
+		} // [MT-WEAVE]
+		bool known = false; // [MT-WEAVE]
+		if (span_end > span_begin && // [MT-WEAVE]
+		    !textures.RegistrationsOverlapSince(span_begin, span_end - span_begin, epoch, known) && known) { // [MT-WEAVE]
+			if (mode == 2) // [MT-WEAVE]
+				for (const auto& target: draw_state.targets) { // [MT-WEAVE]
+					auto target_epoch = epoch; // [MT-WEAVE]
+					if (!textures.IsTargetCurrent(target.id, target.requested, target_epoch)) { // [MT-WEAVE]
+						mismatch("a target not current with no registration over the span since"); // [MT-WEAVE]
+						return false; // [MT-WEAVE]
+					} // [MT-WEAVE]
+				} // [MT-WEAVE]
+			epoch = checked; // [MT-WEAVE]
+		} // [MT-WEAVE]
+	} // [MT-WEAVE]
+	if (epoch != textures.ResolutionEpoch()) { // [MT-WEAVE]
+		uint64_t proven = UINT64_MAX; // [MT-WEAVE]
+		for (const auto& target: draw_state.targets) { // [MT-WEAVE]
+			auto target_epoch = epoch; // [MT-WEAVE]
+			if (!textures.IsTargetCurrent(target.id, target.requested, target_epoch)) return false; // [MT-WEAVE]
+			proven = std::min(proven, target_epoch); // [MT-WEAVE]
+		} // [MT-WEAVE]
+		epoch = proven != UINT64_MAX ? proven : textures.ResolutionEpoch(); // [MT-WEAVE]
+	} // [MT-WEAVE]
+	proof = {.epoch = epoch, .erased = erased, .checked = checked, .span_begin = span_begin, .span_end = span_end}; // [MT-WEAVE]
+	return true; // [MT-WEAVE]
+} // [MT-WEAVE]
+
+// (Solo lectura, fuera del hilo de GPU, que adquiere y transita los adjuntos al grabar: el estado de barrera de cada
+// imagen se lee bajo su cerrojo de estado.) Lo que NativeXprEmitTargets no negaria ni grabaria, con sus mismas
+// condiciones: imagen viva del mismo serial, registrada, sin religar, de la GPU, sin clear rapido pendiente desde la
+// ultima emision, y entera en la disposicion del adjunto (un estado por subrecurso: la transita). Un worker pregunta
+// IsMetaCleared sin esperar el cerrojo de la cache (LockToAsk: si lo esperaria, contesta "pendiente": se niega).
+bool RenderExecutor::NativeXprTargetsPlaced(const NativeXprDrawState& draw_state) const { // [MT-WEAVE]
+	auto&      textures   = m_context.GetTextureCache(); // [MT-WEAVE]
+	const auto meta_epoch = textures.MetaEpoch(); // [MT-WEAVE]
+	for (const auto& target: draw_state.targets) { // [MT-WEAVE]
+		const auto* image = textures.m_slot_images.try_get(target.id); // [MT-WEAVE]
+		if (image == nullptr || image->serial != target.serial || !image->registered || image->binding.needs_rebind || // [MT-WEAVE]
+		    !image->SafeToDownload()) // [MT-WEAVE]
+			return false; // [MT-WEAVE]
+		if (target.metadata != 0 && draw_state.meta_epoch != meta_epoch && // [MT-WEAVE]
+		    textures.IsMetaCleared(target.metadata, target.slice, nullptr, nullptr, // [MT-WEAVE]
+		                           target.requested.metadata.kind == ImageMetadataKind::Dcc)) // [MT-WEAVE]
+			return false; // [MT-WEAVE]
+		const Image::StateLock lock(*image); // [MT-WEAVE]
+		if (image->CurrentState().layout != target.layout || !image->backing.subresource_states.empty()) return false; // [MT-WEAVE]
+	} // [MT-WEAVE]
+	return true; // [MT-WEAVE]
+} // [MT-WEAVE]
+
 bool RenderExecutor::NativeXprEmit(CommandBuffer& buffer, NativeXprRecord& record,
                                    const NativeXprDrawState& draw_state,
                                    const PipelineCache::Pipeline& pipeline,

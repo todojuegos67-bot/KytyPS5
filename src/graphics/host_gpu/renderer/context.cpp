@@ -46,6 +46,22 @@ namespace Libs::Graphics {
 CommandBuffer::CommandBuffer(CommandScheduler& scheduler)
     : m_context(scheduler.Context()), m_graphics(scheduler.Graphics()) {}
 
+// (int-traslado-worker) De DevList1454/KytyPS5-DSW (GPL-2-only), context.cpp: la vista de un worker del weave // [MT-WEAVE]
+// (render.h): el contexto, los graficos y el handle de `real` (apuntado luego al marcador aparte, Aim), con los registros
+// propios del worker. Su generacion grafica no la tiene ni alcanzara ningun otro CommandBuffer (2^20 llamadas a
+// InvalidateGraphicsState de separacion, desde 2^61): las caches de emision por (handle, generacion) nunca toman el estado
+// ligado de otro buffer por el suyo.
+CommandBuffer::CommandBuffer(const CommandBuffer& real, HW::Context& registers, HW::UserConfig& user_config, // [MT-WEAVE]
+                             HW::Shader& shaders) // [MT-WEAVE]
+    : m_context(real.m_context), m_graphics(real.m_graphics) { // [MT-WEAVE]
+	static std::atomic<uint64_t> g_view_generation {uint64_t {1} << 61u}; // [MT-WEAVE]
+	m_buffer              = real.m_buffer; // [MT-WEAVE]
+	m_registers           = &registers; // [MT-WEAVE]
+	m_user_config         = &user_config; // [MT-WEAVE]
+	m_shaders             = &shaders; // [MT-WEAVE]
+	m_graphics_generation = g_view_generation.fetch_add(uint64_t {1} << 20u, std::memory_order_relaxed); // [MT-WEAVE]
+} // [MT-WEAVE]
+
 bool CommandBuffer::IsInvalid() const {
 	return m_buffer == nullptr;
 }
@@ -337,5 +353,17 @@ void CommandBuffer::ResumeRendering(const RenderState& state) const {
 bool CommandBuffer::RenderingWith(const RenderState& state) const {
 	return m_rendering && SameRendering(m_render_state, state);
 }
+
+// (int-traslado-worker) De DevList1454/KytyPS5-DSW (GPL-2-only), context.cpp. La vista de un worker, dentro de su hebra: // [MT-WEAVE]
+// el pase en curso cerrado y `next` abierto, ambos grabados en el buffer de la vista. El primer pase de la hebra es del
+// turno (abierto en el buffer del hilo de GPU), asi que la vista no guarda pase propio: queda como fuera de uno (el
+// empalme del turno adopta el pase que deja abierto una parte, AdoptRendering).
+void CommandBuffer::PassChange(const RenderState& next) { // [MT-WEAVE]
+	Handle().endRendering(); // [MT-WEAVE]
+	m_rendering = false; // [MT-WEAVE]
+	BeginRendering(next); // [MT-WEAVE]
+	m_rendering    = false; // [MT-WEAVE]
+	m_render_state = {}; // [MT-WEAVE]
+} // [MT-WEAVE]
 
 } // namespace Libs::Graphics

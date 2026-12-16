@@ -87,6 +87,8 @@ HUELLAS = {
     'src/graphics/host_gpu/renderer/cache/textureCache.h:quitadas': '4096adf99841647f',
     'src/graphics/host_gpu/renderer/depthRenderTarget.h': '2b5833483ab8e80b',
     'src/graphics/host_gpu/renderer/depthRenderTarget.h:quitadas': 'e3b0c44298fc1c14',
+    'src/graphics/host_gpu/renderer/context.cpp': 'e3b0c44298fc1c14',
+    'src/graphics/host_gpu/renderer/context.cpp:quitadas': 'e3b0c44298fc1c14',
     'src/graphics/host_gpu/renderer/image/image.cpp': 'e3b0c44298fc1c14',
     'src/graphics/host_gpu/renderer/image/image.cpp:quitadas': 'e3b0c44298fc1c14',
     'src/graphics/host_gpu/renderer/image/image.h': 'e3b0c44298fc1c14',

@@ -1710,6 +1710,42 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 	return true;
 }
 
+// (int-traslado-worker) De DevList1454/KytyPS5-DSW (GPL-2-only), table-xpr.inc TableSetProven, en nuestras estructuras // [MT-WEAVE]
+// (sellos por rol). La primera respuesta de TableValidateSet del ejecutor principal, o la que alcanzaria sin cambiar nada
+// mas que los sellos que escribe tras las comprobaciones: cada uso sostenido por su prueba (KYTY_TABLE_SET_PROOFS=1, sin
+// tocar la comprobacion entera). Solo lectura: los sellos del rol 0 se leen como pistas (atomic_ref); un worker no sube
+// ninguna imagen ni pregunta a una que la necesite (eso es TableValidateSet, en la serie).
+bool RenderExecutor::TableSetProven(const TableImageSet& set) const { // [MT-WEAVE]
+	auto&      textures   = m_context.GetTextureCache(); // [MT-WEAVE]
+	const auto frame      = m_context.FrameNumber(); // [MT-WEAVE]
+	const auto resolution = textures.ResolutionEpoch(); // [MT-WEAVE]
+	if (set.bda_generation != BufferCache::BdaTableGeneration()) return false; // [MT-WEAVE]
+	auto&      stamps    = const_cast<TableImageSet&>(set); // [MT-WEAVE]
+	const auto validated = std::atomic_ref<uint64_t>(stamps.validated_frame[0]).load(std::memory_order_acquire); // [MT-WEAVE]
+	const auto proven    = std::atomic_ref<uint64_t>(stamps.resolution_epoch[0]).load(std::memory_order_acquire); // [MT-WEAVE]
+	const bool same      = validated == frame && proven == resolution; // [MT-WEAVE]
+	if (!same && (kyty_local_table_set_proofs.load(std::memory_order_relaxed) != 1 || // [MT-WEAVE]
+	              textures.GcTick() >= set.touched_tick + TableImageSet::TouchTicks || // [MT-WEAVE]
+	              textures.CurrentFrame() >= set.touched_frame + TableImageSet::TouchTicks)) // [MT-WEAVE]
+		return false; // [MT-WEAVE]
+	const bool moved = proven != resolution; // [MT-WEAVE]
+	for (const auto& dep: set.images) { // [MT-WEAVE]
+		const auto* image = textures.m_slot_images.try_get(dep.id); // [MT-WEAVE]
+		if (image == nullptr || image->serial != dep.serial || TableRefreshPending(*image, dep.desc)) return false; // [MT-WEAVE]
+		if (dep.target) { // [MT-WEAVE]
+			if (!image->registered || image->binding.needs_rebind) return false; // [MT-WEAVE]
+			continue; // [MT-WEAVE]
+		} // [MT-WEAVE]
+		if (same) continue; // [MT-WEAVE]
+		const bool dep_proven = std::atomic_ref<bool>(stamps.images[&dep - set.images.data()].proven).load(std::memory_order_relaxed); // [MT-WEAVE]
+		const auto validity   = std::atomic_ref<uint64_t>(stamps.images[&dep - set.images.data()].validity).load(std::memory_order_relaxed); // [MT-WEAVE]
+		if (!dep_proven || image->validity != validity || // [MT-WEAVE]
+		    (moved && textures.RegistrationsSince(dep.desc.info.data.address, dep.desc.info.data.size, proven))) // [MT-WEAVE]
+			return false; // [MT-WEAVE]
+	} // [MT-WEAVE]
+	return true; // [MT-WEAVE]
+} // [MT-WEAVE]
+
 // An operand of the stage's code address (a V# of constants the code embeds), and its word: the low or high dword of
 // the pair's code address (the stage's registers named it) plus the operand's offset.
 static bool TableCodeOperand(const ShaderRecompiler::IR::TablePlan::Operand& operand) {
@@ -2974,6 +3010,35 @@ static void TableWatchDispatch(uint64_t indirect, bool chained) {
 	last = SIZE_MAX;
 }
 
+// (int-traslado-worker) De DevList1454/KytyPS5-DSW (GPL-2-only), table-xpr.inc TableRingCopy (la forma sin politica: // [MT-WEAVE]
+// la del hilo de GPU, compartible). Como ObtainBuffer: un rango pequeno que el guest escribio, leido de una copia en el
+// anillo de la tabla; la copia compartida con los mismos terminos (TableXpr::RingCopy) si la hay, si no una nueva,
+// guardada para ellos. 0: sin sitio o bytes ilegibles. Lo usa la recopia del turno del weave (WeaveRecopy).
+vk::DeviceAddress RenderExecutor::TableRingCopy(uint64_t address, uint64_t size) { // [MT-WEAVE]
+	auto&       table        = OwnTable(); // [MT-WEAVE]
+	auto&       buffer_cache = m_context.GetBufferCache(); // [MT-WEAVE]
+	auto&       upload       = buffer_cache.GetTableUploadBuffer(); // [MT-WEAVE]
+	auto* const shared       = &table.ring_copies[((address ^ (size << 40u)) * 0x9e3779b97f4a7c15ull) >> 52u]; // [MT-WEAVE]
+	const auto  observation  = PageManager::ObservationEpoch(); // [MT-WEAVE]
+	const auto  tick         = m_context.GetCommandScheduler().CurrentTick(); // [MT-WEAVE]
+	const auto  cpu          = buffer_cache.CpuModificationEpoch(address, size); // (antes de la copia) // [MT-WEAVE]
+	if (cpu != 0 && shared->address == address && shared->size == size && shared->observation == observation && // [MT-WEAVE]
+	    shared->tick == tick && shared->cpu_epoch == cpu) { // [MT-WEAVE]
+		LiveCounters::Add(LiveCounters::TableRingShared); // [MT-WEAVE]
+		LiveCounters::Add(LiveCounters::TableRingSharedBytes, size); // [MT-WEAVE]
+		return shared->device; // [MT-WEAVE]
+	} // [MT-WEAVE]
+	auto [mapped, offset] = upload.Map(size, 16, false); // [MT-WEAVE]
+	if (mapped == nullptr || !Libs::LibKernel::Memory::TryReadBackingToHost(address, mapped, size)) return 0; // [MT-WEAVE]
+	upload.Commit(); // [MT-WEAVE]
+	const vk::DeviceAddress device = upload.BufferDeviceAddress() + offset; // [MT-WEAVE]
+	LiveCounters::Add(LiveCounters::TableRingCopies); // [MT-WEAVE]
+	LiveCounters::Add(LiveCounters::TableRingBytes, size); // [MT-WEAVE]
+	if (cpu != 0) // [MT-WEAVE]
+		*shared = {.address = address, .size = size, .observation = observation, .tick = tick, .cpu_epoch = cpu, .device = device}; // [MT-WEAVE]
+	return device; // [MT-WEAVE]
+} // [MT-WEAVE]
+
 bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data, // [MT-WEAVE]
                                  std::array<vk::DeviceAddress, 2>& blocks, bool* writes) { // [MT-WEAVE]
 	return TableBlocksT<Mt::TablaPol::Politica::Serie>(pair, user_data, blocks, writes); // [MT-WEAVE]
@@ -4133,6 +4198,50 @@ bool RenderExecutor::TableTransit(const TableImageSet& set, vk::CommandBuffer vk
 			                                       vk_buffer);
 	return true;
 }
+
+// (int-traslado-worker) De DevList1454/KytyPS5-DSW (GPL-2-only), table-xpr.inc. El acceso de shader que un set anade al // [MT-WEAVE]
+// adjunto `id` (KYTY_TABLE_TARGET_READ; nuestro camino no lo usa: target_read vacio, devuelve nada).
+vk::AccessFlags2 RenderExecutor::TableTargetRead(const TableImageSet& set, ImageId id) { // [MT-WEAVE]
+	vk::AccessFlags2 read {}; // [MT-WEAVE]
+	for (const auto& dep: set.images) // [MT-WEAVE]
+		if (dep.target && dep.id == id) read |= dep.target_read; // [MT-WEAVE]
+	return read; // [MT-WEAVE]
+} // [MT-WEAVE]
+// KYTY_TABLE_MEMO del fork (memo_epoch): nuestro TableXpr no tiene memo; nada que invalidar. // [MT-WEAVE]
+void RenderExecutor::TableMemoRetired() {} // [MT-WEAVE]
+
+// (int-traslado-worker) De DevList1454/KytyPS5-DSW (GPL-2-only), table-xpr.inc TableTransitPlaced. TableTransit no // [MT-WEAVE]
+// grabaria nada: las imagenes del set son las que permiten los adjuntos de la draw, ninguna espera subida ni clear, los
+// shaders no escriben ninguna y cada una esta en su disposicion y acceso. Solo lectura, fuera del hilo de GPU: el estado
+// de barrera bajo el cerrojo de estado de la imagen. Un DCC (clears pendientes), una profundidad con HTile, una imagen
+// de storage y una con estados por subrecurso se dejan a TableTransit.
+bool RenderExecutor::TableTransitPlaced(const TableImageSet& set, const NativeXprDrawState* draw_state) const { // [MT-WEAVE]
+	auto&          textures = m_context.GetTextureCache(); // [MT-WEAVE]
+	constexpr auto writes   = vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eShaderWrite | // [MT-WEAVE]
+	                        vk::AccessFlagBits2::eMemoryWrite; // [MT-WEAVE]
+	for (const auto& dep: set.images) { // [MT-WEAVE]
+		const auto* image = textures.m_slot_images.try_get(dep.id); // [MT-WEAVE]
+		if (image == nullptr || image->serial != dep.serial) return false; // [MT-WEAVE]
+		const auto target = draw_state == nullptr // [MT-WEAVE]
+		                        ? decltype(draw_state->targets.end()) {} // [MT-WEAVE]
+		                        : std::ranges::find(draw_state->targets, dep.id, &NativeXprDrawState::Target::id); // [MT-WEAVE]
+		const bool is_target = draw_state != nullptr && target != draw_state->targets.end(); // [MT-WEAVE]
+		if (is_target != dep.target || (is_target && (target->layout != dep.layout || target->access != dep.access))) // [MT-WEAVE]
+			return false; // [MT-WEAVE]
+		if (is_target) continue; // [MT-WEAVE]
+		if (dep.storage || dep.desc.info.metadata.kind == ImageMetadataKind::Dcc || TableRefreshPending(*image, dep.desc)) // [MT-WEAVE]
+			return false; // [MT-WEAVE]
+		if (image->info.IsDepth() && (dep.desc.info.metadata.kind == ImageMetadataKind::Htile || // [MT-WEAVE]
+		                              image->info.metadata.kind == ImageMetadataKind::Htile)) // [MT-WEAVE]
+			return false; // [MT-WEAVE]
+		const Image::StateLock lock(*image); // [MT-WEAVE]
+		const auto&            state = image->backing.state; // [MT-WEAVE]
+		if (!image->backing.subresource_states.empty() || state.layout != dep.layout || state.access_mask != dep.access || // [MT-WEAVE]
+		    static_cast<bool>(dep.access & writes)) // [MT-WEAVE]
+			return false; // [MT-WEAVE]
+	} // [MT-WEAVE]
+	return true; // [MT-WEAVE]
+} // [MT-WEAVE]
 
 RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, TablePair& pair, TableVariant& variant, // [MT-WEAVE]
                                                       const NativeXprDrawState& draw_state, std::span<const uint64_t> commands, // [MT-WEAVE]
