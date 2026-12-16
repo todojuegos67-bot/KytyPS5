@@ -93,6 +93,14 @@ struct Estado {
 // Leido una vez: con KYTY_MT=0 el render no entra aqui.
 [[nodiscard]] inline bool Activo() {
 	static const bool on = G().cfg.activo;
+	static const bool dicho = [] { // (una vez al arrancar: que modos MT ven de verdad el proceso, tal cual el entorno) // [MT-FOTO]
+		const auto v = [](const char* n) { const char* x = std::getenv(n); return x != nullptr ? x : "(sin poner)"; }; // [MT-FOTO]
+		std::printf("[mt-modos] KYTY_MT=%s KYTY_MT_VERIFICA=%s KYTY_MT_3A=%s KYTY_MT_BINDT=%s KYTY_CACHE_MT=%s -> multihilo %s\n", v("KYTY_MT"), // [MT-FOTO]
+		            v("KYTY_MT_VERIFICA"), v("KYTY_MT_3A"), v("KYTY_MT_BINDT"), v("KYTY_CACHE_MT"), G().cfg.activo ? "ACTIVO" : "apagado"); // [MT-FOTO]
+		std::fflush(stdout); // [MT-FOTO]
+		return true; // [MT-FOTO]
+	}(); // [MT-FOTO]
+	(void)dicho; // [MT-FOTO]
 	return on;
 }
 
