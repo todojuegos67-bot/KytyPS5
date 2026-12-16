@@ -779,6 +779,15 @@ RenderExecutor::TableResult RenderExecutor::WeaveTableDraw(CommandBuffer& view, 
                                                            uint64_t index_base, uint64_t index_bytes,
                                                            vk::IndexType index_type, const NativeXprDirectDraw* direct,
                                                            bool clean) {
+	// (int-traslado-final) PENDIENTE, a proposito: nuestro TableTryT/TableContinueT/TableEvaluateT/TableSetT/TableGatherT/
+	// TableBlocksT/TableDrawT aun no llevan los 57 ganchos `P::worker` del table-xpr.inc del fork (la tabla y las claves en
+	// WeaveHere() y los pares del executor solo leidos, la prueba de shaders sin fallo de pagina, el store como hueco, el
+	// variant_hint sin escribir, las lecturas por la copia del worker (copies_used, ring_uses, la losa), WeavePass,
+	// TargetsPlaced/TransitPlaced y el bind del pipeline anotado en made.back()). Sin ellos un worker, que corre en el
+	// executor del hilo de GPU (Role() 0), escribiria su tabla (pares nuevos, generation, TableReset, store-reintento) a
+	// la vez que el: hasta portarlos, cada draw del worker es un hueco (el turno la hace en su sitio, como la serie).
+	constexpr bool WorkerTablePorted = false;
+	if constexpr (!WorkerTablePorted) return WeaveMiss(Weave::Miss::Other), TableResult::Native;
 	auto& scratch = WeaveHere();
 	// (What it kept of the catalog is dropped once anything left it, and what its buffer bound once the worker began a
 	// parcel, a stretch or a strand, or made a hole. Read inside the draw's DrawScope: nothing is freed until it ends.)
