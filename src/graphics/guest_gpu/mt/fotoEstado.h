@@ -92,6 +92,7 @@ struct Foto {
 	uint32_t        bindt_motivo = 0; // (KYTY_MT_BINDT=2, draws) ExtractorKyty::BindingsDeFoto en el hilo de la foto
 	uint64_t        bindt_hash   = 0;
 	bool            bindt        = false;
+	bool            grabada      = false; // (3b-2/3c-1) T la grabo en el secundario del segmento de la DCB
 };
 
 // Una para la cola 0. La PASADA corre en su propio hilo (Kyty.Foto, opcion 1 de §28: fuera del hilo de render): el render
