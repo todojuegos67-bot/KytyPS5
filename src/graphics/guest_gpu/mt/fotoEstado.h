@@ -95,6 +95,8 @@ struct Foto {
 	bool            grabada      = false; // (3b-2/3c-1) T la grabo en el secundario del segmento de la DCB
 	uint64_t        seg          = 0;     // (3c-b) con grabada: el orden del segmento de T (Hilo::Cierra) [MT-EJECUTA]
 	uint32_t        datos        = UINT32_MAX; // (hito 1) con grabada: indice de sus datos propios (ExtractorKyty::Datos) [MT-EJECUTA]
+	uint32_t        tramo        = UINT32_MAX; // (hito 4, mt/reparto.h) tramo de la draw (lo graba un hilo T); grabada/seg/datos: los escribe ese hilo [MT-EJECUTA]
+	const uint32_t* pkt          = nullptr;    // (hito 3) el paquete en la COPIA de la DCB (lo que lee el hilo T); `paquete` es la direccion original [MT-EJECUTA]
 };
 
 // Una para la cola 0. La PASADA corre en su propio hilo (Kyty.Foto, opcion 1 de §28: fuera del hilo de render): el render
@@ -121,6 +123,7 @@ struct Pasada {
 	// tabla sucia o que el escaneo no vio (rama de IB, IB anidado de mas) para la pasada.
 	std::vector<uint64_t> tablas_limpias, tablas_sucias;
 	std::atomic<bool>     parar {false}, salido {false}; // (cierre del juego: el hilo sale del bucle)
+	std::atomic<bool>     abortar {false}; // (hito 3) la serie ya acabo esta DCB: la pasada sigue el estado sin hacer fotos ni tramos [MT-EJECUTA]
 	// Contadores del hilo de la pasada; el render los suma a Stats cuando `lista` (acquire).
 	uint64_t w_ns = 0, w_fotos = 0, w_dcbs = 0, w_incompletas = 0, w_sobre_tope = 0, w_parcheadas = 0, w_corte_gpu = 0,
 	         w_corte_escrita = 0, w_corte_sin_escanear = 0;

@@ -1029,3 +1029,39 @@ avisos de uso tras liberar del control de cierre. FotoMt0Check OK. Sintaxis clan
 - Pendiente (hito 3): EjecutaSegmento prevalida TODAS las draws del segmento con sus datos antes de ejecutarlo (una draw
   invalida despues de la primera hoy solo se cuenta); los punteros de PreparedBindings (runtime/programa) valen mientras
   la epoca de programas/vistas no cambie: la M lo comprueba.
+
+## 35. Hitos 3 y 4 de 3c (16/12): la pasada no bloquea al render; varios hilos T (`mt/reparto.h`)
+
+- **Causa**: con la pasada el hilo de render esperaba ~6 ms/frame en FotoMtTermina (fin de DCB: un solo hilo hacia foto +
+  grabacion de ~12 300 draws/frame y acababa despues que la serie) y, con VERIFICA, en cada draw cuya foto aun no estaba.
+- **Hito 3** (solo con KYTY_MT_EJECUTA=1 activo): (a) la serie NUNCA espera a la pasada: sin foto publicada, la draw la graba
+  ella; si la pasada va por detras (publicadas <= paquetes ya vistos por la serie) el cursor salta sin buscar. (b) Al lanzar
+  la pasada se COPIA la DCB (`Reparto::Copia`) si es copiable: sin INDIRECT_BUFFER (0x3f), registros indirectos
+  (0x63/0x64/0x9f), SET_PREDICATION (0x20) ni COND_EXEC (0x22), que leerian memoria del juego fuera de la DCB. La pasada y
+  los T leen solo la copia (Foto::pkt); las fotos guardan la direccion ORIGINAL (Foto::paquete, la que busca la serie y la
+  que comprueban los datos por draw); CorteT lee la cabecera de la copia. Con la DCB copiada FotoMtTermina no espera: pone
+  `abortar` (la pasada sigue el estado sin fotos ni tramos; los T dejan de grabar en la draw siguiente). DCB no copiable: se
+  espera como antes (contada). (c) Si al empezar una DCB la pasada o un T siguen con la anterior, esa DCB va sin fotos
+  (sin esperar, contada). (d) Regla de a tiempo (`Cola::Reclama`, CAS unico): un tramo se usa solo si estaba Hecho cuando
+  la serie llego a su PRIMERA draw; si no (Libre / EnCurso / primera draw sin foto) queda Tarde: la serie graba sus draws y
+  el T no lo empieza o lo acaba sin uso (sus segmentos se sueltan al lanzar la siguiente pasada). Las fotos de un tramo
+  (grabada/seg/datos) solo se leen si esta Tomado (release del T en Termina, acquire de la serie).
+- **Hito 4**: la pasada solo hace fotos y agrupa las draws en tramos (corta en dispatch, a 48 draws y al acabar la DCB);
+  KYTY_MT_HILOS hilos `Kyty.T<i>` (por defecto 2 con <= 12 hilos logicos, 3 con <= 16, 4 con mas; maximo 8), cada uno con
+  sus Pools, su StreamBuffer (16 MiB; 32 con uno) y su GrabacionKyty::Hilo, toman tramos en orden (`Toma`) y los graban
+  (Decodifica + MideDeFoto + Graba; una draw que no se graba parte el segmento; segmento = tramo<<16 | n). Datos por draw:
+  un almacen por hilo (`ExtractorKyty::DatosHilo`, indice con el almacen en los bits altos). `lista` = pasada Y todos los T
+  acabaron la DCB (`Fin` + `EsperaHilos`). La ejecucion sigue el orden de la serie (EjecutaSegmento en la primera draw de
+  cada segmento de un tramo Tomado; sigue siendo el punto vacio del paso c: con EJECUTA las draws marcadas aun no se
+  ejecutan, como en 3c-b; nadie activa EJECUTA).
+- Log `[mt-3a]`: `HILOS T n: Ti x ms/frame (tramos, draws, grabadas)`, `TRAMOS a tiempo / tarde`, draws de la serie y en
+  tramos a tiempo (%), DCB copiadas / con espera / sin fotos.
+- `tests/RepartoSim.cpp` (reparto.h tal cual): paso a paso 3 x 1 M (W 2/3/4) y 10 x 3 M: 0 fallos (salida = draws de la DCB
+  en orden, cada una una vez), 0 lecturas de la DCB reescrita, 0 anillos pisados, la serie nunca espera; ~85-90 % de tramos
+  a tiempo con velocidades al azar. Controles detectados: 1 ejecutar tramo no cerrado (2 645 fallos), 2 leer DCB reescrita
+  (213 507), 3 Hecho publicado antes de escribir las fotos (2 642 fallos; con hilos TSan 32 avisos), 4 anillo compartido
+  entre T (102 489). Hilos de verdad (W 1-4, 300 000): 0 fallos; TSan (g++, 20 000, W 2): 0 avisos.
+- Apagado: FotoMt0Check 1932a3a11 y EjecutaMt0Check 01956ca22 OK. Sintaxis clang normal y -fms-compatibility de
+  graphicsRun.cpp y extractorKyty.cpp: mismos errores que 6dd9349ac.
+- Riesgo que queda: un T de un tramo que llega tarde puede leer (sondeo, SRT) memoria del juego en la draw en curso tras el
+  fin de la DCB; nunca se usa, pero si el juego desmapea esa memoria en ese instante seria un fallo de lectura.
