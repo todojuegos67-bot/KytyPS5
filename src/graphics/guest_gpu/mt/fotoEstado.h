@@ -139,6 +139,7 @@ struct Pasada {
 	// Contadores del hilo de la pasada; el render los suma a Stats cuando `lista` (acquire).
 	uint64_t w_ns = 0, w_fotos = 0, w_dcbs = 0, w_incompletas = 0, w_sobre_tope = 0, w_parcheadas = 0, w_corte_gpu = 0,
 	         w_corte_escrita = 0, w_corte_sin_escanear = 0;
+	uint64_t w_dcbs_lector = 0; // (int-weave2-b2: numero de DCB del lector para las parcelas del weave) [MT-WEAVE]
 };
 
 } // namespace Libs::Graphics::Mt::Foto

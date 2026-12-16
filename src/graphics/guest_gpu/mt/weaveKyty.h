@@ -15,6 +15,7 @@
 
 namespace Libs::Graphics {
 class RenderContext;
+class RenderExecutor;
 namespace HW {
 class Shader;
 } // namespace HW
@@ -22,7 +23,7 @@ class Shader;
 
 namespace Libs::Graphics::Mt::WeaveKyty {
 
-inline constexpr uint32_t BytesImagen = 1024, Ranuras = 64;
+inline constexpr uint32_t BytesImagen = 1024, Ranuras = 16; // (16: cada ranura guarda 128 HW::Shader copiados)
 using ParcelaK = Weave::Parcela<BytesImagen>;
 
 // Lo que el lector (A) deja por llamada de la parcela (indice i - ini). sh nulo = la llamada no es una draw de tabla.
@@ -36,10 +37,34 @@ struct Lado {
 	std::array<uint64_t, 2>                         bloques[Weave::LlamadasMax] {};
 	Trad1Dif::Notas                                 notas;
 	std::array<uint32_t, 2>                         notas_de[Weave::LlamadasMax] {}; // [ini, fin) en notas por llamada
+	uint64_t                                        dcb = 0; // la DCB (numero del lector) de la parcela
+	uint32_t                                        resueltas = 0; // llamadas con Hecho del worker
 };
 
-// Hilo de render, una vez: crea los executors worker y arranca los hilos (KYTY_MT_WEAVE=1). Devuelve cuantos.
-uint32_t Arranca(RenderContext& r);
+// KYTY_MT_WEAVE=1 pedido (se lee una vez).
+[[nodiscard]] bool Pedido() noexcept;
+// Hilo de render, una vez: crea los executors worker y arranca los hilos (KYTY_MT_WEAVE=1). `incompatible`: lo que esta
+// encendido y no puede ir con el weave (el modo 4, KYTY_CORTE_ACB): entonces el weave se apaga y el log lo dice.
+uint32_t Arranca(RenderContext& r, const char* incompatible);
+
+// ---- El lector (A, hilo Kyty.Foto): una parcela por <= 128 draws seguidas de una DCB ----
+void LectorEmpiezaDcb(uint64_t dcb);
+// Una draw de la pasada: `sh` el estado ANTES de la draw (se copia); `foto` su indice en la DCB.
+void LectorDraw(const HW::Shader& sh, uint32_t foto);
+// Corta la parcela abierta (un dispatch, el final de la DCB) y la publica a los workers.
+void LectorCorta();
+
+// ---- Para el render (C, int-weave2-b3) ----
+// Con true, cada parcela espera tambien a que el render la suelte (refs 2); con false (por defecto, sin empalme) solo
+// al worker. Llamarla antes de la primera parcela.
+void RenderConsume(bool si) noexcept;
+// La parcela `serie` (0, 1, 2... en orden) si ya esta publicada y es esa; nullptr si no.
+[[nodiscard]] ParcelaK* RenderParcela(uint64_t serie) noexcept;
+// El render ya no la usa (solo con RenderConsume(true)).
+void RenderSuelta(uint64_t serie) noexcept;
+// La serie, EN ORDEN, al reproducir la llamada `llamada` (indice en la parcela) del worker: aplica sus notas trad1
+// (RenderExecutor::WeaveAplicaTrad1). false: alguna ya no vale -> la draw la hace la serie (hueco Invalida).
+[[nodiscard]] bool AplicaTrad1Llamada(RenderExecutor& serie, uint64_t parcela, uint32_t llamada);
 void     Para();
 [[nodiscard]] bool                      Activo() noexcept;
 [[nodiscard]] Weave::Reparto<BytesImagen, Ranuras>* Cola() noexcept; // la del lector (A)
@@ -47,6 +72,8 @@ void     Para();
 [[nodiscard]] const Weave::Medidas&     Medidas() noexcept;
 // Linea [mt-weave] de B2 (parcelas, draws resueltas por worker %, huecos por motivo, ns por llamada, trad1 diferido).
 int Linea(char* s, size_t n);
+// La linea en el log, cada 5 s como mucho (hilo de render, en el limite de fotograma).
+void LogCada5s();
 
 } // namespace Libs::Graphics::Mt::WeaveKyty
 

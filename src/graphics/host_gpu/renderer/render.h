@@ -644,6 +644,7 @@ public:
 	// (int-weave2-b2) Un executor worker del weave: su anillo (16 MiB, parcelas de 1 MiB) y las notas trad1 de su parcela. // [MT-WEAVE]
 	void WeaveHazWorker(StreamBuffer* ring) noexcept { m_weave_ring = ring; } // [MT-WEAVE]
 	void WeaveNotas(Mt::Trad1Dif::Notas* notas, uint32_t llamada) noexcept { m_weave_trad1 = notas, m_weave_llamada = llamada; } // [MT-WEAVE]
+	void WeaveUsos(std::vector<Mt::Trad1Dif::Uso>* usos) noexcept { m_weave_usos = usos; } // [MT-WEAVE]
 	// La serie, en orden, aplica el efecto trad1 diferido de una draw del worker (false: la draw la hace la serie). // [MT-WEAVE]
 	[[nodiscard]] bool WeaveAplicaTrad1(const Mt::Trad1Dif::Nota& n); // [MT-WEAVE]
 	// El worker: TableBlocksT<Worker> de una draw de tabla con el par del catalogo (como PrepEvaluate). false = hueco. // [MT-WEAVE]
@@ -697,6 +698,7 @@ private:
 	StreamBuffer* m_weave_ring = nullptr; // [MT-WEAVE]
 	Mt::Trad1Dif::Notas* m_weave_trad1   = nullptr; // [MT-WEAVE] (int-weave2-b2: las notas trad1 de la parcela en curso)
 	uint32_t             m_weave_llamada = 0;       // [MT-WEAVE]
+	std::vector<Mt::Trad1Dif::Uso>* m_weave_usos = nullptr; // [MT-WEAVE] (int-weave2-b2: rangos de V# de la draw del worker)
 	[[nodiscard]] bool WeaveTrad1Worker(uint64_t address, uint64_t size, bool formatted, vk::DeviceAddress& device); // [MT-WEAVE]
 	[[nodiscard]] uint32_t        Role() const noexcept { return m_role; }
 	// The catalog's table (null: nothing learned yet), and this executor's own table state.

@@ -1340,9 +1340,20 @@ Adaptado de DevList1454/KytyPS5 (weave-base, GPL-2): `src/local/weave.cpp` (Star
 - `mt/weaveKyty.{h,cpp}`: KYTY_MT_WEAVE=1 (apagado por defecto) crea N executors worker (ReadCatalogOf papel 1+i, anillo
   StreamBuffer 16 MiB con direccion de dispositivo = m_weave_ring, MhSecondaries::Pools propio) y arranca los hilos
   (Kyty.WeaveN). Enganche: FotoMtCreaHilo (hilo de render) y la linea cada 5 s en FotoMt3aLog.
-- FALTA (no hecho aqui): que el lector A rellene `WeaveKyty::Lado::e` (el HW::Shader de cada draw de la parcela) y publique
-  en `WeaveKyty::Cola()`, y que el render (C) empalme llamando a WeaveAplicaTrad1 por nota. Sin eso los workers esperan.
-  El Hecho del emulador aun no anota las paginas que lee (Lee): hace falta antes de empalmar de verdad.
+- Lector (A) enganchado (2.a tanda): en FotoMtPaso (Kyty.Foto, p.leer) cada draw va a la parcela abierta con una COPIA
+  de su HW::Shader (`p.delta.Vigente().sh`, el estado antes de la draw) en `Lado::e`; un dispatch, 128 llamadas o el fin
+  de la DCB la cortan y la publican en `WeaveKyty::Cola()`. Si la ranura (16) no esta libre la draw va sin worker
+  ("sin ranura"; nunca se espera). Sin render consumidor las parcelas tienen refs 1 (las suelta el worker).
+- Hecho anota las paginas: TableBlocksT<Worker> apunta cada rango de V# (`m_weave_usos`); el worker hace Lee de todas sus
+  paginas y Escribe de las escritas antes de Hecho. (Solo buferes de la tabla: IB/VB e imagenes aun no.)
+- Excluyentes: con KYTY_MT_WEAVE=1 el modo 4 se apaga al arrancar la GPU ("[mt-weave] ... modo 4 ... APAGADO"); si aun
+  asi hay modo 4 o KYTY_CORTE_ACB, el weave no arranca y el log lo dice.
+- Log: `[mt-weave] B2 ...` cada 5 s en el limite de fotograma (LogCada5s), con lector: draws a parcelas / sin ranura.
+- PARA EL RENDER (int-weave2-b3): `WeaveKyty::RenderConsume(true)` una vez; por parcela en orden
+  `RenderParcela(k)` -> tramos/hechos -> por cada llamada reproducida `AplicaTrad1Llamada(serie, k, llamada)` (false =
+  la hace la serie) -> `RenderSuelta(k)`.
+- Riesgo conocido: TableBlocksT<Worker> lee la cache de texturas (HasImageStartingAt, StartEpoch) y de buferes sin cerrojo
+  mientras el render la cambia (diseno de la parte B); no esta auditado con TSan en el emulador.
 - tests/WeaveWorkerSim.cpp (hilos reales; puente tablaParcela.h; V# de solo lectura por Resuelve<Worker> y escritos por
   trad1 diferido; eventos del juego antes de cada envio): W 2/3/4 x semillas 11-13 x 1 M draws: 0 diferencias con la
   serie sola, 81,8-82,8 % de draws validadas del worker, 93 % resueltas por el worker. Control 1 (el worker reutiliza la
