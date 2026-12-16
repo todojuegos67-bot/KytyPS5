@@ -205,6 +205,18 @@ void Suelta(SegmentoKyty& s);
 // distintos): las draws del segmento van en serie y el secundario no se ejecuta (su valla queda Libre).
 [[nodiscard]] bool Ejecuta(CommandBuffer& primario, MhSecondaries::Pools& pools, SegmentoKyty& s, uint64_t tick_entrega,
                            const Union& u);
+// [MT-EJECUTA inicio]
+
+// (paso 3c-a, docs §31) KYTY_MT_EJECUTA=1 (leido una vez). Sin uso aun: nadie llama a EjecutaEnFlujo.
+[[nodiscard]] bool EjecutaActivo() noexcept;
+// (paso 3c-a) La union de una LISTA de segmentos (en el orden del juego) dentro del flujo del grabador Kyty.Record: lo de
+// Ejecuta por segmento (mt/ejecutaFlujo.h), con vkCmdExecuteCommands como PAQUETE en su posicion exacta (los secundarios
+// seguidos sin nada grabado entre ellos, en un solo paquete). `previas` (opcional): barreras del segmento i que quien
+// llama graba en el primario justo antes de el. Devuelve cuantos se consumieron; el siguiente se descarto (Suelta: sus
+// draws y las de despues van en serie). Sin KYTY_MT_EJECUTA=1: no ejecuta nada (Suelta todos) y devuelve 0.
+[[nodiscard]] size_t EjecutaEnFlujo(CommandBuffer& primario, std::span<SegmentoKyty* const> segs, uint64_t tick_entrega,
+                                    const Union& u, const std::function<void(size_t)>& previas = {});
+// [MT-EJECUTA fin]
 
 } // namespace Libs::Graphics::Mt::GrabacionKyty
 
