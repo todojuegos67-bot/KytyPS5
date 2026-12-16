@@ -162,6 +162,7 @@
 #include "local/modo4-mezcla.h" // (modo4-mezcla, KYTY_MODO4_MEZCLA)
 #include "graphics/guest_gpu/mt/enganche.h" // (mt paso 3, KYTY_MT)
 #include "graphics/guest_gpu/mt/fotoEstado.h" // [MT-FOTO]
+#include "graphics/guest_gpu/mt/extractorKyty.h" // [MT-FOTO]
 #include <string>
 #include <vector>
 
@@ -1132,6 +1133,11 @@ void CommandProcessor::FotoMtPaso(const uint32_t* packet, uint32_t opcode) { // 
 		f.paquete = packet, f.opcode = opcode, f.anterior = m_chunk_last_opcode; // [MT-FOTO]
 		if (p.verifica) f.rastro = p.rastro_pasada, FotoMtVigilaPaso(*p.esc_pasada, packet, opcode), f.n_escrituras = p.esc_pasada->n; // [MT-FOTO]
 		FotoMtToma(f.e); // [MT-FOTO]
+		// (paso 2 punto 3, KYTY_MT_BINDT=2) Los PreparedBindings de la draw, compuestos AQUI en T con la foto; la serie compara // [MT-FOTO]
+		f.bindt = p.verifica && RenderExecutor::BindTModo() == 2 && Pm4ClassOf(opcode) == LiveCensus::Pm4Draw; // [MT-FOTO]
+		if (f.bindt) // [MT-FOTO]
+			f.bindt_motivo = Mt::ExtractorKyty::BindingsDeFoto({&f.e.ctx, &f.e.ucfg, &f.e.sh}, m_renderer.GetGraphics(), m_renderer.GetRenderExecutor(), // [MT-FOTO]
+			                                                   m_renderer.GetPipelineCache(), f.bindt_hash); // [MT-FOTO]
 		p.publicadas.store(++p.n, std::memory_order_release); // [MT-FOTO]
 		return; // [MT-FOTO]
 	} // [MT-FOTO]
@@ -1163,6 +1169,7 @@ void CommandProcessor::FotoMtPaso(const uint32_t* packet, uint32_t opcode) { // 
 			if (p.pendiente != SIZE_MAX) ++st.efectivo_sin_ejecutar; // [MT-FOTO]
 			p.pendiente = i; // [MT-FOTO]
 		} // [MT-FOTO]
+		if (f.bindt && clase == 1) RenderExecutor::BindTFoto(f.bindt_motivo, f.bindt_hash); // (paso 2: la compara la serie al preparar) // [MT-FOTO]
 		if (!FotoMtIgual(f.e)) ++st.dif_todo; // (todo el estado: lo de antes, para comparar) // [MT-FOTO]
 		if (FotoMtIgualClase(f.e, clase)) { // [MT-FOTO]
 			++st.iguales; // [MT-FOTO]

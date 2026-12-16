@@ -6,6 +6,7 @@
 #include "graphics/guest_gpu/mt/extractorKyty.h"
 #include "graphics/guest_gpu/mt/especialDestinos.h"
 #include "graphics/guest_gpu/mt/flips.h"
+#include "graphics/host_gpu/renderer/cache/textureCacheMt.h" // [MT-BINDT]
 
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -395,4 +396,29 @@ ObservacionDraw Observacion(const Plan& p) {
 	        std::span<const RenderColorInfo> {p.colores.data(), p.num_colores}, &p.prof};
 }
 
+uint32_t BindingsDeFoto(const Registros& regs, const GraphicContext& g, const RenderExecutor& ex, const PipelineCache& pc, // [MT-BINDT]
+                        uint64_t& hash) { // [MT-BINDT]
+	hash = 0; // [MT-BINDT]
+	Fuente f; // [MT-BINDT]
+	f.regs = regs, f.graphics = &g, f.ex = &ex, f.pipelines = &pc; // [MT-BINDT]
+	std::array<Fuente::Color, Extractor::MaxColores> colores {}; // [MT-BINDT]
+	uint32_t num = 0; // [MT-BINDT]
+	for (uint32_t slot = 0; slot < Extractor::MaxColores; ++slot) { // (slice 0: el de la draw directa) // [MT-BINDT]
+		if (!f.SlotColor(slot)) continue; // [MT-BINDT]
+		Fuente::Color c {}; // [MT-BINDT]
+		if (f.DecodificaColor(c, 0, slot)) colores[num++] = c; // [MT-BINDT]
+	} // [MT-BINDT]
+	const bool ps_activo = f.PsActivo(); // [MT-BINDT]
+	const auto seccion   = TexMt::Seccion::Abrir(); // (FindProgramMt y ResolveTextureMt: los programas viven hasta cerrarla) // [MT-BINDT]
+	if (!seccion.ok()) return 100 + static_cast<uint32_t>(Motivo::FalloPrograma); // [MT-BINDT]
+	thread_local Fuente::Programas prog; // [MT-BINDT]
+	if (const Motivo m = f.BuscaProgramas(colores.data(), num, ps_activo, prog); m != Motivo::Ninguno) return 100 + static_cast<uint32_t>(m); // [MT-BINDT]
+	thread_local PreparedBindings v, px; // [MT-BINDT]
+	if (const uint32_t m = ex.PrepareBindingsT(prog.vs.stage, v); m != 0) return m; // [MT-BINDT]
+	if (ps_activo) // [MT-BINDT]
+		if (const uint32_t m = ex.PrepareBindingsT(prog.ps.stage, px); m != 0) return m; // [MT-BINDT]
+	hash = RenderExecutor::HashBindings(v, ps_activo ? &px : nullptr); // [MT-BINDT]
+	return 0; // [MT-BINDT]
+} // [MT-BINDT]
+// [MT-BINDT]
 } // namespace Libs::Graphics::Mt::ExtractorKyty

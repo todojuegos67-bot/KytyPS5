@@ -14,7 +14,8 @@ archivos = ['src/graphics/guest_gpu/graphicsRun.cpp', 'src/graphics/guest_gpu/co
             # (paso 2, docs §29) PreparedBindings en T: lineas [MT-BINDT]; apagado (KYTY_MT_BINDT sin poner) corre solo
             # BindTActivo() (un bool estatico) por etapa.
             'src/graphics/host_gpu/renderer/pipeline/descriptors.cpp', 'src/graphics/host_gpu/renderer/render.h',
-            'src/graphics/host_gpu/renderer/renderCompute.cpp']
+            'src/graphics/host_gpu/renderer/renderCompute.cpp', 'src/graphics/guest_gpu/mt/extractorKyty.cpp',
+            'src/graphics/guest_gpu/mt/extractorKyty.h']
 
 
 def sin_marca(t):

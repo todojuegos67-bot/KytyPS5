@@ -89,6 +89,9 @@ struct Foto {
 	uint32_t        opcode = 0, anterior = 0; // su opcode y el del paquete anterior de la pasada
 	Rastro          rastro; // (con KYTY_MT_VERIFICA=1) los paquetes de la pasada antes de este
 	Estado          e;
+	uint32_t        bindt_motivo = 0; // (KYTY_MT_BINDT=2, draws) ExtractorKyty::BindingsDeFoto en el hilo de la foto
+	uint64_t        bindt_hash   = 0;
+	bool            bindt        = false;
 };
 
 // Una para la cola 0. La PASADA corre en su propio hilo (Kyty.Foto, opcion 1 de §28: fuera del hilo de render): el render
