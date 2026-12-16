@@ -899,3 +899,17 @@ de linea).
   VkBuffer (lo suelta RnEnvio al reciclar su lista: en T quedaria fijado para siempre) y Lookup comprueba la firma del
   contenido y prepara; FrameNativo2Obtain importa y anota el uso (NoteLiveUse) y solo corre en el hilo de la GPU: ninguno
   es una consulta pura entre hilos. Siguen en la serie.
+
+## 30. Paso 3a (16/12): medida de lo grabable en T (solo mide)
+
+- KYTY_MT=1 KYTY_MT_3A=1 (sin KYTY_MT_VERIFICA): la pasada de la foto corre en Kyty.Foto aunque no haya VERIFICA (la serie
+  no compara: FotoMtPaso/FotoMtAnota de la serie vuelven; las esperas de FotoMtTermina siguen). Por cada draw de la pasada:
+  `mt/entradaPm4.h::Decodifica` (la Extractor::Entrada desde el paquete PM4 y el estado de la foto, como pm4Handlers.cpp +
+  DrawIndex/DrawIndexOffset/DrawIndexAuto; indirectas marcadas) y `ExtractorKyty::MideDeFoto` = Extractor::Extraer (pasos
+  1-5, sin sondeo) dentro de una TexMt::Seccion, con los registros de la foto y los Modos del trozo (CapturaModos en el
+  hilo de render al lanzar la pasada). Log `[mt-3a]` cada 5 s: draws, GRABABLES EN T (%), coste del extractor en Kyty.Foto,
+  cortes por Trad::Motivo con su %. El reparto del hilo de render por bloque sigue en `[render-mt]`.
+- No cubre: run_directo (TryDrawIndexRun lo decide la serie), slice 0, el sondeo (aciertos de imagen/bufer/pipeline: 3b).
+- Modelo `tests/Medida3aSim.cpp` (el MISMO Decodifica contra una referencia de pm4Handlers): 3 x 1M y 10 x 3M, 0
+  diferencias; controles detectados (instancias de 0x3a, tamano de indice de 0x35, direccion al reves, base indirecta);
+  contadores con dos hilos y TSan 0 avisos, control contador plano detectado.

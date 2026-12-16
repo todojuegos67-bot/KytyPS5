@@ -396,6 +396,18 @@ ObservacionDraw Observacion(const Plan& p) {
 	        std::span<const RenderColorInfo> {p.colores.data(), p.num_colores}, &p.prof};
 }
 
+uint32_t MideDeFoto(const Registros& regs, const Modos& modos, const GraphicContext& g, const RenderExecutor& ex, // [MT-BINDT]
+                    const PipelineCache& pc, const Extractor::Entrada& e) { // [MT-BINDT]
+	Fuente f; // [MT-BINDT]
+	f.regs = regs, f.modos = modos, f.graphics = &g, f.ex = &ex, f.pipelines = &pc; // [MT-BINDT]
+	const auto seccion = TexMt::Seccion::Abrir(); // (FindProgramMt / ResolveTextureDescT: hasta acabar) // [MT-BINDT]
+	if (!seccion.ok()) return 255; // [MT-BINDT]
+	thread_local Trad::Ctx<SondeoKyty::Cache::HitB, SondeoKyty::Cache::Ticket> ctx; // [MT-BINDT]
+	thread_local Sondeo::Necesidades<SondeoKyty::Cache>                         n; // [MT-BINDT]
+	thread_local Plan                                                           plan; // [MT-BINDT]
+	ctx.Limpia(); // [MT-BINDT]
+	return static_cast<uint32_t>(Extractor::Extraer(f, e, ctx, 0, n, plan)); // [MT-BINDT]
+} // [MT-BINDT]
 uint32_t BindingsDeFoto(const Registros& regs, const GraphicContext& g, const RenderExecutor& ex, const PipelineCache& pc, // [MT-BINDT]
                         uint64_t& hash) { // [MT-BINDT]
 	hash = 0; // [MT-BINDT]

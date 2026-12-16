@@ -138,6 +138,11 @@ using Plan = Extractor::Plan<Fuente>;
 // [MT-BINDT] (paso 2 punto 3, docs §29) T, en el hilo de la foto: los PreparedBindings de la draw de una foto (pasos 3-4 // [MT-BINDT]
 // [MT-BINDT] del extractor: destinos, programas; luego RenderExecutor::PrepareBindingsT), resumidos en `hash` // [MT-BINDT]
 // [MT-BINDT] (RenderExecutor::HashBindings). Devuelve 0 si compuso; si no, 100 + Trad::Motivo o el Motivo de bindingsT. // [MT-BINDT]
+// [MT-BINDT] (paso 3a, docs §30) T, en el hilo de la foto: los pasos 1-5 del extractor (Extractor::Extraer, sin sondeo) para la // [MT-BINDT]
+// [MT-BINDT] draw `e` con los registros de la foto y los modos del trozo. Devuelve el Trad::Motivo (0 = grabable en T), // [MT-BINDT]
+// [MT-BINDT] o 255 si no quedaba TexMt::Seccion libre. Solo mide. // [MT-BINDT]
+[[nodiscard]] uint32_t MideDeFoto(const Registros& regs, const Modos& modos, const GraphicContext& g, const RenderExecutor& ex, // [MT-BINDT]
+                                  const PipelineCache& pc, const Extractor::Entrada& e); // [MT-BINDT]
 [[nodiscard]] uint32_t BindingsDeFoto(const Registros& regs, const GraphicContext& g, const RenderExecutor& ex, // [MT-BINDT]
                                       const PipelineCache& pc, uint64_t& hash); // [MT-BINDT]
 
