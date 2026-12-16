@@ -14,11 +14,24 @@
 // El tiempo de render (ms) sale de un modelo de eventos aparte, con 4 workers en nucleos propios (32 hilos), alimentado
 // con los numeros de los logs del usuario y con los huecos/parcelas que da el flujo generado.
 //
-// uso: WeaveAceptacionSim [frames] [control 0-3] [semilla] [p_hueco]
+// (int-traslado-worker) LA RUTA DE TABLA DEL WORKER, DE VERDAD: cada draw del worker hace la busqueda real de
+// TableTryT<Weave::Worker> (src/local/weave-tabla-worker.h, WeaveTabla::Busca: la MISMA plantilla que compila
+// table-xpr.inc) sobre un catalogo de pares/variantes/estados de dibujo que el hilo de GPU cambia en orden (pares nuevos,
+// stores de variantes y estados, generacion del mapa de shaders, resets de par, barridos de pares, estados reemplazados
+// en su sitio), con el cerrojo real del catalogo (TejLinea::BrLock: CatalogWrite en la serie, CatalogRead en el worker)
+// y el registro real de liberados (Weave::NoteFreed / FreedClock / FreedHits). Toda escritura a las estructuras de la
+// serie pasa por SW(), que cuenta las hechas desde un worker. Es MODELO: el resto de la draw (evaluacion, bloques,
+// grabacion) y el turno (sus pruebas: el registro de liberados y los shaders registrados desde la draw).
+//
+// uso: WeaveAceptacionSim [frames] [control 0-6] [semilla] [p_hueco]
 //   control 0 normal; 1 sin safepoint (cambios estructurales sin Hold); 2 sin registro de liberados (el worker no mira
-//   FreedClock); 3 una draw saltada sin hacer (el turno no hace un hueco).
+//   FreedClock); 3 una draw saltada sin hacer (el turno no hace un hueco); 4 el worker escribe en la serie como la ruta
+//   de antes (variant_hint, used_frame); 5 el worker sin CatalogRead; 6 el turno empalma sin probar el registro de
+//   liberados ni los shaders. Los controles 1-6 tienen que dar FALLO.
 #include "weave.h"
 #include "weave-parcel.h"
+#include "weave-tabla-worker.h"
+#include "tej-linea.h"
 
 #include <algorithm>
 #include <atomic>
@@ -30,6 +43,9 @@
 #include <optional>
 #include <random>
 #include <thread>
+#include <memory>
+#include <shared_mutex>
+#include <unordered_map>
 #include <vector>
 
 extern "C" {
@@ -73,6 +89,13 @@ struct MadeRec {
 	uint32_t value; // estado leido
 	Obj*     obj;
 	uint64_t epoch;
+	// (int-traslado-worker) la draw de tabla del worker (WeaveTabla::Busca)
+	uint64_t    tvalue    = 0;
+	const void* tpair     = nullptr;
+	const void* tstate    = nullptr;
+	uint64_t    freed_at  = 0; // FreedClock antes de la busqueda
+	uint64_t    code_seen = 0; // el codigo de shader con el que la probo
+	uint64_t    proved    = 0; // la generacion que probo (para el sello del turno)
 };
 static std::vector<MadeRec> g_made[Weave::ParcelSlots];
 
@@ -88,6 +111,220 @@ static uint64_t Mix(uint64_t x) {
 	return x;
 }
 static bool IsHole(uint32_t draw) { return double(Mix(draw * 2654435761ull + 7) % 1000000) / 1e6 < g_p_hole; }
+
+
+// ---- (int-traslado-worker) El catalogo de la ruta de tabla (TablePair / TableVariant / NativeXprDrawState reducidos) ----
+constexpr uint32_t TPairs = 192, TStates = 96;
+static thread_local bool       t_is_worker = false;
+static std::atomic<uint64_t>   g_worker_writes {0}, g_ttorn {0}, g_tdraws_worker {0}, g_tholes {0}, g_tvalidated_serial {0};
+static std::atomic<uint64_t>   g_tpaso[8] {};
+// Toda escritura a una estructura de la serie: contada si la hace un worker.
+template <class T>
+static T& SW(T& field) {
+	if (t_is_worker) g_worker_writes.fetch_add(1, std::memory_order_relaxed);
+	return field;
+}
+struct MProgram { uint64_t shader_hash = 0; };
+struct MVariant {
+	uint64_t    state    = 0;
+	bool        refused  = false;
+	const void* pipeline = nullptr;
+};
+struct MPair {
+	uint64_t                         vs = 0, ps = 0;
+	int32_t                          start_instance = -1;
+	std::array<const MProgram*, 2>   programs {};
+	std::array<uint64_t, 2>          generation {};
+	bool                             respecialize = false, refused = false;
+	std::vector<MVariant>            variants;
+	uint32_t                         variant_hint = 0;
+	uint64_t                         used_frame   = 0;
+};
+struct MState { std::atomic<uint64_t> a {0}, b {0}; }; // invariante a == b (el reemplazo en su sitio escribe a y luego b)
+struct MTable {
+	std::array<uint64_t, 3>                    found_key {};
+	MPair*                                     found_pair = nullptr;
+	std::array<std::pair<uint64_t, MPair*>, 256> pair_cache {};
+};
+struct MKeys {
+	uint64_t      state_key = 0, last_state_key = 0;
+	const MState* last_state = nullptr;
+};
+using MPairs  = std::unordered_map<uint64_t, MPair>;
+using MStates = std::unordered_map<uint64_t, std::unique_ptr<MState>>;
+// (TSan no modela las barreras sueltas de BrLock (atomic_thread_fence: g++ lo avisa con -Wtsan) y da por carreras sus
+// lecturas protegidas; para TSan se compila con -DSIM_CATALOGO_SHARED_MUTEX: el mismo protocolo con std::shared_mutex.)
+#ifdef SIM_CATALOGO_SHARED_MUTEX
+using CatalogLock = std::shared_mutex;
+#else
+using CatalogLock = TejLinea::BrLock;
+#endif
+static CatalogLock                      g_catalog;                 // m_catalog_mutex
+// CatalogWrite: el cerrojo exclusivo, y dentro la marca de "la serie cambia el catalogo" que el worker mira al empezar y
+// al acabar su draw (con CatalogRead nunca la ve).
+static std::atomic<uint32_t> g_tcat_writing {0};
+static std::atomic<uint64_t> g_tcat_overlap {0};
+struct CatalogWrite {
+	std::unique_lock<CatalogLock> lock;
+	CatalogWrite(): lock(g_catalog_ref()) { g_tcat_writing.store(1, std::memory_order_seq_cst); }
+	~CatalogWrite() { g_tcat_writing.store(0, std::memory_order_seq_cst); }
+	static CatalogLock& g_catalog_ref();
+};
+static MPairs                           g_pairs;                   // OwnTable().pairs
+static MStates                          g_states;                  // m_native_xpr->states
+static std::atomic<uint64_t>            g_shader_gen {1};          // ShaderMapGeneration()
+static std::atomic<uint64_t>            g_code[TPairs];            // el codigo de cada VS en la memoria del guest
+static std::unordered_map<uint64_t, std::unique_ptr<MProgram>> g_programs; // (nunca liberados, como los compilados)
+CatalogLock& CatalogWrite::g_catalog_ref() { return g_catalog; }
+
+static uint64_t TKeyVs(uint32_t draw) { return 0x10000u + uint64_t {draw % TPairs} * 0x100u; }
+static uint64_t TStateKey(uint32_t draw) { return 0x500000u + (draw / 7u) % TStates; }
+static uint32_t TPairOf(uint64_t vs) { return static_cast<uint32_t>((vs - 0x10000u) / 0x100u); }
+static std::array<uint64_t, 3> TPairKey(uint32_t draw) {
+	const auto vs = TKeyVs(draw);
+	return {vs, vs + 0x80u, uint64_t {static_cast<uint32_t>(-1)}};
+}
+static uint64_t THash(const std::array<uint64_t, 3>& k) { return Mix(k[0] * 31u + k[1] * 7u + k[2]); }
+static const void* TPipeline(uint64_t state, uint64_t shader) { return reinterpret_cast<const void*>(Mix(state ^ (shader << 1u)) | 1u); }
+static uint64_t TValue(const MPair& pair, std::size_t variant, const MState& state) {
+	return Mix(pair.programs[0]->shader_hash ^ reinterpret_cast<uintptr_t>(pair.variants[variant].pipeline) ^ (state.a.load() << 7u));
+}
+static const MProgram* TProgram(uint64_t hash) {
+	auto& slot = g_programs[hash];
+	if (!slot) slot = std::make_unique<MProgram>(MProgram {hash});
+	return slot.get();
+}
+
+static void TInit() {
+	std::unique_lock w(g_catalog);
+	g_pairs.clear(), g_states.clear();
+	g_shader_gen.store(1);
+	for (uint32_t i = 0; i < TPairs; ++i) g_code[i].store(Mix(i + 1));
+}
+
+// La draw de tabla del hilo de GPU, en orden (TableTryT<Serie> reducido: par nuevo, generacion y reset, store de
+// programas, de variante y de estado, variant_hint y used_frame). El valor dibujado.
+static uint64_t SerieTabla(uint32_t draw, uint64_t frame) {
+	const auto key  = TPairKey(draw);
+	const auto hash = THash(key);
+	auto       it   = g_pairs.find(hash);
+	if (it == g_pairs.end()) {
+		const CatalogWrite w;
+		it            = g_pairs.try_emplace(hash).first;
+		auto& fresh   = it->second;
+		SW(fresh.vs) = key[0], SW(fresh.ps) = key[1], SW(fresh.start_instance) = -1;
+	}
+	auto&      pair = it->second;
+	const auto p    = TPairOf(pair.vs);
+	SW(pair.used_frame) = frame;
+	if (const auto gen = g_shader_gen.load(); gen != pair.generation[0]) {
+		if (pair.programs[0] != nullptr && g_code[p].load() != pair.programs[0]->shader_hash) {
+			const CatalogWrite w;
+			Weave::NoteFreed(&pair); // (TableReset)
+			SW(pair.programs) = {};
+			SW(pair.variants).clear();
+		}
+		std::atomic_ref<uint64_t>(SW(pair.generation[0])).store(gen, std::memory_order_relaxed);
+	}
+	if (pair.programs[0] == nullptr) { // (store: los programas)
+		const CatalogWrite w;
+		SW(pair.programs)[0] = TProgram(g_code[p].load());
+	}
+	const auto sk = TStateKey(draw);
+	auto variant  = std::find_if(pair.variants.begin(), pair.variants.end(), [&](const MVariant& v) { return v.state == sk; });
+	if (variant == pair.variants.end()) { // (store: la variante)
+		const CatalogWrite w;
+		SW(pair.variants).push_back({.state = sk, .pipeline = TPipeline(sk, pair.programs[0]->shader_hash)});
+		variant = pair.variants.end() - 1;
+	}
+	SW(pair.variant_hint) = static_cast<uint32_t>(variant - pair.variants.begin());
+	auto state = g_states.find(sk);
+	if (state == g_states.end()) { // (store: el estado de dibujo)
+		const CatalogWrite w;
+		auto fresh = std::make_unique<MState>();
+		fresh->a.store(sk * 3u), fresh->b.store(sk * 3u);
+		state = SW(g_states).emplace(sk, std::move(fresh)).first;
+	}
+	return TValue(pair, static_cast<std::size_t>(variant - pair.variants.begin()), *state->second);
+}
+
+// Un cambio estructural de la tabla del hilo de GPU (en el sitio del KStruct del flujo), bajo CatalogWrite.
+static void TablaStructural(uint32_t v) {
+	const uint32_t which = Mix(v) % 4u;
+	if (which == 0) { // shaders reescritos en su direccion (el mapa de shaders se mueve; el par se resetea en su draw)
+		g_code[v % TPairs].fetch_add(1);
+		g_shader_gen.fetch_add(1);
+		return;
+	}
+	const CatalogWrite w;
+	if (which == 1) { // un estado de dibujo reemplazado en su sitio (NativeXprStore), en dos pasos
+		const auto it = g_states.find(0x500000u + v % TStates);
+		if (it == g_states.end()) return;
+		Weave::NoteFreed(it->second.get());
+		const auto nv = it->second->a.load() + 1;
+		SW(it->second->a).store(nv);
+		for (int i = 0; i < 2000; ++i) asm volatile("" ::: "memory");
+		SW(it->second->b).store(nv);
+	} else if (which == 2) { // un par reseteado (respecialize / TableReset)
+		const auto it = g_pairs.find(THash(TPairKey(v)));
+		if (it == g_pairs.end()) return;
+		Weave::NoteFreed(&it->second);
+		SW(it->second.programs) = {};
+		SW(it->second.variants).clear();
+	} else { // un par barrido (TableSweepPairs): su nodo liberado
+		const auto it = g_pairs.find(THash(TPairKey(v)));
+		if (it == g_pairs.end()) return;
+		Weave::NoteFreed(&it->second);
+		SW(g_pairs).erase(it);
+	}
+}
+
+// La draw de tabla del worker: WeaveTabla::Busca (la de TableTryT<Weave::Worker>) bajo CatalogRead, con su tabla y sus
+// claves. Rellena el registro; false: hueco.
+static thread_local MTable  t_table;
+static thread_local MKeys   t_keys;
+static thread_local uint64_t t_tfreed_seen = UINT64_MAX;
+static bool WorkerTabla(uint32_t draw, MadeRec& rec) {
+	std::optional<std::shared_lock<CatalogLock>> read;
+	if (g_control != 5) read.emplace(g_catalog); // CatalogRead
+	if (g_tcat_writing.load(std::memory_order_seq_cst) != 0) g_tcat_overlap.fetch_add(1);
+	rec.freed_at = Weave::FreedClock();
+	if (g_control != 2 && rec.freed_at != t_tfreed_seen) {
+		t_table = {}, t_keys = {}; // ForgetObjects
+		t_tfreed_seen = rec.freed_at;
+	}
+	t_keys.state_key  = TStateKey(draw);
+	const auto key    = TPairKey(draw);
+	const auto& pairs  = std::as_const(g_pairs);
+	const auto& states = std::as_const(g_states);
+	uint64_t code_seen = 0;
+	const auto prove  = [&](const MPair& pair) { // (ShaderHashAtNoFault: la memoria del guest, solo leida)
+		code_seen = g_code[TPairOf(pair.vs)].load();
+		return code_seen == pair.programs[0]->shader_hash;
+	};
+	WeaveTabla::Hallado<MPair, MState> found;
+	const auto paso = WeaveTabla::Busca(t_table, pairs, states, t_keys, key, THash(key), 256, g_shader_gen.load(), prove, found);
+	g_tpaso[static_cast<uint32_t>(paso)].fetch_add(1, std::memory_order_relaxed);
+	if (paso != WeaveTabla::Paso::Ok) return false;
+	if (code_seen == 0) code_seen = g_code[TPairOf(found.pair->vs)].load();
+	// (El resto de la draw lee el estado y la variante hallados: un reemplazo a medias seria una lectura rota.)
+	const auto a = found.state->a.load(std::memory_order_relaxed);
+	Spin(200);
+	const auto b = found.state->b.load(std::memory_order_relaxed);
+	if (a != b) g_ttorn.fetch_add(1);
+	if (g_tcat_writing.load(std::memory_order_seq_cst) != 0) g_tcat_overlap.fetch_add(1);
+	rec.tvalue    = TValue(*found.pair, found.variant, *found.state);
+	rec.tpair     = found.pair;
+	rec.tstate    = found.state;
+	rec.code_seen = code_seen;
+	rec.proved    = found.proved;
+	if (g_control == 4) { // (la ruta de antes: el worker escribe en la serie)
+		auto& pair = const_cast<MPair&>(*found.pair);
+		SW(pair.variant_hint) = static_cast<uint32_t>(found.variant);
+		SW(pair.used_frame)   = 1;
+	}
+	return true;
+}
 
 // ---- Cuerpos ----
 static std::atomic<uint64_t> g_feed_frames {0};
@@ -140,6 +377,7 @@ static thread_local uint64_t t_freed_seen = UINT64_MAX;
 static thread_local Obj*     t_cache[Objects];
 
 static void MakeBody(uint32_t worker, Weave::Parcel& parcel) {
+	t_is_worker = true;
 	auto& out = g_made[parcel.serial % Weave::ParcelSlots];
 	out.clear();
 	const uint32_t* base = g_stream.data();
@@ -165,7 +403,9 @@ static void MakeBody(uint32_t worker, Weave::Parcel& parcel) {
 			if (obj->alive.load(std::memory_order_relaxed) == 0) g_uaf.fetch_add(1);
 			else if (a != b) g_torn.fetch_add(1);
 			rec.value = a, rec.obj = obj, rec.epoch = obj->epoch;
-			g_worker_draws.fetch_add(1, std::memory_order_relaxed);
+			// (int-traslado-worker) la draw de tabla: la busqueda real del worker; si no la hace, hueco
+			if (WorkerTabla(draw, rec)) g_worker_draws.fetch_add(1, std::memory_order_relaxed);
+			else rec.hole = true, g_tholes.fetch_add(1, std::memory_order_relaxed);
 		}
 		if (w0 || g_struct_writing.load(std::memory_order_seq_cst) != 0) g_overlap.fetch_add(1);
 		out.push_back(rec);
@@ -177,6 +417,7 @@ static void ReleaseBody(Weave::Parcel& parcel) { g_made[parcel.serial % Weave::P
 // ---- El hilo de GPU (serie y turno) ----
 struct OutRec {
 	uint32_t draw, value;
+	uint64_t tvalue = 0;
 	bool     operator==(const OutRec&) const = default;
 };
 struct Stats {
@@ -213,10 +454,12 @@ static void Structural(uint32_t v, bool use_hold, Stats* st) {
 	g_cat[o].store(fresh, std::memory_order_release);
 	old->alive.store(0, std::memory_order_relaxed); // liberado: envenenado (nunca se reutiliza)
 	g_graveyard.push_back(old);
+	TablaStructural(v); // (int-traslado-worker)
 	g_struct_writing.store(0, std::memory_order_seq_cst);
 }
 
 static void InitCatalog() {
+	TInit();
 	for (auto* o: g_graveyard) delete o;
 	g_graveyard.clear();
 	for (uint32_t i = 0; i < Objects; ++i) {
@@ -232,10 +475,30 @@ static std::vector<OutRec> RunSerial() {
 	std::vector<OutRec> out;
 	for (uint32_t pos = 0; pos < g_stream.size(); ++pos) {
 		const auto p = g_stream[pos];
-		if (KindOf(p) == KDraw) out.push_back({ValOf(p), g_cat[ValOf(p) % Objects].load()->a.load()});
+		if (KindOf(p) == KDraw) out.push_back({ValOf(p), g_cat[ValOf(p) % Objects].load()->a.load(), SerieTabla(ValOf(p), pos)});
 		else if (KindOf(p) == KStruct) Structural(ValOf(p), false, nullptr);
 	}
 	return out;
+}
+
+// (int-traslado-worker) Las pruebas del turno sobre una draw de tabla del worker (modelo de weave-turn.inc): el registro
+// de liberados (Weave::FreedHits, el real) sobre su par y su estado desde su busqueda, y los shaders registrados en su
+// direccion desde entonces (ShaderRegisteredAtSince); pasadas, los sellos que debe (used_frame, variant_hint, la
+// generacion probada si el mapa sigue en ella). Falsa: la serie hace la draw en su sitio.
+static bool TurnoTabla(const MadeRec& rec, uint64_t frame) {
+	uint64_t scanned = rec.freed_at;
+	std::array<const void*, 2> objects {rec.tpair, rec.tstate};
+	std::sort(objects.begin(), objects.end());
+	std::vector<const void*> hits;
+	if (g_control == 6) return g_tdraws_worker.fetch_add(1), true; // (control 6: el turno sin sus pruebas)
+	if (Weave::FreedHits(scanned, objects, hits) != 0) return g_tvalidated_serial.fetch_add(1), false;
+	auto& pair = *const_cast<MPair*>(static_cast<const MPair*>(rec.tpair));
+	if (g_code[TPairOf(pair.vs)].load() != rec.code_seen) return g_tvalidated_serial.fetch_add(1), false;
+	SW(pair.used_frame) = frame;
+	if (rec.proved != 0 && pair.generation[0] != rec.proved && g_shader_gen.load() == rec.proved)
+		std::atomic_ref<uint64_t>(SW(pair.generation[0])).store(rec.proved, std::memory_order_relaxed);
+	g_tdraws_worker.fetch_add(1);
+	return true;
 }
 
 static std::vector<OutRec> RunWeave(Stats& st, bool& deadlock) {
@@ -263,7 +526,7 @@ static std::vector<OutRec> RunWeave(Stats& st, bool& deadlock) {
 		auto serial_draw = [&](uint32_t at) {
 			const auto d = ValOf(g_stream[at]);
 			Spin(736);
-			out.push_back({d, g_cat[d % Objects].load()->a.load()});
+			out.push_back({d, g_cat[d % Objects].load()->a.load(), SerieTabla(d, at)});
 		};
 		if (Weave::Published() > next && Weave::ParcelAt(next).first == here) {
 			auto& parcel = Weave::ParcelAt(next++);
@@ -287,8 +550,8 @@ static std::vector<OutRec> RunWeave(Stats& st, bool& deadlock) {
 						if (g_control == 3 && !skipped_one) { skipped_one = true; continue; } // control 3
 						serial_draw(rec.pos), ++st.holes_serial;
 					} else if (g_cat[rec.draw % Objects].load() == rec.obj && rec.obj->epoch == rec.epoch &&
-					           rec.obj->a.load() == rec.value) {
-						Spin(150), out.push_back({rec.draw, rec.value}), ++st.spliced;
+					           rec.obj->a.load() == rec.value && TurnoTabla(rec, at)) {
+						Spin(150), out.push_back({rec.draw, rec.value, rec.tvalue}), ++st.spliced;
 					} else {
 						serial_draw(rec.pos), ++st.epoch_serial; // (validacion en orden: lo leido cambio)
 					}
@@ -499,7 +762,18 @@ int main(int argc, char** argv) {
 	std::printf("MODELO 9950X3D, 4 workers: render %.2f ms/fot frente a MT=0 %.2f (%.1f %%), draws en workers %.1f %%, "
 	            "espera de apertura %.3f ms/fot\n",
 	            t.render_ms, tm.render_mt0, 100.0 * (t.render_ms - tm.render_mt0) / tm.render_mt0, t.in_workers_pct, t.wait_ms);
-	const bool bad = deadlock || diffs != 0 || g_torn.load() != 0 || g_uaf.load() != 0 || g_overlap.load() != 0;
+	std::printf("RUTA DE TABLA DEL WORKER (WeaveTabla::Busca real): draws hechas por workers y empalmadas %llu de %llu (%.1f %%) | "
+	            "huecos de tabla %llu (par nuevo %llu, clave %llu, shaders %llu, par %llu, variante %llu, estado %llu) | "
+	            "rehechas por el turno %llu | escrituras del worker en la serie %llu | lecturas rotas %llu | cambios del catalogo dentro "
+	            "de una draw del worker %llu\n",
+	            (unsigned long long)g_tdraws_worker.load(), (unsigned long long)total,
+	            100.0 * double(g_tdraws_worker.load()) / double(std::max<uint64_t>(total, 1)), (unsigned long long)g_tholes.load(),
+	            (unsigned long long)g_tpaso[1].load(), (unsigned long long)g_tpaso[2].load(), (unsigned long long)g_tpaso[3].load(),
+	            (unsigned long long)g_tpaso[4].load(), (unsigned long long)g_tpaso[5].load(), (unsigned long long)g_tpaso[6].load(),
+	            (unsigned long long)g_tvalidated_serial.load(), (unsigned long long)g_worker_writes.load(),
+	            (unsigned long long)g_ttorn.load(), (unsigned long long)g_tcat_overlap.load());
+	const bool bad = deadlock || diffs != 0 || g_torn.load() != 0 || g_uaf.load() != 0 || g_overlap.load() != 0 ||
+	                 g_worker_writes.load() != 0 || g_ttorn.load() != 0 || g_tcat_overlap.load() != 0;
 	std::printf("%s\n", bad ? "RESULTADO: FALLO DETECTADO" : "RESULTADO: OK");
 	return bad ? 1 : 0;
 }

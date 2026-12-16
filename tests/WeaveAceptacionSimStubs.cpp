@@ -14,5 +14,6 @@ bool FlushProcessWriteBuffers() { std::atomic_thread_fence(std::memory_order_seq
 uint64_t PhysicalMemory() { return uint64_t{32} << 30; }
 void ReleaseRenderCore() {}
 void SetThreadName(const char*) {}
+bool ProcessCpusIdleTime(uint64_t*, uint64_t*) { return false; } // (g++ -fsanitize=thread lo enlaza: SpinGate::Measure)
 }
 namespace LocalVulkanRecording { void SetSecondaryWeave(bool) {} }

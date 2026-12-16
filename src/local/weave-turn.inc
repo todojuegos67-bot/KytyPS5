@@ -771,7 +771,7 @@ void RenderExecutor::WeaveStamps(uint32_t s, uint32_t begin, uint32_t end) {
 		pair->variant_hint = made.variant_index;
 		// (Nuestro TablePair::generation va por papel: el turno es el hilo GPU, papel 0.)
 		if (made.pair_proved != 0 && pair->generation[0] != made.pair_proved && generation == made.pair_proved)
-			pair->generation[0] = made.pair_proved;
+			std::atomic_ref<uint64_t>(pair->generation[0]).store(made.pair_proved, std::memory_order_relaxed); // (int-traslado-worker)
 	};
 	const auto set_stamp = [&](const void* set) {
 		const_cast<TableImageSet*>(static_cast<const TableImageSet*>(set))

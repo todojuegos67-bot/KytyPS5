@@ -272,6 +272,37 @@ uint64_t ShaderHashAt(uint64_t addr) {
 	return ShaderCodeHash(addr, std::span {reinterpret_cast<const uint32_t*>(addr), data.code_size_bytes / sizeof(uint32_t)});
 }
 
+// Copiado/adaptado de DevList1454/KytyPS5-DSW (GPL-2), shader.cpp ShaderHashAtNoFault: el hash de ShaderCodeHash // [MT-WEAVE]
+// (el declarado, si no el del codigo) sin cargar nunca por la vista del guest: los bytes del backing entre dos miradas // [MT-WEAVE]
+// a sus vigilantes de lectura; una pagina vigilada no da respuesta (la draw del worker del weave es un hueco). // [MT-WEAVE]
+bool ShaderHashAtNoFault(uint64_t addr, uint64_t& hash) { // [MT-WEAVE]
+	hash = 0; // [MT-WEAVE]
+	ShaderMappedData data {}; // [MT-WEAVE]
+	if (g_shader_map == nullptr || !ShaderLookupMappedData(addr, &data)) return false; // [MT-WEAVE]
+	const uint64_t bytes = data.code_size_bytes; // [MT-WEAVE]
+	if (bytes == 0 || bytes % sizeof(uint32_t) != 0) return true; // [MT-WEAVE] (el 0 de ShaderHashAt)
+	if (bytes > 1024 * 1024) return false; // [MT-WEAVE]
+	const auto read = [](uint64_t address, void* out, uint64_t size) { // [MT-WEAVE]
+		return !LibKernel::Memory::ReadFaults(address, size) && LibKernel::Memory::TryReadBackingWorker(address, out, size) && // [MT-WEAVE]
+		       !LibKernel::Memory::ReadFaults(address, size); // [MT-WEAVE]
+	}; // [MT-WEAVE]
+	std::array<uint32_t, 2> code {}; // [MT-WEAVE] (GetDeclaredShaderHash, por el backing)
+	if (!read(addr, code.data(), sizeof(code))) return false; // [MT-WEAVE]
+	if (code[0] == 0xBEEB03FF) { // [MT-WEAVE]
+		std::array<uint32_t, 2> declared {}; // [MT-WEAVE]
+		if (!read(addr + static_cast<uint64_t>(code[1] + 1u) * 2u * sizeof(uint32_t) + offsetof(ShaderBinaryInfo, hash0), // [MT-WEAVE]
+		          declared.data(), sizeof(declared))) // [MT-WEAVE]
+			return false; // [MT-WEAVE]
+		hash = (static_cast<uint64_t>(declared[1]) << 32u) | declared[0]; // [MT-WEAVE]
+		if (hash != 0) return true; // [MT-WEAVE]
+	} // [MT-WEAVE]
+	thread_local std::vector<uint32_t> scratch; // [MT-WEAVE]
+	if (scratch.size() < bytes / sizeof(uint32_t)) scratch.resize(bytes / sizeof(uint32_t)); // [MT-WEAVE]
+	if (!read(addr, scratch.data(), bytes)) return false; // [MT-WEAVE]
+	hash = XXH3_64bits(scratch.data(), bytes); // [MT-WEAVE]
+	return true; // [MT-WEAVE]
+} // [MT-WEAVE]
+
 static ShaderParams GetShaderParams(uint64_t shader_addr, const char* label, std::span<const uint32_t> user_data,
                                     const ShaderMappedData& data) {
 	ShaderParams params;

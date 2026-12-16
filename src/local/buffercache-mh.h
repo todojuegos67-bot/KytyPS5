@@ -50,6 +50,8 @@ namespace BcMh {
 [[nodiscard]] inline bool IndexOn() { // [MT-EJECUTA]
 	static const bool on = [] { // [MT-EJECUTA]
 		const char* v = std::getenv("KYTY_MT"); // [MT-EJECUTA]
+		const char* w = std::getenv("KYTY_WEAVE"); // [MT-WEAVE] (int-traslado-worker: el worker del weave busca buferes con LookupBufferMh)
+		if (w != nullptr && w[0] == '1' && w[1] == '\0') return true; // [MT-WEAVE]
 		return On() || (v != nullptr && v[0] == '1' && v[1] == '\0'); // [MT-EJECUTA]
 	}(); // [MT-EJECUTA]
 	return on; // [MT-EJECUTA]

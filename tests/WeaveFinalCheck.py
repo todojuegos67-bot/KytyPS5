@@ -120,7 +120,11 @@ HUELLAS = {
     'src/local/performance-switches.h': '8e826d31ff6a5a5c',
     'src/local/performance-switches.h:quitadas': 'e3b0c44298fc1c14',
     'src/local/table-xpr.inc': 'e3b0c44298fc1c14',
-    'src/local/table-xpr.inc:quitadas': 'b73e0acbbf5b16aa',
+    # (int-traslado-worker) +1 quitada revisada: 'pair.generation[Role()] = generation;' en TableTryT<Serie> pasa a
+    # atomic_ref<uint64_t>(...).store(relaxed) (mismo mov en x86; el worker del weave la lee con atomic_ref).
+    'src/local/table-xpr.inc:quitadas': 'c937e8806793498f',
+    'src/local/buffercache-mh.h': 'e3b0c44298fc1c14',
+    'src/local/buffercache-mh.h:quitadas': 'e3b0c44298fc1c14',
     'src/main.cpp': '52c38d60bd1c6146',
     'src/main.cpp:quitadas': 'e3b0c44298fc1c14',
 }

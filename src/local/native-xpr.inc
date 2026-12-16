@@ -1182,6 +1182,7 @@ void RenderExecutor::NativeXprSweepStates(NativeXprCache& cache, uint64_t frame)
 	const auto   write  = CatalogWrite();
 	const size_t before = cache.states.size();
 	std::erase_if(cache.states, [&](const auto& item) {
+		if (Weave::Active() && item.second->UsedFrame() + NativeXprCache::StateKeepFrames < frame) Weave::NoteFreed(item.second.get()); // [MT-WEAVE] (DSW)
 		return item.second->UsedFrame() + NativeXprCache::StateKeepFrames < frame;
 	});
 	if (cache.states.size() == before) return;
@@ -2052,6 +2053,7 @@ void RenderExecutor::NativeXprCaptureState(CommandBuffer& buffer, const DrawRend
 	const auto write = CatalogWrite();
 	auto&      slot  = cache.states[state_key];
 	if (!slot) slot = std::make_unique<NativeXprDrawState>();
+	else if (Weave::Active()) Weave::NoteFreed(slot.get()); // [MT-WEAVE] (DSW: reemplazado en su sitio; lo que un worker guardo de el se va)
 	*slot = std::move(draw_state);
 	slot->Use(m_context.FrameNumber());
 	if (cache.emit.state == slot.get()) cache.emit.state = nullptr;

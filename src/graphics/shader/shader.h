@@ -295,6 +295,7 @@ bool ShaderLookupMappedData(uint64_t addr, ShaderMappedData* out);
 [[nodiscard]] bool ShaderRegisteredAtSince(uint64_t generation, std::span<const uint64_t> sorted_addresses);
 // The hash the pipeline cache knows the shader registered at `addr` by (the code's), 0 when none is.
 [[nodiscard]] uint64_t ShaderHashAt(uint64_t addr);
+[[nodiscard]] bool     ShaderHashAtNoFault(uint64_t addr, uint64_t& hash); // [MT-WEAVE] (DSW, GPL-2: el worker del weave)
 
 void     ShaderDbgDumpInputInfo(const ShaderVertexInputInfo& info);
 void     ShaderDbgDumpInputInfo(const ShaderPixelInputInfo& info);
