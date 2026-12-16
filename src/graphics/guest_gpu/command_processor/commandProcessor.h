@@ -240,6 +240,8 @@ public:
 	void FotoMtSuelta() noexcept { m_foto_mt = nullptr; } // [MT-FOTO]
 	void FotoMtTermina() noexcept; // [MT-FOTO]
 	void FotoMtEtiqueta() noexcept; // (int-tramos) [MT-EJECUTA]
+	const uint32_t* FotoMtPasoRapido(const uint32_t* packet, uint32_t opcode, const uint32_t* buf_fin); // (int-weave2-a) [MT-EJECUTA]
+	const uint32_t* FotoMtSalta(uint32_t i, uint32_t L, const uint32_t* packet, const uint32_t* buf_fin); // (int-weave2-a) [MT-EJECUTA]
 
 	[[nodiscard]] uint64_t GetSubmitId() const { return m_submit_id; }
 	void                   SetSubmitId(uint64_t submit_id) { m_submit_id = submit_id; }

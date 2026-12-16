@@ -133,6 +133,9 @@ struct Pasada {
 	bool                  por_delta = false; // (hilo de la pasada, antes de publicar) esta DCB va por delta (EJECUTA: g_rep) [MT-EJECUTA]
 	uint64_t              saved_gen = 0, w_bytes = 0; // (hilo de la pasada) m_foto_saved_gen de la foto anterior; bytes de las fotos [MT-EJECUTA]
 	std::atomic<bool>     abortar {false}; // (hito 3) la serie ya acabo esta DCB: la pasada sigue el estado sin hacer fotos ni tramos [MT-EJECUTA]
+	bool                  leer = false; // (int-weave2-a) el lector (este hilo) copia y escanea la DCB antes de la pasada [MT-EJECUTA]
+	uint64_t              w_copia_ns = 0, w_copiadas = 0, w_no_copiables = 0, w_leer_ns = 0; // (int-weave2-a, lector) [MT-EJECUTA]
+	uint32_t              w_rechazo = UINT32_MAX; // (int-weave2-a, lector) opcode que hizo la DCB no copiable [MT-EJECUTA]
 	// Contadores del hilo de la pasada; el render los suma a Stats cuando `lista` (acquire).
 	uint64_t w_ns = 0, w_fotos = 0, w_dcbs = 0, w_incompletas = 0, w_sobre_tope = 0, w_parcheadas = 0, w_corte_gpu = 0,
 	         w_corte_escrita = 0, w_corte_sin_escanear = 0;
