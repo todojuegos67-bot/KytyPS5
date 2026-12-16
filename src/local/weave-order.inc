@@ -186,6 +186,8 @@ WeaveDesDetalle& WeaveDes() {
 	return d;
 }
 constexpr size_t WeaveDesEjemplos = 8;
+// El envio de la parcela rechazada (direcciones del juego), para situar al ultimo escritor (WeaveCuentaDistinto).
+uint64_t t_des_guest = 0, t_des_end = 0;
 // El escritor de un registro SH (o el mas reciente de un rango [desde, hasta)) en el hilo de la GPU, en texto.
 std::string WeaveDesEscritor(const void* cp, uint32_t desde, uint32_t hasta, uint32_t* reg) {
 	const Weave::EscritorSh* mejor = nullptr;
@@ -196,14 +198,20 @@ std::string WeaveDesEscritor(const void* cp, uint32_t desde, uint32_t hasta, uin
 			if (reg != nullptr) *reg = o;
 		}
 	}
-	char t[160];
+	char t[200];
 	if (mejor == nullptr) return "sin-escritor";
 	const char* otro = mejor->cp != cp ? " (otro procesador)" : "";
-	if (mejor->tipo == Weave::Escritor::Directo)
-		std::snprintf(t, sizeof(t), "SET_SH_REG directo@0x%llx%s", static_cast<unsigned long long>(mejor->paquete), otro);
+	// (Donde esta su paquete: dentro del envio de la parcela, o fuera: otro envio, un IB o la copia de sh-rapido.)
+	char donde[64];
+	if (mejor->paquete >= t_des_guest && mejor->paquete < t_des_end)
+		std::snprintf(donde, sizeof(donde), " [envio dw %llu]", static_cast<unsigned long long>((mejor->paquete - t_des_guest) / 4));
 	else
-		std::snprintf(t, sizeof(t), "tabla-Sh 0x%llx@0x%llx%s", static_cast<unsigned long long>(mejor->tabla),
-		              static_cast<unsigned long long>(mejor->paquete), otro);
+		std::snprintf(donde, sizeof(donde), " [fuera del envio]");
+	if (mejor->tipo == Weave::Escritor::Directo)
+		std::snprintf(t, sizeof(t), "SET_SH_REG directo@0x%llx%s%s", static_cast<unsigned long long>(mejor->paquete), donde, otro);
+	else
+		std::snprintf(t, sizeof(t), "tabla-Sh 0x%llx@0x%llx%s%s", static_cast<unsigned long long>(mejor->tabla),
+		              static_cast<unsigned long long>(mejor->paquete), donde, otro);
 	return t;
 }
 const char* WeaveDesTipo(const void* cp, uint32_t desde, uint32_t hasta) {
@@ -300,6 +308,7 @@ void CommandProcessor::WeaveCuentaDistinto(const Weave::Registers& in, const Wea
 	if (m_context_state_pushed != in.pushed) Weave::Cuenta(Weave::g_des_why, D::Pila);
 	if (!WeaveSamePart(m_sh_ctx, in.sh)) {
 		Weave::Cuenta(Weave::g_des_why, D::Sh);
+		t_des_guest = reinterpret_cast<uint64_t>(parcel.guest), t_des_end = reinterpret_cast<uint64_t>(parcel.end);
 		Weave::g_des_sh_dw.store(WeavePrimerDw(m_sh_ctx, in.sh), std::memory_order_relaxed);
 		m_sh_ctx.DiffCampos(in.sh, [this](const char* nombre, const void* gpu, const void* lector, size_t bytes) {
 			WeaveDesCampoSh(this, nombre, gpu, lector, bytes);

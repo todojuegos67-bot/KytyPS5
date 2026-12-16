@@ -6716,6 +6716,12 @@ void CommandProcessor::ProcessPm4Loop(Pm4Execution& execution, size_t stop_depth
 					const int      stage = ShRapidoStage(lane[1], n);
 					if (stage >= 0) {
 						++ShRapido::g_hits;
+#ifdef KYTY_LOCAL_VULKAN_RECORDING // [MT-WEAVE]
+						// ([weave-desconfia]) sh-rapido no pasa por CpOpSetShaderReg: su escritura tambien se anota (si no, el
+						// ultimo escritor que se ve es el de otra cola o ninguno). Solo la cola grafica, fuera de una especulacion.
+						if (Weave::DesNota() && spec == nullptr && !IsAsyncComputeQueue()) [[unlikely]] // [MT-WEAVE]
+							Weave::NotaSh(this, lane[1], n, Weave::Escritor::Directo, reinterpret_cast<uint64_t>(lane), 0); // [MT-WEAVE]
+#endif // [MT-WEAVE]
 						if (sh_rapido == 2) {
 							const HW::Shader before = m_sh_ctx;
 							const auto       mark0  = GetUserDataMarker();

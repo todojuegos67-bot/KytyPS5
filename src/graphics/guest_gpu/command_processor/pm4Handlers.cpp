@@ -2647,7 +2647,7 @@ KYTY_CP_OP_PARSER(CpOpIndirectShRegs) {
 	// comprobada, GuardTable; en el hilo de la GPU y con KYTY_WEAVE apagado no cambia nada.)
 	if (g1_applies && !GuardTable(indirect_buffer, indirect_num_dw, 1u, buffer - 1)) return KYTY_PM4_LEN(cmd_id) - 1u; // [MT-WEAVE]
 #ifdef KYTY_LOCAL_VULKAN_RECORDING // [MT-WEAVE]
-	if (g1_applies && Weave::DesNota()) [[unlikely]] { // ([weave-desconfia]) el ultimo escritor de cada registro SH // [MT-WEAVE]
+	if (g1_applies && Weave::DesNota() && !cp.IsAsyncComputeQueue() && Spec::Current() == nullptr) [[unlikely]] { // (solo la cola grafica) // ([weave-desconfia]) el ultimo escritor de cada registro SH // [MT-WEAVE]
 		for (uint32_t i = 0; i < indirect_num_dw; ++i) { // [MT-WEAVE]
 			const uint32_t o = NormalizeRegisterOffset(indirect_buffer[size_t {i} * 2u]); // [MT-WEAVE]
 			if (indirect_buffer[size_t {i} * 2u] != 0xffffffffu && o < Pm4::SH_NUM) // [MT-WEAVE]
@@ -3055,7 +3055,7 @@ KYTY_CP_OP_PARSER(CpOpSetShaderReg) {
 	auto pfunc = g_hw_sh_func[cmd_offset];
 #ifdef KYTY_LOCAL_VULKAN_RECORDING // [MT-WEAVE]
 	static_assert(Pm4::SH_NUM == Weave::EscritorShRegs); // [MT-WEAVE]
-	if (Weave::DesNota()) [[unlikely]] // ([weave-desconfia]) el ultimo escritor de cada registro SH // [MT-WEAVE]
+	if (Weave::DesNota() && !cp.IsAsyncComputeQueue() && Spec::Current() == nullptr) [[unlikely]] // ([weave-desconfia]) ultimo escritor SH, solo la cola grafica // [MT-WEAVE]
 		Weave::NotaSh(&cp, cmd_offset, KYTY_PM4_LEN(cmd_id) - 2u, Weave::Escritor::Directo, reinterpret_cast<uint64_t>(buffer - 1), 0); // [MT-WEAVE]
 #endif // [MT-WEAVE]
 
