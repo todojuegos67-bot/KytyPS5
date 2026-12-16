@@ -1767,7 +1767,7 @@ const uint32_t* CommandProcessor::FotoMtWeaveSalta(WeaveParte& wp, uint32_t i, c
 	g_weave_partes->Quita(i); // [MT-WEAVE]
 	const auto t0 = __rdtsc(); // [MT-WEAVE]
 	const uint32_t hechas = m_renderer.GetRenderExecutor().WeaveReproduce(*wp.grabacion, 0, wp.llamadas, CurrentBuffer(), // [MT-WEAVE]
-	                                                                     static_cast<const Mt::Trad1Dif::Notas*>(wp.notas)); // [MT-WEAVE]
+	                                                                     static_cast<const Mt::Trad1Dif::Notas*>(wp.notas), wp.antes, wp.ctx); // [MT-WEAVE]
 	if (hechas == 0) return ++g_weave_cortadas, nullptr; // [MT-WEAVE] (nada reproducido: la serie hace la draw i como siempre)
 	if (hechas < wp.llamadas) { // [MT-WEAVE] (cortada en i + hechas: hasta su paquete, con el estado de su foto; esa la hace la serie)
 		++g_weave_cortadas; // [MT-WEAVE]

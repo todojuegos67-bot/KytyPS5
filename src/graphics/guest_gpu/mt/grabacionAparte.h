@@ -236,6 +236,9 @@ struct ParteHecha {
 	const uint32_t* paquete   = nullptr; // paquete ORIGINAL de la draw foto_ini (una entrada de otra DCB no casa)
 	uint32_t        foto_ini = 0, foto_fin = 0, llamadas = 0;
 	bool        (*valida)(const void* ctx) = nullptr; // (null: no validada: no se toma)
+	// Efectos diferidos de la llamada k antes de reproducirla (p. ej. WeaveKyty::AplicaTrad1Llamada); false: esa draw y
+	// las siguientes, la serie. null: ninguno (o `notas`).
+	bool        (*antes)(const void* ctx, uint32_t llamada) = nullptr;
 	const void* ctx = nullptr;
 	[[nodiscard]] bool Valida() const { return valida != nullptr && valida(ctx); }
 };

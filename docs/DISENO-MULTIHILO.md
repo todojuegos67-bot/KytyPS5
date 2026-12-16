@@ -1361,3 +1361,30 @@ Adaptado de DevList1454/KytyPS5 (weave-base, GPL-2): `src/local/weave.cpp` (Star
 - Sintaxis (con -DKYTY_LOCAL_VULKAN_RECORDING: sin el, table-xpr.inc NO se compila y la comprobacion no ve nada):
   renderDraw.cpp y graphicsRun.cpp igual que 5dc83534e, clang y -fms; weaveKyty.cpp 0 errores propios.
   WeaveMt0Check 902489501, FotoMt0Check 1932a3a11, EjecutaMt0Check 01956ca22 OK.
+
+## 45. (16/12, rama int-weave2-b3) Parte B3: TableDrawT<Pol>, grabacion aparte y salto de la parte entera
+
+Adaptado de DevList1454/KytyPS5 (weave-base, GPL-2): weave-draw.inc, weave-recording.inc, weave-recording-api.inc
+(SpliceApartPart, ResyncAfterSecondary), weave-turn.inc (WeaveSkip).
+- `mt/grabacionAparte.h`: lista de ordenes NUESTRA (no secundario): bind pipeline/set/indices, push, draws y ACCIONES
+  (Transita = NativeXprEmitTargets + TableTransit, Comienza = BeginRendering, Dinamico = NativeXprEmitDynamic con el
+  same_command del worker, Barrera = EndRendering + ShaderWriteBarrier). Reproduce en orden dentro del primario; `antes`
+  por llamada (notas trad1); tras la parte: purga de estado dinamico (mt/purgaDinamico.h) + caches de emision invalidadas.
+- `TableDraw` -> `TableDrawT<Pol>` (local/table-xpr.inc). Serie: el cuerpo de antes (if constexpr; WeaveMt0Check OK con
+  la firma como sustituida). Unica diferencia en la serie: TableSet mira `m_weave_grab` (nulo) al empezar.
+  Worker: huecos por motivo (Mt::Aparte::g_huecos): modos de medida/verificacion/captura y frame generation, set no creado
+  o sin la prueba de la serie de este fotograma (TableSetWeave), TableBlocksT<Worker>, ObtainBuffer de indices/argumentos
+  (el `held` del worker es suyo y vacio: HOY toda draw indexada o indirecta es hueco), PrepareBda (memoria global).
+  TableDrawWeave numera la llamada (notas trad1 de B2) y deshace ordenes y notas en un hueco.
+- Salto (graphicsRun.cpp, FotoMtWeaveSalta): ParteHecha publicada por foto de inicio (FotoMtWeavePublica); la serie la
+  valida en orden (`valida`, del bucle de parcelas), la reproduce (WeaveReproduce, con AplicaTrad1Llamada como `antes`) y
+  salta [i, L] ENTERA: registros de la foto L, SGPR de instancia y fin de run de la draw L (como tej-cose), cuentas, cursor
+  tras L. Las marcas de adjuntos de la ultima son sus acciones. Parte cortada: la serie sigue en esa draw por MT=0.
+  Linea [mt-weave-b3].
+- tests/GrabacionAparteSim.cpp (misma funcion de draw para Serie/Worker, W hilos reales, huecos 0,5 %, cortes por nota 1/10
+  partes): 6 x 3 M draws, 0 diferencias orden a orden y 0 en GPU por draw. Controles 1 orden reordenada, 2 sin purgar,
+  3 accion de adjuntos de la ultima perdida: DETECTADOS. TSan 0. La simulacion encontro que diferir los adjuntos a la
+  ultima draw rompe las partes cortadas: por eso Comienza va en CADA draw.
+- PENDIENTE (no hecho aqui): el bucle de parcelas de B2 llama a WeaveTablaDraw (solo bloques); para que haya partes que
+  saltar tiene que llamar a TableDrawWeave (con pair/variant/draw_state y una vista de CommandBuffer del worker) y publicar
+  ParteHecha. Sin eso el enganche no se activa (0 partes; MT=0 y KYTY_MT=1 iguales que antes).

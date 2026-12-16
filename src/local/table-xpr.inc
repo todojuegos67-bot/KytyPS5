@@ -5795,7 +5795,8 @@ struct WeavePurgaVk { // [MT-WEAVE] (mt/purgaDinamico.h sobre el primario: cada 
 }; // [MT-WEAVE]
 } // namespace [MT-WEAVE]
 uint32_t RenderExecutor::WeaveReproduce(const WeaveGrabacion& g, uint32_t ini, uint32_t fin, CommandBuffer& buffer, // [MT-WEAVE]
-                                        const Mt::Trad1Dif::Notas* notas) { // [MT-WEAVE]
+                                        const Mt::Trad1Dif::Notas* notas, bool (*antes_fn)(const void*, uint32_t), // [MT-WEAVE]
+                                        const void* ctx) { // [MT-WEAVE]
 	if (buffer.IsInvalid() || ini >= fin) return 0; // [MT-WEAVE]
 	vk::CommandBuffer vk_buffer = buffer.Handle(); // [MT-WEAVE]
 	const auto purga = [&](vk::CommandBuffer& c) { // [MT-WEAVE]
@@ -5808,6 +5809,7 @@ uint32_t RenderExecutor::WeaveReproduce(const WeaveGrabacion& g, uint32_t ini, u
 	}; // [MT-WEAVE]
 	size_t nota = 0; // [MT-WEAVE]
 	const auto antes = [&](uint32_t llamada) { // [MT-WEAVE] (sus notas trad1, en orden; las de llamadas anteriores ya se aplicaron)
+		if (antes_fn != nullptr && !antes_fn(ctx, llamada)) return false; // [MT-WEAVE]
 		if (notas == nullptr) return true; // [MT-WEAVE]
 		while (nota < notas->v.size() && notas->v[nota].llamada < llamada) ++nota; // [MT-WEAVE]
 		for (; nota < notas->v.size() && notas->v[nota].llamada == llamada; ++nota) // [MT-WEAVE]
