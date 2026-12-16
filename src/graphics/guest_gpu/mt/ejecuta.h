@@ -25,6 +25,7 @@ struct Cuenta {
 	uint64_t sin_foto      = 0; // draws de la serie sin foto (no marcadas)
 	uint64_t dispatch_seg  = 0; // dispatches dentro de un segmento abierto (pendiente del paso c: orden)
 	uint64_t partido       = 0; // segmento de T que la serie corto con una draw que T no vio (sin foto): no se repite
+	uint64_t datos_mal     = 0; // (hito 1) grabada sin datos propios validos (otro paquete/segmento, flip publicado despues)
 };
 
 struct Hilo {
@@ -48,14 +49,17 @@ inline void Anota(Hilo& h = t) noexcept {
 
 // Un draw / dispatch de la serie con su foto (FotoMtPaso). `seg`: el segmento de T de la foto (si grabada). Devuelve true
 // si es la primera draw de un segmento: el llamador hace EjecutaSegmento(paquete) ahi, antes de la draw.
-inline bool Paso(const uint32_t* paquete, bool es_draw, bool con_foto, bool grabada, uint64_t seg, Hilo& h = t) noexcept {
+// `datos_ok` (hito 1): los datos propios de la draw son de este paquete y su epoca de flips sigue; si no, no se marca.
+inline bool Paso(const uint32_t* paquete, bool es_draw, bool con_foto, bool grabada, uint64_t seg, Hilo& h = t,
+                 bool datos_ok = true) noexcept {
 	h.paquete = paquete;
 	if (!es_draw) {
 		if (h.seg != 0) ++h.c.dispatch_seg;
 		return false;
 	}
 	if (!con_foto) ++h.c.sin_foto;
-	h.marcada = con_foto && grabada;
+	if (con_foto && grabada && !datos_ok) ++h.c.datos_mal;
+	h.marcada = con_foto && grabada && datos_ok;
 	h.epd     = 0;
 	if (!h.marcada) {
 		h.seg = 0; // (una draw que T no grabo cierra el segmento: Hilo::Cierra en la pasada)

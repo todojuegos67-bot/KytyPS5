@@ -994,3 +994,38 @@ avisos de uso tras liberar del control de cierre. FotoMt0Check OK. Sintaxis clan
   base; 2 controles detectados). MaterializaSplitCheck True. Sintaxis clang y -fms-compatibility: mismos errores que la base.
 - `tests/EjecutaSegmentoSim.cpp`: 3 x 1 M y 10 x 3 M draws, 0 fallos (estado, ganchos, marcadas 0 grabadas, no marcadas = 1
   por EPD, 1 EjecutaSegmento por segmento en su sitio); 7 controles 20/20.
+
+## 34. Hitos 1 y 2 de 3c (16/12): datos propios por draw grabada y cortes de T (`mt/datosDraw.h`, `mt/corteT.h`)
+
+- **Causa**: lo que la prevalidacion del hilo de render (EjecutaSegmento, hito 3) necesita de cada draw del segmento solo
+  existia en thread_local de extractorKyty.cpp (t_ultima, plan, sondeo, d, v/px de GrabaUltimaDeFoto): la draw siguiente
+  lo pisaba. Y T no cortaba el tramo en dispatches entre draws (3c-b los contaba como `dispatch en segmento`).
+- **Hito 1**: `DatosDraw::Datos<PreparedBindings>` por draw grabada (`ExtractorKyty::DatosKyty`): paquete, segmento, epoca
+  de flips, rangos (V# VS/PS, vertices, indices, args de la indirecta), usos de imagen de la DrawT (serial, layout, rol,
+  acceso: lo que FijaAcceso deja en el PlanLayouts) y los PreparedBindings VS/PS. Se llenan en GrabaUltimaDeFoto solo si
+  Hilo::Graba graba (si no, Deshace). `Foto::datos` = su indice. Almacen por DCB del hilo de la foto (unico escritor):
+  tabla FIJA de 8192 punteros (el lector no toca nada que se mueva; la publicacion de la foto, release/acquire, cubre los
+  datos), por encima del tope la draw no se graba; al empezar cada pasada (DatosNuevaDcb) se liberan las entradas por
+  encima de 1024. La serie (Ejecuta::Paso, nuevo `datos_ok`) solo marca una draw si sus datos son de ese paquete y ese
+  segmento y la epoca de flips no cambio (si no: `datos no validos`, la graba la serie).
+- **Hito 2** (`CorteT::Decide`, antes de grabar: un secundario no se deshace por draw): dispatch entre draws -> cierra el
+  segmento abierto (FotoMtPaso de la pasada). Flip: MaterializaDraw da flip_slot >= 0 con FrameGen::Capturing +
+  HudlessWanted + copia sin tomar + destino que FlipOf reconoce (g_flips[4], PrepareInputs); T lee mt/flips.h (8
+  direcciones publicadas junto a PrepareInputs: superconjunto) y corta si un destino de color solapa; un flip publicado
+  entre la extraccion y el corte tambien corta. AfterDraw: solo actua en el pase del flip (g_flip_pass) con Capturing: el
+  mismo corte, razon AfterDraw si Modos::fg_captura (FrameGen solo se lee). direct_run (0xc0032500) y XPR/tabla (cabeceras
+  del bloque nativo: 0xc0032500, 0xc0083800, 0xc0012d00, 0xc0032400, 0xc0042700, 0xc0033500): cortan si la serie puede
+  tomarlas (Modos::run_serie / xpr_serie). Con KYTY_MT_EJECUTA=1 las guardias `!g_activo` de graphicsRun.cpp siguen
+  (XPR nativa y runs no corren con EJECUTA): el punto queda preparado; quitar una guardia pone su `*_serie` a true y T
+  corta esas draws (XPR las sigue tratando). Log `[mt-3a] ... CORTES T` por razon, datos no validos y memoria del almacen.
+- Apagado: FotoMt0Check 1932a3a11 y EjecutaMt0Check 01956ca22 OK (lineas [MT-EJECUTA]); sintaxis clang y
+  -fms-compatibility (con y sin KYTY_LOCAL_VULKAN_RECORDING): mismos errores que la base en extractorKyty.cpp,
+  graphicsRun.cpp y renderDraw.cpp.
+- `tests/CorteDatosSim.cpp` (datosDraw.h, corteT.h y ejecuta.h tal cual): 3 x 1 M y 10 x 3 M draws, 0 fallos (datos de cada
+  draw = los de su paquete, ninguna grabada con flip/AfterDraw/run/XPR, ningun dispatch dentro de un segmento, ninguna
+  marcada con epoca cambiada, memoria <= tope y recorte); con hilos 3 x 300 000: 0 fallos. Controles 20/20: dato pisado,
+  corte omitido en dispatch / flip / AfterDraw / direct_run / XPR, epoca sin comprobar. TSan (g++, 3 x 20 000): 0 avisos;
+  control publicar antes de escribir los datos: avisos. EjecutaSegmentoSim 3 x 1 M: OK.
+- Pendiente (hito 3): EjecutaSegmento prevalida TODAS las draws del segmento con sus datos antes de ejecutarlo (una draw
+  invalida despues de la primera hoy solo se cuenta); los punteros de PreparedBindings (runtime/programa) valen mientras
+  la epoca de programas/vistas no cambie: la M lo comprueba.

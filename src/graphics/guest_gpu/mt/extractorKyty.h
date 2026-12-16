@@ -23,6 +23,8 @@
 //  - descartar si Flips::Epoca() != plan.epoca_flips o si CapturaModos cambio desde el trozo;
 //  - modo tabla (Modos::tabla): TableStore(...) tras la draw, en orden, con los registros de la draw (instantanea).
 #include "graphics/guest_gpu/mt/extractor.h"
+#include "graphics/guest_gpu/mt/corteT.h" // [MT-EJECUTA]
+#include "graphics/guest_gpu/mt/datosDraw.h" // [MT-EJECUTA]
 #include "graphics/guest_gpu/mt/sondeoKyty.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
@@ -64,6 +66,9 @@ struct Modos {
 	// [MT-BINDT] la serie manda la draw como paquete al grabador Kyty.Record (otra forma de grabar, no un efecto): T la graba en // [MT-BINDT]
 	// [MT-BINDT] su secundario, que la M mete en ese mismo flujo en orden. No corta; se cuenta aparte. // [MT-BINDT]
 	bool paquetes = false; // [MT-BINDT]
+	// (hito 2 de 3c, mt/corteT.h) donde T corta el tramo: FrameGen::Capturing (AfterDraw / flip), la serie puede tomar runs // [MT-EJECUTA]
+	// (direct_run) o dar draws a XPR/tabla nativas (con KYTY_MT_EJECUTA=1 las guardias de graphicsRun.cpp no lo dejan). // [MT-EJECUTA]
+	bool fg_captura = false, run_serie = false, xpr_serie = false; // [MT-EJECUTA]
 };
 // Hilo de render.
 [[nodiscard]] Modos CapturaModos(const RenderExecutor& ex);
@@ -161,6 +166,17 @@ void MideDeFotoNuevaDcb(); // [MT-BINDT]
 // [MT-BINDT] secundario abierto. Devuelve 0 si grabo; si no, 100 + Trad::Motivo o 200 + motivo de bindingsT. `hilo` es un // [MT-BINDT]
 // [MT-BINDT] GrabacionKyty::Hilo* (opaco aqui). Solo mide: el segmento se descarta al acabar la DCB. // [MT-BINDT]
 [[nodiscard]] uint32_t GrabaUltimaDeFoto(void* hilo, const Registros& regs, const GraphicContext& g, const RenderExecutor& ex); // [MT-BINDT]
+// [MT-EJECUTA] (hitos 1 y 2 de 3c, docs §34) Antes de MideDeFoto, la cabecera del paquete (CorteT: direct_run / XPR). Tras // [MT-EJECUTA]
+// [MT-EJECUTA] un MideDeFoto que grabo (grabado == 0): UltimosDatos() = indice de los datos PROPIOS de esa draw (mt/datosDraw.h) // [MT-EJECUTA]
+// [MT-EJECUTA] en el almacen de la DCB; DatosNuevaDcb al empezar cada pasada; Datos(i) los lee (foto publicada). // [MT-EJECUTA]
+using DatosKyty = DatosDraw::Datos<PreparedBindings>; // [MT-EJECUTA]
+void FijaPaquete(const uint32_t* paquete, uint64_t seg); // [MT-EJECUTA]
+[[nodiscard]] uint32_t UltimosDatos(); // [MT-EJECUTA]
+void DatosNuevaDcb(); // [MT-EJECUTA]
+[[nodiscard]] const DatosKyty* Datos(uint32_t idx); // [MT-EJECUTA]
+[[nodiscard]] const DatosDraw::Almacen<DatosKyty>& AlmacenDatos(); // [MT-EJECUTA]
+[[nodiscard]] uint64_t CortesT(CorteT::Razon r); // (contadores, hilo de la foto; relajados) // [MT-EJECUTA]
+void CuentaCorteT(CorteT::Razon r); // [MT-EJECUTA]
 [[nodiscard]] uint32_t BindingsDeFoto(const Registros& regs, const GraphicContext& g, const RenderExecutor& ex, // [MT-BINDT]
                                       const PipelineCache& pc, uint64_t& hash); // [MT-BINDT]
 
