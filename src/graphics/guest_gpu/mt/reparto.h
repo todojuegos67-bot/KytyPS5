@@ -262,15 +262,21 @@ struct Copia {
 	};
 	using Tabla = bool (*)(uint64_t dir, uint32_t bytes);
 	std::vector<Instantanea> inst;
+	mutable size_t           m_sig = 0; // (int-tramos 3) pista de Igual (solo la serie la usa: un hilo)
 	std::vector<uint32_t>    tablas;
 	// La serie en el paquete `en_orig` (direccion en la DCB original): true si no es una tabla con instantanea o si la
 	// memoria sigue igual. `control_sin_comparar`: (solo la simulacion) no compara.
 	[[nodiscard]] bool Igual(const uint32_t* en_orig, bool control_sin_comparar = false) const noexcept {
 		if (!ok || orig == nullptr || en_orig < orig || en_orig >= orig + datos.size() || inst.empty()) return true;
 		const size_t at = static_cast<size_t>(en_orig - orig);
-		size_t       lo = 0, hi = inst.size();
-		while (lo < hi) { const size_t m = (lo + hi) / 2; if (inst[m].at < at) lo = m + 1; else hi = m; }
+		size_t lo = m_sig; // (int-tramos 3) la serie las recorre en orden: primero la siguiente a la ultima; si no, busqueda
+		if (lo >= inst.size() || inst[lo].at != at) {
+			size_t hi = inst.size();
+			lo        = 0;
+			while (lo < hi) { const size_t m = (lo + hi) / 2; if (inst[m].at < at) lo = m + 1; else hi = m; }
+		}
 		if (lo == inst.size() || inst[lo].at != at || control_sin_comparar) return true;
+		m_sig = lo + 1;
 		const auto& x = inst[lo];
 		// (la direccion del paquete original tambien: el juego podria reescribirlo apuntando a otra tabla)
 		const uint64_t d = (static_cast<uint64_t>(en_orig[1]) & 0xfffffffcu) | (static_cast<uint64_t>(en_orig[2]) << 32u);
@@ -285,12 +291,18 @@ struct Copia {
 		const size_t a = desde < orig ? 0 : static_cast<size_t>(desde - orig);
 		size_t       lo = 0, hi = inst.size();
 		while (lo < hi) { const size_t m = (lo + hi) / 2; if (inst[m].at <= a) lo = m + 1; else hi = m; }
-		for (; lo < inst.size() && orig + inst[lo].at < hasta; ++lo)
-			if (!Igual(orig + inst[lo].at, control_sin_comparar)) return false;
+		if (control_sin_comparar) return true;
+		for (; lo < inst.size() && orig + inst[lo].at < hasta; ++lo) { // (lo mismo que Igual, sin volver a buscar: van en orden)
+			const auto&     x = inst[lo];
+			const uint32_t* p = orig + x.at;
+			const uint64_t  d = (static_cast<uint64_t>(p[1]) & 0xfffffffcu) | (static_cast<uint64_t>(p[2]) << 32u);
+			if (d != x.dir || uint64_t {p[4] & 0x3fffu} * 8u != x.bytes) return false;
+			if (std::memcmp(reinterpret_cast<const void*>(x.dir), tablas.data() + x.desde, x.bytes) != 0) return false;
+		}
 		return true;
 	}
 	bool Toma(const uint32_t* cmds, size_t n, Opaco opaco = nullptr, Tabla tabla = nullptr) {
-		ok = false, orig = cmds, rechazo = 0;
+		ok = false, orig = cmds, rechazo = 0, m_sig = 0;
 		inst.clear(), tablas.clear();
 		for (size_t at = 0; at < n;) {
 			const uint32_t h = cmds[at];

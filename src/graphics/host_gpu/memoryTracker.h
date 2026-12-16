@@ -71,6 +71,7 @@ public:
 		const auto* manager = m_regions[vaddr / TRACKER_REGION_SIZE].load(std::memory_order_acquire);
 		if (manager == nullptr || manager->DeferredProtectionPending()) return false;
 		epoch = manager->MhCpuEpoch();
+		if (manager->MhPageGen(vaddr % TRACKER_REGION_SIZE, uint64_t {1} << 14u, epoch)) return true; // (int-cachet: sello por pagina de 16 KiB, la de BufferCache) [MT-EJECUTA]
 		return true;
 	}
 	// (mh-buffers) Render thread: [vaddr, vaddr + size) lies in one region whose pages there are all CPU-clean and
@@ -82,6 +83,7 @@ public:
 		std::scoped_lock lock(manager->lock);
 		if (!manager->MhCleanProtected(vaddr % TRACKER_REGION_SIZE, size)) return false;
 		epoch = manager->MhCpuEpoch();
+		if (manager->MhPageGen(vaddr % TRACKER_REGION_SIZE, size, epoch)) return true; // (int-cachet: sello por pagina) [MT-EJECUTA]
 		return true;
 	}
 	// A write protection of the region's pages is queued (KYTY_ASYNC_REPROTECT): their copies are taken

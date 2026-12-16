@@ -21,6 +21,7 @@
 #endif // [MT-EJECUTA]
 
 #include <algorithm>
+#include <x86intrin.h> // [MT-EJECUTA]
 #include <cstdlib> // [MT-EJECUTA]
 #include <atomic>
 #include <bit>
@@ -288,6 +289,10 @@ Motivo ConstruyeDrawT(const EntradaDraw& in, DrawT& out) {
 		while (j < p.vertices.size() && !(vertex.addr >= p.vertices[j].dir && vertex.addr < p.vertices[j].dir + p.vertices[j].tam))
 			++j;
 		if (j == p.vertices.size()) return Motivo::GrabacionNoCubierta;
+		if (s.buferes[hit + j].copia && s.buferes[hit + j].copia_buf) { // (int-cachet §41: la copia de T, ya hecha en GrabaUltimaDeFoto) [MT-EJECUTA]
+			out.vb[i] = s.buferes[hit + j].copia_buf, out.vb_off[i] = s.buferes[hit + j].copia_off + vertex.addr - p.vertices[j].dir; // [MT-EJECUTA]
+			continue; // [MT-EJECUTA]
+		} // [MT-EJECUTA]
 		const auto& h = s.buferes[hit + j];
 		if (h.buffer == nullptr) return Motivo::GrabacionNoCubierta;
 		out.vb[i]     = h.buffer->Handle(); // (campo inmutable del Buffer, dentro de la ReadSection del trozo)
@@ -296,9 +301,12 @@ Motivo ConstruyeDrawT(const EntradaDraw& in, DrawT& out) {
 	// ---- Indices (PrepareIndexBuffer: siempre de la cache; los de 8 bits cortaron en el extractor).
 	if (e.indexada && p.indices.tam != 0) {
 		const auto& h = s.buferes.back();
+		if (h.copia && h.copia_buf) out.ib = h.copia_buf, out.ib_off = h.copia_off; // (int-cachet §41) [MT-EJECUTA]
+		else { // [MT-EJECUTA]
 		if (h.buffer == nullptr) return Motivo::GrabacionNoCubierta;
 		out.ib      = h.buffer->Handle();
 		out.ib_off  = h.offset;
+		} // [MT-EJECUTA]
 		out.ib_tipo = p.indices.tam == uint64_t {e.cuenta} * 4 ? vk::IndexType::eUint32 : vk::IndexType::eUint16;
 	}
 	// ---- Pipeline (FindGraphicsMt). El handle desalojado lo rehace BindPipelineHandle: es M (corte). (B1) El par
@@ -422,14 +430,14 @@ struct PurgaVk {
 	vk::CommandBuffer c;
 	const D&          d;
 	void Viewport(float f) const { const vk::Viewport v {0.0f, 0.0f, 1.0f + f, 1.0f + f, 0.0f, 1.0f}; c.setViewportWithCount(1, &v, d); }
-	void Scissor(int32_t k) const { const vk::Rect2D r {{0, 0}, {1u + static_cast<uint32_t>(k), 1u + static_cast<uint32_t>(k)}}; c.setScissorWithCount(1, &r, d); }
+	void Scissor(int32_t k) const { const vk::Rect2D r {{k, k}, {1u, 1u}}; c.setScissorWithCount(1, &r, d); }
 	void LineWidth(float w) const { c.setLineWidth(w, d); }
 	void BlendConstants(float f) const { const float b[4] {f, f, f, f}; c.setBlendConstants(b, d); }
 	void DepthTest(bool b) const { c.setDepthTestEnable(b, d); }
 	void DepthWrite(bool b) const { c.setDepthWriteEnable(b, d); }
 	void DepthCompare(uint32_t o) const { c.setDepthCompareOp(static_cast<vk::CompareOp>(o), d); }
 	void DepthBiasEnable(bool b) const { c.setDepthBiasEnable(b, d); }
-	void DepthBias(float f) const { c.setDepthBias(f, 0.0f, f, d); }
+	void DepthBias(float f) const { c.setDepthBias(f, 0.0f, -f, d); }
 	void StencilCompareMask(uint32_t m) const { c.setStencilCompareMask(vk::StencilFaceFlagBits::eFrontAndBack, m, d); }
 	void StencilWriteMask(uint32_t m) const { c.setStencilWriteMask(vk::StencilFaceFlagBits::eFrontAndBack, m, d); }
 	void StencilReference(uint32_t m) const { c.setStencilReference(vk::StencilFaceFlagBits::eFrontAndBack, m, d); }
@@ -444,8 +452,10 @@ struct PurgaVk {
 };
 template <class D>
 void PurgaPrimario(vk::CommandBuffer c, const D& d) {
+	const uint64_t t0 = __rdtsc();
 	PurgaVk<D> p {c, d};
 	Mt::PurgaDinamico::Purga(p, 8u);
+	Mt::PurgaDinamico::g_ciclos.fetch_add(__rdtsc() - t0, std::memory_order_relaxed), Mt::PurgaDinamico::g_llamadas.fetch_add(1, std::memory_order_relaxed);
 }
 } // namespace
 // [MT-EJECUTA inicio] (paso 3c-a, docs §31)

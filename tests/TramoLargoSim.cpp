@@ -17,6 +17,8 @@
 //   3 draw de T antes de su paquete previo (el segmento se ejecuta antes del paquete de orden que lo precede)
 //   4 sin IgualEntre (tabla cambiada dentro de un segmento)
 //   5 sin purgar el estado dinamico tras el secundario
+//   6 purga con un solo set en los booleanos (sin centinela posible)
+//   7 purga sin los centinelas (solo booleanos y comparacion)
 // g++ -std=c++20 -O2 -pthread -I src tests/TramoLargoSim.cpp -o /tmp/tramolargo && /tmp/tramolargo [dcbs] [draws/dcb] [semilla] [control]
 #include "graphics/guest_gpu/mt/corteT.h"
 #include "graphics/guest_gpu/mt/ejecuta.h"
@@ -88,6 +90,13 @@ struct Driver { // modelo: hw = lo que usa la GPU; sombra = lo ultimo que el dri
 	void StencilWriteMask(uint32_t m) { Set(10, m); }
 	void StencilReference(uint32_t m) { Set(11, m); }
 	void ColorWrite(uint32_t, bool b) { Set(12, b); }
+	struct SoloBool { // (control 7: los centinelas no llegan al driver)
+		Driver& d;
+		void Viewport(float) {} void Scissor(int32_t) {} void LineWidth(float) {} void BlendConstants(float) {} void DepthBias(float) {}
+		void StencilCompareMask(uint32_t) {} void StencilWriteMask(uint32_t) {} void StencilReference(uint32_t) {}
+		void DepthTest(bool b) { d.DepthTest(b); } void DepthWrite(bool b) { d.DepthWrite(b); } void DepthCompare(uint32_t o) { d.DepthCompare(o); }
+		void DepthBiasEnable(bool b) { d.DepthBiasEnable(b); } void ColorWrite(uint32_t n, bool b) { d.ColorWrite(n, b); }
+	};
 };
 
 struct Resultado {
@@ -249,7 +258,8 @@ static Resultado UnaDcb(std::mt19937_64& rng, uint32_t ndraws, uint32_t hilos) {
 					else sal.insert(sal.end(), lote.begin(), lote.end());
 					res.ejecutadas += lote.size(), ++res.segs;
 					drv.Secundario(rng);
-					if (g_control != 5) PD::Purga(drv, 8u);
+					if (g_control == 7) { Driver::SoloBool d2 {drv}; PD::Purga(d2, 8u); }
+					else if (g_control != 5) PD::Purga(drv, 8u, g_control == 6);
 				}
 			}
 			if (!h.marcada) {
@@ -257,7 +267,9 @@ static Resultado UnaDcb(std::mt19937_64& rng, uint32_t ndraws, uint32_t hilos) {
 				// la draw de la serie fija su estado dinamico; con lo que use, comprobado en el "hardware"
 				const uint32_t b = (q.at * 40503u) >> 5u & 3u;
 				drv.Set(7, b & 1u), drv.Set(4, (b >> 1u) & 1u), drv.Set(6, b);
+				for (int k: {0, 1, 3, 8, 9, 10, 11}) drv.Set(k, b); // (estados con centinela: valores reales pequenos)
 				if (drv.hw[7] != (b & 1u) || drv.hw[4] != ((b >> 1u) & 1u) || drv.hw[6] != b) ++res.dif_dyn;
+				for (int k: {0, 1, 3, 8, 9, 10, 11}) res.dif_dyn += drv.hw[k] != b;
 			}
 			continue;
 		}
