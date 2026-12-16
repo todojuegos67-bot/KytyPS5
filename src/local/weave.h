@@ -36,11 +36,8 @@ namespace Weave {
 
 // KYTY_WEAVE unset: on where its start gates let it run (ApplyStartGates; elsewhere mode 0, as upstream's). The Steam
 // Deck build: off, as its scout is (under 10 logical CPUs it would stand down anyway).
-#if defined(KYTY_STEAM_DECK)
+// (Traslado: en este emulador apagado por defecto en todas las compilaciones hasta validarlo; KYTY_WEAVE=1 lo pide.)
 inline constexpr uint32_t DefaultMode = 0;
-#else
-inline constexpr uint32_t DefaultMode = 1;
-#endif
 
 struct Registers;
 struct RegisterLog;

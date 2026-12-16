@@ -1184,6 +1184,10 @@ list(APPEND kyty_emulator_src
 	"${KYTY_SOURCE_DIR}/emulator.cpp"
 	"${KYTY_SOURCE_DIR}/local/local-platform.h"
 	"${KYTY_SOURCE_DIR}/local/local-platform.cpp"
+	# (traslado del weave, DevList1454/KytyPS5 weave-base, GPL-2: KYTY_WEAVE, apagado por defecto; su scout,
+	# graphics/guest_gpu/scout.cpp, entra por el GLOB de guest_gpu)
+	"${KYTY_SOURCE_DIR}/local/weave.h"
+	"${KYTY_SOURCE_DIR}/local/weave.cpp"
 	"${KYTY_SOURCE_DIR}/local/f0-measure.h"
 	"${KYTY_SOURCE_DIR}/local/f0-measure.cpp"
 	"${KYTY_SOURCE_DIR}/local/tex-guarda.h"

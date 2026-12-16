@@ -29,6 +29,14 @@
 #include "graphics/guest_gpu/scout.h"
 #include "weave.h"
 #include "weave-parcel.h"
+// (traslado del weave, DevList1454/KytyPS5 weave-base, GPL-2) Sus ganchos en este archivo: con KYTY_WEAVE=0 (por defecto)
+// ninguno hace nada (Weave::Enabled() falso, el scout parado). KYTY_WEAVE_TRASLADO: el codigo del weave compilado (cae al
+// juntar las partes 2 y 4 del traslado: RenderExecutor::Weave* y la memoria).
+#if defined(KYTY_LOCAL_VULKAN_RECORDING) && defined(KYTY_WEAVE_TRASLADO)
+#define KYTY_WEAVE_HOOKS 1
+#else
+#define KYTY_WEAVE_HOOKS 0
+#endif
 #include "local/anti-lag.h"
 
 #include "common/assert.h"
@@ -2716,6 +2724,7 @@ void CommandProcessor::WriteConstRam(uint32_t offset, const uint32_t* src, uint3
 
 void CommandProcessor::DumpConstRam(uint32_t* dst, uint32_t offset, uint32_t dw_num) {
 	memcpy(dst, m_const_ram + offset / 4, static_cast<size_t>(dw_num) * 4);
+	if (Scout::Running()) [[unlikely]] Scout::NoteHostWrite(reinterpret_cast<uint64_t>(dst), uint64_t {dw_num} * 4); // (weave)
 }
 
 // KYTY_NATIVE_MEMORY, at each flip (once a frame): what the guest wrote since the last sweep is seen
@@ -2833,6 +2842,7 @@ static void E1StoreNow(uint64_t at, uint64_t value, uint32_t size) {
 	if (PageManager::NativeWriteWatch() && !PageManager::WatchProtects())
 		(void)Libs::LibKernel::Memory::TryPrepareHostWrite(at, size);
 	std::memcpy(dst, &value, size);
+	if (Scout::Running()) [[unlikely]] Scout::NoteWrite(dst, size, &value); // (weave)
 	LiveCensus::Par2::Write(at);
 	if (PageManager::WatchPolled() || Libs::Graphics::GpuResourceManager::NativeAllOn()) g_processor_labels.Note(at, &value, size);
 	Spec::NoteHostWrite(at, size);
@@ -3224,6 +3234,7 @@ static void WriteGuestMemory(void* dst, const void* src, uint32_t size) {
 			if (PageManager::WatchPolled() || Libs::Graphics::GpuResourceManager::NativeAllOn())
 				g_processor_labels.Note(reinterpret_cast<uint64_t>(dst), src, size);
 			Spec::NoteHostWrite(reinterpret_cast<uint64_t>(dst), size); // (etiq-otros: as the immediate store below)
+			if (Scout::Running()) [[unlikely]] Scout::NoteWrite(dst, size, src); // (weave: its bytes from `src`; memory may not show them yet)
 			t_etiq_last = {.at = reinterpret_cast<uint64_t>(dst), .value = 0, .size = size};
 			std::memcpy(&t_etiq_last.value, src, size);
 			EtiqLote::Nota(EtiqLote::Aplazadas);
@@ -3254,6 +3265,7 @@ static void WriteGuestMemory(void* dst, const void* src, uint32_t size) {
 	    g_deferred_labels.Overlaps(reinterpret_cast<uint64_t>(dst), size) &&
 	    DeferLabelWrite(*g_deferred_labels.scheduler, dst, src, size)) {
 		P7::Add(P7::LabelsOrdered);
+		if (Scout::Running()) [[unlikely]] Scout::NoteWrite(dst, size, src); // (weave: written behind the pending label, its bytes from `src`)
 		return;
 	}
 	// (E1) One that cannot go behind it (more than 8 bytes): the pending labels written first, in order.
@@ -3268,6 +3280,7 @@ static void WriteGuestMemory(void* dst, const void* src, uint32_t size) {
 		if (PageManager::NativeWriteWatch() && !PageManager::WatchProtects() && GuestGpu::IsGpuThread())
 			(void)Libs::LibKernel::Memory::TryPrepareHostWrite(reinterpret_cast<uint64_t>(dst), size);
 		std::memcpy(dst, src, size);
+		if (Scout::Running()) [[unlikely]] Scout::NoteWrite(dst, size); // (weave: the command processor's write, WriteGuestMemory)
 		LiveCensus::Par2::Write(reinterpret_cast<uint64_t>(dst)); // (thread1, KYTY_RENDER_STATS: measurement only)
 		// (par1, KYTY_PAR_QUEUES=1: a queue of the other translating thread waiting at a WAIT_REG_MEM checks again.)
 		if (ParQueues::On() && g_gpu_state != nullptr) g_gpu_state->ParWake();
@@ -3705,6 +3718,9 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 		GetGpuResources().SweepCpuWrites(processor_label ? GpuResourceManager::SweepReason::ProcessorWait
 		                                                 : GpuResourceManager::SweepReason::Handover);
 		BdaDirtyRegions::Publish();
+		// KYTY_SCOUT=2 (with the weave): a wait the scout passes, on a word another writer changed (Scout::CheckWait).
+		if (Scout::Mode() == 2 && !IsAsyncComputeQueue() && Scout::Running()) [[unlikely]]
+			Scout::CheckWait(addr, sizeof(T));
 	}
 }
 
@@ -4015,6 +4031,24 @@ void GuestGpu::Enqueue(Submission submission) {
 	Common::LockGuard lock(m_queue_mutex);
 	EXIT_IF(!m_accepting);
 	submission.frame_epoch = m_submitted_frame;
+#if KYTY_WEAVE_HOOKS
+	// (weave, GPL-2 DevList1454) The scout follows queue 0's graphics submissions, each with the reset the command
+	// processor makes before it, and the weave's reader is fed as the scout is (weave-reader.inc). KYTY_WEAVE=0: nothing.
+	if (Weave::Enabled()) [[unlikely]] {
+		if (submission.queue_id == 0 && submission.type == SubmissionType::Graphics) {
+			submission.scout_sequence = ++m_scout_sequence;
+			Scout::Feed(submission.scout_sequence, submission.commands, !submission.constant_commands.empty(),
+			            submission.reset_processor || m_scout_reset);
+			if (kyty_local_speculate_mode.load(std::memory_order_relaxed) == 0)
+				CommandProcessor::WeaveFeed(submission.scout_sequence, submission.commands,
+				                            !submission.constant_commands.empty(),
+				                            submission.reset_processor || m_scout_reset);
+			m_scout_reset = false;
+		} else if (submission.type == SubmissionType::FlipPreparation && submission.reset_processor) {
+			m_scout_reset = true;
+		}
+	}
+#endif
 	submission.serial      = ++m_serials[submission.queue_id];
 	submission.gseq        = ++m_gseq; // (cull-prio-seg)
 	// (corte-acb3) Una ACB al modo 4 de su cola desde que el juego la encola (pasada de estado + trabajador), si existe y su
@@ -4174,6 +4208,26 @@ void GuestGpu::ThreadRun(void* data) {
 		std::printf("[mt-weave] KYTY_MT_WEAVE=1: el modo 4 (KYTY_SPECULATE=4 / KYTY_PAR_RENDER) queda APAGADO (comparten catalogo y papeles)\n"); // [MT-WEAVE]
 		std::fflush(stdout); // [MT-WEAVE]
 	} // [MT-WEAVE]
+	// (traslado del weave, DevList1454/KytyPS5 weave-base, GPL-2) KYTY_WEAVE=1: sus compuertas de arranque (KYTY_SPECULATE=4
+	// gana; CPUs; el scout y la ruta de tablas), y aparte lo que en este emulador traduce en otro hilo u orden. Nuestro MT
+	// ya quedo apagado en main (local/weave-sin-mt.h). Si se aparta, la partida sigue en modo 0, como siempre.
+	if (Weave::Enabled()) [[unlikely]] {
+		const char* otro = !KYTY_WEAVE_HOOKS          ? "esta compilacion no lleva el weave (KYTY_WEAVE_TRASLADO)"
+		                   : ParQueues::On()          ? "KYTY_PAR_QUEUES"
+		                   : Tej::Mode() != 0         ? "KYTY_TEJ"
+		                   : Envio2::Mode() != 0      ? "KYTY_ENVIO2/3"
+		                   : CorteAcb::Wanted()       ? "KYTY_CORTE_ACB"
+		                   : Mt::Enganche::Activo() || Mt::WeaveKyty::Pedido() ? "nuestro MT (KYTY_MT / KYTY_MT_WEAVE)"
+		                                              : nullptr;
+		if (otro != nullptr) {
+			kyty_local_weave_mode.store(0, std::memory_order_relaxed);
+			std::printf("Weave: stands down: %s. This run stays in mode 0.\n", otro);
+			std::fflush(stdout);
+		} else {
+			Weave::ApplyStartGates();
+		}
+		LiveSwitch::FollowWeave(); // (the weave's base switches: on with it, 0 without)
+	}
 	if (kyty_local_speculate_mode.load(std::memory_order_relaxed) == 4) {
 		gpu->m_speculation = std::make_unique<Speculation>(gpu->m_renderer);
 		gpu->m_ahead.store(gpu->m_speculation.get(), std::memory_order_release);
@@ -4280,6 +4334,9 @@ void GuestGpu::ThreadRun(void* data) {
 	}
 	Perfil::Start();   // (KYTY_PERFIL=1: sampling profiler of this thread, logs/perfil-<stamp>.txt, local/perfil.h)
 	XprCapture::Initialize();
+	// (weave) KYTY_SCOUT: only for the weave in this emulator (KYTY_WEAVE=1), not while a capture sees every draw.
+	if (Weave::Enabled() && !XprCapture::Enabled()) [[unlikely]]
+		Scout::Start(gpu->m_renderer.GetGpuResources());
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
 	LocalVulkanRecording::ProducerScope recording;
 	void* const recording_stream = LocalVulkanRecording::CurrentProducer();
@@ -4296,6 +4353,12 @@ void GuestGpu::ThreadRun(void* data) {
 			PageManager::FlushDeferredProtection(); // (before a guest command, an idle wait, another queue's turn)
 			E1Land(); // (E1, KYTY_UNIFICADA_ETIQ: the labels the GPU is done with, written here; nothing when off)
 		}
+#if KYTY_WEAVE_HOOKS
+		// KYTY_WEAVE: paused once a live change has set KYTY_SPECULATE to 4, before another packet or guest command
+		// runs (weave-order.inc).
+		if (Weave::Active() && kyty_local_speculate_mode.load(std::memory_order_relaxed) != 0) [[unlikely]]
+			gpu->m_gfx_cp->WeaveModeChanged();
+#endif
 		Submission                   submission;
 		Common::UniqueFunction<void> command;
 		bool                         has_submission = false;
@@ -4521,6 +4584,8 @@ void GuestGpu::ThreadRun(void* data) {
 			if (gpu->m_acb_thread.joinable()) gpu->m_acb_thread.join();
 			gpu->m_acb_spec.reset(); // (envio2: its thread; nothing is handed, the queues are empty)
 			Tej::Stop();             // (tej: su hilo, antes que el renderer)
+			if (Weave::Enabled()) Weave::StopAll(); // (weave: before the scout, its threads read the scout's write clock)
+			Scout::Stop();                          // (nothing when it never started)
 			{
 				ParQueues::WorkScope work;
 				gpu->m_gfx_cp->BufferWait();
@@ -4996,6 +5061,13 @@ bool GuestGpu::Process(Submission& submission) {
 
 	if (first_slice) {
 		submission.started = true;
+		if (submission.type == SubmissionType::Graphics && Scout::Running()) [[unlikely]]
+			Scout::BeginSubmission(submission.scout_sequence);
+#if KYTY_WEAVE_HOOKS
+		// (The weave: queue 0's graphics submissions woven, its others not; paused while KYTY_SPECULATE=4.)
+		if (Weave::Enabled() && submission.queue_id == 0) [[unlikely]]
+			cp.WeaveSubmission(submission.type == SubmissionType::Graphics ? submission.scout_sequence : 0);
+#endif
 		cp.SetSubmitId(++m_submit_id);
 		cp.ResetDeCe();
 		cp.SetFlip({});
@@ -6028,15 +6100,48 @@ struct Render1Step {
 
 static bool BlendedDraw(const HW::Context& ctx); // (modo4-mezcla)
 
-#if defined(KYTY_LOCAL_VULKAN_RECORDING) && defined(KYTY_WEAVE_TRASLADO) // (en obras)
+#if KYTY_WEAVE_HOOKS // (KYTY_WEAVE)
 // (Copiado/adaptado de DevList1454/KytyPS5 weave-base, GPL-2)
+// Sin el KYTY_WRITE_GUARD del fork (WriteGuard::GuardedBacking): ninguna tabla se lee por una vista de respaldo.
+[[nodiscard]] static inline const void* WeaveGuardedBacking(uint64_t /*address*/, uint64_t /*size*/) { return nullptr; }
 #include "weave-reader.inc"
 #include "weave-order.inc"
 #include "weave-copies.inc"
 #endif
 
 void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
+#if KYTY_WEAVE_HOOKS
+	// (KYTY_WEAVE=1, DevList1454/KytyPS5 weave-base, GPL-2: queue 0's processor while the weave runs on it, the same loop
+	// with its hooks at the draw packets. KYTY_WEAVE=0: always <false>, the loop as it was.)
+	if (g_weave_order.turns == this) [[unlikely]]
+		return ProcessPm4Loop<true>(execution, stop_depth);
+#endif
+	ProcessPm4Loop<false>(execution, stop_depth);
+}
+
+// (weave) The scout's numbering of queue 0's draw packets (scout.h): the draw packets after the first of `dw` dwords one
+// path took at once (the first was noted at the top of the loop). Only while the scout runs (KYTY_WEAVE=1).
+static void ScoutSkipSpan(const uint32_t* first, uint32_t dw) {
+	uint32_t n = 0;
+	for (uint32_t at = 0; at < dw;) {
+		const uint32_t h = first[at];
+		if (h == 0x80000000u || (h >> 30u) != 3u) {
+			++at;
+			continue;
+		}
+		const uint32_t len = KYTY_PM4_LEN(h);
+		if (len == 0) break;
+		if (at != 0 && Scout::IsDraw((h >> 8u) & 0xffu)) ++n;
+		at += len;
+	}
+	if (n != 0) Scout::SkipDraws(n);
+}
+
+template <bool kWeave>
+void CommandProcessor::ProcessPm4Loop(Pm4Execution& execution, size_t stop_depth) {
 	auto* const spec = Spec::Current();
+	// (weave) The scout counts queue 0's draw packets (KYTY_WEAVE=1 only: Running() false otherwise).
+	const bool scout_counts = Scout::Running() && !IsAsyncComputeQueue() && spec == nullptr && !m_state_only;
 	// A speculation's refused packet suspends the execution there (speculation.cpp goes on past it, or stops).
 	const auto refuse = [&](const char* why) {
 		Spec::Refuse(why);
@@ -6178,6 +6283,15 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 		const auto        packet_header = packet[0];
 		const auto        opcode        = (packet_header >> 8u) & 0xffu;
 		EXIT_NOT_IMPLEMENTED(remaining_dw > total_dw);
+#if KYTY_WEAVE_HOOKS
+		// KYTY_WEAVE: at a top-level draw packet, a parcel opened or passed, a part of a worker's strand spliced here
+		// (its packets skipped: true), or the packet the GPU thread's own (weave-order.inc).
+		if constexpr (kWeave)
+			if (buffer_index == 0 && WeaveDrawPacket(opcode) && WeaveAt(execution)) continue;
+#endif
+		// KYTY_SCOUT (with the weave): queue 0's draws, numbered as the scout numbers them (skipped ones too).
+		if (scout_counts && Scout::IsDraw(opcode)) [[unlikely]]
+			Scout::NoteDraw(packet);
 		if (m_foto_mt != nullptr && m_foto_mt->leer && this != m_foto_mt->cp.get()) FotoMtAnotaRapida(packet, opcode); // (int-weave2-a) [MT-EJECUTA]
 		if (m_foto_mt != nullptr) FotoMtAnota(packet, opcode); // [MT-FOTO]
 		if (repite_on) Repite::Packet(packet, remaining_dw); // (repite-medida: huellas del trozo; null fuera de la DCB)
@@ -6256,6 +6370,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 					}
 					at += len;
 				}
+				if (scout_counts) ScoutSkipSpan(packet, rn_dw); // (weave: the span's draws)
 				cursor.offset_dw += rn_dw;
 				execution.m_made_progress = true;
 				continue;
@@ -7065,6 +7180,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 		// 0xad8bc0 is passed over (nothing translated, recorded or drawn); everything else runs as always.
 		if (rare && F5p1Techo::On() && !m_state_only) {
 			if (const uint32_t skip = F5p1Techo::SkipDraw(opcode, packet, remaining_dw, cursor.commands.data(), total_dw)) {
+				if (scout_counts) ScoutSkipSpan(packet, skip); // (weave)
 				m_draw_run_skip = 0;
 				cursor.offset_dw += skip;
 				execution.m_made_progress = true;
@@ -7081,6 +7197,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 			if (NativeRender::GpuWorkPending()) NativeRender::RunGpuWork(CurrentBuffer());
 			if (const uint32_t skip =
 			        NativeRender::WalkPacketSlow(opcode, packet, remaining_dw, cursor.commands.data(), total_dw)) {
+				if (scout_counts) ScoutSkipSpan(packet, skip); // (weave)
 				m_draw_run_skip = 0;
 				cursor.offset_dw += skip;
 				execution.m_made_progress = true;
@@ -7242,6 +7359,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 						RenderNativoVerifyRun(m_ctx, m_sh_ctx, m_index_base_addr, m_draw_indirect_args_base_addr, m_index_type_and_size, packet,
 						                      std::min(consumed, remaining_dw)); // (render-nativo: the run's other draws)
 					if (Render1::On() && !m_state_only && consumed > 5) Render1ObserveRest(m_ctx, m_renderer.GetRenderExecutor(), packet + 5, consumed / 5u - 1u, spec != nullptr);
+					if (scout_counts) ScoutSkipSpan(packet, std::min(consumed, remaining_dw)); // (weave: the run's other draws)
 					m_draw_run_skip = 0;
 					execution.m_buffer_stack[buffer_index].offset_dw += consumed;
 					execution.m_made_progress = true;
@@ -7347,6 +7465,13 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 			}
 		}
 #endif
+#if KYTY_WEAVE_HOOKS
+		// KYTY_WEAVE: a draw of the open parcel that a handler makes is watched: if it changes the registers, the
+		// parcel closes (weave-order.inc).
+		if constexpr (kWeave)
+			if (g_weave_order.open && WeaveDrawPacket(opcode)) [[unlikely]]
+				WeaveYieldBegin(execution);
+#endif
 		if (opcode != Pm4::IT_DRAW_INDEX_INDIRECT) m_draw_run_skip = 0;
 		if (packet_header == 0xc0032500u && !GraphicsRunDebugDumpEnabled()) {
 			const uint64_t po_t0    = LiveCensus::g_render && Pm4Ops::On() ? __rdtsc() : 0; // (pm4-ops)
@@ -7354,9 +7479,15 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 			if (po_t0 != 0) Pm4Ops::Sumar(consumed ? Pm4Ops::DrawRun : 0x25u, __rdtsc() - po_t0);
 			if (consumed) {
 				if (Render1::On() && !m_state_only && consumed > 5) Render1ObserveRest(m_ctx, m_renderer.GetRenderExecutor(), packet + 5, consumed / 5u - 1u, spec != nullptr);
+				if (scout_counts) ScoutSkipSpan(packet, std::min(consumed, remaining_dw)); // (weave: the run's other draws)
 				execution.m_buffer_stack[buffer_index].offset_dw += consumed;
 				execution.m_made_progress = true;
 				GetScheduler().CompleteDraws(Port2::t_run_draws); // (port2: not consumed / 5 over markers)
+#if KYTY_WEAVE_HOOKS
+				if constexpr (kWeave)
+					if (g_weave_order.yield) [[unlikely]]
+						WeaveYieldEnd();
+#endif
 				continue;
 			}
 		}
@@ -7387,6 +7518,12 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 			NormalWhy::Count(opcode, static_cast<uint32_t>(m_ucfg.GetPrimType()), m_ucfg.GetPrimType() == Prospero::PrimitiveType::kTriList, m_index_type_and_size); // (vg1)
 		else
 			NormalWhy::t_why = NormalWhy::NoTry;
+#if KYTY_WEAVE_HOOKS
+		// KYTY_WEAVE: a queue-0 top-level DISPATCH_DIRECT tested against the reader's record of it (weave-copies.inc).
+		bool weave_copy = false;
+		if constexpr (kWeave)
+			weave_copy = buffer_index == 0 && opcode == Pm4::IT_DISPATCH_DIRECT && WeaveCopyBefore(execution);
+#endif
 		uint32_t packet_dw = 0;
 		if (spec == nullptr) {
 			const uint64_t ti_t0 = opcode == Pm4::IT_DRAW_INDIRECT && IndirectTabla::Mode() != 0 ? IndirectTabla::Now() : 0; // (indirect-tabla)
@@ -7425,8 +7562,17 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 			return;
 		}
 		EXIT_IF(execution.m_buffer_stack.size() != buffer_index + 1);
+#if KYTY_WEAVE_HOOKS
+		if constexpr (kWeave)
+			if (weave_copy) WeaveCopyAfter();
+#endif
 		execution.m_buffer_stack[buffer_index].offset_dw += packet_dw;
 		execution.m_made_progress = true;
+#if KYTY_WEAVE_HOOKS
+		if constexpr (kWeave)
+			if (g_weave_order.yield) [[unlikely]]
+				WeaveYieldEnd();
+#endif
 		if (opcode == Pm4::IT_DRAW_INDEX_2 || opcode == Pm4::IT_DRAW_INDEX_OFFSET_2 || opcode == Pm4::IT_DRAW_INDEX_AUTO ||
 		    opcode == Pm4::IT_DRAW_INDIRECT || opcode == Pm4::IT_DRAW_INDEX_INDIRECT ||
 		    opcode == Pm4::IT_DRAW_INDIRECT_MULTI || opcode == Pm4::IT_DRAW_INDEX_INDIRECT_MULTI)
@@ -9686,6 +9832,7 @@ void CommandProcessor::Flip(void* dst_gpu_addr, uint32_t value) {
 	}
 
 	std::memcpy(dst_gpu_addr, &value, sizeof(value));
+	if (Scout::Running()) [[unlikely]] Scout::NoteHostWrite(reinterpret_cast<uint64_t>(dst_gpu_addr), sizeof(value)); // (weave)
 	auto& command = CurrentBuffer();
 	HudAnchor::NoteFlip();
 	auto request = Sync::PrepareVideoOutFlip(command, m_flip.handle, m_flip.index, m_flip.flip_mode,
@@ -9718,6 +9865,7 @@ void CommandProcessor::FlipWithInterrupt(uint32_t eop_event_type, uint32_t cache
 		EXIT("unknown event type\n");
 	}
 	std::memcpy(dst_gpu_addr, &value, sizeof(value));
+	if (Scout::Running()) [[unlikely]] Scout::NoteHostWrite(reinterpret_cast<uint64_t>(dst_gpu_addr), sizeof(value)); // (weave)
 	auto& command = CurrentBuffer();
 	HudAnchor::NoteFlip();
 	auto request = Sync::PrepareVideoOutFlip(command, m_flip.handle, m_flip.index, m_flip.flip_mode,

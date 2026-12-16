@@ -613,5 +613,10 @@ inline void AddPm4(uint32_t opcode) {
 	auto& value = g_pm4[opcode & 0xffu];
 	value.store(value.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
 }
+// `n` packets of `opcode` at once (the weave's parcels, weave-order.inc; adaptado de DevList1454/KytyPS5, GPL-2).
+inline void AddPm4(uint32_t opcode, uint64_t n) {
+	auto& value = g_pm4[opcode & 0xffu];
+	value.store(value.load(std::memory_order_relaxed) + n, std::memory_order_relaxed);
+}
 
 } // namespace LiveCounters
