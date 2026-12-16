@@ -478,6 +478,8 @@ private:
 	void GrabaDraw(uint64_t submit_id, CommandBuffer& buffer, const DrawCallInfo& draw, DrawRenderState& state,
 	               vk::PrimitiveTopology topology, const DrawEmitInfo& emit, const DrawIndexBufferSource& index_source,
 	               bool primitive_restart_enable, bool set_bind_debug, bool set_auto_debug, DrawMaterializada& m);
+	void MtEjecutaGanchos(CommandBuffer& buffer, const DrawRenderState& state, vk::PrimitiveTopology topology, // [MT-EJECUTA]
+	                      bool primitive_restart_enable, DrawMaterializada& m); // (mt 3c-b: draw de un segmento de T) [MT-EJECUTA]
 	void CommitGraphicsState(CommandBuffer& buffer, const ShaderVertexInputInfo& input,
 	                         const RenderColorInfo* colors, uint32_t color_count,
 	                         const RenderDepthInfo& depth, vk::Pipeline pipeline,

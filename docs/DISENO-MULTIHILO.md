@@ -928,3 +928,31 @@ de linea).
   Hilo::Graba; dentro de la Seccion del sondeo (vistas/pipelines vivos). El segmento se descarta al acabar la DCB: nunca
   llega a la GPU. Indirectas: aun no (la emision indirecta del secundario es el siguiente paso). Log: GRABADAS DE VERDAD EN
   T y lo no grabado por motivo.
+
+## 31. Paso 3c-b (16/12): la serie no graba las draws de los segmentos de T (KYTY_MT_EJECUTA=1, nadie lo activa)
+
+- `mt/ejecuta.h` (generico, lo usa la simulacion tal cual): `Anota` (FotoMtAnota y FotoMtEmpieza: la marca vale solo para su
+  paquete), `Paso` (FotoMtPaso de la serie, con la foto emparejada por direccion: marca = Foto::grabada; true en la primera
+  draw de cada segmento de T -> `EjecutaSegmento(paquete)`, vacio; Foto::seg = orden del Hilo::Cierra; nunca dos veces el
+  mismo segmento), `Salta` (ExecutePreparedDraw tras MaterializaDraw: sin GrabaDraw; `MtEjecutaGanchos` hace AfterDraw y
+  TableStore en su sitio). ObservaDraw/NoteDraw/FlipSlot (MaterializaDraw) y ShaderAlphaToMaskNoteDraw (RefreshShaders) no
+  cambian. FrameGen sin tocar.
+- Rutas por las que sale una draw de la serie, y como quedan con el modo activo:
+  1. handler paquete a paquete: DRAW_INDEX_2 / OFFSET_2 / AUTO (con HUD partido: k DrawAuto) / DRAW_INDIRECT / INDEX_INDIRECT /
+     MULTI -> CommandProcessor::DrawIndex / DrawIndexAuto / TryGpuIndirectDraw -> RenderExecutor::DrawIndex / DrawAuto ->
+     ExecutePreparedDraw: CUBIERTA (Salta).
+  2. TryDrawIndirectRun (TryDrawIndexRun run_directo, runs de Port2): guardia `!g_activo` (paquete a paquete).
+  3. tablas / XPR nativas (TryNativeXprDraws con Render1Draw/TableDraw/NativeXprDraw, Multi, Auto, IndirectTabla, Direct):
+     guardia `!g_activo` en el bloque.
+  4. rutas que saltan draws antes de FotoMtPaso (RnEnvio, escena nativa >= 2, tej-cose, techo-escena, f5p1-techo,
+     NativeRender walk, DsNativoSombras, DsNativoPase, DsLinearCopyHook, Render1, Port1, RenderNativo): con cualquiera de esos
+     modos EJECUTA no se activa (log `[mt-3c] ... NO se activa`).
+  5. dentro de DrawIndex/DrawAuto sin ExecutePreparedDraw (copias de metadatos/profundidad, vacias) y MaterializaDraw que
+     termina: no graban la draw; contadas `sin llegar a grabar` (T las corta).
+  6. EPD con flip, direct_run, NativeXpr verify/store o escrituras de shader: la serie graba igual y cuenta VIOLACION.
+  7. lane de registros y marcadores Port2: solo estado (igual que hoy). Predicacion / resync / fin de DCB: fotos grabadas no
+     recorridas contadas `otra ruta` (pendiente para el paso c, igual que `dispatch en segmento`).
+- Apagado identico: `tests/EjecutaMt0Check.py 4d10e6e0a` (quitando lineas [MT-EJECUTA] y trozos /*<MT-EJ*/: byte a byte la
+  base; 2 controles detectados). MaterializaSplitCheck True. Sintaxis clang y -fms-compatibility: mismos errores que la base.
+- `tests/EjecutaSegmentoSim.cpp`: 3 x 1 M y 10 x 3 M draws, 0 fallos (estado, ganchos, marcadas 0 grabadas, no marcadas = 1
+  por EPD, 1 EjecutaSegmento por segmento en su sitio); 7 controles 20/20.
