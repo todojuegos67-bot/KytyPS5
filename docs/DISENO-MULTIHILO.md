@@ -1254,3 +1254,9 @@ avisos de uso tras liberar del control de cierre. FotoMt0Check OK. Sintaxis clan
   (al ligar un conjunto: ids ya probados, sin crear); si domina "sucias", la subida en orden (no la creacion).
 - Validacion: FotoMt0Check 1932a3a11 y EjecutaMt0Check 01956ca22 OK; clang y -fms de graphicsRun/descriptors/bufferCache/
   extractorKyty: mismos errores que 17311ad65.
+- (int-tramos 3) Coste por segmento: [mt-serie] "POR SEGMENTO" (prevalidar, IgualEntre, EjecutaEnFlujo, purga, en us).
+  IgualEntre sin volver a buscar cada tabla: 445 -> 64 ns por segmento de 4 draws; Copia::Igual de la serie con pista
+  (las tablas van en orden: sin busqueda binaria por paquete). Purga con centinelas: 17 vkCmdSet* (antes 26); booleanos
+  y comparacion siguen con dos sets. tests/CosteSegmentoBench.cpp; TramoLargoSim controles 6 (un solo set en booleanos)
+  y 7 (sin centinelas) detectados. EmpalmeSim "desde T" 0-6 % igual con 17311ad65 y 75efa6ac3 (ruido de tiempos; sin
+  Pasa, m_etiqueta = 0 y Sigue es el de antes).

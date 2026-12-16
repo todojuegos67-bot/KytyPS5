@@ -21,6 +21,7 @@
 #endif // [MT-EJECUTA]
 
 #include <algorithm>
+#include <x86intrin.h> // [MT-EJECUTA]
 #include <cstdlib> // [MT-EJECUTA]
 #include <atomic>
 #include <bit>
@@ -422,14 +423,14 @@ struct PurgaVk {
 	vk::CommandBuffer c;
 	const D&          d;
 	void Viewport(float f) const { const vk::Viewport v {0.0f, 0.0f, 1.0f + f, 1.0f + f, 0.0f, 1.0f}; c.setViewportWithCount(1, &v, d); }
-	void Scissor(int32_t k) const { const vk::Rect2D r {{0, 0}, {1u + static_cast<uint32_t>(k), 1u + static_cast<uint32_t>(k)}}; c.setScissorWithCount(1, &r, d); }
+	void Scissor(int32_t k) const { const vk::Rect2D r {{k, k}, {1u, 1u}}; c.setScissorWithCount(1, &r, d); }
 	void LineWidth(float w) const { c.setLineWidth(w, d); }
 	void BlendConstants(float f) const { const float b[4] {f, f, f, f}; c.setBlendConstants(b, d); }
 	void DepthTest(bool b) const { c.setDepthTestEnable(b, d); }
 	void DepthWrite(bool b) const { c.setDepthWriteEnable(b, d); }
 	void DepthCompare(uint32_t o) const { c.setDepthCompareOp(static_cast<vk::CompareOp>(o), d); }
 	void DepthBiasEnable(bool b) const { c.setDepthBiasEnable(b, d); }
-	void DepthBias(float f) const { c.setDepthBias(f, 0.0f, f, d); }
+	void DepthBias(float f) const { c.setDepthBias(f, 0.0f, -f, d); }
 	void StencilCompareMask(uint32_t m) const { c.setStencilCompareMask(vk::StencilFaceFlagBits::eFrontAndBack, m, d); }
 	void StencilWriteMask(uint32_t m) const { c.setStencilWriteMask(vk::StencilFaceFlagBits::eFrontAndBack, m, d); }
 	void StencilReference(uint32_t m) const { c.setStencilReference(vk::StencilFaceFlagBits::eFrontAndBack, m, d); }
@@ -444,8 +445,10 @@ struct PurgaVk {
 };
 template <class D>
 void PurgaPrimario(vk::CommandBuffer c, const D& d) {
+	const uint64_t t0 = __rdtsc();
 	PurgaVk<D> p {c, d};
 	Mt::PurgaDinamico::Purga(p, 8u);
+	Mt::PurgaDinamico::g_ciclos.fetch_add(__rdtsc() - t0, std::memory_order_relaxed), Mt::PurgaDinamico::g_llamadas.fetch_add(1, std::memory_order_relaxed);
 }
 } // namespace
 // [MT-EJECUTA inicio] (paso 3c-a, docs §31)

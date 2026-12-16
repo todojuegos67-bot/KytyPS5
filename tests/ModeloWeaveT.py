@@ -47,3 +47,10 @@ for cob in (0.015, 0.80, 0.95):
     g = [ganancia(f_max * cob, L_INT_TRAMOS, *p) for p in itertools.product(C_DRAW, C_SALTO, C_SEG)]
     gm = ganancia(f_max * cob, L_INT_TRAMOS, 0.60, 0.22, 2.5)
     print(f'cobertura {100*cob:5.1f} %: min {min(g):+.2f} ms, medio {gm:+.2f} ms, max {max(g):+.2f} ms')
+# (int-tramos 3) Coste por segmento rebajado: IgualEntre 445 -> 64 ns (sin rebuscar cada tabla) y purga 26 -> 17 vkCmdSet*
+# (centinelas): -0,5 a -0,8 us por segmento (tests/CosteSegmentoBench.cpp). C_SEG pasa de (1,5; 4,0) a (1,0; 3,3) us.
+print('--- C_SEG (1,0; 3,3) us tras int-tramos 3, L = 4,46 ---')
+for cob in (0.80, 0.95):
+    g = [ganancia(f_max * cob, L_INT_TRAMOS, a, b, c) for a, b, c in itertools.product(C_DRAW, C_SALTO, (1.0, 3.3))]
+    gm = ganancia(f_max * cob, L_INT_TRAMOS, 0.60, 0.22, 1.8)
+    print(f'cobertura {100*cob:5.1f} %: min {min(g):+.2f} ms, medio {gm:+.2f} ms, max {max(g):+.2f} ms')
