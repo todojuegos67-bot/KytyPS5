@@ -400,9 +400,11 @@ ObservacionDraw Observacion(const Plan& p) {
 	        std::span<const RenderColorInfo> {p.colores.data(), p.num_colores}, &p.prof};
 }
 
+thread_local TexMt::PlanLayouts t_mide_layouts; // (las disposiciones del "segmento" medido: una DCB) // [MT-BINDT]
+thread_local size_t             t_mide_elem = 0; // [MT-BINDT]
 uint32_t MideDeFoto(const Registros& regs, const Modos& modos, const GraphicContext& g, const RenderExecutor& ex, // [MT-BINDT]
                     const PipelineCache& pc, Extractor::Entrada e, uint32_t index_buffer_size, uint32_t stride, // [MT-BINDT]
-                    bool& indirecta_gpu) { // [MT-BINDT]
+                    bool& indirecta_gpu, const SondeoKyty::Cache* sondeo) { // [MT-BINDT]
 	indirecta_gpu = false; // [MT-BINDT]
 	if (e.indirecta) { // (TryGpuIndirectDraw, su parte de registros; la de memoria (GPU sucia, mapeada) la decide la M) // [MT-BINDT]
 		using Prospero::PrimitiveType; // [MT-BINDT]
@@ -425,8 +427,11 @@ uint32_t MideDeFoto(const Registros& regs, const Modos& modos, const GraphicCont
 	thread_local Sondeo::Necesidades<SondeoKyty::Cache>                         n; // [MT-BINDT]
 	thread_local Plan                                                           plan; // [MT-BINDT]
 	ctx.Limpia(); // [MT-BINDT]
-	return static_cast<uint32_t>(Extractor::Extraer(f, e, ctx, 0, n, plan)); // [MT-BINDT]
+	if (sondeo == nullptr) return static_cast<uint32_t>(Extractor::Extraer(f, e, ctx, 0, n, plan)); // [MT-BINDT]
+	thread_local Sondeo::PlanDraw<SondeoKyty::Cache> out; // [MT-BINDT]
+	return static_cast<uint32_t>(Extraer(f, *sondeo, e, seccion, t_mide_layouts, ctx, t_mide_elem++, n, plan, out)); // [MT-BINDT]
 } // [MT-BINDT]
+void MideDeFotoNuevaDcb() { t_mide_layouts.Limpia(), t_mide_elem = 0; } // [MT-BINDT]
 uint32_t BindingsDeFoto(const Registros& regs, const GraphicContext& g, const RenderExecutor& ex, const PipelineCache& pc, // [MT-BINDT]
                         uint64_t& hash) { // [MT-BINDT]
 	hash = 0; // [MT-BINDT]
