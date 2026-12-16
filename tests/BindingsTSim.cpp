@@ -304,6 +304,57 @@ bool MaterializaYCompara(const Draw& d, const Opc& o, uint8_t* mem, uint64_t cap
 	return pt == ps;
 }
 
+// (determinista) Cada draw: 3 V# de 0x3000, sucios, sin formato pero fuera de los bloques nativos. Anillo de 96 KiB (8 V#):
+// da la vuelta cada 2-3 draws; la "GPU" lee los huecos de la draw k cuando se materializa la k+8.
+uint64_t HuecoReutilizado(uint64_t n, bool control) {
+	Opc o;
+	o.cap_anillo = 0x18000;
+	o.reutiliza_sin_esperar = control;
+	Tabla t;
+	Serie s {t, o};
+	std::vector<uint8_t> mem(o.cap_anillo + 16);
+	BindingsT::AnilloT   anillo;
+	anillo.Configura(mem.data(), o.cap_anillo);
+	std::vector<std::vector<std::pair<uint64_t, uint32_t>>> leidos(n);
+	uint64_t dif = 0, gpu_hecho = 0;
+	const auto lee = [&](uint64_t j) {
+		for (const auto& [off, f]: leidos[j]) {
+			uint32_t x = 0;
+			std::memcpy(&x, mem.data() + off, 4);
+			if (x != f) ++dif;
+		}
+	};
+	for (uint64_t k = 0; k < n; ++k) {
+		Draw d;
+		d.ud = {1u};
+		for (uint32_t i = 0; i < 3; ++i) {
+			const uint64_t a = 4096u * (1 + ((k * 3 + i) % 199)) + 64u * i;
+			d.buf.push_back((a / 4096u) % 10u == 0 ? a + 4096u : a), d.tam.push_back(0x3000u), d.sucio.push_back(true), d.fmt.push_back(true);
+		}
+		for (const auto a: d.buf) (void)s.BuferId(a); // (registrados)
+		if (anillo.Marca() + 0x10000 > o.cap_anillo) {
+			if (control || gpu_hecho >= k) anillo.Reinicia();
+		}
+		std::vector<BindingsT::Pendiente> pend;
+		const uint64_t marca = anillo.Marca();
+		FuenteT        f {d, t, o, &anillo, &pend};
+		Prep           pt;
+		const auto     m = BindingsT::Compone(f, pt);
+		if (m != BindingsT::Ok) anillo.Vuelve(marca), pend.clear();
+		Prep ps = s.Resuelve(d);
+		if (m == BindingsT::Ok) {
+			if (!MaterializaYCompara(d, o, mem.data(), o.cap_anillo, pend, pt, ps)) ++dif;
+			for (const auto& pe: pend) leidos[k].push_back({pe.off, Firma(pe.dir)});
+		}
+		if (k >= 8) lee(k - 8), gpu_hecho = k - 8 + 1;
+		if (m != BindingsT::Ok) { // (la draw corto esperando la valla: la GPU termina lo enviado y la siguiente ya puede volver)
+			for (uint64_t j = gpu_hecho; j < k; ++j) lee(j);
+			gpu_hecho = k;
+		}
+	}
+	return dif;
+}
+
 struct Res {
 	uint64_t etapas = 0, compuestas = 0, iguales = 0, dif = 0, pend = 0, motivos[BindingsT::NumMotivos] {};
 };
@@ -455,11 +506,20 @@ int main(int argc, char** argv) {
 		const Res y  = Hilos(8, n / 3 + 1000, o);
 		std::printf("hilos con anillo de 96 KiB (vueltas esperando a la valla de la GPU): diferencias %llu -> %s\n", (unsigned long long)y.dif, y.dif == 0 ? "OK" : "FALLO");
 		ok = ok && y.dif == 0;
-		o.reutiliza_sin_esperar = true;
-		const Res z  = Hilos(8, n / 3 + 1000, o);
-		std::printf("control d5 (hilos): el anillo vuelve sin esperar a la M (hueco reutilizado): diferencias %llu -> %s\n", (unsigned long long)z.dif,
-		            z.dif != 0 ? "DETECTADO" : "NO DETECTADO");
-		ok = ok && z.dif != 0;
+		// Hueco reutilizado, determinista: draws con todos sus V# pequenos y sucios, la GPU lee cada draw 8 despues; el anillo
+		// (96 KiB) da la vuelta cada pocas draws. Bien: la vuelta solo con la valla (si no, la draw corta). Control: vuelve
+		// sin esperar -> un hueco que la GPU aun no leyo se pisa.
+		for (const bool control: {false, true}) {
+			const uint64_t dif = HuecoReutilizado(n / 30 + 2000, control);
+			if (!control) {
+				std::printf("hueco del anillo con la valla de la GPU (determinista): diferencias %llu -> %s\n", (unsigned long long)dif, dif == 0 ? "OK" : "FALLO");
+				ok = ok && dif == 0;
+			} else {
+				std::printf("control d5: el anillo vuelve sin esperar a la GPU (hueco reutilizado, determinista): diferencias %llu -> %s\n",
+				            (unsigned long long)dif, dif != 0 ? "DETECTADO" : "NO DETECTADO");
+				ok = ok && dif != 0;
+			}
+		}
 	}
 	struct {
 		const char* nombre;
