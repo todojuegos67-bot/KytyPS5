@@ -135,8 +135,13 @@ public:
 		uint64_t offset = 0;
 		uint64_t epoch  = 0;
 		uint64_t sello  = 0;
+		bool       copia     = false; // (int-cachet §41: acierto-COPIA, mt/copiaKyty.h: la draw de T lee su copia) // [MT-EJECUTA]
+		vk::Buffer copia_buf = nullptr; // [MT-EJECUTA]
+		uint64_t   copia_off = 0; // [MT-EJECUTA]
 	};
 	[[nodiscard]] bool LookupBufferMh(uint64_t vaddr, uint64_t size, MhHit& hit);
+	[[nodiscard]] bool MhEpocaPaginaMt(uint64_t vaddr, uint64_t& e) const { return m_memory_tracker.MhRegionEpoch(vaddr, e); } // (int-cachet, cualquier hilo) [MT-EJECUTA]
+	[[nodiscard]] bool CopiaGpuModificada(uint64_t vaddr, uint64_t size) { return m_memory_tracker.IsRegionGpuModified(vaddr, size); } // (int-cachet, render) [MT-EJECUTA]
 	[[nodiscard]] uint32_t DiagnosticaFalloMh(uint64_t vaddr, uint64_t size); // (int-cachet, T, tras un fallo: Mt::CortesDetalle::Buf) [MT-EJECUTA]
 	// M (hilo de render, en la materializacion serial, en orden del juego): lo que FindBuffer(vaddr, size) daria ahora.
 	// Con un acierto de LookupBufferMh sin cambios de registro sobre el rango desde su epoca, ese mismo id (tras el drenaje

@@ -1260,3 +1260,48 @@ avisos de uso tras liberar del control de cierre. FotoMt0Check OK. Sintaxis clan
   y comparacion siguen con dos sets. tests/CosteSegmentoBench.cpp; TramoLargoSim controles 6 (un solo set en booleanos)
   y 7 (sin centinelas) detectados. EmpalmeSim "desde T" 0-6 % igual con 17311ad65 y 75efa6ac3 (ruido de tiempos; sin
   Pasa, m_etiqueta = 0 y Sigue es el de antes).
+- (segunda tanda) Mas datos del codigo: los conjuntos de la ruta de tabla SI publican texturas al crearse (TableResolveSet ->
+  PrepareBindingsInto -> ResolveTexture), por eso "textura sin publicar" bajo a 6,4 %. Los buferes que la CPU escribe cada
+  fotograma NO se suben al bufer del juego: la ruta de tabla los copia a su anillo (RingCopy). Sus paginas siguen sucias y
+  LookupBufferMh las rechaza CON RAZON: publicar o sellar esos ids daria bytes viejos. Dos arreglos:
+- **Arreglo 2 (enganchado, solo KYTY_MT=1; KYTY_MT_SELLO_PAGINA=0 lo quita): sello §13 por pagina.** `local/mh-gen-pagina.h`:
+  generacion por pagina de 4 KiB que se mueve JUSTO ANTES de cada `m_cpu_epoch.fetch_add` de RegionManager, solo en las
+  paginas del cambio (13 sitios con rango o bits; NoteHostWrite con su rango desde MemoryTracker). MhRegionEpoch/MhCertify
+  devuelven el valor de las 4 paginas de 16 KiB (todo<<40 + suma: monotono). Antes, una escritura de la CPU en cualquier
+  sitio de la region (4 MiB) anulaba el sello de sus 256 paginas. La seguridad no depende del sello: M valida bajo el cerrojo
+  (MhCleanProtected + sello igual), como antes; el sello solo decide cuantas aciertan en T.
+  `tests/GenPaginaSim.cpp` (2 CPU + 2 T + render, subidas a bufer y a imagen): 4 x 1 M iteraciones, 0 fallos (hasta 39 M
+  validaciones M); aciertos T por pagina 12-20 % frente a 0,1-3 % por region con la misma carga. Controles (M solo con el
+  sello): 1 sin recalcular el valor -> 5,3 M fallos; 2 una falta sin mover su pagina -> 1,8 M fallos; 3 todo bien -> 0.
+  TSan (g++): 0 avisos.
+- **Arreglo 1 (nucleo + simulacion; SIN enganchar): copia propia de T** (`mt/copiaT.h`). T copia el rango escrito por la CPU a
+  su anillo con la prueba (epoca de observacion == la del ENVIO + epocas/generaciones de las paginas, leidas antes y
+  despues); la serie valida en orden (mismas epocas y mismo envio); el anillo solo reutiliza memoria de envios terminados.
+  `tests/CopiaTSim.cpp`: juego adversario (reescribe tras mover la observacion, faltas que mueven la region) 3 x 1,28 M
+  draws y fiel 3,2 M + 3,2 M (anillo pequeno): 0 fallos serie y GPU; fiel: 100 % / 64 % copiadas sin corte (anillo de
+  40 KB). Controles: 1 sin la observacion -> 17 011 fallos; 2 reusar el anillo antes de acabar el envio -> 5 864 (TSan:
+  aviso); 3 copia corta -> 911. TSan base: 0 avisos. Sin la comprobacion de la observacion DEL ENVIO la copia salia del
+  envio siguiente (58 178 fallos en la primera version: lo cazo la simulacion).
+  Falta engancharlo (fuera de la zona de este agente): el acierto-copia en Sondeo/GrabacionKyty (VB/IB/V# desde el
+  anillo del hilo: Hilo::Sube ya existe con valla) y la validacion en Prevalida/EjecutaSegmento (zona de int-tramos), mas
+  IsRegionGpuModified del rango bajo el cerrojo en la serie.
+- Validacion: CachetMt0Check (nuevo: regionManager.h, memoryTracker.*, bufferCache.*, descriptors.cpp, render.h,
+  graphicsRun.cpp, extractorKyty.cpp), FotoMt0Check 1932a3a11 y EjecutaMt0Check 01956ca22 OK; clang y -fms de
+  memoryTracker.cpp y bufferCache.cpp: mismos errores que 17311ad65. CacheTSim y SafepointSim OK.
+- (tercera tanda, sobre 75efa6ac3) **Arreglo 1 ENGANCHADO** (solo KYTY_MT=1): `mt/copiaKyty.h` (envoltura Kyty de
+  CopiaT::HazConPrueba / ValidaCopias, que es el codigo que corre). Sondeo (sondeoKyty.h): un bufer que falla por pagina sin
+  bufer / no cubre / paginas sucias, <= 32 KiB y sin falta de lectura (Memory::ReadFaults) es acierto-COPIA (MhHit::copia).
+  GrabaUltimaDeFoto: VB/IB copia al anillo del Hilo (Hilo::Sube: valla del envio) y grabacionKyty.cpp los liga desde ahi;
+  los V# pequenos (BindingsT::Pendiente, antes corte "d5 pendiente") se copian igual y el V# apunta a la copia; un V# sucio
+  que no va por el anillo corta. Lo copiado sale de DatosDraw::rangos y va a ExtraKyty::copias con su prueba.
+  Serie: UNA linea en FotoMtSegKyty::Prevalida -> CopiaKyty::Valida (observacion del hilo de render == la de la pasada,
+  FijaObservacion al lanzarla; generaciones de las paginas de 16 KiB iguales; IsRegionGpuModified falso); si no, motivo Bufer
+  (segmento a la serie). La serie sigue haciendo MaterializaDraw en su sitio (sube al bufer del juego como siempre).
+  Log [mt-3a]: "COPIAS DE T (arreglo 1)": aciertos-copia, copiadas (MB), fallidas, validadas, invalidas (epoca), escritas por
+  la GPU. Con el verificador de EJECUTA encendido, las draws con VB/IB copiados dan diferencia de firma (otro VkBuffer): esperado.
+  `tests/CopiaKytySim.cpp` (el codigo real HazConPrueba/ValidaCopias; oraculo = lo que la serie leeria en su sitio; puntos de
+  observacion a mitad de DCB, escrituras de la GPU, juego que reescribe tras observar con y sin falta): 4 x 1,2 M draws,
+  0 fallos serie y GPU. Controles: 1 sin observacion -> 1 890; 2 anillo reutilizado -> 4 731/4 970; 3 copia corta ->
+  23 274; 4 sin mirar la GPU -> 7 923. TSan (g++): 0 avisos. Checks: CachetMt0Check 75efa6ac3 (ahora tambien
+  grabacionKyty.cpp y extractorKyty.h), FotoMt0Check, EjecutaMt0Check OK; clang y -fms de graphicsRun, extractorKyty,
+  grabacionKyty, bufferCache: mismos errores que 75efa6ac3.
