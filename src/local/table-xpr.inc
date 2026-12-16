@@ -658,9 +658,31 @@ static void TableTwinNote(Table& table, Pair& pair) {
 	++table.twins_epoch;
 }
 
-RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std::span<const uint64_t> commands,
-                                                     uint64_t index_base, uint64_t index_bytes,
-                                                     vk::IndexType index_type, const NativeXprDirectDraw* direct) {
+// (traslado weave parte 1) Las piezas de politica del weave. Adaptado de DevList1454/KytyPS5 (weave-base, GPL-2): // [MT-WEAVE]
+// weave-draw.inc (la instanciacion Worker del camino de tabla). Su include necesita lo de render.h (WeaveScratch...), // [MT-WEAVE]
+// que trae la parte 2 (tr-render); hasta entonces, solo el censo por politica. // [MT-WEAVE]
+#if defined(KYTY_WEAVE_TRASLADO) // [MT-WEAVE]
+#include "weave-draw.inc" // [MT-WEAVE]
+#else // [MT-WEAVE]
+struct TableNoCensus { // [MT-WEAVE]
+	template <typename... Args> // [MT-WEAVE]
+	explicit TableNoCensus(Args&&... /*args*/) noexcept {} // [MT-WEAVE]
+}; // [MT-WEAVE]
+template <typename P> // [MT-WEAVE]
+using TableCensus = std::conditional_t<P::worker, TableNoCensus, LiveCensus::Scope>; // [MT-WEAVE]
+#endif // [MT-WEAVE]
+ // [MT-WEAVE]
+RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std::span<const uint64_t> commands, // [MT-WEAVE]
+                                                     uint64_t index_base, uint64_t index_bytes, // [MT-WEAVE]
+                                                     vk::IndexType index_type, const NativeXprDirectDraw* direct) { // [MT-WEAVE]
+	return TableTryT<Mt::TablaPol::Politica::Serie>(buffer, commands, index_base, index_bytes, index_type, direct); // [MT-WEAVE]
+} // [MT-WEAVE]
+// (traslado weave parte 1) Pol::worker: un worker del weave no barre pares, no cuenta censo, no pide stores ni adopta gemelas; adjuntos y draw por su grabacion aparte. // [MT-WEAVE]
+// Adaptado de DevList1454/KytyPS5 (weave-base, GPL-2), table-xpr.inc TableTry<Weave::Worker>: con Serie el cuerpo es el de antes. // [MT-WEAVE]
+template <class Pol> // [MT-WEAVE]
+RenderExecutor::TableResult RenderExecutor::TableTryT(CommandBuffer& buffer, std::span<const uint64_t> commands, // [MT-WEAVE]
+                                                      uint64_t index_base, uint64_t index_bytes, // [MT-WEAVE]
+                                                      vk::IndexType index_type, const NativeXprDirectDraw* direct) { // [MT-WEAVE]
 	const MedirFases::Scope medir_fases(MedirFases::KDraw, LiveCensus::g_render); // (medir-fases, KYTY_MEDIR_FASES)
 	auto& table = OwnTable();
 	Tiron1::t_no_native_store = false; // (tiron1: set below only for a pair waiting for its store)
@@ -679,8 +701,9 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 	std::shared_lock<CatalogMutex> catalog_read;
 	if (Role() != 0) catalog_read = CatalogRead();
 	DropStaleCatalog();
+	if constexpr (!Pol::worker) // [MT-WEAVE]
 	TableSweepPairs();
-	LiveCensus::Scope census(LiveCensus::DrawPhase, 0x7ab1e, 0); // census: the table path's phases (b)
+	TableCensus<Pol> census(LiveCensus::DrawPhase, 0x7ab1e, 0); // census: the table path's phases (b) // [MT-WEAVE]
 	// (thread1, KYTY_RENDER_STATS: the pair, variant and draw state lookups, up to TableDraw.)
 	std::optional<LiveCensus::StatScope> stat_lookup;
 	stat_lookup.emplace(0, 15);
@@ -727,6 +750,7 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 	}
 	auto& pair = *known;
 	TablePrefetchPair(pair);
+	if constexpr (!Pol::worker) // [MT-WEAVE]
 	if (Role() == 0) pair.used_frame = frame;
 	if (pair.vs != vs_address || pair.ps != ps_address || pair.start_instance != vs.start_instance_user_sgpr)
 		return Spec::Refuse("table: pair key"), TableResult::Native;
@@ -912,6 +936,7 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 		last_frame = frame;
 	};
 	const auto request_store = [&] {
+		if constexpr (Pol::worker) return Mt::Aparte::Nota(Mt::Aparte::HStore), TableResult::Native; // [MT-WEAVE]
 		if (m_weave_grab != nullptr) return Mt::Aparte::Nota(Mt::Aparte::HStore), TableResult::Native; // [MT-WEAVE] (un worker no pide stores)
 		if (Spec::Current() != nullptr) return Spec::Refuse("table store"), TableResult::Native;
 		if (pair.waiting) {
@@ -1102,6 +1127,7 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 		return fail(why);
 	};
 	// (tabla-gemela, KYTY_TABLA_GEMELA) No variant for this state: another copy of the same shaders (a twin) may have it.
+	if constexpr (!Pol::worker) // [MT-WEAVE]
 	if (variant == pair.variants.end() && TablaGemela::On() && Role() == 0 && Spec::Current() == nullptr &&
 	    !HwScene::Active() && !(pair.twin_fail_state == cache.state_key && pair.twin_fail_epoch == table.twins_epoch)) {
 		const auto adopted = twin_adopt();
@@ -1125,17 +1151,25 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 	}
 	const auto& draw_state = *cache.last_state;
 	TablePrefetchArrays(pair, pair.last_set[Role()]);
-	if (m_weave_grab != nullptr) { // [MT-WEAVE] (worker: solo los adjuntos ya probados con la epoca de ahora; NativeXprTargetsCurrent escribe)
+	if (Pol::worker || m_weave_grab != nullptr) { // [MT-WEAVE] (worker: solo los adjuntos ya probados con la epoca de ahora; NativeXprTargetsCurrent escribe) // [MT-WEAVE]
 		if (draw_state.targets_checked != m_context.GetTextureCache().ResolutionEpoch()) return Mt::Aparte::Nota(Mt::Aparte::HAdjuntos), TableResult::Native; // [MT-WEAVE]
 	} else // [MT-WEAVE]
 	if (!NativeXprTargetsCurrent(draw_state)) return LiveCounters::Add(LiveCounters::TableStoreTargets), request_store();
 	stat_lookup.reset();
 	if (m_weave_grab != nullptr) return TableDrawWeave(buffer, pair, *variant, draw_state, commands, index_base, index_bytes, index_type, direct); // [MT-WEAVE]
+	if constexpr (Pol::worker) return TableDrawWeave(buffer, pair, *variant, draw_state, commands, index_base, index_bytes, index_type, direct); else // [MT-WEAVE] (worker: su draw grabada aparte)
 	return TableDraw(buffer, pair, *variant, draw_state, commands, index_base, index_bytes, index_type, direct);
 }
 
-bool RenderExecutor::TableContinue(CommandBuffer& buffer, std::span<const uint64_t> commands, uint64_t index_base,
-                                   uint64_t index_bytes, vk::IndexType index_type, const NativeXprDirectDraw* direct) {
+bool RenderExecutor::TableContinue(CommandBuffer& buffer, std::span<const uint64_t> commands, uint64_t index_base, // [MT-WEAVE]
+                                   uint64_t index_bytes, vk::IndexType index_type, const NativeXprDirectDraw* direct) { // [MT-WEAVE]
+	return TableContinueT<Mt::TablaPol::Politica::Serie>(buffer, commands, index_base, index_bytes, index_type, direct); // [MT-WEAVE]
+} // [MT-WEAVE]
+// (traslado weave parte 1) Pol::worker: lo ultimo dibujado es del worker (su tabla y su cache de emision); sin cerrojo del contexto; adjuntos solo ya probados; su draw grabada aparte. // [MT-WEAVE]
+// Adaptado de DevList1454/KytyPS5 (weave-base, GPL-2), table-xpr.inc TableContinue<Weave::Worker>: con Serie el cuerpo es el de antes. // [MT-WEAVE]
+template <class Pol> // [MT-WEAVE]
+bool RenderExecutor::TableContinueT(CommandBuffer& buffer, std::span<const uint64_t> commands, uint64_t index_base, // [MT-WEAVE]
+                                    uint64_t index_bytes, vk::IndexType index_type, const NativeXprDirectDraw* direct) { // [MT-WEAVE]
 	const MedirFases::Scope medir_fases(MedirFases::KDraw, LiveCensus::g_render); // (medir-fases, KYTY_MEDIR_FASES)
 	if (kyty_local_table_xpr_mode.load(std::memory_order_relaxed) < 2 || !m_table_xpr || !m_native_xpr) return false;
 	if (LiveCensus::Mdraw::Active() && Role() == 0) LiveCensus::Mdraw::t_entry = __rdtsc(); // (mdraw C0: the call's clock)
@@ -1155,11 +1189,15 @@ bool RenderExecutor::TableContinue(CommandBuffer& buffer, std::span<const uint64
 		return false;
 	// (The GPU thread's: a speculation's thread does not take it.)
 	std::optional<RenderLockGuard> lock;
+	if constexpr (!Pol::worker) // [MT-WEAVE]
 	if (Role() == 0) lock.emplace(m_context.GetMutex());
+	if constexpr (Pol::worker) { if (table.last_state->targets_checked != m_context.GetTextureCache().ResolutionEpoch()) return false; } else // [MT-WEAVE]
 	if (!NativeXprTargetsCurrent(*table.last_state)) return false;
+	if constexpr (Pol::worker) { if (TableDrawWeave(buffer, *table.last_pair, variant, *table.last_state, commands, index_base, index_bytes, index_type, direct) != TableResult::Drawn) return false; } else // [MT-WEAVE]
 	if (TableDraw(buffer, *table.last_pair, variant, *table.last_state, commands, index_base, index_bytes, index_type,
 	              direct) != TableResult::Drawn)
 		return false;
+	if constexpr (!Pol::worker) // [MT-WEAVE]
 	LiveCounters::Add(LiveCounters::TableContinued, std::max<size_t>(commands.size(), 1));
 	// (thread1, KYTY_RENDER_STATS: the calls continued, runs and direct draws apart.)
 	if (LiveCensus::g_render && LiveCensus::RenderStatsOn()) LiveCensus::g_continued_calls[direct != nullptr ? 1 : 0] += 1;
@@ -1803,7 +1841,13 @@ void RenderExecutor::LotesTemplado(TablePair& pair, std::array<std::span<const u
 	MedirLotes::NoteSample(kind, t1 - t0, t2 - t1, levels, runs);
 }
 
-bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data) {
+bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data) { // [MT-WEAVE]
+	return TableEvaluateT<Mt::TablaPol::Politica::Serie>(pair, user_data); // [MT-WEAVE]
+} // [MT-WEAVE]
+// (traslado weave parte 1) Pol::worker: evalua con su propia tabla (OwnTable del executor worker); nada compartido que escribir. // [MT-WEAVE]
+// Adaptado de DevList1454/KytyPS5 (weave-base, GPL-2), table-xpr.inc TableEvaluate<Weave::Worker>: con Serie el cuerpo es el de antes. // [MT-WEAVE]
+template <class Pol> // [MT-WEAVE]
+bool RenderExecutor::TableEvaluateT(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data) { // [MT-WEAVE]
 	RenderDesglose::SampledCall rd_eval(RenderDesglose::YEval, RenderDesglose::NEval); // (render-desglose, solo TECHO)
 	auto&      table     = OwnTable();
 	const auto stages    = pair.programs[1] != nullptr ? 2u : 1u;
@@ -2166,9 +2210,18 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 
 // The image set of the words TableEvaluate made: the last one when they are the same, else the pair's set for them
 // (`variant` null: a dispatch's), proven current. Null: the normal path takes the draw or dispatch.
-RenderExecutor::TableImageSet* RenderExecutor::TableSet(CommandBuffer& buffer, TablePair& pair,
-                                                        const TableVariant*       variant,
-                                                        const NativeXprDrawState* draw_state) {
+RenderExecutor::TableImageSet* RenderExecutor::TableSet(CommandBuffer& buffer, TablePair& pair, // [MT-WEAVE]
+                                                        const TableVariant*       variant, // [MT-WEAVE]
+                                                        const NativeXprDrawState* draw_state) { // [MT-WEAVE]
+	return TableSetT<Mt::TablaPol::Politica::Serie>(buffer, pair, variant, draw_state); // [MT-WEAVE]
+} // [MT-WEAVE]
+// (traslado weave parte 1) Pol::worker: un worker no crea ni valida sets: solo el ya probado por el hilo GPU (TableSetWeave) o hueco. // [MT-WEAVE]
+// Adaptado de DevList1454/KytyPS5 (weave-base, GPL-2), table-xpr.inc TableSet<Weave::Worker>: con Serie el cuerpo es el de antes. // [MT-WEAVE]
+template <class Pol> // [MT-WEAVE]
+RenderExecutor::TableImageSet* RenderExecutor::TableSetT(CommandBuffer& buffer, TablePair& pair, // [MT-WEAVE]
+                                                         const TableVariant*       variant, // [MT-WEAVE]
+                                                         const NativeXprDrawState* draw_state) { // [MT-WEAVE]
+	if constexpr (Pol::worker) return TableSetWeave(pair); // [MT-WEAVE]
 	if (m_weave_grab != nullptr) return TableSetWeave(pair); // [MT-WEAVE] (int-weave2-b3: un worker no crea ni valida sets)
 	auto&       table = OwnTable();
 	const auto& words = table.words;
@@ -2246,7 +2299,13 @@ RenderExecutor::TableImageSet* RenderExecutor::TableSet(CommandBuffer& buffer, T
 // writes). False: a buffer the shaders cannot take.
 // The V#s' words and their resolved entries (TableXpr::entries), as soon as TableEvaluate made the slots they are read
 // from: the entries' lines (a 4 MiB direct-mapped table: TLB misses too) load while the image set is found (TableSet).
-void RenderExecutor::TableGather(const TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data) {
+void RenderExecutor::TableGather(const TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data) { // [MT-WEAVE]
+	TableGatherT<Mt::TablaPol::Politica::Serie>(pair, user_data); // [MT-WEAVE]
+} // [MT-WEAVE]
+// (traslado weave parte 1) Pol::worker: las entradas a su propia tabla; nada compartido que escribir. // [MT-WEAVE]
+// Adaptado de DevList1454/KytyPS5 (weave-base, GPL-2), table-xpr.inc TableGather<Weave::Worker>: con Serie el cuerpo es el de antes. // [MT-WEAVE]
+template <class Pol> // [MT-WEAVE]
+void RenderExecutor::TableGatherT(const TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data) { // [MT-WEAVE]
 	RenderDesglose::SampledCall rd_gather(RenderDesglose::YGather, RenderDesglose::NGather); // (render-desglose, solo TECHO)
 	using Kind        = ShaderRecompiler::IR::TablePlan::Operand::Kind;
 	auto&      table  = OwnTable();
@@ -2746,7 +2805,7 @@ bool RenderExecutor::TableBlocksT(TablePair& pair, std::array<std::span<const ui
 		       (!resource.formatted || resource.descriptor_format == Prospero::BufferFormat::kInvalid ||
 		        (descriptor.Format() == resource.descriptor_format && descriptor.DstSelXYZW() == resource.descriptor_swizzle));
 	};
-	if (table.gathered != &pair) TableGather(pair, user_data);
+	if (table.gathered != &pair) TableGatherT<Pol>(pair, user_data); // [MT-WEAVE]
 	table.gathered = nullptr; // (taken: a later draw or dispatch gathers its own)
 	// (bloques-nativo, fase 1: solo mide) los V# de solo lectura de esta llamada que caen en los arenas del juego.
 	const bool bn_on = Role() == 0 && Spec::Current() == nullptr && BloquesNativo::On();
@@ -3891,12 +3950,12 @@ RenderExecutor::TableResult RenderExecutor::TableDrawT(CommandBuffer& buffer, Ta
 		const uint64_t lotes_t0 = lotes_fr ? __rdtsc() : 0;
 		// (prep-mt, KYTY_PREP_MT: src/local/prep-mt.h) the worker's evaluation of this draw when still valid.
 		const int  prepared           = PrepMt::g_mode && !lotes_fr ? PrepTry(pair, user_data) : -1;
-		const bool evaluated          = prepared >= 0 ? prepared != 0 : TableEvaluate(pair, user_data);
+		const bool evaluated          = prepared >= 0 ? prepared != 0 : TableEvaluateT<Pol>(pair, user_data); // [MT-WEAVE]
 		TrustedDepth::t_capture.on = false;
 		if (lotes_fr && evaluated) LotesTemplado(pair, user_data, stages, MedirLotes::KDraw, lotes_t0);
 		if (!evaluated)
 			return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: evaluation"), TableResult::Native;
-		TableGather(pair, user_data);
+		TableGatherT<Pol>(pair, user_data); // [MT-WEAVE]
 		phase.reset();
 	}
 	if (port_r_clock.on) {
@@ -3918,7 +3977,7 @@ RenderExecutor::TableResult RenderExecutor::TableDrawT(CommandBuffer& buffer, Ta
 	}
 	phase.emplace(LiveCensus::DrawPhase, 0x7ab1e, 2);
 	MedirFases::Mark(MedirFases::PSet); // (medir-fases)
-	auto* set = TableSet(buffer, pair, &variant, &draw_state);
+	auto* set = TableSetT<Pol>(buffer, pair, &variant, &draw_state); // [MT-WEAVE]
 	if (auto* spec = Spec::Current(); spec != nullptr && set != nullptr)
 		spec->NoteSet(reinterpret_cast<uint64_t>(static_cast<VkDescriptorSet>(set->set)));
 	if (set == nullptr) return LiveCounters::Add(LiveCounters::TableNoSet), Spec::Refuse("table: no set"), TableResult::Native;
@@ -5857,7 +5916,7 @@ bool RenderExecutor::WeaveDrawTry(CommandBuffer& vista, std::span<const uint64_t
 		hash = XXH3_64bits_withSeed(&sgprs->count, sizeof(sgprs->count), hash); // [MT-WEAVE]
 	} // [MT-WEAVE]
 	cache.state_key = hash, cache.state_key_valid = true; // [MT-WEAVE]
-	return TableTry(vista, commands, index_base, index_bytes, index_type, direct) == TableResult::Drawn; // [MT-WEAVE]
+	return TableTryT<Mt::TablaPol::Politica::Worker>(vista, commands, index_base, index_bytes, index_type, direct) == TableResult::Drawn; // [MT-WEAVE]
 } // [MT-WEAVE]
 void RenderExecutor::WeaveEmpiezaTramo(CommandBuffer& buffer) { // [MT-WEAVE]
 	buffer.InvalidateGraphicsState(); // [MT-WEAVE] (GraphicsGeneration: same_command false en su draw siguiente)
