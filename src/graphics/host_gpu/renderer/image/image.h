@@ -66,6 +66,11 @@ void EndTransitGroup() noexcept;
 // in place holds while it does not.
 [[nodiscard]] uint64_t ImageStateEpoch() noexcept;
 void                   MoveImageStateEpoch() noexcept;
+// (traslado weave) Los movimientos de las partes de TextureCache::ImagesEpoch hechos por este hilo (estado de imagen, // [MT-WEAVE]
+// resolucion, metadatos): los propios de una llamada, aparte de los de otros hilos (KYTY_WEAVE_CONTRACT). // [MT-WEAVE]
+// Adaptado de DevList1454/KytyPS5 (weave-base, GPL-2), image.h. // [MT-WEAVE]
+inline thread_local uint64_t t_images_moves = 0; // [MT-WEAVE]
+[[nodiscard]] inline uint64_t ThreadImagesMoves() noexcept { return t_images_moves; } // [MT-WEAVE]
 
 class TransitGroup final {
 public:

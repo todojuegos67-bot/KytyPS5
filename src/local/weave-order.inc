@@ -360,6 +360,7 @@ uint32_t CommandProcessor::WeaveIndirectDraw(std::span<const uint32_t> packet) {
 	draw.instance_count = 1;
 	draw.indexed        = false;
 	draw.gpu_args       = args;
+	draw.indirect_args  = args; // [MT-WEAVE] (traslado parte 1: nuestro camino de tabla lee indirect_args; si no, la serie la haria directa)
 	if (!m_renderer.GetRenderExecutor().NativeXprTry(CurrentBuffer(), false, {}, 0, 0, vk::IndexType::eUint16, &draw))
 		return LiveCounters::Add(LiveCounters::WeaveIndirectRefused), 0u;
 	LiveCounters::Add(LiveCounters::WeaveIndirectTables);

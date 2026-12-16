@@ -1785,6 +1785,7 @@ void TextureCache::RegisterImage(ImageId id) {
 	if (image.registered || image.info.data.Empty()) {
 		EXIT("TextureCache: invalid image registration\n");
 	}
+	++t_images_moves; // [MT-WEAVE] (ThreadImagesMoves: un contador del hilo, nada mas)
 	StampRegistrationPages(image, m_resolution_epoch.fetch_add(1, std::memory_order_release) + 1);
 	ImagePageTable::PageRange pages {};
 	if (!ImagePageTable::TryGetPageRange(image.info.data.address, image.info.data.size, pages)) {
@@ -1862,6 +1863,7 @@ void TextureCache::UnregisterImage(ImageId id) {
 			if (it->second.empty()) by_base.erase(it);
 		}
 	}
+	++t_images_moves; // [MT-WEAVE] (ThreadImagesMoves: un contador del hilo, nada mas)
 	StampRegistrationPages(image, m_resolution_epoch.fetch_add(1, std::memory_order_release) + 1, false);
 	if (m_mt_vistas != nullptr) { // (paso 4) sus vistas fuera de la tabla (despues de subir la epoca) y marca EBR
 		std::scoped_lock vl {m_mt_vistas_lock};
@@ -1958,6 +1960,7 @@ bool TextureCache::DetachImage(ImageId id) {
 		      metadata->second.type == MetaDataInfo::Type::HTile))) {
 			// A later binding may have reused this address for another metadata type.
 			m_surface_metas.erase(metadata);
+			++t_images_moves; // [MT-WEAVE] (ThreadImagesMoves: un contador del hilo, nada mas)
 			m_meta_epoch.fetch_add(1, std::memory_order_release);
 		}
 	}
@@ -5022,6 +5025,7 @@ void TextureCache::PrepareDccClear(ImageId id, const ImageDesc& desc) {
 		EXIT("TextureCache: image reuses non-DCC metadata\n");
 	}
 	// (Only when the record changed: every DCC target acquisition passes here.)
+	if (changed) ++t_images_moves; // [MT-WEAVE] (ThreadImagesMoves: un contador del hilo, nada mas)
 	if (changed) m_meta_epoch.fetch_add(1, std::memory_order_release);
 	if (metadata.clear_mask == 0 || image.info.resources.levels != 1 ||
 	    desc.info.metadata.range.size == 0 || metadata.fill_size < desc.info.metadata.range.size) {
@@ -6740,6 +6744,7 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 			                    .clear_origin = Spec::ClearOriginNow(5)}; // (spec6)
 			changed          = true;
 		}
+		if (changed) ++t_images_moves; // [MT-WEAVE] (ThreadImagesMoves: un contador del hilo, nada mas)
 		if (changed) m_meta_epoch.fetch_add(1, std::memory_order_release);
 	}
 	CommitGpuWrite(image, scoped);
@@ -9574,6 +9579,7 @@ bool TextureCache::ClearMeta(uint64_t address) {
 	found->second.fill_known        = false;
 	found->second.sample_depth_done = 0;
 	found->second.clear_origin      = Spec::ClearOriginNow(Spec::t_clear_origin);
+	++t_images_moves; // [MT-WEAVE] (ThreadImagesMoves: un contador del hilo, nada mas)
 	m_meta_epoch.fetch_add(1, std::memory_order_release); // (a clear pending: cached answers ask again)
 	return true;
 }
@@ -9591,6 +9597,7 @@ bool TextureCache::ClearMeta(uint64_t address, uint32_t fill_value) {
 	found->second.fill_known        = true;
 	found->second.sample_depth_done = 0;
 	found->second.clear_origin      = Spec::ClearOriginNow(Spec::t_clear_origin);
+	++t_images_moves; // [MT-WEAVE] (ThreadImagesMoves: un contador del hilo, nada mas)
 	m_meta_epoch.fetch_add(1, std::memory_order_release);
 	return true;
 }
@@ -9620,6 +9627,7 @@ bool TextureCache::TrackDccFill(uint64_t address, uint64_t size, uint32_t fill_v
 	// image descriptor confirms its role; never reinterpret CMask/FMask/HTile as DCC.
 	const auto found = m_surface_metas.try_emplace(address).first;
 	MetaFilterAdd(address);
+	++t_images_moves; // [MT-WEAVE] (ThreadImagesMoves: un contador del hilo, nada mas)
 	m_meta_epoch.fetch_add(1, std::memory_order_release);
 	if (found->second.type == MetaDataInfo::Type::PendingDcc ||
 	    found->second.type == MetaDataInfo::Type::Dcc) {
@@ -9643,6 +9651,7 @@ bool TextureCache::TouchMeta(uint64_t address, uint32_t slice, bool is_clear) {
 	found->second.sample_depth_done &= ~(1u << slice); // (KYTY_SAMPLE_PENDING_HTILE_CLEAR: a new clear, or consumed)
 	if (is_clear) {
 		found->second.clear_mask |= 1u << slice;
+		++t_images_moves; // [MT-WEAVE] (ThreadImagesMoves: un contador del hilo, nada mas)
 		m_meta_epoch.fetch_add(1, std::memory_order_release);
 	} else {
 		found->second.clear_mask &= ~(1u << slice);
@@ -9726,6 +9735,7 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 		}
 		for (size_t i = 0; i < bits.size(); ++i) m_meta_filter[i].store(bits[i], std::memory_order_release);
 	}
+	++t_images_moves; // [MT-WEAVE] (ThreadImagesMoves: un contador del hilo, nada mas)
 	m_meta_epoch.fetch_add(1, std::memory_order_release);
 	RamNativeTex::ProbeEnd(address, address + size, false); // (ram1b: the first-use probe)
 	auto images = FindImagesInRegion(address, size, false);

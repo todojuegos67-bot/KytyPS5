@@ -1,4 +1,5 @@
 // Copiado/adaptado de DevList1454/KytyPS5 (weave-base, GPL-2). Copyright de sus autores; se distribuye bajo GPL-2 (ver LICENSE).
+// (traslado parte 1) Adaptado a nuestro motor: TableTryT/TableContinueT, lecturas con TryReadBackingToHost, sin memo, write guard ni hudless.
 // --- The table path's worker instantiation (weave.h) ----------------------------------------------------------------
 //
 // Included by table-xpr.inc after its structures, before the functions the two policies compile.
@@ -203,7 +204,6 @@ struct RenderExecutor::WeaveScratch {
 		table.found_key  = {};
 		table.found_pair = nullptr;
 		table.gathered   = nullptr;
-		table.memo_set   = nullptr;
 		table.store      = nullptr;
 	}
 	// The parcel's notes as a draw began: a continuation that failed leaves none of its own before the draw is tried in
@@ -557,7 +557,7 @@ bool RenderExecutor::WeaveScratch::ReadBacking(uint64_t address, void* out, uint
 	const auto piece  = [&](uint64_t at, uint64_t bytes, uint8_t* to) {
         NoteRange(result, at, bytes);
 #if !defined(_WIN32)
-        return Libs::LibKernel::Memory::TryReadBackingWorker(at, to, bytes); // (KYTY_WEAVE_WORKER_READS)
+        return Libs::LibKernel::Memory::TryReadBackingToHost(at, to, bytes); // (KYTY_WEAVE_WORKER_READS)
 #else
         return Libs::LibKernel::Memory::TryReadBackingToHost(at, to, bytes);
 #endif
@@ -601,25 +601,20 @@ bool RenderExecutor::WeaveScratch::Reader::ReadBytes(uint64_t address, uint64_t 
 		direct = !m_resources.HasReadWatchers(first << 12u, (last - first + 1u) << 12u);
 	}
 	if (direct) {
-		if (WriteGuard::g_count.load(std::memory_order_relaxed) != 0) {
-			if (const auto* backing = WriteGuard::GuardedBacking(address, bytes)) {
-				std::memcpy(out, backing, bytes);
-				return true;
-			}
-		}
+		// (Nuestro: sin KYTY_WRITE_GUARD sobre paginas del guest, no hay copia guardada que leer.)
 #if !defined(_WIN32)
 		// Linux: Common::GuardedCopy is a pread of /proc/self/mem there, a system call per read under the mmap
 		// lock, and it reads a page a read watcher protected after the test above (stale bytes, where Windows' copy
 		// stops at the fault). So as mode 4's workers read (Spec::WorkerCopy): such a page fails the read
 		// (Spec::WorkerReadable, asked, never probed), and the rest comes from the backing view (live
 		// spec_backing_reads 1, the default; 0: the guarded copy).
-		if (Spec::WorkerReadable(reinterpret_cast<const void*>(address), bytes) != bytes) {
+		if (Libs::LibKernel::Memory::ReadFaults(address, bytes)) { // (nuestro: sin Spec::WorkerReadable; una pagina vigilada, hueco)
 			std::memset(out, 0, bytes);
 			return false;
 		}
 		static auto& backing_reads = LiveSwitch::Find("spec_backing_reads", 1);
 		if (backing_reads.load(std::memory_order_relaxed) != 0 &&
-		    Libs::LibKernel::Memory::TryReadBackingWorker(address, out, bytes)) // (KYTY_WEAVE_WORKER_READS)
+		    Libs::LibKernel::Memory::TryReadBackingToHost(address, out, bytes)) // (KYTY_WEAVE_WORKER_READS)
 			return true;
 #endif
 		if (Common::GuardedCopy(out, reinterpret_cast<const void*>(address), bytes) == 0) return true;
@@ -642,7 +637,7 @@ bool RenderExecutor::WeaveScratch::Retiring(const TableImageSet* set, const Nati
 }
 
 bool RenderExecutor::WeaveScratch::TargetsCurrent(RenderExecutor& executor, const NativeXprDrawState& draw_state) {
-	if (NativeXprHudlessTarget(draw_state)) return WeaveMiss(Weave::Miss::Targets), false;
+	// (Nuestro NativeXprTargetsCurrent no mira KYTY_FG_HUDLESS: el worker tampoco.)
 	const auto epoch = executor.m_context.GetTextureCache().ResolutionEpoch();
 	if (std::atomic_ref<uint64_t>(draw_state.targets_checked).load(std::memory_order_relaxed) == epoch) return true;
 	auto& note = targets_notes[(reinterpret_cast<uintptr_t>(&draw_state) * 0x9e3779b97f4a7c15ull) >> 56u];
@@ -807,7 +802,7 @@ RenderExecutor::TableResult RenderExecutor::WeaveTableDraw(CommandBuffer& view, 
 	if (clean) {
 		auto&      result = *WeaveParcel().result;
 		const auto mark   = WeaveScratch::Take(result);
-		if (TableContinue<Weave::Worker>(view, commands, index_base, index_bytes, index_type, direct))
+		if (TableContinueT<Weave::Worker>(view, commands, index_base, index_bytes, index_type, direct))
 			return TableResult::Drawn;
 		WeaveScratch::Restore(result, mark);
 	}
@@ -836,12 +831,12 @@ RenderExecutor::TableResult RenderExecutor::WeaveTableDraw(CommandBuffer& view, 
 		}
 		scratch.state_key_valid = true;
 	}
-	return TableTry<Weave::Worker>(view, commands, index_base, index_bytes, index_type, direct);
+	return TableTryT<Weave::Worker>(view, commands, index_base, index_bytes, index_type, direct);
 }
 
 // The worker's instantiation, compiled whether or not anything calls it yet (and what it calls with it).
-template RenderExecutor::TableResult RenderExecutor::TableTry<Weave::Worker>(CommandBuffer&, std::span<const uint64_t>,
+template RenderExecutor::TableResult RenderExecutor::TableTryT<Weave::Worker>(CommandBuffer&, std::span<const uint64_t>,
                                                                              uint64_t, uint64_t, vk::IndexType,
                                                                              const NativeXprDirectDraw*);
-template bool RenderExecutor::TableContinue<Weave::Worker>(CommandBuffer&, std::span<const uint64_t>, uint64_t,
+template bool RenderExecutor::TableContinueT<Weave::Worker>(CommandBuffer&, std::span<const uint64_t>, uint64_t,
                                                            uint64_t, vk::IndexType, const NativeXprDirectDraw*);

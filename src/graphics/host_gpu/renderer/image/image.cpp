@@ -771,6 +771,7 @@ uint64_t ImageStateEpoch() noexcept {
 }
 
 void MoveImageStateEpoch() noexcept {
+	++t_images_moves; // [MT-WEAVE] (ThreadImagesMoves)
 	g_image_state_epoch.fetch_add(1, std::memory_order_acq_rel);
 }
 

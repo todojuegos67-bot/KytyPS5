@@ -114,6 +114,7 @@ struct RenderExecutor::TableImageSet {
 		bool                    target  = false; // a target of the draw state the set was made under (its access)
 		bool                    storage = false; // the shader writes it: GPU-modified at every use (TableTransit)
 		bool                    whole   = false; // bound both as a texture and as storage: the whole image's state
+		vk::AccessFlags2        target_read {}; // (weave: el acceso de un adjunto que el shader muestrea; nuestro camino no lo hace: vacio) // [MT-WEAVE]
 		// The main executor's proof of its use (a target, or a texture without DCC found current): the image's validity
 		// then, which the proof holds with while no registration stamped the view's pages since (TableValidateSet).
 		bool                    proven   = false;
@@ -148,6 +149,7 @@ struct RenderExecutor::TableImageSet {
 	const NativeXprDrawState* transit_state = nullptr;
 	// The words select another specialization, or an image no set can hold: the draws take the native path
 	// (TableResolveSet tries again after TableImageSet::RetryFrames).
+	bool                  read_after_write = false; // (weave: una imagen a la vez textura y storage entera; adaptado de DevList1454/KytyPS5, GPL-2) // [MT-WEAVE]
 	bool                  refused = false;
 	// (tej-sets) the hole's reason in the shadow by why the render refused it (a string literal: Spec::Refuse keeps it)
 	const char*           refused_hole = "table: refused set";
@@ -660,17 +662,8 @@ static void TableTwinNote(Table& table, Pair& pair) {
 
 // (traslado weave parte 1) Las piezas de politica del weave. Adaptado de DevList1454/KytyPS5 (weave-base, GPL-2): // [MT-WEAVE]
 // weave-draw.inc (la instanciacion Worker del camino de tabla). Su include necesita lo de render.h (WeaveScratch...), // [MT-WEAVE]
-// que trae la parte 2 (tr-render); hasta entonces, solo el censo por politica. // [MT-WEAVE]
-#if defined(KYTY_WEAVE_TRASLADO) // [MT-WEAVE]
+// que trae la parte 2 (tr-render). // [MT-WEAVE]
 #include "weave-draw.inc" // [MT-WEAVE]
-#else // [MT-WEAVE]
-struct TableNoCensus { // [MT-WEAVE]
-	template <typename... Args> // [MT-WEAVE]
-	explicit TableNoCensus(Args&&... /*args*/) noexcept {} // [MT-WEAVE]
-}; // [MT-WEAVE]
-template <typename P> // [MT-WEAVE]
-using TableCensus = std::conditional_t<P::worker, TableNoCensus, LiveCensus::Scope>; // [MT-WEAVE]
-#endif // [MT-WEAVE]
  // [MT-WEAVE]
 RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std::span<const uint64_t> commands, // [MT-WEAVE]
                                                      uint64_t index_base, uint64_t index_bytes, // [MT-WEAVE]
@@ -1111,6 +1104,7 @@ RenderExecutor::TableResult RenderExecutor::TableTryT(CommandBuffer& buffer, std
 					slot->targets_span_end   = 0;
 					slot->emitted_epoch      = UINT64_MAX;
 					slot->used_frame         = 0;
+					slot->capture_id         = g_xpr_captures.fetch_add(1, std::memory_order_relaxed) + 1; // [MT-WEAVE]
 				}
 				slot->Use(frame);
 			}
@@ -1429,6 +1423,7 @@ RenderExecutor::TableImageSet* RenderExecutor::TableResolveSet(CommandBuffer& bu
 			}
 		}
 		if (st == 0) set->images.reserve(deps[0].size() + deps[1].size());
+		for (const auto& dep: deps[st]) set->read_after_write |= dep.whole && dep.storage && dep.layout != vk::ImageLayout::eUndefined; // [MT-WEAVE] (weave, adaptado de DevList1454/KytyPS5, GPL-2)
 		for (const auto& dep: deps[st])
 			if (dep.layout != vk::ImageLayout::eUndefined) set->images.push_back(dep);
 	}
@@ -3654,6 +3649,11 @@ RenderExecutor::TableResult RenderExecutor::TableDrawT(CommandBuffer& buffer, Ta
                                                        const NativeXprDrawState& draw_state, std::span<const uint64_t> commands, // [MT-WEAVE]
                                                        uint64_t index_base, uint64_t index_bytes, vk::IndexType index_type, // [MT-WEAVE]
                                                        const NativeXprDirectDraw* direct) { // [MT-WEAVE]
+	// (traslado weave parte 1) El lector del weave pone gpu_args (un VkDrawIndirectCommand que lee la GPU); nuestro camino lee // [MT-WEAVE]
+	// indirect_args: el worker toma gpu_args ? gpu_args : indirect_args, o las indirectas saldrian como directas. // [MT-WEAVE]
+	[[maybe_unused]] std::conditional_t<Pol::worker, NativeXprDirectDraw, char> weave_direct {}; // [MT-WEAVE]
+	if constexpr (Pol::worker) // [MT-WEAVE]
+		if (direct != nullptr && direct->gpu_args != 0) weave_direct = *direct, weave_direct.indirect_args = direct->gpu_args, weave_direct.indexed = false, direct = &weave_direct; // [MT-WEAVE]
 	if constexpr (Pol::worker) { // [MT-WEAVE] (modos que miden, verifican, capturan o especulan: la draw la hace la serie)
 		if (m_weave_grab == nullptr || Role() == 0) return Mt::Aparte::Nota(Mt::Aparte::HGrabacion), TableResult::Native; // [MT-WEAVE]
 		if (Spec::Current() != nullptr || LiveCensus::Mdraw::Active() || PortR::Verifying() || TrustedDepth::Mode() != 0 || // [MT-WEAVE]
@@ -5853,7 +5853,7 @@ RenderExecutor::TableResult RenderExecutor::TableDrawWeave(CommandBuffer& buffer
 		const bool indexed = direct == nullptr || direct->indexed; // [MT-WEAVE]
 		if (ok && indexed) ok = rango(index_base != 0 ? index_base : direct != nullptr ? direct->index_address : 0, index_bytes); // [MT-WEAVE]
 		for (size_t i = 0; ok && i < commands.size(); ++i) ok = rango(commands[i], sizeof(vk::DrawIndexedIndirectCommand)); // [MT-WEAVE]
-		if (ok && direct != nullptr && direct->indirect_args != 0) ok = rango(direct->indirect_args, sizeof(vk::DrawIndirectCommand)); // [MT-WEAVE]
+		if (ok && direct != nullptr && (direct->gpu_args | direct->indirect_args) != 0) ok = rango(direct->gpu_args != 0 ? direct->gpu_args : direct->indirect_args, sizeof(vk::DrawIndirectCommand)); // [MT-WEAVE] (gpu_args: el del lector del weave)
 		if (!ok) r = TableResult::Native; // [MT-WEAVE]
 	} // [MT-WEAVE]
 	TrustedDepth::t_capture.on = false; // [MT-WEAVE] (una salida antes de la evaluacion la dejaria puesta)

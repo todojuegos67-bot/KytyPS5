@@ -401,8 +401,7 @@ bool RenderExecutor::WeaveClearPlan(const NativeXprDrawState& state, WeaveClear&
 		if (target.metadata == 0) continue;
 		if (target.requested.metadata.kind == ImageMetadataKind::Htile && depth == nullptr) {
 			if (textures.IsMetaCleared(target.metadata, target.slice, &fill, &known)) depth = &target;
-		} else if (textures.IsMetaCleared(target.metadata, target.slice, nullptr, nullptr,
-		                                  target.requested.metadata.kind == ImageMetadataKind::Dcc)) {
+		} else if (textures.IsMetaCleared(target.metadata, target.slice, nullptr, nullptr)) { // (nuestro: sin dcc_ok, que solo usa su prediccion de la especulacion)
 			colour = true;
 		}
 	}
@@ -770,8 +769,9 @@ void RenderExecutor::WeaveStamps(uint32_t s, uint32_t begin, uint32_t end) {
 		auto* pair         = const_cast<TablePair*>(static_cast<const TablePair*>(made.pair));
 		pair->used_frame   = frame;
 		pair->variant_hint = made.variant_index;
-		if (made.pair_proved != 0 && pair->generation != made.pair_proved && generation == made.pair_proved)
-			pair->generation = made.pair_proved;
+		// (Nuestro TablePair::generation va por papel: el turno es el hilo GPU, papel 0.)
+		if (made.pair_proved != 0 && pair->generation[0] != made.pair_proved && generation == made.pair_proved)
+			pair->generation[0] = made.pair_proved;
 	};
 	const auto set_stamp = [&](const void* set) {
 		const_cast<TableImageSet*>(static_cast<const TableImageSet*>(set))

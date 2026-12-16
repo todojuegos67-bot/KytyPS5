@@ -363,6 +363,16 @@ struct RenderExecutor::NativeXprDrawState {
 		if (u.load(std::memory_order_relaxed) != frame) u.store(frame, std::memory_order_relaxed);
 	}
 	[[nodiscard]] uint64_t UsedFrame() const { return std::atomic_ref<uint64_t>(used_frame).load(std::memory_order_relaxed); }
+	// (traslado weave parte 1) Unico por captura: un estado capturado otra vez en su direccion es otro (el transito de un // [MT-WEAVE]
+	// set bajo el no vale). Adaptado de DevList1454/KytyPS5 (weave-base, GPL-2), native-xpr.inc. // [MT-WEAVE]
+	uint64_t capture_id = 0; // [MT-WEAVE]
+	// KYTY_WEAVE_SECONDARIES: formatos y muestras de su pasada como los hereda un secundario; `known` false si no cuadran. // [MT-WEAVE]
+	struct Inherit { // [MT-WEAVE]
+		std::array<vk::Format, RENDER_COLOR_ATTACHMENTS_MAX> colors {}; // [MT-WEAVE]
+		vk::Format depth = vk::Format::eUndefined, stencil = vk::Format::eUndefined; // [MT-WEAVE]
+		uint32_t   color_count = 0, samples = 0; // [MT-WEAVE]
+		bool       known = false; // [MT-WEAVE]
+	} inherit; // [MT-WEAVE]
 };
 
 // One object: its resources under the compiled programs it was translated with.
@@ -1965,6 +1975,8 @@ inline std::unique_ptr<Seed> Copy(uint64_t key) {
 
 // The draw state under `state_key`: the render targets as this draw left them (a reopened rendering loads),
 // their layouts and the dynamic state.
+// (traslado weave parte 1) Los ids de las capturas (NativeXprDrawState::capture_id). // [MT-WEAVE]
+static std::atomic<uint64_t> g_xpr_captures {0}; // [MT-WEAVE]
 void RenderExecutor::NativeXprCaptureState(CommandBuffer& buffer, const DrawRenderState& state,
                                            const RenderState& rendering, uint64_t state_key) {
 	auto& cache    = NativeXprState();
@@ -1999,6 +2011,31 @@ void RenderExecutor::NativeXprCaptureState(CommandBuffer& buffer, const DrawRend
 		                              {view.base_level, view.level_count, view.base_layer, view.layer_count},
 		                              metadata_of(desc), view.base_layer, image.serial, desc.info});
 	}
+	{ // (KYTY_WEAVE_SECONDARIES: la pasada como la hereda un secundario; adaptado de DevList1454/KytyPS5, GPL-2) // [MT-WEAVE]
+		auto&       inherit = draw_state.inherit; // [MT-WEAVE]
+		const auto& depth   = rendering.depth_stencil_attachment; // [MT-WEAVE]
+		uint32_t    samples = 0; // [MT-WEAVE]
+		bool        agree   = rendering.num_color_attachments == state.color_count && state.color_count <= inherit.colors.size(); // [MT-WEAVE]
+		const auto  note    = [&](uint32_t s) { // [MT-WEAVE]
+			if (samples == 0) samples = s; // [MT-WEAVE]
+			else agree = agree && samples == s; // [MT-WEAVE]
+		}; // [MT-WEAVE]
+		for (uint32_t i = 0; agree && i < state.color_count; ++i) { // [MT-WEAVE]
+			inherit.colors[i] = state.color_info[i].desc.view_info.format; // [MT-WEAVE]
+			note(state.color_info[i].desc.info.samples); // [MT-WEAVE]
+		} // [MT-WEAVE]
+		if (state.depth_info.image_id) { // [MT-WEAVE]
+			inherit.depth   = depth.has_depth ? state.depth_info.desc.view_info.format : vk::Format::eUndefined; // [MT-WEAVE]
+			inherit.stencil = depth.has_stencil ? state.depth_info.desc.view_info.format : vk::Format::eUndefined; // [MT-WEAVE]
+			note(state.depth_info.desc.info.samples); // [MT-WEAVE]
+		} else { // [MT-WEAVE]
+			agree = agree && !depth.has_depth && !depth.has_stencil; // [MT-WEAVE]
+		} // [MT-WEAVE]
+		inherit.color_count = state.color_count; // [MT-WEAVE]
+		inherit.samples     = samples; // [MT-WEAVE]
+		inherit.known       = agree && samples != 0 && vulkan_sample_count(samples) != vk::SampleCountFlagBits {}; // [MT-WEAVE]
+	} // [MT-WEAVE]
+	draw_state.capture_id = g_xpr_captures.fetch_add(1, std::memory_order_relaxed) + 1; // [MT-WEAVE]
 	draw_state.meta_epoch = 0;
 	draw_state.dynamic = LocalDrawRecording::Capture(
 	    buffer, state.vs_input_info, state.color_info, state.color_count, state.depth_info,
