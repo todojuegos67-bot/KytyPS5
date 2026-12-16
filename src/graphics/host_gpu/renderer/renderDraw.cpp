@@ -3,6 +3,7 @@
 #include "graphics/guest_gpu/mt/firmaKyty.h" // (hito 6: verificador) [MT-EJECUTA]
 #include "local/prep-mt.h" // (prep-mt, KYTY_PREP_MT)
 #include "local/dispatch-camino.h"
+#include "graphics/guest_gpu/mt/tablaPolitica.h" // [MT-WEAVE]
 #include "local/huecos.h" // (huecos: table-xpr.inc / native-xpr.inc)
 #include "local/bloques-nativo.h" // (bloques-nativo: table-xpr.inc, KYTY_BLOQUES_NATIVO_AB)
 #include "local/decal-tabla.h" // (decal-tabla: native-xpr.inc)

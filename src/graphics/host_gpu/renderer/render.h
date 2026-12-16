@@ -34,6 +34,7 @@ struct Pase; // (ESCENA NATIVA: native/rn/rn-escena.h)
 } // namespace RnEscena
 
 namespace Libs::Graphics {
+class StreamBuffer; // [MT-WEAVE]
 
 // (mt materializa, docs §23) Los usos de imagen de una draw tal como los fijo AcquireRenderTargets: la imagen, el rango,
 // el layout y el acceso con que la serie la transita, en el orden de sus Transit. Para I-b (TransitaKyty con la imagen
@@ -684,6 +685,8 @@ private:
 		return l;
 	}
 	[[nodiscard]] std::shared_lock<CatalogMutex> CatalogRead() { return std::shared_lock(Catalog().m_catalog_mutex); }
+	// (int-weave2-b) Anillo de subida propio de un executor worker del weave (16 MiB, parcelas de 1 MiB); nulo en la serie. // [MT-WEAVE]
+	StreamBuffer* m_weave_ring = nullptr; // [MT-WEAVE]
 	[[nodiscard]] uint32_t        Role() const noexcept { return m_role; }
 	// The catalog's table (null: nothing learned yet), and this executor's own table state.
 	[[nodiscard]] TableXpr*       CatalogTable() noexcept { return Catalog().m_table_xpr.get(); }
@@ -734,6 +737,9 @@ private:
 	                                      const NativeXprDrawState* draw_state);
 	[[nodiscard]] bool           TableBlocks(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data,
 	                                         std::array<vk::DeviceAddress, 2>& blocks, bool* writes);
+	template <class Pol> // [MT-WEAVE] (int-weave2-b: Mt::TablaPol::Politica::Serie / Worker)
+	[[nodiscard]] bool TableBlocksT(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data, // [MT-WEAVE]
+	                                std::array<vk::DeviceAddress, 2>& blocks, bool* writes); // [MT-WEAVE]
 	void                         TablePrepareBda(const TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data);
 	[[nodiscard]] bool           TableTransit(const TableImageSet& set, vk::CommandBuffer vk_buffer,
 	                                          const NativeXprDrawState* draw_state);

@@ -52,6 +52,9 @@ enum Motivo : uint32_t {
 	Tarde,        // el worker no llego a tiempo: el segmento lo hizo la serie
 	NumMotivos
 };
+// Huecos del worker por motivo (TableBlocksT<Worker>; los lee el log [mt-weave]).
+inline std::array<std::atomic<uint64_t>, NumMotivos> g_huecos {};
+inline void Nota(Motivo m) noexcept { g_huecos[m].fetch_add(1, std::memory_order_relaxed); }
 inline const char* Nombre(uint32_t m) {
 	static const char* n[] = {"ninguno", "obtener (estructural)", "memoria escrita por la GPU", "anillo lleno",
 	                          "punto seguro", "copia grande", "validacion en orden", "tarde"};

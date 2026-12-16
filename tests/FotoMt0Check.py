@@ -24,7 +24,7 @@ def sin_marca(t):
     # (int-3c) tambien lo de 3c-b/3c-c ([MT-EJECUTA] y trozos /*<MT-EJ*/), cuyo apagado comprueba tests/EjecutaMt0Check.py
     import re
     t = re.sub(r' /\*<MT-EJ\*/.*?/\*MT-EJ>\*/', '', t)
-    return '\n'.join(l for l in t.split('\n') if '[MT-FOTO]' not in l and '[MT-BINDT]' not in l and '[MT-EJECUTA]' not in l)
+    return '\n'.join(l for l in t.split('\n') if '[MT-FOTO]' not in l and '[MT-WEAVE]' not in l and '[MT-BINDT]' not in l and '[MT-EJECUTA]' not in l)
 
 
 ok = True

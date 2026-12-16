@@ -2619,13 +2619,22 @@ static void TableWatchDispatch(uint64_t indirect, bool chained) {
 	last = SIZE_MAX;
 }
 
-bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data,
-                                 std::array<vk::DeviceAddress, 2>& blocks, bool* writes) {
+bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data, // [MT-WEAVE]
+                                 std::array<vk::DeviceAddress, 2>& blocks, bool* writes) { // [MT-WEAVE]
+	return TableBlocksT<Mt::TablaPol::Politica::Serie>(pair, user_data, blocks, writes); // [MT-WEAVE]
+} // [MT-WEAVE]
+// (int-weave2-b, docs §44) La misma ruta para un worker del weave: Pol::worker deja como hueco (false, Huecos por // [MT-WEAVE]
+// motivo en Mt::TablaPol::g_huecos) lo estructural de la cache compartida y copia al anillo propio m_weave_ring. // [MT-WEAVE]
+// Adaptado de DevList1454/KytyPS5 (weave-base, GPL-2), table-xpr.inc TableBlocks<Weave::Worker>. // [MT-WEAVE]
+template <class Pol> // [MT-WEAVE]
+bool RenderExecutor::TableBlocksT(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data, // [MT-WEAVE]
+                                  std::array<vk::DeviceAddress, 2>& blocks, bool* writes) { // [MT-WEAVE]
+	if constexpr (Pol::worker) if (m_weave_ring == nullptr) return Mt::TablaPol::Nota(Mt::TablaPol::AnilloLleno), false; // [MT-WEAVE]
 	using Kind         = ShaderRecompiler::IR::TablePlan::Operand::Kind;
 	auto&      table        = OwnTable();
 	auto&      buffer_cache = m_context.GetBufferCache();
 	auto&      textures     = m_context.GetTextureCache();
-	auto&      upload       = buffer_cache.GetTableUploadBuffer();
+	auto&      upload       = Pol::worker ? *m_weave_ring : buffer_cache.GetTableUploadBuffer(); // [MT-WEAVE]
 	const auto stages       = pair.programs[1] != nullptr ? 2u : 1u;
 	const auto start_epoch  = textures.StartEpoch(); // (before any question below: a later image start moves it)
 	const auto image_starts = [&](uint64_t address) {
@@ -2743,6 +2752,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			if (!specialized(resource, words4)) {
 				if (Role() != 0) return Spec::Refuse("table: another format"), false;
 				if (ShaderRecompiler::IR::RuntimeBufferFormat(resource) && i < 32 && ((pair.portable[st] >> i) & 1u) == 0) {
+					if constexpr (Pol::worker) return Mt::TablaPol::Nota(Mt::TablaPol::Obtener), false; // [MT-WEAVE]
 					const auto write = CatalogWrite();
 					pair.portable[st] |= 1u << i;
 					pair.respecialize = true;
@@ -2799,12 +2809,14 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 					    cpu_epoch(address, size) == proof.cpu_epoch &&
 					    buffer_cache.GetBufferIfLive(proof.owner) == proof.owner_buffer) {
 						device = proof.device;
+						if constexpr (Pol::worker) if (formatted) return Mt::TablaPol::Nota(Mt::TablaPol::Obtener), false; // [MT-WEAVE]
 						if (formatted) textures.InvalidateMemoryFromGPU(address, size, "storage-buffer"); // (bloques-fmt)
 						LiveCounters::Add(LiveCounters::TableWrittenMemo);
 						if (Trad1::Mode() != 0) ++Trad1::g.old_memo; // (trad1)
 						// KYTY_TABLE_WRITTEN_VERIFY=1: the lookup as well, its result against the memo's.
 						static const bool verify = std::getenv("KYTY_TABLE_WRITTEN_VERIFY") != nullptr;
 						if (verify) {
+							if constexpr (Pol::worker) return Mt::TablaPol::Nota(Mt::TablaPol::Obtener), false; // [MT-WEAVE]
 							const auto [owner, offset] = buffer_cache.ObtainBuffer(address, size, true, formatted);
 							region_epochs.fill({UINT64_MAX, 0});
 							const auto found = owner != nullptr ? owner->BufferDeviceAddress() + offset : vk::DeviceAddress {0};
@@ -2830,6 +2842,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 						auto           why      = Trad1::NoProof;
 						TableXpr::Trad1Range* range = nullptr;
 						if (trad1 != 0) {
+							if constexpr (Pol::worker) return Mt::TablaPol::Nota(Mt::TablaPol::Obtener), false; // [MT-WEAVE]
 							buffer_cache.Trad1EnableCoverage();
 							range = &table.Trad1Find(address, size);
 							if (range->address != address || range->size != size) {
@@ -2861,6 +2874,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 							if (eligible && trad1 == 1) {
 								const bool     sample = Trad1::SampleFast(tg);
 								const uint64_t start  = sample ? __rdtsc() : 0;
+								if constexpr (Pol::worker) return Mt::TablaPol::Nota(Mt::TablaPol::Obtener), false; // [MT-WEAVE]
 								if (buffer_cache.Trad1RenoteWritten(range->owner, range->owner_buffer, address, size,
 								                                    range->registration, range->coverage)) {
 									taken       = true;
@@ -2918,6 +2932,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 								                                                 : BloquesSub::NObTrad1Miss);
 							}
 							BloquesSub::Timer sub_ob(formatted ? BloquesSub::YObFormatted : BloquesSub::YObPlain);
+							if constexpr (Pol::worker) return Mt::TablaPol::Nota(Mt::TablaPol::Obtener), false; // [MT-WEAVE]
 							proof.memo                 = false;
 							const auto [owner, offset] = buffer_cache.ObtainBuffer(address, size, true, formatted);
 							region_epochs.fill({UINT64_MAX, 0}); // (its uploads may have moved them)
@@ -3244,6 +3259,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 					}
 					if (sub_on) BloquesSub::Count(BloquesSub::NResolveObtain);
 					BloquesSub::Timer sub_obtain(BloquesSub::YResolveObtain);
+					if constexpr (Pol::worker) return Mt::TablaPol::Nota(Mt::TablaPol::Obtener), false; // [MT-WEAVE]
 					if (cpu_written) buffer_cache.EnsureBufferContents(address, size);
 					const auto [owner, offset] = buffer_cache.ObtainBuffer(address, size, false, formatted);
 					region_epochs.fill({UINT64_MAX, 0});
@@ -3301,6 +3317,8 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 	}
 	return true;
 }
+template bool RenderExecutor::TableBlocksT<Mt::TablaPol::Politica::Worker>( // [MT-WEAVE]
+    TablePair&, std::array<std::span<const uint32_t>, 2>, std::array<vk::DeviceAddress, 2>&, bool*); // [MT-WEAVE]
 
 // The page table ranges the pair's flat and global loads read made current, as the normal path's PrepareBdaBindings
 // does at every use (the read plans' words from the user data and the blocks' slots); an unbounded plan, all of them.
