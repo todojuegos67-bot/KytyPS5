@@ -1286,7 +1286,6 @@ static uint64_t FotoMtCompletado() { return g_foto_master != nullptr ? g_foto_ma
 static Mt::GrabacionKyty::Hilo* g_foto_hilo = nullptr; // (creado en el hilo de render antes de `pedido`; lo usa la pasada) // [MT-FOTO]
 static void FotoMtCreaReparto(RenderContext& r); // (hito 4) [MT-EJECUTA]
 static void FotoMtCreaHilo(RenderContext& r) { // [MT-FOTO]
-	(void)Mt::WeaveKyty::Arranca(r); // (int-weave2-b2: KYTY_MT_WEAVE=1, los workers del weave; apagado: nada) // [MT-WEAVE]
 	if (Mt::Ejecuta::g_activo) return FotoMtCreaReparto(r); // (hito 4: varios hilos T en lugar del Hilo de la pasada) [MT-EJECUTA]
 	if (g_foto_hilo != nullptr) return; // [MT-FOTO]
 	// (revision 3b-2, 1) Con new y sin liberar nunca (como g_foto_hilo y la pasada): un static local se destruiria antes // [MT-FOTO]
@@ -1968,7 +1967,6 @@ static void FotoMt3aLog() { // (hilo de render, cada 5 s) // [MT-FOTO]
 	const auto  ahora  = std::chrono::steady_clock::now(); // [MT-FOTO]
 	if (ahora - ultimo < std::chrono::seconds(5)) return; // [MT-FOTO]
 	const double seg = std::chrono::duration<double>(ahora - ultimo).count(); // [MT-FOTO]
-	if (Mt::WeaveKyty::Activo()) { char linea[2048]; Mt::WeaveKyty::Linea(linea, sizeof linea); std::printf("%s\n", linea); } // [MT-WEAVE]
 	ultimo = ahora; // [MT-FOTO]
 	auto& m = Mt::EntradaPm4::M(); // [MT-FOTO]
 	const uint64_t todas = m.draws.load(std::memory_order_relaxed), d = m.medidas.load(std::memory_order_relaxed), g = m.grabables.load(std::memory_order_relaxed); // [MT-FOTO]
@@ -2097,6 +2095,7 @@ void CommandProcessor::FotoMtPaso(const uint32_t* packet, uint32_t opcode) { // 
 				if (p.n == 0) g_salto_reg->Empieza(&vig); // [MT-EJECUTA]
 				g_salto_reg->Apunta(static_cast<uint32_t>(p.n), &vig, nullptr, g_salto_paq); // [MT-EJECUTA]
 				g_salto_ind[p.n] = Mt::Salto::Ind {f.paquete, f.tramo, static_cast<uint16_t>(std::min<uint32_t>(KYTY_PM4_LEN(packet[0]), 0xffffu)), 0}; // [MT-EJECUTA]
+				if (Pm4ClassOf(opcode) == LiveCensus::Pm4Draw) Mt::WeaveKyty::LectorDraw(vig.sh, static_cast<uint32_t>(p.n)); else Mt::WeaveKyty::LectorCorta(); // (int-weave2-b2: la draw a la parcela de los workers) // [MT-WEAVE]
 			} // [MT-EJECUTA]
 			p.publicadas.store(++p.n, std::memory_order_release); // [MT-EJECUTA]
 			return; // [MT-EJECUTA]
@@ -2436,8 +2435,10 @@ void CommandProcessor::FotoMtEmpieza(std::span<const uint32_t> commands, bool si
 					g_rep_copiada.notify_all(); // [MT-EJECUTA]
 					p->w_leer_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - l0).count()); // [MT-EJECUTA]
 				} // [MT-EJECUTA]
+				if (p->leer) Mt::WeaveKyty::LectorEmpiezaDcb(p->w_dcbs_lector++); // (int-weave2-b2) [MT-WEAVE]
 				Pm4Execution execution; // [MT-FOTO]
 				if (pc.Process(execution, p->commands) != Pm4ProcessResult::Complete) ++p->w_incompletas; // [MT-FOTO]
+				if (p->leer) Mt::WeaveKyty::LectorCorta(); // (int-weave2-b2: la ultima parcela de la DCB) [MT-WEAVE]
 				if (g_foto_hilo != nullptr) FotoMtCierraSegmento(false); // (el ultimo; aun no llegan a la GPU) // [MT-FOTO]
 				if (g_rep != nullptr) g_rep->Fin(), g_rep->EsperaHilos(); // (hito 4: `lista` = la pasada Y todos los hilos T acabaron) [MT-EJECUTA]
 				ebr.reset(); // [MT-FOTO]
@@ -2511,6 +2512,8 @@ void CommandProcessor::FotoMtEmpieza(std::span<const uint32_t> commands, bool si
 	p.esc_serie->prev = FotoMtVigilaDe(m_sh_ctx, m_draw_run_skip, m_num_instances); // [MT-FOTO]
 	if (FotoMt3a()) g_foto_modos = Mt::ExtractorKyty::CapturaModos(m_renderer.GetRenderExecutor()); // (antes de `pedido`) // [MT-FOTO]
 	if (FotoMt3bGraba()) FotoMtCreaHilo(m_renderer); // (M: Vulkan, una vez; antes de `pedido`) // [MT-FOTO]
+	if (Mt::WeaveKyty::Pedido() && !Mt::WeaveKyty::Activo()) // (int-weave2-b2: los workers del weave, una vez; excluyente con el modo 4) // [MT-WEAVE]
+		(void)Mt::WeaveKyty::Arranca(m_renderer, kyty_local_speculate_mode.load(std::memory_order_relaxed) == 4 ? "el modo 4 (KYTY_SPECULATE=4 / KYTY_PAR_RENDER)" : CorteAcb::Wanted() ? "KYTY_CORTE_ACB" : nullptr); // [MT-WEAVE]
 	for (auto& sg: g_foto_segs) Mt::GrabacionKyty::Suelta(sg); // (3c-2: aun sin ejecutar; la pasada anterior acabo: `lista`) // [MT-FOTO]
 	g_foto_segs.clear(); // [MT-FOTO]
 	if (g_rep != nullptr) FotoMtSueltaReparto(), g_rep->EmpiezaSerie(), g_rep_serie_k = 0; // (hitos 3 y 4) [MT-EJECUTA]
@@ -4108,6 +4111,11 @@ void GuestGpu::ThreadRun(void* data) {
 	                 : Tej::Mode() != 0    ? "KYTY_TEJ"
 	                 : Envio2::Mode() != 0 ? "KYTY_ENVIO2/3" // (corte-acb3: KYTY_CORTE_ACB ya no usa Envio2)
 	                                       : nullptr);
+	if (kyty_local_speculate_mode.load(std::memory_order_relaxed) == 4 && Mt::WeaveKyty::Pedido()) { // (int-weave2-b2: excluyentes; manda el weave pedido) [MT-WEAVE]
+		kyty_local_speculate_mode.store(0, std::memory_order_relaxed); // [MT-WEAVE]
+		std::printf("[mt-weave] KYTY_MT_WEAVE=1: el modo 4 (KYTY_SPECULATE=4 / KYTY_PAR_RENDER) queda APAGADO (comparten catalogo y papeles)\n"); // [MT-WEAVE]
+		std::fflush(stdout); // [MT-WEAVE]
+	} // [MT-WEAVE]
 	if (kyty_local_speculate_mode.load(std::memory_order_relaxed) == 4) {
 		gpu->m_speculation = std::make_unique<Speculation>(gpu->m_renderer);
 		gpu->m_ahead.store(gpu->m_speculation.get(), std::memory_order_release);
@@ -4785,6 +4793,7 @@ bool GuestGpu::Process(Submission& submission) {
 		if (DsCensoDcb::On()) DsCensoDcb::OnFrameBoundary(); // (w7: [censo-dcb] cada 5 s)
 		Envio1::NoteFrame(); // (envio1, KYTY_ENVIO1=1)
 		PrepMt::OnFrame();   // (prep-mt: [prep-mt] cada 5 s)
+		if (Mt::WeaveKyty::Activo()) Mt::WeaveKyty::LogCada5s(); // (int-weave2-b2: [mt-weave] B2 cada 5 s) // [MT-WEAVE]
 		CensoPm4::OnFrame(); // (w18)
 		CullFlush::OnFrame(); // (cull-flush: the per-frame cap restarts here; FlipPreparation never comes in a game session)
 		if (ParRender::ModeOn()) ParAcbYa::OnFrame(LiveControl::g_render_idle_ns); // (par-acb-ya: solo con el modo 4)

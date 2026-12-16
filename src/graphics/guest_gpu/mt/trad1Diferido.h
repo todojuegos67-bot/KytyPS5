@@ -10,6 +10,7 @@
 // la marca de escritura es un efecto con la orden, no una escritura del worker.
 #include <atomic>
 #include <cstdint>
+#include <type_traits>
 #include <vector>
 
 namespace Libs::Graphics::Mt::Trad1Dif {
@@ -42,6 +43,12 @@ template <class Range, class IdBits>
 	std::atomic_thread_fence(std::memory_order_acquire);
 	return n.device != 0 && ld(r.address) == address && ld(r.size) == size;
 }
+
+// Un rango de V# que la draw del worker usa (Hecho: Lee sus paginas; escrito: Escribe).
+struct Uso {
+	uint64_t address = 0, size = 0;
+	bool     escrito = false;
+};
 
 // Las notas de una parcela (las del worker que la hizo; la serie las aplica al empalmar sus hechos, en orden).
 struct Notas {

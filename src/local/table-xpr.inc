@@ -2759,6 +2759,7 @@ bool RenderExecutor::TableBlocksT(TablePair& pair, std::array<std::span<const ui
 			const auto& resource  = program.info.buffers[i];
 			const bool  formatted = resource.formatted;
 			if ((resource.written || resource.atomic) != (n < plan.buffers.size())) continue;
+			if constexpr (Pol::worker) if (m_weave_usos != nullptr) { const auto [wa, ws] = range_of(words4); if (ws != 0) m_weave_usos->push_back({wa, ws, resource.written || resource.atomic}); } // [MT-WEAVE] (int-weave2-b2: lo que la draw lee/escribe, para Hecho)
 			if (bn_on && !(resource.written || resource.atomic)) {
 				const auto [bn_address, bn_size] = range_of(words4);
 				BloquesNativo::Read(bn_address, bn_size);

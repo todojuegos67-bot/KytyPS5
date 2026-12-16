@@ -10,9 +10,12 @@
 #include "graphics/host_gpu/renderer/mhSecondaries.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/guest_gpu/hardwareContext.h"
 #include "local/local-platform.h"
 
+#include <chrono>
 #include <cstdio>
+#include <utility>
 #include <cstdlib>
 #include <memory>
 #include <thread>
@@ -30,6 +33,7 @@ struct Ejecutor {
 	MhSecondaries::Lane*                  lane = nullptr;
 	uint32_t                              indice = 0;
 	bool                                  nombrado = false;
+	std::vector<Trad1Dif::Uso>            usos;
 	void Hace(ParcelaK& p, Weave::Constructor<BytesImagen>& c, Weave::MideWorker& m);
 };
 
@@ -42,8 +46,15 @@ struct Estado {
 	// (Los relojes de C: los escribe el render; aqui solo se leen antes de cada parcela.)
 	Weave::Anillo    escrituras_gpu;
 	Weave::Liberados liberados;
+	// El lector (solo su hilo): las copias de los HW::Shader por ranura y la parcela abierta.
+	std::array<std::unique_ptr<HW::Shader[]>, Ranuras> copias;
+	uint64_t  sig = 0, dcb = 0;
+	ParcelaK* abierta = nullptr;
+	uint32_t  n_abierta = 0, foto_ini = 0;
+	std::atomic<uint64_t> sin_ranura {0}, publicadas_draws {0};
 };
-Estado*           g_e = nullptr; // (sin liberar tras Para: como g_rep_t; un hilo tardio aun puede leerlo)
+Estado*           g_e = nullptr;
+std::atomic<bool> g_render_consume {false}; // (sin liberar tras Para: como g_rep_t; un hilo tardio aun puede leerlo)
 std::atomic<bool> g_activo {false};
 
 uint32_t EnvU(const char* n, uint32_t def) {
@@ -62,6 +73,7 @@ void Ejecutor::Hace(ParcelaK& p, Weave::Constructor<BytesImagen>& c, Weave::Mide
 	}
 	Lado& l = g_e->lado[p.serie % Ranuras];
 	l.notas.Limpia();
+	l.resueltas = 0;
 	p.r.Empieza(g_e->escrituras_gpu, g_e->liberados); // (relojes ANTES de leer nada)
 	(void)c.Abre(p.inicio);
 	const uint32_t n = std::min<uint32_t>(p.fin - p.ini, Weave::LlamadasMax);
@@ -79,8 +91,11 @@ void Ejecutor::Hace(ParcelaK& p, Weave::Constructor<BytesImagen>& c, Weave::Mide
 		m.draws.fetch_add(1, std::memory_order_relaxed);
 		std::array<vk::DeviceAddress, 2> bloques {};
 		bool                             escribe = false;
+		usos.clear();
 		ex->WeaveNotas(&l.notas, k);
+		ex->WeaveUsos(&usos);
 		const bool ok = ex->WeaveTablaDraw(*e.sh, bloques, &escribe);
+		ex->WeaveUsos(nullptr);
 		ex->WeaveNotas(nullptr, 0);
 		if (!ok) {
 			l.notas.v.resize(l.notas_de[k][0]);
@@ -90,7 +105,15 @@ void Ejecutor::Hace(ParcelaK& p, Weave::Constructor<BytesImagen>& c, Weave::Mide
 			l.notas_de[k][1] = static_cast<uint32_t>(l.notas.v.size());
 			l.bloques[k]     = {bloques[0], bloques[1]};
 			if (!c.Abierto()) (void)c.Abre(p.inicio);
-			if (!c.Hecho(e.paquete, e.paquete + 1, true, bloques[0])) break;
+			// Las paginas que la draw lee (la prueba de C encuentra una escritura de la GPU posterior) y las que escribe.
+			bool sitio = true;
+			for (const auto& u: usos)
+				for (uint64_t pg = u.address >> 12u; pg <= (u.address + u.size - 1) >> 12u && sitio; ++pg) {
+					c.Lee(pg);
+					if (u.escrito) sitio = c.Escribe(pg, 1);
+				}
+			if (!sitio || !c.Hecho(e.paquete, e.paquete + 1, true, bloques[0])) break;
+			++l.resueltas;
 			m.draws_resueltas.fetch_add(1, std::memory_order_relaxed);
 			if (c.DrawsTramo() >= Weave::TramoDraws) (void)c.CierraTramo(Weave::Motivo::Tope);
 		}
@@ -98,8 +121,22 @@ void Ejecutor::Hace(ParcelaK& p, Weave::Constructor<BytesImagen>& c, Weave::Mide
 	}
 }
 
-uint32_t Arranca(RenderContext& r) {
-	if (g_e != nullptr || EnvU("KYTY_MT_WEAVE", 0) == 0) return 0;
+bool Pedido() noexcept {
+	static const bool pedido = EnvU("KYTY_MT_WEAVE", 0) != 0;
+	return pedido;
+}
+
+uint32_t Arranca(RenderContext& r, const char* incompatible) {
+	if (g_e != nullptr || !Pedido()) return 0;
+	if (incompatible != nullptr) {
+		static bool dicho = false;
+		if (!std::exchange(dicho, true)) {
+			std::printf("[mt-weave] KYTY_MT_WEAVE=1 APAGADO: %s esta encendido (comparten el catalogo y los papeles 1-4)\n",
+			            incompatible);
+			std::fflush(stdout);
+		}
+		return 0;
+	}
 	const uint32_t n = Weave::NumWorkers(std::thread::hardware_concurrency(), EnvU("KYTY_MT_WEAVE_WORKERS", 0));
 	g_e              = new Estado();
 	std::vector<Ejecutor*> ptr;
@@ -128,6 +165,75 @@ uint32_t Arranca(RenderContext& r) {
 	return n;
 }
 
+void LectorEmpiezaDcb(uint64_t dcb) {
+	if (!Activo()) return;
+	LectorCorta();
+	g_e->dcb = dcb;
+}
+
+void LectorCorta() {
+	if (!Activo() || g_e->abierta == nullptr) return;
+	auto& p = *g_e->abierta;
+	p.fin = p.ini + g_e->n_abierta, p.llamadas = g_e->n_abierta, p.draws = g_e->n_abierta;
+	g_e->publicadas_draws.fetch_add(g_e->n_abierta, std::memory_order_relaxed);
+	g_e->abierta = nullptr, g_e->n_abierta = 0;
+	g_e->rep.Publica(p.serie);
+}
+
+void LectorDraw(const HW::Shader& sh, uint32_t foto) {
+	if (!Activo()) return;
+	auto& e = *g_e;
+	if (e.abierta != nullptr && foto != e.foto_ini + e.n_abierta) LectorCorta(); // (no seguidas: otra parcela)
+	if (e.abierta == nullptr) {
+		const uint64_t k = e.sig;
+		if (!e.rep.Libre(k)) { // (workers o render aun con ella: esta draw sin worker; nunca se espera)
+			e.sin_ranura.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		++e.sig;
+		auto& p = e.rep.Ranura(k);
+		p.estado.store(ParcelaK::Llenando, std::memory_order_relaxed);
+		p.pasada.store(false, std::memory_order_relaxed);
+		p.serie = k, p.ini = foto, p.fin = foto;
+		p.r.listos.store(0, std::memory_order_relaxed);
+		p.r.acabado.store(false, std::memory_order_relaxed);
+		p.refs.store(g_render_consume.load(std::memory_order_relaxed) ? 2 : 1, std::memory_order_relaxed);
+		e.lado[k % Ranuras].dcb = e.dcb;
+		if (!e.copias[k % Ranuras]) e.copias[k % Ranuras] = std::make_unique<HW::Shader[]>(Weave::LlamadasMax);
+		e.abierta = &p, e.n_abierta = 0, e.foto_ini = foto;
+	}
+	const uint64_t k = e.abierta->serie;
+	e.copias[k % Ranuras][e.n_abierta] = sh;
+	e.lado[k % Ranuras].e[e.n_abierta] = {&e.copias[k % Ranuras][e.n_abierta], foto};
+	if (++e.n_abierta == Weave::LlamadasMax) LectorCorta();
+}
+
+void      RenderConsume(bool si) noexcept { g_render_consume.store(si, std::memory_order_relaxed); }
+ParcelaK* RenderParcela(uint64_t serie) noexcept {
+	if (g_e == nullptr || g_e->rep.Publicadas() <= serie) return nullptr;
+	auto& p = g_e->rep.Ranura(serie);
+	return p.serie == serie ? &p : nullptr;
+}
+void RenderSuelta(uint64_t serie) noexcept {
+	if (auto* p = RenderParcela(serie); p != nullptr) {
+		p->pasada.store(true, std::memory_order_relaxed);
+		p->refs.fetch_sub(1, std::memory_order_acq_rel);
+	}
+}
+bool AplicaTrad1Llamada(RenderExecutor& serie, uint64_t parcela, uint32_t llamada) {
+	if (g_e == nullptr || llamada >= Weave::LlamadasMax) return false;
+	const Lado& l = g_e->lado[parcela % Ranuras];
+	for (uint32_t q = l.notas_de[llamada][0]; q < l.notas_de[llamada][1]; ++q) {
+		if (serie.WeaveAplicaTrad1(l.notas.v[q])) {
+			Trad1Dif::g_aplicadas.fetch_add(1, std::memory_order_relaxed);
+		} else {
+			Trad1Dif::g_rechazadas.fetch_add(1, std::memory_order_relaxed);
+			return false;
+		}
+	}
+	return true;
+}
+
 void Para() {
 	if (g_e == nullptr || !g_activo.exchange(false)) return;
 	g_e->hilos->Para();
@@ -139,8 +245,20 @@ const Weave::Medidas&                 Medidas() noexcept {
     static const Weave::Medidas vacias;
     return g_e != nullptr ? g_e->med : vacias;
 }
+void LogCada5s() {
+	static auto ultimo = std::chrono::steady_clock::now();
+	const auto  ahora  = std::chrono::steady_clock::now();
+	if (ahora - ultimo < std::chrono::seconds(5)) return;
+	ultimo = ahora;
+	char linea[2048];
+	if (Linea(linea, sizeof linea) > 0) std::printf("%s\n", linea), std::fflush(stdout);
+}
 int Linea(char* s, size_t n) {
 	int k = Medidas().Linea(s, n);
+	if (g_e != nullptr && k > 0 && size_t(k) < n)
+		k += std::snprintf(s + k, n - k, " | lector: draws a parcelas %llu, sin ranura %llu",
+		                   (unsigned long long)g_e->publicadas_draws.load(std::memory_order_relaxed),
+		                   (unsigned long long)g_e->sin_ranura.load(std::memory_order_relaxed));
 	if (k > 0 && size_t(k) < n)
 		k += std::snprintf(s + k, n - k, " | trad1 diferido: anotadas %llu aplicadas %llu rechazadas %llu sin prueba %llu",
 		                   (unsigned long long)Trad1Dif::g_anotadas.load(std::memory_order_relaxed),
@@ -154,7 +272,15 @@ int Linea(char* s, size_t n) {
 
 #else
 namespace Libs::Graphics::Mt::WeaveKyty {
-uint32_t                              Arranca(RenderContext&) { return 0; }
+bool                                  Pedido() noexcept { return false; }
+uint32_t                              Arranca(RenderContext&, const char*) { return 0; }
+void                                  LectorEmpiezaDcb(uint64_t) {}
+void                                  LectorDraw(const HW::Shader&, uint32_t) {}
+void                                  LectorCorta() {}
+void                                  RenderConsume(bool) noexcept {}
+ParcelaK*                             RenderParcela(uint64_t) noexcept { return nullptr; }
+void                                  RenderSuelta(uint64_t) noexcept {}
+bool                                  AplicaTrad1Llamada(RenderExecutor&, uint64_t, uint32_t) { return false; }
 void                                  Para() {}
 bool                                  Activo() noexcept { return false; }
 Weave::Reparto<BytesImagen, Ranuras>* Cola() noexcept { return nullptr; }
@@ -164,5 +290,6 @@ const Weave::Medidas&                 Medidas() noexcept {
     return vacias;
 }
 int Linea(char* s, size_t n) { return n ? (s[0] = '\0', 0) : 0; }
+void LogCada5s() {}
 } // namespace Libs::Graphics::Mt::WeaveKyty
 #endif
