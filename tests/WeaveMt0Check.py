@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# (int-weave2-b, docs §44) Serie igual: quitando las lineas [MT-WEAVE], los archivos son los de la base salvo EXACTAMENTE
+# (int-weave2-b, docs §44; int-weave2-b3: tambien TableDraw -> TableDrawT<Serie>) Serie igual: quitando las lineas [MT-WEAVE], los archivos son los de la base salvo EXACTAMENTE
 # las lineas sustituidas de la lista (la firma de TableBlocks, que pasa a TableBlocksT<Serie>, y la del anillo `upload`,
 # que en la Serie es `false ? ... : GetTableUploadBuffer()`). Lo que la Serie compila de mas: nada (if constexpr
 # descartados; TableBlocks llama a TableBlocksT<Serie> con el cuerpo de antes).
@@ -15,7 +15,13 @@ sustituidas = {
     'src/local/table-xpr.inc': [
         'bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data,',
         '                                 std::array<vk::DeviceAddress, 2>& blocks, bool* writes) {',
-        '\tauto&      upload       = buffer_cache.GetTableUploadBuffer();'],
+        '\tauto&      upload       = buffer_cache.GetTableUploadBuffer();',
+        # (int-weave2-b3) TableDraw -> TableDrawT<Serie>: su firma (cuerpo igual)
+        'RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, TablePair& pair, TableVariant& variant,',
+        '                                                      const NativeXprDrawState& draw_state,',
+        '                                                      std::span<const uint64_t> commands, uint64_t index_base,',
+        '                                                      uint64_t index_bytes, vk::IndexType index_type,',
+        '                                                      const NativeXprDirectDraw* direct) {'],
 }
 ok = True
 for a in archivos:

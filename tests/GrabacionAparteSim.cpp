@@ -252,6 +252,10 @@ int main(int argc, char** argv) {
 				TableDrawModelo<PolWorker>(ds[d], p.g, ws, nullptr, ultima, control);
 				p.g.Parte();
 			}
+			if (d < p.fin) { // (el hueco: TableDrawT<Worker> graba y luego da hueco; sus ordenes fuera con Deshaz)
+				TableDrawModelo<PolWorker>(ds[d], p.g, ws, nullptr, false, control);
+				p.g.Deshaz();
+			}
 			p.hechas = d - p.ini;
 			if (control == 1 && p.g.Ordenes() > 4) std::swap(p.g.OrdenesMut()[1], p.g.OrdenesMut()[p.g.Ordenes() - 2]);
 			p.g.Publica();
@@ -311,7 +315,8 @@ int main(int argc, char** argv) {
 				std::printf("FALLO: Toma\n");
 				return 1;
 			}
-			ordenes += p.g.Reproduce(0, p.hechas, prim, aplica, purga);
+			if (p.g.Reproduce(0, p.hechas, prim, aplica, purga) != p.hechas) return std::printf("FALLO: parada\n"), 1;
+			ordenes += p.g.Ordenes();
 			reproducidas += p.hechas;
 			for (uint32_t d = p.ini; d < p.ini + p.hechas; ++d) TableDrawModelo<PolSerie>(ds[d], ref, rsh, &rse, false, 0);
 			rpurga();

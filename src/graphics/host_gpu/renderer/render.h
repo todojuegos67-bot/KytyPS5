@@ -9,6 +9,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/guest_gpu/mt/bindingsT.h" // [MT-BINDT]
+#include "graphics/guest_gpu/mt/grabacionAparte.h" // [MT-WEAVE]
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "local/tej-lag.h" // (tej-sinmutex: CatalogWrite)
 
@@ -687,6 +688,14 @@ private:
 	[[nodiscard]] std::shared_lock<CatalogMutex> CatalogRead() { return std::shared_lock(Catalog().m_catalog_mutex); }
 	// (int-weave2-b) Anillo de subida propio de un executor worker del weave (16 MiB, parcelas de 1 MiB); nulo en la serie. // [MT-WEAVE]
 	StreamBuffer* m_weave_ring = nullptr; // [MT-WEAVE]
+	// (int-weave2-b3, docs §44) Grabacion aparte de un executor worker del weave (TableDrawT<Worker> graba en ella; nula en // [MT-WEAVE]
+	// la serie). Los tipos de handle de Vulkan de mt/grabacionAparte.h. // [MT-WEAVE]
+	struct WeaveVk { // [MT-WEAVE]
+		using Pipeline = vk::Pipeline; using Layout = vk::PipelineLayout; using Set = vk::DescriptorSet; using Buffer = vk::Buffer; // [MT-WEAVE]
+		using Punto = vk::PipelineBindPoint; using Etapas = vk::ShaderStageFlags; using TipoIndice = vk::IndexType; // [MT-WEAVE]
+	}; // [MT-WEAVE]
+	using WeaveGrabacion = Mt::Aparte::Grabacion<WeaveVk>; // [MT-WEAVE]
+	WeaveGrabacion* m_weave_grab = nullptr; // [MT-WEAVE]
 	[[nodiscard]] uint32_t        Role() const noexcept { return m_role; }
 	// The catalog's table (null: nothing learned yet), and this executor's own table state.
 	[[nodiscard]] TableXpr*       CatalogTable() noexcept { return Catalog().m_table_xpr.get(); }
@@ -721,6 +730,23 @@ private:
 	                      const NativeXprDrawState& draw_state, std::span<const uint64_t> commands,
 	                      uint64_t index_base, uint64_t index_bytes, vk::IndexType index_type,
 	                      const NativeXprDirectDraw* direct);
+	template <class Pol> // [MT-WEAVE] (int-weave2-b3: Mt::TablaPol::Politica::Serie / Worker)
+	TableResult TableDrawT(CommandBuffer& buffer, TablePair& pair, TableVariant& variant, const NativeXprDrawState& draw_state, // [MT-WEAVE]
+	                       std::span<const uint64_t> commands, uint64_t index_base, uint64_t index_bytes, vk::IndexType index_type, // [MT-WEAVE]
+	                       const NativeXprDirectDraw* direct); // [MT-WEAVE]
+public: // [MT-WEAVE]
+	// (int-weave2-b3) Worker: la draw de tabla grabada en m_weave_grab (Drawn: una llamada mas; si no, hueco y nada grabado). // [MT-WEAVE]
+	TableResult TableDrawWeave(CommandBuffer& buffer, TablePair& pair, TableVariant& variant, const NativeXprDrawState& draw_state, // [MT-WEAVE]
+	                           std::span<const uint64_t> commands, uint64_t index_base, uint64_t index_bytes, vk::IndexType index_type, // [MT-WEAVE]
+	                           const NativeXprDirectDraw* direct); // [MT-WEAVE]
+	// Worker: al empezar un tramo, olvida lo ligado (su cache de emision y lo ultimo de su tabla), como la serie tras la purga. // [MT-WEAVE]
+	void WeaveEmpiezaTramo(CommandBuffer& buffer); // [MT-WEAVE]
+	// Serie, en orden: las llamadas [ini, fin) de `g` reproducidas en el primario de `buffer` (acciones aplicadas aqui), con // [MT-WEAVE]
+	// la purga de estado dinamico y las caches de emision invalidadas despues. Devuelve las llamadas reproducidas enteras. // [MT-WEAVE]
+	uint32_t WeaveReproduce(const WeaveGrabacion& g, uint32_t ini, uint32_t fin, CommandBuffer& buffer); // [MT-WEAVE]
+private: // [MT-WEAVE]
+	[[nodiscard]] bool WeaveAplica(const Mt::Aparte::Orden<WeaveVk>& o, vk::CommandBuffer vk_buffer); // [MT-WEAVE]
+	[[nodiscard]] TableImageSet* TableSetWeave(TablePair& pair); // [MT-WEAVE]
 	[[nodiscard]] TableImageSet* TableResolveSet(CommandBuffer& buffer, TablePair& pair, const TableVariant* variant,
 	                                             const NativeXprDrawState* draw_state, std::span<const uint32_t> words);
 	[[nodiscard]] bool           TableValidateSet(TableImageSet& set);

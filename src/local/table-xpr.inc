@@ -2143,6 +2143,7 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 RenderExecutor::TableImageSet* RenderExecutor::TableSet(CommandBuffer& buffer, TablePair& pair,
                                                         const TableVariant*       variant,
                                                         const NativeXprDrawState* draw_state) {
+	if (m_weave_grab != nullptr) return TableSetWeave(pair); // [MT-WEAVE] (int-weave2-b3: un worker no crea ni valida sets)
 	auto&       table = OwnTable();
 	const auto& words = table.words;
 	const auto  frame = m_context.FrameNumber();
@@ -3466,11 +3467,32 @@ bool RenderExecutor::TableTransit(const TableImageSet& set, vk::CommandBuffer vk
 	return true;
 }
 
-RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, TablePair& pair, TableVariant& variant,
-                                                      const NativeXprDrawState& draw_state,
-                                                      std::span<const uint64_t> commands, uint64_t index_base,
-                                                      uint64_t index_bytes, vk::IndexType index_type,
-                                                      const NativeXprDirectDraw* direct) {
+RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, TablePair& pair, TableVariant& variant, // [MT-WEAVE]
+                                                      const NativeXprDrawState& draw_state, std::span<const uint64_t> commands, // [MT-WEAVE]
+                                                      uint64_t index_base, uint64_t index_bytes, vk::IndexType index_type, // [MT-WEAVE]
+                                                      const NativeXprDirectDraw* direct) { // [MT-WEAVE]
+	return TableDrawT<Mt::TablaPol::Politica::Serie>(buffer, pair, variant, draw_state, commands, index_base, index_bytes, index_type, direct); // [MT-WEAVE]
+} // [MT-WEAVE]
+// (int-weave2-b3, docs §44) La misma draw de tabla para un worker del weave (Pol::worker): resuelve sin escribir en lo // [MT-WEAVE]
+// compartido (si falta algo, hueco con motivo en Mt::Aparte::g_huecos) y graba sus ordenes en m_weave_grab, una lista // [MT-WEAVE]
+// nuestra (no un secundario); lo que la serie hace en su primario (adjuntos y transito del set, BeginRendering, estado // [MT-WEAVE]
+// dinamico, barrera de escritura) va como ACCION en su sitio del orden, y la aplica la serie al reproducir (WeaveAplica). // [MT-WEAVE]
+// Con Serie todas las ramas `if constexpr (Pol::worker)` desaparecen: el cuerpo es el de antes. // [MT-WEAVE]
+// Adaptado de DevList1454/KytyPS5 (weave-base, GPL-2): weave-draw.inc (TableDraw<Weave::Worker>, grabacion aparte). // [MT-WEAVE]
+template <class Pol> // [MT-WEAVE]
+RenderExecutor::TableResult RenderExecutor::TableDrawT(CommandBuffer& buffer, TablePair& pair, TableVariant& variant, // [MT-WEAVE]
+                                                       const NativeXprDrawState& draw_state, std::span<const uint64_t> commands, // [MT-WEAVE]
+                                                       uint64_t index_base, uint64_t index_bytes, vk::IndexType index_type, // [MT-WEAVE]
+                                                       const NativeXprDirectDraw* direct) { // [MT-WEAVE]
+	if constexpr (Pol::worker) { // [MT-WEAVE] (modos que miden, verifican, capturan o especulan: la draw la hace la serie)
+		if (m_weave_grab == nullptr || Role() == 0) return Mt::Aparte::Nota(Mt::Aparte::HGrabacion), TableResult::Native; // [MT-WEAVE]
+		if (Spec::Current() != nullptr || LiveCensus::Mdraw::Active() || PortR::Verifying() || TrustedDepth::Mode() != 0 || // [MT-WEAVE]
+		    TrustedDepth::StatsOn() || Render1::Mode() == 2 || HwScene::Active() || PathTrace::Requested() || Techo::On() || // [MT-WEAVE]
+		    Repite::On() || MedirLotes::On() || PrepMt::g_mode || TejRepro::t_rec || TejRepro::t_note || // [MT-WEAVE]
+		    Render5Flags::Capturing() || Render5Flags::Wanted(Render5Flags::Ssr) || Render5Flags::Wanted(Render5Flags::Contact) || // [MT-WEAVE]
+		    Render5Flags::Wanted(Render5Flags::RtSun) || Render5Flags::Wanted(Render5Flags::ParticlesDebug) || FrameGen::Capturing()) // [MT-WEAVE]
+			return Mt::Aparte::Nota(Mt::Aparte::HModo), TableResult::Native; // [MT-WEAVE]
+	} // [MT-WEAVE]
 	// (indirect-tabla, KYTY_INDIRECT_TABLA) Un draw de argumentos en la GPU: no con lo que el camino normal hace aparte para ellos
 	// (malla: su rejilla sale de las cuentas; las particulas de la generacion de frames, la verificacion de port-r).
 	// ti1 (b0f72a96) rechazaba aqui el 100 %: miraba FrameGen::ParticleNativeWanted(), que es global (encendido con
@@ -3828,6 +3850,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			note_guest(held.buffer, held.buffer->Offset(address), address, size);
 			return {held.buffer, held.buffer->Offset(address)};
 		}
+		if constexpr (Pol::worker) return Mt::Aparte::Nota(Mt::Aparte::HIndices), std::pair<Buffer*, uint64_t> {nullptr, 0}; // [MT-WEAVE] (ObtainBuffer: de la serie)
 		held = {};
 		LiveCensus::Scope miss(LiveCensus::DrawPhase, 0x7ab1e, &held == &table.args ? 10 : 11);
 		prepare();
@@ -3858,6 +3881,9 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	bool                             writes = false;
 	// (Before the blocks, which it does not depend on (the slots TableEvaluate read): the entries TableGather asked
 	// for meanwhile arrive.)
+	if constexpr (Pol::worker) // [MT-WEAVE] (PrepareBda sube la tabla de paginas: de la serie)
+		if ((pair.programs[0] != nullptr && pair.programs[0]->table_plan.global_memory) || (pair.programs[1] != nullptr && pair.programs[1]->table_plan.global_memory)) // [MT-WEAVE]
+			return Mt::Aparte::Nota(Mt::Aparte::HBda), TableResult::Native; // [MT-WEAVE]
 	{
 		LiveCensus::StatScope stat_bda(0, 12); // (render3, KYTY_RENDER_STATS: the BDA preparation and its uploads)
 		MedirFases::Mark(MedirFases::PBda); // (medir-fases)
@@ -3881,6 +3907,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 					             upload.Copy(table.blocks[st].data(), table.blocks[st].size() * sizeof(uint32_t), 16);
 			blocks_made = true;
 		} else {
+			if constexpr (Pol::worker) { if (!(blocks_made = TableBlocksT<Pol>(pair, user_data, blocks, &writes))) Mt::Aparte::Nota(Mt::Aparte::HBloques); } else // [MT-WEAVE]
 			blocks_made = TableBlocks(pair, user_data, blocks, &writes);
 		}
 	}
@@ -4190,6 +4217,10 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		if (!own || set->transit_epoch != images_epoch || set->transit_state != &draw_state)
 			RenderDesglose::Add(RenderDesglose::NSitioTransit);
 	}
+	if constexpr (Pol::worker) { // [MT-WEAVE] (adjuntos y transito del set: la serie, en su sitio del orden)
+		if (!in_place) m_weave_grab->Acciona(Mt::Aparte::Accion::Transita, 0, reinterpret_cast<uint64_t>(set), &draw_state); // [MT-WEAVE]
+		in_place = true; // [MT-WEAVE]
+	} // [MT-WEAVE]
 	if (!in_place) {
 		// The same for the targets apart, as this draw state's last emission left them, and the set's images, as its
 		// last transit under this state did (the passes alternate materials: another set or state in between).
@@ -4215,6 +4246,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	const bool rd_on = Techo::On(); // (render-desglose, solo TECHO)
 	MedirFases::Mark(MedirFases::PBegin); // (medir-fases)
 	if (rd_on) RenderDesglose::Add(RenderDesglose::NDraws), RenderDesglose::Add(RenderDesglose::NBegin);
+	if constexpr (Pol::worker) m_weave_grab->Acciona(Mt::Aparte::Accion::Comienza, 0, 0, &draw_state); else // [MT-WEAVE]
 	{
 		RenderDesglose::Clock rd_clock(RenderDesglose::YBegin, rd_on);
 		m_context.GetCommandScheduler().BeginRendering(draw_state.rendering);
@@ -4223,6 +4255,16 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	    emit.state->dynamic_hash == draw_state.dynamic_hash &&
 	    std::memcmp(&emit.state->dynamic, &draw_state.dynamic, sizeof(draw_state.dynamic)) == 0)
 		emit.state = &draw_state;
+	if constexpr (Pol::worker) { // [MT-WEAVE] (con el same_command del worker: la serie graba lo mismo que el habria grabado)
+		if (!same_command || emit.state != &draw_state) { // [MT-WEAVE]
+			m_weave_grab->Acciona(Mt::Aparte::Accion::Dinamico, same_command ? 1 : 0, 0, &draw_state); // [MT-WEAVE]
+			// (lo que NativeXprEmitDynamic deja en SU cache, sin grabar: lo grabado lo hara la serie con este mismo same_command) // [MT-WEAVE]
+			const bool diff = same_command && emit.dynamic_held; // [MT-WEAVE]
+			emit.dynamic = draw_state.resolved, emit.dynamic_held = true; // [MT-WEAVE]
+			if (draw_state.dynamic.feedback_enabled) emit.feedback = draw_state.dynamic.feedback_aspects, emit.feedback_held = true; // [MT-WEAVE]
+			else if (!diff) emit.feedback_held = false; // [MT-WEAVE]
+		} // [MT-WEAVE]
+	} else // [MT-WEAVE]
 	if (!same_command || emit.state != &draw_state) {
 		if (rd_on) RenderDesglose::Add(RenderDesglose::NDynamic);
 		RenderDesglose::Clock rd_clock(RenderDesglose::YDynamic, rd_on);
@@ -4329,8 +4371,10 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	if (rd_on && (!same_command || emit.pipeline != &pipeline)) RenderDesglose::Add(RenderDesglose::NPipe);
 	if (rd_on && (!same_command || emit.pipeline != &pipeline || table.last_set != set)) RenderDesglose::Add(RenderDesglose::NSet);
 	if (!same_command || emit.pipeline != &pipeline)
+		if constexpr (Pol::worker) m_weave_grab->bindPipeline(vk::PipelineBindPoint::eGraphics, BindPipelineHandle(pipeline)); else // [MT-WEAVE]
 		vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, BindPipelineHandle(pipeline));
 	if (!same_command || emit.pipeline != &pipeline || table.last_set != set)
+		if constexpr (Pol::worker) m_weave_grab->bindDescriptorSets(vk::PipelineBindPoint::eGraphics, pipeline.pipeline_layout, 0, 1, &set->set, 0, nullptr); else // [MT-WEAVE]
 		vk_buffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, pipeline.pipeline_layout, 0, 1, &set->set, 0,
 		                             nullptr);
 	// Each stage's user data and the pixel stage's LOD statistics words, where its push data starts.
@@ -4356,14 +4400,17 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			RenderDesglose::NotePush(reinterpret_cast<uint64_t>(static_cast<VkCommandBuffer>(vk_buffer)),
 			                         reinterpret_cast<uint64_t>(static_cast<VkPipelineLayout>(pipeline.pipeline_layout)),
 			                         push_data.dwords.data(), push_dwords * sizeof(uint32_t));
+		if constexpr (Pol::worker) m_weave_grab->pushConstants(pipeline.pipeline_layout, vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0, push_dwords * sizeof(uint32_t), push_data.dwords.data()); else // [MT-WEAVE]
 		vk_buffer.pushConstants(pipeline.pipeline_layout,
 		                        vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0,
 		                        push_dwords * sizeof(uint32_t), push_data.dwords.data());
 	}
 	if (rd_on && (rebind_index || !same_index)) RenderDesglose::Add(RenderDesglose::NIndex);
 	if (rebind_index) {
+		if constexpr (Pol::worker) m_weave_grab->bindIndexBuffer(emit.index_handle, emit.index_offset, index_type); else // [MT-WEAVE]
 		vk_buffer.bindIndexBuffer(emit.index_handle, emit.index_offset, index_type);
 	} else if (!same_index) {
+		if constexpr (Pol::worker) m_weave_grab->bindIndexBuffer(indices.first->Handle(), indices.second, index_type); else // [MT-WEAVE]
 		vk_buffer.bindIndexBuffer(indices.first->Handle(), indices.second, index_type);
 		emit.index_handle = indices.first->Handle(), emit.index_offset = indices.second;
 	}
@@ -4389,16 +4436,20 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		                                                                            : index_offset;
 		const uint32_t first_instance = variant.fetch_embedded ? word(vertex.info.instance_offset_sgpr) : 0u;
 		if (indexed)
+			if constexpr (Pol::worker) m_weave_grab->drawIndexed(direct->index_count, direct->instance_count, 0, static_cast<int32_t>(vertex_offset), first_instance); else // [MT-WEAVE]
 			vk_buffer.drawIndexed(direct->index_count, direct->instance_count, 0, static_cast<int32_t>(vertex_offset),
 			                      first_instance);
 		else if (direct->indirect_args != 0) // (indirect-tabla: cuentas, primer vertice y primera instancia de la GPU)
+			if constexpr (Pol::worker) m_weave_grab->drawIndirect(indirect_args.first->Handle(), indirect_args.second, 1, static_cast<uint32_t>(sizeof(vk::DrawIndirectCommand))); else // [MT-WEAVE]
 			vk_buffer.drawIndirect(indirect_args.first->Handle(), indirect_args.second, 1,
 			                       static_cast<uint32_t>(sizeof(vk::DrawIndirectCommand)));
 		else
+			if constexpr (Pol::worker) m_weave_grab->draw(direct->index_count, direct->instance_count, vertex_offset, first_instance); else // [MT-WEAVE]
 			vk_buffer.draw(direct->index_count, direct->instance_count, vertex_offset, first_instance);
 	}
 	for (uint32_t group = 0, first_command = 0; group < groups; first_command += group_sizes[group], ++group) {
 		if (hwrt_capture) push_cursor(hwrt_cursors[group]);
+		if constexpr (Pol::worker) m_weave_grab->drawIndexedIndirect(arguments[group].first->Handle(), arguments[group].second, group_sizes[group], static_cast<uint32_t>(stride)); else // [MT-WEAVE]
 		vk_buffer.drawIndexedIndirect(arguments[group].first->Handle(), arguments[group].second, group_sizes[group],
 		                              static_cast<uint32_t>(stride));
 	}
@@ -4412,6 +4463,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		FrameGen::NoteOtherPathDraw(draw_state.targets[0].requested.data.address, 0, false, 1);
 	if (Render5Flags::Capturing()) FrameGen::AfterDraw(buffer); // (frame generation's HUD-less image)
 	// As the normal path's: shaders that write buffers end the rendering, and a barrier orders their writes.
+	if constexpr (Pol::worker) { if (writes) m_weave_grab->Acciona(Mt::Aparte::Accion::Barrera); } else // [MT-WEAVE]
 	if (writes) {
 		const CensoNativo::SBarrera censo_barrera; // (censo-nativo: barreras en las cascadas de sombra)
 		m_context.GetCommandScheduler().EndRendering();
@@ -5544,3 +5596,115 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 	RnFases::Tabla();
 	return true;
 }
+// ---- (int-weave2-b3, docs §44) [MT-WEAVE] ----
+// Adaptado de DevList1454/KytyPS5 (weave-base, GPL-2): weave-draw.inc (el set del worker: lo que ya probo el hilo GPU), // [MT-WEAVE]
+// weave-recording.inc / weave-recording-api.inc (la reproduccion de una parte en el flujo del hilo GPU y // [MT-WEAVE]
+// ResyncAfterSecondary, aqui mt/purgaDinamico.h). // [MT-WEAVE]
+template RenderExecutor::TableResult RenderExecutor::TableDrawT<Mt::TablaPol::Politica::Worker>( // [MT-WEAVE]
+    CommandBuffer&, TablePair&, TableVariant&, const NativeXprDrawState&, std::span<const uint64_t>, uint64_t, uint64_t, // [MT-WEAVE]
+    vk::IndexType, const NativeXprDirectDraw*); // [MT-WEAVE]
+// El set de un worker: solo uno que ya existe (pair.sets, bajo el CatalogRead del llamador, como TableTry con Role != 0), no // [MT-WEAVE]
+// rechazado, con la tabla BDA de ahora y probado por la serie en ESTE fotograma sin registros desde entonces (la prueba del // [MT-WEAVE]
+// executor principal, como la ruta Huecos::Set de TableValidateSet). Si no: hueco (la serie lo crea o lo valida en su sitio). // [MT-WEAVE]
+RenderExecutor::TableImageSet* RenderExecutor::TableSetWeave(TablePair& pair) { // [MT-WEAVE]
+	const auto& words = OwnTable().words; // [MT-WEAVE]
+	auto*       set   = pair.last_set[Role()]; // [MT-WEAVE]
+	if (set == nullptr || set->words != words) { // [MT-WEAVE]
+		const auto found = pair.sets.find(XXH3_64bits(words.data(), words.size() * sizeof(uint32_t))); // [MT-WEAVE]
+		set              = found != pair.sets.end() && found->second->words == words ? found->second.get() : nullptr; // [MT-WEAVE]
+		if (set == nullptr) return Mt::Aparte::Nota(Mt::Aparte::HSet), nullptr; // [MT-WEAVE]
+		pair.last_set[Role()] = set; // [MT-WEAVE] (la ranura de su rol)
+	} // [MT-WEAVE]
+	const auto frame = m_context.FrameNumber(); // [MT-WEAVE]
+	if (set->refused || set->bda_generation != BufferCache::BdaTableGeneration() || // [MT-WEAVE]
+	    std::atomic_ref<uint64_t>(set->validated_frame[0]).load(std::memory_order_acquire) != frame || // [MT-WEAVE]
+	    std::atomic_ref<uint64_t>(set->resolution_epoch[0]).load(std::memory_order_acquire) != m_context.GetTextureCache().ResolutionEpoch()) // [MT-WEAVE]
+		return Mt::Aparte::Nota(Mt::Aparte::HSet), nullptr; // [MT-WEAVE]
+	if (set->used_frame.load(std::memory_order_relaxed) != frame) set->used_frame.store(frame, std::memory_order_relaxed); // [MT-WEAVE]
+	return set; // [MT-WEAVE]
+} // [MT-WEAVE]
+RenderExecutor::TableResult RenderExecutor::TableDrawWeave(CommandBuffer& buffer, TablePair& pair, TableVariant& variant, // [MT-WEAVE]
+                                                           const NativeXprDrawState& draw_state, std::span<const uint64_t> commands, // [MT-WEAVE]
+                                                           uint64_t index_base, uint64_t index_bytes, vk::IndexType index_type, // [MT-WEAVE]
+                                                           const NativeXprDirectDraw* direct) { // [MT-WEAVE]
+	if (m_weave_grab == nullptr) return Mt::Aparte::Nota(Mt::Aparte::HGrabacion), TableResult::Native; // [MT-WEAVE]
+	const auto r = TableDrawT<Mt::TablaPol::Politica::Worker>(buffer, pair, variant, draw_state, commands, index_base, index_bytes, // [MT-WEAVE]
+	                                                          index_type, direct); // [MT-WEAVE]
+	if (r == TableResult::Drawn && !m_weave_grab->Fallo()) m_weave_grab->Parte(); // [MT-WEAVE]
+	else { // [MT-WEAVE] (hueco: nada de esta llamada queda grabado; su cache de emision ya no es la del flujo)
+		if (m_weave_grab->Fallo()) Mt::Aparte::Nota(Mt::Aparte::HGrabacion); // [MT-WEAVE]
+		m_weave_grab->Deshaz(); // [MT-WEAVE]
+		WeaveEmpiezaTramo(buffer); // [MT-WEAVE]
+	} // [MT-WEAVE]
+	return r == TableResult::Drawn ? r : TableResult::Native; // [MT-WEAVE]
+} // [MT-WEAVE]
+void RenderExecutor::WeaveEmpiezaTramo(CommandBuffer& buffer) { // [MT-WEAVE]
+	buffer.InvalidateGraphicsState(); // [MT-WEAVE] (GraphicsGeneration: same_command false en su draw siguiente)
+	m_native_xpr->emit = {}; // [MT-WEAVE]
+	auto& table = OwnTable(); // [MT-WEAVE]
+	table.last_pair = nullptr, table.last_state = nullptr, table.last_set = nullptr; // [MT-WEAVE]
+} // [MT-WEAVE]
+// La accion del worker en su sitio del orden, como la serie la hace en TableDraw (misma rama, con SUS epocas de ahora). // [MT-WEAVE]
+bool RenderExecutor::WeaveAplica(const Mt::Aparte::Orden<WeaveVk>& o, vk::CommandBuffer vk_buffer) { // [MT-WEAVE]
+	using A         = Mt::Aparte::Accion; // [MT-WEAVE]
+	const auto* ds  = static_cast<const NativeXprDrawState*>(o.dato); // [MT-WEAVE]
+	switch (o.acc) { // [MT-WEAVE]
+	case A::Transita: { // [MT-WEAVE]
+		auto&      texture_cache = m_context.GetTextureCache(); // [MT-WEAVE]
+		auto*      set           = reinterpret_cast<TableImageSet*>(o.y); // [MT-WEAVE]
+		const auto images_epoch  = texture_cache.ImagesEpoch(); // [MT-WEAVE]
+		if (ds->emitted_epoch != images_epoch && !NativeXprEmitTargets(*ds, vk_buffer)) return false; // [MT-WEAVE]
+		if ((set->transit_epoch != images_epoch || set->transit_state != ds) && !TableTransit(*set, vk_buffer, ds)) return false; // [MT-WEAVE]
+		ds->emitted_epoch = set->transit_epoch = texture_cache.ImagesEpoch(); // [MT-WEAVE]
+		set->transit_state = ds; // [MT-WEAVE]
+		return true; // [MT-WEAVE]
+	} // [MT-WEAVE]
+	case A::Comienza: m_context.GetCommandScheduler().BeginRendering(ds->rendering); return true; // [MT-WEAVE]
+	case A::Dinamico: NativeXprEmitDynamic(*m_native_xpr, vk_buffer, *ds, o.x != 0); return true; // [MT-WEAVE]
+	case A::Barrera: { // [MT-WEAVE]
+		const CensoNativo::SBarrera censo_barrera; // [MT-WEAVE]
+		m_context.GetCommandScheduler().EndRendering(); // [MT-WEAVE]
+		ShaderWriteBarrier(vk_buffer, vk::PipelineStageFlagBits::eVertexShader | vk::PipelineStageFlagBits::eFragmentShader); // [MT-WEAVE]
+		return true; // [MT-WEAVE]
+	} // [MT-WEAVE]
+	default: return false; // [MT-WEAVE] (una accion que esta serie no sabe aplicar: se para ahi)
+	} // [MT-WEAVE]
+} // [MT-WEAVE]
+namespace { // [MT-WEAVE]
+struct WeavePurgaVk { // [MT-WEAVE] (mt/purgaDinamico.h sobre el primario: cada estado dinamico dos veces, A y B)
+	vk::CommandBuffer c; // [MT-WEAVE]
+	void Viewport(float f) const { const vk::Viewport v {0.0f, 0.0f, 1.0f + f, 1.0f + f, 0.0f, 1.0f}; c.setViewportWithCount(1, &v); } // [MT-WEAVE]
+	void Scissor(int32_t k) const { const vk::Rect2D r {{0, 0}, {1u + static_cast<uint32_t>(k), 1u + static_cast<uint32_t>(k)}}; c.setScissorWithCount(1, &r); } // [MT-WEAVE]
+	void LineWidth(float w) const { c.setLineWidth(w); } // [MT-WEAVE]
+	void BlendConstants(float f) const { const float b[4] {f, f, f, f}; c.setBlendConstants(b); } // [MT-WEAVE]
+	void DepthTest(bool b) const { c.setDepthTestEnable(b); } // [MT-WEAVE]
+	void DepthWrite(bool b) const { c.setDepthWriteEnable(b); } // [MT-WEAVE]
+	void DepthCompare(uint32_t o) const { c.setDepthCompareOp(static_cast<vk::CompareOp>(o)); } // [MT-WEAVE]
+	void DepthBiasEnable(bool b) const { c.setDepthBiasEnable(b); } // [MT-WEAVE]
+	void DepthBias(float f) const { c.setDepthBias(f, 0.0f, f); } // [MT-WEAVE]
+	void StencilCompareMask(uint32_t m) const { c.setStencilCompareMask(vk::StencilFaceFlagBits::eFrontAndBack, m); } // [MT-WEAVE]
+	void StencilWriteMask(uint32_t m) const { c.setStencilWriteMask(vk::StencilFaceFlagBits::eFrontAndBack, m); } // [MT-WEAVE]
+	void StencilReference(uint32_t m) const { c.setStencilReference(vk::StencilFaceFlagBits::eFrontAndBack, m); } // [MT-WEAVE]
+	void ColorWrite(uint32_t n, bool b) const { // [MT-WEAVE]
+#if !defined(__APPLE__) // [MT-WEAVE]
+		const vk::Bool32 v[8] {b, b, b, b, b, b, b, b}; // [MT-WEAVE]
+		c.setColorWriteEnableEXT(n, v); // [MT-WEAVE]
+#else // [MT-WEAVE]
+		(void)n, (void)b; // [MT-WEAVE]
+#endif // [MT-WEAVE]
+	} // [MT-WEAVE]
+}; // [MT-WEAVE]
+} // namespace [MT-WEAVE]
+uint32_t RenderExecutor::WeaveReproduce(const WeaveGrabacion& g, uint32_t ini, uint32_t fin, CommandBuffer& buffer) { // [MT-WEAVE]
+	if (buffer.IsInvalid() || ini >= fin) return 0; // [MT-WEAVE]
+	vk::CommandBuffer vk_buffer = buffer.Handle(); // [MT-WEAVE]
+	const auto purga = [&](vk::CommandBuffer& c) { // [MT-WEAVE]
+		const WeavePurgaVk p {c}; // [MT-WEAVE]
+		Mt::PurgaDinamico::Purga(p, 8u); // [MT-WEAVE]
+		buffer.InvalidateGraphicsState(); // [MT-WEAVE] (caches de emision de la serie: la draw siguiente liga todo otra vez)
+		m_native_xpr->emit = {}; // [MT-WEAVE]
+		auto& table = OwnTable(); // [MT-WEAVE]
+		table.last_pair = nullptr, table.last_state = nullptr, table.last_set = nullptr; // [MT-WEAVE]
+	}; // [MT-WEAVE]
+	return g.Reproduce(ini, fin, vk_buffer, [&](const Mt::Aparte::Orden<WeaveVk>& o) { return WeaveAplica(o, vk_buffer); }, purga); // [MT-WEAVE]
+} // [MT-WEAVE]

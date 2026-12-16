@@ -19,6 +19,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 #include <vector>
 
 namespace Libs::Graphics::Mt::Aparte {
@@ -41,7 +42,9 @@ enum class Accion : uint16_t {
 	Adjuntos,     // AcquireRenderTargets / BeginRendering de la draw (dato = su NativeXprDrawState)
 	Barrera,      // ShaderWriteBarrier tras una draw que escribe (EndRendering + barrera)
 	Emitido,      // la serie apunta lo que emitio la ultima draw de la parte (cache.emit / table.last_*)
-	Dinamico,     // estado dinamico de la draw (NativeXprEmitDynamic): lo graba la serie con TODO (sin su `held`)
+	Dinamico,     // estado dinamico de la draw (NativeXprEmitDynamic con el `same_command` del worker, x)
+	Transita,     // NativeXprEmitTargets + TableTransit cuando no esta "en su sitio" (dato = draw state, y = set)
+	Comienza,     // BeginRendering(draw_state.rendering) (dato = draw state)
 	Otra,
 };
 
@@ -135,6 +138,16 @@ public:
 	}
 	// Fin de la llamada (draw de la tabla) numero `llamada` del tramo: las ordenes hasta aqui son suyas.
 	void Parte() { m_partes.push_back(static_cast<uint32_t>(m_o.size())); }
+	// La llamada en curso fue hueco: sus ordenes fuera (las grabadas desde la ultima Parte).
+	void Deshaz() {
+		const uint32_t fin = m_partes.empty() ? 0 : m_partes.back();
+		uint32_t       push = static_cast<uint32_t>(m_datos.size());
+		for (uint32_t k = fin; k < m_o.size(); ++k)
+			if (m_o[k].op == Op::Push && m_o[k].push < push) push = m_o[k].push;
+		m_o.resize(fin), m_datos.resize(push);
+		m_fallo = false;
+	}
+	[[nodiscard]] uint32_t Llamadas() const noexcept { return static_cast<uint32_t>(m_partes.size()); }
 	// Publica (release) las llamadas cerradas: la serie puede tomar partes que acaben en ellas. Las ordenes van en vectores
 	// que crecen: el worker publica UNA vez, al acabar de grabar el tramo (despues no escribe mas en esta grabacion).
 	void Publica() { m_cerradas.store(static_cast<uint32_t>(m_partes.size()), std::memory_order_release); }
@@ -147,12 +160,16 @@ public:
 		m_tomado = fin;
 		return true;
 	}
-	// Reproduce las ordenes de las llamadas [ini, fin) en `c` (el primario) en orden; las acciones, con `ap(orden)`.
-	// Despues: `purga(c)` (estado dinamico, mt/purgaDinamico.h). Devuelve ordenes reproducidas.
+	// Reproduce las ordenes de las llamadas [ini, fin) en `c` (el primario) en orden; las acciones, con `ap(orden)`
+	// (bool o void; false = la accion no se pudo aplicar: se para al acabar la llamada ANTERIOR a esa -lo ya grabado de
+	// la llamada que fallo queda ligado, sin draw, y lo tapa la purga-). Despues, siempre: `purga(c)` (estado dinamico,
+	// mt/purgaDinamico.h, y caches de emision de la serie invalidadas). Devuelve las llamadas reproducidas enteras.
 	template <class C, class Ap, class Pu>
 	uint32_t Reproduce(uint32_t ini, uint32_t fin, C& c, Ap&& ap, Pu&& purga) const {
 		const uint32_t o0 = ini == 0 ? 0 : m_partes[ini - 1], o1 = m_partes[fin - 1];
+		uint32_t       llamada = ini;
 		for (uint32_t k = o0; k < o1; ++k) {
+			while (llamada < fin && k >= m_partes[llamada]) ++llamada;
 			const O& o = m_o[k];
 			switch (o.op) {
 			case Op::Pipeline: c.bindPipeline(o.punto, o.pipeline); break;
@@ -163,11 +180,19 @@ public:
 			case Op::DrawIndexed: c.drawIndexed(o.a, o.b, o.c, o.e, o.d); break;
 			case Op::DrawIndirect: c.drawIndirect(o.buffer, o.x, o.a, o.b); break;
 			case Op::DrawIndexedIndirect: c.drawIndexedIndirect(o.buffer, o.x, o.a, o.b); break;
-			case Op::Accion: ap(o); break;
+			case Op::Accion:
+				if constexpr (std::is_same_v<decltype(ap(o)), bool>) {
+					if (!ap(o)) {
+						purga(c);
+						return llamada - ini;
+					}
+				} else
+					ap(o);
+				break;
 			}
 		}
 		purga(c);
-		return o1 - o0;
+		return fin - ini;
 	}
 	[[nodiscard]] const O& operator[](uint32_t k) const noexcept { return m_o[k]; }
 	// (simulacion: controles) acceso de escritura a las ordenes ya grabadas.
@@ -196,14 +221,15 @@ enum Hueco : uint32_t {
 	HPipeline,   // pipeline aun no creada (la crea la serie)
 	HAdjuntos,   // la pasada de render cambia (AcquireRenderTargets/BeginRendering es de la serie: Accion)
 	HEscribe,    // la draw escribe (barrera y fin de pasada: de la serie)
-	HGrabacion,  // la grabacion fallo (orden no grabable)
+	HGrabacion,  // la grabacion fallo (orden no grabable) o el executor no es un worker
+	HBda,        // la draw lee memoria global: PrepareBda (tabla de paginas) es de la serie
 	NumHuecos
 };
 inline std::atomic<uint64_t> g_huecos[NumHuecos] {};
 inline void Nota(Hueco h) noexcept { g_huecos[h].fetch_add(1, std::memory_order_relaxed); }
 inline const char* Nombre(uint32_t h) {
 	static const char* n[] = {"ninguno", "modo de medida", "evaluacion compartida", "set", "bloques", "indices/argumentos",
-	                          "pipeline", "adjuntos", "escribe", "grabacion"};
+	                          "pipeline", "adjuntos", "escribe", "grabacion", "tabla BDA"};
 	return h < NumHuecos ? n[h] : "?";
 }
 
