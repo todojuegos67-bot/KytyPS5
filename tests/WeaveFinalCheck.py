@@ -61,6 +61,9 @@ if '--huellas' in sys.argv:
     for k, v in sorted(huellas.items()): print(f"    '{k}': '{v}',")
     sys.exit(0)
 HUELLAS = {
+    # (int-traslado-worker, bufferes) sello por pagina tambien con KYTY_WEAVE=1: solo lineas [MT-WEAVE] y comentarios.
+    'src/local/mh-gen-pagina.h': 'e3b0c44298fc1c14',
+    'src/local/mh-gen-pagina.h:quitadas': 'e3b0c44298fc1c14',
     'CMakeLists.txt': 'bfbb72da0e384b34',
     'CMakeLists.txt:quitadas': 'e3b0c44298fc1c14',
     'src/graphics/guest_gpu/command_processor/commandProcessor.h': '8c0991aae7350bed',

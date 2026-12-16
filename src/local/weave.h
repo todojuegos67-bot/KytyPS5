@@ -235,6 +235,12 @@ enum class Miss : uint8_t { Packet, Pair, Shaders, Variant, State, Targets, Tabl
 inline constexpr uint32_t MissKinds = 12;
 inline std::atomic<uint64_t> g_holes_by_miss[MissKinds] {};
 inline std::atomic<uint64_t> g_turn_ns {0}, g_turn_calls {0}, g_spoiled {0};
+// (int-traslado-worker, bufferes) Por que TableBlocksT<Weave::Worker> no resolvio un V# (cada `return false` de la rama
+// del worker; lo que queda de "bufferes" sin ninguno de estos es un fallo DESPUES de los bufferes con el motivo por defecto).
+enum class BufWhy : uint8_t { Especializado, Escrito, Imagen, LecturaVuelta, Alineado, Sucio, GrandeCpu, SinBufer, Losa, IndicesArgs, Count };
+inline constexpr uint32_t BufWhyKinds = static_cast<uint32_t>(BufWhy::Count);
+inline std::atomic<uint64_t> g_buf_why[BufWhyKinds] {};
+inline std::atomic<uint64_t> g_buf_formateados {0}, g_buf_indice_solo {0}, g_buf_sin_epoca {0}; // (tomados por cada via nueva)
 
 // --- Threads, the feed and the parcels (weave.cpp) ---
 

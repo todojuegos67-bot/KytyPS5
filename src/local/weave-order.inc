@@ -430,6 +430,27 @@ static void WeaveLiveLine() {
 	            (unsigned long long)miss[4], (unsigned long long)miss[5], (unsigned long long)miss[6], (unsigned long long)miss[7],
 	            (unsigned long long)miss[8], (unsigned long long)miss[9], (unsigned long long)miss[10], (unsigned long long)miss[11],
 	            (unsigned long long)spoiled, static_cast<double>(dns) / 1e6 / secs, (unsigned long long)dcalls);
+	// (int-traslado-worker, bufferes) El desglose de "bufferes": cada `return false` de TableBlocksT<Weave::Worker> por
+	// motivo; "despues" = huecos con el motivo por defecto (Miss::Buffers, puesto al entrar) que fallaron tras los bufferes.
+	static uint64_t prev_why[Weave::BufWhyKinds] {}, prev_fmt = 0, prev_idx = 0, prev_e0 = 0;
+	uint64_t        why[Weave::BufWhyKinds] {}, why_sum = 0;
+	for (uint32_t i = 0; i < Weave::BufWhyKinds; ++i) {
+		const uint64_t v = Weave::g_buf_why[i].load(std::memory_order_relaxed);
+		why[i] = v - prev_why[i], prev_why[i] = v, why_sum += why[i];
+	}
+	const uint64_t fmt = Weave::g_buf_formateados.load(std::memory_order_relaxed),
+	               idx = Weave::g_buf_indice_solo.load(std::memory_order_relaxed),
+	               e0  = Weave::g_buf_sin_epoca.load(std::memory_order_relaxed);
+	const uint64_t buf_holes = miss[static_cast<uint32_t>(Weave::Miss::Buffers)];
+	std::printf("[weave-buf] huecos bufferes %llu: especializado %llu escrito %llu imagen %llu lectura-vuelta %llu alineado "
+	            "%llu sucio %llu grande-cpu %llu sin-bufer %llu losa %llu indices/args %llu despues %llu | tomados: con formato %llu, por indice "
+	            "sin sello %llu, epoca 0 al turno %llu\n",
+	            (unsigned long long)buf_holes, (unsigned long long)why[0], (unsigned long long)why[1],
+	            (unsigned long long)why[2], (unsigned long long)why[3], (unsigned long long)why[4], (unsigned long long)why[5],
+	            (unsigned long long)why[6], (unsigned long long)why[7], (unsigned long long)why[8], (unsigned long long)why[9],
+	            (unsigned long long)(buf_holes > why_sum ? buf_holes - why_sum : 0), (unsigned long long)(fmt - prev_fmt),
+	            (unsigned long long)(idx - prev_idx), (unsigned long long)(e0 - prev_e0));
+	prev_fmt = fmt, prev_idx = idx, prev_e0 = e0;
 	std::fflush(stdout);
 }
 

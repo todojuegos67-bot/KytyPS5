@@ -712,6 +712,60 @@ static TimeResult Simulate(const TimeModel& m, uint32_t frames) {
 	return {gpu / frames, 100.0 * double(in_workers) / double(std::max<uint64_t>(draws, 1)), waited / frames};
 }
 
+
+// ---- (int-traslado-worker, bufferes) Modelo de los V# de TableBlocksT<Weave::Worker> ----
+// Reproduce las decisiones de la rama del worker (table-xpr.inc) ANTES (9a10226eb) y AHORA, y la prueba del turno
+// (weave-turn.inc: un rango con cpu_epoch 0 no se mira; uno con otra epoca y paginas sucias se recopia/sube/corta).
+// Proporcion: calibrada para que la regla de ANTES de el 93 % de draws con hueco de bufferes (log 20261216-211700-831:
+// bufferes 1 666 000 de 1 800 000 huecos, casi todas las draws hueco). El reparto por motivo NO esta en ese log (la
+// linea [weave-buf] lo dara): es SUPUESTO, por V#: con formato 35 %, epoca 0 (proteccion en cola) 10 %, pagina sin sello
+// del render 34 %, sucio por la CPU > 16 KiB 1 %, sucio <= 16 KiB 10 % (copia a la losa), imagen que empieza en un V# con
+// formato 0,5 %; la CPU escribe el rango entre el worker y el turno con prob. 5 %.
+// Controles (tienen que dar FALLO): SIM_BUF_CONTROL=1 la epoca 0 se anota 0 (el turno no la mira); =2 el indice sin
+// sello sin probar antes el rango con el tracker; =3 un V# con formato sin mirar si empieza una imagen.
+struct BufRes { uint64_t draws = 0, hole_old = 0, hole_new = 0, stale = 0, cut_turn = 0; };
+static BufRes ModeloBuferes(uint64_t draws, uint64_t seed, int control) {
+	std::mt19937_64                        rng(seed);
+	std::uniform_real_distribution<double> u(0, 1);
+	BufRes                                 r;
+	for (uint64_t d = 0; d < draws; ++d) {
+		++r.draws;
+		bool old_hole = false, new_hole = false, stale = false, cut = false;
+		for (int v = 0; v < 3; ++v) {
+			const bool formatted = u(rng) < 0.35, epoch0 = u(rng) < 0.10, unstamped = u(rng) < 0.34;
+			const bool dirty_big = u(rng) < 0.01, dirty_small = !dirty_big && u(rng) < 0.10;
+			const bool image     = formatted && u(rng) < 0.005;
+			const bool written_after = u(rng) < 0.05; // la CPU escribe antes del turno
+			// ANTES: con formato, epoca 0, sin sello o sucio grande: hueco (la copia pequena ya iba a la losa)
+			if (!dirty_small && (formatted || epoch0 || unstamped || dirty_big)) old_hole = true;
+			// AHORA
+			if (dirty_small) continue; // copia en la losa: lee sus bytes, no los del bufer
+			if (formatted && image && control != 3) { new_hole = true; continue; }
+			const bool range_clean = !dirty_big || control == 2;
+			if (!range_clean) { new_hole = true; continue; }
+			// tomado (con sello o por el indice solo); epoca anotada
+			const bool noted_zero = epoch0 && control == 1;
+			if (formatted && image) stale = true; // (control 3) bytes de la imagen sin sincronizar
+			// (control 2) sucio YA al tomarlo: la epoca anotada es la de ahora, el turno la ve igual y no lo mira
+			if (dirty_big) {
+				if (epoch0 && !noted_zero) cut = true; // anotada sin probar: el turno mira las paginas
+				else stale = true;
+				continue;
+			}
+			const bool truly_dirty = written_after; // escrito entre el worker y el turno: otra epoca
+			if (truly_dirty) {
+				if (noted_zero) stale = true; // el turno no lo mira
+				else cut = true;              // el turno ve otra epoca y paginas sucias: recopia, sube o corta
+			}
+		}
+		r.hole_old += old_hole;
+		if (new_hole) ++r.hole_new;
+		else if (stale) ++r.stale;
+		else if (cut) ++r.cut_turn;
+	}
+	return r;
+}
+
 int main(int argc, char** argv) {
 	const uint32_t frames = argc > 1 ? uint32_t(std::atoi(argv[1])) : 20;
 	g_control             = argc > 2 ? std::atoi(argv[2]) : 0;
@@ -721,6 +775,22 @@ int main(int argc, char** argv) {
 	Shape shape;
 	Generate(frames, seed, shape);
 
+	if (std::getenv("SIM_BUFERES") != nullptr) { // (int-traslado-worker, bufferes) solo el modelo de los V#
+		const int    control = std::getenv("SIM_BUF_CONTROL") ? std::atoi(std::getenv("SIM_BUF_CONTROL")) : 0;
+		const auto   b       = ModeloBuferes(uint64_t(frames) * 1000000ull, seed, control);
+		const double n       = double(b.draws);
+		// Los demas huecos del log, en draws: variante ~4,6 %, paquete ~1,7 %, set ~0,6 %, destinos+memoria ~0,05 %.
+		const double other = 0.046 + 0.017 + 0.006 + 0.0005;
+		const double made  = (1.0 - double(b.hole_new) / n) * (1.0 - other);
+		const double made_min = made - double(b.cut_turn) / n; // (si todo lo que el turno prueba se cortara)
+		std::printf("BUFERES (control %d): %llu draws | hueco de bufferes ANTES %.1f %% AHORA %.2f %% | probadas en el turno "
+		            "(recopia/subida/corte) %.2f %% | leidas con bytes viejos %llu | empalmables esperadas %.1f-%.1f %%\n",
+		            control, (unsigned long long)b.draws, 100.0 * b.hole_old / n, 100.0 * b.hole_new / n, 100.0 * b.cut_turn / n,
+		            (unsigned long long)b.stale, 100.0 * made_min, 100.0 * made);
+		const bool bad = b.stale != 0;
+		std::printf("%s\n", bad ? "RESULTADO: FALLO DETECTADO" : "RESULTADO: OK");
+		return bad ? 1 : 0;
+	}
 	if (std::getenv("SIM_SOLO_MODELO") != nullptr) {
 		TimeModel tm;
 		if (const char* v = std::getenv("SIM_TURN_US")) tm.turn_us = std::atof(v);

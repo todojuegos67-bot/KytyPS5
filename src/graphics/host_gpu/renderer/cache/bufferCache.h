@@ -140,6 +140,10 @@ public:
 		uint64_t   copia_off = 0; // [MT-EJECUTA]
 	};
 	[[nodiscard]] bool LookupBufferMh(uint64_t vaddr, uint64_t size, MhHit& hit);
+	// [MT-WEAVE] (int-traslado-worker) Como LookupBufferMh sin los sellos §13: solo el indice (bufer vivo que contiene el
+	// rango, sin lectura de vuelta pendiente). Para quien YA probo el rango limpio con el tracker (TableRangeClean), como
+	// el FindLiveBuffer del fork; el turno vuelve a probar la epoca y el registro antes de empalmar.
+	[[nodiscard]] bool LookupBufferMhIndice(uint64_t vaddr, uint64_t size, MhHit& hit); // [MT-WEAVE]
 	[[nodiscard]] bool MhEpocaPaginaMt(uint64_t vaddr, uint64_t& e) const { return m_memory_tracker.MhRegionEpoch(vaddr, e); } // (int-cachet, cualquier hilo) [MT-EJECUTA]
 	[[nodiscard]] bool CopiaGpuModificada(uint64_t vaddr, uint64_t size) { return m_memory_tracker.IsRegionGpuModified(vaddr, size); } // (int-cachet, render) [MT-EJECUTA]
 	[[nodiscard]] uint32_t DiagnosticaFalloMh(uint64_t vaddr, uint64_t size); // (int-cachet, T, tras un fallo: Mt::CortesDetalle::Buf) [MT-EJECUTA]

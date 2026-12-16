@@ -8,7 +8,7 @@
 // para las paginas del cambio; un cambio sin rango conocido mueve `todo` (todas). El valor de un rango es
 // todo * 2^40 + suma de las generaciones de sus paginas: monotono y estrictamente creciente con cualquier cambio de una de
 // ellas, asi que "valor igual" == "ninguna de esas paginas cambio" (lo mismo que probaba la epoca, pagina a pagina).
-// Solo con KYTY_MT=1 (On()); apagado, nadie reserva ni mueve nada. Generico: lo usa tests/GenPaginaSim.cpp tal cual.
+// Solo con KYTY_MT=1 o KYTY_WEAVE=1 (On()); apagado, nadie reserva ni mueve nada. Generico: lo usa tests/GenPaginaSim.cpp tal cual.
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -20,6 +20,8 @@ namespace MhGenPagina {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_MT");
 		const char* g = std::getenv("KYTY_MT_SELLO_PAGINA"); // (=0: el sello por region de antes)
+		const char* w = std::getenv("KYTY_WEAVE"); // [MT-WEAVE] (int-traslado-worker: el worker busca con LookupBufferMh)
+		if (w != nullptr && w[0] == '1' && w[1] == '\0' && !(g != nullptr && g[0] == '0')) return true; // [MT-WEAVE]
 		return v != nullptr && v[0] == '1' && v[1] == '\0' && !(g != nullptr && g[0] == '0');
 	}();
 	return on;
