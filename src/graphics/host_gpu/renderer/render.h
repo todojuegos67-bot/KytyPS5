@@ -14,11 +14,15 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "local/tej-lag.h" // (tej-sinmutex: CatalogWrite)
 
+#include "live-switch.h"
+#include "weave.h"
+
 #include <array>
 #include <atomic>
 #include <memory>
 #include <optional>
 #include <span>
+#include <functional>
 #include <shared_mutex>
 
 #include "local/tej-linea.h"
@@ -168,12 +172,27 @@ public:
 	void SetDebugInfo(uint32_t op, uint64_t submit_id, uint32_t arg0 = 0, uint32_t arg1 = 0,
 	                  uint32_t arg2 = 0, uint32_t arg3 = 0, uint64_t arg4 = 0);
 	void BeginRendering(const RenderState& state) const;
+	// (Mode 4, a speculation's thread, around one BeginRendering: RenderingHookScope) The begin's call recorded by the hook
+	// instead when it returns true (a rendering naming a view its commit makes: table-xpr.inc's TableVirtualRendering).
+	using RenderingHook = bool (*)(void* data, vk::CommandBuffer command, const vk::RenderingInfo& rendering);
+	static inline thread_local RenderingHook t_rendering_hook      = nullptr;
+	static inline thread_local void*         t_rendering_hook_data = nullptr;
+	struct RenderingHookScope {
+		RenderingHookScope(RenderingHook hook, void* data) noexcept { t_rendering_hook = hook, t_rendering_hook_data = data; }
+		~RenderingHookScope() { t_rendering_hook = nullptr, t_rendering_hook_data = nullptr; }
+		RenderingHookScope(const RenderingHookScope&)            = delete;
+		RenderingHookScope& operator=(const RenderingHookScope&) = delete;
+	};
 	void EndRendering() const;
 	// The render pass `state` again after an interruption (a copy of an attachment): its attachments loaded, not
 	// cleared, and `state` kept as the current one, so that the next BeginRendering with it continues the pass.
 	void ResumeRendering(const RenderState& state) const;
 	// The render pass in progress is `state`'s, as BeginRendering compares them.
 	[[nodiscard]] bool RenderingWith(const RenderState& state) const;
+	// A render pass is in progress.
+	[[nodiscard]] bool Rendering() const noexcept { return m_rendering; }
+	// The render pass in progress (none: nullptr), as BeginRendering began it (spec_depth_layers2's commit).
+	[[nodiscard]] const RenderState* OpenRendering() const noexcept { return m_rendering ? &m_render_state : nullptr; }
 	// Raw internal graphics operations must invalidate the values recorded by
 	// the ordinary draw path. Compute and transfer commands do not alter them.
 	void InvalidateGraphicsState() const noexcept;
@@ -225,6 +244,22 @@ public:
 	void WeaveFija(HW::Context& registers, HW::UserConfig& user_config, HW::Shader& shaders) noexcept { Bind(registers, user_config, shaders); } // [MT-WEAVE]
 private:
 	explicit CommandBuffer(CommandScheduler& scheduler);
+	// A weave worker's view of `real` (context.cpp): its graphics generation and handle, with the worker's own
+	// registers. Only the table path's worker instantiation is given it; it records through the apart marker (Aim), and
+	// its calls go into the worker's apart buffer.
+	CommandBuffer(const CommandBuffer& real, HW::Context& registers, HW::UserConfig& user_config, HW::Shader& shaders);
+	void Aim(VkCommandBuffer_T* marker) noexcept { m_buffer = vk::CommandBuffer(marker); }
+	// A worker's view at a render pass change inside its strand (context.cpp): the pass ended and `next` begun in its
+	// buffer, as EndRendering and BeginRendering make them.
+	void PassChange(const RenderState& next);
+	// The weave's turn: the pass the spliced part of a worker's strand left open is `state`'s (nothing recorded).
+	void AdoptRendering(const RenderState& state) {
+		m_render_state = state;
+		m_rendering    = true;
+		m_secondary_contents = false; // (begun by the part's calls)
+	}
+	// KYTY_WEAVE_SECONDARIES: the open pass was begun with both contents flags (a whole strand's secondary may run in it).
+	[[nodiscard]] bool SecondaryContents() const noexcept { return m_rendering && m_secondary_contents; }
 	void Bind(HW::Context& registers, HW::UserConfig& user_config, HW::Shader& shaders) noexcept {
 		m_registers   = &registers;
 		m_user_config = &user_config;
@@ -264,11 +299,15 @@ private:
 	mutable RenderState m_render_state;
 	mutable uint64_t    m_barrier_work = UINT64_MAX;
 	mutable bool        m_rendering   = false;
+	mutable bool        m_secondary_contents = false; // (SecondaryContents)
+	mutable uint32_t    m_handle_requests = 0; // Handle and the like since Begin (none: nothing recorded)
 	HW::Context*        m_registers   = nullptr;
 	HW::UserConfig*     m_user_config = nullptr;
 	HW::Shader*         m_shaders     = nullptr;
 
 	friend class CommandScheduler;
+	// The weave's: a worker's view and its pass changes; the turn reads m_rendering and m_render_state.
+	friend class RenderExecutor;
 };
 
 class RenderExecutor {
@@ -276,6 +315,11 @@ public:
 	explicit RenderExecutor(RenderContext& context): m_context(context) {}
 	// (etapa1, KYTY_TEX_ANTICIPADA) Crea antes de su primer draw las texturas que el juego creo (descriptors.cpp).
 	void TexAnticipadaDrain();
+#if defined(KYTY_LOCAL_VULKAN_RECORDING) && defined(KYTY_WEAVE_TRASLADO)
+	// (Traslado del weave, DSW GPL-2) The weave's executor state, when WeaveStart made it for this executor, goes with it:
+	// weave-turn.inc.
+	~RenderExecutor();
+#endif
 	KYTY_CLASS_NO_COPY(RenderExecutor);
 
 	void DispatchDirect(uint64_t submit_id, CommandBuffer& buffer, uint32_t thread_group_x,
@@ -598,6 +642,9 @@ private:
 	                std::span<const uint64_t> commands);
 
 public:
+	// (Mode 4; table-xpr.inc) What a worker made for a draw until its commit publishes it (public: the kept holders' list is
+	// a file-level static there).
+	struct TableEntryHolder;
 	// Runtime entry points for the command processor (kyty_local_native_xpr_mode).
 	// A direct indexed draw (DRAW_INDEX_2 / DRAW_INDEX_OFFSET_2): its indices, count and instances; or a direct draw
 	// of vertices (DRAW_INDEX_AUTO, not `indexed`: the count is of vertices; table draws only).
@@ -607,6 +654,11 @@ public:
 		uint32_t instance_count = 1;
 		bool     indexed        = true;
 		uint64_t indirect_args  = 0; // (indirect-tabla) no indexado: drawIndirect de estos argumentos (DrawIndirectArgs en la GPU)
+		// (Traslado del weave, DSW GPL-2: KYTY_WEAVE_DRAW_INDIRECT) The fork's name for the same: a draw of vertices whose
+		// one VkDrawIndirectCommand the GPU reads at this guest address (as DrawAutoArgs::gpu_args); 0 none. Set only by the
+		// weave's reader (weave-order.inc); our own paths set indirect_args.
+		uint64_t gpu_args = 0;
+		bool     indirect = false; // (the fork's: a draw of vertices whose arguments the GPU reads; with gpu_args)
 	};
 	// `direct`: that draw instead of the DRAW_INDEX_INDIRECT run `commands`.
 	[[nodiscard]] bool NativeXprTry(CommandBuffer& buffer, bool clean, std::span<const uint64_t> commands,
@@ -675,6 +727,7 @@ private:
 	// Table draws (src/local/table-xpr.inc).
 	struct TableXpr;
 	struct TablePair;
+	void TableMemoRetired(); // KYTY_TABLE_MEMO: a set left service (memo_epoch moves; table-xpr.inc)
 	struct TableFlatStage;
 	struct TableVariant;
 	void TablePack(TablePair& pair, const std::array<TableFlatStage, 2>& flat);
@@ -792,6 +845,9 @@ private: // [MT-WEAVE]
 	[[nodiscard]] TableImageSet* TableResolveSet(CommandBuffer& buffer, TablePair& pair, const TableVariant* variant,
 	                                             const NativeXprDrawState* draw_state, std::span<const uint32_t> words);
 	[[nodiscard]] bool           TableValidateSet(TableImageSet& set);
+	// TableValidateSet's answer read only, when it would write nothing but the set's stamps: proven this frame under
+	// these registrations, or every image held as it was proven and its full check not due (a weave worker's proof).
+	[[nodiscard]] bool           TableSetProven(const TableImageSet& set) const;
 	void                         TableRuns(TablePair& pair);
 	void                         TableReset(TablePair& pair);
 	[[nodiscard]] bool           TableEvaluate(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data);
@@ -811,12 +867,156 @@ private: // [MT-WEAVE]
 	void                         TablePrepareBda(const TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data);
 	[[nodiscard]] bool           TableTransit(const TableImageSet& set, vk::CommandBuffer vk_buffer,
 	                                          const NativeXprDrawState* draw_state);
+	// TableTransit would record nothing: the set's images are those the draw state's targets allow, none awaits an
+	// upload or a clear, none is written by the shaders, and each is in its layout and access (read only; a weave
+	// worker's).
+	[[nodiscard]] bool TableTransitPlaced(const TableImageSet& set, const NativeXprDrawState* draw_state) const;
 	void TableStore(CommandBuffer& buffer, const DrawRenderState& state, vk::PrimitiveTopology topology,
 	                bool primitive_restart_enable, const RenderState& rendering, bool storable);
 	void NativeXprCaptureState(CommandBuffer& buffer, const DrawRenderState& state, const RenderState& rendering,
 	                           uint64_t state_key);
 	[[nodiscard]] bool NativeXprTargetsCurrent(const NativeXprDrawState& draw_state);
 	[[nodiscard]] bool NativeXprEmitTargets(const NativeXprDrawState& draw_state, vk::CommandBuffer vk_buffer);
+public: // (traslado weave)
+	// --- Traslado del weave (DevList1454/KytyPS5, weave-base, GPL-2): declarations of the fork's render.h. ---
+	// NativeXprTargetsCurrent's proof, read only: the targets current at the resolution epoch of now, and what it then
+	// writes to the draw state. `shortcut`: the registration log may be read (the GPU thread's; never a weave
+	// worker's).
+	struct NativeXprTargetsProof {
+		uint64_t epoch = 0, erased = 0, checked = 0, span_begin = 0, span_end = 0;
+	};
+	[[nodiscard]] bool NativeXprTargetsProve(const NativeXprDrawState& draw_state, NativeXprTargetsProof& proof,
+	                                         bool shortcut);
+	// (The fork's form, which the weave's turn calls: `reading` and `command` are its own (KYTY_TABLE_TARGET_READ,
+	// spec_depth_layers2), which ours has not; the turn emits the targets as our GPU thread's own draw would.)
+	[[nodiscard]] bool NativeXprEmitTargets(const NativeXprDrawState& draw_state, vk::CommandBuffer vk_buffer,
+	                                        const TableImageSet* /*reading*/, const CommandBuffer* /*command*/) {
+		return NativeXprEmitTargets(draw_state, vk_buffer);
+	}
+	// NativeXprEmitTargets would refuse nothing and record nothing: every target live, GPU-owned, with no fast clear
+	// pending since its last emission, its whole image in the target's layout (read only; a weave worker's).
+	[[nodiscard]] bool NativeXprTargetsPlaced(const NativeXprDrawState& draw_state) const;
+	// The shader access a table image set adds to target `id` (KYTY_TABLE_TARGET_READ; none: empty).
+	[[nodiscard]] static vk::AccessFlags2 TableTargetRead(const TableImageSet& set, ImageId id);
+	// A weave worker's own state for the table path's worker instantiation (weave-draw.inc): its own lookups, entries,
+	// ring copies, emission, last draw and proofs. One a thread, made at its first use.
+	struct WeaveScratch;
+	[[nodiscard]] static WeaveScratch& WeaveHere();
+	// The table a policy keeps its lookups, entries and last draw in: the executor's own, or the worker's scratch's;
+	// what its last emission left bound (NativeXprCache::Emit); and its NativeXprTargetsCurrent.
+	template <typename P>
+	[[nodiscard]] TableXpr& TableOf();
+	template <typename P>
+	[[nodiscard]] auto& TableEmit();
+	template <typename P>
+	[[nodiscard]] bool TableTargetsCurrent(const NativeXprDrawState& draw_state);
+	// The worker's thread, before its parcel's first draw: the linear copies listed before the parcel and not yet run
+	// as it began (`run`: the records the GPU thread has run), one WeaveCopy each, which its reads go through.
+	static void WeaveCopiesBegin(const std::atomic<uint64_t>* run);
+	static void WeaveCopy(uint64_t index, uint64_t dst, uint64_t src, uint64_t bytes, bool decoded);
+	static void WeaveCopiesEnd();
+	// The weave (weave.h). A worker's table draw (weave-draw.inc), from the command processor's walk of a parcel on
+	// `view`, the worker's view of the GPU thread's command buffer: the table path's worker instantiation,
+	// TableContinue<Weave::Worker> when `clean`, else TableTry<Weave::Worker>.
+	TableResult WeaveTableDraw(CommandBuffer& view, std::span<const uint64_t> commands, uint64_t index_base,
+	                           uint64_t index_bytes, vk::IndexType index_type, const NativeXprDirectDraw* direct,
+	                           bool clean);
+	// The linear copy shader's address (0: none found yet) and the shader map generation it was found at, for the
+	// weave's reader (its records of the game's linear copies).
+	[[nodiscard]] uint64_t LinearCopyShader(uint64_t& generation) const {
+		generation = m_linear_copy_generation.load(std::memory_order_acquire);
+		return m_linear_copy_shader.load(std::memory_order_acquire);
+	}
+	// Weave: the worker and the turn
+	// A worker's side (weave-worker.inc), from the command processor's walk of a parcel on worker `worker`'s thread, in
+	// this order. WeaveParcelBegin, once the processor holds the parcel's start registers: the worker's view bound to
+	// them, the parcel's result cleared (the apart buffers its slot's last parcel left freed here, on the worker), the
+	// clocks taken before any read, a slab of the worker's ring, its recording apart begun; false: nothing of it can be
+	// made, and it is never opened. WeaveStretch at its first draw packet and at each cut: its needs are grouped from
+	// there, and the strand breaks. WeaveDraw at each draw packet, with the arguments the native entries decode: the
+	// table draw under a DrawScope, made (a Made record, its calls in the strand's apart buffer) or a hole. WeaveHole:
+	// a draw packet the walk declines itself. WeaveStrandStart after a made draw: the start image of the strand it
+	// began, for the walk to fill as the registers were before the draw packet (null: it went on in the strand before).
+	// WeaveSpoil: a packet the walk could not take. WeaveParcelEnd, always: the last strand closed, the slab kept, the
+	// pages merged, the objects, the strands' lists and the register log's block_next made.
+	[[nodiscard]] bool              WeaveParcelBegin(uint32_t worker, Weave::Parcel& parcel, HW::Context& registers,
+	                                                 HW::UserConfig& user_config, HW::Shader& shaders);
+	void                            WeaveStretch(const uint32_t* packet);
+	[[nodiscard]] bool              WeaveDraw(const uint32_t* packet, const uint32_t* packet_end, bool clean,
+	                                          std::span<const uint64_t> commands, uint64_t index_base, uint64_t index_bytes,
+	                                          vk::IndexType index_type, const NativeXprDirectDraw* direct);
+	void                            WeaveHole(Weave::Miss miss);
+	[[nodiscard]] Weave::Registers* WeaveStrandStart() noexcept;
+	void                            WeaveSpoil() noexcept;
+	[[nodiscard]] uint32_t          WeaveMadeCount() const noexcept; // (the register log takes one entry each)
+	void                            WeaveParcelEnd();
+#if !defined(_WIN32)
+	// (Linux, KYTY_WEAVE_TABLE_READS: a register table the walk read itself, noted among the pages the parcel read, so
+	// the turn's mapping and write-ring tests cover it as they cover the draws' reads.)
+	void WeaveNoteRead(uint64_t address, uint64_t bytes);
+#endif
+	// What the table path's worker instantiation asks of its worker (weave-worker.inc). The parcel being made: its
+	// result takes the draw's notes, and result->made.back() is the draw's own record (WeaveDraw made it). Why the draw
+	// is declined. Bytes of the parcel's slab for a block or a copy ({null, 0}: no room). The parcel's serial, its ring
+	// copies' sharing terms. A count that moves whenever nothing the worker's buffer bound may be assumed bound (the
+	// worker's emission and last draw are then forgotten). WeavePass, first in the worker's TableDraw: the draw's pass
+	// noted, and at a change a new stretch there, the pass ended and the next begun in the strand's buffer.
+	[[nodiscard]] static Weave::Parcel&                         WeaveParcel() noexcept;
+	static void                                                 WeaveMiss(Weave::Miss miss) noexcept;
+	[[nodiscard]] static std::pair<uint8_t*, vk::DeviceAddress> WeaveSlabTake(uint64_t size,
+	                                                                          uint64_t alignment) noexcept;
+	[[nodiscard]] static uint64_t                               WeaveParcelSerial() noexcept;
+	[[nodiscard]] static uint64_t                               WeaveForgetCount() noexcept;
+	void WeavePass(CommandBuffer& view, const RenderState& rendering);
+	// The GPU thread's side (weave-turn.inc). WeaveStart, before the threads start: each worker's view of the command
+	// buffer aimed at the apart marker, and its ring (direct calls); `same` compares the processor's registers with the
+	// worker's before a strand's draw (its start image, and the register log past its first draw). WeaveOpen at a
+	// parcel's first draw packet, its worker done and its start registers the GPU thread's: nothing it read moved since
+	// (each refusal counted); true: open. What the command processor's records of the game's linear copies say of the
+	// parcel: every copy it read through ran as recorded (`copies_matched`), and the write-clock windows of those
+	// copies, (begin, end] and sorted, which the write ring's test passes over
+	// (`copies_passed`). WeaveTurnAt at each draw packet of the open parcel: true when a part of a strand was spliced
+	// there (`until` the packet after it); false: the GPU thread makes the draw. WeaveSkip after a splice: the part's
+	// made draws, when its packets may be skipped by the parcel's register log. WeaveClose: the open parcel closed.
+	// WeaveRelease: a parcel's slab released once (`used`: by the GPU thread, with the tick of now). WeaveReclaim: the
+	// slabs whose tick is done freed (`sparing`, KYTY_WEAVE_TURN_CUTS bit 1: only at every 16th call, or at once after a
+	// worker found no room).
+	[[nodiscard]] bool WeaveStart(uint32_t workers, const void* processor,
+	                              bool (*same)(const void* processor, const Weave::Registers& start,
+	                                           const Weave::RegisterLog& log, uint32_t first, uint32_t index));
+	// A start that failed (no weave thread runs, no parcel was opened): what WeaveStart made, the views and rings,
+	// freed.
+	void WeaveForget();
+	[[nodiscard]] bool WeaveOpen(Weave::Parcel& parcel, bool copies_matched,
+	                             std::span<const std::pair<uint64_t, uint64_t>> copies_passed);
+	[[nodiscard]] bool WeaveTurnAt(const uint32_t* packet, const uint32_t*& until);
+	[[nodiscard]] bool WeaveSkip(uint32_t& begin, uint32_t& end) noexcept;
+	void               WeaveClose() noexcept;
+	void               WeaveRelease(Weave::Parcel& parcel, bool used);
+	void               WeaveReclaim(bool sparing = false);
+	// KYTY_WEAVE_TURN_NOTES (weave_turn_notes; 1 with the weave): the turn emits a draw state's targets and transits a
+	// set only when TableDraw's note of their last placement no longer holds, and notes what it places. WeaveOpen
+	// reads it once a turn; the weave's start line gives it.
+	[[nodiscard]] static std::atomic<int64_t>& WeaveTurnNotes();
+	// KYTY_WEAVE_PAGE_CHAINS (weave_page_chains; 1 with the weave): a worker keeps the bytes it reads as pieces chained
+	// by page, so the parcel's end sorts its pages, not its ranges, and the open's write-ring test walks the pieces of
+	// a page an entry lands on. WeaveParcelBegin reads it once a make; the weave's start line gives it.
+	[[nodiscard]] static std::atomic<int64_t>& WeavePageChains();
+	// Their parts: a worker's strand break and stretch; the turn's needs, strand test, depth clear plan, recopies,
+	// stamps and image-start test.
+	struct WeaveClear;
+	static void        WeaveBreak();
+	static void        WeaveSecondary(); // (KYTY_WEAVE_SECONDARIES: the strand just ended, as a secondary)
+	static void        WeaveNewStretch(const uint32_t* packet);
+	void               WeaveNeedsAt(const uint32_t* packet);
+	void               WeaveTest(uint32_t strand);
+	[[nodiscard]] bool WeaveClearPlan(const NativeXprDrawState& state, WeaveClear& clear);
+	[[nodiscard]] bool WeaveRecopyable(uint32_t made, uint32_t use);
+	[[nodiscard]] bool WeaveRecopy(uint32_t made, uint32_t use);
+	void               WeaveStamps(uint32_t strand, uint32_t begin, uint32_t end);
+	[[nodiscard]] bool WeaveStartsHit(const Weave::Parcel& parcel);
+	// Weave: end of the worker and the turn
+private: // (traslado weave)
 
 
 private:

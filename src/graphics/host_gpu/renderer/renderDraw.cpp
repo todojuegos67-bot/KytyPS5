@@ -2387,6 +2387,15 @@ void RenderExecutor::GrabaDraw(uint64_t submit_id, CommandBuffer& buffer, const 
 #include "local/render-desglose.h" // (render-desglose)
 #include <optional>
 #include "table-xpr.inc"
+#if defined(KYTY_WEAVE_TRASLADO) // (traslado del weave, DevList1454/KytyPS5 weave-base, GPL-2; en obras: KYTY_WEAVE_TRASLADO)
+// (weave-draw.inc, the table path's worker instantiation, comes with table-xpr.inc.)
+// (KYTY_DRAW_READ_AFTER_WRITE, image.cpp: the turn reads it as the table path does.)
+extern "C" volatile std::atomic<uint32_t> kyty_local_draw_read_after_write;
+#include "weave-parcel.h"
+#include "graphics/guest_gpu/scout.h"
+#include "weave-worker.inc"
+#include "weave-turn.inc"
+#endif
 #include "prep-mt.inc" // (prep-mt: el trabajador evalua las tablas de los draws por adelantado)
 #include "render1-native.inc" // (render1 F2, KYTY_RENDER1=2)
 #endif
