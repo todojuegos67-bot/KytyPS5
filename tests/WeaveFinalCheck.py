@@ -67,7 +67,7 @@ HUELLAS = {
     'src/graphics/guest_gpu/command_processor/commandProcessor.h:quitadas': 'e3b0c44298fc1c14',
     'src/graphics/guest_gpu/command_processor/pm4Handlers.cpp': '733bb0d9cafe67f0',
     'src/graphics/guest_gpu/command_processor/pm4Handlers.cpp:quitadas': 'e3b0c44298fc1c14',
-    'src/graphics/guest_gpu/graphicsRun.cpp': 'b0d6eb09b120c56b',
+    'src/graphics/guest_gpu/graphicsRun.cpp': '01fc295d9692eeb4', # (int-traslado-worker: quitado el stub sin marca de WeaveGuardedBacking, ahora [MT-WEAVE] con la vista del backing)
     'src/graphics/guest_gpu/graphicsRun.cpp:quitadas': 'daf42ad4b885567b',
     'src/graphics/guest_gpu/graphicsRun.h': '59262284fd54f189',
     'src/graphics/guest_gpu/graphicsRun.h:quitadas': 'e3b0c44298fc1c14',

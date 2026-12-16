@@ -862,6 +862,7 @@ void RenderExecutor::WeaveStretch(const uint32_t* packet) {
 void RenderExecutor::WeaveHole(Weave::Miss miss) {
 	auto& w = *t_weave_worker;
 	++w.holes;
+	Weave::g_holes_by_miss[static_cast<uint32_t>(miss) % Weave::MissKinds].fetch_add(1, std::memory_order_relaxed);
 	if (miss == Weave::Miss::Buffers) ++w.holes_buffers;
 	if (miss == Weave::Miss::Ring) ++w.holes_ring;
 	w.hole    = true;
@@ -983,6 +984,7 @@ Weave::Registers* RenderExecutor::WeaveStrandStart() noexcept {
 }
 
 void RenderExecutor::WeaveSpoil() noexcept {
+	if (!t_weave_worker->result->spoiled) Weave::g_spoiled.fetch_add(1, std::memory_order_relaxed);
 	t_weave_worker->result->spoiled = true;
 }
 

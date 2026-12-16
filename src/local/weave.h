@@ -230,6 +230,11 @@ enum class Slot : uint8_t { Buffer, Image };
 
 // Why a worker made a draw a hole (counted by group, never per reason).
 enum class Miss : uint8_t { Packet, Pair, Shaders, Variant, State, Targets, Tables, Set, Buffers, Ring, Memory, Other };
+// (int-traslado-worker, linea [weave] cada 5 s) Huecos de los workers por motivo (RenderExecutor::WeaveHole) y el tiempo
+// del hilo de la GPU en los ganchos del weave (CommandProcessor::WeaveAt: abrir, reproducir y saltar), en ns.
+inline constexpr uint32_t MissKinds = 12;
+inline std::atomic<uint64_t> g_holes_by_miss[MissKinds] {};
+inline std::atomic<uint64_t> g_turn_ns {0}, g_turn_calls {0}, g_spoiled {0};
 
 // --- Threads, the feed and the parcels (weave.cpp) ---
 

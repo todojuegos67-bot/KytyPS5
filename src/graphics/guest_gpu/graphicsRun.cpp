@@ -6103,7 +6103,12 @@ static bool BlendedDraw(const HW::Context& ctx); // (modo4-mezcla)
 #if KYTY_WEAVE_HOOKS // (KYTY_WEAVE)
 // (Copiado/adaptado de DevList1454/KytyPS5 weave-base, GPL-2)
 // Sin el KYTY_WRITE_GUARD del fork (WriteGuard::GuardedBacking): ninguna tabla se lee por una vista de respaldo.
-[[nodiscard]] static inline const void* WeaveGuardedBacking(uint64_t /*address*/, uint64_t /*size*/) { return nullptr; }
+// (int-traslado-worker) Como el WriteGuard::GuardedBacking del fork: los bytes del juego por la vista del backing, legibles // [MT-WEAVE]
+// sea cual sea la proteccion de la pagina (este emulador las deja sin acceso: raiz, ventanas). Antes nullptr: la copia // [MT-WEAVE]
+// protegida fallaba sobre esas paginas y el worker estropeaba la parcela (WeaveSpoil): todo a hueco. // [MT-WEAVE]
+[[nodiscard]] static inline const void* WeaveGuardedBacking(uint64_t address, uint64_t size) { // [MT-WEAVE]
+	return Libs::LibKernel::Memory::TryGetBackingPointer(address, size); // [MT-WEAVE]
+} // [MT-WEAVE]
 #include "weave-reader.inc"
 #include "weave-order.inc"
 #include "weave-copies.inc"

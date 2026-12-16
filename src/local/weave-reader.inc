@@ -718,9 +718,13 @@ void CommandProcessor::WeaveWalk(uint32_t worker, Weave::Parcel& parcel) {
 			const uint32_t bank    = opcode == Pm4::IT_SET_CONTEXT_REG_INDIRECT ? 0u
 			                         : opcode == Pm4::IT_SET_SH_REG_INDIRECT    ? 1u
 			                                                                    : 2u;
+			// (int-traslado-worker) Este emulador no tiene el WriteGuard::GuardedBacking del fork (WeaveGuardedBacking da
+			// nullptr) y guarda las paginas del juego sin acceso (raiz, ventanas): la copia protegida fallaba en ellas y la
+			// parcela se estropeaba (WeaveSpoil). Primero la vista del backing, sin faltas, como el lector de Linux.
 			if (table == 0 || GetGpuResources().HasReadWatchers(table, bytes) ||
-			    Common::GuardedCopy(words.data(), backing != nullptr ? backing : reinterpret_cast<const void*>(table),
-			                        bytes) != 0 ||
+			    (!(backing == nullptr && Libs::LibKernel::Memory::TryReadBackingWorker(table, words.data(), bytes)) &&
+			     Common::GuardedCopy(words.data(), backing != nullptr ? backing : reinterpret_cast<const void*>(table),
+			                         bytes) != 0) ||
 			    RegisterTableFirstPastBank(words.data(), pairs, bank) != pairs) {
 				executor.WeaveSpoil();
 				break;

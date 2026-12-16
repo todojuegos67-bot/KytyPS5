@@ -329,6 +329,8 @@ uint32_t CommandProcessor::WeaveIndirectDraw(std::span<const uint32_t> packet) {
 	return taken;
 }
 
+static void WeaveLiveLine(); // (abajo, antes de WeaveAt)
+
 void CommandProcessor::WeaveSubmission(uint64_t sequence) {
 	// (Queue 0's other submissions, a flip preparation's: not the reader's, their draws made today's way.)
 	if (sequence == 0) {
@@ -336,6 +338,7 @@ void CommandProcessor::WeaveSubmission(uint64_t sequence) {
 		return;
 	}
 	g_weave_order.sequence = sequence;
+	WeaveLiveLine(); // (int-traslado-worker: la linea [weave] cada 5 s)
 	// One parallel path at a time: while KYTY_SPECULATE is 4 the weave stays paused (the GPU thread paused it at the
 	// live change, before any other packet or guest command: WeaveModeChanged; here a no-op then), and it resumes at
 	// the first submission back in mode 0.
@@ -378,7 +381,73 @@ void CommandProcessor::WeavePause() {
 	g_weave_order.cursor = Weave::Published();
 }
 
+// (int-traslado-worker) La linea [weave] cada 5 s, del hilo de la GPU (WeaveSubmission): lo que el weave hizo en ese
+// tramo, con los contadores del fork (live-counters.h: weave_*) y los huecos por motivo (Weave::g_holes_by_miss).
+static void WeaveLiveLine() {
+	using C = LiveCounters::Id;
+	static auto     last = std::chrono::steady_clock::now();
+	const auto      now  = std::chrono::steady_clock::now();
+	const double    secs = std::chrono::duration<double>(now - last).count();
+	if (secs < 5.0) return;
+	last = now;
+	static constexpr C ids[] = {C::WeaveParcels, C::WeaveParcelsOpened, C::WeaveParcelsRefusedRegisters,
+	                            C::WeaveParcelsRefusedMapping, C::WeaveParcelsRefusedShaders, C::WeaveParcelsRefusedImageStart,
+	                            C::WeaveParcelsRefusedBda, C::WeaveParcelsRefusedCopies, C::WeaveParcelsRefusedRing,
+	                            C::WeaveParcelsRefusedFreed, C::WeaveParcelsRefusedLate, C::WeaveParcelsRefusedCapture,
+	                            C::WeaveParcelsGateSkipped, C::WeaveStrandsSpliced, C::WeaveStrandsCut, C::WeaveDrawsSpliced,
+	                            C::WeaveDrawsOwn, C::WeaveHoles, C::WeaveSkipTallies};
+	constexpr size_t   n      = sizeof(ids) / sizeof(ids[0]);
+	static uint64_t    prev[n] {};
+	uint64_t           d[n] {};
+	for (size_t i = 0; i < n; ++i) {
+		const uint64_t v = LiveCounters::Value(ids[i]);
+		d[i] = v - prev[i], prev[i] = v;
+	}
+	static uint64_t prev_miss[Weave::MissKinds] {}, prev_ns = 0, prev_calls = 0, prev_spoiled = 0;
+	const uint64_t  spoiled_now = Weave::g_spoiled.load(std::memory_order_relaxed), spoiled = spoiled_now - prev_spoiled;
+	prev_spoiled = spoiled_now;
+	uint64_t        miss[Weave::MissKinds] {};
+	for (uint32_t i = 0; i < Weave::MissKinds; ++i) {
+		const uint64_t v = Weave::g_holes_by_miss[i].load(std::memory_order_relaxed);
+		miss[i] = v - prev_miss[i], prev_miss[i] = v;
+	}
+	const uint64_t ns = Weave::g_turn_ns.load(std::memory_order_relaxed), calls = Weave::g_turn_calls.load(std::memory_order_relaxed);
+	const uint64_t dns = ns - prev_ns, dcalls = calls - prev_calls;
+	prev_ns = ns, prev_calls = calls;
+	const uint64_t spliced = d[15], own = d[16];
+	const double   pct     = spliced + own != 0 ? 100.0 * static_cast<double>(spliced) / static_cast<double>(spliced + own) : 0.0;
+	std::printf("[weave] %.1f s: parcelas %llu cortadas, %llu abiertas; rechazadas: registros %llu mapeo %llu shaders %llu "
+	            "imagen %llu bda %llu copias %llu anillo %llu liberado %llu tarde %llu captura %llu, compuerta %llu | draws "
+	            "empalmadas %llu de %llu (%.1f %%) | partes empalmadas %llu, cortadas %llu, saltos %llu | huecos %llu: paquete "
+	            "%llu par %llu shaders %llu variante %llu estado %llu destinos %llu tablas %llu set %llu bufferes %llu anillo "
+	            "%llu memoria %llu otro %llu | estropeadas por el lector %llu | turno %.2f ms/s en %llu ganchos (KYTY_WEAVE=1)\n",
+	            secs, (unsigned long long)d[0], (unsigned long long)d[1], (unsigned long long)d[2], (unsigned long long)d[3],
+	            (unsigned long long)d[4], (unsigned long long)d[5], (unsigned long long)d[6], (unsigned long long)d[7],
+	            (unsigned long long)d[8], (unsigned long long)d[9], (unsigned long long)d[10], (unsigned long long)d[11],
+	            (unsigned long long)d[12], (unsigned long long)spliced, (unsigned long long)(spliced + own), pct,
+	            (unsigned long long)d[13], (unsigned long long)d[14], (unsigned long long)d[18], (unsigned long long)d[17],
+	            (unsigned long long)miss[0], (unsigned long long)miss[1], (unsigned long long)miss[2], (unsigned long long)miss[3],
+	            (unsigned long long)miss[4], (unsigned long long)miss[5], (unsigned long long)miss[6], (unsigned long long)miss[7],
+	            (unsigned long long)miss[8], (unsigned long long)miss[9], (unsigned long long)miss[10], (unsigned long long)miss[11],
+	            (unsigned long long)spoiled, static_cast<double>(dns) / 1e6 / secs, (unsigned long long)dcalls);
+	std::fflush(stdout);
+}
+
+namespace {
+struct WeaveTurnClock {
+	std::chrono::steady_clock::time_point begin = std::chrono::steady_clock::now();
+	~WeaveTurnClock() {
+		Weave::g_turn_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                                                      std::chrono::steady_clock::now() - begin)
+		                                                      .count()),
+		                           std::memory_order_relaxed);
+		Weave::g_turn_calls.fetch_add(1, std::memory_order_relaxed);
+	}
+};
+} // namespace
+
 bool CommandProcessor::WeaveAt(Pm4Execution& execution) {
+	const WeaveTurnClock turn_clock;
 	auto& order = g_weave_order;
 	if (!order.started && !WeaveStart()) {
 		order.turns = nullptr;
