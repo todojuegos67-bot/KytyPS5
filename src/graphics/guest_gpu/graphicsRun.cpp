@@ -166,6 +166,7 @@
 #include "graphics/guest_gpu/mt/extractorKyty.h" // [MT-FOTO]
 #include "graphics/guest_gpu/mt/entradaPm4.h" // [MT-FOTO]
 #include "graphics/guest_gpu/mt/grabacionKyty.h" // [MT-FOTO]
+#include "graphics/guest_gpu/mt/ejecuta.h" // (mt 3c-b, KYTY_MT_EJECUTA) [MT-EJECUTA]
 #include <string>
 #include <vector>
 
@@ -1112,6 +1113,7 @@ void CommandProcessor::FotoMtAnota(const uint32_t* packet, uint32_t opcode) noex
 	if (this == p.cp.get()) { // [MT-FOTO]
 		if (p.verifica) p.rastro_pasada.Anota(packet, opcode), FotoMtVigilaPaso(*p.esc_pasada, packet, opcode); // [MT-FOTO]
 	} else if (p.verifica) { // [MT-FOTO]
+		if (Mt::Ejecuta::g_activo) Mt::Ejecuta::Anota(); // (3c-b: la marca vale solo para su paquete) [MT-EJECUTA]
 		p.rastro_serie.Anota(packet, opcode); // [MT-FOTO]
 		FotoMtVigilaPaso(*p.esc_serie, packet, opcode); // [MT-FOTO]
 	} // [MT-FOTO]
@@ -1223,9 +1225,36 @@ static void FotoMt3aLog() { // (hilo de render, cada 5 s) // [MT-FOTO]
 		            static_cast<unsigned long long>(st), st != 0 ? static_cast<double>(sg) / static_cast<double>(st) : 0.0, // [MT-FOTO]
 		            static_cast<unsigned long long>(m.serie_tramo_max.load(std::memory_order_relaxed))); // [MT-FOTO]
 	} // [MT-FOTO]
+	if (Mt::Ejecuta::g_activo) { // (3c-b) [MT-EJECUTA]
+		const auto& c = Mt::Ejecuta::t.c; // [MT-EJECUTA]
+		std::printf(" | EJECUTA: marcadas %llu, sin grabar %llu, segmentos %llu, HUD partido %llu, sin llegar a grabar %llu, VIOLACION (grabadas) %llu, " // [MT-EJECUTA]
+		            "otra ruta %llu, sin foto %llu, dispatch en segmento %llu, partidos %llu", static_cast<unsigned long long>(c.marcadas), // [MT-EJECUTA]
+		            static_cast<unsigned long long>(c.saltadas), static_cast<unsigned long long>(c.segmentos), static_cast<unsigned long long>(c.multi), // [MT-EJECUTA]
+		            static_cast<unsigned long long>(c.sin_salto), static_cast<unsigned long long>(c.violacion), static_cast<unsigned long long>(c.otra_ruta), // [MT-EJECUTA]
+		            static_cast<unsigned long long>(c.sin_foto), static_cast<unsigned long long>(c.dispatch_seg), static_cast<unsigned long long>(c.partido)); // [MT-EJECUTA]
+	} // [MT-EJECUTA]
 	std::printf(" (el reparto del hilo de render por bloque: [render-mt] grafica / computo ACB)\n"); // [MT-FOTO]
 	std::fflush(stdout); // [MT-FOTO]
 } // [MT-FOTO]
+// (3c-b, docs §31) KYTY_MT_EJECUTA=1: la serie no graba las draws de los segmentos de T. Solo con la foto grabando // [MT-EJECUTA]
+// (KYTY_MT=1, VERIFICA, 3A, 3B=2) y sin ningun modo que salte draws fuera de la ruta paquete a paquete (rutas: docs §31). // [MT-EJECUTA]
+static bool EjecutaActivo() { // (hilo de render, una vez) [MT-EJECUTA]
+	const char* v = std::getenv("KYTY_MT_EJECUTA"); // [MT-EJECUTA]
+	if (v == nullptr || v[0] != '1') return false; // [MT-EJECUTA]
+	const char* no = !Mt::Enganche::G().cfg.activo ? "KYTY_MT" : !Mt::Enganche::G().cfg.verifica ? "KYTY_MT_VERIFICA" // [MT-EJECUTA]
+	               : !FotoMt3bGraba() ? "KYTY_MT_3A=1 + KYTY_MT_3B=2" : RnEnvio::Modo() != 0 ? "KYTY_RN_ENVIO (tramos)" // [MT-EJECUTA]
+	               : RnEscena::Modo() >= 2 ? "KYTY_ESCENA_NATIVA (salta draws)" : Tej::Mode() != 0 ? "KYTY_TEJ (cose draws)" // [MT-EJECUTA]
+	               : TechoEscena::Mode() != 0 ? "KYTY_TECHO_ESCENA" : F5p1Techo::On() ? "KYTY_F5P1_TECHO" // [MT-EJECUTA]
+	               : NativeRender::WalkOn() ? "KYTY_NATIVE_RENDER (salta draws)" : DsNativoSombras::Mode() != 0 ? "KYTY_NATIVO_PASE_SOMBRAS" // [MT-EJECUTA]
+	               : DsNativoPase::Mode() != 0 ? "KYTY_NATIVO_PASE_SSRCLEAR" : DsLinearCopyHook::Mode() != 0 ? "KYTY_DS_LINEAR_COPY_HOOK" // [MT-EJECUTA]
+	               : Render1::Mode() != 0 ? "KYTY_RENDER1" : Port1::Mode() != 0 ? "KYTY_PORT1" // [MT-EJECUTA]
+	               : RenderNativo::Active() ? "KYTY_RENDER_NATIVO" : nullptr; // [MT-EJECUTA]
+	if (no != nullptr) std::printf("[mt-3c] KYTY_MT_EJECUTA=1 NO se activa: falta o choca %s\n", no); // [MT-EJECUTA]
+	else std::printf("[mt-3c] KYTY_MT_EJECUTA=1: la serie NO graba las draws de los segmentos de T (sin ejecutarlos aun)\n"); // [MT-EJECUTA]
+	std::fflush(stdout); // [MT-EJECUTA]
+	Mt::Ejecuta::g_activo = no == nullptr; // [MT-EJECUTA]
+	return Mt::Ejecuta::g_activo; // [MT-EJECUTA]
+} // [MT-EJECUTA]
 void CommandProcessor::FotoMtPaso(const uint32_t* packet, uint32_t opcode) { // [MT-FOTO]
 	auto& p = *m_foto_mt; // [MT-FOTO]
 	if (this == p.cp.get()) { // (la pasada, en su hilo: la foto antes de este draw/dispatch, publicada en orden) // [MT-FOTO]
@@ -1258,6 +1287,7 @@ void CommandProcessor::FotoMtPaso(const uint32_t* packet, uint32_t opcode) { // 
 				                                                   Mt::EntradaPm4::CuentaIndirecta(packet)); // [MT-FOTO]
 				if (g_foto_hilo != nullptr && mot == 0) { // [MT-FOTO]
 					if (grabado == 0) m.Suma(m.grabadas), f.grabada = true, ++g_foto_seg_draws; // [MT-FOTO]
+					if (grabado == 0) f.seg = g_foto_seg_orden; // (3c-b: el segmento de T de esta draw, el que se cerrara con ese orden) [MT-EJECUTA]
 					else m.Suma(m.graba_corte[std::min<uint32_t>(grabado, 299)]); // [MT-FOTO]
 				} // [MT-FOTO]
 				if (mot == 255) m.Suma(m.seccion_llena); // [MT-FOTO]
@@ -1285,6 +1315,7 @@ void CommandProcessor::FotoMtPaso(const uint32_t* packet, uint32_t opcode) { // 
 	FotoMtVigilaPaso(*p.esc_serie, packet, opcode); // (lo hecho entre la decodificacion del draw y aqui) // [MT-FOTO]
 	const uint64_t t0 = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); // [MT-FOTO]
 	bool   resync = false; // [MT-FOTO]
+	const size_t ej_c0 = p.cursor; // (3c-b) [MT-EJECUTA]
 	size_t i      = Mt::Foto::Busca(p.fotos, p.publicadas.load(std::memory_order_acquire), p.cursor, packet, resync); // [MT-FOTO]
 	if (i == SIZE_MAX && !p.lista.load(std::memory_order_acquire)) { // (aun no publicada: esperar a la pasada) // [MT-FOTO]
 		const auto e0 = std::chrono::steady_clock::now(); // [MT-FOTO]
@@ -1297,6 +1328,14 @@ void CommandProcessor::FotoMtPaso(const uint32_t* packet, uint32_t opcode) { // 
 		st.espera_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - e0).count()); // [MT-FOTO]
 	} // [MT-FOTO]
 	st.resync += resync; // [MT-FOTO]
+	if (Mt::Ejecuta::g_activo) { // (3c-b, docs §31) la marca de esta draw y, en la primera de un segmento de T, su enganche [MT-EJECUTA]
+		for (size_t k = ej_c0; i != SIZE_MAX && k < i; ++k) // (fotos grabadas que la serie no recorrio: otra ruta) [MT-EJECUTA]
+			if (p.fotos[k]->grabada && Pm4ClassOf(p.fotos[k]->opcode) == LiveCensus::Pm4Draw) ++Mt::Ejecuta::t.c.otra_ruta; // [MT-EJECUTA]
+		const bool ej_f = i != SIZE_MAX && Pm4ClassOf(opcode) == LiveCensus::Pm4Draw; // [MT-EJECUTA]
+		if (Mt::Ejecuta::Paso(packet, Pm4ClassOf(opcode) == LiveCensus::Pm4Draw, i != SIZE_MAX, ej_f && p.fotos[i]->grabada, // [MT-EJECUTA]
+		                      ej_f ? p.fotos[i]->seg : 0)) // [MT-EJECUTA]
+			Mt::Ejecuta::EjecutaSegmento(packet); // (vacio: el paso c ejecuta aqui el segmento) [MT-EJECUTA]
+	} // [MT-EJECUTA]
 	if (i == SIZE_MAX) { // [MT-FOTO]
 		++st.sin_foto; // [MT-FOTO]
 	} else { // [MT-FOTO]
@@ -1443,6 +1482,7 @@ void CommandProcessor::FotoMtEmpieza(std::span<const uint32_t> commands, bool si
 	auto& st = Mt::Foto::S(); // [MT-FOTO]
 	st.frame = static_cast<uint32_t>(m_renderer.GetGpu().GetFrameNum()); // [MT-FOTO]
 	m_foto_mt = nullptr; // [MT-FOTO]
+	if (Mt::Ejecuta::g_activo) Mt::Ejecuta::Anota(), Mt::Ejecuta::t.seg = 0; // (3c-b: nada marcado entre DCB) [MT-EJECUTA]
 	if (!sin_ccb) { // (con CCB: el orquestador no la toma; sin foto) // [MT-FOTO]
 		++st.dcbs_ccb; // [MT-FOTO]
 		return; // [MT-FOTO]
@@ -1519,6 +1559,9 @@ void CommandProcessor::FotoMtEmpieza(std::span<const uint32_t> commands, bool si
 	pc.CopyStateFrom(*this, false); // (el estado real al empezar la DCB) // [MT-FOTO]
 	pc.SetChunking(0); // [MT-FOTO]
 	pc.SetFlip({}); // [MT-FOTO]
+	static const bool ej_on = EjecutaActivo(); // (3c-b: una vez) [MT-EJECUTA]
+	if (ej_on) // (3c-b) fotos grabadas de la DCB anterior que la serie no recorrio [MT-EJECUTA]
+		for (size_t k = p.cursor; k < p.n; ++k) Mt::Ejecuta::t.c.otra_ruta += p.fotos[k]->grabada && Pm4ClassOf(p.fotos[k]->opcode) == LiveCensus::Pm4Draw; // [MT-EJECUTA]
 	p.n = 0, p.cursor = 0, p.verifica = Mt::Enganche::G().cfg.verifica; // [MT-FOTO]
 	p.rastro_pasada = {}, p.rastro_serie = {}; // [MT-FOTO]
 	p.dcb_volcada = false; // [MT-FOTO]
@@ -6132,7 +6175,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 			}
 		} native_store_end;
 		if (const auto native = kyty_local_native_xpr_mode.load(std::memory_order_relaxed);
-		    native != 0 && (kyty_local_native_xpr_diag.load(std::memory_order_relaxed) & 16u) == 0) {
+		    native != 0 && (kyty_local_native_xpr_diag.load(std::memory_order_relaxed) & 16u) == 0 /*<MT-EJ*/ && !Mt::Ejecuta::g_activo /*MT-EJ>*/) {
 			DrawStateObserver::ObservePacket(opcode, packet, std::min(KYTY_PM4_LEN(packet_header), remaining_dw),
 			                                 false);
 			if (opcode == Pm4::IT_DRAW_INDEX_INDIRECT &&
@@ -6256,7 +6299,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 		}
 #endif
 		if (opcode != Pm4::IT_DRAW_INDEX_INDIRECT) m_draw_run_skip = 0;
-		if (packet_header == 0xc0032500u && !GraphicsRunDebugDumpEnabled()) {
+		if (packet_header == 0xc0032500u && !GraphicsRunDebugDumpEnabled() /*<MT-EJ*/ && !Mt::Ejecuta::g_activo /*MT-EJ>*/) {
 			const uint64_t po_t0    = LiveCensus::g_render && Pm4Ops::On() ? __rdtsc() : 0; // (pm4-ops)
 			const auto consumed = TryDrawIndirectRun({packet, remaining_dw});
 			if (po_t0 != 0) Pm4Ops::Sumar(consumed ? Pm4Ops::DrawRun : 0x25u, __rdtsc() - po_t0);

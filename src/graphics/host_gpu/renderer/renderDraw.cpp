@@ -1,4 +1,5 @@
 #include "graphics/guest_gpu/mt/prohibidoGrabar.h" // (mt PROHIBIDO GRABAR)
+#include "graphics/guest_gpu/mt/ejecuta.h" // (mt 3c-b, KYTY_MT_EJECUTA) [MT-EJECUTA]
 #include "local/prep-mt.h" // (prep-mt, KYTY_PREP_MT)
 #include "local/dispatch-camino.h"
 #include "local/huecos.h" // (huecos: table-xpr.inc / native-xpr.inc)
@@ -1729,10 +1730,32 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	if (m.termina) {
 		return m.resultado;
 	}
+	// (mt 3c-b, docs §31) Draw de un segmento de T: sin GrabaDraw; los ganchos de despues de la draw, en su sitio. Lo que // [MT-EJECUTA]
+	// solo la serie graba (flip, direct_run, escrituras de shader, verify/store de NativeXpr) la graba igual (violacion). // [MT-EJECUTA]
+	if (Mt::Ejecuta::g_activo && Mt::Ejecuta::Salta(m.flip_slot >= 0 || !emit.direct_run.empty() || MtModosXpr() || // [MT-EJECUTA]
+	                                                HasShaderBufferWrites(state.vs_input_info.stage) || // [MT-EJECUTA]
+	                                                (state.ps_active && HasShaderBufferWrites(state.ps_input_info.stage)))) // [MT-EJECUTA]
+		return MtEjecutaGanchos(buffer, state, topology, primitive_restart_enable, m), true; // [MT-EJECUTA]
 	GrabaDraw(submit_id, buffer, draw, state, topology, emit, index_source, primitive_restart_enable, set_bind_debug,
 	          set_auto_debug, m);
 	return true;
 }
+// (mt 3c-b) Los ganchos que GrabaDraw hace tras grabar la draw y que el diseno deja al hilo de render, en el mismo orden: // [MT-EJECUTA]
+// FrameGen::AfterDraw y TableStore (con flip_slot < 0: aqui siempre; NativeXprVerify/Store fuerzan la serie). // [MT-EJECUTA]
+void RenderExecutor::MtEjecutaGanchos(CommandBuffer& buffer, const DrawRenderState& state, vk::PrimitiveTopology topology, // [MT-EJECUTA]
+                                      bool primitive_restart_enable, DrawMaterializada& m) { // [MT-EJECUTA]
+	if (FrameGen::Capturing()) { // [MT-EJECUTA]
+		const TejGancho::Who who("port: FrameGen AfterDraw (copia HUD-less)", buffer, true); // [MT-EJECUTA]
+		FrameGen::AfterDraw(buffer); // [MT-EJECUTA]
+	} // [MT-EJECUTA]
+#ifdef KYTY_LOCAL_VULKAN_RECORDING // [MT-EJECUTA]
+	const TejGancho::Who who_store("port: NativeXprVerify/TableStore/NativeXprStore (tras el draw)", buffer, true); // [MT-EJECUTA]
+	if (m_table_xpr && m.flip_slot < 0) // [MT-EJECUTA]
+		TableStore(buffer, state, topology, primitive_restart_enable, m.rendering, !m.mesh_active && m.vertex_bindings.count == 0); // [MT-EJECUTA]
+#else // [MT-EJECUTA]
+	(void)state, (void)topology, (void)primitive_restart_enable, (void)m; // [MT-EJECUTA]
+#endif // [MT-EJECUTA]
+} // [MT-EJECUTA]
 
 void RenderExecutor::MaterializaDraw(uint64_t submit_id, CommandBuffer& buffer, const DrawCallInfo& draw,
                                      DrawRenderState& state, vk::PrimitiveTopology topology,
