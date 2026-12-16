@@ -154,6 +154,7 @@ static void Serie(Mundo& m, const Control& ctl, E::Hilo& h, Res& r) {
 		const uint64_t ep = m.epoca.load(std::memory_order_acquire);
 		const bool ok = d != nullptr && d->paquete == p.pal && d->seg == f.seg && (ctl.sin_epoca || d->epoca_flips == ep);
 		const uint64_t dm0 = h.c.datos_mal;
+		const bool     empezado = h.ult == f.seg + 1 && h.devuelto != f.seg + 1; // (hito 6: segmento ya ejecutado)
 		(void)E::Paso(p.pal, true, true, f.grabada, f.seg, h, ok);
 		if (f.grabada) {
 			++r.grabadas;
@@ -175,7 +176,8 @@ static void Serie(Mundo& m, const Control& ctl, E::Hilo& h, Res& r) {
 			}
 			if (h.marcada) {
 				++r.marcadas;
-				if (d == nullptr || d->epoca_flips != ep) r.Fallo("marcada con epoca de flips cambiada");
+				// (hito 6) salvo en un segmento ya empezado (ejecutado en su primera draw): grabarla otra vez la dibujaria dos veces
+				if (d == nullptr || (d->epoca_flips != ep && !empezado)) r.Fallo("marcada con epoca de flips cambiada");
 			} else if (h.c.datos_mal == dm0) r.Fallo("grabada sin marcar ni contar");
 		}
 		prev_grab = f.grabada, prev_seg = f.seg, disp_entre = false;

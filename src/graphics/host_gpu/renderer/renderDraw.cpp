@@ -1,5 +1,6 @@
 #include "graphics/guest_gpu/mt/prohibidoGrabar.h" // (mt PROHIBIDO GRABAR)
 #include "graphics/guest_gpu/mt/ejecuta.h" // (mt 3c-b, KYTY_MT_EJECUTA) [MT-EJECUTA]
+#include "graphics/guest_gpu/mt/firmaKyty.h" // (hito 6: verificador) [MT-EJECUTA]
 #include "local/prep-mt.h" // (prep-mt, KYTY_PREP_MT)
 #include "local/dispatch-camino.h"
 #include "local/huecos.h" // (huecos: table-xpr.inc / native-xpr.inc)
@@ -1732,10 +1733,27 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	}
 	// (mt 3c-b, docs §31) Draw de un segmento de T: sin GrabaDraw; los ganchos de despues de la draw, en su sitio. Lo que // [MT-EJECUTA]
 	// solo la serie graba (flip, direct_run, escrituras de shader, verify/store de NativeXpr) la graba igual (violacion). // [MT-EJECUTA]
-	if (Mt::Ejecuta::g_activo && Mt::Ejecuta::Salta(m.flip_slot >= 0 || !emit.direct_run.empty() || MtModosXpr() || // [MT-EJECUTA]
-	                                                HasShaderBufferWrites(state.vs_input_info.stage) || // [MT-EJECUTA]
-	                                                (state.ps_active && HasShaderBufferWrites(state.ps_input_info.stage)))) // [MT-EJECUTA]
+	// (hito 6) La draw ya va en un secundario EJECUTADO (EjecutaSegmento en su primera draw): nunca se graba otra vez. Aqui, en su // [MT-EJECUTA]
+	// sitio y con su estado real: el verificador (firma de T == firma de lo materializado), los Transit de texturas de // [MT-EJECUTA]
+	// CommitBindings (anotan; la prevalidacion probo que no ponen barrera) y los ganchos de despues de la draw, en orden. // [MT-EJECUTA]
+	if (Mt::Ejecuta::g_activo && Mt::Ejecuta::SaltaEjecutada(m.flip_slot >= 0 || !emit.direct_run.empty() || MtModosXpr() || // [MT-EJECUTA]
+	                                                         HasShaderBufferWrites(state.vs_input_info.stage) || // [MT-EJECUTA]
+	                                                         (state.ps_active && HasShaderBufferWrites(state.ps_input_info.stage)))) { // [MT-EJECUTA]
+		auto& t = Mt::Ejecuta::t; // [MT-EJECUTA]
+		if (t.con_firma) { // (KYTY_MT_VERIFICA=1: sin el, cero coste) [MT-EJECUTA]
+			t.con_firma = false, ++t.c.verificadas; // [MT-EJECUTA]
+			const auto fs = Mt::FirmaKyty::Firma(m.pipeline, m.vertex_bindings.count, m.vertex_bindings.buffers.data(), m.vertex_bindings.offsets.data(), // [MT-EJECUTA]
+			                                     emit.indexed, m.index_binding.buffer, m.index_binding.offset, m.index_binding.type, m.rendering); // [MT-EJECUTA]
+			if (const int parte = Mt::EjecutaSeg::Compara(t.firma, fs); parte >= 0 && t.c.diferencias++ == 0) // [MT-EJECUTA]
+				std::snprintf(Mt::Ejecuta::g_primera_dif, sizeof Mt::Ejecuta::g_primera_dif, "draw %p, parte %s (T 0x%016llx serie 0x%016llx)", // [MT-EJECUTA]
+				              static_cast<const void*>(t.paquete), Mt::EjecutaSeg::NombreParte(static_cast<uint32_t>(parte)), // [MT-EJECUTA]
+				              static_cast<unsigned long long>(t.firma[static_cast<size_t>(parte)]), static_cast<unsigned long long>(fs[static_cast<size_t>(parte)])); // [MT-EJECUTA]
+		} // [MT-EJECUTA]
+		auto&                            bindings = m.binding_storage->Get(); // [MT-EJECUTA]
+		std::array<PreparedBindings*, 2> etapas {&bindings.vertex, bindings.pixel ? &*bindings.pixel : nullptr}; // [MT-EJECUTA]
+		TransitaTexturasCommit(buffer.Handle(), vk::PipelineBindPoint::eGraphics, std::span {etapas.data(), bindings.pixel ? 2u : 1u}, true); // [MT-EJECUTA]
 		return MtEjecutaGanchos(buffer, state, topology, primitive_restart_enable, m), true; // [MT-EJECUTA]
+	} // [MT-EJECUTA]
 	GrabaDraw(submit_id, buffer, draw, state, topology, emit, index_source, primitive_restart_enable, set_bind_debug,
 	          set_auto_debug, m);
 	return true;

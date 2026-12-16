@@ -1065,3 +1065,22 @@ avisos de uso tras liberar del control de cierre. FotoMt0Check OK. Sintaxis clan
   graphicsRun.cpp y extractorKyty.cpp: mismos errores que 6dd9349ac.
 - Riesgo que queda: un T de un tramo que llega tarde puede leer (sondeo, SRT) memoria del juego en la draw en curso tras el
   fin de la DCB; nunca se usa, pero si el juego desmapea esa memoria en ese instante seria un fallo de lectura.
+
+## 36. Hitos 5 y 6 de 3c (16/12): XPR sigue con EJECUTA; EjecutaSegmento real (`mt/ejecutaSeg.h`, `mt/firmaKyty.h`)
+
+- Hito 5: quitadas las guardias `!Ejecuta::g_activo` de XPR nativa y runs directos (graphicsRun.cpp). `run_serie`/`xpr_serie`
+  ciertos con EJECUTA: CorteT corta toda draw candidata y EjecutaSeg::Datos lo vuelve a comprobar en la serie (motivo XPR/run).
+- Hito 6: en la primera draw de cada segmento de un tramo Tomado, `FotoMtEjecutaSegmento`: (1) datos propios de TODAS las
+  draws (paquete, segmento, epoca de flips, cabecera, epoca de retiro TexMt::g_epoca y de imagenes leidas por T ANTES del
+  sondeo, ImageId + serial de cada uso); (2) PrevalidaKyty dentro de Prohibido::Ambito (buferes y args indirectos con
+  ObtainBuffer puro, adjuntos con PgAdjuntoMt + TransitProhibida, texturas de los PreparedBindings guardados) + regla de
+  repetidos; (3) CompruebaUnion + SeDescartaria; (4) EjecutaEnFlujo con barrera de lectura indirecta si alguna draw la lee.
+  Fallo antes de 4: el segmento entero a la serie (Ejecuta::Devuelve). La materializacion de cada draw sigue en SU sitio
+  (registros reales; Transit de texturas con apunta; ganchos en orden; nunca GrabaDraw: SaltaEjecutada).
+- Para que eso sea correcto la pasada corta el tramo en todo paquete que no sea de estado (CorteT::PaqueteCorta; marcas NOP
+  del port incluidas). Una draw de un segmento ya ejecutado va marcada aunque su epoca de flips cambie a mitad (si no, se
+  dibujaba dos veces: lo encontro EjecutaSegSim).
+- EJECUTA ya no exige KYTY_MT_VERIFICA; con ella, verificador: firma por draw (pipeline, vertices, indices, pase) de T contra
+  la de MaterializaDraw en la serie; log `[mt-ejecuta]` cada 5 s. Riesgo 3-4: FotoMtTermina espera a que ningun T este dentro
+  de una draw (contador seq_cst); T deja el tramo si ya es Tarde.
+- tests/EjecutaSegSim.cpp: 3 x 200 000 DCB (~75 M draws): 0 fallos; 8 controles detectados; TSan 0 avisos.

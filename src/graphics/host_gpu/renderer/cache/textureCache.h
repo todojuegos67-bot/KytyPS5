@@ -98,6 +98,7 @@ public:
 	public:
 		[[nodiscard]] const ImageDesc& Desc() const { return m_desc; }
 		[[nodiscard]] bool             HadHit() const { return static_cast<bool>(m_hit.id); } // (solo estadistica)
+		[[nodiscard]] ImageId          MtId() const { return m_hit.id; } // (hito 6: la imagen del acierto; la serie la comprueba con la epoca y el serial) [MT-EJECUTA]
 		// (paso 4) Vista de solo lectura para grabar, o null: solo con acierto, KYTY_MT=1 y pedido con una
 		// TexMt::Seccion abierta. Vale (no se destruye) mientras esa seccion siga abierta; la materializacion la
 		// compara (MtVistaSigue) y, si cambio, el orquestador descarta lo grabado desde esa draw.

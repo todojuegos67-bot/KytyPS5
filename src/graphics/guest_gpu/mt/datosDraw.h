@@ -11,6 +11,7 @@
 // Memoria acotada: Tope entradas por DCB (por encima: la draw no se graba, corta) y al empezar cada DCB se liberan las
 // entradas por encima de Recorte (las capacidades grandes de una DCB grande no se quedan).
 // Generico (B = PreparedBindings en el emulador; la simulacion usa el suyo).
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -36,7 +37,10 @@ struct Uso { // (Grabacion::UsoImagen)
 	bool     operator==(const Uso&) const = default;
 };
 
-template <class B>
+struct Nada { void Limpia() {} };
+
+// (hito 6) X: lo propio del emulador (Kyty: ids y descripciones de las imagenes de destino; la prueba: Nada).
+template <class B, class X = Nada>
 struct Datos {
 	const uint32_t*    paquete = nullptr; // el draw de la DCB (comprobacion: la foto y sus datos son del mismo paquete)
 	uint64_t           seg     = 0;       // Foto::seg
@@ -45,9 +49,18 @@ struct Datos {
 	std::vector<Uso>   usos;
 	B                  v {}, px {};
 	bool               ps = false;
+	// (hito 6, mt/ejecutaSeg.h) Leidas por T ANTES de buscar nada para la draw: si al ejecutar el segmento alguna cambio
+	// (algo retirado con EBR: programas, vistas, planes; o el conjunto de imagenes), los punteros e ids guardados pueden no
+	// valer: el segmento vuelve a la serie.
+	uint64_t                epoca_retiro   = 0; // TexMt::g_epoca
+	uint64_t                epoca_imagenes = 0; // TextureCache::ImageMtEpoch
+	std::array<uint64_t, 4> firma {};           // (verificador) pipeline, vertices, indices, pase (Firma::Parte)
+	X                       extra {};
 	void Limpia() {
 		paquete = nullptr, seg = 0, epoca_flips = 0, ps = false;
 		rangos.clear(), usos.clear();
+		epoca_retiro = epoca_imagenes = 0, firma = {};
+		extra.Limpia();
 	}
 };
 

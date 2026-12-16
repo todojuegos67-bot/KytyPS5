@@ -23,7 +23,7 @@
 
 namespace Libs::Graphics::Mt::CorteT {
 
-enum class Razon : uint8_t { Ninguna = 0, NoGrabada, Dispatch, Flip, AfterDraw, DirectRun, Xpr, Num };
+enum class Razon : uint8_t { Ninguna = 0, NoGrabada, Dispatch, Flip, AfterDraw, DirectRun, Xpr, Paquete, Num };
 
 [[nodiscard]] inline const char* Nombre(Razon r) noexcept {
 	switch (r) {
@@ -34,6 +34,7 @@ enum class Razon : uint8_t { Ninguna = 0, NoGrabada, Dispatch, Flip, AfterDraw, 
 		case Razon::AfterDraw: return "AfterDraw (pase de flip)";
 		case Razon::DirectRun: return "direct_run";
 		case Razon::Xpr: return "XPR/tabla";
+		case Razon::Paquete: return "paquete con efectos (hito 6)";
 		default: return "?";
 	}
 }
@@ -42,6 +43,18 @@ enum class Razon : uint8_t { Ninguna = 0, NoGrabada, Dispatch, Flip, AfterDraw, 
 [[nodiscard]] constexpr bool XprCandidata(uint32_t cabecera) noexcept {
 	return cabecera == 0xc0032500u || cabecera == 0xc0083800u || cabecera == 0xc0012d00u || cabecera == 0xc0032400u ||
 	       cabecera == 0xc0042700u || cabecera == 0xc0033500u;
+}
+
+// (hito 6) Un paquete entre draws (ni draw ni dispatch) que la pasada deja dentro del tramo: solo los de ESTADO (registros,
+// indices, instancias, base; NOP sin marca del port). Cualquier otro (copias, escrituras, eventos, IB, marcas del port) corta:
+// el secundario del tramo se ejecuta en su primera draw y lo que la serie haga entre medias quedaria detras.
+[[nodiscard]] constexpr bool PaqueteCorta(uint32_t opcode, bool marca_port) noexcept {
+	switch (opcode) {
+		case 0x10u: return marca_port;                                     // NOP
+		case 0x11u: case 0x12u: case 0x13u: case 0x26u: case 0x28u:        // SET_BASE, CLEAR_STATE, INDEX_BUFFER_SIZE, INDEX_BASE, CONTEXT_CONTROL
+		case 0x2au: case 0x2fu: case 0x69u: case 0x76u: case 0x79u: return false; // INDEX_TYPE, NUM_INSTANCES, SET_CONTEXT/SH/UCONFIG_REG
+		default: return true;
+	}
 }
 
 struct Entrada {

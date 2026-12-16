@@ -32,12 +32,12 @@ for a in archivos:
 # ninguna guardia en linea fuera de las dos conocidas, y todas leen g_activo
 t = open(raiz + '/' + archivos[0]).read()
 trozos = re.findall(r'/\*<MT-EJ\*/(.*?)/\*MT-EJ>\*/', t)
-ok = ok and all(x.strip() == '&& !Mt::Ejecuta::g_activo' for x in trozos) and len(trozos) == 2
+ok = ok and len(trozos) == 0  # (hito 5: las dos guardias en linea se quitaron; XPR/runs siguen con EJECUTA)
 print('trozos en linea:', trozos)
 c1 = sin_marca(t.replace('void CommandProcessor::Reset() {', 'void CommandProcessor::Reset() {\n\t(void)0;', 1)) != antes(archivos[0])
-c2 = sin_marca(t.replace('/*MT-EJ>*/', '&& true /*MT-EJ>*/ && true', 1)) != antes(archivos[0])
+c2 = sin_marca(t.replace('static bool EjecutaActivo() { // (hilo de render, una vez) [MT-EJECUTA]', 'static bool EjecutaActivo() { // (hilo de render, una vez)', 1)) != antes(archivos[0])
 print('control linea sin marca:', 'detectado' if c1 else 'NO detectado')
-print('control trozo sin marca:', 'detectado' if c2 else 'NO detectado')
+print('control linea [MT-EJECUTA] sin su marca:', 'detectado' if c2 else 'NO detectado')
 ok = ok and c1 and c2
 print('OK' if ok else 'FALLO')
 sys.exit(0 if ok else 1)
