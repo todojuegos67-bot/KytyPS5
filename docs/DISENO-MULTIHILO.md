@@ -1323,3 +1323,30 @@ comparados, ultima escritura por bloque de 64 B), `weave-reader.inc` (128 llamad
   draws (W 1/2/3). Con memoria GPU calibrada al log 071328-674 (12,6 % de draws, SIM_LEE_GPU=70): 91,8-92,1 % de los
   buferes los resuelve el worker (84,5-85,1 % de draws enteras). Controles: 1 constante antes de la observacion (2),
   2 anillo reutilizado antes (9 333), 4 sin validar (44) detectados; 3 memo sin punto seguro: TSan. TSan sin control: 0.
+
+## 44. (16/12, rama int-weave2-b2) Parte B2: workers, bucle de parcelas y trad1 diferido
+
+Adaptado de DevList1454/KytyPS5 (weave-base, GPL-2): `src/local/weave.cpp` (Start, WorkerMain, AutoWorkers),
+`weave-worker.inc` (TableBlocks<Weave::Worker> por llamada).
+- `mt/weaveWorker.h`: `NumWorkers` (2-4: 1 por cada 4 nucleos logicos, sin reservar ninguno; KYTY_MT_WEAVE_WORKERS),
+  `Reparto` (ranuras en orden de serie: el lector A publica parcelas Cortada con refs 2), `Workers` (ticket por parcela,
+  CAS Cortada -> Tomada, Ej::Hace con Weave::Constructor, Hecha + acabado + refs--), `Medidas::Linea` = linea
+  [mt-weave] B2: parcelas, draws resueltas por worker %, huecos por motivo (TablaPol::g_huecos), ns por llamada.
+- `mt/trad1Diferido.h` + table-xpr.inc: trad1 YA NO es hueco en el worker. `TableXpr::Trad1Peek` (sin escribir; tabla
+  publicada en `weave_trad1`), `RenderExecutor::WeaveTrad1Worker` usa el device de la entrada de la SERIE y anota la
+  prueba (Nota); `WeaveAplicaTrad1` (serie, en orden): Trad1EnableCoverage, misma entrada, registro, bufer vivo,
+  cobertura, Trad1RenoteWritten; false = la draw la hace la serie. `WeaveTablaDraw`: par del catalogo (como PrepEvaluate)
+  + TableBlocksT<Worker>.
+- `mt/weaveKyty.{h,cpp}`: KYTY_MT_WEAVE=1 (apagado por defecto) crea N executors worker (ReadCatalogOf papel 1+i, anillo
+  StreamBuffer 16 MiB con direccion de dispositivo = m_weave_ring, MhSecondaries::Pools propio) y arranca los hilos
+  (Kyty.WeaveN). Enganche: FotoMtCreaHilo (hilo de render) y la linea cada 5 s en FotoMt3aLog.
+- FALTA (no hecho aqui): que el lector A rellene `WeaveKyty::Lado::e` (el HW::Shader de cada draw de la parcela) y publique
+  en `WeaveKyty::Cola()`, y que el render (C) empalme llamando a WeaveAplicaTrad1 por nota. Sin eso los workers esperan.
+  El Hecho del emulador aun no anota las paginas que lee (Lee): hace falta antes de empalmar de verdad.
+- tests/WeaveWorkerSim.cpp (hilos reales; puente tablaParcela.h; V# de solo lectura por Resuelve<Worker> y escritos por
+  trad1 diferido; eventos del juego antes de cada envio): W 2/3/4 x semillas 11-13 x 1 M draws: 0 diferencias con la
+  serie sola, 81,8-82,8 % de draws validadas del worker, 93 % resueltas por el worker. Control 1 (el worker reutiliza la
+  prueba del envio anterior): 28 984-31 990 diferencias, DETECTADO. Control 2 (sin validar): DETECTADO. TSan 0 avisos.
+- Sintaxis (con -DKYTY_LOCAL_VULKAN_RECORDING: sin el, table-xpr.inc NO se compila y la comprobacion no ve nada):
+  renderDraw.cpp y graphicsRun.cpp igual que 5dc83534e, clang y -fms; weaveKyty.cpp 0 errores propios.
+  WeaveMt0Check 902489501, FotoMt0Check 1932a3a11, EjecutaMt0Check 01956ca22 OK.
