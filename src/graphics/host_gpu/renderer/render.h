@@ -684,6 +684,9 @@ public:
 	// drawn the same way without the native path's lookups (KYTY_TABLE_XPR=2).
 	[[nodiscard]] bool TableContinue(CommandBuffer& buffer, std::span<const uint64_t> commands, uint64_t index_base,
 	                                 uint64_t index_bytes, vk::IndexType index_type, const NativeXprDirectDraw* direct);
+	template <class Pol> // [MT-WEAVE]
+	[[nodiscard]] bool TableContinueT(CommandBuffer& buffer, std::span<const uint64_t> commands, uint64_t index_base, // [MT-WEAVE]
+	                                  uint64_t index_bytes, vk::IndexType index_type, const NativeXprDirectDraw* direct); // [MT-WEAVE]
 	// Table dispatches (KYTY_TABLE_DISPATCH): a dispatch drawn the table way, and the normal path's dispatches.
 	[[nodiscard]] bool TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uint32_t groups_y, uint32_t groups_z,
 	                                 uint64_t indirect_args, bool thread_dimensions);
@@ -810,6 +813,9 @@ private: // [MT-WEAVE]
 	std::unordered_set<uint64_t>           m_meta_clear_shaders; // (spec5: their shaders, Spec::ClearGuess)
 	TableResult TableTry(CommandBuffer& buffer, std::span<const uint64_t> commands, uint64_t index_base,
 	                     uint64_t index_bytes, vk::IndexType index_type, const NativeXprDirectDraw* direct);
+	template <class Pol> // (traslado weave parte 1: Mt::TablaPol::Politica::Serie / Worker, como Weave::Ordered / Worker) // [MT-WEAVE]
+	TableResult TableTryT(CommandBuffer& buffer, std::span<const uint64_t> commands, uint64_t index_base, uint64_t index_bytes, // [MT-WEAVE]
+	                      vk::IndexType index_type, const NativeXprDirectDraw* direct); // [MT-WEAVE]
 	TableResult TableDraw(CommandBuffer& buffer, TablePair& pair, TableVariant& variant,
 	                      const NativeXprDrawState& draw_state, std::span<const uint64_t> commands,
 	                      uint64_t index_base, uint64_t index_bytes, vk::IndexType index_type,
@@ -851,14 +857,21 @@ private: // [MT-WEAVE]
 	void                         TableRuns(TablePair& pair);
 	void                         TableReset(TablePair& pair);
 	[[nodiscard]] bool           TableEvaluate(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data);
+	template <class Pol> // [MT-WEAVE]
+	[[nodiscard]] bool TableEvaluateT(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data); // [MT-WEAVE]
 	// (prep-mt) The worker's evaluation of the current draw when still valid (1/0: TableEvaluate's result), else -1 (the
 	// caller evaluates). KYTY_PREP_VERIFICA: a sample evaluated here too and compared.
 	[[nodiscard]] int            PrepTry(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data);
 	void LotesTemplado(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data, uint32_t stages, uint32_t kind,
 	                   uint64_t t0); // (medir-lotes, KYTY_MEDIR_LOTES: solo mide)
 	void                         TableGather(const TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data);
+	template <class Pol> // [MT-WEAVE]
+	void TableGatherT(const TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data); // [MT-WEAVE]
 	[[nodiscard]] TableImageSet* TableSet(CommandBuffer& buffer, TablePair& pair, const TableVariant* variant,
 	                                      const NativeXprDrawState* draw_state);
+	template <class Pol> // [MT-WEAVE]
+	[[nodiscard]] TableImageSet* TableSetT(CommandBuffer& buffer, TablePair& pair, const TableVariant* variant, // [MT-WEAVE]
+	                                       const NativeXprDrawState* draw_state); // [MT-WEAVE]
 	[[nodiscard]] bool           TableBlocks(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data,
 	                                         std::array<vk::DeviceAddress, 2>& blocks, bool* writes);
 	template <class Pol> // [MT-WEAVE] (int-weave2-b: Mt::TablaPol::Politica::Serie / Worker)
