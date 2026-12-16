@@ -1131,3 +1131,34 @@ avisos de uso tras liberar del control de cierre. FotoMt0Check OK. Sintaxis clan
   tests/EmpalmeSim.cpp (hilos reales) 9 x ~5,2 M draws (W 2/3/4): 0 fallos; 4 controles detectados; TSan 0 avisos.
   Misma velocidad: 8,4 % de draws desde T (regla vieja) -> 13,2 % (K 12 + espera + empalme).
 - Apagado: EjecutaMt0Check 01956ca22 y FotoMt0Check 1932a3a11 OK; sintaxis clang y -fms: mismos errores que 58e407c5c.
+
+## 40. (16/12, rama int-weave-t) Puntos seguros + EBR para que T cree en las caches; empalme enganchado; modelo con el log
+
+- Datos (logs 055948-978 MT=0 y 061043-280 MT=1): ~9 900 draws/fot van por la RUTA DE TABLA (table_draws, SLOW Frame); la ruta
+  normal (MaterializaDraw + GrabaDraw) cuesta solo ~0,6 ms/fot (draw_us): saltarla en la serie (tarea 3) tiene ese techo.
+  Los tramos de T miden 3,26 draws de media: ~1,1 cortes "paquete con efectos" por draw (14,4 M de 12,8 M).
+- `mt/safepoint.h` (nuevo): `Ebr` (secciones por draw, Retira con epoca, Recoge sin esperar) + Safepoint (`Para`: la serie para
+  a los T, espera como mucho TopeNs = 40 us de espera propia, LimiteNs 50 us; si no salen, false y la escritura se difiere;
+  un T que ve la parada deja la draw como hueco).
+- `mt/cacheT.h` (nuevo): cache con UNA ruta `Resuelve<Politica>` para serie y T (misma funcion `crea`). T crea el objeto fuera
+  del cerrojo e inserta con try_lock (si no: hueco); la serie borra (lapida + EBR), rehace en su sitio solo con Safepoint (si
+  no: nodo nuevo + EBR), crece/rehace la tabla con Safepoint (si no: EBR de la tabla vieja). La serie nunca espera mas de
+  TopeNs: sin cerrojo a tiempo usa un nodo privado y deja la clave pendiente (los T que la tengan no pasan `Prevalida`).
+  `Prevalida` compara serial unico (ABA) y version del contenido.
+- graphicsRun.cpp: K=12 (`SubsegDraws`), espera <= 20 us y empalme enganchados: el T cierra subsegmento cada 12 draws
+  grabadas y publica `Listas`; antes de cada draw `Sigue`; la serie `Reclama(..., espera)`, y en Empalme
+  `Reparto::AceptaEmpalme` (nuevo en reparto.h; solo lo definitivo bajo `listas` y solo segmentos enteros). EjecutaSegmento
+  acepta Empalme leyendo solo [0, Nsegs) (vector reservado, sin realojar). Paso ya no lee `seg` de una foto no definitiva.
+  Log nuevo: EMPALME (tramos, draws, espera) y cortes "paquete con efectos" POR OPCODE (para saber que paquetes parten los tramos).
+- NO enganchado aun en el emulador: cacheT.h en TextureCache/BufferCache/desc-mt, la ruta de tabla en T y el salto de
+  MaterializaDraw (ver modelo: sin tramos mas largos no compensa).
+- Pruebas: CacheTSim (hilos reales) 10 x 3 M (W1) + 6 x 1 M (W2/W3): 0 fallos, espera max 47,9 us; controles 1 liberar sin
+  diferir (7 fallos), 2 rehacer sin Safepoint (671), 3 crecer sin Safepoint (cuelgue/UAF; TSan 5 avisos), 4 usar sin
+  prevalidar (947 560), 5 saltarse una draw no ejecutada (1). SafepointSim 10 x 1 M (W1) + 3 x 1 M (W2): 0 fallos, espera
+  max 48,4 us; controles 1 (12) y 2 (9 854). TSan: 0 avisos (CacheTSim 3 x 20 000, SafepointSim, EmpalmeSim); controles
+  con avisos. EmpalmeSim (ahora con AceptaEmpalme) 3 x 5 000 DCB (W 2/3/4, ~15,9 M draws): 0 fallos; controles 1-4
+  detectados. TablaCopiaSim 1 M, RepartoSim, GanchoCopiaSim, EjecutaSegSim, CorteDatosSim 1 M: OK. EjecutaMt0Check
+  01956ca22 y FotoMt0Check 1932a3a11 OK; sintaxis clang y -fms de graphicsRun.cpp: mismos errores que 8f14e1447.
+- `tests/ModeloWeaveT.py`: con T creando texturas y buferes, hasta 89,7 % de draws podrian ir a T, pero con 3,26 draws por
+  segmento la ganancia neta va de -10,6 a +1,2 ms; para +2 ms hacen falta >= 4,1 draws/segmento (caso mejor) o ~27 (medio).
+  El siguiente paso con datos: el log por opcode de los cortes y medir C_SEG (EjecutaSegmento real).

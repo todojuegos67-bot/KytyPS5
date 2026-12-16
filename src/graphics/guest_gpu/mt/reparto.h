@@ -212,6 +212,20 @@ private:
 	std::atomic<bool>     m_fin {false};
 };
 
+// (int-weave-t, docs §40) Regla de la serie para una draw de un tramo en Empalme (la usan graphicsRun.cpp y
+// tests/CacheTSim.cpp tal cual). `L` = Llega(t, i); `rel` = i - primera. Solo se usa lo definitivo al llegar (rel < L: foto
+// escrita y su subsegmento cerrado) y solo segmentos ENTEROS: la draw es la primera de su segmento (`primera_seg`: la foto
+// anterior no es del mismo segmento) o la anterior del mismo segmento ya se acepto (si no, el secundario ejecutado en una
+// draw posterior contendria una draw que la serie ya grabo: dos veces). `ult` = seg + 1 de la ultima aceptada (por DCB).
+// `control_sin_entero`: (solo la simulacion) acepta sin la regla de segmento entero.
+[[nodiscard]] inline bool AceptaEmpalme(uint32_t L, uint32_t rel, bool grabada, uint64_t seg, bool primera_seg, uint64_t& ult,
+                                        bool control_sin_entero = false) noexcept {
+	if (rel >= L || !grabada) return false;
+	if (!primera_seg && ult != seg + 1 && !control_sin_entero) return false;
+	ult = seg + 1;
+	return true;
+}
+
 // Copia de la DCB (hito 3): la pasada lee SOLO la copia; las fotos guardan la direccion ORIGINAL (la serie busca por ella).
 // Copiable: sin IB anidados ni bloques de registros indirectos (la pasada los leeria de la memoria del juego); si no, esa
 // DCB espera a la pasada al acabar (como antes).

@@ -38,7 +38,7 @@ struct Mundo {
 	Reparto::Cola     cola;
 };
 uint64_t Ahora() { return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); }
-void Gira(uint32_t v) { for (volatile uint32_t i = 0; i < v; ++i) {} }
+void Gira(uint32_t v) { for (uint32_t i = 0; i < v; ++i) asm volatile(""); }
 constexpr auto R = std::memory_order_relaxed;
 
 void GrabaTramo(Mundo& w, uint32_t t, std::mt19937_64& rng) {
@@ -108,6 +108,7 @@ void UnaDcb(Mundo& w, uint32_t W, std::mt19937_64& rng, Res& r, bool espera) {
 	std::vector<uint32_t> salida;
 	salida.reserve(w.n);
 	uint32_t fin_ej = 0;
+	uint64_t ult_seg = 0;
 	for (uint32_t i = 0; i < w.n; ++i) {
 		Gira(static_cast<uint32_t>(rng() % 500));
 		if (i < fin_ej) continue; // salio en el subsegmento ejecutado
@@ -129,7 +130,8 @@ void UnaDcb(Mundo& w, uint32_t W, std::mt19937_64& rng, Res& r, bool espera) {
 				} else if (f.grabada.load(R)) {
 					const uint32_t sg = f.seg.load(R);
 					const bool primera = i == tr.primera || !w.fotos[i - 1].grabada.load(R) || w.fotos[i - 1].seg.load(R) != sg;
-					if (primera || w.control == 2) {
+					// (int-weave-t, §40) la regla de graphicsRun.cpp tal cual (Tomado: L = n, misma regla)
+					if (Reparto::AceptaEmpalme(L, i - tr.primera, true, sg, primera, ult_seg, w.control == 2)) {
 						const Seg* s = nullptr;
 						for (uint32_t j = 0, ns = w.cola.Nsegs(t); j < ns; ++j)
 							if (w.segs[t][j].id == sg) s = &w.segs[t][j];
