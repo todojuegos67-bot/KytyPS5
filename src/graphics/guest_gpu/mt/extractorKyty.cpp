@@ -87,6 +87,10 @@ Modos CapturaModos(const RenderExecutor& ex) {
 	m.efecto_draw = m.efecto_draw || LocalVulkanRecording::PacketsEnabled(); // (record_draw)
 #endif
 	m.tabla = ex.MtTablaActiva();
+	m.efecto_draw = ex.MtModosXpr(); // (record_draw no es un efecto: ver Modos::paquetes) // [MT-BINDT]
+#ifdef KYTY_LOCAL_VULKAN_RECORDING // [MT-BINDT]
+	m.paquetes = LocalVulkanRecording::PacketsEnabled(); // [MT-BINDT]
+#endif // [MT-BINDT]
 	return m;
 }
 
@@ -397,7 +401,22 @@ ObservacionDraw Observacion(const Plan& p) {
 }
 
 uint32_t MideDeFoto(const Registros& regs, const Modos& modos, const GraphicContext& g, const RenderExecutor& ex, // [MT-BINDT]
-                    const PipelineCache& pc, const Extractor::Entrada& e) { // [MT-BINDT]
+                    const PipelineCache& pc, Extractor::Entrada e, uint32_t index_buffer_size, uint32_t stride, // [MT-BINDT]
+                    bool& indirecta_gpu) { // [MT-BINDT]
+	indirecta_gpu = false; // [MT-BINDT]
+	if (e.indirecta) { // (TryGpuIndirectDraw, su parte de registros; la de memoria (GPU sucia, mapeada) la decide la M) // [MT-BINDT]
+		using Prospero::PrimitiveType; // [MT-BINDT]
+		const auto     prim = regs.ucfg->GetPrimType(); // [MT-BINDT]
+		const uint32_t tam  = e.indexada ? 20u : 16u; // (DrawIndexedIndirectArgs / DrawIndirectArgs) // [MT-BINDT]
+		const bool     ok   = (e.gpu_args & 3u) == 0 && stride % 4u == 0 && stride >= tam && // [MT-BINDT]
+		                (e.indexada ? prim == PrimitiveType::kTriList && e.tipo_indice <= 1 && e.dir_indices != 0 && index_buffer_size != 0 // [MT-BINDT]
+		                            : prim == PrimitiveType::kTriList || prim == PrimitiveType::kTriStrip || prim == PrimitiveType::kTriFan || // [MT-BINDT]
+		                                  prim == PrimitiveType::kLineList || prim == PrimitiveType::kLineStrip || prim == PrimitiveType::kPointList); // [MT-BINDT]
+		if (!ok) return static_cast<uint32_t>(Motivo::Indirecta); // [MT-BINDT]
+		indirecta_gpu = true; // [MT-BINDT]
+		e.indirecta = false, e.gpu_args = 0, e.instancias = 1; // (se extrae como la draw que la serie graba) // [MT-BINDT]
+		e.cuenta = e.indexada ? index_buffer_size : 1u; // [MT-BINDT]
+	} // [MT-BINDT]
 	Fuente f; // [MT-BINDT]
 	f.regs = regs, f.modos = modos, f.graphics = &g, f.ex = &ex, f.pipelines = &pc; // [MT-BINDT]
 	const auto seccion = TexMt::Seccion::Abrir(); // (FindProgramMt / ResolveTextureDescT: hasta acabar) // [MT-BINDT]

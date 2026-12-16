@@ -913,3 +913,11 @@ de linea).
 - Modelo `tests/Medida3aSim.cpp` (el MISMO Decodifica contra una referencia de pm4Handlers): 3 x 1M y 10 x 3M, 0
   diferencias; controles detectados (instancias de 0x3a, tamano de indice de 0x35, direccion al reves, base indirecta);
   contadores con dos hilos y TSan 0 avisos, control contador plano detectado.
+- Log 20261216-031724 (3a): 0 % grabable. "Efecto de draw" 33,1 % = record_draw de TODAS las draws
+  (LocalVulkanRecording::PacketsEnabled(): la serie manda cada draw como paquete al grabador Kyty.Record): no es un efecto
+  del juego sino otra forma de grabar; T graba en su secundario y la M lo mete en ese flujo en orden. Ahora no corta
+  (Modos::paquetes, contado aparte). "Indirecta" 66,9 %: la serie ya las dibuja con los argumentos en la GPU
+  (TryGpuIndirectDraw: vkCmdDraw*Indirect sobre todo el bufer de indices) si se cumplen sus condiciones de registros
+  (lista de triangulos, indices de 16/32 bits, base y tamano, paso) y de memoria (mapeado, bytes escritos por la GPU: lo
+  decide la M). Las que cumplen lo de registros se miden como draw (Entrada sobre todo el bufer de indices). Medida 1 de
+  cada 8 draws (el extractor en cada draw alargaba la pasada y el render la esperaba en FotoMtTermina).

@@ -21,6 +21,7 @@ struct Ref { // lo que la serie pasaria al ejecutor (DrawIndexArgs / DrawAutoArg
 	bool     indexada = false, indirecta = false;
 	uint32_t cuenta = 0, instancias = 0, tipo = 0;
 	uint64_t dir = 0, gpu_args = 0;
+	uint32_t paso = 0;
 };
 struct Opc {
 	bool sin_instancias = false, tam_mal = false, dir_al_reves = false, sin_base = false;
@@ -60,14 +61,16 @@ void Genera(std::mt19937_64& r, const EntradaPm4::Estado& s, std::vector<uint32_
 		case 5: { // 0xc0032400 / 0xc0032500: data_offset, -, -, initiator
 			const uint32_t off = static_cast<uint32_t>(r() % 4096) * 4;
 			p[0] = forma == 4 ? 0xc0032400u : 0xc0032500u, p[1] = off, p[4] = 2;
-			ref  = {forma == 5, true, 1, 1, forma == 5 ? s.index_type_and_size : 0, 0, s.draw_indirect_args_base_addr + off};
+			ref  = {forma == 5, true, 1, 1, forma == 5 ? s.index_type_and_size : 0, forma == 5 ? s.index_base_addr : 0, s.draw_indirect_args_base_addr + off};
 			break;
 		}
 		default: { // 0xc0082c00 / 0xc0083800
 			const bool     ix  = r() % 2 == 0;
 			const uint32_t off = static_cast<uint32_t>(r() % 4096) * 4;
 			p[0] = ix ? 0xc0083800u : 0xc0082c00u, p[1] = off;
-			ref  = {ix, true, 1, 1, ix ? s.index_type_and_size : 0, 0, s.draw_indirect_args_base_addr + off};
+			p[8] = 20 + static_cast<uint32_t>(r() % 4) * 4;
+			ref  = {ix, true, 1, 1, ix ? s.index_type_and_size : 0, ix ? s.index_base_addr : 0, s.draw_indirect_args_base_addr + off};
+			ref.paso = p[8];
 			break;
 		}
 	}
@@ -84,7 +87,7 @@ bool Igual(const Extractor::Entrada& e, const Ref& r, const Opc& o, const uint32
 	if (o.sin_base && x.indirecta) x.gpu_args -= s.draw_indirect_args_base_addr;
 	const uint32_t tipo = x.indexada ? x.tipo_indice : 0;
 	return x.indexada == r.indexada && x.indirecta == r.indirecta && x.cuenta == r.cuenta && x.instancias == r.instancias &&
-	       tipo == r.tipo && (x.indexada && !x.indirecta ? x.dir_indices == r.dir : true) && x.gpu_args == r.gpu_args;
+	       tipo == r.tipo && (x.indexada ? x.dir_indices == r.dir : true) && (r.paso == 0 || EntradaPm4::PasoIndirecto(p) == r.paso) && x.gpu_args == r.gpu_args;
 }
 
 uint64_t Corre(uint64_t semilla, uint64_t n, const Opc& o, uint64_t& raros) {

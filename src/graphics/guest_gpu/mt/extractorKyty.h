@@ -60,6 +60,10 @@ struct Modos {
 	bool particula_nativa = false; // FrameGen::ParticleNativeWanted (ParticleNativeCapture, por VS)
 	// Informativo para la M (no corta): modo tabla; TableStore va como efecto en orden tras la draw.
 	bool tabla = false;
+	// [MT-BINDT] (paso 3a, log 20261216-031724: 33,1 % "efecto de draw" = todo) record_draw = LocalVulkanRecording::PacketsEnabled(): // [MT-BINDT]
+	// [MT-BINDT] la serie manda la draw como paquete al grabador Kyty.Record (otra forma de grabar, no un efecto): T la graba en // [MT-BINDT]
+	// [MT-BINDT] su secundario, que la M mete en ese mismo flujo en orden. No corta; se cuenta aparte. // [MT-BINDT]
+	bool paquetes = false; // [MT-BINDT]
 };
 // Hilo de render.
 [[nodiscard]] Modos CapturaModos(const RenderExecutor& ex);
@@ -141,8 +145,11 @@ using Plan = Extractor::Plan<Fuente>;
 // [MT-BINDT] (paso 3a, docs §30) T, en el hilo de la foto: los pasos 1-5 del extractor (Extractor::Extraer, sin sondeo) para la // [MT-BINDT]
 // [MT-BINDT] draw `e` con los registros de la foto y los modos del trozo. Devuelve el Trad::Motivo (0 = grabable en T), // [MT-BINDT]
 // [MT-BINDT] o 255 si no quedaba TexMt::Seccion libre. Solo mide. // [MT-BINDT]
+// [MT-BINDT] `indirecta_gpu` (salida): era una indirecta que la serie dibuja con los argumentos en la GPU // [MT-BINDT]
+// [MT-BINDT] (TryGpuIndirectDraw: vkCmdDraw*Indirect, lista de triangulos sobre todo el bufer de indices): se mide como draw. // [MT-BINDT]
 [[nodiscard]] uint32_t MideDeFoto(const Registros& regs, const Modos& modos, const GraphicContext& g, const RenderExecutor& ex, // [MT-BINDT]
-                                  const PipelineCache& pc, const Extractor::Entrada& e); // [MT-BINDT]
+                                  const PipelineCache& pc, Extractor::Entrada e, uint32_t index_buffer_size, uint32_t stride, // [MT-BINDT]
+                                  bool& indirecta_gpu); // [MT-BINDT]
 [[nodiscard]] uint32_t BindingsDeFoto(const Registros& regs, const GraphicContext& g, const RenderExecutor& ex, // [MT-BINDT]
                                       const PipelineCache& pc, uint64_t& hash); // [MT-BINDT]
 

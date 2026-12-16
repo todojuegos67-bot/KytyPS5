@@ -56,21 +56,31 @@ inline Resultado Decodifica(const uint32_t* packet, const Estado& s, Extractor::
 			if (cmd != 0xc0032400u && cmd != 0xc0032500u) return FormaRara;
 			e.indexada = op == 0x25, e.indirecta = true, e.cuenta = 1, e.instancias = 1;
 			e.gpu_args = s.draw_indirect_args_base_addr + b[0], e.tipo_indice = s.index_type_and_size;
+			e.dir_indices = e.indexada ? s.index_base_addr : 0; // (TryGpuIndirectDraw: todo el bufer de indices)
 			return Bien;
 		case 0x2c: // IT_DRAW_INDIRECT_MULTI
 		case 0x38: // IT_DRAW_INDEX_INDIRECT_MULTI
 			if (cmd != 0xc0082c00u && cmd != 0xc0083800u) return FormaRara;
 			e.indexada = op == 0x38, e.indirecta = true, e.cuenta = 1, e.instancias = 1;
 			e.gpu_args = s.draw_indirect_args_base_addr + b[0], e.tipo_indice = s.index_type_and_size;
+			e.dir_indices = e.indexada ? s.index_base_addr : 0;
 			return Bien;
 		default: return NoEsDraw;
 	}
+}
+
+// El paso en bytes entre argumentos indirectos (DrawIndirectMulti: palabra 7 de datos; las otras: un solo argumento).
+inline uint32_t PasoIndirecto(const uint32_t* packet) {
+	const uint32_t op = (packet[0] >> 8u) & 0xffu;
+	if (op == 0x2c || op == 0x38) return packet[1 + 7];
+	return op == 0x25 ? 20u : 16u;
 }
 
 // Contadores (el hilo de la foto suma, el de render lee para el log): atomicos relajados.
 struct Medida {
 	static constexpr uint32_t MaxMotivos = 64;
 	std::atomic<uint64_t> draws {0}, grabables {0}, ns {0}, forma_rara {0}, no_es_draw {0}, seccion_llena {0};
+	std::atomic<uint64_t> medidas {0}, grabables_indirectas {0}, con_paquetes {0}; // (muestra 1 de cada 8: medidas)
 	std::atomic<uint64_t> motivo[MaxMotivos] {};
 	void Suma(std::atomic<uint64_t>& a, uint64_t n = 1) noexcept { a.fetch_add(n, std::memory_order_relaxed); }
 };
