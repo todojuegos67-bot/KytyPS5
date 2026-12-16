@@ -15,7 +15,19 @@ sustituidas = {
     'src/local/table-xpr.inc': [
         'bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data,',
         '                                 std::array<vk::DeviceAddress, 2>& blocks, bool* writes) {',
-        '\tauto&      upload       = buffer_cache.GetTableUploadBuffer();'],
+        '\tauto&      upload       = buffer_cache.GetTableUploadBuffer();',
+        # (int-weave2-b2) escrituras de la serie a la tabla trad1 -> atomic_ref relajado (TableXpr::T1St / Trad1Store)
+        '\t\t\t\t\t\t\t\t\t\trange->coverage = buffer_cache.GpuCoverageEpoch();',
+        '\t\t\t\t\t\t\tif (eligible) range->registration = buffer_cache.RegistrationEpoch(); // (bloques-rapido)',
+        '\t\t\t\t\t\t\t\t\trange->used = ++table.trad1_clock;',
+        '\t\t\t\t\t\t\t\t*range = {.address      = address,',
+        '\t\t\t\t\t\t\t\t          .size         = size,',
+        '\t\t\t\t\t\t\t\t          .device       = device,',
+        '\t\t\t\t\t\t\t\t          .owner        = id,',
+        '\t\t\t\t\t\t\t\t          .owner_buffer = owner,',
+        '\t\t\t\t\t\t\t\t          .registration = buffer_cache.RegistrationEpoch(),',
+        '\t\t\t\t\t\t\t\t          .coverage     = buffer_cache.GpuCoverageEpoch(),',
+        '\t\t\t\t\t\t\t\t          .used         = ++table.trad1_clock};'],
 }
 ok = True
 for a in archivos:

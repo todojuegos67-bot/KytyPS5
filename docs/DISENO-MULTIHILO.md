@@ -1378,3 +1378,7 @@ Adaptado de DevList1454/KytyPS5 (weave-base, GPL-2): `src/local/weave.cpp` (Star
 - tests/WeaveEbrSim.cpp: cache modelada (tabla de nodos reescritos y retirados; rehecha EN SU SITIO bajo Para), W 2/4,
   3 M operaciones: 0 lecturas de liberados, 0 incoherentes, espera de la serie <= 49,6 us (< 50). Control 1 (worker sin
   seccion EBR): 35 528 lecturas de liberados, DETECTADO. Control 2 (serie sin Para): 33 888, DETECTADO. TSan 0 avisos.
+- (4.a tanda) Carrera trad1 cerrada: las escrituras de la serie a TableXpr::Trad1Range van por atomic_ref relajado
+  (TableXpr::T1St / Trad1Store, campo a campo, la direccion la ultima; lineas [MT-WEAVE]) y las lecturas del worker
+  tambien (Trad1Peek / Trad1Dif::LeeEntrada). En x86 es el mismo mov: MT=0 igual. WeaveMt0Check acepta exactamente
+  esas lineas sustituidas (lista `sustituidas`); su control sigue detectando una linea sin marca.
