@@ -1,4 +1,5 @@
 #include "vulkan-recording.h"
+#include "live-switch.h" // (weave-recording-api.inc)
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "live-census.h"
 #include "live-counters.h"
@@ -606,6 +607,7 @@ inline bool SinVaciarDirectas() {
     }();
     return on;
 }
+#include "weave-recording.inc" // (DevList1454/KytyPS5 weave-base, GPL-2)
 #include "local-vulkan-recording.inc"
 } // namespace
 
@@ -866,4 +868,5 @@ void AdoptProducer(void* stream) {
     if (owned_producer) std::abort();
     adopted_producer = static_cast<Stream*>(stream);
 }
+#include "weave-recording-api.inc" // (DevList1454/KytyPS5 weave-base, GPL-2)
 } // namespace LocalVulkanRecording

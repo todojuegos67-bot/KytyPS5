@@ -97,4 +97,39 @@ public:
     ProducerScope(const ProducerScope&) = delete;
     ProducerScope& operator=(const ProducerScope&) = delete;
 };
+// --- Copiado/adaptado de DevList1454/KytyPS5 (weave-base, GPL-2) ---
+// A weave worker's calls recorded apart (weave.h). The worker has no producer: between BeginApart and EndApart every
+// call it records goes, numbered, into a buffer of its own, from a pool of this file's chunks, and none reaches the
+// driver. It records through ApartMarker() as its command buffer (the address of an object of this file's: no driver
+// handle equals it); a direct call on the marker fails the buffer. The GPU thread, a producer, splices parts of the
+// buffer into its own stream, in order: SpliceApartPart enqueues calls [begin, end) as one packet, published at once,
+// whose replay on the recording worker writes `target` over each call's marker and executes it, carrying on from where
+// the last part of the same buffer stopped; the calls before `begin` no part took are destroyed unexecuted, and with
+// `last` the calls after `end` too. A buffer no part takes destroys its calls unexecuted. Nothing here changes how any
+// other call is recorded or replayed.
+class Apart;
+VkCommandBuffer_T* ApartMarker();
+void BeginApart();
+// The open buffer closed and handed over: with `keep`, once every call's first captured word is proven the marker;
+// null when not kept or not so proven (the buffer destroyed).
+std::shared_ptr<Apart> EndApart(bool keep);
+// GPU thread: false, nothing enqueued, for a range the buffer doesn't hold or one before the last part's end.
+bool SpliceApartPart(const std::shared_ptr<Apart>& buffer, VkCommandBuffer_T* target, uint64_t begin, uint64_t end,
+                     bool last, uint64_t secondary_tick = 0);
+// KYTY_WEAVE_SECONDARIES (live weave_secondaries, 0 by default; the device's VK_KHR_maintenance7 only where the
+// weave will run and the variable, set or not, reads 1). SecondaryPasses: the device has it (SetSecondaryDevice, at its
+// creation), the weave is active (SetSecondaryWeave: Weave's Start and Resume, Pause and Shut) and the switch is 1: the
+// GPU thread's passes begin with both contents flags, and a worker records each whole strand in one pass as a secondary.
+void SetSecondaryDevice(bool enabled);
+void SetSecondaryWeave(bool active);
+[[nodiscard]] bool SecondaryPasses() noexcept;
+// A strand's calls [0, end) run into `secondary` (begun by the buffer's worker after EndApart, before the buffer is
+// handed on, and ended by it) and kept with the buffer: SpliceApartPart with a tick executes it in place of the part's
+// replay when the part is [0, end) and last; otherwise it goes back unexecuted when the buffer is released. `back`
+// returns it to its pool with the tick of the command buffer it was executed into (0: not executed).
+using SecondaryBack = void (*)(void* pool, VkCommandBuffer_T* secondary, uint64_t tick);
+bool RecordApartSecondary(Apart& buffer, VkCommandBuffer_T* secondary, uint64_t end);
+void KeepApartSecondary(Apart& buffer, VkCommandBuffer_T* secondary, uint64_t end, SecondaryBack back, void* pool);
+// The calls the calling thread recorded into its open buffer so far (a made draw's calls are [before, after)).
+uint64_t ApartCalls();
 }

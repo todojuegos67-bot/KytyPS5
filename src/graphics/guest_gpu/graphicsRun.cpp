@@ -26,6 +26,9 @@
 #include "local/sync-stats.h"
 #include "local/copia1.h" // (copia1)
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/guest_gpu/scout.h"
+#include "weave.h"
+#include "weave-parcel.h"
 #include "local/anti-lag.h"
 
 #include "common/assert.h"
@@ -6024,6 +6027,13 @@ struct Render1Step {
 };
 
 static bool BlendedDraw(const HW::Context& ctx); // (modo4-mezcla)
+
+#if defined(KYTY_LOCAL_VULKAN_RECORDING) && defined(KYTY_WEAVE_TRASLADO) // (en obras)
+// (Copiado/adaptado de DevList1454/KytyPS5 weave-base, GPL-2)
+#include "weave-reader.inc"
+#include "weave-order.inc"
+#include "weave-copies.inc"
+#endif
 
 void CommandProcessor::ProcessPm4(Pm4Execution& execution, size_t stop_depth) {
 	auto* const spec = Spec::Current();

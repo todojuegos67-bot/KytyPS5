@@ -96,7 +96,7 @@ bool SpliceApartPart(const std::shared_ptr<Apart>& buffer, VkCommandBuffer_T* ta
         const Segment segment {&part, sizeof(part)};
         LiveCounters::Add(LiveCounters::WeaveSecondaries);
         if (LocalVulkanRecording::EnqueuePacket(ReplayApartExecute, {&segment, 1}, buffer)) {
-            if (producer) producer->Flush();
+            if (auto* producer = Producer()) producer->Flush();
         } else {
             LocalVulkanRecording::ReplayInline(ReplayApartExecute, {&segment, 1});
         }
@@ -106,7 +106,7 @@ bool SpliceApartPart(const std::shared_ptr<Apart>& buffer, VkCommandBuffer_T* ta
     const Segment segment {&part, sizeof(part)};
     if (LocalVulkanRecording::EnqueuePacket(ReplayApartPart, {&segment, 1}, buffer)) {
         // (Published now: a part is hundreds of calls in one entry, which would otherwise wait for 127 more.)
-        if (producer) producer->Flush();
+        if (auto* producer = Producer()) producer->Flush();
     } else {
         LocalVulkanRecording::ReplayInline(ReplayApartPart, {&segment, 1});
     }

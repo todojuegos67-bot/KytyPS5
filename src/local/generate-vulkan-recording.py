@@ -259,17 +259,29 @@ def generate(registry, header):
                                 f'{1 if "2" in name else 0} | LiveCensus::g_queue, 0);')
         if ok:
             deferred.append(name)
-            declarations.append('    if (auto* stream = pAllocator == nullptr ? RecordingStream() : nullptr) {'
-                                if allocator else '    if (auto* stream = RecordingStream()) {')
-            declarations.append('        if (stream->Enqueue([&](Writer& writer) {')
-            declarations.extend('            ' + c for c in copies)
             mutates_state = (name.startswith('vkCmdSet') or name.startswith('vkCmdBindPipeline') or
                              name.startswith('vkCmdBindShaders') or name.startswith('vkCmdExecute') or
                              name.startswith('vkCmdBeginRenderPass') or name.startswith('vkCmdNextSubpass'))
             invalidate = 'InvalidateRawState(); ' if mutates_state else ''
-            declarations.append(f'            writer.Command([=] {{ {invalidate}original.{name}({", ".join(args)}); }});')
-            declarations.append(f'        }})) {{ {mark}return; }}')
+            # (Copiado/adaptado de DevList1454/KytyPS5 weave-base, GPL-2) captura en lambda para poder ir al stream
+            # o al buffer aparte de un worker del weave (ApartStream; weave-recording.inc).
+            declarations.append('    auto capture = [&](Writer& writer) {')
+            declarations.extend('        ' + c for c in copies)
+            declarations.append(f'        writer.Command([=] {{ {invalidate}original.{name}({", ".join(args)}); }});')
+            declarations.append('    };')
+            declarations.append('    if (auto* stream = pAllocator == nullptr ? RecordingStream() : nullptr) {'
+                                if allocator else '    if (auto* stream = RecordingStream()) {')
+            declarations.append(f'        if (stream->Enqueue(capture)) {{ {mark}return; }}')
+            if name.startswith('vkCmd'):
+                declarations.append('    } else if (auto* apart = ApartStream()) [[unlikely]] {')
+                declarations.append('        apart->Enqueue(capture);')
+                declarations.append('        return;')
             declarations.append('    }')
+        # (weave-base) Una orden sobre el marcador aparte que no se pudo grabar no llega al driver: falla el buffer.
+        if params and params[0].findtext('type') == 'VkCommandBuffer' and params[0].findtext('name') == 'commandBuffer':
+            fail_value = '' if ret == 'void' else ' VK_ERROR_UNKNOWN' if ret == 'VkResult' else ' {}'
+            declarations.append('    if (commandBuffer == Marker()) [[unlikely]] { FailApart(); '
+                                f'return{fail_value}; }}')
         # A progress query observes previously submitted work and neither
         # accesses a command pool nor executes commands still being recorded.
         # Preserve the real query; do not wait for our CPU recording queue.
