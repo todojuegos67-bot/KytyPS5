@@ -248,6 +248,7 @@ private:
 	uint32_t            m_draw_run_skip = 0;
 	bool                m_state_only    = false;
 	Mt::Foto::Pasada*   m_foto_mt = nullptr; // [MT-FOTO]
+	uint64_t            m_foto_saved_gen = 0; // (int-weave-c, §40) sube en cada escritura de m_saved_ctx: la foto por delta no lo compara si no cambio [MT-EJECUTA]
 	void FotoMtPaso(const uint32_t* packet, uint32_t opcode); // [MT-FOTO]
 	void FotoMtAnota(const uint32_t* packet, uint32_t opcode) noexcept; // [MT-FOTO]
 	void FotoMtVigilaPaso(Mt::Foto::RastroEscrituras& r, const uint32_t* packet, uint32_t opcode) noexcept; // [MT-FOTO]
@@ -255,6 +256,7 @@ private:
 	[[nodiscard]] int  FotoMtIndirecto(const uint32_t* packet, uint32_t remaining_dw, uint32_t opcode); // [MT-FOTO]
 	void FotoMtEscanea(Mt::Foto::Pasada& p, std::span<const uint32_t> commands, uint32_t nivel); // [MT-FOTO]
 	void FotoMtToma(Mt::Foto::Estado& e) const; // [MT-FOTO]
+	const Mt::Foto::Estado& FotoMtTomaDelta(Mt::Foto::Pasada& p); // (int-weave-c, §40) [MT-EJECUTA]
 	[[nodiscard]] bool FotoMtIgual(const Mt::Foto::Estado& e) const; // [MT-FOTO]
 	[[nodiscard]] bool FotoMtIgualClase(const Mt::Foto::Estado& e, uint32_t clase) const; // [MT-FOTO]
 	void FotoMtEfectivo() noexcept; // [MT-FOTO]

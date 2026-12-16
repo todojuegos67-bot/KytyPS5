@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_GUEST_GPU_MT_FOTOSTATS_H_
 // (kyty-base-multihilo, paso 6b, docs §28) Contadores de la FOTO de estado por draw (mt/fotoEstado.h): solo el hilo de
 // render los toca. Sin tipos de Kyty: los imprime el log [mt] (enganche.h).
+#include "graphics/guest_gpu/mt/mtCoste.h" // (int-weave-c) [MT-EJECUTA]
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -23,6 +24,8 @@ struct Stats {
 	uint64_t pasada_ns = 0, compara_ns = 0, espera_ns = 0, render_ns = 0; // pasada (en su hilo); en el hilo de render: comparar, esperar fotos, lanzar
 	uint64_t bytes_foto = 0; // sizeof de una foto (registros de contexto, guardados, uconfig, shader y estado de draw)
 	uint64_t bytes_max  = 0; // lo maximo que ocupo el vector de fotos de una DCB
+	uint64_t bytes_estado = 0; // (int-weave-c) sizeof(Estado) [MT-EJECUTA]
+	uint64_t bytes_delta = 0; // (int-weave-c, §40) bytes de los estados por delta (deltas + claves) [MT-EJECUTA]
 	uint32_t frame = 0, frame_log = 0;
 	bool     hay_primera = false;
 	char     primera[2048] {};
@@ -66,6 +69,8 @@ inline void Log(double seg, bool verifica) {
 	            static_cast<double>(s.render_ns + s.espera_inicio_ns + s.espera_cierre_ns + s.espera_ns + s.compara_ns) / 1e6 / f,
 	            static_cast<double>(s.render_ns) / 1e6 / f, static_cast<double>(s.espera_inicio_ns) / 1e6 / f,
 	            static_cast<double>(s.espera_cierre_ns) / 1e6 / f);
+	std::printf("; FOTO POR DELTA %.0f B de media por foto (estado entero %zu B: %.1f %%)", s.fotos != 0 ? static_cast<double>(s.bytes_delta) / static_cast<double>(s.fotos) : 0.0, // [MT-EJECUTA]
+	            static_cast<size_t>(s.bytes_estado), s.fotos != 0 ? 100.0 * static_cast<double>(s.bytes_delta) / static_cast<double>(s.fotos) / static_cast<double>(s.bytes_estado != 0 ? s.bytes_estado : 1) : 0.0); // [MT-EJECUTA]
 	std::printf("; ESPERAS DEL HILO DE RENDER: DCB acabadas sin esperar %llu, saltadas por pasada ocupada %llu, sin fotos por no copiables %llu, copiar la DCB %.3f ms/frame, esperar fuera de draw %.3f ms/frame", // [MT-EJECUTA]
 	            static_cast<unsigned long long>(s.sin_espera), static_cast<unsigned long long>(s.ocupadas), static_cast<unsigned long long>(s.no_copiables), // [MT-EJECUTA]
 	            static_cast<double>(s.copia_ns) / 1e6 / f, static_cast<double>(s.en_draw_ns) / 1e6 / f); // [MT-EJECUTA]
@@ -95,7 +100,9 @@ inline void Log(double seg, bool verifica) {
 	s.dif_todo = s.efectivo_comparadas = s.efectivo_dif = s.efectivo_sin_ejecutar = 0;
 	s.pasada_ns = s.compara_ns = s.espera_ns = s.render_ns = s.bytes_max = 0;
 	s.espera_inicio_ns = s.espera_cierre_ns = s.escaneo_ns = 0;
+	s.bytes_delta = 0; // [MT-EJECUTA]
 	s.sin_espera = s.ocupadas = s.no_copiables = s.copia_ns = s.en_draw_ns = 0; // [MT-EJECUTA]
+	::MtCoste::Log(fr); // (int-weave-c, §40) [MT-EJECUTA]
 	s.frame_log = s.frame;
 }
 

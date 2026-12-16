@@ -13,6 +13,7 @@
 // Con KYTY_MT=1 el juego sigue por la serie: solo se calcula (y compara). KYTY_MT=0: nadie crea una Pasada.
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/mt/fotoBusca.h"
+#include "graphics/guest_gpu/mt/fotoDelta.h" // (int-weave-c, §40: foto por delta) [MT-EJECUTA]
 #include "graphics/guest_gpu/mt/fotoStats.h"
 #include "local/speculation-state.h"
 
@@ -42,6 +43,9 @@ struct Estado {
 	uint64_t         synthetic_occlusion_counter = 0;
 	bool             predicate_skip = false;
 };
+// (int-weave-c, §40) Las fotos de una DCB por delta (mt/fotoDelta.h): la pasada apunta, T y la serie reconstruyen. [MT-EJECUTA]
+using Delta  = DeltaDe<Estado, TopeFotos>; // [MT-EJECUTA]
+using Lector = Delta::Lector; // (uno por hilo lector) [MT-EJECUTA]
 
 // Los ultimos paquetes que vio el bucle de ProcessPm4 (direccion y opcode), para saber en la primera diferencia que
 // paquetes recorrio la pasada y cuales la serie antes del mismo draw (uno que la serie toma por otro camino no sale).
@@ -88,6 +92,7 @@ struct Foto {
 	uint32_t        n_escrituras = 0; // (con VERIFICA) cuantas llevaba el rastro de la pasada al tomar la foto
 	uint32_t        opcode = 0, anterior = 0; // su opcode y el del paquete anterior de la pasada
 	Rastro          rastro; // (con KYTY_MT_VERIFICA=1) los paquetes de la pasada antes de este
+	// (int-weave-c, §40) `e`: con Pasada::por_delta la pasada NO lo escribe (el estado esta en Pasada::delta). [MT-EJECUTA]
 	Estado          e;
 	uint32_t        bindt_motivo = 0; // (KYTY_MT_BINDT=2, draws) ExtractorKyty::BindingsDeFoto en el hilo de la foto
 	uint64_t        bindt_hash   = 0;
@@ -123,6 +128,9 @@ struct Pasada {
 	// tabla sucia o que el escaneo no vio (rama de IB, IB anidado de mas) para la pasada.
 	std::vector<uint64_t> tablas_limpias, tablas_sucias;
 	std::atomic<bool>     parar {false}, salido {false}; // (cierre del juego: el hilo sale del bucle)
+	Delta                 delta; // (int-weave-c, §40) los estados de las fotos de la DCB, por delta [MT-EJECUTA]
+	bool                  por_delta = false; // (hilo de la pasada, antes de publicar) esta DCB va por delta (EJECUTA: g_rep) [MT-EJECUTA]
+	uint64_t              saved_gen = 0, w_bytes = 0; // (hilo de la pasada) m_foto_saved_gen de la foto anterior; bytes de las fotos [MT-EJECUTA]
 	std::atomic<bool>     abortar {false}; // (hito 3) la serie ya acabo esta DCB: la pasada sigue el estado sin hacer fotos ni tramos [MT-EJECUTA]
 	// Contadores del hilo de la pasada; el render los suma a Stats cuando `lista` (acquire).
 	uint64_t w_ns = 0, w_fotos = 0, w_dcbs = 0, w_incompletas = 0, w_sobre_tope = 0, w_parcheadas = 0, w_corte_gpu = 0,

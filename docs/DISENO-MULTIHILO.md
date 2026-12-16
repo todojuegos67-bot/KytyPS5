@@ -1162,3 +1162,43 @@ avisos de uso tras liberar del control de cierre. FotoMt0Check OK. Sintaxis clan
 - `tests/ModeloWeaveT.py`: con T creando texturas y buferes, hasta 89,7 % de draws podrian ir a T, pero con 3,26 draws por
   segmento la ganancia neta va de -10,6 a +1,2 ms; para +2 ms hacen falta >= 4,1 draws/segmento (caso mejor) o ~27 (medio).
   El siguiente paso con datos: el log por opcode de los cortes y medir C_SEG (EjecutaSegmento real).
+## 40. (16/12, rama int-weave-c) Coste de KYTY_MT=1 sin ejecutar ([mt-coste]) y foto por delta (`mt/mtCoste.h`, `mt/fotoDelta.h`)
+
+- **El "+1 ms" de MT=1** (log 060204 frente a 055948) compara una ventana suelta (15,36 frente a 14,32). Con las ventanas
+  estables de 250-300 fot (sin picos >17 ms): MT=0 15,43 ms/fot (grafica 12,33 + ACB 3,10, 9 ventanas), MT=1 15,90
+  (12,68 + 3,22, 14 ventanas): **+0,47 ms** (+0,35 grafica, +0,12 ACB), con fps distintos (57 frente a 55) y ruido de
+  ventana a ventana de +-0,5 ms. Lo que MT=1 anade a la serie sin T: CacheMt=1 (aciertos sin cerrojo: en general AHORRAN:
+  saltan el cerrojo y el mapa), desc-mt (comprobar el hueco en cada acierto de ResolveTexture y publicar en cada fallo),
+  sellos §13 (MhPublishClean en CADA SynchronizeBuffer: cerrojo de region por pagina), tabla de vistas (MtPublicarVista
+  en cada Find*: reescribia la entrada aunque fuera la misma), indice mh + EBR (solo al registrar/borrar), FindImageMt
+  (~120 FindImage/fot en el log: despreciable), Copia::Toma por DCB (0,001 ms/fot en [mt-foto]).
+- Microbenchmark (`tests/MtCosteBench.cpp`, ns por llamada, un hilo, cerrojo sin contencion): mh-sellos 24,8 -> 11,6
+  (x2,1), vistas misma vista 9,2 -> 9,3 (sin la escritura: sin invalidar la linea a los lectores), desc-comprueba 9,5,
+  desc-publica 39,7, medidor 6,5. El cerrojo de region es el mismo que toman VirtualProtect y los fallos de los hilos del
+  juego ([prot-lote]: ~1800 rangos/5 s en el hilo aparte): con contencion el sello por pagina puede esperar microsegundos;
+  ahora, en el caso estable (pagina ya sellada con la epoca actual), no se toma.
+- **Arreglos**: `BcMh::YaSellada` (MhPublishClean salta la pagina si su sello == epoca sin cerrojo + 1: el cerrojo daria el
+  mismo sello o ninguno; si la epoca cambia a la vez queda el viejo y T falla = conservador). `TablaVistas::Publicar` no
+  reescribe una entrada igual (ni sube la secuencia).
+- **[mt-coste]** (cada 5 s, tras [mt-foto], solo KYTY_MT=1): ms/fot, llamadas/fot y ns/llamada de desc-comprueba,
+  desc-publica, mh-sellos, mh-indice+EBR, vistas, imagen-mt; 1 de cada 8 llamadas cronometrada con rdtsc (calibrado con
+  steady_clock), escalado x8. Con su numero de llamadas sale el reparto real del +0,47 ms.
+- **Foto por delta** (`mt/fotoDelta.h`, DeltaDe<Estado, TopeFotos>): solo con EJECUTA (g_rep; `Pasada::por_delta` por
+  DCB). La foto 0 y cada 64 son CLAVE (estado entero); las demas guardan (palabra, valor) de lo que cambio desde la
+  anterior. `FotoMtTomaDelta` (pasada): escalares a Actual(), los bloques m_ctx/m_ucfg/m_sh_ctx comparados EN SU SITIO
+  (sin copiar) por bloques de 64 B (mascara, luego SSE2 palabra a palabra) y m_saved_ctx solo si cambio
+  (`m_foto_saved_gen`, sube en Reset, CopyStateFrom y ApplyContextStateOperation: los unicos escritores). `f.e` ya no
+  se escribe: T lee con un `Lector` por hilo (en orden: solo los deltas; salto: desde la clave, <= 63 deltas); la serie
+  con VERIFICA reconstruye f.e antes de comparar (las lineas [MT-FOTO] de la base no cambian). Publicacion igual que
+  antes: todo lo de la foto antes de publicarla; bloques y claves de capacidad fija, nunca se mueven.
+- `tests/FotoDeltaSim.cpp` (estado del mismo tamano que MSVC, 6928 B, con relleno; cambios realistas; mitad de las DCB
+  por tramos como el emulador): 3 x 1,1 M draws, 0 diferencias byte a byte en ~6,9 M comparaciones (en orden, a saltos,
+  lector de una DCB a otra). Controles DETECTADOS: 1 delta sin un campo, 2 base de otra DCB, 3 lector sin mirar la
+  generacion, 4 contexto guardado cambiado sin subir el contador. Hilos (escritor + 3 lectores, release/acquire): TSan
+  0 avisos; control publicar antes de apuntar: el lector cae (lee un bloque aun sin crear).
+  Bytes: 307 B/foto de media (4,4 % de 6928; claves incluidas). Velocidad de la parte de la foto (11 913 fotos/fot):
+  entera en memoria fria 14,6-15,2 ms/fot en esta maquina -> delta por tramos 4,0-4,7 (x3,2-x3,7).
+- Pendiente de medir en el juego: bytes reales por foto ([mt-foto] "FOTO POR DELTA") y la pasada en su hilo.
+- Apagado: FotoMt0Check 1932a3a11 y EjecutaMt0Check 01956ca22 OK. Corre con MT=0 solo `++m_foto_saved_gen` (un entero sin
+  lectores). Sintaxis clang y -fms-compatibility: mismos errores que 8f14e1447 en graphicsRun.cpp, bufferCache.cpp,
+  descriptors.cpp y textureCache.cpp.

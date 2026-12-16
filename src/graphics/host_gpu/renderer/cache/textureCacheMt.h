@@ -209,6 +209,7 @@ public:
 			const uint32_t i = Pos(id, clave, k);
 			const uint64_t a = m_e[i].a.load(std::memory_order_relaxed);
 			if (a == id && m_e[i].b.load(std::memory_order_relaxed) == clave) {
+				if (Igual(i, v)) return true; // (int-weave-c, §40: la misma vista ya publicada: sin escribir ni mover la secuencia) [MT-EJECUTA]
 				Escribe(i, id, clave, v);
 				return true;
 			}
@@ -301,6 +302,15 @@ private:
 		h ^= h >> 29u;
 		return static_cast<uint32_t>((h + k) & (kCap - 1));
 	}
+	// (int-weave-c) Escritor: el contenido de la entrada i (solo el escritor la cambia: lecturas relajadas) es v. [MT-EJECUTA]
+	[[nodiscard]] bool Igual(uint32_t i, const VistaMt& v) const noexcept { // [MT-EJECUTA]
+		const Entrada& e = m_e[i]; // [MT-EJECUTA]
+		return e.p[0].load(std::memory_order_relaxed) == v.vista && e.p[1].load(std::memory_order_relaxed) == v.imagen && // [MT-EJECUTA]
+		       e.p[2].load(std::memory_order_relaxed) == v.serial && // [MT-EJECUTA]
+		       e.p[3].load(std::memory_order_relaxed) == (uint64_t {v.layout} | (uint64_t {v.formato} << 32u)) && // [MT-EJECUTA]
+		       e.p[4].load(std::memory_order_relaxed) == (uint64_t {v.ancho} | (uint64_t {v.alto} << 32u)) && // [MT-EJECUTA]
+		       e.p[5].load(std::memory_order_relaxed) == (uint64_t {v.capas} | (uint64_t {v.muestras} << 32u)); // [MT-EJECUTA]
+	} // [MT-EJECUTA]
 	void Escribe(uint32_t i, uint64_t a, uint64_t b, const VistaMt& v) {
 		Entrada&       e = m_e[i];
 		const uint32_t s = e.seq.load(std::memory_order_relaxed);
