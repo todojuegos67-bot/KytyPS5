@@ -1165,7 +1165,7 @@ static bool FotoMtCortaPaquete(const uint32_t* packet, uint32_t opcode) { // [MT
 // (int-tramos) Coste de KYTY_MT=1 en la SERIE por punto de entrada (hilo de render), muestreado 1 de cada 64 llamadas con // [MT-EJECUTA]
 // __rdtsc y escalado; la linea [mt-serie] (cada 5 s) lo pasa a ms/fot con el reloj del propio intervalo. // [MT-EJECUTA]
 namespace MtSerie { // [MT-EJECUTA]
-enum Punto : uint32_t { Empieza = 0, Anota, Paso, Termina, Num }; // [MT-EJECUTA]
+enum Punto : uint32_t { Empieza = 0, Anota, Paso, Termina, Etiqueta, Num }; // [MT-EJECUTA]
 inline uint64_t g_ciclos[Num] {}, g_llamadas[Num] {}, g_muestras[Num] {}; // [MT-EJECUTA]
 struct Mide { // [MT-EJECUTA]
 	uint32_t k; // [MT-EJECUTA]
@@ -1277,6 +1277,10 @@ static Mt::Reparto::Copia g_rep_copia; // (la escribe el render al lanzar la pas
 static std::atomic<uint32_t> g_rep_salidos {0}; // [MT-EJECUTA]
 static GpuResourceManager* g_rep_gr = nullptr; // (int-weave) los recursos de la serie, para Copia::Toma [MT-EJECUTA]
 static bool FotoMtTablaCopiable(uint64_t dir, uint32_t bytes); // [MT-EJECUTA]
+static uint64_t g_rep_draws_foto = 0, g_rep_draws_tramo = 0; // (int-tramos) draws de la serie con foto / con tramo [MT-EJECUTA]
+static thread_local bool t_etiqueta_hecha = false; // (int-tramos) FotoMtEtiqueta la trato: el FotoMtTermina que la sigue no hace nada [MT-EJECUTA]
+static uint64_t g_rep_etiquetas = 0; // (int-tramos) etiquetas a mitad de DCB que ya no acaban la pasada [MT-EJECUTA]
+static bool g_rep_etiqueta_fin = std::getenv("KYTY_MT_ETIQUETA_FIN") != nullptr; // (int-tramos) =1: como antes (la etiqueta acaba la pasada), para comparar [MT-EJECUTA]
 static uint64_t g_rep_tabla_seg = 0; // (int-tramos, hilo de render) segmentos devueltos por una tabla cambiada dentro [MT-EJECUTA]
 static bool g_rep_tabla_mal = false; // (int-weave, hilo de render) una tabla indirecta cambio desde la copia: el resto de la DCB sin T [MT-EJECUTA]
 static uint64_t g_rep_tablas_ok = 0, g_rep_tablas_mal = 0, g_rep_sin_pasada = 0; // [MT-EJECUTA]
@@ -1297,6 +1301,7 @@ struct FotoMtRepT { // (por hilo T) // [MT-EJECUTA]
 	Mt::GrabacionKyty::Hilo*                        hilo = nullptr; // [MT-EJECUTA]
 	std::vector<Mt::GrabacionKyty::SegmentoKyty>     segs; // (cerrados en la DCB; el render los suelta al lanzar la siguiente) // [MT-EJECUTA]
 	std::atomic<uint64_t>                           ns {0}, tramos {0}, draws {0}, grabadas {0}; // [MT-EJECUTA]
+	std::atomic<uint32_t>                           en_k {UINT32_MAX}; // (int-tramos) foto de la draw que este T lee ahora (UINT32_MAX: ninguna) // [MT-EJECUTA]
 }; // [MT-EJECUTA]
 static FotoMtRepT* g_rep_t = nullptr; // [g_rep_hilos] // [MT-EJECUTA]
 // (hito 6) Los segmentos de cada tramo (los escribe SOLO el hilo T que lo graba, antes de Termina/release; el render los lee // [MT-EJECUTA]
@@ -1398,9 +1403,14 @@ static void FotoMtGrabaTramo(RenderContext& r, uint32_t t, FotoMtRepT& me) { // 
 		if (!g_rep->Sigue(t, k)) break; // (hito 6 / §40: Tarde, o en empalme la serie ya llego a esta draw) [MT-EJECUTA]
 		// (hito 6, riesgo 3-4) Dentro de la draw (sondeo/SRT leen memoria del juego) solo si la serie no acabo la DCB: FotoMtTermina // [MT-EJECUTA]
 		// pone `abortar` y espera a que ningun T siga dentro de una draw (seq_cst a los dos lados: Dekker). [MT-EJECUTA]
+		// (int-tramos) Y, en una etiqueta a mitad de la DCB (FotoMtEtiqueta), la serie espera a que ningun T este dentro de una // [MT-EJECUTA]
+		// draw que ella ya paso (en_k < su posicion); T vuelve a mirar Sigue (posicion publicada por la serie) tras anunciarse. [MT-EJECUTA]
+		me.en_k.store(k, std::memory_order_seq_cst); // [MT-EJECUTA]
 		g_rep_en_draw.fetch_add(1, std::memory_order_seq_cst); // [MT-EJECUTA]
-		struct Sale { ~Sale() { g_rep_en_draw.fetch_sub(1, std::memory_order_seq_cst); } } sale; // [MT-EJECUTA]
+		struct Sale { std::atomic<uint32_t>& k; ~Sale() { k.store(UINT32_MAX, std::memory_order_seq_cst), g_rep_en_draw.fetch_sub(1, std::memory_order_seq_cst); } } sale {me.en_k}; // [MT-EJECUTA]
 		if (p.abortar.load(std::memory_order_seq_cst)) break; // [MT-EJECUTA]
+		std::atomic_thread_fence(std::memory_order_seq_cst); // (Dekker con FotoMtEtiqueta: en_k antes de mirar la posicion) [MT-EJECUTA]
+		if (!g_rep->Sigue(t, k)) break; // [MT-EJECUTA]
 		if (f.pkt != nullptr && Mt::EntradaPm4::Decodifica(f.pkt, es, en) == Mt::EntradaPm4::Bien) { // [MT-EJECUTA]
 			bool ind = false; // [MT-EJECUTA]
 			Mt::ExtractorKyty::FijaPaquete(f.paquete, seg_id(), f.pkt); // [MT-EJECUTA]
@@ -1473,6 +1483,7 @@ static void FotoMtCreaReparto(RenderContext& r) { // [MT-EJECUTA]
 static bool FotoMtGrabadaSerie(Mt::Foto::Pasada& p, size_t i) { // [MT-EJECUTA]
 	if (g_rep == nullptr) return p.fotos[i]->grabada; // [MT-EJECUTA]
 	const auto& f = *p.fotos[i]; // [MT-EJECUTA]
+	++g_rep_draws_foto, g_rep_draws_tramo += f.tramo != Mt::Reparto::Ninguno; // [MT-EJECUTA]
 	if (f.tramo == Mt::Reparto::Ninguno) return false; // [MT-EJECUTA]
 	// (int-weave: tabla cambiada: lo que queda, la serie) salvo una draw de un segmento YA ejecutado (int-tramos: las tablas de // [MT-EJECUTA]
 	// dentro se compararon antes; desmarcarla la dibujaria dos veces) [MT-EJECUTA]
@@ -1670,7 +1681,7 @@ static void FotoMtLogEjecuta() { // [MT-EJECUTA]
 		const auto      w1   = std::chrono::steady_clock::now(); // [MT-EJECUTA]
 		const double    ns_w = static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(w1 - w0).count()); // [MT-EJECUTA]
 		const double    ghz  = tsc0 != 0 && ns_w > 0 ? static_cast<double>(tsc1 - tsc0) / ns_w : 0.0; // (ciclos por ns) [MT-EJECUTA]
-		static const char* const nom[MtSerie::Num] {"lanzar pasada+copia DCB", "por paquete (Anota)", "por draw (Paso)", "fin DCB (Termina)"}; // [MT-EJECUTA]
+		static const char* const nom[MtSerie::Num] {"lanzar pasada+copia DCB", "por paquete (Anota)", "por draw (Paso)", "fin DCB (Termina)", "etiqueta a mitad de DCB (espera a T)"}; // [MT-EJECUTA]
 		std::printf("[mt-serie] coste de KYTY_MT=1 en el hilo de render, ms/fot (llamadas/fot):"); // [MT-EJECUTA]
 		double tot = 0; // [MT-EJECUTA]
 		for (uint32_t k2 = 0; k2 < MtSerie::Num; ++k2) { // [MT-EJECUTA]
@@ -1682,10 +1693,13 @@ static void FotoMtLogEjecuta() { // [MT-EJECUTA]
 			MtSerie::g_ciclos[k2] = MtSerie::g_llamadas[k2] = MtSerie::g_muestras[k2] = 0; // [MT-EJECUTA]
 		} // [MT-EJECUTA]
 		auto& st2 = Mt::Foto::S(); // [MT-EJECUTA]
-		std::printf(" | TOTAL %.3f ms/fot (de ello copia de la DCB %.3f; DCB sin fotos por pasada aun ocupada %llu; segmentos devueltos por tabla cambiada dentro %llu)%s\n", tot, // [MT-EJECUTA]
+		std::printf(" | TOTAL %.3f ms/fot (de ello copia de la DCB %.3f; DCB sin fotos por pasada aun ocupada %llu; segmentos devueltos por tabla cambiada dentro %llu; etiquetas que ya no acaban la pasada %llu; draws de la serie EN TRAMOS %.1f %% (con foto %llu)) | %s\n", tot, // [MT-EJECUTA]
 		            static_cast<double>(std::exchange(st2.copia_ns, 0)) / 1e6 / frames, static_cast<unsigned long long>(g_rep_dcb_ocupada), static_cast<unsigned long long>(g_rep_tabla_seg), // [MT-EJECUTA]
+		            static_cast<unsigned long long>(std::exchange(g_rep_etiquetas, 0)), // [MT-EJECUTA]
+		            100.0 * static_cast<double>(g_rep_draws_tramo) / static_cast<double>(ds), // [MT-EJECUTA]
+		            static_cast<unsigned long long>(g_rep_draws_foto), // [MT-EJECUTA]
 		            ghz > 0 ? "" : " (primer intervalo: sin reloj)"); // [MT-EJECUTA]
-		tsc0 = tsc1, w0 = w1; // [MT-EJECUTA]
+		tsc0 = tsc1, w0 = w1, g_rep_draws_foto = g_rep_draws_tramo = 0; // [MT-EJECUTA]
 	} // [MT-EJECUTA]
 } // [MT-EJECUTA]
 static void FotoMtLogReparto() { // (hilo de render, con el log [mt-3a]) // [MT-EJECUTA]
@@ -2057,7 +2071,25 @@ void CommandProcessor::FotoMtEscanea(Mt::Foto::Pasada& p, std::span<const uint32
 // [MT-FOTO]
 // (hilo de render, al acabar cada parte de una DCB con foto) La pasada ya no lee la DCB: antes de que se de por completa // [MT-FOTO]
 // (EOP) y su memoria se pueda reescribir o liberar. // [MT-FOTO]
+// (int-tramos) Etiqueta / escritura / interrupcion a mitad de la DCB (WRITE_DATA, DMA_DATA, EOP/EOS/RELEASE_MEM, interrupcion de // [MT-EJECUTA]
+// fin de pipe). Con la DCB copiada la pasada solo lee la copia y las tablas fotografiadas: el juego puede reescribir la DCB sin // [MT-EJECUTA]
+// afectarla, asi que la pasada y los T SIGUEN (clase Orden: T parte el segmento). Lo unico que el juego puede reutilizar tras // [MT-EJECUTA]
+// la etiqueta es la memoria de lo que la GPU ya paso: la serie publica su posicion (Cola::Pasa; ningun T empieza una draw por // [MT-EJECUTA]
+// debajo: Sigue) y espera a que ningun T siga dentro de una draw por debajo (en_k, Dekker). Sin copia: como antes (FotoMtTermina). // [MT-EJECUTA]
+void CommandProcessor::FotoMtEtiqueta() noexcept { // [MT-EJECUTA]
+	if (m_foto_mt == nullptr || this == m_foto_mt->cp.get() || m_foto_mt->lista.load(std::memory_order_acquire)) return; // [MT-EJECUTA]
+	if (g_rep == nullptr || !g_rep_copia.ok || g_rep_etiqueta_fin) return; // (sin copia: el FotoMtTermina de debajo, como antes) [MT-EJECUTA]
+	const MtSerie::Mide mide(MtSerie::Etiqueta); // [MT-EJECUTA]
+	const auto pos = static_cast<uint32_t>(std::min<uint64_t>(g_rep_serie_k, UINT32_MAX - 1)); // (draws/dispatches ya pasados = indice de la foto siguiente) [MT-EJECUTA]
+	g_rep->Pasa(pos); // [MT-EJECUTA]
+	std::atomic_thread_fence(std::memory_order_seq_cst); // [MT-EJECUTA]
+	for (uint32_t i = 0; i < g_rep_hilos; ++i) // [MT-EJECUTA]
+		for (uint32_t n = 0; g_rep_t[i].en_k.load(std::memory_order_seq_cst) < pos; ++n) // [MT-EJECUTA]
+			if (n > 64) std::this_thread::yield(); // [MT-EJECUTA]
+	++g_rep_etiquetas, t_etiqueta_hecha = true; // [MT-EJECUTA]
+} // [MT-EJECUTA]
 void CommandProcessor::FotoMtTermina() noexcept { // [MT-FOTO]
+	if (std::exchange(t_etiqueta_hecha, false)) return; // (int-tramos) etiqueta ya tratada por FotoMtEtiqueta [MT-EJECUTA]
 	if (m_foto_mt == nullptr || this == m_foto_mt->cp.get() || m_foto_mt->lista.load(std::memory_order_acquire)) return; // (la pasada misma: nada) // [MT-FOTO]
 	const MtSerie::Mide mide(MtSerie::Termina); // (int-tramos) [MT-EJECUTA]
 	// (hito 3) DCB copiada: la pasada solo lee su copia; los tramos que T no acabo antes de que la serie llegara no se usan. Sin [MT-EJECUTA]
@@ -3373,6 +3405,7 @@ static bool MascaraAtLabel(void* dst, const uint32_t* src, CommandScheduler& sch
 
 void CommandProcessor::WriteData(uint32_t* dst, const uint32_t* src, uint32_t dw_num,
                                  uint32_t write_control) {
+	if (m_foto_mt != nullptr) FotoMtEtiqueta(); // (int-tramos: sin acabar la pasada; la linea de abajo no hace nada entonces) [MT-EJECUTA]
 	if (m_foto_mt != nullptr) FotoMtTermina(); // (etiqueta/interrupcion: el juego puede reescribir la DCB; la pasada antes acaba) // [MT-FOTO]
 	const uint32_t dst_sel = ((write_control >> 30u) & 0x1u) | ((write_control >> 7u) & 0x1eu);
 	const bool     write_one_address = ((write_control >> 16u) & 0x1u) != 0;
@@ -3456,6 +3489,7 @@ void CommandProcessor::DmaData(uint8_t engine, uint8_t dst_sel, uint8_t dst_cach
                                uint64_t src_address_or_offset_or_immediate, uint32_t num_bytes,
                                uint8_t wait_for_previous, uint8_t write_confirm,
                                uint8_t block_engine) {
+	if (m_foto_mt != nullptr) FotoMtEtiqueta(); // (int-tramos: sin acabar la pasada; la linea de abajo no hace nada entonces) [MT-EJECUTA]
 	if (m_foto_mt != nullptr) FotoMtTermina(); // (etiqueta/interrupcion: el juego puede reescribir la DCB; la pasada antes acaba) // [MT-FOTO]
 	EXIT_NOT_IMPLEMENTED(engine > 1);
 	if (num_bytes == 0) {
@@ -8734,6 +8768,7 @@ void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_wr
                                         uint32_t event_index, uint32_t event_write_source,
                                         void* dst_gpu_addr, T value, uint32_t interrupt_selector,
                                         uint32_t interrupt_context_id) {
+	if (m_foto_mt != nullptr) FotoMtEtiqueta(); // (int-tramos: sin acabar la pasada; la linea de abajo no hace nada entonces) [MT-EJECUTA]
 	if (m_foto_mt != nullptr) FotoMtTermina(); // (etiqueta/interrupcion: el juego puede reescribir la DCB; la pasada antes acaba) // [MT-FOTO]
 	if (!m_state_only && Spec::Current() == nullptr) CullNativo::AntesDeEtiqueta(true); // (paso 2: fin de pipe, contado)
 	static_assert(sizeof(T) == sizeof(uint32_t) || sizeof(T) == sizeof(uint64_t));
@@ -9084,6 +9119,7 @@ void CommandProcessor::EmitGlobalBarrier() {
 }
 
 void CommandProcessor::TriggerEopEventAtEndOfPipe(uint32_t interrupt_context_id) {
+	if (m_foto_mt != nullptr) FotoMtEtiqueta(); // (int-tramos: sin acabar la pasada; la linea de abajo no hace nada entonces) [MT-EJECUTA]
 	if (m_foto_mt != nullptr) FotoMtTermina(); // (etiqueta/interrupcion: el juego puede reescribir la DCB; la pasada antes acaba) // [MT-FOTO]
 	CheckBuffer();
 	// (KYTY_NATIVE_MEMORY: the event tells the game the work before is done: GpuResourceManager::NativeFlushGpuWrites.)

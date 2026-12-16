@@ -1224,3 +1224,13 @@ avisos de uso tras liberar del control de cierre. FotoMt0Check OK. Sintaxis clan
   partidos; linea [mt-serie] con el coste de KYTY_MT=1 en el hilo de render por punto (muestreado 1/64).
 - Prueba: tests/TramoLargoSim.cpp (Cola con hilos, Copia, Paso, Purga reales): 12 M draws, 0 diferencias de orden/estado,
   0 de estado dinamico; controles 1-5 detectados; TSan 0 avisos.
+- (int-tramos 2) Etiquetas a mitad de la DCB (WRITE_DATA, DMA_DATA, EOP/EOS/RELEASE_MEM, interrupcion de fin de pipe) ya
+  no acaban la pasada con la DCB copiada (`FotoMtEtiqueta`): la pasada lee la copia y las tablas fotografiadas; la serie
+  publica su posicion (`Cola::Pasa`, `Sigue` la mira para todo tramo) y espera solo a los T que estan DENTRO de una draw
+  que ella ya paso (`en_k`, Dekker seq_cst). Flip sigue acabandola. KYTY_MT_ETIQUETA_FIN=1: como antes. Prueba:
+  tests/EtiquetaSim.cpp (memoria de lo pasado reutilizada tras la etiqueta: 0 lecturas; controles sin espera / sin volver
+  a mirar Sigue / sin Pasa detectados; TSan 0).
+- RAM-GPU con MT=1 (comprobado en el codigo, no arreglado): los anillos de T son MemoryUsage::Upload
+  (VMA_MEMORY_USAGE_AUTO_PREFER_HOST): no ocupan VRAM. BUF-MEM saca a RAM bufferes "frios" (sin TouchBuffer en la LRU en
+  ColdFrames) SIN presion de VRAM y solo los devuelve si la LRU los toca despues; los aciertos de LookupBufferMh (T y
+  la consulta pura de PGrab) no tocan la LRU. Falta el log para ver quien deja de tocarla con 0 draws ejecutadas.

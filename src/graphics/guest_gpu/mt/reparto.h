@@ -156,6 +156,9 @@ public:
 	[[nodiscard]] bool Sigue(uint32_t t, uint32_t k) const noexcept {
 		const uint8_t e = m_t[t].estado.load(std::memory_order_acquire);
 		if (e == Tarde) return false;
+		// (int-tramos) Etiqueta a mitad de la DCB (Pasa): ningun T empieza una draw que la serie ya paso (k < m_etiqueta), sea
+		// cual sea el estado del tramo (uno sin reclamar tambien). Sin Pasa (0): como antes.
+		if (k < m_etiqueta.load(std::memory_order_seq_cst)) return false;
 		return e != Empalme || m_pos.load(std::memory_order_seq_cst) < k;
 	}
 	// (§39) Hilo de render: la serie llega a la draw de foto `i` de un tramo en Empalme. Devuelve cuantas draws del tramo
@@ -164,9 +167,14 @@ public:
 		m_pos.store(i, std::memory_order_seq_cst);
 		return m_t[t].listas.load(std::memory_order_seq_cst);
 	}
+	// (int-tramos) Hilo de render: la serie esta en la foto `i` (etiqueta a mitad de la DCB). Solo sube.
+	// `i` = indice de la foto siguiente (las de debajo ya pasaron).
+	void Pasa(uint32_t i) noexcept {
+		if (m_etiqueta.load(std::memory_order_relaxed) < i) m_etiqueta.store(i, std::memory_order_seq_cst);
+	}
 	[[nodiscard]] uint32_t Nsegs(uint32_t t) const noexcept { return m_t[t].nsegs.load(std::memory_order_acquire); }
 	// Hilo de render, al lanzar la pasada de una DCB (antes de darsela): nada reclamado.
-	void EmpiezaSerie() noexcept { m_reclamado = Ninguno, m_pos.store(0, std::memory_order_relaxed); }
+	void EmpiezaSerie() noexcept { m_reclamado = Ninguno, m_pos.store(0, std::memory_order_relaxed), m_etiqueta.store(0, std::memory_order_relaxed); }
 	// Hilo de render: la serie llega a una draw del tramo `t`; `es_primera` = es la primera draw del tramo. true: a tiempo
 	// (Tomado; sus fotos ya escritas). Un tramo se decide UNA vez; despues devuelve lo decidido.
 	// `control_sin_estado`: (solo la simulacion) toma el tramo sin mirar si esta Hecho.
@@ -208,6 +216,7 @@ private:
 	uint32_t              m_reclamado = Ninguno; // (hilo de render)
 	std::atomic<uint32_t> m_publicados {0}, m_siguiente {0}, m_acabados {0}, m_senal {0};
 	std::atomic<uint64_t> m_dcb {0};
+	std::atomic<uint32_t> m_etiqueta {0}; // (int-tramos) foto siguiente de la serie en su ultima etiqueta a mitad de DCB (Pasa)
 	std::atomic<uint32_t> m_pos {0}; // (§39) foto en la que esta la serie (para que el T deje un tramo en Empalme)
 	std::atomic<bool>     m_fin {false};
 };

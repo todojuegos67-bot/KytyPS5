@@ -40,3 +40,10 @@ for cd, cs, cg, nom in ((0.80, 0.15, 1.5, 'mejor'), (0.60, 0.22, 2.5, 'medio')):
     base = n * (cd - cs) / 1000 - LANZA_MS - 2.0
     L = (n * cg / 1000) / base if base > 0 else float('inf')
     print(f'caso {nom}: hace falta L >= {L:.1f} draws por segmento para +2 ms')
+# (int-tramos 2, docs §41) Cobertura: draws de la serie que llegan a tramos. Log 071328: 1,5 % (la etiqueta acababa la pasada).
+# Sin eso (FotoMtEtiqueta) la acaban solo los flips, la pasada ocupada y las DCB con CCB: estimado 80-95 % (se mide en [mt-serie]).
+print('--- con cobertura de tramos (f = f_max x cobertura), L = 4,46 draws/segmento ---')
+for cob in (0.015, 0.80, 0.95):
+    g = [ganancia(f_max * cob, L_INT_TRAMOS, *p) for p in itertools.product(C_DRAW, C_SALTO, C_SEG)]
+    gm = ganancia(f_max * cob, L_INT_TRAMOS, 0.60, 0.22, 2.5)
+    print(f'cobertura {100*cob:5.1f} %: min {min(g):+.2f} ms, medio {gm:+.2f} ms, max {max(g):+.2f} ms')

@@ -239,6 +239,7 @@ public:
 	void FotoMtEmpieza(std::span<const uint32_t> commands, bool sin_ccb); // [MT-FOTO]
 	void FotoMtSuelta() noexcept { m_foto_mt = nullptr; } // [MT-FOTO]
 	void FotoMtTermina() noexcept; // [MT-FOTO]
+	void FotoMtEtiqueta() noexcept; // (int-tramos) [MT-EJECUTA]
 
 	[[nodiscard]] uint64_t GetSubmitId() const { return m_submit_id; }
 	void                   SetSubmitId(uint64_t submit_id) { m_submit_id = submit_id; }
