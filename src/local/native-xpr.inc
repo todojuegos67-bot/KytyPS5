@@ -290,6 +290,9 @@ void NativeXprPrefetch(const std::vector<T>& values) {
 uint32_t NativeXprReadGuestWord(uint64_t address) {
 	uint32_t value = 0;
 	if (!Libs::LibKernel::Memory::TryReadGpuCleanBackingOnWatchedPage(address, &value, sizeof(value))) {
+		// (int-weave-fix2, mt/weaveHilo.h) Un worker del weave no lee una pagina vigilada: la falta esperaria al render, que // [MT-WEAVE]
+		// espera al catalogo que el worker tiene (el bloqueo de 103716-510). Rechazada: la draw es hueco (TableDrawWeave). // [MT-WEAVE]
+		if (::Libs::Graphics::Mt::WeaveHilo::t_worker && Libs::LibKernel::Memory::ReadFaults(address, sizeof(value))) return ++::Libs::Graphics::Mt::WeaveHilo::t_vigiladas, 0u; // [MT-WEAVE]
 		if (auto* spec = Spec::Current()) {
 			// (Its processor's pending writes as they leave it; not what its own work writes. A speculation's thread
 			// does not read what the GPU wrote: only the GPU thread's read fault reads it back.)

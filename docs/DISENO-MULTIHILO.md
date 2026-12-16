@@ -1503,3 +1503,42 @@ Adaptado de DevList1454/KytyPS5 (weave-base, GPL-2): weave-draw.inc, weave-recor
 - Prueba: `tests/WeaveArranqueSim.cpp`: 4 workers reales sobre Reparto<1024,16>, lector y render en hilos, DCBs de la carga
   (vacias, solo compute, flips sin draws) y de juego; executor modelo con el contrato de RenderExecutor (cache de emision solo
   por NativeXprState); BcMh::ReadSection, BrLock y Ebr reales; excepcion = SIGSEGV real recogido sin deshacer la pila.
+
+## 48. (16/12, rama int-weave-fix2) El weave bloqueaba el juego (103716-510); 0 % del worker; coste en la serie
+
+- **Causa del bloqueo** (blackbox STALL #1): Kyty.Weave1/2 dentro de una falta (KiUserExceptionDispatcher -> manejador ->
+  WaitOnAddress), Kyty.Weave3/4 y Kyty.Gpu girando (NtDelayExecution/yield, 1 s de CPU por segundo). El worker no es hilo
+  "traductor": `TryReadGpuCleanBackingOnWatchedPage` da false y `NativeXprReadGuestWord` (local/native-xpr.inc) hace memcpy de
+  una palabra de la tabla en una pagina VIGILADA (escrita por la GPU, protegida). La falta -> `HandleGpuFault` -> lectura de
+  vuelta que espera a la GPU/al render. El worker tenia el catalogo en lectura (TableTry: `CatalogRead`, BrLock); el render
+  esperaba ese catalogo para escribir (`CatalogWrite` -> `BrLock::lock`, sin tope) y los otros workers al escritor
+  (`lock_shared`). Ciclo: worker -> render -> worker. 0 flips/s sin excepcion.
+- Arreglos (todo tras KYTY_MT_WEAVE=1; apagado = igual): `mt/weaveHilo.h` (t_worker, t_vigiladas): un worker no lee una pagina
+  vigilada (`Memory::ReadFaults`): la palabra se rechaza y TableDrawWeave deja la draw como hueco (HGpu). runtimeLinker.cpp:
+  un hilo del weave dentro de su __try (t_seh_propio) NO resuelve faltas de memoria (la recoge su __except: weave apagado, el
+  juego sigue). `TejLinea::g_aviso_espera`: el render esperando el catalogo >= 50 us se cuenta; >= 1 ms (worker atascado o
+  expropiado) apaga el weave. El lector: la copia de la DCB sin paginas vigiladas, con SEH y abortable
+  (`Copia::Toma(..., abortar)`); la serie ya no espera sin tope a la copia: tablas indirectas antes de la copia se guardan
+  (`FotoMtTablaPendiente`) y se comparan despues con `Copia::IgualCon` (antes de usar nada de los workers; sin copia aun, no
+  usa nada); etiqueta/fin de DCB: <= 50 us y despues aborta. El weave ahora respeta `g_rep_tabla_mal` (antes no lo miraba).
+- **0 % del worker**: (1) "obtener (estructural)" 194 265: la tabla del worker es SUYA y empieza vacia; su `held` por V# solo
+  se llenaba con ObtainBuffer: todo V# de solo lectura no sucio era hueco. Ahora `mt/tablaLimpio.h` `Resuelve` (LookupBufferMh:
+  indice MH + sellos §13, epocas antes) y la serie valida en orden `Accion::Bufer` (FindBuffer de ahora = misma direccion:
+  `ValidaBufer`) y `Accion::Rango` (`ValidaRango`). La simulacion encontro que el registro igual (`Accion::Prueba`) NO basta:
+  ChangeRegister sube la epoca antes de escribir el indice (control sin-bufer: 17 errores); por eso `Bufer` tambien para el IB
+  de `WeaveObtiene`. (2) "adjuntos" 89 953: el worker exigia `targets_checked` de la epoca de ahora, que la serie pone al
+  dibujar (el worker va por delante): ahora `Accion::Adjuntos` hace `NativeXprTargetsCurrent` en orden. (3) "formateado"
+  52 049 (V# con formato: cache de texturas) y "store" 14 430 / "set" 4 696 (los crea la serie): siguen huecos.
+- **Coste en la serie** sin ejecutar nada: espera a la copia del lector 0,848 ms/fot (ahora sin espera salvo etiquetas, <= 50 us),
+  EMPALME de los hilos T 0,251 ms/fot (con el weave los T no graban: su trabajo no se usaba), recorrido de la DCB original en
+  el lector (redundante con la copia: todas las tablas son instantaneas). Linea nueva `[mt-weave] fix2 COSTE DEL WEAVE EN LA
+  SERIE` (consulta de parcelas y reproducir, muestreado) y en la linea B2: V# limpios por el indice MH, adjuntos diferidos,
+  draws con pagina vigilada, esperas de la serie al catalogo >= 50 us y atascos.
+- Pruebas: tests/TablaLimpioSim.cpp (el codigo real de tablaLimpio.h; indice MH, EBR y sellos reales; juego, render y W workers
+  en hilos): 3 x 1 M ops, 0 errores; controles sin-rango (1541), sin-bufer (17), sin-sellos-ni-pendientes (4511) detectados;
+  TSan 0. tests/WeaveBloqueoSim.cpp: bloqueo (SIGSEGV real + siglongjmp como SEH; BrLock, ReadSection, Ebr reales): con el
+  arreglo 0 bloqueos (faltas de carrera recogidas 217-323, weave apagado y vuelto a encender), control sin-arreglo: BLOQUEO;
+  atasco (aviso >= 1 ms apaga el weave; control sin-aviso: 10 876 esperas largas); copia (Toma abortable: espera p50 51 us;
+  control sin-abortar p50 714 us; IgualCon == Igual en 2 400 tablas, control detectado). TSan 0 (bloqueo sin mprotect).
+  WeaveMt0Check 902489501, FotoMt0Check 1932a3a11, EjecutaMt0Check 01956ca22 OK; clang y -fms (con
+  KYTY_LOCAL_VULKAN_RECORDING) de renderDraw/graphicsRun/weaveKyty/runtimeLinker: mismos errores que d3e5e08fb.

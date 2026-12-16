@@ -1126,7 +1126,10 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 	const auto& draw_state = *cache.last_state;
 	TablePrefetchArrays(pair, pair.last_set[Role()]);
 	if (m_weave_grab != nullptr) { // [MT-WEAVE] (worker: solo los adjuntos ya probados con la epoca de ahora; NativeXprTargetsCurrent escribe)
-		if (draw_state.targets_checked != m_context.GetTextureCache().ResolutionEpoch()) return Mt::Aparte::Nota(Mt::Aparte::HAdjuntos), TableResult::Native; // [MT-WEAVE]
+		// (int-weave-fix2, docs §48) Adjuntos sin probar aun con la epoca de ahora (la serie los prueba al dibujar, y el worker va // [MT-WEAVE]
+		// por delante): ya no es hueco. La prueba va en orden: Accion::Adjuntos, al principio de la llamada, hace la serie // [MT-WEAVE]
+		// NativeXprTargetsCurrent (solo escribe sus epocas; los adjuntos y la pasada no cambian); false = la draw la hace ella. // [MT-WEAVE]
+		m_weave_adjuntos = std::atomic_ref<uint64_t>(const_cast<uint64_t&>(draw_state.targets_checked)).load(std::memory_order_relaxed) != m_context.GetTextureCache().ResolutionEpoch(); // [MT-WEAVE]
 	} else // [MT-WEAVE]
 	if (!NativeXprTargetsCurrent(draw_state)) return LiveCounters::Add(LiveCounters::TableStoreTargets), request_store();
 	stat_lookup.reset();
@@ -3299,7 +3302,21 @@ bool RenderExecutor::TableBlocksT(TablePair& pair, std::array<std::span<const ui
 					}
 					if (sub_on) BloquesSub::Count(BloquesSub::NResolveObtain);
 					BloquesSub::Timer sub_obtain(BloquesSub::YResolveObtain);
-					if constexpr (Pol::worker) return Mt::TablaPol::Nota(Mt::TablaPol::Obtener), false; // [MT-WEAVE]
+					// (int-weave-fix2, docs §48) Un bufer LIMPIO (sin escrituras de la CPU sin subir): la misma respuesta que ObtainBuffer da // [MT-WEAVE]
+					// sin crear nada, por el indice MH sin cerrojo (LookupBufferMh: el id que FindBuffer da y sellos §13 por pagina). Antes // [MT-WEAVE]
+					// era hueco siempre ("obtener (estructural)": la tabla del worker es suya y empieza vacia; su `held` solo se llenaba con // [MT-WEAVE]
+					// ObtainBuffer). La serie lo vuelve a probar en orden (Accion::Prueba: registro igual; Accion::Rango: epoca de CPU igual y // [MT-WEAVE]
+					// sin escritura de la GPU). Sucio de la CPU (lo sube ObtainBuffer) o escrito por la GPU: hueco, como antes. // [MT-WEAVE]
+					if constexpr (Pol::worker) { // [MT-WEAVE]
+						Mt::TablaLimpio::Limpio w; // [MT-WEAVE] (mt/tablaLimpio.h: el mismo codigo que tests/TablaLimpioSim.cpp)
+						if (!Mt::TablaLimpio::Resuelve<BufferCache::MhHit>(buffer_cache, address, size, cpu_written, TRACKER_REGION_SIZE, w)) // [MT-WEAVE]
+							return Mt::WeaveHilo::g_limpio_fallos.fetch_add(1, std::memory_order_relaxed), Mt::TablaPol::Nota(Mt::TablaPol::Obtener), false; // [MT-WEAVE]
+						Mt::WeaveHilo::g_limpio_mh.fetch_add(1, std::memory_order_relaxed); // [MT-WEAVE]
+						fresh.device       = w.device; // [MT-WEAVE]
+						fresh.dwords       = static_cast<uint32_t>(std::min<uint64_t>(size / 4, UINT32_MAX)); // [MT-WEAVE]
+						fresh.address      = address, fresh.size = size, fresh.cpu_epoch = w.cpu; // [MT-WEAVE]
+						fresh.registration = w.reg; // [MT-WEAVE] (leida ANTES de buscar: un registro a la vez deja la entrada vieja para la siguiente)
+					} else { // [MT-WEAVE]
 					if (cpu_written) buffer_cache.EnsureBufferContents(address, size);
 					const auto [owner, offset] = buffer_cache.ObtainBuffer(address, size, false, formatted);
 					region_epochs.fill({UINT64_MAX, 0});
@@ -3314,11 +3331,13 @@ bool RenderExecutor::TableBlocksT(TablePair& pair, std::array<std::span<const ui
 					fresh.address      = address;
 					fresh.size         = size;
 					fresh.registration = buffer_cache.RegistrationEpoch(); // (after ObtainBuffer's own registrations)
+					} // [MT-WEAVE]
 				}
 				held = fresh;
 			}
 			// (A speculation's: the buffer of the range its device address is in.)
 			if (auto* spec = Spec::Current(); spec != nullptr && held.size != 0) spec->NoteBufferRange(held.address, held.size);
+			if constexpr (Pol::worker) if (held.size != 0 && m_weave_grab != nullptr) m_weave_grab->Acciona(Mt::Aparte::Accion::Bufer, held.address, held.size, nullptr, held.device); // [MT-WEAVE] (int-weave-fix2: la serie comprueba en orden que su bufer de ahora es este)
 			const auto [word, stride]      = word_of(words4);
 			block[plan.BufferDword(i)]     = static_cast<uint32_t>(held.device);
 			block[plan.BufferDword(i) + 1] = static_cast<uint32_t>(held.device >> 32u);
@@ -3602,6 +3621,8 @@ RenderExecutor::TableResult RenderExecutor::TableDrawT(CommandBuffer& buffer, Ta
 		    Repite::On() || MedirLotes::On() || PrepMt::g_mode || TejRepro::t_rec || TejRepro::t_note || // [MT-WEAVE]
 		    Render5Flags::Capturing() || Render5Flags::Wanted(Render5Flags::Ssr) || Render5Flags::Wanted(Render5Flags::Contact) || // [MT-WEAVE]
 		    Render5Flags::Wanted(Render5Flags::RtSun) || Render5Flags::Wanted(Render5Flags::ParticlesDebug) || FrameGen::Capturing()) // [MT-WEAVE]
+			return Mt::Aparte::Nota(Mt::Aparte::HModo), TableResult::Native; // [MT-WEAVE]
+		if (LaneSync::g_on || ::Loader::DemonsSoulsWriteAudit::SplitOn()) // [MT-WEAVE] (int-weave-fix2: las consultas de la cache escriben con ellos: GetBufferIfLive, PolicyBeforeUse)
 			return Mt::Aparte::Nota(Mt::Aparte::HModo), TableResult::Native; // [MT-WEAVE]
 	} // [MT-WEAVE]
 	// (indirect-tabla, KYTY_INDIRECT_TABLA) Un draw de argumentos en la GPU: no con lo que el camino normal hace aparte para ellos
@@ -5746,6 +5767,7 @@ RenderExecutor::TableResult RenderExecutor::TableDrawWeave(CommandBuffer& buffer
 	// orden, exige las dos iguales: mismos buferes vivos y ninguna reescritura de paginas sucias -copias al anillo-). // [MT-WEAVE]
 	// (y el tick del envio: el anillo del worker reutiliza su memoria al acabar ESE tick; reproducida en otro, ya no vale) // [MT-WEAVE]
 	m_weave_grab->Acciona(Mt::Aparte::Accion::Prueba, bc.RegistrationEpoch(), PageManager::ObservationEpoch(), nullptr, m_context.GetCommandScheduler().CurrentTick()); // [MT-WEAVE]
+	if (std::exchange(m_weave_adjuntos, false)) m_weave_grab->Acciona(Mt::Aparte::Accion::Adjuntos, 0, 0, &draw_state), Mt::WeaveHilo::g_adjuntos_dif.fetch_add(1, std::memory_order_relaxed); // [MT-WEAVE] (int-weave-fix2)
 	m_weave_copias.clear(); // [MT-WEAVE]
 	TrustedDepth::t_capture.runs.clear(); // [MT-WEAVE]
 	auto r = TableDrawT<Mt::TablaPol::Politica::Worker>(buffer, pair, variant, draw_state, commands, index_base, index_bytes, // [MT-WEAVE]
@@ -5797,6 +5819,9 @@ RenderExecutor::TableResult RenderExecutor::TableDrawWeave(CommandBuffer& buffer
 		if (ok && direct != nullptr && direct->indirect_args != 0) ok = rango(direct->indirect_args, sizeof(vk::DrawIndirectCommand)); // [MT-WEAVE]
 		if (!ok) r = TableResult::Native; // [MT-WEAVE]
 	} // [MT-WEAVE]
+	// (int-weave-fix2) Alguna palabra de la tabla estaba en una pagina vigilada (escrita por la GPU): no se leyo (se leeria con // [MT-WEAVE]
+	// una falta que espera al render) y lo evaluado no vale: hueco. // [MT-WEAVE]
+	if (r == TableResult::Drawn && Mt::WeaveHilo::t_vigiladas != 0) r = TableResult::Native, Mt::Aparte::Nota(Mt::Aparte::HGpu), Mt::WeaveHilo::g_vigiladas_draws.fetch_add(1, std::memory_order_relaxed); // [MT-WEAVE]
 	TrustedDepth::t_capture.on = false; // [MT-WEAVE] (una salida antes de la evaluacion la dejaria puesta)
 	if (r == TableResult::Drawn && !m_weave_grab->Fallo()) { // [MT-WEAVE]
 		m_weave_grab->Parte(); // [MT-WEAVE]
@@ -5819,7 +5844,12 @@ std::pair<Buffer*, uint64_t> RenderExecutor::WeaveObtiene(uint64_t address, uint
 	if (bc.IsRegionGpuModified(address, size)) return Mt::Aparte::Nota(Mt::Aparte::HGpu), std::pair<Buffer*, uint64_t> {nullptr, 0}; // [MT-WEAVE]
 	if (!bc.IsRegionCpuModified(address, size)) { // [MT-WEAVE]
 		BufferCache::MhHit hit; // [MT-WEAVE]
-		if (bc.LookupBufferMh(address, size, hit)) return {hit.buffer, hit.offset}; // [MT-WEAVE]
+		if (bc.LookupBufferMh(address, size, hit)) { // [MT-WEAVE]
+			// (int-weave-fix2) La epoca de registro igual (Accion::Prueba) no basta: ChangeRegister la sube ANTES de escribir el // [MT-WEAVE]
+			// indice; la serie comprueba en orden que su bufer de ahora es este (tests/TablaLimpioSim.cpp, control sin-bufer). // [MT-WEAVE]
+			if (m_weave_grab != nullptr) m_weave_grab->Acciona(Mt::Aparte::Accion::Bufer, address, size, nullptr, hit.buffer->BufferDeviceAddress() + hit.offset); // [MT-WEAVE]
+			return {hit.buffer, hit.offset}; // [MT-WEAVE]
+		} // [MT-WEAVE]
 		return Mt::Aparte::Nota(Mt::Aparte::HIndices), std::pair<Buffer*, uint64_t> {nullptr, 0}; // [MT-WEAVE]
 	} // [MT-WEAVE]
 	if (m_weave_ring == nullptr || size > Mt::TablaPol::TopeAnillo) return Mt::Aparte::Nota(Mt::Aparte::HSucio), std::pair<Buffer*, uint64_t> {nullptr, 0}; // [MT-WEAVE]
@@ -5880,12 +5910,25 @@ bool RenderExecutor::WeaveAplica(const Mt::Aparte::Orden<WeaveVk>& o, vk::Comman
 		set->transit_state = ds; // [MT-WEAVE]
 		return true; // [MT-WEAVE]
 	} // [MT-WEAVE]
+	case A::Bufer: { // [MT-WEAVE] (int-weave-fix2: el bufer que la serie encuentra ahora -FindBuffer, lo primero de ObtainBuffer- da la misma direccion)
+		struct Bc { // [MT-WEAVE]
+			BufferCache& bc; // [MT-WEAVE]
+			uint64_t DeviceDeBufer(uint64_t d, uint64_t t) const { // [MT-WEAVE]
+				const BufferId id = bc.FindBuffer(d, t); // [MT-WEAVE]
+				const Buffer*  b  = id ? bc.GetBufferIfLive(id) : nullptr; // [MT-WEAVE]
+				return b != nullptr && b->IsInBounds(d, t) ? b->BufferDeviceAddress() + b->Offset(d) : 0; // [MT-WEAVE]
+			} // [MT-WEAVE]
+		}; // [MT-WEAVE]
+		return Mt::TablaLimpio::ValidaBufer(Bc {m_context.GetBufferCache()}, o.x, o.y, o.z); // [MT-WEAVE]
+	} // [MT-WEAVE]
+	case A::Adjuntos: // [MT-WEAVE] (int-weave-fix2: la prueba de adjuntos que el worker no podia hacer, en su sitio del orden)
+		if (NativeXprTargetsCurrent(*ds)) return true; // [MT-WEAVE]
+		return Mt::WeaveHilo::g_adjuntos_rech.fetch_add(1, std::memory_order_relaxed), false; // [MT-WEAVE]
 	case A::Comienza: m_context.GetCommandScheduler().BeginRendering(ds->rendering); return true; // [MT-WEAVE]
 	case A::Prueba: // [MT-WEAVE] (al empezar la llamada: mismos buferes registrados, ninguna reescritura del juego)
 		return m_context.GetBufferCache().RegistrationEpoch() == o.x && PageManager::ObservationEpoch() == o.y && m_context.GetCommandScheduler().CurrentTick() == o.z; // [MT-WEAVE]
 	case A::Rango: { // [MT-WEAVE] (lo que la draw lee: misma epoca de CPU y sin escritura de la GPU desde el worker)
-		auto& bc = m_context.GetBufferCache(); // [MT-WEAVE]
-		return bc.CpuModificationEpoch(o.x, o.y) == o.z && !bc.IsRegionGpuModified(o.x, o.y); // [MT-WEAVE]
+		return Mt::TablaLimpio::ValidaRango(m_context.GetBufferCache(), o.x, o.y, o.z); // [MT-WEAVE] (int-weave-fix2: mt/tablaLimpio.h, el mismo que la simulacion)
 	} // [MT-WEAVE]
 	case A::Dinamico: NativeXprEmitDynamic(*m_native_xpr, vk_buffer, *ds, o.x != 0); return true; // [MT-WEAVE]
 	case A::Barrera: { // [MT-WEAVE]

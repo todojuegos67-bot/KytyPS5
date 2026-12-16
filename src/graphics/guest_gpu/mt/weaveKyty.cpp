@@ -15,7 +15,10 @@
 #include "local/buffercache-mh.h"
 #include "graphics/guest_gpu/mt/safepoint.h"
 #include "graphics/guest_gpu/mt/weaveSeh.h"
+#include "graphics/guest_gpu/mt/weaveHilo.h"
+#include "local/tej-linea.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <utility>
@@ -96,6 +99,25 @@ void Excepcion(const char* quien, const WeaveSeh::Fallo& f, uint64_t parcela, ui
 	std::fflush(stdout);
 }
 
+// (int-weave-fix2, docs §48) El render esperando el catalogo (CatalogWrite) a un lector: con el weave, los lectores son sus
+// workers (una draw, ~1 us). >= 50 us se cuenta; >= 1 ms es un worker atascado (expropiado por el sistema, o esperando algo
+// que no deberia): el weave se apaga (sus workers no vuelven a entrar; el que esta dentro sale al acabar su draw) y el juego
+// sigue por la serie. Lo llama TejLinea::BrLock::lock en el hilo de render.
+void AvisoCatalogo(uint64_t ns, bool sigue) {
+	if (!sigue) {
+		WeaveHilo::g_cat_esperas.fetch_add(1, std::memory_order_relaxed), WeaveHilo::g_cat_ns.fetch_add(ns, std::memory_order_relaxed);
+		uint64_t m = WeaveHilo::g_cat_max_ns.load(std::memory_order_relaxed);
+		while (ns > m && !WeaveHilo::g_cat_max_ns.compare_exchange_weak(m, ns, std::memory_order_relaxed)) {}
+		return;
+	}
+	if (ns < 1'000'000 || !g_activo.exchange(false, std::memory_order_acq_rel)) return;
+	WeaveHilo::g_atascos.fetch_add(1, std::memory_order_relaxed);
+	if (g_e != nullptr) g_e->rep.Termina();
+	std::printf("[mt-weave] ATASCO: el hilo de render lleva %.2f ms esperando el catalogo de tablas a un worker -> weave APAGADO (el juego sigue por la serie)\n",
+	            static_cast<double>(ns) / 1e6);
+	std::fflush(stdout);
+}
+
 } // namespace
 
 void Ejecutor::Hace(ParcelaK& p, Weave::Constructor<BytesImagen>& c, Weave::MideWorker& m) {
@@ -104,6 +126,7 @@ void Ejecutor::Hace(ParcelaK& p, Weave::Constructor<BytesImagen>& c, Weave::Mide
 		std::snprintf(nombre, sizeof nombre, "Kyty.Weave%u", indice + 1);
 		LocalPlatform::SetThreadName(nombre);
 		nombrado = true;
+		WeaveHilo::t_worker = true; // (int-weave-fix2: no lee paginas vigiladas; native-xpr.inc)
 	}
 	Lado& l = g_e->lado[p.serie % Ranuras];
 	auto& b = g_e->b3[p.serie % Ranuras]; // (int-weave2-b3)
@@ -134,6 +157,7 @@ void Ejecutor::Hace(ParcelaK& p, Weave::Constructor<BytesImagen>& c, Weave::Mide
 		bool                             escribe = false;
 		usos.clear();
 		bool ok = false, excepcion = false;
+		WeaveHilo::t_vigiladas = 0; // (int-weave-fix2) lecturas vigiladas rechazadas en ESTA draw
 		if (!g_e->ebr.Entra(1 + indice)) { // (la serie pidio un punto seguro: esta draw la hace ella)
 			TablaPol::Nota(TablaPol::Parada);
 		} else {
@@ -262,6 +286,7 @@ uint32_t Arranca(RenderContext& r, const char* incompatible) {
 	}
 	g_e->hilos = std::make_unique<Weave::Workers<Ejecutor, BytesImagen, Ranuras>>(g_e->rep, ptr, g_e->med);
 	g_e->hilos->Arranca();
+	TejLinea::g_aviso_espera.store(&AvisoCatalogo, std::memory_order_release); // (int-weave-fix2)
 	g_activo.store(true, std::memory_order_release);
 	std::printf("[mt-weave] B2: %u workers (nucleos %u), anillo %llu MiB cada uno (parcelas de %llu MiB), pool propio\n", n,
 	            std::thread::hardware_concurrency(), (unsigned long long)(TablaPol::RingBytes >> 20u),
@@ -399,6 +424,20 @@ int Linea(char* s, size_t n) {
 		                   (unsigned long long)Trad1Dif::g_aplicadas.load(std::memory_order_relaxed),
 		                   (unsigned long long)Trad1Dif::g_rechazadas.load(std::memory_order_relaxed),
 		                   (unsigned long long)Trad1Dif::g_sin_prueba.load(std::memory_order_relaxed));
+	if (k > 0 && size_t(k) < n) // (int-weave-fix2)
+		k += std::snprintf(s + k, n - k,
+		                   " | fix2: V# limpios por el indice MH %llu (sin probar %llu), adjuntos diferidos a la serie %llu (rechazados en orden %llu),"
+		                   " draws con pagina vigilada (hueco, sin falta) %llu | ESPERAS DE LA SERIE al catalogo >= 50 us: %llu, %.3f ms en total,"
+		                   " la mayor %.1f us, atascos (>= 1 ms, weave apagado) %llu%s",
+		                   (unsigned long long)WeaveHilo::g_limpio_mh.load(std::memory_order_relaxed),
+		                   (unsigned long long)WeaveHilo::g_limpio_fallos.load(std::memory_order_relaxed),
+		                   (unsigned long long)WeaveHilo::g_adjuntos_dif.load(std::memory_order_relaxed),
+		                   (unsigned long long)WeaveHilo::g_adjuntos_rech.load(std::memory_order_relaxed),
+		                   (unsigned long long)WeaveHilo::g_vigiladas_draws.load(std::memory_order_relaxed),
+		                   (unsigned long long)WeaveHilo::g_cat_esperas.load(std::memory_order_relaxed),
+		                   static_cast<double>(WeaveHilo::g_cat_ns.load(std::memory_order_relaxed)) / 1e6,
+		                   static_cast<double>(WeaveHilo::g_cat_max_ns.load(std::memory_order_relaxed)) / 1e3,
+		                   (unsigned long long)WeaveHilo::g_atascos.load(std::memory_order_relaxed), Activo() ? "" : " | weave APAGADO");
 	return k;
 }
 

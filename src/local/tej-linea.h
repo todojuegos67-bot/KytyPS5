@@ -12,6 +12,7 @@
 //     cerrojo, que era la misma que m_catalog/m_role/m_catalog_readers/m_table_xpr, leidas por el render en cada draw).
 //  2) Contadores por hilo (bancos alineados a 64) de lo evitado, para la linea [tej] lineas.
 #include <atomic>
+#include <chrono> // [MT-WEAVE]
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -95,6 +96,14 @@ inline void Take(uint64_t out[NC]) {
 		for (uint32_t i = 0; i < NC; ++i) out[i] += b.c[i].exchange(0, std::memory_order_relaxed);
 }
 
+// (int-weave-fix2, docs §48) El escritor (el render, CatalogWrite) esperando a un lector: con el aviso puesto (solo el weave // [MT-WEAVE]
+// lo pone; nulo = el cerrojo de siempre), lock() lo llama al pasar 50 us y despues cada 1 ms mientras siga esperando // [MT-WEAVE]
+// (`sigue` true) y una vez al entrar si llego a 50 us (`sigue` false). El weave cuenta la espera y, si un lector suyo se // [MT-WEAVE]
+// atasca (>= 1 ms), se apaga: sus workers no entran mas y el que esta dentro sale al acabar su draw. // [MT-WEAVE]
+using AvisoEspera = void (*)(uint64_t ns, bool sigue); // [MT-WEAVE]
+inline std::atomic<AvisoEspera> g_aviso_espera {nullptr}; // [MT-WEAVE]
+inline uint64_t AvisoNs() noexcept { return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); } // [MT-WEAVE]
+
 // Cerrojo de lectores/escritor sin escrituras compartidas en la lectura (ver arriba). Interfaz de mutex compartido
 // (std::shared_lock / std::unique_lock). Lectura anidada en el mismo hilo: permitida (no espera al escritor).
 class BrLock {
@@ -142,13 +151,21 @@ public:
 		m_writer.store(1, std::memory_order_relaxed);
 		std::atomic_thread_fence(std::memory_order_seq_cst);
 		bool waited = false;
+		const AvisoEspera aviso = g_aviso_espera.load(std::memory_order_acquire); // [MT-WEAVE]
+		uint64_t          t0 = 0, siguiente = 50'000; // [MT-WEAVE]
 		for (uint32_t s = 0; s < Slots; ++s)
 			for (uint32_t i = 0; m_slot[s].depth.load(std::memory_order_acquire) != 0; ++i) {
 				waited = true;
 				if (i < 256) _mm_pause();
 				else std::this_thread::yield();
+				if (aviso != nullptr && (i & 15u) == 0) { // [MT-WEAVE]
+					const uint64_t ahora = AvisoNs(); // [MT-WEAVE]
+					if (t0 == 0) t0 = ahora; // [MT-WEAVE]
+					else if (ahora - t0 >= siguiente) aviso(ahora - t0, true), siguiente = (ahora - t0) + 1'000'000; // [MT-WEAVE]
+				} // [MT-WEAVE]
 			}
 		if (waited) Add(CatWriteWait);
+		if (aviso != nullptr && t0 != 0 && AvisoNs() - t0 >= 50'000) aviso(AvisoNs() - t0, false); // [MT-WEAVE]
 	}
 	// (int-compila1-fix) Tras una excepcion SEH del hilo dentro de una lectura (sus destructores no corrieron): su ranura a 0 // [MT-WEAVE]
 	// (el escritor ya no le espera). Solo el propio hilo; sin ranura (cerrojo de reserva) no hay nada que soltar aqui. // [MT-WEAVE]

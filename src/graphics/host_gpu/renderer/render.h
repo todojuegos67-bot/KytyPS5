@@ -723,6 +723,7 @@ public: // [MT-WEAVE]
 	using WeaveGrabacion = Mt::Aparte::Grabacion<WeaveVk>; // [MT-WEAVE]
 private: // [MT-WEAVE]
 	WeaveGrabacion* m_weave_grab = nullptr; // [MT-WEAVE]
+	bool m_weave_adjuntos = false; // [MT-WEAVE] (int-weave-fix2: la draw del worker lleva la prueba de adjuntos diferida a la serie)
 	Mt::Trad1Dif::Notas* m_weave_trad1   = nullptr; // [MT-WEAVE] (int-weave2-b2: las notas trad1 de la parcela en curso)
 	uint32_t             m_weave_llamada = 0;       // [MT-WEAVE]
 	std::vector<Mt::Trad1Dif::Uso>* m_weave_usos = nullptr; // [MT-WEAVE] (int-weave2-b2: rangos de V# de la draw del worker)

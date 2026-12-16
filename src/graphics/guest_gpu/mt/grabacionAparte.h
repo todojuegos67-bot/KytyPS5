@@ -48,6 +48,8 @@ enum class Accion : uint16_t {
 	Comienza,     // BeginRendering(draw_state.rendering) (dato = draw state)
 	Prueba,       // al empezar la llamada: x = epoca de registro de buferes, y = epoca de observacion (iguales en la serie)
 	Rango,        // un rango que la draw lee: x direccion, y bytes, z epoca de CPU (igual en la serie, sin escritura de GPU)
+	Bufer,        // (int-weave-fix2) un V# resuelto por el worker: x direccion, y bytes, z su direccion de dispositivo (la misma
+	              // que el bufer que la serie encuentra ahora: mt/tablaLimpio.h ValidaBufer)
 	Otra,
 };
 

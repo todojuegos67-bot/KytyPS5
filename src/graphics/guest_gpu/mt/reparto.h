@@ -283,6 +283,18 @@ struct Copia {
 		if (d != x.dir || uint64_t {en_orig[4] & 0x3fffu} * 8u != x.bytes) return false;
 		return std::memcmp(reinterpret_cast<const void*>(x.dir), tablas.data() + x.desde, x.bytes) == 0;
 	}
+	// (int-weave-fix2, docs §48) Como Igual, con lo que la serie leyo de la tabla ANTES de que la copia estuviera hecha (la serie
+	// no espera al lector: guarda dir, bytes y los bytes de la tabla al pasar por el paquete y compara aqui despues, con la
+	// copia ya hecha). Mismo resultado que Igual en ese momento: la tabla de entonces contra la instantanea.
+	[[nodiscard]] bool IgualCon(const uint32_t* en_orig, uint64_t dir, uint32_t bytes, const uint32_t* vistos) const noexcept {
+		if (!ok || orig == nullptr || en_orig < orig || en_orig >= orig + datos.size() || inst.empty()) return true;
+		const size_t at = static_cast<size_t>(en_orig - orig);
+		size_t       lo = 0, hi = inst.size();
+		while (lo < hi) { const size_t m = (lo + hi) / 2; if (inst[m].at < at) lo = m + 1; else hi = m; }
+		if (lo == inst.size() || inst[lo].at != at) return true;
+		const auto& x = inst[lo];
+		return dir == x.dir && bytes == x.bytes && std::memcmp(vistos, tablas.data() + x.desde, bytes) == 0;
+	}
 	// (int-tramos) Todas las tablas fotografiadas cuyo paquete esta en (desde, hasta) (direcciones de la DCB original) siguen
 	// iguales. EjecutaSegmento lo pide ANTES de ejecutar un segmento que abarca tablas (clase Estado: no parten el segmento):
 	// lo que la serie compararia al llegar a cada tabla se compara ya, y si algo cambio el segmento entero vuelve a la serie.
@@ -301,10 +313,13 @@ struct Copia {
 		}
 		return true;
 	}
-	bool Toma(const uint32_t* cmds, size_t n, Opaco opaco = nullptr, Tabla tabla = nullptr) {
+	// (int-weave-fix2) `abortar`: la serie no puede esperar mas (etiqueta o fin de la DCB): la copia se deja (rechazo 0x101) en
+	// el paquete siguiente, sin leer mas la DCB del juego.
+	bool Toma(const uint32_t* cmds, size_t n, Opaco opaco = nullptr, Tabla tabla = nullptr, const std::atomic<bool>* abortar = nullptr) {
 		ok = false, orig = cmds, rechazo = 0, m_sig = 0;
 		inst.clear(), tablas.clear();
 		for (size_t at = 0; at < n;) {
+			if (abortar != nullptr && abortar->load(std::memory_order_acquire)) return rechazo = 0x101u, false;
 			const uint32_t h = cmds[at];
 			if (h == 0x80000000u) { ++at; continue; }
 			const uint32_t len = ((h >> 16u) & 0x3fffu) + 2u;
@@ -329,6 +344,7 @@ struct Copia {
 			if (op == 0x3fu || op == 0x63u || op == 0x64u || op == 0x9fu || op == 0x20u || op == 0x22u) return rechazo = op, false;
 			at += len;
 		}
+		if (abortar != nullptr && abortar->load(std::memory_order_acquire)) return rechazo = 0x101u, false;
 		datos.assign(cmds, cmds + n);
 		for (const auto& x: inst) { // (tablas ya no se mueve: la copia apunta a la instantanea)
 			const auto a = reinterpret_cast<uint64_t>(tablas.data() + x.desde);

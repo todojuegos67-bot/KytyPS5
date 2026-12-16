@@ -870,6 +870,11 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 		return true;
 	}
 
+	// (int-weave-fix2, docs §48) Un hilo del weave dentro de su __try (worker Kyty.Weave<i>, lector) no resuelve faltas de la // [MT-WEAVE]
+	// memoria del juego: la resolucion (lectura de vuelta de una pagina escrita por la GPU) espera a la GPU y al hilo de // [MT-WEAVE]
+	// render, y el render puede estar esperando a ese hilo (catalogo en lectura): el bloqueo de 103716-510. La recoge su // [MT-WEAVE]
+	// __except: la draw la hace la serie y el weave se apaga; el juego sigue. Sin weave t_seh_propio es 0: nada cambia. // [MT-WEAVE]
+	if (Common::HostException::t_seh_propio != 0 && info->type == Common::HostException::ExceptionType::AccessViolation) return false; // [MT-WEAVE]
 	if (info->type == Common::HostException::ExceptionType::AccessViolation) {
 		Juego3::Scope juego3_fault(Juego3::TagFault); // (juego3: the game thread's time in the fault handler)
 		const Cadena::FaltaScope cadena_falta(info->exception_address); // (paso-largo, KYTY_CADENA)
