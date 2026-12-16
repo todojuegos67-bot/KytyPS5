@@ -167,10 +167,23 @@ public:
 	// mt/purgaDinamico.h, y caches de emision de la serie invalidadas). Devuelve las llamadas reproducidas enteras.
 	template <class C, class Ap, class Pu>
 	uint32_t Reproduce(uint32_t ini, uint32_t fin, C& c, Ap&& ap, Pu&& purga) const {
+		return Reproduce(ini, fin, c, ap, purga, [](uint32_t) { return true; });
+	}
+	// Igual, con `antes(llamada)` al empezar cada llamada (efectos diferidos de la llamada que no son ordenes: p. ej. las
+	// notas trad1 de mt/trad1Diferido.h). false: se para ahi (las anteriores, hechas).
+	template <class C, class Ap, class Pu, class An>
+	uint32_t Reproduce(uint32_t ini, uint32_t fin, C& c, Ap&& ap, Pu&& purga, An&& antes) const {
 		const uint32_t o0 = ini == 0 ? 0 : m_partes[ini - 1], o1 = m_partes[fin - 1];
 		uint32_t       llamada = ini;
+		if (!antes(ini)) return purga(c), 0u;
 		for (uint32_t k = o0; k < o1; ++k) {
-			while (llamada < fin && k >= m_partes[llamada]) ++llamada;
+			while (llamada < fin && k >= m_partes[llamada]) {
+				++llamada;
+				if (llamada < fin && !antes(llamada)) {
+					purga(c);
+					return llamada - ini;
+				}
+			}
 			const O& o = m_o[k];
 			switch (o.op) {
 			case Op::Pipeline: c.bindPipeline(o.punto, o.pipeline); break;

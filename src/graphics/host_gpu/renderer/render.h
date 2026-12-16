@@ -10,6 +10,7 @@
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/guest_gpu/mt/bindingsT.h" // [MT-BINDT]
 #include "graphics/guest_gpu/mt/grabacionAparte.h" // [MT-WEAVE]
+#include "graphics/guest_gpu/mt/trad1Diferido.h" // [MT-WEAVE]
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "local/tej-lag.h" // (tej-sinmutex: CatalogWrite)
 
@@ -641,6 +642,13 @@ public:
 		owner.m_catalog_readers.fetch_add(1, std::memory_order_relaxed);
 	}
 	static constexpr uint32_t Roles = 9;
+	// (int-weave2-b2) Un executor worker del weave: su anillo (16 MiB, parcelas de 1 MiB) y las notas trad1 de su parcela. // [MT-WEAVE]
+	void WeaveHazWorker(StreamBuffer* ring) noexcept { m_weave_ring = ring; } // [MT-WEAVE]
+	void WeaveNotas(Mt::Trad1Dif::Notas* notas, uint32_t llamada) noexcept { m_weave_trad1 = notas, m_weave_llamada = llamada; } // [MT-WEAVE]
+	// La serie, en orden, aplica el efecto trad1 diferido de una draw del worker (false: la draw la hace la serie). // [MT-WEAVE]
+	[[nodiscard]] bool WeaveAplicaTrad1(const Mt::Trad1Dif::Nota& n); // [MT-WEAVE]
+	// El worker: TableBlocksT<Worker> de una draw de tabla con el par del catalogo (como PrepEvaluate). false = hueco. // [MT-WEAVE]
+	[[nodiscard]] bool WeaveTablaDraw(const HW::Shader& sh, std::array<vk::DeviceAddress, 2>& blocks, bool* writes); // [MT-WEAVE]
 	// (prep-mt, KYTY_PREP_MT, src/local/prep-mt.h / prep-mt.inc) On the preparation worker's thread, from its state pass at a
 	// draw (`sh`: the registers there): the table evaluation of that draw with `owner`'s catalog (read shared), stored in
 	// the worker's slot for `packet`. Reads only guest pages without read watchers; changes nothing shared.
@@ -696,6 +704,9 @@ private:
 	}; // [MT-WEAVE]
 	using WeaveGrabacion = Mt::Aparte::Grabacion<WeaveVk>; // [MT-WEAVE]
 	WeaveGrabacion* m_weave_grab = nullptr; // [MT-WEAVE]
+	Mt::Trad1Dif::Notas* m_weave_trad1   = nullptr; // [MT-WEAVE] (int-weave2-b2: las notas trad1 de la parcela en curso)
+	uint32_t             m_weave_llamada = 0;       // [MT-WEAVE]
+	[[nodiscard]] bool WeaveTrad1Worker(uint64_t address, uint64_t size, bool formatted, vk::DeviceAddress& device); // [MT-WEAVE]
 	[[nodiscard]] uint32_t        Role() const noexcept { return m_role; }
 	// The catalog's table (null: nothing learned yet), and this executor's own table state.
 	[[nodiscard]] TableXpr*       CatalogTable() noexcept { return Catalog().m_table_xpr.get(); }
@@ -743,7 +754,10 @@ public: // [MT-WEAVE]
 	void WeaveEmpiezaTramo(CommandBuffer& buffer); // [MT-WEAVE]
 	// Serie, en orden: las llamadas [ini, fin) de `g` reproducidas en el primario de `buffer` (acciones aplicadas aqui), con // [MT-WEAVE]
 	// la purga de estado dinamico y las caches de emision invalidadas despues. Devuelve las llamadas reproducidas enteras. // [MT-WEAVE]
-	uint32_t WeaveReproduce(const WeaveGrabacion& g, uint32_t ini, uint32_t fin, CommandBuffer& buffer); // [MT-WEAVE]
+	// `notas` (int-weave2-b2): las notas trad1 de la grabacion (por llamada, en orden): WeaveAplicaTrad1 antes de cada // [MT-WEAVE]
+	// llamada; si una falla, se para ahi (esa draw y las siguientes, la serie). // [MT-WEAVE]
+	uint32_t WeaveReproduce(const WeaveGrabacion& g, uint32_t ini, uint32_t fin, CommandBuffer& buffer, // [MT-WEAVE]
+	                        const Mt::Trad1Dif::Notas* notas = nullptr); // [MT-WEAVE]
 private: // [MT-WEAVE]
 	[[nodiscard]] bool WeaveAplica(const Mt::Aparte::Orden<WeaveVk>& o, vk::CommandBuffer vk_buffer); // [MT-WEAVE]
 	[[nodiscard]] TableImageSet* TableSetWeave(TablePair& pair); // [MT-WEAVE]

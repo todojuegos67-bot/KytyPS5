@@ -445,6 +445,7 @@ struct RenderExecutor::TableXpr {
 	Trad1Range& Trad1Find(uint64_t address, uint64_t size) {
 		// (trad1-prueba, KYTY_TRAD1_PRUEBA) 4 vias x 16384 conjuntos; apagado: las 2 vias x 4096 de antes.
 		if (trad1_ranges == nullptr) trad1_ranges = std::make_unique<Trad1Range[]>(4 * Trad1Sets * 4);
+		if (weave_trad1.load(std::memory_order_relaxed) == nullptr) weave_trad1.store(trad1_ranges.get(), std::memory_order_release); // [MT-WEAVE]
 		const auto mix = ((address >> 2u) ^ (size * 0x9e3779b97f4a7c15ull)) * 0xbf58476d1ce4e5b9ull;
 		if (Trad1Prueba::Active()) {
 			auto* way = &trad1_ranges[4 * (mix >> 50u)];
@@ -461,6 +462,18 @@ struct RenderExecutor::TableXpr {
 		if (way[1].address == address && way[1].size == size) return way[1];
 		return way[0].used <= way[1].used ? way[0] : way[1];
 	}
+	// (int-weave2-b2) Las entradas trad1 publicadas para los workers del weave (solo lectura; Trad1Peek). // [MT-WEAVE]
+	std::atomic<Trad1Range*> weave_trad1 {nullptr}; // [MT-WEAVE]
+	[[nodiscard]] const Trad1Range* Trad1Peek(uint64_t address, uint64_t size) const { // [MT-WEAVE] (como Trad1Find, sin escribir)
+		const Trad1Range* r = weave_trad1.load(std::memory_order_acquire); // [MT-WEAVE]
+		if (r == nullptr) return nullptr; // [MT-WEAVE]
+		const auto mix = ((address >> 2u) ^ (size * 0x9e3779b97f4a7c15ull)) * 0xbf58476d1ce4e5b9ull; // [MT-WEAVE]
+		const bool cuatro = Trad1Prueba::Active(); // [MT-WEAVE]
+		const auto* way = cuatro ? &r[4 * (mix >> 50u)] : &r[2 * (mix >> 52u)]; // [MT-WEAVE]
+		for (int i = 0; i < (cuatro ? 4 : 2); ++i) // [MT-WEAVE]
+			if (std::atomic_ref<uint64_t>(const_cast<uint64_t&>(way[i].address)).load(std::memory_order_relaxed) == address) return &way[i]; // [MT-WEAVE]
+		return nullptr; // [MT-WEAVE]
+	} // [MT-WEAVE]
 	// The draw's blocks (per stage): its slots (IR::TablePlan::BlockDwords), then its buffers.
 	std::array<std::vector<uint32_t>, 2> blocks;
 	// An indirect image's candidates for the draw or dispatch being made (per stage), in the order its set binds them
@@ -2833,6 +2846,16 @@ bool RenderExecutor::TableBlocksT(TablePair& pair, std::array<std::span<const ui
 						// same live buffer, no GPU-written byte of its regions given back), the write is only noted again
 						// (=1), or the old path checked against it (=2). Looked up by the range, not the V#'s entry.
 						// (trad1-fmt, KYTY_TRAD1_FMT) the formatted ones too (their stats apart: [trad1-fmt]).
+						if constexpr (Pol::worker) { // [MT-WEAVE] (int-weave2-b2: trad1 como efecto diferido, no hueco)
+							if (!WeaveTrad1Worker(address, size, formatted, device)) return false; // [MT-WEAVE]
+							const auto [w_word, w_stride] = word_of(words4); // [MT-WEAVE]
+							block[plan.BufferDword(i)]     = static_cast<uint32_t>(device); // [MT-WEAVE]
+							block[plan.BufferDword(i) + 1] = static_cast<uint32_t>(device >> 32u); // [MT-WEAVE]
+							block[plan.BufferDword(i) + 2] = static_cast<uint32_t>(std::min<uint64_t>(size / 4, UINT32_MAX)); // [MT-WEAVE]
+							block[plan.BufferDword(i) + 3] = w_word; // [MT-WEAVE]
+							block[plan.BufferDword(i) + 4] = w_stride; // [MT-WEAVE]
+							continue; // [MT-WEAVE]
+						} // [MT-WEAVE]
 						const bool     own_fmt  = Role() == 0 && Spec::Current() == nullptr && formatted &&
 						                          kyty_local_table_written_memo.load(std::memory_order_relaxed) != 0 &&
 						                          !LaneSync::g_on;
@@ -3320,6 +3343,77 @@ bool RenderExecutor::TableBlocksT(TablePair& pair, std::array<std::span<const ui
 }
 template bool RenderExecutor::TableBlocksT<Mt::TablaPol::Politica::Worker>( // [MT-WEAVE]
     TablePair&, std::array<std::span<const uint32_t>, 2>, std::array<vk::DeviceAddress, 2>&, bool*); // [MT-WEAVE]
+// (int-weave2-b2, docs §44) trad1 en el worker: lee la entrada de la SERIE (Trad1Peek, sin escribir) y anota el efecto // [MT-WEAVE]
+// (mt/trad1Diferido.h); la serie lo aplica en orden con WeaveAplicaTrad1. false = hueco con motivo. // [MT-WEAVE]
+bool RenderExecutor::WeaveTrad1Worker(uint64_t address, uint64_t size, bool formatted, vk::DeviceAddress& device) { // [MT-WEAVE]
+	const uint32_t modo = formatted ? Trad1Fmt::Mode() : Trad1::Mode(); // [MT-WEAVE]
+	if (modo != 1 || m_weave_trad1 == nullptr || formatted || LaneSync::g_on || // [MT-WEAVE] (formateados: invalidan texturas, de la serie)
+	    kyty_local_table_written_memo.load(std::memory_order_relaxed) == 0) // [MT-WEAVE]
+		return Mt::TablaPol::Nota(Mt::TablaPol::Obtener), false; // [MT-WEAVE]
+	const auto* serie = CatalogTable(); // [MT-WEAVE] (la tabla de la serie: el executor cuyo catalogo lee)
+	const auto* range = serie != nullptr ? serie->Trad1Peek(address, size) : nullptr; // [MT-WEAVE]
+	Mt::Trad1Dif::Nota nota; // [MT-WEAVE]
+	const auto id_bits = [](const BufferId& id) { // [MT-WEAVE]
+		auto& x = const_cast<BufferId&>(id); // [MT-WEAVE]
+		return uint64_t {std::atomic_ref<uint32_t>(x.index).load(std::memory_order_relaxed)} | // [MT-WEAVE]
+		       uint64_t {std::atomic_ref<uint32_t>(x.generation).load(std::memory_order_relaxed)} << 32u; // [MT-WEAVE]
+	}; // [MT-WEAVE]
+	if (range == nullptr || !Mt::Trad1Dif::LeeEntrada(*range, address, size, nota, id_bits)) { // [MT-WEAVE]
+		Mt::Trad1Dif::g_sin_prueba.fetch_add(1, std::memory_order_relaxed); // [MT-WEAVE]
+		return Mt::TablaPol::Nota(Mt::TablaPol::Obtener), false; // [MT-WEAVE]
+	} // [MT-WEAVE]
+	nota.llamada = m_weave_llamada; // [MT-WEAVE]
+	m_weave_trad1->v.push_back(nota); // [MT-WEAVE]
+	Mt::Trad1Dif::g_anotadas.fetch_add(1, std::memory_order_relaxed); // [MT-WEAVE]
+	device = nota.device; // [MT-WEAVE]
+	return true; // [MT-WEAVE]
+} // [MT-WEAVE]
+// (int-weave2-b2) La draw de tabla del worker: el par del catalogo de la serie (leido compartido, como PrepEvaluate) y // [MT-WEAVE]
+// TableBlocksT<Worker> con los user data de ESTE estado. Lo que TableBlocksT no deja hacer es hueco con motivo. // [MT-WEAVE]
+bool RenderExecutor::WeaveTablaDraw(const HW::Shader& sh, std::array<vk::DeviceAddress, 2>& blocks, bool* writes) { // [MT-WEAVE]
+	const auto& vs = sh.GetVs(); // [MT-WEAVE]
+	if (m_catalog == nullptr || vs.es_regs.data_addr == 0 || vs.ls_regs.data_addr != 0 || vs.hs_regs.data_addr != 0) // [MT-WEAVE]
+		return Mt::TablaPol::Nota(Mt::TablaPol::Obtener), false; // [MT-WEAVE]
+	const std::array<uint64_t, 3> pair_key {vs.es_regs.data_addr, sh.GetPs().ps_regs.data_addr, // [MT-WEAVE]
+	                                        static_cast<uint32_t>(vs.start_instance_user_sgpr)}; // [MT-WEAVE]
+	const auto pair_hash = XXH3_64bits(pair_key.data(), sizeof(pair_key)); // [MT-WEAVE]
+	std::shared_lock<CatalogMutex> read(m_catalog->m_catalog_mutex); // [MT-WEAVE]
+	auto* table = m_catalog->m_table_xpr.get(); // [MT-WEAVE]
+	if (table == nullptr) return Mt::TablaPol::Nota(Mt::TablaPol::Obtener), false; // [MT-WEAVE]
+	const auto found = table->pairs.find(pair_hash); // [MT-WEAVE]
+	if (found == table->pairs.end()) return Mt::TablaPol::Nota(Mt::TablaPol::Obtener), false; // [MT-WEAVE]
+	auto& pair = const_cast<TablePair&>(found->second); // [MT-WEAVE] (el Worker no lo cambia: vuelve antes de portable/respecialize)
+	if (pair.vs != pair_key[0] || pair.ps != pair_key[1] || pair.start_instance != vs.start_instance_user_sgpr || pair.refused || // [MT-WEAVE]
+	    pair.respecialize || pair.programs[0] == nullptr || pair.generation[0] != ShaderMapGeneration()) // [MT-WEAVE]
+		return Mt::TablaPol::Nota(Mt::TablaPol::Invalida), false; // [MT-WEAVE]
+	const std::array<std::span<const uint32_t>, 2> user_data {std::span<const uint32_t> {vs.gs_user_sgpr.value}, // [MT-WEAVE]
+	                                                          std::span<const uint32_t> {sh.GetPs().ps_user_sgpr.value}}; // [MT-WEAVE]
+	return TableBlocksT<Mt::TablaPol::Politica::Worker>(pair, user_data, blocks, writes); // [MT-WEAVE]
+} // [MT-WEAVE]
+// La serie, al reproducir EN ORDEN la draw del worker: lo que el camino trad1=1 de TableBlocks haria con esa entrada. // [MT-WEAVE]
+// false: la entrada o sus terminos cambiaron (la draw la hace la serie). Solo el executor de la serie (Role 0). // [MT-WEAVE]
+bool RenderExecutor::WeaveAplicaTrad1(const Mt::Trad1Dif::Nota& n) { // [MT-WEAVE]
+	if (Role() != 0) return false; // [MT-WEAVE]
+	auto& buffer_cache = m_context.GetBufferCache(); // [MT-WEAVE]
+	auto& table        = OwnTable(); // [MT-WEAVE]
+	buffer_cache.Trad1EnableCoverage(); // [MT-WEAVE]
+	auto& range = table.Trad1Find(n.address, n.size); // [MT-WEAVE]
+	const uint64_t owner = uint64_t {range.owner.index} | uint64_t {range.owner.generation} << 32u; // [MT-WEAVE]
+	if (range.address != n.address || range.size != n.size || range.device != n.device || owner != n.owner || // [MT-WEAVE]
+	    range.owner_buffer != n.owner_buffer || range.registration != n.registration || range.coverage != n.coverage) // [MT-WEAVE]
+		return false; // [MT-WEAVE]
+	if (!BloquesRapido::RegistrationHolds(buffer_cache, n.address, n.size, range.registration, TRACKER_REGION_SIZE, // [MT-WEAVE]
+	                                      TRACKER_ADDRESS_SIZE / TRACKER_REGION_SIZE) || // [MT-WEAVE]
+	    buffer_cache.GetBufferIfLive(range.owner) != range.owner_buffer || // [MT-WEAVE]
+	    buffer_cache.Trad1CoverageMoved(n.address, n.size, range.coverage)) // [MT-WEAVE]
+		return false; // [MT-WEAVE]
+	range.registration = buffer_cache.RegistrationEpoch(); // [MT-WEAVE]
+	if (!buffer_cache.Trad1RenoteWritten(range.owner, range.owner_buffer, n.address, n.size, range.registration, range.coverage)) // [MT-WEAVE]
+		return false; // [MT-WEAVE]
+	range.used = ++table.trad1_clock; // [MT-WEAVE]
+	++Trad1::g.hits; // [MT-WEAVE]
+	return true; // [MT-WEAVE]
+} // [MT-WEAVE]
 
 // The page table ranges the pair's flat and global loads read made current, as the normal path's PrepareBdaBindings
 // does at every use (the read plans' words from the user data and the blocks' slots); an unbounded plan, all of them.
@@ -5628,12 +5722,16 @@ RenderExecutor::TableResult RenderExecutor::TableDrawWeave(CommandBuffer& buffer
                                                            uint64_t index_base, uint64_t index_bytes, vk::IndexType index_type, // [MT-WEAVE]
                                                            const NativeXprDirectDraw* direct) { // [MT-WEAVE]
 	if (m_weave_grab == nullptr) return Mt::Aparte::Nota(Mt::Aparte::HGrabacion), TableResult::Native; // [MT-WEAVE]
+	const uint32_t llamada = m_weave_grab->Llamadas(); // [MT-WEAVE] (sus notas trad1 llevan este numero)
+	const size_t   notas0  = m_weave_trad1 != nullptr ? m_weave_trad1->v.size() : 0; // [MT-WEAVE]
+	m_weave_llamada        = llamada; // [MT-WEAVE]
 	const auto r = TableDrawT<Mt::TablaPol::Politica::Worker>(buffer, pair, variant, draw_state, commands, index_base, index_bytes, // [MT-WEAVE]
 	                                                          index_type, direct); // [MT-WEAVE]
 	if (r == TableResult::Drawn && !m_weave_grab->Fallo()) m_weave_grab->Parte(); // [MT-WEAVE]
 	else { // [MT-WEAVE] (hueco: nada de esta llamada queda grabado; su cache de emision ya no es la del flujo)
 		if (m_weave_grab->Fallo()) Mt::Aparte::Nota(Mt::Aparte::HGrabacion); // [MT-WEAVE]
 		m_weave_grab->Deshaz(); // [MT-WEAVE]
+		if (m_weave_trad1 != nullptr) m_weave_trad1->v.resize(notas0); // [MT-WEAVE] (sus notas trad1 tampoco)
 		WeaveEmpiezaTramo(buffer); // [MT-WEAVE]
 	} // [MT-WEAVE]
 	return r == TableResult::Drawn ? r : TableResult::Native; // [MT-WEAVE]
@@ -5695,7 +5793,8 @@ struct WeavePurgaVk { // [MT-WEAVE] (mt/purgaDinamico.h sobre el primario: cada 
 	} // [MT-WEAVE]
 }; // [MT-WEAVE]
 } // namespace [MT-WEAVE]
-uint32_t RenderExecutor::WeaveReproduce(const WeaveGrabacion& g, uint32_t ini, uint32_t fin, CommandBuffer& buffer) { // [MT-WEAVE]
+uint32_t RenderExecutor::WeaveReproduce(const WeaveGrabacion& g, uint32_t ini, uint32_t fin, CommandBuffer& buffer, // [MT-WEAVE]
+                                        const Mt::Trad1Dif::Notas* notas) { // [MT-WEAVE]
 	if (buffer.IsInvalid() || ini >= fin) return 0; // [MT-WEAVE]
 	vk::CommandBuffer vk_buffer = buffer.Handle(); // [MT-WEAVE]
 	const auto purga = [&](vk::CommandBuffer& c) { // [MT-WEAVE]
@@ -5706,5 +5805,14 @@ uint32_t RenderExecutor::WeaveReproduce(const WeaveGrabacion& g, uint32_t ini, u
 		auto& table = OwnTable(); // [MT-WEAVE]
 		table.last_pair = nullptr, table.last_state = nullptr, table.last_set = nullptr; // [MT-WEAVE]
 	}; // [MT-WEAVE]
-	return g.Reproduce(ini, fin, vk_buffer, [&](const Mt::Aparte::Orden<WeaveVk>& o) { return WeaveAplica(o, vk_buffer); }, purga); // [MT-WEAVE]
+	size_t nota = 0; // [MT-WEAVE]
+	const auto antes = [&](uint32_t llamada) { // [MT-WEAVE] (sus notas trad1, en orden; las de llamadas anteriores ya se aplicaron)
+		if (notas == nullptr) return true; // [MT-WEAVE]
+		while (nota < notas->v.size() && notas->v[nota].llamada < llamada) ++nota; // [MT-WEAVE]
+		for (; nota < notas->v.size() && notas->v[nota].llamada == llamada; ++nota) // [MT-WEAVE]
+			if (!WeaveAplicaTrad1(notas->v[nota])) return Mt::Trad1Dif::g_rechazadas.fetch_add(1, std::memory_order_relaxed), false; // [MT-WEAVE]
+			else Mt::Trad1Dif::g_aplicadas.fetch_add(1, std::memory_order_relaxed); // [MT-WEAVE]
+		return true; // [MT-WEAVE]
+	}; // [MT-WEAVE]
+	return g.Reproduce(ini, fin, vk_buffer, [&](const Mt::Aparte::Orden<WeaveVk>& o) { return WeaveAplica(o, vk_buffer); }, purga, antes); // [MT-WEAVE]
 } // [MT-WEAVE]

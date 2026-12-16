@@ -1,3 +1,4 @@
+#include "graphics/guest_gpu/mt/weaveKyty.h" // [MT-WEAVE]
 #include "local/buffercache-mh.h" // (revision 3b-2: ReadSection del hilo de la foto) // [MT-FOTO]
 #include "local/acb-diag.h" // (acb-diag, KYTY_ACB_DIAG: solo medida)
 #include "local/velo.h" // (velo)
@@ -1275,6 +1276,7 @@ static uint64_t FotoMtCompletado() { return g_foto_master != nullptr ? g_foto_ma
 static Mt::GrabacionKyty::Hilo* g_foto_hilo = nullptr; // (creado en el hilo de render antes de `pedido`; lo usa la pasada) // [MT-FOTO]
 static void FotoMtCreaReparto(RenderContext& r); // (hito 4) [MT-EJECUTA]
 static void FotoMtCreaHilo(RenderContext& r) { // [MT-FOTO]
+	(void)Mt::WeaveKyty::Arranca(r); // (int-weave2-b2: KYTY_MT_WEAVE=1, los workers del weave; apagado: nada) // [MT-WEAVE]
 	if (Mt::Ejecuta::g_activo) return FotoMtCreaReparto(r); // (hito 4: varios hilos T en lugar del Hilo de la pasada) [MT-EJECUTA]
 	if (g_foto_hilo != nullptr) return; // [MT-FOTO]
 	// (revision 3b-2, 1) Con new y sin liberar nunca (como g_foto_hilo y la pasada): un static local se destruiria antes // [MT-FOTO]
@@ -1883,6 +1885,7 @@ static void FotoMt3aLog() { // (hilo de render, cada 5 s) // [MT-FOTO]
 	const auto  ahora  = std::chrono::steady_clock::now(); // [MT-FOTO]
 	if (ahora - ultimo < std::chrono::seconds(5)) return; // [MT-FOTO]
 	const double seg = std::chrono::duration<double>(ahora - ultimo).count(); // [MT-FOTO]
+	if (Mt::WeaveKyty::Activo()) { char linea[2048]; Mt::WeaveKyty::Linea(linea, sizeof linea); std::printf("%s\n", linea); } // [MT-WEAVE]
 	ultimo = ahora; // [MT-FOTO]
 	auto& m = Mt::EntradaPm4::M(); // [MT-FOTO]
 	const uint64_t todas = m.draws.load(std::memory_order_relaxed), d = m.medidas.load(std::memory_order_relaxed), g = m.grabables.load(std::memory_order_relaxed); // [MT-FOTO]
