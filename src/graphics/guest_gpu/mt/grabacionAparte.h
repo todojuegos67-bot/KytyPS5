@@ -19,6 +19,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <type_traits>
 #include <vector>
 
@@ -208,6 +209,41 @@ private:
 	std::atomic<uint32_t> m_cerradas {0};
 	uint32_t              m_tomado = 0;
 	bool                  m_fallo  = false;
+};
+
+// ---- El enganche con el salto (parte A, mt/salto.h) ----
+// Una parte hecha por un worker: las draws (fotos) [foto_ini, foto_fin] de la pasada, una llamada de la grabacion por draw
+// (llamada k = foto foto_ini + k). El worker la publica (Indice::Publica, release) cuando su grabacion esta cerrada
+// (Grabacion::Publica); la serie, al llegar a foto_ini, la VALIDA en orden (`valida`: p. ej. mt/weaveParcela.h
+// PruebaTramo + comparacion de registros, del bucle de parcelas) y, si vale, la reproduce y salta el cursor tras foto_fin.
+template <class G>
+struct ParteHecha {
+	G*          grabacion = nullptr;
+	uint32_t    foto_ini = 0, foto_fin = 0, llamadas = 0;
+	bool        (*valida)(const void* ctx) = nullptr; // (null: no validada: no se toma)
+	const void* ctx = nullptr;
+	[[nodiscard]] bool Valida() const { return valida != nullptr && valida(ctx); }
+};
+// Indice foto -> parte. Worker: Publica (release). Serie: En (acquire) / Quita. Nueva pasada: Limpia (workers parados).
+template <class G, uint32_t TopeFotos>
+class Indice {
+public:
+	Indice(): m_p(new std::atomic<ParteHecha<G>*>[TopeFotos]) {
+		for (uint32_t k = 0; k < TopeFotos; ++k) m_p[k].store(nullptr, std::memory_order_relaxed);
+	}
+	void Publica(ParteHecha<G>* p) {
+		if (p != nullptr && p->foto_ini < TopeFotos) m_p[p->foto_ini].store(p, std::memory_order_release);
+	}
+	[[nodiscard]] ParteHecha<G>* En(uint32_t i) const noexcept { return i < TopeFotos ? m_p[i].load(std::memory_order_acquire) : nullptr; }
+	void Quita(uint32_t i) noexcept {
+		if (i < TopeFotos) m_p[i].store(nullptr, std::memory_order_relaxed);
+	}
+	void Limpia(uint32_t n) noexcept {
+		for (uint32_t k = 0; k < n && k < TopeFotos; ++k) m_p[k].store(nullptr, std::memory_order_relaxed);
+	}
+
+private:
+	std::unique_ptr<std::atomic<ParteHecha<G>*>[]> m_p;
 };
 
 // Huecos de TableDrawT<Worker> por motivo (log [mt-weave]).
