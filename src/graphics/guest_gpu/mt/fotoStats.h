@@ -15,6 +15,7 @@ struct Stats {
 	uint64_t incompletas = 0;           // pasadas que no llegaron al final de la DCB
 	uint64_t parcheadas = 0, corte_gpu = 0, corte_escrita = 0, corte_sin_escanear = 0;
 	uint64_t espera_inicio_ns = 0, espera_cierre_ns = 0, escaneo_ns = 0; // hilo de render: esperar a la pasada al empezar/acabar una DCB; escanear sus tablas // bloques indirectos: leidos por el registro / pasada parada
+	uint64_t sin_espera = 0, ocupadas = 0, no_copiables = 0, copia_ns = 0, en_draw_ns = 0; // (16/12) DCB acabadas sin esperar (copia + abortar); saltadas (pasada ocupada); sin fotos por no copiables; copiar; esperar a que nadie este dentro de una draw // [MT-EJECUTA]
 	uint64_t sobre_tope = 0, resync = 0; // draws sin foto por el tope por DCB; emparejados fuera de la ventana
 	uint64_t comparadas = 0, iguales = 0, diferencias = 0, sin_foto = 0;
 	uint64_t dif_todo = 0; // (diferencias si se compara TODO el estado, como antes)
@@ -65,6 +66,9 @@ inline void Log(double seg, bool verifica) {
 	            static_cast<double>(s.render_ns + s.espera_inicio_ns + s.espera_cierre_ns + s.espera_ns + s.compara_ns) / 1e6 / f,
 	            static_cast<double>(s.render_ns) / 1e6 / f, static_cast<double>(s.espera_inicio_ns) / 1e6 / f,
 	            static_cast<double>(s.espera_cierre_ns) / 1e6 / f);
+	std::printf("; ESPERAS DEL HILO DE RENDER: DCB acabadas sin esperar %llu, saltadas por pasada ocupada %llu, sin fotos por no copiables %llu, copiar la DCB %.3f ms/frame, esperar fuera de draw %.3f ms/frame", // [MT-EJECUTA]
+	            static_cast<unsigned long long>(s.sin_espera), static_cast<unsigned long long>(s.ocupadas), static_cast<unsigned long long>(s.no_copiables), // [MT-EJECUTA]
+	            static_cast<double>(s.copia_ns) / 1e6 / f, static_cast<double>(s.en_draw_ns) / 1e6 / f); // [MT-EJECUTA]
 	if (verifica)
 		std::printf("; VERIFICA (por clase: draw = estado grafico, dispatch = compute): comparadas %llu, iguales %llu, DIFERENCIAS %llu (comparando todo %llu), dispatches al ejecutarse %llu con %llu distintos (%llu sin pasar por DispatchDirect), sin foto %llu, resincronizados %llu, comparar %.3f ms/frame (esperando fotos %.3f)",
 		            static_cast<unsigned long long>(s.comparadas), static_cast<unsigned long long>(s.iguales),
@@ -91,6 +95,7 @@ inline void Log(double seg, bool verifica) {
 	s.dif_todo = s.efectivo_comparadas = s.efectivo_dif = s.efectivo_sin_ejecutar = 0;
 	s.pasada_ns = s.compara_ns = s.espera_ns = s.render_ns = s.bytes_max = 0;
 	s.espera_inicio_ns = s.espera_cierre_ns = s.escaneo_ns = 0;
+	s.sin_espera = s.ocupadas = s.no_copiables = s.copia_ns = s.en_draw_ns = 0; // [MT-EJECUTA]
 	s.frame_log = s.frame;
 }
 

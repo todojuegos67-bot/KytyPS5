@@ -420,6 +420,7 @@ private:
 	struct DescMtState;
 	std::shared_ptr<DescMtState> m_desc_mt_owner;
 	std::atomic<DescMtState*>    m_desc_mt {nullptr};
+	[[nodiscard]] bool DescMtPublicada(uint64_t hash, const ShaderRecompiler::IR::DescriptorValue& value, const ShaderRecompiler::IR::ImageResource& resource, uint64_t epoch) const; // [MT-EJECUTA]
 	void                         DescMtPublishTexture(uint64_t hash, const ShaderRecompiler::IR::DescriptorValue& value,
 	                                                  const ShaderRecompiler::IR::ImageResource& resource,
 	                                                  const TextureBinding& binding, uint64_t epoch);

@@ -729,9 +729,9 @@ private:
 	PageTable                                         m_page_table;
 	// (mh-buffers) Espejo sin cerrojo de m_page_table para los hilos de traduccion; solo con KYTY_MH_BUFFERS (0: sin RAM).
 	using MhIndex = BcMh::Index<CACHING_PAGEBITS, 40, 16>;
-	std::unique_ptr<MhIndex> m_mh_index = BcMh::On() ? std::make_unique<MhIndex>() : nullptr;
+	std::unique_ptr<MhIndex> m_mh_index = BcMh::On() /*<MT-EJ*/ || BcMh::IndexOn() /*MT-EJ>*/ ? std::make_unique<MhIndex>() : nullptr;
 	// (§13) Sello por pagina de 16 KiB: epoca de CPU de su region + 1 cuando el render la certifico limpia y protegida.
-	std::unique_ptr<MhIndex> m_mh_limpia = BcMh::On() ? std::make_unique<MhIndex>() : nullptr;
+	std::unique_ptr<MhIndex> m_mh_limpia = BcMh::On() /*<MT-EJ*/ || BcMh::IndexOn() /*MT-EJ>*/ ? std::make_unique<MhIndex>() : nullptr;
 	[[nodiscard]] bool MhRangeClean(uint64_t vaddr, uint64_t size, uint64_t& sello, bool real) const;
 	RangeSet                                          m_gpu_modified_ranges;
 	std::shared_mutex                                 m_gpu_modified_mutex; // (its changes: HasGpuDirtyBytes)

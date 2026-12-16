@@ -11,7 +11,8 @@ import sys
 base = sys.argv[1]
 raiz = sys.argv[2] if len(sys.argv) > 2 else '.'
 archivos = ['src/graphics/guest_gpu/graphicsRun.cpp', 'src/graphics/guest_gpu/mt/fotoEstado.h',
-            'src/graphics/host_gpu/renderer/render.h', 'src/graphics/host_gpu/renderer/renderDraw.cpp']
+            'src/graphics/host_gpu/renderer/render.h', 'src/graphics/host_gpu/renderer/renderDraw.cpp',
+            'src/graphics/host_gpu/renderer/cache/textureCache.h', 'src/graphics/host_gpu/renderer/cache/bufferCache.h', 'src/local/cache-mt.h', 'src/local/buffercache-mh.h', 'src/graphics/guest_gpu/mt/fotoStats.h']
 
 
 def sin_marca(t):

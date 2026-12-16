@@ -1084,3 +1084,21 @@ avisos de uso tras liberar del control de cierre. FotoMt0Check OK. Sintaxis clan
   la de MaterializaDraw en la serie; log `[mt-ejecuta]` cada 5 s. Riesgo 3-4: FotoMtTermina espera a que ningun T este dentro
   de una draw (contador seq_cst); T deja el tramo si ya es Tarde.
 - tests/EjecutaSegSim.cpp: 3 x 200 000 DCB (~75 M draws): 0 fallos; 8 controles detectados; TSan 0 avisos.
+
+## 37. (16/12) KYTY_MT=1 publica todo lo que leen los T; la pasada no bloquea al render sin consumidor
+
+- Log 054316 (VERIFICA): GRABABLES 0 %: cortes textura sin publicar 49 %, fallo de bufer 39 %, memoria escrita por la GPU 12 %.
+  - Buferes: `LookupBufferMh` necesita `m_mh_index`/`m_mh_limpia`, que solo existian con KYTY_MH_BUFFERS. Ahora tambien con
+    KYTY_MT=1 (`BcMh::IndexOn`); `BcMh::Mode()` no cambia (la serie busca igual). Con MT=1 la serie ademas: guarda el id en el
+    indice al registrar, marca de retiro EBR al borrar (puede diferir una destruccion), sella paginas limpias (MhPublishClean).
+  - Texturas: desc-mt tenia los mismos 4096 huecos que la cache de resolucion de la serie: miles de T# por fotograma se
+    pisaban. Ahora 65536 huecos con dueno por indice (sin la busqueda lineal en cada publicacion) y la serie vuelve a publicar
+    en un acierto si su hueco tiene otra entrada. KYTY_MT=1 pone CacheMt modo 1 si KYTY_CACHE_MT no esta puesto.
+  - "memoria escrita por la GPU (en orden)": la SRT/user data del shader esta en paginas vigiladas (ReadFaults) o usa GDS: lo
+    lee la serie en orden. No es un conmutador.
+- Log 054531 (sin VERIFICA): EJECUTA no se activo (KYTY_DS_LINEAR_COPY_HOOK), asi que corria la pasada de un solo hilo y
+  FotoMtTermina la esperaba ~35 ms/fot. Ahora, sin VERIFICA ni EJECUTA (nadie en la serie lee las fotos), la pasada lee una
+  copia de la DCB y el render no la espera (abortar + espera de que nadie este dentro de una draw, Dekker como el hito 6, ahora
+  tambien en la pasada); DCB no copiable u ocupada: sin pasada. [mt-foto] da el desglose de esperas del render.
+- Apagado: FotoMt0Check 1932a3a11 y EjecutaMt0Check 01956ca22 OK (listas con textureCache.h, bufferCache.h, cache-mt.h,
+  buffercache-mh.h; fotoStats.h solo en la segunda). Sintaxis clang y -fms-compatibility: mismos errores que 0425a1ca0.

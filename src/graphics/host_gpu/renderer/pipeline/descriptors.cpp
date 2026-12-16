@@ -992,7 +992,11 @@ struct RenderExecutor::DescMtState {
 		TextureBinding                        binding;
 		uint64_t                              epoch = 0;
 	};
-	std::array<std::atomic<const TexEntry*>, 4096> tex {};
+	std::array<std::atomic<const TexEntry*>, /*<MT-EJ*/ 65536 - 4096 + /*MT-EJ>*/ 4096> tex {};
+	// (16/12) 65536 huecos propios (antes 4096, los de la cache de resolucion de la serie): con miles de T# por fotograma se // [MT-EJECUTA]
+	// pisaban y T no encontraba la textura ('textura sin publicar'). Dueno de cada hueco por indice (sin busqueda lineal). // [MT-EJECUTA]
+	[[nodiscard]] static size_t Hueco(uint64_t hash) noexcept { return static_cast<size_t>((hash ^ (hash >> 32u)) & 0xffffu); } // [MT-EJECUTA]
+	std::vector<std::unique_ptr<const TexEntry>> tex_own = std::vector<std::unique_ptr<const TexEntry>>(65536); // [MT-EJECUTA]
 	std::vector<std::unique_ptr<const TexEntry>>   tex_live; // (solo el hilo de render)
 	// (mt paso 5b.2b) Con KYTY_MT=1 un traductor lee las entradas dentro de la Seccion de su trozo (sin `readers`): una
 	// retirada no se libera hasta que ninguna seccion anterior siga abierta. Con KYTY_MT=0: marca 0, como antes.
@@ -1564,7 +1568,7 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	const uint64_t old_epoch   = entry.epoch;
 	if (key_matches &&
 	    cache.TryReuseSampledImage(entry.binding.image_id, entry.binding.desc, entry.epoch)) {
-		if (CacheMt::Mode() != 0 && entry.epoch != old_epoch) // (desc-mt: la prueba paso a la epoca actual)
+		if (CacheMt::Mode() != 0 && entry.epoch != old_epoch /*<MT-EJ*/ || (CacheMt::Mode() != 0 && !DescMtPublicada(hash, entry.value, entry.resource, entry.epoch)) /*MT-EJ>*/) // (desc-mt: la prueba paso a la epoca actual)
 			DescMtPublishTexture(hash, entry.value, entry.resource, entry.binding, entry.epoch);
 		return entry.binding;
 	}
@@ -1578,6 +1582,14 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	return result;
 }
 
+// (16/12, desc-mt) Hilo de render: el hueco de `hash` ya tiene esta entrada (si no, se vuelve a publicar). // [MT-EJECUTA]
+bool RenderExecutor::DescMtPublicada(uint64_t hash, const ShaderRecompiler::IR::DescriptorValue& value, // [MT-EJECUTA]
+                                     const ShaderRecompiler::IR::ImageResource& resource, uint64_t epoch) const { // [MT-EJECUTA]
+	const auto* state = m_desc_mt.load(std::memory_order_acquire); // [MT-EJECUTA]
+	if (state == nullptr) return false; // [MT-EJECUTA]
+	const auto* e = state->tex_own[DescMtState::Hueco(hash)].get(); // (solo el render la escribe) // [MT-EJECUTA]
+	return e != nullptr && e->epoch == epoch && e->value == value && e->resource == resource; // [MT-EJECUTA]
+} // [MT-EJECUTA]
 // (desc-mt) Hilo de render: publica la entrada (copia inmutable) del hueco de `hash`.
 void RenderExecutor::DescMtPublishTexture(uint64_t hash, const ShaderRecompiler::IR::DescriptorValue& value,
                                           const ShaderRecompiler::IR::ImageResource& resource,
@@ -1589,6 +1601,14 @@ void RenderExecutor::DescMtPublishTexture(uint64_t hash, const ShaderRecompiler:
 		m_desc_mt.store(state, std::memory_order_seq_cst);
 	}
 	auto  fresh = std::make_unique<const DescMtState::TexEntry>(DescMtState::TexEntry {value, resource, binding, epoch});
+	{ // (16/12) por hueco propio: la anterior del hueco a las retiradas // [MT-EJECUTA]
+		const size_t h = DescMtState::Hueco(hash); // [MT-EJECUTA]
+		(void)state->tex[h].exchange(fresh.get(), std::memory_order_seq_cst); // [MT-EJECUTA]
+		if (state->tex_own[h]) state->tex_retired.Retira(std::move(state->tex_own[h])); // [MT-EJECUTA]
+		state->tex_own[h] = std::move(fresh); // [MT-EJECUTA]
+		if (state->tex_retired.size() >= 1024) state->tex_retired.Recoge([&] { return state->readers.load(std::memory_order_seq_cst) == 0; }); // [MT-EJECUTA]
+		return; // [MT-EJECUTA]
+	} // [MT-EJECUTA]
 	auto& slot  = state->tex[(hash ^ (hash >> 32u)) & 4095u];
 	const DescMtState::TexEntry* old = slot.exchange(fresh.get(), std::memory_order_seq_cst);
 	state->tex_live.push_back(std::move(fresh));
@@ -1620,7 +1640,7 @@ bool RenderExecutor::ResolveTextureMt(const ShaderRecompiler::IR::ImageResource&
 	const DescMtState::Reader reader(state);
 	if (state == nullptr) return no(2);
 	const uint64_t hash = TextureResolveHash(resource, value);
-	const auto*    e    = state->tex[(hash ^ (hash >> 32u)) & 4095u].load(std::memory_order_seq_cst);
+	const auto*    e    = state->tex[(hash ^ (hash >> 32u)) & /*<MT-EJ*/ (0xffffu | /*MT-EJ>*/ 4095u /*<MT-EJ*/ ) /*MT-EJ>*/].load(std::memory_order_seq_cst);
 	if (e == nullptr || !(e->value == value) || !(e->resource == resource)) return no(3);
 	vk::ImageLayout layout = vk::ImageLayout::eUndefined;
 	if (const int r = m_context.GetTextureCache().PeekSampledImageMt(e->binding.image_id, e->binding.desc, e->epoch, layout,
@@ -1645,7 +1665,7 @@ bool RenderExecutor::ResolveTextureDescT(const ShaderRecompiler::IR::ImageResour
 	const auto* state = m_desc_mt.load(std::memory_order_seq_cst);
 	if (state == nullptr) return false;
 	const uint64_t hash = TextureResolveHash(resource, value);
-	const auto*    e    = state->tex[(hash ^ (hash >> 32u)) & 4095u].load(std::memory_order_seq_cst);
+	const auto*    e    = state->tex[(hash ^ (hash >> 32u)) & /*<MT-EJ*/ (0xffffu | /*MT-EJ>*/ 4095u /*<MT-EJ*/ ) /*MT-EJ>*/].load(std::memory_order_seq_cst);
 	if (e == nullptr || !(e->value == value) || !(e->resource == resource)) return false;
 	desc   = e->binding.desc;
 	motivo = 0;

@@ -15,7 +15,9 @@ archivos = ['src/graphics/guest_gpu/graphicsRun.cpp', 'src/graphics/guest_gpu/co
             # BindTActivo() (un bool estatico) por etapa.
             'src/graphics/host_gpu/renderer/pipeline/descriptors.cpp', 'src/graphics/host_gpu/renderer/render.h',
             'src/graphics/host_gpu/renderer/renderCompute.cpp', 'src/graphics/guest_gpu/mt/extractorKyty.cpp',
-            'src/graphics/guest_gpu/mt/extractorKyty.h']
+            'src/graphics/guest_gpu/mt/extractorKyty.h',
+            # (16/12) publicacion para T con KYTY_MT=1 y la pasada sin espera: lineas/trozos [MT-EJECUTA]
+            'src/graphics/host_gpu/renderer/cache/textureCache.h', 'src/graphics/host_gpu/renderer/cache/bufferCache.h', 'src/local/cache-mt.h', 'src/local/buffercache-mh.h']
 
 
 def sin_marca(t):

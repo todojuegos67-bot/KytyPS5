@@ -45,6 +45,15 @@ namespace BcMh {
 	return mode;
 }
 [[nodiscard]] inline bool On() { return Mode() != 0; }
+// (16/12, multihilo) Indice sin cerrojo y sellos §13 tambien con KYTY_MT=1 (los hilos T buscan con LookupBufferMh). Solo // [MT-EJECUTA]
+// publica: Mode() sigue en 0 (ni la verificacion =2 ni las busquedas de mh-buffers de la serie cambian). // [MT-EJECUTA]
+[[nodiscard]] inline bool IndexOn() { // [MT-EJECUTA]
+	static const bool on = [] { // [MT-EJECUTA]
+		const char* v = std::getenv("KYTY_MT"); // [MT-EJECUTA]
+		return On() || (v != nullptr && v[0] == '1' && v[1] == '\0'); // [MT-EJECUTA]
+	}(); // [MT-EJECUTA]
+	return on; // [MT-EJECUTA]
+} // [MT-EJECUTA]
 
 // ---------------------------------------------------------------------------------------------------------------- Index
 // PageBits/AddressBits como la PageTable de BufferCache (14 / 40); FirstBits 16 -> cubos de 1024 entradas (8 KiB).
