@@ -91,6 +91,7 @@ struct Medida {
 	std::atomic<uint64_t> grabadas {0}, graba_ns {0}, graba_corte[300] {};
 	// (3c-1, hilo de render, con VERIFICA) en el orden de la serie: draws, de ellas grabadas por T, tramos seguidos de
 	// grabadas (= segmentos que la M ejecutaria) y el mas largo
+	std::atomic<uint64_t> t_segmentos {0}, t_seg_draws {0}, t_seg_max {0}; // (3c-2: segmentos cerrados en T, de draws seguidas)
 	std::atomic<uint64_t> serie_draws {0}, serie_grabadas {0}, serie_tramos {0}, serie_tramo_max {0}; // (3b-2: grabadas de verdad en el secundario de T)
 	std::atomic<uint64_t> motivo[MaxMotivos] {};
 	void Suma(std::atomic<uint64_t>& a, uint64_t n = 1) noexcept { a.fetch_add(n, std::memory_order_relaxed); }
