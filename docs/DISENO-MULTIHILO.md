@@ -890,3 +890,12 @@ de linea).
   encendidos por defecto en Demon's Souls; T (FindStorageBufferMt) da el de la pagina. Ahora T no compone esos V#
   (motivo BuferNativo). Detalle por motivo en el log (textura: why de ResolveTextureMt; V#: escrito/atomico/sin registro).
   Rastro de diferencias con el primer elemento distinto y los dos valores. Sim: controles con_vista y sin_nativo.
+- Log 20261216-015835: vistas 0. Las 20 500 V# restantes: V# con formato de 0x3000 bytes; la serie da el MISMO VkBuffer con
+  desplazamiento creciente = el bufer de subida de shaders: ObtainBuffer copia ahi un rango de lectura <= 16 KiB que la
+  CPU ensucio (y la GPU no). La suciedad se decide en el hilo de render (IsRegionCpuModified toca el rastreador, HotLazy):
+  T no compone V# de lectura <= 16 KiB (detalle 5). Texturas d4 (epoca): ResolveTextureMt con `paginas` (la entrada de otra
+  epoca vale si nada se registro/quito sobre sus paginas). d3 (sin entrada u otro T# en el hueco de 4096): sin cambiar
+  aqui (la primera resolucion ya publica; falta saber cuanto es colision). V# nativos: MallaNativa::LeerListo FIJA el
+  VkBuffer (lo suelta RnEnvio al reciclar su lista: en T quedaria fijado para siempre) y Lookup comprueba la firma del
+  contenido y prepara; FrameNativo2Obtain importa y anota el uso (NoteLiveUse) y solo corre en el hilo de la GPU: ninguno
+  es una consulta pura entre hilos. Siguen en la serie.

@@ -15,7 +15,8 @@ namespace Libs::Graphics::Mt::BindingsT {
 enum Motivo : uint32_t { Ok = 0, Textura, Sampler, BuferFuente, Bufer, BuferNativo, NumMotivos };
 // Detalle por motivo (la Fuente lo deja en `detalle`): textura = `why` de ResolveTextureMt (1 no muestreada: almacenamiento,
 // escrita, atomica o comparacion; 2 sin estado; 3 sin entrada publicada u otro T# en su hueco; 4 epoca; 5 la imagen ya no
-// vale); V# = 1 escrito, 2 atomico, 3 sin VkBuffer registrado / lectura de vuelta, 4 rango (alineacion / maximo).
+// vale); V# = 1 escrito, 2 atomico, 3 sin VkBuffer registrado / lectura de vuelta / rango, 5 de lectura <= 16 KiB (la serie
+// puede copiarlo al bufer de subida si la CPU lo ensucio: M).
 constexpr uint32_t NumDetalles = 8;
 inline const char* NombreMotivo(uint32_t m) {
 	switch (m) {

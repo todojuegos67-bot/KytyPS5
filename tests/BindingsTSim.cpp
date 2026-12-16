@@ -56,6 +56,8 @@ struct Prep {
 struct Draw {
 	std::vector<uint32_t> tex, smp, ud;
 	std::vector<uint64_t> buf; // direccion
+	std::vector<uint64_t> tam; // 256 / 0x3000 (<= 16 KiB) / 0x10000
+	std::vector<bool>     sucio; // (la CPU lo ensucio: lo decide la serie al resolver)
 	std::vector<bool>     fmt; // con formato (texel): ObtainBuffer no prueba los caminos nativos
 };
 
@@ -63,7 +65,8 @@ struct Opc {
 	bool sin_epoca = false, sampler_sin_imagenes = false, desp_mal = false, bufer_borrado = false, sin_palabras = false;
 	bool tabla_plana = false;
 	bool con_vista = false;   // (control, log 20261216-011931: comparar la vista que pone la M)
-	bool sin_nativo = false;  // (control, log 20261216-011931: componer V# que la serie toma de MallaNativa/FrameNativo2)
+	bool sin_nativo = false;
+	bool sin_subida = false;  // (control, log 20261216-015835: componer V# de lectura <= 16 KiB)  // (control, log 20261216-011931: componer V# que la serie toma de MallaNativa/FrameNativo2)
 };
 
 // Lo publicado por la serie (cualquier hilo lo lee). Una entrada de 64 bits: atomica (o plana en el control de TSan).
@@ -85,6 +88,7 @@ struct Serie {
 	uint32_t    sig_id = 1;
 	uint32_t    sig_buf = 1;
 	std::array<std::pair<uint32_t, uint32_t>, 1024> viva {};
+	uint64_t    subida = 0;
 	Img Textura(uint32_t v) {
 		const uint32_t k = v % NTex;
 		const uint32_t ep = t.epoca[k].load(std::memory_order_acquire);
@@ -131,13 +135,15 @@ struct Serie {
 			if (a == 0) {
 				p.buffer_sources.push_back({});
 			} else {
-				p.buffer_sources.push_back({a, 256, BuferId(a)});
+				p.buffer_sources.push_back({a, d.tam[i], BuferId(a)});
 			}
 		}
 		for (size_t i = 0; i < d.buf.size(); ++i) {
 			const auto&    s    = p.buffer_sources[i];
 			const uint32_t desp = static_cast<uint32_t>(s.address % 64u);
-			if (Nativa(s.address) && !d.fmt[i]) // (ObtainBuffer: MallaNativa::Lookup / FrameNativo2Obtain, su VkBuffer propio)
+			if (s.address != 0 && s.size <= 0x4000u && d.sucio[i]) // (ObtainBuffer: copia al bufer de subida de shaders)
+				p.buffers.push_back(Vista {0x5b0000000ull, (subida += 0x3100u), s.size + desp});
+			else if (Nativa(s.address) && !d.fmt[i]) // (ObtainBuffer: MallaNativa::Lookup / FrameNativo2Obtain, su VkBuffer propio)
 				p.buffers.push_back(Vista {0xabc000000ull + s.address / 4096u, s.address % 4096u - desp, s.size + desp});
 			else
 				p.buffers.push_back(s.address == 0 ? Vista {1, 0, 16} : Vista {uint64_t {s.id} * 1000u, s.address - desp, s.size + desp});
@@ -181,12 +187,13 @@ struct FuenteT {
 		if (a == 0) return s = {}, true;
 		const uint64_t e = t.buf[static_cast<uint32_t>(a / 4096u) % NBuf].load(std::memory_order_acquire);
 		if ((e & 1u) == 0 && !(o.bufer_borrado && (e >> 1u) != 0)) return false;
-		s = {a, 256, static_cast<uint32_t>(e >> 1u)};
+		s = {a, d.tam[i], static_cast<uint32_t>(e >> 1u)};
 		return true;
 	}
 	// Como descriptors.cpp: con MallaNativa/FrameNativo2 encendidos, todo V# de solo lectura sin formato puede ir por ellos.
 	bool Nativo(uint32_t i, const Src& s) const { return !o.sin_nativo && s.address != 0 && !d.fmt[i]; }
 	bool Bufer(uint32_t, const Src& s, Vista& v, uint32_t& desp) const {
+		if (!o.sin_subida && s.address != 0 && s.size <= 0x4000u) return false; // (descriptors.cpp: detalle 5)
 		desp = static_cast<uint32_t>(s.address % 64u);
 		v    = s.address == 0 ? Vista {1, 0, 16} : Vista {uint64_t {s.id} * 1000u, s.address - desp, s.size + desp};
 		return true;
@@ -206,7 +213,7 @@ Draw Genera(std::mt19937_64& r) {
 	for (uint32_t i = 0; i < nt; ++i) d.tex.push_back(1 + static_cast<uint32_t>(r() % 160));
 	for (uint32_t i = 0; i < ns; ++i) d.smp.push_back(1 + static_cast<uint32_t>(r() % 40));
 	for (uint32_t i = 0; i < nu; ++i) d.ud.push_back(static_cast<uint32_t>(r()));
-	for (uint32_t i = 0; i < nb; ++i) d.buf.push_back(r() % 9 == 0 ? 0 : 4096u * (1 + r() % 200) + r() % 4096u), d.fmt.push_back(r() % 2 == 0);
+	for (uint32_t i = 0; i < nb; ++i) d.buf.push_back(r() % 9 == 0 ? 0 : 4096u * (1 + r() % 200) + r() % 4096u), d.fmt.push_back(r() % 2 == 0), d.tam.push_back(r() % 3 == 0 ? 0x3000u : r() % 2 == 0 ? 256u : 0x10000u), d.sucio.push_back(r() % 3 == 0);
 	return d;
 }
 
@@ -330,7 +337,8 @@ int main(int argc, char** argv) {
 	           {"control: bufer borrado aceptado", {.bufer_borrado = true}},
 	           {"control: palabras de V# sin escribir", {.sin_palabras = true}},
 	           {"control (log 20261216-011931): comparar la vista que crea la M", {.con_vista = true}},
-	           {"control (log 20261216-011931): componer V# que la serie toma de MallaNativa/FrameNativo2", {.sin_nativo = true}}};
+	           {"control (log 20261216-011931): componer V# que la serie toma de MallaNativa/FrameNativo2", {.sin_nativo = true}},
+	           {"control (log 20261216-015835): componer V# de lectura <= 16 KiB (la serie los copia al bufer de subida)", {.sin_subida = true}}};
 	for (const auto& c: ctl) {
 		const Res  x   = Secuencial(99, n / 3 + 1000, c.o);
 		const bool det = x.dif != 0;
