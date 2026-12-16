@@ -2,6 +2,7 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/decodificaBufer.h" // (mt paso 5b.2b)
 #include "graphics/host_gpu/renderer/pipeline/descriptorsMt.h"
+#include "graphics/guest_gpu/mt/bindingsT.h" // [MT-BINDT]
 #include "local/cache-mt.h" // (desc-mt: KYTY_CACHE_MT)
 #include "slow-log.h"
 #include "local/niebla2.h" // (KYTY_NIEBLA_FIX2: [niebla2], solo mide)
@@ -52,6 +53,7 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <mutex> // [MT-BINDT]
 #include <fmt/format.h>
 #include <limits>
 #include <span>
@@ -2297,6 +2299,116 @@ void RenderExecutor::ResetBindings() {
 	m_bound_images.clear();
 }
 
+// [MT-BINDT] (paso 2 del enganche, docs §29) PreparedBindings en T: mt/bindingsT.h::Compone con los resolutores sin hilo
+// [MT-BINDT] de render. KYTY_MT_BINDT=1 (necesita KYTY_CACHE_MT >= 1): antes de cada etapa de la serie se compone en T con
+// [MT-BINDT] el mismo runtime y, cuando la serie acaba (RebindBuffers incluido), se compara campo a campo; log [mt-bindt].
+// [MT-BINDT] Apagado: una lectura de un bool estatico por etapa; la serie no cambia.
+bool RenderExecutor::BindTActivo() noexcept { // [MT-BINDT]
+	static const bool on = [] { // [MT-BINDT]
+		const char* v = std::getenv("KYTY_MT_BINDT"); // [MT-BINDT]
+		const bool  b = v != nullptr && v[0] == '1'; // [MT-BINDT]
+		if (b) std::printf("[mt-bindt] KYTY_MT_BINDT=1: PreparedBindings en T comparados con la serie (KYTY_CACHE_MT=%d)\n", CacheMt::Mode()); // [MT-BINDT]
+		return b; // [MT-BINDT]
+	}(); // [MT-BINDT]
+	return on; // [MT-BINDT]
+} // [MT-BINDT]
+namespace { // [MT-BINDT]
+struct FuenteBindT { // [MT-BINDT]
+	const RenderExecutor&                           ex; // [MT-BINDT]
+	RenderContext&                                  ctx; // [MT-BINDT]
+	const ShaderRecompiler::IR::CompiledShaderInfo& program; // [MT-BINDT]
+	const ShaderRecompiler::IR::ResourceSnapshot&   snapshot; // [MT-BINDT]
+	uint32_t NumImagenes() const { return static_cast<uint32_t>(program.info.images.size()); } // [MT-BINDT]
+	uint32_t NumSamplers() const { return static_cast<uint32_t>(program.info.samplers.size()); } // [MT-BINDT]
+	uint32_t NumBuferes() const { return static_cast<uint32_t>(program.info.buffers.size()); } // [MT-BINDT]
+	bool     Imagen(uint32_t i, TextureBinding& t) const { return ex.ResolveTextureMt(program.info.images[i], snapshot.images[i], t); } // [MT-BINDT]
+	bool     Sampler(uint32_t i, const PreparedBindings& p, vk::Sampler& s) const { // [MT-BINDT]
+		return ex.ResolveSamplerMt(program, i, snapshot.samplers[i], p.images, s); // [MT-BINDT]
+	} // [MT-BINDT]
+	// (PrepareBindingsInto: user data y gds; RebindBuffers: ceros desde memory_offset_dword y LodStats) // [MT-BINDT]
+	void Datos(PreparedBindings& p) const { // [MT-BINDT]
+		const auto& layout = program.bindings; // [MT-BINDT]
+		p.shader_data.clear(); // [MT-BINDT]
+		for (const auto reg: layout.user_data_registers) p.shader_data.push_back(snapshot.user_data[reg - program.user_data_base]); // [MT-BINDT]
+		p.shader_data.resize(layout.ShaderDataDwords()); // [MT-BINDT]
+		std::fill(p.shader_data.begin() + layout.memory_offset_dword, p.shader_data.end(), 0); // [MT-BINDT]
+		for (uint32_t i = 0; i < layout.lod_stats_count; ++i) { // [MT-BINDT]
+			const auto desc = DecodeNativeDescriptor<ShaderTextureResource>(snapshot.images[i]); // [MT-BINDT]
+			p.shader_data[layout.LodStatsDword() + i] = desc.MipStatsCntEn() // [MT-BINDT]
+			    ? (0x80000000u | desc.MipStatsCntId() | (uint32_t(desc.BaseLevel()) << 8u) | (uint32_t(desc.MinLodWarn5()) << 12u)) : 0u; // [MT-BINDT]
+		} // [MT-BINDT]
+		p.gds = vk::DescriptorBufferInfo {nullptr, 0, VK_WHOLE_SIZE}; // [MT-BINDT]
+		if (ShaderRecompiler::IR::FindBinding(layout, ShaderRecompiler::IR::DescriptorBindingKind::Gds) != nullptr) // [MT-BINDT]
+			p.gds.buffer = ctx.GetBufferCache().GetGdsBuffer()->Handle(); // [MT-BINDT]
+	} // [MT-BINDT]
+	// (FindBuffers: sin ClampRangeSize en T; un rango no comprometido entero falla) // [MT-BINDT]
+	bool FuenteBufer(uint32_t i, PreparedBindings::BufferSource& src) const { // [MT-BINDT]
+		const auto [address, size] = DecodificaBufer(snapshot.buffers[i]); // [MT-BINDT]
+		if (address == 0 || size == 0) return src = {}, true; // [MT-BINDT]
+		if (!Libs::LibKernel::Memory::FullyCommittedMt(address, size)) return false; // [MT-BINDT]
+		const BufferId id = ctx.GetBufferCache().FindBufferMt(address, size); // [MT-BINDT]
+		if (!id) return false; // [MT-BINDT]
+		src = {address, size, id}; // [MT-BINDT]
+		return true; // [MT-BINDT]
+	} // [MT-BINDT]
+	bool Bufer(uint32_t i, const PreparedBindings::BufferSource& src, vk::DescriptorBufferInfo& v, uint32_t& desp) const { // [MT-BINDT]
+		return ex.ResolveStorageBufferMt(src, program.info.buffers[i], v, desp); // [MT-BINDT]
+	} // [MT-BINDT]
+	void Desplazamiento(PreparedBindings& p, uint32_t i, uint32_t desp) const { // [MT-BINDT]
+		p.shader_data[program.bindings.memory_offset_dword + i / 4u] |= desp << ((i % 4u) * 8u); // [MT-BINDT]
+	} // [MT-BINDT]
+	void Palabras(PreparedBindings& p) const { // [MT-BINDT]
+		for (uint32_t i = 0; i < program.bindings.buffer_word_count; i++) // [MT-BINDT]
+			p.shader_data[program.bindings.BufferWordDword() + i] = ShaderRecompiler::IR::BufferDescriptorWord(snapshot.buffers[i]); // [MT-BINDT]
+	} // [MT-BINDT]
+}; // [MT-BINDT]
+Mt::BindingsT::Campo BindTCompara(const PreparedBindings& t, const PreparedBindings& s) { // [MT-BINDT]
+	using namespace Mt::BindingsT; // [MT-BINDT]
+	if (t.images.size() != s.images.size()) return CImagen; // [MT-BINDT]
+	for (size_t i = 0; i < t.images.size(); ++i) { // [MT-BINDT]
+		if (t.images[i].image_id != s.images[i].image_id) return CImagen; // [MT-BINDT]
+		if (t.images[i].image_view != s.images[i].image_view || t.images[i].mip_views != s.images[i].mip_views) return CVista; // [MT-BINDT]
+	} // [MT-BINDT]
+	if (t.samplers != s.samplers) return CSampler; // [MT-BINDT]
+	if (t.buffer_sources.size() != s.buffer_sources.size()) return CFuente; // [MT-BINDT]
+	for (size_t i = 0; i < t.buffer_sources.size(); ++i) // [MT-BINDT]
+		if (t.buffer_sources[i].address != s.buffer_sources[i].address || t.buffer_sources[i].size != s.buffer_sources[i].size || // [MT-BINDT]
+		    t.buffer_sources[i].id != s.buffer_sources[i].id) // [MT-BINDT]
+			return CFuente; // [MT-BINDT]
+	if (t.buffers.size() != s.buffers.size()) return CBufer; // [MT-BINDT]
+	for (size_t i = 0; i < t.buffers.size(); ++i) // [MT-BINDT]
+		if (t.buffers[i].buffer != s.buffers[i].buffer || t.buffers[i].offset != s.buffers[i].offset || t.buffers[i].range != s.buffers[i].range) // [MT-BINDT]
+			return CBufer; // [MT-BINDT]
+	if (t.shader_data != s.shader_data) return CDatos; // [MT-BINDT]
+	if (t.gds.buffer != s.gds.buffer) return CGds; // [MT-BINDT]
+	return Igual; // [MT-BINDT]
+} // [MT-BINDT]
+std::mutex           g_bindt_mutex; // [MT-BINDT]
+Mt::BindingsT::Stats g_bindt; // [MT-BINDT]
+uint32_t             g_bindt_rastros = 0; // [MT-BINDT]
+} // namespace // [MT-BINDT]
+uint32_t RenderExecutor::PrepareBindingsT(const ShaderStageRuntime& runtime, PreparedBindings& out) const { // [MT-BINDT]
+	if (!runtime) return Mt::BindingsT::Textura; // [MT-BINDT]
+	FuenteBindT f {*this, m_context, *runtime.program, runtime.resources}; // [MT-BINDT]
+	out.runtime = &runtime; // [MT-BINDT]
+	return Mt::BindingsT::Compone(f, out); // [MT-BINDT]
+} // [MT-BINDT]
+void RenderExecutor::VerificaBindingsT(const PreparedBindings& t, uint32_t motivo, const PreparedBindings& serie, char etapa) { // [MT-BINDT]
+	using namespace Mt::BindingsT; // [MT-BINDT]
+	const Campo c = motivo == Ok ? BindTCompara(t, serie) : Igual; // [MT-BINDT]
+	const std::lock_guard lock(g_bindt_mutex); // [MT-BINDT]
+	g_bindt.Nota(static_cast<Motivo>(motivo), c); // [MT-BINDT]
+	if (c != Igual && g_bindt_rastros < 16) { // [MT-BINDT]
+		++g_bindt_rastros; // [MT-BINDT]
+		std::printf("[mt-bindt] diferencia %u, etapa %c shader 0x%016llx: %s (T# %zu, S# %zu, V# %zu, shader_data %zu/%zu dwords)\n", g_bindt_rastros, // [MT-BINDT]
+		            etapa, static_cast<unsigned long long>(serie.runtime->program->shader_hash), NombreCampo(c), serie.images.size(), // [MT-BINDT]
+		            serie.samplers.size(), serie.buffers.size(), t.shader_data.size(), serie.shader_data.size()); // [MT-BINDT]
+	} // [MT-BINDT]
+	static auto ultimo = std::chrono::steady_clock::now(); // [MT-BINDT]
+	const auto  ahora  = std::chrono::steady_clock::now(); // [MT-BINDT]
+	if (ahora - ultimo >= std::chrono::seconds(5)) ultimo = ahora, g_bindt.Log("5 s, acumulado"); // [MT-BINDT]
+} // [MT-BINDT]
+// [MT-BINDT]
 PreparedBindings RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime) {
 	PreparedBindings prepared;
 	PrepareBindingsInto(runtime, prepared);
@@ -2643,6 +2755,10 @@ RenderExecutor::PrepareGraphicsBindings(const ShaderStageRuntime& vertex,
 void RenderExecutor::PrepareGraphicsBindingsInto(const ShaderStageRuntime& vertex,
                                                   const ShaderStageRuntime& pixel,
                                                   bool pixel_active, GraphicsBindings& bindings) {
+	thread_local PreparedBindings bindt_v, bindt_p; // [MT-BINDT]
+	uint32_t bindt_mv = 0, bindt_mp = 0; // [MT-BINDT]
+	const bool bindt = BindTActivo(); // [MT-BINDT]
+	if (bindt) bindt_mv = PrepareBindingsT(vertex, bindt_v), bindt_mp = pixel_active ? PrepareBindingsT(pixel, bindt_p) : 0; // [MT-BINDT]
 	PrepareBindingsInto(vertex, bindings.vertex);
 	if (pixel_active) {
 		if (!bindings.pixel) bindings.pixel.emplace();
@@ -2680,6 +2796,8 @@ void RenderExecutor::PrepareGraphicsBindingsInto(const ShaderStageRuntime& verte
 			RebindBuffers(*bindings.pixel);
 		}
 	}
+	if (bindt) VerificaBindingsT(bindt_v, bindt_mv, bindings.vertex, 'v'); // [MT-BINDT]
+	if (bindt && bindings.pixel) VerificaBindingsT(bindt_p, bindt_mp, *bindings.pixel, 'p'); // [MT-BINDT]
 }
 
 void RenderExecutor::PrepareBdaBindings(const PreparedBindings& first, const PreparedBindings* second) {

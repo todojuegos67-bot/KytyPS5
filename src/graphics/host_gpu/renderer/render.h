@@ -394,6 +394,11 @@ public:
 	                                    std::span<const TextureBinding> images, vk::Sampler& out) const;
 	// V# de solo lectura: VkBuffer + desplazamiento alineado (y `buffer_offset`, el ajuste que va a shader_data). El
 	// contenido NO se sincroniza aqui: el hilo de render sigue haciendo la subida de paginas sucias (ObtainBuffer).
+	// [MT-BINDT] (paso 2, mt/bindingsT.h) PreparedBindings de `runtime` solo con aciertos T; devuelve el Motivo (0 = ok). Sin // [MT-BINDT]
+	// [MT-BINDT] subidas (flattened_srt / shader_data_buffer quedan vacios: van al anillo). VerificaBindingsT: hilo de render. // [MT-BINDT]
+	[[nodiscard]] static bool BindTActivo() noexcept; // [MT-BINDT]
+	[[nodiscard]] uint32_t    PrepareBindingsT(const ShaderStageRuntime& runtime, PreparedBindings& out) const; // [MT-BINDT]
+	void VerificaBindingsT(const PreparedBindings& t, uint32_t motivo, const PreparedBindings& serie, char etapa); // [MT-BINDT]
 	[[nodiscard]] bool ResolveStorageBufferMt(const PreparedBindings::BufferSource& source,
 	                                          const ShaderRecompiler::IR::BufferResource& resource,
 	                                          vk::DescriptorBufferInfo& out, uint32_t& buffer_offset) const;

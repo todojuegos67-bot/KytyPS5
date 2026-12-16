@@ -1888,6 +1888,8 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	NativePreparationScratch<PreparedBindings> binding_storage(
 	    kyty_local_binding_scratch_mode.load(std::memory_order_relaxed) != 0);
 	auto& bindings = binding_storage.Get();
+	thread_local PreparedBindings bindt_c; // [MT-BINDT]
+	const uint32_t bindt_m = BindTActivo() ? PrepareBindingsT(input_info.stage, bindt_c) : 0; // [MT-BINDT]
 	PrepareBindingsInto(input_info.stage, bindings);
 	phase.emplace(LiveCensus::DispatchPhase, census_shader, 4);
 	FindBuffers(bindings);
@@ -1921,6 +1923,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		unregistered = buffer_cache.UnregisterEpoch();
 		RebindBuffers(bindings);
 	}
+	if (BindTActivo()) VerificaBindingsT(bindt_c, bindt_m, bindings, 'c'); // [MT-BINDT]
 	if (FrameGen::IsTaaShader(program.shader_hash)) FrameGen::NoteScene(); // (the game's 3D view)
 	FrameGen::NoteShader(program.shader_hash, 'c');
 	if (FrameGen::RtParticlesDebug()) {

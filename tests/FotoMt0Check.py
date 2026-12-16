@@ -10,11 +10,15 @@ import sys
 base = sys.argv[1]
 raiz = sys.argv[2] if len(sys.argv) > 2 else '.'
 archivos = ['src/graphics/guest_gpu/graphicsRun.cpp', 'src/graphics/guest_gpu/command_processor/commandProcessor.h',
-            'src/graphics/guest_gpu/mt/enganche.h']
+            'src/graphics/guest_gpu/mt/enganche.h',
+            # (paso 2, docs §29) PreparedBindings en T: lineas [MT-BINDT]; apagado (KYTY_MT_BINDT sin poner) corre solo
+            # BindTActivo() (un bool estatico) por etapa.
+            'src/graphics/host_gpu/renderer/pipeline/descriptors.cpp', 'src/graphics/host_gpu/renderer/render.h',
+            'src/graphics/host_gpu/renderer/renderCompute.cpp']
 
 
 def sin_marca(t):
-    return '\n'.join(l for l in t.split('\n') if '[MT-FOTO]' not in l)
+    return '\n'.join(l for l in t.split('\n') if '[MT-FOTO]' not in l and '[MT-BINDT]' not in l)
 
 
 ok = True
@@ -22,7 +26,7 @@ for a in archivos:
     ahora = open(raiz + '/' + a).read()
     antes = subprocess.run(['git', '-C', raiz, 'show', base + ':' + a], capture_output=True, text=True).stdout
     igual = sin_marca(ahora) == antes
-    print(f'{a}: sin [MT-FOTO] == {base}: {igual} ({ahora.count("[MT-FOTO]")} lineas marcadas)')
+    print(f'{a}: sin [MT-FOTO]/[MT-BINDT] == {base}: {igual} ({ahora.count("[MT-FOTO]") + ahora.count("[MT-BINDT]")} lineas marcadas)')
     ok = ok and igual
 t = open(raiz + '/' + archivos[0]).read().replace('void CommandProcessor::Reset() {', 'void CommandProcessor::Reset() {\n\t(void)0;', 1)
 det = sin_marca(t) != subprocess.run(['git', '-C', raiz, 'show', base + ':' + archivos[0]], capture_output=True, text=True).stdout
