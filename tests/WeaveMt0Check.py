@@ -26,10 +26,13 @@ sustituidas = {
         '\t\t\t\t\t\t\t\t          .owner_buffer = owner,',
         '\t\t\t\t\t\t\t\t          .registration = buffer_cache.RegistrationEpoch(),',
         '\t\t\t\t\t\t\t\t          .coverage     = buffer_cache.GpuCoverageEpoch(),',
+        '\t\t\t\t\t\t\t\t          .used         = ++table.trad1_clock};',
         'RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, TablePair& pair, TableVariant& variant,',
         '                                                      const NativeXprDrawState& draw_state,',
         '                                                      std::span<const uint64_t> commands, uint64_t index_base,',
-        '                                                      uint64_t index_bytes, vk::IndexType index_type,'],
+        '                                                      uint64_t index_bytes, vk::IndexType index_type,',
+        '                                                      const NativeXprDirectDraw* direct) {',
+],
 }
 ok = True
 for a in archivos:
