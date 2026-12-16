@@ -48,6 +48,8 @@
 #include "local/hwrt-scene.h"
 #include "local/pathtrace.h" // (pt1: table-xpr.inc, native-xpr.inc, render1-native.inc)
 #include "local/rt-water.h"
+#include "weave-parcel.h"                 // (traslado del weave, DSW GPL-2: weave-worker.inc / weave-turn.inc)
+#include "graphics/guest_gpu/scout.h"    // (traslado del weave)
 #include "local/sync-stats.h"
 #include "graphics/host_gpu/renderer/renderDraw.h"
 #include "graphics/host_gpu/renderer/rangosVertices.h" // (mt paso 5-1)
@@ -2391,8 +2393,6 @@ void RenderExecutor::GrabaDraw(uint64_t submit_id, CommandBuffer& buffer, const 
 // (weave-draw.inc, the table path's worker instantiation, comes with table-xpr.inc.)
 // (KYTY_DRAW_READ_AFTER_WRITE, image.cpp: the turn reads it as the table path does.)
 extern "C" volatile std::atomic<uint32_t> kyty_local_draw_read_after_write;
-#include "weave-parcel.h"
-#include "graphics/guest_gpu/scout.h"
 #include "weave-worker.inc"
 #include "weave-turn.inc"
 #endif

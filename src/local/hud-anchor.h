@@ -562,6 +562,27 @@ private:
 	HW::ScreenViewport m_screen; // (as it was)
 };
 
+// --- Traslado del weave (DevList1454/KytyPS5, weave-base, GPL-2): what the weave's reader and order (weave-order.inc,
+// weave-reader.inc) call of the fork's HudAnchor. Ours has no HD-layout output (KYTY_OUTPUT_LAYOUT=hd) nor the fork's
+// menus between bars, so these are its answers with them off: nothing scaled, no menu noted, Classify as ours (the
+// primitive, which the fork's straddle test reads, unused). The weave then draws the interface as our GPU thread does.
+inline float OutputScale() { return 0.0f; }
+inline bool  OutputTarget(const HW::Context& /*ctx*/) { return false; }
+inline void  NoteMenuDraw(const HW::VertexShaderInfo& /*vs*/, const HW::PixelShaderInfo& /*ps*/) {}
+inline bool  Scaled(const HW::Context& /*ctx*/, const HW::VertexShaderInfo& /*vs*/, const HW::PixelShaderInfo& /*ps*/) {
+	return false;
+}
+inline uint32_t Classify(const HW::Context& ctx, const HW::VertexShaderInfo& vs, uint32_t first, uint32_t count,
+                         Prospero::PrimitiveType /*primitive*/) {
+	return Classify(ctx, vs, first, count);
+}
+// (Never made: Scaled is false.)
+class ScaleScope {
+public:
+	ScaleScope(HW::Context& /*ctx*/, const HW::PixelShaderInfo& /*ps*/) {}
+	KYTY_CLASS_NO_COPY(ScaleScope);
+};
+
 } // namespace Libs::Graphics::HudAnchor
 
 #endif // EMULATOR_SRC_LOCAL_HUD_ANCHOR_H_
