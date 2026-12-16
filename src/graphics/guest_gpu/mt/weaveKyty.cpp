@@ -14,6 +14,7 @@
 #include "local/local-platform.h"
 #include "local/buffercache-mh.h"
 #include "graphics/guest_gpu/mt/safepoint.h"
+#include "graphics/guest_gpu/mt/weaveSeh.h"
 
 #include <chrono>
 #include <cstdio>
@@ -80,6 +81,21 @@ uint32_t EnvU(const char* n, uint32_t def) {
 	return v != nullptr && *v != '\0' ? static_cast<uint32_t>(std::strtoul(v, nullptr, 10)) : def;
 }
 
+// (int-compila1-fix) Una excepcion en un hilo del weave (worker o lector): al log (hilo, codigo, direccion con la base del
+// modulo para el .map, parcela y draw) y el weave APAGADO; el juego sigue por la serie. Una linea por excepcion (16 como
+// mucho).
+std::atomic<uint32_t> g_excepciones {0};
+void Excepcion(const char* quien, const WeaveSeh::Fallo& f, uint64_t parcela, uint32_t draw) {
+	const bool estaba = g_activo.exchange(false, std::memory_order_acq_rel);
+	if (g_e != nullptr) g_e->rep.Termina(); // (los workers acaban su parcela y salen de su bucle; Para los une)
+	if (g_excepciones.fetch_add(1, std::memory_order_relaxed) >= 16) return;
+	char d[384];
+	(void)WeaveSeh::Describe(f, d, sizeof d);
+	std::printf("[mt-weave] EXCEPCION en %s: %s; parcela %llu, draw %u -> la hace la serie; weave %s (el juego sigue)\n", quien, d,
+	            static_cast<unsigned long long>(parcela), draw, estaba ? "APAGADO" : "ya apagado");
+	std::fflush(stdout);
+}
+
 } // namespace
 
 void Ejecutor::Hace(ParcelaK& p, Weave::Constructor<BytesImagen>& c, Weave::MideWorker& m) {
@@ -103,6 +119,7 @@ void Ejecutor::Hace(ParcelaK& p, Weave::Constructor<BytesImagen>& c, Weave::Mide
 	const uint32_t n = std::min<uint32_t>(p.fin - p.ini, Weave::LlamadasMax);
 	for (uint32_t k = 0; k < n; ++k) {
 		if (p.pasada.load(std::memory_order_relaxed)) break; // (el render ya paso: lo publicado sigue valiendo)
+		if (!g_activo.load(std::memory_order_acquire)) break; // (int-compila1-fix: weave apagado tras una excepcion)
 		const Entrada& e  = l.e[k];
 		const uint64_t t0 = Weave::AhoraNs();
 		l.notas_de[k]     = {static_cast<uint32_t>(l.notas.v.size()), static_cast<uint32_t>(l.notas.v.size())};
@@ -116,11 +133,14 @@ void Ejecutor::Hace(ParcelaK& p, Weave::Constructor<BytesImagen>& c, Weave::Mide
 		std::array<vk::DeviceAddress, 2> bloques {};
 		bool                             escribe = false;
 		usos.clear();
-		bool ok = false;
+		bool ok = false, excepcion = false;
 		if (!g_e->ebr.Entra(1 + indice)) { // (la serie pidio un punto seguro: esta draw la hace ella)
 			TablaPol::Nota(TablaPol::Parada);
 		} else {
-			{
+			// (int-compila1-fix) La draw protegida con SEH: una excepcion no cierra el juego. Se anota (hilo, codigo, direccion
+			// con la base del modulo), se sueltan las secciones de este hilo (sus destructores no corrieron), la draw queda como
+			// hueco (la hace la serie) y el weave se apaga.
+			auto cuerpo = [&] {
 				const BcMh::ReadSection seccion; // (ningun Buffer que se vea aqui se destruye hasta salir)
 				if (!seccion.ok()) {
 					TablaPol::Nota(TablaPol::Concurrente);
@@ -143,8 +163,26 @@ void Ejecutor::Hace(ParcelaK& p, Weave::Constructor<BytesImagen>& c, Weave::Mide
 					ex->WeaveUsos(nullptr);
 					ex->WeaveNotas(nullptr, 0);
 				}
+			};
+			WeaveSeh::Fallo fallo;
+			if (!WeaveSeh::LlamaF(cuerpo, fallo)) {
+				BcMh::SueltaSeccionesDeEsteHilo();
+				ex->WeaveSueltaTrasExcepcion();
+				ok = false, excepcion = true;
+				char quien[48];
+				std::snprintf(quien, sizeof quien, "Kyty.Weave%u (worker %u)", indice + 1, indice);
+				Excepcion(quien, fallo, p.serie, k);
 			}
 			g_e->ebr.Sale(1 + indice);
+		}
+		if (excepcion) { // (nada de esta parcela va a la serie: sus tramos fuera; ella hace todas sus draws)
+			l.notas.v.resize(l.notas_de[k][0]);
+			c.Descarta();
+			(void)c.CierraTramo(Weave::Motivo::Otro);
+			b.tramos.clear();
+			for (auto& t: b.tramo_de) t = -1;
+			m.ns_llamada.fetch_add(Weave::AhoraNs() - t0, std::memory_order_relaxed);
+			break;
 		}
 		if (ok) { // (int-weave2-b3) el tramo grabado: seguido del anterior, o uno nuevo desde esta foto
 			const uint32_t llamada = b.grab.Llamadas() - 1;
@@ -209,7 +247,12 @@ uint32_t Arranca(RenderContext& r, const char* incompatible) {
 		e->anillo = std::make_unique<StreamBuffer>(r.GetGraphics(), r.GetCommandScheduler(), MemoryUsage::Upload,
 		                                           TablaPol::RingBytes,
 		                                           AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress);
-		e->ex->WeaveHazWorker(e->anillo.get());
+		e->ex->WeaveHazWorker(e->anillo.get()); // (int-compila1-fix: crea tambien su cache de emision y su tabla)
+		if (!e->ex->WeaveListo()) { // (no deberia: sin ellas el worker desreferenciaria nulo; el weave no arranca)
+			std::printf("[mt-weave] KYTY_MT_WEAVE=1 APAGADO: el executor del worker %u quedo sin cache de emision\n", i);
+			std::fflush(stdout);
+			return 0; // (g_e se queda, sin hilos y apagado: no se reintenta en cada DCB)
+		}
 		e->vista = CommandBuffer::WeaveVista(r.GetCommandScheduler()); // (int-weave2-b3)
 		e->ctx = std::make_unique<HW::Context>(), e->ucfg = std::make_unique<HW::UserConfig>(), e->sh = std::make_unique<HW::Shader>();
 		e->pools = std::make_unique<MhSecondaries::Pools>(r.GetGraphics().device, r.GetGraphics().queue_family);
@@ -280,6 +323,10 @@ void LectorDraw(const HW::Shader& sh, uint32_t foto, uint64_t ib, uint64_t ib_by
 	if (++e.n_abierta == Weave::LlamadasMax) LectorCorta();
 }
 
+void LectorExcepcion(const WeaveSeh::Fallo& f) {
+	Excepcion("Kyty.Foto (lector)", f, g_e != nullptr ? g_e->sig : 0, g_e != nullptr ? g_e->n_abierta : 0);
+}
+
 bool ParaWorkers() noexcept { return g_e == nullptr || !Activo() || g_e->ebr.Para(0, Safepoint::TopeNs); }
 void SigueWorkers() noexcept {
 	if (g_e != nullptr) g_e->ebr.Sigue();
@@ -321,8 +368,9 @@ bool AplicaTrad1Llamada(RenderExecutor& serie, uint64_t parcela, uint32_t llamad
 }
 
 void Para() {
-	if (g_e == nullptr || !g_activo.exchange(false)) return;
-	g_e->hilos->Para();
+	if (g_e == nullptr) return; // (int-compila1-fix: tambien tras una excepcion, que ya lo apago: une los hilos)
+	g_activo.store(false, std::memory_order_release);
+	if (g_e->hilos) g_e->hilos->Para();
 }
 bool                                  Activo() noexcept { return g_activo.load(std::memory_order_acquire); }
 Weave::Reparto<BytesImagen, Ranuras>* Cola() noexcept { return g_e != nullptr ? &g_e->rep : nullptr; }
@@ -365,6 +413,7 @@ void                                  LectorDraw(const HW::Shader&, uint32_t, ui
 bool                                  ParaWorkers() noexcept { return true; }
 void                                  SigueWorkers() noexcept {}
 void                                  LectorCorta() {}
+void                                  LectorExcepcion(const WeaveSeh::Fallo&) {}
 void                                  RenderConsume(bool) noexcept {}
 ParcelaK*                             RenderParcela(uint64_t) noexcept { return nullptr; }
 void                                  RenderSuelta(uint64_t) noexcept {}

@@ -5839,7 +5839,7 @@ std::pair<Buffer*, uint64_t> RenderExecutor::WeaveObtiene(uint64_t address, uint
 bool RenderExecutor::WeaveDrawTry(CommandBuffer& vista, std::span<const uint64_t> commands, uint64_t index_base, // [MT-WEAVE]
                                                          uint64_t index_bytes, vk::IndexType index_type, // [MT-WEAVE]
                                                          const NativeXprDirectDraw* direct) { // [MT-WEAVE]
-	if (m_weave_grab == nullptr || Role() == 0 || kyty_local_table_xpr_mode.load(std::memory_order_relaxed) == 0) // [MT-WEAVE]
+	if (m_weave_grab == nullptr || m_native_xpr == nullptr || Role() == 0 || kyty_local_table_xpr_mode.load(std::memory_order_relaxed) == 0) // [MT-WEAVE] (int-compila1-fix: sin su cache de emision, hueco)
 		return Mt::Aparte::Nota(Mt::Aparte::HGrabacion), false; // [MT-WEAVE]
 	auto&       cache = *m_native_xpr; // [MT-WEAVE]
 	const auto& ctx   = vista.GetRegisters(); // [MT-WEAVE]
@@ -5861,7 +5861,7 @@ bool RenderExecutor::WeaveDrawTry(CommandBuffer& vista, std::span<const uint64_t
 } // [MT-WEAVE]
 void RenderExecutor::WeaveEmpiezaTramo(CommandBuffer& buffer) { // [MT-WEAVE]
 	buffer.InvalidateGraphicsState(); // [MT-WEAVE] (GraphicsGeneration: same_command false en su draw siguiente)
-	m_native_xpr->emit = {}; // [MT-WEAVE]
+	if (m_native_xpr != nullptr) m_native_xpr->emit = {}; // [MT-WEAVE] (int-compila1-fix: nulo antes de WeaveHazWorker)
 	auto& table = OwnTable(); // [MT-WEAVE]
 	table.last_pair = nullptr, table.last_state = nullptr, table.last_set = nullptr; // [MT-WEAVE]
 } // [MT-WEAVE]

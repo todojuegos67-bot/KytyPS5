@@ -652,7 +652,14 @@ public:
 	}
 	static constexpr uint32_t Roles = 9;
 	// (int-weave2-b2) Un executor worker del weave: su anillo (16 MiB, parcelas de 1 MiB) y las notas trad1 de su parcela. // [MT-WEAVE]
-	void WeaveHazWorker(StreamBuffer* ring) noexcept { m_weave_ring = ring; } // [MT-WEAVE]
+	// (int-compila1-fix) Tambien su cache de emision (NativeXprState) y su tabla (OwnTable): las crea el camino normal de la // [MT-WEAVE]
+	// serie, que un worker nunca recorre; sin ellas WeaveEmpiezaTramo / TableTry desreferenciaban m_native_xpr NULO en la // [MT-WEAVE]
+	// primera parcela (el juego se cerraba en la carga). En el hilo de render, en WeaveKyty::Arranca. // [MT-WEAVE]
+	void WeaveHazWorker(StreamBuffer* ring) { m_weave_ring = ring; (void)NativeXprState(); (void)OwnTable(); } // [MT-WEAVE]
+	[[nodiscard]] bool WeaveListo() const noexcept { return m_native_xpr != nullptr && m_table_xpr != nullptr; } // [MT-WEAVE]
+	// (int-compila1-fix) Worker, tras una excepcion SEH en su draw (los destructores de esa draw no corrieron): deja la lectura // [MT-WEAVE]
+	// del catalogo de este hilo y los punteros de la draw, para que la serie no espere a un lector que ya no existe. // [MT-WEAVE]
+	void WeaveSueltaTrasExcepcion() noexcept { Catalog().m_catalog_mutex.SueltaLecturaDeEsteHilo(); m_weave_usos = nullptr, m_weave_trad1 = nullptr, m_weave_llamada = 0; } // [MT-WEAVE]
 	void WeaveNotas(Mt::Trad1Dif::Notas* notas, uint32_t llamada) noexcept { m_weave_trad1 = notas, m_weave_llamada = llamada; } // [MT-WEAVE]
 	void WeaveUsos(std::vector<Mt::Trad1Dif::Uso>* usos) noexcept { m_weave_usos = usos; } // [MT-WEAVE]
 	// La serie, en orden, aplica el efecto trad1 diferido de una draw del worker (false: la draw la hace la serie). // [MT-WEAVE]

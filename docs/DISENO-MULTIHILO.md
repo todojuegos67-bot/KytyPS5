@@ -1481,3 +1481,25 @@ Adaptado de DevList1454/KytyPS5 (weave-base, GPL-2): weave-draw.inc, weave-recor
   23 274; 4 sin mirar la GPU -> 7 923. TSan (g++): 0 avisos. Checks: CachetMt0Check 75efa6ac3 (ahora tambien
   grabacionKyty.cpp y extractorKyty.h), FotoMt0Check, EjecutaMt0Check OK; clang y -fms de graphicsRun, extractorKyty,
   grabacionKyty, bufferCache: mismos errores que 75efa6ac3.
+
+## 47. (16/12, rama int-compila1-fix) El weave cerraba el juego en la carga (902789ec9) y manejador SEH del weave
+
+- Causa: `WeaveKyty::Arranca` crea el `RenderExecutor` de cada worker y solo le da su anillo (`WeaveHazWorker`). Su cache de
+  emision (`m_native_xpr`) la crea solo `NativeXprState()`, que llama el camino normal de la serie y nunca el worker. En la
+  primera parcela (la primera draw de la pantalla de carga), `Ejecutor::Hace` llama `WeaveEmpiezaTramo` ->
+  `m_native_xpr->emit = {}` (local/table-xpr.inc) con el puntero NULO; `WeaveDrawTry` (`*m_native_xpr`) y `TableTry`
+  (`auto& cache = *m_native_xpr`) igual. Acceso nulo en un hilo Kyty.Weave<i>: el manejador del emulador
+  (KytyExceptionHandler) lo trata como fallo del anfitrion y cierra. Los tests del weave usan executores modelo: no lo veian.
+- Arreglo: `WeaveHazWorker` crea tambien la cache de emision y la tabla (`NativeXprState()`, `OwnTable()`), en el hilo de
+  render; `Arranca` comprueba `WeaveListo()`. `WeaveEmpiezaTramo` y `WeaveDrawTry` no desreferencian si fuera nulo (hueco).
+- Manejador: `mt/weaveSeh.{h,cpp}` (Windows: `__try/__except`; sin Windows, llamada normal). La draw del worker (seccion EBR,
+  ReadSection, catalogo, TableTry...) y la lectura de la draw del lector (FotoMtWeaveDrawW + LectorDraw) van protegidas. Los
+  fallos de la memoria del juego los siguen resolviendo antes los manejadores de siempre; lo que KytyExceptionHandler iba a
+  informar y cerrar lo deja pasar si el hilo esta dentro (`Common::HostException::t_seh_propio`). Tras la excepcion: linea
+  `[mt-weave] EXCEPCION en Kyty.Weave<i> (worker i): <tipo>, codigo 0x..., en 0x... = <modulo>+0x... (base 0x..., para el
+  .map)[, escritura en 0x...]; parcela s, draw k -> la hace la serie; weave APAGADO (el juego sigue)`; las secciones del hilo
+  que sus destructores no soltaron se sueltan (`BcMh::SueltaSeccionesDeEsteHilo`, `BrLock::SueltaLecturaDeEsteHilo` del
+  catalogo, `Ebr::Sale`); la parcela sin tramos (la serie hace todas sus draws); `Reparto::Termina` (los workers salen).
+- Prueba: `tests/WeaveArranqueSim.cpp`: 4 workers reales sobre Reparto<1024,16>, lector y render en hilos, DCBs de la carga
+  (vacias, solo compute, flips sin draws) y de juego; executor modelo con el contrato de RenderExecutor (cache de emision solo
+  por NativeXprState); BcMh::ReadSection, BrLock y Ebr reales; excepcion = SIGSEGV real recogido sin deshacer la pila.

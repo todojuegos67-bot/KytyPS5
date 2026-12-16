@@ -10,6 +10,7 @@
 // Adaptado de DevList1454/KytyPS5 (weave-base, GPL-2): src/local/weave.cpp (Start, WorkerMain), weave-worker.inc.
 #include "graphics/guest_gpu/mt/trad1Diferido.h"
 #include "graphics/guest_gpu/mt/weaveWorker.h"
+#include "graphics/guest_gpu/mt/weaveSeh.h"
 
 #include <cstdint>
 
@@ -78,6 +79,13 @@ struct TramoW {
 [[nodiscard]] bool RenderTramo(uint64_t serie, uint32_t foto, TramoW& t) noexcept;
 // Corta la parcela abierta (un dispatch, el final de la DCB) y la publica a los workers.
 void LectorCorta();
+// (int-compila1-fix) El lector con SEH: f() (decodificar la draw y LectorDraw). Si lanza una excepcion: al log (hilo, codigo,
+// direccion con la base del modulo), la draw sin parcela (la hace la serie) y el weave APAGADO; el juego sigue.
+void LectorExcepcion(const WeaveSeh::Fallo& f);
+template <class F>
+void LectorSeguro(F& f) {
+	if (WeaveSeh::Fallo fallo; !WeaveSeh::LlamaF(f, fallo)) LectorExcepcion(fallo);
+}
 
 // ---- Punto seguro (mt/safepoint.h) ----
 // Cada worker esta en su seccion (Ebr::Entra/Sale) durante una draw; con una parada pedida deja la draw como hueco

@@ -961,6 +961,7 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 			return true;
 		}
 	}
+	if (Common::HostException::t_seh_propio != 0) return false; // [MT-WEAVE] (int-compila1-fix: la recoge el __except del hilo, mt/weaveSeh.cpp)
 	// Report whatever guest context can be read safely before terminating: which guest thread
 	// faulted, the register file, the faulting code bytes and the top of its stack.
 	{

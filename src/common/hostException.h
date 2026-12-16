@@ -35,6 +35,10 @@ struct ExceptionInfo {
 	void* native_context = nullptr;
 };
 
+// (int-compila1-fix) > 0 mientras el hilo corre dentro de su propio __try (mt/weaveSeh.cpp): una excepcion que no es de la // [MT-WEAVE]
+// memoria del juego no se informa ni cierra aqui (KytyExceptionHandler devuelve false): la recoge su __except. // [MT-WEAVE]
+inline thread_local uint32_t t_seh_propio = 0; // [MT-WEAVE]
+
 using Handler = bool (*)(const ExceptionInfo&);
 
 bool InstallHandler(Handler handler);

@@ -150,6 +150,9 @@ public:
 			}
 		if (waited) Add(CatWriteWait);
 	}
+	// (int-compila1-fix) Tras una excepcion SEH del hilo dentro de una lectura (sus destructores no corrieron): su ranura a 0 // [MT-WEAVE]
+	// (el escritor ya no le espera). Solo el propio hilo; sin ranura (cerrojo de reserva) no hay nada que soltar aqui. // [MT-WEAVE]
+	void SueltaLecturaDeEsteHilo() noexcept { if (const int s = Slot(); s >= 0) m_slot[s].depth.store(0, std::memory_order_release); } // [MT-WEAVE]
 	bool try_lock() {
 		if (!m_wmutex.try_lock()) return false;
 		if (!m_fallback.try_lock()) {

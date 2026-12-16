@@ -180,6 +180,8 @@ private:
 	bool m_ok = false;
 };
 
+// (int-compila1-fix) Tras una excepcion SEH del hilo con secciones abiertas (sus destructores no corrieron): cerradas todas. // [MT-WEAVE]
+inline void SueltaSeccionesDeEsteHilo() noexcept { if (t_reader_slot.slot >= 0) t_depth = 0, g_readers[t_reader_slot.slot].epoch.store(0, std::memory_order_release); } // [MT-WEAVE]
 // Escritor: llamar DESPUES de quitar el id del indice. Marca del borrado.
 [[nodiscard]] inline uint64_t Retire() { return g_epoch.fetch_add(1, std::memory_order_seq_cst) + 1; }
 // Escritor: ningun lector abierto antes de la marca. Marca 0 (apagado): siempre.
