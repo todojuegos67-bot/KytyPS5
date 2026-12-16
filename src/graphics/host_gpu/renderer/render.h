@@ -9,6 +9,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/guest_gpu/mt/bindingsT.h" // [MT-BINDT]
+#include "graphics/guest_gpu/mt/trad1Diferido.h" // [MT-WEAVE]
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "local/tej-lag.h" // (tej-sinmutex: CatalogWrite)
 
@@ -640,6 +641,13 @@ public:
 		owner.m_catalog_readers.fetch_add(1, std::memory_order_relaxed);
 	}
 	static constexpr uint32_t Roles = 9;
+	// (int-weave2-b2) Un executor worker del weave: su anillo (16 MiB, parcelas de 1 MiB) y las notas trad1 de su parcela. // [MT-WEAVE]
+	void WeaveHazWorker(StreamBuffer* ring) noexcept { m_weave_ring = ring; } // [MT-WEAVE]
+	void WeaveNotas(Mt::Trad1Dif::Notas* notas, uint32_t llamada) noexcept { m_weave_trad1 = notas, m_weave_llamada = llamada; } // [MT-WEAVE]
+	// La serie, en orden, aplica el efecto trad1 diferido de una draw del worker (false: la draw la hace la serie). // [MT-WEAVE]
+	[[nodiscard]] bool WeaveAplicaTrad1(const Mt::Trad1Dif::Nota& n); // [MT-WEAVE]
+	// El worker: TableBlocksT<Worker> de una draw de tabla con el par del catalogo (como PrepEvaluate). false = hueco. // [MT-WEAVE]
+	[[nodiscard]] bool WeaveTablaDraw(const HW::Shader& sh, std::array<vk::DeviceAddress, 2>& blocks, bool* writes); // [MT-WEAVE]
 	// (prep-mt, KYTY_PREP_MT, src/local/prep-mt.h / prep-mt.inc) On the preparation worker's thread, from its state pass at a
 	// draw (`sh`: the registers there): the table evaluation of that draw with `owner`'s catalog (read shared), stored in
 	// the worker's slot for `packet`. Reads only guest pages without read watchers; changes nothing shared.
@@ -687,6 +695,9 @@ private:
 	[[nodiscard]] std::shared_lock<CatalogMutex> CatalogRead() { return std::shared_lock(Catalog().m_catalog_mutex); }
 	// (int-weave2-b) Anillo de subida propio de un executor worker del weave (16 MiB, parcelas de 1 MiB); nulo en la serie. // [MT-WEAVE]
 	StreamBuffer* m_weave_ring = nullptr; // [MT-WEAVE]
+	Mt::Trad1Dif::Notas* m_weave_trad1   = nullptr; // [MT-WEAVE] (int-weave2-b2: las notas trad1 de la parcela en curso)
+	uint32_t             m_weave_llamada = 0;       // [MT-WEAVE]
+	[[nodiscard]] bool WeaveTrad1Worker(uint64_t address, uint64_t size, bool formatted, vk::DeviceAddress& device); // [MT-WEAVE]
 	[[nodiscard]] uint32_t        Role() const noexcept { return m_role; }
 	// The catalog's table (null: nothing learned yet), and this executor's own table state.
 	[[nodiscard]] TableXpr*       CatalogTable() noexcept { return Catalog().m_table_xpr.get(); }
