@@ -5,6 +5,7 @@
 #include "local/censo-coh.h" // (censo-coh: KYTY_CENSO_COH, memoryAddressSpace.inc)
 #include "kernel/memory.h"
 #include "local-platform.h"
+#include "weave.h" // (traslado weave P4: Weave::OffGpuThread)
 #include "live-census.h"
 #include "live-counters.h"
 #include "live-trace.h"
@@ -3014,6 +3015,13 @@ bool TryReadBackingToHost(uint64_t vaddr, void* data, uint64_t size) {
 	       g_guest_address_space->TryReadBackingToHost(vaddr, data, size);
 }
 
+#if !defined(_WIN32)
+// (Copiado de DevList1454/KytyPS5-DSW, GPL-2: lecturas de un worker del weave, memory.h.)
+bool TryReadBackingCached(uint64_t vaddr, void* data, uint64_t size) {
+	return g_guest_address_space != nullptr && g_guest_address_space->TryReadBackingCached(vaddr, data, size);
+}
+#endif
+
 // A speculative translation's CPU read of guest memory no GPU work wrote: not memory its own work or its guest
 // memory writes write (both wait for its commit), and noted (speculation-state.h: a hole that writes it stops the
 // commit before the reading segment).
@@ -3034,7 +3042,9 @@ bool TryReadGpuCleanBackingToHost(uint64_t vaddr, void* data, uint64_t size) {
 		return TryReadBackingToHost(vaddr, data, size);
 	}
 	if (g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size)) {
-		if (!Graphics::GuestGpu::IsTranslatingThread() ||
+		// (Traslado weave P4, de DevList1454/KytyPS5-DSW, GPL-2: a weave thread's read is proven too: both caches' tests
+		// take the lock another thread's question needs. Con KYTY_WEAVE=0 OffGpuThread es false: identico.)
+		if (!(Graphics::GuestGpu::IsTranslatingThread() || Weave::OffGpuThread()) ||
 		    GetGpuResources().GetBufferCache().HasGpuDirtyBytes(vaddr, size) ||
 		    GetGpuResources().GetTextureCache().IsRegionGpuModified(vaddr, size) || !SpeculationReadsClean(vaddr, size)) {
 			return false;

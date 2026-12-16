@@ -1,3 +1,5 @@
+#include "weave.h" // (traslado weave P4)
+#include "graphics/guest_gpu/scout.h" // (traslado weave P4: Scout::NoteGpuMark)
 #include "graphics/guest_gpu/mt/prohibidoGrabar.h" // (PROHIBIDO GRABAR: docs/MH-BUFFERS.md)
 #include "local/acb-diag.h" // (acb-diag, KYTY_ACB_DIAG: solo medida)
 #include "local/par-render.h" // (par-efectos 2)
@@ -255,7 +257,28 @@ struct BufferCache::GuestReadback {
 	// GPU-owned, so the reader faults again and reads the newer GPU state.
 	enum State : uint32_t { Pending, Copying, Detached };
 	std::atomic<uint32_t> state {Pending};
+	// (Copiado de DevList1454/KytyPS5-DSW, GPL-2: GuestReadbackOver.) Whether a page of the request meets the range.
+	[[nodiscard]] bool Holds(uint64_t address, uint64_t bytes) const {
+		if (address >= begin + size || (address < begin && bytes <= begin - address)) return false;
+		return std::ranges::any_of(pages, [&](const GuestRange& page) {
+			return address < page.address + page.size && (address >= page.address || bytes > page.address - address);
+		});
+	}
 };
+
+namespace {
+// (Traslado weave P4, copiado de DevList1454/KytyPS5-DSW, GPL-2.) The weave's view of the pending readbacks, kept here
+// rather than in the cache (there is one, GpuResourceManager's), written by the GPU thread only while the weave is
+// enabled (PublishGuestReadbacks) under a sequence word, odd while it writes: each request's pages, or its bounds when
+// it has more than PublishedPages of them (begin, end pairs); PublishedReadbackOver reads them.
+constexpr size_t PublishedPages = 4, PublishedSlots = 32; // (BufferCache::GuestReadbackSlots, asserted at the write)
+struct PublishedReadbacks {
+	std::atomic<uint64_t>                                                             sequence {0};
+	std::atomic<uint32_t>                                                             active {0};
+	std::array<std::array<std::atomic<uint64_t>, PublishedPages * 2>, PublishedSlots> ranges {};
+};
+PublishedReadbacks g_published_readbacks;
+} // namespace
 
 // A value kept between calls on this thread for its storage (a vector's capacity): a call takes it out of `home` and
 // puts it back, so a nested call gets an empty one of its own. (A guest readback's vectors and range set made ~10 heap
@@ -4687,6 +4710,7 @@ BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
 
 // (cache-mt) The render thread publishes each guest readback slot's window for FindBufferMt (it alone writes them).
 void BufferCache::PublishReadbackMt(size_t slot) {
+	if (Weave::Enabled()) PublishGuestReadbacks(); // (traslado weave P4: la copia que leen los hilos del weave)
 	if (CacheMt::Mode() == 0 && m_mh_index == nullptr) return; // (mh-buffers: LookupBufferMh tambien lo lee)
 	const auto& request = m_guest_readbacks[slot];
 	if (request) {
@@ -4694,6 +4718,70 @@ void BufferCache::PublishReadbackMt(size_t slot) {
 		m_mt_readback_end[slot].store(request->begin + request->size, std::memory_order_relaxed);
 	}
 	m_mt_readbacks.store(m_active_guest_readbacks, std::memory_order_release);
+}
+
+// (Traslado weave P4, copiado de DevList1454/KytyPS5-DSW, GPL-2.) A pending guest readback holds pages of the range.
+// On a weave thread (Weave::OffGpuThread) it reads the copy the GPU thread publishes; on the GPU thread, the slots.
+bool BufferCache::GuestReadbackOver(uint64_t vaddr, uint64_t size) const {
+	if (Weave::OffGpuThread()) return PublishedReadbackOver(vaddr, size);
+	if (!m_active_guest_readbacks) return false;
+	return std::ranges::any_of(m_guest_readbacks,
+	                           [&](const auto& request) { return request && request->Holds(vaddr, size); });
+}
+
+// The GPU thread, after each change of the readback slots while the weave is enabled: the pending requests as a
+// seqlock, the sequence word odd while the ranges are written. A request is published by its pages, or by its bounds
+// past PublishedPages of them.
+void BufferCache::PublishGuestReadbacks() {
+	static_assert(PublishedSlots == GuestReadbackSlots);
+	auto&      published = g_published_readbacks;
+	const auto sequence  = published.sequence.load(std::memory_order_relaxed);
+	published.sequence.store(sequence + 1, std::memory_order_relaxed);
+	std::atomic_thread_fence(std::memory_order_release);
+	published.active.store(m_active_guest_readbacks, std::memory_order_relaxed);
+	for (size_t slot = 0; slot < GuestReadbackSlots; ++slot) {
+		const auto& request = m_guest_readbacks[slot];
+		if (((m_active_guest_readbacks >> slot) & 1u) == 0 || !request) continue;
+		auto&      ranges   = published.ranges[slot];
+		const bool by_pages = request->pages.size() <= PublishedPages;
+		for (size_t i = 0; i < PublishedPages; ++i) {
+			uint64_t begin = 0, end = 0;
+			if (by_pages && i < request->pages.size()) {
+				begin = request->pages[i].address;
+				end   = request->pages[i].address + request->pages[i].size;
+			} else if (!by_pages && i == 0) {
+				begin = request->begin;
+				end   = request->begin + request->size;
+			}
+			ranges[i * 2].store(begin, std::memory_order_relaxed);
+			ranges[i * 2 + 1].store(end, std::memory_order_relaxed);
+		}
+	}
+	published.sequence.store(sequence + 2, std::memory_order_release);
+}
+
+// A weave thread's GuestReadbackOver: the published ranges read whole between two equal even sequence words. Yes when
+// the GPU thread kept writing through every try.
+bool BufferCache::PublishedReadbackOver(uint64_t vaddr, uint64_t size) const {
+	const auto& published = g_published_readbacks;
+	for (uint32_t attempt = 0; attempt < 64; ++attempt) {
+		const auto sequence = published.sequence.load(std::memory_order_acquire);
+		if ((sequence & 1u) != 0) continue;
+		bool       over   = false;
+		const auto active = published.active.load(std::memory_order_relaxed);
+		for (size_t slot = 0; slot < GuestReadbackSlots && !over; ++slot) {
+			if (((active >> slot) & 1u) == 0) continue;
+			const auto& ranges = published.ranges[slot];
+			for (size_t i = 0; i < PublishedPages && !over; ++i) {
+				const auto begin = ranges[i * 2].load(std::memory_order_relaxed);
+				const auto end   = ranges[i * 2 + 1].load(std::memory_order_relaxed);
+				over             = begin < end && vaddr < end && begin < vaddr + size;
+			}
+		}
+		std::atomic_thread_fence(std::memory_order_acquire);
+		if (published.sequence.load(std::memory_order_relaxed) == sequence) return over;
+	}
+	return true;
 }
 
 // (cache-mt) FindBuffer's hit from any thread: the range's registered buffer, null when none is registered (the
@@ -6366,6 +6454,17 @@ void BufferCache::PolicyBdaReadSlow(uint64_t vaddr, uint64_t size) const {
 	if (::Loader::DemonsSoulsWriteAudit::AnnounceOn()) ::Loader::DemonsSoulsWriteAudit::NoteVetoOther(vaddr, size, pages, 2); // (anuncio2)
 }
 
+// (Traslado weave P4, de DevList1454/KytyPS5-DSW, GPL-2.) The weave's turn: a held formatted V# made current as
+// ObtainBuffer makes a texel buffer read. Solo el weave la llama.
+void BufferCache::EnsureTexelContents(uint64_t vaddr, uint64_t size) {
+	EXIT_IF(Spec::Current() != nullptr);
+	DrainGuestReadback(vaddr, size, false, false);
+	const auto id     = FindBuffer(vaddr, size);
+	auto&      buffer = m_slot_buffers[id];
+	TouchBuffer(buffer);
+	(void)SynchronizeBuffer(buffer, vaddr, size, false, true);
+}
+
 void BufferCache::EnsureBufferContents(uint64_t vaddr, uint64_t size) {
 	if (PGrab::Necesita(PGrab::Punto::Subida)) return; // (PROHIBIDO GRABAR: antes de tocar estado)
 	PolicyBeforeUse(vaddr, size, false); // (policy1)
@@ -6863,6 +6962,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		NoteGpuWrite(vaddr, size);
 		Spec::NoteGpuWrite(vaddr, size);
 		if (Spec::Current() == nullptr && ParRender::ModeOn() && ParRender::EfectosFix()) ParRender::NotaEscritoGpu(vaddr, size); // (par-efectos 2)
+		// (Traslado weave P4, de DSW: while workers run, the scout's change ring marks the range GPU-written, which the
+		// weave's open tests a parcel's pages against. Ni el memo ni trad1: el rango ya estaba escrito por la GPU.)
+		if (Weave::Active() && Scout::Running()) Scout::NoteGpuMark(vaddr, size);
 		LiveCounters::AddGranule(vaddr, LiveCounters::GGpuWrites, 1);
 		LiveCounters::AddGranule(vaddr, LiveCounters::GGpuWriteBytes, size);
 		NoteNativeWrite(vaddr, size);
@@ -7519,8 +7621,12 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 		}
 		if (AcbDiag::On()) AcbDiag::NoteCopyDone(dst_vaddr, src_vaddr, size, 0, false, false, !Libs::LibKernel::Memory::ReadFaults(src_vaddr, 8)); // (acb-diag3)
 		CopyGuestMemory(dst_vaddr, src_vaddr, size);
+		// (Traslado weave P4, de DSW: while workers run, the copy this thread made, which the weave compares with the
+		// reader's record of it.)
+		if (Weave::Active()) Weave::t_copy_done = {.dst = dst_vaddr, .src = src_vaddr, .bytes = size, .path = 1};
 		return;
 	}
+	if (Weave::Active()) Weave::t_copy_done = {.dst = dst_vaddr, .src = src_vaddr, .bytes = size, .path = 2};
 
 	auto& command = m_scheduler.Current();
 	if (dst_memory) {
@@ -8508,6 +8614,9 @@ void BufferCache::EraseRetired() {
 		}
 		// (12-09f) una lista de sombras nativas en vuelo aun lo lee como vertex buffer: se destruye en otra pasada.
 		if (PielSombras::Fijado(static_cast<VkBuffer>(m_slot_buffers[retired.first].Handle()))) return false;
+		// (Traslado weave P4, de DSW: a weave worker inside a draw may have found it before it was unregistered: kept until
+		// that draw ends.)
+		if (Weave::Active() && Weave::HoldsSlot(Weave::Slot::Buffer, retired.first.index)) return false;
 		// (A defragmentation move's new buffer destroyed before its pass ended: the pass frees the moved allocation, or,
 		// ending on the worker thread, Defragment once it ended. Defragment.)
 		for (const auto& move: m_defrag_moves) {

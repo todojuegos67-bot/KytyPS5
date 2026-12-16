@@ -2906,6 +2906,30 @@ public:
 		return TryReadBacking(vaddr, data, size);
 	}
 
+#if !defined(_WIN32)
+	// (Copiado/adaptado de DevList1454/KytyPS5-DSW, GPL-2.) KYTY_WEAVE_WORKER_READS (Linux, a weave worker's unwatched
+	// reads): TryReadBackingToHost's read without a reader slot, through this thread's cached translation only
+	// (TryReadBackingToHost fills it). False when it isn't there, its region's epoch moved, or it doesn't cover the
+	// range: the caller reads as before. Only weave workers call it (Memory::TryReadBackingWorker with
+	// t_weave_worker_reads): with KYTY_WEAVE=0 nothing reaches it. (Nuestro: la lectura por NativeGuardedReadFrom, como
+	// TryReadBackingToHost, por las sombras de raiz5.)
+	bool TryReadBackingCached(uint64_t vaddr, void* data, uint64_t size) {
+		if (kyty_local_backing_read_mode.load(std::memory_order_relaxed) == 0 || !IsAvailable() || data == nullptr ||
+		    size == 0 || size > 0x10000 || UINT64_MAX - vaddr < size || (vaddr >> RegionEpochBits) >= RegionEpochCount)
+			return false;
+		const auto& cached = HostReadTranslationOf(vaddr);
+		if (cached.entry.size == 0 || cached.epoch != RegionEpoch(vaddr) ||
+		    !GuestFreeRangeContains(cached.entry.vaddr, cached.entry.size, vaddr, size))
+			return false;
+		const MapEntry entry  = cached.entry;
+		const auto     offset = entry.backing_offset + vaddr - entry.vaddr;
+		if (!RangeOk(offset, size)) return false;
+		const uint8_t* host = HostAt(entry, vaddr);
+		NativeGuardedReadFrom(host, size, [&](const uint8_t* from) { std::memcpy(data, from, size); });
+		return true;
+	}
+#endif
+
 	// The backing bytes of [vaddr, vaddr + size) when one mapping covers the range, else null.
 	// The backing view lives as long as the store; unmapping only detaches the guest range.
 	const uint8_t* BackingPointer(uint64_t vaddr, uint64_t size) {
@@ -5058,6 +5082,11 @@ public:
 	bool TryReadBackingToHost(uint64_t vaddr, void* data, uint64_t size) {
 		return m_backing->TryReadBackingToHost(vaddr, data, size);
 	}
+#if !defined(_WIN32)
+	bool TryReadBackingCached(uint64_t vaddr, void* data, uint64_t size) {
+		return m_backing->TryReadBackingCached(vaddr, data, size);
+	}
+#endif
 
 	const uint8_t* BackingPointer(uint64_t vaddr, uint64_t size) { return m_backing->BackingPointer(vaddr, size); }
 	uint64_t       BackingMappingEnd(uint64_t vaddr) { return m_backing->MappingEndOf(vaddr); }

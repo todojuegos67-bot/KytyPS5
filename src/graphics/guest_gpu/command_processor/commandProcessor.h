@@ -23,13 +23,13 @@ struct RastroEscrituras; // [MT-FOTO]
 } // namespace Mt::Foto // [MT-FOTO]
 
 bool TestWaitRegMemValue(uint64_t value, uint64_t ref, uint64_t mask, uint32_t func);
-// (Adaptado de DevList1454/KytyPS5 weave-base, GPL-2; lo usa el lector del weave, weave-reader.inc.)
+// (Copiado de DevList1454/KytyPS5-DSW, GPL-2: lo que el lector del weave usa, weave-reader.inc.)
 // The first entry of an indirect register table (`pairs` register-value pairs; `bank`: 0 context, 1 SH, 2 uconfig) that
 // names no register of its bank (not the sentinel, a context table's fake registers or the bank's NOP), or `pairs` when
 // every entry does. Read only (pm4Handlers.cpp).
 [[nodiscard]] uint32_t RegisterTableFirstPastBank(const uint32_t* words, uint32_t pairs, uint32_t bank);
-
-// A SET_*_REG_INDIRECT packet's register table read once by the weave's reader into a keyed copy (`packet` null: none).
+// Off the GPU thread (a weave worker's make), a SET_*_REG_INDIRECT packet's register table read once into a keyed copy
+// (`packet` null: none). Nuestro: solo el weave la rellena y la lee; el camino normal no la toca.
 struct IndirectTableCopy {
 	const uint32_t*       packet = nullptr;
 	uint64_t              table  = 0;

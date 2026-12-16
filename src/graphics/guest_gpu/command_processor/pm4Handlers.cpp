@@ -471,7 +471,8 @@ static bool HwCtxIsFakeRegister(uint32_t cmd_offset) {
 	}
 }
 
-// (Copiado de DevList1454/KytyPS5 weave-base, GPL-2: el lector del weave, weave-reader.inc.)
+// (Copiado de DevList1454/KytyPS5-DSW, GPL-2; lo usa el lector del weave, weave-reader.inc. Solo lectura: nada del
+// camino normal la llama, KYTY_WEAVE=0 identico.)
 uint32_t RegisterTableFirstPastBank(const uint32_t* words, uint32_t pairs, uint32_t bank) {
 	for (uint32_t i = 0; i < pairs; ++i) {
 		const uint32_t raw = words[size_t {i} * 2u];

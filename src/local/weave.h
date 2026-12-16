@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <span>
 #include <vector>
+#include "write-guard.h" // (traslado weave P4: GuardedBacking/g_count, lado de lectura)
 
 extern "C" {
 extern volatile std::atomic_uint32_t kyty_local_weave_mode;    // KYTY_WEAVE: 0 off, 1 on (Weave::DefaultMode unset)

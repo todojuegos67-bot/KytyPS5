@@ -127,6 +127,23 @@ bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size)
 // Destination must be ordinary host storage: copying must not enter guest fault
 // handling. Used by uploads; guest destinations keep TryReadBacking's lock path.
 bool                   TryReadBackingToHost(uint64_t vaddr, void* data, uint64_t size);
+#if !defined(_WIN32)
+// (Copiado de DevList1454/KytyPS5-DSW, GPL-2.) (Linux, KYTY_WEAVE_WORKER_READS: on with the weave unless 0,
+// weave-reader.inc.) TryReadBackingToHost's read without a reader slot, from the calling thread's cached translation
+// only; false when it can't serve the read.
+bool                   TryReadBackingCached(uint64_t vaddr, void* data, uint64_t size);
+// The switch as a weave worker read it at its make's start (CommandProcessor::WeaveWalk); false on any other thread.
+inline thread_local bool t_weave_worker_reads = false;
+// A weave worker's backing read: TryReadBackingCached first while t_weave_worker_reads, TryReadBackingToHost on its
+// miss and on every other thread.
+inline bool TryReadBackingWorker(uint64_t vaddr, void* data, uint64_t size) {
+	return (t_weave_worker_reads && TryReadBackingCached(vaddr, data, size)) || TryReadBackingToHost(vaddr, data, size);
+}
+#else
+inline bool TryReadBackingWorker(uint64_t vaddr, void* data, uint64_t size) {
+	return TryReadBackingToHost(vaddr, data, size);
+}
+#endif
 // The backing bytes of a guest range inside one mapping (readable regardless of the guest
 // range's protection), or null.
 const uint8_t*         TryGetBackingPointer(uint64_t vaddr, uint64_t size);

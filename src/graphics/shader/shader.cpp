@@ -1,3 +1,7 @@
+#include "weave.h" // (traslado weave P4)
+#include <array>
+#include <algorithm>
+#include <span>
 #include "graphics/shader/shader.h"
 #include "graphics/host_gpu/renderer/cache/textureCacheMt.h" // (mt paso 5-1b: VistasMtOn)
 #include "local/espejo-mt.h"                                  // (mt paso 5-1b)
@@ -73,6 +77,14 @@ static std::unique_ptr<std::unordered_map<uint64_t, ShaderMappedData>> g_shader_
 static std::mutex                                                      g_shader_map_mutex;
 // Bumped on every registration: invalidates the per-thread last lookup below.
 static std::atomic<uint64_t> g_shader_map_generation {0};
+// (Traslado weave P4, de DevList1454/KytyPS5-DSW, GPL-2.) While the weave is on: each registration's address by the
+// generation it made, the last ShaderLog of them (written and read under g_shader_map_mutex). The weave's open asks it
+// whether a parcel's shaders were registered again since its workers proved them (ShaderRegisteredAtSince).
+static constexpr uint64_t ShaderLog = 4096;
+struct LoggedShader {
+	uint64_t generation = 0, addr = 0;
+};
+static std::array<LoggedShader, ShaderLog> g_shader_log {};
 // (mt paso 5-1b) Espejo sin cerrojo de g_shader_map para los traductores: solo con KYTY_MT=1 (si no, nulo).
 static std::unique_ptr<EspejoMt::Espejo<ShaderMappedData>> g_shader_mt;
 
@@ -107,7 +119,22 @@ void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data) {
 
 	(*g_shader_map)[addr] = data;
 	ShaderMtPublish(addr, data); // (mt: solo con KYTY_MT=1)
-	g_shader_map_generation.fetch_add(1, std::memory_order_release);
+	const auto generation = g_shader_map_generation.fetch_add(1, std::memory_order_release) + 1;
+	if (Weave::Enabled()) g_shader_log[generation % ShaderLog] = {generation, addr}; // (traslado weave P4)
+}
+
+bool ShaderRegisteredAtSince(uint64_t generation, std::span<const uint64_t> sorted_addresses) {
+	const auto now         = g_shader_map_generation.load(std::memory_order_acquire);
+	const auto logged_from = now > ShaderLog ? now - ShaderLog : 0;
+	if (generation >= now || sorted_addresses.empty()) return false;
+	if (generation < logged_from) return true;
+	std::scoped_lock lock(g_shader_map_mutex);
+	for (auto at = generation + 1; at <= now; ++at) {
+		const auto& entry = g_shader_log[at % ShaderLog];
+		if (entry.generation != at || std::binary_search(sorted_addresses.begin(), sorted_addresses.end(), entry.addr))
+			return true;
+	}
+	return false;
 }
 
 uint64_t ShaderMapGeneration() {

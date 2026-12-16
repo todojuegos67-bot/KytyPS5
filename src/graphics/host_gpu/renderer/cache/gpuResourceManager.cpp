@@ -20,9 +20,11 @@
 #include "local/unificada-bits.h" // (E2, KYTY_UNIFICADA_BITS)
 #include "local/serie1.h" // (serie1: KYTY_SERIE1)
 #include "async-upload.h"
+#include "weave.h" // (traslado weave P4: Weave::Enabled, registros de mapeos)
 #include "graphics/host_gpu/bdaDirtyRegions.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <chrono>
 #include <optional>
@@ -58,6 +60,24 @@ extern volatile std::atomic_uint32_t kyty_local_speculate_mode;
 }
 
 namespace Libs::Graphics {
+
+namespace {
+
+// (Copiado de DevList1454/KytyPS5-DSW, GPL-2.) While the weave is enabled (from the start-up gates on): the latest
+// WeaveLogEntries maps and unmaps with their mapping epochs, kept here rather than in the manager (there is one, the
+// render context's). Written by MapMemory's map (under m_mapped_ranges_mutex) and UnmapMemory's unmap, read by
+// MappedSinceLogged and UnmappedSinceLogged, all on the GPU thread. Con KYTY_WEAVE=0 nada se escribe.
+struct WeaveLogEntry {
+	uint64_t epoch = 0, vaddr = 0, size = 0;
+};
+constexpr uint64_t                         WeaveLogEntries = 256;
+std::array<WeaveLogEntry, WeaveLogEntries> g_weave_map_log {};
+uint64_t                                   g_weave_map_logged = 0;
+std::array<WeaveLogEntry, WeaveLogEntries> g_weave_unmap_log {};
+uint64_t                                   g_weave_unmap_logged = 0;
+
+} // namespace
+
 
 namespace {
 // (render3) Defined below with what they switch.
@@ -1130,6 +1150,12 @@ void GpuResourceManager::MapMemory(uint64_t vaddr, uint64_t size) {
 			std::lock_guard lock(m_mapped_ranges_mutex);
 			m_mapped_ranges.Add(vaddr, size);
 			NoteMapRing(++m_mapping_epoch, 0, 0, 0); // (tej-cos2: un mapeo, vacio)
+			// (Traslado weave P4, de DSW: while the weave is enabled, the map by its epoch, the one just raised under this
+			// lock: MappingMovedSince.)
+			if (Weave::Enabled()) {
+				const auto epoch = m_mapping_epoch.load(std::memory_order_relaxed);
+				g_weave_map_log[g_weave_map_logged++ % WeaveLogEntries] = {epoch, vaddr, size};
+			}
 			if (size != 0 && m_buffer_cache.IsRegionRegistered(vaddr, size)) NoteBdaSpan(vaddr, size);
 		}
 		FreshWatch(vaddr, size);
@@ -1205,6 +1231,8 @@ void GpuResourceManager::UnmapMemory(uint64_t vaddr, uint64_t size, bool releasi
 		if (registered) NoteBdaSpan(vaddr, size);
 		if (size == 0) return;
 		m_unmap_latest = epoch;
+		// (Traslado weave P4, de DSW: while the weave is enabled, the unmap by its epoch: UnmappedSinceLogged.)
+		if (Weave::Enabled()) g_weave_unmap_log[g_weave_unmap_logged++ % WeaveLogEntries] = {epoch, vaddr, size};
 		constexpr uint64_t leaf_mask = (uint64_t {1} << UnmapLeafBits) - 1;
 		for (uint64_t g = vaddr >> UnmapGranuleBits, last = (vaddr + size - 1) >> UnmapGranuleBits; g <= last; ++g) {
 			auto& leaf = m_unmap_epochs[g >> UnmapLeafBits];
@@ -1220,6 +1248,65 @@ void GpuResourceManager::UnmapMemory(uint64_t vaddr, uint64_t size, bool releasi
 	// (raiz8, KYTY_RAIZ_ASYNC_RELEASE: the releases the GPU thread left over the range applied now, while it is this
 	// mapping's - none applied later over a mapping made there next -.)
 	PageManager::ApplyDeferredReleases(vaddr, size);
+}
+
+// (Copiado de DevList1454/KytyPS5-DSW, GPL-2.) The weave's open over a parcel's pages in one call: the unmap epochs'
+// granules of every range (as UnmappedSince reads them, a leaf looked up once while the ranges ascend through it), then
+// each map since, newest first, matched by a binary search of the ranges. A map within a granule of a range counts too.
+bool GpuResourceManager::MappingMovedSince(uint64_t                                       epoch,
+                                           std::span<const std::pair<uint64_t, uint64_t>> sorted) const noexcept {
+	if (std::none_of(sorted.begin(), sorted.end(), [](const auto& range) { return range.second > range.first; }))
+		return false;
+	if (m_unmap_latest > epoch) {
+		constexpr uint64_t leaf_mask = (uint64_t {1} << UnmapLeafBits) - 1;
+		uint64_t           leaf_key  = ~uint64_t {0};
+		const uint64_t*    epochs    = nullptr;
+		for (const auto& [begin, end]: sorted) {
+			if (end <= begin) continue;
+			for (uint64_t g = begin >> UnmapGranuleBits, last = (end - 1) >> UnmapGranuleBits; g <= last;) {
+				const auto stop = std::min(last, g | leaf_mask);
+				if (const auto key = g >> UnmapLeafBits; key != leaf_key) {
+					leaf_key        = key;
+					const auto leaf = m_unmap_epochs.find(key);
+					epochs          = leaf != m_unmap_epochs.end() ? leaf->second.get() : nullptr;
+				}
+				if (epochs != nullptr)
+					for (auto i = g & leaf_mask; i <= (stop & leaf_mask); ++i)
+						if (epochs[i] > epoch) return true;
+				g = stop + 1;
+			}
+		}
+	}
+	return MappedSinceLogged(epoch, sorted);
+}
+
+bool GpuResourceManager::MappedSinceLogged(uint64_t                                       epoch,
+                                           std::span<const std::pair<uint64_t, uint64_t>> sorted) const noexcept {
+	constexpr uint64_t     pad = uint64_t {1} << UnmapGranuleBits;
+	const std::shared_lock lock(m_mapped_ranges_mutex); // (the map log's writer holds it: MapMemory)
+	for (uint64_t i = g_weave_map_logged; i != 0; --i) {
+		if (g_weave_map_logged - i >= WeaveLogEntries) return true; // (it turned over: not every map since is in it)
+		const auto& entry = g_weave_map_log[(i - 1) % WeaveLogEntries];
+		if (entry.epoch <= epoch) return false;
+		auto range = std::partition_point(sorted.begin(), sorted.end(),
+		                                  [&](const auto& r) { return r.second + pad <= entry.vaddr; });
+		for (; range != sorted.end() && range->first < entry.vaddr + entry.size + pad; ++range)
+			if (range->second > range->first) return true;
+	}
+	return false;
+}
+
+int GpuResourceManager::UnmappedSinceLogged(uint64_t epoch, uint64_t vaddr, uint64_t size) const noexcept {
+	if (size == 0 || m_unmap_latest <= epoch) return 0;
+	const uint64_t first = vaddr >> UnmapGranuleBits, last = (vaddr + size - 1) >> UnmapGranuleBits;
+	for (uint64_t i = g_weave_unmap_logged; i != 0; --i) {
+		if (g_weave_unmap_logged - i >= WeaveLogEntries) return 2; // (it turned over: not every unmap since is in it)
+		const auto& entry = g_weave_unmap_log[(i - 1) % WeaveLogEntries];
+		if (entry.epoch <= epoch) return 0;
+		if ((entry.vaddr >> UnmapGranuleBits) <= last && first <= ((entry.vaddr + entry.size - 1) >> UnmapGranuleBits))
+			return 1;
+	}
+	return 2; // (no entry as old as `epoch`: UnmappedSince's walk answers)
 }
 
 bool GpuResourceManager::UnmappedSince(uint64_t epoch, uint64_t vaddr, uint64_t size) const noexcept {
