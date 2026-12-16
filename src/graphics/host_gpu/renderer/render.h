@@ -315,7 +315,7 @@ public:
 	explicit RenderExecutor(RenderContext& context): m_context(context) {}
 	// (etapa1, KYTY_TEX_ANTICIPADA) Crea antes de su primer draw las texturas que el juego creo (descriptors.cpp).
 	void TexAnticipadaDrain();
-#if defined(KYTY_LOCAL_VULKAN_RECORDING) && defined(KYTY_WEAVE_TRASLADO)
+#if defined(KYTY_LOCAL_VULKAN_RECORDING)
 	// (Traslado del weave, DSW GPL-2) The weave's executor state, when WeaveStart made it for this executor, goes with it:
 	// weave-turn.inc.
 	~RenderExecutor();

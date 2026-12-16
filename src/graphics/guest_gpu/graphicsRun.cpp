@@ -30,9 +30,9 @@
 #include "weave.h"
 #include "weave-parcel.h"
 // (traslado del weave, DevList1454/KytyPS5 weave-base, GPL-2) Sus ganchos en este archivo: con KYTY_WEAVE=0 (por defecto)
-// ninguno hace nada (Weave::Enabled() falso, el scout parado). KYTY_WEAVE_TRASLADO: el codigo del weave compilado (cae al
+// ninguno hace nada (Weave::Enabled() falso, el scout parado). El codigo del weave va siempre compilado con la grabacion de Vulkan (cae al
 // juntar las partes 2 y 4 del traslado: RenderExecutor::Weave* y la memoria).
-#if defined(KYTY_LOCAL_VULKAN_RECORDING) && defined(KYTY_WEAVE_TRASLADO)
+#if defined(KYTY_LOCAL_VULKAN_RECORDING)
 #define KYTY_WEAVE_HOOKS 1
 #else
 #define KYTY_WEAVE_HOOKS 0
@@ -4212,7 +4212,7 @@ void GuestGpu::ThreadRun(void* data) {
 	// gana; CPUs; el scout y la ruta de tablas), y aparte lo que en este emulador traduce en otro hilo u orden. Nuestro MT
 	// ya quedo apagado en main (local/weave-sin-mt.h). Si se aparta, la partida sigue en modo 0, como siempre.
 	if (Weave::Enabled()) [[unlikely]] {
-		const char* otro = !KYTY_WEAVE_HOOKS          ? "esta compilacion no lleva el weave (KYTY_WEAVE_TRASLADO)"
+		const char* otro = !KYTY_WEAVE_HOOKS          ? "esta compilacion no lleva la grabacion de Vulkan (KYTY_LOCAL_VULKAN_RECORDING)"
 		                   : ParQueues::On()          ? "KYTY_PAR_QUEUES"
 		                   : Tej::Mode() != 0         ? "KYTY_TEJ"
 		                   : Envio2::Mode() != 0      ? "KYTY_ENVIO2/3"
