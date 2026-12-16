@@ -1268,3 +1268,26 @@ Consecuencia para nosotros: hay que eliminar del hilo de render "lanzar pasada +
 draw" (1,15-1,28 ms) y "Anota por paquete" (0,33 ms): ~2,9 ms que hoy pagamos y ellos no. Solo esto devuelve el render
 de 19,0-19,8 a ~16,5 ms; la ganancia sobre MT=0 llega cuando el worker ejecuta la ruta de tabla real (sin extractor
 que corta) y los draws empalmados pasan de 0 % a >60 %.
+
+## 43. (16/12, rama int-weave2-c) Parte C del weave: parcelas, tramos, prueba con prefijo y empalme tardio (`mt/weaveParcela.h`)
+
+Adaptado de DevList1454/KytyPS5 (weave-base, GPL-2): `src/local/weave-parcel.h` (Parcel, Strand, RegisterLog),
+`weave.cpp` (NoteFreed/FreedClock/FreedHits), `weave-turn.inc` (WeaveTest con prefix_end, parte tardia con registros
+comparados, ultima escritura por bloque de 64 B), `weave-reader.inc` (128 llamadas por parcela, stretch de 1024 draws).
+- INTERFAZ A/B/C en el header: `Clase` (Llamada, Estado, Accion, Espera, Hueco, SoloRender; solo SoloRender corta la
+  parcela), `Parcela` (Libre/Llenando/Cortada/Tomada/Hecha, refs 2, `pasada`), `Resultado` (Pila de direcciones estables:
+  hechos, lecturas, objetos, escrituras, esperas, log de bloques, imagenes, tramos; `listos` release), `Constructor` (B),
+  `Anillo` (escrituras de la GPU, 16 384) y `Liberados` (65 536): solo el render escribe; B lee el reloj ANTES de leer.
+- C: `PruebaTramo` (primer hecho >= desde que lee una pagina escrita o usa un objeto liberado tras el reloj; desborde =
+  corta), `ImagenEn` + comparacion entera de registros en cada parte, `AplicaLog` (ultima escritura por bloque), espera
+  <= 20 us una vez por tramo, empalme tardio desde cualquier hecho con prueba NUEVA. Las esperas 0x3c (Clase::Espera) las
+  evalua el render al empalmar, en orden: sin cumplir, el prefijo acaba ahi. `Contadores::Linea` = linea [mt-weave].
+- tests/WeaveParcelaSim.cpp (lector, W workers y render con hilos reales; flujo con las frecuencias de los logs 071328 y
+  080339). Correccion: 24 x 1,09 M draws (W 2-4, con y sin limite de espera) + 20 x 1,09 M con coste real por llamada
+  (300-2000 ns, W 1-3): 0 fallos (salidas, memoria, objetos, registros). Controles DETECTADOS: 1 prefijo con el draw
+  fallido, 2 tardio sin volver a probar, 3 sin registro de liberados (2-3 fallos por 330 000 draws, pocos liberados),
+  4 sin comparar registros. TSan: 0 avisos. clang -fms: los mismos errores de libstdc++ que EmpalmeSim, 0 en lo nuestro.
+- MODELO (modelo=1, sin lecturas de memoria escrita por la GPU, 436 000 draws): con el gancho de copia lineal (0x141,
+  ~605/fot) grabado por el worker como Accion: 99,3 % empalmadas y 57,0 draws/parte (cumple >= 80 % y >= 30). Si el
+  gancho queda como Hueco: 99,3 % pero 13,8 draws/parte (NO cumple). La parte B debe grabar el gancho en orden.
+- NO enganchado aun al emulador (graphicsRun.cpp sin tocar): FotoMt0Check 1932a3a11 y EjecutaMt0Check 01956ca22 OK.
