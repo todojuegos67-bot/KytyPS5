@@ -217,6 +217,7 @@ void CommandProcessor::WeaveRead() {
 			const auto state = sync.state.load(std::memory_order_acquire);
 			if (state == 2) {
 				reader.WeaveRestore(sync.registers);
+				Weave::t_set_base_at = 0; // ([weave-desconfia] args: los registros del hilo de la GPU, su SET_BASE no se sabe)
 				const auto  sequence = sync.sequence;
 				const auto* guest    = sync.guest;
 				const auto  dwords = sync.dwords, offset = sync.offset;
@@ -363,8 +364,10 @@ bool CommandProcessor::WeaveReadFrom(uint64_t sequence, const uint32_t* guest,
 			// (At its first draw, the registers its worker starts from, before the draw sets its start-instance SGPR:
 			// as the GPU thread has them where it opens the parcel. Its stretches' starts after the first, by draw
 			// packets.)
-			if (parcel->draws == 0)
+			if (parcel->draws == 0) {
 				WeaveSnapshot(parcel->start);
+				parcel->set_base_at = Weave::t_set_base_at; // ([weave-desconfia] args)
+			}
 			else if (parcel->draws % Weave::StretchDraws == 0)
 				parcel->cuts.push_back(at);
 			if (continues) {
@@ -392,6 +395,7 @@ bool CommandProcessor::WeaveReadFrom(uint64_t sequence, const uint32_t* guest,
 				stop = true;
 				break;
 			}
+			Weave::t_lector_at = reinterpret_cast<uint64_t>(guest + at); // ([weave-desconfia] args: su SET_BASE)
 			if ((opcode != Pm4::IT_NOP || WeaveRunsNop(packet)) && !run(at, header, length)) {
 				stop = true;
 				break;
@@ -573,6 +577,8 @@ void CommandProcessor::WeaveWalk(uint32_t worker, Weave::Parcel& parcel) {
 	// KYTY_WEAVE_WORKER_READS (Linux, WeaveWorkerReads): this worker's backing reads without the reader slot while the
 	// make runs (Memory::TryReadBackingWorker), the switch read here once a make, before any read of it.
 	Libs::LibKernel::Memory::t_weave_worker_reads = WeaveWorkerReads().load(std::memory_order_relaxed) != 0;
+#else
+	t_indirect_table_copy.packet = nullptr; // (GuardTable toma la copia de abajo por su clave; ninguna de otra parcela)
 #endif
 	// KYTY_WEAVE_LOG_BLOCKS (WeaveLogBlocks): the register log's blocks compared at fixed sizes, read once a make.
 	const bool log_blocks = WeaveLogBlocks().load(std::memory_order_relaxed) != 0;
@@ -712,7 +718,12 @@ void CommandProcessor::WeaveWalk(uint32_t worker, Weave::Parcel& parcel) {
 		} else
 #endif
 		if (bytes != 0) {
-			thread_local std::vector<uint32_t> words;
+			// (Copiado/adaptado de DevList1454/KytyPS5 (weave-base, GPL-2), como su rama KYTY_WEAVE_TABLE_READS: la copia
+			// que lee el observador queda con su clave en t_indirect_table_copy y GuardTable (pm4Handlers.cpp) la toma: el
+			// manejador aplica exactamente los pares comprobados aqui, no la memoria del juego leida otra vez.)
+			auto& early = t_indirect_table_copy;
+			early.packet = nullptr;
+			auto& words  = early.words;
 			words.resize(bytes / 4u);
 			const void*    backing = table != 0 ? WeaveGuardedBacking(table, bytes) : nullptr;
 			const auto     pairs   = static_cast<uint32_t>(bytes / 8u);
@@ -730,6 +741,7 @@ void CommandProcessor::WeaveWalk(uint32_t worker, Weave::Parcel& parcel) {
 				executor.WeaveSpoil();
 				break;
 			}
+			early.packet = packet, early.table = table, early.pairs = pairs, early.shared = true;
 			const std::span<const uint32_t> read {words};
 			DrawStateObserver::ObservePacket(opcode, packet, length, false, &read);
 		} else {

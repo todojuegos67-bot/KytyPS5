@@ -161,6 +161,36 @@ extern thread_local Thread t_thread;
 	return Active() && t_thread != Thread::None;
 }
 
+// ([weave-desconfia] ampliada, diagnostico) El ultimo escritor de cada registro SH en el hilo de la GPU (solo el escribe y
+// lee esto: sin atomicos), para nombrar en cada rechazo de registros quien puso el campo distinto. Los registros SH solo
+// los escriben SET_SH_REG (directo) y las tablas SET_SH_REG_INDIRECT; las tablas Cx/Uc escriben otros bancos. Se anota
+// solo con el weave activo y en el hilo de la GPU (KYTY_WEAVE apagado: nada). `cp`: el procesador que escribio (las
+// colas de computo del hilo de la GPU tienen el suyo).
+enum class Escritor : uint8_t { Ninguno, Directo, TablaSh };
+struct EscritorSh {
+	const void* cp      = nullptr;
+	uint64_t    paquete = 0; // la cabecera del paquete (direccion del juego)
+	uint64_t    tabla   = 0; // la tabla (TablaSh)
+	uint64_t    orden   = 0; // cuanto mas alto, mas reciente
+	Escritor    tipo    = Escritor::Ninguno;
+};
+inline constexpr uint32_t EscritorShRegs = 0x300; // (Pm4::SH_NUM; static_assert en pm4Handlers.cpp)
+inline EscritorSh*        g_escritor_sh  = nullptr;
+inline uint64_t           g_escritor_orden = 0;
+[[nodiscard]] inline bool DesNota() noexcept {
+	return Active() && t_thread == Thread::None;
+}
+inline void NotaSh(const void* cp, uint32_t offset, uint32_t n, Escritor tipo, uint64_t paquete, uint64_t tabla) noexcept {
+	if (g_escritor_sh == nullptr) g_escritor_sh = new EscritorSh[EscritorShRegs] {};
+	const uint64_t orden = ++g_escritor_orden;
+	for (uint32_t i = 0; i < n && offset + i < EscritorShRegs; ++i)
+		g_escritor_sh[offset + i] = {.cp = cp, .paquete = paquete, .tabla = tabla, .orden = orden, .tipo = tipo};
+}
+// (args) El ultimo SET_BASE de cada hilo (direccion del juego de su cabecera): el lector lo toma de t_lector_at (el
+// paquete que su bucle tiene, pues lee una copia) y lo deja en la parcela al cortar su primer draw.
+inline thread_local uint64_t t_set_base_at = 0;
+inline thread_local uint64_t t_lector_at   = 0;
+
 // --- Safepoints ---
 
 // Hold: the GPU thread, around a structural write of what workers read (pairs, variants, sets, draw states and their

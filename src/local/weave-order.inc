@@ -172,13 +172,128 @@ template <typename Part>
 		if (x[i] != y[i]) return static_cast<int64_t>(i);
 	return -1;
 }
-void CommandProcessor::WeaveCuentaDistinto(const Weave::Registers& in) const {
+// ([weave-desconfia] ampliada) Histograma por campo+escritor y unos ejemplos con valores, por ventana de 5 s
+// (WeaveLiveLine los imprime y vacia). Solo en el camino del rechazo de registros: nada con todo bien ni con KYTY_WEAVE
+// apagado. Lo llena el hilo de la GPU; el mutex por si la linea se imprime en otro.
+namespace {
+struct WeaveDesDetalle {
+	std::mutex                                m;
+	std::unordered_map<std::string, uint64_t> histo;
+	std::vector<std::string>                  ejemplos;
+};
+WeaveDesDetalle& WeaveDes() {
+	static WeaveDesDetalle d;
+	return d;
+}
+constexpr size_t WeaveDesEjemplos = 8;
+// El escritor de un registro SH (o el mas reciente de un rango [desde, hasta)) en el hilo de la GPU, en texto.
+std::string WeaveDesEscritor(const void* cp, uint32_t desde, uint32_t hasta, uint32_t* reg) {
+	const Weave::EscritorSh* mejor = nullptr;
+	for (uint32_t o = desde; o < hasta && o < Weave::EscritorShRegs && Weave::g_escritor_sh != nullptr; ++o) {
+		const auto& e = Weave::g_escritor_sh[o];
+		if (e.tipo != Weave::Escritor::Ninguno && (mejor == nullptr || e.orden > mejor->orden)) {
+			mejor = &e;
+			if (reg != nullptr) *reg = o;
+		}
+	}
+	char t[160];
+	if (mejor == nullptr) return "sin-escritor";
+	const char* otro = mejor->cp != cp ? " (otro procesador)" : "";
+	if (mejor->tipo == Weave::Escritor::Directo)
+		std::snprintf(t, sizeof(t), "SET_SH_REG directo@0x%llx%s", static_cast<unsigned long long>(mejor->paquete), otro);
+	else
+		std::snprintf(t, sizeof(t), "tabla-Sh 0x%llx@0x%llx%s", static_cast<unsigned long long>(mejor->tabla),
+		              static_cast<unsigned long long>(mejor->paquete), otro);
+	return t;
+}
+const char* WeaveDesTipo(const void* cp, uint32_t desde, uint32_t hasta) {
+	const Weave::EscritorSh* mejor = nullptr;
+	for (uint32_t o = desde; o < hasta && o < Weave::EscritorShRegs && Weave::g_escritor_sh != nullptr; ++o) {
+		const auto& e = Weave::g_escritor_sh[o];
+		if (e.tipo != Weave::Escritor::Ninguno && (mejor == nullptr || e.orden > mejor->orden)) mejor = &e;
+	}
+	if (mejor == nullptr) return "sin-escritor";
+	if (mejor->cp != cp) return mejor->tipo == Weave::Escritor::Directo ? "directo(otro-cp)" : "tabla-Sh(otro-cp)";
+	return mejor->tipo == Weave::Escritor::Directo ? "directo" : "tabla-Sh";
+}
+void WeaveDesAnota(const std::string& clave, const char* ejemplo) {
+	auto&                       d = WeaveDes();
+	std::lock_guard<std::mutex> lock(d.m);
+	++d.histo[clave];
+	if (d.ejemplos.size() < WeaveDesEjemplos) d.ejemplos.emplace_back(ejemplo);
+}
+} // namespace
+
+// Un campo SH distinto: su registro (dword dentro del campo -> registro, en los user data), el ultimo escritor en el
+// hilo de la GPU y los valores del lector y del hilo de la GPU en el primer dword distinto.
+static void WeaveDesCampoSh(const void* cp, const char* nombre, const void* gpu, const void* lector, size_t bytes) {
+	const auto* g = static_cast<const uint32_t*>(gpu);
+	const auto* l = static_cast<const uint32_t*>(lector);
+	size_t      k = 0;
+	while (k < bytes / 4 && g[k] == l[k]) ++k;
+	const uint32_t vg = k < bytes / 4 ? g[k] : 0, vl = k < bytes / 4 ? l[k] : 0;
+	const std::string_view n {nombre};
+	// (Rango de registros SH de cada campo; en los user data, el dword k de value[] es el registro base + k.)
+	uint32_t    desde = 0, hasta = 0, base_ud = UINT32_MAX;
+	const char* reg   = "?";
+	if (n == "m_ps.ps_user_sgpr") base_ud = Pm4::SPI_SHADER_USER_DATA_PS_0, reg = "SPI_SHADER_USER_DATA_PS_";
+	else if (n == "m_cs.cs_user_sgpr") base_ud = Pm4::COMPUTE_USER_DATA_0, reg = "COMPUTE_USER_DATA_";
+	else if (n == "m_vs.gs_user_sgpr") base_ud = Pm4::SPI_SHADER_USER_DATA_GS_0, reg = "SPI_SHADER_USER_DATA_GS_";
+	else if (n == "m_vs.hs_user_sgpr") base_ud = Pm4::SPI_SHADER_USER_DATA_HS_0, reg = "SPI_SHADER_USER_DATA_HS_";
+	else if (n == "m_cs.cs_regs") desde = 0x200, hasta = Pm4::COMPUTE_USER_DATA_0, reg = "COMPUTE_* (PGM/RSRC/NUM_THREAD)";
+	else if (n == "m_ps.ps_regs") desde = 0x0, hasta = Pm4::SPI_SHADER_USER_DATA_PS_0, reg = "SPI_SHADER_*_PS";
+	else if (n == "m_vs.gs_regs") desde = 0x80, hasta = Pm4::SPI_SHADER_USER_DATA_GS_0, reg = "SPI_SHADER_*_GS";
+	else if (n == "m_vs.hs_regs") desde = 0x100, hasta = Pm4::SPI_SHADER_USER_DATA_HS_0, reg = "SPI_SHADER_*_HS";
+	else if (n == "m_vs.start_instance_user_sgpr") reg = "start-instance (lo pone el draw)";
+	char        ejemplo[512];
+	std::string clave {nombre};
+	constexpr size_t tipo_dw = offsetof(HW::UserSgprInfo, type) / 4, count_dw = offsetof(HW::UserSgprInfo, count) / 4;
+	if (base_ud != UINT32_MAX) {
+		const bool en_valor = k < HW::UserSgprInfo::SGPRS_MAX;
+		const char* parte   = en_valor ? "valor" : k < count_dw ? "tipo" : "count";
+		const uint32_t idx  = en_valor ? static_cast<uint32_t>(k) : k < count_dw ? static_cast<uint32_t>((k - tipo_dw) * 4u / sizeof(HW::UserSgprType)) : 0u;
+		const uint32_t o    = base_ud + idx;
+		const auto     esc  = WeaveDesEscritor(cp, o, o + 1, nullptr);
+		clave += std::string(" ") + parte + " | " + WeaveDesTipo(cp, o, o + 1);
+		std::snprintf(ejemplo, sizeof(ejemplo), "%s %s%u (%s, reg SH 0x%03x): lector 0x%08x gpu 0x%08x | ultimo escritor (GPU): %s",
+		              nombre, reg, idx, parte, o, vl, vg, esc.c_str());
+	} else if (hasta > desde) {
+		uint32_t   r   = 0;
+		const auto esc = WeaveDesEscritor(cp, desde, hasta, &r);
+		clave += std::string(" | ") + WeaveDesTipo(cp, desde, hasta);
+		std::snprintf(ejemplo, sizeof(ejemplo), "%s %s dword %zu: lector 0x%08x gpu 0x%08x | ultimo escritor del rango (GPU, reg SH 0x%03x): %s",
+		              nombre, reg, k, vl, vg, r, esc.c_str());
+	} else {
+		clave += " | sin-rango";
+		std::snprintf(ejemplo, sizeof(ejemplo), "%s %s dword %zu: lector 0x%08x gpu 0x%08x", nombre, reg, k, vl, vg);
+	}
+	WeaveDesAnota(clave, ejemplo);
+}
+
+void CommandProcessor::WeaveCuentaDistinto(const Weave::Registers& in, const Weave::Parcel& parcel) const {
 	using D = Weave::DesWhy;
 	Weave::Cuenta(Weave::g_des_why, D::Registros);
 	if (m_index_type_and_size != in.index_type || m_index_buffer_size != in.index_size || m_index_base_addr != in.index_base)
 		Weave::Cuenta(Weave::g_des_why, D::Indice);
-	if (m_draw_indirect_args_base_addr != in.draw_args || m_dispatch_indirect_args_base_addr != in.dispatch_args)
+	if (m_draw_indirect_args_base_addr != in.draw_args || m_dispatch_indirect_args_base_addr != in.dispatch_args) {
 		Weave::Cuenta(Weave::g_des_why, D::Args);
+		// ([weave-desconfia] args) Donde puso cada uno su ultimo SET_BASE: direccion del juego y dword dentro del envio de
+		// la parcela (fuera: otro envio o un IB). El lector lee una copia; su paquete se nombra por la direccion del juego.
+		const auto  guest = reinterpret_cast<uint64_t>(parcel.guest), end = reinterpret_cast<uint64_t>(parcel.end);
+		const auto  dw    = [&](uint64_t a) { return a >= guest && a < end ? static_cast<long long>((a - guest) / 4) : -1LL; };
+		const uint64_t lec = parcel.set_base_at, gpu = Weave::t_set_base_at;
+		char ejemplo[512];
+		std::snprintf(ejemplo, sizeof(ejemplo),
+		              "args: draw lector 0x%llx gpu 0x%llx, dispatch lector 0x%llx gpu 0x%llx | ultimo SET_BASE: lector 0x%llx "
+		              "(dw %lld del envio) gpu 0x%llx (dw %lld) | primer draw de la parcela: dw %lld (envio %llu)",
+		              static_cast<unsigned long long>(in.draw_args), static_cast<unsigned long long>(m_draw_indirect_args_base_addr),
+		              static_cast<unsigned long long>(in.dispatch_args),
+		              static_cast<unsigned long long>(m_dispatch_indirect_args_base_addr), static_cast<unsigned long long>(lec),
+		              dw(lec), static_cast<unsigned long long>(gpu), dw(gpu), dw(reinterpret_cast<uint64_t>(parcel.first)),
+		              static_cast<unsigned long long>(parcel.sequence));
+		const char* donde = lec == 0 ? "lector-sin-SET_BASE(sync)" : lec == gpu ? "mismo-SET_BASE" : dw(gpu) < 0 ? "gpu-fuera-del-envio" : "otro-SET_BASE";
+		WeaveDesAnota(std::string("args | ") + donde, ejemplo);
+	}
 	if (m_num_instances != in.num_instances) Weave::Cuenta(Weave::g_des_why, D::Instancias);
 	if (m_user_data_marker != in.marker) Weave::Cuenta(Weave::g_des_why, D::Marca);
 	if (m_predicate_skip != in.predicate_skip) Weave::Cuenta(Weave::g_des_why, D::Predicado);
@@ -186,6 +301,9 @@ void CommandProcessor::WeaveCuentaDistinto(const Weave::Registers& in) const {
 	if (!WeaveSamePart(m_sh_ctx, in.sh)) {
 		Weave::Cuenta(Weave::g_des_why, D::Sh);
 		Weave::g_des_sh_dw.store(WeavePrimerDw(m_sh_ctx, in.sh), std::memory_order_relaxed);
+		m_sh_ctx.DiffCampos(in.sh, [this](const char* nombre, const void* gpu, const void* lector, size_t bytes) {
+			WeaveDesCampoSh(this, nombre, gpu, lector, bytes);
+		});
 	}
 	if (!WeaveSamePart(m_ucfg, in.ucfg)) Weave::Cuenta(Weave::g_des_why, D::Ucfg);
 	if (!WeaveSameContext(m_ctx, in.ctx)) {
@@ -534,6 +652,26 @@ static void WeaveLiveLine() {
 	            (long long)Weave::g_des_ctx_dw.load(std::memory_order_relaxed),
 	            (long long)Weave::g_des_sh_dw.load(std::memory_order_relaxed),
 	            de[0] + de[1] != 0 ? static_cast<double>(ab[1]) / static_cast<double>(de[0] + de[1]) : 0.0);
+	{
+		// ([weave-desconfia] ampliada) Histograma campo+escritor de la ventana (mayor primero) y sus primeros ejemplos.
+		std::vector<std::pair<std::string, uint64_t>> histo;
+		std::vector<std::string>                      ejemplos;
+		{
+			auto&                       d = WeaveDes();
+			std::lock_guard<std::mutex> lock(d.m);
+			histo.assign(d.histo.begin(), d.histo.end());
+			ejemplos.swap(d.ejemplos);
+			d.histo.clear();
+		}
+		std::sort(histo.begin(), histo.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+		std::string linea = "[weave-desconfia] campo+escritor (5 s):";
+		if (histo.empty()) linea += " ninguno";
+		for (size_t i = 0; i < histo.size() && i < 16; ++i)
+			linea += " [" + histo[i].first + "] " + std::to_string(histo[i].second) + (i + 1 < histo.size() && i < 15 ? "," : "");
+		if (histo.size() > 16) linea += " ... (" + std::to_string(histo.size() - 16) + " mas)";
+		std::printf("%s\n", linea.c_str());
+		for (const auto& e: ejemplos) std::printf("[weave-desconfia] ejemplo: %s\n", e.c_str());
+	}
 	std::fflush(stdout);
 }
 
@@ -603,7 +741,7 @@ bool CommandProcessor::WeaveAt(Pm4Execution& execution) {
 	// found wrong in turn.)
 	if (!WeaveSame(parcel.start)) {
 		LiveCounters::Add(LiveCounters::WeaveParcelsRefusedRegisters);
-		WeaveCuentaDistinto(parcel.start); // ([weave-desconfia])
+		WeaveCuentaDistinto(parcel.start, parcel); // ([weave-desconfia])
 		WeaveOutOfStep();
 		Weave::PassParcel(parcel);
 		return false;

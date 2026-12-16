@@ -313,7 +313,7 @@ private:
 	void               WeaveSnapshot(Weave::Registers& out) const;
 	void               WeaveRestore(const Weave::Registers& in);
 	[[nodiscard]] bool WeaveSame(const Weave::Registers& in) const;
-	void WeaveCuentaDistinto(const Weave::Registers& in) const; // ([weave-desconfia]) [MT-WEAVE]
+	void WeaveCuentaDistinto(const Weave::Registers& in, const Weave::Parcel& parcel) const; // ([weave-desconfia]) [MT-WEAVE]
 	// A table draw's arguments as the native entries decode them from their packets and the index and indirect
 	// registers, read only: TryNativeXprDraws (a run of DRAW_INDEX_INDIRECT that differ only in the argument offset),
 	// TryNativeMultiDraw (a DRAW_INDEX_INDIRECT_MULTI of a count the packet holds) and TryNativeDirectDraw

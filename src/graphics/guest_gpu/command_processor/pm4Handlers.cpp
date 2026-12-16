@@ -25,6 +25,7 @@
 #include "local/repite-medida.h" // (repite-medida, KYTY_REPITE_MEDIDA=1)
 #include "local/redundancia.h" // (redundancia, KYTY_REDUNDANCIA)
 #include "speculation-state.h"
+#include "common/guardedCopy.h" // (GuardTable, copiado/adaptado de DevList1454/KytyPS5 weave-base) // [MT-WEAVE]
 
 #include <algorithm>
 #include <array>
@@ -114,6 +115,12 @@ constexpr uint32_t NormalizeRegisterOffset(uint32_t raw_offset) {
 // read before its first download is all zeros (an "unknown register 0" crash at startup).
 // False when a speculative translation refused it (speculation-state.h): the packet applies nothing.
 [[nodiscard]] bool SyncCommandMemory(uint64_t address, uint64_t bytes, const char* what) {
+#ifdef KYTY_LOCAL_VULKAN_RECORDING // [MT-WEAVE]
+	// Copiado/adaptado de DevList1454/KytyPS5 (weave-base, GPL-2), pm4Handlers.cpp SyncCommandMemory: nada se sincroniza
+	// fuera del hilo de la GPU. El lector y los workers del weave leen la tabla en la copia comprobada de GuardTable; la
+	// descarga de la GPU y los contadores son del hilo de la GPU. (KYTY_WEAVE apagado: OffGpuThread false, identico.)
+	if (Weave::OffGpuThread()) return true; // [MT-WEAVE]
+#endif // [MT-WEAVE]
 	LiveCounters::Add(LiveCounters::IndirectTables);
 	LiveCensus::Scope census(LiveCensus::CommandSync, 0, 0);
 	if (!Libs::LibKernel::Memory::SyncGpuCleanBacking(address, bytes)) {
@@ -127,6 +134,60 @@ constexpr uint32_t NormalizeRegisterOffset(uint32_t raw_offset) {
 	const auto* spec = Spec::Current();
 	return spec == nullptr || spec->refused == nullptr;
 }
+
+// Copiado/adaptado de DevList1454/KytyPS5 (weave-base, GPL-2), pm4Handlers.cpp GuardTable. Fuera del hilo de la GPU (el
+// lector y los workers del weave), una tabla de registros SET_*_REG_INDIRECT leida UNA vez en una copia comprobada, y
+// el manejador aplica los pares de esa copia, no la memoria del juego en vivo (que el juego o la GPU pueden reescribir
+// entre la lectura del lector y la del hilo de la GPU). La copia ya hecha por el worker para el observador
+// (t_indirect_table_copy, con su clave: paquete, tabla, pares) se toma sin copiar otra vez. La copia se comprueba como
+// tabla de su banco (`bank`: 0 contexto, 1 SH, 2 uconfig): una entrada fuera del banco = no es una tabla, no se aplica
+// nada de ella (los registros del lector quedan distintos y el hilo de la GPU lo ve al comparar). Adaptacion: este
+// emulador no tiene el WriteGuard::GuardedBacking del fork; se lee primero por la vista del backing (sin faltas, como el
+// worker en weave-reader.inc) y si no, con Common::GuardedCopy. En el hilo de la GPU y con KYTY_WEAVE apagado no hace
+// nada (identico).
+[[nodiscard]] bool GuardTable(uint32_t*& table, uint32_t pairs, uint32_t bank, const uint32_t* packet) { // [MT-WEAVE]
+#ifdef KYTY_LOCAL_VULKAN_RECORDING // [MT-WEAVE]
+	if (!Weave::OffGpuThread()) return true; // [MT-WEAVE]
+	thread_local std::vector<uint32_t> copy; // [MT-WEAVE]
+	uint32_t*                          words = nullptr; // [MT-WEAVE]
+	auto&      early = t_indirect_table_copy; // [MT-WEAVE]
+	const bool keyed = early.packet == packet && early.table == reinterpret_cast<uint64_t>(table) && early.pairs == pairs; // [MT-WEAVE]
+	if (keyed && early.shared) { // [MT-WEAVE]
+		early.packet = nullptr; // [MT-WEAVE]
+		words        = early.words.data(); // [MT-WEAVE]
+	} else { // [MT-WEAVE]
+		copy.resize(size_t {pairs} * 2u); // [MT-WEAVE]
+		words = copy.data(); // [MT-WEAVE]
+		const uint64_t address = reinterpret_cast<uint64_t>(table); // [MT-WEAVE]
+		if (!Libs::LibKernel::Memory::TryReadBackingWorker(address, words, uint64_t {pairs} * 8u) && // [MT-WEAVE]
+		    Common::GuardedCopy(words, table, uint64_t {pairs} * 8u) != 0) { // [MT-WEAVE]
+			if (Spec::Current() != nullptr) Spec::Refuse("GPU-written guest memory"); // [MT-WEAVE]
+			return false; // [MT-WEAVE]
+		} // [MT-WEAVE]
+		if (keyed) { // [MT-WEAVE]
+			early.packet = nullptr; // [MT-WEAVE]
+			if (std::memcmp(words, early.words.data(), uint64_t {pairs} * 8u) != 0) { // [MT-WEAVE]
+				DrawStateObserver::Invalidate(); // [MT-WEAVE]
+				LiveCounters::Add(LiveCounters::SpecIndirectTableChanged); // [MT-WEAVE]
+			} // [MT-WEAVE]
+		} // [MT-WEAVE]
+	} // [MT-WEAVE]
+	if (const uint32_t i = RegisterTableFirstPastBank(words, pairs, bank); i != pairs) { // [MT-WEAVE]
+		static std::atomic<uint32_t> reports {0}; // [MT-WEAVE]
+		if (reports.fetch_add(1, std::memory_order_relaxed) < 8) // [MT-WEAVE]
+			std::printf("[weave] una tabla de registros en 0x%016llx no se aplica fuera del hilo de la GPU: la entrada %u de %u " // [MT-WEAVE]
+			            "nombra el registro 0x%08x, fuera de su banco (%s)\n", // [MT-WEAVE]
+			            static_cast<unsigned long long>(reinterpret_cast<uint64_t>(table)), i, pairs, words[size_t {i} * 2u], // [MT-WEAVE]
+			            bank == 0 ? "contexto" : bank == 1 ? "sh" : "uconfig"); // [MT-WEAVE]
+		if (Spec::Current() != nullptr) Spec::Refuse("indirect register table of other data"); // [MT-WEAVE]
+		return false; // [MT-WEAVE]
+	} // [MT-WEAVE]
+	table = words; // [MT-WEAVE]
+#else // [MT-WEAVE]
+	(void)table, (void)pairs, (void)bank, (void)packet; // [MT-WEAVE]
+#endif // [MT-WEAVE]
+	return true; // [MT-WEAVE]
+} // [MT-WEAVE]
 
 // An entry of an indirect register table the emulator cannot apply: report the table once in a
 // while and skip the entry (the hardware ignores writes to unused register slots).
@@ -2099,6 +2160,14 @@ KYTY_CP_OP_PARSER(CpOpSetBase) {
 	EXIT_NOT_IMPLEMENTED(base_index != 1u);
 	EXIT_NOT_IMPLEMENTED(shader_type > 1u);
 
+#ifdef KYTY_LOCAL_VULKAN_RECORDING // [MT-WEAVE]
+	if (Weave::Active()) [[unlikely]] { // ([weave-desconfia] args) donde puso cada hilo su ultimo SET_BASE // [MT-WEAVE]
+		if (Weave::t_thread == Weave::Thread::Reader) // [MT-WEAVE]
+			Weave::t_set_base_at = Weave::t_lector_at; // [MT-WEAVE]
+		else if (Weave::t_thread == Weave::Thread::None) // [MT-WEAVE]
+			Weave::t_set_base_at = reinterpret_cast<uint64_t>(buffer - 1); // [MT-WEAVE]
+	} // [MT-WEAVE]
+#endif // [MT-WEAVE]
 	if (shader_type == 0u) {
 		cp.SetDrawIndirectArgsBaseAddress(base_addr);
 	} else {
@@ -2429,6 +2498,9 @@ KYTY_CP_OP_PARSER(CpOpIndirectCxRegs) {
 	t_ras_src = indirect_address, t_ras_kind = 2; // (sombras29: el bloque)
 	G1State::Block g1_block(0u, cp, indirect_num_dw); // (g1, KYTY_G1_PROBE / KYTY_G1_STATE; native/state-cache.inc)
 	const bool     g1_applies = SyncCommandMemory(indirect_address, uint64_t {indirect_num_dw} * 8u, "IndirectCxRegs");
+	// (Copiado/adaptado de DevList1454/KytyPS5 (weave-base, GPL-2): fuera del hilo de la GPU, los pares de la copia
+	// comprobada, GuardTable; en el hilo de la GPU y con KYTY_WEAVE apagado no cambia nada.)
+	if (g1_applies && !GuardTable(indirect_buffer, indirect_num_dw, 0u, buffer - 1)) return KYTY_PM4_LEN(cmd_id) - 1u; // [MT-WEAVE]
 	if (Repite::On() && g1_applies) // (repite-medida, KYTY_REPITE_MEDIDA=1: su contenido en la huella del trozo)
 		Repite::Table(false, indirect_buffer, indirect_num_dw, [](uint32_t o) { return NormalizeRegisterOffset(o); });
 	if (g1_block.Synced(indirect_buffer, g1_applies) || !g1_applies) return KYTY_PM4_LEN(cmd_id) - 1u;
@@ -2571,6 +2643,18 @@ KYTY_CP_OP_PARSER(CpOpIndirectShRegs) {
 	const auto indirect_address = reinterpret_cast<uint64_t>(indirect_buffer);
 	G1State::Block g1_block(1u, cp, indirect_num_dw); // (g1, KYTY_G1_PROBE / KYTY_G1_STATE; native/state-cache.inc)
 	const bool     g1_applies = SyncCommandMemory(indirect_address, uint64_t {indirect_num_dw} * 8u, "IndirectShRegs");
+	// (Copiado/adaptado de DevList1454/KytyPS5 (weave-base, GPL-2): fuera del hilo de la GPU, los pares de la copia
+	// comprobada, GuardTable; en el hilo de la GPU y con KYTY_WEAVE apagado no cambia nada.)
+	if (g1_applies && !GuardTable(indirect_buffer, indirect_num_dw, 1u, buffer - 1)) return KYTY_PM4_LEN(cmd_id) - 1u; // [MT-WEAVE]
+#ifdef KYTY_LOCAL_VULKAN_RECORDING // [MT-WEAVE]
+	if (g1_applies && Weave::DesNota()) [[unlikely]] { // ([weave-desconfia]) el ultimo escritor de cada registro SH // [MT-WEAVE]
+		for (uint32_t i = 0; i < indirect_num_dw; ++i) { // [MT-WEAVE]
+			const uint32_t o = NormalizeRegisterOffset(indirect_buffer[size_t {i} * 2u]); // [MT-WEAVE]
+			if (indirect_buffer[size_t {i} * 2u] != 0xffffffffu && o < Pm4::SH_NUM) // [MT-WEAVE]
+				Weave::NotaSh(&cp, o, 1, Weave::Escritor::TablaSh, reinterpret_cast<uint64_t>(buffer - 1), indirect_address); // [MT-WEAVE]
+		} // [MT-WEAVE]
+	} // [MT-WEAVE]
+#endif // [MT-WEAVE]
 	if (Repite::On() && g1_applies) // (repite-medida, KYTY_REPITE_MEDIDA=1: su contenido en la huella del trozo)
 		Repite::Table(true, indirect_buffer, indirect_num_dw, [](uint32_t o) { return NormalizeRegisterOffset(o); });
 	if (g1_block.Synced(indirect_buffer, g1_applies) || !g1_applies) return KYTY_PM4_LEN(cmd_id) - 1u;
@@ -2630,6 +2714,9 @@ KYTY_CP_OP_PARSER(CpOpIndirectUcRegs) {
 	const auto indirect_address = reinterpret_cast<uint64_t>(indirect_buffer);
 	G1State::Block g1_block(2u, cp, indirect_num_dw); // (g1, KYTY_G1_PROBE / KYTY_G1_STATE; native/state-cache.inc)
 	const bool     g1_applies = SyncCommandMemory(indirect_address, uint64_t {indirect_num_dw} * 8u, "IndirectUcRegs");
+	// (Copiado/adaptado de DevList1454/KytyPS5 (weave-base, GPL-2): fuera del hilo de la GPU, los pares de la copia
+	// comprobada, GuardTable; en el hilo de la GPU y con KYTY_WEAVE apagado no cambia nada.)
+	if (g1_applies && !GuardTable(indirect_buffer, indirect_num_dw, 2u, buffer - 1)) return KYTY_PM4_LEN(cmd_id) - 1u; // [MT-WEAVE]
 	if (Repite::On() && g1_applies) // (repite-medida, KYTY_REPITE_MEDIDA=1: su contenido en la huella del trozo)
 		Repite::Table(false, indirect_buffer, indirect_num_dw, [](uint32_t o) { return NormalizeRegisterOffset(o); });
 	if (g1_block.Synced(indirect_buffer, g1_applies) || !g1_applies) return KYTY_PM4_LEN(cmd_id) - 1u;
@@ -2966,6 +3053,11 @@ KYTY_CP_OP_PARSER(CpOpSetShaderReg) {
 	EXIT_NOT_IMPLEMENTED(cmd_offset >= Pm4::SH_NUM);
 
 	auto pfunc = g_hw_sh_func[cmd_offset];
+#ifdef KYTY_LOCAL_VULKAN_RECORDING // [MT-WEAVE]
+	static_assert(Pm4::SH_NUM == Weave::EscritorShRegs); // [MT-WEAVE]
+	if (Weave::DesNota()) [[unlikely]] // ([weave-desconfia]) el ultimo escritor de cada registro SH // [MT-WEAVE]
+		Weave::NotaSh(&cp, cmd_offset, KYTY_PM4_LEN(cmd_id) - 2u, Weave::Escritor::Directo, reinterpret_cast<uint64_t>(buffer - 1), 0); // [MT-WEAVE]
+#endif // [MT-WEAVE]
 
 	// (redundancia, KYTY_REDUNDANCIA=1: solo cuenta) valores ya escritos y tiempo de su manejador
 	if (Redundancia::On() && LiveCensus::g_render && Spec::Current() == nullptr) {

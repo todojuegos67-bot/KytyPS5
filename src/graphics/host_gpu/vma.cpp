@@ -574,6 +574,29 @@ bool RamLineVulkan(uint64_t* video_blocks, uint64_t* system_blocks, uint64_t* ba
 	return true;
 }
 
+// ([mem], KYTY_WEAVE=1 o KYTY_MEM_LINE=1; ram-guard.cpp, su propio hilo) VRAM de los montones locales de la GPU: uso y
+// presupuesto del proceso (con VK_EXT_memory_budget son los del driver; sin ella, VMA los estima). Solo los contadores
+// de VMA (sin recorrer bloques). False antes del asignador o despues.
+bool MemLineVram(uint64_t* usage, uint64_t* budget, bool* budget_ext); // [MT-WEAVE]
+bool MemLineVram(uint64_t* usage, uint64_t* budget, bool* budget_ext) { // [MT-WEAVE]
+	const VmaAllocator    allocator = g_report_allocator; // [MT-WEAVE]
+	const GraphicContext* context   = g_report_context; // [MT-WEAVE]
+	if (allocator == nullptr || context == nullptr) return false; // [MT-WEAVE]
+	const auto& properties = context->GetPhysicalDeviceMemoryProperties(); // [MT-WEAVE]
+	VmaBudget   budgets[VK_MAX_MEMORY_HEAPS] {}; // [MT-WEAVE]
+	vmaGetHeapBudgets(allocator, budgets); // [MT-WEAVE]
+	uint64_t used = 0, total = 0; // [MT-WEAVE]
+	for (uint32_t heap = 0; heap < properties.memoryHeapCount && heap < VK_MAX_MEMORY_HEAPS; heap++) { // [MT-WEAVE]
+		if (!(properties.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal)) continue; // [MT-WEAVE]
+		used += budgets[heap].usage; // [MT-WEAVE]
+		total += budgets[heap].budget; // [MT-WEAVE]
+	} // [MT-WEAVE]
+	*usage      = used; // [MT-WEAVE]
+	*budget     = total; // [MT-WEAVE]
+	*budget_ext = context->CanReportMemoryUsage(); // [MT-WEAVE]
+	return true; // [MT-WEAVE]
+} // [MT-WEAVE]
+
 // (gpu-ligera, 12-14) [ab-mem-gpu] VRAM en uso: el asignador del EMULADOR (no el de sombras nativas, que con
 // KYTY_SOMBRAS_PURAS=0 no existe y dejaba "VRAM en uso 0 MiB"). Mismo calculo que GetDeviceMemoryUsage (sin lastre).
 uint64_t AbMemVramBytes();

@@ -284,6 +284,7 @@ struct Parcel {
 	std::atomic<bool>       dropped {false}; // the GPU thread makes the rest; a worker stops at its next draw
 	std::atomic<int64_t>    taken_ns {0};    // when a worker took it (steady clock)
 	std::shared_ptr<Result> result;
+	uint64_t                set_base_at = 0; // ([weave-desconfia] args) el ultimo SET_BASE del lector al cortar su primer draw
 };
 
 } // namespace Weave

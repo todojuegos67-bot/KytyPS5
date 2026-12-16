@@ -61,6 +61,8 @@ size_t RangesOf(const char* const* labels, size_t label_count, uint64_t* out, si
 namespace Libs::Graphics {
 // (ram4: vma.cpp) The emulator's own Vulkan memory blocks by heap kind, and the KYTY_SIMULATE_VRAM_MB ballast, bytes.
 bool RamLineVulkan(uint64_t* video_blocks, uint64_t* system_blocks, uint64_t* ballast);
+// ([mem]: vma.cpp) VRAM local de la GPU: uso y presupuesto, y si el presupuesto es el del driver (VK_EXT_memory_budget).
+bool MemLineVram(uint64_t* usage, uint64_t* budget, bool* budget_ext); // [MT-WEAVE]
 } // namespace Libs::Graphics
 namespace LocalPlatform {
 // (ram4: local-platform.cpp) The process heaps as the last "Private breakdown" walk saw them.
@@ -1661,6 +1663,63 @@ void RamXThread() {
 	}
 }
 
+// ([mem]) Con KYTY_WEAVE (no 0) o KYTY_MEM_LINE=1: una linea "[mem]" cada 5 s en su propio hilo (nada en el hilo de la
+// GPU ni en el de render: sin coste en la medida). VRAM usada/presupuesto (VK_EXT_memory_budget si esta), RAM del proceso
+// (working set y commit privado, sin el lastre de la simulacion), y paginacion: los fallos de pagina DUROS del proceso en
+// la ventana (leidos del disco; SYSTEM_PROCESS_INFORMATION.HardFaultCount) y los totales (blandos + duros).
+bool MemLineEnabled() { // [MT-WEAVE]
+	static const bool on = [] { // [MT-WEAVE]
+		const char* w = Env("KYTY_WEAVE"); // [MT-WEAVE]
+		const char* m = Env("KYTY_MEM_LINE"); // [MT-WEAVE]
+		return (w != nullptr && w[0] != '\0' && std::strtoull(w, nullptr, 10) != 0) || (m != nullptr && m[0] == '1'); // [MT-WEAVE]
+	}(); // [MT-WEAVE]
+	return on; // [MT-WEAVE]
+} // [MT-WEAVE]
+
+void MemLineThread() { // [MT-WEAVE]
+	SetThreadDescription(GetCurrentThread(), L"Kyty.MemLine"); // [MT-WEAVE]
+	std::printf("[mem] linea cada 5 s: VRAM usada/presupuesto, RAM del proceso (working set, commit) y paginacion (fallos " // [MT-WEAVE]
+	            "duros); su propio hilo\n"); // [MT-WEAVE]
+	std::fflush(stdout); // [MT-WEAVE]
+	std::vector<uint8_t> buffer; // [MT-WEAVE]
+	uint64_t             last_hard = 0, last_faults = 0; // [MT-WEAVE]
+	bool                 first = true; // [MT-WEAVE]
+	for (;;) { // [MT-WEAVE]
+		std::this_thread::sleep_for(std::chrono::seconds(5)); // [MT-WEAVE]
+		uint64_t   vram = 0, budget = 0; // [MT-WEAVE]
+		bool       ext  = false; // [MT-WEAVE]
+		const bool have_vram = Libs::Graphics::MemLineVram(&vram, &budget, &ext); // [MT-WEAVE]
+		PROCESS_MEMORY_COUNTERS_EX pmc {}; // [MT-WEAVE]
+		pmc.cb = sizeof(pmc); // [MT-WEAVE]
+		const bool have_pmc = // [MT-WEAVE]
+		    K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc)) != 0; // [MT-WEAVE]
+		RamLineProcesses procs; // [MT-WEAVE]
+		RamLineReadProcesses(&buffer, &procs); // [MT-WEAVE]
+		const uint64_t ballast = LocalPlatform::RamBallastBytes(); // [MT-WEAVE]
+		const uint64_t ws      = have_pmc ? pmc.WorkingSetSize - std::min<uint64_t>(pmc.WorkingSetSize, ballast) : 0; // [MT-WEAVE]
+		const uint64_t commit  = have_pmc ? pmc.PrivateUsage - std::min<uint64_t>(pmc.PrivateUsage, ballast) : 0; // [MT-WEAVE]
+		const uint64_t hard    = procs.ok ? procs.own_hard_faults : 0; // [MT-WEAVE]
+		const uint64_t faults  = have_pmc ? pmc.PageFaultCount : 0; // [MT-WEAVE]
+		const uint64_t d_hard = first ? 0 : hard - std::min(hard, last_hard), d_faults = first ? 0 : faults - std::min(faults, last_faults); // [MT-WEAVE]
+		last_hard = hard, last_faults = faults; // [MT-WEAVE]
+		MEMORYSTATUSEX status {}; // [MT-WEAVE]
+		status.dwLength = sizeof(status); // [MT-WEAVE]
+		const bool have_status = GlobalMemoryStatusEx(&status) != 0; // [MT-WEAVE]
+		constexpr double mib = 1048576.0; // [MT-WEAVE]
+		std::printf("[mem] VRAM %.0f / %.0f MiB (%s) | RAM proceso: working set %.0f MiB, commit %.0f MiB | sistema: RAM libre %.0f " // [MT-WEAVE]
+		            "MiB | paginacion: %s, fallos duros %llu en 5 s (%s), fallos totales %llu\n", // [MT-WEAVE]
+		            have_vram ? static_cast<double>(vram) / mib : 0.0, have_vram ? static_cast<double>(budget) / mib : 0.0, // [MT-WEAVE]
+		            !have_vram ? "sin asignador" : ext ? "presupuesto del driver, VK_EXT_memory_budget" : "estimado por VMA, sin VK_EXT_memory_budget", // [MT-WEAVE]
+		            static_cast<double>(ws) / mib, static_cast<double>(commit) / mib, // [MT-WEAVE]
+		            have_status ? static_cast<double>(status.ullAvailPhys) / mib : 0.0, // [MT-WEAVE]
+		            first ? "primera medida" : !procs.ok ? "no se pudo leer" : d_hard != 0 ? "SI" : "no", // [MT-WEAVE]
+		            static_cast<unsigned long long>(d_hard), procs.ok ? "del proceso" : "sin dato", // [MT-WEAVE]
+		            static_cast<unsigned long long>(d_faults)); // [MT-WEAVE]
+		std::fflush(stdout); // [MT-WEAVE]
+		first = false; // [MT-WEAVE]
+	} // [MT-WEAVE]
+} // [MT-WEAVE]
+
 void RamLineThread() {
 	SetThreadDescription(GetCurrentThread(), L"Kyty.RamLine");
 	std::printf("RAM line: on (KYTY_RAM_LINE=1): a \"[ram]\" line every 10 s (system calls only: no lock of the emulator's, "
@@ -3170,6 +3229,7 @@ void Start() {
 			std::fflush(stdout);
 		}
 		if (RamLineEnabled()) std::thread(RamLineThread).detach(); // (ram2; its own switch, with the guard off too)
+		if (MemLineEnabled()) std::thread(MemLineThread).detach(); // ([mem]: KYTY_WEAVE o KYTY_MEM_LINE=1) // [MT-WEAVE]
 		if (RamXEnabled()) std::thread(RamXThread).detach(); // (ramx: KYTY_RAMX=1, read-only)
 		if (const char* v = Env("KYTY_RAM_EMU"); v != nullptr && v[0] == '1') std::thread(RamEmuThread).detach(); // (ram-emu)
 		if (const char* value = Env("KYTY_RAM_GUARD"); value != nullptr && value[0] == '0') {

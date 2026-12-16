@@ -1126,6 +1126,22 @@ public:
 		KYTY_TEJ_D(m_cs.cs_regs);
 		KYTY_TEJ_D(m_cs.cs_user_sgpr);
 	}
+	// ([weave-desconfia]) Como DiffNames, con los bytes de cada campo distinto: note(nombre, este, el otro, bytes).
+#define KYTY_WEAVE_DC(f) if (!(f == o.f)) note(#f, &f, &o.f, sizeof(f)) // [MT-WEAVE]
+	template <class F> void DiffCampos(const Shader& o, F note) const { // [MT-WEAVE]
+		KYTY_WEAVE_DC(m_vs.es_regs); // [MT-WEAVE]
+		KYTY_WEAVE_DC(m_vs.ls_regs); // [MT-WEAVE]
+		KYTY_WEAVE_DC(m_vs.hs_regs); // [MT-WEAVE]
+		KYTY_WEAVE_DC(m_vs.gs_regs); // [MT-WEAVE]
+		KYTY_WEAVE_DC(m_vs.hs_user_sgpr); // [MT-WEAVE]
+		KYTY_WEAVE_DC(m_vs.gs_user_sgpr); // [MT-WEAVE]
+		KYTY_WEAVE_DC(m_vs.start_instance_user_sgpr); // [MT-WEAVE]
+		KYTY_WEAVE_DC(m_ps.ps_regs); // [MT-WEAVE]
+		KYTY_WEAVE_DC(m_ps.ps_user_sgpr); // [MT-WEAVE]
+		KYTY_WEAVE_DC(m_cs.cs_regs); // [MT-WEAVE]
+		KYTY_WEAVE_DC(m_cs.cs_user_sgpr); // [MT-WEAVE]
+	} // [MT-WEAVE]
+#undef KYTY_WEAVE_DC // [MT-WEAVE]
 
 	// (tej F1d) Lo que leen los draws (vs/ps) frente a lo que leen los dispatches (cs).
 	[[nodiscard]] bool SameGraphics(const Shader& o) const { return m_vs == o.m_vs && m_ps == o.m_ps; }
