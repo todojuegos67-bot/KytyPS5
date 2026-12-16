@@ -4757,6 +4757,22 @@ bool BufferCache::LookupBufferMh(uint64_t vaddr, uint64_t size, MhHit& hit) {
 	return true;
 }
 
+// (int-cachet, docs §41) T, solo tras un fallo de LookupBufferMh: la primera comprobacion que falla, en el mismo orden y // [MT-EJECUTA]
+// con las mismas lecturas (sin contar en g_misses). Mt::CortesDetalle::Buf. // [MT-EJECUTA]
+uint32_t BufferCache::DiagnosticaFalloMh(uint64_t vaddr, uint64_t size) { // [MT-EJECUTA]
+	if (m_mh_index == nullptr) return 0; // [MT-EJECUTA]
+	if (vaddr == 0 || size == 0 || !GuestRange {vaddr, size}.Valid()) return 1; // [MT-EJECUTA]
+	const BcMh::ReadSection section; // [MT-EJECUTA]
+	if (!section.ok()) return 2; // [MT-EJECUTA]
+	if (ReadbackPendingMt(vaddr, size)) return 3; // [MT-EJECUTA]
+	const uint64_t packed = m_mh_index->Load(vaddr >> PageTable::kPageBits); // [MT-EJECUTA]
+	if (packed == 0) return 4; // [MT-EJECUTA]
+	Buffer* const buffer = m_slot_buffers.try_get(BufferId {BcMh::IndexOf(packed), BcMh::GenerationOf(packed)}); // [MT-EJECUTA]
+	if (buffer == nullptr || !buffer->IsInBounds(vaddr, size)) return 5; // [MT-EJECUTA]
+	uint64_t sello = 0; // [MT-EJECUTA]
+	if (!MhRangeClean(vaddr, size, sello, false)) return 6; // [MT-EJECUTA]
+	return 7; // [MT-EJECUTA]
+} // [MT-EJECUTA]
 // (mh-buffers) M: hilo de render, en orden. Igual a FindBuffer en ese punto (ver docs/MH-BUFFERS.md).
 BufferId BufferCache::MaterializeBufferMh(uint64_t vaddr, uint64_t size, const MhHit* hit) {
 	if (hit == nullptr || !hit->id) return FindBuffer(vaddr, size);

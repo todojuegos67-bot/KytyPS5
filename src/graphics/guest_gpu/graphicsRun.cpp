@@ -161,6 +161,7 @@
 #include "local/gpu-pm4.h" // (gpu-pm4, KYTY_GPU_PM4: etiquetas escritas por la GPU)
 #include "local/repite-medida.h" // (repite-medida, KYTY_REPITE_MEDIDA=1)
 #include "local/modo4-mezcla.h" // (modo4-mezcla, KYTY_MODO4_MEZCLA)
+#include "graphics/guest_gpu/mt/cortesDetalle.h" // (int-cachet) [MT-EJECUTA]
 #include "graphics/guest_gpu/mt/enganche.h" // (mt paso 3, KYTY_MT)
 #include "graphics/guest_gpu/mt/fotoEstado.h" // [MT-FOTO]
 #include "graphics/guest_gpu/mt/extractorKyty.h" // [MT-FOTO]
@@ -1651,6 +1652,14 @@ static void FotoMt3aLog() { // (hilo de render, cada 5 s) // [MT-FOTO]
 	for (uint32_t k = 1; k < static_cast<uint32_t>(Mt::Trad::Motivo::Num) && k < Mt::EntradaPm4::Medida::MaxMotivos; ++k) // [MT-FOTO]
 		if (const uint64_t c = m.motivo[k].load(std::memory_order_relaxed); c != 0) // [MT-FOTO]
 			std::printf(" [%s %llu, %.1f %%]", Mt::Trad::Nombre(static_cast<Mt::Trad::Motivo>(k)), static_cast<unsigned long long>(c), d != 0 ? 100.0 * static_cast<double>(c) / static_cast<double>(d) : 0.0); // [MT-FOTO]
+	{ // (int-cachet, docs §41) desglose de "textura sin publicar" y "fallo de bufer" por causa, y creados por T [MT-EJECUTA]
+		auto& cd = Mt::CortesDetalle::C(); // [MT-EJECUTA]
+		std::printf(" | DESGLOSE textura sin publicar:"); // [MT-EJECUTA]
+		for (uint32_t k = 0; k < Mt::CortesDetalle::TexNum; ++k) std::printf(" [%s %llu]", Mt::CortesDetalle::NombreTex(k), static_cast<unsigned long long>(cd.tex[k].load(std::memory_order_relaxed))); // [MT-EJECUTA]
+		std::printf("; fallo de bufer:"); // [MT-EJECUTA]
+		for (uint32_t k = 0; k < Mt::CortesDetalle::BufNum; ++k) std::printf(" [%s %llu]", Mt::CortesDetalle::NombreBuf(k), static_cast<unsigned long long>(cd.buf[k].load(std::memory_order_relaxed))); // [MT-EJECUTA]
+		std::printf("; creados por T %llu", static_cast<unsigned long long>(cd.creados_t.load(std::memory_order_relaxed))); // [MT-EJECUTA]
+	} // [MT-EJECUTA]
 	if (g_foto_hilo != nullptr) { // [MT-FOTO]
 		std::printf(" | GRABADAS DE VERDAD EN T %llu (%.1f %% de las medidas); no grabadas:", static_cast<unsigned long long>(m.grabadas.load(std::memory_order_relaxed)), // [MT-FOTO]
 		            d != 0 ? 100.0 * static_cast<double>(m.grabadas.load(std::memory_order_relaxed)) / static_cast<double>(d) : 0.0); // [MT-FOTO]

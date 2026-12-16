@@ -383,6 +383,9 @@ public:
 	[[nodiscard]] bool ResolveTextureDescT(const ShaderRecompiler::IR::ImageResource&   resource,
 	                                       const ShaderRecompiler::IR::DescriptorValue& value, TextureCache::ImageDesc& desc,
 	                                       uint32_t& motivo) const;
+	// (int-cachet, T, tras motivo 2) Por que el T# no esta en desc-mt: Mt::CortesDetalle::Tex. // [MT-EJECUTA]
+	[[nodiscard]] uint32_t DiagnosticaTexturaT(const ShaderRecompiler::IR::ImageResource& resource, // [MT-EJECUTA]
+	                                           const ShaderRecompiler::IR::DescriptorValue& value) const; // [MT-EJECUTA]
 	// (mt paso 5-1b punto 3, hilo de render) Peticiones de un solo uso para la draw siguiente que el extractor no ve desde
 	// los registros: NativeXprStore y NativeXprVerify (graban y comparan tras la draw: M). mt/extractorKyty.cpp corta.
 	[[nodiscard]] bool MtModosXpr() const noexcept { return m_native_xpr_store || m_native_xpr_verify.record != nullptr; }

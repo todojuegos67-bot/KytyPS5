@@ -15,6 +15,7 @@
 //     no es la primera de su segmento: descarte desde esa draw (nuevo segmento; en la primera si se hace). Hace falta
 //     preguntarlo ANTES de llamar a Find* (control "M de un acierto que escribe").
 //  3. Con un id/vista/layout distinto: descarte desde esa draw (MaterializarAciertos del orquestador).
+#include "graphics/guest_gpu/mt/cortesDetalle.h"
 #include "graphics/guest_gpu/mt/sondeo.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/gpuResourceManager.h"
@@ -55,7 +56,12 @@ struct Cache {
 	PipelineCache*            pipelines = nullptr;
 	const GpuResourceManager* resources = nullptr;
 
-	[[nodiscard]] bool Bufer(const PetBufer& p, HitB& hit) const { return buffers->LookupBufferMh(p.vaddr, p.size, hit); }
+	[[nodiscard]] bool Bufer(const PetBufer& p, HitB& hit) const {
+		if (buffers->LookupBufferMh(p.vaddr, p.size, hit)) return true;
+		const uint32_t k = buffers->DiagnosticaFalloMh(p.vaddr, p.size); // (int-cachet, docs §41: desglose del corte)
+		if (k < CortesDetalle::BufNum) CortesDetalle::C().buf[k].fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
 	[[nodiscard]] Ticket Imagen(const PetImagen& p, const TexMt::Seccion& seccion) const {
 		const uint64_t map_ep = resources->MappingEpoch(); // (antes de ResolveImageMt, como pide su contrato)
 		return textures->ResolveImageMt(p.desc, p.exact, p.may_fail, map_ep, seccion);

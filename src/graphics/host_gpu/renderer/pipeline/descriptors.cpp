@@ -1675,6 +1675,16 @@ bool RenderExecutor::ResolveTextureDescT(const ShaderRecompiler::IR::ImageResour
 	return true;
 }
 
+// (int-cachet, docs §41) T: el hueco de desc-mt del T#, con la misma carga seq_cst que ResolveTextureDescT. // [MT-EJECUTA]
+uint32_t RenderExecutor::DiagnosticaTexturaT(const ShaderRecompiler::IR::ImageResource&   resource, // [MT-EJECUTA]
+                                             const ShaderRecompiler::IR::DescriptorValue& value) const { // [MT-EJECUTA]
+	const auto* state = m_desc_mt.load(std::memory_order_seq_cst); // [MT-EJECUTA]
+	if (state == nullptr) return 0; // [MT-EJECUTA]
+	const uint64_t hash = TextureResolveHash(resource, value); // [MT-EJECUTA]
+	const auto*    e    = state->tex[DescMtState::Hueco(hash)].load(std::memory_order_seq_cst); // [MT-EJECUTA]
+	if (e == nullptr) return 1; // [MT-EJECUTA]
+	return e->value == value && e->resource == resource ? 3 : 2; // [MT-EJECUTA]
+} // [MT-EJECUTA]
 TextureBinding RenderExecutor::ResolveTextureUncached(
     const ShaderRecompiler::IR::ImageResource& resource,
     const ShaderRecompiler::IR::DescriptorValue& value) {

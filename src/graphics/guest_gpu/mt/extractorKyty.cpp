@@ -4,6 +4,7 @@
 // DepthToColorCopy, renderDraw.cpp ResolveColorTargets, pipelineCache.cpp GetGraphicsPrograms) sin sus M.
 // Nadie lo llama todavia (y no esta en el glob de CMake: graphics/guest_gpu/mt/*.cpp): con KYTY_MT=0 nada cambia.
 #include "graphics/guest_gpu/mt/extractorKyty.h"
+#include "graphics/guest_gpu/mt/cortesDetalle.h" // (int-cachet) [MT-EJECUTA]
 #include "graphics/guest_gpu/mt/especialDestinos.h"
 #include "graphics/guest_gpu/mt/flips.h"
 #include "graphics/guest_gpu/mt/grabacionKyty.h" // [MT-BINDT]
@@ -320,6 +321,8 @@ uint32_t Fuente::NumTexturas(const Programas& p, uint32_t etapa) const {
 
 bool Fuente::DescTextura(const Programas& p, uint32_t etapa, uint32_t i, DescTex& d, uint32_t& motivo) const {
 	const auto& s = Etapa(p, etapa);
+	return ex->ResolveTextureDescT(s.program->info.images[i], s.resources.images[i], d, motivo) || // [MT-EJECUTA]
+	       (motivo == 2 && (CortesDetalle::Anota(ex->DiagnosticaTexturaT(s.program->info.images[i], s.resources.images[i])), false)); // (int-cachet, §41: desglose) [MT-EJECUTA]
 	return ex->ResolveTextureDescT(s.program->info.images[i], s.resources.images[i], d, motivo);
 }
 

@@ -137,6 +137,7 @@ public:
 		uint64_t sello  = 0;
 	};
 	[[nodiscard]] bool LookupBufferMh(uint64_t vaddr, uint64_t size, MhHit& hit);
+	[[nodiscard]] uint32_t DiagnosticaFalloMh(uint64_t vaddr, uint64_t size); // (int-cachet, T, tras un fallo: Mt::CortesDetalle::Buf) [MT-EJECUTA]
 	// M (hilo de render, en la materializacion serial, en orden del juego): lo que FindBuffer(vaddr, size) daria ahora.
 	// Con un acierto de LookupBufferMh sin cambios de registro sobre el rango desde su epoca, ese mismo id (tras el drenaje
 	// de lecturas de vuelta que hace FindBuffer); si no (o hit == nullptr / miss), FindBuffer: crea y registra.
