@@ -297,6 +297,14 @@ struct FakeCmd {
 	void drawIndexed(uint32_t a, uint32_t b, uint32_t c, int32_t d, uint32_t e, const D&...) const {
 		Rec(DI, {a, b, c, static_cast<uint64_t>(static_cast<uint32_t>(d)), e});
 	}
+	template <class... D>
+	void drawIndirect(vk::Buffer b, uint64_t off, uint32_t n, uint32_t paso, const D&...) const {
+		Rec(DR, {reinterpret_cast<uint64_t>(static_cast<VkBuffer>(b)), off, n, paso, 1});
+	}
+	template <class... D>
+	void drawIndexedIndirect(vk::Buffer b, uint64_t off, uint32_t n, uint32_t paso, const D&...) const {
+		Rec(DI, {reinterpret_cast<uint64_t>(static_cast<VkBuffer>(b)), off, n, paso, 1, 1});
+	}
 	template <class... A>
 	void pipelineBarrier(const A&...) const { Rec(BAR, {}); }
 	template <class... A>
@@ -674,10 +682,20 @@ struct DrawEmitInfo {
 	bool     indexed       = false;
 	int32_t  vertex_offset = 0;
 	uint32_t first_vertex = 0, first_instance = 0;
+	// (paso 3b-2) TryGpuIndirectDraw: los argumentos los lee la GPU (renderDraw.cpp emit_draw)
+	uint64_t gpu_args = 0, args_buf = 0, args_off = 0;
+	uint32_t gpu_args_count = 0, gpu_args_stride = 0;
 };
 static void EmitDrawPrimitives(PrimitiveType prim, FakeCmd vk_buffer,
                                int buffers_num, const DrawCallInfo& draw,
                                const DrawEmitInfo& emit) {
+	if (emit.gpu_args != 0) { // (emit_draw: antes que el tipo de primitiva)
+		if (emit.indexed)
+			vk_buffer.drawIndexedIndirect(vk::Buffer(reinterpret_cast<VkBuffer>(emit.args_buf)), emit.args_off, emit.gpu_args_count, emit.gpu_args_stride);
+		else
+			vk_buffer.drawIndirect(vk::Buffer(reinterpret_cast<VkBuffer>(emit.args_buf)), emit.args_off, emit.gpu_args_count, emit.gpu_args_stride);
+		return;
+	}
 	switch (prim) {
 		case PrimitiveType::kTriList:
 			if (emit.indexed) {
@@ -914,6 +932,13 @@ struct Generador {
 			d.prim = Serial::PrimitiveType::kQuadListLegacy, d.dc.index_count = 4 * (1 + U(4));
 		} else {
 			d.dc.index_count = 1 + U(3000);
+			if (U(4) == 0) { // (indirecta con argumentos en la GPU)
+				d.em.gpu_args        = 0x10000 + U(4096) * 4;
+				d.em.args_buf        = 0x5000 + U(16);
+				d.em.args_off        = U(64) * 4;
+				d.em.gpu_args_count  = 1 + U(4);
+				d.em.gpu_args_stride = (indexada ? 20 : 16) + U(3) * 4;
+			}
 		}
 		d.dc.instance_count = 1 + U(3);
 		d.em.indexed        = indexada;
@@ -1039,6 +1064,7 @@ void SerialDraw(const Mundo& w, const DrawS& d, Serial::CommandBuffer& buffer, s
 
 // ---------------------------------------------------------------------------------- la draw para T (lo que hace T)
 using DrawT = G::DrawT<vk::DescriptorSet>;
+static bool g_control_indirecta = false; // (3b-2: control)
 void ATiempoT(const Mundo& w, const DrawS& d, DrawT& t) {
 	t.Limpia();
 	t.pase         = d.pase;
@@ -1107,6 +1133,11 @@ void ATiempoT(const Mundo& w, const DrawS& d, DrawT& t) {
 	t.em.indexada = d.em.indexed, t.em.cuenta = d.dc.index_count, t.em.instancias = d.dc.instance_count;
 	t.em.vertex_offset = d.em.vertex_offset, t.em.first_vertex = d.em.first_vertex, t.em.first_instance = d.em.first_instance;
 	t.em.buffers_num = d.buffers_num;
+	if (d.em.gpu_args != 0) {
+		t.em.indirecta = true, t.em.args_buffer = d.em.args_buf, t.em.args_off = d.em.args_off;
+		t.em.args_count = d.em.gpu_args_count, t.em.args_stride = d.em.gpu_args_stride;
+		if (g_control_indirecta) std::swap(t.em.args_count, t.em.args_stride); // (control: cuenta y paso cruzados)
+	}
 	// (I1) rol y acceso de cada uso: los de la serie (AcquireRenderTargets / CommitBindings).
 	const auto acc = [](vk::AccessFlags2 a) { return static_cast<uint64_t>(static_cast<VkAccessFlags2>(a)); };
 	for (uint32_t i = 0; i < d.pase.num_color_attachments; ++i)
@@ -1211,6 +1242,7 @@ struct Gpu {
 struct Opciones {
 	bool control_barrera = false, control_set = false, control_anillo = false, control_peligros = false,
 	     control_limpieza = false, control_pase_limpieza = false;
+	bool control_indirecta = false; // (3b-2) la emision indirecta de T con cuenta y paso cruzados
 	bool control_transita_si_cambia = false; // (I1) la union transita solo si cambia el layout (sin acceso)
 	bool control_sin_acceso         = false; // (I1) el grabador no mira rol/acceso del plan
 };
@@ -1272,6 +1304,7 @@ std::vector<std::vector<uint64_t>> Colapsa(const std::vector<RenderState>& v) {
 }
 
 Resultado Caso(uint64_t semilla, size_t n_draws, uint32_t hilos, const Opciones& op) {
+	g_control_indirecta = op.control_indirecta;
 	Resultado res;
 	std::mt19937_64 r(semilla);
 	Mundo           w;
@@ -1615,7 +1648,8 @@ int main(int argc, char** argv) {
 		const char* nombre;
 		Opciones    op;
 	};
-	const C controles[] = {{"control: barrera grabada en el secundario", {.control_barrera = true}},
+	const C controles[] = {{"control (3b-2): emision indirecta con cuenta y paso cruzados", {.control_indirecta = true}},
+	                       {"control: barrera grabada en el secundario", {.control_barrera = true}},
 	                       {"control: set de descriptores de otra draw", {.control_set = true}},
 	                       {"control: anillo compartido entre hilos", {.control_anillo = true}},
 	                       // (I1: la regla de peligros y la de rol/acceso del plan cubren lo mismo por separado; el control

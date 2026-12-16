@@ -150,7 +150,7 @@ using Plan = Extractor::Plan<Fuente>;
 [[nodiscard]] uint32_t MideDeFoto(const Registros& regs, const Modos& modos, const GraphicContext& g, const RenderExecutor& ex, // [MT-BINDT]
                                   const PipelineCache& pc, Extractor::Entrada e, uint32_t index_buffer_size, uint32_t stride, // [MT-BINDT]
                                   bool& indirecta_gpu, const SondeoKyty::Cache* sondeo = nullptr, void* hilo = nullptr, // [MT-BINDT]
-                                  uint32_t* grabado = nullptr); // (3b-2: con hilo, ademas graba la draw: GrabaUltimaDeFoto) // [MT-BINDT]
+                                  uint32_t* grabado = nullptr, uint32_t args_count = 0); // (3b-2: con hilo, ademas graba la draw; indirecta: cuantos argumentos) // [MT-BINDT]
 // [MT-BINDT] (paso 3b-1) `sondeo` no nulo: ademas el sondeo (aciertos de imagenes, buferes y pipeline sin cerrojo, como la // [MT-BINDT]
 // [MT-BINDT] traduccion de verdad): el % que de es el de draws que T podria grabar ya. El PlanLayouts es del hilo, por DCB: // [MT-BINDT]
 void MideDeFotoNuevaDcb(); // [MT-BINDT]

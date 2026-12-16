@@ -271,6 +271,12 @@ struct Emision {
 	uint32_t  first_vertex   = 0;
 	uint32_t  first_instance = 0;
 	int32_t   buffers_num    = 0; // vs_input_info.buffers_num (RectListLegacy)
+	// (paso 3b-2) Argumentos que lee la GPU (TryGpuIndirectDraw: vkCmdDraw(Indexed)Indirect, renderDraw.cpp emit_draw): el
+	// VkBuffer (crudo) y desplazamiento de los argumentos, cuantos y su paso. La barrera de lectura indirecta antes del
+	// segmento es de la M (en orden).
+	bool      indirecta   = false;
+	uint64_t  args_buffer = 0, args_off = 0;
+	uint32_t  args_count  = 0, args_stride = 0;
 };
 
 // La draw lista para grabar: TODO ya resuelto por T (extractor + sondeo + vistas/aciertos del plan).
@@ -653,7 +659,11 @@ private:
 		// (EmitDrawPrimitives; los casos que alli salen con EXIT ya cortaron en EmisionValida.)
 		switch (e.prim) {
 			case Primitiva::Normal:
-				if (e.indexada) m_cb.drawIndexed(e.cuenta, e.instancias, 0, e.vertex_offset, e.first_instance);
+				if (e.indirecta && e.indexada)
+					m_cb.drawIndexedIndirect(vk::Buffer(reinterpret_cast<VkBuffer>(e.args_buffer)), e.args_off, e.args_count, e.args_stride);
+				else if (e.indirecta)
+					m_cb.drawIndirect(vk::Buffer(reinterpret_cast<VkBuffer>(e.args_buffer)), e.args_off, e.args_count, e.args_stride);
+				else if (e.indexada) m_cb.drawIndexed(e.cuenta, e.instancias, 0, e.vertex_offset, e.first_instance);
 				else m_cb.draw(e.cuenta, e.instancias, e.first_vertex, e.first_instance);
 				break;
 			case Primitiva::RectListLegacy: m_cb.draw(4, e.instancias, e.first_vertex, e.first_instance); break;

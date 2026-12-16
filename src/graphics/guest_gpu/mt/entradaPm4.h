@@ -76,6 +76,13 @@ inline uint32_t PasoIndirecto(const uint32_t* packet) {
 	return op == 0x25 ? 20u : 16u;
 }
 
+// Cuantos argumentos indirectos: 1, o los del paquete multi; 0 si la cuenta esta en memoria (count_indirect: no se sabe).
+inline uint32_t CuentaIndirecta(const uint32_t* packet) {
+	const uint32_t op = (packet[0] >> 8u) & 0xffu;
+	if (op != 0x2c && op != 0x38) return 1;
+	return ((packet[1 + 3] >> 30u) & 1u) != 0 ? 0u : packet[1 + 4];
+}
+
 // Contadores (el hilo de la foto suma, el de render lee para el log): atomicos relajados.
 struct Medida {
 	static constexpr uint32_t MaxMotivos = 64;
