@@ -13,7 +13,11 @@ base = sys.argv[1]
 raiz = sys.argv[2] if len(sys.argv) > 2 else '.'
 marcados = ['src/graphics/guest_gpu/mt/grabacionKyty.cpp', 'src/graphics/guest_gpu/mt/grabacionKyty.h']
 nuevos = ['src/graphics/guest_gpu/mt/ejecutaFlujo.h']
-permitidos = set(marcados + nuevos + ['tests/EjecutaFlujoSim.cpp', 'tests/Ejecuta3cCheck.py', 'docs/DISENO-MULTIHILO.md'])
+permitidos = set(marcados + nuevos + ['tests/EjecutaFlujoSim.cpp', 'tests/Ejecuta3cCheck.py', 'docs/DISENO-MULTIHILO.md'] +
+                 # (int-3c) los de 3c-b: su apagado identico lo comprueba tests/EjecutaMt0Check.py
+                 ['src/graphics/guest_gpu/graphicsRun.cpp', 'src/graphics/guest_gpu/mt/ejecuta.h', 'src/graphics/guest_gpu/mt/fotoEstado.h',
+                  'src/graphics/host_gpu/renderer/render.h', 'src/graphics/host_gpu/renderer/renderDraw.cpp', 'tests/EjecutaMt0Check.py',
+                  'tests/EjecutaSegmentoSim.cpp'])
 
 
 def sin_marca(t):
@@ -53,7 +57,7 @@ for d, _, fs in os.walk(os.path.join(raiz, 'src')):
         if rel in marcados or rel in nuevos:
             continue
         t = open(p, errors='replace').read()
-        if 'EjecutaEnFlujo' in t or 'EjecutaActivo' in t or 'ejecutaFlujo.h' in t:
+        if 'EjecutaEnFlujo(' in t or 'GrabacionKyty::EjecutaActivo' in t or 'ejecutaFlujo.h' in t:  # (int-3c: graphicsRun.cpp tiene su propia EjecutaActivo estatica, de 3c-b)
             usos.append(rel)
 print('otros usos en src/:', usos or 'ninguno')
 ok = ok and not usos
