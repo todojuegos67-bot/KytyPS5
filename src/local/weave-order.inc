@@ -163,6 +163,38 @@ template <typename Part>
 	return std::memcmp(&a, &b, sizeof(HW::Context)) == 0 ? WeaveNoNan(a) : a == b;
 }
 
+// ([weave-desconfia]) Que parte del registro difiere en un rechazo de registros. Solo en el camino del fallo.
+template <typename Part>
+[[nodiscard]] static int64_t WeavePrimerDw(const Part& a, const Part& b) {
+	const auto* x = reinterpret_cast<const uint32_t*>(&a);
+	const auto* y = reinterpret_cast<const uint32_t*>(&b);
+	for (size_t i = 0; i < sizeof(Part) / 4; ++i)
+		if (x[i] != y[i]) return static_cast<int64_t>(i);
+	return -1;
+}
+void CommandProcessor::WeaveCuentaDistinto(const Weave::Registers& in) const {
+	using D = Weave::DesWhy;
+	Weave::Cuenta(Weave::g_des_why, D::Registros);
+	if (m_index_type_and_size != in.index_type || m_index_buffer_size != in.index_size || m_index_base_addr != in.index_base)
+		Weave::Cuenta(Weave::g_des_why, D::Indice);
+	if (m_draw_indirect_args_base_addr != in.draw_args || m_dispatch_indirect_args_base_addr != in.dispatch_args)
+		Weave::Cuenta(Weave::g_des_why, D::Args);
+	if (m_num_instances != in.num_instances) Weave::Cuenta(Weave::g_des_why, D::Instancias);
+	if (m_user_data_marker != in.marker) Weave::Cuenta(Weave::g_des_why, D::Marca);
+	if (m_predicate_skip != in.predicate_skip) Weave::Cuenta(Weave::g_des_why, D::Predicado);
+	if (m_context_state_pushed != in.pushed) Weave::Cuenta(Weave::g_des_why, D::Pila);
+	if (!WeaveSamePart(m_sh_ctx, in.sh)) {
+		Weave::Cuenta(Weave::g_des_why, D::Sh);
+		Weave::g_des_sh_dw.store(WeavePrimerDw(m_sh_ctx, in.sh), std::memory_order_relaxed);
+	}
+	if (!WeaveSamePart(m_ucfg, in.ucfg)) Weave::Cuenta(Weave::g_des_why, D::Ucfg);
+	if (!WeaveSameContext(m_ctx, in.ctx)) {
+		Weave::Cuenta(Weave::g_des_why, D::Ctx);
+		Weave::g_des_ctx_dw.store(WeavePrimerDw(m_ctx, in.ctx), std::memory_order_relaxed);
+	}
+	if (!WeaveSameContext(m_saved_ctx, in.saved_ctx)) Weave::Cuenta(Weave::g_des_why, D::CtxGuardado);
+}
+
 bool CommandProcessor::WeaveSame(const Weave::Registers& in) const {
 	return m_index_type_and_size == in.index_type && m_index_buffer_size == in.index_size &&
 	       m_index_base_addr == in.index_base && m_draw_indirect_args_base_addr == in.draw_args &&
@@ -489,6 +521,19 @@ static void WeaveLiveLine() {
 	            (unsigned long long)ab[0], (unsigned long long)ab[1], (unsigned long long)ab[2], (unsigned long long)ab[3],
 	            (unsigned long long)ab[4], (unsigned long long)ab[5], (unsigned long long)ab[6], (unsigned long long)ab[7],
 	            (unsigned long long)ab[8]);
+	constexpr uint32_t nde = static_cast<uint32_t>(Weave::DesWhy::Count);
+	static uint64_t    prev_de[nde] {};
+	uint64_t           de[nde] {};
+	delta(Weave::g_des_why, prev_de, nde, de);
+	std::printf("[weave-desconfia] salidas de paso: registros %llu cambio-en-abierta %llu | en registros difiere: indice %llu "
+	            "args %llu instancias %llu marca %llu predicado %llu pila %llu sh %llu ucfg %llu ctx %llu ctx-guardado %llu | "
+	            "primer dword distinto: ctx %lld sh %lld | desconfiadas por salida %.1f\n",
+	            (unsigned long long)de[0], (unsigned long long)de[1], (unsigned long long)de[2], (unsigned long long)de[3],
+	            (unsigned long long)de[4], (unsigned long long)de[5], (unsigned long long)de[6], (unsigned long long)de[7],
+	            (unsigned long long)de[8], (unsigned long long)de[9], (unsigned long long)de[10], (unsigned long long)de[11],
+	            (long long)Weave::g_des_ctx_dw.load(std::memory_order_relaxed),
+	            (long long)Weave::g_des_sh_dw.load(std::memory_order_relaxed),
+	            de[0] + de[1] != 0 ? static_cast<double>(ab[1]) / static_cast<double>(de[0] + de[1]) : 0.0);
 	std::fflush(stdout);
 }
 
@@ -558,6 +603,7 @@ bool CommandProcessor::WeaveAt(Pm4Execution& execution) {
 	// found wrong in turn.)
 	if (!WeaveSame(parcel.start)) {
 		LiveCounters::Add(LiveCounters::WeaveParcelsRefusedRegisters);
+		WeaveCuentaDistinto(parcel.start); // ([weave-desconfia])
 		WeaveOutOfStep();
 		Weave::PassParcel(parcel);
 		return false;
@@ -766,6 +812,7 @@ void CommandProcessor::WeaveClose(bool distrust) {
 	order.yield      = false;
 	order.skip_until = nullptr;
 	order.changed    = false;
+	if (distrust) Weave::Cuenta(Weave::g_des_why, Weave::DesWhy::Cambio); // ([weave-desconfia])
 	if (distrust) WeaveOutOfStep();
 }
 

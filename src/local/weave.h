@@ -255,6 +255,12 @@ inline std::atomic<uint64_t> g_set_validar {0}, g_ia_cpu_tomados {0}; // (sets s
 // solto (sin-terminar: Free/Filling; saltada: Skipped/Releasing); y los motivos callados de WeaveOpen y WeaveWalk.
 enum class AbreWhy : uint8_t { Detras, Desconfiada, SinTerminar, Saltada, Estropeada, SinDraws, SinLosa, Pipelines, SinEmpezar, Count };
 inline std::atomic<uint64_t> g_abre_why[static_cast<uint32_t>(AbreWhy::Count)] {};
+// ([weave-desconfia]) Cada salida de paso del lector (WeaveOutOfStep) por su origen, y en las de registros que parte
+// del registro del lector no es la del hilo de la GPU (varias a la vez se cuentan todas); el primer dword distinto de
+// ctx y sh, el ultimo visto. Solo en el camino del fallo: nada con todo bien ni con KYTY_WEAVE apagado.
+enum class DesWhy : uint8_t { Registros, Cambio, Indice, Args, Instancias, Marca, Predicado, Pila, Sh, Ucfg, Ctx, CtxGuardado, Count };
+inline std::atomic<uint64_t> g_des_why[static_cast<uint32_t>(DesWhy::Count)] {};
+inline std::atomic<int64_t>  g_des_ctx_dw {-1}, g_des_sh_dw {-1};
 template <class E>
 inline void Cuenta(std::atomic<uint64_t>* tabla, E e) noexcept { tabla[static_cast<uint32_t>(e)].fetch_add(1, std::memory_order_relaxed); }
 
