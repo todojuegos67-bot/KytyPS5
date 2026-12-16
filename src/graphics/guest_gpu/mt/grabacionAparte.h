@@ -231,8 +231,10 @@ private:
 // PruebaTramo + comparacion de registros, del bucle de parcelas) y, si vale, la reproduce y salta el cursor tras foto_fin.
 template <class G>
 struct ParteHecha {
-	G*          grabacion = nullptr;
-	uint32_t    foto_ini = 0, foto_fin = 0, llamadas = 0;
+	G*              grabacion = nullptr;
+	const void*     notas     = nullptr; // (efectos diferidos por llamada, p. ej. Trad1Dif::Notas; null: ninguno)
+	const uint32_t* paquete   = nullptr; // paquete ORIGINAL de la draw foto_ini (una entrada de otra DCB no casa)
+	uint32_t        foto_ini = 0, foto_fin = 0, llamadas = 0;
 	bool        (*valida)(const void* ctx) = nullptr; // (null: no validada: no se toma)
 	const void* ctx = nullptr;
 	[[nodiscard]] bool Valida() const { return valida != nullptr && valida(ctx); }

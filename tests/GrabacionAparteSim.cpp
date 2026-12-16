@@ -126,15 +126,14 @@ struct Sombra {
 };
 
 // Acciones aplicadas por la serie (en el acto con Serie; al reproducir con Worker).
-//  Adjuntos(rt, apunta): BeginRendering (+ AcquireRenderTargets). Con Worker la cuenta de la cache de texturas (sh.rt)
-//    NO se toca a mitad de parte: la apunta la ACCION de la ultima draw (apunta=1, sin orden), como su accion de turno.
+//  Adjuntos(rt): AcquireRenderTargets + BeginRendering de la draw (no hace nada si la pasada ya es esa), CADA draw: asi la
+//    ultima draw de la parte deja los adjuntos sin que la serie la recorra (el control 3 pierde la de la ultima).
 //  Dinamico(mascara): los vkCmdSet* que el worker eligio con SU sombra; la serie los graba tal cual (sin su `held`).
 struct Serie {
 	Primario& p;
 	Sombra&   sh;
-	void      Adjuntos(uint32_t rt, bool apunta, bool orden) {
-        if (orden) p.Begin(rt);
-        if (apunta) sh.rt = rt;
+	void      Adjuntos(uint32_t rt) {
+        if (sh.rt != rt) p.Begin(rt), sh.rt = rt, sh.din_valida = false;
 	}
 	void Dinamico(const Din& d, uint32_t mascara) {
 		for (uint32_t k = 0; k < 4; ++k)
@@ -150,16 +149,14 @@ struct PolWorker {
 };
 
 // EL MODELO DE TableDrawT<Pol>. `e`: Primario (Serie) o Grabacion (Worker). `sh`: su sombra. `ultima`: ultima draw de la
-// parte (la accion de sus adjuntos). Control 3: esa accion se pierde.
+// parte. Control 3: la accion de adjuntos de la ultima se pierde.
 template <class Pol, class E>
 void TableDrawModelo(const D& d, E& e, Sombra& sh, Serie* serie, bool ultima, int control) {
-	if (sh.rt != d.rt) {
-		if constexpr (Pol::worker) e.Acciona(A::Accion::Adjuntos, d.rt, 0);
-		else serie->Adjuntos(d.rt, true, true);
-		sh.rt = d.rt, sh.din_valida = false;
-	}
-	if constexpr (Pol::worker)
-		if (ultima && control != 3) e.Acciona(A::Accion::Adjuntos, d.rt, 1); // (AcquireRenderTargets de la ultima)
+	if constexpr (Pol::worker) {
+		if (!(ultima && control == 3)) e.Acciona(A::Accion::Comienza, d.rt);
+		if (sh.rt != d.rt) sh.rt = d.rt, sh.din_valida = false;
+	} else
+		serie->Adjuntos(d.rt);
 	uint32_t mascara = 0;
 	for (uint32_t k = 0; k < 4; ++k)
 		if (!sh.din_valida || sh.din.v[k] != d.din.v[k]) mascara |= 1u << k;
@@ -269,10 +266,10 @@ int main(int argc, char** argv) {
 	Primario prim;
 	Sombra   sh;
 	Serie    se {prim, sh};
-	uint64_t reproducidas = 0, ordenes = 0;
+	uint64_t reproducidas = 0, ordenes = 0, cortadas = 0;
 	auto     aplica = [&](const A::Orden<Tipos>& o) {
         switch (o.acc) {
-        case A::Accion::Adjuntos: se.Adjuntos(static_cast<uint32_t>(o.x), o.y != 0, o.y == 0); break;
+        case A::Accion::Comienza: se.Adjuntos(static_cast<uint32_t>(o.x)); break;
         case A::Accion::Dinamico: se.Dinamico(*static_cast<const Din*>(o.dato), static_cast<uint32_t>(o.x)); break;
         default: break;
         }
@@ -310,16 +307,20 @@ int main(int argc, char** argv) {
 		while (p.lista.load(std::memory_order_acquire) == 0) std::this_thread::yield();
 		if (p.hechas != 0) {
 			// (la grabo un worker que no sabia lo ligado: la referencia olvida igual; la serie no toca su sombra hasta la purga)
-			rsh.valida = false, rsh.din_valida = false, rsh.rt = ~0u;
+			rsh.valida = false, rsh.din_valida = false; // (rt no: BeginRendering de la misma pasada no hace nada)
 			if (!p.g.Toma(0, p.hechas)) {
 				std::printf("FALLO: Toma\n");
 				return 1;
 			}
-			if (p.g.Reproduce(0, p.hechas, prim, aplica, purga) != p.hechas) return std::printf("FALLO: parada\n"), 1;
+			// (nota diferida -trad1- que ya no vale en la llamada `falla`, 1 de cada 10 partes: se para ahi y la serie sigue)
+			const uint32_t falla = r() % 10 == 0 ? static_cast<uint32_t>(r() % p.hechas) : UINT32_MAX;
+			const uint32_t hechas = p.g.Reproduce(0, p.hechas, prim, aplica, purga, [&](uint32_t k) { return k != falla; });
+			if (hechas != std::min(p.hechas, falla)) return std::printf("FALLO: parada\n"), 1;
 			ordenes += p.g.Ordenes();
-			reproducidas += p.hechas;
-			for (uint32_t d = p.ini; d < p.ini + p.hechas; ++d) TableDrawModelo<PolSerie>(ds[d], ref, rsh, &rse, false, 0);
+			reproducidas += hechas;
+			for (uint32_t d = p.ini; d < p.ini + hechas; ++d) TableDrawModelo<PolSerie>(ds[d], ref, rsh, &rse, false, 0);
 			rpurga();
+			if (hechas < p.hechas) ++cortadas, p.hechas = hechas;
 		}
 		for (uint32_t d = p.ini + p.hechas; d < p.fin; ++d) {
 			TableDrawModelo<PolSerie>(ds[d], prim, sh, &se, false, 0);
@@ -342,9 +343,10 @@ int main(int argc, char** argv) {
 	uint64_t dif_gpu = prim.gpu.size() != pura.gpu.size() ? 1 : 0;
 	for (size_t k = 0; k < std::min(prim.gpu.size(), pura.gpu.size()); ++k) dif_gpu += prim.gpu[k] != pura.gpu[k];
 	std::printf("draws %llu W %u control %d: reproducidas %llu (%.1f %%) en %zu partes, %llu ordenes; primario %zu ordenes; "
-	            "diferencias orden-a-orden %llu (primera %lld), diferencias GPU por draw %llu\n",
+	            "cortadas por nota %llu; diferencias orden-a-orden %llu (primera %lld), diferencias GPU por draw %llu\n",
 	            static_cast<unsigned long long>(N), W, control, static_cast<unsigned long long>(reproducidas), 100.0 * reproducidas / N,
-	            partes.size(), static_cast<unsigned long long>(ordenes), prim.cmds.size(), static_cast<unsigned long long>(dif_ordenes),
+	            partes.size(), static_cast<unsigned long long>(ordenes), prim.cmds.size(), static_cast<unsigned long long>(cortadas),
+	            static_cast<unsigned long long>(dif_ordenes),
 	            primera == UINT64_MAX ? -1ll : static_cast<long long>(primera), static_cast<unsigned long long>(dif_gpu));
 	for (auto* p: partes) delete p;
 	const bool limpio = dif_ordenes == 0 && dif_gpu == 0;

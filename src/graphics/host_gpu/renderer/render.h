@@ -698,11 +698,13 @@ private:
 	StreamBuffer* m_weave_ring = nullptr; // [MT-WEAVE]
 	// (int-weave2-b3, docs §44) Grabacion aparte de un executor worker del weave (TableDrawT<Worker> graba en ella; nula en // [MT-WEAVE]
 	// la serie). Los tipos de handle de Vulkan de mt/grabacionAparte.h. // [MT-WEAVE]
+public: // [MT-WEAVE]
 	struct WeaveVk { // [MT-WEAVE]
 		using Pipeline = vk::Pipeline; using Layout = vk::PipelineLayout; using Set = vk::DescriptorSet; using Buffer = vk::Buffer; // [MT-WEAVE]
 		using Punto = vk::PipelineBindPoint; using Etapas = vk::ShaderStageFlags; using TipoIndice = vk::IndexType; // [MT-WEAVE]
 	}; // [MT-WEAVE]
 	using WeaveGrabacion = Mt::Aparte::Grabacion<WeaveVk>; // [MT-WEAVE]
+private: // [MT-WEAVE]
 	WeaveGrabacion* m_weave_grab = nullptr; // [MT-WEAVE]
 	Mt::Trad1Dif::Notas* m_weave_trad1   = nullptr; // [MT-WEAVE] (int-weave2-b2: las notas trad1 de la parcela en curso)
 	uint32_t             m_weave_llamada = 0;       // [MT-WEAVE]
