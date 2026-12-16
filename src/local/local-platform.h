@@ -323,4 +323,7 @@ bool ModuleOf(const void* address, uint64_t* base, char* path, size_t path_size)
 
 // How many of the `size` bytes at `address` can be read (0: not committed or not readable). Windows; elsewhere `size`.
 size_t ReadableBytes(const void* address, size_t size) noexcept;
+// (Copiado de DevList1454/KytyPS5 weave-base, GPL-2) Núcleos de la clase de rendimiento, sus CPUs lógicas y todas las CPUs permitidas.
+void CoreCounts(uint32_t& performance_cores, uint32_t& performance_logical, uint32_t& logical);
+void ReleaseRenderCore();
 } // namespace LocalPlatform

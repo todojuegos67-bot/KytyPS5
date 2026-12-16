@@ -4364,3 +4364,66 @@ void operator delete[](void* memory, size_t) noexcept { KytyDelete(memory); }
 void operator delete(void* memory, const std::nothrow_t&) noexcept { KytyDelete(memory); }
 void operator delete[](void* memory, const std::nothrow_t&) noexcept { KytyDelete(memory); }
 #endif
+
+// --- Copiado/adaptado de DevList1454/KytyPS5 (weave-base, GPL-2): CoreCounts y ReleaseRenderCore para el weave. ---
+namespace LocalPlatform {
+namespace {
+struct WeaveCore {
+	uint64_t cpus;
+	uint32_t efficiency;
+};
+std::vector<WeaveCore> WeaveMachineCores(uint64_t& allowed) {
+	std::vector<WeaveCore> cores;
+	allowed = 0;
+#if defined(_WIN32)
+	DWORD length = 0;
+	(void)GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &length);
+	std::vector<uint8_t> buffer(length);
+	if (length != 0 && GetLogicalProcessorInformationEx(
+	                       RelationProcessorCore,
+	                       reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data()), &length) != 0)
+		for (DWORD offset = 0; offset < length;) {
+			const auto* info = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data() + offset);
+			if (info->Relationship == RelationProcessorCore)
+				for (WORD group = 0; group < info->Processor.GroupCount; ++group)
+					if (const auto& mask = info->Processor.GroupMask[group]; mask.Group == 0 && mask.Mask != 0)
+						cores.push_back({static_cast<uint64_t>(mask.Mask), info->Processor.EfficiencyClass});
+			offset += info->Size;
+		}
+	DWORD_PTR process = 0, system = 0;
+	if (GetProcessAffinityMask(GetCurrentProcess(), &process, &system) != 0) {
+		allowed = static_cast<uint64_t>(process);
+	} else {
+		for (const auto& core: cores)
+			allowed |= core.cpus;
+	}
+#else
+	const uint32_t n = std::min<uint32_t>(64, std::max(1u, std::thread::hardware_concurrency()));
+	for (uint32_t c = 0; c < n; ++c) {
+		cores.push_back({uint64_t {1} << c, 0});
+		allowed |= uint64_t {1} << c;
+	}
+#endif
+	return cores;
+}
+} // namespace
+
+void CoreCounts(uint32_t& performance_cores, uint32_t& performance_logical, uint32_t& logical) {
+	uint64_t   allowed = 0;
+	const auto cores   = WeaveMachineCores(allowed);
+	uint32_t   fastest = 0;
+	for (const auto& core: cores)
+		if ((core.cpus & allowed) != 0) fastest = std::max(fastest, core.efficiency);
+	performance_cores = performance_logical = logical = 0;
+	if (cores.empty()) return;
+	for (const auto& core: cores)
+		if ((core.cpus & allowed) != 0 && core.efficiency == fastest) {
+			++performance_cores;
+			performance_logical += static_cast<uint32_t>(std::popcount(core.cpus & allowed));
+		}
+	logical = static_cast<uint32_t>(std::popcount(allowed));
+}
+
+// Nuestro fork no reserva el núcleo del render por defecto (su KeepRenderCoreAlone): nada que soltar.
+void ReleaseRenderCore() {}
+} // namespace LocalPlatform
