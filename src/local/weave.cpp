@@ -495,7 +495,7 @@ bool Predicted() {
 	// as InitializePerformanceSwitches decides.)
 	if (value("KYTY_SPECULATE", now(kyty_local_speculate_mode)) != 0) {
 		const char* named   = std::getenv("KYTY_SPECULATE_CPUS");
-		const auto  cpus    = LocalPlatform::PerformanceLogicalCpus();
+		const auto  cpus    = PerformanceCpus(); // (traslado: sin LocalPlatform::PerformanceLogicalCpus)
 		const auto  threads = value("KYTY_SPECULATE_THREADS", now(kyty_local_speculate_threads));
 		const bool  few     = (named == nullptr || *named == '\0') && cpus != 0 && cpus < 3u + threads + 2u;
 		if (!SpeculationRamGate::StandsDown() && !few) return false;

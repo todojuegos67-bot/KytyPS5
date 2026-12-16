@@ -14,6 +14,7 @@
 
 #include <array>
 #include <cstdint>
+#include <span>
 
 namespace Libs::Graphics::DrawStateObserver {
 
@@ -69,15 +70,20 @@ inline void WriteRegister(uint32_t space, uint32_t raw_offset, uint32_t value) {
 	}
 }
 
+// An indirect register table's (offset, value) pairs. (Adaptado de DevList1454/KytyPS5 weave-base, GPL-2.)
+inline void WriteIndirectPairs(uint32_t space, const uint32_t* block, uint32_t pairs) {
+	for (uint32_t i = 0; i < pairs; ++i) {
+		if (block[2 * i] == 0xffffffffu) continue;
+		WriteRegister(space, block[2 * i], block[2 * i + 1]);
+	}
+}
+
 inline void WriteIndirectBlock(uint32_t space, const uint32_t* packet) {
 	const auto* block = reinterpret_cast<const uint32_t*>((uint64_t(packet[1]) & 0xfffffffcu) |
 	                                                      (uint64_t(packet[2]) << 32u));
 	const uint32_t pairs = packet[4] & 0x3fffu;
 	if (block == nullptr) return;
-	for (uint32_t i = 0; i < pairs; ++i) {
-		if (block[2 * i] == 0xffffffffu) continue;
-		WriteRegister(space, block[2 * i], block[2 * i + 1]);
-	}
+	WriteIndirectPairs(space, block, pairs);
 }
 
 // (gancho1) Whether SH register `offset` is known to hold `value` (written in this generation with it).
@@ -102,7 +108,10 @@ inline void Invalidate() {
 }
 
 // Every packet the command processor is about to execute.
-inline void ObservePacket(uint32_t opcode, const uint32_t* packet, uint32_t packet_dw, bool predicated_skip) {
+// `table` (the weave's reader, KYTY_WEAVE=1): a SET_*_REG_INDIRECT's register table as its copy holds it; null (every
+// other caller): the table where it is. (Adaptado de DevList1454/KytyPS5 weave-base, GPL-2.)
+inline void ObservePacket(uint32_t opcode, const uint32_t* packet, uint32_t packet_dw, bool predicated_skip,
+                          const std::span<const uint32_t>* table = nullptr) {
 	auto& s = g_shadow;
 	if (predicated_skip) {
 		s.dirty       = true;
@@ -136,7 +145,13 @@ inline void ObservePacket(uint32_t opcode, const uint32_t* packet, uint32_t pack
 				s.key_changes = 7;
 				return;
 			}
-			WriteIndirectBlock(opcode == Pm4::IT_SET_CONTEXT_REG_INDIRECT ? 0u
+			if (table != nullptr)
+				WriteIndirectPairs(opcode == Pm4::IT_SET_CONTEXT_REG_INDIRECT ? 0u
+				                   : opcode == Pm4::IT_SET_SH_REG_INDIRECT    ? 1u
+				                                                              : 2u,
+				                   table->data(), static_cast<uint32_t>(table->size() / 2u));
+			else
+				WriteIndirectBlock(opcode == Pm4::IT_SET_CONTEXT_REG_INDIRECT ? 0u
 			                   : opcode == Pm4::IT_SET_SH_REG_INDIRECT    ? 1u
 			                                                              : 2u,
 			                   packet);

@@ -13,6 +13,7 @@
 #include "kytyGitVersion.h"
 #include "local-platform.h"
 #include "ram-guard.h"
+#include "local/weave-sin-mt.h"
 
 #include <charconv>
 #include <cstdio>
@@ -357,6 +358,8 @@ int main(int argc, char* argv[]) {
 	std::atexit(LocalPlatform::DrainStdout);
 	std::at_quick_exit(LocalPlatform::DrainStdout);
 #endif
+	// (traslado del weave) KYTY_WEAVE=1: nuestro MT apagado antes de que nada lea KYTY_MT* (local/weave-sin-mt.h).
+	WeaveSinMt::Aplica();
 	// (Before anything reads the switches it sets: the low-RAM profile's defaults, ram-guard.h.)
 	RamGuard::ApplyLowRamDefaults();
 	VirtualMemory::Init();

@@ -7,6 +7,7 @@
 #include "local-platform.h"
 #include "spin-gate.h"
 #include "native-resource-state.h"
+#include "weave.h"
 
 #include <array>
 #include <atomic>
@@ -173,8 +174,15 @@ inline void InitializePerformanceSwitches() {
 #endif
 	    Switch {"KYTY_SPECULATE", &kyty_local_speculate_mode, 0, 4},
 	    Switch {"KYTY_SPECULATE_THREADS", &kyty_local_speculate_threads, 1, 8},
+	    // (traslado del weave, DevList1454/KytyPS5 weave-base, GPL-2) The weave (weave.h; off unless KYTY_WEAVE=1 here):
+	    // its workers (0: as many as the performance cores spare, at most 8) and the table calls a parcel. Its start
+	    // gates are applied in GuestGpu::ThreadRun, after KYTY_PAR_RENDER.
+	    Switch {"KYTY_WEAVE", &kyty_local_weave_mode},
+	    Switch {"KYTY_WEAVE_WORKERS", &kyty_local_weave_workers, 0, 8},
+	    Switch {"KYTY_WEAVE_CALLS", &kyty_local_weave_calls, 16, 1024},
 	};
 	std::string enabled;
+	kyty_local_weave_mode.store(Weave::DefaultMode, std::memory_order_relaxed); // (KYTY_WEAVE below replaces it)
 	for (const auto& setting: switches) {
 		const auto* text = std::getenv(setting.environment);
 		if (text == nullptr) {

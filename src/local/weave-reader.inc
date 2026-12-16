@@ -589,7 +589,7 @@ void CommandProcessor::WeaveWalk(uint32_t worker, Weave::Parcel& parcel) {
 	// block's next write at the parcel's end). None while the write guard is armed (KYTY_WRITE_GUARD=1): the GPU thread
 	// reads the tables there through views of its own, and passes a spliced part's packets one by one.
 	auto& log = parcel.result->log;
-	log.on    = kyty_local_write_guard_mode.load(std::memory_order_relaxed) != 1;
+	log.on    = true; // (traslado: este emulador no tiene el KYTY_WRITE_GUARD del fork: nunca armado)
 	thread_local std::vector<uint8_t> at_last;
 	if (log.on) {
 		at_last.resize(WeaveLogBytes);
@@ -686,7 +686,7 @@ void CommandProcessor::WeaveWalk(uint32_t worker, Weave::Parcel& parcel) {
 			auto&        early         = t_indirect_table_copy;
 			early.words.resize(bytes / 4u);
 			uint32_t* const into    = early.words.data();
-			const void*     backing = table != 0 ? WriteGuard::GuardedBacking(table, bytes) : nullptr;
+			const void*     backing = table != 0 ? WeaveGuardedBacking(table, bytes) : nullptr;
 			const auto      pairs   = static_cast<uint32_t>(bytes / 8u);
 			const uint32_t  bank    = opcode == Pm4::IT_SET_CONTEXT_REG_INDIRECT ? 0u
 			                          : opcode == Pm4::IT_SET_SH_REG_INDIRECT    ? 1u
@@ -713,7 +713,7 @@ void CommandProcessor::WeaveWalk(uint32_t worker, Weave::Parcel& parcel) {
 		if (bytes != 0) {
 			thread_local std::vector<uint32_t> words;
 			words.resize(bytes / 4u);
-			const void*    backing = table != 0 ? WriteGuard::GuardedBacking(table, bytes) : nullptr;
+			const void*    backing = table != 0 ? WeaveGuardedBacking(table, bytes) : nullptr;
 			const auto     pairs   = static_cast<uint32_t>(bytes / 8u);
 			const uint32_t bank    = opcode == Pm4::IT_SET_CONTEXT_REG_INDIRECT ? 0u
 			                         : opcode == Pm4::IT_SET_SH_REG_INDIRECT    ? 1u
@@ -760,7 +760,7 @@ uint32_t CommandProcessor::WeaveDrawAt(std::span<const uint32_t> packets, const 
 	                         : header == 0xc0042700u || header == 0xc0033500u ? NativeDirectDrawArgs(packets, args)
 	                                                                          : false;
 	if (decoded) skip = args.dwords;
-	if (!decoded || (HudAnchor::OutputScale() > 0.0f && HudAnchor::OutputTarget(m_ctx))) {
+	if (!decoded) { // (traslado: sin el escalado de la interfaz del fork, HudAnchor::OutputScale, aqui siempre 0)
 		executor.WeaveHole(Weave::Miss::Packet);
 		return 0;
 	}

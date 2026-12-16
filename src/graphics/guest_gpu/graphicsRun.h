@@ -97,6 +97,7 @@ private:
 		uint64_t                  flip_request_id   = 0;
 		uint64_t                  frame_epoch       = 0;
 		uint64_t                  serial            = 0; // its place in its queue (from 1)
+		uint64_t                  scout_sequence    = 0; // (weave, GPL-2 DevList1454) queue 0's graphics submissions, numbered (scout.h)
 		uint64_t                  gseq              = 0; // (cull-prio-seg) its place among ALL queues' submissions (Enqueue)
 		bool                      seg_pick          = false; // (cull-prio-seg) taken ahead of later compute submissions
 		uint64_t                  sweep_stamp       = 0; // (ww2) PageManager::SweepStamp when it was queued (Enqueue)
@@ -155,6 +156,8 @@ private:
 	std::atomic_uint32_t                           m_pending_commands {0};
 	uint32_t                                       m_next_queue        = 0;
 	std::array<uint64_t, QueueCount>               m_serials {};
+	uint64_t                                       m_scout_sequence    = 0;     // (weave: KYTY_WEAVE=1 only)
+	bool                                           m_scout_reset       = false; // (weave: a flip preparation's reset, for the next)
 	uint64_t                                       m_gseq = 0; // (cull-prio-seg)
 	uint32_t                                       m_submission_count  = 0;
 	// Producer epoch is owned by m_submission_mutex; consumed epoch by m_queue_mutex.
