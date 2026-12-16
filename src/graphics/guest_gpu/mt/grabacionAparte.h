@@ -1,0 +1,212 @@
+#ifndef EMULATOR_SRC_GRAPHICS_GUEST_GPU_MT_GRABACIONAPARTE_H_
+#define EMULATOR_SRC_GRAPHICS_GUEST_GPU_MT_GRABACIONAPARTE_H_
+// Adaptado de DevList1454/KytyPS5 (weave-base, GPL-2). Este archivo se distribuye bajo GPL-2 como el resto del repo.
+// Origen: src/local/weave-recording.inc (Apart: llamadas numeradas de un worker en un bufer propio, Take de partes en
+// orden y Replay dentro del flujo del hilo GPU), src/local/weave-recording-api.inc (BeginApart/EndApart,
+// SpliceApartPart, ResyncAfterSecondary: tras la parte, cada estado dinamico dos veces con dos valores distintos) y
+// src/local/weave-draw.inc (la instanciacion Worker de TableDraw: graba aparte; lo que escribiria en lo compartido va
+// como sello/accion que aplica el hilo GPU en su turno, o la draw es hueco).
+//
+// (int-weave2-b3, docs §44) La GRABACION APARTE de TableDrawT<Worker>: una lista de ordenes NUESTRA (no un secundario,
+// sin vkCmdExecuteCommands). El worker graba; la serie toma partes en orden (Toma) y las reproduce dentro del primario
+// (Reproduce): bind de pipeline/set/indices, push constants y draws tal cual, y las ACCIONES (efectos diferidos: marca
+// de memoria escrita por la GPU, AcquireRenderTargets de la ultima draw de la parte, etc.) con el aplicador de la serie,
+// en su sitio del orden. Tras cada parte: purga del estado dinamico (mt/purgaDinamico.h, el arreglo de AMD) y el
+// llamador invalida las caches de emision de la serie (pipeline/indices/set ligados), como su "olvidar el estado ligado
+// una vez por parte".
+// Generico (sin tipos de Kyty): `T` da los tipos de los handles (en el emulador los de vk::; en tests/GrabacionAparteSim
+// los suyos). La reproduccion llama a `C` con la interfaz de vk::CommandBuffer que usa TableDraw.
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+namespace Libs::Graphics::Mt::Aparte {
+
+enum class Op : uint8_t {
+	Pipeline,            // bindPipeline(punto, pipeline)
+	Set,                 // bindDescriptorSets(punto, layout, 0, 1, &set, 0, nullptr)
+	Push,                // pushConstants(layout, etapas, desplazamiento, bytes, datos)
+	Indices,             // bindIndexBuffer(bufer, desplazamiento, tipo)
+	Draw,                // draw(n, inst, primero, primera_inst)
+	DrawIndexed,         // drawIndexed(n, inst, primer_indice, vertex_offset, primera_inst)
+	DrawIndirect,        // drawIndirect(bufer, desplazamiento, n, stride)
+	DrawIndexedIndirect, // drawIndexedIndirect(bufer, desplazamiento, n, stride)
+	Accion,              // efecto diferido: lo aplica la serie en su sitio (Aplicador)
+};
+
+// Acciones (lo que la serie hace en orden al reproducir; los datos son del llamador).
+enum class Accion : uint16_t {
+	MarcaGpu,     // marcar [a, a+b) escrito por la GPU (TableBlocksT<Worker>: Slot::marca)
+	Adjuntos,     // AcquireRenderTargets / BeginRendering de la draw (dato = su NativeXprDrawState)
+	Barrera,      // ShaderWriteBarrier tras una draw que escribe (EndRendering + barrera)
+	Emitido,      // la serie apunta lo que emitio la ultima draw de la parte (cache.emit / table.last_*)
+	Dinamico,     // estado dinamico de la draw (NativeXprEmitDynamic): lo graba la serie con TODO (sin su `held`)
+	Otra,
+};
+
+template <class T>
+struct Orden {
+	Op                       op   = Op::Draw;
+	Accion                   acc  = Accion::Otra;
+	uint32_t                 a    = 0, b = 0, c = 0, d = 0;
+	int32_t                  e    = 0;
+	uint32_t                 push = 0; // (Push) primera palabra en `datos`
+	uint64_t                 x = 0, y = 0;
+	const void*              dato = nullptr;
+	typename T::Pipeline     pipeline {};
+	typename T::Layout       layout {};
+	typename T::Set          set {};
+	typename T::Buffer       buffer {};
+	typename T::Punto        punto {};
+	typename T::Etapas       etapas {};
+	typename T::TipoIndice   tipo {};
+};
+
+// UNA grabacion aparte (la de un tramo de un worker). Hilo del worker: Graba*, Parte, Cierra. Hilo de render (tras el
+// acquire de `cerradas`): Toma y Reproduce. Las partes se toman en orden y sin solaparse (su Take).
+template <class T>
+class Grabacion {
+public:
+	using O = Orden<T>;
+	// --- worker ---
+	void Empieza() {
+		m_o.clear(), m_datos.clear(), m_partes.clear();
+		m_fallo = false, m_tomado = 0;
+		m_cerradas.store(0, std::memory_order_relaxed);
+	}
+	void Falla() noexcept { m_fallo = true; }
+	[[nodiscard]] bool     Fallo() const noexcept { return m_fallo; }
+	[[nodiscard]] uint32_t Ordenes() const noexcept { return static_cast<uint32_t>(m_o.size()); }
+
+	// La interfaz de vk::CommandBuffer que usa TableDraw (para escribir `rec.bindPipeline(...)` donde la serie tiene
+	// `vk_buffer.bindPipeline(...)` con los mismos argumentos).
+	void bindPipeline(typename T::Punto p, typename T::Pipeline pl) {
+		O o;
+		o.op = Op::Pipeline, o.punto = p, o.pipeline = pl;
+		Mete(o);
+	}
+	void bindDescriptorSets(typename T::Punto p, typename T::Layout l, uint32_t first, uint32_t n, const typename T::Set* s,
+	                        uint32_t ndin, const uint32_t* din) {
+		if (n != 1 || ndin != 0 || din != nullptr) return Falla(); // (TableDraw liga un set sin dinamicos)
+		O o;
+		o.op = Op::Set, o.punto = p, o.layout = l, o.a = first, o.set = *s;
+		Mete(o);
+	}
+	void pushConstants(typename T::Layout l, typename T::Etapas et, uint32_t off, uint32_t bytes, const void* datos) {
+		if ((bytes & 3u) != 0) return Falla();
+		O o;
+		o.op = Op::Push, o.layout = l, o.etapas = et, o.a = off, o.b = bytes, o.push = static_cast<uint32_t>(m_datos.size());
+		const size_t n = bytes / 4u;
+		m_datos.resize(m_datos.size() + n);
+		std::memcpy(m_datos.data() + o.push, datos, bytes);
+		Mete(o);
+	}
+	void bindIndexBuffer(typename T::Buffer bf, uint64_t off, typename T::TipoIndice t) {
+		O o;
+		o.op = Op::Indices, o.buffer = bf, o.x = off, o.tipo = t;
+		Mete(o);
+	}
+	void draw(uint32_t n, uint32_t inst, uint32_t primero, uint32_t primera_inst) {
+		O o;
+		o.op = Op::Draw, o.a = n, o.b = inst, o.c = primero, o.d = primera_inst;
+		Mete(o);
+	}
+	void drawIndexed(uint32_t n, uint32_t inst, uint32_t primer, int32_t vo, uint32_t primera_inst) {
+		O o;
+		o.op = Op::DrawIndexed, o.a = n, o.b = inst, o.c = primer, o.e = vo, o.d = primera_inst;
+		Mete(o);
+	}
+	void drawIndirect(typename T::Buffer bf, uint64_t off, uint32_t n, uint32_t stride) {
+		O o;
+		o.op = Op::DrawIndirect, o.buffer = bf, o.x = off, o.a = n, o.b = stride;
+		Mete(o);
+	}
+	void drawIndexedIndirect(typename T::Buffer bf, uint64_t off, uint32_t n, uint32_t stride) {
+		O o;
+		o.op = Op::DrawIndexedIndirect, o.buffer = bf, o.x = off, o.a = n, o.b = stride;
+		Mete(o);
+	}
+	// Efecto diferido en su sitio del orden.
+	void Acciona(Accion ac, uint64_t x = 0, uint64_t y = 0, const void* dato = nullptr) {
+		O o;
+		o.op = Op::Accion, o.acc = ac, o.x = x, o.y = y, o.dato = dato;
+		Mete(o);
+	}
+	// Fin de la llamada (draw de la tabla) numero `llamada` del tramo: las ordenes hasta aqui son suyas.
+	void Parte() { m_partes.push_back(static_cast<uint32_t>(m_o.size())); }
+	// Publica (release) las llamadas cerradas: la serie puede tomar partes que acaben en ellas. Las ordenes van en vectores
+	// que crecen: el worker publica UNA vez, al acabar de grabar el tramo (despues no escribe mas en esta grabacion).
+	void Publica() { m_cerradas.store(static_cast<uint32_t>(m_partes.size()), std::memory_order_release); }
+
+	// --- render ---
+	[[nodiscard]] uint32_t Cerradas() const noexcept { return m_cerradas.load(std::memory_order_acquire); }
+	// Las llamadas [ini, fin) como la parte siguiente: empieza donde acabo la anterior y estan publicadas.
+	[[nodiscard]] bool Toma(uint32_t ini, uint32_t fin) {
+		if (m_fallo || ini != m_tomado || ini >= fin || fin > Cerradas()) return false;
+		m_tomado = fin;
+		return true;
+	}
+	// Reproduce las ordenes de las llamadas [ini, fin) en `c` (el primario) en orden; las acciones, con `ap(orden)`.
+	// Despues: `purga(c)` (estado dinamico, mt/purgaDinamico.h). Devuelve ordenes reproducidas.
+	template <class C, class Ap, class Pu>
+	uint32_t Reproduce(uint32_t ini, uint32_t fin, C& c, Ap&& ap, Pu&& purga) const {
+		const uint32_t o0 = ini == 0 ? 0 : m_partes[ini - 1], o1 = m_partes[fin - 1];
+		for (uint32_t k = o0; k < o1; ++k) {
+			const O& o = m_o[k];
+			switch (o.op) {
+			case Op::Pipeline: c.bindPipeline(o.punto, o.pipeline); break;
+			case Op::Set: c.bindDescriptorSets(o.punto, o.layout, o.a, 1, &o.set, 0, nullptr); break;
+			case Op::Push: c.pushConstants(o.layout, o.etapas, o.a, o.b, m_datos.data() + o.push); break;
+			case Op::Indices: c.bindIndexBuffer(o.buffer, o.x, o.tipo); break;
+			case Op::Draw: c.draw(o.a, o.b, o.c, o.d); break;
+			case Op::DrawIndexed: c.drawIndexed(o.a, o.b, o.c, o.e, o.d); break;
+			case Op::DrawIndirect: c.drawIndirect(o.buffer, o.x, o.a, o.b); break;
+			case Op::DrawIndexedIndirect: c.drawIndexedIndirect(o.buffer, o.x, o.a, o.b); break;
+			case Op::Accion: ap(o); break;
+			}
+		}
+		purga(c);
+		return o1 - o0;
+	}
+	[[nodiscard]] const O& operator[](uint32_t k) const noexcept { return m_o[k]; }
+	// (simulacion: controles) acceso de escritura a las ordenes ya grabadas.
+	std::vector<O>& OrdenesMut() noexcept { return m_o; }
+
+private:
+	void Mete(const O& o) {
+		if (!m_fallo) m_o.push_back(o);
+	}
+	std::vector<O>        m_o;
+	std::vector<uint32_t> m_datos;
+	std::vector<uint32_t> m_partes; // fin (en m_o) de cada llamada
+	std::atomic<uint32_t> m_cerradas {0};
+	uint32_t              m_tomado = 0;
+	bool                  m_fallo  = false;
+};
+
+// Huecos de TableDrawT<Worker> por motivo (log [mt-weave]).
+enum Hueco : uint32_t {
+	HNinguno = 0,
+	HModo,       // modos de medida/verificacion activos (mdraw, port-r, trusted-depth, Render1, HwScene, Spec)
+	HEvalua,     // TableEvaluate/TableGather escriben el estado de la tabla compartido
+	HSet,        // el set no estaba hecho (TableSet crea/escribe la cache de sets) o hace transiciones
+	HBloques,    // TableBlocksT<Worker> dio hueco (sus motivos en TablaPol::g_huecos)
+	HIndices,    // indices o argumentos que piden ObtainBuffer/subida
+	HPipeline,   // pipeline aun no creada (la crea la serie)
+	HAdjuntos,   // la pasada de render cambia (AcquireRenderTargets/BeginRendering es de la serie: Accion)
+	HEscribe,    // la draw escribe (barrera y fin de pasada: de la serie)
+	HGrabacion,  // la grabacion fallo (orden no grabable)
+	NumHuecos
+};
+inline std::atomic<uint64_t> g_huecos[NumHuecos] {};
+inline void Nota(Hueco h) noexcept { g_huecos[h].fetch_add(1, std::memory_order_relaxed); }
+inline const char* Nombre(uint32_t h) {
+	static const char* n[] = {"ninguno", "modo de medida", "evaluacion compartida", "set", "bloques", "indices/argumentos",
+	                          "pipeline", "adjuntos", "escribe", "grabacion"};
+	return h < NumHuecos ? n[h] : "?";
+}
+
+} // namespace Libs::Graphics::Mt::Aparte
+
+#endif
