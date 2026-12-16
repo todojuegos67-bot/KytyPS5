@@ -30,6 +30,8 @@ using ParcelaK = Weave::Parcela<BytesImagen>;
 struct Entrada {
 	const HW::Shader* sh = nullptr;
 	uint32_t          paquete = 0; // su paquete en el flujo (Hecho: [paquete, paquete + 1))
+	uint64_t          ib = 0, ib_bytes = 0; // el bufer de indices que lee (Hecho: Lee sus paginas)
+	uint64_t          args = 0, args_bytes = 0; // argumentos indirectos que lee la GPU
 };
 // Al lado de cada ranura: las entradas (A) y las notas trad1 y los bloques (B2; la serie los lee tras `listos`).
 struct Lado {
@@ -50,9 +52,18 @@ uint32_t Arranca(RenderContext& r, const char* incompatible);
 // ---- El lector (A, hilo Kyty.Foto): una parcela por <= 128 draws seguidas de una DCB ----
 void LectorEmpiezaDcb(uint64_t dcb);
 // Una draw de la pasada: `sh` el estado ANTES de la draw (se copia); `foto` su indice en la DCB.
-void LectorDraw(const HW::Shader& sh, uint32_t foto);
+void LectorDraw(const HW::Shader& sh, uint32_t foto, uint64_t ib, uint64_t ib_bytes, uint64_t args, uint64_t args_bytes);
 // Corta la parcela abierta (un dispatch, el final de la DCB) y la publica a los workers.
 void LectorCorta();
+
+// ---- Punto seguro (mt/safepoint.h) ----
+// Cada worker esta en su seccion (Ebr::Entra/Sale) durante una draw; con una parada pedida deja la draw como hueco
+// (Motivo Parada). La serie, antes de una escritura ESTRUCTURAL de algo que el worker lea sin otra proteccion, llama a
+// ParaWorkers (<= 40 us; false: no salieron a tiempo -> diferir la escritura) y despues a SigueWorkers.
+// Hoy: borrar buferes -> diferido por la EBR de la cache de buferes (BcMh::ReadSection, por draw en el worker);
+// catalogo -> CatalogWrite exclusivo contra el CatalogRead del worker; cache de texturas -> el worker no la lee (hueco).
+[[nodiscard]] bool ParaWorkers() noexcept;
+void               SigueWorkers() noexcept;
 
 // ---- Para el render (C, int-weave2-b3) ----
 // Con true, cada parcela espera tambien a que el render la suelte (refs 2); con false (por defecto, sin empalme) solo
