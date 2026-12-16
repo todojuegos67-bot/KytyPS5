@@ -1254,3 +1254,17 @@ avisos de uso tras liberar del control de cierre. FotoMt0Check OK. Sintaxis clan
   (al ligar un conjunto: ids ya probados, sin crear); si domina "sucias", la subida en orden (no la creacion).
 - Validacion: FotoMt0Check 1932a3a11 y EjecutaMt0Check 01956ca22 OK; clang y -fms de graphicsRun/descriptors/bufferCache/
   extractorKyty: mismos errores que 17311ad65.
+
+### 42.1 Que paga el hilo GPU por draw empalmado (respuesta al log 080339: nuestra maquinaria 2,85-3,0 ms/fot)
+En su `weave-turn.inc` (final del turno de tramo y `RenderExecutor::WeaveSkip`): por PARTE empalmada, no por draw:
+- el cursor del procesador de comandos salta directamente a `made[end-1].packet_end` (un salto por rango);
+- registros: se aplica solo la ULTIMA escritura de cada bloque de 64 B del registro de registros (`RegisterLog`,
+  cadena `block_next`), O(bloques distintos), no O(paquetes);
+- cuentas de paquetes y draws: sumas prefijas `packets_sum`/`draws_sum`, O(1) por parte (bit 8 de TURN_CUTS);
+- olvidar el estado ligado (last_pair/variant/state/set) una vez por parte;
+- la copia de la DCB y el recorrido previo los hace el hilo lector, NUNCA el hilo GPU.
+Coste por draw en el hilo GPU: 0. Coste por parte: test por listas + acciones + splice.
+Consecuencia para nosotros: hay que eliminar del hilo de render "lanzar pasada + copiar DCB" (1,37 ms), "Paso por
+draw" (1,15-1,28 ms) y "Anota por paquete" (0,33 ms): ~2,9 ms que hoy pagamos y ellos no. Solo esto devuelve el render
+de 19,0-19,8 a ~16,5 ms; la ganancia sobre MT=0 llega cuando el worker ejecuta la ruta de tabla real (sin extractor
+que corta) y los draws empalmados pasan de 0 % a >60 %.
