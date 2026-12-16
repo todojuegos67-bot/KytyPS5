@@ -116,6 +116,8 @@ public:
 	[[nodiscard]] SegmentoKyty Cierra(uint64_t orden);
 	// T: lo tira sin ejecutar (Lane::Discard); su anillo y sus sets quedan libres.
 	void Descarta();
+	[[nodiscard]] uint64_t FallosAbre() const { return m_fallos_abre; }
+	[[nodiscard]] bool     Abierto() const { return m_abierto; }
 
 	// T: el VkBuffer nulo de los slots de vertices vacios (tomado en la M al crear el hilo).
 	[[nodiscard]] vk::Buffer BuferNulo() const noexcept { return m_nulo; }
@@ -138,6 +140,7 @@ private:
 	Grabacion::Valla*                                    m_valla_draw = nullptr;
 	vk::Buffer                                           m_nulo = nullptr;
 	bool                                                 m_abierto = false;
+	uint64_t                                             m_fallos_abre = 0; // (Abre sin secundario: fallo de Vulkan)
 };
 
 // Lo que T sabe de la draw (extractor + sondeo) para construir la DrawT.

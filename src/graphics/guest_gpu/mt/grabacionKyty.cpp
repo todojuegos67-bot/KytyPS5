@@ -102,7 +102,14 @@ Hilo::~Hilo() = default; // (los pools: con el device; el dueno espera a la GPU 
 
 void Hilo::Abre(TexMt::PlanLayouts* plan, uint64_t completado) {
 	MhSecondaries::Inheritance herencia {}; // (inside_rendering = false: el pase va dentro del secundario)
-	const vk::CommandBuffer    cb = m_lane.Begin(herencia, completado);
+	// (revision 3b-2, 3) Un fallo de Vulkan aqui no aborta: el segmento queda sin abrir y cada draw corta
+	// (GrabacionNoCubierta) hasta el siguiente Abre.
+	const vk::CommandBuffer cb = m_lane.TryBegin(herencia, completado);
+	if (!cb) {
+		m_abierto = false;
+		++m_fallos_abre;
+		return;
+	}
 	m_g.Abre(cb, plan, completado);
 	m_abierto = true;
 }
@@ -163,7 +170,7 @@ SegmentoKyty Hilo::Cierra(uint64_t orden) {
 }
 
 void Hilo::Descarta() {
-	m_g.Descarta();
+	if (m_abierto) m_g.Descarta(); // (Abre fallido: no hay segmento)
 	m_lane.Discard();
 	m_abierto = false;
 }

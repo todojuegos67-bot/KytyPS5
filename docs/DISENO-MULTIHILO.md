@@ -928,3 +928,18 @@ de linea).
   Hilo::Graba; dentro de la Seccion del sondeo (vistas/pipelines vivos). El segmento se descarta al acabar la DCB: nunca
   llega a la GPU. Indirectas: aun no (la emision indirecta del secundario es el siguiente paso). Log: GRABADAS DE VERDAD EN
   T y lo no grabado por motivo.
+
+## 31. Revision 3b-2 (16/12): arreglos del hilo Kyty.Foto con KYTY_MT_3B=2
+1. Pools y anillo del Hilo de grabacion con `new`, sin liberar (antes `static` local: se destruian antes del atexit que
+   para el hilo -> uso tras liberar / vkDestroyCommandPool tras el device).
+2. `BcMh::ReadSection` en el hilo de la foto durante toda la DCB (MideDeFoto, GrabaUltimaDeFoto, segmentos): VB/IB, V# y
+   args indirectos ya no pueden destruirse por EraseRetired mientras se usan. El render no espera: EraseRetired solo
+   difiere (g_deferred_erase), como con los traductores.
+3. `Lane::TryBegin`: un fallo de Vulkan al abrir el segmento de la foto no aborta; el segmento queda sin abrir y sus draws
+   cortan (GrabacionNoCubierta). `Lane::Begin` (resto) igual que antes.
+4. `Abre` recibe el tick completado real (MasterSemaphore::KnownGpuTick), no 0.
+5. `[mt-modos]` avisa si falta KYTY_CACHE_MT=1: sin el `mt_indice` es nulo (pipelineCache.cpp) y FindProgramMt falla
+   siempre (99,8 % "programa de shader sin publicar" en el log de 04:02).
+Pruebas: `tests/Foto3b2RevisionSim.cpp` (3 x 1 M draws: 0 usos tras destruir; controles sin seccion / seccion solo en la
+busqueda: detectados; cierre x200: 0 con new, 200/200 detectados con el static local). TSan (3 x 100 000): solo los 200
+avisos de uso tras liberar del control de cierre. FotoMt0Check OK. Sintaxis clang y -fms: mismos errores que 4d10e6e0a.

@@ -32,7 +32,20 @@ Lane::~Lane() {
 }
 
 vk::CommandBuffer Lane::Begin(const Inheritance& inheritance, uint64_t completed_tick) {
-	if (m_open != UINT32_MAX) Fail("Begin con un secundario abierto", vk::Result::eErrorUnknown);
+	const char*       what   = nullptr;
+	vk::Result        result = vk::Result::eSuccess;
+	vk::CommandBuffer cb     = TryBegin(inheritance, completed_tick, &what, &result);
+	if (!cb) Fail(what, result);
+	return cb;
+}
+
+vk::CommandBuffer Lane::TryBegin(const Inheritance& inheritance, uint64_t completed_tick, const char** what, vk::Result* why) {
+	const auto falla = [&](const char* w, vk::Result r) -> vk::CommandBuffer {
+		if (what != nullptr) *what = w;
+		if (why != nullptr) *why = r;
+		return nullptr;
+	};
+	if (m_open != UINT32_MAX) return falla("Begin con un secundario abierto", vk::Result::eErrorUnknown);
 	uint32_t found = UINT32_MAX;
 	for (uint32_t i = 0; i < m_slots.size(); i++) {
 		const auto tick = m_slots[i].tick.load(std::memory_order_acquire);
@@ -48,7 +61,7 @@ vk::CommandBuffer Lane::Begin(const Inheritance& inheritance, uint64_t completed
 		allocate.commandBufferCount = 1;
 		vk::CommandBuffer handle    = nullptr;
 		if (const auto result = m_device.allocateCommandBuffers(&allocate, &handle); result != vk::Result::eSuccess)
-			Fail("vkAllocateCommandBuffers", result);
+			return falla("vkAllocateCommandBuffers", result);
 		auto& slot  = m_slots.emplace_back();
 		slot.handle = handle;
 		found       = static_cast<uint32_t>(m_slots.size() - 1);
@@ -70,7 +83,10 @@ vk::CommandBuffer Lane::Begin(const Inheritance& inheritance, uint64_t completed
 		begin.flags                       = vk::CommandBufferUsageFlagBits::eRenderPassContinue;
 	}
 	begin.pInheritanceInfo = &inherit; // (obligatorio en un secundario, aunque este vacio)
-	if (const auto result = slot.handle.begin(&begin); result != vk::Result::eSuccess) Fail("vkBeginCommandBuffer", result);
+	if (const auto result = slot.handle.begin(&begin); result != vk::Result::eSuccess) {
+		slot.tick.store(0, std::memory_order_release); // (no empezado: libre otra vez)
+		return falla("vkBeginCommandBuffer", result);
+	}
 	m_open = found;
 	return slot.handle;
 }

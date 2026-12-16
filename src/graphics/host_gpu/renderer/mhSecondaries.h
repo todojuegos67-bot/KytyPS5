@@ -60,6 +60,9 @@ public:
 	// Empieza un secundario (reciclado si la GPU termino con uno, si no uno nuevo del pool). `completed_tick`: el
 	// ultimo tick que la GPU termino (MasterSemaphore::KnownGpuTick o equivalente). Solo un secundario abierto a la vez.
 	[[nodiscard]] vk::CommandBuffer Begin(const Inheritance& inheritance, uint64_t completed_tick);
+	// Igual que Begin pero sin abortar: fallo de Vulkan -> nulo (what/why: que fallo). Camino de medida (KYTY_MT_3B=2).
+	[[nodiscard]] vk::CommandBuffer TryBegin(const Inheritance& inheritance, uint64_t completed_tick, const char** what = nullptr,
+	                                         vk::Result* why = nullptr);
 	// Termina el abierto y lo devuelve con su orden en el juego.
 	[[nodiscard]] Recorded End(uint64_t order);
 	// Descarta el abierto sin ejecutarlo (una traduccion que se rinde): vuelve libre tal cual.
