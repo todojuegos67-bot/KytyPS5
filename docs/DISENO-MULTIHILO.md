@@ -1308,3 +1308,18 @@ comparados, ultima escritura por bloque de 64 B), `weave-reader.inc` (128 llamad
   6 700 draws, 0 ejecutadas): 0,06-0,08 ms/fot (antes 2,7-3,0). FotoMt0Check/EjecutaMt0Check OK; clang y -fms igual.
 - Pendiente: enganchar Hecho::fin / AplicaLog de mt/weaveParcela.h cuando exista el worker de la parte B (hoy el salto
   usa los segmentos de T existentes; misma semantica: ultima escritura por bloque y salto del cursor).
+## 43. (16/12, rama int-weave2-b) Parte B: la ruta de buferes de la tabla con politica Serie/Worker
+
+- `mt/tablaPolitica.h`: `Resuelve<Politica::Serie|Worker>` (decisiones de TableBlocks: memo held, memoria GPU, RingCopy,
+  bufer limpio, escritos con marca). El Worker no escribe en caches: Obtener/GPU/anillo lleno/punto seguro = hueco con
+  motivo; copia de constantes a SU anillo (16 x 1 MiB, protocolo copiaT: epocas antes y despues); marca de escritura como
+  efecto diferido aplicado por la serie al reproducir. `Valida` (serie, en orden): misma salida sin nada estructural.
+  Memo compartida: solo la serie, con Safepoint::Para. Nombres/constantes de anillo adaptados de DevList1454/KytyPS5
+  (weave.h, GPL-2). Grabacion aparte (`Grabacion<Orden>`) reproducida dentro del primario; hueco POR V#.
+- `mt/tablaParcela.h`: puente con la parte C (Weave::Constructor); 0x141 (copia lineal) = Clase::Accion.
+- NO enganchado aun en local/table-xpr.inc: TableBlocks sigue con su codigo; el paso siguiente es sustituir su bucle de
+  V# por Resuelve<Serie> con un Entorno sobre BufferCache (y comprobar que el codigo generado no cambia).
+- tests/TablaWorkerSim.cpp (hilos reales, ruido del juego concurrente, GPU con retraso): 0 diferencias en 11 x 2,4 M
+  draws (W 1/2/3). Con memoria GPU calibrada al log 071328-674 (12,6 % de draws, SIM_LEE_GPU=70): 91,8-92,1 % de los
+  buferes los resuelve el worker (84,5-85,1 % de draws enteras). Controles: 1 constante antes de la observacion (2),
+  2 anillo reutilizado antes (9 333), 4 sin validar (44) detectados; 3 memo sin punto seguro: TSan. TSan sin control: 0.

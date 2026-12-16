@@ -17,7 +17,7 @@ archivos = ['src/graphics/guest_gpu/graphicsRun.cpp', 'src/graphics/guest_gpu/mt
 
 def sin_marca(t):
     t = re.sub(r' /\*<MT-EJ\*/.*?/\*MT-EJ>\*/', '', t)
-    return '\n'.join(l for l in t.split('\n') if '[MT-EJECUTA]' not in l)
+    return '\n'.join(l for l in t.split('\n') if '[MT-EJECUTA]' not in l and '[MT-WEAVE]' not in l)
 
 
 def antes(a):
