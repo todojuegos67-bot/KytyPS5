@@ -18,7 +18,7 @@
 //   Cualquier fallo ANTES de 4: el segmento entero vuelve a la serie (el llamador desmarca sus draws: la serie las graba
 //   como siempre). Nunca a medias.
 // Despues, la serie sigue paquete a paquete: cada draw del segmento hace en SU sitio MaterializaDraw (con los registros
-// reales; no graba nada: lo probo 2, y entre dos draws de un tramo solo hay paquetes de estado: la pasada corta en
+// reales; no graba nada: lo probo 2, y entre dos draws de un SEGMENTO solo hay paquetes de estado: la pasada corta o parte en
 // cualquier otro) y los Transit de texturas de CommitBindings (anotan, sin barrera), sin GrabaDraw, y los ganchos de
 // despues de la draw (FrameGen::AfterDraw, TableStore) en su orden (ejecuta.h / MtEjecutaGanchos).
 #include <algorithm>

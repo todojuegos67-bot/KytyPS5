@@ -58,6 +58,63 @@ enum class Razon : uint8_t { Ninguna = 0, NoGrabada, Dispatch, Flip, AfterDraw, 
 	}
 }
 
+
+// (int-tramos, 16/12) Clase de un paquete entre dos draws de un tramo (ni draw ni dispatch). Solo (d) corta el tramo:
+//  (a) Neutro: no toca nada que una draw lea ni graba nada en el primario.
+//  (b) Estado: solo registros/estado del procesador; la pasada lo ejecuta (StatePassRuns) y la foto de la draw siguiente
+//      ya lo lleva (FotoMtToma: ctx, ucfg, sh, index_type_and_size, num_instances, index_base, ...).
+//  (c) Orden: la serie lo hace en SU punto (graba en el primario, escribe memoria, compara una tabla, hace la copia del
+//      gancho). T parte el SEGMENTO justo antes de la draw siguiente (Foto::parte): cada subsegmento se prevalida y
+//      ejecuta en su primera draw, que la serie alcanza DESPUES de este paquete. Igual que si un tramo nuevo empezara aqui.
+//  (d) Corte: cierra el tramo (predicacion, COND_EXEC, IB, flips, marcas de pases nativos, desconocidos).
+enum class Clase : uint8_t { Neutro = 0, Estado, Orden, Corte };
+[[nodiscard]] inline const char* NombreClase(Clase c) noexcept {
+	return c == Clase::Neutro ? "neutro" : c == Clase::Estado ? "estado" : c == Clase::Orden ? "orden (la serie lo intercala)" : "corte";
+}
+struct Nop {
+	uint32_t r        = 0;     // KYTY_PM4_R de la cabecera
+	bool     gancho   = false; // anuncio del gancho de copia lineal (DsLinearCopyHook)
+	bool     port2    = false; // marcador de Port2 (sellado: estado aplicado de un flujo; sin sellar: NOP)
+	bool     marca_ds = false; // marcas SOMB CENS / MARC / NATV de los pases nativos de Demon's Souls
+	int32_t  hu       = -1;    // NOP R_ZERO "hu" (0x6875xxxx): su id (0x777/0x778/0x781 = flip)
+};
+// Control SOLO de la simulacion: (d) tratado como (a).
+[[nodiscard]] constexpr Clase Clasifica(uint32_t opcode, const Nop& n = {}, bool control_d_como_a = false) noexcept {
+	Clase c = Clase::Corte;
+	switch (opcode) {
+		case 0x10u: // NOP
+			if (n.gancho) c = Clase::Orden;
+			else if (n.marca_ds) c = Clase::Corte;
+			else if (n.port2) c = Clase::Estado;
+			else if (n.r == 0u) c = (n.hu == 0x777 || n.hu == 0x778 || n.hu == 0x781) ? Clase::Corte : n.hu >= 0 ? Clase::Estado : Clase::Neutro;
+			else if (n.r == 0x0Bu || n.r == 0x0Cu) c = Clase::Neutro;                          // PUSH/POP_MARKER
+			else if (n.r == 0x1Au || n.r == 0x09u) c = Clase::Estado;                          // CONTEXT_STATE, DISPATCH_RESET
+			else if (n.r == 0x14u || n.r == 0x15u || n.r == 0x18u || n.r == 0x19u || n.r == 0x06u) c = Clase::Orden; // ACQUIRE/WRITE_DATA/RELEASE/DMA/WAIT_FLIP_DONE
+			else c = Clase::Corte;                                                              // R_FLIP, SUPER_RESOLUTION, otros
+			break;
+		case 0x42u: c = Clase::Neutro; break; // PFP_SYNC_ME
+		case 0x11u: case 0x12u: case 0x13u: case 0x26u: case 0x28u: case 0x2au: case 0x2fu: // SET_BASE, CLEAR_STATE, INDEX_BUFFER_SIZE, INDEX_BASE, CONTEXT_CONTROL, INDEX_TYPE, NUM_INSTANCES
+		case 0x69u: case 0x76u: case 0x79u: case 0x7au: c = Clase::Estado; break; // SET_CONTEXT/SH/UCONFIG_REG, SET_UCONFIG_REG_INDEX (VGT_INDEX_TYPE)
+		case 0x63u: case 0x64u: case 0x9fu: c = Clase::Estado; break; // registros indirectos: la pasada los aplica desde la instantanea
+		                                                               // de la tabla (Copia::Toma) y EjecutaSegmento compara TODAS las del
+		                                                               // segmento antes de ejecutarlo (Copia::IgualEntre)
+		case 0x37u: case 0x40u: case 0x50u: // WRITE_DATA, COPY_DATA, DMA_DATA
+		case 0x46u: case 0x47u: case 0x48u: case 0x49u: // EVENT_WRITE (barreras), EOP, EOS, RELEASE_MEM
+		case 0x58u: case 0x3cu: case 0x8eu: c = Clase::Orden; break; // ACQUIRE_MEM, WAIT_REG_MEM, GET_LOD_STATS
+		default: c = Clase::Corte; break; // 0x20 SET_PREDICATION, 0x22 COND_EXEC, 0x3f/0x33 IB, CE, REWIND, ...
+	}
+	if (control_d_como_a && c == Clase::Corte) c = Clase::Neutro;
+	return c;
+}
+// Indice del contador por paquete: opcode; NOP = 0x100 + R; 0x140 = marca DS/Port2; 0x141 = gancho.
+inline constexpr uint32_t NumIndices = 0x142;
+[[nodiscard]] constexpr uint32_t Indice(uint32_t opcode, const Nop& n) noexcept {
+	if (opcode != 0x10u) return opcode & 0xffu;
+	if (n.gancho) return 0x141u;
+	if (n.marca_ds || n.port2) return 0x140u;
+	return 0x100u + (n.r & 0x3fu);
+}
+
 struct Entrada {
 	bool     es_draw       = true;
 	uint32_t cabecera      = 0;     // primera palabra del paquete

@@ -17,6 +17,7 @@
 #include "graphics/guest_gpu/mt/ejecutaFlujo.h" // [MT-EJECUTA]
 #ifdef KYTY_LOCAL_VULKAN_RECORDING // [MT-EJECUTA]
 #include "local/vulkan-recording.h" // [MT-EJECUTA]
+#include "graphics/guest_gpu/mt/purgaDinamico.h" // (int-tramos: estado dinamico tras el secundario) [MT-EJECUTA]
 #endif // [MT-EJECUTA]
 
 #include <algorithm>
@@ -414,6 +415,39 @@ bool Ejecuta(CommandBuffer& primario, MhSecondaries::Pools& pools, SegmentoKyty&
 	return true;
 }
 
+namespace {
+// (int-tramos) Los vkCmdSet* de PurgaDinamico sobre el primario, con el dispatcher que toque.
+template <class D>
+struct PurgaVk {
+	vk::CommandBuffer c;
+	const D&          d;
+	void Viewport(float f) const { const vk::Viewport v {0.0f, 0.0f, 1.0f + f, 1.0f + f, 0.0f, 1.0f}; c.setViewportWithCount(1, &v, d); }
+	void Scissor(int32_t k) const { const vk::Rect2D r {{0, 0}, {1u + static_cast<uint32_t>(k), 1u + static_cast<uint32_t>(k)}}; c.setScissorWithCount(1, &r, d); }
+	void LineWidth(float w) const { c.setLineWidth(w, d); }
+	void BlendConstants(float f) const { const float b[4] {f, f, f, f}; c.setBlendConstants(b, d); }
+	void DepthTest(bool b) const { c.setDepthTestEnable(b, d); }
+	void DepthWrite(bool b) const { c.setDepthWriteEnable(b, d); }
+	void DepthCompare(uint32_t o) const { c.setDepthCompareOp(static_cast<vk::CompareOp>(o), d); }
+	void DepthBiasEnable(bool b) const { c.setDepthBiasEnable(b, d); }
+	void DepthBias(float f) const { c.setDepthBias(f, 0.0f, f, d); }
+	void StencilCompareMask(uint32_t m) const { c.setStencilCompareMask(vk::StencilFaceFlagBits::eFrontAndBack, m, d); }
+	void StencilWriteMask(uint32_t m) const { c.setStencilWriteMask(vk::StencilFaceFlagBits::eFrontAndBack, m, d); }
+	void StencilReference(uint32_t m) const { c.setStencilReference(vk::StencilFaceFlagBits::eFrontAndBack, m, d); }
+	void ColorWrite(uint32_t n, bool b) const {
+#if !defined(__APPLE__)
+		const vk::Bool32 v[8] {b, b, b, b, b, b, b, b};
+		c.setColorWriteEnableEXT(n, v, d);
+#else
+		(void)n, (void)b;
+#endif
+	}
+};
+template <class D>
+void PurgaPrimario(vk::CommandBuffer c, const D& d) {
+	PurgaVk<D> p {c, d};
+	Mt::PurgaDinamico::Purga(p, 8u);
+}
+} // namespace
 // [MT-EJECUTA inicio] (paso 3c-a, docs §31)
 bool EjecutaActivo() noexcept {
 	static const bool on = [] {
@@ -434,6 +468,7 @@ void ReplayEjecuta(std::span<const LocalVulkanRecording::Segment> segs, const vk
 	const auto& c = *static_cast<const CabEjecuta*>(segs[0].data);
 	EXIT_IF(segs[1].size != c.n * sizeof(VkCommandBuffer));
 	d.vkCmdExecuteCommands(c.primario, c.n, static_cast<const VkCommandBuffer*>(segs[1].data));
+	PurgaPrimario(vk::CommandBuffer(c.primario), d); // (int-tramos: estado dinamico indefinido tras el secundario)
 	// Tras un secundario el estado ligado del primario no vale: la reutilizacion de pipeline/estado dinamico de los
 	// paquetes de draw (StateEpoch) se corta, como tras una llamada directa que cambia estado.
 	LocalVulkanRecording::InvalidateReplayState();
@@ -450,6 +485,8 @@ void EmiteEjecuta(vk::CommandBuffer primario, std::span<const vk::CommandBuffer>
 	}
 #endif
 	primario.executeCommands(static_cast<uint32_t>(h.size()), h.data());
+	PurgaPrimario(primario, VULKAN_HPP_DEFAULT_DISPATCHER); // (int-tramos: estado dinamico indefinido tras el secundario)
+	LocalVulkanRecording::InvalidateReplayState();
 }
 
 struct FlujoKyty {

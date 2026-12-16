@@ -1202,3 +1202,25 @@ avisos de uso tras liberar del control de cierre. FotoMt0Check OK. Sintaxis clan
 - Apagado: FotoMt0Check 1932a3a11 y EjecutaMt0Check 01956ca22 OK. Corre con MT=0 solo `++m_foto_saved_gen` (un entero sin
   lectores). Sintaxis clang y -fms-compatibility: mismos errores que 8f14e1447 en graphicsRun.cpp, bufferCache.cpp,
   descriptors.cpp y textureCache.cpp.
+
+## 41. (16/12, rama int-tramos) Tramos largos: solo cortan los paquetes de clase (d); purga del estado dinamico tras el secundario
+
+- Causa (log 20261216-071328-674, 17311ad65): cortes 'paquete con efectos' 0x63 1 022 766, 0x9f 932 227, 0x64 775 863,
+  0x46 92 277, 0x3c 56 387, 0x37 39 166, 0x7a 21 368, 0x8e 242 (+ gancho de copia lineal 0,06/draw).
+- Clases (`mt/corteT.h`, `Clasifica`): (a) neutro: NOP simple, PUSH/POP_MARKER, 0x42. (b) estado: 0x11 0x12 0x13 0x26 0x28
+  0x2a 0x2f 0x69 0x76 0x79 0x7a, NOP "hu" 0/4/0xd, R_CONTEXT_STATE, R_DISPATCH_RESET, marcador Port2, y 0x63/0x64/0x9f con
+  instantanea (la pasada aplica la instantanea; EjecutaSegmento compara antes TODAS las tablas del tramo del segmento con
+  `Copia::IgualEntre`; si una cambio, el segmento vuelve entero a la serie). (c) orden: 0x37 0x40 0x50 0x46 0x47 0x48 0x49
+  0x58 0x3c 0x8e, NOP R_ACQUIRE_MEM/R_WRITE_DATA/R_RELEASE_MEM/R_DMA_DATA/R_WAIT_FLIP_DONE y el gancho de copia lineal: la
+  serie lo hace en su punto y T parte el segmento antes de la draw siguiente (`Foto::parte`): el subsegmento se prevalida y
+  ejecuta en su primera draw, despues del paquete (igual que un tramo nuevo empezando ahi). (d) corte: flips ("hu" 0x777/
+  0x778/0x781, R_FLIP, R_SUPER_RESOLUTION), marcas SOMB de los pases nativos, 0x20/0x22/0x3f/0x33 (no copiables) y lo
+  desconocido.
+- Tras cada vkCmdExecuteCommands (`grabacionKyty.cpp`, `mt/purgaDinamico.h`): cada estado dinamico se fija dos veces con
+  dos valores distintos; con un driver que se salta los vkCmdSet* iguales a su sombra del primario (AMD en Windows), sombra
+  y hardware acaban iguales y la draw siguiente de la serie fija el suyo de verdad. Mas InvalidateReplayState en la ruta
+  directa (en la de paquetes ya estaba) e InvalidateGraphicsState (ya estaba).
+- Log: CORTES REALES (d) y CORTES EVITADOS por paquete (opcode; 0x100+R NOP de Kyty; 0x140 marca; 0x141 gancho), segmentos
+  partidos; linea [mt-serie] con el coste de KYTY_MT=1 en el hilo de render por punto (muestreado 1/64).
+- Prueba: tests/TramoLargoSim.cpp (Cola con hilos, Copia, Paso, Purga reales): 12 M draws, 0 diferencias de orden/estado,
+  0 de estado dinamico; controles 1-5 detectados; TSan 0 avisos.

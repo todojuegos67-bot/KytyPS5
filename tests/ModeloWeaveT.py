@@ -28,7 +28,10 @@ def ganancia(f, L, cd, cs, cg):
 f_max = 1 - (CORTES['memoria escrita por la GPU'] + CORTES['resto']) / 100  # T resuelve y crea texturas y buferes
 print(f'draws/fot {DRAWS}, tramo medio {TRAMO:.2f} draws, ruta normal {NORMAL_US/1000:.2f} ms/fot (techo de la tarea 3)')
 print(f'% de draws en T posible con las tareas 1+2: {100*f_max:.1f} % (hoy 1,1 %)')
-for L in (TRAMO, 6, 12):
+# (int-tramos, docs §41) con 0x63/0x64/0x9f/0x7a sin cortar y los de orden partiendo el segmento: Monte Carlo con las
+# frecuencias por draw del log 20261216-071328-674 (dispatch 0,090; orden+gancho 0,132): 10,9 draws/tramo, 4,46 draws/segmento
+L_INT_TRAMOS = 4.46
+for L in (TRAMO, L_INT_TRAMOS, 6, 12):
     g = [ganancia(f_max, L, *p) for p in itertools.product(C_DRAW, C_SALTO, C_SEG)]
     print(f'L = {L:5.2f} draws/segmento: ganancia neta min {min(g):+.2f} ms, max {max(g):+.2f} ms (MT=1 = {RENDER_MT0 - max(g):.2f} .. {RENDER_MT0 - min(g):.2f} ms)')
 # L minimo para +2 ms

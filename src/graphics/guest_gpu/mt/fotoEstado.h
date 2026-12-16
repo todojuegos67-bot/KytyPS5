@@ -97,6 +97,7 @@ struct Foto {
 	uint32_t        bindt_motivo = 0; // (KYTY_MT_BINDT=2, draws) ExtractorKyty::BindingsDeFoto en el hilo de la foto
 	uint64_t        bindt_hash   = 0;
 	bool            bindt        = false;
+	bool            parte        = false; // (int-tramos) un paquete de clase Orden entre la draw anterior del tramo y esta: T parte el segmento aqui // [MT-EJECUTA]
 	bool            grabada      = false; // (3b-2/3c-1) T la grabo en el secundario del segmento de la DCB
 	uint64_t        seg          = 0;     // (3c-b) con grabada: el orden del segmento de T (Hilo::Cierra) [MT-EJECUTA]
 	uint32_t        datos        = UINT32_MAX; // (hito 1) con grabada: indice de sus datos propios (ExtractorKyty::Datos) [MT-EJECUTA]

@@ -268,6 +268,18 @@ struct Copia {
 		if (d != x.dir || uint64_t {en_orig[4] & 0x3fffu} * 8u != x.bytes) return false;
 		return std::memcmp(reinterpret_cast<const void*>(x.dir), tablas.data() + x.desde, x.bytes) == 0;
 	}
+	// (int-tramos) Todas las tablas fotografiadas cuyo paquete esta en (desde, hasta) (direcciones de la DCB original) siguen
+	// iguales. EjecutaSegmento lo pide ANTES de ejecutar un segmento que abarca tablas (clase Estado: no parten el segmento):
+	// lo que la serie compararia al llegar a cada tabla se compara ya, y si algo cambio el segmento entero vuelve a la serie.
+	[[nodiscard]] bool IgualEntre(const uint32_t* desde, const uint32_t* hasta, bool control_sin_comparar = false) const noexcept {
+		if (!ok || orig == nullptr || inst.empty() || hasta <= desde) return true;
+		const size_t a = desde < orig ? 0 : static_cast<size_t>(desde - orig);
+		size_t       lo = 0, hi = inst.size();
+		while (lo < hi) { const size_t m = (lo + hi) / 2; if (inst[m].at <= a) lo = m + 1; else hi = m; }
+		for (; lo < inst.size() && orig + inst[lo].at < hasta; ++lo)
+			if (!Igual(orig + inst[lo].at, control_sin_comparar)) return false;
+		return true;
+	}
 	bool Toma(const uint32_t* cmds, size_t n, Opaco opaco = nullptr, Tabla tabla = nullptr) {
 		ok = false, orig = cmds, rechazo = 0;
 		inst.clear(), tablas.clear();
