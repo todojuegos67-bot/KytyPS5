@@ -66,7 +66,12 @@ struct Opc {
 	bool tabla_plana = false;
 	bool con_vista = false;   // (control, log 20261216-011931: comparar la vista que pone la M)
 	bool sin_nativo = false;
-	bool sin_subida = false;  // (control, log 20261216-015835: componer V# de lectura <= 16 KiB)  // (control, log 20261216-011931: componer V# que la serie toma de MallaNativa/FrameNativo2)
+	bool sin_subida = false;
+	bool m_ignora_sucio = false;     // (control d5: la M no mira si esta sucio: siempre la cache)
+	bool anillo_sin_avance = false;  // (control d5: la reserva no avanza: huecos solapados)
+	bool lleno_ignorado = false;     // (control d5: sin sitio y se da igual un hueco fuera del anillo)
+	bool reutiliza_sin_esperar = false; // (control d5, hilos: el anillo vuelve al principio sin esperar a la M)
+	uint64_t cap_anillo = uint64_t {1} << 20u;  // (control, log 20261216-015835: componer V# de lectura <= 16 KiB)  // (control, log 20261216-011931: componer V# que la serie toma de MallaNativa/FrameNativo2)
 };
 
 // Lo publicado por la serie (cualquier hilo lo lee). Una entrada de 64 bits: atomica (o plana en el control de TSan).
@@ -128,7 +133,7 @@ struct Serie {
 		p.con_vista = o.con_vista;
 		for (const auto v: d.smp) p.samplers.push_back(Sampler(v, p.images));
 		p.shader_data = d.ud;
-		p.shader_data.resize(d.ud.size() + 1 + d.buf.size());
+		p.shader_data.resize(d.ud.size() + 2 + d.buf.size()); // (desplazamientos: (nb+3)/4 = 2 palabras para nb <= 8)
 		const size_t mo = d.ud.size();
 		for (size_t i = 0; i < d.buf.size(); ++i) {
 			const uint64_t a = d.buf[i];
@@ -140,16 +145,18 @@ struct Serie {
 		}
 		for (size_t i = 0; i < d.buf.size(); ++i) {
 			const auto&    s    = p.buffer_sources[i];
-			const uint32_t desp = static_cast<uint32_t>(s.address % 64u);
-			if (s.address != 0 && s.size <= 0x4000u && d.sucio[i]) // (ObtainBuffer: copia al bufer de subida de shaders)
-				p.buffers.push_back(Vista {0x5b0000000ull, (subida += 0x3100u), s.size + desp});
-			else if (Nativa(s.address) && !d.fmt[i]) // (ObtainBuffer: MallaNativa::Lookup / FrameNativo2Obtain, su VkBuffer propio)
+			uint32_t desp = static_cast<uint32_t>(s.address % 64u);
+			// (ObtainBuffer, en su orden: MallaNativa::Lookup / FrameNativo2Obtain (sin formato), luego la copia de un rango
+			// pequeno sucio al bufer de subida de shaders: desplazamiento alineado, ajuste 0)
+			if (Nativa(s.address) && !d.fmt[i])
 				p.buffers.push_back(Vista {0xabc000000ull + s.address / 4096u, s.address % 4096u - desp, s.size + desp});
+			else if (s.address != 0 && s.size <= 0x4000u && d.sucio[i])
+				desp = 0, p.buffers.push_back(Vista {0x5b0000000ull, (subida += 0x3100u), s.size});
 			else
 				p.buffers.push_back(s.address == 0 ? Vista {1, 0, 16} : Vista {uint64_t {s.id} * 1000u, s.address - desp, s.size + desp});
 			p.shader_data[mo + i / 4u] |= desp << ((i % 4u) * 8u);
 		}
-		for (size_t i = 0; i < d.buf.size(); ++i) p.shader_data[mo + 1 + i] = static_cast<uint32_t>(d.buf[i] * 3u);
+		for (size_t i = 0; i < d.buf.size(); ++i) p.shader_data[mo + 2 + i] = static_cast<uint32_t>(d.buf[i] * 3u);
 		for (auto& im: p.images) im.vista = im.id * 7u + 1u; // (RebindImages/AcquireImages: FindTexture crea la vista, M)
 		return p;
 	}
@@ -160,6 +167,21 @@ struct FuenteT {
 	const Draw& d;
 	Tabla&      t;
 	const Opc&  o;
+	BindingsT::AnilloT*                 anillo = nullptr;
+	std::vector<BindingsT::Pendiente>*  pend   = nullptr;
+	bool Pequeno(uint32_t, const Src& s) const { return anillo != nullptr && !o.sin_subida && s.address != 0 && s.size <= 0x4000u; }
+	bool Reserva(uint32_t i, const Src& s, Vista& v) const {
+		uint64_t off = 0;
+		const uint64_t marca = anillo->Marca();
+		if (!anillo->Reserva(s.size, 64, off)) {
+			if (!o.lleno_ignorado) return false;
+			off = anillo->Marca() + (uint64_t {1} << 40u); // (fuera del anillo)
+		}
+		if (o.anillo_sin_avance) anillo->Vuelve(marca);
+		v = Vista {0xa0000000ull, off, s.size};
+		pend->push_back({i, s.address, s.size, off});
+		return true;
+	}
 	uint32_t    NumImagenes() const { return static_cast<uint32_t>(d.tex.size()); }
 	uint32_t    NumSamplers() const { return static_cast<uint32_t>(d.smp.size()); }
 	uint32_t    NumBuferes() const { return static_cast<uint32_t>(d.buf.size()); }
@@ -180,7 +202,7 @@ struct FuenteT {
 	}
 	void Datos(Prep& p) const {
 		p.shader_data = d.ud;
-		p.shader_data.resize(d.ud.size() + 1 + d.buf.size());
+		p.shader_data.resize(d.ud.size() + 2 + d.buf.size()); // (desplazamientos: (nb+3)/4 = 2 palabras para nb <= 8)
 	}
 	bool FuenteBufer(uint32_t i, Src& s) const {
 		const uint64_t a = d.buf[i];
@@ -203,7 +225,7 @@ struct FuenteT {
 	}
 	void Palabras(Prep& p) const {
 		if (o.sin_palabras) return;
-		for (size_t i = 0; i < d.buf.size(); ++i) p.shader_data[d.ud.size() + 1 + i] = static_cast<uint32_t>(d.buf[i] * 3u);
+		for (size_t i = 0; i < d.buf.size(); ++i) p.shader_data[d.ud.size() + 2 + i] = static_cast<uint32_t>(d.buf[i] * 3u);
 	}
 };
 
@@ -228,8 +250,62 @@ void Cambia(std::mt19937_64& r, Tabla& t, uint32_t raro = 1) {
 	}
 }
 
+inline uint32_t Firma(uint64_t dir) { return static_cast<uint32_t>(dir * 0x9e3779b1u) | 1u; }
+// La M del modelo (descriptors.cpp VerificaBindingsT: Mf), con el anillo de T.
+struct MSim {
+	const Draw&           d;
+	const Opc&            o;
+	uint8_t*              mem;
+	uint64_t              cap;
+	std::vector<uint8_t>& copiados;
+	bool Sucio(const BindingsT::Pendiente& p) const { return !o.m_ignora_sucio && d.sucio[p.i]; }
+	bool Copia(const BindingsT::Pendiente& p) {
+		if (p.off + 4 > cap) return copiados[p.i] = 2, true; // (fuera del anillo: se marca invalido)
+		const uint32_t f = Firma(p.dir);
+		std::memcpy(mem + p.off, &f, 4);
+		copiados[p.i] = 1;
+		return true;
+	}
+	bool Cache(uint32_t, const Src& s, Vista& v, uint32_t& desp) const {
+		desp = static_cast<uint32_t>(s.address % 64u);
+		v    = Vista {uint64_t {s.id} * 1000u, s.address - desp, s.size + desp};
+		return true;
+	}
+	void ReponeDesp(Prep& p, uint32_t i, uint32_t desp) const {
+		auto& w = p.shader_data[d.ud.size() + i / 4u];
+		w       = (w & ~(0xffu << ((i % 4u) * 8u))) | (desp << ((i % 4u) * 8u));
+	}
+};
+// M + comparacion: true = igual a la serie.
+bool MaterializaYCompara(const Draw& d, const Opc& o, uint8_t* mem, uint64_t cap, const std::vector<BindingsT::Pendiente>& pend,
+                         Prep& pt, const Prep& ps) {
+	std::vector<uint8_t> copiados(pt.buffers.size(), 0);
+	MSim m {d, o, mem, cap, copiados};
+	if (!BindingsT::MaterializaSubidas(m, std::span<const BindingsT::Pendiente>(pend), pt)) return false;
+	for (const auto& p: pend) // (cada hueco copiado tiene SUS bytes: un hueco solapado o reutilizado se pisa)
+		if (copiados[p.i] == 1) {
+			uint32_t f = 0;
+			std::memcpy(&f, mem + p.off, 4);
+			if (f != Firma(p.dir)) return false;
+		}
+	for (size_t i = 0; i < copiados.size(); ++i)
+		if (copiados[i] != 0) {
+			if (copiados[i] == 2 || ps.buffers[i].buffer != 0x5b0000000ull || ps.buffers[i].range != pt.buffers[i].range) return false;
+			pt.buffers[i] = ps.buffers[i]; // (la misma copia de los mismos bytes, en el anillo en vez del bufer de subida)
+		}
+	if (std::getenv("BDBG") != nullptr && !(pt == ps)) {
+		static int n = 0;
+		if (n++ < 3) {
+			std::printf("DIF: imgs %d smp %d src %d buf %d sd %d\n", int(pt.images.size()==ps.images.size()), int(pt.samplers == ps.samplers), int(pt.buffer_sources == ps.buffer_sources), int(pt.buffers == ps.buffers), int(pt.shader_data == ps.shader_data));
+			for (size_t i = 0; i < pt.buffers.size(); ++i) std::printf("  b%zu T %llx+%llx/%llx S %llx+%llx/%llx tam %llu sucio %d fmt %d cop %d\n", i, (unsigned long long)pt.buffers[i].buffer, (unsigned long long)pt.buffers[i].offset, (unsigned long long)pt.buffers[i].range, (unsigned long long)ps.buffers[i].buffer, (unsigned long long)ps.buffers[i].offset, (unsigned long long)ps.buffers[i].range, (unsigned long long)ps.buffer_sources[i].size, int(d.sucio[i]), int(d.fmt[i]), 0);
+			for (size_t i = 0; i < pt.shader_data.size(); ++i) if (pt.shader_data[i] != ps.shader_data[i]) std::printf("  sd%zu %x %x\n", i, pt.shader_data[i], ps.shader_data[i]);
+		}
+	}
+	return pt == ps;
+}
+
 struct Res {
-	uint64_t etapas = 0, compuestas = 0, iguales = 0, dif = 0, motivos[BindingsT::NumMotivos] {};
+	uint64_t etapas = 0, compuestas = 0, iguales = 0, dif = 0, pend = 0, motivos[BindingsT::NumMotivos] {};
 };
 
 // Secuencial: T compone justo antes de la serie (como KYTY_MT_BINDT=1).
@@ -239,17 +315,26 @@ Res Secuencial(uint64_t semilla, uint64_t n, const Opc& o) {
 	Serie           s {t, o};
 	Res             res;
 	Prep            pt;
+	std::vector<uint8_t>              mem(o.cap_anillo + 16);
+	BindingsT::AnilloT                anillo;
+	anillo.Configura(mem.data(), o.cap_anillo);
+	std::vector<BindingsT::Pendiente> pend;
 	for (uint64_t k = 0; k < n; ++k) {
 		Cambia(r, t);
 		const Draw  d = Genera(r);
-		FuenteT     f {d, t, o};
+		if (anillo.Marca() + 0x10000 > o.cap_anillo) anillo.Reinicia(); // (vuelta: la M de las anteriores ya copio)
+		const uint64_t marca = anillo.Marca();
+		pend.clear();
+		FuenteT     f {d, t, o, &anillo, &pend};
 		const auto  m = BindingsT::Compone(f, pt);
+		if (m != BindingsT::Ok) anillo.Vuelve(marca), pend.clear();
 		Prep        ps = s.Resuelve(d);
 		pt.con_vista   = o.con_vista;
 		++res.etapas, ++res.motivos[m];
+		res.pend += pend.size();
 		if (m != BindingsT::Ok) continue;
 		++res.compuestas;
-		if (pt == ps) ++res.iguales;
+		if (MaterializaYCompara(d, o, mem.data(), o.cap_anillo, pend, pt, ps)) ++res.iguales;
 		else ++res.dif;
 	}
 	return res;
@@ -264,18 +349,31 @@ Res Hilos(uint64_t semilla, uint64_t n, const Opc& o) {
 	Tabla t;
 	struct Hecho {
 		Prep                  p;
+		std::vector<BindingsT::Pendiente> pend;
 		BindingsT::Motivo     m = BindingsT::Ok;
 		uint64_t              cambios = 0;
 		std::atomic<bool>     listo {false};
 	};
 	std::vector<Hecho> hechos(n);
-	std::atomic<uint64_t> hecho_serie {0};
+	std::atomic<uint64_t> hecho_serie {0}, gpu_hecho {0};
+	std::vector<uint8_t> mem(o.cap_anillo + 16);
+	// (la "GPU": lee los huecos de cada draw 8 draws despues de su materializacion; un hueco pisado antes se ve)
+	std::vector<std::vector<std::pair<uint64_t, uint32_t>>> leidos(n);
+	BindingsT::AnilloT   anillo; // (de T; la M escribe en `mem` los huecos que T le dio)
+	anillo.Configura(mem.data(), o.cap_anillo);
 	std::thread        th([&] {
         for (uint64_t k = 0; k < n; ++k) {
             while (k > hecho_serie.load(std::memory_order_acquire) + 8) std::this_thread::yield(); // (ventana: 8 draws por delante)
             const uint64_t c0 = t.cambios.load(std::memory_order_acquire);
-            FuenteT        f {draws[k], t, o};
+            if (anillo.Marca() + 0x10000 > o.cap_anillo) { // (vuelta: solo con todo lo anterior materializado por la M)
+                if (!o.reutiliza_sin_esperar) // (la valla: la GPU ya leyo todo lo anterior)
+                    while (gpu_hecho.load(std::memory_order_acquire) < k) std::this_thread::yield();
+                anillo.Reinicia();
+            }
+            const uint64_t marca = anillo.Marca();
+            FuenteT        f {draws[k], t, o, &anillo, &hechos[k].pend};
             hechos[k].m       = BindingsT::Compone(f, hechos[k].p);
+            if (hechos[k].m != BindingsT::Ok) anillo.Vuelve(marca), hechos[k].pend.clear();
             hechos[k].cambios = c0;
             hechos[k].listo.store(true, std::memory_order_release);
         }
@@ -284,18 +382,36 @@ Res Hilos(uint64_t semilla, uint64_t n, const Opc& o) {
 	Res   res;
 	std::mt19937_64 rc(semilla ^ 0x5555);
 	for (uint64_t k = 0; k < n; ++k) {
-		while (!hechos[k].listo.load(std::memory_order_acquire)) std::this_thread::yield();
+		auto lee_gpu = [&](uint64_t j) {
+			for (const auto& [off, f]: leidos[j]) {
+				uint32_t x = 0;
+				std::memcpy(&x, mem.data() + off, 4);
+				if (x != f) ++res.dif;
+			}
+		};
+		if (!hechos[k].listo.load(std::memory_order_acquire)) { // (T espera a la GPU: la GPU termina todo lo enviado)
+			for (uint64_t j = gpu_hecho.load(std::memory_order_relaxed); j < k; ++j) lee_gpu(j);
+			gpu_hecho.store(k, std::memory_order_release);
+			while (!hechos[k].listo.load(std::memory_order_acquire)) std::this_thread::yield();
+		}
 		const bool sin_cambios = t.cambios.load(std::memory_order_acquire) == hechos[k].cambios;
 		const Prep ps          = s.Resuelve(draws[k]);
 		++res.etapas, ++res.motivos[hechos[k].m];
 		if (hechos[k].m == BindingsT::Ok && sin_cambios) {
 			++res.compuestas;
-			if (hechos[k].p == ps) ++res.iguales;
+			if (MaterializaYCompara(draws[k], o, mem.data(), o.cap_anillo, hechos[k].pend, hechos[k].p, ps)) ++res.iguales;
 			else ++res.dif;
+			for (const auto& pe: hechos[k].pend)
+				if (draws[k].sucio[pe.i] && pe.off + 4 <= o.cap_anillo) leidos[k].push_back({pe.off, Firma(pe.dir)});
+		}
+		if (k >= 8 && gpu_hecho.load(std::memory_order_relaxed) <= k - 8) { // la GPU lee la draw k-8
+			lee_gpu(k - 8);
+			gpu_hecho.store(k - 8 + 1, std::memory_order_release);
 		}
 		Cambia(rc, t, 16);
 		hecho_serie.store(k + 1, std::memory_order_release);
 	}
+	gpu_hecho.store(n, std::memory_order_release);
 	th.join();
 	return res;
 }
@@ -315,10 +431,10 @@ int main(int argc, char** argv) {
 	}
 	for (uint32_t k = 0; k < semillas; ++k) {
 		const Res x = Secuencial(k, n, {});
-		std::printf("semilla %u: etapas %llu, compuestas en T %llu, iguales %llu, diferencias %llu | sin componer: textura %llu, "
+		std::printf("semilla %u: etapas %llu, compuestas en T %llu, iguales %llu, diferencias %llu (V# por el anillo %llu) | sin componer: textura %llu, "
 		            "sampler %llu, V# fuente %llu\n",
 		            k, (unsigned long long)x.etapas, (unsigned long long)x.compuestas, (unsigned long long)x.iguales,
-		            (unsigned long long)x.dif, (unsigned long long)x.motivos[BindingsT::Textura],
+		            (unsigned long long)x.dif, (unsigned long long)x.pend, (unsigned long long)x.motivos[BindingsT::Textura],
 		            (unsigned long long)x.motivos[BindingsT::Sampler], (unsigned long long)x.motivos[BindingsT::BuferFuente]);
 		ok = ok && x.dif == 0 && x.compuestas > x.etapas / 50;
 	}
@@ -327,6 +443,23 @@ int main(int argc, char** argv) {
 		std::printf("T en su hilo (por delante, como la foto): compuestas sin cambios por medio %llu, diferencias %llu -> %s\n",
 		            (unsigned long long)x.compuestas, (unsigned long long)x.dif, x.dif == 0 && x.compuestas > 0 ? "OK" : "FALLO");
 		ok = ok && x.dif == 0 && x.compuestas > 0;
+	}
+	{
+		Opc o;
+		o.cap_anillo = 0x8000;
+		const Res x  = Secuencial(5, n / 3 + 1000, o);
+		std::printf("anillo pequeno (32 KiB): cortes por V# %llu, diferencias %llu -> %s\n", (unsigned long long)x.motivos[BindingsT::Bufer],
+		            (unsigned long long)x.dif, x.dif == 0 && x.motivos[BindingsT::Bufer] > 0 ? "OK" : "FALLO");
+		ok = ok && x.dif == 0 && x.motivos[BindingsT::Bufer] > 0;
+		o.cap_anillo = 0x18000; // (vuelve casi en cada draw)
+		const Res y  = Hilos(8, n / 3 + 1000, o);
+		std::printf("hilos con anillo de 96 KiB (vueltas esperando a la valla de la GPU): diferencias %llu -> %s\n", (unsigned long long)y.dif, y.dif == 0 ? "OK" : "FALLO");
+		ok = ok && y.dif == 0;
+		o.reutiliza_sin_esperar = true;
+		const Res z  = Hilos(8, n / 3 + 1000, o);
+		std::printf("control d5 (hilos): el anillo vuelve sin esperar a la M (hueco reutilizado): diferencias %llu -> %s\n", (unsigned long long)z.dif,
+		            z.dif != 0 ? "DETECTADO" : "NO DETECTADO");
+		ok = ok && z.dif != 0;
 	}
 	struct {
 		const char* nombre;
@@ -338,7 +471,10 @@ int main(int argc, char** argv) {
 	           {"control: palabras de V# sin escribir", {.sin_palabras = true}},
 	           {"control (log 20261216-011931): comparar la vista que crea la M", {.con_vista = true}},
 	           {"control (log 20261216-011931): componer V# que la serie toma de MallaNativa/FrameNativo2", {.sin_nativo = true}},
-	           {"control (log 20261216-015835): componer V# de lectura <= 16 KiB (la serie los copia al bufer de subida)", {.sin_subida = true}}};
+	           {"control (log 20261216-015835): componer V# de lectura <= 16 KiB sin anillo (la serie los copia al bufer de subida)", {.sin_subida = true}},
+	           {"control d5: la M no mira si esta sucio", {.m_ignora_sucio = true}},
+	           {"control d5: la reserva del anillo no avanza (huecos solapados)", {.anillo_sin_avance = true}},
+	           {"control d5: anillo lleno ignorado", {.lleno_ignorado = true, .cap_anillo = 0x8000}}};
 	for (const auto& c: ctl) {
 		const Res  x   = Secuencial(99, n / 3 + 1000, c.o);
 		const bool det = x.dif != 0;

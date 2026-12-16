@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
+#include "graphics/guest_gpu/mt/bindingsT.h" // [MT-BINDT]
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "local/tej-lag.h" // (tej-sinmutex: CatalogWrite)
 
@@ -400,8 +401,12 @@ public:
 	[[nodiscard]] static int  BindTModo() noexcept; // (KYTY_MT_BINDT: 0 no, 1 en la serie, 2 ademas desde la foto) // [MT-BINDT]
 	[[nodiscard]] static uint64_t HashBindings(const PreparedBindings& v, const PreparedBindings* p); // [MT-BINDT]
 	static void BindTFoto(uint32_t motivo, uint64_t hash) noexcept; // (hilo de render: la foto de la draw que viene) // [MT-BINDT]
-	[[nodiscard]] uint32_t    PrepareBindingsT(const ShaderStageRuntime& runtime, PreparedBindings& out) const; // [MT-BINDT]
-	void VerificaBindingsT(const PreparedBindings& t, uint32_t motivo, const PreparedBindings& serie, char etapa); // [MT-BINDT]
+	// [MT-BINDT] `pend` (d5 por anillo): los V# de lectura <= 16 KiB van al anillo de T y quedan ahi pendientes de la M; nulo: // [MT-BINDT]
+	// [MT-BINDT] no se componen (detalle 5). VerificaBindingsT los materializa (mt/bindingsT.h::MaterializaSubidas) y compara. // [MT-BINDT]
+	[[nodiscard]] uint32_t    PrepareBindingsT(const ShaderStageRuntime& runtime, PreparedBindings& out, // [MT-BINDT]
+	                                           std::vector<Mt::BindingsT::Pendiente>* pend = nullptr) const; // [MT-BINDT]
+	void VerificaBindingsT(PreparedBindings& t, uint32_t motivo, const PreparedBindings& serie, char etapa, // [MT-BINDT]
+	                       const std::vector<Mt::BindingsT::Pendiente>& pend); // [MT-BINDT]
 	[[nodiscard]] bool ResolveStorageBufferMt(const PreparedBindings::BufferSource& source,
 	                                          const ShaderRecompiler::IR::BufferResource& resource,
 	                                          vk::DescriptorBufferInfo& out, uint32_t& buffer_offset) const;
