@@ -859,3 +859,26 @@ de linea).
 - Estado efectivo: FotoMtEfectivo() en DispatchDirect compara el estado compute con que el dispatch se ejecuta de verdad contra la foto pendiente (efectivo_comparadas/efectivo_dif).
 - Sim: la serie ejecuta con los valores de sus SET (efectivo); control `comparar todo` contra el m_cs desfasado -> DETECTADO.
 - Log 20261216-004900: las 734 diferencias por clase eran todas `cs_user_sgpr.count` (foto 12, real 2/8) con las SGPR usadas iguales. `count` es una marca maxima (id+1) de HardwareContext; el dispatch lee solo `value[0..cs_regs.user_sgpr)` (shader.cpp ~1085). En compute se comparan solo las SGPR usadas, sin count. Control en la sim: `con_count` -> DETECTADO.
+
+## 29. Paso 2 del enganche (16/12): PreparedBindings en T
+
+- `mt/bindingsT.h::Compone<F,P>`: lo que la serie deja en un PreparedBindings (PrepareBindingsInto + FindBuffers +
+  RebindBuffers) SOLO con aciertos sin hilo de render: ResolveTextureMt, ResolveSamplerMt, DecodificaBufer +
+  FullyCommittedMt + FindBufferMt, ResolveStorageBufferMt, y lo puro de shader_data (user data, LodStats, desplazamientos,
+  palabras de V#) y gds. No crea, no sube, no toca la serie (ni BindImage, FrameNativo2Pump, LRU). Fuera (M): subidas de
+  flattened_srt / shader_data_buffer (al anillo) y RebindImages. Motivo del primer fallo: textura, sampler, V# fuente, V#.
+- `RenderExecutor::PrepareBindingsT` (descriptors.cpp, adaptador FuenteBindT) y `HashBindings`.
+- KYTY_MT_BINDT=1 (con KYTY_CACHE_MT >= 1): antes de cada etapa de la serie (graficos v/p y compute) se compone en T con el
+  mismo runtime; al acabar la serie (con RebindBuffers y sus reintentos) se compara campo a campo. Log `[mt-bindt]` cada
+  5 s (etapas, compuestas, iguales, DIFERENCIAS por campo, sin componer por motivo) y rastro de las 16 primeras.
+- KYTY_MT_BINDT=2 (con KYTY_MT=1 KYTY_MT_VERIFICA=1): ademas, en el hilo Kyty.Foto, para cada draw de la pasada,
+  `ExtractorKyty::BindingsDeFoto` (destinos con slice 0, PsActivo, BuscaProgramas = PrepareProgramIntoMt + FindProgramMt
+  dentro de una TexMt::Seccion, y PrepareBindingsT de VS/PS) con los registros de la FOTO; la serie, al emparejar la foto
+  (FotoMtPaso), la deja pendiente y PrepareGraphicsBindingsInto compara su resumen (HashBindings) con el de la serie. Log
+  `[mt-bindt] desde la foto`: draws, compuestas, iguales, DIFERENCIAS, fotos sin draw, sin componer por motivo
+  (bindingsT o Trad::Motivo del extractor). Compute desde la foto: no (solo en la serie, modo 1).
+- KYTY_MT=0 / KYTY_MT_BINDT sin poner: identico (FotoMt0Check cubre ahora descriptors.cpp, render.h, renderCompute.cpp,
+  extractorKyty.cpp/.h con las marcas [MT-BINDT]); lo que corre apagado: un bool estatico por etapa.
+- Modelo `tests/BindingsTSim.cpp` (prueba el MISMO Compone): 3 x 1M etapas 0 diferencias; T en su hilo por delante (como
+  la foto) 0 diferencias sin cambios por medio; controles detectados: textura sin epoca, sampler sin imagenes en la
+  clave, desplazamiento mal, bufer borrado aceptado, palabras sin escribir; TSan 0 avisos y control tabla plana detectado.

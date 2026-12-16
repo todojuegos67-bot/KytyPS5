@@ -134,7 +134,7 @@ using Plan = Extractor::Plan<Fuente>;
 // del indice de programas). Antes, la M de destinos tiene que haber trabajado EN SITIO sobre plan.colores / plan.prof
 // (FindImage pone image_id y puede ajustar la desc, como en el camino de siempre): los ganchos leen ids y desc.
 [[nodiscard]] ObservacionDraw Observacion(const Plan& p);
-
+// [MT-BINDT]
 // [MT-BINDT] (paso 2 punto 3, docs §29) T, en el hilo de la foto: los PreparedBindings de la draw de una foto (pasos 3-4 // [MT-BINDT]
 // [MT-BINDT] del extractor: destinos, programas; luego RenderExecutor::PrepareBindingsT), resumidos en `hash` // [MT-BINDT]
 // [MT-BINDT] (RenderExecutor::HashBindings). Devuelve 0 si compuso; si no, 100 + Trad::Motivo o el Motivo de bindingsT. // [MT-BINDT]
