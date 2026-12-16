@@ -1,3 +1,4 @@
+#include "graphics/guest_gpu/mt/mtCoste.h" // (int-weave-c: [mt-coste]) [MT-EJECUTA]
 #include "local/iconos-botones.h" // (iconos-teclado) the button icons' textures, for the hot swap
 #include "local/techo-faltas.h" // (faltas2, KYTY_FALTAS_TEX)
 #include "local/res-vivo-gc.h" // (reescalado-vivo 3)
@@ -5632,6 +5633,7 @@ vk::ImageLayout TextureCache::MtLayoutEsperado(const Image& image, BindingType t
 void TextureCache::MtPublicarVista(ImageId id, const Image& image, const ImageDesc& desc, vk::ImageView view,
                                    vk::ImageLayout layout) {
 	if (m_mt_vistas == nullptr || !view || !image.registered || layout == vk::ImageLayout::eUndefined) return;
+	const ::MtCoste::Mide mc(::MtCoste::VistaPublica); // (int-weave-c) [MT-EJECUTA]
 	TexMt::VistaMt v;
 	v.vista    = reinterpret_cast<uint64_t>(static_cast<VkImageView>(view));
 	v.imagen   = reinterpret_cast<uint64_t>(static_cast<VkImage>(image.backing.image));
@@ -5809,6 +5811,11 @@ ImageId TextureCache::MaterializeImage(ImageTicket& ticket, uint64_t mapping_epo
 }
 
 ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, bool may_fail) {
+	if (CacheMt::Mode() != 0) { // (int-weave-c: [mt-coste]; lo mismo que abajo, medido) [MT-EJECUTA]
+		MtImageHit hit; // [MT-EJECUTA]
+		{ const ::MtCoste::Mide mc(::MtCoste::ImagenMt); hit = FindImageMt(desc, exact_format); } // [MT-EJECUTA]
+		return FindImageImpl(desc, exact_format, may_fail, hit); // [MT-EJECUTA]
+	} // [MT-EJECUTA]
 	return FindImageImpl(desc, exact_format, may_fail, CacheMt::Mode() != 0 ? FindImageMt(desc, exact_format) : MtImageHit {});
 }
 

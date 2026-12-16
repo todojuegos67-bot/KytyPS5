@@ -110,6 +110,9 @@ private:
 inline constexpr uint32_t MaxReaders = 64;
 // (§13) Rango maximo (paginas de 16 KiB) que se comprueba pagina a pagina; mas largo: miss (4 MiB).
 inline constexpr uint64_t MaxCleanPages = 256;
+// (int-weave-c, §40) MhPublishClean: la pagina ya tiene el sello de la epoca actual de su region (leida sin cerrojo y sin // [MT-EJECUTA]
+// efectos): volver a certificarla bajo el cerrojo de la region guardaria el mismo sello o, si ya no esta limpia, nada. // [MT-EJECUTA]
+[[nodiscard]] inline bool YaSellada(uint64_t sello, bool epoca_ok, uint64_t epoca) noexcept { return epoca_ok && sello != 0 && sello == epoca + 1; } // [MT-EJECUTA]
 struct alignas(64) ReaderSlot {
 	std::atomic<uint64_t> epoch {0}; // 0 = fuera de seccion
 	std::atomic<bool>     taken {false};

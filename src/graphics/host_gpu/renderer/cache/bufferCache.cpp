@@ -5,6 +5,7 @@
 #include "local/piel-sombras.h" // (12-09f: salidas de skinning leidas por las sombras nativas)
 #include "local/faltas-reciclado.h" // (sync3)
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/guest_gpu/mt/mtCoste.h" // (int-weave-c: [mt-coste]) // [MT-EJECUTA]
 #include "local/envio1.h"
 #include "local/buf-dinamico.h" // (buf-dinamico)
 #include "local/censo-coh.h" // (censo-coh) KYTY_CENSO_COH: censo de coherencia por asignador del juego
@@ -1750,6 +1751,8 @@ void BufferCache::ChangeRegister(BufferId id) {
 	PageTable::PageRange pages {};
 	EXIT_IF(!PageTable::TryGetPageRange(buffer.CpuAddress(), buffer.Size(), pages));
 	{ // (buffercache-par: los fragmentos que leen los hilos de traduccion, en exclusiva)
+		std::optional<::MtCoste::Mide> mc; // (int-weave-c) [MT-EJECUTA]
+		if (m_mh_index != nullptr) mc.emplace(::MtCoste::MhIndice); // [MT-EJECUTA]
 		const BcPar::WriteGuard index_lock(buffer.CpuAddress(), buffer.CpuAddress() + buffer.Size());
 		for (size_t page = pages.first; page < pages.last_exclusive; ++page) {
 			if constexpr (insert) {
@@ -4795,10 +4798,14 @@ bool BufferCache::MhRangeClean(uint64_t vaddr, uint64_t size, uint64_t& sello, b
 
 void BufferCache::MhPublishClean(uint64_t vaddr, uint64_t size) {
 	if (m_mh_limpia == nullptr || vaddr == 0 || size == 0 || !GuestRange {vaddr, size}.Valid()) return;
+	const ::MtCoste::Mide mc(::MtCoste::MhSello); // (int-weave-c) [MT-EJECUTA]
 	const uint64_t first = vaddr >> CACHING_PAGEBITS, last = (vaddr + size - 1) >> CACHING_PAGEBITS;
 	if (last - first >= BcMh::MaxCleanPages) return;
 	for (uint64_t page = first; page <= last; ++page) {
 		uint64_t e = 0;
+		// (int-weave-c, §40) Ya sellada con la epoca actual de su region: el cerrojo daria el mismo sello (o ninguno, y // [MT-EJECUTA]
+		// entonces tampoco se tocaba). Sin cerrojo: la epoca sin efectos (MhRegionEpoch) y el sello guardado. [MT-EJECUTA]
+		if (BcMh::YaSellada(m_mh_limpia->Load(page), m_memory_tracker.MhRegionEpoch(page << CACHING_PAGEBITS, e), e)) continue; // [MT-EJECUTA]
 		if (m_memory_tracker.MhCertify(page << CACHING_PAGEBITS, CACHING_PAGESIZE, e)) m_mh_limpia->Store(page, e + 1);
 	}
 }

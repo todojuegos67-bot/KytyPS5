@@ -5,6 +5,7 @@
 #include "graphics/guest_gpu/mt/bindingsT.h" // [MT-BINDT]
 #include "graphics/guest_gpu/mt/mtTrad.h" // [MT-BINDT]
 #include "local/cache-mt.h" // (desc-mt: KYTY_CACHE_MT)
+#include "graphics/guest_gpu/mt/mtCoste.h" // (int-weave-c: [mt-coste]) // [MT-EJECUTA]
 #include "local/malla-nativa.h" // [MT-BINDT]
 #include "local/frame-nativo2.h" // [MT-BINDT]
 #include "slow-log.h"
@@ -1585,6 +1586,7 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 // (16/12, desc-mt) Hilo de render: el hueco de `hash` ya tiene esta entrada (si no, se vuelve a publicar). // [MT-EJECUTA]
 bool RenderExecutor::DescMtPublicada(uint64_t hash, const ShaderRecompiler::IR::DescriptorValue& value, // [MT-EJECUTA]
                                      const ShaderRecompiler::IR::ImageResource& resource, uint64_t epoch) const { // [MT-EJECUTA]
+	const ::MtCoste::Mide mc(::MtCoste::DescComprueba); // (int-weave-c) [MT-EJECUTA]
 	const auto* state = m_desc_mt.load(std::memory_order_acquire); // [MT-EJECUTA]
 	if (state == nullptr) return false; // [MT-EJECUTA]
 	const auto* e = state->tex_own[DescMtState::Hueco(hash)].get(); // (solo el render la escribe) // [MT-EJECUTA]
@@ -1594,6 +1596,7 @@ bool RenderExecutor::DescMtPublicada(uint64_t hash, const ShaderRecompiler::IR::
 void RenderExecutor::DescMtPublishTexture(uint64_t hash, const ShaderRecompiler::IR::DescriptorValue& value,
                                           const ShaderRecompiler::IR::ImageResource& resource,
                                           const TextureBinding& binding, uint64_t epoch) {
+	const ::MtCoste::Mide mc(::MtCoste::DescPublica); // (int-weave-c) [MT-EJECUTA]
 	auto* state = m_desc_mt.load(std::memory_order_acquire);
 	if (state == nullptr) {
 		m_desc_mt_owner = std::make_shared<DescMtState>();
