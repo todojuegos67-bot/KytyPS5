@@ -1,6 +1,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_REGIONMANAGER_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_REGIONMANAGER_H_
 
+#include "local/mh-gen-pagina.h" // (int-cachet) [MT-EJECUTA]
 #include "local/prot-crece.h" // (prot-crece)
 #include "local/live-census.h" // (prot-hilo: LiveCensus::g_render)
 #include "local/pingpong-rip.h" // (pingpong-rip)
@@ -175,6 +176,7 @@ public:
 		m_cpu_dirty.Fill();
 		m_writable.Fill();
 		m_readable.Fill();
+		if (MhGenPagina::On()) m_mh_gen = std::make_unique<MhGenPagina::Gen<TRACKER_REGION_PAGES>>(); // (int-cachet) [MT-EJECUTA]
 	}
 
 	KYTY_CLASS_NO_COPY(RegionManager);
@@ -201,6 +203,23 @@ public:
 	// (mh-buffers, KYTY_MH_BUFFERS; docs/MH-BUFFERS.md) Lock-free, any thread: the raw CPU epoch (moves before any page
 	// of the region becomes CPU-dirty or writable for the CPU) and whether a protection is still queued. No side effects.
 	[[nodiscard]] uint64_t MhCpuEpoch() const noexcept { return m_cpu_epoch.load(std::memory_order_acquire); }
+	// (int-cachet, docs §41) Sello por pagina (local/mh-gen-pagina.h): sin cerrojo, el valor de las paginas de [offset, // [MT-EJECUTA]
+	// offset + bytes); `false` sin generaciones (KYTY_MT != 1): el llamador usa la epoca de la region. // [MT-EJECUTA]
+	[[nodiscard]] bool MhPageGen(uint64_t offset, uint64_t bytes, uint64_t& v) const noexcept { // [MT-EJECUTA]
+		if (m_mh_gen == nullptr || bytes == 0) return false; // [MT-EJECUTA]
+		v = m_mh_gen->Valor(static_cast<size_t>(offset / TRACKER_PAGE_SIZE), static_cast<size_t>((offset + bytes + TRACKER_PAGE_SIZE - 1) / TRACKER_PAGE_SIZE)); // [MT-EJECUTA]
+		return true; // [MT-EJECUTA]
+	} // [MT-EJECUTA]
+	void MhMueveOff(uint64_t offset, uint64_t bytes) noexcept { // (cambio de [offset, offset + bytes), antes de la epoca) [MT-EJECUTA]
+		if (m_mh_gen != nullptr && bytes != 0) m_mh_gen->Mueve(static_cast<size_t>(offset / TRACKER_PAGE_SIZE), static_cast<size_t>((offset + bytes + TRACKER_PAGE_SIZE - 1) / TRACKER_PAGE_SIZE)); // [MT-EJECUTA]
+	} // [MT-EJECUTA]
+	void MhMueve(size_t start, size_t end) noexcept { // (paginas [start, end) de GetPageRange) [MT-EJECUTA]
+		if (m_mh_gen != nullptr) m_mh_gen->Mueve(start, end); // [MT-EJECUTA]
+	} // [MT-EJECUTA]
+	template <class Bits> // [MT-EJECUTA]
+	void MhMueveBits(const Bits& b) noexcept { // [MT-EJECUTA]
+		if (m_mh_gen != nullptr) for (const auto [first, last]: b) m_mh_gen->Mueve(first, last); // [MT-EJECUTA]
+	} // [MT-EJECUTA]
 	// (mh-buffers; region lock held or ReadShared) Every page of [offset, offset + bytes) is CPU-clean and write-protected
 	// (a CPU write to it faults and moves the epoch first), with no protection queued and the region not volatile.
 	[[nodiscard]] bool MhCleanProtected(uint64_t offset, uint64_t bytes) const {
@@ -222,6 +241,7 @@ public:
 			m_page_manager.ReapplyProtection(vaddr, size);
 		}
 		PingpongRip::NoteReapplySubida(vaddr, size); // (pingpong-rip)
+		{ const auto [mh_s, mh_e] = GetPageRange(vaddr, size); MhMueve(mh_s, mh_e); } // (int-cachet: sello por pagina, antes que la epoca) [MT-EJECUTA]
 		m_cpu_epoch.fetch_add(1, std::memory_order_acq_rel);
 		m_deferred_protects.fetch_sub(1, std::memory_order_acq_rel);
 	}
@@ -285,6 +305,7 @@ public:
 			if constexpr (enable) {
 				// Invalidate cached clean proofs before another CPU thread can write
 				// through the relaxed host protection. A cache miss takes this lock.
+				MhMueve(start, end); // (int-cachet: sello por pagina, antes que la epoca) [MT-EJECUTA]
 				m_cpu_epoch.fetch_add(1, std::memory_order_release);
 				m_last_dirty.store(NextCpuDirtyClock(), std::memory_order_release);
 				BdaDirtyRegions::Mark(m_cpu_addr / TRACKER_REGION_SIZE);
@@ -293,6 +314,7 @@ public:
 		} else {
 			// (GPU-written pages given back to the CPU hold the GPU's bytes now: the epoch moves, NoteHostWrite.)
 			if constexpr (!enable) {
+				MhMueve(start, end); // (int-cachet: sello por pagina, antes que la epoca) [MT-EJECUTA]
 				m_cpu_epoch.fetch_add(1, std::memory_order_release);
 				NoteVolatileClean(); // (the pages given back are clean now)
 			}
@@ -315,6 +337,7 @@ public:
 		if (m_gpu_dirty.AnyInRange(start, end)) return false;
 		if (::CensoCoh::On()) ::CensoCoh::CpuDirtyRun(m_cpu_addr, start, end, ::CensoCoh::DirtyOtra); // (censo-coh)
 		m_cpu_dirty.SetRange(start, end);
+		MhMueve(start, end); // (int-cachet: sello por pagina, antes que la epoca) [MT-EJECUTA]
 		m_cpu_epoch.fetch_add(1, std::memory_order_release);
 		m_last_dirty.store(NextCpuDirtyClock(), std::memory_order_release);
 		BdaDirtyRegions::Mark(m_cpu_addr / TRACKER_REGION_SIZE);
@@ -336,6 +359,7 @@ public:
 		}
 		if constexpr (source == DirtySource::Gpu && clear) {
 			if (::CensoCoh::On()) ::CensoCoh::GpuBits(m_cpu_addr, mask, ::CensoCoh::GpuDevuelve); // (censo-coh)
+			MhMueveBits(mask); // (int-cachet: sello por pagina, antes que la epoca) [MT-EJECUTA]
 			m_cpu_epoch.fetch_add(1, std::memory_order_release); // (as ChangeState's)
 			NoteVolatileClean();
 			UpdateGpuProtection<false>();
@@ -368,6 +392,7 @@ public:
 		const size_t pages = add.Count();
 		if (::CensoCoh::On()) ::CensoCoh::CpuDirtyBits(m_cpu_addr, add, ::CensoCoh::DirtyOtra); // (censo-coh)
 		m_cpu_dirty ^= add; // (disjoint: an OR)
+		MhMueveBits(add); // (int-cachet: sello por pagina, antes que la epoca) [MT-EJECUTA]
 		m_cpu_epoch.fetch_add(1, std::memory_order_release);
 		m_last_dirty.store(NextCpuDirtyClock(), std::memory_order_release);
 		BdaDirtyRegions::Mark(m_cpu_addr / TRACKER_REGION_SIZE);
@@ -412,6 +437,7 @@ public:
 		if (!m_cpu_dirty.Get(start)) {
 			if (::CensoCoh::On()) ::CensoCoh::CpuDirtyRun(m_cpu_addr, start, start + 1, ::CensoCoh::DirtyFault); // (censo-coh: su fallo)
 			m_cpu_dirty.Set(start);
+			MhMueve(start, start + 1); // (int-cachet: sello por pagina, antes que la epoca) [MT-EJECUTA]
 			m_cpu_epoch.fetch_add(1, std::memory_order_release);
 			m_last_dirty.store(NextCpuDirtyClock(), std::memory_order_release);
 			BdaDirtyRegions::Mark(m_cpu_addr / TRACKER_REGION_SIZE);
@@ -429,6 +455,7 @@ public:
 		if (add.None()) return 0;
 		if (::CensoCoh::On()) ::CensoCoh::CpuDirtyBits(m_cpu_addr, add, ::CensoCoh::DirtyAnuncio); // (censo-coh)
 		m_cpu_dirty ^= add; // (disjoint: an OR)
+		MhMueveBits(add); // (int-cachet: sello por pagina, antes que la epoca) [MT-EJECUTA]
 		m_cpu_epoch.fetch_add(1, std::memory_order_release);
 		m_last_dirty.store(NextCpuDirtyClock(), std::memory_order_release);
 		BdaDirtyRegions::Mark(m_cpu_addr / TRACKER_REGION_SIZE);
@@ -461,6 +488,7 @@ public:
 		if (!add.None()) {
 			if (::CensoCoh::On()) ::CensoCoh::CpuDirtyBits(m_cpu_addr, add, ::CensoCoh::DirtyOtra); // (censo-coh)
 			m_cpu_dirty ^= add;
+			MhMueveBits(add); // (int-cachet: sello por pagina, antes que la epoca) [MT-EJECUTA]
 			m_cpu_epoch.fetch_add(1, std::memory_order_release);
 			m_last_dirty.store(NextCpuDirtyClock(), std::memory_order_release);
 			BdaDirtyRegions::Mark(m_cpu_addr / TRACKER_REGION_SIZE);
@@ -555,6 +583,7 @@ public:
 		if (!dirty.None()) {
 			if (::CensoCoh::On()) ::CensoCoh::CpuDirtyBits(m_cpu_addr, dirty, ::CensoCoh::DirtyOtra); // (censo-coh)
 			m_cpu_dirty ^= dirty;
+			MhMueveBits(dirty); // (int-cachet: sello por pagina, antes que la epoca) [MT-EJECUTA]
 			m_cpu_epoch.fetch_add(1, std::memory_order_release);
 			m_last_dirty.store(NextCpuDirtyClock(), std::memory_order_release);
 			BdaDirtyRegions::Mark(m_cpu_addr / TRACKER_REGION_SIZE);
@@ -643,6 +672,7 @@ public:
 		const size_t pages = add.Count();
 		if (::CensoCoh::On()) ::CensoCoh::CpuDirtyBits(m_cpu_addr, add, ::CensoCoh::DirtyOtra); // (censo-coh)
 		m_cpu_dirty ^= add; // (disjoint: an OR)
+		MhMueveBits(add); // (int-cachet: sello por pagina, antes que la epoca) [MT-EJECUTA]
 		m_cpu_epoch.fetch_add(1, std::memory_order_release);
 		m_last_dirty.store(NextCpuDirtyClock(), std::memory_order_release);
 		BdaDirtyRegions::Mark(m_cpu_addr / TRACKER_REGION_SIZE);
@@ -806,6 +836,7 @@ private:
 		if (::CensoCoh::On()) ::CensoCoh::CpuDirtyBits(m_cpu_addr, add, ::CensoCoh::DirtyOtra); // (censo-coh)
 		RegionBits n = add & ~m_cpu_dirty;
 		m_cpu_dirty ^= n; // (an OR)
+		MhMueveBits(n); // (int-cachet: sello por pagina, antes que la epoca) [MT-EJECUTA]
 		m_cpu_epoch.fetch_add(1, std::memory_order_release);
 		m_last_dirty.store(NextCpuDirtyClock(), std::memory_order_release);
 		BdaDirtyRegions::Mark(m_cpu_addr / TRACKER_REGION_SIZE);
@@ -923,6 +954,7 @@ private:
 		if (late.None()) return 0;
 		if (::CensoCoh::On()) ::CensoCoh::CpuDirtyBits(m_cpu_addr, late, ::CensoCoh::DirtyOtra); // (censo-coh)
 		m_cpu_dirty ^= late; // (disjoint: an OR)
+		MhMueveBits(late); // (int-cachet: sello por pagina, antes que la epoca) [MT-EJECUTA]
 		m_cpu_epoch.fetch_add(1, std::memory_order_release);
 		m_last_dirty.store(NextCpuDirtyClock(), std::memory_order_release);
 		BdaDirtyRegions::Mark(m_cpu_addr / TRACKER_REGION_SIZE);
@@ -1132,6 +1164,7 @@ private:
 	alignas(64) PageManager& m_page_manager;
 	uint64_t              m_cpu_addr = 0;
 	std::atomic<uint64_t> m_cpu_epoch {1};
+	std::unique_ptr<MhGenPagina::Gen<TRACKER_REGION_PAGES>> m_mh_gen; // (sello por pagina; solo con KYTY_MT=1) // (int-cachet) [MT-EJECUTA]
 	std::atomic<uint64_t> m_last_dirty {NextCpuDirtyClock()}; // (all pages start CPU-dirty)
 	std::atomic<uint32_t> m_deferred_protects {0};
 	RegionBits            m_cpu_dirty;
