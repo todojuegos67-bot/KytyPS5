@@ -3870,6 +3870,7 @@ RenderExecutor::TableResult RenderExecutor::TableDrawT(CommandBuffer& buffer, Ta
 			TrustedDepth::t_capture.on = true;
 		}
 	}
+	if constexpr (Pol::worker) TrustedDepth::t_capture.runs.clear(), TrustedDepth::t_capture.on = true; // [MT-WEAVE] (int-weave2-b3: los rangos que la evaluacion lee, para su prueba)
 	std::optional<LiveCensus::Scope> phase;
 	if (!trust_hit) {
 		phase.emplace(LiveCensus::DrawPhase, 0x7ab1e, 1);
@@ -5735,19 +5736,21 @@ RenderExecutor::TableResult RenderExecutor::TableDrawWeave(CommandBuffer& buffer
 	const size_t notas0 = m_weave_trad1 != nullptr ? m_weave_trad1->v.size() : 0; // [MT-WEAVE]
 	// La prueba de la llamada, ANTES de leer nada: registros de buferes y epoca de observacion del juego (la serie, en // [MT-WEAVE]
 	// orden, exige las dos iguales: mismos buferes vivos y ninguna reescritura de paginas sucias -copias al anillo-). // [MT-WEAVE]
-	m_weave_grab->Acciona(Mt::Aparte::Accion::Prueba, bc.RegistrationEpoch(), PageManager::ObservationEpoch()); // [MT-WEAVE]
+	// (y el tick del envio: el anillo del worker reutiliza su memoria al acabar ESE tick; reproducida en otro, ya no vale) // [MT-WEAVE]
+	m_weave_grab->Acciona(Mt::Aparte::Accion::Prueba, bc.RegistrationEpoch(), PageManager::ObservationEpoch(), nullptr, m_context.GetCommandScheduler().CurrentTick()); // [MT-WEAVE]
 	m_weave_copias.clear(); // [MT-WEAVE]
+	TrustedDepth::t_capture.runs.clear(); // [MT-WEAVE]
 	auto r = TableDrawT<Mt::TablaPol::Politica::Worker>(buffer, pair, variant, draw_state, commands, index_base, index_bytes, // [MT-WEAVE]
 	                                                    index_type, direct); // [MT-WEAVE]
 	// Cada rango que la draw lee (V# de sus bloques, indices, argumentos): su epoca de CPU AHORA (e1) y, en la serie, la // [MT-WEAVE]
 	// misma y sin escritura de la GPU. Un rango sucio solo si el worker lo copio al anillo con esa misma epoca ANTES de la // [MT-WEAVE]
 	// copia (si no, una escritura entre la copia y e1 no se veria). // [MT-WEAVE]
-	const auto rango = [&](uint64_t dir, uint64_t tam) { // [MT-WEAVE]
+	const auto rango = [&](uint64_t dir, uint64_t tam, bool verificado = false) { // [MT-WEAVE]
 		if (dir == 0 || tam == 0) return true; // [MT-WEAVE]
 		const uint64_t e1 = bc.CpuModificationEpoch(dir, tam); // [MT-WEAVE]
 		if (e1 == 0) return Mt::Aparte::Nota(Mt::Aparte::HEpoca), false; // [MT-WEAVE]
 		if (bc.IsRegionGpuModified(dir, tam)) return Mt::Aparte::Nota(Mt::Aparte::HGpu), false; // [MT-WEAVE]
-		if (bc.IsRegionCpuModified(dir, tam)) { // [MT-WEAVE]
+		if (!verificado && bc.IsRegionCpuModified(dir, tam)) { // [MT-WEAVE]
 			bool copiado = false; // [MT-WEAVE]
 			for (const auto& c: m_weave_copias) copiado |= dir >= c[0] && dir + tam <= c[0] + c[1] && c[2] == e1; // [MT-WEAVE]
 			if (!copiado) return Mt::Aparte::Nota(Mt::Aparte::HSucio), false; // [MT-WEAVE]
@@ -5762,12 +5765,31 @@ RenderExecutor::TableResult RenderExecutor::TableDrawWeave(CommandBuffer& buffer
 				if (u.escrito) { ok = (Mt::Aparte::Nota(Mt::Aparte::HEscribe), false); break; } // [MT-WEAVE]
 				if (!(ok = rango(u.address, u.size))) break; // [MT-WEAVE]
 			} // [MT-WEAVE]
+		// Las palabras que leyo la evaluacion de la tabla (sus runs): e1 primero y DESPUES se vuelven a leer y se comparan con // [MT-WEAVE]
+		// los slots del bloque (como la prueba de bytes de trusted-depth): iguales -> lo usado es lo que hay a partir de e1. // [MT-WEAVE]
+		if (ok) { // [MT-WEAVE]
+			const auto&            tabla = OwnTable(); // [MT-WEAVE]
+			NativeXprReader        lector(m_context.GetGpuResources()); // [MT-WEAVE]
+			std::vector<uint32_t>& ahora = m_weave_palabras; // [MT-WEAVE]
+			for (const auto& run: TrustedDepth::t_capture.runs) { // [MT-WEAVE]
+				if (run.count == 0) continue; // [MT-WEAVE]
+				const uint64_t tam = uint64_t {run.count} * 4u; // [MT-WEAVE]
+				const uint64_t e1  = bc.CpuModificationEpoch(run.address, tam); // [MT-WEAVE]
+				if (run.st > 1 || uint64_t {run.first} + run.count > tabla.blocks[run.st].size()) { ok = (Mt::Aparte::Nota(Mt::Aparte::HEvalua), false); break; } // [MT-WEAVE]
+				ahora.resize(run.count); // [MT-WEAVE]
+				lector.Read(run.address, run.count, ahora.data()); // [MT-WEAVE]
+				if (std::memcmp(ahora.data(), tabla.blocks[run.st].data() + run.first, tam) != 0) { ok = (Mt::Aparte::Nota(Mt::Aparte::HEvalua), false); break; } // [MT-WEAVE]
+				if (e1 == 0 || bc.IsRegionGpuModified(run.address, tam)) { ok = (Mt::Aparte::Nota(Mt::Aparte::HGpu), false); break; } // [MT-WEAVE]
+				m_weave_grab->Acciona(Mt::Aparte::Accion::Rango, run.address, tam, nullptr, e1); // [MT-WEAVE]
+			} // [MT-WEAVE]
+		} // [MT-WEAVE]
 		const bool indexed = direct == nullptr || direct->indexed; // [MT-WEAVE]
 		if (ok && indexed) ok = rango(index_base != 0 ? index_base : direct != nullptr ? direct->index_address : 0, index_bytes); // [MT-WEAVE]
 		for (size_t i = 0; ok && i < commands.size(); ++i) ok = rango(commands[i], sizeof(vk::DrawIndexedIndirectCommand)); // [MT-WEAVE]
 		if (ok && direct != nullptr && direct->indirect_args != 0) ok = rango(direct->indirect_args, sizeof(vk::DrawIndirectCommand)); // [MT-WEAVE]
 		if (!ok) r = TableResult::Native; // [MT-WEAVE]
 	} // [MT-WEAVE]
+	TrustedDepth::t_capture.on = false; // [MT-WEAVE] (una salida antes de la evaluacion la dejaria puesta)
 	if (r == TableResult::Drawn && !m_weave_grab->Fallo()) { // [MT-WEAVE]
 		m_weave_grab->Parte(); // [MT-WEAVE]
 		Mt::Aparte::Nota(Mt::Aparte::HResueltas); // [MT-WEAVE]
@@ -5777,6 +5799,7 @@ RenderExecutor::TableResult RenderExecutor::TableDrawWeave(CommandBuffer& buffer
 	m_weave_grab->Deshaz(); // [MT-WEAVE] (hueco: nada de esta llamada queda grabado; su cache de emision ya no es la del flujo)
 	if (m_weave_trad1 != nullptr) m_weave_trad1->v.resize(notas0); // [MT-WEAVE] (sus notas trad1 tampoco)
 	WeaveEmpiezaTramo(buffer); // [MT-WEAVE]
+	TrustedDepth::t_capture.on = false; // [MT-WEAVE]
 	return TableResult::Native; // [MT-WEAVE]
 } // [MT-WEAVE]
 // El IB o los argumentos de un worker, sin ObtainBuffer: escritos por la GPU -> hueco; limpios -> el bufer registrado del // [MT-WEAVE]
@@ -5851,7 +5874,7 @@ bool RenderExecutor::WeaveAplica(const Mt::Aparte::Orden<WeaveVk>& o, vk::Comman
 	} // [MT-WEAVE]
 	case A::Comienza: m_context.GetCommandScheduler().BeginRendering(ds->rendering); return true; // [MT-WEAVE]
 	case A::Prueba: // [MT-WEAVE] (al empezar la llamada: mismos buferes registrados, ninguna reescritura del juego)
-		return m_context.GetBufferCache().RegistrationEpoch() == o.x && PageManager::ObservationEpoch() == o.y; // [MT-WEAVE]
+		return m_context.GetBufferCache().RegistrationEpoch() == o.x && PageManager::ObservationEpoch() == o.y && m_context.GetCommandScheduler().CurrentTick() == o.z; // [MT-WEAVE]
 	case A::Rango: { // [MT-WEAVE] (lo que la draw lee: misma epoca de CPU y sin escritura de la GPU desde el worker)
 		auto& bc = m_context.GetBufferCache(); // [MT-WEAVE]
 		return bc.CpuModificationEpoch(o.x, o.y) == o.z && !bc.IsRegionGpuModified(o.x, o.y); // [MT-WEAVE]

@@ -1406,3 +1406,23 @@ Adaptado de DevList1454/KytyPS5 (weave-base, GPL-2): weave-draw.inc, weave-recor
 - tests/WeaveEbrSim.cpp: cache modelada (tabla de nodos reescritos y retirados; rehecha EN SU SITIO bajo Para), W 2/4,
   3 M operaciones: 0 lecturas de liberados, 0 incoherentes, espera de la serie <= 49,6 us (< 50). Control 1 (worker sin
   seccion EBR): 35 528 lecturas de liberados, DETECTADO. Control 2 (serie sin Para): 33 888, DETECTADO. TSan 0 avisos.
+
+## 46. (16/12, int-weave2-b3) Circuito cerrado: lector -> worker (TableDrawWeave) -> salto de la serie
+
+- Lector (graphicsRun.cpp FotoMtWeaveDrawW + WeaveKyty::LectorDraw): por draw copia el estado ENTERO (HW::Context,
+  UserConfig, Shader) y la draw decodificada con las condiciones de TryNativeDirectDraw (DRAW_INDEX_2 / OFFSET_2),
+  TryNativeXprDraws (DRAW_INDEX_INDIRECT) y TryNativeMultiDraw (MULTI con cuenta en el paquete); decal u otra forma: hueco.
+- Worker (weaveKyty.cpp Hace): dentro de Ebr::Entra/Sale y BcMh::ReadSection, su vista CommandBuffer::WeaveVista (handle
+  marcador) con los registros de la foto; WeaveDrawTry calcula la clave de estado entera y llama a TableTry (Role != 0,
+  catalogo compartido) que lleva a TableDrawWeave. Tramos = llamadas seguidas sin hueco (RenderTramo).
+- Indices y argumentos (WeaveObtiene): GPU -> hueco; limpios -> LookupBufferMh (sellos por pagina, indice MH con KYTY_MT=1);
+  CPU (<= 64 KiB) -> copia al anillo del worker con epoca de CPU y de observacion antes y despues (copiaT).
+- Prueba en orden (WeaveAplica): por llamada Accion::Prueba = epoca de registro de buferes + epoca de observacion + tick
+  del envio iguales; por rango leido Accion::Rango = epoca de CPU igual y sin escritura de la GPU. Rangos de V# sucios solo
+  si el worker los copio con esa epoca ANTES de la copia (TableBlocksT anota m_weave_copias); las palabras de la evaluacion
+  de la tabla (runs de TrustedDepth::t_capture) se vuelven a leer DESPUES de leer su epoca y se comparan con el bloque.
+- Serie: RenderConsume(true); en cada draw suelta las parcelas ya pasadas y, si un tramo empieza ahi, lo valida,
+  reproduce (AplicaTrad1Llamada como `antes`) y salta entero. Linea [mt-weave] B3: % de draws reproducidas desde worker
+  y huecos por motivo (forma, store, adjuntos, set, bloques, indices/argumentos, memoria GPU, sucio sin copia, epoca...).
+- Riesgos que quedan sin prueba en el juego: TableEvaluate se ejecuta por primera vez con Role != 0 sin Spec; si una
+  parte se reproduce en otro tick que el del worker se corta (Prueba), lo que puede bajar la cobertura.

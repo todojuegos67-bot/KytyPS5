@@ -780,6 +780,7 @@ private: // [MT-WEAVE]
 	[[nodiscard]] bool WeaveAplica(const Mt::Aparte::Orden<WeaveVk>& o, vk::CommandBuffer vk_buffer); // [MT-WEAVE]
 	[[nodiscard]] TableImageSet* TableSetWeave(TablePair& pair); // [MT-WEAVE]
 	[[nodiscard]] std::pair<Buffer*, uint64_t> WeaveObtiene(uint64_t address, uint64_t size); // [MT-WEAVE] (int-weave2-b3: IB/argumentos del worker)
+	std::vector<uint32_t> m_weave_palabras; // [MT-WEAVE]
 	std::vector<std::array<uint64_t, 3>> m_weave_copias; // [MT-WEAVE] (dir, bytes, epoca de CPU antes de la copia) de la llamada en curso
 	[[nodiscard]] TableImageSet* TableResolveSet(CommandBuffer& buffer, TablePair& pair, const TableVariant* variant,
 	                                             const NativeXprDrawState* draw_state, std::span<const uint32_t> words);
