@@ -921,3 +921,10 @@ de linea).
   (lista de triangulos, indices de 16/32 bits, base y tamano, paso) y de memoria (mapeado, bytes escritos por la GPU: lo
   decide la M). Las que cumplen lo de registros se miden como draw (Entrada sobre todo el bufer de indices). Medida 1 de
   cada 8 draws (el extractor en cada draw alargaba la pasada y el render la esperaba en FotoMtTermina).
+- 3b-1 (KYTY_MT_3B=1): la medida incluye el sondeo (Extraer completo). 3b-2 (KYTY_MT_3B=2): ademas, en el hilo de la foto,
+  cada draw medida que no corta se GRABA de verdad en un secundario (Hilo creado en el hilo de render la primera vez: Pools,
+  StreamBuffer de 32 MiB, Lane 0): ConstruyeDrawT, PrepareBindingsT de VS/PS (con V# pendientes de d5: no se graba en este
+  paso), subidas de flattened_srt / shader_data al anillo del Hilo (256 de alineacion, como NativeUpload), Escrituras,
+  Hilo::Graba; dentro de la Seccion del sondeo (vistas/pipelines vivos). El segmento se descarta al acabar la DCB: nunca
+  llega a la GPU. Indirectas: aun no (la emision indirecta del secundario es el siguiente paso). Log: GRABADAS DE VERDAD EN
+  T y lo no grabado por motivo.
