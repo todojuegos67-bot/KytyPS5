@@ -7,6 +7,7 @@
 // TableStore), y llama a EjecutaSegmento(primer draw) en la posicion de la primera draw de cada segmento (vacio aun).
 // Solo el estado del hilo de render; sin dependencias (lo usa tests/EjecutaSegmentoSim.cpp tal cual).
 #include <array>
+#include <utility>
 #include <cstdint>
 
 namespace Libs::Graphics::Mt::Ejecuta {
@@ -35,6 +36,8 @@ struct Cuenta {
 	uint64_t forzada_ej    = 0; // draw ejecutada por T que la serie habria tenido que grabar (no se graba otra vez)
 	uint64_t diferencias   = 0; // (verificador) firma de T distinta de la de la serie
 	uint64_t verificadas   = 0; // (verificador) draws comparadas
+	uint64_t ganchos       = 0; // (16/12) paquetes del gancho de copia lineal vistos por la serie
+	uint64_t gancho_seg    = 0; // (16/12) VIOLACION: draw del MISMO segmento de T despues de un gancho (la pasada no corto)
 };
 
 struct Hilo {
@@ -46,6 +49,7 @@ struct Hilo {
 	uint64_t        devuelto = 0;    // (hito 6) segmento devuelto a la serie (Foto::seg + 1): sus draws no se marcan
 	bool            con_firma = false; // (hito 6, verificador) la draw marcada trae la firma de T
 	std::array<uint64_t, 4> firma {}; // (verificador) la firma de T de esa draw
+	bool            gancho   = false; // (16/12) hubo un gancho de copia lineal despues de la ultima draw
 	Cuenta          c;
 };
 inline thread_local Hilo t;
@@ -69,6 +73,7 @@ inline bool Paso(const uint32_t* paquete, bool es_draw, bool con_foto, bool grab
 		if (h.seg != 0) ++h.c.dispatch_seg;
 		return false;
 	}
+	const bool gancho = std::exchange(h.gancho, false);
 	if (!con_foto) ++h.c.sin_foto;
 	if (con_foto && grabada && !datos_ok) ++h.c.datos_mal;
 	// (hito 6) Una draw de un segmento YA empezado (ejecutado en su primera draw) va marcada aunque sus datos ya no casen (p. ej.
@@ -85,7 +90,8 @@ inline bool Paso(const uint32_t* paquete, bool es_draw, bool con_foto, bool grab
 		return false;
 	}
 	++h.c.marcadas;
-	if (h.seg == seg + 1) return false;
+	if (h.seg == seg + 1) return h.c.gancho_seg += gancho ? 1u : 0u, false; // (16/12) el segmento ya se ejecuto ANTES de la copia
+	if (gancho && h.ult == seg + 1) ++h.c.gancho_seg;
 	h.seg = seg + 1;
 	if (h.ult == seg + 1) {
 		++h.c.partido;
@@ -128,6 +134,10 @@ inline void Devuelve(Hilo& h = t) noexcept {
 	h.marcada  = false;
 	h.seg      = 0;
 }
+
+// (16/12) La serie en un paquete del gancho de copia lineal (la haga o no): lo que viene detras va despues de la copia;
+// la pasada corta el tramo ahi (CorteT::Razon::Gancho). Una draw del mismo segmento despues cuenta gancho_seg.
+inline void Gancho(Hilo& h = t) noexcept { ++h.c.ganchos, h.gancho = true; }
 
 // El segmento: punto de enganche del paso c. La simulacion de 3c-b lo usa vacio; el emulador (hito 6) llama a
 // FotoMtEjecutaSegmento de graphicsRun.cpp (mt/ejecutaSeg.h).

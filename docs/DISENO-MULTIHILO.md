@@ -1102,3 +1102,16 @@ avisos de uso tras liberar del control de cierre. FotoMt0Check OK. Sintaxis clan
   tambien en la pasada); DCB no copiable u ocupada: sin pasada. [mt-foto] da el desglose de esperas del render.
 - Apagado: FotoMt0Check 1932a3a11 y EjecutaMt0Check 01956ca22 OK (listas con textureCache.h, bufferCache.h, cache-mt.h,
   buffercache-mh.h; fotoStats.h solo en la segunda). Sintaxis clang y -fms-compatibility: mismos errores que 0425a1ca0.
+
+## 38. (16/12) EJECUTA convive con KYTY_DS_LINEAR_COPY_HOOK=1; la copia de la DCB salta los anuncios sellados
+
+- Causa 1: EjecutaActivo rechazaba LINEAR_COPY_HOOK (encendido por Raiz en Demon's Souls). Causa 2 (log 060204-618: "sin
+  fotos por no copiables" 4129/5 s, 100 %): los paquetes del juego tras cada anuncio (~650/fot) llevan 0x63
+  (SET_SH_REG_INDIRECT del cs_memset32) y Reparto::Copia::Toma rechaza toda DCB con 0x63.
+- Ahora: solo =2 (verificacion) bloquea. La pasada corta el tramo en el anuncio (CorteT::Razon::Gancho) y, si esta
+  sellado, salta sus paquetes como la serie (solo registros de compute: las draws no los leen). Toma recibe `opaco`
+  (FotoMtGanchoOpaco) y no mira dentro de un anuncio sellado. La serie llama Ejecuta::Gancho en cada anuncio; una draw del
+  mismo segmento despues cuenta `VIOLACION draw tras gancho` en [mt-ejecuta]. [mt-foto] da las DCB no copiables por opcode.
+- tests/GanchoCopiaSim.cpp: 3 x 1 M DCB (~188 M draws): 0 violaciones, 0 lecturas de 0x63, copiable <=> todos los 0x63 en
+  anuncios sellados; 4 controles detectados; TSan 3 x 20 000: OK. EjecutaSegSim/RepartoSim/CorteDatosSim OK.
+  FotoMt0Check / EjecutaMt0Check OK; sintaxis clang y -fms: mismos errores que c20ef3ac6.

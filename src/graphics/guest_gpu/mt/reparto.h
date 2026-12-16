@@ -174,15 +174,24 @@ struct Copia {
 	bool                  ok   = false;
 	// Hace la copia de `cmds` si es copiable. No copiable (la pasada leeria memoria del juego fuera de la DCB): 0x3f
 	// INDIRECT_BUFFER, 0x63/0x64/0x9f registros indirectos (SH/UCONFIG/CONTEXT), 0x20 SET_PREDICATION, 0x22 COND_EXEC.
-	bool Toma(const uint32_t* cmds, size_t n) {
-		ok = false, orig = cmds;
+	// `opaco` (16/12, gancho de copia lineal de Demon's Souls): palabras de un tramo que la pasada NO lee (lo salta entero,
+	// como la serie), 0 = ninguno. Lo que haya dentro (p. ej. el 0x63 del cs_memset32 del juego) no impide copiar.
+	// `rechazo`: opcode del primer paquete que la hizo no copiable (0x100: paquete no tipo 3 o cortado).
+	uint32_t rechazo = 0;
+	using Opaco      = uint32_t (*)(const uint32_t* p, size_t quedan);
+	bool Toma(const uint32_t* cmds, size_t n, Opaco opaco = nullptr) {
+		ok = false, orig = cmds, rechazo = 0;
 		for (size_t at = 0; at < n;) {
 			const uint32_t h = cmds[at];
 			if (h == 0x80000000u) { ++at; continue; }
 			const uint32_t len = ((h >> 16u) & 0x3fffu) + 2u;
-			if ((h >> 30u) != 3u || len > n - at) return false;
+			if ((h >> 30u) != 3u || len > n - at) return rechazo = 0x100u, false;
+			if (opaco != nullptr) {
+				const uint32_t salta = opaco(cmds + at, n - at);
+				if (salta != 0 && salta <= n - at) { at += salta; continue; }
+			}
 			const uint32_t op = (h >> 8u) & 0xffu;
-			if (op == 0x3fu || op == 0x63u || op == 0x64u || op == 0x9fu || op == 0x20u || op == 0x22u) return false;
+			if (op == 0x3fu || op == 0x63u || op == 0x64u || op == 0x9fu || op == 0x20u || op == 0x22u) return rechazo = op, false;
 			at += len;
 		}
 		datos.assign(cmds, cmds + n);

@@ -23,7 +23,7 @@
 
 namespace Libs::Graphics::Mt::CorteT {
 
-enum class Razon : uint8_t { Ninguna = 0, NoGrabada, Dispatch, Flip, AfterDraw, DirectRun, Xpr, Paquete, Num };
+enum class Razon : uint8_t { Ninguna = 0, NoGrabada, Dispatch, Flip, AfterDraw, DirectRun, Xpr, Paquete, Gancho, Num };
 
 [[nodiscard]] inline const char* Nombre(Razon r) noexcept {
 	switch (r) {
@@ -35,6 +35,7 @@ enum class Razon : uint8_t { Ninguna = 0, NoGrabada, Dispatch, Flip, AfterDraw, 
 		case Razon::DirectRun: return "direct_run";
 		case Razon::Xpr: return "XPR/tabla";
 		case Razon::Paquete: return "paquete con efectos (hito 6)";
+		case Razon::Gancho: return "gancho copia lineal (la serie la hace)";
 		default: return "?";
 	}
 }
