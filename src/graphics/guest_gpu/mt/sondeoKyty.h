@@ -15,6 +15,7 @@
 //     no es la primera de su segmento: descarte desde esa draw (nuevo segmento; en la primera si se hace). Hace falta
 //     preguntarlo ANTES de llamar a Find* (control "M de un acierto que escribe").
 //  3. Con un id/vista/layout distinto: descarte desde esa draw (MaterializarAciertos del orquestador).
+#include "graphics/guest_gpu/mt/copiaKyty.h"
 #include "graphics/guest_gpu/mt/cortesDetalle.h"
 #include "graphics/guest_gpu/mt/sondeo.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
@@ -60,6 +61,12 @@ struct Cache {
 		if (buffers->LookupBufferMh(p.vaddr, p.size, hit)) return true;
 		const uint32_t k = buffers->DiagnosticaFalloMh(p.vaddr, p.size); // (int-cachet, docs §41: desglose del corte)
 		if (k < CortesDetalle::BufNum) CortesDetalle::C().buf[k].fetch_add(1, std::memory_order_relaxed);
+		if (CopiaKyty::Elegible(p.vaddr, p.size, k)) { // (int-cachet §41, arreglo 1: la copia la hace la grabacion)
+			hit       = {};
+			hit.copia = true;
+			CopiaKyty::C().aciertos_copia.fetch_add(1, std::memory_order_relaxed);
+			return true;
+		}
 		return false;
 	}
 	[[nodiscard]] Ticket Imagen(const PetImagen& p, const TexMt::Seccion& seccion) const {

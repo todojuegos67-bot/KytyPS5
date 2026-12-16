@@ -11,7 +11,7 @@ raiz = sys.argv[2] if len(sys.argv) > 2 else '.'
 archivos = ['src/graphics/host_gpu/regionManager.h', 'src/graphics/host_gpu/memoryTracker.h', 'src/graphics/host_gpu/memoryTracker.cpp',
             'src/graphics/host_gpu/renderer/cache/bufferCache.cpp', 'src/graphics/host_gpu/renderer/cache/bufferCache.h',
             'src/graphics/host_gpu/renderer/pipeline/descriptors.cpp', 'src/graphics/host_gpu/renderer/render.h',
-            'src/graphics/guest_gpu/graphicsRun.cpp', 'src/graphics/guest_gpu/mt/extractorKyty.cpp']
+            'src/graphics/guest_gpu/graphicsRun.cpp', 'src/graphics/guest_gpu/mt/extractorKyty.cpp', 'src/graphics/guest_gpu/mt/extractorKyty.h', 'src/graphics/guest_gpu/mt/grabacionKyty.cpp']
 
 
 def sin_marca(t):

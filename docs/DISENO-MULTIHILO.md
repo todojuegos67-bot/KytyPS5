@@ -1282,3 +1282,20 @@ avisos de uso tras liberar del control de cierre. FotoMt0Check OK. Sintaxis clan
 - Validacion: CachetMt0Check (nuevo: regionManager.h, memoryTracker.*, bufferCache.*, descriptors.cpp, render.h,
   graphicsRun.cpp, extractorKyty.cpp), FotoMt0Check 1932a3a11 y EjecutaMt0Check 01956ca22 OK; clang y -fms de
   memoryTracker.cpp y bufferCache.cpp: mismos errores que 17311ad65. CacheTSim y SafepointSim OK.
+- (tercera tanda, sobre 75efa6ac3) **Arreglo 1 ENGANCHADO** (solo KYTY_MT=1): `mt/copiaKyty.h` (envoltura Kyty de
+  CopiaT::HazConPrueba / ValidaCopias, que es el codigo que corre). Sondeo (sondeoKyty.h): un bufer que falla por pagina sin
+  bufer / no cubre / paginas sucias, <= 32 KiB y sin falta de lectura (Memory::ReadFaults) es acierto-COPIA (MhHit::copia).
+  GrabaUltimaDeFoto: VB/IB copia al anillo del Hilo (Hilo::Sube: valla del envio) y grabacionKyty.cpp los liga desde ahi;
+  los V# pequenos (BindingsT::Pendiente, antes corte "d5 pendiente") se copian igual y el V# apunta a la copia; un V# sucio
+  que no va por el anillo corta. Lo copiado sale de DatosDraw::rangos y va a ExtraKyty::copias con su prueba.
+  Serie: UNA linea en FotoMtSegKyty::Prevalida -> CopiaKyty::Valida (observacion del hilo de render == la de la pasada,
+  FijaObservacion al lanzarla; generaciones de las paginas de 16 KiB iguales; IsRegionGpuModified falso); si no, motivo Bufer
+  (segmento a la serie). La serie sigue haciendo MaterializaDraw en su sitio (sube al bufer del juego como siempre).
+  Log [mt-3a]: "COPIAS DE T (arreglo 1)": aciertos-copia, copiadas (MB), fallidas, validadas, invalidas (epoca), escritas por
+  la GPU. Con el verificador de EJECUTA encendido, las draws con VB/IB copiados dan diferencia de firma (otro VkBuffer): esperado.
+  `tests/CopiaKytySim.cpp` (el codigo real HazConPrueba/ValidaCopias; oraculo = lo que la serie leeria en su sitio; puntos de
+  observacion a mitad de DCB, escrituras de la GPU, juego que reescribe tras observar con y sin falta): 4 x 1,2 M draws,
+  0 fallos serie y GPU. Controles: 1 sin observacion -> 1 890; 2 anillo reutilizado -> 4 731/4 970; 3 copia corta ->
+  23 274; 4 sin mirar la GPU -> 7 923. TSan (g++): 0 avisos. Checks: CachetMt0Check 75efa6ac3 (ahora tambien
+  grabacionKyty.cpp y extractorKyty.h), FotoMt0Check, EjecutaMt0Check OK; clang y -fms de graphicsRun, extractorKyty,
+  grabacionKyty, bufferCache: mismos errores que 75efa6ac3.

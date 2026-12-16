@@ -22,6 +22,7 @@
 //    el destino no es flip, mt/flips.h) y AfterDraw (vuelve sin hacer nada fuera del pase de flip), en orden;
 //  - descartar si Flips::Epoca() != plan.epoca_flips o si CapturaModos cambio desde el trozo;
 //  - modo tabla (Modos::tabla): TableStore(...) tras la draw, en orden, con los registros de la draw (instantanea).
+#include "graphics/guest_gpu/mt/copiaKyty.h" // (int-cachet) [MT-EJECUTA]
 #include "graphics/guest_gpu/mt/extractor.h"
 #include "graphics/guest_gpu/mt/corteT.h" // [MT-EJECUTA]
 #include "graphics/guest_gpu/mt/datosDraw.h" // [MT-EJECUTA]
@@ -174,7 +175,8 @@ void MideDeFotoNuevaDcb(); // [MT-BINDT]
 struct ExtraKyty { // [MT-EJECUTA]
 	std::vector<ImageId>                 ids; // [MT-EJECUTA]
 	std::vector<TextureCache::ImageDesc> destinos; // [MT-EJECUTA]
-	void Limpia() { ids.clear(), destinos.clear(); } // [MT-EJECUTA]
+	std::vector<CopiaKyty::Copia>        copias; // (int-cachet §41: rangos leidos de la copia de T; la serie los valida) [MT-EJECUTA]
+	void Limpia() { ids.clear(), destinos.clear(), copias.clear(); } // [MT-EJECUTA]
 }; // [MT-EJECUTA]
 using DatosKyty = DatosDraw::Datos<PreparedBindings, ExtraKyty>; // [MT-EJECUTA]
 // [MT-EJECUTA] (hito 6) Antes de MideDeFoto, en el hilo T: las epocas de retiro (TexMt::g_epoca) y de imagenes leidas ANTES de // [MT-EJECUTA]

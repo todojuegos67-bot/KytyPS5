@@ -159,6 +159,34 @@ template <class Fuente>
 	return Igual(f, p);
 }
 
+// ---- Lo que corre en el emulador (mt/copiaKyty.h es solo la envoltura con los tipos de Kyty) ----
+// Una copia hecha por T: el rango y su prueba.
+struct CopiaHecha {
+	uint64_t dir = 0, tam = 0;
+	Prueba   p {};
+};
+// T: epocas -> bytes (`sube(src, tam)`: reserva y copia en el anillo del hilo) -> epocas otra vez. `f.Observacion()` en T
+// devuelve la observacion de la serie al lanzar la pasada. false: hueco (nada que validar).
+template <class Fuente, class Sube>
+[[nodiscard]] bool HazConPrueba(const Fuente& f, uint64_t dir, uint64_t tam, uint64_t max_bytes, Sube&& sube, CopiaHecha& out) {
+	out.dir = dir, out.tam = tam;
+	if (tam == 0 || tam > max_bytes || !Lee(f, dir, tam, out.p)) return false;
+	std::atomic_thread_fence(std::memory_order_seq_cst); // (epocas antes que los bytes)
+	if (!sube(dir, tam)) return false;
+	std::atomic_thread_fence(std::memory_order_seq_cst); // (bytes antes que la relectura)
+	return Igual(f, out.p);
+}
+// Serie (en orden, antes de ejecutar el segmento): `f.Observacion()` = la del hilo de render AHORA; `gpu(dir, tam)`: alguna
+// pagina escrita por la GPU (bajo su cerrojo). true: todas las copias de la draw valen.
+template <class Fuente, class Gpu, class Rango>
+[[nodiscard]] bool ValidaCopias(const Fuente& f, const Rango& copias, Gpu&& gpu, uint64_t* invalidas = nullptr, uint64_t* gpu_n = nullptr) {
+	for (const auto& c: copias) {
+		if (!Igual(f, c.p)) return invalidas != nullptr && ++*invalidas, false;
+		if (gpu(c.dir, c.tam)) return gpu_n != nullptr && ++*gpu_n, false;
+	}
+	return true;
+}
+
 } // namespace Libs::Graphics::Mt::CopiaT
 
 #endif
