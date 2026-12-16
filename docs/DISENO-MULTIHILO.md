@@ -928,3 +928,26 @@ de linea).
   Hilo::Graba; dentro de la Seccion del sondeo (vistas/pipelines vivos). El segmento se descarta al acabar la DCB: nunca
   llega a la GPU. Indirectas: aun no (la emision indirecta del secundario es el siguiente paso). Log: GRABADAS DE VERDAD EN
   T y lo no grabado por motivo.
+
+## 31. Paso 3c-a (16/12): paquete ExecuteCommands en el flujo de Kyty.Record (nadie lo llama aun)
+
+- Causa: con el grabador (KYTY_VULKAN_RECORDING + paquetes) el primario NO se graba en el hilo de render: record_draw manda
+  cada draw como paquete y las llamadas crudas van a la misma cola, en orden. Un secundario de T tiene que entrar en esa
+  cola en su posicion exacta, no por una llamada directa fuera de ella.
+- `mt/ejecutaFlujo.h` (generico, el mismo en el emulador y en la prueba): la union de GrabacionKyty::Ejecuta por segmento
+  sobre una LISTA (vacio -> valla Libre; descarte -> Suelta y para: ese y los siguientes en serie; barreras previas de quien
+  llama; EndRendering si hay pase abierto; efectos; secundario al paquete; InvalidateGraphicsState; ResumeRendering si su
+  ultimo pase limpia). Secundarios seguidos sin nada grabado entre ellos -> UN paquete; antes de grabar algo en el primario
+  (barrera, End, Resume) se emite el pendiente. Vallas y Slots con el tick de la entrega DESPUES de emitir (como
+  Pools::Execute).
+- `GrabacionKyty::EjecutaEnFlujo(primario, segs, tick, Union, previas)`: CompruebaUnion (I-a/I-b/I-c), tick valido, orden
+  creciente; paquete `ReplayEjecuta` (cabecera primario+n, handles) por EnqueuePacket (cola llena: ReplayInline; sin
+  paquetes: vkCmdExecuteCommands directo). En Kyty.Record: vkCmdExecuteCommands con su dispatcher e
+  InvalidateReplayState (corta la reutilizacion de pipeline/estado dinamico de los paquetes de draw). Detras de
+  KYTY_MT_EJECUTA=1 (sin el: Suelta todos y devuelve 0). Nadie lo llama: `tests/Ejecuta3cCheck.py` (grabacionKyty.{h,cpp}
+  sin las marcas [MT-EJECUTA] == base byte a byte, ningun otro archivo cambiado ni uso en src/, control detectado).
+- `tests/EjecutaFlujoSim.cpp`: hilos T (Slots de un Lane, reutiliza con tick completado), render, Kyty.Record (cola acotada,
+  en linea si se llena) y GPU (expande los secundarios con el contenido del Slot al ejecutar, valida Vulkan, compara con la
+  serie y comprueba la valla). 3 x 1 M segmentos con draws en serie intercaladas (~900 k ejecutados, ~50 k descartes,
+  ~209 k paquetes con varios secundarios): 0 diferencias, 0 invalidos, 0 vallas mal. Controles detectados: orden, pase sin
+  cerrar, valla liberada antes (tambien TSan: 2 avisos), barrera omitida, sin reanudar. TSan 3 x 60 000: 0 avisos.

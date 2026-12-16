@@ -14,8 +14,13 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/shader/shader.h"
 #include "local/frame-gen.h"
+#include "graphics/guest_gpu/mt/ejecutaFlujo.h" // [MT-EJECUTA]
+#ifdef KYTY_LOCAL_VULKAN_RECORDING // [MT-EJECUTA]
+#include "local/vulkan-recording.h" // [MT-EJECUTA]
+#endif // [MT-EJECUTA]
 
 #include <algorithm>
+#include <cstdlib> // [MT-EJECUTA]
 #include <atomic>
 #include <bit>
 #include <limits>
@@ -402,4 +407,92 @@ bool Ejecuta(CommandBuffer& primario, MhSecondaries::Pools& pools, SegmentoKyty&
 	return true;
 }
 
+// [MT-EJECUTA inicio] (paso 3c-a, docs §31)
+bool EjecutaActivo() noexcept {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_MT_EJECUTA");
+		return v != nullptr && v[0] == '1';
+	}();
+	return on;
+}
+
+namespace {
+// El paquete ExecuteCommands: [cabecera][handles]. Se reproduce en Kyty.Record con su dispatcher, en orden con los draws.
+struct CabEjecuta {
+	VkCommandBuffer primario = VK_NULL_HANDLE;
+	uint32_t        n        = 0;
+};
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+void ReplayEjecuta(std::span<const LocalVulkanRecording::Segment> segs, const vk::detail::DispatchLoaderDynamic& d) {
+	const auto& c = *static_cast<const CabEjecuta*>(segs[0].data);
+	EXIT_IF(segs[1].size != c.n * sizeof(VkCommandBuffer));
+	d.vkCmdExecuteCommands(c.primario, c.n, static_cast<const VkCommandBuffer*>(segs[1].data));
+	// Tras un secundario el estado ligado del primario no vale: la reutilizacion de pipeline/estado dinamico de los
+	// paquetes de draw (StateEpoch) se corta, como tras una llamada directa que cambia estado.
+	LocalVulkanRecording::InvalidateReplayState();
+}
+#endif
+void EmiteEjecuta(vk::CommandBuffer primario, std::span<const vk::CommandBuffer> h) {
+	static_assert(sizeof(vk::CommandBuffer) == sizeof(VkCommandBuffer));
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+	const CabEjecuta cab {static_cast<VkCommandBuffer>(primario), static_cast<uint32_t>(h.size())};
+	const LocalVulkanRecording::Segment segs[] {{&cab, sizeof(cab)}, {h.data(), h.size_bytes()}};
+	if (LocalVulkanRecording::PacketsEnabled()) {
+		if (!LocalVulkanRecording::EnqueuePacket(ReplayEjecuta, segs)) LocalVulkanRecording::ReplayInline(ReplayEjecuta, segs);
+		return;
+	}
+#endif
+	primario.executeCommands(static_cast<uint32_t>(h.size()), h.data());
+}
+
+struct FlujoKyty {
+	CommandBuffer&                          primario;
+	std::span<SegmentoKyty* const>          segs;
+	const Union&                            u;
+	const std::function<void(size_t)>&      previas;
+	bool Vacio(size_t i) const { return !segs[i]->seg.draws; }
+	void LibreVacio(size_t i) const { segs[i]->seg.valla->Marcar(Grabacion::Libre); }
+	bool Descarta(size_t i) const { return SeDescartaria(primario, *segs[i], u); }
+	void Suelta(size_t i) const { GrabacionKyty::Suelta(*segs[i]); }
+	bool HayPrevias(size_t) const { return static_cast<bool>(previas); }
+	void Previas(size_t i) const { previas(i); }
+	bool Abierto() const { return primario.IsRendering(); }
+	void Cierra() const { primario.EndRendering(); }
+	void Efectos(size_t i) const {
+		for (const auto& ef: segs[i]->seg.efectos) {
+			if (ef.tipo == Grabacion::Efecto::Tipo::UsoPipeline)
+				(void)BindPipelineHandle(*static_cast<const PipelineCache::Pipeline*>(ef.pipeline_obj));
+			else
+				FrameGen::OnBeginRendering(primario, ef.pase);
+		}
+	}
+	vk::CommandBuffer Handle(size_t i) const { return segs[i]->sec.handle; }
+	void Emite(std::span<const vk::CommandBuffer> h) const { EmiteEjecuta(primario.Handle(), h); }
+	void Marca(size_t i, uint64_t tick) const {
+		if (segs[i]->sec.tick != nullptr) segs[i]->sec.tick->store(tick, std::memory_order_release);
+		segs[i]->seg.valla->Marcar(tick);
+	}
+	void Invalida() const { primario.InvalidateGraphicsState(); }
+	bool Reanuda(size_t i) const { return Grabacion::DejaPaseConLimpieza(segs[i]->seg.ultimo_pase); }
+	void Resume(size_t i) const { primario.ResumeRendering(segs[i]->seg.ultimo_pase); }
+};
+} // namespace
+
+size_t EjecutaEnFlujo(CommandBuffer& primario, std::span<SegmentoKyty* const> segs, uint64_t tick_entrega, const Union& u,
+                      const std::function<void(size_t)>& previas) {
+	if (!EjecutaActivo()) {
+		for (auto* s: segs) Suelta(*s);
+		return 0;
+	}
+	(void)CompruebaUnion(u, false, true);
+	if (tick_entrega == Grabacion::Libre || tick_entrega == Grabacion::Ocupada) EXIT("[mt] EjecutaEnFlujo con un tick invalido\n");
+	for (size_t i = 1; i < segs.size(); ++i)
+		if (segs[i]->sec.order < segs[i - 1]->sec.order) EXIT("[mt] EjecutaEnFlujo: segmentos fuera de orden\n");
+	FlujoKyty p {primario, segs, u, previas};
+	thread_local std::vector<vk::CommandBuffer> pendientes;
+	thread_local std::vector<size_t>            indices;
+	return EjecutaFlujo::Ejecuta(p, segs.size(), tick_entrega, pendientes, indices);
+}
+
+// [MT-EJECUTA fin]
 } // namespace Libs::Graphics::Mt::GrabacionKyty
