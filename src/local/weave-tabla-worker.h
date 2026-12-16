@@ -28,6 +28,7 @@ struct Hallado {
 	std::size_t  variant = 0;
 	const State* state   = nullptr;
 	uint64_t     proved  = 0; // la generacion del mapa de shaders a la que se probaron (0: no hizo falta)
+	uint8_t      var_why = 0; // (Paso::Variante) 0 sin programa, 1 no esta, 2 rechazada, 3 sin pipeline
 };
 
 template <class Table, class Pairs, class States, class Keys, class Prove>
@@ -65,8 +66,10 @@ template <class Table, class Pairs, class States, class Keys, class Prove>
 	// H11-H13: la variante, buscada (variant_hint es del hilo de GPU: ni se lee ni se escribe).
 	const auto variant = std::find_if(pair.variants.begin(), pair.variants.end(),
 	                                  [&](const auto& v) { return v.state == keys.state_key; });
-	if (pair.programs[0] == nullptr || variant == pair.variants.end() || variant->refused || variant->pipeline == nullptr)
+	if (pair.programs[0] == nullptr || variant == pair.variants.end() || variant->refused || variant->pipeline == nullptr) {
+		out.var_why = pair.programs[0] == nullptr ? 0 : variant == pair.variants.end() ? 1 : variant->refused ? 2 : 3;
 		return Paso::Variante; // H9 (un store: hueco)
+	}
 	// H14: el estado de dibujo, del mapa del executor; el ultimo hallado, el del worker.
 	if (keys.last_state == nullptr || keys.last_state_key != keys.state_key) {
 		const auto state_it = states.find(keys.state_key);

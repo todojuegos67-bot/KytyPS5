@@ -2388,6 +2388,7 @@ void RenderExecutor::GrabaDraw(uint64_t submit_id, CommandBuffer& buffer, const 
 #include "native-xpr.inc"
 #include "local/render-desglose.h" // (render-desglose)
 #include <optional>
+extern "C" volatile std::atomic<uint32_t> kyty_local_draw_read_after_write; // [MT-WEAVE] (image.cpp; el worker del weave lo lee en table-xpr.inc)
 #include "table-xpr.inc"
 #if defined(KYTY_LOCAL_VULKAN_RECORDING) // (traslado del weave, DevList1454/KytyPS5-DSW, GPL-2: siempre compilado; se enciende con KYTY_WEAVE=1)
 // (weave-draw.inc, the table path's worker instantiation, comes with table-xpr.inc.)

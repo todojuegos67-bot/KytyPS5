@@ -766,6 +766,53 @@ static BufRes ModeloBuferes(uint64_t draws, uint64_t seed, int control) {
 	return r;
 }
 
+// ---- (int-traslado-worker, set/indices) Modelo del set, los indices/argumentos y la variante del worker ----
+// Proporciones del log 20261216-220605-735 (por 5 s, sobre ~580 000 draws: hechas por workers ~105 000 = 18 %, huecos
+// ~475 000): set 205 000, bufferes 184 000 (indices/args ~todo), variante 53 000, paquete 31 000, memoria+destinos 2 000.
+// El reparto DENTRO de set (no existe / lee-escribe / rechazado / bda) y de indices/args (indices de la CPU / args sucios /
+// sin bufer) NO esta en el log: lo dara [weave-set]. Por eso el modelo barre f_raw (parte de "set" que es lee-escribe) y
+// f_idx (parte de indices/args que son indices de la CPU con epoca) y da un rango.
+// Reglas AHORA (table-xpr.inc): lee-escribe solo es hueco con KYTY_DRAW_READ_AFTER_WRITE (la serie tampoco hace barrera
+// sin el); indices de la CPU se toman con ~epoca y cpu_indices: el turno los sube (SynchronizeAtTurn) antes del empalme o
+// corta si siguen sucios; args sucios y epoca 0 sucia: hueco.
+// Controles (FALLO): SIM_SET_CONTROL=1 indices sucios tomados sin cpu_indices (anotada la epoca de ahora: el turno no los
+// sube); =2 argumentos sucios tomados (el turno no sube argumentos); =3 lee-escribe en el worker con la bandera encendida
+// (falta la barrera por draw que hace la serie).
+struct SetRes { uint64_t draws = 0, made = 0, stale = 0, uploads = 0, cut = 0; };
+static SetRes ModeloSet(uint64_t draws, uint64_t seed, int control, double f_raw, double f_idx, bool raw_flag) {
+	std::mt19937_64                        rng(seed);
+	std::uniform_real_distribution<double> u(0, 1);
+	SetRes                                 r;
+	const double p_pkt = 31.0 / 580, p_var = 53.0 / 580, p_set = 205.0 / 580, p_mem = 2.0 / 580;
+	const double p_buf_after_set = 184.0 / (580 - 31 - 53 - 205); // (de las que pasan el set)
+	for (uint64_t d = 0; d < draws; ++d) {
+		++r.draws;
+		if (u(rng) < p_pkt || u(rng) < p_var / (1 - p_pkt)) continue; // paquete, variante: sin cambio
+		if (u(rng) < p_set / (1 - p_pkt - p_var)) {
+			const bool raw = u(rng) < f_raw;
+			if (!raw) continue;                                   // no existe / rechazado / bda: sigue hueco
+			if (raw_flag && control != 3) continue;               // bandera: hueco, como el fork
+			if (raw_flag && control == 3) { ++r.stale; continue; } // sin la barrera de la serie
+		}
+		if (u(rng) < p_mem) continue;
+		if (u(rng) < p_buf_after_set) {
+			const bool idx_cpu = u(rng) < f_idx;
+			const bool args    = !idx_cpu && u(rng) < 0.5;
+			if (!idx_cpu && !(args && control == 2)) continue; // sigue hueco
+			// tomado sucio: escrito por la CPU; la CPU puede volver a escribir antes del turno (5 %)
+			const bool again = u(rng) < 0.05;
+			const bool marked = args ? false : control != 1;
+			if (!marked) { ++r.stale; continue; } // el turno no lo sube: la GPU leeria lo viejo
+			++r.uploads;
+			if (again && u(rng) < 0.5) { ++r.cut; continue; } // sigue sucio tras subir (escritura en medio): corta
+			++r.made;
+			continue;
+		}
+		++r.made;
+	}
+	return r;
+}
+
 int main(int argc, char** argv) {
 	const uint32_t frames = argc > 1 ? uint32_t(std::atoi(argv[1])) : 20;
 	g_control             = argc > 2 ? std::atoi(argv[2]) : 0;
@@ -788,6 +835,23 @@ int main(int argc, char** argv) {
 		            control, (unsigned long long)b.draws, 100.0 * b.hole_old / n, 100.0 * b.hole_new / n, 100.0 * b.cut_turn / n,
 		            (unsigned long long)b.stale, 100.0 * made_min, 100.0 * made);
 		const bool bad = b.stale != 0;
+		std::printf("%s\n", bad ? "RESULTADO: FALLO DETECTADO" : "RESULTADO: OK");
+		return bad ? 1 : 0;
+	}
+	if (std::getenv("SIM_SET") != nullptr) { // (int-traslado-worker, set/indices)
+		const int  control = std::getenv("SIM_SET_CONTROL") ? std::atoi(std::getenv("SIM_SET_CONTROL")) : 0;
+		bool       bad     = false;
+		const uint64_t n   = uint64_t(frames) * 100000ull;
+		for (const double f_raw: {0.0, 0.5, 1.0})
+			for (const double f_idx: {0.0, 0.5, 1.0})
+				for (const bool flag: {false, true}) {
+					const auto r = ModeloSet(n, seed + uint64_t(f_raw * 10 + f_idx * 100 + flag), control, f_raw, f_idx, flag);
+					std::printf("SET f_raw %.1f f_idx %.1f bandera %d: hechas por workers %.1f %% del TOTAL (log: 18 %%) | subidas "
+					            "en el turno %.1f %% | cortes %.2f %% | viejas %llu\n",
+					            f_raw, f_idx, flag, 100.0 * r.made / r.draws, 100.0 * r.uploads / r.draws, 100.0 * r.cut / r.draws,
+					            (unsigned long long)r.stale);
+					bad |= r.stale != 0;
+				}
 		std::printf("%s\n", bad ? "RESULTADO: FALLO DETECTADO" : "RESULTADO: OK");
 		return bad ? 1 : 0;
 	}

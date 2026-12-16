@@ -241,6 +241,17 @@ enum class BufWhy : uint8_t { Especializado, Escrito, Imagen, LecturaVuelta, Ali
 inline constexpr uint32_t BufWhyKinds = static_cast<uint32_t>(BufWhy::Count);
 inline std::atomic<uint64_t> g_buf_why[BufWhyKinds] {};
 inline std::atomic<uint64_t> g_buf_formateados {0}, g_buf_indice_solo {0}, g_buf_sin_epoca {0}; // (tomados por cada via nueva)
+// (int-traslado-worker, set/variante, linea [weave-set]) Por que TableSetT<Weave::Worker> no dio set, y por que la
+// busqueda de la variante (WeaveTabla::Busca / LeePipelineMt) fue hueco. IaWhy: el desglose de "indices/args".
+enum class SetWhy : uint8_t { NoExiste, Rechazado, Bda, LeeEscribe, Count };
+enum class VarWhy : uint8_t { SinPrograma, NoEsta, Rechazada, SinPipeline, HandleNulo, Count };
+enum class IaWhy : uint8_t { ArgsSucios, SucioEpoca0, SinBufer, Count };
+inline std::atomic<uint64_t> g_set_why[static_cast<uint32_t>(SetWhy::Count)] {};
+inline std::atomic<uint64_t> g_var_why[static_cast<uint32_t>(VarWhy::Count)] {};
+inline std::atomic<uint64_t> g_ia_why[static_cast<uint32_t>(IaWhy::Count)] {};
+inline std::atomic<uint64_t> g_set_validar {0}, g_ia_cpu_tomados {0}; // (sets sin probar validados por el turno; IB de la CPU subidos por el turno)
+template <class E>
+inline void Cuenta(std::atomic<uint64_t>* tabla, E e) noexcept { tabla[static_cast<uint32_t>(e)].fetch_add(1, std::memory_order_relaxed); }
 
 // --- Threads, the feed and the parcels (weave.cpp) ---
 

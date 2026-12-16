@@ -451,6 +451,33 @@ static void WeaveLiveLine() {
 	            (unsigned long long)(buf_holes > why_sum ? buf_holes - why_sum : 0), (unsigned long long)(fmt - prev_fmt),
 	            (unsigned long long)(idx - prev_idx), (unsigned long long)(e0 - prev_e0));
 	prev_fmt = fmt, prev_idx = idx, prev_e0 = e0;
+	// (int-traslado-worker, [weave-set]) El desglose de "set" y "variante", y de "indices/args" de [weave-buf].
+	const auto delta = [](std::atomic<uint64_t>* tabla, uint64_t* prev, uint32_t n, uint64_t* out) {
+		for (uint32_t i = 0; i < n; ++i) {
+			const uint64_t v = tabla[i].load(std::memory_order_relaxed);
+			out[i] = v - prev[i], prev[i] = v;
+		}
+	};
+	constexpr uint32_t nset = static_cast<uint32_t>(Weave::SetWhy::Count), nvar = static_cast<uint32_t>(Weave::VarWhy::Count),
+	                   nia = static_cast<uint32_t>(Weave::IaWhy::Count);
+	static uint64_t prev_set[nset] {}, prev_var[nvar] {}, prev_ia[nia] {}, prev_val = 0, prev_cpu = 0;
+	uint64_t        sw[nset] {}, vw[nvar] {}, iw[nia] {};
+	delta(Weave::g_set_why, prev_set, nset, sw);
+	delta(Weave::g_var_why, prev_var, nvar, vw);
+	delta(Weave::g_ia_why, prev_ia, nia, iw);
+	const uint64_t val = Weave::g_set_validar.load(std::memory_order_relaxed), cpu = Weave::g_ia_cpu_tomados.load(std::memory_order_relaxed);
+	const uint64_t set_holes = miss[static_cast<uint32_t>(Weave::Miss::Set)];
+	const uint64_t set_sum   = sw[0] + sw[1] + sw[2] + sw[3];
+	std::printf("[weave-set] set %llu: no-existe %llu rechazado %llu bda %llu lee-escribe %llu otro %llu | validados por el turno %llu | "
+	            "variante %llu: sin-programa %llu no-esta %llu rechazada %llu sin-pipeline %llu handle-nulo %llu | indices/args: "
+	            "args-sucios %llu sucio-epoca0 %llu sin-bufer %llu, indices de la CPU tomados (sube el turno) %llu\n",
+	            (unsigned long long)set_holes, (unsigned long long)sw[0], (unsigned long long)sw[1], (unsigned long long)sw[2],
+	            (unsigned long long)sw[3], (unsigned long long)(set_holes > set_sum ? set_holes - set_sum : 0),
+	            (unsigned long long)(val - prev_val), (unsigned long long)miss[static_cast<uint32_t>(Weave::Miss::Variant)],
+	            (unsigned long long)vw[0], (unsigned long long)vw[1], (unsigned long long)vw[2], (unsigned long long)vw[3],
+	            (unsigned long long)vw[4], (unsigned long long)iw[0], (unsigned long long)iw[1], (unsigned long long)iw[2],
+	            (unsigned long long)(cpu - prev_cpu));
+	prev_val = val, prev_cpu = cpu;
 	std::fflush(stdout);
 }
 
