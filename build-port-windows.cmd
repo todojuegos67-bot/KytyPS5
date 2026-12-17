@@ -39,7 +39,7 @@ if not exist "%ROOT%_Build\deps\xess\inc\xess\xess_vk.h" (
 rem Una carpeta de compilacion configurada antes de tener las cabeceras no las ve (CMake solo mira al configurar):
 rem si su build.ninja no tiene KYTY_FRAMEGEN_STREAMLINE, se fuerza configurar otra vez.
 if exist "%ROOT%_Build\port\build.ninja" (
-	findstr /m /c:"KYTY_FRAMEGEN_STREAMLINE" "%ROOT%_Build\port\build.ninja" >nul || del /q "%ROOT%_Build\port\CMakeCache.txt"
+	findstr /m /c:"KYTY_FRAMEGEN_STREAMLINE" "%ROOT%_Build\port\build.ninja" >nul || del /q "%ROOT%_Build\port\CMakeCache.txt" "%ROOT%_Build\port\build.ninja"
 )
 if not exist "%ROOT%_Build\deps\fsr-sdk\Kits\FidelityFX\api\include" (
 	echo Bajando las cabeceras del SDK de FSR 2.4...
