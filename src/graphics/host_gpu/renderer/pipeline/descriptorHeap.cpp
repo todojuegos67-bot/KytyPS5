@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
+#include "local/weave.h" // wolv-weave-b (2f)
 
 #include "common/assert.h"
 #include "common/profiler.h"
@@ -42,6 +43,9 @@ DescriptorHeap::~DescriptorHeap() {
 
 vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout, uint32_t max_batch) {
 	KYTY_PROFILER_FUNCTION();
+	// wolv-weave-b (2f): el monton de conjuntos es del contexto (hilo GPU, sin candado, por CurrentTick): el draw de un
+	// worker del weave se corta (un monton por worker es del empalme, 2h).
+	if (Weave::OffGpuThread()) [[unlikely]] Weave::Refuse("conjunto-descriptores");
 	EXIT_IF(layout == nullptr);
 	max_batch = std::clamp(max_batch, 1u, DescriptorSetBatch);
 

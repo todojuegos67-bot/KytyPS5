@@ -2084,6 +2084,14 @@ ImageId TextureCache::FindImageNoCreate(const ImageDesc& desc, bool exact_format
 }
 
 ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
+	// wolv-weave-b (2f): a weave worker takes what FindImageNoCreate finds, or its draw is cut (Weave::Refused).
+	if (Weave::OffGpuThread()) [[unlikely]] {
+		ValidateImageDesc(desc);
+		WeaveImageMiss miss = WeaveImageMiss::None;
+		const auto     id   = FindImageNoCreate(desc, exact_format, miss);
+		if (miss != WeaveImageMiss::None) Weave::Refuse(WeaveImageMissName(miss));
+		return id;
+	}
 	const CpuCost::Phase cpu_phase_("FindImage");
 	auto& command = m_scheduler.Current();
 	if (command.IsInvalid()) {
@@ -2537,6 +2545,9 @@ void TextureCache::PollWatchImageDumps() {
 }
 
 vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
+	// wolv-weave-b (2f): ligar una textura toca la imagen (uso, refresco, subida, descarga): hilo GPU. El draw de un
+	// worker del weave se corta.
+	if (Weave::OffGpuThread()) [[unlikely]] Weave::Refuse("textura");
 	QueueShare::NoteImage(id.index, false); // KYTY_QUEUE_STATS, [queue-share]: sampled or read storage
 	std::scoped_lock lock {m_lock};
 	DumpTextureNote(id);
@@ -2597,6 +2608,9 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 }
 
 vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) {
+	// wolv-weave-b (2f): acquiring a target writes the image (gpu-modified, refresh, commit, download, metadata): the
+	// GPU thread's, in order. A weave worker's draw is cut.
+	if (Weave::OffGpuThread()) [[unlikely]] Weave::Refuse("draw-targets");
 	if (desc.type != BindingType::RenderTarget) {
 		EXIT("TextureCache: invalid color-target binding\n");
 	}
@@ -2622,6 +2636,9 @@ vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) 
 }
 
 vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
+	// wolv-weave-b (2f): acquiring a target writes the image (gpu-modified, refresh, commit, download, metadata): the
+	// GPU thread's, in order. A weave worker's draw is cut.
+	if (Weave::OffGpuThread()) [[unlikely]] Weave::Refuse("draw-targets");
 	if (desc.type != BindingType::DepthTarget) {
 		EXIT("TextureCache: invalid depth-target binding\n");
 	}
@@ -2664,6 +2681,7 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 }
 
 void TextureCache::MarkGpuWritten(ImageId id) {
+	if (Weave::OffGpuThread()) [[unlikely]] Weave::Refuse("imagen-escrita"); // wolv-weave-b (2f): hilo GPU, en orden
 	QueueShare::NoteImage(id.index, true); // KYTY_QUEUE_STATS, [queue-share]: a shader's storage write
 	std::scoped_lock lock {m_lock};
 	auto&            image = m_slot_images[id];
@@ -3128,6 +3146,7 @@ bool TextureCache::DownloadImageMemory(ImageId id, bool evicting,
 }
 
 void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
+	if (Weave::OffGpuThread()) [[unlikely]] Weave::Refuse("imagen-escrita"); // wolv-weave-b (2f): hilo GPU, en orden
 	if (!GuestRange {address, size}.Valid()) {
 		return;
 	}

@@ -109,6 +109,16 @@ inline void Distrust(const char* reason) noexcept {
 	return true;
 }
 
+// wolv-weave-b (2f): a cache lookup a worker cannot make without creating, uploading or waiting (its caller would
+// dereference a null answer) cuts the draw: the lookup throws Refused (Refuse, weave.cpp) at its entry, the worker
+// catches it around the draw packet (weave-draw.cpp) and the parcel is distrusted with `what`. Thrown only on a weave
+// thread (OffGpuThread()); on the GPU thread, and always without the weave, nothing is thrown. Every .cpp between the
+// throw and the catch is built with exceptions (CMakeLists.txt; clang-cl: /EHsc).
+struct Refused {
+	const char* what = nullptr;
+};
+[[noreturn]] void Refuse(const char* what);
+
 // --- Safepoints ---
 
 // Hold: the GPU thread, around a structural write of what workers read (pairs, variants, sets, draw states and their

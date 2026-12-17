@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 
 #include "common/assert.h"
+#include "local/weave.h" // wolv-weave-b (2f)
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "gpu_tiler_shaders/fault_buffer_process_spv.h"
@@ -92,9 +93,12 @@ FaultManager::~FaultManager() {
 Buffer* FaultManager::GetFaultBuffer() noexcept {
 	// Construction happens before the scheduler is active. Initialize on the GPU
 	// thread at first binding, before any shader can read or claim the record.
-	if (!m_initialized) {
+	if (!m_initialized.load(std::memory_order_acquire)) {
+		// wolv-weave-b (2f): la primera vez graba el relleno y marca: del hilo GPU. Un worker del weave desconfia (y no
+		// graba nada: un rechazo del Recorder aqui dentro, noexcept, seria std::terminate).
+		if (Weave::KeepsOut("bufer-de-fallos")) return &m_fault_buffer;
 		m_fault_buffer.Fill(0, m_fault_buffer.Size(), 0);
-		m_initialized = true;
+		m_initialized.store(true, std::memory_order_release);
 	}
 	return &m_fault_buffer;
 }

@@ -1,6 +1,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_BUFFERCACHE_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_BUFFERCACHE_H_
 
+#include "local/weave.h" // wolv-weave-b (2f)
 #include "common/abi.h"
 #include "common/common.h"
 #include "common/lruCache.h"
@@ -293,6 +294,7 @@ public:
 	                                                  uint64_t host_offset);
 	// The next sync of the range uploads it from guest memory (KYTY_SYNC_TOGGLE_MODE=upload).
 	void                            MarkRegionCpuModified(uint64_t vaddr, uint64_t size) {
+		if (Weave::OffGpuThread()) [[unlikely]] Weave::Refuse("region-cpu"); // wolv-weave-b (2f): hilo GPU, en orden
 		m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
 	}
 	void                            ProcessFaultBuffer();

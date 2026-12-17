@@ -8236,6 +8236,17 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
     const HW::ShaderRegisters& sh, const HW::Context& context, const HW::UserConfig& user_config,
     std::span<const Prospero::ColorComponentMapping, 8> target_export_mapping, bool pixel_active,
     std::array<ShaderVertexInputInfo, 3>& vertex_info, ShaderPixelInputInfo& pixel_info) {
+	// wolv-weave-b (2f): a weave worker takes the programs GetGraphicsProgramsNoCreate finds with its thread's
+	// WeaveProgram::Worker, or its draw is cut (Weave::Refused). No programs and no miss: what this function gives
+	// when the stages cannot be described (the draw is skipped, as on the GPU thread).
+	if (Weave::OffGpuThread()) [[unlikely]] {
+		WeaveProgram::Lookup lookup;
+		auto programs = GetGraphicsProgramsNoCreate(vertex_regs, pixel_regs, sh, context, user_config,
+		                                            target_export_mapping, pixel_active, vertex_info, pixel_info,
+		                                            WeaveProgram::ThreadWorker(), lookup);
+		if (lookup.miss != WeaveProgram::Miss::None) Weave::Refuse(WeaveProgram::MissName(lookup.miss));
+		return programs;
+	}
 	const CpuCost::Phase cpu_phase_("GetGraphicsPrograms");
 	std::array<ShaderParams, 3> vertex_params;
 	ShaderParams                pixel_params;
@@ -8587,6 +8598,15 @@ PipelineCache::Pipeline* PipelineCache::TryGetGraphicsPipeline(
     const ShaderPixelInputInfo* ps_input_info, vk::PrimitiveTopology topology,
     bool primitive_restart_enable, const GraphicsPrograms& programs, bool may_defer,
     WeavePipeline::Lookup* weave_lookup) {
+	// wolv-weave-b (2f): a weave worker never creates, waits or counts: the finished pipeline (FindNoCreate, below,
+	// through weave_lookup) or its draw is cut (Weave::Refused).
+	if (weave_lookup == nullptr && Weave::OffGpuThread()) [[unlikely]] {
+		WeavePipeline::Lookup lookup;
+		auto* pipeline = TryGetGraphicsPipeline(colors, depth, vertex_info, command, ps_input_info, topology,
+		                                        primitive_restart_enable, programs, may_defer, &lookup);
+		if (pipeline == nullptr) Weave::Refuse(WeavePipeline::MissName(lookup.miss));
+		return pipeline;
+	}
 	const auto& vs_input_info  = vertex_info.front();
 	const auto& vertex_program = programs.vertex[0];
 	const auto& pixel_program  = programs.pixel;

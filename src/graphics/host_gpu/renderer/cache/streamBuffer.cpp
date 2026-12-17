@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+#include "local/weave.h" // wolv-weave-b (2f)
 #include "graphics/host_gpu/renderer/staleHooks.h"
 #include "common/systemInfo.h"
 #include "common/fpsLog.h"
@@ -1193,6 +1194,8 @@ bool StreamBuffer::NormalizeReservation(bool coherent, uint64_t atom, uint64_t& 
 
 std::pair<uint8_t*, uint64_t> StreamBuffer::Map(uint64_t size, uint64_t alignment,
                                                 bool allow_wait) {
+	// wolv-weave-b (2f): el anillo es del hilo GPU (en orden con sus envios): el draw de un worker del weave se corta.
+	if (Weave::OffGpuThread()) [[unlikely]] Weave::Refuse("subida-stream");
 	if (Mapped().empty()) {
 		return {nullptr, 0};
 	}

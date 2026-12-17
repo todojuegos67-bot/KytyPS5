@@ -125,6 +125,13 @@ struct Worker {
 	void BeginParcel() noexcept { reads.Clear(); }
 };
 
+// (2f) El Worker del hilo que llama: el de cada worker del weave (GetGraphicsPrograms lo usa en un hilo del weave; el
+// cuerpo del worker llama a BeginParcel al empezar cada parcela). Uno por hilo; el hilo GPU no lo usa nunca.
+[[nodiscard]] inline Worker& ThreadWorker() noexcept {
+	thread_local Worker worker;
+	return worker;
+}
+
 // Recursos del worker por entrada de programa (las entradas no se borran nunca mientras vive la cache).
 template <class State>
 struct WorkerStates {

@@ -72,6 +72,13 @@ std::atomic<bool>   g_active {false};
 thread_local Thread t_thread = Thread::None;
 thread_local const char* t_distrust = nullptr; // wolv-weave-b (2e): weave.h Distrust
 
+// wolv-weave-b (2f): weave.h. Only a weave thread reaches here (each caller checks OffGpuThread() first): a throw on
+// the GPU thread would leave the frame, which nothing there catches.
+void Refuse(const char* what) {
+	EXIT_IF(t_thread == Thread::None);
+	throw Refused {what};
+}
+
 namespace {
 
 // The spins before a reader or worker with nothing to do blocks (while the spin gate is open).

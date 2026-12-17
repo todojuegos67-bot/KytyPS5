@@ -1,6 +1,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_TEXTURECACHE_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_TEXTURECACHE_H_
 
+#include "local/weave.h" // wolv-weave-b (2f)
 #include <chrono>
 #include "common/abi.h"
 #include "common/common.h"
@@ -96,7 +97,8 @@ public:
 	[[nodiscard]] Image*        TryGetImage(ImageId id) { return m_slot_images.try_get(id); }
 	[[nodiscard]] Image&        GetImage(ImageId id) {
 		auto& image = m_slot_images[id];
-		TouchImage(image);
+		// wolv-weave-b (2f): el uso (LRU) es del hilo GPU; el de un worker del weave lo debe el empalme (TouchSpeculated).
+		if (!Weave::OffGpuThread()) [[likely]] TouchImage(image);
 		return image;
 	}
 	void MarkGpuWritten(ImageId id);

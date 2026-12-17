@@ -4466,6 +4466,13 @@ BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
 	if (vaddr == 0) {
 		return NULL_BUFFER_ID;
 	}
+	// wolv-weave-b (2f): a weave worker takes a registered buffer (RegisteredBuffer: FindBuffer's lookup without
+	// CreateBuffer), or its draw is cut.
+	if (Weave::OffGpuThread()) [[unlikely]] {
+		const auto id = RegisteredBuffer(vaddr, size);
+		if (!id) Weave::Refuse(WeaveBufferMissName(WeaveBufferMiss::Absent));
+		return id;
+	}
 	if (!GuestRange {vaddr, size}.Valid()) {
 		EXIT("BufferCache: invalid buffer discovery request\n");
 	}
@@ -5994,6 +6001,13 @@ bool BufferWriteRefreshesImages() {
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t size,
                                                        bool is_written, bool is_texel_buffer,
                                                        BufferId id, bool needs_device_address) {
+	// wolv-weave-b (2f): a weave worker takes what ObtainBufferNoCreate finds, or its draw is cut (Weave::Refused).
+	if (Weave::OffGpuThread()) [[unlikely]] {
+		WeaveBufferMiss miss = WeaveBufferMiss::None;
+		const auto      found = ObtainBufferNoCreate(vaddr, size, is_written, is_texel_buffer, id, miss);
+		if (miss != WeaveBufferMiss::None) Weave::Refuse(WeaveBufferMissName(miss));
+		return found;
+	}
 	const CpuCost::Phase cpu_phase_("ObtainBuffer");
 	QueueShare::NoteBuffer(vaddr, size, is_written); // KYTY_QUEUE_STATS, [queue-share]
 	// [tex-offload]: a buffer over a texture that lives only in VRAM: the texture's bytes back in RAM first
@@ -6141,6 +6155,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNoCreate(uint64_t vaddr, u
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferWritten(uint64_t vaddr, uint64_t size,
                                                               uint64_t written_vaddr,
                                                               uint64_t written_size, BufferId id) {
+	// wolv-weave-b (2f): a GPU write is the GPU thread's, in order (MarkGpuWritten): a weave worker's draw is cut.
+	if (Weave::OffGpuThread()) [[unlikely]] Weave::Refuse(WeaveBufferMissName(WeaveBufferMiss::Written));
 	const ObtainPath path_("ObtainBufferWritten");
 	auto& command = m_scheduler.Current();
 	if (command.IsInvalid() || !GuestRange {vaddr, size}.Valid() ||
@@ -6817,6 +6833,8 @@ bool BufferCache::PredictedChangedIn(uint64_t since_generation, uint64_t vaddr, 
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferTracked(uint64_t vaddr, uint64_t size,
                                                               BufferId id) {
+	// wolv-weave-b (2f): un bufer escrito con seguimiento es del hilo GPU, en orden: el draw de un worker se corta.
+	if (Weave::OffGpuThread()) [[unlikely]] Weave::Refuse(WeaveBufferMissName(WeaveBufferMiss::Written));
 	const ObtainPath path_("ObtainBufferTracked");
 	QueueShare::NoteBuffer(vaddr, size, true); // KYTY_QUEUE_STATS, [queue-share]
 	if (IsBufferInvalid(id) || !m_slot_buffers[id].IsInBounds(vaddr, size)) {
@@ -7928,6 +7946,8 @@ int BufferCache::TexOffloadConflict(uint64_t vaddr, uint64_t size) {
 }
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, uint64_t size) {
+	// wolv-weave-b (2f): sube o copia imagenes (hilo GPU): el draw de un worker se corta.
+	if (Weave::OffGpuThread()) [[unlikely]] Weave::Refuse("bufer-de-imagen");
 	const ObtainPath path_("ObtainBufferForImage");
 	if (!GuestRange {vaddr, size}.Valid()) {
 		EXIT("BufferCache: invalid image source\n");
