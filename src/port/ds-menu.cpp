@@ -4089,8 +4089,10 @@ void Draw(float width, float height) {
 							s.kbm_camera = std::clamp(static_cast<int>(std::lround(cam)), 5, 15);
 						restart_note(s.kbm_camera != l.kbm_camera);
 					}
-					CheckRow("Cámara instantánea (frame warp)", s.kbm_warp != l.kbm_warp, s.kbm_warp,
-					         "La imagen gira con el ratón antes de que el juego dibuje el siguiente fotograma: la cámara responde al instante.");
+					ImGui::EndDisabled(); // (fork-weave-warp: also with the pad, without keyboard and mouse)
+					CheckRow("Cámara instantánea (warp)", s.kbm_warp != l.kbm_warp, s.kbm_warp,
+					         "La imagen se desplaza con el giro del ratón o del mando leído justo antes de mostrarla, también en los fotogramas de la frame generation: la cámara responde como si el juego fuera a los FPS que ves. El HUD no se mueve. Reiniciar.");
+					ImGui::BeginDisabled(!s.kbm);
 					{
 						std::string cal = s.kbm_calibrate ? "1" : "0";
 						static const Choice cal_items[] = {{"0", "No"}, {"1", "En el próximo inicio"}};
@@ -5506,8 +5508,10 @@ void LauncherControls(Settings& s) {
 		            "La velocidad máxima de giro de la cámara del juego con teclado y ratón. 10 = el máximo del menú del juego. 11-15 (extra, experimental): más rápido que el menú; si la cámara hace cosas raras, vuelve a 10. Con el ratón en modo directo (por defecto, KYTY_KBM_DIRECT) ya no limita al ratón: el ratón gira la cámara exactamente su ángulo, sin tope; solo afecta al stick.",
 		            12, 190))
 			s.kbm_camera = std::clamp(static_cast<int>(std::lround(cam)), 5, 15);
-		LCheck(y + U(20), "Cámara instantánea", s.kbm_warp,
-		       "Cámara instantánea (frame warp): la imagen gira con el ratón antes de que el juego dibuje el siguiente fotograma: la cámara responde al instante.", 216);
+		ImGui::EndDisabled(); // (fork-weave-warp: also with the pad, without keyboard and mouse)
+		LCheck(y + U(20), "Cámara instantánea (warp)", s.kbm_warp,
+		       "La imagen se desplaza con el giro del ratón o del mando leído justo antes de mostrarla, también en los fotogramas de la frame generation: la cámara responde como si el juego fuera a los FPS que ves. El HUD no se mueve. Reiniciar.", 216);
+		ImGui::BeginDisabled(!s.kbm);
 		RowEnd(y, 58);
 	}
 	{
@@ -9626,7 +9630,9 @@ bool DrawKbm(float width, float height, float unit) {
 	ImGui::SliderFloat(I18n::T("Antizona muerta"), &g_edit.kbm_antidz, 0.0f, 0.5f, "%.2f");
 	ImGui::SetNextItemWidth(520 * unit);
 	ImGui::SliderInt(I18n::T("Velocidad de cámara (ratón)"), &g_edit.kbm_camera, 5, 15);
-	ImGui::Checkbox(I18n::T("Cámara instantánea (frame warp)"), &g_edit.kbm_warp);
+	ImGui::EndDisabled(); // (fork-weave-warp: also with the pad)
+	ImGui::Checkbox(I18n::T("Cámara instantánea (warp)"), &g_edit.kbm_warp);
+	ImGui::BeginDisabled(!g_edit.kbm);
 	if (g_mouse != nullptr) {
 		const float h = 230 * unit, w = h * g_mouse_w / std::max(1, g_mouse_h);
 		const ImVec2 at = {ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - w - 24 * unit, ImGui::GetWindowPos().y + 8 * unit};

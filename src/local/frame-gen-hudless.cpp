@@ -301,8 +301,12 @@ void InitializeHudless() {
 }
 
 void EnableHudlessForWarp() {
-	if (g_hudless) return; // (KYTY_FG_HUDLESS with DLSS-G: the warp is off with frame generation anyway)
+	// (fork-weave-warp) With DLSS-G's own HUD-less image (KYTY_FG_HUDLESS) the warp samples it and writes it back too.
 	g_hudless_warp = true;
+	if (g_hudless) {
+		Report("the HUD-less image sampled and written back by KYTY_KBM_WARP (DLSS-G)");
+		return;
+	}
 	g_hudless      = true;
 	Report("the HUD-less image for KYTY_KBM_WARP (no frame generation)");
 }

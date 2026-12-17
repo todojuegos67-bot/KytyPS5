@@ -116,8 +116,7 @@ struct Presenter::Frame {
 	bool                   scene        = false; // the game's 3D view (FrameGen::TakeScene)
 	bool                   menu         = false; // its interface (a menu) at 16:9 in the middle (FrameGen::TakeMenu)
 	uint64_t               anti_lag_frame = 0;   // the frame AMD Anti-Lag numbered it (AntiLag::Flip), 0: none
-	uint64_t               kbm_seq        = 0;   // KYTY_KBM_WARP: the pad reads it shows (HostInputKbmOnFlip)
-	int64_t                warp_mark      = 0;   // KYTY_KBM_WARP: the direct camera's yaw turned by then
+	KbmWarp::Mark          warp_mark {};         // KYTY_KBM_WARP: the turn it shows (mouse reads, direct camera, pad)
 
 	void Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format);
 	void Transit(vk::CommandBuffer command, vk::ImageLayout layout, vk::AccessFlags2 access);
@@ -1994,7 +1993,10 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, VulkanImage& sourc
 	// (Traído de kytyps5, GPL-2) KYTY_KBM_WARP: the game's 3D view reprojected by the mouse turn it does not show yet.
 	VulkanImage* warped = nullptr;
 	if (m_warp.on && scene && !menu && target == nullptr && src_x == 0 && src_w == source.extent.width)
-		warped = KbmWarp::Record(m_window.graphic_ctx, vk_command, source, source_view, m_warp.hudless, m_warp.yaw, m_warp.pitch);
+		warped = KbmWarp::Record(m_window.graphic_ctx, vk_command, source, source_view, m_warp.hudless, m_warp.turn,
+		                         m_warp.write_hudless);
+	else if (m_warp.on)
+		KbmWarp::NoteSkipped(target != nullptr ? "fg-linux" : "recorte-16:9");
 	m_warp = {};
 	if (warped != nullptr) {
 		vk_command.blitImage(warped->image, vk::ImageLayout::eTransferSrcOptimal, dst_image,
@@ -2226,7 +2228,8 @@ Swapchain::Status Swapchain::Present() {
 }
 
 Presenter::Presenter(WindowContext& window): m_impl(std::make_unique<Impl>(window)) {
-	if (KbmWarp::On()) FrameGen::EnableHudlessForWarp(); // (KYTY_KBM_WARP: the HUD-less image without frame generation)
+	// (KYTY_KBM_WARP: the HUD-less image without frame generation and with DLSS-G; FSR 3 has its own, RecordHudless.)
+	if (KbmWarp::On() && !FrameGen::UsesFsr()) FrameGen::EnableHudlessForWarp();
 	m_impl->thread = std::jthread([this](std::stop_token token) { PresentLoop(std::move(token)); });
 }
 
@@ -2243,10 +2246,7 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 	frame->hdr              = hdr;
 	frame->blank            = false;
 	frame->anti_lag_frame   = AntiLag::Flip();
-	if (KbmWarp::On()) { // (the turn this flip's frame shows: the warp shifts by what came after)
-		frame->kbm_seq   = HostInputKbmOnFlip();
-		frame->warp_mark = Loader::DemonsSoulsCamera::DirectTurnedMark();
-	}
+	if (KbmWarp::On()) frame->warp_mark = KbmWarp::TakeMark(); // (the turn this flip's frame shows: the warp shifts by what came after)
 	RenderLockGuard render_lock(m_impl->renderer.GetMutex());
 	auto&             image = m_impl->ResolveSurface(info);
 	if (image.backing.format == vk::Format::eUndefined) {
@@ -2485,6 +2485,7 @@ void Presenter::Present(Frame& frame, bool reuse) {
 #endif
 
 	const auto overlay_visual = GetSystemOverlayVisualState();
+	KbmWarp::Turn warp_read {}; // (KYTY_KBM_WARP) the turn this present's warp read
 	auto&      swapchain  = m_impl->swapchain;
 	auto*      hud        = m_impl->UpdateHud(reuse);
 	// The guest's own frames choose the color space (PQ or SDR); black and blank flips keep the current one.
@@ -2526,17 +2527,22 @@ void Presenter::Present(Frame& frame, bool reuse) {
 				    (static_cast<float>(hud->drawn.offset.x - region.offset.x) + static_cast<float>(hud->drawn.extent.width) + margin) / w,
 				    (static_cast<float>(hud->drawn.offset.y - region.offset.y) + static_cast<float>(hud->drawn.extent.height) + margin) / h);
 			}
-			if (KbmWarp::On() && frame.scene && !frame.menu) { // (KYTY_KBM_WARP, once per presented frame)
+			// (KYTY_KBM_WARP) FSR 3: FFX presents real and generated frames itself, each warped in its presentCallback
+			// (KbmWarp::RecordFsrPresent) with this frame's mark; otherwise once per presented frame here, the turn read
+			// now, just before recording the present.
+			if (KbmWarp::On() && FrameGen::OwnsSwapchain()) {
+				KbmWarp::NoteFsrFrame(frame.scene && !frame.menu && !reuse ? frame.warp_mark : KbmWarp::Mark {});
+			} else if (KbmWarp::On() && frame.scene && !frame.menu) {
 				KbmWarp::Pending warp;
-				warp.on      = true;
-				warp.hudless = frame.fg.hudless.has_image ? frame.fg.hudless.image.get() : nullptr;
-				double yaw = 0.0, pitch = 0.0, direct = 0.0;
-				if (!HostInputKbmWarpDegrees(frame.kbm_seq, &yaw, &pitch)) yaw = pitch = 0.0;
-				// The direct mouse camera turns by exactly counts x degrees per count: its yaw is the calibrated one.
-				if (Loader::DemonsSoulsCamera::DirectWarpYawDeg(frame.warp_mark, &direct)) yaw = direct;
-				warp.yaw   = yaw;
-				warp.pitch = pitch;
+				warp.on            = true;
+				warp.hudless       = frame.fg.hudless.has_image ? frame.fg.hudless.image.get() : nullptr;
+				// (DLSS-G takes the HUD from its HUD-less image: moved as the frame, ScaleHudless reads it after this.)
+				warp.write_hudless = FrameGen::Enabled() && FrameGen::HudlessOn() && !frame.reusing_last;
+				warp.turn          = KbmWarp::ReadTurn(frame.warp_mark);
 				swapchain.SetWarp(warp);
+				warp_read = warp.turn;
+			} else if (KbmWarp::On()) {
+				KbmWarp::NoteSkipped(frame.menu ? "menu" : "sin-escena-3D");
 			}
 			swapchain.RecordPresentCommands(command, frame.image, frame.view, draw_system_overlay, frame.scene, frame.menu,
 			                                fsr_inputs);
@@ -2576,6 +2582,7 @@ void Presenter::Present(Frame& frame, bool reuse) {
 		if (!reuse) AntiLag::Present(frame.anti_lag_frame);
 		swapchain.SetPresentId(reuse ? 0 : AntiLag::ReflexPresentId(frame.anti_lag_frame)); // (KYTY_REFLEX)
 		const auto present_start = std::chrono::steady_clock::now();
+		if (warp_read.read_ns != 0) KbmWarp::NotePresentCall(warp_read); // (KYTY_KBM_WARP: read -> present)
 		status = swapchain.Present();
 		swapchain.SetPresentId(0);
 		if (!reuse && status == Swapchain::Status::Success) AntiLag::ReflexAfterPresent(frame.anti_lag_frame);

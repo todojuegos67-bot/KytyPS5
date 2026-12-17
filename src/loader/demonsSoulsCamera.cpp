@@ -98,6 +98,14 @@ std::atomic<int>       g_yaw_sign {0}, g_pitch_sign {0};
 std::atomic<int>       g_stick_x {128}, g_stick_y {128};
 std::atomic<float>     g_dpc {0.05f};
 std::atomic<int64_t>   g_hook_ns {0};
+// (fork-weave-warp) KYTY_KBM_WARP with the pad: the game's own camera input as the hook found it (cam+0x124 yaw, +0x120
+// pitch, before any write of ours; 0 in frames the mouse drove), the host pad's right stick then (-1..1, WarpNotePad), the
+// signs learned between them (0: unknown) and the stick now. Only written while the warp is on (WarpNotePad called).
+std::atomic<bool>      g_wp_on {false};
+std::atomic<float>     g_wp_yaw_in {0.0f}, g_wp_pitch_in {0.0f};
+std::atomic<float>     g_wp_hook_x {0.0f}, g_wp_hook_y {0.0f};
+std::atomic<float>     g_wp_now_x {0.0f}, g_wp_now_y {0.0f};
+std::atomic<int>       g_wp_yaw_sign {0}, g_wp_pitch_sign {0};
 std::atomic<int64_t>   g_mouse_ns {0};      // last direct mouse counts
 std::atomic<int>       g_last_dir {1};      // the last horizontal direction (+1/-1)
 std::atomic<int64_t>   g_routed {0};        // counts routed to the stick path while the detours exist
@@ -154,6 +162,20 @@ void KYTY_SYSV_ABI Hook(uint8_t* cam, const uint8_t* cd) {
 			std::printf("Demon's Souls direct mouse camera: pitch sign learned %d (stick y %d, game pitch %.2f)\n",
 			            g_pitch_sign.load(), sy, v);
 		}
+	}
+	if (g_wp_on.load(std::memory_order_relaxed)) { // (fork-weave-warp) the pad's turn this game frame, before our writes
+		const bool  mouse = now - g_mouse_ns.load(std::memory_order_relaxed) < HoldNs() + 50000000 || g_mx.load() != 0 ||
+		                    g_udeg.load() != 0;
+		const float vy = mouse ? 0.0f : F(cam, 0x124), vp = mouse ? 0.0f : F(cam, 0x120);
+		const float hx = g_wp_now_x.load(std::memory_order_relaxed), hy = g_wp_now_y.load(std::memory_order_relaxed);
+		g_wp_yaw_in.store(std::isfinite(vy) ? vy : 0.0f, std::memory_order_relaxed);
+		g_wp_pitch_in.store(std::isfinite(vp) ? vp : 0.0f, std::memory_order_relaxed);
+		g_wp_hook_x.store(hx, std::memory_order_relaxed);
+		g_wp_hook_y.store(hy, std::memory_order_relaxed);
+		if (g_wp_yaw_sign.load(std::memory_order_relaxed) == 0 && std::fabs(hx) >= 0.3f && std::fabs(vy) > 0.15f)
+			g_wp_yaw_sign.store((vy > 0) == (hx > 0) ? 1 : -1, std::memory_order_relaxed);
+		if (g_wp_pitch_sign.load(std::memory_order_relaxed) == 0 && std::fabs(hy) >= 0.3f && std::fabs(vp) > 0.15f)
+			g_wp_pitch_sign.store((vp > 0) == (hy > 0) ? 1 : -1, std::memory_order_relaxed);
 	}
 	if (g_pending != nullptr) g_pending->store(0, std::memory_order_relaxed);
 	const int64_t dx = g_mx.exchange(0, std::memory_order_acq_rel);
@@ -825,7 +847,9 @@ void NativeNoteStickRouted(int64_t counts) {
 
 bool DirectWanted() {
 	static const bool wanted = [] {
-		if (!Is1("KYTY_KBM") || Is1("KYTY_KBM_CALIBRATE")) return false;
+		// (fork-weave-warp) KYTY_KBM_WARP=1 alone too: the warp with the pad reads the game's camera input in the hook
+		// (without mouse counts the hook writes nothing: the camera turns as the game does).
+		if (!(Is1("KYTY_KBM") || Is1("KYTY_KBM_WARP")) || Is1("KYTY_KBM_CALIBRATE")) return false;
 		if (NativeWanted()) return false; // (mouse1) the native mouse camera replaces it
 		const char* v = std::getenv("KYTY_KBM_DIRECT");
 		return v == nullptr || v[0] != '0';
@@ -874,6 +898,40 @@ bool DirectWarpYawDeg(int64_t shown_mark, double* yaw) {
 	                       static_cast<double>(g_udeg.load(std::memory_order_acquire)) * 1e-6;
 	*yaw = turned + pending;
 	return std::isfinite(*yaw);
+}
+
+int64_t HookNs() {
+	return g_hook_ns.load(std::memory_order_relaxed);
+}
+
+void WarpNotePad(float x, float y) {
+	g_wp_on.store(true, std::memory_order_relaxed);
+	g_wp_now_x.store(std::isfinite(x) ? std::clamp(x, -1.0f, 1.0f) : 0.0f, std::memory_order_relaxed);
+	g_wp_now_y.store(std::isfinite(y) ? std::clamp(y, -1.0f, 1.0f) : 0.0f, std::memory_order_relaxed);
+}
+
+bool PadWarpDeg(int64_t frame_hook_ns, int64_t now_ns, double* yaw, double* pitch) {
+	*yaw = *pitch = 0.0;
+	if (!g_direct.load(std::memory_order_relaxed) || !g_wp_on.load(std::memory_order_relaxed) || frame_hook_ns == 0)
+		return false;
+	const int64_t hook = g_hook_ns.load(std::memory_order_relaxed);
+	if (hook == 0 || now_ns - hook > 100000000) return false; // (no free camera running)
+	// The camera turns rate x input deg/s (the linear branch, as the hook's own mouse turn); the frame shown went up to
+	// its own hook: what came after is not on screen yet. Scaled by the stick now against the stick then (let go: 0).
+	const double elapsed = std::clamp(static_cast<double>(now_ns - frame_hook_ns) * 1e-9, 0.0, 0.1);
+	auto axis = [&](float in, float then, float now, int sign_learned, int sign_mouse, float rate) {
+		const int sign = sign_mouse != 0 ? sign_mouse : sign_learned;
+		if (sign == 0 || !(rate > 0.0f) || std::fabs(in) < 1e-4f) return 0.0;
+		double scale = std::fabs(now) < 0.08f ? 0.0 : std::fabs(then) >= 0.08f && (now > 0) == (then > 0) ? now / then : 0.0;
+		scale        = std::clamp(scale, 0.0, 1.5);
+		const double d = static_cast<double>(sign) * in * rate * elapsed * scale; // (the mouse's sign: + right / down)
+		return std::isfinite(d) ? std::clamp(d, -15.0, 15.0) : 0.0;
+	};
+	*yaw   = axis(g_wp_yaw_in.load(), g_wp_hook_x.load(), g_wp_now_x.load(), g_wp_yaw_sign.load(), g_yaw_sign.load(),
+	          g_rate_y_deg.load(std::memory_order_relaxed));
+	*pitch = axis(g_wp_pitch_in.load(), g_wp_hook_y.load(), g_wp_now_y.load(), g_wp_pitch_sign.load(), g_pitch_sign.load(),
+	              g_rate_p_deg.load(std::memory_order_relaxed));
+	return *yaw != 0.0 || *pitch != 0.0;
 }
 
 float DirectGameYawRateDeg() {

@@ -1,6 +1,7 @@
 #include "frame-gen.h"
 #include "frame-gen-hudless.h"
 #include "fsr-native.h"
+#include "kbm-warp.h" // (fork-weave-warp) KYTY_KBM_WARP con FSR 3: el presentCallback de FFX
 
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/pm4.h"
@@ -3701,6 +3702,9 @@ void RecordHudless(GraphicContext& graphics, vk::CommandBuffer command, const Fr
 		std::fflush(stdout);
 	}
 	h.ready = true;
+	// (fork-weave-warp) KYTY_KBM_WARP: this real frame's HUD mask (its copy against its HUD-less image), for FFX's present
+	// callback of it and of the frame generated before it (KbmWarp::RecordFsrPresent).
+	if (KbmWarp::On() && !g_fsr_native) KbmWarp::RecordFsrMask(graphics, command, h.source, h.source_view, image, h.views[h.index]);
 #else
 	(void)graphics, (void)command, (void)inputs, (void)backbuffer, (void)extent, (void)region, (void)format;
 #endif
@@ -4307,6 +4311,43 @@ bool PresenterGenerates() {
 #endif
 }
 
+#ifdef KYTY_FRAMEGEN_FSR
+namespace {
+// (fork-weave-warp) KYTY_KBM_WARP: FFX's presentCallback, once for each frame it presents (real or generated), in the
+// command list it runs before presenting it: the frame warped into the swapchain image (KbmWarp::RecordFsrPresent).
+// Without the warp it is not set (FFX copies the frame itself, as always).
+vk::ImageLayout FfxLayout(uint32_t state) {
+	switch (state) {
+		case FFX_API_RESOURCE_STATE_UNORDERED_ACCESS:
+		case FFX_API_RESOURCE_STATE_COMMON:
+		case FFX_API_RESOURCE_STATE_GENERIC_READ: return vk::ImageLayout::eGeneral;
+		case FFX_API_RESOURCE_STATE_COMPUTE_READ:
+		case FFX_API_RESOURCE_STATE_PIXEL_READ:
+		case FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ: return vk::ImageLayout::eShaderReadOnlyOptimal;
+		case FFX_API_RESOURCE_STATE_COPY_SRC: return vk::ImageLayout::eTransferSrcOptimal;
+		case FFX_API_RESOURCE_STATE_COPY_DEST: return vk::ImageLayout::eTransferDstOptimal;
+		case FFX_API_RESOURCE_STATE_PRESENT: return vk::ImageLayout::ePresentSrcKHR;
+		case FFX_API_RESOURCE_STATE_RENDER_TARGET: return vk::ImageLayout::eColorAttachmentOptimal;
+		default: return vk::ImageLayout::eGeneral;
+	}
+}
+
+ffxReturnCode_t FsrWarpPresent(ffxCallbackDescFrameGenerationPresent* params, void* /*context*/) {
+	if (params == nullptr || params->commandList == nullptr || params->currentBackBuffer.resource == nullptr ||
+	    params->outputSwapChainBuffer.resource == nullptr)
+		return FFX_API_RETURN_ERROR_PARAMETER;
+	const auto& back = params->currentBackBuffer;
+	const auto& out  = params->outputSwapChainBuffer;
+	KbmWarp::RecordFsrPresent(vk::CommandBuffer(static_cast<VkCommandBuffer>(params->commandList)),
+	                          vk::Image(static_cast<VkImage>(back.resource)), FfxLayout(back.state),
+	                          vk::Image(static_cast<VkImage>(out.resource)), FfxLayout(out.state),
+	                          vk::Extent2D {back.description.width, back.description.height}, g_fsr_state.format,
+	                          params->isGeneratedFrame, params->frameID);
+	return FFX_API_RETURN_OK;
+}
+} // namespace
+#endif
+
 void RecordPrepare(GraphicContext& graphics, vk::CommandBuffer command, const FrameInputs* inputs, vk::Rect2D region) {
 	(void)graphics;
 #ifdef KYTY_FRAMEGEN_FSR
@@ -4360,7 +4401,7 @@ void RecordPrepare(GraphicContext& graphics, vk::CommandBuffer command, const Fr
 	ffxConfigureDescFrameGeneration config {};
 	config.header.type                        = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
 	config.swapChain                          = static_cast<VkSwapchainKHR>(s.swapchain);
-	config.presentCallback                    = nullptr;
+	config.presentCallback                    = KbmWarp::On() ? FsrWarpPresent : nullptr; // (fork-weave-warp)
 	config.frameGenerationCallback            = FsrGenerate;
 	config.frameGenerationCallbackUserContext = &s.fg_context;
 	config.frameGenerationEnabled             = mode_on;
@@ -4377,6 +4418,7 @@ void RecordPrepare(GraphicContext& graphics, vk::CommandBuffer command, const Fr
 	config.generationRect                     = {region.offset.x, region.offset.y, static_cast<int32_t>(region.extent.width),
 	                                             static_cast<int32_t>(region.extent.height)};
 	config.frameID                            = id;
+	if (KbmWarp::On()) KbmWarp::BindFsrFrame(id, region); // (fork-weave-warp) this frame's mark and HUD mask for the callback
 	{
 		// (Generation turned on or off, FSR's runtime waits for the whole device: DeviceQueuesGuard.)
 		std::optional<DeviceQueuesGuard> queues;
