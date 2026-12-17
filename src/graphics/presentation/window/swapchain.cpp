@@ -429,6 +429,14 @@ private:
 	vk::Format                  m_format = vk::Format::eUndefined;
 	std::atomic_bool            m_hdr_supported {false};
 	std::atomic_bool            m_fifo {true};
+	// (Traído de todojuegos67-bot/kytyps5, GPL-2.) KYTY_EXCLUSIVE_FULLSCREEN=1: pantalla completa exclusiva controlada por
+	// la aplicacion (VK_EXT_full_screen_exclusive): se toma con el foco y se devuelve sin el (o minimizada).
+	bool                        m_exclusive_app      = false;
+	bool                        m_exclusive_acquired = false;
+	uint32_t                    m_exclusive_failures = 0;
+	std::chrono::steady_clock::time_point m_exclusive_retry {};
+	void                        UpdateExclusive();
+	void                        ReleaseExclusive(const char* why);
 	bool                        m_hdr_requested = false;
 	bool                        m_hdr_active    = false;
 	vk::Extent2D                m_extent {};
@@ -1219,6 +1227,90 @@ vk::SurfaceFormatKHR Swapchain::SelectFormat() {
 	EXIT("no supported UNORM swapchain format\n");
 }
 
+// (Traído de todojuegos67-bot/kytyps5, GPL-2.) KYTY_EXCLUSIVE_FULLSCREEN=1: exclusiva clasica. Sin la variable: la sin
+// bordes de siempre. Con la FG (Streamline o el swapchain de FSR) se deja al controlador (ALLOWED), nunca controlada por
+// la aplicacion (su swapchain real no es el nuestro).
+namespace {
+bool ExclusiveAppRequested() {
+#if defined(_WIN32)
+	static const bool requested = [] {
+		const char* value = std::getenv("KYTY_EXCLUSIVE_FULLSCREEN");
+		return value != nullptr && *value == '1';
+	}();
+	return requested;
+#else
+	return false;
+#endif
+}
+using PfnFullScreenExclusiveMode = VkResult(VKAPI_PTR*)(VkDevice, VkSwapchainKHR);
+PfnFullScreenExclusiveMode ExclusiveFunction(vk::Device device, const char* name) {
+	auto* get = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
+	return get != nullptr ? reinterpret_cast<PfnFullScreenExclusiveMode>(get(static_cast<VkDevice>(device), name)) : nullptr;
+}
+void LogExclusive(const std::string& text) {
+	static std::string last;
+	if (text == last) return;
+	last = text;
+	std::printf("Exclusive fullscreen: %s\n", text.c_str());
+	std::fflush(stdout);
+	LOGF("Exclusive fullscreen: %s\n", text.c_str());
+}
+void* WindowMonitor(SDL_Window* window) {
+#if defined(_WIN32)
+	SDL_SysWMinfo info {};
+	SDL_VERSION(&info.version);
+	if (window != nullptr && SDL_GetWindowWMInfo(window, &info) == SDL_TRUE && info.subsystem == SDL_SYSWM_WINDOWS)
+		return MonitorFromWindow(info.info.win.window, MONITOR_DEFAULTTONEAREST);
+#else
+	(void)window;
+#endif
+	return nullptr;
+}
+} // namespace
+
+void Swapchain::ReleaseExclusive(const char* why) {
+	const bool was = m_exclusive_acquired;
+	m_exclusive_acquired = false;
+	if (!was || m_handle == nullptr) return;
+	if (auto* release = ExclusiveFunction(m_window.graphic_ctx.device, "vkReleaseFullScreenExclusiveModeEXT"); release != nullptr) {
+		const auto result = static_cast<vk::Result>(
+		    release(static_cast<VkDevice>(m_window.graphic_ctx.device), static_cast<VkSwapchainKHR>(m_handle)));
+		LogExclusive(std::string("released (") + why + ", " + vk::to_string(result) + ")");
+	}
+}
+
+void Swapchain::UpdateExclusive() {
+	if (!m_exclusive_app || m_handle == nullptr) return;
+	const auto flags  = SDL_GetWindowFlags(m_window.window);
+	const bool wanted = (flags & SDL_WINDOW_INPUT_FOCUS) != 0 && (flags & SDL_WINDOW_MINIMIZED) == 0;
+	if (!wanted) {
+		ReleaseExclusive("focus lost or minimized");
+		return;
+	}
+	if (m_exclusive_acquired) return;
+	const auto now = std::chrono::steady_clock::now();
+	if (now < m_exclusive_retry) return;
+	auto* acquire = ExclusiveFunction(m_window.graphic_ctx.device, "vkAcquireFullScreenExclusiveModeEXT");
+	if (acquire == nullptr) {
+		LogExclusive("not supported (no vkAcquireFullScreenExclusiveModeEXT): borderless full screen");
+		m_exclusive_app = false;
+		return;
+	}
+	const auto result = static_cast<vk::Result>(
+	    acquire(static_cast<VkDevice>(m_window.graphic_ctx.device), static_cast<VkSwapchainKHR>(m_handle)));
+	if (result == vk::Result::eSuccess) {
+		m_exclusive_acquired = true;
+		m_exclusive_failures = 0;
+		LogExclusive("acquired (" + std::to_string(m_extent.width) + "x" + std::to_string(m_extent.height) + ")");
+		return;
+	}
+	++m_exclusive_failures;
+	m_exclusive_retry = now + std::chrono::seconds(2);
+	LogExclusive("not acquired (" + vk::to_string(result) + ")" +
+	             (m_exclusive_failures >= 10 ? ": given up, borderless full screen" : ": tried again"));
+	if (m_exclusive_failures >= 10) m_exclusive_app = false;
+}
+
 void Swapchain::Create() {
 	auto& graphics = m_window.graphic_ctx;
 	EXIT_IF(graphics.device == nullptr);
@@ -1310,9 +1402,37 @@ void Swapchain::Create() {
 		const void*     pNext                 = nullptr;
 		int32_t         full_screen_exclusive = 0; // VkFullScreenExclusiveEXT: 1 allowed, 2 disallowed
 	} exclusive;
+	struct { // VkSurfaceFullScreenExclusiveWin32InfoEXT
+		VkStructureType sType    = VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_WIN32_INFO_EXT;
+		const void*     pNext    = nullptr;
+		void*           hmonitor = nullptr;
+	} exclusive_win32;
+	m_exclusive_app      = false;
+	m_exclusive_acquired = false;
+	m_exclusive_failures = 0;
+	m_exclusive_retry    = {};
+	bool app_controlled  = false;
 	if (graphics.full_screen_exclusive >= 0 && !(graphics.full_screen_exclusive_default && FrameGen::OwnsSwapchain())) {
 		exclusive.pNext                 = create_info.pNext;
 		exclusive.full_screen_exclusive = graphics.full_screen_exclusive == 0 ? 2 : 1;
+		// (Traído de todojuegos67-bot/kytyps5, GPL-2.) KYTY_EXCLUSIVE_FULLSCREEN=1: controlada por la aplicacion (3) en
+		// pantalla completa y sin FG; con FG, ALLOWED (el controlador la toma solo).
+		if (ExclusiveAppRequested() && graphics.full_screen_exclusive == 1) {
+			const auto flags = SDL_GetWindowFlags(m_window.window);
+			exclusive_win32.hmonitor = WindowMonitor(m_window.window);
+			if ((flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP)) == 0) {
+				LogExclusive("off (the window is not full screen): windowed");
+			} else if (exclusive_win32.hmonitor == nullptr) {
+				LogExclusive("not supported (no monitor for the window): borderless full screen");
+			} else if (FrameGen::OwnsSwapchain() || FrameGen::Requested()) {
+				LogExclusive("left to the driver (frame generation swapchain: not application controlled)");
+			} else {
+				exclusive.full_screen_exclusive = 3;
+				exclusive_win32.pNext           = exclusive.pNext;
+				exclusive.pNext                 = &exclusive_win32;
+				app_controlled                  = true;
+			}
+		}
 		create_info.pNext               = &exclusive;
 	}
 #endif
@@ -1320,10 +1440,26 @@ void Swapchain::Create() {
 	if (FrameGen::OwnsSwapchain()) {
 		RequireVulkanSuccess(FrameGen::CreateSwapchain(graphics, create_info, &m_handle), "FSR frame generation swapchain");
 	} else {
+#if defined(_WIN32)
+		if (app_controlled) {
+			if (const auto result = graphics.device.createSwapchainKHR(&create_info, nullptr, &m_handle);
+			    result == vk::Result::eSuccess) {
+				m_exclusive_app = true;
+			} else {
+				// (Traído de todojuegos67-bot/kytyps5, GPL-2.) Rechazada: la sin bordes de siempre.
+				LogExclusive("not supported (vkCreateSwapchainKHR with it: " + vk::to_string(result) + "): borderless full screen");
+				m_handle                        = nullptr;
+				exclusive.full_screen_exclusive = 1;
+				exclusive.pNext                 = exclusive_win32.pNext;
+			}
+		}
+		if (m_handle == nullptr)
+#endif
 		RequireVulkanSuccess(graphics.device.createSwapchainKHR(&create_info, nullptr, &m_handle),
 		                     "vkCreateSwapchainKHR");
 	}
 	EXIT_IF(m_handle == nullptr);
+	UpdateExclusive(); // (KYTY_EXCLUSIVE_FULLSCREEN=1: tomada ya si la ventana tiene el foco.)
 	if (Config::HdrEnabled()) {
 		std::printf("Vulkan presentation: %s\n", m_hdr_active ? "HDR10 (PQ)" : "SDR");
 		std::fflush(stdout);
@@ -1387,6 +1523,8 @@ void Swapchain::Destroy() {
 		return;
 	}
 	auto& graphics = m_window.graphic_ctx;
+	ReleaseExclusive("swapchain made again"); // (Traído de todojuegos67-bot/kytyps5, GPL-2)
+	m_exclusive_app = false;
 
 	{
 		Common::LockGuard queue_lock(graphics.queue_mutex);
@@ -1481,6 +1619,10 @@ Swapchain::Status Swapchain::AcquireNextImage() {
 		case vk::Result::eErrorSurfaceLostKHR:
 			LOGF("vkAcquireNextImageKHR returned vk::Result::eErrorSurfaceLostKHR\n");
 			return Status::SurfaceLost;
+		case static_cast<vk::Result>(VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT): // (Traído de todojuegos67-bot/kytyps5, GPL-2)
+			m_exclusive_acquired = false;
+			LogExclusive("lost (vkAcquireNextImageKHR): swapchain made again");
+			return Status::Recreate;
 		default: EXIT("vkAcquireNextImageKHR failed: %s\n", vk::to_string(result).c_str());
 	}
 	EXIT_IF(m_image_index >= m_images.size());
@@ -1988,6 +2130,7 @@ Swapchain::Status Swapchain::Present() {
 	present.waitSemaphoreCount = 1;
 
 	FpsCapWait(m_window.window); // (KYTY_FPS_CAP with KYTY_FLIP_WHEN_READY)
+	UpdateExclusive(); // (KYTY_EXCLUSIVE_FULLSCREEN=1: foco ganado o perdido; Traído de todojuegos67-bot/kytyps5, GPL-2)
 	vk::Result result;
 	// (PresentStage: the queue's lock, then the call.)
 	std::optional<PresentStage> stage(std::in_place, "the present queue's lock");
@@ -2027,6 +2170,10 @@ Swapchain::Status Swapchain::Present() {
 		case vk::Result::eErrorSurfaceLostKHR:
 			LOGF("vkQueuePresentKHR returned vk::Result::eErrorSurfaceLostKHR\n");
 			return Status::SurfaceLost;
+		case static_cast<vk::Result>(VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT): // (Traído de todojuegos67-bot/kytyps5, GPL-2)
+			m_exclusive_acquired = false;
+			LogExclusive("lost (vkQueuePresentKHR): swapchain made again");
+			return Status::Recreate;
 		default: EXIT("vkQueuePresentKHR failed: %s\n", vk::to_string(result).c_str());
 	}
 	m_frame_index = (m_frame_index + 1u) % static_cast<uint32_t>(m_images.size());
