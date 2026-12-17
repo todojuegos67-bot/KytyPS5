@@ -2043,9 +2043,6 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// (11-13) Texture offload and GPU-only offload off on every PC: on 20 GiB or less they turned on by themselves,
 	// dropped textures' guest bytes from RAM while playing and gave black textures.
 	env.Default("KYTY_TEXTURE_OFFLOAD", "0");
-	// (17/12, regla del usuario: ningun modo cambia la resolucion del escritorio) pantalla completa siempre a la del
-	// escritorio; la salida del reescalador es la elegida y el presentador la escala (como en nuestro port).
-	env.Set("KYTY_OUTPUT_SWITCH_DISPLAY", "0");
 	// (paso 1, el usuario 17/12: "deja solo las mallas") solo las mallas nativas encendidas; vigia de RAM, efectos,
 	// Reflex y camara instantanea apagados hasta probarlos uno a uno.
 	env.Default("KYTY_MEM_NATIVA", "1"); // (17/12, el usuario: mallas apagadas, memoria nativa encendida)
