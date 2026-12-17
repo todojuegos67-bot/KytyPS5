@@ -669,7 +669,10 @@ KYTY_HW_CTX_PARSER(HwCtxSetAlphaToMask) {
 
 	for (uint32_t i = 0; i < num_values; i++) {
 		const uint32_t reg = cmd_offset + i;
-		if (reg >= Pm4::PA_SU_POLY_OFFSET_DB_FMT_CNTL && reg <= Pm4::PA_SU_POLY_OFFSET_BACK_OFFSET && PofTrasAlphaOn()) {
+		if (reg == Pm4::DB_ALPHA_TO_MASK && ShaderAlphaToMaskFixEnabled()) {
+			cp.GetCtx().SetAlphaToMask(buffer[i]); // (KYTY_ALPHA_TO_MASK_FIX, shader.cpp)
+		} else if (reg >= Pm4::PA_SU_POLY_OFFSET_DB_FMT_CNTL && reg <= Pm4::PA_SU_POLY_OFFSET_BACK_OFFSET &&
+		           PofTrasAlphaOn()) {
 			HwCtxSetPolyOffsetRegister(cp, reg, buffer[i]);
 			Parpadeos::Nota(Parpadeos::PofTrasAlpha);
 		} else {
@@ -4035,7 +4038,11 @@ void GraphicsInitJmpTablesCxIndirect() {
 	g_hw_ctx_indirect_func[Pm4::PA_SC_CONSERVATIVE_RASTERIZATION_CNTL] =
 	    [](KYTY_HW_CTX_INDIRECT_ARGS) { HwCtxIgnorePaScExtendedControl(cmd_offset, value); };
 	g_hw_ctx_indirect_func[Pm4::DB_ALPHA_TO_MASK] = [](KYTY_HW_CTX_INDIRECT_ARGS) {
-		HwCtxIgnoreAlphaToMaskRegister(value);
+		if (ShaderAlphaToMaskFixEnabled()) {
+			cp.GetCtx().SetAlphaToMask(value); // (KYTY_ALPHA_TO_MASK_FIX, shader.cpp)
+		} else {
+			HwCtxIgnoreAlphaToMaskRegister(value);
+		}
 	};
 	g_hw_ctx_indirect_func[Pm4::CB_COLOR_CONTROL] = [](KYTY_HW_CTX_INDIRECT_ARGS) {
 		cp.GetCtx().SetColorControl(DecodeColorControl(value));
