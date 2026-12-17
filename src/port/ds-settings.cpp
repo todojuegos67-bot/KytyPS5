@@ -1967,7 +1967,8 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	env.Default("KYTY_RAM_GUARD", "1");
 	// (11-14, rama ds-native-1) Memoria nativa: memoria del juego privada con MEM_WRITE_WATCH, sin vista duplicada ni
 	// cambios de permisos de página (causa del bug check 0x1A). En [Avanzado] extra, KYTY_NATIVE_MEMORY=0 la apaga.
-	env.Default("KYTY_NATIVE_MEMORY", "0"); // (11-14, 11-21) off: on, this tree runs at ~2 fps (the working native memory is another branch)
+	// (fork-weave-port, 7bf97709a) Sin valor aquí: manda NativeMemory::Default() (encendida) de src/local/native-memory.h;
+	// el "0" heredado de nuestro árbol (allí iba a ~2 fps) la apagaba siempre en el fork.
 	// (11-13) The low-RAM profile turns itself on with 20 GiB or less and would enable runtime releases (soft release,
 	// RAM diet): off, nothing is freed or moved while playing.
 	env.Default("KYTY_SOFT_RELEASE", "0");
