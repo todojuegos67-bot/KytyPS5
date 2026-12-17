@@ -497,6 +497,17 @@ public:
 		return RangeOk(offset, size) ? m_backing_base + offset : nullptr;
 	}
 
+	// (weave) End of the one mapping holding vaddr (0: none). Copiado/adaptado de DevList1454/KytyPS5 (weave-base,
+	// GPL-2): GuestBackingStore::MappingEndOf, sobre el mapa de Wolverine (m_maps), sin cachés nuevas.
+	[[nodiscard]] uint64_t MappingEndOf(uint64_t vaddr) {
+		if (!IsAvailable()) {
+			return 0;
+		}
+		DiagLockGuard lock(m_mutex, __func__);
+		MapEntry      entry {};
+		return FindContainingUnlocked(vaddr, 1, &entry) ? entry.vaddr + entry.size : 0;
+	}
+
 	bool TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size) {
 		if (!IsAvailable() || data == nullptr || size == 0 || UINT64_MAX - vaddr < size) {
 			return false;
@@ -1548,6 +1559,7 @@ public:
 	[[nodiscard]] const uint8_t* FindBacking(uint64_t vaddr, uint64_t size) {
 		return m_backing->FindBacking(vaddr, size);
 	}
+	[[nodiscard]] uint64_t BackingMappingEnd(uint64_t vaddr) { return m_backing->MappingEndOf(vaddr); }
 
 	bool TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size) {
 		if (!Owns(vaddr, size)) {

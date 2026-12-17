@@ -1,4 +1,5 @@
 #include "common/hostException.h"
+#include "common/guardedCopy.h"
 
 #include "common/sampler.h"
 
@@ -316,6 +317,13 @@ static LONG WINAPI ExceptionFilter(PEXCEPTION_POINTERS exception) noexcept {
 	info.exception_address = reinterpret_cast<uint64_t>(exception_record->ExceptionAddress);
 	info.native_code       = exception_record->ExceptionCode;
 	info.native_context    = exception->ContextRecord;
+
+	// (weave) Una copia protegida (Common::GuardedCopy) que llego a una pagina sin acceso se para ahi: nunca es un fallo
+	// del juego. Solo compara RIP con la etiqueta de la copia: sin GuardedCopy en marcha (weave apagado) nunca coincide.
+	// Copiado/adaptado de DevList1454/KytyPS5 (weave-base, GPL-2).
+	if (exception_record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && Common::ResumeGuardedCopy(exception->ContextRecord)) {
+		return EXCEPTION_CONTINUE_EXECUTION;
+	}
 
 	if (exception_record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
 		info.type = ExceptionType::AccessViolation;

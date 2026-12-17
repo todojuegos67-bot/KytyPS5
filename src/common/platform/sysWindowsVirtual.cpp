@@ -324,6 +324,27 @@ bool Protect(uint64_t address, uint64_t size, Mode mode) {
 	return true;
 }
 
+// Copiado/adaptado de DevList1454/KytyPS5 (weave-base, GPL-2): SysVirtualProtect con la proteccion anterior.
+bool Protect(uint64_t address, uint64_t size, Mode mode, Mode* old_mode) {
+	DWORD old_protect = 0;
+	if (VirtualProtect(reinterpret_cast<LPVOID>(static_cast<uintptr_t>(address)), size,
+	                   GetProtectionFlag(mode), &old_protect) == 0) {
+		printf("VirtualProtect() failed: 0x%08" PRIx32 "\n", static_cast<uint32_t>(GetLastError()));
+		return false;
+	}
+	if (old_mode != nullptr) {
+		switch (old_protect & 0xffu) {
+			case PAGE_READONLY: *old_mode = Mode::Read; break;
+			case PAGE_READWRITE: *old_mode = Mode::ReadWrite; break;
+			case PAGE_EXECUTE: *old_mode = Mode::Execute; break;
+			case PAGE_EXECUTE_READ: *old_mode = Mode::ExecuteRead; break;
+			case PAGE_EXECUTE_READWRITE: *old_mode = Mode::ExecuteReadWrite; break;
+			default: *old_mode = Mode::NoAccess; break;
+		}
+	}
+	return true;
+}
+
 bool FlushInstructionCache(uint64_t address, uint64_t size) {
 	if (::FlushInstructionCache(GetCurrentProcess(),
 	                            reinterpret_cast<LPVOID>(static_cast<uintptr_t>(address)),

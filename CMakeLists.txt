@@ -414,7 +414,13 @@ list(APPEND kyty_emulator_src
 	"${KYTY_SOURCE_DIR}/local/spin-gate.h"
 	"${KYTY_SOURCE_DIR}/local/live-counters.h"
 	"${KYTY_SOURCE_DIR}/local/local-platform.h"
-	"${KYTY_SOURCE_DIR}/local/local-platform.cpp")
+	"${KYTY_SOURCE_DIR}/local/local-platform.cpp"
+	"${KYTY_SOURCE_DIR}/local/weave-switches.cpp"
+	"${KYTY_SOURCE_DIR}/local/write-guard.h"
+	"${KYTY_SOURCE_DIR}/local/fresh-memory.h"
+	"${KYTY_SOURCE_DIR}/local/hoist-watch.h"
+	"${KYTY_SOURCE_DIR}/local/live-switch.h"
+	"${KYTY_SOURCE_DIR}/local/mode-toggle.h")
 if(NOT MSVC)
 	# weave.cpp arranca sus hilos dentro de try/catch (std::system_error)
 	set_source_files_properties("${KYTY_SOURCE_DIR}/local/weave.cpp" PROPERTIES COMPILE_OPTIONS "-fexceptions")

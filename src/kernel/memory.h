@@ -126,6 +126,18 @@ struct GuestRamCensus {
 GuestRamCensus GetGuestRamCensus();
 bool                   TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size);
 bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size);
+// --- Vista de respaldo del weave. Copiado/adaptado de DevList1454/KytyPS5 (weave-base, GPL-2). ---
+// Las mismas bytes que lee/escribe el hilo GPU de Wolverine (GuestBackingStore, FindBacking/TryWriteBacking): no hay
+// segunda vista. Solo las llaman caminos del weave (KYTY_WEAVE=1); apagado nadie las llama.
+// Puntero de respaldo de [vaddr, vaddr+size) si un solo mapeo lo cubre; nullptr si no (o tex-offload/buf-single
+// soltado, o memoria nativa sin segunda vista): quien llama copia o desconfia.
+[[nodiscard]] const uint8_t* TryGetBackingPointer(uint64_t vaddr, uint64_t size);
+// Escritura de la CPU (p. ej. copia lineal a paginas de la CPU) en un solo mapeo; false si no lo cubre uno.
+bool                         TryWriteCpuBacking(uint64_t vaddr, const void* data, uint64_t size);
+// Base y tamano de la vista de respaldo entera (false si no existe).
+bool                         BackingView(uint64_t* base, uint64_t* size);
+// Fin del mapeo que contiene vaddr (0: ninguno).
+[[nodiscard]] uint64_t       BackingMappingEnd(uint64_t vaddr);
 // The backing bytes of [vaddr, vaddr + size) when one (not native) mapping holds them all, else
 // nullptr: the same bytes TryReadBacking would copy, read in place (sparse zero scan).
 [[nodiscard]] const uint8_t* FindBacking(uint64_t vaddr, uint64_t size);

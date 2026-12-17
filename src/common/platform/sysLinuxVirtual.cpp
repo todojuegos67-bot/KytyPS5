@@ -550,6 +550,28 @@ bool Protect(uint64_t address, uint64_t size, Mode mode) {
 	                get_protection_flag(mode)) == 0;
 }
 
+// (weave) Protect with the first page's previous protection, read from /proc/self/maps (Linux is not Wolverine's
+// target: correct, not fast). Copiado/adaptado de DevList1454/KytyPS5 (weave-base, GPL-2).
+bool Protect(uint64_t address, uint64_t size, Mode mode, Mode* old_mode) {
+	if (old_mode != nullptr) {
+		*old_mode = Mode::NoAccess;
+		if (FILE* maps = std::fopen("/proc/self/maps", "r")) {
+			unsigned long long lo = 0, hi = 0;
+			char               perms[8] {};
+			while (std::fscanf(maps, "%llx-%llx %7s%*[^\n]", &lo, &hi, perms) == 3) {
+				if (address >= lo && address < hi) {
+					const bool r = perms[0] == 'r', w = perms[1] == 'w', x = perms[2] == 'x';
+					*old_mode = x ? (w ? Mode::ExecuteReadWrite : r ? Mode::ExecuteRead : Mode::Execute)
+					              : (w ? Mode::ReadWrite : r ? Mode::Read : Mode::NoAccess);
+					break;
+				}
+			}
+			std::fclose(maps);
+		}
+	}
+	return Protect(address, size, mode);
+}
+
 bool FlushInstructionCache(uint64_t /*address*/, uint64_t /*size*/) {
 	return true;
 }

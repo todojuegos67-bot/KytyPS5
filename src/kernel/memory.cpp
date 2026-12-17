@@ -1,4 +1,5 @@
 #include "kernel/memory.h"
+#include "local/fresh-memory.h"
 #include "graphics/host_gpu/renderer/bufCensus.h"
 #include "loader/systemContent.h"
 
@@ -1754,6 +1755,43 @@ bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
 	TexOffloadTouch(vaddr, size, false);
 	return g_guest_address_space != nullptr &&
 	       g_guest_address_space->TryReadBacking(vaddr, data, size);
+}
+
+// --- Vista de respaldo del weave. Copiado/adaptado de DevList1454/KytyPS5 (weave-base, GPL-2):
+// TryGetBackingPointer/TryWriteCpuBacking/BackingView/BackingMappingEnd del fork, sobre el GuestBackingStore de
+// Wolverine (la misma memoria que el hilo GPU). Sin efectos laterales de tex-offload (no "toca" ni restaura): lo
+// soltado devuelve nullptr/false y el weave desconfia de esa parcela.
+const uint8_t* TryGetBackingPointer(uint64_t vaddr, uint64_t size) {
+	if (g_guest_address_space == nullptr || OffloadOverlaps(vaddr, size)) {
+		return nullptr;
+	}
+	return g_guest_address_space->FindBacking(vaddr, size);
+}
+
+bool TryWriteCpuBacking(uint64_t vaddr, const void* data, uint64_t size) {
+	if (data == nullptr || size == 0 || g_guest_address_space == nullptr || OffloadOverlaps(vaddr, size)) {
+		return false;
+	}
+	auto* backing = const_cast<uint8_t*>(g_guest_address_space->FindBacking(vaddr, size));
+	if (backing == nullptr) {
+		return false; // (como el fork: un solo mapeo o nada)
+	}
+	if (!g_guest_address_space->TryWriteBacking(vaddr, data, size)) {
+		return false;
+	}
+	FreshMemory::MarkBacking(reinterpret_cast<uint64_t>(backing), size);
+	return true;
+}
+
+bool BackingView(uint64_t* base, uint64_t* size) {
+	if (g_guest_address_space == nullptr || base == nullptr || size == nullptr) return false;
+	*base = g_guest_address_space->GetBackingBase();
+	*size = g_guest_address_space->GetBackingSize();
+	return *base != 0 && *size != 0;
+}
+
+uint64_t BackingMappingEnd(uint64_t vaddr) {
+	return g_guest_address_space != nullptr ? g_guest_address_space->BackingMappingEnd(vaddr) : 0;
 }
 
 bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {

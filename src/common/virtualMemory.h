@@ -36,6 +36,9 @@ bool     Decommit(uint64_t address, uint64_t size);
 bool     Free(uint64_t address);
 bool     FreeRange(uint64_t address, uint64_t size);
 bool     Protect(uint64_t address, uint64_t size, Mode mode);
+// (weave, write-guard.h) The same, with the protection the first page had before (old_mode). Copiado/adaptado de
+// DevList1454/KytyPS5 (weave-base, GPL-2).
+bool     Protect(uint64_t address, uint64_t size, Mode mode, Mode* old_mode);
 bool     FlushInstructionCache(uint64_t address, uint64_t size);
 // The system's commit limit and what is left of it, in bytes: on Windows RAM plus page file, on
 // Linux the strict-overcommit CommitLimit. False where no such limit applies (Linux with heuristic
