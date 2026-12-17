@@ -12,6 +12,16 @@
 #include <cstring>
 #include <string_view>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace Loader::DemonsSoulsSuperResolution {
 namespace {
 
@@ -24,6 +34,46 @@ constexpr uint8_t Taken[5] {0xb0, 0x01, 0x0f, 0x1f, 0x00};
 bool g_active = false;
 bool g_hd     = false; // with the HD output (KYTY_HD_OUTPUT): a 1920x1080 output
 
+// (Traído de todojuegos67-bot/kytyps5, GPL-2: reescalado-vivo.) SuperResolution::IsEnabled's site, found once at Install
+// (after its compare points at the padding the pattern no longer matches), its least height (1080 or SetLeastHeight's)
+// and whether the game's upscaler runs. Off: the padding's float is 1e30 (vucomiss: no height reaches it), so the game
+// takes its own TAA from its next render job; on: the least height again. The game asks IsEnabled for every render job
+// (Ghidra 01.007.000: FUN_00a53700 from FUN_009e8630 / FUN_009eda80 / FUN_009e4970), a 4-byte store switches it.
+uint64_t g_enabled_site = 0;
+bool     g_redirected   = false;
+float    g_least        = 1080.0f;
+bool     g_game_on      = true;
+
+bool WriteGuest(uint64_t address, const void* data, size_t size, bool live) {
+#if defined(_WIN32)
+	if (live) {
+		DWORD old = 0;
+		if (VirtualProtect(reinterpret_cast<void*>(address), size, PAGE_EXECUTE_READWRITE, &old) == 0) return false;
+		std::memcpy(reinterpret_cast<void*>(address), data, size);
+		DWORD ignored = 0;
+		(void)VirtualProtect(reinterpret_cast<void*>(address), size, old, &ignored);
+		(void)FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(address), size);
+		return true;
+	}
+#else
+	(void)live;
+#endif
+	std::memcpy(reinterpret_cast<void*>(address), data, size);
+	return true;
+}
+
+// The compare pointed at the padding (once), the padding's float = `value`.
+bool WriteLeast(float value, bool live) {
+	if (g_enabled_site == 0) return false;
+	if (!WriteGuest(g_enabled_site + EnabledPadding, &value, sizeof(value), live)) return false;
+	if (!g_redirected) {
+		const auto displacement = static_cast<int32_t>(EnabledPadding - EnabledCompareNext);
+		if (!WriteGuest(g_enabled_site + EnabledCompareDisp, &displacement, sizeof(displacement), live)) return false;
+		g_redirected = true;
+	}
+	return true;
+}
+
 } // namespace
 
 bool Active() {
@@ -35,14 +85,14 @@ bool HdOutput() {
 }
 
 bool SetLeastHeight(Program* program, uint32_t height) {
-	const auto site = program != nullptr ? GuestCode::FindUnique(*program, GuestCode::Pattern(EnabledCheck)) : std::nullopt;
-	if (!site) return false;
+	if (g_enabled_site == 0) {
+		const auto site = program != nullptr ? GuestCode::FindUnique(*program, GuestCode::Pattern(EnabledCheck)) : std::nullopt;
+		if (!site) return false;
+		g_enabled_site = *site;
+	}
 	// Installation occurs before module initializers or guest threads run; program memory is writable to the host.
-	const float value        = static_cast<float>(height);
-	const auto  displacement = static_cast<int32_t>(EnabledPadding - EnabledCompareNext);
-	std::memcpy(reinterpret_cast<void*>(*site + EnabledPadding), &value, sizeof(value));
-	std::memcpy(reinterpret_cast<void*>(*site + EnabledCompareDisp), &displacement, sizeof(displacement));
-	return true;
+	g_least = static_cast<float>(height);
+	return WriteLeast(g_game_on ? g_least : 1e30f, false);
 }
 
 void Install(Program* program) {
@@ -75,6 +125,16 @@ void Install(Program* program) {
 	// Installation occurs before module initializers or guest threads run; program memory is writable to the host.
 	std::memcpy(reinterpret_cast<void*>(*site), Taken, sizeof(Taken));
 	g_active = true;
+	// (Traído de kytyps5, reescalado-vivo) IsEnabled's site kept for the live switch; KYTY_UPSCALER_INICIO=nativo (the
+	// launcher's "sin reescalador", the path installed anyway): the game's TAA from the first frame, the menu turns an
+	// upscaler on live (SetGameUpscaler).
+	if (const auto enabled = GuestCode::FindUnique(*program, GuestCode::Pattern(EnabledCheck)); enabled) g_enabled_site = *enabled;
+	if (const char* start = std::getenv("KYTY_UPSCALER_INICIO"); start != nullptr && std::strcmp(start, "nativo") == 0) {
+		g_game_on = false;
+		std::printf("[reescalado-vivo] inicio sin reescalador: %s\n",
+		            WriteLeast(1e30f, false) ? "TAA del juego (ruta PS5 Pro instalada; el menu cambia el reescalador en vivo)"
+		                                     : "no se pudo (sin la comparacion de altura): reescalador del juego");
+	}
 	// (Its 1920x1080 output: DemonsSoulsHdOutput::Install takes the interface's part, DemonsSoulsRenderSize the sizes.)
 	g_hd = DemonsSoulsHdOutput::Requested();
 	std::printf("Demon's Souls super resolution: the PS5 Pro path (display mode 5, %s in place of the TAA) is on", fsr ? "FSR 3" : "DLSS");
@@ -86,11 +146,15 @@ void Install(Program* program) {
 
 // Traído de todojuegos67-bot/kytyps5 (GPL-2)
 bool SetGameUpscaler(bool on) {
-	return on == g_active;
+	if (!g_active) return !on;
+	if (on == g_game_on) return true;
+	if (!WriteLeast(on ? g_least : 1e30f, true)) return false;
+	g_game_on = on;
+	return true;
 }
 
 bool GameUpscalerOn() {
-	return g_active;
+	return g_active && g_game_on;
 }
 
 } // namespace Loader::DemonsSoulsSuperResolution

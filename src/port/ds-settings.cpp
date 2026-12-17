@@ -2040,7 +2040,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// XeSS, no FSR 4 on Windows: FSR instead) and no switching while playing (none chosen: none, the game's TAA). DLSS frame
 	// generation is the same KYTY_FRAMEGEN=N; AMD's: the fork's FSR 3 backend (one generated frame per real one).
 	// (Traído de todojuegos67-bot/kytyps5) XeSS and FSR 4 are ours again (xess-sr.cpp; FSR 4 by AMD's runtime): kept.
-	if (upscaler.empty()) live_upscaler.clear();
+	// (Traído de kytyps5) Sin reescalador: the family stays (KYTY_UPSCALER_INICIO=nativo), the menu switches live.
 	if (amd_fg) {
 		env.Set("KYTY_FRAMEGEN_BACKEND", "fsr");
 		env.Set("KYTY_FRAMEGEN", "1");
