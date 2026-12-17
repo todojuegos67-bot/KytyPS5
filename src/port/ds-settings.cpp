@@ -1946,6 +1946,9 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// start translated the 13,168 programs again (20-24 s of 12 threads at 98%, "0 from the disk store"). Keyed on the
 	// translator's sources (hashed at build time) and every switch it reads; KYTY_SPIRV_DISK=0 turns it off.
 	env.Default("KYTY_SPIRV_DISK", "1");
+	// (fork-weave-port, shcache) Nuestra caché SPIR-V en disco = la del fork (KYTY_PREFETCH_CACHE, <juego>.prefetch en
+	// _PipelineCache/static, encendida por defecto): KYTY_SPIRV_DISK=0 la apaga, como antes.
+	if (env.Get("KYTY_SPIRV_DISK") == "0") env.Default("KYTY_PREFETCH_CACHE", "0");
 	// (velas1) The deferred decals (candle light, blood, dirt) need the pixel interlock or they flicker; it was turned off
 	// whenever the static store had been precompiled without it (a clean install: "the static pipeline store was made
 	// without it"). On by default except on AMD's Windows driver (issue #355, faces), which keeps its own check.
@@ -1956,6 +1959,9 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// 8 pipelines made of the static store ending together after 2.28 s, "static store hit" 120-2300 ms; the emulator:
 	// none). Off, as the emulator.
 	env.Default("KYTY_VCACHE_PIN", "0");
+	// (fork-weave-port, shcache) Nuestra puerta de shaders = la espera del fork (KYTY_PREFETCH_WAIT: el juego espera a que
+	// todo programa este traducido, con su progreso en pantalla). KYTY_SHADER_GATE=1 la enciende; por defecto apagada, como antes.
+	if (env.Get("KYTY_SHADER_GATE") == "1") env.Default("KYTY_PREFETCH_WAIT", "1");
 	env.Set("KYTY_SHADER_GATE", "");
 	env.Set("KYTY_SCENE_WARMUP", "");
 	env.Set("KYTY_STATIC_WARMUP", "");
