@@ -1581,6 +1581,13 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	if (s.souls_mode == "low") sharp = "1";
 	else if (s.souls_mode == "ligero" || s.souls_mode == "ligero-plus") sharp = "0.75";
 	if (!sharp.empty()) sets.emplace_back("KYTY_UPSCALE_SHARPNESS", sharp);
+	// Traido de todojuegos67-bot/kytyps5 (GPL-2). In the fork KYTY_UPSCALE_SHARPNESS is FSR 4's only: DLSS reads
+	// KYTY_DLSS_SHARPNESS (renderSuperResolution.cpp, RCAS) and FSR 3.1 KYTY_FSR_SHARPNESS (fsr-native.cpp, frame-gen.cpp),
+	// so "Nitidez" did nothing with them. The same amount (0..1) to both, as our fork's SharpenAmount did for every one.
+	if (!sharp.empty()) {
+		sets.emplace_back("KYTY_DLSS_SHARPNESS", sharp);
+		sets.emplace_back("KYTY_FSR_SHARPNESS", sharp);
+	}
 	if (fixed_fg) sets.emplace_back("KYTY_FLIP_FPS", s.souls_mode == "equilibrado" ? "45" : (s.souls_mode == "ligero-plus" || s.souls_mode == "sin-tirones") ? "40" : "30"); // (11-12) ligero 30x2; (11-14) ligero + 40x2
 	if (unlocked && with_fg) sets.emplace_back("KYTY_FRAMEGEN_BASE", "0");
 	if (s.af16) sets.emplace_back("KYTY_FORCE_AF", "16");
