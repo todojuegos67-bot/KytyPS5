@@ -35,6 +35,8 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <chrono>
+#include <cstdio>
 #include <fmt/format.h>
 #include <limits>
 #include <span>
@@ -1159,10 +1161,87 @@ TextureBinding RenderExecutor::ResolveTextureUncached(
 	return UpscaleBiasApplies(program.stage == ShaderType::Pixel, targets);
 }
 
+// Traido de todojuegos67-bot/kytyps5 (GPL-2), "Texturas nitidas", tal cual del fork viejo.
+// KYTY_TEXTURE_LOD_BIAS: decided per bound IMAGE + sampler pair (the sampler cache never sees the image). A sampler
+// gets the biased variant only when every image the shader samples with it is a 2D (not 3D, cube or array of more
+// than 6 layers) block-compressed color texture of at least 512 texels on a side and 8 mips that the GPU never wrote
+// (no render target, nothing IsRegionGpuModified / HasGpuWrittenImageOverlap), and the sampler passes the scene-texture
+// test. Demon's Souls' volumetric fog/smoke/noise is 3D, small, uncompressed or GPU-written: a negative bias sharpened
+// its blurred low mips into hard, bright puffs. Counts logged once and every 30 s.
+// (weave) On a speculation's thread the image is looked up with try_get (TryGetImage: the GPU thread may have erased it)
+// and the GPU-written questions are the speculation-aware ones (as HoldFromBaseLevel's); an image left to the commit
+// (spec_worker_images' pending) is judged by its own desc, its object not there yet.
+enum LodBiasReason : uint32_t { LbBiased, Lb3d, LbSmall, LbFewMips, LbNotBc, LbGpuWritten, LbSampler, LbCount };
+
+static uint32_t LodBiasImageReason(TextureCache& cache, const ShaderRecompiler::IR::ImageResource& resource,
+                                   const TextureBinding& binding) {
+	const auto& desc = binding.pending && binding.pending_desc ? *binding.pending_desc : binding.desc;
+	const auto& info = desc.info;
+	if (info.IsVolume() || resource.cube || info.type == Prospero::ImageType::kCube ||
+	    info.type == Prospero::ImageType::kColor1D || info.type == Prospero::ImageType::kColor1DArray ||
+	    info.resources.layers > 6 || desc.type == TextureCache::BindingType::Storage) {
+		return Lb3d;
+	}
+	if (!info.IsBlock() || info.IsDepth() || info.samples != 1) return LbNotBc;
+	if (std::max(info.extent.width, info.extent.height) < 512u) return LbSmall;
+	if (info.resources.levels < 8u) return LbFewMips;
+	auto* image = !binding.pending && binding.image_id ? cache.TryGetImage(binding.image_id) : nullptr;
+	if ((image == nullptr && !binding.pending) || (image != nullptr && image->binding.is_target) ||
+	    info.tile_mode == Prospero::TileMode::kRenderTarget || info.tile_mode == Prospero::TileMode::kDepth ||
+	    cache.IsRegionGpuModified(info.data.address, info.data.size) ||
+	    cache.HasGpuWrittenImageOverlap(info.data.address, info.data.size)) {
+		return LbGpuWritten;
+	}
+	return LbBiased;
+}
+
+[[gnu::noinline]] static bool LodBiasForSampler(TextureCache& cache, const ShaderRecompiler::IR::CompiledShaderInfo& program,
+                                                const std::vector<TextureBinding>& images, uint32_t index,
+                                                const ShaderRecompiler::IR::DescriptorValue& value) {
+	const float extra = SamplerCache::TextureLodBias();
+	if (extra == 0.0f || SamplerCache::LodBiasLegacyAll()) return false;
+	uint32_t reason = LbCount;
+	bool     paired = false;
+	for (const auto& pair: program.info.sampled_pairs) {
+		if (pair.sampler != index || pair.image >= images.size()) continue;
+		paired = true;
+		const auto r = LodBiasImageReason(cache, program.info.images[pair.image], images[pair.image]);
+		if (r != LbBiased) {
+			reason = r;
+			break;
+		}
+	}
+	if (!paired) return false; // no image known for it: plain sampler, not counted
+	if (reason == LbCount) {
+		auto descriptor = DecodeNativeDescriptor<ShaderSamplerResource>(value);
+		reason          = SamplerCache::IsSceneSampler(descriptor) ? LbBiased : LbSampler;
+	}
+	static std::atomic<uint64_t> counts[LbCount] {};
+	static std::atomic<int64_t>  next_log {0};
+	counts[reason].fetch_add(1, std::memory_order_relaxed);
+	const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+	                        std::chrono::steady_clock::now().time_since_epoch())
+	                        .count();
+	int64_t due = next_log.load(std::memory_order_relaxed);
+	if (now >= due && next_log.compare_exchange_strong(due, now + 30)) {
+		std::printf("Texture LOD bias %.3f (image+sampler): biased %llu, skipped: 3d %llu, small %llu, few-mips %llu, "
+		            "not-bc %llu, gpu-written %llu, sampler %llu\n",
+		            extra, static_cast<unsigned long long>(counts[LbBiased].load()),
+		            static_cast<unsigned long long>(counts[Lb3d].load()),
+		            static_cast<unsigned long long>(counts[LbSmall].load()),
+		            static_cast<unsigned long long>(counts[LbFewMips].load()),
+		            static_cast<unsigned long long>(counts[LbNotBc].load()),
+		            static_cast<unsigned long long>(counts[LbGpuWritten].load()),
+		            static_cast<unsigned long long>(counts[LbSampler].load()));
+		std::fflush(stdout);
+	}
+	return reason == LbBiased;
+}
+
 static vk::Sampler NativeSampler(RenderContext&                       context,
                                  const ShaderRecompiler::IR::CompiledShaderInfo& program,
                                  uint32_t index,
-                                 const ShaderRecompiler::IR::DescriptorValue& value, bool material) {
+                                 const ShaderRecompiler::IR::DescriptorValue& value, bool material, bool lod_bias = false) {
 	auto descriptor = DecodeNativeDescriptor<ShaderSamplerResource>(value);
 	if (!program.info.samplers[index].depth_compare) {
 		descriptor.fields[0] &= ~(0x7u << 12u);
@@ -1170,7 +1249,7 @@ static vk::Sampler NativeSampler(RenderContext&                       context,
 	if (program.info.samplers[index].force_point_filtering) {
 		descriptor.SetPointFiltering();
 	}
-	return context.GetSamplerCache().GetSampler(descriptor, material);
+	return context.GetSamplerCache().GetSampler(descriptor, material, lod_bias);
 }
 
 static vk::DescriptorBufferInfo NativeUpload(RenderContext&            context,
@@ -1256,8 +1335,12 @@ void RenderExecutor::PrepareBindingsInto(const ShaderStageRuntime& runtime,
 	}
 	prepared.samplers.reserve(program.info.samplers.size());
 	const bool material = MaterialSamplers(program);
+	// (texturas nitidas) Off (no bias): no image is looked at, every sampler as before.
+	const bool lod_any  = SamplerCache::TextureLodBias() != 0.0f && !SamplerCache::LodBiasLegacyAll();
 	for (uint32_t i = 0; i < program.info.samplers.size(); i++) {
-		prepared.samplers.push_back(NativeSampler(m_context, program, i, snapshot.samplers[i], material));
+		const bool lod_bias =
+		    lod_any && LodBiasForSampler(m_context.GetTextureCache(), program, prepared.images, i, snapshot.samplers[i]);
+		prepared.samplers.push_back(NativeSampler(m_context, program, i, snapshot.samplers[i], material, lod_bias));
 	}
 	prepared.shader_data.reserve(program.bindings.ShaderDataDwords());
 	for (const auto reg: program.bindings.user_data_registers) {

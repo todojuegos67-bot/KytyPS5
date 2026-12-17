@@ -36,8 +36,15 @@ public:
 	~SamplerCache();
 	KYTY_CLASS_NO_COPY(SamplerCache);
 
-	// `material`: UpscaleBiasApplies for the shader that reads it.
-	vk::Sampler GetSampler(const ShaderSamplerResource& r, bool material);
+	// `material`: UpscaleBiasApplies for the shader that reads it. `lod_bias` (traido del fork viejo): the variant with
+	// KYTY_TEXTURE_LOD_BIAS (pipeline/descriptors.cpp decides it per bound image + sampler).
+	vk::Sampler GetSampler(const ShaderSamplerResource& r, bool material, bool lod_bias = false);
+
+	// Traido de todojuegos67-bot/kytyps5 (GPL-2), "Texturas nitidas": the extra mip LOD bias of the scene textures
+	// (KYTY_TEXTURE_LOD_BIAS / the game's Options, PortLive::tex_sharp); 0 off.
+	[[nodiscard]] static float TextureLodBias();
+	[[nodiscard]] static bool  LodBiasLegacyAll();
+	[[nodiscard]] static bool  IsSceneSampler(const ShaderSamplerResource& r);
 
 private:
 	using SamplerKey = std::array<uint32_t, 5>; // (the descriptor's words, then 1 for a material's biased one)

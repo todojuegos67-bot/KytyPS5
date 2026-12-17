@@ -4,11 +4,15 @@
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "loader/demonsSoulsRenderSize.h" // (texturas nitidas: g_lod_render_height / g_lod_display_height)
 #include "port-live.h" // Traido de todojuegos67-bot/kytyps5 (GPL-2): (menu-nativo-ui) filtrado anisotropico en vivo
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace Libs::Graphics {
 
@@ -18,6 +22,89 @@ std::atomic<float> g_upscale_lod_bias {0.0f};
 
 void SetUpscaleLodBias(float bias) {
 	g_upscale_lod_bias.store(bias, std::memory_order_relaxed);
+}
+
+// Traido de todojuegos67-bot/kytyps5 (GPL-2): "Texturas nitidas", tal cual del fork viejo.
+// KYTY_TEXTURE_LOD_BIAS=<float|auto> (default off): an extra mip LOD bias for scene textures when the 3D renders below
+// the display and an upscaler (DLSS/XeSS/FSR) makes the display image - the vendors' log2(render/display), so the mips
+// are picked for the output's resolution, not the render's. "auto": log2(render height / display height) from what
+// KYTY_UPSCALE_RATIO resolved to (loader/demonsSoulsRenderSize), clamped to [-2, 0]; a number: that bias exactly
+// (e.g. -1 more for DLSS). Process-constant, so the guest-field sampler key stays valid.
+static float TextureLodBiasEnv();
+// (menu-nativo-ui) PortLive::tex_sharp >= 0: the mode chosen in the game's Options (0 off, 1 auto, 2 extra: auto - 1, at
+// least -2; -0.5 without an upscaler), as ds-settings.cpp's BuildLaunch writes KYTY_TEXTURE_LOD_BIAS; else the environment's.
+float SamplerCache::TextureLodBias() {
+	const int mode = PortLive::tex_sharp.load(std::memory_order_relaxed);
+	if (mode < 0) return TextureLodBiasEnv();
+	if (mode == 0) return 0.0f;
+	// (reescalado-vivo) From the render height in effect (DemonsSoulsRenderSize: SetRenderHeightLive updates it), so a
+	// live Resolución 3D / Calidad del reescalado moves the bias with it; the bias is in the sampler key (new samplers).
+	const uint32_t render  = Loader::DemonsSoulsRenderSize::g_lod_render_height;
+	const uint32_t display = Loader::DemonsSoulsRenderSize::g_lod_display_height;
+	double         ratio   = render != 0 && display != 0 ? static_cast<double>(display) / render : 0.0;
+	if (ratio == 0.0) {
+		const char* r = std::getenv("KYTY_UPSCALE_RATIO");
+		ratio         = r != nullptr ? std::strtod(r, nullptr) : 0.0;
+	}
+	const float auto_bias = ratio >= 1.0 ? std::clamp(static_cast<float>(-std::log2(ratio)), -2.0f, 0.0f) : 0.0f;
+	const float extra     = static_cast<float>(std::max(-2.0, ratio > 1.0 ? -std::log2(ratio) - 1.0 : -0.5));
+	static std::atomic<uint32_t> logged {0};
+	if (logged.exchange(render, std::memory_order_relaxed) != render) {
+		std::printf("[reescalado-vivo] LOD bias de texturas: render %u / pantalla %u -> auto %.3f, extra %.3f (actualizado)\n",
+		            render, display, auto_bias, extra);
+		std::fflush(stdout);
+	}
+	if (mode == 1) return auto_bias;
+	return extra;
+}
+
+static float TextureLodBiasEnv() {
+	static const float bias = [] {
+		const char* e = std::getenv("KYTY_TEXTURE_LOD_BIAS");
+		if (e == nullptr || *e == 0) return 0.0f;
+		float v = 0.0f;
+		if (std::strcmp(e, "auto") == 0) {
+			uint32_t render  = Loader::DemonsSoulsRenderSize::g_lod_render_height;
+			uint32_t display = Loader::DemonsSoulsRenderSize::g_lod_display_height;
+			if (render == 0 || display == 0) {
+				const char* r = std::getenv("KYTY_UPSCALE_RATIO");
+				const double ratio = r != nullptr ? std::strtod(r, nullptr) : 0.0;
+				if (ratio >= 1.0) {
+					display = 2160;
+					render  = static_cast<uint32_t>(std::lround(display / ratio));
+				}
+			}
+			if (render != 0 && display != 0)
+				v = std::clamp(static_cast<float>(std::log2(static_cast<double>(render) / display)), -2.0f, 0.0f);
+			std::printf("Texture LOD bias: %.3f (auto from render %u / display %u)\n", v, render, display);
+		} else {
+			v = static_cast<float>(std::atof(e));
+			std::printf("Texture LOD bias: %.3f (KYTY_TEXTURE_LOD_BIAS)\n", v);
+		}
+		std::fflush(stdout);
+		return v;
+	}();
+	return bias;
+}
+
+bool SamplerCache::LodBiasLegacyAll() {
+	static const bool all = [] {
+		const char* e = std::getenv("KYTY_TEXTURE_LOD_BIAS_ALL");
+		return e != nullptr && e[0] == '1';
+	}();
+	return all;
+}
+
+// The scene-texture test: linear min filter and linear mips, a max LOD of at least 1 above the min, no depth compare
+// (shadow maps), normalized coordinates. Render targets and post-process buffers are sampled with no mips.
+bool SamplerCache::IsSceneSampler(const ShaderSamplerResource& r) {
+	const auto min_filter = static_cast<Prospero::SamplerFilter>(r.XyMinFilter());
+	if (min_filter != Prospero::SamplerFilter::kBilinear && min_filter != Prospero::SamplerFilter::kAnisoLinear) return false;
+	if (static_cast<Prospero::SamplerMipFilter>(r.MipFilter()) != Prospero::SamplerMipFilter::kLinear) return false;
+	if (r.DepthCompareFunc() != 0 || r.ForceUnormCoords()) return false;
+	const float min_lod = static_cast<float>(r.MinLod()) / 256.0f;
+	const float max_lod = static_cast<float>(r.MaxLod()) / 256.0f;
+	return max_lod >= 1.0f && max_lod > min_lod;
 }
 
 SamplerCache::~SamplerCache() {
@@ -48,14 +135,21 @@ static float ForcedAf() {
 	return env;
 }
 
-vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool material) {
+vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool material, bool lod_bias) {
+	// (texturas nitidas, as the old fork's MakeKey) The bias flag only splits the key when a bias is on and the legacy mode
+	// (sampler-level) is off; the bias in effect is part of the key (changed in the game's Options: new samplers). Off: the
+	// key as it was.
+	lod_bias = lod_bias && TextureLodBias() != 0.0f && !LodBiasLegacyAll();
+	const float    key_bias = (lod_bias || LodBiasLegacyAll()) ? TextureLodBias() : 0.0f;
+	const uint32_t key_lb   = static_cast<uint32_t>(static_cast<int32_t>(std::lround(key_bias * 64.0f)) & 0xffff);
 	// (A material's sampler is one of its own only while the upscaler's bias is on: else it would be the same one.)
 	const auto biased = static_cast<uint32_t>(material) *
 	                    static_cast<uint32_t>(g_upscale_lod_bias.load(std::memory_order_relaxed) != 0.0f);
 	// (The forced AF in effect is part of the key: changed in the game's Options, the next binds get samplers made with
 	// the new value; the old ones stay valid in the map.)
 	const float      force_af = ForcedAf();
-	const SamplerKey key {r.fields[0], r.fields[1], r.fields[2], r.fields[3], biased | (static_cast<uint32_t>(force_af) << 1u)};
+	const SamplerKey key {r.fields[0], r.fields[1], r.fields[2], r.fields[3], biased | (static_cast<uint32_t>(force_af) << 1u) |
+	                                                                       (lod_bias ? 0x80u : 0u) | (key_lb << 16u)};
 	// Samplers live as long as the cache: a thread's recent lookups need neither the lock nor
 	// the map.
 	struct Recent {
@@ -210,6 +304,22 @@ vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool materi
 			std::printf("Samplers: anisotropic filtering forced x%.0f on the scene textures (KYTY_FORCE_AF / the game's Options)\n",
 			            static_cast<double>(force_af));
 			std::fflush(stdout);
+		}
+	}
+	// KYTY_TEXTURE_LOD_BIAS (traido del fork viejo): applied only to the variant the descriptor code asks for (lod_bias,
+	// keyed apart) - it decides per bound IMAGE + sampler pair (2D BC color textures of 512+ texels and 8+ mips that the GPU
+	// never wrote; pipeline/descriptors.cpp), so fog/smoke/noise volumes, small or uncompressed or GPU-written images keep
+	// the guest's bias. KYTY_TEXTURE_LOD_BIAS_ALL=1 (legacy): every scene sampler not clamped on both U and V.
+	if (const float extra = TextureLodBias(); extra != 0.0f) {
+		const auto clamps = [](vk::SamplerAddressMode m) {
+			return m == vk::SamplerAddressMode::eClampToEdge || m == vk::SamplerAddressMode::eClampToBorder;
+		};
+		const bool apply = LodBiasLegacyAll()
+		                       ? IsSceneSampler(r) && !(clamps(sampler_info.addressModeU) && clamps(sampler_info.addressModeV))
+		                       : lod_bias && IsSceneSampler(r);
+		if (apply) {
+			static const float limit = m_graphics.physical_device_properties.limits.maxSamplerLodBias;
+			sampler_info.mipLodBias = std::clamp(sampler_info.mipLodBias + extra, -limit, limit);
 		}
 	}
 	sampler_info.compareEnable           = (r.DepthCompareFunc() != 0 ? VK_TRUE : VK_FALSE);

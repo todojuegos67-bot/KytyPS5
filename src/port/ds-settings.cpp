@@ -1629,6 +1629,10 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	} else if (s.texture_sharpness == "1") {
 		sets.emplace_back("KYTY_TEXTURE_LOD_BIAS", "auto"); // (10-23) per texture: not the fog
 	}
+	// (fork) The texture bias is the old fork's alone (KYTY_TEXTURE_LOD_BIAS above, per image: not the fog, -0.5 without an
+	// upscaler, none with "normales"): DevList's upscaler bias (demonsSoulsRenderSize SetLodBias, the materials' samplers)
+	// off, so it is never applied twice and every texturas_nitidas value gives exactly the old fork's samplers.
+	sets.emplace_back("KYTY_UPSCALE_LOD_BIAS", "0");
 	sets.emplace_back("KYTY_DLSSG_PACE", "grid"); // (10-22 e) reflexfree waited once per shown frame: 14 real
 	sets.emplace_back("KYTY_FAULT_STATS", "1");
 	sets.emplace_back("KYTY_ALIAS_STATS", "0"); // (10-23) the alias walk of every mapping: hitches on area changes
