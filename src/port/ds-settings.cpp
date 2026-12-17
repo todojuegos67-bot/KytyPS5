@@ -1878,7 +1878,12 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	if (demons) { // (reescalado-vivo 5) la tabla unica de niveles (LevelConvarsMain), la misma que el menu del juego
 		if (const std::string m = LevelConvarsMain(s); !m.empty()) env.AppendConvars(m);
 	}
-	if (amd_al) env.Set("KYTY_ANTILAG", "1"); // (run-windows -AntiLag)
+	if (amd_al) {
+		env.Set("KYTY_ANTILAG", "1"); // (run-windows -AntiLag)
+		// (Traído de kytyps5) The fork's AMD Anti-Lag 2 (local/anti-lag.h) reads these.
+		env.Set("KYTY_LOW_LATENCY", "1");
+		env.Set("KYTY_ANTI_LAG", "1");
+	}
 	if (demons) {
 		// run-windows.ps1 $gfxExtra / -PostOff / $detailConvars / -Shadows (10-24: the cascade cuts spread, 75 % log +
 		// 25 % linear from 0.5 m, the last one the maximum: else the far away was drawn black).
@@ -2034,11 +2039,8 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// (fork KytyPS5-DSW) This emulator's upscalers and frame generation are the fork's own: KYTY_UPSCALER=dlss|fsr (no
 	// XeSS, no FSR 4 on Windows: FSR instead) and no switching while playing (none chosen: none, the game's TAA). DLSS frame
 	// generation is the same KYTY_FRAMEGEN=N; AMD's: the fork's FSR 3 backend (one generated frame per real one).
+	// (Traído de todojuegos67-bot/kytyps5) XeSS and FSR 4 are ours again (xess-sr.cpp; FSR 4 by AMD's runtime): kept.
 	if (upscaler.empty()) live_upscaler.clear();
-	else if (live_upscaler == "xess" || live_upscaler == "fsr4") {
-		plan.notes.emplace_back(live_upscaler + " no esta en esta version: FSR en su lugar");
-		live_upscaler = "fsr";
-	}
 	if (amd_fg) {
 		env.Set("KYTY_FRAMEGEN_BACKEND", "fsr");
 		env.Set("KYTY_FRAMEGEN", "1");

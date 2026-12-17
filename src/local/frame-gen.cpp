@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -2297,7 +2298,9 @@ static uint64_t IndexedDrawPackets() {
 	return draws;
 }
 
+static void NoteGuestFlipTime();
 bool TakeScene() {
+	NoteGuestFlipTime(); // ([fps-juego]: one guest flip)
 	// The game's 3D view: its TAA pass ran over a world drawn since the last flip (1-1: ~5,400 indexed draw packets a
 	// frame). The start-up logos run the TAA and the lighting over 36 draws without indices (the PlayStation Studios one is
 	// the game's own render): at -Fps120 they flipped 120 times a second, at twice their speed (issue #231). One indexed
@@ -2312,6 +2315,23 @@ bool TakeScene() {
 
 uint64_t GuestFlips() {
 	return g_flips_taken.load(std::memory_order_relaxed);
+}
+
+// (Traído de todojuegos67-bot/kytyps5 GPL-2: [fps-juego]) The longest time between two guest flips since the last call.
+namespace {
+std::atomic<int64_t>  g_flip_last_ns {0};
+std::atomic<uint64_t> g_flip_max_ns {0};
+} // namespace
+static void NoteGuestFlipTime() {
+	const int64_t now  = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+	const int64_t last = g_flip_last_ns.exchange(now, std::memory_order_relaxed);
+	if (last == 0) return;
+	const uint64_t gap = static_cast<uint64_t>(now - last);
+	uint64_t       max = g_flip_max_ns.load(std::memory_order_relaxed);
+	while (gap > max && !g_flip_max_ns.compare_exchange_weak(max, gap, std::memory_order_relaxed)) {}
+}
+uint64_t TakeGuestFlipMaxNs() {
+	return g_flip_max_ns.exchange(0, std::memory_order_relaxed);
 }
 
 void NoteMenu() {

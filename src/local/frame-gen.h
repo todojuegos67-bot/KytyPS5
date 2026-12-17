@@ -186,6 +186,8 @@ void NoteIndexedDraws(uint64_t count);
 // The guest frame's upscale (the PS5 Pro path) starts a new history: the game's own reset flag, set at a camera cut (a
 // dialogue's end, a cutscene's shots). Its flip's inputs carry it (FrameInputs::cut).
 void NoteCut();
+// (Traído de kytyps5, [fps-juego]) The longest gap between guest flips (ns) since the last call.
+[[nodiscard]] uint64_t TakeGuestFlipMaxNs();
 
 // (Traído de todojuegos67-bot/kytyps5 GPL-2, reescalado-vivo) The upscaler while playing: 0 none, 1 DLSS, 2 XeSS,
 // 3 FSR 3.1, 4 FSR 4 (KYTY_UPSCALER at start). SetUpscalerLive (the game's menu) asks for another; the render thread

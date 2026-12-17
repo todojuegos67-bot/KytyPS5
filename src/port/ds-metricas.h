@@ -119,6 +119,10 @@ inline void StartMemoryThread() {
 #endif
 }
 
+} // namespace Port::Metricas
+namespace Libs::Graphics::FrameGen { uint64_t GuestFlips(); uint64_t TakeGuestFlipMaxNs(); } // (frame-gen.cpp)
+namespace Port::Metricas {
+
 // Each presented frame (present thread): the [fps] line once a second.
 inline void Presented() {
 	if (!On()) return;
@@ -142,6 +146,16 @@ inline void Presented() {
 	if (now - second >= std::chrono::seconds(1)) {
 		std::printf("[fps] %u frames: mean %.1f ms, max %.1f, over 17 ms: %u, over 25 ms: %u\n", frames, sum_ms / frames, max_ms,
 		            over17, over25);
+		// (Traído de kytyps5) [fps-juego]: only the game's own flips (guest flips: swapchain.cpp takes each one, FrameGen::
+		// TakeScene), not repeated presents nor generated frames: whether [fps] is real frames.
+		static uint64_t flips_before = Libs::Graphics::FrameGen::GuestFlips();
+		const uint64_t  flips_now    = Libs::Graphics::FrameGen::GuestFlips();
+		const uint64_t  flips        = flips_now - flips_before;
+		flips_before                 = flips_now;
+		const double    secs         = std::chrono::duration<double>(now - second).count();
+		std::printf("[fps-juego] %llu flips del juego (%.1f/s): media %.2f ms, max %.2f ms entre flips | presentaciones: %u\n",
+		            static_cast<unsigned long long>(flips), flips / secs, flips != 0 ? secs * 1000.0 / flips : 0.0,
+		            Libs::Graphics::FrameGen::TakeGuestFlipMaxNs() / 1e6, frames);
 		std::fflush(stdout);
 		second = now;
 		frames = over17 = over25 = 0;
