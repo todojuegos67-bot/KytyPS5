@@ -15,6 +15,7 @@
 #include "local/gtao.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_GTAO
 #include "local/ssgi.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_SSGI
 #include "local/ssr.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_SSR
+#include "local/cshadow.h" // (fork-weave) Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_RT_SHADOWS, el sol de la luz volumetrica
 #include "local/godrays.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_GODRAYS / KYTY_MOTES
 #include "local/port-live.h" // (rt_off: la luz volumetrica apagada en vivo desde el menu)
 #include "local/gbuf-captura.h" // (fork-weave-efectos) la copia del G-buffer
@@ -646,10 +647,16 @@ void RunUpscale(const UpscaleRecord& record, const vk::detail::DispatchLoaderDyn
 	FrameGen::UpscaleInputs fx_inputs;
 	FrameGen::EfectosHechos fx_done;
 	bool rt_refl_done = false; // (fork-weave-rt3)
+	bool cshadow_done = false; // (fork-weave) KYTY_RT_SHADOWS
 	if ((FrameGen::SsgiLevel() > 0 || FrameGen::GtaoLevel() > 0 || FrameGen::SsrLevel() > 0 || FrameGen::GodraysLevel() > 0 ||
-	     FrameGen::RtReflectionsLevel() > 0) &&
+	     FrameGen::RtReflectionsLevel() > 0 || FrameGen::ContactShadowsWanted()) &&
 	    record.graphics != nullptr) {
 		fx_inputs   = record.inputs;
+		// (fork-weave) Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_RT_SHADOWS primero, como en el fork viejo (CShadowApply
+		// antes de SSGI): el lanzador lo pone a fuerza 0 con la Luz volumetrica / las motas, y es lo que le da el sol a los
+		// godrays (GodraysSetSun) cada fotograma. A fuerza 0 la imagen queda igual. Apagado en vivo: PortLive::rt_off bit 64.
+		if (FrameGen::ContactShadowsWanted() && (PortLive::rt_off.load(std::memory_order_relaxed) & 64) == 0)
+			cshadow_done = FrameGen::CShadowApply(record.command, fx_inputs, record.graphics);
 		fx_done.ssgi = FrameGen::SsgiApply(record.command, fx_inputs, record.graphics);
 		fx_done.gtao = FrameGen::GtaoApply(record.command, fx_inputs, record.graphics);
 		fx_done.ssr  = FrameGen::SsrApply(record.command, fx_inputs, record.graphics);
@@ -659,7 +666,7 @@ void RunUpscale(const UpscaleRecord& record, const vk::detail::DispatchLoaderDyn
 			rt_refl_done = FrameGen::RtReflectionsApply(record.command, fx_inputs, record.graphics);
 		if ((PortLive::rt_off.load(std::memory_order_relaxed) & 4) == 0) // (menu: Luz volumetrica apagada en vivo)
 			fx_done.godrays = FrameGen::GodraysApply(record.command, fx_inputs, record.graphics);
-		if (fx_done.ssgi || fx_done.gtao || fx_done.ssr || fx_done.godrays || rt_refl_done) up_inputs = &fx_inputs;
+		if (fx_done.ssgi || fx_done.gtao || fx_done.ssr || fx_done.godrays || rt_refl_done || cshadow_done) up_inputs = &fx_inputs;
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
 		LocalVulkanRecording::InvalidateReplayState(); // (the passes' pipelines)
 #endif

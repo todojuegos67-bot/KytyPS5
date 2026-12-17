@@ -4506,6 +4506,19 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	// captura (el mismo layout), SOLO en el hilo de GPU sin especulacion; el primer registro de cada llamada va en el dword
 	// de push constants HwScene::CursorDword. Un worker del weave nunca: cuenta el draw y dibuja como siempre. Apagado:
 	// hwrt_scene es false (ningun estado lo marca sin HwScene::Active()) y nada de esto corre.
+	// (fork-weave) Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_RT_SHADOWS (el sol de la luz volumetrica, cshadow.cpp):
+	// la matriz de la luz del SRT de vertice de las draws de sombra (y la camara de las del G-buffer). Solo lectura de CPU,
+	// SOLO el hilo de GPU fuera de la especulacion: un worker del weave nunca (if constexpr), como la captura de hwrt-scene.
+	// Apagado: una carga de un bool.
+	if constexpr (!P::worker) {
+		if (FrameGen::ContactShadowsWanted() && Role() == 0 && spec_state == nullptr && Spec::Current() == nullptr &&
+		    pair.programs[0] != nullptr) {
+			const auto& block = table.blocks[0];
+			FrameGen::OnShadowDraw(pair.programs[0]->shader_hash,
+			                       std::span<const uint32_t>(block.data(), std::min(block.size(), pair.programs[0]->table_plan.slots.size())),
+			                       false);
+		}
+	}
 	bool                     hwrt_capture       = false;
 	uint32_t                 hwrt_direct_cursor = 0;
 	std::array<uint32_t, 64> hwrt_cursors {};

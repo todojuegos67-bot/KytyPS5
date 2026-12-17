@@ -17,6 +17,7 @@
 #include "local/ssgi.h"
 #include "local/ssr.h"
 #include "local/godrays.h"
+#include "local/cshadow.h"
 
 #include <algorithm>
 #include <array>
@@ -355,10 +356,11 @@ void EfectosTick(const EfectosHechos& done) {
 	const int   ssgi = SsgiLevel(), gtao = GtaoLevel(), ssr = SsrLevel(), gr = GodraysLevel();
 	if (!started) {
 		started = true;
-		std::printf("[efectos] SSGI=%d GTAO=%d SSR=%d GODRAYS=%d MOTAS=%d, copia del G-buffer %s%s; godrays sin sol (sin sombras RT); "
-		            "humo/shine/torch/volshadow y el RT: aún no traídos a esta rama\n",
+		std::printf("[efectos] SSGI=%d GTAO=%d SSR=%d GODRAYS=%d MOTAS=%d, copia del G-buffer %s%s; sol de los godrays: %s; "
+		            "humo (KYTY_SMOKE)/shine/torch/volshadow: aún no traídos a esta rama\n",
 		            ssgi, gtao, ssr, GodraysEnvLevelPublic(), MotesLevel(), GbufWanted() ? "sí" : "no",
-		            ssgi == 0 && gtao == 0 && ssr == 0 && gr == 0 ? " (todo apagado: KYTY_SSGI / KYTY_GTAO / KYTY_SSR sin poner o 0)" : "");
+		            ssgi == 0 && gtao == 0 && ssr == 0 && gr == 0 ? " (todo apagado: KYTY_SSGI / KYTY_GTAO / KYTY_SSR sin poner o 0)" : "",
+		            ContactShadowsWanted() ? "KYTY_RT_SHADOWS (cshadow.cpp, como el fork viejo)" : "ninguno (sin KYTY_RT_SHADOWS)");
 		std::fflush(stdout);
 	}
 	if (ssgi == 0 && gtao == 0 && ssr == 0 && gr == 0) return; // (apagado: ni contador)

@@ -3821,8 +3821,11 @@ bool RenderExecutor::NativeXprEmit(CommandBuffer& buffer, NativeXprRecord& recor
 	if (FrameGen::Enabled() && record.stage_count > 0 && record.stages[0].program != nullptr) {
 		FrameGen::OnDraw(record.stages[0].program->shader_hash, record.stages[0].flattened);
 	}
-	if (FrameGen::GbufWanted() && record.stage_count > 0 && record.stages[0].program != nullptr) // (fork-weave-efectos)
+	if ((FrameGen::GbufWanted() || FrameGen::ContactShadowsWanted()) && record.stage_count > 0 && record.stages[0].program != nullptr) // (fork-weave-efectos; y KYTY_RT_SHADOWS)
 		FrameGen::EfectosOnDraw(record.stages[0].program->shader_hash, record.stages[0].flattened);
+	// (fork-weave) KYTY_RT_SHADOWS (cshadow.cpp): la matriz de la luz de las draws de sombra, solo el hilo de GPU sin especulacion.
+	if (FrameGen::ContactShadowsWanted() && Role() == 0 && Spec::Current() == nullptr && record.stage_count > 0 && record.stages[0].program != nullptr)
+		FrameGen::OnShadowDraw(record.stages[0].program->shader_hash, record.stages[0].flattened, false);
 	// (fork-weave-rt2) KYTY_HWRT: la camara de la escena (solo el hilo de GPU; apagado: Active() es false).
 	if (HwScene::Active() && Role() == 0 && Spec::Current() == nullptr && record.stage_count > 0 && record.stages[0].program != nullptr)
 		HwScene::NoteCamera(record.stages[0].program->shader_hash, record.stages[0].flattened);

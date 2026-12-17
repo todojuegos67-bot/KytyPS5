@@ -30,6 +30,7 @@
 #include "mode-toggle.h"
 #include "frame-gen.h"
 #include "gbuf-captura.h" // (fork-weave-efectos) KYTY_SSGI / KYTY_SSR: la copia del G-buffer
+#include "cshadow.h"      // (fork-weave) KYTY_RT_SHADOWS: el sol de la luz volumetrica
 #include "hwrt-scene.h"   // (fork-weave-rt2) KYTY_HWRT: la escena tras el TAA
 #include "rt-reflections.h" // (fork-weave-rt3) Reflejos RT: la guia (el SSR del juego) tras la iluminacion
 #include "native-preparation-state.h"
@@ -1203,6 +1204,33 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	if (FrameGen::GbufWanted() && Role() == 0 && Spec::Current() == nullptr && !bindings.images.empty())
 		FrameGen::GbufOnDispatch(m_context.GetGraphics(), m_context.GetTextureCache(), vk_buffer, program.shader_hash,
 		                         std::span<const TextureBinding> {bindings.images});
+	// (fork-weave) Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_RT_SHADOWS (el sol de la luz volumétrica, cshadow.cpp): un
+	// dispatch que lee el array de sombras del sol lleva las matrices de las cascadas. Solo lectura de CPU, solo el hilo
+	// de GPU fuera de la especulación (los dispatches nunca van a los workers del weave). Apagado: una carga de un bool.
+	if (FrameGen::ContactShadowsWanted() && Role() == 0 && Spec::Current() == nullptr) {
+		FrameGen::ShadowConsumer consumer {};
+		for (const auto& image: bindings.images) {
+			const auto& info = image.desc.info;
+			if (info.resources.layers >= 4 && info.extent.width == info.extent.height && info.extent.width >= 512 &&
+			    !info.IsBlock() &&
+			    (info.IsDepth() || info.pixel_format == vk::Format::eR32Sfloat || info.pixel_format == vk::Format::eR16Unorm)) {
+				consumer.shadow_address = info.data.address;
+				consumer.shadow_size    = info.extent.width;
+				consumer.shadow_layers  = info.resources.layers;
+				break;
+			}
+		}
+		if (consumer.shadow_address != 0) {
+			for (const auto& source: bindings.buffer_sources) {
+				if (consumer.buffers == consumer.buffer_address.size()) break;
+				if (source.address == 0 || source.size == 0 || source.size > 65536) continue;
+				consumer.buffer_address[consumer.buffers] = source.address;
+				consumer.buffer_size[consumer.buffers]    = source.size;
+				++consumer.buffers;
+			}
+			FrameGen::OnShadowConsumer(program.shader_hash, consumer, input_info.stage.resources.flattened_srt);
+		}
+	}
 	PreparedBindings* descriptor_stage = &bindings;
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u}, chain);

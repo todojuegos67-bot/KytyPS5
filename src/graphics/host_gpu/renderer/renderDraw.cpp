@@ -44,6 +44,7 @@
 #include "frame-gen.h"
 #include "gbuf-captura.h" // (fork-weave-efectos)
 #include "hwrt-scene.h"   // (fork-weave-rt2) KYTY_HWRT: la captura de la escena
+#include "cshadow.h"      // (fork-weave) KYTY_RT_SHADOWS: el sol de la luz volumetrica
 #include "frame-gen-hudless.h"
 #include "native-preparation-state.h"
 #include "slow-log.h"
@@ -1629,8 +1630,12 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		                 state.vs_input_info.stage.resources.flattened_srt);
 	}
 	// (fork-weave-efectos) La cámara para SSR / SSGI: solo con KYTY_SSR / KYTY_SSGI (apagado: una carga de un bool).
-	if (FrameGen::GbufWanted() && state.vs_input_info.stage.program != nullptr)
+	if ((FrameGen::GbufWanted() || FrameGen::ContactShadowsWanted()) && state.vs_input_info.stage.program != nullptr) // (fork-weave: y KYTY_RT_SHADOWS, cshadow.cpp)
 		FrameGen::EfectosOnDraw(state.vs_input_info.stage.program->shader_hash, state.vs_input_info.stage.resources.flattened_srt);
+	// (fork-weave) KYTY_RT_SHADOWS (el sol de la luz volumetrica, cshadow.cpp): la matriz de la luz de las draws de sombra,
+	// solo el hilo de GPU fuera de la especulacion (nunca un worker del weave). Apagado: una carga de un bool.
+	if (FrameGen::ContactShadowsWanted() && Role() == 0 && Spec::Current() == nullptr && state.vs_input_info.stage.program != nullptr)
+		FrameGen::OnShadowDraw(state.vs_input_info.stage.program->shader_hash, state.vs_input_info.stage.resources.flattened_srt, false);
 	// (fork-weave-rt2) KYTY_HWRT: la camara de la escena (solo el hilo de GPU; apagado: Active() es false).
 	if (HwScene::Active() && Role() == 0 && Spec::Current() == nullptr && state.vs_input_info.stage.program != nullptr)
 		HwScene::NoteCamera(state.vs_input_info.stage.program->shader_hash, state.vs_input_info.stage.resources.flattened_srt);

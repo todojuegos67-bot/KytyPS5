@@ -555,6 +555,21 @@ add_custom_command(
 	VERBATIM
 )
 list(APPEND kyty_emulator_src "${ssr_header}")
+# (fork-weave) Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_RT_SHADOWS, el sol de la luz volumétrica (cshadow.comp).
+set(cshadow_source "${KYTY_SOURCE_DIR}/local/cshadow.comp")
+set(cshadow_spv "${gpu_tiler_generated_dir}/cshadow.spv")
+set(cshadow_header "${gpu_tiler_generated_dir}/cshadow_spv.h")
+add_custom_command(
+	OUTPUT "${cshadow_header}"
+	COMMAND ${CMAKE_COMMAND} -E make_directory "${gpu_tiler_generated_dir}"
+	COMMAND "${KYTY_GLSLANG_VALIDATOR}" -V --target-env vulkan1.3 -Os
+	        -o "${cshadow_spv}" "${cshadow_source}"
+	COMMAND ${CMAKE_COMMAND} -DINPUT=${cshadow_spv} -DOUTPUT=${cshadow_header}
+	        -DSYMBOL=CSHADOW_SPV -P "${KYTY_SOURCE_DIR}/embed_spirv.cmake"
+	DEPENDS "${cshadow_source}" "${KYTY_SOURCE_DIR}/embed_spirv.cmake"
+	VERBATIM
+)
+list(APPEND kyty_emulator_src "${cshadow_header}")
 # Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_GODRAYS, la luz volumétrica y las motas (godrays.comp).
 set(godrays_source "${KYTY_SOURCE_DIR}/local/godrays.comp")
 set(godrays_spv "${gpu_tiler_generated_dir}/godrays.spv")
@@ -654,6 +669,8 @@ list(APPEND kyty_emulator_src
 	"${KYTY_SOURCE_DIR}/local/ssgi.cpp"
 	"${KYTY_SOURCE_DIR}/local/ssr.h" # Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_SSR
 	"${KYTY_SOURCE_DIR}/local/ssr.cpp"
+	"${KYTY_SOURCE_DIR}/local/cshadow.h" # (fork-weave) Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_RT_SHADOWS (el sol de la luz volumétrica)
+	"${KYTY_SOURCE_DIR}/local/cshadow.cpp"
 	"${KYTY_SOURCE_DIR}/local/godrays.h" # Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_GODRAYS / KYTY_MOTES
 	"${KYTY_SOURCE_DIR}/local/godrays.cpp"
 	"${KYTY_SOURCE_DIR}/local/kbm-warp.h" # Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_KBM_WARP
