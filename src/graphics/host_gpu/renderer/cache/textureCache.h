@@ -2,6 +2,8 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_TEXTURECACHE_H_
 
 #include "common/abi.h"
+#include "local/vram-prop.h" // (vram-prop)
+#include <chrono>
 #include "common/common.h"
 #include "common/lruCache.h"
 #include "common/slotVector.h"
@@ -390,6 +392,8 @@ public:
 	void UploadLevelAhead(uint64_t vaddr, uint64_t size);
 	void ProcessDownloadImages();
 	void RunGarbageCollector();
+	// (vram-prop) Mundo-retiro y linea [vram-prop] (KYTY_VRAM_PROPORCIONAL; local/vram-prop.h).
+	void VramPropPass(uint64_t tick, uint64_t above);
 	// KYTY_TEXTURE_OFFLOAD(_PROBE) (texture-offload.h): the guest bytes of clean sampled textures probed for touches, or
 	// dropped from RAM after a download checked to give them back exactly (RunGarbageCollector).
 	void OffloadScan(uint64_t tick);
@@ -753,6 +757,10 @@ private:
 	TickClock        m_tick_clock;                 // the collectors count ages in time
 	uint64_t         m_scene_generation       = 0; // RetireStaleImages: the world the game is in (SceneTags), entered
 	uint64_t         m_scene_tick             = 0; // at this tick
+	VramProp::Stats  m_vram_prop {};             // (vram-prop) contadores de la linea
+	uint32_t         m_vram_prop_world      = 0;
+	uint64_t         m_vram_prop_world_tick = 0;
+	std::chrono::steady_clock::time_point m_vram_prop_logged {};
 	std::atomic<uint64_t> m_frame {0};
 	struct PendingDownload {
 		uint64_t address = 0, size = 0, tick = 0;

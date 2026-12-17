@@ -27,6 +27,7 @@
 #include "common/hostException.h"
 #include "live-counters.h"
 #include "local-platform.h"
+#include "local/vram-prop.h" // (vram-prop: KYTY_VRAM_PROPORCIONAL)
 #include "native-resource-state.h"
 #include "scene-tags.h"
 #include "weave.h"
@@ -6636,7 +6637,23 @@ void TextureCache::RunGarbageCollector() {
 	                                 : std::min(stale_tick, tick - std::min(tick, MinIdleTicks));
 	// Less the room game buffers in use that got system memory need back (BufferCache::MoveSpilledBufferBack).
 	const uint64_t collect_above = m_trigger_gc_memory - std::min(m_trigger_gc_memory, m_buffer_cache.SpilledRoom());
-	if (m_total_used_memory < collect_above || below == 0) {
+	// (vram-prop) Proporcional: mas exceso sobre el tope, antes salen las lejanas y mas por fotograma; las cercanas
+	// (ultimos VramProp::NearTicks) nunca, tampoco con `failing`. Mundo-retiro y linea [vram-prop] en VramPropPass.
+	const bool     prop      = VramProp::Enabled();
+	uint64_t       max_del   = MaxDeletions;
+	uint64_t       use_below = below;
+	if (prop) {
+		VramPropPass(tick, collect_above);
+		const auto plan = VramProp::Proportional(tick, below, m_total_used_memory, collect_above);
+		if (plan.below != 0) {
+			if (below > plan.below) m_vram_prop.near_skipped += 1;
+			use_below = plan.below;
+			max_del   = plan.deletions;
+		} else {
+			use_below = std::min(below, tick > VramProp::NearTicks ? tick - VramProp::NearTicks : 0);
+		}
+	}
+	if (m_total_used_memory < collect_above || use_below == 0) {
 		return;
 	}
 	// An image the collector keeps (a depth image with its stencil association; one the GPU wrote, tiled: no download
@@ -6649,16 +6666,17 @@ void TextureCache::RunGarbageCollector() {
 	// mode, its images unable to go to system memory).
 	const uint64_t       download_max = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download).Size() / 2;
 	std::vector<ImageId> candidates;
-	candidates.reserve(MaxDeletions);
-	m_lru_cache.ForEachItemBelow(below, [&](ImageId id) {
+	candidates.reserve(max_del);
+	m_lru_cache.ForEachItemBelow(use_below, [&](ImageId id) {
 		const auto* owner = m_slot_images.try_get(id);
 		if (owner == nullptr || !owner->registered || owner->depth_id ||
 		    (owner->IsGpuModified() && owner->info.IsTiled() && SafeToDownload(*owner) &&
 		     !(failing && owner->info.data.size <= download_max))) {
 			return false;
 		}
+		if (prop && !VramProp::MayTake(tick, m_lru_cache.TickOf(owner->lru_id), use_below)) return false;
 		candidates.push_back(id);
-		return candidates.size() == MaxDeletions;
+		return candidates.size() == max_del;
 	});
 	for (const auto id: candidates) {
 		auto owner = m_slot_images.try_get(id);
@@ -6684,6 +6702,48 @@ void TextureCache::RunGarbageCollector() {
 		}
 		DeleteImage(id);
 		LiveCounters::Add(LiveCounters::GcImageDeletes);
+		if (prop) m_vram_prop.taken_far++;
+	}
+}
+
+// (vram-prop) Mundo-retiro y linea [vram-prop] cada 10 s. Hilo de la GPU, bajo m_lock (RunGarbageCollector). Tras un
+// cambio de mundo (CullNativoReiniciarMundo o SceneTags) y VramProp::WorldGraceTicks, salen hasta WorldPerFlip imagenes
+// por fotograma sin uso desde el cambio, aunque no se pase del tope: limpias o del juego (no las que solo tiene la GPU,
+// ni profundidad con estencil: como RetireStaleImages). Todo por DeleteImage: el borrado espera a las parcelas en vuelo.
+void TextureCache::VramPropPass(uint64_t tick, uint64_t above) {
+	const uint32_t world = VramProp::WorldCounter().load(std::memory_order_acquire) + static_cast<uint32_t>(m_scene_generation);
+	if (world != m_vram_prop_world) {
+		m_vram_prop_world      = world;
+		m_vram_prop_world_tick = tick;
+	}
+	if (m_vram_prop_world_tick != 0 && tick >= m_vram_prop_world_tick + VramProp::WorldGraceTicks) {
+		thread_local std::vector<ImageId> old;
+		old.clear();
+		const uint64_t limit = m_vram_prop_world_tick;
+		m_lru_cache.ForEachItemBelow(limit, [&](ImageId id) {
+			const auto* owner = m_slot_images.try_get(id);
+			if (owner == nullptr || !owner->registered || owner->depth_id || owner->IsGpuModified()) return false;
+			if (!VramProp::MayTake(tick, m_lru_cache.TickOf(owner->lru_id), limit)) return false;
+			old.push_back(id);
+			return old.size() == VramProp::WorldPerFlip;
+		});
+		for (const auto id: old) {
+			DeleteImage(id);
+			LiveCounters::Add(LiveCounters::GcImageDeletes);
+			m_vram_prop.taken_world++;
+		}
+		if (old.empty()) m_vram_prop_world_tick = 0; // nada mas del mundo anterior
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if (now - m_vram_prop_logged >= std::chrono::seconds(10)) {
+		m_vram_prop_logged = now;
+		std::printf("[vram-prop] uso %llu MiB, tope %llu MiB; expulsadas: lejanas %llu (calidad bajada), mundo anterior %llu; "
+		            "cercanas intactas (el fork las habria tocado %llu veces, 0 retiradas)\n",
+		            static_cast<unsigned long long>(m_total_used_memory >> 20u), static_cast<unsigned long long>(above >> 20u),
+		            static_cast<unsigned long long>(m_vram_prop.taken_far),
+		            static_cast<unsigned long long>(m_vram_prop.taken_world),
+		            static_cast<unsigned long long>(m_vram_prop.near_skipped));
+		std::fflush(stdout);
 	}
 }
 

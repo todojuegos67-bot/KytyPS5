@@ -10,4 +10,6 @@
 
 // Libs::Network::Online: ya es el nuestro (libs/network.cpp traído de todojuegos67-bot/kytyps5).
 
-void CullNativoReiniciarMundo(const char*) {}
+#include "local/vram-prop.h"
+// (vram-prop) Cambio de mundo: el colector de texturas (hilo de la GPU) suelta lo que el mundo anterior deja.
+void CullNativoReiniciarMundo(const char*) { VramProp::WorldCounter().fetch_add(1, std::memory_order_release); }
