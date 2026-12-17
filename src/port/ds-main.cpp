@@ -463,16 +463,30 @@ void SplashStatus(const std::string& text) {
 // primer fotograma") or in the shader precompile. A Kyty .zar archive passes as before.
 std::string TitleIdOf(const fs::path& sys); // below (param.json titleId, else param.sfo TITLE_ID)
 
+std::string Tr(const char* es) { return Port::I18n::T(es); } // (ruta-juego) the launcher's language
+
+std::string LowerExt(const fs::path& p) {
+	std::wstring ext = p.extension().wstring();
+	for (auto& c: ext) c = static_cast<wchar_t>(towlower(c));
+	return Utf8(ext);
+}
+
 std::string GameProblem(const std::string& path) {
-	if (path.empty()) return "No hay carpeta del juego elegida.";
+	// (ruta-juego) In the launcher's language (ds-i18n), the path on its own line.
 	const fs::path  p = fs::path(Wide(path));
 	std::error_code ec;
-	if (p.extension() == L".zar" && fs::is_regular_file(p, ec)) return {};
-	if (!fs::is_directory(p, ec)) return "La carpeta no existe o no se puede abrir:\n" + path;
+	const std::string ext = path.empty() ? std::string() : LowerExt(p);
+	if (ext == ".zar" && fs::is_regular_file(p, ec)) return {};
+	if (!path.empty() && fs::is_regular_file(p, ec)) {
+		if (ext == ".pkg") return Tr("Los PKG no se pueden cargar: hace falta el juego volcado de tu consola (carpeta con eboot.bin).") + "\n" + path;
+		if (ext == ".exfat" || ext == ".img") return Tr("Esta versión aún no carga imágenes exFAT: usa la carpeta del juego.") + "\n" + path;
+	}
+	if (path.empty() || !fs::is_directory(p, ec))
+		return Tr("La carpeta del juego no existe:") + "\n" + (path.empty() ? std::string(Tr("(sin elegir)")) : path) + "\n\n" +
+		       Tr("¿Has movido el juego o desconectado el disco?");
 	const fs::path eboot = p / L"eboot.bin";
 	if (!fs::is_regular_file(eboot, ec))
-		return "Falta eboot.bin en:\n" + path +
-		       "\n\nElige la carpeta del juego volcado que tiene dentro eboot.bin y la carpeta sce_sys (no un .pkg sin extraer).";
+		return Tr("En esta carpeta no está el juego (falta eboot.bin). Elige la carpeta que contiene eboot.bin y sce_sys.") + "\n" + path;
 	{
 		unsigned char m[4] = {};
 		std::ifstream in(eboot, std::ios::binary);
@@ -481,30 +495,40 @@ std::string GameProblem(const std::string& path) {
 		const bool self = in && m[0] == 0x4F && m[1] == 0x15 && m[2] == 0x3D && m[3] == 0x1D;
 		const bool self5 = in && m[0] == 0x54 && m[1] == 0x14 && m[2] == 0xF5 && m[3] == 0xEE; // PS5 SELF
 		if (!elf && !self && !self5)
-			return "eboot.bin no es valido (danado, a medio copiar o cifrado):\n" + path +
-			       "\n\nHace falta el juego volcado y descifrado (eboot.bin ELF/SELF). Vuelve a copiar o volcar el juego.";
+			return Tr("eboot.bin no es válido (dañado, a medio copiar o cifrado): vuelve a copiar o volcar el juego.") + "\n" + path;
 	}
 	const fs::path sys = p / L"sce_sys";
 	if (!fs::is_directory(sys, ec))
-		return "Falta la carpeta sce_sys en:\n" + path + "\n\nEl juego volcado debe tener eboot.bin y sce_sys juntos en la misma carpeta.";
-	if (!fs::is_regular_file(sys / L"param.json", ec) && !fs::is_regular_file(sys / L"param.sfo", ec))
-		return "Falta sce_sys\\param.json (o param.sfo) en:\n" + path + "\n\nEl volcado esta incompleto: vuelve a copiar la carpeta sce_sys.";
+		return Tr("Falta la carpeta sce_sys: eboot.bin y sce_sys deben estar juntos en la misma carpeta.") + "\n" + path;
+	// (ruta-juego) No param.json / param.sfo: only a warning now (GameWarning), the game may still start.
 	const std::string id = TitleIdOf(sys);
 	if (!id.empty() && id != "PPSA01340" && id != "PPSA01341" && id != "PPSA01342")
-		return "Ese juego no es Demon's Souls (ID " + id + "):\n" + path +
-		       "\n\nSe admite Demon's Souls de PS5: PPSA01341 (Europa), PPSA01340 o PPSA01342; probado con la version 01.007.000.";
+		return Tr("Ese juego no es Demon's Souls (se admite PPSA01341, PPSA01340 o PPSA01342; probado con la 01.007.000).") + "\nID " + id +
+		       "\n" + path;
 	return {};
+}
+
+// (ruta-juego) A good folder that still lacks sce_sys/param.json and param.sfo: warned, the player may go on.
+std::string GameWarning(const std::string& path) {
+	if (path.empty()) return {};
+	const fs::path  sys = fs::path(Wide(path)) / L"sce_sys";
+	std::error_code ec;
+	if (!fs::is_directory(sys, ec)) return {};
+	if (fs::is_regular_file(sys / L"param.json", ec) || fs::is_regular_file(sys / L"param.sfo", ec)) return {};
+	return Tr("Volcado incompleto: falta sce_sys\\param.json (o param.sfo). Puedes continuar, pero el juego puede fallar.") + "\n" + path;
 }
 
 bool IsGame(const std::string& path) { return GameProblem(path).empty(); }
 
 // (carpeta-valida) The real game folder from what the player picked: that folder, a subfolder up to 2 levels down
-// (e.g. the zip's "PPSA01341-app" inside the chosen one) or the parent (sce_sys or a subfolder chosen). "" = none.
+// (e.g. the zip's "PPSA01341-app" inside the chosen one; ruta-juego: with eboot.bin AND sce_sys) or the parent (sce_sys
+// or a subfolder chosen). "" = none.
 std::string FindGameRoot(const std::string& path) {
 	if (path.empty()) return {};
 	if (IsGame(path)) return path;
 	const fs::path  p = fs::path(Wide(path));
 	std::error_code ec;
+	if (!fs::is_directory(p, ec)) return {}; // (ruta-juego) a .pkg / .exfat / missing path: nothing around it to offer
 	if (fs::is_regular_file(p / L"eboot.bin", ec)) return path; // an eboot here: this folder (GameProblem says what is wrong)
 	for (const fs::path& up: {p.parent_path(), p.parent_path().parent_path()})
 		if (!up.empty() && up != p && fs::is_regular_file(up / L"eboot.bin", ec)) return Utf8(up.wstring());
@@ -516,13 +540,52 @@ std::string FindGameRoot(const std::string& path) {
 			for (fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end && n < 200;
 			     it.increment(ec), n++) {
 				if (!it->is_directory(ec)) continue;
-				if (fs::is_regular_file(it->path() / L"eboot.bin", ec)) return Utf8(it->path().wstring());
+				if (fs::is_regular_file(it->path() / L"eboot.bin", ec) && fs::is_directory(it->path() / L"sce_sys", ec))
+					return Utf8(it->path().wstring());
 				next.push_back(it->path());
 			}
 		}
 		level.swap(next);
 	}
 	return {};
+}
+
+// (ruta-juego) The game path checked before the emulator starts (else it ends with exit code 1): the found subfolder /
+// parent offered ("¿Usarla?"), each problem said in the launcher's language, the result in the log. true = good (maybe
+// changed: the caller saves settings.ini). A missing param.json / param.sfo is a warning only.
+bool CheckGamePath(std::string* game) {
+	std::string bad = GameProblem(*game);
+	if (!bad.empty()) {
+		const std::string found = FindGameRoot(*game);
+		if (!found.empty() && found != *game && IsGame(found)) {
+			const int answer = MessageBoxW(nullptr, Wide(Tr("Se ha encontrado el juego en:") + "\n" + found + "\n\n" + Tr("¿Usarla?")).c_str(),
+			                               L"Demon's Souls", MB_YESNO | MB_ICONQUESTION | MB_TOPMOST);
+			std::printf("[ruta-juego] %s -> found %s: %s\n", game->c_str(), found.c_str(), answer == IDYES ? "used" : "declined");
+			if (answer == IDYES) {
+				*game = found;
+				bad.clear();
+			}
+		}
+	}
+	if (!bad.empty()) {
+		std::string one = bad;
+		for (auto& c: one) if (c == '\n') c = ' ';
+		std::printf("[ruta-juego] %s: NO (%s)\n", game->c_str(), one.c_str());
+		std::fflush(stdout);
+		Message(bad);
+		return false;
+	}
+	if (const std::string warn = GameWarning(*game); !warn.empty()) {
+		std::printf("[ruta-juego] %s: ok, volcado incompleto (sin param.json ni param.sfo)\n", game->c_str());
+		std::fflush(stdout);
+		static std::string warned; // (once per folder and run: the picker and JUGAR both check it)
+		if (warned != *game) Message(warn); // (said, then on: the player may go on)
+		warned = *game;
+		return true;
+	}
+	std::printf("[ruta-juego] %s: ok\n", game->c_str());
+	std::fflush(stdout);
+	return true;
 }
 
 // (ini-ruta) Where settings.ini lives: next to the exe when that folder can be written (as always); else (Archivos de
@@ -1036,17 +1099,12 @@ std::string PickFolder() {
 	if (choice == IDYES) {
 		// (carpeta-valida) The game folder from the one chosen (itself, a subfolder or the parent), checked: a clear message
 		// of what is missing instead of a folder that fails at the shaders or the first frame.
-		const std::string chosen = PickFolderOnly();
+		// (ruta-juego) A subfolder / parent with the game: offered ("¿Usarla?"), never taken without asking.
+		std::string chosen = PickFolderOnly();
 		if (chosen.empty()) return {};
-		const std::string found = FindGameRoot(chosen);
-		const std::string bad   = GameProblem(found.empty() ? chosen : found);
-		std::printf("[port] game folder chosen: %s -> %s (%s)\n", chosen.c_str(), found.empty() ? "(none)" : found.c_str(),
-		            bad.empty() ? "ok" : bad.c_str());
-		if (!bad.empty()) {
-			Message(bad);
-			return {};
-		}
-		return found;
+		std::printf("[port] game folder chosen: %s\n", chosen.c_str());
+		if (!CheckGamePath(&chosen)) return {};
+		return chosen;
 	}
 	if (choice != IDNO) return {};
 	const std::string picked = PickArchive();
@@ -1324,6 +1382,7 @@ std::atomic<bool> g_back_to_launcher {false}; // (11-09) the game was started fr
 // crash that reopened nothing) reads it and says, in its window and its log, why a JUGAR came back with no game.
 fs::path                 g_last_game_file;
 std::string              g_game_log;
+std::string              g_game_path; // (ruta-juego) the --game path, for exit code 1's report
 std::atomic<bool>        g_game_started {false};
 std::atomic<bool>        g_game_frame {false};
 std::atomic<const char*> g_game_end_how {nullptr};
@@ -1332,8 +1391,8 @@ void WriteLastGame(const char* state) {
 	if (g_last_game_file.empty()) return;
 	const char* how = g_game_end_how.load();
 	if (FILE* f = _wfopen(g_last_game_file.c_str(), L"wb"); f != nullptr) {
-		std::fprintf(f, "pid=%lu\nlog=%s\nstate=%s\nframe=%d\nhow=%s\n", GetCurrentProcessId(), g_game_log.c_str(), state,
-		             g_game_frame.load() ? 1 : 0, how != nullptr ? how : "");
+		std::fprintf(f, "pid=%lu\nlog=%s\nstate=%s\nframe=%d\nhow=%s\ngame=%s\n", GetCurrentProcessId(), g_game_log.c_str(), state,
+		             g_game_frame.load() ? 1 : 0, how != nullptr ? how : "", g_game_path.c_str());
 		std::fclose(f);
 	}
 }
@@ -1689,7 +1748,7 @@ void ReportPreviousWerCrash(const fs::path& logs) {
 std::string ExitCodeMeaning(DWORD code) {
 	switch (code) {
 		case 0: return "salida normal (0)";
-		case 1: return "el emulador no arrancó (código 1: argumentos o carpeta del juego no válidos)";
+		case 1: return Tr("el emulador no arrancó (código 1): la carpeta del juego no es válida; mira esta ruta en el lanzador (Carpeta del juego)");
 		case 3: return "fallo capturado (código 3: mira logs\\crash-*.txt)";
 		case 321: return "error fatal del emulador (código 321, EXIT: el log dice cuál)";
 		case 0xC0000005: return "violación de acceso (0xC0000005)";
@@ -1786,6 +1845,10 @@ std::string PreviousGameReport(const fs::path& logs, DWORD prev_pid) {
 	std::string text = frame ? "La partida anterior terminó con un error." : "La partida anterior se cerró antes de llegar al juego.";
 	text += "\nCómo: " + how;
 	if (have_code) text += "\nCódigo de salida: " + ExitCodeMeaning(code);
+	if (have_code && code == 1) { // (ruta-juego) which path it was
+		text += "\n" + Tr("Ruta del juego:") + " " + (kv["game"].empty() ? std::string("?") : kv["game"]);
+		std::printf("[ruta-juego] previous game: exit code 1 with --game %s\n", kv["game"].empty() ? "?" : kv["game"].c_str());
+	}
 	if (!fatal.empty()) text += "\nError: " + fatal;
 	if (!crash.empty()) text += "\nFallo: " + crash;
 	text += "\nÚltima línea: " + (last.empty() ? std::string("(log vacío o no encontrado)") : last);
@@ -1973,9 +2036,7 @@ int main(int argc, char* argv[]) {
 	// directly. A first start (configurado=0) still shows the launcher; --lanzador shows it once.
 	const bool start_menu = !fg_relaunch && (force_launcher || (!skip_launcher && !restarted && (settings.start_menu || !settings.configured)));
 	if (force_launcher && restarted && !fg_relaunch) std::printf("[port] restarted after an update / restore: the launcher first\n");
-	while (!start_menu && !IsGame(settings.game)) {
-		if (!settings.game.empty())
-			Message(GameProblem(settings.game) + "\n\nElige la carpeta del juego volcado (la que tiene eboot.bin y sce_sys)."); // (carpeta-valida)
+	while (!start_menu && (settings.game.empty() || !CheckGamePath(&settings.game))) { // (ruta-juego) said in the launcher's language, then asked
 		SplashStatus("Elige la carpeta del juego...");
 		const std::string picked = PickFolder();
 		if (picked.empty()) {
@@ -1985,12 +2046,10 @@ int main(int argc, char* argv[]) {
 		settings.game = picked;
 	}
 	if (!settings.game.empty() && !IsGame(settings.game)) {
-		// (carpeta-valida) A folder saved one level off (the parent, sce_sys, the zip's folder): the real one, kept.
+		// (carpeta-valida) A folder saved one level off (the parent, sce_sys, the zip's folder): the real one.
+		// (ruta-juego) Offered ("¿Usarla?"), no longer changed without asking; anything else is said at JUGAR.
 		const std::string found = FindGameRoot(settings.game);
-		if (!found.empty() && found != settings.game && IsGame(found)) {
-			std::printf("[port] game folder: %s -> %s\n", settings.game.c_str(), found.c_str());
-			settings.game = found;
-		}
+		if (!found.empty() && found != settings.game && IsGame(found)) CheckGamePath(&settings.game);
 	}
 	if (!Port::SaveSettings(ini, settings)) { // (ini-ruta) said, never silent: the folder would be asked again every time
 		std::printf("[port] settings.ini: could not write %s\n", ini.c_str());
@@ -2172,8 +2231,10 @@ int main(int argc, char* argv[]) {
 		// (ds-pc-port38) How the launcher ended, in the log: a log that stops at the cache line was the launcher closed.
 		std::printf("[port] launcher: %s\n", play ? "JUGAR" : "closed (Salir, Esc, the window's X, an update or a restart)");
 		Port::Precompile::Stop(/*save=*/play); // (closing: out at once, the shards merged at the next start)
-		if (play && !IsGame(settings.game)) Message(GameProblem(settings.game)); // (carpeta-valida) never a launch that fails at the first frame
-		if (!play || !IsGame(settings.game)) {
+		// (ruta-juego) The path checked before the emulator (else its exit code 1): the found folder offered and saved.
+		const bool path_ok = play && CheckGamePath(&settings.game);
+		if (play && path_ok && !Port::SaveSettings(ini, settings)) std::printf("[port] settings.ini: could not write %s\n", ini.c_str());
+		if (!play || !path_ok) {
 			// (An update or a "Reiniciar ahora" from the launcher: it closed asking for a restart.)
 			if (single != nullptr) ReleaseMutex(single);
 			RestartIfAsked();
@@ -2392,6 +2453,7 @@ int main(int argc, char* argv[]) {
 	Port::Resume::Prepare(root, param.title_id, false); // (ds-pc-port37) "continue where F1 left" removed
 	// (jugar-motivo) The game's start in logs\last-game.txt; each way out says which it was.
 	g_game_started = true;
+	g_game_path    = settings.game; // (ruta-juego)
 	WriteLastGame("start");
 	// (telemetria1) This session's pending summary (its log and settings): made and sent after the game, by the sender.
 	if (Port::Telemetria::Enabled(settings.telemetry))
