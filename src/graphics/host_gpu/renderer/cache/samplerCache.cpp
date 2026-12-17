@@ -4,6 +4,7 @@
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "port-live.h" // Traido de todojuegos67-bot/kytyps5 (GPL-2): (menu-nativo-ui) filtrado anisotropico en vivo
 
 #include <atomic>
 #include <cstdio>
@@ -34,11 +35,27 @@ bool UpscaleBiasApplies(bool pixel, uint32_t color_targets) {
 	return pixel && (color_targets == 0 || color_targets >= least);
 }
 
+// Traido de todojuegos67-bot/kytyps5 (GPL-2). KYTY_FORCE_AF=2..16 (the launcher's "Filtrado x16") or the game's Options
+// entry live (PortLive::force_af >= 0: 0 off, else 2..16): anisotropic filtering forced on the scene textures' samplers.
+static float ForcedAf() {
+	const float live = PortLive::force_af.load(std::memory_order_relaxed);
+	if (live >= 0.0f) return live >= 2.0f ? (live > 16.0f ? 16.0f : live) : 0.0f;
+	static const float env = [] {
+		const char* e = std::getenv("KYTY_FORCE_AF");
+		const float v = e != nullptr ? static_cast<float>(std::atof(e)) : 0.0f;
+		return v >= 2.0f ? (v > 16.0f ? 16.0f : v) : 0.0f;
+	}();
+	return env;
+}
+
 vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool material) {
 	// (A material's sampler is one of its own only while the upscaler's bias is on: else it would be the same one.)
 	const auto biased = static_cast<uint32_t>(material) *
 	                    static_cast<uint32_t>(g_upscale_lod_bias.load(std::memory_order_relaxed) != 0.0f);
-	const SamplerKey key {r.fields[0], r.fields[1], r.fields[2], r.fields[3], biased};
+	// (The forced AF in effect is part of the key: changed in the game's Options, the next binds get samplers made with
+	// the new value; the old ones stay valid in the map.)
+	const float      force_af = ForcedAf();
+	const SamplerKey key {r.fields[0], r.fields[1], r.fields[2], r.fields[3], biased | (static_cast<uint32_t>(force_af) << 1u)};
 	// Samplers live as long as the cache: a thread's recent lookups need neither the lock nor
 	// the map.
 	struct Recent {
@@ -180,6 +197,21 @@ vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool materi
 	}
 	sampler_info.anisotropyEnable        = (aniso ? VK_TRUE : VK_FALSE);
 	sampler_info.maxAnisotropy           = aniso_ratio;
+	// (Forced AF: only scene texture samplers - linear min/mag and mips, MaxLod >= 1 and > MinLod, no depth compare,
+	// normalized coordinates. Point, unnormalized, shadow and no-mip samplers (render targets, post-process, the fog's
+	// lookups) keep the guest's: forcing AF on them broke the ground mist, white puffs along walls.)
+	if (force_af > 0.0f && sampler_info.minFilter == vk::Filter::eLinear && sampler_info.magFilter == vk::Filter::eLinear &&
+	    sampler_info.mipmapMode == vk::SamplerMipmapMode::eLinear && r.DepthCompareFunc() == 0 && !r.ForceUnormCoords() &&
+	    max_lod >= 1.0f && max_lod > min_lod && force_af > (aniso ? aniso_ratio : 1.0f)) {
+		sampler_info.anisotropyEnable = VK_TRUE;
+		sampler_info.maxAnisotropy    = force_af;
+		if (static bool noted = false; !noted) {
+			noted = true;
+			std::printf("Samplers: anisotropic filtering forced x%.0f on the scene textures (KYTY_FORCE_AF / the game's Options)\n",
+			            static_cast<double>(force_af));
+			std::fflush(stdout);
+		}
+	}
 	sampler_info.compareEnable           = (r.DepthCompareFunc() != 0 ? VK_TRUE : VK_FALSE);
 	sampler_info.compareOp               = static_cast<vk::CompareOp>(r.DepthCompareFunc());
 	sampler_info.minLod                  = min_lod;
