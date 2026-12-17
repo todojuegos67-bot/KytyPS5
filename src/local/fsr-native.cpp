@@ -502,6 +502,43 @@ Interpolator& TheInterpolator() {
 
 } // namespace
 
+// Traido de todojuegos67-bot/kytyps5 (GPL-2). (vram-reescalador, 12-09) Log 20261209-100930-699 (DLSS -> FSR 4 -> XeSS ->
+// DLSS en vivo): FSR 4 seguia con 218 MiB ya de vuelta en DLSS, y el contexto de XeSS igual (nada los soltaba). Una vez
+// por fotograma (renderSuperResolution.cpp, antes del reescalado): el que no se uso en IdleCalls fotogramas se libera;
+// para entonces la GPU acabo hace mucho los fotogramas que lo usaron (2-3 en vuelo), sin waitIdle ni tiron. Volver a el
+// lo rehace como al cambiar de tamano. KYTY_SR_RELEASE_IDLE=0: como antes.
+namespace {
+uint64_t g_idle_calls = 0;
+uint64_t g_fsr4_last  = 0; // (0: no usado desde el arranque o ya liberado)
+uint64_t g_xess_last  = 0;
+} // namespace
+
+void ReleaseIdleUpscalers(GraphicContext& graphics) {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_SR_RELEASE_IDLE");
+		return v == nullptr || v[0] != '0';
+	}();
+	if (!on) return;
+	constexpr uint64_t IdleCalls = 120;
+	++g_idle_calls;
+	if (g_fsr4_last != 0 && g_idle_calls > g_fsr4_last + IdleCalls) {
+		g_fsr4_last          = 0;
+		const uint64_t bytes = Fsr4::ReleaseResources(graphics);
+		std::printf("[vram-reescalador] FSR 4 sin usar %llu fotogramas: liberado %llu MiB (KYTY_SR_RELEASE_IDLE=0 lo apaga)\n",
+		            static_cast<unsigned long long>(IdleCalls), static_cast<unsigned long long>(bytes >> 20u));
+		std::fflush(stdout);
+		return; // (uno por fotograma)
+	}
+	if (g_xess_last != 0 && g_idle_calls > g_xess_last + IdleCalls) {
+		g_xess_last = 0;
+		if (Xess::ReleaseContext()) {
+			std::printf("[vram-reescalador] XeSS (contexto) sin usar %llu fotogramas: liberado (KYTY_SR_RELEASE_IDLE=0 lo apaga)\n",
+			            static_cast<unsigned long long>(IdleCalls));
+			std::fflush(stdout);
+		}
+	}
+}
+
 bool Upscale(GraphicContext& graphics, vk::CommandBuffer command, const FrameGen::UpscaleInputs& inputs) {
 	// AMD's runtime where there is one (Windows, FSR SDK 2: FSR 4 on the Radeon cards AMD lists for it; Linux: AMD's DLLs
 	// through ffx-vk-linux with KYTY_FSR4=1, fsr4-linux.h), else built in.
@@ -527,6 +564,7 @@ bool Upscale(GraphicContext& graphics, vk::CommandBuffer command, const FrameGen
 		return ok;
 	};
 	if (kind == 2) {
+		g_xess_last = g_idle_calls + 1; // (vram-reescalador: en uso)
 		if (Xess::UpscaleInputs(static_cast<VkCommandBuffer>(command), *use, switched)) {
 			FrameGen::NoteRealUpscaler("XeSS", in, out);
 			return true;
@@ -544,6 +582,7 @@ bool Upscale(GraphicContext& graphics, vk::CommandBuffer command, const FrameGen
 	// exe) and Linux's ffx-vk-linux; FSR 3.1 built in last. Before, without SDK 2's DLLs (the port ships SDK 1.1.4's
 	// amd_fidelityfx_vk.dll) "FSR 4" silently ran FSR 3.1 built in on every GPU.
 	if (kind == 4 && Fsr4::Ready()) {
+		g_fsr4_last = g_idle_calls + 1; // (vram-reescalador: en uso)
 		Fsr4::UpscaleDesc d;
 		d.graphics      = &graphics;
 		d.command       = command;
@@ -591,6 +630,8 @@ bool Interpolate(GraphicContext& graphics, vk::CommandBuffer command, const Inte
 	return InterpolationRequested() && TheInterpolator().Record(graphics, command, inputs, output);
 }
 #else
+void ReleaseIdleUpscalers(GraphicContext& /*graphics*/) {}
+
 bool Upscale(GraphicContext& /*graphics*/, vk::CommandBuffer /*command*/, const FrameGen::UpscaleInputs& /*inputs*/) {
 	return false;
 }

@@ -422,6 +422,7 @@ void RunUpscale(const UpscaleRecord& record, const vk::detail::DispatchLoaderDyn
 		LocalVulkanRecording::InvalidateReplayState(); // (the pass's pipeline)
 #endif
 	}
+	if (record.graphics != nullptr) FsrNative::ReleaseIdleUpscalers(*record.graphics); // (vram-reescalador) Traido de todojuegos67-bot/kytyps5 (GPL-2)
 	const bool upscaled = record.fsr ? FsrNative::Upscale(*record.graphics, record.command, *up_inputs)
 	                                 : FrameGen::Upscale(record.command, *up_inputs, dispatch);
 #ifdef KYTY_LOCAL_VULKAN_RECORDING

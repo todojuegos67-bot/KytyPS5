@@ -30,6 +30,9 @@ namespace FsrNative {
 // GPU thread or the recording worker: records the upscale of `inputs` (color, motion and depth in shader-read layouts,
 // the output general) into `command`; false when it could not (the caller stretches instead). The images are left in
 // their layouts.
+// Traido de todojuegos67-bot/kytyps5 (GPL-2). (vram-reescalador) Once per frame, before the upscale: FSR 4 / XeSS
+// unused for 120 frames give their VRAM back (KYTY_SR_RELEASE_IDLE=0: off).
+void ReleaseIdleUpscalers(GraphicContext& graphics);
 [[nodiscard]] bool Upscale(GraphicContext& graphics, vk::CommandBuffer command, const FrameGen::UpscaleInputs& inputs);
 
 // KYTY_FRAMEGEN_BACKEND=fsr in a build with the FidelityFX sources.
