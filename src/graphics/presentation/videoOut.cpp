@@ -20,9 +20,11 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/renderDoc.h"
+#include "kernel/memory.h"
 #include "kernel/pthread.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
+#include "loader/demonsSoulsSkipIntro.h"
 #include "loader/systemContent.h"
 
 #include <algorithm>
@@ -32,6 +34,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <list>
 #include <thread>
 #include <vector>
@@ -559,6 +562,243 @@ static int FlipFpsFloor() {
 // (Traído de kytyps5) The dynamic frame generation's real-frame floor (vblank periods minus one; 0: none).
 static std::atomic<int> g_dynamic_flip_floor {0};
 
+
+// ---------------------------------------------------------------------------------------------------------------------
+// (Traído de todojuegos67-bot/kytyps5, GPL-2: la presentación de nuestro port.) Películas, cinemáticas del motor, la
+// puerta del primer mundo, el título a 60 (titulo60), Unlock30 y la cadencia propia de las cinemáticas. Solo deciden el
+// suelo de flips (FlipFloor): nada se dibuja distinto.
+// ---------------------------------------------------------------------------------------------------------------------
+
+// Off by default (tested: did not work); KYTY_UNLOCK_30=1: the game's sceVideoOutSetFlipRate ignored (VideoOutSetFlipRate
+// stores 0), every frame at least vblank/60 vblanks apart instead (60 fps at most, as SceneFreeFloor).
+static bool Unlock30() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_UNLOCK_30");
+		return value != nullptr && std::strcmp(value, "1") == 0;
+	}();
+	return on;
+}
+
+static int Unlock30Floor() {
+	return Unlock30() ? SceneFreeFloor() : 0;
+}
+
+// KYTY_CINEMATIC_FLIP_RATE (default 1): in-engine cinematics keep the game's own flip rate in real time.
+static bool CinematicFlipRateEnabled() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_CINEMATIC_FLIP_RATE");
+		const bool  r     = value == nullptr || std::strcmp(value, "0") != 0;
+		std::printf("Flips: in-engine cinematics keep the game's flip rate in real time (KYTY_CINEMATIC_FLIP_RATE=%d)\n", r ? 1 : 0);
+		std::fflush(stdout);
+		return r;
+	}();
+	return on;
+}
+
+// Vblanks - 1 between flips for the game's flip rate (1: 30 fps, 2: 20 fps) on this vblank frequency.
+static int CinematicFlipRateFloor(int flip_rate) {
+	const double vblanks = static_cast<double>(Config::GetVblankFrequency()) * (flip_rate + 1) / 60.0;
+	return std::max(0, static_cast<int>(std::lround(vblanks)) - 1);
+}
+
+static std::atomic<int64_t> g_movie_frame_ns {0};
+void NoteMovieFrame() noexcept {
+	g_movie_frame_ns.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+}
+
+// The world gate: the launcher's frame rates (KYTY_FLIP_FPS, the dynamic floor, KYTY_FRAMEGEN_BASE) only once the first
+// world loaded; before it (logos, title, menus) the console's 60. The first world: a map's load list read after the
+// player's first button (libAmpr), or 90 s of the 3D view after it.
+static std::atomic<bool>    g_player_input {false};
+static std::atomic<int64_t> g_input_ns {0};
+static std::atomic<bool>    g_world_ready {false};
+static std::atomic<bool>    g_world_file {false};
+void NoteWorldFile(const char* name) noexcept {
+	if (g_player_input.load(std::memory_order_relaxed) && !g_world_file.exchange(true, std::memory_order_relaxed)) {
+		std::printf("World: the game loads a world (%s)\n", name != nullptr ? name : "?");
+		std::fflush(stdout);
+	}
+}
+void NotePlayerInput() noexcept {
+	if (!g_player_input.exchange(true, std::memory_order_relaxed)) {
+		g_input_ns.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+		std::printf("Input: the player's first button (frame rates above 60 wait for the first world)\n");
+		std::fflush(stdout);
+	}
+}
+static void NoteFrameForWorld(bool scene) {
+	if (g_world_ready.load(std::memory_order_relaxed) || !g_player_input.load(std::memory_order_relaxed)) return;
+	using namespace std::chrono;
+	static int64_t nonscene_since = 0;
+	static bool    loading_seen   = false;
+	const int64_t  now            = steady_clock::now().time_since_epoch().count();
+	const auto     ns             = [](auto d) { return duration_cast<steady_clock::duration>(d).count(); };
+	if (!scene) {
+		if (nonscene_since == 0) nonscene_since = now;
+		// KYTY_WORLD_LOADING_MS (default 4000): a screen without the 3D view at least that long is the world's load (the
+		// menus' short black screens, 1.5-3 s, are not).
+		static const int64_t loading_ms = [] {
+			const char* value = std::getenv("KYTY_WORLD_LOADING_MS");
+			return value != nullptr ? std::max<int64_t>(500, std::atoll(value)) : int64_t {4000};
+		}();
+		if (now - nonscene_since >= ns(milliseconds(loading_ms))) loading_seen = true;
+		return;
+	}
+	if (nonscene_since != 0 && now - nonscene_since >= ns(milliseconds(500))) {
+		std::printf("World: a screen without the 3D view for %lld ms (%s)\n",
+		            static_cast<long long>(duration_cast<milliseconds>(steady_clock::duration(now - nonscene_since)).count()),
+		            loading_seen ? "the world's load" : "shorter than the world's load");
+		std::fflush(stdout);
+	}
+	nonscene_since    = 0;
+	const bool timeout = now - g_input_ns.load(std::memory_order_relaxed) >= ns(seconds(90));
+	const bool file    = g_world_file.load(std::memory_order_relaxed);
+	if (file || timeout) {
+		g_world_ready.store(true, std::memory_order_relaxed);
+		std::printf("World: the first world loaded (%s): frame generation and frames above 60 allowed from here\n",
+		            file ? "its files read" : loading_seen ? "after a loading screen" : "90 s after the first button");
+		std::fflush(stdout);
+	}
+}
+bool PlayerInputSeen() noexcept {
+	return g_world_ready.load(std::memory_order_relaxed);
+}
+
+// (titulo60) Back at the title from a game: the logo, the title and its menus at the console's 60, as at boot (the world
+// gate holds them only before the first world). Ghidra (01.007.000): 0x2f2260 sets WorldMap *(0x27bf378)+0xb99 (the
+// title flow's setter, checked byte by byte once); ChrInsMan *(0x27cf378) +0x258 is the player (PlayerIns), 0 at the
+// title. No player: 60; a player: the player's own limit. Read every 100 ms on the flip thread. KYTY_TITULO60=0: off.
+static bool TitleWithoutPlayer() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_TITULO60");
+		if (v != nullptr && std::strcmp(v, "0") == 0) {
+			std::printf("[titulo60] off (KYTY_TITULO60=0): the title after a game without the 60 fps hold\n");
+			std::fflush(stdout);
+			return false;
+		}
+		constexpr uint64_t       kEboot    = 0x900000000ull;
+		static constexpr uint8_t kSetter[] = {0x48, 0x8b, 0x05, 0x11, 0xd1, 0x4c, 0x02, 0x40, 0x88, 0xb8, 0x99, 0x0b, 0x00, 0x00, 0xc3};
+		uint8_t                  code[sizeof(kSetter)] {};
+		const bool known = LibKernel::Memory::NativeGuardedRead(code, reinterpret_cast<const void*>(kEboot + 0x2f2260), sizeof(code)) &&
+		                   std::memcmp(code, kSetter, sizeof(code)) == 0;
+		std::printf("[titulo60] %s\n", known ? "on: the title, its menus and the logo after quitting a game at 60 fps, as on the PS5 "
+		                                         "(no player: ChrInsMan 0x27cf378 +0x258 = 0; KYTY_TITULO60=0: off)"
+		                                       : "off: not the 01.007.000 eboot (0x2f2260 differs)");
+		std::fflush(stdout);
+		return known;
+	}();
+	if (!on || !g_world_ready.load(std::memory_order_relaxed)) return false;
+	static std::atomic<int64_t> next {0};
+	static std::atomic<bool>    held {false};
+	const int64_t               now = std::chrono::steady_clock::now().time_since_epoch().count();
+	if (now < next.load(std::memory_order_relaxed)) return held.load(std::memory_order_relaxed);
+	next.store(now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::milliseconds(100)).count(),
+	           std::memory_order_relaxed);
+	constexpr uint64_t kEboot = 0x900000000ull;
+	uint64_t           man = 0, player = 0;
+	if (!LibKernel::Memory::NativeGuardedRead(&man, reinterpret_cast<const void*>(kEboot + 0x27cf378), 8)) man = 0;
+	if (man != 0 && !LibKernel::Memory::NativeGuardedRead(&player, reinterpret_cast<const void*>(man + 0x258), 8)) player = 0;
+	const bool now_held = player == 0;
+	if (held.exchange(now_held, std::memory_order_relaxed) != now_held) {
+		std::printf("[titulo60] %s\n", now_held ? "no player (title / menus / loading): frames held to 60 as on the PS5"
+		                                        : "the player is in the world: the player's own frame limit");
+		std::fflush(stdout);
+	}
+	return now_held;
+}
+
+static std::atomic<int64_t> g_cinematic_ns {0};
+void NoteCinematic(const char* name) noexcept {
+	// (picos3) The opening voidwalk skipped by the game patch (KYTY_SKIP_INTRO) does not play: it holds nothing.
+	// KYTY_VOIDWALK_HOLD=1: as before.
+	if (name != nullptr && std::strstr(name, "voidwalk") != nullptr && Loader::DemonsSoulsSkipIntro::CinematicSkipArmed()) {
+		const char* keep = std::getenv("KYTY_VOIDWALK_HOLD");
+		if (keep == nullptr || keep[0] != '1') return;
+	}
+	const auto now  = std::chrono::steady_clock::now().time_since_epoch().count();
+	const auto last = g_cinematic_ns.exchange(now, std::memory_order_relaxed);
+	if (name != nullptr && now - last > std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::seconds(5)).count()) {
+		std::printf("Cinematic: %s (its frames flipped at 60)\n", name);
+		std::fflush(stdout);
+	}
+}
+// An in-engine cinematic's files read within KYTY_CINEMATIC_HOLD_MS (default 2000): its frames are flipped at 60.
+bool CinematicPlaying() noexcept {
+	static const int64_t hold = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::milliseconds([] {
+		                            const char* value = std::getenv("KYTY_CINEMATIC_HOLD_MS");
+		                            return value != nullptr ? std::atoll(value) : 2000ll;
+	                            }()))
+	                                .count();
+	const auto cinematic = g_cinematic_ns.load(std::memory_order_relaxed);
+	return cinematic != 0 && std::chrono::steady_clock::now().time_since_epoch().count() - cinematic < hold;
+}
+// KYTY_CUTSCENE_HOLD (default 1; 0: CinematicPlaying's window only): a cinematic counts as playing from its files' first
+// read until the player moves a stick more than 1.5 s after its last read (a skip, or the play after it), or 15 minutes.
+static std::atomic<int64_t> g_activity_ns {0};
+static std::atomic<bool>    g_cutscene_held {false};
+void NotePlayerActivity() noexcept {
+	g_activity_ns.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+}
+bool CutsceneHeld() noexcept {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_CUTSCENE_HOLD");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}();
+	const auto cinematic = g_cinematic_ns.load(std::memory_order_relaxed);
+	if (!on || cinematic == 0) return CinematicPlaying();
+	using namespace std::chrono;
+	const auto now      = steady_clock::now().time_since_epoch().count();
+	const auto activity = g_activity_ns.load(std::memory_order_relaxed);
+	const bool ended    = (activity > cinematic + duration_cast<steady_clock::duration>(milliseconds(1500)).count() && activity <= now) ||
+	                   now - cinematic > duration_cast<steady_clock::duration>(minutes(15)).count();
+	const bool held = !ended;
+	if (g_cutscene_held.exchange(held, std::memory_order_relaxed) != held) {
+		std::printf("Cutscene: %s (KYTY_CUTSCENE_HOLD)\n", held ? "playing, flips at the game's own rate" : "ended (the player's input), flips as before");
+		std::fflush(stdout);
+	}
+	return held;
+}
+// (cutfg) KYTY_CUTSCENE_FG (default 1): frame generation also through in-engine cutscenes (their real frames held to 60
+// by SceneFreeFloor); 0: off there (frame-gen / FSR 3 ask CutsceneFgOff).
+bool CutsceneFgOff() noexcept {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_CUTSCENE_FG");
+		const bool  r     = value == nullptr || std::strcmp(value, "0") != 0;
+		std::printf("Cutscenes: frame generation %s (KYTY_CUTSCENE_FG)\n", r ? "on, real frames held to 60" : "off");
+		std::fflush(stdout);
+		return r;
+	}();
+	return !on && CutsceneHeld();
+}
+bool MoviePlaying() noexcept {
+	const auto last = g_movie_frame_ns.load(std::memory_order_relaxed);
+	if (last == 0) return false;
+	const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+	return now - last < std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::milliseconds(500)).count();
+}
+// The movie's cap holds 2 s after its last decoded frame (a decode stall must not let the intro burst out).
+static bool MovieCapHeld() noexcept {
+	const auto last = g_movie_frame_ns.load(std::memory_order_relaxed);
+	if (last == 0) return false;
+	const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+	return now - last < std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::milliseconds(2000)).count();
+}
+
+// KYTY_FLIP_WHEN_READY=1 (the launcher's G-SYNC without frame generation): a guest flip is presented as soon as its GPU
+// work is done, not at the next virtual vblank. In this fork that is its own KYTY_VRR (VrrFlips): the same switch.
+bool FlipWhenReady() noexcept {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_FLIP_WHEN_READY");
+		const bool  r     = value != nullptr && value[0] == '1';
+		if (r) {
+			std::printf("Flips: presented when ready (KYTY_FLIP_WHEN_READY=1, as KYTY_VRR=1), not on vblank ticks\n");
+			std::fflush(stdout);
+		}
+		return r;
+	}();
+	return on;
+}
+
 // KYTY_VRR=1 (a display with a variable refresh rate: G-SYNC, FreeSync; issue #221): a frame flips when it is done (the
 // vblank thread looks for one every ~1 ms), at most once a vblank period (the game's flip rate and the floors above count
 // in periods as well), as a PS5 does on such a display; the vblanks keep their clock. On the 60 Hz vblanks a game at 45
@@ -569,7 +809,7 @@ static std::atomic<int> g_dynamic_flip_floor {0};
 static bool VrrFlips() {
 	static const bool on = [] {
 		const char* value = std::getenv("KYTY_VRR");
-		const bool  set   = value != nullptr && std::atoi(value) != 0;
+		const bool  set   = (value != nullptr && std::atoi(value) != 0) || FlipWhenReady(); // (KYTY_FLIP_WHEN_READY: lo mismo)
 		if (set) {
 			std::printf("VRR flips: on (KYTY_VRR=1): each frame flips when it is done, at most %u a second\n",
 			            Config::GetVblankFrequency());
@@ -591,14 +831,29 @@ static uint64_t VrrInterval(const VideoOutConfig& cfg, int floor) {
 }
 
 // The vblanks beyond the next a frame's flip waits for since the last (IsFlipDueLocked).
-static int FlipFloor(const Graphics::Presenter::Frame* frame) {
+// (Traído de todojuegos67-bot/kytyps5, GPL-2) As our port: movies (2 s after their last frame), in-engine cinematics,
+// the title without a player (titulo60) and everything before the first world are frames at the console's 60
+// (SceneFreeFloor); the launcher's rates (KYTY_FLIP_FPS, the dynamic floor, KYTY_FRAMEGEN_BASE) only in the world and
+// never in a cutscene; KYTY_UNLOCK_30; a cinematic under the game's own flip rate kept at the console's time.
+// `flip_rate`: the port's sceVideoOutSetFlipRate (-1: not known). Called on the vblank thread (FlipQueue).
+static int FlipFloor(const Graphics::Presenter::Frame* frame, int flip_rate = -1) {
 	int floor = 0;
 	if (frame != nullptr) {
+		const bool scene = Graphics::Presenter::IsSceneFrame(*frame);
+		NoteFrameForWorld(scene && !MoviePlaying());
+		const bool cutscene   = CinematicPlaying() || CutsceneHeld();
+		const bool scene_free = !scene || MovieCapHeld() || cutscene || !PlayerInputSeen() || TitleWithoutPlayer();
+		const bool in_world   = !MoviePlaying() && !CutsceneFgOff() && PlayerInputSeen();
 		if (Graphics::Presenter::FlipRateApplies(*frame)) {
-			floor = std::max({FlipRateFloor(), FlipFpsFloor(), g_dynamic_flip_floor.load(std::memory_order_relaxed)});
+			floor = FlipRateFloor();
+			if (in_world && !cutscene) {
+				floor = std::max({floor, FlipFpsFloor(), g_dynamic_flip_floor.load(std::memory_order_relaxed)});
+			}
 		}
-		if (!Graphics::Presenter::IsSceneFrame(*frame)) floor = std::max(floor, SceneFreeFloor());
-		if (Graphics::Presenter::GeneratesFrames()) floor = std::max(floor, FrameGenFloor());
+		if (scene_free) floor = std::max(floor, SceneFreeFloor());
+		floor = std::max(floor, Unlock30Floor());
+		if (Graphics::Presenter::GeneratesFrames() && in_world && !cutscene) floor = std::max(floor, FrameGenFloor());
+		if (flip_rate > 0 && CinematicFlipRateEnabled() && CutsceneHeld()) floor = std::max(floor, CinematicFlipRateFloor(flip_rate));
 	}
 	return floor;
 }
@@ -1371,15 +1626,18 @@ void FlipQueue::InterruptWait() {
 
 // VrrFlips: when the frame at the front, done, may flip (a performance counter; 0: none is done).
 uint64_t FlipQueue::ReadyDue() {
-	VideoOutConfig* cfg   = nullptr;
-	int             floor = 0;
+	VideoOutConfig*                    cfg   = nullptr;
+	const Graphics::Presenter::Frame*  frame = nullptr;
+	int                                floor = 0;
 	{
 		Common::LockGuard lock(m_mutex);
 		if (m_processing || m_requests.empty() || m_requests.front().state != RequestState::Ready) return 0;
 		cfg   = m_requests.front().cfg;
-		floor = FlipFloor(m_requests.front().frame);
+		frame = m_requests.front().frame;
+		floor = FlipFloor(frame); // (sin la cadencia del juego: se lee abajo, bajo el cerrojo del puerto)
 	}
 	Common::LockGuard lock(cfg->mutex);
+	floor = std::max(floor, FlipFloor(frame, cfg->flip_rate));
 	return std::max<uint64_t>(cfg->vrr_last + VrrInterval(*cfg, floor), 1);
 }
 
@@ -1432,6 +1690,139 @@ void FlipQueue::NoteFlip(uint64_t now, uint64_t done, bool between_vblanks) {
 	t.flips = t.between = t.wait_ticks = t.wait_max = 0;
 }
 
+// (Traído de todojuegos67-bot/kytyps5, GPL-2) KYTY_FG_PACING (default on with frame generation; 0: off, as the launcher
+// sets it): below the flip floor the real frames landed on the vblank grid wherever they finished (35-55 fps: present
+// interval sd 2-7 ms), a judder frame generation multiplies. Each 3D flip is then released at the last release + a
+// smoothed target with a precise wait. The target follows the frame cost + 4 %, in [floor, 1/20 s]; it engages above
+// floor + 5 % and lets go below floor + 1 %. Not with the fork's VRR flips (they already flip when done). Only flips
+// wait: the game's clock is untouched. Times in performance-counter seconds (the request's done_qpc).
+namespace {
+struct FgPacing {
+	bool     active       = false;
+	double   cost         = 0.0; // smoothed frame cost, s
+	double   target       = 0.0; // release interval while active, s
+	double   last_ready   = 0.0;
+	double   last_release = 0.0;
+	double   stats_start  = 0.0;
+	uint32_t n            = 0;
+	double   sum = 0.0, sum2 = 0.0;
+	uint64_t decided_id = 0;
+	bool     paced      = false;
+};
+FgPacing g_fg_pacing; // (FlipQueue::Flip runs on the vblank thread only)
+} // namespace
+
+static double QpcSeconds(uint64_t qpc) {
+	static const double frequency = static_cast<double>(Common::Timer::QueryPerformanceFrequency());
+	return static_cast<double>(qpc) / frequency;
+}
+
+static bool FgPacingEnabled() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_FG_PACING");
+		const bool  r     = value == nullptr || value[0] != '0';
+		std::printf("[pacing] KYTY_FG_PACING: %s\n", r ? "on (real frames below the floor evenly spaced with frame generation)" : "off");
+		std::fflush(stdout);
+		return r;
+	}();
+	return on;
+}
+
+static void FgPacingReset() {
+	g_fg_pacing.active     = false;
+	g_fg_pacing.cost       = 0.0;
+	g_fg_pacing.last_ready = 0.0;
+}
+
+static bool FgPacingWanted(const Graphics::Presenter::Frame& frame) {
+	return Graphics::Presenter::GeneratesFrames() && !VrrFlips() && FgPacingEnabled() && Graphics::Presenter::IsSceneFrame(frame) &&
+	       Graphics::Presenter::FlipRateApplies(frame) && !MoviePlaying() && !CinematicPlaying() && !CutsceneHeld() && PlayerInputSeen();
+}
+
+static bool FgPacingUpdate(double ready, double floor_interval) {
+	auto& p = g_fg_pacing;
+	if (!p.active) {
+		const double sample = p.last_ready > 0.0 ? std::clamp(ready - p.last_ready, 0.0, 0.1) : floor_interval;
+		if (p.cost <= 0.0) p.cost = floor_interval;
+		p.cost += (sample - p.cost) * 0.25;
+		p.last_ready = ready;
+		if (p.cost * 1.04 > floor_interval * 1.05) {
+			p.active = true;
+			p.target = std::clamp(p.cost * 1.04, floor_interval, 1.0 / 20.0);
+		}
+		return p.active;
+	}
+	p.last_ready       = ready;
+	const double slack = p.last_release + p.target - ready; // > 0: early
+	if (slack < 0.0) {
+		p.target += std::min(-slack, 0.1) * 0.75;
+	} else if (slack > p.target * 0.04) {
+		p.target -= (slack - p.target * 0.04) * 0.5;
+	}
+	p.target = std::clamp(p.target, floor_interval, 1.0 / 20.0);
+	p.cost   = p.target / 1.04;
+	if (p.target < floor_interval * 1.01) {
+		p.active = false;
+		p.cost   = floor_interval;
+		std::printf("[pacing] off: real frames at the floor (%.1f fps), vblank grid\n", 1.0 / floor_interval);
+		std::fflush(stdout);
+	}
+	return p.active;
+}
+
+static void FgPacingNoteRelease(double now) {
+	auto& p = g_fg_pacing;
+	if (p.paced && p.last_release > 0.0 && now - p.last_release < 0.1) {
+		const double iv = now - p.last_release;
+		p.n++;
+		p.sum += iv;
+		p.sum2 += iv * iv;
+	}
+	p.last_release = now;
+	if (p.stats_start <= 0.0) p.stats_start = now;
+	if (now - p.stats_start >= 1.0) {
+		if (p.n > 0) {
+			const double mean = p.sum / p.n;
+			const double sd   = std::sqrt(std::max(0.0, p.sum2 / p.n - mean * mean));
+			std::printf("[pacing] target %.2f ms (real %.1f fps), sd %.2f ms\n", p.target * 1000.0, 1.0 / mean, sd * 1000.0);
+			std::fflush(stdout);
+		}
+		p.stats_start = now;
+		p.n           = 0;
+		p.sum = p.sum2 = 0.0;
+	}
+}
+
+// Under cfg.mutex (released while it waits within a vblank of the release). Returns whether the flip is due now.
+static bool FgPacingFlip(VideoOutConfig& cfg, uint64_t id, uint64_t done_qpc, int floor, bool due) {
+	auto&          p         = g_fg_pacing;
+	const uint32_t vblank_hz = std::max(Config::GetVblankFrequency(), 1u);
+	if (p.decided_id != id) {
+		p.decided_id = id;
+		const double ready = done_qpc != 0 ? QpcSeconds(done_qpc) : QpcSeconds(Common::Timer::QueryPerformanceCounter());
+		p.paced = FgPacingUpdate(ready, std::max(static_cast<double>(floor + 1) / vblank_hz, 1.0 / 60.0));
+	}
+	if (!p.paced) {
+		if (due) FgPacingNoteRelease(QpcSeconds(Common::Timer::QueryPerformanceCounter()));
+		return due;
+	}
+	const double release = p.last_release + p.target;
+	double       now     = QpcSeconds(Common::Timer::QueryPerformanceCounter());
+	const auto   open    = [&cfg] { return cfg.opened && !cfg.closing; };
+	if (now + 1.0 / vblank_hz < release || !open()) return false;
+	if (now < release) {
+		cfg.mutex.Unlock();
+		const double wait = release - now;
+		if (wait > 0.0007) std::this_thread::sleep_for(std::chrono::duration<double>(wait - 0.0005));
+		while (QpcSeconds(Common::Timer::QueryPerformanceCounter()) < release) std::this_thread::yield();
+		cfg.mutex.Lock();
+		if (!open()) return false;
+		now = QpcSeconds(Common::Timer::QueryPerformanceCounter());
+	}
+	FgPacingNoteRelease(now);
+	return true;
+}
+
 bool FlipQueue::Flip(uint32_t micros, bool between_vblanks) {
 	KYTY_PROFILER_BLOCK("FlipQueue::Flip");
 
@@ -1456,8 +1847,16 @@ bool FlipQueue::Flip(uint32_t micros, bool between_vblanks) {
 	m_mutex.Unlock();
 
 	r.cfg->mutex.Lock();
-	const int floor = FlipFloor(r.frame);
-	if (!IsFlipDueLocked(*r.cfg, r.generation, floor)) {
+	const int floor = FlipFloor(r.frame, r.cfg->flip_rate);
+	bool      due   = IsFlipDueLocked(*r.cfg, r.generation, floor);
+	// (Traído de todojuegos67-bot/kytyps5, GPL-2) KYTY_FG_PACING: real frames slower than the floor with frame generation
+	// released at last release + a smoothed target, not wherever a vblank tick falls (FgPacingFlip).
+	if (r.frame != nullptr && FgPacingWanted(*r.frame)) {
+		due = FgPacingFlip(*r.cfg, r.id, r.done_qpc, floor, due) && r.cfg->generation == r.generation;
+	} else {
+		FgPacingReset();
+	}
+	if (!due) {
 		r.cfg->mutex.Unlock();
 		Common::LockGuard queue_lock(m_mutex);
 		m_processing = false;
@@ -1605,8 +2004,12 @@ KYTY_SYSV_ABI int VideoOutSetFlipRate(int handle, int rate) {
 		return VIDEO_OUT_ERROR_INVALID_VALUE;
 	}
 
+	// (Traído de todojuegos67-bot/kytyps5, GPL-2) KYTY_UNLOCK_30=1: the game's 30 fps flip rate not kept (Unlock30Floor's
+	// 60 at most instead). Logged either way.
+	std::printf("VideoOut: sceVideoOutSetFlipRate(%d)%s\n", rate, Unlock30() && rate != 0 ? ": unlocked (KYTY_UNLOCK_30), 60 fps at most instead" : "");
+	std::fflush(stdout);
 	Common::LockGuard lock(ctx->mutex);
-	ctx->flip_rate = rate;
+	ctx->flip_rate = Unlock30() ? 0 : rate;
 
 	return OK;
 }

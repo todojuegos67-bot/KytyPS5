@@ -56,6 +56,20 @@ void                          VideoOutShutdown();
 // (Traído de todojuegos67-bot/kytyps5, GPL-2) Dynamic frame generation: the game's 3D frames held to at most `fps` a
 // second on whole vblanks (0: off). Returns the real rate that gives (0: none).
 int SetDynamicFlipFps(int fps);
+// (Traído de todojuegos67-bot/kytyps5, GPL-2) The presentation of our port (videoOut.cpp): movies decoded (AvPlayer,
+// VideoDec2), in-engine cinematics read (libAmpr), a map's load list (the first world), the player's first button and
+// sticks (controller.cpp); asked by the flip floor and by frame generation.
+void NoteMovieFrame() noexcept;
+void NoteCinematic(const char* name) noexcept;
+void NoteWorldFile(const char* name) noexcept;
+void NotePlayerInput() noexcept;
+void NotePlayerActivity() noexcept;
+[[nodiscard]] bool MoviePlaying() noexcept;
+[[nodiscard]] bool CinematicPlaying() noexcept;
+[[nodiscard]] bool CutsceneHeld() noexcept;
+[[nodiscard]] bool CutsceneFgOff() noexcept;
+[[nodiscard]] bool PlayerInputSeen() noexcept; // the first world loaded
+[[nodiscard]] bool FlipWhenReady() noexcept;   // KYTY_FLIP_WHEN_READY=1 (the fork's KYTY_VRR flips)
 
 KYTY_SYSV_ABI int  VideoOutOpen(int user_id, int bus_type, int index, const void* param);
 KYTY_SYSV_ABI int  VideoOutClose(int handle);

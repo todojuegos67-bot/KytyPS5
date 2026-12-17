@@ -1,3 +1,4 @@
+#include "graphics/presentation/videoOut.h" // (Traído de todojuegos67-bot/kytyps5, GPL-2) películas, cinemáticas, mundo, mando
 #include "common/abi.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
@@ -462,6 +463,7 @@ static int32_t KYTY_SYSV_ABI Decode(Videodec2Decoder decoder, const Videodec2Inp
                                     Videodec2OutputInfo*  output_info) {
 	PRINT_NAME();
 
+	::Libs::VideoOut::NoteMovieFrame();
 	auto* state = GetDecoder(decoder);
 	if (state == nullptr) {
 		return VIDEODEC2_ERROR_DECODER_INSTANCE;

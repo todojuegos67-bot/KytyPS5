@@ -16,6 +16,7 @@
 #include "local-platform.h"
 #include "scene-tags.h"
 #include "loader/demonsSoulsSkipIntro.h"
+#include "graphics/presentation/videoOut.h" // (Traído de todojuegos67-bot/kytyps5, GPL-2) películas, cinemáticas, mundo, mando
 #include "slow-log.h"
 #include "iconos-botones.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2): iconos de botones en caliente
 #include "mando-xbox.h"
@@ -1369,6 +1370,19 @@ static void NoteSceneRead(const std::string& path) {
 		else if (c != '_') return;
 	}
 	SceneTags::Enter(id != 0 ? id : 0x80000000u);
+	// (Traído de todojuegos67-bot/kytyps5, GPL-2) La lista de carga de un mapa: el mundo (la puerta del mundo de videoOut).
+	::Libs::VideoOut::NoteWorldFile(path.c_str());
+}
+
+// (Traído de todojuegos67-bot/kytyps5, GPL-2) Las cinemáticas del motor (cinematics/scnNNNNNN_<nombre>/...): mientras se
+// leen cuentan como cinemática (VideoOut::NoteCinematic: CINEMATIC_HOLD / CUTSCENE_FG / CINEMATIC_FLIP_RATE).
+static void NoteCinematicRead(const std::string& host_path) {
+	if (host_path.find("cinematics") == std::string::npos) return;
+	static thread_local std::string last;
+	const auto at    = host_path.find("scn");
+	const auto scene = at != std::string::npos ? host_path.substr(at, host_path.find_first_of("/\\", at) - at) : host_path;
+	::Libs::VideoOut::NoteCinematic(scene != last ? scene.c_str() : nullptr);
+	last = scene;
 }
 
 static int ExecuteAprCommandBuffer(uint64_t command_buffer, int32_t* execution_result,
@@ -1450,6 +1464,7 @@ static int ExecuteAprCommandBuffer(uint64_t command_buffer, int32_t* execution_r
 				}
 
 				NoteSceneRead(host_path);
+				NoteCinematicRead(host_path);
 				uint64_t bytes_read = 0;
 				auto result = ReadHostFileToGuest(host_path, command.file_offset,
 				                                  command.destination, command.size, &bytes_read);

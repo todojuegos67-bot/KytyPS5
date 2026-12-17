@@ -1,3 +1,4 @@
+#include "graphics/presentation/videoOut.h" // (Traído de todojuegos67-bot/kytyps5, GPL-2) películas, cinemáticas, mundo, mando
 #include "common/archive.h"
 #include "common/common.h"
 #include "common/logging/log.h"
@@ -1976,6 +1977,7 @@ Bool KYTY_SYSV_ABI AvPlayerGetVideoData(AvPlayerInternal* h, AvPlayerFrameInfo* 
 		pump_warnings(h);
 		return 0;
 	}
+	::Libs::VideoOut::NoteMovieFrame();
 	std::memset(video_info, 0, sizeof(*video_info));
 	video_info->data                       = ex.data;
 	video_info->time_stamp                 = ex.time_stamp;
@@ -1991,6 +1993,7 @@ Bool KYTY_SYSV_ABI AvPlayerGetVideoDataEx(AvPlayerInternal* h, AvPlayerFrameInfo
 		return 0;
 	}
 	auto ok = h->source->Video(video_info) ? 1 : 0;
+	if (ok) ::Libs::VideoOut::NoteMovieFrame();
 	pump_warnings(h);
 	return ok;
 }

@@ -1,3 +1,4 @@
+#include "graphics/presentation/videoOut.h" // (Traído de todojuegos67-bot/kytyps5, GPL-2) películas, cinemáticas, mundo, mando
 #include "libs/controller.h"
 
 #include "SDL.h"
@@ -371,6 +372,12 @@ static void pad_fill_data(PadData* data, const ControllerState& state, bool conn
 		}
 		data->buttons |= g_scripted.buttons.load(std::memory_order_relaxed);
 	}
+	// (Traído de todojuegos67-bot/kytyps5, GPL-2) El primer botón del jugador (la puerta del mundo de videoOut) y solo un
+	// stick fuera del centro termina la retención de una cinemática (CutsceneHeld).
+	if (connected && data->buttons != 0) ::Libs::VideoOut::NotePlayerInput();
+	if (connected && (std::abs(data->left_stick_x - 128) > 48 || std::abs(data->left_stick_y - 128) > 48 ||
+	                  std::abs(data->right_stick_x - 128) > 48 || std::abs(data->right_stick_y - 128) > 48))
+		::Libs::VideoOut::NotePlayerActivity();
 	data->connected              = connected;
 	data->timestamp              = state.time;
 	data->connected_count        = static_cast<uint8_t>(std::min(connected_count, 255));
