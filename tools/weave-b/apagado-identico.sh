@@ -70,6 +70,18 @@ g=$(grep -c -E 'if \(m_weave_regs\) \[\[unlikely\]\] \{ // wolv-weave-b \(d\)' s
 [ "$(grep -c 'm_splice_serial++;' src/graphics/host_gpu/renderer/commandScheduler.cpp)" = 2 ] && \
   [ "$(git grep -n 'm_splice_serial' -- src | grep -v -E 'commandScheduler\.cpp:[0-9]+:\s+m_splice_serial\+\+;|commandScheduler\.h:[0-9]+:.*(m_splice_serial  = 0;|return m_splice_serial;)' | wc -l)" = 0 ] && \
   echo "ok  m_splice_serial solo se mueve en los 2 empalmes" || { echo "m_splice_serial se mueve fuera de los empalmes"; fail=1; }
+# Pieza (e): executors por hilo. Solo el weave los crea y los pone (weave-executors.h); GetRenderExecutor y
+# GetComputeRenderExecutor leen primero Weave::Enabled() (una carga relajada de un global a 0): sin weave no leen el
+# thread-local y devuelven el executor de la base. WeaveForgetCarried solo lo llama weave-executors.h.
+RCX='^src/graphics/host_gpu/renderer/renderContext\.h:'
+check '\b(SetThreadExecutors|ThreadExecutors|WorkerExecutors)\b' "$WEAVE|$RCX"
+check 'WeaveForgetCarried\(' "$WEAVE|^src/graphics/host_gpu/renderer/render\.h:[0-9]+:\s*void WeaveForgetCarried"
+check '#include.*weave-executors\.h' "$WEAVE"
+check '\b(DefaultRenderExecutor|DefaultComputeRenderExecutor|GetComputeRenderExecutor)\(' "$WEAVE|$RCX"
+check 'FrameNumber\(\)' "$WEAVE|$RCX|^src/graphics/host_gpu/renderer/renderContext\.cpp:"
+[ "$(grep -c 'return Weave::Enabled() && t_executors != nullptr ?' src/graphics/host_gpu/renderer/renderContext.h)" = 2 ] && \
+  [ "$(grep -c 't_executors' src/graphics/host_gpu/renderer/renderContext.h)" = 5 ] && \
+  echo "ok  t_executors solo se lee tras Weave::Enabled()" || { echo "t_executors leido sin la puerta del weave"; fail=1; }
 # Protect con 4 argumentos (proteccion anterior): solo write-guard.h
 hits=$(git grep --untracked -n -E 'VirtualMemory::Protect\([^;]*,[^;]*,[^;]*,' -- 'src/*.cpp' 'src/*.h' 'src/*.inc' | grep -v -E "$WEAVE")
 [ -n "$hits" ] && { echo "ALCANZABLE SIN WEAVE: Protect(old)"; echo "$hits"; fail=1; } || echo "ok  Protect(..., old_mode): solo en el weave"

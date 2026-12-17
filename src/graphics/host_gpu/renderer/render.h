@@ -556,6 +556,22 @@ private:
 	};
 	MultiDrawReplayBase m_replay;
 
+public:
+	// wolv-weave-b (e): a weave worker's executor, at each parcel's start: nothing this executor carried from one draw
+	// to the next (repeat base and its census, push and dispatch deltas, the last commit's generation) is taken for
+	// bound in the parcel's first draw: the parcel's recording starts with nothing bound. Only weave-executors.h calls it.
+	void WeaveForgetCarried() noexcept {
+		m_replay.valid        = false;
+		m_replay.census_valid = false;
+		InvalidateDrawPushDelta();
+		m_dispatch_delta.valid        = false;
+		m_dispatch_delta.writes_valid = false;
+		for (auto& d: m_draw_delta) d.valid = d.writes_valid = false;
+		m_delta_reuse = nullptr;
+		m_last_commit.generation++;
+	}
+
+private:
 	RenderContext&                        m_context;
 	GraphicsBindings                     m_graphics_bindings;
 	PreparedBindings                     m_compute_bindings;

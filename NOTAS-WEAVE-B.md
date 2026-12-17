@@ -131,6 +131,44 @@ m_commit_mutex/m_lazy_commit; profiler.h sin TRACY_ENABLE): comparar SIEMPRE con
 - Simulacion `tools/weave-b/sim-empalme/run.sh`: 20 M eventos (draws, empalmes, render on/off, flushes), 2,5 M
   repeticiones aceptadas, 0 con el pipeline equivocado; sin SpliceSerial (el fallo de antes): DIFERENCIAS (cazado).
 
+## HECHO: pieza (e) del orden real (executors por hilo de los workers)
+- `renderContext.h/.cpp`: `RenderContext::Executors {draw, compute}`, `SetThreadExecutors`/`ThreadExecutors` (thread-local),
+  `GetRenderExecutor`/`GetComputeRenderExecutor` (los del hilo SOLO con Weave::Enabled(): se lee primero el global, sin
+  weave no se lee el thread-local), `DefaultRenderExecutor`/`DefaultComputeRenderExecutor` (Wolverine tiene UN executor
+  para draws y dispatches: los dos devuelven m_render_executor), `FrameNumber`. Del fork 7bc1a47b2 (GPL-2).
+- `render.h`: `RenderExecutor::WeaveForgetCarried()`: al empezar cada parcela el executor del worker olvida lo que lleva de
+  un draw al siguiente (base de repeticion y su censo, push delta, dispatch/draw deltas, m_delta_reuse) y sube la
+  generacion del ultimo commit: la grabacion de la parcela empieza sin nada ligado.
+- `src/local/weave-executors.h` (nuevo): `Weave::WorkerExecutors` (draw + compute propios del worker) y `Bind(executors,
+  fresh, on_gpu_thread)` (EXIT_IF en el hilo GPU; restaura los anteriores al salir).
+- Simulacion `tools/weave-b/sim-executors/run.sh` (weave-executors.h real; el enrutado y WeaveForgetCarried se extraen del
+  texto real de renderContext.h/render.h): 2 M parcelas, 129 M comandos, 8 workers + hilo GPU traduciendo lo suyo a la vez
+  + hilo del juego escribiendo y LIBERANDO paginas mientras los workers van por delante (version por pagina; desconfiada =
+  la traduce el hilo GPU en orden): 253 700 aceptadas, 1 746 300 desconfiadas, 0 diferencias con la traduccion de un hilo,
+  0 en el hilo GPU, apagado (KYTY_WEAVE=0 con executors puestos -> los de la base) 0 fallos. Errores metidos cazados (6/6):
+  sin olvidar al empezar parcela, sin comprobar versiones al empalmar, workers en el executor comun, WeaveForgetCarried sin
+  base de repeticion, sin la puerta Enabled(), sin push delta. TSan (g++, 200 000 parcelas): 0 avisos; con el executor
+  comun: 30 avisos (cazado).
+- apagado-identico.sh ampliado: SetThreadExecutors/ThreadExecutors/WorkerExecutors/WeaveForgetCarried/Default*/FrameNumber
+  solo en el weave; t_executors solo tras Weave::Enabled().
+- Syntax-only Linux y mingw (renderContext.cpp, renderDraw.cpp, graphicsRun.cpp y una TU con weave-executors.h): 0 errores
+  nuevos (los de file.h:75 y pthread.h:236 son de la base: salen con esas cabeceras solas).
+- Riesgo: si el interruptor del weave bajara a 0 con workers dentro de un draw, GetRenderExecutor les daria el executor
+  comun. Hoy solo baja en ApplyStartGates (antes de arrancar workers); Pause/StopAll sacan a los workers antes. Quien
+  traiga (f) debe mantenerlo asi.
+- LO QUE (e) NO TIENE AUN (hallado al medir, exacto): los workers del fork (weave-worker.inc 1094 l., weave-draw.inc 846 l.)
+  NO traducen con el camino de draw normal: usan el traductor de catalogo del fork (table-xpr.inc 6688 l. y
+  native-xpr.inc 4268 l.: RenderExecutor::TableXpr/TableTry/TableEmit/TableContinue/TableOf/TableTargetsCurrent/
+  TableResult, WeaveScratch, WeaveSlabTake, WeaveCopy/WeaveCopiesBegin/End, WeavePageChains, WeaveParcel*/WeaveStrandStart/
+  WeaveStretch/WeaveSpoil/WeaveSecondary/WeavePass/WeaveNoteRead/WeaveTurnNotes, NativeXprTargetsProve/Placed,
+  ReadCatalogOf/ForgetStaleCatalog/SettleOrQueue/SettleDrain/ResolvePendingTicks) y Spec::WorkerReadable/WorkerCopy de
+  speculation. Wolverine no tiene catalogo. Ademas el draw de Wolverine (renderDraw.cpp, descriptors.cpp) y sus caches
+  (BufferCache/TextureCache/PipelineCache) solo son seguros bajo el mutex del renderizador: un worker NO puede llamar hoy
+  a RenderExecutor::Draw* de Wolverine en paralelo. Los dos caminos posibles: (1) traer table-xpr/native-xpr (catalogo)
+  adaptado a las caches de Wolverine; (2) hacer el draw de Wolverine seguro por hilo (caches con lectura sin candado sobre
+  las epocas de (d) y las lecturas vigiladas de (c), estadisticas estaticas de renderDraw.cpp con mutex: 2111 `pending`,
+  2190 `timed`, 1043 `logged`, 1375 `last`). Los executors de (e) sirven para los dos.
+
 ## PENDIENTE (exacto, en orden)
 2. Scout + speculation: `src/graphics/guest_gpu/scout.{h,cpp}` (1062 l.) y `speculation.{h,cpp}` (3210 l.),
    `local/speculation-state.h`, `speculation-ram-gate.h`. Includes de scout.cpp: graphicsRun.h, pm4.h, pageManager.h,

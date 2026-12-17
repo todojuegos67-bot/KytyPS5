@@ -312,6 +312,11 @@ GuestGpu& RenderContext::GetGpu() const {
 	return *m_gpu;
 }
 
+// wolv-weave-b (e). Copiado/adaptado de DevList1454/KytyPS5 (weave-base, GPL-2).
+uint64_t RenderContext::FrameNumber() const {
+	return m_gpu != nullptr ? static_cast<uint64_t>(m_gpu->GetFrameNum()) : 0;
+}
+
 VideoOut::VideoOutDriver& RenderContext::GetVideoOut() const {
 	EXIT_IF(m_video_out == nullptr);
 	return *m_video_out;

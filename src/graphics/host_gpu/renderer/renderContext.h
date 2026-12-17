@@ -15,6 +15,7 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "kernel/eventQueue.h"
+#include "local/weave.h"
 
 #include <utility>
 #include <span>
@@ -40,6 +41,9 @@ public:
 	void                                    InitializeGpu(VideoOut::VideoOutDriver* video_out);
 	void                                    ShutdownGpu();
 	[[nodiscard]] GuestGpu&                 GetGpu() const;
+	// wolv-weave-b (e): the guest frame number, 0 without a guest GPU (offline tools). Copiado/adaptado de
+	// DevList1454/KytyPS5 (weave-base, GPL-2).
+	[[nodiscard]] uint64_t                  FrameNumber() const;
 	[[nodiscard]] VideoOut::VideoOutDriver& GetVideoOut() const;
 
 	Common::Mutex&      GetMutex() { return m_mutex; }
@@ -105,7 +109,27 @@ public:
 	BufferCache&        GetBufferCache() { return m_buffer_cache; }
 	TextureCache&       GetTextureCache() { return m_texture_cache; }
 	BindlessTable&      GetBindlessTable() { return m_bindless_table; }
-	RenderExecutor&     GetRenderExecutor() { return m_render_executor; }
+	// wolv-weave-b (e): the calling thread's executors when a weave worker bound its own (SetThreadExecutors), else
+	// the renderer's. KYTY_WEAVE off: the global is read first (one relaxed load of a plain global at 0), no
+	// thread-local is read and the result is the base's. Copiado/adaptado de DevList1454/KytyPS5 (weave-base, GPL-2).
+	RenderExecutor&     GetRenderExecutor() {
+		return Weave::Enabled() && t_executors != nullptr ? *t_executors->draw : m_render_executor;
+	}
+	// Wolverine runs dispatches on the same executor as draws; a weave worker never runs one (dispatches, RT builds
+	// among them, are cut points the GPU thread runs in order), so its compute executor is only ever its own scratch.
+	RenderExecutor&     GetComputeRenderExecutor() {
+		return Weave::Enabled() && t_executors != nullptr ? *t_executors->compute : m_render_executor;
+	}
+	// The renderer's executors whatever the calling thread's are.
+	RenderExecutor&     DefaultRenderExecutor() { return m_render_executor; }
+	RenderExecutor&     DefaultComputeRenderExecutor() { return m_render_executor; }
+	// A weave worker's own executors (weave-executors.h binds them for the worker's thread); null: the renderer's.
+	struct Executors {
+		RenderExecutor* draw    = nullptr;
+		RenderExecutor* compute = nullptr;
+	};
+	static void SetThreadExecutors(const Executors* executors) noexcept { t_executors = executors; }
+	[[nodiscard]] static const Executors* ThreadExecutors() noexcept { return t_executors; }
 
 	[[nodiscard]] bool HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept;
 	// [tex-offload] (cache/texOffload.h): every texture of [vaddr, vaddr + size) that lives only in VRAM is back
@@ -162,6 +186,8 @@ private:
 		LibKernel::EventQueue::KernelEqueue eq       = LibKernel::EventQueue::KERNEL_EQUEUE_INVALID;
 		int                                 event_id = 0;
 	};
+
+	inline static thread_local const Executors* t_executors = nullptr; // wolv-weave-b (e)
 
 	GraphicContext&           m_graphics;
 	Common::Mutex             m_mutex;
