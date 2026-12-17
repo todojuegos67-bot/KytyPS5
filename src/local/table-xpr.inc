@@ -4615,7 +4615,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		made.indexed       = indexed;
 		made.index_base    = indexed ? index_base : 0;
 		made.index_bytes   = indexed ? index_bytes : 0;
-		made.gbuffer       = FrameGen::Enabled() && pair.programs[0] != nullptr &&
+		made.gbuffer       = (FrameGen::Enabled() || RtWeave::CapturaGbuffer()) && pair.programs[0] != nullptr &&
 		               FrameGen::IsGbufferVertexShader(pair.programs[0]->shader_hash);
 	}
 	if (!P::worker && vertex_arguments && groups != 0) { // (KYTY_SPEC_DRAW_INDIRECT_VERIFY: what it read)

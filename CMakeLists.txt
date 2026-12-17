@@ -596,6 +596,7 @@ list(APPEND kyty_emulator_src
 	"${KYTY_SOURCE_DIR}/local/efectos-comun.h" # (fork-weave-efectos)
 	"${KYTY_SOURCE_DIR}/local/gbuf-captura.h"
 	"${KYTY_SOURCE_DIR}/local/gbuf-captura.cpp"
+	"${KYTY_SOURCE_DIR}/local/rt-weave.h"
 	"${KYTY_SOURCE_DIR}/local/rt-dispositivo.h"
 	"${KYTY_SOURCE_DIR}/local/rt-dispositivo.cpp"
 	"${KYTY_SOURCE_DIR}/local/ssgi.h" # Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_SSGI

@@ -537,6 +537,17 @@ void RenderExecutor::WeaveTest(uint32_t s) {
 				cut(i);
 				break;
 			}
+	// (fork-weave-rt2) KYTY_HWRT con un efecto RT: todos los draws del G-buffer van por el camino normal del hilo de GPU
+	// (el de la captura de la escena), como el de la camara de arriba; el strand se corta en el primero y lo que sigue
+	// es del hilo de GPU. Apagado: CapturaGbuffer() es false y no se mira nada.
+	if (RtWeave::CapturaGbuffer()) {
+		RtWeave::Informe();
+		const auto at = RtWeave::PrimerGbuffer(first, end, [&](uint32_t i) { return r.made[i].gbuffer; });
+		if (at < end) {
+			RtWeave::NotarCorte(end - at);
+			cut(at);
+		}
+	}
 	auto& cache     = m_context.GetBufferCache();
 	auto& resources = m_context.GetGpuResources();
 	auto& textures  = m_context.GetTextureCache();
