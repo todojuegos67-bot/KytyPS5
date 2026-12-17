@@ -53,7 +53,7 @@ inline bool On() {
 inline bool Caza() {
 	static const bool on = [] {
 		const char* t = std::getenv("KYTY_GOLPES");
-		return t != nullptr && t[0] == '1'; // (fork) APAGADA por defecto: solo con KYTY_GOLPES=1. Antes: (07/12) CAZA encendida por defecto otra vez (silenciosa: ALERTA una vez por enemigo/motivo), para registrar cuando un enemigo no muere; KYTY_GOLPES=0 la apaga
+		return t == nullptr || t[0] != '0'; // (fork) ENCENDIDA por defecto como en nuestro port (el usuario lo pidio el 17/12): (07/12) CAZA encendida por defecto otra vez (silenciosa: ALERTA una vez por enemigo/motivo), para registrar cuando un enemigo no muere; KYTY_GOLPES=0 la apaga
 	}();
 	return on;
 }
