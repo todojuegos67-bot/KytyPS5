@@ -137,6 +137,12 @@ uint64_t StagingRingSize(const GraphicContext& graphics) {
 	const char* value = std::getenv("KYTY_STAGING_MB");
 	const auto  mib = value != nullptr && value[0] != '\0' ? std::strtoull(value, nullptr, 10) : 0;
 	if (mib >= 16) return mib * MiB;
+	// (traído de todojuegos67-bot/kytyps5, GPL-2) KYTY_STAGING_RING_MB=<n> (64-2048), the old fork's name for the same ring:
+	// the launcher sets 128 on PCs of 20 GB or less (or simulated 8 / 16 GB) and 256 with KYTY_MH_COPIAS=1. Unset: as before.
+	if (const char* ring = std::getenv("KYTY_STAGING_RING_MB"); ring != nullptr && ring[0] != '\0') {
+		const uint64_t v = std::strtoull(ring, nullptr, 10);
+		if (v >= 64 && v <= 2048) return v * MiB;
+	}
 	return (graphics.GetPhysicalDeviceProperties().deviceType == vk::PhysicalDeviceType::eIntegratedGpu ? 128 : 512) * MiB;
 }
 
