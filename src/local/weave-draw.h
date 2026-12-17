@@ -46,11 +46,13 @@ void Make(uint32_t worker, Parcel& parcel);
 void Release(Parcel& parcel);
 void Fill(Bodies& bodies) noexcept;
 
-// wolv-weave-b (2f-b): cada parcela de un worker toma una losa entera (SlabsPerWorker por worker, de SlabBytes de
+// wolv-weave-b (2f-b): cada parcela de un worker toma una losa entera (SlabsPerWorker por worker, de SlabRingBytes de
 // anillo): RenderContext::GetDescriptorHeap y BufferCache::GetUtilityBuffer(Stream) dan en un worker las de su losa
 // (si no hay, el draw se corta). La losa vuelve al liberar la parcela con Result::used_tick (el tick del envio en el
 // que la empalmo el hilo GPU; 0 si no se empalmo) y se reusa cuando la GPU ha pasado ese tick.
-inline constexpr uint32_t SlabsPerWorker = 8;
+// (32 losas de 256 KiB: un worker hace 8-16 parcelas por fotograma y la GPU va 2-3 fotogramas por detras.)
+inline constexpr uint32_t SlabsPerWorker = 32;
+inline constexpr uint64_t SlabRingBytes  = uint64_t {256} << 10u;
 [[nodiscard]] Libs::Graphics::DescriptorHeap& SlabHeap();
 [[nodiscard]] Libs::Graphics::StreamBuffer&   SlabRing();
 

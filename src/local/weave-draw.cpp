@@ -179,7 +179,7 @@ void Prepare(RenderContext& renderer, int interrupt_event_id) {
 			slab.heap = std::make_unique<Libs::Graphics::DescriptorHeap>(
 			    renderer.GetGraphics(), scheduler.GetMasterSemaphore(), Libs::Graphics::DescriptorHeap::WeaveSlab {});
 			slab.ring = std::make_unique<Libs::Graphics::StreamBuffer>(
-			    renderer.GetGraphics(), scheduler, Libs::Graphics::MemoryUsage::Stream, SlabBytes);
+			    renderer.GetGraphics(), scheduler, Libs::Graphics::MemoryUsage::Stream, SlabRingBytes);
 		}
 		g_translators.push_back(std::move(t));
 	}

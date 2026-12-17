@@ -88,6 +88,8 @@ public:
 	};
 	[[nodiscard]] vk::ImageView WeavePeekView(ImageId id, const ImageDesc& desc, uint32_t kind, WeavePeek& peek,
 	                                          const char*& miss);
+	// wolv-weave-b (2f-b): una textura dispersa a la que FindTexture daria memoria (EnsureSparseLevels haria algo).
+	[[nodiscard]] static bool WeaveSparseReach(const Image& image, const ImageDesc& desc);
 	// wolv-weave-b (2f-b): el estado HTile de `address` (bajo m_lock): si hay entrada y si su capa esta limpia.
 	[[nodiscard]] bool WeaveMetaCleared(uint64_t address, uint32_t slice, bool& exists);
 	// wolv-weave-b (2f-b): la imagen por id; en un worker del weave, bajo m_lock (m_slot_images es un deque que el hilo

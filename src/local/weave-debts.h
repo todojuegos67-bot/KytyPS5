@@ -136,6 +136,11 @@ public:
 			if (k == key) return &binding;
 		return nullptr;
 	}
+	[[nodiscard]] Binding* Find(uint64_t key) noexcept {
+		for (auto& [k, binding]: m_items)
+			if (k == key) return &binding;
+		return nullptr;
+	}
 	void Clear() noexcept { m_items.clear(); }
 
 private:

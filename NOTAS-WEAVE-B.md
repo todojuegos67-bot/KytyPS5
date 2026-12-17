@@ -487,6 +487,27 @@ drawPrep, shaders, pipelineCache, bufferCache, textureCache):
   manejador de fallos: el worker debe leer solo por la vista de respaldo (2g). (e) 101 llamadas indirectas del camino
   sin seguir; kernel/memory.cpp sin IR (error de la base en memoryAddressSpace.inc con este arnes).
 
+## HECHO: pieza (2f-b) (los draws reales del worker pasan los objetivos, las texturas, los conjuntos y la subida)
+- Objetivos = deuda del hilo GPU: AcquireRenderTargetsWeave (busqueda sin crear WeavePeekView/FindViewNoCreate);
+  Image::Transit en un worker se apunta (src/local/weave-debts.h, Ledger). Regla: una imagen, una disposicion y un
+  acceso por parcela, sin escrituras de shader/copia (si no: "imagen-dos-estados"/"imagen-escrita"). Asi pagar todas
+  las deudas antes de reproducir = un solo hilo (GetBarriers: tras la primera transicion las demas no ponen barrera;
+  backing.state.layout queda siempre en la de destino). WeavePayImageDebts (weaveImageDebts.cpp): fase 1 comprueba sin
+  tocar (vivo, generacion, vista, HTile, dispersa); fase 2 paga en orden con las llamadas reales.
+- Enlace del draw por worker: Image::Binding() (overlay del worker; sin weave, `binding`). FindTexture sin crear como
+  FindImage (dispersa permitida si EnsureSparseLevels no haria nada). Losas por worker: 32 x (DescriptorHeap propio +
+  StreamBuffer de 256 KiB); vuelven con Result::used_tick.
+- Riesgo b) revisado: el worker NO coge el mutex del renderizador (abrazo mortal con Hold + fila); GetImage/try_get bajo
+  m_lock; diagnosticos sin candado fuera del worker; KYTY_GENERAL_GUEST -> KeepsOut. Bug cazado por la simulacion:
+  ResetBindings del worker daba dos notas de bindless a una imagen repetida en la lista (corregido).
+- Simulacion tools/weave-b/sim-deudas/run.sh (weave-debts.h, weave.h/.cpp REALES; 8 workers, GPU con ticks y
+  comprobacion de bytes de losas): 1 M parcelas, 16 M draws: 694 960 aceptadas (69,5 %), 305 040 desconfiadas,
+  0 diferencias (draws, barreras por subrecurso, estado final, notas, HTile), 0 losas pisadas. TSan 0 avisos. Apagado: 0.
+- Syntax-only Linux 0 errores, mingw solo pthread.h:236 (base). apagado-identico.sh OK (+ sim-deudas/llamadores.py).
+- PENDIENTE para 2h: llamar WeavePayImageDebts antes de reproducir y poner Result::used_tick. Riesgos: si RefreshImage
+  recrea la vista entre fase 1 y 2, el pago falla a medias y el hilo GPU repite FindTexture (idempotente); Destroy espera
+  CurrentTick()-1 (no el maximo tick de las losas).
+
 ## PENDIENTE EXACTO del camino 2 (en orden; cada uno con simulacion, errores metidos, TSan, syntax-only, apagado)
 (2d) HECHO (arriba).
 (2e) HECHO (abajo, "HECHO: pieza (2e)").

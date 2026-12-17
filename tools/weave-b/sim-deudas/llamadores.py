@@ -11,7 +11,7 @@ SYMS = ['WeavePeekView', 'WeaveMetaCleared', 'WeaveViewInfo', 'FindViewNoCreate'
         'WeaveSlabMap', 'CommitWeaveSlab', 'AcquireRenderTargetsWeave', 'WeaveFindTexture', 'WeaveFindTarget',
         'WeaveBoundLayout', 'WeaveResetBindings', 'WeaveNoteTransit', 'WeaveNoteBindless', 'WeaveBindingOf',
         'WeavePayImageDebts', 'WeaveBeginDebts', 'WeaveNextDraw', 'SlabHeap', 'SlabRing', 'WeaveSlab',
-        'm_weave_slab', 'WeavePeek', 'WeaveDebtList']
+        'm_weave_slab', 'WeavePeek', 'WeaveDebtList', 'WeaveSparseReach']
 BLOCK = re.compile(r'// ---- wolv-weave-b \(2f-b\) solo weave\n.*?// ---- fin \(2f-b\)\n', re.S)
 pat = re.compile(r'\b(' + '|'.join(SYMS) + r')\b')
 fail = 0; seen = 0

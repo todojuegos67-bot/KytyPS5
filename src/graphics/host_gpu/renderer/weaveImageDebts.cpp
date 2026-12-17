@@ -35,7 +35,7 @@ thread_local Debts::BindingOverlay<ImageBinding> t_overlay;
 	const bool empty = image.info.data.Empty();
 	if (image.binding.needs_rebind) return false;
 	switch (kind) {
-		case Debts::Kind::Texture: return empty || (image.registered && !image.depth_id) ? !image.sparse.sparse : false;
+		case Debts::Kind::Texture: return empty || (image.registered && !image.depth_id);
 		case Debts::Kind::Color: return !((!image.registered && !empty) || image.depth_id);
 		case Debts::Kind::Depth: return image.registered && !image.depth_id;
 		default: return true;
@@ -97,15 +97,16 @@ vk::ImageLayout WeaveBoundLayout(const Image& image) {
 }
 
 void WeaveResetBindings(std::span<const ImageId> bound) {
+	// (Como ResetBindings del hilo GPU: cada imagen enlazada se vacia en el bucle; una que esta dos veces en la lista
+	// solo da su nota la primera.)
 	for (const auto id: bound) {
-		const auto* binding = t_overlay.Find(Debts::Key(id.index, id.generation));
-		if (binding != nullptr && binding->is_target) {
-			if (t_debts == nullptr) {
-				Weave::Distrust("bindless-sin-deudas");
-				continue;
-			}
-			t_debts->ledger.NoteAcquire(Debts::Kind::Bindless, id.index, id.generation, 0, 0);
+		auto* binding = t_overlay.Find(Debts::Key(id.index, id.generation));
+		if (binding == nullptr) continue;
+		if (binding->is_target) {
+			if (t_debts == nullptr) Weave::Distrust("bindless-sin-deudas");
+			else t_debts->ledger.NoteAcquire(Debts::Kind::Bindless, id.index, id.generation, 0, 0);
 		}
+		*binding = {};
 	}
 	t_overlay.Clear();
 }
@@ -149,6 +150,8 @@ bool WeavePayImageDebts(TextureCache& cache, CommandBuffer& buffer, const WeaveD
 		if (e.kind == Debts::Kind::Texture || e.kind == Debts::Kind::Color || e.kind == Debts::Kind::Depth) {
 			if (e.desc >= list.descs.size()) return why = "deuda-rota", false;
 			if (!StillAcquirable(*image, e.kind)) return why = "objetivo-cambiado", false;
+			if (e.kind == Debts::Kind::Texture && TextureCache::WeaveSparseReach(*image, list.descs[e.desc]))
+				return why = "textura-dispersa", false;
 			if (ViewBits(image->FindViewNoCreate(list.descs[e.desc].view_info)) != e.view)
 				return why = "vista-cambiada", false;
 		}

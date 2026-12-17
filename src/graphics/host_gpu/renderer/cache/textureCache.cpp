@@ -2558,7 +2558,7 @@ vk::ImageView TextureCache::WeavePeekView(ImageId id, const ImageDesc& desc, uin
 		case 0: // FindTexture
 			if (desc.type != BindingType::Texture) return miss = "textura-escritura", nullptr;
 			if (!empty && (!image->registered || image->depth_id)) return miss = "textura-cambiada", nullptr;
-			if (image->sparse.sparse) return miss = "textura-dispersa", nullptr;
+			if (WeaveSparseReach(*image, desc)) return miss = "textura-dispersa", nullptr;
 			break;
 		case 1: // FindRenderTarget
 			if (desc.type != BindingType::RenderTarget) return miss = "objetivo-tipo", nullptr;
@@ -2576,6 +2576,15 @@ vk::ImageView TextureCache::WeavePeekView(ImageId id, const ImageDesc& desc, uin
 	peek.samples = image->backing.samples;
 	peek.extent  = image->backing.extent;
 	return view;
+}
+
+bool TextureCache::WeaveSparseReach(const Image& image, const ImageDesc& desc) {
+	// (El nivel desde el que FindTexture daria memoria, EnsureSparseLevels: hace algo solo por debajo de lo ya dado.)
+	if (!image.sparse.sparse) return false;
+	const auto reach = desc.whole_chain || desc.type == BindingType::Storage
+	                       ? 0u
+	                       : desc.view_info.base_level + (desc.view_info.min_lod >> 8u);
+	return reach < std::min(image.sparse.bound_first, image.sparse.tail_first);
 }
 
 bool TextureCache::WeaveMetaCleared(uint64_t address, uint32_t slice, bool& exists) {
