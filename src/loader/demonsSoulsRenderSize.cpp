@@ -448,6 +448,10 @@ void Install(Program* program) {
 		          trinity ? std::min(size.height, SuperResolutionLeastHeight) : LeastRenderHeight};
 	g_now_render = size, g_now_output = {g_wide_output != 0 ? g_wide_output : out_width, out_height}; // Traído de todojuegos67-bot/kytyps5 (GPL-2)
 	g_boot_output_height = out_height;
+	// (texturas nitidas, traído del fork viejo) The 3D and the output the texture LOD bias reads (SamplerCache::
+	// TextureLodBias: auto log2(render / output)), as the old fork's Install set them with an upscaler; kept by the live
+	// changes below. Nothing else reads them for the size.
+	if (trinity && !hd) g_lod_render_height = size.height, g_lod_display_height = out_height;
 	if (!hd && trinity) PrepareOutputLive(*program, hd_pro, out_width, out_height); // (pantalla-vivo)
 	// (The HD output: display mode 1's own 1600x900.)
 	std::printf("Demon's Souls render size: %s mode renders %ux%u instead of %ux%u (output %ux%u)%s\n",
@@ -519,6 +523,7 @@ bool SetRenderHeightLive(uint32_t height, uint32_t width) {
 	}
 	if (ok) {
 		g_now_render = size;
+		if (g_lod_render_height != 0) g_lod_render_height = size.height; // (texturas nitidas, as the old fork)
 		// (revision 17/12) The upscaler's texture LOD bias follows the 3D (Install sets it at boot from the same pair): left
 		// at the boot's, a lower 3D read its materials too sharp (shimmer), a higher one too blurred.
 		if (DemonsSoulsSuperResolution::Active()) SetLodBias(size.height, GameOutputHeight());
@@ -572,6 +577,7 @@ const char* SetOutputSizeLive(uint32_t height) {
 	    !CodeWrite64(g_out_sites.query + 2, pair))
 		return "no se pudo escribir el codigo del juego (VirtualProtect)";
 	g_now_output = {width, height};
+	if (g_lod_display_height != 0) g_lod_display_height = height; // (texturas nitidas, as the old fork)
 	g_output_live.store(static_cast<uint64_t>(width) << 32u | height, std::memory_order_relaxed);
 	if (DemonsSoulsSuperResolution::Active()) SetLodBias(r3d, height);
 	namespace Mem = Libs::LibKernel::Memory;
