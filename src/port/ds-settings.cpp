@@ -1802,6 +1802,12 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		env.Default("KYTY_RN_SOMBRAS_CLEAR", "1");
 	}
 	if (ratio > 0) env.Set("KYTY_UPSCALE_RATIO", Num(ratio));
+	// (fork-weave-port, 12-17) The fork's InstallRenderSize (loader/demonsSoulsRenderSize.cpp) never reads
+	// KYTY_UPSCALE_RATIO (our port's did): with an upscaler and no KYTY_RENDER_HEIGHT it took AutoHeight (window / 1.5, at
+	// least 1080), so log 20261217-033648-538 said "3D 1662" ([modo-arranque]) while the game rendered 1920x1080 (its line
+	// 150, DLSS 1920x1080 -> 3840x2160 at 535) and F8 showed 1080. The 3D of the chosen quality now really applied.
+	if (demons && !upscaler.empty() && ratio > 0 && res_out_h > 0 && !env.Has("KYTY_RENDER_HEIGHT"))
+		env.Set("KYTY_RENDER_HEIGHT", std::to_string(static_cast<int>(std::lround(res_out_h / ratio))));
 	// (ds-pc-port12, res-1029) Without an upscaler the 3D is the output (native; the game's rows at their height, never above it).
 	// (reescalado-vivo) Demon's Souls: the game's PS5 Pro path installed even with no upscaler (the family this PC has:
 	// DLSS on NVIDIA, FSR 3.1 elsewhere), its TAA from the first frame (KYTY_UPSCALER_INICIO=nativo,
