@@ -18,6 +18,11 @@ struct GraphicContext;
 struct SystemOverlayVisualState {
 	bool     active;
 	uint64_t revision;
+	// (Traído de todojuegos67-bot/kytyps5, GPL-2, ds-pc-port43) Whether an idle vblank may re-present the last frame for
+	// it: the port's metrics panel / HUD alone does not (redrawn with the game's own frames; with it the 960 Hz vblank
+	// re-presented the last frame up to the display's rate, ~2.3 presents per game frame at 60 fps).
+	bool     refresh = false;
+	uint64_t refresh_revision = 0;
 };
 
 // KYTY_FPS_HUD's frame-time graph (empty frame_ms: none) and the detailed panel's rows (empty: none).
