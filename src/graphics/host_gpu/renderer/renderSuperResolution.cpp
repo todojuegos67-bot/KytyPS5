@@ -251,7 +251,183 @@ struct UpscaleRecord {
 	ExposurePass            sharpen_pass;                 // (no pipeline: none)
 	FrameGen::UpscaleImage  game_output;
 	float                   sharpness = 0.0f;             // the lobe's scale
+	bool                    negro_reset = false, negro_vuelta = false; // (fork-weave-negro: [parpadeo-negro])
 };
+
+// (fork-weave-negro) [parpadeo-negro]: a frame of the game's image (the upscaler's output, after the exposure) almost
+// all black between two that are not. 9 texels spread over the image copied each frame into a ring of host buffers
+// (tiny: 9 x 16 bytes), read 4 frames later (long done on the GPU). Its line says what went on that frame: the
+// upscaler's reset (the game's or ours on a warp), flips without the world before it. KYTY_PARPADEO_NEGRO=0: off.
+namespace Negro {
+constexpr uint32_t Puntos = 9, Anillo = 6, Texel = 16;
+struct Ranura {
+	VkBuffer      buffer = VK_NULL_HANDLE;
+	VmaAllocation memory = VK_NULL_HANDLE;
+	const uint8_t* mapped = nullptr;
+	vk::Format    format = vk::Format::eUndefined;
+	bool          lleno = false, reset = false, vuelta = false;
+	uint32_t      sin_mundo = 0;
+	uint64_t      n = 0;
+};
+Ranura        g_anillo[Anillo];
+bool          g_fallo = false;
+uint64_t      g_escritos = 0;
+VmaAllocator  g_allocator = VK_NULL_HANDLE;
+struct Visto {
+	float    luma = -1.0f;
+	bool     reset = false, vuelta = false;
+	uint32_t sin_mundo = 0;
+	uint64_t n = 0;
+};
+Visto         g_previo2, g_previo1; // the two frames read before (older, newer)
+uint32_t      g_detectados = 0;
+
+float Half(uint16_t h) {
+	const uint32_t sign = (h >> 15) & 1u, exp = (h >> 10) & 0x1fu, man = h & 0x3ffu;
+	float v = exp == 0 ? std::ldexp(static_cast<float>(man), -24)
+	        : exp == 31 ? 0.0f
+	                    : std::ldexp(static_cast<float>(man | 0x400u), static_cast<int>(exp) - 25);
+	return sign != 0 ? -v : v;
+}
+float Uf(uint32_t bits, uint32_t man_bits) { // (unsigned small float: 5-bit exponent)
+	const uint32_t man = bits & ((1u << man_bits) - 1u), exp = bits >> man_bits;
+	if (exp == 0) return std::ldexp(static_cast<float>(man), -14 - static_cast<int>(man_bits));
+	if (exp == 31) return 0.0f;
+	return std::ldexp(1.0f + static_cast<float>(man) / static_cast<float>(1u << man_bits), static_cast<int>(exp) - 15);
+}
+// The texel's luminance (linear for the float formats, encoded for the unorm ones: only compared with its neighbours'),
+// or -1 for a format not read.
+float Luma(vk::Format format, const uint8_t* p) {
+	float r = 0, g = 0, b = 0;
+	switch (format) {
+		case vk::Format::eR16G16B16A16Sfloat: {
+			uint16_t v[3]; std::memcpy(v, p, 6); r = Half(v[0]), g = Half(v[1]), b = Half(v[2]); break;
+		}
+		case vk::Format::eR32G32B32A32Sfloat: {
+			float v[3]; std::memcpy(v, p, 12); r = v[0], g = v[1], b = v[2]; break;
+		}
+		case vk::Format::eB10G11R11UfloatPack32: {
+			uint32_t v; std::memcpy(&v, p, 4); r = Uf(v & 0x7ffu, 6), g = Uf((v >> 11) & 0x7ffu, 6), b = Uf(v >> 22, 5); break;
+		}
+		case vk::Format::eA2B10G10R10UnormPack32: {
+			uint32_t v; std::memcpy(&v, p, 4); r = (v & 0x3ffu) / 1023.0f, g = ((v >> 10) & 0x3ffu) / 1023.0f, b = ((v >> 20) & 0x3ffu) / 1023.0f; break;
+		}
+		case vk::Format::eA2R10G10B10UnormPack32: {
+			uint32_t v; std::memcpy(&v, p, 4); b = (v & 0x3ffu) / 1023.0f, g = ((v >> 10) & 0x3ffu) / 1023.0f, r = ((v >> 20) & 0x3ffu) / 1023.0f; break;
+		}
+		case vk::Format::eR8G8B8A8Unorm:
+		case vk::Format::eR8G8B8A8Srgb: r = p[0] / 255.0f, g = p[1] / 255.0f, b = p[2] / 255.0f; break;
+		case vk::Format::eB8G8R8A8Unorm:
+		case vk::Format::eB8G8R8A8Srgb: b = p[0] / 255.0f, g = p[1] / 255.0f, r = p[2] / 255.0f; break;
+		default: return -1.0f;
+	}
+	if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) return -1.0f;
+	return std::max(0.0f, 0.2126f * r + 0.7152f * g + 0.0722f * b);
+}
+bool Encendido() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_PARPADEO_NEGRO");
+		return v == nullptr || v[0] != '0';
+	}();
+	return on;
+}
+// The slot written Anillo frames ago: its mean, then the pattern (previo2 bright, previo1 black, this bright).
+void Leer(Ranura& r) {
+	if (!r.lleno || r.mapped == nullptr) return;
+	r.lleno = false;
+	vmaInvalidateAllocation(g_allocator, r.memory, 0, VK_WHOLE_SIZE);
+	double   suma = 0;
+	uint32_t leidos = 0;
+	for (uint32_t i = 0; i < Puntos; ++i) {
+		const float l = Luma(r.format, r.mapped + static_cast<size_t>(i) * Texel);
+		if (l >= 0.0f) suma += l, ++leidos;
+	}
+	if (leidos == 0) {
+		static bool dicho = false;
+		if (!dicho) {
+			dicho = true;
+			std::printf("[parpadeo-negro] detector: formato %s sin leer: apagado\n", vk::to_string(r.format).c_str());
+			std::fflush(stdout);
+		}
+		g_fallo = true;
+		return;
+	}
+	const Visto ahora {static_cast<float>(suma / leidos), r.reset, r.vuelta, r.sin_mundo, r.n};
+	// Almost all black (< 1/8 of both neighbours and below 0.02), between two that are not (above 0.05), consecutive.
+	const Visto& a = g_previo2;
+	const Visto& b = g_previo1;
+	if (a.luma > 0.05f && ahora.luma > 0.05f && b.luma >= 0.0f && b.luma < 0.02f && b.luma * 8.0f < std::min(a.luma, ahora.luma) &&
+	    b.n == a.n + 1 && ahora.n == b.n + 1) {
+		++g_detectados;
+		if (g_detectados <= 40 || g_detectados % 100 == 0) {
+			std::printf("[parpadeo-negro] DETECTADO fotograma casi negro del juego n.%llu: luminancia %.4f entre %.4f y %.4f | "
+			            "reinicio del reescalador en el: %s%s; flips sin mundo antes: %u; en el siguiente: reinicio %s | total %u\n",
+			            static_cast<unsigned long long>(b.n), static_cast<double>(b.luma), static_cast<double>(a.luma),
+			            static_cast<double>(ahora.luma), b.reset ? "si" : "no", b.vuelta ? " (vuelta al mundo: carga/viaje)" : "",
+			            b.sin_mundo, ahora.reset ? "si" : "no", g_detectados);
+			std::fflush(stdout);
+		}
+	}
+	g_previo2 = g_previo1;
+	g_previo1 = ahora;
+}
+// After the upscale and the exposure: the game's image (general layout) sampled into this frame's slot.
+void Grabar(const UpscaleRecord& record, const vk::detail::DispatchLoaderDynamic& dispatch) {
+	if (g_fallo || record.graphics == nullptr || !Encendido()) return;
+	const auto& img = record.sharpen_pass.pipeline != nullptr ? record.game_output : record.inputs.output;
+	if (!img.image || img.extent.width < 8 || img.extent.height < 8 || !(img.usage & vk::ImageUsageFlagBits::eTransferSrc)) return;
+	auto& r = g_anillo[g_escritos % Anillo];
+	Leer(r);
+	if (g_fallo) return;
+	if (r.buffer == VK_NULL_HANDLE) {
+		VkBufferCreateInfo create {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+		create.size  = Puntos * Texel;
+		create.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+		VmaAllocationCreateInfo host {};
+		host.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+		host.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+		VmaAllocationInfo info {};
+		if (vmaCreateBuffer(record.graphics->allocator, &create, &host, &r.buffer, &r.memory, &info) != VK_SUCCESS) {
+			g_fallo = true;
+			return;
+		}
+		r.mapped    = static_cast<const uint8_t*>(info.pMappedData);
+		g_allocator = record.graphics->allocator;
+	}
+	vk::MemoryBarrier2 antes {};
+	antes.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+	antes.srcAccessMask = vk::AccessFlagBits2::eMemoryWrite;
+	antes.dstStageMask  = vk::PipelineStageFlagBits2::eTransfer;
+	antes.dstAccessMask = vk::AccessFlagBits2::eTransferRead;
+	vk::DependencyInfo dep {};
+	dep.memoryBarrierCount = 1;
+	dep.pMemoryBarriers    = &antes;
+	record.command.pipelineBarrier2(dep, dispatch);
+	vk::BufferImageCopy copies[Puntos] {};
+	for (uint32_t i = 0; i < Puntos; ++i) {
+		const uint32_t x = img.extent.width * (1 + 2 * (i % 3)) / 6, y = img.extent.height * (1 + 2 * (i / 3)) / 6;
+		copies[i].bufferOffset     = static_cast<vk::DeviceSize>(i) * Texel;
+		copies[i].imageSubresource = {vk::ImageAspectFlagBits::eColor, img.base_level, img.base_layer, 1};
+		copies[i].imageOffset      = vk::Offset3D {static_cast<int32_t>(x), static_cast<int32_t>(y), 0};
+		copies[i].imageExtent      = vk::Extent3D {1, 1, 1};
+	}
+	record.command.copyImageToBuffer(img.image, vk::ImageLayout::eGeneral, static_cast<vk::Buffer>(r.buffer), Puntos, copies, dispatch);
+	vk::MemoryBarrier2 despues {};
+	despues.srcStageMask  = vk::PipelineStageFlagBits2::eTransfer;
+	despues.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+	despues.dstStageMask  = vk::PipelineStageFlagBits2::eHost | vk::PipelineStageFlagBits2::eAllCommands;
+	despues.dstAccessMask = vk::AccessFlagBits2::eHostRead;
+	dep.pMemoryBarriers   = &despues;
+	record.command.pipelineBarrier2(dep, dispatch);
+	r.format    = img.image_format != vk::Format::eUndefined ? img.image_format : img.format;
+	r.reset     = record.negro_reset;
+	r.vuelta    = record.negro_vuelta;
+	r.sin_mundo = FrameGen::FlipsSinMundo();
+	r.n         = g_escritos;
+	r.lleno     = true;
+	++g_escritos;
+}
+} // namespace Negro
 
 // The output (general) multiplied by the exposure in place, after the upscale's writes (compute or transfer); left
 // general and shader-written, as the renderer believes it.
@@ -507,6 +683,7 @@ void RunUpscale(const UpscaleRecord& record, const vk::detail::DispatchLoaderDyn
 	} else {
 		ApplyExposure(record, dispatch);
 	}
+	Negro::Grabar(record, dispatch); // (fork-weave-negro) [parpadeo-negro]
 	stamp(2);
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
 	LocalVulkanRecording::InvalidateReplayState(); // (the pass's pipeline)
@@ -672,7 +849,33 @@ void RenderExecutor::RunSuperResolution(CommandBuffer& buffer, const SuperResolu
 	inputs.motion_scale_x = Word(packet, MotionScaleWord);
 	inputs.motion_scale_y = Word(packet, MotionScaleWord + 1);
 	inputs.reset          = reinterpret_cast<const uint8_t*>(packet.parameters)[ResetByte] != 0;
+	// (fork-weave-negro, parpadeo negro al cruzar la niebla del Boss Rush) Back to the world after guest flips without it
+	// (a loading screen, a warp: Boss Rush, warps, randomizer, online, death reloads alike): DLSS / FSR / XeSS start their
+	// history again, as our port did after a gap ("frame > last + 2"). The loading screens run this pass too, over a
+	// black image: without the reset the new world's first frames were blended with that black (a dark flash). NoteCut:
+	// DLSS-G / FSR's frame generation reset at the same frame. KYTY_SR_RESET_VUELTA=0: only the game's flag, as before.
+	static const bool reset_vuelta = [] {
+		const char* v = std::getenv("KYTY_SR_RESET_VUELTA");
+		return v == nullptr || v[0] != '0';
+	}();
+	const uint32_t sin_mundo = FrameGen::FlipsSinMundo();
+	const bool     vuelta    = reset_vuelta && sin_mundo >= 2 && !inputs.reset;
+	{
+		static uint32_t anterior = 0; // (the run seen at the last upscale: one line at its end, not one per loading frame)
+		if (vuelta && anterior < 2) {
+			static uint32_t veces = 0;
+			if (++veces <= 30 || veces % 100 == 0) {
+				std::printf("[parpadeo-negro] reescalador: fotogramas sin mundo (carga / viaje): historia de DLSS/FSR/XeSS y de la "
+				            "FG reiniciada en cada uno y al volver al mundo (n.%u)\n", veces);
+				std::fflush(stdout);
+			}
+		}
+		anterior = sin_mundo;
+	}
+	if (vuelta) inputs.reset = true;
 	if (inputs.reset) FrameGen::NoteCut(); // (frame generation does not blend across it either)
+	record.negro_reset = inputs.reset;
+	record.negro_vuelta = vuelta;
 	for (uint32_t i = 0; i < 16; i++) inputs.view_to_clip[i] = Word(packet, ViewToClipWord + i);
 	inputs.near_plane = Word(packet, NearWord);
 	inputs.far_plane  = Word(packet, FarWord);

@@ -216,6 +216,9 @@ bool DlssLiveRenderSize(double ratio, uint32_t* width, uint32_t* height, uint32_
 [[nodiscard]] bool SceneNoted();
 // The guest flips taken so far (TakeScene).
 [[nodiscard]] uint64_t GuestFlips();
+// (fork-weave-negro) The guest flips in a row, up to the last one, that did not show the game's 3D view (a loading
+// screen, a warp's black frames): 0 when the last one did.
+[[nodiscard]] uint32_t FlipsSinMundo();
 // AMD frame generation (FSR's swapchain): the generated frames FFX presented so far on its own thread (its present count
 // beyond ours); 0 without it. ([fps] / [fps-juego] presentaciones count them.)
 [[nodiscard]] uint64_t GeneratedPresents();

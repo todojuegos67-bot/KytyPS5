@@ -144,6 +144,7 @@ Sources  g_sources;             // Kyty.Gpu: the current guest frame
 uint64_t g_guest_frame = 0;     // Kyty.Gpu
 std::atomic<bool> g_scene {false}; // the current guest frame ran the TAA pass
 std::atomic<bool> g_last_scene {false}; // ... the last one the guest flipped
+std::atomic<uint32_t> g_flips_sin_mundo {0}; // (fork-weave-negro) guest flips in a row without the 3D view
 std::atomic<uint64_t> g_flips_taken {0}; // TakeScene calls (guest flips)
 std::atomic<uint64_t> g_drawn_at_flip {0}; // the guest's indexed draw packets when TakeScene last ran
 std::atomic<bool> g_menu {false}; // the current guest frame drew a menu (NoteMenu)
@@ -2405,7 +2406,26 @@ void BeforePresent(const FrameInputs* inputs, vk::Extent2D backbuffer, vk::Rect2
 	constants.motionVectors3D     = sl::Boolean::eFalse;
 	// (A frame left unshown before this one: its motion and matrices are to the game's previous frame, not to the one
 	// presented last.)
-	const bool discontinuity      = g_discontinuity.exchange(false, std::memory_order_relaxed) || (usable && inputs->cut);
+	// (fork-weave-negro, parpadeo negro al cruzar la niebla del Boss Rush) The first frame with inputs after frames without
+	// them (a loading screen of a warp shorter than TurnOffAfter: DLSS-G stayed eOn, those frames shown as they are): a
+	// new history too. Without it the frame DLSS-G made between the last black loading frame and the new world's first
+	// blended the two: a dark frame (our port's DLSS-G went off and reset there; KYTY_FG_RESET_VUELTA=0: as before).
+	static const bool reset_vuelta = [] {
+		const char* v = std::getenv("KYTY_FG_RESET_VUELTA");
+		return v == nullptr || v[0] != '0';
+	}();
+	const bool vuelta = reset_vuelta && usable && g_run_with == 1 && g_mode_on;
+	if (vuelta) {
+		static std::atomic<uint32_t> veces {0};
+		const uint32_t n = veces.fetch_add(1, std::memory_order_relaxed) + 1;
+		if (n <= 20 || n % 100 == 0) {
+			std::printf("[parpadeo-negro] DLSS-G: primer fotograma con entradas tras fotogramas sin ellas (carga / viaje): "
+			            "historia reiniciada, ningun fotograma generado mezcla la pantalla de carga con el mundo (n.%u%s)\n",
+			            n, inputs->cut ? ", el juego tambien marco corte" : "");
+			std::fflush(stdout);
+		}
+	}
+	const bool discontinuity      = g_discontinuity.exchange(false, std::memory_order_relaxed) || (usable && inputs->cut) || vuelta;
 	constants.reset               = usable && !discontinuity ? sl::Boolean::eFalse : sl::Boolean::eTrue;
 	constants.orthographicProjection = sl::Boolean::eFalse;
 	constants.motionVectorsDilated   = sl::Boolean::eFalse;
@@ -2741,7 +2761,14 @@ bool TakeScene() {
 	const bool     scene = g_scene.exchange(false, std::memory_order_relaxed) && world;
 	g_last_scene.store(scene, std::memory_order_relaxed);
 	g_flips_taken.fetch_add(1, std::memory_order_relaxed);
+	// (fork-weave-negro) flips seguidos sin el mundo 3D (carga, teletransporte, pantalla negra entre mapas): FlipsSinMundo.
+	if (scene) g_flips_sin_mundo.store(0, std::memory_order_relaxed);
+	else g_flips_sin_mundo.fetch_add(1, std::memory_order_relaxed);
 	return scene;
+}
+
+uint32_t FlipsSinMundo() {
+	return g_flips_sin_mundo.load(std::memory_order_relaxed);
 }
 
 uint64_t GuestFlips() {
@@ -4313,6 +4340,8 @@ void RecordPrepare(GraphicContext& graphics, vk::CommandBuffer command, const Fr
 	}
 	// (A frame left unshown before this one: its motion is to the game's previous frame, not to the one shown last.)
 	if (g_fsr_discontinuity.exchange(false, std::memory_order_relaxed) || (usable && inputs->cut)) s.reset = true;
+	// (fork-weave-negro) the first frame with inputs after frames without them: a new history (as DLSS-G above).
+	if (usable && s.run_with == 1) s.reset = true;
 	const auto now   = std::chrono::steady_clock::now();
 	const float delta = s.last_frame.time_since_epoch().count() == 0
 	                        ? 16.7f
