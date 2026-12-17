@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/image/tiler.h"
+#include "local/mem-guard.h" // Traido de todojuegos67-bot/kytyps5 (GPL-2): reintentos sin memoria
 
 #include "common/assert.h"
 #include "gpu_tiler_shaders/gpu_tiler_demote_d24_to_d16_spv.h"
@@ -144,6 +145,11 @@ TileManager::Scratch TileManager::AllocateScratch(uint64_t size) {
 		result         = vmaCreateBuffer(m_graphics.allocator, &raw, &allocate, &buffer, &memory, nullptr);
 		if (result == VK_SUCCESS) m_graphics.ReportMemoryFallback("a tiling scratch buffer is in system memory", capacity);
 	}
+	// Traido de todojuegos67-bot/kytyps5 (GPL-2). Still refused: release passes and more tries (MemGuard); then
+	// RequireVulkanSuccess's out-of-memory message (before: the emulator ended at the first refusal).
+	for (int attempt = 0; result != VK_SUCCESS && MemGuard::ShouldRetry("a tiling scratch buffer", capacity, attempt);
+	     ++attempt)
+		result = vmaCreateBuffer(m_graphics.allocator, &raw, &allocate, &buffer, &memory, nullptr);
 	RequireVulkanSuccess(static_cast<vk::Result>(result), "allocate TileManager scratch buffer");
 	return {buffer, memory, size};
 }
