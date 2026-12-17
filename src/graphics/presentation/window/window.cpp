@@ -51,6 +51,7 @@
 #include "local/iconos-botones.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2): el tipo de mando para los iconos
 #include "loader/systemContent.h"
 
+#include <unordered_map>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -157,22 +158,87 @@ static int PadOuterPercent() {
 	return percent;
 }
 
-// The stick of `axis_id` with the dead zone, both its axes set (PadDeadZonePercent, PadOuterPercent); false: as it is.
+// Traído de todojuegos67-bot/kytyps5 (GPL-2). pad-dz (23-11): a dead zone per stick and per pad, fused with the
+// fork's round one above. Without KYTY_PAD_DEADZONE: XInput pads (Xbox 360 / One / Series, any pad in an XInput slot)
+// get XInput's recommended ones (XINPUT_GAMEPAD_LEFT/RIGHT_THUMB_DEADZONE 7849/8689 of 32767), any other non-PlayStation
+// pad (DirectInput: 360 clones, generic USB, Switch) 15%; KYTY_PAD_DEADZONE=<percent> sets both sticks of every pad.
+// Rest calibration on the first read of each pad: a stick axis resting up to 28% off centre has that rest as its centre;
+// one resting at an end (beyond 75%: a trigger taken for a stick by a bad mapping) is held at centre until it ever passes
+// the middle. Logged once per pad as [mando].
+struct PadStickCal {
+	double dz[2]     = {0.0, 0.0};
+	double center[4] = {0.0, 0.0, 0.0, 0.0};
+	bool   dead[4]   = {false, false, false, false};
+};
+
+static PadStickCal& PadStickCalFor(int id, SDL_GameController* pad, bool* fresh) {
+	static std::unordered_map<int, PadStickCal> cals; // (the SDL event thread only)
+	auto it = cals.find(id);
+	*fresh  = it == cals.end();
+	if (!*fresh) return it->second;
+	PadStickCal c;
+	const auto  type   = SDL_GameControllerGetType(pad);
+	const bool  xinput = type == SDL_CONTROLLER_TYPE_XBOX360 || type == SDL_CONTROLLER_TYPE_XBOXONE ||
+	                    SDL_GameControllerGetPlayerIndex(pad) >= 0;
+	const char* env    = std::getenv("KYTY_PAD_DEADZONE");
+	if (env != nullptr && *env != '\0') {
+		c.dz[0] = c.dz[1] = PadDeadZonePercent() / 100.0;
+	} else if (PadDeadZonePercent() == 0) {
+		c.dz[0] = c.dz[1] = 0.0; // (Steam Deck build: Steam Input has its own)
+	} else if (xinput) {
+		c.dz[0] = 7849.0 / 32767.0;
+		c.dz[1] = 8689.0 / 32767.0;
+	} else {
+		c.dz[0] = c.dz[1] = 0.15;
+	}
+	static const SDL_GameControllerAxis axes[4] = {SDL_CONTROLLER_AXIS_LEFTX, SDL_CONTROLLER_AXIS_LEFTY,
+	                                               SDL_CONTROLLER_AXIS_RIGHTX, SDL_CONTROLLER_AXIS_RIGHTY};
+	int rest[4] {};
+	for (int i = 0; i < 4; i++) {
+		rest[i]       = SDL_GameControllerGetAxis(pad, axes[i]);
+		const int mag = std::abs(rest[i]);
+		if (mag > 24576) {
+			c.dead[i] = true;
+		} else if (mag > 600 && mag <= 9175) {
+			c.center[i] = rest[i];
+		}
+	}
+	const char* name = SDL_GameControllerName(pad);
+	std::printf("[mando] %s: zona muerta izq %.0f%%, der %.0f%%, exterior %d%% | reposo izq %d,%d der %d,%d%s\n",
+	            name != nullptr ? name : "mando", c.dz[0] * 100.0, c.dz[1] * 100.0, PadOuterPercent(), rest[0], rest[1],
+	            rest[2], rest[3],
+	            (c.dead[0] || c.dead[1] || c.dead[2] || c.dead[3]) ? " | eje en un extremo: ignorado hasta pasar por el centro"
+	            : (c.center[0] != 0 || c.center[1] != 0 || c.center[2] != 0 || c.center[3] != 0) ? " | centro recalibrado"
+	                                                                                             : "");
+	std::fflush(stdout);
+	return cals.emplace(id, c).first->second;
+}
+
+// The stick of `axis_id` with the dead zone, both its axes set (PadStickCal, PadOuterPercent); false: as it is.
 static bool SetStickWithDeadZone(int id, int axis_id) {
-	const int percent = PadDeadZonePercent();
-	if (percent == 0 || ControllerAxisIsTrigger(axis_id)) return false;
+	if (ControllerAxisIsTrigger(axis_id)) return false;
 	auto* pad = SDL_GameControllerFromInstanceID(id);
 	if (pad == nullptr) return false;
 	const auto type = SDL_GameControllerGetType(pad);
 	if (type == SDL_CONTROLLER_TYPE_PS3 || type == SDL_CONTROLLER_TYPE_PS4 || type == SDL_CONTROLLER_TYPE_PS5) return false;
+	bool  fresh = false;
+	auto& cal   = PadStickCalFor(id, pad, &fresh);
 	const bool left   = axis_id == SDL_CONTROLLER_AXIS_LEFTX || axis_id == SDL_CONTROLLER_AXIS_LEFTY;
+	const int  ix     = left ? 0 : 2;
 	const auto axis_x = left ? SDL_CONTROLLER_AXIS_LEFTX : SDL_CONTROLLER_AXIS_RIGHTX;
 	const auto axis_y = left ? SDL_CONTROLLER_AXIS_LEFTY : SDL_CONTROLLER_AXIS_RIGHTY;
-	const double x = SDL_GameControllerGetAxis(pad, axis_x), y = SDL_GameControllerGetAxis(pad, axis_y);
+	double     raw[2] = {static_cast<double>(SDL_GameControllerGetAxis(pad, axis_x)),
+	                     static_cast<double>(SDL_GameControllerGetAxis(pad, axis_y))};
+	for (int k = 0; k < 2; k++) {
+		if (cal.dead[ix + k] && std::abs(raw[k]) < 8192.0) cal.dead[ix + k] = false; // (passed the middle: a real stick)
+		raw[k] = cal.dead[ix + k] ? 0.0 : raw[k] - cal.center[ix + k];
+	}
+	const double dead = cal.dz[left ? 0 : 1];
+	if (dead <= 0.0 && cal.center[ix] == 0 && cal.center[ix + 1] == 0 && !cal.dead[ix] && !cal.dead[ix + 1]) return false;
+	const double x = raw[0], y = raw[1];
 	const double radius = std::sqrt(x * x + y * y) / SDL_JOYSTICK_AXIS_MAX;
-	const double dead   = percent / 100.0;
 	const double outer  = std::max(dead + 0.05, PadOuterPercent() / 100.0);
-	const double scale  = radius <= dead ? 0.0 : std::min(1.0, (radius - dead) / (outer - dead)) / radius;
+	const double scale  = radius <= dead || radius <= 0.0 ? 0.0 : std::min(1.0, (radius - dead) / (outer - dead)) / radius;
 	const auto   value  = [&](double v) {
         return static_cast<int>(std::clamp(std::lround(v * scale), long {SDL_JOYSTICK_AXIS_MIN}, long {SDL_JOYSTICK_AXIS_MAX}));
 	};
@@ -563,7 +629,15 @@ static void OpenPadAt(int index) {
 		return;
 	}
 	if (auto* pad = SDL_GameControllerOpen(index); pad != nullptr) {
-		Controller::Connect(SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad)));
+		const int id = SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad));
+		Controller::Connect(id);
+		// (pad-dz) The sticks' rest read now, at rest (the pad just opened: its first report); PlayStation pads untouched.
+		const auto type = SDL_GameControllerGetType(pad);
+		if (type != SDL_CONTROLLER_TYPE_PS3 && type != SDL_CONTROLLER_TYPE_PS4 && type != SDL_CONTROLLER_TYPE_PS5) {
+			SDL_GameControllerUpdate();
+			bool fresh = false;
+			(void)PadStickCalFor(id, pad, &fresh);
+		}
 	} else {
 		LOGF("Controller %d could not be opened: %s\n", index, SDL_GetError());
 		std::printf("[pad] el mando %d no se pudo abrir: %s\n", index, SDL_GetError());
