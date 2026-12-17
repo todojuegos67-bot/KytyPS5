@@ -1884,6 +1884,7 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 }
 
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
+#include "rt-weave.h"
 #include "decal-tabla.h"
 #include "native-xpr.inc"
 #include "table-xpr.inc" // (with weave-draw.inc, the table path's worker instantiation)
