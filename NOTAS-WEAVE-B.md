@@ -272,3 +272,28 @@ Weave: UploadCpuFallback
   executors por hilo; (f) scout+speculation; (g) pasos 5 y 6. frame-gen/async-upload/draw-state-observer: ver que usa
   speculation de cada uno y traer solo eso (frame-gen.cpp entero no; Wolverine tiene su frame gen y no se toca).
 Arnes de compilacion usado: /tmp/wb/syn.sh (no versionado): -I src -I src/local + 3rdparty + tracy + xxhash.h de /tmp/srt6inc.
+
+## CAMINO 2 DECIDIDO (17/12). Paso 1: medida del estado compartido de la traduccion de un draw
+Reproducible: `python3 -I tools/weave-b/inventario-draw/inventario.py /tmp/wt-weave-b` (salida versionada en
+`tools/weave-b/inventario-draw/salida.txt`, con fichero:linea de cada estatica, miembro escrito, candado y llamada a cache).
+Cierre transitivo desde ExecutePreparedDraw, PrepareDrawRenderState, AcquireRenderTargets, PrepareGraphicsBindings,
+PrepareDrawPrograms, DrawIndex, DrawAuto, ResolveTexture, RunPipeDraw (funciones Clase::Metodo de renderDraw, descriptors,
+drawPrep, shaders, pipelineCache, bufferCache, textureCache):
+| clase | funciones | estaticas locales | miembros escritos | candados |
+| RenderExecutor | 41 | 86 | 26 (m_bindless_* 10, m_delta_* 6, m_descriptor_* 3, m_mesh_* 3, m_bound_images, m_rebind_epoch, m_verify_srt, m_draw_bindless_regions) | 16 |
+| BufferCache | 88 | 50 | 54 (m_pending_writes, m_write_ticks, m_slot_buffers, m_srt_early*, m_vertex_verify_*, m_predict*, m_bs_* ...) | 56 |
+| TextureCache | 70 | 8 | 18 (m_slot_images, m_image_page_table, m_surface_metas, m_null_images, m_download_images, m_total_used_memory ...) | 22 |
+| PipelineCache | 3 | 4 | 1 (m_graphics_pipelines: 3 emplace en TryGetGraphicsPipeline l.8697, 8829, 8862) | 1 |
+- 59 estaticas locales NO atomicas y sin candado propio (carreras seguras si un worker entra): renderDraw 3478-3479 (tess),
+  3657, 3762-3763, 3880-3881 (census), 4408; descriptors 2813/2814/2876/2911 (sondeo bindless), 4143-4147, 4669, 4818,
+  4886-4887, 4959-4960, 5017, 5362, 5983; bufferCache 820, 1877-1878, 2417-2420, 2507-2508, 3878, 3913-3955, 4265-4276,
+  5411-5416 (memo de sync), 5554-5556, 7095, 7837, 8011, 8511, 10042, 10271; pipelineCache 8611.
+- Lo que ESCRIBE la traduccion de un draw en las caches (creaciones; un worker no puede hacerlas): BufferCache::ObtainBuffer
+  (crea/registra buferes, l.5987), FindImage (crea imagenes, textureCache l.1989), FindDepthTarget (m_surface_metas),
+  TryGetGraphicsPipeline (crea pipelines), VertexVerifyArm/Range, WaitSharedWrites (m_predict_seen).
+- Conclusion medida: 202 funciones alcanzables. El camino 2 se hace por piezas, cada una con su busqueda sin crear,
+  Hold (weave.h) alrededor de la escritura estructural en el hilo GPU, DrawScope alrededor de la lectura del worker,
+  y su simulacion. Orden: (2a) PipelineCache, (2b) TextureCache (FindImage/FindRenderTarget/FindDepthTarget sin crear),
+  (2c) BufferCache (ObtainBuffer sin crear: RegisteredBuffer/GetBufferIfLive de (d)), (2d) ProgramCache, (2e) estaticas de
+  RenderExecutor a thread_local o desactivadas con KYTY_WEAVE, (2f) weave-draw/weave-worker, (2g) Scout minimo, (2h) empalme,
+  (2i) atajos, (2j) logs y cmd.

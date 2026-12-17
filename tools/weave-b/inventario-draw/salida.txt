@@ -1,0 +1,248 @@
+
+==== CIERRE (funciones alcanzables desde la traduccion de un draw) ====
+BufferCache: 88 funciones, 50 estaticas locales, 54 miembros escritos, 56 candados
+  miembros escritos: m_bda_pagetable_cleared m_bitmap_dropped_pages m_bitmap_ticks m_bitmap_written_pages m_bs_churn m_bs_dropped m_bs_restoring m_bs_zombie_of m_bs_zombies m_copy_busy m_copy_in_flight m_copy_running m_dma_inflight m_eager_pending m_exact_verify_pending m_gpu_written_buffers m_host_zones m_large_writes m_last_async_download_tick m_loop_guard_report m_loop_guard_report_failed m_narrow_copies m_narrow_refused m_narrow_window m_pending_bitmap_writes m_pending_writes m_pending_writes_overflow m_predict_seen m_predicted_generation m_predicted_log m_predicted_log_floor m_region_era m_ring_generation m_shared_attempts m_shared_votes m_shared_write_ticks m_slot_buffers m_snapshots_ready m_srt_early m_srt_early_armed m_srt_early_count m_srt_early_free_slots m_srt_verify_report m_srt_verify_report_failed m_srt_verify_reports_seen m_unregister_epoch m_upload_reads m_upload_streaks m_vertex_verify_armed m_vertex_verify_ranges m_write_bitmap m_write_bitmap_failed m_write_shared_wait_us m_write_ticks
+  estatica bufferCache.cpp:4599: static std::atomic<uint32_t> reported = 0;
+  estatica bufferCache.cpp:4684: static std::atomic<uint32_t> reported = 0;
+  estatica bufferCache.cpp:4697: static std::atomic<uint32_t> printed = 0;
+  estatica bufferCache.cpp:5344: static thread_local std::array<BigMemo, 64> big_memo {};
+  estatica bufferCache.cpp:5411: static std::vector<SyncMemo> memo = [] {
+  estatica bufferCache.cpp:5416: static uint64_t                   memo_hits = 0, memo_calls = 0;
+  estatica bufferCache.cpp:5467: static thread_local uint32_t t_walk_sample = 0;
+  estatica bufferCache.cpp:5553: static std::mutex                 path_mutex;
+  estatica bufferCache.cpp:5554: static std::array<PathStats, 4>   paths {};
+  estatica bufferCache.cpp:5555: static Common::Timer              window;
+  estatica bufferCache.cpp:5556: static bool                       started = false;
+  estatica bufferCache.cpp:5156: static std::atomic<uint32_t> reported {0};
+  estatica bufferCache.cpp:1394: static std::atomic<uint32_t> reported = 0;
+  estatica bufferCache.cpp:10271: static uint64_t align = 0;
+  estatica bufferCache.cpp:8011: static uint64_t fast = 0, slow = 0;
+  estatica bufferCache.cpp:7836: static std::mutex                             huge_mutex;
+  estatica bufferCache.cpp:7837: static std::unordered_map<uint64_t, uint64_t> huge;
+  estatica bufferCache.cpp:1209: static std::atomic<uint64_t> served = 0, refused = 0;
+  estatica bufferCache.cpp:8511: static auto last = std::chrono::steady_clock::now();
+  estatica bufferCache.cpp:1877: static std::unordered_map<uint64_t, uint64_t> pages;
+  estatica bufferCache.cpp:1878: static auto                                  last = std::chrono::steady_clock::now();
+  estatica bufferCache.cpp:2416: static std::mutex mutex;
+  estatica bufferCache.cpp:2417: static uint64_t   us[3] {}, n[3] {};
+  estatica bufferCache.cpp:2419: static std::unordered_map<uint64_t, uint32_t> pages[2];
+  estatica bufferCache.cpp:2420: static auto       last = std::chrono::steady_clock::now();
+  estatica bufferCache.cpp:2494: static std::atomic<uint32_t> logged {0};
+  estatica bufferCache.cpp:2506: static std::mutex mutex;
+  estatica bufferCache.cpp:2507: static auto       window_start = std::chrono::steady_clock::now();
+  estatica bufferCache.cpp:2508: static uint32_t   window_lines = 0, window_seen = 0, since_line = 0, stride = 1;
+  estatica bufferCache.cpp:3878: static bool probed = false;
+  estatica bufferCache.cpp:3913: static std::unordered_map<uint64_t, Hot> hot;
+  estatica bufferCache.cpp:3914: static uint64_t                          total = 0;
+  estatica bufferCache.cpp:3919: static std::unordered_map<uint64_t, uint64_t> blocks;
+  estatica bufferCache.cpp:3950: static uint64_t exact = 0;
+  estatica bufferCache.cpp:3951: static uint64_t shared = 0;
+  estatica bufferCache.cpp:3954: static uint32_t logged = 0;
+  estatica bufferCache.cpp:3955: static uint32_t shared_seen = 0;
+  estatica bufferCache.cpp:4010: static std::atomic<uint32_t> seen_reads {0};
+  estatica bufferCache.cpp:4011: static std::atomic<uint32_t> shown {0};
+  estatica bufferCache.cpp:4209: static std::atomic<uint64_t> checks {0};
+  estatica bufferCache.cpp:4265: static uint64_t lifted = 0;
+  estatica bufferCache.cpp:4276: static uint32_t logged = 0;
+  estatica bufferCache.cpp:6947: static std::atomic<uint64_t> s_range_narrowed {0}, s_range_kept {0};
+  estatica bufferCache.cpp:6962: static std::atomic<uint64_t> s_page_narrowed {0};
+  estatica bufferCache.cpp:6981: static std::atomic<uint32_t> logged {0};
+  estatica bufferCache.cpp:6994: static std::atomic<uint32_t> logged {0};
+  estatica bufferCache.cpp:7011: static std::atomic<uint64_t> s_refines {0}, s_refine_waits {0}, s_refine_gpu {0},
+  estatica bufferCache.cpp:7095: static uint64_t calls = 0;
+  estatica bufferCache.cpp:820: static std::unordered_set<uint64_t> told;
+  estatica bufferCache.cpp:10042: static uint64_t snapshots = 0;
+PipelineCache: 3 funciones, 4 estaticas locales, 1 miembros escritos, 1 candados
+  miembros escritos: m_graphics_pipelines
+  estatica pipelineCache.cpp:8458: static std::atomic_bool warned = false;
+  estatica pipelineCache.cpp:8536: static std::atomic<uint32_t> log_count {0};
+  estatica pipelineCache.cpp:8561: static std::atomic<uint32_t> a2c_log {0};
+  estatica pipelineCache.cpp:8611: static std::unordered_set<uint64_t> logged;
+ReadSet: 2 funciones, 0 estaticas locales, 2 miembros escritos, 0 candados
+  miembros escritos: m_bytes m_ranges
+RenderExecutor: 41 funciones, 86 estaticas locales, 26 miembros escritos, 16 candados
+  miembros escritos: m_bindless_changed m_bindless_frame m_bindless_next_probe m_bindless_probe_frame m_bindless_requests m_bindless_snapshot_frame m_bindless_srt m_bindless_surveyed m_bindless_unused m_bindless_window m_bound_images m_delta_changed m_delta_push m_delta_pushed m_delta_reuse m_delta_reused m_delta_writes m_descriptor_buffers m_descriptor_images m_descriptor_writes m_draw_bindless_regions m_mesh_args m_mesh_indirect m_mesh_indirect_next m_rebind_epoch m_verify_srt
+  estatica renderDraw.cpp:2892: static std::atomic_bool restart_warned = false;
+  estatica renderDraw.cpp:3223: static std::atomic<uint64_t> last_flip {0};
+  estatica renderDraw.cpp:3224: static std::atomic<uint32_t> lines {0};
+  estatica renderDraw.cpp:3327: static std::atomic_bool done {false};
+  estatica renderDraw.cpp:3477: static std::mutex                               tess_mutex;
+  estatica renderDraw.cpp:3478: static std::map<std::string, uint64_t>          tess_counts;
+  estatica renderDraw.cpp:3479: static int64_t                                  tess_printed_ms = 0;
+  estatica renderDraw.cpp:3656: static std::atomic<uint32_t> printed {0};
+  estatica renderDraw.cpp:3657: static uint64_t              last_key = 0;
+  estatica renderDraw.cpp:3761: static std::mutex                             mutex;
+  estatica renderDraw.cpp:3762: static std::unordered_map<uint64_t, uint32_t> sizes;
+  estatica renderDraw.cpp:3763: static auto                                   last = std::chrono::steady_clock::now();
+  estatica renderDraw.cpp:3879: static std::mutex                                                census_mutex;
+  estatica renderDraw.cpp:3880: static std::map<std::pair<uint64_t, uint64_t>, std::pair<uint32_t, uint64_t>> census;
+  estatica renderDraw.cpp:3881: static uint64_t                                                  census_flip = ~0ull;
+  estatica renderDraw.cpp:3931: static std::atomic<uint32_t> logged {0};
+  estatica descriptors.cpp:5982: static std::mutex                   reported_mutex;
+  estatica descriptors.cpp:5983: static std::unordered_set<uint64_t> reported;
+  estatica renderDraw.cpp:2665: static std::atomic_bool logged = false;
+  estatica renderDraw.cpp:1519: static std::atomic_bool warned {false};
+  estatica descriptors.cpp:5362: static uint64_t done_frame = UINT64_MAX;
+  estatica descriptors.cpp:4626: static std::atomic<uint32_t> lines {0};
+  estatica descriptors.cpp:4669: static std::unordered_map<uint64_t, std::vector<ShaderRecompiler::IR::SrtVerify>> last_use
+  estatica descriptors.cpp:4816: static std::atomic<bool>            logging_done = false;
+  estatica descriptors.cpp:4817: static std::mutex                   logged_mutex;
+  estatica descriptors.cpp:4818: static std::unordered_set<uint64_t> logged;
+  estatica descriptors.cpp:4885: static std::mutex                             counts_mutex;
+  estatica descriptors.cpp:4886: static std::unordered_map<uint64_t, std::string> last_line;
+  estatica descriptors.cpp:4887: static uint64_t                               lines = 0;
+  estatica descriptors.cpp:4908: static thread_local std::vector<uint32_t> records;
+  estatica descriptors.cpp:4958: static std::mutex          pending_mutex;
+  estatica descriptors.cpp:4959: static std::deque<Pending> pending;
+  estatica descriptors.cpp:4960: static uint64_t            checked = 0, changed_draws = 0;
+  estatica descriptors.cpp:4961: static thread_local std::vector<uint8_t> scratch;
+  estatica descriptors.cpp:5016: static std::mutex                   first_mutex;
+  estatica descriptors.cpp:5017: static std::unordered_set<uint32_t> firsts;
+  estatica descriptors.cpp:4377: static std::atomic<uint32_t> reported = 0;
+  estatica descriptors.cpp:4399: static std::atomic<uint32_t> reported = 0;
+  estatica descriptors.cpp:4412: static std::atomic<uint32_t> reported = 0;
+  estatica descriptors.cpp:5671: static std::atomic<uint32_t> seen {0};
+  estatica descriptors.cpp:3742: static std::atomic<uint32_t> watched_uses {0};
+  estatica descriptors.cpp:3746: static std::atomic<uint32_t> frame_uses {0};
+  estatica descriptors.cpp:3755: static std::atomic<uint32_t> triggered_uses {0};
+  estatica descriptors.cpp:3756: static std::atomic<uint64_t> trigger_checked_frame {UINT64_MAX};
+  estatica descriptors.cpp:3757: static std::atomic_bool      trigger_on {false};
+  estatica descriptors.cpp:3976: static std::atomic<uint64_t> order_seq {0};
+  estatica descriptors.cpp:4000: static std::atomic<uint32_t> copy_logs {0};
+  estatica descriptors.cpp:4074: static std::mutex                   writers_mutex;
+  estatica descriptors.cpp:4075: static std::unordered_set<uint64_t> writers_printed;
+  estatica descriptors.cpp:4142: static std::mutex                             trace_mutex;
+  estatica descriptors.cpp:4143: static std::vector<Range>                     ranges;
+  estatica descriptors.cpp:4144: static std::unordered_set<uint64_t>           printed;
+  estatica descriptors.cpp:4147: static std::unordered_map<uint64_t, int>      levels;
+  estatica descriptors.cpp:4176: static std::atomic<uint32_t> source_logs {0};
+  estatica descriptors.cpp:4314: static std::mutex                      layouts_mutex;
+  estatica descriptors.cpp:4315: static std::unordered_set<std::string> layouts;
+  estatica descriptors.cpp:4327: static std::atomic<uint32_t> logged {0};
+  estatica descriptors.cpp:3637: static std::atomic<uint32_t> capture_printed {0};
+  estatica descriptors.cpp:2813: static uint32_t rounds_this_frame = 0;
+  estatica descriptors.cpp:2814: static uint32_t last_requested    = 0;
+  estatica descriptors.cpp:2843: static std::atomic<uint32_t> frames_logged = 0;
+  estatica descriptors.cpp:2846: static std::atomic<uint32_t> keys_logged = 0;
+  estatica descriptors.cpp:2876: static uint32_t last = 0;
+  estatica descriptors.cpp:2877: static std::atomic<uint32_t> reported {0};
+  estatica descriptors.cpp:2900: static std::atomic<uint32_t> reported {0};
+  estatica descriptors.cpp:2911: static uint32_t probe_rounds = 0;
+  estatica descriptors.cpp:2926: static uint32_t rounds  = 0;
+  estatica descriptors.cpp:2927: static uint32_t printed = 0;
+  estatica descriptors.cpp:2956: static bool scanned = false;
+  estatica descriptors.cpp:3116: static std::atomic<uint32_t> printed {0};
+  estatica descriptors.cpp:3117: static std::atomic<uint32_t> printed_long {0};
+  estatica descriptors.cpp:3160: static uint64_t fast_frame = UINT64_MAX;
+  estatica descriptors.cpp:3161: static uint64_t fast_spent = 0;
+  estatica descriptors.cpp:3177: static uint64_t counted = UINT64_MAX;
+  estatica descriptors.cpp:3218: static double curtain_ms_per_mb = 0.3;
+  estatica descriptors.cpp:3230: static uint64_t drain_frame = UINT64_MAX;
+  estatica descriptors.cpp:3396: static uint64_t backlog_run = 0;
+  estatica descriptors.cpp:3462: static std::atomic<uint32_t> logged = 0;
+  estatica descriptors.cpp:2651: static std::atomic<uint32_t> missed = 0;
+  estatica descriptors.cpp:3487: static uint64_t dump_armed = 0;
+  estatica descriptors.cpp:3552: static std::atomic<uint32_t> logged = 0;
+  estatica descriptors.cpp:3580: static std::atomic<uint32_t> armed_logged = 0;
+  estatica renderDraw.cpp:2404: static std::atomic<uint32_t> logged {0};
+  estatica renderDraw.cpp:4407: static std::mutex                   seen_mutex;
+  estatica renderDraw.cpp:4408: static std::unordered_set<uint64_t> seen;
+  estatica renderDraw.cpp:4530: static std::atomic<uint32_t> odd {0};
+TextureCache: 70 funciones, 8 estaticas locales, 18 miembros escritos, 22 candados
+  miembros escritos: m_bindless_evictable m_download_images m_dump_frame m_dump_ids m_dump_tick m_dump_wait_bindless m_dumps m_guest_dropped m_image_page_table m_null_images m_offload_dropped m_offload_restoring m_pad_icon_dumps m_pad_icons m_pad_want m_slot_images m_surface_metas m_total_used_memory
+  estatica textureCache.cpp:1676: static std::mutex                   m;
+  estatica textureCache.cpp:1677: static std::unordered_set<uint64_t> seen;
+  estatica textureCache.cpp:2297: static uint32_t dump_count = 0;
+  estatica textureCache.cpp:2068: static std::atomic<uint64_t> stale_reads {0};
+  estatica textureCache.cpp:2071: static uint64_t last_flip = ~uint64_t {0};
+  estatica textureCache.cpp:2072: static uint64_t in_flip   = 0;
+  estatica textureCache.cpp:685: static std::atomic<uint32_t> reported = 0;
+  estatica textureCache.cpp:1208: static std::unordered_set<uint64_t> seen;
+RenderExecutor::ExecutePreparedDraw [renderDraw.cpp:2857-4255]
+  estatica l.2892: static std::atomic_bool restart_warned = false;
+  estatica l.3223: static std::atomic<uint64_t> last_flip {0};
+  estatica l.3224: static std::atomic<uint32_t> lines {0};
+  estatica l.3327: static std::atomic_bool done {false};
+  estatica l.3477: static std::mutex                               tess_mutex;
+  estatica l.3478: static std::map<std::string, uint64_t>          tess_counts;
+  estatica l.3479: static int64_t                                  tess_printed_ms = 0;
+  estatica l.3656: static std::atomic<uint32_t> printed {0};
+  estatica l.3657: static uint64_t              last_key = 0;
+  estatica l.3761: static std::mutex                             mutex;
+  estatica l.3762: static std::unordered_map<uint64_t, uint32_t> sizes;
+  estatica l.3763: static auto                                   last = std::chrono::steady_clock::now();
+  estatica l.3879: static std::mutex                                                census_mutex;
+  estatica l.3880: static std::map<std::pair<uint64_t, uint64_t>, std::pair<uint32_t, uint64_t>> census;
+  estatica l.3881: static uint64_t                                                  census_flip = ~0ull;
+  estatica l.3931: static std::atomic<uint32_t> logged {0};
+  miembros escritos: m_mesh_args m_mesh_indirect m_mesh_indirect_next
+  candados l.3480,3768,3883
+  cache.FindBuffer l.2955,3522,3561,3593
+  cache.GetBuffer l.3522,3561,3593
+  cache.GetImage l.3818,3822,4072,4089,4108
+  cache.ObtainBuffer l.2927,2949
+  cache.TryGetGraphicsPipeline l.3153
+  cache.TryGetImage l.3293,3674
+  cache.VertexVerifyArm l.2883
+  cache.VertexVerifyArmed l.3003
+  cache.VertexVerifyDisarm l.2877
+  cache.VertexVerifyRange l.3008,3015
+  BufferCache::FindBuffer [bufferCache.cpp:4462-4478]
+  BufferCache::ObtainBuffer [bufferCache.cpp:5987-6088]
+    candados l.6071
+    cache.NoteShaderBufferWrite l.6076
+    cache.OffloadRestoreRange l.5995
+  PipelineCache::TryGetGraphicsPipeline [pipelineCache.cpp:8394-8866]
+    estatica l.8458: static std::atomic_bool warned = false;
+    estatica l.8536: static std::atomic<uint32_t> log_count {0};
+    estatica l.8561: static std::atomic<uint32_t> a2c_log {0};
+    estatica l.8611: static std::unordered_set<uint64_t> logged;
+    miembros escritos: m_graphics_pipelines
+  BufferCache::VertexVerifyArm [bufferCache.cpp:8500-8537]
+    estatica l.8511: static auto last = std::chrono::steady_clock::now();
+    miembros escritos: m_vertex_verify_armed m_vertex_verify_ranges
+  BufferCache::VertexVerifyRange [bufferCache.cpp:8539-8670]
+    miembros escritos: m_vertex_verify_ranges
+RenderExecutor::PrepareDrawRenderState [renderDraw.cpp:2419-2470]
+RenderExecutor::AcquireRenderTargets [renderDraw.cpp:1391-1573]
+  estatica l.1519: static std::atomic_bool warned {false};
+  cache.ClearMeta l.1483
+  cache.FindDepthTarget l.1480
+  cache.FindRenderTarget l.1431
+  cache.GetImage l.1432,1499
+  cache.IsMetaCleared l.1488
+  cache.TouchMeta l.1496
+  TextureCache::ClearMeta [textureCache.cpp:3136-3144]
+    candados l.3137
+  TextureCache::FindDepthTarget [textureCache.cpp:2549-2589]
+    miembros escritos: m_surface_metas
+    candados l.2554
+  TextureCache::FindRenderTarget [textureCache.cpp:2524-2547]
+    candados l.2529
+  TextureCache::IsMetaCleared [textureCache.cpp:3127-3134]
+    candados l.3128
+  TextureCache::TouchMeta [textureCache.cpp:3146-3158]
+    candados l.3147
+RenderExecutor::PrepareGraphicsBindings [descriptors.cpp:5549-5655]
+  miembros escritos: m_delta_reuse m_rebind_epoch
+  cache.FindImage l.5581
+  cache.UnregisterEpoch l.5587,5623,5647
+  TextureCache::FindImage [textureCache.cpp:1989-2164]
+    estatica l.2068: static std::atomic<uint64_t> stale_reads {0};
+    estatica l.2071: static uint64_t last_flip = ~uint64_t {0};
+    estatica l.2072: static uint64_t in_flip   = 0;
+    candados l.1997,2004,2153
+    cache.HasGpuDirtyBytes l.2135
+RenderExecutor::DrawIndex [renderDraw.cpp:4257-4386]
+RenderExecutor::DrawAuto [renderDraw.cpp:4389-4603]
+  estatica l.4407: static std::mutex                   seen_mutex;
+  estatica l.4408: static std::unordered_set<uint64_t> seen;
+  estatica l.4530: static std::atomic<uint32_t> odd {0};
+  candados l.4414
+  cache.DescribeWriteState l.4518
+  cache.WaitSharedWrites l.4515,4552
+  BufferCache::DescribeWriteState [bufferCache.cpp:8070-8104]
+    candados l.8076
+  BufferCache::WaitSharedWrites [bufferCache.cpp:8106-8202]
+    miembros escritos: m_predict_seen
+    candados l.8115,8126,8129,8144
