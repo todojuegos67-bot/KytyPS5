@@ -87,6 +87,25 @@ inline uint64_t PageReads() {
 	return diff;
 }
 
+// (fork-weave-port, 12-17) The page file's use (PDH "\Paging File(_Total)\% Usage", of its size): "Pages Input" counts
+// every hard fault of the whole PC (mapped files, DLLs, the game's archives too), not only page-file reads. A flat page
+// file with reads = mapped files read in, not RAM pressure. -1: not known.
+inline double PageFilePercent() {
+	static PDH_HQUERY   query   = nullptr;
+	static PDH_HCOUNTER counter = nullptr;
+	static bool         tried   = false;
+	if (!tried) {
+		tried = true;
+		if (PdhOpenQueryW(nullptr, 0, &query) != ERROR_SUCCESS ||
+		    PdhAddEnglishCounterW(query, L"\\Paging File(_Total)\\% Usage", 0, &counter) != ERROR_SUCCESS)
+			query = nullptr;
+	}
+	if (query == nullptr || PdhCollectQueryData(query) != ERROR_SUCCESS) return -1.0;
+	PDH_FMT_COUNTERVALUE v {};
+	if (PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, nullptr, &v) != ERROR_SUCCESS) return -1.0;
+	return v.doubleValue;
+}
+
 inline void SampleMemory() {
 	MEMORYSTATUSEX status {};
 	status.dwLength = sizeof(status);
@@ -103,6 +122,10 @@ inline void SampleMemory() {
 	            static_cast<double>(NativeMemory::CommittedBytes()) / Gb,
 	            NativeMemory::Store().load(std::memory_order_relaxed) != nullptr ? " (mem-nativa)" : " (toda, sin mem-nativa)",
 	            static_cast<unsigned long long>(reads), reads > 0 ? " (SE PAGINO)" : "");
+	// (12-17) Pagefile en uso: si no sube mientras hay lecturas, son archivos proyectados (no falta de RAM).
+	if (const double pf = PageFilePercent(); pf >= 0.0)
+		std::printf("[ram-pagefile] archivo de paginacion en uso %.1f %% (si no sube con lecturas: son archivos proyectados, no falta de RAM); fallos de pagina del emulador desde el inicio %lu (blandos+duros)\n",
+		            pf, static_cast<unsigned long>(process.PageFaultCount));
 	if (uint64_t used = 0, budget = 0; VramMiB(&used, &budget))
 		std::printf("[vram] used %llu / budget %llu MiB\n", static_cast<unsigned long long>(used), static_cast<unsigned long long>(budget));
 	std::fflush(stdout);
