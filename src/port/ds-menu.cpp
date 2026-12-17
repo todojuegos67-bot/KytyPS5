@@ -8820,6 +8820,7 @@ constexpr ImU32 kGreen = IM_COL32(50, 205, 50, 255), kRed = IM_COL32(255, 0, 0, 
 std::mutex          g_mutex;
 std::vector<Row>    g_rows;
 std::string         g_fps_text;
+std::string         g_fps_total; // (17/12) FPS totales con FG, a la derecha del panel
 ImU32               g_fps_color = kWhite;
 std::vector<double> g_ft, g_ft_max;
 std::atomic<bool>   g_shown {false}, g_started {false};
@@ -9258,10 +9259,12 @@ void Sample(LogState& L,
 	{
 		const double real = fg_on && f.fg_real > 0 ? f.fg_real : f.fps;
 		const int    mult = f.fg_mult > 0 ? f.fg_mult : (f.fg_real > 0 && f.fg_shown > 0 ? static_cast<int>(std::lround(f.fg_shown / f.fg_real)) : 0);
-		g_fps_text = shown > 0 ? (fg_on && f.fg_shown > 0 && mult > 1 ? Fmt(I18n::T("FPS %.0f reales x%d = %.0f"), real, mult, f.fg_shown)
-		                                                          : Fmt("FPS %.0f", real)) : std::string();
+		// (17/12, el usuario) Con FG: a la izquierda los reales en verde ("FPS 40 reales x2") y a la derecha los totales.
+		const bool fg_tot = shown > 0 && fg_on && f.fg_shown > 0 && mult > 1;
+		g_fps_text  = shown > 0 ? (fg_tot ? Fmt(I18n::T("FPS %.0f reales x%d"), real, mult) : Fmt("FPS %.0f", real)) : std::string();
+		g_fps_total = fg_tot ? Fmt(I18n::T("%.0f total"), f.fg_shown) : std::string();
 	}
-	g_fps_color = fg_on ? (fg_nv ? kGreen : kRed) : kWhite;
+	g_fps_color = !g_fps_total.empty() ? kGreen : (fg_on ? (fg_nv ? kGreen : kRed) : kWhite);
 	g_ft = std::move(ft), g_ft_max = std::move(ftm);
 }
 
@@ -9313,10 +9316,11 @@ void Draw(float width, float height) {
 	std::vector<Row>    rows;
 	std::string         fps;
 	ImU32               fps_col;
+	std::string         fps_tot;
 	std::vector<double> ft, ftm;
 	{
 		std::scoped_lock lock(g_mutex);
-		rows = g_rows, fps = g_fps_text, fps_col = g_fps_color, ft = g_ft, ftm = g_ft_max;
+		rows = g_rows, fps = g_fps_text, fps_tot = g_fps_total, fps_col = g_fps_color, ft = g_ft, ftm = g_ft_max;
 	}
 	if (rows.empty()) rows.push_back({"", I18n::T("Cargando..."), kOrange});
 	const float row_px = std::round(15 * S), title_px = std::round(16 * S), fps_px = std::round(34 * S), small_px = std::round(10 * S);
@@ -9347,6 +9351,10 @@ void Draw(float width, float height) {
 	}
 	if (!fps.empty()) {
 		dl->AddText(f, fps_px, {x0 + pad, y}, fps_col, fps.c_str());
+		if (!fps_tot.empty()) { // (17/12) totales con FG, alineados a la derecha
+			const float tw2 = f->CalcTextSizeA(fps_px, FLT_MAX, 0, fps_tot.c_str()).x;
+			dl->AddText(f, fps_px, {x0 + W - pad - tw2, y}, kWhite, fps_tot.c_str());
+		}
 		y += fps_h;
 	}
 	y += pad;
