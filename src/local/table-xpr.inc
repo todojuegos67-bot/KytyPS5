@@ -58,6 +58,13 @@ struct RenderExecutor::TableVariant {
 	bool                           refused        = false;   // another specialization than the pair's programs
 	// The pixel program's export mapping under this state (GetGraphicsPrograms).
 	std::array<Prospero::ColorComponentMapping, RENDER_COLOR_ATTACHMENTS_MAX> mapping {};
+	// (fork-weave-rt2, trozo 1) KYTY_HWRT (local/hwrt-scene.h): la pipeline que captura de un estado de G-buffer (null:
+	// ninguna, o un worker de compilacion aun la hace: hwrt_make la pide otra vez con los registros de un draw de este
+	// estado) y su pixel shader. Solo la usa el hilo de GPU (TableDraw sin P::worker); apagado: hwrt_scene es false.
+	const PipelineCache::Pipeline*                                                 hwrt_pipeline = nullptr;
+	std::shared_ptr<std::function<const PipelineCache::Pipeline*(CommandBuffer&)>> hwrt_make;
+	uint64_t                                                                       hwrt_ps    = 0;
+	bool                                                                           hwrt_scene = false;
 };
 
 // Words a draw writes whole after resizing (TableEvaluate's T#/S# words): resize leaves the new ones uninitialized. (With
@@ -1194,7 +1201,8 @@ bool RenderExecutor::TableContinue(CommandBuffer& buffer, std::span<const uint64
 	auto&       variant = table.last_pair->variants[table.last_variant];
 	const auto& emit    = TableEmit<P>();
 	if (emit.command != buffer.Handle() || emit.generation != buffer.GraphicsGeneration() ||
-	    emit.state != table.last_state || emit.pipeline != variant.pipeline)
+	    emit.state != table.last_state ||
+	    (emit.pipeline != variant.pipeline && (P::worker || variant.hwrt_pipeline == nullptr || emit.pipeline != variant.hwrt_pipeline)))
 		return false;
 	// (The GPU thread's: a speculation's thread does not take it, nor a weave worker, which records apart.)
 	std::optional<RenderLockGuard> lock;
@@ -4494,7 +4502,97 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	    std::memcmp(&emit.state->dynamic, &draw_state.dynamic, sizeof(draw_state.dynamic)) == 0)
 		emit.state = &draw_state;
 	if (!same_command || emit.state != &draw_state) NativeXprEmitDynamicInto(emit, vk_buffer, draw_state, same_command);
-	const auto& pipeline = *variant.pipeline;
+	// (fork-weave-rt2, trozo 1) KYTY_HWRT (local/hwrt-scene.h): los draws de un estado de G-buffer toman su pipeline de
+	// captura (el mismo layout), SOLO en el hilo de GPU sin especulacion; el primer registro de cada llamada va en el dword
+	// de push constants HwScene::CursorDword. Un worker del weave nunca: cuenta el draw y dibuja como siempre. Apagado:
+	// hwrt_scene es false (ningun estado lo marca sin HwScene::Active()) y nada de esto corre.
+	bool                     hwrt_capture       = false;
+	uint32_t                 hwrt_direct_cursor = 0;
+	std::array<uint32_t, 64> hwrt_cursors {};
+	if (variant.hwrt_scene) [[unlikely]] {
+		const uint32_t hwrt_draws = direct != nullptr ? 1u : static_cast<uint32_t>(commands.size());
+		if constexpr (P::worker) {
+			HwScene::NoteOffThread(true, hwrt_draws);
+		} else if (HwScene::Active()) {
+			if (Role() != 0 || spec_state != nullptr || Spec::Current() != nullptr) {
+				HwScene::NoteOffThread(false, hwrt_draws);
+			} else {
+				if (variant.hwrt_pipeline == nullptr && variant.hwrt_make) variant.hwrt_pipeline = (*variant.hwrt_make)(buffer);
+				if (variant.hwrt_pipeline == nullptr || variant.pipeline == nullptr ||
+				    variant.hwrt_pipeline->pipeline_layout != variant.pipeline->pipeline_layout)
+					HwScene::NoteSkip(HwScene::Skip::NoVariant, hwrt_draws);
+				else
+					hwrt_capture = true;
+			}
+			if (hwrt_capture) {
+				// La camara: el SRT aplanado del vertex (las primeras palabras de su bloque).
+				const auto& block = table.blocks[0];
+				HwScene::NoteCamera(pair.programs[0]->shader_hash,
+				                    std::span<const uint32_t>(block.data(), std::min(block.size(), pair.programs[0]->table_plan.slots.size())));
+				// (Los datos de push de un programa que llegan al dword del cursor: se dibuja sin capturar.)
+				uint32_t reach = 0;
+				for (uint32_t st = 0; st < stages; ++st) {
+					const auto& bindings = pair.programs[st]->bindings;
+					if (bindings.UsesPushData()) reach = std::max(reach, bindings.push_data_start_dword + bindings.ShaderDataDwords());
+				}
+				if (reach > HwScene::CursorDword || vertex_arguments) {
+					HwScene::NoteSkip(reach > HwScene::CursorDword ? HwScene::Skip::PushData : HwScene::Skip::Topology, hwrt_draws);
+					hwrt_capture = false;
+				}
+			}
+			// Las mallas de la llamada se apuntan antes de elegir la pipeline: una llamada sin ningun draw capturado este
+			// fotograma (una malla ya en cache: casi todas) toma la pipeline del juego (la variante en todo draw de G-buffer,
+			// leyendo su registro por vertice, fue gran parte de un fotograma de 6 fps en el port viejo).
+			if (hwrt_capture) {
+				const uint64_t hwrt_index_size = index_type == vk::IndexType::eUint32 ? 4u : 2u;
+				const auto     hwrt_note       = [&](uint32_t record, uint32_t index_count, uint32_t instance_count, uint32_t first_index,
+                                            int32_t vertex_offset) -> bool {
+					HwScene::Draw d;
+					d.vs                 = pair.programs[0]->shader_hash;
+					d.ps                 = variant.hwrt_ps;
+					d.index_size         = static_cast<uint32_t>(hwrt_index_size);
+					d.index_count        = index_count;
+					d.instance_count     = instance_count;
+					d.vertex_offset      = vertex_offset;
+					const uint64_t begin = index_base + uint64_t {first_index} * hwrt_index_size;
+					const uint64_t bytes = uint64_t {index_count} * hwrt_index_size;
+					if (buffer_cache.IsRegionGpuModified(begin, bytes)) {
+						HwScene::NoteSkip(HwScene::Skip::GpuWritten);
+						return false;
+					}
+					d.index_address = index_base != 0 && begin >= index_base && begin + bytes <= index_base + index_bytes ? begin : 0;
+					return HwScene::Note(record, d);
+				};
+				bool any = false;
+				if (direct != nullptr) {
+					hwrt_direct_cursor = HwScene::Reserve(1);
+					const auto& vertex = *pair.programs[0];
+					const auto  word   = [&](int32_t sgpr) {
+                        const auto index = int64_t {sgpr} - vertex.user_data_base;
+                        return index >= 0 && index < static_cast<int64_t>(user_data[0].size()) ? user_data[0][index] : 0u;
+					};
+					const uint32_t index_offset  = buffer.GetUserConfig().GetIndexOffset();
+					const uint32_t vertex_offset = variant.fetch_embedded && index_offset == 0 ? word(vertex.info.vertex_offset_sgpr) : index_offset;
+					if (indexed) any |= hwrt_note(hwrt_direct_cursor, direct->index_count, direct->instance_count, 0, static_cast<int32_t>(vertex_offset));
+					else HwScene::NoteSkip(HwScene::Skip::Topology);
+				}
+				for (uint32_t group = 0, first_command = 0; group < groups; first_command += group_sizes[group], ++group) {
+					// Los argumentos de cada draw indirecto tal como los escribio la CPU del juego (memoria del guest).
+					hwrt_cursors[group] = HwScene::Reserve(group_sizes[group]);
+					for (uint32_t i = 0; i < group_sizes[group]; ++i) {
+						if (buffer_cache.IsRegionGpuModified(commands[first_command + i], stride)) {
+							HwScene::NoteSkip(HwScene::Skip::GpuWritten);
+							continue;
+						}
+						const auto* args = reinterpret_cast<const vk::DrawIndexedIndirectCommand*>(commands[first_command + i]);
+						any |= hwrt_note(hwrt_cursors[group] + i, args->indexCount, args->instanceCount, args->firstIndex, args->vertexOffset);
+					}
+				}
+				hwrt_capture = any;
+			}
+		}
+	}
+	const auto& pipeline = hwrt_capture ? *variant.hwrt_pipeline : *variant.pipeline;
 	if constexpr (P::worker) {
 		// (A weave worker reads the handle once and binds it as it is, noted: the pipeline's last use,
 		// BindPipelineHandle's, is a stamp. A handle that left while idle (null) is made again at its bind, the GPU
@@ -4543,6 +4641,12 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	if (!same_index && !(reloc && TableRelocRecord(vk_buffer, *spec_state, Spec::RelocIndex, indices, index_base, index_bytes,
 	                                               0, static_cast<uint32_t>(static_cast<VkIndexType>(index_type)), 0)))
 		vk_buffer.bindIndexBuffer(indices.first->Handle(), indices.second, index_type);
+	// (fork-weave-rt2) KYTY_HWRT: el registro de la llamada, en el dword del cursor (solo con la pipeline de captura).
+	const auto hwrt_push_cursor = [&](uint32_t cursor) {
+		vk_buffer.pushConstants(pipeline.pipeline_layout, vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
+		                        HwScene::CursorDword * sizeof(uint32_t), sizeof(uint32_t), &cursor);
+	};
+	if (hwrt_capture && direct != nullptr) hwrt_push_cursor(hwrt_direct_cursor);
 	if (direct != nullptr && !vertex_arguments) {
 		// This draw's offsets, as the normal path's ResolveVertexOffset/ResolveInstanceOffset give them: the index
 		// offset register, else (a vertex program that fetches) the user data its fetch adds.
@@ -4571,6 +4675,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		                              uint64_t {group_sizes[group]} * stride, vertex_arguments ? 1u : 2u, group_sizes[group],
 		                              static_cast<uint32_t>(stride)))
 			continue;
+		if (hwrt_capture) hwrt_push_cursor(hwrt_cursors[group]); // (fork-weave-rt2: nunca con reloc, que es de especulacion)
 		if (vertex_arguments)
 			vk_buffer.drawIndirect(arguments[group].first->Handle(), arguments[group].second, group_sizes[group],
 			                       static_cast<uint32_t>(stride));
@@ -4615,7 +4720,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		made.indexed       = indexed;
 		made.index_base    = indexed ? index_base : 0;
 		made.index_bytes   = indexed ? index_bytes : 0;
-		made.gbuffer       = FrameGen::Enabled() && pair.programs[0] != nullptr &&
+		made.gbuffer       = (FrameGen::Enabled() || RtWeave::CapturaGbuffer()) && pair.programs[0] != nullptr &&
 		               FrameGen::IsGbufferVertexShader(pair.programs[0]->shader_hash);
 	}
 	if (!P::worker && vertex_arguments && groups != 0) { // (KYTY_SPEC_DRAW_INDIRECT_VERIFY: what it read)
@@ -4906,6 +5011,53 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 		variant->mapping        = mapping;
 		variant->fetch_embedded = table_state.vs_input_info.fetch_embedded;
 	}
+	// (fork-weave-rt2, trozo 1) KYTY_HWRT (local/hwrt-scene.h): un estado de G-buffer (>= 3 colores, un depth de una capa
+	// >= 1280 px que escribe, compara igual o lo dibuja un VS de G-buffer conocido; triangle list sin restart) tiene
+	// tambien la variante de su pipeline que captura, compilada por un worker de compilacion. Apagado: Active() es false.
+	if (HwScene::Active() && Role() == 0 && state.color_count >= 3 && state.depth_info.image_id &&
+	    state.depth_info.desc.info.resources.layers == 1 && state.depth_info.desc.info.extent.width >= 1280) [[unlikely]] {
+		const bool hwrt_gbuffer_vs = FrameGen::IsGbufferVertexShader(vertex->shader_hash);
+		const bool hwrt_depth      = state.depth_info.depth_write_enable ||
+		                        (state.depth_info.depth_test_enable && state.depth_info.depth_compare_op == vk::CompareOp::eEqual) ||
+		                        hwrt_gbuffer_vs;
+		const bool hwrt_ok = hwrt_depth && topology == vk::PrimitiveTopology::eTriangleList && !primitive_restart_enable;
+		static std::atomic<uint32_t> hwrt_reports {0};
+		if (hwrt_reports.fetch_add(1, std::memory_order_relaxed) < 48) {
+			std::printf("[rt] estado tipo G-buffer VS %016llx PS %016llx: %u colores, depth %ux%u test %d escribe %d op %d, topologia %d "
+			            "restart %d, VS de G-buffer %d -> %s\n",
+			            static_cast<unsigned long long>(vertex->shader_hash),
+			            static_cast<unsigned long long>(pixel != nullptr ? pixel->shader_hash : 0), state.color_count,
+			            state.depth_info.desc.info.extent.width, state.depth_info.desc.info.extent.height,
+			            state.depth_info.depth_test_enable ? 1 : 0, state.depth_info.depth_write_enable ? 1 : 0,
+			            static_cast<int>(state.depth_info.depth_compare_op), static_cast<int>(topology), primitive_restart_enable ? 1 : 0,
+			            hwrt_gbuffer_vs ? 1 : 0, hwrt_ok ? "se captura" : "no");
+			std::fflush(stdout);
+		}
+		if (hwrt_ok) {
+			const auto module = HwScene::CaptureModule(m_context.GetGraphics(), table_state.programs.vertex.module);
+			HwScene::NoteSceneState(module != nullptr);
+			if (module) {
+				const ShaderProgram capture_program {HwScene::VariantId(table_state.programs.vertex.id), module};
+				auto make = std::make_shared<std::function<const PipelineCache::Pipeline*(CommandBuffer&)>>(
+				    [this, s = table_state, topology, primitive_restart_enable, capture_program](CommandBuffer& command) {
+					    return static_cast<const PipelineCache::Pipeline*>(m_context.GetPipelineCache().TryCreateGraphicsPipeline(
+					        std::span<const RenderColorInfo> {s.color_info, s.color_count}, s.depth_info, s.vs_input_info, command,
+					        s.ps_active ? &s.ps_input_info : nullptr, topology, primitive_restart_enable, capture_program,
+					        s.programs.pixel, true));
+				    });
+				const auto*       made  = (*make)(buffer);
+				const auto        write = CatalogWrite();
+				const Weave::Hold hold;
+				auto variant = std::ranges::find(pair->variants, table.store_state, &TableXpr::Variant::state);
+				if (variant != pair->variants.end()) {
+					variant->hwrt_scene    = true;
+					variant->hwrt_ps       = pixel != nullptr ? pixel->shader_hash : 0;
+					variant->hwrt_make     = std::move(make);
+					variant->hwrt_pipeline = made;
+				}
+			}
+		}
+	}
 	NativeXprCaptureState(buffer, state, rendering, table.store_state, topology, primitive_restart_enable);
 }
 
@@ -4997,6 +5149,9 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
 	// dispatches did: +3 ms a frame at 1-1).
 	if (FrameGen::Enabled() && pair.programs[0] != nullptr && FrameGen::IsTaaShader(pair.programs[0]->shader_hash))
 		return m_dispatch_declined = "dispatch: frame generation inputs", false;
+	// (fork-weave-rt2, trozo 1) KYTY_HWRT: tras el dispatch del TAA se construye la escena, en el camino normal.
+	if (HwScene::Active() && pair.programs[0] != nullptr && FrameGen::IsTaaShader(pair.programs[0]->shader_hash))
+		return m_dispatch_declined = "dispatch: hardware ray tracing (TAA)", false;
 	TablePrefetchPair(pair);
 	if (Role() == 0) pair.used_frame = m_context.FrameNumber();
 	else if (auto* spec = Spec::Current(); spec != nullptr) spec->NoteUsedPair(&pair.used_frame); // (as TableTry's)

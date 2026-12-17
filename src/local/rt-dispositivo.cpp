@@ -85,3 +85,46 @@ void Informar(bool creado) {
 
 bool Activo() { return g_activo; }
 } // namespace RtDispositivo
+
+// (fork-weave-rt2, fase 2) Ver rt-weave.h.
+#include "rt-weave.h"
+#include <atomic>
+#include <chrono>
+#include <mutex>
+namespace RtWeave {
+namespace {
+std::atomic<uint64_t> g_strands {0}, g_draws {0};
+bool EfectoPedido(const char* n) {
+	const char* v = std::getenv(n);
+	return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
+} // namespace
+bool CapturaGbuffer() {
+	if (!RtDispositivo::Pedido()) return false; // apagado: una sola lectura cacheada, nada mas
+	if (!RtDispositivo::Activo()) return false; // (aun sin dispositivo, o sin soporte: no se cachea nada)
+	static const bool efectos =
+	    EfectoPedido("KYTY_HWRT_REFL") || EfectoPedido("KYTY_HWRT_SHADOW") || EfectoPedido("KYTY_HWRT_LIGHTS");
+	return efectos;
+}
+void NotarCorte(uint32_t draws_fuera) {
+	g_strands.fetch_add(1, std::memory_order_relaxed);
+	g_draws.fetch_add(draws_fuera, std::memory_order_relaxed);
+}
+Corte TomarCortes() {
+	return {g_strands.exchange(0, std::memory_order_relaxed), g_draws.exchange(0, std::memory_order_relaxed)};
+}
+void Informe() {
+	static std::mutex                            m;
+	static std::chrono::steady_clock::time_point ultima = std::chrono::steady_clock::now();
+	std::unique_lock lock(m, std::try_to_lock);
+	if (!lock.owns_lock()) return;
+	const auto ahora = std::chrono::steady_clock::now();
+	if (ahora - ultima < std::chrono::seconds(5)) return;
+	ultima       = ahora;
+	const auto c = TomarCortes();
+	std::printf("[rt] 5s: G-buffer sin weave: %llu strands cortados, %llu draws al hilo de GPU; efectos: ninguno (trozo 1: "
+	            "solo captura y BVH, cifras en [rt] 5s BVH)\n",
+	            static_cast<unsigned long long>(c.strands), static_cast<unsigned long long>(c.draws));
+	std::fflush(stdout);
+}
+} // namespace RtWeave

@@ -495,6 +495,21 @@ add_custom_command(
 	VERBATIM
 )
 list(APPEND kyty_emulator_src "${ssgi_header}")
+# (fork-weave-rt2, trozo 1) KYTY_HWRT: el gather a mundo de la captura de la escena (src/local/hwrt-scene.cpp).
+set(hwrt_gather_source "${KYTY_SOURCE_DIR}/local/hwrt-gather.comp")
+set(hwrt_gather_spv "${gpu_tiler_generated_dir}/hwrt_gather.spv")
+set(hwrt_gather_header "${gpu_tiler_generated_dir}/hwrt_gather_spv.h")
+add_custom_command(
+	OUTPUT "${hwrt_gather_header}"
+	COMMAND ${CMAKE_COMMAND} -E make_directory "${gpu_tiler_generated_dir}"
+	COMMAND "${KYTY_GLSLANG_VALIDATOR}" -V --target-env vulkan1.3 -Os
+	        -o "${hwrt_gather_spv}" "${hwrt_gather_source}"
+	COMMAND ${CMAKE_COMMAND} -DINPUT=${hwrt_gather_spv} -DOUTPUT=${hwrt_gather_header}
+	        -DSYMBOL=HWRT_GATHER_SPV -P "${KYTY_SOURCE_DIR}/embed_spirv.cmake"
+	DEPENDS "${hwrt_gather_source}" "${KYTY_SOURCE_DIR}/embed_spirv.cmake"
+	VERBATIM
+)
+list(APPEND kyty_emulator_src "${hwrt_gather_header}")
 # Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_SSR, los reflejos en pantalla (ssr.comp).
 set(ssr_source "${KYTY_SOURCE_DIR}/local/ssr.comp")
 set(ssr_spv "${gpu_tiler_generated_dir}/ssr.spv")
@@ -596,8 +611,12 @@ list(APPEND kyty_emulator_src
 	"${KYTY_SOURCE_DIR}/local/efectos-comun.h" # (fork-weave-efectos)
 	"${KYTY_SOURCE_DIR}/local/gbuf-captura.h"
 	"${KYTY_SOURCE_DIR}/local/gbuf-captura.cpp"
+	"${KYTY_SOURCE_DIR}/local/rt-weave.h"
 	"${KYTY_SOURCE_DIR}/local/rt-dispositivo.h"
 	"${KYTY_SOURCE_DIR}/local/rt-dispositivo.cpp"
+	"${KYTY_SOURCE_DIR}/local/hwrt-puro.h"
+	"${KYTY_SOURCE_DIR}/local/hwrt-scene.h"
+	"${KYTY_SOURCE_DIR}/local/hwrt-scene.cpp"
 	"${KYTY_SOURCE_DIR}/local/ssgi.h" # Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_SSGI
 	"${KYTY_SOURCE_DIR}/local/ssgi.cpp"
 	"${KYTY_SOURCE_DIR}/local/ssr.h" # Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_SSR
