@@ -97,7 +97,7 @@ if defined PGO_ARGS (
 
 set "TARGET=%~1"
 if "%TARGET%"=="" set "TARGET=kyty_emulator"
-cmake --build "%BUILD%" --target %TARGET% || exit /b 1
+cmake --build "%BUILD%" --target %TARGET% -- -k 0 || exit /b 1
 exit /b 0
 
 :first_configure
