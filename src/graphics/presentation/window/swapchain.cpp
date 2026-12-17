@@ -44,6 +44,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <string_view>
 #include <limits>
@@ -1241,6 +1242,13 @@ void Swapchain::Create() {
 	Loader::DemonsSoulsRenderSize::g_swapchain_width.store(m_extent.width); // Traído de todojuegos67-bot/kytyps5 (GPL-2)
 	Loader::DemonsSoulsRenderSize::g_swapchain_height.store(m_extent.height);
 	uint32_t image_count = surface.capabilities.minImageCount + 1;
+	// (Traído de todojuegos67-bot/kytyps5, GPL-2) KYTY_FLIP_WHEN_READY: the shortest FIFO queue (2 images, or the
+	// surface's minimum) so a frame is shown the refresh after it is done (with G-SYNC the display follows each present).
+	// KYTY_SWAPCHAIN_IMAGES=N overrides the count (clamped to the surface's limits).
+	if (VideoOut::FlipWhenReady()) image_count = std::max(2u, surface.capabilities.minImageCount);
+	if (const char* value = std::getenv("KYTY_SWAPCHAIN_IMAGES"); value != nullptr && std::atoi(value) > 0) {
+		image_count = std::max(static_cast<uint32_t>(std::atoi(value)), surface.capabilities.minImageCount);
+	}
 	if (surface.capabilities.maxImageCount != 0) {
 		image_count = std::min(image_count, surface.capabilities.maxImageCount);
 	}
@@ -1918,6 +1926,56 @@ uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
 	return scheduler.Submit(submit);
 }
 
+// (Traído de todojuegos67-bot/kytyps5, GPL-2) KYTY_FPS_CAP=<fps> (or auto: refresh - refresh^2/3600, 240 -> 224, under the
+// G-SYNC range) with KYTY_FLIP_WHEN_READY: each present waits until 1/cap after the last one, by time (a timer and a
+// spin), not by vblanks. The port's menu may change it while playing (PortLive::fps_cap).
+static double FpsCapInterval(SDL_Window* window) {
+	static const double interval = [window] {
+		const char* value = std::getenv("KYTY_FPS_CAP");
+		if (value == nullptr || *value == 0 || !VideoOut::FlipWhenReady()) return 0.0;
+		double cap     = 0.0;
+		int    refresh = 0;
+		if (std::strcmp(value, "auto") == 0) {
+#if defined(_WIN32)
+			SDL_SysWMinfo info {};
+			SDL_VERSION(&info.version);
+			if (window != nullptr && SDL_GetWindowWMInfo(window, &info) == SDL_TRUE && info.subsystem == SDL_SYSWM_WINDOWS) {
+				refresh = LocalPlatform::DisplayRefreshHz(info.info.win.window);
+			}
+#else
+			(void)window;
+#endif
+			if (refresh > 0) cap = refresh - static_cast<double>(refresh) * refresh / 3600.0;
+		} else {
+			cap = std::atof(value);
+		}
+		if (cap > 0.0) {
+			std::printf("Present: fps cap %.2f (KYTY_FPS_CAP=%s, display %d Hz)\n", cap, value, refresh);
+		} else {
+			std::printf("Present: no fps cap (KYTY_FPS_CAP=%s: no display refresh / invalid)\n", value);
+		}
+		std::fflush(stdout);
+		return cap > 0.0 ? 1.0 / cap : 0.0;
+	}();
+	if (const float live = PortLive::fps_cap.load(std::memory_order_relaxed); live > 0.0f && interval > 0.0) return 1.0 / live;
+	return interval;
+}
+
+static void FpsCapWait(SDL_Window* window) {
+	const double cap = FpsCapInterval(window);
+	if (cap <= 0.0) return;
+	static std::chrono::steady_clock::time_point next {};
+	const auto step = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(cap));
+	auto       now  = std::chrono::steady_clock::now();
+	if (now < next) {
+		if (next - now > std::chrono::microseconds(1500)) std::this_thread::sleep_until(next - std::chrono::microseconds(1000));
+		while (std::chrono::steady_clock::now() < next) std::this_thread::yield();
+		now = std::chrono::steady_clock::now();
+	}
+	// On time: the next keeps to the schedule; late (more than a step behind): from now.
+	next = now - next > step ? now + step : next + step;
+}
+
 Swapchain::Status Swapchain::Present() {
 	EXIT_IF(m_image_index >= m_render_complete.size());
 	const auto         ready = m_render_complete[m_image_index];
@@ -1929,6 +1987,7 @@ Swapchain::Status Swapchain::Present() {
 	present.pWaitSemaphores    = &ready;
 	present.waitSemaphoreCount = 1;
 
+	FpsCapWait(m_window.window); // (KYTY_FPS_CAP with KYTY_FLIP_WHEN_READY)
 	vk::Result result;
 	// (PresentStage: the queue's lock, then the call.)
 	std::optional<PresentStage> stage(std::in_place, "the present queue's lock");
