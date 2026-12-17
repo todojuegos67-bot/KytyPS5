@@ -886,8 +886,12 @@ static void VulkanInitSubgroupSizeControl(vk::PhysicalDevice physical_device,
 	if (!graphics.amd_explicit_vertex_barycentrics) features &= ~Translate::TranslatorFeatureAmdBarycentrics;
 	// The pixel interlock only where its extension is enabled (PixelInterlockExtension).
 	features &= PixelInterlockFeatureMask(graphics);
+	// (amd-negro / amd-piel; traido de todojuegos67-bot/kytyps5, GPL-2) Saturate / clamp as NClamp (NaN -> 0, GCN's DX10
+	// clamp) on AMD GPUs and required there (a store made without it offers a precompile; until then those pipelines are
+	// compiled at first use). Never on NVIDIA or Intel: their device features do not have it. KYTY_SATURATE_NAN0=0 off.
+	if (!amd) features &= ~Translate::TranslatorFeatureSaturateNanZero;
 	const uint32_t amd_required =
-	    Translate::TranslatorFeatureTableSlotsAtUse |
+	    Translate::TranslatorFeatureTableSlotsAtUse | Translate::TranslatorFeatureSaturateNanZero |
 	    (graphics.amd_explicit_vertex_barycentrics ? Translate::TranslatorFeatureAmdBarycentrics : 0u);
 	if (device_properties.vendorID != 0x10deu) {
 		Translate::SetTranslatorDeviceFeatures(features & ~Translate::TranslatorFeatureCooperativeHalves,

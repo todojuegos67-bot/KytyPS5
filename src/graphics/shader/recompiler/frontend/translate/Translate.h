@@ -106,10 +106,16 @@ constexpr uint32_t TranslatorFeatureAmdBarycentrics = 256u;
 // pixel interlock and storage reads without a format, and not on AMD's Windows driver unless forced (TranslatorDeviceFeatures;
 // PixelInterlockExtension: characters' faces came out wrong with it there, issue #355).
 constexpr uint32_t TranslatorFeaturePixelInterlock = 512u;
+// (amd-negro / amd-piel; traido de todojuegos67-bot/kytyps5, GPL-2) The clamp output modifier / saturate (FPSaturate32)
+// as GLSL NClamp(x, 0, 1): a NaN gives 0, as the guest GPU's DX10 clamp does. FClamp(NaN) is undefined in SPIR-V and
+// AMD's driver propagates it (black head/skin on an RX 9060 XT). Same result as FClamp for every non-NaN value. Only on
+// AMD GPUs, where it is required (TranslatorDeviceFeatures); NVIDIA and Intel never use it. KYTY_SATURATE_NAN0=0/1.
+constexpr uint32_t TranslatorFeatureSaturateNanZero = 1024u;
 constexpr uint32_t TranslatorFeatures = TranslatorFeatureCooperativeHalves | TranslatorFeatureTableSlotsAtUse |
                                         TranslatorFeatureNativeFloatMinMax | TranslatorFeatureExecSelects |
                                         TranslatorFeaturePixelQuadReads | TranslatorFeatureUnfusedMad |
-                                        TranslatorFeatureAmdBarycentrics | TranslatorFeaturePixelInterlock
+                                        TranslatorFeatureAmdBarycentrics | TranslatorFeaturePixelInterlock |
+                                        TranslatorFeatureSaturateNanZero
 #if defined(KYTY_STEAM_DECK)
                                         | TranslatorFeatureBdaGroupWalks
 #endif

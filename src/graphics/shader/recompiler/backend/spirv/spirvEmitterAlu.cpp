@@ -379,7 +379,8 @@ bool EmitValueAlu(ValueEmitContext& ctx, const IR::Inst& inst) {
 			ctx.Define(inst, EmitFNegateValue(state, ctx.Arg(inst, 0)));
 			return true;
 		case IR::ValueOpcode::FPSaturate32:
-			ctx.Define(inst, EmitExt(state, TypeF32(state), GlslFClamp,
+			// (amd-negro) NClamp on AMD: NaN -> 0 as the guest; FClamp elsewhere (identical SPIR-V on NVIDIA).
+			ctx.Define(inst, EmitExt(state, TypeF32(state), state.program.saturate_nan_zero ? GlslNClamp : GlslFClamp,
 			                         {ctx.Arg(inst, 0), ConstantF32(state, 0),
 			                          ConstantF32(state, 0x3f800000u)}));
 			return true;

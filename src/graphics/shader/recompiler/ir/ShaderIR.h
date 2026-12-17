@@ -878,6 +878,8 @@ struct Program: ResourcePlan {
 	bool                          table_slots_at_use = false;
 	// Float min/max as host instructions (Frontend::TranslatorFeatureNativeFloatMinMax).
 	bool                          native_float_min_max = false;
+	// Saturate as NClamp, NaN -> 0 (Frontend::TranslatorFeatureSaturateNanZero; amd-negro).
+	bool                          saturate_nan_zero = false;
 	// Address loads from one base share a page walk (Frontend::TranslatorFeatureBdaGroupWalks).
 	bool                          bda_group_walks = false;
 	// Pixel shaders' DPP quad_perm moves read by quad operations (Frontend::TranslatorFeaturePixelQuadReads).
