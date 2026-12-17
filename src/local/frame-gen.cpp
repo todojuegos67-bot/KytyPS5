@@ -4390,6 +4390,36 @@ void RecordPrepare(GraphicContext& graphics, vk::CommandBuffer command, const Fr
 	if (g_fsr_discontinuity.exchange(false, std::memory_order_relaxed) || (usable && inputs->cut)) s.reset = true;
 	// (fork-weave-negro) the first frame with inputs after frames without them: a new history (as DLSS-G above).
 	if (usable && s.run_with == 1) s.reset = true;
+	// (17/12, el usuario: parpadeos con el weave y la FG) Un fotograma real que llega con un pico (el weave esperando a un
+	// hilo, una pagina...) tiene un movimiento enorme respecto al anterior: FSR inventaba el intermedio con datos que no
+	// encajan y se veia un parpadeo. Con un pico (mas de 2x la media y +12 ms) la FG empieza historia nueva en ese fotograma
+	// (reset, como en un corte de camara) en vez de interpolar. KYTY_FG_SPIKE_RESET=0: como antes.
+	{
+		static const bool spike_on = [] {
+			const char* v = std::getenv("KYTY_FG_SPIKE_RESET");
+			return v == nullptr || std::strcmp(v, "0") != 0;
+		}();
+		static std::chrono::steady_clock::time_point last_real {};
+		static double                                avg_ms = 0.0;
+		static uint32_t                              spikes = 0;
+		static std::chrono::steady_clock::time_point last_log {};
+		const auto                                   t      = std::chrono::steady_clock::now();
+		if (usable && last_real.time_since_epoch().count() != 0) {
+			const double dt = std::chrono::duration<double, std::milli>(t - last_real).count();
+			if (spike_on && avg_ms > 0.0 && dt > avg_ms * 2.0 && dt > avg_ms + 12.0 && dt < 1000.0) {
+				s.reset = true;
+				spikes++;
+			} else if (dt < 1000.0) {
+				avg_ms = avg_ms == 0.0 ? dt : avg_ms * 0.9 + dt * 0.1;
+			}
+		}
+		last_real = usable ? t : std::chrono::steady_clock::time_point {};
+		if (spike_on && t - last_log > std::chrono::seconds(10)) {
+			if (spikes != 0) std::printf("[fg-pico] %u fotogramas reales con pico en 10 s: FG sin interpolar ese (reset), media %.1f ms\n", spikes, avg_ms);
+			spikes   = 0;
+			last_log = t;
+		}
+	}
 	const auto now   = std::chrono::steady_clock::now();
 	const float delta = s.last_frame.time_since_epoch().count() == 0
 	                        ? 16.7f
