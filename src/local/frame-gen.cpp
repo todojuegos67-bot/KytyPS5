@@ -738,11 +738,12 @@ bool FsrLoadRuntime() {
 		HMODULE    module  = nullptr;
 		// (Traído de kytyps5) x3 / x4 / dynamic: only the patched FidelityFX SDK 1.1.4 DLL makes more than one frame. It
 		// is ours (tools/local/fsr3-mfg), not signed by AMD: loaded only when those modes are asked for.
-		if (FsrMfgInit()) {
+		// (Our launcher's AMD modes, KYTY_FSR3_FG=1, x2 too: the release ships that DLL in place of AMD's.)
+		if (FsrMfgInit() || FsrEnvInt("KYTY_FSR3_FG") == 1) {
 			for (const wchar_t* name: {L"amd_fidelityfx_vk.dll", L"fsr3\\amd_fidelityfx_vk.dll"}) {
 				if (module == nullptr && present(name)) module = LoadLibraryW((folder / name).c_str());
 			}
-			if (module != nullptr) std::printf("[fsr3-mfg] amd_fidelityfx_vk.dll parcheada cargada (x3/x4/dinamico)\n");
+			if (module != nullptr) std::printf("[fsr3-mfg] amd_fidelityfx_vk.dll parcheada cargada (la de nuestro port)\n");
 			else std::printf("[fsr3-mfg] falta amd_fidelityfx_vk.dll (la parcheada) junto al exe: FSR x2 de AMD\n");
 		}
 		if (module == nullptr && present(L"amd_fidelityfx_loader_vk.dll")) {
