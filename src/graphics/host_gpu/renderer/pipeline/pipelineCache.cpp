@@ -1499,7 +1499,7 @@ static uint32_t PeekGpuDwordWeave(uint64_t /*address*/) {
 	return 0;
 }
 // Empalme (2h, hilo GPU): las lecturas de la parcela dan los mismos bytes ahora.
-bool WeaveProgramReadsStill(const Libs::Graphics::WeaveProgram::ReadLog& reads) {
+bool WeaveProgramReadsStillImpl(const Libs::Graphics::WeaveProgram::ReadLog& reads) {
 	return reads.Still([](uint64_t address, void* data, uint64_t size) {
 		return Libs::LibKernel::Memory::TryReadGpuCleanBacking(address, data, size);
 	});
@@ -9422,4 +9422,12 @@ void ZeroCompileReport(const char* when) {
 	std::fflush(stderr);
 }
 
+} // namespace Libs::Graphics
+
+// El empalme (weaveTurn.cpp) llama a Libs::Graphics::WeaveProgramReadsStill; la implementacion vive en el
+// espacio anonimo de arriba, junto a sus ayudantes. Este puente le da el nombre que declara pipelineCache.h.
+namespace Libs::Graphics {
+bool WeaveProgramReadsStill(const WeaveProgram::ReadLog& reads) {
+	return WeaveProgramReadsStillImpl(reads);
+}
 } // namespace Libs::Graphics
