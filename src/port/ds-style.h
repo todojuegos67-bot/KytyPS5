@@ -129,12 +129,12 @@ inline float Title(ImDrawList* dl, ImFont* f, float size, ImVec2 at, const char*
 // Small caps: the text in capitals, the first letter of each word at full size, the rest at 78 %, muted gold.
 inline float SmallCaps(ImDrawList* dl, ImFont* f, float size, ImVec2 at, const char* t, ImU32 col, float tracking_em = 0.12f) {
 	const std::string up    = Upper(t);
-	const float       small = std::round(size * 0.78f), tr = std::round(size * tracking_em);
+	const float       small_sz = std::round(size * 0.78f), tr = std::round(size * tracking_em);
 	float             x     = std::round(at.x);
 	bool              first = true;
 	for (const char* p = up.c_str(); *p;) {
 		const int   k  = CharLen(static_cast<unsigned char>(*p));
-		const float sz = first ? size : small;
+		const float sz = first ? size : small_sz;
 		dl->AddText(f, sz, {x, std::round(at.y + (size - sz) * 0.82f)}, col, p, p + k);
 		x += f->CalcTextSizeA(sz, FLT_MAX, 0.0f, p, p + k).x + tr;
 		first = *p == ' ';
