@@ -149,18 +149,28 @@ inline void Presented() {
 	if (ms > 17.0) over17++;
 	if (ms > 25.0) over25++;
 	if (now - second >= std::chrono::seconds(1)) {
-		std::printf("[fps] %u frames: mean %.1f ms, max %.1f, over 17 ms: %u, over 25 ms: %u\n", frames, sum_ms / frames, max_ms,
-		            over17, over25);
 		// (Traído de kytyps5) [fps-juego]: only the game's own flips (guest flips: swapchain.cpp takes each one, FrameGen::
-		// TakeScene), not repeated presents nor generated frames: whether [fps] is real frames.
+		// TakeScene), not repeated presents nor generated frames.
+		// (fork-weave-port, 12-17) [fps] counts the game's REAL frames too (the guest flips; the HUD / F8 reads its mean):
+		// the presents went on the end of the line, so a repeated present or a generated frame never shows as fps.
 		static uint64_t flips_before = Libs::Graphics::FrameGen::GuestFlips();
 		const uint64_t  flips_now    = Libs::Graphics::FrameGen::GuestFlips();
 		const uint64_t  flips        = flips_now - flips_before;
 		flips_before                 = flips_now;
 		const double    secs         = std::chrono::duration<double>(now - second).count();
+		const double    flip_max_ms  = Libs::Graphics::FrameGen::TakeGuestFlipMaxNs() / 1e6;
+		const double    flip_mean_ms = flips != 0 ? secs * 1000.0 / static_cast<double>(flips) : 0.0;
+		if (flips != 0) {
+			std::printf("[fps] %llu frames: mean %.1f ms, max %.1f, over 17 ms: %u, over 25 ms: %u | reales del juego; "
+			            "presentaciones %u\n",
+			            static_cast<unsigned long long>(flips), flip_mean_ms, flip_max_ms, over17, over25, frames);
+		} else {
+			std::printf("[fps] %u frames: mean %.1f ms, max %.1f, over 17 ms: %u, over 25 ms: %u | presentaciones (sin flips del "
+			            "juego)\n",
+			            frames, sum_ms / frames, max_ms, over17, over25);
+		}
 		std::printf("[fps-juego] %llu flips del juego (%.1f/s): media %.2f ms, max %.2f ms entre flips | presentaciones: %u\n",
-		            static_cast<unsigned long long>(flips), flips / secs, flips != 0 ? secs * 1000.0 / flips : 0.0,
-		            Libs::Graphics::FrameGen::TakeGuestFlipMaxNs() / 1e6, frames);
+		            static_cast<unsigned long long>(flips), flips / secs, flip_mean_ms, flip_max_ms, frames);
 		std::fflush(stdout);
 		second = now;
 		frames = over17 = over25 = 0;

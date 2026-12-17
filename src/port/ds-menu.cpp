@@ -9194,7 +9194,13 @@ void Sample(LogState& L,
 	std::scoped_lock lock(g_mutex);
 	g_rows     = std::move(rows);
 	// (ds-pc-port42) The shown rate big, and with frame generation the real one beside it (the same [fsr3] / [dlssg] line).
-	g_fps_text = shown > 0 ? (fg_on && f.fg_real > 0 && f.fg_shown > 0 ? Fmt(I18n::T("FPS %.0f  (real %.0f)"), shown, f.fg_real) : Fmt("FPS %.0f", shown)) : std::string();
+	// (fork-weave-port, 12-17) The REAL rate big ([fps] counts the game's flips); with frame generation "reales xN = mostrados".
+	{
+		const double real = fg_on && f.fg_real > 0 ? f.fg_real : f.fps;
+		const int    mult = f.fg_mult > 0 ? f.fg_mult : (f.fg_real > 0 && f.fg_shown > 0 ? static_cast<int>(std::lround(f.fg_shown / f.fg_real)) : 0);
+		g_fps_text = shown > 0 ? (fg_on && f.fg_shown > 0 && mult > 1 ? Fmt(I18n::T("FPS %.0f reales x%d = %.0f"), real, mult, f.fg_shown)
+		                                                          : Fmt("FPS %.0f", real)) : std::string();
+	}
 	g_fps_color = fg_on ? (fg_nv ? kGreen : kRed) : kWhite;
 	g_ft = std::move(ft), g_ft_max = std::move(ftm);
 }
