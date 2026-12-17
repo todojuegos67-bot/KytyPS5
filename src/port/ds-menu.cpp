@@ -9020,7 +9020,7 @@ void Sample(LogState& L,
 		std::ifstream in(std::filesystem::u8path(log_env), std::ios::binary);
 		in.seekg(0, std::ios::end);
 		len  = static_cast<uint64_t>(in.tellg());
-		take = std::min<uint64_t>(len, 65536);
+		take = std::min<uint64_t>(len, 524288); // (17/12) 512 KiB: con mucho texto en el log (Table:, audio) 64 KiB a veces no llegaba a la ultima linea [fps] y el F8 se quedaba sin FPS
 		text.resize(take);
 		in.seekg(static_cast<std::streamoff>(len - take));
 		in.read(text.data(), static_cast<std::streamsize>(take));
@@ -9261,8 +9261,16 @@ void Sample(LogState& L,
 		const int    mult = f.fg_mult > 0 ? f.fg_mult : (f.fg_real > 0 && f.fg_shown > 0 ? static_cast<int>(std::lround(f.fg_shown / f.fg_real)) : 0);
 		// (17/12, el usuario) Con FG: a la izquierda los reales en verde ("FPS 40 reales x2") y a la derecha los totales.
 		const bool fg_tot = shown > 0 && fg_on && f.fg_shown > 0 && mult > 1;
-		g_fps_text  = shown > 0 ? (fg_tot ? Fmt(I18n::T("FPS %.0f reales x%d"), real, mult) : Fmt("FPS %.0f", real)) : std::string();
-		g_fps_total = fg_tot ? Fmt(I18n::T("%.0f total"), f.fg_shown) : std::string();
+		std::string t  = shown > 0 ? (fg_tot ? Fmt(I18n::T("FPS %.0f reales x%d"), real, mult) : Fmt("FPS %.0f", real)) : std::string();
+		std::string tt = fg_tot ? Fmt(I18n::T("%.0f total"), f.fg_shown) : std::string();
+		// (17/12, el usuario: los FPS desaparecen y aparecen) Si una lectura no encuentra el dato, se mantiene el ultimo
+		// bueno hasta 4 s (antes el panel parpadeaba entre el valor y nada).
+		static auto last_ok = std::chrono::steady_clock::time_point {}, last_tot = std::chrono::steady_clock::time_point {};
+		const auto  now     = std::chrono::steady_clock::now();
+		if (!t.empty()) g_fps_text = t, last_ok = now;
+		else if (now - last_ok > std::chrono::seconds(4)) g_fps_text.clear();
+		if (!tt.empty()) g_fps_total = tt, last_tot = now;
+		else if (now - last_tot > std::chrono::seconds(4) || !fg_on) g_fps_total.clear();
 	}
 	g_fps_color = !g_fps_total.empty() ? kGreen : (fg_on ? (fg_nv ? kGreen : kRed) : kWhite);
 	g_ft = std::move(ft), g_ft_max = std::move(ftm);
