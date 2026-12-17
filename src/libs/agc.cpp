@@ -30,6 +30,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include "local/perfil-juego.h" // (KYTY_PERFIL_JUEGO)
 #include <mutex>
 #include <vector>
 
@@ -1568,6 +1569,7 @@ int KYTY_SYSV_ABI AgcSuspendPoint() {
 	PRINT_NAME();
 
 	EXIT_IF(g_renderer == nullptr);
+	PerfilJuego::FrameThread(); // (KYTY_PERFIL_JUEGO: registra el hilo que llama; una carga si apagado)
 	g_renderer->GetGpu().Done();
 
 	return OK;
@@ -4209,6 +4211,7 @@ static TessellationDriverState g_tessellation_driver_state {};
 static void submit_dcb(uint32_t* dcb, uint32_t size_in_dwords) {
 	GraphicsDbgDumpDcb("d", size_in_dwords, dcb);
 	EXIT_IF(g_renderer == nullptr);
+	PerfilJuego::OnSubmit(); // (KYTY_PERFIL_JUEGO: el primer envio tras el flip marca el hilo del fotograma; una carga si apagado)
 	g_renderer->GetGpu().Submit(std::span {dcb, size_in_dwords}, {});
 }
 
