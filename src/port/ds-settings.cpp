@@ -2378,6 +2378,19 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 			env.Set("KYTY_FLIP_WHEN_READY", "1");
 		}
 	}
+	// (fork) Traído de todojuegos67-bot/kytyps5 (GPL-2). El fork no lee nuestras variables de VRR ni de presupuesto de
+	// VRAM; aquí se pasan a las suyas: G-Sync/FreeSync -> KYTY_VRR=1 (videoOut del fork: cada frame se presenta al
+	// acabar, como mucho uno por refresco); KYTY_VRAM_TOPE_MIB / KYTY_VRAM_BUDGET_MB (8 GB, equipo modesto, extra=)
+	// -> KYTY_GC_BUDGET_CAP_MB (el tope del recolector de texturas del fork). Sin ellas, nada cambia.
+	env.Set("KYTY_VRR", s.gsync ? "1" : "");
+	if (s.extra.find("KYTY_GC_BUDGET_CAP_MB=") == std::string::npos) {
+		uint64_t cap_mb = 0;
+		for (const char* key: {"KYTY_VRAM_TOPE_MIB", "KYTY_VRAM_BUDGET_MB"}) {
+			const uint64_t v = std::strtoull(env.Get(key).c_str(), nullptr, 10);
+			if (v > 0) cap_mb = cap_mb == 0 ? v : std::min(cap_mb, v);
+		}
+		env.Set("KYTY_GC_BUDGET_CAP_MB", cap_mb > 0 ? std::to_string(cap_mb) : "");
+	}
 	// (10-23) Controls: keyboard and mouse, the pad's remap. (10-25) A little less sensitivity in 30x2 / 45x2.
 	env.Set("KYTY_PAD_MAP", s.pad_map);
 	env.Set("KYTY_PAD_DEADZONE", s.pad_deadzone.empty() || s.pad_deadzone == "auto" ? "" : s.pad_deadzone);

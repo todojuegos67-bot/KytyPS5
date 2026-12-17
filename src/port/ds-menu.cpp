@@ -3892,7 +3892,10 @@ void Draw(float width, float height) {
 					const bool      live_ok = !l.pure_game;
 					// (10-28) Turning a launched pass off is live (PortLive::rt_off); on, or another level, needs a restart.
 					const auto changed_not_live = [&](bool changed, int bit) { return changed && !(live_ok && (LiveRtOff(l, s) & bit) != 0); };
-					ImGui::BeginDisabled(s.pure_game);
+					// (fork) Traído de todojuegos67-bot/kytyps5 (GPL-2): estos efectos son de nuestro render (local/rt-*, godrays, smoke), que el fork no
+					// trae: la fila se ve en gris y no hace nada, para que no engañe.
+					ImGui::TextColored(kWarn, "%s", I18n::T("No disponible en esta versión (render del fork)."));
+					ImGui::BeginDisabled(true);
 					if (ChoiceRow("Reflejos RT", changed_not_live(l.rt_ss_refl != s.rt_ss_refl, 1),
 					              kRtReflLevels, kRtReflLevelCount, s.rt_ss_refl,
 					              "Reflejos trazados por rayos guiados por los del propio juego: solo donde el juego refleja y con su intensidad, más nítidos (agua como espejo). Donde el rayo no encuentra nada queda el reflejo del juego. Solo con DLSS, XeSS o FSR. Bajo ~0,6 ms, Medio ~1 ms, Alto ~2 ms, Ultra ~3 ms (rayos a resolución completa y más fuertes). Híbrido: Alto + rayos por hardware (RT real) solo donde el rayo de pantalla no encuentra nada. Necesita GPU con RT. Beta. Apagarlo es inmediato."))
@@ -3914,9 +3917,11 @@ void Draw(float width, float height) {
 					// (ds-pc-port9) No Sombras RT in the port.
 					ImGui::EndDisabled();
 					// (rtq2) No "RT por hardware (experimental)" / Reflejos (RT real) / Sombras sol (RT real): retired.
+					ImGui::BeginDisabled(true); // (fork) sin efectos añadidos que apagar
 					if (CheckRow("Juego original (sin efectos añadidos)", s.pure_game != l.pure_game, s.pure_game,
 					             "Apaga todos los efectos visuales que añade el emulador (ray tracing, luz volumétrica, humo, SSGI, reflejos RT). Se ve el juego tal cual. Rendimiento, reescalador, DLSS 5, frame generation y latencia no cambian."))
 						live_changed = true;
+					ImGui::EndDisabled();
 					break;
 				}
 				case 5: { // Pantalla y otros
@@ -5219,7 +5224,9 @@ void LauncherGameSettings(Settings& s) {
 
 void LauncherRayTracing(Settings& s) {
 	BoxBegin("Ray tracing");
-	ImGui::BeginDisabled(s.pure_game);
+	// (fork) Traído de todojuegos67-bot/kytyps5 (GPL-2): estos efectos son de nuestro render (local/rt-*, godrays, smoke), que el fork no
+	// trae: las filas se ven en gris y no hacen nada.
+	ImGui::BeginDisabled(true);
 	const float fx = 154, fw = 252;
 	LRow("Reflejos RT", kRtReflLevelCount, kRtReflLevels, s.rt_ss_refl, [](const Choice& c) { return c.id; }, [](const Choice& c) { return c.label; },
 	     "Reflejos trazados por rayos guiados por los del propio juego: solo donde el juego refleja y con su intensidad, más nítidos (agua como espejo). Donde el rayo no encuentra nada queda el reflejo del juego. Solo con DLSS, XeSS o FSR. Bajo ~0,6 ms, Medio ~1 ms, Alto ~2 ms, Ultra ~3 ms (rayos a resolución completa y más fuertes). Híbrido: Alto + rayos por hardware (RT real) solo donde el rayo de pantalla no encuentra nada. Necesita GPU con RT. Beta.",
@@ -5238,10 +5245,10 @@ void LauncherRayTracing(Settings& s) {
 	LRow("Humo y partículas", kSmokeLevelCount, kSmokeLevels, s.smoke, [](const Choice& c) { return c.id; }, [](const Choice& c) { return c.label; },
 	     "Humo y partículas más realistas sobre las del propio juego: Suave = el humo, la niebla de partículas y las chispas ya no cortan en línea dura donde tocan suelo y paredes (se funden en ~35 cm). Solo con DLSS, XeSS o FSR. ~0,3 ms.",
 	     fx, fw);
-	ImGui::EndDisabled();
 	// (rtq2) No "RT por hardware (experimental)" rows: retired.
 	LCheckRow("Juego original (sin efectos añadidos)", s.pure_game,
 	          "Apaga todos los efectos visuales que añade el emulador (ray tracing, luz volumétrica, humo, SSGI, reflejos RT). Se ve el juego tal cual. Rendimiento, reescalador, DLSS 5, frame generation y latencia no cambian.");
+	ImGui::EndDisabled();
 	BoxEnd();
 }
 
