@@ -100,6 +100,13 @@ const std::string& ExtraLines() {
 			if (SkipLogos()) add("cp11_debug_skipSplashScreens=true");
 		}
 		if (value != nullptr) add(value);
+		// (17/12, el usuario: "Sombras de antorchas: No" y salian) Como su fork: KYTY_GAME_CONVARS_EXTRA despues del de lanzador
+		// (Ajustes del juego gs_*, IBL, teselado, Sombras mejoradas...). Este fork no lo leia: todos esos ajustes se ignoraban.
+		if (const char* extra = std::getenv("KYTY_GAME_CONVARS_EXTRA"); extra != nullptr && *extra != '\0') {
+			add(extra);
+			std::printf("Game convars: KYTY_GAME_CONVARS_EXTRA=%s (after the launcher's)\n", extra);
+			std::fflush(stdout);
+		}
 		if (Cam().raised) add("cp11_Setting_CameraSpeed=" + std::to_string(Cam().speed)); // (teclado y ratón)
 		std::string out;
 		for (const auto& [name, entry]: entries) out += "+" + entry + "\n";
