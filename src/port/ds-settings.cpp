@@ -1532,7 +1532,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		sets.emplace_back("KYTY_LOWLAT_QUEUE", s.antilag_dlssg == "ultra" ? "1" : "2");
 	}
 	// (Traído de kytyps5, GPL-2) Reflex propio: NVIDIA sin DLSS-G (con DLSS el propio no se activa: anti-lag.cpp).
-	if (pc.nvidia && !dlss_fg && (s.reflex == "on" || s.reflex == "boost")) sets.emplace_back("KYTY_REFLEX", s.reflex);
+	if (pc.nvidia && !dlss_fg && s.framegen.rfind("amd", 0) != 0 && (s.reflex == "on" || s.reflex == "boost")) // (17/12) con la FG de AMD manda su Anti-Lag sets.emplace_back("KYTY_REFLEX", s.reflex);
 	if (own_al) {
 		sets.emplace_back("KYTY_LOWLAT", "1");
 		sets.emplace_back("KYTY_LOWLAT_QUEUE", al == "ultra" ? "1" : "2");
