@@ -1828,8 +1828,8 @@ void InvalidateMemoryForWrite(uint64_t vaddr, uint64_t size) {
 	(void)GetGpuResources().InvalidateMemoryForWrite(vaddr, size);
 }
 
-void PrepareHostOverwrite(uint64_t vaddr, uint64_t size) {
-	if (size == 0 || UINT64_MAX - vaddr < size || g_gpu_resources == nullptr) return;
+bool PrepareHostOverwrite(uint64_t vaddr, uint64_t size) {
+	if (size == 0 || UINT64_MAX - vaddr < size || g_gpu_resources == nullptr) return false;
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	// From the first page a store would fault on to the end of the last one, of those the trackers protect: by the
 	// pages' state. (A VirtualQuery walk cost more than the reads at start-up - the kernel scans a region's page table to
@@ -1840,7 +1840,9 @@ void PrepareHostOverwrite(uint64_t vaddr, uint64_t size) {
 		first = std::max(first, vaddr);
 		end   = std::min(end, vaddr + size);
 		(void)g_gpu_resources->InvalidateMemoryForWrite(first, end - first);
+		return true;
 	}
+	return false;
 #elif defined(__linux__)
 	// Linux the same, with KYTY_LINUX_COALESCE_MPROTECT (on unless 0): the tracked span made writable in one go, its
 	// pages' protection changes coalesced (ProtectMappedUnlocked), instead of a fault for each page the store reaches.
@@ -1854,9 +1856,25 @@ void PrepareHostOverwrite(uint64_t vaddr, uint64_t size) {
 			first = std::max(first, vaddr);
 			end   = std::min(end, vaddr + size);
 			(void)g_gpu_resources->InvalidateMemoryForWrite(first, end - first);
+			return true;
 		}
 	}
+	return false;
+#else
+	return false;
 #endif
+}
+
+void FinishHostOverwrite(uint64_t vaddr, uint64_t size, bool prepared) {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_HOST_WRITE_REFRESH");
+		return value == nullptr || value[0] != '0';
+	}();
+	if (!enabled || size == 0 || UINT64_MAX - vaddr < size || g_gpu_resources == nullptr) return;
+	if (!prepared && size < 256u * 1024u) return;
+	// Buffers too, not only images: the GPU-decoded archstone videos read their bitstream (streamed in by file reads)
+	// as a storage buffer, and a stale copy of it decoded as garbage until the next key frame.
+	(void)TryPrepareHostOverwrite(vaddr, size); // (the bytes there are the new ones: GPU copies are dropped, not read back)
 }
 
 bool TryPrepareHostWrite(uint64_t vaddr, uint64_t size) {

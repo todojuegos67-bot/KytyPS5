@@ -1,4 +1,6 @@
 #include "graphics/presentation/videoOut.h" // (Traído de todojuegos67-bot/kytyps5, GPL-2) películas, cinemáticas, mundo, mando
+#include <chrono>
+#include "kernel/memory.h"
 #include "common/archive.h"
 #include "common/common.h"
 #include "common/logging/log.h"
@@ -502,6 +504,10 @@ public:
 		queue.push_back(std::move(value));
 		available.notify_all();
 	}
+	size_t Size() {
+		std::lock_guard lock(mutex);
+		return queue.size();
+	}
 	std::optional<T> TryPop() {
 		std::lock_guard lock(mutex);
 		if (queue.empty()) {
@@ -809,8 +815,23 @@ public:
 				return AVPLAYER_ERROR_OPERATION_FAILED;
 			}
 			if (!OpenCodecs()) {
+				std::printf("AvPlayer: codecs failed to open (video stream %d, audio stream %d)\n",
+				            video_id ? *video_id : -1, audio_id ? *audio_id : -1);
 				ResetNoLock(true);
 				return AVPLAYER_ERROR_OPERATION_FAILED;
+			}
+			// (In the run log: a movie whose audio stream was refused plays silent.)
+			if (fmt != nullptr) {
+				std::string streams;
+				for (uint32_t i = 0; i < fmt->nb_streams; i++) {
+					const auto* par = fmt->streams[i]->codecpar;
+					char item[64];
+					const bool used = (video_id && *video_id == static_cast<int>(i)) || (audio_id && *audio_id == static_cast<int>(i));
+					std::snprintf(item, sizeof(item), " %u:%s%s", i, avcodec_get_name(par->codec_id), used ? "*" : "");
+					streams += item;
+				}
+				std::printf("AvPlayer: opened source type %u, streams%s (* = used)\n", static_cast<uint32_t>(source_type),
+				            streams.c_str());
 			}
 			if (!AllocateBuffers()) {
 				ResetNoLock(true);
@@ -955,7 +976,32 @@ public:
 			return now == 0 || candidate.info.time_stamp <= now;
 		});
 		if (!frame) {
+			// (Diagnosis of the archstone menu's garbled preview: how long the game asked for frames in vain.)
+			const auto now_wait = std::chrono::steady_clock::now();
+			if (!waiting_since) waiting_since = now_wait;
+			const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(now_wait - *waiting_since).count();
+			if (waited >= 100 && !wait_logged) {
+				wait_logged = true;
+				std::printf("AVPLAYER_WAIT %p no video frame for %lld ms (delivered=%llu queued=%zu free_buffers=%zu)\n",
+				            static_cast<void*>(this), static_cast<long long>(waited),
+				            static_cast<unsigned long long>(delivered_frames), video_frames.Size(), video_buffers.Size());
+				std::fflush(stdout);
+			}
 			return false;
+		}
+		if (waiting_since) {
+			const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+			                                                                          *waiting_since).count();
+			if (wait_logged)
+				std::printf("AVPLAYER_RESUME %p after %lld ms (frame %llu, data=%p)\n", static_cast<void*>(this),
+				            static_cast<long long>(waited), static_cast<unsigned long long>(delivered_frames),
+				            frame->info.data);
+			waiting_since.reset();
+			wait_logged = false;
+		}
+		if (delivered_frames++ == 0) {
+			std::printf("AVPLAYER_FIRST %p frame data=%p\n", static_cast<void*>(this), frame->info.data);
+			std::fflush(stdout);
 		}
 		if (current_video) {
 			retired_video.push_back(std::move(current_video->buffer));
@@ -1075,11 +1121,14 @@ private:
 			return true;
 		}
 		if (!codec_is_supported_for_source(source_type, t, s->codecpar->codec_id)) {
+			std::printf("AvPlayer: stream %d (%s) refused for source type %u\n", id, avcodec_get_name(s->codecpar->codec_id),
+			            static_cast<uint32_t>(source_type));
 			LOGF("\t unsupported codec for source type: stream=%d codec=%d source=%u\n", id,
 			     static_cast<int>(s->codecpar->codec_id), static_cast<uint32_t>(source_type));
 			return false;
 		}
 		if (avcodec_find_decoder(s->codecpar->codec_id) == nullptr) {
+			std::printf("AvPlayer: no decoder for stream %d (%s)\n", id, avcodec_get_name(s->codecpar->codec_id));
 			LOGF("\t decoder not found: stream=%d codec=%d\n", id,
 			     static_cast<int>(s->codecpar->codec_id));
 			return false;
@@ -1522,6 +1571,12 @@ private:
 			return false;
 		}
 		auto* dst = buffer->Get();
+		// Over guest memory the GPU may read as a texture: prepared, and the images over it refreshed after.
+		const bool prepared = Libs::LibKernel::Memory::PrepareHostOverwrite(reinterpret_cast<uint64_t>(dst), size);
+		struct Refresh {
+			uint64_t at, size; bool prepared;
+			~Refresh() { Libs::LibKernel::Memory::FinishHostOverwrite(at, size, prepared); }
+		} refresh {reinterpret_cast<uint64_t>(dst), static_cast<uint64_t>(size), prepared};
 		std::memset(dst, 0, static_cast<size_t>(size));
 		for (int y = 0; y < src->height; y++) {
 			std::memcpy(dst + y * pitch, nv12->data[0] + y * nv12->linesize[0], src->width);
@@ -1613,6 +1668,9 @@ private:
 	AvPlayerMemAllocator                     mem;
 	AvPlayerFileReplacement                  file;
 	int                                      max_video_buffers = 2;
+	std::optional<std::chrono::steady_clock::time_point> waiting_since;
+	bool                                     wait_logged      = false;
+	uint64_t                                 delivered_frames = 0;
 	bool                                     use_vdec2         = false;
 	AvPlayerSourceType                       source_type       = AvPlayerSourceUnknown;
 	std::string                              path;
