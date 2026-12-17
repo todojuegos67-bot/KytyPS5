@@ -10,12 +10,14 @@
 #include "graphics/host_gpu/regionManager.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/texOffload.h"
+#include "graphics/host_gpu/renderer/cache/weaveEpochs.h"
 #include "graphics/host_gpu/renderer/image/blitHelper.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/image/tiler.h"
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <deque>
 #include <functional>
 #include <map>
@@ -263,6 +265,47 @@ private:
 
 	[[nodiscard]] ImageId     InsertImage(const ImageInfo& info);
 	[[nodiscard]] ImageId     GetNullImage(const ImageDesc& desc);
+
+	// ---- wolv-weave-b pieza (d) (KYTY_WEAVE): epocas y registro de imagenes. Adaptado de DevList1454/KytyPS5
+	// (weave-base 7bc1a47b2, TextureCache: ResolutionEpoch, EraseEpoch, StillResolved, StillResolvedExact,
+	// RegistrationLogReaches, OverlapStampsCover, StillResolvedStamped, RefreshAtCommit, RefreshPending, LiveImageId,
+	// TouchSpeculated), GPL-2 (weaveEpochs.h). Kept only when KYTY_WEAVE was on when the cache was made; without it the
+	// epochs are 0 and every proof fails (a weave commit refuses). Wolverine's images have no serial of their own: an
+	// image's serial is its id (slot index and generation, WeaveSerial), which a reuse of the slot changes; a
+	// re-registration moves the epochs. The proofs take the id, not an Image&: the slot is checked first (no read of an
+	// erased image). An image tex-offload holds (offload_state != 0) proves nothing (the weave distrusts it). GPU thread.
+	[[nodiscard]] bool            WeaveEpochsOn() const noexcept { return m_weave_regs != nullptr; }
+	[[nodiscard]] static uint64_t WeaveSerial(ImageId id) noexcept { return std::bit_cast<uint64_t>(id); }
+	[[nodiscard]] uint64_t        ResolutionEpoch() const noexcept { return m_weave_regs ? m_weave_regs->ResolutionEpoch() : 0; }
+	// Moves whenever an image's slot is erased: an id allocated when it was E is still allocated while it is E.
+	[[nodiscard]] uint64_t        EraseEpoch() const noexcept { return m_weave_regs ? m_weave_regs->EraseEpoch() : 0; }
+	// The id `image` is live under now ({} once its slot was erased or reused). `image` must still be readable.
+	[[nodiscard]] ImageId         LiveImageId(const Image& image) const noexcept {
+		const auto* live = m_slot_images.try_get(image.self_id);
+		return live == &image ? image.self_id : ImageId {};
+	}
+	// The image `id` (of `serial`) still registered, and no image registered or unregistered over its pages since `epoch`.
+	[[nodiscard]] bool StillResolved(ImageId id, uint64_t serial, uint64_t epoch) const;
+	// As StillResolved, the pages refined by the registration log's exact ranges (false when the log does not reach back).
+	[[nodiscard]] bool StillResolvedExact(ImageId id, uint64_t serial, uint64_t epoch) const;
+	[[nodiscard]] bool RegistrationLogReaches(uint64_t epoch) const noexcept {
+		return m_weave_regs != nullptr && m_weave_regs->LogReaches(epoch);
+	}
+	// Every registration after `epoch` was stamped into the images over its bytes (then StillResolvedStamped answers as
+	// StillResolvedExact).
+	[[nodiscard]] bool OverlapStampsCover(uint64_t epoch) const noexcept {
+		return m_weave_regs != nullptr && m_weave_regs->OverlapStampsCover(epoch);
+	}
+	[[nodiscard]] bool StillResolvedStamped(ImageId id, uint64_t serial, uint64_t epoch) const;
+	// A weave translation's image GPU work wrote through a buffer since it was found, refreshed at the commit as the
+	// binding refreshes it (RefreshImage); false: not that image any more, or still buffer-modified after.
+	[[nodiscard]] bool RefreshAtCommit(ImageId id, uint64_t serial);
+	// Whether a binding of the image uploads anything first (a GPU buffer write or CPU writes over its bytes).
+	[[nodiscard]] static bool RefreshPending(const Image& image) noexcept {
+		return image.IsBufferModified() || image.IsCpuDirty();
+	}
+	// A weave translation's use of the image, when it is committed.
+	void TouchSpeculated(ImageId id, uint64_t serial);
 	void                      RegisterImage(ImageId id);
 	void                      UnregisterImage(ImageId id);
 	void                      DeleteImage(ImageId id);
@@ -423,6 +466,11 @@ private:
 	TileManager                                       m_tiler;
 	BufferCache&                                      m_buffer_cache;
 	Common::SlotVector<Image>                         m_slot_images;
+	// wolv-weave-b (d): only with KYTY_WEAVE (the constructor). WeaveNoteRegistration: the image's change logged, with
+	// the registered images over its bytes stamped (the image still in the page table).
+	std::unique_ptr<WeaveEpochs::ImageRegistrations> m_weave_regs;
+	void                                             WeaveNoteRegistration(const Image& image, bool insert);
+	[[nodiscard]] const Image*                       WeaveLiveImage(ImageId id, uint64_t serial) const;
 	ImagePageTable                                    m_image_page_table;
 	std::map<std::pair<vk::Format, Prospero::ImageType>, ImageId> m_null_images;
 	Common::LeastRecentlyUsedCache<ImageId, uint64_t> m_lru_cache;

@@ -94,6 +94,31 @@ m_commit_mutex/m_lazy_commit; profiler.h sin TRACY_ENABLE): comparar SIEMPRE con
   native): 0 diferencias. 10 errores metidos cazados. TSan (g++): 0 avisos.
 - Sin probar en la maquina: MirrorBits (la derivacion del byte desde Region) esta replicada en el modelo; revisada 3 veces.
 
+## HECHO: pieza (d) del orden real (epocas y registro de buferes, texturas e imagenes)
+- `src/graphics/host_gpu/renderer/cache/weaveEpochs.h` (nuevo, GPL-2, adaptado de BufferCache m_registration_epoch /
+  m_region_registrations / m_reg_granule_epochs y TextureCache m_resolution_epoch / m_registration_log /
+  m_registration_pages / StampOverlaps / m_erase_epoch del fork 7bc1a47b2), sin dependencias de las caches.
+- BufferCache (Wolverine): RegistrationEpoch, RegionRegistrationEpoch, RegisteredSince (regiones de 4 MiB, cualquier
+  hilo), RegisteredSinceExact (granulos de 16 KiB, hilo GPU), RegisteredBuffer (entrada leida una vez, acquire),
+  GetBufferIfLive, TouchSpeculated. Con KYTY_WEAVE, ChangeRegister guarda las entradas de la tabla de paginas con store
+  release de 8 bytes y luego publica las epocas (regiones, luego la global: el orden del fork). Sin weave: el bucle de la
+  base, epocas 0 y "since" = true (nada se prueba).
+- TextureCache (Wolverine): ResolutionEpoch, EraseEpoch, LiveImageId, StillResolved (paginas de 1 MiB),
+  StillResolvedExact (log de 8192 entradas), RegistrationLogReaches, OverlapStampsCover + StillResolvedStamped (sellos
+  por imagen en un mapa aparte: Image no cambia de disposicion), RefreshAtCommit (RefreshImage bajo m_lock),
+  RefreshPending, TouchSpeculated. ADAPTACION: Wolverine no tiene Image::serial; el serial de una imagen es su ImageId
+  (indice + generacion: el reuso del hueco lo cambia; WeaveSerial) y las pruebas reciben el id, no Image& (el hueco se
+  mira primero: nunca se lee una imagen borrada). Imagen con tex-offload (offload_state != 0): no prueba nada
+  (desconfiada). Ganchos: RegisterImage (tras registrar), UnregisterImage (aun en la tabla), ReleaseImage (EraseEpoch).
+- Simulacion `tools/weave-b/sim-epocas/run.sh` (cabecera real, contra la historia completa): buferes con 4 workers
+  leyendo epoca + entrada + epoca de region mientras el hilo GPU registra/quita (~57 M comprobaciones, ~41 M aceptadas);
+  imagenes con registro, baja, borrado, reuso de hueco y tex-offload (~1,5 M comprobaciones), mas caso dirigido de log
+  recortado. 0 lecturas viejas aceptadas, 0 diferencias. 11 errores metidos cazados (incluido publicar la epoca global
+  antes que las de region). TSan (g++): 0 avisos.
+- No simulado (necesita Vulkan): RefreshAtCommit/TouchSpeculated (RefreshImage/TouchImage de la base bajo m_lock).
+- Pendiente para (f): speculation del fork llama StillResolved(Image&, ...) y RefreshAtCommit(Image&, ...): adaptar
+  esas llamadas a (ImageId, WeaveSerial(id), epoca).
+
 ## PENDIENTE (exacto, en orden)
 2. Scout + speculation: `src/graphics/guest_gpu/scout.{h,cpp}` (1062 l.) y `speculation.{h,cpp}` (3210 l.),
    `local/speculation-state.h`, `speculation-ram-gate.h`. Includes de scout.cpp: graphicsRun.h, pm4.h, pageManager.h,

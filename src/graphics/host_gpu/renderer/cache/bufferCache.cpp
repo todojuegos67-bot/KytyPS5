@@ -2,6 +2,7 @@
 #include "graphics/host_gpu/renderer/cache/bufSingle.h"
 #include "graphics/host_gpu/renderer/drawPipe.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "local/weave.h"
 #include "graphics/host_gpu/renderer/bufCensus.h"
 #include "graphics/host_gpu/ringNative.h"
 #include "common/hostException.h"
@@ -560,6 +561,33 @@ bool BufferCache::PrepareTableRead(uint64_t vaddr, uint64_t size, BufferId id) {
 	return true;
 }
 
+// ---- wolv-weave-b pieza (d) (KYTY_WEAVE). Adaptado de DevList1454/KytyPS5 (weave-base 7bc1a47b2,
+// BufferCache::ChangeRegister: the page-table entries stored one 8-byte release store each, then the registration
+// epochs), GPL-2. Only with m_weave_regs (KYTY_WEAVE).
+void BufferCache::WeaveNoteRegistration(BufferId id, bool insert) {
+	static_assert(sizeof(BufferId) == sizeof(uint64_t) && std::is_trivially_copyable_v<BufferId>);
+	const auto&          buffer = m_slot_buffers[id];
+	PageTable::PageRange pages {};
+	EXIT_IF(!PageTable::TryGetPageRange(buffer.CpuAddress(), buffer.Size(), pages));
+	for (size_t page = pages.first; page < pages.last_exclusive; ++page) {
+		const BufferId entry = insert ? id : BufferId {};
+		__atomic_store_n(reinterpret_cast<uint64_t*>(&m_page_table[page]), std::bit_cast<uint64_t>(entry), __ATOMIC_RELEASE);
+	}
+	(void)m_weave_regs->Note(buffer.CpuAddress(), buffer.Size());
+}
+
+BufferId BufferCache::RegisteredBuffer(uint64_t vaddr, uint64_t size) {
+	if (vaddr == 0 || !GuestRange {vaddr, size}.Valid()) return {};
+	PageTable::PageRange pages {};
+	if (!PageTable::TryGetPageRange(vaddr, size, pages)) return {};
+	const auto* entry = m_page_table.Find(pages.first);
+	if (entry == nullptr) return {};
+	const auto owner = std::bit_cast<BufferId>(__atomic_load_n(reinterpret_cast<const uint64_t*>(entry), __ATOMIC_ACQUIRE));
+	if (!owner) return {};
+	const auto* buffer = m_slot_buffers.try_get(owner);
+	return buffer != nullptr && !buffer->is_deleted && buffer->IsInBounds(vaddr, size) ? owner : BufferId {};
+}
+
 void BufferCache::Register(BufferId id) {
 	ChangeRegister<true>(id);
 }
@@ -575,11 +603,15 @@ void BufferCache::ChangeRegister(BufferId id) {
 	PageTable::PageRange pages {};
 	EXIT_IF(!(GuestRange {buffer.CpuAddress(), buffer.Size()}.Valid()) ||
 	        !PageTable::TryGetPageRange(buffer.CpuAddress(), buffer.Size(), pages));
-	for (size_t page = pages.first; page < pages.last_exclusive; ++page) {
-		if constexpr (insert) {
-			m_page_table[page] = id;
-		} else {
-			m_page_table[page] = {};
+	if (m_weave_regs) [[unlikely]] { // wolv-weave-b (d): the entries, then the epochs
+		WeaveNoteRegistration(id, insert);
+	} else {
+		for (size_t page = pages.first; page < pages.last_exclusive; ++page) {
+			if constexpr (insert) {
+				m_page_table[page] = id;
+			} else {
+				m_page_table[page] = {};
+			}
 		}
 	}
 	const auto size_pages = pages.last_exclusive - pages.first;
@@ -1756,6 +1788,9 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
       m_download_buffer(graphics, scheduler, MemoryUsage::Download, 64 * MiB),
       m_device_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 128 * MiB),
       m_texture_cache(texture_cache) {
+	if (Weave::Enabled()) [[unlikely]] { // wolv-weave-b (d): before any registration
+		m_weave_regs = std::make_unique<WeaveEpochs::BufferRegistrations>();
+	}
 	m_bs_pages = &page_manager; // [buf-single]
 	if (DirtyFilterConfigured()) {
 		m_gpu_modified_ranges.EnableFilter();

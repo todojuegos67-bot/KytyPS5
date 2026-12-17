@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "local/weave.h"
 #include "common/loadCurtain.h"
 #include "graphics/host_gpu/renderer/cache/padIcons.h"
 namespace PadIcons = ::Kyty::Graphics::PadIcons;
@@ -390,6 +391,9 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
       m_tiler(graphics, scheduler, buffer_cache.GetUtilityBuffer(MemoryUsage::Stream)),
       m_buffer_cache(buffer_cache),
       m_readback_linear_images(Config::ReadbackLinearImagesEnabled()) {
+	if (Weave::Enabled()) [[unlikely]] { // wolv-weave-b (d): before any registration
+		m_weave_regs = std::make_unique<WeaveEpochs::ImageRegistrations>();
+	}
 	if (m_graphics.CanReportMemoryUsage()) {
 		constexpr int64_t GiB = 1024ll * 1024 * 1024;
 		const auto        budget =
@@ -516,6 +520,54 @@ ImageId TextureCache::InsertImage(const ImageInfo& info) {
 	return id;
 }
 
+// ---- wolv-weave-b pieza (d) (KYTY_WEAVE). Adaptado de DevList1454/KytyPS5 (weave-base 7bc1a47b2, textureCache.cpp:
+// StampRegistrationPages, StampOverlaps, StillResolved, StillResolvedExact, RefreshAtCommit, TouchSpeculated), GPL-2.
+// Only with m_weave_regs (KYTY_WEAVE). Caller holds m_lock (RegisterImage / UnregisterImage).
+void TextureCache::WeaveNoteRegistration(const Image& image, bool insert) {
+	std::vector<uint64_t> overlapping;
+	for (const auto other: FindImagesInRegion(image.info.data.address, image.info.data.size, false))
+		overlapping.push_back(WeaveSerial(other));
+	const auto own = WeaveSerial(image.self_id);
+	if (std::find(overlapping.begin(), overlapping.end(), own) == overlapping.end()) overlapping.push_back(own);
+	(void)m_weave_regs->Note(image.info.data.address, image.info.data.End(), overlapping);
+	if (!insert) m_weave_regs->Forget(own); // (no proof holds for an unregistered image)
+}
+
+const Image* TextureCache::WeaveLiveImage(ImageId id, uint64_t serial) const {
+	if (m_weave_regs == nullptr || WeaveSerial(id) != serial) return nullptr;
+	const auto* image = m_slot_images.try_get(id);
+	if (image == nullptr || !image->registered || image->offload_state != 0) return nullptr;
+	return image;
+}
+
+bool TextureCache::StillResolved(ImageId id, uint64_t serial, uint64_t epoch) const {
+	const auto* image = WeaveLiveImage(id, serial);
+	return image != nullptr && !m_weave_regs->PagesSince(image->info.data.address, image->info.data.size, epoch);
+}
+
+bool TextureCache::StillResolvedExact(ImageId id, uint64_t serial, uint64_t epoch) const {
+	const auto* image = WeaveLiveImage(id, serial);
+	return image != nullptr && m_weave_regs->NoneSinceExact(image->info.data.address, image->info.data.End(), epoch);
+}
+
+bool TextureCache::StillResolvedStamped(ImageId id, uint64_t serial, uint64_t epoch) const {
+	const auto* image = WeaveLiveImage(id, serial);
+	return image != nullptr && m_weave_regs->OverlapStampsCover(epoch) && !m_weave_regs->StampedSince(serial, epoch);
+}
+
+bool TextureCache::RefreshAtCommit(ImageId id, uint64_t serial) {
+	std::scoped_lock lock {m_lock};
+	auto*            image = const_cast<Image*>(WeaveLiveImage(id, serial));
+	if (image == nullptr) return false;
+	RefreshImage(id);
+	return !image->IsBufferModified();
+}
+
+void TextureCache::TouchSpeculated(ImageId id, uint64_t serial) {
+	std::scoped_lock lock {m_lock};
+	if (auto* image = const_cast<Image*>(WeaveLiveImage(id, serial)); image != nullptr) TouchImage(*image);
+}
+
 void TextureCache::RegisterImage(ImageId id) {
 	auto& image = m_slot_images[id];
 	if (image.registered || image.info.data.Empty()) {
@@ -529,6 +581,9 @@ void TextureCache::RegisterImage(ImageId id) {
 		m_image_page_table[page].push_back(id);
 	});
 	image.registered = true;
+	if (m_weave_regs) [[unlikely]] { // wolv-weave-b (d)
+		WeaveNoteRegistration(image, true);
+	}
 	NoteBindlessStateChange(image);
 	image.lru_id     = m_lru_cache.Insert(id, LruClock());
 	m_total_used_memory += image.AccountedSize();
@@ -547,6 +602,9 @@ void TextureCache::UnregisterImage(ImageId id) {
 		}
 	}
 	UntrackImage(id);
+	if (m_weave_regs) [[unlikely]] { // wolv-weave-b (d): still in the page table, still registered
+		WeaveNoteRegistration(image, false);
+	}
 	ImagePageTable::PageRange pages {};
 	if (!ImagePageTable::TryGetPageRange(image.info.data.address, image.info.data.size, pages)) {
 		EXIT("TextureCache: registered image is outside the guest address space\n");
@@ -635,6 +693,9 @@ void TextureCache::ReleaseImage(ImageId id) {
 		return;
 	}
 	m_slot_images.erase(id);
+	if (m_weave_regs) [[unlikely]] { // wolv-weave-b (d)
+		m_weave_regs->NoteErase();
+	}
 	Profiler::Add(Profiler::Counter::ImagesDestroyed);
 }
 

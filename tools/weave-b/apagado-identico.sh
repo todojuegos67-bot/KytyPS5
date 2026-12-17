@@ -49,6 +49,22 @@ hits=$(grep -n -E 'region->mirror = |MirrorPages\(' src/graphics/host_gpu/pageMa
 n_hooks=$(grep -c -E 'if \(region(\.|->)mirror\) \[\[unlikely\]\] \{ // wolv-weave-b \(c\)' src/graphics/host_gpu/pageManager.cpp)
 n_calls=$(grep -c -E '^\s+MirrorPages\(' src/graphics/host_gpu/pageManager.cpp)
 [ "$n_hooks" = "$n_calls" ] && grep -q 'if (watch) \[\[unlikely\]\] { // wolv-weave-b (c): KYTY_WEAVE only' src/graphics/host_gpu/pageManager.cpp && echo "ok  $n_calls ganchos MirrorPages, todos tras if (region.mirror)" || { echo "gancho MirrorPages sin puerta: $hits"; fail=1; }
+# Pieza (d): epocas y registro de buferes e imagenes. Las funciones nuevas solo las llama el weave (en las caches solo
+# dentro del bloque "pieza (d)" de cada .cpp); m_weave_regs solo nace con Weave::Enabled() en el constructor; sin el,
+# cada gancho de Register/Unregister/ReleaseImage es un test de un puntero nulo y el bucle de la tabla de paginas es el
+# de la base.
+CACHES='^src/graphics/host_gpu/renderer/cache/(bufferCache|textureCache)\.(h|cpp):|^src/graphics/host_gpu/renderer/cache/weaveEpochs\.h:'
+API='\b(RegistrationEpoch|RegionRegistrationEpoch|RegisteredSince|RegisteredSinceExact|RegisteredBuffer|GetBufferIfLive|TouchSpeculated|ResolutionEpoch|EraseEpoch|LiveImageId|StillResolved|StillResolvedExact|StillResolvedStamped|RegistrationLogReaches|OverlapStampsCover|RefreshAtCommit|RefreshPending|WeaveSerial|WeaveEpochsOn|WeaveLiveImage|WeaveNoteRegistration)\('
+check "$API" "$WEAVE|$CACHES"
+check 'WeaveEpochs::|weaveEpochs\.h' "$CACHES"
+for f in bufferCache textureCache; do
+  out=$(awk '/^\/\/ ---- wolv-weave-b pieza \(d\)/{inblk=1} inblk && /^(void|bool|BufferId|const Image\*) [A-Za-z]+::(Register|RegisterImage)\(/{inblk=0} !inblk' src/graphics/host_gpu/renderer/cache/$f.cpp | grep -n -E "$API" | grep -v -E 'WeaveNoteRegistration\((id, insert|image, (true|false))\);')
+  [ -z "$out" ] && echo "ok  $f.cpp: la API de (d) solo dentro de su bloque y en los ganchos" || { echo "$f.cpp: API de (d) fuera de su bloque"; echo "$out"; fail=1; }
+  grep -q -E 'if \(Weave::Enabled\(\)\) \[\[unlikely\]\] \{ // wolv-weave-b \(d\): before any registration' src/graphics/host_gpu/renderer/cache/$f.cpp && [ "$(grep -c 'm_weave_regs = ' src/graphics/host_gpu/renderer/cache/$f.cpp)" = 1 ] && echo "ok  $f: m_weave_regs solo con Weave::Enabled()" || { echo "FALTA puerta Weave de m_weave_regs en $f"; fail=1; }
+done
+n=$(grep -c -E 'WeaveNoteRegistration\((id, insert|image, (true|false))\);|m_weave_regs->NoteErase\(\);' src/graphics/host_gpu/renderer/cache/bufferCache.cpp src/graphics/host_gpu/renderer/cache/textureCache.cpp | awk -F: '{s+=$2} END {print s}')
+g=$(grep -c -E 'if \(m_weave_regs\) \[\[unlikely\]\] \{ // wolv-weave-b \(d\)' src/graphics/host_gpu/renderer/cache/bufferCache.cpp src/graphics/host_gpu/renderer/cache/textureCache.cpp | awk -F: '{s+=$2} END {print s}')
+[ "$n" = 4 ] && [ "$g" = 4 ] && echo "ok  4 ganchos de (d), todos tras if (m_weave_regs)" || { echo "ganchos de (d): $n llamadas, $g puertas"; fail=1; }
 # Protect con 4 argumentos (proteccion anterior): solo write-guard.h
 hits=$(git grep --untracked -n -E 'VirtualMemory::Protect\([^;]*,[^;]*,[^;]*,' -- 'src/*.cpp' 'src/*.h' 'src/*.inc' | grep -v -E "$WEAVE")
 [ -n "$hits" ] && { echo "ALCANZABLE SIN WEAVE: Protect(old)"; echo "$hits"; fail=1; } || echo "ok  Protect(..., old_mode): solo en el weave"

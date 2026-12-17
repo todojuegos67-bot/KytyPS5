@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+#include "graphics/host_gpu/renderer/cache/weaveEpochs.h"
 
 #include <array>
 #include <atomic>
@@ -61,6 +62,38 @@ public:
 	// delete them): a draw or dispatch whose bindings were resolved before the count moved may
 	// hold a retired buffer (KYTY_REBIND_AFTER_JOIN, RenderExecutor).
 	[[nodiscard]] uint64_t UnregisterEpoch() const noexcept { return m_unregister_epoch; }
+
+	// ---- wolv-weave-b pieza (d) (KYTY_WEAVE): registro de buferes por epocas. Adaptado de DevList1454/KytyPS5
+	// (weave-base 7bc1a47b2, BufferCache: RegistrationEpoch, RegisteredSince, RegisteredSinceExact,
+	// RegionRegistrationEpoch, RegisteredBuffer, GetBufferIfLive, TouchSpeculated), GPL-2 (weaveEpochs.h). Kept only
+	// when KYTY_WEAVE was on when the cache was made; without it the epochs are 0 and every "since" answers true (a
+	// weave commit then refuses: nothing is proven). The GPU thread alone registers; the epochs may be read anywhere.
+	// buf-single: an offloaded buffer's pages are owned to the PageManager's mirror (HasReadWatchers): a weave read of
+	// them refuses there; its registration is a registration as any.
+	[[nodiscard]] bool     WeaveEpochsOn() const noexcept { return m_weave_regs != nullptr; }
+	[[nodiscard]] uint64_t RegistrationEpoch() const noexcept { return m_weave_regs ? m_weave_regs->Epoch() : 0; }
+	[[nodiscard]] uint64_t RegionRegistrationEpoch(uint64_t vaddr) const noexcept {
+		return m_weave_regs ? m_weave_regs->RegionEpoch(vaddr) : 0;
+	}
+	// A buffer registered or unregistered in the tracker regions of the range since `epoch`.
+	[[nodiscard]] bool RegisteredSince(uint64_t vaddr, uint64_t size, uint64_t epoch) const noexcept {
+		return !m_weave_regs || m_weave_regs->Since(vaddr, size, epoch);
+	}
+	// The same over the range's 16 KiB granules (the GPU thread's).
+	[[nodiscard]] bool RegisteredSinceExact(uint64_t vaddr, uint64_t size, uint64_t epoch) const {
+		return !m_weave_regs || m_weave_regs->SinceExact(vaddr, size, epoch);
+	}
+	// The registered buffer FindBuffer would take for the range (its page-table entry read once), or the null id. GPU
+	// thread (a worker reads the entry the same way only with the weave's slot holds, weave.h).
+	[[nodiscard]] BufferId RegisteredBuffer(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] Buffer*  GetBufferIfLive(BufferId id) {
+		auto* buffer = m_slot_buffers.try_get(id);
+		return buffer != nullptr && !buffer->is_deleted ? buffer : nullptr;
+	}
+	// A weave translation's use of the buffer, when it is committed (as ObtainBuffer's TouchBuffer).
+	void TouchSpeculated(BufferId id) {
+		if (auto* buffer = m_slot_buffers.try_get(id); buffer != nullptr && !buffer->is_deleted) TouchBuffer(*buffer);
+	}
 	static constexpr uint32_t CACHING_PAGEBITS  = 14;
 	static constexpr uint64_t CACHING_PAGESIZE  = uint64_t {1} << CACHING_PAGEBITS;
 	static constexpr uint64_t CACHING_NUMPAGES  = (LOWER_ADDRESS_SIZE + LibKernel::Memory::kExtendedMemorySize) >> CACHING_PAGEBITS;
@@ -360,6 +393,9 @@ private:
 	void NoteWriteSharedWait(uint64_t begin, uint64_t us);
 	void DropSlowWriteShared();
 	uint64_t m_unregister_epoch = 0; // UnregisterEpoch()
+	// wolv-weave-b (d): only with KYTY_WEAVE (bufferCache.cpp, the constructor's member initializer).
+	std::unique_ptr<WeaveEpochs::BufferRegistrations> m_weave_regs;
+	void WeaveNoteRegistration(BufferId id, bool insert);
 	// Replaces the buffer with one over guest memory (the core of VoteShared).
 	bool ShareBuffer(BufferId id, const char* reason);
 	// KYTY_SHARE_WRITTEN=1: buffers uploaded from CPU-dirty pages in consecutive frames.
