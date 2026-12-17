@@ -16,6 +16,10 @@ void HostInputKbmSetLive(float sens_factor, float antidz);
 void HostInputFocus(bool focused);
 bool HostInputMouseMotion(int dx, int dy);
 void HostPadMapSetLive(const char* map);
+// (Traído de kytyps5, GPL-2) KYTY_KBM_WARP: at a guest flip, the game-frame pad reads it shows; at the present, the turn
+// those reads do not show yet, in the camera's degrees as learned (false: keyboard and mouse off or not captured).
+[[nodiscard]] uint64_t HostInputKbmOnFlip();
+[[nodiscard]] bool     HostInputKbmWarpDegrees(uint64_t shown_seq, double* yaw, double* pitch);
 void               HostInputKey(int key_code, bool down);
 // The keymap (--keymap) gives that key to a control of the pad, alone or in a combo.
 [[nodiscard]] bool HostInputMapsKey(int key_code);

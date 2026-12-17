@@ -36,6 +36,12 @@ bool Cam1Active();                      // (raton2) KYTY_CAM1=1
 void Cam1SetSens(double x, double y);   // (raton2) KYTY_CAM1_SENS_X / _Y, live
 void Cam1GetSens(double* x, double* y);
 void DirectSetDegPerCount(float deg); // degrees per mouse count (deg per count * sensitivity)
+// (Traído de kytyps5, GPL-2) KYTY_KBM_WARP's calibration with the direct mouse camera: the hook turns the camera by exactly
+// counts x degrees per count. DirectTurnedMark: the yaw the hook has turned so far (1e-6 deg, the mouse's sign), taken
+// at a guest flip. DirectWarpYawDeg: the yaw not shown yet by the frame of that mark (turned since + counts and degrees
+// still pending); false while the direct camera does not take the mouse.
+int64_t DirectTurnedMark();
+bool    DirectWarpYawDeg(int64_t shown_mark, double* yaw);
 // (mouse1) Native mouse camera (KYTY_DS_MOUSE_NATIVE=1 with KYTY_KBM=1; off by default: nothing below runs and the code
 // above is unchanged). The mouse's counts become the camera's own stick input, in angle units, where the game reads it
 // (ChrExFollowCam eboot+0x18bd93 and the aim camera eboot+0x1766f7): both axes turn by exactly counts x degrees per

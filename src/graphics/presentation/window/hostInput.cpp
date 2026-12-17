@@ -40,6 +40,8 @@ bool HostInputMouseWheel(int y);
 void HostInputKey(int key_code, bool down);
 void HostInputMouseButton(uint8_t mouse_button, bool down);
 void HostInputToggleMouseToJoystick();
+uint64_t HostInputKbmOnFlip();                                                      // (kytyps5, KYTY_KBM_WARP)
+bool     HostInputKbmWarpDegrees(uint64_t shown_seq, double* yaw, double* pitch); // (kytyps5, KYTY_KBM_WARP)
 } // namespace KbmPort
 
 namespace {
@@ -512,6 +514,14 @@ void HostInputInit() {
 
 bool HostInputKbmEnabled() {
 	return KbmPort::HostInputKbmEnabled();
+}
+
+uint64_t HostInputKbmOnFlip() {
+	return KbmPort::HostInputKbmOnFlip();
+}
+
+bool HostInputKbmWarpDegrees(uint64_t shown_seq, double* yaw, double* pitch) {
+	return KbmPort::HostInputKbmWarpDegrees(shown_seq, yaw, pitch);
 }
 
 void HostInputFocus(bool focused) {

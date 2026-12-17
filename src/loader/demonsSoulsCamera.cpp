@@ -92,6 +92,7 @@ std::atomic<bool>      g_direct {false}; // the detours installed
 std::atomic<uint8_t>*  g_pending = nullptr; // in the cave: counts pending (site A takes the linear branch)
 std::atomic<int64_t>   g_mx {0}, g_my {0};
 std::atomic<int64_t>   g_udeg {0};          // (11-11) yaw degrees pending from the metered path, in 1e-6 deg
+std::atomic<int64_t>   g_turned_udeg {0};   // (kytyps5, KYTY_KBM_WARP) yaw the hook turned, in 1e-6 deg (mouse sign)
 std::atomic<float>     g_rate_y_deg {0.0f}, g_rate_p_deg {0.0f}; // the game's yaw / pitch full-stick rates, deg/s
 std::atomic<int>       g_yaw_sign {0}, g_pitch_sign {0};
 std::atomic<int>       g_stick_x {128}, g_stick_y {128};
@@ -169,6 +170,7 @@ void KYTY_SYSV_ABI Hook(uint8_t* cam, const uint8_t* cd) {
 		const float rad = static_cast<float>(deg) * 3.14159265f / 180.0f;
 		const float yaw = static_cast<float>(g_yaw_sign.load()) * rad / (rate_y * dt);
 		std::memcpy(cam + 0x124, &yaw, sizeof(yaw));
+		g_turned_udeg.fetch_add(static_cast<int64_t>(std::llround(deg * 1e6)), std::memory_order_acq_rel);
 		g_injected++;
 		g_deg += std::fabs(deg);
 	} else if (dx != 0 || du != 0) {
@@ -859,6 +861,19 @@ void DirectAddDegrees(double deg) {
 	g_mouse_ns.store(NowNs(), std::memory_order_relaxed);
 	g_last_dir.store(deg > 0 ? 1 : -1, std::memory_order_relaxed);
 	if (g_pending != nullptr) g_pending->store(1, std::memory_order_release);
+}
+
+int64_t DirectTurnedMark() {
+	return g_turned_udeg.load(std::memory_order_acquire);
+}
+
+bool DirectWarpYawDeg(int64_t shown_mark, double* yaw) {
+	if (!DirectTakesMouse()) return false;
+	const double turned  = static_cast<double>(g_turned_udeg.load(std::memory_order_acquire) - shown_mark) * 1e-6;
+	const double pending = static_cast<double>(g_mx.load(std::memory_order_acquire)) * g_dpc.load(std::memory_order_relaxed) +
+	                       static_cast<double>(g_udeg.load(std::memory_order_acquire)) * 1e-6;
+	*yaw = turned + pending;
+	return std::isfinite(*yaw);
 }
 
 float DirectGameYawRateDeg() {

@@ -27,6 +27,7 @@
 namespace Libs::Graphics::FrameGen {
 
 bool g_hudless = false;
+bool g_hudless_warp = false; // (kytyps5) EnableHudlessForWarp: no DLSS-G inputs needed
 
 namespace {
 
@@ -162,6 +163,7 @@ VulkanImage& Reserve(CommandBuffer& command, std::unique_ptr<VulkanImage>& image
 	create.tiling        = vk::ImageTiling::eOptimal;
 	create.initialLayout = vk::ImageLayout::eUndefined;
 	create.usage         = vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst;
+	if (g_hudless_warp) create.usage |= vk::ImageUsageFlagBits::eSampled; // (KYTY_KBM_WARP samples it)
 	create.sharingMode   = vk::SharingMode::eExclusive;
 	create.samples       = vk::SampleCountFlagBits::e1;
 	if (!graphics.CreateImage(create, *image)) {
@@ -298,6 +300,13 @@ void InitializeHudless() {
 	                  : "the HUD-less image (KYTY_FG_HUDLESS=1)");
 }
 
+void EnableHudlessForWarp() {
+	if (g_hudless) return; // (KYTY_FG_HUDLESS with DLSS-G: the warp is off with frame generation anyway)
+	g_hudless_warp = true;
+	g_hudless      = true;
+	Report("the HUD-less image for KYTY_KBM_WARP (no frame generation)");
+}
+
 int FlipSlot(std::span<const RenderColorInfo> targets) {
 	if (g_taken.load(std::memory_order_relaxed)) {
 		return -1;
@@ -317,7 +326,7 @@ bool IsFlipTarget(uint64_t address) {
 bool BeginHudlessDraw(CommandBuffer& command, const RenderState& rendering, const DrawRenderState& state, uint32_t slot,
                       std::span<const TextureBinding> images) {
 	// (A frame without DLSS-G's inputs so far: its flip would not hand the image over, PrepareHudless.)
-	if (!InputsGathered()) {
+	if (!InputsGathered() && !g_hudless_warp) {
 		return false;
 	}
 	auto& cache = command.GetContext().GetTextureCache();
@@ -444,7 +453,7 @@ void PrepareHudless(FrameInputs& inputs, const Image& flip) {
 	// The composite drawn into this flip image goes with a frame DLSS-G generates from: the frame's image and the
 	// capture's trade places (the frame's former one, idle since the frame was acquired, takes the next capture).
 	auto& hudless       = inputs.hudless;
-	hudless.has_image   = taken && inputs.valid && g_capture != nullptr && g_capture_flip == address;
+	hudless.has_image   = taken && (inputs.valid || g_hudless_warp) && g_capture != nullptr && g_capture_flip == address;
 	hudless.has_display = false;
 	if (hudless.has_image) {
 		std::swap(hudless.image, g_capture);

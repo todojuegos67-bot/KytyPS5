@@ -35,6 +35,9 @@ extern bool g_hudless;
 
 // OnDevice, once DLSS-G is ready: the switches, read once.
 void InitializeHudless();
+// (Traído de kytyps5, GPL-2) KYTY_KBM_WARP without frame generation (kbm-warp.h): the HUD-less image captured anyway,
+// handed to each frame of the game's 3D view (PrepareHudless) without DLSS-G's other inputs. Before the first frame.
+void EnableHudlessForWarp();
 
 // Renderer thread (Kyty.Gpu), normal draw path, while HudlessCapturing(), not in a speculative translation. FlipSlot:
 // the slot of `targets` that is a recent flip image while this frame's composite is still to come (-1: none). Such a

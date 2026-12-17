@@ -24,6 +24,9 @@
 #include "frame-gen.h"
 #include "screenshot.h"
 #include "anti-lag.h"
+#include "kbm-warp.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_KBM_WARP
+#include "graphics/presentation/window/hostInput.h"
+#include "loader/demonsSoulsCamera.h"
 #include "fsr-native.h"
 #include "frame-gen-hudless.h"
 #include "live-counters.h"
@@ -113,6 +116,8 @@ struct Presenter::Frame {
 	bool                   scene        = false; // the game's 3D view (FrameGen::TakeScene)
 	bool                   menu         = false; // its interface (a menu) at 16:9 in the middle (FrameGen::TakeMenu)
 	uint64_t               anti_lag_frame = 0;   // the frame AMD Anti-Lag numbered it (AntiLag::Flip), 0: none
+	uint64_t               kbm_seq        = 0;   // KYTY_KBM_WARP: the pad reads it shows (HostInputKbmOnFlip)
+	int64_t                warp_mark      = 0;   // KYTY_KBM_WARP: the direct camera's yaw turned by then
 
 	void Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format);
 	void Transit(vk::CommandBuffer command, vk::ImageLayout layout, vk::AccessFlags2 access);
@@ -388,6 +393,8 @@ public:
 	// `fsr_inputs`: the frame's inputs for FSR's HUD-less image (FrameGen::RecordHudless), or null.
 	// `target` (Linux frame generation): the frame finished into that image (the swapchain's size and format; its
 	// `target_view` for the system overlay) instead of the acquired swapchain image, left in the general layout.
+	// (Traído de kytyps5, GPL-2) KYTY_KBM_WARP: the next RecordPresentCommands' warp (once per frame).
+	void                 SetWarp(const KbmWarp::Pending& warp) noexcept { m_warp = warp; }
 	void                 RecordPresentCommands(CommandBuffer& command, VulkanImage& source, vk::ImageView source_view,
 	                                           bool draw_system_overlay, bool scene, bool menu,
 	                                           const FrameGen::FrameInputs* fsr_inputs = nullptr,
@@ -449,6 +456,7 @@ private:
 	uint32_t                    m_image_index = static_cast<uint32_t>(-1);
 	uint32_t                    m_frame_index = 0;
 	uint64_t                    m_present_id  = 0;
+	KbmWarp::Pending            m_warp {};
 	vk::Rect2D                  m_present_region {};
 	// RecordDitheredCopy's: made on its first use and kept (a pipeline for each 8-bit format, B8G8R8A8 and R8G8B8A8, and
 	// for each HDR10 one, A2B10G10R10 and A2R10G10B10, the tone mapping's).
@@ -1972,7 +1980,15 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, VulkanImage& sourc
 	region.dstOffsets[1].x               = dst_x + dst_w;
 	region.dstOffsets[1].y               = dst_y + dst_h;
 	region.dstOffsets[1].z               = 1;
-	if (!RecordDitheredCopy(vk_command, source, source_view, dst_image, dst_view, src_x, src_w)) {
+	// (Traído de kytyps5, GPL-2) KYTY_KBM_WARP: the game's 3D view reprojected by the mouse turn it does not show yet.
+	VulkanImage* warped = nullptr;
+	if (m_warp.on && scene && !menu && target == nullptr && src_x == 0 && src_w == source.extent.width)
+		warped = KbmWarp::Record(m_window.graphic_ctx, vk_command, source, source_view, m_warp.hudless, m_warp.yaw, m_warp.pitch);
+	m_warp = {};
+	if (warped != nullptr) {
+		vk_command.blitImage(warped->image, vk::ImageLayout::eTransferSrcOptimal, dst_image,
+		                     vk::ImageLayout::eTransferDstOptimal, 1, &region, vk::Filter::eLinear);
+	} else if (!RecordDitheredCopy(vk_command, source, source_view, dst_image, dst_view, src_x, src_w)) {
 		vk_command.blitImage(source.image, vk::ImageLayout::eTransferSrcOptimal, dst_image,
 		                     vk::ImageLayout::eTransferDstOptimal, 1, &region, vk::Filter::eLinear);
 	}
@@ -2193,6 +2209,7 @@ Swapchain::Status Swapchain::Present() {
 }
 
 Presenter::Presenter(WindowContext& window): m_impl(std::make_unique<Impl>(window)) {
+	if (KbmWarp::On()) FrameGen::EnableHudlessForWarp(); // (KYTY_KBM_WARP: the HUD-less image without frame generation)
 	m_impl->thread = std::jthread([this](std::stop_token token) { PresentLoop(std::move(token)); });
 }
 
@@ -2209,6 +2226,10 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 	frame->hdr              = hdr;
 	frame->blank            = false;
 	frame->anti_lag_frame   = AntiLag::Flip();
+	if (KbmWarp::On()) { // (the turn this flip's frame shows: the warp shifts by what came after)
+		frame->kbm_seq   = HostInputKbmOnFlip();
+		frame->warp_mark = Loader::DemonsSoulsCamera::DirectTurnedMark();
+	}
 	RenderLockGuard render_lock(m_impl->renderer.GetMutex());
 	auto&             image = m_impl->ResolveSurface(info);
 	if (image.backing.format == vk::Format::eUndefined) {
@@ -2234,6 +2255,9 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 		if (FrameGen::HudlessOn()) {
 			FrameGen::PrepareHudless(frame->fg, image);
 		}
+	} else if (KbmWarp::On() && FrameGen::HudlessOn()) {
+		frame->fg.hudless.has_image = false;
+		if (!frame->menu) FrameGen::PrepareHudless(frame->fg, image); // (KYTY_KBM_WARP alone: its HUD-less image)
 	}
 	return *frame;
 }
@@ -2484,6 +2508,18 @@ void Presenter::Present(Frame& frame, bool reuse) {
 				    (static_cast<float>(hud->drawn.offset.y - region.offset.y) - margin) / h,
 				    (static_cast<float>(hud->drawn.offset.x - region.offset.x) + static_cast<float>(hud->drawn.extent.width) + margin) / w,
 				    (static_cast<float>(hud->drawn.offset.y - region.offset.y) + static_cast<float>(hud->drawn.extent.height) + margin) / h);
+			}
+			if (KbmWarp::On() && frame.scene && !frame.menu) { // (KYTY_KBM_WARP, once per presented frame)
+				KbmWarp::Pending warp;
+				warp.on      = true;
+				warp.hudless = frame.fg.hudless.has_image ? frame.fg.hudless.image.get() : nullptr;
+				double yaw = 0.0, pitch = 0.0, direct = 0.0;
+				if (!HostInputKbmWarpDegrees(frame.kbm_seq, &yaw, &pitch)) yaw = pitch = 0.0;
+				// The direct mouse camera turns by exactly counts x degrees per count: its yaw is the calibrated one.
+				if (Loader::DemonsSoulsCamera::DirectWarpYawDeg(frame.warp_mark, &direct)) yaw = direct;
+				warp.yaw   = yaw;
+				warp.pitch = pitch;
+				swapchain.SetWarp(warp);
 			}
 			swapchain.RecordPresentCommands(command, frame.image, frame.view, draw_system_overlay, frame.scene, frame.menu,
 			                                fsr_inputs);
