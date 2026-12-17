@@ -608,6 +608,7 @@ private:
 	std::unordered_set<uint32_t> m_scenes_warmed;
 	void                         WarmScene(uint32_t scene, uint64_t compute_video, bool in_memory);
 	void                         SceneLoop(uint64_t compute_video);
+	void                         WarmBoot(uint64_t compute_video); // (esperas-render, KYTY_WARM_ARRANQUE)
 	// Pipelines made where first needed (CreateGraphicsPipeline, CreateComputePipeline), and the time it took.
 	uint64_t m_render_pipelines   = 0;
 	double   m_render_pipeline_ms = 0.0;

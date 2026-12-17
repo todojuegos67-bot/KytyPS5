@@ -4297,7 +4297,10 @@ PipelineCache::GraphicsRemake(GraphicsMakeInputs inputs) {
 vk::Pipeline BindPipelineHandle(const PipelineCache::Pipeline& pipeline) {
 	pipeline.last_flip = g_pipeline_flip.load(std::memory_order_relaxed);
 	if (pipeline.recipe != 0) {
-		if (const auto generation = SceneTags::Generation(); pipeline.scene_noted != generation) {
+		// (esperas-render, KYTY_WARM_ARRANQUE) generation + 1: la generacion 0 (antes del primer mapa, el arranque) tambien
+		// se apunta; antes scene_noted (0 al nacer) == 0 la daba por apuntada y lo ligado en el titulo nunca se calentaba.
+		// Mismo coste que antes: una vez por pipeline y escena.
+		if (const auto generation = SceneTags::Generation() + 1; pipeline.scene_noted != generation) {
 			pipeline.scene_noted = generation;
 			SceneTags::NoteUse(pipeline.recipe);
 		}
@@ -4801,6 +4804,10 @@ void PipelineCache::RunWarmup(WarmupSettings settings) {
 			// hold would make every recorded pipeline before its first scene.)
 			while (m_game_held.load(std::memory_order_acquire) && !m_warmup_stop.load(std::memory_order_relaxed))
 				std::this_thread::sleep_for(std::chrono::milliseconds(100));
+			// (esperas-render, KYTY_WARM_ARRANQUE) Antes del primer mapa: los pipelines del titulo, menus y primera carga que el
+			// juego ligo en la sesion anterior (SceneTags::Boot), ya traducidos arriba; asi el render no los compila (ni espera
+			// dispatch a dispatch los de compute) al llegar al titulo. Mismo SPIR-V; solo cambia cuando se hacen.
+			if (SceneTags::Current() == SceneTags::None && !m_warmup_stop.load(std::memory_order_relaxed)) WarmBoot(settings.compute_video);
 			const auto scene_wait_begin = std::chrono::steady_clock::now();
 			while (SceneTags::Current() == SceneTags::None && !m_warmup_stop.load(std::memory_order_relaxed) &&
 			       std::chrono::steady_clock::now() - scene_wait_begin < std::chrono::seconds(SceneWaitSeconds))
@@ -4951,6 +4958,34 @@ void PipelineCache::WarmScene(uint32_t scene, uint64_t compute_video, bool in_me
 		programs.warm_records      = {};
 		programs.warm_recipes      = {};
 	}
+}
+
+// (esperas-render, KYTY_WARM_ARRANQUE=0: apagado) Las recetas del arranque que estan en la grabacion, hechas por
+// WarmScene(Boot) solo si la mayoria estan en ella (si no, WarmScene haria TODO lo grabado: el arranque seria mas lento).
+void PipelineCache::WarmBoot(uint64_t compute_video) {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_WARM_ARRANQUE");
+		return !(v != nullptr && v[0] == '0');
+	}();
+	if (!on) {
+		PipelineCacheLog("[warm-arranque] apagado (KYTY_WARM_ARRANQUE=0)");
+		return;
+	}
+	if (!SceneTags::Knows(SceneTags::Boot)) {
+		PipelineCacheLog("[warm-arranque] nada apuntado aun: se apunta en esta sesion, desde la siguiente se calienta antes del titulo");
+		return;
+	}
+	const auto only    = SceneTags::Recipes(SceneTags::Boot);
+	size_t     present = 0;
+	for (const auto& words: m_program_cache->warm_recipes) present += only.contains(LocalShaderWarmup::RecipeKey(words)) ? 1 : 0;
+	if (present == 0 || present * 2 < only.size()) {
+		PipelineCacheLog("[warm-arranque] {} recetas apuntadas, {} en la grabacion: no se calienta", only.size(), present);
+		return;
+	}
+	const auto begin = std::chrono::steady_clock::now();
+	WarmScene(SceneTags::Boot, compute_video, true);
+	PipelineCacheLog("[warm-arranque] {} pipelines del titulo/menus/primera carga hechos antes del titulo en {} ms", present,
+	                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count());
 }
 
 // The warmup thread after its start-up work: each scene the game loads gets its recorded pipelines (WarmScene; none
