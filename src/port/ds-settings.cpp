@@ -2444,7 +2444,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	{
 		// (fork-vram) Our caps of video memory per card, on the fork's own texture collector (KYTY_GC_BUDGET_CAP_MB,
 		// textureCache.cpp KytyGcLiveBudgetValue): above it the fork frees textures not in use; nothing is cut or reduced.
-		// 8 GB -> 6.3 GB, 10 -> 7.5, 12 -> 10, 16 or more -> 10. Simulated VRAM counts as the card. extra= can change it.
+		// 8 GB -> 6.3 GB, 10 -> 7.5, 12 -> 10, 16 or more -> 14.5 (as our port). Simulated VRAM counts as the card. extra= can change it.
 		// (vram8) Solo se apunta aqui; se junta con KYTY_VRAM_TOPE_MIB / KYTY_VRAM_BUDGET_MB mas abajo (Vram8::MergeCapMb).
 		vram8_gb = s.simulate_vram8 ? 8 : s.simulate_vram6 ? 6 : (pc.vram + (512ull << 20)) >> 30;
 	}

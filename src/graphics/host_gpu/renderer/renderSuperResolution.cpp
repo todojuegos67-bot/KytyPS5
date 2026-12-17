@@ -746,7 +746,10 @@ void RenderExecutor::RunSuperResolution(CommandBuffer& buffer, const SuperResolu
 		}
 	}
 	// DLSS's sharpening: DLSS writes an image of its own, which the pass sharpens into the game's output.
-	if (dlss && DlssSharpness() > 0.0f && record.exposure_pass.pipeline != nullptr) {
+	// Traido de todojuegos67-bot/kytyps5 (GPL-2): XeSS too (kind 2, through FsrNative::Upscale), as our port's frame-gen.cpp
+	// sharpened DLSS and XeSS with RCAS (SharpenAmount); without it "Nitidez" did nothing with XeSS.
+	const bool xess_sharpen = fsr && FrameGen::UpscalerKind() == 2;
+	if ((dlss || xess_sharpen) && DlssSharpness() > 0.0f && record.exposure_pass.pipeline != nullptr) {
 		static std::atomic<bool> reported {false};
 		if (const auto* target = SharpenImage(m_context.GetGraphics(), inputs.output.format, inputs.output.extent)) {
 			record.sharpen_pass   = Sharpen(m_context.GetGraphics());
@@ -762,7 +765,7 @@ void RenderExecutor::RunSuperResolution(CommandBuffer& buffer, const SuperResolu
 			inputs.output.base_layer   = 0;
 			inputs.output.image_format = inputs.output.format;
 			if (!reported.exchange(true, std::memory_order_relaxed)) {
-				std::printf("Super resolution: DLSS's image sharpened (KYTY_DLSS_SHARPNESS=%.2f, RCAS)\n", DlssSharpness());
+				std::printf("Super resolution: %s's image sharpened (KYTY_DLSS_SHARPNESS=%.2f, RCAS)\n", dlss ? "DLSS" : "XeSS", DlssSharpness());
 				std::fflush(stdout);
 			}
 		} else if (!reported.exchange(true, std::memory_order_relaxed)) {
