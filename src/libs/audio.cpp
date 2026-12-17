@@ -1,3 +1,4 @@
+#include "local/port-live.h"
 #include "libs/audio.h"
 
 #include "SDL.h"
@@ -10,21 +11,33 @@
 #include "kernel/pthread.h"
 #include "kernel/semaphore.h"
 #include "libs/audio_internal.h"
-#include "libs/controller.h"
+#include "libs/audio_latency.h"
+#include "local/audio-exacto.h"
+#include "local/audio-fix.h"
+#include "local/audio-modos.h"
+#include "local/audio-vigia.h"
+#include "local/volumen-general.h"
+#include "local/ds-gong.h" // (brcuenta) the Boss Rush countdown's strike, mixed into the main port
 #include "libs/dualSenseHaptics.h"
+#include "libs/controller.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 
 #include <algorithm>
+#include <string_view>
+#include <utility>
 #include <array>
 #include <atomic>
-#include <cctype>
-#include <cmath>
-#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
+#include <cmath>
+#include <iterator>
 #include <limits>
+#include <mutex>
+#include <cctype>
+#include <cstddef>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -50,94 +63,6 @@ static bool audio_out_port_type_is_valid(int type) {
 	return (type >= AUDIO_OUT_PORT_TYPE_MAIN && type <= AUDIO_OUT_PORT_TYPE_PADSPK) ||
 	       type == AUDIO_OUT_PORT_TYPE_VIBRATION || type == AUDIO_OUT_PORT_TYPE_AUDIO3D ||
 	       type == AUDIO_OUT_PORT_TYPE_AUX;
-}
-
-template <typename T>
-float StretchSample(T value) {
-	if constexpr (std::is_same_v<T, float>) {
-		return value;
-	} else {
-		return static_cast<float>(value) / 32768.0f;
-	}
-}
-
-template <typename T>
-T StretchSampleBack(float value) {
-	if constexpr (std::is_same_v<T, float>) {
-		return value;
-	} else {
-		return static_cast<T>(std::clamp(std::lround(value * 32768.0f), -32768L, 32767L));
-	}
-}
-
-// (QueueSdlAudio.) `grain` (device frames of T, `channels` interleaved) followed by one more stretch of the sound into
-// `out`: the lag of 2.5-15 ms at which the sound before the grain's end matches that end best (`history` holds the
-// frames queued before the grain), the grain's last 3 ms cross-fading into the sound one lag earlier, which then plays
-// on to the grain's end once more. The next grain follows on as it would have; the added frames (the lag) are returned,
-// 0 with too little history.
-template <typename T>
-uint32_t StretchGrain(const std::vector<uint8_t>& history, const void* grain_data, uint32_t grain_bytes,
-                      uint32_t channels, uint32_t freq, std::vector<uint8_t>* out) {
-	const uint32_t frame    = channels * static_cast<uint32_t>(sizeof(T));
-	const uint32_t h        = static_cast<uint32_t>(history.size()) / frame;
-	const uint32_t n        = grain_bytes / frame;
-	const uint32_t total    = h + n;
-	const uint32_t window   = std::min(n, freq / 200);
-	const uint32_t fade     = std::min(n, freq * 3 / 1000);
-	const uint32_t shortest = freq / 400;
-	const uint32_t longest  = std::min(freq * 15 / 1000, total > window ? total - window : 0u);
-	if (channels == 0 || window == 0 || fade == 0 || shortest == 0 || longest < shortest) {
-		return 0;
-	}
-	const auto* past  = reinterpret_cast<const T*>(history.data());
-	const auto* grain = static_cast<const T*>(grain_data);
-	const auto  at    = [&](uint32_t i, uint32_t c) {
-		return i < h ? past[i * channels + c] : grain[(i - h) * channels + c];
-	};
-	thread_local std::vector<float> mono;
-	mono.assign(total, 0.0f);
-	for (uint32_t i = 0; i < total; i++) {
-		for (uint32_t c = 0; c < channels; c++) {
-			mono[i] += StretchSample<T>(at(i, c));
-		}
-	}
-	const float* end        = mono.data() + total - window;
-	float        end_energy = 0.0f;
-	for (uint32_t k = 0; k < window; k++) {
-		end_energy += end[k] * end[k];
-	}
-	uint32_t lag  = shortest;
-	float    best = -2.0f;
-	for (uint32_t p = shortest; p <= longest; p++) {
-		const float* earlier = end - p;
-		float        dot = 0.0f, energy = 0.0f;
-		for (uint32_t k = 0; k < window; k++) {
-			dot += end[k] * earlier[k];
-			energy += earlier[k] * earlier[k];
-		}
-		const float score = dot / std::sqrt(energy * end_energy + 1e-20f);
-		if (score > best) {
-			best = score;
-			lag  = p;
-		}
-	}
-	out->resize(static_cast<size_t>(n + lag) * frame);
-	auto* o = reinterpret_cast<T*>(out->data());
-	std::memcpy(o, grain, static_cast<size_t>(n - fade) * frame);
-	for (uint32_t j = n - fade; j < n; j++) {
-		const float x = (static_cast<float>(j - (n - fade)) + 0.5f) / static_cast<float>(fade);
-		const float w = 0.5f - 0.5f * std::cos(3.14159265f * x);
-		for (uint32_t c = 0; c < channels; c++) {
-			const float mixed = (1.0f - w) * StretchSample<T>(at(h + j, c)) + w * StretchSample<T>(at(h + j - lag, c));
-			o[j * channels + c] = StretchSampleBack<T>(mixed);
-		}
-	}
-	for (uint32_t j = n; j < n + lag; j++) {
-		for (uint32_t c = 0; c < channels; c++) {
-			o[j * channels + c] = at(h + j - lag, c);
-		}
-	}
-	return lag;
 }
 
 } // namespace
@@ -184,6 +109,7 @@ public:
 	bool     AudioOutClose(Id handle);
 	bool     AudioOutValid(Id handle);
 	bool     AudioOutHasDevice(Id handle);
+	int      AudioOutDeviceChannels(Id handle); // [audio-exacto] the host device's real channels (0: none)
 	bool     AudioOutSetVolume(Id handle, uint32_t bitflag, const int* volume);
 	uint32_t AudioOutOutputs(OutputParam* params, uint32_t num, bool blocking = true);
 	bool     AudioOutGetStatus(Id handle, int* type, int* channels_num);
@@ -205,15 +131,27 @@ private:
 		uint64_t last_output_time = 0;
 		int      channels_num     = 0;
 		int      volume[12]       = {};
+		VolumenGeneral::Limiter volumen_limiter; // [volumen-general]
 
 		SDL_AudioDeviceID audio_device = 0;
 		SDL_AudioSpec     audio_spec   = {};
 
-		// The device queue's reserve (QueueSdlAudio): its size now, and since when no dropout changed it.
-		uint64_t reserve_us = 0;
-		uint64_t calm_since = 0;
-		// The last 20 ms of the game's sound queued (device format; for the stretches, QueueSdlAudio).
-		std::vector<uint8_t> recent;
+		// KYTY_AUDIO_STATS: the blocks output in the period and each channel's peak.
+		uint32_t stat_blocks = 0;
+		float    stat_peak[12] {};
+		// (Always: the device's queue found empty at an output after the first, i.e. it played silence: a crackle.
+		// The lowest queue seen before an output, in grains.)
+		uint32_t stat_underruns  = 0; // (the outputting thread's, as stat_blocks)
+		uint32_t stat_low_grains = UINT32_MAX;
+		// (KYTY_AUDIO_ADAPT, default on: each 4 underruns of the port raise its blocking reserve by 20 ms, up to 100 ms.)
+		uint32_t underruns_total = 0;
+		uint32_t reserve_us      = 0;
+		// ([audiogap], always: a main port's run of blocks the game sent in silence, after sound.)
+		bool     gap_heard        = false; // (sound seen since the port opened)
+		uint32_t gap_blocks       = 0;     // (silent blocks in a row)
+		uint64_t gap_start        = 0;     // (process time of the run's first silent block, us)
+		uint32_t gap_underruns    = 0;     // (underruns since the run began)
+		uint32_t gap_low_grains   = UINT32_MAX;
 	};
 
 	struct PortIn {
@@ -241,7 +179,8 @@ private:
 	static const void*     PrepareOutputBuffer(const PortOut& port, const void* data,
 	                                           std::vector<uint8_t>* buffer);
 	static bool            QueueSdlAudio(PortOut* port, const void* data, const float* gains, bool blocking);
-	static bool            GrainQuiet(const void* data, uint32_t bytes, SDL_AudioFormat format);
+	void                   NoteOutputs(const OutputParam* params, uint32_t num);
+	void                   NoteSilenceGap(PortOut* port, const void* data);
 };
 
 static Audio* g_audio = nullptr;
@@ -265,6 +204,10 @@ void AudioOutClose(int handle) {
 
 bool AudioOutHasDevice(int handle) {
 	return g_audio != nullptr && handle > 0 && g_audio->AudioOutHasDevice(Audio::Id(handle));
+}
+
+int AudioOutDeviceChannels(int handle) {
+	return (g_audio != nullptr && handle > 0) ? g_audio->AudioOutDeviceChannels(Audio::Id(handle)) : 0;
 }
 
 uint32_t AudioOutOutputs(const OutputParam* params, uint32_t num, bool blocking) {
@@ -312,12 +255,45 @@ MainOutput MainOutputReported() {
 	return output;
 }
 
+// [ajm] decode failures (AJM's thread) for [audiogap] (the output thread).
+static std::atomic<uint32_t> g_ajm_errors {0};     // (since the last [audiogap] line)
+static std::atomic<uint32_t> g_ajm_last_code {0};
+static std::atomic<uint64_t> g_ajm_last_print_us {0};
+
+void NoteAjmError(uint32_t code, uint32_t instance, uint32_t codec) {
+	g_ajm_errors.fetch_add(1, std::memory_order_relaxed);
+	g_ajm_last_code.store(code, std::memory_order_relaxed);
+	const uint64_t now  = LibKernel::KernelGetProcessTime();
+	uint64_t       last = g_ajm_last_print_us.load(std::memory_order_relaxed);
+	if (last != 0 && now - last < 1000000) return;
+	if (!g_ajm_last_print_us.compare_exchange_strong(last, now, std::memory_order_relaxed)) return;
+	std::printf("[ajm] error decodificando %s: codigo 0x%08x, instancia 0x%05x, a los %.1f s\n", codec == 1 ? "ATRAC9" : "AJM",
+	            code, instance, static_cast<double>(now) / 1e6);
+	std::fflush(stdout);
+}
+
 } // namespace AudioInternal
 
 void Initialize() {
 	EXIT_IF(g_audio != nullptr);
 
 	g_audio = new Audio;
+
+	// [audio] Al arrancar: que piezas de sonido estan activas (traidas de nuestro port, GPL-2).
+	const auto env_on = [](const char* name, bool def) {
+		const char* v = std::getenv(name);
+		return (v == nullptr || *v == '\0') ? def : *v != '0';
+	};
+	const char* cap = std::getenv("KYTY_AUDIO_MAX_LATENCY_MS");
+	std::printf("[audio] AJM diferido %s, bucle %s, rearme %s | refuerzo x%.2f, volumen barra %.0f %% | reserva adaptativa %s | "
+	            "latencia max %s ms | exacto %s, pos %d | modos %s | fix %s | vigia %s | stats %s | [audiogap] siempre\n",
+	            env_on("KYTY_AJM_DEFER", true) ? "on" : "off", env_on("KYTY_AJM_LOOP", true) ? "on" : "off",
+	            env_on("KYTY_AJM_REARM", true) ? "on" : "off", static_cast<double>(VolumenGeneral::Boost()),
+	            static_cast<double>(VolumenGeneral::BarGain() * 100.0f), env_on("KYTY_AUDIO_ADAPT", true) ? "on" : "off",
+	            (cap != nullptr && *cap != '\0') ? cap : "100", AudioExacto::Enabled() ? "on" : "off", AudioExacto::PosMode(),
+	            AudioModos::Enabled() ? "on" : "off", AudioFix::Enabled() ? "on" : "off", AudioVigia::On() ? "on" : "off",
+	            AudioInternal::StatsWanted() ? "on" : "off");
+	std::fflush(stdout);
 }
 
 void Shutdown() {
@@ -594,34 +570,6 @@ const void* Audio::PrepareOutputBuffer(const PortOut& port, const void* data,
 	return buffer->data();
 }
 
-// Whether a grain, in the device's format, is near silence (every sample below -60 dBFS): where leaving one out, or
-// adding one of silence, cannot be heard. Formats other than 16-bit and 32-bit float samples count as not quiet.
-bool Audio::GrainQuiet(const void* data, uint32_t bytes, SDL_AudioFormat format) {
-	if (data == nullptr || bytes == 0) {
-		return false;
-	}
-	if (SDL_AUDIO_ISFLOAT(format) && SDL_AUDIO_BITSIZE(format) == 32 && !SDL_AUDIO_ISBIGENDIAN(format)) {
-		const auto* samples = static_cast<const float*>(data);
-		for (uint32_t i = 0; i < bytes / 4; i++) {
-			if (samples[i] > 0.001f || samples[i] < -0.001f) {
-				return false;
-			}
-		}
-		return true;
-	}
-	if (!SDL_AUDIO_ISFLOAT(format) && SDL_AUDIO_BITSIZE(format) == 16 && SDL_AUDIO_ISSIGNED(format) &&
-	    !SDL_AUDIO_ISBIGENDIAN(format)) {
-		const auto* samples = static_cast<const int16_t*>(data);
-		for (uint32_t i = 0; i < bytes / 2; i++) {
-			if (samples[i] > 32 || samples[i] < -32) {
-				return false;
-			}
-		}
-		return true;
-	}
-	return false;
-}
-
 bool Audio::QueueSdlAudio(PortOut* port, const void* data, const float* gains, bool blocking) {
 	EXIT_IF(port == nullptr);
 
@@ -708,6 +656,45 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, const float* gains, b
 	const auto           prepared_size =
 	    BytesPerSample(port->format) * output_channels * port->samples_num;
 
+	// (brcuenta) The Boss Rush countdown's strike (local/ds-gong.h), only while one plays (one atomic read otherwise),
+	// into the main port, before the master volume: it follows "Volumen general" and its limiter.
+	if (port->type == AUDIO_OUT_PORT_TYPE_MAIN && DsGong::S().active.load(std::memory_order_relaxed) != 0 && output_channels > 0) {
+		if (prepared_data != prepared_buffer.data()) {
+			prepared_buffer.assign(static_cast<const uint8_t*>(prepared_data),
+			                       static_cast<const uint8_t*>(prepared_data) + prepared_size);
+			prepared_data = prepared_buffer.data();
+		}
+		DsGong::Mix(port, prepared_buffer.data(), port->samples_num, output_channels, port->freq, FormatIsFloat(port->format));
+	}
+
+	// [volumen-general] The launcher's master volume, with a peak limiter (100 %: untouched).
+	{
+		// (vol-log) Each change of the gain applied (and the first one): where it came from and how much the limiter took.
+		static std::atomic<float> logged {-1.0f};
+		const float               g = VolumenGeneral::Gain();
+		if (g != logged.exchange(g)) {
+			const float live = PortLive::volumen.load(std::memory_order_relaxed);
+			const char* env  = std::getenv("KYTY_VOLUMEN_GENERAL");
+			std::printf("[volumen-general] ganancia aplicada %.0f %% (barra %.0f %% x refuerzo %.0f %%; fuente: %s; KYTY_VOLUMEN_GENERAL=%s), limitador a -1 dBFS\n",
+			            g * 100.0f, VolumenGeneral::BarGain() * 100.0f, VolumenGeneral::Boost() * 100.0f, live > 0.0f ? "en vivo (lanzador/menu)" : "KYTY_VOLUMEN_GENERAL", env != nullptr ? env : "(sin poner)");
+			std::fflush(stdout);
+		}
+	}
+	if (const float master = VolumenGeneral::Gain(); master != 1.0f && output_channels > 0) {
+		if (prepared_data != prepared_buffer.data()) {
+			prepared_buffer.assign(static_cast<const uint8_t*>(prepared_data),
+			                       static_cast<const uint8_t*>(prepared_data) + prepared_size);
+			prepared_data = prepared_buffer.data();
+		}
+		if (FormatIsFloat(port->format)) {
+			VolumenGeneral::Process(&port->volumen_limiter, reinterpret_cast<float*>(prepared_buffer.data()),
+			                        port->samples_num, output_channels, port->freq, master);
+		} else {
+			VolumenGeneral::ProcessS16(&port->volumen_limiter, reinterpret_cast<int16_t*>(prepared_buffer.data()),
+			                           port->samples_num, output_channels, port->freq, master);
+		}
+	}
+
 	if (port->type == AUDIO_OUT_PORT_TYPE_PADSPK) {
 		report_pad_samples(true);
 	}
@@ -745,33 +732,43 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, const float* gains, b
 
 	const auto now       = LibKernel::KernelGetProcessTime();
 	const auto buffer_us = port->freq != 0 ? (1000000ULL * port->samples_num) / port->freq : 0;
-	// The device queue's reserve (KYTY_AUDIO_BUFFER_MS, default 20; 0: none, as before). The game hands its sound over a
-	// grain at a time and at most its context's few grains ahead (Demon's Souls: 4 of 5.3 ms, without waiting), so a
-	// stall of its audio thread longer than that played silence: crackles on busy PCs (issue #85). The first grain, and a
-	// grain that finds the queue run dry, go in behind that much silence. Each dropout under 300 ms adds 20 ms to the
-	// port's reserve (200 ms at most); a minute without one takes 10 ms off again, not below the default. The queue is
-	// kept near it where nobody hears it: above the reserve, the game's 4 grains and 10 ms more, a near-silent grain is
-	// left out (any grain 90 ms beyond that); below half the reserve, a silent grain goes in before a near-silent one. So
-	// the clocks of the CPU and the sound device, some millionths apart, do not make the latency grow over a session.
-	// Below half the reserve with sound, the grain is stretched instead (StretchGrain, 2.5-15 ms more of it): a game
-	// whose audio thread comes late again and again makes less sound than the device plays (issue #85: at an RTX 2060
-	// PC's CPU limit the game missed 9% of the time), and the reserve alone made each gap longer (up to 200 ms of
-	// silence, the sound cutting in and out). KYTY_AUDIO_STRETCH=0 turns that off.
-	// KYTY_AUDIO_LOG reports dropouts, the reserve, grains left out, added or stretched and a main port's queue level.
-	static const uint64_t base_reserve_us = [] {
-		const char* value = std::getenv("KYTY_AUDIO_BUFFER_MS");
-		return static_cast<uint64_t>(value != nullptr ? std::clamp(std::atoi(value), 0, 200) : 20) * 1000u;
-	}();
-	static const bool stretch = [] {
-		const char* value = std::getenv("KYTY_AUDIO_STRETCH");
-		return value == nullptr || std::strcmp(value, "0") != 0;
+	// A test, KYTY_AUDIO_CUSHION_MS (default 0: none): a port's first output is preceded by that much silence, a reserve
+	// that absorbs a late game's grains up to that much (with KYTY_AUDIO_CATCHUP_MS, libAudio2.cpp, the game makes up the
+	// grains it missed and the reserve stays), for that much more latency; above it and 100 ms more queued, a grain is
+	// left out, so that the latency cannot grow. KYTY_AUDIO_LOG reports dropouts (the device's queue found empty after
+	// the first output: it played silence), grains left out and a main port's queue level.
+	static const uint64_t cushion_us = [] {
+		const char* value = std::getenv("KYTY_AUDIO_CUSHION_MS");
+		// (12-10, default 16 ms: 3 grains. The side ports 5-7 [FloatStereo/FloatMono] are not paced by the blocking wait,
+		// so their queue sat at 0-3 grains and a 100 ms game hitch emptied it: underruns, the cuts heard. The main port
+		// keeps 4+ grains on its own. 0 turns it off.)
+		return static_cast<uint64_t>(value != nullptr && *value != '\0' ? std::clamp(std::atoi(value), 0, 500) : 16) * 1000u;
 	}();
 	static const bool            log_queue = std::getenv("KYTY_AUDIO_LOG") != nullptr;
-	static std::atomic<uint32_t> empties {0}, clears {0}, trims {0}, fills {0}, stretches {0};
-	static std::atomic<uint64_t> stretched_us {0};
-	std::vector<uint8_t>         stretched;
-	const uint32_t               queued_bytes =
-	    log_queue || base_reserve_us != 0 ? SDL_GetQueuedAudioSize(port->audio_device) : 1u;
+	static std::atomic<uint32_t> empties {0}, clears {0}, trims {0};
+	// (Read always: one lock of SDL's queue a grain. The [audioout] line's underrun count, 10-27: crackles reported.)
+	const uint32_t queued_bytes = SDL_GetQueuedAudioSize(port->audio_device);
+	// (A stream that went on: a port the game left quiet for 200 ms and more is starting again, not underrunning.)
+	if (port->last_output_time != 0 && queue_size != 0 && now - port->last_output_time < 200000) {
+		if (queued_bytes == 0) {
+			AudioFix::g_underruns.fetch_add(1, std::memory_order_relaxed);
+			++port->stat_underruns;
+			++port->gap_underruns;
+			static const bool adapt = [] {
+				const char* value = std::getenv("KYTY_AUDIO_ADAPT");
+				return value == nullptr || std::string_view(value) != "0";
+			}();
+			if (adapt && ++port->underruns_total % 4 == 0 && port->reserve_us < 60000) {
+				port->reserve_us += 20000;
+				std::printf("AudioOut: type %d port: %u underruns, its reserve now %u ms (KYTY_AUDIO_ADAPT=0: fixed 40 ms)\n",
+				            port->type, port->underruns_total, static_cast<unsigned>((40000 + port->reserve_us) / 1000));
+				std::fflush(stdout);
+			}
+		}
+		const uint32_t grains = queued_bytes / queue_size;
+		port->stat_low_grains = std::min(port->stat_low_grains, grains);
+		port->gap_low_grains  = std::min(port->gap_low_grains, grains);
+	}
 	// (KYTY_AUDIO_LOG.) A main port's queue level before each output (ms), its lowest and highest every 2 s.
 	if (log_queue && port->type == 0 && queue_size != 0 && buffer_us != 0 && port->audio_device < 64) {
 		struct Level {
@@ -797,99 +794,95 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, const float* gains, b
 			            static_cast<double>(now - port->last_output_time) / 1000.0);
 		}
 	}
-	if (base_reserve_us != 0 && buffer_us != 0 && queue_size != 0) {
-		const bool first   = port->last_output_time == 0;
-		const bool ran_dry = !first && queued_bytes == 0;
-		if (port->reserve_us == 0) {
-			port->reserve_us = base_reserve_us;
-			port->calm_since = now;
-		}
-		// (A grain after a longer pause, a menu or a load, starts again behind the reserve without growing it.)
-		if (ran_dry && now - port->last_output_time < 300000) {
-			port->reserve_us = std::min<uint64_t>(port->reserve_us + 20000, 200000);
-			port->calm_since = now;
-		} else if (now - port->calm_since >= 60000000 && port->reserve_us > base_reserve_us) {
-			port->reserve_us = std::max<uint64_t>(base_reserve_us, port->reserve_us - 10000);
-			port->calm_since = now;
-		}
-		if (first || ran_dry) {
-			const auto           grains = (port->reserve_us + buffer_us - 1) / buffer_us;
-			std::vector<uint8_t> silence(static_cast<size_t>(queue_size * grains), port->audio_spec.silence);
+	if (cushion_us != 0 && buffer_us != 0) {
+		const auto cushion_grains = (cushion_us + buffer_us - 1) / buffer_us;
+		// (12-10: also after an underrun or a restart, whenever the queue is found empty: the cushion comes back, so the
+		// next hitch is absorbed too. The latency cap below and the trim keep it from growing.)
+		if (port->last_output_time == 0 || queued_bytes == 0) {
+			std::vector<uint8_t> silence(static_cast<size_t>(queue_size * cushion_grains), port->audio_spec.silence);
 			(void)SDL_QueueAudio(port->audio_device, silence.data(), static_cast<uint32_t>(silence.size()));
-			if (log_queue && ran_dry && port->type == 0 && now - port->last_output_time < 300000) {
-				std::printf("AudioOut: port type %d (device %u) reserve %.0f ms after a dropout%s\n", port->type,
-				            static_cast<unsigned>(port->audio_device), static_cast<double>(port->reserve_us) / 1000.0,
-				            GrainQuiet(queue_data, queue_size, port->audio_spec.format) ? " (near-silent)" : "");
+		} else if (const auto limit_grains = cushion_grains + (100000u + buffer_us - 1) / buffer_us;
+		           queued_bytes > queue_size * limit_grains) {
+			const auto count = trims.fetch_add(1, std::memory_order_relaxed) + 1;
+			if (log_queue && (count <= 40 || count % 100 == 0)) {
+				std::printf("AudioOut: port type %d grain left out (#%u): %.1f ms queued\n", port->type, count,
+				            static_cast<double>(queued_bytes) * static_cast<double>(buffer_us) / 1000.0 / queue_size);
 			}
-		} else {
-			const auto queued_us = static_cast<uint64_t>(queued_bytes) * buffer_us / queue_size;
-			const auto high_us   = port->reserve_us + 4 * buffer_us + 10000;
-			const bool quiet     = GrainQuiet(queue_data, queue_size, port->audio_spec.format);
-			if ((queued_us > high_us && quiet) || queued_us > high_us + 90000) {
-				const auto count = trims.fetch_add(1, std::memory_order_relaxed) + 1;
-				if (log_queue && (count <= 40 || count % 100 == 0)) {
-					std::printf("AudioOut: port type %d grain left out (#%u): %.1f ms queued%s\n", port->type, count,
-					            static_cast<double>(queued_us) / 1000.0, quiet ? " (near-silent)" : "");
-				}
-				return true;
-			}
-			if (queued_us * 2 < port->reserve_us && quiet) {
-				std::vector<uint8_t> silence(queue_size, port->audio_spec.silence);
-				(void)SDL_QueueAudio(port->audio_device, silence.data(), queue_size);
-				const auto count = fills.fetch_add(1, std::memory_order_relaxed) + 1;
-				if (log_queue && (count <= 40 || count % 100 == 0)) {
-					std::printf("AudioOut: port type %d silent grain added (#%u): %.1f ms queued\n", port->type, count,
-					            static_cast<double>(queued_us) / 1000.0);
-				}
-			} else if (queued_us * 2 < port->reserve_us && stretch && port->audio_spec.freq > 0) {
-				const auto     format   = port->audio_spec.format;
-				const uint32_t channels = port->audio_spec.channels;
-				const auto     freq     = static_cast<uint32_t>(port->audio_spec.freq);
-				const bool     little   = !SDL_AUDIO_ISBIGENDIAN(format);
-				uint32_t       added    = 0;
-				if (SDL_AUDIO_ISFLOAT(format) && SDL_AUDIO_BITSIZE(format) == 32 && little) {
-					added = StretchGrain<float>(port->recent, queue_data, queue_size, channels, freq, &stretched);
-				} else if (SDL_AUDIO_ISSIGNED(format) && SDL_AUDIO_BITSIZE(format) == 16 && little) {
-					added = StretchGrain<int16_t>(port->recent, queue_data, queue_size, channels, freq, &stretched);
-				}
-				if (added != 0) {
-					const uint64_t added_us = uint64_t {added} * 1000000u / freq;
-					const auto     count    = stretches.fetch_add(1, std::memory_order_relaxed) + 1;
-					const auto     total    = stretched_us.fetch_add(added_us, std::memory_order_relaxed) + added_us;
-					if (log_queue && (count <= 40 || count % 100 == 0)) {
-						std::printf("AudioOut: port type %d (device %u) grain stretched by %.1f ms "
-						            "(#%u, %.0f ms in all): %.1f ms queued\n",
-						            port->type, static_cast<unsigned>(port->audio_device),
-						            static_cast<double>(added_us) / 1000.0, count, static_cast<double>(total) / 1000.0,
-						            static_cast<double>(queued_us) / 1000.0);
-					}
-				}
-			}
-		}
-		// (The sound before the next grain, for its stretch: none across a gap.)
-		if (first || ran_dry) port->recent.clear();
-		const size_t keep = static_cast<size_t>(port->audio_spec.freq / 50) * port->audio_spec.channels *
-		                    SDL_AUDIO_BITSIZE(port->audio_spec.format) / 8;
-		const auto* bytes = static_cast<const uint8_t*>(queue_data);
-		port->recent.insert(port->recent.end(), bytes, bytes + queue_size);
-		if (port->recent.size() > keep) {
-			port->recent.erase(port->recent.begin(), port->recent.end() - static_cast<std::ptrdiff_t>(keep));
+			return true;
 		}
 	}
-	if (!stretched.empty()) {
-		queue_data = stretched.data();
-		queue_size = static_cast<uint32_t>(stretched.size());
+
+	// (ds-pc-port50) The latency cap (audio_latency.h): above the target the grain is played 2% shorter, far above it
+	// the queue starts again. The blocking path's own wait (below) keeps the queue under 40 ms + the reserve, so the
+	// target stays at least 60 ms above that: in normal play nothing is touched.
+	static const uint64_t cap_ms = [] {
+		const char* value = std::getenv("KYTY_AUDIO_MAX_LATENCY_MS");
+		return static_cast<uint64_t>(value != nullptr && *value != '\0' ? std::clamp(std::atoi(value), 0, 2000) : 100);
+	}();
+	std::vector<uint8_t> shortened;
+	if (cap_ms != 0 && buffer_us != 0 && queue_size != 0 && port->last_output_time != 0) {
+		const uint64_t target_us   = std::max<uint64_t>(cap_ms * 1000u, 100000u + port->reserve_us);
+		const uint64_t queued_us   = static_cast<uint64_t>(queued_bytes) * buffer_us / queue_size;
+		const uint32_t sample_size = SDL_AUDIO_BITSIZE(port->audio_spec.format) / 8u;
+		const uint32_t channels    = port->audio_spec.channels;
+		const uint32_t frames      = sample_size * channels != 0 ? queue_size / (sample_size * channels) : 0;
+		const auto     decision    = Latency::Decide(queued_us, target_us, frames);
+		static std::atomic<uint32_t> cap_clears {0}, cap_shortened {0};
+		if (decision.action == Latency::Action::Clear && AudioFix::Enabled()) {
+			// (KYTY_AUDIO_FIX: only this grain is left out; the queued sound plays on, no hole.)
+			AudioFix::g_cap_kept.fetch_add(1, std::memory_order_relaxed);
+			return true;
+		}
+		if (decision.action == Latency::Action::Clear) {
+			AudioFix::g_cap_clears.fetch_add(1, std::memory_order_relaxed);
+			SDL_ClearQueuedAudio(port->audio_device);
+			const auto count = cap_clears.fetch_add(1, std::memory_order_relaxed) + 1;
+			if (count <= 20 || count % 100 == 0) {
+				std::printf("AudioOut: port type %d: %.0f ms queued (cap %.0f ms): queue restarted (#%u)\n", port->type,
+				            static_cast<double>(queued_us) / 1000.0, static_cast<double>(target_us) / 1000.0, count);
+				std::fflush(stdout);
+			}
+		} else if (decision.action == Latency::Action::Shorten) {
+			const bool f32 = port->audio_spec.format == AUDIO_F32SYS;
+			const bool s16 = port->audio_spec.format == AUDIO_S16SYS;
+			if (!f32 && !s16) {
+				return true; // (another device format: the grain left out)
+			}
+			shortened.resize(static_cast<size_t>(decision.keep_frames) * sample_size * channels);
+			if (f32) {
+				Latency::Shorten(static_cast<const float*>(queue_data), frames, channels,
+				                 reinterpret_cast<float*>(shortened.data()), decision.keep_frames);
+			} else {
+				Latency::Shorten(static_cast<const int16_t*>(queue_data), frames, channels,
+				                 reinterpret_cast<int16_t*>(shortened.data()), decision.keep_frames);
+			}
+			queue_data = shortened.data();
+			queue_size = static_cast<uint32_t>(shortened.size());
+			const auto count = cap_shortened.fetch_add(1, std::memory_order_relaxed) + 1;
+			if (count == 1 || count % 1000 == 0) {
+				std::printf("AudioOut: port type %d: %.0f ms queued (cap %.0f ms): grains played 2%% shorter (#%u)\n",
+				            port->type, static_cast<double>(queued_us) / 1000.0, static_cast<double>(target_us) / 1000.0,
+				            count);
+				std::fflush(stdout);
+			}
+		}
 	}
 
 	if (blocking) {
-		constexpr uint64_t target_latency_us = 40000;
+		const uint64_t target_latency_us = 40000 + port->reserve_us;
 		const auto buffers =
 		    buffer_us != 0 ? static_cast<uint32_t>((target_latency_us + buffer_us - 1) / buffer_us)
 		                   : 2u;
-		const auto min_queued_size = queue_size * std::clamp(buffers, 2u, 16u);
+		const auto min_queued_size = queue_size * std::clamp(buffers, 2u, 32u);
 		const auto wait_start      = now;
 		while (SDL_GetQueuedAudioSize(port->audio_device) > min_queued_size) {
 			if (LibKernel::KernelGetProcessTime() - wait_start > 200000) {
+				if (AudioFix::Enabled()) {
+					// (KYTY_AUDIO_FIX: the device is stalled; stop waiting, keep what is queued.)
+					AudioFix::g_drain_kept.fetch_add(1, std::memory_order_relaxed);
+					break;
+				}
+				AudioFix::g_drain_clears.fetch_add(1, std::memory_order_relaxed);
 				SDL_ClearQueuedAudio(port->audio_device);
 				if (log_queue) {
 					std::printf("AudioOut: port type %d queue cleared after 200 ms without draining (#%u)\n", port->type,
@@ -901,10 +894,30 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, const float* gains, b
 		}
 	}
 
-	if (SDL_QueueAudio(port->audio_device, queue_data, queue_size) < 0) {
-		LOGF("AudioOut: SDL_QueueAudio failed: %s\n", SDL_GetError());
-		return false;
+	// (12-10) After an underrun (the device played silence) the grain comes in with a 2 ms fade, not a step: no click.
+	thread_local std::vector<uint8_t> faded;
+	if (port->last_output_time != 0 && queued_bytes == 0 && queue_size > 0 &&
+	    (port->audio_spec.format == AUDIO_F32SYS || port->audio_spec.format == AUDIO_S16SYS)) {
+		const bool     f32    = port->audio_spec.format == AUDIO_F32SYS;
+		const uint32_t ch     = std::max<uint32_t>(port->audio_spec.channels, 1u);
+		const uint32_t ssize  = f32 ? 4u : 2u;
+		const uint32_t frames = queue_size / (ssize * ch);
+		const uint32_t ramp   = std::min<uint32_t>(frames, std::max(1, port->audio_spec.freq / 500));
+		faded.assign(static_cast<const uint8_t*>(queue_data), static_cast<const uint8_t*>(queue_data) + queue_size);
+		for (uint32_t f = 0; f < ramp; f++) {
+			const float g = static_cast<float>(f) / static_cast<float>(ramp);
+			for (uint32_t c = 0; c < ch; c++) {
+				if (f32) {
+					reinterpret_cast<float*>(faded.data())[f * ch + c] *= g;
+				} else {
+					auto& v = reinterpret_cast<int16_t*>(faded.data())[f * ch + c];
+					v       = static_cast<int16_t>(static_cast<float>(v) * g);
+				}
+			}
+		}
+		queue_data = faded.data();
 	}
+
 
 	// A pad speaker port reaches this point only when the pad did not take it (see above): its
 	// samples belong on the main output alone.
@@ -924,8 +937,8 @@ Audio::Id Audio::AudioOutOpen(int type, uint32_t samples_num, uint32_t freq, For
 			port.freq             = freq;
 			port.format           = format;
 			port.last_output_time = 0;
-			port.reserve_us       = 0;
-			port.calm_since       = 0;
+			port.gap_heard        = false;
+			port.gap_blocks       = 0;
 
 			switch (format) {
 				case Format::Signed16bitMono:
@@ -1003,6 +1016,15 @@ bool Audio::AudioOutHasDevice(Id handle) {
 	        m_out_ports[handle.GetId()].used && m_out_ports[handle.GetId()].audio_device != 0);
 }
 
+int Audio::AudioOutDeviceChannels(Id handle) {
+	Common::LockGuard lock(m_mutex);
+	if (handle.GetId() < 0 || handle.GetId() >= OUT_PORTS_MAX || !m_out_ports[handle.GetId()].used ||
+	    m_out_ports[handle.GetId()].audio_device == 0) {
+		return 0;
+	}
+	return m_out_ports[handle.GetId()].audio_spec.channels;
+}
+
 bool Audio::AudioOutGetStatus(Id handle, int* type, int* channels_num) {
 	Common::LockGuard lock(m_mutex);
 
@@ -1055,6 +1077,91 @@ bool Audio::AudioOutSetVolume(Id handle, uint32_t bitflag, const int* volume) {
 	return false;
 }
 
+// KYTY_AUDIO_STATS: every 5 s, each port's blocks and per-channel peak (what the game sent, before any downmix).
+void Audio::NoteOutputs(const OutputParam* params, uint32_t num) {
+	static std::mutex stats_mutex;
+	static double     last = 0.0;
+	std::scoped_lock  lock(stats_mutex);
+	for (uint32_t i = 0; i < num; i++) {
+		auto& port = m_out_ports[params[i].handle.GetId()];
+		if (params[i].data == nullptr || port.channels_num <= 0) continue;
+		port.stat_blocks++;
+		const auto channels = static_cast<uint32_t>(port.channels_num);
+		const int  encoding = FormatIsFloat(port.format) ? 2 : 0;
+		for (uint32_t frame = 0; frame < port.samples_num; frame += 4) {
+			for (uint32_t ch = 0; ch < channels && ch < 12; ch++) {
+				const auto  index = static_cast<size_t>(frame) * channels + ch;
+				const float v     = encoding == 2 ? std::fabs(static_cast<const float*>(params[i].data)[index])
+				                                  : std::fabs(static_cast<float>(static_cast<const int16_t*>(params[i].data)[index]) / 32768.0f);
+				if (v > port.stat_peak[ch] && std::isfinite(v)) port.stat_peak[ch] = v;
+			}
+		}
+	}
+	const double now = AudioInternal::StatsSeconds();
+	if (last == 0.0) last = now;
+	if (now - last < 5.0) return;
+	last = now;
+	for (int id = 0; id < OUT_PORTS_MAX; id++) {
+		auto& port = m_out_ports[id];
+		if (!port.used || port.stat_blocks == 0) continue;
+		char peaks[160] {};
+		size_t at = 0;
+		for (int ch = 0; ch < port.channels_num && ch < 12; ch++)
+			at += static_cast<size_t>(std::snprintf(peaks + at, sizeof(peaks) - at, " %.3f", static_cast<double>(port.stat_peak[ch])));
+		const uint32_t underruns = std::exchange(port.stat_underruns, 0u);
+		const uint32_t low       = std::exchange(port.stat_low_grains, UINT32_MAX);
+		std::printf("[audioout] port %d type %d %s, device %u ch: %u blocks, underruns %u, lowest queue %d grains, peak per channel%s\n",
+		            id, port.type, Common::EnumName(port.format).c_str(), static_cast<unsigned>(port.audio_spec.channels),
+		            port.stat_blocks, underruns, low == UINT32_MAX ? -1 : static_cast<int>(low), peaks);
+		port.stat_blocks = 0;
+		std::fill(std::begin(port.stat_peak), std::end(port.stat_peak), 0.0f);
+	}
+}
+
+// [audiogap] (always on): a main port's blocks that the game sent all silent (peak < 1e-4) for 150 ms and more after
+// sound: one line when sound comes back. The scan stops at the first loud sample, so normal play reads a few samples.
+// Tells a silence the game wrote (decode/mixer) from one after the emulator (underruns, device events: [audiodev]).
+void Audio::NoteSilenceGap(PortOut* port, const void* data) {
+	if (data == nullptr || port->channels_num <= 0 || port->freq == 0) return;
+	const size_t count  = static_cast<size_t>(port->samples_num) * static_cast<size_t>(port->channels_num);
+	bool         silent = true;
+	if (FormatIsFloat(port->format)) {
+		const auto* f = static_cast<const float*>(data);
+		for (size_t k = 0; k < count; k++)
+			if (std::fabs(f[k]) >= 1e-4f) { silent = false; break; }
+	} else {
+		const auto* v = static_cast<const int16_t*>(data);
+		for (size_t k = 0; k < count; k++)
+			if (v[k] > 3 || v[k] < -3) { silent = false; break; }
+	}
+	const uint64_t now = LibKernel::KernelGetProcessTime();
+	if (silent) {
+		if (!port->gap_heard) return;
+		if (port->gap_blocks++ == 0) {
+			port->gap_start      = now;
+			port->gap_underruns  = 0;
+			port->gap_low_grains = UINT32_MAX;
+		}
+		return;
+	}
+	if (port->gap_heard && port->gap_blocks != 0) {
+		const uint64_t ms = static_cast<uint64_t>(port->gap_blocks) * port->samples_num * 1000u / port->freq;
+		if (ms >= 150) {
+			const uint32_t errors = AudioInternal::g_ajm_errors.exchange(0, std::memory_order_relaxed);
+			const uint32_t code   = AudioInternal::g_ajm_last_code.load(std::memory_order_relaxed);
+			std::printf("[audiogap] port %d: silencio de %llu ms a los %.1f s (bloques del juego en cero; cola %d grains, underruns %u; "
+			            "errores AJM desde el anterior %u, ultimo codigo 0x%08x)\n",
+			            static_cast<int>(port - m_out_ports), static_cast<unsigned long long>(ms),
+			            static_cast<double>(port->gap_start) / 1e6,
+			            port->gap_low_grains == UINT32_MAX ? -1 : static_cast<int>(port->gap_low_grains), port->gap_underruns,
+			            errors, code);
+			std::fflush(stdout);
+		}
+	}
+	port->gap_heard  = true;
+	port->gap_blocks = 0;
+}
+
 uint32_t Audio::AudioOutOutputs(OutputParam* params, uint32_t num, bool blocking) {
 	EXIT_NOT_IMPLEMENTED(num == 0);
 	EXIT_NOT_IMPLEMENTED(!AudioOutValid(params[0].handle));
@@ -1085,6 +1192,18 @@ uint32_t Audio::AudioOutOutputs(OutputParam* params, uint32_t num, bool blocking
 	// prevent their SDL queues from building an underrun cushion.
 	if (blocking && max_wait_time != 0 && !any_port_has_device) {
 		Common::Thread::SleepMicro(max_wait_time);
+	}
+
+	if (AudioInternal::StatsWanted()) NoteOutputs(params, num);
+	for (uint32_t i = 0; i < num; i++) {
+		auto& port = m_out_ports[params[i].handle.GetId()];
+		if (port.type == AUDIO_OUT_PORT_TYPE_MAIN && port.audio_device != 0) {
+			NoteSilenceGap(&port, params[i].data);
+			if (port.last_output_time != 0 && current_time > port.last_output_time)
+				AudioFix::NoteGap(current_time - port.last_output_time);
+			AudioFix::OnMainOutput(current_time);
+			AudioVigia::NoteOutput(); // (audio-vigia: [audio-hueco], que tiene parado el sonido en un corte)
+		}
 	}
 
 	for (uint32_t i = 0; i < num; i++) {
@@ -1217,6 +1336,9 @@ int KYTY_SYSV_ABI AudioOutOpen(int user_id, int type, int index, uint32_t len, u
 	EXIT_IF(g_audio == nullptr);
 
 	auto id = g_audio->AudioOutOpen(type, len, freq, format);
+	// (In the run log: the game's output ports.)
+	std::printf("AudioOut port: type %d, %u samples, %u Hz, %s -> %s\n", type, len, freq, Common::EnumName(format).c_str(),
+	            id.IsValid() ? "opened" : "refused (port full)");
 
 	if (!id.IsValid()) {
 		return AUDIO_OUT_ERROR_PORT_FULL;
@@ -2401,6 +2523,7 @@ int KYTY_SYSV_ABI Ngs2SystemQueryBufferSize(const Ngs2SystemOption* option,
 int KYTY_SYSV_ABI Ngs2SystemCreate(const Ngs2SystemOption*      option,
                                    const Ngs2ContextBufferInfo* buffer_info, uintptr_t* handle) {
 	PRINT_NAME();
+	std::printf("NGS2: system created (the emulator's NGS2 mixes nothing: voices through it stay silent)\n");
 
 	EXIT_NOT_IMPLEMENTED(buffer_info == nullptr);
 	EXIT_NOT_IMPLEMENTED(handle == nullptr);
