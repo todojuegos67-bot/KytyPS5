@@ -2067,6 +2067,8 @@ void WindowContext::CreateVulkan() {
 		AddSecondaryExtensions(available_extensions, device_extensions);
 		AddCopyMemoryIndirectExtension(available_extensions, device_extensions);
 		AntiLag::AddDeviceExtension(available_extensions, device_extensions); // (KYTY_LOW_LATENCY)
+		// (Traído de kytyps5, GPL-2) KYTY_REFLEX: NVIDIA Reflex propio sin DLSS-G (VK_NV_low_latency2 + VK_KHR_present_id).
+		AntiLag::ReflexAddDeviceExtensions(graphic_ctx.physical_device, available_extensions, device_extensions);
 		// KYTY_FSR4=1 (Linux): the extensions AMD's FSR 4 shaders and Vulkan backend use (fsr4-linux.h).
 		Fsr4Linux::AddDeviceExtensions(available_extensions, device_extensions);
 		// (fork) Nuestro FSR 4 (KYTY_UPSCALER=fsr4, or every upscaler live): compute derivatives, integer dot product.

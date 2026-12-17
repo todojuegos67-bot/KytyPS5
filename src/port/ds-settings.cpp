@@ -123,6 +123,8 @@ const Choice kAntiLagOther[] = {{"no", "Anti-Lag: no"}, {"normal", "Anti-Lag"}, 
 const int    kAntiLagOtherCount = 3;
 const Choice kAntiLagDlssg[] = {{"reflex", "Reflex (NVIDIA)"}, {"normal", "Anti-Lag"}, {"ultra", "Anti-Lag Ultra"}};
 const int    kAntiLagDlssgCount = 3;
+const Choice kReflexOwn[] = {{"off", "Reflex: Off"}, {"on", "Reflex: On"}, {"boost", "Reflex: Boost"}};
+const int    kReflexOwnCount = 3;
 const Choice kRtReflLevels[] = {{"0", "No"}, {"1", "Bajo"}, {"2", "Medio"}, {"3", "Alto"}, {"4", "Ultra"}, {"5", "Extremo"},
                               {"6", "H\xC3\xAD" "brido"}}; // (refl-hybrid-1028) Hibrido = Alto + the hardware fill
 const int    kRtReflLevelCount = 7;
@@ -439,6 +441,8 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	// (before 10-27 "antilag" was a box, written 0 by default: the launcher's default, auto, either way)
 	str("antilag_modo", s->antilag_mode);
 	str("antilag_dlssg", s->antilag_dlssg);
+	str("reflex", s->reflex);
+	if (s->reflex != "on" && s->reflex != "boost") s->reflex = "off";
 	boo("simular_ram_16gb", s->simulate_ram16);
 	s->simulate_ram16 = false; // (11-12) option removed: always off
 	boo("rt_reflejos", s->rt_reflections);
@@ -686,7 +690,9 @@ std::string SettingsText(const Settings& s) {
 	  << "; ultra, no. En los modos Souls ligero, equilibrado y low profile va siempre el nuestro en Ultra.\n"
 	  << "antilag_modo=" << s.antilag_mode << "\n"
 	  << "; Con la frame generation de NVIDIA: reflex (recomendado), normal o ultra (el nuestro, con Reflex apagado)\n"
-	  << "antilag_dlssg=" << s.antilag_dlssg << "\n\n"
+	  << "antilag_dlssg=" << s.antilag_dlssg << "\n"
+	  << "; NVIDIA sin DLSS-G ni DLSS: Reflex propio off, on o boost (con DLSS / DLSS-G manda el de NVIDIA)\n"
+	  << "reflex=" << s.reflex << "\n\n"
 	  << "[Gráficos]\n"
 	  << "; Modos Souls: ninguno; low (PC low profile: 900p con FSR, todo en bajo, 30 reales x2 AMD); ligero (gráficas de 8 GB: 30 reales x2 AMD, ligero + 40 reales x2 AMD, para monitores de más de 60 Hz, FSR Calidad, texturas y sombras medio);\n"
 	  << "; equilibrado (45 reales x2 AMD, texturas, distancia y sombras alto); ultra (RTX 5060-5070 Ti, RX 9070);\n"
@@ -1493,6 +1499,8 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		sets.emplace_back("KYTY_LOWLAT", "1");
 		sets.emplace_back("KYTY_LOWLAT_QUEUE", s.antilag_dlssg == "ultra" ? "1" : "2");
 	}
+	// (Traído de kytyps5, GPL-2) Reflex propio: NVIDIA sin DLSS-G (con DLSS el propio no se activa: anti-lag.cpp).
+	if (pc.nvidia && !dlss_fg && (s.reflex == "on" || s.reflex == "boost")) sets.emplace_back("KYTY_REFLEX", s.reflex);
 	if (own_al) {
 		sets.emplace_back("KYTY_LOWLAT", "1");
 		sets.emplace_back("KYTY_LOWLAT_QUEUE", al == "ultra" ? "1" : "2");
@@ -2484,7 +2492,7 @@ bool NeedsRestart(const Settings& l, const Settings& n) {
 	       l.height != n.height || l.hdr != n.hdr || l.vsync != n.vsync || l.gsync != n.gsync ||
 	       l.unlock_fps != n.unlock_fps || l.aspect_fit != n.aspect_fit || l.aspect != n.aspect || l.res != n.res ||
 	       l.dlss_preset != n.dlss_preset || l.framegen != n.framegen || l.souls_mode != n.souls_mode ||
-	       l.antilag_mode != n.antilag_mode || l.antilag_dlssg != n.antilag_dlssg || l.shadows != n.shadows ||
+	       l.antilag_mode != n.antilag_mode || l.antilag_dlssg != n.antilag_dlssg || l.reflex != n.reflex || l.shadows != n.shadows ||
 	       l.shadows_far != n.shadows_far || l.draw_far != n.draw_far ||
 	       l.detail != n.detail || l.reflections != n.reflections || l.object_fade != n.object_fade || l.aa_sharp != n.aa_sharp ||
 	       l.shadow_edges != n.shadow_edges || l.corner_shadow != n.corner_shadow || l.rt_reflections != n.rt_reflections ||

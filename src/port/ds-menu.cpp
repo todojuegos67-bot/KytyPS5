@@ -3826,7 +3826,11 @@ void Draw(float width, float height) {
 					if (fg.rfind("dlss", 0) == 0) {
 						ChoiceRow("Anti-Lag", true, kAntiLagDlssg, kAntiLagDlssgCount, s.antilag_dlssg,
 						          "Con la frame generation de NVIDIA (DLSS-G). Reflex: el de NVIDIA (recomendado). Anti-Lag / Ultra: el nuestro con Reflex apagado, para comparar cual va mejor.");
-					} else if (fg.rfind("amd", 0) == 0) {
+					}
+					if (nvidia && fg.rfind("dlss", 0) != 0) // (kytyps5) Reflex propio, NVIDIA sin DLSS-G
+						ChoiceRow("Reflex", true, kReflexOwn, kReflexOwnCount, s.reflex,
+						          "NVIDIA sin DLSS-G: Reflex propio (menos retraso del mando). Con DLSS o DLSS-G manda el de NVIDIA. Reiniciar.");
+					if (fg.rfind("amd", 0) == 0) {
 						std::string al = s.antilag_mode == "auto" || s.antilag_mode.empty() ? (g_rt.pc.amd ? "amd2" : "normal") : s.antilag_mode;
 						std::string ultra = "ultra";
 						ImGui::BeginDisabled(fixed);
@@ -5281,6 +5285,9 @@ void LauncherFrameGen(Settings& s) {
 		            146, 260))
 			s.antilag_mode = al;
 	}
+	if (g_rt.pc.nvidia && s.framegen.rfind("dlss", 0) != 0) // (kytyps5) Reflex propio, NVIDIA sin DLSS-G
+		LChoice("Reflex", kReflexOwn, kReflexOwnCount, s.reflex,
+		        "NVIDIA sin DLSS-G: Reflex propio (menos retraso del mando). Con DLSS o DLSS-G manda el de NVIDIA.", 146, 260);
 	ImGui::EndDisabled();
 	BoxEnd();
 }

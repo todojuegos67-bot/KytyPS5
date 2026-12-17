@@ -80,6 +80,8 @@ extern const int     kAntiLagAmdCount;
 extern const Choice  kAntiLagOther[]; // the AMD frame generation's, on NVIDIA / Intel
 extern const int     kAntiLagOtherCount;
 extern const Choice  kAntiLagDlssg[]; // NVIDIA frame generation's
+extern const Choice  kReflexOwn[];    // (kytyps5) NVIDIA without DLSS-G: Reflex Off / On / Boost
+extern const int     kReflexOwnCount;
 extern const int     kAntiLagDlssgCount;
 // (10-28, ds-torch-1028's launcher) The screen-space RT set (c3e58bd5) and the new passes: their rows' levels.
 extern const Choice  kRtReflLevels[];  // Reflejos RT: No, Bajo, Medio, Alto, Ultra, Extremo (KYTY_RT_REFLECTIONS 0-5), Hibrido (6: Alto + KYTY_RT_REFLECTIONS_HYBRID)
@@ -189,6 +191,7 @@ struct Settings {
 	bool        antilag = false;     // (before 10-27) KYTY_ANTILAG: now antilag_mode
 	std::string antilag_mode = "auto"; // AMD frame generation: auto (amd2 on AMD, normal else), amd2, normal, ultra, no
 	std::string antilag_dlssg = "reflex"; // NVIDIA frame generation: reflex, normal, ultra (ours, Reflex off)
+	std::string reflex = "off"; // (Traído de kytyps5, GPL-2) NVIDIA without DLSS-G: off, on, boost (KYTY_REFLEX, ours)
 	// [Graficos] (10-23, the launcher's "Calidad grafica" and "Modos Souls")
 	std::string souls_mode = "ninguno"; // ninguno, ligero (30 x2 AMD), equilibrado (45 x2 AMD), ultra, extremo, low (PC low profile)
 	bool        gpu8 = false;        // Optimizacion tarjetas 8 GB (the menu sets the light preset)

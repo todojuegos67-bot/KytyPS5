@@ -397,6 +397,7 @@ public:
 	void                 RecordShow(CommandBuffer& command, const VulkanImage& source);
 	uint64_t             Submit(CommandScheduler& scheduler);
 	[[nodiscard]] Status Present();
+	void                 SetPresentId(uint64_t id) noexcept { m_present_id = id; } // (KYTY_REFLEX: VkPresentIdKHR, 0 none)
 
 	[[nodiscard]] uint32_t ImageCount() const noexcept {
 		return static_cast<uint32_t>(m_images.size());
@@ -447,6 +448,7 @@ private:
 	std::unique_ptr<SystemOverlay> m_system_overlay;
 	uint32_t                    m_image_index = static_cast<uint32_t>(-1);
 	uint32_t                    m_frame_index = 0;
+	uint64_t                    m_present_id  = 0;
 	vk::Rect2D                  m_present_region {};
 	// RecordDitheredCopy's: made on its first use and kept (a pipeline for each 8-bit format, B8G8R8A8 and R8G8B8A8, and
 	// for each HDR10 one, A2B10G10R10 and A2R10G10B10, the tone mapping's).
@@ -1436,6 +1438,8 @@ void Swapchain::Create() {
 		create_info.pNext               = &exclusive;
 	}
 #endif
+	// (Traído de kytyps5, GPL-2) KYTY_REFLEX: the swapchain made with latency mode (FSR's only through the patched DLL).
+	create_info.pNext = AntiLag::ReflexChainSwapchain(const_cast<void*>(create_info.pNext), FrameGen::OwnsSwapchain());
 	// KYTY_FRAMEGEN_BACKEND=fsr: FSR's frame generation swapchain, made and used through its own functions.
 	if (FrameGen::OwnsSwapchain()) {
 		RequireVulkanSuccess(FrameGen::CreateSwapchain(graphics, create_info, &m_handle), "FSR frame generation swapchain");
@@ -1459,6 +1463,7 @@ void Swapchain::Create() {
 		                     "vkCreateSwapchainKHR");
 	}
 	EXIT_IF(m_handle == nullptr);
+	AntiLag::ReflexOnSwapchain(static_cast<VkSwapchainKHR>(m_handle), FrameGen::OwnsSwapchain());
 	UpdateExclusive(); // (KYTY_EXCLUSIVE_FULLSCREEN=1: tomada ya si la ventana tiene el foco.)
 	if (Config::HdrEnabled()) {
 		std::printf("Vulkan presentation: %s\n", m_hdr_active ? "HDR10 (PQ)" : "SDR");
@@ -1541,6 +1546,7 @@ void Swapchain::Destroy() {
 	// its frames may still wait on the semaphores and read the images' views below. Its context goes first (its
 	// destruction waits for its own work), then those. (An RTX 2060 SUPER on a 165 Hz display lost the device leaving
 	// full screen with F11, issue #174; never on an RTX 5090 at 60 Hz.)
+	if (m_handle != nullptr) AntiLag::ReflexOnSwapchain(VK_NULL_HANDLE, false); // (KYTY_REFLEX: no marks on it any more)
 	if (m_handle != nullptr && FrameGen::OwnsSwapchain()) {
 		FrameGen::DestroySwapchain(graphics, m_handle);
 		m_handle = nullptr;
@@ -2128,6 +2134,12 @@ Swapchain::Status Swapchain::Present() {
 	present.pImageIndices      = &m_image_index;
 	present.pWaitSemaphores    = &ready;
 	present.waitSemaphoreCount = 1;
+	vk::PresentIdKHR present_id {};
+	if (m_present_id != 0) { // (KYTY_REFLEX: the frame's number, the id of its latency markers)
+		present_id.swapchainCount = 1;
+		present_id.pPresentIds    = &m_present_id;
+		present.pNext             = &present_id;
+	}
 
 	FpsCapWait(m_window.window); // (KYTY_FPS_CAP with KYTY_FLIP_WHEN_READY)
 	UpdateExclusive(); // (KYTY_EXCLUSIVE_FULLSCREEN=1: foco ganado o perdido; Traído de todojuegos67-bot/kytyps5, GPL-2)
@@ -2509,8 +2521,11 @@ void Presenter::Present(Frame& frame, bool reuse) {
 			                        swapchain.ImageCount());
 		}
 		if (!reuse) AntiLag::Present(frame.anti_lag_frame);
+		swapchain.SetPresentId(reuse ? 0 : AntiLag::ReflexPresentId(frame.anti_lag_frame)); // (KYTY_REFLEX)
 		const auto present_start = std::chrono::steady_clock::now();
 		status = swapchain.Present();
+		swapchain.SetPresentId(0);
+		if (!reuse && status == Swapchain::Status::Success) AntiLag::ReflexAfterPresent(frame.anti_lag_frame);
 		const auto present_took = std::chrono::steady_clock::now() - present_start;
 		if (generate) {
 			FrameGen::AfterPresent();

@@ -1,5 +1,7 @@
 #include "local/anti-lag.h"
 
+#include "local/frame-gen.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -10,6 +12,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 namespace Libs::Graphics::AntiLag {
 
@@ -174,6 +180,118 @@ void PaceInput() {
 	}
 }
 
+// ---- (Traído de todojuegos67-bot/kytyps5, GPL-2) NVIDIA Reflex propio (KYTY_REFLEX) ----
+int ReflexLevel() { // 0 off, 1 on, 2 boost
+	static const int level = [] {
+		const char* v = std::getenv("KYTY_REFLEX");
+		if (v == nullptr) return 0;
+		if (std::strcmp(v, "boost") == 0 || std::strcmp(v, "2") == 0) return 2;
+		if (std::strcmp(v, "on") == 0 || std::strcmp(v, "1") == 0) return 1;
+		return 0;
+	}();
+	return level;
+}
+void ReflexLog(const char* text) {
+	std::printf("[reflex] %s\n", text);
+	std::fflush(stdout);
+}
+bool                        g_rx_ext    = false; // both extensions added to the device
+std::atomic<bool>           g_rx_active {false};
+VkDevice                    g_rx_device = VK_NULL_HANDLE;
+PFN_vkSetLatencySleepModeNV g_rx_sleep_mode = nullptr;
+PFN_vkLatencySleepNV        g_rx_sleep      = nullptr;
+PFN_vkSetLatencyMarkerNV    g_rx_marker     = nullptr;
+PFN_vkWaitSemaphores        g_rx_wait       = nullptr;
+PFN_vkDestroySemaphore      g_rx_destroy_semaphore = nullptr;
+std::mutex                  g_rx_mutex;
+VkSwapchainKHR              g_rx_swapchain       = VK_NULL_HANDLE;
+bool                        g_rx_fsr_real        = false; // g_rx_swapchain is FSR's real one: its DLL marks the presents
+VkSemaphore                 g_rx_semaphore       = VK_NULL_HANDLE;
+uint64_t                    g_rx_semaphore_value = 0;
+uint64_t                    g_rx_last_id         = 0; // the last present id on g_rx_swapchain
+VkSwapchainLatencyCreateInfoNV g_rx_create {};
+std::atomic<uint64_t>       g_rx_flips {0};        // guest flips numbered (the frame index)
+std::atomic<uint64_t>       g_rx_input_frame {0};  // the frame whose input was marked
+std::atomic<uint64_t>       g_rx_frames {0}, g_rx_sleeps {0}, g_rx_slept_us {0};
+
+using RealSwapchainFn = VkSwapchainKHR (*)(VkSwapchainKHR);
+RealSwapchainFn FsrRealSwapchain() {
+#if defined(_WIN32)
+	HMODULE module = GetModuleHandleA("amd_fidelityfx_vk.dll");
+	if (module == nullptr) return nullptr;
+	return reinterpret_cast<RealSwapchainFn>(reinterpret_cast<void*>(GetProcAddress(module, "kytyFfxGetRealSwapchainVK")));
+#else
+	return nullptr;
+#endif
+}
+
+// Streamline doing DLSS-G or DLSS: its Reflex rules.
+bool StreamlineOwnsReflex() {
+	return (FrameGen::Requested() && !FrameGen::UsesFsr()) || FrameGen::UpscalerKind() == 1;
+}
+
+void ReflexMarker(VkLatencyMarkerNV marker, uint64_t frame) {
+	std::lock_guard lock(g_rx_mutex);
+	if (g_rx_swapchain == VK_NULL_HANDLE || frame == 0) return;
+	VkSetLatencyMarkerInfoNV info {};
+	info.sType     = VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV;
+	info.presentID = frame;
+	info.marker    = marker;
+	g_rx_marker(g_rx_device, g_rx_swapchain, &info);
+}
+
+// The game's controller read: the first after a flip starts the next frame (sleep, SIMULATION_START, INPUT_SAMPLE).
+void ReflexInput() {
+	const uint64_t frame  = g_rx_flips.load(std::memory_order_acquire) + 1;
+	uint64_t       marked = g_rx_input_frame.load(std::memory_order_relaxed);
+	if (marked >= frame || !g_rx_input_frame.compare_exchange_strong(marked, frame, std::memory_order_acq_rel)) return;
+	uint64_t value = 0;
+	{
+		std::lock_guard lock(g_rx_mutex);
+		if (g_rx_swapchain != VK_NULL_HANDLE) {
+			VkLatencySleepInfoNV info {};
+			info.sType           = VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV;
+			info.signalSemaphore = g_rx_semaphore;
+			info.value           = g_rx_semaphore_value + 1;
+			if (g_rx_sleep(g_rx_device, g_rx_swapchain, &info) == VK_SUCCESS) value = ++g_rx_semaphore_value;
+		}
+	}
+	if (value != 0) { // (without the lock: the driver signals when the frame should start; at most 50 ms)
+		const auto          start = std::chrono::steady_clock::now();
+		VkSemaphoreWaitInfo wait {};
+		wait.sType          = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+		wait.semaphoreCount = 1;
+		wait.pSemaphores    = &g_rx_semaphore;
+		wait.pValues        = &value;
+		(void)g_rx_wait(g_rx_device, &wait, 50'000'000);
+		const auto us = static_cast<uint64_t>(
+		    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
+		if (us > 100) g_rx_sleeps.fetch_add(1, std::memory_order_relaxed);
+		g_rx_slept_us.fetch_add(us, std::memory_order_relaxed);
+	}
+	ReflexMarker(VK_LATENCY_MARKER_SIMULATION_START_NV, frame);
+	ReflexMarker(VK_LATENCY_MARKER_INPUT_SAMPLE_NV, frame);
+}
+
+// The guest flip: the game's CPU frame ends; the emulator's translation and submission of it follow.
+uint64_t ReflexFlip() {
+	const uint64_t frame = g_rx_flips.fetch_add(1, std::memory_order_acq_rel) + 1;
+	ReflexMarker(VK_LATENCY_MARKER_SIMULATION_END_NV, frame);
+	ReflexMarker(VK_LATENCY_MARKER_RENDERSUBMIT_START_NV, frame);
+	return frame;
+}
+
+void ReflexPresent(uint64_t frame) {
+	if (frame == 0) return;
+	ReflexMarker(VK_LATENCY_MARKER_RENDERSUBMIT_END_NV, frame);
+	bool fsr = false;
+	{
+		std::lock_guard lock(g_rx_mutex);
+		fsr = g_rx_fsr_real;
+	}
+	if (!fsr) ReflexMarker(VK_LATENCY_MARKER_PRESENT_START_NV, frame);
+}
+
 } // namespace
 
 bool Requested() {
@@ -236,7 +354,41 @@ void ChainFeature(vk::PhysicalDevice physical_device, const std::vector<const ch
 	g_feature         = true;
 }
 
+static void ReflexOnDevice(vk::Device device) {
+	if (!g_rx_ext || device == nullptr) return;
+	const auto dev       = static_cast<VkDevice>(device);
+	const auto get       = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
+	g_rx_sleep_mode      = reinterpret_cast<PFN_vkSetLatencySleepModeNV>(get(dev, "vkSetLatencySleepModeNV"));
+	g_rx_sleep           = reinterpret_cast<PFN_vkLatencySleepNV>(get(dev, "vkLatencySleepNV"));
+	g_rx_marker          = reinterpret_cast<PFN_vkSetLatencyMarkerNV>(get(dev, "vkSetLatencyMarkerNV"));
+	g_rx_wait            = reinterpret_cast<PFN_vkWaitSemaphores>(get(dev, "vkWaitSemaphores"));
+	g_rx_destroy_semaphore = reinterpret_cast<PFN_vkDestroySemaphore>(get(dev, "vkDestroySemaphore"));
+	auto create_semaphore  = reinterpret_cast<PFN_vkCreateSemaphore>(get(dev, "vkCreateSemaphore"));
+	if (g_rx_sleep_mode == nullptr || g_rx_sleep == nullptr || g_rx_marker == nullptr || g_rx_wait == nullptr ||
+	    create_semaphore == nullptr) {
+		ReflexLog("apagado: el driver no da las funciones de VK_NV_low_latency2");
+		return;
+	}
+	VkSemaphoreTypeCreateInfo type {};
+	type.sType         = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+	type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+	VkSemaphoreCreateInfo info {};
+	info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+	info.pNext = &type;
+	if (create_semaphore(dev, &info, nullptr, &g_rx_semaphore) != VK_SUCCESS) {
+		g_rx_semaphore = VK_NULL_HANDLE;
+		ReflexLog("apagado: no se pudo crear su semaforo");
+		return;
+	}
+	g_rx_device = dev;
+	g_rx_active.store(true, std::memory_order_release);
+	std::printf("[reflex] NVIDIA Reflex propio: %s (VK_NV_low_latency2 + VK_KHR_present_id; sin limite de fps; se activa con el "
+	            "swapchain)\n", ReflexLevel() == 2 ? "Boost" : "On");
+	std::fflush(stdout);
+}
+
 void OnDevice(vk::Device device) {
+	ReflexOnDevice(device);
 	if (!g_feature || device == nullptr) return;
 	g_update = reinterpret_cast<PFN_vkAntiLagUpdateAMD>(
 	    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr(static_cast<VkDevice>(device), "vkAntiLagUpdateAMD"));
@@ -251,10 +403,12 @@ bool Enabled() {
 
 void Input() {
 	PaceInput(); // (KYTY_PAD_LATE_MS / KYTY_FLIP_QUEUE_LIMIT: before the sample)
+	if (ReflexActive()) ReflexInput(); // (KYTY_REFLEX: the driver's sleep, then the frame's first marks)
 	if (LatencyOn()) {
 		int64_t zero = 0;
 		g_lat_input_ns.compare_exchange_strong(zero, NowNs(), std::memory_order_relaxed);
 	}
+	if (ReflexActive()) return; // (one pacer: Reflex in place of ours)
 	if (g_update == nullptr && OwnOn()) {
 		const uint64_t limit = static_cast<uint64_t>(OwnQueue());
 		const auto     ahead = [limit] {
@@ -299,7 +453,7 @@ static uint64_t FlipMarked() {
 }
 
 uint64_t Flip() {
-	uint64_t f = FlipMarked();
+	uint64_t f = ReflexActive() ? ReflexFlip() : FlipMarked();
 	if (LatencyOn()) { // (KYTY_LATENCY: the frame this flip shows numbered; its first controller read kept by that number)
 		if (f == 0) f = g_lat_flips.fetch_add(1, std::memory_order_acq_rel) + 1;
 		const int64_t in = g_lat_input_ns.exchange(0, std::memory_order_relaxed);
@@ -390,7 +544,7 @@ static void LatencyPresent(uint64_t frame) {
 		std::nth_element(g_lat_ms.begin(), g_lat_ms.begin() + static_cast<std::ptrdiff_t>(k), g_lat_ms.end());
 		std::printf("[lat] %zu frames: input -> present mean %.1f ms, p95 %.1f, max %.1f (%s)\n", g_lat_ms.size(),
 		            sum / static_cast<double>(g_lat_ms.size()), g_lat_ms[k], max,
-		            g_update != nullptr ? "antilag2" : OwnOn() ? "lowlat" : "off");
+		            ReflexActive() ? "reflex" : g_update != nullptr ? "antilag2" : OwnOn() ? "lowlat" : "off");
 		std::fflush(stdout);
 	}
 	g_lat_ms.clear();
@@ -399,6 +553,10 @@ static void LatencyPresent(uint64_t frame) {
 
 void Present(uint64_t frame) {
 	if (LatencyOn()) LatencyPresent(frame);
+	if (ReflexActive()) {
+		ReflexPresent(frame);
+		return;
+	}
 	// (Each frame's present once, in order: a frame shown again or older than one presented is not marked.)
 	if (g_update == nullptr && frame != 0 && OwnOn()) {
 		uint64_t presented = g_own_presented.load(std::memory_order_relaxed);
@@ -414,6 +572,121 @@ void Present(uint64_t frame) {
 	auto presented = g_presented.load(std::memory_order_relaxed);
 	if (frame <= presented || !g_presented.compare_exchange_strong(presented, frame, std::memory_order_acq_rel)) return;
 	Update(VK_ANTI_LAG_STAGE_PRESENT_AMD, frame);
+}
+
+bool ReflexRequested() {
+	static const bool requested = [] {
+		if (ReflexLevel() == 0) return false;
+		if (StreamlineOwnsReflex()) {
+			ReflexLog("el propio no se activa: Streamline hace DLSS / DLSS-G y manda su Reflex");
+			return false;
+		}
+		return true;
+	}();
+	return requested;
+}
+
+void ReflexAddDeviceExtensions(vk::PhysicalDevice physical_device, const std::vector<vk::ExtensionProperties>& available,
+                               std::vector<const char*>& extensions) {
+	if (!ReflexRequested()) return;
+	const auto offered = [&](const char* name) {
+		return std::any_of(available.begin(), available.end(),
+		                   [name](const vk::ExtensionProperties& item) { return std::strcmp(item.extensionName.data(), name) == 0; });
+	};
+	const auto listed = [&](const char* name) {
+		return std::any_of(extensions.begin(), extensions.end(), [name](const char* item) { return std::strcmp(item, name) == 0; });
+	};
+	if (!offered(VK_NV_LOW_LATENCY_2_EXTENSION_NAME) || !offered(VK_KHR_PRESENT_ID_EXTENSION_NAME)) {
+		ReflexLog("apagado: el dispositivo no ofrece VK_NV_low_latency2 y VK_KHR_present_id (solo NVIDIA con driver reciente)");
+		return;
+	}
+	// presentId: the device creation chains VkPhysicalDevicePresentIdFeaturesKHR (enabled) whenever the extension is listed.
+	VkPhysicalDevicePresentIdFeaturesKHR present_id {};
+	present_id.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR;
+	VkPhysicalDeviceFeatures2 features {};
+	features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+	features.pNext = &present_id;
+	VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceFeatures2(static_cast<VkPhysicalDevice>(physical_device), &features);
+	if (present_id.presentId == VK_FALSE) {
+		ReflexLog("apagado: el dispositivo no soporta la caracteristica presentId");
+		return;
+	}
+	if (!listed(VK_KHR_PRESENT_ID_EXTENSION_NAME)) extensions.push_back(VK_KHR_PRESENT_ID_EXTENSION_NAME);
+	if (!listed(VK_NV_LOW_LATENCY_2_EXTENSION_NAME)) extensions.push_back(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+	g_rx_ext = true;
+}
+
+bool ReflexActive() {
+	return g_rx_active.load(std::memory_order_relaxed);
+}
+
+void* ReflexChainSwapchain(void* next, bool fsr) {
+	if (!ReflexActive()) return next;
+	if (fsr && FsrRealSwapchain() == nullptr) return next; // (AMD's signed DLL: no unknown structures)
+	g_rx_create                   = {};
+	g_rx_create.sType             = VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV;
+	g_rx_create.latencyModeEnable = VK_TRUE;
+	g_rx_create.pNext             = next;
+	return &g_rx_create;
+}
+
+void ReflexOnSwapchain(VkSwapchainKHR swapchain, bool fsr) {
+	if (!ReflexActive()) return;
+	std::lock_guard lock(g_rx_mutex);
+	g_rx_swapchain = VK_NULL_HANDLE;
+	g_rx_fsr_real  = false;
+	g_rx_last_id   = 0;
+	if (swapchain == VK_NULL_HANDLE) return;
+	if (fsr) {
+		const auto           get  = FsrRealSwapchain();
+		const VkSwapchainKHR real = get != nullptr ? get(swapchain) : VK_NULL_HANDLE;
+		static bool logged = false;
+		if (!logged) {
+			logged = true;
+			ReflexLog(real != VK_NULL_HANDLE ? "en el swapchain real de la FG de FSR (DLL parcheada)"
+			                                 : "apagado para el swapchain de la FG de FSR (esta amd_fidelityfx_vk.dll no da su "
+			                                   "swapchain real; la parcheada si)");
+		}
+		if (real == VK_NULL_HANDLE) return;
+		swapchain     = real;
+		g_rx_fsr_real = true;
+	}
+	VkLatencySleepModeInfoNV info {};
+	info.sType             = VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV;
+	info.lowLatencyMode    = VK_TRUE;
+	info.lowLatencyBoost   = ReflexLevel() == 2 ? VK_TRUE : VK_FALSE;
+	info.minimumIntervalUs = 0; // (the flip pacing / KYTY_FPS_CAP keep the rate)
+	if (const VkResult result = g_rx_sleep_mode(g_rx_device, swapchain, &info); result == VK_SUCCESS) {
+		g_rx_swapchain = swapchain;
+	} else {
+		g_rx_fsr_real = false;
+		std::printf("[reflex] vkSetLatencySleepModeNV fallo (%d): Reflex apagado en este swapchain\n", static_cast<int>(result));
+		std::fflush(stdout);
+	}
+}
+
+uint64_t ReflexPresentId(uint64_t frame) {
+	if (!ReflexActive() || frame == 0) return 0;
+	std::lock_guard lock(g_rx_mutex);
+	if (g_rx_swapchain == VK_NULL_HANDLE || frame <= g_rx_last_id) return 0; // (ids strictly increasing per swapchain)
+	g_rx_last_id = frame;
+	return frame;
+}
+
+void ReflexAfterPresent(uint64_t frame) {
+	if (!ReflexActive() || frame == 0) return;
+	{
+		std::lock_guard lock(g_rx_mutex);
+		if (g_rx_fsr_real) return; // (the DLL's present thread marks the real frame's present)
+	}
+	ReflexMarker(VK_LATENCY_MARKER_PRESENT_END_NV, frame);
+	const uint64_t n = g_rx_frames.fetch_add(1, std::memory_order_relaxed) + 1;
+	if (n % 600 == 0) {
+		std::printf("[reflex] %llu fotogramas; esperas del driver en el mando: %llu, %.2f s en total\n",
+		            static_cast<unsigned long long>(n), static_cast<unsigned long long>(g_rx_sleeps.load(std::memory_order_relaxed)),
+		            static_cast<double>(g_rx_slept_us.load(std::memory_order_relaxed)) / 1e6);
+		std::fflush(stdout);
+	}
 }
 
 } // namespace Libs::Graphics::AntiLag

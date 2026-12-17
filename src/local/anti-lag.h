@@ -52,6 +52,26 @@ void Present(uint64_t frame);
 void OnFlipReleased(double cap_ms, int pending);
 [[nodiscard]] bool LatencyOn();
 
+// (Traído de todojuegos67-bot/kytyps5, GPL-2) NVIDIA Reflex propio, sin DLSS-G: KYTY_REFLEX=1 (On) o 2 (Boost), apagado por
+// defecto. VK_NV_low_latency2 + VK_KHR_present_id, solo si el dispositivo ofrece ambas y la característica presentId; el
+// swapchain del fork se crea con VkSwapchainLatencyCreateInfoNV y vkSetLatencySleepModeNV; vkLatencySleepNV en la primera
+// lectura del mando tras un flip (hilo del juego, espera como mucho 50 ms), marcadores SIMULATION_START / INPUT_SAMPLE
+// ahí, SIMULATION_END / RENDERSUBMIT_START en el flip, RENDERSUBMIT_END / PRESENT_START / PRESENT_END alrededor del
+// present, cuyo VkPresentIdKHR es el número del fotograma. Con la FG de FSR: en su swapchain real solo si la DLL parcheada
+// da kytyFfxGetRealSwapchainVK (si no, apagado para ese swapchain). Nunca con Streamline haciendo DLSS / DLSS-G (manda
+// su Reflex). Cualquier fallo: se apaga solo y lo dice ([reflex] en el log).
+[[nodiscard]] bool ReflexRequested();
+void ReflexAddDeviceExtensions(vk::PhysicalDevice physical_device, const std::vector<vk::ExtensionProperties>& available,
+                               std::vector<const char*>& extensions);
+[[nodiscard]] bool ReflexActive();
+// Swapchain creation: VkSwapchainLatencyCreateInfoNV chained before `next` (`fsr`: the FSR frame generation one).
+[[nodiscard]] void* ReflexChainSwapchain(void* next, bool fsr);
+// The swapchain just made (sleep mode set) or about to be destroyed (VK_NULL_HANDLE).
+void ReflexOnSwapchain(VkSwapchainKHR swapchain, bool fsr);
+// The present's VkPresentIdKHR for the frame Flip numbered (0: none; strictly increasing), and its PRESENT_END.
+[[nodiscard]] uint64_t ReflexPresentId(uint64_t frame);
+void                   ReflexAfterPresent(uint64_t frame);
+
 } // namespace Libs::Graphics::AntiLag
 
 #endif // EMULATOR_SRC_LOCAL_ANTI_LAG_H_
