@@ -22,9 +22,9 @@ rem y un intento a medias se borra antes de bajarlo otra vez.
 if not exist "%ROOT%_Build\deps\streamline\sdk\include\sl.h" (
 	echo Bajando las cabeceras de Streamline 2.14.16...
 	if exist "%ROOT%_Build\streamline-src" rmdir /s /q "%ROOT%_Build\streamline-src"
-	git clone --quiet --depth 1 --branch v2.14.16 --filter=blob:none --sparse https://github.com/NVIDIA-RTX/Streamline.git "%ROOT%_Build\streamline-src" && ^
- git -C "%ROOT%_Build\streamline-src" sparse-checkout set include && ^
- xcopy /e /i /q /y "%ROOT%_Build\streamline-src\include" "%ROOT%_Build\deps\streamline\sdk\include" >nul
+	git clone --quiet --depth 1 --branch v2.14.16 --filter=blob:none --sparse https://github.com/NVIDIA-RTX/Streamline.git "%ROOT%_Build\streamline-src"
+	git -C "%ROOT%_Build\streamline-src" sparse-checkout set include
+	xcopy /e /i /q /y "%ROOT%_Build\streamline-src\include" "%ROOT%_Build\deps\streamline\sdk\include" >nul
 )
 if not exist "%ROOT%_Build\deps\streamline\sdk\include\sl.h" (
 	echo ERROR: no se pudieron bajar las cabeceras de Streamline: el exe no tendria DLSS. Revisa git / internet.
@@ -43,8 +43,8 @@ if exist "%ROOT%_Build\port\build.ninja" (
 )
 if not exist "%ROOT%_Build\deps\fsr-sdk\Kits\FidelityFX\api\include" (
 	echo Bajando las cabeceras del SDK de FSR 2.4...
-	git clone --quiet --depth 1 --branch v2.4.0 --filter=blob:none --sparse https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK.git "%ROOT%_Build\fsr-sdk-src" && ^
- git -C "%ROOT%_Build\fsr-sdk-src" sparse-checkout set Kits/FidelityFX/api/include Kits/FidelityFX/framegeneration/include Kits/FidelityFX/upscalers/include || echo AVISO: sin cabeceras de FSR.
+	git clone --quiet --depth 1 --branch v2.4.0 --filter=blob:none --sparse https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK.git "%ROOT%_Build\fsr-sdk-src"
+	git -C "%ROOT%_Build\fsr-sdk-src" sparse-checkout set Kits/FidelityFX/api/include Kits/FidelityFX/framegeneration/include Kits/FidelityFX/upscalers/include || echo AVISO: sin cabeceras de FSR.
 	for %%f in (api framegeneration upscalers) do if exist "%ROOT%_Build\fsr-sdk-src\Kits\FidelityFX\%%f\include" xcopy /e /i /q /y "%ROOT%_Build\fsr-sdk-src\Kits\FidelityFX\%%f\include" "%ROOT%_Build\deps\fsr-sdk\Kits\FidelityFX\%%f\include" >nul
 )
 
