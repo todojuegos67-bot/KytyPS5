@@ -61,6 +61,8 @@ if exist "%DEST%\Demon's Souls.exe" (
 copy /y "%KYTY_BUILD_DIR%\kyty_emulator.exe" "%DEST%\Demon's Souls.exe" >nul || exit /b 1
 > "%DEST%\version-commit.txt" echo %HASH%
 if exist "%ROOT%_Build\deps\xess\bin\libxess.dll" copy /y "%ROOT%_Build\deps\xess\bin\libxess.dll" "%DEST%\" >nul
+rem FG de AMD x3/x4/dinamica: la amd_fidelityfx_vk.dll parcheada (tools\local\fsr3-mfg, la de nuestro port).
+copy /y "%ROOT%tools\local\fsr3-mfg\prebuilt\amd_fidelityfx_vk.dll" "%DEST%\" >nul
 if not exist "%DEST%\streamline\sl.interposer.dll" echo AVISO: falta "%DEST%\streamline\sl.interposer.dll" ^(runtime de Streamline de NVIDIA^): sin el, DLSS no carga. Copia la carpeta streamline de la version buena.
 if exist "%KYTY_BUILD_DIR%\libwinpthread-1.dll" copy /y "%KYTY_BUILD_DIR%\libwinpthread-1.dll" "%DEST%\" >nul
 for %%f in (fondo-souls.jpg fondo-launcher.jpg mando-ps5.png mando-ps5-foto.png mando-8bitdo.png mando-8bitdo-foto.png caballero.png caballero-espada.png raton.png LEEME-souls.txt LICENSE) do copy /y "%ROOT%%%f" "%DEST%\" >nul
