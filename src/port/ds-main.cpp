@@ -2280,6 +2280,21 @@ int main(int argc, char* argv[]) {
 	}
 	for (const auto& [key, value]: plan.env) SetEnv(key, value);
 	std::printf("[port] switches: %zu, vblank %d Hz\n", plan.env.size(), plan.vblank);
+	{
+		// (fork-negras) [kyty-env]: the KYTY_* the fork's emulator really reads (outside src/port) and their value now.
+		static const char* const kForkReads[] = {
+#include "port/ds-kyty-env-list.inc"
+		};
+		std::string line;
+		size_t      count = 0;
+		for (const char* name: kForkReads) {
+			const char* value = std::getenv(name);
+			if (value == nullptr) continue;
+			line += std::string(" ") + name + "=" + value;
+			++count;
+		}
+		std::printf("[kyty-env] %zu que lee el fork:%s\n", count, line.c_str());
+	}
 	std::fflush(stdout);
 
 	// (bossrush1) A Boss Rush left open (crash, Alt+F4, the game's own quit): its save copy put back before anything reads it.

@@ -2123,7 +2123,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// RAM2 / RAM_NATIVE_TEX, the hitch fixes TIRON1-13...): on by default for everyone, first; settings.ini extra goes
 	// after them and can still change any (KEY=value, KEY= removes it). They were only in that folder's settings.ini.
 	{
-		static const char* kDefaults = "KYTY_FG_PARTICLE_MV=1;KYTY_TEXTURE_OFFLOAD=1;KYTY_GPU_ONLY_OFFLOAD=1;KYTY_OFFLOAD_PAGEOUT=1;KYTY_BIG_WINDOW=1;KYTY_VOLATILE_EXTRA_ALLOCATORS=HeapAllocator,PageAllocator,Bucket;KYTY_FAULT_STATS=0;KYTY_TEXTURE_PROBE=0;KYTY_BUFFER_PROBE=0;KYTY_RESIDENCY_LOG=0;KYTY_RAM_GUARD=1;KYTY_RAM_LINE=1;KYTY_RENDER_STATS=0;KYTY_RAIZ=1;KYTY_DS_FREED_RELEASE=1;KYTY_PM_LOCK_HOLDERS=0;KYTY_REG_LANE=1;KYTY_DRAW_FLAGS=1;KYTY_CENSUS_LIGHT=1;KYTY_RAIZ_SETTLE=1;KYTY_PARPADEO6=1;KYTY_REND1=1;KYTY_RAM16=1;KYTY_RAM17=1;KYTY_CAM1=1;KYTY_RAM_NATIVE_TEX=1;KYTY_RAM2=1;KYTY_TIRON1=1;KYTY_RTREFL_LEJOS=1;KYTY_TIRON6=1;KYTY_TIRON8=1;KYTY_TIRON9=1;KYTY_TIRON10=1;KYTY_TIRON11=1;KYTY_TIRON12=1;KYTY_TIRON13=1;KYTY_RTREFL_MATERIAL=0;KYTY_RTREFL_ONDA=0;KYTY_RAM18_COLD_S=60;KYTY_RAM16_CENSUS_S=0";
+		static const char* kDefaults = "KYTY_FG_PARTICLE_MV=1;KYTY_OFFLOAD_PAGEOUT=1;KYTY_BIG_WINDOW=1;KYTY_VOLATILE_EXTRA_ALLOCATORS=HeapAllocator,PageAllocator,Bucket;KYTY_FAULT_STATS=0;KYTY_TEXTURE_PROBE=0;KYTY_BUFFER_PROBE=0;KYTY_RESIDENCY_LOG=0;KYTY_RAM_GUARD=1;KYTY_RAM_LINE=1;KYTY_RENDER_STATS=0;KYTY_RAIZ=1;KYTY_DS_FREED_RELEASE=1;KYTY_PM_LOCK_HOLDERS=0;KYTY_REG_LANE=1;KYTY_DRAW_FLAGS=1;KYTY_CENSUS_LIGHT=1;KYTY_RAIZ_SETTLE=1;KYTY_PARPADEO6=1;KYTY_REND1=1;KYTY_RAM16=1;KYTY_RAM17=1;KYTY_CAM1=1;KYTY_RAM_NATIVE_TEX=1;KYTY_RAM2=1;KYTY_TIRON1=1;KYTY_RTREFL_LEJOS=1;KYTY_TIRON6=1;KYTY_TIRON8=1;KYTY_TIRON9=1;KYTY_TIRON10=1;KYTY_TIRON11=1;KYTY_TIRON12=1;KYTY_TIRON13=1;KYTY_RTREFL_MATERIAL=0;KYTY_RTREFL_ONDA=0;KYTY_RAM18_COLD_S=60;KYTY_RAM16_CENSUS_S=0";
 		std::stringstream list(kDefaults);
 		std::string       pair;
 		while (std::getline(list, pair, ';')) {
@@ -2136,6 +2136,11 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		// path of PixelInterlockExtension (vulkanWindow.cpp), which skips its AMD exclusion (issue #355, the face as the
 		// missing-texture checker / black; log 20261130-024829-530 on an RX 9060 XT 26.11.2: "Vulkan pixel interlock:
 		// on"). chenxiao's fork leaves it off there. NVIDIA / Intel: =1 as before. AMD: unset (extra= can still set it).
+		// (fork-negras) KYTY_TEXTURE_OFFLOAD=1 / KYTY_GPU_ONLY_OFFLOAD=1 were here: in the fork (local/texture-offload.h:74)
+		// it is off by default because it gives black textures at a distance (#5, #159, #157); log 20261217-025639-586:
+		// "Texture offload: on" on a 64 GB RTX 5080 and black textures in Boletaria. Unset: the fork's default (off).
+		env.Set("KYTY_TEXTURE_OFFLOAD", "");
+		env.Set("KYTY_GPU_ONLY_OFFLOAD", "");
 		if (pc.amd) env.Set("KYTY_PIXEL_INTERLOCK", ""); // "" unsets it (SetEnv), also a value left by a previous start
 		else env.Set("KYTY_PIXEL_INTERLOCK", "1");
 	}
@@ -2359,6 +2364,18 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		if (s.extra.find(std::string(key) + "=") == std::string::npos) env.Set(key, value);
 	};
 	env.Set("KYTY_SIMULATE_VRAM_MB", s.simulate_vram8 ? "8192" : s.simulate_vram6 ? "6144" : ""); // (as the release; sim-vram6: 6144)
+	{
+		// (fork-vram) Our caps of video memory per card, on the fork's own texture collector (KYTY_GC_BUDGET_CAP_MB,
+		// textureCache.cpp KytyGcLiveBudgetValue): above it the fork frees textures not in use; nothing is cut or reduced.
+		// 8 GB -> 6.3 GB, 10 -> 7.5, 12 -> 10, 16 or more -> 10. Simulated VRAM counts as the card. extra= can change it.
+		uint64_t gb = s.simulate_vram8 ? 8 : s.simulate_vram6 ? 6 : (pc.vram + (512ull << 20)) >> 30;
+		const char* cap = gb == 0 ? "" : gb <= 8 ? "6450" : gb <= 10 ? "7680" : "10240";
+		if (cap[0] != '\0') {
+			env.Default("KYTY_GC_BUDGET_CAP_MB", cap);
+			std::printf("[vram] tope del colector de texturas del fork: %s MiB (tarjeta %llu GB)\n", env.Get("KYTY_GC_BUDGET_CAP_MB").c_str(),
+			            static_cast<unsigned long long>(gb));
+		}
+	}
 	if (s.equipo_modesto) { // (calidad-general) the 4-core waits (pocas-cpus.h) and a 4 GB budget for the caches
 		sim_set("KYTY_ESPERA_DORMIR", "1");
 		sim_set("KYTY_VRAM_BUDGET_MB", "3584");
