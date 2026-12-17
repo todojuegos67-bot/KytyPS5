@@ -2462,7 +2462,8 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// gana nada) con 16 GB de RAM o menos (reales o simulados): weave apagado, menos RAM y sin paginar (parpadeos con 16 GB).
 	{
 		const int ram_gb = s.sim_ram == "8" ? 8 : s.sim_ram == "16" ? 16 : pc.ram_gb;
-		if (FixedFg(s) && ram_gb > 0 && ram_gb <= 16 && s.extra.find("KYTY_WEAVE=") == std::string::npos) {
+		if (FixedFg(s) && ram_gb > 0 && ram_gb <= 16 && s.extra.find("KYTY_WEAVE=") == std::string::npos &&
+		    std::getenv("KYTY_WEAVE") == nullptr) { // (17/12) un KYTY_WEAVE del entorno (cmd de prueba) manda
 			env.Set("KYTY_WEAVE", "0");
 			std::printf("[weave] apagado: modo fijo %s con %d GB de RAM (la grafica limita; menos RAM)\n", s.framegen.c_str(), ram_gb);
 		}
