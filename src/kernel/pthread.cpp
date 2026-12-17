@@ -1,5 +1,6 @@
 #include "kernel/pthread.h"
 #include "time-census.h"
+#include "local/perfil-juego.h" // (KYTY_PERFIL_JUEGO)
 
 #include "common/assert.h"
 #include "common/common.h"
@@ -3605,6 +3606,7 @@ int PthreadGetCurrentPriorityForKernel() {
 static void CleanupThread(void* arg) {
 	auto* thread = static_cast<Pthread>(arg);
 
+	PerfilJuego::Unregister(); // (KYTY_PERFIL_JUEGO)
 	LibcInternalExt::RunThreadAtexitDestructors();
 
 	auto thread_dtors = g_pthread_context->GetThreadDtors();
@@ -3673,6 +3675,8 @@ static void* RunThread(void* arg) {
 	     reinterpret_cast<uint64_t>(thread->entry), reinterpret_cast<uint64_t>(thread->arg),
 	     reinterpret_cast<uint64_t>(thread->attr->stack_addr),
 	     static_cast<uint64_t>(thread->attr->stack_size));
+
+	PerfilJuego::Register(thread->name.c_str()); // (KYTY_PERFIL_JUEGO: muestreador de los hilos del juego)
 
 	// NOLINTNEXTLINE(cppcoreguidelines-pro-type-cstyle-cast)
 	pthread_cleanup_push(CleanupThread, thread);

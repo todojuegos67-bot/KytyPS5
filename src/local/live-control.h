@@ -24,6 +24,7 @@
 //   sleep <seconds>
 // Without KYTY_LIVE_FILE nothing runs; the flip hook is one relaxed increment.
 
+#include "local/perfil-juego.h" // (KYTY_PERFIL / KYTY_PERFIL_JUEGO)
 #include "common/assert.h"
 #include "frame-capture.h"
 #include "kernel/memory.h"
@@ -110,6 +111,8 @@ inline void NoteRenderIdle(int64_t now_ns) {
 // The line also has the frame's render-thread wait for guest work, what some counters did in it and its
 // wall-clock time.
 inline void Flip() {
+	PerfilRender::Start(); // (KYTY_PERFIL: muestreador del hilo de render, se arranca en el primer flip; una carga si apagado)
+	PerfilJuego::OnFlip(); // (KYTY_PERFIL_JUEGO: epoca del hilo del fotograma; una carga si apagado)
 	const auto flip    = g_flips.load(std::memory_order_relaxed);
 	const auto flip_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
 	                         std::chrono::steady_clock::now().time_since_epoch())
