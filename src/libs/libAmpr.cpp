@@ -20,6 +20,9 @@
 #include "slow-log.h"
 #include "iconos-botones.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2): iconos de botones en caliente
 #include "mando-xbox.h"
+#include "rando-msb.h"    // Traido de todojuegos67-bot/kytyps5 (GPL-2): randomizer (MSB barajado, copia cruzada)
+#include "pvp-bots.h"     // Traido de todojuegos67-bot/kytyps5 (GPL-2): bots PVP (MSB y scripts de mapa)
+#include "niebla-multi.h" // Traido de todojuegos67-bot/kytyps5 (GPL-2): nieblas (scripts por AMPR)
 
 #include <algorithm>
 #include <array>
@@ -276,6 +279,11 @@ static int ResolveOnePath(const char* guest_path, uint32_t* id, uint64_t* size) 
 		} else {
 			info.file_size = found_info->size;
 			if (const auto ui = MenuNativoUi::RedirectedSize(real_path)) info.file_size = *ui; // (menu-nativo-ui)
+			// Traido de todojuegos67-bot/kytyps5 (GPL-2). (randomizer, fase 2) Un MSB con enemigos de otros mundos se lee
+			// de una copia mas grande: su tamano.
+			if (RandoMsb::CrossOn()) {
+				if (const auto cross = RandoMsb::RedirectedSize(Common::PathToString(real_path))) info.file_size = *cross;
+			}
 		}
 
 		bool log_missing = false;
@@ -1619,11 +1627,52 @@ static int ReadHostFileToGuest(const std::string& host_path, uint64_t file_offse
 		if (const auto ui = MenuNativoUi::RedirectRead(Common::PathFromUtf8(host_path)); !ui.empty())
 			return ReadHostFileToGuestRaw(Common::PathToString(ui), file_offset, destination, size, bytes_read);
 	}
+	// Traido de todojuegos67-bot/kytyps5 (GPL-2). (randomizer, fase 2) Con enemigos de otros mundos el MSB se lee de su
+	// copia (ya barajada; local/rando-msb.h).
+	if (RandoMsb::CrossOn()) {
+		if (const auto cross = RandoMsb::RedirectRead(host_path, static_cast<int64_t>(file_offset)); !cross.empty()) {
+			RandoMsb::TraceRead(host_path, true);
+			const int r = ReadHostFileToGuestRaw(Common::PathToString(cross), file_offset, destination, size, bytes_read);
+			RandoMsb::TraceChunk(host_path, static_cast<int64_t>(file_offset), size, bytes_read != nullptr ? *bytes_read : 0, true);
+			return r;
+		}
+	}
+	if (RandoMsb::Traced()) RandoMsb::TraceRead(host_path, false); // (randomizer: traza de personajes y MSB)
 	const int result = ReadHostFileToGuestRaw(host_path, file_offset, destination, size, bytes_read);
+	RandoMsb::TraceChunk(host_path, static_cast<int64_t>(file_offset), size, bytes_read != nullptr ? *bytes_read : 0, false);
+	// (randomizer, fase 1 / pvp-bots1) Un MSB de mapa leido entero desde el inicio se baraja en memoria; el archivo del
+	// disco no se toca. Apagado: una comparacion de un bool estatico por lectura.
+	if (result == OK && file_offset == 0 && bytes_read != nullptr && *bytes_read >= 0x40 && (RandoMsb::Enabled() || PvpBots::On()) &&
+	    RandoMsb::IsMsbPath(host_path)) {
+		const auto           n = *bytes_read;
+		std::vector<uint8_t> copy(static_cast<size_t>(n));
+		std::memcpy(copy.data(), reinterpret_cast<const void*>(destination), static_cast<size_t>(n));
+		const bool shuffled = RandoMsb::Enabled() && RandoMsb::Shuffle(host_path, copy);
+		if (const bool bot = PvpBots::Apply(host_path, copy); shuffled || bot) {
+			const bool prepared = LibKernel::Memory::PrepareHostOverwrite(destination, n);
+			std::memcpy(reinterpret_cast<void*>(destination), copy.data(), static_cast<size_t>(n));
+			LibKernel::Memory::FinishHostOverwrite(destination, n, prepared);
+		}
+	}
 	if (result == OK && bytes_read != nullptr && *bytes_read > 0 && MandoXbox::Wants(host_path)) {
-		const auto n = *bytes_read;
-		LibKernel::Memory::PrepareHostOverwrite(destination, n);
+		const auto n        = *bytes_read;
+		const bool prepared = LibKernel::Memory::PrepareHostOverwrite(destination, n);
 		MandoXbox::Apply(file_offset, reinterpret_cast<void*>(destination), n);
+		LibKernel::Memory::FinishHostOverwrite(destination, n, prepared); // (como en nuestro fork: refresco tras escribir)
+	}
+	// (niebla2 / pvp-bots2) Los scripts de mapa (script/*.luabnd, *.lua) llegan por AMPR, no por read/pread: sin esto
+	// fileSystem.cpp no ve ninguno (log 20261201-014138-794).
+	if (result == OK && bytes_read != nullptr && *bytes_read > 0 && PvpBots::On() && PvpBots::IsMapScript(host_path)) {
+		const auto n        = *bytes_read;
+		const bool prepared = LibKernel::Memory::PrepareHostOverwrite(destination, n);
+		PvpBots::ApplyScript(host_path, static_cast<int64_t>(file_offset), reinterpret_cast<void*>(destination), static_cast<uint32_t>(n));
+		LibKernel::Memory::FinishHostOverwrite(destination, n, prepared);
+	}
+	if (result == OK && bytes_read != nullptr && *bytes_read > 0 && NieblaMulti::On() && NieblaMulti::IsScript(host_path)) {
+		const auto n        = *bytes_read;
+		const bool prepared = LibKernel::Memory::PrepareHostOverwrite(destination, n);
+		NieblaMulti::Apply(host_path, static_cast<int64_t>(file_offset), reinterpret_cast<void*>(destination), static_cast<uint32_t>(n));
+		LibKernel::Memory::FinishHostOverwrite(destination, n, prepared);
 	}
 	return result;
 }
