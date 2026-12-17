@@ -2,8 +2,10 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_PAGEMANAGER_H_
 
 #include "common/common.h"
+#include "common/virtualMemory.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 
+#include <atomic>
 #include <cstddef>
 #include <memory>
 #include <utility>
@@ -89,6 +91,41 @@ public:
 	KYTY_CLASS_NO_COPY(PageManager);
 
 	[[nodiscard]] uint64_t GetPageSize() const;
+
+	// ---- wolv-weave-b pieza (c) (KYTY_WEAVE): lecturas vigiladas. Adaptado de DevList1454/KytyPS5 (weave-base
+	// 7bc1a47b2, PageManager: HasReadWatchers, ReadGranules, WatchedRuns, WatchedSpan, Reapply/Sync/SettleProtection),
+	// GPL-2, sobre el estado de Wolverine (readWatchMirror.h). The mirror exists only when KYTY_WEAVE was on when this
+	// tracker was made (MirrorOn); without it every answer below is the conservative one and nothing is maintained.
+	// "Owned": a page whose guest bytes are not current (a read watcher: GPU-written, or tex-offload's hold; or
+	// buf-single's offload bit). A weave thread reads such a page only through the GPU thread.
+	[[nodiscard]] bool MirrorOn() const noexcept;
+	// Some page of the range owned (a hint; without the mirror: true).
+	[[nodiscard]] bool HasReadWatchers(uint64_t vaddr, uint64_t size) const noexcept;
+	// HasReadWatchers' filter, for callers that test it inline: bit g of word g / 64 is clear when no page of the
+	// 64 KiB granule g is owned. Without the mirror: every bit set (one 32 MiB table, made at the first call).
+	static constexpr uint64_t                  READ_GRANULE_BITS = 16;
+	[[nodiscard]] const std::atomic<uint64_t>* ReadGranules() const noexcept;
+	// A watched read (seqlock over the range's regions): BeginWatchedRead false = owned or changing, do not read; after
+	// the copy, EndWatchedRead false = some page of the range changed state meanwhile, the copy is not to be used.
+	[[nodiscard]] bool BeginWatchedRead(uint64_t vaddr, uint64_t size, uint64_t* stamp) const noexcept;
+	[[nodiscard]] bool EndWatchedRead(uint64_t vaddr, uint64_t size, uint64_t stamp) const noexcept;
+	// The runs of pages of [vaddr, vaddr + size) a watcher holds, with their protection (the other pages left out), from
+	// the mirror without the regions' locks: for a caller holding the guest address-space lock (a region's lock holder
+	// may wait for it in its protection call). False (runs untouched) without the mirror.
+	struct WatchedRun {
+		uint64_t                    address = 0, size = 0;
+		Common::VirtualMemory::Mode mode    = Common::VirtualMemory::Mode::NoAccess;
+	};
+	[[nodiscard]] bool WatchedRuns(uint64_t vaddr, uint64_t size, std::vector<WatchedRun>* runs) const;
+	// From the first to the end of the last page of the range the trackers protect (by the pages' state, under each
+	// region's lock: no system call). False when none.
+	[[nodiscard]] bool WatchedSpan(uint64_t vaddr, uint64_t size, uint64_t* first, uint64_t* end) const noexcept;
+	// The watched pages' protection applied again (ResyncHostProtection).
+	void ReapplyProtection(uint64_t vaddr, uint64_t size);
+	// Every page of the range set to its state's protection, the unwatched ones to the guest's own.
+	void SyncProtection(uint64_t vaddr, uint64_t size);
+	// The page's protection as its state has it (the guest's own when unwatched), under its region's lock.
+	void SettleProtection(uint64_t vaddr) noexcept;
 
 	template <bool track>
 	void UpdatePageWatchers(uint64_t vaddr, uint64_t size);

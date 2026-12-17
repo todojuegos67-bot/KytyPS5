@@ -39,6 +39,16 @@ grep -q 'static inline std::atomic<uint32_t>   s_thread_recorders {0};' src/grap
 for v in kyty_local_vulkan_recording_mode kyty_local_deferred_submit_mode; do
   grep -q "volatile std::atomic<uint32_t> $v {0};" src/local/vulkan-recording.cpp && echo "ok  $v nace a 0" || { echo "$v no nace a 0"; fail=1; }
 done
+# Pieza (c): lecturas vigiladas del PageManager. Las funciones nuevas solo las llama el weave; el espejo (Granules y
+# RegionMirror) solo nace con Weave::Enabled() al crear el PageManager; sin el, cada gancho es un test de un puntero nulo.
+PM='^src/graphics/host_gpu/(pageManager\.(h|cpp)|readWatchMirror\.h):'
+check '\b(HasReadWatchers|ReadGranules|BeginWatchedRead|EndWatchedRead|WatchedRuns|WatchedSpan|ReapplyProtection|SyncProtection|SettleProtection|MirrorOn)\(' "$WEAVE|$PM"
+check 'WeaveWatch::|readWatchMirror\.h' "$PM"
+grep -q 'std::unique_ptr<WeaveWatch::Granules> watch = Weave::Enabled() ? std::make_unique<WeaveWatch::Granules>() : nullptr;' src/graphics/host_gpu/pageManager.cpp && echo "ok  espejo solo con Weave::Enabled()" || { echo "FALTA puerta Weave del espejo"; fail=1; }
+hits=$(grep -n -E 'region->mirror = |MirrorPages\(' src/graphics/host_gpu/pageManager.cpp | grep -v -E 'void MirrorPages\(' )
+n_hooks=$(grep -c -E 'if \(region(\.|->)mirror\) \[\[unlikely\]\] \{ // wolv-weave-b \(c\)' src/graphics/host_gpu/pageManager.cpp)
+n_calls=$(grep -c -E '^\s+MirrorPages\(' src/graphics/host_gpu/pageManager.cpp)
+[ "$n_hooks" = "$n_calls" ] && grep -q 'if (watch) \[\[unlikely\]\] { // wolv-weave-b (c): KYTY_WEAVE only' src/graphics/host_gpu/pageManager.cpp && echo "ok  $n_calls ganchos MirrorPages, todos tras if (region.mirror)" || { echo "gancho MirrorPages sin puerta: $hits"; fail=1; }
 # Protect con 4 argumentos (proteccion anterior): solo write-guard.h
 hits=$(git grep --untracked -n -E 'VirtualMemory::Protect\([^;]*,[^;]*,[^;]*,' -- 'src/*.cpp' 'src/*.h' 'src/*.inc' | grep -v -E "$WEAVE")
 [ -n "$hits" ] && { echo "ALCANZABLE SIN WEAVE: Protect(old)"; echo "$hits"; fail=1; } || echo "ok  Protect(..., old_mode): solo en el weave"

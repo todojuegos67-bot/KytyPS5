@@ -4,11 +4,13 @@
 #include "common/alignment.h"
 #include "common/profiler.h"
 #include "common/virtualMemory.h"
+#include "graphics/host_gpu/readWatchMirror.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/renderer/syncToggle.h"
 #include "graphics/host_gpu/timeline.h"
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
+#include "local/weave.h"
 
 #include <algorithm>
 #include <chrono>
@@ -600,6 +602,9 @@ struct PageManager::Impl {
 		// changing underneath and apply again when it clears.
 		RegionBits                          offload;
 		std::atomic<uint32_t>               offload_count {0};
+		// wolv-weave-b (c): the state for lock-free readers (readWatchMirror.h); made with the region, only while the
+		// tracker has a mirror (KYTY_WEAVE). Null: nothing kept.
+		std::unique_ptr<WeaveWatch::RegionMirror> mirror;
 
 		[[nodiscard]] Common::VirtualMemory::Mode Perms(size_t index) const noexcept {
 			if (offload_count.load(std::memory_order_relaxed) != 0 && offload.Get(index)) {
@@ -659,6 +664,38 @@ struct PageManager::Impl {
 		}
 	}
 
+	// ---- wolv-weave-b pieza (c) (KYTY_WEAVE). Adaptado de DevList1454/KytyPS5 (weave-base 7bc1a47b2, pageManager.cpp
+	// read_hint/read_granules), GPL-2. Made at construction when the weave is on (the switch is read before the GPU starts
+	// and only ever goes back to 0); null: no mirror, no region gets one, and every hook below is one test of a null
+	// pointer of the region.
+	std::unique_ptr<WeaveWatch::Granules> watch = Weave::Enabled() ? std::make_unique<WeaveWatch::Granules>() : nullptr;
+
+	static uint8_t MirrorBits(const Region& region, size_t index) noexcept {
+		const auto& page = region.pages[index];
+		uint8_t     bits = 0;
+		if (page.access_watchers != 0) bits |= WeaveWatch::Access;
+		if (page.write_watchers != 0) bits |= WeaveWatch::Write;
+		if (region.stale_count.load(std::memory_order_relaxed) != 0 && region.stale.Get(index)) bits |= WeaveWatch::Stale;
+		if (region.offload_count.load(std::memory_order_relaxed) != 0 && region.offload.Get(index)) bits |= WeaveWatch::Offload;
+		return bits;
+	}
+	// Pages [first, last) of the region mirrored again (its lock held, after the state change).
+	void MirrorPages(Region& region, size_t first, size_t last) noexcept {
+		auto* mirror = region.mirror.get();
+		if (mirror == nullptr || first >= last) return;
+		WeaveWatch::Begin(*mirror);
+		for (size_t page = first; page < last; page++)
+			WeaveWatch::Set(*watch, *mirror, region.base, page, MirrorBits(region, page));
+		WeaveWatch::End(*watch, *mirror, region.base, first, last);
+	}
+	[[nodiscard]] auto MirrorFinder() const noexcept {
+		return [this](uint64_t region_index) -> const WeaveWatch::RegionMirror* {
+			if (region_index >= REGION_COUNT) return nullptr;
+			const auto* region = regions[region_index].load(std::memory_order_acquire);
+			return region != nullptr ? region->mirror.get() : nullptr;
+		};
+	}
+
 	Region* FindRegion(uint64_t vaddr) const noexcept {
 		return vaddr < ADDRESS_SIZE ? regions[vaddr / REGION_SIZE].load(std::memory_order_acquire)
 		                            : nullptr;
@@ -675,6 +712,9 @@ struct PageManager::Impl {
 		}
 		auto  region = std::make_unique<Region>();
 		region->base = index * REGION_SIZE;
+		if (watch) [[unlikely]] { // wolv-weave-b (c): KYTY_WEAVE only; before the region is published
+			region->mirror = std::make_unique<WeaveWatch::RegionMirror>();
+		}
 		auto* ptr    = region.get();
 		region_storage.push_back(std::move(region));
 		regions[index].store(ptr, std::memory_order_release);
@@ -1201,6 +1241,9 @@ struct PageManager::Impl {
 		}
 
 		release_pending();
+		if (region.mirror) [[unlikely]] { // wolv-weave-b (c)
+			MirrorPages(region, first, last);
+		}
 	}
 
 	// KYTY_PROTECT_VERIFY, part 2: the pages a KYTY_PROTECT_GAP split left out get the host call
@@ -1260,6 +1303,9 @@ struct PageManager::Impl {
 				region->ClearStale(i);
 			}
 			g_stale_resolved.fetch_add(end - begin, std::memory_order_relaxed);
+			if (region->mirror) [[unlikely]] { // wolv-weave-b (c)
+				MirrorPages(*region, begin, end);
+			}
 		}
 		const bool allows_access = access == PageFaultAccess::Write
 		                               ? perms == Common::VirtualMemory::Mode::ReadWrite
@@ -1314,6 +1360,9 @@ struct PageManager::Impl {
 					Protect(region_base + page * PAGE_SIZE, (run - page) * PAGE_SIZE, perms, region);
 				}
 				page = run;
+			}
+			if (region->mirror) [[unlikely]] { // wolv-weave-b (c)
+				MirrorPages(*region, first, last);
 			}
 		}
 	}
@@ -1395,6 +1444,9 @@ struct PageManager::Impl {
 					}
 				}
 				flush(last);
+				if (region->mirror) [[unlikely]] { // wolv-weave-b (c)
+					MirrorPages(*region, first, last);
+				}
 			}
 			t_protect_kind = nullptr;
 			chunk_begin    = chunk_end;
@@ -1995,6 +2047,121 @@ void PageManager::ResyncHostProtection(uint64_t vaddr, uint64_t size) {
 			page = run;
 		}
 	}
+}
+
+// ---- wolv-weave-b pieza (c) (KYTY_WEAVE): lecturas vigiladas. Adaptado de DevList1454/KytyPS5 (weave-base 7bc1a47b2,
+// pageManager.cpp: HasReadWatchers, ReadGranules, WatchedRuns, WatchedSpan, SyncProtection, SettleProtection), GPL-2.
+// Only the weave calls these (tools/weave-b/apagado-identico.sh).
+
+bool PageManager::MirrorOn() const noexcept {
+	return m_impl->watch != nullptr;
+}
+
+bool PageManager::HasReadWatchers(uint64_t vaddr, uint64_t size) const noexcept {
+	if (m_impl->watch == nullptr) return true; // (no mirror: nothing proves a page free)
+	return WeaveWatch::AnyOwned(*m_impl->watch, m_impl->MirrorFinder(), vaddr, size);
+}
+
+const std::atomic<uint64_t>* PageManager::ReadGranules() const noexcept {
+	static_assert(READ_GRANULE_BITS == WeaveWatch::GRANULE_BITS && TRACKER_REGION_SIZE == uint64_t {1} << WeaveWatch::REGION_BITS &&
+	              TRACKER_ADDRESS_SIZE == uint64_t {1} << WeaveWatch::ADDRESS_BITS && PAGE_SIZE == uint64_t {1} << WeaveWatch::PAGE_BITS);
+	if (m_impl->watch != nullptr) return m_impl->watch->Words();
+	// (No mirror: every granule may hold an owned page; HasReadWatchers then answers true.)
+	static const auto* const all = [] {
+		auto* words = new std::atomic<uint64_t>[WeaveWatch::GRANULE_WORDS];
+		for (uint64_t i = 0; i < WeaveWatch::GRANULE_WORDS; i++) words[i].store(~uint64_t {0}, std::memory_order_relaxed);
+		return words;
+	}();
+	return all;
+}
+
+bool PageManager::BeginWatchedRead(uint64_t vaddr, uint64_t size, uint64_t* stamp) const noexcept {
+	return m_impl->watch != nullptr && WeaveWatch::BeginRead(*m_impl->watch, m_impl->MirrorFinder(), vaddr, size, stamp);
+}
+
+bool PageManager::EndWatchedRead(uint64_t vaddr, uint64_t size, uint64_t stamp) const noexcept {
+	return m_impl->watch != nullptr && WeaveWatch::EndRead(m_impl->MirrorFinder(), vaddr, size, stamp);
+}
+
+bool PageManager::WatchedRuns(uint64_t vaddr, uint64_t size, std::vector<WatchedRun>* runs) const {
+	if (m_impl->watch == nullptr) return false;
+	// (No region lock: each byte is read once; a change made meanwhile protects after the caller, who holds the
+	// address-space lock every protection change waits for.)
+	WeaveWatch::ForEachWatchedRun(
+	    m_impl->MirrorFinder(), [](uint64_t region_index) { return NativeUnprotected(region_index); }, vaddr, size,
+	    [runs](uint64_t address, uint64_t bytes, WeaveWatch::Mode mode) {
+		    runs->push_back({address, bytes,
+		                     mode == WeaveWatch::Mode::Read ? Common::VirtualMemory::Mode::Read
+		                                                    : Common::VirtualMemory::Mode::NoAccess});
+	    });
+	return true;
+}
+
+bool PageManager::WatchedSpan(uint64_t vaddr, uint64_t size, uint64_t* first, uint64_t* end) const noexcept {
+	if (!GuestRange {vaddr, size}.Valid() || vaddr >= ADDRESS_SIZE) return false;
+	bool       any   = false;
+	const auto begin = Common::AlignDown(vaddr, PAGE_SIZE);
+	const auto stop  = std::min(Common::AlignUp(vaddr + size, PAGE_SIZE), ADDRESS_SIZE);
+	for (auto at = begin; at < stop;) {
+		const auto until       = std::min(stop, Common::AlignUp(at + 1, REGION_SIZE));
+		const auto region_base = Common::AlignDown(at, REGION_SIZE);
+		if (auto* region = m_impl->FindRegion(at); region != nullptr) { // (a region not made never held a watcher)
+			SpinGuard lock(region->lock);
+			for (auto page = at; page < until; page += PAGE_SIZE) {
+				if (region->HostPerms(static_cast<size_t>((page - region_base) / PAGE_SIZE)) ==
+				    Common::VirtualMemory::Mode::ReadWrite)
+					continue;
+				if (!any) *first = page;
+				any  = true;
+				*end = page + PAGE_SIZE;
+			}
+		}
+		at = until;
+	}
+	return any;
+}
+
+void PageManager::ReapplyProtection(uint64_t vaddr, uint64_t size) {
+	ResyncHostProtection(vaddr, size);
+}
+
+void PageManager::SyncProtection(uint64_t vaddr, uint64_t size) {
+	DrainProtectionHelper(ProtectDrainReason::Mapping);
+	if (!GuestRange {vaddr, size}.Valid() || vaddr >= ADDRESS_SIZE) return;
+	const auto begin = Common::AlignDown(vaddr, PAGE_SIZE);
+	const auto end   = std::min(Common::AlignUp(vaddr + size, PAGE_SIZE), ADDRESS_SIZE);
+	for (auto chunk_begin = begin; chunk_begin < end;) {
+		const auto chunk_end   = std::min(end, Common::AlignUp(chunk_begin + 1, REGION_SIZE));
+		const auto region_base = Common::AlignDown(chunk_begin, REGION_SIZE);
+		const auto first       = static_cast<size_t>((chunk_begin - region_base) / PAGE_SIZE);
+		const auto last        = static_cast<size_t>((chunk_end - region_base) / PAGE_SIZE);
+		auto*      region      = m_impl->FindRegion(chunk_begin);
+		chunk_begin            = chunk_end;
+		if (region == nullptr) continue; // (never watched: the host protection is not the trackers')
+		SpinGuard lock(region->lock);
+		region->helper_release.UnsetRange(first, last);
+		for (size_t page = first; page < last;) {
+			const auto perms = region->HostPerms(page);
+			size_t     run   = page + 1;
+			while (run < last && region->HostPerms(run) == perms) run++;
+			m_impl->Protect(region_base + page * PAGE_SIZE, (run - page) * PAGE_SIZE, perms, region);
+			page = run;
+		}
+	}
+}
+
+void PageManager::SettleProtection(uint64_t vaddr) noexcept {
+	if (vaddr >= ADDRESS_SIZE) return;
+	const auto page   = Common::AlignDown(vaddr, PAGE_SIZE);
+	auto*      region = m_impl->FindRegion(page);
+	if (region == nullptr) {
+		m_impl->Protect(page, PAGE_SIZE, Common::VirtualMemory::Mode::ReadWrite);
+		return;
+	}
+	SpinGuard  lock(region->lock);
+	const auto index = static_cast<size_t>((page % REGION_SIZE) / PAGE_SIZE);
+	region->helper_release.Unset(index);
+	m_impl->Protect(page, PAGE_SIZE, region->HostPerms(index), region);
 }
 
 bool PageManager::ResolveStale(uint64_t vaddr, PageFaultAccess access) noexcept {

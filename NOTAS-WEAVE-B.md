@@ -73,6 +73,27 @@ m_commit_mutex/m_lazy_commit; profiler.h sin TRACY_ENABLE): comparar SIEMPRE con
   revisado 3 veces y syntax-only. RecorderRefusal se lanza: en Linux, los .cpp sin -fexceptions que haya entre el
   throw y el catch del weave terminarian el proceso (Windows/clang-cl: /EHsc, sin problema).
 
+## HECHO: pieza (c) del orden real (lecturas vigiladas del PageManager)
+- `src/graphics/host_gpu/readWatchMirror.h` (nuevo, GPL-2, adaptado de read_hint/read_granules/HasReadWatchers/WatchedRuns
+  del fork 7bc1a47b2): espejo del estado de paginas de Wolverine para lectores sin candado. Un byte por pagina
+  (Access = access_watchers, Write = write_watchers, Stale, Offload = bit de buf-single), un bit por granulo de 64 KiB
+  (superconjunto de las paginas "adueñadas" = Access|Offload: sus bytes de invitado no valen) y una secuencia por region
+  (impar mientras cambia). Lectura vigilada = seqlock: BeginRead (nada adueñado, sin cambio en curso) + copia + EndRead
+  (ninguna region del tramo cambio).
+- `pageManager.{h,cpp}`: HasReadWatchers, READ_GRANULE_BITS, ReadGranules, BeginWatchedRead/EndWatchedRead (nuevo, lo que
+  hace segura la lectura del lector), WatchedRun + WatchedRuns (sin candado, desde el espejo; devuelve false sin espejo),
+  WatchedSpan (bajo candado, HostPerms), ReapplyProtection (= ResyncHostProtection de Wolverine), SyncProtection,
+  SettleProtection. El espejo solo nace con Weave::Enabled() al construir el PageManager (el interruptor se lee antes de
+  la GPU y solo vuelve a 0). Ganchos (4, cada uno tras `if (region.mirror)`): fin de UpdateRegionWatchers, ResolveStale,
+  ForgetStale, UpdateOffloadWatchers (buf-single). Sin espejo: HasReadWatchers = true, ReadGranules = todo a 1
+  (conservador: el weave desconfia). tex-offload usa access_watchers y buf-single el bit offload: ambos cuentan como
+  adueñadas -> el lector no las lee (parcela desconfiada), no se improvisa.
+- Simulacion `tools/weave-b/sim-vigiladas/run.sh` (con la cabecera real): hilo GPU (adueña/suelta, ensucia y devuelve
+  bytes), 2 hilos juego escribiendo, 4 lectores con lecturas vigiladas; 4 M operaciones, ~8,6 M lecturas aceptadas,
+  0 lecturas viejas aceptadas; 50 fases quietas contra modelo (bytes, granulos, AnyOwned, tramos de WatchedRuns con
+  native): 0 diferencias. 10 errores metidos cazados. TSan (g++): 0 avisos.
+- Sin probar en la maquina: MirrorBits (la derivacion del byte desde Region) esta replicada en el modelo; revisada 3 veces.
+
 ## PENDIENTE (exacto, en orden)
 2. Scout + speculation: `src/graphics/guest_gpu/scout.{h,cpp}` (1062 l.) y `speculation.{h,cpp}` (3210 l.),
    `local/speculation-state.h`, `speculation-ram-gate.h`. Includes de scout.cpp: graphicsRun.h, pm4.h, pageManager.h,
