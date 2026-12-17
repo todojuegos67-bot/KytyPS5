@@ -4090,8 +4090,7 @@ void Draw(float width, float height) {
 						restart_note(s.kbm_camera != l.kbm_camera);
 					}
 					ImGui::EndDisabled(); // (fork-weave-warp: also with the pad, without keyboard and mouse)
-					CheckRow("Cámara instantánea (warp)", s.kbm_warp != l.kbm_warp, s.kbm_warp,
-					         "La imagen se desplaza con el giro del ratón o del mando leído justo antes de mostrarla, también en los fotogramas de la frame generation: la cámara responde como si el juego fuera a los FPS que ves. El HUD no se mueve. Reiniciar.");
+	// (17/12, el usuario) la camara instantanea va en Anti-Lag ("Anti-Lag Ultra + Warp", FG AMD): fila suelta quitada
 					ImGui::BeginDisabled(!s.kbm);
 					{
 						std::string cal = s.kbm_calibrate ? "1" : "0";
@@ -5509,8 +5508,7 @@ void LauncherControls(Settings& s) {
 		            12, 190))
 			s.kbm_camera = std::clamp(static_cast<int>(std::lround(cam)), 5, 15);
 		ImGui::EndDisabled(); // (fork-weave-warp: also with the pad, without keyboard and mouse)
-		LCheck(y + U(20), "Cámara instantánea (warp)", s.kbm_warp,
-		       "La imagen se desplaza con el giro del ratón o del mando leído justo antes de mostrarla, también en los fotogramas de la frame generation: la cámara responde como si el juego fuera a los FPS que ves. El HUD no se mueve. Reiniciar.", 216);
+	// (17/12, el usuario) la camara instantanea va en Anti-Lag ("Anti-Lag Ultra + Warp", FG AMD): fila suelta quitada
 		ImGui::BeginDisabled(!s.kbm);
 		RowEnd(y, 58);
 	}
@@ -9631,7 +9629,7 @@ bool DrawKbm(float width, float height, float unit) {
 	ImGui::SetNextItemWidth(520 * unit);
 	ImGui::SliderInt(I18n::T("Velocidad de cámara (ratón)"), &g_edit.kbm_camera, 5, 15);
 	ImGui::EndDisabled(); // (fork-weave-warp: also with the pad)
-	ImGui::Checkbox(I18n::T("Cámara instantánea (warp)"), &g_edit.kbm_warp);
+	// (17/12, el usuario) la camara instantanea va en Anti-Lag ("Anti-Lag Ultra + Warp", FG AMD): fila suelta quitada
 	ImGui::BeginDisabled(!g_edit.kbm);
 	if (g_mouse != nullptr) {
 		const float h = 230 * unit, w = h * g_mouse_w / std::max(1, g_mouse_h);
