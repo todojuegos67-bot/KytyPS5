@@ -1,5 +1,6 @@
 #include "common/archive.h"
 #include "common/assert.h"
+#include "local/mem-guard.h"
 #include "common/common.h"
 #include "common/dateTime.h"
 #include "common/debug.h"
@@ -471,6 +472,10 @@ int main(int argc, char* argv[]) {
 	VirtualMemory::SetWeaveAsked(Weave::Predicted());
 	VirtualMemory::Init();
 	InitializeThreads();
+	// Traído de todojuegos67-bot/kytyps5 (GPL-2): out of memory without a crash, the release-and-retry guard's thread and
+	// operator new's handler (local/mem-guard.h); the memory state in fatal messages and crash logs.
+	MemGuard::Start();
+	MemGuard::LogState("start");
 	// KYTY_ALLOC_TRACE=<sizes> (diagnostics, e.g. "112,64,16-256" or "1048576-33554432;2888": ',' or ';' between, sizes
 	// of 1 MiB and more as up to 16 ranges): the stacks of heap blocks of those sizes from the start (live `alloctrace
 	// dump <path>` writes the live ones); the live `alloctrace start` misses what loading made.
