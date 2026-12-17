@@ -252,8 +252,11 @@ public:
 
 	explicit GuestBackingStore(uint64_t size): m_size(size) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		// (KYTY_NATIVE_MEMORY, local/native-memory.h: SEC_RESERVE, committed by 64 KiB as the game maps; the one view the
+		// weave reads stays the same.)
+		const bool native = NativeMemory::Requested();
 		m_handle = CreateFileMappingA(
-		    INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_COMMIT,
+		    INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | (native ? SEC_RESERVE : SEC_COMMIT),
 		    static_cast<DWORD>(m_size >> 32u), static_cast<DWORD>(m_size & 0xffffffffu), nullptr);
 		if (m_handle == nullptr) {
 			LOGF_COLOR(Log::Color::Red,
@@ -270,6 +273,28 @@ public:
 			CloseHandle(m_handle);
 			m_handle = nullptr;
 		}
+		if (m_backing_base != nullptr && native) {
+			m_native.Init(m_backing_base, m_size, [](void* address, uint64_t size) {
+				return VirtualAlloc(address, static_cast<SIZE_T>(size), MEM_COMMIT, PAGE_READWRITE) != nullptr;
+			});
+			NativeMemory::Store().store(&m_native, std::memory_order_release);
+			// The fault net: an access to the alias in a granule not committed yet (a path that did not map first).
+			(void)AddVectoredExceptionHandler(1, [](PEXCEPTION_POINTERS info) -> LONG {
+				if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
+				    info->ExceptionRecord->NumberParameters < 2)
+					return EXCEPTION_CONTINUE_SEARCH;
+				auto* store = NativeMemory::Store().load(std::memory_order_acquire);
+				return store != nullptr && store->OnFault(info->ExceptionRecord->ExceptionInformation[1])
+				           ? EXCEPTION_CONTINUE_EXECUTION
+				           : EXCEPTION_CONTINUE_SEARCH;
+			});
+		}
+		std::printf("[mem-nativa] %s\n",
+		            m_backing_base == nullptr ? "no: la seccion de memoria del juego no se pudo crear"
+		            : native ? "activa: seccion comprometida por bloques de 64 KiB al proyectar (no 12,5-13,5 GiB al arrancar); "
+		                       "vista unica del emulador conservada para el weave (KYTY_NATIVE_MEMORY=0 la apaga)"
+		                     : "apagada (KYTY_NATIVE_MEMORY=0): seccion comprometida entera al arrancar, como el fork");
+		std::fflush(stdout);
 #elif KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 #if defined(__APPLE__)
 		{
@@ -452,6 +477,9 @@ public:
 		std::lock_guard lock(m_mutex);
 		HoldTimer       hold {LiveCounters::BackingHoldZeroUs};
 		BackingWriteFence fence(*this);
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		if (!m_native.Ensure(backing_offset, size)) return false;
+#endif
 		std::memset(m_backing_base + backing_offset, 0, size);
 		return true;
 	}
@@ -1796,6 +1824,10 @@ private:
 		const DWORD map_protect =
 		    mode == VirtualMemory::Mode::NoAccess ? PAGE_READWRITE : GetProtect(mode);
 		void* ptr = nullptr;
+		if (!m_native.Ensure(backing_offset, size)) { // (KYTY_NATIVE_MEMORY: out of commit)
+			SetFailure(failure_reason, FailureReason::PlaceholderMapFailed);
+			return nullptr;
+		}
 		{
 			LiveTrace::SlowOsCallScope slow(LiveTrace::OsMapView, vaddr, size);
 			ptr = MapViewOfFile3(m_handle, GetCurrentProcess(), reinterpret_cast<void*>(vaddr), backing_offset, size,
@@ -1873,6 +1905,9 @@ private:
 
 	uint8_t*                     m_backing_base = nullptr;
 	uint64_t                     m_size         = 0;
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	NativeMemory::Committer      m_native; // (KYTY_NATIVE_MEMORY; inactive: Ensure does nothing)
+#endif
 	std::shared_mutex            m_mutex;
 	std::mutex                   m_data_mutex;
 	std::mutex                   m_cpu_write_mutex; // (TryWriteCpuBacking)

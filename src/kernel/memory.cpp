@@ -326,6 +326,7 @@ static bool VirtualRangesOverlap(uint64_t left_start, uint64_t left_size, uint64
 static uint32_t g_test_backing_store_unmaps_before_failure = UINT32_MAX;
 #endif
 
+#include "local/native-memory.h"
 #include "memoryAddressSpace.inc"
 
 void ReleaseFrameGenAddressHole() {
