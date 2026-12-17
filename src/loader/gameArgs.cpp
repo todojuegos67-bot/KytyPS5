@@ -103,6 +103,30 @@ const std::string& ExtraLines() {
 		if (Cam().raised) add("cp11_Setting_CameraSpeed=" + std::to_string(Cam().speed)); // (teclado y ratón)
 		std::string out;
 		for (const auto& [name, entry]: entries) out += "+" + entry + "\n";
+		// Traído de todojuegos67-bot/kytyps5 (GPL-2). (online2/online3) KYTY_ONLINE=1: el servidor propio del online
+		// (Ghidra, eboot 01.007.000): ds_domainserver (convar eboot+0x282db08) lleva getServerState (eboot+0x663e40) a
+		// "<url>/dsmaster/ss"; cp11_summoning_sandbox (eboot+0x282ddd8) no vacío; cp11_addServer (eboot+0x14555d0) mete
+		// la entrada en la lista de servidores, y cp11_determineServerPings (eboot+0x1455560) lanza la pasada de ping que
+		// la selecciona. Sin estas líneas el paso de red del menú (eboot+0x79e410) no tiene servidor: el juego nunca
+		// crea su cliente HTTP (Http2Init/Http2CreateTemplate) ni pide /ping, /dsmaster/ss ni /dsgame/* (sin
+		// invocaciones, mensajes ni fantasmas), aunque el login y el relay de voz/ping sí funcionen.
+		if (const char* on = std::getenv("KYTY_ONLINE"); on != nullptr && on[0] == '1') {
+			const char* s      = std::getenv("KYTY_ONLINE_SERVER");
+			std::string server = (s != nullptr && s[0] != '\0') ? s : "127.0.0.1:8090";
+			if (server.find_first_of("+-= ") != std::string::npos) {
+				std::printf("Game convars: KYTY_ONLINE_SERVER=%s has '+', '-', '=' or a space; use an IP:port. Using 127.0.0.1:8090\n",
+				            server.c_str());
+				server = "127.0.0.1:8090";
+			}
+			const std::string url = "http://" + server;
+			out += "+ds_domainserver=" + url + "\n";
+			out += "+cp11_summoning_sandbox=kyty\n";
+			for (const char* language: {"Global", "English", "Spanish"})
+				out += std::string("+cp11_addServer All ") + language + " KytyOnline kyty " + url + "/ping " + url + "\n";
+			out += "+cp11_determineServerPings\n";
+			std::printf("Game convars: online (KYTY_ONLINE=1): server %s\n", url.c_str());
+			std::fflush(stdout);
+		}
 		return out;
 	}();
 	return lines;
