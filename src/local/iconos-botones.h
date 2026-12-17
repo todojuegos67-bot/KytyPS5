@@ -65,7 +65,7 @@ inline int ParseStyle(const char* v) {
 	if (v == nullptr) return 0;
 	const std::string s(v);
 	if (s == "xbox") return kXbox;
-	// (iconos-xbox4) PlayStation ya no existe: un valor viejo "playstation"/"ps" es Xbox.
+	if (s == "playstation" || s == "ps") return kPs; // (tipo-mando) Tipo de mando: PS5 en el lanzador
 	if (s == "teclado" || s == "kbm") return kKbm;
 	return 0;
 }
@@ -91,8 +91,9 @@ inline int DeviceStyle() {
 }
 // The pad's style (for a pad's own drawings even when the keyboard is the last device): kPs or kXbox.
 inline int PadStyle() {
-	const int f = std::getenv("KYTY_BUTTON_ICONS") != nullptr && std::string(std::getenv("KYTY_BUTTON_ICONS")) == "xbox" ? kXbox : 0;
-	return f == 0 && g_pad_kind.load(std::memory_order_relaxed) == kPs ? kPs : kXbox;
+	const int f = Forced(); // (tipo-mando) PS5 o Xbox elegido en el lanzador manda sobre el mando conectado
+	if (f == kPs || f == kXbox) return f;
+	return g_pad_kind.load(std::memory_order_relaxed) == kPs ? kPs : kXbox;
 }
 inline int TargetStyle() {
 	const int f = Forced();
