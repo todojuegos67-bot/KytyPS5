@@ -1,7 +1,6 @@
 #include "common/archive.h"
 #include "common/assert.h"
 #include "local/mem-guard.h"
-#include "local/mem-nativa.h"
 #include "local/frame-gen.h"
 #include "common/common.h"
 #include "common/dateTime.h"
@@ -489,14 +488,6 @@ int main(int argc, char* argv[]) {
 	// operator new's handler (local/mem-guard.h); the memory state in fatal messages and crash logs.
 	MemGuard::Start();
 	MemGuard::LogState("start");
-	// Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_MEM_NATIVA=1, the pressure watcher, heap optimization and the weave
-	// coherence audit (local/mem-nativa.h); off: one getenv here, nothing else.
-	// (17/12) It waits for the game's flips (FrameGen::GuestFlips) before its first pass: never in the start-up's way.
-	if (MemNativa::Start([] { return Libs::Graphics::FrameGen::GuestFlips(); })) {
-#if defined(KYTY_MIMALLOC)
-		if (KytyMimalloc()) MemNativa::SetHeapCollector([] { mi_collect(true); });
-#endif
-	}
 	// KYTY_ALLOC_TRACE=<sizes> (diagnostics, e.g. "112,64,16-256" or "1048576-33554432;2888": ',' or ';' between, sizes
 	// of 1 MiB and more as up to 16 ranges): the stacks of heap blocks of those sizes from the start (live `alloctrace
 	// dump <path>` writes the live ones); the live `alloctrace start` misses what loading made.
