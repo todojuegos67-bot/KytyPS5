@@ -605,6 +605,19 @@ std::atomic<uint64_t> g_fsr_generated {0};      // FsrGenerate calls: generated 
 // [fg-ritmo] (diagnostic): steady_clock (QueryPerformanceCounter on Windows) at our real present and at FFX's generation
 // call, and the sums of the gaps real -> generated and generated -> next real, in microseconds.
 std::atomic<int64_t>  g_fg_t_real {0}, g_fg_t_gen {0};
+// (fgfix4 17/12) FFX's frameGenerationCallback runs INSIDE our call to its queuePresent (FrameInterpolationSwapchainVK.cpp
+// queuePresent -> presentInterpolated -> dispatchInterpolationCommands -> frameGenerationCallback), and g_fg_t_real is
+// stamped after that call returns: "real -> generado ~1 fotograma, generado -> siguiente real 0.5 ms" was the same call
+// measured from the previous one. g_fg_t_call: the start of our call, so the line shows the callback within it.
+std::atomic<int64_t>  g_fg_t_call {0};
+// (fgfix4) The real presentation times: FFX's presenter thread increments realPresentCount (getLastPresentCountFFX) at
+// each vkQueuePresentKHR to the driver swapchain (FrameInterpolationSwapchainVK.cpp presentToSwapChain); a poll thread
+// stamps every increment. The prebuilt DLL exports no present times. Gaps alternate generated / real with x2.
+std::mutex            g_fg_poll_mutex;
+VkSwapchainKHR        g_fg_poll_swapchain = VK_NULL_HANDLE;
+uint64_t (*g_fg_poll_fn)(VkSwapchainKHR) = nullptr;
+std::atomic<bool>     g_fg_poll_on {false};
+std::atomic<uint64_t> g_fg_pp_sum[2] {}, g_fg_pp_n[2] {}, g_fg_pp_close {0}, g_fg_pp_all {0};
 std::atomic<uint64_t> g_fg_gap_rg_us {0}, g_fg_gap_gr_us {0}, g_fg_gap_rg_n {0}, g_fg_gap_gr_n {0}, g_fg_gap_rg_max {0};
 int64_t FgNowUs() {
 	return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -1408,7 +1421,7 @@ void ImageBarrier(vk::CommandBuffer command, vk::Image image, vk::ImageLayout fr
 ffxReturnCode_t FsrGenerate(ffxDispatchDescFrameGeneration* params, void* context) {
 	g_fsr_generated.fetch_add(1, std::memory_order_relaxed); // ([fg]: a generated frame dispatched)
 	{
-		const int64_t now = FgNowUs(), real = g_fg_t_real.load(std::memory_order_relaxed);
+		const int64_t now = FgNowUs(), real = g_fg_t_call.load(std::memory_order_relaxed); // (fgfix4: start of our call)
 		g_fg_t_gen.store(now, std::memory_order_relaxed);
 		if (real != 0 && now > real && now - real < 200000) {
 			const auto gap = static_cast<uint64_t>(now - real);
@@ -3594,6 +3607,7 @@ VkResult FgNuestraGameQueueSubmit(uint32_t count, const VkSubmitInfo* submits, V
 	return VULKAN_HPP_DEFAULT_DISPATCHER.vkQueueSubmit(static_cast<VkQueue>(g_fg_nuestra_graphics->queue), count, submits, fence);
 }
 } // namespace
+static void FgPollStart(); // (fgfix4: [fg-ritmo], below)
 #endif
 
 vk::Result CreateSwapchain(GraphicContext& graphics, const vk::SwapchainCreateInfoKHR& info, vk::SwapchainKHR* swapchain) {
@@ -3672,6 +3686,14 @@ vk::Result CreateSwapchain(GraphicContext& graphics, const vk::SwapchainCreateIn
 	s.run_with  = 0;
 	s.run_without = 0;
 	g_fsr_count_last.store(0, std::memory_order_relaxed); // ([fg]: its present count starts again at 0)
+	if (s.functions.pOutGetLastPresentCountFFXAPI != nullptr) { // (fgfix4: [fg-ritmo]'s poll of the real presents)
+		{
+			std::lock_guard<std::mutex> lock(g_fg_poll_mutex);
+			g_fg_poll_swapchain = static_cast<VkSwapchainKHR>(handle);
+			g_fg_poll_fn        = s.functions.pOutGetLastPresentCountFFXAPI;
+		}
+		FgPollStart();
+	}
 	*swapchain  = handle;
 	LOGF("frame generation: FSR swapchain %ux%u (%s)\n", s.display.width, s.display.height,
 	     FsrProvider(&s.swapchain_context).c_str());
@@ -3699,6 +3721,11 @@ void DestroySwapchain(GraphicContext& graphics, vk::SwapchainKHR swapchain) {
 	// and the HUD-less images its interpolation reads. Freed before the swapchain, they could still be in use: on an RTX
 	// 5090 an F11 back to the window, frame generation on at 5120x2160 since a load, lost the device (issue #174).
 	// All of it with the device's queues held: FSR's runtime waits for the whole device in here (DeviceQueuesGuard).
+	{ // (fgfix4) [fg-ritmo]'s poll thread off this swapchain before it goes
+		std::lock_guard<std::mutex> lock(g_fg_poll_mutex);
+		g_fg_poll_swapchain = VK_NULL_HANDLE;
+		g_fg_poll_fn        = nullptr;
+	}
 	DeviceQueuesGuard queues(graphics);
 	FsrStopFrameGeneration();
 	vk::SwapchainKHR left = nullptr; // FSR SDK 2's swapchain, which its context leaves
@@ -3792,8 +3819,55 @@ static bool FsrSwapchainStale() {
 // (fork-weave-fgfix, 12-17) Our present thread, after each present handed to FFX's swapchain: FFX's own present count
 // taken in, and every 5 s the [fg] line: the generated frames FFX dispatched and those it really presented (its
 // presents minus ours). With x2 generating, ~1 generated presented a real frame; 0 means FFX showed none.
+// (fgfix4) The poll thread of [fg-ritmo]'s real presentation times (g_fg_poll_*): only while FFX generates
+// (g_fg_poll_on), every ~0.25 ms (Windows sleeps ~0.5-1 ms: the gaps are good to about 1 ms). The swapchain and its
+// count function are read under g_fg_poll_mutex, which DestroySwapchain takes before FFX's swapchain goes.
+static void FgPollStart() {
+	static std::once_flag once;
+	std::call_once(once, [] {
+		std::thread([] {
+			uint64_t last = 0;
+			int64_t  last_t = 0;
+			bool     had = false;
+			for (;;) {
+				if (!g_fg_poll_on.load(std::memory_order_relaxed)) {
+					had = false;
+					std::this_thread::sleep_for(std::chrono::milliseconds(50));
+					continue;
+				}
+				std::this_thread::sleep_for(std::chrono::microseconds(250));
+				uint64_t count = 0;
+				{
+					std::lock_guard<std::mutex> lock(g_fg_poll_mutex);
+					if (g_fg_poll_fn == nullptr || g_fg_poll_swapchain == VK_NULL_HANDLE) {
+						had = false;
+						continue;
+					}
+					count = g_fg_poll_fn(g_fg_poll_swapchain);
+				}
+				if (had && count == last) continue;
+				const int64_t now = FgNowUs();
+				if (had && count > last && count - last < 16) {
+					// Several presents between two polls: all but the first closer than the poll (gap 0, "pegados").
+					for (uint64_t c = last + 1; c <= count; ++c) {
+						const uint64_t gap = c == last + 1 ? static_cast<uint64_t>(now - last_t) : 0;
+						if (gap < 200000) {
+							g_fg_pp_sum[c & 1].fetch_add(gap, std::memory_order_relaxed);
+							g_fg_pp_n[c & 1].fetch_add(1, std::memory_order_relaxed);
+							g_fg_pp_all.fetch_add(1, std::memory_order_relaxed);
+							if (gap < 1000) g_fg_pp_close.fetch_add(1, std::memory_order_relaxed);
+						}
+					}
+				}
+				had = true, last = count, last_t = now;
+			}
+		}).detach();
+	});
+}
+
 static void FsrCountPresents() {
 	auto&    s     = g_fsr_state;
+	g_fg_poll_on.store(s.mode_on, std::memory_order_relaxed); // (fgfix4: [fg-ritmo]'s poll only while generating)
 	uint64_t count = 0;
 	if (s.functions.pOutGetLastPresentCountFFXAPI != nullptr && s.swapchain != nullptr)
 		count = s.functions.pOutGetLastPresentCountFFXAPI(static_cast<VkSwapchainKHR>(s.swapchain));
@@ -3844,10 +3918,24 @@ static void FsrCountPresents() {
 		const uint64_t rg = g_fg_gap_rg_us.exchange(0), rgn = g_fg_gap_rg_n.exchange(0), rgmax = g_fg_gap_rg_max.exchange(0);
 		const uint64_t gr = g_fg_gap_gr_us.exchange(0), grn = g_fg_gap_gr_n.exchange(0);
 		if (rgn > 0 || grn > 0)
-			std::printf("[fg-ritmo] real -> generado %.2f ms (max %.2f, %llu), generado -> siguiente real %.2f ms (%llu)%s\n",
+			std::printf("[fg-ritmo] llamada: nuestro present -> generacion de FFX %.2f ms (max %.2f, %llu), generacion -> fin del "
+			            "present %.2f ms (%llu) (FFX genera dentro de nuestra llamada: no es la hora en pantalla)\n",
 			            rgn > 0 ? rg / 1000.0 / rgn : 0.0, rgmax / 1000.0, static_cast<unsigned long long>(rgn),
-			            grn > 0 ? gr / 1000.0 / grn : 0.0, static_cast<unsigned long long>(grn),
-			            rgn > 0 && grn > 0 && rg / rgn < 1000 ? " | AVISO: generado pegado al real (<1 ms)" : "");
+			            grn > 0 ? gr / 1000.0 / grn : 0.0, static_cast<unsigned long long>(grn));
+		// (fgfix4) The real presentation times (FFX's presenter thread, polled): with x2 the gaps alternate generated /
+		// real; both near half a real frame = the generated in the middle. "pegados": presents < 1 ms apart.
+		const uint64_t a = g_fg_pp_sum[0].exchange(0), an = g_fg_pp_n[0].exchange(0);
+		const uint64_t b = g_fg_pp_sum[1].exchange(0), bn = g_fg_pp_n[1].exchange(0);
+		const uint64_t close = g_fg_pp_close.exchange(0), all = g_fg_pp_all.exchange(0);
+		if (all > 0) {
+			const double ma = an > 0 ? a / 1000.0 / an : 0.0, mb = bn > 0 ? b / 1000.0 / bn : 0.0;
+			const double lo = std::min(ma, mb), hi = std::max(ma, mb);
+			std::printf("[fg-ritmo] pantalla (presentaciones de FFX al driver, sondeo ~1 ms): huecos alternos %.2f / %.2f ms, "
+			            "pegados (<1 ms) %llu de %llu%s\n",
+			            ma, mb, static_cast<unsigned long long>(close), static_cast<unsigned long long>(all),
+			            s.mode_on && (close * 4 > all || (hi > 0 && lo < hi * 0.35)) ? " | AVISO: el generado no sale a mitad"
+			                                                                          : " (generado a mitad: ok)");
+		}
 	}
 	std::fflush(stdout);
 	start = now, ours0 = ours, ffx0 = ffx, gen0 = gen;
@@ -4015,6 +4103,7 @@ vk::Result QueuePresent(vk::Queue queue, const vk::PresentInfoKHR& present) {
 			return vk::Result::eErrorOutOfDateKHR;
 		VkPresentInfoKHR info = present;
 		info.pNext            = nullptr;
+		g_fg_t_call.store(FgNowUs(), std::memory_order_relaxed); // (fgfix4: [fg-ritmo], before FFX's call)
 		VkResult raw          = g_fsr_state.functions.pOutQueuePresentKHR(static_cast<VkQueue>(queue), &info);
 		FsrCountPresents();
 		if (raw == VK_ERROR_OUT_OF_DEVICE_MEMORY || raw == VK_ERROR_OUT_OF_HOST_MEMORY) {
@@ -4025,6 +4114,7 @@ vk::Result QueuePresent(vk::Queue queue, const vk::PresentInfoKHR& present) {
 		return static_cast<vk::Result>(raw);
 	}
 	const VkPresentInfoKHR& info = present;
+	g_fg_t_call.store(FgNowUs(), std::memory_order_relaxed); // (fgfix4: [fg-ritmo], before FFX's call)
 	const auto result = static_cast<vk::Result>(g_fsr_state.functions.pOutQueuePresentKHR(static_cast<VkQueue>(queue), &info));
 	FsrCountPresents();
 	return result;
