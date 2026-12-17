@@ -68,6 +68,8 @@ if exist "%KYTY_BUILD_DIR%\libwinpthread-1.dll" copy /y "%KYTY_BUILD_DIR%\libwin
 for %%f in (fondo-souls.jpg fondo-launcher.jpg mando-ps5.png mando-ps5-foto.png mando-8bitdo.png mando-8bitdo-foto.png caballero.png caballero-espada.png raton.png LEEME-souls.txt LICENSE) do copy /y "%ROOT%%%f" "%DEST%\" >nul
 if not exist "%DEST%\settings.ini" copy /y "%ROOT%resources\settings.ini" "%DEST%\settings.ini" >nul
 xcopy /e /i /q /y "%ROOT%LICENSES" "%DEST%\LICENSES" >nul
+rem Nuestro FSR 4 (modelo INT8 v07 de AMD, MIT): sus shaders y pesos junto al exe; sin ellos FSR 4 cae a FSR 3.1.
+xcopy /e /i /q /y "%ROOT%fsr4_shaders" "%DEST%\fsr4_shaders" >nul
 rem El runtime de VC++ junto al exe (nada que instalar).
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
 for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -property installationPath`) do set "VSDIR=%%i"

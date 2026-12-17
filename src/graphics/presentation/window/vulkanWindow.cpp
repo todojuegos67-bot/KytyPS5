@@ -34,6 +34,7 @@
 #include "local/live-switch.h"
 #include "local/weave.h"
 #include "local/fsr4-linux.h"
+#include "local/fsr4-sr.h" // (fork) nuestro FSR 4, traído de todojuegos67-bot/kytyps5 (GPL-2)
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/systemOverlay.h"
@@ -1503,6 +1504,11 @@ static vk::Device VulkanCreateDevice(vk::PhysicalDevice physical_device, const V
 	VkPhysicalDeviceAntiLagFeaturesAMD anti_lag {};
 	AntiLag::ChainFeature(physical_device, device_extensions, create_info, anti_lag);
 	create_info.pNext = Libs::Graphics::Xess::ChainDeviceFeatures(device_extensions, const_cast<void*>(create_info.pNext)); // (Traído de kytyps5: XeSS)
+	// (fork) Nuestro FSR 4: the INT8/DOT4 model's features where the device has them (local/fsr4-sr.h); KYTY_FSR4=1's
+	// (Linux, AMD's DLLs) already chains the derivatives struct itself.
+	if (!Fsr4Linux::Requested())
+		create_info.pNext = Libs::Graphics::Fsr4::ChainDeviceFeatures(physical_device, device_extensions, features12, features13,
+		                                                              device_features, const_cast<void*>(create_info.pNext));
 	// (Frame generation's device creation reserves host address space below 1 TiB: the range kept free for it, issue #45.)
 	LibKernel::Memory::ReleaseFrameGenAddressHole();
 	auto result = physical_device.createDevice(&create_info, nullptr, &device);
@@ -2007,6 +2013,8 @@ void WindowContext::CreateVulkan() {
 		AntiLag::AddDeviceExtension(available_extensions, device_extensions); // (KYTY_LOW_LATENCY)
 		// KYTY_FSR4=1 (Linux): the extensions AMD's FSR 4 shaders and Vulkan backend use (fsr4-linux.h).
 		Fsr4Linux::AddDeviceExtensions(available_extensions, device_extensions);
+		// (fork) Nuestro FSR 4 (KYTY_UPSCALER=fsr4, or every upscaler live): compute derivatives, integer dot product.
+		if (!Fsr4Linux::Requested()) Libs::Graphics::Fsr4::AddDeviceExtensions(available_extensions, device_extensions);
 		// KYTY_PIPELINE_STATS=<hash,...> (diagnostic): the driver's statistics of those compute programs' pipelines
 		// (registers, spills, waves per SIMD: PIPESTATS lines, CreatePipelineInternal).
 		if (std::getenv("KYTY_PIPELINE_STATS") != nullptr &&

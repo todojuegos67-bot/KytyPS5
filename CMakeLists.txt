@@ -431,6 +431,21 @@ add_custom_command(
 	VERBATIM
 )
 list(APPEND kyty_emulator_src "${sr_sharpen_header}")
+# (fork) Nuestro FSR 4's input pass (fsr4-prep.comp: the depth copy and the game's exposure for the model).
+set(fsr4_prep_source "${KYTY_SOURCE_DIR}/local/fsr4-prep.comp")
+set(fsr4_prep_spv "${gpu_tiler_generated_dir}/fsr4_prep.spv")
+set(fsr4_prep_header "${gpu_tiler_generated_dir}/fsr4_prep_spv.h")
+add_custom_command(
+	OUTPUT "${fsr4_prep_header}"
+	COMMAND ${CMAKE_COMMAND} -E make_directory "${gpu_tiler_generated_dir}"
+	COMMAND "${KYTY_GLSLANG_VALIDATOR}" -V --target-env vulkan1.3 -Os
+	        -o "${fsr4_prep_spv}" "${fsr4_prep_source}"
+	COMMAND ${CMAKE_COMMAND} -DINPUT=${fsr4_prep_spv} -DOUTPUT=${fsr4_prep_header}
+	        -DSYMBOL=FSR4_PREP_SPV -P "${KYTY_SOURCE_DIR}/embed_spirv.cmake"
+	DEPENDS "${fsr4_prep_source}" "${KYTY_SOURCE_DIR}/embed_spirv.cmake"
+	VERBATIM
+)
+list(APPEND kyty_emulator_src "${fsr4_prep_header}")
 
 set(gpu_blit_generated_dir "${PROJECT_BINARY_DIR}/gpu_blit_shaders")
 set(gpu_blit_shader_sources
@@ -478,6 +493,8 @@ list(APPEND kyty_emulator_src
 	"${KYTY_SOURCE_DIR}/local/xess-sr.cpp" # Traído de todojuegos67-bot/kytyps5 (GPL-2): XeSS
 	"${KYTY_SOURCE_DIR}/local/fsr4-linux.h"
 	"${KYTY_SOURCE_DIR}/local/fsr4-linux.cpp"
+	"${KYTY_SOURCE_DIR}/local/fsr4-sr.h" # (fork) nuestro FSR 4, traído de todojuegos67-bot/kytyps5 (GPL-2)
+	"${KYTY_SOURCE_DIR}/local/fsr4-sr.cpp"
 	"${KYTY_SOURCE_DIR}/local/perf-overlay.h"
 	"${KYTY_SOURCE_DIR}/local/perf-overlay.cpp"
 	"${KYTY_SOURCE_DIR}/local/resource-plan-serial.h"

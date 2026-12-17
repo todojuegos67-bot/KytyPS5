@@ -267,7 +267,13 @@ struct UpscaleInputs {
 	bool         reset = false;                           // no history (a cut, a level load)
 	std::array<float, 16> view_to_clip {};                // row vectors (p' = p * M)
 	float        near_plane = 0.1f, far_plane = 3000.0f;
+	// (fork, nuestro FSR 4) The game's exposure float (renderSuperResolution.cpp): its buffer range and index; none: 1.
+	vk::Buffer     exposure_buffer = nullptr;
+	vk::DeviceSize exposure_base = 0, exposure_range = 0;
+	uint32_t       exposure_index = 0;
 };
+// (fork) [reescalador]: the upscaler that really ran this frame and its input / output size, logged when any changes.
+void NoteRealUpscaler(const char* name, vk::Extent2D in, vk::Extent2D out);
 // Windows, AMD's FSR SDK 2 runtime next to the emulator (amd_fidelityfx_loader_vk.dll and its effect DLLs, frame-gen.cpp
 // FsrLoadRuntime): records AMD's upscaling of `inputs` into `command`, as fsr-native.h's Upscale takes them: FSR 4 on
 // the Radeon cards AMD lists for it (RX 7000 and 9000; from FSR 4.1.2 RX 6000 too), FSR 3.1 on the others. False without

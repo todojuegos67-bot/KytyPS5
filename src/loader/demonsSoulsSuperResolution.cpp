@@ -150,6 +150,7 @@ bool SetGameUpscaler(bool on) {
 	if (on == g_game_on) return true;
 	if (!WriteLeast(on ? g_least : 1e30f, true)) return false;
 	g_game_on = on;
+	if (!on) Libs::Graphics::FrameGen::NoteRealUpscaler("TAA del juego (sin reescalador)", {}, {}); // (fork) [reescalador]
 	return true;
 }
 

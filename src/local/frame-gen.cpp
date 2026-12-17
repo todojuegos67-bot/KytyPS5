@@ -19,7 +19,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <mutex> // (fork: NoteRealUpscaler)
 #include <optional>
+#include <string>
 #include <thread>
 
 #ifdef KYTY_FRAMEGEN_STREAMLINE
@@ -2638,6 +2640,24 @@ bool UpscaleWithAmdRuntime(GraphicContext& graphics, vk::CommandBuffer command, 
 #endif
 }
 
+// (fork) [reescalador]: one line whenever the upscaler that really ran, or its input / output size, changes (render
+// thread or the recording worker; the menu thread for "TAA del juego").
+void NoteRealUpscaler(const char* name, vk::Extent2D in, vk::Extent2D out) {
+	static std::mutex  mutex;
+	static std::string last_name;
+	static vk::Extent2D last_in {}, last_out {};
+	const std::string  now = name != nullptr ? name : "?";
+	std::scoped_lock   lock {mutex};
+	if (now == last_name && in == last_in && out == last_out) return;
+	last_name = now, last_in = in, last_out = out;
+	if (in.width == 0 || out.width == 0)
+		std::printf("[reescalador] %s (pedido: %d)\n", now.c_str(), g_sr_kind.load(std::memory_order_relaxed));
+	else
+		std::printf("[reescalador] %s: entrada %ux%u -> salida %ux%u (pedido: %d; 1 DLSS, 2 XeSS, 3 FSR 3.1, 4 FSR 4)\n", now.c_str(),
+		            in.width, in.height, out.width, out.height, g_sr_kind.load(std::memory_order_relaxed));
+	std::fflush(stdout);
+}
+
 // (Traído de todojuegos67-bot/kytyps5 GPL-2, reescalado-vivo) The upscaler the game's menu asked for, taken here (the
 // render thread's upscale: renderSuperResolution.cpp asks FsrNative::UpscalerRequested and UpscalerReady per upscale).
 int CurrentUpscaler() {
@@ -2929,6 +2949,7 @@ bool Upscale(vk::CommandBuffer command, const UpscaleInputs& inputs, const vk::d
 			std::printf("DLSS super resolution: slEvaluateFeature failed (%s)\n", sl::getResultAsStr(result));
 		return false;
 	}
+	NoteRealUpscaler("DLSS", inputs.color.extent, inputs.output.extent); // (fork) [reescalador]
 	return true;
 #elif defined(KYTY_FRAMEGEN_NGX)
 	if (!g_upscale_ready || g_dlss == nullptr) return false;

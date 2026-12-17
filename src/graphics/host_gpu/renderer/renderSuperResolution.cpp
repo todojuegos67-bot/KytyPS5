@@ -414,7 +414,10 @@ void RunUpscale(const UpscaleRecord& record, const vk::detail::DispatchLoaderDyn
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
 	LocalVulkanRecording::InvalidateReplayState(); // (what DLSS bound)
 #endif
-	if (!upscaled) Stretch(record, dispatch);
+	if (!upscaled) {
+		Stretch(record, dispatch);
+		FrameGen::NoteRealUpscaler("ninguno (estirado: el reescalador no pudo)", record.inputs.color.extent, record.inputs.output.extent);
+	}
 	stamp(1);
 	if (record.sharpen_pass.pipeline != nullptr) {
 		ApplySharpen(record, dispatch);
@@ -603,6 +606,10 @@ void RenderExecutor::RunSuperResolution(CommandBuffer& buffer, const SuperResolu
 			record.exposure_base   = base;
 			record.exposure_range  = offset - base + sizeof(float);
 			record.exposure_index  = static_cast<uint32_t>((offset - base) / sizeof(float));
+			inputs.exposure_buffer = record.exposure_buffer; // (fork: nuestro FSR 4 reads it)
+			inputs.exposure_base   = record.exposure_base;
+			inputs.exposure_range  = record.exposure_range;
+			inputs.exposure_index  = record.exposure_index;
 			record.exposure_pass   = Exposure(m_context.GetGraphics());
 			// (A view the pass samples: the output's own, the image's to keep and destroy.)
 			auto view_info    = bindings[3].desc.view_info;

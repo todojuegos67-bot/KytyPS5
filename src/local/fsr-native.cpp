@@ -2,6 +2,7 @@
 
 #include "graphics/host_gpu/graphicContext.h"
 #include "local/fsr4-linux.h"
+#include "local/fsr4-sr.h" // (fork) nuestro FSR 4, traído de todojuegos67-bot/kytyps5 (GPL-2)
 #include "local/live-switch.h"
 #include "local/xess-sr.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2): XeSS y el reescalador en vivo
 
@@ -517,18 +518,72 @@ bool Upscale(GraphicContext& graphics, vk::CommandBuffer command, const FrameGen
 		local.reset = true;
 		use         = &local;
 	}
+	const auto in  = use->color.extent;
+	const auto out = use->output.extent;
+	// (fork) FSR 3.1 integrado: the last resort of every kind, logged as what really ran.
+	const auto builtin = [&](const char* why) {
+		const bool ok = TheUpscaler().Record(graphics, command, *use);
+		if (ok) FrameGen::NoteRealUpscaler(why, in, out);
+		return ok;
+	};
 	if (kind == 2) {
-		if (Xess::UpscaleInputs(static_cast<VkCommandBuffer>(command), *use, switched)) return true;
+		if (Xess::UpscaleInputs(static_cast<VkCommandBuffer>(command), *use, switched)) {
+			FrameGen::NoteRealUpscaler("XeSS", in, out);
+			return true;
+		}
 		static std::atomic<bool> told {false};
 		if (!told.exchange(true)) {
 			std::printf("XeSS: no disponible (libxess.dll junto al exe, o la grafica/driver): FSR 3.1 en su lugar\n");
 			std::fflush(stdout);
 		}
-		return TheUpscaler().Record(graphics, command, *use);
+		return builtin("FSR 3.1 integrado (XeSS no disponible)");
 	}
-	if (kind == 3) return TheUpscaler().Record(graphics, command, *use);
-	return FrameGen::UpscaleWithAmdRuntime(graphics, command, *use) || Fsr4Linux::Upscale(graphics, command, *use) ||
-	       TheUpscaler().Record(graphics, command, *use);
+	if (kind == 3) return builtin("FSR 3.1 integrado");
+	// (fork) FSR 4 (kind 4, and DLSS asked for where there is none): our FSR 4 first, AMD's INT8 v07 model in compute
+	// (fsr4-sr.h, any GPU with the integer dot product: RTX 20+, RX 6000+, Arc); then AMD's runtime (FSR SDK 2 next to the
+	// exe) and Linux's ffx-vk-linux; FSR 3.1 built in last. Before, without SDK 2's DLLs (the port ships SDK 1.1.4's
+	// amd_fidelityfx_vk.dll) "FSR 4" silently ran FSR 3.1 built in on every GPU.
+	if (kind == 4 && Fsr4::Ready()) {
+		Fsr4::UpscaleDesc d;
+		d.graphics      = &graphics;
+		d.command       = command;
+		d.color_view    = use->color.view;
+		d.color_layout  = use->color.layout;
+		d.depth_view    = use->depth.view;
+		d.depth_layout  = use->depth.layout;
+		d.motion_view   = use->motion.view;
+		d.motion_layout = use->motion.layout;
+		d.output        = use->output.image;
+		d.output_view   = use->output.view;
+		d.output_format = use->output.format;
+		d.output_usage  = use->output.usage;
+		d.output_level  = use->output.base_level;
+		d.output_layer  = use->output.base_layer;
+		d.render        = in;
+		d.upscale       = out;
+		d.reset         = use->reset;
+		d.jitter[0]     = use->jitter_x;
+		d.jitter[1]     = use->jitter_y;
+		d.mv_scale[0]   = use->motion_scale_x;
+		d.mv_scale[1]   = use->motion_scale_y;
+		d.exposure_buffer = use->exposure_buffer;
+		d.exposure_base   = use->exposure_base;
+		d.exposure_range  = use->exposure_range;
+		d.exposure_index  = use->exposure_index;
+		if (Fsr4::Upscale(graphics, d)) {
+			FrameGen::NoteRealUpscaler(Fsr4::Name(), in, out);
+			return true;
+		}
+	}
+	if (FrameGen::UpscaleWithAmdRuntime(graphics, command, *use)) {
+		FrameGen::NoteRealUpscaler("FSR (runtime de AMD, SDK 2)", in, out);
+		return true;
+	}
+	if (Fsr4Linux::Upscale(graphics, command, *use)) {
+		FrameGen::NoteRealUpscaler("FSR 4 (AMD, ffx-vk-linux)", in, out);
+		return true;
+	}
+	return builtin(kind == 4 ? "FSR 3.1 integrado (FSR 4 no disponible en esta grafica)" : "FSR 3.1 integrado (en lugar de DLSS)");
 }
 
 bool Interpolate(GraphicContext& graphics, vk::CommandBuffer command, const InterpolationInputs& inputs,
