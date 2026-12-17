@@ -19,12 +19,19 @@
 // del hilo GPU. Exige 0 diferencias, 0 descuadres de draws, y que se acepten parcelas.
 // BUGX: 1 sin comparar comandos; 2 sin comparar registros; 3 sin revalidar lecturas; 4 sin revalidar la cache;
 //       5 el tramo empalmado no cuenta su ultimo draw.
+// 7 el lector aplica mal un registro indirecto (se salta el ultimo par): el control de estado lo caza.
+// 8 el lector no sigue los registros indirectos (lo de a53ff6806: pierde el paso en 0x9F/0x63).
+// Registros indirectos (0x9F SET_CONTEXT_REG_INDIRECT, 0x63 SET_SH_REG_INDIRECT, 5 dwords, lista de pares en memoria
+// del juego, como en el log real del 17/12): el hilo GPU los aplica leyendo la lista; el lector la copia en una
+// lectura vigilada (seqlock) y la aplica; la parcela se corta antes (el worker no los toma). ESCRIBE_TABLAS=1: el juego
+// reescribe listas ya dadas (el hilo GPU las ve distintas: registros distintos al abrir -> rechazo, 0 diferencias).
 // 6 el candado de rangos sucios cogido dos veces con el weave activo (pantalla negra del 17/12: el vigia dice COLGADO).
 #include "local/weave-cut.h"
 #include "local/weave-parcel.h"
 #include "local/weave-walk.h"
 #include "local/weave.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -104,6 +111,7 @@ static uint64_t                               g_cache_serial = 0;
 static constexpr uint32_t H(uint32_t op, uint32_t count, uint32_t r = 0) {
 	return 0xC0000000u | (count << 16u) | (op << 8u) | (r << 2u);
 }
+static constexpr uint32_t OpCxInd = 0x9F, OpShInd = 0x63;
 static constexpr uint32_t OpSetSh = 0x76, OpNop = 0x10, OpDrawAuto = 0x2D, OpClear = 0x12, OpDispatch = 0x15,
                           OpIb = 0x3F;
 
@@ -113,6 +121,62 @@ static uint32_t ApplyRegister(CP& cp, const uint32_t* p) {
 	const uint32_t base  = p[1];
 	for (uint32_t i = 0; i < count; i++) cp.regs[(base + i) % Regs] = p[2 + i];
 	return count + 2;
+}
+// Listas de pares de los registros indirectos (memoria del juego; version par = quieta, impar = escribiendose).
+struct PairTable {
+	std::atomic<uint64_t> version {0};
+	uint32_t              count = 0;
+	std::atomic<uint32_t> pairs[16];
+};
+static std::mutex                              g_tables_mutex;
+static std::deque<std::unique_ptr<PairTable>> g_tables;
+static bool                                    g_write_tables = false;
+static PairTable& Table(uint32_t index) {
+	std::lock_guard lock(g_tables_mutex);
+	return *g_tables[index];
+}
+// El manejador (CpOpIndirectCxRegs/ShRegs): pares {registro, valor} de una lista.
+static void ApplyPairs(CP& cp, const uint32_t* pairs, uint32_t count) {
+	for (uint32_t i = 0; i < count; i++) cp.regs[pairs[i * 2] % Regs] = pairs[i * 2 + 1];
+}
+// Hilo GPU: la lista en su sitio.
+static void GpuIndirect(CP& cp, const uint32_t* p) {
+	auto&    t = Table(p[1]);
+	uint32_t local[32];
+	const uint32_t count = p[4] & 0x3fffu;
+	for (uint32_t i = 0; i < count * 2; i++) local[i] = t.pairs[i].load(std::memory_order_relaxed);
+	ApplyPairs(cp, local, count);
+}
+// Lector: lectura vigilada (si cambia mientras, false: pierde el paso).
+static bool ReaderIndirect(CP& cp, const uint32_t* p, uint32_t dwords) {
+	if (dwords != 5) return false;
+	const uint32_t count = p[4] & 0x3fffu;
+	if (count == 0) return true;
+	auto&          t     = Table(p[1]);
+	const uint64_t stamp = t.version.load(std::memory_order_acquire);
+	if ((stamp & 1u) != 0) return false;
+	uint32_t local[32];
+	for (uint32_t i = 0; i < count * 2; i++) local[i] = t.pairs[i].load(std::memory_order_relaxed);
+	std::atomic_thread_fence(std::memory_order_acquire);
+	if (t.version.load(std::memory_order_relaxed) != stamp) return false;
+#if BUGX == 7
+	ApplyPairs(cp, local, count - 1);
+#else
+	ApplyPairs(cp, local, count);
+#endif
+	return true;
+}
+// Control de estado: lo que el lector dejo en los registros de cada paquete indirecto (envio, posicion) frente a lo
+// que deja el hilo GPU en el mismo paquete.
+static std::mutex                                                 g_check_mutex;
+static std::unordered_map<uint64_t, std::vector<uint32_t>>        g_check;
+static std::atomic<uint64_t> g_ind_followed {0}, g_ind_lost {0}, g_ind_checked {0}, g_ind_state_diff {0};
+static uint64_t CheckKey(uint64_t seq, uint32_t pos) { return (seq << 24u) | pos; }
+static std::vector<uint32_t> TouchedValues(const CP& cp, const uint32_t* p) {
+	auto&                 t = Table(p[1]);
+	std::vector<uint32_t> out;
+	for (uint32_t i = 0; i < (p[4] & 0x3fffu); i++) out.push_back(cp.regs[t.pairs[i * 2].load() % Regs]);
+	return out;
 }
 static void ApplyContextOp(CP& cp, uint32_t op) {
 	if (op == 0) std::memset(cp.regs, 0, sizeof(cp.regs));
@@ -314,6 +378,23 @@ static void ReaderBody() {
 					ApplyContextOp(cp, p[1]);
 					return true;
 				}
+				if (op == OpCxInd || op == OpShInd) {
+#if BUGX == 8
+					g_ind_lost++;
+					return false;
+#endif
+					if (!ReaderIndirect(cp, p, dwords)) {
+						g_ind_lost++;
+						return false;
+					}
+					g_ind_followed++;
+					if (!g_write_tables) {
+						const uint32_t  pos = static_cast<uint32_t>(p - feed.owned->data());
+						std::lock_guard lock(g_check_mutex);
+						g_check[CheckKey(feed.sequence, pos)] = TouchedValues(cp, p);
+					}
+					return true;
+				}
 				return false;
 			}
 			bool Draw(uint32_t at) {
@@ -403,6 +484,25 @@ static void Producer(uint64_t submissions, uint32_t seed) {
 				cmds->push_back(0);
 			} else if (k < 89) {
 				cmds->push_back(0x80000000u);
+			} else if (k < 94) { // registro indirecto (0x9F / 0x63): lista de pares en memoria del juego
+				auto           t     = std::make_unique<PairTable>();
+				const uint32_t count = 1 + rnd(8);
+				t->count             = count;
+				for (uint32_t v = 0; v < count; v++) {
+					t->pairs[v * 2].store(rnd(Regs));
+					t->pairs[v * 2 + 1].store(rnd(64));
+				}
+				uint32_t index;
+				{
+					std::lock_guard lock(g_tables_mutex);
+					index = static_cast<uint32_t>(g_tables.size());
+					g_tables.push_back(std::move(t));
+				}
+				cmds->push_back(H(rnd(2) ? OpCxInd : OpShInd, 3));
+				cmds->push_back(index);
+				cmds->push_back(0);
+				cmds->push_back(0x80000000u);
+				cmds->push_back(count);
 			} else {
 				cmds->push_back(H(OpSetSh, 2));
 				cmds->push_back(1 + rnd(2));
@@ -452,6 +552,18 @@ static void Writer(uint32_t seed) {
 			const uint64_t  old  = g_pages[page].load(std::memory_order_relaxed);
 			g_pages[page].store((((old >> 32u) + 1) << 32u) | (rng() & 0xffffu), std::memory_order_release);
 		}
+		if (g_write_tables) {
+			PairTable* t = nullptr;
+			{
+				std::lock_guard lock(g_tables_mutex);
+				if (!g_tables.empty()) t = g_tables[g_tables.size() - 1 - rng() % std::min<size_t>(g_tables.size(), 64)].get();
+			}
+			if (t != nullptr) {
+				t->version.fetch_add(1, std::memory_order_acq_rel);
+				t->pairs[(rng() % t->count) * 2 + 1].store(rng() % 64, std::memory_order_relaxed);
+				t->version.fetch_add(1, std::memory_order_release);
+			}
+		}
 		for (int i = 0; i < 200; i++) std::this_thread::yield();
 	}
 }
@@ -466,6 +578,7 @@ static GpuStats g_s;
 
 int main(int argc, char** argv) {
 	const uint64_t submissions = argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 20000;
+	g_write_tables = std::getenv("ESCRIBE_TABLAS") != nullptr;
 	if (const char* e = std::getenv("ESCENARIO"); e != nullptr && std::strcmp(e, "computo") == 0) g_compute_start = true;
 	// Vigia: si el hilo GPU no avanza en 20 s, esta colgado (pantalla negra).
 	std::thread([] {
@@ -674,6 +787,25 @@ int main(int argc, char** argv) {
 				if (rng() % 8 == 0) { const Weave::Hold hold; }
 			} else if (op == OpIb) {
 				gpu.regs[p[1] % Regs] = p[2];
+			} else if ((op == OpCxInd || op == OpShInd) && (header & 1u) == 0) {
+				GpuIndirect(gpu, p);
+				if (!g_write_tables) {
+					std::vector<uint32_t> seen;
+					bool                  have = false;
+					{
+						std::lock_guard lock(g_check_mutex);
+						auto            it = g_check.find(CheckKey(sub.seq, pos));
+						if (it != g_check.end()) {
+							seen = std::move(it->second);
+							g_check.erase(it);
+							have = true;
+						}
+					}
+					if (have) {
+						g_ind_checked++;
+						if (seen != TouchedValues(gpu, p)) g_ind_state_diff++;
+					}
+				}
 			}
 			pos += dwords;
 		}
@@ -697,7 +829,12 @@ int main(int argc, char** argv) {
 	            (unsigned long long)g_s.reject_late, (unsigned long long)g_syncs.load(),
 	            (unsigned long long)g_sync_missed.load(), (unsigned long long)g_lost_step.load(), secs);
 	std::printf("DIFERENCIAS %llu, DESCUADRES %llu\n", (unsigned long long)g_s.diffs, (unsigned long long)g_s.miscounts);
-	const bool ok = g_s.diffs == 0 && g_s.miscounts == 0 && g_s.accepted > 0;
+	std::printf("registros indirectos 0x9F/0x63: seguidos por el lector %llu, pierde el paso %llu; estado comprobado "
+	            "frente al hilo GPU %llu, distinto %llu\n",
+	            (unsigned long long)g_ind_followed.load(), (unsigned long long)g_ind_lost.load(),
+	            (unsigned long long)g_ind_checked.load(), (unsigned long long)g_ind_state_diff.load());
+	const bool ok = g_s.diffs == 0 && g_s.miscounts == 0 && g_s.accepted > 0 && g_ind_state_diff == 0 &&
+	                (g_write_tables || (g_ind_lost == 0 && g_ind_checked > 0));
 	std::printf("%s\n", ok ? "OK" : "FALLO");
 	return ok ? 0 : 1;
 }

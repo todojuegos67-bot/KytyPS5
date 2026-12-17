@@ -27,6 +27,7 @@
 #include "local/weave.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -75,7 +76,7 @@ std::atomic<bool> g_out_of_step {true};
 // Contadores del lector (su hilo los suma, el hilo GPU los lee cada 5 s).
 struct ReaderCounters {
 	std::atomic<uint64_t> submissions {0}, draws {0}, parcel_draws {0}, short_runs {0}, syncs {0}, sync_missed {0},
-	    unreadable {0}, lost_step {0};
+	    unreadable {0}, lost_step {0}, indirect_followed {0};
 };
 ReaderCounters g_reader;
 // wolv-weave-b: por que el lector pierde el paso (el log lo dice en la linea [weave]): paquete que corta el paso
@@ -143,6 +144,54 @@ bool RunRegister(CommandProcessor& cp, const uint32_t* p, uint64_t left, uint32_
 		return false;
 	}
 	return Weave::TakeDistrust() == nullptr && taken != 0 && taken <= left;
+}
+
+// wolv-weave-b: SET_CONTEXT_REG_INDIRECT (0x9F), SET_SH_REG_INDIRECT (0x63) y SET_UCONFIG_REG_INDIRECT (0x64): 5 dwords
+// (cabecera, direccion lo/hi de una lista de pares {registro, valor} en memoria del juego, 0x80000000, numero de pares).
+// El hilo GPU los aplica con CpOpIndirectCxRegs/ShRegs/UcRegs leyendo la lista en su sitio. El lector la copia por la
+// vista de respaldo dentro de una lectura vigilada y da la copia local al MISMO manejador (como
+// DrawPrepScanner::ApplyRegisterIndirect), con g_cp_lenient: un registro desconocido no para el proceso, deja el
+// estado inseguro (false: pierde el paso). Un registro fuera de tabla (SH/UC) tambien es false antes de llamar al
+// manejador (alli seria EXIT). Si el juego reescribe la lista despues, el hilo GPU lo ve al abrir la parcela (registros
+// distintos) y la rechaza. El worker no los toma: la parcela se corta antes (Cut::Run) y el lector sigue en paso.
+bool ApplyRegisterIndirect(CommandProcessor& cp, const uint32_t* p, uint32_t dwords) {
+	if (dwords != 5) return false;
+	const uint32_t op      = Walk::Opcode(p[0]);
+	const uint64_t address = (static_cast<uint64_t>(p[1]) & 0xfffffffcu) | (static_cast<uint64_t>(p[2]) << 32u);
+	const uint32_t count   = p[4] & 0x3fffu;
+	if (count == 0) return true; // (el manejador no hace nada)
+	if (address == 0) return false;
+	const uint64_t bytes = uint64_t {count} * 2u * sizeof(uint32_t);
+	const auto&    pages = g_renderer->GetPageManager();
+	uint64_t       stamp = 0;
+	if (!pages.BeginWatchedRead(address, bytes, &stamp)) return false;
+	thread_local std::vector<uint32_t> pairs;
+	pairs.resize(static_cast<size_t>(count) * 2u);
+	if (const uint8_t* backing = Libs::LibKernel::Memory::TryGetBackingPointer(address, bytes); backing != nullptr)
+		std::memcpy(pairs.data(), backing, bytes);
+	else if (!Libs::LibKernel::Memory::TryReadBacking(address, pairs.data(), bytes))
+		return false;
+	if (!pages.EndWatchedRead(address, bytes, stamp)) return false;
+	for (uint32_t i = 0; i < count; i++) {
+		const uint32_t raw = pairs[i * 2u];
+		const uint32_t reg = raw & ~0x70000000u; // (NormalizeRegisterOffset)
+		if (op == Pm4::IT_SET_SH_REG_INDIRECT && !(reg == Pm4::SH_NOP || raw == 0xffffffffu) && reg >= Pm4::SH_NUM)
+			return false;
+		if (op == Pm4::IT_SET_UCONFIG_REG_INDIRECT && reg != Pm4::UC_NOP && reg >= Pm4::UC_NUM) return false;
+	}
+	const auto                    local = reinterpret_cast<uint64_t>(pairs.data());
+	const std::array<uint32_t, 4> body {static_cast<uint32_t>(local), static_cast<uint32_t>(local >> 32u), p[3], p[4]};
+	g_cp_lenient        = true;
+	g_cp_lenient_failed = false;
+	bool ok             = true;
+	try {
+		(void)g_cp_op_func[op](cp, p[0] & ~1u, body.data(), 5u, 5u);
+	} catch (const Weave::Refused&) {
+		ok = false;
+	}
+	g_cp_lenient = false;
+	if (Weave::TakeDistrust() != nullptr) ok = false;
+	return ok && !g_cp_lenient_failed;
 }
 
 // Los dwords del envio: la copia de KYTY_COPY_SUBMISSIONS tal cual, o los del juego copiados por la vista de respaldo
@@ -233,6 +282,14 @@ bool ReadSubmission(CommandProcessor& cp, const Weave::Feed& feed) {
 			    p[1] <= static_cast<uint32_t>(ContextStateOperation::PushClear)) {
 				cp.ApplyContextStateOperation(static_cast<ContextStateOperation>(p[1]));
 				return true;
+			}
+			if (op == Weave::Cut::OpSetContextRegIndirect || op == Weave::Cut::OpSetShRegIndirect ||
+			    op == Weave::Cut::OpSetUconfigRegIndirect) {
+				if (ApplyRegisterIndirect(cp, p, dwords)) {
+					g_reader.indirect_followed.fetch_add(1, std::memory_order_relaxed);
+					return true;
+				}
+				return false;
 			}
 			return false;
 		}
@@ -512,7 +569,9 @@ void Report() {
 		for (int op = 0; op < 256; op++) add("paquete", op, g_lost_cut[op].exchange(0, std::memory_order_relaxed));
 		for (int op = 0; op < 256; op++) add("registro", op, g_lost_reg[op].exchange(0, std::memory_order_relaxed));
 		add("largo-o-sin-hueco", -1, g_lost_long.exchange(0, std::memory_order_relaxed));
-		std::printf("[weave] lector pierde el paso en: %s\n", lost.empty() ? "-" : lost.c_str());
+		std::printf("[weave] lector pierde el paso en: %s (registros indirectos 0x9F/0x63/0x64 seguidos: %llu)\n",
+		            lost.empty() ? "-" : lost.c_str(),
+		            static_cast<unsigned long long>(g_reader.indirect_followed.exchange(0, std::memory_order_relaxed)));
 	}
 	std::printf("[fps-juego] %.1f (flips del juego en %.1f s)\n", static_cast<double>(flips) / elapsed, elapsed);
 	std::fflush(stdout);
