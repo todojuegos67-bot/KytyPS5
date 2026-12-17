@@ -55,5 +55,9 @@ void main() {
 			weight += 1.0;
 		}
 	}
-	color = vec4(weight > 0.0 ? sum / weight : texture(source, pixel / p.extent).rgb * 0.5, 1.0);
+	// (17/12, the archstone travel menu ghosted with FSR's frame generation: a menu's backdrop covers the canvas
+	// edge to edge, no sample outside the HUD is found, and the copy's own pixel - the menu's text, darkened - was
+	// left in the HUD-less image, which FSR interpolated: the text doubled. Black instead, nothing of the interface
+	// in it: FSR takes those pixels, the menu's, whole from the game's frame, as it does the HUD's.)
+	color = vec4(weight > 0.0 ? sum / weight : vec3(0.0), 1.0);
 }

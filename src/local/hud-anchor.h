@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdio>
@@ -272,8 +273,28 @@ inline void NoteCanvas(const HW::Context& ctx, const HW::VertexShaderInfo& vs) {
 	const bool     canvas = OutputScale() > 0.0f ? OutputTarget(ctx)
 	                                             : target.attrib2.width + 1u == width &&
 	                                                  target.attrib2.height + 1u == CanvasHeight();
+	const uint64_t hash = target.base.addr != 0 ? HashAt(vs.es_regs.data_addr) : 0;
+	const bool     ui   = hash != 0 && (hash == PixelShader ||
+	                                 std::find(ClipShaders.begin(), ClipShaders.end(), hash) != ClipShaders.end());
+	// (17/12, diagnostic, the travel menu's ghosting) An interface shader drawing into a target that is not the canvas:
+	// a line once per target (address and size), up to 16. Reads only; lock-free, safe from the recording workers.
+	if (ui && !canvas) {
+		static std::array<std::atomic<uint64_t>, 16> seen {};
+		const uint64_t key = target.base.addr ^ (static_cast<uint64_t>(target.attrib2.width) << 48u) ^
+		                     (static_cast<uint64_t>(target.attrib2.height) << 32u);
+		for (auto& slot: seen) {
+			uint64_t now = slot.load(std::memory_order_relaxed);
+			if (now == key) break;
+			if (now == 0 && slot.compare_exchange_strong(now, key, std::memory_order_relaxed)) {
+				std::printf("[fg-ui] interface shader %016" PRIx64 " into another target 0x%" PRIx64 " %ux%u\n", hash,
+				            target.base.addr, target.attrib2.width + 1u, target.attrib2.height + 1u);
+				std::fflush(stdout);
+				break;
+			}
+			if (now == key) break;
+		}
+	}
 	if (target.base.addr == 0 || !canvas) return;
-	const uint64_t hash = HashAt(vs.es_regs.data_addr);
 	if (hash == PixelShader || std::find(ClipShaders.begin(), ClipShaders.end(), hash) != ClipShaders.end())
 		FrameGen::NoteUiCanvas(target.base.addr);
 }
