@@ -130,6 +130,15 @@ check '\bTryReadGpuCleanBackingWeave\(' "$WEAVE|$PRX|^src/kernel/memory\.(h|cpp)
 grep -q -A2 'std::unique_lock weave_lock(m_dirty_ranges_mutex, std::defer_lock);' src/graphics/host_gpu/renderer/cache/bufferCache.cpp && \
   grep -A1 'std::unique_lock weave_lock(m_dirty_ranges_mutex, std::defer_lock);' src/graphics/host_gpu/renderer/cache/bufferCache.cpp | grep -q 'if (Weave::Active()) \[\[unlikely\]\] {' && \
   echo "ok  RefineWithWriteBitmap: candado de rangos solo con Weave::Active()" || { echo "candado de RefineWithWriteBitmap sin puerta"; fail=1; }
+# Pieza (2e): las puertas de las estaticas del draw. Weave::OffGpuThread() y Weave::KeepsOut() son false sin
+# Weave::Active() (un test de un global a 0): cada linea anadida en los 5 ficheros del draw desde 419e12b5d (antes de
+# 2e), quitadas esas puertas y los comentarios, es el texto de antes salvo llaves (sim-estaticas/apagado.py): con las
+# puertas en false el codigo de cada sitio es el de la base. Distrust/TakeDistrust/t_distrust solo en el weave.
+check '\b(TakeDistrust|Distrust)\(|\bt_distrust\b' "$WEAVE"
+D2E='src/graphics/host_gpu/renderer/renderDraw.cpp src/graphics/host_gpu/renderer/pipeline/descriptors.cpp src/graphics/host_gpu/renderer/cache/bufferCache.cpp src/graphics/host_gpu/renderer/cache/textureCache.cpp src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp'
+python3 -I tools/weave-b/sim-estaticas/apagado.py . 419e12b5d $D2E || fail=1
+grep -q 'return Active() && t_thread != Thread::None;' src/local/weave.h && grep -q 'if (!OffGpuThread()) \[\[likely\]\]' src/local/weave.h && \
+  echo "ok  OffGpuThread/KeepsOut: false sin Weave::Active()" || { echo "FALTA puerta Active en OffGpuThread/KeepsOut"; fail=1; }
 # Protect con 4 argumentos (proteccion anterior): solo write-guard.h
 hits=$(git grep --untracked -n -E 'VirtualMemory::Protect\([^;]*,[^;]*,[^;]*,' -- 'src/*.cpp' 'src/*.h' 'src/*.inc' | grep -v -E "$WEAVE")
 [ -n "$hits" ] && { echo "ALCANZABLE SIN WEAVE: Protect(old)"; echo "$hits"; fail=1; } || echo "ok  Protect(..., old_mode): solo en el weave"

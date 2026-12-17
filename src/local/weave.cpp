@@ -70,6 +70,7 @@ namespace Weave {
 
 std::atomic<bool>   g_active {false};
 thread_local Thread t_thread = Thread::None;
+thread_local const char* t_distrust = nullptr; // wolv-weave-b (2e): weave.h Distrust
 
 namespace {
 

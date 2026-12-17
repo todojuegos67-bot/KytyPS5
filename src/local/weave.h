@@ -84,6 +84,31 @@ extern thread_local Thread t_thread;
 	return Active() && t_thread != Thread::None;
 }
 
+// wolv-weave-b (2e): state the GPU thread keeps in draw order (a static memo, a per-frame budget, the bindless poll,
+// the flip memo...). A worker never enters it: it notes why here and leaves the block; after each draw the worker
+// takes the reason (TakeDistrust) and, if there is one, the whole parcel is distrusted (the GPU thread translates it
+// in order). The first reason of a draw is kept. Thread-local: one per worker, nothing shared.
+extern thread_local const char* t_distrust;
+
+inline void Distrust(const char* reason) noexcept {
+	if (t_distrust == nullptr)
+		t_distrust = reason;
+}
+// The worker, after each draw: the reason noted since the last take (null: none), cleared.
+[[nodiscard]] inline const char* TakeDistrust() noexcept {
+	const char* reason = t_distrust;
+	t_distrust         = nullptr;
+	return reason;
+}
+// At a state site: false on the GPU thread (and always without the weave: Active() is false, the site runs as in the
+// base); on a weave thread true, with `reason` noted, and the caller skips the site.
+[[nodiscard]] inline bool KeepsOut(const char* reason) noexcept {
+	if (!OffGpuThread()) [[likely]]
+		return false;
+	Distrust(reason);
+	return true;
+}
+
 // --- Safepoints ---
 
 // Hold: the GPU thread, around a structural write of what workers read (pairs, variants, sets, draw states and their

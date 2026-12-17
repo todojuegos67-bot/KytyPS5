@@ -395,25 +395,46 @@ drawPrep, shaders, pipelineCache, bufferCache, textureCache):
   y la entrada `resources` del programa sin el SRT de ese draw. KYTY_MULTI_DRAW_REPLAY: la clave de repeticion es
   &entry.resources; con el weave, apagarlo en (2i).
 
+## HECHO: pieza (2e) del camino 2 (estaticas y miembros compartidos del draw)
+- `weave.h/.cpp`: `Weave::t_distrust` (thread_local), `Distrust(motivo)` (se queda el primero del draw), `TakeDistrust()`
+  (el worker, tras cada draw: motivo o null, y lo limpia) y `KeepsOut(motivo)` (false en el hilo GPU y siempre sin
+  Weave::Active(); en un hilo del weave anota el motivo y da true: el llamador se salta el sitio).
+- Los 71 sitios de la lista (lineas de 419e12b5d), con la regla de las notas:
+  ESTADO -> `KeepsOut` (parcela desconfiada con motivo): bindless (UNA puerta en PrepareBindlessHeaps antes de
+  PrepareBindlessSamplers: cubre ResolveBindlessRequests y UpdateBindlessUsageProbe, que solo se llaman desde ahi = los
+  13 sitios de sondeo/presupuestos de descriptors 2813-3487; los m_bindless_* del executor apuntan a los heaps del
+  GraphicContext, compartidos), srt-verify (RebindBuffers), decal-chk (pendientes comparados en orden), captura-buferes
+  (CaptureBuffers: g_buf_captures + done_frame), draw-targets (renderDraw last_key), flip-alias (FindImage
+  last_flip/in_flip), y guardas de ENTRADA en funciones de BufferCache que un worker nunca debe ejecutar:
+  SynchronizeBuffer (memo de sync 5412/5417 y stats 5555; da false), MarkGpuWritten, HasGpuDirtyBytes (lee
+  m_gpu_modified_ranges sin candado; da true = sucio, lo conservador), VertexVerifyArm, BufSingleHostAligned (align sin
+  candado; da false = sin buf-single).
+  DIAGNOSTICO -> `!Weave::OffGpuThread()` en la condicion del bloque (el resto de sitios: tess, rt-sizes, censo x-ray
+  (solo el censo: el x-ray que cambia el estado dinamico sigue), gpu-args, writers/readers/shader-data, bindless patch
+  log, watch counts, scalar-overlap, share-write, readback stats, shared-memory probe, lifted, write-bitmap, snapshots,
+  overlaps, iconos, dump de texturas, pipeline-compilando). bufferCache 1878 ya estaba tras `GuestGpu::IsGpuThread()`.
+  ReadMemory/ReadMemoryStep (fallos del juego) NO llevan guarda de entrada: un fallo en un worker debe resolverse.
+- Miembros escritos del RenderExecutor (26): son del executor del worker (e); el unico que apunta a algo compartido es
+  m_bindless_value_created (Heap* del GraphicContext): solo en draws bindless, que el worker no hace (puerta bindless).
+- Comprobaciones: `tools/weave-b/sim-estaticas/cobertura.py <arbol>`: los 71 sitios con puerta (bloque, salida
+  temprana, guarda de entrada, entre declaracion y uso, o llamador unico); en 419e12b5d FALTAN (cazado); quitando la
+  puerta bindless o la de sync: FALTAN (cazado). `sim-estaticas/apagado.py` (desde apagado-identico.sh): quitadas las
+  puertas, cada fichero es el texto de 419e12b5d salvo llaves; un cambio metido en una condicion: cazado.
+- Simulacion `tools/weave-b/sim-estaticas/run.sh [parcelas]` (weave.h/weave.cpp REALES): sitios de estado y de
+  diagnostico con estaticas no atomicas, 8 workers traducen parcelas de 16 draws con TakeDistrust tras cada draw,
+  hilo GPU empalma en orden (revalida versiones de lo leido) o traduce el; juego escribiendo, liberando y remapeando
+  paginas. 1 M parcelas, 16 M draws: 325 195 aceptadas, 674 805 desconfiadas, 0 DIFERENCIAS de grabacion, estaticas de
+  estado == referencia de un hilo; apagado (sin weave): 0 diferencias y todos los diagnosticos vistos. Errores metidos:
+  BUGX=1 (el worker entra) 6 406 dif.; 2 (sale sin desconfiar) 34 943; 3 (solo mira el primer draw) 22 329; 5 (empalme
+  sin revalidar) 2 041; 4 (diagnostico sin puerta) TSan 5 avisos; 1 con TSan 6 avisos. TSan normal: 0.
+- Syntax-only (tools/weave-b/syn4.sh, el arnes que instancia plantillas, ahora versionado; necesita /tmp/wb/gen, xx,
+  ov, spv): renderDraw, descriptors, bufferCache, textureCache, pipelineCache, weave.cpp: Linux 0 errores; mingw solo
+  pthread.h:236 (base). Comprobado que el arnes caza un static_assert metido.
+
 ## PENDIENTE EXACTO del camino 2 (en orden; cada uno con simulacion, errores metidos, TSan, syntax-only, apagado)
 (2d) HECHO (arriba).
-(2e) [SIGUIENTE] Estaticas sin atomico alcanzables desde el draw (lineas ACTUALES, de
-     `python3 -I tools/weave-b/inventario-draw/inventario.py /tmp/wt-weave-b`, tras 2d):
-     renderDraw.cpp 3478 3479 3657 3762 3763 3880 3881 4408;
-     descriptors.cpp 2813 2814 2876 2911 2926 2927 2956 3160 3161 3177 3218 3230 3396 3487 4075 4143 4144 4147 4315
-       4669 4818 4886 4887 4959 4960 5017 5362 5983;
-     bufferCache.cpp 821 1878 1879 2418 2420 2421 2508 2509 3879 3914 3915 3920 3951 3952 3955 3956 4266 4277 5412 5417
-       5555 5556 5557 7148 7890 8064 8564 10095 10324;
-     textureCache.cpp 1211 1680 2144 2145 2370; pipelineCache.cpp 8806.
-     Regla por sitio: diagnostico (detras de getenv/estadistica) -> `if (Weave::OffGpuThread()) <saltar el bloque>`;
-     estado (descriptors 2813/2814/2876/2911 sondeo bindless, 3160/3161/3177/3218/3230/3396 presupuestos por frame,
-     5362 done_frame; renderDraw 3657 last_key; bufferCache 5412/5417 memo de sync; textureCache 2144/2145 flip) ->
-     el worker NO entra: parcela desconfiada con motivo (hace falta un "Weave::Distrust(motivo)" thread_local que el
-     worker mire al acabar cada draw; hoy no existe: crearlo en weave.h). Los 26 miembros escritos del RenderExecutor
-     son del executor del worker (e): revisar que ninguno apunte a algo compartido (m_bindless_* apunta a los heaps
-     bindless del GraphicContext: COMPARTIDO -> con weave, worker en draw bindless = desconfiada).
-     Simulacion: harness que ejecute cada bloque con 8 hilos (TSan) con y sin la puerta.
-(2f) Draw del worker: RenderExecutor::WeaveDraw(parcela, draw) = DrawIndex/DrawAuto -> PrepareDrawRenderState ->
+(2e) HECHO (abajo, "HECHO: pieza (2e)").
+(2f) [SIGUIENTE] Draw del worker: RenderExecutor::WeaveDraw(parcela, draw) = DrawIndex/DrawAuto -> PrepareDrawRenderState ->
      ExecutePreparedDraw con las busquedas sin crear: TryGetGraphicsPipeline(weave_lookup) (2a), FindImageNoCreate (2b),
      ObtainBufferNoCreate (2c), GetGraphicsProgramsNoCreate (2d, Worker propio por hilo; BeginParcel al empezar).
      Sitios (renderDraw.cpp, lineas de antes de 2d, buscar por nombre): ObtainBuffer 2927/2949, FindBuffer 2955/3522/

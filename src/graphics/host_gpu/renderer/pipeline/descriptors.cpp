@@ -3666,6 +3666,11 @@ void RenderExecutor::PrepareBindlessHeaps(const ShaderStageRuntime& runtime,
 	    !table.Enabled()) {
 		return;
 	}
+	// wolv-weave-b (2e): the bindless poll and heaps (ResolveBindlessRequests, UpdateBindlessUsageProbe: rounds and
+	// budgets per frame, the GraphicContext's shared heaps) are the GPU thread's, in draw order: a worker stays out.
+	if (Weave::KeepsOut("bindless")) [[unlikely]] {
+		return;
+	}
 	PrepareBindlessSamplers(runtime, prepared);
 	if (snapshot.bindless_heaps.empty()) {
 		return;
@@ -3952,7 +3957,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	}
 	// Diagnostics: KYTY_TRACE_WRITERS=<hex address>[:<hex size>]: every shader bound with a
 	// written buffer overlapping that range, once per (shader, buffer) ([writers] on stderr).
-	{
+	if (!Weave::OffGpuThread()) { // wolv-weave-b (2e): diagnostico, no en un worker
 		static const std::pair<uint64_t, uint64_t> target = [] {
 			std::pair<uint64_t, uint64_t> range {0, 0};
 			if (const char* value = std::getenv("KYTY_TRACE_WRITERS"); value != nullptr) {
@@ -4117,7 +4122,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	// Diagnostics: KYTY_TRACE_READERS=<hash>[,<hash>...]: the buffer ranges those shaders write
 	// are recorded, and every other shader bound with a buffer overlapping one is printed once
 	// ([readers] lines on stderr). Finds the consumers of a shader's output.
-	{
+	if (!Weave::OffGpuThread()) { // wolv-weave-b (2e): diagnostico, no en un worker
 		static const std::vector<uint64_t> sources = [] {
 			std::vector<uint64_t> result;
 			if (const char* value = std::getenv("KYTY_TRACE_READERS"); value != nullptr) {
@@ -4309,7 +4314,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		    const char* value = std::getenv("KYTY_LOG_SHADER_DATA");
 		    return value != nullptr ? std::string(value) : std::string();
 	    }();
-	    !log_hashes.empty() &&
+	    !log_hashes.empty() && !Weave::OffGpuThread() && // wolv-weave-b (2e): diagnostico, no en un worker
 	    log_hashes.find(fmt::format("{:016x}", program.shader_hash)) != std::string::npos) {
 		static std::mutex                      layouts_mutex;
 		static std::unordered_set<std::string> layouts;
@@ -4663,7 +4668,8 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	// KYTY_SRT_VERIFY: the values the host used in place of GPU-written bytes, each followed by
 	// a slot the GPU fills with its own copy (FillFlatSlotsOnGpu); the shader compares them.
 	std::span<const ShaderRecompiler::IR::SrtVerify> verify;
-	if (layout.srt_verify) {
+	// wolv-weave-b (2e): the SRT verify report (TakeSrtVerifyReport) and last_used are the GPU thread's.
+	if (layout.srt_verify && !Weave::KeepsOut("srt-verify")) {
 		auto& cache = m_context.GetBufferCache();
 		// The last values each shader used, to name the one that differed in a report.
 		static std::unordered_map<uint64_t, std::vector<ShaderRecompiler::IR::SrtVerify>> last_used;
@@ -4816,7 +4822,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 				static std::atomic<bool>            logging_done = false;
 				static std::mutex                   logged_mutex;
 				static std::unordered_set<uint64_t> logged;
-				if (logging_done.load(std::memory_order_relaxed)) {
+				if (Weave::OffGpuThread() || logging_done.load(std::memory_order_relaxed)) { // wolv-weave-b (2e): diagnostico, no en un worker
 					continue;
 				}
 				std::scoped_lock lock(logged_mutex);
@@ -4877,7 +4883,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 			const char* value = std::getenv("KYTY_WATCH_COUNTS");
 			return value != nullptr && value[0] == '1';
 		}();
-		if (watch_counts) {
+		if (watch_counts && !Weave::OffGpuThread()) { // wolv-weave-b (2e): diagnostico, no en un worker
 			static const uint64_t max_lines = [] {
 				const char* value = std::getenv("KYTY_WATCH_COUNTS_MAX");
 				return value != nullptr ? std::strtoull(value, nullptr, 10) : 3000ull;
@@ -4943,7 +4949,8 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 			const char* value = std::getenv("KYTY_DECAL_CHK_MAX_KB");
 			return (value != nullptr ? std::strtoull(value, nullptr, 10) : 16384ull) * 1024ull;
 		}();
-		if (check) {
+		// wolv-weave-b (2e): the pending checks are compared against later draws in draw order.
+		if (check && !Weave::KeepsOut("decal-chk")) {
 			struct Item {
 				uint64_t address;
 				uint64_t size;
@@ -5011,7 +5018,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 			    const char* value = std::getenv("KYTY_LOG_SHADER_DATA");
 			    return value != nullptr ? std::string(value) : std::string();
 		    }();
-		    !log_hashes.empty() &&
+		    !log_hashes.empty() && !Weave::OffGpuThread() && // wolv-weave-b (2e): diagnostico, no en un worker
 		    log_hashes.find(fmt::format("{:016x}", program.shader_hash)) != std::string::npos) {
 			static std::mutex                   first_mutex;
 			static std::unordered_set<uint32_t> firsts;
@@ -5351,6 +5358,10 @@ void RenderExecutor::CaptureBuffers(const PreparedBindings& prepared) {
 	}();
 	static const char* trigger = std::getenv("KYTY_WATCH_SHADER_TRIGGER");
 	if (source == 0 || trigger == nullptr) {
+		return;
+	}
+	// wolv-weave-b (2e): g_buf_captures y done_frame son del hilo GPU, en orden de draws.
+	if (Weave::KeepsOut("captura-buferes")) [[unlikely]] {
 		return;
 	}
 	auto& scheduler = m_context.GetCommandScheduler();
@@ -5983,7 +5994,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				static std::unordered_set<uint64_t> reported;
 				const auto reader_hash = reader->runtime->program->shader_hash;
 				std::scoped_lock lock(reported_mutex);
-				if (reported.insert(reader_hash ^ (written.writer->shader_hash << 1u)).second) {
+				if (!Weave::OffGpuThread() && // wolv-weave-b (2e): diagnostico, no en un worker
+				    reported.insert(reader_hash ^ (written.writer->shader_hash << 1u)).second) {
 					LOGF("Warning: scalar resource reads overlap a shader buffer write: "
 					     "reader 0x%016" PRIx64 " reads 0x%" PRIx64 "+0x%" PRIx64
 					     ", writer 0x%016" PRIx64 " buffer %u writes 0x%" PRIx64 "+0x%" PRIx64

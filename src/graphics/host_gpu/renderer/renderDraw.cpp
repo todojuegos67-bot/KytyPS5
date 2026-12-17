@@ -3457,7 +3457,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	// every vertex-stage hash, the pixel shader, depth state, colour targets, sizes), then counts
 	// per combination every 10 s, to find all passes that draw a tessellated surface.
 	if (static const bool log_tess = std::getenv("KYTY_LOG_TESS_DRAWS") != nullptr;
-	    log_tess && buffer.GetUserConfig().GetPrimType() == Prospero::PrimitiveType::kPatch) {
+	    log_tess && !Weave::OffGpuThread() && // wolv-weave-b (2e): diagnostico, no en un worker
+	    buffer.GetUserConfig().GetPrimType() == Prospero::PrimitiveType::kPatch) {
 		std::string stages_text;
 		for (const auto& stage: vertex_stages) {
 			stages_text += fmt::format(
@@ -3649,9 +3650,10 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		const auto ps = state.ps_active ? state.ps_input_info.stage.program->shader_hash : 0ull;
 		// KYTY_LOG_DRAW_TARGETS_NOPS=1: only the draws without a pixel shader.
 		static const bool only_no_ps = std::getenv("KYTY_LOG_DRAW_TARGETS_NOPS") != nullptr;
+		// wolv-weave-b (2e): last_key compares with the previous draw in draw order: a worker stays out.
 		if ((targets_hashes.find(fmt::format("{:016x}", vs)) != std::string::npos ||
 		     (ps != 0 && targets_hashes.find(fmt::format("{:016x}", ps)) != std::string::npos)) &&
-		    (!only_no_ps || ps == 0)) {
+		    (!only_no_ps || ps == 0) && !Weave::KeepsOut("draw-targets")) {
 			// Printed when the targets differ from the last printed draw's (up to 64 prints).
 			static std::atomic<uint32_t> printed {0};
 			static uint64_t              last_key = 0;
@@ -3757,7 +3759,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	// KYTY_RT_SIZES=1: draws per first color target size, every 10 s ([rt-sizes]): the game's
 	// internal render resolution. Counts full draws only (a replayed multi-draw sub-draw shares its
 	// base's targets), so it no longer turns replay off (v438c).
-	if (static const bool log = EnvSwitchOn("KYTY_RT_SIZES"); log) {
+	if (static const bool log = EnvSwitchOn("KYTY_RT_SIZES"); log && !Weave::OffGpuThread()) { // wolv-weave-b (2e): diagnostico, no en un worker
 		static std::mutex                             mutex;
 		static std::unordered_map<uint64_t, uint32_t> sizes;
 		static auto                                   last = std::chrono::steady_clock::now();
@@ -3880,24 +3882,26 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			static std::map<std::pair<uint64_t, uint64_t>, std::pair<uint32_t, uint64_t>> census;
 			static uint64_t                                                  census_flip = ~0ull;
 			const auto flip = Sync::GuestFlipCount();
-			std::lock_guard lock(census_mutex);
-			if (flip / 100 != census_flip / 100) {
-				if (!census.empty()) {
-					std::string text;
-					for (const auto& [key, value]: census) {
-						text += fmt::format(" {:016x}/{:016x}:{}x{}", key.first, key.second,
-						                    value.first, value.second);
+			if (!Weave::OffGpuThread()) { // wolv-weave-b (2e): diagnostico, no en un worker (solo el censo; el x-ray de arriba si)
+				std::lock_guard lock(census_mutex);
+				if (flip / 100 != census_flip / 100) {
+					if (!census.empty()) {
+						std::string text;
+						for (const auto& [key, value]: census) {
+							text += fmt::format(" {:016x}/{:016x}:{}x{}", key.first, key.second,
+							                    value.first, value.second);
+						}
+						std::fprintf(stderr, "[xray] flip=%llu%s\n",
+						             static_cast<unsigned long long>(census_flip), text.c_str());
+						census.clear();
 					}
-					std::fprintf(stderr, "[xray] flip=%llu%s\n",
-					             static_cast<unsigned long long>(census_flip), text.c_str());
-					census.clear();
+					census_flip = flip;
 				}
-				census_flip = flip;
-			}
-			if (flip == census_flip) {
-				auto& entry = census[{vs_hash, ps_hash}];
-				entry.first++;
-				entry.second = draw.index_count;
+				if (flip == census_flip) {
+					auto& entry = census[{vs_hash, ps_hash}];
+					entry.first++;
+					entry.second = draw.index_count;
+				}
 			}
 		}
 	}
@@ -4403,7 +4407,8 @@ void RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 	// KYTY_LOG_GPU_ARGS_DRAWS=1: each new (es, gs, ps) of a DrawIndexAuto with GPU-written
 	// arguments, once, with the arguments' address.
 	static const bool log_gpu_args = std::getenv("KYTY_LOG_GPU_ARGS_DRAWS") != nullptr;
-	if (log_gpu_args && (args.gpu_args_address != 0 || args.gpu_instance_count_address != 0)) {
+	if (log_gpu_args && !Weave::OffGpuThread() && // wolv-weave-b (2e): diagnostico, no en un worker
+	    (args.gpu_args_address != 0 || args.gpu_instance_count_address != 0)) {
 		static std::mutex                   seen_mutex;
 		static std::unordered_set<uint64_t> seen;
 		const auto h  = [](uint64_t addr) { return addr != 0 ? ShaderDeclaredHash(addr) : 0ull; };

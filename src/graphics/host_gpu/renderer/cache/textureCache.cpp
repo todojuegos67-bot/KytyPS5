@@ -1204,7 +1204,8 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 	const uint32_t cached_block    = cached.info.bytes_per_block * cached.info.samples;
 	// KYTY_LOG_IMAGE_OVERLAPS=1: each overlap of differently laid-out images, once per pair.
 	if (static const bool log_overlaps = std::getenv("KYTY_LOG_IMAGE_OVERLAPS") != nullptr;
-	    log_overlaps && (requested.tile_mode != cached.info.tile_mode ||
+	    log_overlaps && !Weave::OffGpuThread() && // wolv-weave-b (2e): diagnostico, no en un worker
+	    (requested.tile_mode != cached.info.tile_mode ||
 	                     requested.pixel_format != cached.info.pixel_format ||
 	                     requested.extent != cached.info.extent ||
 	                     requested.data.address != cached.info.data.address)) {
@@ -1675,7 +1676,7 @@ void TextureCache::PadIconsAfterUpload(ImageId id) {
 		return;
 	}
 	uint64_t hash = XXH3_64bits(guest.data(), guest.size());
-	if (std::max(w, h) > 1024u && PadIcons::Enabled()) { // (iconos-xbox) diagnosis: once per texture of the pad's size
+	if (std::max(w, h) > 1024u && PadIcons::Enabled() && !Weave::OffGpuThread()) { // wolv-weave-b (2e): diag.; (iconos-xbox) diagnosis: once per texture of the pad's size
 		static std::mutex                   m;
 		static std::unordered_set<uint64_t> seen;
 		std::scoped_lock                    lock {m};
@@ -2140,7 +2141,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 				}();
 				static std::atomic<uint64_t> stale_reads {0};
 				stale_reads.fetch_add(1, std::memory_order_relaxed);
-				if (Common::FrameSkips::Enabled()) {
+				// wolv-weave-b (2e): last_flip/in_flip follow the GPU thread's flips in order: a worker stays out.
+				if (Common::FrameSkips::Enabled() && !Weave::KeepsOut("flip-alias")) {
 					static uint64_t last_flip = ~uint64_t {0};
 					static uint64_t in_flip   = 0;
 					const auto      flip      = Common::FrameSkips::g_flip.load(std::memory_order_relaxed);
@@ -2304,7 +2306,7 @@ void TextureCache::AddTextureDumpImages(std::span<const ImageId> ids) {
 }
 
 void TextureCache::DumpTextureNote(ImageId id) {
-	if (m_dump_done || m_dump_frame == UINT64_MAX) {
+	if (m_dump_done || m_dump_frame == UINT64_MAX || Weave::OffGpuThread()) { // wolv-weave-b (2e): diagnostico, no en un worker
 		return;
 	}
 	const auto frame = m_graphics.presented_frames.load(std::memory_order_relaxed);

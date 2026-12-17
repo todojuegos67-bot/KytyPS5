@@ -8805,7 +8805,7 @@ PipelineCache::Pipeline* PipelineCache::TryGetGraphicsPipeline(
 		// Diagnostics: each pipeline whose draws are skipped, once (the first 128).
 		static std::unordered_set<uint64_t> logged;
 		const auto pipeline_key = (vs_id << 32u) ^ ps_id;
-		if (logged.size() < 128 && logged.insert(pipeline_key).second) {
+		if (!Weave::OffGpuThread() && logged.size() < 128 && logged.insert(pipeline_key).second) { // wolv-weave-b (2e): diagnostico, no en un worker
 			uint32_t vs_words = 0;
 			for (const auto& program: programs.vertex) {
 				vs_words += program.spirv_words;

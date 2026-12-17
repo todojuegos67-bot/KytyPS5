@@ -819,7 +819,8 @@ bool BufferCache::VoteShared(BufferId id, bool is_write) {
 	if (is_write && ShareWriteFaultsEnabled() && !old.IsShared() && !write_vote) {
 		// Once per buffer: why a game write to GPU-written pages cannot share it.
 		static std::unordered_set<uint64_t> told; // GPU thread only (ReadMemoryStep)
-		if (told.insert(begin).second && told.size() < 64u) {
+		if (!Weave::OffGpuThread() && // wolv-weave-b (2e): diagnostico, no en un worker
+		    told.insert(begin).second && told.size() < 64u) {
 			std::fprintf(stderr, "[share-write] 0x%llx+%llu KB: too big to share (max %llu KB)\n",
 			             static_cast<unsigned long long>(begin), static_cast<unsigned long long>(size >> 10u),
 			             static_cast<unsigned long long>(ShareWriteMaxBytes() >> 10u));
@@ -2413,7 +2414,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		uint64_t                              vaddr;
 		std::chrono::steady_clock::time_point start;
 		~ReadbackTimer() {
-			if (!enabled) return;
+			if (!enabled || Weave::OffGpuThread()) return; // wolv-weave-b (2e): diagnostico, no en un worker
 			static std::mutex mutex;
 			static uint64_t   us[3] {}, n[3] {};
 			// Pages faulting again within the window: same 4 KB page seen before.
@@ -2503,7 +2504,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 				const char* value = std::getenv("KYTY_READBACK_SLOW_BUDGET");
 				return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 20u;
 			}();
-			if (budget == 0) return;
+			if (budget == 0 || Weave::OffGpuThread()) return; // wolv-weave-b (2e): diagnostico, no en un worker
 			static std::mutex mutex;
 			static auto       window_start = std::chrono::steady_clock::now();
 			static uint32_t   window_lines = 0, window_seen = 0, since_line = 0, stride = 1;
@@ -3874,7 +3875,7 @@ uint64_t BufferCache::ReadMemoryStep(uint64_t vaddr, uint64_t size, bool is_writ
 	// Shared guest memory groundwork (KYTY_SHARED_MEMORY_PROBE=1): whether the driver can import
 	// this guest memory as a GPU buffer (VK_EXT_external_memory_host), and which cache buffers
 	// the game threads read back most, i.e. the candidates for sharing.
-	if (static const bool probe = std::getenv("KYTY_SHARED_MEMORY_PROBE") != nullptr; probe) {
+	if (static const bool probe = std::getenv("KYTY_SHARED_MEMORY_PROBE") != nullptr; probe && !Weave::OffGpuThread()) { // wolv-weave-b (2e): diagnostico, no en un worker
 		auto& graphics = m_scheduler.Context().GetGraphics();
 		static bool probed = false;
 		if (!probed) {
@@ -3947,7 +3948,7 @@ uint64_t BufferCache::ReadMemoryStep(uint64_t vaddr, uint64_t size, bool is_writ
 
 	// Diagnostics: whether the bytes the faulting access touches were written by the GPU
 	// (true sharing) or only share the page with bytes that were (false sharing).
-	{
+	if (!Weave::OffGpuThread()) { // wolv-weave-b (2e): diagnostico, no en un worker
 		static uint64_t exact = 0;
 		static uint64_t shared = 0;
 		const bool      dirty  = HasGpuDirtyBytes(vaddr, std::max<uint64_t>(size, 4));
@@ -4264,7 +4265,7 @@ uint64_t BufferCache::ReadMemoryStep(uint64_t vaddr, uint64_t size, bool is_writ
 			m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
 		}
 		static uint64_t lifted = 0;
-		if (++lifted % 1024 == 1) {
+		if (!Weave::OffGpuThread() && ++lifted % 1024 == 1) { // wolv-weave-b (2e): diagnostico, no en un worker
 			LOGF("ReadMemory: lifted %" PRIu64 " protections of pages without GPU-written "
 			     "bytes\n",
 			     lifted);
@@ -4273,7 +4274,7 @@ uint64_t BufferCache::ReadMemoryStep(uint64_t vaddr, uint64_t size, bool is_writ
 	}
 
 	// Diagnostics: the GPU-written ranges (whole) on the faulting page of the first downloads.
-	{
+	if (!Weave::OffGpuThread()) { // wolv-weave-b (2e): diagnostico, no en un worker
 		static uint32_t logged = 0;
 		if (logged < 96) {
 			logged++;
@@ -5329,6 +5330,11 @@ static void ReportBigSync() {
 bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
                                     bool is_texel_buffer) {
 	KYTY_PROFILER_FUNCTION();
+	// wolv-weave-b (2e): uploads, protection and the sync memos (memo, memo_hits/calls, path stats) are the GPU
+	// thread's (and the scanner's, never a weave thread's): a worker never syncs (ObtainBufferNoCreate gives subida).
+	if (Weave::KeepsOut("sync-bufer")) [[unlikely]] {
+		return false;
+	}
 	if (buffer.IsShared()) {
 		// The buffer is guest memory itself: no upload, and GPU writes need no tracking.
 		return false;
@@ -7146,7 +7152,7 @@ bool BufferCache::RefineWithWriteBitmap(const Buffer& buffer, uint64_t vaddr, ui
 	s_refine_dropped += dropped;
 	m_bitmap_dropped_pages += dropped;
 	static uint64_t calls = 0;
-	if (++calls % 4096 == 1) {
+	if (!Weave::OffGpuThread() && ++calls % 4096 == 1) { // wolv-weave-b (2e): diagnostico, no en un worker
 		LOGF("WriteBitmap: %" PRIu64 " refinements, %" PRIu64 " pages dropped unwritten, %" PRIu64
 		     " pages written\n",
 		     calls, m_bitmap_dropped_pages, m_bitmap_written_pages);
@@ -7796,6 +7802,10 @@ void BufferCache::SynchronizeAndMarkWritten(
 }
 
 void BufferCache::MarkGpuWritten(uint64_t vaddr, uint64_t size, bool tracked) {
+	// wolv-weave-b (2e): GPU-written ranges and protection are the GPU thread's (a worker binds no written buffer).
+	if (Weave::KeepsOut("marca-gpu")) [[unlikely]] {
+		return;
+	}
 	BufCensus::NoteGpuWrite(vaddr, size); // [buf-censo]
 	const CpuCost::Phase cpu_phase_("MarkGpuWritten");
 	KYTY_PROFILER_BLOCK("Obtain::MarkWritten");
@@ -8060,6 +8070,11 @@ static bool DirtyFilterActive() {
 }
 
 bool BufferCache::HasGpuDirtyBytes(uint64_t vaddr, uint64_t size) {
+	// wolv-weave-b (2e): m_gpu_modified_ranges without its mutex and the static filter counters: GPU thread only (a
+	// worker asks HasGpuDirtyBytesShared). Dirty is the conservative answer.
+	if (Weave::KeepsOut("gpu-dirty")) [[unlikely]] {
+		return true;
+	}
 	if (DirtyFilterActive()) {
 		static uint64_t fast = 0, slow = 0;
 		const bool      result = m_gpu_modified_ranges.IntersectsFiltered(vaddr, size, &fast, &slow);
@@ -8551,6 +8566,10 @@ uint32_t BufferCache::VertexVerifyInterval() {
 }
 
 void BufferCache::VertexVerifyArm() {
+	// wolv-weave-b (2e): m_vertex_verify_* and the static window: GPU thread only.
+	if (Weave::KeepsOut("vertex-verify")) [[unlikely]] {
+		return;
+	}
 	const auto interval = VertexVerifyInterval();
 	if (interval == 0) {
 		return;
@@ -10093,7 +10112,7 @@ uint64_t BufferCache::TrySnapshotReadback(Buffer& buffer, uint64_t window_begin,
 	m_copy_in_flight.fetch_add(1, std::memory_order_acq_rel);
 	slot.busy.store(1, std::memory_order_release);
 	static uint64_t snapshots = 0;
-	if (++snapshots % 1024 == 1) {
+	if (!Weave::OffGpuThread() && ++snapshots % 1024 == 1) { // wolv-weave-b (2e): diagnostico, no en un worker
 		std::fprintf(stderr, "[read-snapshot] %llu snapshot reads\n",
 		             static_cast<unsigned long long>(snapshots));
 	}
@@ -10321,6 +10340,10 @@ uint64_t BsMinBuffer() {
 } // namespace
 
 bool BufferCache::BufSingleHostAligned(GraphicContext& graphics, const void* pointer, uint64_t size) {
+	// wolv-weave-b (2e): align is set lazily without a lock; buf-single is the GPU thread's (2i). Not aligned: no buf-single.
+	if (Weave::KeepsOut("buf-single")) [[unlikely]] {
+		return false;
+	}
 	static uint64_t align = 0;
 	if (align == 0) {
 		align = 4096;
