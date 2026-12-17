@@ -514,6 +514,8 @@ list(APPEND kyty_emulator_src
 	"${KYTY_SOURCE_DIR}/local/dof.cpp"
 	"${KYTY_SOURCE_DIR}/local/perf-overlay.h"
 	"${KYTY_SOURCE_DIR}/local/perf-overlay.cpp"
+	"${KYTY_SOURCE_DIR}/local/audio-vigia.h" # Traído de todojuegos67-bot/kytyps5 (GPL-2): [audio-hueco]
+	"${KYTY_SOURCE_DIR}/local/audio-vigia.cpp"
 	"${KYTY_SOURCE_DIR}/local/resource-plan-serial.h"
 	"${KYTY_SOURCE_DIR}/local/resource-plan-serial.cpp"
 	"${KYTY_SOURCE_DIR}/local/jit-arena.h"
