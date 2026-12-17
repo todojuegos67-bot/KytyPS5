@@ -82,6 +82,7 @@ public:
 	[[nodiscard]] uint64_t CommittedBytes() const { return m_committed.load(std::memory_order_relaxed); }
 	[[nodiscard]] uint64_t Faults() const { return m_faults.load(std::memory_order_relaxed); }
 	[[nodiscard]] uint64_t Size() const { return m_size; }
+	[[nodiscard]] uint8_t* Base() const { return m_base; }
 
 private:
 	uint8_t*                               m_base   = nullptr;
