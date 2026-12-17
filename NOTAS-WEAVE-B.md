@@ -47,3 +47,51 @@ m_commit_mutex/m_lazy_commit; profiler.h sin TRACY_ENABLE): comparar SIEMPRE con
 Logs: [weave] (cortadas, abiertas, desconfiadas por motivo) y [fps-juego]. Metodo en cada paso: syntax-only Linux +
 mingw (windows.h + vulkanCommon.h primero), simulacion con millones de casos y 0 diferencias, errores metidos, TSan,
 3 repasos del diff, apagado-identico.sh, commit en espanol y push.
+
+## MEDIDO 17/12 (intento de paso 2, NO subido: no se sube codigo con funciones falsas)
+Se copiaron scout.{h,cpp}, speculation.{h,cpp}, speculation-state.h, speculation-ram-gate.h de clon-weave-dsw y se
+compilaron (clang -fsyntax-only, TRACY_ENABLE) con las cabeceras que faltan tomadas del fork. Resultado:
+- Cabeceras del fork que Wolverine no tiene (cada una arrastra su codigo): gpuResourceManager.{h,cpp} (203+953),
+  frame-gen.{h,cpp} (290+3519), async-upload.h (1184), vulkan-recording.{h,cpp} (164+698), draw-state-observer.h (195),
+  live-census.h (143), parallel-pages.h (102), label-pages.h (92), bdaDirtyRegions.h (61).
+- scout.cpp: 15 errores; speculation.cpp: 244 errores, 116 distintos (cota inferior: clang corta en plantillas).
+- El fork lleva 2326 commits desde la base comun con Wolverine; el weave depende de su semantica de caches.
+- APIs que faltan en Wolverine (clase: miembros), lo minimo para que scout+speculation compilen:
+BufferCache: CopyGuestMemory EnsureBufferContents EnsureTexelContents FreedReadbackReady FreedReadbackSubmitted 
+GetBufferIfLive IsRegionCpuDirtyNoCreate NoteGuardedCopyWrite NoteSpeculativeWrite RegisteredBuffer RegisteredSince 
+RegisteredSinceExact RegistrationEpoch RelocUpload ScheduleCopyFeedback ServeAhead SyncRegionRequest TouchSpeculated 
+UploadRelocated WriteBackCompletedFeedback WriteGuestKnownWriter
+CommandBuffer: OpenRendering
+CommandProcessor: AtWait CopyStateFrom SameDrawState SamePosition SameState SaveStateTo SetChunking SetStateOnly 
+SetStopAt SkipSuspendedPacket SuspendedPacket SuspendedPacketFits TakeBoundary TakeStopReached TakeWatchedStop
+CommandScheduler: CreateRecorder DestroyRecorder DiscardFirst DiscardRecorded EndRecording FlushRecorded PendingTick 
+Recorder RecorderRefusal SetThreadRecorder SubmitRecorded
+GuestGpu: CommandsPending ReadyFrontElsewhere ServeInWaits ServePendingCommands SetSpeculationThread
+Image: IsStencilModified MaybeCpuHashMoved RestoreState StateLock serial transit_group validity
+LocalPlatform: KeepThreadAloneOnCpu
+Memory: IsFullyMapped IsUniqueGuestBackingRangeAcrossMappings TryReadBackingToHost
+PageManager: HasReadWatchers READ_GRANULE_BITS ReadGranules ReapplyProtection SettleProtection SyncProtection 
+WatchedRun WatchedRuns WatchedSpan
+RangeSet: AssignFrom ForEachIntersection Range
+RenderContext: DefaultComputeRenderExecutor DefaultRenderExecutor Executors FrameNumber GetGpuResources 
+SetThreadExecutors
+RenderExecutor: ForgetStaleCatalog NativeXprForgetState ReadCatalogOf ResolvePendingTicks SettleDrain SettleOrQueue 
+s_settle_pending_n
+StreamBuffer: ResolvePendingTicks
+TextureCache: AcquireDepthDrawAtCommit AcquireTargetAtCommit DepthDrawState DepthLayers DepthLayersClean EraseEpoch 
+HasTrackedDataOverlap LiveImageId OverlapStampsCover ReadPath RefreshAtCommit RefreshPending RegistrationLogReaches 
+ResolutionEpoch StillResolved StillResolvedExact StillResolvedStamped TouchSpeculated
+Weave: UploadCpuFallback
+- Ademas tipos/funciones libres: CommandProcessorState, RenderLockGuard, MoveImageStateEpoch, ReadSrtWordInOrder,
+  ReadSpecializationWordInOrder, GpuResourceManager, CommandScheduler::Recorder<>.
+- Por que no se "rellenan": SaveStateTo/CopyStateFrom/SameState (instantanea completa del CommandProcessor), Recorder
+  (grabacion por hilo), StillResolved*/RefreshAtCommit/AcquireTargetAtCommit (confirmacion de texturas al empalmar),
+  RegisteredSince*/RegistrationEpoch (log de registro de buferes) y WatchedRun/ReadGranules (vigilancia de lectura del
+  PageManager) SON la comprobacion de confianza del weave. Con versiones vacias las parcelas se empalmarian sin
+  comprobar = fallos graficos (leccion 1 y 2 del LEEME). Hay que implementarlas de verdad sobre Wolverine, una por una,
+  con su simulacion. Orden real: (a) CommandProcessor: estado copiable (SaveStateTo/CopyStateFrom/SameState/SetStopAt);
+  (b) CommandScheduler::Recorder + vulkan-recording (paso 3 va ANTES del 2); (c) PageManager: granulos de lectura y
+  WatchedRun; (d) BufferCache/TextureCache/Image: epocas y log de registro (paso 4 va ANTES del 2); (e) RenderContext
+  executors por hilo; (f) scout+speculation; (g) pasos 5 y 6. frame-gen/async-upload/draw-state-observer: ver que usa
+  speculation de cada uno y traer solo eso (frame-gen.cpp entero no; Wolverine tiene su frame gen y no se toca).
+Arnes de compilacion usado: /tmp/wb/syn.sh (no versionado): -I src -I src/local + 3rdparty + tracy + xxhash.h de /tmp/srt6inc.
