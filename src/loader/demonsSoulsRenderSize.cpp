@@ -10,6 +10,8 @@
 #include "loader/guestCode.h"
 #include "loader/runtimeLinker.h"
 #include "kernel/memory.h" // (Traído de todojuegos67-bot/kytyps5, GPL-2: SetRenderHeightLive)
+#include "common/virtualMemory.h" // (pantalla-vivo: SetOutputSizeLive)
+#include "local/local-platform.h" // (pantalla-vivo: VRAM en el log)
 
 #include <algorithm>
 #include <cmath>
@@ -18,6 +20,8 @@
 #include <cstring>
 #include <optional>
 #include <span>
+#include <chrono>
+#include <thread>
 #include <vector>
 
 namespace Loader::DemonsSoulsRenderSize {
@@ -83,6 +87,16 @@ struct LiveSites {
 	uint32_t least    = 0; // the lowest 3D height the game's super resolution takes (as installed)
 };
 LiveSites g_live {};
+// (pantalla-vivo, traído de todojuegos67-bot/kytyps5, GPL-2.) SetOutputSizeLive: the code of the three record builders'
+// fixed pair (SetterFixedPair / ConstructorFixedPair / QueryFixedPair: mov r64, height << 32 | width, 10 bytes each).
+// `code`: the instruction's start; InstallWideOutput turned them into register moves (from_xmm1 / from_query) and keeps
+// their starts here, so that with KYTY_PANTALLA_VIVO=1 Install can put the mov back with the boot output. 0: none.
+struct OutputSites {
+	uint64_t setter = 0, builder = 0, query = 0; // the mov's start (48 b9 / 48 b9 / 48 ba, then the imm64)
+	bool     rewritten = false;                  // InstallWideOutput made them register moves
+};
+OutputSites g_out_sites {};
+uint32_t    g_boot_output_height = 0; // the game's output height at start (the live maximum)
 double   g_wide_aspect = 0.0; // the aspect KYTY_RENDER_ASPECT installed (0: 16:9)
 uint32_t g_wide_output = 0;   // the output's width InstallWideOutput set (0: the game's 3840)
 
@@ -150,6 +164,7 @@ bool InstallWideOutput(const Program& program, int mode, uint32_t width, uint32_
 	// mov edx, r10d; shl rdx, 32; or rdx, r9 (10 bytes, as the mov rdx, imm64).
 	constexpr uint8_t from_query[10] {0x44, 0x89, 0xd2, 0x48, 0xc1, 0xe2, 0x20, 0x4c, 0x09, 0xca};
 	std::memcpy(reinterpret_cast<void*>(query[0] + 3), from_query, sizeof(from_query));
+	g_out_sites = {setter[0] + 4, builder[0] + 7, query[0] + 3, true}; // (pantalla-vivo)
 	std::memcpy(reinterpret_cast<void*>(*widths + mode * sizeof(uint32_t)), &width, sizeof(width));
 	std::memcpy(reinterpret_cast<void*>(*heights + mode * sizeof(uint32_t)), &height, sizeof(height));
 	return true;
@@ -184,6 +199,59 @@ uint32_t AutoHeight(bool upscaler) {
 	// Without an upscaler at most the game's own 1440: a 4K window would render 2.25 times the default's pixels, a GPU
 	// cost nobody chose. 2160 stays a choice (KYTY_RENDER_HEIGHT=2160).
 	return std::clamp(height, 720u, upscaler ? OutputHeight : RenderHeight);
+}
+
+// (pantalla-vivo, traído de todojuegos67-bot/kytyps5, GPL-2.) KYTY_PANTALLA_VIVO=1 at boot, the PS5 Pro path, 16:9: the
+// places SetOutputSizeLive writes. [Ghidra 01.007.000] FUN_0090a600 (setter, 0x90090a6ab), FUN_0090b1xx (constructor,
+// 0x90090b217) and FUN_0090ab90 (size query, 0x90090ac3f) give the record its fixed pair: the size of the upscaler's
+// image and of the processing after it (desc[3..4]); the record's output (desc[5..6]: the interface layer and the flip
+// image) is the mode's own pair and is not touched, so a smaller frame is composited into it by the game itself (as the
+// PS5's own 1440 3D into 2160). The 4K output keeps the game's mov imm64 (3840x2160). The output InstallWideOutput made
+// (KYTY_OUTPUT_HEIGHT / the HD output) turned them into register moves of the mode's output: the mov is put back here,
+// with the same boot pair (the renderer runs display mode 5 only there, DemonsSoulsHdOutput::SetMode, so the value is
+// the one the register held). Boot: no guest thread runs yet.
+static void PrepareOutputLive(const Program& program, bool hd_pro, uint32_t width, uint32_t height) {
+	if (const char* on = std::getenv("KYTY_PANTALLA_VIVO"); on == nullptr || std::strcmp(on, "1") != 0) return;
+	if (g_wide_output != 0 || g_wide_aspect != 0.0) {
+		std::printf("[pantalla-vivo] salida en vivo: no (aspecto mas ancho que 16:9: la salida del juego es la suya)\n");
+		return;
+	}
+	const uint64_t pair = static_cast<uint64_t>(height) << 32u | width;
+	if (hd_pro) {
+		if (!g_out_sites.rewritten) {
+			std::printf("[pantalla-vivo] salida en vivo: no (sitios de la salida no encontrados)\n");
+			return;
+		}
+		const auto put = [&](uint64_t at, uint8_t reg) {
+			uint8_t code[10] {0x48, reg};
+			std::memcpy(code + 2, &pair, sizeof(pair));
+			std::memcpy(reinterpret_cast<void*>(at), code, sizeof(code));
+		};
+		put(g_out_sites.setter, 0xb9), put(g_out_sites.builder, 0xb9), put(g_out_sites.query, 0xba);
+	} else {
+		auto setter = GuestCode::Find(program, GuestCode::Pattern(SetterFixedPair), 2);
+		if (setter.empty()) setter = GuestCode::Find(program, GuestCode::Pattern(SetterFixedPairAfterFlag), 2);
+		const auto builder = GuestCode::Find(program, GuestCode::Pattern(ConstructorFixedPair), 2);
+		const auto query   = GuestCode::Find(program, GuestCode::Pattern(QueryFixedPair), 2);
+		if (setter.size() != 1 || builder.size() != 1 || query.size() != 1) {
+			std::printf("[pantalla-vivo] salida en vivo: no (sitios de otra version)\n");
+			return;
+		}
+		g_out_sites = {setter[0] + 4, builder[0] + 7, query[0] + 3, false};
+	}
+	// The query runs every frame on the game's thread: its immediate is rewritten with one 8-byte store, atomic on x86 only
+	// within a cache line (a torn size there would make one frame's targets of a wrong size).
+	const uint64_t imm = g_out_sites.query + 2;
+	if ((imm & 63u) > 56u) {
+		std::printf("[pantalla-vivo] salida en vivo: no (el inmediato de FUN_0090ab90 cruza una linea de cache)\n");
+		g_out_sites = {};
+		return;
+	}
+	std::printf("[pantalla-vivo] salida en vivo disponible: maximo %ux%u (la del arranque: el contexto PSML y los RT que el juego "
+	            "hace una vez son de ese tamano); sitios 0x%llx 0x%llx 0x%llx%s\n",
+	            width, height, static_cast<unsigned long long>(g_out_sites.setter), static_cast<unsigned long long>(g_out_sites.builder),
+	            static_cast<unsigned long long>(g_out_sites.query), hd_pro ? " (mov imm64 repuesto con la salida del arranque)" : "");
+	std::fflush(stdout);
 }
 
 void Install(Program* program) {
@@ -379,6 +447,8 @@ void Install(Program* program) {
 		g_live = {*constant, *widths, *heights, mode,
 		          trinity ? std::min(size.height, SuperResolutionLeastHeight) : LeastRenderHeight};
 	g_now_render = size, g_now_output = {g_wide_output != 0 ? g_wide_output : out_width, out_height}; // Traído de todojuegos67-bot/kytyps5 (GPL-2)
+	g_boot_output_height = out_height;
+	if (!hd && trinity) PrepareOutputLive(*program, hd_pro, out_width, out_height); // (pantalla-vivo)
 	// (The HD output: display mode 1's own 1600x900.)
 	std::printf("Demon's Souls render size: %s mode renders %ux%u instead of %ux%u (output %ux%u)%s\n",
 	            hd ? "HD" : "performance", size.width, size.height, hd ? ModeWidths[mode] : game_width,
@@ -398,7 +468,7 @@ uint32_t GameOutputHeight() {
 }
 
 uint32_t BootOutputHeight() {
-	return GameOutputHeight();
+	return g_boot_output_height != 0 ? g_boot_output_height : GameOutputHeight(); // (pantalla-vivo: the live maximum)
 }
 
 uint32_t RenderHeightNow() {
@@ -409,6 +479,12 @@ uint32_t RenderHeightNow() {
 uint32_t RenderWidthNow() {
 	if (g_now_render.width != 0) return g_now_render.width;
 	return DemonsSoulsSuperResolution::Active() ? TrinityWidth : RenderWidth;
+}
+
+// (pantalla-vivo, traído de todojuegos67-bot/kytyps5, GPL-2.) Video memory now (MiB; 0: unknown), for the log.
+static unsigned long long VramMiB() {
+	uint64_t usage = 0, budget = 0;
+	return LocalPlatform::QueryVideoMemory(&usage, &budget) ? static_cast<unsigned long long>(usage >> 20u) : 0ull;
 }
 
 // (Traído de todojuegos67-bot/kytyps5, GPL-2.) KYTY_PANTALLA_VIVO=1: the 3D size changed while playing. Only the game's
@@ -447,19 +523,78 @@ bool SetRenderHeightLive(uint32_t height, uint32_t width) {
 		// at the boot's, a lower 3D read its materials too sharp (shimmer), a higher one too blurred.
 		if (DemonsSoulsSuperResolution::Active()) SetLodBias(size.height, GameOutputHeight());
 	}
-	std::printf("[menu-nativo] resolucion 3D: %ux%u -> %ux%u %s\n", before.width, before.height, size.width, size.height,
-	            ok ? "(el juego rehace sus render targets en el proximo fotograma)" : "NO aplicada (escritura rechazada)");
+	std::printf("[pantalla-vivo] 3D %ux%u -> %ux%u, salida %ux%u; %s; VRAM %llu MiB\n", before.width, before.height, size.width,
+	            size.height, GameOutputWidth(), GameOutputHeight(),
+	            ok ? "el juego rehace sus render targets en el proximo fotograma" : "NO aplicada (escritura rechazada)", VramMiB());
 	std::fflush(stdout);
 	return ok;
 }
 
-// (The output after the game's upscaler is not changed while playing in this fork: the game's super resolution context
-// (SuperResolution::InitContext, made once) takes its size from the emulator's PSML (src/graphics/guest_gpu), which this
-// port does not change. It applies at the next start.)
-const char* SetOutputSizeLive(uint32_t /*height*/) {
-	return "se aplica al reiniciar el juego";
+// One 8-byte store of an imm64 of the game's code (PrepareOutputLive checked it is within a cache line).
+static bool CodeWrite64(uint64_t at, uint64_t value) {
+	namespace VM = Common::VirtualMemory;
+	VM::Mode old = VM::Mode::ExecuteRead;
+	if (!VM::Protect(at, 8, VM::Mode::ExecuteReadWrite, &old)) return false;
+	*reinterpret_cast<volatile uint64_t*>(at) = value;
+	(void)VM::Protect(at, 8, old);
+	(void)VM::FlushInstructionCache(at, 8);
+	return true;
 }
 
+// (pantalla-vivo, traído de todojuegos67-bot/kytyps5, GPL-2.) KYTY_PANTALLA_VIVO=1: the game's frame after its upscaler
+// at `height` (16:9) while playing, up to the boot's output. Written: the record builders' fixed pair (PrepareOutputLive's
+// places, one 8-byte store each; the setter and the constructor run only on a rebuild, the query every frame) and the
+// renderer's mode made stale (renderer+0x3c), so that the game's own mode change path rebuilds its targets on its thread
+// at its next frame (FUN_009fe5b0 -> FUN_0090a600 -> FUN_0090c430), as SetRenderHeightLive. The PSML context (made once
+// at the boot size: the largest) is kept; the packets and the mip bias take the size in use (g_output_live, libPsml.cpp).
+// The emulator sees new targets as on an area load: nothing of the weave or of the GPU command reader changes (the
+// packets are written by the game's thread into its own command buffer, the weave reads those bytes as before). The old
+// targets' images: the texture cache deletes an image another one overlaps once unused NumFramesBeforeRemoval frames (the
+// game remakes them in its same pool), the rest by its collector. Above the boot's output: refused (what the game made
+// once - the PSML context, FUN_00bd0eb0's and FUN_00dedb80's targets - is of that size and would be written past).
+const char* SetOutputSizeLive(uint32_t height) {
+	if (const char* on = std::getenv("KYTY_PANTALLA_VIVO"); on == nullptr || std::strcmp(on, "1") != 0) return "apagado (KYTY_PANTALLA_VIVO)";
+	if (g_out_sites.setter == 0 || g_live.constant == 0) return "sin los sitios del tamano de salida (otra version, aspecto ancho o sin la ruta del reescalador)";
+	const uint32_t boot = BootOutputHeight();
+	if (height == 0 || height > boot) return "mayor que la salida del arranque (lo que el juego hizo una vez es de ese tamano)";
+	if (height < LeastRenderHeight) return "menor de 360";
+	const uint32_t width = static_cast<uint32_t>(std::lround(height * 16.0 / 9.0 / 2.0)) * 2u;
+	const uint32_t ow = GameOutputWidth(), oh = GameOutputHeight();
+	if (width == ow && height == oh) return nullptr;
+	// The 3D must stay within the output: the caller keeps its ratio (SetRenderHeightLive), which the super resolution's
+	// least height may refuse.
+	const uint32_t r3d = RenderHeightNow();
+	if (r3d > height && static_cast<uint32_t>(std::lround(static_cast<double>(r3d) * height / oh)) < g_live.least)
+		return "la 3D quedaria por encima de la salida (por debajo del minimo del reescalador)";
+	const unsigned long long vram0 = VramMiB();
+	const uint64_t           pair  = static_cast<uint64_t>(height) << 32u | width;
+	if (!CodeWrite64(g_out_sites.setter + 2, pair) || !CodeWrite64(g_out_sites.builder + 2, pair) ||
+	    !CodeWrite64(g_out_sites.query + 2, pair))
+		return "no se pudo escribir el codigo del juego (VirtualProtect)";
+	g_now_output = {width, height};
+	g_output_live.store(static_cast<uint64_t>(width) << 32u | height, std::memory_order_relaxed);
+	if (DemonsSoulsSuperResolution::Active()) SetLodBias(r3d, height);
+	namespace Mem = Libs::LibKernel::Memory;
+	uint64_t renderer = 0;
+	bool     stale    = false;
+	if (Mem::NativeGuardedRead(&renderer, reinterpret_cast<const void*>(0x900000000ull + 0x2f0a988ull), 8) && renderer >= 0x10000) {
+		const int32_t zero = 0;
+		stale              = Mem::TryWriteCpuBacking(renderer + 0x3c, &zero, sizeof(zero));
+	}
+	std::printf("[pantalla-vivo] salida %ux%u -> %ux%u, 3D %ux%u (la ajusta el menu despues); %s; VRAM antes %llu MiB\n", ow, oh, width,
+	            height, RenderWidthNow(), r3d,
+	            stale ? "el juego rehace sus render targets en el proximo fotograma" : "se rehace con el siguiente cambio de 3D",
+	            vram0);
+	std::fflush(stdout);
+	// VRAM after: once the game rebuilt and the cache let the old targets go (NumFramesBeforeRemoval frames and more).
+	std::thread([w = width, h = height, vram0] {
+		std::this_thread::sleep_for(std::chrono::seconds(5));
+		std::printf("[pantalla-vivo] salida %ux%u, 3D %ux%u: VRAM despues (5 s) %llu MiB (antes %llu)\n", w, h, RenderWidthNow(),
+		            RenderHeightNow(), VramMiB(), vram0);
+		std::fflush(stdout);
+	}).detach();
+	return nullptr;
+}
 
 // Traído de todojuegos67-bot/kytyps5 (GPL-2): InstallForcedMode (KYTY_DS_FORCE_MODE) e InstallSixtyStep (KYTY_DS_SIXTY_STEP).
 namespace {

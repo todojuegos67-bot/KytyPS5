@@ -58,6 +58,9 @@ bool                   SetRenderHeightLive(uint32_t height, uint32_t width = 0);
 const char*            SetOutputSizeLive(uint32_t height);
 inline uint32_t        g_lod_render_height = 0, g_lod_display_height = 0;
 inline std::atomic<uint32_t> g_swapchain_width {0}, g_swapchain_height {0}; // the swapchain's size (swapchain.cpp)
+// (pantalla-vivo, traído de todojuegos67-bot/kytyps5, GPL-2) SetOutputSizeLive's output, width << 32 | height, for the
+// PSML packets and mip bias (libs/libPsml.cpp); 0: each context's own size.
+inline std::atomic<uint64_t> g_output_live {0};
 // The aspect the 3D is rendered at when KYTY_RENDER_ASPECT took effect (Install), else 0 (the game's 16:9).
 [[nodiscard]] double WideAspect();
 // The game's output's width when the wide output took effect (Install), else 0 (the game's 3840).
