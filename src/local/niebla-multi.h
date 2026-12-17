@@ -17,6 +17,7 @@
 // FUN_006469e0, 8 IsClient FUN_006469d0, 16 body, 32 soul, 64 white phantom FUN_00219120, 128 black phantom): niebla1's
 // 124 had 8 (any client) and so let invaders through too; 116 = 4 + 16 + 32 + 64: the host, body or soul form, or a
 // white (summoned) phantom; black phantoms still not.
+#include "local/juego-fs.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -129,8 +130,14 @@ inline void Apply(const std::string& path, int64_t offset, void* buf, uint32_t g
 		std::lock_guard lock(m);
 		auto it = plans.find(path);
 		if (it == plans.end()) {
-			std::ifstream f(path, std::ios::binary);
-			std::string   data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+			std::string data;
+			if (const auto native = Common::PathFromUtf8(path); JuegoFs::InImage(native)) { // (exfat) the game from an image
+				std::vector<uint8_t> d;
+				if (JuegoFs::ReadImageFile(native, &d)) data.assign(d.begin(), d.end());
+			} else {
+				std::ifstream f(path, std::ios::binary);
+				data.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+			}
 			if (data.empty() && offset == 0) data.assign(static_cast<const char*>(buf), got); // (niebla2) not a plain file
 			                                                                                   // (a packed one): the read itself
 			std::string   events = " ";

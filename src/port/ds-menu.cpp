@@ -9,6 +9,7 @@
 
 #include "local/iconos-botones.h" // (iconos-xbox2) the button style of Ajustes / the last device
 #include "port/ds-port.h"
+#include "local/juego-fs.h" // (exfat) the game from an image: its files for the cheats list and the shop icons
 #include "port/ds-metricas.h" // [fps]/[ram]/[vram] log lines
 #include "bossrush-soltar.h" // (BOSSRUSH-SOLTAR) used by ds-bossrush.inc
 #include <functional>
@@ -7733,7 +7734,9 @@ void DrawLauncher(float width, float height) {
 	auto row_folder = [&] {
 		// (port26) The game folder, above the shaders' panel: chosen, checked and saved to settings.ini at once (only that key).
 		const float y     = RowY();
-		std::string label = s.game.empty() ? std::string(I18n::T("Elegir carpeta del juego...")) : std::string(I18n::T("Carpeta del juego: ")) + s.game;
+		std::string label = s.game.empty()          ? std::string(I18n::T("Elegir carpeta del juego..."))
+		                    : IsGameImage(s.game) ? std::string(I18n::T("Imagen exFAT del juego: ")) + s.game // (exfat)
+		                                          : std::string(I18n::T("Carpeta del juego: ")) + s.game;
 		if (label.size() > 60) label = label.substr(0, 28) + "..." + label.substr(label.size() - 29);
 		if (LButton(label.c_str(), {g_lbox.at.x, y}, {U(420), U(36)}, false, g_font_semi, U(15),
 		            "Elige la carpeta de Demon's Souls (la que tiene eboot.bin y sce_sys). Se guarda al momento en settings.ini.")) {
@@ -9676,7 +9679,7 @@ Db g_db;
 
 using Bytes = std::string;
 bool ReadFile(const std::filesystem::path& p, Bytes* out) {
-	std::ifstream in(p, std::ios::binary);
+	JuegoFs::InFile in(p); // (exfat: also a file of the game's image)
 	if (!in) return false;
 	out->assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 	return !out->empty();
@@ -9746,14 +9749,14 @@ void Load() {
 	} said {load_t0};
 	// (trucos9) The game folder the emulator runs (settings carpeta_juego: the same one the launch passes, its "Game args"
 	// line reads <it>/packagecmdlineargs.txt), as UTF-8 -> a wide path on Windows (spaces / case kept as written).
-	const std::filesystem::path root = std::filesystem::u8path(g_rt.launched.game) / "cp11demonssouls" / "dvdroot";
+	const std::filesystem::path root = JuegoFs::Root(std::filesystem::u8path(g_rt.launched.game)) / "cp11demonssouls" / "dvdroot"; // (exfat)
 	const auto params_path = root / "param" / "gameparam" / "gameparam.parambnd";
 	Bytes params, msg;
 	if (!ReadFile(params_path, &params)) {
 		g_db.why = "gameparam.parambnd no encontrado";
 		std::error_code ec;
 		std::printf("[trucos] lista: no se pudo leer %s (existe: %d, %s)\n", params_path.u8string().c_str(),
-		            std::filesystem::exists(params_path, ec) ? 1 : 0, std::strerror(errno));
+		            JuegoFs::Exists(params_path, ec) ? 1 : 0, std::strerror(errno));
 		return;
 	}
 	std::printf("[trucos] lista: leido %s (%zu bytes)\n", params_path.u8string().c_str(), params.size());
@@ -10751,7 +10754,7 @@ std::map<uint32_t, Rect> ReadCtal(const std::filesystem::path& p) {
 	return out;
 }
 // The pixels of a rectangle of global_pages.ctxr (straight alpha, w x h), the tiles it touches read by offset.
-bool ReadSrc(std::ifstream& in, const Rect& r, std::map<uint64_t, std::string>& tiles, std::vector<uint8_t>* src) {
+bool ReadSrc(std::istream& in, const Rect& r, std::map<uint64_t, std::string>& tiles, std::vector<uint8_t>* src) {
 	const int w = r.x1 - r.x0, h = r.y1 - r.y0;
 	if (w <= 0 || h <= 0 || w > 1024 || h > 1024 || r.page < 0 || r.page > 15) return false;
 	src->assign(static_cast<size_t>(w) * h * 4, 0);
@@ -10798,7 +10801,7 @@ void Scale(const std::vector<uint8_t>& src, int w, int h, float s, uint8_t* dst,
 		}
 }
 // One icon into its cell: read, scaled (box) to fit 120 px, centred (the list's pictures; unchanged by iconos-hd).
-bool Blit(std::ifstream& in, const Rect& r, int cell, std::map<uint64_t, std::string>& tiles) {
+bool Blit(std::istream& in, const Rect& r, int cell, std::map<uint64_t, std::string>& tiles) {
 	std::vector<uint8_t> src;
 	if (!ReadSrc(in, r, tiles, &src)) return false;
 	const int   w = r.x1 - r.x0, h = r.y1 - r.y0;
@@ -10809,11 +10812,11 @@ bool Blit(std::ifstream& in, const Rect& r, int cell, std::map<uint64_t, std::st
 }
 void Build() {
 	const auto t0   = std::chrono::steady_clock::now();
-	const auto game = std::filesystem::u8path(g_rt.launched.game);
+	const auto game = JuegoFs::Root(std::filesystem::u8path(g_rt.launched.game)); // (exfat)
 	const auto ctal = game / "ui" / "textures" / "_ps5" / "global.ctal";
 	const auto ctxr = game / "ui" / "textures" / "_ps5" / "_ps5" / "global_pages.ctxr";
 	std::error_code ec;
-	const auto      ctxr_size = std::filesystem::file_size(ctxr, ec);
+	const auto      ctxr_size = JuegoFs::FileSize(ctxr, ec);
 	if (ec) {
 		std::printf("[trucos] iconos: no se pudo abrir %s\n", ctxr.u8string().c_str());
 		g.phase = -1;
@@ -10823,9 +10826,9 @@ void Build() {
 	// The asset folders the game has (names only).
 	std::vector<std::string> weapons, parts;
 	const auto list_dirs = [&](const std::filesystem::path& dir, std::vector<std::string>* out) {
-		for (const auto& e: std::filesystem::directory_iterator(dir, ec))
-			if (e.is_directory(ec)) {
-				const auto u = e.path().filename().u8string(); // (char8_t in C++20)
+		for (const auto& e: JuegoFs::List(dir, ec))
+			if (JuegoFs::IsDirectory(e, ec)) {
+				const auto u = e.filename().u8string(); // (char8_t in C++20)
 				out->emplace_back(u.begin(), u.end());
 			}
 	};
@@ -10956,7 +10959,7 @@ void Build() {
 	}
 	int ok = 0;
 	if (!cached) {
-		std::ifstream                   in(ctxr, std::ios::binary);
+		JuegoFs::InFile                 in(ctxr);
 		std::map<uint64_t, std::string> tiles;
 		for (size_t i = 0; i < want.size(); i++) {
 			const auto r = atlas.find(Fnv1aUpper(want[i].second));
@@ -11013,7 +11016,7 @@ void BuildBig(int id, int s) {
 	std::vector<uint8_t> out(static_cast<size_t>(kBig) * kBig * 4, 0);
 	bool                 ok = false;
 	if (const auto r = g.src.find(id); r != g.src.end()) {
-		std::ifstream                   in(g.ctxr_path, std::ios::binary);
+		JuegoFs::InFile                 in(g.ctxr_path);
 		std::map<uint64_t, std::string> tiles;
 		std::vector<uint8_t>            src;
 		if (in && ReadSrc(in, r->second, tiles, &src)) {

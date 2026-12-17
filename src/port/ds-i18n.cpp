@@ -920,6 +920,7 @@ const Row kRows[] = {
 	{{"Modo ventana", "Window mode", "Modo janela", "Mode fenêtré", "Modalità finestra", "Fenstermodus"}},
 	{{"Elegir carpeta del juego...", "Choose game folder...", "Escolher pasta do jogo...", "Choisir le dossier du jeu...", "Scegli la cartella del gioco...", "Spielordner wählen..."}},
 	{{"Carpeta del juego: ", "Game folder: ", "Pasta do jogo: ", "Dossier du jeu : ", "Cartella del gioco: ", "Spielordner: "}},
+	{{"Imagen exFAT del juego: ", "Game exFAT image: ", "Imagem exFAT do jogo: ", "Image exFAT du jeu : ", "Immagine exFAT del gioco: ", "exFAT-Abbild des Spiels: "}}, // (exfat)
 	{{"Nativo", "Native", "Nativo", "Natif", "Nativo", "Nativ"}},
 	{{"Juego", "Game", "Jogo", "Jeu", "Gioco", "Spiel"}},
 	{{"reescalado del juego", "the game's upscaling", "escala do próprio jogo", "mise à l'échelle du jeu", "upscaling del gioco", "Skalierung des Spiels"}},

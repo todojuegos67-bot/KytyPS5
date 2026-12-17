@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include "local/juego-fs.h"
 #include <fstream>
 #include <functional>
 #include <iterator>
@@ -822,8 +823,12 @@ inline std::filesystem::path RedirectRead(const std::filesystem::path& real) {
 	std::filesystem::path out_path;
 	std::vector<uint8_t>  in;
 	{
-		std::ifstream f(real, std::ios::binary);
-		in.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+		if (JuegoFs::InImage(real)) { // (exfat) the game from an image
+			if (!JuegoFs::ReadImageFile(real, &in)) in.clear();
+		} else {
+			std::ifstream f(real, std::ios::binary);
+			in.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+		}
 	}
 	std::vector<uint8_t> out;
 	std::string          why;

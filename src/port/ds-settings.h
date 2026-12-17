@@ -125,9 +125,21 @@ extern const int     kButtonIconCount;
 extern const Choice  kSoulsModes[];
 extern const int     kSoulsModeCount;
 
+// (exfat) A game given as an exFAT image file (.exfat / .img, any case): the console's dump, already decrypted.
+inline bool IsGameImage(const std::string& path) {
+	const auto dot = path.find_last_of("./\\");
+	if (dot == std::string::npos || path[dot] != '.') return false;
+	std::string ext = path.substr(dot);
+	for (auto& c: ext) c = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+	return ext == ".exfat" || ext == ".img";
+}
+
 struct Settings {
 	// [Juego]
-	std::string game;             // the game's folder (eboot.bin) or .zar
+	std::string game;             // the game's folder (eboot.bin), a .zar or an exFAT image (.exfat / .img)
+	// (exfat) settings.ini keeps an image in juego_imagen= (carpeta_juego= keeps the folder it had: an empty
+	// juego_imagen goes back to it). Loaded, `game` is the image when juego_imagen has one; game_folder the folder.
+	std::string game_folder;
 	int         language = 3;     // idioma_juego: console language (PS5 numbering; 3 = espanol (Espana), 1 = English (US))
 	bool        game_language_set = false; // (idioma_juego / idioma in settings.ini)
 	std::string menu_language;    // (10-27b) idioma_menu: es, en, pt, fr, it, de (empty: the Windows UI language at start)

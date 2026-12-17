@@ -21,6 +21,7 @@
 //    ("CHARACTER_INIT_PARAM" / "FACE_PARAM_ST"), not by a guessed index.
 // What changes: only the bytes of that one part of the MSB as it is read (entity, position, collision) and row 43's
 // equipment and face in memory. Nothing of the game's code. Safety net: any check that fails leaves the MSB original.
+#include "local/juego-fs.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -674,8 +675,14 @@ inline void ApplyScript(const std::string& path, int64_t offset, void* buf, uint
 		std::lock_guard lock(mu);
 		auto            it = plans.find(path);
 		if (it == plans.end()) {
-			std::ifstream f(path, std::ios::binary);
-			std::string   data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+			std::string data;
+			if (const auto native = Common::PathFromUtf8(path); JuegoFs::InImage(native)) { // (exfat) the game from an image
+				std::vector<uint8_t> d;
+				if (JuegoFs::ReadImageFile(native, &d)) data.assign(d.begin(), d.end());
+			} else {
+				std::ifstream f(path, std::ios::binary);
+				data.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+			}
 			if (data.empty() && offset == 0) data.assign(static_cast<const char*>(buf), got);
 			it = plans.emplace(path, PlanScript(data)).first;
 			if (!it->second.empty()) {

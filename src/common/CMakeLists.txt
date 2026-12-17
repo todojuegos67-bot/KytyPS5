@@ -9,6 +9,9 @@ file(GLOB_RECURSE common_headers CONFIGURE_DEPENDS "*.h")
 # The memory guard (release on allocation failure, the clear out-of-memory message) lives with the fork's local code
 # but the platform layer and the tests call it: it is part of this library.
 list(APPEND common_src "${KYTY_SOURCE_DIR}/local/mem-guard.cpp")
+# (exfat) The game from an exFAT image (.exfat / .img): its reader is an archive format of common/archive.cpp.
+list(APPEND common_src "${KYTY_SOURCE_DIR}/local/exfat-imagen.cpp")
+list(APPEND common_headers "${KYTY_SOURCE_DIR}/local/exfat-imagen.h")
 list(APPEND common_headers "${KYTY_SOURCE_DIR}/local/mem-guard.h")
 
 if(KYTY_CLANG_CL)
