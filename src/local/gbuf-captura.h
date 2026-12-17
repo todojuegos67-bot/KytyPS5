@@ -48,6 +48,12 @@ void               EfectosOnDraw(uint64_t vs_hash, std::span<const uint32_t> srt
 [[nodiscard]] uint64_t GbufFrame();
 // Copias hechas (para el contador [efectos]).
 [[nodiscard]] uint64_t GbufCopies();
+// (rtrefl1, traído de todojuegos67-bot/kytyps5, GPL-2) KYTY_RTREFL1=1: el fotograma (GbufFrame) de la última copia del
+// G-buffer, y la cámara del primer draw del G-buffer de ese fotograma o del anterior (la del juego y su matriz anterior,
+// SRT 45..): 1 el mismo fotograma, 2 el anterior, 0 ninguno. Apagado: no se guarda nada.
+[[nodiscard]] bool     Rtrefl1Wanted();
+[[nodiscard]] uint64_t GbufCopiedFrame();
+[[nodiscard]] int      EfectosCameraOfFrame(uint64_t frame, std::array<float, 16>& vp, std::array<float, 16>& pv, bool& have_pv);
 
 } // namespace Libs::Graphics::FrameGen
 

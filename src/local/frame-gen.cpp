@@ -1,6 +1,7 @@
 #include "frame-gen.h"
 #include "frame-gen-hudless.h"
 #include "fsr-native.h"
+#include "gbuf-captura.h" // (rtrefl1: GbufFrame)
 
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/pm4.h"
@@ -2703,6 +2704,12 @@ std::mutex                            g_fx_cam_mutex;
 std::array<float, 16>                 g_fx_cam_vp {};
 std::chrono::steady_clock::time_point g_fx_cam_time {};
 bool                                  g_fx_cam_have = false;
+// (rtrefl1) KYTY_RTREFL1: la cámara por fotograma del G-buffer (EfectosOnDraw), bajo g_fx_cam_mutex.
+struct {
+	std::array<float, 16> vp {}, pv {}, old_vp {}, old_pv {};
+	uint64_t              frame = 0, old_frame = 0;
+	bool                  have = false, have_pv = false, old_have = false, old_have_pv = false;
+} g_fx_rr;
 } // namespace
 void EfectosOnDraw(uint64_t vs_hash, std::span<const uint32_t> srt) {
 	if (srt.size() < SrtViewProj + 16 || !IsGbufferVertexShader(vs_hash)) return;
@@ -2715,6 +2722,47 @@ void EfectosOnDraw(uint64_t vs_hash, std::span<const uint32_t> srt) {
 	g_fx_cam_vp   = vp;
 	g_fx_cam_time = std::chrono::steady_clock::now();
 	g_fx_cam_have = true;
+	// (rtrefl1, traído del fork viejo: OnSsrDraw) KYTY_RTREFL1=1: la cámara del PRIMER draw del G-buffer de cada fotograma
+	// (GbufFrame) y su matriz anterior (filas x, y, w del SRT 45..; z de la actual), y la del fotograma anterior, para que
+	// los Reflejos RT tomen la del mismo fotograma que la copia del G-buffer. Solo lectura del SRT ya preparado.
+	if (Rtrefl1Wanted()) {
+		const uint64_t frame = GbufFrame();
+		if (g_fx_rr.have && g_fx_rr.frame == frame) return;
+		if (g_fx_rr.have) {
+			g_fx_rr.old_vp = g_fx_rr.vp, g_fx_rr.old_pv = g_fx_rr.pv, g_fx_rr.old_have_pv = g_fx_rr.have_pv;
+			g_fx_rr.old_frame = g_fx_rr.frame, g_fx_rr.old_have = true;
+		}
+		g_fx_rr.vp = vp, g_fx_rr.frame = frame, g_fx_rr.have = true, g_fx_rr.have_pv = false;
+		if (srt.size() >= SrtPrevViewProj + 12) {
+			std::array<float, 16> pv {};
+			for (uint32_t i = 0; i < 4; ++i) {
+				pv[i]      = AsFloat(srt[SrtPrevViewProj + i]);
+				pv[4 + i]  = AsFloat(srt[SrtPrevViewProj + 4 + i]);
+				pv[8 + i]  = vp[8 + i];
+				pv[12 + i] = AsFloat(srt[SrtPrevViewProj + 8 + i]);
+			}
+			if (std::all_of(pv.begin(), pv.end(), [](float v) { return std::isfinite(v); })) g_fx_rr.pv = pv, g_fx_rr.have_pv = true;
+		}
+	}
+}
+bool Rtrefl1Wanted() {
+	static const bool on = [] {
+		const char* e = std::getenv("KYTY_RTREFL1");
+		return e != nullptr && e[0] == '1';
+	}();
+	return on;
+}
+int EfectosCameraOfFrame(uint64_t frame, std::array<float, 16>& vp, std::array<float, 16>& pv, bool& have_pv) {
+	std::lock_guard lock(g_fx_cam_mutex);
+	if (g_fx_rr.have && g_fx_rr.frame == frame) {
+		vp = g_fx_rr.vp, pv = g_fx_rr.pv, have_pv = g_fx_rr.have_pv;
+		return 1;
+	}
+	if (g_fx_rr.old_have && g_fx_rr.old_frame == frame) {
+		vp = g_fx_rr.old_vp, pv = g_fx_rr.old_pv, have_pv = g_fx_rr.old_have_pv;
+		return 2;
+	}
+	return 0;
 }
 bool EfectosViewProj(std::array<float, 16>& vp) {
 	std::lock_guard lock(g_fx_cam_mutex);

@@ -206,12 +206,39 @@ void RtReflGetCamera(const std::array<float, 16>& view_to_clip, RtReflCamera& ou
 		out.rows = out.up_valid = false;
 		return;
 	}
-	out.rows     = ViewRotation(view_to_clip, vp, out.view_rows);
-	out.up_valid = UpInView(view_to_clip, vp, out.up);
-	const std::array<float, 16> pv  = g_cam.last;
-	const bool                  had = g_cam.have_last;
-	g_cam.last = vp, g_cam.have_last = true;
-	if (!had) return;
+	// (rtrefl1, traído de todojuegos67-bot/kytyps5, GPL-2: RtReflGetCamera del fork viejo) KYTY_RTREFL1=1: the camera of the
+	// same guest frame as the G-buffer copy (depth / normals) the pass reads, and the game's own previous matrix of that
+	// frame. Before, the newest camera was taken while the copy may be another frame's: in motion the depth was
+	// reprojected with a camera one frame off, a shift that changes with the speed (the "ondas"). Counted (same frame /
+	// the frame before / neither) and logged every 600 calls; with none matching: motion vectors only. Off: as before.
+	std::array<float, 16> pv {};
+	bool                  had = false;
+	if (Rtrefl1Wanted()) {
+		static uint32_t       calls = 0, same = 0, older = 0, none = 0;
+		std::array<float, 16> fvp {};
+		const int             which = EfectosCameraOfFrame(GbufCopiedFrame(), fvp, pv, had);
+		++calls;
+		if (which == 1) ++same;
+		else if (which == 2) ++older;
+		else ++none;
+		if (calls == 600) {
+			std::printf("RT reflections: camera vs G-buffer frame (rtrefl1, fix on): same frame %u, frame before %u, "
+			            "neither %u of 600\n", same, older, none);
+			std::fflush(stdout);
+			calls = same = older = none = 0;
+		}
+		if (which != 0) vp = fvp;
+		out.rows     = ViewRotation(view_to_clip, vp, out.view_rows);
+		out.up_valid = UpInView(view_to_clip, vp, out.up);
+		if (which == 0 || !had) return;
+	} else {
+		out.rows     = ViewRotation(view_to_clip, vp, out.view_rows);
+		out.up_valid = UpInView(view_to_clip, vp, out.up);
+		pv  = g_cam.last;
+		had = g_cam.have_last;
+		g_cam.last = vp, g_cam.have_last = true;
+		if (!had) return;
+	}
 	// Current clip -> previous clip = VP_prev * VP^-1 (row-major, column vectors: clip = M * world).
 	std::array<double, 16> inv {};
 	if (!Inverse4(vp, inv)) return;

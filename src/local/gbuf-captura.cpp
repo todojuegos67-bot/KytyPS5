@@ -268,6 +268,11 @@ void GbufFrameTick() {
 
 uint64_t GbufCopies() { return g.copies.load(std::memory_order_relaxed); }
 
+uint64_t GbufCopiedFrame() {
+	std::lock_guard lock(g.mutex);
+	return g.copied_frame;
+}
+
 void GbufOnDispatch(GraphicContext& graphics, TextureCache& cache, vk::CommandBuffer command, uint64_t cs_hash,
                     std::span<const TextureBinding> images) {
 	if (!GbufWanted() || command == nullptr) return;
