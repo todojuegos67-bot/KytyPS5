@@ -235,7 +235,19 @@ static bool SetStickWithDeadZone(int id, int axis_id) {
 	}
 	const double dead = cal.dz[left ? 0 : 1];
 	if (dead <= 0.0 && cal.center[ix] == 0 && cal.center[ix + 1] == 0 && !cal.dead[ix] && !cal.dead[ix + 1]) return false;
-	const double x = raw[0], y = raw[1];
+	double x = raw[0], y = raw[1];
+	// (pad-snap, traído de todojuegos67-bot/kytyps5, GPL-2) An Xbox 360 stick pushed straight forward reads 10-20%
+	// sideways (its round gate, a worn stick): within KYTY_PAD_SNAP degrees (default 12, 0 off) of up/down/left/right
+	// the small axis is zeroed, so the character goes straight.
+	{
+		static const double snap = [] {
+			const char*  v = std::getenv("KYTY_PAD_SNAP");
+			const double d = v != nullptr && *v != '\0' ? std::clamp(std::atof(v), 0.0, 30.0) : 12.0;
+			return std::tan(d * 3.14159265358979 / 180.0);
+		}();
+		if (std::abs(x) <= std::abs(y) * snap) x = 0.0;
+		else if (std::abs(y) <= std::abs(x) * snap) y = 0.0;
+	}
 	const double radius = std::sqrt(x * x + y * y) / SDL_JOYSTICK_AXIS_MAX;
 	const double outer  = std::max(dead + 0.05, PadOuterPercent() / 100.0);
 	const double scale  = radius <= dead || radius <= 0.0 ? 0.0 : std::min(1.0, (radius - dead) / (outer - dead)) / radius;
@@ -244,6 +256,21 @@ static bool SetStickWithDeadZone(int id, int axis_id) {
 	};
 	Controller::SetAxis(id, ControllerAxisFromSdl(axis_x), ControllerAxisValueFromSdl(axis_x, value(x)));
 	Controller::SetAxis(id, ControllerAxisFromSdl(axis_y), ControllerAxisValueFromSdl(axis_y, value(y)));
+	// KYTY_PAD_LOG=1: each stick event, raw and what the game gets, at most 10 lines a second.
+	static const bool pad_log = [] {
+		const char* v = std::getenv("KYTY_PAD_LOG");
+		return v != nullptr && *v == '1';
+	}();
+	if (pad_log) {
+		static uint64_t last_ms = 0;
+		if (const auto now = SDL_GetTicks64(); now - last_ms >= 100) {
+			last_ms = now;
+			std::printf("[pad-log] mando %d stick %s: crudo %d,%d centro %.0f,%.0f -> %d,%d\n", id, left ? "izq" : "der",
+			            SDL_GameControllerGetAxis(pad, axis_x), SDL_GameControllerGetAxis(pad, axis_y), cal.center[ix],
+			            cal.center[ix + 1], value(x), value(y));
+			std::fflush(stdout);
+		}
+	}
 	return true;
 }
 
