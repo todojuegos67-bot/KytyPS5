@@ -9152,6 +9152,12 @@ void Sample(LogState& L,
 			const uint32_t d = g != 0 ? g : Loader::DemonsSoulsRenderSize::g_lod_display_height;
 			if (d != 0) out_h = static_cast<int>(d);
 			if (L.sr_out != 0) out_h = L.sr_out; // (12-17) la imagen de salida real del reescalador manda
+			// (17/12, el usuario) Las metricas dicen la resolucion elegida (720p -> 1080p), no la del escritorio a la que se
+			// compone el HUD (KYTY_OUTPUT_HEIGHT del escritorio con hud_native, ds-settings.cpp).
+			if (const char* sh = std::getenv("KYTY_SCREEN_HEIGHT"); sh != nullptr && *sh != 0) {
+				const int chosen = std::atoi(sh);
+				if (chosen > 0 && chosen < out_h) out_h = chosen;
+			}
 		}
 		std::string rk, mode, res, model;
 		const auto mode_name = [](const std::string& label) {
