@@ -139,8 +139,23 @@ static int TestAudit(bool inject) {
 	return !(injected >= 200 && caught_right == injected && incoherent == injected);
 }
 
+// 3. The gate (17/12): never before GateMinSeconds nor before GateFlips flips; with no probe only at GateNoProbeSeconds.
+static int TestGate() {
+	int bad = 0;
+	for (uint64_t sec = 0; sec <= 400; ++sec)
+		for (uint64_t f = 0; f <= 2000; f += 7) {
+			const bool want = sec >= GateMinSeconds && f >= GateFlips;
+			if (Ready(true, f, sec) != want) bad++;
+			if (Ready(false, f, sec) != (sec >= GateNoProbeSeconds)) bad++;
+		}
+	if (Ready(true, 0, 100000)) bad++; // a game with no flip: never
+	std::printf("gate: %d errors\n", bad);
+	return bad != 0;
+}
+
 int main() {
 	int fails = TestClassify();
+	fails += TestGate();
 	fails += TestAudit(false);
 	fails += TestAudit(true);
 	std::printf("%s\n", fails == 0 ? "OK" : "FALLO");

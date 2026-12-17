@@ -2,6 +2,7 @@
 #include "common/assert.h"
 #include "local/mem-guard.h"
 #include "local/mem-nativa.h"
+#include "local/frame-gen.h"
 #include "common/common.h"
 #include "common/dateTime.h"
 #include "common/debug.h"
@@ -490,7 +491,8 @@ int main(int argc, char* argv[]) {
 	MemGuard::LogState("start");
 	// Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_MEM_NATIVA=1, the pressure watcher, heap optimization and the weave
 	// coherence audit (local/mem-nativa.h); off: one getenv here, nothing else.
-	if (MemNativa::Start()) {
+	// (17/12) It waits for the game's flips (FrameGen::GuestFlips) before its first pass: never in the start-up's way.
+	if (MemNativa::Start([] { return Libs::Graphics::FrameGen::GuestFlips(); })) {
 #if defined(KYTY_MIMALLOC)
 		if (KytyMimalloc()) MemNativa::SetHeapCollector([] { mi_collect(true); });
 #endif

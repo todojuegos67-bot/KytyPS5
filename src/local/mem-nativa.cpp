@@ -32,6 +32,7 @@ constexpr uint64_t Mib = uint64_t {1} << 20u;
 
 std::atomic<void (*)()> g_collector {nullptr};
 std::atomic<bool>       g_started {false};
+std::atomic<uint64_t (*)()> g_flips {nullptr};
 
 uint64_t EnvU64(const char* name, uint64_t fallback) {
 	const char* v = std::getenv(name);
@@ -48,27 +49,18 @@ struct Process {
 	uint64_t working_set   = 0;
 };
 
-#if defined(_WIN32)
-HANDLE g_low_signal = nullptr;
-#endif
-
 Sample QuerySystem() {
 	Sample s;
 #if defined(_WIN32)
+	// (One call, nothing else: the page file figures are the commit limit and what is left of it.)
 	MEMORYSTATUSEX m {};
 	m.dwLength = sizeof(m);
 	if (GlobalMemoryStatusEx(&m) != 0) {
-		s.ram_total = m.ullTotalPhys;
-		s.ram_avail = m.ullAvailPhys;
+		s.ram_total    = m.ullTotalPhys;
+		s.ram_avail    = m.ullAvailPhys;
+		s.commit_limit = m.ullTotalPageFile;
+		s.commit_total = m.ullTotalPageFile > m.ullAvailPageFile ? m.ullTotalPageFile - m.ullAvailPageFile : 0;
 	}
-	PERFORMANCE_INFORMATION p {};
-	p.cb = sizeof(p);
-	if (K32GetPerformanceInfo(&p, sizeof(p)) != 0) {
-		s.commit_limit = static_cast<uint64_t>(p.CommitLimit) * p.PageSize;
-		s.commit_total = static_cast<uint64_t>(p.CommitTotal) * p.PageSize;
-	}
-	BOOL low = FALSE;
-	if (g_low_signal != nullptr && QueryMemoryResourceNotification(g_low_signal, &low) != 0) s.os_low = low != FALSE;
 #else
 	struct sysinfo info {};
 	if (sysinfo(&info) == 0) {
@@ -136,13 +128,19 @@ uint64_t Drop(const Process& before, const Process& after) {
 }
 
 void Watch() {
-#if defined(_WIN32)
-	// (soft-release) This thread's pages first to go under real pressure; nothing forced.
-	MEMORY_PRIORITY_INFORMATION prio {};
-	prio.MemoryPriority = MEMORY_PRIORITY_LOW;
-	(void)SetThreadInformation(GetCurrentThread(), ThreadMemoryPriority, &prio, sizeof(prio));
-	g_low_signal = CreateMemoryResourceNotification(LowMemoryResourceNotification);
-#endif
+	// (17/12) Nothing until the game is playing (Ready): only a sleep and the flip counter's atomic read.
+	{
+		auto* const flips = g_flips.load(std::memory_order_acquire);
+		for (uint64_t waited = 1;; ++waited) {
+			std::this_thread::sleep_for(std::chrono::seconds(1));
+			if (Ready(flips != nullptr, flips != nullptr ? flips() : 0, waited)) {
+				std::printf("[mem-nativa] vigilando desde el segundo %llu (%llu flips del juego)\n",
+				            static_cast<unsigned long long>(waited),
+				            static_cast<unsigned long long>(flips != nullptr ? flips() : 0));
+				break;
+			}
+		}
+	}
 	const bool     monton   = EnvOn("KYTY_RAM_MONTON");
 	uint64_t       monton_s = EnvU64("KYTY_RAM_MONTON_S", 60);
 	if (monton_s < 30) monton_s = 30;
@@ -162,10 +160,10 @@ void Watch() {
 		const Sample s     = QuerySystem();
 		const int    level = Classify(s, t);
 
-		// Coherence: 1024 granules (64 MiB) a second, cyclic; a granule the committer has that the OS does not.
+		// Coherence: 64 granules (4 MiB) a second, cyclic, read only (VirtualQuery of granules already committed); a granule the committer has that the OS does not.
 		uint64_t incoherent_now = 0, first_bad = 0;
 		if (auto* c = NativeMemory::Store().load(std::memory_order_acquire); c != nullptr && c->Active()) {
-			const AuditResult r = Audit(*c, audit_next, 1024, OsCommitted);
+			const AuditResult r = Audit(*c, audit_next, 64, OsCommitted);
 			audit_next          = r.next;
 			incoherent_now      = r.incoherent;
 			first_bad           = r.first_bad;
@@ -181,7 +179,7 @@ void Watch() {
 			const Process before = QueryProcess();
 			if (critical_due) {
 				last_critical_s = seconds;
-				MemGuard::ReleaseNow("mem-nativa: presion critica", 300);
+				MemGuard::OnPressure("mem-nativa: presion critica"); // (17/12: no ReleaseNow, which waits)
 				why = "critica";
 			} else if (level != None) {
 				MemGuard::OnPressure("mem-nativa: presion baja");
@@ -231,9 +229,13 @@ void Watch() {
 
 void SetHeapCollector(void (*collect)()) { g_collector.store(collect, std::memory_order_release); }
 
-bool Start() {
+bool Start(uint64_t (*game_flips)()) {
 	if (!EnvOn("KYTY_MEM_NATIVA")) return false;
 	if (g_started.exchange(true)) return true;
+	g_flips.store(game_flips, std::memory_order_release);
+	std::printf("[mem-nativa] en espera: empieza cuando el juego lleve %llu flips (y %llu s)\n",
+	            static_cast<unsigned long long>(GateFlips), static_cast<unsigned long long>(GateMinSeconds));
+	std::fflush(stdout);
 	std::thread(Watch).detach();
 	return true;
 }
