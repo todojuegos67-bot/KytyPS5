@@ -2217,6 +2217,9 @@ void NativeTick() {
 		std::fflush(stdout);
 	}
 	static std::string last_line;
+	// (menufix 12-17) Tambien cuando cambia el tamano de S (perfil de Opciones cargado: 20 -> 96/143 entradas), para ver en
+	// el log si el juego llega a cargar su perfil y si las filas del port entran en S al cambiarlas en el menu.
+	line += " [" + std::to_string(tb.size()) + "/" + std::to_string(tf.size()) + "/" + std::to_string(ti.size()) + "]";
 	if (!dumped || line != last_line) { // (validation of the first test: S's tables and our keys)
 		std::printf("[menu-nativo] S 0x%llx: bool %zu, f %zu, int %zu entradas; las del port:%s\n", static_cast<unsigned long long>(s),
 		            tb.size(), tf.size(), ti.size(), line.c_str());
