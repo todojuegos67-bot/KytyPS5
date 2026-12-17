@@ -2051,6 +2051,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// (11-13) Texture offload and GPU-only offload off on every PC: on 20 GiB or less they turned on by themselves,
 	// dropped textures' guest bytes from RAM while playing and gave black textures.
 	env.Default("KYTY_TEXTURE_OFFLOAD", "0");
+	env.Set("KYTY_OUTPUT_SWITCH_DISPLAY", "0"); // (17/12) el escritorio nunca cambia de resolucion
 	// (paso 1, el usuario 17/12: "deja solo las mallas") solo las mallas nativas encendidas; vigia de RAM, efectos,
 	// Reflex y camara instantanea apagados hasta probarlos uno a uno.
 	// (17/12) KYTY_MEM_NATIVA encendida otra vez: las 3 partidas con ella desde main (05:44, 05:46, 06:42) se quedaron en
@@ -2536,8 +2537,8 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	           "--vblank-frequency", std::to_string(vblank), "--present-mode", s.vsync ? "Fifo" : "Immediate"};
 	if (s.fullscreen) a.emplace_back("--fullscreen");
 	// (10-27c) The full screen's output resolution (F1 > Pantalla > Resolucion): the monitor in that mode.
-	if (int w = 0, h = 0; s.fullscreen && std::sscanf(s.resolution.c_str(), "%dx%d", &w, &h) == 2 && w > 0 && h > 0)
-		plan.env.emplace_back("KYTY_DISPLAY_MODE", std::to_string(w) + "x" + std::to_string(h));
+	// (17/12, regla del usuario, "mil veces") NUNCA cambiar la resolucion del escritorio: sin KYTY_DISPLAY_MODE (cambiaba el modo
+	// del monitor a la elegida). Pantalla completa a la del escritorio; el juego sale a la elegida y el presentador la escala.
 	if (s.hdr) a.emplace_back("--hdr");
 	a.emplace_back("--redzone");
 	a.emplace_back("--game");
