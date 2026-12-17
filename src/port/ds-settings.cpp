@@ -1625,7 +1625,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// Traido de todojuegos67-bot/kytyps5 (GPL-2). In the fork KYTY_UPSCALE_SHARPNESS is FSR 4's only: DLSS reads
 	// KYTY_DLSS_SHARPNESS (renderSuperResolution.cpp, RCAS) and FSR 3.1 KYTY_FSR_SHARPNESS (fsr-native.cpp, frame-gen.cpp),
 	// so "Nitidez" did nothing with them. The same amount (0..1) to both, as our fork's SharpenAmount did for every one.
-	if (!sharp.empty()) {
+	if (false && !sharp.empty()) { // (17/12, el usuario: letras con halo) como su fork: la nitidez solo a FSR 4 (KYTY_UPSCALE_SHARPNESS)
 		sets.emplace_back("KYTY_DLSS_SHARPNESS", sharp);
 		sets.emplace_back("KYTY_FSR_SHARPNESS", sharp);
 	}
