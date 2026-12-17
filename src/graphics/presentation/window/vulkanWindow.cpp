@@ -34,6 +34,7 @@
 #include "local/live-switch.h"
 #include "local/weave.h"
 #include "local/fsr4-linux.h"
+#include "local/rt-dispositivo.h" // (fork-weave-rt) KYTY_HWRT
 #include "local/fsr4-sr.h" // (fork) nuestro FSR 4, traído de todojuegos67-bot/kytyps5 (GPL-2)
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/presenter.h"
@@ -1541,6 +1542,7 @@ static vk::Device VulkanCreateDevice(vk::PhysicalDevice physical_device, const V
 	create_info.pNext = Libs::Graphics::Xess::ChainDeviceFeatures(device_extensions, const_cast<void*>(create_info.pNext)); // (Traído de kytyps5: XeSS)
 	// (fork) Nuestro FSR 4: the INT8/DOT4 model's features where the device has them (local/fsr4-sr.h); KYTY_FSR4=1's
 	// (Linux, AMD's DLLs) already chains the derivatives struct itself.
+	create_info.pNext = RtDispositivo::EncadenarFeatures(physical_device, device_extensions, const_cast<void*>(create_info.pNext)); // (fork-weave-rt)
 	const void* chain_without_fsr4 = create_info.pNext;
 	if (!Fsr4Linux::Requested())
 		create_info.pNext = Libs::Graphics::Fsr4::ChainDeviceFeatures(physical_device, device_extensions, features12, features13,
@@ -1568,6 +1570,7 @@ static vk::Device VulkanCreateDevice(vk::PhysicalDevice physical_device, const V
 		device                              = nullptr;
 		if (!CreateDeviceGuarded(physical_device, create_info, device, result)) result = vk::Result::eErrorInitializationFailed;
 	}
+	RtDispositivo::Informar(result == vk::Result::eSuccess); // (fork-weave-rt) [rt] solo con KYTY_HWRT=1
 	if (result != vk::Result::eSuccess) {
 		LOGF("vkCreateDevice failed: %s\n", vk::to_string(result).c_str());
 		std::printf("vkCreateDevice failed: %s (%u extensions)\n", vk::to_string(result).c_str(),
@@ -2067,6 +2070,7 @@ void WindowContext::CreateVulkan() {
 		AddSecondaryExtensions(available_extensions, device_extensions);
 		AddCopyMemoryIndirectExtension(available_extensions, device_extensions);
 		AntiLag::AddDeviceExtension(available_extensions, device_extensions); // (KYTY_LOW_LATENCY)
+		RtDispositivo::AnadirExtensiones(available_extensions, device_extensions); // (fork-weave-rt) solo con KYTY_HWRT=1
 		// (Traído de kytyps5, GPL-2) KYTY_REFLEX: NVIDIA Reflex propio sin DLSS-G (VK_NV_low_latency2 + VK_KHR_present_id).
 		AntiLag::ReflexAddDeviceExtensions(graphic_ctx.physical_device, available_extensions, device_extensions);
 		// KYTY_FSR4=1 (Linux): the extensions AMD's FSR 4 shaders and Vulkan backend use (fsr4-linux.h).
