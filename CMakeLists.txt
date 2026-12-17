@@ -765,6 +765,13 @@ add_executable(archive_file_tests EXCLUDE_FROM_ALL
 target_link_libraries(archive_file_tests common ZArchive::zarchive)
 target_include_directories(archive_file_tests PRIVATE ${inc_headers})
 
+# (exfat) The exFAT image reader (local/exfat-imagen) and the same image through common/archive.cpp: images of its own
+# generator (fsck.exfat checks them when installed) and of mkfs.exfat, read byte by byte, from several threads, damaged.
+add_executable(exfat_imagen_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ExfatImagenTests.cpp")
+target_compile_definitions(exfat_imagen_tests PRIVATE KYTY_EXFAT_TEST_ARCHIVE)
+target_link_libraries(exfat_imagen_tests common ZArchive::zarchive)
+target_include_directories(exfat_imagen_tests PRIVATE ${inc_headers})
+
 add_executable(demons_souls_copy_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/DemonsSoulsCopyTests.cpp")
 target_link_libraries(demons_souls_copy_tests xbyak::xbyak)
@@ -935,6 +942,7 @@ if(BUILD_TESTING)
 	add_test(NAME memory_tracker COMMAND $<TARGET_FILE:memory_tracker_tests>)
 	add_test(NAME page_manager COMMAND $<TARGET_FILE:page_manager_tests>)
 	add_test(NAME archive_file COMMAND $<TARGET_FILE:archive_file_tests>)
+	add_test(NAME exfat_imagen COMMAND $<TARGET_FILE:exfat_imagen_tests>)
 	add_test(NAME demons_souls_copy COMMAND $<TARGET_FILE:demons_souls_copy_tests>)
 	add_test(NAME demons_souls_idle COMMAND $<TARGET_FILE:demons_souls_idle_tests>)
 	add_test(NAME page_protection_table COMMAND $<TARGET_FILE:page_protection_table_tests>)
@@ -1014,6 +1022,7 @@ if(BUILD_TESTING)
 		memory_tracker_tests
 		page_manager_tests
 		archive_file_tests
+		exfat_imagen_tests
 		demons_souls_copy_tests
 		demons_souls_idle_tests
 		page_protection_table_tests

@@ -124,9 +124,10 @@ static std::string GetBuildString() {
 
 static void PrintUsage() {
 	::printf("%s\n", GetBuildString().c_str());
-	::printf("kyty_emulator --game <dir|elf|zar> [options]\n\n");
+	::printf("kyty_emulator --game <dir|elf|zar|exfat> [options]\n\n");
 	::printf("Options:\n");
-	::printf("  --game <dir|elf|zar>                 Game directory, ELF, or ZArchive (.zar) to load.\n");
+	::printf("  --game <dir|elf|zar|exfat>           Game directory, ELF, ZArchive (.zar) or exFAT image (.exfat/.img) to load.\n");
+	::printf("                                       (KYTY_GAME_IMAGE=<image> replaces --game, for tests.)\n");
 	::printf("  --game-patch <json>                  ETAHen cheat file.\n");
 	::printf("  --screen-width <num>                 Window width. Default: 1280.\n");
 	::printf("  --screen-height <num>                Window height. Default: 720.\n");
@@ -287,15 +288,25 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				return false;
 			}
 
+			// (exfat) KYTY_GAME_IMAGE=<.exfat/.img/.zar>: the game from that image instead (tests; settings.ini untouched).
+			if (const char* image = std::getenv("KYTY_GAME_IMAGE"); image != nullptr && *image != '\0') {
+				::printf("[exfat] KYTY_GAME_IMAGE=%s (en lugar de --game %s)\n", image, value.c_str());
+				value = image;
+			}
 			value = Common::FixFilenameSlash(value);
 			if (Common::File::IsDirectoryExisting(value)) {
 				options.app0_dir = value;
 				options.elf      = "/app0/eboot.bin";
 			} else if (Common::IsSupportedArchive(value) && Common::File::IsFileExisting(value)) {
-				// A game folder packed into a ZArchive: mounted read-only, read without extracting it.
+				// A game folder packed into a ZArchive, or an exFAT image of it: mounted read-only, read without extracting it.
+				// (The reader kept until the mount takes it: the image's index is read once.)
+				static std::shared_ptr<Common::ArchiveReader> kept;
+				kept            = Common::OpenArchive(value);
 				const auto root = Common::MakeArchivePath(value);
-				if (!Common::File::IsFileExisting(root / "eboot.bin")) {
-					::printf("Not a game archive (no eboot.bin at its root, or not a ZArchive): %s\n", value.c_str());
+				if (kept == nullptr || !Common::File::IsFileExisting(root / "eboot.bin")) {
+					::printf("Not a game archive (no eboot.bin at its root, or not a valid ZArchive / exFAT image: see the [exfat] line): %s\n",
+					         value.c_str());
+					std::fflush(stdout);
 					return false;
 				}
 				options.app0_dir = root;
@@ -307,7 +318,7 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				}
 				options.elf = "/app0/" + Common::FilenameWithoutDirectory(value);
 			} else {
-				::printf("--game must point to an existing directory, ELF, or .zar: %s\n", value.c_str());
+				::printf("--game must point to an existing directory, ELF, .zar or .exfat/.img: %s\n", value.c_str());
 				return false;
 			}
 		} else if (arg == "--game-patch") {

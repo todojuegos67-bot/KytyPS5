@@ -1,9 +1,11 @@
 #include "common/archive.h"
 
 #include "common/stringUtils.h"
+#include "local/exfat-imagen.h"
 
 #include <algorithm>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <optional>
@@ -103,12 +105,90 @@ std::shared_ptr<ArchiveReader> OpenZArchive(const std::filesystem::path& path) {
 	return reader ? std::make_shared<ZArchiveReaderBackend>(path, std::move(reader)) : nullptr;
 }
 
+// (exfat) A game folder as an exFAT file system image (.exfat / .img: the console's own dump, already decrypted; no
+// decryption here): local/exfat-imagen's read-only reader, its reads by offset (any lane, any thread). Mounted at
+// /app0 like a .zar ("game.exfat!/eboot.bin"); the [exfat] line says what was mounted, or why not.
+class ExfatBackend final: public ArchiveReader {
+public:
+	explicit ExfatBackend(std::unique_ptr<ExfatImagen::Imagen> image): m_image(std::move(image)) {}
+
+	std::optional<Entry> Find(std::string_view member) override {
+		const auto e = m_image->Buscar(member);
+		if (!e) {
+			return {};
+		}
+		return Entry {e->id, e->tamano, e->archivo};
+	}
+
+	std::vector<File::DirEntry> List(std::string_view member) override {
+		std::vector<File::DirEntry> result;
+		for (auto& child: m_image->Listar(member)) {
+			result.push_back({std::move(child.nombre), child.archivo});
+		}
+		return result;
+	}
+
+	uint64_t Read(uint32_t /*lane*/, uint64_t id, uint64_t offset, uint32_t size, void* data) override {
+		return m_image->Leer(static_cast<uint32_t>(id), offset, size, data);
+	}
+
+private:
+	std::unique_ptr<ExfatImagen::Imagen> m_image;
+};
+
+std::shared_ptr<ArchiveReader> OpenExfat(const std::filesystem::path& path) {
+	// The [exfat] lines once per image (the launcher's checks and the mount open it more than once).
+	static std::mutex                      logged_mutex;
+	static std::vector<std::filesystem::path> logged;
+	bool                                   log = false;
+	{
+		std::lock_guard lock(logged_mutex);
+		if (std::find(logged.begin(), logged.end(), path) == logged.end()) {
+			logged.push_back(path);
+			log = true;
+		}
+	}
+	const auto  name  = PathToGenericString(path);
+	std::string error;
+	auto        image = ExfatImagen::Imagen::Abrir(path, &error);
+	if (image == nullptr) {
+		std::printf("[exfat] ERROR: no se puede montar %s: %s\n", name.c_str(), error.c_str());
+		std::fflush(stdout);
+		std::lock_guard lock(logged_mutex);
+		std::erase(logged, path); // (each failed attempt says why)
+		return nullptr;
+	}
+	if (log) {
+		const auto& info  = image->Info();
+		const auto  eboot = image->Buscar("eboot.bin");
+		const auto  param = image->Buscar("sce_sys/param.json");
+		std::printf("[exfat] montada %s: volumen %.2f GB, cluster %u KiB, %u archivos, %u directorios, eboot.bin %s, "
+		            "sce_sys/param.json %s\n",
+		            name.c_str(), static_cast<double>(info.tamano_volumen) / 1e9, info.bytes_cluster / 1024u, info.archivos,
+		            info.directorios, eboot && eboot->archivo ? "SI" : "NO (no es la carpeta del juego)",
+		            param && param->archivo ? "SI" : "NO");
+		if (info.descartados != 0) {
+			std::printf("[exfat] AVISO: %u entradas descartadas (cadena rota o entrada corrupta); esos archivos no existen "
+			            "para el juego\n",
+			            info.descartados);
+		}
+		for (const auto& e: image->Errores()) {
+			std::printf("[exfat]   %s\n", e.c_str());
+		}
+		if (info.fuera_de_bitmap != 0) {
+			std::printf("[exfat] AVISO: %u clusteres en uso marcados libres en el bitmap (se leen igual)\n", info.fuera_de_bitmap);
+		}
+		std::fflush(stdout);
+	}
+	return std::make_shared<ExfatBackend>(std::move(image));
+}
+
 struct ArchiveFormat {
 	std::string_view extension;
 	std::shared_ptr<ArchiveReader> (*open)(const std::filesystem::path&);
 };
 
-constexpr ArchiveFormat Formats[] = {{".zar", OpenZArchive}};
+constexpr ArchiveFormat Formats[] = {{".zar", OpenZArchive}, {".exfat", OpenExfat}, {".img", OpenExfat}};
 using NativeView                  = std::basic_string_view<std::filesystem::path::value_type>;
 
 const ArchiveFormat* FindFormat(NativeView path) {

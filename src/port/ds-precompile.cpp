@@ -4,6 +4,7 @@
 #include "port/ds-i18n.h"
 #include "port/ds-settings.h"
 #include "local/sim-cpus.h" // (sim-cpus2)
+#include "local/juego-fs.h" // (exfat) the game from an image (.exfat / .img / .zar)
 
 #if __has_include("kytyTranslatorHash.h")
 #include "kytyTranslatorHash.h" // (cache-shaders) KYTY_SHADER_CACHE_ID, generate_translator_hash.cmake
@@ -472,7 +473,7 @@ void Work() {
 	}
 	{ // (precomp-fix) No game folder (a new install chooses it at JUGAR): every shard failed with exit 2 (--game "").
 		std::error_code gec;
-		if (g_setup.game.empty() || !fs::exists(fs::u8path(g_setup.game) / "eboot.bin", gec)) {
+		if (g_setup.game.empty() || !JuegoFs::Exists(JuegoFs::Root(fs::u8path(g_setup.game)) / "eboot.bin", gec)) {
 			std::printf("[port] precompile: no game folder (%s); not started\n", g_setup.game.c_str());
 			std::fflush(stdout);
 			std::scoped_lock lock(g_mutex);

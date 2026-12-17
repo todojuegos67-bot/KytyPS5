@@ -462,6 +462,54 @@ void SplashStatus(const std::string& text) {
 // game's title ID. Before, any folder with an eboot.bin passed and a bad one only failed at the game ("no genera el
 // primer fotograma") or in the shader precompile. A Kyty .zar archive passes as before.
 std::string TitleIdOf(const fs::path& sys); // below (param.json titleId, else param.sfo TITLE_ID)
+std::string TitleIdOfData(const std::string& json, const std::string& sfo); // below
+
+// (exfat) A file of the game: from its folder, or from inside its exFAT image (.exfat / .img) or .zar. false: not there.
+bool ReadGameFile(const std::string& game, const wchar_t* rel, std::string* out) {
+	out->clear();
+	const fs::path g = fs::path(Wide(game));
+	std::error_code ec;
+	if (Common::IsSupportedArchive(g) && fs::is_regular_file(g, ec)) {
+		Common::File f;
+		if (!f.Open(Common::MakeArchivePath(g, rel), Common::File::Mode::Read) || f.Size() > (256u << 20u)) return false;
+		out->resize(static_cast<size_t>(f.Size()));
+		uint32_t got = 0;
+		if (!out->empty()) f.Read(out->data(), static_cast<uint32_t>(out->size()), &got);
+		out->resize(got);
+		return true;
+	}
+	std::ifstream in(g / rel, std::ios::binary);
+	if (!in) return false;
+	out->assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+	return true;
+}
+
+// (exfat) What is wrong with an exFAT image of the game ("" = good): not exFAT (the [exfat] line says why), no
+// eboot.bin at its root, an eboot that is no ELF / SELF, no sce_sys/param.json (or param.sfo), another game.
+std::string ImageProblem(const std::string& path, const fs::path& p) {
+	std::error_code ec;
+	if (!fs::is_regular_file(p, ec)) return "La imagen del juego no existe o no se puede abrir:\n" + path;
+	const auto reader = Common::OpenArchive(p); // (kept while checking: the image's index is read once)
+	if (reader == nullptr)
+		return "La imagen no es un exFAT valido:\n" + path +
+		       "\n\nHace falta la imagen exFAT del juego ya descifrado (con eboot.bin y sce_sys dentro). La causa exacta esta en la linea [exfat] del log.";
+	std::string eboot;
+	if (!ReadGameFile(path, L"eboot.bin", &eboot))
+		return "La imagen exFAT no tiene eboot.bin en la raiz:\n" + path + "\n\nDebe ser la imagen de la carpeta del juego (eboot.bin y sce_sys en la raiz).";
+	const auto m    = [&](size_t i) { return i < eboot.size() ? static_cast<uint8_t>(eboot[i]) : 0; };
+	const bool elf  = m(0) == 0x7F && m(1) == 'E' && m(2) == 'L' && m(3) == 'F';
+	const bool self = (m(0) == 0x4F && m(1) == 0x15 && m(2) == 0x3D && m(3) == 0x1D) || (m(0) == 0x54 && m(1) == 0x14 && m(2) == 0xF5 && m(3) == 0xEE);
+	if (!elf && !self) return "eboot.bin de la imagen no es valido (danado o cifrado):\n" + path;
+	std::string json, sfo;
+	const bool  has_json = ReadGameFile(path, L"sce_sys/param.json", &json);
+	const bool  has_sfo  = ReadGameFile(path, L"sce_sys/param.sfo", &sfo);
+	if (!has_json && !has_sfo) return "Falta sce_sys/param.json (o param.sfo) en la imagen:\n" + path;
+	const std::string id = TitleIdOfData(json, sfo);
+	if (!id.empty() && id != "PPSA01340" && id != "PPSA01341" && id != "PPSA01342")
+		return "Ese juego no es Demon's Souls (ID " + id + "):\n" + path +
+		       "\n\nSe admite Demon's Souls de PS5: PPSA01341 (Europa), PPSA01340 o PPSA01342; probado con la version 01.007.000.";
+	return {};
+}
 
 std::string Tr(const char* es) { return Port::I18n::T(es); } // (ruta-juego) the launcher's language
 
@@ -477,10 +525,9 @@ std::string GameProblem(const std::string& path) {
 	std::error_code ec;
 	const std::string ext = path.empty() ? std::string() : LowerExt(p);
 	if (ext == ".zar" && fs::is_regular_file(p, ec)) return {};
-	if (!path.empty() && fs::is_regular_file(p, ec)) {
-		if (ext == ".pkg") return Tr("Los PKG no se pueden cargar: hace falta el juego volcado de tu consola (carpeta con eboot.bin).") + "\n" + path;
-		if (ext == ".exfat" || ext == ".img") return Tr("Esta versión aún no carga imágenes exFAT: usa la carpeta del juego.") + "\n" + path;
-	}
+	if (!path.empty() && Port::IsGameImage(path)) return ImageProblem(path, p); // (exfat)
+	if (!path.empty() && fs::is_regular_file(p, ec) && ext == ".pkg")
+		return Tr("Los PKG no se pueden cargar: hace falta el juego volcado de tu consola (carpeta con eboot.bin).") + "\n" + path;
 	if (path.empty() || !fs::is_directory(p, ec))
 		return Tr("La carpeta del juego no existe:") + "\n" + (path.empty() ? std::string(Tr("(sin elegir)")) : path) + "\n\n" +
 		       Tr("¿Has movido el juego o desconectado el disco?");
@@ -526,6 +573,7 @@ bool IsGame(const std::string& path) { return GameProblem(path).empty(); }
 std::string FindGameRoot(const std::string& path) {
 	if (path.empty()) return {};
 	if (IsGame(path)) return path;
+	if (Port::IsGameImage(path)) return {}; // (exfat) a bad image: never a folder near it instead
 	const fs::path  p = fs::path(Wide(path));
 	std::error_code ec;
 	if (!fs::is_directory(p, ec)) return {}; // (ruta-juego) a .pkg / .exfat / missing path: nothing around it to offer
@@ -656,10 +704,10 @@ struct GameParam {
 
 GameParam ReadParam(const std::string& game) {
 	GameParam param;
-	std::ifstream in(fs::path(Wide(game)) / L"sce_sys" / L"param.json");
-	if (!in) return param;
+	std::string text; // (exfat: also from the game's image)
+	if (!ReadGameFile(game, L"sce_sys/param.json", &text)) return param;
 	try {
-		const auto json = nlohmann::json::parse(in);
+		const auto json = nlohmann::json::parse(text);
 		param.title_id  = json.value("titleId", "");
 		param.version   = json.value("contentVersion", "");
 		if (json.contains("localizedParameters")) {
@@ -682,10 +730,13 @@ struct GameVersion {
 	std::string title, version, content_id, source; // source: param.json, param.sfo, prueba or empty
 };
 
+void ReadSfoData(const std::vector<uint8_t>& d, GameVersion* v);
 void ReadSfo(const fs::path& file, GameVersion* v) {
 	std::ifstream in(file, std::ios::binary);
 	if (!in) return;
-	std::vector<uint8_t> d((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+	ReadSfoData(std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()), v);
+}
+void ReadSfoData(const std::vector<uint8_t>& d, GameVersion* v) {
 	const auto u16 = [&](size_t o) { return o + 2 <= d.size() ? static_cast<uint32_t>(d[o] | d[o + 1] << 8) : 0u; };
 	const auto u32 = [&](size_t o) { return o + 4 <= d.size() ? static_cast<uint32_t>(d[o] | d[o + 1] << 8 | d[o + 2] << 16 | static_cast<uint32_t>(d[o + 3]) << 24) : 0u; };
 	if (d.size() < 20 || d[0] != 0 || d[1] != 'P' || d[2] != 'S' || d[3] != 'F') return;
@@ -712,11 +763,10 @@ void ReadSfo(const fs::path& file, GameVersion* v) {
 GameVersion ReadGameVersion(const std::string& game) {
 	GameVersion v;
 	if (!game.empty()) {
-		const fs::path sys = fs::path(Wide(game)) / L"sce_sys";
-		std::ifstream  in(sys / L"param.json");
-		if (in) {
+		std::string text; // (exfat: also from the game's image)
+		if (ReadGameFile(game, L"sce_sys/param.json", &text)) {
 			try {
-				const auto json = nlohmann::json::parse(in);
+				const auto json = nlohmann::json::parse(text);
 				v.title         = json.value("titleId", "");
 				v.content_id    = json.value("contentId", "");
 				for (const char* k: {"contentVersion", "masterVersion", "version"})
@@ -725,9 +775,9 @@ GameVersion ReadGameVersion(const std::string& game) {
 			} catch (...) {
 			}
 		}
-		std::error_code ec;
+		std::string sfo;
 		if (v.version.empty() || v.title.empty())
-			if (fs::exists(sys / L"param.sfo", ec)) ReadSfo(sys / L"param.sfo", &v);
+			if (ReadGameFile(game, L"sce_sys/param.sfo", &sfo)) ReadSfoData(std::vector<uint8_t>(sfo.begin(), sfo.end()), &v);
 	}
 	if (const char* t = std::getenv("KYTY_VERSION_JUEGO_PRUEBA"); t != nullptr && *t != '\0') {
 		v.version = t;
@@ -751,6 +801,20 @@ std::string TitleIdOf(const fs::path& sys) { // (carpeta-valida)
 	}
 	GameVersion v;
 	ReadSfo(sys / L"param.sfo", &v);
+	return v.title;
+}
+
+std::string TitleIdOfData(const std::string& json_text, const std::string& sfo) { // (exfat) TitleIdOf from the bytes
+	if (!json_text.empty()) {
+		try {
+			const auto json = nlohmann::json::parse(json_text);
+			const std::string id = json.value("titleId", "");
+			if (!id.empty()) return id;
+		} catch (...) {
+		}
+	}
+	GameVersion v;
+	ReadSfoData(std::vector<uint8_t>(sfo.begin(), sfo.end()), &v);
 	return v.title;
 }
 
@@ -1069,12 +1133,12 @@ std::string PickArchive() {
 	std::string      result;
 	IFileOpenDialog* dialog = nullptr;
 	if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) return result;
-	const COMDLG_FILTERSPEC types[] = {{L"Juego (.zip .7z .rar .pkg .zar)", L"*.zip;*.7z;*.rar;*.pkg;*.zar"}, {L"Todos", L"*.*"}};
+	const COMDLG_FILTERSPEC types[] = {{L"Juego (.zip .7z .rar .pkg .zar .exfat .img)", L"*.zip;*.7z;*.rar;*.pkg;*.zar;*.exfat;*.img"}, {L"Todos", L"*.*"}};
 	dialog->SetFileTypes(2, types);
 	DWORD options = 0;
 	dialog->GetOptions(&options);
 	dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST);
-	dialog->SetTitle(L"Demon's Souls: elige el archivo del juego (.zip, .7z, .rar, .pkg o .zar)");
+	dialog->SetTitle(L"Demon's Souls: elige el archivo del juego (.zip, .7z, .rar, .pkg, .zar o imagen exFAT .exfat/.img)");
 	if (SUCCEEDED(dialog->Show(nullptr))) {
 		IShellItem* item = nullptr;
 		if (SUCCEEDED(dialog->GetResult(&item))) {
@@ -1094,7 +1158,8 @@ std::string PickArchive() {
 std::string PickFolder() {
 	const int choice = MessageBoxW(nullptr,
 	                               L"\u00BFComo tienes el juego?\n\nSi: una carpeta ya extraida (la que tiene eboot.bin y sce_sys).\n"
-	                               L"No: un archivo (.zip, .7z, .rar, .pkg o .zar); se extrae al lado y se usa esa carpeta.",
+	                               L"No: un archivo (.zip, .7z, .rar, .pkg o .zar; se extrae al lado y se usa esa carpeta) o una imagen exFAT "
+	                               L"(.exfat / .img, el volcado ya descifrado: se carga directamente, sin extraer).",
 	                               L"Demon's Souls: carpeta del juego", MB_YESNOCANCEL | MB_ICONQUESTION);
 	if (choice == IDYES) {
 		// (carpeta-valida) The game folder from the one chosen (itself, a subfolder or the parent), checked: a clear message
@@ -1113,6 +1178,15 @@ std::string PickFolder() {
 	std::wstring   ext = p.extension().wstring();
 	for (auto& c : ext) c = static_cast<wchar_t>(towlower(c));
 	if (ext == L".zar") return picked; // (Kyty's own archive: the emulator opens it as it is)
+	if (ext == L".exfat" || ext == L".img") { // (exfat) the image is read as it is, never extracted: checked first
+		const std::string bad = GameProblem(picked);
+		std::printf("[port] game image chosen: %s (%s)\n", picked.c_str(), bad.empty() ? "ok" : bad.c_str());
+		if (!bad.empty()) {
+			Message(bad);
+			return {};
+		}
+		return picked;
+	}
 	std::printf("[port] game archive: %s\n", picked.c_str());
 	const std::string game = GameFromArchive(p);
 	std::printf("[port] game archive -> %s\n", game.empty() ? "(none)" : game.c_str());

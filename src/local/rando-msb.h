@@ -33,6 +33,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include "local/juego-fs.h"
 #include <atomic>
 #include <mutex>
 #include <optional>
@@ -1579,6 +1580,12 @@ struct Donor {
 };
 
 inline bool ReadWhole(const std::filesystem::path& p, std::vector<uint8_t>* out) {
+	if (JuegoFs::InImage(p)) { // (exfat) the game from an image: the same limits
+		std::vector<uint8_t> d;
+		if (!JuegoFs::ReadImageFile(p, &d, (64ull << 20) - 1) || d.empty()) return false;
+		*out = std::move(d);
+		return true;
+	}
 	std::FILE* f = nullptr;
 #ifdef _WIN32
 	f = _wfopen(p.wstring().c_str(), L"rb");
@@ -1600,9 +1607,9 @@ inline bool ReadWhole(const std::filesystem::path& p, std::vector<uint8_t>* out)
 
 inline bool HasBluepointModel(const std::filesystem::path& app0, const std::string& model) {
 	std::error_code ec;
-	if (!std::filesystem::is_directory(app0 / "characters", ec)) return false;
-	for (std::filesystem::directory_iterator it(app0 / "characters", ec), end; !ec && it != end; it.increment(ec)) {
-		const std::string n = Lower(PathUtf8(it->path().filename()));
+	if (!JuegoFs::IsDirectory(app0 / "characters", ec)) return false;
+	for (const auto& child: JuegoFs::List(app0 / "characters", ec)) {
+		const std::string n = Lower(PathUtf8(child.filename()));
 		if (n.size() > model.size() && n.compare(0, model.size(), model) == 0 && n[model.size()] == '_') return true;
 	}
 	return false;
@@ -1617,16 +1624,16 @@ inline const std::vector<Donor>& Donors(const std::filesystem::path& mapstudio) 
 		const auto dvdroot = mapstudio.parent_path().parent_path();
 		const auto app0    = dvdroot.parent_path().parent_path();
 		std::vector<std::filesystem::path> files;
-		for (std::filesystem::directory_iterator it(mapstudio, ec), end; !ec && it != end; it.increment(ec)) {
-			const std::string n = Lower(PathUtf8(it->path().filename()));
+		for (const auto& child: JuegoFs::List(mapstudio, ec)) {
+			const std::string n = Lower(PathUtf8(child.filename()));
 			// mXX_YY_00_00.msb de los mundos 1..7 (no m08 tutorial, no m99 pruebas, no variantes _99).
 			if (n.size() == 16 && n[0] == 'm' && n[1] == '0' && n[2] >= '1' && n[2] <= '7' && n.compare(6, 10, "_00_00.msb") == 0)
-				files.push_back(it->path());
+				files.push_back(child);
 		}
 		std::sort(files.begin(), files.end());
 		for (const auto& model: CrossPool()) {
 			const auto chrbnd = dvdroot / "chr" / model / (model + ".chrbnd");
-			if (!std::filesystem::is_regular_file(chrbnd, ec) || !HasBluepointModel(app0, model)) {
+			if (!JuegoFs::IsRegularFile(chrbnd, ec) || !HasBluepointModel(app0, model)) {
 				std::printf("[rando] otros mundos: %s sin chrbnd o sin modelo de Bluepoint, no se usa\n", model.c_str());
 				continue;
 			}
@@ -2344,16 +2351,16 @@ inline const std::vector<Inst>& Insts(const std::filesystem::path& app0) {
 		std::error_code ec;
 		const auto      mapstudio = app0 / "cp11demonssouls" / "dvdroot" / "map" / "mapstudio";
 		std::vector<std::filesystem::path> files;
-		for (std::filesystem::directory_iterator it(mapstudio, ec), end; !ec && it != end; it.increment(ec)) {
-			const std::string n = Lower(PathUtf8(it->path().filename()));
+		for (const auto& child: JuegoFs::List(mapstudio, ec)) {
+			const std::string n = Lower(PathUtf8(child.filename()));
 			if (n.size() == 16 && n[0] == 'm' && n[1] == '0' && n[2] >= '1' && n[2] <= '7' && n.compare(6, 10, "_00_00.msb") == 0)
-				files.push_back(it->path());
+				files.push_back(child);
 		}
 		std::sort(files.begin(), files.end());
 		std::set<std::string> pool;
 		// (rando29) Solo tipos con su modelo de Bluepoint (app0/characters/cXXXX_*); sin esa carpeta (pruebas fuera del
 		// juego) no se filtra.
-		const bool has_chars = std::filesystem::is_directory(app0 / "characters", ec);
+		const bool has_chars = JuegoFs::IsDirectory(app0 / "characters", ec);
 		for (const auto& m: CrossPool())
 			if (!has_chars || HasBluepointModel(app0, m)) pool.insert(m);
 			else std::printf("[rando] otros mundos: %s sin modelo de Bluepoint, no se usa\n", m.c_str());
@@ -2432,13 +2439,13 @@ inline void DynInit(const std::filesystem::path& app0) {
 		}
 		std::set<std::string> bad;
 		std::error_code       ec;
-		for (std::filesystem::directory_iterator it(mapstudio, ec), end; !ec && it != end; it.increment(ec)) {
-			const std::string n = Lower(PathUtf8(it->path().filename()));
+		for (const auto& child: JuegoFs::List(mapstudio, ec)) {
+			const std::string n = Lower(PathUtf8(child.filename()));
 			if (n.size() < 5 || n.compare(n.size() - 4, 4, ".msb") != 0) continue;
 			std::vector<uint8_t>   d;
 			std::vector<Table>     t;
 			std::vector<EnemyPart> ps;
-			if (!ReadWhole(it->path(), &d) || !ParseTables(d, &t) || !EnemyParts(t, &ps)) continue;
+			if (!ReadWhole(child, &d) || !ParseTables(d, &t) || !EnemyParts(t, &ps)) continue;
 			for (const auto& e: ps)
 				if (!e.eligible) bad.insert(e.name);
 		}
@@ -3855,7 +3862,7 @@ inline RedirectEntry& EntryFor(const std::string& map, const std::filesystem::pa
 	// (rando-pasivo) Solo el tamano (stat): el cgpr original relleno se escribe en la primera lectura (PasivoWrite).
 	auto pasivo = [&]() {
 		std::error_code ec;
-		const uint64_t  n   = std::filesystem::file_size(CgprPathOf(app0, map), ec);
+		const uint64_t  n   = JuegoFs::FileSize(CgprPathOf(app0, map), ec);
 		const auto      dir = CopyDir();
 		if (!ec && n > 12 && !dir.empty()) {
 			e.cgpr_size   = AdoptaCgprSize(n);
@@ -3909,7 +3916,7 @@ inline RedirectEntry& EntryFor(const std::string& map, const std::filesystem::pa
 			// Hueco para las cargas siguientes: otros donantes, otras entidades. 25% (minimo 2 MB) sobre la primera.
 			// (rando-visita) Online: AdoptaCgprSize (cabe la mezcla de cualquier anfitrion).
 			std::error_code ec;
-			const uint64_t  orig = adopta ? std::filesystem::file_size(CgprPathOf(app0, map), ec) : 0;
+			const uint64_t  orig = adopta ? JuegoFs::FileSize(CgprPathOf(app0, map), ec) : 0;
 			const size_t    cap  = adopta ? std::max<size_t>(cg.size() + (1u << 20), ec ? cg.size() * 2 : static_cast<size_t>(AdoptaCgprSize(orig)))
 			                              : cg.size() + std::max<size_t>(cg.size() / 4, 2u << 20);
 			if (!PadCgpr(&cg, cap)) e.rotate = false;
@@ -4313,7 +4320,7 @@ inline const LuabndCopy& LuabndFor(const std::filesystem::path& real, const std:
 	std::filesystem::path pas;
 	if (PasivoOn()) {
 		std::error_code e1, e2;
-		const uint64_t  on = std::filesystem::file_size(real, e1);
+		const uint64_t  on = JuegoFs::FileSize(real, e1);
 		const auto      dir = CopyDir();
 		if (!e1 && !dir.empty()) {
 			pas = dir / Utf8Path(self + "." + std::to_string(on) + ".luabnd");

@@ -6,6 +6,7 @@
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "kernel/fileSystem.h"
+#include "local/juego-fs.h"
 #include "loader/systemContent.h"
 #include "stb_image.h"
 
@@ -55,9 +56,16 @@ std::string Lower(std::string s) {
 
 // The package's files by lower-case name (as the launcher's TrophyViewerDialog reads it).
 bool ReadUcp(const std::filesystem::path& file_name, std::map<std::string, Bytes>& files) {
-	std::ifstream file(file_name, std::ios::binary);
-	if (!file) return false;
-	const Bytes data((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+	Bytes data;
+	if (JuegoFs::InImage(file_name)) { // (exfat) the game from an image
+		std::vector<uint8_t> d;
+		if (!JuegoFs::ReadImageFile(file_name, &d)) return false;
+		data.assign(d.begin(), d.end());
+	} else {
+		std::ifstream file(file_name, std::ios::binary);
+		if (!file) return false;
+		data.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+	}
 	if (data.size() < UCP_HEADER_LEN || Be32(data, 0) != UCP_MAGIC || Be32(data, 4) != UCP_VERSION) return false;
 	if (Be64(data, 8) > data.size()) return false;
 	const uint32_t count = Be32(data, 0x10);
@@ -738,8 +746,8 @@ void Load(State& s) {
 	std::error_code       ec;
 	const auto            dir = LibKernel::FileSystem::GetRealFilename("/app0") / "sce_sys" / "trophy2";
 	std::filesystem::path ucp;
-	for (const auto& f: std::filesystem::directory_iterator(dir, ec)) {
-		if (Lower(Common::PathToString(f.path().extension())) == ".ucp" && (ucp.empty() || f.path() < ucp)) ucp = f.path();
+	for (const auto& f: JuegoFs::List(dir, ec)) { // (exfat: also a game image's folder)
+		if (Lower(Common::PathToString(f.extension())) == ".ucp" && (ucp.empty() || f < ucp)) ucp = f;
 	}
 	s.sce_sys = LibKernel::FileSystem::GetRealFilename("/app0") / "sce_sys";
 	std::map<std::string, Bytes> files;
@@ -1481,9 +1489,15 @@ bool BuildArt(int cell, Art* art) {
 	{
 		std::error_code ec;
 		const auto      icon0 = sce_sys / "icon0.png";
-		if (std::filesystem::exists(icon0, ec)) {
-			std::ifstream f(icon0, std::ios::binary);
-			const Bytes   png((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+		if (JuegoFs::Exists(icon0, ec)) {
+			Bytes png;
+			if (JuegoFs::InImage(icon0)) { // (exfat)
+				std::vector<uint8_t> d;
+				if (JuegoFs::ReadImageFile(icon0, &d)) png.assign(d.begin(), d.end());
+			} else {
+				std::ifstream f(icon0, std::ios::binary);
+				png.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+			}
 			if (!png.empty() && DecodeInto(png, *art, next)) art->game_slot = next++;
 		}
 	}

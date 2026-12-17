@@ -292,6 +292,13 @@ bool LoadSettings(const std::string& path, Settings* s) {
 		if (auto it = v.find(k); it != v.end() && !it->second.empty()) out = static_cast<std::remove_reference_t<decltype(out)>>(std::atof(it->second.c_str()));
 	};
 	str("carpeta_juego", s->game);
+	{ // (exfat) The game from an exFAT image: juego_imagen= (empty: the folder, as always).
+		std::string image;
+		str("juego_imagen", image);
+		s->game_folder = s->game; // (kept while an image is used: an empty juego_imagen goes back to it)
+		if (IsGameImage(image)) s->game = image;
+		else if (!image.empty()) std::printf("[exfat] juego_imagen=%s ignorada: no es un .exfat ni un .img\n", image.c_str());
+	}
 	num("idioma", s->language);
 	num("idioma_juego", s->language);
 	// (ds-pc-port9) The languages follow Windows' unless chosen in the launcher: idioma_interfaz (empty: Windows' UI
@@ -604,7 +611,10 @@ std::string SettingsText(const Settings& s) {
 	  << "; 1 = si, 0 = no. Lo que no se reconoce se ignora; borrar este archivo vuelve a los valores por defecto.\n\n"
 	  << "[Juego]\n"
 	  << "; Carpeta del juego volcado (la que tiene eboot.bin y sce_sys), o un .zar. Vacia: se pregunta al arrancar.\n"
-	  << "carpeta_juego=" << s.game << "\n"
+	  << "carpeta_juego=" << (IsGameImage(s.game) ? s.game_folder : s.game) << "\n"
+	  << "; Imagen exFAT del juego (.exfat o .img: el volcado ya descifrado, con eboot.bin y sce_sys dentro). Si tiene una ruta,\n"
+	  << "; el juego se carga desde la imagen sin extraerla; vacia: se usa carpeta_juego.\n"
+	  << "juego_imagen=" << (IsGameImage(s.game) ? s.game : std::string()) << "\n"
 	  << "; Idioma de la consola: 3 español (Espana), 20 español (Latinoamerica), 1 inglés (EE. UU.), 18 inglés (R. U.)\n"
 	  << "; Idioma del juego (consola PS5: 3 español, 20 español latino, 1 inglés EE. UU., 18 inglés RU, 2 francés, 4 alemán, 5 italiano, 7 portugués, 17 portugués Brasil, 0 japones, 11 chino simplificado)\n"
 	  << "idioma_juego=" << s.language << "\n"
