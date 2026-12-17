@@ -24,6 +24,7 @@
 #include "loader/demonsSoulsLanguages.h"
 #include "loader/demonsSoulsInventory.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2)
 #include "loader/demonsSoulsInmortal.h"
+#include "loader/demonsSoulsEsperaLote.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2): (espera-lote)
 #include "loader/demonsSoulsCopy.h"
 #include "loader/demonsSoulsGpuPages.h"
 #include "loader/demonsSoulsRenderSize.h"
@@ -1649,6 +1650,8 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 	// bots' hit reader (read-only hooks of the game; nothing without the port's settings).
 	DemonsSoulsInventory::Install(m_programs.empty() ? nullptr : m_programs.front());
 	DemonsSoulsInmortal::Install(m_programs.empty() ? nullptr : m_programs.front());
+	// (espera-lote) Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_ESPERA_LOTE (encendido por defecto, =0 apagado).
+	for (auto* program : m_programs) DemonsSoulsEsperaLote::Install(program);
 	// KYTY_PREFETCH_WAIT=1: no guest code before the shader prefetch is done (a PGO training plays nothing beside it). The
 	// graphics and the pipeline cache are up (Libs::Graphics::Initialize, before the program was loaded), the window's
 	// loop runs on the host main thread, and no guest thread exists yet.
