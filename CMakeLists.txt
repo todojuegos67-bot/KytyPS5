@@ -963,7 +963,7 @@ if (KYTY_DS_PORT AND WIN32)
 		# ds-port.rc embeds ds-port.manifest as RT_MANIFEST 1: no linker-made manifest.
 		target_link_options(kyty_emulator PRIVATE "/MANIFEST:NO")
 	endif()
-	target_link_libraries(kyty_emulator ole32 oleaut32 shell32 uuid gdi32 user32 winhttp dxgi advapi32 windowscodecs)
+	target_link_libraries(kyty_emulator ole32 oleaut32 shell32 uuid gdi32 user32 winhttp dxgi advapi32 windowscodecs pdh)
 	set(KYTY_DS_PORT_VERSION "" CACHE STRING "Demon's Souls PC port version (its release tag)")
 	if (KYTY_DS_PORT_VERSION)
 		target_compile_definitions(kyty_emulator PRIVATE "KYTY_DS_PORT_VERSION=\"${KYTY_DS_PORT_VERSION}\"")

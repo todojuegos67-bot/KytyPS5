@@ -9,6 +9,7 @@
 
 #include "local/iconos-botones.h" // (iconos-xbox2) the button style of Ajustes / the last device
 #include "port/ds-port.h"
+#include "port/ds-metricas.h" // [fps]/[ram]/[vram] log lines
 #include "bossrush-soltar.h" // (BOSSRUSH-SOLTAR) used by ds-bossrush.inc
 #include <functional>
 #include "port/ds-update.h"
@@ -12541,6 +12542,7 @@ void Presented() {
 	VozUi::Start();      // (voz1) once, with the online and an account: the voice chat's threads (ds-voz.cpp)
 	VozUi::Tick();       // (voz1) two atomic loads: the first-time notice, a pending settings.ini save
 	Multiplayer::AccountTick(); // (cuenta-auto) the account chosen with the server down: created when it answers
+	Metricas::Presented();      // [fps] each second; [ram]/[vram] every 10 s on their own thread (ds-metricas.h)
 }
 
 void WindowCreated(SDL_Window* window) {

@@ -1707,6 +1707,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// (11-11) Always set: "" clears a KYTY_SKIP_INTRO=1 inherited from an earlier run (the restart after an update or the DLSS
 	// fresh process kept it, so "Saltar intro" off still skipped).
 	env.Set("KYTY_SKIP_INTRO", s.skip_intro ? "1" : "");
+	env.Set("KYTY_SKIP_LOGOS", s.skip_intro ? "1" : ""); // (fork) the same option: the game's own skip of its start-up logos
 	env.Set("KYTY_BUTTON_ICONS", s.button_icons); // (iconos-xbox) local/iconos-botones.h
 	env.Default("KYTY_BUFFER_RECLAIM", "1");
 	env.Default("KYTY_DRAW_PACKETS", "1");

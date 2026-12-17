@@ -1,0 +1,152 @@
+// Traído de todojuegos67-bot/kytyps5 (GPL-2): las lineas de medida del port en el log, para medir igual que en el
+// nuestro sobre este fork:
+//   [fps] N frames: mean X ms, max Y, over 17 ms: A, over 25 ms: B      (cada segundo, fotogramas presentados)
+//   [ram] disponible X GB de Y GB, emulador en RAM Z GB, lecturas de disco por paginacion P   (cada 10 s)
+//   [vram] used U / budget B MiB                                         (cada 10 s, DXGI: NVIDIA, AMD e Intel)
+// [fps] se cuenta en el hilo de presentacion (Port::Presented, tras cada present: un reloj y unas sumas); RAM y VRAM
+// en un hilo propio, nunca en el hilo de render ni por draw. KYTY_PORT_METRICAS_LOG=0: sin estas lineas.
+#pragma once
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <thread>
+
+#if defined(_WIN32)
+#include <windows.h>
+#include <dxgi1_4.h>
+#include <pdh.h>
+#include <psapi.h>
+#endif
+
+namespace Port::Metricas {
+
+inline bool On() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_PORT_METRICAS_LOG");
+		return !(v != nullptr && v[0] == '0');
+	}();
+	return on;
+}
+
+#if defined(_WIN32)
+// The process's use of the adapter's local memory and the driver's budget for it (IDXGIAdapter3), every vendor's.
+inline bool VramMiB(uint64_t* used, uint64_t* budget) {
+	static IDXGIAdapter3* adapter = [] {
+		IDXGIFactory4* factory = nullptr;
+		if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&factory))) || factory == nullptr) return static_cast<IDXGIAdapter3*>(nullptr);
+		IDXGIAdapter3* best = nullptr;
+		SIZE_T         most = 0;
+		IDXGIAdapter1* a    = nullptr;
+		for (UINT i = 0; factory->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; ++i) {
+			DXGI_ADAPTER_DESC1 desc {};
+			IDXGIAdapter3*     a3 = nullptr;
+			if (SUCCEEDED(a->GetDesc1(&desc)) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 && desc.DedicatedVideoMemory > most &&
+			    SUCCEEDED(a->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&a3)))) {
+				if (best != nullptr) best->Release();
+				best = a3;
+				most = desc.DedicatedVideoMemory;
+			}
+			a->Release();
+		}
+		factory->Release();
+		return best;
+	}();
+	if (adapter == nullptr) return false;
+	DXGI_QUERY_VIDEO_MEMORY_INFO info {};
+	if (FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) return false;
+	*used   = info.CurrentUsage >> 20u;
+	*budget = info.Budget >> 20u;
+	return true;
+}
+
+// Pages read from disk to resolve hard faults, the whole system's, since the last call (PDH "\Memory\Pages Input/sec"
+// is a rate: its raw count is read instead).
+inline uint64_t PageReads() {
+	static PDH_HQUERY   query   = nullptr;
+	static PDH_HCOUNTER counter = nullptr;
+	static bool         tried   = false;
+	static LONGLONG     last    = -1;
+	if (!tried) {
+		tried = true;
+		if (PdhOpenQueryW(nullptr, 0, &query) != ERROR_SUCCESS ||
+		    PdhAddEnglishCounterW(query, L"\\Memory\\Pages Input/sec", 0, &counter) != ERROR_SUCCESS)
+			query = nullptr;
+	}
+	if (query == nullptr || PdhCollectQueryData(query) != ERROR_SUCCESS) return 0;
+	PDH_RAW_COUNTER raw {};
+	if (PdhGetRawCounterValue(counter, nullptr, &raw) != ERROR_SUCCESS) return 0;
+	const LONGLONG now  = raw.FirstValue;
+	const uint64_t diff = last >= 0 && now >= last ? static_cast<uint64_t>(now - last) : 0;
+	last                = now;
+	return diff;
+}
+
+inline void SampleMemory() {
+	MEMORYSTATUSEX status {};
+	status.dwLength = sizeof(status);
+	PROCESS_MEMORY_COUNTERS_EX process {};
+	if (GlobalMemoryStatusEx(&status) == 0 ||
+	    GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&process), sizeof(process)) == 0)
+		return;
+	constexpr double Gb    = 1024.0 * 1024.0 * 1024.0;
+	const uint64_t   reads = PageReads();
+	std::printf("[ram] disponible %.1f GB de %.1f GB, emulador en RAM %.1f GB, comprometido %.1f GB, lecturas de disco por paginacion %llu%s\n",
+	            static_cast<double>(status.ullAvailPhys) / Gb, static_cast<double>(status.ullTotalPhys) / Gb,
+	            static_cast<double>(process.WorkingSetSize) / Gb, static_cast<double>(process.PrivateUsage) / Gb,
+	            static_cast<unsigned long long>(reads), reads > 0 ? " (SE PAGINO)" : "");
+	if (uint64_t used = 0, budget = 0; VramMiB(&used, &budget))
+		std::printf("[vram] used %llu / budget %llu MiB\n", static_cast<unsigned long long>(used), static_cast<unsigned long long>(budget));
+	std::fflush(stdout);
+}
+#endif
+
+// The memory lines' thread: started at the first presented frame, every 10 s.
+inline void StartMemoryThread() {
+#if defined(_WIN32)
+	static std::atomic<bool> started {false};
+	if (!On() || started.exchange(true)) return;
+	std::thread([] {
+		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+		for (;;) {
+			SampleMemory();
+			std::this_thread::sleep_for(std::chrono::seconds(10));
+		}
+	}).detach();
+#endif
+}
+
+// Each presented frame (present thread): the [fps] line once a second.
+inline void Presented() {
+	if (!On()) return;
+	using Clock = std::chrono::steady_clock;
+	static Clock::time_point last {}, second {};
+	static uint32_t          frames = 0, over17 = 0, over25 = 0;
+	static double            sum_ms = 0.0, max_ms = 0.0;
+	const auto               now    = Clock::now();
+	if (last == Clock::time_point {}) {
+		last = second = now;
+		StartMemoryThread();
+		return;
+	}
+	const double ms = std::chrono::duration<double, std::milli>(now - last).count();
+	last            = now;
+	frames++;
+	sum_ms += ms;
+	max_ms = std::max(max_ms, ms);
+	if (ms > 17.0) over17++;
+	if (ms > 25.0) over25++;
+	if (now - second >= std::chrono::seconds(1)) {
+		std::printf("[fps] %u frames: mean %.1f ms, max %.1f, over 17 ms: %u, over 25 ms: %u\n", frames, sum_ms / frames, max_ms,
+		            over17, over25);
+		std::fflush(stdout);
+		second = now;
+		frames = over17 = over25 = 0;
+		sum_ms = max_ms = 0.0;
+	}
+}
+
+} // namespace Port::Metricas
