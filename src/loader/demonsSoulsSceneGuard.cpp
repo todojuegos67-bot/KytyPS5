@@ -1,3 +1,4 @@
+// Guarda de la lista del motor (eboot+0xd8c1ed) y KYTY_DS_HAVOK_GUARD traídas de todojuegos67-bot/kytyps5 (GPL-2).
 // Demon's Souls' scene nodes keep their children in an eastl::vector (node + 0x30); three traversals of that tree
 // read node + 0x98 / + 0xa0 first and crashed on a null child in job workers while areas streamed in (01.007.000
 // eboot+0x8daff8 10-03 and 10-05, eboot+0xb9d1e1 10-05, eboot+0xc5cabf 10-06; the 10-06 parent held three null
@@ -45,6 +46,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <optional>
@@ -186,9 +188,26 @@ std::vector<ChildLoop> FindChildLoops(const Program& program) {
 	return loops;
 }
 
+// An intrusive list unlink in a job worker's loop (01.005.000 eboot+0xd8c1ed, crashed twice in a row on 10-10 at
+// +0xd8c1f5 with rcx = rdx = 0): each object of a list takes its first entry out, `entry->prev->next = entry->next;
+// if (entry->next) entry->next->prev = entry->prev`. The entry's prev was null (an entry already taken out, both of
+// its links cleared, still the object's first): with a null prev only the write through it is skipped (there is no
+// previous entry to update) and the loop goes on as the guest wrote it.
+//   mov rdx, [rax+0x50]; mov rcx, [rax+0x58]; mov [rcx+0x50], rdx; mov rax, [rax+0x50]; test rax, rax; je; mov [rax+0x58], rcx
+constexpr const char* UnlinkCode = "48 8b 50 50 48 8b 48 58 48 89 51 50 48 8b 40 50 48 85 c0 74 ?? 48 89 48 58";
+constexpr uint32_t    UnlinkMoved = 8; // mov rcx, [rax+0x58]; mov [rcx+0x50], rdx
+
 uint64_t              g_base = 0;
 std::atomic<uint32_t> g_skips {0};
 std::atomic<uint32_t> g_child_skips {0};
+std::atomic<uint32_t> g_unlink_skips {0};
+
+void KYTY_SYSV_ABI SkippedUnlink(uint64_t offset, uint64_t entry, uint64_t object) {
+	if (g_unlink_skips.fetch_add(1, std::memory_order_relaxed) >= 32) return;
+	std::printf("Demon's Souls scene guard: an entry with a null prev unlinked at eboot+0x%llx (entry 0x%llx, object 0x%llx)\n",
+	            static_cast<unsigned long long>(offset), static_cast<unsigned long long>(entry),
+	            static_cast<unsigned long long>(object));
+}
 std::atomic<uint32_t> g_job_skips {0};
 
 // What leaves the null children is not known. The first null seen starts one dump (SCENE-NULL lines): every thread's
@@ -340,13 +359,23 @@ void Install(Program* program) {
 	}
 	const auto loops = FindChildLoops(*program);
 	if (loops.empty()) std::printf("Demon's Souls scene guard: no children loop of a known build found; retaining their guest code\n");
+	// The list unlink: its mov rcx, [rax+0x58] (4 bytes in).
+	uint64_t unlink = 0;
+	if (const auto found = GuestCode::FindUnique(*program, GuestCode::Pattern(UnlinkCode))) unlink = *found + 4;
 	std::vector<uint64_t> dispatches;
 	for (const auto at: GuestCode::Find(*program, GuestCode::Pattern(Dispatch), 4))
 		if (std::memcmp(reinterpret_cast<const void*>(at), Prologue.data(), Prologue.size()) == 0) dispatches.push_back(at);
 	if (dispatches.empty()) std::printf("Demon's Souls scene guard: no event dispatch of a known build found; retaining their guest code\n");
-	// The physics job step: its object's load and its way out.
-	uint64_t job_load = 0, job_exit = 0;
-	if (const auto at = GuestCode::FindUnique(*program, GuestCode::Pattern(JobStep))) {
+	// The physics job step: its object's load and its way out (upstream chenxiao07 b5c30f37; KYTY_DS_HAVOK_GUARD=0: off,
+	// the guest code as it was).
+	uint64_t   job_load = 0, job_exit = 0;
+	const bool job_on   = [] {
+		const char* value = std::getenv("KYTY_DS_HAVOK_GUARD");
+		const bool  on    = value == nullptr || value[0] != '0';
+		if (!on) std::printf("Demon's Souls scene guard: the physics job step's guard off (KYTY_DS_HAVOK_GUARD=0)\n");
+		return on;
+	}();
+	if (const auto at = job_on ? GuestCode::FindUnique(*program, GuestCode::Pattern(JobStep)) : std::nullopt) {
 		const GuestCode::Pattern test(JobStepTest), way_out(JobStepExit);
 		const uint64_t           end = program->base_vaddr + program->mapped_size;
 		for (uint64_t i = 0; i < 0x100 && *at + i + test.Size() <= end; i++) {
@@ -363,8 +392,8 @@ void Install(Program* program) {
 			break;
 		}
 	}
-	if (job_load == 0) std::printf("Demon's Souls scene guard: no physics job step of a known build found; retaining its guest code\n");
-	if (!traversals && loops.empty() && dispatches.empty() && job_load == 0) return;
+	if (job_on && job_load == 0) std::printf("Demon's Souls scene guard: no physics job step of a known build found; retaining its guest code\n");
+	if (!traversals && loops.empty() && unlink == 0 && dispatches.empty() && job_load == 0) return;
 	const auto requested = program->base_vaddr + CaveOffset;
 	const auto allocated = Libs::LibKernel::Memory::AllocateRuntimeMemory(
 	    requested, PageSize, Common::VirtualMemory::Mode::ExecuteReadWrite, "demons_souls_scene_guard", true);
@@ -465,6 +494,40 @@ void Install(Program* program) {
 		c.lea(rsp, ptr[rsp + 128]);
 		c.jmp(reinterpret_cast<const void*>(loop.increment));
 	}
+	// The unlink: prev loaded; a null prev skips the write through it, else the write; then back after both.
+	const uint8_t* unlink_stub = nullptr;
+	if (unlink != 0) {
+		Xbyak::Label null_prev;
+		c.align(16);
+		unlink_stub = c.getCurr();
+		c.mov(rcx, ptr[rax + 0x58]);
+		c.test(rcx, rcx); // (flags are dead here: the guest's next test sets them)
+		c.jz(null_prev);
+		c.mov(ptr[rcx + 0x50], rdx);
+		c.jmp(reinterpret_cast<const void*>(unlink + UnlinkMoved));
+		// Printed (registers, flags and FP state kept; below the red zone, on a realigned stack), then on.
+		c.L(null_prev);
+		c.lea(rsp, ptr[rsp - 128]);
+		c.pushfq();
+		for (const auto& reg: {rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11, rbx})
+			c.push(reg);
+		c.mov(rbx, rsp);
+		c.and_(rsp, -16);
+		c.sub(rsp, 512);
+		c.db(save_fp, sizeof(save_fp));
+		c.mov(rdi, unlink - program->base_vaddr);
+		c.mov(rsi, ptr[rbx + 72]); // the saved rax: the entry
+		c.mov(rdx, ptr[rbx]);      // the saved rbx: the object
+		c.mov(rax, reinterpret_cast<uint64_t>(&SkippedUnlink));
+		c.call(rax);
+		c.fxrstor64(ptr[rsp]);
+		c.mov(rsp, rbx);
+		for (const auto& reg: {rbx, r11, r10, r9, r8, rdi, rsi, rdx, rcx, rax})
+			c.pop(reg);
+		c.popfq();
+		c.lea(rsp, ptr[rsp + 128]);
+		c.jmp(reinterpret_cast<const void*>(unlink + UnlinkMoved));
+	}
 	// The physics job step: its object's load, and a job with no object printed, then out through the step's own way out,
 	// which reads only its frame (rbp, and r15: the stack guard's address). (The step's rsp is 16-byte aligned there.)
 	const uint8_t* job_stub = nullptr;
@@ -504,6 +567,7 @@ void Install(Program* program) {
 		patch(entries[i], stubs[i], 5);
 	for (size_t i = 0; i < loops.size(); i++)
 		patch(loops[i].load, loop_stubs[i], loops[i].moved);
+	if (unlink != 0) patch(unlink, unlink_stub, UnlinkMoved);
 	for (size_t i = 0; i < dispatches.size(); i++)
 		patch(dispatches[i], dispatch_stubs[i], 5);
 	if (job_load != 0) patch(job_load, job_stub, JobStepMoved);
@@ -519,6 +583,11 @@ void Install(Program* program) {
 	for (const auto& loop: loops)
 		std::printf("Demon's Souls scene guard: installed (the children loop at eboot+0x%llx skips a null child)\n",
 		            static_cast<unsigned long long>(loop.load - program->base_vaddr));
+	if (unlink != 0)
+		std::printf("Demon's Souls scene guard: installed (the list unlink at eboot+0x%llx skips a null prev)\n",
+		            static_cast<unsigned long long>(unlink - program->base_vaddr));
+	else
+		std::printf("Demon's Souls scene guard: no list unlink of a known build found; retaining its guest code\n");
 	for (const auto entry: dispatches)
 		std::printf("Demon's Souls scene guard: installed (the event dispatch at eboot+0x%llx skips a null object)\n",
 		            static_cast<unsigned long long>(entry - program->base_vaddr));
