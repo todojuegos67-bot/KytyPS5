@@ -42,6 +42,16 @@ void Present(uint64_t frame);
 [[nodiscard]] VkResult QueueSubmit(VkQueue queue, const VkSubmitInfo& info, PFN_vkQueueSubmit submit,
                                    PFN_vkQueueSubmit2 submit2);
 
+// (Traído de todojuegos67-bot/kytyps5, GPL-2) Our port's pacing at the controller read, fed by videoOut at each released
+// guest flip: `cap_ms` the frame's configured flip limit (0: none: a menu, movie, cinematic, unlocked frame), `pending`
+// the flips still queued behind it.
+//  KYTY_PAD_LATE_MS=L: the read waits until L ms before its frame's flip slot (under a 20-45 ms limit only).
+//  KYTY_FLIP_QUEUE_LIMIT=1 (KYTY_LOWLAT_PACE_BEFORE_INPUT not 0): the read waits until no older flip is queued (under a
+//  limit), before the sample, not after.
+//  KYTY_LATENCY=1: [lat] once a second, the first controller read of a frame -> the present of that frame.
+void OnFlipReleased(double cap_ms, int pending);
+[[nodiscard]] bool LatencyOn();
+
 } // namespace Libs::Graphics::AntiLag
 
 #endif // EMULATOR_SRC_LOCAL_ANTI_LAG_H_

@@ -20,6 +20,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/renderDoc.h"
+#include "local/anti-lag.h"
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
 #include "libs/errno.h"
@@ -1885,6 +1886,17 @@ bool FlipQueue::Flip(uint32_t micros, bool between_vblanks) {
 		EXIT("video-out flip queue changed while processing its front request\n");
 	}
 	m_requests.pop_front();
+	{
+		// (Traído de todojuegos67-bot/kytyps5, GPL-2) KYTY_PAD_LATE_MS / KYTY_FLIP_QUEUE_LIMIT (anti-lag.cpp): the configured
+		// limit of a game-view frame (never a movie, menu, cinematic or the title) and the flips still queued.
+		const bool   capped = r.frame != nullptr && Graphics::Presenter::IsSceneFrame(*r.frame) &&
+		                    Graphics::Presenter::FlipRateApplies(*r.frame) && !MoviePlaying() && !CinematicPlaying() &&
+		                    !CutsceneHeld() && PlayerInputSeen() && std::max(floor, r.cfg->flip_rate) > 0;
+		const double cap_ms = capped ? 1000.0 * static_cast<double>(std::max(floor, r.cfg->flip_rate) + 1) /
+		                                   std::max(Config::GetVblankFrequency(), 1u)
+		                             : 0.0;
+		Graphics::AntiLag::OnFlipReleased(cap_ms, static_cast<int>(m_requests.size() + m_cpu_requests.size()));
+	}
 
 	if (r.cfg->opened && !r.cfg->closing && r.cfg->generation == r.generation) {
 		const uint64_t now = Common::Timer::QueryPerformanceCounter();
