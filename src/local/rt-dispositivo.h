@@ -3,7 +3,7 @@
 // se crea exactamente igual que antes.
 #pragma once
 #include <vector>
-#include <vulkan/vulkan.hpp>
+#include "graphics/host_gpu/vulkanCommon.h" // (17/12) despachador dinamico (VULKAN_HPP_DISPATCH_LOADER_DYNAMIC) antes de vulkan.hpp
 
 namespace RtDispositivo {
 // KYTY_HWRT=1 (leido una vez).

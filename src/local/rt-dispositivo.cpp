@@ -56,7 +56,8 @@ void* EncadenarFeatures(vk::PhysicalDevice fisico, const std::vector<const char*
 	as.pNext = &rq;
 	vk::PhysicalDeviceFeatures2 f {};
 	f.pNext = &as;
-	fisico.getFeatures2(&f);
+	// (17/12) Por el despachador dinamico, como anti-lag.cpp: el simbolo estatico no existe al enlazar (lld-link).
+	VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceFeatures2(static_cast<VkPhysicalDevice>(fisico), reinterpret_cast<VkPhysicalDeviceFeatures2*>(&f));
 	if (!as.accelerationStructure || !rq.rayQuery) {
 		g_motivo = !as.accelerationStructure ? "sin feature accelerationStructure" : "sin feature rayQuery";
 		return next;
