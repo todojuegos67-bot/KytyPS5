@@ -26,6 +26,12 @@
 
 namespace Port {
 
+// (17/12) 3D = salida / ratio, nunca por debajo de 1080 lineas si la salida es de 1080 o mas (el camino PS5 Pro del juego
+// sale negro por debajo: 1440 / 1.5 = 960).
+static long Ds3d(int out_h, double ratio) {
+	const long r = std::lround(out_h / ratio);
+	return out_h >= 1080 && r < 1080 ? 1080 : r;
+}
 // Launcher-souls.ps1 $resModes (the deployed launcher's list, labels as there).
 const ResMode kResModes[] = {
     // (10-27) Launcher-souls.ps1 $resModes: its labels; DLSS Calidad 1.333 (10-21: DLSS goes out at 4K inside, the game's
@@ -33,7 +39,7 @@ const ResMode kResModes[] = {
     {"nativo", "1440p nativo", 1440, ""},
     {"dlss-dlaa", "DLSS DLAA", 1.0, "dlss"},
     {"dlss-ucalidad", "DLSS U.calidad", 1.3, "dlss"},
-    {"dlss-calidad", "DLSS Calidad", 1.333, "dlss"},
+    {"dlss-calidad", "DLSS Calidad", 1.5, "dlss"}, // (17/12, el usuario: 4K con DLSS Calidad = 1440p interno; nunca menos de 1080 lineas, Ds3d)
     {"dlss-equilibrado", "DLSS Equilib.", 1.72, "dlss"},
     {"dlss-rendimiento", "DLSS Rendim.", 2.0, "dlss"},
     {"dlss-urendimiento", "DLSS U.rendim.", 3.0, "dlss"}, // (10-28) 2160 / 3 = 720; below 4K BuildLaunch snaps it to 720
@@ -1017,7 +1023,7 @@ void ResetGameSettings(Settings* s) {
 double LauncherRatio(const std::string& upscaler, double ratio, int out_h, bool nvidia) {
 	if (upscaler != "dlss" || !nvidia || ratio <= 0 || out_h <= 0) return ratio;
 	const int  least = out_h < 2160 ? 360 : 720;
-	const int  in_h  = static_cast<int>(std::lround(out_h / ratio));
+	const int  in_h  = static_cast<int>(Ds3d(out_h, ratio));
 	const int  half  = (out_h + 1) / 2;
 	const int  third = static_cast<int>(std::lround(out_h / 3.0));
 	const bool ok    = (in_h >= half && in_h <= out_h && in_h >= least) || (in_h == third && in_h >= least);
@@ -1466,9 +1472,9 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 			ratio               = LauncherRatio(upscaler, std::max(1.0, asked), res_out_h, pc.nvidia);
 			if (ratio != std::max(1.0, asked))
 				std::printf("[modo-ps5] lanzador: 3D %.0f fuera del rango de %s a salida %d -> la mas cercana que admite: %ld\n", want3d, upscaler.c_str(), res_out_h,
-				            std::lround(res_out_h / ratio));
+				            Ds3d(res_out_h, ratio));
 		}
-		const int r3 = upscaler.empty() || ratio <= 0 ? fixed_3d : static_cast<int>(std::lround(res_out_h / ratio));
+		const int r3 = upscaler.empty() || ratio <= 0 ? fixed_3d : static_cast<int>(Ds3d(res_out_h, ratio));
 		plan.notes.emplace_back("modo grafico " + s.ps5_mode + ": 3D fija " + std::to_string(s.render3d) +
 		                        (fixed_limited ? " limitada a la salida " + std::to_string(fixed_3d) : std::string()) + " de " +
 		                        std::to_string(res_out_h) + (upscaler.empty() ? ", TAA del juego" : ", reescalador " + upscaler));
@@ -1855,7 +1861,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// least 1080), so log 20261217-033648-538 said "3D 1662" ([modo-arranque]) while the game rendered 1920x1080 (its line
 	// 150, DLSS 1920x1080 -> 3840x2160 at 535) and F8 showed 1080. The 3D of the chosen quality now really applied.
 	if (demons && !upscaler.empty() && ratio > 0 && res_out_h > 0 && !env.Has("KYTY_RENDER_HEIGHT"))
-		env.Set("KYTY_RENDER_HEIGHT", std::to_string(static_cast<int>(std::lround(res_out_h / ratio))));
+		env.Set("KYTY_RENDER_HEIGHT", std::to_string(static_cast<int>(Ds3d(res_out_h, ratio))));
 	// (ds-pc-port12, res-1029) Without an upscaler the 3D is the output (native; the game's rows at their height, never above it).
 	// (reescalado-vivo) Demon's Souls: the game's PS5 Pro path installed even with no upscaler (the family this PC has:
 	// DLSS on NVIDIA, FSR 3.1 elsewhere), its TAA from the first frame (KYTY_UPSCALER_INICIO=nativo,
@@ -1920,7 +1926,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		env.Set("KYTY_DS_FORCE_MODE", "performance");
 		cine4k = out_h >= 2160;
 		// (12-10 b) Una linea con todo lo que sale de verdad: modo, 3D, salida del reescalador, modo del juego y pantalla.
-		const int r3d_log = fixed_3d > 0 ? (upscaler.empty() || ratio <= 0 ? fixed_3d : static_cast<int>(std::lround(res_out_h / ratio)))
+		const int r3d_log = fixed_3d > 0 ? (upscaler.empty() || ratio <= 0 ? fixed_3d : static_cast<int>(Ds3d(res_out_h, ratio)))
 		                                 : (upscaler.empty() ? res_out_h : static_cast<int>(std::lround(res_out_h / std::max(1.0, ratio))));
 		if (SoulsOwnResolution(s.souls_mode))
 			std::printf("[modo-souls] arranque: modo Souls %s | salida (reescalador y pantalla pedida) %d; el swapchain real: linea [swapchain-real] | 3D %d (%s) | resolucion elegida %s\n",
