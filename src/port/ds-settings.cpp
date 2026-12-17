@@ -124,14 +124,11 @@ const int    kCornerShadowCount = 3;
 const Choice kTextureSharpness[] = {{"0", "Texturas: normales"}, {"1", "Texturas: nitidas"}, {"2", "Texturas: extra nitidas"}};
 const int    kTextureSharpnessCount = 3;
 const Choice kAntiLagAmd[] = {{"amd2", "Anti-Lag 2 (AMD)"}, {"normal", "Anti-Lag"}, {"ultra", "Anti-Lag Ultra"}, {"no", "Anti-Lag: no"}};
-const int    kAntiLagAmdCount = 4; // (17/12) + Warp: la camara instantanea (KYTY_KBM_WARP) con la FG de AMD
+const int    kAntiLagAmdCount = 4;
 const Choice kAntiLagOther[] = {{"no", "Anti-Lag: no"}, {"normal", "Anti-Lag"}, {"ultra", "Anti-Lag Ultra"}};
 const int    kAntiLagOtherCount = 3;
 const Choice kAntiLagDlssg[] = {{"reflex", "Reflex (NVIDIA)"}, {"normal", "Anti-Lag"}, {"ultra", "Anti-Lag Ultra"}};
 const int    kAntiLagDlssgCount = 3;
-// (17/12) Modos Souls fijos (30x2/40x2/45x2): siempre Ultra, con o sin Warp.
-const Choice kAntiLagFijo[] = {{"ultra", "Anti-Lag Ultra"}};
-const int    kAntiLagFijoCount = 1; // (17/12) + Warp retirado: no leia raton/mando (giro 0) e imagen rara/parpadeos
 const Choice kReflexOwn[] = {{"off", "Reflex: Off"}, {"on", "Reflex: On"}, {"boost", "Reflex: Boost"}};
 const int    kReflexOwnCount = 3;
 const Choice kRtReflLevels[] = {{"0", "No"}, {"1", "Bajo"}, {"2", "Medio"}, {"3", "Alto"}, {"4", "Ultra"}, {"5", "Extremo"},
@@ -544,8 +541,7 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	boo("rend_shaders_lane_local", s->perf_lane_wide);
 	str("reflejos_rt", s->rt_ss_refl);
 	str("path_tracing", s->path_tracing); // (pt1)
-	// (fork-weave-rt3) Reflejos RT traídos al fork weave (rt-reflections.cpp): el Híbrido (6) vuelve a ser el suyo (Alto + el
-	// relleno por TLAS de hwrt-scene, KYTY_RT_REFLECTIONS_HYBRID); antes (rtback) pasaba a Alto.
+	if (s->rt_ss_refl == "6") s->rt_ss_refl = "3"; // (rtback, as 9589439) Hibrido gone: its screen-space part, Alto
 	str("nitidez_reflejos_rt", s->rt_refl_sharp);
 	str("ondas_agua_reflejos", s->rt_refl_waves);
 	str("luz_rt_pantalla", s->rt_ssgi);
@@ -829,7 +825,7 @@ std::string SettingsText(const Settings& s) {
 	  << "ajustes_juego=" << s.game_settings << "\n"
 	  << "; Forzar la velocidad de cámara del juego (0 = la del menu del juego; 5-15 también cambia la del mando)\n"
 	  << "raton_velocidad_camara_forzada=" << s.kbm_camera << "\n"
-	  << "; Cámara instantanea (warp): la imagen gira con el ratón o el mando antes de que el juego dibuje (también con frame generation)\n"
+	  << "; Cámara instantanea (frame warp): la imagen gira con el ratón antes de que el juego dibuje\n"
 	  << "raton_camara_instantanea=" << b(s.kbm_warp) << "\n"
 	  << "; 1: el próximo arranque calibra la cámara del ratón (kbm_curve.txt) y vuelve a 0\n"
 	  << "raton_calibrar=" << b(s.kbm_calibrate) << "\n\n"
@@ -1526,11 +1522,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// Anti-Lag (10-24): with the AMD frame generation, AMD's Anti-Lag 2 on an AMD card (default) or ours (2 frames queued, Ultra 1);
 	// the fixed Souls modes always ours in Ultra. With NVIDIA's frame generation, Reflex (default) or ours with Reflex off.
 	std::string al = s.antilag_mode.empty() || s.antilag_mode == "auto" ? (pc.amd ? "amd2" : "normal") : s.antilag_mode;
-	// (17/12, el usuario) "Anti-Lag Ultra + Warp": el Anti-Lag Ultra nuestro y la camara instantanea, solo con la FG de AMD.
-	const bool warp_al = false; // (17/12) warp retirado
-	if (al == "ultra-warp") al = "ultra";
-	if (fixed_fg && !warp_al) al = "ultra";
-	if (fixed_fg && warp_al) al = "ultra";
+	if (fixed_fg) al = "ultra";
 	const bool amd_al = pc.amd && amd_fg && al == "amd2" && !fixed_fg;
 	const bool own_al = (al == "normal" || al == "ultra") && amd_fg;
 	const bool dg_own = dlss_fg && (s.antilag_dlssg == "normal" || s.antilag_dlssg == "ultra");
@@ -2508,8 +2500,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	if (s.kbm && s.kbm_sens_x > 0 && s.kbm_sens_x != 1.0f) env.Set("KYTY_CAM1_SENS_X", Num(s.kbm_sens_x));
 	if (s.kbm && s.kbm_sens_y > 0 && s.kbm_sens_y != 1.0f) env.Set("KYTY_CAM1_SENS_Y", Num(s.kbm_sens_y));
 	// (10-28) The launcher's: Camara instantanea, Calibrar camara (once) and the mouse's camera speed (a game convar).
-	// (fork-weave-warp) Con mando tambien: ya no depende de teclado y raton.
-	env.Set("KYTY_KBM_WARP", ""); // (17/12) warp retirado hasta arreglarlo // (17/12) solo por "Anti-Lag Ultra + Warp" (FG AMD); la fila suelta se quito
+	env.Set("KYTY_KBM_WARP", s.kbm && s.kbm_warp ? "1" : "");
 	env.Set("KYTY_KBM_CALIBRATE", s.kbm_calibrate ? "1" : "");
 	if (s.kbm_calibrate) env.Set("KYTY_KBM", "1");
 	// (step5) The mouse no longer changes the pad: cp11_Setting_CameraSpeed overrode the game's own camera speed option

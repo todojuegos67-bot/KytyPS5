@@ -3834,13 +3834,9 @@ void Draw(float width, float height) {
 					if (fg.rfind("amd", 0) == 0) {
 						std::string al = s.antilag_mode == "auto" || s.antilag_mode.empty() ? (g_rt.pc.amd ? "amd2" : "normal") : s.antilag_mode;
 						std::string ultra = "ultra";
-						if (fixed) ultra = s.antilag_mode == "ultra-warp" ? "ultra-warp" : "ultra";
-						if (fixed && ChoiceRow("Anti-Lag", true, kAntiLagFijo, kAntiLagFijoCount, ultra,
-						                       "Modos Souls fijos: Anti-Lag Ultra siempre. + Warp: la cámara responde a los FPS que ves (ratón y mando). Reiniciar."))
-							s.antilag_mode = ultra;
 						ImGui::BeginDisabled(fixed);
-						if (!fixed && ChoiceRow("Anti-Lag", true, g_rt.pc.amd ? kAntiLagAmd : kAntiLagOther, g_rt.pc.amd ? kAntiLagAmdCount : kAntiLagOtherCount,
-						              al,
+						if (ChoiceRow("Anti-Lag", true, g_rt.pc.amd ? kAntiLagAmd : kAntiLagOther, g_rt.pc.amd ? kAntiLagAmdCount : kAntiLagOtherCount,
+						              fixed ? ultra : al,
 						              "Con la frame generation de AMD. Anti-Lag 2 (AMD): el de serie de las gráficas AMD. Anti-Lag: el nuestro, como mucho 2 frames en cola antes de leer el mando. Ultra: 1 (aun menos retraso). En los modos Souls ligero, equilibrado y low profile va siempre el nuestro en Ultra."))
 							s.antilag_mode = al;
 						ImGui::EndDisabled();
@@ -3916,7 +3912,8 @@ void Draw(float width, float height) {
 					              "Luz volumétrica por rayos: rayos de sol que entran por ventanas y puertas, y halo de luz en la niebla alrededor de antorchas. Solo con DLSS, XeSS o FSR. Bajo ~0,4 ms, Medio ~0,8 ms, Alto ~1,2 ms. Ultra: volumen a media resolución (rayos más definidos), más muestras y la niebla del propio juego más densa y más dirigida hacia la luz (~+1 ms). Apagarla es inmediato."))
 						live_changed = true;
 					ChoiceRow("Partículas volumétricas", s.motes != l.motes, kMotesLevels, kMotesLevelCount, s.motes, "Motas de polvo en suspensión iluminadas por los rayos de sol y el halo de antorchas y lámparas (la luz volumétrica); flotan despacio y quedan fijas en el mundo. Sutil / Media / Densa: cuántas. Solo con DLSS, XeSS o FSR. ~0,2-0,5 ms."); // (motes-1031)
-					// (fork-weave-rt3) Reflejos RT, su nitidez y las ondas del agua: traídos de kyty-base-multihilo, activos.
+					ImGui::TextColored(kWarn, "%s", I18n::T("No disponible en esta versión (render del fork)."));
+					ImGui::BeginDisabled(true);
 					if (ChoiceRow("Reflejos RT", changed_not_live(l.rt_ss_refl != s.rt_ss_refl, 1),
 					              kRtReflLevels, kRtReflLevelCount, s.rt_ss_refl,
 					              "Reflejos trazados por rayos guiados por los del propio juego: solo donde el juego refleja y con su intensidad, más nítidos (agua como espejo). Donde el rayo no encuentra nada queda el reflejo del juego. Solo con DLSS, XeSS o FSR. Bajo ~0,6 ms, Medio ~1 ms, Alto ~2 ms, Ultra ~3 ms (rayos a resolución completa y más fuertes). Híbrido: Alto + rayos por hardware (RT real) solo donde el rayo de pantalla no encuentra nada. Necesita GPU con RT. Beta. Apagarlo es inmediato."))
@@ -3926,9 +3923,9 @@ void Draw(float width, float height) {
 					          "Más nitidez en los reflejos RT (superficies y agua). Normal: como ahora. Alta: rayos a resolución completa en Bajo/Medio, menos desenfoque y menos mezcla con frames anteriores (~+0,3-0,8 ms). Máxima: además sin tablero de ajedrez, el desenfoque mínimo y el historial más corto; los espejos conservan el detalle, puede verse algo más de ruido (~+0,6-1,5 ms).");
 					ChoiceRow("Ondas del agua en reflejos", s.rt_refl_waves != l.rt_refl_waves, kRtReflWaves, kRtReflWavesCount, s.rt_refl_waves,
 					          "Cuánto mueven las ondas del agua el rayo del reflejo (el agua se ve igual). Como ahora: sin cambios. Suaves: 40 % de la ondulación, reflejos más limpios. Espejo: el agua refleja como un espejo plano. Sin coste.");
+					// (rtq2) The old ray-tracing rows are retired (Reflejos RT, Nitidez, Ondas, Luz RT, Luz volumetrica, Particulas
+					// volumetricas, Reflejos estables; forced off in ds-settings.cpp). Only Suelo estable and Reflejos RT nuevos.
 					// (ds-pc-port9 / ds-pc-port10) No Luz de antorchas RT or Destellos de lente in the port (the old screen-space "Path tracing" is gone; pt1 adds the hardware one above).
-					ImGui::TextColored(kWarn, "%s", I18n::T("No disponible en esta versión (render del fork)."));
-					ImGui::BeginDisabled(true);
 					ChoiceRow("Humo y partículas", s.smoke != l.smoke, kSmokeLevels, kSmokeLevelCount, s.smoke,
 					          "Humo y partículas más realistas sobre las del propio juego: Suave = el humo, la niebla de partículas y las chispas ya no cortan en línea dura donde tocan suelo y paredes (se funden en ~35 cm). Solo con DLSS, XeSS o FSR. ~0,3 ms.");
 					// (ds-pc-port9) No Sombras RT in the port.
@@ -4092,9 +4089,8 @@ void Draw(float width, float height) {
 							s.kbm_camera = std::clamp(static_cast<int>(std::lround(cam)), 5, 15);
 						restart_note(s.kbm_camera != l.kbm_camera);
 					}
-					ImGui::EndDisabled(); // (fork-weave-warp: also with the pad, without keyboard and mouse)
-	// (17/12, el usuario) la camara instantanea va en Anti-Lag ("Anti-Lag Ultra + Warp", FG AMD): fila suelta quitada
-					ImGui::BeginDisabled(!s.kbm);
+					CheckRow("Cámara instantánea (frame warp)", s.kbm_warp != l.kbm_warp, s.kbm_warp,
+					         "La imagen gira con el ratón antes de que el juego dibuje el siguiente fotograma: la cámara responde al instante.");
 					{
 						std::string cal = s.kbm_calibrate ? "1" : "0";
 						static const Choice cal_items[] = {{"0", "No"}, {"1", "En el próximo inicio"}};
@@ -5256,7 +5252,7 @@ void LauncherRayTracing(Settings& s) {
 	     "Luz volumétrica por rayos: rayos de sol que entran por ventanas y puertas, y halo de luz en la niebla alrededor de antorchas. Solo con DLSS, XeSS o FSR. Bajo ~0,4 ms, Medio ~0,8 ms, Alto ~1,2 ms. Ultra: volumen a media resolución (rayos más definidos), más muestras y la niebla del propio juego más densa y más dirigida hacia la luz (~+1 ms).", fx, fw);
 	LRow("Partículas volum.", kMotesLevelCount, kMotesLevels, s.motes, [](const Choice& c) { return c.id; }, [](const Choice& c) { return c.label; },
 	     "Motas de polvo en suspensión iluminadas por los rayos de sol y el halo de antorchas y lámparas (la luz volumétrica); flotan despacio y quedan fijas en el mundo. Sutil / Media / Densa: cuántas. Solo con DLSS, XeSS o FSR. ~0,2-0,5 ms.", fx, fw); // (motes-1031)
-	// (fork-weave-rt3) Reflejos RT, su nitidez y las ondas del agua: traídos de kyty-base-multihilo, activos.
+	ImGui::BeginDisabled(true);
 	LRow("Reflejos RT", kRtReflLevelCount, kRtReflLevels, s.rt_ss_refl, [](const Choice& c) { return c.id; }, [](const Choice& c) { return c.label; },
 	     "Reflejos trazados por rayos guiados por los del propio juego: solo donde el juego refleja y con su intensidad, más nítidos (agua como espejo). Donde el rayo no encuentra nada queda el reflejo del juego. Solo con DLSS, XeSS o FSR. Bajo ~0,6 ms, Medio ~1 ms, Alto ~2 ms, Ultra ~3 ms (rayos a resolución completa y más fuertes). Híbrido: Alto + rayos por hardware (RT real) solo donde el rayo de pantalla no encuentra nada. Necesita GPU con RT. Beta.",
 	     fx, fw);
@@ -5265,8 +5261,8 @@ void LauncherRayTracing(Settings& s) {
 	     "Más nitidez en los reflejos RT (superficies y agua). Normal: como ahora. Alta: rayos a resolución completa en Bajo/Medio, menos desenfoque y menos mezcla con frames anteriores (~+0,3-0,8 ms). Máxima: además sin tablero de ajedrez, el desenfoque mínimo y el historial más corto; los espejos conservan el detalle, puede verse algo más de ruido (~+0,6-1,5 ms).", fx, fw);
 	LRow("Ondas agua reflejos", kRtReflWavesCount, kRtReflWaves, s.rt_refl_waves, [](const Choice& c) { return c.id; }, [](const Choice& c) { return c.label; },
 	     "Cuánto mueven las ondas del agua el rayo del reflejo (el agua se ve igual). Como ahora: sin cambios. Suaves: 40 % de la ondulación, reflejos más limpios. Espejo: el agua refleja como un espejo plano. Sin coste.", fx, fw);
+	// (rtq2) The old ray-tracing rows are retired (forced off in ds-settings.cpp): only Suelo estable and Reflejos RT nuevos.
 	// (ds-pc-port10) Luz de antorchas RT and Destellos de lente are gone from the port (always off).
-	ImGui::BeginDisabled(true);
 	LRow("Humo y partículas", kSmokeLevelCount, kSmokeLevels, s.smoke, [](const Choice& c) { return c.id; }, [](const Choice& c) { return c.label; },
 	     "Humo y partículas más realistas sobre las del propio juego: Suave = el humo, la niebla de partículas y las chispas ya no cortan en línea dura donde tocan suelo y paredes (se funden en ~35 cm). Solo con DLSS, XeSS o FSR. ~0,3 ms.",
 	     fx, fw);
@@ -5294,12 +5290,8 @@ void LauncherFrameGen(Settings& s) {
 	     fixed ? "Con este Modo Souls la frame generation es fija: AMD x2." : "AMD: todas las gráficas (también con reescalado DLSS). DLSS: NVIDIA RTX 40/50. FPS desbloqueados siempre.",
 	     12, 396, true);
 	if (fixed) {
-		ImGui::EndDisabled();
-		ultra = s.antilag_mode == "ultra-warp" ? "ultra-warp" : "ultra";
-		if (LChoice("Anti-Lag", kAntiLagFijo, kAntiLagFijoCount, ultra,
-		            "Modos Souls fijos: Anti-Lag Ultra siempre. + Warp: la cámara responde a los FPS que ves (ratón y mando).", 146, 260))
-			s.antilag_mode = ultra;
-		ImGui::BeginDisabled(fixed);
+		LChoice("Anti-Lag", g_rt.pc.amd ? kAntiLagAmd : kAntiLagOther, g_rt.pc.amd ? kAntiLagAmdCount : kAntiLagOtherCount, ultra,
+		        "En los modos Souls ligero, equilibrado y low profile va siempre el nuestro en Ultra.", 146, 260);
 	} else if (s.framegen.rfind("dlss", 0) == 0) {
 		LChoice("Anti-Lag", kAntiLagDlssg, kAntiLagDlssgCount, s.antilag_dlssg,
 		        "Con la frame generation de NVIDIA (DLSS-G). Reflex: el de NVIDIA (recomendado). Anti-Lag / Ultra: el nuestro con Reflex apagado, para comparar cual va mejor.",
@@ -5514,9 +5506,8 @@ void LauncherControls(Settings& s) {
 		            "La velocidad máxima de giro de la cámara del juego con teclado y ratón. 10 = el máximo del menú del juego. 11-15 (extra, experimental): más rápido que el menú; si la cámara hace cosas raras, vuelve a 10. Con el ratón en modo directo (por defecto, KYTY_KBM_DIRECT) ya no limita al ratón: el ratón gira la cámara exactamente su ángulo, sin tope; solo afecta al stick.",
 		            12, 190))
 			s.kbm_camera = std::clamp(static_cast<int>(std::lround(cam)), 5, 15);
-		ImGui::EndDisabled(); // (fork-weave-warp: also with the pad, without keyboard and mouse)
-	// (17/12, el usuario) la camara instantanea va en Anti-Lag ("Anti-Lag Ultra + Warp", FG AMD): fila suelta quitada
-		ImGui::BeginDisabled(!s.kbm);
+		LCheck(y + U(20), "Cámara instantánea", s.kbm_warp,
+		       "Cámara instantánea (frame warp): la imagen gira con el ratón antes de que el juego dibuje el siguiente fotograma: la cámara responde al instante.", 216);
 		RowEnd(y, 58);
 	}
 	{
@@ -9029,7 +9020,7 @@ void Sample(LogState& L,
 		std::ifstream in(std::filesystem::u8path(log_env), std::ios::binary);
 		in.seekg(0, std::ios::end);
 		len  = static_cast<uint64_t>(in.tellg());
-		take = std::min<uint64_t>(len, 524288); // (17/12) 512 KiB: con mucho texto en el log (Table:, audio) 64 KiB a veces no llegaba a la ultima linea [fps] y el F8 se quedaba sin FPS
+		take = std::min<uint64_t>(len, 65536);
 		text.resize(take);
 		in.seekg(static_cast<std::streamoff>(len - take));
 		in.read(text.data(), static_cast<std::streamsize>(take));
@@ -9270,16 +9261,8 @@ void Sample(LogState& L,
 		const int    mult = f.fg_mult > 0 ? f.fg_mult : (f.fg_real > 0 && f.fg_shown > 0 ? static_cast<int>(std::lround(f.fg_shown / f.fg_real)) : 0);
 		// (17/12, el usuario) Con FG: a la izquierda los reales en verde ("FPS 40 reales x2") y a la derecha los totales.
 		const bool fg_tot = shown > 0 && fg_on && f.fg_shown > 0 && mult > 1;
-		std::string t  = shown > 0 ? (fg_tot ? Fmt(I18n::T("FPS %.0f reales x%d"), real, mult) : Fmt("FPS %.0f", real)) : std::string();
-		std::string tt = fg_tot ? Fmt(I18n::T("%.0f total"), f.fg_shown) : std::string();
-		// (17/12, el usuario: los FPS desaparecen y aparecen) Si una lectura no encuentra el dato, se mantiene el ultimo
-		// bueno hasta 4 s (antes el panel parpadeaba entre el valor y nada).
-		static auto last_ok = std::chrono::steady_clock::time_point {}, last_tot = std::chrono::steady_clock::time_point {};
-		const auto  now     = std::chrono::steady_clock::now();
-		if (!t.empty()) g_fps_text = t, last_ok = now;
-		else if (now - last_ok > std::chrono::seconds(4)) g_fps_text.clear();
-		if (!tt.empty()) g_fps_total = tt, last_tot = now;
-		else if (now - last_tot > std::chrono::seconds(4) || !fg_on) g_fps_total.clear();
+		g_fps_text  = shown > 0 ? (fg_tot ? Fmt(I18n::T("FPS %.0f reales x%d"), real, mult) : Fmt("FPS %.0f", real)) : std::string();
+		g_fps_total = fg_tot ? Fmt(I18n::T("%.0f total"), f.fg_shown) : std::string();
 	}
 	g_fps_color = !g_fps_total.empty() ? kGreen : (fg_on ? (fg_nv ? kGreen : kRed) : kWhite);
 	g_ft = std::move(ft), g_ft_max = std::move(ftm);
@@ -9635,9 +9618,7 @@ bool DrawKbm(float width, float height, float unit) {
 	ImGui::SliderFloat(I18n::T("Antizona muerta"), &g_edit.kbm_antidz, 0.0f, 0.5f, "%.2f");
 	ImGui::SetNextItemWidth(520 * unit);
 	ImGui::SliderInt(I18n::T("Velocidad de cámara (ratón)"), &g_edit.kbm_camera, 5, 15);
-	ImGui::EndDisabled(); // (fork-weave-warp: also with the pad)
-	// (17/12, el usuario) la camara instantanea va en Anti-Lag ("Anti-Lag Ultra + Warp", FG AMD): fila suelta quitada
-	ImGui::BeginDisabled(!g_edit.kbm);
+	ImGui::Checkbox(I18n::T("Cámara instantánea (frame warp)"), &g_edit.kbm_warp);
 	if (g_mouse != nullptr) {
 		const float h = 230 * unit, w = h * g_mouse_w / std::max(1, g_mouse_h);
 		const ImVec2 at = {ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - w - 24 * unit, ImGui::GetWindowPos().y + 8 * unit};

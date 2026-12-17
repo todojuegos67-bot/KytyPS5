@@ -42,13 +42,6 @@ void DirectSetDegPerCount(float deg); // degrees per mouse count (deg per count 
 // still pending); false while the direct camera does not take the mouse.
 int64_t DirectTurnedMark();
 bool    DirectWarpYawDeg(int64_t shown_mark, double* yaw);
-// (fork-weave-warp) KYTY_KBM_WARP with the pad. HookNs: the free camera's last game frame (steady clock ns; 0: none),
-// taken at a guest flip. WarpNotePad: the host pad's right stick after its dead zone (-1..1, + right / down), from the
-// window's events. PadWarpDeg: the turn the game's camera makes with the pad after the frame of `frame_hook_ns` until
-// `now_ns` (its input x its full-stick rate x the time, scaled by the stick now; the mouse's signs); false: none.
-int64_t HookNs();
-void    WarpNotePad(float x, float y);
-bool    PadWarpDeg(int64_t frame_hook_ns, int64_t now_ns, double* yaw, double* pitch);
 // (mouse1) Native mouse camera (KYTY_DS_MOUSE_NATIVE=1 with KYTY_KBM=1; off by default: nothing below runs and the code
 // above is unchanged). The mouse's counts become the camera's own stick input, in angle units, where the game reads it
 // (ChrExFollowCam eboot+0x18bd93 and the aim camera eboot+0x1766f7): both axes turn by exactly counts x degrees per

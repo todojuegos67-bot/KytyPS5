@@ -3823,9 +3823,6 @@ bool RenderExecutor::NativeXprEmit(CommandBuffer& buffer, NativeXprRecord& recor
 	}
 	if (FrameGen::GbufWanted() && record.stage_count > 0 && record.stages[0].program != nullptr) // (fork-weave-efectos)
 		FrameGen::EfectosOnDraw(record.stages[0].program->shader_hash, record.stages[0].flattened);
-	// (fork-weave-rt2) KYTY_HWRT: la camara de la escena (solo el hilo de GPU; apagado: Active() es false).
-	if (HwScene::Active() && Role() == 0 && Spec::Current() == nullptr && record.stage_count > 0 && record.stages[0].program != nullptr)
-		HwScene::NoteCamera(record.stages[0].program->shader_hash, record.stages[0].flattened);
 	return true;
 }
 

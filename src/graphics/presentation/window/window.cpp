@@ -33,7 +33,6 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "loader/demonsSoulsWarp.h"
-#include "loader/demonsSoulsCamera.h" // (fork-weave-warp)
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/presenter.h"
@@ -107,24 +106,6 @@ static uint32_t ControllerButtonToPadButton(int button) {
 		case SDL_CONTROLLER_BUTTON_TOUCHPAD: return Controller::PAD_BUTTON_TOUCH_PAD;
 		default: return 0;
 	}
-}
-
-// (fork-weave-warp) KYTY_KBM_WARP: the right stick as the game gets it (after the dead zone), for the warp with the pad
-// (DemonsSoulsCamera::PadWarpDeg). Nothing without the warp.
-static void WarpNotePadStick(int x, int y) {
-	static const bool on = [] {
-		const char* v = std::getenv("KYTY_KBM_WARP");
-		return v != nullptr && std::string_view(v) == "1";
-	}();
-	if (!on) return;
-	Loader::DemonsSoulsCamera::WarpNotePad(static_cast<float>(x) / SDL_JOYSTICK_AXIS_MAX, static_cast<float>(y) / SDL_JOYSTICK_AXIS_MAX);
-}
-static void WarpNotePadAxis(int axis_id, int value) {
-	static int rx = 0, ry = 0; // (the event thread)
-	if (axis_id == SDL_CONTROLLER_AXIS_RIGHTX) rx = value;
-	else if (axis_id == SDL_CONTROLLER_AXIS_RIGHTY) ry = value;
-	else return;
-	WarpNotePadStick(rx, ry);
 }
 
 static Controller::Axis ControllerAxisFromSdl(int axis_id) {
@@ -276,7 +257,6 @@ static bool SetStickWithDeadZone(int id, int axis_id) {
 	};
 	Controller::SetAxis(id, ControllerAxisFromSdl(axis_x), ControllerAxisValueFromSdl(axis_x, value(x)));
 	Controller::SetAxis(id, ControllerAxisFromSdl(axis_y), ControllerAxisValueFromSdl(axis_y, value(y)));
-	if (!left) WarpNotePadStick(value(x), value(y)); // (fork-weave-warp)
 	// KYTY_PAD_LOG=1: each stick event, raw and what the game gets, at most 10 lines a second.
 	static const bool pad_log = [] {
 		const char* v = std::getenv("KYTY_PAD_LOG");
@@ -810,7 +790,6 @@ static void GameEventController([[maybe_unused]] const EventController& f) {
 		if (axis != Controller::Axis::AxisMax && !SetStickWithDeadZone(f.id, f.axis_id)) {
 			Controller::SetAxis(f.id, axis,
 			                    ControllerAxisValueFromSdl(f.axis_id, f.axis_value));
-			WarpNotePadAxis(f.axis_id, f.axis_value); // (fork-weave-warp)
 		}
 	}
 }
