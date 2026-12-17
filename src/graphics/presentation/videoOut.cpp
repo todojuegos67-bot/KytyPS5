@@ -722,6 +722,8 @@ bool IntroHidden() noexcept {
 	return g_intro_hidden.load(std::memory_order_relaxed);
 }
 static std::atomic<int64_t> g_cinematic_ns {0};
+static std::atomic<bool> g_opening_seen {false};
+bool OpeningCinematicSeen() noexcept { return g_opening_seen.load(std::memory_order_relaxed); }
 void NoteCinematic(const char* name) noexcept {
 	// (picos3) The opening voidwalk skipped by the game patch (KYTY_SKIP_INTRO) does not play: it holds nothing.
 	// KYTY_VOIDWALK_HOLD=1: as before.
@@ -730,7 +732,11 @@ void NoteCinematic(const char* name) noexcept {
 		if (keep == nullptr || keep[0] != '1') return;
 	}
 	// (11-11, fork viejo) The intro's cinematic skip patch is only for the opening voidwalk: any other cinematic removes it.
-	if (name != nullptr && std::strstr(name, "voidwalk") == nullptr && Loader::DemonsSoulsSkipIntro::CinematicSkipArmed())
+	// (17/12, el usuario: "aun deja un video") El video del Palacio de Boletaria (scn020000) es tambien de la intro: no quita el
+	// salto, lo salta el parche. Log 17:24: el salto se quitaba antes y scn020000_boletarianpalaceintro se veia entero.
+	const bool opening = name != nullptr && (std::strstr(name, "voidwalk") != nullptr || std::strstr(name, "scn020000") != nullptr);
+	if (opening) g_opening_seen.store(true, std::memory_order_relaxed);
+	if (name != nullptr && !opening && Loader::DemonsSoulsSkipIntro::CinematicSkipArmed())
 		Loader::DemonsSoulsSkipIntro::Disarm("another cinematic started (only the opening one is skipped)");
 	const auto now  = std::chrono::steady_clock::now().time_since_epoch().count();
 	const auto last = g_cinematic_ns.exchange(now, std::memory_order_relaxed);

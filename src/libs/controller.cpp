@@ -391,7 +391,7 @@ static void pad_fill_data(PadData* data, const ControllerState& state, bool conn
 			const int64_t now = SteadyNanoseconds();
 			const int64_t up  = now - start;
 			if (Loader::DemonsSoulsSkipIntro::CinematicSkipArmed()) {
-				if (cine_seen != 0 && now - cine_seen > 6000000000LL)
+				if (cine_seen != 0 && now - cine_seen > 6000000000LL && Libs::VideoOut::OpeningCinematicSeen()) // (17/12) no antes del video del Palacio
 					Loader::DemonsSoulsSkipIntro::Disarm("after the opening cinematic");
 				else if (up > 240000000000LL)
 					Loader::DemonsSoulsSkipIntro::Disarm("4 minutes after boot");
