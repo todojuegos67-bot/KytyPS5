@@ -2370,6 +2370,23 @@ void AfterPresent() {
 		return;
 	}
 	g_presented_frames.store(std::max(state.numFramesActuallyPresented, 1u), std::memory_order_relaxed);
+	{
+		// (fg-hud 17/12) F8/HUD: "real X fps, shown Y fps" y "xN" (ds-menu.cpp re_rs/re_x); sin esta linea el panel solo
+		// ensenaba los reales y parecia que la FG no daba fotogramas. Cada 150 presentaciones reales.
+		static auto     t0 = std::chrono::steady_clock::now();
+		static uint64_t p0 = presents;
+		if (presents - p0 >= 150) {
+			const auto   t1   = std::chrono::steady_clock::now();
+			const double secs = std::chrono::duration<double>(t1 - t0).count();
+			if (secs > 0.1) {
+				const double   real = static_cast<double>(presents - p0) / secs;
+				const unsigned mult = std::max(state.numFramesActuallyPresented, 1u);
+				std::printf("[dlssg] x%u real %.1f fps, shown %.1f fps\n", mult, real, real * mult);
+				std::fflush(stdout);
+			}
+			t0 = t1, p0 = presents;
+		}
+	}
 	// More generated frames asked for than the GPU makes (the launcher's 3x and up): as many as it makes.
 	if (state.numFramesToGenerateMax != 0 && static_cast<uint32_t>(g_generate) > state.numFramesToGenerateMax) {
 		LOGF("frame generation: %d generated frames asked for, the GPU makes up to %u\n", g_generate,
@@ -3692,6 +3709,11 @@ static void FsrCountPresents() {
 		            static_cast<unsigned long long>(d_gen), static_cast<unsigned long long>(shown_gen), shown_gen / secs,
 		            static_cast<unsigned long long>(d_ffx), d_ffx / secs,
 		            s.mode_on && shown_gen == 0 ? " | AVISO: FFX no presento ningun fotograma generado" : "");
+	}
+	// (fg-hud 17/12) F8/HUD: "xN ... real X fps, shown Y fps" (ds-menu.cpp re_rs/re_x), como el [fsr3] de nuestro port.
+	if (s.functions.pOutGetLastPresentCountFFXAPI != nullptr && d_ours > 0) {
+		const unsigned mult = s.mode_on && shown_gen > 0 ? static_cast<unsigned>(std::lround(static_cast<double>(d_ffx) / d_ours)) : 1u;
+		std::printf("[fsr3-mfg] x%u real %.1f fps, shown %.1f fps\n", std::max(mult, 1u), d_ours / secs, d_ffx / secs);
 	}
 	{
 		const uint64_t rg = g_fg_gap_rg_us.exchange(0), rgn = g_fg_gap_rg_n.exchange(0), rgmax = g_fg_gap_rg_max.exchange(0);
