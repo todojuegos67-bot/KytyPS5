@@ -2293,6 +2293,12 @@ int main(int argc, char* argv[]) {
 		menu_rt.is_game               = [](const std::string& p) { return IsGame(p); };
 		// (ds-pc-port8) The launcher's background: fondo-launcher.jpg (the key art with the logo), else the splash's.
 		if (fs::exists(root / L"fondo-launcher.jpg", ec)) menu_rt.image_path = Utf8((root / L"fondo-launcher.jpg").wstring());
+		// (17/12, el usuario: "que encienda siempre") El servidor online se enciende siempre al abrir el lanzador (si no
+		// esta ya en marcha) y queda puesto para arrancar con Windows.
+		std::thread([] {
+			if (!Port::Online::Autostart()) Port::Online::SetAutostart(true, Port::Online::kDefaultPort);
+			Port::Online::EnsureHost(Port::Online::kDefaultPort);
+		}).detach();
 		menu_rt.pick_folder           = [] { return PickFolder(); };
 		menu_rt.game_version          = [](const std::string& g, std::string* title, std::string* version) { // (version-juego)
 			const GameVersion v = ReadGameVersion(g);
