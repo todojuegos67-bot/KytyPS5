@@ -65,6 +65,11 @@ done
 n=$(grep -c -E 'WeaveNoteRegistration\((id, insert|image, (true|false))\);|m_weave_regs->NoteErase\(\);' src/graphics/host_gpu/renderer/cache/bufferCache.cpp src/graphics/host_gpu/renderer/cache/textureCache.cpp | awk -F: '{s+=$2} END {print s}')
 g=$(grep -c -E 'if \(m_weave_regs\) \[\[unlikely\]\] \{ // wolv-weave-b \(d\)' src/graphics/host_gpu/renderer/cache/bufferCache.cpp src/graphics/host_gpu/renderer/cache/textureCache.cpp | awk -F: '{s+=$2} END {print s}')
 [ "$n" = 4 ] && [ "$g" = 4 ] && echo "ok  4 ganchos de (d), todos tras if (m_weave_regs)" || { echo "ganchos de (d): $n llamadas, $g puertas"; fail=1; }
+# Riesgo de (b): SpliceSerial solo se mueve al empalmar (SubmitRecorded, SpliceApart: solo el weave); sin weave es 0 y
+# las comparaciones nuevas de la base de repeticion son siempre iguales.
+[ "$(grep -c 'm_splice_serial++;' src/graphics/host_gpu/renderer/commandScheduler.cpp)" = 2 ] && \
+  [ "$(git grep -n 'm_splice_serial' -- src | grep -v -E 'commandScheduler\.cpp:[0-9]+:\s+m_splice_serial\+\+;|commandScheduler\.h:[0-9]+:.*(m_splice_serial  = 0;|return m_splice_serial;)' | wc -l)" = 0 ] && \
+  echo "ok  m_splice_serial solo se mueve en los 2 empalmes" || { echo "m_splice_serial se mueve fuera de los empalmes"; fail=1; }
 # Protect con 4 argumentos (proteccion anterior): solo write-guard.h
 hits=$(git grep --untracked -n -E 'VirtualMemory::Protect\([^;]*,[^;]*,[^;]*,' -- 'src/*.cpp' 'src/*.h' 'src/*.inc' | grep -v -E "$WEAVE")
 [ -n "$hits" ] && { echo "ALCANZABLE SIN WEAVE: Protect(old)"; echo "$hits"; fail=1; } || echo "ok  Protect(..., old_mode): solo en el weave"

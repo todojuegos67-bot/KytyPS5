@@ -1643,6 +1643,7 @@ uint64_t CommandScheduler::SubmitRecorded(Recorder& recorder, size_t count) {
 	// (As a new buffer begins: nothing of this thread's bound state is assumed since.)
 	m_command_serial++;
 	m_compute_state_serial++;
+	m_splice_serial++;
 	m_spliced = true;
 	return m_master.CurrentTick();
 }
@@ -1684,6 +1685,7 @@ bool CommandScheduler::SpliceApart(const std::shared_ptr<LocalVulkanRecording::A
 	}
 	m_command_serial++; // (as a new buffer begins: nothing of this thread's bound state is assumed since)
 	m_compute_state_serial++;
+	m_splice_serial++;
 	m_spliced = true;
 	return true;
 }

@@ -544,6 +544,10 @@ private:
 		bool                     census_indexed = false; // inside an indexed multi-draw packet
 		bool                     census_valid   = false;
 		uint64_t                 census_tick    = 0;
+		// wolv-weave-b: CommandScheduler::SpliceSerial when the base (and its census) was taken: a splice since bound
+		// other state in the same command buffer and tick (always 0 without the weave).
+		uint64_t                 splice_serial  = 0;
+		uint64_t                 census_splice_serial = 0;
 		uint64_t                 census_commit_generation = 0;
 		std::vector<uint8_t>     census_ctx;
 		std::vector<uint8_t>     census_ucfg;

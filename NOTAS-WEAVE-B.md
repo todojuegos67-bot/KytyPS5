@@ -119,6 +119,18 @@ m_commit_mutex/m_lazy_commit; profiler.h sin TRACY_ENABLE): comparar SIEMPRE con
 - Pendiente para (f): speculation del fork llama StillResolved(Image&, ...) y RefreshAtCommit(Image&, ...): adaptar
   esas llamadas a (ImageId, WeaveSerial(id), epoca).
 
+## HECHO: riesgo de la pieza (b) (contadores de serie tras empalmar)
+- Tras SubmitRecorded/SpliceApart se suben CommandSerial y ComputeStateSerial. Caches de Wolverine que SI los usan:
+  m_draw_push (descriptors.cpp), DispatchDelta (renderCompute.cpp), DrawBindKey (renderDraw.cpp). La que NO: la base de
+  repeticion de RenderExecutor (m_replay: ReplayDraw, ReplayIndirect, CensusMultiDraw*), guardada por tick + command
+  buffer + render state + generacion de commit: tras un empalme en el mismo tick, con un BeginRendering del mismo render
+  state, una repeticion habria dado por ligado el pipeline/descriptores de la base cuando lo grabado ligo otros.
+- Arreglo: `CommandScheduler::SpliceSerial()` (m_splice_serial, solo se mueve en los 2 empalmes) guardado en la base
+  (splice_serial, census_splice_serial) y comparado en las 4 pruebas. Sin weave siempre 0: apagado = identico.
+  m_draw_census (descriptors.cpp) es solo estadistica (KYTY_RENDER_STATS): sin tocar. rtSnap (RT): sin tocar.
+- Simulacion `tools/weave-b/sim-empalme/run.sh`: 20 M eventos (draws, empalmes, render on/off, flushes), 2,5 M
+  repeticiones aceptadas, 0 con el pipeline equivocado; sin SpliceSerial (el fallo de antes): DIFERENCIAS (cazado).
+
 ## PENDIENTE (exacto, en orden)
 2. Scout + speculation: `src/graphics/guest_gpu/scout.{h,cpp}` (1062 l.) y `speculation.{h,cpp}` (3210 l.),
    `local/speculation-state.h`, `speculation-ram-gate.h`. Includes de scout.cpp: graphicsRun.h, pm4.h, pageManager.h,
@@ -182,8 +194,8 @@ Weave: UploadCpuFallback
   RegisteredSince*/RegistrationEpoch (log de registro de buferes) y WatchedRun/ReadGranules (vigilancia de lectura del
   PageManager) SON la comprobacion de confianza del weave. Con versiones vacias las parcelas se empalmarian sin
   comprobar = fallos graficos (leccion 1 y 2 del LEEME). Hay que implementarlas de verdad sobre Wolverine, una por una,
-  con su simulacion. Orden real: (a) HECHO; (b) HECHO; (c) PageManager: granulos de lectura y
-  WatchedRun; (d) BufferCache/TextureCache/Image: epocas y log de registro (paso 4 va ANTES del 2); (e) RenderContext
+  con su simulacion. Orden real: (a) HECHO; (b) HECHO; (c) HECHO (PageManager: granulos de lectura y
+  WatchedRun); (d) HECHO (BufferCache/TextureCache/Image: epocas y log de registro); (e) RenderContext
   executors por hilo; (f) scout+speculation; (g) pasos 5 y 6. frame-gen/async-upload/draw-state-observer: ver que usa
   speculation de cada uno y traer solo eso (frame-gen.cpp entero no; Wolverine tiene su frame gen y no se toca).
 Arnes de compilacion usado: /tmp/wb/syn.sh (no versionado): -I src -I src/local + 3rdparty + tracy + xxhash.h de /tmp/srt6inc.

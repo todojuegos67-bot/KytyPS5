@@ -4756,6 +4756,7 @@ void RenderExecutor::CaptureReplayBase(CommandBuffer& buffer, const DrawCallInfo
 	base.vs_shader_data = m_graphics_bindings.vertex[0].shader_data;
 	base.bound_data     = base.vs_shader_data;
 	base.tick           = m_context.GetCommandScheduler().CurrentTick();
+	base.splice_serial  = m_context.GetCommandScheduler().SpliceSerial();
 	base.buffer         = &buffer;
 	base.rendering      = buffer.CurrentRenderState();
 	base.commit_generation = m_last_commit.generation;
@@ -4803,12 +4804,14 @@ void RenderExecutor::CensusMultiDrawEnd(CommandBuffer& buffer) {
 	Common::LockGuard lock(m_context.GetMutex());
 	base.census_valid = base.active && base.valid && !base.indirect && base.buffer == &buffer &&
 	                    base.tick == m_context.GetCommandScheduler().CurrentTick() &&
+	                    base.splice_serial == m_context.GetCommandScheduler().SpliceSerial() &&
 	                    buffer.IsRendering() && buffer.CurrentRenderState() == base.rendering &&
 	                    m_last_commit.generation == base.commit_generation;
 	if (!base.census_valid) {
 		return;
 	}
 	base.census_tick              = base.tick;
+	base.census_splice_serial     = base.splice_serial;
 	base.census_commit_generation = m_last_commit.generation;
 	const auto& ctx  = buffer.GetRegisters();
 	const auto& ucfg = buffer.GetUserConfig();
@@ -4832,7 +4835,8 @@ void RenderExecutor::CensusMultiDrawFirst(CommandBuffer& buffer) {
 	}
 	base.census_valid = false;
 	Common::LockGuard lock(m_context.GetMutex());
-	if (m_context.GetCommandScheduler().CurrentTick() != base.census_tick || &buffer != base.buffer ||
+	if (m_context.GetCommandScheduler().CurrentTick() != base.census_tick ||
+	    m_context.GetCommandScheduler().SpliceSerial() != base.census_splice_serial || &buffer != base.buffer ||
 	    !buffer.IsRendering() || !(buffer.CurrentRenderState() == base.rendering) ||
 	    m_last_commit.generation != base.census_commit_generation) {
 		RenderStats::NoteMultiPacket(Note::FirstOtherCommit);
@@ -4930,7 +4934,7 @@ bool RenderExecutor::ReplayIndirectDraw(uint64_t submit_id, CommandBuffer& buffe
 		KYTY_PROFILER_BLOCK("Renderer mutex wait");
 		return Common::LockGuard(m_context.GetMutex());
 	}();
-	if (scheduler.CurrentTick() != base.tick || &buffer != base.buffer ||
+	if (scheduler.CurrentTick() != base.tick || scheduler.SpliceSerial() != base.splice_serial || &buffer != base.buffer ||
 	    !buffer.IsRendering() || !(buffer.CurrentRenderState() == base.rendering) || buffer.HasPendingPopsWrites()) {
 		return fail(RenderStats::IndirectReplayNote::CommandChanged);
 	}
@@ -4973,7 +4977,7 @@ bool RenderExecutor::ReplayIndirectDraw(uint64_t submit_id, CommandBuffer& buffe
 			return fail(RenderStats::IndirectReplayNote::ContextChanged);
 		}
 	}
-	if (scheduler.CurrentTick() != base.tick || &buffer != base.buffer ||
+	if (scheduler.CurrentTick() != base.tick || scheduler.SpliceSerial() != base.splice_serial || &buffer != base.buffer ||
 	    !buffer.IsRendering() || !(buffer.CurrentRenderState() == base.rendering)) {
 		return fail(RenderStats::IndirectReplayNote::CommandChanged);
 	}
@@ -5076,8 +5080,8 @@ bool RenderExecutor::ReplayMultiDraw(uint64_t submit_id, CommandBuffer& buffer,
 		RenderStats::NoteReplay(RenderStats::ReplayNote::Empty);
 		return true;
 	}
-	if (scheduler.CurrentTick() != base.tick || &buffer != base.buffer || !buffer.IsRendering() ||
-	    !(buffer.CurrentRenderState() == base.rendering) ||
+	if (scheduler.CurrentTick() != base.tick || scheduler.SpliceSerial() != base.splice_serial || &buffer != base.buffer ||
+	    !buffer.IsRendering() || !(buffer.CurrentRenderState() == base.rendering) ||
 	    buffer.HasPendingPopsWrites()) {
 		RenderStats::NoteReplay(RenderStats::ReplayNote::CommandChanged);
 		base.valid = false;

@@ -212,6 +212,10 @@ public:
 	// v445d: one per command buffer begun (BeginCommand), whatever ended the one before. The
 	// producer's name for "the command buffer being recorded": with the recording thread the
 	// VkCommandBuffer itself is only known on that thread. A new one has nothing bound.
+	// wolv-weave-b (riesgo de la pieza b): moves at each splice of recorded work into the open command buffer
+	// (SubmitRecorded, SpliceApart): what the spliced calls bound is not what a GPU-thread cache keyed by the tick and the
+	// command buffer remembers (RenderExecutor's replay base). Always 0 without the weave (only the splices move it).
+	[[nodiscard]] uint64_t SpliceSerial() const noexcept { return m_splice_serial; }
 	[[nodiscard]] uint64_t CommandSerial() const noexcept {
 		if (const auto* recorder = ThreadRecorder(); recorder != nullptr) [[unlikely]] return recorder->command_serial;
 		return m_command_serial;
@@ -317,6 +321,7 @@ private:
 	static inline thread_local Recorder* t_thread_recorder = nullptr;
 	uint64_t                             m_recorders_made = 0;
 	bool                                 m_spliced        = false; // SubmitRecorded put segments in the open buffer
+	uint64_t                             m_splice_serial  = 0;     // SpliceSerial()
 	std::atomic<uint64_t>        m_vk_submitted_tick {0};
 	BeforeSubmitFn               m_before_submit      = nullptr;
 	void*                        m_before_submit_user = nullptr;
