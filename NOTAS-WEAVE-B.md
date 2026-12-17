@@ -434,7 +434,23 @@ drawPrep, shaders, pipelineCache, bufferCache, textureCache):
 ## PENDIENTE EXACTO del camino 2 (en orden; cada uno con simulacion, errores metidos, TSan, syntax-only, apagado)
 (2d) HECHO (arriba).
 (2e) HECHO (abajo, "HECHO: pieza (2e)").
-(2f) [SIGUIENTE] Draw del worker: RenderExecutor::WeaveDraw(parcela, draw) = DrawIndex/DrawAuto -> PrepareDrawRenderState ->
+(2f) [SIGUIENTE] PLAN EXACTO (medido 17/12 tras 2e, sin codigo aun):
+     1. Rechazo por excepcion, como RecorderRefusal: `Weave::Refused{motivo}` lanzado en la ENTRADA de cada busqueda de
+        cache cuando `Weave::OffGpuThread()` (ObtainBuffer -> ObtainBufferNoCreate, FindImage -> FindImageNoCreate,
+        FindRenderTarget/FindDepthTarget, TryGetGraphicsPipeline -> weave_lookup, GetGraphicsPrograms -> NoCreate con el
+        WeaveProgram::Worker del hilo). Motivo: los 31 llamadores (renderDraw 1301/1305/1431/1480/1734/1892/2485/2927/
+        2949/3153/4954; descriptors 387/1006/1182/1329/1336/5592...) desreferencian el resultado: devolver "nulo" rompe;
+        la excepcion corta el draw y el worker desconfia la parcela entera (el executor del worker se olvida al empezar
+        la siguiente: WeaveForgetCarried). En Linux: -fexceptions en renderDraw.cpp, descriptors.cpp, drawPrep.cpp,
+        bufferCache.cpp, textureCache.cpp, pipelineCache.cpp (CMakeLists.txt l.435-439, como weave.cpp/commandScheduler).
+     2. El cuerpo del worker (Bodies::make) necesita recorrer los paquetes PM4 de la parcela (parcel.commands entre first
+        y end) con un CommandProcessor PROPIO restaurado de parcel.start (CopyStateFrom de (a)): los manejadores de
+        pm4Handlers NO estan en el inventario de 2e (hay que inventariarlos igual: python3 -I tools/weave-b/inventario-draw/
+        inventario.py con raices en los manejadores de registros y draws) antes de llamarlos desde un worker.
+     3. Por draw: DrawScope -> try { DrawIndex/DrawAuto del executor del worker } catch (Refused/RecorderRefusal) ->
+        Weave::TakeDistrust() -> si hay motivo, parcela desconfiada (Result.spoiled) y se deja; Recorder del worker
+        (b) alrededor de la parcela; al acabar, Done.
+     Detalle anterior: Draw del worker: RenderExecutor::WeaveDraw(parcela, draw) = DrawIndex/DrawAuto -> PrepareDrawRenderState ->
      ExecutePreparedDraw con las busquedas sin crear: TryGetGraphicsPipeline(weave_lookup) (2a), FindImageNoCreate (2b),
      ObtainBufferNoCreate (2c), GetGraphicsProgramsNoCreate (2d, Worker propio por hilo; BeginParcel al empezar).
      Sitios (renderDraw.cpp, lineas de antes de 2d, buscar por nombre): ObtainBuffer 2927/2949, FindBuffer 2955/3522/
