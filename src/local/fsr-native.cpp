@@ -3,6 +3,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "local/fsr4-linux.h"
 #include "local/live-switch.h"
+#include "local/xess-sr.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2): XeSS y el reescalador en vivo
 
 #include <cfloat>
 #include <chrono>
@@ -72,6 +73,11 @@ bool UpscalerRequested() {
 		const char* value = std::getenv("KYTY_UPSCALER");
 		return value != nullptr && std::string_view(value) == "fsr";
 	}();
+	// (Traído de todojuegos67-bot/kytyps5, reescalado-vivo) The upscaler that runs now (FrameGen::CurrentUpscaler, the
+	// game's menu can change it): XeSS, FSR 3.1 and FSR 4 come through here; DLSS too when it is not on this device.
+	const int kind = FrameGen::CurrentUpscaler();
+	if (kind >= 2) return true;
+	if (kind == 1) return g_instead_of_dlss.load(std::memory_order_relaxed);
 	return requested || g_instead_of_dlss.load(std::memory_order_relaxed);
 #else
 	return false;
@@ -498,9 +504,31 @@ Interpolator& TheInterpolator() {
 bool Upscale(GraphicContext& graphics, vk::CommandBuffer command, const FrameGen::UpscaleInputs& inputs) {
 	// AMD's runtime where there is one (Windows, FSR SDK 2: FSR 4 on the Radeon cards AMD lists for it; Linux: AMD's DLLs
 	// through ffx-vk-linux with KYTY_FSR4=1, fsr4-linux.h), else built in.
-	return UpscalerRequested() && (FrameGen::UpscaleWithAmdRuntime(graphics, command, inputs) ||
-	                               Fsr4Linux::Upscale(graphics, command, inputs) ||
-	                               TheUpscaler().Record(graphics, command, inputs));
+	if (!UpscalerRequested()) return false;
+	// (Traído de todojuegos67-bot/kytyps5) The upscaler chosen (KYTY_UPSCALER or the game's menu live): XeSS (Intel's
+	// libxess.dll, any GPU), FSR 4 (AMD's runtime: FSR 4 on the Radeons AMD lists, its FSR 3.1 elsewhere), FSR 3.1 (built
+	// in). A switch starts the new one's history again. Any that cannot run: FSR 3.1 built in.
+	const int  kind     = FrameGen::UpscalerKind();
+	const bool switched = FrameGen::TakeUpscalerSwitch();
+	FrameGen::UpscaleInputs local;
+	const FrameGen::UpscaleInputs* use = &inputs;
+	if (switched && !inputs.reset) {
+		local       = inputs;
+		local.reset = true;
+		use         = &local;
+	}
+	if (kind == 2) {
+		if (Xess::UpscaleInputs(static_cast<VkCommandBuffer>(command), *use, switched)) return true;
+		static std::atomic<bool> told {false};
+		if (!told.exchange(true)) {
+			std::printf("XeSS: no disponible (libxess.dll junto al exe, o la grafica/driver): FSR 3.1 en su lugar\n");
+			std::fflush(stdout);
+		}
+		return TheUpscaler().Record(graphics, command, *use);
+	}
+	if (kind == 3) return TheUpscaler().Record(graphics, command, *use);
+	return FrameGen::UpscaleWithAmdRuntime(graphics, command, *use) || Fsr4Linux::Upscale(graphics, command, *use) ||
+	       TheUpscaler().Record(graphics, command, *use);
 }
 
 bool Interpolate(GraphicContext& graphics, vk::CommandBuffer command, const InterpolationInputs& inputs,

@@ -30,6 +30,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "local/anti-lag.h"
+#include "local/xess-sr.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2)
 #include "local/live-switch.h"
 #include "local/weave.h"
 #include "local/fsr4-linux.h"
@@ -1501,6 +1502,7 @@ static vk::Device VulkanCreateDevice(vk::PhysicalDevice physical_device, const V
 
 	VkPhysicalDeviceAntiLagFeaturesAMD anti_lag {};
 	AntiLag::ChainFeature(physical_device, device_extensions, create_info, anti_lag);
+	create_info.pNext = Libs::Graphics::Xess::ChainDeviceFeatures(device_extensions, const_cast<void*>(create_info.pNext)); // (Traído de kytyps5: XeSS)
 	// (Frame generation's device creation reserves host address space below 1 TiB: the range kept free for it, issue #45.)
 	LibKernel::Memory::ReleaseFrameGenAddressHole();
 	auto result = physical_device.createDevice(&create_info, nullptr, &device);
@@ -2036,6 +2038,10 @@ void WindowContext::CreateVulkan() {
 		// Linux DLSS (KYTY_UPSCALER=dlss): the device extensions NVIDIA's NGX needs.
 		FrameGen::AddDeviceExtensions(graphic_ctx.instance, graphic_ctx.physical_device, available_extensions,
 		                              device_extensions);
+		// (Traído de todojuegos67-bot/kytyps5 GPL-2) Intel XeSS (KYTY_UPSCALER=xess, or every upscaler ready live): the
+		// device extensions libxess.dll asks for, when it is next to the exe.
+		Libs::Graphics::Xess::AddDeviceExtensions(graphic_ctx.instance, graphic_ctx.physical_device, available_extensions,
+		                                          device_extensions);
 	}
 
 	VulkanInitSubgroupSizeControl(graphic_ctx.physical_device, graphic_ctx);
@@ -2061,6 +2067,7 @@ void WindowContext::CreateVulkan() {
 	}
 	VULKAN_HPP_DEFAULT_DISPATCHER.init(graphic_ctx.device);
 	AntiLag::OnDevice(graphic_ctx.device);
+	Libs::Graphics::Xess::OnDevice(graphic_ctx.instance, graphic_ctx.physical_device, graphic_ctx.device); // (Traído de kytyps5: XeSS)
 	FrameGen::BypassCommandHooks(graphic_ctx.device);
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
 	LocalVulkanRecording::Install();

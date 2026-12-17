@@ -475,6 +475,7 @@ list(APPEND kyty_emulator_src
 	"${KYTY_SOURCE_DIR}/local/anti-lag.cpp"
 	"${KYTY_SOURCE_DIR}/local/fsr-native.h"
 	"${KYTY_SOURCE_DIR}/local/fsr-native.cpp"
+	"${KYTY_SOURCE_DIR}/local/xess-sr.cpp" # Traído de todojuegos67-bot/kytyps5 (GPL-2): XeSS
 	"${KYTY_SOURCE_DIR}/local/fsr4-linux.h"
 	"${KYTY_SOURCE_DIR}/local/fsr4-linux.cpp"
 	"${KYTY_SOURCE_DIR}/local/perf-overlay.h"
@@ -1061,6 +1062,20 @@ if (WIN32)
 		             INCLUDE_DIRECTORIES "${KYTY_STREAMLINE_SDK}/include")
 		set_property(SOURCE "${KYTY_SOURCE_DIR}/local/frame-gen.cpp" APPEND PROPERTY
 		             COMPILE_DEFINITIONS KYTY_FRAMEGEN_STREAMLINE=1)
+		message(STATUS "Streamline (DLSS, DLSS-G): ${KYTY_STREAMLINE_SDK}")
+	else()
+		# (Traído de todojuegos67-bot/kytyps5) Said loudly: without it the exe has no DLSS ("this build has no Streamline").
+		message(WARNING "Streamline: no ${KYTY_STREAMLINE_SDK}/include/sl.h: this build has NO DLSS nor DLSS-G")
+	endif()
+	# (Traído de todojuegos67-bot/kytyps5 GPL-2) Intel XeSS super resolution (src/local/xess-sr.cpp): the XeSS SDK's
+	# headers under _Build/deps/xess (build-port-windows.cmd fetches them); libxess.dll is loaded at run time.
+	set(KYTY_XESS_SDK "${CMAKE_CURRENT_SOURCE_DIR}/_Build/deps/xess" CACHE PATH "Intel XeSS SDK (inc/xess/xess_vk.h)")
+	if (EXISTS "${KYTY_XESS_SDK}/inc/xess/xess_vk.h")
+		set_property(SOURCE "${KYTY_SOURCE_DIR}/local/xess-sr.cpp" APPEND PROPERTY INCLUDE_DIRECTORIES "${KYTY_XESS_SDK}/inc")
+		set_property(SOURCE "${KYTY_SOURCE_DIR}/local/xess-sr.cpp" APPEND PROPERTY COMPILE_DEFINITIONS KYTY_XESS=1)
+		message(STATUS "XeSS SDK: ${KYTY_XESS_SDK}")
+	else()
+		message(WARNING "XeSS: no ${KYTY_XESS_SDK}/inc/xess/xess_vk.h: this build has no XeSS")
 	endif()
 	# AMD's FSR runtime (KYTY_FRAMEGEN_BACKEND=fsr, and KYTY_UPSCALER=fsr with FSR SDK 2's): AMD FSR SDK 2.4's API
 	# headers (Kits/FidelityFX/api, framegeneration and upscalers include folders, MIT) when unpacked under

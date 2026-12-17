@@ -6,15 +6,7 @@
 #include <string>
 #include <atomic>
 
-namespace Libs::Graphics::FrameGen {
-static std::atomic<bool> g_fg_user_off {false};
-bool DlssLiveRenderSize(double, uint32_t*, uint32_t*, uint32_t, uint32_t) { return false; }
-int  UpscalerKind() { return 0; }
-void SetUpscalerLive(int) {}
-void SetDlssPresetLive(const char*) {}
-void SetFrameGenUserOff(bool off) { g_fg_user_off.store(off, std::memory_order_relaxed); }
-bool FrameGenUserOff() { return g_fg_user_off.load(std::memory_order_relaxed); }
-} // namespace Libs::Graphics::FrameGen
+// (Libs::Graphics::FrameGen: ya reales en src/local/frame-gen.cpp, el reescalador y la FG nuestros en vivo.)
 
 // Libs::Network::Online: ya es el nuestro (libs/network.cpp traído de todojuegos67-bot/kytyps5).
 

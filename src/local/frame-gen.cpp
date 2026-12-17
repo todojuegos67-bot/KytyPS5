@@ -6,6 +6,7 @@
 #include "graphics/guest_gpu/pm4.h"
 #include "live-counters.h"
 #include "local-platform.h"
+#include "port-live.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2): el multiplicador de la FG en vivo
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "loader/demonsSoulsHdOutput.h"
@@ -123,7 +124,17 @@ bool     g_ready       = false; // Streamline loaded and the feature available
 bool     g_fsr_native  = false; // Linux KYTY_FRAMEGEN_BACKEND=fsr: FSR 3 built in (fsr-native.h), shown by the presenter
 bool     g_upscale     = false; // KYTY_UPSCALER=dlss: DLSS super resolution asked for (Streamline loaded for it)
 bool     g_upscale_ready = false; // ... and available on the device
-Camera   g_camera;              // Kyty.Gpu: the current guest frame
+// Traído de todojuegos67-bot/kytyps5 (GPL-2), reescalado-vivo: el reescalador que corre (0 ninguno, 1 DLSS, 2 XeSS,
+// 3 FSR 3.1, 4 FSR 4), el que pide el menu del juego (lo toma el hilo de render en su siguiente reescalado: -1 nada
+// pedido), el cambio de preset de DLSS, la FG apagada por el jugador y la salida de DLSS (para DlssLiveRenderSize).
+std::atomic<int>      g_sr_kind {0};
+std::atomic<int>      g_sr_kind_next {-1};
+std::atomic<bool>     g_sr_switched {false};   // a change of upscaler: the next upscale starts its history again
+std::atomic<uint32_t> g_dlss_preset_gen {0};
+std::atomic<bool>     g_fg_user_off {false};
+std::atomic<uint64_t> g_dlss_live_output {0};  // width << 32 | height of DLSS's last output
+std::string           g_streamline_state = "no pedido"; // for the start line ([reescalador-arranque])
+Camera   g_camera;             // Kyty.Gpu: the current guest frame
 Sources  g_sources;             // Kyty.Gpu: the current guest frame
 uint64_t g_guest_frame = 0;     // Kyty.Gpu
 std::atomic<bool> g_scene {false}; // the current guest frame ran the TAA pass
@@ -1598,11 +1609,17 @@ void BypassCommandHooks(vk::Device device) {
 #endif
 }
 
-void Initialize() {
+static void InitializeImpl() {
 	const char* value = std::getenv("KYTY_FRAMEGEN");
 	g_generate        = value != nullptr ? std::clamp(std::atoi(value), 0, 5) : 0;
 	const char* upscaler = std::getenv("KYTY_UPSCALER");
-	g_upscale            = upscaler != nullptr && std::string_view(upscaler) == "dlss";
+	// (Traído de todojuegos67-bot/kytyps5, reescalado-vivo) The upscaler chosen: KYTY_UPSCALER=dlss|xess|fsr|fsr4.
+	// KYTY_UPSCALER_DLSS_LIVE=1 (the port on NVIDIA): Streamline loaded with another upscaler too, so the game's menu can
+	// switch to DLSS while playing.
+	const std::string_view kind = upscaler != nullptr ? std::string_view(upscaler) : std::string_view();
+	g_sr_kind.store(kind == "dlss" ? 1 : kind == "xess" ? 2 : kind == "fsr" ? 3 : kind == "fsr4" ? 4 : 0, std::memory_order_relaxed);
+	const char* dlss_live = std::getenv("KYTY_UPSCALER_DLSS_LIVE");
+	g_upscale             = kind == "dlss" || (!kind.empty() && dlss_live != nullptr && dlss_live[0] == '1');
 	// Linux: KYTY_FRAMEGEN_BACKEND=fsr is FSR 3 frame interpolation built in (fsr-native.h, KYTY_FRAMEGEN implied), shown by
 	// the presenter as NGX's DLSS-G frames are; no NVIDIA runtime. DLSS super resolution may still load the bridge.
 	if (FsrNative::InterpolationRequested()) {
@@ -1660,6 +1677,7 @@ void Initialize() {
 		}
 	} off;
 #ifdef KYTY_FRAMEGEN_STREAMLINE
+	g_streamline_state = "NO cargado (ver las lineas 'Frame generation:' de arriba)";
 	// NVIDIA's Streamline runtime, which no release ships (the user's own copy: the Streamline SDK's bin\x64):
 	// KYTY_STREAMLINE_DIR (the launcher's "Streamline..." folder, run-windows -StreamlineDir), else a "streamline"
 	// folder next to the emulator, else the SDK unpacked beside the build (_Build\deps\streamline\sdk). A folder
@@ -1685,6 +1703,7 @@ void Initialize() {
 	if (dir.empty()) {
 		LOGF("frame generation: no sl.interposer.dll (KYTY_STREAMLINE_DIR or a streamline folder next to the emulator)\n");
 		std::printf("Frame generation: NVIDIA's Streamline runtime was not found (choose its folder in the launcher)\n");
+		g_streamline_state = "NO cargado: falta sl.interposer.dll (carpeta streamline junto al exe)";
 		return;
 	}
 	const auto interposer = dir / "sl.interposer.dll";
@@ -1692,6 +1711,7 @@ void Initialize() {
 	if (!LocalPlatform::IsNvidiaSigned(interposer.wstring())) {
 		LOGF("frame generation: %s is not signed by NVIDIA: not loaded\n", interposer.string().c_str());
 		std::printf("Frame generation: %s is not signed by NVIDIA, not loaded\n", interposer.string().c_str());
+		g_streamline_state = "NO cargado: sl.interposer.dll sin firma de NVIDIA";
 		return;
 	}
 	if (std::getenv("KYTY_FRAMEGEN_VERBOSE") != nullptr) {
@@ -1763,6 +1783,7 @@ void Initialize() {
 	_putenv_s("SDL_VULKAN_LIBRARY", interposer.string().c_str());
 	LOGF("frame generation: Streamline loaded from %s, %d generated frame(s), DLSS super resolution %s\n",
 	     dir.string().c_str(), g_generate, g_upscale ? "asked for" : "off");
+	g_streamline_state = "cargado (" + dir.string() + ")";
 	off.done = true;
 #elif defined(KYTY_FRAMEGEN_NGX)
 	// (DLSS super resolution, frame generation, or both: the bridge either way. NGX makes the frames, the presenter
@@ -1772,7 +1793,27 @@ void Initialize() {
 #else
 	LOGF("frame generation: this build has no Streamline support\n");
 	std::printf("DLSS: this build has no Streamline support\n");
+	g_streamline_state = "NO: esta compilacion no tiene Streamline";
 #endif
+}
+
+// (Traído de todojuegos67-bot/kytyps5 GPL-2) One line at start: the upscaler chosen, whether Streamline loaded, the frame
+// generation and its kind.
+void Initialize() {
+	InitializeImpl();
+	static const char* const names[] = {"ninguno (TAA del juego)", "DLSS", "XeSS", "FSR 3.1", "FSR 4"};
+	const int   kind = std::clamp(g_sr_kind.load(std::memory_order_relaxed), 0, 4);
+	const char* preset = std::getenv("KYTY_DLSS_PRESET");
+	std::string fg = "apagada";
+	if (g_generate > 0) {
+		if (g_fsr || g_fsr_native) fg = "AMD FSR x2";
+		else fg = "DLSS-G x" + std::to_string(g_generate + 1);
+	}
+	std::printf("[reescalador-arranque] reescalador: %s%s%s | Streamline: %s | DLSS en vivo: %s | frame generation: %s\n", names[kind],
+	            kind == 1 ? ", preset " : "", kind == 1 ? (preset != nullptr && *preset != '\0' ? preset : "auto") : "",
+	            g_streamline_state.c_str(), g_upscale ? "si" : "no", fg.c_str());
+	std::fflush(stdout);
+	LOGF("[reescalador-arranque] reescalador %s, Streamline %s, FG %s\n", names[kind], g_streamline_state.c_str(), fg.c_str());
 }
 
 void AddInstanceExtensions(const std::vector<vk::ExtensionProperties>& available, std::vector<const char*>& extensions) {
@@ -1933,14 +1974,21 @@ void BeforePresent(const FrameInputs* inputs, vk::Extent2D backbuffer, vk::Rect2
 	const bool               usable = inputs != nullptr && inputs->valid;
 	g_run_with    = usable ? g_run_with + 1 : 0;
 	g_run_without = usable ? 0 : g_run_without + 1;
-	const bool mode_on = g_mode_on ? g_run_without < TurnOffAfter : g_run_with >= TurnOnAfter;
+	// (Traído de todojuegos67-bot/kytyps5, reescalado-vivo 3) off while the player turned it off in the game's menu
+	// (SetFrameGenUserOff); the multiplier the menu chose (PortLive::fg_generate, at most the launched one).
+	const bool mode_on = !g_fg_user_off.load(std::memory_order_relaxed) &&
+	                     (g_mode_on ? g_run_without < TurnOffAfter : g_run_with >= TurnOnAfter);
+	const int  live_gen = PortLive::fg_generate.load(std::memory_order_relaxed);
+	const int  gen_now  = live_gen > 0 ? std::min(live_gen, g_generate) : g_generate;
+	static int options_gen = 0;
 	// DLSS-G options: on while frames carry inputs; sizes are hints for its allocations.
-	if (!g_options_set || g_options_format != format || mode_on != g_mode_on ||
+	if (!g_options_set || g_options_format != format || mode_on != g_mode_on || gen_now != options_gen ||
 	    (usable && (g_options_backbuffer != backbuffer || g_options_render != inputs->render_extent))) {
 		sl::DLSSGOptions options {};
 		options.mode                = mode_on ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
 		options.flags               = sl::DLSSGFlags::eRetainResourcesWhenOff;
-		options.numFramesToGenerate = static_cast<uint32_t>(g_generate);
+		options.numFramesToGenerate = static_cast<uint32_t>(gen_now);
+		options_gen                 = gen_now;
 		options.numBackBuffers      = image_count;
 		options.colorWidth          = backbuffer.width;
 		options.colorHeight         = backbuffer.height;
@@ -1963,6 +2011,7 @@ void BeforePresent(const FrameInputs* inputs, vk::Extent2D backbuffer, vk::Rect2
 		g_options_format     = format;
 		if (mode_on != g_mode_on) {
 			if (mode_on) std::printf("Frame generation: DLSS-G on\n");
+			else if (g_fg_user_off.load(std::memory_order_relaxed)) std::printf("Frame generation: DLSS-G off (menu del juego)\n");
 			else std::printf("Frame generation: DLSS-G off: %u frames without inputs (%s)\n", TurnOffAfter, MissingInputs());
 			std::fflush(stdout);
 			g_mode_on = mode_on;
@@ -2440,15 +2489,105 @@ bool UpscaleWithAmdRuntime(GraphicContext& graphics, vk::CommandBuffer command, 
 #endif
 }
 
+// (Traído de todojuegos67-bot/kytyps5 GPL-2, reescalado-vivo) The upscaler the game's menu asked for, taken here (the
+// render thread's upscale: renderSuperResolution.cpp asks FsrNative::UpscalerRequested and UpscalerReady per upscale).
+int CurrentUpscaler() {
+	if (const int next = g_sr_kind_next.exchange(-1, std::memory_order_relaxed); next >= 0) {
+		const int was = g_sr_kind.exchange(next, std::memory_order_relaxed);
+		if (was != next) {
+			g_sr_switched.store(true, std::memory_order_relaxed);
+			std::printf("[reescalado-vivo] reescalador %d -> %d (historial reiniciado)\n", was, next);
+			std::fflush(stdout);
+		}
+	}
+	return g_sr_kind.load(std::memory_order_relaxed);
+}
+
+bool TakeUpscalerSwitch() {
+	return g_sr_switched.exchange(false, std::memory_order_relaxed);
+}
+
+int UpscalerKind() {
+	return g_sr_kind.load(std::memory_order_relaxed);
+}
+
+void SetUpscalerLive(int kind) {
+	if (kind == 1 && !g_upscale_ready) {
+		std::printf("[reescalado-vivo] DLSS no disponible en esta partida (Streamline: %s): reescalador sin cambiar\n",
+		            g_streamline_state.c_str());
+		std::fflush(stdout);
+		return;
+	}
+	if (kind >= 1 && kind <= 4) g_sr_kind_next.store(kind, std::memory_order_relaxed);
+}
+
+// The letter goes in KYTY_DLSS_PRESET (read where DLSS's options are set); the generation makes the next upscale set
+// them again.
+void SetDlssPresetLive(const char* preset) {
+	const bool auto_pick = preset == nullptr || *preset == '\0' || std::strcmp(preset, "auto") == 0;
+#ifdef _WIN32
+	_putenv_s("KYTY_DLSS_PRESET", auto_pick ? "" : preset);
+#else
+	if (auto_pick) unsetenv("KYTY_DLSS_PRESET");
+	else setenv("KYTY_DLSS_PRESET", preset, 1);
+#endif
+	g_dlss_preset_gen.fetch_add(1, std::memory_order_release);
+	std::printf("[reescalado-vivo] preset DLSS: %s\n", auto_pick ? "auto" : preset);
+	std::fflush(stdout);
+}
+
+void SetFrameGenUserOff(bool off) {
+	g_fg_user_off.store(off, std::memory_order_relaxed);
+}
+
+bool FrameGenUserOff() {
+	return g_fg_user_off.load(std::memory_order_relaxed);
+}
+
+// The render size DLSS takes for `ratio` (output height / render height) at `output_*` (0: the output it last made): the
+// mode by the ratio (1.0 DLAA, 1.5 quality, 1.72 balanced, 2.0 performance, 3.0 ultra performance), NGX's optimal render
+// size for it, inside its range.
+bool DlssLiveRenderSize(double ratio, uint32_t* width, uint32_t* height, uint32_t output_width, uint32_t output_height) {
+#ifdef KYTY_FRAMEGEN_STREAMLINE
+	const uint64_t output = output_height != 0 ? static_cast<uint64_t>(output_width) << 32 | output_height
+	                                           : g_dlss_live_output.load(std::memory_order_relaxed);
+	if (!g_upscale_ready || g_api.dlss_get_optimal_settings == nullptr || static_cast<uint32_t>(output) == 0 ||
+	    (output >> 32) == 0 || ratio < 1.0 || width == nullptr || height == nullptr)
+		return false;
+	sl::DLSSOptions options {};
+	options.mode         = ratio < 1.05   ? sl::DLSSMode::eDLAA
+	                       : ratio < 1.6  ? sl::DLSSMode::eMaxQuality
+	                       : ratio < 1.85 ? sl::DLSSMode::eBalanced
+	                       : ratio < 2.5  ? sl::DLSSMode::eMaxPerformance
+	                                      : sl::DLSSMode::eUltraPerformance;
+	options.outputWidth  = static_cast<uint32_t>(output >> 32);
+	options.outputHeight = static_cast<uint32_t>(output);
+	sl::DLSSOptimalSettings settings {};
+	if (g_api.dlss_get_optimal_settings(options, settings) != sl::Result::eOk || settings.optimalRenderHeight == 0) return false;
+	uint32_t w = settings.optimalRenderWidth, h = settings.optimalRenderHeight;
+	if (settings.renderWidthMax != 0) w = std::clamp(w, settings.renderWidthMin, settings.renderWidthMax);
+	if (settings.renderHeightMax != 0) h = std::clamp(h, settings.renderHeightMin, settings.renderHeightMax);
+	*width = w, *height = h;
+	std::printf("[reescalado-vivo] DLSS optimal settings: salida %ux%u, ratio %.2f, modo %u -> render %ux%u\n", options.outputWidth,
+	            options.outputHeight, ratio, static_cast<uint32_t>(options.mode), w, h);
+	std::fflush(stdout);
+	return true;
+#else
+	(void)ratio, (void)width, (void)height, (void)output_width, (void)output_height;
+	return false;
+#endif
+}
+
 bool UpscalerReady() {
-	return g_upscale_ready;
+	// (Traído de kytyps5) DLSS only while it is the upscaler chosen (the menu can switch to another live).
+	return g_upscale_ready && CurrentUpscaler() == 1;
 }
 
 bool PresentEveryFrame() {
 	static const char* forced = std::getenv("KYTY_PRESENT_EVERY_FRAME");
 	if (forced != nullptr && *forced != '\0') return std::strcmp(forced, "0") != 0;
 #ifdef KYTY_FRAMEGEN_STREAMLINE
-	return g_upscale_ready && !g_ready;
+	return g_upscale_ready && !g_ready && g_sr_kind.load(std::memory_order_relaxed) == 1;
 #else
 	return false;
 #endif
@@ -2474,7 +2613,13 @@ bool Upscale(vk::CommandBuffer command, const UpscaleInputs& inputs, const vk::d
 		return false;
 	}
 	static vk::Extent2D options_render {}, options_output {};
-	if (options_render != inputs.color.extent || options_output != inputs.output.extent) {
+	static uint32_t     options_preset_gen = 0; // (Traído de kytyps5: SetDlssPresetLive, the model changed live)
+	const uint32_t      preset_gen         = g_dlss_preset_gen.load(std::memory_order_acquire);
+	g_dlss_live_output.store(static_cast<uint64_t>(inputs.output.extent.width) << 32 | inputs.output.extent.height,
+	                         std::memory_order_relaxed);
+	const bool switched = TakeUpscalerSwitch(); // (another upscaler before: DLSS's history starts again)
+	if (options_render != inputs.color.extent || options_output != inputs.output.extent || options_preset_gen != preset_gen) {
+		options_preset_gen = preset_gen;
 		// The mode by the input's share of the output's height (DLSS takes any input size; the mode picks its model and
 		// limits): PS5 Pro's 1512 of 2160 and 1440 are quality, 1080 performance, the output's own DLAA.
 		const double share = static_cast<double>(inputs.color.extent.height) / inputs.output.extent.height;
@@ -2557,7 +2702,7 @@ bool Upscale(vk::CommandBuffer command, const UpscaleInputs& inputs, const vk::d
 	constants.depthInverted             = sl::Boolean::eTrue;
 	constants.cameraMotionIncluded      = sl::Boolean::eTrue;
 	constants.motionVectors3D           = sl::Boolean::eFalse;
-	constants.reset                     = inputs.reset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+	constants.reset                     = inputs.reset || switched ? sl::Boolean::eTrue : sl::Boolean::eFalse;
 	constants.orthographicProjection    = sl::Boolean::eFalse;
 	constants.motionVectorsDilated      = sl::Boolean::eFalse;
 	constants.motionVectorsJittered     = sl::Boolean::eFalse;
@@ -3158,12 +3303,14 @@ void RecordPrepare(GraphicContext& graphics, vk::CommandBuffer command, const Fr
 	const bool usable = inputs != nullptr && inputs->valid;
 	s.run_with        = usable ? s.run_with + 1 : 0;
 	s.run_without     = usable ? 0 : s.run_without + 1;
-	bool mode_on      = s.mode_on ? s.run_without < FsrTurnOffAfter : s.run_with >= FsrTurnOnAfter;
+	bool mode_on      = !g_fg_user_off.load(std::memory_order_relaxed) && // (Traído de kytyps5: apagada en el menu)
+	                    (s.mode_on ? s.run_without < FsrTurnOffAfter : s.run_with >= FsrTurnOnAfter);
 	if (mode_on && usable && !FsrEnsureFrameGeneration(inputs->render_extent)) mode_on = false;
 	if (s.fg_context == nullptr) return; // (no frame with inputs yet: the swapchain presents as it is)
 	const bool toggled = mode_on != s.mode_on;
 	if (toggled) {
 		if (mode_on) std::printf("Frame generation: FSR on\n");
+		else if (g_fg_user_off.load(std::memory_order_relaxed)) std::printf("Frame generation: FSR off (menu del juego)\n");
 		else std::printf("Frame generation: FSR off: frames without inputs (%s)\n", MissingInputs());
 		std::fflush(stdout);
 		s.mode_on = mode_on;

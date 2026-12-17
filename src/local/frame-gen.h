@@ -186,6 +186,21 @@ void NoteIndexedDraws(uint64_t count);
 // The guest frame's upscale (the PS5 Pro path) starts a new history: the game's own reset flag, set at a camera cut (a
 // dialogue's end, a cutscene's shots). Its flip's inputs carry it (FrameInputs::cut).
 void NoteCut();
+
+// (Traído de todojuegos67-bot/kytyps5 GPL-2, reescalado-vivo) The upscaler while playing: 0 none, 1 DLSS, 2 XeSS,
+// 3 FSR 3.1, 4 FSR 4 (KYTY_UPSCALER at start). SetUpscalerLive (the game's menu) asks for another; the render thread
+// takes it at its next upscale (CurrentUpscaler) and that upscaler starts its history again (TakeUpscalerSwitch).
+[[nodiscard]] int  UpscalerKind();
+[[nodiscard]] int  CurrentUpscaler();
+[[nodiscard]] bool TakeUpscalerSwitch();
+void               SetUpscalerLive(int kind);
+// DLSS's model (K, L, M; "auto" NVIDIA's) from the next upscale.
+void               SetDlssPresetLive(const char* preset);
+// The frame generation turned off / on again by the player (its resources stay).
+void               SetFrameGenUserOff(bool off);
+[[nodiscard]] bool FrameGenUserOff();
+// The render size DLSS takes for `ratio` (output / render height) at that output (0: the last one DLSS made).
+bool DlssLiveRenderSize(double ratio, uint32_t* width, uint32_t* height, uint32_t output_width, uint32_t output_height);
 [[nodiscard]] bool TakeScene();
 // The current guest frame ran the TAA pass so far, or the last one flipped did (HudAnchor: the game queues a frame's
 // interface before the flip of the one before).
