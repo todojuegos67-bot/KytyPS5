@@ -919,6 +919,7 @@ if (KYTY_DS_PORT AND WIN32)
 	set(kyty_emulator_main
 		"${KYTY_SOURCE_DIR}/port/ds-main.cpp"
 		"${KYTY_SOURCE_DIR}/port/ds-menu.cpp"
+		"${KYTY_SOURCE_DIR}/port/ds-fork-stubs.cpp"
 		"${KYTY_SOURCE_DIR}/port/ds-settings.cpp"
 		"${KYTY_SOURCE_DIR}/port/ds-update.cpp"
 		"${KYTY_SOURCE_DIR}/port/ds-update.h"
