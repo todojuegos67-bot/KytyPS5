@@ -1884,7 +1884,12 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	}
 	// (ds-pc-port12, Launcher-souls.ps1 of ds-pacefix-1029) The output resolution and the height the upscalers work from.
 	if (demons) {
-		env.Set("KYTY_OUTPUT_HEIGHT", std::to_string(res_out_h));
+		// (17/12, el usuario: "a 1080p porque es el modo optimizado, pero el HUD y las metricas no pueden verse borrosos") La 3D
+		// sale de la resolucion elegida (KYTY_RENDER_HEIGHT = elegida / ratio, arriba), pero con reescalador y pantalla completa
+		// en un escritorio mas alto el juego compone su imagen final (HUD, textos) a la altura del escritorio: FSR/DLSS sacan
+		// directamente esa altura y no se estira nada (antes 1080 estirado a 1440 = HUD borroso). Nunca 4K: VRAM como a 1080.
+		const bool hud_native = s.fullscreen && !upscaler.empty() && pc.screen_h > res_out_h && pc.screen_h <= 2160;
+		env.Set("KYTY_OUTPUT_HEIGHT", std::to_string(hud_native ? pc.screen_h : res_out_h));
 		env.Set("KYTY_SCREEN_HEIGHT", std::to_string(screen_h));
 		// (12-10 h) Un modo con tope (Optimizado 16/8, Souls ligero / sin-tirones / equilibrado, bajos recursos,
 		// Optimizado, Ultra, Rendimiento) en pantalla completa con el escritorio por encima del tope: la pantalla cambia a
