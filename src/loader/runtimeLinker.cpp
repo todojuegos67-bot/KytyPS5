@@ -21,6 +21,8 @@
 #include "loader/demonsSoulsIdle.h"
 #include "loader/demonsSoulsPageFree.h"
 #include "loader/demonsSoulsLanguages.h"
+#include "loader/demonsSoulsInventory.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2)
+#include "loader/demonsSoulsInmortal.h"
 #include "loader/demonsSoulsCopy.h"
 #include "loader/demonsSoulsGpuPages.h"
 #include "loader/demonsSoulsRenderSize.h"
@@ -1641,6 +1643,10 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 	DemonsSoulsTextureMips::Install(m_programs.empty() ? nullptr : m_programs.front());
 	DemonsSoulsEnginePools::Install(m_programs.empty() ? nullptr : m_programs.front());
 	DemonsSoulsLanguages::Install(m_programs.empty() ? nullptr : m_programs.front());
+	// Traído de todojuegos67-bot/kytyps5 (GPL-2): the PC port's cheats/inventory (F2 > Trucos) and the boss rush / PvP
+	// bots' hit reader (read-only hooks of the game; nothing without the port's settings).
+	DemonsSoulsInventory::Install(m_programs.empty() ? nullptr : m_programs.front());
+	DemonsSoulsInmortal::Install(m_programs.empty() ? nullptr : m_programs.front());
 	// KYTY_PREFETCH_WAIT=1: no guest code before the shader prefetch is done (a PGO training plays nothing beside it). The
 	// graphics and the pipeline cache are up (Libs::Graphics::Initialize, before the program was loaded), the window's
 	// loop runs on the host main thread, and no guest thread exists yet.

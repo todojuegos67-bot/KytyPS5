@@ -56,6 +56,9 @@ uint64_t CpuListMask(const char* list);
 // The calling thread's CPU mask (bit n: CPU n; Windows: the process's group, read by setting the process's mask and the
 // thread's back; Linux: sched_getaffinity); 0 when unknown. SetCurrentThreadAffinity: the calling thread on those CPUs.
 uint64_t CurrentThreadAffinity();
+// Traído de todojuegos67-bot/kytyps5 (GPL-2): the PC port's simulated small PC (its RAM ballast): none in this fork.
+inline uint64_t RamBallastBytes() { return 0; }
+inline uint64_t SimulationBallast() { return 0; }
 bool     SetCurrentThreadAffinity(uint64_t mask);
 // The physical performance cores among the CPUs of `mask` the process may run on: SMT siblings count as one core, cores
 // of a lower efficiency class (E-cores) not at all (Windows: CPU set CoreIndex and EfficiencyClass; every core where all

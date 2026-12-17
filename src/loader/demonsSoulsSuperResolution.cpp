@@ -84,4 +84,13 @@ void Install(Program* program) {
 	std::printf("\n");
 }
 
+// Traído de todojuegos67-bot/kytyps5 (GPL-2)
+bool SetGameUpscaler(bool on) {
+	return on == g_active;
+}
+
+bool GameUpscalerOn() {
+	return g_active;
+}
+
 } // namespace Loader::DemonsSoulsSuperResolution

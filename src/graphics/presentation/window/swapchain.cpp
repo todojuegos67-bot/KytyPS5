@@ -1,3 +1,4 @@
+#include "local/port-live.h" // // Traído de todojuegos67-bot/kytyps5 (GPL-2)
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/emulatorConfig.h"
@@ -570,7 +571,13 @@ struct Presenter::Impl {
 			return;
 		}
 		std::array<char, 128> line {};
-		if (progress.done < progress.total || progress.label != nullptr) {
+		const bool es = PortLive::status_es.load(std::memory_order_relaxed); // Traído de todojuegos67-bot/kytyps5 (GPL-2): the PC port's words
+		if (es && (progress.done < progress.total || progress.label != nullptr)) {
+			const bool pipelines = progress.label != nullptr && std::strstr(progress.label, "pipelines") != nullptr;
+			std::snprintf(line.data(), line.size(), "%s %zu/%zu  (%zu%%)",
+			              pipelines ? PortLive::status_pipelines.load(std::memory_order_relaxed) : PortLive::status_shaders.load(std::memory_order_relaxed),
+			              progress.done, progress.total, progress.done * 100 / progress.total);
+		} else if (progress.done < progress.total || progress.label != nullptr) {
 			std::snprintf(line.data(), line.size(), "%s %zu%%  (%zu / %zu)",
 			              progress.label != nullptr ? progress.label : "Preparing shaders", progress.done * 100 / progress.total,
 			              progress.done, progress.total);
@@ -1024,6 +1031,7 @@ struct Presenter::Impl {
 		}
 		FrameGen::NotePresented(shown + 1);
 		presented_overlay_revision.store(overlay_visual.revision, std::memory_order_release);
+		if (PortLive::g_hooks != nullptr && PortLive::g_hooks->presented != nullptr) PortLive::g_hooks->presented(); // Traído de todojuegos67-bot/kytyps5 (GPL-2)
 		window.UpdateTitle(shown + (ok ? 1u : 0u),
 		                   FsrNative::InterpolationRequested() || FrameGen::UsesFsr() ? "FSR 3 FG" : "DLSS-G");
 		frames.Release(&frame, true);
@@ -1228,6 +1236,8 @@ void Swapchain::Create() {
 		    std::clamp(graphics.screen_height, surface.capabilities.minImageExtent.height,
 		               surface.capabilities.maxImageExtent.height);
 	}
+	Loader::DemonsSoulsRenderSize::g_swapchain_width.store(m_extent.width); // Traído de todojuegos67-bot/kytyps5 (GPL-2)
+	Loader::DemonsSoulsRenderSize::g_swapchain_height.store(m_extent.height);
 	uint32_t image_count = surface.capabilities.minImageCount + 1;
 	if (surface.capabilities.maxImageCount != 0) {
 		image_count = std::min(image_count, surface.capabilities.maxImageCount);
@@ -2304,6 +2314,7 @@ void Presenter::Present(Frame& frame, bool reuse) {
 		if (!reuse) m_impl->NotePresentCall(present_took);
 		m_impl->presented_overlay_revision.store(overlay_visual.revision,
 		                                         std::memory_order_release);
+		if (PortLive::g_hooks != nullptr && PortLive::g_hooks->presented != nullptr) PortLive::g_hooks->presented(); // Traído de todojuegos67-bot/kytyps5 (GPL-2)
 		m_impl->window.UpdateTitle();
 		m_impl->frames.Release(&frame, true);
 		return;

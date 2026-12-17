@@ -17,6 +17,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstddef>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -716,6 +717,17 @@ bool HostInputWaitEvent(SDL_Event* event) {
 		EXIT("%s\n", SDL_GetError());
 	}
 	return false;
+}
+
+// Traído de todojuegos67-bot/kytyps5 (GPL-2)
+void HostInputKbmSetLive(float /*sens_factor*/, float /*antidz*/) {
+	static std::atomic<bool> said {false};
+	if (!said.exchange(true)) std::printf("[port] raton: el cambio se aplica al reiniciar el juego\n");
+}
+
+void HostPadMapSetLive(const char* /*map*/) {
+	static std::atomic<bool> said {false};
+	if (!said.exchange(true)) std::printf("[port] mando: el cambio de botones se aplica al reiniciar el juego\n");
 }
 
 } // namespace Libs::Graphics

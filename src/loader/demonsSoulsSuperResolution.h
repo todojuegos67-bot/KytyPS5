@@ -26,6 +26,10 @@ namespace DemonsSoulsSuperResolution {
 void Install(Program* program);
 // Install turned the game's super resolution path on.
 [[nodiscard]] bool Active();
+// Traído de todojuegos67-bot/kytyps5 (GPL-2): the PC port's menu. The game's own upscaler is not switched while playing in this fork:
+// SetGameUpscaler is true only when `on` is what runs already.
+bool               SetGameUpscaler(bool on);
+[[nodiscard]] bool GameUpscalerOn();
 // ... with the HD output (KYTY_HD_OUTPUT): a 1920x1080 output.
 [[nodiscard]] bool HdOutput();
 // The least view height the game's super resolution runs at (its 1080 in SuperResolution::IsEnabled), for a render

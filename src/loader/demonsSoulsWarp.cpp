@@ -23,6 +23,8 @@
 #include <thread>
 #include <unordered_set>
 
+void CullNativoReiniciarMundo(const char* por); // (12-08 recarga) agc.cpp
+
 namespace Loader::DemonsSoulsWarp {
 
 namespace {
@@ -141,6 +143,8 @@ bool                                  g_picking = false; // the shown message is
 std::filesystem::path                 g_route;           // F6's file (made by the first waypoint)
 std::chrono::steady_clock::time_point g_route_start {};
 std::atomic_uint32_t                  g_waypoints {0};
+std::string                           g_resume_profile; // (ds-pc-port8) ArmResume: only this character's save, no HUD
+bool                                  g_quiet = false;
 
 void Show(std::string message, int seconds) {
 	g_message     = std::move(message);
@@ -167,6 +171,7 @@ void CheckDoneLocked() {
 	Show("Warp done: " + Describe(*g_armed), 4);
 	g_armed.reset();
 	g_active = false;
+	g_resume_profile.clear();
 }
 
 } // namespace
@@ -289,6 +294,8 @@ bool               IsCommandBuild() {
 std::mutex        g_command_mutex;
 std::string       g_command;
 std::atomic<bool> g_command_pending {false};
+std::atomic<uint64_t> g_commands_run {0};   // (brsave1)
+std::atomic<int>      g_command_result {0}; // (brsave1)
 
 // 01.007.000's +cp11_allSuicideExceptPlayer (0x900346490): for each of ChrInsMan's characters (count i32 at +0x24, the
 // ChrIns pointers at q[+0x18]) it calls the ChrIns suicide at 0x9003306c0 (chr, 0, 0, 0): death flags, the death state
@@ -432,6 +439,9 @@ void GlideThread() {
 bool QueueCommand(std::string_view text) {
 #if defined(_WIN32) || defined(__linux__)
 	if (text.empty() || !IsCommandBuild()) return false;
+	// (12-08 recarga) Una carga de partida / mapa: el cull nativo olvida el mundo anterior (sus direcciones se reutilizan).
+	if (text.find("gameLoad") != std::string_view::npos || text.find("loadLevel") != std::string_view::npos)
+		::CullNativoReiniciarMundo("comando de carga del juego");
 	std::lock_guard lock(g_command_mutex);
 	g_command = text;
 	g_command_pending.store(true, std::memory_order_release);
@@ -439,6 +449,21 @@ bool QueueCommand(std::string_view text) {
 #else
 	(void)text;
 	return false;
+#endif
+}
+
+uint64_t CommandsRun() {
+#if defined(_WIN32)
+	return g_commands_run.load(std::memory_order_acquire);
+#else
+	return 0;
+#endif
+}
+int LastCommandResult() {
+#if defined(_WIN32)
+	return g_command_result.load(std::memory_order_relaxed);
+#else
+	return -1;
 #endif
 }
 
@@ -469,12 +494,21 @@ void RunQueuedCommand() {
 	uint64_t console = 0;
 	if (!IsCommandBuild() || !Peek(CommandConsole, &console) || console == 0) {
 		std::printf("Game command not run (no console): %s\n", text.c_str());
+		g_command_result.store(-1, std::memory_order_relaxed);
+		g_commands_run.fetch_add(1, std::memory_order_release);
 		return;
 	}
 	using Execute = KYTY_SYSV_ABI uint64_t (*)(uint64_t console, const char* text);
 	std::printf("Game command: %s\n", text.c_str());
 	std::fflush(stdout);
-	(void)reinterpret_cast<Execute>(CommandEntry)(console, text.c_str());
+	// (brsave1) FUN_0081a990 runs the handlers right here, on this thread, and returns 0 (all ok) or 3 (one failed).
+	const auto result = static_cast<int>(static_cast<uint32_t>(reinterpret_cast<Execute>(CommandEntry)(console, text.c_str())));
+	g_command_result.store(result, std::memory_order_relaxed);
+	g_commands_run.fetch_add(1, std::memory_order_release);
+	if (result != 0) {
+		std::printf("Game command result %d (the game's handler failed): %s\n", result, text.c_str());
+		std::fflush(stdout);
+	}
 #endif
 }
 
@@ -788,6 +822,7 @@ std::string HudText() {
 		g_checked = now;
 		CheckDoneLocked();
 	}
+	if (g_quiet) return {}; // (ds-pc-port8) the resume after F1 shows nothing
 	if (now < g_shown_until) return g_message;
 	if (!g_armed) return {};
 	return g_served ? "Warp: loading " + Describe(*g_armed)
@@ -841,8 +876,46 @@ bool PatchSave(std::vector<uint8_t>& data, const Spawn& spawn) {
 // A character's save while a warp is armed: SAVEDATA0PlayerProfile<n>/USR-DATA (the options are
 // SAVEDATA0OptionsProfile0's).
 static bool IsCharacterSave(const std::filesystem::path& real) {
-	return g_active.load(std::memory_order_relaxed) && real.filename() == "USR-DATA" &&
-	       real.parent_path().filename().string().find("PlayerProfile") != std::string::npos;
+	if (!g_active.load(std::memory_order_relaxed) || real.filename() != "USR-DATA") return false;
+	const auto profile = real.parent_path().filename().string();
+	if (profile.find("PlayerProfile") == std::string::npos) return false;
+	std::lock_guard lock(g_mutex);
+	return g_resume_profile.empty() || profile == g_resume_profile;
+}
+
+bool ArmResume(const std::string& profile, uint32_t map_uid, float x, float y, float z, float yaw_degrees) {
+	if (profile.empty() || map_uid == 0 || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(yaw_degrees))
+		return false;
+	char map[32] {};
+	std::snprintf(map, sizeof(map), "m%02x_%02x_%02x_%02x", (map_uid >> 24u) & 0xffu, (map_uid >> 16u) & 0xffu, (map_uid >> 8u) & 0xffu,
+	              map_uid & 0xffu);
+	std::lock_guard lock(g_mutex);
+	g_armed          = Spawn {map, "f1", map_uid, x, y, z, yaw_degrees};
+	g_served         = false;
+	g_save.clear();
+	g_resume_profile = profile;
+	g_quiet          = true;
+	g_active         = true;
+	std::printf("Resume (F1): %s/USR-DATA will be read at %s %.2f %.2f %.2f yaw %.1f\n", profile.c_str(), map, x, y, z, yaw_degrees);
+	std::fflush(stdout);
+	return true;
+}
+
+bool ResumeServed() {
+	std::lock_guard lock(g_mutex);
+	return g_quiet && g_served;
+}
+
+uint32_t SaveMapUid(const std::filesystem::path& save) {
+	return MapUidOf(ReadFile(save));
+}
+
+bool IsPlaceBuild() {
+#if defined(_WIN32)
+	return IsPlayerBuild();
+#else
+	return false;
+#endif
 }
 
 std::optional<uint64_t> RedirectedSize(const std::filesystem::path& real) {

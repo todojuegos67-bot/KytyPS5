@@ -904,7 +904,71 @@ if(BUILD_TESTING)
 endif()
 
 
-add_executable(kyty_emulator "${KYTY_SOURCE_DIR}/main.cpp" ${kyty_emulator_src})
+# Traído de todojuegos67-bot/kytyps5 (GPL-2): -DKYTY_DS_PORT=ON (Windows) builds kyty_emulator as the "Demon's Souls" PC
+# port (src/port): a Windows program without a console that starts with the port's launcher (settings.ini next to the exe,
+# its graphics modes, upscalers, frame generation, online), the in-game options menu and the game's icon. Off: the
+# emulator as the fork builds it.
+option(KYTY_DS_PORT "Build kyty_emulator as the Demon's Souls PC port (Windows)" OFF)
+option(KYTY_NO_ONLINE "Build the Demon's Souls port without the embedded online server" OFF)
+if (KYTY_NO_ONLINE)
+	add_compile_definitions(KYTY_NO_ONLINE=1)
+endif()
+set(kyty_emulator_main "${KYTY_SOURCE_DIR}/main.cpp")
+if (KYTY_DS_PORT AND WIN32)
+	enable_language(RC)
+	set(kyty_emulator_main
+		"${KYTY_SOURCE_DIR}/port/ds-main.cpp"
+		"${KYTY_SOURCE_DIR}/port/ds-menu.cpp"
+		"${KYTY_SOURCE_DIR}/port/ds-settings.cpp"
+		"${KYTY_SOURCE_DIR}/port/ds-update.cpp"
+		"${KYTY_SOURCE_DIR}/port/ds-update.h"
+		"${KYTY_SOURCE_DIR}/port/ds-precompile.cpp"
+		"${KYTY_SOURCE_DIR}/port/ds-steam.cpp"
+		"${KYTY_SOURCE_DIR}/port/ds-steam.h"
+		"${KYTY_SOURCE_DIR}/port/ds-i18n.cpp"
+		"${KYTY_SOURCE_DIR}/port/ds-i18n.h"
+		"${KYTY_SOURCE_DIR}/port/ds-resume.cpp"
+		"${KYTY_SOURCE_DIR}/port/ds-bossrush.cpp"
+		"${KYTY_SOURCE_DIR}/port/ds-resume.h"
+		"${KYTY_SOURCE_DIR}/port/ds-online.cpp"
+		"${KYTY_SOURCE_DIR}/port/ds-online.h"
+		"${KYTY_SOURCE_DIR}/port/ds-online-core.inc"
+		"${KYTY_SOURCE_DIR}/port/ds-voz.cpp"
+		"${KYTY_SOURCE_DIR}/port/ds-voz.h"
+		"${KYTY_SOURCE_DIR}/port/ds-ping.cpp"
+		"${KYTY_SOURCE_DIR}/port/ds-ping.h"
+		"${KYTY_SOURCE_DIR}/port/ds-telemetria.cpp"
+		"${KYTY_SOURCE_DIR}/port/ds-telemetria.h"
+		"${KYTY_SOURCE_DIR}/port/ds-precompile.h"
+		"${KYTY_SOURCE_DIR}/port/ds-port.h"
+		"${KYTY_SOURCE_DIR}/port/ds-settings.h"
+		"${KYTY_SOURCE_DIR}/port/ds-tables.h"
+		"${KYTY_SOURCE_DIR}/port/ds-cpu-guard.cpp"
+		"${KYTY_SOURCE_DIR}/port/ds-port.rc"
+		"${KYTY_THIRD_PARTY_DIR}/imgui/backends/imgui_impl_sdl2.cpp"
+		"${KYTY_THIRD_PARTY_DIR}/imgui/backends/imgui_impl_sdlrenderer2.cpp")
+	if (KYTY_CLANG_CL)
+		set_source_files_properties("${KYTY_SOURCE_DIR}/port/ds-main.cpp" "${KYTY_SOURCE_DIR}/port/ds-menu.cpp" "${KYTY_SOURCE_DIR}/port/ds-settings.cpp" "${KYTY_SOURCE_DIR}/port/ds-update.cpp" "${KYTY_SOURCE_DIR}/port/ds-precompile.cpp" "${KYTY_SOURCE_DIR}/port/ds-steam.cpp" "${KYTY_SOURCE_DIR}/port/ds-i18n.cpp" "${KYTY_SOURCE_DIR}/port/ds-resume.cpp" "${KYTY_SOURCE_DIR}/port/ds-bossrush.cpp" "${KYTY_SOURCE_DIR}/port/ds-online.cpp" "${KYTY_SOURCE_DIR}/port/ds-voz.cpp" "${KYTY_SOURCE_DIR}/port/ds-ping.cpp" "${KYTY_SOURCE_DIR}/port/ds-telemetria.cpp" PROPERTIES COMPILE_FLAGS "-Wno-pragma-pack -Wno-deprecated-declarations -D_TIMESPEC_DEFINED")
+	endif()
+	set_property(SOURCE "${KYTY_SOURCE_DIR}/port/ds-port.rc" APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/resources")
+	message(STATUS "Building the Demon's Souls PC port (KYTY_DS_PORT)")
+endif()
+add_executable(kyty_emulator ${kyty_emulator_main} ${kyty_emulator_src})
+if (KYTY_DS_PORT AND WIN32)
+	set_target_properties(kyty_emulator PROPERTIES WIN32_EXECUTABLE ON)
+	target_compile_definitions(kyty_emulator PRIVATE KYTY_DS_PORT=1)
+	target_include_directories(kyty_emulator PRIVATE "${KYTY_THIRD_PARTY_DIR}/imgui" "${KYTY_THIRD_PARTY_DIR}/imgui/backends")
+	if (MSVC)
+		target_link_options(kyty_emulator PRIVATE "/ENTRY:mainCRTStartup")
+		# ds-port.rc embeds ds-port.manifest as RT_MANIFEST 1: no linker-made manifest.
+		target_link_options(kyty_emulator PRIVATE "/MANIFEST:NO")
+	endif()
+	target_link_libraries(kyty_emulator ole32 oleaut32 shell32 uuid gdi32 user32 winhttp dxgi advapi32 windowscodecs)
+	set(KYTY_DS_PORT_VERSION "" CACHE STRING "Demon's Souls PC port version (its release tag)")
+	if (KYTY_DS_PORT_VERSION)
+		target_compile_definitions(kyty_emulator PRIVATE "KYTY_DS_PORT_VERSION=\"${KYTY_DS_PORT_VERSION}\"")
+	endif()
+endif()
 configure_macos_guest_address_space(kyty_emulator)
 
 # The core reservation's helper (tools/core-reserve/core-reserve.cpp; Windows): a small program of its own, which
@@ -921,7 +985,7 @@ endif()
 if(WIN32)
 	string(REPLACE "." "," KYTY_RC_VERSION_COMMAS "${KYTY_VERSION}.0")
 	foreach(program kyty_emulator kyty_shader_precompile kyty_core_reserve)
-		if(TARGET ${program})
+		if(TARGET ${program} AND NOT (KYTY_DS_PORT AND program STREQUAL "kyty_emulator")) # (the port: ds-port.rc's)
 			# (The precompile program runs as the emulator, a link named kyty_emulator.exe - precompile-windows.ps1: AMD's
 			# driver keys its pipelines by the program's name -, so it is named the same here too.)
 			set(KYTY_RC_NAME kyty_emulator)

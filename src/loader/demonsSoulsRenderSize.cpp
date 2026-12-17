@@ -71,6 +71,9 @@ std::optional<uint64_t> FindUniqueData(const Program& program, std::span<const u
 	return found.size() == 1 ? std::optional(found[0]) : std::nullopt;
 }
 
+// Traído de todojuegos67-bot/kytyps5 (GPL-2): the sizes Install made (0 x 0: the game's own), for the PC port's menu.
+Size     g_now_render {};
+Size     g_now_output {};
 double   g_wide_aspect = 0.0; // the aspect KYTY_RENDER_ASPECT installed (0: 16:9)
 uint32_t g_wide_output = 0;   // the output's width InstallWideOutput set (0: the game's 3840)
 
@@ -363,12 +366,45 @@ void Install(Program* program) {
 		std::printf("Demon's Souls render size: the super resolution's least height of a known build not found; it "
 		            "runs from 1080 only\n");
 	if (trinity) SetLodBias(size.height, out_height);
+	g_now_render = size, g_now_output = {g_wide_output != 0 ? g_wide_output : out_width, out_height}; // Traído de todojuegos67-bot/kytyps5 (GPL-2)
 	// (The HD output: display mode 1's own 1600x900.)
 	std::printf("Demon's Souls render size: %s mode renders %ux%u instead of %ux%u (output %ux%u)%s\n",
 	            hd ? "HD" : "performance", size.width, size.height, hd ? ModeWidths[mode] : game_width,
 	            hd ? ModeHeights[mode] : game_height,
 	            g_wide_output != 0 ? g_wide_output : out_width, out_height,
 	            g_wide_output != 0 ? ", its projection and the output as wide" : aspect_store ? ", its projection as wide" : "");
+}
+
+// Traído de todojuegos67-bot/kytyps5 (GPL-2): the PC port's menu reads the sizes; it does not change them while playing in this fork (the launcher's
+// settings apply at the next start): the Set*Live calls refuse and say so.
+uint32_t GameOutputWidth() {
+	return g_now_output.width != 0 ? g_now_output.width : (g_wide_output != 0 ? g_wide_output : OutputWidth);
+}
+
+uint32_t GameOutputHeight() {
+	return g_now_output.height != 0 ? g_now_output.height : OutputHeight;
+}
+
+uint32_t BootOutputHeight() {
+	return GameOutputHeight();
+}
+
+uint32_t RenderHeightNow() {
+	if (g_now_render.height != 0) return g_now_render.height;
+	return DemonsSoulsSuperResolution::Active() ? TrinityHeight : RenderHeight;
+}
+
+uint32_t RenderWidthNow() {
+	if (g_now_render.width != 0) return g_now_render.width;
+	return DemonsSoulsSuperResolution::Active() ? TrinityWidth : RenderWidth;
+}
+
+bool SetRenderHeightLive(uint32_t /*height*/, uint32_t /*width*/) {
+	return false;
+}
+
+const char* SetOutputSizeLive(uint32_t /*height*/) {
+	return "se aplica al reiniciar el juego";
 }
 
 } // namespace Loader::DemonsSoulsRenderSize

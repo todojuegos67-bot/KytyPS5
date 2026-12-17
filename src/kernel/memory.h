@@ -128,6 +128,12 @@ void                   ReleaseFrameGenAddressHole();
 // A write of bytes the GPU does not own (no GPU result is written back there while it lasts), one guest mapping's:
 // it does not wait behind TryWriteBacking's writes of GPU results. False when it cannot (TryWriteBacking can).
 bool                   TryWriteCpuBacking(uint64_t vaddr, const void* data, uint64_t size);
+// Traído de todojuegos67-bot/kytyps5 (GPL-2) (the PC port's reads/writes of the game's own data):
+// NativeGuardedRead: a guarded copy of guest memory to the host (a page that cannot be read stops it: false). This fork has
+// no native guest memory: NativeMemoryEnabled is false and NativeOffloadWrite refuses (callers use TryWriteCpuBacking).
+bool NativeGuardedRead(void* destination, const void* guest, uint64_t size);
+bool NativeMemoryEnabled();
+bool NativeOffloadWrite(uint64_t vaddr, const void* data, uint64_t size);
 bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size);
 // Destination must be ordinary host storage: copying must not enter guest fault
 // handling. Used by uploads; guest destinations keep TryReadBacking's lock path.

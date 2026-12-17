@@ -5641,4 +5641,20 @@ int KYTY_SYSV_ABI KernelMemoryPoolGetBlockStats(KernelMemoryPoolBlockStats* outp
 	return OK;
 }
 
+
+// Traído de todojuegos67-bot/kytyps5 (GPL-2)
+bool NativeGuardedRead(void* destination, const void* guest, uint64_t size) {
+	if (size == 0) return true;
+	if (destination == nullptr || guest == nullptr) return false;
+	return Common::GuardedCopy(destination, guest, size) == 0;
+}
+
+bool NativeMemoryEnabled() {
+	return false;
+}
+
+bool NativeOffloadWrite(uint64_t /*vaddr*/, const void* /*data*/, uint64_t /*size*/) {
+	return false;
+}
+
 } // namespace Libs::LibKernel::Memory

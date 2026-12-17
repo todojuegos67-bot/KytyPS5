@@ -8,6 +8,10 @@ union SDL_Event;
 namespace Libs::Graphics {
 
 void               HostInputInit();
+// Traído de todojuegos67-bot/kytyps5 (GPL-2): the PC port's menu changes of the mouse and the pad's buttons. In this fork they apply at the next start
+// (the menu saves them in settings.ini): these only note that.
+void HostInputKbmSetLive(float sens_factor, float antidz);
+void HostPadMapSetLive(const char* map);
 void               HostInputKey(int key_code, bool down);
 // The keymap (--keymap) gives that key to a control of the pad, alone or in a combo.
 [[nodiscard]] bool HostInputMapsKey(int key_code);

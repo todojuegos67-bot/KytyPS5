@@ -20,6 +20,7 @@
 #include "SDL_video.h"
 #include "SDL_vulkan.h"
 #include "common/assert.h"
+#include "local/port-live.h" // // Traído de todojuegos67-bot/kytyps5 (GPL-2)
 #include "common/common.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
@@ -669,6 +670,10 @@ void WindowContext::ProcessEvent(double time_s) {
 	auto& game  = loop;
 	auto* event = &game.event;
 	EXIT_IF(SDL_GetEventState(SDL_DISPLAYEVENT) != SDL_ENABLE);
+	// Traído de todojuegos67-bot/kytyps5 (GPL-2): the PC port's options menu takes its events first (none without the port).
+	if (PortLive::g_hooks != nullptr && PortLive::g_hooks->event != nullptr && PortLive::g_hooks->event(*event)) {
+		return;
+	}
 	if ((event->type == SDL_KEYDOWN || event->type == SDL_KEYUP) &&
 	    event->key.keysym.sym == SDLK_F7) {
 		if (event->type == SDL_KEYDOWN && event->key.repeat == 0) {
@@ -1078,6 +1083,9 @@ static void WindowCreate(WindowContext& context) {
 	// the frame into it (KYTY_PRESENT_ASPECT=fit keeps the aspect ratio instead of stretching).
 	SDL_SetWindowResizable(context.window, SDL_TRUE);
 	context.UpdateIcon();
+	if (PortLive::g_hooks != nullptr && PortLive::g_hooks->window_created != nullptr) {
+		PortLive::g_hooks->window_created(context.window); // // Traído de todojuegos67-bot/kytyps5 (GPL-2): the PC port's own icon
+	}
 	// SDL2 starts text input with the video subsystem, which keeps the IME attached to the
 	// window: with a Japanese/Chinese IME on, letter keys (the default Cross, WASD...) never
 	// reach the game. The system overlay starts text input itself while it needs it.
@@ -1163,6 +1171,24 @@ void WindowHoldForShaderPrefetch() {
 		context->PostToMainThread([text, done, total] { StartupProgress::Report(text, done, total); });
 	});
 	context->PostToMainThread([] { StartupProgressHide(); });
+}
+
+// Traído de todojuegos67-bot/kytyps5 (GPL-2): the PC port's menu (F2 and its screen rows).
+void WindowToggleFullscreen() {
+	ToggleDesktopFullscreen();
+}
+
+bool WindowRequestSize(uint32_t width, uint32_t height) {
+	if (g_window == nullptr || g_window->window == nullptr || width == 0 || height == 0) return false;
+	const auto flags = static_cast<uint32_t>(SDL_GetWindowFlags(g_window->window));
+	if ((flags & static_cast<uint32_t>(SDL_WINDOW_FULLSCREEN_DESKTOP)) != 0u || (flags & static_cast<uint32_t>(SDL_WINDOW_FULLSCREEN)) != 0u)
+		return false;
+	g_window->PostToMainThread([width, height] {
+		if (g_window == nullptr || g_window->window == nullptr) return;
+		SDL_RestoreWindow(g_window->window);
+		SDL_SetWindowSize(g_window->window, static_cast<int>(width), static_cast<int>(height));
+	});
+	return true;
 }
 
 void WindowShutdown() {
@@ -1308,6 +1334,7 @@ void WindowContext::UpdateTitle(uint32_t presented, const char* generator) {
 		text += fmt::format(", waypoints: {}", waypoints);
 	}
 
+	if (PortLive::g_hooks != nullptr && PortLive::g_hooks->title != nullptr) text = PortLive::g_hooks->title(); // // Traído de todojuegos67-bot/kytyps5 (GPL-2)
 	PostToMainThread([this, text = std::move(text)] {
 		SDL_SetWindowTitle(window, text.c_str());
 		title_posted.store(false, std::memory_order_release);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <string_view>
@@ -39,6 +40,18 @@ namespace DemonsSoulsRenderSize {
 // The automatic height (above), or 0: KYTY_RENDER_HEIGHT set to a number, or no window size known.
 [[nodiscard]] uint32_t AutoHeight(bool upscaler);
 void Install(Program* program);
+
+// Traído de todojuegos67-bot/kytyps5 (GPL-2): the sizes for the PC port's menu (src/port). The Set*Live calls: not while playing in this fork
+// (SetRenderHeightLive false; SetOutputSizeLive the reason, null when done).
+[[nodiscard]] uint32_t GameOutputWidth();
+[[nodiscard]] uint32_t GameOutputHeight();
+uint32_t               BootOutputHeight();
+uint32_t               RenderHeightNow();
+uint32_t               RenderWidthNow();
+bool                   SetRenderHeightLive(uint32_t height, uint32_t width = 0);
+const char*            SetOutputSizeLive(uint32_t height);
+inline uint32_t        g_lod_render_height = 0, g_lod_display_height = 0;
+inline std::atomic<uint32_t> g_swapchain_width {0}, g_swapchain_height {0}; // the swapchain's size (swapchain.cpp)
 // The aspect the 3D is rendered at when KYTY_RENDER_ASPECT took effect (Install), else 0 (the game's 16:9).
 [[nodiscard]] double WideAspect();
 // The game's output's width when the wide output took effect (Install), else 0 (the game's 3840).

@@ -16,6 +16,10 @@
 #include "libs/network.h"
 #include "loader/demonsSoulsWarp.h"
 #include "loader/gameArgs.h"
+#include "local/rando-msb.h"     // Traído de todojuegos67-bot/kytyps5 (GPL-2)
+#include "local/pvp-bots.h"
+#include "local/niebla-multi.h"
+#include "local/mando-xbox.h"
 
 #include <algorithm>
 #include <atomic>
@@ -75,7 +79,27 @@ struct File {
 	Common::Mutex                       mutex;
 	std::vector<uint8_t>                dirents;
 	uint64_t                            dents_offset;
+	bool                                save_write = false; // (ds-pc-port8) open for writing under _SaveData (OpenSaveWrites)
 };
+
+// Traído de todojuegos67-bot/kytyps5 (GPL-2): the PC port's save-and-quit (F1) waits for the game's save files to be closed.
+static std::atomic<int>      g_save_writes_open {0};
+static std::atomic<uint64_t> g_save_write_opens {0};
+
+static bool IsUnderSaveData(const std::filesystem::path& real) {
+	for (const auto& part: real) {
+		if (part == "_SaveData" || part == "_SaveData-trucos" || part == "_SaveData-randomizer") return true;
+	}
+	return false;
+}
+
+int OpenSaveWrites() {
+	return g_save_writes_open.load(std::memory_order_acquire);
+}
+
+uint64_t SaveWriteOpens() {
+	return g_save_write_opens.load(std::memory_order_acquire);
+}
 
 class FileDescriptors {
 public:
@@ -584,6 +608,11 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 		}
 	}
 
+	file->save_write = !directory && rw_mode != Common::File::Mode::Read && IsUnderSaveData(file->real_name);
+	if (file->save_write) {
+		g_save_write_opens.fetch_add(1, std::memory_order_acq_rel);
+		g_save_writes_open.fetch_add(1, std::memory_order_acq_rel);
+	}
 	file->opened = true;
 	return descriptor;
 }
@@ -613,6 +642,10 @@ int KYTY_SYSV_ABI KernelClose(int d) {
 	}
 
 	file->opened = false;
+	if (file->save_write) {
+		file->save_write = false;
+		g_save_writes_open.fetch_sub(1, std::memory_order_acq_rel);
+	}
 
 	LOGF("\tClose: %s\n", Common::PathToString(file->real_name).c_str());
 
@@ -642,6 +675,45 @@ static uint32_t ReadIntoGuest(Common::File& f, void* buf, uint32_t nbytes) {
 		if (got < want) break;
 	}
 	return total;
+}
+
+// Traído de todojuegos67-bot/kytyps5 (GPL-2): the port's edits of game files read into guest memory (randomizer, PvP bots, Xbox
+// controller drawing, online fogs). Each edit is made like ReadIntoGuest's copy: InvalidateMemoryForWrite, then the host write.
+// Off (no KYTY_RANDO / KYTY_PVP_BOTS / KYTY_INVOCAR, PlayStation-style icons): a few static bools per read.
+static void RandomizeMsbRead(const std::filesystem::path& name, int64_t offset, void* buf, uint32_t got) {
+	if (RandoMsb::TraceLevel() >= 2) {
+		const auto t = Common::PathToString(name);
+		RandoMsb::TraceChunk(t, offset, got, got, RandoMsb::CrossOn() && !RandoMsb::RedirectRead(t).empty());
+	}
+	if (offset != 0 || got < 0x40 || !(RandoMsb::Enabled() || PvpBots::On())) return;
+	const auto text = Common::PathToString(name);
+	if (!RandoMsb::IsMsbPath(text)) return;
+	std::vector<uint8_t> copy(got);
+	std::memcpy(copy.data(), buf, got);
+	const bool shuffled = RandoMsb::Enabled() && RandoMsb::Shuffle(text, copy);
+	const bool bot      = PvpBots::Apply(text, copy);
+	if (!shuffled && !bot) return;
+	Memory::InvalidateMemoryForWrite(reinterpret_cast<uint64_t>(buf), got);
+	std::memcpy(buf, copy.data(), got);
+}
+
+static void NieblaRead(const std::filesystem::path& name, int64_t offset, void* buf, uint32_t got) {
+	if (got != 0 && MandoXbox::Wants(name.native())) {
+		Memory::InvalidateMemoryForWrite(reinterpret_cast<uint64_t>(buf), got);
+		MandoXbox::Apply(static_cast<uint64_t>(offset), buf, got);
+	}
+	if (PvpBots::On() && got != 0) {
+		const auto t = Common::PathToString(name);
+		if (PvpBots::IsMapScript(t)) {
+			Memory::InvalidateMemoryForWrite(reinterpret_cast<uint64_t>(buf), got);
+			PvpBots::ApplyScript(t, offset, buf, got);
+		}
+	}
+	if (!NieblaMulti::On() || got == 0) return;
+	const auto text = Common::PathToString(name);
+	if (!NieblaMulti::IsScript(text)) return;
+	Memory::InvalidateMemoryForWrite(reinterpret_cast<uint64_t>(buf), got);
+	NieblaMulti::Apply(text, offset, buf, got);
 }
 
 // A file write from guest memory: from the guest buffer itself where no page of it faults on a
@@ -723,6 +795,7 @@ int64_t KYTY_SYSV_ABI KernelRead(int d, void* buf, size_t nbytes) {
 	file->mutex.Lock();
 
 	bool       is_invalid = file->f.IsInvalid();
+	const auto read_at    = is_invalid ? int64_t {-1} : static_cast<int64_t>(file->f.Tell());
 	const auto bytes_read = ReadIntoGuest(file->f, buf, static_cast<uint32_t>(nbytes));
 
 	file->mutex.Unlock();
@@ -732,6 +805,8 @@ int64_t KYTY_SYSV_ABI KernelRead(int d, void* buf, size_t nbytes) {
 		return KERNEL_ERROR_EIO;
 	}
 
+	RandomizeMsbRead(file->real_name, read_at, buf, bytes_read);
+	NieblaRead(file->real_name, read_at, buf, bytes_read);
 	LOGF("\tRead %u bytes from: %s\n", bytes_read, Common::PathToString(file->real_name).c_str());
 
 	return bytes_read;
@@ -854,6 +929,8 @@ int64_t KYTY_SYSV_ABI KernelPread(int d, void* buf, size_t nbytes, int64_t offse
 		return KERNEL_ERROR_EIO;
 	}
 
+	RandomizeMsbRead(file->real_name, offset, buf, bytes_read);
+	NieblaRead(file->real_name, offset, buf, bytes_read);
 	LOGF("\tRead %u bytes (pos = %" PRId64 ") from: %s\n", bytes_read, offset,
 	     Common::PathToString(file->real_name).c_str());
 
