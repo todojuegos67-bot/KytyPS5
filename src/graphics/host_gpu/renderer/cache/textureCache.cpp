@@ -28,6 +28,7 @@
 #include "live-counters.h"
 #include "local-platform.h"
 #include "local/vram-prop.h" // (vram-prop: KYTY_VRAM_PROPORCIONAL)
+#include "local/negro-diag.h" // (fork-weave-negro2: [parpadeo-negro])
 #include "native-resource-state.h"
 #include "scene-tags.h"
 #include "weave.h"
@@ -631,6 +632,11 @@ ImageId TextureCache::InsertImage(const ImageInfo& info, bool may_fail) {
 			     info.extent.width, info.extent.height, info.extent.depth, static_cast<int>(info.pixel_format),
 			     info.resources.layers, info.resources.levels);
 		}
+	}
+	if (!m_slot_images[id].CreateFailed()) { // (fork-weave-negro2) [parpadeo-negro]: images made this frame
+		NegroDiag::g_creadas.fetch_add(1, std::memory_order_relaxed);
+		if (!info.IsBlock() && info.extent.width >= 256 && info.extent.height >= 256)
+			NegroDiag::g_creadas_grandes.fetch_add(1, std::memory_order_relaxed);
 	}
 	if (m_slot_images[id].CreateFailed()) {
 		RetireImage(id); // (never registered)

@@ -30,6 +30,8 @@
 #include "gpu_tiler_shaders/sr_exposure_spv.h"
 #include "gpu_tiler_shaders/sr_sharpen_spv.h"
 #include "speculation-state.h"
+#include "live-counters.h"
+#include "negro-diag.h" // (fork-weave-negro2: [parpadeo-negro])
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
 #include "vulkan-recording.h"
 #endif
@@ -148,7 +150,7 @@ ExposurePass MakePass(GraphicContext& graphics, const uint32_t* code, size_t cod
 	if (with_state) { // (Traido de todojuegos67-bot/kytyps5, GPL-2; flasheo blanco)
 		VkBufferCreateInfo c {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
 		c.size        = 64;
-		c.usage       = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+		c.usage       = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT; // (negro2: exposure used, copied)
 		c.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 		VmaAllocationCreateInfo a {};
 		a.usage = VMA_MEMORY_USAGE_AUTO;
@@ -259,28 +261,38 @@ struct UpscaleRecord {
 // (tiny: 9 x 16 bytes), read 4 frames later (long done on the GPU). Its line says what went on that frame: the
 // upscaler's reset (the game's or ours on a warp), flips without the world before it. KYTY_PARPADEO_NEGRO=0: off.
 namespace Negro {
+// (fork-weave-negro2) The slot also holds the upscaler's INPUT (the game's color at the render size, before the upscale
+// and the exposure) at the same 9 points, and the exposure the pass used (its state's "last", after it ran): a black
+// already in the input is the game's (or the emulator's render of it), one only in the output is the upscaler's or the
+// exposure's. With the images the texture cache took (expulsadas) and made in that frame.
 constexpr uint32_t Puntos = 9, Anillo = 6, Texel = 16;
+constexpr uint32_t OffEntrada = Puntos * Texel, OffExpo = 2 * Puntos * Texel, Tam = 2 * Puntos * Texel + 16;
 struct Ranura {
 	VkBuffer      buffer = VK_NULL_HANDLE;
 	VmaAllocation memory = VK_NULL_HANDLE;
 	const uint8_t* mapped = nullptr;
 	vk::Format    format = vk::Format::eUndefined;
-	bool          lleno = false, reset = false, vuelta = false;
+	vk::Format    format_entrada = vk::Format::eUndefined; // (undefined: input not copied)
+	bool          lleno = false, reset = false, vuelta = false, con_expo = false;
 	uint32_t      sin_mundo = 0;
 	uint64_t      n = 0;
+	uint64_t      expulsadas = 0, creadas = 0, creadas_grandes = 0; // in that frame
 };
 Ranura        g_anillo[Anillo];
 bool          g_fallo = false;
 uint64_t      g_escritos = 0;
 VmaAllocator  g_allocator = VK_NULL_HANDLE;
 struct Visto {
-	float    luma = -1.0f;
+	float    luma = -1.0f, entrada = -1.0f, expo = -1.0f; // (negro2: input luminance, exposure used; -1: not read)
+	uint64_t expulsadas = 0, creadas = 0, creadas_grandes = 0;
 	bool     reset = false, vuelta = false;
 	uint32_t sin_mundo = 0;
 	uint64_t n = 0;
 };
 Visto         g_previo2, g_previo1; // the two frames read before (older, newer)
 uint32_t      g_detectados = 0;
+Ranura*       g_pendiente = nullptr; // (negro2) the slot Antes filled this frame, for Grabar
+uint64_t      g_ult_borradas = 0, g_ult_creadas = 0, g_ult_grandes = 0; // the counters at the last frame
 
 float Half(uint16_t h) {
 	const uint32_t sign = (h >> 15) & 1u, exp = (h >> 10) & 0x1fu, man = h & 0x3ffu;
@@ -352,7 +364,24 @@ void Leer(Ranura& r) {
 		g_fallo = true;
 		return;
 	}
-	const Visto ahora {static_cast<float>(suma / leidos), r.reset, r.vuelta, r.sin_mundo, r.n};
+	Visto ahora;
+	ahora.luma = static_cast<float>(suma / leidos), ahora.reset = r.reset, ahora.vuelta = r.vuelta;
+	ahora.sin_mundo = r.sin_mundo, ahora.n = r.n;
+	ahora.expulsadas = r.expulsadas, ahora.creadas = r.creadas, ahora.creadas_grandes = r.creadas_grandes;
+	if (r.format_entrada != vk::Format::eUndefined) {
+		double   s_in = 0;
+		uint32_t n_in = 0;
+		for (uint32_t i = 0; i < Puntos; ++i) {
+			const float l = Luma(r.format_entrada, r.mapped + OffEntrada + static_cast<size_t>(i) * Texel);
+			if (l >= 0.0f) s_in += l, ++n_in;
+		}
+		if (n_in != 0) ahora.entrada = static_cast<float>(s_in / n_in);
+	}
+	if (r.con_expo) {
+		float e = 0.0f;
+		std::memcpy(&e, r.mapped + OffExpo, 4);
+		if (std::isfinite(e)) ahora.expo = e;
+	}
 	// Almost all black (< 1/8 of both neighbours and below 0.02), between two that are not (above 0.05), consecutive.
 	const Visto& a = g_previo2;
 	const Visto& b = g_previo1;
@@ -365,23 +394,70 @@ void Leer(Ranura& r) {
 			            static_cast<unsigned long long>(b.n), static_cast<double>(b.luma), static_cast<double>(a.luma),
 			            static_cast<double>(ahora.luma), b.reset ? "si" : "no", b.vuelta ? " (vuelta al mundo: carga/viaje)" : "",
 			            b.sin_mundo, ahora.reset ? "si" : "no", g_detectados);
+			// (negro2) Where the black comes from: the input (the game's own image, before the upscaler) dark against its
+			// neighbours' inputs = the game's / the render's; the input normal = the upscaler or the exposure.
+			const bool hay_entrada   = a.entrada >= 0.0f && b.entrada >= 0.0f && ahora.entrada >= 0.0f;
+			const bool entrada_negra = hay_entrada && b.entrada * 8.0f < std::min(a.entrada, ahora.entrada);
+			const bool expo_rara     = a.expo > 0.0f && b.expo >= 0.0f && ahora.expo > 0.0f &&
+			                       (b.expo * 4.0f < std::min(a.expo, ahora.expo) || b.expo > 4.0f * std::max(a.expo, ahora.expo));
+			const char* origen = !hay_entrada  ? "entrada no leida"
+			                   : entrada_negra ? "NEGRO YA EN LA ENTRADA (la imagen del juego, antes del reescalador)"
+			                   : expo_rara     ? "entrada normal, EXPOSICION distinta (el pase de exposicion)"
+			                                   : "entrada normal: lo oscurece el REESCALADOR";
+			std::printf("[parpadeo-negro]   n.%llu: entrada del reescalador (antes de reescalar y de la exposicion) %.4f entre "
+			            "%.4f y %.4f | exposicion usada %.4f entre %.4f y %.4f | en ese fotograma: imagenes expulsadas %llu, "
+			            "creadas %llu (grandes sin comprimir, posibles render targets: %llu) | origen: %s\n",
+			            static_cast<unsigned long long>(b.n), static_cast<double>(b.entrada), static_cast<double>(a.entrada),
+			            static_cast<double>(ahora.entrada), static_cast<double>(b.expo), static_cast<double>(a.expo),
+			            static_cast<double>(ahora.expo), static_cast<unsigned long long>(b.expulsadas),
+			            static_cast<unsigned long long>(b.creadas), static_cast<unsigned long long>(b.creadas_grandes), origen);
 			std::fflush(stdout);
 		}
 	}
 	g_previo2 = g_previo1;
 	g_previo1 = ahora;
 }
-// After the upscale and the exposure: the game's image (general layout) sampled into this frame's slot.
-void Grabar(const UpscaleRecord& record, const vk::detail::DispatchLoaderDynamic& dispatch) {
+// 9 texels of `img` (layout `layout`) into the slot's buffer at `offset`.
+void Copiar(const UpscaleRecord& record, const FrameGen::UpscaleImage& img, vk::ImageLayout layout, VkBuffer buffer,
+            uint32_t offset, const vk::detail::DispatchLoaderDynamic& dispatch) {
+	vk::BufferImageCopy copies[Puntos] {};
+	for (uint32_t i = 0; i < Puntos; ++i) {
+		const uint32_t x = img.extent.width * (1 + 2 * (i % 3)) / 6, y = img.extent.height * (1 + 2 * (i / 3)) / 6;
+		copies[i].bufferOffset     = static_cast<vk::DeviceSize>(offset) + static_cast<vk::DeviceSize>(i) * Texel;
+		copies[i].imageSubresource = {vk::ImageAspectFlagBits::eColor, img.base_level, img.base_layer, 1};
+		copies[i].imageOffset      = vk::Offset3D {static_cast<int32_t>(x), static_cast<int32_t>(y), 0};
+		copies[i].imageExtent      = vk::Extent3D {1, 1, 1};
+	}
+	record.command.copyImageToBuffer(img.image, layout, static_cast<vk::Buffer>(buffer), Puntos, copies, dispatch);
+}
+bool Copiable(const FrameGen::UpscaleImage& img) {
+	return img.image && img.extent.width >= 8 && img.extent.height >= 8 && (img.usage & vk::ImageUsageFlagBits::eTransferSrc);
+}
+void Barrera(const UpscaleRecord& record, vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src, vk::PipelineStageFlags2 dst_stage,
+             vk::AccessFlags2 dst, const vk::detail::DispatchLoaderDynamic& dispatch) {
+	vk::MemoryBarrier2 barrier {};
+	barrier.srcStageMask  = src_stage;
+	barrier.srcAccessMask = src;
+	barrier.dstStageMask  = dst_stage;
+	barrier.dstAccessMask = dst;
+	vk::DependencyInfo dep {};
+	dep.memoryBarrierCount = 1;
+	dep.pMemoryBarriers    = &barrier;
+	record.command.pipelineBarrier2(dep, dispatch);
+}
+// (negro2) Before the upscale: this frame's slot (the one written Anillo frames ago read first), the upscaler's input
+// (the game's color, in the shader-read layout the upscalers take it in) copied, the texture cache's counts for the frame.
+void Antes(const UpscaleRecord& record, const vk::detail::DispatchLoaderDynamic& dispatch) {
+	g_pendiente = nullptr;
 	if (g_fallo || record.graphics == nullptr || !Encendido()) return;
 	const auto& img = record.sharpen_pass.pipeline != nullptr ? record.game_output : record.inputs.output;
-	if (!img.image || img.extent.width < 8 || img.extent.height < 8 || !(img.usage & vk::ImageUsageFlagBits::eTransferSrc)) return;
+	if (!Copiable(img)) return;
 	auto& r = g_anillo[g_escritos % Anillo];
 	Leer(r);
 	if (g_fallo) return;
 	if (r.buffer == VK_NULL_HANDLE) {
 		VkBufferCreateInfo create {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-		create.size  = Puntos * Texel;
+		create.size  = Tam;
 		create.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 		VmaAllocationCreateInfo host {};
 		host.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
@@ -394,31 +470,43 @@ void Grabar(const UpscaleRecord& record, const vk::detail::DispatchLoaderDynamic
 		r.mapped    = static_cast<const uint8_t*>(info.pMappedData);
 		g_allocator = record.graphics->allocator;
 	}
-	vk::MemoryBarrier2 antes {};
-	antes.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
-	antes.srcAccessMask = vk::AccessFlagBits2::eMemoryWrite;
-	antes.dstStageMask  = vk::PipelineStageFlagBits2::eTransfer;
-	antes.dstAccessMask = vk::AccessFlagBits2::eTransferRead;
-	vk::DependencyInfo dep {};
-	dep.memoryBarrierCount = 1;
-	dep.pMemoryBarriers    = &antes;
-	record.command.pipelineBarrier2(dep, dispatch);
-	vk::BufferImageCopy copies[Puntos] {};
-	for (uint32_t i = 0; i < Puntos; ++i) {
-		const uint32_t x = img.extent.width * (1 + 2 * (i % 3)) / 6, y = img.extent.height * (1 + 2 * (i / 3)) / 6;
-		copies[i].bufferOffset     = static_cast<vk::DeviceSize>(i) * Texel;
-		copies[i].imageSubresource = {vk::ImageAspectFlagBits::eColor, img.base_level, img.base_layer, 1};
-		copies[i].imageOffset      = vk::Offset3D {static_cast<int32_t>(x), static_cast<int32_t>(y), 0};
-		copies[i].imageExtent      = vk::Extent3D {1, 1, 1};
+	const auto& entrada = record.inputs.color;
+	r.format_entrada    = vk::Format::eUndefined;
+	if (Copiable(entrada)) {
+		// (The game's writes before; the upscalers' reads after this copy are a read after a read: no barrier.)
+		Barrera(record, vk::PipelineStageFlagBits2::eAllCommands, vk::AccessFlagBits2::eMemoryWrite,
+		        vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead, dispatch);
+		Copiar(record, entrada, vk::ImageLayout::eShaderReadOnlyOptimal, r.buffer, OffEntrada, dispatch);
+		r.format_entrada = entrada.image_format != vk::Format::eUndefined ? entrada.image_format : entrada.format;
 	}
-	record.command.copyImageToBuffer(img.image, vk::ImageLayout::eGeneral, static_cast<vk::Buffer>(r.buffer), Puntos, copies, dispatch);
-	vk::MemoryBarrier2 despues {};
-	despues.srcStageMask  = vk::PipelineStageFlagBits2::eTransfer;
-	despues.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
-	despues.dstStageMask  = vk::PipelineStageFlagBits2::eHost | vk::PipelineStageFlagBits2::eAllCommands;
-	despues.dstAccessMask = vk::AccessFlagBits2::eHostRead;
-	dep.pMemoryBarriers   = &despues;
-	record.command.pipelineBarrier2(dep, dispatch);
+	const uint64_t borradas = LiveCounters::Value(LiveCounters::GcImageDeletes);
+	const uint64_t creadas  = NegroDiag::g_creadas.load(std::memory_order_relaxed);
+	const uint64_t grandes  = NegroDiag::g_creadas_grandes.load(std::memory_order_relaxed);
+	r.expulsadas      = borradas - g_ult_borradas;
+	r.creadas         = creadas - g_ult_creadas;
+	r.creadas_grandes = grandes - g_ult_grandes;
+	g_ult_borradas = borradas, g_ult_creadas = creadas, g_ult_grandes = grandes;
+	g_pendiente = &r;
+}
+// After the upscale and the exposure: the game's image (general layout) sampled into the slot Antes took, and the
+// exposure the pass used (its state's "last": the game's value when good, else the last good one).
+void Grabar(const UpscaleRecord& record, const vk::detail::DispatchLoaderDynamic& dispatch) {
+	Ranura* const pendiente = g_pendiente;
+	g_pendiente             = nullptr;
+	if (pendiente == nullptr || g_fallo) return;
+	auto&       r   = *pendiente;
+	const auto& img = record.sharpen_pass.pipeline != nullptr ? record.game_output : record.inputs.output;
+	Barrera(record, vk::PipelineStageFlagBits2::eAllCommands, vk::AccessFlagBits2::eMemoryWrite, vk::PipelineStageFlagBits2::eTransfer,
+	        vk::AccessFlagBits2::eTransferRead, dispatch);
+	Copiar(record, img, vk::ImageLayout::eGeneral, r.buffer, 0, dispatch);
+	const auto& pass = record.sharpen_pass.pipeline != nullptr ? record.sharpen_pass : record.exposure_pass;
+	r.con_expo       = pass.pipeline != nullptr && pass.state != VK_NULL_HANDLE && record.exposure_buffer != nullptr;
+	if (r.con_expo) {
+		const vk::BufferCopy copy {0, OffExpo, sizeof(float)};
+		record.command.copyBuffer(vk::Buffer(pass.state), static_cast<vk::Buffer>(r.buffer), 1, &copy, dispatch);
+	}
+	Barrera(record, vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
+	        vk::PipelineStageFlagBits2::eHost | vk::PipelineStageFlagBits2::eAllCommands, vk::AccessFlagBits2::eHostRead, dispatch);
 	r.format    = img.image_format != vk::Format::eUndefined ? img.image_format : img.format;
 	r.reset     = record.negro_reset;
 	r.vuelta    = record.negro_vuelta;
@@ -616,6 +704,7 @@ void RunUpscale(const UpscaleRecord& record, const vk::detail::DispatchLoaderDyn
 		record.command.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, record.timing->pool, first + index, dispatch);
 	};
 	stamp(0);
+	Negro::Antes(record, dispatch); // (fork-weave-negro2) [parpadeo-negro]: the upscaler's input, before anything reads it
 	if (record.sharpen_pass.pipeline != nullptr) {
 		// (Its last frame's contents discarded, after the sharpening pass that read them.)
 		vk::ImageMemoryBarrier2 b {};
