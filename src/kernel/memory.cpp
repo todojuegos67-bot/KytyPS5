@@ -1,4 +1,5 @@
 #include "kernel/memory.h"
+#include "local/mem-guard.h" // Traido de todojuegos67-bot/kytyps5 (GPL-2): MemGuard::RetryOs (memoryAddressSpace.inc)
 #include "live-census.h"
 #include "live-counters.h"
 #include "gpu-idle.h"

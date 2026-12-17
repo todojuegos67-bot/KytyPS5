@@ -1830,8 +1830,11 @@ private:
 		}
 		{
 			LiveTrace::SlowOsCallScope slow(LiveTrace::OsMapView, vaddr, size);
-			ptr = MapViewOfFile3(m_handle, GetCurrentProcess(), reinterpret_cast<void*>(vaddr), backing_offset, size,
-			                     MEM_REPLACE_PLACEHOLDER, map_protect, nullptr, 0);
+			// Traido de todojuegos67-bot/kytyps5 (GPL-2): refused for lack of memory, a release pass and another try (MemGuard).
+			ptr = MemGuard::RetryOs("MapViewOfFile3", size, [&] {
+				return MapViewOfFile3(m_handle, GetCurrentProcess(), reinterpret_cast<void*>(vaddr), backing_offset, size,
+				                      MEM_REPLACE_PLACEHOLDER, map_protect, nullptr, 0);
+			});
 		}
 		if (ptr == nullptr || reinterpret_cast<uint64_t>(ptr) != vaddr) {
 			if (ptr != nullptr) {
@@ -2609,9 +2612,12 @@ public:
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		LiveTrace::SlowOsCallScope slow(LiveTrace::OsAlloc, vaddr, size);
-		auto* ptr = VirtualAlloc2(GetCurrentProcess(), reinterpret_cast<void*>(vaddr), size,
-		                          MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
-		                          GetProtect(host_mode), nullptr, 0);
+		// Traido de todojuegos67-bot/kytyps5 (GPL-2): refused for lack of commit, a release pass and another try (MemGuard;
+		// only on an out-of-memory error, else as before).
+		auto* ptr = MemGuard::RetryOs("guest private commit", size, [&] {
+			return VirtualAlloc2(GetCurrentProcess(), reinterpret_cast<void*>(vaddr), size,
+			                     MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER, GetProtect(host_mode), nullptr, 0);
+		});
 		if (ptr == nullptr || reinterpret_cast<uint64_t>(ptr) != vaddr) {
 			if (ptr != nullptr) {
 				VirtualFree(ptr, 0, MEM_RELEASE);
