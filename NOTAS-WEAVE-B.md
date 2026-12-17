@@ -397,40 +397,62 @@ drawPrep, shaders, pipelineCache, bufferCache, textureCache):
 
 ## PENDIENTE EXACTO del camino 2 (en orden; cada uno con simulacion, errores metidos, TSan, syntax-only, apagado)
 (2d) HECHO (arriba).
-(2e) Estado del RenderExecutor que escribe la traduccion de un draw (inventario-draw/salida.txt): las 26 escrituras de
-     miembros (m_bindless_* 10, m_delta_* 6, m_descriptor_* 3, m_mesh_* 3, m_bound_images, m_rebind_epoch, m_verify_srt,
-     m_draw_bindless_regions) son del executor: con los executors por hilo de (e) cada worker tiene los suyos; revisar que
-     ninguno sea un puntero a algo compartido. Las 76 estaticas sin atomico: con KYTY_WEAVE, las de diagnostico se saltan
-     fuera del hilo GPU (if (Weave::OffGpuThread()) return) y las de estado (descriptors 2813/2814/2876/2911 sondeo
-     bindless, 5362 done_frame; renderDraw 3657 last_key) -> parcela desconfiada si el worker llega a ellas.
-(2f) Draw del worker: RenderExecutor::WeaveDraw(parcela, draw) = el camino de DrawIndex/DrawAuto -> PrepareDrawRenderState
-     -> ExecutePreparedDraw, con las busquedas de 2a/2b/2c/2d (los sitios: renderDraw.cpp 2927/2949 ObtainBuffer,
-     2955/3522/3561/3593 FindBuffer, 3153 TryGetGraphicsPipeline, 3293/3674 TryGetImage, 1431/1480 FindRenderTarget/
-     FindDepthTarget (AcquireRenderTargets: ademas ClearMeta/TouchMeta escriben -> fallo), descriptors.cpp 5581 FindImage,
-     y el ObtainBuffer/FindImage de ResolveTexture). Cada fallo -> excepcion/codigo "desconfiada" con su motivo; grabacion
-     con el Recorder de (b) en el executor del worker (e). weave-worker: el cuerpo Bodies::make de weave.cpp.
+(2e) [SIGUIENTE] Estaticas sin atomico alcanzables desde el draw (lineas ACTUALES, de
+     `python3 -I tools/weave-b/inventario-draw/inventario.py /tmp/wt-weave-b`, tras 2d):
+     renderDraw.cpp 3478 3479 3657 3762 3763 3880 3881 4408;
+     descriptors.cpp 2813 2814 2876 2911 2926 2927 2956 3160 3161 3177 3218 3230 3396 3487 4075 4143 4144 4147 4315
+       4669 4818 4886 4887 4959 4960 5017 5362 5983;
+     bufferCache.cpp 821 1878 1879 2418 2420 2421 2508 2509 3879 3914 3915 3920 3951 3952 3955 3956 4266 4277 5412 5417
+       5555 5556 5557 7148 7890 8064 8564 10095 10324;
+     textureCache.cpp 1211 1680 2144 2145 2370; pipelineCache.cpp 8806.
+     Regla por sitio: diagnostico (detras de getenv/estadistica) -> `if (Weave::OffGpuThread()) <saltar el bloque>`;
+     estado (descriptors 2813/2814/2876/2911 sondeo bindless, 3160/3161/3177/3218/3230/3396 presupuestos por frame,
+     5362 done_frame; renderDraw 3657 last_key; bufferCache 5412/5417 memo de sync; textureCache 2144/2145 flip) ->
+     el worker NO entra: parcela desconfiada con motivo (hace falta un "Weave::Distrust(motivo)" thread_local que el
+     worker mire al acabar cada draw; hoy no existe: crearlo en weave.h). Los 26 miembros escritos del RenderExecutor
+     son del executor del worker (e): revisar que ninguno apunte a algo compartido (m_bindless_* apunta a los heaps
+     bindless del GraphicContext: COMPARTIDO -> con weave, worker en draw bindless = desconfiada).
+     Simulacion: harness que ejecute cada bloque con 8 hilos (TSan) con y sin la puerta.
+(2f) Draw del worker: RenderExecutor::WeaveDraw(parcela, draw) = DrawIndex/DrawAuto -> PrepareDrawRenderState ->
+     ExecutePreparedDraw con las busquedas sin crear: TryGetGraphicsPipeline(weave_lookup) (2a), FindImageNoCreate (2b),
+     ObtainBufferNoCreate (2c), GetGraphicsProgramsNoCreate (2d, Worker propio por hilo; BeginParcel al empezar).
+     Sitios (renderDraw.cpp, lineas de antes de 2d, buscar por nombre): ObtainBuffer 2927/2949, FindBuffer 2955/3522/
+     3561/3593, TryGetGraphicsPipeline 3153, TryGetImage 3293/3674, FindRenderTarget/FindDepthTarget 1431/1480
+     (AcquireRenderTargets: ClearMeta/TouchMeta escriben -> fallo), descriptors.cpp FindImage 5581, ResolveTexture.
+     Cada fallo -> codigo "desconfiada" con su motivo; grabacion con el Recorder (b) en el executor del worker (e).
+     ATENCION: RecorderRefusal es una excepcion; en Linux los .cpp sin -fexceptions entre throw y catch abortan.
 (2g) Scout minimo propio: hilo Kyty.WeaveRead que recorre la copia de la submision (Weave::Feed) con la vista de respaldo
-     y lecturas vigiladas (c); corta parcelas solo entre dispatches y barreras (todo lo que no sea draw/registro = corte);
-     sin speculation del fork. Quitar weave-wolv-shim.h (Scout::Running()).
-(2h) Empalme en el hilo GPU: SameDrawState (a) con el estado de la parcela; StillResolved/RefreshAtCommit (d) por imagen,
-     GetBufferIfLive + RegisteredSince por bufer, SpliceSerial (b); si algo no coincide: DiscardRecorded y el draw lo hace
-     el hilo GPU. Al aceptar: TouchSpeculated (imagenes) y TouchBuffer/last_use_tick (buferes).
-(2i) Atajos de Wolverine con KYTY_WEAVE=1: barrier-skip/sink, bindless, bufSingle, tex-offload, submit kick, srt-early ->
-     apagarlos en ApplyStartGates o desconfiar (bufSingle y tex-offload ya desconfian en c/d/2b/2c).
-(2j) Logs [weave] (parcelas cortadas/abiertas/desconfiadas con motivo: los nombres ya existen en WeavePipeline::MissName,
-     WeaveImageMissName, WeaveBufferMissName) y [fps-juego]; luego el cmd.
+     y lecturas vigiladas (c); corta parcelas solo entre dispatches y barreras; sin speculation del fork. Quitar
+     weave-wolv-shim.h (Scout::Running()).
+(2h) Empalme en el hilo GPU, ANTES de aceptar: SameDrawState (a); por imagen StillResolved (o StillResolvedExact) con la
+     epoca guardada por el worker + RefreshAtCommit (d); por bufer GetBufferIfLive + RegisteredSince(epoca) (d);
+     WeaveProgramReadsStill(worker.reads) (2d); SpliceSerial (b). Si algo no coincide: DiscardRecorded y el draw lo hace
+     el hilo GPU. Al aceptar: TouchSpeculated (imagenes), TouchBuffer/last_use_tick (buferes), CpuCost::NoteProgram.
+     DESPUES de 2h (pedido): relajar ObtainBufferNoCreate para una region modificada por la GPU que no cambia hasta el
+     empalme (motivo hoy "subida"): solo si una simulacion como sim-buferes con el empalme real da 0 lecturas viejas;
+     si no, se deja como esta.
+(2i) Atajos de Wolverine con KYTY_WEAVE=1 (apagar en ApplyStartGates o desconfiar): barrier-skip/sink, bindless,
+     bufSingle y tex-offload (TryReadGpuCleanBackingWeave ya da false con cualquiera de los dos), submit kick, srt-early,
+     KYTY_MULTI_DRAW_REPLAY (clave &entry.resources, ver 2d).
+(2j) Logs [weave] (parcelas cortadas/abiertas/desconfiadas con motivo: WeavePipeline::MissName, WeaveImageMissName,
+     WeaveBufferMissName, WeaveProgram::MissName) y [fps-juego]; luego el cmd.
 
-## CMD (texto para I:\WOLVERINE\CMD\WEAVE.cmd; NO copiado al PC). Solo util cuando (2f)-(2j) esten hechos: hoy el weave
+## CMD (texto para I:\WOLVERINE\CMD\WEAVE.cmd; NO copiado al PC). Solo util cuando (2e)-(2j) esten hechos: hoy el weave
 ## no arranca (Scout::Running() = false) y el juego va igual que sin el.
 ```
 @echo off
-rem WEAVE.cmd - Wolverine con el render multihilo (weave). Solo activa KYTY_WEAVE en esta ventana; al cerrar no queda nada.
+rem WEAVE.cmd - Wolverine con el render multihilo (weave). Medida en la presentacion, sin DLSS ni FG.
 setlocal
 set KYTY_WEAVE=1
-echo KYTY_WEAVE=%KYTY_WEAVE%  (weave encendido solo para esta partida)
-cd /d "I:\WOLVERINE"
-start "" /wait "Kyty.exe"
-echo Juego cerrado: KYTY_WEAVE quitado.
+echo KYTY_WEAVE=%KYTY_WEAVE%
+echo En el lanzador: reescalador NINGUNO y frame generation APAGADA. Medir en la presentacion del juego.
+cd /d "I:\WOLVERINE\Wolverine PC"
+start "" /wait "Wolverine.exe"
+if not exist "I:\WOLVERINE\Wolverine PC\logs-partidas" mkdir "I:\WOLVERINE\Wolverine PC\logs-partidas"
+copy /y "I:\WOLVERINE\Wolverine PC\wolverine.log" "I:\WOLVERINE\Wolverine PC\logs-partidas\weave-%date:~-4%%date:~3,2%%date:~0,2%-%time:~0,2%%time:~3,2%.log" >nul
+set KYTY_WEAVE=
+echo Log copiado a logs-partidas. KYTY_WEAVE borrada.
 endlocal
+pause
 ```
 (Comprobar el nombre real del lanzador en I:\WOLVERINE antes de copiarlo; en el log buscar [weave] y [fps-juego].)
