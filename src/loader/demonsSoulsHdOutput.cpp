@@ -69,7 +69,10 @@ uint32_t WideOutputWidth() {
 bool Requested() {
 	// KYTY_OUTPUT_HEIGHT: the PS5 Pro path's output at that height (with an upscaler only: the game's own HD path has no
 	// other size).
-	if (const char* upscaler = std::getenv("KYTY_UPSCALER");
+	// (17/12, el usuario: HUD y letras borrosos a 1080p) Como su fork, que no tenia esto: con reescalador la salida del juego
+	// (HUD y composicion) se queda en 3840x2160 y el presentador la escala a la pantalla; KYTY_OUTPUT_HEIGHT solo da la 3D.
+	// (Antes: la salida del juego a KYTY_OUTPUT_HEIGHT, 1080, y el HUD a 1080 estirado a los 1440 del escritorio.)
+	if (const char* upscaler = std::getenv("KYTY_UPSCALER"); false &&
 	    CustomOutputHeight() != 0 && upscaler != nullptr && *upscaler != 0 && std::strcmp(upscaler, "off") != 0)
 		return true;
 	const char* value = std::getenv("KYTY_HD_OUTPUT");
