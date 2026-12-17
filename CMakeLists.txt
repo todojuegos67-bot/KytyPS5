@@ -405,6 +405,21 @@ add_custom_command(
 )
 list(APPEND kyty_emulator_src "${bindless_sweep_shader_header}")
 
+# wolv-weave: nucleo del weave (render multihilo) del fork de DevList1454 (KYTY_WEAVE, apagado por defecto).
+list(APPEND kyty_emulator_src
+	"${KYTY_SOURCE_DIR}/local/weave.h"
+	"${KYTY_SOURCE_DIR}/local/weave-parcel.h"
+	"${KYTY_SOURCE_DIR}/local/weave.cpp"
+	"${KYTY_SOURCE_DIR}/local/weave-wolv-shim.h"
+	"${KYTY_SOURCE_DIR}/local/spin-gate.h"
+	"${KYTY_SOURCE_DIR}/local/live-counters.h"
+	"${KYTY_SOURCE_DIR}/local/local-platform.h"
+	"${KYTY_SOURCE_DIR}/local/local-platform.cpp")
+if(NOT MSVC)
+	# weave.cpp arranca sus hilos dentro de try/catch (std::system_error)
+	set_source_files_properties("${KYTY_SOURCE_DIR}/local/weave.cpp" PROPERTIES COMPILE_OPTIONS "-fexceptions")
+endif()
+
 set(dispatch_indirect_groups_shader_source "${gpu_tiler_shader_dir}/dispatch_indirect_groups.comp")
 set(dispatch_indirect_groups_shader_spv "${gpu_tiler_generated_dir}/dispatch_indirect_groups.spv")
 set(dispatch_indirect_groups_shader_header
