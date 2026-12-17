@@ -31,6 +31,14 @@
 #include "native-resource-state.h"
 #include "shader-warmup-cache.h"
 #include "scene-tags.h"
+#include "shaders-contador.h" // (fork-weave-port, shcache: linea [shaders])
+
+// (shcache) Un pipeline compilado por el driver (no del almacen estatico) despues del primer mapa: cuenta para [shaders].
+static inline void CuentaPipelinePartida(bool from_store, bool render) {
+	if (from_store || SceneTags::Current() == SceneTags::None) return;
+	ShadersContador::g_pipelines_partida.fetch_add(1, std::memory_order_relaxed);
+	if (render) ShadersContador::g_pipelines_render.fetch_add(1, std::memory_order_relaxed);
+}
 #include "live-census.h"
 #include "live-counters.h"
 #include "device-fault.h"
@@ -1769,6 +1777,7 @@ struct PipelineCache::ProgramCache {
 			group.plan_linear_dropped = head.plan.bytes != 0; // (made when the plan comes back: LoadSpilledPlan)
 			group.modules             = std::move(modules);
 			group.cached              = true;
+			ShadersContador::g_disco.fetch_add(1, std::memory_order_relaxed); // (shcache)
 			group.state.store(Prefetch::Done, std::memory_order_relaxed);
 			loaded++;
 		}
@@ -3136,6 +3145,7 @@ struct PipelineCache::ProgramCache {
 					return *taken;
 				translate_ms = front_ms;
 				render_translations++;
+				if (SceneTags::Current() != SceneTags::None) ShadersContador::g_traducidos_partida.fetch_add(1, std::memory_order_relaxed); // (shcache)
 				render_translate_ms +=
 				    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - front_begin).count();
 			} else {
@@ -3168,6 +3178,7 @@ struct PipelineCache::ProgramCache {
 				}
 				CountPermutations(stage, 1);
 				render_translations++;
+				if (SceneTags::Current() != SceneTags::None) ShadersContador::g_traducidos_partida.fetch_add(1, std::memory_order_relaxed); // (shcache)
 				render_translate_ms +=
 				    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - front_begin).count();
 			}
@@ -3321,6 +3332,7 @@ struct PipelineCache::ProgramCache {
 		job.info                  = std::move(module->program);
 		job.record.specialization = std::move(specialization);
 		job.cached                = true;
+		ShadersContador::g_disco.fetch_add(1, std::memory_order_relaxed); // (shcache)
 		return true;
 	}
 
@@ -4525,6 +4537,7 @@ void PipelineCache::ReportSession() {
 	PipelineCacheLog("Made where first needed: {} programs translated ({:.0f} ms), {} pipelines ({:.0f} ms)",
 	                 m_program_cache->render_translations, m_program_cache->render_translate_ms, m_render_pipelines,
 	                 m_render_pipeline_ms);
+	ShadersContador::Linea("fin de sesion"); // (shcache)
 	ReportStaticStore();
 	if (m_played != nullptr) m_played->Report();
 	if (const auto kept = g_pipeline_evictions.kept.load(); kept != 0) {
@@ -5009,6 +5022,7 @@ void PipelineCache::SceneLoop(uint64_t compute_video) {
 				m_program_cache->ReleasePlanPins();
 			}
 			const auto scene = SceneTags::Current();
+			ShadersContador::Linea(SceneTags::Name(scene).c_str()); // (shcache: al cambiar de mapa)
 			if (!m_scene_warmed_all && !m_scenes_warmed.contains(scene)) WarmScene(scene, compute_video, false);
 		}
 	}
@@ -6302,6 +6316,7 @@ void PipelineCache::RunPendingGraphicsPipeline(PendingGraphicsPipeline& pending,
 	                       job->ps_active ? &job->ps_input_info : nullptr, job->pixel_program,
 	                       job->static_params, table ? TablePipelineCache() : m_driver_cache,
 	                       job->native_bindings);
+	CuentaPipelinePartida(LastPipelineFromStore(), false); // (shcache)
 	if (KeepsRemake(m_graphics, *job->pipeline, LastPipelineFromStore())) {
 		GraphicsMakeInputs inputs;
 		inputs.rendering       = job->rendering;
@@ -6665,6 +6680,7 @@ PipelineCache::Pipeline* PipelineCache::CreateGraphicsPipelineImpl(
 	                       m_driver_cache, native_bindings, FirstBuild(m_graphics));
 	const bool from_store = LastPipelineFromStore();
 	NotePlayCompile(from_store, create_begin);
+	CuentaPipelinePartida(from_store, true); // (shcache)
 	m_render_pipelines++;
 	m_render_pipeline_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - create_begin).count();
 	MainPipelineDone();
@@ -6793,6 +6809,7 @@ bool PipelineCache::CreatePrivateGraphicsPipeline(AdoptedCommit& commit, std::sp
 	CreatePipelineInternal(m_graphics, *made, commit.key.rendering, commit.key.vertex_input, vs_input_info, vertex_program,
 	                       ps_input_info, pixel_program, commit.key.static_params, m_driver_cache, false, PipelineBuild::Fast);
 	commit.from_store = LastPipelineFromStore();
+	CuentaPipelinePartida(commit.from_store, false); // (shcache)
 	commit.create_us  = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - begin).count());
 	if (made->pipeline == nullptr || made->pipeline_layout == nullptr) {
@@ -6911,6 +6928,7 @@ PipelineCache::CreateComputePipeline(const ShaderComputeInputInfo& input_info,
 	                       FirstBuild(m_graphics));
 	const bool from_store = LastPipelineFromStore();
 	NotePlayCompile(from_store, create_begin);
+	CuentaPipelinePartida(from_store, true); // (shcache)
 	m_render_pipelines++;
 	m_render_pipeline_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - create_begin).count();
 	MainPipelineDone();
@@ -6973,6 +6991,7 @@ PipelineCache::Pipeline* PipelineCache::TryCreateComputePipeline(const ShaderCom
 		}, SlowLog::HitchThreshold());
 		CreatePipelineInternal(m_graphics, *job->pipeline, job->input_info, job->module, TablePipelineCache(),
 		                       PipelineBuild::Full, true);
+		CuentaPipelinePartida(LastPipelineFromStore(), false); // (shcache)
 		if (KeepsRemake(m_graphics, *job->pipeline, LastPipelineFromStore())) {
 			job->pipeline->remake = std::make_shared<const std::function<void(Pipeline&)>>(
 			    [this, input_info = job->input_info, module = job->module](Pipeline& target) {
