@@ -412,6 +412,9 @@ list(APPEND kyty_emulator_src
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/weavePipelineLookup.h"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/weaveProgramLookup.h"
 	"${KYTY_SOURCE_DIR}/local/weave.cpp"
+	"${KYTY_SOURCE_DIR}/local/weave-walk.h"
+	"${KYTY_SOURCE_DIR}/local/weave-draw.h"
+	"${KYTY_SOURCE_DIR}/local/weave-draw.cpp"
 	"${KYTY_SOURCE_DIR}/local/weave-wolv-shim.h"
 	"${KYTY_SOURCE_DIR}/local/spin-gate.h"
 	"${KYTY_SOURCE_DIR}/local/live-counters.h"
@@ -433,10 +436,45 @@ list(APPEND kyty_emulator_src
 if(NOT MSVC)
 	# weave.cpp arranca sus hilos dentro de try/catch (std::system_error)
 	set_source_files_properties("${KYTY_SOURCE_DIR}/local/weave.cpp" PROPERTIES COMPILE_OPTIONS "-fexceptions")
-	# wolv-weave-b: un Recorder rechaza lo que no puede grabar lanzando CommandScheduler::RecorderRefusal (clang-cl:
-	# /EHsc ya las tiene).
-	set_source_files_properties("${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/commandScheduler.cpp"
-		PROPERTIES COMPILE_OPTIONS "-fexceptions")
+	# wolv-weave-b: un Recorder rechaza lo que no puede grabar lanzando CommandScheduler::RecorderRefusal, y (2f) una
+	# busqueda de cache que un worker del weave no puede hacer sin crear lanza Weave::Refused; el worker los coge en
+	# weave-draw.cpp. Cada .cpp con un marco entre el throw y el catch necesita excepciones (sin ellas el unwinder cruza
+	# sin destructores: candados cogidos, scopes sin cerrar). La lista sale del grafo de llamadas real
+	# (tools/weave-b/grafo-2f/grafo.py, modo eh). clang-cl: /EHsc (el CMAKE_CXX_FLAGS por defecto) ya las tiene.
+	foreach(kyty_weave_eh_source
+			local/weave-draw.cpp
+			graphics/guest_gpu/graphicsRun.cpp
+			graphics/guest_gpu/command_processor/pm4Handlers.cpp
+			graphics/host_gpu/renderer/commandScheduler.cpp
+			graphics/host_gpu/renderer/context.cpp
+			graphics/host_gpu/renderer/renderContext.cpp
+			graphics/host_gpu/renderer/renderDraw.cpp
+			graphics/host_gpu/renderer/renderCompute.cpp
+			graphics/host_gpu/renderer/drawPrep.cpp
+			graphics/host_gpu/renderer/sync.cpp
+			graphics/host_gpu/renderer/colorRenderTarget.cpp
+			graphics/host_gpu/renderer/depthRenderTarget.cpp
+			graphics/host_gpu/renderer/occlusionQueries.cpp
+			graphics/host_gpu/renderer/drawStats.cpp
+			graphics/host_gpu/renderer/gpuTiming.cpp
+			graphics/host_gpu/renderer/pickShader.cpp
+			graphics/host_gpu/renderer/rtSnap.cpp
+			graphics/host_gpu/renderer/indirectDispatch.cpp
+			graphics/host_gpu/renderer/wolverineHudless.cpp
+			graphics/host_gpu/renderer/cache/bufferCache.cpp
+			graphics/host_gpu/renderer/cache/textureCache.cpp
+			graphics/host_gpu/renderer/cache/streamBuffer.cpp
+			graphics/host_gpu/renderer/cache/faultManager.cpp
+			graphics/host_gpu/renderer/image/image.cpp
+			graphics/host_gpu/renderer/image/tiler.cpp
+			graphics/host_gpu/renderer/image/blitHelper.cpp
+			graphics/host_gpu/renderer/pipeline/descriptors.cpp
+			graphics/host_gpu/renderer/pipeline/descriptorHeap.cpp
+			graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+			graphics/host_gpu/renderer/pipeline/bindlessTable.cpp
+			graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.cpp)
+		set_source_files_properties("${KYTY_SOURCE_DIR}/${kyty_weave_eh_source}" PROPERTIES COMPILE_OPTIONS "-fexceptions")
+	endforeach()
 endif()
 
 set(dispatch_indirect_groups_shader_source "${gpu_tiler_shader_dir}/dispatch_indirect_groups.comp")

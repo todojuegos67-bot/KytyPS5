@@ -58,7 +58,7 @@ API='\b(RegistrationEpoch|RegionRegistrationEpoch|RegisteredSince|RegisteredSinc
 check "$API" "$WEAVE|$CACHES"
 check 'WeaveEpochs::|weaveEpochs\.h' "$CACHES"
 for f in bufferCache textureCache; do
-  out=$(awk '/^\/\/ ---- wolv-weave-b pieza \(d\)/{inblk=1} inblk && /^(void|bool|BufferId|const Image\*) [A-Za-z]+::(Register|RegisterImage)\(/{inblk=0} !inblk' src/graphics/host_gpu/renderer/cache/$f.cpp | grep -n -E "$API" | grep -v -E 'WeaveNoteRegistration\((id, insert|image, (true|false))\);|id = RegisteredBuffer\(vaddr, size\); +// la entrada de FindBuffer, sin CreateBuffer')  # (2c): ObtainBufferNoCreate, solo weave
+  out=$(awk '/^\/\/ ---- wolv-weave-b pieza \(d\)/{inblk=1} inblk && /^(void|bool|BufferId|const Image\*) [A-Za-z]+::(Register|RegisterImage)\(/{inblk=0} !inblk' src/graphics/host_gpu/renderer/cache/$f.cpp | grep -n -E "$API" | grep -v -E 'WeaveNoteRegistration\((id, insert|image, (true|false))\);|id = RegisteredBuffer\(vaddr, size\); +// la entrada de FindBuffer, sin CreateBuffer|const auto id = RegisteredBuffer\(vaddr, size\);$')  # (2f): FindBuffer de un worker, tras OffGpuThread  # (2c): ObtainBufferNoCreate, solo weave
   [ -z "$out" ] && echo "ok  $f.cpp: la API de (d) solo dentro de su bloque y en los ganchos" || { echo "$f.cpp: API de (d) fuera de su bloque"; echo "$out"; fail=1; }
   grep -q -E 'if \(Weave::Enabled\(\)\) \[\[unlikely\]\] \{ // wolv-weave-b \(d\): before any registration' src/graphics/host_gpu/renderer/cache/$f.cpp && [ "$(grep -c 'm_weave_regs = ' src/graphics/host_gpu/renderer/cache/$f.cpp)" = 1 ] && echo "ok  $f: m_weave_regs solo con Weave::Enabled()" || { echo "FALTA puerta Weave de m_weave_regs en $f"; fail=1; }
 done
@@ -136,7 +136,15 @@ grep -q -A2 'std::unique_lock weave_lock(m_dirty_ranges_mutex, std::defer_lock);
 # puertas en false el codigo de cada sitio es el de la base. Distrust/TakeDistrust/t_distrust solo en el weave.
 check '\b(TakeDistrust|Distrust)\(|\bt_distrust\b' "$WEAVE"
 D2E='src/graphics/host_gpu/renderer/renderDraw.cpp src/graphics/host_gpu/renderer/pipeline/descriptors.cpp src/graphics/host_gpu/renderer/cache/bufferCache.cpp src/graphics/host_gpu/renderer/cache/textureCache.cpp src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp'
-python3 -I tools/weave-b/sim-estaticas/apagado.py . 419e12b5d $D2E || fail=1
+# (2f): las puertas de 2f (Refuse en la entrada de las busquedas, deudas del empalme, diagnosticos, oclusion, bufer de
+# fallos, anillo y conjuntos) en los mismos y en los demas ficheros que toca 2f, con el mismo apagado.py.
+D2F="$D2E src/graphics/guest_gpu/graphicsRun.cpp src/graphics/guest_gpu/command_processor/pm4Handlers.cpp src/graphics/host_gpu/renderer/occlusionQueries.cpp src/graphics/host_gpu/renderer/cache/faultManager.cpp src/graphics/host_gpu/renderer/cache/streamBuffer.cpp src/graphics/host_gpu/renderer/pipeline/descriptorHeap.cpp src/graphics/host_gpu/timeline.h src/graphics/host_gpu/renderer/cache/bufferCache.h src/graphics/host_gpu/renderer/cache/textureCache.h"
+python3 -I tools/weave-b/sim-estaticas/apagado.py . 419e12b5d $D2F || fail=1
+# (2f): el cuerpo del worker solo en el weave; Refused/Refuse solo dentro de las puertas (apagado.py) o en el weave.
+check 'DrawBodies::|weave-draw\.h|weave-walk\.h|Weave::Walk::' "$WEAVE"
+check '^[^/]*Weave::Refused\b' "$WEAVE"
+check '\bThreadWorker\(' "$WEAVE|^src/graphics/host_gpu/renderer/pipeline/(weaveProgramLookup\.h|pipelineCache\.cpp:[0-9]+:.*WeaveProgram::ThreadWorker\(\), lookup\);)"
+grep -q 'EXIT_IF(t_thread == Thread::None);' src/local/weave.cpp && echo "ok  Weave::Refuse sale si lo llama un hilo que no es del weave" || { echo "FALTA guarda en Refuse"; fail=1; }
 grep -q 'return Active() && t_thread != Thread::None;' src/local/weave.h && grep -q 'if (!OffGpuThread()) \[\[likely\]\]' src/local/weave.h && \
   echo "ok  OffGpuThread/KeepsOut: false sin Weave::Active()" || { echo "FALTA puerta Active en OffGpuThread/KeepsOut"; fail=1; }
 # Protect con 4 argumentos (proteccion anterior): solo write-guard.h

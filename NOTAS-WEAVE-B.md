@@ -431,34 +431,67 @@ drawPrep, shaders, pipelineCache, bufferCache, textureCache):
   ov, spv): renderDraw, descriptors, bufferCache, textureCache, pipelineCache, weave.cpp: Linux 0 errores; mingw solo
   pthread.h:236 (base). Comprobado que el arnes caza un static_assert metido.
 
+## HECHO: pieza (2f) del camino 2 (los workers traducen sus parcelas y graban con el Recorder)
+1. Rechazo por excepcion. `weave.h`: `Weave::Refused{what}` y `Weave::Refuse(what)` (weave.cpp; EXIT si no es un hilo del
+   weave). Puerta en la ENTRADA de cada busqueda que crearia (con `Weave::OffGpuThread()`, false sin weave):
+   ObtainBuffer -> ObtainBufferNoCreate (o Refuse con su motivo), FindBuffer -> RegisteredBuffer, ObtainBufferWritten /
+   ObtainBufferTracked ("escrito"), ObtainBufferForImage, FindImage -> FindImageNoCreate, FindRenderTarget /
+   FindDepthTarget ("draw-targets"), FindTexture ("textura"), TextureCache::MarkGpuWritten / InvalidateMemoryFromGPU,
+   MarkRegionCpuModified, GetGraphicsPrograms -> GetGraphicsProgramsNoCreate con `WeaveProgram::ThreadWorker()` (nuevo:
+   el Worker del hilo), TryGetGraphicsPipeline -> su propio camino weave_lookup, StreamBuffer::Map ("subida-stream"),
+   DescriptorHeap::Commit ("conjunto-descriptores"). GetImage: sin TouchImage en un worker (deuda del empalme).
+   Asi los 31 llamadores que desreferencian siguen sin cambios: el throw corta el draw.
+   -fexceptions (Linux/mingw): la lista sale del grafo de llamadas REAL: `tools/weave-b/grafo-2f/grafo.py <ir> eh`
+   sobre el IR de clang -O0 de todo src/graphics, local, common y kernel (`/tmp/w2f/ir.sh`; cabeceras SPIR-V de
+   mentira con `grafo-2f/stubs.sh`): 706 funciones entre throw y catch en 30 .cpp -> 31 .cpp en CMakeLists.txt (foreach
+   kyty_weave_eh_source). Windows: build-release.bat y build-portable.bat pasan /EHsc (comprobado).
+   Llamadas del camino cuyo unwind va a std::terminate: 7; FaultManager::GetFaultBuffer (noexcept, iniciaba y grababa
+   en la primera llamada) -> ahora KeepsOut("bufer-de-fallos") y m_initialized atomico; las otras 6 estan detras de
+   puertas de 2e/2f (SynchronizeBuffer, InvalidateMemory, bindless, dispatch).
+2. Inventario de los manejadores PM4 (`grafo.py <ir> frontera`, capa pm4Handlers/graphicsRun/pm4Dispatch): los de
+   registros solo escriben HW::Context/Shader/UserConfig del procesador del worker y estaticas `static const` (init
+   con guarda); lo que sale de la capa y su puerta (regla de 2e): LogIndexedDraw (lee g_current_execution, del hilo
+   GPU), ImgRef, LogDrawPacket (lee 49 dwords antes del paquete) -> diagnostico `!OffGpuThread`; CpuCost::Scope ->
+   inactivo en un worker; NumInstances con args indirectos -> KeepsOut("instancias-indirectas"); Occlusion::NoteGuestDraw
+   y CompleteDraw -> el worker no los hace (DEUDA del empalme por draw aceptado); DrawPipe: t_draw_packet es
+   thread_local (false en el worker). Bajo el executor, lo que 2e no inventario (otros modulos): oclusion real
+   (encendida por defecto: estado global) -> KeepsOut("oclusion") si los registros cuentan, y Prepare/Begin/End no tocan
+   el estado; DrawStats, GpuTiming, PickShader, BlackBox, RtSnap, contadores del profiler -> `!OffGpuThread`.
+   Puerta del recorrido (`src/local/weave-walk.h`): el worker solo toma SET_CONTEXT/SH/UCONFIG_REG, INDEX_TYPE/BASE/
+   BUFFER_SIZE, NUM_INSTANCES, NOP simple, marcadores 0/0x4/0xd y DRAW_INDEX_2 / 0x3A / DRAW_INDEX_OFFSET_2 /
+   DRAW_INDEX_AUTO; cualquier otro paquete o un predicado -> parcela desconfiada ("paquete").
+3. `src/local/weave-draw.{h,cpp}` (Bodies::make/release, `DrawBodies::Prepare/Destroy/Make/Release/Fill`): por worker
+   (hecho en el hilo GPU) executors propios (e), Recorder (b) y CommandProcessor propio; por parcela: CopyStateFrom de
+   `Parcel::cp_state` (nuevo), executors frescos, ThreadWorker().BeginParcel, Recorder del hilo con segmento abierto
+   en su productor pasivo, Walk::Run; cada draw en DrawScope con try/catch de Refused y RecorderRefusal y
+   TakeDistrust. Hecha entera: `Result::chunks` (lo grabado), `Result::reads` (ReadLog de los programas), `Result::made`;
+   si no, `Result::spoiled` + `Result::reason`. Nadie llama a Prepare/Fill todavia (2g arranca el weave).
+- Simulacion `tools/weave-b/sim-worker/run.sh [parcelas]` (weave.h, weave.cpp y weave-walk.h REALES): lector con
+  cabeceras PM4 reales, 8 workers, hilo GPU empalmando en orden (revalida paginas y generacion de cada entrada usada;
+  paga las deudas), juego escribiendo/liberando/remapeando, expulsiones bajo Hold, referencia de un hilo. 1 M parcelas,
+  16 M draws: 541 830 aceptadas, 458 170 desconfiadas, 0 DIFERENCIAS de grabacion, 0 en contadores (CompleteDraw,
+  oclusion, diag) y caches, 0 candados/destructores perdidos en los throws. Apagado: 0 diferencias. Errores metidos
+  (50 000 parcelas): 1 el worker crea 799 994 dif. y TSan 24 avisos; 2 coge el rechazo y sigue 798 034; 3 oclusion sin
+  KeepsOut: contadores; 4 el worker paga CompleteDraw: deudas 1 371 928/800 000; 5 no corta en paquetes del hilo GPU
+  151 914; 6 empalme sin revalidar 650 638. TSan normal: 0 avisos.
+- Syntax-only (syn4.sh, ahora con /tmp/wb/stub y /tmp/gen): 16 .cpp, Linux 0 errores; mingw solo pthread.h:236 (base).
+- Apagado = identico: apagado-identico.sh ampliado (apagado.py entiende las puertas de 2f; 14 ficheros: sin las
+  puertas, el texto de 419e12b5d; DrawBodies/Walk/Refused solo en el weave).
+- RIESGOS para 2g/2h: (a) hoy un worker se corta SIEMPRE en AcquireRenderTargets ("draw-targets"), y despues le
+  esperan FindTexture, DescriptorHeap::Commit y StreamBuffer: para que acepte draws reales hace falta lo del fork:
+  objetivos como deuda del hilo GPU (Need Targets), un monton de conjuntos y un anillo de subida por worker. (b) El
+  cierre estatico bajo RenderExecutor::DrawIndex llega a ~21 000 funciones con 349 escrituras a globales no atomicas
+  (incluye caminos que ya cortan las puertas: el grafo no las ve); revisar al quitar los cortes de (a). (c) Funciones
+  inline en cabeceras emitidas tambien por .cpp sin -fexceptions: el enlazador puede quedarse con esa copia (sin
+  limpieza en ese marco). (d) Un fallo de pagina en un worker (ReadMemory) puede llegar al scheduler y lanzar dentro del
+  manejador de fallos: el worker debe leer solo por la vista de respaldo (2g). (e) 101 llamadas indirectas del camino
+  sin seguir; kernel/memory.cpp sin IR (error de la base en memoryAddressSpace.inc con este arnes).
+
 ## PENDIENTE EXACTO del camino 2 (en orden; cada uno con simulacion, errores metidos, TSan, syntax-only, apagado)
 (2d) HECHO (arriba).
 (2e) HECHO (abajo, "HECHO: pieza (2e)").
-(2f) [SIGUIENTE] PLAN EXACTO (medido 17/12 tras 2e, sin codigo aun):
-     1. Rechazo por excepcion, como RecorderRefusal: `Weave::Refused{motivo}` lanzado en la ENTRADA de cada busqueda de
-        cache cuando `Weave::OffGpuThread()` (ObtainBuffer -> ObtainBufferNoCreate, FindImage -> FindImageNoCreate,
-        FindRenderTarget/FindDepthTarget, TryGetGraphicsPipeline -> weave_lookup, GetGraphicsPrograms -> NoCreate con el
-        WeaveProgram::Worker del hilo). Motivo: los 31 llamadores (renderDraw 1301/1305/1431/1480/1734/1892/2485/2927/
-        2949/3153/4954; descriptors 387/1006/1182/1329/1336/5592...) desreferencian el resultado: devolver "nulo" rompe;
-        la excepcion corta el draw y el worker desconfia la parcela entera (el executor del worker se olvida al empezar
-        la siguiente: WeaveForgetCarried). En Linux: -fexceptions en renderDraw.cpp, descriptors.cpp, drawPrep.cpp,
-        bufferCache.cpp, textureCache.cpp, pipelineCache.cpp (CMakeLists.txt l.435-439, como weave.cpp/commandScheduler).
-     2. El cuerpo del worker (Bodies::make) necesita recorrer los paquetes PM4 de la parcela (parcel.commands entre first
-        y end) con un CommandProcessor PROPIO restaurado de parcel.start (CopyStateFrom de (a)): los manejadores de
-        pm4Handlers NO estan en el inventario de 2e (hay que inventariarlos igual: python3 -I tools/weave-b/inventario-draw/
-        inventario.py con raices en los manejadores de registros y draws) antes de llamarlos desde un worker.
-     3. Por draw: DrawScope -> try { DrawIndex/DrawAuto del executor del worker } catch (Refused/RecorderRefusal) ->
-        Weave::TakeDistrust() -> si hay motivo, parcela desconfiada (Result.spoiled) y se deja; Recorder del worker
-        (b) alrededor de la parcela; al acabar, Done.
-     Detalle anterior: Draw del worker: RenderExecutor::WeaveDraw(parcela, draw) = DrawIndex/DrawAuto -> PrepareDrawRenderState ->
-     ExecutePreparedDraw con las busquedas sin crear: TryGetGraphicsPipeline(weave_lookup) (2a), FindImageNoCreate (2b),
-     ObtainBufferNoCreate (2c), GetGraphicsProgramsNoCreate (2d, Worker propio por hilo; BeginParcel al empezar).
-     Sitios (renderDraw.cpp, lineas de antes de 2d, buscar por nombre): ObtainBuffer 2927/2949, FindBuffer 2955/3522/
-     3561/3593, TryGetGraphicsPipeline 3153, TryGetImage 3293/3674, FindRenderTarget/FindDepthTarget 1431/1480
-     (AcquireRenderTargets: ClearMeta/TouchMeta escriben -> fallo), descriptors.cpp FindImage 5581, ResolveTexture.
-     Cada fallo -> codigo "desconfiada" con su motivo; grabacion con el Recorder (b) en el executor del worker (e).
-     ATENCION: RecorderRefusal es una excepcion; en Linux los .cpp sin -fexceptions entre throw y catch abortan.
-(2g) Scout minimo propio: hilo Kyty.WeaveRead que recorre la copia de la submision (Weave::Feed) con la vista de respaldo
+(2f) HECHO (arriba, "HECHO: pieza (2f)").
+(2g) [SIGUIENTE] Scout minimo propio: hilo Kyty.WeaveRead que recorre la copia de la submision (Weave::Feed) con la vista de respaldo
      y lecturas vigiladas (c); corta parcelas solo entre dispatches y barreras; sin speculation del fork. Quitar
      weave-wolv-shim.h (Scout::Running()).
 (2h) Empalme en el hilo GPU, ANTES de aceptar: SameDrawState (a); por imagen StillResolved (o StillResolvedExact) con la

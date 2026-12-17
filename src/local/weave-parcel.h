@@ -16,6 +16,13 @@
 
 namespace LocalVulkanRecording {
 class Apart;
+class ChunkList;
+}
+namespace Libs::Graphics {
+struct CommandProcessorState;
+}
+namespace Libs::Graphics::WeaveProgram {
+class ReadLog;
 }
 
 namespace Weave {
@@ -209,6 +216,15 @@ struct Result {
 	uint64_t evictions = 0;
 	bool     spoiled   = false; // stopped inside a packet, or a packet it took failed: never opened
 	bool     lost      = false; // calls lost: never opened
+	// wolv-weave-b (2f, weave-draw.cpp): why a spoiled parcel was (a lookup's Weave::Refused, a recorder's refusal, a
+	// distrusted site's Weave::Distrust, or the walk's own: a packet it does not take); null when not spoiled.
+	const char* reason = nullptr;
+	// Its calls as its worker's passive producer recorded them, against the placeholder (null: spoiled, or nothing
+	// recorded); replayed in order by the GPU thread at the splice (2h), or dropped (its destructor discards them).
+	std::shared_ptr<LocalVulkanRecording::ChunkList> chunks;
+	// The guest bytes its programs' resource walks read (WeaveProgram::ReadLog): the splice checks them again
+	// (WeaveProgramReadsStill) before it takes the parcel.
+	std::shared_ptr<Libs::Graphics::WeaveProgram::ReadLog> reads;
 	// The slab its blocks and copies went into: its worker's ring (-1 none), where, and the bytes used.
 	struct Slab {
 		int32_t  ring   = -1;
@@ -231,6 +247,9 @@ struct Parcel {
 	const uint32_t*       end   = nullptr;
 	std::shared_ptr<const std::vector<uint32_t>> commands; // the reader's copy of the submission (pooled)
 	Registers                                    start;    // the registers at its first draw
+	// wolv-weave-b (2f): the command processor's whole state at `first` (CommandProcessor::SaveStateTo), from which a
+	// worker restores its own processor (CopyStateFrom); null: no worker takes it (spoiled).
+	std::shared_ptr<const Libs::Graphics::CommandProcessorState> cp_state;
 	uint32_t                                     calls = 0, draws = 0;
 	std::vector<uint32_t>   cuts;            // its stretches' starts after the first, as dword offsets into `commands`
 	std::atomic<uint64_t>   progress {0};    // the dwords its worker has reached
