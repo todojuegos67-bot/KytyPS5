@@ -409,6 +409,7 @@ list(APPEND kyty_emulator_src "${bindless_sweep_shader_header}")
 list(APPEND kyty_emulator_src
 	"${KYTY_SOURCE_DIR}/local/weave.h"
 	"${KYTY_SOURCE_DIR}/local/weave-parcel.h"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/weavePipelineLookup.h"
 	"${KYTY_SOURCE_DIR}/local/weave.cpp"
 	"${KYTY_SOURCE_DIR}/local/weave-wolv-shim.h"
 	"${KYTY_SOURCE_DIR}/local/spin-gate.h"

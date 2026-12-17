@@ -273,6 +273,9 @@ struct GraphicsPipelineBuild {
 
 // A graphics pipeline a worker thread compiles (see PipelineCache::TryGetGraphicsPipeline).
 struct PendingGraphicsPipeline;
+namespace WeavePipeline {
+struct Lookup;
+}
 class PipelineCompiler;
 
 // The owning renderer serializes access, including saves while the GPU is running.
@@ -428,7 +431,10 @@ public:
 	                                 CommandBuffer&                         command,
 	                                 const ShaderPixelInputInfo*            ps_input_info,
 	                                 vk::PrimitiveTopology topology, bool primitive_restart_enable,
-	                                 const GraphicsPrograms& programs, bool may_defer);
+	                                 const GraphicsPrograms& programs, bool may_defer,
+	                                 WeavePipeline::Lookup* weave_lookup = nullptr);
+	// wolv-weave-b (2a): con weave_lookup (solo un worker del weave, dentro de su DrawScope) se busca sin crear:
+	// el pipeline terminado o nullptr con weave_lookup->miss (la parcela se desconfia).
 	Pipeline& GetComputePipeline(const ShaderComputeInputInfo& input_info,
 	                             const ShaderProgram&          compute_program);
 	// v440u: a callable split's dispatch with its built pipeline (GPU thread). Once a shader runs a

@@ -284,7 +284,7 @@ drawPrep, shaders, pipelineCache, bufferCache, textureCache):
 | BufferCache | 88 | 50 | 54 (m_pending_writes, m_write_ticks, m_slot_buffers, m_srt_early*, m_vertex_verify_*, m_predict*, m_bs_* ...) | 56 |
 | TextureCache | 70 | 8 | 18 (m_slot_images, m_image_page_table, m_surface_metas, m_null_images, m_download_images, m_total_used_memory ...) | 22 |
 | PipelineCache | 3 | 4 | 1 (m_graphics_pipelines: 3 emplace en TryGetGraphicsPipeline l.8697, 8829, 8862) | 1 |
-- 59 estaticas locales NO atomicas y sin candado propio (carreras seguras si un worker entra): renderDraw 3478-3479 (tess),
+- 76 estaticas locales NO atomicas y sin candado propio (carreras seguras si un worker entra): renderDraw 3478-3479 (tess),
   3657, 3762-3763, 3880-3881 (census), 4408; descriptors 2813/2814/2876/2911 (sondeo bindless), 4143-4147, 4669, 4818,
   4886-4887, 4959-4960, 5017, 5362, 5983; bufferCache 820, 1877-1878, 2417-2420, 2507-2508, 3878, 3913-3955, 4265-4276,
   5411-5416 (memo de sync), 5554-5556, 7095, 7837, 8011, 8511, 10042, 10271; pipelineCache 8611.
@@ -297,3 +297,21 @@ drawPrep, shaders, pipelineCache, bufferCache, textureCache):
   (2c) BufferCache (ObtainBuffer sin crear: RegisteredBuffer/GetBufferIfLive de (d)), (2d) ProgramCache, (2e) estaticas de
   RenderExecutor a thread_local o desactivadas con KYTY_WEAVE, (2f) weave-draw/weave-worker, (2g) Scout minimo, (2h) empalme,
   (2i) atajos, (2j) logs y cmd.
+
+## HECHO: pieza (2a) del camino 2 (PipelineCache: busqueda sin crear para los workers)
+- `pipeline/weavePipelineLookup.h` (nuevo): `WeavePipeline::Lookup/Miss` (ninguno, pipeline-no-creado, pipeline-compilando),
+  `FindNoCreate` (worker, dentro de Weave::DrawScope: solo find; pipeline terminado o nullptr + motivo), `Publish` (emplace
+  del hilo GPU dentro de Weave::Hold) y `Finish` (FinishPending: pipeline puesto + pending soltado dentro de Hold).
+- `pipelineCache.{h,cpp}`: TryGetGraphicsPipeline(..., `WeavePipeline::Lookup* weave_lookup = nullptr`): con weave_lookup,
+  tras construir la clave (camino puro: lee registros del CommandBuffer del worker, estaticas atomicas, CpuCost::Phase solo
+  activo en el hilo GPU) devuelve FindNoCreate; nunca crea, ni espera, ni cuenta (m_deferred_draws). Los 3 emplace ->
+  Publish; FinishPending -> Finish; destructor con Hold. Sin Weave::Active(), Hold no hace nada: apagado = identico
+  (apagado-identico.sh ampliado: nadie de la base pasa weave_lookup; los 3 emplace solo via Publish).
+- Simulacion `tools/weave-b/sim-pipelines/run.sh [parcelas]` con weave.cpp REAL (Hold/DrawScope) y la cabecera real:
+  8 workers + hilo GPU (crea, deja pendientes, termina, empalma en orden con la referencia de un hilo) + hilo del juego
+  escribiendo/liberando paginas de invitado de donde salen las claves (lectura vigilada por seq). 4 M parcelas, 64 M draws:
+  3 461 774 aceptadas, 538 226 desconfiadas (no-creado, compilando, memoria cambiada), 0 diferencias, 0 estado malo.
+  Errores metidos: BUGX=1 (no mira si compila) 277 diferencias; BUGX=3 (Finish sin Hold y orden roto) diferencias;
+  BUGX=2 (worker sin DrawScope) y BUGX=4 (Publish sin Hold): TSan avisa (rehash/delete del mapa). TSan normal: 0 avisos.
+  (Quitar la comprobacion `!found.pipeline` no da diferencias: con Finish bajo Hold es redundante; se deja como defensa.)
+- Syntax-only pipelineCache.cpp Linux y mingw: 0 errores nuevos (arnes /tmp/wb/syn3.sh = syn.sh + -idirafter spirv-tools).

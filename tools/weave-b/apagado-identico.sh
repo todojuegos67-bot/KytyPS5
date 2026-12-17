@@ -82,6 +82,20 @@ check 'FrameNumber\(\)' "$WEAVE|$RCX|^src/graphics/host_gpu/renderer/renderConte
 [ "$(grep -c 'return Weave::Enabled() && t_executors != nullptr ?' src/graphics/host_gpu/renderer/renderContext.h)" = 2 ] && \
   [ "$(grep -c 't_executors' src/graphics/host_gpu/renderer/renderContext.h)" = 5 ] && \
   echo "ok  t_executors solo se lee tras Weave::Enabled()" || { echo "t_executors leido sin la puerta del weave"; fail=1; }
+# Pieza (2a) del camino 2: pipelines sin crear. FindNoCreate solo con weave_lookup (que solo pasa un worker del weave:
+# ningun llamador de la base lo pasa); Publish/Finish son el emplace y el FinishPending de la base dentro de un
+# Weave::Hold, que sin Weave::Active() no hace nada (un test de un global a 0).
+PCX='^src/graphics/host_gpu/renderer/pipeline/(pipelineCache\.(h|cpp)|weavePipelineLookup\.h):'
+check 'WeavePipeline::FindNoCreate\(' "$WEAVE|$PCX"
+check 'weavePipelineLookup\.h' "$WEAVE|$PCX"
+hits=$(git grep -n -E 'TryGetGraphicsPipeline\(' -- 'src/*.cpp' | grep -v -E "$PCX|$WEAVE")
+nargs=$(git grep -n -A3 -E 'TryGetGraphicsPipeline\(' -- src/graphics/host_gpu/renderer/renderDraw.cpp | grep -c 'weave_lookup\|Lookup')
+[ "$nargs" = 0 ] && echo "ok  TryGetGraphicsPipeline: los llamadores de la base no pasan weave_lookup (nullptr)" || { echo "weave_lookup fuera del weave: $hits"; fail=1; }
+grep -q 'if (weave_lookup != nullptr) \[\[unlikely\]\] {' src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp && echo "ok  FindNoCreate solo tras weave_lookup != nullptr" || { echo "FALTA puerta weave_lookup"; fail=1; }
+[ "$(grep -c 'WeavePipeline::Publish(m_graphics_pipelines, std::move(key), std::move(cached));' src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp)" = 3 ] && \
+  [ "$(grep -c 'm_graphics_pipelines.emplace' src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp)" = 0 ] && \
+  [ "$(grep -c -E '^[[:space:]]+const Weave::Hold hold;$' src/graphics/host_gpu/renderer/pipeline/weavePipelineLookup.h)" = 2 ] && \
+  echo "ok  los 3 emplace y FinishPending: los de la base dentro de Weave::Hold (no-op sin weave)" || { echo "emplace de pipelines fuera de Publish"; fail=1; }
 # Protect con 4 argumentos (proteccion anterior): solo write-guard.h
 hits=$(git grep --untracked -n -E 'VirtualMemory::Protect\([^;]*,[^;]*,[^;]*,' -- 'src/*.cpp' 'src/*.h' 'src/*.inc' | grep -v -E "$WEAVE")
 [ -n "$hits" ] && { echo "ALCANZABLE SIN WEAVE: Protect(old)"; echo "$hits"; fail=1; } || echo "ok  Protect(..., old_mode): solo en el weave"

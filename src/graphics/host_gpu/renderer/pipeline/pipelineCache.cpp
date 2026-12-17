@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/cache/texOffload.h"
 #include "graphics/host_gpu/renderer/pickShader.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/pipeline/weavePipelineLookup.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineStats.h"
 #include "graphics/host_gpu/renderer/rtCost.h"
 #include "graphics/host_gpu/renderer/paintDraws.h"
@@ -7426,6 +7427,7 @@ PipelineCache::~PipelineCache() {
 			}
 		}
 	};
+	const Weave::Hold weave_hold_; // wolv-weave-b (2a): ningun worker dentro de un draw (no-op sin weave)
 	destroy(m_graphics_pipelines);
 	destroy(m_compute_pipelines);
 	DestroyRtShared(m_graphics);
@@ -8386,8 +8388,8 @@ bool PipelineCache::FinishPending(Pipeline& pipeline) {
 		job.done.store(true, std::memory_order_release);
 	}
 	EXIT_NOT_IMPLEMENTED(job.result != vk::Result::eSuccess || job.pipeline == nullptr);
-	pipeline.pipeline = job.pipeline;
-	pipeline.pending.reset();
+	// wolv-weave-b (2a): con los workers del weave fuera (Hold: nada sin Weave::Active()).
+	WeavePipeline::Finish(pipeline, job.pipeline);
 	return true;
 }
 
@@ -8395,7 +8397,8 @@ PipelineCache::Pipeline* PipelineCache::TryGetGraphicsPipeline(
     std::span<const RenderColorInfo> colors, const RenderDepthInfo& depth,
     std::span<const ShaderVertexInputInfo> vertex_info, CommandBuffer& command,
     const ShaderPixelInputInfo* ps_input_info, vk::PrimitiveTopology topology,
-    bool primitive_restart_enable, const GraphicsPrograms& programs, bool may_defer) {
+    bool primitive_restart_enable, const GraphicsPrograms& programs, bool may_defer,
+    WeavePipeline::Lookup* weave_lookup) {
 	const auto& vs_input_info  = vertex_info.front();
 	const auto& vertex_program = programs.vertex[0];
 	const auto& pixel_program  = programs.pixel;
@@ -8602,6 +8605,10 @@ PipelineCache::Pipeline* PipelineCache::TryGetGraphicsPipeline(
 		}
 	}
 
+	// wolv-weave-b (2a): un worker del weave (dentro de su DrawScope) solo busca; nunca crea, nunca espera, no cuenta.
+	if (weave_lookup != nullptr) [[unlikely]] {
+		return WeavePipeline::FindNoCreate(m_graphics_pipelines, key, *weave_lookup);
+	}
 	const auto defer = [&] {
 		Profiler::Add(Profiler::Counter::SkippedPipelinePending);
 		ZeroCompileNote(ZeroCompileEvent::SkippedDraw, 0, 0.0);
@@ -8694,7 +8701,7 @@ PipelineCache::Pipeline* PipelineCache::TryGetGraphicsPipeline(
 				std::fprintf(stderr, "[pipeline-recipes] %llu draws found their pipeline prebuilt\n",
 				             static_cast<unsigned long long>(hits));
 			}
-			auto [iter, inserted] = m_graphics_pipelines.emplace(std::move(key), std::move(cached));
+			auto [iter, inserted] = WeavePipeline::Publish(m_graphics_pipelines, std::move(key), std::move(cached));
 			EXIT_IF(!inserted);
 			return iter->second.get();
 		}
@@ -8826,7 +8833,7 @@ PipelineCache::Pipeline* PipelineCache::TryGetGraphicsPipeline(
 				}
 			}
 		}
-		auto [iter, inserted] = m_graphics_pipelines.emplace(std::move(key), std::move(cached));
+		auto [iter, inserted] = WeavePipeline::Publish(m_graphics_pipelines, std::move(key), std::move(cached));
 		EXIT_IF(!inserted);
 		auto& pipeline = *iter->second;
 		if (!FinishPending(pipeline)) {
@@ -8859,7 +8866,7 @@ PipelineCache::Pipeline* PipelineCache::TryGetGraphicsPipeline(
 
 	EXIT_NOT_IMPLEMENTED(cached->pipeline == nullptr);
 
-	auto [iter, inserted] = m_graphics_pipelines.emplace(std::move(key), std::move(cached));
+	auto [iter, inserted] = WeavePipeline::Publish(m_graphics_pipelines, std::move(key), std::move(cached));
 	EXIT_IF(!inserted);
 
 	return iter->second.get();
