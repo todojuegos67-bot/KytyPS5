@@ -9094,7 +9094,7 @@ void Sample(LogState& L,
 	if (!text.empty()) {
 		static const std::regex re_fps(R"(\[fps\] \d+ frames: mean ([0-9.]+) ms, max ([0-9.]+))");
 		static const std::regex re_f5(R"(Frames \(5 s\): ([0-9.]+) fps)");
-		static const std::regex re_rs(R"(\[[a-z0-9]+\][^\r\n]*?real ([0-9.]+) fps, shown ([0-9.]+) fps)");
+		static const std::regex re_rs(R"(\[[a-z0-9-]+\][^\r\n]*?real ([0-9.]+) fps, shown ([0-9.]+) fps)"); // (17/12) [fsr3-mfg] lleva guion
 		static const std::regex re_x(R"(\[(dlssg|fsr3-mfg)\][^\r\n]*?x(\d))");
 		static const std::regex re_lat(R"(\[lat\] input->present mean ([0-9.]+) ms, p95 ([0-9.]+), max ([0-9.]+); \+scanout ([0-9.]+); fg \+([0-9.]+) \(n (\d+)\)(?:; total ([0-9.]+), p95 ([0-9.]+))?)");
 		std::vector<std::smatch> fm;
@@ -9117,7 +9117,11 @@ void Sample(LogState& L,
 		for (std::sregex_iterator it(text.begin(), text.end(), re_rs), end; it != end; ++it) mr = *it, hr = true;
 		for (std::sregex_iterator it(text.begin(), text.end(), re_lat), end; it != end; ++it) ml = *it, hl = true;
 		if (hx) f.fg_mult = std::atoi(mx[2].str().c_str());
-		if (hr && mr.position(0) > prev_idx && mr[2].str() != mr[1].str()) f.fg_shown = std::round(Num(mr[2])), f.fg_real = std::round(Num(mr[1]));
+		// (17/12) La linea de la FG sale cada 2-5 s ([dlssg]/[fsr3-mfg]): vale si es de las ultimas 6 lineas [fps], no solo
+		// de la ultima (antes casi nunca entraba y el F8 ensenaba solo los reales).
+		const int64_t fg_idx = fm.size() > 6 ? fm[fm.size() - 7].position(0) : -1;
+		(void)prev_idx;
+		if (hr && mr.position(0) > fg_idx && mr[2].str() != mr[1].str()) f.fg_shown = std::round(Num(mr[2])), f.fg_real = std::round(Num(mr[1]));
 		if (hl) {
 			const double add = Num(ml[4]) + Num(ml[5]);
 			f.lat_mean = ml[7].matched ? Num(ml[7]) : Num(ml[1]) + add;
