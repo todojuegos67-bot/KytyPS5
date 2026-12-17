@@ -2458,15 +2458,6 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	sim_set("KYTY_SIM_CPUS", s.sim_cpu == "real" ? "" : s.sim_cpu);
 	sim_set("KYTY_SIM_CPU_VIEJA", s.sim_cpu_vieja ? "1" : ""); // (cpu-vieja)
 	sim_set("KYTY_SIMULATE_RAM_MB", s.sim_ram == "8" ? "8192" : s.sim_ram == "16" ? "16384" : "");
-	// (17/12, el usuario) Modos fijos 30x2 / 40x2 / 45x2 (equipos modestos, la grafica al limite: el weave del render no
-	// gana nada) con 16 GB de RAM o menos (reales o simulados): weave apagado, menos RAM y sin paginar (parpadeos con 16 GB).
-	{
-		const int ram_gb = s.sim_ram == "8" ? 8 : s.sim_ram == "16" ? 16 : pc.ram_gb;
-		if (FixedFg(s) && ram_gb > 0 && ram_gb <= 16 && s.extra.find("KYTY_WEAVE=") == std::string::npos) {
-			env.Set("KYTY_WEAVE", "0");
-			std::printf("[weave] apagado: modo fijo %s con %d GB de RAM (la grafica limita; menos RAM)\n", s.framegen.c_str(), ram_gb);
-		}
-	}
 	env.Set("KYTY_UNLOCK_30", "0");
 	env.Set("KYTY_VSYNC_LOCK", "");
 	env.Set("KYTY_FPS_CAP", "");
