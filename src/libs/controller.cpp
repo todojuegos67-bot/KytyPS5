@@ -179,6 +179,22 @@ struct ScriptedInput {
 	std::atomic<uint32_t>               buttons {0};
 };
 static ScriptedInput g_scripted;
+// Traído de todojuegos67-bot/kytyps5 (GPL-2). KYTY_KBM=1: el stick derecho del ratón, calculado una vez por lectura del
+// pad del juego (hostInput). Sin proveedor (ratón apagado): nada cambia.
+static std::atomic<RightStickProvider> g_right_stick_provider {nullptr};
+static void ApplyRightStickProvider(ControllerState* states, int num) {
+	const auto provider = g_right_stick_provider.load(std::memory_order_acquire);
+	int        x        = 128;
+	int        y        = 128;
+	if (provider == nullptr || !provider(&x, &y)) return;
+	for (int i = 0; i < num; i++) {
+		states[i].axes[static_cast<int>(Axis::RightX)] = x;
+		states[i].axes[static_cast<int>(Axis::RightY)] = y;
+	}
+}
+void SetRightStickProvider(RightStickProvider provider) {
+	g_right_stick_provider.store(provider, std::memory_order_release);
+}
 
 static int64_t SteadyNanoseconds() {
 	return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -946,6 +962,7 @@ int KYTY_SYSV_ABI PadReadState(int handle, PadData* data) {
 
 	Graphics::AntiLag::Input(); // (KYTY_LOW_LATENCY on AMD: a new frame's input; the driver may wait here)
 	g_controller->ReadState(&state, &connected, &connected_count);
+	ApplyRightStickProvider(&state, 1);
 
 	pad_fill_data(data, state, connected, connected_count);
 
@@ -978,6 +995,7 @@ int KYTY_SYSV_ABI PadRead(int handle, PadData* data, int num) {
 		}
 		ret_num = 1;
 	}
+	ApplyRightStickProvider(states, ret_num);
 
 	for (int i = 0; i < ret_num; i++) {
 		pad_fill_data(&data[i], states[i], connected, connected_count);

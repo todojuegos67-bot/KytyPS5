@@ -48,6 +48,7 @@
 #include "frame-gen.h"
 #include "kytyGitVersion.h"
 #include "libs/controller.h"
+#include "local/iconos-botones.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2): el tipo de mando para los iconos
 #include "loader/systemContent.h"
 
 #include <algorithm>
@@ -56,6 +57,7 @@
 #include <cstdlib>
 #include <fmt/format.h>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -320,7 +322,8 @@ static void GameEventKeyboard(WindowLoopState& game, const EventKeyboard& key) {
 			// Deck build: Steam's desktop layout sends Space for one of the Deck's buttons, and a press of it left the game
 			// paused, its picture frozen, 10-28); the Pause key always does.
 			case SDLK_SPACE:
-				if (!HostInputMapsKey(SDLK_SPACE) && HostInputDefaultKeysUsed())
+				// (Traído de todojuegos67-bot/kytyps5, GPL-2) KYTY_KBM: Space is a game key (roll), not pause.
+				if (!HostInputKbmEnabled() && !HostInputMapsKey(SDLK_SPACE) && HostInputDefaultKeysUsed())
 					SetPause(game, !game.paused.load(std::memory_order_acquire));
 				break;
 			case SDLK_PAUSE: SetPause(game, !game.paused.load(std::memory_order_acquire)); break;
@@ -359,6 +362,8 @@ static void GameEventKeyboard(WindowLoopState& game, const EventKeyboard& key) {
 }
 
 static void GameEventMouse([[maybe_unused]] const EventMouse& mb) {
+	// Traído de todojuegos67-bot/kytyps5 (GPL-2). KYTY_KBM (o F7): the motion goes to the mouse camera (not logged).
+	if (mb.motion && !mb.touch && HostInputMouseMotion(mb.motion_x, mb.motion_y)) return;
 #ifdef KYTY_DBG_INPUT
 	if (mb.wheel) {
 		LOGF("Mouse wheel: time = %.04f, %s[%d, %d]\n", mb.timestamp_seconds,
@@ -441,6 +446,107 @@ static void CancelQuitHolds() {
 	}
 }
 
+// Traído de todojuegos67-bot/kytyps5 (GPL-2): el mapa de botones del mando (Mapear mando, KYTY_PAD_MAP), en vivo.
+// KYTY_PAD_MAP (opt-in; unset: the table above): "a=Cross;b=Circle;lefttrigger=L2;back=TouchPad;...". The left side
+// is SDL's gamecontroller name (a b x y back guide start leftstick rightstick leftshoulder rightshoulder dpup dpdown
+// dpleft dpright misc1 paddle1..4 touchpad, and lefttrigger/righttrigger); the right side the PS5 control (Cross
+// Circle Square Triangle L1 R1 L2 R2 L3 R3 Options TouchPad Up Down Left Right) or None. Unlisted inputs keep theirs.
+struct PadRemap {
+	bool     active = false;
+	uint32_t button[SDL_CONTROLLER_BUTTON_MAX] {};
+	uint32_t trigger[2] {Controller::PAD_BUTTON_L2, Controller::PAD_BUTTON_R2};
+	bool     trigger_down[2] {};
+};
+
+static uint32_t PadTargetFromName(std::string_view name, bool* ok) {
+	static constexpr std::pair<std::string_view, uint32_t> names[] = {
+	    {"Cross", Controller::PAD_BUTTON_CROSS},       {"Circle", Controller::PAD_BUTTON_CIRCLE},
+	    {"Square", Controller::PAD_BUTTON_SQUARE},     {"Triangle", Controller::PAD_BUTTON_TRIANGLE},
+	    {"L1", Controller::PAD_BUTTON_L1},             {"R1", Controller::PAD_BUTTON_R1},
+	    {"L2", Controller::PAD_BUTTON_L2},             {"R2", Controller::PAD_BUTTON_R2},
+	    {"L3", Controller::PAD_BUTTON_L3},             {"R3", Controller::PAD_BUTTON_R3},
+	    {"Options", Controller::PAD_BUTTON_OPTIONS},   {"TouchPad", Controller::PAD_BUTTON_TOUCH_PAD},
+	    {"Up", Controller::PAD_BUTTON_UP},             {"Down", Controller::PAD_BUTTON_DOWN},
+	    {"Left", Controller::PAD_BUTTON_LEFT},         {"Right", Controller::PAD_BUTTON_RIGHT},
+	    {"None", 0},
+	};
+	for (const auto& [n, v]: names) {
+		if (n == name) {
+			*ok = true;
+			return v;
+		}
+	}
+	*ok = false;
+	return 0;
+}
+
+static PadRemap BuildPadRemap(const char* text) {
+	PadRemap r;
+	for (int i = 0; i < SDL_CONTROLLER_BUTTON_MAX; i++) r.button[i] = ControllerButtonToPadButton(i);
+	if (text == nullptr || *text == '\0') return r;
+	r.active              = true;
+	std::string_view list = text;
+	while (!list.empty()) {
+		const auto end   = list.find(';');
+		const auto entry = list.substr(0, end);
+		list             = end == std::string_view::npos ? std::string_view {} : list.substr(end + 1);
+		const auto eq    = entry.find('=');
+		if (eq == std::string_view::npos) continue;
+		const std::string source(entry.substr(0, eq));
+		bool              ok     = false;
+		const uint32_t    target = PadTargetFromName(entry.substr(eq + 1), &ok);
+		if (!ok) {
+			LOGF("KYTY_PAD_MAP: unknown target in '%s'\n", std::string(entry).c_str());
+		} else if (source == "lefttrigger" || source == "righttrigger") {
+			r.trigger[source == "lefttrigger" ? 0 : 1] = target;
+		} else if (const auto b = SDL_GameControllerGetButtonFromString(source.c_str());
+		           b != SDL_CONTROLLER_BUTTON_INVALID) {
+			r.button[b] = target;
+		} else {
+			LOGF("KYTY_PAD_MAP: unknown input in '%s'\n", std::string(entry).c_str());
+		}
+	}
+	LOGF("KYTY_PAD_MAP: %s\n", text);
+	return r;
+}
+
+// (remap-f2) The F2 menu's "Mapear mando" changes the map live (HostPadMapSetLive, present thread): the window thread
+// (the only one that reads the map) takes the new text at its next pad event.
+static std::mutex        g_pad_live_mutex;
+static std::string       g_pad_live_text;
+static std::atomic<bool> g_pad_live_pending {false};
+
+void HostPadMapSetLive(const char* map) {
+	std::scoped_lock lock(g_pad_live_mutex);
+	g_pad_live_text = map != nullptr ? map : "";
+	g_pad_live_pending.store(true, std::memory_order_release);
+}
+
+static PadRemap& GetPadRemap() {
+	static PadRemap remap = BuildPadRemap(std::getenv("KYTY_PAD_MAP"));
+	if (g_pad_live_pending.exchange(false, std::memory_order_acquire)) {
+		std::string text;
+		{
+			std::scoped_lock lock(g_pad_live_mutex);
+			text = g_pad_live_text;
+		}
+		remap = BuildPadRemap(text.c_str());
+		if (!remap.active) LOGF("KYTY_PAD_MAP: (default buttons)\n");
+	}
+	return remap;
+}
+
+// A remapped press: L2/R2 as a full trigger pull (the game reads the analog value too).
+static void PadRemapPress(int id, uint32_t target, bool down) {
+	if (target == Controller::PAD_BUTTON_L2) {
+		Controller::SetAxis(id, Controller::Axis::TriggerLeft, down ? 255 : 0);
+	} else if (target == Controller::PAD_BUTTON_R2) {
+		Controller::SetAxis(id, Controller::Axis::TriggerRight, down ? 255 : 0);
+	} else if (target != 0) {
+		Controller::SetButton(id, target, down);
+	}
+}
+
 static void GameEventController([[maybe_unused]] const EventController& f) {
 	// (A new mapping for a connected controller, e.g. from Steam: its buttons arrive mapped from then on.)
 	if (f.remapped) {
@@ -485,6 +591,15 @@ static void GameEventController([[maybe_unused]] const EventController& f) {
 #endif
 
 	if (f.added) {
+		{ // Traído de todojuegos67-bot/kytyps5 (GPL-2). (iconos-xbox) The last pad seen: PlayStation's (DualSense /
+		  // DualShock, any Sony) or another (XInput, Xbox, 8BitDo and the like: Xbox icons).
+			const auto type = SDL_GameControllerTypeForIndex(f.id);
+			if (type != SDL_CONTROLLER_TYPE_UNKNOWN || SDL_IsGameController(f.id) == SDL_TRUE)
+				ButtonIcons::g_pad_kind = SDL_JoystickGetDeviceVendor(f.id) == 0x054C || type == SDL_CONTROLLER_TYPE_PS3 ||
+				                                  type == SDL_CONTROLLER_TYPE_PS4 || type == SDL_CONTROLLER_TYPE_PS5
+				                              ? ButtonIcons::kPs
+				                              : ButtonIcons::kXbox;
+		}
 		// (One that cannot be opened, e.g. gone again by now, stays out: its removal is then ignored too.)
 		if (auto* pad = SDL_GameControllerOpen(f.id); pad != nullptr) {
 			int id = SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad));
@@ -499,7 +614,18 @@ static void GameEventController([[maybe_unused]] const EventController& f) {
 		SDL_GameControllerClose(SDL_GameControllerFromInstanceID(f.id));
 	}
 
-	if (f.down || f.up) {
+	// (remap-back) With a map, a pad without a touch pad keeps its View / Back as the touch pad (back=None or TouchPad).
+	const bool remap_buttons = (f.down || f.up) && GetPadRemap().active &&
+	                           !(f.button == SDL_CONTROLLER_BUTTON_BACK &&
+	                             (GetPadRemap().button[SDL_CONTROLLER_BUTTON_BACK] == 0 ||
+	                              GetPadRemap().button[SDL_CONTROLLER_BUTTON_BACK] == Controller::PAD_BUTTON_TOUCH_PAD) &&
+	                             [&f] {
+		                             auto* pad = SDL_GameControllerFromInstanceID(static_cast<SDL_JoystickID>(f.id));
+		                             return pad != nullptr && SDL_GameControllerGetNumTouchpads(pad) == 0;
+	                             }());
+	if (remap_buttons) {
+		if (f.button >= 0 && f.button < SDL_CONTROLLER_BUTTON_MAX) PadRemapPress(f.id, GetPadRemap().button[f.button], f.down);
+	} else if (f.down || f.up) {
 		auto button = ControllerButtonToPadButton(f.button);
 		// A pad without a touchpad (an Xbox pad's View, others' Back or Select) presses it with that button (issue #197:
 		// otherwise the game's touchpad menu was out of reach); a PlayStation pad's Create button stays the system's.
@@ -530,7 +656,19 @@ static void GameEventController([[maybe_unused]] const EventController& f) {
 		if (touch && f.up) Controller::SetTouchPad(f.id, 0, false, touch_x, 0.5f);
 	}
 
-	if (f.axis) {
+	if (f.axis && GetPadRemap().active && ControllerAxisIsTrigger(f.axis_id) &&
+	    GetPadRemap().trigger[f.axis_id == SDL_CONTROLLER_AXIS_TRIGGERLEFT ? 0 : 1] !=
+	        (f.axis_id == SDL_CONTROLLER_AXIS_TRIGGERLEFT ? Controller::PAD_BUTTON_L2 : Controller::PAD_BUTTON_R2)) {
+		// A trigger on another control: a press past 30%, released below 20%.
+		auto&      remap = GetPadRemap();
+		const int  side  = f.axis_id == SDL_CONTROLLER_AXIS_TRIGGERLEFT ? 0 : 1;
+		const int  value = ControllerAxisValueFromSdl(f.axis_id, f.axis_value);
+		const bool down  = remap.trigger_down[side] ? value > 51 : value > 76;
+		if (down != remap.trigger_down[side]) {
+			remap.trigger_down[side] = down;
+			PadRemapPress(f.id, remap.trigger[side], down);
+		}
+	} else if (f.axis) {
 		const auto axis = ControllerAxisFromSdl(f.axis_id);
 		if (axis != Controller::Axis::AxisMax && !SetStickWithDeadZone(f.id, f.axis_id)) {
 			Controller::SetAxis(f.id, axis,
@@ -625,9 +763,11 @@ void WindowContext::ProcessWindowEvent(const SDL_WindowEvent& event) {
 			break;
 		case SDL_WINDOWEVENT_FOCUS_GAINED:
 			LOGF("Window %" PRIu32 " gained keyboard focus\n", window_event.windowID);
+			HostInputFocus(true); // Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_KBM captures the mouse
 			break;
 		case SDL_WINDOWEVENT_FOCUS_LOST:
 			LOGF("Window %" PRIu32 " lost keyboard focus\n", window_event.windowID);
+			HostInputFocus(false); // and releases it (the held keys let go)
 			break;
 		case SDL_WINDOWEVENT_CLOSE:
 			LOGF("Window %" PRIu32 " closed\n", window_event.windowID);
@@ -666,9 +806,48 @@ void WindowContext::ProcessDisplayEvent(const SDL_DisplayEvent& display) {
 	}
 }
 
+// Traído de todojuegos67-bot/kytyps5 (GPL-2). (iconos-teclado) The last device used, for "Iconos de botones: Automatico":
+// the keyboard or the mouse (with the port's keyboard and mouse on, KYTY_KBM=1) or a pad (a button, or a stick / trigger
+// well past its dead zone). The mouse moving counts past 40 counts within 300 ms (a nudge of the desk does not switch).
+static void NoteInputDevice(const SDL_Event* e) {
+	static const bool kbm = ButtonIcons::KbmOn();
+	const auto        pad = [](SDL_JoystickID which) {
+		auto*      gc   = SDL_GameControllerFromInstanceID(which);
+		const auto type = gc != nullptr ? SDL_GameControllerGetType(gc) : SDL_CONTROLLER_TYPE_UNKNOWN;
+		const bool sony = gc != nullptr && SDL_GameControllerGetVendor(gc) == 0x054C; // Sony: DS3/DS4/DualSense/Edge
+		ButtonIcons::NoteDevice(sony || type == SDL_CONTROLLER_TYPE_PS3 || type == SDL_CONTROLLER_TYPE_PS4 || type == SDL_CONTROLLER_TYPE_PS5
+		                            ? ButtonIcons::kPs
+		                            : ButtonIcons::kXbox);
+	};
+	switch (e->type) {
+		case SDL_KEYDOWN:
+			if (kbm && e->key.repeat == 0) ButtonIcons::NoteDevice(ButtonIcons::kKbm);
+			break;
+		case SDL_MOUSEBUTTONDOWN:
+		case SDL_MOUSEWHEEL:
+			if (kbm) ButtonIcons::NoteDevice(ButtonIcons::kKbm);
+			break;
+		case SDL_MOUSEMOTION: {
+			if (!kbm || ButtonIcons::g_device.load(std::memory_order_relaxed) == ButtonIcons::kKbm) break;
+			static int    acc   = 0;
+			static Uint32 since = 0;
+			if (e->motion.timestamp - since > 300) acc = 0, since = e->motion.timestamp;
+			acc += std::abs(e->motion.xrel) + std::abs(e->motion.yrel);
+			if (acc > 40) acc = 0, ButtonIcons::NoteDevice(ButtonIcons::kKbm);
+			break;
+		}
+		case SDL_CONTROLLERBUTTONDOWN: pad(e->cbutton.which); break;
+		case SDL_CONTROLLERAXISMOTION:
+			if (std::abs(static_cast<int>(e->caxis.value)) > 16000) pad(e->caxis.which);
+			break;
+		default: break;
+	}
+}
+
 void WindowContext::ProcessEvent(double time_s) {
 	auto& game  = loop;
 	auto* event = &game.event;
+	NoteInputDevice(event); // (iconos-teclado)
 	EXIT_IF(SDL_GetEventState(SDL_DISPLAYEVENT) != SDL_ENABLE);
 	// Traído de todojuegos67-bot/kytyps5 (GPL-2): the PC port's options menu takes its events first (none without the port).
 	if (PortLive::g_hooks != nullptr && PortLive::g_hooks->event != nullptr && PortLive::g_hooks->event(*event)) {

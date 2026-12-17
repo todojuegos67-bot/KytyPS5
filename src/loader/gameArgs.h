@@ -11,6 +11,9 @@
 // (loader/demonsSoulsSuperResolution.h), a read of RenderConfig_PS5_Perf.txt gets a copy whose r_Wants4K line asks
 // for display mode 5 (WantsTrinity) instead of 3 (WantsHigh).
 namespace Loader::GameArgs {
+// Traído de todojuegos67-bot/kytyps5 (GPL-2): la velocidad de cámara efectiva con teclado y ratón (0: sin fijar) y si se subió.
+int  KbmCameraSpeed();
+bool KbmCameraSpeedRaised();
 
 // The host file a read-only open of `real` should open instead (empty: `real` itself).
 std::filesystem::path RedirectRead(const std::filesystem::path& real);

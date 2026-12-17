@@ -20,6 +20,7 @@
 #include "local/pvp-bots.h"
 #include "local/niebla-multi.h"
 #include "local/mando-xbox.h"
+#include "local/iconos-botones.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2): iconos de botones Xbox/PS/teclado
 
 #include <algorithm>
 #include <atomic>
@@ -583,6 +584,8 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 					open_name = std::move(copy);
 				} else if (auto args = Loader::GameArgs::RedirectRead(file->real_name); !args.empty()) {
 					open_name = std::move(args);
+				} else if (auto icon = ButtonIcons::RedirectRead(file->real_name); !icon.empty()) { // (iconos-xbox) Traído de todojuegos67-bot/kytyps5 (GPL-2)
+					open_name = std::move(icon);
 				}
 			}
 			result = file->f.Open(open_name, rw_mode);

@@ -16,6 +16,8 @@
 #include "local-platform.h"
 #include "scene-tags.h"
 #include "slow-log.h"
+#include "iconos-botones.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2): iconos de botones en caliente
+#include "mando-xbox.h"
 
 #include <algorithm>
 #include <array>
@@ -1562,8 +1564,48 @@ static const Common::ArchiveFile* KeptArchiveFile(const std::string& host_path) 
 	return file.get();
 }
 
+static int ReadHostFileToGuestRaw(const std::string& host_path, uint64_t file_offset,
+                                  uint64_t destination, uint64_t size, uint64_t* bytes_read);
+
+// Traído de todojuegos67-bot/kytyps5 (GPL-2). (iconos-xbox2) El escritor del cambio en caliente de los iconos de botones:
+// escribe los 128 KiB del estilo nuevo en la textura del juego con la escritura del host (la cache de texturas tira su
+// copia y la vuelve a subir al usarla). Sin cambios de dispositivo no se llama nunca.
+static const bool g_button_icons_writer = [] {
+	ButtonIcons::g_write = [](uint64_t address, const uint8_t* data, uint64_t n, uint64_t /*base*/) {
+		for (uint64_t at = 0; at < n;) {
+			const uint64_t piece = std::min<uint64_t>(0x10000u, n - at);
+			LibKernel::Memory::PrepareHostOverwrite(address + at, piece);
+			std::memcpy(reinterpret_cast<void*>(address + at), data + at, static_cast<size_t>(piece));
+			at += piece;
+		}
+	};
+	return true;
+}();
+
+// Traído de todojuegos67-bot/kytyps5 (GPL-2). (iconos-xbox) ui/textures/buttonicons/_ps5/ps4_*.ctxr: la copia del port
+// (mismo tamano y forma) del estilo en uso; el cuerpo leido se apunta para el cambio en caliente. (mando-xbox) El atlas
+// de la UI (global_pages.ctxr): el dibujo del mando al estilo Xbox.
 static int ReadHostFileToGuest(const std::string& host_path, uint64_t file_offset,
                                uint64_t destination, uint64_t size, uint64_t* bytes_read) {
+	if (host_path.find("buttonicons") != std::string::npos) {
+		const auto real = Common::PathFromUtf8(host_path);
+		if (const auto icon = ButtonIcons::RedirectRead(real); !icon.empty()) {
+			const int r = ReadHostFileToGuestRaw(Common::PathToString(icon), file_offset, destination, size, bytes_read);
+			if (r == OK && bytes_read != nullptr) ButtonIcons::NoteRead(real, file_offset, destination, *bytes_read);
+			return r;
+		}
+	}
+	const int result = ReadHostFileToGuestRaw(host_path, file_offset, destination, size, bytes_read);
+	if (result == OK && bytes_read != nullptr && *bytes_read > 0 && MandoXbox::Wants(host_path)) {
+		const auto n = *bytes_read;
+		LibKernel::Memory::PrepareHostOverwrite(destination, n);
+		MandoXbox::Apply(file_offset, reinterpret_cast<void*>(destination), n);
+	}
+	return result;
+}
+
+static int ReadHostFileToGuestRaw(const std::string& host_path, uint64_t file_offset,
+                                  uint64_t destination, uint64_t size, uint64_t* bytes_read) {
 	if (bytes_read == nullptr) {
 		return LibKernel::KERNEL_ERROR_EINVAL;
 	}

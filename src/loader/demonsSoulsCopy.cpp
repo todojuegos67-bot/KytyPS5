@@ -7,6 +7,7 @@
 #include "kernel/memory.h"
 #include "live-counters.h"
 #include "loader/runtimeLinker.h"
+#include "local/iconos-botones.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2)
 
 #include <algorithm>
 #include <array>
@@ -65,6 +66,9 @@ void* CompareMove(uint64_t to, uint64_t from, size_t size) {
 }
 
 void* KYTY_SYSV_ABI     CoherentMove(void* destination, const void* source, size_t size) {
+	// Traído de todojuegos67-bot/kytyps5 (GPL-2). (iconos-nativas) El cuerpo de un icono de botón (nuestra marca en el
+	// origen): su dirección, para el cambio en caliente (local/iconos-botones.h). Destino no alineado a 64 KiB: sale ya.
+	::ButtonIcons::NoteCopy(destination, source, size, 0);
 	// A move within one range reads bytes it then writes: their GPU data is read back first. Else the destination's is
 	// replaced whole and dropped (Memory::InvalidateMemoryForWrite).
 	const auto to = reinterpret_cast<uint64_t>(destination), from = reinterpret_cast<uint64_t>(source);

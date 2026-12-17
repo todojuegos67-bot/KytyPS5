@@ -27,6 +27,21 @@
 
 namespace Libs::Graphics {
 
+// Traído de todojuegos67-bot/kytyps5 (GPL-2): el teclado y ratón del port (hostInputKbm.cpp). Con KYTY_KBM=1 (o el ratón
+// solo con F7) la entrada va allí; sin él, lo de abajo como siempre.
+namespace KbmPort {
+bool KbmPortInit();
+bool KbmPortMouseOnly();
+bool HostInputKbmEnabled();
+void HostInputKbmSetLive(float sens_factor, float antidz);
+void HostInputFocus(bool focused);
+bool HostInputMouseMotion(int dx, int dy);
+bool HostInputMouseWheel(int y);
+void HostInputKey(int key_code, bool down);
+void HostInputMouseButton(uint8_t mouse_button, bool down);
+void HostInputToggleMouseToJoystick();
+} // namespace KbmPort
+
 namespace {
 
 struct ControlInfo {
@@ -491,7 +506,20 @@ bool SetRelativeMouseMode(bool enabled) {
 } // namespace
 
 void HostInputInit() {
+	KbmPort::KbmPortInit();
 	GetInputMap();
+}
+
+bool HostInputKbmEnabled() {
+	return KbmPort::HostInputKbmEnabled();
+}
+
+void HostInputFocus(bool focused) {
+	KbmPort::HostInputFocus(focused);
+}
+
+bool HostInputMouseMotion(int dx, int dy) {
+	return KbmPort::HostInputMouseMotion(dx, dy);
 }
 
 // The Steam Deck build leaves the keyboard's default pad keys out (KYTY_DECK_KEYBOARD=1 keeps them): started outside
@@ -510,6 +538,10 @@ static bool DefaultKeysUsed() {
 }
 
 void HostInputKey(int key_code, bool down) {
+	if (KbmPort::HostInputKbmEnabled()) {
+		KbmPort::HostInputKey(key_code, down);
+		return;
+	}
 	const auto& map = GetInputMap();
 	if (map.Custom()) {
 		SetInput(Input {NormalizeKey(static_cast<SDL_Keycode>(key_code))}, down);
@@ -528,6 +560,10 @@ bool HostInputDefaultKeysUsed() {
 }
 
 void HostInputMouseButton(uint8_t mouse_button, bool down) {
+	if (KbmPort::HostInputKbmEnabled()) {
+		KbmPort::HostInputMouseButton(mouse_button, down);
+		return;
+	}
 	const auto& map = GetInputMap();
 	if (map.Custom() && mouse_button != 0) {
 		SetInput(Input {SDLK_UNKNOWN, mouse_button}, down);
@@ -569,6 +605,7 @@ static int UpdateWheel(uint64_t now) {
 }
 
 void HostInputMouseWheel(int notches) {
+	if (KbmPort::HostInputMouseWheel(notches)) return; // (KYTY_KBM=1: its wheel bindings)
 	const auto& map = GetInputMap();
 	if (!map.Custom() || notches == 0) return;
 	// (A combo's when its first input is held: Left Shift+Mouse:WheelUp.)
@@ -598,6 +635,12 @@ void HostInputReleaseHeld(bool keys) {
 }
 
 void HostInputToggleMouseToJoystick() {
+	// KYTY_KBM=1: F7 suelta o captura el ratón. Sin él: el ratón solo en el stick derecho, leído en cada lectura del pad
+	// del juego (rápido y preciso; KYTY_MOUSE_TIMER=1: el sondeo de 33 ms de antes).
+	if (KbmPort::HostInputKbmEnabled() || std::getenv("KYTY_MOUSE_TIMER") == nullptr) {
+		KbmPort::HostInputToggleMouseToJoystick();
+		return;
+	}
 	if (g_mouse.enabled) {
 		SetRelativeMouseMode(false);
 		CenterMouseStick();
@@ -720,14 +763,9 @@ bool HostInputWaitEvent(SDL_Event* event) {
 }
 
 // Traído de todojuegos67-bot/kytyps5 (GPL-2)
-void HostInputKbmSetLive(float /*sens_factor*/, float /*antidz*/) {
-	static std::atomic<bool> said {false};
-	if (!said.exchange(true)) std::printf("[port] raton: el cambio se aplica al reiniciar el juego\n");
+void HostInputKbmSetLive(float sens_factor, float antidz) {
+	KbmPort::HostInputKbmSetLive(sens_factor, antidz); // en vivo (hostInputKbm.cpp)
 }
 
-void HostPadMapSetLive(const char* /*map*/) {
-	static std::atomic<bool> said {false};
-	if (!said.exchange(true)) std::printf("[port] mando: el cambio de botones se aplica al reiniciar el juego\n");
-}
 
 } // namespace Libs::Graphics

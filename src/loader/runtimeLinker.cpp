@@ -19,6 +19,7 @@
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
 #include "loader/demonsSoulsIdle.h"
+#include "loader/demonsSoulsCamera.h"
 #include "loader/demonsSoulsPageFree.h"
 #include "loader/demonsSoulsLanguages.h"
 #include "loader/demonsSoulsInventory.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2)
@@ -1639,6 +1640,7 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 	DemonsSoulsRenderSize::Install(m_programs.empty() ? nullptr : m_programs.front());
 	DemonsSoulsSceneGuard::Install(m_programs.empty() ? nullptr : m_programs.front());
 	DemonsSoulsTouchGuard::Install(m_programs.empty() ? nullptr : m_programs.front());
+	DemonsSoulsCamera::InstallNoRamp(m_programs.empty() ? nullptr : m_programs.front()); // Traído de todojuegos67-bot/kytyps5 (GPL-2): cámara con ratón
 	DemonsSoulsLoaderGuard::Install(m_programs.empty() ? nullptr : m_programs.front());
 	DemonsSoulsTextureMips::Install(m_programs.empty() ? nullptr : m_programs.front());
 	DemonsSoulsEnginePools::Install(m_programs.empty() ? nullptr : m_programs.front());

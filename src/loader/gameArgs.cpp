@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/renderer/demonsSouls.h"
 #include "loader/demonsSoulsSuperResolution.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -37,6 +38,41 @@ bool SkipLogos() {
 	return value != nullptr && value[0] == '1';
 }
 
+// Traído de todojuegos67-bot/kytyps5 (GPL-2). (10-25) Teclado y ratón: la velocidad de cámara del juego
+// (cp11_Setting_CameraSpeed) subida a KYTY_KBM_CAM_MIN (10 por defecto; 0 deja la del lanzador) con KYTY_KBM=1.
+struct CamSpeed {
+	int  speed  = 0;
+	int  asked  = 0;
+	bool raised = false;
+};
+const CamSpeed& Cam() {
+	static const CamSpeed c = [] {
+		CamSpeed    r;
+		std::string list;
+		for (const char* name: {"KYTY_GAME_CONVARS", "KYTY_GAME_CONVARS_EXTRA"})
+			if (const char* v = std::getenv(name); v != nullptr) list += std::string(v) + ";";
+		const std::string key = "cp11_Setting_CameraSpeed=";
+		for (size_t at = list.find(key); at != std::string::npos; at = list.find(key, at + 1))
+			r.asked = std::atoi(list.c_str() + at + key.size());
+		r.speed = r.asked;
+		auto is1 = [](const char* name) {
+			const char* v = std::getenv(name);
+			return v != nullptr && v[0] == '1' && v[1] == '\0';
+		};
+		if (is1("KYTY_KBM") || is1("KYTY_KBM_CALIBRATE")) {
+			const char* v     = std::getenv("KYTY_KBM_CAM_MIN");
+			const int   floor = std::clamp(v != nullptr && *v != '\0' ? std::atoi(v) : 10, 0, 15);
+			if (floor > 0 && r.speed < floor) r.speed = floor, r.raised = true;
+		}
+		if (r.raised) {
+			std::printf("Game convars: keyboard and mouse: camera speed %d (asked %d; KYTY_KBM_CAM_MIN, 0 keeps it)\n", r.speed, r.asked);
+			std::fflush(stdout);
+		}
+		return r;
+	}();
+	return c;
+}
+
 const std::string& ExtraLines() {
 	static const std::string lines = [] {
 		std::vector<std::pair<std::string, std::string>> entries; // (name, "name=value")
@@ -64,6 +100,7 @@ const std::string& ExtraLines() {
 			if (SkipLogos()) add("cp11_debug_skipSplashScreens=true");
 		}
 		if (value != nullptr) add(value);
+		if (Cam().raised) add("cp11_Setting_CameraSpeed=" + std::to_string(Cam().speed)); // (teclado y ratón)
 		std::string out;
 		for (const auto& [name, entry]: entries) out += "+" + entry + "\n";
 		return out;
@@ -112,6 +149,9 @@ std::string Contents(const std::filesystem::path& real, Kind kind) {
 }
 
 } // namespace
+
+int KbmCameraSpeed() { return Cam().speed; }       // Traído de todojuegos67-bot/kytyps5 (GPL-2)
+bool KbmCameraSpeedRaised() { return Cam().raised; }
 
 std::filesystem::path RedirectRead(const std::filesystem::path& real) {
 	const auto kind = KindOf(real);

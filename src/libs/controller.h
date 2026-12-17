@@ -85,6 +85,10 @@ void Disconnect(int id);
 void SetButton(int id, uint32_t button, bool down, uint32_t queued_ms = 0);
 void SetAxis(int id, Axis axis, int value);
 void SetRightStick(int id, int x, int y);
+// Traído de todojuegos67-bot/kytyps5 (GPL-2). KYTY_KBM=1: el stick derecho del ratón, una vez por lectura del pad (x, y
+// 0..255, 128 centro); false mientras el ratón no lleva el stick (se lee el del mando).
+using RightStickProvider = bool (*)(int* x, int* y);
+void SetRightStickProvider(RightStickProvider provider);
 void SetTouchPad(int id, int finger, bool down, float x, float y);
 void ResetInputState();
 // Scripted input (live `pad`, automated tours): for `seconds` from now the game reads these stick values (0..255, 128
