@@ -1907,8 +1907,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		}
 		// (modo-grafico vivo, 10/12) Cambiar modo / calidad en el juego cambia la salida del reescalador al momento
 		// (SetOutputSizeLive): encendido por defecto (KYTY_PANTALLA_VIVO=0 a mano lo apaga); con modo, maximo 2160.
-		// (fork) apagada por defecto hasta probarla en el fork: KYTY_PANTALLA_VIVO=1 en extra= la enciende.
-		if (false) if (const char* pv = std::getenv("KYTY_PANTALLA_VIVO"); !(pv != nullptr && pv[0] == '0') && !env.Has("KYTY_PANTALLA_VIVO")) env.Set("KYTY_PANTALLA_VIVO", "1");
+		if (const char* pv = std::getenv("KYTY_PANTALLA_VIVO"); !(pv != nullptr && pv[0] == '0') && !env.Has("KYTY_PANTALLA_VIVO")) env.Set("KYTY_PANTALLA_VIVO", "1");
 		// (12-10 c) Siempre: un Modo grafico elegido en el juego (Extremo / Calidad 2160) sube la salida en vivo aunque se lanzara sin modo.
 		env.Set("KYTY_OUTPUT_MAX_HEIGHT", "2160");
 		env.Set("KYTY_DISPLAY_HEIGHT", std::to_string(res_out_h));
