@@ -76,6 +76,8 @@ namespace {
 
 // The spins before a reader or worker with nothing to do blocks (while the spin gate is open).
 constexpr uint32_t IdleSpins = 2048;
+// wolv-weave-b: la red de seguridad (CutShort): una espera del hilo GPU por el weave mas larga que esto para el weave.
+constexpr uint32_t CutWaitMs = 50;
 
 [[nodiscard]] int64_t NowNs() {
 	return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -197,6 +199,8 @@ struct Runtime {
 };
 
 std::atomic<Runtime*> g_runtime {nullptr};
+std::atomic<uint32_t> g_workers_alive {0};
+std::atomic<uint64_t> g_cut_waits {0}; // (esperas cortadas: CutWaits)
 
 [[nodiscard]] Runtime* Started() noexcept {
 	return g_runtime.load(std::memory_order_acquire);
@@ -319,6 +323,8 @@ void ReaderMain(Runtime& r) {
 	LocalPlatform::SetThreadName("Kyty.WeaveRead");
 	t_thread = Thread::Reader;
 	LeaveRenderCpus();
+	std::printf("[weave] arranque: lector vivo\n");
+	std::fflush(stdout);
 	r.bodies.read();
 }
 
@@ -329,6 +335,11 @@ void WorkerMain(Runtime& r, uint32_t worker) {
 	LocalPlatform::SetThreadName(name);
 	t_thread = Thread::Worker;
 	LeaveRenderCpus();
+	// wolv-weave-b: log de arranque (cuantos workers vivos; el ultimo lo dice).
+	if (const uint32_t alive = g_workers_alive.fetch_add(1, std::memory_order_acq_rel) + 1; alive == r.workers) {
+		std::printf("[weave] arranque: %u/%u workers vivos\n", alive, r.workers);
+		std::fflush(stdout);
+	}
 	for (;;) {
 		const uint64_t ticket = r.take.fetch_add(1, std::memory_order_relaxed);
 		if (!WaitPublished(r, ticket)) return;
@@ -588,6 +599,30 @@ void StopAll() {
 	if (auto* r = Started(); r != nullptr && !r->stopped) Shut(*r);
 }
 
+// wolv-weave-b: la red de seguridad. El lector y los workers dejan de cortar y de tomar parcelas (Stopping), los
+// workers acaban el draw que tengan y salen; el hilo GPU hace todo como sin weave. Los hilos se juntan en StopAll.
+void CutShort(const char* why) noexcept {
+	auto* r = Started();
+	g_cut_waits.fetch_add(1, std::memory_order_relaxed);
+	if (r == nullptr || r->stopping.load(std::memory_order_seq_cst)) return;
+	std::printf("[weave] espera-cortada: %s mas de %u ms; el weave se para para el resto de la partida (el hilo GPU "
+	            "lo hace todo)\n",
+	            why, CutWaitMs);
+	std::fflush(stdout);
+	r->stopping.store(true, std::memory_order_seq_cst);
+	for (uint32_t index = 0; index < ParcelSlots; ++index)
+		r->parcels[index].dropped.store(true, std::memory_order_seq_cst);
+	WakeAll(*r);
+}
+
+void NoteCutWait() noexcept {
+	g_cut_waits.fetch_add(1, std::memory_order_relaxed);
+}
+
+uint64_t TakeCutWaits() noexcept {
+	return g_cut_waits.exchange(0, std::memory_order_relaxed);
+}
+
 // --- Safepoints ---
 
 void Hold::Open() noexcept {
@@ -599,11 +634,25 @@ void Hold::Open() noexcept {
 	// before its next one and stays out: both sides store, then load the other's, seq_cst.)
 	for (uint32_t worker = 0; worker < MaxWorkers; ++worker) {
 		Stall stall("at a safepoint");
-		while (g_gates[worker].busy.load(std::memory_order_seq_cst) != 0)
+		int64_t since = 0;
+		uint32_t looks = 0;
+		while (g_gates[worker].busy.load(std::memory_order_seq_cst) != 0) {
+			// wolv-weave-b: red de seguridad. Un Hold no puede soltar a un worker que esta dentro de un draw (lee lo que
+			// el hilo GPU va a cambiar), pero si la espera pasa de CutWaitMs el weave se para para el resto de la
+			// partida: ninguna parcela mas, el hilo GPU hace todos los draws, y ninguna espera mas (lo dice el log).
+			if ((++looks & 1023u) == 0) {
+				const auto now = NowNs();
+				if (since == 0) since = now;
+				else if (now - since > CutWaitMs * 1'000'000) {
+					CutShort("un Hold esperaba a un worker dentro de un draw");
+					since = INT64_MAX / 2; // (una vez)
+				}
+			}
 			stall.Spin([&](uint32_t waited_ms, const char* what) {
 				std::printf("Weave: the GPU thread has waited %u ms %s (worker %u in a draw)\n", waited_ms, what,
 				            worker + 1);
 			});
+		}
 	}
 	LiveCounters::Add(LiveCounters::WeaveSafepoints);
 }

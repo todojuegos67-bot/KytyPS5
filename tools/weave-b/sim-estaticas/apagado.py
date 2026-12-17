@@ -30,7 +30,18 @@ G2 = True  # (2g: siempre; --2g se acepta por compatibilidad)
 argv = [a for a in sys.argv if a != '--2g']
 W, BASE, files = argv[1], argv[2], argv[3:]
 def strip_weave_blocks(s):
-    return re.sub(r'// ---- wolv-weave-b \((2f-b|2h)\) solo weave\n.*?// ---- fin \((2f-b|2h)\)\n', '', s, flags=re.S)
+    s = re.sub(r'// ---- wolv-weave-b \((2f-b|2h)\) solo weave\n.*?// ---- fin \((2f-b|2h)\)\n', '', s, flags=re.S)
+    # Solo weave en los dos lados: el puente de enlace de WeaveProgramReadsStill (f375f9dd5; solo lo llama el empalme)
+    # y su nombre interno; y el candado de rangos que el arreglo de la pantalla negra quita (en la base estaba detras de
+    # Weave::Active(): con el weave apagado, un unique_lock diferido sin coger = nada; la resta queda igual).
+    s = re.sub(r'namespace Libs::Graphics \{\nbool WeaveProgramReadsStill\(const WeaveProgram::ReadLog& reads\) \{\n'
+               r'\treturn WeaveProgramReadsStillImpl\(reads\);\n\}\n\} // namespace Libs::Graphics\n', '', s)
+    s = s.replace('WeaveProgramReadsStillImpl', 'WeaveProgramReadsStill')
+    s = re.sub(r'\{\s*(//[^\n]*\n\s*)*std::unique_lock weave_lock\(m_dirty_ranges_mutex, std::defer_lock\);\s*'
+               r'if \(Weave::Active\(\)\) \[\[unlikely\]\] \{\s*weave_lock\.lock\(\);\s*\}\s*'
+               r'(for \(const auto \[from, to\]: unwritten\) \{\s*m_gpu_modified_ranges\.Subtract\(from, to - from\);\s*\})\s*\}',
+               r'\2', s)
+    return s
 def strip_comments(s):
     s = re.sub(r'/\*.*?\*/', '', s, flags=re.S)
     return '\n'.join(re.sub(r'//[^"\n]*$', '', l) for l in s.split('\n'))

@@ -7172,16 +7172,11 @@ bool BufferCache::RefineWithWriteBitmap(const Buffer& buffer, uint64_t vaddr, ui
 			}
 		});
 	}
-	{
-		// wolv-weave-b (2d): con el weave, los workers leen m_gpu_modified_ranges con el candado compartido
-		// (HasGpuDirtyBytesShared, Memory::TryReadGpuCleanBackingWeave): esta escritura, como las demas, con el candado.
-		std::unique_lock weave_lock(m_dirty_ranges_mutex, std::defer_lock);
-		if (Weave::Active()) [[unlikely]] {
-			weave_lock.lock();
-		}
-		for (const auto [from, to]: unwritten) {
-			m_gpu_modified_ranges.Subtract(from, to - from);
-		}
+	// (m_dirty_ranges_mutex ya esta cogido desde el principio de la funcion, `lock`: los workers del weave, que leen
+	// m_gpu_modified_ranges con el candado compartido, no ven esta resta a medias. wolv-weave-b: aqui se volvia a
+	// coger con el weave activo -> bloqueo del propio hilo (std::shared_mutex no es recursivo): pantalla negra.)
+	for (const auto [from, to]: unwritten) {
+		m_gpu_modified_ranges.Subtract(from, to - from);
 	}
 	s_refine_dropped += dropped;
 	m_bitmap_dropped_pages += dropped;

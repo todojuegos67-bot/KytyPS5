@@ -19,6 +19,7 @@
 // del hilo GPU. Exige 0 diferencias, 0 descuadres de draws, y que se acepten parcelas.
 // BUGX: 1 sin comparar comandos; 2 sin comparar registros; 3 sin revalidar lecturas; 4 sin revalidar la cache;
 //       5 el tramo empalmado no cuenta su ultimo draw.
+// 6 el candado de rangos sucios cogido dos veces con el weave activo (pantalla negra del 17/12: el vigia dice COLGADO).
 #include "local/weave-cut.h"
 #include "local/weave-parcel.h"
 #include "local/weave-walk.h"
@@ -34,6 +35,7 @@
 #include <memory>
 #include <mutex>
 #include <random>
+#include <shared_mutex>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -79,6 +81,22 @@ static std::atomic<uint64_t> g_pages[Pages];
 static std::mutex            g_game; // el escritor la coge; el hilo GPU la coge para la referencia
 // --- Cache (como BufferCache: la estructura es del hilo GPU, cambios bajo Hold; los workers leen en DrawScope) ---
 static std::mutex                             g_cache_mutex;
+// wolv-weave-b (arreglo pantalla negra): m_dirty_ranges_mutex de BufferCache. El hilo GPU lo coge en exclusiva para
+// restar rangos (RefineWithWriteBitmap, en cada lectura de lo que escribio un dispatch); los workers en compartido
+// (HasGpuDirtyBytesShared). BUGX=6 repite el fallo: con el weave activo se volvia a coger dentro (bloqueo del hilo).
+static std::shared_mutex g_dirty_mutex;
+static uint64_t          g_dirty_ranges = 0;
+static std::atomic<uint64_t> g_progress {0};
+static bool              g_compute_start = false; // ESCENARIO=computo: arranque solo con dispatches (log del 17/12)
+static void RefineWithWriteBitmap() {
+	std::unique_lock lock(g_dirty_mutex);
+	g_dirty_ranges++;
+#if BUGX == 6
+	std::unique_lock weave_lock(g_dirty_mutex, std::defer_lock);
+	if (Weave::Active()) weave_lock.lock();
+#endif
+	g_dirty_ranges--;
+}
 static std::unordered_map<uint32_t, uint64_t> g_cache; // clave -> generacion
 static uint64_t                               g_cache_serial = 0;
 
@@ -173,6 +191,10 @@ static void Make(uint32_t worker, Weave::Parcel& parcel) {
 	r.uses.clear();
 	r.spoiled = true;
 	if (parcel.cp_state == nullptr || parcel.commands == nullptr) return;
+	{
+		std::shared_lock dirty(g_dirty_mutex); // (HasGpuDirtyBytesShared)
+		(void)g_dirty_ranges;
+	}
 	CP              cp   = parcel.cp_state->cp;
 	const uint32_t* copy = parcel.commands->data();
 	struct Ops {
@@ -185,6 +207,10 @@ static void Make(uint32_t worker, Weave::Parcel& parcel) {
 		uint32_t       Register(const uint32_t* p, uint64_t, const char*&) { return ApplyRegister(cp, p); }
 		uint32_t       Draw(const uint32_t* p, uint64_t left, const char*& why) {
 			const Weave::DrawScope scope(worker);
+			// LENTO=1: de vez en cuando un draw de worker tarda 80 ms (red de seguridad: el Hold del hilo GPU corta el
+			// weave a los 50 ms con "[weave] espera-cortada" y el camino termina igual, todo en el hilo GPU).
+			static const bool slow = std::getenv("LENTO") != nullptr;
+			if (slow && (p[1] % 997) == 0) std::this_thread::sleep_for(std::chrono::milliseconds(80));
 			try {
 				r.hashes.push_back(Translate(cp, p, Mode::Worker, &r.reads, &r.uses));
 			} catch (const Weave::Refused& refused) {
@@ -340,6 +366,10 @@ static void Producer(uint64_t submissions, uint32_t seed) {
 				cmds->push_back(H(OpSetSh, count));
 				cmds->push_back(rnd(Regs));
 				for (uint32_t v = 0; v < count; v++) cmds->push_back(rnd(64));
+			} else if (k < 70 && g_compute_start && s < submissions * 3 / 4) {
+				cmds->push_back(H(OpDispatch, 1)); // (arranque solo con computo: ningun draw)
+				cmds->push_back(0xffffffffu);
+				cmds->push_back(rnd(64));
 			} else if (k < 70) {
 				cmds->push_back(H(OpDrawAuto, 1));
 				cmds->push_back(rnd(1000));
@@ -436,6 +466,21 @@ static GpuStats g_s;
 
 int main(int argc, char** argv) {
 	const uint64_t submissions = argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 20000;
+	if (const char* e = std::getenv("ESCENARIO"); e != nullptr && std::strcmp(e, "computo") == 0) g_compute_start = true;
+	// Vigia: si el hilo GPU no avanza en 20 s, esta colgado (pantalla negra).
+	std::thread([] {
+		uint64_t last = ~0ull;
+		for (;;) {
+			std::this_thread::sleep_for(std::chrono::seconds(20));
+			const uint64_t now = g_progress.load();
+			if (now == last) {
+				std::printf("COLGADO: el hilo GPU no avanza (envio %llu)\nFALLO\n", (unsigned long long)now);
+				std::fflush(stdout);
+				std::_Exit(2);
+			}
+			last = now;
+		}
+	}).detach();
 	for (auto& page: g_pages) page.store(0);
 	kyty_local_weave_mode.store(1);
 	kyty_local_weave_workers.store(NWorkers);
@@ -462,6 +507,7 @@ int main(int argc, char** argv) {
 			sub = std::move(g_queue.front());
 			g_queue.pop_front();
 		}
+		g_progress++;
 		if (sub.suspend) {
 			gpu = CP {};
 			continue;
@@ -623,6 +669,9 @@ int main(int argc, char** argv) {
 				ApplyContextOp(gpu, 0);
 			} else if (op == OpDispatch) {
 				if (p[1] != 0xffffffffu) gpu.regs[p[1] % Regs] = p[2];
+				RefineWithWriteBitmap(); // (la lectura de lo escrito por el dispatch)
+				// (Un Hold como los de las caches al compilar el programa de computo.)
+				if (rng() % 8 == 0) { const Weave::Hold hold; }
 			} else if (op == OpIb) {
 				gpu.regs[p[1] % Regs] = p[2];
 			}

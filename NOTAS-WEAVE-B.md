@@ -564,6 +564,22 @@ drawPrep, shaders, pipelineCache, bufferCache, textureCache):
   WeavePayImageDebts pagan antes de saber si el resto pasa (idempotente: el hilo GPU lo repetiria igual). (4) sin la
   maquina: nada de esto se ha ejecutado con Vulkan; si sale cualquier error grafico, KYTY_WEAVE=0 vuelve a la base.
 
+## ARREGLO: pantalla negra de la primera prueba real (17/12, exe f375f9dd5, KYTY_WEAVE=1)
+- CAUSA: `BufferCache::RefineWithWriteBitmap` coge `m_dirty_ranges_mutex` (std::shared_mutex, NO recursivo) al principio
+  (`std::unique_lock lock`) y, con Weave::Active(), lo volvia a coger antes de restar `m_gpu_modified_ranges` (anadido en
+  2d, bb8f0481a, creyendo que la resta iba sin candado). En Windows (SRWLOCK) el hilo se bloquea a si mismo para siempre
+  y deja el candado cogido: el hilo GPU se para en la primera lectura de lo que escribe un dispatch (el log: CS 1..5 y
+  ningun [weave] mas; sin "Weave: the GPU thread has waited", que habria salido si fuera un Hold). En Linux glibc lanza
+  "Resource deadlock avoided". Arreglo: la resta ya va bajo `lock`; se quita el segundo candado.
+- Red de seguridad: Hold::Open que espera a un worker dentro de un draw mas de 50 ms -> `Weave::CutShort`: linea
+  "[weave] espera-cortada", el lector y los workers paran (Stopping) y el hilo GPU lo hace todo. El empalme (Open) ya deja
+  de esperar a los 4 ms y hace los draws el: cuenta en "esperas cortadas" de la linea [weave].
+- Log de arranque: "[weave] arranque: primer envio de la cola 0 en el hilo GPU", "lector vivo", "el lector ve su primer
+  envio", "N/N workers vivos".
+- sim-camino: ESCENARIO=computo (3/4 de los envios solo dispatches), m_dirty_ranges_mutex modelado (hilo GPU en
+  exclusiva en cada dispatch, workers en compartido), Holds en dispatches, vigia (COLGADO si el hilo GPU no avanza 20 s),
+  BUGX=6 repite el doble candado (cazado), LENTO=1 (draws de 80 ms: espera-cortada y termina igual).
+
 ## PENDIENTE EXACTO del camino 2
 (2d)-(2j) HECHO. Siguiente, segun el log de la partida: los motivos [weave] principales. Pedido para despues de 2h:
 relajar ObtainBufferNoCreate para una region modificada por la GPU que no cambia hasta el empalme (motivo "subida"),

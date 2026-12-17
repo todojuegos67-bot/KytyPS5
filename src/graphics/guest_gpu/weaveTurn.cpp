@@ -272,6 +272,11 @@ void ReaderBody() {
 			continue;
 		}
 		Weave::TakeFeed();
+		if (last_seq == 0) {
+			std::printf("[weave] arranque: el lector ve su primer envio (n %llu, %u palabras)\n",
+			            static_cast<unsigned long long>(feed.sequence), feed.dwords);
+			std::fflush(stdout);
+		}
 		// Un hueco (un envio que no llego), un reinicio del procesador o registros distintos vistos por el hilo GPU.
 		if (feed.sequence != last_seq + 1 || feed.reset || g_out_of_step.exchange(false, std::memory_order_acq_rel))
 			in_step = false;
@@ -379,7 +384,11 @@ void Open(CommandProcessor& cp, Weave::Parcel& parcel, const uint32_t* packet) {
 			if (now > deadline || now - last_move > std::chrono::microseconds(500)) break;
 		}
 	}
-	if (state != Weave::Parcel::Done) return Reject(parcel, "worker-tarde");
+	if (state != Weave::Parcel::Done) {
+		// (Red de seguridad: el hilo GPU deja de esperar y hace los draws el mismo; cuenta en "esperas cortadas".)
+		if (state == Weave::Parcel::Taken) Weave::NoteCutWait();
+		return Reject(parcel, "worker-tarde");
+	}
 	auto& result = *parcel.result;
 	if (result.spoiled || result.lost || result.chunks == nullptr || result.chunks->failed)
 		return Reject(parcel, result.reason != nullptr ? result.reason : "grabacion");
@@ -457,7 +466,7 @@ void Report() {
 	const auto take = [](std::atomic<uint64_t>& counter) { return counter.exchange(0, std::memory_order_relaxed); };
 	std::printf("[weave] %.1f s: parcelas cortadas %llu, abiertas %llu, aceptadas %llu, desconfiadas %llu (%.1f %% "
 	            "aceptadas); draws aceptados por fotograma %.1f; motivos: %s; lector: envios %llu, draws vistos %llu, "
-	            "en parcelas %llu, tramos cortos %llu, en paso %llu, sin paso %llu/%llu, sin leer %llu; descuadres %llu\n",
+	            "en parcelas %llu, tramos cortos %llu, en paso %llu, sin paso %llu/%llu, sin leer %llu; descuadres %llu; esperas cortadas %llu\n",
 	            elapsed, static_cast<unsigned long long>(cut), static_cast<unsigned long long>(g_stats.opened),
 	            static_cast<unsigned long long>(g_stats.accepted), static_cast<unsigned long long>(g_stats.distrusted),
 	            g_stats.opened != 0 ? 100.0 * static_cast<double>(g_stats.accepted) / static_cast<double>(g_stats.opened)
@@ -471,7 +480,8 @@ void Report() {
 	            static_cast<unsigned long long>(take(g_reader.sync_missed)),
 	            static_cast<unsigned long long>(take(g_reader.lost_step)),
 	            static_cast<unsigned long long>(take(g_reader.unreadable)),
-	            static_cast<unsigned long long>(g_stats.miscounts));
+	            static_cast<unsigned long long>(g_stats.miscounts),
+	            static_cast<unsigned long long>(Weave::TakeCutWaits()));
 	std::printf("[fps-juego] %.1f (flips del juego en %.1f s)\n", static_cast<double>(flips) / elapsed, elapsed);
 	std::fflush(stdout);
 	g_stats.opened = g_stats.accepted = g_stats.distrusted = g_stats.late = 0;
@@ -529,6 +539,9 @@ uint64_t Feed(std::span<const uint32_t> commands, std::shared_ptr<const std::vec
 void AtSubmission(RenderContext& renderer, CommandProcessor& cp, uint64_t sequence, const uint32_t* commands) {
 	if (!g_tried) {
 		g_tried = true;
+		std::printf("[weave] arranque: primer envio de la cola 0 en el hilo GPU (n %llu)\n",
+		            static_cast<unsigned long long>(sequence));
+		std::fflush(stdout);
 		StartWeave(renderer);
 	}
 	Report();

@@ -85,6 +85,12 @@ void Resume();
 // The GPU thread, before Scout::Stop (the reader and the workers read its write clock): the reader and the workers
 // stopped and joined, Active() false, every held slot let go.
 void StopAll();
+// wolv-weave-b: red de seguridad. El hilo GPU esperaba al weave mas de lo debido: una linea "[weave] espera-cortada", y
+// el lector y los workers dejan de cortar y tomar parcelas (Stopping); el hilo GPU lo hace todo. Los hilos, en StopAll.
+void CutShort(const char* why) noexcept;
+// Una espera del hilo GPU cortada sin parar el weave (el empalme que deja de esperar a un worker); las cuenta [weave].
+void NoteCutWait() noexcept;
+[[nodiscard]] uint64_t TakeCutWaits() noexcept;
 
 enum class Thread : uint8_t { None, Reader, Worker };
 // The calling thread's part in the weave (weave.cpp's threads set theirs). Read only after Enabled() or Active().

@@ -127,9 +127,9 @@ PC=src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
   grep -q 'weave_shared = shared == nullptr;' $PC && \
   echo "ok  programas: altas, no soportados, permutaciones y notas de la base dentro de MaybeHold (no-op sin weave)" || { echo "escritura de programas fuera de MaybeHold"; fail=1; }
 check '\bTryReadGpuCleanBackingWeave\(' "$WEAVE|$PRX|^src/kernel/memory\.(h|cpp):"
-grep -q -A2 'std::unique_lock weave_lock(m_dirty_ranges_mutex, std::defer_lock);' src/graphics/host_gpu/renderer/cache/bufferCache.cpp && \
-  grep -A1 'std::unique_lock weave_lock(m_dirty_ranges_mutex, std::defer_lock);' src/graphics/host_gpu/renderer/cache/bufferCache.cpp | grep -q 'if (Weave::Active()) \[\[unlikely\]\] {' && \
-  echo "ok  RefineWithWriteBitmap: candado de rangos solo con Weave::Active()" || { echo "candado de RefineWithWriteBitmap sin puerta"; fail=1; }
+# Pantalla negra del 17/12: RefineWithWriteBitmap ya tiene m_dirty_ranges_mutex (lock, al principio); no se vuelve a coger.
+grep -q 'weave_lock' src/graphics/host_gpu/renderer/cache/bufferCache.cpp && { echo "RefineWithWriteBitmap vuelve a coger m_dirty_ranges_mutex (bloqueo)"; fail=1; } || \
+  echo "ok  RefineWithWriteBitmap: m_dirty_ranges_mutex una sola vez"
 # Pieza (2e): las puertas de las estaticas del draw. Weave::OffGpuThread() y Weave::KeepsOut() son false sin
 # Weave::Active() (un test de un global a 0): cada linea anadida en los 5 ficheros del draw desde 419e12b5d (antes de
 # 2e), quitadas esas puertas y los comentarios, es el texto de antes salvo llaves (sim-estaticas/apagado.py): con las
