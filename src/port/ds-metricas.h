@@ -15,6 +15,8 @@
 #include <cstdlib>
 #include <thread>
 
+#include "local/native-memory.h"
+
 #if defined(_WIN32)
 #include <windows.h>
 #include <dxgi1_4.h>
@@ -94,9 +96,12 @@ inline void SampleMemory() {
 		return;
 	constexpr double Gb    = 1024.0 * 1024.0 * 1024.0;
 	const uint64_t   reads = PageReads();
-	std::printf("[ram] disponible %.1f GB de %.1f GB, emulador en RAM %.1f GB, comprometido %.1f GB, lecturas de disco por paginacion %llu%s\n",
+	std::printf("[ram] disponible %.1f GB de %.1f GB, emulador en RAM %.1f GB, comprometido %.1f GB, memoria del juego "
+	            "comprometida %.1f GB%s, lecturas de disco por paginacion %llu%s\n",
 	            static_cast<double>(status.ullAvailPhys) / Gb, static_cast<double>(status.ullTotalPhys) / Gb,
 	            static_cast<double>(process.WorkingSetSize) / Gb, static_cast<double>(process.PrivateUsage) / Gb,
+	            static_cast<double>(NativeMemory::CommittedBytes()) / Gb,
+	            NativeMemory::Store().load(std::memory_order_relaxed) != nullptr ? " (mem-nativa)" : " (toda, sin mem-nativa)",
 	            static_cast<unsigned long long>(reads), reads > 0 ? " (SE PAGINO)" : "");
 	if (uint64_t used = 0, budget = 0; VramMiB(&used, &budget))
 		std::printf("[vram] used %llu / budget %llu MiB\n", static_cast<unsigned long long>(used), static_cast<unsigned long long>(budget));
