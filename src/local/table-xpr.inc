@@ -5375,7 +5375,7 @@ std::unique_ptr<RenderExecutor::NativeXprDrawState> RenderExecutor::WorkerCaptur
 		auto* entry = image != nullptr && image->serial == found.serial ? image->SpeculativeEntry() : nullptr;
 		if (entry == nullptr) return nullptr;
 		auto writable = depth.AttachmentWriteAspects() & vk::ImageAspectFlagBits::eStencil;
-		if (depth.depth_write_enable) writable |= vk::ImageAspectFlagBits::eDepth;
+		if (DepthAttachmentWritesDepth(depth)) writable |= vk::ImageAspectFlagBits::eDepth; // (KYTY_SPOT_FIX6)
 		const auto access  = DepthAttachmentAccess(layout, entry->state, entry->subresources.empty(), vk::ImageAspectFlags {}, writable);
 		const auto aspects = ImageViewOps::DepthAspectMask(view.format);
 		rendering.width           = std::min(rendering.width, depth.desc.info.extent.width);

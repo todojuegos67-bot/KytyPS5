@@ -989,8 +989,10 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		auto layout = feedback ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
 		                       : depth_attachment_layout(depth);
 		auto writable = depth.AttachmentWriteAspects() & vk::ImageAspectFlagBits::eStencil;
-		if (depth.depth_write_enable) {
+		if (DepthAttachmentWritesDepth(depth)) {
 			writable |= vk::ImageAspectFlagBits::eDepth;
+			// (KYTY_SPOT_FIX6: a load clear with no depth writes is stored, depthRenderTarget.h.)
+			if (!depth.depth_write_enable) Parpadeos::Nota(Parpadeos::SpotFix6);
 		}
 		const auto pixel_writable = feedback ? writable & ~vk::ImageAspectFlagBits::eDepth : writable;
 		if (static_cast<bool>(image.binding.pixel_sampled_aspects & pixel_writable) ||
