@@ -1638,6 +1638,7 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 	DemonsSoulsIdle::Install(m_programs.empty() ? nullptr : m_programs.front());
 	DemonsSoulsPageFree::Install(m_programs.empty() ? nullptr : m_programs.front());
 	for (auto* program : m_programs) DemonsSoulsCopy::Install(program);
+	for (auto* program : m_programs) DemonsSoulsCopy::InstallMallas(program); // (mallas-nativas)
 	DemonsSoulsGpuPages::Install(m_programs.empty() ? nullptr : m_programs.front());
 	// (The PS5 Pro path first: with the HD output too, that takes only the interface's part.)
 	DemonsSoulsSuperResolution::Install(m_programs.empty() ? nullptr : m_programs.front());

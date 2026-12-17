@@ -19,6 +19,7 @@
 #include "fresh-memory.h"
 #include "texture-offload.h"
 #include "weave.h"
+#include "mallas-nativas.h" // (mallas-nativas: KYTY_MALLAS_NATIVAS) Traído de todojuegos67-bot/kytyps5 (GPL-2)
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
 #include "vulkan-recording.h"
 #endif
@@ -3441,6 +3442,41 @@ BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
 		auto& buffer = m_slot_buffers[*owner];
 		if (buffer.IsInBounds(vaddr, size)) {
 			return *owner;
+		}
+	}
+	// (mallas-nativas, KYTY_MALLAS_NATIVAS=1) Un rango de una malla del juego sin buffer: el buffer sobre la malla entera,
+	// por este mismo camino (lo registra Register, lo ven lector y workers del weave por la tabla de paginas), y solo
+	// si nada registrado toca el bloque ampliado (ninguna union). local/mallas-nativas.h.
+	if (MallasNativas::On()) [[unlikely]] {
+		uint64_t block_lo = 0, block_hi = 0, lo = 0, hi = 0;
+		uint32_t sections = 0;
+		if (MallasNativas::Find(vaddr, size, &block_lo, &block_hi, &sections)) {
+			const auto any_overlap = [&](uint64_t a, uint64_t b) {
+				auto it = m_buffers.lower_bound(a);
+				if (it != m_buffers.begin()) {
+					const auto& previous = m_slot_buffers[std::prev(it)->second];
+					if (previous.CpuAddress() + previous.Size() > a) return true;
+				}
+				return it != m_buffers.end() && it->first < b;
+			};
+			if (MallasNativas::Decide(CACHING_PAGESIZE, vaddr, size, block_lo, block_hi, any_overlap, &lo, &hi)) {
+				auto&          r          = MallasNativas::Get();
+				const uint64_t unregister = m_unregister_epoch;
+				const auto     id         = CreateBuffer(lo, hi - lo);
+				if (m_unregister_epoch != unregister) r.joins_by_widen.fetch_add(1, std::memory_order_relaxed);
+				const uint64_t nlo = vaddr / TRACKER_REGION_SIZE, nhi = (vaddr + size - 1) / TRACKER_REGION_SIZE;
+				r.regions_extra.fetch_add((nlo - lo / TRACKER_REGION_SIZE) + ((hi - 1) / TRACKER_REGION_SIZE - nhi),
+				                          std::memory_order_relaxed);
+				r.widened.fetch_add(1, std::memory_order_relaxed);
+				r.widened_bytes.fetch_add(hi - lo, std::memory_order_relaxed);
+				r.requested_bytes.fetch_add(((vaddr + size + CACHING_PAGESIZE - 1) & ~(CACHING_PAGESIZE - 1)) -
+				                                (vaddr & ~(CACHING_PAGESIZE - 1)),
+				                            std::memory_order_relaxed);
+				r.avoided.fetch_add(sections > 0 ? sections - 1 : 0, std::memory_order_relaxed);
+				MallasNativas::MarkWidened(block_lo);
+				MallasNativas::MaybeLog();
+				return id;
+			}
 		}
 	}
 	return CreateBuffer(vaddr, size);
