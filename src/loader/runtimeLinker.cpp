@@ -29,6 +29,7 @@
 #include "loader/demonsSoulsGpuPages.h"
 #include "loader/demonsSoulsRenderSize.h"
 #include "loader/demonsSoulsSceneGuard.h"
+#include "loader/demonsSoulsSkipIntro.h"
 #include "loader/demonsSoulsHdOutput.h"
 #include "loader/demonsSoulsSuperResolution.h"
 #include "loader/demonsSoulsLoaderGuard.h"
@@ -1641,6 +1642,7 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 	DemonsSoulsRenderSize::Install(m_programs.empty() ? nullptr : m_programs.front());
 	DemonsSoulsSceneGuard::Install(m_programs.empty() ? nullptr : m_programs.front());
 	DemonsSoulsTouchGuard::Install(m_programs.empty() ? nullptr : m_programs.front());
+	DemonsSoulsSkipIntro::Install(m_programs.empty() ? nullptr : m_programs.front()); // Traído de kytyps5 (GPL-2): KYTY_SKIP_INTRO
 	DemonsSoulsCamera::InstallNoRamp(m_programs.empty() ? nullptr : m_programs.front()); // Traído de todojuegos67-bot/kytyps5 (GPL-2): cámara con ratón
 	DemonsSoulsLoaderGuard::Install(m_programs.empty() ? nullptr : m_programs.front());
 	DemonsSoulsTextureMips::Install(m_programs.empty() ? nullptr : m_programs.front());
