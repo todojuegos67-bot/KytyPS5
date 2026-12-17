@@ -8908,6 +8908,7 @@ struct LogState {
 	uint64_t    pos = 0;
 	std::string kind, ratio, xess_ver, preset, fsr_ver;
 	int         in_h = 0, out_h = 0, native = 0;
+	int         sr_in = 0, sr_out = 0, swap_h = 0; // (12-17) reales de esta partida: "Super resolution: color/output image WxH", swapchain
 	bool        dlss_ready = false, force4k = false;
 	bool        dlss5_on = false; // (11-11) "DLSS 5: on, evaluate OK" seen in the log
 	int64_t     last_key = -1;
@@ -9076,6 +9077,13 @@ void Sample(LogState& L,
 			}
 		}
 		if (last(part, re_native, mm)) L.native = std::atoi(mm[2].str().c_str());
+		// (12-17, el usuario: "las metricas no ponen lo que dan") la 3D, la salida del reescalador y la pantalla de verdad
+		static const std::regex re_sr_in(R"(Super resolution: color image \S+ (\d{3,4})x(\d{3,4}))");
+		static const std::regex re_sr_out(R"(Super resolution: output image \S+ (\d{3,4})x(\d{3,4}))");
+		static const std::regex re_swap(R"(\[fg-swapchain\] creado[^\r\n]*? (\d{3,4})x(\d{3,4}))");
+		if (last(part, re_sr_in, mm)) L.sr_in = std::atoi(mm[2].str().c_str());
+		if (last(part, re_sr_out, mm)) L.sr_out = std::atoi(mm[2].str().c_str());
+		if (last(part, re_swap, mm)) L.swap_h = std::atoi(mm[2].str().c_str());
 	}
 	struct {
 		double mean = 0, max = 0, fps = 0, fg_shown = 0, fg_real = 0, lat_mean = 0, lat_p95 = 0;
@@ -9163,6 +9171,7 @@ void Sample(LogState& L,
 			const uint32_t g = Loader::DemonsSoulsRenderSize::GameOutputHeight();
 			const uint32_t d = g != 0 ? g : Loader::DemonsSoulsRenderSize::g_lod_display_height;
 			if (d != 0) out_h = static_cast<int>(d);
+			if (L.sr_out != 0) out_h = L.sr_out; // (12-17) la imagen de salida real del reescalador manda
 		}
 		std::string rk, mode, res, model;
 		const auto mode_name = [](const std::string& label) {
@@ -9186,6 +9195,10 @@ void Sample(LogState& L,
 				in_h  = static_cast<int>(now_in);
 				ratio = Fmt(" (x%.3g)", out_h / static_cast<double>(in_h));
 			}
+			if (L.sr_in != 0 && L.sr_out != 0) { // (12-17) las imagenes reales del reescalador en esta partida
+				in_h  = L.sr_in;
+				ratio = Fmt(" (x%.3g)", out_h / static_cast<double>(in_h));
+			}
 			res = in_h != 0 ? Fmt("%dp %s %dp%s", in_h, arrow, out_h, ratio.c_str()) : Fmt("%s %dp", arrow, out_h);
 			if (kind == "DLSS") {
 				std::string pk = L.preset;
@@ -9203,6 +9216,7 @@ void Sample(LogState& L,
 		else if (scale_label.find("juego") != std::string::npos) rk = I18n::T("Juego"), res = Fmt("%sp %s %dp", scale_label.substr(0, scale_label.find('p')).c_str(), arrow, out_h), model = I18n::T("reescalado del juego");
 		else if (L.native != 0) rk = I18n::T("Nativo"), res = Fmt("%dp %s %dp", L.native, arrow, out_h);
 		else rk = scale_label;
+		if (!res.empty() && L.swap_h != 0 && L.swap_h != out_h) res += Fmt(" %s %dp", arrow, L.swap_h); // (12-17) pantalla real
 		if (scale_label.rfind("FSR 4", 0) == 0 && rk == "FSR") rk = "FSR 4", mode = scale_label.substr(6), model = I18n::T("FSR 4 (IA, modelo v07)");
 		// (11-11) DLSS 5 in the Modelo row: the level it was launched with; "activo" once the log says it evaluates.
 		if (!g_rt.launched.dlss5.empty() && g_rt.launched.dlss5 != "0") {
