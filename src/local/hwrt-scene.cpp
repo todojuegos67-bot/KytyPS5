@@ -489,6 +489,9 @@ struct FramePayload {
 
 std::array<float, 16> g_inv {};
 std::array<float, 4>  g_cam {};
+// (fork-weave-rt3) La view-projection del ultimo fotograma con camara (SceneCamera: el hibrido de los Reflejos RT).
+std::array<float, 16> g_scene_vp {};
+bool                  g_scene_vp_valid = false;
 
 void EndFrame(GraphicContext& graphics, vk::CommandBuffer command) {
 	const auto start = std::chrono::steady_clock::now();
@@ -806,6 +809,7 @@ void EndFrame(GraphicContext& graphics, vk::CommandBuffer command) {
 	g.slot        = (g.slot + 1) % Slots;
 	g.next_record = NullRecords;
 	g.captured = g.builds = g.build_tris = g.checks = g.refits_frame = 0;
+	if (g.have_camera) g_scene_vp = g.view_proj, g_scene_vp_valid = true; // (fork-weave-rt3: SceneCamera)
 	g.have_camera = false;
 	g.cpu_after_ms += Ms(start);
 	MaybeLog();
@@ -1008,6 +1012,14 @@ bool CurrentRayScene(RayScene& out) {
 	out.tlas = reinterpret_cast<uint64_t>(static_cast<VkAccelerationStructureKHR>(g.tlas));
 	out.info = vk::Buffer(g.rayinfo[g.ray_slot].buffer);
 	out.size = sizeof(RayInfo);
+	return true;
+}
+
+bool SceneCamera(std::array<float, 16>& vp) {
+	if (!Active()) return false;
+	std::lock_guard lock(g.mutex);
+	if (!g_scene_vp_valid) return false;
+	vp = g_scene_vp;
 	return true;
 }
 

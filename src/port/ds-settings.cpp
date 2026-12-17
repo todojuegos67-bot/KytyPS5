@@ -546,7 +546,8 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	boo("rend_shaders_lane_local", s->perf_lane_wide);
 	str("reflejos_rt", s->rt_ss_refl);
 	str("path_tracing", s->path_tracing); // (pt1)
-	if (s->rt_ss_refl == "6") s->rt_ss_refl = "3"; // (rtback, as 9589439) Hibrido gone: its screen-space part, Alto
+	// (fork-weave-rt3) Reflejos RT traídos al fork weave (rt-reflections.cpp): el Híbrido (6) vuelve a ser el suyo (Alto + el
+	// relleno por TLAS de hwrt-scene, KYTY_RT_REFLECTIONS_HYBRID); antes (rtback) pasaba a Alto.
 	str("nitidez_reflejos_rt", s->rt_refl_sharp);
 	str("ondas_agua_reflejos", s->rt_refl_waves);
 	str("luz_rt_pantalla", s->rt_ssgi);

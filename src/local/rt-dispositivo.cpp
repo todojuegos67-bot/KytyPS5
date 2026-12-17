@@ -103,7 +103,8 @@ bool CapturaGbuffer() {
 	if (!RtDispositivo::Pedido()) return false; // apagado: una sola lectura cacheada, nada mas
 	if (!RtDispositivo::Activo()) return false; // (aun sin dispositivo, o sin soporte: no se cachea nada)
 	static const bool efectos =
-	    EfectoPedido("KYTY_HWRT_REFL") || EfectoPedido("KYTY_HWRT_SHADOW") || EfectoPedido("KYTY_HWRT_LIGHTS");
+	    EfectoPedido("KYTY_HWRT_REFL") || EfectoPedido("KYTY_HWRT_SHADOW") || EfectoPedido("KYTY_HWRT_LIGHTS") ||
+	    EfectoPedido("KYTY_RT_REFLECTIONS_HYBRID"); // (fork-weave-rt3: Reflejos RT Hibrido, el TLAS donde falla el rayo de pantalla)
 	return efectos;
 }
 void NotarCorte(uint32_t draws_fuera) {

@@ -510,6 +510,36 @@ add_custom_command(
 	VERBATIM
 )
 list(APPEND kyty_emulator_src "${hwrt_gather_header}")
+# (fork-weave-rt3) Traído de kyty-base-multihilo: KYTY_RT_REFLECTIONS, los Reflejos RT en pantalla (src/local/rt-reflections.cpp).
+set(rt_reflections_source "${KYTY_SOURCE_DIR}/local/rt-reflections.comp")
+set(rt_reflections_spv "${gpu_tiler_generated_dir}/rt_reflections.spv")
+set(rt_reflections_header "${gpu_tiler_generated_dir}/rt_reflections_spv.h")
+add_custom_command(
+	OUTPUT "${rt_reflections_header}"
+	COMMAND ${CMAKE_COMMAND} -E make_directory "${gpu_tiler_generated_dir}"
+	COMMAND "${KYTY_GLSLANG_VALIDATOR}" -V --target-env vulkan1.3 -Os
+	        -o "${rt_reflections_spv}" "${rt_reflections_source}"
+	COMMAND ${CMAKE_COMMAND} -DINPUT=${rt_reflections_spv} -DOUTPUT=${rt_reflections_header}
+	        -DSYMBOL=RT_REFLECTIONS_SPV -P "${KYTY_SOURCE_DIR}/embed_spirv.cmake"
+	DEPENDS "${rt_reflections_source}" "${KYTY_SOURCE_DIR}/embed_spirv.cmake"
+	VERBATIM
+)
+list(APPEND kyty_emulator_src "${rt_reflections_header}")
+# (fork-weave-rt3) Traído de kyty-base-multihilo: KYTY_RT_REFLECTIONS, el relleno por TLAS del Hibrido (src/local/rt-reflections.cpp).
+set(rt_refl_hw_source "${KYTY_SOURCE_DIR}/local/rt-refl-hw.comp")
+set(rt_refl_hw_spv "${gpu_tiler_generated_dir}/rt_refl_hw.spv")
+set(rt_refl_hw_header "${gpu_tiler_generated_dir}/rt_refl_hw_spv.h")
+add_custom_command(
+	OUTPUT "${rt_refl_hw_header}"
+	COMMAND ${CMAKE_COMMAND} -E make_directory "${gpu_tiler_generated_dir}"
+	COMMAND "${KYTY_GLSLANG_VALIDATOR}" -V --target-env vulkan1.3 -Os
+	        -o "${rt_refl_hw_spv}" "${rt_refl_hw_source}"
+	COMMAND ${CMAKE_COMMAND} -DINPUT=${rt_refl_hw_spv} -DOUTPUT=${rt_refl_hw_header}
+	        -DSYMBOL=RT_REFL_HW_SPV -P "${KYTY_SOURCE_DIR}/embed_spirv.cmake"
+	DEPENDS "${rt_refl_hw_source}" "${KYTY_SOURCE_DIR}/embed_spirv.cmake"
+	VERBATIM
+)
+list(APPEND kyty_emulator_src "${rt_refl_hw_header}")
 # Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_SSR, los reflejos en pantalla (ssr.comp).
 set(ssr_source "${KYTY_SOURCE_DIR}/local/ssr.comp")
 set(ssr_spv "${gpu_tiler_generated_dir}/ssr.spv")
@@ -617,6 +647,9 @@ list(APPEND kyty_emulator_src
 	"${KYTY_SOURCE_DIR}/local/hwrt-puro.h"
 	"${KYTY_SOURCE_DIR}/local/hwrt-scene.h"
 	"${KYTY_SOURCE_DIR}/local/hwrt-scene.cpp"
+	"${KYTY_SOURCE_DIR}/local/rt-reflections.h" # (fork-weave-rt3) Traído de kyty-base-multihilo: KYTY_RT_REFLECTIONS
+	"${KYTY_SOURCE_DIR}/local/rt-reflections.cpp"
+	"${KYTY_SOURCE_DIR}/local/rt-refl-captura.cpp"
 	"${KYTY_SOURCE_DIR}/local/ssgi.h" # Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_SSGI
 	"${KYTY_SOURCE_DIR}/local/ssgi.cpp"
 	"${KYTY_SOURCE_DIR}/local/ssr.h" # Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_SSR

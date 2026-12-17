@@ -31,6 +31,7 @@
 #include "frame-gen.h"
 #include "gbuf-captura.h" // (fork-weave-efectos) KYTY_SSGI / KYTY_SSR: la copia del G-buffer
 #include "hwrt-scene.h"   // (fork-weave-rt2) KYTY_HWRT: la escena tras el TAA
+#include "rt-reflections.h" // (fork-weave-rt3) Reflejos RT: la guia (el SSR del juego) tras la iluminacion
 #include "native-preparation-state.h"
 #include "live-counters.h"
 
@@ -1265,6 +1266,18 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	// de GPU. Handle() graba antes la barrera pendiente de la cadena de compute. Apagado: Active() es false.
 	if (HwScene::Active() && Role() == 0 && Spec::Current() == nullptr && FrameGen::IsTaaShader(program.shader_hash)) [[unlikely]]
 		HwScene::AfterTaa(m_context.GetGraphics(), buffer.Handle());
+	// (fork-weave-rt3, refl8) Reflejos RT: tras el dispatch de la iluminacion del juego, la copia de su SSR (la guia), en el
+	// hilo de GPU y fuera de la especulacion (los workers del weave no corren dispatches). Solo ese CS graba comandos
+	// (Handle(): la barrera pendiente de la cadena antes); los demas solo miran si escriben la imagen (una linea de log).
+	// Apagado (sin KYTY_RT_REFLECTIONS): RtReflGuideWanted() es false, nada.
+	if (FrameGen::RtReflGuideWanted() && Role() == 0 && Spec::Current() == nullptr && !bindings.images.empty()) [[unlikely]] {
+		uint64_t written = 0;
+		for (size_t i = 0; i < program.info.images.size() && i < 64; ++i)
+			if (program.info.images[i].written) written |= uint64_t {1} << i;
+		const bool guia = FrameGen::RtReflGuideIsCs(program.shader_hash);
+		FrameGen::RtReflGuideAfterDispatch(m_context.GetGraphics(), m_context.GetTextureCache(), guia ? buffer.Handle() : vk::CommandBuffer {},
+		                                   program.shader_hash, std::span<const TextureBinding> {bindings.images}, written);
+	}
 	ResetBindings();
 	m_context.GetCommandScheduler().CompleteDispatch();
 	phase.reset();

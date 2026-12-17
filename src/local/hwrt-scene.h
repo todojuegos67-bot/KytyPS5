@@ -92,6 +92,8 @@ struct RayScene {
 };
 [[nodiscard]] bool CurrentRayScene(RayScene& out);
 [[nodiscard]] vk::AccelerationStructureKHR SceneTlas(bool* built_now);
+// (fork-weave-rt3) La view-projection (clip = M * mundo, fila mayor) del ultimo fotograma capturado con camara.
+bool SceneCamera(std::array<float, 16>& vp);
 
 } // namespace HwScene
 } // namespace Libs::Graphics
