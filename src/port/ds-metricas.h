@@ -123,6 +123,11 @@ inline void SampleMemory() {
 		process.WorkingSetSize -= std::min<SIZE_T>(process.WorkingSetSize, static_cast<SIZE_T>(lastre));
 		process.PrivateUsage -= std::min<SIZE_T>(process.PrivateUsage, static_cast<SIZE_T>(lastre));
 	}
+	// (ram-desglose, 12-17) El lastre de VRAM (KYTY_SIMULATE_VRAM_MB) tambien se carga al comprometido del proceso (Windows
+	// cuenta la memoria de video como comprometida): logs 082954-702/081938-481/075424-956 arrancan con 10.3-11.2 GB
+	// comprometidos y los demas con 2.6-3.1 GB; la diferencia (7.6 GB) es el lastre de 7785 MiB. No es RAM: se descuenta.
+	if (const uint64_t lastre_vram = LocalPlatform::SimulationBallast(); lastre_vram != 0)
+		process.PrivateUsage -= std::min<SIZE_T>(process.PrivateUsage, static_cast<SIZE_T>(lastre_vram));
 	std::printf("[ram] disponible %.1f GB de %.1f GB, emulador en RAM %.1f GB, comprometido %.1f GB, memoria del juego "
 	            "comprometida %.1f GB%s, lecturas de disco por paginacion %llu%s\n",
 	            static_cast<double>(status.ullAvailPhys) / Gb, static_cast<double>(status.ullTotalPhys) / Gb,
