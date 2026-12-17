@@ -2472,7 +2472,13 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// -> KYTY_GC_BUDGET_CAP_MB (el tope del recolector de texturas del fork). Sin ellas, nada cambia.
 	env.Set("KYTY_VRR", s.gsync ? "1" : "");
 	if (s.extra.find("KYTY_GC_BUDGET_CAP_MB=") == std::string::npos) {
-		const uint64_t card   = Vram8::CardCapMb(vram8_gb);
+		uint64_t       card   = Vram8::CardCapMb(vram8_gb);
+		// (17/12, el usuario: "ese tope esta bien en 4K; en 1440p debe ser mas bajo") Graficas de 16 GB o mas: el tope segun la
+		// resolucion elegida. 4K 14,5 GB (el de siempre), 1440p 11 GB (total <= 12 GB), 1080p o menos 9,5 GB. Las de menos memoria, sin cambios.
+		if (vram8_gb >= 16 && card > 0) {
+			const uint64_t by_res = res_out_h >= 2160 ? card : res_out_h >= 1440 ? 11264ull : 9728ull; // 1440p: 11 GB del colector + FG/SR/swapchain = no pasa de 12 GB (el usuario)
+			if (by_res < card) card = by_res;
+		}
 		const uint64_t tope   = std::strtoull(env.Get("KYTY_VRAM_TOPE_MIB").c_str(), nullptr, 10);
 		const uint64_t budget = std::strtoull(env.Get("KYTY_VRAM_BUDGET_MB").c_str(), nullptr, 10);
 		const uint64_t cap_mb = Vram8::MergeCapMb(card, tope, budget);
