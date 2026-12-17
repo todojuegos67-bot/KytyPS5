@@ -592,6 +592,13 @@ std::atomic<bool>  g_fsr_window_changing {false}; // (WindowChanging)
 // generation dispatches; FsrCountPresents (our present thread) reads its swapchain's own present count
 // (pOutGetLastPresentCountFFXAPI: every present to the real swapchain, generated and real).
 std::atomic<uint64_t> g_fsr_generated {0};      // FsrGenerate calls: generated frames FFX dispatched
+// [fg-ritmo] (diagnostic): steady_clock (QueryPerformanceCounter on Windows) at our real present and at FFX's generation
+// call, and the sums of the gaps real -> generated and generated -> next real, in microseconds.
+std::atomic<int64_t>  g_fg_t_real {0}, g_fg_t_gen {0};
+std::atomic<uint64_t> g_fg_gap_rg_us {0}, g_fg_gap_gr_us {0}, g_fg_gap_rg_n {0}, g_fg_gap_gr_n {0}, g_fg_gap_rg_max {0};
+int64_t FgNowUs() {
+	return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 std::atomic<uint64_t> g_fsr_ffx_presents {0};   // presents FFX made to the real swapchain (all its swapchains)
 std::atomic<uint64_t> g_fsr_our_presents {0};   // our presents handed to FFX's swapchain
 std::atomic<uint64_t> g_fsr_count_last {0};     // its swapchain's count at our last present (0: a new swapchain)
@@ -1362,6 +1369,16 @@ void ImageBarrier(vk::CommandBuffer command, vk::Image image, vk::ImageLayout fr
 // The swapchain calls this from its present (allowAsyncWorkloads off: on the game queue): the generated frame.
 ffxReturnCode_t FsrGenerate(ffxDispatchDescFrameGeneration* params, void* context) {
 	g_fsr_generated.fetch_add(1, std::memory_order_relaxed); // ([fg]: a generated frame dispatched)
+	{
+		const int64_t now = FgNowUs(), real = g_fg_t_real.load(std::memory_order_relaxed);
+		g_fg_t_gen.store(now, std::memory_order_relaxed);
+		if (real != 0 && now > real && now - real < 200000) {
+			const auto gap = static_cast<uint64_t>(now - real);
+			g_fg_gap_rg_us.fetch_add(gap, std::memory_order_relaxed);
+			g_fg_gap_rg_n.fetch_add(1, std::memory_order_relaxed);
+			if (gap > g_fg_gap_rg_max.load(std::memory_order_relaxed)) g_fg_gap_rg_max.store(gap, std::memory_order_relaxed);
+		}
+	}
 	if (std::exchange(g_fsr_state.reset, false)) params->reset = true;
 	if (g_fsr_state.hdr) {
 		params->backbufferTransferFunction = FFX_API_BACKBUFFER_TRANSFER_FUNCTION_PQ;
@@ -2571,6 +2588,146 @@ void OnUpscale(ImageId depth, uint64_t depth_address, ImageId motion, uint64_t m
 	g_sources = {depth, motion, depth_address, motion_address, true};
 }
 
+// [fg-in] (diagnostic, at most once a second): what frame generation (DLSS-G and FSR alike) is given. A 64x64 patch at
+// the centre of the game's motion vectors and depth, as PrepareInputs copies them, read back a second later (host
+// memory; one small copy a second): mean |MV| in render pixels, how many are zero, depth min/max. Frames copied by FG
+// show up here as |MV| 0 or depth constant while the camera moves.
+namespace {
+struct FgInProbe {
+	VkBuffer        buffer = VK_NULL_HANDLE;
+	VmaAllocation   memory = VK_NULL_HANDLE;
+	const uint8_t*  mapped = nullptr;
+	bool            failed = false, pending = false;
+	vk::Format      mv_format = vk::Format::eUndefined, depth_format = vk::Format::eUndefined;
+	uint32_t        w = 0, h = 0, render_w = 0, render_h = 0;
+	std::chrono::steady_clock::time_point last {};
+};
+FgInProbe    g_fgin;
+VmaAllocator g_fgin_allocator = VK_NULL_HANDLE;
+constexpr uint32_t FgInPatch = 64;
+constexpr VkDeviceSize FgInHalf = FgInPatch * FgInPatch * 16; // (each half: up to 16 bytes a texel)
+
+float FgInHalfToFloat(uint16_t h) {
+	const uint32_t sign = (h >> 15) & 1u, exp = (h >> 10) & 0x1fu, man = h & 0x3ffu;
+	float v = exp == 0 ? std::ldexp(static_cast<float>(man), -24)
+	        : exp == 31 ? (man != 0 ? NAN : INFINITY)
+	                    : std::ldexp(static_cast<float>(man | 0x400u), static_cast<int>(exp) - 25);
+	return sign != 0 ? -v : v;
+}
+
+bool FgInTexel(vk::Format format, const uint8_t* p, float* out, uint32_t* bytes) {
+	switch (format) {
+		case vk::Format::eR16G16Sfloat: {
+			uint16_t v[2]; std::memcpy(v, p, 4); out[0] = FgInHalfToFloat(v[0]); out[1] = FgInHalfToFloat(v[1]); *bytes = 4; return true;
+		}
+		case vk::Format::eR16G16B16A16Sfloat: {
+			uint16_t v[2]; std::memcpy(v, p, 4); out[0] = FgInHalfToFloat(v[0]); out[1] = FgInHalfToFloat(v[1]); *bytes = 8; return true;
+		}
+		case vk::Format::eR32G32Sfloat: std::memcpy(out, p, 8); *bytes = 8; return true;
+		case vk::Format::eR32G32B32A32Sfloat: std::memcpy(out, p, 8); *bytes = 16; return true;
+		case vk::Format::eR16G16Snorm: {
+			int16_t v[2]; std::memcpy(v, p, 4); out[0] = std::max(-1.0f, v[0] / 32767.0f); out[1] = std::max(-1.0f, v[1] / 32767.0f); *bytes = 4; return true;
+		}
+		case vk::Format::eD32Sfloat:
+		case vk::Format::eD32SfloatS8Uint:
+		case vk::Format::eR32Sfloat: std::memcpy(out, p, 4); *bytes = 4; return true;
+		case vk::Format::eD16Unorm:
+		case vk::Format::eD16UnormS8Uint: {
+			uint16_t v; std::memcpy(&v, p, 2); out[0] = v / 65535.0f; *bytes = 2; return true;
+		}
+		case vk::Format::eX8D24UnormPack32:
+		case vk::Format::eD24UnormS8Uint: {
+			uint32_t v; std::memcpy(&v, p, 4); out[0] = (v & 0xffffffu) / 16777215.0f; *bytes = 4; return true;
+		}
+		default: return false;
+	}
+}
+
+void FgInReport() {
+	auto& g = g_fgin;
+	if (!g.pending || g.mapped == nullptr) return;
+	g.pending = false;
+	const uint32_t n = g.w * g.h;
+	double   mv_sum = 0.0, mv_max = 0.0;
+	uint32_t zero = 0, mv_read = 0;
+	float    dmin = INFINITY, dmax = -INFINITY;
+	vmaInvalidateAllocation(g_fgin_allocator, g.memory, 0, VK_WHOLE_SIZE);
+	float    t[2] {};
+	uint32_t mv_bytes = 0, d_bytes = 0;
+	const bool mv_ok = FgInTexel(g.mv_format, g.mapped, t, &mv_bytes);
+	const bool d_ok  = FgInTexel(g.depth_format, g.mapped + FgInHalf, t, &d_bytes);
+	for (uint32_t i = 0; mv_ok && i < n; ++i) {
+		FgInTexel(g.mv_format, g.mapped + static_cast<size_t>(i) * mv_bytes, t, &mv_bytes);
+		if (!std::isfinite(t[0]) || !std::isfinite(t[1])) continue;
+		// (The game's vectors are UV units: in render pixels as FFX and DLSS-G are told to scale them.)
+		const double len = std::hypot(t[0] * static_cast<double>(g.render_w), t[1] * static_cast<double>(g.render_h));
+		mv_sum += len, mv_max = std::max(mv_max, len), ++mv_read;
+		if (t[0] == 0.0f && t[1] == 0.0f) ++zero;
+	}
+	uint32_t d_read = 0;
+	for (uint32_t i = 0; d_ok && i < n; ++i) {
+		FgInTexel(g.depth_format, g.mapped + FgInHalf + static_cast<size_t>(i) * d_bytes, t, &d_bytes);
+		if (!std::isfinite(t[0])) continue;
+		dmin = std::min(dmin, t[0]), dmax = std::max(dmax, t[0]), ++d_read;
+	}
+	std::printf("[fg-in] MV %s %ux%u, profundidad %s; muestra %ux%u del centro: |MV| media %.3f px, max %.2f px, a cero %u de %u; "
+	            "profundidad min %.6f max %.6f (%u leidos)%s\n",
+	            vk::to_string(g.mv_format).c_str(), g.render_w, g.render_h, vk::to_string(g.depth_format).c_str(), g.w, g.h,
+	            mv_read > 0 ? mv_sum / mv_read : 0.0, mv_max, zero, mv_read, d_read > 0 ? dmin : 0.0f, d_read > 0 ? dmax : 0.0f,
+	            d_read, mv_read == 0 ? " | formato de MV sin leer" : (zero == mv_read ? " | AVISO: vectores todos a cero" : ""));
+	std::fflush(stdout);
+}
+
+void FgInRecord(GraphicContext& graphics, vk::CommandBuffer command, Image& depth, Image& motion) {
+	auto& g = g_fgin;
+	if (g.failed) return;
+	const auto now = std::chrono::steady_clock::now();
+	if (g.last != std::chrono::steady_clock::time_point {} && now - g.last < std::chrono::seconds(1)) return;
+	g.last = now;
+	FgInReport(); // (last second's patch: long done on the GPU)
+	if (g.buffer == VK_NULL_HANDLE) {
+		VkBufferCreateInfo create {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+		create.size  = FgInHalf * 2;
+		create.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+		VmaAllocationCreateInfo host {};
+		host.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+		host.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+		VmaAllocationInfo info {};
+		if (vmaCreateBuffer(graphics.allocator, &create, &host, &g.buffer, &g.memory, &info) != VK_SUCCESS) {
+			g.failed = true;
+			return;
+		}
+		g.mapped         = static_cast<const uint8_t*>(info.pMappedData);
+		g_fgin_allocator = graphics.allocator;
+	}
+	const auto& mb = motion.backing;
+	const auto& db = depth.backing;
+	g.w = std::min(FgInPatch, mb.extent.width), g.h = std::min(FgInPatch, mb.extent.height);
+	g.render_w = mb.extent.width, g.render_h = mb.extent.height;
+	g.mv_format = mb.format, g.depth_format = db.format;
+	const vk::Offset3D at {static_cast<int32_t>((mb.extent.width - g.w) / 2), static_cast<int32_t>((mb.extent.height - g.h) / 2), 0};
+	// (Both sources are in the transfer-source layout: CopyInto just read them.)
+	vk::BufferImageCopy copy {};
+	copy.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+	copy.imageOffset      = at;
+	copy.imageExtent      = vk::Extent3D {g.w, g.h, 1};
+	command.copyImageToBuffer(mb.image, vk::ImageLayout::eTransferSrcOptimal, static_cast<vk::Buffer>(g.buffer), 1, &copy);
+	copy.bufferOffset     = FgInHalf;
+	copy.imageSubresource = {IsDepthFormat(db.format) ? vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+	command.copyImageToBuffer(db.image, vk::ImageLayout::eTransferSrcOptimal, static_cast<vk::Buffer>(g.buffer), 1, &copy);
+	vk::BufferMemoryBarrier to_host {};
+	to_host.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
+	to_host.dstAccessMask       = vk::AccessFlagBits::eHostRead;
+	to_host.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	to_host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	to_host.buffer              = static_cast<vk::Buffer>(g.buffer);
+	to_host.size                = VK_WHOLE_SIZE;
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost, {}, 0, nullptr, 1,
+	                        &to_host, 0, nullptr);
+	g.pending = true;
+}
+} // namespace
+
 void PrepareInputs(GraphicContext& graphics, TextureCache& cache, CommandBuffer& command,
                    FrameInputs& inputs) {
 	inputs.valid       = false;
@@ -2625,6 +2782,7 @@ void PrepareInputs(GraphicContext& graphics, TextureCache& cache, CommandBuffer&
 	auto vk_command = command.Handle();
 	CopyInto(vk_command, depth, inputs.depth);
 	CopyInto(vk_command, motion, inputs.motion);
+	if (depth.backing.extent.width == motion.backing.extent.width) FgInRecord(graphics, vk_command, depth, motion);
 	if (inputs.motion_attachment) {
 		ZeroStaticRect(vk_command, inputs.motion, inputs.motion_view);
 	}
@@ -3500,6 +3658,14 @@ static void FsrCountPresents() {
 	const uint64_t last = g_fsr_count_last.exchange(count, std::memory_order_relaxed);
 	g_fsr_ffx_presents.fetch_add(count >= last ? count - last : count, std::memory_order_relaxed);
 	g_fsr_our_presents.fetch_add(1, std::memory_order_relaxed);
+	{
+		const int64_t t = FgNowUs(), gen = g_fg_t_gen.load(std::memory_order_relaxed);
+		const int64_t prev = g_fg_t_real.exchange(t, std::memory_order_relaxed);
+		if (gen != 0 && gen > prev && t > gen && t - gen < 200000) {
+			g_fg_gap_gr_us.fetch_add(static_cast<uint64_t>(t - gen), std::memory_order_relaxed);
+			g_fg_gap_gr_n.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
 
 	using Clock = std::chrono::steady_clock;
 	static Clock::time_point start {};
@@ -3526,6 +3692,15 @@ static void FsrCountPresents() {
 		            static_cast<unsigned long long>(d_gen), static_cast<unsigned long long>(shown_gen), shown_gen / secs,
 		            static_cast<unsigned long long>(d_ffx), d_ffx / secs,
 		            s.mode_on && shown_gen == 0 ? " | AVISO: FFX no presento ningun fotograma generado" : "");
+	}
+	{
+		const uint64_t rg = g_fg_gap_rg_us.exchange(0), rgn = g_fg_gap_rg_n.exchange(0), rgmax = g_fg_gap_rg_max.exchange(0);
+		const uint64_t gr = g_fg_gap_gr_us.exchange(0), grn = g_fg_gap_gr_n.exchange(0);
+		if (rgn > 0 || grn > 0)
+			std::printf("[fg-ritmo] real -> generado %.2f ms (max %.2f, %llu), generado -> siguiente real %.2f ms (%llu)%s\n",
+			            rgn > 0 ? rg / 1000.0 / rgn : 0.0, rgmax / 1000.0, static_cast<unsigned long long>(rgn),
+			            grn > 0 ? gr / 1000.0 / grn : 0.0, static_cast<unsigned long long>(grn),
+			            rgn > 0 && grn > 0 && rg / rgn < 1000 ? " | AVISO: generado pegado al real (<1 ms)" : "");
 	}
 	std::fflush(stdout);
 	start = now, ours0 = ours, ffx0 = ffx, gen0 = gen;
