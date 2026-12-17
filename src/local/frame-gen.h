@@ -212,6 +212,12 @@ bool DlssLiveRenderSize(double ratio, uint32_t* width, uint32_t* height, uint32_
 // AMD frame generation (FSR's swapchain): the generated frames FFX presented so far on its own thread (its present count
 // beyond ours); 0 without it. ([fps] / [fps-juego] presentaciones count them.)
 [[nodiscard]] uint64_t GeneratedPresents();
+// (fork-weave-fgfix3) [fg-swapchain]: present thread. SwapchainLog: each swapchain made ("creado") or released
+// ("destruido") by the presenter, who makes it (ours, FFX's, or through Streamline's interposer), its handle and, for
+// FFX's, the driver swapchain behind it. NotePresent: after each present, the handle handed over and its result; every
+// 5 s a line compares it with the swapchain last made and with FFX's driver swapchain.
+void SwapchainLog(vk::Device device, const char* event, vk::SwapchainKHR handle, const vk::SwapchainCreateInfoKHR* info);
+void NotePresent(vk::SwapchainKHR handle, vk::Result result);
 // Renderer thread (Kyty.Gpu), hud-anchor.h (MenuBars: the wide output with KYTY_PRESENT_ASPECT=fit): the guest frame drew
 // one of the game's menus (NoteMenu), and its interface went to the middle of the wide output at 16:9 (NoteCentred).
 // The guest flip takes them (Presenter::PrepareFrame): whether that frame's interface is in the middle, the part the

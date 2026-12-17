@@ -1480,6 +1480,7 @@ void Swapchain::Create() {
 		                     "vkCreateSwapchainKHR");
 	}
 	EXIT_IF(m_handle == nullptr);
+	FrameGen::SwapchainLog(graphics.device, "creado", m_handle, &create_info); // ([fg-swapchain]: fork-weave-fgfix3)
 	AntiLag::ReflexOnSwapchain(static_cast<VkSwapchainKHR>(m_handle), FrameGen::OwnsSwapchain());
 	UpdateExclusive(); // (KYTY_EXCLUSIVE_FULLSCREEN=1: tomada ya si la ventana tiene el foco.)
 	if (Config::HdrEnabled()) {
@@ -1564,6 +1565,7 @@ void Swapchain::Destroy() {
 	// destruction waits for its own work), then those. (An RTX 2060 SUPER on a 165 Hz display lost the device leaving
 	// full screen with F11, issue #174; never on an RTX 5090 at 60 Hz.)
 	if (m_handle != nullptr) AntiLag::ReflexOnSwapchain(VK_NULL_HANDLE, false); // (KYTY_REFLEX: no marks on it any more)
+	if (m_handle != nullptr) FrameGen::SwapchainLog(graphics.device, "destruido", m_handle, nullptr); // ([fg-swapchain])
 	if (m_handle != nullptr && FrameGen::OwnsSwapchain()) {
 		FrameGen::DestroySwapchain(graphics, m_handle);
 		m_handle = nullptr;
@@ -2196,6 +2198,7 @@ Swapchain::Status Swapchain::Present() {
 		result = graphics.queue.presentKHR(&present);
 	}
 	stage.reset();
+	FrameGen::NotePresent(m_handle, result); // ([fg-swapchain]: every 5 s, the handle presented to)
 	switch (result) {
 		case vk::Result::eSuccess: break;
 		case vk::Result::eSuboptimalKHR:
