@@ -960,6 +960,35 @@ static void VulkanInitSubgroupSizeControl(vk::PhysicalDevice physical_device,
 	     graphics.SupportsComputeWave64() ? "true" : "false");
 }
 
+// (fork) vkCreateDevice with a structured-exception guard (Windows): a third-party layer's fault becomes a failure the
+// caller can retry, not the game closing. Returns false only on such an exception.
+#if defined(_WIN32) && defined(_MSC_VER)
+#include <excpt.h>
+static int CreateDeviceRaw(VkPhysicalDevice physical_device, const VkDeviceCreateInfo* info, VkDevice* device, VkResult* result) {
+	__try {
+		*result = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateDevice(physical_device, info, nullptr, device);
+		return 1;
+	} __except (GetExceptionCode() == 0xC0000005UL /* access violation */ ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+		return 0;
+	}
+}
+#endif
+static bool CreateDeviceGuarded(vk::PhysicalDevice physical_device, const vk::DeviceCreateInfo& info, vk::Device& device,
+                                vk::Result& result) {
+#if defined(_WIN32) && defined(_MSC_VER)
+	VkDevice raw = VK_NULL_HANDLE;
+	VkResult r   = VK_ERROR_INITIALIZATION_FAILED;
+	if (CreateDeviceRaw(static_cast<VkPhysicalDevice>(physical_device), reinterpret_cast<const VkDeviceCreateInfo*>(&info), &raw, &r) == 0)
+		return false;
+	result = static_cast<vk::Result>(r);
+	device = vk::Device(raw);
+	return true;
+#else
+	result = physical_device.createDevice(&info, nullptr, &device);
+	return true;
+#endif
+}
+
 static vk::Device VulkanCreateDevice(vk::PhysicalDevice physical_device, const VulkanExtensions& r,
                                      uint32_t                        queue_family,
                                      const std::vector<const char*>& device_extensions,
@@ -1506,12 +1535,33 @@ static vk::Device VulkanCreateDevice(vk::PhysicalDevice physical_device, const V
 	create_info.pNext = Libs::Graphics::Xess::ChainDeviceFeatures(device_extensions, const_cast<void*>(create_info.pNext)); // (Traído de kytyps5: XeSS)
 	// (fork) Nuestro FSR 4: the INT8/DOT4 model's features where the device has them (local/fsr4-sr.h); KYTY_FSR4=1's
 	// (Linux, AMD's DLLs) already chains the derivatives struct itself.
+	const void* chain_without_fsr4 = create_info.pNext;
 	if (!Fsr4Linux::Requested())
 		create_info.pNext = Libs::Graphics::Fsr4::ChainDeviceFeatures(physical_device, device_extensions, features12, features13,
 		                                                              device_features, const_cast<void*>(create_info.pNext));
 	// (Frame generation's device creation reserves host address space below 1 TiB: the range kept free for it, issue #45.)
 	LibKernel::Memory::ReleaseFrameGenAddressHole();
-	auto result = physical_device.createDevice(&create_info, nullptr, &device);
+	vk::Result result = vk::Result::eErrorInitializationFailed;
+	if (!CreateDeviceGuarded(physical_device, create_info, device, result)) {
+		// (fork) A third-party Vulkan layer (RTSS, OBS/Wallpaper Engine's capture hook) faulted inside vkCreateDevice
+		// with nuestro FSR 4's additions (VK_KHR/NV_compute_shader_derivatives + its feature struct, the integer dot
+		// product extension): once more without them; FSR 4 off, FSR 3.1 instead of closing the game.
+		std::printf("vkCreateDevice: exception inside a Vulkan layer/driver; again without FSR 4's extensions\n");
+		std::fflush(stdout);
+		Libs::Graphics::Fsr4::DisableDevice();
+		static std::vector<const char*> retry_extensions;
+		retry_extensions.clear();
+		for (const char* e: device_extensions)
+			if (std::strcmp(e, VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME) != 0 &&
+			    std::strcmp(e, VK_NV_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME) != 0 &&
+			    std::strcmp(e, VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME) != 0)
+				retry_extensions.push_back(e);
+		create_info.pNext                   = chain_without_fsr4;
+		create_info.enabledExtensionCount   = static_cast<uint32_t>(retry_extensions.size());
+		create_info.ppEnabledExtensionNames = retry_extensions.data();
+		device                              = nullptr;
+		if (!CreateDeviceGuarded(physical_device, create_info, device, result)) result = vk::Result::eErrorInitializationFailed;
+	}
 	if (result != vk::Result::eSuccess) {
 		LOGF("vkCreateDevice failed: %s\n", vk::to_string(result).c_str());
 		std::printf("vkCreateDevice failed: %s (%u extensions)\n", vk::to_string(result).c_str(),
