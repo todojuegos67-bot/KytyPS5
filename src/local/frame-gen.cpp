@@ -380,6 +380,15 @@ uint64_t         g_presents = 0;
 constexpr uint32_t TurnOffAfter = 30, TurnOnAfter = 10;
 bool               g_mode_on    = false;
 uint32_t           g_run_with   = 0, g_run_without = 0; // presents in a row with inputs, without them
+// (dlssg-fix 17/12) DLSS-G que deja de generar solo: log 20261217-055353, eOn pedido, status 0x0 y sin linea "off", pero
+// numFramesActuallyPresented 2 -> 1 desde la linea 5620 hasta el final (Streamline lo apago por su cuenta). Si con eOn,
+// entradas validas y status 0 da 1 en KickAfter lecturas seguidas (cada 30 presentaciones: ~1.5 s), se le manda eOff un
+// fotograma y eOn el siguiente (sus recursos se quedan: eRetainResourcesWhenOff), como al volver de un menu.
+constexpr uint32_t KickAfter      = 3;
+uint32_t           g_single_reads = 0;    // lecturas seguidas con eOn y 1 presentado
+int                g_kick         = 0;    // 1: este fotograma eOff; 2: el siguiente eOn
+uint64_t           g_kick_present = 0;    // presentacion del ultimo reinicio
+uint32_t           g_kicks        = 0;
 // A frame with inputs the presenter left unshown (NoteDroppedFrame): the next one's motion spans two game frames.
 std::atomic<bool>  g_discontinuity {false};
 
@@ -2194,14 +2203,18 @@ void BeforePresent(const FrameInputs* inputs, vk::Extent2D backbuffer, vk::Rect2
 	// (SetFrameGenUserOff); the multiplier the menu chose (PortLive::fg_generate, at most the launched one).
 	const bool mode_on = !g_fg_user_off.load(std::memory_order_relaxed) &&
 	                     (g_mode_on ? g_run_without < TurnOffAfter : g_run_with >= TurnOnAfter);
+	// (dlssg-fix) Reinicio: eOff este fotograma (forzado aunque mode_on no cambie), eOn en el siguiente.
+	const bool kick_off = g_kick == 1 && mode_on;
+	if (g_kick == 1) g_kick = mode_on ? 2 : 0;
+	else if (g_kick == 2) g_kick = 0, g_options_set = false;
 	const int  live_gen = PortLive::fg_generate.load(std::memory_order_relaxed);
 	const int  gen_now  = live_gen > 0 ? std::min(live_gen, g_generate) : g_generate;
 	static int options_gen = 0;
 	// DLSS-G options: on while frames carry inputs; sizes are hints for its allocations.
-	if (!g_options_set || g_options_format != format || mode_on != g_mode_on || gen_now != options_gen ||
+	if (kick_off || !g_options_set || g_options_format != format || mode_on != g_mode_on || gen_now != options_gen ||
 	    (usable && (g_options_backbuffer != backbuffer || g_options_render != inputs->render_extent))) {
 		sl::DLSSGOptions options {};
-		options.mode                = mode_on ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
+		options.mode                = mode_on && !kick_off ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
 		options.flags               = sl::DLSSGFlags::eRetainResourcesWhenOff;
 		options.numFramesToGenerate = static_cast<uint32_t>(gen_now);
 		options_gen                 = gen_now;
@@ -2400,6 +2413,47 @@ void AfterPresent() {
 	sl::DLSSGState state {};
 	if (g_api.dlssg_get_state(sl::ViewportHandle {0}, state, nullptr) != sl::Result::eOk) {
 		return;
+	}
+	{
+		// (dlssg-fix 17/12) Cada cambio de numFramesActuallyPresented o de status: el estado, la causa y lo que pedimos.
+		static uint32_t last_presented = ~0u, last_status = ~0u;
+		const uint32_t  status         = static_cast<uint32_t>(state.status);
+		const uint32_t  shown          = state.numFramesActuallyPresented;
+		if (shown != last_presented || status != last_status) {
+			std::string why;
+			const auto  bit = [&](sl::DLSSGStatus f, const char* name) {
+				if ((status & static_cast<uint32_t>(f)) != 0u) why += std::string(why.empty() ? "" : ", ") + name;
+			};
+			bit(sl::DLSSGStatus::eFailResolutionTooLow, "eFailResolutionTooLow");
+			bit(sl::DLSSGStatus::eFailReflexNotDetectedAtRuntime, "eFailReflexNotDetectedAtRuntime");
+			bit(sl::DLSSGStatus::eFailHDRFormatNotSupported, "eFailHDRFormatNotSupported");
+			bit(sl::DLSSGStatus::eFailCommonConstantsInvalid, "eFailCommonConstantsInvalid");
+			bit(sl::DLSSGStatus::eFailGetCurrentBackBufferIndexNotCalled, "eFailGetCurrentBackBufferIndexNotCalled");
+			if (why.empty() && status != 0) why = "otro bit";
+			DWORD fg_pid = 0;
+			if (HWND fg = GetForegroundWindow(); fg != nullptr) GetWindowThreadProcessId(fg, &fg_pid);
+			CURSORINFO cursor {};
+			cursor.cbSize = sizeof(cursor);
+			const bool cursor_shown = GetCursorInfo(&cursor) != 0 && (cursor.flags & CURSOR_SHOWING) != 0;
+			std::printf("[dlssg-estado] presentados %u -> %u, status 0x%x (%s) | pedimos %s x%d, entradas %s, menu-off %s | "
+			            "ventana en primer plano: %s, cursor de Windows %s, VRAM DLSS-G %llu MiB | reinicios %u\n",
+			            last_presented == ~0u ? 0u : last_presented, shown, status, why.empty() ? "sin fallo" : why.c_str(),
+			            g_mode_on ? "eOn" : "eOff", g_generate + 1, g_run_with > 0 ? "si" : "no",
+			            g_fg_user_off.load(std::memory_order_relaxed) ? "si" : "no",
+			            fg_pid == GetCurrentProcessId() ? "la nuestra" : "OTRA", cursor_shown ? "visible" : "oculto",
+			            static_cast<unsigned long long>(state.estimatedVRAMUsageInBytes >> 20u), g_kicks);
+			std::fflush(stdout);
+			last_presented = shown, last_status = status;
+		}
+		// Generando pedido y sin fallo, pero 1 presentado: reinicio (como mucho uno cada 600 presentaciones).
+		const bool stuck = g_mode_on && g_generate > 0 && g_run_with > TurnOnAfter + 60 && status == 0 && shown <= 1;
+		g_single_reads   = stuck ? g_single_reads + 1 : 0;
+		if (g_single_reads >= KickAfter && g_kick == 0 && (g_kicks == 0 || presents >= g_kick_present + 600)) {
+			g_kick = 1, g_kick_present = presents, g_single_reads = 0, ++g_kicks;
+			std::printf("[dlssg-estado] eOn pedido y status 0 pero 1 presentado %u lecturas seguidas: DLSS-G reiniciado "
+			            "(eOff 1 fotograma -> eOn), reinicio n.%u\n", KickAfter, g_kicks);
+			std::fflush(stdout);
+		}
 	}
 	g_presented_frames.store(std::max(state.numFramesActuallyPresented, 1u), std::memory_order_relaxed);
 	{
