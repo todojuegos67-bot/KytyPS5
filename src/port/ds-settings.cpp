@@ -32,9 +32,10 @@ static long Ds3d(int out_h, double ratio) {
 	const long r = std::lround(out_h / ratio);
 	// (17/12, el usuario: "no reescala a 1080p") A 1080p de salida como su fork (InstallRenderSize: salida / ratio, minimo
 	// 720): FSR/DLSS Calidad desde 720. El suelo de 1080 solo por encima de 1080 (1440 / 1.5 = 960 salia negro).
-	// (17/12, el usuario: "Rendimiento a 1440p escala desde 720") Sin suelo de 1080 en ninguna salida: como su fork, minimo 720.
-	(void)out_h;
-	return r < 720 ? 720 : r;
+	// (17/12, el usuario) Como su fork (LeastRenderHeight + InstallRenderSize): entre 360 (salidas por debajo de 4K, y FSR 4)
+	// y la salida; 720 de minimo a 4K (2160 / 3 = 720: con FSR 4 da lo mismo).
+	const long least = out_h < 2160 ? 360 : 720;
+	return r < least ? least : (r > out_h ? out_h : r);
 }
 // Launcher-souls.ps1 $resModes (the deployed launcher's list, labels as there).
 const ResMode kResModes[] = {
