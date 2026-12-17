@@ -3898,6 +3898,12 @@ void Draw(float width, float height) {
 					const auto changed_not_live = [&](bool changed, int bit) { return changed && !(live_ok && (LiveRtOff(l, s) & bit) != 0); };
 					// (fork) Traído de todojuegos67-bot/kytyps5 (GPL-2): estos efectos son de nuestro render (local/rt-*, godrays, smoke), que el fork no
 					// trae: la fila se ve en gris y no hace nada, para que no engañe.
+					// (fork-weave-efectos) Traídos ya: Luz RT (KYTY_SSGI) y Oclusión ambiental (KYTY_GTAO), en pantalla (sin RT por
+					// hardware: valen para cualquier gráfica). Se aplican al reiniciar el juego.
+					ChoiceRow("Luz RT", s.rt_ssgi != l.rt_ssgi, kRtLightLevels, kRtLightLevelCount, s.rt_ssgi,
+					          "Luz rebotada y sombra de contacto trazadas en pantalla; antorchas y hogueras iluminan lo de alrededor (desde Alta). Solo con DLSS, XeSS o FSR. Media ~0,5 ms, Alta ~1,5 ms, Ultra ~2,5 ms. Al reiniciar.");
+					ChoiceRow("Oclusión ambiental", s.ambient_occlusion != l.ambient_occlusion, kRtLevels, kRtLevelCount, s.ambient_occlusion,
+					          "Sombra suave en rincones, bajo mesas y entre objetos (GTAO). Solo con DLSS, XeSS o FSR. Bajo ~0,3 ms, Medio ~0,7 ms, Alto ~1 ms. Al reiniciar.");
 					ImGui::TextColored(kWarn, "%s", I18n::T("No disponible en esta versión (render del fork)."));
 					ImGui::BeginDisabled(true);
 					if (ChoiceRow("Reflejos RT", changed_not_live(l.rt_ss_refl != s.rt_ss_refl, 1),
@@ -5230,8 +5236,13 @@ void LauncherRayTracing(Settings& s) {
 	BoxBegin("Ray tracing");
 	// (fork) Traído de todojuegos67-bot/kytyps5 (GPL-2): estos efectos son de nuestro render (local/rt-*, godrays, smoke), que el fork no
 	// trae: las filas se ven en gris y no hacen nada.
-	ImGui::BeginDisabled(true);
 	const float fx = 154, fw = 252;
+	// (fork-weave-efectos) Luz RT (KYTY_SSGI) y Oclusión ambiental (KYTY_GTAO): ya traídas, activas.
+	LRow("Luz RT", kRtLightLevelCount, kRtLightLevels, s.rt_ssgi, [](const Choice& c) { return c.id; }, [](const Choice& c) { return c.label; },
+	     "Luz rebotada y sombra de contacto trazadas en pantalla; antorchas y hogueras iluminan lo de alrededor (desde Alta). Solo con DLSS, XeSS o FSR. Media ~0,5 ms, Alta ~1,5 ms, Ultra ~2,5 ms.", fx, fw);
+	LRow("Oclusión ambiental", kRtLevelCount, kRtLevels, s.ambient_occlusion, [](const Choice& c) { return c.id; }, [](const Choice& c) { return c.label; },
+	     "Sombra suave en rincones, bajo mesas y entre objetos (GTAO). Solo con DLSS, XeSS o FSR. Bajo ~0,3 ms, Medio ~0,7 ms, Alto ~1 ms.", fx, fw);
+	ImGui::BeginDisabled(true);
 	LRow("Reflejos RT", kRtReflLevelCount, kRtReflLevels, s.rt_ss_refl, [](const Choice& c) { return c.id; }, [](const Choice& c) { return c.label; },
 	     "Reflejos trazados por rayos guiados por los del propio juego: solo donde el juego refleja y con su intensidad, más nítidos (agua como espejo). Donde el rayo no encuentra nada queda el reflejo del juego. Solo con DLSS, XeSS o FSR. Bajo ~0,6 ms, Medio ~1 ms, Alto ~2 ms, Ultra ~3 ms (rayos a resolución completa y más fuertes). Híbrido: Alto + rayos por hardware (RT real) solo donde el rayo de pantalla no encuentra nada. Necesita GPU con RT. Beta.",
 	     fx, fw);

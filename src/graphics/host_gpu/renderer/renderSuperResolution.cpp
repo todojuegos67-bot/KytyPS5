@@ -13,6 +13,8 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "local/dof.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_DOF
 #include "local/gtao.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_GTAO
+#include "local/ssgi.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_SSGI
+#include "local/gbuf-captura.h" // (fork-weave-efectos) la copia del G-buffer
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/recompiler/ir/ResourceSnapshot.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
@@ -418,17 +420,20 @@ void RunUpscale(const UpscaleRecord& record, const vk::detail::DispatchLoaderDyn
 	// (Traído de todojuegos67-bot/kytyps5, GPL-2.) KYTY_GTAO: la oclusión ambiental sobre el color a la resolución 3D,
 	// antes de la DoF (la DoF difumina el resultado, como en nuestro fork) y del reescalador. Solo lee lo que este
 	// fotograma ya trae (color, profundidad, movimiento, proyección). Apagado: ni copia de las entradas.
+	// Orden del fork viejo: SSGI, GTAO (y luego la DoF). Cada pase lee la salida del anterior.
 	FrameGen::UpscaleInputs fx_inputs;
-	bool                    gtao_done = false;
-	if (FrameGen::GtaoLevel() > 0 && record.graphics != nullptr) {
-		fx_inputs = record.inputs;
-		gtao_done = FrameGen::GtaoApply(record.command, fx_inputs, record.graphics);
-		if (gtao_done) up_inputs = &fx_inputs;
+	FrameGen::EfectosHechos fx_done;
+	if ((FrameGen::SsgiLevel() > 0 || FrameGen::GtaoLevel() > 0) && record.graphics != nullptr) {
+		fx_inputs   = record.inputs;
+		fx_done.ssgi = FrameGen::SsgiApply(record.command, fx_inputs, record.graphics);
+		fx_done.gtao = FrameGen::GtaoApply(record.command, fx_inputs, record.graphics);
+		if (fx_done.ssgi || fx_done.gtao) up_inputs = &fx_inputs;
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
-		LocalVulkanRecording::InvalidateReplayState(); // (the pass's pipeline)
+		LocalVulkanRecording::InvalidateReplayState(); // (the passes' pipelines)
 #endif
 	}
-	FrameGen::EfectosTick(gtao_done);
+	FrameGen::EfectosTick(fx_done);
+	FrameGen::GbufFrameTick(); // (nada sin KYTY_SSGI / KYTY_SSR)
 	FrameGen::UpscaleInputs        dof_inputs;
 	if (FrameGen::DofLevel() > 0 && record.graphics != nullptr) {
 		dof_inputs = *up_inputs;

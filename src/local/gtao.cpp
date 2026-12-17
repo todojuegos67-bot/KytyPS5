@@ -12,6 +12,9 @@
 
 #include "graphics/presentation/videoOut.h"
 #include "gpu_tiler_shaders/gtao_spv.h"
+#include "local/efectos-comun.h"
+#include "local/gbuf-captura.h"
+#include "local/ssgi.h"
 
 #include <algorithm>
 #include <array>
@@ -23,20 +26,7 @@
 
 namespace Libs::Graphics::FrameGen {
 namespace {
-
-float EnvF(const char* name, float fallback, float hi) {
-	const char* v = std::getenv(name);
-	if (v == nullptr || *v == '\0') return fallback;
-	const float f = static_cast<float>(std::atof(v));
-	return std::isfinite(f) ? std::clamp(f, 0.0f, hi) : fallback;
-}
-
-struct Image {
-	VkImage       image   = VK_NULL_HANDLE;
-	VmaAllocation memory  = VK_NULL_HANDLE;
-	vk::ImageView view    = nullptr;
-	bool          general = false;
-};
+using namespace Efectos;
 
 struct Push { // gtao.comp Push (128 bytes)
 	float   proj[4];
@@ -82,70 +72,6 @@ struct State {
 
 std::array<Image*, 10> Images() {
 	return {&g.raw, &g.tmp_a, &g.tmp_b, &g.out, &g.history[0], &g.history[1], &g.gbuf[0], &g.gbuf[1], &g.count[0], &g.count[1]};
-}
-
-bool MakeImage(GraphicContext& graphics, vk::Format format, vk::Extent2D extent, Image& img, bool storage = true) {
-	VkImageCreateInfo create {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-	create.imageType   = VK_IMAGE_TYPE_2D;
-	create.format      = static_cast<VkFormat>(format);
-	create.extent      = {extent.width, extent.height, 1};
-	create.mipLevels   = 1;
-	create.arrayLayers = 1;
-	create.samples     = VK_SAMPLE_COUNT_1_BIT;
-	create.tiling      = VK_IMAGE_TILING_OPTIMAL;
-	create.usage       = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-	               (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0u);
-	create.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
-	create.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	VmaAllocationCreateInfo allocate {};
-	allocate.usage = VMA_MEMORY_USAGE_AUTO;
-	if (vmaCreateImage(graphics.allocator, &create, &allocate, &img.image, &img.memory, nullptr) != VK_SUCCESS) {
-		img.image = VK_NULL_HANDLE;
-		return false;
-	}
-	vk::ImageViewCreateInfo view_info {};
-	view_info.image            = vk::Image(img.image);
-	view_info.viewType         = vk::ImageViewType::e2D;
-	view_info.format           = format;
-	view_info.subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
-	if (graphics.device.createImageView(&view_info, nullptr, &img.view) != vk::Result::eSuccess) {
-		img.view = nullptr;
-		return false;
-	}
-	img.general = false;
-	return true;
-}
-void FreeImage(GraphicContext& graphics, Image& img) {
-	if (img.view != nullptr) graphics.device.destroyImageView(img.view, nullptr);
-	if (img.image != VK_NULL_HANDLE) vmaDestroyImage(graphics.allocator, img.image, img.memory);
-	img = {};
-}
-
-// El tope de VRAM de los demás (vram-prop): lo que cabe según el presupuesto de VMA del montón de la GPU, y nunca más de
-// 7 GB en una gráfica de 8 GB o menos. need: bytes que se van a crear.
-bool FitsVram(GraphicContext& graphics, uint64_t need) {
-	const VkPhysicalDeviceMemoryProperties* props = nullptr;
-	vmaGetMemoryProperties(graphics.allocator, &props);
-	if (props == nullptr) return true;
-	std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> budgets {};
-	vmaGetHeapBudgets(graphics.allocator, budgets.data());
-	uint64_t usage = 0, budget = 0, size = 0;
-	for (uint32_t h = 0; h < props->memoryHeapCount; ++h) {
-		if ((props->memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0) continue;
-		if (props->memoryHeaps[h].size <= size) continue; // (el montón grande: la VRAM)
-		size   = props->memoryHeaps[h].size;
-		usage  = budgets[h].usage;
-		budget = budgets[h].budget;
-	}
-	if (size == 0) return true;
-	uint64_t cap = budget * 95 / 100;
-	if (size <= 8704ull << 20) cap = std::min<uint64_t>(cap, 7ull << 30);
-	if (usage + need <= cap) return true;
-	std::printf("[efectos] GTAO: no cabe en la VRAM (en uso %llu MB + %llu MB > tope %llu MB): apagado\n",
-	            static_cast<unsigned long long>(usage >> 20), static_cast<unsigned long long>(need >> 20),
-	            static_cast<unsigned long long>(cap >> 20));
-	std::fflush(stdout);
-	return false;
 }
 
 bool EnsurePipeline(GraphicContext& graphics) {
@@ -226,7 +152,7 @@ bool EnsureImages(GraphicContext& graphics, vk::Extent2D render, int level) {
 	for (auto* img: Images()) FreeImage(graphics, *img);
 	g.render = render, g.level = level;
 	const uint64_t need = (static_cast<uint64_t>(render.width) * render.height + 9ull * trace.width * trace.height) * 8ull;
-	g.vram_refused      = !FitsVram(graphics, need);
+	g.vram_refused      = !FitsVram(graphics, need, "GTAO");
 	if (g.vram_refused) return false;
 	bool ok = MakeImage(graphics, vk::Format::eR16G16B16A16Sfloat, render, g.out);
 	for (auto* img: {&g.raw, &g.tmp_a, &g.tmp_b, &g.history[0], &g.history[1], &g.gbuf[0], &g.gbuf[1], &g.count[0], &g.count[1]})
@@ -243,37 +169,6 @@ bool EnsureImages(GraphicContext& graphics, vk::Extent2D render, int level) {
 	return true;
 }
 
-void Barrier(vk::CommandBuffer command, vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src, vk::PipelineStageFlags2 dst_stage,
-             vk::AccessFlags2 dst) {
-	vk::MemoryBarrier2 barrier {};
-	barrier.srcStageMask  = src_stage;
-	barrier.srcAccessMask = src;
-	barrier.dstStageMask  = dst_stage;
-	barrier.dstAccessMask = dst;
-	vk::DependencyInfo dependency {};
-	dependency.memoryBarrierCount = 1;
-	dependency.pMemoryBarriers    = &barrier;
-	command.pipelineBarrier2(dependency);
-}
-void ToGeneral(vk::CommandBuffer command, Image& img) {
-	if (img.general) return;
-	vk::ImageMemoryBarrier2 b {};
-	b.srcStageMask        = vk::PipelineStageFlagBits2::eNone;
-	b.dstStageMask        = vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eTransfer;
-	b.dstAccessMask       = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferWrite;
-	b.oldLayout           = vk::ImageLayout::eUndefined;
-	b.newLayout           = vk::ImageLayout::eGeneral;
-	b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	b.image               = vk::Image(img.image);
-	b.subresourceRange    = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
-	vk::DependencyInfo dependency {};
-	dependency.imageMemoryBarrierCount = 1;
-	dependency.pImageMemoryBarriers    = &b;
-	command.pipelineBarrier2(dependency);
-	img.general = true;
-}
-
 void ReadTiming(GraphicContext& graphics) {
 	while (g.pool != nullptr && g.read + 4 <= g.written) {
 		const auto              entry = static_cast<uint32_t>(g.read % 8);
@@ -288,7 +183,8 @@ void ReadTiming(GraphicContext& graphics) {
 }
 
 // [efectos] contadores
-uint32_t g_fx_frames = 0, g_fx_gtao = 0;
+uint32_t g_fx_frames = 0, g_fx_gtao = 0, g_fx_ssgi = 0;
+uint64_t g_fx_copies = 0;
 std::chrono::steady_clock::time_point g_fx_last = std::chrono::steady_clock::now();
 
 } // namespace
@@ -452,25 +348,32 @@ bool GtaoApply(vk::CommandBuffer command, UpscaleInputs& inputs, GraphicContext*
 	return true;
 }
 
-void EfectosTick(bool gtao_done) {
+void EfectosTick(const EfectosHechos& done) {
 	static bool started = false;
+	const int   ssgi = SsgiLevel(), gtao = GtaoLevel();
 	if (!started) {
 		started = true;
-		const int l = GtaoLevel();
-		std::printf("[efectos] GTAO=%d%s; SSR/SSGI/godrays/humo/motas/shine/torch/volshadow y todo el RT: no traídos a esta rama "
-		            "(necesitan la copia del G-buffer / la BVH por draw)\n",
-		            l, l == 0 ? " (apagado: KYTY_GTAO sin poner o 0)" : "");
+		std::printf("[efectos] SSGI=%d GTAO=%d, copia del G-buffer %s%s; godrays/humo/motas/shine/torch/volshadow y el RT: aún no "
+		            "traídos a esta rama\n",
+		            ssgi, gtao, GbufWanted() ? "sí" : "no", ssgi == 0 && gtao == 0 ? " (todo apagado: KYTY_SSGI / KYTY_GTAO sin poner o 0)" : "");
 		std::fflush(stdout);
 	}
-	if (GtaoLevel() == 0) return; // (apagado: ni contador)
+	if (ssgi == 0 && gtao == 0) return; // (apagado: ni contador)
 	++g_fx_frames;
-	if (gtao_done) ++g_fx_gtao;
+	if (done.gtao) ++g_fx_gtao;
+	if (done.ssgi) ++g_fx_ssgi;
 	const auto now = std::chrono::steady_clock::now();
 	if (now - g_fx_last < std::chrono::seconds(5)) return;
-	std::printf("[efectos] 5 s: %u fotogramas, GTAO en %u, GTAO GPU %.3f ms (media de %u)%s\n", g_fx_frames, g_fx_gtao,
-	            g.ms_n > 0 ? g.ms_sum / g.ms_n : 0.0, g.ms_n, g.vram_refused ? ", sin VRAM: apagado" : "");
+	double   ssgi_ms = 0.0;
+	uint32_t ssgi_n  = 0;
+	SsgiTakeTiming(ssgi_ms, ssgi_n);
+	const uint64_t copies = GbufCopies();
+	std::printf("[efectos] 5 s: %u fotogramas; SSGI en %u (GPU %.3f ms); GTAO en %u (GPU %.3f ms)%s; copias del G-buffer %llu\n",
+	            g_fx_frames, g_fx_ssgi, ssgi_ms, g_fx_gtao, g.ms_n > 0 ? g.ms_sum / g.ms_n : 0.0, g.vram_refused ? " sin VRAM" : "",
+	            static_cast<unsigned long long>(copies - g_fx_copies));
 	std::fflush(stdout);
-	g_fx_frames = g_fx_gtao = 0;
+	g_fx_copies = copies;
+	g_fx_frames = g_fx_gtao = g_fx_ssgi = 0;
 	g.ms_sum = 0.0, g.ms_n = 0;
 	g_fx_last = now;
 }

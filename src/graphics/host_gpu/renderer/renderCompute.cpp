@@ -29,6 +29,7 @@
 #include "frame-capture.h"
 #include "mode-toggle.h"
 #include "frame-gen.h"
+#include "gbuf-captura.h" // (fork-weave-efectos) KYTY_SSGI / KYTY_SSR: la copia del G-buffer
 #include "native-preparation-state.h"
 #include "live-counters.h"
 
@@ -1195,6 +1196,11 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 
 	const bool        chain            = DemonsSouls::ComputeChains();
 	auto              vk_buffer        = chain ? buffer.ChainHandle() : buffer.Handle();
+	// (fork-weave-efectos, traído de kytyps5) La copia del G-buffer antes de su consumidor: solo el hilo de GPU, fuera de
+	// la especulación, y solo con KYTY_SSGI / KYTY_SSR (apagado: una carga de un bool, nada grabado).
+	if (FrameGen::GbufWanted() && Role() == 0 && Spec::Current() == nullptr && !bindings.images.empty())
+		FrameGen::GbufOnDispatch(m_context.GetGraphics(), m_context.GetTextureCache(), vk_buffer, program.shader_hash,
+		                         std::span<const TextureBinding> {bindings.images});
 	PreparedBindings* descriptor_stage = &bindings;
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u}, chain);

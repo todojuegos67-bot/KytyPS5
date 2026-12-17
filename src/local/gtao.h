@@ -15,7 +15,10 @@ namespace Libs::Graphics::FrameGen {
 // inputs.color pasa a ser la copia oscurecida. False: nada hecho.
 bool GtaoApply(vk::CommandBuffer command, UpscaleInputs& inputs, GraphicContext* graphics);
 // [efectos]: la línea de arranque (una vez) y el contador cada 5 s; se llama una vez por fotograma desde RunUpscale.
-void EfectosTick(bool gtao_done);
+struct EfectosHechos {
+	bool ssgi = false, gtao = false, ssr = false;
+};
+void EfectosTick(const EfectosHechos& done);
 
 } // namespace Libs::Graphics::FrameGen
 
