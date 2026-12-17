@@ -890,6 +890,13 @@ void* ChainDeviceFeatures(vk::PhysicalDevice physical_device, const std::vector<
 	return &g_dev.derivatives_features;
 }
 
+void DisableDevice() {
+	g_dev.derivatives     = false;
+	g_dev.derivatives_ext = false;
+	std::printf("FSR 4: device created without the model's features (a Vulkan layer failed with them): off, FSR 3.1\n");
+	std::fflush(stdout);
+}
+
 bool Ready() {
 	if (!SrPathWanted()) return false;
 	if (g.ready_checked) return g.ready;

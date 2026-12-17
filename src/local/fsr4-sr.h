@@ -34,6 +34,9 @@ namespace Libs::Graphics::Fsr4 {
 [[nodiscard]] bool SrPathWanted();
 // Device creation (with SrPathWanted): the compute shader derivatives extension, when the device has it.
 void AddDeviceExtensions(const std::vector<vk::ExtensionProperties>& available, std::vector<const char*>& extensions);
+// (fork) The device was created without the model's extension/derivatives (a third-party Vulkan layer crashed with
+// them): nuestro FSR 4 off, the upscaler falls back to FSR 3.1.
+void DisableDevice();
 // Device creation: the features the model needs, turned on where the device has them (in the caller's structs), and
 // the derivatives feature chained before `next`; returns the new head of the chain (`next` when nothing was added).
 void* ChainDeviceFeatures(vk::PhysicalDevice physical_device, const std::vector<const char*>& extensions,
