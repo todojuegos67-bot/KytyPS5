@@ -619,6 +619,10 @@ struct ShaderRegisters {
 	uint32_t m_paScShaderControl = 0;
 
 	DepthShaderControl db_shader_control;
+	uint32_t           m_dbAlphaToMask = 0; // DB_ALPHA_TO_MASK raw value (KYTY_ALPHA_TO_MASK_FIX; 0 with it off)
+	// (Always 0: keeps the struct a multiple of 8 bytes, so the context has no padding between its members - the weave
+	// and the state keys compare and hash HW::Context as bytes.)
+	uint32_t           m_dbAlphaToMaskPad = 0;
 
 	[[nodiscard]] uint32_t GetExportCount() const {
 		return 1u + ((m_spiVsOutConfig >> 1u) & 0x1Fu);
@@ -889,6 +893,7 @@ public:
 	void SetModeControl(const ModeControl& control) { m_mode_control = control; }
 	[[nodiscard]] const PolyOffset& GetPolyOffset() const { return m_poly_offset; }
 	void SetPolyOffset(const PolyOffset& offset) { m_poly_offset = offset; }
+	void SetAlphaToMask(uint32_t value) { m_sh_regs.m_dbAlphaToMask = value; }
 	[[nodiscard]] const EqaaControl& GetEqaaControl() const { return m_eqaa_control; }
 	void SetEqaaControl(const EqaaControl& control) { m_eqaa_control = control; }
 	[[nodiscard]] const StencilControl& GetStencilControl() const { return m_stencil_control; }

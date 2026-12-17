@@ -21,6 +21,7 @@
 #include "live-counters.h"
 #include "speculation-state.h"
 #include "weave.h"
+#include "parpadeos.h"
 
 #include <algorithm>
 #include <array>
@@ -651,11 +652,32 @@ KYTY_HW_CTX_PARSER(HwCtxSetPointState) {
 	return num_values;
 }
 
+static void HwCtxSetPolyOffsetRegister(CommandProcessor& cp, uint32_t cmd_offset, uint32_t value);
+
+// KYTY_POF_TRAS_ALPHA (on unless 0; from todojuegos67-bot/kytyps5, GPL-2): a SET_CONTEXT_REG that starts at
+// DB_ALPHA_TO_MASK (0x2DC) and runs on through PA_SU_POLY_OFFSET_* (0x2DE..0x2E3) sets every register it holds on the
+// GPU; the bias ones were dropped here, so the shadow casters kept the bias of an earlier pass (a cascade with another
+// slope: shadows that came and went). This handler is the one the GPU thread and the weave's reader both run on the
+// packet, so both see the same registers.
+static bool PofTrasAlphaOn() {
+	static const bool on = Parpadeos::Encendido("KYTY_POF_TRAS_ALPHA");
+	return on;
+}
+
 KYTY_HW_CTX_PARSER(HwCtxSetAlphaToMask) {
 	auto num_values = KYTY_PM4_LEN(cmd_id) - 2u;
 
 	for (uint32_t i = 0; i < num_values; i++) {
-		HwCtxIgnoreAlphaToMaskRegister(buffer[i]);
+		const uint32_t reg = cmd_offset + i;
+		if (reg == Pm4::DB_ALPHA_TO_MASK && ShaderAlphaToMaskFixEnabled()) {
+			cp.GetCtx().SetAlphaToMask(buffer[i]); // (KYTY_ALPHA_TO_MASK_FIX, shader.cpp)
+		} else if (reg >= Pm4::PA_SU_POLY_OFFSET_DB_FMT_CNTL && reg <= Pm4::PA_SU_POLY_OFFSET_BACK_OFFSET &&
+		           PofTrasAlphaOn()) {
+			HwCtxSetPolyOffsetRegister(cp, reg, buffer[i]);
+			Parpadeos::Nota(Parpadeos::PofTrasAlpha);
+		} else {
+			HwCtxIgnoreAlphaToMaskRegister(buffer[i]);
+		}
 	}
 
 	return num_values;
@@ -4016,7 +4038,11 @@ void GraphicsInitJmpTablesCxIndirect() {
 	g_hw_ctx_indirect_func[Pm4::PA_SC_CONSERVATIVE_RASTERIZATION_CNTL] =
 	    [](KYTY_HW_CTX_INDIRECT_ARGS) { HwCtxIgnorePaScExtendedControl(cmd_offset, value); };
 	g_hw_ctx_indirect_func[Pm4::DB_ALPHA_TO_MASK] = [](KYTY_HW_CTX_INDIRECT_ARGS) {
-		HwCtxIgnoreAlphaToMaskRegister(value);
+		if (ShaderAlphaToMaskFixEnabled()) {
+			cp.GetCtx().SetAlphaToMask(value); // (KYTY_ALPHA_TO_MASK_FIX, shader.cpp)
+		} else {
+			HwCtxIgnoreAlphaToMaskRegister(value);
+		}
 	};
 	g_hw_ctx_indirect_func[Pm4::CB_COLOR_CONTROL] = [](KYTY_HW_CTX_INDIRECT_ARGS) {
 		cp.GetCtx().SetColorControl(DecodeColorControl(value));

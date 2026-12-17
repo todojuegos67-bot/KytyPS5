@@ -36,6 +36,7 @@
 #include "libs/errno.h"
 #include "live-census.h"
 #include "live-counters.h"
+#include "parpadeos.h"
 #include "live-switch.h"
 #include "device-fault.h"
 #include "frame-capture.h"
@@ -164,6 +165,18 @@ static float ConvertPolygonOffsetConstantFactor(float guest_factor, const HW::Po
 		case vk::Format::eD16Unorm:
 		case vk::Format::eD16UnormS8Uint: host_depth_bits = 16; break;
 		case vk::Format::eD24UnormS8Uint: host_depth_bits = 24; break;
+		case vk::Format::eD32Sfloat:
+		case vk::Format::eD32SfloatS8Uint: {
+			// KYTY_SHADOW_FIX (on unless 0; from todojuegos67-bot/kytyps5, GPL-2): a fixed-point guest depth (D16 shadow
+			// pools, kept as D32F on the host) got its bias unscaled. Guest: units of 2^neg_num_db_bits; a float host:
+			// units of 2^(exponent - 23), ~2^-24 for depths in [0.5, 1), so the bias was ~256x too small (shadow acne:
+			// dark blocks flickering on walls near lights). Scaled for exponent -1: never more than the guest's bias.
+			// A function of the registers only, shared by the GPU thread and the weave's workers (one answer).
+			static const bool fix = Parpadeos::Encendido("KYTY_SHADOW_FIX");
+			if (!fix || guest_factor == 0.0f) return guest_factor;
+			Parpadeos::Nota(Parpadeos::ShadowFix);
+			return std::ldexp(guest_factor, 24 + offset.neg_num_db_bits);
+		}
 		default:
 			// A fixed-point guest bias cannot be represented exactly by a floating-point host
 			// attachment without VK_EXT_depth_bias_control.
@@ -976,8 +989,10 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		auto layout = feedback ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
 		                       : depth_attachment_layout(depth);
 		auto writable = depth.AttachmentWriteAspects() & vk::ImageAspectFlagBits::eStencil;
-		if (depth.depth_write_enable) {
+		if (DepthAttachmentWritesDepth(depth)) {
 			writable |= vk::ImageAspectFlagBits::eDepth;
+			// (KYTY_SPOT_FIX6: a load clear with no depth writes is stored, depthRenderTarget.h.)
+			if (!depth.depth_write_enable) Parpadeos::Nota(Parpadeos::SpotFix6);
 		}
 		const auto pixel_writable = feedback ? writable & ~vk::ImageAspectFlagBits::eDepth : writable;
 		if (static_cast<bool>(image.binding.pixel_sampled_aspects & pixel_writable) ||

@@ -425,6 +425,13 @@ bool RenderExecutor::WeaveClearPlan(const NativeXprDrawState& state, WeaveClear&
 	     attachment.image_layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
 	     attachment.image_layout == vk::ImageLayout::eStencilReadOnlyOptimal))
 		clear.refused = true;
+	// (KYTY_SPOT_FIX6, depthRenderTarget.h: a depth cleared by its load is stored only from a writable layout; the
+	// worker chose a read-only one without knowing of the clear. The GPU thread makes that pass itself, as the stencil.)
+	if (attachment.depth_clear && attachment.has_depth && DepthClearStoreFix() &&
+	    (attachment.image_layout == vk::ImageLayout::eDepthReadOnlyOptimal ||
+	     attachment.image_layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
+	     attachment.image_layout == vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal))
+		clear.refused = true;
 	return true;
 }
 

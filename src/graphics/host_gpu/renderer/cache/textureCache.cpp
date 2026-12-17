@@ -50,6 +50,7 @@
 #include <vulkan/vulkan_format_traits.hpp>
 #include <xxhash.h>
 #include "speculation-state.h"
+#include "parpadeos.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 
 [[gnu::used]] volatile std::atomic<uint32_t> kyty_local_write_window_handoff_mode {1};
@@ -688,6 +689,14 @@ size_t TextureCache::ReclaimImageMemory(uint64_t bytes, bool all) {
 		return false;
 	});
 	std::erase_if(victims, [&](ImageId id) { return !DetachImage(id); });
+	// (KYTY_CUBE_SHADOW_FIX: a shadow pool's parked twin goes first - out of every index already, retired with them;
+	// the next switch makes it again.)
+	std::erase_if(m_parked, [&](const auto& item) {
+		if (item.second.keep <= 1 || (freed >= goal && !all)) return false;
+		if (const auto* twin = m_slot_images.try_get(item.second.id)) freed += twin->AccountedSize();
+		victims.push_back(item.second.id);
+		return true;
+	});
 	size_t   held       = 0;
 	uint64_t held_bytes = 0;
 	if (!victims.empty()) {
@@ -1804,6 +1813,21 @@ static bool GrowImageToLayers(ImageInfo& info, uint32_t layers) {
 	return true;
 }
 
+// KYTY_CUBE_SHADOW_FIX (on unless 0; from todojuegos67-bot/kytyps5, GPL-2): a layered shadow pool the GPU rendered
+// (the 384x384x360 D16 cube pool, written as R16 storage by a compute pass and then sampled with a depth compare again)
+// switches depth <-> colour with a full copy both ways. The image it leaves stayed parked one flip only: the next
+// switch, seconds later in a burst of them, made a new 135 MiB image (and its views) each time. Now the one it leaves
+// stays parked as its twin for CubeTwinKeep collector runs (taken back at the next switch, copied over whole as before;
+// freed first when video memory runs short, and with its memory). Contents as before: only the image's lifetime.
+static bool CubeShadowFixOn() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_CUBE_SHADOW_FIX");
+		return value == nullptr || value[0] != '0';
+	}();
+	return on;
+}
+static constexpr uint64_t CubeTwinKeep = 1800;
+
 ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingType binding,
                                           ImageId cached_id) {
 	auto& cached = m_slot_images[cached_id];
@@ -1862,6 +1886,9 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 	}
 	LiveCounters::Add(LiveCounters::DepthOverlaps);
 	LiveCounters::Add(LiveCounters::DepthOverlapBytes, cached.info.data.size);
+	// (KYTY_CUBE_SHADOW_FIX: a layered depth/colour pool the GPU rendered, before the refresh.)
+	const bool twin_pool = CubeShadowFixOn() && cached.IsGpuModified() && cached.info.resources.layers > 1 &&
+	                       cached.info.resources.levels == 1 && cached.backing.samples == 1;
 	RefreshImage(cached_id);
 	auto info = requested;
 	if (retain_cached_layout) {
@@ -1924,12 +1951,17 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 		cached.track_addr     = 0;
 		cached.track_addr_end = 0;
 	}
-	ParkImage(cached_id);
+	const bool keep_twin = twin_pool && (cached.info.IsDepth() || replacement.info.IsDepth()) &&
+	                       replacement.info.resources.layers == cached.info.resources.layers &&
+	                       replacement.info.data == cached.info.data;
+	if (keep_twin) Parpadeos::Nota(Parpadeos::CubeShadowFix);
+	ParkImage(cached_id, keep_twin ? CubeTwinKeep : 1);
 	return replacement_id;
 }
 
-// (FreeImage's, but parked: TakeParkedImage takes it back for its description; the collector retires it a flip on.)
-void TextureCache::ParkImage(ImageId id) {
+// (FreeImage's, but parked: TakeParkedImage takes it back for its description; the collector retires it `keep` flips
+// on.)
+void TextureCache::ParkImage(ImageId id, uint64_t keep) {
 	auto& image = m_slot_images[id];
 	if (image.IsGpuModified()) {
 		image.ClearGpuModified();
@@ -1938,7 +1970,7 @@ void TextureCache::ParkImage(ImageId id) {
 	if (!DetachImage(id)) return;
 	auto& parked = m_parked[address];
 	if (parked.id) RetireImage(parked.id);
-	parked = {id, m_gc_tick};
+	parked = {id, m_gc_tick, keep};
 }
 
 // An image a depth overlap parked at `info`'s memory made for the same Vulkan image (all of its description but the
@@ -2763,6 +2795,23 @@ void DirtyRowBands(const std::vector<std::pair<uint64_t, uint64_t>>& dirty, uint
 // A depth array whose CPU writes cover some layers (the game's 80-layer shadow-map pool, whose free 4 MiB layers its
 // texture streamer fills from the CPU): only those layers are staged, detiled and copied (of [first_layer, last_layer)
 // only, for RefreshDepthLayers). The whole-image path staged and detiled every layer (320 MiB), 20-65 ms per refresh.
+// KYTY_DEPTH_ARRAY_GUARD (on unless 0; from todojuegos67-bot/kytyps5, GPL-2): a layered depth image the GPU rendered
+// into (the game's 80-layer shadow-map pool, 320 MiB, whose free layers its texture streamer borrows from the CPU)
+// refreshes only its dirty layers, however many, never all of it from guest memory: past the share a whole upload
+// replaced its rendered layers with guest memory, which never held them - the spot shadows kept from frame to frame
+// came back as stale depth (black shapes on lit floors that came and went). Only which layers the upload copies
+// changes: no image, view or register the weave reads.
+static bool DepthArrayGuardOn() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_DEPTH_ARRAY_GUARD");
+		return value == nullptr || value[0] != '0';
+	}();
+	return on;
+}
+static bool DepthArrayGuarded(const Image& image) {
+	return DepthArrayGuardOn() && image.IsGpuModified() && image.info.IsDepth() && image.info.resources.layers > 1;
+}
+
 bool TextureCache::UploadDepthPartial(Image& image, uint32_t first_layer, uint32_t last_layer) {
 	const auto& info = image.info;
 	// What UploadImage's depth path handles without a D16 promotion, one level, whole layers.
@@ -2787,7 +2836,8 @@ bool TextureCache::UploadDepthPartial(Image& image, uint32_t first_layer, uint32
 		return true;
 	}
 	if (slice * picked.size() > info.data.size / PartialUploadMaxShare) {
-		return PartialFail("depth_share");
+		if (!DepthArrayGuarded(image)) return PartialFail("depth_share");
+		Parpadeos::Nota(Parpadeos::DepthArrayGuard); // (KYTY_DEPTH_ARRAY_GUARD: its dirty layers only)
 	}
 	// Runs of consecutive layers stage as one piece each.
 	std::vector<BufferCache::StagingPiece> pieces;
@@ -3145,7 +3195,8 @@ bool TextureCache::UploadImagePartial(Image& image, uint64_t window_begin, uint6
 		picked += tile.tiled_size;
 	}
 	// (A window's refresh leaves the rest dirty: no whole upload instead.)
-	if (window_begin == 0 && window_end == UINT64_MAX && picked > info.data.size / PartialUploadMaxShare) {
+	if (window_begin == 0 && window_end == UINT64_MAX && picked > info.data.size / PartialUploadMaxShare &&
+	    !DepthArrayGuarded(image)) {
 		return PartialFail("share");
 	}
 	if (picks.empty()) {
@@ -6424,6 +6475,12 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 		            static_cast<unsigned long long>(slow_largest_address), slow_partial);
 	}, SlowLog::HitchThreshold());
 	std::scoped_lock lock {m_lock};
+	// (KYTY_CUBE_SHADOW_FIX: a shadow pool's parked twin goes with its memory, not CubeTwinKeep flips later.)
+	std::erase_if(m_parked, [&](const auto& item) {
+		if (item.second.keep <= 1 || item.first < address || item.first >= address + size) return false;
+		RetireImage(item.second.id);
+		return true;
+	});
 	const auto       end = address + size;
 	bool             erased_metadata = false;
 	for (auto metadata = m_surface_metas.lower_bound(address);
@@ -6567,9 +6624,10 @@ void TextureCache::RunGarbageCollector() {
 	std::scoped_lock lock {m_lock};
 	const uint64_t   tick = m_gc_tick++;
 	m_tick_clock.Begin(tick);
+	Parpadeos::Linea(tick); // (la linea [parpadeos], cada 600 flips si algo cambio)
 	// Parked images not taken back since the flip before: the game left that use of the memory.
 	std::erase_if(m_parked, [&](const auto& item) {
-		if (item.second.tick + 1 >= tick) return false;
+		if (item.second.tick + item.second.keep >= tick) return false;
 		RetireImage(item.second.id);
 		return true;
 	});

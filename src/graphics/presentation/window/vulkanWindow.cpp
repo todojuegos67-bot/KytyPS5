@@ -134,7 +134,13 @@ static void RadvEpilogCacheExtension(vk::PhysicalDevice physical_device, const s
 static int FullscreenExclusiveRequest() {
 	static const int request = [] {
 		const char* value = std::getenv("KYTY_FULLSCREEN_EXCLUSIVE");
-		return value == nullptr || *value == '\0' ? -1 : value[0] == '0' ? 0 : 1;
+		// (Traído de todojuegos67-bot/kytyps5, GPL-2.) KYTY_EXCLUSIVE_FULLSCREEN=1 (exclusiva controlada por la aplicacion,
+		// Swapchain::Create) la necesita permitida.
+		if (value == nullptr || *value == '\0') {
+			const char* app = std::getenv("KYTY_EXCLUSIVE_FULLSCREEN");
+			return app != nullptr && *app == '1' ? 1 : -1;
+		}
+		return value[0] == '0' ? 0 : 1;
 	}();
 	return request;
 }

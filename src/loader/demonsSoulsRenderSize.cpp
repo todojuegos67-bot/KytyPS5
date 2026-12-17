@@ -9,6 +9,7 @@
 #include "loader/elf.h"
 #include "loader/guestCode.h"
 #include "loader/runtimeLinker.h"
+#include "kernel/memory.h" // (Traído de todojuegos67-bot/kytyps5, GPL-2: SetRenderHeightLive)
 
 #include <algorithm>
 #include <cmath>
@@ -74,6 +75,14 @@ std::optional<uint64_t> FindUniqueData(const Program& program, std::span<const u
 // Traído de todojuegos67-bot/kytyps5 (GPL-2): the sizes Install made (0 x 0: the game's own), for the PC port's menu.
 Size     g_now_render {};
 Size     g_now_output {};
+// (Traído de todojuegos67-bot/kytyps5, GPL-2.) What SetRenderHeightLive writes (KYTY_PANTALLA_VIVO=1): the render pair
+// the mode's case loads, and the mode's entries of the width / height tables. Found by Install; 0: not available.
+struct LiveSites {
+	uint64_t constant = 0, widths = 0, heights = 0;
+	int      mode     = 0;
+	uint32_t least    = 0; // the lowest 3D height the game's super resolution takes (as installed)
+};
+LiveSites g_live {};
 double   g_wide_aspect = 0.0; // the aspect KYTY_RENDER_ASPECT installed (0: 16:9)
 uint32_t g_wide_output = 0;   // the output's width InstallWideOutput set (0: the game's 3840)
 
@@ -366,6 +375,9 @@ void Install(Program* program) {
 		std::printf("Demon's Souls render size: the super resolution's least height of a known build not found; it "
 		            "runs from 1080 only\n");
 	if (trinity) SetLodBias(size.height, out_height);
+	if (!hd) // (Traído de todojuegos67-bot/kytyps5, GPL-2: the 3D in vivo, SetRenderHeightLive)
+		g_live = {*constant, *widths, *heights, mode,
+		          trinity ? std::min(size.height, SuperResolutionLeastHeight) : LeastRenderHeight};
 	g_now_render = size, g_now_output = {g_wide_output != 0 ? g_wide_output : out_width, out_height}; // Traído de todojuegos67-bot/kytyps5 (GPL-2)
 	// (The HD output: display mode 1's own 1600x900.)
 	std::printf("Demon's Souls render size: %s mode renders %ux%u instead of %ux%u (output %ux%u)%s\n",
@@ -399,10 +411,46 @@ uint32_t RenderWidthNow() {
 	return DemonsSoulsSuperResolution::Active() ? TrinityWidth : RenderWidth;
 }
 
-bool SetRenderHeightLive(uint32_t /*height*/, uint32_t /*width*/) {
-	return false;
+// (Traído de todojuegos67-bot/kytyps5, GPL-2.) KYTY_PANTALLA_VIVO=1: the 3D size changed while playing. Only the game's
+// own data is written (its render pair and the mode's table entries, where Install wrote them at boot) and the
+// renderer's mode in use made stale: [Ghidra 01.007.000] FUN_009fe5b0 calls FUN_0090a600(q[eboot+0x2f0a988], mode)
+// every frame and rebuilds its render targets (FUN_0090c430) when renderer+0x3c differs from the mode, as on a mode change
+// in the game's own menu. The emulator sees new render targets as on any area load (the weave and the caches untouched).
+// Without the variable: false, as before (the launcher's size at the next start).
+bool SetRenderHeightLive(uint32_t height, uint32_t width) {
+	if (const char* on = std::getenv("KYTY_PANTALLA_VIVO"); on == nullptr || std::strcmp(on, "1") != 0) return false;
+	if (g_live.constant == 0 || g_wide_output != 0) return false;
+	const double aspect = g_wide_aspect != 0.0 ? g_wide_aspect : GameAspect;
+	auto         size   = RenderSizeFor(height, aspect);
+	if (size.height == 0 || size.height < g_live.least) return false;
+	if (const auto most = MaxRenderHeight(aspect); size.height > most) size = RenderSizeFor(most, aspect);
+	if (width != 0 && size.height == height && FitsRenderTargets(Size {width, height})) size.width = width;
+	if (!FitsRenderTargets(size)) return false;
+	const Size before = {RenderWidthNow(), RenderHeightNow()};
+	if (before.width == size.width && before.height == size.height) return true;
+	namespace Mem = Libs::LibKernel::Memory;
+	const uint32_t pair[2] {size.width, size.height};
+	bool ok = Mem::TryWriteCpuBacking(g_live.constant, pair, sizeof(pair)) &&
+	          Mem::TryWriteCpuBacking(g_live.widths + g_live.mode * sizeof(uint32_t), &size.width, 4) &&
+	          Mem::TryWriteCpuBacking(g_live.heights + g_live.mode * sizeof(uint32_t), &size.height, 4);
+	uint64_t renderer = 0;
+	if (ok && Mem::NativeGuardedRead(&renderer, reinterpret_cast<const void*>(0x900000000ull + 0x2f0a988ull), 8) &&
+	    renderer >= 0x10000) {
+		const int32_t stale = 0; // (a mode no table has: the next frame rebuilds at the mode in use)
+		ok = Mem::TryWriteCpuBacking(renderer + 0x3c, &stale, sizeof(stale));
+	} else {
+		ok = false;
+	}
+	if (ok) g_now_render = size;
+	std::printf("[menu-nativo] resolucion 3D: %ux%u -> %ux%u %s\n", before.width, before.height, size.width, size.height,
+	            ok ? "(el juego rehace sus render targets en el proximo fotograma)" : "NO aplicada (escritura rechazada)");
+	std::fflush(stdout);
+	return ok;
 }
 
+// (The output after the game's upscaler is not changed while playing in this fork: the game's super resolution context
+// (SuperResolution::InitContext, made once) takes its size from the emulator's PSML (src/graphics/guest_gpu), which this
+// port does not change. It applies at the next start.)
 const char* SetOutputSizeLive(uint32_t /*height*/) {
 	return "se aplica al reiniciar el juego";
 }

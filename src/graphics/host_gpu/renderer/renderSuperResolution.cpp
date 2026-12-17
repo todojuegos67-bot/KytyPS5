@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "local/dof.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_DOF
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/recompiler/ir/ResourceSnapshot.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
@@ -409,8 +410,20 @@ void RunUpscale(const UpscaleRecord& record, const vk::detail::DispatchLoaderDyn
 		dependency.pImageMemoryBarriers    = &b;
 		record.command.pipelineBarrier2(dependency, dispatch);
 	}
-	const bool upscaled = record.fsr ? FsrNative::Upscale(*record.graphics, record.command, record.inputs)
-	                                 : FrameGen::Upscale(record.command, record.inputs, dispatch);
+	// (Traído de todojuegos67-bot/kytyps5, GPL-2.) KYTY_DOF: la profundidad de campo de nuestro lanzador sobre el color a la
+	// resolucion 3D, una vez por fotograma, antes del reescalador (el HUD va despues y queda nitido). Sin la variable:
+	// nada creado ni grabado.
+	const FrameGen::UpscaleInputs* up_inputs = &record.inputs;
+	FrameGen::UpscaleInputs        dof_inputs;
+	if (FrameGen::DofLevel() > 0 && record.graphics != nullptr) {
+		dof_inputs = record.inputs;
+		if (FrameGen::DofApply(record.command, dof_inputs, record.graphics)) up_inputs = &dof_inputs;
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+		LocalVulkanRecording::InvalidateReplayState(); // (the pass's pipeline)
+#endif
+	}
+	const bool upscaled = record.fsr ? FsrNative::Upscale(*record.graphics, record.command, *up_inputs)
+	                                 : FrameGen::Upscale(record.command, *up_inputs, dispatch);
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
 	LocalVulkanRecording::InvalidateReplayState(); // (what DLSS bound)
 #endif

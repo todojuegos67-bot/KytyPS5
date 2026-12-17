@@ -1741,6 +1741,8 @@ void BypassCommandHooks(vk::Device device) {
 #endif
 }
 
+#include "dlssg-preset.inc" // Traído de todojuegos67-bot/kytyps5 (GPL-2)
+
 static void InitializeImpl() {
 	const char* value = std::getenv("KYTY_FRAMEGEN");
 	g_generate        = value != nullptr ? std::clamp(std::atoi(value), 0, 5) : 0;
@@ -1853,6 +1855,7 @@ static void InitializeImpl() {
 			if (GetModuleHandleA(name) != nullptr) std::printf("Frame generation: %s already loaded\n", name);
 		}
 	}
+	DlssgPreset::Install(); // (Traído de todojuegos67-bot/kytyps5, GPL-2: antes de que Streamline cargue nvngx_dlssg.dll.)
 	HMODULE    module     = LoadLibraryW(interposer.c_str());
 	if (module == nullptr) {
 		LOGF("frame generation: cannot load %s\n", interposer.string().c_str());
@@ -2085,6 +2088,29 @@ void OnDevice(vk::Instance instance, vk::PhysicalDevice physical_device, vk::Dev
 	(void)FeatureFunction(sl::kFeatureReflex, "slReflexSleep", g_api.reflex_sleep);
 	sl::ReflexOptions reflex {};
 	reflex.mode = sl::ReflexMode::eLowLatency;
+	// (Traído de todojuegos67-bot/kytyps5, GPL-2.) KYTY_DLSSG_REFLEX=off|low|boost: el modo de Reflex de la FG.
+	if (const char* mode = std::getenv("KYTY_DLSSG_REFLEX"); mode != nullptr) {
+		if (std::string(mode) == "off") reflex.mode = sl::ReflexMode::eOff;
+		if (std::string(mode) == "boost") reflex.mode = sl::ReflexMode::eLowLatencyWithBoost;
+	}
+	// KYTY_VRR_CAP_FPS=<fps mostrados>|auto (refresco * 14/15): G-SYNC, los fotogramas mostrados (reales x (1 + generados))
+	// bajo el refresco del monitor, con el limitador de Reflex en los reales. Sin la variable: sin limite (como hasta ahora).
+	if (const char* text = std::getenv("KYTY_VRR_CAP_FPS"); text != nullptr && *text != '\0' && g_generate > 0) {
+		uint32_t cap = 0;
+		if (std::string(text) != "auto") {
+			cap = static_cast<uint32_t>(std::strtoul(text, nullptr, 10));
+		} else {
+			DEVMODEA dm {};
+			dm.dmSize = sizeof(dm);
+			if (EnumDisplaySettingsA(nullptr, ENUM_CURRENT_SETTINGS, &dm) != 0 && dm.dmDisplayFrequency > 30)
+				cap = static_cast<uint32_t>(std::floor(dm.dmDisplayFrequency * 14.0 / 15.0 + 0.01));
+		}
+		if (cap >= 30) {
+			reflex.frameLimitUs = static_cast<uint32_t>(1e6 * static_cast<double>(g_generate + 1) / cap);
+			std::printf("Frame generation: mostrados bajo %u fps (limite de Reflex %u us)\n", cap, reflex.frameLimitUs);
+		}
+	}
+	std::printf("Frame generation: Reflex %s\n", reflex.mode == sl::ReflexMode::eOff ? "off" : reflex.mode == sl::ReflexMode::eLowLatencyWithBoost ? "boost" : "low");
 	if (const auto result = g_api.reflex_set_options(reflex); result != sl::Result::eOk) {
 		LOGF("frame generation: slReflexSetOptions failed (%d)\n", static_cast<int>(result));
 	}

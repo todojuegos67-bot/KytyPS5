@@ -5,6 +5,7 @@
 #include "port/ds-i18n.h"
 #include "port/ds-online.h"
 #include "libs/saveDataInfo.h" // (trucos-partida)
+#include "local/vram8.h"
 #include "local/cpu5-hibrido.h" // (cpu5-hibrido)
 #include "local/cpu-auto.h"     // (cpu-auto)
 
@@ -1850,7 +1851,8 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		}
 		// (modo-grafico vivo, 10/12) Cambiar modo / calidad en el juego cambia la salida del reescalador al momento
 		// (SetOutputSizeLive): encendido por defecto (KYTY_PANTALLA_VIVO=0 a mano lo apaga); con modo, maximo 2160.
-		if (const char* pv = std::getenv("KYTY_PANTALLA_VIVO"); !(pv != nullptr && pv[0] == '0') && !env.Has("KYTY_PANTALLA_VIVO")) env.Set("KYTY_PANTALLA_VIVO", "1");
+		// (fork) apagada por defecto hasta probarla en el fork: KYTY_PANTALLA_VIVO=1 en extra= la enciende.
+		if (false) if (const char* pv = std::getenv("KYTY_PANTALLA_VIVO"); !(pv != nullptr && pv[0] == '0') && !env.Has("KYTY_PANTALLA_VIVO")) env.Set("KYTY_PANTALLA_VIVO", "1");
 		// (12-10 c) Siempre: un Modo grafico elegido en el juego (Extremo / Calidad 2160) sube la salida en vivo aunque se lanzara sin modo.
 		env.Set("KYTY_OUTPUT_MAX_HEIGHT", "2160");
 		env.Set("KYTY_DISPLAY_HEIGHT", std::to_string(res_out_h));
@@ -2379,17 +2381,13 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		if (s.extra.find(std::string(key) + "=") == std::string::npos) env.Set(key, value);
 	};
 	env.Set("KYTY_SIMULATE_VRAM_MB", s.simulate_vram8 ? "8192" : s.simulate_vram6 ? "6144" : ""); // (as the release; sim-vram6: 6144)
+	uint64_t vram8_gb = 0;
 	{
 		// (fork-vram) Our caps of video memory per card, on the fork's own texture collector (KYTY_GC_BUDGET_CAP_MB,
 		// textureCache.cpp KytyGcLiveBudgetValue): above it the fork frees textures not in use; nothing is cut or reduced.
 		// 8 GB -> 6.3 GB, 10 -> 7.5, 12 -> 10, 16 or more -> 10. Simulated VRAM counts as the card. extra= can change it.
-		uint64_t gb = s.simulate_vram8 ? 8 : s.simulate_vram6 ? 6 : (pc.vram + (512ull << 20)) >> 30;
-		const char* cap = gb == 0 ? "" : gb <= 8 ? "6450" : gb <= 10 ? "7680" : "10240";
-		if (cap[0] != '\0') {
-			env.Default("KYTY_GC_BUDGET_CAP_MB", cap);
-			std::printf("[vram] tope del colector de texturas del fork: %s MiB (tarjeta %llu GB)\n", env.Get("KYTY_GC_BUDGET_CAP_MB").c_str(),
-			            static_cast<unsigned long long>(gb));
-		}
+		// (vram8) Solo se apunta aqui; se junta con KYTY_VRAM_TOPE_MIB / KYTY_VRAM_BUDGET_MB mas abajo (Vram8::MergeCapMb).
+		vram8_gb = s.simulate_vram8 ? 8 : s.simulate_vram6 ? 6 : (pc.vram + (512ull << 20)) >> 30;
 	}
 	if (s.equipo_modesto) { // (calidad-general) the 4-core waits (pocas-cpus.h) and a 4 GB budget for the caches
 		sim_set("KYTY_ESPERA_DORMIR", "1");
@@ -2416,12 +2414,17 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// -> KYTY_GC_BUDGET_CAP_MB (el tope del recolector de texturas del fork). Sin ellas, nada cambia.
 	env.Set("KYTY_VRR", s.gsync ? "1" : "");
 	if (s.extra.find("KYTY_GC_BUDGET_CAP_MB=") == std::string::npos) {
-		uint64_t cap_mb = 0;
-		for (const char* key: {"KYTY_VRAM_TOPE_MIB", "KYTY_VRAM_BUDGET_MB"}) {
-			const uint64_t v = std::strtoull(env.Get(key).c_str(), nullptr, 10);
-			if (v > 0) cap_mb = cap_mb == 0 ? v : std::min(cap_mb, v);
-		}
+		const uint64_t card   = Vram8::CardCapMb(vram8_gb);
+		const uint64_t tope   = std::strtoull(env.Get("KYTY_VRAM_TOPE_MIB").c_str(), nullptr, 10);
+		const uint64_t budget = std::strtoull(env.Get("KYTY_VRAM_BUDGET_MB").c_str(), nullptr, 10);
+		const uint64_t cap_mb = Vram8::MergeCapMb(card, tope, budget);
 		env.Set("KYTY_GC_BUDGET_CAP_MB", cap_mb > 0 ? std::to_string(cap_mb) : "");
+		std::printf("[vram8] tope del colector: %llu MiB (tarjeta %llu GB: %llu; TOPE_MIB %llu; BUDGET_MB %llu)\n",
+		            static_cast<unsigned long long>(cap_mb), static_cast<unsigned long long>(vram8_gb),
+		            static_cast<unsigned long long>(card), static_cast<unsigned long long>(tope),
+		            static_cast<unsigned long long>(budget));
+	} else {
+		std::printf("[vram8] tope del colector desde extra=: %s MiB\n", env.Get("KYTY_GC_BUDGET_CAP_MB").c_str());
 	}
 	// (10-23) Controls: keyboard and mouse, the pad's remap. (10-25) A little less sensitivity in 30x2 / 45x2.
 	env.Set("KYTY_PAD_MAP", s.pad_map);
