@@ -169,6 +169,41 @@ m_commit_mutex/m_lazy_commit; profiler.h sin TRACY_ENABLE): comparar SIEMPRE con
   las epocas de (d) y las lecturas vigiladas de (c), estadisticas estaticas de renderDraw.cpp con mutex: 2111 `pending`,
   2190 `timed`, 1043 `logged`, 1375 `last`). Los executors de (e) sirven para los dos.
 
+## MEDIDO 17/12 (camino 1 decidido: traer table-xpr/native-xpr del fork). NO SUBIDO CODIGO: no compila sin falsear
+Reproducible: `tools/weave-b/medida-camino1/run.sh /tmp/wt-weave-b /tmp/wb/syn.sh` (copia temporal de renderDraw.cpp
+con los .inc del fork 7bc1a47b2 incluidos donde los incluye el fork, dentro del namespace; no toca el arbol).
+- native-xpr.inc solo: 390 errores. native-xpr + table-xpr (+ weave-draw.inc): 1709 errores, **221 APIs distintas**
+  que Wolverine no tiene (cota inferior: clang corta en plantillas). Lista: `tools/weave-b/medida-camino1/faltan-en-wolverine.txt`.
+- Por clase: PipelineCache 32 (TryCreateGraphicsPipelineWorker, Park*/ResolveParked, Adopted*/CommitAdopted,
+  TableWaiting/TablePending, RematerializeStage, TraceStage, UserDataUse...), TextureCache 37 (IsTargetCurrent,
+  IsSampledImageCurrent, ReadOnlyScope, TargetView, RegistrationsSince/OverlapSince, MetaEpoch, Dcc*, AcquireVirtualTargetAtCommit...),
+  BufferCache 12 (GetTableUploadBuffer, BdaTableGeneration, FindLiveBuffer, EnsureArgsContents, CpuModificationEpoch...),
+  CommandBuffer 6 (RenderingHookScope, ChainHandle, ComputeChain*), Image 5 (serial, StateLock, registrations,
+  SpeculativeEntry, CpuDirtyEpoch), RenderExecutor 15 (m_native_xpr*, m_table_xpr, catalogo, WeaveScratch...),
+  y 9 del RECOMPILADOR DE SHADERS: CompiledShaderInfo::table_mode/table_plan/bda_read_plan, BindingLayout::
+  table_block_dwords/buffer_word_count/lod_stats_count/LodStatsDword, DescriptorBindingKind::LodStats,
+  ImageMipMode::DynamicStorage, VertexShaderInfo::start_instance_user_sgpr.
+- **Motivo de fondo (no es cuestion de rellenar)**: el traductor de catalogo se apoya en dos cosas que Wolverine no tiene
+  y que cambian lo que se dibuja:
+  1. El "modo tabla" del recompilador (IR::TablePlan, EnterTableMode; BindingLayout, ResourceMaterialization,
+     spirvEmitterMemory/Image del fork): los shaders leen sus ranuras de un bloque por direccion de dispositivo en vez
+     de descriptores. Son SHADERS NUEVOS: cualquier error = fallo grafico. El fork lo trajo en 54e68a69d + 119 commits.
+  2. El SRT lineal compilado del fork (LinearSrtPlan + TraceLinearSrtReads: de el salen los registros de native-xpr).
+     Wolverine evalua el SRT con OTRO motor (SrtWalker propio, 2039 l., con trazas de repeticion SrtTrace): no hay
+     LinearSrtPlan. native-xpr hay que reescribirlo sobre SrtTrace de Wolverine, no copiarlo.
+- **Orden obligatorio hallado**: table-xpr usa `Spec::` 135 veces y native-xpr 25: depende de speculation (paso 2/(f)).
+  Sin (f) no compila ni con todo lo demas. Orden real para el camino 1:
+  (f) scout+speculation (APIs medidas arriba en "MEDIDO 17/12 (intento de paso 2)", ya hechas las de (a)-(e));
+  (g1) native-xpr sobre SrtTrace de Wolverine: registro = lecturas estructurales + direcciones de datos de una traza;
+       simulacion: registro repetido vs SrtWalker completo en millones de evaluaciones (mismo plano SRT, 0 diferencias);
+  (g2) modo tabla del recompilador (9 APIs de shaders) con prueba SPIR-V: mismo resultado que el camino de descriptores;
+  (g3) las ~90 APIs de caches/pipeline listadas, cada una con su simulacion como (a)-(e);
+  (g4) table-xpr.inc, luego weave-draw.inc y weave-worker.inc.
+  table-xpr menciona DemonsSouls 1 vez (quitar). FrameGen 13 veces: Wolverine tiene su frame gen y no se toca:
+  sustituir por "sin frame gen del fork" (parcela desconfiada si hay que generar).
+- Comparacion con el camino 2 (draw de Wolverine seguro por hilo): no necesita shaders nuevos ni LinearSrtPlan; las
+  piezas (c)(d)(e) ya hechas son justo su base. Medido aqui solo el 1; el 2 sigue sin medir en lineas.
+
 ## PENDIENTE (exacto, en orden)
 2. Scout + speculation: `src/graphics/guest_gpu/scout.{h,cpp}` (1062 l.) y `speculation.{h,cpp}` (3210 l.),
    `local/speculation-state.h`, `speculation-ram-gate.h`. Includes de scout.cpp: graphicsRun.h, pm4.h, pageManager.h,
