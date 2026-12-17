@@ -87,7 +87,7 @@ bool Is1(const char* name) {
 }
 
 // Direct mouse camera state.
-constexpr uint64_t     CavePage = 0x4000, CaveOffset = 0x8000000 + 8 * CavePage;
+constexpr uint64_t     CavePage = 0x4000, CaveOffset = 0x8000000 + 48 * CavePage; // 0x80c0000: libre (TextureMips +8 y +16, espera-lote +40, paginas GPU +32)
 std::atomic<bool>      g_direct {false}; // the detours installed
 std::atomic<uint8_t>*  g_pending = nullptr; // in the cave: counts pending (site A takes the linear branch)
 std::atomic<int64_t>   g_mx {0}, g_my {0};
