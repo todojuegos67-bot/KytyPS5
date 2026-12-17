@@ -12,17 +12,20 @@
 #include "libs/libs.h"
 #include "libs/padData.h"
 #include "local/anti-lag.h"
+#include "local/port-live.h"
 #include "loader/demonsSoulsWarp.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 namespace Libs::Controller {
@@ -35,6 +38,143 @@ constexpr int PAD_ERROR_INVALID_HANDLE = -2137915389; /* 0x80920003 */
 constexpr uint32_t RUMBLE_DURATION_MS = 0xffff;
 constexpr uint32_t RELEASE_FLUSH_MS   = 50;
 constexpr uint64_t DROP_REPORT_MS     = 5000;
+
+// Traído de todojuegos67-bot/kytyps5 (GPL-2).
+// pad-rumble (23-11): the motors are set on a thread of their own. SDL_GameControllerRumble on an XInput pad is
+// XInputSetState, which waits for the pad: a wireless Xbox 360 pad (the PC receiver) takes milliseconds per call and its
+// radio link carries the input too. The haptics-as-rumble path (the audio thread, every buffer whose loudness changed)
+// called it under the pad mutex: the game's pad read and the SDL event thread waited on it, and the link flooded with
+// motor reports (late or lost presses, stick lag, audio hitches). Now SetVibration only stores the wanted levels; the
+// thread sends the newest one, at most every 50 ms to an XInput pad (16 ms to others), never under the pad mutex.
+// KYTY_PAD_RUMBLE_THREAD=0: the old direct call.
+namespace Rumble {
+static std::mutex              g_mutex;
+static std::condition_variable g_cv;
+static int                     g_pad_id  = -1;   // the player-1 pad (SDL instance id), -1/keyboard: none
+static int                     g_large   = 0;
+static int                     g_small   = 0;
+static uint64_t                g_seq     = 0;    // bumped on every change of the above
+static bool                    g_started = false;
+static bool                    g_stop    = false;
+static std::atomic<bool>       g_running {false};
+
+static bool Enabled() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_PAD_RUMBLE_THREAD");
+		return v == nullptr || *v != '0';
+	}();
+	return on;
+}
+
+static void Worker() {
+	int      sent_pad = -1, sent_large = -1, sent_small = -1;
+	uint64_t seen_seq = 0;
+	auto     last     = std::chrono::steady_clock::time_point {};
+	bool     slow_logged = false;
+	for (;;) {
+		int pad_id = -1, large = 0, small = 0;
+		{
+			std::unique_lock<std::mutex> lock(g_mutex);
+			g_cv.wait(lock, [&] { return g_stop || g_seq != seen_seq; });
+			if (g_stop) break;
+			seen_seq = g_seq;
+			pad_id   = g_pad_id;
+			large    = g_large;
+			small    = g_small;
+		}
+		if (pad_id < 0 || (pad_id == sent_pad && large == sent_large && small == sent_small)) {
+			continue;
+		}
+		bool xinput = false;
+		SDL_LockJoysticks();
+		auto* pad = SDL_GameControllerFromInstanceID(static_cast<SDL_JoystickID>(pad_id));
+		if (pad != nullptr) {
+			const auto type = SDL_GameControllerGetType(pad);
+			xinput = type == SDL_CONTROLLER_TYPE_XBOX360 || type == SDL_CONTROLLER_TYPE_XBOXONE ||
+			         (type != SDL_CONTROLLER_TYPE_PS5 && type != SDL_CONTROLLER_TYPE_PS4 &&
+			          SDL_GameControllerGetPlayerIndex(pad) >= 0);
+		}
+		SDL_UnlockJoysticks();
+		if (pad == nullptr) {
+			continue;
+		}
+		// Spacing: the newest levels after the wait (a burst collapses into one report). A stop (0/0) is never held
+		// back longer than the spacing either.
+		const auto gap  = std::chrono::milliseconds(xinput ? 50 : 16);
+		const auto next = last + gap;
+		if (const auto now = std::chrono::steady_clock::now(); now < next) {
+			std::unique_lock<std::mutex> lock(g_mutex);
+			g_cv.wait_until(lock, next, [] { return g_stop; });
+			if (g_stop) break;
+			seen_seq = g_seq;
+			pad_id   = g_pad_id;
+			large    = g_large;
+			small    = g_small;
+			if (pad_id < 0) continue;
+		}
+		const auto t0 = std::chrono::steady_clock::now();
+		SDL_LockJoysticks();
+		if (auto* p = SDL_GameControllerFromInstanceID(static_cast<SDL_JoystickID>(pad_id)); p != nullptr) {
+			(void)SDL_GameControllerRumble(p, static_cast<uint16_t>(large * 0x101U),
+			                               static_cast<uint16_t>(small * 0x101U), RUMBLE_DURATION_MS);
+		}
+		SDL_UnlockJoysticks();
+		last = std::chrono::steady_clock::now();
+		const auto ms = std::chrono::duration<double, std::milli>(last - t0).count();
+		if (ms > 4.0 && !slow_logged) {
+			slow_logged = true;
+			std::printf("[pad] vibración lenta en este mando: %.1f ms por envío (inalámbrico); va en su propio hilo, "
+			            "espaciada %d ms\n", ms, xinput ? 50 : 16);
+			std::fflush(stdout);
+		}
+		sent_pad   = pad_id;
+		sent_large = large;
+		sent_small = small;
+	}
+	g_running.store(false);
+}
+
+static void Set(int pad_id, int large, int small) {
+	std::lock_guard<std::mutex> lock(g_mutex);
+	if (g_stop) return;
+	if (!g_started) {
+		g_started = true;
+		g_running.store(true);
+		std::thread(Worker).detach();
+	}
+	if (g_pad_id == pad_id && g_large == large && g_small == small) return;
+	g_pad_id = pad_id;
+	g_large  = large;
+	g_small  = small;
+	g_seq++;
+	g_cv.notify_one();
+}
+
+// The player-1 pad changed: the motors follow it (the old pad is stopped by its own last levels, 0 in practice).
+static void SetPad(int pad_id) {
+	std::lock_guard<std::mutex> lock(g_mutex);
+	if (!g_started || g_pad_id == pad_id) {
+		g_pad_id = pad_id;
+		return;
+	}
+	g_pad_id = pad_id;
+	g_seq++;
+	g_cv.notify_one();
+}
+
+// Before the pads close: the thread ends (waits up to 100 ms for a send in flight).
+static void Stop() {
+	{
+		std::lock_guard<std::mutex> lock(g_mutex);
+		g_stop = true;
+		g_cv.notify_one();
+	}
+	for (int i = 0; i < 100 && g_running.load(); i++) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+}
+} // namespace Rumble
+
 
 // The newest unread input state takes an event that changes no button and no touch (GameController::AddState).
 // KYTY_PAD_STATE_COALESCE=0: every input event a state of its own, as before.
@@ -393,6 +533,7 @@ void GameController::CheckActive() {
 	}
 	m_active_id     = new_active_id;
 	m_connected     = new_connected;
+	Rumble::SetPad(new_active_id == HOST_INPUT_CONTROLLER_ID ? -1 : new_active_id); // (pad-rumble)
 	m_state         = {};
 	m_states_num    = 0;
 	m_first_state   = 0;
@@ -580,6 +721,7 @@ void GameController::ResetInputState() {
 }
 
 void GameController::ReleaseHostPads() {
+	Rumble::Stop(); // (the motors' thread ends before the pads close)
 	Common::LockGuard lock(m_mutex);
 
 	std::vector<SDL_GameController*> pads;
@@ -623,6 +765,14 @@ const char* GameController::SetVibration(uint8_t large_motor, uint8_t small_moto
 	auto* pad = SDL_GameControllerFromInstanceID(static_cast<SDL_JoystickID>(m_active_id));
 	if (pad == nullptr) {
 		return nullptr;
+	}
+
+	// (pad-rumble) No rumble call under the pad mutex: the motors' thread sends it (a wireless pad's XInputSetState
+	// takes milliseconds and shares the radio link with the input). KYTY_PAD_RUMBLE_THREAD=0: the direct call below.
+	if (Rumble::Enabled()) {
+		Rumble::Set(m_active_id, large_motor, small_motor);
+		const char* name = SDL_GameControllerName(pad);
+		return name != nullptr ? name : "a pad";
 	}
 
 	const auto large = static_cast<uint16_t>(large_motor * 0x101U);
@@ -1043,7 +1193,34 @@ void RumbleFromVibrationAudio(const void* data, uint32_t frames, uint32_t channe
 		const char* value = std::getenv("KYTY_PAD_RUMBLE_TRACE");
 		return value != nullptr && std::string_view(value) == "1";
 	}();
-	if (gain == 0.0f || data == nullptr || frames == 0 || channels == 0 || g_controller == nullptr) {
+	// Traído de todojuegos67-bot/kytyps5 (GPL-2): the port's menu and launcher. "Vibración" (KYTY_HAPTIC_RUMBLE=0, live
+	// PortLive::rumble=0) turns it off; "Fuerza de la vibración" (1..8, 4 = normal; KYTY_HAPTIC_RUMBLE_GAIN, live
+	// PortLive::rumble_gain) scales this path's gain (x value/4) unless KYTY_PAD_RUMBLE_GAIN is set.
+	static const bool env_on = [] {
+		const char* v = std::getenv("KYTY_HAPTIC_RUMBLE");
+		return v == nullptr || *v != '0';
+	}();
+	static const bool own_gain = [] {
+		const char* v = std::getenv("KYTY_PAD_RUMBLE_GAIN");
+		return v != nullptr && *v != 0;
+	}();
+	static const float env_menu_gain = [] {
+		const char* v = std::getenv("KYTY_HAPTIC_RUMBLE_GAIN");
+		const float g = v != nullptr && *v != 0 ? std::strtof(v, nullptr) : 4.0f;
+		return g > 0.0f ? std::min(g, 16.0f) : 4.0f;
+	}();
+	const int  live_on   = PortLive::rumble.load(std::memory_order_relaxed);
+	const bool on        = live_on < 0 ? env_on : live_on != 0;
+	const float live_g   = PortLive::rumble_gain.load(std::memory_order_relaxed);
+	const float menu_g   = live_g > 0.0f ? live_g : env_menu_gain;
+	const float gain_now = own_gain ? gain : gain * menu_g / 4.0f;
+	static std::atomic<bool> was_off {false};
+	if (!on) {
+		if (!was_off.exchange(true) && g_controller != nullptr) g_controller->SetVibration(0, 0); // (stopped once)
+		return;
+	}
+	was_off.store(false, std::memory_order_relaxed);
+	if (gain_now == 0.0f || data == nullptr || frames == 0 || channels == 0 || g_controller == nullptr) {
 		return;
 	}
 	static std::mutex  mutex;
@@ -1089,7 +1266,7 @@ void RumbleFromVibrationAudio(const void* data, uint32_t frames, uint32_t channe
 		if (was_live) g_controller->SetVibration(0, 0);
 		return;
 	}
-	const auto to_motor = [](float value) { return static_cast<uint8_t>(std::clamp(value * gain, 0.0f, 1.0f) * 255.0f); };
+	const auto to_motor = [gain_now](float value) { return static_cast<uint8_t>(std::clamp(value * gain_now, 0.0f, 1.0f) * 255.0f); };
 	const char* pad = g_controller->SetVibration(to_motor(held[0]), to_motor(held[1]));
 	// (Once a pad took it, and once the first time none did: whether the game's vibration reaches a pad.)
 	static bool noted = false, no_pad = false;
@@ -1097,7 +1274,7 @@ void RumbleFromVibrationAudio(const void* data, uint32_t frames, uint32_t channe
 		(pad != nullptr ? noted : no_pad) = true;
 		std::printf("Pad rumble: the game's vibration %s%s (no DualSense haptics; KYTY_PAD_RUMBLE_GAIN %.1f)\n",
 		            pad != nullptr ? "drives the motors of " : "has no pad that takes rumble",
-		            pad != nullptr ? pad : "", static_cast<double>(gain));
+		            pad != nullptr ? pad : "", static_cast<double>(gain_now));
 		std::fflush(stdout);
 	}
 }
