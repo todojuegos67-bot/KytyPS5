@@ -17,11 +17,29 @@ if "%DEST%"=="" (
 set "KYTY_BUILD_DIR=%ROOT%_Build\port"
 set "KYTY_CMAKE_ARGS=-DKYTY_DS_PORT=ON -DKYTY_MARCH=x86-64-v3 %KYTY_CMAKE_ARGS%"
 
-if not exist "%ROOT%_Build\deps\streamline\sdk\include" (
-	echo Bajando las cabeceras de Streamline 2.14.1...
-	git clone --quiet --depth 1 --branch v2.14.1 --filter=blob:none --sparse https://github.com/NVIDIA-RTX/Streamline.git "%ROOT%_Build\streamline-src" && ^
+rem (Traido de todojuegos67-bot/kytyps5) Streamline 2.14.16 (como nuestro build); se comprueba sl.h, no solo la carpeta,
+rem y un intento a medias se borra antes de bajarlo otra vez.
+if not exist "%ROOT%_Build\deps\streamline\sdk\include\sl.h" (
+	echo Bajando las cabeceras de Streamline 2.14.16...
+	if exist "%ROOT%_Build\streamline-src" rmdir /s /q "%ROOT%_Build\streamline-src"
+	git clone --quiet --depth 1 --branch v2.14.16 --filter=blob:none --sparse https://github.com/NVIDIA-RTX/Streamline.git "%ROOT%_Build\streamline-src" && ^
 	git -C "%ROOT%_Build\streamline-src" sparse-checkout set include && ^
-	xcopy /e /i /q /y "%ROOT%_Build\streamline-src\include" "%ROOT%_Build\deps\streamline\sdk\include" >nul || echo AVISO: sin cabeceras de Streamline: el exe no tendra DLSS.
+	xcopy /e /i /q /y "%ROOT%_Build\streamline-src\include" "%ROOT%_Build\deps\streamline\sdk\include" >nul
+)
+if not exist "%ROOT%_Build\deps\streamline\sdk\include\sl.h" (
+	echo ERROR: no se pudieron bajar las cabeceras de Streamline: el exe no tendria DLSS. Revisa git / internet.
+	exit /b 1
+)
+rem XeSS 3.0.2 de Intel: cabeceras para compilar y libxess.dll para el juego.
+if not exist "%ROOT%_Build\deps\xess\inc\xess\xess_vk.h" (
+	echo Bajando el SDK de XeSS 3.0.2...
+	if exist "%ROOT%_Build\deps\xess" rmdir /s /q "%ROOT%_Build\deps\xess"
+	git clone --quiet --depth 1 --branch v3.0.2 https://github.com/intel/xess "%ROOT%_Build\deps\xess" || echo AVISO: sin XeSS.
+)
+rem Una carpeta de compilacion configurada antes de tener las cabeceras no las ve (CMake solo mira al configurar):
+rem si su build.ninja no tiene KYTY_FRAMEGEN_STREAMLINE, se fuerza configurar otra vez.
+if exist "%ROOT%_Build\port\build.ninja" (
+	findstr /m /c:"KYTY_FRAMEGEN_STREAMLINE" "%ROOT%_Build\port\build.ninja" >nul || del /q "%ROOT%_Build\port\CMakeCache.txt"
 )
 if not exist "%ROOT%_Build\deps\fsr-sdk\Kits\FidelityFX\api\include" (
 	echo Bajando las cabeceras del SDK de FSR 2.4...
@@ -31,6 +49,7 @@ if not exist "%ROOT%_Build\deps\fsr-sdk\Kits\FidelityFX\api\include" (
 )
 
 call "%ROOT%build-windows.cmd" kyty_emulator || exit /b 1
+findstr /m /c:"KYTY_FRAMEGEN_STREAMLINE" "%KYTY_BUILD_DIR%\build.ninja" >nul && (echo Streamline: SI ^(DLSS y DLSS-G compilados^)) || (echo ERROR: el exe salio sin Streamline & exit /b 1)
 
 if not exist "%DEST%" mkdir "%DEST%" || exit /b 1
 for /f %%h in ('git -C "%ROOT%." rev-parse --short HEAD') do set "HASH=%%h"
@@ -41,6 +60,8 @@ if exist "%DEST%\Demon's Souls.exe" (
 )
 copy /y "%KYTY_BUILD_DIR%\kyty_emulator.exe" "%DEST%\Demon's Souls.exe" >nul || exit /b 1
 > "%DEST%\version-commit.txt" echo %HASH%
+if exist "%ROOT%_Build\deps\xess\bin\libxess.dll" copy /y "%ROOT%_Build\deps\xess\bin\libxess.dll" "%DEST%\" >nul
+if not exist "%DEST%\streamline\sl.interposer.dll" echo AVISO: falta "%DEST%\streamline\sl.interposer.dll" ^(runtime de Streamline de NVIDIA^): sin el, DLSS no carga. Copia la carpeta streamline de la version buena.
 if exist "%KYTY_BUILD_DIR%\libwinpthread-1.dll" copy /y "%KYTY_BUILD_DIR%\libwinpthread-1.dll" "%DEST%\" >nul
 for %%f in (fondo-souls.jpg fondo-launcher.jpg mando-ps5.png mando-ps5-foto.png mando-8bitdo.png mando-8bitdo-foto.png caballero.png caballero-espada.png raton.png LEEME-souls.txt LICENSE) do copy /y "%ROOT%%%f" "%DEST%\" >nul
 if not exist "%DEST%\settings.ini" copy /y "%ROOT%resources\settings.ini" "%DEST%\settings.ini" >nul
