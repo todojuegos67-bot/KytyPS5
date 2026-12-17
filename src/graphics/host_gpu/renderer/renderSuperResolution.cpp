@@ -18,6 +18,7 @@
 #include "local/godrays.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_GODRAYS / KYTY_MOTES
 #include "local/port-live.h" // (rt_off: la luz volumetrica apagada en vivo desde el menu)
 #include "local/gbuf-captura.h" // (fork-weave-efectos) la copia del G-buffer
+#include "local/rt-reflections.h" // (fork-weave-rt3) Reflejos RT, traídos de kyty-base-multihilo
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/recompiler/ir/ResourceSnapshot.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
@@ -733,15 +734,21 @@ void RunUpscale(const UpscaleRecord& record, const vk::detail::DispatchLoaderDyn
 	// Orden del fork viejo: SSGI, GTAO, SSR, godrays (y luego la DoF). Cada pase lee la salida del anterior.
 	FrameGen::UpscaleInputs fx_inputs;
 	FrameGen::EfectosHechos fx_done;
-	if ((FrameGen::SsgiLevel() > 0 || FrameGen::GtaoLevel() > 0 || FrameGen::SsrLevel() > 0 || FrameGen::GodraysLevel() > 0) &&
+	bool rt_refl_done = false; // (fork-weave-rt3)
+	if ((FrameGen::SsgiLevel() > 0 || FrameGen::GtaoLevel() > 0 || FrameGen::SsrLevel() > 0 || FrameGen::GodraysLevel() > 0 ||
+	     FrameGen::RtReflectionsLevel() > 0) &&
 	    record.graphics != nullptr) {
 		fx_inputs   = record.inputs;
 		fx_done.ssgi = FrameGen::SsgiApply(record.command, fx_inputs, record.graphics);
 		fx_done.gtao = FrameGen::GtaoApply(record.command, fx_inputs, record.graphics);
 		fx_done.ssr  = FrameGen::SsrApply(record.command, fx_inputs, record.graphics);
+		// (fork-weave-rt3) Reflejos RT (KYTY_RT_REFLECTIONS), como en el fork viejo: tras SSR, antes de los godrays. Apagado: una
+		// lectura de un int estático. Apagado en vivo desde el menú: PortLive::rt_off bit 1.
+		if (FrameGen::RtReflectionsLevel() > 0 && (PortLive::rt_off.load(std::memory_order_relaxed) & 1) == 0)
+			rt_refl_done = FrameGen::RtReflectionsApply(record.command, fx_inputs, record.graphics);
 		if ((PortLive::rt_off.load(std::memory_order_relaxed) & 4) == 0) // (menu: Luz volumetrica apagada en vivo)
 			fx_done.godrays = FrameGen::GodraysApply(record.command, fx_inputs, record.graphics);
-		if (fx_done.ssgi || fx_done.gtao || fx_done.ssr || fx_done.godrays) up_inputs = &fx_inputs;
+		if (fx_done.ssgi || fx_done.gtao || fx_done.ssr || fx_done.godrays || rt_refl_done) up_inputs = &fx_inputs;
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
 		LocalVulkanRecording::InvalidateReplayState(); // (the passes' pipelines)
 #endif

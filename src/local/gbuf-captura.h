@@ -33,6 +33,10 @@ void GbufFrameTick();
 struct GbufCopy {
 	vk::ImageView views[4] {}; // capas 0..3, R32_UINT, eShaderReadOnlyOptimal
 	vk::Extent2D  extent {};
+	// (fork-weave-rt3) Solo con KYTY_RT_REFLECTIONS: el depth que enlaza el mismo consumidor, copiado justo después (la
+	// detección de agua de los Reflejos RT; null: no hay).
+	vk::ImageView   depth        = nullptr;
+	vk::ImageLayout depth_layout = vk::ImageLayout::eUndefined;
 };
 // La copia de este fotograma o del anterior (false: ninguna reciente).
 [[nodiscard]] bool GbufGet(GbufCopy& out);
@@ -40,6 +44,8 @@ struct GbufCopy {
 // draw del G-buffer de los últimos 250 ms (false: ninguna; con el weave, los draws que hacen los workers no la dejan).
 void               EfectosOnDraw(uint64_t vs_hash, std::span<const uint32_t> srt);
 [[nodiscard]] bool EfectosViewProj(std::array<float, 16>& vp);
+// (fork-weave-rt3) El contador de fotogramas de la copia (GbufFrameTick): la guía de los Reflejos RT lo usa igual.
+[[nodiscard]] uint64_t GbufFrame();
 // Copias hechas (para el contador [efectos]).
 [[nodiscard]] uint64_t GbufCopies();
 

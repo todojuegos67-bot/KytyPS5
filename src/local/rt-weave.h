@@ -5,7 +5,8 @@
 #include <cstdint>
 
 namespace RtWeave {
-// Activo() del dispositivo y algun efecto RT pedido (KYTY_HWRT_REFL / KYTY_HWRT_SHADOW / KYTY_HWRT_LIGHTS != "0").
+// Activo() del dispositivo y algun efecto RT pedido (KYTY_HWRT_REFL / KYTY_HWRT_SHADOW / KYTY_HWRT_LIGHTS /
+// KYTY_RT_REFLECTIONS_HYBRID != "0").
 // Se fija la primera vez que se pregunta con el dispositivo ya creado.
 [[nodiscard]] bool CapturaGbuffer();
 

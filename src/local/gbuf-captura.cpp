@@ -43,7 +43,27 @@ struct State {
 	std::atomic<uint64_t> frame {0};
 	std::atomic<uint64_t> copies {0};
 	GraphicContext*       graphics = nullptr;
+	// (fork-weave-rt3) El depth del consumidor (Reflejos RT: detección de agua), como SsrCaptureDepth del fork viejo.
+	Copy                  depth;
+	vk::Format            depth_format = vk::Format::eUndefined;
+	vk::Extent2D          depth_extent {};
+	vk::ImageLayout       depth_layout = vk::ImageLayout::eUndefined;
+	uint64_t              depth_frame  = ~0ull;
+	bool                  depth_failed = false;
 } g;
+
+bool DepthWanted() {
+	static const bool wanted = [] {
+		const char* v = std::getenv("KYTY_RT_REFLECTIONS");
+		return v != nullptr && *v != '\0' && *v != '0';
+	}();
+	return wanted;
+}
+
+bool IsDepthFormat(vk::Format f) {
+	return f == vk::Format::eD32Sfloat || f == vk::Format::eD32SfloatS8Uint || f == vk::Format::eD24UnormS8Uint ||
+	       f == vk::Format::eX8D24UnormPack32 || f == vk::Format::eD16Unorm || f == vk::Format::eD16UnormS8Uint;
+}
 
 uint64_t PinnedCs() {
 	static const uint64_t pinned = [] {
@@ -111,7 +131,125 @@ void Barrier(vk::CommandBuffer command, vk::ImageLayout from, vk::ImageLayout to
 	command.pipelineBarrier2(dependency);
 }
 
+// (fork-weave-rt3) SsrCaptureDepth del fork viejo: el depth del consumidor (un backing de formato depth de al menos el
+// tamaño del G-buffer; KYTY_RT_REFLECTIONS_DEPTH=<n>: el n-ésimo) copiado justo después de las capas, mismo comando.
+// Llamado con g.mutex tomado.
+void CaptureDepth(GraphicContext& graphics, TextureCache& cache, vk::CommandBuffer command, std::span<const TextureBinding> images,
+                  vk::Extent2D extent, uint64_t frame) {
+	if (!DepthWanted() || g.depth_failed) return;
+	static const int which = [] {
+		const char* v = std::getenv("KYTY_RT_REFLECTIONS_DEPTH");
+		return v != nullptr ? std::clamp(std::atoi(v), 0, 7) : 0;
+	}();
+	const TextureBinding* binding = nullptr;
+	Image*                image   = nullptr;
+	int                   seen    = 0;
+	for (const auto& b: images) {
+		if (!b.image_id || b.pending) continue;
+		Image* im = cache.TryGetImage(b.image_id);
+		if (im == nullptr || im->backing.image == nullptr || !IsDepthFormat(im->backing.format)) continue;
+		if (im->backing.extent.width < extent.width || im->backing.extent.height < extent.height) continue;
+		if (seen++ < which) continue;
+		binding = &b, image = im;
+		break;
+	}
+	if (image == nullptr) {
+		static bool said = false;
+		if (!said) {
+			said = true;
+			std::printf("[efectos] G-buffer: el consumidor no enlaza depth: Reflejos RT sin detección de agua\n");
+			std::fflush(stdout);
+		}
+		return;
+	}
+	const vk::Format fmt = image->backing.format;
+	if (g.depth.image != VK_NULL_HANDLE && (g.depth_extent != extent || g.depth_format != fmt)) {
+		Copy r       = g.depth;
+		r.retired_at = frame;
+		g.retired.push_back(r);
+		g.depth        = {};
+		g.depth_layout = vk::ImageLayout::eUndefined;
+		g.depth_frame  = ~0ull;
+	}
+	if (g.depth.image == VK_NULL_HANDLE) {
+		VkImageCreateInfo create {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+		create.imageType   = VK_IMAGE_TYPE_2D;
+		create.format      = static_cast<VkFormat>(fmt);
+		create.extent      = {extent.width, extent.height, 1};
+		create.mipLevels   = 1;
+		create.arrayLayers = 1;
+		create.samples     = VK_SAMPLE_COUNT_1_BIT;
+		create.tiling      = VK_IMAGE_TILING_OPTIMAL;
+		create.usage       = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+		VmaAllocationCreateInfo allocate {};
+		allocate.usage = VMA_MEMORY_USAGE_AUTO;
+		if (vmaCreateImage(graphics.allocator, &create, &allocate, &g.depth.image, &g.depth.mem, nullptr) != VK_SUCCESS) {
+			g.depth.image  = VK_NULL_HANDLE;
+			g.depth_failed = true;
+			std::printf("[efectos] G-buffer: no se pudo crear la copia del depth: Reflejos RT sin detección de agua\n");
+			std::fflush(stdout);
+			return;
+		}
+		vk::ImageViewCreateInfo view_info {};
+		view_info.image            = vk::Image(g.depth.image);
+		view_info.viewType         = vk::ImageViewType::e2D;
+		view_info.format           = fmt;
+		view_info.subresourceRange = vk::ImageSubresourceRange {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1};
+		if (graphics.device.createImageView(&view_info, nullptr, &g.depth.views[0]) != vk::Result::eSuccess) {
+			g.depth.views[0] = nullptr;
+			Destroy(graphics, g.depth);
+			g.depth_failed = true;
+			return;
+		}
+		g.depth_extent = extent, g.depth_format = fmt;
+		std::printf("[efectos] G-buffer: depth copiado con el G-buffer (%ux%u, formato %d @0x%llx): detección de agua\n", extent.width,
+		            extent.height, static_cast<int>(fmt), static_cast<unsigned long long>(binding->desc.info.data.address));
+		std::fflush(stdout);
+	}
+	const ImageSubresourceRange range {0, 1, 0, 1};
+	// (las transiciones nombran todos los aspectos de una imagen depth / stencil; la copia y la vista solo el depth)
+	const vk::ImageAspectFlags full_aspect =
+	    (fmt == vk::Format::eD32Sfloat || fmt == vk::Format::eD16Unorm || fmt == vk::Format::eX8D24UnormPack32)
+	        ? vk::ImageAspectFlags(vk::ImageAspectFlagBits::eDepth)
+	        : (vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil);
+	image->Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, range, command);
+	const auto barrier = [&](vk::ImageLayout from, vk::ImageLayout to, vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access,
+	                         vk::PipelineStageFlags2 dst_stage, vk::AccessFlags2 dst_access) {
+		vk::ImageMemoryBarrier2 b {};
+		b.srcStageMask        = src_stage;
+		b.srcAccessMask       = src_access;
+		b.dstStageMask        = dst_stage;
+		b.dstAccessMask       = dst_access;
+		b.oldLayout           = from;
+		b.newLayout           = to;
+		b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		b.image               = vk::Image(g.depth.image);
+		b.subresourceRange    = vk::ImageSubresourceRange {full_aspect, 0, 1, 0, 1};
+		vk::DependencyInfo dependency {};
+		dependency.imageMemoryBarrierCount = 1;
+		dependency.pImageMemoryBarriers    = &b;
+		command.pipelineBarrier2(dependency);
+	};
+	barrier(g.depth_layout, vk::ImageLayout::eTransferDstOptimal, vk::PipelineStageFlagBits2::eAllCommands, vk::AccessFlagBits2::eShaderRead,
+	        vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite);
+	vk::ImageCopy copy {};
+	copy.srcSubresource = vk::ImageSubresourceLayers {vk::ImageAspectFlagBits::eDepth, 0, 0, 1};
+	copy.dstSubresource = vk::ImageSubresourceLayers {vk::ImageAspectFlagBits::eDepth, 0, 0, 1};
+	copy.extent         = vk::Extent3D {extent.width, extent.height, 1};
+	command.copyImage(image->backing.image, vk::ImageLayout::eTransferSrcOptimal, vk::Image(g.depth.image), vk::ImageLayout::eTransferDstOptimal,
+	                  1, &copy);
+	barrier(vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eShaderReadOnlyOptimal, vk::PipelineStageFlagBits2::eTransfer,
+	        vk::AccessFlagBits2::eTransferWrite, vk::PipelineStageFlagBits2::eAllCommands, vk::AccessFlagBits2::eShaderRead);
+	g.depth_layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+	const vk::ImageLayout back = binding->layout == vk::ImageLayout::eUndefined ? vk::ImageLayout::eGeneral : binding->layout;
+	image->Transit(back, vk::AccessFlagBits2::eShaderRead, range, command);
+	g.depth_frame = frame;
+}
+
 } // namespace
+
+uint64_t GbufFrame() { return g.frame.load(std::memory_order_relaxed); }
 
 bool GbufWanted() {
 	static const bool wanted = [] {
@@ -119,7 +257,7 @@ bool GbufWanted() {
 			const char* v = std::getenv(name);
 			return v != nullptr && *v != '\0' && *v != '0';
 		};
-		return on("KYTY_SSGI") || on("KYTY_SSR");
+		return on("KYTY_SSGI") || on("KYTY_SSR") || on("KYTY_RT_REFLECTIONS"); // (fork-weave-rt3: Reflejos RT)
 	}();
 	return wanted;
 }
@@ -202,6 +340,7 @@ void GbufOnDispatch(GraphicContext& graphics, TextureCache& cache, vk::CommandBu
 	// (de vuelta al layout con que el dispatch la enlazó: CommitBindings parte de este estado)
 	const vk::ImageLayout back = binding->layout == vk::ImageLayout::eUndefined ? vk::ImageLayout::eGeneral : binding->layout;
 	image->Transit(back, vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite, range, command);
+	CaptureDepth(graphics, cache, command, images, extent, frame); // (fork-weave-rt3: solo con KYTY_RT_REFLECTIONS)
 	g.copied_frame = frame;
 	g.copies.fetch_add(1, std::memory_order_relaxed);
 }
@@ -212,6 +351,9 @@ bool GbufGet(GbufCopy& out) {
 	if (g.cur.image == VK_NULL_HANDLE || g.copied_frame == ~0ull || frame > g.copied_frame + 1) return false;
 	for (int i = 0; i < 4; ++i) out.views[i] = g.cur.views[i];
 	out.extent = g.extent;
+	out.depth  = nullptr, out.depth_layout = vk::ImageLayout::eUndefined;
+	if (g.depth.views[0] != nullptr && g.depth_frame == g.copied_frame && g.depth_extent == g.extent)
+		out.depth = g.depth.views[0], out.depth_layout = vk::ImageLayout::eShaderReadOnlyOptimal;
 	return true;
 }
 
