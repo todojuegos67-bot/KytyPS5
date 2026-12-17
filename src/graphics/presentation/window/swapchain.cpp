@@ -584,12 +584,21 @@ struct Presenter::Impl {
 
 	// The shader prefetch's progress line while it runs, and for a few seconds after.
 	std::chrono::steady_clock::time_point prefetch_finished {};
+	std::chrono::steady_clock::time_point status_shown {}; // (KYTY_STATUS_HUD_SECONDS) Traido de todojuegos67-bot/kytyps5 (GPL-2)
 	void UpdateStatus(std::chrono::steady_clock::time_point now) {
 		const auto progress = renderer.GetPipelineCache().GetPrefetchProgress();
 		hud.status.clear();
 		if (progress.total == 0) {
 			return;
 		}
+		// Traido de todojuegos67-bot/kytyps5 (GPL-2). KYTY_STATUS_HUD_SECONDS=<n> (the port's launcher: 6; unset or 0:
+		// always, as before): the progress line goes after n seconds on screen; the work carries on behind.
+		static const int hide_after = [] {
+			const char* value = std::getenv("KYTY_STATUS_HUD_SECONDS");
+			return value != nullptr && *value != '\0' ? std::max(0, std::atoi(value)) : 0;
+		}();
+		if (status_shown == std::chrono::steady_clock::time_point {}) status_shown = now;
+		if (hide_after > 0 && now - status_shown >= std::chrono::seconds(hide_after)) return;
 		std::array<char, 128> line {};
 		const bool es = PortLive::status_es.load(std::memory_order_relaxed); // Traído de todojuegos67-bot/kytyps5 (GPL-2): the PC port's words
 		if (es && (progress.done < progress.total || progress.label != nullptr)) {
