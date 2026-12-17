@@ -825,7 +825,7 @@ std::string SettingsText(const Settings& s) {
 	  << "ajustes_juego=" << s.game_settings << "\n"
 	  << "; Forzar la velocidad de cámara del juego (0 = la del menu del juego; 5-15 también cambia la del mando)\n"
 	  << "raton_velocidad_camara_forzada=" << s.kbm_camera << "\n"
-	  << "; Cámara instantanea (frame warp): la imagen gira con el ratón antes de que el juego dibuje\n"
+	  << "; Cámara instantanea (warp): la imagen gira con el ratón o el mando antes de que el juego dibuje (también con frame generation)\n"
 	  << "raton_camara_instantanea=" << b(s.kbm_warp) << "\n"
 	  << "; 1: el próximo arranque calibra la cámara del ratón (kbm_curve.txt) y vuelve a 0\n"
 	  << "raton_calibrar=" << b(s.kbm_calibrate) << "\n\n"
@@ -2500,7 +2500,8 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	if (s.kbm && s.kbm_sens_x > 0 && s.kbm_sens_x != 1.0f) env.Set("KYTY_CAM1_SENS_X", Num(s.kbm_sens_x));
 	if (s.kbm && s.kbm_sens_y > 0 && s.kbm_sens_y != 1.0f) env.Set("KYTY_CAM1_SENS_Y", Num(s.kbm_sens_y));
 	// (10-28) The launcher's: Camara instantanea, Calibrar camara (once) and the mouse's camera speed (a game convar).
-	env.Set("KYTY_KBM_WARP", s.kbm && s.kbm_warp ? "1" : "");
+	// (fork-weave-warp) Con mando tambien: ya no depende de teclado y raton.
+	env.Set("KYTY_KBM_WARP", s.kbm_warp ? "1" : "");
 	env.Set("KYTY_KBM_CALIBRATE", s.kbm_calibrate ? "1" : "");
 	if (s.kbm_calibrate) env.Set("KYTY_KBM", "1");
 	// (step5) The mouse no longer changes the pad: cp11_Setting_CameraSpeed overrode the game's own camera speed option
