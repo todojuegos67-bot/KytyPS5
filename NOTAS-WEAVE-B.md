@@ -26,6 +26,26 @@ m_commit_mutex/m_lazy_commit; profiler.h sin TRACY_ENABLE): comparar SIEMPRE con
   manejador de guard-page de Wolverine; TryWriteCpuBacking usa el mutex de mapas de Wolverine (el fork tiene un
   mutex+valla aparte para no esperar detras de escrituras de datos: optimizacion, no correccion).
 
+## HECHO: pieza (a) del orden real (estado copiable del CommandProcessor)
+- `commandProcessor.h`: `CommandProcessorState` + SaveStateTo / CopyStateFrom / SameState / SameDrawState (del fork,
+  7bc1a47b2) sobre los miembros de Wolverine. Lista unica `KYTY_CP_STATE_MEMBERS` (estructura, copia y comparacion
+  salen de ella). Clases: R registros (m_ctx, m_saved_ctx, m_ucfg, m_sh_ctx), D estado de draw (index type/size/base,
+  bases indirectas, num_instances, **m_num_instances_args, m_start_instance_register, m_multi_draw_defer/deferred**
+  (de Wolverine, el fork no los tiene), contadores DE/CE, oclusion sintetica, predicacion, push de contexto),
+  C **RAM de constantes completa** (el fork la deja fuera; aqui entra, 48 KiB por guardado), N copiado sin comparar
+  (m_ce_complete, m_flip, m_submit_id, como el fork). Fuera: m_renderer y m_interrupt_event_id (la cola).
+  Sin m_draw_run_skip ni SameButStartInstance del fork (Wolverine no los tiene).
+- `commandProcessorState.inc` (incluido al final de graphicsRun.cpp): las definiciones.
+- `hardwareContext.h`: `operator== = default` en los 62 tipos (como el fork). Sin cambio de disposicion.
+- Simulacion `tools/weave-b/sim-estado/run.sh`: reflexion con `__builtin_dump_struct` (un miembro nuevo de
+  CommandProcessor que no este en el modelo sale por su nombre), lista == modelo, 2 M de casos al azar (cada byte
+  significativo se copia y cualquier cambio lo ve SameState/SameDrawState segun su clase): 0 diferencias.
+  9 errores metidos, todos cazados. TSan (g++, 8 hilos copiando/comparando un estado comun): 0 avisos.
+  Necesita EXTRA_INC con las cabeceras generadas del arnes (/tmp/wb/gen, /tmp/wb/xx, /tmp/wb/ov).
+- Nadie lo llama aun (lo llamara speculation/weave): apagado = identico (apagado-identico.sh lo comprueba).
+- Falta del fork en esta pieza, para (f): SetStopAt/SamePosition/SetChunking/SetStateOnly/SuspendedPacket*/AtWait
+  (posicion en el Pm4Execution: van con scout/speculation porque dependen de Process).
+
 ## PENDIENTE (exacto, en orden)
 2. Scout + speculation: `src/graphics/guest_gpu/scout.{h,cpp}` (1062 l.) y `speculation.{h,cpp}` (3210 l.),
    `local/speculation-state.h`, `speculation-ram-gate.h`. Includes de scout.cpp: graphicsRun.h, pm4.h, pageManager.h,

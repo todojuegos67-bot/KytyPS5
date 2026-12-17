@@ -20,6 +20,13 @@ check 'GuardedCopy\('         "$WEAVE|^src/common/guardedCopy\.(h|cpp):|^src/com
 check 'WriteGuard::'          "$WEAVE"
 check 'FreshMemory::'         "$WEAVE|^src/kernel/memory\.cpp:.*FreshMemory::MarkBacking"
 check '#include.*(write-guard\.h|fresh-memory\.h|mode-toggle\.h|live-switch\.h|hoist-watch\.h)' "$WEAVE|^src/kernel/memory\.cpp:2:#include \"local/fresh-memory\.h\""
+# Pieza (a): el estado copiable del procesador solo lo llama el weave (definido en commandProcessorState.inc,
+# declarado en commandProcessor.h; graphicsRun.cpp solo incluye el .inc). Los operator== nuevos de hardwareContext.h
+# solo los usa SameState (antes no existian: ningun codigo de la base puede compararlos).
+check '(SaveStateTo|CopyStateFrom|SameState|SameDrawState|CopyStateParts)\(' "$WEAVE|^src/graphics/guest_gpu/command_processor/(commandProcessor\.h|commandProcessorState\.inc):"
+check 'commandProcessorState\.inc' "^src/graphics/guest_gpu/graphicsRun\.cpp:[0-9]+:(//|#include)|^src/graphics/guest_gpu/command_processor/commandProcessor\.h:[0-9]+:\s*//|^src/graphics/guest_gpu/command_processor/commandProcessorState\.inc:"
+hits=$(git diff --unified=0 origin/wolv-weave -- src/graphics/guest_gpu/hardwareContext.h | grep -E '^\+[^+]' | grep -v -E 'operator==\(const [A-Za-z0-9]+&\) const = default;|^\+\s*// wolv-weave-b')
+[ -n "$hits" ] && { echo "hardwareContext.h: cambio que no es un operator== por defecto"; echo "$hits"; fail=1; } || echo "ok  hardwareContext.h: solo operator== por defecto (sin cambio de disposicion)"
 # Protect con 4 argumentos (proteccion anterior): solo write-guard.h
 hits=$(git grep --untracked -n -E 'VirtualMemory::Protect\([^;]*,[^;]*,[^;]*,' -- 'src/*.cpp' 'src/*.h' 'src/*.inc' | grep -v -E "$WEAVE")
 [ -n "$hits" ] && { echo "ALCANZABLE SIN WEAVE: Protect(old)"; echo "$hits"; fail=1; } || echo "ok  Protect(..., old_mode): solo en el weave"

@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/drawPipe.h"
 
+#include <array>
 #include <cstdint>
 #include <source_location>
 #include <span>
@@ -59,6 +60,8 @@ private:
 	uint64_t                  m_deferred_tick   = 0;
 };
 
+struct CommandProcessorState;
+
 class CommandProcessor {
 public:
 	struct FlipInfo {
@@ -76,6 +79,16 @@ public:
 
 	void Reset();
 	void ApplyContextStateOperation(ContextStateOperation operation);
+	// wolv-weave-b (KYTY_WEAVE; adaptado de DevList1454/KytyPS5 weave-base, GPL-2): los registros y el resto del
+	// estado del procesador (no la cola que sirve) guardados en un CommandProcessorState y tomados de uno; una
+	// traduccion del weave empieza desde el estado del procesador y, empalmada, deja el suyo. Solo los llama el weave.
+	void SaveStateTo(CommandProcessorState& state) const;
+	void CopyStateFrom(const CommandProcessorState& state);
+	// El estado que los draws y dispatches cambian ademas de los registros que leen es el mismo.
+	[[nodiscard]] bool SameDrawState(const CommandProcessorState& other) const;
+	// Los mismos registros, RAM de constantes y estado de draw (todo lo que CopyStateFrom copia salvo el flip, el
+	// submit id y m_ce_complete).
+	[[nodiscard]] bool SameState(const CommandProcessorState& other) const;
 
 	void            BufferInit();
 	void            BufferFlush();
@@ -187,6 +200,10 @@ public:
 	[[nodiscard]] RenderContext& GetRenderContext() const { return m_renderer; }
 
 private:
+	// wolv-weave-b: los miembros de CommandProcessorState, en los dos sentidos (commandProcessorState.inc).
+	template <typename To, typename From>
+	static void CopyStateParts(To& to, const From& from);
+	friend struct CommandProcessorStateCheck; // (tools/weave-b/sim-estado: comprueba que ningun miembro se queda fuera)
 	template <typename T>
 	void WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_write_dest, uint32_t eop_event_type,
 	                      uint32_t cache_action, uint32_t event_index, uint32_t event_write_source,
@@ -246,6 +263,48 @@ private:
 	uint32_t  m_multi_draw_deferred         = 0;
 	uint64_t  m_synthetic_occlusion_counter = 0;
 	bool      m_predicate_skip              = false;
+	// (wolv-weave-b: un miembro nuevo de estado va tambien en KYTY_CP_STATE_MEMBERS, abajo; si no,
+	// tools/weave-b/sim-estado falla con su nombre.)
+};
+
+// wolv-weave-b (KYTY_WEAVE): el estado del procesador tal como CopyStateFrom lo toma y SameState lo compara, una
+// lista unica para la estructura, la copia y la comparacion. Clase: R = registros (SameState), D = estado de draw
+// (SameDrawState y SameState), C = RAM de constantes (SameState), N = copiado y no comparado (como en el fork:
+// m_ce_complete, m_flip, m_submit_id). Fuera del estado: m_renderer, m_interrupt_event_id (de la cola).
+// Adaptado de DevList1454/KytyPS5 (weave-base 7bc1a47b2, GPL-2) a los miembros de Wolverine.
+#define KYTY_CP_STATE_MEMBERS(X)                                                                   \
+	X(R, HW::Context, m_ctx, {})                                                                   \
+	X(R, HW::Context, m_saved_ctx, {})                                                             \
+	X(D, bool, m_context_state_pushed, false)                                                      \
+	X(R, HW::UserConfig, m_ucfg, {})                                                               \
+	X(R, HW::Shader, m_sh_ctx, {})                                                                 \
+	X(D, HW::UserSgprType, m_user_data_marker, HW::UserSgprType::Unknown)                          \
+	X(D, uint32_t, m_index_type_and_size, 0)                                                       \
+	X(D, uint32_t, m_index_buffer_size, 0)                                                         \
+	X(D, uint64_t, m_index_base_addr, 0)                                                           \
+	X(D, uint64_t, m_draw_indirect_args_base_addr, 0)                                              \
+	X(D, uint64_t, m_dispatch_indirect_args_base_addr, 0)                                          \
+	X(D, uint32_t, m_num_instances, 1)                                                             \
+	X(D, uint64_t, m_num_instances_args, 0)                                                        \
+	X(D, uint32_t, m_start_instance_register, 0)                                                   \
+	X(D, uint32_t, m_de_count, 0)                                                                  \
+	X(D, uint32_t, m_ce_count, 0)                                                                  \
+	X(N, bool, m_ce_complete, false)                                                               \
+	X(C, KYTY_CP_CONST_RAM, m_const_ram, {})                                                       \
+	X(N, CommandProcessor::FlipInfo, m_flip, {})                                                   \
+	X(N, uint64_t, m_submit_id, 0)                                                                 \
+	X(D, bool, m_multi_draw_defer, false)                                                          \
+	X(D, uint32_t, m_multi_draw_deferred, 0)                                                       \
+	X(D, uint64_t, m_synthetic_occlusion_counter, 0)                                               \
+	X(D, bool, m_predicate_skip, false)
+
+// (La RAM de constantes del procesador es un arreglo C: en el estado, un std::array del mismo tamano.)
+#define KYTY_CP_CONST_RAM std::array<uint32_t, 0x3000>
+
+struct CommandProcessorState {
+#define KYTY_CP_STATE_DECLARE(kind, type, name, init) type name = init;
+	KYTY_CP_STATE_MEMBERS(KYTY_CP_STATE_DECLARE)
+#undef KYTY_CP_STATE_DECLARE
 };
 
 } // namespace Libs::Graphics

@@ -5421,3 +5421,6 @@ void GuestGpu::RebindCurrentProcessor() {
 }
 
 } // namespace Libs::Graphics
+
+// wolv-weave-b (KYTY_WEAVE): SaveStateTo, CopyStateFrom, SameState y SameDrawState.
+#include "graphics/guest_gpu/command_processor/commandProcessorState.inc"
