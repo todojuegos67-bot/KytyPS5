@@ -615,7 +615,35 @@ std::atomic<uint64_t> g_fsr_count_last {0};     // its swapchain's count at our 
 } // namespace Libs::Graphics::FrameGen
 namespace Libs::VideoOut {
 int SetDynamicFlipFps(int fps); // videoOut.cpp (its header brings the kernel's pthread.h)
+bool MoviePlaying() noexcept;    // (fg-nuestra) videoOut.cpp
+bool CutsceneFgOff() noexcept;   // (fg-nuestra) videoOut.cpp
+bool PlayerInputSeen() noexcept; // (fg-nuestra) videoOut.cpp
 } // namespace Libs::VideoOut
+namespace Libs::Graphics::FrameGen {
+// (fg-nuestra 17/12, GPL-2: la FG de nuestro port, origin/kyty-base-multihilo src/local/fsr3-fg.cpp y frame-gen.cpp)
+// KYTY_FG_NUESTRA=1 (por defecto): la FG se comporta como en nuestro port. =0: el codigo del fork tal cual.
+bool FgNuestra() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_FG_NUESTRA");
+		const bool  wanted = value == nullptr || *value == '\0' || *value != '0';
+		std::printf("[fg-nuestra] %s\n", wanted ? "ruta de FG de nuestro port (KYTY_FG_NUESTRA=1; =0 vuelve a la del fork)"
+		                                         : "ruta de FG del fork (KYTY_FG_NUESTRA=0)");
+		if (wanted) {
+			std::printf("[fg-nuestra] AMD: presentacion sin pNext (sin VkPresentIdKHR de Reflex), sin cerrojo del presentador y en "
+			            "la cola grafica; gameQueue = cola grafica con GameQueueSubmit (cerrojo queue_mutex); sin memoria: "
+			            "swapchain rehecho\n");
+			std::printf("[fg-nuestra] AMD: prepare con jitter 0 y profundidad invertida infinita (near=FLT_MAX, far=z_near; "
+			            "KYTY_FSR3_NEAR/KYTY_FSR3_FOV), sin reset; async = KYTY_FSR3_ASYNC (0)\n");
+			std::printf("[fg-nuestra] AMD: encendido tras KYTY_FSR3_ON_FRAMES (8) fotogramas con entradas, apagado al primero sin "
+			            "ellas; apagado en videos/cinematicas sin FG/antes del primer boton; sin saltar fotogramas (SkipsFrame)\n");
+			std::printf("[fg-nuestra] DLSS-G: apagado en videos y antes del primer boton (como nuestro port)\n");
+		}
+		std::fflush(stdout);
+		return wanted;
+	}();
+	return on;
+}
+} // namespace Libs::Graphics::FrameGen
 namespace Libs::Graphics::FrameGen {
 namespace {
 struct FsrMfg {
@@ -1963,6 +1991,7 @@ static void InitializeImpl() {
 // generation and its kind.
 void Initialize() {
 	InitializeImpl();
+	(void)FgNuestra(); // ([fg-nuestra] al arrancar: que ruta de FG se usa)
 	static const char* const names[] = {"ninguno (TAA del juego)", "DLSS", "XeSS", "FSR 3.1", "FSR 4"};
 	const int   kind = std::clamp(g_sr_kind.load(std::memory_order_relaxed), 0, 4);
 	const char* preset = std::getenv("KYTY_DLSS_PRESET");
@@ -2156,7 +2185,9 @@ void BeforePresent(const FrameInputs* inputs, vk::Extent2D backbuffer, vk::Rect2
 		return;
 	}
 	const sl::ViewportHandle viewport {0};
-	const bool               usable = inputs != nullptr && inputs->valid;
+	// (fg-nuestra, frame-gen.cpp de nuestro port) Videos y antes del primer boton: DLSS-G presenta el fotograma tal cual.
+	const bool usable = inputs != nullptr && inputs->valid &&
+	                    (!FgNuestra() || (!Libs::VideoOut::MoviePlaying() && Libs::VideoOut::PlayerInputSeen()));
 	g_run_with    = usable ? g_run_with + 1 : 0;
 	g_run_without = usable ? 0 : g_run_without + 1;
 	// (Traído de todojuegos67-bot/kytyps5, reescalado-vivo 3) off while the player turned it off in the game's menu
@@ -3500,6 +3531,17 @@ bool OwnsSwapchain() {
 	return g_fsr && g_ready;
 }
 
+#ifdef KYTY_FRAMEGEN_FSR
+namespace {
+// (fg-nuestra, fsr3-fg.cpp GameQueueSubmit) FFX's submissions to the game queue, under the graphics queue's lock.
+GraphicContext* g_fg_nuestra_graphics = nullptr;
+VkResult FgNuestraGameQueueSubmit(uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
+	Common::LockGuard lock(g_fg_nuestra_graphics->queue_mutex);
+	return VULKAN_HPP_DEFAULT_DISPATCHER.vkQueueSubmit(static_cast<VkQueue>(g_fg_nuestra_graphics->queue), count, submits, fence);
+}
+} // namespace
+#endif
+
 vk::Result CreateSwapchain(GraphicContext& graphics, const vk::SwapchainCreateInfoKHR& info, vk::SwapchainKHR* swapchain) {
 #ifdef KYTY_FRAMEGEN_FSR
 	auto& s = g_fsr_state;
@@ -3539,6 +3581,11 @@ vk::Result CreateSwapchain(GraphicContext& graphics, const vk::SwapchainCreateIn
 	// call.
 	const vk::Queue game = graphics.present_queue != nullptr ? graphics.present_queue : graphics.queue;
 	create.gameQueue         = {static_cast<VkQueue>(game), graphics.queue_family, nullptr};
+	if (FgNuestra()) {
+		// (fg-nuestra, fsr3-fg.cpp CreateSwapchain) La cola grafica del emulador, y sus envios con su cerrojo.
+		g_fg_nuestra_graphics = &graphics;
+		create.gameQueue      = {static_cast<VkQueue>(graphics.queue), graphics.queue_family, &FgNuestraGameQueueSubmit};
+	}
 	create.asyncComputeQueue = {static_cast<VkQueue>(graphics.fsr_compute_queue), graphics.fsr_compute_family, nullptr};
 	create.presentQueue      = {static_cast<VkQueue>(graphics.fsr_present_queue), graphics.fsr_present_family, nullptr};
 	create.imageAcquireQueue = {static_cast<VkQueue>(graphics.fsr_acquire_queue), graphics.fsr_compute_family, nullptr};
@@ -3907,6 +3954,22 @@ vk::Result QueuePresent(vk::Queue queue, const vk::PresentInfoKHR& present) {
 #ifdef KYTY_FRAMEGEN_FSR
 	if (FsrSwapchainStale()) return vk::Result::eErrorOutOfDateKHR;
 	FsrMfgOnPresent(g_fsr_state.mode_on); // (Traído de kytyps5: x3 / x4 / dynamic)
+	if (FgNuestra()) {
+		// (fg-nuestra, fsr3-fg.cpp QueuePresent) pNext vaciado (sin el VkPresentIdKHR de Reflex) y sin memoria: out of
+		// date (el swapchain y el contexto se rehacen).
+		if (g_fsr_state.swapchain_context == nullptr || g_fsr_state.functions.pOutQueuePresentKHR == nullptr)
+			return vk::Result::eErrorOutOfDateKHR;
+		VkPresentInfoKHR info = present;
+		info.pNext            = nullptr;
+		VkResult raw          = g_fsr_state.functions.pOutQueuePresentKHR(static_cast<VkQueue>(queue), &info);
+		FsrCountPresents();
+		if (raw == VK_ERROR_OUT_OF_DEVICE_MEMORY || raw == VK_ERROR_OUT_OF_HOST_MEMORY) {
+			std::printf("[fg-nuestra] presentacion de FFX sin memoria (%d): swapchain rehecho\n", static_cast<int>(raw));
+			std::fflush(stdout);
+			raw = VK_ERROR_OUT_OF_DATE_KHR;
+		}
+		return static_cast<vk::Result>(raw);
+	}
 	const VkPresentInfoKHR& info = present;
 	const auto result = static_cast<vk::Result>(g_fsr_state.functions.pOutQueuePresentKHR(static_cast<VkQueue>(queue), &info));
 	FsrCountPresents();
@@ -3928,6 +3991,7 @@ void WindowChanging(bool changing) {
 bool SkipsFrame(const FrameInputs* inputs) {
 #ifdef KYTY_FRAMEGEN_FSR
 	auto& s = g_fsr_state;
+	if (FgNuestra()) return false; // (fg-nuestra: nuestro port no salta fotogramas)
 	if (!OwnsSwapchain() || !s.mode_on || (inputs != nullptr && inputs->valid)) return false;
 	if (s.run_without + 1 >= FsrTurnOffAfter) return false; // (RecordPrepare turns generation off with it)
 	++s.run_without;
@@ -3952,11 +4016,21 @@ void RecordPrepare(GraphicContext& graphics, vk::CommandBuffer command, const Fr
 #ifdef KYTY_FRAMEGEN_FSR
 	auto& s = g_fsr_state;
 	if (!OwnsSwapchain() || s.swapchain == nullptr) return;
-	const bool usable = inputs != nullptr && inputs->valid;
+	const bool nuestra = FgNuestra();
+	// (fg-nuestra, fsr3-fg.cpp BeforePresent) sin FG en videos, cinematicas sin FG y antes del primer boton.
+	const bool usable = inputs != nullptr && inputs->valid &&
+	                    (!nuestra || (!Libs::VideoOut::MoviePlaying() && !Libs::VideoOut::CutsceneFgOff() &&
+	                                  Libs::VideoOut::PlayerInputSeen()));
 	s.run_with        = usable ? s.run_with + 1 : 0;
 	s.run_without     = usable ? 0 : s.run_without + 1;
-	bool mode_on      = !g_fg_user_off.load(std::memory_order_relaxed) && // (Traído de kytyps5: apagada en el menu)
-	                    (s.mode_on ? s.run_without < FsrTurnOffAfter : s.run_with >= FsrTurnOnAfter);
+	static const uint32_t on_after = [] {
+		const char* value = std::getenv("KYTY_FSR3_ON_FRAMES");
+		return value != nullptr && *value != '\0' ? static_cast<uint32_t>(std::max(std::atoi(value), 1)) : 8u;
+	}();
+	// (fg-nuestra: encendida tras on_after fotogramas seguidos con entradas, apagada al primero sin ellas.)
+	bool mode_on = !g_fg_user_off.load(std::memory_order_relaxed) && // (Traído de kytyps5: apagada en el menu)
+	               (nuestra ? (s.mode_on ? usable : s.run_with >= on_after)
+	                        : (s.mode_on ? s.run_without < FsrTurnOffAfter : s.run_with >= FsrTurnOnAfter));
 	if (mode_on && usable && !FsrEnsureFrameGeneration(inputs->render_extent)) mode_on = false;
 	if (s.fg_context == nullptr) return; // (no frame with inputs yet: the swapchain presents as it is)
 	const bool toggled = mode_on != s.mode_on;
@@ -3993,6 +4067,10 @@ void RecordPrepare(GraphicContext& graphics, vk::CommandBuffer command, const Fr
 	config.frameGenerationCallbackUserContext = &s.fg_context;
 	config.frameGenerationEnabled             = mode_on;
 	config.allowAsyncWorkloads                = false;
+	if (nuestra) {
+		const char* async          = std::getenv("KYTY_FSR3_ASYNC"); // (fg-nuestra: EnvOn("KYTY_FSR3_ASYNC", false))
+		config.allowAsyncWorkloads = async != nullptr && *async != '\0' && *async != '0';
+	}
 	config.flags                              = debug_flags;
 	config.onlyPresentGenerated               = false;
 	// (The HUD-less image of this frame, RecordHudless: FSR takes the HUD from the game's frame.)
@@ -4037,6 +4115,18 @@ void RecordPrepare(GraphicContext& graphics, vk::CommandBuffer command, const Fr
 	prepare.cameraNear        = camera.valid ? camera.z_near : 0.1f;
 	prepare.cameraFar         = FLT_MAX;
 	prepare.cameraFovAngleVertical  = camera.valid ? 2.0f * std::atan(1.0f / std::fabs(camera.sy)) : 1.0f;
+	if (nuestra) {
+		// (fg-nuestra, fsr3-fg.cpp) Sin jitter, sin reset; profundidad invertida e infinita al convenio del SDK: near el
+		// infinito, far el plano cercano (KYTY_FSR3_NEAR / KYTY_FSR3_FOV los fuerzan).
+		const char* near_env = std::getenv("KYTY_FSR3_NEAR");
+		const char* fov_env  = std::getenv("KYTY_FSR3_FOV");
+		prepare.jitterOffset = {0.0f, 0.0f};
+		prepare.reset        = false;
+		prepare.cameraNear   = FLT_MAX;
+		prepare.cameraFar    = near_env != nullptr && *near_env != '\0' ? static_cast<float>(std::atof(near_env))
+		                                                                 : (camera.valid ? camera.z_near : 0.1f);
+		if (fov_env != nullptr && *fov_env != '\0') prepare.cameraFovAngleVertical = static_cast<float>(std::atof(fov_env));
+	}
 	prepare.viewSpaceToMetersFactor = 1.0f;
 	prepare.depth             = FsrImage(inputs->depth);
 	prepare.motionVectors     = FsrImage(inputs->motion);

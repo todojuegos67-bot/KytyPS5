@@ -2177,7 +2177,12 @@ Swapchain::Status Swapchain::Present() {
 		stage.reset();
 		stage.emplace("vkQueuePresentKHR");
 	};
-	if (auto& graphics = m_window.graphic_ctx; FrameGen::OwnsSwapchain() && graphics.present_queue != nullptr) {
+	if (auto& graphics = m_window.graphic_ctx; FrameGen::OwnsSwapchain() && FrameGen::FgNuestra()) {
+		// (fg-nuestra, nuestro port: Fsr3::QueuePresent) Sin cerrojo y en la cola grafica: el swapchain de FFX encola y
+		// sus envios a la cola grafica toman su cerrojo (GameQueueSubmit).
+		call();
+		result = FrameGen::QueuePresent(graphics.queue, present);
+	} else if (FrameGen::OwnsSwapchain() && graphics.present_queue != nullptr) {
 		// FSR's swapchain: its game queue is the present queue (FrameGen::CreateSwapchain).
 		Common::LockGuard lock(graphics.present_queue_mutex);
 		call();

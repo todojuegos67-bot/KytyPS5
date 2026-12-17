@@ -144,6 +144,8 @@ void SetStaticRect(float x0, float y0, float x1, float y1);
 void OnFsrQueues(GraphicContext& graphics);
 // The swapchain is FSR's (Enabled() with the FSR backend).
 [[nodiscard]] bool OwnsSwapchain();
+// (fg-nuestra) KYTY_FG_NUESTRA (1 por defecto): la FG como en nuestro port (frame-gen.cpp); 0: la del fork.
+[[nodiscard]] bool FgNuestra();
 // The swapchain calls, FSR's in place of Vulkan's (OwnsSwapchain()). Present thread.
 [[nodiscard]] vk::Result CreateSwapchain(GraphicContext& graphics, const vk::SwapchainCreateInfoKHR& info,
                                          vk::SwapchainKHR* swapchain);
