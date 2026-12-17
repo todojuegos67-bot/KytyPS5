@@ -84,6 +84,20 @@ public:
 
 	[[nodiscard]] bool IsRegionCpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
+	// wolv-weave-b (2c): para un worker del weave: false sin crear ninguna region (`tracked` false si falta alguna: el
+	// worker no puede saber nada de ese tramo); true si alguna parte esta CPU- o GPU-modificada (bajo el candado de cada
+	// region, como IsRegionCpuModified/IsRegionGpuModified, sin la pista de bitmap del hilo GPU).
+	[[nodiscard]] bool IsRegionModifiedNoCreate(uint64_t vaddr, uint64_t size, bool& tracked) {
+		tracked = AllRegionsPresent(vaddr, size);
+		if (!tracked) {
+			return true;
+		}
+		return Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+			std::scoped_lock lock(manager->lock);
+			return manager->IsModified<DirtySource::Cpu>(offset, bytes) ||
+			       manager->IsModified<DirtySource::Gpu>(offset, bytes);
+		});
+	}
 	void               MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size);
 	void               MarkRegionAsGpuModified(uint64_t vaddr, uint64_t size);
 	// The caller's line goes to the [page-protect] stats (KYTY_FPS_LOG).

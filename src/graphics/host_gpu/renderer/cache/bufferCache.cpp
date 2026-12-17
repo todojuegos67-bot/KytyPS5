@@ -599,6 +599,7 @@ void BufferCache::Unregister(BufferId id) {
 
 template <bool insert>
 void BufferCache::ChangeRegister(BufferId id) {
+	const Weave::Hold weave_hold_; // wolv-weave-b (2c): la tabla de paginas (cubos nuevos) con los workers fuera
 	auto& buffer = m_slot_buffers[id];
 	PageTable::PageRange pages {};
 	EXIT_IF(!(GuestRange {buffer.CpuAddress(), buffer.Size()}.Valid()) ||
@@ -913,11 +914,11 @@ bool BufferCache::ShareBuffer(BufferId id, const char* reason) {
 		             static_cast<unsigned long long>(size >> 10u));
 		return false;
 	}
-	const auto shared_id = m_slot_buffers.insert(
+	const auto shared_id = WeaveSlotInsert(
 	    m_graphics, m_scheduler, begin, const_cast<uint8_t*>(backing),
 	    AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, size, Buffer::ImportHostMemory {});
 	if (!m_slot_buffers[shared_id].Handle()) {
-		m_slot_buffers.erase(shared_id);
+		WeaveSlotErase(shared_id);
 		std::fprintf(stderr, "[shared-buffer] 0x%llx+%llu KB: the driver refused the import\n",
 		             static_cast<unsigned long long>(begin),
 		             static_cast<unsigned long long>(size >> 10u));
@@ -1333,15 +1334,15 @@ bool BufferCache::CreateHostZoneBuffer(HostZone& zone) {
 		inside.push_back(it->second);
 	}
 	const auto id = zone.placed
-	                    ? m_slot_buffers.insert(m_graphics, m_scheduler, zone.begin,
+	                    ? WeaveSlotInsert(m_graphics, m_scheduler, zone.begin,
 	                                            static_cast<VkDeviceMemory>(zone.memory),
 	                                            AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, zone.size,
 	                                            Buffer::BorrowedMemory {})
-	                    : m_slot_buffers.insert(m_graphics, m_scheduler, zone.begin, const_cast<uint8_t*>(backing),
+	                    : WeaveSlotInsert(m_graphics, m_scheduler, zone.begin, const_cast<uint8_t*>(backing),
 	                                            AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, zone.size,
 	                                            Buffer::ImportHostMemory {});
 	if (!m_slot_buffers[id].Handle()) {
-		m_slot_buffers.erase(id);
+		WeaveSlotErase(id);
 		DropHostZone(zone, "the driver refused the import");
 		return false;
 	}
@@ -1400,7 +1401,7 @@ void BufferCache::ReleaseBuffer(BufferId id) {
 		m_scheduler.DeferRelease([this, id] { ReleaseBuffer(id); });
 		return;
 	}
-	m_slot_buffers.erase(id);
+	WeaveSlotErase(id);
 }
 
 // ---- v445t: exact write ranges for readbacks, and the write bitmap's wait for a clean page ----
@@ -1800,7 +1801,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	SetVulkanObjectNameF(m_graphics.device, m_bda_pagetable_buffer.Handle(),
 	                     "BDA Page Table Buffer");
 	const auto null_id =
-	    m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, 16);
+	    WeaveSlotInsert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, 16);
 	EXIT_IF(null_id != NULL_BUFFER_ID);
 	SetVulkanObjectNameF(m_graphics.device, GetBuffer(null_id).Handle(), "Kyty.NullBuffer");
 	if (!m_graphics.CanReportMemoryUsage()) {
@@ -4727,7 +4728,7 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 		uint64_t   granularity = 0;
 		uint32_t   type_bits   = 0;
 		if (m_graphics.CreateSparseBuffer(info, native, granularity, type_bits)) {
-			id = m_slot_buffers.insert(m_graphics, m_scheduler, native, info.size, granularity, type_bits,
+			id = WeaveSlotInsert(m_graphics, m_scheduler, native, info.size, granularity, type_bits,
 			                           Buffer::SparseResidency {});
 			m_slot_buffers[id].AdoptGameAddress(overlap.begin);
 			made_sparse = true;
@@ -4741,7 +4742,7 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 		}
 	}
 	if (!made_sparse) {
-		id = m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, overlap.begin,
+		id = WeaveSlotInsert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, overlap.begin,
 		                           AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress,
 		                           overlap.end - overlap.begin);
 	}
@@ -6084,6 +6085,50 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			*memo_slot      = memo_key;
 		}
 	}
+	return {&buffer, buffer.Offset(vaddr)};
+}
+
+template <typename... Args>
+BufferId BufferCache::WeaveSlotInsert(Args&&... args) {
+	const Weave::Hold hold;
+	return m_slot_buffers.insert(std::forward<Args>(args)...);
+}
+
+void BufferCache::WeaveSlotErase(BufferId id) {
+	const Weave::Hold hold;
+	m_slot_buffers.erase(id);
+}
+
+// wolv-weave-b (2c): ver bufferCache.h. Sigue el orden de ObtainBuffer: cada paso que en ObtainBuffer crea, sube, copia
+// o espera es aqui un fallo con su motivo.
+std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNoCreate(uint64_t vaddr, uint64_t size, bool is_written,
+                                                               bool is_texel_buffer, BufferId id,
+                                                               WeaveBufferMiss& miss) {
+	const auto fail = [&](WeaveBufferMiss why) {
+		miss = why;
+		return std::pair<Buffer*, uint64_t> {nullptr, 0};
+	};
+	miss = WeaveBufferMiss::None;
+	if (is_written) return fail(WeaveBufferMiss::Written);       // GPU escribe: MarkGpuWritten, en orden en el hilo GPU
+	if (is_texel_buffer) return fail(WeaveBufferMiss::Texel);    // su sync lee imagenes
+	if (TexOffload::Overlaps(vaddr, size)) return fail(WeaveBufferMiss::Offload); // restaura y espera
+	if (!GuestRange {vaddr, size}.Valid()) return fail(WeaveBufferMiss::Invalid);
+	if (vaddr == 0) return fail(WeaveBufferMiss::Null);           // FindBuffer: NULL_BUFFER_ID
+	// CPU-modificado: ObtainBuffer copiaria al stream buffer o SynchronizeBuffer subiria; GPU-modificado: la sync puede
+	// copiar desde imagenes. Ninguno lo hace un worker. Una region sin seguimiento: nada se sabe.
+	bool tracked = false;
+	if (m_memory_tracker.IsRegionModifiedNoCreate(vaddr, size, tracked)) {
+		return fail(tracked ? WeaveBufferMiss::Modified : WeaveBufferMiss::Untracked);
+	}
+	if (IsBufferInvalid(id) || !m_slot_buffers[id].IsInBounds(vaddr, size)) {
+		if (ZoneCrossSnapshot()) return fail(WeaveBufferMiss::Zone); // SnapshotZoneCrossing (m_host_zones: hilo GPU)
+		id = RegisteredBuffer(vaddr, size);                          // la entrada de FindBuffer, sin CreateBuffer
+		if (!id) return fail(WeaveBufferMiss::Absent);
+	}
+	auto& buffer = m_slot_buffers[id];
+	if (buffer.IsShared()) return fail(WeaveBufferMiss::Shared);
+	if (buffer.lazy_resident) return fail(WeaveBufferMiss::Lazy);  // EnsureResident
+	if (buffer.IsSparse()) return fail(WeaveBufferMiss::Sparse);   // CommitSparse
 	return {&buffer, buffer.Offset(vaddr)};
 }
 
@@ -8992,7 +9037,7 @@ void BufferCache::RunGarbageCollector() {
 		const bool kept = BufSingleRetire(id); // [buf-single]: kept alive until its windows are back
 		Unregister(id);
 		if (!kept) {
-			m_slot_buffers.erase(id);
+			WeaveSlotErase(id);
 		}
 	}
 }

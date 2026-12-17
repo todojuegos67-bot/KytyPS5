@@ -58,7 +58,7 @@ API='\b(RegistrationEpoch|RegionRegistrationEpoch|RegisteredSince|RegisteredSinc
 check "$API" "$WEAVE|$CACHES"
 check 'WeaveEpochs::|weaveEpochs\.h' "$CACHES"
 for f in bufferCache textureCache; do
-  out=$(awk '/^\/\/ ---- wolv-weave-b pieza \(d\)/{inblk=1} inblk && /^(void|bool|BufferId|const Image\*) [A-Za-z]+::(Register|RegisterImage)\(/{inblk=0} !inblk' src/graphics/host_gpu/renderer/cache/$f.cpp | grep -n -E "$API" | grep -v -E 'WeaveNoteRegistration\((id, insert|image, (true|false))\);')
+  out=$(awk '/^\/\/ ---- wolv-weave-b pieza \(d\)/{inblk=1} inblk && /^(void|bool|BufferId|const Image\*) [A-Za-z]+::(Register|RegisterImage)\(/{inblk=0} !inblk' src/graphics/host_gpu/renderer/cache/$f.cpp | grep -n -E "$API" | grep -v -E 'WeaveNoteRegistration\((id, insert|image, (true|false))\);|id = RegisteredBuffer\(vaddr, size\); +// la entrada de FindBuffer, sin CreateBuffer')  # (2c): ObtainBufferNoCreate, solo weave
   [ -z "$out" ] && echo "ok  $f.cpp: la API de (d) solo dentro de su bloque y en los ganchos" || { echo "$f.cpp: API de (d) fuera de su bloque"; echo "$out"; fail=1; }
   grep -q -E 'if \(Weave::Enabled\(\)\) \[\[unlikely\]\] \{ // wolv-weave-b \(d\): before any registration' src/graphics/host_gpu/renderer/cache/$f.cpp && [ "$(grep -c 'm_weave_regs = ' src/graphics/host_gpu/renderer/cache/$f.cpp)" = 1 ] && echo "ok  $f: m_weave_regs solo con Weave::Enabled()" || { echo "FALTA puerta Weave de m_weave_regs en $f"; fail=1; }
 done
@@ -102,6 +102,16 @@ grep -q 'if (weave_lookup != nullptr) \[\[unlikely\]\] {' src/graphics/host_gpu/
 TCX='^src/graphics/host_gpu/renderer/cache/textureCache\.(h|cpp):'
 check '\bFindImageNoCreate\(' "$WEAVE|$TCX"
 check '\bMatchExistingImage\(' "$TCX"
+# Pieza (2c): ObtainBufferNoCreate e IsRegionModifiedNoCreate solo las llama el weave; toda alta/baja de m_slot_buffers
+# pasa por WeaveSlotInsert/WeaveSlotErase (el insert/erase de la base dentro de Weave::Hold, no-op sin weave) y
+# ChangeRegister abre un Hold (no-op sin weave).
+BCX='^src/graphics/host_gpu/renderer/cache/bufferCache\.(h|cpp):'
+check '\bObtainBufferNoCreate\(' "$WEAVE|$BCX"
+check '\bIsRegionModifiedNoCreate\(' "$WEAVE|$BCX|^src/graphics/host_gpu/memoryTracker\.h:"
+[ "$(grep -c -E 'm_slot_buffers\.(insert|erase)\(' src/graphics/host_gpu/renderer/cache/bufferCache.cpp)" = 2 ] && \
+  [ "$(grep -c -E '^\s+const Weave::Hold hold;$' src/graphics/host_gpu/renderer/cache/bufferCache.cpp)" = 2 ] && \
+  grep -q 'const Weave::Hold weave_hold_; // wolv-weave-b (2c)' src/graphics/host_gpu/renderer/cache/bufferCache.cpp && \
+  echo "ok  altas/bajas de buferes y ChangeRegister: las de la base dentro de Weave::Hold (no-op sin weave)" || { echo "alta/baja de buferes fuera de WeaveSlotInsert/Erase"; fail=1; }
 # Protect con 4 argumentos (proteccion anterior): solo write-guard.h
 hits=$(git grep --untracked -n -E 'VirtualMemory::Protect\([^;]*,[^;]*,[^;]*,' -- 'src/*.cpp' 'src/*.h' 'src/*.inc' | grep -v -E "$WEAVE")
 [ -n "$hits" ] && { echo "ALCANZABLE SIN WEAVE: Protect(old)"; echo "$hits"; fail=1; } || echo "ok  Protect(..., old_mode): solo en el weave"

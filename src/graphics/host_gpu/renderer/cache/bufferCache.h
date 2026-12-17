@@ -86,6 +86,18 @@ public:
 	// The registered buffer FindBuffer would take for the range (its page-table entry read once), or the null id. GPU
 	// thread (a worker reads the entry the same way only with the weave's slot holds, weave.h).
 	[[nodiscard]] BufferId RegisteredBuffer(uint64_t vaddr, uint64_t size);
+	// wolv-weave-b (2c): ObtainBuffer de un worker del weave (dentro de su DrawScope), sin crear ni subir nada: el bufer y
+	// desplazamiento que ObtainBuffer daria para una lectura que no sube, copia ni cambia nada; si no, {nullptr, 0} y el
+	// motivo (la parcela se desconfia). El uso del bufer (TouchBuffer, last_use_tick) lo hace el hilo GPU al empalmar.
+	enum class WeaveBufferMiss : uint8_t { None, Written, Texel, Offload, Invalid, Null, Zone, Absent, Untracked, Modified, Lazy, Sparse, Shared };
+	[[nodiscard]] static const char* WeaveBufferMissName(WeaveBufferMiss miss) noexcept {
+		constexpr const char* names[] = {"ninguno", "escrito", "texel", "tex-offload", "rango", "nulo", "zona",
+		                                 "bufer-no-creado", "sin-seguimiento", "subida", "residencia", "disperso", "compartido"};
+		return names[static_cast<uint32_t>(miss)];
+	}
+	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferNoCreate(uint64_t vaddr, uint64_t size, bool is_written,
+	                                                               bool is_texel_buffer, BufferId id,
+	                                                               WeaveBufferMiss& miss);
 	[[nodiscard]] Buffer*  GetBufferIfLive(BufferId id) {
 		auto* buffer = m_slot_buffers.try_get(id);
 		return buffer != nullptr && !buffer->is_deleted ? buffer : nullptr;
@@ -710,6 +722,12 @@ private:
 	Buffer                                             m_bda_pagetable_buffer;
 	bool                                               m_bda_pagetable_cleared = false;
 	Common::SlotVector<Buffer>                         m_slot_buffers;
+	// wolv-weave-b (2c): toda alta y baja de m_slot_buffers (un std::deque: su mapa cambia) con los workers del weave
+	// fuera de sus draws (Weave::Hold; nada sin Weave::Active()).
+	// (Definidas en bufferCache.cpp, el unico que las usa.)
+	template <typename... Args>
+	[[nodiscard]] BufferId WeaveSlotInsert(Args&&... args);
+	void                   WeaveSlotErase(BufferId id);
 	Common::LeastRecentlyUsedCache<BufferId, uint64_t> m_lru_cache;
 	BufferMap                                          m_buffers;
 	struct GcStats {

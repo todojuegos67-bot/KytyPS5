@@ -336,3 +336,66 @@ drawPrep, shaders, pipelineCache, bufferCache, textureCache):
 - Riesgo anotado: el worker lee campos de Image bajo m_lock; si algun camino del hilo GPU cambia banderas de una imagen
   (gpu-modified) sin m_lock, la lectura del worker puede ser vieja: por eso el empalme (2h) DEBE revalidar con
   StillResolved/RefreshAtCommit de (d) (ya hechas) antes de aceptar, nunca fiarse del id solo.
+
+## HECHO: pieza (2c) del camino 2 (BufferCache: ObtainBuffer sin crear para los workers)
+- `bufferCache.{h,cpp}`: `ObtainBufferNoCreate(vaddr, size, is_written, is_texel, id, WeaveBufferMiss&)`: sigue el orden de
+  ObtainBuffer; el bufer y desplazamiento que daria para una lectura que no sube, copia ni cambia nada; si no, motivo:
+  escrito, texel, tex-offload, rango, nulo, zona (ZoneCrossSnapshot), bufer-no-creado (RegisteredBuffer de (d) = la
+  entrada de FindBuffer sin CreateBuffer), sin-seguimiento, subida (region CPU o GPU modificada: stream buffer o
+  SynchronizeBuffer), residencia (lazy_resident), disperso, compartido. Uso (TouchBuffer, last_use_tick, BufCensus) al
+  empalmar, en el hilo GPU.
+- `memoryTracker.h`: `IsRegionModifiedNoCreate(vaddr, size, tracked)` (Iterate<false>: no crea regiones; candado de cada
+  region; sin la pista de bitmap).
+- m_slot_buffers es un std::deque (su mapa cambia al crecer): las 6 altas y 4 bajas pasan por `WeaveSlotInsert`/
+  `WeaveSlotErase` (el insert/erase de la base dentro de Weave::Hold) y ChangeRegister abre un Hold (cubos nuevos de la
+  tabla de paginas). Sin Weave::Active(): no-op (apagado-identico.sh ampliado).
+- Simulacion `tools/weave-b/sim-buferes/run.sh [ops]` con SlotVector, MultiLevelPageTable y weave.cpp REALES y el texto
+  real de ObtainBufferNoCreate/RegisteredBuffer/FindBuffer/WeaveSlotInsert/Erase/IsRegionModifiedNoCreate. Fase A 2 M
+  consultas frente a la seleccion de la base (pista o FindBuffer): 0 diferencias, 0 perdidas. Fase B: 8 workers en
+  DrawScope, hilo GPU con 200 000 altas/bajas/registros, juego ensuciando regiones y liberando memoria: 0 buferes muertos
+  o fuera de rango. Errores metidos: BUGX=1 (no mira subida) 5 097 dif., 4 (no mira residencia) 745 dif., 2 (alta sin
+  Hold) TSan 8 avisos, 3 (baja y registro sin Hold) TSan 4 avisos. TSan normal: 0.
+- Syntax-only bufferCache.cpp y memoryTracker.cpp: Linux 0 errores, mingw 1 (pthread.h:236, el mismo de la base).
+- Riesgo: campos de Buffer que el hilo GPU cambia sin Hold (lazy_resident al hacerse residente, is_deleted): el worker
+  los lee en DrawScope; el empalme (2h) debe revalidar con GetBufferIfLive + RegisteredSince(epoca) de (d).
+
+## PENDIENTE EXACTO del camino 2 (en orden; cada uno con simulacion, errores metidos, TSan, syntax-only, apagado)
+(2d) ProgramCache (pipelineCache.cpp ~l.4074 y 4481, "ProgramCache::Get"): GetNoCreate para el worker: el programa ya
+     traducido o fallo "shader-no-traducido"; altas del mapa de programas dentro de Hold (como 2a).
+(2e) Estado del RenderExecutor que escribe la traduccion de un draw (inventario-draw/salida.txt): las 26 escrituras de
+     miembros (m_bindless_* 10, m_delta_* 6, m_descriptor_* 3, m_mesh_* 3, m_bound_images, m_rebind_epoch, m_verify_srt,
+     m_draw_bindless_regions) son del executor: con los executors por hilo de (e) cada worker tiene los suyos; revisar que
+     ninguno sea un puntero a algo compartido. Las 76 estaticas sin atomico: con KYTY_WEAVE, las de diagnostico se saltan
+     fuera del hilo GPU (if (Weave::OffGpuThread()) return) y las de estado (descriptors 2813/2814/2876/2911 sondeo
+     bindless, 5362 done_frame; renderDraw 3657 last_key) -> parcela desconfiada si el worker llega a ellas.
+(2f) Draw del worker: RenderExecutor::WeaveDraw(parcela, draw) = el camino de DrawIndex/DrawAuto -> PrepareDrawRenderState
+     -> ExecutePreparedDraw, con las busquedas de 2a/2b/2c/2d (los sitios: renderDraw.cpp 2927/2949 ObtainBuffer,
+     2955/3522/3561/3593 FindBuffer, 3153 TryGetGraphicsPipeline, 3293/3674 TryGetImage, 1431/1480 FindRenderTarget/
+     FindDepthTarget (AcquireRenderTargets: ademas ClearMeta/TouchMeta escriben -> fallo), descriptors.cpp 5581 FindImage,
+     y el ObtainBuffer/FindImage de ResolveTexture). Cada fallo -> excepcion/codigo "desconfiada" con su motivo; grabacion
+     con el Recorder de (b) en el executor del worker (e). weave-worker: el cuerpo Bodies::make de weave.cpp.
+(2g) Scout minimo propio: hilo Kyty.WeaveRead que recorre la copia de la submision (Weave::Feed) con la vista de respaldo
+     y lecturas vigiladas (c); corta parcelas solo entre dispatches y barreras (todo lo que no sea draw/registro = corte);
+     sin speculation del fork. Quitar weave-wolv-shim.h (Scout::Running()).
+(2h) Empalme en el hilo GPU: SameDrawState (a) con el estado de la parcela; StillResolved/RefreshAtCommit (d) por imagen,
+     GetBufferIfLive + RegisteredSince por bufer, SpliceSerial (b); si algo no coincide: DiscardRecorded y el draw lo hace
+     el hilo GPU. Al aceptar: TouchSpeculated (imagenes) y TouchBuffer/last_use_tick (buferes).
+(2i) Atajos de Wolverine con KYTY_WEAVE=1: barrier-skip/sink, bindless, bufSingle, tex-offload, submit kick, srt-early ->
+     apagarlos en ApplyStartGates o desconfiar (bufSingle y tex-offload ya desconfian en c/d/2b/2c).
+(2j) Logs [weave] (parcelas cortadas/abiertas/desconfiadas con motivo: los nombres ya existen en WeavePipeline::MissName,
+     WeaveImageMissName, WeaveBufferMissName) y [fps-juego]; luego el cmd.
+
+## CMD (texto para I:\WOLVERINE\CMD\WEAVE.cmd; NO copiado al PC). Solo util cuando (2f)-(2j) esten hechos: hoy el weave
+## no arranca (Scout::Running() = false) y el juego va igual que sin el.
+```
+@echo off
+rem WEAVE.cmd - Wolverine con el render multihilo (weave). Solo activa KYTY_WEAVE en esta ventana; al cerrar no queda nada.
+setlocal
+set KYTY_WEAVE=1
+echo KYTY_WEAVE=%KYTY_WEAVE%  (weave encendido solo para esta partida)
+cd /d "I:\WOLVERINE"
+start "" /wait "Kyty.exe"
+echo Juego cerrado: KYTY_WEAVE quitado.
+endlocal
+```
+(Comprobar el nombre real del lanzador en I:\WOLVERINE antes de copiarlo; en el log buscar [weave] y [fps-juego].)
