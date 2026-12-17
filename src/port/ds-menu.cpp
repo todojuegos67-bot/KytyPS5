@@ -5312,11 +5312,6 @@ void LauncherFrameGen(Settings& s) {
 
 void LauncherDisplay(Settings& s) {
 	BoxBegin("Pantalla y otros");
-	// (17/12, el usuario: "Tipo de mando" en Pantalla y otros, no en Tu equipo)
-	// (iconos-xbox) The game's button icons and the port's texts: PlayStation's or Xbox's (local/iconos-botones.h).
-	LChoice("Tipo de mando", kButtonIcons, kButtonIconCount, s.button_icons,
-	        "Mando y botones en el juego y en los menús del port. PS5: dibujo del mando de PS5 y botones de PlayStation. Xbox: los de Xbox. Automático: según el mando que uses, al momento.",
-	        150, 256);
 	{
 		const float y = RowY();
 		LCheck(y, "HDR", s.hdr, "HDR10: activa antes \"Usar HDR\" en la configuración de pantalla de Windows", 12);
@@ -5745,6 +5740,10 @@ void LauncherAjustes(Settings& s) {
 			s.game_language_set = true;
 		}
 	}
+	// (iconos-xbox) The game's button icons and the port's texts: PlayStation's or Xbox's (local/iconos-botones.h).
+	LChoice("Tipo de mando", kButtonIcons, kButtonIconCount, s.button_icons,
+	        "Mando y botones en el juego y en los menús del port. PS5: dibujo del mando de PS5 y botones de PlayStation. Xbox: los de Xbox. Automático: según el mando que uses, al momento.",
+	        150, 256);
 	LCheckRow("Copia de las partidas al arrancar", s.backup_saves, "Copia _SaveData en _SaveData-copias cada vez que pulsas JUGAR.");
 	// (ds-pc-port37) "Continuar donde lo dejé (F1)" removed (the owner asked).
 	{
