@@ -96,6 +96,12 @@ grep -q 'if (weave_lookup != nullptr) \[\[unlikely\]\] {' src/graphics/host_gpu/
   [ "$(grep -c 'm_graphics_pipelines.emplace' src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp)" = 0 ] && \
   [ "$(grep -c -E '^[[:space:]]+const Weave::Hold hold;$' src/graphics/host_gpu/renderer/pipeline/weavePipelineLookup.h)" = 2 ] && \
   echo "ok  los 3 emplace y FinishPending: los de la base dentro de Weave::Hold (no-op sin weave)" || { echo "emplace de pipelines fuera de Publish"; fail=1; }
+# Pieza (2b): FindImageNoCreate solo la llama el weave; FindImage solo cambia en que su emparejamiento exacto se saco a
+# MatchExistingImage (sim-imagenes/run.sh compara el FindImage actual con el de la base: 0 diferencias); TouchSpeculated
+# (solo weave) pone ademas el tick de acceso, como FindImage.
+TCX='^src/graphics/host_gpu/renderer/cache/textureCache\.(h|cpp):'
+check '\bFindImageNoCreate\(' "$WEAVE|$TCX"
+check '\bMatchExistingImage\(' "$TCX"
 # Protect con 4 argumentos (proteccion anterior): solo write-guard.h
 hits=$(git grep --untracked -n -E 'VirtualMemory::Protect\([^;]*,[^;]*,[^;]*,' -- 'src/*.cpp' 'src/*.h' 'src/*.inc' | grep -v -E "$WEAVE")
 [ -n "$hits" ] && { echo "ALCANZABLE SIN WEAVE: Protect(old)"; echo "$hits"; fail=1; } || echo "ok  Protect(..., old_mode): solo en el weave"

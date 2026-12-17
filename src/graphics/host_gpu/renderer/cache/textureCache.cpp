@@ -565,7 +565,10 @@ bool TextureCache::RefreshAtCommit(ImageId id, uint64_t serial) {
 
 void TextureCache::TouchSpeculated(ImageId id, uint64_t serial) {
 	std::scoped_lock lock {m_lock};
-	if (auto* image = const_cast<Image*>(WeaveLiveImage(id, serial)); image != nullptr) TouchImage(*image);
+	if (auto* image = const_cast<Image*>(WeaveLiveImage(id, serial)); image != nullptr) {
+		image->tick_accessed_last = m_scheduler.CurrentTick(); // (2b) lo que FindImage hace al encontrarla
+		TouchImage(*image);
+	}
 }
 
 void TextureCache::RegisterImage(ImageId id) {
@@ -1986,6 +1989,99 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 	return association;
 }
 
+// wolv-weave-b (2b): el emparejamiento exacto de FindImage (lecturas de stencil por su imagen de profundidad, luego la
+// ultima candidata con el mismo respaldo), sacado tal cual para FindImageNoCreate. Caller holds m_lock.
+ImageId TextureCache::MatchExistingImage(const ImageDesc& desc, bool exact_format, const ImageIds& candidates) const {
+	ImageId result {};
+	if (desc.type == BindingType::Texture &&
+	    (StencilReadFormat(desc.info.pixel_format) || StencilReadFormat(desc.view_info.format))) {
+		for (const auto id: candidates) {
+			const auto& image = m_slot_images[id];
+			if (image.depth_id && image.registered && image.info.data == desc.info.data) {
+				result = id;
+			}
+		}
+	}
+	for (const auto id: candidates) {
+		if (result && m_slot_images[result].depth_id) {
+			break; // the stencil read found its association above
+		}
+		const auto& image = m_slot_images[id];
+		// v395/v397: a stencil association is reached through its depth image (the stencil-format
+		// read above), never as a color target, storage image, video-out surface or color texture.
+		if (image.depth_id) {
+			continue;
+		}
+		if (SameBacking(image.info, desc.info, exact_format)) {
+			result = id;
+		}
+	}
+	return result;
+}
+
+// wolv-weave-b (2b): FindImage de un worker del weave: solo la imagen que FindImage encontraria por emparejamiento
+// exacto y devolveria tal cual. Todo lo que FindImage crearia, liberaria, ampliaria o escribiria es un fallo con motivo
+// (la parcela se desconfia y la hace el hilo GPU): imagen nula, solapada (ResolveOverlap), alias viejo, menos recursos,
+// formato exacto distinto, metadatos DCC/CMASK (MaterializeColorClear escribe), video-out comprimido, tex-offload.
+// No toca la imagen: su uso (tick y LRU) lo hace el hilo GPU al empalmar (TouchSpeculated). Toma m_lock solo para leer.
+ImageId TextureCache::FindImageNoCreate(const ImageDesc& desc, bool exact_format, WeaveImageMiss& miss) {
+	miss = WeaveImageMiss::None;
+	if (desc.info.data.Empty()) {
+		miss = WeaveImageMiss::Null;
+		return {};
+	}
+	if (desc.info.metadata.kind == ImageMetadataKind::Dcc || desc.info.metadata.kind == ImageMetadataKind::Cmask) {
+		miss = WeaveImageMiss::Metadata;
+		return {};
+	}
+	if (desc.type == BindingType::VideoOut) {
+		miss = WeaveImageMiss::VideoOut;
+		return {};
+	}
+	std::scoped_lock lock {m_lock};
+	const auto candidates = FindImagesInRegion(desc.info.data.address, desc.info.data.size, false);
+	const auto result     = MatchExistingImage(desc, exact_format, candidates);
+	if (!result) {
+		miss = WeaveImageMiss::Absent;
+		return {};
+	}
+	const auto& resolved = m_slot_images[result];
+	// Como FindImage: un alias viejo solo cambia el resultado con KYTY_ALIAS_REFRESH=1 (lo libera); sin el, FindImage lo
+	// devuelve igual (solo lo cuenta en [alias-stale], que el worker no cuenta).
+	static const bool alias_refresh = [] {
+		const char* value = std::getenv("KYTY_ALIAS_REFRESH");
+		return value != nullptr && value[0] == '1';
+	}();
+	if (alias_refresh && AliasAgeByFrames() && !resolved.alias_owner && !resolved.depth_id) {
+		for (const auto id: candidates) {
+			if (id == result) {
+				continue;
+			}
+			const auto* other = m_slot_images.try_get(id);
+			if (other != nullptr && other->alias_owner && other->registered && !other->depth_id &&
+			    other->IsGpuModified()) {
+				miss = WeaveImageMiss::StaleAlias;
+				return {};
+			}
+		}
+	}
+	const bool stencil_read = resolved.depth_id && desc.type == BindingType::Texture &&
+	                          (StencilReadFormat(desc.info.pixel_format) || StencilReadFormat(desc.view_info.format));
+	if (!stencil_read && exact_format && resolved.info.pixel_format != desc.info.pixel_format) {
+		miss = WeaveImageMiss::Format;
+		return {};
+	}
+	if (!stencil_read && resolved.info.resources < desc.info.resources) {
+		miss = WeaveImageMiss::Resources;
+		return {};
+	}
+	if (resolved.offload_state != 0) {
+		miss = WeaveImageMiss::Offload;
+		return {};
+	}
+	return result;
+}
+
 ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 	const CpuCost::Phase cpu_phase_("FindImage");
 	auto& command = m_scheduler.Current();
@@ -2013,32 +2109,9 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 		// Only a stencil-format read (v397, 11-11 mac_v396_1: an RGBA8 read of the same memory, the
 		// color target the game draws there, was sent to the D32S8 image: "invalid image view:
 		// image_format=130 view_format=37").
-		const auto stencil_format = [](vk::Format format) {
-			return format == vk::Format::eS8Uint || format == vk::Format::eR8Uint || format == vk::Format::eR8Unorm;
-		};
-		if (desc.type == BindingType::Texture &&
-		    (stencil_format(desc.info.pixel_format) || stencil_format(desc.view_info.format))) {
-			for (const auto id: candidates) {
-				const auto& image = m_slot_images[id];
-				if (image.depth_id && image.registered && image.info.data == desc.info.data) {
-					result = id;
-				}
-			}
-		}
-		for (const auto id: candidates) {
-			if (result && m_slot_images[result].depth_id) {
-				break; // the stencil read found its association above
-			}
-			const auto& image = m_slot_images[id];
-			// v395/v397: a stencil association is reached through its depth image (the stencil-format
-			// read above), never as a color target, storage image, video-out surface or color texture.
-			if (image.depth_id) {
-				continue;
-			}
-			if (SameBacking(image.info, desc.info, exact_format)) {
-				result = id;
-			}
-		}
+		const auto stencil_format = StencilReadFormat;
+		// wolv-weave-b (2b): el emparejamiento exacto, compartido con FindImageNoCreate (mismo codigo, sin cambio).
+		result = MatchExistingImage(desc, exact_format, candidates);
 
 		// An alias that frame aging keeps alive next to the alias that wrote its memory last
 		// (CommitGpuWrite's owner) holds the bytes of its own last write, not the owner's: on the

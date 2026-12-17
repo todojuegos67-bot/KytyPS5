@@ -315,3 +315,24 @@ drawPrep, shaders, pipelineCache, bufferCache, textureCache):
   BUGX=2 (worker sin DrawScope) y BUGX=4 (Publish sin Hold): TSan avisa (rehash/delete del mapa). TSan normal: 0 avisos.
   (Quitar la comprobacion `!found.pipeline` no da diferencias: con Finish bajo Hold es redundante; se deja como defensa.)
 - Syntax-only pipelineCache.cpp Linux y mingw: 0 errores nuevos (arnes /tmp/wb/syn3.sh = syn.sh + -idirafter spirv-tools).
+
+## HECHO: pieza (2b) del camino 2 (TextureCache: FindImage sin crear para los workers)
+- `textureCache.{h,cpp}`: `FindImageNoCreate(desc, exact_format, WeaveImageMiss&)` (bajo m_lock, solo lectura) y
+  `WeaveImageMissName`. Devuelve solo la imagen que FindImage encontraria por emparejamiento exacto y devolveria tal cual;
+  si FindImage crearia/liberaria/ampliaria/escribiria, fallo con motivo: imagen-nula (GetNullImage crea), imagen-no-creada
+  (ResolveOverlap/InsertImage), alias-viejo (solo con KYTY_ALIAS_REFRESH=1, como FindImage), formato, recursos (FreeImage),
+  metadatos-dcc (MaterializeColorClear escribe), video-out, tex-offload. No toca la imagen: tick y LRU al empalmar
+  (TouchSpeculated de (d), que ahora pone tambien tick_accessed_last como FindImage).
+- FindImage: su emparejamiento exacto (stencil por la imagen de profundidad + ultima candidata con SameBacking) se saco tal
+  cual a `MatchExistingImage` (const, caller holds m_lock), compartido por los dos. `StencilReadFormat` estatica.
+- Simulacion `tools/weave-b/sim-imagenes/run.sh [casos]`: texto REAL de FindImage de la base (origin/wolv-weave), del
+  FindImage actual, de MatchExistingImage y de FindImageNoCreate sobre un modelo de las caches. 2 M casos: 871 441
+  encontradas, 0 DIFERENCIAS (lo que da el worker = lo que da la base sin mutar nada), 0 perdidas (lo que la base da limpio
+  y no esta en los motivos, el worker tambien lo da), FindImage actual = base en los 2 M (apagado = identico); igual con
+  KYTY_ALIAS_REFRESH=1. 8 workers buscando con el hilo GPU borrando/reusando huecos y el juego liberando memoria.
+  Errores metidos: BUGX=1 (sin recursos/offload) 9 778 dif., 2 (sin alias, con REFRESH) 3 004, 3 (stencil como color)
+  16 038, 5 (refactor roto) 18 355 dif. con la base, 4 (sin m_lock) TSan 7 avisos. TSan normal: 0.
+- Syntax-only textureCache.cpp Linux y mingw: 0 errores (base 0).
+- Riesgo anotado: el worker lee campos de Image bajo m_lock; si algun camino del hilo GPU cambia banderas de una imagen
+  (gpu-modified) sin m_lock, la lectura del worker puede ser vieja: por eso el empalme (2h) DEBE revalidar con
+  StillResolved/RefreshAtCommit de (d) (ya hechas) antes de aceptar, nunca fiarse del id solo.

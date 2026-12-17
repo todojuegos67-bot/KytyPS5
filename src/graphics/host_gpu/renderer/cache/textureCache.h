@@ -67,6 +67,14 @@ public:
 	KYTY_CLASS_NO_COPY(TextureCache);
 
 	[[nodiscard]] ImageId       FindImage(ImageDesc& desc, bool exact_format = false);
+	// wolv-weave-b (2b): FindImage sin crear para un worker del weave (textureCache.cpp); fallo = motivo en `miss`.
+	enum class WeaveImageMiss : uint8_t { None, Null, Absent, StaleAlias, Format, Resources, Metadata, VideoOut, Offload };
+	[[nodiscard]] static const char* WeaveImageMissName(WeaveImageMiss miss) noexcept {
+		constexpr const char* names[] = {"ninguno", "imagen-nula", "imagen-no-creada", "alias-viejo", "formato",
+		                                 "recursos", "metadatos-dcc", "video-out", "tex-offload"};
+		return names[static_cast<uint32_t>(miss)];
+	}
+	[[nodiscard]] ImageId FindImageNoCreate(const ImageDesc& desc, bool exact_format, WeaveImageMiss& miss);
 	void                        UpdateImage(ImageId id);
 	[[nodiscard]] ImageId       FindImageFromRange(uint64_t address, uint64_t size,
 	                                               bool ensure_valid = true);
@@ -325,6 +333,11 @@ private:
 	[[nodiscard]] static BindingType UploadBinding(const Image& image);
 
 	// Caller holds m_lock; it also serializes the per-image query epoch.
+	// wolv-weave-b (2b): el emparejamiento exacto de FindImage. Caller holds m_lock.
+	[[nodiscard]] ImageId MatchExistingImage(const ImageDesc& desc, bool exact_format, const ImageIds& candidates) const;
+	[[nodiscard]] static bool StencilReadFormat(vk::Format format) noexcept {
+		return format == vk::Format::eS8Uint || format == vk::Format::eR8Uint || format == vk::Format::eR8Unorm;
+	}
 	[[nodiscard]] ImageIds      FindImagesInRegion(uint64_t address, uint64_t size,
 	                                               bool page_overlap) const;
 	[[nodiscard]] OverlapResult ResolveOverlap(const ImageInfo& requested, BindingType binding,
