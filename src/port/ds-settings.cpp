@@ -2031,6 +2031,18 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		// (11-13) Texture offload off again: graphical glitches in game (its restores read zeros meanwhile).
 		env.Default("KYTY_TEXTURE_OFFLOAD", "0");
 	}
+	// (fork KytyPS5-DSW) This emulator's upscalers and frame generation are the fork's own: KYTY_UPSCALER=dlss|fsr (no
+	// XeSS, no FSR 4 on Windows: FSR instead) and no switching while playing (none chosen: none, the game's TAA). DLSS frame
+	// generation is the same KYTY_FRAMEGEN=N; AMD's: the fork's FSR 3 backend (one generated frame per real one).
+	if (upscaler.empty()) live_upscaler.clear();
+	else if (live_upscaler == "xess" || live_upscaler == "fsr4") {
+		plan.notes.emplace_back(live_upscaler + " no esta en esta version: FSR en su lugar");
+		live_upscaler = "fsr";
+	}
+	if (amd_fg) {
+		env.Set("KYTY_FRAMEGEN_BACKEND", "fsr");
+		env.Set("KYTY_FRAMEGEN", "1");
+	}
 	if (!live_upscaler.empty()) env.Set("KYTY_UPSCALER", live_upscaler); // (reescalado-vivo: the family too with none)
 	for (const auto& [k, v]: sets) env.Set(k, v);
 	// Juego original (the launcher's $pureGame): no visual pass the emulator adds; performance, upscaler, DLSS 5, frame
