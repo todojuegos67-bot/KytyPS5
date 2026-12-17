@@ -146,6 +146,11 @@ void OnFsrQueues(GraphicContext& graphics);
 [[nodiscard]] bool OwnsSwapchain();
 // (fg-nuestra) KYTY_FG_NUESTRA (1 por defecto): la FG como en nuestro port (frame-gen.cpp); 0: la del fork.
 [[nodiscard]] bool FgNuestra();
+// (fg-trasplante) KYTY_FG_TRASPLANTE (1 por defecto): el ritmo de la FG de nuestro port. Los segundos minimos entre los
+// fotogramas reales que el flip del juego debe respetar con la FG lista (0: ninguno; siempre 0 sin FG).
+[[nodiscard]] bool   Trasplante();
+[[nodiscard]] int    TrasplantePaceMode();
+[[nodiscard]] double TrasplanteRealInterval();
 // The swapchain calls, FSR's in place of Vulkan's (OwnsSwapchain()). Present thread.
 [[nodiscard]] vk::Result CreateSwapchain(GraphicContext& graphics, const vk::SwapchainCreateInfoKHR& info,
                                          vk::SwapchainKHR* swapchain);

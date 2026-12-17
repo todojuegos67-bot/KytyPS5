@@ -665,6 +665,103 @@ bool FgNuestra() {
 	}();
 	return on;
 }
+
+// (fg-trasplante 17/12, GPL-2: el ritmo de la FG de nuestro port, origin/kyty-base-multihilo frame-gen.cpp DlssgPaceMode /
+// RealFrameInterval y fsr3-fg.cpp CapInterval, con videoOut.cpp "paced_interval") KYTY_FG_TRASPLANTE=1 (por defecto): los
+// fotogramas reales se sujetan en el flip del juego (y antes de la presentacion de FFX) a (1 + generados) / tope, el tope
+// KYTY_VRR_CAP_FPS del lanzador (auto: AMD refresco - refresco^2/3600, DLSS-G refresco x 14/15); DLSS-G con
+// KYTY_DLSSG_PACE=grid/adaptive: ese mismo ritmo en el flip y sin limite de Reflex (reflex/reflexfree: el limite de Reflex).
+// =0: el ritmo del fork tal cual. Solo actua con la FG lista (Enabled) y generando; sin FG devuelve 0 (nada cambia).
+bool Trasplante() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_FG_TRASPLANTE");
+		return value == nullptr || *value == '\0' || *value != '0';
+	}();
+	return on;
+}
+
+int TrasplantePaceMode() { // 0 adaptive, 1 grid, 2 reflex, 3 reflexfree (nuestro port: DlssgPaceMode)
+	static const int mode = [] {
+		const char* v = std::getenv("KYTY_DLSSG_PACE");
+		if (v != nullptr && std::strcmp(v, "adaptive") == 0) return 0;
+		if (v != nullptr && std::strcmp(v, "grid") == 0) return 1;
+		if (v != nullptr && std::strcmp(v, "reflex") == 0) return 2;
+		if (v != nullptr && std::strcmp(v, "reflexfree") == 0) return 3;
+		const char* base = std::getenv("KYTY_FRAMEGEN_BASE");
+		if (base != nullptr && std::strcmp(base, "0") == 0) return 3;
+		return 1;
+	}();
+	return mode;
+}
+
+namespace {
+struct TrasplanteRitmo {
+	double interval  = 0.0; // s entre reales (0: sin sujetar)
+	double cap       = 0.0; // mostrados/s
+	int    generated = 0;
+	bool   amd       = false;
+};
+const TrasplanteRitmo& TrasplanteRitmoCalc() {
+	static const TrasplanteRitmo r = [] {
+		TrasplanteRitmo out;
+		out.amd = g_fsr;
+		if (!Trasplante() || g_generate <= 0) return out;
+		if (out.amd) {
+			const char* frames = std::getenv("KYTY_FSR3_FG_FRAMES");
+			const int   value  = frames != nullptr ? std::atoi(frames) : 1;
+			out.generated      = value >= 3 ? 3 : (value >= 2 ? 2 : 1);
+		} else {
+			out.generated = g_generate;
+		}
+		const char* text = std::getenv("KYTY_VRR_CAP_FPS");
+		if (text != nullptr && *text != '\0') {
+			if (std::strcmp(text, "auto") != 0) {
+				out.cap = std::strtod(text, nullptr);
+			} else {
+#if defined(_WIN32) && (defined(KYTY_FRAMEGEN_STREAMLINE) || defined(KYTY_FRAMEGEN_FSR))
+				DEVMODEA mode {};
+				mode.dmSize = sizeof(mode);
+				if (EnumDisplaySettingsA(nullptr, ENUM_CURRENT_SETTINGS, &mode) != 0 && mode.dmDisplayFrequency > 30) {
+					const double hz = mode.dmDisplayFrequency;
+					out.cap         = out.amd ? hz - hz * hz / 3600.0 : std::floor(hz * 14.0 / 15.0 + 0.01);
+				}
+#endif
+			}
+		}
+		if (out.cap > 0.0) out.interval = (1.0 + out.generated) / out.cap;
+		if (!out.amd) {
+			// DLSS-G: reflex / reflexfree -> el limite de Reflex (no el flip). Con KYTY_FLIP_FPS ya sujetando a ese ritmo,
+			// sin segundo limitador (nuestro port: "two limiters beat").
+			const char* ff       = std::getenv("KYTY_FLIP_FPS");
+			const int   flip_fps = ff != nullptr ? std::atoi(ff) : 0;
+			if (TrasplantePaceMode() >= 2) out.interval = 0.0;
+			if (out.cap > 0.0 && flip_fps > 0 && flip_fps * (out.generated + 1.0) <= out.cap + 0.5 &&
+			    out.cap / (out.generated + 1.0) <= flip_fps * 1.03)
+				out.interval = 0.0;
+		}
+		static const char* modes[] = {"adaptive (como grid)", "grid", "reflex", "reflexfree"};
+		std::printf("[fg-trasplante] ruta: ritmo de nuestro port (KYTY_FG_TRASPLANTE=1; =0 el del fork) | %s x%d | tope "
+		            "mostrados %.1f fps (KYTY_VRR_CAP_FPS=%s) | reales como mucho %.1f fps (%.3f ms) | pacing %s | "
+		            "KYTY_FLIP_FPS=%s | KYTY_FRAMEGEN_BASE=%s | KYTY_PHASE_PACE=%s | KYTY_DISPLAYED_WAIT=%s\n",
+		            out.amd ? "AMD FSR 3.1" : "DLSS-G", out.generated + 1, out.cap, text != nullptr ? text : "(no)",
+		            out.interval > 0.0 ? 1.0 / out.interval : 0.0, out.interval * 1000.0,
+		            out.amd ? (out.interval > 0.0 ? "flip del juego + antes de la presentacion de FFX" : "sin sujetar (sin tope)")
+		                    : modes[TrasplantePaceMode()],
+		            std::getenv("KYTY_FLIP_FPS") ? std::getenv("KYTY_FLIP_FPS") : "(no)",
+		            std::getenv("KYTY_FRAMEGEN_BASE") ? std::getenv("KYTY_FRAMEGEN_BASE") : "(60)",
+		            std::getenv("KYTY_PHASE_PACE") ? std::getenv("KYTY_PHASE_PACE") : "(no)",
+		            std::getenv("KYTY_DISPLAYED_WAIT") ? std::getenv("KYTY_DISPLAYED_WAIT") : "(no)");
+		std::fflush(stdout);
+		return out;
+	}();
+	return r;
+}
+} // namespace
+
+double TrasplanteRealInterval() {
+	if (!g_ready || g_generate <= 0 || !Trasplante()) return 0.0;
+	return TrasplanteRitmoCalc().interval;
+}
 } // namespace Libs::Graphics::FrameGen
 namespace Libs::Graphics::FrameGen {
 namespace {
@@ -2187,6 +2284,13 @@ void OnDevice(vk::Instance instance, vk::PhysicalDevice physical_device, vk::Dev
 			reflex.frameLimitUs = static_cast<uint32_t>(1e6 * static_cast<double>(g_generate + 1) / cap);
 			std::printf("Frame generation: mostrados bajo %u fps (limite de Reflex %u us)\n", cap, reflex.frameLimitUs);
 		}
+	}
+	// (fg-trasplante) Nuestro port, KYTY_DLSSG_PACE=grid/adaptive: un solo limitador, el flip del juego
+	// (TrasplanteRealInterval en videoOut.cpp); Reflex sin limite de fotogramas (dos limitadores "beat").
+	if (Trasplante() && TrasplantePaceMode() < 2 && TrasplanteRitmoCalc().interval > 0.0 && reflex.frameLimitUs != 0) {
+		std::printf("[fg-trasplante] DLSS-G: limite de Reflex %u us quitado; los reales los sujeta el flip del juego\n",
+		            reflex.frameLimitUs);
+		reflex.frameLimitUs = 0;
 	}
 	std::printf("Frame generation: Reflex %s\n", reflex.mode == sl::ReflexMode::eOff ? "off" : reflex.mode == sl::ReflexMode::eLowLatencyWithBoost ? "boost" : "low");
 	if (const auto result = g_api.reflex_set_options(reflex); result != sl::Result::eOk) {
@@ -3909,6 +4013,13 @@ static void FsrCountPresents() {
 		            static_cast<unsigned long long>(d_ffx), d_ffx / secs,
 		            s.mode_on && shown_gen == 0 ? " | AVISO: FFX no presento ningun fotograma generado" : "");
 	}
+	if (Trasplante()) {
+		const double ri = TrasplanteRealInterval();
+		std::printf("[fg-trasplante] %.1f s: reales %.1f/s (%.2f ms entre reales), generados mostrados %.1f/s, mostrados %.1f/s; "
+		            "sujecion de reales %s (ms entre presentaciones real/generado: lineas [fg-ritmo])\n",
+		            secs, d_ours / secs, d_ours > 0 ? 1000.0 * secs / d_ours : 0.0, shown_gen / secs, d_ffx / secs,
+		            ri > 0.0 ? (std::to_string(ri * 1000.0).substr(0, 6) + " ms").c_str() : "ninguna");
+	}
 	// (fg-hud 17/12) F8/HUD: "xN ... real X fps, shown Y fps" (ds-menu.cpp re_rs/re_x), como el [fsr3] de nuestro port.
 	if (s.functions.pOutGetLastPresentCountFFXAPI != nullptr && d_ours > 0) {
 		const unsigned mult = s.mode_on && shown_gen > 0 ? static_cast<unsigned>(std::lround(static_cast<double>(d_ffx) / d_ours)) : 1u;
@@ -4103,6 +4214,20 @@ vk::Result QueuePresent(vk::Queue queue, const vk::PresentInfoKHR& present) {
 			return vk::Result::eErrorOutOfDateKHR;
 		VkPresentInfoKHR info = present;
 		info.pNext            = nullptr;
+		// (fg-trasplante, fsr3-fg.cpp BeforePresent) G-SYNC: mientras genera, el real espera lo justo para que
+		// real x (1 + generados) quede bajo KYTY_VRR_CAP_FPS. Sin FG generando (videos, menus) no espera.
+		if (const double interval = TrasplanteRealInterval();
+		    interval > 0.0 && g_fsr_state.mode_on && !Libs::VideoOut::MoviePlaying() && Libs::VideoOut::PlayerInputSeen()) {
+			static std::chrono::steady_clock::time_point next {};
+			const auto step = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(interval));
+			auto       now  = std::chrono::steady_clock::now();
+			if (next > now) {
+				std::this_thread::sleep_until(next - std::chrono::milliseconds(1));
+				while (std::chrono::steady_clock::now() < next) std::this_thread::yield();
+				now = next;
+			}
+			next = std::max(next, now - step) + step;
+		}
 		g_fg_t_call.store(FgNowUs(), std::memory_order_relaxed); // (fgfix4: [fg-ritmo], before FFX's call)
 		VkResult raw          = g_fsr_state.functions.pOutQueuePresentKHR(static_cast<VkQueue>(queue), &info);
 		FsrCountPresents();

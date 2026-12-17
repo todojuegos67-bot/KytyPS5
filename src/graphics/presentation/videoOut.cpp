@@ -43,6 +43,9 @@
 namespace Libs::Graphics {
 struct GraphicContext;
 } // namespace Libs::Graphics
+namespace Libs::Graphics::FrameGen {
+double TrasplanteRealInterval(); // (fg-trasplante) local/frame-gen.cpp
+} // namespace Libs::Graphics::FrameGen
 
 namespace Libs::VideoOut {
 
@@ -1857,6 +1860,21 @@ bool FlipQueue::Flip(uint32_t micros, bool between_vblanks) {
 	} else {
 		FgPacingReset();
 	}
+	// (fg-trasplante, nuestro port videoOut.cpp "paced_interval": Fsr3/FrameGen::RealFrameInterval) Con la FG lista, los
+	// flips del juego en el mundo se sujetan a (1 + generados) / KYTY_VRR_CAP_FPS, medio vblank de margen. Sin FG el
+	// intervalo es 0 y no cambia nada (ni s_paced_next).
+	static std::chrono::steady_clock::time_point s_paced_next {};
+	const double paced_interval = r.frame != nullptr && Graphics::Presenter::GeneratesFrames() &&
+	                                      Graphics::Presenter::IsSceneFrame(*r.frame) && !MoviePlaying() && !CutsceneFgOff() &&
+	                                      !CinematicPlaying() && !CutsceneHeld() && PlayerInputSeen()
+	                                  ? Graphics::FrameGen::TrasplanteRealInterval()
+	                                  : 0.0;
+	const auto paced_now = paced_interval > 0.0 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+	if (paced_interval > 0.0 && due) {
+		const auto paced_slack = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+		    std::chrono::duration<double>(0.5 / std::max(Config::GetVblankFrequency(), 1u)));
+		if (paced_now + paced_slack < s_paced_next) due = false;
+	}
 	if (!due) {
 		r.cfg->mutex.Unlock();
 		Common::LockGuard queue_lock(m_mutex);
@@ -1865,6 +1883,10 @@ bool FlipQueue::Flip(uint32_t micros, bool between_vblanks) {
 		return false;
 	}
 
+	if (paced_interval > 0.0) {
+		const auto paced_step = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(paced_interval));
+		s_paced_next          = std::max(s_paced_next, paced_now - paced_step) + paced_step;
+	}
 	m_mutex.Lock();
 	if (m_requests.empty() || m_requests.front().id != r.id ||
 	    m_requests.front().state != RequestState::Ready || !m_processing) {
