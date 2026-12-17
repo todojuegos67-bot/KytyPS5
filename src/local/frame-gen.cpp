@@ -3503,6 +3503,29 @@ bool OwnsSwapchain() {
 vk::Result CreateSwapchain(GraphicContext& graphics, const vk::SwapchainCreateInfoKHR& info, vk::SwapchainKHR* swapchain) {
 #ifdef KYTY_FRAMEGEN_FSR
 	auto& s = g_fsr_state;
+	{
+		// (fg-ritmo 17/12, traido de nuestro port fsr3-fg.cpp, GPL-2) Suelo de ritmo de la DLL parcheada
+		// (tools/local/fsr3-mfg: KYTY_FSR3_PACING_FLOOR_US): ninguna presentacion del swapchain de FFX mas cerca que el
+		// periodo del monitor x KYTY_FSR3_PACING_FLOOR (1.0; 0 lo quita). Sin el, el generado salia pegado al real y no
+		// se veia (ni en pantalla ni en RTSS). En el fork se habia perdido.
+		static bool logged = false;
+		double      factor = 1.0;
+		if (const char* text = std::getenv("KYTY_FSR3_PACING_FLOOR"); text != nullptr && *text != '\0') factor = std::strtod(text, nullptr);
+		DEVMODEA mode {};
+		mode.dmSize = sizeof(mode);
+		const bool refresh = EnumDisplaySettingsA(nullptr, ENUM_CURRENT_SETTINGS, &mode) != 0 && mode.dmDisplayFrequency > 30;
+		if (factor > 0.0 && refresh) {
+			const double floor_us = 1000000.0 / mode.dmDisplayFrequency * factor;
+			SetEnvironmentVariableA("KYTY_FSR3_PACING_FLOOR_US", std::to_string(floor_us).c_str());
+			if (!logged) std::printf("[fg-ritmo] suelo de ritmo %.3f ms (monitor %lu Hz x %.2f; KYTY_FSR3_PACING_FLOOR=0 lo quita)\n",
+			                         floor_us / 1000.0, static_cast<unsigned long>(mode.dmDisplayFrequency), factor);
+		} else {
+			SetEnvironmentVariableA("KYTY_FSR3_PACING_FLOOR_US", nullptr);
+			if (!logged) std::printf("[fg-ritmo] sin suelo de ritmo (%s)\n", refresh ? "KYTY_FSR3_PACING_FLOOR=0" : "refresco del monitor desconocido");
+		}
+		logged = true;
+		std::fflush(stdout);
+	}
 	ffxCreateContextDescFrameGenerationSwapChainVK create {};
 	create.header.type    = FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_VK;
 	create.physicalDevice = static_cast<VkPhysicalDevice>(graphics.physical_device);
