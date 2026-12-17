@@ -3294,7 +3294,15 @@ private:
 		const char* framegen   = std::getenv("KYTY_FRAMEGEN");
 		const char* upscaler   = std::getenv("KYTY_UPSCALER");
 		const bool  streamline = (framegen != nullptr && std::atoi(framegen) > 0) ||
-		                        (upscaler != nullptr && std::strcmp(upscaler, "dlss") == 0);
+		                        (upscaler != nullptr && std::strcmp(upscaler, "dlss") == 0) ||
+		                        // (fork) KYTY_UPSCALER_DLSS_LIVE=1 (frame-gen.cpp) loads Streamline with any upscaler (DLSS ready live, the
+		                        // [reescalador-arranque] line): with FSR 4/FSR 3.1/XeSS chosen the guest took the space up to
+		                        // 1 TiB and vkCreateDevice through sl.interposer crashed in the Vulkan layers (RTSS, capture
+		                        // hooks), as issue #32/#45 with DLSS. The same ceiling and hole as DLSS.
+		                        [&] {
+			                        const char* live = std::getenv("KYTY_UPSCALER_DLSS_LIVE");
+			                        return live != nullptr && live[0] == '1' && upscaler != nullptr && *upscaler != '\0';
+		                        }();
 		uint64_t ceiling = 0;
 		if (const char* value = std::getenv("KYTY_RESERVE_CEILING"); value != nullptr && *value != '\0') {
 			ceiling = std::strtoull(value, nullptr, 16);
