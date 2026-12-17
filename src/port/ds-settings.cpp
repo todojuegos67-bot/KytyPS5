@@ -3093,7 +3093,10 @@ void CapModeResolution(Settings* s) {
 	if (cap <= 0) return;
 	const std::string to = cap == 1080 ? "1920x1080" : "2560x1440";
 	int w = 0, h = 0;
-	if (s->fullscreen && (std::sscanf(s->resolution.c_str(), "%dx%d", &w, &h) != 2 || h > cap)) {
+	// (fgfix4 17/12, el usuario: "tiene que elegir la que le pones siempre. Yo uso DSR") una resolucion elegida (WxH) manda
+	// siempre, tambien por encima del tope del modo; el tope solo pone la del modo cuando no hay ninguna elegida.
+	if (s->fullscreen && std::sscanf(s->resolution.c_str(), "%dx%d", &w, &h) == 2 && h > 0) return;
+	if (s->fullscreen) {
 		std::printf("[modo-resolucion] modo %s: resolucion %s por encima del tope del modo -> %s\n",
 		            SoulsOwnResolution(s->souls_mode) ? ("souls " + s->souls_mode).c_str() : s->ps5_mode.c_str(), s->resolution.c_str(), to.c_str());
 		s->resolution = to;
@@ -3104,7 +3107,9 @@ void CapModeResolution(Settings* s) {
 int OutputHeight(const Settings& s, const PcInfo& pc) {
 	int out_h = s.fullscreen && pc.screen_h > 0 ? pc.screen_h : (s.height > 0 ? s.height : 1440);
 	if (int w = 0, h = 0; s.fullscreen && std::sscanf(s.resolution.c_str(), "%dx%d", &w, &h) == 2 && h > 0) out_h = h;
-	if (const int cap = ModeMaxOutputHeight(s); cap > 0) out_h = std::min(out_h, cap); // (12-10 f)
+	// (fgfix4 17/12) el tope del modo solo sin resolucion elegida: la elegida (DSR 4K incluido) manda siempre
+	if (int w = 0, h = 0; !(s.fullscreen && std::sscanf(s.resolution.c_str(), "%dx%d", &w, &h) == 2 && h > 0))
+		if (const int cap = ModeMaxOutputHeight(s); cap > 0) out_h = std::min(out_h, cap); // (12-10 f)
 	return out_h;
 }
 
