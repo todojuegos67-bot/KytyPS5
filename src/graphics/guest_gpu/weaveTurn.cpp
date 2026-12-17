@@ -78,6 +78,12 @@ struct ReaderCounters {
 	    unreadable {0}, lost_step {0};
 };
 ReaderCounters g_reader;
+// wolv-weave-b: por que el lector pierde el paso (el log lo dice en la linea [weave]): paquete que corta el paso
+// (salto INDIRECT_BUFFER, CONTEXT_CONTROL, registros indirectos) y escritura de registro rechazada, por opcode PM4;
+// mas paquete mas largo que el envio y parada.
+std::atomic<uint64_t> g_lost_cut[256] {};
+std::atomic<uint64_t> g_lost_reg[256] {};
+std::atomic<uint64_t> g_lost_long {0};
 
 // --- Enqueue (candado de la cola) ---
 uint64_t g_feed_seq = 0;
@@ -201,10 +207,13 @@ bool ReadSubmission(CommandProcessor& cp, const Weave::Feed& feed) {
 		const Weave::Feed&                                  feed;
 		const std::shared_ptr<const std::vector<uint32_t>>& copy;
 		Weave::Parcel*                                      parcel = nullptr;
+		int                                                 reg_fail = -1, cut_op = -1;
 
 		[[nodiscard]] static bool Stopping() noexcept { return Weave::Stopping(); }
 		bool Register(const uint32_t* p, uint64_t left, uint32_t& taken) {
-			return RunRegister(cp, p, left, static_cast<uint32_t>(copy->size()), taken);
+			const bool ok = RunRegister(cp, p, left, static_cast<uint32_t>(copy->size()), taken);
+			if (!ok || taken == 0 || taken > left) reg_fail = static_cast<int>(Walk::Opcode(p[0]));
+			return ok;
 		}
 		void Marker(uint32_t id) {
 			// (CpOpMarker para los ids que Classify deja: 0 nada, 0x4 Vsharp, 0xd Region; como el worker.)
@@ -213,6 +222,7 @@ bool ReadSubmission(CommandProcessor& cp, const Weave::Feed& feed) {
 		}
 		// CLEAR_STATE y el NOP de estado de contexto: lo que hacen CpOpClearState y CpOpContextState.
 		bool StateOnly(const uint32_t* p, uint32_t dwords) {
+			cut_op = static_cast<int>(Walk::Opcode(p[0])); // (si Run sale por LosesStep, fue este)
 			if ((p[0] & 1u) != 0) return false; // (con predicado: lo decide el hilo GPU)
 			const uint32_t op = Walk::Opcode(p[0]);
 			if (op == Weave::Cut::OpClearState) {
@@ -254,8 +264,15 @@ bool ReadSubmission(CommandProcessor& cp, const Weave::Feed& feed) {
 			parcel = nullptr;
 		}
 	} ops {cp, feed, copy};
-	return Weave::Cut::Run(copy->data(), static_cast<uint32_t>(copy->size()),
-	                       kyty_local_weave_calls.load(std::memory_order_relaxed), ops);
+	const bool kept = Weave::Cut::Run(copy->data(), static_cast<uint32_t>(copy->size()),
+	                                  kyty_local_weave_calls.load(std::memory_order_relaxed), ops);
+	if (!kept && !Weave::Stopping()) {
+		if (ops.reg_fail >= 0) g_lost_reg[ops.reg_fail].fetch_add(1, std::memory_order_relaxed);
+		else if (ops.cut_op >= 0 && Weave::Cut::LosesStep(static_cast<uint32_t>(ops.cut_op)))
+			g_lost_cut[ops.cut_op].fetch_add(1, std::memory_order_relaxed);
+		else g_lost_long.fetch_add(1, std::memory_order_relaxed); // (paquete mas largo que el envio, o sin hueco)
+	}
+	return kept;
 }
 
 // Bodies::read: hasta que el weave para.
@@ -482,6 +499,21 @@ void Report() {
 	            static_cast<unsigned long long>(take(g_reader.unreadable)),
 	            static_cast<unsigned long long>(g_stats.miscounts),
 	            static_cast<unsigned long long>(Weave::TakeCutWaits()));
+	{
+		// wolv-weave-b: por que el lector pierde el paso (si "draws vistos" es 0, esto dice por que no hay parcelas).
+		std::string lost;
+		const auto add = [&](const char* what, int op, uint64_t n) {
+			if (n == 0) return;
+			char item[64];
+			if (op >= 0) std::snprintf(item, sizeof(item), "%s%s 0x%02X %llu", lost.empty() ? "" : ", ", what, op, static_cast<unsigned long long>(n));
+			else std::snprintf(item, sizeof(item), "%s%s %llu", lost.empty() ? "" : ", ", what, static_cast<unsigned long long>(n));
+			lost += item;
+		};
+		for (int op = 0; op < 256; op++) add("paquete", op, g_lost_cut[op].exchange(0, std::memory_order_relaxed));
+		for (int op = 0; op < 256; op++) add("registro", op, g_lost_reg[op].exchange(0, std::memory_order_relaxed));
+		add("largo-o-sin-hueco", -1, g_lost_long.exchange(0, std::memory_order_relaxed));
+		std::printf("[weave] lector pierde el paso en: %s\n", lost.empty() ? "-" : lost.c_str());
+	}
 	std::printf("[fps-juego] %.1f (flips del juego en %.1f s)\n", static_cast<double>(flips) / elapsed, elapsed);
 	std::fflush(stdout);
 	g_stats.opened = g_stats.accepted = g_stats.distrusted = g_stats.late = 0;
