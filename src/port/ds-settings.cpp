@@ -452,6 +452,12 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	str("antilag_modo", s->antilag_mode);
 	str("antilag_dlssg", s->antilag_dlssg);
 	str("reflex", s->reflex);
+	// (paso 1, 17/12) La compilacion e1725ba20 dejo en settings.ini efectos y Reflex encendidos: una vez se vuelven a
+	// apagar (sin efectos_v3=1) para ir probandolos de uno en uno.
+	if (v.find("efectos_v3") == v.end()) {
+		s->reflex = "off";
+		s->ambient_occlusion = s->ssr = s->rt_ssgi = s->godrays = s->motes = "0";
+	}
 	if (s->reflex != "on" && s->reflex != "boost") s->reflex = "off";
 	boo("simular_ram_16gb", s->simulate_ram16);
 	s->simulate_ram16 = false; // (11-12) option removed: always off
@@ -707,7 +713,8 @@ std::string SettingsText(const Settings& s) {
 	  << "; Con la frame generation de NVIDIA: reflex (recomendado), normal o ultra (el nuestro, con Reflex apagado)\n"
 	  << "antilag_dlssg=" << s.antilag_dlssg << "\n"
 	  << "; NVIDIA sin DLSS-G ni DLSS: Reflex propio off, on o boost (con DLSS / DLSS-G manda el de NVIDIA)\n"
-	  << "reflex=" << s.reflex << "\n\n"
+	  << "reflex=" << s.reflex << "\n"
+	  << "efectos_v3=1\n\n"
 	  << "[Gráficos]\n"
 	  << "; Modos Souls: ninguno; low (PC low profile: 900p con FSR, todo en bajo, 30 reales x2 AMD); ligero (gráficas de 8 GB: 30 reales x2 AMD, ligero + 40 reales x2 AMD, para monitores de más de 60 Hz, FSR Calidad, texturas y sombras medio);\n"
 	  << "; equilibrado (45 reales x2 AMD, texturas, distancia y sombras alto); ultra (RTX 5060-5070 Ti, RX 9070);\n"
@@ -2028,6 +2035,9 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// (11-13) Texture offload and GPU-only offload off on every PC: on 20 GiB or less they turned on by themselves,
 	// dropped textures' guest bytes from RAM while playing and gave black textures.
 	env.Default("KYTY_TEXTURE_OFFLOAD", "0");
+	// (paso 1, el usuario 17/12: "primero la memoria y luego las mallas") solo el vigia de RAM encendido; mallas, efectos,
+	// Reflex y camara instantanea apagados hasta probarlos uno a uno.
+	env.Default("KYTY_MEM_NATIVA", "1");
 	env.Default("KYTY_GPU_ONLY_OFFLOAD", "0");
 	// (11-13) PCs of 20 GB or less: the image upload ring (host-visible memory the driver charges to commit) 128 MiB
 	// instead of 256, set at creation; per-frame uploads are 6-30 MB. Nothing moved at runtime.
