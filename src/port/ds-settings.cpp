@@ -123,15 +123,15 @@ const Choice kCornerShadows[] = {{"0", "Normal"}, {"1", "Alta"}, {"2", "Máxima"
 const int    kCornerShadowCount = 3;
 const Choice kTextureSharpness[] = {{"0", "Texturas: normales"}, {"1", "Texturas: nitidas"}, {"2", "Texturas: extra nitidas"}};
 const int    kTextureSharpnessCount = 3;
-const Choice kAntiLagAmd[] = {{"amd2", "Anti-Lag 2 (AMD)"}, {"normal", "Anti-Lag"}, {"ultra", "Anti-Lag Ultra"}, {"ultra-warp", "Anti-Lag Ultra + Warp"}, {"no", "Anti-Lag: no"}};
-const int    kAntiLagAmdCount = 5; // (17/12) + Warp: la camara instantanea (KYTY_KBM_WARP) con la FG de AMD
-const Choice kAntiLagOther[] = {{"no", "Anti-Lag: no"}, {"normal", "Anti-Lag"}, {"ultra", "Anti-Lag Ultra"}, {"ultra-warp", "Anti-Lag Ultra + Warp"}};
-const int    kAntiLagOtherCount = 4;
+const Choice kAntiLagAmd[] = {{"amd2", "Anti-Lag 2 (AMD)"}, {"normal", "Anti-Lag"}, {"ultra", "Anti-Lag Ultra"}, {"no", "Anti-Lag: no"}};
+const int    kAntiLagAmdCount = 4; // (17/12) + Warp: la camara instantanea (KYTY_KBM_WARP) con la FG de AMD
+const Choice kAntiLagOther[] = {{"no", "Anti-Lag: no"}, {"normal", "Anti-Lag"}, {"ultra", "Anti-Lag Ultra"}};
+const int    kAntiLagOtherCount = 3;
 const Choice kAntiLagDlssg[] = {{"reflex", "Reflex (NVIDIA)"}, {"normal", "Anti-Lag"}, {"ultra", "Anti-Lag Ultra"}};
 const int    kAntiLagDlssgCount = 3;
 // (17/12) Modos Souls fijos (30x2/40x2/45x2): siempre Ultra, con o sin Warp.
-const Choice kAntiLagFijo[] = {{"ultra", "Anti-Lag Ultra"}, {"ultra-warp", "Anti-Lag Ultra + Warp"}};
-const int    kAntiLagFijoCount = 2;
+const Choice kAntiLagFijo[] = {{"ultra", "Anti-Lag Ultra"}};
+const int    kAntiLagFijoCount = 1; // (17/12) + Warp retirado: no leia raton/mando (giro 0) e imagen rara/parpadeos
 const Choice kReflexOwn[] = {{"off", "Reflex: Off"}, {"on", "Reflex: On"}, {"boost", "Reflex: Boost"}};
 const int    kReflexOwnCount = 3;
 const Choice kRtReflLevels[] = {{"0", "No"}, {"1", "Bajo"}, {"2", "Medio"}, {"3", "Alto"}, {"4", "Ultra"}, {"5", "Extremo"},
@@ -1527,7 +1527,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// the fixed Souls modes always ours in Ultra. With NVIDIA's frame generation, Reflex (default) or ours with Reflex off.
 	std::string al = s.antilag_mode.empty() || s.antilag_mode == "auto" ? (pc.amd ? "amd2" : "normal") : s.antilag_mode;
 	// (17/12, el usuario) "Anti-Lag Ultra + Warp": el Anti-Lag Ultra nuestro y la camara instantanea, solo con la FG de AMD.
-	const bool warp_al = al == "ultra-warp" && amd_fg;
+	const bool warp_al = false; // (17/12) warp retirado
 	if (al == "ultra-warp") al = "ultra";
 	if (fixed_fg && !warp_al) al = "ultra";
 	if (fixed_fg && warp_al) al = "ultra";
@@ -2509,7 +2509,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	if (s.kbm && s.kbm_sens_y > 0 && s.kbm_sens_y != 1.0f) env.Set("KYTY_CAM1_SENS_Y", Num(s.kbm_sens_y));
 	// (10-28) The launcher's: Camara instantanea, Calibrar camara (once) and the mouse's camera speed (a game convar).
 	// (fork-weave-warp) Con mando tambien: ya no depende de teclado y raton.
-	env.Set("KYTY_KBM_WARP", (s.antilag_mode == "ultra-warp") ? "1" : ""); // (17/12) solo por "Anti-Lag Ultra + Warp" (FG AMD); la fila suelta se quito
+	env.Set("KYTY_KBM_WARP", ""); // (17/12) warp retirado hasta arreglarlo // (17/12) solo por "Anti-Lag Ultra + Warp" (FG AMD); la fila suelta se quito
 	env.Set("KYTY_KBM_CALIBRATE", s.kbm_calibrate ? "1" : "");
 	if (s.kbm_calibrate) env.Set("KYTY_KBM", "1");
 	// (step5) The mouse no longer changes the pad: cp11_Setting_CameraSpeed overrode the game's own camera speed option
