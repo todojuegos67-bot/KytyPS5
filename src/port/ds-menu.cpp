@@ -3834,9 +3834,13 @@ void Draw(float width, float height) {
 					if (fg.rfind("amd", 0) == 0) {
 						std::string al = s.antilag_mode == "auto" || s.antilag_mode.empty() ? (g_rt.pc.amd ? "amd2" : "normal") : s.antilag_mode;
 						std::string ultra = "ultra";
+						if (fixed) ultra = s.antilag_mode == "ultra-warp" ? "ultra-warp" : "ultra";
+						if (fixed && ChoiceRow("Anti-Lag", true, kAntiLagFijo, kAntiLagFijoCount, ultra,
+						                       "Modos Souls fijos: Anti-Lag Ultra siempre. + Warp: la cámara responde a los FPS que ves (ratón y mando). Reiniciar."))
+							s.antilag_mode = ultra;
 						ImGui::BeginDisabled(fixed);
-						if (ChoiceRow("Anti-Lag", true, g_rt.pc.amd ? kAntiLagAmd : kAntiLagOther, g_rt.pc.amd ? kAntiLagAmdCount : kAntiLagOtherCount,
-						              fixed ? ultra : al,
+						if (!fixed && ChoiceRow("Anti-Lag", true, g_rt.pc.amd ? kAntiLagAmd : kAntiLagOther, g_rt.pc.amd ? kAntiLagAmdCount : kAntiLagOtherCount,
+						              al,
 						              "Con la frame generation de AMD. Anti-Lag 2 (AMD): el de serie de las gráficas AMD. Anti-Lag: el nuestro, como mucho 2 frames en cola antes de leer el mando. Ultra: 1 (aun menos retraso). En los modos Souls ligero, equilibrado y low profile va siempre el nuestro en Ultra."))
 							s.antilag_mode = al;
 						ImGui::EndDisabled();
@@ -5291,8 +5295,12 @@ void LauncherFrameGen(Settings& s) {
 	     fixed ? "Con este Modo Souls la frame generation es fija: AMD x2." : "AMD: todas las gráficas (también con reescalado DLSS). DLSS: NVIDIA RTX 40/50. FPS desbloqueados siempre.",
 	     12, 396, true);
 	if (fixed) {
-		LChoice("Anti-Lag", g_rt.pc.amd ? kAntiLagAmd : kAntiLagOther, g_rt.pc.amd ? kAntiLagAmdCount : kAntiLagOtherCount, ultra,
-		        "En los modos Souls ligero, equilibrado y low profile va siempre el nuestro en Ultra.", 146, 260);
+		ImGui::EndDisabled();
+		ultra = s.antilag_mode == "ultra-warp" ? "ultra-warp" : "ultra";
+		if (LChoice("Anti-Lag", kAntiLagFijo, kAntiLagFijoCount, ultra,
+		            "Modos Souls fijos: Anti-Lag Ultra siempre. + Warp: la cámara responde a los FPS que ves (ratón y mando).", 146, 260))
+			s.antilag_mode = ultra;
+		ImGui::BeginDisabled(fixed);
 	} else if (s.framegen.rfind("dlss", 0) == 0) {
 		LChoice("Anti-Lag", kAntiLagDlssg, kAntiLagDlssgCount, s.antilag_dlssg,
 		        "Con la frame generation de NVIDIA (DLSS-G). Reflex: el de NVIDIA (recomendado). Anti-Lag / Ultra: el nuestro con Reflex apagado, para comparar cual va mejor.",

@@ -81,6 +81,8 @@ extern const Choice  kAntiLagOther[]; // the AMD frame generation's, on NVIDIA /
 extern const int     kAntiLagOtherCount;
 extern const Choice  kAntiLagDlssg[]; // NVIDIA frame generation's
 extern const Choice  kReflexOwn[];    // (kytyps5) NVIDIA without DLSS-G: Reflex Off / On / Boost
+extern const Choice  kAntiLagFijo[]; // (17/12) modos Souls fijos: Ultra / Ultra + Warp
+extern const int     kAntiLagFijoCount;
 extern const int     kReflexOwnCount;
 extern const int     kAntiLagDlssgCount;
 // (10-28, ds-torch-1028's launcher) The screen-space RT set (c3e58bd5) and the new passes: their rows' levels.

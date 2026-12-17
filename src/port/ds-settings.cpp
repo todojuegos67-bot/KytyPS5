@@ -129,6 +129,9 @@ const Choice kAntiLagOther[] = {{"no", "Anti-Lag: no"}, {"normal", "Anti-Lag"}, 
 const int    kAntiLagOtherCount = 4;
 const Choice kAntiLagDlssg[] = {{"reflex", "Reflex (NVIDIA)"}, {"normal", "Anti-Lag"}, {"ultra", "Anti-Lag Ultra"}};
 const int    kAntiLagDlssgCount = 3;
+// (17/12) Modos Souls fijos (30x2/40x2/45x2): siempre Ultra, con o sin Warp.
+const Choice kAntiLagFijo[] = {{"ultra", "Anti-Lag Ultra"}, {"ultra-warp", "Anti-Lag Ultra + Warp"}};
+const int    kAntiLagFijoCount = 2;
 const Choice kReflexOwn[] = {{"off", "Reflex: Off"}, {"on", "Reflex: On"}, {"boost", "Reflex: Boost"}};
 const int    kReflexOwnCount = 3;
 const Choice kRtReflLevels[] = {{"0", "No"}, {"1", "Bajo"}, {"2", "Medio"}, {"3", "Alto"}, {"4", "Ultra"}, {"5", "Extremo"},
