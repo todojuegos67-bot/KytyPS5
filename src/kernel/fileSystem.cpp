@@ -17,6 +17,7 @@
 #include "loader/demonsSoulsSkipIntro.h"
 #include "loader/demonsSoulsWarp.h"
 #include "loader/gameArgs.h"
+#include "local/menu-nativo-ui.h" // (menu-nativo-ui) Traído de todojuegos67-bot/kytyps5 (GPL-2)
 #include "local/rando-msb.h"     // Traído de todojuegos67-bot/kytyps5 (GPL-2)
 #include "local/pvp-bots.h"
 #include "local/niebla-multi.h"
@@ -588,6 +589,8 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 					open_name = std::move(args);
 				} else if (auto icon = ButtonIcons::RedirectRead(file->real_name); !icon.empty()) { // (iconos-xbox) Traído de todojuegos67-bot/kytyps5 (GPL-2)
 					open_name = std::move(icon);
+				} else if (auto ui = MenuNativoUi::RedirectRead(file->real_name); !ui.empty()) { // (menu-nativo-ui) Traído de todojuegos67-bot/kytyps5 (GPL-2)
+					open_name = std::move(ui);
 				}
 			}
 			result = file->f.Open(open_name, rw_mode);
@@ -1094,6 +1097,7 @@ int KYTY_SYSV_ABI KernelStat(const char* path, FileStat* sb) {
 		// Debug warp and game console variables: a read gets a copy of another size (KernelOpen).
 		auto redirected = Loader::DemonsSoulsWarp::RedirectedSize(real_file_name);
 		if (!redirected) redirected = Loader::GameArgs::RedirectedSize(real_file_name);
+		if (!redirected) redirected = MenuNativoUi::RedirectedSize(real_file_name); // (menu-nativo-ui)
 		stat.st_size = static_cast<int64_t>(redirected ? *redirected : info->size);
 		stat.st_blksize = 512;
 		stat.st_blocks  = (stat.st_size + 511) / 512;

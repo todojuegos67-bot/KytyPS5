@@ -33,6 +33,7 @@
 #include <memory>
 #include <mutex>
 #include <string_view>
+#include "menu-nativo-ui.h" // (menu-nativo-ui)
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -274,6 +275,7 @@ static int ResolveOnePath(const char* guest_path, uint32_t* id, uint64_t* size) 
 			info.file_size = 0x10000;
 		} else {
 			info.file_size = found_info->size;
+			if (const auto ui = MenuNativoUi::RedirectedSize(real_path)) info.file_size = *ui; // (menu-nativo-ui)
 		}
 
 		bool log_missing = false;
@@ -1611,6 +1613,11 @@ static int ReadHostFileToGuest(const std::string& host_path, uint64_t file_offse
 			if (r == OK && bytes_read != nullptr) ButtonIcons::NoteRead(real, file_offset, destination, *bytes_read);
 			return r;
 		}
+	}
+	// (menu-nativo-ui) the Options page and its texts from the port's copies. Traído de todojuegos67-bot/kytyps5 (GPL-2)
+	if (MenuNativoUi::g_on.load(std::memory_order_relaxed)) {
+		if (const auto ui = MenuNativoUi::RedirectRead(Common::PathFromUtf8(host_path)); !ui.empty())
+			return ReadHostFileToGuestRaw(Common::PathToString(ui), file_offset, destination, size, bytes_read);
 	}
 	const int result = ReadHostFileToGuestRaw(host_path, file_offset, destination, size, bytes_read);
 	if (result == OK && bytes_read != nullptr && *bytes_read > 0 && MandoXbox::Wants(host_path)) {
