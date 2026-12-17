@@ -1,0 +1,77 @@
+#ifndef EMULATOR_SRC_GRAPHICS_GUEST_GPU_WEAVETURN_H_
+#define EMULATOR_SRC_GRAPHICS_GUEST_GPU_WEAVETURN_H_
+// wolv-weave-b (2g, 2h, 2j): el lector del weave y el empalme en el hilo GPU (weaveTurn.cpp).
+// Copiado/adaptado de DevList1454/KytyPS5 (weave-base 7bc1a47b2, GPL-2): scout.cpp (el lector Kyty.WeaveRead) y
+// weave-turn.inc (la apertura y el empalme), reducidos a lo que Wolverine tiene: sin speculation, sin cadenas de
+// strands; una parcela se empalma entera o la hace el hilo GPU.
+//
+// Lector (2g): copia cada envio grafico de la cola 0 (por la vista de respaldo con lectura vigilada del PageManager,
+// o la copia de KYTY_COPY_SUBMISSIONS), lleva su propio procesador de comandos con los manejadores de registros, y corta
+// parcelas de draws directos seguidos (de ShortestParcel a KYTY_WEAVE_CALLS draws) entre dispatches, barreras y
+// cualquier paquete que el worker no toma. Se pone en paso con el hilo GPU (su estado al empezar un envio) al empezar,
+// tras un hueco o un reinicio y cuando el hilo GPU vio registros distintos.
+//
+// Empalme (2h), en el hilo GPU y en orden, en el primer draw de la parcela: comandos iguales, SameDrawState y los
+// registros, WeaveProgramReadsStill, cada bufer (GetBufferIfLive, RegisteredSince y la misma busqueda sin crear),
+// cada imagen (StillResolved o RefreshAtCommit), y WeavePayImageDebts; entonces reproduce lo grabado (SpliceChunks:
+// mueve SpliceSerial), pone used_tick, toca buferes e imagenes, y cada draw de la parcela solo paga CompleteDraw y la
+// cuenta de oclusion. Si algo no coincide, la parcela se suelta y el hilo GPU hace sus draws como siempre.
+//
+// Log (2j): [weave] cada 5 s y [fps-juego].
+//
+// Solo con KYTY_WEAVE=1 (apagado-identico.sh): sin el weave nadie llama a nada de esto.
+
+#include "common/slotVector.h"
+
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <vector>
+
+namespace Libs::Graphics {
+
+class CommandProcessor;
+class RenderContext;
+
+// Un bufer que tomo un draw del worker: la busqueda (ObtainBuffer de lectura, o FindBuffer: `lookup_only`), su
+// respuesta (id, bufer, desplazamiento) para repetirla en el empalme.
+struct WeaveBufferUse {
+	Common::SlotId id;
+	uint64_t       vaddr = 0, size = 0, offset = 0;
+	const void*    buffer      = nullptr;
+	bool           lookup_only = false;
+};
+struct WeaveBufferUses {
+	std::vector<WeaveBufferUse> list;
+};
+
+namespace WeaveTurn {
+
+// --- Worker ---
+// La lista del hilo mientras traduce una parcela (null: ninguna; una busqueda sin lista corta el draw).
+void BeginBufferUses(WeaveBufferUses* uses) noexcept;
+void NoteBufferUse(const WeaveBufferUse& use);
+
+// --- GuestGpu::Enqueue (con el candado de la cola) ---
+// Un envio grafico de la cola 0: su numero (1, 2, ...) y, si el weave corre, se le da al lector. `reset`: hubo un
+// punto de suspension (reinicio del procesador) desde el envio anterior.
+[[nodiscard]] uint64_t Feed(std::span<const uint32_t> commands, std::shared_ptr<const std::vector<uint32_t>> owned,
+                            bool constant, bool reset);
+
+// --- Hilo GPU ---
+// Primer trozo del envio `sequence` de la cola 0, tras BufferInit: arranca el weave la primera vez, da su estado al
+// lector si lo espera, y el log cada 5 s.
+void AtSubmission(RenderContext& renderer, CommandProcessor& cp, uint64_t sequence, const uint32_t* commands);
+// Cada paquete del procesador de la cola 0 (ProcessPm4), antes de su manejador: abre y empalma la parcela que empieza
+// aqui. `base`: el bufer que se recorre, `depth`: la pila de buferes (1: el del envio).
+void AtPacket(CommandProcessor& cp, const uint32_t* base, size_t depth, const uint32_t* packet);
+// Los draws (DrawIndex, DrawIndexAuto): true si el paquete es de una parcela empalmada (su llamador solo paga la cuenta
+// de oclusion y CompleteDraw).
+[[nodiscard]] bool SplicedDraw() noexcept;
+// Hilo GPU al parar: el lector y los workers parados, sus traductores liberados.
+void Shutdown();
+
+} // namespace WeaveTurn
+} // namespace Libs::Graphics
+
+#endif // EMULATOR_SRC_GRAPHICS_GUEST_GPU_WEAVETURN_H_

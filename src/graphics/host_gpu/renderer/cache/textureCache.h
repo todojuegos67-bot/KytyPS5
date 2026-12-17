@@ -309,6 +309,8 @@ private:
 	[[nodiscard]] ImageId     InsertImage(const ImageInfo& info);
 	[[nodiscard]] ImageId     GetNullImage(const ImageDesc& desc);
 
+public:
+	// (wolv-weave-b 2h: publico, lo llama el empalme de weaveTurn.cpp; hasta 2g nadie lo llamaba)
 	// ---- wolv-weave-b pieza (d) (KYTY_WEAVE): epocas y registro de imagenes. Adaptado de DevList1454/KytyPS5
 	// (weave-base 7bc1a47b2, TextureCache: ResolutionEpoch, EraseEpoch, StillResolved, StillResolvedExact,
 	// RegistrationLogReaches, OverlapStampsCover, StillResolvedStamped, RefreshAtCommit, RefreshPending, LiveImageId,
@@ -349,6 +351,8 @@ private:
 	}
 	// A weave translation's use of the image, when it is committed.
 	void TouchSpeculated(ImageId id, uint64_t serial);
+
+private:
 	void                      RegisterImage(ImageId id);
 	void                      UnregisterImage(ImageId id);
 	void                      DeleteImage(ImageId id);

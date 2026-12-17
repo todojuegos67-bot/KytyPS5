@@ -1,4 +1,5 @@
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/guest_gpu/weaveTurn.h"
 #include "local/weave.h" // wolv-weave-b (2f): los draws de un worker del weave (OffGpuThread)
 #include "graphics/host_gpu/renderer/barrierSkip.h"
 #include "graphics/host_gpu/renderer/drawPipe.h"
@@ -1495,6 +1496,17 @@ void GuestGpu::Enqueue(Submission submission) {
 			recent.pop_front();
 		}
 	}
+	// wolv-weave-b (2g): los envios graficos de la cola 0, en orden, al lector del weave.
+	if (Weave::Enabled()) [[unlikely]] {
+		static bool weave_reset = true; // (un punto de suspension reinicia el procesador: el lector se pone en paso)
+		if (submission.queue_id == 0 && submission.type == SubmissionType::Graphics) {
+			submission.weave_seq = WeaveTurn::Feed(submission.commands, submission.owned_words,
+			                                       !submission.constant_commands.empty(), weave_reset);
+			weave_reset          = false;
+		} else if (submission.queue_id == 0 && submission.type == SubmissionType::SuspendPoint) {
+			weave_reset = true;
+		}
+	}
 	const auto role = RoleOf(submission.queue_id);
 	if (LibKernel::GuestWait::Enabled()) [[unlikely]] {
 		namespace GW = LibKernel::GuestWait;
@@ -2205,6 +2217,7 @@ void GuestGpu::ThreadRunRole(GuestGpu* gpu, uint32_t role) {
 			if (role == 0) {
 				RendererScope renderer_scope(gpu->m_renderer);
 				gpu->m_gfx_cp->BufferWait();
+				if (Weave::Enabled()) WeaveTurn::Shutdown(); // wolv-weave-b (2g): el lector y los workers parados
 			}
 			g_gpu_state  = nullptr;
 			g_gpu_thread = false;
@@ -2459,6 +2472,9 @@ bool GuestGpu::Process(Submission& submission) {
 		}
 
 		cp.BufferInit();
+		// wolv-weave-b (2g/2h): arranca el weave la primera vez y da al lector el estado de este envio si lo espera.
+		if (first_slice && submission.weave_seq != 0) [[unlikely]]
+			WeaveTurn::AtSubmission(m_renderer, cp, submission.weave_seq, submission.commands.data());
 	}
 	bool complete = true;
 
@@ -2875,6 +2891,10 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			DrawPipe::SetDrawPacket(draw_packet);
 		}
 
+		// wolv-weave-b (2h): la parcela que empieza en este paquete, abierta y empalmada (o soltada).
+		if (Weave::Active() && m_interrupt_event_id == 0) [[unlikely]]
+			WeaveTurn::AtPacket(*this, cursor.commands.data(), execution.m_buffer_stack.size(), packet);
+
 		auto handler = g_cp_op_func[opcode];
 		// KYTY_PM4_TRACE="seconds:count": after `seconds`, log `count` compute-queue packets.
 		{
@@ -3254,6 +3274,12 @@ void CommandProcessor::DrawIndex(DrawIndexArgs args) {
 		ImgRef::Target("draw-z", ps.ps_regs.data_addr, depth.z_write_base_addr, frame);
 		ImgRef::Target("draw-stencil", ps.ps_regs.data_addr, depth.stencil_write_base_addr, frame);
 		ImgRef::Target("draw-htile", ps.ps_regs.data_addr, depth.htile_data_base_addr, frame);
+	}
+	// wolv-weave-b (2h): un draw de una parcela empalmada ya esta grabado: solo la cuenta de oclusion y CompleteDraw.
+	if (Weave::Active() && WeaveTurn::SplicedDraw()) [[unlikely]] {
+		Occlusion::NoteGuestDraw();
+		CompleteDraw();
+		return;
 	}
 	if (DrawPipe::DrawPacket() && PipeDraw(DrawPipe::Kind::DrawIndex, &args, nullptr)) {
 		return;
@@ -4757,6 +4783,11 @@ void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
 		ImgRef::Target("draw-z", ps.ps_regs.data_addr, depth.z_write_base_addr, frame);
 		ImgRef::Target("draw-stencil", ps.ps_regs.data_addr, depth.stencil_write_base_addr, frame);
 		ImgRef::Target("draw-htile", ps.ps_regs.data_addr, depth.htile_data_base_addr, frame);
+	}
+	if (Weave::Active() && WeaveTurn::SplicedDraw()) [[unlikely]] { // wolv-weave-b (2h): ver DrawIndex
+		Occlusion::NoteGuestDraw();
+		CompleteDraw();
+		return;
 	}
 	if (DrawPipe::DrawPacket() && args.gpu_args_address == 0 &&
 	    PipeDraw(DrawPipe::Kind::DrawAuto, nullptr, &args)) {

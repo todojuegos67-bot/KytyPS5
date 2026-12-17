@@ -23,6 +23,7 @@ struct CommandProcessorState;
 }
 namespace Libs::Graphics {
 struct WeaveDebtList;
+struct WeaveBufferUses;
 } // namespace Libs::Graphics
 namespace Libs::Graphics::WeaveProgram {
 class ReadLog;
@@ -239,6 +240,10 @@ struct Result {
 	std::shared_ptr<Libs::Graphics::WeaveDebtList> debts;
 	uint64_t                                       used_tick = 0;
 	uint32_t                                       worker    = 0;
+	// wolv-weave-b (2h): los buferes que sus draws tomaron (weaveTurn.h; el empalme los busca otra vez) y las epocas de
+	// registro de buferes e imagenes cuando el worker empezo (RegisteredSince, StillResolved).
+	std::shared_ptr<Libs::Graphics::WeaveBufferUses> buffer_uses;
+	uint64_t                                         buffer_epoch = 0, image_epoch = 0;
 };
 
 // A parcel's slot. Free, then the reader's (Filling) until published (Cut); a worker takes it (Taken) and finishes it

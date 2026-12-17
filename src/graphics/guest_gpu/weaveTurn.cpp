@@ -1,0 +1,594 @@
+// wolv-weave-b (2g, 2h, 2j): weaveTurn.h. Copiado/adaptado de DevList1454/KytyPS5 (weave-base 7bc1a47b2, GPL-2):
+// scout.cpp (el lector) y weave-turn.inc (la apertura y el empalme), sobre lo que Wolverine ya tiene del weave (piezas
+// a-f, 2a-2f-b). Se compila con excepciones (CMakeLists.txt): el lector coge Weave::Refused de los manejadores.
+
+#include "graphics/guest_gpu/weaveTurn.h"
+
+#include "common/assert.h"
+#include "graphics/guest_gpu/command_processor/commandProcessor.h"
+#include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
+#include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/guest_gpu/pm4.h"
+#include "graphics/host_gpu/pageManager.h"
+#include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/pipeline/weaveProgramLookup.h"
+#include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/weaveImageDebts.h"
+#include "kernel/memory.h"
+#include "local/vulkan-recording.h"
+#include "local/weave-cut.h"
+#include "local/weave-debts.h"
+#include "local/weave-draw.h"
+#include "local/weave-parcel.h"
+#include "local/weave-walk.h"
+#include "local/weave.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+#if defined(_M_X64) || defined(__x86_64__)
+#include <immintrin.h>
+#endif
+
+namespace Libs::Graphics::WeaveTurn {
+
+namespace {
+
+namespace Walk = Weave::Walk;
+static_assert(Weave::Cut::OpClearState == Pm4::IT_CLEAR_STATE && Weave::Cut::RContextState == Pm4::R_CONTEXT_STATE && Weave::Cut::OpContextControl == Pm4::IT_CONTEXT_CONTROL &&
+              Weave::Cut::OpIndirectBufferConst == Pm4::IT_INDIRECT_BUFFER_CNST &&
+              Weave::Cut::OpIndirectBuffer == Pm4::IT_INDIRECT_BUFFER &&
+              Weave::Cut::OpSetShRegIndirect == Pm4::IT_SET_SH_REG_INDIRECT &&
+              Weave::Cut::OpSetUconfigRegIndirect == Pm4::IT_SET_UCONFIG_REG_INDIRECT &&
+              Weave::Cut::OpSetContextRegIndirect == Pm4::IT_SET_CONTEXT_REG_INDIRECT);
+
+// --- Worker ---
+thread_local WeaveBufferUses* t_buffer_uses = nullptr;
+
+// --- El lector y el hilo GPU: estado compartido ---
+RenderContext*                    g_renderer = nullptr; // (puesto antes de arrancar los hilos)
+std::unique_ptr<CommandProcessor> g_reader_cp;          // el procesador del lector (hecho en el hilo GPU)
+
+// En paso: el lector pide (want) el estado del hilo GPU al empezar el envio `want`; el hilo GPU, al empezar cada envio,
+// lo da si se lo piden y apunta que paso por el (done). Un envio que el hilo GPU empezo antes de que el lector lo pidiera
+// se salta (el lector lo pide otra vez en el siguiente).
+std::atomic<uint64_t>                                g_post_want {0};
+std::atomic<uint64_t>                                g_post_done {0};
+std::mutex                                           g_post_mutex;
+uint64_t                                             g_post_seq = 0;
+std::shared_ptr<const CommandProcessorState>         g_post_state;
+// El hilo GPU vio registros distintos al abrir una parcela: el lector se pone en paso en su siguiente envio.
+std::atomic<bool> g_out_of_step {true};
+
+// Contadores del lector (su hilo los suma, el hilo GPU los lee cada 5 s).
+struct ReaderCounters {
+	std::atomic<uint64_t> submissions {0}, draws {0}, parcel_draws {0}, short_runs {0}, syncs {0}, sync_missed {0},
+	    unreadable {0}, lost_step {0};
+};
+ReaderCounters g_reader;
+
+// --- Enqueue (candado de la cola) ---
+uint64_t g_feed_seq = 0;
+
+// --- Hilo GPU ---
+bool            g_tried = false, g_started = false;
+uint64_t        g_cur_seq  = 0;
+const uint32_t* g_cur_base = nullptr;
+uint64_t        g_next_serial = 0;
+Weave::Cut::Spliced g_splice;
+bool   g_in_splice = false; // el paquete actual es de una parcela empalmada (solo el hilo GPU lo escribe y lo lee)
+
+// [weave] (hilo GPU).
+struct Reason {
+	const char* what   = nullptr;
+	const char* detail = nullptr;
+	uint64_t    count  = 0;
+};
+struct Stats {
+	uint64_t            published_seen = 0;
+	uint64_t            opened = 0, accepted = 0, distrusted = 0, late = 0;
+	uint64_t            draws_accepted = 0, miscounts = 0;
+	std::vector<Reason> reasons;
+	std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+};
+Stats g_stats;
+
+void Count(const char* what, const char* detail) {
+	if (what == nullptr) what = "?";
+	for (auto& reason: g_stats.reasons)
+		if ((reason.what == what || std::strcmp(reason.what, what) == 0) &&
+		    (reason.detail == detail || (reason.detail != nullptr && detail != nullptr && std::strcmp(reason.detail, detail) == 0))) {
+			reason.count++;
+			return;
+		}
+	g_stats.reasons.push_back({what, detail, 1});
+}
+
+void SpinPause() {
+#if defined(_M_X64) || defined(__x86_64__)
+	_mm_pause();
+#endif
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// El lector (2g), hilo Kyty.WeaveRead.
+// ------------------------------------------------------------------------------------------------------------------
+
+// Un manejador de registros del hilo GPU en el procesador del lector; false si no pudo (rechazo o sitio desconfiado):
+// el estado del lector ya no es seguro.
+bool RunRegister(CommandProcessor& cp, const uint32_t* p, uint64_t left, uint32_t total, uint32_t& taken) {
+	const uint32_t header = p[0];
+	try {
+		taken = g_cp_op_func[Walk::Opcode(header)](cp, header & ~1u, p + 1, static_cast<uint32_t>(left), total) + 1;
+	} catch (const Weave::Refused&) {
+		(void)Weave::TakeDistrust();
+		return false;
+	}
+	return Weave::TakeDistrust() == nullptr && taken != 0 && taken <= left;
+}
+
+// Los dwords del envio: la copia de KYTY_COPY_SUBMISSIONS tal cual, o los del juego copiados por la vista de respaldo
+// dentro de una lectura vigilada (null: no se pueden leer ahora).
+std::shared_ptr<const std::vector<uint32_t>> ReadCommands(const Weave::Feed& feed) {
+	if (feed.owned != nullptr) return feed.owned;
+	const auto vaddr = reinterpret_cast<uint64_t>(feed.commands);
+	const auto bytes = uint64_t {feed.dwords} * sizeof(uint32_t);
+	if (vaddr == 0 || bytes == 0) return nullptr;
+	const auto& pages = g_renderer->GetPageManager();
+	uint64_t    stamp = 0;
+	if (!pages.BeginWatchedRead(vaddr, bytes, &stamp)) return nullptr;
+	auto copy = std::make_shared<std::vector<uint32_t>>(feed.dwords);
+	// (Un solo mapeo: en su sitio; si no, por trozos de mapeo.)
+	if (const uint8_t* backing = Libs::LibKernel::Memory::TryGetBackingPointer(vaddr, bytes); backing != nullptr)
+		std::memcpy(copy->data(), backing, bytes);
+	else if (!Libs::LibKernel::Memory::TryReadBacking(vaddr, copy->data(), bytes))
+		return nullptr;
+	if (!pages.EndWatchedRead(vaddr, bytes, stamp)) return nullptr;
+	return copy;
+}
+
+// Ponerse en paso: el estado del hilo GPU al empezar el envio `sequence`. False: el hilo GPU ya lo habia empezado (o
+// el weave para): ese envio se salta.
+bool Sync(CommandProcessor& cp, uint64_t sequence) {
+	g_post_want.store(sequence, std::memory_order_seq_cst);
+	for (;;) {
+		if (Weave::Stopping() || !Weave::Active()) {
+			g_post_want.store(0, std::memory_order_seq_cst);
+			return false;
+		}
+		const auto seen = Weave::ReaderWakes();
+		if (g_post_done.load(std::memory_order_seq_cst) >= sequence) break;
+		Weave::WaitReader(seen);
+	}
+	g_post_want.store(0, std::memory_order_seq_cst);
+	std::shared_ptr<const CommandProcessorState> state;
+	{
+		std::lock_guard lock(g_post_mutex);
+		if (g_post_seq == sequence) state = g_post_state;
+	}
+	if (state == nullptr) {
+		g_reader.sync_missed.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	cp.CopyStateFrom(*state);
+	g_reader.syncs.fetch_add(1, std::memory_order_relaxed);
+	return true;
+}
+
+// Un envio leido y cortado en parcelas (Weave::Cut::Run). False: el estado del lector deja de valer (hay que volver a
+// ponerse en paso).
+bool ReadSubmission(CommandProcessor& cp, const Weave::Feed& feed) {
+	const auto copy = ReadCommands(feed);
+	if (copy == nullptr) {
+		g_reader.unreadable.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	g_reader.submissions.fetch_add(1, std::memory_order_relaxed);
+	struct Ops {
+		CommandProcessor&                                   cp;
+		const Weave::Feed&                                  feed;
+		const std::shared_ptr<const std::vector<uint32_t>>& copy;
+		Weave::Parcel*                                      parcel = nullptr;
+
+		[[nodiscard]] static bool Stopping() noexcept { return Weave::Stopping(); }
+		bool Register(const uint32_t* p, uint64_t left, uint32_t& taken) {
+			return RunRegister(cp, p, left, static_cast<uint32_t>(copy->size()), taken);
+		}
+		void Marker(uint32_t id) {
+			// (CpOpMarker para los ids que Classify deja: 0 nada, 0x4 Vsharp, 0xd Region; como el worker.)
+			if (id == 0x4) cp.SetUserDataMarker(HW::UserSgprType::Vsharp);
+			if (id == 0xd) cp.SetUserDataMarker(HW::UserSgprType::Region);
+		}
+		// CLEAR_STATE y el NOP de estado de contexto: lo que hacen CpOpClearState y CpOpContextState.
+		bool StateOnly(const uint32_t* p, uint32_t dwords) {
+			if ((p[0] & 1u) != 0) return false; // (con predicado: lo decide el hilo GPU)
+			const uint32_t op = Walk::Opcode(p[0]);
+			if (op == Weave::Cut::OpClearState) {
+				cp.ApplyContextStateOperation(ContextStateOperation::Clear);
+				return true;
+			}
+			if (op == Walk::OpNop && ((p[0] >> 2u) & 0x3fu) == Weave::Cut::RContextState && (dwords == 3 || dwords == 5) &&
+			    p[1] <= static_cast<uint32_t>(ContextStateOperation::PushClear)) {
+				cp.ApplyContextStateOperation(static_cast<ContextStateOperation>(p[1]));
+				return true;
+			}
+			return false;
+		}
+		bool Draw(uint32_t at) {
+			g_reader.draws.fetch_add(1, std::memory_order_relaxed);
+			if (parcel != nullptr) return true;
+			parcel = Weave::BeginParcel();
+			if (parcel == nullptr) return false; // (parado o en pausa)
+			auto state = std::make_shared<CommandProcessorState>();
+			cp.SaveStateTo(*state);
+			parcel->sequence = feed.sequence;
+			parcel->guest    = feed.commands;
+			parcel->first    = feed.commands + at;
+			parcel->commands = copy;
+			parcel->cp_state = std::move(state);
+			return true;
+		}
+		void Close(uint32_t at, uint32_t draws) {
+			if (parcel == nullptr) return;
+			parcel->end   = feed.commands + at;
+			parcel->draws = draws;
+			if (draws >= Weave::ShortestParcel) {
+				g_reader.parcel_draws.fetch_add(draws, std::memory_order_relaxed);
+				Weave::PublishParcel(*parcel);
+			} else {
+				g_reader.short_runs.fetch_add(1, std::memory_order_relaxed);
+				Weave::AbandonParcel(*parcel);
+			}
+			parcel = nullptr;
+		}
+	} ops {cp, feed, copy};
+	return Weave::Cut::Run(copy->data(), static_cast<uint32_t>(copy->size()),
+	                       kyty_local_weave_calls.load(std::memory_order_relaxed), ops);
+}
+
+// Bodies::read: hasta que el weave para.
+void ReaderBody() {
+	auto&    cp       = *g_reader_cp;
+	bool     in_step  = false;
+	uint64_t last_seq = 0;
+	for (;;) {
+		if (Weave::Stopping()) return;
+		const auto     seen = Weave::ReaderWakes();
+		Weave::Feed    feed;
+		if (!Weave::PeekFeed(feed)) {
+			Weave::WaitReader(seen);
+			continue;
+		}
+		Weave::TakeFeed();
+		// Un hueco (un envio que no llego), un reinicio del procesador o registros distintos vistos por el hilo GPU.
+		if (feed.sequence != last_seq + 1 || feed.reset || g_out_of_step.exchange(false, std::memory_order_acq_rel))
+			in_step = false;
+		last_seq = feed.sequence;
+		if (!in_step) in_step = Sync(cp, feed.sequence);
+		if (!in_step) continue;
+		in_step = ReadSubmission(cp, feed);
+		if (!in_step) g_reader.lost_step.fetch_add(1, std::memory_order_relaxed);
+	}
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// El empalme (2h), hilo GPU.
+// ------------------------------------------------------------------------------------------------------------------
+
+void Reject(Weave::Parcel& parcel, const char* what, const char* detail = nullptr) {
+	g_stats.distrusted++;
+	Count(what, detail);
+	Weave::PassParcel(parcel);
+}
+
+void CloseSplice() {
+	if (g_splice.active && g_splice.seen != g_splice.expected) {
+		g_stats.miscounts++;
+		Count("descuadre-de-draws", nullptr);
+	}
+	g_splice    = {};
+	g_in_splice = false;
+}
+
+// Los buferes de la parcela: vivos, y la misma busqueda sin crear da hoy el mismo bufer y desplazamiento sin nada que
+// subir. Null si todo coincide.
+const char* CheckBuffers(BufferCache& cache, const Weave::Result& result, const char*& detail,
+                         std::vector<WeaveBufferUse>& unique) {
+	unique.clear();
+	if (result.buffer_uses != nullptr) unique = result.buffer_uses->list;
+	std::sort(unique.begin(), unique.end(), [](const WeaveBufferUse& a, const WeaveBufferUse& b) {
+		return std::tie(a.vaddr, a.size, a.lookup_only, a.id) < std::tie(b.vaddr, b.size, b.lookup_only, b.id);
+	});
+	unique.erase(std::unique(unique.begin(), unique.end(),
+	                         [](const WeaveBufferUse& a, const WeaveBufferUse& b) {
+		                         return a.vaddr == b.vaddr && a.size == b.size && a.lookup_only == b.lookup_only &&
+		                                a.id == b.id;
+	                         }),
+	             unique.end());
+	for (const auto& use: unique) {
+		if (cache.GetBufferIfLive(use.id) == nullptr) return "bufer-muerto";
+		const bool registered = cache.RegisteredSince(use.vaddr, use.size, result.buffer_epoch);
+		if (use.lookup_only) {
+			if (registered && cache.RegisteredBuffer(use.vaddr, use.size) != use.id) return "bufer-registrado";
+			continue;
+		}
+		BufferCache::WeaveBufferMiss miss = BufferCache::WeaveBufferMiss::None;
+		BufferId                     id {};
+		const auto found = cache.ObtainBufferNoCreate(use.vaddr, use.size, false, false, use.id, miss, &id);
+		if (miss != BufferCache::WeaveBufferMiss::None) {
+			detail = BufferCache::WeaveBufferMissName(miss);
+			return "bufer-al-empalmar";
+		}
+		if (found.first != use.buffer || found.second != use.offset || id != use.id)
+			return registered ? "bufer-registrado" : "bufer-cambiado";
+	}
+	return nullptr;
+}
+
+// Las imagenes que buscaron sus draws (texturas y objetivos): ninguna registrada encima desde que empezo el worker
+// (StillResolved), y al dia (RefreshAtCommit). Null si todo coincide; `images`: cada una una vez.
+const char* CheckImages(TextureCache& cache, const Weave::Result& result, std::vector<ImageId>& images) {
+	images.clear();
+	if (result.debts == nullptr) return nullptr;
+	for (const auto& entry: result.debts->ledger.Entries()) {
+		if (entry.kind != Weave::Debts::Kind::Texture && entry.kind != Weave::Debts::Kind::Color &&
+		    entry.kind != Weave::Debts::Kind::Depth)
+			continue;
+		const ImageId id {entry.index, entry.generation};
+		if (std::find(images.begin(), images.end(), id) == images.end()) images.push_back(id);
+	}
+	for (const auto id: images) {
+		const auto serial = TextureCache::WeaveSerial(id);
+		if (!cache.StillResolved(id, serial, result.image_epoch)) return "imagen-registrada";
+		if (!cache.RefreshAtCommit(id, serial)) return "imagen-modificada";
+	}
+	return nullptr;
+}
+
+// El hilo GPU en el primer draw de la parcela: espera al worker si va bien, comprueba y empalma, o la suelta.
+void Open(CommandProcessor& cp, Weave::Parcel& parcel, const uint32_t* packet) { // (WeaveTurn::Open)
+	g_stats.opened++;
+	auto state = parcel.state.load(std::memory_order_acquire);
+	if (state == Weave::Parcel::Cut) return Reject(parcel, "sin-worker");
+	if (state == Weave::Parcel::Taken) {
+		// Mientras el worker avanza (o hasta 4 ms): hacerla aqui costaria lo mismo que lo que le queda.
+		using Clock         = std::chrono::steady_clock;
+		auto     last_move  = Clock::now();
+		uint64_t progress   = parcel.progress.load(std::memory_order_relaxed);
+		const auto deadline = last_move + std::chrono::milliseconds(4);
+		for (uint32_t spin = 0; (state = parcel.state.load(std::memory_order_acquire)) == Weave::Parcel::Taken; ++spin) {
+			SpinPause();
+			if ((spin & 255u) != 0) continue;
+			const auto now = Clock::now();
+			if (const auto at = parcel.progress.load(std::memory_order_relaxed); at != progress) {
+				progress  = at;
+				last_move = now;
+			}
+			if (now > deadline || now - last_move > std::chrono::microseconds(500)) break;
+		}
+	}
+	if (state != Weave::Parcel::Done) return Reject(parcel, "worker-tarde");
+	auto& result = *parcel.result;
+	if (result.spoiled || result.lost || result.chunks == nullptr || result.chunks->failed)
+		return Reject(parcel, result.reason != nullptr ? result.reason : "grabacion");
+	if (result.made.empty()) return Reject(parcel, "vacia");
+	if (parcel.first != packet || parcel.commands == nullptr) return Reject(parcel, "posicion");
+	// 1. Los mismos comandos (el juego no reescribio el bufer desde que el lector lo copio).
+	const auto offset = static_cast<size_t>(parcel.first - parcel.guest);
+	const auto bytes  = static_cast<size_t>(parcel.end - parcel.first) * sizeof(uint32_t);
+	if (std::memcmp(parcel.commands->data() + offset, packet, bytes) != 0) return Reject(parcel, "comandos-cambiados");
+	// 2. Los mismos registros y estado de draw (SameDrawState y los registros).
+	if (const char* member = cp.WeaveDrawDifference(*parcel.cp_state); member != nullptr) {
+		g_out_of_step.store(true, std::memory_order_release);
+		Weave::WakeReader();
+		return Reject(parcel, "registros", member);
+	}
+	// 3. Lo que leyeron sus programas.
+	if (result.reads != nullptr && !WeaveProgramReadsStill(*result.reads)) return Reject(parcel, "programa-cambiado");
+	auto&                              renderer = *g_renderer;
+	static std::vector<WeaveBufferUse> buffers;
+	static std::vector<ImageId>        images;
+	// 4. Los buferes.
+	const char* detail = nullptr;
+	if (const char* why = CheckBuffers(renderer.GetBufferCache(), result, detail, buffers); why != nullptr)
+		return Reject(parcel, why, detail);
+	// 5. Las imagenes.
+	auto& textures = renderer.GetTextureCache();
+	if (const char* why = CheckImages(textures, result, images); why != nullptr) return Reject(parcel, why);
+	// 6. Las deudas de imagen, en orden, antes de reproducir.
+	auto& scheduler = renderer.GetCommandScheduler();
+	if (result.debts != nullptr && !result.debts->ledger.Empty()) {
+		const char* why = nullptr;
+		if (!WeavePayImageDebts(textures, scheduler.Current(), *result.debts, why))
+			return Reject(parcel, "deuda-imagen", why);
+	}
+	// Empalme: lo grabado tras lo que ya hay en el bufer abierto (SpliceSerial se mueve), el tick que usa su losa, y el
+	// uso de buferes e imagenes que el worker debe.
+	(void)scheduler.SpliceChunks(std::move(result.chunks));
+	result.used_tick = scheduler.CurrentTick();
+	auto& buffer_cache = renderer.GetBufferCache();
+	for (const auto& use: buffers)
+		buffer_cache.TouchSpeculated(use.id);
+	for (const auto id: images)
+		textures.TouchSpeculated(id, TextureCache::WeaveSerial(id));
+	g_splice = {.base     = parcel.guest,
+	            .first    = parcel.first,
+	            .end      = parcel.end,
+	            .expected = static_cast<uint32_t>(result.made.size()),
+	            .seen     = 0,
+	            .active   = true};
+	g_in_splice = true;
+	g_stats.accepted++;
+	g_stats.draws_accepted += result.made.size();
+	Weave::PassParcel(parcel);
+}
+
+void Report() {
+	const auto now     = std::chrono::steady_clock::now();
+	const auto elapsed = std::chrono::duration<double>(now - g_stats.last).count();
+	if (elapsed < 5.0) return;
+	g_stats.last           = now;
+	const uint64_t flips   = Weave::TakeGameFlips();
+	const uint64_t published = Weave::Published();
+	const uint64_t cut     = published - g_stats.published_seen;
+	g_stats.published_seen = published;
+	std::sort(g_stats.reasons.begin(), g_stats.reasons.end(),
+	          [](const Reason& a, const Reason& b) { return a.count > b.count; });
+	std::string top;
+	for (size_t i = 0; i < g_stats.reasons.size() && i < 5; i++) {
+		char item[160];
+		const auto& r = g_stats.reasons[i];
+		std::snprintf(item, sizeof(item), "%s%s%s%s %llu", i == 0 ? "" : ", ", r.what, r.detail != nullptr ? ":" : "",
+		              r.detail != nullptr ? r.detail : "", static_cast<unsigned long long>(r.count));
+		top += item;
+	}
+	const auto take = [](std::atomic<uint64_t>& counter) { return counter.exchange(0, std::memory_order_relaxed); };
+	std::printf("[weave] %.1f s: parcelas cortadas %llu, abiertas %llu, aceptadas %llu, desconfiadas %llu (%.1f %% "
+	            "aceptadas); draws aceptados por fotograma %.1f; motivos: %s; lector: envios %llu, draws vistos %llu, "
+	            "en parcelas %llu, tramos cortos %llu, en paso %llu, sin paso %llu/%llu, sin leer %llu; descuadres %llu\n",
+	            elapsed, static_cast<unsigned long long>(cut), static_cast<unsigned long long>(g_stats.opened),
+	            static_cast<unsigned long long>(g_stats.accepted), static_cast<unsigned long long>(g_stats.distrusted),
+	            g_stats.opened != 0 ? 100.0 * static_cast<double>(g_stats.accepted) / static_cast<double>(g_stats.opened)
+	                                : 0.0,
+	            flips != 0 ? static_cast<double>(g_stats.draws_accepted) / static_cast<double>(flips) : 0.0,
+	            top.empty() ? "-" : top.c_str(), static_cast<unsigned long long>(take(g_reader.submissions)),
+	            static_cast<unsigned long long>(take(g_reader.draws)),
+	            static_cast<unsigned long long>(take(g_reader.parcel_draws)),
+	            static_cast<unsigned long long>(take(g_reader.short_runs)),
+	            static_cast<unsigned long long>(take(g_reader.syncs)),
+	            static_cast<unsigned long long>(take(g_reader.sync_missed)),
+	            static_cast<unsigned long long>(take(g_reader.lost_step)),
+	            static_cast<unsigned long long>(take(g_reader.unreadable)),
+	            static_cast<unsigned long long>(g_stats.miscounts));
+	std::printf("[fps-juego] %.1f (flips del juego en %.1f s)\n", static_cast<double>(flips) / elapsed, elapsed);
+	std::fflush(stdout);
+	g_stats.opened = g_stats.accepted = g_stats.distrusted = g_stats.late = 0;
+	g_stats.draws_accepted = g_stats.miscounts = 0;
+	g_stats.reasons.clear();
+}
+
+void StartWeave(RenderContext& renderer) {
+	if (GuestGpu::AsyncThreadConfigured()) {
+		std::printf("Weave: off: the compute queues run on their own thread (KYTY_SYNC_TOGGLE_MODE=async): the splice "
+		            "needs the GPU thread alone.\n");
+		std::fflush(stdout);
+		return;
+	}
+	g_renderer  = &renderer;
+	g_reader_cp = std::make_unique<CommandProcessor>(renderer, 0);
+	g_reader_cp->Reset();
+	Weave::DrawBodies::Prepare(renderer, 0);
+	Weave::Bodies bodies;
+	Weave::DrawBodies::Fill(bodies);
+	bodies.read = &ReaderBody;
+	if (!Weave::Start(bodies)) {
+		Weave::DrawBodies::Destroy();
+		g_reader_cp.reset();
+		return;
+	}
+	g_started = true;
+}
+
+} // namespace
+
+void BeginBufferUses(WeaveBufferUses* uses) noexcept {
+	t_buffer_uses = uses;
+}
+
+void NoteBufferUse(const WeaveBufferUse& use) {
+	if (t_buffer_uses == nullptr) Weave::Refuse("bufer-sin-lista");
+	t_buffer_uses->list.push_back(use);
+}
+
+uint64_t Feed(std::span<const uint32_t> commands, std::shared_ptr<const std::vector<uint32_t>> owned, bool constant,
+              bool reset) {
+	const uint64_t sequence = ++g_feed_seq;
+	Weave::Feed    feed;
+	feed.sequence = sequence;
+	feed.commands = commands.data();
+	feed.dwords   = static_cast<uint32_t>(commands.size());
+	feed.constant = constant;
+	feed.reset    = reset;
+	feed.owned    = std::move(owned);
+	(void)Weave::PushFeed(feed); // (lleno o sin arrancar: el lector ve el hueco y se pone en paso)
+	return sequence;
+}
+
+void AtSubmission(RenderContext& renderer, CommandProcessor& cp, uint64_t sequence, const uint32_t* commands) {
+	if (!g_tried) {
+		g_tried = true;
+		StartWeave(renderer);
+	}
+	Report();
+	if (!g_started) return;
+	if (g_splice.active) CloseSplice();
+	g_cur_seq  = sequence;
+	g_cur_base = commands;
+	const auto want = g_post_want.load(std::memory_order_seq_cst);
+	if (want == sequence) {
+		auto state = std::make_shared<CommandProcessorState>();
+		cp.SaveStateTo(*state);
+		std::lock_guard lock(g_post_mutex);
+		g_post_seq   = sequence;
+		g_post_state = std::move(state);
+	}
+	g_post_done.store(sequence, std::memory_order_seq_cst);
+	Weave::WakeReader(); // (un lector que lo pidio tras leer `want` espera este paso)
+}
+
+void AtPacket(CommandProcessor& cp, const uint32_t* base, size_t depth, const uint32_t* packet) {
+	if (!g_started) return;
+	switch (g_splice.Where(base, depth, packet)) {
+		case Weave::Cut::Spliced::At::Inside: g_in_splice = true; return;
+		case Weave::Cut::Spliced::At::Other: g_in_splice = false; return; // (no cierra: otro bufer)
+		case Weave::Cut::Spliced::At::Left: CloseSplice(); break;
+		case Weave::Cut::Spliced::At::None: break;
+	}
+	g_in_splice = false;
+	if (depth != 1 || base != g_cur_base) return;
+	struct Ops {
+		CommandProcessor& cp;
+		const uint32_t*   packet;
+		[[nodiscard]] static uint64_t        Published() noexcept { return Weave::Published(); }
+		[[nodiscard]] static uint64_t        Sequence(uint64_t serial) noexcept { return Weave::ParcelAt(serial).sequence; }
+		[[nodiscard]] static const uint32_t* Guest(uint64_t serial) noexcept { return Weave::ParcelAt(serial).guest; }
+		[[nodiscard]] static const uint32_t* First(uint64_t serial) noexcept { return Weave::ParcelAt(serial).first; }
+		void Open(uint64_t serial) { WeaveTurn::Open(cp, Weave::ParcelAt(serial), packet); }
+		static void Late(uint64_t serial) {
+			// (Un envio anterior, o el hilo GPU ya paso su primer draw: el lector llego tarde.)
+			g_stats.late++;
+			Reject(Weave::ParcelAt(serial), "tarde");
+		}
+	} ops {cp, packet};
+	Weave::Cut::Match(g_next_serial, g_cur_seq, base, packet, ops);
+}
+
+bool SplicedDraw() noexcept {
+	if (Weave::OffGpuThread() || !g_in_splice) return false;
+	g_splice.seen++;
+	return true;
+}
+
+void Shutdown() {
+	if (!g_started) return;
+	Weave::StopAll();
+	Weave::DrawBodies::Destroy();
+	g_reader_cp.reset();
+	g_started = false;
+	g_splice  = {};
+	g_in_splice = false;
+}
+
+} // namespace Libs::Graphics::WeaveTurn

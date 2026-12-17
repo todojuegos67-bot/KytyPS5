@@ -21,6 +21,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -51,6 +52,15 @@ inline constexpr uint32_t ParcelSlots = 512, FeedEntries = 1024, FreedEntries = 
 // InitializePerformanceSwitches, after mode 4's gates: the stand-downs (each one line; the run stays in mode 0, and
 // kyty_local_weave_mode is 0 after one) and the worker count.
 void ApplyStartGates();
+// wolv-weave-b (2i): main(), before anything reads its switches: KYTY_WEAVE, KYTY_WEAVE_WORKERS and KYTY_WEAVE_CALLS
+// read, the worker count decided (4-8 by the logical CPUs), and with the weave on Wolverine's GPU-thread shortcuts the
+// reader and workers do not reproduce turned off in the environment (one line names them). Without KYTY_WEAVE nothing
+// is read or written but that variable.
+void ReadSwitches();
+// wolv-weave-b (2j): a guest flip (sceVideoOutSubmitFlip or a GPU flip), counted only with the weave on; the count
+// since the last take ([fps-juego]).
+void NoteGameFlip() noexcept;
+[[nodiscard]] uint64_t TakeGameFlips() noexcept;
 // What an unset KYTY_RENDER_CORE stands for (the start line names it): null, no core kept.
 [[nodiscard]] const char* RenderCoreFallback() noexcept;
 // The resolved worker count (0 when stood down).
@@ -206,6 +216,9 @@ struct Feed {
 	uint32_t        dwords   = 0;
 	bool            constant = false; // it has constant engine commands
 	bool            reset    = false; // the command processor is reset before it (its own or a flip preparation's)
+	// wolv-weave-b (2g): KYTY_COPY_SUBMISSIONS' copy of the commands (`commands` points into it), kept alive for the
+	// reader; null: `commands` are the guest's (read through the backing view).
+	std::shared_ptr<const std::vector<uint32_t>> owned;
 };
 // GuestGpu::Enqueue (the queue mutex held): the feed queued and the reader woken; false, nothing queued, when the ring
 // of FeedEntries is full (the reader then finds a gap in the sequence numbers).

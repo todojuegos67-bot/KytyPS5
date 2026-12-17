@@ -1,3 +1,4 @@
+#include "graphics/guest_gpu/weaveTurn.h"
 #include "graphics/host_gpu/renderer/cache/texOffload.h"
 #include "graphics/host_gpu/renderer/cache/bufSingle.h"
 #include "graphics/host_gpu/renderer/drawPipe.h"
@@ -4471,6 +4472,7 @@ BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
 	if (Weave::OffGpuThread()) [[unlikely]] {
 		const auto id = RegisteredBuffer(vaddr, size);
 		if (!id) Weave::Refuse(WeaveBufferMissName(WeaveBufferMiss::Absent));
+		WeaveTurn::NoteBufferUse({.id = id, .vaddr = vaddr, .size = size, .lookup_only = true}); // (2h)
 		return id;
 	}
 	if (!GuestRange {vaddr, size}.Valid()) {
@@ -6004,8 +6006,12 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	// wolv-weave-b (2f): a weave worker takes what ObtainBufferNoCreate finds, or its draw is cut (Weave::Refused).
 	if (Weave::OffGpuThread()) [[unlikely]] {
 		WeaveBufferMiss miss = WeaveBufferMiss::None;
-		const auto      found = ObtainBufferNoCreate(vaddr, size, is_written, is_texel_buffer, id, miss);
+		BufferId        found_id {};
+		const auto      found = ObtainBufferNoCreate(vaddr, size, is_written, is_texel_buffer, id, miss, &found_id);
 		if (miss != WeaveBufferMiss::None) Weave::Refuse(WeaveBufferMissName(miss));
+		// (2h) the splice repeats this lookup (weaveTurn.cpp)
+		WeaveTurn::NoteBufferUse({.id = found_id, .vaddr = vaddr, .size = size, .offset = found.second,
+		                          .buffer = found.first, .lookup_only = false});
 		return found;
 	}
 	const CpuCost::Phase cpu_phase_("ObtainBuffer");
@@ -6123,7 +6129,7 @@ void BufferCache::WeaveSlotErase(BufferId id) {
 // o espera es aqui un fallo con su motivo.
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNoCreate(uint64_t vaddr, uint64_t size, bool is_written,
                                                                bool is_texel_buffer, BufferId id,
-                                                               WeaveBufferMiss& miss) {
+                                                               WeaveBufferMiss& miss, BufferId* found_id) {
 	const auto fail = [&](WeaveBufferMiss why) {
 		miss = why;
 		return std::pair<Buffer*, uint64_t> {nullptr, 0};
@@ -6149,7 +6155,15 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNoCreate(uint64_t vaddr, u
 	if (buffer.IsShared()) return fail(WeaveBufferMiss::Shared);
 	if (buffer.lazy_resident) return fail(WeaveBufferMiss::Lazy);  // EnsureResident
 	if (buffer.IsSparse()) return fail(WeaveBufferMiss::Sparse);   // CommitSparse
+	if (found_id != nullptr) *found_id = id;                        // (2h: the splice's GetBufferIfLive)
 	return {&buffer, buffer.Offset(vaddr)};
+}
+
+void BufferCache::TouchSpeculated(BufferId id) {
+	if (auto* buffer = m_slot_buffers.try_get(id); buffer != nullptr && !buffer->is_deleted) {
+		buffer->last_use_tick = m_scheduler.CurrentTick();
+		TouchBuffer(*buffer);
+	}
 }
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferWritten(uint64_t vaddr, uint64_t size,

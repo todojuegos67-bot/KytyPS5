@@ -413,10 +413,10 @@ list(APPEND kyty_emulator_src
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/weaveProgramLookup.h"
 	"${KYTY_SOURCE_DIR}/local/weave.cpp"
 	"${KYTY_SOURCE_DIR}/local/weave-walk.h"
+	"${KYTY_SOURCE_DIR}/local/weave-cut.h"
 	"${KYTY_SOURCE_DIR}/local/weave-draw.h"
 	"${KYTY_SOURCE_DIR}/local/weave-draw.cpp"
 	"${KYTY_SOURCE_DIR}/local/weave-debts.h"
-	"${KYTY_SOURCE_DIR}/local/weave-wolv-shim.h"
 	"${KYTY_SOURCE_DIR}/local/spin-gate.h"
 	"${KYTY_SOURCE_DIR}/local/live-counters.h"
 	"${KYTY_SOURCE_DIR}/local/local-platform.h"
@@ -445,6 +445,7 @@ if(NOT MSVC)
 	foreach(kyty_weave_eh_source
 			local/weave-draw.cpp
 			graphics/guest_gpu/graphicsRun.cpp
+			graphics/guest_gpu/weaveTurn.cpp
 			graphics/guest_gpu/command_processor/pm4Handlers.cpp
 			graphics/host_gpu/renderer/commandScheduler.cpp
 			graphics/host_gpu/renderer/context.cpp

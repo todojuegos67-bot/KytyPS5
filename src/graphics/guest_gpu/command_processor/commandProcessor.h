@@ -89,6 +89,10 @@ public:
 	// Los mismos registros, RAM de constantes y estado de draw (todo lo que CopyStateFrom copia salvo el flip, el
 	// submit id y m_ce_complete).
 	[[nodiscard]] bool SameState(const CommandProcessorState& other) const;
+	// wolv-weave-b (2h): el empalme. El primer miembro de los registros (R) o del estado de draw (D) que un draw lee y
+	// que difiere de `other` (su nombre), o null si todos coinciden. Fuera: los contadores CE/DE, el aplazamiento de
+	// CompleteDraw y el contador de oclusion sintetico (los usan otros paquetes, que el worker no toma).
+	[[nodiscard]] const char* WeaveDrawDifference(const CommandProcessorState& other) const;
 
 	void            BufferInit();
 	void            BufferFlush();

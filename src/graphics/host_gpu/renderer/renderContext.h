@@ -114,6 +114,8 @@ public:
 	SamplerCache&       GetSamplerCache() { return m_sampler_cache; }
 	BufferCache&        GetBufferCache() { return m_buffer_cache; }
 	TextureCache&       GetTextureCache() { return m_texture_cache; }
+	// wolv-weave-b (2g): el lector del weave lee los envios con lecturas vigiladas (BeginWatchedRead/EndWatchedRead).
+	[[nodiscard]] const PageManager& GetPageManager() const { return m_page_manager; }
 	BindlessTable&      GetBindlessTable() { return m_bindless_table; }
 	// wolv-weave-b (e): the calling thread's executors when a weave worker bound its own (SetThreadExecutors), else
 	// the renderer's. KYTY_WEAVE off: the global is read first (one relaxed load of a plain global at 0), no

@@ -99,15 +99,13 @@ public:
 	}
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferNoCreate(uint64_t vaddr, uint64_t size, bool is_written,
 	                                                               bool is_texel_buffer, BufferId id,
-	                                                               WeaveBufferMiss& miss);
+	                                                               WeaveBufferMiss& miss, BufferId* found_id = nullptr);
 	[[nodiscard]] Buffer*  GetBufferIfLive(BufferId id) {
 		auto* buffer = m_slot_buffers.try_get(id);
 		return buffer != nullptr && !buffer->is_deleted ? buffer : nullptr;
 	}
 	// A weave translation's use of the buffer, when it is committed (as ObtainBuffer's TouchBuffer).
-	void TouchSpeculated(BufferId id) {
-		if (auto* buffer = m_slot_buffers.try_get(id); buffer != nullptr && !buffer->is_deleted) TouchBuffer(*buffer);
-	}
+	void TouchSpeculated(BufferId id); // (2h: last_use_tick and TouchBuffer, as ObtainBuffer)
 	static constexpr uint32_t CACHING_PAGEBITS  = 14;
 	static constexpr uint64_t CACHING_PAGESIZE  = uint64_t {1} << CACHING_PAGEBITS;
 	static constexpr uint64_t CACHING_NUMPAGES  = (LOWER_ADDRESS_SIZE + LibKernel::Memory::kExtendedMemorySize) >> CACHING_PAGEBITS;

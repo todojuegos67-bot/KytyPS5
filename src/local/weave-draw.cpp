@@ -9,6 +9,7 @@
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/guest_gpu/pm4.h"
+#include "graphics/guest_gpu/weaveTurn.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/pipeline/weaveProgramLookup.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -70,6 +71,7 @@ public:
 	~SlabScope() {
 		t_slab = nullptr;
 		Libs::Graphics::WeaveBeginDebts(nullptr);
+		Libs::Graphics::WeaveTurn::BeginBufferUses(nullptr);
 	}
 	SlabScope(const SlabScope&)            = delete;
 	SlabScope& operator=(const SlabScope&) = delete;
@@ -211,6 +213,12 @@ void Make(uint32_t worker, Parcel& parcel) {
 	result.worker = worker;
 	if (result.debts == nullptr) result.debts = std::make_shared<Libs::Graphics::WeaveDebtList>();
 	result.debts->Clear();
+	// (2h) los buferes que tomen sus draws, y las epocas de registro desde las que el empalme los comprueba (leidas
+	// antes de cualquier busqueda: un registro posterior se ve).
+	if (result.buffer_uses == nullptr) result.buffer_uses = std::make_shared<Libs::Graphics::WeaveBufferUses>();
+	result.buffer_uses->list.clear();
+	result.buffer_epoch = t.renderer->GetBufferCache().RegistrationEpoch();
+	result.image_epoch  = t.renderer->GetTextureCache().ResolutionEpoch();
 
 	if (parcel.cp_state == nullptr || parcel.commands == nullptr || parcel.guest == nullptr ||
 	    parcel.first < parcel.guest || parcel.end < parcel.first ||
@@ -232,6 +240,7 @@ void Make(uint32_t worker, Parcel& parcel) {
 	slab.ring->WeaveSlabBegin();
 	const SlabScope slab_scope(&slab);
 	Libs::Graphics::WeaveBeginDebts(result.debts.get());
+	Libs::Graphics::WeaveTurn::BeginBufferUses(result.buffer_uses.get());
 
 	auto& cp        = *t.processor;
 	auto& scheduler = t.renderer->GetCommandScheduler();
@@ -274,6 +283,7 @@ void Release(Parcel& parcel) {
 		parcel.result->reads.reset();
 		parcel.result->made.clear();
 		if (parcel.result->debts != nullptr) parcel.result->debts->Clear();
+		if (parcel.result->buffer_uses != nullptr) parcel.result->buffer_uses->list.clear();
 		GiveSlab(*parcel.result); // (2f-b) con el tick del envio que la uso (0: no se empalmo)
 	}
 	parcel.commands.reset();
@@ -291,6 +301,7 @@ Libs::Graphics::StreamBuffer& SlabRing() {
 }
 
 void Fill(Bodies& bodies) noexcept {
+	// (bodies.read: el lector, weaveTurn.cpp)
 	bodies.make    = &Make;
 	bodies.release = &Release;
 }

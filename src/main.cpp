@@ -1,3 +1,4 @@
+#include "local/weave.h"
 #include "common/proConfig.h"
 #include "common/archive.h"
 #include "common/common.h"
@@ -709,6 +710,8 @@ static void ApplyFrankOptionDefaults(RunOptions& options) {
 }
 
 static int Main(int argc, char* argv[]) {
+	// wolv-weave-b (2i): KYTY_WEAVE first (with it on, the shortcuts it can't follow are set off before the defaults).
+	Weave::ReadSwitches();
 	ApplyFrankEnvironmentDefaults();
 	Common::OptOutOfPowerThrottling();
 	VirtualMemory::Init();

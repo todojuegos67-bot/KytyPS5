@@ -1648,6 +1648,27 @@ uint64_t CommandScheduler::SubmitRecorded(Recorder& recorder, size_t count) {
 	return m_master.CurrentTick();
 }
 
+uint64_t CommandScheduler::SpliceChunks(std::shared_ptr<LocalVulkanRecording::ChunkList> chunks) {
+	EXIT_IF(ThreadRecorder() != nullptr || chunks == nullptr || chunks->failed);
+	CheckActive();
+	if (chunks->empty()) return 0;
+	if (m_command.IsInvalid()) BeginNext();
+	m_command.EndRendering(); // (a pending draw-write barrier too: before the replayed commands)
+	if (m_threaded) {
+		RecordRaw([list = std::move(chunks)](vk::CommandBuffer command) {
+			EXIT_IF(!LocalVulkanRecording::ReplayList(*list, static_cast<VkCommandBuffer>(command)));
+		});
+	} else {
+		EXIT_IF(!LocalVulkanRecording::ReplayList(*chunks, static_cast<VkCommandBuffer>(m_command.m_buffer)));
+	}
+	// (As a new buffer begins: nothing of this thread's bound state is assumed since.)
+	m_command_serial++;
+	m_compute_state_serial++;
+	m_splice_serial++;
+	m_spliced = true;
+	return m_master.CurrentTick();
+}
+
 void CommandScheduler::FlushRecorded() {
 	if (!m_spliced) return;
 	m_spliced = false;

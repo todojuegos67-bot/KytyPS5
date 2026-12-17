@@ -24,7 +24,6 @@
 #include "weave.h"
 
 #include "common/assert.h"
-#include "weave-wolv-shim.h" // Wolverine: aun sin Scout (lector); el weave no arranca
 #include "live-counters.h"
 #include "local-platform.h"
 #include "spin-gate.h"
@@ -56,14 +55,8 @@ volatile std::atomic_uint32_t kyty_local_weave_mode {0};
 volatile std::atomic_uint32_t kyty_local_weave_workers {0};
 volatile std::atomic_uint32_t kyty_local_weave_calls {128};
 
-// (Read only: the weave stands down while mode 4 runs, and needs the scout.)
+// (Read only: the weave stands down while mode 4 runs.)
 extern volatile std::atomic_uint32_t kyty_local_speculate_mode; // KYTY_SPECULATE
-extern volatile std::atomic_uint32_t kyty_local_scout_mode;     // KYTY_SCOUT (graphics/guest_gpu/scout.cpp)
-#if defined(KYTY_LOCAL_VULKAN_RECORDING)
-extern volatile std::atomic_uint32_t kyty_local_vulkan_recording_mode; // KYTY_VULKAN_RECORDING
-extern volatile std::atomic_uint32_t kyty_local_table_xpr_mode;        // KYTY_TABLE_XPR
-extern volatile std::atomic_uint32_t kyty_local_native_xpr_mode;       // KYTY_NATIVE_XPR
-#endif
 }
 
 namespace Weave {
@@ -402,52 +395,93 @@ void StandDown(const char* line) {
 
 // --- Start-up ---
 
+// wolv-weave-b (2g/2i): Wolverine's start gates. The fork's needed its scout, KYTY_TABLE_XPR and KYTY_NATIVE_XPR, which
+// Wolverine does not have: its reader is weaveTurn.cpp's (the copy of each queue-0 submission), its workers record
+// with their own Recorder (pieza b). The workers: KYTY_WEAVE_WORKERS (1-8), or 4-8 by the logical CPUs (24 and up: 8;
+// 16: 6; 10: 4; under 10 the weave stands down: the GPU thread, the recording thread, the reader and the game's threads
+// need theirs).
 void ApplyStartGates() {
 	if (kyty_local_weave_mode.load(std::memory_order_relaxed) == 0) return;
-#if !defined(KYTY_LOCAL_VULKAN_RECORDING)
-	// (Non-x86-64 builds, and the test targets that compile the emulator's sources without it.)
-	StandDown("Weave: needs the Vulkan recording (this build has none).");
-#else
-	// One parallel path at a time: mode 4 wins, as the weave may not write its switch.
 	if (kyty_local_speculate_mode.load(std::memory_order_relaxed) != 0) {
 		StandDown("Weave: KYTY_WEAVE=1 stands down: KYTY_SPECULATE=4 is on (one parallel path at a time).");
 		return;
 	}
-	// The workers: KYTY_WEAVE_WORKERS, or as many as the performance cores spare after the GPU thread's core, the
-	// recording and upload workers, the reader and the game's threads: their logical CPUs less 8, at most 8 (8 on a
-	// 16-thread CPU, 4 on a 6-core with SMT). Under 2 the weave stands down; a count set lifts the check. Where the
-	// classes are not known every core counts.
 	uint32_t workers = kyty_local_weave_workers.load(std::memory_order_relaxed);
 	if (workers == 0) {
 		uint32_t cores = 0, performance = 0, logical = 0;
 		LocalPlatform::CoreCounts(cores, performance, logical);
-		const uint32_t cpus = performance != 0 ? performance
-		                      : logical != 0   ? logical
-		                                       : std::thread::hardware_concurrency();
-		workers             = cpus > 8 ? std::min(MaxWorkers, cpus - 8) : 0;
-		if (workers < 2) {
+		const uint32_t cpus = logical != 0 ? logical : std::thread::hardware_concurrency();
+		workers             = cpus >= 24 ? 8u : cpus >= 16 ? 6u : cpus >= 10 ? 4u : 0u;
+		if (workers == 0) {
 			kyty_local_weave_mode.store(0, std::memory_order_relaxed);
-			std::printf(
-			    "Weave: KYTY_WEAVE=1 stands down: %u logical CPUs on the performance cores, under the 10 it needs "
-			    "(KYTY_WEAVE_WORKERS lifts the check). This run stays in mode 0.\n",
-			    cpus);
+			std::printf("Weave: KYTY_WEAVE=1 stands down: %u logical CPUs, under the 10 it needs (KYTY_WEAVE_WORKERS "
+			            "lifts the check). This run stays in mode 0.\n",
+			            cpus);
 			std::fflush(stdout);
 			return;
 		}
 	}
-	// The workers' draws are the scout's write ring's to check, and the table path's to make.
-	if (kyty_local_scout_mode.load(std::memory_order_relaxed) == 0) {
-		StandDown("Weave: needs the scout (KYTY_SCOUT=0).");
-		return;
-	}
-	if (kyty_local_vulkan_recording_mode.load(std::memory_order_relaxed) == 0 ||
-	    kyty_local_table_xpr_mode.load(std::memory_order_relaxed) == 0 ||
-	    kyty_local_native_xpr_mode.load(std::memory_order_relaxed) == 0) {
-		StandDown("Weave: needs KYTY_VULKAN_RECORDING, KYTY_TABLE_XPR and KYTY_NATIVE_XPR.");
-		return;
-	}
 	g_workers = std::min(workers, MaxWorkers);
+}
+
+namespace {
+// (2i) Wolverine's GPU-thread shortcuts that change buffers, barriers, images or the submission cadence by a path the
+// reader and the workers do not reproduce: off with the weave (each reads its variable once, later than this).
+// bindless and the occlusion counters are not here: a worker's draw that meets them distrusts its parcel (2e, 2f).
+constexpr std::pair<const char*, const char*> ShortcutsOff[] = {
+    {"KYTY_BARRIER_SKIP", "0"},      {"KYTY_EMU_BARRIER_SKIP", "0"}, {"KYTY_BARRIER_SINK", "0"},
+    {"KYTY_BUF_SINGLE", "0"},        {"KYTY_TEX_OFFLOAD", "0"},      {"KYTY_SUBMIT_KICK", "0"},
+    {"KYTY_SRT_EARLY_READBACK", "0"}, {"KYTY_MULTI_DRAW_REPLAY", "0"}, {"KYTY_DRAW_PIPE", "0"},
+    {"KYTY_ASYNC_THREAD", "0"},
+};
+
+void SetEnv(const char* name, const char* value) {
+#if defined(_WIN32)
+	_putenv_s(name, value);
+#else
+	setenv(name, value, 1);
 #endif
+}
+
+[[nodiscard]] uint32_t EnvNumber(const char* name, uint32_t fallback, uint32_t low, uint32_t high) {
+	const char* value = std::getenv(name);
+	if (value == nullptr || *value == '\0') return fallback;
+	char*      end    = nullptr;
+	const auto parsed = std::strtoul(value, &end, 10);
+	if (end == value) return fallback;
+	return static_cast<uint32_t>(std::clamp<unsigned long>(parsed, low, high));
+}
+
+std::atomic<uint64_t> g_game_flips {0};
+} // namespace
+
+void ReadSwitches() {
+	const char* on = std::getenv("KYTY_WEAVE");
+	if (on == nullptr || on[0] != '1') return;
+	kyty_local_weave_mode.store(1, std::memory_order_relaxed);
+	kyty_local_weave_workers.store(EnvNumber("KYTY_WEAVE_WORKERS", 0, 1, MaxWorkers), std::memory_order_relaxed);
+	kyty_local_weave_calls.store(EnvNumber("KYTY_WEAVE_CALLS", 128, ShortestParcel, 1024), std::memory_order_relaxed);
+	ApplyStartGates();
+	if (!Enabled()) return;
+	std::string off;
+	for (const auto& [name, value]: ShortcutsOff) {
+		SetEnv(name, value);
+		off += off.empty() ? "" : " ";
+		off += name;
+	}
+	std::printf("Weave: KYTY_WEAVE=1, %u workers, %u draws a parcel at most; off with it (2i): %s; bindless and "
+	            "occlusion draws are left to the GPU thread\n",
+	            g_workers, kyty_local_weave_calls.load(std::memory_order_relaxed), off.c_str());
+	std::fflush(stdout);
+}
+
+void NoteGameFlip() noexcept {
+	if (Enabled()) [[unlikely]]
+		g_game_flips.fetch_add(1, std::memory_order_relaxed);
+}
+
+uint64_t TakeGameFlips() noexcept {
+	return g_game_flips.exchange(0, std::memory_order_relaxed);
 }
 
 // No fallback: an unset KYTY_RENDER_CORE keeps no core, with the weave or without it.
@@ -469,11 +503,6 @@ bool Start(const Bodies& bodies) {
 		if (!started) kyty_local_weave_mode.store(0, std::memory_order_relaxed);
 		return started;
 	};
-	if (!Libs::Graphics::Scout::Running()) {
-		std::printf("Weave: needs the scout (not running at queue 0's first draw); the weave stays off.\n");
-		std::fflush(stdout);
-		return decide(false);
-	}
 	if (bodies.read == nullptr || bodies.make == nullptr || bodies.release == nullptr || g_workers == 0)
 		return decide(false);
 	auto* r    = new Runtime;

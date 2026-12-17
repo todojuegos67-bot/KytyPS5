@@ -7,7 +7,6 @@
 
 extern "C" {
 volatile std::atomic_uint32_t kyty_local_speculate_mode {0};    // KYTY_SPECULATE: Wolverine no tiene speculation
-volatile std::atomic_uint32_t kyty_local_scout_mode {0};        // KYTY_SCOUT: lo pone el lector (paso 2)
 volatile std::atomic_uint32_t kyty_local_write_guard_mode {0};  // KYTY_WRITE_GUARD: 0 apagado
 volatile std::atomic_uint32_t kyty_local_table_target_read {0}; // (mode-toggle.h)
 }

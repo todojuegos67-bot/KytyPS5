@@ -9,6 +9,7 @@
 #include <array>
 #include <cstddef>
 #include <cstring>
+#include <string_view>
 
 namespace Libs::Graphics {
 
@@ -79,5 +80,29 @@ bool CommandProcessor::SameState(const CommandProcessorState& other) const {
 #undef KYTY_CP_STATE_SAME_C
 #undef KYTY_CP_STATE_SAME_D
 #undef KYTY_CP_STATE_SAME_N
+
+// wolv-weave-b (2h): weaveTurn.cpp, al abrir una parcela (commandProcessor.h).
+namespace CommandProcessorStateDetail {
+[[nodiscard]] constexpr bool WeaveIgnored(std::string_view name) {
+	return name == "m_de_count" || name == "m_ce_count" || name == "m_multi_draw_defer" ||
+	       name == "m_multi_draw_deferred" || name == "m_synthetic_occlusion_counter";
+}
+} // namespace CommandProcessorStateDetail
+#define KYTY_CP_STATE_DIFF_R(name)                                                                                      \
+	if (!CommandProcessorStateDetail::WeaveIgnored(#name) && !CommandProcessorStateDetail::SameMember(name, other.name)) \
+		return #name;
+#define KYTY_CP_STATE_DIFF_D(name) KYTY_CP_STATE_DIFF_R(name)
+#define KYTY_CP_STATE_DIFF_C(name)
+#define KYTY_CP_STATE_DIFF_N(name)
+#define KYTY_CP_STATE_DIFF(kind, type, name, init) KYTY_CP_STATE_DIFF_##kind(name)
+const char* CommandProcessor::WeaveDrawDifference(const CommandProcessorState& other) const {
+	KYTY_CP_STATE_MEMBERS(KYTY_CP_STATE_DIFF)
+	return nullptr;
+}
+#undef KYTY_CP_STATE_DIFF
+#undef KYTY_CP_STATE_DIFF_R
+#undef KYTY_CP_STATE_DIFF_D
+#undef KYTY_CP_STATE_DIFF_C
+#undef KYTY_CP_STATE_DIFF_N
 
 } // namespace Libs::Graphics
