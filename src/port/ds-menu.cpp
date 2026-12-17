@@ -9119,8 +9119,20 @@ void Sample(LogState& L,
 		const std::string lk    = scale_label.substr(0, scale_label.find(' '));
 		std::string       kind  = L.kind;
 		if (kind.empty() && (lk == "DLSS" || lk == "XeSS" || lk == "FSR")) kind = lk;
+		// (fork-weave-port, 12-17) El reescalador que trabaja de verdad ahora (frame-gen.cpp g_sr_kind, tambien tras
+		// cambiarlo en vivo en el menu), no el elegido en el lanzador ni la ultima linea del log.
+		bool game_taa = false;
+		if (Loader::DemonsSoulsSuperResolution::Active()) {
+			const int k = Libs::Graphics::FrameGen::UpscalerKind();
+			if (!Loader::DemonsSoulsSuperResolution::GameUpscalerOn()) game_taa = true, kind.clear();
+			else if (k == 1) kind = "DLSS";
+			else if (k == 2) kind = "XeSS";
+			else if (k == 3) kind = "FSR";
+			else if (k == 4) kind = "FSR 4";
+		}
 		int out_h = L.out_h != 0 ? L.out_h : (g_rt.pc.screen_h > 0 ? g_rt.pc.screen_h : 1440);
-		if (live != nullptr) { // (overlay-vivo) la salida del juego en uso
+		{ // (overlay-vivo) la salida del juego en uso. (fork-weave-port, 12-17) siempre, no solo con el menu en vivo: la
+		  // instalada de verdad (demonsSoulsRenderSize.cpp) manda sobre la del log o la del lanzador
 			const uint32_t g = Loader::DemonsSoulsRenderSize::GameOutputHeight();
 			const uint32_t d = g != 0 ? g : Loader::DemonsSoulsRenderSize::g_lod_display_height;
 			if (d != 0) out_h = static_cast<int>(d);
@@ -9143,7 +9155,7 @@ void Sample(LogState& L,
 			if (in_h == 0 && lk == kind && !L.ratio.empty()) in_h = static_cast<int>(std::lround(out_h / Num(L.ratio)));
 			std::string ratio = !L.ratio.empty() ? " (x" + L.ratio + ")" : in_h != 0 ? Fmt(" (x%.3g)", out_h / static_cast<double>(in_h)) : std::string();
 			// (overlay-vivo) la 3D y la salida en uso ahora (cambios en vivo del menu), no las del arranque
-			if (const uint32_t now_in = Loader::DemonsSoulsRenderSize::RenderHeightNow(); now_in != 0 && live != nullptr) {
+			if (const uint32_t now_in = Loader::DemonsSoulsRenderSize::RenderHeightNow(); now_in != 0) { // (12-17) siempre la 3D instalada de verdad
 				in_h  = static_cast<int>(now_in);
 				ratio = Fmt(" (x%.3g)", out_h / static_cast<double>(in_h));
 			}
@@ -9156,6 +9168,10 @@ void Sample(LogState& L,
 			} else if (kind == "XeSS") model = L.xess_ver == "2.0.2" ? "XeSS 3.0.2" : !L.xess_ver.empty() ? "XeSS " + L.xess_ver : "XeSS";
 			else if (kind == "FSR") model = L.fsr_ver.empty() ? "FSR 3.1" : L.fsr_ver + " (AMD SDK 2.4)";
 			else if (kind == "FSR 4") model = I18n::T("FSR 4 (IA, modelo v07)");
+		} else if (game_taa) {
+			rk = I18n::T("TAA del juego");
+			const uint32_t now_in = Loader::DemonsSoulsRenderSize::RenderHeightNow();
+			res = now_in != 0 ? Fmt("%up %s %dp", now_in, arrow, out_h) : Fmt("%s %dp", arrow, out_h);
 		} else if (L.force4k) rk = I18n::T("Nativo"), res = "2160p (4K)";
 		else if (scale_label.find("juego") != std::string::npos) rk = I18n::T("Juego"), res = Fmt("%sp %s %dp", scale_label.substr(0, scale_label.find('p')).c_str(), arrow, out_h), model = I18n::T("reescalado del juego");
 		else if (L.native != 0) rk = I18n::T("Nativo"), res = Fmt("%dp %s %dp", L.native, arrow, out_h);
