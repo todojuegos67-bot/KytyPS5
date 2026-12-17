@@ -30,6 +30,9 @@
 #include "loader/demonsSoulsRenderSize.h"
 #include "loader/demonsSoulsSceneGuard.h"
 #include "loader/demonsSoulsSkipIntro.h"
+#include "graphics/host_gpu/renderer/demonsSouls.h"
+#include "local/golpes.h"        // Traído de kytyps5 (GPL-2): KYTY_GOLPES
+#include "local/menu-aplicar.h" // Traído de kytyps5 (GPL-2): boton APLICAR, KYTY_MENU_NATIVO=1
 #include "loader/demonsSoulsHdOutput.h"
 #include "loader/demonsSoulsSuperResolution.h"
 #include "loader/demonsSoulsLoaderGuard.h"
@@ -1654,6 +1657,12 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 	// bots' hit reader (read-only hooks of the game; nothing without the port's settings).
 	DemonsSoulsInventory::Install(m_programs.empty() ? nullptr : m_programs.front());
 	DemonsSoulsInmortal::Install(m_programs.empty() ? nullptr : m_programs.front());
+	if (!m_programs.empty() && m_programs.front() != nullptr && Libs::Graphics::DemonsSouls::IsSupportedGame() &&
+	    m_programs.front()->file_name.filename() == "eboot.bin")
+		Golpes::InstallOnce(m_programs.front()->base_vaddr); // Traído de kytyps5 (GPL-2): apagado por defecto, KYTY_GOLPES=1
+	if (!m_programs.empty() && m_programs.front() != nullptr && Libs::Graphics::DemonsSouls::IsSupportedGame() &&
+	    m_programs.front()->file_name.filename() == "eboot.bin")
+		MenuAplicar::Install(m_programs.front()->base_vaddr); // Traído de kytyps5 (GPL-2): solo con KYTY_MENU_NATIVO=1
 	// (espera-lote) Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_ESPERA_LOTE (encendido por defecto, =0 apagado).
 	for (auto* program : m_programs) DemonsSoulsEsperaLote::Install(program);
 	// KYTY_PREFETCH_WAIT=1: no guest code before the shader prefetch is done (a PGO training plays nothing beside it). The
