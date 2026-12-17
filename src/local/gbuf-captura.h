@@ -12,6 +12,7 @@
 // GbufWanted() es false, el enganche no hace nada (una carga de un bool estático).
 #include "local/frame-gen.h"
 
+#include <array>
 #include <span>
 
 namespace Libs::Graphics {
@@ -35,6 +36,10 @@ struct GbufCopy {
 };
 // La copia de este fotograma o del anterior (false: ninguna reciente).
 [[nodiscard]] bool GbufGet(GbufCopy& out);
+// La view-projection del G-buffer (frame-gen.cpp; de renderDraw.cpp / native-xpr.inc con GbufWanted()): la del último
+// draw del G-buffer de los últimos 250 ms (false: ninguna; con el weave, los draws que hacen los workers no la dejan).
+void               EfectosOnDraw(uint64_t vs_hash, std::span<const uint32_t> srt);
+[[nodiscard]] bool EfectosViewProj(std::array<float, 16>& vp);
 // Copias hechas (para el contador [efectos]).
 [[nodiscard]] uint64_t GbufCopies();
 

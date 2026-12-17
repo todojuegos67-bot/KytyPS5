@@ -15,6 +15,7 @@
 #include "local/efectos-comun.h"
 #include "local/gbuf-captura.h"
 #include "local/ssgi.h"
+#include "local/ssr.h"
 
 #include <algorithm>
 #include <array>
@@ -183,7 +184,7 @@ void ReadTiming(GraphicContext& graphics) {
 }
 
 // [efectos] contadores
-uint32_t g_fx_frames = 0, g_fx_gtao = 0, g_fx_ssgi = 0;
+uint32_t g_fx_frames = 0, g_fx_gtao = 0, g_fx_ssgi = 0, g_fx_ssr = 0;
 uint64_t g_fx_copies = 0;
 std::chrono::steady_clock::time_point g_fx_last = std::chrono::steady_clock::now();
 
@@ -350,30 +351,36 @@ bool GtaoApply(vk::CommandBuffer command, UpscaleInputs& inputs, GraphicContext*
 
 void EfectosTick(const EfectosHechos& done) {
 	static bool started = false;
-	const int   ssgi = SsgiLevel(), gtao = GtaoLevel();
+	const int   ssgi = SsgiLevel(), gtao = GtaoLevel(), ssr = SsrLevel();
 	if (!started) {
 		started = true;
-		std::printf("[efectos] SSGI=%d GTAO=%d, copia del G-buffer %s%s; godrays/humo/motas/shine/torch/volshadow y el RT: aún no "
+		std::printf("[efectos] SSGI=%d GTAO=%d SSR=%d, copia del G-buffer %s%s; godrays/humo/motas/shine/torch/volshadow y el RT: aún no "
 		            "traídos a esta rama\n",
-		            ssgi, gtao, GbufWanted() ? "sí" : "no", ssgi == 0 && gtao == 0 ? " (todo apagado: KYTY_SSGI / KYTY_GTAO sin poner o 0)" : "");
+		            ssgi, gtao, ssr, GbufWanted() ? "sí" : "no",
+		            ssgi == 0 && gtao == 0 && ssr == 0 ? " (todo apagado: KYTY_SSGI / KYTY_GTAO / KYTY_SSR sin poner o 0)" : "");
 		std::fflush(stdout);
 	}
-	if (ssgi == 0 && gtao == 0) return; // (apagado: ni contador)
+	if (ssgi == 0 && gtao == 0 && ssr == 0) return; // (apagado: ni contador)
 	++g_fx_frames;
 	if (done.gtao) ++g_fx_gtao;
 	if (done.ssgi) ++g_fx_ssgi;
+	if (done.ssr) ++g_fx_ssr;
 	const auto now = std::chrono::steady_clock::now();
 	if (now - g_fx_last < std::chrono::seconds(5)) return;
 	double   ssgi_ms = 0.0;
 	uint32_t ssgi_n  = 0;
 	SsgiTakeTiming(ssgi_ms, ssgi_n);
+	double   ssr_ms = 0.0;
+	uint32_t ssr_n  = 0;
+	SsrTakeTiming(ssr_ms, ssr_n);
 	const uint64_t copies = GbufCopies();
-	std::printf("[efectos] 5 s: %u fotogramas; SSGI en %u (GPU %.3f ms); GTAO en %u (GPU %.3f ms)%s; copias del G-buffer %llu\n",
-	            g_fx_frames, g_fx_ssgi, ssgi_ms, g_fx_gtao, g.ms_n > 0 ? g.ms_sum / g.ms_n : 0.0, g.vram_refused ? " sin VRAM" : "",
-	            static_cast<unsigned long long>(copies - g_fx_copies));
+	std::printf("[efectos] 5 s: %u fotogramas; SSGI en %u (GPU %.3f ms); GTAO en %u (GPU %.3f ms)%s; SSR en %u (GPU %.3f ms); "
+	            "copias del G-buffer %llu\n",
+	            g_fx_frames, g_fx_ssgi, ssgi_ms, g_fx_gtao, g.ms_n > 0 ? g.ms_sum / g.ms_n : 0.0, g.vram_refused ? " sin VRAM" : "", g_fx_ssr,
+	            ssr_ms, static_cast<unsigned long long>(copies - g_fx_copies));
 	std::fflush(stdout);
 	g_fx_copies = copies;
-	g_fx_frames = g_fx_gtao = g_fx_ssgi = 0;
+	g_fx_frames = g_fx_gtao = g_fx_ssgi = g_fx_ssr = 0;
 	g.ms_sum = 0.0, g.ms_n = 0;
 	g_fx_last = now;
 }

@@ -3904,6 +3904,8 @@ void Draw(float width, float height) {
 					          "Luz rebotada y sombra de contacto trazadas en pantalla; antorchas y hogueras iluminan lo de alrededor (desde Alta). Solo con DLSS, XeSS o FSR. Media ~0,5 ms, Alta ~1,5 ms, Ultra ~2,5 ms. Al reiniciar.");
 					ChoiceRow("Oclusión ambiental", s.ambient_occlusion != l.ambient_occlusion, kRtLevels, kRtLevelCount, s.ambient_occlusion,
 					          "Sombra suave en rincones, bajo mesas y entre objetos (GTAO). Solo con DLSS, XeSS o FSR. Bajo ~0,3 ms, Medio ~0,7 ms, Alto ~1 ms. Al reiniciar.");
+					ChoiceRow("Reflejos en pantalla", s.ssr != l.ssr, kRtLevels, kRtLevelCount, s.ssr,
+					          "Reflejos trazados en pantalla en agua, charcos y suelos mojados, con el G-buffer del juego. Donde no hay nada que reflejar queda el reflejo del juego. Solo con DLSS, XeSS o FSR. Bajo ~0,5 ms, Medio ~1 ms, Alto ~1,5 ms. Al reiniciar.");
 					ImGui::TextColored(kWarn, "%s", I18n::T("No disponible en esta versión (render del fork)."));
 					ImGui::BeginDisabled(true);
 					if (ChoiceRow("Reflejos RT", changed_not_live(l.rt_ss_refl != s.rt_ss_refl, 1),
@@ -5242,6 +5244,8 @@ void LauncherRayTracing(Settings& s) {
 	     "Luz rebotada y sombra de contacto trazadas en pantalla; antorchas y hogueras iluminan lo de alrededor (desde Alta). Solo con DLSS, XeSS o FSR. Media ~0,5 ms, Alta ~1,5 ms, Ultra ~2,5 ms.", fx, fw);
 	LRow("Oclusión ambiental", kRtLevelCount, kRtLevels, s.ambient_occlusion, [](const Choice& c) { return c.id; }, [](const Choice& c) { return c.label; },
 	     "Sombra suave en rincones, bajo mesas y entre objetos (GTAO). Solo con DLSS, XeSS o FSR. Bajo ~0,3 ms, Medio ~0,7 ms, Alto ~1 ms.", fx, fw);
+	LRow("Reflejos pantalla", kRtLevelCount, kRtLevels, s.ssr, [](const Choice& c) { return c.id; }, [](const Choice& c) { return c.label; },
+	     "Reflejos trazados en pantalla en agua, charcos y suelos mojados, con el G-buffer del juego. Donde no hay nada que reflejar queda el reflejo del juego. Solo con DLSS, XeSS o FSR. Bajo ~0,5 ms, Medio ~1 ms, Alto ~1,5 ms.", fx, fw);
 	ImGui::BeginDisabled(true);
 	LRow("Reflejos RT", kRtReflLevelCount, kRtReflLevels, s.rt_ss_refl, [](const Choice& c) { return c.id; }, [](const Choice& c) { return c.label; },
 	     "Reflejos trazados por rayos guiados por los del propio juego: solo donde el juego refleja y con su intensidad, más nítidos (agua como espejo). Donde el rayo no encuentra nada queda el reflejo del juego. Solo con DLSS, XeSS o FSR. Bajo ~0,6 ms, Medio ~1 ms, Alto ~2 ms, Ultra ~3 ms (rayos a resolución completa y más fuertes). Híbrido: Alto + rayos por hardware (RT real) solo donde el rayo de pantalla no encuentra nada. Necesita GPU con RT. Beta.",

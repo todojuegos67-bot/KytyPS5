@@ -41,6 +41,7 @@
 #include "device-fault.h"
 #include "frame-capture.h"
 #include "frame-gen.h"
+#include "gbuf-captura.h" // (fork-weave-efectos)
 #include "frame-gen-hudless.h"
 #include "native-preparation-state.h"
 #include "slow-log.h"
@@ -1625,6 +1626,9 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		FrameGen::OnDraw(state.vs_input_info.stage.program->shader_hash,
 		                 state.vs_input_info.stage.resources.flattened_srt);
 	}
+	// (fork-weave-efectos) La cámara para SSR / SSGI: solo con KYTY_SSR / KYTY_SSGI (apagado: una carga de un bool).
+	if (FrameGen::GbufWanted() && state.vs_input_info.stage.program != nullptr)
+		FrameGen::EfectosOnDraw(state.vs_input_info.stage.program->shader_hash, state.vs_input_info.stage.resources.flattened_srt);
 	if (XprCapture::g_state.pending) {
 		CaptureXprTargets(state, bindings);
 	}
