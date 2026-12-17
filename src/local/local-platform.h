@@ -57,8 +57,22 @@ uint64_t CpuListMask(const char* list);
 // The calling thread's CPU mask (bit n: CPU n; Windows: the process's group, read by setting the process's mask and the
 // thread's back; Linux: sched_getaffinity); 0 when unknown. SetCurrentThreadAffinity: the calling thread on those CPUs.
 uint64_t CurrentThreadAffinity();
-// Traído de todojuegos67-bot/kytyps5 (GPL-2): the PC port's simulated small PC (its RAM ballast): none in this fork.
-inline uint64_t RamBallastBytes() { return 0; }
+// (ramsim) Traido de todojuegos67-bot/kytyps5 (GPL-2, port viejo ram-guard.cpp HoldRamBallast / sim-ram5/6):
+// KYTY_SIMULATE_RAM_MB=<n> como un PC real de n MiB entero. HoldRamBallast (una vez, antes de que el juego reserve su
+// memoria): un lastre fijo de (RAM de este PC - RAM visible del simulado) comprometido y bloqueado en RAM, nunca mas de lo
+// disponible menos 1 GiB; Windows lo libera al cerrar. Sin la variable: nada. Linux: nada.
+void     HoldRamBallast();
+uint64_t RamBallastBytes();                    // el lastre bloqueado ahora (bytes; 0 sin simulacion)
+bool     IsRamBallast(uint64_t allocation_base); // un bloque de 256 MiB del lastre
+uint64_t SimRamVisible();                      // la RAM visible del PC simulado (bytes; 0 sin simulacion)
+uint64_t SimRamCap();                          // el maximo duro del working set del juego (bytes; 0 sin simulacion)
+// Toda llamada al working set del emulador pasa por aqui (tamanos del juego, sin el lastre; flags QUOTA_LIMITS_*): sin la
+// simulacion es SetProcessWorkingSetSizeEx tal cual; con ella el maximo duro se queda (tope + lastre), el lastre se suma al
+// minimo y un minimo duro que ese PC no podria dar (mas que su RAM menos 4 GiB) se rechaza.
+bool     SetWorkingSetLimits(uint64_t minimum, uint64_t maximum, uint32_t flags);
+// (ramsim, port viejo cpu-vieja) KYTY_SIM_CPU_VIEJA=1: EcoQoS + ciclo de trabajo (KYTY_SIM_CPU_VIEJA_PCT, 70 %) para todo el
+// proceso, y la mascara de la CPU vieja (SimCpus::g_vieja_mask). Una vez, antes de los hilos del juego. Sin ella: nada.
+void     StartCpuVieja();
 // (vramfix) KYTY_SIMULATE_VRAM_MB: la VRAM que retiene la simulacion (vma.cpp). Antes 0 siempre: el overlay y la
 // linea [vram] (DXGI, todo el proceso) contaban el lastre como del juego (~13 GB con 8 GB simulados).
 inline std::atomic<uint64_t> g_simulation_ballast {0};

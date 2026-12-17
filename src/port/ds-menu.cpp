@@ -8994,17 +8994,14 @@ void Sample(LogState& L,
 			const double gb = 1024.0 * 1024.0 * 1024.0;
 			// (11-12) Simular 16 GB RAM: as the RAM guard counts it (the emulator's working set + 4 GB for Windows), not the
 			// bigger PC's whole use.
-			PROCESS_MEMORY_COUNTERS pmc {};
-			const double ws = GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)) != 0 ? static_cast<double>(pmc.WorkingSetSize) / gb : 0.0;
 			// (11-12) A 16 GB PC never shows more than 16 GB in use (the rest goes to its page file): capped.
 			// (sim-ram6) RAM simulada (sim_ram 8/16): that PC's total, and in use this PC's real use less the ballast
 			// (Windows, every program and the game: the ballast keeps the rest of this PC's RAM out). Before: the game + 3 GB.
 			const double sim_gb  = g_rt.launched.sim_ram == "8" ? 8.0 : g_rt.launched.sim_ram == "16" ? 16.0 : g_rt.launched.simulate_ram16 ? 16.0 : 0.0;
 			const uint64_t in_use = ms.ullTotalPhys - std::min<uint64_t>(ms.ullTotalPhys, ms.ullAvailPhys + LocalPlatform::RamBallastBytes());
-			// (vramfix) En este fork no hay lastre de RAM (RamBallastBytes 0): in_use era todo el PC de 64 GB (24 GB) y
-			// el tope lo dejaba clavado en 16. Sin lastre: el emulador (working set) + 3 GB de Windows y programas.
-			const double sim_use = LocalPlatform::RamBallastBytes() == 0 ? ws + 3.0 : static_cast<double>(in_use) / gb;
-			const double used  = sim_gb > 0 ? std::min(sim_use, sim_gb) : static_cast<double>(ms.ullTotalPhys - ms.ullAvailPhys) / gb;
+			// (ramsim) Con el lastre real (local-platform.cpp HoldRamBallast) esto es la RAM de verdad usada por Windows,
+			// los programas y el juego frente a la simulada, como en el port viejo (fuera el "emulador + 3 GB" de 6f1a81544).
+			const double used  = sim_gb > 0 ? std::min(static_cast<double>(in_use) / gb, sim_gb) : static_cast<double>(ms.ullTotalPhys - ms.ullAvailPhys) / gb;
 			const double total = sim_gb > 0 ? sim_gb : static_cast<double>(ms.ullTotalPhys) / gb;
 			rows.push_back({"RAM", Fmt("%.1f / %.0f GB", used, total), UseColor(used, total)});
 			const double climit = static_cast<double>(ms.ullTotalPageFile) / gb,

@@ -76,6 +76,7 @@
 // NativeMemory::Store() (Libs::LibKernel::Memory::NativeMemory), so the [ram] line (ds-metricas.h, ::NativeMemory) read
 // a null store: "comprometida 0.0 GB (toda, sin mem-nativa)" with mem-nativa active. One Store() for the whole exe now.
 #include "local/native-memory.h"
+#include "local/local-platform.h" // (ramsim) SetWorkingSetLimits, RamBallastBytes
 
 extern "C" {
 extern volatile std::atomic_uint32_t kyty_local_speculate_mode; // KYTY_SPECULATE (graphics/guest_gpu/speculation.cpp)
@@ -2154,8 +2155,9 @@ static void KeepResident() {
 	MEMORYSTATUSEX status {sizeof(status)};
 	if (!GlobalMemoryStatusEx(&status)) return;
 	floor          = std::min<uint64_t>(floor, status.ullTotalPhys / 5 * 2);
-	const bool set = SetProcessWorkingSetSizeEx(GetCurrentProcess(), floor, status.ullTotalPhys,
-	                                            QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE) != 0;
+	// (ramsim) Por SetWorkingSetLimits: con la RAM simulada, en terminos del juego (sin el lastre) y con su tope.
+	const bool set = LocalPlatform::SetWorkingSetLimits(floor, status.ullTotalPhys,
+	                                                    QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
 	std::printf("Memory: %llu MiB of the emulator kept in RAM at least (KYTY_RESIDENT_MB)%s\n",
 	            static_cast<unsigned long long>(floor >> 20u), set ? "" : ": refused by Windows");
 	if (!set) std::printf("Memory: SetProcessWorkingSetSizeEx failed (error %lu)\n", GetLastError());
@@ -2168,7 +2170,11 @@ static void AllowHotReadLocks() {
 	DWORD  flags   = 0;
 	if (GetProcessWorkingSetSizeEx(GetCurrentProcess(), &minimum, &maximum, &flags) == 0) return;
 	constexpr SIZE_T Budget = SIZE_T {40} << 20u; // 8192 pages and room
-	if (SetProcessWorkingSetSizeEx(GetCurrentProcess(), minimum + Budget, std::max(maximum, minimum + Budget), flags) == 0)
+	// (ramsim) Con la RAM simulada los tamanos leidos llevan el lastre: SetWorkingSetLimits los quiere sin el.
+	const SIZE_T ballast = static_cast<SIZE_T>(LocalPlatform::RamBallastBytes());
+	minimum -= std::min(minimum, ballast);
+	maximum -= std::min(maximum, ballast);
+	if (!LocalPlatform::SetWorkingSetLimits(minimum + Budget, std::max(maximum, minimum + Budget), flags))
 		std::printf("Memory: SetProcessWorkingSetSizeEx for the locked pages failed (error %lu)\n", GetLastError());
 }
 #endif

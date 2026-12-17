@@ -116,6 +116,13 @@ inline void SampleMemory() {
 		return;
 	constexpr double Gb    = 1024.0 * 1024.0 * 1024.0;
 	const uint64_t   reads = PageReads();
+	// (ramsim, port viejo sim-ram3) RAM simulada: el total es el del PC simulado y el lastre (de la prueba, bloqueado) sale
+	// de las cifras del emulador. Lo disponible ya es lo que queda de verdad (el lastre no esta disponible).
+	if (const uint64_t lastre = LocalPlatform::RamBallastBytes(); lastre != 0) {
+		if (const uint64_t sim = LocalPlatform::SimRamVisible(); sim != 0) status.ullTotalPhys = sim;
+		process.WorkingSetSize -= std::min<SIZE_T>(process.WorkingSetSize, static_cast<SIZE_T>(lastre));
+		process.PrivateUsage -= std::min<SIZE_T>(process.PrivateUsage, static_cast<SIZE_T>(lastre));
+	}
 	std::printf("[ram] disponible %.1f GB de %.1f GB, emulador en RAM %.1f GB, comprometido %.1f GB, memoria del juego "
 	            "comprometida %.1f GB%s, lecturas de disco por paginacion %llu%s\n",
 	            static_cast<double>(status.ullAvailPhys) / Gb, static_cast<double>(status.ullTotalPhys) / Gb,

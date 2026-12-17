@@ -135,6 +135,10 @@ static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& 
 	Config::Load(cfg);
 	subsystems.Initialize<Log::Lifecycle>();
 
+	// (ramsim) KYTY_SIMULATE_RAM_MB (lanzador: RAM simulada 8/16): el lastre de RAM del PC simulado, bloqueado antes de que
+	// el juego reserve su memoria (Memory::Lifecycle, abajo). Sin la variable: nada.
+	LocalPlatform::HoldRamBallast();
+
 	if (Common::File::IsFileExisting(param_json)) {
 		Loader::SystemContentLoadParamSfo(param_json);
 		if (const auto flexible_memory_size = Loader::SystemContentGetFlexibleMemorySize();
@@ -208,6 +212,8 @@ void Run(const RunOptions& options) {
 		std::printf("[x3d] CPU sets: hilos del juego en KYTY_GAME_CPUS=%s%s\n", game_cpus, ok ? "" : " (fallo: todas las CPU)");
 		std::fflush(stdout);
 	}
+
+	LocalPlatform::StartCpuVieja(); // (ramsim, port viejo cpu-vieja: KYTY_SIM_CPU_VIEJA=1 only)
 
 	// [hilos] (traído de todojuegos67-bot/kytyps5, GPL-2): optimizaciones de hilos activas en este arranque.
 	{

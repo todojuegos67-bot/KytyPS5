@@ -35,6 +35,7 @@
 #include <wintrust.h>
 
 #include "core-reserve.h"
+#include "sim-cpus.h" // (ramsim: cpu-vieja)
 #pragma comment(lib, "wintrust.lib")
 #pragma comment(lib, "crypt32.lib")
 #include <atomic>
@@ -2393,7 +2394,10 @@ MemoryUse ProcessMemory() {
 	if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters),
 	                            sizeof(counters)) == 0)
 		return {};
-	return {counters.PrivateUsage, counters.WorkingSetSize};
+	// (ramsim, port viejo sim-ram2) El lastre de KYTY_SIMULATE_RAM_MB es de la prueba, no del juego: fuera.
+	const uint64_t ballast = RamBallastBytes();
+	const uint64_t priv = counters.PrivateUsage, ws = counters.WorkingSetSize;
+	return {priv - std::min<uint64_t>(priv, ballast), ws - std::min<uint64_t>(ws, ballast)};
 }
 
 uint64_t PhysicalMemory() {
@@ -2503,7 +2507,445 @@ static uint32_t TrimHeap() {
 	return static_cast<uint32_t>(GetLastError());
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// (ramsim) Traido del port viejo (origin/kyty-base-multihilo, ram-guard.cpp HoldRamBallast + local-platform.cpp sim-ram5/6),
+// GPL-2. KYTY_SIMULATE_RAM_MB=<n> como un PC real de n MiB, entero: un lastre FIJO de (RAM de este PC - RAM visible del PC
+// simulado: n*16306/16384, un PC de 16 GB real ve 16306 MiB) comprometido y bloqueado en RAM (VirtualAlloc + VirtualLock),
+// asi Windows, los demas programas y el juego se reparten n MiB como alli, y Windows pagina cuando no caben. El juego no tiene
+// tope propio salvo la RAM simulada (maximo duro del working set). Nunca se bloquea mas de lo disponible menos 1 GiB; si al
+// arrancar no habia tanta RAM libre, crece despues cuando se libera. No se devuelve mientras el juego corre: Windows lo
+// libera al cerrar el proceso. Sin KYTY_SIMULATE_RAM_MB (o no menor que este PC): nada de esto corre.
+static std::atomic<uint64_t> g_ram_ballast_bytes {0};
+static std::atomic<uint64_t> g_ram_ballast_blocks[1024] {}; // (a lo sumo 256 GiB en bloques de 256 MiB)
+static std::atomic<uint32_t> g_ram_ballast_block_count {0};
+uint64_t RamBallastBytes() { return g_ram_ballast_bytes.load(std::memory_order_relaxed); }
+static void RegisterRamBallastBlock(uint64_t base) {
+	const uint32_t i = g_ram_ballast_block_count.load(std::memory_order_relaxed);
+	if (i >= 1024) return;
+	g_ram_ballast_blocks[i].store(base, std::memory_order_relaxed);
+	g_ram_ballast_block_count.store(i + 1, std::memory_order_release);
+}
+bool IsRamBallast(uint64_t allocation_base) {
+	const uint32_t n = g_ram_ballast_block_count.load(std::memory_order_acquire);
+	for (uint32_t i = 0; i < n; i++)
+		if (g_ram_ballast_blocks[i].load(std::memory_order_relaxed) == allocation_base) return true;
+	return false;
+}
+
+// (sim-ram5) Los limites del working set del PC simulado.
+static std::atomic<uint64_t> g_sim_total {0}, g_sim_base_cap {0}, g_sim_hard_min {0};
+static uint64_t              g_sim_game_min = 0; // el ultimo minimo pedido (en terminos del juego), bajo g_sim_mutex
+static DWORD                 g_sim_min_flag = QUOTA_LIMITS_HARDWS_MIN_DISABLE;
+static std::mutex            g_sim_mutex;
+static std::atomic<uint32_t> g_sim_refusals {0};
+
+uint64_t SimRamCap() {
+	const uint64_t base = g_sim_base_cap.load(std::memory_order_relaxed);
+	if (base == 0) return 0;
+	const uint64_t hard = g_sim_hard_min.load(std::memory_order_relaxed);
+	return hard != 0 ? std::max<uint64_t>(base, hard + (uint64_t {256} << 20u)) : base;
+}
+uint64_t SimRamVisible() { return g_sim_total.load(std::memory_order_relaxed); }
+
+static BOOL SimApplyLocked(uint64_t game_min, uint64_t game_max, DWORD min_flag) {
+	const uint64_t ballast = g_ram_ballast_bytes.load(std::memory_order_relaxed);
+	if (game_max < (uint64_t {64} << 20u)) game_max = uint64_t {64} << 20u;
+	if (game_min + (uint64_t {16} << 20u) > game_max) game_min = game_max - (uint64_t {16} << 20u);
+	if (game_min < (uint64_t {1} << 20u)) game_min = uint64_t {1} << 20u;
+	// (VirtualLock deja un poco por debajo del minimo: 64 MiB mas para las paginas bloqueadas del lastre.)
+	if (ballast != 0) {
+		game_min += uint64_t {64} << 20u;
+		game_max = std::max(game_max, game_min + (uint64_t {16} << 20u));
+	}
+	return SetProcessWorkingSetSizeEx(GetCurrentProcess(), static_cast<SIZE_T>(game_min + ballast), static_cast<SIZE_T>(game_max + ballast),
+	                                  QUOTA_LIMITS_HARDWS_MAX_ENABLE | min_flag);
+}
+
+bool SetWorkingSetLimits(uint64_t minimum, uint64_t maximum, uint32_t flags) {
+	if (g_sim_base_cap.load(std::memory_order_acquire) == 0)
+		return SetProcessWorkingSetSizeEx(GetCurrentProcess(), static_cast<SIZE_T>(minimum), static_cast<SIZE_T>(maximum), flags) != 0;
+	std::lock_guard lock(g_sim_mutex);
+	const bool  hard_min = (flags & QUOTA_LIMITS_HARDWS_MIN_ENABLE) != 0;
+	const DWORD min_flag = hard_min ? QUOTA_LIMITS_HARDWS_MIN_ENABLE
+	                                : ((flags & QUOTA_LIMITS_HARDWS_MIN_DISABLE) != 0 ? QUOTA_LIMITS_HARDWS_MIN_DISABLE : g_sim_min_flag);
+	// El Windows del PC simulado rechaza un minimo duro que no podria dar (su RAM menos 4 GiB para el): como alli.
+	const uint64_t total = g_sim_total.load(std::memory_order_relaxed);
+	if (hard_min && minimum + (uint64_t {4} << 30u) > total) {
+		if (g_sim_refusals.fetch_add(1, std::memory_order_relaxed) < 8) {
+			std::printf("[ram-sim] minimo en RAM de %llu MiB rechazado: un PC de %llu MiB no lo da (como alli)\n",
+			            static_cast<unsigned long long>(minimum >> 20u), static_cast<unsigned long long>(total >> 20u));
+			std::fflush(stdout);
+		}
+		SetLastError(ERROR_NO_SYSTEM_RESOURCES);
+		return false;
+	}
+	const uint64_t old_hard = g_sim_hard_min.load(std::memory_order_relaxed);
+	g_sim_hard_min.store(min_flag == QUOTA_LIMITS_HARDWS_MIN_ENABLE ? minimum : 0, std::memory_order_relaxed);
+	const uint64_t cap = SimRamCap();
+	// El maximo duro se queda siempre: un maximo blando del llamador pasa a ser el tope del PC simulado; uno duro, a lo sumo ese.
+	const uint64_t game_max = (flags & QUOTA_LIMITS_HARDWS_MAX_ENABLE) != 0 ? std::min(maximum, cap) : cap;
+	const BOOL     ok       = SimApplyLocked(minimum, game_max, min_flag);
+	if (ok != 0) {
+		g_sim_game_min = minimum;
+		g_sim_min_flag = min_flag;
+	} else {
+		g_sim_hard_min.store(old_hard, std::memory_order_relaxed);
+	}
+	return ok != 0;
+}
+
+static bool SimRamReapply() {
+	if (g_sim_base_cap.load(std::memory_order_acquire) == 0) return false;
+	std::lock_guard lock(g_sim_mutex);
+	return SimApplyLocked(g_sim_game_min, SimRamCap(), g_sim_min_flag) != 0;
+}
+
+static void SimRamInstall(uint64_t sim_total, uint64_t base_cap) {
+	if (sim_total == 0 || base_cap == 0) return;
+	{
+		std::lock_guard lock(g_sim_mutex);
+		SIZE_T wmin = 0, wmax = 0;
+		DWORD  flags = 0;
+		GetProcessWorkingSetSizeEx(GetCurrentProcess(), &wmin, &wmax, &flags);
+		const uint64_t ballast = g_ram_ballast_bytes.load(std::memory_order_relaxed);
+		g_sim_game_min = wmin > ballast ? wmin - ballast : (uint64_t {1} << 20u);
+		g_sim_min_flag = (flags & QUOTA_LIMITS_HARDWS_MIN_ENABLE) != 0 ? QUOTA_LIMITS_HARDWS_MIN_ENABLE : QUOTA_LIMITS_HARDWS_MIN_DISABLE;
+		g_sim_hard_min.store(g_sim_min_flag == QUOTA_LIMITS_HARDWS_MIN_ENABLE ? g_sim_game_min : 0, std::memory_order_relaxed);
+		g_sim_total.store(sim_total, std::memory_order_relaxed);
+		g_sim_base_cap.store(base_cap, std::memory_order_release);
+	}
+	SimRamReapply();
+}
+
+namespace {
+constexpr uint64_t    kSimChunk      = 256ull << 20u;
+constexpr uint64_t    kSimSpare      = 1ull << 30u; // nunca bloqueado: lo disponible ahora menos esto, como mucho
+constexpr uint64_t    kCalVisibleMiB = 16306;       // la RAM visible de un PC de 16 GB real (de 16384)
+std::vector<void*>    g_sim_chunks;                 // (solo el hilo del lastre)
+uint64_t              g_sim_visible = 0;            // RAM visible del PC simulado (MiB)
+uint64_t              g_sim_target  = 0;            // el lastre pedido (bytes): RAM de este PC - la simulada
+std::atomic<uint32_t> g_sim_lock_failures {0};
+
+uint64_t SimRoom() {
+	MEMORYSTATUSEX status {};
+	status.dwLength = sizeof(status);
+	if (GlobalMemoryStatusEx(&status) == 0) return 0;
+	return status.ullAvailPhys > kSimSpare ? status.ullAvailPhys - kSimSpare : 0;
+}
+
+// Hasta n bloques mas (n <= 8): primero se sube el minimo del working set (VirtualLock lo necesita), luego se comprometen y
+// bloquean en paralelo. Devuelve los bloqueados.
+uint32_t SimGrow(uint32_t n) {
+	const uint64_t before = g_ram_ballast_bytes.load(std::memory_order_relaxed);
+	g_ram_ballast_bytes.store(before + n * kSimChunk, std::memory_order_relaxed);
+	if (!SimRamReapply()) {
+		g_ram_ballast_bytes.store(before, std::memory_order_relaxed);
+		SimRamReapply();
+		g_sim_lock_failures.fetch_add(1, std::memory_order_relaxed);
+		return 0;
+	}
+	void*       blocks[8] {};
+	std::thread workers[8];
+	for (uint32_t i = 0; i < n; i++)
+		workers[i] = std::thread([&blocks, i] {
+			void* p = VirtualAlloc(nullptr, kSimChunk, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+			if (p != nullptr && VirtualLock(p, kSimChunk) == 0) { // (VirtualLock trae las paginas: no hace falta tocarlas)
+				VirtualFree(p, 0, MEM_RELEASE);
+				p = nullptr;
+			}
+			blocks[i] = p;
+		});
+	uint32_t ok = 0;
+	for (uint32_t i = 0; i < n; i++) {
+		workers[i].join();
+		if (blocks[i] == nullptr) {
+			g_sim_lock_failures.fetch_add(1, std::memory_order_relaxed);
+			continue;
+		}
+		RegisterRamBallastBlock(reinterpret_cast<uint64_t>(blocks[i]));
+		g_sim_chunks.push_back(blocks[i]);
+		ok++;
+	}
+	g_ram_ballast_bytes.store(before + ok * kSimChunk, std::memory_order_relaxed);
+	if (ok != n) SimRamReapply(); // (el minimo vuelve a lo bloqueado)
+	return ok;
+}
+
+// El lastre hacia su objetivo, hasta donde deja la RAM disponible de este PC (nunca menos de 1 GiB disponible).
+void SimFill() {
+	for (;;) {
+		const uint64_t have = g_ram_ballast_bytes.load(std::memory_order_relaxed);
+		if (have + kSimChunk > g_sim_target) return;
+		const uint64_t want = std::min(g_sim_target - have, SimRoom());
+		const uint32_t n    = static_cast<uint32_t>(std::min<uint64_t>(8, want / kSimChunk));
+		if (n == 0 || SimGrow(n) == 0) return;
+	}
+}
+
+void SimRamReport(double ms) {
+	MEMORYSTATUSEX status {};
+	status.dwLength = sizeof(status);
+	GlobalMemoryStatusEx(&status);
+	const uint64_t have = g_ram_ballast_bytes.load(std::memory_order_relaxed);
+	const uint64_t game = std::min<uint64_t>(g_sim_visible << 20u, status.ullAvailPhys);
+	std::printf("[ram-sim] lastre %.1f GB bloqueado; disponible para el juego/emulador %.1f GB (PC de %.1f GB simulado; lastre "
+	            "previsto %.1f GB, %.0f ms, bloqueos fallidos %u; RAM de este PC %.1f GB)%s\n",
+	            static_cast<double>(have) / (1ull << 30u), static_cast<double>(game) / (1ull << 30u),
+	            static_cast<double>(g_sim_visible) / 1024.0, static_cast<double>(g_sim_target) / (1ull << 30u), ms,
+	            g_sim_lock_failures.load(std::memory_order_relaxed), static_cast<double>(status.ullTotalPhys) / (1ull << 30u),
+	            have + kSimChunk <= g_sim_target ? "; REDUCIDO: no habia tanta RAM libre (se completa cuando se libere)" : "");
+	std::fflush(stdout);
+}
+
+// Si al arrancar falto RAM (otros programas la tenian): crece cuando se libera, nunca se devuelve.
+void SimRamThread() {
+	SetThreadDescription(GetCurrentThread(), L"Kyty.SimRam");
+	bool told = false;
+	while (g_ram_ballast_bytes.load(std::memory_order_relaxed) + kSimChunk <= g_sim_target) {
+		std::this_thread::sleep_for(std::chrono::seconds(5));
+		SimFill();
+		if (!told && g_ram_ballast_bytes.load(std::memory_order_relaxed) + kSimChunk > g_sim_target) {
+			told = true;
+			SimRamReport(0.0);
+		}
+	}
+}
+} // namespace
+
+void HoldRamBallast() {
+	static std::once_flag once;
+	std::call_once(once, [] {
+		const char* text = std::getenv("KYTY_SIMULATE_RAM_MB");
+		if (text == nullptr || *text == '\0') return;
+		const uint64_t want = std::strtoull(text, nullptr, 10) << 20u;
+		MEMORYSTATUSEX status {};
+		status.dwLength = sizeof(status);
+		if (want == 0 || GlobalMemoryStatusEx(&status) == 0) return;
+		g_sim_visible = (want >> 20u) * kCalVisibleMiB / 16384;
+		if (status.ullTotalPhys <= (g_sim_visible << 20u) + kSimChunk) {
+			std::printf("[ram-sim] KYTY_SIMULATE_RAM_MB=%llu: este PC no tiene mas RAM (%llu MiB): sin simulacion\n",
+			            static_cast<unsigned long long>(want >> 20u), static_cast<unsigned long long>(status.ullTotalPhys >> 20u));
+			std::fflush(stdout);
+			g_sim_visible = 0;
+			return;
+		}
+		g_sim_target = (status.ullTotalPhys - (g_sim_visible << 20u)) / kSimChunk * kSimChunk;
+		// (Las llamadas al working set pasan por el minimo del lastre; el maximo propio del juego es la RAM simulada.)
+		SimRamInstall(g_sim_visible << 20u, g_sim_visible << 20u);
+		// Antes de que el juego reserve su memoria: el primer llenado aqui mismo (8 bloques a la vez), el resto en segundo plano.
+		const auto t0 = std::chrono::steady_clock::now();
+		SimFill();
+		SimRamReport(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+		if (g_ram_ballast_bytes.load(std::memory_order_relaxed) + kSimChunk <= g_sim_target) std::thread(SimRamThread).detach();
+	});
+}
+
+// (ramsim) Traido tal cual del port viejo (local-platform.cpp, GPL-2).
+// (cpu-vieja, 11-30) KYTY_SIM_CPU_VIEJA=1: the 4 first physical cores (their 8 SMT threads) of the CCD without 3D V-Cache.
+namespace {
+struct ViejaPick {
+	uint64_t    mask     = 0;
+	uint64_t    l3_bytes = 0; // the chosen CCD's L3 (0: unknown)
+	int         cores    = 0;
+	const char* why      = ""; // how the CCD was chosen
+};
+ViejaPick ViejaCompute(uint64_t system) {
+	ViejaPick pick;
+	DWORD     len = 0;
+	(void)GetLogicalProcessorInformationEx(RelationAll, nullptr, &len);
+	if (len == 0) return pick;
+	std::vector<uint8_t> buf(len);
+	auto*                base = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data());
+	if (GetLogicalProcessorInformationEx(RelationAll, base, &len) == 0) return pick;
+	struct Core {
+		uint64_t mask;
+		int      eff;
+	};
+	struct L3 {
+		uint64_t mask;
+		uint64_t bytes;
+	};
+	std::vector<Core> cores;
+	std::vector<L3>   l3s;
+	for (DWORD off = 0; off < len;) {
+		const auto* e = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + off);
+		if (e->Size == 0) break;
+		if (e->Relationship == RelationProcessorCore && e->Processor.GroupCount >= 1 && e->Processor.GroupMask[0].Group == 0) {
+			const uint64_t m = static_cast<uint64_t>(e->Processor.GroupMask[0].Mask) & system;
+			if (m != 0) cores.push_back({m, static_cast<int>(e->Processor.EfficiencyClass)});
+		} else if (e->Relationship == RelationCache && e->Cache.Level == 3 && e->Cache.GroupMask.Group == 0) {
+			const uint64_t m = static_cast<uint64_t>(e->Cache.GroupMask.Mask) & system;
+			if (m != 0) l3s.push_back({m, static_cast<uint64_t>(e->Cache.CacheSize)});
+		}
+		off += e->Size;
+	}
+	if (cores.empty()) return pick;
+	uint64_t pool = 0;
+	// 1) Asymmetric L3 (Ryzen X3D): the smallest L3's CCD (the one without V-Cache).
+	if (l3s.size() >= 2) {
+		size_t lo = 0, hi = 0;
+		for (size_t i = 0; i < l3s.size(); i++) {
+			if (l3s[i].bytes < l3s[lo].bytes) lo = i;
+			if (l3s[i].bytes > l3s[hi].bytes) hi = i;
+		}
+		if (l3s[lo].bytes < l3s[hi].bytes) {
+			pool          = l3s[lo].mask;
+			pick.l3_bytes = l3s[lo].bytes;
+			pick.why      = "CCD sin V-Cache (L3 mas pequena)";
+		}
+	}
+	// 2) Hybrid CPU: the lowest EfficiencyClass.
+	if (pool == 0) {
+		int eff_lo = cores[0].eff, eff_hi = cores[0].eff;
+		for (const auto& c: cores) {
+			if (c.eff < eff_lo) eff_lo = c.eff;
+			if (c.eff > eff_hi) eff_hi = c.eff;
+		}
+		if (eff_lo != eff_hi) {
+			for (const auto& c: cores)
+				if (c.eff == eff_lo) pool |= c.mask;
+			pick.why = "EfficiencyClass mas baja";
+		}
+	}
+	// 3) Symmetric: the first 4 cores.
+	if (pool == 0) {
+		pool     = system;
+		pick.why = "CPU simetrica: los 4 primeros nucleos";
+	}
+	std::sort(cores.begin(), cores.end(),
+	          [](const Core& a, const Core& b) { return std::countr_zero(a.mask) < std::countr_zero(b.mask); });
+	for (const auto& c: cores) {
+		if (pick.cores == 4) break;
+		if ((c.mask & pool) == c.mask) {
+			pick.mask |= c.mask;
+			pick.cores++;
+		}
+	}
+	if (pick.cores < 4) { // (the pool had fewer than 4 cores: the first 4 of all)
+		pick       = ViejaPick {};
+		pick.why   = "menos de 4 nucleos en el CCD: los 4 primeros";
+		for (const auto& c: cores) {
+			if (pick.cores == 4) break;
+			pick.mask |= c.mask;
+			pick.cores++;
+		}
+	}
+	if (pick.l3_bytes == 0)
+		for (const auto& l: l3s)
+			if ((l.mask & pick.mask) != 0) {
+				pick.l3_bytes = l.bytes;
+				break;
+			}
+	return pick;
+}
+uint64_t ViejaMaskHook(uint64_t system) {
+	return ViejaCompute(system).mask;
+}
+[[maybe_unused]] const bool g_vieja_hook = [] {
+	SimCpus::g_vieja_mask = &ViejaMaskHook;
+	return true;
+}();
+
+// The duty cycle: every period the process's other threads run pct % of it and are suspended the rest (a slower clock
+// for all of them at once; a short period, so no frame sees a long stop). The thread list is refreshed every 250 ms,
+// never while they are suspended (no lock or allocation is taken then).
+void ViejaDutyThread(int pct, int period_us) {
+	(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+	HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+	if (timer == nullptr) timer = CreateWaitableTimerW(nullptr, TRUE, nullptr);
+	if (timer == nullptr) return;
+	const DWORD                           self = GetCurrentThreadId();
+	const DWORD                           pid  = GetCurrentProcessId();
+	std::vector<std::pair<DWORD, HANDLE>> threads;
+	std::vector<HANDLE>                   stopped;
+	const auto                            wait_us = [&](int us) {
+        LARGE_INTEGER due;
+        due.QuadPart = -static_cast<LONGLONG>(us) * 10;
+        if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE) != 0) (void)WaitForSingleObject(timer, INFINITE);
+	};
+	const auto refresh = [&]() {
+		HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+		if (snap == INVALID_HANDLE_VALUE) return;
+		std::vector<std::pair<DWORD, HANDLE>> next;
+		THREADENTRY32                         te {};
+		te.dwSize = sizeof(te);
+		for (BOOL ok = Thread32First(snap, &te); ok != 0; ok = Thread32Next(snap, &te)) {
+			if (te.th32OwnerProcessID != pid || te.th32ThreadID == self) continue;
+			HANDLE h = nullptr;
+			for (auto& t: threads)
+				if (t.first == te.th32ThreadID) {
+					h        = t.second;
+					t.second = nullptr;
+				}
+			if (h == nullptr) h = OpenThread(THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID);
+			if (h != nullptr) next.emplace_back(te.th32ThreadID, h);
+		}
+		CloseHandle(snap);
+		for (auto& t: threads)
+			if (t.second != nullptr) CloseHandle(t.second);
+		threads.swap(next);
+		stopped.reserve(threads.size());
+	};
+	const int run_us  = period_us * pct / 100;
+	const int stop_us = period_us - run_us;
+	auto      last    = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+	for (;;) {
+		if (const auto now = std::chrono::steady_clock::now(); now - last >= std::chrono::milliseconds(250)) {
+			refresh();
+			last = now;
+		}
+		wait_us(run_us);
+		stopped.clear();
+		for (const auto& t: threads)
+			if (SuspendThread(t.second) != static_cast<DWORD>(-1)) stopped.push_back(t.second);
+		wait_us(stop_us);
+		for (HANDLE h: stopped)
+			(void)ResumeThread(h);
+	}
+}
+} // namespace
+
+void StartCpuVieja() {
+	if (!SimCpus::Vieja()) return;
+	DWORD_PTR process = 0, system = 0;
+	(void)GetProcessAffinityMask(GetCurrentProcess(), &process, &system);
+	const ViejaPick pick = ViejaCompute(static_cast<uint64_t>(system));
+	// Frequency, from inside the process (Windows' power settings untouched): EcoQoS asks for the efficient clock.
+	PROCESS_POWER_THROTTLING_STATE eco {};
+	eco.Version          = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+	eco.ControlMask      = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+	eco.StateMask        = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+	const bool eco_ok    = SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &eco, sizeof(eco)) != 0;
+	int        pct       = 70;
+	int        period_us = 1000;
+	if (const char* v = std::getenv("KYTY_SIM_CPU_VIEJA_PCT"); v != nullptr && *v != '\0') pct = std::atoi(v);
+	if (const char* v = std::getenv("KYTY_SIM_CPU_VIEJA_PERIODO_US"); v != nullptr && *v != '\0') period_us = std::atoi(v);
+	pct       = std::clamp(pct, 10, 100);
+	period_us = std::clamp(period_us, 500, 20000);
+	char   cpus[200] = {};
+	size_t at        = 0;
+	for (int bit = 0; bit < 64 && at + 4 < sizeof(cpus); bit++)
+		if (((pick.mask >> bit) & 1u) != 0)
+			at += static_cast<size_t>(std::snprintf(cpus + at, sizeof(cpus) - at, at == 0 ? "%d" : ",%d", bit));
+	std::printf("[cpu-vieja] %d nucleos / %d hilos (CPUs %s, mascara 0x%llx; %s) | L3 del CCD %llu MiB | frecuencia: EcoQoS %s"
+	            " + ciclo de trabajo %d %% (periodo %d us)%s\n",
+	            pick.cores, std::popcount(pick.mask), cpus, static_cast<unsigned long long>(pick.mask), pick.why,
+	            static_cast<unsigned long long>(pick.l3_bytes >> 20u), eco_ok ? "puesto" : "fallo", pct, period_us,
+	            pct >= 100 ? " (ciclo apagado: 100 %)" : "");
+	std::fflush(stdout);
+	if (pct < 100) std::thread(ViejaDutyThread, pct, period_us).detach();
+}
+
 #else
+
+// (ramsim) El lastre de RAM de la simulacion solo existe en Windows.
+uint64_t RamBallastBytes() { return 0; }
+bool     IsRamBallast(uint64_t) { return false; }
+uint64_t SimRamCap() { return 0; }
+uint64_t SimRamVisible() { return 0; }
+bool     SetWorkingSetLimits(uint64_t, uint64_t, uint32_t) { return false; }
+void     HoldRamBallast() {}
+void     StartCpuVieja() {}
 
 void SetThreadName(const char* name) {
 	// (Linux takes 15 characters at most and refuses a longer name whole: the thread kept the name

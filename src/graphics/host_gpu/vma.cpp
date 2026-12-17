@@ -47,6 +47,10 @@ static VmaAllocator          g_report_allocator = nullptr;
 static const GraphicContext* g_report_context   = nullptr;
 // Freed images kept for reuse (KYTY_IMAGE_POOL): at most 1 GiB, and a 16th of the GPU's memory budget.
 static uint64_t g_image_pool_limit = 1024ull << 20;
+// (ramsim, traido del port viejo: vram-budget) KYTY_SIMULATE_VRAM_MB en bytes (0: sin simulacion). El presupuesto es el
+// del driver de esa tarjeta (~90 %: una RX 6650 XT de 8 GB da 7373 MiB) aunque el lastre haya cogido menos.
+static uint64_t g_simulated_vram = 0;
+static uint64_t SimulatedDriverBudget(uint64_t bytes) { return bytes - bytes / 10; }
 static void WriteVmaReport(const char* path) {
 	if (g_report_allocator == nullptr) return;
 	if (g_report_context != nullptr) g_report_context->LogVideoMemory("live");
@@ -122,6 +126,7 @@ bool GraphicContext::CreateAllocator() {
 			if (candidate.heapIndex == heap && candidate.propertyFlags == vk::MemoryPropertyFlagBits::eDeviceLocal) type = i;
 		}
 		const uint64_t size = physical_device_memory_properties.memoryHeaps[heap].size;
+		g_simulated_vram    = simulated > 0 && simulated < size ? simulated : 0; // (ramsim: no smaller card to simulate)
 		for (uint64_t left = simulated > 0 && simulated < size ? size - simulated : 0; left > 0 && type != UINT32_MAX;) {
 			const uint64_t                    chunk = std::min<uint64_t>(left, uint64_t {1} << 30u);
 			vk::MemoryPriorityAllocateInfoEXT priority {};
@@ -313,7 +318,14 @@ uint64_t GraphicContext::GetVideoMemoryRoom() const {
 	}
 	// (The driver's usage holds KYTY_SIMULATE_VRAM_MB's ballast: the room left is the same.)
 	const auto& budget = budgets[video];
-	return budget.budget > budget.usage ? budget.budget - budget.usage : 0;
+	uint64_t    room   = budget.budget > budget.usage ? budget.budget - budget.usage : 0;
+	// (ramsim, port viejo vram-budget) KYTY_SIMULATE_VRAM_MB: no more than that card's driver would leave.
+	if (g_simulated_vram != 0) {
+		const uint64_t usage = budget.usage - std::min<uint64_t>(budget.usage, simulation_ballast_bytes);
+		const uint64_t cap   = SimulatedDriverBudget(g_simulated_vram);
+		room                 = std::min(room, cap > usage ? cap - usage : uint64_t {0});
+	}
+	return room;
 }
 
 uint64_t GraphicContext::GetTotalMemoryBudget() const {
@@ -342,6 +354,11 @@ uint64_t GraphicContext::GetTotalMemoryBudget() const {
 	budget -= std::min(budget, simulation_ballast_bytes);
 	usage -= std::min(usage, simulation_ballast_bytes);
 	local -= std::min(local, simulation_ballast_bytes);
+	// (ramsim, port viejo vram-budget) That card's memory and driver budget whatever the ballast got.
+	if (g_simulated_vram != 0) {
+		local  = std::min(local, g_simulated_vram);
+		budget = std::min(budget, SimulatedDriverBudget(g_simulated_vram));
+	}
 	if (discrete) {
 		return budget - std::min<uint64_t>(budget / 8, 1024ull * 1024 * 1024);
 	}
