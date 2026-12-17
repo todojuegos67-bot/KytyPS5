@@ -6,6 +6,7 @@
 #include "libs/ajm/decoder.h"
 #include "libs/ajm/mp3_decoder.h"
 #include "libs/audio.h"
+#include "libs/audio_internal.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 
@@ -15,6 +16,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -125,6 +128,19 @@ constexpr uint32_t AJM_DEC_OPUS_FRAME_SAMPLES         = 960;
 
 static std::atomic_uint32_t g_ajm_next_instance {1};
 static std::atomic_uint32_t g_ajm_next_batch {1};
+
+// Jobs run when their batch starts (sceAjmBatchStart), as on the console, not when they are added: a game may add a
+// decode job before the input it names is filled (a streamed file read that completes before the batch starts) -
+// decoded at once, that input was silence or stale data. KYTY_AJM_DEFER=0: run them as they are added (as before).
+static bool AjmDeferJobs() {
+	static const bool defer = [] {
+		const char* value = std::getenv("KYTY_AJM_DEFER");
+		return value == nullptr || *value == '\0' || *value != '0';
+	}();
+	return defer;
+}
+static std::mutex                                                        g_ajm_deferred_mutex;
+static std::unordered_map<const void*, std::vector<std::function<void()>>> g_ajm_deferred;
 
 static uint32_t AjmGetFlagChannelCount(uint64_t flags) {
 	return static_cast<uint32_t>(flags & AJM_INSTANCE_FLAG_MAX_CHANNEL_MASK);
@@ -331,12 +347,22 @@ private:
 	uint32_t m_frames_per_packet = 1;
 };
 
+struct AjmInstanceStats {
+	uint32_t decodes = 0, frames = 0, riff = 0, partial = 0, no_room = 0, errors = 0, empty = 0;
+	uint64_t in_bytes = 0, out_bytes = 0;
+	float    peak = 0.0f;
+};
+
 struct AjmInstanceState {
 	uint32_t                    context = 0;
 	uint32_t                    codec   = 0;
 	uint64_t                    flags   = 0;
 	AjmGaplessState             gapless;
 	std::unique_ptr<AjmDecoder> decoder;
+	AjmInstanceStats            stats;
+	bool                        produced      = false;
+	bool                        silent_logged = false;
+	uint32_t                    gapless_loops = 0;
 };
 
 static std::mutex                                     g_ajm_instances_mutex;
@@ -425,6 +451,18 @@ static int AjmAppendJob(AjmBatchInfo* info, size_t job_size, const char* name) {
 		return AJM_ERROR_JOB_CREATION;
 	}
 
+	return OK;
+}
+
+// A job of the batch: its space taken now, its work run when the batch starts (AjmDeferJobs), or now.
+static int AjmQueueJob(AjmBatchInfo* info, size_t job_size, const char* name, std::function<void()> work) {
+	if (!AjmDeferJobs()) {
+		work();
+		return AjmAppendJob(info, job_size, name);
+	}
+	if (const int result = AjmAppendJob(info, job_size, name); result != OK) return result;
+	std::scoped_lock lock(g_ajm_deferred_mutex);
+	g_ajm_deferred[info->buffer].push_back(std::move(work));
 	return OK;
 }
 
@@ -575,6 +613,65 @@ static bool AjmCodecIsValid(uint32_t codec) {
 	}
 }
 
+// In the run log: the first decode jobs that failed (a stream the game then drops: missing voice lines), and a count.
+static void AjmLogDecodeResult(const char* job, uint32_t instance, const AjmDecodeResult& result, size_t in,
+                               size_t out) {
+	constexpr uint32_t failures = static_cast<uint32_t>(AJM_RESULT_CODEC_ERROR) | static_cast<uint32_t>(AJM_RESULT_FATAL) |
+	                              static_cast<uint32_t>(AJM_RESULT_INVALID_DATA) | static_cast<uint32_t>(AJM_RESULT_NOT_INITIALIZED) |
+	                              static_cast<uint32_t>(AJM_RESULT_INVALID_PARAMETER);
+	if ((static_cast<uint32_t>(result.result) & failures) == 0) return;
+	static std::atomic<uint32_t> count {0};
+	const auto n = count.fetch_add(1, std::memory_order_relaxed) + 1;
+	if (n <= 32 || (n & (n - 1)) == 0)
+		std::printf("AJM %s failed #%u: instance 0x%08" PRIx32 " (codec %u) result 0x%08x, in %zu, out %zu\n", job, n,
+		            instance, instance >> 14u, static_cast<unsigned>(result.result), in, out);
+}
+
+// KYTY_AUDIO_STATS: each instance's decodes over 5 s (called with g_ajm_instances_mutex held): what was decoded and
+// how loud, whether new files (RIFF headers) started, and the results that produce nothing (partial input, no room,
+// errors). A voice the game decodes as silence, or never decodes, shows here.
+static void AjmNoteDecode(uint32_t instance, AjmInstanceState& state, const void* input, size_t input_size, const void* output,
+                          const AjmDecodeResult& result) {
+	auto& st = state.stats;
+	st.decodes++;
+	st.frames += result.frames;
+	st.in_bytes += result.input_consumed;
+	st.out_bytes += result.output_written;
+	if (input != nullptr && input_size >= 4 && std::memcmp(input, "RIFF", 4) == 0) st.riff++;
+	if ((result.result & AJM_RESULT_PARTIAL_INPUT) != 0) st.partial++;
+	if ((result.result & AJM_RESULT_NOT_ENOUGH_ROOM) != 0) st.no_room++;
+	if ((result.result & (AJM_RESULT_CODEC_ERROR | AJM_RESULT_FATAL | AJM_RESULT_INVALID_DATA | AJM_RESULT_NOT_INITIALIZED |
+	                      AJM_RESULT_INVALID_PARAMETER)) != 0)
+		st.errors++;
+	if (result.output_written == 0) st.empty++;
+	const auto encoding = static_cast<int>(result.format.sample_encoding);
+	const auto bytes    = encoding == 0 ? 2u : 4u;
+	st.peak = std::max(st.peak, Libs::Audio::AudioInternal::PcmPeak(output, result.output_written / bytes, encoding, 7));
+	(void)instance;
+
+	static double last = 0.0;
+	const double  now  = Libs::Audio::AudioInternal::StatsSeconds();
+	if (last == 0.0) last = now;
+	if (now - last < 5.0) return;
+	last = now;
+	uint32_t active = 0;
+	for (const auto& [id, s]: g_ajm_instances)
+		if (s.stats.decodes != 0) active++;
+	std::printf("[ajm] %.0f s: %u instances decoded (instance: channels, rate, decodes, frames, new files, KiB in/out, peak; "
+	            "partial/no room/errors/nothing out)\n",
+	            5.0, active);
+	for (auto& [id, s]: g_ajm_instances) {
+		auto& t = s.stats;
+		if (t.decodes == 0) continue;
+		const auto format = s.decoder != nullptr ? s.decoder->GetFormat() : AjmSidebandFormat {};
+		std::printf("[ajm]  0x%05x %uch %u Hz: %u dec, %u fr, %u riff, %llu/%llu KiB, peak %.3f; %u/%u/%u/%u\n", id, format.channel_num,
+		            format.sampling_frequency, t.decodes, t.frames, t.riff, static_cast<unsigned long long>(t.in_bytes / 1024),
+		            static_cast<unsigned long long>(t.out_bytes / 1024), static_cast<double>(t.peak), t.partial, t.no_room, t.errors,
+		            t.empty);
+		t = {};
+	}
+}
+
 static AjmDecodeResult AjmDecodeInstance(uint32_t instance, const void* input, size_t input_size,
                                          void* output, size_t output_size, bool multiple_frames) {
 	std::scoped_lock lock(g_ajm_instances_mutex);
@@ -585,8 +682,44 @@ static AjmDecodeResult AjmDecodeInstance(uint32_t instance, const void* input, s
 		return result;
 	}
 
-	return state->decoder->Decode(input, input_size, output, output_size, multiple_frames,
-	                              &state->gapless);
+	const bool was_end = state->gapless.IsEnd();
+	// (KYTY_AJM_LOOP, default on.) An instance at its gapless end that is given new input goes on with it: the
+	// counters start again from the stream's params (as at its start). Before, it stayed at its end and every later
+	// decode gave nothing ([ajm-vacio] "fin gapless 1->1"): the game's looping/streamed sounds (the fire of the main
+	// menu) went silent until it restarted them.
+	static const bool loop_on_input = [] {
+		const char* v = std::getenv("KYTY_AJM_LOOP");
+		return v == nullptr || v[0] != '0';
+	}();
+	if (loop_on_input && was_end && input != nullptr && input_size != 0) {
+		state->gapless.Reset();
+		state->gapless_loops++;
+		if (state->gapless_loops <= 3 || state->gapless_loops % 100 == 0) {
+			std::printf("[ajm-bucle] instancia 0x%05x: fin gapless con %zu bytes nuevos, contadores reiniciados (#%u, limite %u)\n",
+			            instance, input_size, state->gapless_loops, state->gapless.init.total_samples);
+			std::fflush(stdout);
+		}
+	}
+	auto result = state->decoder->Decode(input, input_size, output, output_size, multiple_frames, &state->gapless);
+	// [ajm-vacio] (always, once per instance and stretch): an instance that was producing gives nothing with input.
+	if (result.output_written != 0) {
+		state->silent_logged = false;
+		state->produced      = true;
+	} else if (state->produced && !state->silent_logged && input_size != 0 && result.result == OK) {
+		state->silent_logged = true;
+		std::printf("[ajm-vacio] instancia 0x%05x codec %u flags 0x%llx: entrada %zu bytes y salida 0 (fin gapless %d->%d, "
+		            "total restante %u, skip %u, saltados %u, limite %u)\n",
+		            instance, state->codec, static_cast<unsigned long long>(state->flags), input_size, was_end ? 1 : 0,
+		            state->gapless.IsEnd() ? 1 : 0, state->gapless.current.total_samples,
+		            static_cast<unsigned>(state->gapless.current.skip_samples),
+		            static_cast<unsigned>(state->gapless.current.skipped_samples), state->gapless.init.total_samples);
+		std::fflush(stdout);
+	}
+	if (Libs::Audio::AudioInternal::StatsWanted()) AjmNoteDecode(instance, *state, input, input_size, output, result);
+	if ((result.result & (AJM_RESULT_CODEC_ERROR | AJM_RESULT_FATAL | AJM_RESULT_INVALID_DATA | AJM_RESULT_NOT_INITIALIZED |
+	                      AJM_RESULT_INVALID_PARAMETER)) != 0)
+		Libs::Audio::AudioInternal::NoteAjmError(static_cast<uint32_t>(result.result), instance, instance >> 14u);
+	return result;
 }
 
 static AjmDecodeResult AjmDecodeSplitInstance(uint32_t instance, const AjmBuffer* input_buffers,
@@ -816,6 +949,11 @@ int KYTY_SYSV_ABI AjmInstanceCreate(uint32_t context, uint32_t codec, uint64_t f
 	state.flags   = flags;
 	state.decoder = AjmCreateDecoder(codec, flags);
 
+	// (In the run log, the first instances: which codecs the game decodes with, and how many channels.)
+	static std::atomic<uint32_t> logged_instances {0};
+	if (logged_instances.fetch_add(1, std::memory_order_relaxed) < 32)
+		std::printf("AJM instance 0x%08" PRIx32 ": codec %" PRIu32 " (%s), flags 0x%016" PRIx64 ", %u channels%s\n", *instance, codec,
+		            AjmCodecName(codec), flags, AjmGetFlagChannelCount(flags), state.decoder ? "" : ", no decoder");
 	{
 		std::scoped_lock lock(g_ajm_instances_mutex);
 		g_ajm_instances[*instance] = std::move(state);
@@ -863,6 +1001,11 @@ int KYTY_SYSV_ABI AjmBatchInitialize(void* buffer, size_t size, AjmBatchInfo* in
 	EXIT_NOT_IMPLEMENTED(buffer == nullptr);
 	EXIT_NOT_IMPLEMENTED(info == nullptr);
 
+	{
+		// (Jobs added to this buffer before and never started are dropped, as a new batch overwrites them.)
+		std::scoped_lock lock(g_ajm_deferred_mutex);
+		g_ajm_deferred.erase(buffer);
+	}
 	info->buffer           = buffer;
 	info->offset           = 0;
 	info->size             = size;
@@ -887,6 +1030,17 @@ int KYTY_SYSV_ABI AjmBatchStart(uint32_t context, const AjmBatchInfo* info, int 
 	}
 
 	*batch = g_ajm_next_batch.fetch_add(1, std::memory_order_relaxed);
+
+	// The batch's jobs, in order (AjmQueueJob).
+	std::vector<std::function<void()>> jobs;
+	{
+		std::scoped_lock lock(g_ajm_deferred_mutex);
+		if (const auto found = g_ajm_deferred.find(info->buffer); found != g_ajm_deferred.end()) {
+			jobs = std::move(found->second);
+			g_ajm_deferred.erase(found);
+		}
+	}
+	for (auto& job: jobs) job();
 
 	return OK;
 }
@@ -924,38 +1078,37 @@ int KYTY_SYSV_ABI AjmBatchJobInitialize(AjmBatchInfo* info, uint32_t instance,
                                         void* result) {
 	PRINT_NAME();
 	EXIT_NOT_IMPLEMENTED(info == nullptr);
-
-	const auto decode_result =
-	    AjmInitializeInstance(instance, codec_parameters, codec_parameters_size);
-	AjmWriteResult(result, AJM_SIDEBAND_RESULT_SIZE, decode_result);
-
-	LOGF("\t instance = 0x%08" PRIx32 ", codec_parameters = 0x%016" PRIx64 ", size = 0x%016" PRIx64
-	     "\n",
-	     instance, reinterpret_cast<uint64_t>(codec_parameters),
-	     static_cast<uint64_t>(codec_parameters_size));
-	return AjmAppendJob(info, AJM_JOB_CONTROL_SIZE, "initialize");
+	// (The parameters are copied into the batch, as the console's library does.)
+	std::vector<uint8_t> parameters;
+	if (codec_parameters != nullptr && codec_parameters_size != 0) {
+		const auto* bytes = static_cast<const uint8_t*>(codec_parameters);
+		parameters.assign(bytes, bytes + codec_parameters_size);
+	}
+	return AjmQueueJob(info, AJM_JOB_CONTROL_SIZE, "initialize", [instance, parameters = std::move(parameters), result] {
+		const auto decode_result =
+		    AjmInitializeInstance(instance, parameters.empty() ? nullptr : parameters.data(), parameters.size());
+		AjmWriteResult(result, AJM_SIDEBAND_RESULT_SIZE, decode_result);
+	});
 }
 
 int KYTY_SYSV_ABI AjmBatchJobClearContext(AjmBatchInfo* info, uint32_t instance, void* result) {
 	PRINT_NAME();
 	EXIT_NOT_IMPLEMENTED(info == nullptr);
-
-	AjmDecodeResult decode_result {};
-	{
-		std::scoped_lock lock(g_ajm_instances_mutex);
-		auto*            state = AjmFindInstanceLocked(instance);
-		if (state != nullptr && state->decoder != nullptr) {
-			state->gapless.Reset();
-			state->decoder->Reset();
-			decode_result = state->decoder->MakeResult();
-		} else {
-			decode_result.result = AJM_RESULT_INVALID_PARAMETER;
+	return AjmQueueJob(info, AJM_JOB_CONTROL_SIZE, "clear-context", [instance, result] {
+		AjmDecodeResult decode_result {};
+		{
+			std::scoped_lock lock(g_ajm_instances_mutex);
+			auto*            state = AjmFindInstanceLocked(instance);
+			if (state != nullptr && state->decoder != nullptr) {
+				state->gapless.Reset();
+				state->decoder->Reset();
+				decode_result = state->decoder->MakeResult();
+			} else {
+				decode_result.result = AJM_RESULT_INVALID_PARAMETER;
+			}
 		}
-	}
-
-	AjmWriteResult(result, AJM_SIDEBAND_RESULT_SIZE, decode_result);
-	LOGF("\t instance = 0x%08" PRIx32 "\n", instance);
-	return AjmAppendJob(info, AJM_JOB_CONTROL_SIZE, "clear-context");
+		AjmWriteResult(result, AJM_SIDEBAND_RESULT_SIZE, decode_result);
+	});
 }
 
 int KYTY_SYSV_ABI AjmBatchJobDecode(AjmBatchInfo* info, uint32_t instance,
@@ -963,19 +1116,15 @@ int KYTY_SYSV_ABI AjmBatchJobDecode(AjmBatchInfo* info, uint32_t instance,
                                     void* pcm_output, size_t pcm_output_size, void* result) {
 	PRINT_NAME();
 	EXIT_NOT_IMPLEMENTED(info == nullptr);
-
-	const auto decode_result = AjmDecodeInstance(instance, bitstream_input, bitstream_input_size,
-	                                             pcm_output, pcm_output_size, true);
-	AjmWriteStreamResult(
-	    result, AJM_SIDEBAND_RESULT_SIZE + AJM_SIDEBAND_STREAM_SIZE + AJM_SIDEBAND_MFRAME_SIZE,
-	    decode_result, true);
-
-	LOGF("\t instance = 0x%08" PRIx32 ", input = 0x%016" PRIx64 ", input_size = 0x%016" PRIx64
-	     ", output = 0x%016" PRIx64 ", output_size = 0x%016" PRIx64 "\n",
-	     instance, reinterpret_cast<uint64_t>(bitstream_input),
-	     static_cast<uint64_t>(bitstream_input_size), reinterpret_cast<uint64_t>(pcm_output),
-	     static_cast<uint64_t>(pcm_output_size));
-	return AjmAppendJob(info, AJM_JOB_RUN_SIZE, "decode");
+	return AjmQueueJob(info, AJM_JOB_RUN_SIZE, "decode",
+	                   [instance, bitstream_input, bitstream_input_size, pcm_output, pcm_output_size, result] {
+		                   const auto decode_result = AjmDecodeInstance(instance, bitstream_input, bitstream_input_size,
+		                                                                pcm_output, pcm_output_size, true);
+		                   AjmLogDecodeResult("decode", instance, decode_result, bitstream_input_size, pcm_output_size);
+		                   AjmWriteStreamResult(
+		                       result, AJM_SIDEBAND_RESULT_SIZE + AJM_SIDEBAND_STREAM_SIZE + AJM_SIDEBAND_MFRAME_SIZE,
+		                       decode_result, true);
+	                   });
 }
 
 int KYTY_SYSV_ABI AjmBatchJobDecodeSingle(AjmBatchInfo* info, uint32_t instance,
@@ -983,14 +1132,15 @@ int KYTY_SYSV_ABI AjmBatchJobDecodeSingle(AjmBatchInfo* info, uint32_t instance,
                                           void* pcm_output, size_t pcm_output_size, void* result) {
 	PRINT_NAME();
 	EXIT_NOT_IMPLEMENTED(info == nullptr);
-
-	const auto decode_result = AjmDecodeInstance(instance, bitstream_input, bitstream_input_size,
-	                                             pcm_output, pcm_output_size, false);
-	AjmWriteStreamResult(result, AJM_SIDEBAND_RESULT_SIZE + AJM_SIDEBAND_STREAM_SIZE, decode_result,
-	                     false);
-
-	LOGF("\t instance = 0x%08" PRIx32 "\n", instance);
-	return AjmAppendJob(info, AJM_JOB_RUN_SIZE, "decode-single");
+	return AjmQueueJob(info, AJM_JOB_RUN_SIZE, "decode-single",
+	                   [instance, bitstream_input, bitstream_input_size, pcm_output, pcm_output_size, result] {
+		                   const auto decode_result = AjmDecodeInstance(instance, bitstream_input, bitstream_input_size,
+		                                                                pcm_output, pcm_output_size, false);
+		                   AjmLogDecodeResult("decode-single", instance, decode_result, bitstream_input_size,
+		                                      pcm_output_size);
+		                   AjmWriteStreamResult(result, AJM_SIDEBAND_RESULT_SIZE + AJM_SIDEBAND_STREAM_SIZE,
+		                                        decode_result, false);
+	                   });
 }
 
 int KYTY_SYSV_ABI AjmBatchJobDecodeSplit(AjmBatchInfo* info, uint32_t instance,
@@ -999,20 +1149,18 @@ int KYTY_SYSV_ABI AjmBatchJobDecodeSplit(AjmBatchInfo* info, uint32_t instance,
                                          void* result) {
 	PRINT_NAME();
 	EXIT_NOT_IMPLEMENTED(info == nullptr);
-
-	const auto decode_result = AjmDecodeSplitInstance(instance, input_buffers, input_buffers_num,
-	                                                  output_buffers, output_buffers_num, true);
-	AjmWriteStreamResult(
-	    result, AJM_SIDEBAND_RESULT_SIZE + AJM_SIDEBAND_STREAM_SIZE + AJM_SIDEBAND_MFRAME_SIZE,
-	    decode_result, true);
-
-	LOGF("\t instance = 0x%08" PRIx32 ", input_buffers = 0x%016" PRIx64
-	     ", input_num = 0x%016" PRIx64 ", output_buffers = 0x%016" PRIx64
-	     ", output_num = 0x%016" PRIx64 "\n",
-	     instance, reinterpret_cast<uint64_t>(input_buffers),
-	     static_cast<uint64_t>(input_buffers_num), reinterpret_cast<uint64_t>(output_buffers),
-	     static_cast<uint64_t>(output_buffers_num));
-	return AjmAppendJob(info, 16 * (input_buffers_num + output_buffers_num) + 32, "decode-split");
+	// (The buffer lists are copied into the batch: the caller's arrays may be gone when it starts.)
+	std::vector<AjmBuffer> inputs(input_buffers, input_buffers + (input_buffers != nullptr ? input_buffers_num : 0));
+	std::vector<AjmBuffer> outputs(output_buffers, output_buffers + (output_buffers != nullptr ? output_buffers_num : 0));
+	return AjmQueueJob(info, 16 * (input_buffers_num + output_buffers_num) + 32, "decode-split",
+	                   [instance, inputs = std::move(inputs), outputs = std::move(outputs), result] {
+		                   const auto decode_result = AjmDecodeSplitInstance(instance, inputs.data(), inputs.size(),
+		                                                                     outputs.data(), outputs.size(), true);
+		                   AjmLogDecodeResult("decode-split", instance, decode_result, inputs.size(), outputs.size());
+		                   AjmWriteStreamResult(
+		                       result, AJM_SIDEBAND_RESULT_SIZE + AJM_SIDEBAND_STREAM_SIZE + AJM_SIDEBAND_MFRAME_SIZE,
+		                       decode_result, true);
+	                   });
 }
 
 int KYTY_SYSV_ABI AjmBatchJobEncode(AjmBatchInfo* info, uint32_t instance, const void* pcm_input,
@@ -1042,59 +1190,52 @@ int KYTY_SYSV_ABI AjmBatchJobEncode(AjmBatchInfo* info, uint32_t instance, const
 int KYTY_SYSV_ABI AjmBatchJobGetInfo(AjmBatchInfo* info, uint32_t instance, void* result) {
 	PRINT_NAME();
 	EXIT_NOT_IMPLEMENTED(info == nullptr);
-
-	AjmDecodeResult decode_result {};
-	const auto      format = AjmGetInstanceFormat(instance, &decode_result);
-	AjmWriteFormat(result, AJM_SIDEBAND_RESULT_SIZE + AJM_SIDEBAND_FORMAT_SIZE, format,
-	               decode_result);
-
-	LOGF("\t instance = 0x%08" PRIx32 "\n", instance);
-	return AjmAppendJob(info, AJM_JOB_RUN_SIZE, "get-info");
+	return AjmQueueJob(info, AJM_JOB_RUN_SIZE, "get-info", [instance, result] {
+		AjmDecodeResult decode_result {};
+		const auto      format = AjmGetInstanceFormat(instance, &decode_result);
+		AjmWriteFormat(result, AJM_SIDEBAND_RESULT_SIZE + AJM_SIDEBAND_FORMAT_SIZE, format, decode_result);
+	});
 }
 
 int KYTY_SYSV_ABI AjmBatchJobGetCodecInfo(AjmBatchInfo* info, uint32_t instance, void* result,
                                           size_t result_size) {
 	PRINT_NAME();
 	EXIT_NOT_IMPLEMENTED(info == nullptr);
-
-	AjmDecodeResult decode_result {};
-	AjmDecoder*     decoder = nullptr;
-	(void)AjmGetInstanceFormat(instance, &decode_result, &decoder);
-	AjmWriteResult(result, result_size, decode_result);
-	AjmWriteCodecInfo(decoder, result, result_size, decode_result);
-
-	LOGF("\t instance = 0x%08" PRIx32 ", result_size = 0x%016" PRIx64 "\n", instance,
-	     static_cast<uint64_t>(result_size));
-	return AjmAppendJob(info, AJM_JOB_RUN_SIZE, "get-codec-info");
+	return AjmQueueJob(info, AJM_JOB_RUN_SIZE, "get-codec-info", [instance, result, result_size] {
+		AjmDecodeResult decode_result {};
+		AjmDecoder*     decoder = nullptr;
+		(void)AjmGetInstanceFormat(instance, &decode_result, &decoder);
+		AjmWriteResult(result, result_size, decode_result);
+		AjmWriteCodecInfo(decoder, result, result_size, decode_result);
+	});
 }
 
 int KYTY_SYSV_ABI AjmBatchJobSetGaplessDecode(AjmBatchInfo* info, uint32_t instance,
                                               const void* gapless_decode, int reset, void* result) {
 	PRINT_NAME();
 	EXIT_NOT_IMPLEMENTED(info == nullptr);
-	const auto decode_result = AjmSetGaplessDecode(instance, gapless_decode, reset);
-	AjmWriteResult(result, AJM_SIDEBAND_RESULT_SIZE, decode_result);
-	LOGF("\t instance = 0x%08" PRIx32 ", gapless_decode = 0x%016" PRIx64 ", reset = %d\n", instance,
-	     reinterpret_cast<uint64_t>(gapless_decode), reset);
-	return AjmAppendJob(info, AJM_JOB_CONTROL_SIZE, "set-gapless");
+	AjmSidebandGaplessDecode gapless {};
+	const bool               has_gapless = gapless_decode != nullptr;
+	if (has_gapless) std::memcpy(&gapless, gapless_decode, sizeof(gapless));
+	return AjmQueueJob(info, AJM_JOB_CONTROL_SIZE, "set-gapless", [instance, gapless, has_gapless, reset, result] {
+		const auto decode_result = AjmSetGaplessDecode(instance, has_gapless ? &gapless : nullptr, reset);
+		AjmWriteResult(result, AJM_SIDEBAND_RESULT_SIZE, decode_result);
+	});
 }
 
 int KYTY_SYSV_ABI AjmBatchJobGetGaplessDecode(AjmBatchInfo* info, uint32_t instance, void* result) {
 	PRINT_NAME();
 	EXIT_NOT_IMPLEMENTED(info == nullptr);
-
-	AjmDecodeResult          decode_result {};
-	AjmSidebandGaplessDecode gapless_decode {};
-	decode_result = AjmGetGaplessDecode(instance, &gapless_decode);
-	AjmWriteResult(result, AJM_SIDEBAND_RESULT_SIZE + AJM_SIDEBAND_GAPLESS_SIZE, decode_result);
-	if (result != nullptr) {
-		auto* gapless = reinterpret_cast<AjmSidebandGaplessDecode*>(static_cast<uint8_t*>(result) +
-		                                                            AJM_SIDEBAND_RESULT_SIZE);
-		*gapless      = gapless_decode;
-	}
-
-	LOGF("\t instance = 0x%08" PRIx32 "\n", instance);
-	return AjmAppendJob(info, AJM_JOB_RUN_SIZE, "get-gapless");
+	return AjmQueueJob(info, AJM_JOB_RUN_SIZE, "get-gapless", [instance, result] {
+		AjmSidebandGaplessDecode gapless_decode {};
+		const auto               decode_result = AjmGetGaplessDecode(instance, &gapless_decode);
+		AjmWriteResult(result, AJM_SIDEBAND_RESULT_SIZE + AJM_SIDEBAND_GAPLESS_SIZE, decode_result);
+		if (result != nullptr) {
+			auto* gapless = reinterpret_cast<AjmSidebandGaplessDecode*>(static_cast<uint8_t*>(result) +
+			                                                            AJM_SIDEBAND_RESULT_SIZE);
+			*gapless      = gapless_decode;
+		}
+	});
 }
 
 int KYTY_SYSV_ABI AjmBatchJobSetResampleParameters(AjmBatchInfo* info, uint32_t instance,
@@ -1104,6 +1245,12 @@ int KYTY_SYSV_ABI AjmBatchJobSetResampleParameters(AjmBatchInfo* info, uint32_t 
 	AjmWriteResult(result, AJM_SIDEBAND_RESULT_SIZE);
 	LOGF("\t instance = 0x%08" PRIx32 ", ratio = %f, flags = 0x%08" PRIx32 "\n", instance,
 	     static_cast<double>(ratio), flags);
+	{
+		// (Not done here: decoded audio keeps its rate. In the run log, the first requests.)
+		static std::atomic<uint32_t> logged {0};
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 16)
+			std::printf("AJM resample requested (ignored): instance 0x%05x ratio %f flags 0x%x\n", instance, static_cast<double>(ratio), flags);
+	}
 	return AjmAppendJob(info, AJM_JOB_SET_RESAMPLE_PARAMETERS_SIZE, "set-resample");
 }
 
@@ -1114,6 +1261,12 @@ int KYTY_SYSV_ABI AjmBatchJobSetResampleParametersEx(AjmBatchInfo* info, uint32_
 	PRINT_NAME();
 	EXIT_NOT_IMPLEMENTED(info == nullptr);
 	AjmWriteResult(result, AJM_SIDEBAND_RESULT_SIZE);
+	{
+		static std::atomic<uint32_t> logged {0};
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 16)
+			std::printf("AJM resample-ex requested (ignored): instance 0x%05x ratio %f change %f flags 0x%x\n", instance,
+			            static_cast<double>(ratio_start), static_cast<double>(ratio_change_per_sample), flags);
+	}
 	LOGF("\t instance = 0x%08" PRIx32 ", ratio_start = %f, ratio_change = %f, flags = 0x%08" PRIx32
 	     "\n",
 	     instance, static_cast<double>(ratio_start), static_cast<double>(ratio_change_per_sample),
@@ -1124,18 +1277,16 @@ int KYTY_SYSV_ABI AjmBatchJobSetResampleParametersEx(AjmBatchInfo* info, uint32_
 int KYTY_SYSV_ABI AjmBatchJobGetResampleInfo(AjmBatchInfo* info, uint32_t instance, void* result) {
 	PRINT_NAME();
 	EXIT_NOT_IMPLEMENTED(info == nullptr);
-
-	AjmDecodeResult decode_result {};
-	(void)AjmGetInstanceFormat(instance, &decode_result);
-	AjmWriteResult(result, AJM_SIDEBAND_RESULT_SIZE + AJM_SIDEBAND_RESAMPLE_INFO_SIZE,
-	               decode_result);
-	if (result != nullptr) {
-		auto* resample  = reinterpret_cast<AjmSidebandResampleInfo*>(static_cast<uint8_t*>(result) +
-		                                                             AJM_SIDEBAND_RESULT_SIZE);
-		resample->ratio = 1.0f;
-	}
-	LOGF("\t instance = 0x%08" PRIx32 "\n", instance);
-	return AjmAppendJob(info, AJM_JOB_RUN_SIZE, "get-resample-info");
+	return AjmQueueJob(info, AJM_JOB_RUN_SIZE, "get-resample-info", [instance, result] {
+		AjmDecodeResult decode_result {};
+		(void)AjmGetInstanceFormat(instance, &decode_result);
+		AjmWriteResult(result, AJM_SIDEBAND_RESULT_SIZE + AJM_SIDEBAND_RESAMPLE_INFO_SIZE, decode_result);
+		if (result != nullptr) {
+			auto* resample  = reinterpret_cast<AjmSidebandResampleInfo*>(static_cast<uint8_t*>(result) +
+			                                                             AJM_SIDEBAND_RESULT_SIZE);
+			resample->ratio = 1.0f;
+		}
+	});
 }
 
 int KYTY_SYSV_ABI AjmBatchJobGetStatistics(AjmBatchInfo* info, float interval, void* result) {
@@ -1151,20 +1302,19 @@ int KYTY_SYSV_ABI AjmBatchJobControl(AjmBatchInfo* info, uint32_t instance, uint
                                      void* sideband_output, size_t sideband_output_size) {
 	PRINT_NAME();
 	EXIT_NOT_IMPLEMENTED(info == nullptr);
-
-	AjmDecoder*      decoder       = nullptr;
-	AjmGaplessState* gapless       = nullptr;
-	const auto       decode_result = AjmControlInstance(instance, flags, sideband_input,
-	                                                    sideband_input_size, &decoder, &gapless);
-	AjmWriteSideband(flags, sideband_output, sideband_output_size, decoder, gapless, decode_result);
-
-	LOGF("\t instance = 0x%08" PRIx32 ", flags = 0x%016" PRIx64 ", input = 0x%016" PRIx64
-	     ", input_size = 0x%016" PRIx64 ", output = 0x%016" PRIx64 ", output_size = 0x%016" PRIx64
-	     "\n",
-	     instance, flags, reinterpret_cast<uint64_t>(sideband_input),
-	     static_cast<uint64_t>(sideband_input_size), reinterpret_cast<uint64_t>(sideband_output),
-	     static_cast<uint64_t>(sideband_output_size));
-	return AjmAppendJob(info, AJM_JOB_CONTROL_SIZE, "control");
+	std::vector<uint8_t> input;
+	if (sideband_input != nullptr && sideband_input_size != 0) {
+		const auto* bytes = static_cast<const uint8_t*>(sideband_input);
+		input.assign(bytes, bytes + sideband_input_size);
+	}
+	return AjmQueueJob(info, AJM_JOB_CONTROL_SIZE, "control",
+	                   [instance, flags, input = std::move(input), sideband_output, sideband_output_size] {
+		                   AjmDecoder*      decoder = nullptr;
+		                   AjmGaplessState* gapless = nullptr;
+		                   const auto decode_result = AjmControlInstance(instance, flags, input.empty() ? nullptr : input.data(),
+		                                                                 input.size(), &decoder, &gapless);
+		                   AjmWriteSideband(flags, sideband_output, sideband_output_size, decoder, gapless, decode_result);
+	                   });
 }
 
 int KYTY_SYSV_ABI AjmBatchJobRun(AjmBatchInfo* info, uint32_t instance, uint64_t flags,
@@ -1173,22 +1323,17 @@ int KYTY_SYSV_ABI AjmBatchJobRun(AjmBatchInfo* info, uint32_t instance, uint64_t
                                  size_t sideband_output_size) {
 	PRINT_NAME();
 	EXIT_NOT_IMPLEMENTED(info == nullptr);
-
-	auto decode_result =
-	    AjmDecodeInstance(instance, data_input, data_input_size, data_output, data_output_size,
-	                      (flags & AJM_FLAG_RUN_MULTIPLE_FRAMES) != 0);
-	AjmDecoder*      decoder = nullptr;
-	AjmGaplessState* gapless = nullptr;
-	(void)AjmGetInstanceFormat(instance, nullptr, &decoder, &gapless);
-	AjmWriteSideband(flags, sideband_output, sideband_output_size, decoder, gapless, decode_result);
-
-	LOGF("\t instance = 0x%08" PRIx32 ", flags = 0x%016" PRIx64 ", input = 0x%016" PRIx64
-	     ", input_size = 0x%016" PRIx64 ", output = 0x%016" PRIx64 ", output_size = 0x%016" PRIx64
-	     "\n",
-	     instance, flags, reinterpret_cast<uint64_t>(data_input),
-	     static_cast<uint64_t>(data_input_size), reinterpret_cast<uint64_t>(data_output),
-	     static_cast<uint64_t>(data_output_size));
-	return AjmAppendJob(info, AJM_JOB_RUN_SIZE, "run");
+	return AjmQueueJob(info, AJM_JOB_RUN_SIZE, "run",
+	                   [instance, flags, data_input, data_input_size, data_output, data_output_size, sideband_output,
+	                    sideband_output_size] {
+		                   auto decode_result = AjmDecodeInstance(instance, data_input, data_input_size, data_output,
+		                                                          data_output_size, (flags & AJM_FLAG_RUN_MULTIPLE_FRAMES) != 0);
+		                   AjmLogDecodeResult("run", instance, decode_result, data_input_size, data_output_size);
+		                   AjmDecoder*      decoder = nullptr;
+		                   AjmGaplessState* gapless = nullptr;
+		                   (void)AjmGetInstanceFormat(instance, nullptr, &decoder, &gapless);
+		                   AjmWriteSideband(flags, sideband_output, sideband_output_size, decoder, gapless, decode_result);
+	                   });
 }
 
 int KYTY_SYSV_ABI AjmBatchJobRunSplit(AjmBatchInfo* info, uint32_t instance, uint64_t flags,
@@ -1197,22 +1342,19 @@ int KYTY_SYSV_ABI AjmBatchJobRunSplit(AjmBatchInfo* info, uint32_t instance, uin
                                       void* sideband_output, size_t sideband_output_size) {
 	PRINT_NAME();
 	EXIT_NOT_IMPLEMENTED(info == nullptr);
-
-	auto decode_result =
-	    AjmDecodeSplitInstance(instance, input_buffers, input_buffers_num, output_buffers,
-	                           output_buffers_num, (flags & AJM_FLAG_RUN_MULTIPLE_FRAMES) != 0);
-	AjmDecoder*      decoder = nullptr;
-	AjmGaplessState* gapless = nullptr;
-	(void)AjmGetInstanceFormat(instance, nullptr, &decoder, &gapless);
-	AjmWriteSideband(flags, sideband_output, sideband_output_size, decoder, gapless, decode_result);
-
-	LOGF("\t instance = 0x%08" PRIx32 ", flags = 0x%016" PRIx64 ", input_buffers = 0x%016" PRIx64
-	     ", input_num = 0x%016" PRIx64 ", output_buffers = 0x%016" PRIx64
-	     ", output_num = 0x%016" PRIx64 "\n",
-	     instance, flags, reinterpret_cast<uint64_t>(input_buffers),
-	     static_cast<uint64_t>(input_buffers_num), reinterpret_cast<uint64_t>(output_buffers),
-	     static_cast<uint64_t>(output_buffers_num));
-	return AjmAppendJob(info, 16 * (input_buffers_num + output_buffers_num) + 32, "run-split");
+	std::vector<AjmBuffer> inputs(input_buffers, input_buffers + (input_buffers != nullptr ? input_buffers_num : 0));
+	std::vector<AjmBuffer> outputs(output_buffers, output_buffers + (output_buffers != nullptr ? output_buffers_num : 0));
+	return AjmQueueJob(info, 16 * (input_buffers_num + output_buffers_num) + 32, "run-split",
+	                   [instance, flags, inputs = std::move(inputs), outputs = std::move(outputs), sideband_output,
+	                    sideband_output_size] {
+		                   auto decode_result = AjmDecodeSplitInstance(instance, inputs.data(), inputs.size(), outputs.data(),
+		                                                               outputs.size(), (flags & AJM_FLAG_RUN_MULTIPLE_FRAMES) != 0);
+		                   AjmLogDecodeResult("run-split", instance, decode_result, inputs.size(), outputs.size());
+		                   AjmDecoder*      decoder = nullptr;
+		                   AjmGaplessState* gapless = nullptr;
+		                   (void)AjmGetInstanceFormat(instance, nullptr, &decoder, &gapless);
+		                   AjmWriteSideband(flags, sideband_output, sideband_output_size, decoder, gapless, decode_result);
+	                   });
 }
 
 const char* KYTY_SYSV_ABI AjmStrError(int error) {
