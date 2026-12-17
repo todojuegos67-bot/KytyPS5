@@ -227,6 +227,7 @@ struct Settings {
 	std::string rt_refl_sharp = "0"; // (refl-sharp-1031) nitidez_reflejos_rt: 0 Normal, 1 Alta, 2 Maxima (KYTY_RT_REFLECTIONS_SHARP)
 	std::string rt_refl_waves = "0"; // (refl-sharp-1031) ondas_agua_reflejos: 0 Como ahora, 1 Suaves, 2 Espejo (KYTY_RT_REFLECTIONS_WATER_WAVES)
 	std::string rt_ssgi = "0";       // luz_rt_pantalla: Luz RT (SSGI) 0 No, 1 Media, 2 Alta, 3 Ultra, 4 Extremo (KYTY_SSGI)
+	std::string ssr = "0";           // (fork-weave-efectos) reflejos_pantalla: Reflejos en pantalla 0 No, 1 Bajo, 2 Medio, 3 Alto (KYTY_SSR)
 	std::string rt_shadows = "0";    // sombras_rt: Sombras RT de pantalla 0-3 (KYTY_RT_SHADOWS, strength 0.35 / 0.5 / 0.7)
 	std::string ao = "0";            // oclusion_ao: Path tracing 0-3 (KYTY_AO + KYTY_AO_HW, ds-ptao-1029); default No
 	std::string smoke = "1";         // humo_particulas: Humo y particulas 0 No, 1 Suave (KYTY_SMOKE, ds-particles-1029; ds-pc-port10: no Antorchas level); default Suave

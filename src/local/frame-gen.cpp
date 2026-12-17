@@ -2429,6 +2429,34 @@ void OnDraw(uint64_t vs_hash, std::span<const uint32_t> srt) {
 	g_camera.valid      = true;
 }
 
+// (fork-weave-efectos) La cámara del G-buffer para los pases de pantalla (SSR: el giro mundo -> vista y la vertical),
+// aparte de la de la frame generation (g_camera, que PrepareInputs consume): solo se llama con GbufWanted(); guarda la
+// view-projection del último draw del G-buffer y cuándo. Solo lectura del SRT ya preparado del draw.
+namespace {
+std::mutex                            g_fx_cam_mutex;
+std::array<float, 16>                 g_fx_cam_vp {};
+std::chrono::steady_clock::time_point g_fx_cam_time {};
+bool                                  g_fx_cam_have = false;
+} // namespace
+void EfectosOnDraw(uint64_t vs_hash, std::span<const uint32_t> srt) {
+	if (srt.size() < SrtViewProj + 16 || !IsGbufferVertexShader(vs_hash)) return;
+	std::array<float, 16> vp {};
+	for (uint32_t i = 0; i < 16; ++i) {
+		vp[i] = AsFloat(srt[SrtViewProj + i]);
+		if (!std::isfinite(vp[i])) return;
+	}
+	std::lock_guard lock(g_fx_cam_mutex);
+	g_fx_cam_vp   = vp;
+	g_fx_cam_time = std::chrono::steady_clock::now();
+	g_fx_cam_have = true;
+}
+bool EfectosViewProj(std::array<float, 16>& vp) {
+	std::lock_guard lock(g_fx_cam_mutex);
+	if (!g_fx_cam_have || std::chrono::steady_clock::now() - g_fx_cam_time > std::chrono::milliseconds(250)) return false;
+	vp = g_fx_cam_vp;
+	return true;
+}
+
 void NoteScene() {
 	g_scene.store(true, std::memory_order_relaxed);
 }

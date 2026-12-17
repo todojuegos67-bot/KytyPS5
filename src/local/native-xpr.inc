@@ -3821,6 +3821,8 @@ bool RenderExecutor::NativeXprEmit(CommandBuffer& buffer, NativeXprRecord& recor
 	if (FrameGen::Enabled() && record.stage_count > 0 && record.stages[0].program != nullptr) {
 		FrameGen::OnDraw(record.stages[0].program->shader_hash, record.stages[0].flattened);
 	}
+	if (FrameGen::GbufWanted() && record.stage_count > 0 && record.stages[0].program != nullptr) // (fork-weave-efectos)
+		FrameGen::EfectosOnDraw(record.stages[0].program->shader_hash, record.stages[0].flattened);
 	return true;
 }
 

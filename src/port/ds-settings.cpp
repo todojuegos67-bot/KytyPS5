@@ -525,6 +525,7 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	str("nitidez_reflejos_rt", s->rt_refl_sharp);
 	str("ondas_agua_reflejos", s->rt_refl_waves);
 	str("luz_rt_pantalla", s->rt_ssgi);
+	str("reflejos_pantalla", s->ssr); // (fork-weave-efectos)
 	str("sombras_rt", s->rt_shadows);
 	str("oclusion_ao", s->ao);
 	str("humo_particulas", s->smoke);
@@ -544,6 +545,7 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	clamp_level(s->motes, 3);
 	clamp_level(s->rt_refl_waves, 2);
 	clamp_level(s->rt_ssgi, 4);
+	clamp_level(s->ssr, 3);
 	clamp_level(s->rt_shadows, 3);
 	clamp_level(s->ao, 3);
 	if (s->smoke != "0") s->smoke = "1"; // (ds-pc-port10) default Suave (an old 2, Antorchas, is Suave)
@@ -746,6 +748,8 @@ std::string SettingsText(const Settings& s) {
 	  << "ondas_agua_reflejos=" << s.rt_refl_waves << "\n"
 	  << "; Luz RT (luz rebotada en pantalla): 0 no, 1 media, 2 alta, 3 ultra, 4 extremo\n"
 	  << "luz_rt_pantalla=" << s.rt_ssgi << "\n"
+	  << "reflejos_pantalla=" << s.ssr << "\n"
+	  << "oclusion_ambiental=" << s.ambient_occlusion << "\n" // (fork-weave-efectos: KYTY_GTAO)
 	  << "; Sombras RT (sombras del sol de pantalla): 0 no, 1 bajo, 2 medio, 3 alto\n"
 	  << "sombras_rt=" << s.rt_shadows << "\n"
 	  << "; Path tracing (oclusión y luz indirecta por RT por hardware; sin RT por hardware, oclusión de pantalla): 0 no, 1 bajo, 2 medio, 3 alto\n"
@@ -1509,6 +1513,12 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		sets.emplace_back("KYTY_LOWLAT_QUEUE", al == "ultra" ? "1" : "2");
 	}
 	// (10-26) GTAO and the screen-space RT (Luz RT, volumetric, RT reflections, RT sun, RT particles) are gone: never passed.
+	// (fork-weave-efectos, traído de kytyps5) settings.ini oclusion_ambiental=1..3 -> KYTY_GTAO (local/gtao.cpp). Por
+	// defecto "0" (y los modos lo ponen a "0"): no se pasa nada, como antes.
+	if (!s.pure_game && (s.ambient_occlusion == "1" || s.ambient_occlusion == "2" || s.ambient_occlusion == "3"))
+		sets.emplace_back("KYTY_GTAO", s.ambient_occlusion);
+	// (fork-weave-efectos) reflejos_pantalla=1..3 -> KYTY_SSR (local/ssr.cpp). Por defecto "0": nada.
+	if (!s.pure_game && (s.ssr == "1" || s.ssr == "2" || s.ssr == "3")) sets.emplace_back("KYTY_SSR", s.ssr);
 	// Bordes sombras: the game's shadow maps filtered (KYTY_SHADOW_FILTER).
 	if (const auto level = ShadowFilterLevel(s); !level.empty()) sets.emplace_back("KYTY_SHADOW_FILTER", level);
 	// (10-27b) Ray tracing (hardware), the s25 launcher: only Reflejos, Sombras sol and Luces antorcha/lamparas (No / Si);
@@ -2513,7 +2523,7 @@ bool NeedsRestart(const Settings& l, const Settings& n) {
 	       l.pad_map != n.pad_map || l.game_settings != n.game_settings || l.kbm_camera != n.kbm_camera || l.kbm_warp != n.kbm_warp || l.ram16_boost != n.ram16_boost || l.perf_pm4_regfile != n.perf_pm4_regfile || l.perf_upload_lanes != n.perf_upload_lanes || l.perf_upload_help != n.perf_upload_help || l.perf_spin_gate != n.perf_spin_gate || l.perf_eager_feedback != n.perf_eager_feedback || l.perf_feedback_batch != n.perf_feedback_batch || l.perf_lane_wide != n.perf_lane_wide || l.profile16 != n.profile16 || l.simulate_ram16 != n.simulate_ram16 ||
 	       l.safe_gpu != n.safe_gpu || l.quality != n.quality || l.texture_reduce != n.texture_reduce ||
 	       l.simulate_vram8 != n.simulate_vram8 || l.sim_cpu != n.sim_cpu || l.sim_cpu_vieja != n.sim_cpu_vieja || l.sim_ram != n.sim_ram || l.simulate_vram6 != n.simulate_vram6 || l.all_ccds != n.all_ccds || l.shader_turbo != n.shader_turbo || l.extra != n.extra ||
-	       l.rt_ss_refl != n.rt_ss_refl || l.path_tracing != n.path_tracing || l.rt_refl_sharp != n.rt_refl_sharp || l.rt_refl_waves != n.rt_refl_waves || l.rt_ssgi != n.rt_ssgi || l.rt_shadows != n.rt_shadows || l.ao != n.ao || l.smoke != n.smoke || l.ibl != n.ibl || l.tess != n.tess ||
+	       l.rt_ss_refl != n.rt_ss_refl || l.path_tracing != n.path_tracing || l.rt_refl_sharp != n.rt_refl_sharp || l.rt_refl_waves != n.rt_refl_waves || l.rt_ssgi != n.rt_ssgi || l.ambient_occlusion != n.ambient_occlusion || l.ssr != n.ssr || l.rt_shadows != n.rt_shadows || l.ao != n.ao || l.smoke != n.smoke || l.ibl != n.ibl || l.tess != n.tess ||
 	       l.torch != n.torch || l.lens_flare != n.lens_flare || l.rt_hw_exp != n.rt_hw_exp || l.dlss5 != n.dlss5 ||
 	       l.dlss5_unsigned != n.dlss5_unsigned || l.dlss5_strength != n.dlss5_strength ||
 	       (l.sharpness == "auto") != (n.sharpness == "auto");
@@ -2527,6 +2537,7 @@ bool FixedFg(const Settings& s) {
 void RtAllOff(Settings* s) {
 	s->rt_reflections = s->rt_sun = s->rt_fog = s->rt_particles = s->rt_metal = s->rt_ao = false;
 	// (10-28) and the screen-space set / new passes (rt_experimental itself stays as chosen)
+	s->ssr = "0"; // (fork-weave-efectos)
 	s->rt_ss_refl = s->rt_ssgi = s->rt_shadows = s->ao = s->torch = s->godrays = s->rt_lamps = s->motes = "0";
 	s->path_tracing = "0"; // (pt1)
 	s->refl_stable = s->shadow_rtx = s->ao_rtx = "0"; // (rtx1)
