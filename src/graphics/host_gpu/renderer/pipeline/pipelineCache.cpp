@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/shader/recompiler/Rtq2Patch.h" // (rtq2: suelo estable, the disk key)
 
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
@@ -1405,8 +1406,14 @@ struct PipelineCache::ProgramCache {
 		for (size_t i = 0; i < PrefetchMemoryParts; ++i) p.memory[i].fetch_add(n[i], std::memory_order_relaxed);
 	}
 
+	// (rtq2) With the IBL patch (KYTY_RTQ2_IBL=1) or the TAA patch (KYTY_ONDA_JUEGO=1) on, the code holding its signature
+	// gets another digest, as the old fork's disk key: its patched translation is made and kept beside the unpatched one
+	// (which stays for the patch off). Both off: the digest as it was (the user's cache untouched).
 	static uint64_t SourceDigest(std::span<const uint32_t> code, std::span<const uint32_t> back_code) {
-		return XXH3_64bits_withSeed(back_code.data(), back_code.size_bytes(), XXH3_64bits(code.data(), code.size_bytes()));
+		uint64_t h = XXH3_64bits_withSeed(back_code.data(), back_code.size_bytes(), XXH3_64bits(code.data(), code.size_bytes()));
+		if (ShaderRecompiler::Rtq2Patch::TaaOn() && ShaderRecompiler::Rtq2Patch::HoldsTaaSignature(code)) h ^= 0x6f6e646133544141ull;
+		if (ShaderRecompiler::Rtq2Patch::IblOn() && ShaderRecompiler::Rtq2Patch::HoldsIblSignature(code)) h ^= 0x7274713249424c31ull;
+		return h;
 	}
 
 	// The shaders' translations kept between sessions (KYTY_PREFETCH_CACHE, default on; 0 off. Issue #200, after
