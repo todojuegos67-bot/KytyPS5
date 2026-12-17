@@ -622,6 +622,37 @@ bool Audio::GrainQuiet(const void* data, uint32_t bytes, SDL_AudioFormat format)
 	return false;
 }
 
+// [audio] (GPL-2, todojuegos67-bot/kytyps5): peak of the game's samples vs what is queued to the device, every 10 s.
+static float AudioPeak(const void* d, uint32_t bytes, bool is_float) {
+	float m = 0.0f;
+	if (d == nullptr) return m;
+	if (is_float) {
+		const auto* f = static_cast<const float*>(d);
+		for (uint32_t i = 0; i < bytes / 4; i += 3) { const float v = std::fabs(f[i]); if (v > m && std::isfinite(v)) m = v; }
+	} else {
+		const auto* s = static_cast<const int16_t*>(d);
+		for (uint32_t i = 0; i < bytes / 2; i += 3) { const float v = std::fabs(static_cast<float>(s[i]) / 32768.0f); if (v > m) m = v; }
+	}
+	return m;
+}
+static std::atomic<float>  g_audio_peak_game {0.0f};
+static std::atomic<float>  g_audio_peak_dev {0.0f};
+static std::atomic<int64_t> g_audio_peak_last {0};
+static void AudioPeakNote(float game, float dev) {
+	float o = g_audio_peak_game.load();
+	while (game > o && !g_audio_peak_game.compare_exchange_weak(o, game)) {}
+	o = g_audio_peak_dev.load();
+	while (dev > o && !g_audio_peak_dev.compare_exchange_weak(o, dev)) {}
+	const int64_t now = static_cast<int64_t>(SDL_GetTicks64());
+	int64_t last = g_audio_peak_last.load();
+	if (last == 0) { g_audio_peak_last.compare_exchange_strong(last, now); return; }
+	if (now - last >= 10000 && g_audio_peak_last.compare_exchange_strong(last, now)) {
+		std::printf("[audio] 10 s: pico del juego %.4f, pico al dispositivo %.4f\n", static_cast<double>(g_audio_peak_game.exchange(0.0f)),
+		            static_cast<double>(g_audio_peak_dev.exchange(0.0f)));
+		std::fflush(stdout);
+	}
+}
+
 bool Audio::QueueSdlAudio(PortOut* port, const void* data, const float* gains, bool blocking) {
 	EXIT_IF(port == nullptr);
 
@@ -901,6 +932,17 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, const float* gains, b
 		}
 	}
 
+	{
+		static std::atomic<bool> said {false};
+		if (!said.exchange(true)) {
+			std::printf("[audio] volumen efectivo: puerto %d/%d (32768 = 100 %%), salida %d Hz %d canales\n", port->volume[0],
+			            port->volume[1], port->audio_spec.freq, port->audio_spec.channels);
+			std::fflush(stdout);
+		}
+		const bool f = FormatIsFloat(port->format);
+		AudioPeakNote(AudioPeak(data, BytesPerSample(port->format) * static_cast<uint32_t>(port->channels_num) * port->samples_num, f),
+		              AudioPeak(queue_data, queue_size, port->audio_spec.format == AUDIO_F32SYS));
+	}
 	if (SDL_QueueAudio(port->audio_device, queue_data, queue_size) < 0) {
 		LOGF("AudioOut: SDL_QueueAudio failed: %s\n", SDL_GetError());
 		return false;
