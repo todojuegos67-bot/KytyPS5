@@ -446,6 +446,21 @@ add_custom_command(
 	VERBATIM
 )
 list(APPEND kyty_emulator_src "${fsr4_prep_header}")
+# Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_DOF, la profundidad de campo del lanzador (dof.comp).
+set(dof_source "${KYTY_SOURCE_DIR}/local/dof.comp")
+set(dof_spv "${gpu_tiler_generated_dir}/dof.spv")
+set(dof_header "${gpu_tiler_generated_dir}/dof_spv.h")
+add_custom_command(
+	OUTPUT "${dof_header}"
+	COMMAND ${CMAKE_COMMAND} -E make_directory "${gpu_tiler_generated_dir}"
+	COMMAND "${KYTY_GLSLANG_VALIDATOR}" -V --target-env vulkan1.3 -Os
+	        -o "${dof_spv}" "${dof_source}"
+	COMMAND ${CMAKE_COMMAND} -DINPUT=${dof_spv} -DOUTPUT=${dof_header}
+	        -DSYMBOL=DOF_SPV -P "${KYTY_SOURCE_DIR}/embed_spirv.cmake"
+	DEPENDS "${dof_source}" "${KYTY_SOURCE_DIR}/embed_spirv.cmake"
+	VERBATIM
+)
+list(APPEND kyty_emulator_src "${dof_header}")
 
 set(gpu_blit_generated_dir "${PROJECT_BINARY_DIR}/gpu_blit_shaders")
 set(gpu_blit_shader_sources
@@ -495,6 +510,8 @@ list(APPEND kyty_emulator_src
 	"${KYTY_SOURCE_DIR}/local/fsr4-linux.cpp"
 	"${KYTY_SOURCE_DIR}/local/fsr4-sr.h" # (fork) nuestro FSR 4, traído de todojuegos67-bot/kytyps5 (GPL-2)
 	"${KYTY_SOURCE_DIR}/local/fsr4-sr.cpp"
+	"${KYTY_SOURCE_DIR}/local/dof.h" # Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_DOF
+	"${KYTY_SOURCE_DIR}/local/dof.cpp"
 	"${KYTY_SOURCE_DIR}/local/perf-overlay.h"
 	"${KYTY_SOURCE_DIR}/local/perf-overlay.cpp"
 	"${KYTY_SOURCE_DIR}/local/audio-vigia.h" # Traído de todojuegos67-bot/kytyps5 (GPL-2): [audio-hueco]
