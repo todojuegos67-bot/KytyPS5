@@ -420,10 +420,21 @@ list(APPEND kyty_emulator_src
 	"${KYTY_SOURCE_DIR}/local/fresh-memory.h"
 	"${KYTY_SOURCE_DIR}/local/hoist-watch.h"
 	"${KYTY_SOURCE_DIR}/local/live-switch.h"
-	"${KYTY_SOURCE_DIR}/local/mode-toggle.h")
+	"${KYTY_SOURCE_DIR}/local/mode-toggle.h"
+	# wolv-weave-b pieza (b): grabacion por hilo (del fork, GPL-2). local-vulkan-recording.inc va generado y versionado
+	# (generate-vulkan-recording.py): no hace falta python para compilar.
+	"${KYTY_SOURCE_DIR}/local/vulkan-recording.h"
+	"${KYTY_SOURCE_DIR}/local/vulkan-recording.cpp"
+	"${KYTY_SOURCE_DIR}/local/weave-recording.inc"
+	"${KYTY_SOURCE_DIR}/local/weave-recording-api.inc"
+	"${KYTY_SOURCE_DIR}/local/local-vulkan-recording.inc")
 if(NOT MSVC)
 	# weave.cpp arranca sus hilos dentro de try/catch (std::system_error)
 	set_source_files_properties("${KYTY_SOURCE_DIR}/local/weave.cpp" PROPERTIES COMPILE_OPTIONS "-fexceptions")
+	# wolv-weave-b: un Recorder rechaza lo que no puede grabar lanzando CommandScheduler::RecorderRefusal (clang-cl:
+	# /EHsc ya las tiene).
+	set_source_files_properties("${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/commandScheduler.cpp"
+		PROPERTIES COMPILE_OPTIONS "-fexceptions")
 endif()
 
 set(dispatch_indirect_groups_shader_source "${gpu_tiler_shader_dir}/dispatch_indirect_groups.comp")

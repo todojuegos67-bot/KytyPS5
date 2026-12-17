@@ -46,6 +46,33 @@ m_commit_mutex/m_lazy_commit; profiler.h sin TRACY_ENABLE): comparar SIEMPRE con
 - Falta del fork en esta pieza, para (f): SetStopAt/SamePosition/SetChunking/SetStateOnly/SuspendedPacket*/AtWait
   (posicion en el Pm4Execution: van con scout/speculation porque dependen de Process).
 
+## HECHO: pieza (b) del orden real (grabacion por hilo: Recorder + vulkan-recording)
+- `src/local/vulkan-recording.{h,cpp}`, `weave-recording.inc`, `weave-recording-api.inc`, `generate-vulkan-recording.py`
+  del fork (7bc1a47b2, incluido 55f67f93d), GPL-2. Cambios: sin live-census/live-trace-gpu/time-census (Wolverine no
+  los tiene; el generador no los emite salvo con --fork, y con --fork su salida es la del fork), modos a 0, y para el
+  hilo GPU de Wolverine (sin productor): `ReplayList` y `TakeApartPart`/`ReplayTakenApartPart`.
+- `src/local/local-vulkan-recording.inc`: el generado, VERSIONADO (218 comandos copiados, 775 entradas). No hace falta
+  python al compilar; regenerar con el comando del docstring del generador (sim-grabacion/run.sh comprueba que es igual).
+- `commandScheduler.{h,cpp}`: `CommandScheduler::Recorder` (modo paquetes del fork) sobre el de Wolverine:
+  CreateRecorder/DestroyRecorder, SetThreadRecorder/ThreadRecorder, BeginRecording/EndRecording (productor pasivo del
+  hilo, placeholder como command buffer), SubmitRecorded (ReplayList en el GPU, o dentro de RecordRaw en el hilo de
+  grabacion propio de Wolverine), FlushRecorded, DiscardRecorded, DiscardFirst, SpliceApart (partes aparte de un worker),
+  RecorderRefusal (lanzada en Flush, Submit, Wait de tick propio, Defer*, Record/RecordRaw/Stash, DrainRecording,
+  BeginCommand...). Con un Recorder en el hilo: Current/Active/CurrentTick/CommandSerial/ComputeStateSerial/Threaded
+  son los suyos (seriales en un espacio propio, 2^63+). Sin Recorder en ningun hilo: una carga relajada de un contador
+  a 0 y el camino de la base.
+- `vulkanWindow.cpp`: `if (Weave::Enabled()) LocalVulkanRecording::Install();` tras InstallStaleHooks (capa mas
+  externa: los ganchos de barreras ven lo grabado al reproducirse, en el command buffer real).
+- CMake: los ficheros nuevos en kyty_emulator; commandScheduler.cpp con -fexceptions fuera de clang-cl (en clang-cl
+  /EHsc ya las tiene).
+- Simulacion `tools/weave-b/sim-grabacion/run.sh` (con el vulkan-recording.cpp y el generado reales): 400 000 segmentos,
+  27,4 M llamadas, 8 hilos grabando a la vez (pasivo y aparte, argumentos borrados nada mas llamar), camino de Wolverine:
+  secuencia final identica a un hilo, 0 diferencias; camino del fork (productor + Kyty.Record) 6,8 M: 0 diferencias.
+  9 errores metidos (copias, resolucion del placeholder, partes, listas fallidas, el generado) cazados. TSan 0 avisos.
+- No simulado (no se puede sin Vulkan): el pegamento del CommandScheduler (SubmitRecorded/SpliceApart/BeginRecording);
+  revisado 3 veces y syntax-only. RecorderRefusal se lanza: en Linux, los .cpp sin -fexceptions que haya entre el
+  throw y el catch del weave terminarian el proceso (Windows/clang-cl: /EHsc, sin problema).
+
 ## PENDIENTE (exacto, en orden)
 2. Scout + speculation: `src/graphics/guest_gpu/scout.{h,cpp}` (1062 l.) y `speculation.{h,cpp}` (3210 l.),
    `local/speculation-state.h`, `speculation-ram-gate.h`. Includes de scout.cpp: graphicsRun.h, pm4.h, pageManager.h,
@@ -109,8 +136,7 @@ Weave: UploadCpuFallback
   RegisteredSince*/RegistrationEpoch (log de registro de buferes) y WatchedRun/ReadGranules (vigilancia de lectura del
   PageManager) SON la comprobacion de confianza del weave. Con versiones vacias las parcelas se empalmarian sin
   comprobar = fallos graficos (leccion 1 y 2 del LEEME). Hay que implementarlas de verdad sobre Wolverine, una por una,
-  con su simulacion. Orden real: (a) CommandProcessor: estado copiable (SaveStateTo/CopyStateFrom/SameState/SetStopAt);
-  (b) CommandScheduler::Recorder + vulkan-recording (paso 3 va ANTES del 2); (c) PageManager: granulos de lectura y
+  con su simulacion. Orden real: (a) HECHO; (b) HECHO; (c) PageManager: granulos de lectura y
   WatchedRun; (d) BufferCache/TextureCache/Image: epocas y log de registro (paso 4 va ANTES del 2); (e) RenderContext
   executors por hilo; (f) scout+speculation; (g) pasos 5 y 6. frame-gen/async-upload/draw-state-observer: ver que usa
   speculation de cada uno y traer solo eso (frame-gen.cpp entero no; Wolverine tiene su frame gen y no se toca).

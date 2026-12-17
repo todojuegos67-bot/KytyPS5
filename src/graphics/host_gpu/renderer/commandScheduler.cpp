@@ -568,6 +568,10 @@ void CommandScheduler::Shutdown() {
 
 void CommandScheduler::Begin(HW::Context& registers, HW::UserConfig& user_config,
                              HW::Shader& shaders) {
+	if (auto* recorder = ThreadRecorder(); recorder != nullptr) [[unlikely]] { // (wolv-weave-b)
+		BeginRecording(*recorder, registers, user_config, shaders);
+		return;
+	}
 	{
 		std::lock_guard lock(m_operation_mutex);
 		EXIT_IF(m_operation_state != OperationState::Open);
@@ -584,7 +588,7 @@ void CommandScheduler::BeginRendering(const RenderState& state) {
 }
 
 void CommandScheduler::EndRendering(std::source_location site) {
-	if (Active() && !m_command.IsInvalid()) {
+	if (Active() && !ThreadCommand().IsInvalid()) {
 		const CpuCost::Phase cpu_phase_("Scheduler::EndRendering");
 		Current().EndRendering(site);
 	}
@@ -612,6 +616,7 @@ void CommandScheduler::Flush() {
 }
 
 void CommandScheduler::CompleteReleaseMemWrite() {
+	if (ThreadRecorder() != nullptr) [[unlikely]] return; // (wolv-weave-b: the GPU thread flushes)
 	constexpr uint32_t WritesPerSubmission = 32;
 	if (++m_recorded_release_mem_writes < WritesPerSubmission) {
 		return;
@@ -622,6 +627,7 @@ void CommandScheduler::CompleteReleaseMemWrite() {
 }
 
 void CommandScheduler::CompleteReleaseMemInterrupt() {
+	if (ThreadRecorder() != nullptr) [[unlikely]] return; // (wolv-weave-b: the GPU thread flushes)
 	// Deliberately smaller than CompleteReleaseMemWrite's 32: this event has already been queued
 	// for guest delivery once its tick completes (see Sync::TriggerEopEventAtEndOfPipe ->
 	// DeferPriorityOperation), and a guest thread may be blocked waiting on it via an event queue.
@@ -638,6 +644,7 @@ void CommandScheduler::CompleteReleaseMemInterrupt() {
 }
 
 void CommandScheduler::CompleteDraw() {
+	if (ThreadRecorder() != nullptr) [[unlikely]] return; // (wolv-weave-b: the GPU thread flushes)
 	// Toggle mode "flush4" (v317): a submit every 4 draws instead of KYTY_DRAW_FLUSH_INTERVAL's 16 in
 	// the on windows, so the work a game thread then waits for reaches the GPU sooner.
 	if (Common::FloorStats::Enabled()) {
@@ -653,6 +660,7 @@ void CommandScheduler::CompleteDraw() {
 }
 
 void CommandScheduler::Flush(SubmitInfo& submit) {
+	if (ThreadRecorder() != nullptr) [[unlikely]] RefuseRecorder("Flush");
 	if (Common::FloorStats::Enabled()) {
 		auto& floor = Common::FloorStats::Get();
 		Common::FloorStats::Add(floor.cmd_buffers, 1);
@@ -673,6 +681,7 @@ void CommandScheduler::Flush(SubmitInfo& submit) {
 }
 
 void CommandScheduler::FlushAndWait() {
+	if (ThreadRecorder() != nullptr) [[unlikely]] RefuseRecorder("FlushAndWait");
 	KYTY_PROFILER_FUNCTION();
 	DefaultSubmitReason("flush and wait");
 	const auto tick = Submit();
@@ -681,6 +690,7 @@ void CommandScheduler::FlushAndWait() {
 }
 
 void CommandScheduler::Finish() {
+	if (ThreadRecorder() != nullptr) [[unlikely]] RefuseRecorder("Finish");
 	KYTY_PROFILER_FUNCTION();
 	CheckActive();
 	const CpuCost::Phase cpu_phase_("Scheduler::Finish");
@@ -743,6 +753,12 @@ void RecordWait(double seconds, bool drained) {
 } // namespace
 
 void CommandScheduler::Wait(uint64_t tick) {
+	if (ThreadRecorder() != nullptr) [[unlikely]] {
+		// (wolv-weave-b: a tick of the translation's own, or one not submitted yet, is never reached from here.)
+		if (tick >= PendingTick || tick >= m_master.CurrentTick()) RefuseRecorder("Wait");
+		m_master.Wait(tick);
+		return;
+	}
 	KYTY_PROFILER_FUNCTION();
 	const CpuCost::Phase cpu_phase_("Scheduler::Wait");
 	EXIT_IF(tick > CurrentTick());
@@ -797,6 +813,7 @@ void CommandScheduler::Wait(uint64_t tick) {
 }
 
 void CommandScheduler::PopPendingOperations() {
+	if (ThreadRecorder() != nullptr) [[unlikely]] return; // (wolv-weave-b: the GPU thread retires them)
 	const CpuCost::Phase cpu_phase_("PopPendingOperations");
 	// Read the GPU's progress (a driver call, ~1 us, once per draw and dispatch before) only when
 	// an operation waits for a tick not known to be done.
@@ -892,6 +909,7 @@ void CommandScheduler::DeferOperation(Common::UniqueFunction<void>&& operation) 
 }
 
 void CommandScheduler::DeferRelease(Common::UniqueFunction<void>&& operation) {
+	if (ThreadRecorder() != nullptr) [[unlikely]] RefuseRecorder("DeferRelease");
 	EXIT_IF(!operation);
 	std::unique_lock lock(m_operation_mutex);
 	if (m_operation_state == OperationState::Open) {
@@ -910,6 +928,7 @@ void CommandScheduler::DeferRelease(Common::UniqueFunction<void>&& operation) {
 }
 
 void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& operation) {
+	if (ThreadRecorder() != nullptr) [[unlikely]] RefuseRecorder("DeferPriorityOperation");
 	CheckActive();
 	EXIT_IF(!operation);
 	std::unique_lock lock(m_operation_mutex);
@@ -1005,6 +1024,7 @@ void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 }
 
 void CommandScheduler::DrainPriorityOperations() {
+	if (ThreadRecorder() != nullptr) [[unlikely]] RefuseRecorder("DrainPriorityOperations");
 	EXIT_IF(g_deferred_callback_scheduler == this);
 	std::unique_lock lock(m_operation_mutex);
 	m_operation_available.wait(
@@ -1012,6 +1032,7 @@ void CommandScheduler::DrainPriorityOperations() {
 }
 
 void CommandScheduler::WaitPriorityOperations(uint64_t tick) {
+	if (ThreadRecorder() != nullptr) [[unlikely]] RefuseRecorder("WaitPriorityOperations");
 	EXIT_IF(g_deferred_callback_scheduler == this);
 	std::unique_lock lock(m_operation_mutex);
 	m_operation_available.wait(lock, [this, tick] {
@@ -1047,10 +1068,11 @@ void CommandScheduler::CheckActive() const {
 
 CommandBuffer& CommandScheduler::Current() {
 	CheckActive();
-	return m_command;
+	return ThreadCommand();
 }
 
 CommandBuffer& CommandScheduler::BeginCommand() {
+	if (ThreadRecorder() != nullptr) [[unlikely]] RefuseRecorder("BeginCommand");
 	const CpuCost::Phase cpu_phase_("Scheduler::BeginCommand");
 	EXIT_IF(!m_command.IsInvalid());
 	m_command.m_open = true;
@@ -1078,6 +1100,7 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 }
 
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
+	if (ThreadRecorder() != nullptr) [[unlikely]] RefuseRecorder("Submit");
 	KYTY_PROFILER_FUNCTION();
 	const CpuCost::Phase cpu_phase_("Scheduler::Submit"); // the hand-off of a finished command buffer
 	EXIT_IF(m_command.IsInvalid());
@@ -1383,6 +1406,7 @@ void CommandScheduler::DispatchChunk() {
 }
 
 vk::CommandBuffer CommandScheduler::DrainRecording() {
+	if (ThreadRecorder() != nullptr) [[unlikely]] RefuseRecorder("DrainRecording");
 	m_compute_state_serial++; // whoever asked records directly: the compute bind point may change
 	if (!m_threaded) {
 		return m_command.m_buffer;
@@ -1513,6 +1537,155 @@ void CommandScheduler::StopRecordingThread() {
 void CommandScheduler::BeginNext() {
 	CheckActive();
 	BeginCommand();
+}
+
+// ---- wolv-weave-b pieza (b) (KYTY_WEAVE): grabacion por hilo (commandScheduler.h, Recorder). Adaptado de
+// DevList1454/KytyPS5 (weave-base 7bc1a47b2: CreateRecorder, SetThreadRecorder, BeginRecording, EndRecording,
+// SubmitRecorded/SpliceRecorded, DiscardRecorded, DiscardFirst), GPL-2: solo el modo de paquetes (el weave graba en el
+// productor pasivo del hilo); el GPU de Wolverine no tiene productor, asi que los segmentos se reproducen con
+// LocalVulkanRecording::ReplayList en el hilo que graba su buffer abierto (el suyo, o su hilo de grabacion).
+
+void CommandScheduler::RefuseRecorder(const char* what) {
+	throw RecorderRefusal {what};
+}
+
+std::unique_ptr<CommandScheduler::Recorder> CommandScheduler::CreateRecorder() {
+	EXIT_IF(ThreadRecorder() != nullptr);
+	auto recorder     = std::make_unique<Recorder>();
+	recorder->command = std::unique_ptr<CommandBuffer>(new CommandBuffer(*this));
+	// (Serials of its own: above any this scheduler reaches, one range of 2^32 per recorder.)
+	const uint64_t base      = (uint64_t {1} << 63u) | (++m_recorders_made << 32u);
+	recorder->command_serial = base;
+	recorder->compute_serial = base;
+	return recorder;
+}
+
+void CommandScheduler::DestroyRecorder(std::unique_ptr<Recorder> recorder) {
+	if (!recorder) return;
+	EXIT_IF(t_thread_recorder == recorder.get());
+	// (Its open segment, if any, and its recorded ones are dropped: ChunkList's destructor discards them.)
+	recorder->recorded.clear();
+}
+
+void CommandScheduler::SetThreadRecorder(Recorder* recorder) noexcept {
+	if ((t_thread_recorder == nullptr) != (recorder == nullptr)) {
+		if (recorder != nullptr) s_thread_recorders.fetch_add(1, std::memory_order_relaxed);
+		else s_thread_recorders.fetch_sub(1, std::memory_order_relaxed);
+	}
+	t_thread_recorder = recorder;
+}
+
+void CommandScheduler::BeginRecording(Recorder& recorder, HW::Context& registers, HW::UserConfig& user_config,
+                                      HW::Shader& shaders) {
+	auto& command = *recorder.command;
+	command.Bind(registers, user_config, shaders);
+	if (!command.IsInvalid()) return;
+	// (The commands go to this thread's passive producer, against the placeholder: none reaches the driver.)
+	if (!LocalVulkanRecording::HasPassiveProducer()) RefuseRecorder("BeginRecording: el hilo no tiene productor pasivo");
+	LocalVulkanRecording::BeginSegment();
+	command.m_open   = true;
+	command.m_buffer = vk::CommandBuffer {static_cast<VkCommandBuffer>(LocalVulkanRecording::PlaceholderCommandBuffer())};
+	recorder.command_serial++; // (a new buffer: nothing bound in it)
+	recorder.compute_serial++;
+}
+
+void CommandScheduler::EndRecording(Recorder& recorder) {
+	auto& command = *recorder.command;
+	if (command.IsInvalid()) return;
+	Recorder::Recorded recorded;
+	if (LocalVulkanRecording::Passive()) {
+		command.EndRendering(); // (and a pending draw-write barrier)
+		recorded.chunks = LocalVulkanRecording::EndSegment();
+		recorded.empty  = recorded.chunks.empty() && !recorded.chunks.failed;
+	} else {
+		// (Ended on another thread, to be dropped: what the recording thread recorded stays in its producer and goes at
+		// its next BeginSegment. Nothing is recorded here: this thread's calls know no placeholder.)
+		command.m_rendering           = false;
+		command.m_render_state        = {};
+		command.m_pending_draw_writes = {};
+		command.m_pending_pops_writes = false;
+		recorded.chunks.failed        = true;
+	}
+	recorder.recorded.push_back(std::move(recorded));
+	command.m_open   = false;
+	command.m_buffer = nullptr;
+}
+
+uint64_t CommandScheduler::SubmitRecorded(Recorder& recorder, size_t count) {
+	EXIT_IF(ThreadRecorder() != nullptr || !recorder.command->IsInvalid() || count > recorder.recorded.size());
+	CheckActive();
+	const auto first = recorder.recorded.begin();
+	const auto last  = first + static_cast<ptrdiff_t>(count);
+	// (Segments that recorded nothing: nothing to replay; the open buffer and its render pass go on.)
+	if (std::all_of(first, last, [](const Recorder::Recorded& recorded) { return recorded.empty; })) {
+		recorder.recorded.erase(first, last);
+		return 0;
+	}
+	if (m_command.IsInvalid()) BeginNext();
+	m_command.EndRendering(); // (a pending draw-write barrier too: before the replayed commands)
+	for (auto it = first; it != last; ++it) {
+		if (it->chunks.failed) { // (never committed: the weave stops at a failed translation)
+			LocalVulkanRecording::Discard(it->chunks);
+			continue;
+		}
+		if (it->chunks.empty()) continue;
+		if (m_threaded) {
+			// Wolverine's recording thread records the open buffer: the segment replayed there, in order.
+			auto list = std::make_shared<LocalVulkanRecording::ChunkList>(std::move(it->chunks));
+			RecordRaw([list](vk::CommandBuffer command) {
+				EXIT_IF(!LocalVulkanRecording::ReplayList(*list, static_cast<VkCommandBuffer>(command)));
+			});
+		} else {
+			EXIT_IF(!LocalVulkanRecording::ReplayList(it->chunks, static_cast<VkCommandBuffer>(m_command.m_buffer)));
+		}
+	}
+	recorder.recorded.erase(first, last);
+	// (As a new buffer begins: nothing of this thread's bound state is assumed since.)
+	m_command_serial++;
+	m_compute_state_serial++;
+	m_spliced = true;
+	return m_master.CurrentTick();
+}
+
+void CommandScheduler::FlushRecorded() {
+	if (!m_spliced) return;
+	m_spliced = false;
+	DefaultSubmitReason("weave recorded");
+	Flush();
+}
+
+void CommandScheduler::DiscardFirst(Recorder& recorder, size_t count) {
+	EXIT_IF(count > recorder.recorded.size());
+	recorder.recorded.erase(recorder.recorded.begin(), recorder.recorded.begin() + static_cast<ptrdiff_t>(count));
+}
+
+void CommandScheduler::DiscardRecorded(Recorder& recorder) {
+	EndRecording(recorder);
+	recorder.recorded.clear();
+}
+
+bool CommandScheduler::SpliceApart(const std::shared_ptr<LocalVulkanRecording::Apart>& buffer, uint64_t begin,
+                                   uint64_t end, bool last) {
+	EXIT_IF(ThreadRecorder() != nullptr);
+	if (!buffer) return false;
+	CheckActive();
+	if (m_command.IsInvalid()) BeginNext();
+	m_command.EndRendering();
+	if (!LocalVulkanRecording::TakeApartPart(buffer, begin, end, last)) return false;
+	if (m_threaded) {
+		// (Taken here, in order; replayed on Wolverine's recording thread, in the same order.)
+		auto keep = buffer;
+		RecordRaw([keep, begin, end, last](vk::CommandBuffer command) {
+			LocalVulkanRecording::ReplayTakenApartPart(keep, static_cast<VkCommandBuffer>(command), begin, end, last);
+		});
+	} else {
+		LocalVulkanRecording::ReplayTakenApartPart(buffer, static_cast<VkCommandBuffer>(m_command.m_buffer), begin, end,
+		                                           last);
+	}
+	m_command_serial++; // (as a new buffer begins: nothing of this thread's bound state is assumed since)
+	m_compute_state_serial++;
+	m_spliced = true;
+	return true;
 }
 
 } // namespace Libs::Graphics

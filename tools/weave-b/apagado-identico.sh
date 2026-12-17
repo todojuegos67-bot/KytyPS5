@@ -10,7 +10,7 @@ check() { # $1 simbolo  $2 regex de ficheros permitidos (definicion o caminos de
   hits=$(git grep --untracked -n -E "$1" -- 'src/*.cpp' 'src/*.h' 'src/*.inc' | grep -v -E "$2")
   if [ -n "$hits" ]; then echo "ALCANZABLE SIN WEAVE: $1"; echo "$hits"; fail=1; else echo "ok  $1: solo en el weave"; fi
 }
-WEAVE='^src/local/(weave|scout|speculation|write-guard|fresh-memory|live-switch|mode-toggle|hoist-watch)|^src/graphics/guest_gpu/(scout|speculation)'
+WEAVE='^src/local/(weave|vulkan-recording|local-vulkan-recording|scout|speculation|write-guard|fresh-memory|live-switch|mode-toggle|hoist-watch)|^src/graphics/guest_gpu/(scout|speculation)'
 check 'TryGetBackingPointer\(' "$WEAVE|^src/kernel/memory\.(h|cpp):"
 check 'TryWriteCpuBacking\('  "$WEAVE|^src/kernel/memory\.(h|cpp):"
 check 'BackingView\('         "$WEAVE|^src/kernel/memory\.(h|cpp):"
@@ -27,6 +27,18 @@ check '(SaveStateTo|CopyStateFrom|SameState|SameDrawState|CopyStateParts)\(' "$W
 check 'commandProcessorState\.inc' "^src/graphics/guest_gpu/graphicsRun\.cpp:[0-9]+:(//|#include)|^src/graphics/guest_gpu/command_processor/commandProcessor\.h:[0-9]+:\s*//|^src/graphics/guest_gpu/command_processor/commandProcessorState\.inc:"
 hits=$(git diff --unified=0 origin/wolv-weave -- src/graphics/guest_gpu/hardwareContext.h | grep -E '^\+[^+]' | grep -v -E 'operator==\(const [A-Za-z0-9]+&\) const = default;|^\+\s*// wolv-weave-b')
 [ -n "$hits" ] && { echo "hardwareContext.h: cambio que no es un operator== por defecto"; echo "$hits"; fail=1; } || echo "ok  hardwareContext.h: solo operator== por defecto (sin cambio de disposicion)"
+# Pieza (b): grabacion por hilo. El dispatcher solo se envuelve con el weave; los Recorder solo los crea/activa el
+# weave; sin ningun hilo con Recorder, ThreadRecorder() es null (una carga relajada de un contador a 0) y cada camino del
+# CommandScheduler es el de la base; los modos de grabacion nacen a 0.
+SCHED='^src/graphics/host_gpu/renderer/commandScheduler\.(h|cpp):'
+check 'LocalVulkanRecording::' "$WEAVE|^src/local/(vulkan-recording|weave-recording|local-vulkan-recording)|$SCHED|^src/graphics/presentation/window/vulkanWindow\.cpp:[0-9]+:\s*(//|if \(Weave::Enabled\(\)\) LocalVulkanRecording::Install\(\);)"
+check '(CreateRecorder|DestroyRecorder|SetThreadRecorder|BeginRecording|EndRecording|SubmitRecorded|FlushRecorded|DiscardRecorded|DiscardFirst|SpliceApart)\(' "$WEAVE|$SCHED"
+check 'LocalVulkanRecording::Install\(' "$WEAVE|^src/graphics/presentation/window/vulkanWindow\.cpp:[0-9]+:\s*if \(Weave::Enabled\(\)\) LocalVulkanRecording::Install\(\);"
+check 't_thread_recorder = ' "$SCHED.*(t_thread_recorder = recorder;|Recorder\* t_thread_recorder = nullptr;)"
+grep -q 'static inline std::atomic<uint32_t>   s_thread_recorders {0};' src/graphics/host_gpu/renderer/commandScheduler.h && echo "ok  s_thread_recorders nace a 0" || { echo "FALTA s_thread_recorders {0}"; fail=1; }
+for v in kyty_local_vulkan_recording_mode kyty_local_deferred_submit_mode; do
+  grep -q "volatile std::atomic<uint32_t> $v {0};" src/local/vulkan-recording.cpp && echo "ok  $v nace a 0" || { echo "$v no nace a 0"; fail=1; }
+done
 # Protect con 4 argumentos (proteccion anterior): solo write-guard.h
 hits=$(git grep --untracked -n -E 'VirtualMemory::Protect\([^;]*,[^;]*,[^;]*,' -- 'src/*.cpp' 'src/*.h' 'src/*.inc' | grep -v -E "$WEAVE")
 [ -n "$hits" ] && { echo "ALCANZABLE SIN WEAVE: Protect(old)"; echo "$hits"; fail=1; } || echo "ok  Protect(..., old_mode): solo en el weave"

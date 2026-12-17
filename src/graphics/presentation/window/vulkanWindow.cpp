@@ -67,6 +67,8 @@
 #include "graphics/host_gpu/renderer/passCost.h"
 #include "graphics/host_gpu/renderer/pickShader.h"
 #include "graphics/host_gpu/ringNative.h"
+#include "local/vulkan-recording.h"
+#include "local/weave.h"
 
 // IWYU pragma: no_include <intrin.h>
 
@@ -2063,6 +2065,10 @@ void WindowContext::CreateVulkan() {
 	}
 	InstallBarrierStats();
 	InstallStaleHooks(graphic_ctx.device);
+	// wolv-weave-b (KYTY_WEAVE): the per-thread Vulkan recording (local/vulkan-recording.h), the outermost layer: a
+	// worker's recorded calls reach the hooks above only when replayed, on the real command buffer. Without the weave
+	// nothing is installed.
+	if (Weave::Enabled()) LocalVulkanRecording::Install();
 	if (graphic_ctx.queue_count >= 2) {
 		graphic_ctx.device.getQueue(graphic_ctx.queue_family, 1, &graphic_ctx.readback_queue);
 	}

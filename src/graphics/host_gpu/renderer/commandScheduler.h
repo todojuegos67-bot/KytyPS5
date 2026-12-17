@@ -5,8 +5,10 @@
 #include "common/uniqueFunction.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/renderer/render.h"
+#include "local/vulkan-recording.h"
 
 #include <source_location>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -39,11 +41,12 @@ public:
 		HW::Shader*     shaders     = nullptr;
 	};
 	[[nodiscard]] BoundState BoundRegisters() const noexcept {
-		return {m_command.m_registers, m_command.m_user_config, m_command.m_shaders};
+		const auto& command = ThreadCommand();
+		return {command.m_registers, command.m_user_config, command.m_shaders};
 	}
 	void RebindRegisters(HW::Context& registers, HW::UserConfig& user_config,
 	                     HW::Shader& shaders) noexcept {
-		m_command.Bind(registers, user_config, shaders);
+		ThreadCommand().Bind(registers, user_config, shaders);
 	}
 	void           BeginRendering(const RenderState& state);
 	void           EndRendering(std::source_location site = std::source_location::current());
@@ -111,11 +114,13 @@ public:
 	// Enable before the first command buffer.
 	void EnableRecordingThread();
 	// The current command buffer's commands go through the recording thread.
-	[[nodiscard]] bool Threaded() const noexcept { return m_threaded; }
+	// (wolv-weave-b: never on a thread with a recorder, which records directly against the placeholder.)
+	[[nodiscard]] bool Threaded() const noexcept { return m_threaded && ThreadRecorder() == nullptr; }
 	// Queues fn(vk::CommandBuffer) for the recording thread (threaded only). Captures must be
 	// values; arrays go through Stash().
 	template <typename F>
 	void Record(F&& fn) {
+		if (ThreadRecorder() != nullptr) [[unlikely]] RefuseRecorder("Record");
 		if (m_upload_batch_open && !m_upload_batch_recording) {
 			FlushUploadBatch();
 		}
@@ -124,8 +129,11 @@ public:
 	// KYTY_UPLOAD_BATCH (bufferCache.cpp, threaded recording only): CPU->buffer uploads recorded
 	// back to back share one barrier before (when the batch opens) and one after, recorded here
 	// right before the first other command queued (or at DrainRecording / Submit).
-	[[nodiscard]] bool UploadBatchOpen() const noexcept { return m_upload_batch_open; }
+	[[nodiscard]] bool UploadBatchOpen() const noexcept {
+		return m_upload_batch_open && ThreadRecorder() == nullptr;
+	}
 	[[nodiscard]] bool UploadBatchHas(vk::Buffer buffer) const noexcept {
+		if (ThreadRecorder() != nullptr) [[unlikely]] return false;
 		for (const auto& b: m_upload_batch_buffers) {
 			if (b == buffer) return true;
 		}
@@ -133,6 +141,7 @@ public:
 	}
 	void UploadBatchRecording(bool on) noexcept { m_upload_batch_recording = on; }
 	void UploadBatchAdd(vk::Buffer buffer) {
+		if (ThreadRecorder() != nullptr) [[unlikely]] RefuseRecorder("UploadBatchAdd");
 		m_upload_batch_open = true;
 		m_upload_batch_buffers.push_back(buffer);
 	}
@@ -153,6 +162,7 @@ public:
 	}
 	template <typename F>
 	void RecordRaw(F&& fn) {
+		if (ThreadRecorder() != nullptr) [[unlikely]] RefuseRecorder("RecordRaw");
 		using Command = TypedCommand<std::decay_t<F>>;
 		void* memory  = Allocate(sizeof(Command), alignof(Command));
 		auto* command = new (memory) Command(std::forward<F>(fn));
@@ -172,6 +182,7 @@ public:
 	// next command recorded after this call (threaded only).
 	template <typename T>
 	[[nodiscard]] const T* Stash(const T* data, size_t count) {
+		if (ThreadRecorder() != nullptr) [[unlikely]] RefuseRecorder("Stash");
 		if (data == nullptr || count == 0) {
 			return nullptr;
 		}
@@ -187,17 +198,33 @@ public:
 	// own commit: a compute or ray-tracing pipeline bound through a threaded recorder
 	// (CommandRecorder::bindPipeline: every helper pass binds its own) or raw recording
 	// (DrainRecording). A new command buffer moves CurrentTick() instead. Producer thread only.
-	void                   NoteComputeState() noexcept { m_compute_state_serial++; }
-	[[nodiscard]] uint64_t ComputeStateSerial() const noexcept { return m_compute_state_serial; }
+	void NoteComputeState() noexcept {
+		if (auto* recorder = ThreadRecorder(); recorder != nullptr) [[unlikely]] {
+			recorder->compute_serial++;
+			return;
+		}
+		m_compute_state_serial++;
+	}
+	[[nodiscard]] uint64_t ComputeStateSerial() const noexcept {
+		if (const auto* recorder = ThreadRecorder(); recorder != nullptr) [[unlikely]] return recorder->compute_serial;
+		return m_compute_state_serial;
+	}
 	// v445d: one per command buffer begun (BeginCommand), whatever ended the one before. The
 	// producer's name for "the command buffer being recorded": with the recording thread the
 	// VkCommandBuffer itself is only known on that thread. A new one has nothing bound.
-	[[nodiscard]] uint64_t CommandSerial() const noexcept { return m_command_serial; }
+	[[nodiscard]] uint64_t CommandSerial() const noexcept {
+		if (const auto* recorder = ThreadRecorder(); recorder != nullptr) [[unlikely]] return recorder->command_serial;
+		return m_command_serial;
+	}
 
-	[[nodiscard]] bool Active() const noexcept { return m_command.m_registers != nullptr; }
+	[[nodiscard]] bool Active() const noexcept { return ThreadCommand().m_registers != nullptr; }
 	void                           CheckActive() const;
 	CommandBuffer&                 Current();
-	[[nodiscard]] uint64_t         CurrentTick() const noexcept { return m_master.CurrentTick(); }
+	// (wolv-weave-b: on a thread with a recorder, its pending tick: no GPU completion reaches it.)
+	[[nodiscard]] uint64_t CurrentTick() const noexcept {
+		if (const auto* recorder = ThreadRecorder(); recorder != nullptr) [[unlikely]] return recorder->pending_tick;
+		return m_master.CurrentTick();
+	}
 	// The last tick whose submission reached vkQueueSubmit (v314): a wait on it from another queue
 	// depends on no further CPU progress.
 	[[nodiscard]] uint64_t VkSubmittedTick() const noexcept {
@@ -223,7 +250,73 @@ public:
 		m_after_submit = std::move(hook);
 	}
 
+	// ---- wolv-weave-b pieza (b) (KYTY_WEAVE): grabacion por hilo. Adaptado de DevList1454/KytyPS5 (weave-base
+	// 7bc1a47b2, commandScheduler: Recorder, en su modo de paquetes de worker), GPL-2, al CommandScheduler de Wolverine.
+	// A translation made on another thread (a weave worker, a speculation) records its Vulkan calls with a Recorder
+	// current on that thread (SetThreadRecorder): this scheduler's recording calls there (Begin, Current,
+	// BeginRendering, ...) use the recorder's own CommandBuffer, whose handle is the passive producer's placeholder
+	// (vulkan-recording.h), so every call is recorded into the thread's passive producer and none reaches the driver.
+	// Calls that would submit, wait for the GPU or touch the GPU thread's recording refuse (RecorderRefusal, thrown:
+	// the translation is dropped). The GPU thread then hands the recorded segments, in guest order, to its open command
+	// buffer (SubmitRecorded): replayed in place, or inside a RecordRaw closure on Wolverine's own recording thread. With
+	// no recorder set on any thread (KYTY_WEAVE off) every path is the base's: one relaxed load of a zero count.
+	static constexpr uint64_t PendingTick = uint64_t {1} << 62u;
+	struct RecorderRefusal {
+		const char* what = nullptr;
+	};
+	struct Recorder {
+		struct Recorded {
+			bool                            empty = false; // nothing recorded (its segment holds no call)
+			LocalVulkanRecording::ChunkList chunks;
+		};
+		std::unique_ptr<CommandBuffer> command;
+		std::vector<Recorded>          recorded; // in order
+		// What its translation fences (CurrentTick): PendingTick and up.
+		uint64_t pending_tick = PendingTick;
+		// Its own serials (CommandSerial, ComputeStateSerial), in a space of their own: a cache entry made against one
+		// is never taken for the GPU thread's command buffer, nor the other way round.
+		uint64_t command_serial = 0;
+		uint64_t compute_serial = 0;
+	};
+	[[nodiscard]] std::unique_ptr<Recorder> CreateRecorder();
+	void                                    DestroyRecorder(std::unique_ptr<Recorder> recorder);
+	static void                             SetThreadRecorder(Recorder* recorder) noexcept;
+	[[nodiscard]] static Recorder*          ThreadRecorder() noexcept {
+		return s_thread_recorders.load(std::memory_order_relaxed) != 0 ? t_thread_recorder : nullptr;
+	}
+	[[noreturn]] static void RefuseRecorder(const char* what);
+	// Begins a segment bound to these registers (the calling thread's passive producer armed) / ends the open one
+	// (kept for SubmitRecorded).
+	void BeginRecording(Recorder& recorder, HW::Context& registers, HW::UserConfig& user_config, HW::Shader& shaders);
+	void EndRecording(Recorder& recorder);
+	// GPU thread: the first `count` recorded segments, in order, after everything recorded into its open command
+	// buffer so far; the tick they are fenced with (0: nothing recorded in them).
+	uint64_t SubmitRecorded(Recorder& recorder, size_t count);
+	// GPU thread: the open command buffer, with what SubmitRecorded put in it, submitted now.
+	void FlushRecorded();
+	// Drops what was recorded (never replayed): the open segment and every recorded one / the first `count`.
+	void DiscardRecorded(Recorder& recorder);
+	void DiscardFirst(Recorder& recorder, size_t count);
+	// GPU thread: calls [begin, end) of a worker's apart buffer (vulkan-recording.h) after everything recorded into its
+	// open command buffer, on the thread that records it. False: the part was refused, nothing recorded.
+	bool SpliceApart(const std::shared_ptr<LocalVulkanRecording::Apart>& buffer, uint64_t begin, uint64_t end,
+	                 bool last);
+
 private:
+	// The command buffer the calling thread records into: its recorder's, else this scheduler's.
+	[[nodiscard]] CommandBuffer& ThreadCommand() noexcept {
+		if (auto* recorder = ThreadRecorder(); recorder != nullptr) [[unlikely]] return *recorder->command;
+		return m_command;
+	}
+	[[nodiscard]] const CommandBuffer& ThreadCommand() const noexcept {
+		if (const auto* recorder = ThreadRecorder(); recorder != nullptr) [[unlikely]] return *recorder->command;
+		return m_command;
+	}
+	// Threads with a recorder set (0: every path is the base's), and the calling thread's.
+	static inline std::atomic<uint32_t>   s_thread_recorders {0};
+	static inline thread_local Recorder* t_thread_recorder = nullptr;
+	uint64_t                             m_recorders_made = 0;
+	bool                                 m_spliced        = false; // SubmitRecorded put segments in the open buffer
 	std::atomic<uint64_t>        m_vk_submitted_tick {0};
 	BeforeSubmitFn               m_before_submit      = nullptr;
 	void*                        m_before_submit_user = nullptr;
