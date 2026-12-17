@@ -6,6 +6,7 @@
 #include "graphics/guest_gpu/pm4.h"
 #include "live-counters.h"
 #include "local-platform.h"
+#include "dyn-multiplier.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2): el multiplicador dinamico de la FG de AMD
 #include "port-live.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2): el multiplicador de la FG en vivo
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -585,6 +586,124 @@ constexpr uint32_t FsrTurnOnAfter = 10, FsrTurnOffAfter = 4;
 std::atomic<bool>  g_fsr_discontinuity {false};
 std::atomic<bool>  g_fsr_window_changing {false}; // (WindowChanging)
 
+// (Traído de todojuegos67-bot/kytyps5, GPL-2: fsr3-fg.cpp's multi frame generation.) AMD x3 / x4 and dynamic: the patched
+// FidelityFX SDK 1.1.4 DLL (tools/local/fsr3-mfg, amd_fidelityfx_vk.dll next to the emulator) interpolates N - 1 frames
+// at t = k / N and paces them 1 / N of the real frame time. It reads KYTY_FSR3_FG_FRAMES (generated frames allocated,
+// when it makes its swapchain) and KYTY_FSR3_FG_ACTIVE (generated frames now, on every present) from the process
+// environment. KYTY_FSR3_FG_FRAMES=2|3 (launcher x3 / x4) or KYTY_FSR3_MFG=N with KYTY_FSR3_DYNAMIC=1 (launcher
+// "dinamico": the multiplier 2..N picked once a second by DynMultiplier on the real rate, the game's flips held to
+// target / N on whole vblanks: videoOut SetDynamicFlipFps, so no real frame is dropped). Unset: the fork's x2 as before.
+} // namespace
+} // namespace Libs::Graphics::FrameGen
+namespace Libs::VideoOut {
+int SetDynamicFlipFps(int fps); // videoOut.cpp (its header brings the kernel's pthread.h)
+} // namespace Libs::VideoOut
+namespace Libs::Graphics::FrameGen {
+namespace {
+struct FsrMfg {
+	bool   on = false, dynamic = false;
+	int    max = 2, current = 2;
+	double target = 0.0;
+	int    flip_fps = 0;
+	uint32_t frames = 0;
+	std::chrono::steady_clock::time_point window {};
+	Kyty::Local::DynMultiplier dm;
+} g_fsr_mfg;
+
+int FsrEnvInt(const char* name) {
+	const char* value = std::getenv(name);
+	return value != nullptr && *value != '\0' ? std::atoi(value) : 0;
+}
+
+void FsrMfgSetActive(int multiplier) {
+	char text[8];
+	std::snprintf(text, sizeof(text), "%d", std::max(multiplier - 1, 1));
+#ifdef _WIN32
+	SetEnvironmentVariableA("KYTY_FSR3_FG_ACTIVE", text);
+#else
+	setenv("KYTY_FSR3_FG_ACTIVE", text, 1);
+#endif
+}
+
+double FsrRefreshTarget() {
+#ifdef _WIN32
+	DEVMODEA mode {};
+	mode.dmSize = sizeof(mode);
+	if (EnumDisplaySettingsA(nullptr, ENUM_CURRENT_SETTINGS, &mode) != 0 && mode.dmDisplayFrequency > 30) {
+		const double hz = mode.dmDisplayFrequency;
+		return hz - hz * hz / 3600.0;
+	}
+#endif
+	return 0.0;
+}
+
+// Before the DLL is loaded: wanted, and its environment set.
+bool FsrMfgInit() {
+	static const bool wanted = [] {
+		const int  frames  = FsrEnvInt("KYTY_FSR3_FG_FRAMES");
+		const int  mfg     = FsrEnvInt("KYTY_FSR3_MFG");
+		const bool dynamic = FsrEnvInt("KYTY_FSR3_DYNAMIC") == 1;
+		if (frames < 2 && mfg < 3 && !dynamic) return false;
+		auto& m   = g_fsr_mfg;
+		m.on      = true;
+		m.dynamic = dynamic;
+		m.max     = std::clamp(dynamic ? (mfg > 0 ? mfg : 4) : (mfg > 0 ? mfg : frames + 1), 2, 4);
+		m.current = dynamic ? 2 : m.max;
+		char text[8];
+		std::snprintf(text, sizeof(text), "%d", m.max - 1);
+#ifdef _WIN32
+		SetEnvironmentVariableA("KYTY_FSR3_FG_FRAMES", text);
+		_putenv_s("KYTY_FSR3_FG_FRAMES", text);
+#else
+		setenv("KYTY_FSR3_FG_FRAMES", text, 1);
+#endif
+		if (dynamic) {
+			const int target = FsrEnvInt("KYTY_FSR3_TARGET_FPS");
+			m.target         = target > 0 ? target : FsrRefreshTarget();
+			if (m.target <= 0.0) m.target = 60.0 * m.max;
+		}
+		FsrMfgSetActive(m.current);
+		std::printf("[fsr3-mfg] %s, hasta x%d (DLL de FidelityFX parcheada, amd_fidelityfx_vk.dll)%s\n",
+		            dynamic ? "multiplicador dinamico" : "multiplicador fijo", m.max, dynamic ? "" : "");
+		if (dynamic) std::printf("[fsr3-mfg] objetivo %.0f fps en pantalla\n", m.target);
+		std::fflush(stdout);
+		return true;
+	}();
+	return wanted;
+}
+
+// Present thread, each real frame handed to the swapchain (generating or not).
+void FsrMfgOnPresent(bool generating) {
+	auto& m = g_fsr_mfg;
+	if (!m.on) return;
+	const auto now = std::chrono::steady_clock::now();
+	if (m.frames == 0 && m.window == std::chrono::steady_clock::time_point {}) m.window = now;
+	++m.frames;
+	const double window = std::chrono::duration<double>(now - m.window).count();
+	if (window < 1.0) return;
+	const double real = m.frames / window;
+	m.frames          = 0;
+	m.window          = now;
+	if (m.dynamic) {
+		const int next = std::clamp(m.dm.Window(m.current, real, m.target, m.max, !generating, real), 2, m.max);
+		if (next != m.current) {
+			std::printf("[dyn] x%d (de x%d): reales %.1f fps, objetivo %.0f\n", next, m.current, real, m.target);
+			m.current = next;
+			FsrMfgSetActive(next);
+		}
+		// The game's frames held to target / m (whole vblanks), so real x m stays under the target and none is dropped.
+		const int want = generating ? static_cast<int>(m.target / m.current) : 0;
+		const int fps  = Libs::VideoOut::SetDynamicFlipFps(want >= 60 ? 0 : want);
+		if (fps != m.flip_fps) {
+			std::printf("[dyn] x%d: flips del juego a %d%s\n", m.current, fps, fps == 0 ? " (sin tope propio)" : "");
+			m.flip_fps = fps;
+		}
+	}
+	std::printf("[fsr3-mfg] x%d%s; reales %.1f fps, en pantalla ~%.1f\n", m.current, m.dynamic ? " dinamico" : "", real,
+	            generating ? real * m.current : real);
+	std::fflush(stdout);
+}
+
 bool FsrOk(ffxReturnCode_t code, const char* what) {
 	if (code == FFX_API_RETURN_OK) return true;
 	LOGF("frame generation: FSR %s failed (%u)\n", what, static_cast<uint32_t>(code));
@@ -617,7 +736,16 @@ bool FsrLoadRuntime() {
 		const auto present = [&](const wchar_t* name) { return std::filesystem::exists(folder / name, error); };
 		const auto amd     = [&](const wchar_t* name) { return LocalPlatform::IsAmdSigned((folder / name).wstring()); };
 		HMODULE    module  = nullptr;
-		if (present(L"amd_fidelityfx_loader_vk.dll")) {
+		// (Traído de kytyps5) x3 / x4 / dynamic: only the patched FidelityFX SDK 1.1.4 DLL makes more than one frame. It
+		// is ours (tools/local/fsr3-mfg), not signed by AMD: loaded only when those modes are asked for.
+		if (FsrMfgInit()) {
+			for (const wchar_t* name: {L"amd_fidelityfx_vk.dll", L"fsr3\\amd_fidelityfx_vk.dll"}) {
+				if (module == nullptr && present(name)) module = LoadLibraryW((folder / name).c_str());
+			}
+			if (module != nullptr) std::printf("[fsr3-mfg] amd_fidelityfx_vk.dll parcheada cargada (x3/x4/dinamico)\n");
+			else std::printf("[fsr3-mfg] falta amd_fidelityfx_vk.dll (la parcheada) junto al exe: FSR x2 de AMD\n");
+		}
+		if (module == nullptr && present(L"amd_fidelityfx_loader_vk.dll")) {
 			// (The loader loads the effects beside it by their names: each must be AMD's too.)
 			bool ok = amd(L"amd_fidelityfx_loader_vk.dll");
 			for (const wchar_t* effect: {L"amd_fidelityfx_upscaler_vk.dll", L"amd_fidelityfx_framegeneration_vk.dll"}) {
@@ -3277,6 +3405,7 @@ static bool FsrSwapchainStale() {
 vk::Result QueuePresent(vk::Queue queue, const vk::PresentInfoKHR& present) {
 #ifdef KYTY_FRAMEGEN_FSR
 	if (FsrSwapchainStale()) return vk::Result::eErrorOutOfDateKHR;
+	FsrMfgOnPresent(g_fsr_state.mode_on); // (Traído de kytyps5: x3 / x4 / dynamic)
 	const VkPresentInfoKHR& info = present;
 	return static_cast<vk::Result>(g_fsr_state.functions.pOutQueuePresentKHR(static_cast<VkQueue>(queue), &info));
 #else

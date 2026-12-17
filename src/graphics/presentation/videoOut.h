@@ -53,6 +53,9 @@ private:
 [[nodiscard]] VideoOutDriver& VideoOutInit(uint32_t width, uint32_t height,
                                            Graphics::Presenter& presenter);
 void                          VideoOutShutdown();
+// (Traído de todojuegos67-bot/kytyps5, GPL-2) Dynamic frame generation: the game's 3D frames held to at most `fps` a
+// second on whole vblanks (0: off). Returns the real rate that gives (0: none).
+int SetDynamicFlipFps(int fps);
 
 KYTY_SYSV_ABI int  VideoOutOpen(int user_id, int bus_type, int index, const void* param);
 KYTY_SYSV_ABI int  VideoOutClose(int handle);

@@ -538,6 +538,27 @@ static int FrameGenFloor() {
 	return floor;
 }
 
+// (Traído de todojuegos67-bot/kytyps5, GPL-2: the flip grid of our port.) KYTY_FLIP_FPS=<fps> (the launcher's fixed
+// frame generation modes: 30, 40 or 45 real fps on its 360 / 840 / 900 Hz vblanks): the game's 3D frames flip at most
+// that often, on whole vblanks, so the real frames reach frame generation at an even rate and none is dropped.
+static int FlipFpsFloor() {
+	static const int floor = [] {
+		const char* value = std::getenv("KYTY_FLIP_FPS");
+		const int   fps   = value != nullptr ? std::atoi(value) : 0;
+		if (fps <= 0) return 0;
+		const double hz      = static_cast<double>(std::max(Config::GetVblankFrequency(), 1u));
+		const int    periods = std::max(1, static_cast<int>(std::ceil(hz / fps - 1e-6)));
+		std::printf("[flip-fps] KYTY_FLIP_FPS=%d: flips del juego cada %d vblanks de %.0f Hz (%.2f fps reales)\n", fps, periods, hz,
+		            hz / periods);
+		std::fflush(stdout);
+		return periods - 1;
+	}();
+	return floor;
+}
+
+// (Traído de kytyps5) The dynamic frame generation's real-frame floor (vblank periods minus one; 0: none).
+static std::atomic<int> g_dynamic_flip_floor {0};
+
 // KYTY_VRR=1 (a display with a variable refresh rate: G-SYNC, FreeSync; issue #221): a frame flips when it is done (the
 // vblank thread looks for one every ~1 ms), at most once a vblank period (the game's flip rate and the floors above count
 // in periods as well), as a PS5 does on such a display; the vblanks keep their clock. On the 60 Hz vblanks a game at 45
@@ -573,7 +594,9 @@ static uint64_t VrrInterval(const VideoOutConfig& cfg, int floor) {
 static int FlipFloor(const Graphics::Presenter::Frame* frame) {
 	int floor = 0;
 	if (frame != nullptr) {
-		if (Graphics::Presenter::FlipRateApplies(*frame)) floor = FlipRateFloor();
+		if (Graphics::Presenter::FlipRateApplies(*frame)) {
+			floor = std::max({FlipRateFloor(), FlipFpsFloor(), g_dynamic_flip_floor.load(std::memory_order_relaxed)});
+		}
 		if (!Graphics::Presenter::IsSceneFrame(*frame)) floor = std::max(floor, SceneFreeFloor());
 		if (Graphics::Presenter::GeneratesFrames()) floor = std::max(floor, FrameGenFloor());
 	}
@@ -2191,6 +2214,18 @@ KYTY_SYSV_ABI int VideoOutAdjustColor(int handle, const VideoOutColorSettings* s
 	ctx->mutex.Unlock();
 
 	return OK;
+}
+
+// (Traído de todojuegos67-bot/kytyps5, GPL-2)
+int SetDynamicFlipFps(int fps) {
+	if (fps <= 0) {
+		g_dynamic_flip_floor.store(0, std::memory_order_relaxed);
+		return 0;
+	}
+	const double hz      = static_cast<double>(std::max(Config::GetVblankFrequency(), 1u));
+	const int    periods = std::max(1, static_cast<int>(std::ceil(hz / fps - 1e-6)));
+	g_dynamic_flip_floor.store(periods - 1, std::memory_order_relaxed);
+	return static_cast<int>(hz / periods);
 }
 
 } // namespace Libs::VideoOut
