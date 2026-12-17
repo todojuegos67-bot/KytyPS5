@@ -1996,7 +1996,11 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, VulkanImage& sourc
 	if (m_warp.on && scene && !menu && target == nullptr && src_x == 0 && src_w == source.extent.width)
 		warped = KbmWarp::Record(m_window.graphic_ctx, vk_command, source, source_view, m_warp.hudless, m_warp.yaw, m_warp.pitch);
 	m_warp = {};
-	if (warped != nullptr) {
+	if (Libs::VideoOut::IntroHidden()) {
+		// (11-10, fork viejo) KYTY_SKIP_INTRO: the start-up movie is skipped behind black.
+		const vk::ClearColorValue black {std::array<float, 4> {0.0f, 0.0f, 0.0f, 1.0f}};
+		vk_command.clearColorImage(dst_image, vk::ImageLayout::eTransferDstOptimal, &black, 1, &to_transfer.subresourceRange);
+	} else if (warped != nullptr) {
 		vk_command.blitImage(warped->image, vk::ImageLayout::eTransferSrcOptimal, dst_image,
 		                     vk::ImageLayout::eTransferDstOptimal, 1, &region, vk::Filter::eLinear);
 	} else if (!RecordDitheredCopy(vk_command, source, source_view, dst_image, dst_view, src_x, src_w)) {

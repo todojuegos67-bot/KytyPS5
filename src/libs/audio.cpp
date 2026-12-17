@@ -1,5 +1,6 @@
 #include "local/port-live.h"
 #include "libs/audio.h"
+#include "graphics/presentation/videoOut.h" // (fork viejo) IntroHidden: KYTY_SKIP_INTRO
 
 #include "SDL.h"
 #include "common/assert.h"
@@ -963,6 +964,12 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, const float* gains, b
 		const bool f = FormatIsFloat(port->format);
 		AudioPeakNote(AudioPeak(data, BytesPerSample(port->format) * static_cast<uint32_t>(port->channels_num) * port->samples_num, f),
 		              AudioPeak(queue_data, queue_size, port->audio_spec.format == AUDIO_F32SYS));
+	}
+	// (11-10, fork viejo) KYTY_SKIP_INTRO: silence while the start-up movie is skipped.
+	thread_local std::vector<uint8_t> hush;
+	if (Libs::VideoOut::IntroHidden() && queue_size > 0) {
+		if (hush.size() < queue_size) hush.assign(queue_size, 0);
+		queue_data = hush.data();
 	}
 	if (SDL_QueueAudio(port->audio_device, queue_data, queue_size) < 0) {
 		LOGF("AudioOut: SDL_QueueAudio failed: %s\n", SDL_GetError());

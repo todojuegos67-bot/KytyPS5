@@ -714,6 +714,13 @@ static bool TitleWithoutPlayer() {
 	return now_held;
 }
 
+static std::atomic<bool> g_intro_hidden {false};
+void SetIntroHidden(bool hidden) noexcept {
+	g_intro_hidden.store(hidden, std::memory_order_relaxed);
+}
+bool IntroHidden() noexcept {
+	return g_intro_hidden.load(std::memory_order_relaxed);
+}
 static std::atomic<int64_t> g_cinematic_ns {0};
 void NoteCinematic(const char* name) noexcept {
 	// (picos3) The opening voidwalk skipped by the game patch (KYTY_SKIP_INTRO) does not play: it holds nothing.
@@ -722,6 +729,9 @@ void NoteCinematic(const char* name) noexcept {
 		const char* keep = std::getenv("KYTY_VOIDWALK_HOLD");
 		if (keep == nullptr || keep[0] != '1') return;
 	}
+	// (11-11, fork viejo) The intro's cinematic skip patch is only for the opening voidwalk: any other cinematic removes it.
+	if (name != nullptr && std::strstr(name, "voidwalk") == nullptr && Loader::DemonsSoulsSkipIntro::CinematicSkipArmed())
+		Loader::DemonsSoulsSkipIntro::Disarm("another cinematic started (only the opening one is skipped)");
 	const auto now  = std::chrono::steady_clock::now().time_since_epoch().count();
 	const auto last = g_cinematic_ns.exchange(now, std::memory_order_relaxed);
 	if (name != nullptr && now - last > std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::seconds(5)).count()) {

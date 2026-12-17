@@ -1,5 +1,4 @@
-// Traído de todojuegos67-bot/kytyps5 (GPL-2). En el fork, Disarm lo llama un hilo propio (6 s tras la voidwalk o 4 min
-// tras arrancar) y NoteCinematicFile (kernel/fileSystem.cpp, libs/libAmpr.cpp), en vez de controller.cpp/videoOut.cpp.
+// Traído de todojuegos67-bot/kytyps5 (GPL-2), tal cual el fork viejo.
 // Demon's Souls 01.007.000 has a debug console variable cp11_debug_skipSplashScreens ("Skip Splash Screens"; its
 // registration is at eboot+0x7cda63, value byte at eboot+0x2e9fd38, default 0, read through the variable's value pointer
 // at eboot+0x2e9fcb0). Its only reader is the frontend boot step at eboot+0x7c6f0a, which sets frontend flag 0x3c
@@ -28,8 +27,6 @@
 
 #include <array>
 #include <atomic>
-#include <chrono>
-#include <thread>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -49,26 +46,6 @@ constexpr std::array<uint8_t, 4> HoldOriginal {0x84, 0xc9, 0x75, 0x0c};
 constexpr std::array<uint8_t, 4> HoldSkip {0xb1, 0x01, 0xeb, 0x0c}; // mov cl, 1; jmp +0xc
 std::atomic<uint64_t>             g_hold_site {0};
 uint64_t                          g_base = 0;
-std::atomic<int64_t>              g_voidwalk_ns {0};
-
-int64_t NowNs() {
-	return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-
-// The one-shot patch must not outlive the opening cinematic: removed 6 s after the voidwalk's files are first seen, or
-// 4 minutes after boot, whichever comes first.
-void StartDisarmWatch() {
-	std::thread([] {
-		const int64_t start = NowNs();
-		while (CinematicSkipArmed()) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(250));
-			const int64_t now = NowNs();
-			const int64_t vw  = g_voidwalk_ns.load(std::memory_order_acquire);
-			if (vw != 0 && now - vw > 6000000000LL) Disarm("after the opening cinematic");
-			else if (now - start > 240000000000LL) Disarm("4 minutes after boot");
-		}
-	}).detach();
-}
 
 void InstallCinematicSkip(Program* program) {
 	const auto found = GuestCode::FindUnique(*program, GuestCode::Pattern(HoldUpdate));
@@ -85,7 +62,6 @@ void InstallCinematicSkip(Program* program) {
 	Common::VirtualMemory::FlushInstructionCache(reinterpret_cast<uint64_t>(site), HoldSkip.size());
 	g_base = program->base_vaddr;
 	g_hold_site.store(reinterpret_cast<uint64_t>(site), std::memory_order_release);
-	StartDisarmWatch();
 	std::printf("[port] intro: cinematic skip patch applied at eboot+0x%llx (the first skippable cinematic ends at once)\n",
 	            static_cast<unsigned long long>(reinterpret_cast<uint64_t>(site) - g_base));
 }
@@ -131,16 +107,6 @@ void Disarm(const char* reason) {
 	}
 	std::printf("[port] intro: cinematic skip patch removed at eboot+0x%llx (%s); later cinematics play normally\n",
 	            static_cast<unsigned long long>(site - g_base), reason);
-}
-
-void NoteCinematicFile(const char* name) {
-	if (name == nullptr || !CinematicSkipArmed()) return;
-	if (std::strstr(name, "voidwalk") != nullptr || std::strstr(name, "scn080000") != nullptr) {
-		int64_t expected = 0;
-		g_voidwalk_ns.compare_exchange_strong(expected, NowNs(), std::memory_order_acq_rel);
-		return;
-	}
-	Disarm("another cinematic started (only the opening one is skipped)");
 }
 
 } // namespace Loader::DemonsSoulsSkipIntro

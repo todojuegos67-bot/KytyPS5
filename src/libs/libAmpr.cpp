@@ -15,7 +15,6 @@
 #include "file-offload.h"
 #include "local-platform.h"
 #include "scene-tags.h"
-#include "loader/demonsSoulsSkipIntro.h"
 #include "graphics/presentation/videoOut.h" // (Traído de todojuegos67-bot/kytyps5, GPL-2) películas, cinemáticas, mundo, mando
 #include "slow-log.h"
 #include "iconos-botones.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2): iconos de botones en caliente
@@ -189,7 +188,6 @@ static bool TryGetHostPath(uint32_t file_id, std::string* out) {
 		}
 		guest_path.assign(entry->first);
 	}
-	if (guest_path.find("cinematics") != std::string::npos) Loader::DemonsSoulsSkipIntro::NoteCinematicFile(guest_path.c_str()); // (fork) saltar intro
 	// (Outside g_mutex, as ResolveOnePath: the mount points take a lock of their own.)
 	auto             host_path = Common::PathToString(LibKernel::FileSystem::GetRealFilename(guest_path));
 	std::scoped_lock lock(g_mutex);

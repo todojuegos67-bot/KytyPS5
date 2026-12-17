@@ -61,6 +61,9 @@ int SetDynamicFlipFps(int fps);
 // sticks (controller.cpp); asked by the flip floor and by frame generation.
 void NoteMovieFrame() noexcept;
 void NoteCinematic(const char* name) noexcept;
+// (11-10, fork viejo) KYTY_SKIP_INTRO: while the start-up movie is being skipped, black is shown and audio is silent.
+void SetIntroHidden(bool hidden) noexcept;
+bool IntroHidden() noexcept;
 void NoteWorldFile(const char* name) noexcept;
 void NotePlayerInput() noexcept;
 void NotePlayerActivity() noexcept;

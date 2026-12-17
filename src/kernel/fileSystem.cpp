@@ -14,7 +14,6 @@
 #include "libs/errno.h"
 #include "libs/libs.h"
 #include "libs/network.h"
-#include "loader/demonsSoulsSkipIntro.h"
 #include "loader/demonsSoulsWarp.h"
 #include "loader/gameArgs.h"
 #include "local/menu-nativo-ui.h" // (menu-nativo-ui) Traído de todojuegos67-bot/kytyps5 (GPL-2)
@@ -502,7 +501,6 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 	EXIT_IF(file == nullptr || file->opened || file->directory);
 
 	file->name        = path;
-	if (file->name.find("/cinematics/") != std::string::npos) Loader::DemonsSoulsSkipIntro::NoteCinematicFile(file->name.c_str()); // (fork) saltar intro
 	file->writable    = rw_mode != Common::File::Mode::Read;
 	file->append      = append;
 	file->sync_writes = fsync || sync || dsync;

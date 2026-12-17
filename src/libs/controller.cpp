@@ -15,6 +15,7 @@
 #include "local/anti-lag.h"
 #include "local/port-live.h"
 #include "loader/demonsSoulsWarp.h"
+#include "loader/demonsSoulsSkipIntro.h"
 
 #include <algorithm>
 #include <array>
@@ -375,6 +376,41 @@ static void pad_fill_data(PadData* data, const ControllerState& state, bool conn
 	// (Traído de todojuegos67-bot/kytyps5, GPL-2) El primer botón del jugador (la puerta del mundo de videoOut) y solo un
 	// stick fuera del centro termina la retención de una cinemática (CutsceneHeld).
 	if (connected && data->buttons != 0) ::Libs::VideoOut::NotePlayerInput();
+	// (11-10, fork viejo) KYTY_SKIP_INTRO=1 (the launcher's "Saltar intro"): the game patches skip the start-up movies and
+	// the opening cinematic; here the one-shot cinematic patch is removed 6 s after the first cinematic is seen (or 4
+	// minutes after boot) and the start-up movie is hidden (black, silent) in the first 2 minutes.
+	{
+		static const bool skip = [] {
+			const char* v = std::getenv("KYTY_SKIP_INTRO");
+			return v != nullptr && std::strcmp(v, "1") == 0;
+		}();
+		static const int64_t start     = SteadyNanoseconds();
+		static int64_t       cine_seen = 0;
+		static bool          cine_done = false, movie_logged = false;
+		if (skip) {
+			const int64_t now = SteadyNanoseconds();
+			const int64_t up  = now - start;
+			if (Loader::DemonsSoulsSkipIntro::CinematicSkipArmed()) {
+				if (cine_seen != 0 && now - cine_seen > 6000000000LL)
+					Loader::DemonsSoulsSkipIntro::Disarm("after the opening cinematic");
+				else if (up > 240000000000LL)
+					Loader::DemonsSoulsSkipIntro::Disarm("4 minutes after boot");
+			}
+			if (up < 120000000000LL && ::Libs::VideoOut::MoviePlaying()) {
+				if (!movie_logged) {
+					movie_logged = true;
+					std::printf("[port] intro: skipping the start-up movie (KYTY_SKIP_INTRO)\n");
+				}
+			} else if (!cine_done && up < 240000000000LL && (cine_seen != 0 || ::Libs::VideoOut::CinematicPlaying())) {
+				if (cine_seen == 0) cine_seen = now;
+				if (now - cine_seen >= 1350000000) {
+					cine_done = true;
+					std::printf("[port] intro: opening cinematic seen (skipped by the game patch, no X pressed)\n");
+				}
+			}
+			::Libs::VideoOut::SetIntroHidden(up < 120000000000LL && ::Libs::VideoOut::MoviePlaying());
+		}
+	}
 	if (connected && (std::abs(data->left_stick_x - 128) > 48 || std::abs(data->left_stick_y - 128) > 48 ||
 	                  std::abs(data->right_stick_x - 128) > 48 || std::abs(data->right_stick_y - 128) > 48))
 		::Libs::VideoOut::NotePlayerActivity();
