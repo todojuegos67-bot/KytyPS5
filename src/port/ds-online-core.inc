@@ -1554,8 +1554,36 @@ struct Server {
 			const long long hasta   = r.Get("hasta") ? r.Get("hasta")->AsInt() : 0;
 			const auto      bar     = id.find('|');
 			const std::string key   = id.substr(0, bar);
-			const bool      unique  = bar != std::string::npos && id.substr(bar + 1) == "1";
-			if (key.empty() || total / 50 * 50 <= hasta) {
+			const bool      unique  = bar != std::string::npos && id.substr(bar + 1, 1) == "1";
+			// (regalo3) "<key>|<1/0>|J<flag>": the gift for defeating a zone boss, once per account and flag, apart from
+			// the points ("hasta" untouched). regalos.json: name -> {..., "jefes": [the flags already rewarded]}.
+			const auto      jb      = id.find("|J");
+			const std::string flag  = jb == std::string::npos ? "" : id.substr(jb + 2);
+			static const std::set<std::string> kBossFlagsOk = {"4096", "4224", "4360", "4480", "6174", "6272", "6400", "5123", "5251",
+			                                                   "5380", "4756", "4895", "4992", "5650", "5770", "5889", "16952"};
+			if (jb != std::string::npos) {
+				J    jl    = r.Get("jefes") && r.Get("jefes")->t == J::T::Arr ? *r.Get("jefes") : J::Arr();
+				bool there = false;
+				for (const auto& k: jl.a) there = there || k.AsStr() == flag;
+				if (key.empty() || there || kBossFlagsOk.count(flag) == 0) {
+					Log("[regalo] " + name + ": " + id + " IGNORADO, jefe ya premiado o bandera desconocida");
+					out.Set("regalo", J::Str("repetido"));
+				} else {
+					out.Set("regalo", J::Str("dado"));
+					jl.Push(J::Str(flag));
+					r.Set("jefes", jl);
+					if (unique) {
+						J    dados = r.Get("dados") && r.Get("dados")->t == J::T::Arr ? *r.Get("dados") : J::Arr();
+						bool had   = false;
+						for (const auto& k: dados.a) had = had || k.AsStr() == key;
+						if (!had) dados.Push(J::Str(key));
+						r.Set("dados", dados);
+					}
+					store.Save("regalos.json", regalos);
+					Log("[regalo] " + name + ": " + key + (unique ? " (unico)" : "") + " por derrotar al jefe (bandera " + flag + ")");
+					Ev("regalo: " + name + " recibe " + key + (unique ? " (unico)" : "") + " por derrotar a un jefe (bandera " + flag + ")");
+				}
+			} else if (key.empty() || total / 50 * 50 <= hasta) {
 				// (regalo2) a repeated / late confirmation: nothing counted twice (the client logs it as ignored)
 				Log("[regalo] " + name + ": " + id + " IGNORADO, repetido o sin regalo pendiente (" + std::to_string(total) + " puntos, dados hasta " + std::to_string(hasta) + ")");
 				out.Set("regalo", J::Str("repetido"));
@@ -1774,6 +1802,7 @@ struct Server {
 			g.Set("pendientes", J::Int(owed > 0 ? owed : 0));
 			g.Set("dados", r.Get("dados") ? *r.Get("dados") : J::Arr());
 			g.Set("hasta", J::Int(r.Get("hasta") ? r.Get("hasta")->AsInt() : 0)); // (regalo2) the points already rewarded
+			g.Set("jefes", r.Get("jefes") && r.Get("jefes")->t == J::T::Arr ? *r.Get("jefes") : J::Arr()); // (regalo3)
 			out.Set("regalos", g);
 		}
 		return out;

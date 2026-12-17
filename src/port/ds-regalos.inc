@@ -12,6 +12,13 @@
 // (DemonsSoulsInventory::GiveNow) and only then tells the server (op "regalo"), which marks those 50 points as rewarded.
 // Included by ds-menu.cpp before ds-invocar.inc (its worker feeds this); logs [regalo] and [ronda].
 #include "port/ds-regalos-tabla.inc"
+// (regalo3) Since 17/12: the points' gifts are ALWAYS common items (tier 0; none left: a non-unique of tier 0-1), the
+// total no longer picks the tier. The good items (tiers 2-4) come only from defeating a zone boss (kBossGifts, its tier
+// by the boss's difficulty), once per account and flag (the server's "jefes"), apart from the 50-point count. Needs a
+// server that sends "jefes" (an old one: no boss gifts, the points' gifts as before). Never in the Boss Rush (its own
+// rewards).
+
+namespace BossRush { bool Active(); } // (ds-bossrush.inc, later in ds-menu.cpp)
 
 namespace Regalo {
 namespace Inv = Loader::DemonsSoulsInventory;
@@ -31,6 +38,11 @@ std::chrono::steady_clock::time_point g_retry {};
 // second gift: the same confirmation is sent again instead.
 long long             g_upto = -1;
 long long             g_given_upto = -1;
+// (regalo3) the bosses defeated in this session whose gift is owed, and the flags the server already rewarded
+std::deque<uint32_t>  g_boss_owed;
+std::set<std::string> g_boss_done;
+bool                  g_boss_known = false; // the server sends "jefes"
+bool                  g_server_seen = false; // a server answer with "regalos" arrived (until then a boss's gift waits)
 
 // The notice of a gift / of the cup souls (drawn by Draw).
 struct Notice {
@@ -53,10 +65,15 @@ Inv::Kind KindOf(char k) {
 	}
 }
 std::string Key(const GiftItem& g) { return std::string(1, g.kind) + std::to_string(g.id); }
-int         TierOf(long long pts) { return pts >= 4000 ? 4 : pts >= 3000 ? 3 : pts >= 2000 ? 2 : pts >= 1000 ? 1 : 0; } // Nivel::Medal's
+const BossGift* BossOf(uint32_t flag) {
+	for (const auto& b: kBossGifts)
+		if (b.flag == flag) return &b;
+	return nullptr;
+}
 
 // Game thread (an Inv::Post job). given: the server's unique keys.
-void Pick(int tier, std::set<std::string> given, long long upto) {
+// boss: the boss's flag (its gift, tier = its kBossGifts tier) or 0 (the points' gift, tier 0).
+void Pick(int tier, std::set<std::string> given, long long upto, uint32_t boss) {
 	static std::mt19937 rng {std::random_device {}()};
 	const GiftItem*     pick = nullptr;
 	for (int t = tier; t >= 0 && pick == nullptr; t--) { // the tier, else the ones below: an item not held (unique: never given)
@@ -76,10 +93,10 @@ void Pick(int tier, std::set<std::string> given, long long upto) {
 		if (!c.empty()) pick = c[std::uniform_int_distribution<size_t>(0, c.size() - 1)(rng)];
 		if (pick == nullptr && t == tier) std::printf("[regalo] nivel %d: no queda nada que no tengas, se mira el nivel inferior\n", t);
 	}
-	if (pick == nullptr) { // everything held: a consumable of the tier or below, even one already held
+	if (pick == nullptr) { // everything held: a consumable of the tier or below (points: tier 0-1), even one already held
 		std::vector<const GiftItem*> c;
 		for (const auto& g: kGifts)
-			if (!g.unique && g.tier <= tier) c.push_back(&g);
+			if (!g.unique && g.tier <= (boss == 0 ? 1 : tier)) c.push_back(&g);
 		if (!c.empty()) pick = c[std::uniform_int_distribution<size_t>(0, c.size() - 1)(rng)];
 	}
 	if (pick == nullptr || !Inv::GiveNow(KindOf(pick->kind), pick->id, pick->quantity)) {
@@ -93,14 +110,23 @@ void Pick(int tier, std::set<std::string> given, long long upto) {
 	std::string name;
 	if (!Inv::NameNow(KindOf(pick->kind), pick->id, &name)) name = pick->en;
 	if (pick->quantity > 1) name += " x" + std::to_string(pick->quantity);
-	std::printf("[regalo] DADO nivel %d: %s (%s%s) por los %lld puntos\n", tier, Key(*pick).c_str(), pick->en, pick->unique ? ", unico" : "", upto >= 0 ? upto + 50 : -1LL);
+	const BossGift* bg = boss != 0 ? BossOf(boss) : nullptr;
+	if (bg != nullptr) std::printf("[regalo] DADO nivel %d: %s (%s%s) por derrotar a %s (bandera %u)\n", tier, Key(*pick).c_str(), pick->en, pick->unique ? ", unico" : "", bg->name, boss);
+	else std::printf("[regalo] DADO nivel %d: %s (%s%s) por los %lld puntos\n", tier, Key(*pick).c_str(), pick->en, pick->unique ? ", unico" : "", upto >= 0 ? upto + 50 : -1LL);
 	std::fflush(stdout);
 	std::lock_guard lock(g_m);
-	g_send       = Key(*pick) + (pick->unique ? "|1" : "|0");
-	g_given_upto = upto; // (regalo2) this threshold is given: never a second gift for it
+	g_send = Key(*pick) + (pick->unique ? "|1" : "|0");
+	if (bg != nullptr) {
+		g_send += "|J" + std::to_string(boss); // (regalo3) the server counts it per flag, not against the 50 points
+		g_boss_done.insert(std::to_string(boss));
+		if (!g_boss_owed.empty() && g_boss_owed.front() == boss) g_boss_owed.pop_front();
+	} else {
+		g_given_upto = upto; // (regalo2) this threshold is given: never a second gift for it
+	}
 	g_sending = false;
 	if (pick->unique) g_given.insert(Key(*pick)); // (until the server's list says it too)
-	g_notices.push_back({std::string(I18n::T("Regalo por tus puntos: ")) + name, pick->kind, std::chrono::steady_clock::now()});
+	if (bg != nullptr) g_notices.push_back({std::string(I18n::T("Regalo por derrotar a ")) + I18n::T(bg->name) + ": " + name, pick->kind, std::chrono::steady_clock::now()});
+	else g_notices.push_back({std::string(I18n::T("Regalo por tus puntos: ")) + name, pick->kind, std::chrono::steady_clock::now()});
 }
 
 void TryNow() { // (g_m held) start what is owed, if the game can take it
@@ -124,17 +150,30 @@ void TryNow() { // (g_m held) start what is owed, if the game can take it
 			else g_retry = std::chrono::steady_clock::now() + std::chrono::seconds(10);
 		});
 	}
+	// (regalo3) a boss's gift first (its own count), only with a server that keeps "jefes"
+	while (g_server_seen && !g_boss_owed.empty() && (!g_boss_known || g_boss_done.count(std::to_string(g_boss_owed.front())) != 0 || BossOf(g_boss_owed.front()) == nullptr)) {
+		std::printf("[regalo] jefe bandera %u: sin regalo (%s)\n", g_boss_owed.front(), !g_boss_known ? "servidor antiguo" : BossOf(g_boss_owed.front()) == nullptr ? "no es un jefe de la tabla" : "ya premiado en esta cuenta");
+		g_boss_owed.pop_front();
+	}
+	if (g_server_seen && !g_boss_owed.empty() && !g_busy && g_send.empty()) {
+		const uint32_t flag  = g_boss_owed.front();
+		const int      tier  = BossOf(flag)->tier;
+		const auto     given = g_given;
+		g_busy               = Inv::Post([tier, given, flag] { Pick(tier, given, -1, flag); });
+		if (g_busy) std::printf("[regalo] jefe derrotado (bandera %u, %s): eligiendo del nivel %d\n", flag, BossOf(flag)->name, tier);
+		return;
+	}
 	if (g_owed > 0 && !g_busy && g_send.empty() && g_points >= 0 && g_upto >= 0 && g_upto == g_given_upto) {
 		static long long said = -1;
 		if (said != g_upto) std::printf("[regalo] IGNORADO: el regalo de los %lld puntos ya se dio en esta sesion (no se repite)\n", g_upto + 50), said = g_upto;
 		return;
 	}
 	if (g_owed > 0 && !g_busy && g_send.empty() && g_points >= 0) {
-		const int  tier  = TierOf(g_points);
+		const int  tier  = 0; // (regalo3) the points: always common items, whatever the total
 		const auto given = g_given;
 		const long long upto = g_upto;
-		g_busy           = Inv::Post([tier, given, upto] { Pick(tier, given, upto); });
-		if (g_busy) std::printf("[regalo] %d pendiente(s) por puntos (%lld): eligiendo del nivel %d\n", g_owed, g_points, tier);
+		g_busy           = Inv::Post([tier, given, upto] { Pick(tier, given, upto, 0); });
+		if (g_busy) std::printf("[regalo] %d pendiente(s) por puntos (%lld): objeto corriente (nivel 0)\n", g_owed, g_points);
 	}
 }
 
@@ -153,6 +192,11 @@ void OnState(const Port::Online::InvokeState& st, const std::string& op) {
 	for (const auto& k: st.gifts_given) g_given.insert(k);
 	if (st.points >= 0) g_points = st.points;
 	if (st.gifts_owed >= 0) g_upto = st.gifts_upto; // (regalo2) -1 with an old server (no threshold check then)
+	if (st.gifts_owed >= 0) g_server_seen = true; // (regalo3)
+	if (st.gift_bosses_known) { // (regalo3)
+		g_boss_known = true;
+		for (const auto& k: st.gift_bosses) g_boss_done.insert(k);
+	}
 	TryNow();
 }
 void OnFail(const std::string& op) {
@@ -172,6 +216,18 @@ void CupWon() {
 	std::lock_guard lock(g_m);
 	g_souls_owed += 200;
 	std::printf("[ronda] copa ganada: +200 almas\n");
+	TryNow();
+}
+
+// (regalo3) Nivel::Tick: a zone boss's defeated flag went 0 -> 1 in a fight (online; counted once per session there).
+void BossKilled(uint32_t flag) {
+	if (BossRush::Active()) { // the Boss Rush gives its own rewards
+		std::printf("[regalo] jefe bandera %u en el Boss Rush: sin regalo de jefe\n", flag);
+		std::fflush(stdout);
+		return;
+	}
+	std::lock_guard lock(g_m);
+	g_boss_owed.push_back(flag);
 	TryNow();
 }
 
@@ -201,10 +257,15 @@ void Draw(float width, float height) {
 	auto*       dl   = ImGui::GetForegroundDrawList();
 	// "Regalo por tus puntos: <item>": the header and the item apart (any other text: one line).
 	const std::string prefix = I18n::T("Regalo por tus puntos: ");
+	const std::string bprefix = I18n::T("Regalo por derrotar a "); // (regalo3) "<prefix><boss>: <item>"
 	std::string       head, item = n.text;
 	if (n.text.compare(0, prefix.size(), prefix) == 0) {
 		head = prefix.substr(0, prefix.find_last_not_of(" :") + 1);
 		item = n.text.substr(prefix.size());
+	} else if (n.text.compare(0, bprefix.size(), bprefix) == 0 && n.text.find(": ", bprefix.size()) != std::string::npos) {
+		const size_t c = n.text.find(": ", bprefix.size());
+		head = n.text.substr(0, c);
+		item = n.text.substr(c + 2);
 	}
 	head              = SoulsUi::Caps(head);
 	ImFont*     hf    = SoulsUi::TitleFor(head);

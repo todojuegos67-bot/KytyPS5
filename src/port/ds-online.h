@@ -111,6 +111,8 @@ struct InvokeState {
 	std::vector<std::string> gifts_given;       // (regalo1) the unique items already given ("W20200", ...)
 	long long        gifts_upto = -1;           // (regalo2) the points already rewarded by the server ("hasta"; -1: old server)
 	std::string      gift_answer;               // (regalo2) op "regalo": "dado" / "repetido" ("" : old server)
+	bool             gift_bosses_known = false; // (regalo3) the server sent "jefes" (old server: no boss gifts)
+	std::vector<std::string> gift_bosses;       // (regalo3) boss flags whose gift this account already got ("4096", ...)
 	struct PeerPing {                           // (ping1) "ping": a listed player's RTT to the relay (its own measure)
 		std::string account;
 		int         ms = -1, jitter = -1, loss = -1;

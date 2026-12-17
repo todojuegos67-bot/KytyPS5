@@ -14,6 +14,7 @@
 // Points: the server, per account (op "puntos" of /kyty/invocar, niveles.json). Medals: 1000 bronze, 2000 silver,
 // 3000 gold, 4000 the medal of honour.
 namespace Crono { void OnKill(int max_hp); } // (crono1) ds-crono.inc: each kill also counts for a running CONTRARRELOJ
+namespace Regalo { void BossKilled(uint32_t flag); } // (regalo3) ds-regalos.inc: a zone boss defeated gives its own gift
 namespace Nivel {
 namespace On = Port::Online;
 
@@ -186,6 +187,7 @@ void Tick() {
 				char what[64];
 				std::snprintf(what, sizeof(what), "jefe de zona (bandera %u)", f);
 				Count(100, what, "jefe");
+				Regalo::BossKilled(f); // (regalo3) the boss's own gift (ds-regalos.inc)
 			}
 		}
 		state[k] = now_state;

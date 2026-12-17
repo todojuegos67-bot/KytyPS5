@@ -296,3 +296,34 @@ constexpr GiftItem kGifts[] = {
 	{4, 'R', 120, 1, true, "Ring of Avarice"}, // Anillo de avaricia
 	{4, 'R', 123, 1, true, "Master's Ring"}, // Anillo del maestro
 };
+
+// (regalo3) The bosses' gifts: the ONLY way to the good tiers (2-4). The points (each 50) give tier 0 only (common items:
+// cures, consumables, arrows, stones). One gift per account and boss flag (the server's regalos.json "jefes"). Flags: the
+// bosses' defeated flags (ds-nivel.inc kBossFlags / ds-bossrush.inc kBosses); name: the I18n key (the player's language).
+// tier by the fight's real difficulty; ADJUST HERE: 2 = normal zone boss (arms, shields, armour), 3 = strong (rare arms
+// and armour, spells, miracles, rare rings), 4 = the hardest / end of each world (unique rings, rare unique weapons,
+// the Old King's set, pure stones). No unique left in the tier: the tier below, then a consumable.
+struct BossGift {
+	uint32_t    flag;
+	int         tier;
+	const char* name;
+};
+constexpr BossGift kBossGifts[] = {
+	{4096, 2, "Falange"},               // 1-1 Phalanx: normal
+	{4224, 3, "Caballero de la Torre"}, // 1-2 Tower Knight: strong
+	{4360, 3, "Penetrador"},            // 1-3 Penetrator: strong
+	{4480, 4, "Falso Rey"},             // 1-4 False King Allant: end of world 1
+	{6174, 2, "Araña Acorazada"},       // 2-1 Armor Spider: normal
+	{6272, 4, "Acechador de Fuego"},    // 2-2 Flamelurker: among the hardest
+	{6400, 4, "Dios Dragón"},           // 2-3 Dragon God: end of world 2
+	{5123, 2, "Ídolo Necio"},           // 3-1 Fool's Idol: normal
+	{5251, 4, "Devorahombres"},         // 3-2 Maneater: among the hardest
+	{5380, 4, "Viejo Monje"},           // 3-3 Old Monk: end of world 3
+	{4756, 2, "Juez"},                  // 4-1 Adjudicator: normal
+	{4895, 4, "Viejo Héroe"},           // 4-2 Old Hero
+	{4992, 4, "Rey de las Tormentas"},  // 4-3 Storm King: end of world 4
+	{5650, 2, "Monstruo Sanguijuela"},  // 5-1 Leechmonger: normal
+	{5770, 4, "Coloso Sucio"},          // 5-2 Dirty Colossus
+	{5889, 4, "Doncella Astraea"},      // 5-3 Maiden Astraea: end of world 5
+	{16952, 4, "Rey Allant"},           // Old King Allant: the last boss
+};

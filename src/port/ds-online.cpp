@@ -955,6 +955,10 @@ bool Invoke(const std::string& host_port, const std::string& name, const std::st
 			if (const J* n = g->Get("hasta")) state->gifts_upto = n->AsInt(); // (regalo2)
 			if (const J* d = g->Get("dados"); d != nullptr && d->t == J::T::Arr)
 				for (const auto& k: d->a) state->gifts_given.push_back(k.AsStr());
+			if (const J* d = g->Get("jefes"); d != nullptr && d->t == J::T::Arr) { // (regalo3) the bosses already rewarded
+				state->gift_bosses_known = true;
+				for (const auto& k: d->a) state->gift_bosses.push_back(k.AsStr());
+			}
 		}
 	}
 	return true;
