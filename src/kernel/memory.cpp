@@ -71,6 +71,11 @@
 #include <unistd.h>
 #endif
 
+// (fork-weave-port, 12-17) native-memory.h at file scope: included inside Libs::LibKernel::Memory it made a second
+// NativeMemory::Store() (Libs::LibKernel::Memory::NativeMemory), so the [ram] line (ds-metricas.h, ::NativeMemory) read
+// a null store: "comprometida 0.0 GB (toda, sin mem-nativa)" with mem-nativa active. One Store() for the whole exe now.
+#include "local/native-memory.h"
+
 extern "C" {
 extern volatile std::atomic_uint32_t kyty_local_speculate_mode; // KYTY_SPECULATE (graphics/guest_gpu/speculation.cpp)
 }
