@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "local/dof.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_DOF
+#include "local/gtao.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_GTAO
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/recompiler/ir/ResourceSnapshot.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
@@ -414,9 +415,23 @@ void RunUpscale(const UpscaleRecord& record, const vk::detail::DispatchLoaderDyn
 	// resolucion 3D, una vez por fotograma, antes del reescalador (el HUD va despues y queda nitido). Sin la variable:
 	// nada creado ni grabado.
 	const FrameGen::UpscaleInputs* up_inputs = &record.inputs;
+	// (Traído de todojuegos67-bot/kytyps5, GPL-2.) KYTY_GTAO: la oclusión ambiental sobre el color a la resolución 3D,
+	// antes de la DoF (la DoF difumina el resultado, como en nuestro fork) y del reescalador. Solo lee lo que este
+	// fotograma ya trae (color, profundidad, movimiento, proyección). Apagado: ni copia de las entradas.
+	FrameGen::UpscaleInputs fx_inputs;
+	bool                    gtao_done = false;
+	if (FrameGen::GtaoLevel() > 0 && record.graphics != nullptr) {
+		fx_inputs = record.inputs;
+		gtao_done = FrameGen::GtaoApply(record.command, fx_inputs, record.graphics);
+		if (gtao_done) up_inputs = &fx_inputs;
+#ifdef KYTY_LOCAL_VULKAN_RECORDING
+		LocalVulkanRecording::InvalidateReplayState(); // (the pass's pipeline)
+#endif
+	}
+	FrameGen::EfectosTick(gtao_done);
 	FrameGen::UpscaleInputs        dof_inputs;
 	if (FrameGen::DofLevel() > 0 && record.graphics != nullptr) {
-		dof_inputs = record.inputs;
+		dof_inputs = *up_inputs;
 		if (FrameGen::DofApply(record.command, dof_inputs, record.graphics)) up_inputs = &dof_inputs;
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
 		LocalVulkanRecording::InvalidateReplayState(); // (the pass's pipeline)

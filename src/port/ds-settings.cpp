@@ -1509,6 +1509,10 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		sets.emplace_back("KYTY_LOWLAT_QUEUE", al == "ultra" ? "1" : "2");
 	}
 	// (10-26) GTAO and the screen-space RT (Luz RT, volumetric, RT reflections, RT sun, RT particles) are gone: never passed.
+	// (fork-weave-efectos, traído de kytyps5) settings.ini oclusion_ambiental=1..3 -> KYTY_GTAO (local/gtao.cpp). Por
+	// defecto "0" (y los modos lo ponen a "0"): no se pasa nada, como antes.
+	if (!s.pure_game && (s.ambient_occlusion == "1" || s.ambient_occlusion == "2" || s.ambient_occlusion == "3"))
+		sets.emplace_back("KYTY_GTAO", s.ambient_occlusion);
 	// Bordes sombras: the game's shadow maps filtered (KYTY_SHADOW_FILTER).
 	if (const auto level = ShadowFilterLevel(s); !level.empty()) sets.emplace_back("KYTY_SHADOW_FILTER", level);
 	// (10-27b) Ray tracing (hardware), the s25 launcher: only Reflejos, Sombras sol and Luces antorcha/lamparas (No / Si);

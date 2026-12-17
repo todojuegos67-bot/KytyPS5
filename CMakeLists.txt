@@ -465,6 +465,21 @@ add_custom_command(
 	VERBATIM
 )
 list(APPEND kyty_emulator_src "${dof_header}")
+# Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_GTAO, la oclusión ambiental avanzada (gtao.comp).
+set(gtao_source "${KYTY_SOURCE_DIR}/local/gtao.comp")
+set(gtao_spv "${gpu_tiler_generated_dir}/gtao.spv")
+set(gtao_header "${gpu_tiler_generated_dir}/gtao_spv.h")
+add_custom_command(
+	OUTPUT "${gtao_header}"
+	COMMAND ${CMAKE_COMMAND} -E make_directory "${gpu_tiler_generated_dir}"
+	COMMAND "${KYTY_GLSLANG_VALIDATOR}" -V --target-env vulkan1.3 -Os
+	        -o "${gtao_spv}" "${gtao_source}"
+	COMMAND ${CMAKE_COMMAND} -DINPUT=${gtao_spv} -DOUTPUT=${gtao_header}
+	        -DSYMBOL=GTAO_SPV -P "${KYTY_SOURCE_DIR}/embed_spirv.cmake"
+	DEPENDS "${gtao_source}" "${KYTY_SOURCE_DIR}/embed_spirv.cmake"
+	VERBATIM
+)
+list(APPEND kyty_emulator_src "${gtao_header}")
 # Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_KBM_WARP, la cámara instantánea (kbm-warp.comp).
 set(kbm_warp_source "${KYTY_SOURCE_DIR}/local/kbm-warp.comp")
 set(kbm_warp_spv "${gpu_tiler_generated_dir}/kbm_warp.spv")
@@ -531,6 +546,8 @@ list(APPEND kyty_emulator_src
 	"${KYTY_SOURCE_DIR}/local/fsr4-sr.cpp"
 	"${KYTY_SOURCE_DIR}/local/dof.h" # Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_DOF
 	"${KYTY_SOURCE_DIR}/local/dof.cpp"
+	"${KYTY_SOURCE_DIR}/local/gtao.h" # Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_GTAO
+	"${KYTY_SOURCE_DIR}/local/gtao.cpp"
 	"${KYTY_SOURCE_DIR}/local/kbm-warp.h" # Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_KBM_WARP
 	"${KYTY_SOURCE_DIR}/local/kbm-warp.cpp"
 	"${KYTY_SOURCE_DIR}/local/perf-overlay.h"
