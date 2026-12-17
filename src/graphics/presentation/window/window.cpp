@@ -547,6 +547,30 @@ static void PadRemapPress(int id, uint32_t target, bool down) {
 	}
 }
 
+// A pad at a device index opened once and connected (a pad mapped late is opened by GenericJoystickAdded; its
+// "controller added", if one still comes, finds it open).
+static void OpenPadAt(int index) {
+	{ // Traído de todojuegos67-bot/kytyps5 (GPL-2). (iconos-xbox) The last pad seen: PlayStation's (DualSense / DualShock) or another (XInput, Xbox...).
+		const auto type = SDL_GameControllerTypeForIndex(index);
+		if (type != SDL_CONTROLLER_TYPE_UNKNOWN || SDL_IsGameController(index) == SDL_TRUE)
+			ButtonIcons::g_pad_kind = SDL_JoystickGetDeviceVendor(index) == 0x054C || type == SDL_CONTROLLER_TYPE_PS3 || type == SDL_CONTROLLER_TYPE_PS4 || type == SDL_CONTROLLER_TYPE_PS5
+			                              ? ButtonIcons::kPs
+			                              : ButtonIcons::kXbox;
+	}
+	const SDL_JoystickID instance = SDL_JoystickGetDeviceInstanceID(index);
+	if (instance >= 0 && SDL_GameControllerFromInstanceID(instance) != nullptr) {
+		Controller::Connect(instance);
+		return;
+	}
+	if (auto* pad = SDL_GameControllerOpen(index); pad != nullptr) {
+		Controller::Connect(SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad)));
+	} else {
+		LOGF("Controller %d could not be opened: %s\n", index, SDL_GetError());
+		std::printf("[pad] el mando %d no se pudo abrir: %s\n", index, SDL_GetError());
+		std::fflush(stdout);
+	}
+}
+
 static void GameEventController([[maybe_unused]] const EventController& f) {
 	// (A new mapping for a connected controller, e.g. from Steam: its buttons arrive mapped from then on.)
 	if (f.remapped) {
@@ -591,22 +615,8 @@ static void GameEventController([[maybe_unused]] const EventController& f) {
 #endif
 
 	if (f.added) {
-		{ // Traído de todojuegos67-bot/kytyps5 (GPL-2). (iconos-xbox) The last pad seen: PlayStation's (DualSense /
-		  // DualShock, any Sony) or another (XInput, Xbox, 8BitDo and the like: Xbox icons).
-			const auto type = SDL_GameControllerTypeForIndex(f.id);
-			if (type != SDL_CONTROLLER_TYPE_UNKNOWN || SDL_IsGameController(f.id) == SDL_TRUE)
-				ButtonIcons::g_pad_kind = SDL_JoystickGetDeviceVendor(f.id) == 0x054C || type == SDL_CONTROLLER_TYPE_PS3 ||
-				                                  type == SDL_CONTROLLER_TYPE_PS4 || type == SDL_CONTROLLER_TYPE_PS5
-				                              ? ButtonIcons::kPs
-				                              : ButtonIcons::kXbox;
-		}
 		// (One that cannot be opened, e.g. gone again by now, stays out: its removal is then ignored too.)
-		if (auto* pad = SDL_GameControllerOpen(f.id); pad != nullptr) {
-			int id = SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad));
-			Controller::Connect(id);
-		} else {
-			LOGF("Controller %d could not be opened: %s\n", f.id, SDL_GetError());
-		}
+		OpenPadAt(f.id);
 	}
 
 	if (f.removed) {
@@ -634,7 +644,12 @@ static void GameEventController([[maybe_unused]] const EventController& f) {
 		// half's menu, the Toolbelt on the left by default, and a click at the exact middle opens nothing: issue #332.)
 		constexpr float touch_x = 0.25f;
 		bool            touch   = false;
-		if (f.button == SDL_CONTROLLER_BUTTON_BACK) {
+		// (select-tp, traído de todojuegos67-bot/kytyps5, GPL-2) KYTY_SELECT_TOUCHPAD=0 (mando_select_touchpad=0): off.
+		static const bool select_touchpad = [] {
+			const char* v = std::getenv("KYTY_SELECT_TOUCHPAD");
+			return v == nullptr || *v != '0';
+		}();
+		if (f.button == SDL_CONTROLLER_BUTTON_BACK && select_touchpad) {
 			auto*      pad  = SDL_GameControllerFromInstanceID(f.id);
 			const auto type = SDL_GameControllerGetType(pad);
 			if (type != SDL_CONTROLLER_TYPE_PS4 && type != SDL_CONTROLLER_TYPE_PS5) {
@@ -674,6 +689,128 @@ static void GameEventController([[maybe_unused]] const EventController& f) {
 			Controller::SetAxis(f.id, axis,
 			                    ControllerAxisValueFromSdl(f.axis_id, f.axis_value));
 		}
+	}
+}
+
+// Traído de todojuegos67-bot/kytyps5 (GPL-2).
+// pad-dinput (23-11): a joystick SDL has no game-controller mapping for (a DirectInput pad: 360 clones, generic USB
+// pads, an old receiver in DInput mode) never became a controller: the game did not see it at all, and a wrong mapping
+// from the database showed up as "the direction goes to one side". Every joystick that appears is logged with its
+// DirectInput shape (axes, buttons, hats, each axis's rest), and an unmapped one gets a mapping built from that shape:
+// - buttons in the 360 DirectInput order (A B X Y LB RB Back Start LS RS Guide), the d-pad from hat 0;
+// - left stick a0/a1;
+// - an axis resting at an end (beyond 75%) is a trigger (the first two: L2, R2);
+// - 5 axes with none at an end: the 360 DirectInput layout, a2 the combined triggers (+a2 L2, -a2 R2), a3/a4 the right
+//   stick;
+// - otherwise the next two centered axes are the right stick, and one more centered axis with no trigger found is the
+//   combined triggers.
+// KYTY_PAD_DINPUT_AUTO=0: no automatic mapping (log only).
+static void GenericJoystickAdded(int index) {
+	SDL_Joystick* js = SDL_JoystickOpen(index);
+	if (js == nullptr) {
+		std::printf("[pad] joystick %d no se pudo abrir: %s\n", index, SDL_GetError());
+		std::fflush(stdout);
+		return;
+	}
+	SDL_JoystickUpdate(); // (its first report: the rest values)
+	char guid[64] {};
+	SDL_JoystickGetGUIDString(SDL_JoystickGetGUID(js), guid, sizeof(guid));
+	const char* name_raw = SDL_JoystickName(js);
+	std::string name     = name_raw != nullptr ? name_raw : "Mando";
+	for (auto& c: name) {
+		if (c == ',') c = ' ';
+	}
+	const int  axes      = SDL_JoystickNumAxes(js);
+	const int  buttons   = SDL_JoystickNumButtons(js);
+	const int  hats      = SDL_JoystickNumHats(js);
+	const bool mapped    = SDL_IsGameController(index) == SDL_TRUE;
+	// The backend SDL reads it through: SDL2 writes it in the GUID's byte 14 ('x' XInput, 'h' HIDAPI, 'r' RawInput,
+	// 'w' Windows.Gaming.Input, 'v' virtual, 's' Steam); none: DirectInput (or the platform's own driver).
+	const Uint8 driver   = SDL_JoystickGetGUID(js).data[14];
+	const char* backend  = driver == 'x' ? "XInput" : driver == 'h' ? "HIDAPI" : driver == 'r' ? "RawInput"
+	                     : driver == 'w' ? "WGI" : driver == 'v' ? "virtual" : driver == 's' ? "Steam" : "DirectInput";
+	std::vector<int> rest(static_cast<size_t>(std::max(axes, 0)));
+	std::string      rest_text;
+	for (int i = 0; i < axes; i++) {
+		Sint16 v = 0;
+		if (SDL_JoystickGetAxisInitialState(js, i, &v) != SDL_TRUE) {
+			v = SDL_JoystickGetAxis(js, i);
+		}
+		rest[static_cast<size_t>(i)] = v;
+		rest_text += " a" + std::to_string(i) + "=" + std::to_string(v);
+	}
+	std::printf("[pad] mando: %s (%s, GUID %s, ejes %d, botones %d, hats %d), %s\n", name.c_str(), backend, guid, axes,
+	            buttons, hats, mapped ? "con mapeo de SDL" : "sin mapeo de SDL");
+	std::printf("[pad]   reposo de los ejes:%s\n", rest_text.c_str());
+	std::fflush(stdout);
+
+	static const bool auto_map = [] {
+		const char* v = std::getenv("KYTY_PAD_DINPUT_AUTO");
+		return v == nullptr || *v != '0';
+	}();
+	// mando_forzar_generico (KYTY_PAD_FORCE_GENERIC=1): the shape's mapping replaces SDL's for every non-PlayStation pad
+	// (an escape when the database's mapping of a pad is wrong).
+	static const bool force_generic = [] {
+		const char* v = std::getenv("KYTY_PAD_FORCE_GENERIC");
+		return v != nullptr && *v == '1';
+	}();
+	const auto type   = SDL_GameControllerTypeForIndex(index);
+	const bool sony   = type == SDL_CONTROLLER_TYPE_PS3 || type == SDL_CONTROLLER_TYPE_PS4 || type == SDL_CONTROLLER_TYPE_PS5;
+	const bool remap  = mapped && force_generic && !sony;
+	if ((mapped && !remap) || !auto_map || axes < 2 || buttons < 4) {
+		SDL_JoystickClose(js);
+		if (!mapped) {
+			std::printf("[pad]   sin mapeo automatico (%s)\n", !auto_map ? "KYTY_PAD_DINPUT_AUTO=0" : "pocos ejes o botones");
+			std::fflush(stdout);
+		}
+		return;
+	}
+
+	std::string map = std::string(guid) + "," + name + ",";
+	static const char* const button_names[] = {"a", "b", "x", "y", "leftshoulder", "rightshoulder", "back", "start",
+	                                           "leftstick", "rightstick", "guide"};
+	for (int i = 0; i < buttons && i < 11; i++) {
+		map += std::string(button_names[i]) + ":b" + std::to_string(i) + ",";
+	}
+	if (hats > 0) {
+		map += "dpup:h0.1,dpright:h0.2,dpdown:h0.4,dpleft:h0.8,";
+	}
+	map += "leftx:a0,lefty:a1,";
+	std::vector<int> ends;
+	std::vector<int> centers;
+	for (int i = 2; i < axes; i++) {
+		(std::abs(rest[static_cast<size_t>(i)]) > 24576 ? ends : centers).push_back(i);
+	}
+	if (axes == 5 && ends.empty()) {
+		map += "lefttrigger:+a2,righttrigger:-a2,rightx:a3,righty:a4,";
+	} else {
+		size_t used = 0;
+		if (centers.size() >= 2) {
+			map += "rightx:a" + std::to_string(centers[0]) + ",righty:a" + std::to_string(centers[1]) + ",";
+			used = 2;
+		}
+		if (ends.size() >= 2) {
+			map += "lefttrigger:a" + std::to_string(ends[0]) + ",righttrigger:a" + std::to_string(ends[1]) + ",";
+		} else if (ends.size() == 1) {
+			map += "lefttrigger:a" + std::to_string(ends[0]) + ",";
+		} else if (centers.size() > used) {
+			map += "lefttrigger:+a" + std::to_string(centers[used]) + ",righttrigger:-a" +
+			       std::to_string(centers[used]) + ",";
+		}
+	}
+	SDL_JoystickClose(js);
+
+	if (SDL_GameControllerAddMapping(map.c_str()) < 0) {
+		std::printf("[pad]   mapeo automatico rechazado: %s\n", SDL_GetError());
+		std::fflush(stdout);
+		return;
+	}
+	std::printf("[pad]   mapeo %s: %s\n", remap ? "generico forzado" : "automatico", map.c_str());
+	std::fflush(stdout);
+	// (A mapping added for a joystick already present sends no "controller added": it is opened here. A replaced
+	// mapping reaches an open pad as "remapped", and its "controller added" is still queued.)
+	if (!mapped) {
+		OpenPadAt(index);
 	}
 }
 
@@ -1065,6 +1202,10 @@ void WindowContext::ProcessEvent(double time_s) {
 			}
 			break;
 
+		case SDL_JOYDEVICEADDED:
+			GenericJoystickAdded(event->jdevice.which);
+			break;
+
 		case SDL_CONTROLLERDEVICEADDED:
 		case SDL_CONTROLLERDEVICEREMOVED:
 		case SDL_CONTROLLERDEVICEREMAPPED: {
@@ -1195,6 +1336,29 @@ static void WindowCreate(WindowContext& context) {
 #endif
 
 	// (The timers: the PS button's hold to quit, QuitAfterHold.)
+	// Traído de todojuegos67-bot/kytyps5 (GPL-2).
+	// pad-db (23-11): gamecontrollerdb.txt next to the exe (the SDL community's mapping database), if present, is read
+	// at init, so pads already plugged in come up mapped. KYTY_PAD_DB=<path>: another file.
+	{
+		std::string db;
+		if (const char* v = std::getenv("KYTY_PAD_DB"); v != nullptr && *v != '\0') {
+			db = v;
+		} else if (char* base = SDL_GetBasePath(); base != nullptr) {
+			db = std::string(base) + "gamecontrollerdb.txt";
+			SDL_free(base);
+		}
+		if (!db.empty()) {
+			if (SDL_RWops* f = SDL_RWFromFile(db.c_str(), "rb"); f != nullptr) {
+				SDL_RWclose(f);
+				SDL_SetHint(SDL_HINT_GAMECONTROLLERCONFIG_FILE, db.c_str());
+				std::printf("[pad] base de mapeos de mandos: %s\n", db.c_str());
+			} else {
+				std::printf("[pad] sin gamecontrollerdb.txt junto al exe: mapeos de SDL incluidos + mapeo automatico\n");
+			}
+			std::fflush(stdout);
+		}
+	}
+
 	if (SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_TIMER) < 0) {
 		EXIT("%s\n", SDL_GetError());
 	}
