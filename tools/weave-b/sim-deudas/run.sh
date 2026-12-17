@@ -2,7 +2,8 @@
 # wolv-weave-b (2f-b): simulacion de las deudas de imagen, el enlace por worker y las losas (weave-debts.h, weave.h y
 # weave.cpp REALES). Uso: run.sh [parcelas]; BUGX=1..7 mete un error (1 deja dos estados de una imagen en la parcela;
 # 2 el pago no comprueba vistas ni HTile; 3 el worker escribe el enlace compartido; 4 la losa vuelve con tick 0 aunque
-# se empalmo; 5 el worker lee la cache sin candado; 6 deja pasar escrituras de shader; 7 el worker crea vistas); TSAN=1.
+# se empalmo; 5 el worker lee la cache sin candado; 6 deja pasar escrituras de shader sin la regla de un draw; 7 el
+# worker crea vistas); TSAN=1; SIM_STORAGE=n: un draw de cada n escribe (storage), 400 por defecto.
 set -eu
 W=$(git -C "$(dirname "$0")" rev-parse --show-toplevel); S=$(dirname "$(readlink -f "$0")"); D=$(mktemp -d /tmp/sim-deudas.XXXX)
 mkdir -p $D/common

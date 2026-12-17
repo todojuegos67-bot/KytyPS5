@@ -612,6 +612,42 @@ imagen-nula ~130, programa-ocupado ~15; tramos cortos ~25 000 (mas de la mitad d
 - syn4: Linux 0 errores; mingw solo pthread.h:236 (base). Simbolos: WorkerRegisterIndirect definido en weaveTurn.cpp
   (nm). apagado-identico.sh OK (el bloque de la imagen nula va entre marcas "(2f-b) solo weave").
 
+## HECHO 17/12 (2): textura-escritura y subida como deuda, contadores (log 7f11c1768: 485 parcelas/5 s, 0 aceptadas)
+- CAUSA textura-escritura (comprobada dos veces): NO es la historia de la imagen. `desc.type == Storage` sale de
+  `ResolveTexture` (descriptors.cpp ~998: `storage = resource.written`) y `resource.written` lo pone
+  `ResourceTracking.cpp` Merge (~3883) solo si el shader de ESTE draw tiene un store/atomico sobre ese recurso. Es
+  escritura real en el draw; la regla de 2f-b (WeavePeekView kind 0) la rechazaba siempre, y weave-debts.h tambien
+  ("imagen-escrita"). Como casi cada parcela tiene un draw con UAV al principio, fallaba en el draw 0 (0 recortadas).
+- ARREGLO (la solucion del fork, deuda en orden): WeavePeekView deja pasar Storage (el pago hace la FindTexture real:
+  OffloadGuard, MarkGpuModified, CommitGpuWrite, TrackImageDownload). Ledger::NoteTransit deja una escritura de shader
+  solo en GENERAL con lectura/escritura de shader y con todas las transiciones de esa imagen en el MISMO draw
+  ("imagen-escrita-dos-draws" si no): pagada al principio, su barrera solo adelanta draws que no tocan la imagen.
+  Empalme: CheckWrites rechaza si la imagen escrita solapa otra imagen o un bufer de la parcela ("escritura-solapada",
+  "escritura-solapa-bufer": el hilo GPU refrescaria/sincronizaria lo solapado despues de la escritura). RebindImages:
+  el worker ya no escribe image.usage (si el uso aun no esta puesto: KeepsOut "uso-nuevo").
+- CAUSA subida: WeaveBufferMiss::Modified (ObtainBufferNoCreate: region CPU- o GPU-modificada), no el anillo lleno (eso
+  seria "anillo-lleno"/"subida-stream"). En el hilo GPU, ObtainBuffer toma para una lectura de <=16 KiB CPU-modificada y
+  sin GPU-modificada el ATAJO del stream buffer (memcpy de la memoria del juego, sin tocar la cache).
+- ARREGLO: BufferCache::WeaveStreamCopy (weaveTurn.cpp) hace el mismo atajo en el anillo de la losa: bytes leidos con
+  TryReadGpuCleanBackingWeave y apuntados en el ReadLog (el empalme los relee: "programa-cambiado"); uso `streamed`; al
+  empalmar WeaveStreamStill (no compartido, no tex-offload, no GPU-modificada) o "subida-al-empalmar". Lo demas sigue
+  siendo "subida" y se cuenta por que.
+- LOG nuevo: "[weave] fallo en el draw (primera vuelta del worker): 0, 1-3, 4-15, 16+"; "[weave] escritura:" (busquedas,
+  imagenes distintas, nulas, objetivo de color, profundidad, tamanos, 4 formatos); "[weave] subida:" (copiadas a la losa
+  y rechazadas por motivo); "[weave] tramos cortos: draws N; cerrados por: <opcode> ...".
+- TRAMOS CORTOS: el log da ~40 000 draws en ~32 000 tramos (1,25 draws por tramo) y dispatches/f 2340 frente a draws/f
+  2200: casi cada draw va entre dispatches. No se amplia nada a ciegas: la linea nueva dice que paquete los cierra.
+- COSTE: con 0 aceptadas el worker ya deja la parcela en el primer rechazo (RunCut no repite si no hay draws hechos).
+  No se toca nada sin medida: la siguiente partida dira cuanto se acepta.
+- SIMULACION: sim-deudas (Ledger REAL) con SIM_STORAGE=8: 200 000 parcelas, 33 299 aceptadas (15 321 con escritura de
+  shader), 0 diferencias de draws/barreras/final, 0 barreras movidas sobre un uso (comprobacion nueva de posicion);
+  BUGX=6 (sin la regla de un draw) 120 movidas, cazado; BUGX 1-4, 7 cazados como antes; TSan 0 avisos. sim-subida
+  (nueva, ReadLog REAL, juego escribiendo a la vez, escrituras/sincronizaciones/descargas de la GPU): 200 000 parcelas,
+  59 577 aceptadas, 36 250 lecturas copiadas a la losa, 0 diferencias; BUGX=1 (sin GPU-modificada al empalmar) 227 y
+  BUGX=2 (sin releer bytes) 181, cazados; TSan 0 avisos. sim-camino 20 000 envios 0/0.
+- syn4 Linux 0 errores, mingw solo pthread.h:236 (base). Simbolos (nm): todo definido. apagado-identico.sh OK (bloques
+  "(17-12) solo weave" anadidos a apagado.py; la subida pequena vive en weaveTurn.cpp).
+
 ## PENDIENTE EXACTO del camino 2
 (2d)-(2j) HECHO. Siguiente, segun el log de la partida: los motivos [weave] principales. Pedido para despues de 2h:
 relajar ObtainBufferNoCreate para una region modificada por la GPU que no cambia hasta el empalme (motivo "subida"),

@@ -38,6 +38,16 @@
 #ifndef BUGX
 #define BUGX 0
 #endif
+// (17/12) Lo que weave.cpp toma de la plataforma (como sim-camino: Linux, sin fijar CPUs).
+namespace LocalPlatform {
+void SetThreadName(const char*) {}
+void CoreCounts(uint32_t& c, uint32_t& p, uint32_t& l) { c = p = l = 32; }
+void AvoidCpuList(const char*) {}
+bool ProcessCpusIdleTime(uint64_t* idle, uint64_t* total) {
+	*idle = *total = 0;
+	return false;
+}
+} // namespace LocalPlatform
 using namespace Weave;
 namespace D = Weave::Debts;
 
@@ -65,6 +75,7 @@ struct DrawRec {
 struct Model {
 	std::mutex lock; Img img[NI]; std::map<uint64_t, uint32_t> meta; uint64_t next_view = 1; uint64_t bindless_notes = 0;
 	std::vector<BarrierEv> barriers; uint64_t heap_sets = 0, ring_bytes = 0;
+	std::vector<uint32_t> bar_draw; uint32_t cur_draw = 0; // (17/12) el draw de la parcela ante el que va cada barrera
 };
 struct DrawSpec {
 	uint64_t id; int ncolor; int color[2]; uint32_t cview[2]; int depth; uint32_t dview; bool dclear;
@@ -99,6 +110,7 @@ static void Transit(Model& m, int i, uint32_t layout, uint64_t access, int level
 		const bool repeated_write = (s.access & Writes) != 0;
 		if (s.layout != layout || s.access != access || repeated_write) {
 			m.barriers.push_back({static_cast<uint32_t>(i), l, s.layout, layout, s.access, access});
+			m.bar_draw.push_back(m.cur_draw);
 			s.layout = layout; s.access = access;
 		}
 	}
@@ -297,6 +309,8 @@ static void Mutate(Model& m, const Mutation& mu) {
 }
 
 // --- Generador (Wolverine: pasadas) ---
+// (17/12) SIM_STORAGE=n: un draw de cada n escribe sus texturas (storage); 400 por defecto.
+static const uint32_t g_storage_odds = std::getenv("SIM_STORAGE") ? static_cast<uint32_t>(std::strtoul(std::getenv("SIM_STORAGE"), nullptr, 10)) : 400u;
 struct Gen {
 	std::mt19937_64 r; int color[2] = {40, 41}; int depth = 48; uint32_t pass_left = 0;
 	explicit Gen(uint64_t seed): r(seed) {}
@@ -314,7 +328,7 @@ struct Gen {
 			d.ntex = static_cast<int>(1 + U(3));
 			for (int t = 0; t < d.ntex; t++) { d.tex[t] = static_cast<int>(U(40)); d.tview[t] = U(3); }
 			if (U(200) == 0) d.tex[0] = color[0]; // muestrea un objetivo de la parcela
-			d.storage = U(400) == 0;
+			d.storage = U(g_storage_odds) == 0;
 			d.upload = U(4) == 0 ? 0 : 16 + U(128); d.sets = U(3);
 			out.push_back(d);
 		}
@@ -347,7 +361,8 @@ int main(int argc, char** argv) {
 	Gen gr(1234), gl(1234);
 	std::vector<DrawSpec> spec; std::vector<Mutation> mut;
 	// Referencia: un hilo, en orden, con su propio modelo (el hilo GPU la avanza parcela a parcela, al lado).
-	std::vector<DrawRec> ref_recs, live_recs; std::vector<BarrierEv> ref_bars;
+	std::vector<DrawRec> ref_recs, live_recs; std::vector<BarrierEv> ref_bars; std::vector<uint32_t> ref_bar_draw;
+	uint64_t moved = 0, with_writes = 0; // (17/12) barreras pagadas al principio que en un solo hilo iban tras un draw que usa el subrecurso
 	// Vivo: 8 workers + hilo GPU + "GPU".
 	if (!off) g_active.store(true);
 	constexpr uint32_t Window = 64;
@@ -422,8 +437,9 @@ int main(int argc, char** argv) {
 			gr.Parcel(gp * DrawsPerParcel, spec, mut);
 			for (auto& mu: mut) Mutate(ref, mu);
 			const size_t r0 = ref.barriers.size();
-			for (auto& d: spec) { auto rec = TranslateDraw(ref, d); ExecState(ref, d, rec); ref_recs.push_back(std::move(rec)); }
+			for (size_t k = 0; k < spec.size(); k++) { ref.cur_draw = static_cast<uint32_t>(k); auto rec = TranslateDraw(ref, spec[k]); ExecState(ref, spec[k], rec); ref_recs.push_back(std::move(rec)); }
 			ref_bars.assign(ref.barriers.begin() + r0, ref.barriers.end()); ref.barriers.clear();
+			ref_bar_draw.assign(ref.bar_draw.begin() + r0, ref.bar_draw.end()); ref.bar_draw.clear();
 		}
 		{ const Hold h; for (auto& mu: muts[gp % Window]) Mutate(live, mu); }
 		const size_t b0 = live.barriers.size();
@@ -443,17 +459,26 @@ int main(int argc, char** argv) {
 				res.used_tick = submitted.load();
 				{ std::scoped_lock lk(gm); inflight.emplace_back(res.used_tick, std::move(pd)); }
 				accepted++; done = true;
+				for (const auto& e: res.ledger.Entries()) if (e.kind == D::Kind::Transit && (e.access & ShaderWrite)) { with_writes++; break; }
 				// Barreras: por subrecurso, la misma secuencia que la referencia en esta parcela.
 				std::map<uint32_t, std::vector<BarrierEv>> a, b;
 				for (size_t k = b0; k < live.barriers.size(); k++) a[live.barriers[k].img * Levels + live.barriers[k].sub].push_back(live.barriers[k]);
 				for (auto& e: ref_bars) b[e.img * Levels + e.sub].push_back(e);
 				if (a != b) bar_diffs++;
+				// Posicion: pagada al principio, una barrera del draw k adelanta los draws 0..k-1; ninguno puede usar su
+				// subrecurso (si no, en un solo hilo iba entre dos usos: una escritura sin su barrera).
+				for (size_t e = 0; e < ref_bars.size(); e++) {
+					const uint32_t sub = ref_bars[e].img * Levels + ref_bars[e].sub;
+					for (uint32_t j = 0; j < ref_bar_draw[e] && j < ref_recs.size(); j++)
+						for (const auto& [u, st]: ref_recs[j].exec) if (u == sub) { moved++; goto next_bar; }
+				next_bar:;
+				}
 			} else { reasons[why]++; distrusted++; }
 		} else if (!off) { reasons[res.reason ? res.reason : "?"]++; distrusted++; }
 		if (!done) { // el hilo GPU la traduce el, en orden
 			for (auto& d: job.draws) { auto rec = TranslateDraw(live, d); ExecState(live, d, rec); live_recs.push_back(std::move(rec)); }
 		}
-		live.barriers.clear();
+		live.barriers.clear(); live.bar_draw.clear();
 		for (size_t k = 0; k < std::min(ref_recs.size(), live_recs.size()); k++) if (!(ref_recs[k] == live_recs[k])) diffs++;
 		diffs += ref_recs.size() != live_recs.size();
 		if (!off && res.slab >= 0) { g_workers[res.worker].state.Give(static_cast<uint32_t>(res.slab), BUGX == 4 ? 0 : res.used_tick); res.slab = -1; }
@@ -478,10 +503,11 @@ int main(int argc, char** argv) {
 		std::printf("meta %d notes %llu/%llu\n", ref.meta == live.meta, (unsigned long long)ref.bindless_notes, (unsigned long long)live.bindless_notes);
 	}
 	std::printf("%s: %llu parcelas, %llu draws: %llu aceptadas (%.1f %%), %llu desconfiadas; DIFERENCIAS draws %llu, barreras %llu, "
-	            "final %llu; losas pisadas %llu\n", off ? "apagado" : "weave", (unsigned long long)parcels,
+	            "final %llu, movidas %llu; losas pisadas %llu\n", off ? "apagado" : "weave", (unsigned long long)parcels,
 	            (unsigned long long)(parcels * DrawsPerParcel), (unsigned long long)accepted,
 	            100.0 * static_cast<double>(accepted) / static_cast<double>(parcels), (unsigned long long)distrusted,
-	            (unsigned long long)diffs, (unsigned long long)bar_diffs, (unsigned long long)final_diffs, (unsigned long long)stomped);
+	            (unsigned long long)diffs, (unsigned long long)bar_diffs, (unsigned long long)final_diffs, (unsigned long long)moved, (unsigned long long)stomped);
+	if (!off) std::printf("  aceptadas con escritura de shader: %llu\n", (unsigned long long)with_writes);
 	if (!off) { std::printf("  motivos:"); for (auto& [k, v]: reasons) std::printf(" %s=%llu", k.c_str(), (unsigned long long)v); std::printf("\n"); }
-	return diffs + bar_diffs + final_diffs + stomped != 0 ? 1 : 0;
+	return diffs + bar_diffs + final_diffs + moved + stomped != 0 ? 1 : 0;
 }

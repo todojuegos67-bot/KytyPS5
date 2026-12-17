@@ -5296,8 +5296,15 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 		              m_context.GetGraphics().presented_frames.load(std::memory_order_relaxed));
 		auto&      image   = texture_cache.GetImage(binding.image_id);
 		const bool storage = binding.desc.type == TextureCache::BindingType::Storage;
-		image.usage.storage |= storage;
-		image.usage.texture |= !storage;
+		// wolv-weave-b (17/12): un worker no escribe la imagen compartida: si el uso aun no esta puesto (la primera vez
+		// que se muestrea o se escribe), el draw se deja al hilo GPU.
+		if (Weave::OffGpuThread()) [[unlikely]] {
+			if (storage ? !image.usage.storage : !image.usage.texture) (void)Weave::KeepsOut("uso-nuevo");
+		}
+		if (!Weave::OffGpuThread()) [[likely]] {
+			image.usage.storage |= storage;
+			image.usage.texture |= !storage;
+		}
 	}
 }
 

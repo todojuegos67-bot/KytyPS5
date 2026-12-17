@@ -17,7 +17,7 @@
 #   WeaveRendererMutex(m_context) -> m_context.GetMutex()   (sin el weave, el mismo mutex)
 #   #include de weave.h, weave-draw.h y weaveImageDebts.h
 # (2g-2j) Ademas:
-#   bloques "// ---- wolv-weave-b (2h) solo weave" ... "// ---- fin (2h)" -> fuera
+#   bloques "// ---- wolv-weave-b (2h) solo weave" ... "// ---- fin (2h)" -> fuera (y (17-12): la subida pequena)
 #   if (cond) con una parte (&&) Weave::Active() o Weave::Enabled() (falsas sin el weave), submission.weave_seq != 0
 #       (solo lo pone Enqueue con Weave::Enabled()) o found_id != nullptr (solo lo pasa un worker) -> fuera entera
 #   el parametro nuevo ", BufferId* found_id [= nullptr]" de ObtainBufferNoCreate (solo lo llama el weave) -> fuera
@@ -30,7 +30,7 @@ G2 = True  # (2g: siempre; --2g se acepta por compatibilidad)
 argv = [a for a in sys.argv if a != '--2g']
 W, BASE, files = argv[1], argv[2], argv[3:]
 def strip_weave_blocks(s):
-    s = re.sub(r'// ---- wolv-weave-b \((2f-b|2h)\) solo weave\n.*?// ---- fin \((2f-b|2h)\)\n', '', s, flags=re.S)
+    s = re.sub(r'// ---- wolv-weave-b \((2f-b|2h|17-12)\) solo weave\n.*?// ---- fin \((2f-b|2h|17-12)\)\n', '', s, flags=re.S)
     # Solo weave en los dos lados: el puente de enlace de WeaveProgramReadsStill (f375f9dd5; solo lo llama el empalme)
     # y su nombre interno; y el candado de rangos que el arreglo de la pantalla negra quita (en la base estaba detras de
     # Weave::Active(): con el weave apagado, un unique_lock diferido sin coger = nada; la resta queda igual).

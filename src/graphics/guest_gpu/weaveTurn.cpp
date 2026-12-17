@@ -228,6 +228,10 @@ std::shared_ptr<const std::vector<uint32_t>> ReadCommands(const Weave::Feed& fee
 	return copy;
 }
 
+// (17/12) Los tramos cortos (menos de ShortestParcel draws): sus draws y por que paquete se cerraron.
+std::atomic<uint64_t>                  g_short_draws {0};
+std::array<std::atomic<uint64_t>, 258> g_short_cut {};
+
 // Ponerse en paso: el estado del hilo GPU al empezar el envio `sequence`. False: el hilo GPU ya lo habia empezado (o
 // el weave para): ese envio se salta.
 bool Sync(CommandProcessor& cp, uint64_t sequence) {
@@ -330,6 +334,14 @@ bool ReadSubmission(CommandProcessor& cp, const Weave::Feed& feed) {
 				Weave::PublishParcel(*parcel);
 			} else {
 				g_reader.short_runs.fetch_add(1, std::memory_order_relaxed);
+				g_short_draws.fetch_add(draws, std::memory_order_relaxed);
+				// (17/12) lo que cierra el tramo corto: el opcode del paquete en `at` (256 tipo 0/relleno, 257 fin).
+				uint32_t what = 257;
+				if (at < copy->size()) {
+					const uint32_t header = (*copy)[at];
+					what = (header >> 30u) == 3u ? Walk::Opcode(header) : 256u;
+				}
+				g_short_cut[what].fetch_add(1, std::memory_order_relaxed);
 				Weave::AbandonParcel(*parcel);
 			}
 			parcel = nullptr;
@@ -402,15 +414,21 @@ const char* CheckBuffers(BufferCache& cache, const Weave::Result& result, const 
 	unique.clear();
 	if (result.buffer_uses != nullptr) unique = result.buffer_uses->list;
 	std::sort(unique.begin(), unique.end(), [](const WeaveBufferUse& a, const WeaveBufferUse& b) {
-		return std::tie(a.vaddr, a.size, a.lookup_only, a.id) < std::tie(b.vaddr, b.size, b.lookup_only, b.id);
+		return std::tie(a.vaddr, a.size, a.streamed, a.lookup_only, a.id) <
+		       std::tie(b.vaddr, b.size, b.streamed, b.lookup_only, b.id);
 	});
 	unique.erase(std::unique(unique.begin(), unique.end(),
 	                         [](const WeaveBufferUse& a, const WeaveBufferUse& b) {
-		                         return a.vaddr == b.vaddr && a.size == b.size && a.lookup_only == b.lookup_only &&
-		                                a.id == b.id;
+		                         return a.vaddr == b.vaddr && a.size == b.size && a.streamed == b.streamed &&
+		                                a.lookup_only == b.lookup_only && a.id == b.id;
 	                         }),
 	             unique.end());
 	for (const auto& use: unique) {
+		// (17/12) la copia al anillo de la losa: sus bytes los comprueba el ReadLog; aqui, que el hilo GPU daria lo mismo.
+		if (use.streamed) {
+			if (!cache.WeaveStreamStill(use.vaddr, use.size)) return "subida-al-empalmar";
+			continue;
+		}
 		if (cache.GetBufferIfLive(use.id) == nullptr) return "bufer-muerto";
 		const bool registered = cache.RegisteredSince(use.vaddr, use.size, result.buffer_epoch);
 		if (use.lookup_only) {
@@ -446,6 +464,33 @@ const char* CheckImages(TextureCache& cache, const Weave::Result& result, std::v
 		const auto serial = TextureCache::WeaveSerial(id);
 		if (!cache.StillResolved(id, serial, result.image_epoch)) return "imagen-registrada";
 		if (!cache.RefreshAtCommit(id, serial)) return "imagen-modificada";
+	}
+	return nullptr;
+}
+
+// (17/12) Las imagenes escritas por shader en la parcela (transicion con ShaderWrite) contra las demas imagenes y los
+// buferes que tomo: ningun solape de direcciones. Null si no hay.
+const char* CheckWrites(TextureCache& cache, const Weave::Result& result, const std::vector<WeaveBufferUse>& buffers) {
+	if (result.debts == nullptr) return nullptr;
+	const auto& entries = result.debts->ledger.Entries();
+	const auto  overlap = [](uint64_t a, uint64_t as, uint64_t b, uint64_t bs) {
+		return as != 0 && bs != 0 && a < b + bs && b < a + as;
+	};
+	for (const auto& w: entries) {
+		if (w.kind != Weave::Debts::Kind::Transit || (w.access & Weave::Debts::Ledger::AccessShaderWrite) == 0)
+			continue;
+		const auto* written = cache.TryGetImage(ImageId {w.index, w.generation});
+		if (written == nullptr) return "imagen-ya-no-esta";
+		const uint64_t a = written->info.data.address, as = written->info.data.size;
+		if (as == 0) continue; // (la imagen nula: sin memoria del juego)
+		for (const auto& e: entries) {
+			if (e.index == w.index && e.generation == w.generation) continue;
+			const auto* other = cache.TryGetImage(ImageId {e.index, e.generation});
+			if (other == nullptr) return "imagen-ya-no-esta";
+			if (overlap(a, as, other->info.data.address, other->info.data.size)) return "escritura-solapada";
+		}
+		for (const auto& use: buffers)
+			if (overlap(a, as, use.vaddr, use.size)) return "escritura-solapa-bufer";
 	}
 	return nullptr;
 }
@@ -507,6 +552,9 @@ void Open(CommandProcessor& cp, Weave::Parcel& parcel, const uint32_t* packet) {
 	// 5. Las imagenes.
 	auto& textures = renderer.GetTextureCache();
 	if (const char* why = CheckImages(textures, result, images); why != nullptr) return Reject(parcel, why);
+	// 5b. (17/12) Una imagen que la parcela escribe (storage) no puede solapar otra imagen ni un bufer de la parcela: el
+	// hilo GPU, draw a draw, refrescaria o sincronizaria lo solapado DESPUES de la escritura; pagada al principio, no.
+	if (const char* why = CheckWrites(textures, result, buffers); why != nullptr) return Reject(parcel, why);
 	// 6. Las deudas de imagen, en orden, antes de reproducir.
 	auto& scheduler = renderer.GetCommandScheduler();
 	if (result.debts != nullptr && !result.debts->ledger.Empty()) {
@@ -520,7 +568,7 @@ void Open(CommandProcessor& cp, Weave::Parcel& parcel, const uint32_t* packet) {
 	result.used_tick = scheduler.CurrentTick();
 	auto& buffer_cache = renderer.GetBufferCache();
 	for (const auto& use: buffers)
-		buffer_cache.WeaveCommitUse(use.id);
+		if (!use.streamed) buffer_cache.WeaveCommitUse(use.id);
 	for (const auto id: images)
 		textures.TouchSpeculated(id, TextureCache::WeaveSerial(id));
 	g_splice = {.base     = parcel.guest,
@@ -612,6 +660,32 @@ void Report() {
 		std::printf("[weave] lector pierde el paso en: %s (registros indirectos 0x9F/0x63/0x64 seguidos: %llu)\n",
 		            lost.empty() ? "-" : lost.c_str(),
 		            static_cast<unsigned long long>(g_reader.indirect_followed.exchange(0, std::memory_order_relaxed)));
+	}
+	{
+		// wolv-weave-b (17/12): donde falla la primera vuelta del worker, las texturas de escritura, las subidas y los
+		// tramos cortos.
+		uint64_t fail[4] = {};
+		Weave::DrawBodies::TakeFailDraws(fail);
+		std::printf("[weave] fallo en el draw (primera vuelta del worker): 0 %llu, 1-3 %llu, 4-15 %llu, 16+ %llu\n",
+		            static_cast<unsigned long long>(fail[0]), static_cast<unsigned long long>(fail[1]),
+		            static_cast<unsigned long long>(fail[2]), static_cast<unsigned long long>(fail[3]));
+		std::printf("[weave] escritura: %s\n", g_renderer->GetTextureCache().WeaveTakeStorageStats().c_str());
+		std::printf("[weave] subida: %s\n", BufferCache::WeaveTakeUploadStats().c_str());
+		std::vector<std::pair<uint64_t, uint32_t>> cuts;
+		for (uint32_t op = 0; op < g_short_cut.size(); op++)
+			if (const uint64_t n = g_short_cut[op].exchange(0, std::memory_order_relaxed); n != 0) cuts.emplace_back(n, op);
+		std::sort(cuts.rbegin(), cuts.rend());
+		std::string list;
+		for (size_t i = 0; i < cuts.size() && i < 8; i++) {
+			char item[48];
+			if (cuts[i].second == 256) std::snprintf(item, sizeof(item), "%stipo0/relleno %llu", i ? ", " : "", static_cast<unsigned long long>(cuts[i].first));
+			else if (cuts[i].second == 257) std::snprintf(item, sizeof(item), "%sfin %llu", i ? ", " : "", static_cast<unsigned long long>(cuts[i].first));
+			else std::snprintf(item, sizeof(item), "%s0x%02X %llu", i ? ", " : "", cuts[i].second, static_cast<unsigned long long>(cuts[i].first));
+			list += item;
+		}
+		std::printf("[weave] tramos cortos: draws %llu; cerrados por: %s\n",
+		            static_cast<unsigned long long>(g_short_draws.exchange(0, std::memory_order_relaxed)),
+		            list.empty() ? "-" : list.c_str());
 	}
 	// wolv-weave-b: las aceptadas recortadas (se empalma hasta el draw rechazado) y por que.
 	std::printf("[weave] recortadas %llu de %llu aceptadas (draws dejados al hilo GPU %llu); motivos del recorte: %s\n",
@@ -747,3 +821,76 @@ void Shutdown() {
 }
 
 } // namespace Libs::Graphics::WeaveTurn
+
+namespace Libs::Graphics {
+
+// ---- wolv-weave-b (17/12): BufferCache, la subida pequena de un worker (bufferCache.h)
+namespace {
+// "subida" (ObtainBufferNoCreate: region modificada) en los workers, por que (la linea [weave] subida).
+struct WeaveUploadStats {
+	std::atomic<uint64_t> streamed {0}, gpu {0}, big {0}, odd {0}, untracked {0}, address {0}, unreadable {0}, full {0};
+	std::atomic<uint64_t> bytes {0};
+};
+WeaveUploadStats g_weave_upload;
+} // namespace
+
+std::pair<Buffer*, uint64_t> BufferCache::WeaveStreamCopy(uint64_t vaddr, uint64_t size, bool needs_device_address) {
+	// El atajo de ObtainBuffer (hilo GPU): una lectura de como mucho una pagina de cache, CPU-modificada y sin nada
+	// GPU-modificado, se copia al stream buffer y no toca la cache. El worker hace lo mismo en el anillo de su losa, con
+	// la copia apuntada en el ReadLog de la parcela: el empalme vuelve a leer los bytes (WeaveProgramReadsStill) y
+	// comprueba que el hilo GPU daria los mismos (WeaveStreamStill). Si no se puede: "subida" como antes.
+	auto& st   = g_weave_upload;
+	const auto refuse = [](std::atomic<uint64_t>& counter) -> std::pair<Buffer*, uint64_t> {
+		counter.fetch_add(1, std::memory_order_relaxed);
+		Weave::Refuse(WeaveBufferMissName(WeaveBufferMiss::Modified));
+	};
+	bool cpu = false, gpu = false;
+	if (!m_memory_tracker.RegionDirtyNoCreate(vaddr, size, cpu, gpu)) return refuse(st.untracked);
+	if (gpu || !cpu) return refuse(st.gpu);
+	if (size > CACHING_PAGESIZE) return refuse(st.big);
+	if (size == 0 || (size % sizeof(uint32_t)) != 0) return refuse(st.odd);
+	auto& ring = Weave::DrawBodies::SlabRing();
+	if (needs_device_address && !ring.HasDeviceAddress()) return refuse(st.address);
+	thread_local std::vector<uint32_t> words;
+	words.resize(static_cast<size_t>(size / sizeof(uint32_t)));
+	if (!Libs::LibKernel::Memory::TryReadGpuCleanBackingWeave(vaddr, words.data(), size)) return refuse(st.unreadable);
+	auto& reads = WeaveProgram::ThreadWorker().reads;
+	reads.Note(vaddr, words.data(), words.size());
+	if (reads.Full()) return refuse(st.full);
+	const auto alignment =
+	    std::max<uint64_t>(m_graphics.physical_device_properties.limits.minUniformBufferOffsetAlignment, 1);
+	const auto [mapped, offset] = ring.Map(size, alignment, false); // (lleno: "anillo-lleno")
+	std::memcpy(mapped, words.data(), size);
+	ring.Commit();
+	st.streamed.fetch_add(1, std::memory_order_relaxed);
+	st.bytes.fetch_add(size, std::memory_order_relaxed);
+	WeaveTurn::NoteBufferUse({.id = {}, .vaddr = vaddr, .size = size, .offset = offset, .buffer = &ring,
+	                          .lookup_only = false, .streamed = true});
+	return {&ring, offset};
+}
+
+bool BufferCache::WeaveStreamStill(uint64_t vaddr, uint64_t size) {
+	// (Hilo GPU, al empalmar: el atajo seguiria valiendo; si ya no esta CPU-modificada el hilo GPU sincronizaria el
+	// bufer, que tiene los mismos bytes que la memoria: da igual. GPU-modificada no: el bufer tendria otros.)
+	return !IsShared(vaddr, size) && !TexOffload::Overlaps(vaddr, size) &&
+	       !m_memory_tracker.IsRegionGpuModified(vaddr, size);
+}
+
+std::string BufferCache::WeaveTakeUploadStats() {
+	auto&      st   = g_weave_upload;
+	const auto take = [](std::atomic<uint64_t>& c) {
+		return static_cast<unsigned long long>(c.exchange(0, std::memory_order_relaxed));
+	};
+	const auto streamed = take(st.streamed);
+	const auto bytes    = take(st.bytes);
+	char       out[320];
+	std::snprintf(out, sizeof(out),
+	              "copiadas a la losa %llu (%llu KiB); rechazadas: GPU-modificada %llu, mas de 16 KiB %llu, tamano impar "
+	              "%llu, sin seguimiento %llu, sin direccion %llu, no legible %llu, registro lleno %llu",
+	              streamed, bytes / 1024, take(st.gpu), take(st.big), take(st.odd), take(st.untracked), take(st.address),
+	              take(st.unreadable), take(st.full));
+	return out;
+}
+// ---- fin (17/12)
+
+} // namespace Libs::Graphics

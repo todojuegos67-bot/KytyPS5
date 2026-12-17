@@ -23,6 +23,7 @@
 #include "weave-walk.h"
 
 #include <array>
+#include <atomic>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -62,6 +63,9 @@ struct Translator {
 	Debts::Slabs<SlabsPerWorker>                 slab_state;
 };
 std::vector<std::unique_ptr<Translator>> g_translators;
+
+// (17/12) El draw en que falla la primera vuelta de cada parcela: 0, 1-3, 4-15, 16+.
+std::array<std::atomic<uint64_t>, 4> g_fail_draws {};
 
 // La losa de la parcela que traduce el hilo (null: ninguna).
 thread_local Slab* t_slab = nullptr;
@@ -258,6 +262,7 @@ void Make(uint32_t worker, Parcel& parcel) {
 	const uint32_t* end       = copy + (parcel.end - parcel.guest);
 	// Una vuelta: [begin, stop) desde cero (wolv-weave-b, recorte: Walk::RunCut la repite hasta el ultimo draw hecho si
 	// uno se rechaza). Todo lo de la vuelta anterior (grabacion, deudas, buferes, lecturas, losa, executors) se tira.
+	bool       first_pass = true;
 	const auto pass = [&](const uint32_t* stop, const uint32_t*& made_end) -> const char* {
 		result.made.clear();
 		result.chunks.reset();
@@ -302,6 +307,11 @@ void Make(uint32_t worker, Parcel& parcel) {
 			programs.BeginParcel();
 		}
 		made_end = result.made.empty() ? nullptr : copy + (result.made.back().packet_end - parcel.guest);
+		if (why != nullptr && first_pass && why != Walk::DroppedWhy) {
+			const size_t n = result.made.size();
+			g_fail_draws[n == 0 ? 0 : n < 4 ? 1 : n < 16 ? 2 : 3].fetch_add(1, std::memory_order_relaxed);
+		}
+		first_pass = false;
 		return why;
 	};
 	const char*     why     = nullptr;
@@ -326,6 +336,10 @@ void Release(Parcel& parcel) {
 	}
 	parcel.commands.reset();
 	parcel.cp_state.reset();
+}
+
+void TakeFailDraws(uint64_t (&out)[4]) noexcept {
+	for (size_t i = 0; i < 4; i++) out[i] = g_fail_draws[i].exchange(0, std::memory_order_relaxed);
 }
 
 Libs::Graphics::DescriptorHeap& SlabHeap() {

@@ -98,6 +98,21 @@ public:
 			       manager->IsModified<DirtySource::Gpu>(offset, bytes);
 		});
 	}
+	// wolv-weave-b (17/12): lo mismo, separado: si alguna parte esta CPU-modificada (`cpu`) y si alguna GPU-modificada
+	// (`gpu`). False si falta alguna region (nada se sabe).
+	[[nodiscard]] bool RegionDirtyNoCreate(uint64_t vaddr, uint64_t size, bool& cpu, bool& gpu) {
+		cpu = gpu = false;
+		if (!AllRegionsPresent(vaddr, size)) {
+			return false;
+		}
+		(void)Iterate<false>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+			std::scoped_lock lock(manager->lock);
+			cpu = cpu || manager->IsModified<DirtySource::Cpu>(offset, bytes);
+			gpu = gpu || manager->IsModified<DirtySource::Gpu>(offset, bytes);
+			return false;
+		});
+		return true;
+	}
 	void               MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size);
 	void               MarkRegionAsGpuModified(uint64_t vaddr, uint64_t size);
 	// The caller's line goes to the [page-protect] stats (KYTY_FPS_LOG).

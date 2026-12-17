@@ -40,6 +40,9 @@ struct WeaveBufferUse {
 	uint64_t       vaddr = 0, size = 0, offset = 0;
 	const void*    buffer      = nullptr;
 	bool           lookup_only = false;
+	// wolv-weave-b (17/12): una lectura pequena CPU-modificada copiada al anillo de la losa, como el atajo del stream
+	// buffer de ObtainBuffer (sus bytes en el ReadLog de la parcela; sin bufer de la cache: id vacio).
+	bool           streamed    = false;
 };
 struct WeaveBufferUses {
 	std::vector<WeaveBufferUse> list;

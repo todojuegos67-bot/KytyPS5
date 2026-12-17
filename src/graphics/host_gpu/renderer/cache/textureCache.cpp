@@ -2565,7 +2565,14 @@ vk::ImageView TextureCache::WeavePeekView(ImageId id, const ImageDesc& desc, uin
 	const bool empty = image->info.data.Empty();
 	switch (kind) {
 		case 0: // FindTexture
-			if (desc.type != BindingType::Texture) return miss = "textura-escritura", nullptr;
+			if (desc.type == BindingType::Storage) {
+				// wolv-weave-b (17/12): la escritura de shader (resource.written de ResourceTracking: el shader tiene
+				// un store/atomico sobre ESTE recurso) es deuda: el pago hace la FindTexture real (OffloadGuard,
+				// MarkGpuModified, CommitGpuWrite, TrackImageDownload) y la transicion, en orden (weave-debts.h).
+				WeaveNoteStorage(*image, desc);
+			} else if (desc.type != BindingType::Texture) {
+				return miss = "textura-tipo", nullptr;
+			}
 			if (!empty && (!image->registered || image->depth_id)) return miss = "textura-cambiada", nullptr;
 			if (WeaveSparseReach(*image, desc)) return miss = "textura-dispersa", nullptr;
 			break;
@@ -2585,6 +2592,48 @@ vk::ImageView TextureCache::WeavePeekView(ImageId id, const ImageDesc& desc, uin
 	peek.samples = image->backing.samples;
 	peek.extent  = image->backing.extent;
 	return view;
+}
+
+namespace {
+// wolv-weave-b (17/12): las texturas de escritura que buscan los workers (bajo m_lock), para la linea [weave] escritura.
+struct WeaveStorageStats {
+	uint64_t                               peeks = 0, empty = 0, render_target = 0, depth = 0, known = 0;
+	uint64_t                               small = 0, medium = 0, large = 0; // <1 MiB, <16 MiB, el resto
+	std::unordered_set<uint64_t>           images;
+	std::unordered_map<uint32_t, uint64_t> formats;
+};
+WeaveStorageStats g_weave_storage;
+} // namespace
+
+void TextureCache::WeaveNoteStorage(const Image& image, const ImageDesc& /*desc*/) {
+	auto& s = g_weave_storage;
+	s.peeks++;
+	if (image.info.data.Empty()) s.empty++;
+	if (image.usage.render_target) s.render_target++;
+	if (image.usage.depth_target || image.info.IsDepth()) s.depth++;
+	if (image.usage.storage) s.known++;
+	const uint64_t bytes = image.info.data.size;
+	(bytes < (uint64_t {1} << 20u) ? s.small : bytes < (uint64_t {16} << 20u) ? s.medium : s.large)++;
+	if (s.images.size() < 4096) s.images.insert(Weave::Debts::Key(image.self_id.index, image.self_id.generation));
+	s.formats[static_cast<uint32_t>(image.info.pixel_format)]++;
+}
+
+std::string TextureCache::WeaveTakeStorageStats() {
+	std::scoped_lock lock {m_lock};
+	auto& s = g_weave_storage;
+	std::vector<std::pair<uint64_t, uint32_t>> top;
+	for (const auto& [format, n]: s.formats) top.emplace_back(n, format);
+	std::sort(top.rbegin(), top.rend());
+	std::string formats;
+	for (size_t i = 0; i < top.size() && i < 4; i++)
+		formats += fmt::format("{}{} {}", i == 0 ? "" : ", ", vk::to_string(static_cast<vk::Format>(top[i].second)),
+		                       top[i].first);
+	auto out = fmt::format("busquedas {}, imagenes distintas {}, ya de escritura {}, nulas {}, objetivo de color {}, "
+	                       "profundidad {}; tamano <1 MiB {}, <16 MiB {}, mas {}; formatos: {}",
+	                       s.peeks, s.images.size(), s.known, s.empty, s.render_target, s.depth, s.small, s.medium,
+	                       s.large, formats.empty() ? "-" : formats);
+	s = {};
+	return out;
 }
 
 bool TextureCache::WeaveSparseReach(const Image& image, const ImageDesc& desc) {

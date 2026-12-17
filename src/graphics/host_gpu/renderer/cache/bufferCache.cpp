@@ -6008,6 +6008,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		WeaveBufferMiss miss = WeaveBufferMiss::None;
 		BufferId        found_id {};
 		const auto      found = ObtainBufferNoCreate(vaddr, size, is_written, is_texel_buffer, id, miss, &found_id);
+		if (miss == WeaveBufferMiss::Modified) return WeaveStreamCopy(vaddr, size, needs_device_address); // (weaveTurn.cpp)
 		if (miss != WeaveBufferMiss::None) Weave::Refuse(WeaveBufferMissName(miss));
 		// (2h) the splice repeats this lookup (weaveTurn.cpp)
 		WeaveTurn::NoteBufferUse({.id = found_id, .vaddr = vaddr, .size = size, .offset = found.second,
@@ -6158,6 +6159,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNoCreate(uint64_t vaddr, u
 	if (found_id != nullptr) *found_id = id;                        // (2h: the splice's GetBufferIfLive)
 	return {&buffer, buffer.Offset(vaddr)};
 }
+
 
 // ---- wolv-weave-b (2h) solo weave
 void BufferCache::WeaveCommitUse(BufferId id) {

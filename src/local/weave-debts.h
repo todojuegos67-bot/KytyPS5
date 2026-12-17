@@ -15,6 +15,7 @@
 //   un solo hilo solo la PRIMERA transicion de cada subrecurso pone barrera y las siguientes no ponen nada: hechas todas
 //   al principio dejan el mismo estado y ninguna barrera entre draws se pierde. Si no se cumple: la parcela se
 //   desconfia ("imagen-dos-estados", "imagen-escrita").
+//   (17/12) Excepcion: escritura de shader (general, lectura/escritura de shader) con todas sus transiciones en UN draw.
 // - Lo que el worker dio por hecho (la vista, la disposicion que escribio en un descriptor, el estado HTile) se
 //   comprueba al pagar; si no coincide, la parcela no se acepta y la traduce el hilo GPU (nada se rompe).
 
@@ -74,17 +75,34 @@ public:
 	// escrituras que Image::GetBarriers repite en cada uso (ShaderWrite, TransferWrite, MemoryWrite).
 	[[nodiscard]] const char* NoteTransit(uint32_t index, uint32_t generation, uint32_t layout, uint64_t access,
 	                                      const Range& range, bool writes, bool guest = false) {
-		if (writes) return "imagen-escrita";
+		// wolv-weave-b (17/12): una escritura de shader (storage) se deja si es SOLO en la disposicion general con
+		// lectura/escritura de shader y todas las transiciones de esa imagen en la parcela son del MISMO draw. Pagada al
+		// principio, su barrera solo adelanta draws que no tocan la imagen (cualquier otro uso en otro draw da
+		// "imagen-dos-estados" o "imagen-escrita-dos-draws"), y las barreras repetidas del mismo draw siguen juntas.
+		if (writes && !(layout == LayoutGeneral && (access & ~(AccessShaderRead | AccessShaderWrite)) == 0))
+			return "imagen-escrita";
 		const auto key = Key(index, generation);
-		for (const auto& [k, state]: m_states) {
-			if (k != key) continue;
-			if (state.first != layout || state.second != access) return "imagen-dos-estados";
+		for (const auto& state: m_states) {
+			if (state.key != key) continue;
+			if (state.layout != layout || state.access != access) return "imagen-dos-estados";
+			if (writes && state.draw != m_draw) return "imagen-escrita-dos-draws";
 			return Push(Entry {.kind = Kind::Transit, .index = index, .generation = generation, .draw = m_draw,
 			                   .layout = layout, .access = access, .range = range, .guest = guest});
 		}
-		m_states.emplace_back(key, std::make_pair(layout, access));
+		m_states.push_back(State {key, layout, access, m_draw});
 		return Push(Entry {.kind = Kind::Transit, .index = index, .generation = generation, .draw = m_draw,
 		                   .layout = layout, .access = access, .range = range, .guest = guest});
+	}
+	// (Vulkan: VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_2_SHADER_READ_BIT, VK_ACCESS_2_SHADER_WRITE_BIT.)
+	static constexpr uint32_t LayoutGeneral     = 1;
+	static constexpr uint64_t AccessShaderRead  = 0x20;
+	static constexpr uint64_t AccessShaderWrite = 0x40;
+	// Una imagen con transicion de escritura de shader en la parcela.
+	[[nodiscard]] bool Written(uint32_t index, uint32_t generation) const noexcept {
+		const auto key = Key(index, generation);
+		for (const auto& state: m_states)
+			if (state.key == key) return (state.access & AccessShaderWrite) != 0;
+		return false;
 	}
 	// La disposicion de la imagen en la parcela (la de su transicion) y la ultima transicion marcada como leida (el
 	// pago comprueba que tras pagarla la imagen quedo asi). False: la imagen no tiene transicion en la parcela.
@@ -115,7 +133,13 @@ private:
 	}
 
 	std::vector<Entry>                                           m_entries;
-	std::vector<std::pair<uint64_t, std::pair<uint32_t, uint64_t>>> m_states; // pocas imagenes por parcela: lineal
+	struct State {
+		uint64_t key    = 0;
+		uint32_t layout = 0;
+		uint64_t access = 0;
+		uint32_t draw   = 0; // el draw de su primera transicion
+	};
+	std::vector<State>                                           m_states; // pocas imagenes por parcela: lineal
 	uint32_t                                                     m_draw = 0;
 };
 

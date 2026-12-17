@@ -100,6 +100,13 @@ public:
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferNoCreate(uint64_t vaddr, uint64_t size, bool is_written,
 	                                                               bool is_texel_buffer, BufferId id,
 	                                                               WeaveBufferMiss& miss, BufferId* found_id = nullptr);
+// ---- wolv-weave-b (17-12) solo weave
+	// La subida pequena de un worker al anillo de su losa (como el atajo del stream buffer), su comprobacion al empalmar
+	// (hilo GPU) y la linea [weave] subida. Definidas en weaveTurn.cpp (solo las llama el weave).
+	[[nodiscard]] std::pair<Buffer*, uint64_t> WeaveStreamCopy(uint64_t vaddr, uint64_t size, bool needs_device_address);
+	[[nodiscard]] bool                         WeaveStreamStill(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] static std::string           WeaveTakeUploadStats();
+// ---- fin (17-12)
 	[[nodiscard]] Buffer*  GetBufferIfLive(BufferId id) {
 		auto* buffer = m_slot_buffers.try_get(id);
 		return buffer != nullptr && !buffer->is_deleted ? buffer : nullptr;

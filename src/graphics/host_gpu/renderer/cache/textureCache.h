@@ -86,6 +86,9 @@ public:
 		uint32_t        samples = 1;
 		vk::Extent3D    extent {};
 	};
+	// wolv-weave-b (17/12): la linea [weave] escritura (hilo GPU; vacia lo contado).
+	[[nodiscard]] std::string WeaveTakeStorageStats();
+	void                      WeaveNoteStorage(const Image& image, const ImageDesc& desc); // (bajo m_lock)
 	[[nodiscard]] vk::ImageView WeavePeekView(ImageId id, const ImageDesc& desc, uint32_t kind, WeavePeek& peek,
 	                                          const char*& miss);
 	// wolv-weave-b (2f-b): una textura dispersa a la que FindTexture daria memoria (EnsureSparseLevels haria algo).

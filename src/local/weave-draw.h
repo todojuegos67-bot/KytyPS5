@@ -55,6 +55,9 @@ inline constexpr uint32_t SlabsPerWorker = 32;
 inline constexpr uint64_t SlabRingBytes  = uint64_t {256} << 10u;
 [[nodiscard]] Libs::Graphics::DescriptorHeap& SlabHeap();
 [[nodiscard]] Libs::Graphics::StreamBuffer&   SlabRing();
+// wolv-weave-b (17/12): en que draw de la parcela falla la primera vuelta del worker (0, 1-3, 4-15, 16+), vaciado al
+// leerlo (la linea [weave] fallo en el draw).
+void TakeFailDraws(uint64_t (&out)[4]) noexcept;
 
 } // namespace DrawBodies
 } // namespace Weave
