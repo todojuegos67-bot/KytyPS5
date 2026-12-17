@@ -1,7 +1,7 @@
 #pragma once
 // Traído de todojuegos67-bot/kytyps5 (GPL-2) - fork-weave-next.
 // (vram8) Tope del colector de texturas del fork (KYTY_GC_BUDGET_CAP_MB) en un solo sitio: el menor de
-//  - el tope por tarjeta (8 GB -> 6450, 10 -> 7680, 12+ -> 10240; la regla de 8 GB: nunca mas de 7 GB),
+//  - el tope por tarjeta (8 GB -> 6450, 10 -> 7680, 12 -> 10240, 16+ -> 14848 (nuestro port); la regla de 8 GB: nunca mas de 7 GB),
 //  - KYTY_VRAM_TOPE_MIB (modos de memoria con <= 8 GB: 7168) y KYTY_VRAM_BUDGET_MB (equipo modesto: 3584).
 // Antes el segundo bloque de ds-settings.cpp ponia el tope a "" si no habia TOPE/BUDGET (el de la tarjeta se perdia:
 // 8 GB sin tope en los modos normales) y con TOPE_MIB=7168 lo subia sobre el de la tarjeta (6450). Nada se borra aqui:
@@ -14,7 +14,8 @@ namespace Vram8 {
 
 // Tope por tarjeta (GiB redondeados), 0 = sin dato.
 inline uint64_t CardCapMb(uint64_t gb) {
-	return gb == 0 ? 0 : gb <= 8 ? 6450 : gb <= 10 ? 7680 : 10240;
+	// Traido de todojuegos67-bot/kytyps5 (GPL-2): como nuestro port (vma.cpp GetMemoryBudget, 11-26), 16 GB y mas -> 14848.
+	return gb == 0 ? 0 : gb <= 8 ? 6450 : gb <= 10 ? 7680 : gb <= 12 ? 10240 : 14848;
 }
 
 // El menor de los que no son 0 (0 = sin tope).
