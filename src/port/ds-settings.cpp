@@ -2045,7 +2045,9 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	env.Default("KYTY_TEXTURE_OFFLOAD", "0");
 	// (paso 1, el usuario 17/12: "deja solo las mallas") solo las mallas nativas encendidas; vigia de RAM, efectos,
 	// Reflex y camara instantanea apagados hasta probarlos uno a uno.
-	// (17/12) KYTY_MEM_NATIVA apagada: las 3 partidas con ella (05:44, 05:46, 06:42) se quedaron en negro sin ningun flip del juego; las 3 sin ella llegaron al mundo.
+	// (17/12) KYTY_MEM_NATIVA encendida otra vez: las 3 partidas con ella desde main (05:44, 05:46, 06:42) se quedaron en
+	// negro sin ningun flip; ahora el vigia no hace nada hasta 600 flips del juego (local/mem-nativa.h, Ready).
+	env.Default("KYTY_MEM_NATIVA", "1");
 	env.Default("KYTY_GPU_ONLY_OFFLOAD", "0");
 	// (11-13) PCs of 20 GB or less: the image upload ring (host-visible memory the driver charges to commit) 128 MiB
 	// instead of 256, set at creation; per-frame uploads are 6-30 MB. Nothing moved at runtime.

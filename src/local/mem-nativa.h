@@ -17,14 +17,17 @@
 //  - montón (ram-monton, KYTY_RAM_MONTON=1): HeapSetInformation(HeapOptimizeResources) en todos los montones del
 //    proceso (sus bloques libres descomprometidos: nada al archivo de paginación, nada leído de vuelta) y mimalloc
 //    recogido, como mucho cada KYTY_RAM_MONTON_S (60 por defecto, mínimo 30), y siempre en presión crítica.
-//  - el hilo del vigía con prioridad de memoria baja (soft-release): sus páginas son las primeras que Windows toma.
 //  - auditoría de coherencia (solo lectura): granulos que el comprometedor de la memoria nativa (native-memory.h) da por
 //    comprometidos deben seguir comprometidos (VirtualQuery); uno que no lo esté rompería los punteros del weave y sale
 //    como "AVISO incoherencia" en la línea [mem-nativa].
 // Línea "[mem-nativa]" cada 30 s y en cada pase: nivel, RAM disponible, holgura de compromiso, privado del proceso, RAM
 // liberada (total y del pase), memoria del juego comprometida, fallos de compromiso y avisos de incoherencia.
 //
-// KYTY_MEM_NATIVA=1 lo enciende (apagado por defecto: Start() lee la variable una vez al arrancar y vuelve; ningún
+// (17/12) Las 3 partidas con el vigía encendido desde main se quedaron en negro sin ningún flip (el vigía tampoco volvió
+// a escribir tras "encendida"): ahora no hace nada hasta que el juego lleva GateFlips flips; sin prioridad de memoria
+// baja, sin K32GetPerformanceInfo (el compromiso sale de GlobalMemoryStatusEx), sin ReleaseNow (que espera): solo
+// OnPressure (no espera), y la auditoría (VirtualQuery, solo lectura, solo granulos ya comprometidos) a 64 por segundo.
+// KYTY_MEM_NATIVA=1 lo enciende (el port lo pone por defecto en ds-settings.cpp: Start() lee la variable una vez al arrancar y vuelve; ningún
 // camino caliente la consulta). KYTY_RAM_MONTON=1 añade el montón periódico. Umbrales: KYTY_RAM_LOW_AVAIL_MB (1/16 de
 // la RAM, mínimo 1024), KYTY_RAM_LOW_COMMIT_MB (2048); crítico, la mitad de cualquiera.
 #include "native-memory.h"
@@ -95,8 +98,20 @@ AuditResult Audit(const NativeMemory::Committer& c, uint64_t start, uint64_t cou
 	return r;
 }
 
+// (fork-weave-vigia, 17/12) The watcher does nothing until the game is playing: its first pass only once the game made
+// GateFlips of its own flips (about 10 s of play past the title) and GateMinSeconds passed; with no flip counter, after
+// GateNoProbeSeconds. Before that it only sleeps (no query of any kind): it cannot be in the way of the start-up.
+constexpr uint64_t GateFlips          = 600;
+constexpr uint64_t GateMinSeconds     = 30;
+constexpr uint64_t GateNoProbeSeconds = 180;
+inline bool Ready(bool has_probe, uint64_t flips, uint64_t seconds) {
+	if (!has_probe) return seconds >= GateNoProbeSeconds;
+	return seconds >= GateMinSeconds && flips >= GateFlips;
+}
+
 // main, after MemGuard::Start(): the watcher thread when KYTY_MEM_NATIVA=1 (true); nothing otherwise (false).
-bool Start();
+// `game_flips`: the game's own flips so far (FrameGen::GuestFlips), read once a second while it waits.
+bool Start(uint64_t (*game_flips)() = nullptr);
 // mimalloc's collection (main.cpp sets it when mimalloc is the heap); run with the heap optimization.
 void SetHeapCollector(void (*collect)());
 
