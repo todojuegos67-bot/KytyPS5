@@ -441,7 +441,12 @@ bool SetRenderHeightLive(uint32_t height, uint32_t width) {
 	} else {
 		ok = false;
 	}
-	if (ok) g_now_render = size;
+	if (ok) {
+		g_now_render = size;
+		// (revision 17/12) The upscaler's texture LOD bias follows the 3D (Install sets it at boot from the same pair): left
+		// at the boot's, a lower 3D read its materials too sharp (shimmer), a higher one too blurred.
+		if (DemonsSoulsSuperResolution::Active()) SetLodBias(size.height, GameOutputHeight());
+	}
 	std::printf("[menu-nativo] resolucion 3D: %ux%u -> %ux%u %s\n", before.width, before.height, size.width, size.height,
 	            ok ? "(el juego rehace sus render targets en el proximo fotograma)" : "NO aplicada (escritura rechazada)");
 	std::fflush(stdout);
