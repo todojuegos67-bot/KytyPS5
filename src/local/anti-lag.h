@@ -50,6 +50,11 @@ void Present(uint64_t frame);
 //  limit), before the sample, not after.
 //  KYTY_LATENCY=1: [lat] once a second, the first controller read of a frame -> the present of that frame.
 void OnFlipReleased(double cap_ms, int pending);
+// (fork-weave-souls) KYTY_PAD_LATE_MS: each flip the game reserves (videoOut FlipQueue::Reserve), so the read of a frame is
+// placed against its own slot, once per frame (our port's frame index).
+void OnFlipReserved();
+// ([modo-fijo]) The pad-late sleeps (count, total ms in `ms`) since the last call.
+uint32_t TakePadLateSleeps(double& ms);
 [[nodiscard]] bool LatencyOn();
 
 // (Traído de todojuegos67-bot/kytyps5, GPL-2) NVIDIA Reflex propio, sin DLSS-G: KYTY_REFLEX=1 (On) o 2 (Boost), apagado por

@@ -45,6 +45,7 @@ struct GraphicContext;
 } // namespace Libs::Graphics
 namespace Libs::Graphics::FrameGen {
 double TrasplanteRealInterval(); // (fg-trasplante) local/frame-gen.cpp
+uint64_t GeneratedPresents();     // ([modo-fijo]) local/frame-gen.cpp
 } // namespace Libs::Graphics::FrameGen
 
 namespace Libs::VideoOut {
@@ -199,6 +200,7 @@ struct VideoOutConfig {
 	int                                 flip_rate   = 0;
 	uint64_t                            last_flip_vblank = 0; // vblank_status.count at the last flip
 	uint64_t                            vrr_last         = 0; // VrrFlips: the performance counter the last flip kept to
+	int                                 displayed_index  = -1; // (KYTY_DISPLAYED_WAIT) the last flipped buffer (on screen), under FlipQueue's mutex
 	uint64_t                            output_mode = VIDEO_OUT_OUTPUT_MODE_DEFAULT;
 	float                               gamma       = 1.0f;
 	VideoOutFlipStatus                  flip_status;
@@ -265,6 +267,7 @@ private:
 	std::list<Request>   m_cancelled_requests;
 	bool                 m_processing      = false;
 	uint64_t             m_next_request_id = 1;
+	double               m_min_flip_ms     = 0.0; // (KYTY_DISPLAYED_WAIT) the last release's floor, ms, under m_mutex
 };
 
 struct VideoOutDriver::Impl {
@@ -1043,6 +1046,7 @@ int VideoOutDriver::Impl::Open(int bus_type) {
 	config.vblank_status             = VideoOutVblankStatus();
 	config.last_flip_vblank          = 0;
 	config.vrr_last                  = 0;
+	config.displayed_index           = -1; // (KYTY_DISPLAYED_WAIT)
 
 	return handle;
 }
@@ -1355,6 +1359,7 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int64_t flip_arg, FlipRe
 
 	pending.push_back(r);
 	request_id = r.id;
+	Graphics::AntiLag::OnFlipReserved(); // (fork-weave-souls: KYTY_PAD_LATE_MS, one read paced per game frame)
 
 	cfg.flip_status.flipPendingNum = static_cast<int>(m_requests.size() + m_cpu_requests.size());
 	cfg.flip_status.submitProcessTimeCounter = r.submit_ptc;
@@ -1588,6 +1593,51 @@ void FlipQueue::WaitForSubmitSlot() {
 	}
 }
 
+// (fork-weave-souls, traído de todojuegos67-bot/kytyps5, GPL-2: nuestro port) KYTY_DISPLAYED_WAIT (apagado por defecto;
+// el lanzador pone 1 en los modos Souls de FG fija 30x2 / 40x2 / 45x2; 1: con un suelo de flips de 10 ms o más, 2:
+// siempre): el WAIT_FLIP_DONE del juego (WaitUntilSafeForRendering) espera también mientras su búfer está en pantalla,
+// hasta que un flip posterior ya en cola lo sustituye: el "safe for rendering" de la consola. Sin ello el juego (2
+// búferes, CRenderDisplay::RegisterFlip) iba un flip por delante y con 2 flips en cola; su lectura del mando
+// (KYTY_PAD_LATE_MS) se colocaba contra otro hueco y la cadencia de los reales salía 25 / 44 ms. Nunca espera un flip que
+// no está en cola (sin bloqueo mutuo), como mucho 200 ms. Fuera de esos modos no hace nada (la variable no está).
+static int DisplayedWaitMode() {
+	static const int mode = [] {
+		const char* v = std::getenv("KYTY_DISPLAYED_WAIT");
+		const int   m = v != nullptr ? std::clamp(std::atoi(v), 0, 2) : 0;
+		if (m != 0) {
+			std::printf("[modo-fijo] KYTY_DISPLAYED_WAIT=%d: el bufer del juego queda libre cuando otro flip lo sustituye en "
+			            "pantalla, como en la consola (%s)\n",
+			            m, m == 1 ? "con un suelo de flips de 10 ms o mas" : "siempre");
+			std::fflush(stdout);
+		}
+		return m;
+	}();
+	return mode;
+}
+
+namespace {
+struct DisplayedWaitStats {
+	std::chrono::steady_clock::time_point start {};
+	uint32_t                              waits = 0, timeouts = 0, free = 0, unreplaced = 0;
+	double                                sum_ms = 0.0, max_ms = 0.0;
+	bool                                  first_logged = false;
+};
+DisplayedWaitStats g_displayed_wait; // under FlipQueue's m_mutex
+// ([modo-fijo]) The displayed wait's sum and count for the [modo-fijo] line (taken there).
+std::atomic<uint64_t> g_modo_fijo_wait_us {0};
+std::atomic<uint32_t> g_modo_fijo_waits {0};
+
+// [modo-fijo] (only with KYTY_FLIP_FPS): every 5 s, on the vblank thread at each released flip of the game's 3D view under
+// the fixed rate: ms between real flips (mean, max, how many over 1.5 periods), shown frames a second and the waits.
+struct ModoFijoStats {
+	std::chrono::steady_clock::time_point start {}, last {};
+	uint32_t                              flips = 0, gaps = 0, over = 0;
+	double                                sum_ms = 0.0, max_ms = 0.0;
+	uint64_t                              generated_start = 0;
+};
+ModoFijoStats g_modo_fijo; // vblank thread only
+} // namespace
+
 // The GPU thread's WAIT_FLIP_DONE: until no flip of that buffer is pending. Not the CPU flips (m_cpu_requests): one
 // leaves there only when this thread runs its flip preparation (GuestGpu::SubmitFlipPreparation), which is queued behind
 // the command buffer waiting here (VideoOutSubmitFlip reserves the flip before it enqueues the preparation, and the
@@ -1618,6 +1668,69 @@ void FlipQueue::Wait(VideoOutConfig& cfg, int index, bool (*pending)(), void (*s
 			}
 		}
 		m_done_cond_var.Wait(&m_mutex);
+	}
+
+	// (fork-weave-souls) KYTY_DISPLAYED_WAIT (DisplayedWaitMode): on screen and a later flip of this port queued that will
+	// replace it (else nothing would: no wait); at most 200 ms.
+	const int mode = DisplayedWaitMode();
+	if (mode != 0 && !(mode == 1 && m_min_flip_ms < 10.0)) {
+		auto replacing = [this, &cfg, index] {
+			auto other = [&cfg, index](const auto& r) { return r.cfg == &cfg && r.index != index; };
+			return std::any_of(m_requests.begin(), m_requests.end(), other) ||
+			       std::any_of(m_cpu_requests.begin(), m_cpu_requests.end(), other);
+		};
+		auto& s   = g_displayed_wait;
+		auto  now = std::chrono::steady_clock::now();
+		if (s.start == std::chrono::steady_clock::time_point {}) s.start = now;
+		if (cfg.displayed_index != index) {
+			s.free++;
+		} else if (!replacing()) {
+			s.unreplaced++;
+		} else {
+			if (!s.first_logged) {
+				s.first_logged = true;
+				std::printf("[displayed-wait] primera: bufer %d en pantalla; espera al siguiente flip (suelo %.1f ms)\n", index,
+				            m_min_flip_ms);
+				std::fflush(stdout);
+			}
+			const auto begin     = now;
+			const auto until     = begin + std::chrono::milliseconds(200);
+			bool       timed_out = false;
+			while (cfg.displayed_index == index && replacing()) {
+				now = std::chrono::steady_clock::now();
+				if (now >= until) {
+					timed_out = true;
+					break;
+				}
+				if (serve != nullptr) {
+					m_serving_wait.store(true, std::memory_order_seq_cst);
+					if (pending()) {
+						m_mutex.Unlock();
+						serve();
+						m_mutex.Lock();
+						continue;
+					}
+				}
+				m_done_cond_var.WaitFor(&m_mutex, static_cast<uint32_t>(
+				                                      std::chrono::duration_cast<std::chrono::microseconds>(until - now).count()));
+			}
+			now             = std::chrono::steady_clock::now();
+			const double ms = std::chrono::duration<double, std::milli>(now - begin).count();
+			s.waits++;
+			s.sum_ms += ms;
+			s.max_ms = std::max(s.max_ms, ms);
+			if (timed_out) s.timeouts++;
+			g_modo_fijo_wait_us.fetch_add(static_cast<uint64_t>(ms * 1000.0), std::memory_order_relaxed);
+			g_modo_fijo_waits.fetch_add(1, std::memory_order_relaxed);
+		}
+		if (now - s.start >= std::chrono::seconds(5)) {
+			std::printf("[displayed-wait] 5 s: %u esperas (media %.1f ms, max %.1f), %u agotadas; %u buferes ya fuera de "
+			            "pantalla, %u en pantalla sin flip posterior en cola; suelo %.1f ms\n",
+			            s.waits, s.waits ? s.sum_ms / s.waits : 0.0, s.max_ms, s.timeouts, s.free, s.unreplaced, m_min_flip_ms);
+			std::fflush(stdout);
+			s       = DisplayedWaitStats {.first_logged = s.first_logged};
+			s.start = now;
+		}
 	}
 	if (serve != nullptr) m_serving_wait.store(false, std::memory_order_relaxed);
 }
@@ -1827,6 +1940,50 @@ static bool FgPacingFlip(VideoOutConfig& cfg, uint64_t id, uint64_t done_qpc, in
 	return true;
 }
 
+// (fork-weave-souls) [modo-fijo]: see ModoFijoStats. `fixed`: a game-view flip held to KYTY_FLIP_FPS.
+static void NoteModoFijo(bool fixed, double period_ms) {
+	auto&      m   = g_modo_fijo;
+	const auto now = std::chrono::steady_clock::now();
+	if (m.start == std::chrono::steady_clock::time_point {}) {
+		m.start           = now;
+		m.generated_start = Graphics::FrameGen::GeneratedPresents();
+	}
+	if (fixed) {
+		if (m.last != std::chrono::steady_clock::time_point {}) {
+			const double ms = std::chrono::duration<double, std::milli>(now - m.last).count();
+			if (ms < 500.0) { // (a load or a minimised window is no cadence)
+				m.gaps++;
+				m.sum_ms += ms;
+				m.max_ms = std::max(m.max_ms, ms);
+				if (ms > 1.5 * period_ms) m.over++;
+			}
+		}
+		m.flips++;
+		m.last = now;
+	} else {
+		m.last = {};
+	}
+	const double secs = std::chrono::duration<double>(now - m.start).count();
+	if (secs < 5.0) return;
+	const uint64_t gen   = Graphics::FrameGen::GeneratedPresents();
+	const uint64_t gen_d = gen >= m.generated_start ? gen - m.generated_start : 0;
+	const uint32_t waits = g_modo_fijo_waits.exchange(0, std::memory_order_relaxed);
+	const double   wait  = static_cast<double>(g_modo_fijo_wait_us.exchange(0, std::memory_order_relaxed)) / 1000.0;
+	double pad_ms = 0.0;
+	const uint32_t pad_n = Graphics::AntiLag::TakePadLateSleeps(pad_ms);
+	std::printf("[modo-fijo] %.1f s: reales %.1f/s, ms entre reales media %.2f max %.2f (periodo %.2f), %u de %u por encima de "
+	            "1,5 periodos | mostrados %.1f/s | espera aplicada: pantalla %u (media %.1f ms), mando %u (media %.1f ms)\n",
+	            secs, m.flips / secs, m.gaps ? m.sum_ms / m.gaps : 0.0, m.max_ms, period_ms, m.over, m.gaps,
+	            (static_cast<double>(m.flips) + static_cast<double>(gen_d)) / secs, waits, waits ? wait / waits : 0.0, pad_n,
+	            pad_n ? pad_ms / pad_n : 0.0);
+	std::fflush(stdout);
+	const auto last = m.last;
+	m               = ModoFijoStats {};
+	m.start         = now;
+	m.last          = last;
+	m.generated_start = gen;
+}
+
 bool FlipQueue::Flip(uint32_t micros, bool between_vblanks) {
 	KYTY_PROFILER_BLOCK("FlipQueue::Flip");
 
@@ -1918,6 +2075,13 @@ bool FlipQueue::Flip(uint32_t micros, bool between_vblanks) {
 		                                   std::max(Config::GetVblankFrequency(), 1u)
 		                             : 0.0;
 		Graphics::AntiLag::OnFlipReleased(cap_ms, static_cast<int>(m_requests.size() + m_cpu_requests.size()));
+		// (fork-weave-souls) KYTY_DISPLAYED_WAIT: the buffer now on screen, and this release's floor (Wait).
+		r.cfg->displayed_index = r.index;
+		m_min_flip_ms          = 1000.0 * static_cast<double>(std::max(floor, r.cfg->flip_rate) + 1) /
+		                std::max(Config::GetVblankFrequency(), 1u);
+		if (FlipFpsFloor() > 0)
+			NoteModoFijo(capped && floor >= FlipFpsFloor(),
+			             1000.0 * static_cast<double>(FlipFpsFloor() + 1) / std::max(Config::GetVblankFrequency(), 1u));
 	}
 
 	if (r.cfg->opened && !r.cfg->closing && r.cfg->generation == r.generation) {

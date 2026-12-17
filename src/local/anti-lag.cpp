@@ -126,6 +126,12 @@ struct PadLateStats {
 	uint32_t reads = 0, slept = 0, late = 0, idle = 0;
 	double   slept_ms = 0.0;
 } g_padlate;
+// (fork-weave-souls, nuestro port PadLateStep) The game's frames by number: flips reserved (the game's submits) and
+// released, under g_pace_mutex. The read of frame `reserved + 1` (the first read after the game's last submit; the game
+// reads the pad twice a frame) is placed against its own slot: last release + cap x (index - released).
+uint64_t g_pad_reserved = 0, g_pad_released = 0, g_pad_read_for = 0;
+uint32_t g_pad_take_n   = 0; // ([modo-fijo]) sleeps since TakePadLateSleeps
+double   g_pad_take_ms  = 0.0;
 
 std::atomic<int64_t>  g_lat_input_ns {0}; // the first controller read since the last flip
 constexpr uint64_t    kLatRing = 64;
@@ -153,11 +159,19 @@ void PaceInput() {
 	auto&      st  = g_padlate;
 	const auto now = steady_clock::now();
 	if (st.start == steady_clock::time_point {}) st.start = now;
-	st.reads++;
-	if (cap < 20.0 || cap > 45.0 || g_pace_release == steady_clock::time_point {} || now - g_pace_release > milliseconds(200)) {
+	// (fork-weave-souls) Once per game frame: its first read after its last submit (as our port's OnInput); a second
+	// read of the same frame is never held (it slept up to a whole cap and the frame missed its slot: 44 ms gaps).
+	const bool     first = g_pad_read_for != g_pad_reserved;
+	const uint64_t index = g_pad_reserved + 1;
+	const uint64_t ahead = index > g_pad_released ? index - g_pad_released : 0;
+	if (first) g_pad_read_for = g_pad_reserved;
+	if (first) st.reads++;
+	if (!first) {
+	} else if (cap < 20.0 || cap > 45.0 || g_pace_release == steady_clock::time_point {} || now - g_pace_release > milliseconds(200) ||
+	           ahead < 1 || ahead > 3) {
 		st.idle++;
 	} else {
-		const auto slot  = g_pace_release + duration_cast<steady_clock::duration>(duration<double, std::milli>(cap * (g_pace_pending + 1)));
+		const auto slot  = g_pace_release + duration_cast<steady_clock::duration>(duration<double, std::milli>(cap * static_cast<double>(ahead)));
 		const auto until = slot - duration_cast<steady_clock::duration>(duration<double, std::milli>(PadLateMs()));
 		if (until <= now) {
 			st.late++;
@@ -170,6 +184,8 @@ void PaceInput() {
 			lock.lock();
 			st.slept++;
 			st.slept_ms += ms;
+			g_pad_take_n++;
+			g_pad_take_ms += ms;
 		}
 	}
 	if (steady_clock::now() - st.start >= seconds(5)) {
@@ -513,10 +529,29 @@ bool LatencyOn() {
 	return on;
 }
 
+void OnFlipReserved() {
+	if (PadLateMs() <= 0.0) return;
+	std::lock_guard lock(g_pace_mutex);
+	g_pad_reserved++;
+}
+
+uint32_t TakePadLateSleeps(double& ms) {
+	std::lock_guard lock(g_pace_mutex);
+	const uint32_t n = g_pad_take_n;
+	ms               = g_pad_take_ms;
+	g_pad_take_n     = 0;
+	g_pad_take_ms    = 0.0;
+	return n;
+}
+
 void OnFlipReleased(double cap_ms, int pending) {
 	if (PadLateMs() <= 0.0 && !QueueLimitOn()) return;
 	{
 		std::lock_guard lock(g_pace_mutex);
+		if (PadLateMs() > 0.0) { // (fork-weave-souls) frames by number; an empty queue: every submit released (resync)
+			g_pad_released++;
+			if (pending <= 0 || g_pad_released > g_pad_reserved) g_pad_reserved = g_pad_released;
+		}
 		g_pace_cap     = cap_ms;
 		g_pace_pending = pending;
 		g_pace_release = std::chrono::steady_clock::now();
