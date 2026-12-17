@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/renderDraw.h"
 #include "graphics/host_gpu/renderer/drawPipe.h"
+#include "graphics/host_gpu/renderer/weaveImageDebts.h" // wolv-weave-b (2f-b)
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/shader/shaderBindings.h"
@@ -1041,7 +1042,7 @@ static void SetGraphicsDynamicParams(const CommandBuffer& buffer, const CommandR
 	float line_width = ctx.GetLineWidth();
 	if (line_width != 1.0f) {
 		static bool logged = false;
-		if (!logged) {
+		if (!logged && !Weave::OffGpuThread()) { // (wolv-weave-b 2f-b: aviso de una vez, del hilo GPU)
 			LOGF("Render: temporary: clamping Vulkan line width %f to 1.0 because wideLines is "
 			     "not enabled\n",
 			     line_width);
@@ -1392,6 +1393,8 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
                                                  uint32_t color_count, RenderDepthInfo& depth,
                                                  vk::ImageAspectFlags& feedback_aspects,
                                                  std::span<PreparedBindings* const> stages) {
+	if (Weave::OffGpuThread()) [[unlikely]] // wolv-weave-b (2f-b): los objetivos, deuda del empalme
+		return AcquireRenderTargetsWeave(buffer, colors, color_count, depth, feedback_aspects, stages);
 	const CpuCost::Phase cpu_phase_("AcquireRenderTargets");
 	EXIT_IF(colors == nullptr || color_count > RENDER_COLOR_ATTACHMENTS_MAX);
 	feedback_aspects = {};
@@ -1571,6 +1574,132 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 	        state.height == std::numeric_limits<uint32_t>::max());
 	return state;
 }
+
+// ---- wolv-weave-b (2f-b) solo weave
+// wolv-weave-b (2f-b): AcquireRenderTargets en un worker del weave. El mismo texto con lo que toca la imagen compartida
+// cambiado: la busqueda sin crear (WeaveFindTarget apunta la deuda: FindRenderTarget/FindDepthTarget al empalmar), el
+// enlace del draw del worker (Image::Binding), la transicion apuntada (Image::Transit en un worker) y el HTile dado
+// por hecho solo si no hay nada que limpiar (si no, la parcela se desconfia). Sin diagnosticos (ImgTrace, HtileWatch).
+RenderState RenderExecutor::AcquireRenderTargetsWeave(CommandBuffer& buffer, RenderColorInfo* colors,
+                                                      uint32_t color_count, RenderDepthInfo& depth,
+                                                      vk::ImageAspectFlags&              feedback_aspects,
+                                                      std::span<PreparedBindings* const> stages) {
+	EXIT_IF(colors == nullptr || color_count > RENDER_COLOR_ATTACHMENTS_MAX);
+	feedback_aspects = {};
+	auto&       cache = m_context.GetTextureCache();
+	RenderState state {};
+	state.width                 = std::numeric_limits<uint32_t>::max();
+	state.height                = std::numeric_limits<uint32_t>::max();
+	state.num_layers            = std::numeric_limits<uint32_t>::max();
+	state.num_color_attachments = 0;
+	for (uint32_t i = 0; i < color_count; i++) {
+		auto& target = colors[i];
+		EXIT_IF(!target.image_id);
+		TextureCache::WeavePeek peek;
+		const auto              image_view = WeaveFindTarget(cache, target.image_id, target.desc, false, peek);
+		auto&                   image      = *peek.image;
+		if (peek.samples != target.desc.info.samples) Weave::Refuse("objetivo-muestras");
+		if (PresentRt::Get().enabled && target.guest_mip_level == 0) Weave::Refuse("present-rt");
+		const auto& view    = target.desc.view_info;
+		auto&       binding = image.Binding();
+		const auto  layout  = binding.is_bound ? vk::ImageLayout::eGeneral : vk::ImageLayout::eColorAttachmentOptimal;
+		binding.attachment_layout = layout;
+		binding.attachment_access =
+		    vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite;
+		image.Transit(layout, binding.attachment_access,
+		              ImageSubresourceRange {view.base_level, view.level_count, view.base_layer, view.layer_count},
+		              buffer.Recorder());
+		const auto extent = target.Extent();
+		state.width       = std::min(state.width, extent.width);
+		state.height      = std::min(state.height, extent.height);
+		state.width       = std::min(state.width, std::max(peek.extent.width >> view.base_level, 1u));
+		state.height      = std::min(state.height, std::max(peek.extent.height >> view.base_level, 1u));
+		state.num_layers  = std::min(state.num_layers, view.layer_count);
+		state.num_color_attachments = std::max(state.num_color_attachments, target.target_slot + 1);
+		auto& attachment            = state.color_attachments[target.target_slot];
+		attachment.image_view       = image_view;
+		attachment.image_layout     = layout;
+	}
+	if (depth.image_id) {
+		const auto& metadata = depth.desc.info.metadata;
+		uint64_t    meta_address = 0;
+		if (metadata.kind == ImageMetadataKind::Htile) {
+			// (Un borrado de profundidad o un HTile limpio cambian el estado HTile en orden: el hilo GPU.)
+			if (depth.depth_clear_enable) Weave::Refuse("htile-borrado");
+			bool exists = false;
+			if (cache.WeaveMetaCleared(metadata.range.address, depth.desc.view_info.base_layer, exists))
+				Weave::Refuse("htile-limpio");
+			if (!exists) Weave::Refuse("htile-nuevo");
+			meta_address = metadata.range.address;
+		}
+		TextureCache::WeavePeek peek;
+		const auto image_view = WeaveFindTarget(cache, depth.image_id, depth.desc, true, peek, meta_address,
+		                                        depth.desc.view_info.base_layer);
+		depth.depth_load_clear_enable = depth.depth_clear_enable;
+		auto& image                   = *peek.image;
+		if (peek.samples != depth.desc.info.samples) Weave::Refuse("objetivo-muestras");
+		const auto           draw_writes = depth.AttachmentWriteAspects();
+		vk::ImageAspectFlags sampled_aspects;
+		for (const auto* stage: stages) {
+			for (const auto& binding: stage->images) {
+				if (binding.image_id != depth.image_id ||
+				    binding.desc.type != TextureCache::BindingType::Texture) continue;
+				ImageViewInfo native_info;
+				if (!cache.WeaveViewInfo(depth.image_id, binding.image_view, native_info)) Weave::Refuse("vista-no-creada");
+				sampled_aspects |= native_info.aspect;
+				feedback_aspects |= DepthFeedbackAspects(draw_writes, depth.desc.view_info, native_info);
+			}
+		}
+		if (feedback_aspects && !m_context.GetGraphics().attachment_feedback_loop_enabled) {
+			Weave::Refuse("profundidad-bucle"); // (el aviso de una vez es del hilo GPU)
+		}
+		auto layout = depth_attachment_layout(depth);
+		if (sampled_aspects & ~DepthReadableAspects(layout)) {
+			layout = m_context.GetGraphics().attachment_feedback_loop_enabled
+			             ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
+			             : vk::ImageLayout::eGeneral;
+		}
+		const auto access = vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+		                    vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+		auto& binding             = image.Binding();
+		binding.attachment_layout = layout;
+		binding.attachment_access = access;
+		const auto& view          = depth.desc.view_info;
+		image.Transit(layout, access,
+		              ImageSubresourceRange {view.base_level, view.level_count, view.base_layer, view.layer_count},
+		              buffer.Recorder());
+		state.width               = std::min(state.width, depth.desc.info.extent.width);
+		state.height              = std::min(state.height, depth.desc.info.extent.height);
+		state.width  = std::min(state.width, std::max(peek.extent.width >> view.base_level, 1u));
+		state.height = std::min(state.height, std::max(peek.extent.height >> view.base_level, 1u));
+		state.num_layers          = std::min(state.num_layers, view.layer_count);
+		const auto aspects        = ImageViewOps::DepthAspectMask(depth.desc.view_info.format);
+		auto&      attachment     = state.depth_stencil_attachment;
+		attachment.image_view     = image_view;
+		attachment.image_layout   = layout;
+		attachment.clear_value[0] = std::bit_cast<uint32_t>(depth.depth_clear_value);
+		attachment.clear_value[1] = depth.stencil_clear_value;
+		attachment.has_depth      = static_cast<bool>(aspects & vk::ImageAspectFlagBits::eDepth);
+		attachment.depth_clear    = depth.depth_load_clear_enable;
+		attachment.has_stencil    = static_cast<bool>(aspects & vk::ImageAspectFlagBits::eStencil);
+		attachment.stencil_clear  = depth.stencil_clear_enable;
+	}
+	if (color_count == 0 && !depth.image_id) {
+		const auto& limits = buffer.GetGraphics().GetPhysicalDeviceProperties().limits;
+		state.width        = limits.maxFramebufferWidth;
+		state.height       = limits.maxFramebufferHeight;
+	}
+	if (state.num_layers == std::numeric_limits<uint32_t>::max()) {
+		state.num_layers = 1;
+	}
+	if (state.width == 0 || state.height == 0 || state.num_layers == 0 ||
+	    state.width == std::numeric_limits<uint32_t>::max() ||
+	    state.height == std::numeric_limits<uint32_t>::max()) {
+		Weave::Refuse("objetivo-vacio"); // (el hilo GPU sale con EXIT: que lo haga el)
+	}
+	return state;
+}
+// ---- fin (2f-b)
 
 static uint32_t DrawColorOutputMask(const HW::Context& ctx) {
 	const auto& sh_regs     = ctx.GetShaderRegisters();
@@ -2051,6 +2180,7 @@ bool DrawPrepPixelState(const HW::Context& ctx, const HW::Shader& sh_ctx,
 // of what a scene submits.
 static void LogDrawCensusLine(CommandBuffer& buffer, const char* kind, uint32_t count,
                               uint32_t instances, int vs_program, int ps_program, int ps_active) {
+	if (Weave::OffGpuThread()) [[unlikely]] return; // wolv-weave-b (2f-b): diagnostico (estaticas sin candado)
 	static const auto setting = [] {
 		struct Setting {
 			uint64_t first_frame = 0;
@@ -2690,8 +2820,8 @@ static void WatchStencilAfterDraw(RenderContext& context, const CommandBuffer& b
 		return value != nullptr ? std::string(value) : std::string();
 	}();
 	static const char* trigger = std::getenv("KYTY_WATCH_SHADER_TRIGGER");
-	if (hashes.empty() || trigger == nullptr || !state.depth_info.image_id) {
-		return;
+	if (hashes.empty() || trigger == nullptr || !state.depth_info.image_id || Weave::OffGpuThread()) {
+		return; // (wolv-weave-b 2f-b: diagnostico, no en un worker)
 	}
 	const auto ps = buffer.GetShaders().GetPs().ps_regs.data_addr;
 	if (ps == 0) {
@@ -3817,11 +3947,11 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		}
 		auto& cache = m_context.GetTextureCache();
 		for (uint32_t i = 0; draw_safe && i < state.color_count; i++) {
-			draw_safe = cache.GetImage(state.color_info[i].image_id).binding.attachment_layout ==
+			draw_safe = cache.GetImage(state.color_info[i].image_id).Binding().attachment_layout ==
 			            vk::ImageLayout::eColorAttachmentOptimal;
 		}
 		if (draw_safe && state.depth_info.image_id) {
-			const auto layout = cache.GetImage(state.depth_info.image_id).binding.attachment_layout;
+			const auto layout = cache.GetImage(state.depth_info.image_id).Binding().attachment_layout;
 			draw_safe = layout == vk::ImageLayout::eDepthStencilAttachmentOptimal ||
 			            layout == vk::ImageLayout::eDepthAttachmentOptimal ||
 			            layout == vk::ImageLayout::eStencilAttachmentOptimal ||
@@ -4259,6 +4389,21 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	}
 }
 
+// ---- wolv-weave-b (2f-b) solo weave
+// wolv-weave-b (2f-b): el mutex del renderizador en DrawIndex/DrawAuto. Un worker del weave no lo coge (uno propio del
+// hilo, sin nadie mas): dentro de un Weave::DrawScope esperaria al hilo GPU, que lo tiene durante sus draws y dentro de
+// ellos espera con Weave::Hold a que los workers salgan de sus draws (abrazo mortal), y ademas pondria en fila a los
+// workers. Lo que el worker toca va con sus propios candados (m_lock de las caches) o es suyo (executors, Recorder,
+// losa); lo del hilo GPU esta tras las puertas de 2e/2f.
+static Common::Mutex& WeaveRendererMutex(RenderContext& context) {
+	if (Weave::OffGpuThread()) [[unlikely]] {
+		thread_local Common::Mutex own;
+		return own;
+	}
+	return context.GetMutex();
+}
+// ---- fin (2f-b)
+
 void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
                                const DrawIndexArgs& args) {
 	KYTY_PROFILER_FUNCTION();
@@ -4280,7 +4425,7 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 	// The zone is the wait for the renderer mutex (another thread holding it).
 	Common::LockGuard lock = [&]() -> Common::LockGuard {
 		KYTY_PROFILER_BLOCK("Renderer mutex wait");
-		return Common::LockGuard(m_context.GetMutex());
+		return Common::LockGuard(WeaveRendererMutex(m_context));
 	}();
 	if (args.index_count == 0 || args.instance_count == 0) {
 		LogDrawCensusLine(buffer, "DrawIndex-empty", args.index_count, args.instance_count, -1, -1,
@@ -4435,7 +4580,7 @@ void RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 	// The zone is the wait for the renderer mutex (another thread holding it).
 	Common::LockGuard lock = [&]() -> Common::LockGuard {
 		KYTY_PROFILER_BLOCK("Renderer mutex wait");
-		return Common::LockGuard(m_context.GetMutex());
+		return Common::LockGuard(WeaveRendererMutex(m_context));
 	}();
 	if (args.gpu_args_address == 0 &&
 	    (args.vertex_count == 0 ||

@@ -76,6 +76,32 @@ public:
 		return names[static_cast<uint32_t>(miss)];
 	}
 	[[nodiscard]] ImageId FindImageNoCreate(const ImageDesc& desc, bool exact_format, WeaveImageMiss& miss);
+// ---- wolv-weave-b (2f-b) solo weave
+	// wolv-weave-b (2f-b): un worker del weave, bajo m_lock, sin escribir nada. `kind` 0 textura (FindTexture), 1
+	// objetivo de color (FindRenderTarget), 2 de profundidad (FindDepthTarget): la vista que daria si la imagen esta
+	// viva (id y generacion), cumple lo que la busqueda pide (si no, saldria con EXIT o crearia) y la vista existe; si
+	// no, nula con el motivo en `miss`. `samples` y `extent`: los del respaldo de la imagen.
+	struct WeavePeek {
+		Image*          image   = nullptr;
+		uint32_t        samples = 1;
+		vk::Extent3D    extent {};
+	};
+	[[nodiscard]] vk::ImageView WeavePeekView(ImageId id, const ImageDesc& desc, uint32_t kind, WeavePeek& peek,
+	                                          const char*& miss);
+	// wolv-weave-b (2f-b): el estado HTile de `address` (bajo m_lock): si hay entrada y si su capa esta limpia.
+	[[nodiscard]] bool WeaveMetaCleared(uint64_t address, uint32_t slice, bool& exists);
+	// wolv-weave-b (2f-b): la imagen por id; en un worker del weave, bajo m_lock (m_slot_images es un deque que el hilo
+	// GPU hace crecer bajo m_lock).
+	[[nodiscard]] Image* WeaveTryGetImage(ImageId id) {
+		if (Weave::OffGpuThread()) [[unlikely]] {
+			std::scoped_lock lock {m_lock};
+			return m_slot_images.try_get(id);
+		}
+		return m_slot_images.try_get(id);
+	}
+	// wolv-weave-b (2f-b): la descripcion de la vista `view` de la imagen `id` (bajo m_lock); false si no esta.
+	[[nodiscard]] bool WeaveViewInfo(ImageId id, vk::ImageView view, ImageViewInfo& info);
+// ---- fin (2f-b)
 	void                        UpdateImage(ImageId id);
 	[[nodiscard]] ImageId       FindImageFromRange(uint64_t address, uint64_t size,
 	                                               bool ensure_valid = true);
@@ -96,6 +122,11 @@ public:
 	// Null when the slot is free (diagnostics outside the renderer, KYTY_PRESENT_RT).
 	[[nodiscard]] Image*        TryGetImage(ImageId id) { return m_slot_images.try_get(id); }
 	[[nodiscard]] Image&        GetImage(ImageId id) {
+		// wolv-weave-b (2f-b): en un worker del weave, bajo m_lock (sin TouchImage: el uso lo paga el empalme).
+		if (Weave::OffGpuThread()) [[unlikely]] {
+			std::scoped_lock lock {m_lock};
+			return m_slot_images[id];
+		}
 		auto& image = m_slot_images[id];
 		// wolv-weave-b (2f): el uso (LRU) es del hilo GPU; el de un worker del weave lo debe el empalme (TouchSpeculated).
 		if (!Weave::OffGpuThread()) [[likely]] TouchImage(image);

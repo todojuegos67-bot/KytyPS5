@@ -6,6 +6,7 @@
 #include "common/slotVector.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
+#include "local/weave.h" // wolv-weave-b (2f-b)
 
 #include <mutex>
 #include <compare>
@@ -50,6 +51,16 @@ struct ImageBinding {
 	bool             shader_write  = false;
 };
 
+// ---- wolv-weave-b (2f-b) solo weave
+class Image;
+// wolv-weave-b (2f-b, weaveImageDebts.cpp): solo en un worker del weave (Weave::OffGpuThread()). Su enlace del draw
+// (no el de la imagen compartida), su transicion apuntada como deuda del empalme, y su nota de bindless como deuda.
+[[nodiscard]] ImageBinding& WeaveBindingOf(const Image& image);
+void WeaveNoteTransit(const Image& image, vk::ImageLayout layout, vk::AccessFlags2 access,
+                      const std::optional<ImageSubresourceRange>& range, bool guest_scope);
+void WeaveNoteBindless(const Image& image);
+// ---- fin (2f-b)
+
 class Image final {
 public:
 	Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& info);
@@ -57,6 +68,23 @@ public:
 	KYTY_CLASS_NO_COPY(Image);
 
 	[[nodiscard]] vk::ImageView FindView(const ImageViewInfo& view_info);
+// ---- wolv-weave-b (2f-b) solo weave
+	// wolv-weave-b (2f-b): la vista que FindView devolveria si ya existe (nula si la crearia o si tocaria niveles
+	// dispersos); no escribe nada. Un worker del weave la pide bajo el m_lock de la TextureCache.
+	[[nodiscard]] vk::ImageView FindViewNoCreate(const ImageViewInfo& view_info) const;
+	// wolv-weave-b (2f-b): el enlace del draw (is_bound, is_target...). En un worker del weave, el suyo (empieza vacio
+	// en cada parcela y lo vacia ResetBindings, como en el hilo GPU); sin el weave, `binding`.
+	[[nodiscard]] ImageBinding& Binding() {
+		if (Weave::OffGpuThread()) [[unlikely]]
+			return WeaveBindingOf(*this);
+		return binding;
+	}
+	[[nodiscard]] const ImageBinding& Binding() const {
+		if (Weave::OffGpuThread()) [[unlikely]]
+			return WeaveBindingOf(*this);
+		return binding;
+	}
+// ---- fin (2f-b)
 	using Barriers = std::vector<vk::ImageMemoryBarrier2>;
 	// KYTY_GUEST_STORAGE_REPEAT=1: a shader write that guest draws and dispatches repeat in the same
 	// layout and access gets no barrier between them, as nothing but the guest's own barriers
@@ -255,6 +283,11 @@ struct BindlessStateChanges {
 };
 inline BindlessStateChanges g_bindless_state_changes;
 inline void NoteBindlessStateChange(const Image& image) noexcept {
+	// wolv-weave-b (2f-b): en un worker, deuda del empalme (lo hace el hilo GPU, en orden).
+	if (Weave::OffGpuThread()) [[unlikely]] {
+		WeaveNoteBindless(image);
+		return;
+	}
 	if (image.bindless_pinned) {
 		g_bindless_state_generation.fetch_add(1, std::memory_order_relaxed);
 		std::scoped_lock lock {g_bindless_state_changes.mutex};

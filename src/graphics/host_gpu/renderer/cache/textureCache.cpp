@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/host_gpu/renderer/weaveImageDebts.h" // wolv-weave-b (2f-b)
 #include "local/weave.h"
 #include "common/loadCurtain.h"
 #include "graphics/host_gpu/renderer/cache/padIcons.h"
@@ -2544,10 +2545,62 @@ void TextureCache::PollWatchImageDumps() {
 	}
 }
 
+// ---- wolv-weave-b (2f-b) solo weave
+// Busquedas de un worker del weave, sin escribir nada (deudas en weaveImageDebts.cpp).
+vk::ImageView TextureCache::WeavePeekView(ImageId id, const ImageDesc& desc, uint32_t kind, WeavePeek& peek,
+                                          const char*& miss) {
+	std::scoped_lock lock {m_lock};
+	auto* image = m_slot_images.try_get(id);
+	if (image == nullptr) return miss = "imagen-ya-no-esta", nullptr;
+	if (Weave::ImageRetiring(id.index, id.generation)) return miss = "imagen-retirandose", nullptr;
+	const bool empty = image->info.data.Empty();
+	switch (kind) {
+		case 0: // FindTexture
+			if (desc.type != BindingType::Texture) return miss = "textura-escritura", nullptr;
+			if (!empty && (!image->registered || image->depth_id)) return miss = "textura-cambiada", nullptr;
+			if (image->sparse.sparse) return miss = "textura-dispersa", nullptr;
+			break;
+		case 1: // FindRenderTarget
+			if (desc.type != BindingType::RenderTarget) return miss = "objetivo-tipo", nullptr;
+			if ((!image->registered && !empty) || image->depth_id) return miss = "objetivo-cambiado", nullptr;
+			break;
+		case 2: // FindDepthTarget
+			if (desc.type != BindingType::DepthTarget) return miss = "objetivo-tipo", nullptr;
+			if (!image->registered || image->depth_id) return miss = "objetivo-cambiado", nullptr;
+			break;
+		default: return miss = "objetivo-tipo", nullptr;
+	}
+	const auto view = image->FindViewNoCreate(desc.view_info);
+	if (view == nullptr) return miss = "vista-no-creada", nullptr;
+	peek.image   = image;
+	peek.samples = image->backing.samples;
+	peek.extent  = image->backing.extent;
+	return view;
+}
+
+bool TextureCache::WeaveMetaCleared(uint64_t address, uint32_t slice, bool& exists) {
+	std::scoped_lock lock {m_lock};
+	const auto       found = m_surface_metas.find(address);
+	exists                 = found != m_surface_metas.end();
+	return exists && slice < 32 && (found->second.clear_mask & (1u << slice)) != 0;
+}
+
+bool TextureCache::WeaveViewInfo(ImageId id, vk::ImageView view, ImageViewInfo& info) {
+	std::scoped_lock lock {m_lock};
+	const auto* image = m_slot_images.try_get(id);
+	if (image == nullptr) return false;
+	const auto native = std::ranges::find(image->views, view, &CachedImageView::view);
+	if (native == image->views.end()) return false;
+	info = native->info;
+	return true;
+}
+// ---- fin (2f-b)
+
 vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
-	// wolv-weave-b (2f): ligar una textura toca la imagen (uso, refresco, subida, descarga): hilo GPU. El draw de un
-	// worker del weave se corta.
-	if (Weave::OffGpuThread()) [[unlikely]] Weave::Refuse("textura");
+	// wolv-weave-b (2f-b): ligar una textura toca la imagen (uso, refresco, subida, descarga): es deuda del empalme. Un
+	// worker del weave toma la vista que ya existe (sin crear, como FindImage) y apunta la deuda; si no la hay, su
+	// parcela se desconfia (Weave::Refused con el motivo).
+	if (Weave::OffGpuThread()) [[unlikely]] return WeaveFindTexture(*this, id, desc);
 	QueueShare::NoteImage(id.index, false); // KYTY_QUEUE_STATS, [queue-share]: sampled or read storage
 	std::scoped_lock lock {m_lock};
 	DumpTextureNote(id);

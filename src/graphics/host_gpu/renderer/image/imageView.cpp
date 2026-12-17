@@ -310,6 +310,38 @@ bool FormatsCompatible(vk::Format base, vk::Format view) noexcept {
 
 } // namespace ImageViewOps
 
+// ---- wolv-weave-b (2f-b) solo weave
+// wolv-weave-b (2f-b): FindView sin escribir nada (ni los niveles vistos, ni niveles dispersos, ni vistas nuevas): la
+// misma normalizacion y la misma busqueda en `views`. El empalme compara la vista con la que da FindView.
+vk::ImageView Image::FindViewNoCreate(const ImageViewInfo& view_info) const {
+	const auto reach = std::min<uint32_t>(view_info.base_level + (view_info.min_lod >> 8u), 0xfeu);
+	if (sparse.sparse && reach < std::min(sparse.bound_first, sparse.tail_first)) {
+		return nullptr; // (FindView daria memoria a esos niveles)
+	}
+	const auto& image      = backing;
+	auto        normalized = view_info;
+	const bool  is_storage = static_cast<bool>(normalized.usage & vk::ImageUsageFlagBits::eStorage);
+	const auto  image_aspect = FullAspectMask(image.format);
+	if (image_aspect & vk::ImageAspectFlagBits::eDepth &&
+	    ImageViewOps::IsFormatDepthCompatible(normalized.format)) {
+		normalized.format = image.format;
+		normalized.aspect = vk::ImageAspectFlagBits::eDepth;
+	}
+	if (image_aspect & vk::ImageAspectFlagBits::eStencil &&
+	    IsStencilViewFormat(normalized.format)) {
+		normalized.format = image.format;
+		normalized.aspect = vk::ImageAspectFlagBits::eStencil;
+	}
+	normalized.usage = is_storage ? vk::ImageUsageFlagBits::eStorage : vk::ImageUsageFlags {};
+	for (const auto& cached: views) {
+		if (cached.info == normalized) {
+			return cached.view;
+		}
+	}
+	return nullptr;
+}
+// ---- fin (2f-b)
+
 vk::ImageView Image::FindView(const ImageViewInfo& view_info) {
 	latest_view_level = static_cast<uint8_t>(std::min<uint32_t>(view_info.base_level, 0xfeu));
 	lowest_view_level = std::min(lowest_view_level, latest_view_level);

@@ -17,6 +17,14 @@ class MasterSemaphore;
 class DescriptorHeap {
 public:
 	DescriptorHeap(GraphicContext& graphics, MasterSemaphore& master_semaphore);
+// ---- wolv-weave-b (2f-b) solo weave
+	// wolv-weave-b (2f-b): el monton de una losa de un worker del weave (weave-draw.cpp): un solo pool, propio, sin
+	// reuso por tick (el tick del envio que lo usa se sabe al empalmar). Commit en su worker; WeaveSlabReset cuando la
+	// losa se vuelve a tomar (la GPU ya paso el tick con el que se devolvio).
+	struct WeaveSlab {};
+	DescriptorHeap(GraphicContext& graphics, MasterSemaphore& master_semaphore, WeaveSlab);
+	void WeaveSlabReset();
+// ---- fin (2f-b)
 	~DescriptorHeap();
 	KYTY_CLASS_NO_COPY(DescriptorHeap);
 
@@ -45,6 +53,9 @@ private:
 	void NoteUsed(Batch& batch, vk::DescriptorSet set, uint64_t tick);
 
 	[[nodiscard]] bool Allocate(vk::DescriptorSetLayout layout, Batch& batch);
+// ---- wolv-weave-b (2f-b) solo weave
+	[[nodiscard]] vk::DescriptorSet CommitWeaveSlab(vk::DescriptorSetLayout layout, uint32_t max_batch);
+// ---- fin (2f-b)
 	void               CreateDescriptorPool();
 
 	GraphicContext&                                     m_graphics;
@@ -52,6 +63,9 @@ private:
 	vk::DescriptorPool                                  m_current_pool = nullptr;
 	std::deque<std::pair<vk::DescriptorPool, uint64_t>> m_pending_pools;
 	std::unordered_map<vk::DescriptorSetLayout, Batch>  m_sets;
+// ---- wolv-weave-b (2f-b) solo weave
+	bool                                                m_weave_slab = false; // wolv-weave-b (2f-b)
+// ---- fin (2f-b)
 };
 
 } // namespace Libs::Graphics

@@ -1194,8 +1194,8 @@ bool StreamBuffer::NormalizeReservation(bool coherent, uint64_t atom, uint64_t& 
 
 std::pair<uint8_t*, uint64_t> StreamBuffer::Map(uint64_t size, uint64_t alignment,
                                                 bool allow_wait) {
-	// wolv-weave-b (2f): el anillo es del hilo GPU (en orden con sus envios): el draw de un worker del weave se corta.
-	if (Weave::OffGpuThread()) [[unlikely]] Weave::Refuse("subida-stream");
+	// wolv-weave-b (2f-b): el anillo es del hilo GPU (en orden con sus envios); un worker del weave sube a su losa.
+	if (Weave::OffGpuThread()) [[unlikely]] return WeaveSlabMap(size, alignment);
 	if (Mapped().empty()) {
 		return {nullptr, 0};
 	}
@@ -1240,7 +1240,30 @@ std::pair<uint8_t*, uint64_t> StreamBuffer::Map(uint64_t size, uint64_t alignmen
 	return {Mapped().data() + m_offset, m_offset};
 }
 
+// ---- wolv-weave-b (2f-b) solo weave
+// wolv-weave-b (2f-b): Map de la losa de un worker (sin esperas ni vuelta: lo que no cabe corta el draw).
+std::pair<uint8_t*, uint64_t> StreamBuffer::WeaveSlabMap(uint64_t size, uint64_t alignment) {
+	if (!m_weave_slab || Mapped().empty()) Weave::Refuse("subida-stream");
+	uint64_t   mapped_size = size;
+	const auto atom        = Graphics().physical_device_properties.limits.nonCoherentAtomSize;
+	uint64_t   aligned_offset = 0;
+	if (!NormalizeReservation(IsCoherent(), atom, mapped_size, alignment) || !AlignUp(m_offset, alignment, aligned_offset) ||
+	    mapped_size > Size() || aligned_offset > Size() - mapped_size) {
+		Weave::Refuse("anillo-lleno");
+	}
+	m_offset      = aligned_offset;
+	m_mapped_size = mapped_size;
+	return {Mapped().data() + m_offset, m_offset};
+}
+// ---- fin (2f-b)
+
 void StreamBuffer::Commit() {
+	if (m_weave_slab && Weave::OffGpuThread()) [[unlikely]] { // wolv-weave-b (2f-b): la losa de un worker
+		if (m_mapped_size != 0) Flush(m_offset, m_mapped_size);
+		m_offset += m_mapped_size;
+		m_mapped_size = 0;
+		return;
+	}
 	if (Usage() != MemoryUsage::Download && m_mapped_size != 0) {
 		Flush(m_offset, m_mapped_size);
 	}

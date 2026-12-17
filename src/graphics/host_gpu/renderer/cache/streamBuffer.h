@@ -166,6 +166,16 @@ public:
 	                                                bool allow_wait = true);
 	void                                        Commit();
 	[[nodiscard]] uint64_t Copy(const void* source, uint64_t size, uint64_t alignment = 0);
+// ---- wolv-weave-b (2f-b) solo weave
+	// wolv-weave-b (2f-b): el anillo de una losa de un worker del weave (weave-draw.cpp). Cada vez que la losa se toma
+	// (la GPU ya paso el tick con el que se devolvio) vuelve al principio; Map en su worker reserva seguido, sin dar la
+	// vuelta ni esperar (lleno: el draw se corta, "anillo-lleno"), y Commit solo vacia la cache y avanza.
+	void WeaveSlabBegin() noexcept {
+		m_weave_slab  = true;
+		m_offset      = 0;
+		m_mapped_size = 0;
+	}
+// ---- fin (2f-b)
 
 private:
 	friend struct StreamBufferTestAccess;
@@ -182,8 +192,15 @@ private:
 	                                                uint64_t requested_upper_bound, bool allow_wait,
 	                                                size_t& wait_cursor, uint64_t& wait_bound);
 
+// ---- wolv-weave-b (2f-b) solo weave
+	[[nodiscard]] std::pair<uint8_t*, uint64_t> WeaveSlabMap(uint64_t size, uint64_t alignment);
+
+// ---- fin (2f-b)
 	uint64_t              m_offset      = 0;
 	uint64_t              m_mapped_size = 0;
+// ---- wolv-weave-b (2f-b) solo weave
+	bool                  m_weave_slab  = false; // wolv-weave-b (2f-b)
+// ---- fin (2f-b)
 	std::vector<Watch>    m_current_watches;
 	size_t                m_current_watch_cursor = 0;
 	std::optional<size_t> m_invalidation_mark;

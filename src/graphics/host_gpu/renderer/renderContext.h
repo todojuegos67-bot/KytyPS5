@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/renderer/cache/samplerCache.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "local/weave-draw.h" // wolv-weave-b (2f-b): las losas de los workers
 #include "graphics/host_gpu/renderer/pipeline/bindlessTable.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -104,7 +105,12 @@ public:
 	};
 	CommandScheduler&   GetCommandScheduler() { return m_command_scheduler; }
 	PipelineCache&      GetPipelineCache() { return m_pipeline_cache; }
-	DescriptorHeap&     GetDescriptorHeap() { return m_descriptor_heap; }
+	DescriptorHeap&     GetDescriptorHeap() {
+		// wolv-weave-b (2f-b): un worker del weave, el monton de su losa (weave-draw.cpp).
+		if (Weave::OffGpuThread()) [[unlikely]]
+			return Weave::DrawBodies::SlabHeap();
+		return m_descriptor_heap;
+	}
 	SamplerCache&       GetSamplerCache() { return m_sampler_cache; }
 	BufferCache&        GetBufferCache() { return m_buffer_cache; }
 	TextureCache&       GetTextureCache() { return m_texture_cache; }

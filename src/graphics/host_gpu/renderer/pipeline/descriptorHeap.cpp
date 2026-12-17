@@ -43,9 +43,9 @@ DescriptorHeap::~DescriptorHeap() {
 
 vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout, uint32_t max_batch) {
 	KYTY_PROFILER_FUNCTION();
-	// wolv-weave-b (2f): el monton de conjuntos es del contexto (hilo GPU, sin candado, por CurrentTick): el draw de un
-	// worker del weave se corta (un monton por worker es del empalme, 2h).
-	if (Weave::OffGpuThread()) [[unlikely]] Weave::Refuse("conjunto-descriptores");
+	// wolv-weave-b (2f-b): el monton de conjuntos del contexto es del hilo GPU (sin candado, por CurrentTick); un worker
+	// del weave toma los conjuntos del monton de su losa (o su draw se corta).
+	if (Weave::OffGpuThread()) [[unlikely]] return CommitWeaveSlab(layout, max_batch);
 	EXIT_IF(layout == nullptr);
 	max_batch = std::clamp(max_batch, 1u, DescriptorSetBatch);
 
@@ -107,6 +107,47 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout, uint32_
 	}
 	return set;
 }
+
+// ---- wolv-weave-b (2f-b) solo weave
+// El monton de una losa de un worker del weave.
+namespace {
+// Una parcela (hasta KYTY_WEAVE_CALLS draws) con lotes de DescriptorSetBatch por disposicion: 1/16 del pool del hilo GPU.
+constexpr uint32_t   WeaveSlabSets      = 1024;
+constexpr std::array WeaveSlabPoolSizes = {
+    vk::DescriptorPoolSize {vk::DescriptorType::eStorageBuffer, 4096},
+    vk::DescriptorPoolSize {vk::DescriptorType::eUniformBuffer, 1024},
+    vk::DescriptorPoolSize {vk::DescriptorType::eSampledImage, 4096},
+    vk::DescriptorPoolSize {vk::DescriptorType::eStorageImage, 512},
+    vk::DescriptorPoolSize {vk::DescriptorType::eSampler, 512},
+};
+} // namespace
+
+DescriptorHeap::DescriptorHeap(GraphicContext& graphics, MasterSemaphore& master_semaphore, WeaveSlab)
+    : m_graphics(graphics), m_master_semaphore(master_semaphore), m_weave_slab(true) {
+	vk::DescriptorPoolCreateInfo create {};
+	create.maxSets       = WeaveSlabSets;
+	create.poolSizeCount = static_cast<uint32_t>(WeaveSlabPoolSizes.size());
+	create.pPoolSizes    = WeaveSlabPoolSizes.data();
+	EXIT_IF(m_graphics.device.createDescriptorPool(&create, nullptr, &m_current_pool) != vk::Result::eSuccess);
+}
+
+void DescriptorHeap::WeaveSlabReset() {
+	EXIT_IF(!m_weave_slab);
+	m_sets.clear();
+	EXIT_IF(m_graphics.device.resetDescriptorPool(m_current_pool, {}) != vk::Result::eSuccess);
+}
+
+vk::DescriptorSet DescriptorHeap::CommitWeaveSlab(vk::DescriptorSetLayout layout, uint32_t max_batch) {
+	if (!m_weave_slab) Weave::Refuse("conjunto-descriptores"); // (el monton del contexto: hilo GPU)
+	EXIT_IF(layout == nullptr);
+	auto& batch = m_sets[layout];
+	if (batch.size == 0) {
+		batch.allocation = std::min(batch.allocation, std::clamp(max_batch, 1u, DescriptorSetBatch));
+		if (!Allocate(layout, batch)) Weave::Refuse("conjuntos-llenos");
+	}
+	return batch.sets[--batch.size];
+}
+// ---- fin (2f-b)
 
 // Appends to the layout's ring (ticks never decrease: the head is the oldest).
 void DescriptorHeap::NoteUsed(Batch& batch, vk::DescriptorSet set, uint64_t tick) {

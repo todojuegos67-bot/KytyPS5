@@ -323,6 +323,12 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
                     std::optional<ImageSubresourceRange> range,
                     const CommandRecorder& command_buffer, std::source_location site) {
+	// wolv-weave-b (2f-b): un worker del weave no toca el estado de la imagen: la transicion es deuda del empalme (el hilo
+	// GPU la hace, en orden, antes de reproducir lo grabado; weave-debts.h dice por que da lo mismo).
+	if (Weave::OffGpuThread()) [[unlikely]] {
+		WeaveNoteTransit(*this, destination_layout, destination_access, range, t_bind_transit);
+		return;
+	}
 	// Every use of the image goes through here (layouts), also when no barrier is needed: the
 	// cache keeps a released image until the GPU has finished the last tick that used it.
 	tick_accessed_last = std::max(tick_accessed_last, m_scheduler.CurrentTick());

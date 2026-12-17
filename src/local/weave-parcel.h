@@ -21,6 +21,9 @@ class ChunkList;
 namespace Libs::Graphics {
 struct CommandProcessorState;
 }
+namespace Libs::Graphics {
+struct WeaveDebtList;
+} // namespace Libs::Graphics
 namespace Libs::Graphics::WeaveProgram {
 class ReadLog;
 }
@@ -230,6 +233,12 @@ struct Result {
 		int32_t  ring   = -1;
 		uint64_t offset = 0, used = 0;
 	} slab;
+	// wolv-weave-b (2f-b): lo que sus draws deben al hilo GPU en las imagenes (WeavePayImageDebts al empalmar, antes de
+	// reproducir `chunks`), y el tick del envio en el que se empalmo (lo pone el empalme; 0: no se empalmo). `slab.ring`
+	// es la losa de su worker (DrawBodies::SlabsPerWorker), devuelta con used_tick al liberar la parcela.
+	std::shared_ptr<Libs::Graphics::WeaveDebtList> debts;
+	uint64_t                                       used_tick = 0;
+	uint32_t                                       worker    = 0;
 };
 
 // A parcel's slot. Free, then the reader's (Filling) until published (Cut); a worker takes it (Taken) and finishes it

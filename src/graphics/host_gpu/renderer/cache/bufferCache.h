@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_BUFFERCACHE_H_
 
 #include "local/weave.h" // wolv-weave-b (2f)
+#include "local/weave-draw.h" // wolv-weave-b (2f-b): las losas de los workers
 #include "common/abi.h"
 #include "common/common.h"
 #include "common/lruCache.h"
@@ -181,7 +182,11 @@ public:
 	[[nodiscard]] StreamBuffer&                GetUtilityBuffer(MemoryUsage usage) noexcept {
 		switch (usage) {
 			case MemoryUsage::Upload: return m_staging_buffer;
-			case MemoryUsage::Stream: return m_stream_buffer;
+			case MemoryUsage::Stream:
+				// wolv-weave-b (2f-b): un worker del weave, el anillo de su losa (weave-draw.cpp).
+				if (Weave::OffGpuThread()) [[unlikely]]
+					return Weave::DrawBodies::SlabRing();
+				return m_stream_buffer;
 			case MemoryUsage::Download: return m_download_buffer;
 			case MemoryUsage::DeviceLocal: return m_device_buffer;
 		}

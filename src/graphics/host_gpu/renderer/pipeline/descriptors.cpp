@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
+#include "graphics/host_gpu/renderer/weaveImageDebts.h" // wolv-weave-b (2f-b)
 
 #include <optional>
 #include <chrono>
@@ -1370,24 +1371,30 @@ void RenderExecutor::BindImage(ImageId id, bool storage) {
 	if (image.info.data.Empty()) {
 		return;
 	}
-	if (image.binding.is_bound) {
-		image.binding.force_general |= image.binding.shader_write != storage;
+	if (image.Binding().is_bound) {
+		image.Binding().force_general |= image.Binding().shader_write != storage;
 	}
-	image.binding.is_bound = true;
-	image.binding.shader_write |= storage;
+	image.Binding().is_bound = true;
+	image.Binding().shader_write |= storage;
 	m_bound_images.push_back(id);
 }
 
 void RenderExecutor::BindRenderTarget(ImageId id) {
 	auto& image = m_context.GetTextureCache().GetImage(id);
-	if (!image.binding.is_target) {
+	if (!image.Binding().is_target) {
 		NoteBindlessStateChange(image);
 	}
-	image.binding.is_target = true;
+	image.Binding().is_target = true;
 	m_bound_images.push_back(id);
 }
 
 void RenderExecutor::ResetBindings() {
+	// wolv-weave-b (2f-b): el enlace del draw de un worker es suyo; las notas de bindless, deuda del empalme.
+	if (Weave::OffGpuThread()) [[unlikely]] {
+		WeaveResetBindings(m_bound_images);
+		m_bound_images.clear();
+		return;
+	}
 	for (const auto id: m_bound_images) {
 		if (auto* image = m_context.GetTextureCache().m_slot_images.try_get(id); image != nullptr) {
 			if (image->binding.is_target) {
@@ -5245,14 +5252,14 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 	auto& texture_cache = m_context.GetTextureCache();
 	// Acquire each view before a later overlapping descriptor can replace its image.
 	for (uint32_t i = 0; i < program.info.images.size(); i++) {
-		const auto old_image = texture_cache.m_slot_images.try_get(images[i].image_id);
+		const auto old_image = texture_cache.WeaveTryGetImage(images[i].image_id);
 		if (old_image == nullptr || (!old_image->registered && !old_image->info.data.Empty()) ||
-		    old_image->binding.needs_rebind) {
+		    old_image->Binding().needs_rebind) {
 			if (old_image != nullptr) {
-				if (old_image->binding.is_target) {
+				if (old_image->Binding().is_target) {
 					NoteBindlessStateChange(*old_image);
 				}
-				old_image->binding = {};
+				old_image->Binding() = {};
 			}
 			images[i] = ResolveStageTexture(program.info.images[i], snapshot.images[i]);
 			BindImage(images[i].image_id,
@@ -5578,14 +5585,14 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 	auto& cache = m_context.GetTextureCache();
 	for (auto& target: colors) {
 		EXIT_IF(!target.image_id);
-		const auto old_image = cache.m_slot_images.try_get(target.image_id);
+		const auto old_image = cache.WeaveTryGetImage(target.image_id);
 		if (old_image == nullptr || (!old_image->registered && !old_image->info.data.Empty()) ||
-		    old_image->binding.needs_rebind) {
+		    old_image->Binding().needs_rebind) {
 			if (old_image != nullptr) {
-				if (old_image->binding.is_target) {
+				if (old_image->Binding().is_target) {
 					NoteBindlessStateChange(*old_image);
 				}
-				old_image->binding = {};
+				old_image->Binding() = {};
 			}
 			target.desc.view_info.base_level = target.guest_mip_level;
 			target.desc.view_info.base_layer = target.guest_array_layer;
@@ -5928,9 +5935,9 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				}
 			}
 			for (const auto id: m_bound_images) {
-				const auto* image = m_context.GetTextureCache().m_slot_images.try_get(id);
+				const auto* image = m_context.GetTextureCache().WeaveTryGetImage(id);
 				if (image == nullptr ||
-				    (!image->binding.shader_write && !image->binding.is_target)) continue;
+				    (!image->Binding().shader_write && !image->Binding().is_target)) continue;
 				for (const auto written: {image->info.data, image->info.stencil,
 				                          image->info.metadata.range}) {
 					if (written.size != 0) {
@@ -6160,7 +6167,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		for (uint32_t i = 0; i < program.info.images.size(); i++) {
 			auto& image   = m_context.GetTextureCache().GetImage(descriptors.images[i].image_id);
 			auto& binding = descriptors.images[i];
-			if (ImageHistory::Enabled()) {
+			if (ImageHistory::Enabled() && !Weave::OffGpuThread()) { // wolv-weave-b (2f-b): diagnostico
 				ImageHistory::NoteBind(static_cast<VkImage>(image.backing.image),
 				                       m_context.GetCommandScheduler().CurrentTick(), program.shader_hash,
 				                       binding.desc.type == TextureCache::BindingType::Storage ? 'S' : 'D');
@@ -6175,8 +6182,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				                            vk::AccessFlagBits2::eShaderWrite
 				                      : vk::AccessFlagBits2::eShaderRead,
 				              range, vk_buffer);
-			} else if (image.binding.is_target) {
-				const auto layout = image.binding.attachment_layout;
+			} else if (image.Binding().is_target) {
+				const auto layout = image.Binding().attachment_layout;
 				EXIT_IF(layout == vk::ImageLayout::eUndefined);
 				if (image.info.IsDepth()) {
 					const auto host_view =
@@ -6188,12 +6195,12 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 					}
 				}
 				image.Transit(layout,
-				              image.binding.attachment_access | vk::AccessFlagBits2::eShaderRead |
-				                  (image.binding.shader_write ? vk::AccessFlagBits2::eShaderWrite
-				                                              : vk::AccessFlags2 {}),
+				              image.Binding().attachment_access | vk::AccessFlagBits2::eShaderRead |
+				                  (image.Binding().shader_write ? vk::AccessFlagBits2::eShaderWrite
+				                                                : vk::AccessFlags2 {}),
 				              {}, vk_buffer);
-			} else if (image.binding.force_general && !image.info.IsDepth()) {
-				const vk::AccessFlags2 storage_access = image.binding.shader_write
+			} else if (image.Binding().force_general && !image.info.IsDepth()) {
+				const vk::AccessFlags2 storage_access = image.Binding().shader_write
 				                                            ? vk::AccessFlagBits2::eShaderWrite
 				                                            : vk::AccessFlags2 {};
 				image.Transit(vk::ImageLayout::eGeneral,
@@ -6203,7 +6210,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
 				              range, vk_buffer);
 			} else if (!image.info.IsDepth() && Image::GeneralGuestEnabled() &&
-			           image.backing.subresource_states.empty() &&
+			           !Weave::KeepsOut("general-guest") && image.backing.subresource_states.empty() &&
 			           image.backing.state.layout == vk::ImageLayout::eGeneral) {
 				// KYTY_GENERAL_GUEST (image.cpp): an image the game also stores to stays general.
 				image.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead, range, vk_buffer);
@@ -6212,7 +6219,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				                                   : vk::ImageLayout::eShaderReadOnlyOptimal,
 				              vk::AccessFlagBits2::eShaderRead, range, vk_buffer);
 			}
-			binding.layout = image.backing.state.layout;
+			binding.layout = Weave::OffGpuThread() ? WeaveBoundLayout(image) : image.backing.state.layout;
 			if (binding.dynamic_class) {
 				// The null image of the other class (v429): never a target, empty data.
 				auto&      null_image = m_context.GetTextureCache().GetImage(binding.alt_image_id);
@@ -6221,7 +6228,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				                   ImageSubresourceRange {null_view.base_level, null_view.level_count,
 				                                          null_view.base_layer, null_view.layer_count},
 				                   vk_buffer);
-				binding.alt_layout = null_image.backing.state.layout;
+				binding.alt_layout =
+				    Weave::OffGpuThread() ? WeaveBoundLayout(null_image) : null_image.backing.state.layout;
 			}
 		}
 

@@ -134,14 +134,18 @@ grep -q -A2 'std::unique_lock weave_lock(m_dirty_ranges_mutex, std::defer_lock);
 # Weave::Active() (un test de un global a 0): cada linea anadida en los 5 ficheros del draw desde 419e12b5d (antes de
 # 2e), quitadas esas puertas y los comentarios, es el texto de antes salvo llaves (sim-estaticas/apagado.py): con las
 # puertas en false el codigo de cada sitio es el de la base. Distrust/TakeDistrust/t_distrust solo en el weave.
-check '\b(TakeDistrust|Distrust)\(|\bt_distrust\b' "$WEAVE"
+check '\b(TakeDistrust|Distrust)\(|\bt_distrust\b' "$WEAVE|^src/graphics/host_gpu/renderer/weaveImageDebts\.cpp:"
 D2E='src/graphics/host_gpu/renderer/renderDraw.cpp src/graphics/host_gpu/renderer/pipeline/descriptors.cpp src/graphics/host_gpu/renderer/cache/bufferCache.cpp src/graphics/host_gpu/renderer/cache/textureCache.cpp src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp'
 # (2f): las puertas de 2f (Refuse en la entrada de las busquedas, deudas del empalme, diagnosticos, oclusion, bufer de
 # fallos, anillo y conjuntos) en los mismos y en los demas ficheros que toca 2f, con el mismo apagado.py.
 D2F="$D2E src/graphics/guest_gpu/graphicsRun.cpp src/graphics/guest_gpu/command_processor/pm4Handlers.cpp src/graphics/host_gpu/renderer/occlusionQueries.cpp src/graphics/host_gpu/renderer/cache/faultManager.cpp src/graphics/host_gpu/renderer/cache/streamBuffer.cpp src/graphics/host_gpu/renderer/pipeline/descriptorHeap.cpp src/graphics/host_gpu/timeline.h src/graphics/host_gpu/renderer/cache/bufferCache.h src/graphics/host_gpu/renderer/cache/textureCache.h"
-python3 -I tools/weave-b/sim-estaticas/apagado.py . 419e12b5d $D2F || fail=1
+# (2f-b): deudas de imagen, enlace del draw del worker, losas (monton y anillo) y mutex del renderizador; mismo
+# apagado.py (con las equivalencias de 2f-b) y los ficheros nuevos que toca 2f-b.
+D2FB="src/graphics/host_gpu/renderer/cache/streamBuffer.h src/graphics/host_gpu/renderer/pipeline/descriptorHeap.h src/graphics/host_gpu/renderer/image/image.h src/graphics/host_gpu/renderer/image/image.cpp src/graphics/host_gpu/renderer/image/imageView.cpp src/graphics/host_gpu/renderer/render.h src/graphics/host_gpu/renderer/renderContext.h"
+python3 -I tools/weave-b/sim-estaticas/apagado.py . 419e12b5d $D2F $D2FB || fail=1
+python3 -I tools/weave-b/sim-deudas/llamadores.py . || fail=1
 # (2f): el cuerpo del worker solo en el weave; Refused/Refuse solo dentro de las puertas (apagado.py) o en el weave.
-check 'DrawBodies::|weave-draw\.h|weave-walk\.h|Weave::Walk::' "$WEAVE"
+check 'DrawBodies::|weave-draw\.h|weave-walk\.h|Weave::Walk::' "$WEAVE|^src/graphics/host_gpu/renderer/(cache/bufferCache|renderContext)\.h:[0-9]+:(#include \"local/weave-draw\.h\" // wolv-weave-b \(2f-b\)|\s+return Weave::DrawBodies::Slab(Heap|Ring)\(\);)"
 check '^[^/]*Weave::Refused\b' "$WEAVE"
 check '\bThreadWorker\(' "$WEAVE|^src/graphics/host_gpu/renderer/pipeline/(weaveProgramLookup\.h|pipelineCache\.cpp:[0-9]+:.*WeaveProgram::ThreadWorker\(\), lookup\);)"
 grep -q 'EXIT_IF(t_thread == Thread::None);' src/local/weave.cpp && echo "ok  Weave::Refuse sale si lo llama un hilo que no es del weave" || { echo "FALTA guarda en Refuse"; fail=1; }

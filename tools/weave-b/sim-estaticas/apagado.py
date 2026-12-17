@@ -8,9 +8,19 @@
 #   if (!Weave::OffGpuThread()) [[likely]] stmt;  -> stmt      if (!Weave::OffGpuThread()) {  -> {
 #   cond && !Weave::OffGpuThread()  /  cond || Weave::OffGpuThread()  -> cond      (y al reves)
 #   x.load(std::memory_order_acquire) / x.store(v, std::memory_order_release)  -> x / x = v   (x en ATOMIC)
+# (2f-b) Ademas:
+#   bloques entre "// ---- wolv-weave-b (2f-b) solo weave" y "// ---- fin (2f-b)" (funciones y miembros nuevos que solo
+#       llama el weave: apagado-identico.sh comprueba sus llamadores) -> fuera
+#   Weave::OffGpuThread() ? A : B  -> B
+#   x.Binding() / x->Binding()  -> x.binding / x->binding   (Image::Binding: sin el weave devuelve `binding`)
+#   WeaveTryGetImage -> m_slot_images.try_get      (sin el weave, la misma llamada)
+#   WeaveRendererMutex(m_context) -> m_context.GetMutex()   (sin el weave, el mismo mutex)
+#   #include de weave.h, weave-draw.h y weaveImageDebts.h
 # Uso: apagado.py <arbol> <base> fichero...
 import difflib, re, subprocess, sys
 W, BASE, files = sys.argv[1], sys.argv[2], sys.argv[3:]
+def strip_weave_blocks(s):
+    return re.sub(r'// ---- wolv-weave-b \(2f-b\) solo weave\n.*?// ---- fin \(2f-b\)\n', '', s, flags=re.S)
 def strip_comments(s):
     s = re.sub(r'/\*.*?\*/', '', s, flags=re.S)
     return '\n'.join(re.sub(r'//[^"\n]*$', '', l) for l in s.split('\n'))
@@ -64,6 +74,21 @@ def ungate(t):
                 j = skip_attr(t, k + 1)
                 if t[j] == '{': out.append('{'); i = j + 1; continue
                 i = j; continue  # if (!Weave::OffGpuThread()) stmt;  -> stmt
+        # (2f-b) Weave::OffGpuThread() ? A : B -> B
+        if t[i:i+5] == POS_OFF and i + 5 < len(t) and t[i+5] == '?':
+            j, d, q = i + 6, 0, 0
+            while True:
+                if t[j] in '([{': d += 1
+                elif t[j] in ')]}': d -= 1
+                elif t[j] == '?' and d == 0: q += 1
+                elif t[j] == ':' and d == 0:
+                    if q == 0: break
+                    q -= 1
+                j += 1
+            i = j + 1; continue
+        if t[i:i+3] == ['Binding', '(', ')'] and out and out[-1] in ('.', '>'): out.append('binding'); i += 3; continue
+        if t[i] == 'WeaveTryGetImage': out += ['m_slot_images', '.', 'try_get']; i += 1; continue
+        if t[i:i+4] == ['WeaveRendererMutex', '(', 'm_context', ')']: out += ['m_context', '.', 'GetMutex', '(', ')']; i += 4; continue
         # cond && !Weave::OffGpuThread() / !Weave::OffGpuThread() && cond / Weave::OffGpuThread() || cond
         if t[i:i+6] == G_OFF and i + 6 < len(t) and t[i+6] == '&&': i += 7; continue
         if t[i] == '&&' and t[i+1:i+7] == G_OFF: i += 7; continue
@@ -79,16 +104,18 @@ def ungate(t):
             out += ['=', t[i+3]]; i += 9; continue
         out.append(t[i]); i += 1
     return out
-INCLUDE = ['#', 'include', '"local/weave.h"']
+INCLUDES = [['#', 'include', '"local/weave.h"'], ['#', 'include', '"local/weave-draw.h"'],
+            ['#', 'include', '"graphics/host_gpu/renderer/weaveImageDebts.h"']]
 fail = 0
 for f in files:
     old = tokens(strip_comments(subprocess.run(['git', '-C', W, 'show', f'{BASE}:{f}'], capture_output=True, text=True, check=True).stdout))
-    new = ungate(tokens(strip_comments(open(f'{W}/{f}').read())))
+    new = ungate(tokens(strip_comments(strip_weave_blocks(open(f'{W}/{f}').read()))))
     bad = []
     for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
         if tag == 'equal': continue
         if tag == 'insert' and set(new[j1:j2]) <= {'{', '}'}: continue
-        if tag == 'insert' and new[j1:j2] == INCLUDE: continue
+        if tag == 'insert' and any(new[j1:j2] == x for x in INCLUDES): continue
+        if tag == 'insert' and len(new[j1:j2]) % 3 == 0 and all(new[j1+k:j1+k+3] in INCLUDES for k in range(0, j2 - j1, 3)): continue
         bad.append((tag, ' '.join(old[i1:i2])[:120], ' '.join(new[j1:j2])[:120]))
     gates = sum(1 for x in tokens(open(f'{W}/{f}').read()) if x in ('OffGpuThread', 'KeepsOut'))
     if bad:

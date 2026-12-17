@@ -14,7 +14,9 @@
 //
 // Lo que un draw del worker NO hace y debe el empalme (2h) por cada draw aceptado, en orden: CompleteDraw y
 // Occlusion::NoteGuestDraw (graphicsRun.cpp), el uso de buferes e imagenes (TouchBuffer/last_use_tick,
-// TouchSpeculated) y CpuCost::NoteProgram.
+// TouchSpeculated) y CpuCost::NoteProgram. (2f-b) Y, antes de reproducir lo grabado, Result::debts con
+// WeavePayImageDebts (weaveImageDebts.h: objetivos, texturas, transiciones y notas de bindless, en orden), y poner
+// Result::used_tick (CurrentTick del envio en el que empalma).
 //
 // Solo con KYTY_WEAVE (apagado-identico.sh): sin el weave nadie llama a nada de esto.
 
@@ -24,7 +26,9 @@
 
 namespace Libs::Graphics {
 class RenderContext;
-}
+class DescriptorHeap;
+class StreamBuffer;
+} // namespace Libs::Graphics
 
 namespace Weave {
 
@@ -41,6 +45,14 @@ void Destroy();
 void Make(uint32_t worker, Parcel& parcel);
 void Release(Parcel& parcel);
 void Fill(Bodies& bodies) noexcept;
+
+// wolv-weave-b (2f-b): cada parcela de un worker toma una losa entera (SlabsPerWorker por worker, de SlabBytes de
+// anillo): RenderContext::GetDescriptorHeap y BufferCache::GetUtilityBuffer(Stream) dan en un worker las de su losa
+// (si no hay, el draw se corta). La losa vuelve al liberar la parcela con Result::used_tick (el tick del envio en el
+// que la empalmo el hilo GPU; 0 si no se empalmo) y se reusa cuando la GPU ha pasado ese tick.
+inline constexpr uint32_t SlabsPerWorker = 8;
+[[nodiscard]] Libs::Graphics::DescriptorHeap& SlabHeap();
+[[nodiscard]] Libs::Graphics::StreamBuffer&   SlabRing();
 
 } // namespace DrawBodies
 } // namespace Weave

@@ -12,11 +12,16 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/pipeline/weaveProgramLookup.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+#include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
+#include "graphics/host_gpu/renderer/weaveImageDebts.h"
+#include "weave-debts.h"
 #include "vulkan-recording.h"
 #include "weave-executors.h"
 #include "weave-parcel.h"
 #include "weave-walk.h"
 
+#include <array>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -40,14 +45,35 @@ using Libs::Graphics::CommandProcessor;
 using Libs::Graphics::CommandScheduler;
 using Libs::Graphics::RenderContext;
 
-// Lo de un worker: hecho en el hilo GPU (Prepare), usado solo por su worker.
+// (2f-b) Una losa: el monton de conjuntos y el anillo de subida de una parcela.
+struct Slab {
+	std::unique_ptr<Libs::Graphics::DescriptorHeap> heap;
+	std::unique_ptr<Libs::Graphics::StreamBuffer>   ring;
+};
+
+// Lo de un worker: hecho en el hilo GPU (Prepare), usado solo por su worker (las losas las devuelve quien libera).
 struct Translator {
 	RenderContext*                               renderer = nullptr;
 	std::unique_ptr<WorkerExecutors>             executors;
 	std::unique_ptr<CommandScheduler::Recorder>  recorder;
 	std::unique_ptr<CommandProcessor>            processor;
+	std::array<Slab, SlabsPerWorker>             slabs;
+	Debts::Slabs<SlabsPerWorker>                 slab_state;
 };
 std::vector<std::unique_ptr<Translator>> g_translators;
+
+// La losa de la parcela que traduce el hilo (null: ninguna).
+thread_local Slab* t_slab = nullptr;
+class SlabScope {
+public:
+	explicit SlabScope(Slab* slab) noexcept { t_slab = slab; }
+	~SlabScope() {
+		t_slab = nullptr;
+		Libs::Graphics::WeaveBeginDebts(nullptr);
+	}
+	SlabScope(const SlabScope&)            = delete;
+	SlabScope& operator=(const SlabScope&) = delete;
+};
 
 // El productor pasivo del hilo del worker (su segmento recibe lo que el Recorder graba): uno por hilo, vive con el.
 thread_local std::unique_ptr<LocalVulkanRecording::PassiveProducerScope> t_producer;
@@ -101,6 +127,7 @@ struct WorkerOps {
 	}
 	uint32_t Draw(const uint32_t* p, uint64_t left, const char*& why) {
 		uint32_t taken = 0;
+		Libs::Graphics::WeaveNextDraw(); // (2f-b) su numero en las deudas
 		{
 			const DrawScope scope(worker);
 			taken = RunHandler(cp, p, left, total, why);
@@ -126,6 +153,15 @@ void Spoil(Result& result, const char* why) {
 	result.reason  = why;
 	result.chunks.reset();
 	result.made.clear();
+	if (result.debts != nullptr) result.debts->Clear();
+}
+
+// (2f-b) La losa de la parcela vuelve a su worker con el tick del envio que la uso (0: nada se envio).
+void GiveSlab(Result& result) noexcept {
+	if (result.slab.ring < 0 || result.worker >= g_translators.size()) return;
+	g_translators[result.worker]->slab_state.Give(static_cast<uint32_t>(result.slab.ring), result.used_tick);
+	result.slab.ring = -1;
+	result.used_tick = 0;
 }
 
 } // namespace
@@ -139,6 +175,12 @@ void Prepare(RenderContext& renderer, int interrupt_event_id) {
 		t->executors = std::make_unique<WorkerExecutors>(renderer);
 		t->recorder  = scheduler.CreateRecorder();
 		t->processor = std::make_unique<CommandProcessor>(renderer, interrupt_event_id);
+		for (auto& slab: t->slabs) {
+			slab.heap = std::make_unique<Libs::Graphics::DescriptorHeap>(
+			    renderer.GetGraphics(), scheduler.GetMasterSemaphore(), Libs::Graphics::DescriptorHeap::WeaveSlab {});
+			slab.ring = std::make_unique<Libs::Graphics::StreamBuffer>(
+			    renderer.GetGraphics(), scheduler, Libs::Graphics::MemoryUsage::Stream, SlabBytes);
+		}
 		g_translators.push_back(std::move(t));
 	}
 }
@@ -147,6 +189,9 @@ void Destroy() {
 	EXIT_IF(t_thread != Thread::None || Active());
 	for (auto& t: g_translators) {
 		t->renderer->GetCommandScheduler().DestroyRecorder(std::move(t->recorder));
+		// (2f-b) Sus losas, cuando la GPU ha pasado el ultimo tick que las uso (todas devueltas: Active() es false).
+		t->renderer->GetCommandScheduler().GetMasterSemaphore().Wait(
+		    t->renderer->GetCommandScheduler().GetMasterSemaphore().CurrentTick() - 1);
 	}
 	g_translators.clear();
 }
@@ -162,6 +207,10 @@ void Make(uint32_t worker, Parcel& parcel) {
 	result.chunks.reset();
 	result.reads.reset();
 	(void)TakeDistrust(); // (nada de una parcela anterior)
+	GiveSlab(result);     // (2f-b: una losa que nadie devolvio: no se empalmo)
+	result.worker = worker;
+	if (result.debts == nullptr) result.debts = std::make_shared<Libs::Graphics::WeaveDebtList>();
+	result.debts->Clear();
 
 	if (parcel.cp_state == nullptr || parcel.commands == nullptr || parcel.guest == nullptr ||
 	    parcel.first < parcel.guest || parcel.end < parcel.first ||
@@ -170,6 +219,19 @@ void Make(uint32_t worker, Parcel& parcel) {
 		return;
 	}
 	if (t_producer == nullptr) t_producer = std::make_unique<LocalVulkanRecording::PassiveProducerScope>();
+	// (2f-b) Una losa libre (la GPU paso el tick con el que volvio), sin esperar; si no, la parcela se desconfia.
+	auto&          master = t.renderer->GetCommandScheduler().GetMasterSemaphore();
+	const uint32_t taken  = t.slab_state.Take([&master](uint64_t tick) { return master.IsFree(tick); });
+	if (taken == Debts::Slabs<SlabsPerWorker>::None) {
+		Spoil(result, "losa-ocupada");
+		return;
+	}
+	result.slab.ring = static_cast<int32_t>(taken);
+	auto& slab       = t.slabs[taken];
+	slab.heap->WeaveSlabReset();
+	slab.ring->WeaveSlabBegin();
+	const SlabScope slab_scope(&slab);
+	Libs::Graphics::WeaveBeginDebts(result.debts.get());
 
 	auto& cp        = *t.processor;
 	auto& scheduler = t.renderer->GetCommandScheduler();
@@ -195,6 +257,7 @@ void Make(uint32_t worker, Parcel& parcel) {
 	} catch (const CommandScheduler::RecorderRefusal& refusal) {
 		if (why == nullptr) why = refusal.what != nullptr ? refusal.what : "grabacion";
 	}
+	result.slab.used = slab.ring->Size(); // (2f-b: la losa entera es de la parcela)
 	if (why == nullptr && !t.recorder->recorded.empty() && !t.recorder->recorded.back().chunks.failed) {
 		result.chunks = std::make_shared<LocalVulkanRecording::ChunkList>(std::move(t.recorder->recorded.back().chunks));
 		result.reads  = std::make_shared<Libs::Graphics::WeaveProgram::ReadLog>(std::move(programs.reads));
@@ -210,9 +273,21 @@ void Release(Parcel& parcel) {
 		parcel.result->chunks.reset();
 		parcel.result->reads.reset();
 		parcel.result->made.clear();
+		if (parcel.result->debts != nullptr) parcel.result->debts->Clear();
+		GiveSlab(*parcel.result); // (2f-b) con el tick del envio que la uso (0: no se empalmo)
 	}
 	parcel.commands.reset();
 	parcel.cp_state.reset();
+}
+
+Libs::Graphics::DescriptorHeap& SlabHeap() {
+	if (t_slab == nullptr) Refuse("conjunto-descriptores"); // (fuera de una parcela: nunca en el camino del worker)
+	return *t_slab->heap;
+}
+
+Libs::Graphics::StreamBuffer& SlabRing() {
+	if (t_slab == nullptr) Refuse("subida-stream");
+	return *t_slab->ring;
 }
 
 void Fill(Bodies& bodies) noexcept {

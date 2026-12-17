@@ -346,6 +346,14 @@ private:
 	                                               uint32_t color_count, RenderDepthInfo& depth,
 	                                               vk::ImageAspectFlags& feedback_aspects,
 	                                               std::span<PreparedBindings* const> stages = {});
+// ---- wolv-weave-b (2f-b) solo weave
+	// wolv-weave-b (2f-b): AcquireRenderTargets de un worker del weave: lo mismo sin tocar las imagenes; los objetivos
+	// son deudas del empalme (weaveImageDebts.h).
+	[[nodiscard]] RenderState AcquireRenderTargetsWeave(CommandBuffer& buffer, RenderColorInfo* colors,
+	                                                    uint32_t color_count, RenderDepthInfo& depth,
+	                                                    vk::ImageAspectFlags&              feedback_aspects,
+	                                                    std::span<PreparedBindings* const> stages);
+// ---- fin (2f-b)
 	[[nodiscard]] bool        ResolveColorTargets(CommandBuffer& buffer,
 	                                              uint32_t render_target_slice_offset);
 	void                      BindImage(ImageId id, bool storage);

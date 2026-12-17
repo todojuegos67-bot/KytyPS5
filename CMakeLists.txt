@@ -415,6 +415,7 @@ list(APPEND kyty_emulator_src
 	"${KYTY_SOURCE_DIR}/local/weave-walk.h"
 	"${KYTY_SOURCE_DIR}/local/weave-draw.h"
 	"${KYTY_SOURCE_DIR}/local/weave-draw.cpp"
+	"${KYTY_SOURCE_DIR}/local/weave-debts.h"
 	"${KYTY_SOURCE_DIR}/local/weave-wolv-shim.h"
 	"${KYTY_SOURCE_DIR}/local/spin-gate.h"
 	"${KYTY_SOURCE_DIR}/local/live-counters.h"
@@ -461,6 +462,7 @@ if(NOT MSVC)
 			graphics/host_gpu/renderer/rtSnap.cpp
 			graphics/host_gpu/renderer/indirectDispatch.cpp
 			graphics/host_gpu/renderer/wolverineHudless.cpp
+			graphics/host_gpu/renderer/weaveImageDebts.cpp
 			graphics/host_gpu/renderer/cache/bufferCache.cpp
 			graphics/host_gpu/renderer/cache/textureCache.cpp
 			graphics/host_gpu/renderer/cache/streamBuffer.cpp
