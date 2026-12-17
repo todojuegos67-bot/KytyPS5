@@ -121,7 +121,7 @@ inline void SampleMemory() {
 	            static_cast<double>(process.WorkingSetSize) / Gb, static_cast<double>(process.PrivateUsage) / Gb,
 	            static_cast<double>(NativeMemory::CommittedBytes()) / Gb,
 	            NativeMemory::Store().load(std::memory_order_relaxed) != nullptr ? " (mem-nativa)" : " (toda, sin mem-nativa)",
-	            static_cast<unsigned long long>(reads), reads > 0 ? " (SE PAGINO)" : "");
+	            static_cast<unsigned long long>(reads), reads > 0 ? " (archivos proyectados; la paginacion real es la linea [ram-pagefile])" : "");
 	// (12-17) Pagefile en uso: si no sube mientras hay lecturas, son archivos proyectados (no falta de RAM).
 	if (const double pf = PageFilePercent(); pf >= 0.0)
 		std::printf("[ram-pagefile] archivo de paginacion en uso %.1f %% (si no sube con lecturas: son archivos proyectados, no falta de RAM); fallos de pagina del emulador desde el inicio %lu (blandos+duros)\n",
