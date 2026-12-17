@@ -11,6 +11,8 @@ namespace Loader {
 struct Program;
 namespace DemonsSoulsCopy {
 void Install(Program* program);
+// (mallas-nativas, KYTY_MALLAS_NATIVAS=1) Ganchos de 0xaa06a0 / 0xaa1d10 del eboot (local/mallas-nativas.h).
+void InstallMallas(Program* program);
 void Clear();
 using PrepareWrite = bool (*)(uint64_t, uint64_t);
 // The game's move of more than 32 bytes that does not overlap its source is made again after an exception taken in it

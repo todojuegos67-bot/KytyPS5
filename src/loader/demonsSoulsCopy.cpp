@@ -8,6 +8,7 @@
 #include "live-counters.h"
 #include "loader/runtimeLinker.h"
 #include "local/iconos-botones.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2)
+#include "local/mallas-nativas.h"   // Traído de todojuegos67-bot/kytyps5 (GPL-2)
 
 #include <algorithm>
 #include <array>
@@ -118,6 +119,95 @@ void Install(Program* program) {
 	}
 	site = address;
 	std::printf("Demon's Souls copy: installed verified coherent memmove (libc.prx of %s)\n", body->build);
+#endif
+}
+
+// --- (mallas-nativas) Traído de todojuegos67-bot/kytyps5 (GPL-2): MALLA-NATIVA, solo alta/baja del bloque -------------
+// Ghidra 01.007.000: 0xaa06a0 construye la CMesh (bloques +0x298/+0x2a0, 14 CBuffer 0x800 dentro); 0xaa1d10 la destruye.
+// Las dos empiezan por 13 bytes sin RIP-relativo: se copian a un trampolin y la entrada salta al gancho, que llama al
+// original entero. Nada del juego cambia; solo se apunta el rango de la malla.
+namespace {
+constexpr uint64_t                MeshBuildOffset = 0xaa06a0, MeshFreeOffset = 0xaa1d10;
+constexpr size_t                  MeshMoved       = 13;
+constexpr std::array<uint8_t, 13> MeshBuildCode {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
+constexpr std::array<uint8_t, 13> MeshFreeCode {0x55, 0x48, 0x89, 0xe5, 0x53, 0x50, 0x48, 0x8b, 0xb7, 0x98, 0x02, 0x00, 0x00};
+using MeshBuildFunction = KYTY_SYSV_ABI uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+using MeshFreeFunction  = KYTY_SYSV_ABI void (*)(uint64_t);
+MeshBuildFunction g_mesh_build_original = nullptr;
+MeshFreeFunction  g_mesh_free_original  = nullptr;
+bool              g_mallas_installed    = false;
+
+uint64_t KYTY_SYSV_ABI MallaBuildHook(uint64_t mesh, uint64_t block, uint64_t indices, uint64_t a3, uint64_t a4, uint64_t a5) {
+	const uint64_t result = g_mesh_build_original(mesh, block, indices, a3, a4, a5);
+	::MallasNativas::OnBuild(mesh);
+	return result;
+}
+
+void KYTY_SYSV_ABI MallaFreeHook(uint64_t mesh) {
+	::MallasNativas::OnFree(mesh);
+	g_mesh_free_original(mesh);
+}
+
+bool PatchEntry(uint64_t address, const std::array<uint8_t, MeshMoved>& code, uint64_t hook, uint64_t trampoline) {
+	std::array<uint8_t, MeshMoved + 13> t {};
+	std::memcpy(t.data(), code.data(), MeshMoved);
+	const uint64_t resume = address + MeshMoved;
+	t[MeshMoved]          = 0x49;
+	t[MeshMoved + 1]      = 0xbb;
+	std::memcpy(t.data() + MeshMoved + 2, &resume, sizeof(resume));
+	t[MeshMoved + 10] = 0x41;
+	t[MeshMoved + 11] = 0xff;
+	t[MeshMoved + 12] = 0xe3;
+	std::memcpy(reinterpret_cast<void*>(trampoline), t.data(), t.size());
+	if (!Common::VirtualMemory::FlushInstructionCache(trampoline, t.size())) return false;
+	std::array<uint8_t, MeshMoved> e {0x49, 0xbb};
+	std::memcpy(e.data() + 2, &hook, sizeof(hook));
+	e[10] = 0x41;
+	e[11] = 0xff;
+	e[12] = 0xe3;
+	std::memcpy(reinterpret_cast<void*>(address), e.data(), e.size());
+	if (!Common::VirtualMemory::FlushInstructionCache(address, e.size())) {
+		std::memcpy(reinterpret_cast<void*>(address), code.data(), MeshMoved);
+		Common::VirtualMemory::FlushInstructionCache(address, MeshMoved);
+		return false;
+	}
+	return true;
+}
+} // namespace
+
+void InstallMallas(Program* program) {
+#if defined(__x86_64__) || defined(_M_X64)
+	if (g_mallas_installed || program == nullptr || program->file_name.filename() != "eboot.bin" ||
+	    !Libs::Graphics::DemonsSouls::IsSupportedGame())
+		return;
+	if (!::MallasNativas::On()) return; // (apagado: nada parcheado ni escrito en el log, como antes)
+	const auto refuse = [](const char* why) {
+		std::printf("[mallas-nativas] NO instalado: %s; mallas como siempre\n", why);
+		std::fflush(stdout);
+	};
+	const uint64_t base = program->base_vaddr;
+	if (program->mapped_size < MeshFreeOffset + 64 || base > UINT64_MAX - MeshFreeOffset - 64) return refuse("eboot demasiado corto");
+	const auto same = [&](uint64_t offset, const std::array<uint8_t, MeshMoved>& code) {
+		return Libs::Graphics::HostMemoryRangeIsReadable(base + offset, MeshMoved) &&
+		       std::memcmp(reinterpret_cast<const void*>(base + offset), code.data(), MeshMoved) == 0;
+	};
+	if (!same(MeshBuildOffset, MeshBuildCode)) return refuse("eboot+0xaa06a0 no es el de 01.007.000");
+	if (!same(MeshFreeOffset, MeshFreeCode)) return refuse("eboot+0xaa1d10 no es el de 01.007.000");
+	const uint64_t mem = Libs::LibKernel::Memory::AllocateRuntimeMemory(0, 0x1000, Common::VirtualMemory::Mode::ExecuteReadWrite,
+	                                                                    "demons_souls_mallas_nativas");
+	if (mem == 0) return refuse("sin memoria para los trampolines");
+	g_mesh_build_original = reinterpret_cast<MeshBuildFunction>(mem);
+	g_mesh_free_original  = reinterpret_cast<MeshFreeFunction>(mem + 0x80);
+	if (!PatchEntry(base + MeshFreeOffset, MeshFreeCode, reinterpret_cast<uint64_t>(&MallaFreeHook), mem + 0x80))
+		return refuse("no se pudo parchear eboot+0xaa1d10");
+	if (!PatchEntry(base + MeshBuildOffset, MeshBuildCode, reinterpret_cast<uint64_t>(&MallaBuildHook), mem))
+		return refuse("no se pudo parchear eboot+0xaa06a0 (0xaa1d10 enganchado: no hace nada)");
+	g_mallas_installed = true;
+	std::printf("[mallas-nativas] ganchos puestos (0xaa06a0 alta, 0xaa1d10 baja): cada malla, un solo buffer de la cache del "
+	            "emulador sobre la malla entera (el mismo para lector y workers del weave); linea [mallas-nativas] cada 5 s\n");
+	std::fflush(stdout);
+#else
+	(void)program;
 #endif
 }
 
