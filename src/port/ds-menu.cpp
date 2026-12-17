@@ -9344,11 +9344,6 @@ void Draw(float width, float height) {
 	const float graph_h = std::round(90 * S);
 	const float x0 = std::floor((width - W) * 0.5f), y0 = std::round(10 * S);
 	auto*       dl = ImGui::GetForegroundDrawList();
-	// (17/12, el usuario: "mira las letras", "esto esta hecho para gente") fondo oscuro detras: se lee sobre cualquier imagen.
-	{
-		const float h_all = pad + title_h + row_h * static_cast<float>(rows.size()) + (fps.empty() ? 0.0f : fps_h) + pad + graph_h + pad;
-		dl->AddRectFilled({x0 - pad, y0}, {x0 + W + pad, y0 + h_all}, IM_COL32(0, 0, 0, 170), std::round(8 * S));
-	}
 	const char* title = "DEMON'S SOULS REMAKE";
 	const float tw = f->CalcTextSizeA(title_px, FLT_MAX, 0, title).x;
 	dl->AddText(f, title_px, {std::floor(x0 + (W - tw) * 0.5f), y0 + pad}, kWhite, title);
@@ -9356,7 +9351,7 @@ void Draw(float width, float height) {
 	const ImVec4 clip {x0, y0, x0 + W, y0 + 4000};
 	for (const auto& r: rows) {
 		if (!r.name.empty()) {
-			dl->AddText(f, row_px, {x0 + pad, y}, IM_COL32(230, 230, 230, 255), I18n::T(r.name.c_str()), nullptr, 0, &clip); // (17/12) nombres en blanco
+			dl->AddText(f, row_px, {x0 + pad, y}, kName, I18n::T(r.name.c_str()), nullptr, 0, &clip);
 			dl->AddText(f, row_px, {x0 + pad + name_w, y}, r.color, r.value.c_str(), nullptr, 0, &clip);
 		} else dl->AddText(f, row_px, {x0 + pad, y}, r.color, r.value.c_str(), nullptr, 0, &clip);
 		y += row_h;
