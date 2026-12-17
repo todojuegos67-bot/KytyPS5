@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cinttypes> // ([fg-swapchain]: PRIx64)
 #include <cstring>
 #include <mutex> // (fork: NoteRealUpscaler)
 #include <optional>
@@ -3737,6 +3738,146 @@ uint64_t GeneratedPresents() {
 #else
 	return 0;
 #endif
+}
+
+// (fork-weave-fgfix3) [fg-swapchain] -------------------------------------------------------------------------------
+namespace {
+std::mutex            g_sc_mutex;
+VkSwapchainKHR        g_sc_made      = VK_NULL_HANDLE; // the swapchain the presenter made last (ours or FFX's)
+VkSwapchainKHR        g_sc_real      = VK_NULL_HANDLE; // FFX's driver swapchain behind it (kytyFfxGetRealSwapchainVK)
+uint32_t              g_sc_made_n    = 0;              // swapchains made so far
+std::atomic<uint64_t> g_sc_presents {0}, g_sc_other {0}, g_sc_failed {0}, g_sc_suboptimal {0};
+std::atomic<uint64_t> g_sc_last_handle {0};
+std::atomic<int>      g_sc_last_error {0};
+
+// Who answers vkCreateSwapchainKHR / vkQueuePresentKHR for the presenter: the Vulkan loader itself, or Streamline's
+// interposer in front of it (its DLSS-G makes the generated frames inside its vkQueuePresentKHR).
+const char* SwapchainHook(vk::Device device, const char* name, void* used) {
+#if defined(_WIN32) && (defined(KYTY_FRAMEGEN_STREAMLINE) || defined(KYTY_FRAMEGEN_FSR))
+	HMODULE loader = GetModuleHandleW(L"vulkan-1.dll");
+	auto*   get    = loader != nullptr ? reinterpret_cast<PFN_vkGetDeviceProcAddr>(
+                                        reinterpret_cast<void*>(GetProcAddress(loader, "vkGetDeviceProcAddr")))
+	                                   : nullptr;
+	if (get == nullptr || device == nullptr) return "?";
+	void* direct = reinterpret_cast<void*>(get(static_cast<VkDevice>(device), name));
+	if (used == direct) return "cargador de Vulkan (sin Streamline)";
+	HMODULE owner = nullptr;
+	if (used != nullptr && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+	                                          static_cast<LPCWSTR>(used), &owner) != 0) {
+		static char text[MAX_PATH];
+		char        path[MAX_PATH] {};
+		GetModuleFileNameA(owner, path, MAX_PATH);
+		const char* base = std::strrchr(path, '\\');
+		std::snprintf(text, sizeof(text), "%s", base != nullptr ? base + 1 : path);
+		return text;
+	}
+	return "otro (no el cargador)";
+#else
+	(void)device, (void)name, (void)used;
+	return "cargador de Vulkan";
+#endif
+}
+
+VkSwapchainKHR FfxRealSwapchain(VkSwapchainKHR handle) {
+#if defined(_WIN32) && defined(KYTY_FRAMEGEN_FSR)
+	if (handle == VK_NULL_HANDLE || !OwnsSwapchain()) return VK_NULL_HANDLE;
+	HMODULE module = GetModuleHandleA("amd_fidelityfx_vk.dll");
+	using Fn       = VkSwapchainKHR (*)(VkSwapchainKHR);
+	auto* get = module != nullptr ? reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(module, "kytyFfxGetRealSwapchainVK")))
+	                              : nullptr;
+	return get != nullptr ? get(handle) : VK_NULL_HANDLE;
+#else
+	(void)handle;
+	return VK_NULL_HANDLE;
+#endif
+}
+} // namespace
+
+void SwapchainLog(vk::Device device, const char* event, vk::SwapchainKHR handle, const vk::SwapchainCreateInfoKHR* info) {
+	const auto     raw  = static_cast<VkSwapchainKHR>(handle);
+	const bool     ffx  = OwnsSwapchain();
+	const bool     made = std::strcmp(event, "creado") == 0;
+	VkSwapchainKHR real = made && ffx ? FfxRealSwapchain(raw) : VK_NULL_HANDLE;
+	{
+		std::lock_guard lock(g_sc_mutex);
+		if (made) {
+			g_sc_made = raw;
+			g_sc_real = real;
+			++g_sc_made_n;
+		} else if (g_sc_made == raw) {
+			g_sc_made = VK_NULL_HANDLE;
+			g_sc_real = VK_NULL_HANDLE;
+		}
+	}
+	const char* maker = ffx ? "FFX (ffxCreateContext FGSWAPCHAIN_VK, por el cargador de Vulkan, sin Streamline)"
+	                        : SwapchainHook(device, "vkCreateSwapchainKHR",
+	                                        reinterpret_cast<void*>(VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateSwapchainKHR));
+	const char* presenter = ffx ? "FFX pOutQueuePresentKHR -> su hilo -> vkQueuePresentKHR del cargador"
+	                            : SwapchainHook(device, "vkQueuePresentKHR",
+	                                            reinterpret_cast<void*>(VULKAN_HPP_DEFAULT_DISPATCHER.vkQueuePresentKHR));
+	if (made && info != nullptr) {
+		std::printf("[fg-swapchain] creado n.%u por el presentador: handle 0x%" PRIx64 " %ux%u, modo %s, superficie 0x%" PRIx64
+		            ", viejo 0x%" PRIx64 " | envuelto: %s | lo crea: %s | presenta: %s\n",
+		            g_sc_made_n, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(raw)), info->imageExtent.width,
+		            info->imageExtent.height, vk::to_string(info->presentMode).c_str(),
+		            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(static_cast<VkSurfaceKHR>(info->surface))),
+		            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(static_cast<VkSwapchainKHR>(info->oldSwapchain))),
+		            ffx ? "FFX (FSR 3 FG)" : (Enabled() && !UsesFsr() ? "Streamline (DLSS-G)" : "no"), maker, presenter);
+		if (ffx) {
+			std::printf("[fg-swapchain]   swapchain real del driver detras de FFX: 0x%" PRIx64 "%s\n",
+			            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(real)),
+			            real == VK_NULL_HANDLE ? " (esta DLL no lo dice: no es la parcheada)" : "");
+		}
+		if (!ffx && Enabled() && !UsesFsr() && std::strstr(presenter, "sin Streamline") != nullptr) {
+			std::printf("[fg-swapchain]   AVISO: DLSS-G pedido pero vkQueuePresentKHR no pasa por Streamline: no puede generar\n");
+		}
+	} else {
+		std::printf("[fg-swapchain] %s: handle 0x%" PRIx64 " (%s)\n", event, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(raw)),
+		            ffx ? "FFX" : "nuestro");
+	}
+	std::fflush(stdout);
+}
+
+void NotePresent(vk::SwapchainKHR handle, vk::Result result) {
+	const auto raw = reinterpret_cast<uintptr_t>(static_cast<VkSwapchainKHR>(handle));
+	g_sc_presents.fetch_add(1, std::memory_order_relaxed);
+	g_sc_last_handle.store(raw, std::memory_order_relaxed);
+	if (result == vk::Result::eSuboptimalKHR) g_sc_suboptimal.fetch_add(1, std::memory_order_relaxed);
+	else if (result != vk::Result::eSuccess) {
+		g_sc_failed.fetch_add(1, std::memory_order_relaxed);
+		g_sc_last_error.store(static_cast<int>(result), std::memory_order_relaxed);
+	}
+	VkSwapchainKHR made = VK_NULL_HANDLE, real = VK_NULL_HANDLE;
+	{
+		std::lock_guard lock(g_sc_mutex);
+		made = g_sc_made;
+		real = g_sc_real;
+	}
+	if (static_cast<VkSwapchainKHR>(handle) != made) g_sc_other.fetch_add(1, std::memory_order_relaxed);
+
+	using Clock = std::chrono::steady_clock;
+	static Clock::time_point start {};
+	const auto               now = Clock::now();
+	if (start == Clock::time_point {}) start = now;
+	const double secs = std::chrono::duration<double>(now - start).count();
+	if (secs < 5.0) return;
+	start                   = now;
+	const uint64_t presents = g_sc_presents.exchange(0), other = g_sc_other.exchange(0);
+	const uint64_t failed = g_sc_failed.exchange(0), suboptimal = g_sc_suboptimal.exchange(0);
+	// (FFX: the driver swapchain asked again, to see it is still the one made with ours.)
+	const VkSwapchainKHR real_now = FfxRealSwapchain(static_cast<VkSwapchainKHR>(handle));
+	std::printf("[fg-swapchain] %.1f s: %llu presentaciones nuestras al handle 0x%" PRIx64 " (%s); creado ultimo 0x%" PRIx64
+	            "%s; real del driver 0x%" PRIx64 "%s; fallidas %llu%s, suboptimas %llu%s\n",
+	            secs, static_cast<unsigned long long>(presents), static_cast<uint64_t>(raw),
+	            OwnsSwapchain() ? "FFX" : (Enabled() && !UsesFsr() ? "Streamline" : "nuestro"),
+	            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(made)),
+	            other > 0 ? " | AVISO: presentamos a otro handle" : " (el mismo)",
+	            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(real_now)),
+	            OwnsSwapchain() && real_now != real ? " | AVISO: FFX cambio de swapchain real" : "",
+	            static_cast<unsigned long long>(failed),
+	            failed > 0 ? (" (ultimo error " + vk::to_string(static_cast<vk::Result>(g_sc_last_error.load())) + ")").c_str() : "",
+	            static_cast<unsigned long long>(suboptimal), suboptimal > 0 ? " (FFX/driver: swapchain a rehacer)" : "");
+	std::fflush(stdout);
 }
 
 vk::Result QueuePresent(vk::Queue queue, const vk::PresentInfoKHR& present) {
