@@ -3901,11 +3901,18 @@ bool RenderExecutor::NativeXprTry(CommandBuffer& buffer, bool clean, std::span<c
 		cache.state_key       = NativeXprStateKey(buffer);
 		cache.state_key_valid = true;
 	}
+	// KYTY_DECAL_TABLA (decal-tabla.h, apagado por defecto): una calcomania nunca por registro nativo.
+	const bool decal_only_table = DecalTabla::On() && DecalTabla::DecalLike(buffer.GetRegisters());
 	if (kyty_local_table_xpr_mode.load(std::memory_order_relaxed) != 0) {
 		const auto table = TableTry(buffer, commands, index_base, index_bytes, index_type, direct);
+		if (decal_only_table) DecalTabla::Note(table == TableResult::Drawn);
 		if (table == TableResult::Drawn) return true;
 		if (table == TableResult::Store) return LiveCounters::Add(LiveCounters::TableStores), false;
 		if (table == TableResult::Deferred) return false;
+	}
+	if (decal_only_table) {
+		if (kyty_local_table_xpr_mode.load(std::memory_order_relaxed) == 0) DecalTabla::Note(false);
+		return false;
 	}
 	// A speculative translation draws only the table way (speculation-state.h), as does a draw of vertices.
 	if (Spec::Current() != nullptr) return Spec::Refuse("native record"), false;
