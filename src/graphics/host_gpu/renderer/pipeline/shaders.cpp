@@ -1131,6 +1131,10 @@ void CreatePipelineInternal(
 	if (PixelWave64Required(graphics)) {
 		frag_subgroup_size.requiredSubgroupSize = 64;
 		frag_shader_stage_info.pNext            = &frag_subgroup_size;
+	} else if (graphics.p7_fragment_required != 0) {
+		// (p7 C4, traido de todojuegos67-bot/kytyps5: AMD 64, Intel 32; never on NVIDIA. VulkanInitSubgroupSizeControl.)
+		frag_subgroup_size.requiredSubgroupSize = graphics.p7_fragment_required;
+		frag_shader_stage_info.pNext            = &frag_subgroup_size;
 	}
 
 	vk::PipelineShaderStageCreateInfo tess_control_shader_stage_info {};
@@ -1618,6 +1622,11 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	const auto subgroup  = wave_size == 64u && input_info.host_subgroup_size == 32u ? 32u : wave_size;
 	if (graphics.compute_subgroup_size_control_enabled &&
 	    subgroup >= graphics.min_subgroup_size && subgroup <= graphics.max_subgroup_size) {
+		comp_subgroup_size.requiredSubgroupSize = subgroup;
+		comp_shader_stage_info.pNext            = &comp_subgroup_size;
+	} else if (graphics.p7_compute_required != 0 && subgroup == graphics.p7_compute_required) {
+		// (p7 C3, traido de todojuegos67-bot/kytyps5: Intel's 8/16-lane subgroups; the 32 the wave64 emulation is written
+		// for. Before, the driver chose. Never on NVIDIA. VulkanInitSubgroupSizeControl.)
 		comp_subgroup_size.requiredSubgroupSize = subgroup;
 		comp_shader_stage_info.pNext            = &comp_subgroup_size;
 	}

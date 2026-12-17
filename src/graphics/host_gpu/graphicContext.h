@@ -43,6 +43,10 @@ struct GraphicContext {
 	bool                               compute_subgroup_size_control_enabled = false;
 	// A pipeline may require 64-lane subgroups of its pixel shader (KYTY_PS_WAVE64).
 	bool                               fragment_wave64_requirable            = false;
+	// (p7 C3/C4; traido de todojuegos67-bot/kytyps5, GPL-2) Subgroup sizes every translated compute program / pixel shader
+	// requires on AMD and Intel (0: as before, always on NVIDIA). VulkanInitSubgroupSizeControl decides them.
+	uint32_t                           p7_compute_required                   = 0;
+	uint32_t                           p7_fragment_required                  = 0;
 	// With subgroup size control: wave64 compute programs run on 64-lane subgroups (else emulated on 32-lane ones, two
 	// guest lanes an invocation). VulkanInitSubgroupSizeControl decides it (KYTY_COMPUTE_WAVE64).
 	bool                               compute_wave64_native                 = false;

@@ -911,6 +911,40 @@ static void VulkanInitSubgroupSizeControl(vk::PhysicalDevice physical_device,
 	    features13.subgroupSizeControl == VK_TRUE &&
 	    (graphics.required_subgroup_size_stages & vk::ShaderStageFlagBits::eFragment) &&
 	    subgroup_size_control.minSubgroupSize <= 64 && subgroup_size_control.maxSubgroupSize >= 64;
+	// (p7 C3/C4; traido de todojuegos67-bot/kytyps5, GPL-2: the flicker AMD (RDNA4: RX 9070) and Intel Arc users saw and
+	// NVIDIA users did not.) Decided once here; applied when pipelines are created (shaders.cpp). Never on NVIDIA.
+	//   C3 compute: where a pipeline cannot require 64 lanes but the GPU may pick fewer than 32 (Intel: 8/16/32), every
+	//      translated compute program requires 32, what its wave64 emulation is written for. KYTY_P7_C3=0 off.
+	//   C4 pixel shaders: AMD (32-64 lanes) 64, what a wave64 pixel shader's translation assumes (lane 63, 64-bit
+	//      ballots: the mosaics of issue #24); Intel (8-32) 32. Only where the sizes vary and a pipeline can require a
+	//      fragment size. KYTY_P7_C4=0 off. KYTY_P7=0 both off, KYTY_P7=1 both on any GPU.
+	{
+		const auto env_level = [](const char* name, int fallback) {
+			const char* v = std::getenv(name);
+			return v == nullptr || v[0] == '\0' ? fallback : (v[0] == '0' ? 0 : 1);
+		};
+		const uint32_t vendor     = properties2.properties.vendorID;
+		const bool     not_nvidia = vendor != 0x10deu;
+		const char*    mode       = std::getenv("KYTY_P7");
+		const int      base       = mode != nullptr && mode[0] == '0' ? 0 : mode != nullptr && mode[0] == '1' ? 2 : 1;
+		const int      c3         = env_level("KYTY_P7_C3", base == 0 ? 0 : 1);
+		const int      c4         = env_level("KYTY_P7_C4", base == 0 ? 0 : (base == 2 || not_nvidia) ? 1 : 0);
+		const uint32_t low        = subgroup_size_control.minSubgroupSize;
+		const uint32_t high       = subgroup_size_control.maxSubgroupSize;
+		const auto     stages     = static_cast<vk::ShaderStageFlags::MaskType>(subgroup_size_control.requiredSubgroupSizeStages);
+		const bool     control    = features13.subgroupSizeControl == VK_TRUE;
+		const bool     compute_ok = control && (stages & static_cast<vk::ShaderStageFlags::MaskType>(vk::ShaderStageFlagBits::eCompute)) != 0;
+		const bool     frag_ok    = control && (stages & static_cast<vk::ShaderStageFlags::MaskType>(vk::ShaderStageFlagBits::eFragment)) != 0;
+		graphics.p7_compute_required  = 0;
+		graphics.p7_fragment_required = 0;
+		if (c3 != 0 && compute_ok && !(low <= 64u && high >= 64u) && low != 0 && low < 32u && high >= 32u)
+			graphics.p7_compute_required = 32;
+		if (c4 != 0 && frag_ok && low != high)
+			graphics.p7_fragment_required = low <= 64u && high >= 64u ? 64u : (low <= 32u && high >= 32u ? 32u : 0u);
+		std::printf("[p7] GPU 0x%04x: subgrupos %u-%u, etapas 0x%x; compute exige %u, pixel shaders exigen %u (0 = como antes)\n",
+		            vendor, low, high, static_cast<uint32_t>(stages), graphics.p7_compute_required,
+		            graphics.p7_fragment_required);
+	}
 	// (Each GPU's subgroup sizes in the log: which stages a pipeline can require one for, e.g. AMD's pixel shaders.)
 	std::printf("Vulkan subgroups: %u lanes by default, %u-%u, required sizes for stages 0x%x\n", graphics.subgroup_size,
 	            graphics.min_subgroup_size, graphics.max_subgroup_size,
@@ -1307,9 +1341,15 @@ static vk::Device VulkanCreateDevice(vk::PhysicalDevice physical_device, const V
 	ShaderRecompiler::SetDeviceStorageBufferBounds(device_buffer_bounds);
 	LOGF("Vulkan storage buffer bounds: %s\n", device_buffer_bounds ? "device" : "shader");
 
+	// (p7: also where a pipeline requires a size only for C3/C4 - Intel, where 64 lanes are not possible.)
 	const bool subgroup_size_control_enabled =
-	    graphics.compute_subgroup_size_control_enabled &&
+	    (graphics.compute_subgroup_size_control_enabled || graphics.p7_compute_required != 0 ||
+	     graphics.p7_fragment_required != 0) &&
 	    supported_features13.subgroupSizeControl == VK_TRUE;
+	if (!subgroup_size_control_enabled) {
+		graphics.p7_compute_required  = 0;
+		graphics.p7_fragment_required = 0;
+	}
 
 	auto features13 = required_features13;
 	// (Without robustness2 the chain still takes the barycentrics where the GPU has them: robustness2.pNext's head.)
