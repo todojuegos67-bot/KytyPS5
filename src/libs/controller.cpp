@@ -638,6 +638,28 @@ void GameController::NoteRead() {
 void GameController::Button(int id, uint32_t button, bool down, uint32_t queued_ms) {
 	Common::LockGuard lock(m_mutex);
 
+	// (pad-1024 / pad-claim, traído de todojuegos67-bot/kytyps5, GPL-2) Last-used pad wins: a button press on another
+	// connected pad makes it player 1 (a DualSense and an Xbox pad both plugged in, or the user's pad in XInput slot 2-4
+	// behind an idle/virtual one: its input was dropped). Sticks and triggers never switch (a second device of the same
+	// pad or an axis resting at an end took it on every event). KYTY_PAD_CLAIM=0: the first connected pad, as before.
+	if (down && id != m_active_id && id != HOST_INPUT_CONTROLLER_ID &&
+	    std::find(m_connected_ids.begin(), m_connected_ids.end(), id) != m_connected_ids.end()) {
+		static const bool claim = [] {
+			const char* v = std::getenv("KYTY_PAD_CLAIM");
+			return v == nullptr || *v != '0';
+		}();
+		if (claim) {
+			m_active_id     = id;
+			m_state         = {};
+			m_next_touch_id = 1;
+			Rumble::SetPad(id);
+			auto*       pad  = SDL_GameControllerFromInstanceID(static_cast<SDL_JoystickID>(id));
+			const char* name = pad != nullptr ? SDL_GameControllerName(pad) : nullptr;
+			std::printf("[mando] jugador 1 = '%s' (id %d): pulsado un boton en el\n", name != nullptr ? name : "?", id);
+			std::fflush(stdout);
+		}
+	}
+
 	// The keyboard shares the player-1 pad with the active gamepad.
 	if (m_active_id == id || id == HOST_INPUT_CONTROLLER_ID) {
 		m_state.time = LibKernel::KernelGetProcessTime();

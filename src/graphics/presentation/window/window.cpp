@@ -1460,6 +1460,21 @@ static void WindowCreate(WindowContext& context) {
 		}
 	}
 
+	{ // [mando] al arrancar: qué hace la entrada del mando (traído de todojuegos67-bot/kytyps5, GPL-2)
+		const auto env = [](const char* n, const char* def) {
+			const char* v = std::getenv(n);
+			return v != nullptr && *v != '\0' ? v : def;
+		};
+		std::printf("[mando] zona muerta %s (exterior %s%%), snap %s grados, DirectInput automatico %s, generico forzado %s, "
+		            "Select=touchpad %s, vibracion en hilo %s, vibracion %s (fuerza %s), ultimo mando usado = jugador 1 %s\n",
+		            env("KYTY_PAD_DEADZONE", "auto (XInput 24/26%, otros 15%, PlayStation sin tocar)"),
+		            env("KYTY_PAD_DEADZONE_OUTER", "90"), env("KYTY_PAD_SNAP", "12"),
+		            *env("KYTY_PAD_DINPUT_AUTO", "1") == '0' ? "no" : "si", *env("KYTY_PAD_FORCE_GENERIC", "0") == '1' ? "si" : "no",
+		            *env("KYTY_SELECT_TOUCHPAD", "1") == '0' ? "no" : "si", *env("KYTY_PAD_RUMBLE_THREAD", "1") == '0' ? "no" : "si",
+		            *env("KYTY_HAPTIC_RUMBLE", "1") == '0' ? "no" : "si", env("KYTY_HAPTIC_RUMBLE_GAIN", "4"),
+		            *env("KYTY_PAD_CLAIM", "1") == '0' ? "no" : "si");
+		std::fflush(stdout);
+	}
 	if (SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_TIMER) < 0) {
 		EXIT("%s\n", SDL_GetError());
 	}
