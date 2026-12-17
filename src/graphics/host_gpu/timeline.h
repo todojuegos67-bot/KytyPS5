@@ -1,6 +1,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_TIMELINE_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_TIMELINE_H_
 
+#include "local/weave.h"
 #include "common/sampler.h"
 
 #include <atomic>
@@ -231,7 +232,9 @@ inline constexpr const char* ScopeSelfName = "(draw/dispatch own)";
 
 class Scope {
 public:
-	explicit Scope(char kind): m_kind(kind), m_active(Detail::g_live.load(std::memory_order_relaxed)) {
+	// (wolv-weave-b 2f: diagnostico del hilo que traduce en orden; un worker del weave no lo cuenta.)
+	explicit Scope(char kind)
+	    : m_kind(kind), m_active(Detail::g_live.load(std::memory_order_relaxed) && !Weave::OffGpuThread()) {
 		if (m_active) {
 			t_hash  = 0;
 			t_kind  = kind;

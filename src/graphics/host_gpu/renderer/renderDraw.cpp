@@ -1030,10 +1030,10 @@ static void SetGraphicsDynamicParams(const CommandBuffer& buffer, const CommandR
 	}
 	vk_buffer.setViewportWithCount(viewport_count, viewports.data());
 	vk_buffer.setScissorWithCount(viewport_count, scissors.data());
-	if (PickShader::Active()) {
+	if (PickShader::Active() && !Weave::OffGpuThread()) { // wolv-weave-b (2f): diagnostico, no en un worker
 		PickShader::NoteScissors(viewport_count, scissors.data(), framebuffer_extent);
 	}
-	if (BlackBox::On() && viewport_count > 0) { // KYTY_CAJA_NEGRA: rectangulo de los eventos
+	if (BlackBox::On() && viewport_count > 0 && !Weave::OffGpuThread()) { // KYTY_CAJA_NEGRA (wolv-weave-b 2f: no en un worker): rectangulo de los eventos
 		BlackBox::NoteScissor(scissors[0].offset.x, scissors[0].offset.y, scissors[0].extent.width,
 		                      scissors[0].extent.height, framebuffer_extent.width, framebuffer_extent.height);
 	}
@@ -3742,8 +3742,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		NoteTickWorkViews(views.data(), count, regions.data(), num_regions);
 		NoteFaultMapBindings(false);
 	}
-	DrawStats::Prepare(m_context, buffer);
-	Occlusion::Prepare(m_context, buffer);
+	if (!Weave::OffGpuThread()) DrawStats::Prepare(m_context, buffer); // wolv-weave-b (2f): diagnostico, no en un worker
+	Occlusion::Prepare(m_context, buffer); // (un worker: occlusionQueries.cpp lo deja o desconfia)
 	m_context.GetCommandScheduler().BeginRendering(rendering);
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.Bound());
 	if (pipeline.eds3_raster) {
@@ -3781,9 +3781,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			sizes.clear();
 		}
 	}
-	GpuTiming::Before(m_context, buffer);
+	if (!Weave::OffGpuThread()) GpuTiming::Before(m_context, buffer); // wolv-weave-b (2f): diagnostico, no en un worker
 	int64_t gpu_zone = -1;
-	if (Profiler::g_counters) {
+	if (Profiler::g_counters && !Weave::OffGpuThread()) {
 		// The draw's program, as its GPU zone's name and its command zone's text.
 		char      name[48];
 		const int size = std::snprintf(
@@ -3940,9 +3940,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			             draw.Name(), draw.index_count, draw.instance_count, what);
 		}
 	};
-	DrawStats::Begin(m_context, buffer);
+	if (!Weave::OffGpuThread()) DrawStats::Begin(m_context, buffer); // wolv-weave-b (2f): diagnostico, no en un worker
 	Occlusion::Begin(m_context, buffer);
-	const bool pick_on = PickShader::Active();
+	const bool pick_on = PickShader::Active() && !Weave::OffGpuThread();
 	if (pick_on) {
 		PickShader::Begin(m_context, buffer, pops_triangles == 0 && !Occlusion::CountsDraw(buffer));
 	}
@@ -4086,7 +4086,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		info.bindless   = static_cast<uint32_t>(m_draw_bindless_regions.size());
 		PickShader::End(buffer, info);
 	}
-	if (BlackBox::On()) { // KYTY_CAJA_NEGRA
+	if (BlackBox::On() && !Weave::OffGpuThread()) { // KYTY_CAJA_NEGRA (wolv-weave-b 2f: no en un worker)
 		uint32_t rt_fmt = 0, rt_w = 0, rt_h = 0;
 		const bool has_rt = state.color_count > 0 && static_cast<bool>(state.color_info[0].image_id);
 		if (has_rt) {
@@ -4100,7 +4100,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		                   rt_w, rt_h, has_rt);
 	}
 	Occlusion::End(m_context, buffer);
-	if (DrawStats::Enabled()) {
+	if (DrawStats::Enabled() && !Weave::OffGpuThread()) { // wolv-weave-b (2f): diagnostico, no en un worker
 		DrawStats::Info info;
 		info.vs        = vertex_stages.back().stage.program->shader_hash;
 		info.ps        = state.ps_active ? state.ps_input_info.stage.program->shader_hash : 0;
@@ -4121,10 +4121,10 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		DrawStats::End(m_context, buffer, info);
 	}
 	SetNextDrawSafe(false);
-	if (RtSnap::Enabled()) {
+	if (RtSnap::Enabled() && !Weave::OffGpuThread()) { // wolv-weave-b (2f): diagnostico, no en un worker
 		RtSnap::AfterCommand(m_context, "draw", stages);
 	}
-	if (RtSnap::ProbeEnabled()) {
+	if (RtSnap::ProbeEnabled() && !Weave::OffGpuThread()) {
 		std::array<ImageId, RENDER_COLOR_ATTACHMENTS_MAX> probe_colors {};
 		for (uint32_t i = 0; i < state.color_count && i < probe_colors.size(); i++) {
 			probe_colors[i] = state.color_info[i].image_id;
@@ -4136,6 +4136,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	}
 	Profiler::Add(Profiler::Counter::Draws);
 	GpuProfiler::End(buffer, gpu_zone);
+	if (!Weave::OffGpuThread()) // wolv-weave-b (2f): diagnostico, no en un worker
 	GpuTiming::After(m_context, buffer,
 	                 state.ps_active ? state.ps_input_info.stage.program->shader_hash
 	                                 : vertex_stages.back().stage.program->shader_hash,

@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/occlusionQueries.h"
+#include "local/weave.h" // wolv-weave-b (2f)
 
 #include "common/fpsLog.h"
 #include "graphics/guest_gpu/graphicsRun.h"
@@ -223,6 +224,11 @@ void Log(State& state) {
 } // namespace
 
 bool CountsDraw(const CommandBuffer& buffer) {
+	// wolv-weave-b (2f): un draw que cuenta (por sus registros) es del hilo GPU, en orden (consultas, bloques,
+	// pendientes): un worker del weave desconfia de la parcela sin leer el estado (KeepsOut: false en el hilo GPU).
+	if (Enabled() && CountingControl(buffer.GetRegisters().GetDbCountControl()) && Weave::KeepsOut("oclusion")) {
+		return false;
+	}
 	return Enabled() && !GetState().failed &&
 	       CountingControl(buffer.GetRegisters().GetDbCountControl()) && QueryingNow();
 }
@@ -237,6 +243,12 @@ bool Enabled() {
 
 void Prepare(RenderContext& context, CommandBuffer& buffer) {
 	if (!Enabled()) {
+		return;
+	}
+	// wolv-weave-b (2f): un worker del weave no toca el estado (open, counted_draw, la cuenta draws_since_dump: deuda
+	// del empalme, 2h); si el draw cuenta, desconfia (CountsDraw).
+	if (Weave::OffGpuThread()) [[unlikely]] {
+		(void)CountsDraw(buffer);
 		return;
 	}
 	auto& state        = GetState();
@@ -267,7 +279,7 @@ void Prepare(RenderContext& context, CommandBuffer& buffer) {
 
 void Begin(RenderContext& context, CommandBuffer& buffer) {
 	(void)context;
-	if (!Enabled()) {
+	if (!Enabled() || Weave::OffGpuThread()) { // wolv-weave-b (2f): ver Prepare
 		return;
 	}
 	auto& state = GetState();
@@ -286,6 +298,7 @@ void Begin(RenderContext& context, CommandBuffer& buffer) {
 
 void End(RenderContext& context, CommandBuffer& buffer) {
 	(void)context;
+	if (Weave::OffGpuThread()) [[unlikely]] return; // wolv-weave-b (2f): ver Prepare
 	auto& state = GetState();
 	if (!state.open) {
 		return;

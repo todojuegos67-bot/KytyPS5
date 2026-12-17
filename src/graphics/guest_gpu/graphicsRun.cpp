@@ -1,4 +1,5 @@
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "local/weave.h" // wolv-weave-b (2f): los draws de un worker del weave (OffGpuThread)
 #include "graphics/host_gpu/renderer/barrierSkip.h"
 #include "graphics/host_gpu/renderer/drawPipe.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
@@ -942,6 +943,8 @@ void CommandProcessor::CompleteReleaseMemInterrupt() {
 }
 
 void CommandProcessor::CompleteDraw() {
+	// wolv-weave-b (2f): un worker del weave no envia ni cuenta (deuda del empalme, 2h; ver DrawIndex).
+	if (Weave::OffGpuThread()) [[unlikely]] return;
 	m_renderer.GetBufferCache().SrtEarlyComplete(); // KYTY_SRT_EARLY_READBACK: the draw is recorded
 	// Item 2 (11-20). Inside a replayed multi-draw packet, the draw-flush interval's submit after
 	// a sub-draw drawn in full takes the base that sub-draw just left: the next sub-draw finds
@@ -3217,7 +3220,8 @@ void CommandProcessor::DrawIndex(DrawIndexArgs args) {
 	if (args.instance_count == 0) {
 		args.instance_count = NumInstances();
 	}
-	{
+	// wolv-weave-b (2f): diagnostico; lee g_current_execution, que es del hilo GPU: no en un worker del weave.
+	if (!Weave::OffGpuThread()) {
 		const LoggedDraw logged {"DrawIndex", args.index_count, args.instance_count,
 		                         args.first_instance, args.base_vertex,
 		                         static_cast<int>(args.offset_source), 0};
@@ -3234,7 +3238,7 @@ void CommandProcessor::DrawIndex(DrawIndexArgs args) {
 		LOGF("\t draw indexed offsets: base_vertex = %" PRId32 ", first_instance = %" PRIu32 "\n",
 		     args.base_vertex, args.first_instance);
 	}
-	if (ImgRef::Address() != 0) {
+	if (ImgRef::Address() != 0 && !Weave::OffGpuThread()) { // wolv-weave-b (2f): diagnostico, no en un worker
 		const auto frame = m_renderer.GetGpu().GetFrameNum();
 		const auto& ps   = m_sh_ctx.GetPs();
 		ImgRef::Scan("draw-ps", ps.ps_regs.data_addr, ps.ps_user_sgpr, frame, ps.ps_regs.user_data_addr);
@@ -3254,7 +3258,9 @@ void CommandProcessor::DrawIndex(DrawIndexArgs args) {
 	if (DrawPipe::DrawPacket() && PipeDraw(DrawPipe::Kind::DrawIndex, &args, nullptr)) {
 		return;
 	}
-	Occlusion::NoteGuestDraw();
+	// wolv-weave-b (2f): la cuenta de oclusion y CompleteDraw (cadencia de envio, srt-early) son del hilo GPU, en
+	// orden: un worker del weave no las hace; las debe el empalme (2h) por cada draw que acepte.
+	if (!Weave::OffGpuThread()) Occlusion::NoteGuestDraw();
 	m_renderer.GetRenderExecutor().DrawIndex(m_submit_id, CurrentBuffer(), args);
 	CompleteDraw();
 }
@@ -4692,6 +4698,11 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 }
 
 uint32_t CommandProcessor::NumInstances() {
+	// wolv-weave-b (2f): las instancias que dejo un DRAW_INDIRECT se leen de memoria que escribe la GPU, tras vaciar el
+	// draw pipe (hilo GPU, en orden): un worker del weave desconfia de la parcela.
+	if (m_num_instances_args != 0 && Weave::KeepsOut("instancias-indirectas")) [[unlikely]] {
+		return m_num_instances;
+	}
 	if (m_num_instances_args != 0) {
 		DrawPipe::Drain(DrawPipe::Reason::GpuState);
 		DrawIndirectArgs args {};
@@ -4705,7 +4716,8 @@ uint32_t CommandProcessor::NumInstances() {
 void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
 	const CpuCost::Scope cpu_cost('A');
 	Libs::Graphics::SyncToggle::GpuSlowSpin();
-	{
+	// wolv-weave-b (2f): diagnostico; lee g_current_execution, que es del hilo GPU: no en un worker del weave.
+	if (!Weave::OffGpuThread()) {
 		const LoggedDraw logged {"DrawIndexAuto", args.vertex_count, args.instance_count,
 		                         args.first_instance, static_cast<int32_t>(args.first_vertex),
 		                         static_cast<int>(args.offset_source), args.gpu_args_address};
@@ -4729,7 +4741,7 @@ void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
 			args.instance_count = NumInstances();
 		}
 	}
-	if (ImgRef::Address() != 0) {
+	if (ImgRef::Address() != 0 && !Weave::OffGpuThread()) { // wolv-weave-b (2f): diagnostico, no en un worker
 		const auto frame = m_renderer.GetGpu().GetFrameNum();
 		const auto& ps   = m_sh_ctx.GetPs();
 		ImgRef::Scan("draw-ps", ps.ps_regs.data_addr, ps.ps_user_sgpr, frame, ps.ps_regs.user_data_addr);
@@ -4750,7 +4762,7 @@ void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
 	    PipeDraw(DrawPipe::Kind::DrawAuto, nullptr, &args)) {
 		return;
 	}
-	Occlusion::NoteGuestDraw();
+	if (!Weave::OffGpuThread()) Occlusion::NoteGuestDraw(); // wolv-weave-b (2f): ver DrawIndex
 	m_renderer.GetRenderExecutor().DrawAuto(m_submit_id, CurrentBuffer(), args);
 	CompleteDraw();
 }

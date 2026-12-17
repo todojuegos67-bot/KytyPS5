@@ -1,4 +1,5 @@
 #include "common/assert.h"
+#include "local/weave.h" // wolv-weave-b (2f)
 #include "common/fpsLog.h"
 #include "common/portHooks.h"
 #include "common/logging/log.h"
@@ -1719,7 +1720,8 @@ static void LogDrawPacket(CommandProcessor& cp, uint32_t cmd_id, const uint32_t*
 		const char* value = std::getenv("KYTY_LOG_DRAW_PACKET_ES");
 		return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ull;
 	}();
-	if (watch == 0) {
+	// wolv-weave-b (2f): diagnostico; lee 49 dwords antes del paquete (fuera de la copia de un worker del weave).
+	if (watch == 0 || Weave::OffGpuThread()) {
 		return;
 	}
 	const auto& vs   = cp.GetShCtx().GetVs();
