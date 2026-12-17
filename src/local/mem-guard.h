@@ -34,6 +34,11 @@ uint64_t ReleaseNow(const char* reason, uint32_t wait_ms = 300);
 // Thin hook for a pressure monitor: a release pass without waiting, at most one every 2 s.
 void OnPressure(const char* reason);
 
+// (17/12, KYTY_VIGIA_RAM) For a watcher while the game runs: never blocks and never compacts. At most one every 2 s;
+// takes the guard's lock only with try_lock (busy: skipped, returns 0), runs the releasers on the CALLER's thread (no
+// HeapCompact, no _heapmin, no wait for the guard thread) and bumps ReleaseEpoch(). Returns the bytes reported.
+uint64_t OnPressureNoBlock(const char* reason);
+
 // +1 per release pass: a subsystem working on its own thread (a texture collector) can poll it and collect harder.
 [[nodiscard]] uint64_t ReleaseEpoch();
 

@@ -294,6 +294,39 @@ void OnPressure(const char* reason) {
 	(void)ReleaseNow(reason, 0);
 }
 
+uint64_t OnPressureNoBlock(const char* reason) {
+	(void)reason;
+	const auto now  = NowMs();
+	auto       last = g_last_pressure_ms.load(std::memory_order_relaxed);
+	if (now - last < 2000 || !g_last_pressure_ms.compare_exchange_strong(last, now)) return 0;
+	// (Like the guard thread from here: an allocation that fails throws instead of starting a pass that would take the
+	// guard's lock again or wait; the copy below allocates under the lock.)
+	const bool was_guard = t_guard_thread;
+	t_guard_thread       = true;
+	std::vector<Releaser> list;
+	{
+		std::unique_lock lock(Mutex(), std::try_to_lock);
+		if (!lock.owns_lock()) { // (a pass or a registration right now: next time)
+			t_guard_thread = was_guard;
+			return 0;
+		}
+		try {
+			if (g_releasers != nullptr) list = *g_releasers;
+		} catch (...) {
+		}
+	}
+	uint64_t reported    = 0;
+	for (const auto& r: list) {
+		try {
+			reported += r.fn();
+		} catch (...) {
+		}
+	}
+	t_guard_thread = was_guard;
+	g_epoch.fetch_add(1, std::memory_order_acq_rel);
+	return reported;
+}
+
 uint64_t ReleaseEpoch() {
 	return g_epoch.load(std::memory_order_acquire);
 }

@@ -1,6 +1,7 @@
 #include "common/archive.h"
 #include "common/assert.h"
 #include "local/mem-guard.h"
+#include "local/vigia-ram.h"
 #include "local/frame-gen.h"
 #include "common/common.h"
 #include "common/dateTime.h"
@@ -488,6 +489,9 @@ int main(int argc, char* argv[]) {
 	// operator new's handler (local/mem-guard.h); the memory state in fatal messages and crash logs.
 	MemGuard::Start();
 	MemGuard::LogState("start");
+	// Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_VIGIA_RAM=1, the RAM watcher for 16 GB PCs (local/vigia-ram.h): only
+	// GlobalMemoryStatusEx every 2 s after 600 flips, a non-blocking release on pressure; off: one getenv.
+	(void)VigiaRam::Start([] { return Libs::Graphics::FrameGen::GuestFlips(); });
 	// KYTY_ALLOC_TRACE=<sizes> (diagnostics, e.g. "112,64,16-256" or "1048576-33554432;2888": ',' or ';' between, sizes
 	// of 1 MiB and more as up to 16 ranges): the stacks of heap blocks of those sizes from the start (live `alloctrace
 	// dump <path>` writes the live ones); the live `alloctrace start` misses what loading made.
