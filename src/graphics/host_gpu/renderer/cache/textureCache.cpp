@@ -2029,6 +2029,15 @@ ImageId TextureCache::MatchExistingImage(const ImageDesc& desc, bool exact_forma
 ImageId TextureCache::FindImageNoCreate(const ImageDesc& desc, bool exact_format, WeaveImageMiss& miss) {
 	miss = WeaveImageMiss::None;
 	if (desc.info.data.Empty()) {
+		// ---- wolv-weave-b (2f-b) solo weave
+		// La imagen nula (direccion 0: GetNullImage) que el hilo GPU ya creo en un draw anterior para este formato y
+		// tipo, tal cual (solo se lee el mapa bajo m_lock; nunca se borra de el). Si aun no existe, falla.
+		{
+			std::scoped_lock lock {m_lock};
+			const auto       found = m_null_images.find(std::pair {desc.info.pixel_format, desc.info.type});
+			if (found != m_null_images.end() && m_slot_images.try_get(found->second) != nullptr) return found->second;
+		}
+		// ---- fin (2f-b)
 		miss = WeaveImageMiss::Null;
 		return {};
 	}

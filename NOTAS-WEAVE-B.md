@@ -580,6 +580,38 @@ drawPrep, shaders, pipelineCache, bufferCache, textureCache):
   exclusiva en cada dispatch, workers en compartido), Holds en dispatches, vigia (COLGADO si el hilo GPU no avanza 20 s),
   BUGX=6 repite el doble candado (cazado), LENTO=1 (draws de 80 ms: espera-cortada y termina igual).
 
+## HECHO 17/12: recorte de parcelas, indirectos en el worker, imagen nula, programa ocupado (log 3bda40417: 0 aceptadas)
+Log real (presentacion, exe 3bda40417): ~440 parcelas abiertas/5 s, 0 aceptadas; motivos textura-escritura ~290,
+imagen-nula ~130, programa-ocupado ~15; tramos cortos ~25 000 (mas de la mitad de los draws fuera de parcelas).
+- CAUSAS: textura-escritura = TextureCache::WeavePeekView kind 0 con desc.type != Texture (FindTexture de una imagen
+  de escritura de shader, regla de 2f-b); imagen-nula = FindImageNoCreate con direccion 0 (el hilo GPU usa
+  GetNullImage, que crea); programa-ocupado = try_lock del walk_mutex del programa cogido por otro hilo; tramos cortos
+  = cada 0x9F/0x63/0x64 cerraba la parcela (el worker no los tomaba). Y la causa comun: UN draw rechazado tiraba la
+  parcela ENTERA.
+- RECORTE (Walk::RunCut, weave-walk.h; weave-draw.cpp Make): si un draw (o registro) se rechaza con draws hechos, el
+  worker vuelve a traducir desde cero solo [first, final del ultimo draw hecho) (grabacion, deudas, buferes, lecturas,
+  losa y executors limpios; como mucho 4 vueltas, `stop` siempre baja). Result::splice_end / cut_reason; el empalme
+  (weaveTurn.cpp Open) compara comandos y cubre solo [first, splice_end) (Cut::Spliced.end); lo de despues lo hace el
+  hilo GPU como siempre. "soltada" no se recorta. Asi textura-escritura (y cualquier otro motivo) ya no pierde los draws
+  de antes. (La transicion como deuda del fork queda para despues: la regla de un estado por imagen se mantiene.)
+- INDIRECTOS EN EL WORKER: Walk::Kind::Indirect (0x9F/0x63/0x64, 5 dwords, sin predicado). El lector los aplica y la
+  parcela SIGUE (Cut::Run); el worker los aplica con WeaveTurn::WorkerRegisterIndirect (misma ApplyRegisterIndirect,
+  lista leida con TryReadGpuCleanBackingWeave y apuntada con sus bytes en el ReadLog de la parcela: el empalme la
+  vuelve a leer con WeaveProgramReadsStill; si cambio: "programa-cambiado"). Si no puede: recorte.
+- IMAGEN NULA: FindImageNoCreate devuelve la de m_null_images (bajo m_lock, solo lectura) si el hilo GPU ya la creo;
+  si no existe, imagen-nula como antes (y recorte).
+- PROGRAMA OCUPADO: hasta 64 try_lock con yield (nunca espera en el mutex: sin abrazo mortal con Hold).
+- LOG: linea [weave] con "draws aceptados N (por fotograma X)" y "motivos de desconfianza" con % (8 primeros + otros);
+  linea nueva "[weave] recortadas N de M aceptadas (draws dejados al hilo GPU K); motivos del recorte: ...".
+- SIMULACION sim-camino (weave-walk.h/weave-cut.h/weave.cpp REALES; workers con recorte real y 0x9F/0x63 propios):
+  20 000 envios: 18 426 aceptadas / 124 202 draws empalmados (antes 13 035 / 88 484), 0 DIFERENCIAS, 0 DESCUADRES;
+  200 000 envios 0/0; ESCRIBE_TABLAS=1 y =2 (=2: el juego reescribe una lista de la parcela justo antes de abrir: 183
+  rechazos, 0 dif.). Errores metidos: 1-5, 7, 8 cazados como antes; 9 (empalme con la parcela entera tras recortar)
+  105 dif./22 descuadres; 10 (worker sin apuntar la lista, ESCRIBE_TABLAS=2) 30 dif.; 11 (sin recorte) control OK.
+  TSan 0 avisos. sim-worker: no enlaza en la base (LocalPlatform), solo se anadio Indirect a sus Ops.
+- syn4: Linux 0 errores; mingw solo pthread.h:236 (base). Simbolos: WorkerRegisterIndirect definido en weaveTurn.cpp
+  (nm). apagado-identico.sh OK (el bloque de la imagen nula va entre marcas "(2f-b) solo weave").
+
 ## PENDIENTE EXACTO del camino 2
 (2d)-(2j) HECHO. Siguiente, segun el log de la partida: los motivos [weave] principales. Pedido para despues de 2h:
 relajar ObtainBufferNoCreate para una region modificada por la GPU que no cambia hasta el empalme (motivo "subida"),

@@ -107,20 +107,23 @@ struct Stats {
 	uint64_t            published_seen = 0;
 	uint64_t            opened = 0, accepted = 0, distrusted = 0, late = 0;
 	uint64_t            draws_accepted = 0, miscounts = 0;
-	std::vector<Reason> reasons;
+	// wolv-weave-b: parcelas aceptadas recortadas (un draw rechazado: se empalma lo de antes) y sus motivos; draws que
+	// el lector puso en parcelas aceptadas pero quedaron tras el recorte (los hace el hilo GPU).
+	uint64_t            cut = 0, draws_left = 0;
+	std::vector<Reason> reasons, cut_reasons;
 	std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
 };
 Stats g_stats;
 
-void Count(const char* what, const char* detail) {
+void Count(const char* what, const char* detail, std::vector<Reason>& list = g_stats.reasons) {
 	if (what == nullptr) what = "?";
-	for (auto& reason: g_stats.reasons)
+	for (auto& reason: list)
 		if ((reason.what == what || std::strcmp(reason.what, what) == 0) &&
 		    (reason.detail == detail || (reason.detail != nullptr && detail != nullptr && std::strcmp(reason.detail, detail) == 0))) {
 			reason.count++;
 			return;
 		}
-	g_stats.reasons.push_back({what, detail, 1});
+	list.push_back({what, detail, 1});
 }
 
 void SpinPause() {
@@ -153,8 +156,9 @@ bool RunRegister(CommandProcessor& cp, const uint32_t* p, uint64_t left, uint32_
 // DrawPrepScanner::ApplyRegisterIndirect), con g_cp_lenient: un registro desconocido no para el proceso, deja el
 // estado inseguro (false: pierde el paso). Un registro fuera de tabla (SH/UC) tambien es false antes de llamar al
 // manejador (alli seria EXIT). Si el juego reescribe la lista despues, el hilo GPU lo ve al abrir la parcela (registros
-// distintos) y la rechaza. El worker no los toma: la parcela se corta antes (Cut::Run) y el lector sigue en paso.
-bool ApplyRegisterIndirect(CommandProcessor& cp, const uint32_t* p, uint32_t dwords) {
+// distintos) y la rechaza. El worker tambien los aplica (WorkerRegisterIndirect, con su lista en el ReadLog): la
+// parcela ya no se corta en ellos.
+bool ApplyRegisterIndirect(CommandProcessor& cp, const uint32_t* p, uint32_t dwords, bool worker = false) {
 	if (dwords != 5) return false;
 	const uint32_t op      = Walk::Opcode(p[0]);
 	const uint64_t address = (static_cast<uint64_t>(p[1]) & 0xfffffffcu) | (static_cast<uint64_t>(p[2]) << 32u);
@@ -162,16 +166,26 @@ bool ApplyRegisterIndirect(CommandProcessor& cp, const uint32_t* p, uint32_t dwo
 	if (count == 0) return true; // (el manejador no hace nada)
 	if (address == 0) return false;
 	const uint64_t bytes = uint64_t {count} * 2u * sizeof(uint32_t);
-	const auto&    pages = g_renderer->GetPageManager();
-	uint64_t       stamp = 0;
-	if (!pages.BeginWatchedRead(address, bytes, &stamp)) return false;
 	thread_local std::vector<uint32_t> pairs;
 	pairs.resize(static_cast<size_t>(count) * 2u);
-	if (const uint8_t* backing = Libs::LibKernel::Memory::TryGetBackingPointer(address, bytes); backing != nullptr)
-		std::memcpy(pairs.data(), backing, bytes);
-	else if (!Libs::LibKernel::Memory::TryReadBacking(address, pairs.data(), bytes))
-		return false;
-	if (!pages.EndWatchedRead(address, bytes, stamp)) return false;
+	if (worker) {
+		// wolv-weave-b: el worker lee la lista por la lectura limpia del weave (la misma que el recorrido de los
+		// programas) y la apunta con sus bytes en el ReadLog de la parcela: el empalme la vuelve a leer en el hilo GPU
+		// por el camino exacto (WeaveProgramReadsStill) y, si cambio, rechaza ("programa-cambiado").
+		if (!Libs::LibKernel::Memory::TryReadGpuCleanBackingWeave(address, pairs.data(), bytes)) return false;
+		auto& reads = WeaveProgram::ThreadWorker().reads;
+		reads.Note(address, pairs.data(), pairs.size());
+		if (reads.Full()) return false;
+	} else {
+		const auto& pages = g_renderer->GetPageManager();
+		uint64_t    stamp = 0;
+		if (!pages.BeginWatchedRead(address, bytes, &stamp)) return false;
+		if (const uint8_t* backing = Libs::LibKernel::Memory::TryGetBackingPointer(address, bytes); backing != nullptr)
+			std::memcpy(pairs.data(), backing, bytes);
+		else if (!Libs::LibKernel::Memory::TryReadBacking(address, pairs.data(), bytes))
+			return false;
+		if (!pages.EndWatchedRead(address, bytes, stamp)) return false;
+	}
 	for (uint32_t i = 0; i < count; i++) {
 		const uint32_t raw = pairs[i * 2u];
 		const uint32_t reg = raw & ~0x70000000u; // (NormalizeRegisterOffset)
@@ -468,9 +482,12 @@ void Open(CommandProcessor& cp, Weave::Parcel& parcel, const uint32_t* packet) {
 		return Reject(parcel, result.reason != nullptr ? result.reason : "grabacion");
 	if (result.made.empty()) return Reject(parcel, "vacia");
 	if (parcel.first != packet || parcel.commands == nullptr) return Reject(parcel, "posicion");
+	// (wolv-weave-b, recorte: solo [first, splice_end) se empalma; lo de despues lo hace el hilo GPU como siempre.)
+	const uint32_t* splice_end = result.splice_end;
+	if (splice_end == nullptr || splice_end <= parcel.first || splice_end > parcel.end) return Reject(parcel, "recorte");
 	// 1. Los mismos comandos (el juego no reescribio el bufer desde que el lector lo copio).
 	const auto offset = static_cast<size_t>(parcel.first - parcel.guest);
-	const auto bytes  = static_cast<size_t>(parcel.end - parcel.first) * sizeof(uint32_t);
+	const auto bytes  = static_cast<size_t>(splice_end - parcel.first) * sizeof(uint32_t);
 	if (std::memcmp(parcel.commands->data() + offset, packet, bytes) != 0) return Reject(parcel, "comandos-cambiados");
 	// 2. Los mismos registros y estado de draw (SameDrawState y los registros).
 	if (const char* member = cp.WeaveDrawDifference(*parcel.cp_state); member != nullptr) {
@@ -508,13 +525,18 @@ void Open(CommandProcessor& cp, Weave::Parcel& parcel, const uint32_t* packet) {
 		textures.TouchSpeculated(id, TextureCache::WeaveSerial(id));
 	g_splice = {.base     = parcel.guest,
 	            .first    = parcel.first,
-	            .end      = parcel.end,
+	            .end      = splice_end,
 	            .expected = static_cast<uint32_t>(result.made.size()),
 	            .seen     = 0,
 	            .active   = true};
 	g_in_splice = true;
 	g_stats.accepted++;
 	g_stats.draws_accepted += result.made.size();
+	if (result.cut_reason != nullptr) {
+		g_stats.cut++;
+		Count(result.cut_reason, nullptr, g_stats.cut_reasons);
+		if (parcel.draws > result.made.size()) g_stats.draws_left += parcel.draws - result.made.size();
+	}
 	Weave::PassParcel(parcel);
 }
 
@@ -527,26 +549,44 @@ void Report() {
 	const uint64_t published = Weave::Published();
 	const uint64_t cut     = published - g_stats.published_seen;
 	g_stats.published_seen = published;
-	std::sort(g_stats.reasons.begin(), g_stats.reasons.end(),
-	          [](const Reason& a, const Reason& b) { return a.count > b.count; });
-	std::string top;
-	for (size_t i = 0; i < g_stats.reasons.size() && i < 5; i++) {
-		char item[160];
-		const auto& r = g_stats.reasons[i];
-		std::snprintf(item, sizeof(item), "%s%s%s%s %llu", i == 0 ? "" : ", ", r.what, r.detail != nullptr ? ":" : "",
-		              r.detail != nullptr ? r.detail : "", static_cast<unsigned long long>(r.count));
-		top += item;
-	}
+	// wolv-weave-b: el reparto de motivos (cada uno con su % de las desconfiadas; los 8 primeros y "otros").
+	const auto spread = [](std::vector<Reason>& list, uint64_t total) {
+		std::sort(list.begin(), list.end(), [](const Reason& a, const Reason& b) { return a.count > b.count; });
+		std::string out;
+		uint64_t    rest = 0;
+		for (size_t i = 0; i < list.size(); i++) {
+			const auto& r = list[i];
+			if (i >= 8) {
+				rest += r.count;
+				continue;
+			}
+			char item[192];
+			std::snprintf(item, sizeof(item), "%s%s%s%s %llu (%.0f %%)", i == 0 ? "" : ", ", r.what,
+			              r.detail != nullptr ? ":" : "", r.detail != nullptr ? r.detail : "",
+			              static_cast<unsigned long long>(r.count),
+			              total != 0 ? 100.0 * static_cast<double>(r.count) / static_cast<double>(total) : 0.0);
+			out += item;
+		}
+		if (rest != 0) {
+			char item[64];
+			std::snprintf(item, sizeof(item), ", otros %llu", static_cast<unsigned long long>(rest));
+			out += item;
+		}
+		return out.empty() ? std::string("-") : out;
+	};
+	const std::string top      = spread(g_stats.reasons, g_stats.distrusted);
+	const std::string cut_top  = spread(g_stats.cut_reasons, g_stats.cut);
 	const auto take = [](std::atomic<uint64_t>& counter) { return counter.exchange(0, std::memory_order_relaxed); };
 	std::printf("[weave] %.1f s: parcelas cortadas %llu, abiertas %llu, aceptadas %llu, desconfiadas %llu (%.1f %% "
-	            "aceptadas); draws aceptados por fotograma %.1f; motivos: %s; lector: envios %llu, draws vistos %llu, "
+	            "aceptadas); draws aceptados %llu (por fotograma %.1f); motivos de desconfianza: %s; lector: envios %llu, draws vistos %llu, "
 	            "en parcelas %llu, tramos cortos %llu, en paso %llu, sin paso %llu/%llu, sin leer %llu; descuadres %llu; esperas cortadas %llu\n",
 	            elapsed, static_cast<unsigned long long>(cut), static_cast<unsigned long long>(g_stats.opened),
 	            static_cast<unsigned long long>(g_stats.accepted), static_cast<unsigned long long>(g_stats.distrusted),
 	            g_stats.opened != 0 ? 100.0 * static_cast<double>(g_stats.accepted) / static_cast<double>(g_stats.opened)
 	                                : 0.0,
+	            static_cast<unsigned long long>(g_stats.draws_accepted),
 	            flips != 0 ? static_cast<double>(g_stats.draws_accepted) / static_cast<double>(flips) : 0.0,
-	            top.empty() ? "-" : top.c_str(), static_cast<unsigned long long>(take(g_reader.submissions)),
+	            top.c_str(), static_cast<unsigned long long>(take(g_reader.submissions)),
 	            static_cast<unsigned long long>(take(g_reader.draws)),
 	            static_cast<unsigned long long>(take(g_reader.parcel_draws)),
 	            static_cast<unsigned long long>(take(g_reader.short_runs)),
@@ -573,11 +613,17 @@ void Report() {
 		            lost.empty() ? "-" : lost.c_str(),
 		            static_cast<unsigned long long>(g_reader.indirect_followed.exchange(0, std::memory_order_relaxed)));
 	}
+	// wolv-weave-b: las aceptadas recortadas (se empalma hasta el draw rechazado) y por que.
+	std::printf("[weave] recortadas %llu de %llu aceptadas (draws dejados al hilo GPU %llu); motivos del recorte: %s\n",
+	            static_cast<unsigned long long>(g_stats.cut), static_cast<unsigned long long>(g_stats.accepted),
+	            static_cast<unsigned long long>(g_stats.draws_left), cut_top.c_str());
 	std::printf("[fps-juego] %.1f (flips del juego en %.1f s)\n", static_cast<double>(flips) / elapsed, elapsed);
 	std::fflush(stdout);
 	g_stats.opened = g_stats.accepted = g_stats.distrusted = g_stats.late = 0;
 	g_stats.draws_accepted = g_stats.miscounts = 0;
+	g_stats.cut = g_stats.draws_left = 0;
 	g_stats.reasons.clear();
+	g_stats.cut_reasons.clear();
 }
 
 void StartWeave(RenderContext& renderer) {
@@ -606,6 +652,11 @@ void StartWeave(RenderContext& renderer) {
 
 void BeginBufferUses(WeaveBufferUses* uses) noexcept {
 	t_buffer_uses = uses;
+}
+
+bool WorkerRegisterIndirect(CommandProcessor& cp, const uint32_t* p, uint32_t dwords) {
+	if (!Weave::OffGpuThread()) return false;
+	return ApplyRegisterIndirect(cp, p, dwords, /*worker=*/true);
 }
 
 void NoteBufferUse(const WeaveBufferUse& use) {

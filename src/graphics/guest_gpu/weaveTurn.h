@@ -51,6 +51,9 @@ namespace WeaveTurn {
 // La lista del hilo mientras traduce una parcela (null: ninguna; una busqueda sin lista corta el draw).
 void BeginBufferUses(WeaveBufferUses* uses) noexcept;
 void NoteBufferUse(const WeaveBufferUse& use);
+// wolv-weave-b: un SET_CONTEXT/SH/UCONFIG_REG_INDIRECT (0x9F/0x63/0x64) en el procesador del worker, como el lector:
+// la lista leida limpia y apuntada en el ReadLog de la parcela (el empalme la comprueba). False: no se pudo (recorta).
+[[nodiscard]] bool WorkerRegisterIndirect(CommandProcessor& cp, const uint32_t* p, uint32_t dwords);
 
 // --- GuestGpu::Enqueue (con el candado de la cola) ---
 // Un envio grafico de la cola 0: su numero (1, 2, ...) y, si el weave corre, se le da al lector. `reset`: hubo un

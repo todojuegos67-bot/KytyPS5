@@ -15,8 +15,9 @@ namespace Weave::Cut {
 // (R_CONTEXT_STATE) si los sigue (Ops::StateOnly: solo cambian registros).
 inline constexpr uint32_t RContextState = 0x1A;
 inline constexpr uint32_t OpClearState = 0x12, OpContextControl = 0x28, OpIndirectBufferConst = 0x33,
-                          OpIndirectBuffer = 0x3F, OpSetShRegIndirect = 0x63, OpSetUconfigRegIndirect = 0x64,
-                          OpSetContextRegIndirect = 0x9F;
+                          OpIndirectBuffer = 0x3F, OpSetShRegIndirect = Walk::OpSetShRegIndirect,
+                          OpSetUconfigRegIndirect = Walk::OpSetUconfigRegIndirect,
+                          OpSetContextRegIndirect = Walk::OpSetContextRegIndirect;
 [[nodiscard]] constexpr bool LosesStep(uint32_t opcode) noexcept {
 	return opcode == OpIndirectBuffer || opcode == OpIndirectBufferConst || opcode == OpContextControl || opcode == OpSetShRegIndirect || opcode == OpSetUconfigRegIndirect ||
 	       opcode == OpSetContextRegIndirect;
@@ -69,6 +70,12 @@ template <class Ops>
 				pos += taken;
 				continue;
 			}
+			case Walk::Kind::Indirect:
+				// wolv-weave-b: el lector aplica la lista (StateOnly) y la parcela sigue (el worker tambien la aplica);
+				// si no puede, la cierra aqui y pierde el paso.
+				if (ops.StateOnly(p, dwords)) break;
+				close(pos);
+				return false;
 			case Walk::Kind::Marker: ops.Marker(packet.marker); break;
 			case Walk::Kind::Skip: break;
 			case Walk::Kind::Draw:

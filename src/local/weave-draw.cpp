@@ -127,6 +127,16 @@ struct WorkerOps {
 		if (why == nullptr) why = TakeDistrust();
 		return why != nullptr ? 0 : taken;
 	}
+	// wolv-weave-b: 0x9F/0x63/0x64 como el lector (la lista en el ReadLog de la parcela); si no se puede, recorte.
+	uint32_t Indirect(const uint32_t* p, uint64_t left, const char*& why) {
+		const uint32_t dwords = Walk::Length(p[0]);
+		if (dwords > left || !Libs::Graphics::WeaveTurn::WorkerRegisterIndirect(cp, p, dwords)) {
+			(void)TakeDistrust();
+			why = "registro-indirecto";
+			return 0;
+		}
+		return dwords;
+	}
 	uint32_t Draw(const uint32_t* p, uint64_t left, const char*& why) {
 		uint32_t taken = 0;
 		Libs::Graphics::WeaveNextDraw(); // (2f-b) su numero en las deudas
@@ -206,6 +216,8 @@ void Make(uint32_t worker, Parcel& parcel) {
 	result.spoiled = false;
 	result.lost    = false;
 	result.reason  = nullptr;
+	result.splice_end = nullptr;
+	result.cut_reason = nullptr;
 	result.chunks.reset();
 	result.reads.reset();
 	(void)TakeDistrust(); // (nada de una parcela anterior)
@@ -236,45 +248,71 @@ void Make(uint32_t worker, Parcel& parcel) {
 	}
 	result.slab.ring = static_cast<int32_t>(taken);
 	auto& slab       = t.slabs[taken];
-	slab.heap->WeaveSlabReset();
-	slab.ring->WeaveSlabBegin();
 	const SlabScope slab_scope(&slab);
-	Libs::Graphics::WeaveBeginDebts(result.debts.get());
-	Libs::Graphics::WeaveTurn::BeginBufferUses(result.buffer_uses.get());
 
-	auto& cp        = *t.processor;
-	auto& scheduler = t.renderer->GetCommandScheduler();
-	auto& programs  = Libs::Graphics::WeaveProgram::ThreadWorker();
-	programs.BeginParcel();
-	cp.CopyStateFrom(*parcel.cp_state);
-
-	const WorkerExecutors::Bind bind(*t.executors, /*fresh=*/true, /*on_gpu_thread=*/false);
-	const RecorderScope         recorder_scope(t.recorder.get());
-	const char*                 why = nullptr;
-	try {
-		scheduler.BeginRecording(*t.recorder, cp.GetCtx(), cp.GetUcfg(), cp.GetShCtx());
-	} catch (const CommandScheduler::RecorderRefusal& refusal) {
-		why = refusal.what != nullptr ? refusal.what : "grabacion";
-	}
-	if (why == nullptr) {
-		const uint32_t* copy = parcel.commands->data();
-		WorkerOps       ops {worker, parcel, result, cp, copy, static_cast<uint32_t>(parcel.commands->size())};
-		why = Walk::Run(copy + (parcel.first - parcel.guest), copy + (parcel.end - parcel.guest), ops);
-	}
-	try {
-		scheduler.EndRecording(*t.recorder);
-	} catch (const CommandScheduler::RecorderRefusal& refusal) {
-		if (why == nullptr) why = refusal.what != nullptr ? refusal.what : "grabacion";
-	}
-	result.slab.used = slab.ring->Size(); // (2f-b: la losa entera es de la parcela)
-	if (why == nullptr && !t.recorder->recorded.empty() && !t.recorder->recorded.back().chunks.failed) {
-		result.chunks = std::make_shared<LocalVulkanRecording::ChunkList>(std::move(t.recorder->recorded.back().chunks));
-		result.reads  = std::make_shared<Libs::Graphics::WeaveProgram::ReadLog>(std::move(programs.reads));
-	} else {
+	auto&           cp        = *t.processor;
+	auto&           scheduler = t.renderer->GetCommandScheduler();
+	auto&           programs  = Libs::Graphics::WeaveProgram::ThreadWorker();
+	const uint32_t* copy      = parcel.commands->data();
+	const uint32_t* begin     = copy + (parcel.first - parcel.guest);
+	const uint32_t* end       = copy + (parcel.end - parcel.guest);
+	// Una vuelta: [begin, stop) desde cero (wolv-weave-b, recorte: Walk::RunCut la repite hasta el ultimo draw hecho si
+	// uno se rechaza). Todo lo de la vuelta anterior (grabacion, deudas, buferes, lecturas, losa, executors) se tira.
+	const auto pass = [&](const uint32_t* stop, const uint32_t*& made_end) -> const char* {
+		result.made.clear();
+		result.chunks.reset();
+		result.reads.reset();
+		(void)TakeDistrust();
+		result.buffer_uses->list.clear();
+		result.buffer_epoch = t.renderer->GetBufferCache().RegistrationEpoch();
+		result.image_epoch  = t.renderer->GetTextureCache().ResolutionEpoch();
+		slab.heap->WeaveSlabReset();
+		slab.ring->WeaveSlabBegin();
+		Libs::Graphics::WeaveBeginDebts(result.debts.get()); // (vacia la lista y el enlace del worker)
+		Libs::Graphics::WeaveTurn::BeginBufferUses(result.buffer_uses.get());
+		programs.BeginParcel();
+		cp.CopyStateFrom(*parcel.cp_state);
+		const char* why = nullptr;
+		{
+			const WorkerExecutors::Bind bind(*t.executors, /*fresh=*/true, /*on_gpu_thread=*/false);
+			const RecorderScope         recorder_scope(t.recorder.get());
+			try {
+				scheduler.BeginRecording(*t.recorder, cp.GetCtx(), cp.GetUcfg(), cp.GetShCtx());
+			} catch (const CommandScheduler::RecorderRefusal& refusal) {
+				why = refusal.what != nullptr ? refusal.what : "grabacion";
+			}
+			if (why == nullptr) {
+				WorkerOps ops {worker, parcel, result, cp, copy, static_cast<uint32_t>(parcel.commands->size())};
+				why = Walk::Run(begin, stop, ops);
+			}
+			try {
+				scheduler.EndRecording(*t.recorder);
+			} catch (const CommandScheduler::RecorderRefusal& refusal) {
+				if (why == nullptr) why = refusal.what != nullptr ? refusal.what : "grabacion";
+			}
+			result.slab.used = slab.ring->Size(); // (2f-b: la losa entera es de la parcela)
+			if (why == nullptr && (t.recorder->recorded.empty() || t.recorder->recorded.back().chunks.failed))
+				why = "grabacion-fallida";
+			if (why == nullptr) {
+				result.chunks =
+				    std::make_shared<LocalVulkanRecording::ChunkList>(std::move(t.recorder->recorded.back().chunks));
+				result.reads = std::make_shared<Libs::Graphics::WeaveProgram::ReadLog>(std::move(programs.reads));
+			}
+			t.recorder->recorded.clear(); // (lo no tomado se descarta: sus chunks vuelven a su pool)
+			programs.BeginParcel();
+		}
+		made_end = result.made.empty() ? nullptr : copy + (result.made.back().packet_end - parcel.guest);
+		return why;
+	};
+	const char*     why     = nullptr;
+	const char*     cut_why = nullptr;
+	const uint32_t* stop    = Walk::RunCut(begin, end, pass, why, cut_why);
+	if (stop == nullptr) {
 		Spoil(result, why != nullptr ? why : "grabacion-fallida");
+		return;
 	}
-	t.recorder->recorded.clear(); // (lo no tomado se descarta: sus chunks vuelven a su pool)
-	programs.BeginParcel();
+	result.splice_end = parcel.guest + (stop - copy);
+	result.cut_reason = cut_why;
 }
 
 void Release(Parcel& parcel) {

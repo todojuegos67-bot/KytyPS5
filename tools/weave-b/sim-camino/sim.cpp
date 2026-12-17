@@ -21,6 +21,10 @@
 //       5 el tramo empalmado no cuenta su ultimo draw.
 // 7 el lector aplica mal un registro indirecto (se salta el ultimo par): el control de estado lo caza.
 // 8 el lector no sigue los registros indirectos (lo de a53ff6806: pierde el paso en 0x9F/0x63).
+// Recorte (Walk::RunCut, weave-draw.cpp): un draw rechazado ya no tira la parcela; se empalma [first, ultimo draw
+// hecho). Los workers aplican 0x9F/0x63 con su copia de la lista, apuntada (ReadLog) y comprobada al abrir.
+// 9 el empalme cubre la parcela entera aunque se recorto; 10 el worker no apunta la lista indirecta que leyo (con
+// ESCRIBE_TABLAS=1); 11 sin recorte (control: 0 diferencias, menos aceptadas).
 // Registros indirectos (0x9F SET_CONTEXT_REG_INDIRECT, 0x63 SET_SH_REG_INDIRECT, 5 dwords, lista de pares en memoria
 // del juego, como en el log real del 17/12): el hilo GPU los aplica leyendo la lista; el lector la copia en una
 // lectura vigilada (seqlock) y la aplica; la parcela se corta antes (el worker no los toma). ESCRIBE_TABLAS=1: el juego
@@ -130,7 +134,7 @@ struct PairTable {
 };
 static std::mutex                              g_tables_mutex;
 static std::deque<std::unique_ptr<PairTable>> g_tables;
-static bool                                    g_write_tables = false;
+static bool                                    g_write_tables = false, g_write_tables_fast = false;
 static PairTable& Table(uint32_t index) {
 	std::lock_guard lock(g_tables_mutex);
 	return *g_tables[index];
@@ -240,12 +244,38 @@ static uint32_t Translate(const CP& cp, const uint32_t* p, Mode mode, std::vecto
 }
 
 // --- Lo que un worker deja por ranura ---
-struct SimResult {
-	std::vector<uint32_t> hashes;
-	std::vector<Read>     reads;
-	std::vector<Use>      uses;
-	bool                  spoiled = true;
+struct TableRead { // una lista de registros indirectos leida por el worker (el ReadLog real)
+	uint32_t              index;
+	std::vector<uint32_t> words;
 };
+struct SimResult {
+	std::vector<uint32_t>  hashes;
+	std::vector<Read>      reads;
+	std::vector<Use>       uses;
+	std::vector<TableRead> tables;
+	const uint32_t*        end     = nullptr; // splice_end (direccion del juego)
+	const char*            cut     = nullptr; // cut_reason
+	bool                   spoiled = true;
+};
+static std::atomic<uint64_t> g_worker_ind {0}, g_cut_parcels {0};
+// Worker: la lista con lectura vigilada (seqlock), apuntada con sus palabras; false si cambia mientras.
+static bool WorkerIndirect(CP& cp, const uint32_t* p, std::vector<TableRead>& tables) {
+	const uint32_t count = p[4] & 0x3fffu;
+	if (count == 0) return true;
+	auto&          t     = Table(p[1]);
+	const uint64_t stamp = t.version.load(std::memory_order_acquire);
+	if ((stamp & 1u) != 0) return false;
+	std::vector<uint32_t> local(count * 2);
+	for (uint32_t i = 0; i < count * 2; i++) local[i] = t.pairs[i].load(std::memory_order_relaxed);
+	std::atomic_thread_fence(std::memory_order_acquire);
+	if (t.version.load(std::memory_order_relaxed) != stamp) return false;
+	ApplyPairs(cp, local.data(), count);
+#if BUGX != 10
+	tables.push_back({p[1], std::move(local)});
+#endif
+	g_worker_ind++;
+	return true;
+}
 static SimResult g_results[Weave::ParcelSlots];
 
 static void Make(uint32_t worker, Weave::Parcel& parcel) {
@@ -253,6 +283,9 @@ static void Make(uint32_t worker, Weave::Parcel& parcel) {
 	r.hashes.clear();
 	r.reads.clear();
 	r.uses.clear();
+	r.tables.clear();
+	r.end     = nullptr;
+	r.cut     = nullptr;
 	r.spoiled = true;
 	if (parcel.cp_state == nullptr || parcel.commands == nullptr) return;
 	{
@@ -266,9 +299,18 @@ static void Make(uint32_t worker, Weave::Parcel& parcel) {
 		Weave::Parcel& parcel;
 		SimResult&     r;
 		CP&            cp;
+		const uint32_t* copy;
+		const uint32_t* made_end = nullptr;
 		bool           Dropped() const { return parcel.dropped.load(std::memory_order_relaxed); }
 		void           Marker(uint32_t id) { ApplyMarker(cp, id); }
 		uint32_t       Register(const uint32_t* p, uint64_t, const char*&) { return ApplyRegister(cp, p); }
+		uint32_t       Indirect(const uint32_t* p, uint64_t left, const char*& why) {
+			if (left < 5 || !WorkerIndirect(cp, p, r.tables)) {
+				why = "registro-indirecto";
+				return 0;
+			}
+			return 5;
+		}
 		uint32_t       Draw(const uint32_t* p, uint64_t left, const char*& why) {
 			const Weave::DrawScope scope(worker);
 			// LENTO=1: de vez en cuando un draw de worker tarda 80 ms (red de seguridad: el Hold del hilo GPU corta el
@@ -283,11 +325,34 @@ static void Make(uint32_t worker, Weave::Parcel& parcel) {
 			}
 			return Weave::Walk::Length(p[0]) <= left ? Weave::Walk::Length(p[0]) : 0;
 		}
-		void Made(const uint32_t*, uint32_t) {}
+		void Made(const uint32_t* p, uint32_t dwords) { made_end = p + dwords; }
 		void Progress(const uint32_t* p) { parcel.progress.store(static_cast<uint64_t>(p - parcel.commands->data()), std::memory_order_relaxed); }
-	} ops {worker, parcel, r, cp};
-	const char* why = Weave::Walk::Run(copy + (parcel.first - parcel.guest), copy + (parcel.end - parcel.guest), ops);
-	r.spoiled       = why != nullptr;
+	};
+	// El recorte real (Walk::RunCut): cada vuelta desde cero.
+	const auto pass = [&](const uint32_t* stop, const uint32_t*& made_end) -> const char* {
+		r.hashes.clear();
+		r.reads.clear();
+		r.uses.clear();
+		r.tables.clear();
+		cp = parcel.cp_state->cp;
+		Ops ops {worker, parcel, r, cp, copy};
+		const char* why = Weave::Walk::Run(copy + (parcel.first - parcel.guest), stop, ops);
+		made_end        = ops.made_end;
+		return why;
+	};
+	const char*     why  = nullptr;
+	const char*     cut  = nullptr;
+#if BUGX == 11
+	// (sin recorte: la primera vuelta que falla tira la parcela; igual de correcto, menos aceptadas)
+	const uint32_t* dummy = nullptr;
+	const uint32_t* stop  = pass(copy + (parcel.end - parcel.guest), dummy) == nullptr ? copy + (parcel.end - parcel.guest) : nullptr;
+#else
+	const uint32_t* stop = Weave::Walk::RunCut(copy + (parcel.first - parcel.guest), copy + (parcel.end - parcel.guest), pass, why, cut);
+#endif
+	if (stop == nullptr) return;
+	r.end     = parcel.guest + (stop - copy);
+	r.cut     = cut;
+	r.spoiled = false;
 }
 static void Release(Weave::Parcel& parcel) {
 	parcel.commands.reset();
@@ -553,10 +618,11 @@ static void Writer(uint32_t seed) {
 			g_pages[page].store((((old >> 32u) + 1) << 32u) | (rng() & 0xffffu), std::memory_order_release);
 		}
 		if (g_write_tables) {
+			std::lock_guard game(g_game); // (como las paginas: la referencia del hilo GPU ve la memoria quieta)
 			PairTable* t = nullptr;
 			{
 				std::lock_guard lock(g_tables_mutex);
-				if (!g_tables.empty()) t = g_tables[g_tables.size() - 1 - rng() % std::min<size_t>(g_tables.size(), 64)].get();
+				if (!g_tables.empty()) t = g_tables[g_tables.size() - 1 - rng() % std::min<size_t>(g_tables.size(), g_write_tables_fast ? 2048 : 64)].get();
 			}
 			if (t != nullptr) {
 				t->version.fetch_add(1, std::memory_order_acq_rel);
@@ -564,21 +630,28 @@ static void Writer(uint32_t seed) {
 				t->version.fetch_add(1, std::memory_order_release);
 			}
 		}
-		for (int i = 0; i < 200; i++) std::this_thread::yield();
+		// (ESCRIBE_TABLAS=2: el juego reescribe listas sin pausa: el hueco entre la lectura del worker y el empalme.)
+		if (!g_write_tables_fast)
+			for (int i = 0; i < 200; i++) std::this_thread::yield();
 	}
 }
 
 // --- Hilo GPU ---
 struct GpuStats {
 	uint64_t draws = 0, spliced_draws = 0, self_draws = 0, opened = 0, accepted = 0, diffs = 0, miscounts = 0;
-	uint64_t reject_cmds = 0, reject_regs = 0, reject_reads = 0, reject_uses = 0, reject_spoiled = 0, reject_late = 0,
+	uint64_t reject_tables = 0, reject_cmds = 0, reject_regs = 0, reject_reads = 0, reject_uses = 0, reject_spoiled = 0, reject_late = 0,
 	         reject_worker = 0;
 };
 static GpuStats g_s;
+static uint32_t rng_open() {
+	static std::mt19937 rng(31);
+	return static_cast<uint32_t>(rng());
+}
 
 int main(int argc, char** argv) {
 	const uint64_t submissions = argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 20000;
 	g_write_tables = std::getenv("ESCRIBE_TABLAS") != nullptr;
+	g_write_tables_fast = g_write_tables && std::strcmp(std::getenv("ESCRIBE_TABLAS"), "2") == 0;
 	if (const char* e = std::getenv("ESCENARIO"); e != nullptr && std::strcmp(e, "computo") == 0) g_compute_start = true;
 	// Vigia: si el hilo GPU no avanza en 20 s, esta colgado (pantalla negra).
 	std::thread([] {
@@ -701,7 +774,13 @@ int main(int argc, char** argv) {
 						auto& r = g_results[serial % Weave::ParcelSlots];
 						if (r.spoiled) return reject(g_s.reject_spoiled);
 						const size_t offset = static_cast<size_t>(parcel.first - parcel.guest);
-						const size_t bytes  = static_cast<size_t>(parcel.end - parcel.first) * 4;
+#if BUGX == 9
+						const uint32_t* splice_end = parcel.end; // (el empalme cubre la parcela entera aunque se recorto)
+#else
+						const uint32_t* splice_end = r.end;
+#endif
+						if (splice_end == nullptr || splice_end <= parcel.first || splice_end > parcel.end) return reject(g_s.reject_spoiled);
+						const size_t bytes  = static_cast<size_t>(splice_end - parcel.first) * 4;
 #if BUGX != 1
 						if (std::memcmp(parcel.commands->data() + offset, packet, bytes) != 0) return reject(g_s.reject_cmds);
 #endif
@@ -713,9 +792,30 @@ int main(int argc, char** argv) {
 						}
 #endif
 						std::lock_guard game(g_game); // la memoria quieta: revalidar y referencia a la vez
+						// ESCRIBE_TABLAS=2: el juego reescribe una lista indirecta de la parcela justo antes de abrirla (tras
+						// la lectura del worker): el empalme tiene que verlo.
+						if (g_write_tables_fast && rng_open() % 4 == 0) {
+							for (const uint32_t* q = packet; q < parcel.end;) {
+								const auto pk = Weave::Walk::Classify(q, static_cast<uint64_t>(parcel.end - q));
+								if (pk.kind == Weave::Walk::Kind::Indirect && (q[4] & 0x3fffu) != 0) {
+									auto& t = Table(q[1]);
+									t.version.fetch_add(1);
+									t.pairs[1].store(t.pairs[1].load() ^ 1u);
+									t.version.fetch_add(1);
+									break;
+								}
+								q += pk.dwords != 0 ? pk.dwords : 1;
+							}
+						}
 #if BUGX != 3
 						for (const auto& read: r.reads)
 							if (g_pages[read.page].load() != read.value) return reject(g_s.reject_reads);
+						// (WeaveProgramReadsStill: las listas indirectas que leyo el worker, iguales ahora)
+						for (const auto& t: r.tables) {
+							auto& table = Table(t.index);
+							for (size_t i = 0; i < t.words.size(); i++)
+								if (table.pairs[i].load() != t.words[i]) return reject(g_s.reject_tables);
+						}
 #endif
 #if BUGX != 4
 						{
@@ -729,12 +829,15 @@ int main(int argc, char** argv) {
 						// Referencia: los draws del tramo desde el estado del hilo GPU, en un hilo.
 						CP              ref = gpu;
 						const uint32_t* q   = packet;
-						const uint32_t* end = parcel.end;
+						const uint32_t* end = splice_end;
 						size_t          i   = 0;
 						while (q < end) {
 							const auto pk = Weave::Walk::Classify(q, static_cast<uint64_t>(end - q));
 							if (pk.kind == Weave::Walk::Kind::Register) q += ApplyRegister(ref, q);
-							else {
+							else if (pk.kind == Weave::Walk::Kind::Indirect) {
+								GpuIndirect(ref, q);
+								q += pk.dwords;
+							} else {
 								if (pk.kind == Weave::Walk::Kind::Marker) ApplyMarker(ref, pk.marker);
 								if (pk.kind == Weave::Walk::Kind::Draw) {
 									const uint32_t h = Translate(ref, q, Mode::Peek, nullptr, nullptr);
@@ -745,7 +848,8 @@ int main(int argc, char** argv) {
 							}
 						}
 						if (i != r.hashes.size()) g_s.diffs++;
-						spliced = {.base = parcel.guest, .first = parcel.first, .end = parcel.end,
+						if (r.cut != nullptr) g_cut_parcels++;
+						spliced = {.base = parcel.guest, .first = parcel.first, .end = splice_end,
 						           .expected = static_cast<uint32_t>(r.hashes.size()), .seen = 0, .active = true};
 #if BUGX == 5
 						spliced.expected++;
@@ -828,6 +932,10 @@ int main(int argc, char** argv) {
 	            (unsigned long long)g_s.reject_spoiled, (unsigned long long)g_s.reject_worker,
 	            (unsigned long long)g_s.reject_late, (unsigned long long)g_syncs.load(),
 	            (unsigned long long)g_sync_missed.load(), (unsigned long long)g_lost_step.load(), secs);
+	std::printf("recorte: aceptadas recortadas %llu; registros indirectos aplicados por los workers %llu; listas "
+	            "cambiadas al abrir (rechazo) %llu\n",
+	            (unsigned long long)g_cut_parcels.load(), (unsigned long long)g_worker_ind.load(),
+	            (unsigned long long)g_s.reject_tables);
 	std::printf("DIFERENCIAS %llu, DESCUADRES %llu\n", (unsigned long long)g_s.diffs, (unsigned long long)g_s.miscounts);
 	std::printf("registros indirectos 0x9F/0x63: seguidos por el lector %llu, pierde el paso %llu; estado comprobado "
 	            "frente al hilo GPU %llu, distinto %llu\n",

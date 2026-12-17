@@ -18,7 +18,8 @@ namespace Weave::Walk {
 inline constexpr uint32_t OpNop = 0x10, OpIndexBufferSize = 0x13, OpIndexBase = 0x26, OpDrawIndex2 = 0x27,
                           OpIndexType = 0x2A, OpDrawIndexAuto = 0x2D, OpNumInstances = 0x2F,
                           OpDrawIndexOffset2 = 0x35, OpDispatchDrawPreamble = 0x3A, OpSetContextReg = 0x69,
-                          OpSetShReg = 0x76, OpSetUconfigReg = 0x79, OpSetUconfigRegIndex = 0x7A;
+                          OpSetShReg = 0x76, OpSetUconfigReg = 0x79, OpSetUconfigRegIndex = 0x7A,
+                          OpSetShRegIndirect = 0x63, OpSetUconfigRegIndirect = 0x64, OpSetContextRegIndirect = 0x9F;
 inline constexpr uint32_t MarkerTag = 0x68750000u; // un NOP de longitud cero cuyo primer dword es un marcador
 
 [[nodiscard]] constexpr uint32_t Opcode(uint32_t header) noexcept {
@@ -28,7 +29,11 @@ inline constexpr uint32_t MarkerTag = 0x68750000u; // un NOP de longitud cero cu
 	return ((header >> 16u) & 0x3fffu) + 2u;
 }
 
-enum class Kind : uint8_t { Cut, Skip, Marker, Register, Draw };
+// Indirect: SET_CONTEXT_REG_INDIRECT (0x9F), SET_SH_REG_INDIRECT (0x63), SET_UCONFIG_REG_INDIRECT (0x64), 5 dwords sin
+// predicado: registros de una lista en memoria del juego. El lector y el worker los aplican con su copia de la lista
+// (el worker la apunta en su ReadLog: el empalme la vuelve a leer); si no pueden, el lector pierde el paso y el worker
+// recorta la parcela antes.
+enum class Kind : uint8_t { Cut, Skip, Marker, Register, Draw, Indirect };
 struct Packet {
 	Kind     kind   = Kind::Cut;
 	uint32_t dwords = 0; // con la cabecera
@@ -61,6 +66,9 @@ struct Packet {
 		case OpIndexBase:
 		case OpIndexBufferSize:
 		case OpNumInstances: return {Kind::Register, dwords, 0};
+		case OpSetShRegIndirect:
+		case OpSetUconfigRegIndirect:
+		case OpSetContextRegIndirect: return dwords == 5 ? Packet {Kind::Indirect, dwords, 0} : Packet {};
 		case OpDrawIndex2:
 		case OpDispatchDrawPreamble:
 		case OpDrawIndexOffset2:
@@ -69,14 +77,16 @@ struct Packet {
 	}
 }
 
-// El recorrido de [begin, end): Ops da Dropped(), Marker(id), Register(p, left) y Draw(p, left) (los dwords que tomo
-// el manejador, o 0 con `why` puesto: rechazado), Made(p, dwords) tras cada draw hecho y Progress(p). Devuelve el
-// motivo por el que se dejo la parcela, o null si se hizo entera.
+inline constexpr const char* DroppedWhy = "soltada";
+
+// El recorrido de [begin, end): Ops da Dropped(), Marker(id), Register(p, left), Indirect(p, left) y Draw(p, left) (los
+// dwords que tomo el manejador, o 0 con `why` puesto: rechazado), Made(p, dwords) tras cada draw hecho y Progress(p).
+// Devuelve el motivo por el que se dejo la parcela, o null si se hizo entera.
 template <class Ops>
 [[nodiscard]] const char* Run(const uint32_t* begin, const uint32_t* end, Ops& ops) {
 	const uint32_t* p = begin;
 	while (p < end) {
-		if (ops.Dropped()) return "soltada";
+		if (ops.Dropped()) return DroppedWhy;
 		const auto left   = static_cast<uint64_t>(end - p);
 		const auto packet = Classify(p, left);
 		uint32_t   taken  = packet.dwords;
@@ -86,6 +96,7 @@ template <class Ops>
 			case Kind::Skip: break;
 			case Kind::Marker: ops.Marker(packet.marker); break;
 			case Kind::Register: taken = ops.Register(p, left, why); break;
+			case Kind::Indirect: taken = ops.Indirect(p, left, why); break;
 			case Kind::Draw: taken = ops.Draw(p, left, why); break;
 		}
 		if (why != nullptr) return why;
@@ -94,6 +105,34 @@ template <class Ops>
 		p += taken;
 		ops.Progress(p);
 	}
+	return nullptr;
+}
+
+// wolv-weave-b: el recorte. Un draw rechazado ya no tira la parcela entera: `pass(stop, why, made_end)` traduce
+// [begin, stop) desde cero (estado, grabacion, deudas, lecturas y losa limpios) y da el motivo (null: entera) y el final
+// del ultimo draw hecho (null: ninguno). Si falla con draws hechos, se vuelve a traducir solo hasta el final del ultimo
+// (los registros que siguen los aplica el hilo GPU como siempre, fuera del tramo empalmado). `stop` baja en cada vuelta
+// (como mucho MaxPasses). Devuelve el final del tramo hecho, o null con `why` (nada que empalmar); `cut_why`: el motivo
+// del primer recorte (null: no se recorto). "soltada" no se recorta (el hilo GPU ya va por delante).
+inline constexpr uint32_t MaxPasses = 4;
+template <class Pass>
+[[nodiscard]] const uint32_t* RunCut(const uint32_t* begin, const uint32_t* end, Pass&& pass, const char*& why,
+                                     const char*& cut_why) {
+	why                  = nullptr;
+	cut_why              = nullptr;
+	const uint32_t* stop = end;
+	for (uint32_t i = 0; i < MaxPasses; i++) {
+		const uint32_t* made_end = nullptr;
+		const char*     failed   = pass(stop, made_end);
+		if (failed == nullptr) return stop;
+		if (failed == DroppedWhy || made_end == nullptr || made_end <= begin || made_end >= stop) {
+			why = failed;
+			return nullptr;
+		}
+		if (cut_why == nullptr) cut_why = failed;
+		stop = made_end;
+	}
+	why = "recortes";
 	return nullptr;
 }
 

@@ -162,6 +162,11 @@ struct Ops {
 		return why ? 0 : taken;
 	}
 	uint32_t Register(const uint32_t* q, uint64_t, const char*& why) { return Run1(q, why, false); }
+	// (Este generador no hace registros indirectos: los cubre sim-camino.)
+	uint32_t Indirect(const uint32_t*, uint64_t, const char*& why) {
+		why = "registro-indirecto";
+		return 0;
+	}
 	uint32_t Draw(const uint32_t* q, uint64_t, const char*& why) { return Run1(q, why, true); }
 	void Made(const uint32_t*, uint32_t) {}
 	void Progress(const uint32_t*) {}

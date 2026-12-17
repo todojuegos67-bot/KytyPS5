@@ -244,6 +244,11 @@ struct Result {
 	// registro de buferes e imagenes cuando el worker empezo (RegisteredSince, StillResolved).
 	std::shared_ptr<Libs::Graphics::WeaveBufferUses> buffer_uses;
 	uint64_t                                         buffer_epoch = 0, image_epoch = 0;
+	// wolv-weave-b (recorte, Walk::RunCut): el final del tramo hecho (direccion del juego; el paquete tras su ultimo draw:
+	// `end` de la parcela si se hizo entera) y el motivo del recorte (null: entera). El empalme solo cubre
+	// [first, splice_end).
+	const uint32_t* splice_end = nullptr;
+	const char*     cut_reason = nullptr;
 };
 
 // A parcel's slot. Free, then the reader's (Filling) until published (Cut); a worker takes it (Taken) and finishes it

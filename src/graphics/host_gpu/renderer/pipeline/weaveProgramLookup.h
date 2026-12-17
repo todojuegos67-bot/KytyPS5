@@ -19,6 +19,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -61,6 +62,9 @@ enum class Miss : uint8_t {
 struct Lookup {
 	Miss miss = Miss::None;
 };
+
+// Reintentos de try_lock del walk_mutex de un programa antes de "programa-ocupado" (cada uno cede el hilo).
+inline constexpr uint32_t BusyTries = 64;
 
 // Las lecturas de memoria del juego de una parcela, con sus bytes exactos (sin hash: sin colisiones).
 class ReadLog {
@@ -184,6 +188,12 @@ template <class State, class Map, class Set, class Key, class WalkFn, class Fits
 	auto& state  = StatesOf<State>(worker).For(&source);
 	{
 		std::unique_lock walk_lock(source.walk_mutex, std::try_to_lock);
+		// wolv-weave-b: el recorrido de otro hilo dura microsegundos; reintentar un poco (sin esperar nunca en el
+		// mutex: try_lock y ceder el hilo, como mucho BusyTries veces) antes de dar "programa-ocupado".
+		for (uint32_t i = 0; i < BusyTries && !walk_lock.owns_lock(); i++) {
+			std::this_thread::yield();
+			(void)walk_lock.try_lock();
+		}
 		if (!walk_lock.owns_lock()) {
 			return miss(Miss::Busy);
 		}
