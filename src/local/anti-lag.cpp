@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -48,6 +51,36 @@ bool MarkAtPad() {
 	}();
 	return pad;
 }
+
+// (Traído de todojuegos67-bot/kytyps5, GPL-2: our Anti-Lag normal / ultra.) KYTY_LOWLAT=1 (the launcher's "Anti-Lag" /
+// "Anti-Lag Ultra", any GPU, nothing on the swapchain or the driver): at the game's controller read, its thread waits
+// (at most 50 ms) until no more than KYTY_LOWLAT_QUEUE (2 normal, 1 ultra) of its frames are flipped and not yet
+// presented, so the input of a frame is read as late as the queue allows. Off while AMD Anti-Lag 2 runs.
+int OwnQueue() {
+	static const int queue = [] {
+		const char* value = std::getenv("KYTY_LOWLAT_QUEUE");
+		return value != nullptr && std::atoi(value) == 1 ? 1 : 2;
+	}();
+	return queue;
+}
+bool OwnOn() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_LOWLAT");
+		const bool  set   = value != nullptr && std::atoi(value) != 0;
+		if (set) {
+			std::printf("[anti-lag] el nuestro: %s (como mucho %d fotogramas en cola; espera en la lectura del mando)\n",
+			            OwnQueue() == 1 ? "Ultra" : "Normal", OwnQueue());
+			std::fflush(stdout);
+		}
+		return set;
+	}();
+	return on;
+}
+std::atomic<uint64_t>   g_own_flipped {0};   // own frame index of the last flip
+std::atomic<uint64_t>   g_own_presented {0}; // newest own frame presented
+std::mutex              g_own_mutex;
+std::condition_variable g_own_cv;
+std::atomic<uint64_t>   g_own_waits {0}, g_own_waited_us {0};
 
 } // namespace
 
@@ -125,6 +158,29 @@ bool Enabled() {
 }
 
 void Input() {
+	if (g_update == nullptr && OwnOn()) {
+		const uint64_t limit = static_cast<uint64_t>(OwnQueue());
+		const auto     ahead = [limit] {
+			return g_own_flipped.load(std::memory_order_acquire) > g_own_presented.load(std::memory_order_acquire) + limit;
+		};
+		if (ahead()) {
+			const auto start = std::chrono::steady_clock::now();
+			{
+				std::unique_lock lock(g_own_mutex);
+				g_own_cv.wait_for(lock, std::chrono::milliseconds(50), [&] { return !ahead(); });
+			}
+			const auto us    = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
+			const auto n     = g_own_waits.fetch_add(1, std::memory_order_relaxed) + 1;
+			const auto total = g_own_waited_us.fetch_add(us, std::memory_order_relaxed) + us;
+			if (n % 600 == 0) {
+				std::printf("[anti-lag] esperas en el mando: %llu, %.2f s en total\n", static_cast<unsigned long long>(n),
+				            static_cast<double>(total) / 1e6);
+				std::fflush(stdout);
+			}
+		}
+		return;
+	}
 	if (g_update == nullptr || !MarkAtPad()) return;
 	// (The first read after a flip: Demon's Souls reads the pad once a tick, other games may read it more often.)
 	const auto flips = g_flips.load(std::memory_order_acquire);
@@ -134,7 +190,7 @@ void Input() {
 }
 
 uint64_t Flip() {
-	if (g_update == nullptr) return 0;
+	if (g_update == nullptr) return OwnOn() ? g_own_flipped.fetch_add(1, std::memory_order_acq_rel) + 1 : 0;
 	if (!MarkAtPad()) {
 		// The flip's frame is presented next; the input of the frame after it starts here.
 		const auto frame = g_input_frame.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -184,6 +240,16 @@ VkResult QueueSubmit(VkQueue queue, const VkSubmitInfo& info, PFN_vkQueueSubmit 
 
 void Present(uint64_t frame) {
 	// (Each frame's present once, in order: a frame shown again or older than one presented is not marked.)
+	if (g_update == nullptr && frame != 0 && OwnOn()) {
+		uint64_t presented = g_own_presented.load(std::memory_order_relaxed);
+		while (frame > presented && !g_own_presented.compare_exchange_weak(presented, frame, std::memory_order_acq_rel)) {
+		}
+		{
+			std::lock_guard lock(g_own_mutex); // (no lost wake-up between the waiter's check and its wait)
+		}
+		g_own_cv.notify_all();
+		return;
+	}
 	if (g_update == nullptr || frame == 0) return;
 	auto presented = g_presented.load(std::memory_order_relaxed);
 	if (frame <= presented || !g_presented.compare_exchange_strong(presented, frame, std::memory_order_acq_rel)) return;
