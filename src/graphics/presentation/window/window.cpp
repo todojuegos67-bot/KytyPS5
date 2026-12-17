@@ -1486,6 +1486,10 @@ static void FullscreenDisplayMode(WindowContext& context) {
 		                                   : "the display offers no mode of that height (DSR/VSR off?)",
 		            desktop.w, desktop.h);
 		std::fflush(stdout);
+		// (17/12, como el fork del usuario: alli KYTY_DISPLAY_MODE era el "else" de este bloque) con la salida elegida,
+		// por debajo del escritorio NUNCA se cambia el monitor: KYTY_DISPLAY_MODE no se mira (cambiaba el monitor a 1080 a
+		// 240 Hz sobre un escritorio 1440: escritorio, HUD y metricas estirados). Por encima (DSR 4K) ya cambio arriba.
+		return;
 	}
 	if (const char* mode = std::getenv("KYTY_DISPLAY_MODE"); mode != nullptr) {
 		int w = 0, h = 0;
