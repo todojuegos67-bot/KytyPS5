@@ -2047,7 +2047,8 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// Reflex y camara instantanea apagados hasta probarlos uno a uno.
 	// (17/12) KYTY_MEM_NATIVA encendida otra vez: las 3 partidas con ella desde main (05:44, 05:46, 06:42) se quedaron en
 	// negro sin ningun flip; ahora el vigia no hace nada hasta 600 flips del juego (local/mem-nativa.h, Ready).
-	env.Default("KYTY_MEM_NATIVA", "1");
+	// (17/12 07:27) KYTY_MEM_NATIVA apagada DEFINITIVAMENTE: en cuanto el vigia empezo a vigilar (segundo 36) el juego paso
+	// de 60-83 fps a congelones de 5 s (log 20261217-072658-730). No se vuelve a encender sin arreglo probado.
 	env.Default("KYTY_GPU_ONLY_OFFLOAD", "0");
 	// (11-13) PCs of 20 GB or less: the image upload ring (host-visible memory the driver charges to commit) 128 MiB
 	// instead of 256, set at creation; per-frame uploads are 6-30 MB. Nothing moved at runtime.
