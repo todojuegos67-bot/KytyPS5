@@ -3079,6 +3079,9 @@ void ApplyPreset(Settings* s, const std::string& preset) {
 
 
 int ModeMaxOutputHeight(const Settings& s) {
+	// (17/12, el usuario: "tiene que elegir la que le pones siempre; uso DSR") Sin tope: la resolucion elegida manda
+	// siempre (pantalla y salida del reescalador), en todos los modos. Los modos solo ponen su resolucion al elegirlos.
+	if (true) return 0;
 	// (12-10 f, el usuario: "lo UNICO que va a 4K es Extremo y PS5 Calidad") Tope de salida de cada modo: nada (resolucion
 	// guardada, escritorio 4K / DSR, KYTY_OUTPUT_MAX_HEIGHT, logica Souls / DLSS) los sube; por debajo, la del jugador.
 	if (s.souls_mode == "equilibrado") return 1440; // (12-10 g, el usuario) Souls equilibrado 1440p
