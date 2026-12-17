@@ -58,8 +58,8 @@ uint64_t CpuListMask(const char* list);
 // thread's back; Linux: sched_getaffinity); 0 when unknown. SetCurrentThreadAffinity: the calling thread on those CPUs.
 uint64_t CurrentThreadAffinity();
 // (ramsim) Traido de todojuegos67-bot/kytyps5 (GPL-2, port viejo ram-guard.cpp HoldRamBallast / sim-ram5/6):
-// KYTY_SIMULATE_RAM_MB=<n> como un PC real de n MiB entero. HoldRamBallast (una vez, antes de que el juego reserve su
-// memoria): un lastre fijo de (RAM de este PC - RAM visible del simulado) comprometido y bloqueado en RAM, nunca mas de lo
+// KYTY_SIMULATE_RAM_MB=<n> como un PC real de n MiB entero. HoldRamBallast (una vez, al crear el asignador de Vulkan,
+// en segundo plano): un lastre fijo de (RAM de este PC - RAM visible del simulado) comprometido y bloqueado en RAM, nunca mas de lo
 // disponible menos 1 GiB; Windows lo libera al cerrar. Sin la variable: nada. Linux: nada.
 void     HoldRamBallast();
 uint64_t RamBallastBytes();                    // el lastre bloqueado ahora (bytes; 0 sin simulacion)

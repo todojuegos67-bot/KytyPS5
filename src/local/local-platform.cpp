@@ -2648,7 +2648,9 @@ uint32_t SimGrow(uint32_t n) {
 	std::thread workers[8];
 	for (uint32_t i = 0; i < n; i++)
 		workers[i] = std::thread([&blocks, i] {
-			void* p = VirtualAlloc(nullptr, kSimChunk, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+			// (17/12) MEM_TOP_DOWN: arriba del todo del espacio de direcciones. Abajo (por defecto) 47 GB de bloques pisaban
+			// las direcciones fijas del juego (0x800000000+: g_invalid_memory, log 20261217-081938-481).
+			void* p = VirtualAlloc(nullptr, kSimChunk, MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN, PAGE_READWRITE);
 			if (p != nullptr && VirtualLock(p, kSimChunk) == 0) { // (VirtualLock trae las paginas: no hace falta tocarlas)
 				VirtualFree(p, 0, MEM_RELEASE);
 				p = nullptr;
@@ -2697,9 +2699,13 @@ void SimRamReport(double ms) {
 	std::fflush(stdout);
 }
 
-// Si al arrancar falto RAM (otros programas la tenian): crece cuando se libera, nunca se devuelve.
+// Como el port viejo (ram-guard.cpp SimRamThread): el llenado en segundo plano mientras arranca el juego; si falto RAM
+// (otros programas o el juego la tenian): crece cuando se libera, nunca se devuelve.
 void SimRamThread() {
 	SetThreadDescription(GetCurrentThread(), L"Kyty.SimRam");
+	const auto t0 = std::chrono::steady_clock::now();
+	SimFill();
+	SimRamReport(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 	bool told = false;
 	while (g_ram_ballast_bytes.load(std::memory_order_relaxed) + kSimChunk <= g_sim_target) {
 		std::this_thread::sleep_for(std::chrono::seconds(5));
@@ -2732,11 +2738,18 @@ void HoldRamBallast() {
 		g_sim_target = (status.ullTotalPhys - (g_sim_visible << 20u)) / kSimChunk * kSimChunk;
 		// (Las llamadas al working set pasan por el minimo del lastre; el maximo propio del juego es la RAM simulada.)
 		SimRamInstall(g_sim_visible << 20u, g_sim_visible << 20u);
-		// Antes de que el juego reserve su memoria: el primer llenado aqui mismo (8 bloques a la vez), el resto en segundo plano.
-		const auto t0 = std::chrono::steady_clock::now();
-		SimFill();
-		SimRamReport(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-		if (g_ram_ballast_bytes.load(std::memory_order_relaxed) + kSimChunk <= g_sim_target) std::thread(SimRamThread).detach();
+		// (17/12) Como el port viejo: se llama al crear el asignador de Vulkan (vma.cpp, donde iba RamGuard::Start), con la
+		// memoria del juego ya reservada, y se llena en segundo plano. Nunca deja menos de 1 GiB disponible: lo que el juego,
+		// Windows y los demas programas ya usan no se le quita (si falta, el lastre se queda corto: REDUCIDO).
+		std::printf("[ram-sim] PC de %.1f GB simulado: lastre previsto = RAM de este PC %llu MiB - RAM visible del simulado %llu MiB "
+		            "= %llu MiB (motivo: Windows, los demas programas y el juego se reparten %llu MiB como en ese PC; nunca menos "
+		            "de 1024 MiB disponibles; disponible ahora %llu MiB). Se bloquea en segundo plano, arriba del espacio de "
+		            "direcciones.\n",
+		            static_cast<double>(g_sim_visible) / 1024.0, static_cast<unsigned long long>(status.ullTotalPhys >> 20u),
+		            static_cast<unsigned long long>(g_sim_visible), static_cast<unsigned long long>(g_sim_target >> 20u),
+		            static_cast<unsigned long long>(g_sim_visible), static_cast<unsigned long long>(status.ullAvailPhys >> 20u));
+		std::fflush(stdout);
+		std::thread(SimRamThread).detach();
 	});
 }
 

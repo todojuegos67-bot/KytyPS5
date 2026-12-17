@@ -135,11 +135,8 @@ static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& 
 	Config::Load(cfg);
 	subsystems.Initialize<Log::Lifecycle>();
 
-	// (ramsim) KYTY_SIMULATE_RAM_MB (lanzador: RAM simulada 8/16): el lastre de RAM del PC simulado, bloqueado antes de que
-	// el juego reserve su memoria (Memory::Lifecycle, abajo). Sin la variable: nada.
-	// (17/12 08:20) Apagado salvo KYTY_SIM_RAM_LASTRE=1: con el lastre (48 GB bloqueados en este proceso) el juego se
-	// quedo sin memoria al cargar (log 20261217-081938-481: g_invalid_memory, RAM libre 2,7 GB, working set 51 GB).
-	if (const char* l = std::getenv("KYTY_SIM_RAM_LASTRE"); l != nullptr && l[0] == '1') LocalPlatform::HoldRamBallast();
+	// (ramsim) El lastre de RAM simulada ya no se pone aqui: va en vma.cpp (como el port viejo), con la memoria del juego ya
+	// reservada (aqui, antes, sus bloques pisaron las direcciones fijas del juego: log 20261217-081938-481).
 
 	if (Common::File::IsFileExisting(param_json)) {
 		Loader::SystemContentLoadParamSfo(param_json);

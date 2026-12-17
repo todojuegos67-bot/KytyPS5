@@ -163,6 +163,9 @@ bool GraphicContext::CreateAllocator() {
 		if (physical_device_memory_properties.memoryHeaps[i].flags & vk::MemoryHeapFlagBits::eDeviceLocal)
 			video_memory = std::max<uint64_t>(video_memory, physical_device_memory_properties.memoryHeaps[i].size);
 	reduce_texture_levels = video_memory - std::min(video_memory, simulation_ballast_bytes) <= (uint64_t {12} << 30u);
+	// (ramsim) KYTY_SIMULATE_RAM_MB (lanzador: RAM simulada 8/16): el lastre del PC simulado, aqui como en el port viejo
+	// (RamGuard::Start en vma.cpp), en segundo plano. Sin la variable: nada.
+	LocalPlatform::HoldRamBallast();
 	if (reserved != 0) {
 		std::printf("Video memory: %" PRIu64 " MiB of budget, %" PRIu64 " MiB of it left to frame generation and super "
 		            "resolution: %s\n",
