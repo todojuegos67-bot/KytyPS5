@@ -25,9 +25,11 @@
 #include "loader/systemContent.h"
 #include "loader/timer.h"
 #include "local/local-platform.h"
+#include "local/espera-giro.h"
 
 #include <cstdlib>
 #include <filesystem>
+#include <string>
 #include <thread>
 
 namespace Emulator {
@@ -204,6 +206,21 @@ void Run(const RunOptions& options) {
 	if (const char* game_cpus = std::getenv("KYTY_GAME_CPUS"); game_cpus != nullptr && *game_cpus != '\0') {
 		const bool ok = LocalPlatform::SetProcessDefaultCpuList(game_cpus);
 		std::printf("[x3d] CPU sets: hilos del juego en KYTY_GAME_CPUS=%s%s\n", game_cpus, ok ? "" : " (fallo: todas las CPU)");
+		std::fflush(stdout);
+	}
+
+	// [hilos] (traído de todojuegos67-bot/kytyps5, GPL-2): optimizaciones de hilos activas en este arranque.
+	{
+		const auto env = [](const char* k, const char* def) {
+			const char* v = std::getenv(k);
+			return v != nullptr && *v != '\0' ? v : def;
+		};
+		std::printf("[hilos] %u CPUs logicas%s | espera-giro (cerrojos que aparcan, <=16 CPUs): %s%s | espera-lote "
+		            "(KYTY_ESPERA_LOTE): %s | X3D KYTY_GAME_CPUS: %s | spin gate (KYTY_SPIN_GATE): %s\n",
+		            EsperaGiro::Cpus(), SimCpus::N() != 0 ? " (simuladas KYTY_SIM_CPUS)" : "",
+		            EsperaGiro::On() ? "SI" : "no", EsperaGiro::On() && !EsperaGiro::AparcarActivo() ? " (Sleep(1), KYTY_APARCAR=0)" : "",
+		            std::string(env("KYTY_ESPERA_LOTE", "1")) == "0" ? "no" : "SI", env("KYTY_GAME_CPUS", "todas"),
+		            env("KYTY_SPIN_GATE", "por defecto"));
 		std::fflush(stdout);
 	}
 
