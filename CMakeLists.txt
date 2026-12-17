@@ -510,6 +510,21 @@ add_custom_command(
 	VERBATIM
 )
 list(APPEND kyty_emulator_src "${ssr_header}")
+# Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_GODRAYS, la luz volumétrica y las motas (godrays.comp).
+set(godrays_source "${KYTY_SOURCE_DIR}/local/godrays.comp")
+set(godrays_spv "${gpu_tiler_generated_dir}/godrays.spv")
+set(godrays_header "${gpu_tiler_generated_dir}/godrays_spv.h")
+add_custom_command(
+	OUTPUT "${godrays_header}"
+	COMMAND ${CMAKE_COMMAND} -E make_directory "${gpu_tiler_generated_dir}"
+	COMMAND "${KYTY_GLSLANG_VALIDATOR}" -V --target-env vulkan1.3 -Os
+	        -o "${godrays_spv}" "${godrays_source}"
+	COMMAND ${CMAKE_COMMAND} -DINPUT=${godrays_spv} -DOUTPUT=${godrays_header}
+	        -DSYMBOL=GODRAYS_SPV -P "${KYTY_SOURCE_DIR}/embed_spirv.cmake"
+	DEPENDS "${godrays_source}" "${KYTY_SOURCE_DIR}/embed_spirv.cmake"
+	VERBATIM
+)
+list(APPEND kyty_emulator_src "${godrays_header}")
 # Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_KBM_WARP, la cámara instantánea (kbm-warp.comp).
 set(kbm_warp_source "${KYTY_SOURCE_DIR}/local/kbm-warp.comp")
 set(kbm_warp_spv "${gpu_tiler_generated_dir}/kbm_warp.spv")
@@ -585,6 +600,8 @@ list(APPEND kyty_emulator_src
 	"${KYTY_SOURCE_DIR}/local/ssgi.cpp"
 	"${KYTY_SOURCE_DIR}/local/ssr.h" # Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_SSR
 	"${KYTY_SOURCE_DIR}/local/ssr.cpp"
+	"${KYTY_SOURCE_DIR}/local/godrays.h" # Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_GODRAYS / KYTY_MOTES
+	"${KYTY_SOURCE_DIR}/local/godrays.cpp"
 	"${KYTY_SOURCE_DIR}/local/kbm-warp.h" # Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_KBM_WARP
 	"${KYTY_SOURCE_DIR}/local/kbm-warp.cpp"
 	"${KYTY_SOURCE_DIR}/local/perf-overlay.h"

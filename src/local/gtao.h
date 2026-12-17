@@ -16,7 +16,7 @@ namespace Libs::Graphics::FrameGen {
 bool GtaoApply(vk::CommandBuffer command, UpscaleInputs& inputs, GraphicContext* graphics);
 // [efectos]: la línea de arranque (una vez) y el contador cada 5 s; se llama una vez por fotograma desde RunUpscale.
 struct EfectosHechos {
-	bool ssgi = false, gtao = false, ssr = false;
+	bool ssgi = false, gtao = false, ssr = false, godrays = false;
 };
 void EfectosTick(const EfectosHechos& done);
 

@@ -15,6 +15,8 @@
 #include "local/gtao.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_GTAO
 #include "local/ssgi.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_SSGI
 #include "local/ssr.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_SSR
+#include "local/godrays.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_GODRAYS / KYTY_MOTES
+#include "local/port-live.h" // (rt_off: la luz volumetrica apagada en vivo desde el menu)
 #include "local/gbuf-captura.h" // (fork-weave-efectos) la copia del G-buffer
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/recompiler/ir/ResourceSnapshot.h"
@@ -421,15 +423,18 @@ void RunUpscale(const UpscaleRecord& record, const vk::detail::DispatchLoaderDyn
 	// (Traído de todojuegos67-bot/kytyps5, GPL-2.) KYTY_GTAO: la oclusión ambiental sobre el color a la resolución 3D,
 	// antes de la DoF (la DoF difumina el resultado, como en nuestro fork) y del reescalador. Solo lee lo que este
 	// fotograma ya trae (color, profundidad, movimiento, proyección). Apagado: ni copia de las entradas.
-	// Orden del fork viejo: SSGI, GTAO, SSR (y luego la DoF). Cada pase lee la salida del anterior.
+	// Orden del fork viejo: SSGI, GTAO, SSR, godrays (y luego la DoF). Cada pase lee la salida del anterior.
 	FrameGen::UpscaleInputs fx_inputs;
 	FrameGen::EfectosHechos fx_done;
-	if ((FrameGen::SsgiLevel() > 0 || FrameGen::GtaoLevel() > 0 || FrameGen::SsrLevel() > 0) && record.graphics != nullptr) {
+	if ((FrameGen::SsgiLevel() > 0 || FrameGen::GtaoLevel() > 0 || FrameGen::SsrLevel() > 0 || FrameGen::GodraysLevel() > 0) &&
+	    record.graphics != nullptr) {
 		fx_inputs   = record.inputs;
 		fx_done.ssgi = FrameGen::SsgiApply(record.command, fx_inputs, record.graphics);
 		fx_done.gtao = FrameGen::GtaoApply(record.command, fx_inputs, record.graphics);
 		fx_done.ssr  = FrameGen::SsrApply(record.command, fx_inputs, record.graphics);
-		if (fx_done.ssgi || fx_done.gtao || fx_done.ssr) up_inputs = &fx_inputs;
+		if ((PortLive::rt_off.load(std::memory_order_relaxed) & 4) == 0) // (menu: Luz volumetrica apagada en vivo)
+			fx_done.godrays = FrameGen::GodraysApply(record.command, fx_inputs, record.graphics);
+		if (fx_done.ssgi || fx_done.gtao || fx_done.ssr || fx_done.godrays) up_inputs = &fx_inputs;
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
 		LocalVulkanRecording::InvalidateReplayState(); // (the passes' pipelines)
 #endif

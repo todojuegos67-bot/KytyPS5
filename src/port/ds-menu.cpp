@@ -3906,6 +3906,11 @@ void Draw(float width, float height) {
 					          "Sombra suave en rincones, bajo mesas y entre objetos (GTAO). Solo con DLSS, XeSS o FSR. Bajo ~0,3 ms, Medio ~0,7 ms, Alto ~1 ms. Al reiniciar.");
 					ChoiceRow("Reflejos en pantalla", s.ssr != l.ssr, kRtLevels, kRtLevelCount, s.ssr,
 					          "Reflejos trazados en pantalla en agua, charcos y suelos mojados, con el G-buffer del juego. Donde no hay nada que reflejar queda el reflejo del juego. Solo con DLSS, XeSS o FSR. Bajo ~0,5 ms, Medio ~1 ms, Alto ~1,5 ms. Al reiniciar.");
+					// (fork-weave-efectos) Luz volumétrica y motas traídas: activas (sin el sol de las sombras RT: solo halos de luces).
+					if (ChoiceRow("Luz volumétrica", changed_not_live(l.godrays != s.godrays, 4), kVolLevels, kVolLevelCount, s.godrays,
+					              "Luz volumétrica por rayos: rayos de sol que entran por ventanas y puertas, y halo de luz en la niebla alrededor de antorchas. Solo con DLSS, XeSS o FSR. Bajo ~0,4 ms, Medio ~0,8 ms, Alto ~1,2 ms. Ultra: volumen a media resolución (rayos más definidos), más muestras y la niebla del propio juego más densa y más dirigida hacia la luz (~+1 ms). Apagarla es inmediato."))
+						live_changed = true;
+					ChoiceRow("Partículas volumétricas", s.motes != l.motes, kMotesLevels, kMotesLevelCount, s.motes, "Motas de polvo en suspensión iluminadas por los rayos de sol y el halo de antorchas y lámparas (la luz volumétrica); flotan despacio y quedan fijas en el mundo. Sutil / Media / Densa: cuántas. Solo con DLSS, XeSS o FSR. ~0,2-0,5 ms."); // (motes-1031)
 					ImGui::TextColored(kWarn, "%s", I18n::T("No disponible en esta versión (render del fork)."));
 					ImGui::BeginDisabled(true);
 					if (ChoiceRow("Reflejos RT", changed_not_live(l.rt_ss_refl != s.rt_ss_refl, 1),
@@ -3919,17 +3924,13 @@ void Draw(float width, float height) {
 					          "Cuánto mueven las ondas del agua el rayo del reflejo (el agua se ve igual). Como ahora: sin cambios. Suaves: 40 % de la ondulación, reflejos más limpios. Espejo: el agua refleja como un espejo plano. Sin coste.");
 					// (rtq2) The old ray-tracing rows are retired (Reflejos RT, Nitidez, Ondas, Luz RT, Luz volumetrica, Particulas
 					// volumetricas, Reflejos estables; forced off in ds-settings.cpp). Only Suelo estable and Reflejos RT nuevos.
-					if (ChoiceRow("Luz volumétrica", changed_not_live(l.godrays != s.godrays, 4), kVolLevels, kVolLevelCount, s.godrays,
-					              "Luz volumétrica por rayos: rayos de sol que entran por ventanas y puertas, y halo de luz en la niebla alrededor de antorchas. Solo con DLSS, XeSS o FSR. Bajo ~0,4 ms, Medio ~0,8 ms, Alto ~1,2 ms. Ultra: volumen a media resolución (rayos más definidos), más muestras y la niebla del propio juego más densa y más dirigida hacia la luz (~+1 ms). Apagarla es inmediato."))
-						live_changed = true;
-					ChoiceRow("Partículas volumétricas", s.motes != l.motes, kMotesLevels, kMotesLevelCount, s.motes, "Motas de polvo en suspensión iluminadas por los rayos de sol y el halo de antorchas y lámparas (la luz volumétrica); flotan despacio y quedan fijas en el mundo. Sutil / Media / Densa: cuántas. Solo con DLSS, XeSS o FSR. ~0,2-0,5 ms."); // (motes-1031)
 					// (ds-pc-port9 / ds-pc-port10) No Luz de antorchas RT or Destellos de lente in the port (the old screen-space "Path tracing" is gone; pt1 adds the hardware one above).
 					ChoiceRow("Humo y partículas", s.smoke != l.smoke, kSmokeLevels, kSmokeLevelCount, s.smoke,
 					          "Humo y partículas más realistas sobre las del propio juego: Suave = el humo, la niebla de partículas y las chispas ya no cortan en línea dura donde tocan suelo y paredes (se funden en ~35 cm). Solo con DLSS, XeSS o FSR. ~0,3 ms.");
 					// (ds-pc-port9) No Sombras RT in the port.
 					ImGui::EndDisabled();
 					// (rtq2) No "RT por hardware (experimental)" / Reflejos (RT real) / Sombras sol (RT real): retired.
-					ImGui::BeginDisabled(true); // (fork) sin efectos añadidos que apagar
+					ImGui::BeginDisabled(false); // (fork-weave-efectos) ya hay efectos añadidos que apagar
 					if (CheckRow("Juego original (sin efectos añadidos)", s.pure_game != l.pure_game, s.pure_game,
 					             "Apaga todos los efectos visuales que añade el emulador (ray tracing, luz volumétrica, humo, SSGI, reflejos RT). Se ve el juego tal cual. Rendimiento, reescalador, DLSS 5, frame generation y latencia no cambian."))
 						live_changed = true;
@@ -5246,6 +5247,10 @@ void LauncherRayTracing(Settings& s) {
 	     "Sombra suave en rincones, bajo mesas y entre objetos (GTAO). Solo con DLSS, XeSS o FSR. Bajo ~0,3 ms, Medio ~0,7 ms, Alto ~1 ms.", fx, fw);
 	LRow("Reflejos pantalla", kRtLevelCount, kRtLevels, s.ssr, [](const Choice& c) { return c.id; }, [](const Choice& c) { return c.label; },
 	     "Reflejos trazados en pantalla en agua, charcos y suelos mojados, con el G-buffer del juego. Donde no hay nada que reflejar queda el reflejo del juego. Solo con DLSS, XeSS o FSR. Bajo ~0,5 ms, Medio ~1 ms, Alto ~1,5 ms.", fx, fw);
+	LRow("Luz volumétrica", kVolLevelCount, kVolLevels, s.godrays, [](const Choice& c) { return c.id; }, [](const Choice& c) { return c.label; },
+	     "Luz volumétrica por rayos: rayos de sol que entran por ventanas y puertas, y halo de luz en la niebla alrededor de antorchas. Solo con DLSS, XeSS o FSR. Bajo ~0,4 ms, Medio ~0,8 ms, Alto ~1,2 ms. Ultra: volumen a media resolución (rayos más definidos), más muestras y la niebla del propio juego más densa y más dirigida hacia la luz (~+1 ms).", fx, fw);
+	LRow("Partículas volum.", kMotesLevelCount, kMotesLevels, s.motes, [](const Choice& c) { return c.id; }, [](const Choice& c) { return c.label; },
+	     "Motas de polvo en suspensión iluminadas por los rayos de sol y el halo de antorchas y lámparas (la luz volumétrica); flotan despacio y quedan fijas en el mundo. Sutil / Media / Densa: cuántas. Solo con DLSS, XeSS o FSR. ~0,2-0,5 ms.", fx, fw); // (motes-1031)
 	ImGui::BeginDisabled(true);
 	LRow("Reflejos RT", kRtReflLevelCount, kRtReflLevels, s.rt_ss_refl, [](const Choice& c) { return c.id; }, [](const Choice& c) { return c.label; },
 	     "Reflejos trazados por rayos guiados por los del propio juego: solo donde el juego refleja y con su intensidad, más nítidos (agua como espejo). Donde el rayo no encuentra nada queda el reflejo del juego. Solo con DLSS, XeSS o FSR. Bajo ~0,6 ms, Medio ~1 ms, Alto ~2 ms, Ultra ~3 ms (rayos a resolución completa y más fuertes). Híbrido: Alto + rayos por hardware (RT real) solo donde el rayo de pantalla no encuentra nada. Necesita GPU con RT. Beta.",
@@ -5256,18 +5261,15 @@ void LauncherRayTracing(Settings& s) {
 	LRow("Ondas agua reflejos", kRtReflWavesCount, kRtReflWaves, s.rt_refl_waves, [](const Choice& c) { return c.id; }, [](const Choice& c) { return c.label; },
 	     "Cuánto mueven las ondas del agua el rayo del reflejo (el agua se ve igual). Como ahora: sin cambios. Suaves: 40 % de la ondulación, reflejos más limpios. Espejo: el agua refleja como un espejo plano. Sin coste.", fx, fw);
 	// (rtq2) The old ray-tracing rows are retired (forced off in ds-settings.cpp): only Suelo estable and Reflejos RT nuevos.
-	LRow("Luz volumétrica", kVolLevelCount, kVolLevels, s.godrays, [](const Choice& c) { return c.id; }, [](const Choice& c) { return c.label; },
-	     "Luz volumétrica por rayos: rayos de sol que entran por ventanas y puertas, y halo de luz en la niebla alrededor de antorchas. Solo con DLSS, XeSS o FSR. Bajo ~0,4 ms, Medio ~0,8 ms, Alto ~1,2 ms. Ultra: volumen a media resolución (rayos más definidos), más muestras y la niebla del propio juego más densa y más dirigida hacia la luz (~+1 ms).", fx, fw);
-	LRow("Partículas volum.", kMotesLevelCount, kMotesLevels, s.motes, [](const Choice& c) { return c.id; }, [](const Choice& c) { return c.label; },
-	     "Motas de polvo en suspensión iluminadas por los rayos de sol y el halo de antorchas y lámparas (la luz volumétrica); flotan despacio y quedan fijas en el mundo. Sutil / Media / Densa: cuántas. Solo con DLSS, XeSS o FSR. ~0,2-0,5 ms.", fx, fw); // (motes-1031)
 	// (ds-pc-port10) Luz de antorchas RT and Destellos de lente are gone from the port (always off).
 	LRow("Humo y partículas", kSmokeLevelCount, kSmokeLevels, s.smoke, [](const Choice& c) { return c.id; }, [](const Choice& c) { return c.label; },
 	     "Humo y partículas más realistas sobre las del propio juego: Suave = el humo, la niebla de partículas y las chispas ya no cortan en línea dura donde tocan suelo y paredes (se funden en ~35 cm). Solo con DLSS, XeSS o FSR. ~0,3 ms.",
 	     fx, fw);
 	// (rtq2) No "RT por hardware (experimental)" rows: retired.
+	ImGui::EndDisabled();
+	// (fork-weave-efectos) ya hay efectos añadidos que apagar: la casilla vuelve a funcionar.
 	LCheckRow("Juego original (sin efectos añadidos)", s.pure_game,
 	          "Apaga todos los efectos visuales que añade el emulador (ray tracing, luz volumétrica, humo, SSGI, reflejos RT). Se ve el juego tal cual. Rendimiento, reescalador, DLSS 5, frame generation y latencia no cambian.");
-	ImGui::EndDisabled();
 	BoxEnd();
 }
 
