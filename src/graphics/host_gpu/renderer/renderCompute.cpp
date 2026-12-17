@@ -30,6 +30,7 @@
 #include "mode-toggle.h"
 #include "frame-gen.h"
 #include "gbuf-captura.h" // (fork-weave-efectos) KYTY_SSGI / KYTY_SSR: la copia del G-buffer
+#include "hwrt-scene.h"   // (fork-weave-rt2) KYTY_HWRT: la escena tras el TAA
 #include "native-preparation-state.h"
 #include "live-counters.h"
 
@@ -1260,6 +1261,10 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	} else {
 		ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
+	// (fork-weave-rt2, trozo 1) KYTY_HWRT: tras el TAA del juego, la escena del fotograma (gather, BLAS, TLAS), en el hilo
+	// de GPU. Handle() graba antes la barrera pendiente de la cadena de compute. Apagado: Active() es false.
+	if (HwScene::Active() && Role() == 0 && Spec::Current() == nullptr && FrameGen::IsTaaShader(program.shader_hash)) [[unlikely]]
+		HwScene::AfterTaa(m_context.GetGraphics(), buffer.Handle());
 	ResetBindings();
 	m_context.GetCommandScheduler().CompleteDispatch();
 	phase.reset();

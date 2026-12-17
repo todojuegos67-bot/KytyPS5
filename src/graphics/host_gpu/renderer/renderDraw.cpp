@@ -42,6 +42,7 @@
 #include "frame-capture.h"
 #include "frame-gen.h"
 #include "gbuf-captura.h" // (fork-weave-efectos)
+#include "hwrt-scene.h"   // (fork-weave-rt2) KYTY_HWRT: la captura de la escena
 #include "frame-gen-hudless.h"
 #include "native-preparation-state.h"
 #include "slow-log.h"
@@ -1629,6 +1630,9 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	// (fork-weave-efectos) La cámara para SSR / SSGI: solo con KYTY_SSR / KYTY_SSGI (apagado: una carga de un bool).
 	if (FrameGen::GbufWanted() && state.vs_input_info.stage.program != nullptr)
 		FrameGen::EfectosOnDraw(state.vs_input_info.stage.program->shader_hash, state.vs_input_info.stage.resources.flattened_srt);
+	// (fork-weave-rt2) KYTY_HWRT: la camara de la escena (solo el hilo de GPU; apagado: Active() es false).
+	if (HwScene::Active() && Role() == 0 && Spec::Current() == nullptr && state.vs_input_info.stage.program != nullptr)
+		HwScene::NoteCamera(state.vs_input_info.stage.program->shader_hash, state.vs_input_info.stage.resources.flattened_srt);
 	if (XprCapture::g_state.pending) {
 		CaptureXprTargets(state, bindings);
 	}

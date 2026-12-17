@@ -122,8 +122,8 @@ void Informe() {
 	if (ahora - ultima < std::chrono::seconds(5)) return;
 	ultima       = ahora;
 	const auto c = TomarCortes();
-	std::printf("[rt] 5s: G-buffer sin weave: %llu strands cortados, %llu draws al hilo de GPU; efectos: ninguno (fase 2); "
-	            "BVH: 0 tri, 0 BLAS, 0 MiB\n",
+	std::printf("[rt] 5s: G-buffer sin weave: %llu strands cortados, %llu draws al hilo de GPU; efectos: ninguno (trozo 1: "
+	            "solo captura y BVH, cifras en [rt] 5s BVH)\n",
 	            static_cast<unsigned long long>(c.strands), static_cast<unsigned long long>(c.draws));
 	std::fflush(stdout);
 }
