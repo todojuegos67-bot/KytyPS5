@@ -50,6 +50,7 @@
 #include <vulkan/vulkan_format_traits.hpp>
 #include <xxhash.h>
 #include "speculation-state.h"
+#include "parpadeos.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 
 [[gnu::used]] volatile std::atomic<uint32_t> kyty_local_write_window_handoff_mode {1};
@@ -2763,6 +2764,23 @@ void DirtyRowBands(const std::vector<std::pair<uint64_t, uint64_t>>& dirty, uint
 // A depth array whose CPU writes cover some layers (the game's 80-layer shadow-map pool, whose free 4 MiB layers its
 // texture streamer fills from the CPU): only those layers are staged, detiled and copied (of [first_layer, last_layer)
 // only, for RefreshDepthLayers). The whole-image path staged and detiled every layer (320 MiB), 20-65 ms per refresh.
+// KYTY_DEPTH_ARRAY_GUARD (on unless 0; from todojuegos67-bot/kytyps5, GPL-2): a layered depth image the GPU rendered
+// into (the game's 80-layer shadow-map pool, 320 MiB, whose free layers its texture streamer borrows from the CPU)
+// refreshes only its dirty layers, however many, never all of it from guest memory: past the share a whole upload
+// replaced its rendered layers with guest memory, which never held them - the spot shadows kept from frame to frame
+// came back as stale depth (black shapes on lit floors that came and went). Only which layers the upload copies
+// changes: no image, view or register the weave reads.
+static bool DepthArrayGuardOn() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_DEPTH_ARRAY_GUARD");
+		return value == nullptr || value[0] != '0';
+	}();
+	return on;
+}
+static bool DepthArrayGuarded(const Image& image) {
+	return DepthArrayGuardOn() && image.IsGpuModified() && image.info.IsDepth() && image.info.resources.layers > 1;
+}
+
 bool TextureCache::UploadDepthPartial(Image& image, uint32_t first_layer, uint32_t last_layer) {
 	const auto& info = image.info;
 	// What UploadImage's depth path handles without a D16 promotion, one level, whole layers.
@@ -2787,7 +2805,8 @@ bool TextureCache::UploadDepthPartial(Image& image, uint32_t first_layer, uint32
 		return true;
 	}
 	if (slice * picked.size() > info.data.size / PartialUploadMaxShare) {
-		return PartialFail("depth_share");
+		if (!DepthArrayGuarded(image)) return PartialFail("depth_share");
+		Parpadeos::Nota(Parpadeos::DepthArrayGuard); // (KYTY_DEPTH_ARRAY_GUARD: its dirty layers only)
 	}
 	// Runs of consecutive layers stage as one piece each.
 	std::vector<BufferCache::StagingPiece> pieces;
@@ -3145,7 +3164,8 @@ bool TextureCache::UploadImagePartial(Image& image, uint64_t window_begin, uint6
 		picked += tile.tiled_size;
 	}
 	// (A window's refresh leaves the rest dirty: no whole upload instead.)
-	if (window_begin == 0 && window_end == UINT64_MAX && picked > info.data.size / PartialUploadMaxShare) {
+	if (window_begin == 0 && window_end == UINT64_MAX && picked > info.data.size / PartialUploadMaxShare &&
+	    !DepthArrayGuarded(image)) {
 		return PartialFail("share");
 	}
 	if (picks.empty()) {
@@ -6567,6 +6587,7 @@ void TextureCache::RunGarbageCollector() {
 	std::scoped_lock lock {m_lock};
 	const uint64_t   tick = m_gc_tick++;
 	m_tick_clock.Begin(tick);
+	Parpadeos::Linea(tick); // (la linea [parpadeos], cada 600 flips si algo cambio)
 	// Parked images not taken back since the flip before: the game left that use of the memory.
 	std::erase_if(m_parked, [&](const auto& item) {
 		if (item.second.tick + 1 >= tick) return false;
