@@ -1640,6 +1640,8 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 	DemonsSoulsSuperResolution::Install(m_programs.empty() ? nullptr : m_programs.front());
 	DemonsSoulsHdOutput::Install(m_programs.empty() ? nullptr : m_programs.front());
 	DemonsSoulsRenderSize::Install(m_programs.empty() ? nullptr : m_programs.front());
+	DemonsSoulsRenderSize::InstallForcedMode(m_programs.empty() ? nullptr : m_programs.front()); // Traído de kytyps5 (GPL-2)
+	DemonsSoulsRenderSize::InstallSixtyStep(m_programs.empty() ? nullptr : m_programs.front());  // Traído de kytyps5 (GPL-2)
 	DemonsSoulsSceneGuard::Install(m_programs.empty() ? nullptr : m_programs.front());
 	DemonsSoulsTouchGuard::Install(m_programs.empty() ? nullptr : m_programs.front());
 	DemonsSoulsSkipIntro::Install(m_programs.empty() ? nullptr : m_programs.front()); // Traído de kytyps5 (GPL-2): KYTY_SKIP_INTRO

@@ -40,6 +40,12 @@ namespace DemonsSoulsRenderSize {
 // The automatic height (above), or 0: KYTY_RENDER_HEIGHT set to a number, or no window size known.
 [[nodiscard]] uint32_t AutoHeight(bool upscaler);
 void Install(Program* program);
+// Traído de todojuegos67-bot/kytyps5 (GPL-2). KYTY_DS_FORCE_MODE=cinematic|performance: the game's graphics mode at boot
+// (01.007.000 eboot+0x22cc1 the save's read, eboot+0x7c91f2 the preset's default); still changeable in its options.
+void InstallForcedMode(Program* program);
+// KYTY_DS_SIXTY_STEP (default on, =0 the game's): every graphics mode at the performance mode's 59.94 fps step and flip
+// rate 0 (the render setter's tables, eboot 0x90090b3a0), so logo, menus, movies and cinematics run at their speed.
+void InstallSixtyStep(Program* program);
 
 // Traído de todojuegos67-bot/kytyps5 (GPL-2): the sizes for the PC port's menu (src/port). The Set*Live calls: not while playing in this fork
 // (SetRenderHeightLive false; SetOutputSizeLive the reason, null when done).
