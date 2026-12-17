@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/renderDraw.h"
 #include "live-trace-gpu.h"
+#include "rt-weave.h" // (17/12) fuera de Libs::Graphics: las funciones son ::RtWeave (rt-dispositivo.cpp); dentro daba simbolos sin definir al enlazar
 
 #include "common/assert.h"
 #include "common/common.h"
@@ -1888,7 +1889,6 @@ bool RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 }
 
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
-#include "rt-weave.h"
 #include "decal-tabla.h"
 #include "native-xpr.inc"
 #include "table-xpr.inc" // (with weave-draw.inc, the table path's worker instantiation)
