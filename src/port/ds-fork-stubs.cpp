@@ -16,11 +16,6 @@ void SetFrameGenUserOff(bool off) { g_fg_user_off.store(off, std::memory_order_r
 bool FrameGenUserOff() { return g_fg_user_off.load(std::memory_order_relaxed); }
 } // namespace Libs::Graphics::FrameGen
 
-namespace Libs::Network::Online {
-void        SetGameThreadHook(void (*)()) {}
-uint32_t    LastGameBlock() { return 0; }
-void        SetSalaVisit(bool, uint32_t) {}
-std::string Token() { return {}; }
-} // namespace Libs::Network::Online
+// Libs::Network::Online: ya es el nuestro (libs/network.cpp traído de todojuegos67-bot/kytyps5).
 
 void CullNativoReiniciarMundo(const char*) {}

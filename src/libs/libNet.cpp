@@ -1,10 +1,16 @@
+// Traído de todojuegos67-bot/kytyps5 (GPL-2)
+#include <chrono>
+#include <thread>
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/logging/log.h"
+#include "kernel/eventQueue.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 #include "libs/network.h"
+#include "libs/trophy.h"
+#include "local/rando-trofeos.h"
 #include "libs/addcont.h"
 #include "loader/symbolDatabase.h"
 #include "loader/systemContent.h"
@@ -13,7 +19,9 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -23,7 +31,7 @@
 	[&]() {                                                                                        \
 		auto result = func;                                                                        \
 		if (result < 0) {                                                                          \
-			*GetNetErrorAddr() = result;                                                           \
+			*GetNetErrorAddr() = NetErrno(static_cast<int>(result));                               \
 		}                                                                                          \
 		return result;                                                                             \
 	}()
@@ -45,6 +53,15 @@ namespace Net = Network::Net;
 
 KYTY_SYSV_ABI int* GetNetErrorAddr() {
 	return &g_net_errno;
+}
+
+// (invocar5) sceNetErrnoLoc holds the errno NUMBER (SCE_NET_EAGAIN 35, ...); the call returns SCE_NET_ERROR_* =
+// 0x80410100 + that number. Ghidra: UDPP2PSocket's receive (@0x1400980) switches on the errno (4, 0x20, 0x23 = EAGAIN,
+// 0x31..0x41) and any other value is DL_PANIC "recvfrom() invoked with invalid parameters" (int 0x41). Before, the
+// whole error code was stored here.
+static int NetErrno(int result) {
+	const auto u = static_cast<uint32_t>(result);
+	return (u & 0xFFFFFF00u) == 0x80410100u ? static_cast<int>(u & 0xFFu) : result;
 }
 
 static int KYTY_SYSV_ABI NetInit() {
@@ -75,8 +92,36 @@ static int FinishSocketCall(int result) {
 	}
 
 	const int net_error = PosixToNetError(*Posix::GetErrorAddr());
-	*GetNetErrorAddr()  = net_error;
+	*GetNetErrorAddr()  = NetErrno(net_error);
 	return net_error;
+}
+
+// (invocar5) the sceNet send / receive calls: they were not registered (log: "Unresolved import stub called:
+// 304ooNZxWDY" = sceNetRecvfrom), so the stub answered 0 = "a datagram of 0 bytes"; UDPP2PSocket (@0x1400980) took it
+// for a completion from an unknown sender, read channel -1 and fired DL_PANIC (@0x1185380): the host hung right
+// after ActivateSession. The eboot imports sceNetSend / Sendto / Recv / Recvfrom / Getsockopt.
+static int64_t FinishSocketCall64(int64_t result) {
+	if (result >= 0) {
+		return result;
+	}
+	const int net_error = PosixToNetError(*Posix::GetErrorAddr());
+	*GetNetErrorAddr()  = NetErrno(net_error);
+	return net_error;
+}
+int64_t KYTY_SYSV_ABI NetSend(int s, const void* buf, uint64_t len, int flags) {
+	return FinishSocketCall64(Net::Send(s, buf, len, flags));
+}
+int64_t KYTY_SYSV_ABI NetSendto(int s, const void* buf, uint64_t len, int flags, const void* addr, uint32_t addrlen) {
+	return FinishSocketCall64(Net::Sendto(s, buf, len, flags, addr, addrlen));
+}
+int64_t KYTY_SYSV_ABI NetRecv(int s, void* buf, uint64_t len, int flags) {
+	return FinishSocketCall64(Net::Recv(s, buf, len, flags));
+}
+int64_t KYTY_SYSV_ABI NetRecvfrom(int s, void* buf, uint64_t len, int flags, void* addr, uint32_t* addrlen) {
+	return FinishSocketCall64(Net::Recvfrom(s, buf, len, flags, addr, addrlen));
+}
+int KYTY_SYSV_ABI NetGetsockopt(int s, int level, int optname, void* optval, uint32_t* optlen) {
+	return FinishSocketCall(Net::Getsockopt(s, level, optname, optval, optlen));
 }
 
 int KYTY_SYSV_ABI NetSocket(const char* name, int family, int type, int protocol) {
@@ -133,7 +178,7 @@ int KYTY_SYSV_ABI NetInetPton(int af, const char* src, void* dst) {
 const char* KYTY_SYSV_ABI NetInetNtop(int af, const void* src, char* dst, uint32_t size) {
 	const char* result = Net::NetInetNtop(af, src, dst, size);
 	if (result == nullptr) {
-		*GetNetErrorAddr() = PosixToNetError(*Posix::GetErrorAddr());
+		*GetNetErrorAddr() = NetErrno(PosixToNetError(*Posix::GetErrorAddr()));
 	}
 	return result;
 }
@@ -219,6 +264,11 @@ LIB_DEFINE(InitNet_1_Net) {
 	LIB_FUNC("Q4qBuN-c0ZM", LibNet::NetSocket);
 	LIB_FUNC("45ggEzakPJQ", LibNet::NetSocketClose);
 	LIB_FUNC("2mKX2Spso7I", LibNet::NetSetsockopt);
+	LIB_FUNC("beRjXBn-z+o", LibNet::NetSend);     // (invocar5) sceNetSend
+	LIB_FUNC("gvD1greCu0A", LibNet::NetSendto);   // (invocar5) sceNetSendto
+	LIB_FUNC("OXXX4mUk3uk", LibNet::NetRecv);     // (invocar5) sceNetRecv
+	LIB_FUNC("304ooNZxWDY", LibNet::NetRecvfrom); // (invocar5) sceNetRecvfrom
+	LIB_FUNC("xphrZusl78E", LibNet::NetGetsockopt); // (invocar5) sceNetGetsockopt
 	LIB_FUNC("9T2pDF2Ryqg", LibNet::NetHtonl);
 	LIB_FUNC("iWQWrwiSt8A", LibNet::NetHtons);
 	LIB_FUNC("pQGpHYopAIY", LibNet::NetNtohl);
@@ -664,6 +714,15 @@ LIB_DEFINE(InitNet_1_Http) {
 
 } // namespace LibHttp
 
+// online1 (KYTY_ONLINE=1): implemented in network.cpp
+namespace Network::Online {
+bool Enabled();
+bool HttpExchange(const std::string& method, const std::string& url,
+                  const std::vector<std::pair<std::string, std::string>>& headers,
+                  const std::string& body, int* status, std::string* resp_headers,
+                  std::string* resp_body);
+} // namespace Network::Online
+
 namespace LibHttp2 {
 
 LIB_VERSION("Http2", 1, "Http2", 1, 1);
@@ -737,6 +796,113 @@ static std::map<int, Http2Context>  g_http2_contexts;
 static std::map<int, Http2Template> g_http2_templates;
 static std::map<int, Http2Request>  g_http2_requests;
 
+// online1: kqueue option of sceHttp2SendRequestAsync/ReadDataAsync. Layout from Ghidra
+// (HttpRequest::AsyncSendRequest @0x860a10): {equeue, user-event id, udata}. The game waits for the
+// EVFILT_USER event with that id (UpdateReturnFinalizableState @0x860c80) and then calls WaitAsync.
+struct Http2KqueueOption {
+	int64_t eq;
+	int64_t ident;
+	void*   udata;
+};
+
+static void online_trigger(const Http2KqueueOption& opt) {
+	if (opt.eq == 0) {
+		return;
+	}
+	LibKernel::EventQueue::KernelTriggerUserEvent(opt.eq, static_cast<int>(opt.ident), opt.udata);
+}
+
+static Http2KqueueOption online_option(const void* kqueue_option) {
+	Http2KqueueOption opt {};
+	if (kqueue_option != nullptr) {
+		opt = *static_cast<const Http2KqueueOption*>(kqueue_option);
+	}
+	return opt;
+}
+
+// online2: the exchange runs on a host thread, so the game's thread never waits for the network (a server that
+// does not answer costs at most KYTY_ONLINE_TIMEOUT_MS, then the request fails like a PSN timeout). The result is
+// moved into the request by online_collect() (called by every getter) once the thread is done.
+struct OnlinePending {
+	bool        done   = false;
+	bool        ok     = false;
+	int         status = 0;
+	std::string headers;
+	std::string body;
+};
+
+static std::mutex                                     g_online_mutex;
+static std::map<int, std::shared_ptr<OnlinePending>> g_online_pending;
+
+static void online_apply(Http2Request* r, const OnlinePending& p, size_t sent) {
+	r->response_headers = p.headers;
+	r->response_body    = p.body;
+	r->read_offset      = 0;
+	r->status_code      = p.status;
+	r->send_result      = p.ok ? 0 : HTTP2_ERROR_TIMEOUT;
+	r->async_result     = r->send_result;
+	r->async_event      = 0;
+	std::printf("Online: %s %s -> %s %d (sent %zu, received %zu bytes)\n", r->method.c_str(), r->url.c_str(),
+	            p.ok ? "HTTP" : "NO SERVER", p.status, sent, r->response_body.size());
+	std::fflush(stdout);
+}
+
+static void online_collect(int req_id, Http2Request* r) {
+	std::shared_ptr<OnlinePending> p;
+	{
+		std::lock_guard lock(g_online_mutex);
+		auto            it = g_online_pending.find(req_id);
+		if (it == g_online_pending.end() || !it->second->done) {
+			return;
+		}
+		p = it->second;
+		g_online_pending.erase(it);
+	}
+	online_apply(r, *p, 0);
+}
+
+static void online_forget(int req_id) {
+	std::lock_guard lock(g_online_mutex);
+	g_online_pending.erase(req_id);
+}
+
+static void online_send_sync(Http2Request* r, const void* post_data, size_t size) {
+	const std::string body(post_data != nullptr ? static_cast<const char*>(post_data) : "", size);
+	OnlinePending     p;
+	p.ok = Network::Online::HttpExchange(r->method, r->url, r->headers, body, &p.status, &p.headers, &p.body);
+	online_apply(r, p, size);
+}
+
+static void online_send_async(int req_id, Http2Request* r, const void* post_data, size_t size,
+                              const void* kqueue_option) {
+	auto pending = std::make_shared<OnlinePending>();
+	{
+		std::lock_guard lock(g_online_mutex);
+		g_online_pending[req_id] = pending;
+	}
+	r->send_result  = HTTP2_ERROR_BEFORE_SEND;
+	r->async_result = HTTP2_ERROR_BEFORE_SEND;
+	r->async_event  = 0;
+	std::string body(post_data != nullptr ? static_cast<const char*>(post_data) : "", size);
+	std::thread(
+	    [pending, method = r->method, url = r->url, headers = r->headers, body = std::move(body),
+	     opt = online_option(kqueue_option)]() {
+		    OnlinePending result;
+		    result.ok = Network::Online::HttpExchange(method, url, headers, body, &result.status,
+		                                              &result.headers, &result.body);
+		    {
+			    std::lock_guard lock(g_online_mutex);
+			    pending->ok      = result.ok;
+			    pending->status  = result.status;
+			    pending->headers = std::move(result.headers);
+			    pending->body    = std::move(result.body);
+			    pending->done    = true;
+		    }
+		    online_trigger(opt);
+	    })
+	    .detach();
+}
+
 static Http2Options* GetHttp2Options(int id) {
 	auto request = g_http2_requests.find(id);
 	if (request != g_http2_requests.end()) {
@@ -751,7 +917,7 @@ static Http2Options* GetHttp2Options(int id) {
 	return nullptr;
 }
 
-static int KYTY_SYSV_ABI Http2Init(int libnet_mem_id, int libssl_ctx_id, size_t pool_size,
+static int KYTY_SYSV_ABI Http2Init_impl(int libnet_mem_id, int libssl_ctx_id, size_t pool_size,
                                    int max_concurrent_request) {
 	PRINT_NAME();
 
@@ -767,7 +933,21 @@ static int KYTY_SYSV_ABI Http2Init(int libnet_mem_id, int libssl_ctx_id, size_t 
 	return id;
 }
 
-static int KYTY_SYSV_ABI Http2CreateTemplate(int lib_http2_ctx_id, const char* user_agent,
+static int KYTY_SYSV_ABI Http2Init(int libnet_mem_id, int libssl_ctx_id, size_t pool_size,
+                                   int max_concurrent_request) {
+	const int online_ret = Http2Init_impl(libnet_mem_id, libssl_ctx_id, pool_size, max_concurrent_request);
+	if (Network::Online::Enabled()) {
+		static int traced = 0;
+		if (traced < 40) {
+			traced++;
+			std::printf("Online: %s(libnet_mem_id=%lld libssl_ctx_id=%lld pool_size=%lld max_concurrent_request=%lld) = 0x%08x\n", "Http2Init", static_cast<long long>(libnet_mem_id), static_cast<long long>(libssl_ctx_id), static_cast<long long>(pool_size), static_cast<long long>(max_concurrent_request), static_cast<unsigned>(online_ret));
+			std::fflush(stdout);
+		}
+	}
+	return online_ret;
+}
+
+static int KYTY_SYSV_ABI Http2CreateTemplate_impl(int lib_http2_ctx_id, const char* user_agent,
                                              int http_ver, int is_auto_proxy_conf) {
 	PRINT_NAME();
 
@@ -785,6 +965,20 @@ static int KYTY_SYSV_ABI Http2CreateTemplate(int lib_http2_ctx_id, const char* u
 	                              http_ver, is_auto_proxy_conf};
 
 	return tmpl_id;
+}
+
+static int KYTY_SYSV_ABI Http2CreateTemplate(int lib_http2_ctx_id, const char* user_agent,
+                                             int http_ver, int is_auto_proxy_conf) {
+	const int online_ret = Http2CreateTemplate_impl(lib_http2_ctx_id, user_agent, http_ver, is_auto_proxy_conf);
+	if (Network::Online::Enabled()) {
+		static int traced = 0;
+		if (traced < 40) {
+			traced++;
+			std::printf("Online: %s(lib_http2_ctx_id=%lld http_ver=%lld is_auto_proxy_conf=%lld user_agent=%s) = 0x%08x\n", "Http2CreateTemplate", static_cast<long long>(lib_http2_ctx_id), static_cast<long long>(http_ver), static_cast<long long>(is_auto_proxy_conf), (user_agent != nullptr ? user_agent : "(null)"), static_cast<unsigned>(online_ret));
+			std::fflush(stdout);
+		}
+	}
+	return online_ret;
 }
 
 static int KYTY_SYSV_ABI Http2DeleteTemplate(int tmpl_id) {
@@ -841,7 +1035,7 @@ static int KYTY_SYSV_ABI Http2Term(int lib_http2_ctx_id) {
 	return 0;
 }
 
-static int KYTY_SYSV_ABI Http2CreateRequestWithURL(int tmpl_id, const char* method, const char* url,
+static int KYTY_SYSV_ABI Http2CreateRequestWithURL_impl(int tmpl_id, const char* method, const char* url,
                                                    uint64_t content_length) {
 	PRINT_NAME();
 
@@ -862,6 +1056,20 @@ static int KYTY_SYSV_ABI Http2CreateRequestWithURL(int tmpl_id, const char* meth
 	g_http2_requests[req_id] = {tmpl_id, method, url, content_length};
 
 	return req_id;
+}
+
+static int KYTY_SYSV_ABI Http2CreateRequestWithURL(int tmpl_id, const char* method, const char* url,
+                                                   uint64_t content_length) {
+	const int online_ret = Http2CreateRequestWithURL_impl(tmpl_id, method, url, content_length);
+	if (Network::Online::Enabled()) {
+		static int traced = 0;
+		if (traced < 40) {
+			traced++;
+			std::printf("Online: %s(tmpl_id=%lld content_length=%lld method=%s url=%s) = 0x%08x\n", "Http2CreateRequestWithURL", static_cast<long long>(tmpl_id), static_cast<long long>(content_length), (method != nullptr ? method : "(null)"), (url != nullptr ? url : "(null)"), static_cast<unsigned>(online_ret));
+			std::fflush(stdout);
+		}
+	}
+	return online_ret;
 }
 
 static int KYTY_SYSV_ABI Http2AddRequestHeader(int id, const char* name, const char* value,
@@ -1131,13 +1339,18 @@ static int KYTY_SYSV_ABI Http2SendRequest(int req_id, const void* post_data, siz
 		return HTTP2_ERROR_INVALID_ID;
 	}
 
+	if (Network::Online::Enabled()) {
+		online_send_sync(&request->second, post_data, size);
+		return request->second.send_result;
+	}
+
 	request->second.send_result = HTTP2_ERROR_TIMEOUT;
 
 	return request->second.send_result;
 }
 
 static int KYTY_SYSV_ABI Http2SendRequestAsync(int req_id, const void* post_data, size_t size,
-                                               void* /*kqueue_option*/, void* /*option*/) {
+                                               void* kqueue_option, void* /*option*/) {
 	PRINT_NAME();
 
 	LOGF("\t req_id    = %d\n", req_id);
@@ -1151,6 +1364,11 @@ static int KYTY_SYSV_ABI Http2SendRequestAsync(int req_id, const void* post_data
 	auto request = g_http2_requests.find(req_id);
 	if (request == g_http2_requests.end()) {
 		return HTTP2_ERROR_INVALID_ID;
+	}
+
+	if (Network::Online::Enabled()) {
+		online_send_async(req_id, &request->second, post_data, size, kqueue_option);
+		return 0;
 	}
 
 	request->second.send_result  = HTTP2_ERROR_TIMEOUT;
@@ -1176,6 +1394,10 @@ static int KYTY_SYSV_ABI Http2WaitAsync(int req_id, Http2AsyncResult* result, ui
 		return HTTP2_ERROR_INVALID_ID;
 	}
 
+	if (Network::Online::Enabled()) {
+		online_collect(req_id, &request->second);
+	}
+
 	*result            = {};
 	result->event_type = request->second.async_event;
 	result->req_id     = req_id;
@@ -1199,6 +1421,10 @@ static int KYTY_SYSV_ABI Http2GetStatusCode(int req_id, int* status_code) {
 	auto request = g_http2_requests.find(req_id);
 	if (request == g_http2_requests.end()) {
 		return HTTP2_ERROR_INVALID_ID;
+	}
+
+	if (Network::Online::Enabled()) {
+		online_collect(req_id, &request->second);
 	}
 
 	const int send_result = request->second.send_result;
@@ -1228,6 +1454,10 @@ static int KYTY_SYSV_ABI Http2GetResponseContentLength(int req_id, int* result,
 	auto request = g_http2_requests.find(req_id);
 	if (request == g_http2_requests.end()) {
 		return HTTP2_ERROR_INVALID_ID;
+	}
+
+	if (Network::Online::Enabled()) {
+		online_collect(req_id, &request->second);
 	}
 
 	const int send_result = request->second.send_result;
@@ -1260,6 +1490,10 @@ static int KYTY_SYSV_ABI Http2GetAllResponseHeaders(int req_id, char** header,
 		return HTTP2_ERROR_INVALID_ID;
 	}
 
+	if (Network::Online::Enabled()) {
+		online_collect(req_id, &request->second);
+	}
+
 	const int send_result = request->second.send_result;
 	if (send_result != 0) {
 		return send_result;
@@ -1286,6 +1520,10 @@ static int KYTY_SYSV_ABI Http2ReadData(int req_id, void* data, size_t size) {
 		return HTTP2_ERROR_INVALID_ID;
 	}
 
+	if (Network::Online::Enabled()) {
+		online_collect(req_id, &request->second);
+	}
+
 	const int send_result = request->second.send_result;
 	if (send_result != 0) {
 		return send_result;
@@ -1305,7 +1543,7 @@ static int KYTY_SYSV_ABI Http2ReadData(int req_id, void* data, size_t size) {
 }
 
 static int KYTY_SYSV_ABI Http2ReadDataAsync(int req_id, void* data, size_t size,
-                                            void* /*kqueue_option*/, void* /*option*/) {
+                                            void* kqueue_option, void* /*option*/) {
 	PRINT_NAME();
 
 	LOGF("\t req_id = %d\n", req_id);
@@ -1321,10 +1559,17 @@ static int KYTY_SYSV_ABI Http2ReadDataAsync(int req_id, void* data, size_t size,
 		return HTTP2_ERROR_INVALID_ID;
 	}
 
+	if (Network::Online::Enabled()) {
+		online_collect(req_id, &request->second);
+	}
+
 	const int send_result = request->second.send_result;
 	if (send_result != 0) {
 		request->second.async_result = send_result;
 		request->second.async_event  = 1;
+		if (Network::Online::Enabled()) {
+			online_trigger(online_option(kqueue_option));
+		}
 		return 0;
 	}
 
@@ -1341,6 +1586,10 @@ static int KYTY_SYSV_ABI Http2ReadDataAsync(int req_id, void* data, size_t size,
 	request->second.async_result = static_cast<int>(to_copy);
 	request->second.async_event  = 1;
 
+	if (Network::Online::Enabled()) {
+		online_trigger(online_option(kqueue_option));
+	}
+
 	return 0;
 }
 
@@ -1352,6 +1601,10 @@ static int KYTY_SYSV_ABI Http2DeleteRequest(int req_id) {
 	auto request = g_http2_requests.find(req_id);
 	if (request == g_http2_requests.end()) {
 		return HTTP2_ERROR_INVALID_ID;
+	}
+
+	if (Network::Online::Enabled()) {
+		online_forget(req_id);
 	}
 
 	g_http2_requests.erase(request);
@@ -1464,8 +1717,16 @@ LIB_VERSION("NpManager", 1, "NpManager", 1, 1);
 
 namespace NpManager = Network::NpManager;
 
+// (lento1) sceNpNotifyPremiumFeature (P6piso307SE): the game tells the system it is using a PS Plus feature (real-time
+// multiplayer) every few seconds of a session (Ghidra: eboot+0x13a4b17, after sceUserServiceGetInitialUser; result < 0
+// only logged). Nothing to do here: OK, without the "Unresolved import stub" line each time.
+static int KYTY_SYSV_ABI NpNotifyPremiumFeature(const void* /*param*/) {
+	return 0;
+}
+
 LIB_DEFINE(InitNet_1_NpManager) {
 	LIB_FUNC("3Zl8BePTh9Y", NpManager::NpCheckCallback);
+	LIB_FUNC("P6piso307SE", NpNotifyPremiumFeature); // (lento1)
 	LIB_FUNC("Ec63y59l9tw", NpManager::NpSetNpTitleId);
 	LIB_FUNC("A2CQ3kgSopQ", NpManager::NpSetContentRestriction);
 	LIB_FUNC("VfRSmPmj8Q8", NpManager::NpRegisterStateCallback);
@@ -1495,6 +1756,247 @@ LIB_DEFINE(InitNet_1_NpManager) {
 
 } // namespace LibNpManager
 
+// ---- (online5) NpWebApi2 against our server, its push events, NpSessionSignaling ----------------------------------
+// Ghidra (eboot 01.007.000), NexusRevolution2 PS4_PS5_Crossgen:
+//  - every WebAPI call goes through bpe::webApi2Helpers::SendRequest (@0x13bbe80): CreateRequest(userCtx, api group,
+//    path, method, content param) + AddHttpRequestHeader + SendRequest(id, body, size, &responseInfo) + ReadData.
+//  - push: CreatePushContext(userCtx, char[37]) (NNVf18SlbT8, @0x13bd410), StartPushContext (AAj9X+4aGYA),
+//    CreateFilter(lib, handle, service, 0, {dataType char[0x41]}, 1) and RegisterCallback(userCtx, filter, cb, arg)
+//    (@0x13bc920); the callback: (userCtx, callbackId, npServiceName, npServiceLabel, to PeerAddressA*, to OnlineId*,
+//    from PeerAddressA*, from OnlineId*, dataType*, data, dataLen, extd*, extdNum, arg) (its template name in the eboot).
+//  - sceNpCheckCallback is called by Matching::PS4_PS5_CrossgenMatchingSystem::Update() (@0x13a4ef0): the queued push
+//    events and signaling events are delivered there, on the game's thread.
+//  - NpSessionSignaling: CreateContext2({userId, pad, ctxCb, arg, groupCb, arg, connCb, arg}, &ctx) (@0x13af380);
+//    ActivateSession(ctx, sessionId, GAME_SESSION, opt, &group); the connection callback (@0x13af750:
+//    SessionSignalingConnectionCallback(ctx, group, conn, event, error, arg)): event 1 -> GetConnectionInfo code 7
+//    (PEER_ADDRESS: accountId 8 bytes) and code 4 (NET_ADDRESS: in_addr + port, network order) -> the peer; event 0 ->
+//    the connection is gone.
+namespace Network::Online {
+bool Enabled();
+bool HttpExchange(const std::string& method, const std::string& url, const std::vector<std::pair<std::string, std::string>>& headers,
+                  const std::string& body, int* status, std::string* resp_headers, std::string* resp_body);
+std::string Token();
+uint64_t    LoggedAccount();
+uint32_t    PeerVip(uint64_t account);
+} // namespace Network::Online
+
+namespace Online5 {
+namespace On = Network::Online;
+
+std::string ServerUrl(const std::string& path) {
+	const char* s = std::getenv("KYTY_ONLINE_SERVER");
+	return std::string("http://") + ((s != nullptr && *s != 0) ? s : "127.0.0.1:31415") + path;
+}
+
+struct PeerAddressA {
+	uint64_t account_id;
+	int32_t  platform;
+	uint8_t  pad[4];
+};
+struct OnlineIdA {
+	char data[16];
+	char term;
+	char dummy[3];
+};
+struct DataTypeA {
+	char val[0x41];
+	char pad[7];
+};
+using push_cb_t = KYTY_SYSV_ABI void (*)(int, int, const char*, uint32_t, const PeerAddressA*, const OnlineIdA*, const PeerAddressA*,
+                                         const OnlineIdA*, const DataTypeA*, const char*, size_t, const void*, size_t, void*);
+using conn_cb_t = KYTY_SYSV_ABI void (*)(int, int, int, int, int, void*);
+
+struct Filter {
+	std::string service, data_type;
+};
+struct Callback {
+	int       user_ctx = 0, filter = 0;
+	push_cb_t cb       = nullptr;
+	void*     arg      = nullptr;
+};
+struct Event {
+	std::string service, data_type, data, from_online_id;
+	uint64_t    from = 0;
+};
+struct SigCtx {
+	int       user_id = 0;
+	conn_cb_t conn_cb = nullptr;
+	void*     conn_arg = nullptr;
+};
+struct SigConn {
+	int      ctx = 0, group = 0;
+	uint64_t account = 0;
+	bool     up = false;
+};
+struct SigGroup {
+	int         ctx = 0;
+	std::string session;
+	bool        active = true;
+};
+struct SigEvent {
+	int ctx, group, conn, event;
+};
+
+std::mutex                      g_m;
+std::map<int, Filter>           g_filters;
+std::map<int, Callback>         g_callbacks;
+std::deque<Event>               g_events;
+std::map<int, SigCtx>           g_sig_ctx;
+std::map<int, SigGroup>         g_sig_group;
+std::map<int, SigConn>          g_sig_conn;
+std::deque<SigEvent>            g_sig_events;
+int                             g_next_filter = 1, g_next_cb = 1, g_next_ctx = 1, g_next_group = 1, g_next_conn = 1;
+std::atomic<bool>               g_push_started {false}, g_sig_started {false};
+
+// a tiny reader for our server's own JSON answers (flat strings by key, repeated)
+std::vector<std::string> Values(const std::string& json, const std::string& key) {
+	std::vector<std::string> out;
+	const std::string        k = "\"" + key + "\":\"";
+	for (size_t at = json.find(k); at != std::string::npos; at = json.find(k, at + 1)) {
+		std::string v;
+		for (size_t i = at + k.size(); i < json.size() && json[i] != '"'; i++) {
+			if (json[i] == '\\' && i + 1 < json.size()) {
+				i++;
+				v += json[i] == 'n' ? '\n' : json[i];
+			} else {
+				v += json[i];
+			}
+		}
+		out.push_back(v);
+	}
+	return out;
+}
+
+void PushLoop() {
+	for (;;) {
+		int         status = 0;
+		std::string h, body;
+		if (On::HttpExchange("GET", ServerUrl("/kyty/push?espera=2"), {}, "", &status, &h, &body) && status == 200) {
+			// {"events":[{"npServiceName":..,"dataType":..,"data":"<json text>","from":..,"fromOnlineId":..},...]}
+			const auto services = Values(body, "npServiceName"), types = Values(body, "dataType"), datas = Values(body, "data"),
+			           froms = Values(body, "from"), names = Values(body, "fromOnlineId");
+			std::lock_guard lock(g_m);
+			for (size_t i = 0; i < services.size() && i < types.size() && i < datas.size(); i++) {
+				Event e;
+				e.service        = services[i];
+				e.data_type      = types[i];
+				e.data           = datas[i];
+				e.from           = i < froms.size() ? std::strtoull(froms[i].c_str(), nullptr, 10) : 0;
+				e.from_online_id = i < names.size() ? names[i] : "";
+				g_events.push_back(e);
+				std::printf("Online: push %s (%s) de %s\n", e.data_type.c_str(), e.service.c_str(), e.from_online_id.c_str());
+				if (const char* inv = std::getenv("KYTY_INVOCAR_LOG"); inv != nullptr && inv[0] == '1') // (invocar2, release1) the capture, on request
+					std::printf("[invocar] red push %s de %s: %s\n", e.data_type.c_str(), e.from_online_id.c_str(), e.data.substr(0, 4000).c_str());
+				std::fflush(stdout);
+			}
+		} else {
+			std::this_thread::sleep_for(std::chrono::seconds(2));
+		}
+	}
+}
+
+void StartPush() {
+	if (g_push_started.exchange(true)) return;
+	std::thread(PushLoop).detach();
+}
+
+// The members of each active signaling group (the session's JOINED players other than us): a connection each.
+void SignalingLoop() {
+	for (;;) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+		std::vector<std::pair<int, SigGroup>> groups;
+		{
+			std::lock_guard lock(g_m);
+			for (const auto& g: g_sig_group)
+				if (g.second.active) groups.emplace_back(g.first, g.second);
+		}
+		const uint64_t me = On::LoggedAccount();
+		for (const auto& [gid, g]: groups) {
+			int         status = 0;
+			std::string h, body;
+			if (!On::HttpExchange("GET", ServerUrl("/kyty/miembros?sesion=" + g.session), {}, "", &status, &h, &body) ||
+			    status != 200)
+				continue;
+			// {"jugadores":[{"accountId":"..","joinState":".."},...]} (server: /kyty/miembros, one pair per player)
+			std::vector<uint64_t> joined;
+			const auto            ids = Values(body, "accountId"), states = Values(body, "joinState");
+			for (size_t k = 0; k < ids.size() && k < states.size(); k++) {
+				const uint64_t a = std::strtoull(ids[k].c_str(), nullptr, 10);
+				if (a != 0 && a != me && states[k] == "JOINED" && std::find(joined.begin(), joined.end(), a) == joined.end()) joined.push_back(a);
+			}
+			std::lock_guard lock(g_m);
+			for (uint64_t a: joined) {
+				bool have = false;
+				for (const auto& c: g_sig_conn)
+					if (c.second.group == gid && c.second.account == a) have = true;
+				if (have) continue;
+				const int conn  = g_next_conn++;
+				g_sig_conn[conn] = {g.ctx, gid, a, true};
+				On::PeerVip(a);
+				g_sig_events.push_back({g.ctx, gid, conn, 1}); // ESTABLISHED
+				std::printf("Online: signaling: conexion %d con %llu en la sesion %s\n", conn, static_cast<unsigned long long>(a), g.session.c_str());
+				std::fflush(stdout);
+			}
+			for (auto it = g_sig_conn.begin(); it != g_sig_conn.end();) {
+				if (it->second.group == gid && std::find(joined.begin(), joined.end(), it->second.account) == joined.end()) {
+					g_sig_events.push_back({it->second.ctx, gid, it->first, 0}); // gone
+					std::printf("Online: signaling: conexion %d cerrada\n", it->first);
+					std::fflush(stdout);
+					it = g_sig_conn.erase(it);
+				} else {
+					++it;
+				}
+			}
+		}
+	}
+}
+
+} // namespace Online5
+
+namespace Network::Online {
+// (online5) From sceNpCheckCallback (network.cpp), on the game's thread: the queued push and signaling events.
+void DeliverCallbacks() {
+	using namespace Online5;
+	if (!Enabled()) return;
+	std::deque<Event>    events;
+	std::deque<SigEvent> sig;
+	std::vector<std::pair<int, Callback>> cbs;
+	std::map<int, Filter>                 filters;
+	std::map<int, SigCtx>                 ctxs;
+	{
+		std::lock_guard lock(g_m);
+		events.swap(g_events);
+		sig.swap(g_sig_events);
+		for (const auto& c: g_callbacks) cbs.emplace_back(c.first, c.second);
+		filters = g_filters;
+		ctxs    = g_sig_ctx;
+	}
+	const uint64_t me = LoggedAccount();
+	for (const auto& e: events) {
+		PeerAddressA to {me, 2, {}}, from {e.from, 2, {}};
+		OnlineIdA    to_id {}, from_id {};
+		std::snprintf(from_id.data, sizeof(from_id.data), "%s", e.from_online_id.c_str());
+		DataTypeA dt {};
+		std::snprintf(dt.val, sizeof(dt.val), "%s", e.data_type.c_str());
+		int delivered = 0;
+		for (const auto& [id, c]: cbs) {
+			auto f = filters.find(c.filter);
+			if (f == filters.end() || c.cb == nullptr) continue;
+			if (!f->second.data_type.empty() && f->second.data_type != e.data_type) continue;
+			c.cb(c.user_ctx, id, e.service.c_str(), 0, &to, &to_id, &from, &from_id, &dt, e.data.c_str(), e.data.size(), nullptr, 0, c.arg);
+			delivered++;
+		}
+		std::printf("Online: push %s entregado a %d callback(s)\n", e.data_type.c_str(), delivered);
+		std::fflush(stdout);
+	}
+	for (const auto& s: sig) {
+		auto c = ctxs.find(s.ctx);
+		if (c == ctxs.end() || c->second.conn_cb == nullptr) continue;
+		c->second.conn_cb(s.ctx, s.group, s.conn, s.event, 0, c->second.conn_arg);
+	}
+}
+} // namespace Network::Online
+
 namespace LibNpSessionSignaling {
 
 LIB_VERSION("NpSessionSignaling", 1, "NpSessionSignaling", 1, 1);
@@ -1507,8 +2009,96 @@ static int KYTY_SYSV_ABI NpSessionSignalingInitialize(void* param) {
 	return 0;
 }
 
+// (online5) The game's session signaling (connections to the other players of a game session), with KYTY_ONLINE=1:
+// connections are the session's JOINED players (our server), peer address = a virtual 10.77.x.y the P2P bridge
+// (network.cpp) routes through the relay. Off: as before (only Initialize; the rest unresolved).
+struct SigCreateParam {
+	int32_t user_id;
+	int32_t pad;
+	void*   ctx_cb;
+	void*   ctx_arg;
+	void*   group_cb;
+	void*   group_arg;
+	void*   conn_cb;
+	void*   conn_arg;
+};
+
+static int KYTY_SYSV_ABI NpSessionSignalingTerminate() {
+	return 0;
+}
+static int KYTY_SYSV_ABI NpSessionSignalingCreateContext2(const SigCreateParam* param, int* ctx_id) {
+	if (param == nullptr || ctx_id == nullptr) return -2141913085; // invalid argument
+	std::lock_guard lock(Online5::g_m);
+	const int       id      = Online5::g_next_ctx++;
+	Online5::g_sig_ctx[id]  = {param->user_id, reinterpret_cast<Online5::conn_cb_t>(param->conn_cb), param->conn_arg};
+	*ctx_id                 = id;
+	std::printf("Online: signaling: contexto %d (usuario %d)\n", id, param->user_id);
+	std::fflush(stdout);
+	return 0;
+}
+static int KYTY_SYSV_ABI NpSessionSignalingDestroyContext(int ctx_id) {
+	std::lock_guard lock(Online5::g_m);
+	Online5::g_sig_ctx.erase(ctx_id);
+	return 0;
+}
+static int KYTY_SYSV_ABI NpSessionSignalingActivateSession(int ctx_id, const char* session_id, int type, const void* /*opt*/, int* group_id) {
+	if (session_id == nullptr || group_id == nullptr) return -2141913085;
+	{
+		std::lock_guard lock(Online5::g_m);
+		const int       id       = Online5::g_next_group++;
+		Online5::g_sig_group[id] = {ctx_id, session_id, true};
+		*group_id                = id;
+	}
+	std::printf("Online: signaling: ActivateSession %s (tipo %d) -> grupo %d\n", session_id, type, *group_id);
+	std::fflush(stdout);
+	if (!Online5::g_sig_started.exchange(true)) std::thread(Online5::SignalingLoop).detach();
+	return 0;
+}
+static int KYTY_SYSV_ABI NpSessionSignalingDeactivate(int ctx_id, int group_id) {
+	std::lock_guard lock(Online5::g_m);
+	Online5::g_sig_group.erase(group_id);
+	for (auto it = Online5::g_sig_conn.begin(); it != Online5::g_sig_conn.end();)
+		it = (it->second.group == group_id) ? Online5::g_sig_conn.erase(it) : std::next(it);
+	(void)ctx_id;
+	return 0;
+}
+static int KYTY_SYSV_ABI NpSessionSignalingGetConnectionInfo(int ctx_id, int conn_id, int code, void* info) {
+	if (info == nullptr) return -2141913085;
+	uint64_t account = 0;
+	{
+		std::lock_guard lock(Online5::g_m);
+		auto            it = Online5::g_sig_conn.find(conn_id);
+		if (it == Online5::g_sig_conn.end()) return -2141913068; // not found
+		account = it->second.account;
+	}
+	auto* out = static_cast<uint8_t*>(info);
+	if (code == 7) { // PEER_ADDRESS: SceNpPeerAddressA {accountId, platform}
+		std::memcpy(out, &account, 8);
+		const int32_t platform = 2;
+		std::memcpy(out + 8, &platform, 4);
+	} else if (code == 4) { // NET_ADDRESS: in_addr + port (network order)
+		const uint32_t vip  = Network::Online::PeerVip(account);
+		const uint32_t ip_n = ((vip & 0xFFu) << 24) | ((vip & 0xFF00u) << 8) | ((vip >> 8) & 0xFF00u) | (vip >> 24);
+		const uint16_t port = static_cast<uint16_t>((3658 >> 8) | ((3658 & 0xFF) << 8));
+		std::memcpy(out, &ip_n, 4);
+		std::memcpy(out + 4, &port, 2);
+	} else {
+		std::memset(out, 0, 8);
+	}
+	(void)ctx_id;
+	return 0;
+}
+
 LIB_DEFINE(InitNet_1_NpSessionSignaling) {
 	LIB_FUNC("ysmw6J-P8Ak", NpSessionSignalingInitialize);
+	if (Network::Online::Enabled()) {
+		LIB_FUNC("CqJuNXo5yiM", NpSessionSignalingTerminate);
+		LIB_FUNC("aBuX0PX-T7I", NpSessionSignalingCreateContext2);
+		LIB_FUNC("Z9Q9LzQDXf0", NpSessionSignalingDestroyContext);
+		LIB_FUNC("r4XacqHvkn4", NpSessionSignalingActivateSession);
+		LIB_FUNC("cQkBH-pXhF0", NpSessionSignalingDeactivate);
+		LIB_FUNC("yJw2m6UWDYU", NpSessionSignalingGetConnectionInfo);
+	}
 }
 
 } // namespace LibNpSessionSignaling
@@ -1570,12 +2160,13 @@ static const std::vector<NpEntitlementAccessAddcontEntitlementInfo>& AddcontEnti
 		// so a label is never unowned here and mounted there.
 		const auto folders = Addcont::Folders(title_id);
 		if (folders.empty()) {
-			std::printf("NpEntitlementAccess: %s holds no add-on\n",
+			std::printf("NpEntitlementAccess: %s holds no add-on; only the built-in add-on list is "
+			            "answered\n",
 			            Addcont::Directory(title_id).string().c_str());
-		} else {
-			std::printf("NpEntitlementAccess: reading add-ons from %s\n",
-			            Addcont::Directory(title_id).string().c_str());
+			return;
 		}
+		std::printf("NpEntitlementAccess: reading add-ons from %s\n",
+		            Addcont::Directory(title_id).string().c_str());
 
 		for (const auto& folder: folders) {
 			NpEntitlementAccessAddcontEntitlementInfo info {};
@@ -1588,26 +2179,6 @@ static const std::vector<NpEntitlementAccessAddcontEntitlementInfo>& AddcontEnti
 			// printf, not LOGF: the console's LOGF is silent in the release configuration.
 			std::printf("NpEntitlementAccess: add-on '%s' reported as owned (%s)\n",
 			            folder.label.c_str(), folder.path.string().c_str());
-		}
-
-		// A license-only declaration is owned although no folder holds its files: nothing can mount it,
-		// but the game is told it owns it, which is what unlocks a deluxe edition's extras.
-		for (const auto& local: Addcont::LocalEntitlements(title_id)) {
-			bool installed = false;
-			for (const auto& folder: folders) {
-				installed = installed || folder.label == local.label;
-			}
-			if (installed) {
-				continue;
-			}
-			NpEntitlementAccessAddcontEntitlementInfo info {};
-			std::snprintf(info.entitlement_label.data, sizeof(info.entitlement_label.data), "%s",
-			              local.label.c_str());
-			info.package_type    = NP_ENTITLEMENT_ACCESS_ADDON_LIST[0].package_type;
-			info.download_status = NP_ENTITLEMENT_ACCESS_ADDON_LIST[0].download_status;
-			entitlements.push_back(info);
-			std::printf("NpEntitlementAccess: license-only add-on '%s' reported as owned (%s)\n",
-			            local.label.c_str(), local.content_id.c_str());
 		}
 	});
 
@@ -1979,6 +2550,15 @@ namespace LibNpTrophy2 {
 
 LIB_VERSION("NpTrophy2", 1, "NpTrophy2", 1, 1);
 
+// (10-28) The emulator's own log is silenced in the packages: each NpTrophy2 call's first time goes to stdout (the
+// out.log), so a log shows whether the game reaches the trophy API at all.
+#define TROPHY2_TRACE()                                                                                                \
+	do {                                                                                                               \
+		static std::once_flag trace_once;                                                                              \
+		const char* trace_name = __func__;                                                             \
+		std::call_once(trace_once, [&] { std::printf("Trophy: the game called sceNp%s\n", trace_name); });      \
+	} while (false)
+
 constexpr int NP_TROPHY2_ERROR_ICON_FILE_NOT_FOUND = -2141898479; /* 0x80553911 */
 
 struct NpTrophy2Progress {
@@ -2066,10 +2646,13 @@ static void NpTrophy2FillTitle(char* dst, size_t dst_size, const char* src) {
 
 static int KYTY_SYSV_ABI NpTrophy2CreateHandle(int* handle) {
 	PRINT_NAME();
+	TROPHY2_TRACE();
 
 	if (handle != nullptr) {
 		*handle = 1;
 	}
+
+	(void)Libs::Trophy::Count();
 
 	return 0;
 }
@@ -2077,26 +2660,57 @@ static int KYTY_SYSV_ABI NpTrophy2CreateHandle(int* handle) {
 static int KYTY_SYSV_ABI NpTrophy2CreateContext(int* context, int user_id, uint32_t service_label,
                                                 uint64_t options) {
 	PRINT_NAME();
+	TROPHY2_TRACE();
 
 	if (context != nullptr) {
 		*context = 1;
 	}
+
+	(void)Libs::Trophy::Count(); // (the package read at the first trophy call)
 
 	LOGF("\t user_id       = %d\n"
 	     "\t service_label = %u\n"
 	     "\t options       = 0x%016" PRIx64 "\n",
 	     user_id, service_label, options);
 
+	// (10-27c) The trophy package read at the game's first trophy call (its init line on the console).
+	std::printf("Trophy: the game opened its trophies (sceNpTrophy2CreateContext, user %d)\n", user_id);
+	std::fflush(stdout);
+	(void)Libs::Trophy::Count();
+
 	return 0;
 }
 
 static int KYTY_SYSV_ABI NpTrophy2RegisterContext(int context, int handle, uint64_t options) {
 	PRINT_NAME();
+	TROPHY2_TRACE();
 
 	LOGF("\t context = %d\n"
 	     "\t handle  = %d\n"
 	     "\t options = 0x%016" PRIx64 "\n",
 	     context, handle, options);
+
+	// (The package read now, not at the first unlock.)
+	(void)Libs::Trophy::Count();
+
+	return 0;
+}
+
+// The unlock: recorded in _SaveData/<title>/trophies.json and shown as a popup (Libs::Trophy, SystemOverlay).
+static int KYTY_SYSV_ABI NpTrophy2UnlockTrophy(int context, int handle, int trophy_id, int* platinum_id) {
+	PRINT_NAME();
+	TROPHY2_TRACE();
+
+	LOGF("\t context   = %d\n"
+	     "\t handle    = %d\n"
+	     "\t trophy_id = %d\n",
+	     context, handle, trophy_id);
+
+	int platinum = -1;
+	Libs::Trophy::Unlock(trophy_id, &platinum);
+	if (platinum_id != nullptr) {
+		*platinum_id = platinum;
+	}
 
 	return 0;
 }
@@ -2105,6 +2719,7 @@ static int KYTY_SYSV_ABI NpTrophy2GetGameInfo(int context, int handle,
                                               NpTrophy2GameDetails* details,
                                               NpTrophy2GameData*    data) {
 	PRINT_NAME();
+	TROPHY2_TRACE();
 
 	LOGF("\t context = %d\n"
 	     "\t handle  = %d\n"
@@ -2129,6 +2744,7 @@ static int KYTY_SYSV_ABI NpTrophy2GetGroupInfo(int context, int handle, int grou
                                                NpTrophy2GroupDetails* details,
                                                NpTrophy2GroupData*    data) {
 	PRINT_NAME();
+	TROPHY2_TRACE();
 
 	LOGF("\t context  = %d\n"
 	     "\t handle   = %d\n"
@@ -2161,6 +2777,7 @@ static int KYTY_SYSV_ABI NpTrophy2GetGroupInfoArray(int context, int handle, uin
                                                     NpTrophy2GroupData*    data_array,
                                                     uint32_t*              count) {
 	PRINT_NAME();
+	TROPHY2_TRACE();
 
 	LOGF("\t context       = %d\n"
 	     "\t handle        = %d\n"
@@ -2195,6 +2812,7 @@ static int KYTY_SYSV_ABI NpTrophy2GetGroupInfoArray(int context, int handle, uin
 static int KYTY_SYSV_ABI NpTrophy2GetTrophyInfo(int context, int handle, int trophy_id,
                                                 NpTrophy2Details* details, NpTrophy2Data* data) {
 	PRINT_NAME();
+	TROPHY2_TRACE();
 
 	LOGF("\t context   = %d\n"
 	     "\t handle    = %d\n"
@@ -2213,10 +2831,17 @@ static int KYTY_SYSV_ABI NpTrophy2GetTrophyInfo(int context, int handle, int tro
 		details->target.value = 0;
 		NpTrophy2FillTitle(details->name, sizeof(details->name), "Trophy");
 		NpTrophy2FillTitle(details->description, sizeof(details->description), "Trophy");
+		if (Libs::Trophy::Info info; Libs::Trophy::GetInfo(trophy_id, &info)) {
+			if (info.grade != 0) details->trophy_grade = info.grade;
+			details->hidden = info.hidden;
+			NpTrophy2FillTitle(details->name, sizeof(details->name), info.name.c_str());
+			NpTrophy2FillTitle(details->description, sizeof(details->description), info.detail.c_str());
+		}
 	}
 	if (data != nullptr) {
 		std::memset(data, 0, sizeof(*data));
 		data->trophy_id = trophy_id;
+		data->unlocked  = Libs::Trophy::IsUnlocked(trophy_id);
 	}
 
 	return 0;
@@ -2227,6 +2852,7 @@ static int KYTY_SYSV_ABI NpTrophy2GetTrophyInfoArray(int context, int handle, ui
                                                      NpTrophy2Details* details_array,
                                                      NpTrophy2Data* data_array, uint32_t* count) {
 	PRINT_NAME();
+	TROPHY2_TRACE();
 
 	LOGF("\t context       = %d\n"
 	     "\t handle        = %d\n"
@@ -2262,6 +2888,7 @@ static int KYTY_SYSV_ABI NpTrophy2GetTrophyInfoArray(int context, int handle, ui
 
 static int KYTY_SYSV_ABI NpTrophy2GetGameIcon(int context, int handle, void* buffer, size_t* size) {
 	PRINT_NAME();
+	TROPHY2_TRACE();
 
 	LOGF("\t context = %d\n"
 	     "\t handle  = %d\n"
@@ -2279,6 +2906,7 @@ static int KYTY_SYSV_ABI NpTrophy2GetGameIcon(int context, int handle, void* buf
 static int KYTY_SYSV_ABI NpTrophy2GetGroupIcon(int context, int handle, int group_id, void* buffer,
                                                size_t* size) {
 	PRINT_NAME();
+	TROPHY2_TRACE();
 
 	LOGF("\t context  = %d\n"
 	     "\t handle   = %d\n"
@@ -2298,6 +2926,7 @@ static int KYTY_SYSV_ABI NpTrophy2GetGroupIcon(int context, int handle, int grou
 static int KYTY_SYSV_ABI NpTrophy2GetTrophyIcon(int context, int handle, int trophy_id,
                                                 void* buffer, size_t* size) {
 	PRINT_NAME();
+	TROPHY2_TRACE();
 
 	LOGF("\t context   = %d\n"
 	     "\t handle    = %d\n"
@@ -2316,6 +2945,7 @@ static int KYTY_SYSV_ABI NpTrophy2GetTrophyIcon(int context, int handle, int tro
 
 static int KYTY_SYSV_ABI NpTrophy2RegisterUnlockCallback(void* callback, void* userdata) {
 	PRINT_NAME();
+	TROPHY2_TRACE();
 
 	LOGF("\t callback = 0x%016" PRIx64 "\n"
 	     "\t userdata = 0x%016" PRIx64 "\n",
@@ -2326,6 +2956,7 @@ static int KYTY_SYSV_ABI NpTrophy2RegisterUnlockCallback(void* callback, void* u
 
 static int KYTY_SYSV_ABI NpTrophy2AbortHandle(int handle) {
 	PRINT_NAME();
+	TROPHY2_TRACE();
 
 	LOGF("\t handle = %d\n", handle);
 
@@ -2334,6 +2965,7 @@ static int KYTY_SYSV_ABI NpTrophy2AbortHandle(int handle) {
 
 static int KYTY_SYSV_ABI NpTrophy2DestroyHandle(int handle) {
 	PRINT_NAME();
+	TROPHY2_TRACE();
 
 	LOGF("\t handle = %d\n", handle);
 
@@ -2342,6 +2974,7 @@ static int KYTY_SYSV_ABI NpTrophy2DestroyHandle(int handle) {
 
 static int KYTY_SYSV_ABI NpTrophy2DestroyContext(int context) {
 	PRINT_NAME();
+	TROPHY2_TRACE();
 
 	LOGF("\t context = %d\n", context);
 
@@ -2361,6 +2994,7 @@ LIB_DEFINE(InitNet_1_NpTrophy2) {
 	LIB_FUNC("6IjXJUy6ZnA", LibNpTrophy2::NpTrophy2GetGroupIcon);
 	LIB_FUNC("-9LLVU0uvs8", LibNpTrophy2::NpTrophy2GetTrophyIcon);
 	LIB_FUNC("sUXGfNMalIo", LibNpTrophy2::NpTrophy2RegisterUnlockCallback);
+	LIB_FUNC("887L9z0Th2E", LibNpTrophy2::NpTrophy2UnlockTrophy);
 	LIB_FUNC("fYapWA9xVmA", LibNpTrophy2::NpTrophy2AbortHandle);
 	LIB_FUNC("d8P11CI40KE", LibNpTrophy2::NpTrophy2DestroyHandle);
 	LIB_FUNC("sysY2FHYff4", LibNpTrophy2::NpTrophy2DestroyContext);
@@ -2385,9 +3019,196 @@ struct NpUniversalDataSystemMemoryStat {
 	size_t current_inuse_size;
 };
 
-struct NpUniversalDataSystemEvent {};
+struct NpUniversalDataSystemEventPropertyObject {
+	std::map<std::string, int64_t>     ints;
+	std::map<std::string, std::string> strings;
+	std::map<std::string, std::shared_ptr<NpUniversalDataSystemEventPropertyObject>> objects;
+};
 
-struct NpUniversalDataSystemEventPropertyObject {};
+struct NpUniversalDataSystemEvent {
+	std::string                              name;
+	NpUniversalDataSystemEventPropertyObject props;
+};
+
+#define UDS_TRACE()                                                                                                    \
+	do {                                                                                                               \
+		static std::once_flag uds_once;                                                                                \
+		const char* uds_name = __func__;                                                                               \
+		std::call_once(uds_once, [&] { std::printf("UDS: the game called sce%s\n", uds_name); });                      \
+	} while (false)
+
+static std::mutex g_uds_mutex;
+
+static void UdsSetInt(NpUniversalDataSystemEventPropertyObject* o, const char* key, int64_t v) {
+	if (o != nullptr && key != nullptr) {
+		std::lock_guard lock(g_uds_mutex);
+		o->ints[key] = v;
+	}
+}
+
+static std::string UdsLower(std::string t) {
+	for (auto& c: t) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+	return t;
+}
+
+// Finds an int property whose key contains all the given words (searched recursively, depth first).
+static bool UdsFindInt(const NpUniversalDataSystemEventPropertyObject& o, const char* w1, const char* w2, int64_t* v) {
+	for (const auto& [k, val]: o.ints) {
+		auto l = UdsLower(k);
+		if (l.find(w1) != std::string::npos && (w2 == nullptr || l.find(w2) != std::string::npos)) {
+			*v = val;
+			return true;
+		}
+	}
+	for (const auto& [k, c]: o.objects) {
+		if (c && UdsFindInt(*c, w1, w2, v)) return true;
+	}
+	return false;
+}
+
+static std::string UdsDump(const NpUniversalDataSystemEventPropertyObject& o) {
+	std::string r = "{";
+	for (const auto& [k, v]: o.ints) r += k + "=" + std::to_string(v) + " ";
+	for (const auto& [k, v]: o.strings) r += k + "=\"" + v + "\" ";
+	for (const auto& [k, c]: o.objects) r += k + "=" + (c ? UdsDump(*c) : std::string("{}")) + " ";
+	return r + "}";
+}
+
+#if defined(_WIN32) && (defined(__clang__) || defined(__GNUC__))
+extern "C" __declspec(dllimport) int __stdcall IsBadReadPtr(const void*, unsigned long long);
+#define KYTY_RANDO_TROFEOS_READ 1
+#else
+#define KYTY_RANDO_TROFEOS_READ 0
+#endif
+
+// (rando-trofeos) The randomizer is on (the launcher's KYTY_DS_RANDOMIZER=1): nothing below runs otherwise.
+static bool RandoOn() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_DS_RANDOMIZER");
+		return v != nullptr && v[0] == '1';
+	}();
+	return on;
+}
+
+// (rando-trofeos) The game's event flag, as FUN_002a7550 reads it (rando-trofeos.h); -1 when not readable.
+static int RandoReadFlag(uint32_t flag, uint64_t* ptr) {
+	*ptr = 0;
+#if KYTY_RANDO_TROFEOS_READ
+	const auto* pp = reinterpret_cast<const uint64_t*>(RandoTrofeos::kFlagsPtr);
+	if (IsBadReadPtr(pp, sizeof(uint64_t)) != 0) return -1;
+	const uint64_t bits = *pp;
+	if (bits == 0 || IsBadReadPtr(reinterpret_cast<const void*>(bits), RandoTrofeos::kFlagLimit / 8) != 0) return -1;
+	*ptr = bits;
+	return RandoTrofeos::FlagBit(reinterpret_cast<const uint8_t*>(bits), flag);
+#else
+	(void)flag;
+	return -1;
+#endif
+}
+
+static void RandoAward(const std::string& activity, const char* how) {
+	const int id = Libs::Trophy::RandoTrophyForActivity(activity);
+	if (id < 0) return;
+	int  plat = -1;
+	bool ok   = Libs::Trophy::Unlock(id, &plat);
+	std::printf("UDS: randomizer boss %s defeated (%s) -> trophy %d %s\n", activity.c_str(), how, id, ok ? "new" : "already");
+	if (Libs::Trophy::RandoAllBosses() && Libs::Trophy::Unlock(Libs::Trophy::kRandoAll, &plat))
+		std::printf("UDS: randomizer: every archdemon -> trophy %d\n", Libs::Trophy::kRandoAll);
+}
+
+// (rando-trofeos) A boss fight starts: armed while its flag is 0; a thread looks at the flag twice a second.
+static void RandoArm(const std::string& activity) {
+	static std::mutex            m;
+	static RandoTrofeos::Watch   watch;
+	static bool                  running = false;
+	const uint32_t               flag    = Libs::Trophy::RandoFlagForActivity(activity);
+	if (flag == 0) return;
+	std::lock_guard lock(m);
+	const bool      armed = watch.Arm(activity, flag, RandoReadFlag);
+	std::printf("UDS: randomizer boss %s fight (flag %u) -> %s\n", activity.c_str(), flag, armed ? "armed" : "not armed (already dead or no flags)");
+	if (!armed || running) return;
+	running = true;
+	std::thread([] {
+		for (;;) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(500));
+			std::vector<std::string> dead;
+			{
+				std::lock_guard lock(m);
+				dead = watch.Poll(RandoReadFlag);
+				if (dead.empty() && watch.Empty()) {
+					running = false;
+					return;
+				}
+			}
+			for (const auto& a: dead) RandoAward(a, "flag");
+		}
+	}).detach();
+}
+
+static void UdsHandleEvent(const NpUniversalDataSystemEvent& e) {
+	auto        name = UdsLower(e.name);
+	std::string dump = UdsDump(e.props);
+	std::printf("UDS: event %s %s\n", e.name.c_str(), dump.c_str());
+	// (1030c) The port's own trophy: the Nexus reached for the first time (the game's "Nexus" activity, uds00.ucp).
+	// (1030d) The first Nexus: the Vanguard fight ends (won or died), the fog loading screen, then the Nexus cutscene: the
+	// trophy pops a few seconds later, as the cutscene starts.
+	if (e.name == "DsActivityEnd") {
+		const auto a = e.props.strings.find("activityId");
+		if (a != e.props.strings.end() && a->second == "Tut2Van" && !Libs::Trophy::IsUnlocked(Libs::Trophy::kNexusTrophyId)) {
+			std::printf("UDS: Vanguard fight over -> port trophy %d in 12 s\n", Libs::Trophy::kNexusTrophyId);
+			std::thread([] {
+				std::this_thread::sleep_for(std::chrono::seconds(12));
+				int plat = -1;
+				(void)Libs::Trophy::Unlock(Libs::Trophy::kNexusTrophyId, &plat);
+			}).detach();
+		}
+	}
+	// (rando1) "Trofeos Randomizer": an archdemon's fight completed (DsActivityEnd outcome "completed" of a boss activity)
+	// while the launcher's randomizer is on (KYTY_DS_RANDOMIZER=1); the last one when all are held.
+	if (e.name == "DsActivityEnd" && RandoOn()) {
+		const auto a = e.props.strings.find("activityId");
+		const auto o = e.props.strings.find("outcome");
+		if (a != e.props.strings.end() && o != e.props.strings.end() && o->second == "completed") RandoAward(a->second, "completed");
+	}
+	// (rando-trofeos) The fight of a boss begins: watch its "defeated" flag (the trophy pops when it goes to 1).
+	if (e.name == "DsActivityStart" && RandoOn()) {
+		const auto a = e.props.strings.find("activityId");
+		if (a != e.props.strings.end()) RandoArm(a->second);
+	}
+	if (e.name == "DsActivityStart") {
+		const auto a = e.props.strings.find("activityId");
+		if (a != e.props.strings.end() && a->second == "Nexus") {
+			int  plat = -1;
+			bool ok   = Libs::Trophy::Unlock(Libs::Trophy::kNexusTrophyId, &plat);
+			std::printf("UDS: Nexus reached -> port trophy %d %s\n", Libs::Trophy::kNexusTrophyId, ok ? "new" : "already");
+		}
+	}
+	if (name.find("trophy") == std::string::npos) {
+		return;
+	}
+	int64_t id = -1;
+	if (!UdsFindInt(e.props, "trophy", "id", &id) && !UdsFindInt(e.props, "id", nullptr, &id)) {
+		std::printf("UDS: trophy event %s without a trophy id\n", e.name.c_str());
+		return;
+	}
+	// (1030c) Demon's Souls posts DsLegacyTrophy {trophyId} (uds00.ucp); _UnlockTrophy {_trophy_id} too: any trophy
+	// event that is not a progress update unlocks.
+	bool unlock = name.find("progress") == std::string::npos;
+	if (!unlock && name.find("progress") != std::string::npos) {
+		int64_t progress = 0, target = 0;
+		bool    hp = UdsFindInt(e.props, "progress", nullptr, &progress) || UdsFindInt(e.props, "value", nullptr, &progress) ||
+		          UdsFindInt(e.props, "current", nullptr, &progress);
+		bool ht = UdsFindInt(e.props, "target", nullptr, &target) || UdsFindInt(e.props, "max", nullptr, &target);
+		std::printf("UDS: trophy %d progress %lld / %lld\n", static_cast<int>(id), hp ? static_cast<long long>(progress) : -1LL,
+		            ht ? static_cast<long long>(target) : -1LL);
+		unlock = hp && ht && target > 0 && progress >= target;
+	}
+	if (unlock) {
+		int  plat = -1;
+		bool ok   = Libs::Trophy::Unlock(static_cast<int>(id), &plat);
+		std::printf("UDS: unlock trophy %d -> %s (platinum %d)\n", static_cast<int>(id), ok ? "new" : "already/failed", plat);
+	}
+}
 
 struct NpUniversalDataSystemEventPropertyArray {};
 
@@ -2404,6 +3225,7 @@ struct NpUniversalDataSystemStorageStat {
 static int KYTY_SYSV_ABI
 NpUniversalDataSystemInitialize(const NpUniversalDataSystemInitParam* param) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	if (param == nullptr) {
 		return NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
@@ -2420,6 +3242,7 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemCreateContext(int* context, int us
                                                             uint32_t service_label,
                                                             uint64_t options) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	if (context != nullptr) {
 		*context = 1;
@@ -2435,6 +3258,7 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemCreateContext(int* context, int us
 
 static int KYTY_SYSV_ABI NpUniversalDataSystemCreateHandle(int* handle) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	if (handle == nullptr) {
 		return NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
@@ -2449,6 +3273,7 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemCreateHandle(int* handle) {
 
 static int KYTY_SYSV_ABI NpUniversalDataSystemDestroyHandle(int handle) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	LOGF("\t handle = %d\n", handle);
 
@@ -2457,6 +3282,7 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemDestroyHandle(int handle) {
 
 static int KYTY_SYSV_ABI NpUniversalDataSystemAbortHandle(int handle) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	LOGF("\t handle = %d\n", handle);
 
@@ -2467,15 +3293,20 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemCreateEvent(
     const char* event_name, const NpUniversalDataSystemEventPropertyObject* prop,
     NpUniversalDataSystemEvent** new_event, NpUniversalDataSystemEventPropertyObject** prop_ptr) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	if (event_name == nullptr || new_event == nullptr) {
 		return NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
 	}
 
-	*new_event = new NpUniversalDataSystemEvent;
+	*new_event         = new NpUniversalDataSystemEvent;
+	(*new_event)->name = event_name;
+	if (prop != nullptr) {
+		std::lock_guard lock(g_uds_mutex);
+		(*new_event)->props = *prop;
+	}
 	if (prop_ptr != nullptr) {
-		*prop_ptr = (prop != nullptr ? const_cast<NpUniversalDataSystemEventPropertyObject*>(prop)
-		                             : new NpUniversalDataSystemEventPropertyObject);
+		*prop_ptr = &(*new_event)->props;
 	}
 
 	LOGF("\t event_name = %s\n"
@@ -2492,6 +3323,7 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemCreateEvent(
 static int KYTY_SYSV_ABI NpUniversalDataSystemPostEvent(int context, int handle, const void* event,
                                                         uint64_t options) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	LOGF("\t context = %d\n"
 	     "\t handle  = %d\n"
@@ -2499,12 +3331,22 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemPostEvent(int context, int handle,
 	     "\t options = 0x%016" PRIx64 "\n",
 	     context, handle, reinterpret_cast<uint64_t>(event), options);
 
+	if (event != nullptr) {
+		NpUniversalDataSystemEvent copy;
+		{
+			std::lock_guard lock(g_uds_mutex);
+			copy = *static_cast<const NpUniversalDataSystemEvent*>(event);
+		}
+		UdsHandleEvent(copy);
+	}
+
 	return 0;
 }
 
 static int KYTY_SYSV_ABI
 NpUniversalDataSystemEventEstimateSize(const NpUniversalDataSystemEvent* event, size_t* size) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	LOGF("\t event = 0x%016" PRIx64 "\n"
 	     "\t size  = 0x%016" PRIx64 "\n",
@@ -2523,6 +3365,7 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemEventToString(const NpUniversalDat
                                                             char* buf, size_t buf_size,
                                                             size_t* string_size) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	LOGF("\t event       = 0x%016" PRIx64 "\n"
 	     "\t buf         = 0x%016" PRIx64 "\n"
@@ -2548,6 +3391,7 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemEventToString(const NpUniversalDat
 
 static int KYTY_SYSV_ABI NpUniversalDataSystemDestroyEvent(NpUniversalDataSystemEvent* event) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	LOGF("\t event = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(event));
 
@@ -2559,6 +3403,7 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemDestroyEvent(NpUniversalDataSystem
 static int KYTY_SYSV_ABI NpUniversalDataSystemRegisterContext(int context, int handle,
                                                               uint64_t options) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	LOGF("\t context = %d\n"
 	     "\t handle  = %d\n"
@@ -2570,6 +3415,7 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemRegisterContext(int context, int h
 
 static int KYTY_SYSV_ABI NpUniversalDataSystemDestroyContext(int context) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	LOGF("\t context = %d\n", context);
 
@@ -2578,6 +3424,7 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemDestroyContext(int context) {
 
 static int KYTY_SYSV_ABI NpUniversalDataSystemGetMemoryStat(NpUniversalDataSystemMemoryStat* stat) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	if (stat == nullptr) {
 		return NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
@@ -2591,6 +3438,7 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemGetMemoryStat(NpUniversalDataSyste
 static int KYTY_SYSV_ABI NpUniversalDataSystemCreateEventPropertyObject(
     NpUniversalDataSystemEventPropertyObject** new_object) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	if (new_object == nullptr) {
 		return NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
@@ -2606,6 +3454,7 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemCreateEventPropertyObject(
 static int KYTY_SYSV_ABI
 NpUniversalDataSystemDestroyEventPropertyObject(NpUniversalDataSystemEventPropertyObject* object) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	LOGF("\t object = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(object));
 
@@ -2617,6 +3466,7 @@ NpUniversalDataSystemDestroyEventPropertyObject(NpUniversalDataSystemEventProper
 static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyObjectSetString(
     NpUniversalDataSystemEventPropertyObject* object, const char* key, const char* value) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	LOGF("\t object = 0x%016" PRIx64 "\n"
 	     "\t key    = %s\n"
@@ -2628,12 +3478,18 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyObjectSetString(
 		return NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
 	}
 
+	{
+		std::lock_guard lock(g_uds_mutex);
+		object->strings[key] = value;
+	}
+
 	return 0;
 }
 
 static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyObjectSetInt32(
     NpUniversalDataSystemEventPropertyObject* object, const char* key, int32_t value) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	LOGF("\t object = 0x%016" PRIx64 "\n"
 	     "\t key    = %s\n"
@@ -2644,12 +3500,15 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyObjectSetInt32(
 		return NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
 	}
 
+	UdsSetInt(object, key, static_cast<int64_t>(value));
+
 	return 0;
 }
 
 static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyObjectSetUInt32(
     NpUniversalDataSystemEventPropertyObject* object, const char* key, uint32_t value) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	if (object == nullptr || key == nullptr) {
 		return NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
@@ -2660,12 +3519,15 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyObjectSetUInt32(
 	     "\t value  = %" PRIu32 "\n",
 	     reinterpret_cast<uint64_t>(object), key, value);
 
+	UdsSetInt(object, key, static_cast<int64_t>(value));
+
 	return 0;
 }
 
 static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyObjectSetInt64(
     NpUniversalDataSystemEventPropertyObject* object, const char* key, int64_t value) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	if (object == nullptr || key == nullptr) {
 		return NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
@@ -2676,12 +3538,15 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyObjectSetInt64(
 	     "\t value  = %" PRId64 "\n",
 	     reinterpret_cast<uint64_t>(object), key, value);
 
+	UdsSetInt(object, key, static_cast<int64_t>(value));
+
 	return 0;
 }
 
 static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyObjectSetUInt64(
     NpUniversalDataSystemEventPropertyObject* object, const char* key, uint64_t value) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	if (object == nullptr || key == nullptr) {
 		return NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
@@ -2692,12 +3557,15 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyObjectSetUInt64(
 	     "\t value  = %" PRIu64 "\n",
 	     reinterpret_cast<uint64_t>(object), key, value);
 
+	UdsSetInt(object, key, static_cast<int64_t>(value));
+
 	return 0;
 }
 
 static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyObjectSetFloat32(
     NpUniversalDataSystemEventPropertyObject* object, const char* key, float value) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	if (object == nullptr || key == nullptr) {
 		return NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
@@ -2714,6 +3582,7 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyObjectSetFloat32(
 static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyObjectSetFloat64(
     NpUniversalDataSystemEventPropertyObject* object, const char* key, double value) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	if (object == nullptr || key == nullptr) {
 		return NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
@@ -2730,6 +3599,7 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyObjectSetFloat64(
 static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyObjectSetBool(
     NpUniversalDataSystemEventPropertyObject* object, const char* key, bool value) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	if (object == nullptr || key == nullptr) {
 		return NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
@@ -2740,6 +3610,8 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyObjectSetBool(
 	     "\t value  = %d\n",
 	     reinterpret_cast<uint64_t>(object), key, value ? 1 : 0);
 
+	UdsSetInt(object, key, static_cast<int64_t>(value));
+
 	return 0;
 }
 
@@ -2747,6 +3619,7 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyObjectSetBinary(
     NpUniversalDataSystemEventPropertyObject* object, const char* key, const void* value,
     size_t value_size) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	if (object == nullptr || key == nullptr || (value == nullptr && value_size != 0)) {
 		return NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
@@ -2767,15 +3640,22 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyObjectSetObject(
     const NpUniversalDataSystemEventPropertyObject* value,
     NpUniversalDataSystemEventPropertyObject**      value_ptr) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	if (object == nullptr || key == nullptr) {
 		return NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
 	}
 
-	if (value_ptr != nullptr) {
-		*value_ptr =
-		    (value != nullptr ? const_cast<NpUniversalDataSystemEventPropertyObject*>(value)
-		                      : new NpUniversalDataSystemEventPropertyObject);
+	{
+		std::lock_guard lock(g_uds_mutex);
+		auto            child = std::make_shared<NpUniversalDataSystemEventPropertyObject>();
+		if (value != nullptr) {
+			*child = *value;
+		}
+		object->objects[key] = child;
+		if (value_ptr != nullptr) {
+			*value_ptr = child.get();
+		}
 	}
 
 	LOGF("\t object    = 0x%016" PRIx64 "\n"
@@ -2793,6 +3673,7 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyObjectSetArray(
     const NpUniversalDataSystemEventPropertyArray* value,
     NpUniversalDataSystemEventPropertyArray**      value_ptr) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	LOGF("\t object    = 0x%016" PRIx64 "\n"
 	     "\t key       = %s\n"
@@ -2816,6 +3697,7 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyObjectSetArray(
 static int KYTY_SYSV_ABI
 NpUniversalDataSystemCreateEventPropertyArray(NpUniversalDataSystemEventPropertyArray** new_array) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	if (new_array == nullptr) {
 		return NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
@@ -2831,6 +3713,7 @@ NpUniversalDataSystemCreateEventPropertyArray(NpUniversalDataSystemEventProperty
 static int KYTY_SYSV_ABI
 NpUniversalDataSystemDestroyEventPropertyArray(NpUniversalDataSystemEventPropertyArray* array) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	LOGF("\t array = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(array));
 
@@ -2842,6 +3725,7 @@ NpUniversalDataSystemDestroyEventPropertyArray(NpUniversalDataSystemEventPropert
 static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyArraySetString(
     NpUniversalDataSystemEventPropertyArray* array, const char* value) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	LOGF("\t array = 0x%016" PRIx64 "\n"
 	     "\t value = %s\n",
@@ -2857,6 +3741,7 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyArraySetString(
 static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyArraySetInt32(
     NpUniversalDataSystemEventPropertyArray* array, int32_t value) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	LOGF("\t array = 0x%016" PRIx64 "\n"
 	     "\t value = %" PRId32 "\n",
@@ -2868,6 +3753,7 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyArraySetInt32(
 static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyArraySetUInt32(
     NpUniversalDataSystemEventPropertyArray* array, uint32_t value) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	LOGF("\t array = 0x%016" PRIx64 "\n"
 	     "\t value = %" PRIu32 "\n",
@@ -2879,6 +3765,7 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyArraySetUInt32(
 static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyArraySetInt64(
     NpUniversalDataSystemEventPropertyArray* array, int64_t value) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	LOGF("\t array = 0x%016" PRIx64 "\n"
 	     "\t value = %" PRId64 "\n",
@@ -2890,6 +3777,7 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyArraySetInt64(
 static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyArraySetUInt64(
     NpUniversalDataSystemEventPropertyArray* array, uint64_t value) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	LOGF("\t array = 0x%016" PRIx64 "\n"
 	     "\t value = %" PRIu64 "\n",
@@ -2901,6 +3789,7 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyArraySetUInt64(
 static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyArraySetFloat32(
     NpUniversalDataSystemEventPropertyArray* array, float value) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	LOGF("\t array = 0x%016" PRIx64 "\n"
 	     "\t value = %f\n",
@@ -2912,6 +3801,7 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyArraySetFloat32(
 static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyArraySetFloat64(
     NpUniversalDataSystemEventPropertyArray* array, double value) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	LOGF("\t array = 0x%016" PRIx64 "\n"
 	     "\t value = %f\n",
@@ -2923,6 +3813,7 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyArraySetFloat64(
 static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyArraySetBool(
     NpUniversalDataSystemEventPropertyArray* array, bool value) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	LOGF("\t array = 0x%016" PRIx64 "\n"
 	     "\t value = %d\n",
@@ -2934,6 +3825,7 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyArraySetBool(
 static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyArraySetBinary(
     NpUniversalDataSystemEventPropertyArray* array, const void* value, size_t value_size) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	LOGF("\t array      = 0x%016" PRIx64 "\n"
 	     "\t value      = 0x%016" PRIx64 "\n"
@@ -2953,15 +3845,15 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyArraySetObject(
     const NpUniversalDataSystemEventPropertyObject* value,
     NpUniversalDataSystemEventPropertyObject**      value_ptr) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	if (array == nullptr) {
 		return NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
 	}
 
 	if (value_ptr != nullptr) {
-		*value_ptr =
-		    (value != nullptr ? const_cast<NpUniversalDataSystemEventPropertyObject*>(value)
-		                      : new NpUniversalDataSystemEventPropertyObject);
+		*value_ptr = (value != nullptr ? const_cast<NpUniversalDataSystemEventPropertyObject*>(value)
+		                               : new NpUniversalDataSystemEventPropertyObject);
 	}
 
 	LOGF("\t array     = 0x%016" PRIx64 "\n"
@@ -2978,6 +3870,7 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyArraySetArray(
     const NpUniversalDataSystemEventPropertyArray* value,
     NpUniversalDataSystemEventPropertyArray**      value_ptr) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	if (array == nullptr) {
 		return NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
@@ -3000,6 +3893,7 @@ static int KYTY_SYSV_ABI NpUniversalDataSystemEventPropertyArraySetArray(
 static int KYTY_SYSV_ABI
 NpUniversalDataSystemGetStorageStat(int context, NpUniversalDataSystemStorageStat* stat) {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	LOGF("\t context = %d\n"
 	     "\t stat    = 0x%016" PRIx64 "\n",
@@ -3016,6 +3910,7 @@ NpUniversalDataSystemGetStorageStat(int context, NpUniversalDataSystemStorageSta
 
 static int KYTY_SYSV_ABI NpUniversalDataSystemTerminate() {
 	PRINT_NAME();
+	UDS_TRACE();
 
 	return 0;
 }
@@ -3200,6 +4095,8 @@ struct NpWebApi2Request {
 	std::string method;
 	std::string response;
 	size_t      read_offset = 0;
+	std::vector<std::pair<std::string, std::string>> headers; // (online5)
+	std::string response_headers;                             // (online5)
 };
 
 static std::map<int64_t, NpWebApi2Request>& NpWebApi2Requests() {
@@ -3217,7 +4114,7 @@ static std::map<int64_t, NpWebApi2Request>& NpWebApi2Requests() {
 	return "{}";
 }
 
-static int KYTY_SYSV_ABI NpWebApi2Initialize(int lib_http_ctx_id, size_t pool_size) {
+static int KYTY_SYSV_ABI NpWebApi2Initialize_impl(int lib_http_ctx_id, size_t pool_size) {
 	PRINT_NAME();
 
 	LOGF("\t lib_http_ctx_id = %d\n"
@@ -3229,7 +4126,20 @@ static int KYTY_SYSV_ABI NpWebApi2Initialize(int lib_http_ctx_id, size_t pool_si
 	return ++id;
 }
 
-static int KYTY_SYSV_ABI NpWebApi2PushEventCreateHandle(int lib_ctx_id) {
+static int KYTY_SYSV_ABI NpWebApi2Initialize(int lib_http_ctx_id, size_t pool_size) {
+	const int online_ret = NpWebApi2Initialize_impl(lib_http_ctx_id, pool_size);
+	if (Network::Online::Enabled()) {
+		static int traced = 0;
+		if (traced < 40) {
+			traced++;
+			std::printf("Online: %s(lib_http_ctx_id=%lld pool_size=%lld) = 0x%08x\n", "NpWebApi2Initialize", static_cast<long long>(lib_http_ctx_id), static_cast<long long>(pool_size), static_cast<unsigned>(online_ret));
+			std::fflush(stdout);
+		}
+	}
+	return online_ret;
+}
+
+static int KYTY_SYSV_ABI NpWebApi2PushEventCreateHandle_impl(int lib_ctx_id) {
 	PRINT_NAME();
 
 	LOGF("\t lib_ctx_id = %d\n", lib_ctx_id);
@@ -3239,7 +4149,20 @@ static int KYTY_SYSV_ABI NpWebApi2PushEventCreateHandle(int lib_ctx_id) {
 	return ++handle;
 }
 
-static int KYTY_SYSV_ABI NpWebApi2CreateUserContext(int lib_ctx_id, int user_id) {
+static int KYTY_SYSV_ABI NpWebApi2PushEventCreateHandle(int lib_ctx_id) {
+	const int online_ret = NpWebApi2PushEventCreateHandle_impl(lib_ctx_id);
+	if (Network::Online::Enabled()) {
+		static int traced = 0;
+		if (traced < 40) {
+			traced++;
+			std::printf("Online: %s(lib_ctx_id=%lld) = 0x%08x\n", "NpWebApi2PushEventCreateHandle", static_cast<long long>(lib_ctx_id), static_cast<unsigned>(online_ret));
+			std::fflush(stdout);
+		}
+	}
+	return online_ret;
+}
+
+static int KYTY_SYSV_ABI NpWebApi2CreateUserContext_impl(int lib_ctx_id, int user_id) {
 	PRINT_NAME();
 
 	LOGF("\t lib_ctx_id = %d\n"
@@ -3251,6 +4174,19 @@ static int KYTY_SYSV_ABI NpWebApi2CreateUserContext(int lib_ctx_id, int user_id)
 	return ++user_context;
 }
 
+static int KYTY_SYSV_ABI NpWebApi2CreateUserContext(int lib_ctx_id, int user_id) {
+	const int online_ret = NpWebApi2CreateUserContext_impl(lib_ctx_id, user_id);
+	if (Network::Online::Enabled()) {
+		static int traced = 0;
+		if (traced < 40) {
+			traced++;
+			std::printf("Online: %s(lib_ctx_id=%lld user_id=%lld) = 0x%08x\n", "NpWebApi2CreateUserContext", static_cast<long long>(lib_ctx_id), static_cast<long long>(user_id), static_cast<unsigned>(online_ret));
+			std::fflush(stdout);
+		}
+	}
+	return online_ret;
+}
+
 static int KYTY_SYSV_ABI NpWebApi2DeleteUserContext(int user_context_id) {
 	PRINT_NAME();
 
@@ -3259,7 +4195,7 @@ static int KYTY_SYSV_ABI NpWebApi2DeleteUserContext(int user_context_id) {
 	return 0;
 }
 
-static int KYTY_SYSV_ABI NpWebApi2CreateRequest(int user_context_id, const char* api_group,
+static int KYTY_SYSV_ABI NpWebApi2CreateRequest_impl(int user_context_id, const char* api_group,
                                                 const char* path, const char* method,
                                                 const void* content_parameter,
                                                 int64_t*    request_id) {
@@ -3287,6 +4223,22 @@ static int KYTY_SYSV_ABI NpWebApi2CreateRequest(int user_context_id, const char*
 	return 0;
 }
 
+static int KYTY_SYSV_ABI NpWebApi2CreateRequest(int user_context_id, const char* api_group,
+                                                const char* path, const char* method,
+                                                const void* content_parameter,
+                                                int64_t*    request_id) {
+	const int online_ret = NpWebApi2CreateRequest_impl(user_context_id, api_group, path, method, content_parameter, request_id);
+	if (Network::Online::Enabled()) {
+		static int traced = 0;
+		if (traced < 40) {
+			traced++;
+			std::printf("Online: %s(user_context_id=%lld api_group=%s path=%s method=%s) = 0x%08x\n", "NpWebApi2CreateRequest", static_cast<long long>(user_context_id), (api_group != nullptr ? api_group : "(null)"), (path != nullptr ? path : "(null)"), (method != nullptr ? method : "(null)"), static_cast<unsigned>(online_ret));
+			std::fflush(stdout);
+		}
+	}
+	return online_ret;
+}
+
 static int KYTY_SYSV_ABI NpWebApi2AbortRequest(int64_t request_id) {
 	PRINT_NAME();
 
@@ -3297,8 +4249,7 @@ static int KYTY_SYSV_ABI NpWebApi2AbortRequest(int64_t request_id) {
 	            : 0);
 }
 
-static int KYTY_SYSV_ABI
-NpWebApi2SendRequest(int64_t request_id, const void* data, size_t data_size,
+static int KYTY_SYSV_ABI NpWebApi2SendRequest_impl(int64_t request_id, const void* data, size_t data_size,
                      NpWebApi2ResponseInformationOption* response_info_option) {
 	PRINT_NAME();
 
@@ -3317,6 +4268,31 @@ NpWebApi2SendRequest(int64_t request_id, const void* data, size_t data_size,
 	request->second.response.clear();
 	request->second.read_offset = 0;
 
+	if (Network::Online::Enabled()) { // (online5) the call to our server (same path, method, headers and body)
+		(void)Network::Online::LoggedAccount(); // logged in first: the token says who "me" is
+		auto headers = request->second.headers;
+		headers.emplace_back("X-Kyty-ApiGroup", request->second.api_group);
+		headers.emplace_back("Content-Type", "application/json; charset=utf-8");
+		int         status = 0;
+		std::string body(data != nullptr ? static_cast<const char*>(data) : "", data != nullptr ? data_size : 0);
+		const bool  ok = Network::Online::HttpExchange(request->second.method.empty() ? "GET" : request->second.method,
+		                                                Online5::ServerUrl(request->second.path), headers, body, &status,
+		                                                &request->second.response_headers, &request->second.response);
+		std::printf("Online: WebAPI %s %s %s -> %s %d (%zu bytes)\n", request->second.api_group.c_str(), request->second.method.c_str(),
+		            request->second.path.c_str(), ok ? "HTTP" : "SIN SERVIDOR", status, request->second.response.size());
+		std::fflush(stdout);
+		if (ok) {
+			if (response_info_option != nullptr) {
+				response_info_option->http_status        = status;
+				response_info_option->response_data_size = request->second.response.size();
+				if (response_info_option->error_object != nullptr && response_info_option->error_object_size > 0) {
+					response_info_option->error_object[0] = '\0';
+				}
+			}
+			return 0;
+		}
+	}
+
 	if (response_info_option != nullptr) {
 		// response_info_option->http_status        = 200;
 		response_info_option->http_status        = 0;
@@ -3329,6 +4305,20 @@ NpWebApi2SendRequest(int64_t request_id, const void* data, size_t data_size,
 
 	// return 0;
 	return NP_WEBAPI2_ERROR_NOT_SIGNED_IN;
+}
+
+static int KYTY_SYSV_ABI NpWebApi2SendRequest(int64_t request_id, const void* data, size_t data_size,
+                     NpWebApi2ResponseInformationOption* response_info_option) {
+	const int online_ret = NpWebApi2SendRequest_impl(request_id, data, data_size, response_info_option);
+	if (Network::Online::Enabled()) {
+		static int traced = 0;
+		if (traced < 40) {
+			traced++;
+			std::printf("Online: %s(request_id=%lld data_size=%lld) = 0x%08x\n", "NpWebApi2SendRequest", static_cast<long long>(request_id), static_cast<long long>(data_size), static_cast<unsigned>(online_ret));
+			std::fflush(stdout);
+		}
+	}
+	return online_ret;
 }
 
 static int KYTY_SYSV_ABI NpWebApi2ReadData(int64_t request_id, void* data, size_t size) {
@@ -3375,6 +4365,10 @@ static int KYTY_SYSV_ABI NpWebApi2AddHttpRequestHeader(int64_t request_id, const
 	LOGF("\t field_name = %s\n", field_name != nullptr ? field_name : "(null)");
 	LOGF("\t value      = %s\n", value != nullptr ? value : "(null)");
 
+	if (field_name != nullptr && value != nullptr) { // (online5) sent to our server (X-PSN-SESSION-MANAGER-SESSION-IDS...)
+		auto request = NpWebApi2Requests().find(request_id);
+		if (request != NpWebApi2Requests().end()) request->second.headers.emplace_back(field_name, value);
+	}
 	return 0;
 }
 
@@ -3466,6 +4460,17 @@ static int KYTY_SYSV_ABI NpWebApi2PushEventCreateFilter(int lib_ctx_id, int hand
 	LOGF("\t filter_param     = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(filter_param));
 	LOGF("\t filter_param_num = %" PRIu64 "\n", filter_param_num);
 
+	if (Network::Online::Enabled()) { // (online5) kept: push events are delivered by service + data type
+		std::lock_guard lock(Online5::g_m);
+		const int       id = Online5::g_next_filter++;
+		Online5::Filter f;
+		f.service = np_service_name != nullptr ? np_service_name : "";
+		if (filter_param != nullptr && filter_param_num > 0) f.data_type.assign(static_cast<const char*>(filter_param), strnlen(static_cast<const char*>(filter_param), 0x40));
+		Online5::g_filters[id] = f;
+		std::printf("Online: push filtro %d: %s / %s\n", id, f.service.c_str(), f.data_type.c_str());
+		std::fflush(stdout);
+		return id;
+	}
 	static int filter_id = 1;
 
 	return filter_id++;
@@ -3480,6 +4485,12 @@ static int KYTY_SYSV_ABI NpWebApi2PushEventRegisterCallback(int user_context_id,
 	LOGF("\t callback        = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(callback));
 	LOGF("\t user_arg        = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(user_arg));
 
+	if (Network::Online::Enabled()) { // (online5) called from sceNpCheckCallback (Network::Online::DeliverCallbacks)
+		std::lock_guard lock(Online5::g_m);
+		const int       id   = Online5::g_next_cb++;
+		Online5::g_callbacks[id] = {user_context_id, filter_id, reinterpret_cast<Online5::push_cb_t>(callback), user_arg};
+		return id;
+	}
 	static int callback_id = 1;
 
 	return callback_id++;
@@ -3496,6 +4507,30 @@ static int KYTY_SYSV_ABI NpWebApi2Terminate(int lib_ctx_id) {
 
 	LOGF("\t lib_ctx_id = %d\n", lib_ctx_id);
 
+	return 0;
+}
+
+// (online5) Push contexts (the game sends its pushContextId in its session's member data) and their start / stop.
+static int KYTY_SYSV_ABI NpWebApi2PushEventCreatePushContext(int user_context_id, char* push_context_id) {
+	if (push_context_id == nullptr) return NP_WEBAPI2_ERROR_INVALID_ARGUMENT;
+	static std::atomic<uint32_t> n {0};
+	const uint32_t k = ++n;
+	std::snprintf(push_context_id, 37, "%08X-%04X-4%03X-8%03X-%012llX", static_cast<unsigned>(std::time(nullptr)), k & 0xFFFF,
+	              static_cast<unsigned>(user_context_id & 0xFFF), k & 0xFFF, static_cast<unsigned long long>(Network::Online::LoggedAccount() & 0xFFFFFFFFFFFFull));
+	return 0;
+}
+static int KYTY_SYSV_ABI NpWebApi2PushEventStartPushContext(int /*user_context_id*/, const char* /*push_context_id*/) {
+	Online5::StartPush();
+	return 0;
+}
+static int KYTY_SYSV_ABI NpWebApi2PushEventDeleteFilter(int /*lib_ctx_id*/, int filter_id) {
+	std::lock_guard lock(Online5::g_m);
+	Online5::g_filters.erase(filter_id);
+	return 0;
+}
+static int KYTY_SYSV_ABI NpWebApi2PushEventUnregisterCallback(int /*user_context_id*/, int callback_id) {
+	std::lock_guard lock(Online5::g_m);
+	Online5::g_callbacks.erase(callback_id);
 	return 0;
 }
 
@@ -3518,6 +4553,12 @@ LIB_DEFINE(InitNet_1_NpWebApi2) {
 	LIB_FUNC("fY3QqeNkF8k", LibNpWebApi2::NpWebApi2PushEventRegisterCallback);
 	LIB_FUNC("3Tt9zL3tkoc", LibNpWebApi2::NpWebApi2CheckTimeout);
 	LIB_FUNC("bEvXpcEk200", LibNpWebApi2::NpWebApi2Terminate);
+	if (Network::Online::Enabled()) { // (online5) Ghidra: NNVf18SlbT8 / AAj9X+4aGYA (@0x13bd410), KJdPcOGmK58 / hOnIlcGrO6g (@0x13bcd00)
+		LIB_FUNC("NNVf18SlbT8", LibNpWebApi2::NpWebApi2PushEventCreatePushContext);
+		LIB_FUNC("AAj9X+4aGYA", LibNpWebApi2::NpWebApi2PushEventStartPushContext);
+		LIB_FUNC("KJdPcOGmK58", LibNpWebApi2::NpWebApi2PushEventDeleteFilter);
+		LIB_FUNC("hOnIlcGrO6g", LibNpWebApi2::NpWebApi2PushEventUnregisterCallback);
+	}
 }
 
 } // namespace LibNpWebApi2
