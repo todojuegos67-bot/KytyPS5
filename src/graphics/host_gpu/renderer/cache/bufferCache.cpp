@@ -3473,7 +3473,7 @@ BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
 				                                (vaddr & ~(CACHING_PAGESIZE - 1)),
 				                            std::memory_order_relaxed);
 				r.avoided.fetch_add(sections > 0 ? sections - 1 : 0, std::memory_order_relaxed);
-				MallasNativas::MarkWidened(block_lo);
+				MallasNativas::MarkWidened(block_lo, lo, hi);
 				MallasNativas::MaybeLog();
 				return id;
 			}
@@ -5384,6 +5384,39 @@ void BufferCache::RunGarbageCollector(bool collect) {
 	if (m_hot_mode != 0 || m_hot_switch->load(std::memory_order_relaxed) != 0) [[unlikely]]
 		HotFrame(static_cast<uint32_t>(tick)); // (KYTY_HOT_CONSTANTS)
 	RetireStaleBuffers(tick);
+	// (KYTY_MALLAS_AHORRO, local/mallas-nativas.h) The whole-mesh buffers of meshes the game destroyed (0xaa1d10), retired
+	// as RetireStaleBuffers retires: same steps, same flip, only the exact buffer made for the mesh and idle for
+	// RetireIdleTicks flips.
+	if (MallasNativas::On() && MallasNativas::Ahorro()) [[unlikely]] {
+		thread_local std::vector<MallasNativas::Registry::Dead> dead;
+		MallasNativas::TakeDead(&dead);
+		auto& r = MallasNativas::Get();
+		for (const auto& d: dead) {
+			const auto  it   = m_buffers.find(d.lo);
+			const auto* buf  = it != m_buffers.end() ? m_slot_buffers.try_get(it->second) : nullptr;
+			const bool  live = buf != nullptr && !buf->is_deleted;
+			const auto  verdict = MallasNativas::DecideRetire(
+                d, live, live ? buf->CpuAddress() : 0, live ? buf->Size() : 0,
+                live && (buf->bda_read || m_memory_tracker.IsRegionGpuModified(d.lo, d.hi - d.lo) ||
+                         m_gpu_modified_ranges.Intersects(d.lo, d.hi - d.lo)),
+                live ? buf->used_tick : 0, tick, live && MallasNativas::LiveOverlap(d.lo, d.hi));
+			switch (verdict) {
+				case MallasNativas::Retire::Yes: {
+					const auto id = it->second;
+					if (buf->used_tick + MallasNativas::RetireIdleTicks > tick) r.retired_recent.fetch_add(1, std::memory_order_relaxed);
+					m_memory_tracker.UntrackMemory(d.lo, d.hi - d.lo);
+					DeleteBuffer(id);
+					r.retired.fetch_add(1, std::memory_order_relaxed);
+					r.retired_bytes.fetch_add(d.hi - d.lo, std::memory_order_relaxed);
+					break;
+				}
+				case MallasNativas::Retire::Recent: MallasNativas::Requeue(d); break;
+				case MallasNativas::Retire::Gpu: r.kept_gpu.fetch_add(1, std::memory_order_relaxed); break;
+				case MallasNativas::Retire::Reused: r.kept_reused.fetch_add(1, std::memory_order_relaxed); break;
+				case MallasNativas::Retire::Changed: r.kept_changed.fetch_add(1, std::memory_order_relaxed); break;
+			}
+		}
+	}
 	// The game buffers in system memory are looked at every 60 flips, collection or not (this game's frames all read
 	// guest memory through device addresses). At the end of a submission its command buffer still records
 	// (EndSubmission, before the flush).

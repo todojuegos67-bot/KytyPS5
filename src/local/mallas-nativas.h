@@ -43,6 +43,25 @@ constexpr uint32_t ExternFlag = 0x800u, AliasFlag = 0x400u;
 constexpr uint64_t MaxBlock = uint64_t {256} << 20u;
 constexpr uint64_t MaxWiden = uint64_t {8} << 20u; // (un bloque mayor no se ensancha: buffer de 8 MiB como tope)
 
+// (KYTY_MALLAS_AHORRO=1, con KYTY_MALLAS_NATIVAS=1; APAGADO por defecto hasta probarlo) El buffer de malla entera se
+// retira al destruirse la malla (0xaa1d10), por el camino de baja normal de la cache (UntrackMemory + DeleteBuffer:
+// Unregister mueve la epoca de registro, la tabla de paginas deja de apuntarlo y el hueco lo guarda EraseRetired
+// mientras un worker lo tenga), en el colector de cada flip del hilo GPU (RunGarbageCollector, junto a
+// RetireStaleBuffers, que hace lo mismo a los 30 s). Solo si el buffer es EXACTAMENTE el creado por la malla (ni unido
+// ni crecido), sin uso de la GPU en los ultimos RetireIdleTicks flips, sin bytes de la GPU, sin lecturas BDA, y ninguna
+// malla viva tiene ya un bloque dentro (memoria reutilizada). Lector y workers siguen resolviendo por la tabla de paginas:
+// nadie decide nada con el tiempo; la baja es la del colector de siempre.
+inline bool Ahorro() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_MALLAS_AHORRO");
+		return v != nullptr && v[0] == '1';
+	}();
+	return on;
+}
+constexpr uint64_t RetireIdleTicks = 3;     // (flips sin uso antes de retirarlo: una parcela no cruza un flip)
+constexpr size_t   MaxDead         = 65536; // (cola de bajas pendientes; llena: el colector de 30 s se encarga)
+constexpr uint32_t MaxTries        = 600;   // (~10 s a 60 fps)
+
 inline bool On() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_MALLAS_NATIVAS");
@@ -58,6 +77,7 @@ struct Section {
 
 struct Block {
 	uint64_t end = 0, owner = 0;
+	uint64_t wlo = 0, whi = 0; // (KYTY_MALLAS_AHORRO: paginas del buffer entero creado; 0 si no se ensancho)
 	uint32_t sections = 0;  // (V# de la malla dentro del bloque)
 	bool     widened  = false;
 };
@@ -71,6 +91,14 @@ struct Registry {
 	std::atomic<uint64_t> joins_by_widen {0}, regions_extra {0}, requested_bytes {0};
 	std::atomic<uint64_t> lo {UINT64_MAX}, hi {0};
 	std::atomic<int64_t>  last_log {0};
+	// (KYTY_MALLAS_AHORRO) Bajas de mallas con buffer entero, pendientes del colector del hilo GPU.
+	struct Dead {
+		uint64_t lo = 0, hi = 0; // (paginas del buffer creado: Decide)
+		uint32_t tries = 0;      // (flips que se quedo por uso reciente; pasado MaxTries, al colector de 30 s)
+	};
+	std::vector<Dead>     dead;
+	std::atomic<uint64_t> retired {0}, retired_bytes {0}, kept_recent {0}, kept_changed {0}, kept_reused {0},
+	    kept_gpu {0}, dead_dropped {0}, retired_recent {0};
 };
 
 inline Registry& Get() {
@@ -93,6 +121,12 @@ inline uint64_t BlockEnd(const std::vector<Section>& sections, uint64_t block, u
 }
 
 inline void Erase(Registry& r, std::map<uint64_t, Block>::iterator it) {
+	if (it->second.widened && it->second.whi > it->second.wlo && Ahorro()) {
+		if (r.dead.size() < MaxDead)
+			r.dead.push_back({it->second.wlo, it->second.whi});
+		else
+			r.dead_dropped.fetch_add(1, std::memory_order_relaxed);
+	}
 	auto o = r.by_owner.find(it->second.owner);
 	if (o != r.by_owner.end()) {
 		auto& v = o->second;
@@ -160,10 +194,53 @@ inline bool Find(uint64_t vaddr, uint64_t size, uint64_t* lo, uint64_t* hi, uint
 	return true;
 }
 
-inline void MarkWidened(uint64_t lo) {
+inline void MarkWidened(uint64_t lo, uint64_t wlo = 0, uint64_t whi = 0) {
 	auto&           r = Get();
 	std::lock_guard lock(r.mutex);
-	if (auto it = r.blocks.find(lo); it != r.blocks.end()) it->second.widened = true;
+	if (auto it = r.blocks.find(lo); it != r.blocks.end()) {
+		it->second.widened = true;
+		it->second.wlo     = wlo;
+		it->second.whi     = whi;
+	}
+}
+
+// (hilo GPU, colector) Las bajas pendientes, de una vez.
+inline void TakeDead(std::vector<Registry::Dead>* out) {
+	auto&           r = Get();
+	std::lock_guard lock(r.mutex);
+	out->clear();
+	out->swap(r.dead);
+}
+
+// (hilo GPU, colector) Una baja que se quedo por uso reciente: otra vez a la cola (hasta MaxTries).
+inline void Requeue(Registry::Dead d) {
+	auto& r = Get();
+	if (++d.tries > MaxTries) {
+		r.kept_recent.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	std::lock_guard lock(r.mutex);
+	if (r.dead.size() < MaxDead) r.dead.push_back(d);
+}
+
+// (hilo GPU) Alguna malla viva con un bloque que toca [lo, hi): memoria reutilizada, el buffer se queda.
+inline bool LiveOverlap(uint64_t lo, uint64_t hi) {
+	auto&           r = Get();
+	std::lock_guard lock(r.mutex);
+	auto            it = r.blocks.lower_bound(lo);
+	if (it != r.blocks.begin() && std::prev(it)->second.end > lo) return true;
+	return it != r.blocks.end() && it->first < hi;
+}
+
+// La decision pura de retirar (simulada en tools/mallas-nativas-sim.cpp). `live` = hay buffer registrado en lo.
+enum class Retire : uint8_t { Yes, Changed, Recent, Gpu, Reused };
+inline Retire DecideRetire(const Registry::Dead& d, bool live, uint64_t buf_lo, uint64_t buf_size, bool gpu_or_bda,
+                           uint64_t used_tick, uint64_t tick, bool reused) {
+	if (!live || buf_lo != d.lo || buf_size != d.hi - d.lo) return Retire::Changed; // (unido, crecido o ya fuera)
+	if (reused) return Retire::Reused;
+	if (gpu_or_bda) return Retire::Gpu;
+	if (used_tick + RetireIdleTicks > tick) return Retire::Recent;
+	return Retire::Yes;
 }
 
 // La decision pura (simulada en tools/mallas-nativas-sim.cpp): el rango a crear. `any_overlap(a, b)` dice si algun
@@ -207,12 +284,16 @@ inline void MaybeLog() {
 	            "desconfiadas atribuibles %llu (uniones por ensanchar: deben ser 0), regiones extra %llu; "
 	            "RAM ahorrada 0 MiB (la RAM del juego no se toca), VRAM: %.1f MiB en buffers de malla, %+.1f MiB frente a pedir "
 	            "solo el rango; no ensanchadas: solape %llu, tamano %llu; mallas vivas %llu, bloques %llu, altas %llu, bajas %llu, "
-	            "pisadas %llu\n",
+	            "pisadas %llu; ahorro %s: VRAM devuelta %.1f MiB, buffers retirados %llu, desconfiadas atribuibles %llu (retiradas "
+	            "con uso reciente: deben ser 0), se quedan: en uso %llu, cambiados %llu, reutilizada %llu, GPU/BDA %llu, cola llena %llu\n",
 	            (unsigned long long)r.widened.load(), (unsigned long long)r.avoided.load(),
 	            (unsigned long long)r.joins_by_widen.load(), (unsigned long long)r.regions_extra.load(), whole / mib,
 	            (whole - asked) / mib, (unsigned long long)r.refused_overlap.load(), (unsigned long long)r.refused_big.load(),
 	            (unsigned long long)r.meshes.load(), (unsigned long long)blocks, (unsigned long long)r.built.load(),
-	            (unsigned long long)r.freed.load(), (unsigned long long)r.overlapped.load());
+	            (unsigned long long)r.freed.load(), (unsigned long long)r.overlapped.load(), Ahorro() ? "on" : "off (KYTY_MALLAS_AHORRO=1)",
+	            double(r.retired_bytes.load()) / mib, (unsigned long long)r.retired.load(), (unsigned long long)r.retired_recent.load(),
+	            (unsigned long long)r.kept_recent.load(), (unsigned long long)r.kept_changed.load(),
+	            (unsigned long long)r.kept_reused.load(), (unsigned long long)r.kept_gpu.load(), (unsigned long long)r.dead_dropped.load());
 	std::fflush(stdout);
 }
 
