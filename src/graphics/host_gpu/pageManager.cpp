@@ -3,6 +3,7 @@
 #include "live-switch.h"
 #include "mode-toggle.h"
 #include "slow-log.h"
+#include "local/espera-giro.h"
 
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "kernel/memory.h"
@@ -31,6 +32,46 @@
 #include <sched.h>
 #include <unistd.h>
 #endif
+
+// (espera-giro, traído de todojuegos67-bot/kytyps5, GPL-2) WaitOnAddress / WakeByAddressAll tomadas de KernelBase una
+// vez (sin enlazar Synchronization.lib). Sin ellas u otro sistema: AparcarEn devuelve false y se duerme 1 ms.
+namespace EsperaGiro {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+namespace {
+using WaitOnAddressFn = BOOL(WINAPI*)(volatile VOID*, PVOID, SIZE_T, DWORD);
+using WakeByAddressFn = VOID(WINAPI*)(PVOID);
+struct AparcarApi {
+	WaitOnAddressFn wait = nullptr;
+	WakeByAddressFn wake = nullptr;
+	AparcarApi() {
+		HMODULE m = GetModuleHandleW(L"KernelBase.dll");
+		if (m == nullptr) m = LoadLibraryW(L"api-ms-win-core-synch-l1-2-0.dll");
+		if (m == nullptr) return;
+		wait = reinterpret_cast<WaitOnAddressFn>(reinterpret_cast<void*>(GetProcAddress(m, "WaitOnAddress")));
+		wake = reinterpret_cast<WakeByAddressFn>(reinterpret_cast<void*>(GetProcAddress(m, "WakeByAddressAll")));
+		if (wait == nullptr || wake == nullptr) wait = nullptr, wake = nullptr;
+	}
+};
+const AparcarApi& Api() noexcept {
+	static const AparcarApi api;
+	return api;
+}
+} // namespace
+bool AparcarEn(volatile void* addr, const void* compare, size_t size) noexcept {
+	const auto& api = Api();
+	if (api.wait == nullptr) return false;
+	api.wait(addr, const_cast<void*>(compare), size, 1); // (plazo 1 ms: el Sleep(1) de antes en el peor caso)
+	return true;
+}
+void DespertarEn(void* addr) noexcept {
+	const auto& api = Api();
+	if (api.wake != nullptr) api.wake(addr);
+}
+#else
+bool AparcarEn(volatile void*, const void*, size_t) noexcept { return false; }
+void DespertarEn(void*) noexcept {}
+#endif
+} // namespace EsperaGiro
 
 namespace Libs::Graphics {
 namespace {
@@ -149,6 +190,9 @@ Common::VirtualMemory::Mode ToMemoryMode(uint32_t protection) {
 	}
 }
 
+// (espera-giro) Aparcados en algun cerrojo de region del gestor de paginas (uno para la familia).
+alignas(64) std::atomic<uint32_t> g_pm_esperan {0};
+
 class SpinGuard final {
 public:
 	explicit SpinGuard(std::atomic_flag& lock): m_lock(lock) {
@@ -157,7 +201,9 @@ public:
 		uint32_t spins = 0;
 		while (m_lock.test_and_set(std::memory_order_acquire)) {
 			do {
-				if (++spins < 512) {
+				if (EsperaGiro::On()) { // (espera-giro: 16 CPUs o menos; aparcado en el cerrojo hasta que lo suelten)
+					EsperaGiro::PasoCerrojo(spins, m_lock, g_pm_esperan);
+				} else if (++spins < 512) {
 					_mm_pause();
 				} else {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -169,7 +215,10 @@ public:
 			} while (m_lock.test(std::memory_order_relaxed));
 		}
 	}
-	~SpinGuard() { m_lock.clear(std::memory_order_release); }
+	~SpinGuard() {
+		m_lock.clear(std::memory_order_release);
+		EsperaGiro::DespertarTras(m_lock, g_pm_esperan); // (espera-giro: sin nadie aparcado, una carga relajada)
+	}
 	KYTY_CLASS_NO_COPY(SpinGuard);
 
 private:

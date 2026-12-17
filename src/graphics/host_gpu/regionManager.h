@@ -6,6 +6,7 @@
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/bdaDirtyRegions.h"
+#include "local/espera-giro.h"
 
 #include <atomic>
 #include <chrono>
@@ -49,7 +50,9 @@ public:
 			// cache at once, and pure spinners starved a descheduled owner (the render thread,
 			// 100+ ms frames with its samples parked inside the critical section).
 			do {
-				if (++spins < 512) {
+				if (EsperaGiro::On()) { // (espera-giro: 16 CPUs o menos; aparcado hasta unlock)
+					EsperaGiro::PasoCerrojo(spins, m_lock, m_esperan);
+				} else if (++spins < 512) {
 					_mm_pause();
 				} else {
 					YieldCpu();
@@ -77,6 +80,7 @@ public:
 		m_seq.store(m_seq.load(std::memory_order_relaxed) + 1, std::memory_order_release);
 		m_owner.store(0, std::memory_order_relaxed);
 		m_lock.clear(std::memory_order_release);
+		EsperaGiro::DespertarTras(m_lock, m_esperan); // (espera-giro: sin nadie aparcado, una carga relajada)
 	}
 	[[nodiscard]] bool OwnedByCurrentThread() const noexcept { return m_owner.load(std::memory_order_relaxed) == CurrentThread(); }
 	// (TextureCacheLock's readers: whether any thread holds it, a sequentially consistent load.)
@@ -130,6 +134,7 @@ private:
 	}
 
 	std::atomic_flag     m_lock = ATOMIC_FLAG_INIT;
+	std::atomic_uint32_t m_esperan {0}; // (espera-giro) aparcados en m_lock
 	std::atomic_uint32_t m_owner {0};
 	std::atomic_uint32_t m_seq {0};
 };
