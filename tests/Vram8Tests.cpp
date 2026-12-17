@@ -27,6 +27,8 @@ static uint64_t Fallos(Fn f, int n) {
 		if (gb >= 1 && gb <= 8 && (got == 0 || got > 7168)) ok = false;                 // regla 8 GB: nunca > 7 GB
 		for (uint64_t v: {card, t, b}) if (v > 0 && (got == 0 || got > v)) ok = false;    // nunca sobre ninguno
 		if (got != 0 && got != card && got != t && got != b) ok = false;                 // solo uno de ellos
+		if (gb >= 16 && card != gb * 768) ok = false;                                    // 16+: 3/4 de la tarjeta
+		if (gb >= 16 && (card < 12288 || card > gb * 1024 - 2048)) ok = false;           // margen para FG/SR
 		if (card == 0 && t == 0 && b == 0 && got != 0) ok = false;
 		bad += ok ? 0 : 1;
 	}
