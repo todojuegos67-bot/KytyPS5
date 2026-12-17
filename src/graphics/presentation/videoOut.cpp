@@ -1867,7 +1867,7 @@ KYTY_SYSV_ABI int VideoOutSubmitFlip(int handle, int index, int flip_mode, int64
 	if (result != OK) {
 		return result;
 	}
-	Weave::NoteGameFlip(); // wolv-weave-b (2j): [fps-juego]
+	if (Weave::Enabled()) [[unlikely]] Weave::NoteGameFlip(); // wolv-weave-b (2j): [fps-juego]
 	g_video_out_driver->SubmitFlipPreparation(request_id);
 
 	return OK;
@@ -1882,7 +1882,7 @@ int VideoOutDriver::SubmitFlipFromGpu(Graphics::CommandBuffer& buffer, int handl
 	if (result != OK) {
 		return result;
 	}
-	Weave::NoteGameFlip(); // wolv-weave-b (2j): [fps-juego]
+	if (Weave::Enabled()) [[unlikely]] Weave::NoteGameFlip(); // wolv-weave-b (2j): [fps-juego]
 	m_impl->GetFlipQueue().Prepare(request_id, buffer);
 
 	return OK;

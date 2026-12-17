@@ -10,7 +10,7 @@ check() { # $1 simbolo  $2 regex de ficheros permitidos (definicion o caminos de
   hits=$(git grep --untracked -n -E "$1" -- 'src/*.cpp' 'src/*.h' 'src/*.inc' | grep -v -E "$2")
   if [ -n "$hits" ]; then echo "ALCANZABLE SIN WEAVE: $1"; echo "$hits"; fail=1; else echo "ok  $1: solo en el weave"; fi
 }
-WEAVE='^src/local/(weave|vulkan-recording|local-vulkan-recording|scout|speculation|write-guard|fresh-memory|live-switch|mode-toggle|hoist-watch)|^src/graphics/guest_gpu/(scout|speculation)'
+WEAVE='^src/local/(weave|vulkan-recording|local-vulkan-recording|scout|speculation|write-guard|fresh-memory|live-switch|mode-toggle|hoist-watch)|^src/graphics/guest_gpu/(scout|speculation|weaveTurn)'
 check 'TryGetBackingPointer\(' "$WEAVE|^src/kernel/memory\.(h|cpp):"
 check 'TryWriteCpuBacking\('  "$WEAVE|^src/kernel/memory\.(h|cpp):"
 check 'BackingView\('         "$WEAVE|^src/kernel/memory\.(h|cpp):"
@@ -67,9 +67,9 @@ g=$(grep -c -E 'if \(m_weave_regs\) \[\[unlikely\]\] \{ // wolv-weave-b \(d\)' s
 [ "$n" = 4 ] && [ "$g" = 4 ] && echo "ok  4 ganchos de (d), todos tras if (m_weave_regs)" || { echo "ganchos de (d): $n llamadas, $g puertas"; fail=1; }
 # Riesgo de (b): SpliceSerial solo se mueve al empalmar (SubmitRecorded, SpliceApart: solo el weave); sin weave es 0 y
 # las comparaciones nuevas de la base de repeticion son siempre iguales.
-[ "$(grep -c 'm_splice_serial++;' src/graphics/host_gpu/renderer/commandScheduler.cpp)" = 2 ] && \
+[ "$(grep -c 'm_splice_serial++;' src/graphics/host_gpu/renderer/commandScheduler.cpp)" = 3 ] && \
   [ "$(git grep -n 'm_splice_serial' -- src | grep -v -E 'commandScheduler\.cpp:[0-9]+:\s+m_splice_serial\+\+;|commandScheduler\.h:[0-9]+:.*(m_splice_serial  = 0;|return m_splice_serial;)' | wc -l)" = 0 ] && \
-  echo "ok  m_splice_serial solo se mueve en los 2 empalmes" || { echo "m_splice_serial se mueve fuera de los empalmes"; fail=1; }
+  echo "ok  m_splice_serial solo se mueve en los 3 empalmes (SubmitRecorded, SpliceApart, SpliceChunks)" || { echo "m_splice_serial se mueve fuera de los empalmes"; fail=1; }
 # Pieza (e): executors por hilo. Solo el weave los crea y los pone (weave-executors.h); GetRenderExecutor y
 # GetComputeRenderExecutor leen primero Weave::Enabled() (una carga relajada de un global a 0): sin weave no leen el
 # thread-local y devuelven el executor de la base. WeaveForgetCarried solo lo llama weave-executors.h.
@@ -158,6 +158,18 @@ hits=$(git grep --untracked -n -E 'VirtualMemory::Protect\([^;]*,[^;]*,[^;]*,' -
 grep -q 'if (!Weave::Enabled()) return false;' src/local/fresh-memory.h && echo "ok  FreshMemory exige Weave::Enabled()" || { echo "FALTA puerta Weave en fresh-memory.h"; fail=1; }
 # Los interruptores nuevos nacen a 0
 grep -E '\{[1-9]' src/local/weave-switches.cpp && { echo "interruptor encendido por defecto"; fail=1; } || echo "ok  interruptores nuevos a 0"
+# (2g-2j): el lector, el empalme y el log (weaveTurn.cpp, weave-cut.h) solo detras de Weave::Enabled()/Active() o en
+# las ramas de un worker; ReadSwitches no toca nada sin KYTY_WEAVE=1; NoteGameFlip cuenta solo con Enabled(); el resto
+# de ganchos nuevos (Enqueue, Process, ProcessPm4, DrawIndex/DrawIndexAuto, parada) los quita apagado.py arriba.
+check 'WeaveTurn::|weaveTurn\.h|weave-cut\.h|Weave::Cut::' "$WEAVE|^src/graphics/guest_gpu/graphicsRun\.cpp:[0-9]+:(#include|.*if \(Weave::(Enabled|Active)\(\)|\s+submission\.weave_seq = WeaveTurn::Feed|\s+WeaveTurn::(AtSubmission|AtPacket)\(|\s+if \(first_slice && submission\.weave_seq != 0\))|^src/graphics/host_gpu/renderer/cache/bufferCache\.cpp:[0-9]+:(#include|\s+(Libs::Graphics::)?WeaveTurn::NoteBufferUse)|^src/local/weave-draw\.cpp:"
+check '\b(SpliceChunks|WeaveDrawDifference)\(' "$WEAVE|$SCHED|^src/graphics/guest_gpu/command_processor/(commandProcessor\.h|commandProcessorState\.inc):"
+check 'Weave::(ReadSwitches|NoteGameFlip|TakeGameFlips)\(' "$WEAVE|^src/main\.cpp:[0-9]+:\s+Weave::ReadSwitches\(\);|^src/graphics/presentation/videoOut\.cpp:[0-9]+:\s+if \(Weave::Enabled\(\)\) \[\[unlikely\]\] Weave::NoteGameFlip\(\); // wolv-weave-b \(2j\)"
+awk '/^void ReadSwitches\(\) \{/{f=1;n=0} f{n++; if(n==3){print; exit}}' src/local/weave.cpp | grep -q "if (on == nullptr || on\[0\] != '1') return;" && echo "ok  ReadSwitches: sin KYTY_WEAVE=1 vuelve sin leer ni escribir nada" || { echo "FALTA la salida de ReadSwitches sin KYTY_WEAVE"; fail=1; }
+grep -A2 '^void NoteGameFlip() noexcept {' src/local/weave.cpp | grep -q 'if (Enabled()) \[\[unlikely\]\]' && echo "ok  NoteGameFlip: solo con Weave::Enabled()" || { echo "FALTA puerta en NoteGameFlip"; fail=1; }
+python3 -I tools/weave-b/sim-estaticas/apagado.py --2g . 61d1fe554 src/graphics/guest_gpu/graphicsRun.cpp src/graphics/host_gpu/renderer/cache/bufferCache.cpp src/graphics/host_gpu/renderer/cache/bufferCache.h src/graphics/host_gpu/renderer/cache/textureCache.h src/graphics/host_gpu/renderer/renderContext.h src/graphics/host_gpu/renderer/commandScheduler.h src/graphics/guest_gpu/graphicsRun.h src/graphics/guest_gpu/command_processor/commandProcessor.h src/graphics/presentation/videoOut.cpp || fail=1
+check '\bGetPageManager\(' "$WEAVE|^src/graphics/host_gpu/renderer/renderContext\.h:"
+check '\bweave_seq\b' "$WEAVE|^src/graphics/guest_gpu/graphicsRun\.(h|cpp):"
+check 'WeaveCommitUse\(' "$WEAVE|^src/graphics/host_gpu/renderer/cache/bufferCache\.(h|cpp):"
 # Unico cambio en un camino existente: hostException compara RIP con la etiqueta de GuardedCopy (sin llamadores fuera del weave)
 [ $fail = 0 ] && echo "APAGADO = IDENTICO: ningun camino nuevo alcanzable sin KYTY_WEAVE" || echo "FALLO"
 exit $fail

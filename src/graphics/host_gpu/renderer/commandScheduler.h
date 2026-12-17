@@ -296,10 +296,12 @@ public:
 	// GPU thread: the first `count` recorded segments, in order, after everything recorded into its open command
 	// buffer so far; the tick they are fenced with (0: nothing recorded in them).
 	uint64_t SubmitRecorded(Recorder& recorder, size_t count);
+	// ---- wolv-weave-b (2h) solo weave
 	// wolv-weave-b (2h) GPU thread: a weave parcel's calls (what its worker's EndRecording kept, moved out of the
 	// recorder: Weave::Result::chunks) after everything recorded into its open command buffer, as SubmitRecorded does
 	// for one segment (SpliceSerial moves). The tick they are fenced with.
 	uint64_t SpliceChunks(std::shared_ptr<LocalVulkanRecording::ChunkList> chunks);
+	// ---- fin (2h)
 	// GPU thread: the open command buffer, with what SubmitRecorded put in it, submitted now.
 	void FlushRecorded();
 	// Drops what was recorded (never replayed): the open segment and every recorded one / the first `count`.

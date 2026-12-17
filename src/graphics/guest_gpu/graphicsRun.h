@@ -104,7 +104,9 @@ private:
 		// KYTY_COPY_SUBMISSIONS=1: the command words as they were at submission (the spans point
 		// here), in case the game rewrites the buffer before the GPU thread reaches it.
 		std::shared_ptr<std::vector<uint32_t>> owned_words;
+		// ---- wolv-weave-b (2h) solo weave
 		uint64_t weave_seq = 0; // wolv-weave-b (2g): su numero para el lector del weave (cola 0, grafico; 0 sin weave)
+		// ---- fin (2h)
 	};
 
 	void              Enqueue(Submission submission);

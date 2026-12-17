@@ -6159,12 +6159,14 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNoCreate(uint64_t vaddr, u
 	return {&buffer, buffer.Offset(vaddr)};
 }
 
-void BufferCache::TouchSpeculated(BufferId id) {
+// ---- wolv-weave-b (2h) solo weave
+void BufferCache::WeaveCommitUse(BufferId id) {
 	if (auto* buffer = m_slot_buffers.try_get(id); buffer != nullptr && !buffer->is_deleted) {
 		buffer->last_use_tick = m_scheduler.CurrentTick();
 		TouchBuffer(*buffer);
 	}
 }
+// ---- fin (2h)
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferWritten(uint64_t vaddr, uint64_t size,
                                                               uint64_t written_vaddr,

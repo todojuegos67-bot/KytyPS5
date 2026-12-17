@@ -105,7 +105,13 @@ public:
 		return buffer != nullptr && !buffer->is_deleted ? buffer : nullptr;
 	}
 	// A weave translation's use of the buffer, when it is committed (as ObtainBuffer's TouchBuffer).
-	void TouchSpeculated(BufferId id); // (2h: last_use_tick and TouchBuffer, as ObtainBuffer)
+	void TouchSpeculated(BufferId id) {
+		if (auto* buffer = m_slot_buffers.try_get(id); buffer != nullptr && !buffer->is_deleted) TouchBuffer(*buffer);
+	}
+	// ---- wolv-weave-b (2h) solo weave
+	// The splice's use of a buffer a worker read (weaveTurn.cpp): its last-use tick and TouchBuffer, as ObtainBuffer.
+	void WeaveCommitUse(BufferId id);
+	// ---- fin (2h)
 	static constexpr uint32_t CACHING_PAGEBITS  = 14;
 	static constexpr uint64_t CACHING_PAGESIZE  = uint64_t {1} << CACHING_PAGEBITS;
 	static constexpr uint64_t CACHING_NUMPAGES  = (LOWER_ADDRESS_SIZE + LibKernel::Memory::kExtendedMemorySize) >> CACHING_PAGEBITS;

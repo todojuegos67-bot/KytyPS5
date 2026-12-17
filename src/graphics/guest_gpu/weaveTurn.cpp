@@ -420,7 +420,7 @@ void Open(CommandProcessor& cp, Weave::Parcel& parcel, const uint32_t* packet) {
 	result.used_tick = scheduler.CurrentTick();
 	auto& buffer_cache = renderer.GetBufferCache();
 	for (const auto& use: buffers)
-		buffer_cache.TouchSpeculated(use.id);
+		buffer_cache.WeaveCommitUse(use.id);
 	for (const auto id: images)
 		textures.TouchSpeculated(id, TextureCache::WeaveSerial(id));
 	g_splice = {.base     = parcel.guest,

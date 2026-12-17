@@ -16,11 +16,21 @@
 #   WeaveTryGetImage -> m_slot_images.try_get      (sin el weave, la misma llamada)
 #   WeaveRendererMutex(m_context) -> m_context.GetMutex()   (sin el weave, el mismo mutex)
 #   #include de weave.h, weave-draw.h y weaveImageDebts.h
+# (2g-2j) Ademas:
+#   bloques "// ---- wolv-weave-b (2h) solo weave" ... "// ---- fin (2h)" -> fuera
+#   if (cond) con una parte (&&) Weave::Active() o Weave::Enabled() (falsas sin el weave), submission.weave_seq != 0
+#       (solo lo pone Enqueue con Weave::Enabled()) o found_id != nullptr (solo lo pasa un worker) -> fuera entera
+#   el parametro nuevo ", BufferId* found_id [= nullptr]" de ObtainBufferNoCreate (solo lo llama el weave) -> fuera
+#   #include de weaveTurn.h
+#   Las puertas se quitan en los dos lados (la base de 2g, 61d1fe554, ya las tiene; 419e12b5d solo tiene las de (d)).
+#   Siempre: public:/private: nuevos (no cambian el codigo).
 # Uso: apagado.py <arbol> <base> fichero...
 import difflib, re, subprocess, sys
-W, BASE, files = sys.argv[1], sys.argv[2], sys.argv[3:]
+G2 = True  # (2g: siempre; --2g se acepta por compatibilidad)
+argv = [a for a in sys.argv if a != '--2g']
+W, BASE, files = argv[1], argv[2], argv[3:]
 def strip_weave_blocks(s):
-    return re.sub(r'// ---- wolv-weave-b \(2f-b\) solo weave\n.*?// ---- fin \(2f-b\)\n', '', s, flags=re.S)
+    return re.sub(r'// ---- wolv-weave-b \((2f-b|2h)\) solo weave\n.*?// ---- fin \((2f-b|2h)\)\n', '', s, flags=re.S)
 def strip_comments(s):
     s = re.sub(r'/\*.*?\*/', '', s, flags=re.S)
     return '\n'.join(re.sub(r'//[^"\n]*$', '', l) for l in s.split('\n'))
@@ -50,6 +60,8 @@ def weave_only(cond):  # verdadera solo en un hilo del weave (con el weave apaga
     for p in top_and(cond):
         if p == POS_OFF: return True
         if p[:4] == ['Weave', '::', 'KeepsOut', '(']: return True
+        if G2 and p in (['Weave', '::', 'Active', '(', ')'], ['Weave', '::', 'Enabled', '(', ')'],
+                 ['submission', '.', 'weave_seq', '!', '=', '0'], ['found_id', '!', '=', 'nullptr']): return True
     return False
 def skip_attr(t, j):
     while t[j:j+2] == ['[', '['] and t[j+3:j+5] == [']', ']'] and t[j+2] in ('likely', 'unlikely'): j += 5
@@ -87,6 +99,10 @@ def ungate(t):
                 j += 1
             i = j + 1; continue
         if t[i:i+3] == ['Binding', '(', ')'] and out and out[-1] in ('.', '>'): out.append('binding'); i += 3; continue
+        if G2 and t[i:i+4] == [',', 'BufferId', '*', 'found_id']:
+            i += 4
+            if t[i:i+2] == ['=', 'nullptr']: i += 2
+            continue
         if t[i] == 'WeaveTryGetImage': out += ['m_slot_images', '.', 'try_get']; i += 1; continue
         if t[i:i+4] == ['WeaveRendererMutex', '(', 'm_context', ')']: out += ['m_context', '.', 'GetMutex', '(', ')']; i += 4; continue
         # cond && !Weave::OffGpuThread() / !Weave::OffGpuThread() && cond / Weave::OffGpuThread() || cond
@@ -105,15 +121,18 @@ def ungate(t):
         out.append(t[i]); i += 1
     return out
 INCLUDES = [['#', 'include', '"local/weave.h"'], ['#', 'include', '"local/weave-draw.h"'],
-            ['#', 'include', '"graphics/host_gpu/renderer/weaveImageDebts.h"']]
+            ['#', 'include', '"graphics/host_gpu/renderer/weaveImageDebts.h"'],
+            ['#', 'include', '"graphics/guest_gpu/weaveTurn.h"']]
 fail = 0
 for f in files:
-    old = tokens(strip_comments(subprocess.run(['git', '-C', W, 'show', f'{BASE}:{f}'], capture_output=True, text=True, check=True).stdout))
+    old_text = subprocess.run(['git', '-C', W, 'show', f'{BASE}:{f}'], capture_output=True, text=True, check=True).stdout
+    old = ungate(tokens(strip_comments(strip_weave_blocks(old_text)))) if G2 else tokens(strip_comments(old_text))
     new = ungate(tokens(strip_comments(strip_weave_blocks(open(f'{W}/{f}').read()))))
     bad = []
     for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
         if tag == 'equal': continue
         if tag == 'insert' and set(new[j1:j2]) <= {'{', '}'}: continue
+        if tag == 'insert' and set(new[j1:j2]) <= {'public', 'private', ':'}: continue
         if tag == 'insert' and any(new[j1:j2] == x for x in INCLUDES): continue
         if tag == 'insert' and len(new[j1:j2]) % 3 == 0 and all(new[j1+k:j1+k+3] in INCLUDES for k in range(0, j2 - j1, 3)): continue
         bad.append((tag, ' '.join(old[i1:i2])[:120], ' '.join(new[j1:j2])[:120]))

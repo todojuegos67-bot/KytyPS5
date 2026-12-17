@@ -508,42 +508,87 @@ drawPrep, shaders, pipelineCache, bufferCache, textureCache):
   recrea la vista entre fase 1 y 2, el pago falla a medias y el hilo GPU repite FindTexture (idempotente); Destroy espera
   CurrentTick()-1 (no el maximo tick de las losas).
 
-## PENDIENTE EXACTO del camino 2 (en orden; cada uno con simulacion, errores metidos, TSan, syntax-only, apagado)
-(2d) HECHO (arriba).
-(2e) HECHO (abajo, "HECHO: pieza (2e)").
-(2f) HECHO (arriba, "HECHO: pieza (2f)").
-(2g) [SIGUIENTE] Scout minimo propio: hilo Kyty.WeaveRead que recorre la copia de la submision (Weave::Feed) con la vista de respaldo
-     y lecturas vigiladas (c); corta parcelas solo entre dispatches y barreras; sin speculation del fork. Quitar
-     weave-wolv-shim.h (Scout::Running()).
-(2h) Empalme en el hilo GPU, ANTES de aceptar: SameDrawState (a); por imagen StillResolved (o StillResolvedExact) con la
-     epoca guardada por el worker + RefreshAtCommit (d); por bufer GetBufferIfLive + RegisteredSince(epoca) (d);
-     WeaveProgramReadsStill(worker.reads) (2d); SpliceSerial (b). Si algo no coincide: DiscardRecorded y el draw lo hace
-     el hilo GPU. Al aceptar: TouchSpeculated (imagenes), TouchBuffer/last_use_tick (buferes), CpuCost::NoteProgram.
-     DESPUES de 2h (pedido): relajar ObtainBufferNoCreate para una region modificada por la GPU que no cambia hasta el
-     empalme (motivo hoy "subida"): solo si una simulacion como sim-buferes con el empalme real da 0 lecturas viejas;
-     si no, se deja como esta.
-(2i) Atajos de Wolverine con KYTY_WEAVE=1 (apagar en ApplyStartGates o desconfiar): barrier-skip/sink, bindless,
-     bufSingle y tex-offload (TryReadGpuCleanBackingWeave ya da false con cualquiera de los dos), submit kick, srt-early,
-     KYTY_MULTI_DRAW_REPLAY (clave &entry.resources, ver 2d).
-(2j) Logs [weave] (parcelas cortadas/abiertas/desconfiadas con motivo: WeavePipeline::MissName, WeaveImageMissName,
-     WeaveBufferMissName, WeaveProgram::MissName) y [fps-juego]; luego el cmd.
+## HECHO: piezas (2g)-(2j): EL WEAVE ARRANCA (KYTY_WEAVE=1)
+- Interruptor: `Weave::ReadSwitches()` en main (antes de los defaults de Frank): KYTY_WEAVE=1, KYTY_WEAVE_WORKERS (1-8;
+  si no, 8 con >=24 CPUs logicas, 6 con 16, 4 con 10; menos de 10: se queda apagado), KYTY_WEAVE_CALLS (16-1024, 128).
+  ApplyStartGates de Wolverine (sin scout/table-xpr/native-xpr del fork). Sin KYTY_WEAVE=1 no lee ni escribe nada mas.
+- (2i) Con el weave, en el entorno a "0": KYTY_BARRIER_SKIP, KYTY_EMU_BARRIER_SKIP, KYTY_BARRIER_SINK, KYTY_BUF_SINGLE,
+  KYTY_TEX_OFFLOAD, KYTY_SUBMIT_KICK, KYTY_SRT_EARLY_READBACK, KYTY_MULTI_DRAW_REPLAY, KYTY_DRAW_PIPE, KYTY_ASYNC_THREAD
+  (una linea "Weave: ... off with it"). Bindless y oclusion: el worker desconfia (puertas de 2e/2f). Con
+  KYTY_SYNC_TOGGLE_MODE=async el weave no arranca (linea). Texture-offload del fork: NO traido.
+- (2g) Lector `src/graphics/guest_gpu/weaveTurn.cpp` + `src/local/weave-cut.h` (Cut::Run, texto compartido con la
+  simulacion): GuestGpu::Enqueue numera los envios graficos de la cola 0 (Submission::weave_seq) y los da al lector
+  (Weave::PushFeed; Feed::owned con KYTY_COPY_SUBMISSIONS; reset tras un punto de suspension). El lector copia el envio
+  por la vista de respaldo dentro de una lectura vigilada (PageManager::BeginWatchedRead/EndWatchedRead; TryReadBacking si
+  hay varios mapeos), lleva su CommandProcessor con los manejadores reales de registros (y CLEAR_STATE / NOP de estado
+  de contexto, como CpOpClearState/CpOpContextState) y corta parcelas de ShortestParcel(16)-128 draws directos; corta en
+  todo lo que el worker no toma (dispatch, barreras, saltos, predicados, tipo 0, relleno). Se pone en paso (protocolo
+  want/done: el hilo GPU publica su estado al empezar el envio que el lector pide) al arrancar, tras hueco, reinicio, un
+  salto a otro bufer / CONTEXT_CONTROL / registros indirectos, o cuando el hilo GPU vio registros distintos.
+  Start en el primer envio (DrawBodies::Prepare, el procesador del lector, Weave::Start); Shutdown al parar el hilo GPU.
+- (2h) Empalme (hilo GPU, ProcessPm4 antes del manejador, solo cola 0): Cut::Match abre la parcela cuyo primer draw es
+  este paquete (las de envios anteriores o ya pasadas: "tarde"). Espera al worker mientras avanza (max 4 ms) y comprueba
+  EN ESTE ORDEN: resultado entero; comandos iguales (memcmp de la copia del lector con el bufer vivo); registros y estado
+  de draw (CommandProcessor::WeaveDrawDifference = SameDrawState + registros R, sin contadores CE/DE, aplazamiento de
+  CompleteDraw ni oclusion sintetica; da el nombre del miembro); WeaveProgramReadsStill; cada bufer (GetBufferIfLive,
+  RegisteredSince(epoca del worker) y la misma ObtainBufferNoCreate: mismo bufer y desplazamiento, nada que subir;
+  FindBuffer: mismo RegisteredBuffer); cada imagen (StillResolved con ResolutionEpoch del worker, RefreshAtCommit);
+  WeavePayImageDebts. Acepta: CommandScheduler::SpliceChunks (como SubmitRecorded: EndRendering, ReplayList en el hilo de
+  grabacion, mueve CommandSerial/ComputeStateSerial/SpliceSerial), used_tick = CurrentTick (la losa vuelve con el),
+  BufferCache::WeaveCommitUse (last_use_tick + TouchBuffer) y TextureCache::TouchSpeculated. Cut::Spliced marca el tramo
+  [first, end): sus draws (DrawIndex, DrawIndexAuto) solo pagan Occlusion::NoteGuestDraw y CompleteDraw; los registros
+  del tramo los aplica el hilo GPU como siempre. Si algo no coincide: PassParcel y el hilo GPU hace sus draws como antes.
+  El worker apunta sus buferes (WeaveTurn::NoteBufferUse en las ramas de worker de ObtainBuffer/FindBuffer) y las
+  epocas al empezar (Result::buffer_uses, buffer_epoch, image_epoch).
+- (2j) Cada 5 s (en el primer trozo de un envio): `[weave] 5.0 s: parcelas cortadas N, abiertas, aceptadas, desconfiadas
+  (% aceptadas); draws aceptados por fotograma; motivos: los 5 primeros (p. ej. registros:m_ctx, bufer-al-empalmar:subida,
+  pipeline-no-creado, sin-worker, worker-tarde, tarde...); lector: envios, draws vistos, en parcelas, tramos cortos, en
+  paso, sin paso, sin leer; descuadres` y `[fps-juego] X (flips del juego en 5 s)` (sceVideoOutSubmitFlip y flips de GPU).
+  "descuadres" tiene que ser 0 siempre (draws del tramo != draws del worker = error).
+- Simulacion `tools/weave-b/sim-camino/run.sh [envios]` (weave.h/.cpp, weave-walk.h y weave-cut.h REALES; hilos reales del
+  weave; juego enviando con cabeceras PM4 reales y reescribiendo envios, escritor de memoria, cache cambiando bajo Hold,
+  registros que solo cambia el hilo GPU, saltos, suspensiones): 20 000 envios, 2,13 M draws, 13 035 parcelas aceptadas
+  (88 484 draws empalmados), 0 DIFERENCIAS, 0 descuadres. Errores metidos (3 000 envios): 1 sin comparar comandos 4 dif.;
+  2 sin comparar registros 1 536; 3 sin revalidar lecturas 21; 4 sin revalidar la cache 18; 5 tramo mal contado 791
+  descuadres. TSan (g++): 0 avisos.
+- Syntax-only (syn4.sh): 18 .cpp, Linux 0 errores nuevos (main.cpp KYTY_VERSION: base); mingw solo pthread.h:236 y
+  pageManager.cpp sysconf (base).
+- Apagado = identico: apagado-identico.sh ampliado (weaveTurn/weave-cut solo tras Enabled/Active o ramas de worker;
+  apagado.py quita las puertas Active/Enabled/weave_seq/found_id en los dos lados y compara con 61d1fe554 y 419e12b5d;
+  ReadSwitches sale sin KYTY_WEAVE=1; m_splice_serial solo en los 3 empalmes).
+- RIESGOS (lo que solo dira la partida): (1) el % aceptado: si los motivos dominantes son "registros:<miembro>" el lector
+  no sigue algun paquete (anadirlo a StateOnly o a LosesStep); "tarde"/"sin-worker"/"worker-tarde" = el lector o los
+  workers no van por delante (los envios de Wolverine pueden venir en saltos INDIRECT_BUFFER: el lector no los sigue,
+  solo corta el bufer del envio). (2) estado del executor del hilo GPU no ligado a CommandSerial/SpliceSerial que un
+  empalme deje viejo (la imagen lo diria: parpadeo o draw que falta justo tras un tramo empalmado). (3) RefreshAtCommit y
+  WeavePayImageDebts pagan antes de saber si el resto pasa (idempotente: el hilo GPU lo repetiria igual). (4) sin la
+  maquina: nada de esto se ha ejecutado con Vulkan; si sale cualquier error grafico, KYTY_WEAVE=0 vuelve a la base.
 
-## CMD (texto para I:\WOLVERINE\CMD\WEAVE.cmd; NO copiado al PC). Solo util cuando (2e)-(2j) esten hechos: hoy el weave
-## no arranca (Scout::Running() = false) y el juego va igual que sin el.
+## PENDIENTE EXACTO del camino 2
+(2d)-(2j) HECHO. Siguiente, segun el log de la partida: los motivos [weave] principales. Pedido para despues de 2h:
+relajar ObtainBufferNoCreate para una region modificada por la GPU que no cambia hasta el empalme (motivo "subida"),
+solo con una simulacion con el empalme real que de 0 lecturas viejas.
+
+## CMD (texto de WEAVE.cmd para I:\WOLVERINE\CMD; el log en I:\WOLVERINE\Wolverine PC\logs-partidas). En el lanzador:
+## reescalador NINGUNO y frame generation APAGADA; medir en la presentacion del juego; en el log buscar [weave] y [fps-juego].
 ```
 @echo off
 rem WEAVE.cmd - Wolverine con el render multihilo (weave). Medida en la presentacion, sin DLSS ni FG.
 setlocal
 set KYTY_WEAVE=1
-echo KYTY_WEAVE=%KYTY_WEAVE%
+echo ==== Puesto: KYTY_WEAVE=%KYTY_WEAVE% ====
+if not "%KYTY_WEAVE%"=="1" (echo ERROR: KYTY_WEAVE no quedo puesto & pause & exit /b 1)
 echo En el lanzador: reescalador NINGUNO y frame generation APAGADA. Medir en la presentacion del juego.
 cd /d "I:\WOLVERINE\Wolverine PC"
 start "" /wait "Wolverine.exe"
 if not exist "I:\WOLVERINE\Wolverine PC\logs-partidas" mkdir "I:\WOLVERINE\Wolverine PC\logs-partidas"
-copy /y "I:\WOLVERINE\Wolverine PC\wolverine.log" "I:\WOLVERINE\Wolverine PC\logs-partidas\weave-%date:~-4%%date:~3,2%%date:~0,2%-%time:~0,2%%time:~3,2%.log" >nul
+set "H=%time:~0,2%"
+set "H=%H: =0%"
+copy /y "I:\WOLVERINE\Wolverine PC\wolverine.log" "I:\WOLVERINE\Wolverine PC\logs-partidas\weave-%date:~-4%%date:~3,2%%date:~0,2%-%H%%time:~3,2%.log" >nul
+echo Log copiado a logs-partidas.
 set KYTY_WEAVE=
-echo Log copiado a logs-partidas. KYTY_WEAVE borrada.
+set H=
+echo KYTY_WEAVE borrada: "%KYTY_WEAVE%"
 endlocal
 pause
 ```
-(Comprobar el nombre real del lanzador en I:\WOLVERINE antes de copiarlo; en el log buscar [weave] y [fps-juego].)

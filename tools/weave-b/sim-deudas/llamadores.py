@@ -19,7 +19,8 @@ for root, _, files in os.walk(f'{W}/src'):
     for name in files:
         if not name.endswith(('.cpp', '.h', '.inc')): continue
         path = os.path.join(root, name); rel = os.path.relpath(path, W)
-        if rel.startswith('src/local/weave') or 'weaveImageDebts' in name: continue
+        # (2h) weaveTurn.cpp: el empalme, solo con el weave (apagado-identico.sh comprueba sus llamadores)
+        if rel.startswith('src/local/weave') or 'weaveImageDebts' in name or name.startswith('weaveTurn'): continue
         text = BLOCK.sub(lambda m: '\n' * m.group(0).count('\n'), open(path, errors='replace').read())
         lines = text.split('\n')
         for n, line in enumerate(lines):
