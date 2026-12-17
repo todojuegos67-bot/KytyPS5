@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/shader.h"
+#include "graphics/host_gpu/renderer/pipeline/weaveProgramLookup.h"
 
 #include <array>
 #include <atomic>
@@ -383,6 +384,15 @@ public:
 	                    std::span<const Prospero::ColorComponentMapping, 8> target_export_mapping,
 	                    bool pixel_active, std::array<ShaderVertexInputInfo, 3>& vertex_info,
 	                    ShaderPixelInputInfo& pixel_info);
+	// wolv-weave-b (2d): lo mismo para un worker del weave, sin crear (weaveProgramLookup.h); {} y lookup.miss si falta.
+	GraphicsPrograms
+	GetGraphicsProgramsNoCreate(const HW::VertexShaderInfo& vertex_regs,
+	                            const HW::PixelShaderInfo& pixel_regs, const HW::ShaderRegisters& sh,
+	                            const HW::Context& context, const HW::UserConfig& user_config,
+	                            std::span<const Prospero::ColorComponentMapping, 8> target_export_mapping,
+	                            bool pixel_active, std::array<ShaderVertexInputInfo, 3>& vertex_info,
+	                            ShaderPixelInputInfo& pixel_info, WeaveProgram::Worker& worker,
+	                            WeaveProgram::Lookup& lookup);
 	// Draw prep (KYTY_DRAW_PREP, drawPrep.h), scanner thread: the SRT refreshes GetGraphicsPrograms
 	// would run for these registers, into `out`. False when nothing was prepared.
 	bool DrawPrepGraphics(const HW::VertexShaderInfo& vertex_regs,
@@ -620,6 +630,9 @@ void GplPreloadStart();
 vk::Result BuildLinkedFromRecipe(GraphicContext& graphics, GraphicsPipelineBuild& build, bool no_push, bool mesh,
                                  bool pre_bindless, bool ps_bindless, vk::PipelineCache cache, vk::Pipeline* pipeline,
                                  std::shared_ptr<std::atomic<VkPipeline>>* optimized);
+// wolv-weave-b (2d), empalme (2h, hilo GPU): las lecturas de memoria de la parcela dan hoy los mismos bytes.
+[[nodiscard]] bool WeaveProgramReadsStill(const WeaveProgram::ReadLog& reads);
+
 namespace PipelineRecipe {
 class Store;
 }

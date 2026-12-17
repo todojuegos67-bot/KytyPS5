@@ -7132,8 +7132,16 @@ bool BufferCache::RefineWithWriteBitmap(const Buffer& buffer, uint64_t vaddr, ui
 			}
 		});
 	}
-	for (const auto [from, to]: unwritten) {
-		m_gpu_modified_ranges.Subtract(from, to - from);
+	{
+		// wolv-weave-b (2d): con el weave, los workers leen m_gpu_modified_ranges con el candado compartido
+		// (HasGpuDirtyBytesShared, Memory::TryReadGpuCleanBackingWeave): esta escritura, como las demas, con el candado.
+		std::unique_lock weave_lock(m_dirty_ranges_mutex, std::defer_lock);
+		if (Weave::Active()) [[unlikely]] {
+			weave_lock.lock();
+		}
+		for (const auto [from, to]: unwritten) {
+			m_gpu_modified_ranges.Subtract(from, to - from);
+		}
 	}
 	s_refine_dropped += dropped;
 	m_bitmap_dropped_pages += dropped;

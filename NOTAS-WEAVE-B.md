@@ -359,9 +359,44 @@ drawPrep, shaders, pipelineCache, bufferCache, textureCache):
 - Riesgo: campos de Buffer que el hilo GPU cambia sin Hold (lazy_resident al hacerse residente, is_deleted): el worker
   los lee en DrawScope; el empalme (2h) debe revalidar con GetBufferIfLive + RegisteredSince(epoca) de (d).
 
+## HECHO: pieza (2d) del camino 2 (ProgramCache: programas sin crear para los workers)
+- `pipeline/weaveProgramLookup.h` (nuevo): `WeaveProgram::Miss` (cache-async, lista-salto, shader-no-soportado,
+  shader-no-traducido, programa-ocupado, srt-verify, srt-no-legible, srt-escrito-gpu, notas-plan, permutacion-no-creada,
+  lecturas-llenas), `ReadLog` (lecturas de memoria de la parcela con sus bytes exactos; `Still(read)` las repite),
+  `Worker` (ReadLog + recursos del worker por programa; `BeginParcel()` al empezar cada parcela), `Find` (worker, en
+  DrawScope: unsupported -> mapa -> walk_mutex con try_lock -> recorrido del plan hacia LOS RECURSOS DEL WORKER ->
+  notas -> permutacion), `MaybeHold` (Weave::Hold solo en la cache principal).
+- `pipelineCache.{h,cpp}`: `ProgramCache::GetNoCreate` (solo etapas graficas; misma clave que Get para draws: sin codigo
+  expandido), `PipelineCache::GetGraphicsProgramsNoCreate` (= GetGraphicsPrograms: etapas, cursores, ancla, reintento
+  sin push data; sin preparacion paralela, sin traduccion diferida, sin DrawPrep::NoteGoodPair), `WeaveProgramReadsStill`
+  (empalme 2h). Escrituras de lo que lee el worker dentro de MaybeHold: 2 try_emplace del mapa, 6 unsupported.insert
+  (NoteUnsupported), permutations.push_back (AddPermutation), 2 plan_reads_noted.
+- POR QUE el worker no usa `entry.resources`: Get escribe ahi el SRT de CADA draw (es estado compartido por programa).
+  El plan (ResourcePlan) no se puede copiar (copia borrada; IR con punteros; Inst::evaluation_index se asigna en el
+  primer recorrido con el contador del plan): se recorre el plan de la entrada con su walk_mutex (como el ayudante de
+  draw-prep) pero hacia el snapshot/especializacion del worker (el recorrido no depende del snapshot previo: es lo que
+  hace VerifyTracedRefresh con uno nuevo).
+- `memory.{h,cpp}`: `TryReadGpuCleanBackingWeave` (lector de un worker: TryReadGpuCleanBacking da false fuera del hilo
+  GPU/delegado). Lo que pregunta el delegado (PendingWriteOverlaps, HasGpuDirtyBytesShared, HasPendingDownload: con sus
+  candados) sin BufSingle::NoteCpu; con tex-offload o buf-single encendidos, false (2i). bufferCache.cpp:
+  RefineWithWriteBitmap restaba de m_gpu_modified_ranges SIN m_dirty_ranges_mutex (unica escritura sin candado): con
+  Weave::Active() ahora lo coge (sin weave, igual que antes).
+- Simulacion `tools/weave-b/sim-programas/run.sh [parcelas]` (weaveProgramLookup.h y weave.cpp REALES; camino completo
+  scout -> 8 workers -> empalme en orden con ReadLog::Still; juego escribiendo/liberando/remapeando; GPU marcando y
+  descargando paginas; referencia = Get de un hilo en el turno de cada draw): 1 M parcelas, 16 M draws: 329 500 aceptadas
+  (5 272 000 draws comprobados), 90 060 desconfiadas por lecturas cambiadas, 0 DIFERENCIAS. Errores metidos: BUGX=1 (no
+  apunta lecturas) 6 515 dif.; 2 (empalme sin revalidar) 6 145; 3 (recorre hacia la entrada compartida) 3 229; 4
+  (permutacion sin Hold) TSan; 5 (sin walk_mutex) 121 dif.; 6 (cualquier modulo vale) 156 531. TSan normal: 0 avisos.
+- Syntax-only (arnes NUEVO /tmp/wb/syn4.sh = syn3 + xxhash completo + KYTY_BUILD + KYTY_FORMAT_PRINTF: con syn3 clang
+  tenia errores previos y NO instanciaba plantillas; comprobado metiendo un error dentro de Find): pipelineCache.cpp y
+  bufferCache.cpp Linux 0 errores, mingw solo pthread.h:236 (base); memory.cpp igual que la base.
+- AVISO para quien siga: lo validado con syn3 en (2a)-(2c) no instanciaba plantillas: repetir con syn4.
+- Lo que el hilo GPU deja de hacer en un draw aceptado (no cambia la imagen): CpuCost::NoteProgram, DrawPrep::NoteGoodPair
+  y la entrada `resources` del programa sin el SRT de ese draw. KYTY_MULTI_DRAW_REPLAY: la clave de repeticion es
+  &entry.resources; con el weave, apagarlo en (2i).
+
 ## PENDIENTE EXACTO del camino 2 (en orden; cada uno con simulacion, errores metidos, TSan, syntax-only, apagado)
-(2d) ProgramCache (pipelineCache.cpp ~l.4074 y 4481, "ProgramCache::Get"): GetNoCreate para el worker: el programa ya
-     traducido o fallo "shader-no-traducido"; altas del mapa de programas dentro de Hold (como 2a).
+(2d) HECHO (arriba).
 (2e) Estado del RenderExecutor que escribe la traduccion de un draw (inventario-draw/salida.txt): las 26 escrituras de
      miembros (m_bindless_* 10, m_delta_* 6, m_descriptor_* 3, m_mesh_* 3, m_bound_images, m_rebind_epoch, m_verify_srt,
      m_draw_bindless_regions) son del executor: con los executors por hilo de (e) cada worker tiene los suyos; revisar que

@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/cache/texOffload.h"
 #include "graphics/host_gpu/renderer/pickShader.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/pipeline/weaveProgramLookup.h"
 #include "graphics/host_gpu/renderer/pipeline/weavePipelineLookup.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineStats.h"
 #include "graphics/host_gpu/renderer/rtCost.h"
@@ -1476,6 +1477,32 @@ bool ReadShaderGuestMemoryProbe(void* userdata, uint64_t address, std::span<uint
 	}
 	return Libs::LibKernel::Memory::TryReadGpuCleanBacking(address, values.data(),
 	                                                       values.size_bytes());
+}
+
+// wolv-weave-b (2d): el lector de un worker del weave: como el de sondeo (bytes que ninguna GPU escribio, del respaldo;
+// sin descargas, fallos ni esperas; TryReadGpuCleanBackingWeave: el de sondeo da false fuera del hilo GPU) y cada lectura apuntada con sus bytes en el registro de la parcela (el empalme la repite).
+struct WeaveWorkerRead {
+	Libs::Graphics::WeaveProgram::ReadLog* log;
+};
+static bool ReadShaderGuestMemoryWeave(void* userdata, uint64_t address, std::span<uint32_t> values) {
+	if (values.empty() ||
+	    !Libs::LibKernel::Memory::TryReadGpuCleanBackingWeave(address, values.data(), values.size_bytes())) {
+		return false;
+	}
+	static_cast<WeaveWorkerRead*>(userdata)->log->Note(address, values.data(), values.size());
+	return true;
+}
+// Una palabra rellenada por la GPU (gpu_fills; solo compute): el worker no la sirve, la parcela se desconfia.
+thread_local bool t_weave_gpu_peek = false;
+static uint32_t PeekGpuDwordWeave(uint64_t /*address*/) {
+	t_weave_gpu_peek = true;
+	return 0;
+}
+// Empalme (2h, hilo GPU): las lecturas de la parcela dan los mismos bytes ahora.
+bool WeaveProgramReadsStill(const Libs::Graphics::WeaveProgram::ReadLog& reads) {
+	return reads.Still([](uint64_t address, void* data, uint64_t size) {
+		return Libs::LibKernel::Memory::TryReadGpuCleanBacking(address, data, size);
+	});
 }
 
 // "VS", "PS", ... for zone texts.
@@ -3674,22 +3701,25 @@ struct PipelineCache::ProgramCache {
 			     static_cast<uint64_t>(spirv.size()), options.wave_size);
 		}
 		RtCost::NoteSpirv(options.shader_hash, spirv); // KYTY_RT_COST: BVH-using shaders
-		source.permutations.push_back({
-		    // v425: the specialization the module was made for (a null-buffer match keeps the
-		    // matched permutation's, so a later real buffer of that stride cannot pick it wrongly).
-		    .specialization = module_specialization != nullptr ? *module_specialization : source.specialization,
-		    .program        = std::move(program),
-		    .handle         = {.id                  = ++next_shader_id,
-		                       .module              = module,
-		                       .spirv_words         = static_cast<uint32_t>(spirv.size()),
-		                       .hash                = options.shader_hash,
-		                       .no_interlock_module  = no_interlock_module,
-		                       .no_interlock_flags   = no_interlock_flags,
-		                       .pixel_interlock      = pixel_interlock,
-		                       .plain_buffers_module = plain_buffers_module,
-		                       .rt_callables         = rt_callables.get()},
-		    .rt_callables   = rt_callables,
-		});
+		{
+			const WeaveProgram::MaybeHold weave_hold(weave_shared); // (2d) los workers recorren permutations
+			source.permutations.push_back({
+			    // v425: the specialization the module was made for (a null-buffer match keeps the
+			    // matched permutation's, so a later real buffer of that stride cannot pick it wrongly).
+			    .specialization = module_specialization != nullptr ? *module_specialization : source.specialization,
+			    .program        = std::move(program),
+			    .handle         = {.id                  = ++next_shader_id,
+			                       .module              = module,
+			                       .spirv_words         = static_cast<uint32_t>(spirv.size()),
+			                       .hash                = options.shader_hash,
+			                       .no_interlock_module  = no_interlock_module,
+			                       .no_interlock_flags   = no_interlock_flags,
+			                       .pixel_interlock      = pixel_interlock,
+			                       .plain_buffers_module = plain_buffers_module,
+			                       .rt_callables         = rt_callables.get()},
+			    .rt_callables   = rt_callables,
+			});
+		}
 		const auto& permutation = source.permutations.back();
 		// KYTY_SHADER_DATA_STATS=1 (zero-compile plan): each new module's shader-data size, where it
 		// lives (push constants or the ShaderData storage buffer) and its descriptor count.
@@ -3713,7 +3743,10 @@ struct PipelineCache::ProgramCache {
 		permutation.program.bindings.AdvancePushData(push_data_cursor);
 		if (options.stage != ShaderType::Compute && !source.plan_reads_noted &&
 		    RenderStats::MultiDrawReplayConfigured()) {
-			source.plan_reads_noted = true;
+			{
+				const WeaveProgram::MaybeHold weave_hold(weave_shared); // (2d)
+				source.plan_reads_noted = true;
+			}
 			NotePlanUserDataReads(&source.resources, source.resource_plan);
 		}
 
@@ -4061,6 +4094,85 @@ struct PipelineCache::ProgramCache {
 		             static_cast<unsigned long long>(hash), static_cast<unsigned long long>(base), ms, code_words,
 		             refused() ? "refused: this input gives up, no dispatch" : "not refused", n,
 		             static_cast<double>(total) * 1e-6);
+	}
+
+	// wolv-weave-b (2d): Get para un worker del weave (dentro de un Weave::DrawScope), solo etapas graficas. Lo que Get
+	// daria para un programa ya traducido con un modulo ya hecho para su especializacion, sin crear, traducir, compilar,
+	// contar ni tocar la entrada: el plan se recorre (con su walk_mutex, try_lock) hacia los recursos del worker, que
+	// `input_info.stage.resources` apunta. Si no: ShaderProgram {} y el motivo (la parcela la hace el hilo GPU).
+	// Igual que Get: clave (stage, hash, user_data_count, code_size, estado estatico; sin codigo expandido: solo compute),
+	// unsupported -> salto, recorrido (fallo -> salto), permutacion por push_data_cursor y especializacion.
+	struct WeaveState {
+		ShaderRecompiler::IR::ResourceSnapshot       resources;
+		ShaderRecompiler::IR::ResourceSpecialization specialization;
+	};
+	template <typename InputInfo>
+	ShaderProgram GetNoCreate(const ShaderParams& params, InputInfo& input_info, uint32_t& push_data_cursor,
+	                          WeaveProgram::Worker& worker, WeaveProgram::Lookup& lookup) {
+		static_assert(!std::is_same_v<InputInfo, ShaderComputeInputInfo>, "(2d): solo draws");
+		ShaderType stage = ShaderType::Pixel;
+		if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
+			stage = input_info.logical_stage;
+		}
+		if (!weave_shared) {
+			lookup.miss = WeaveProgram::Miss::AsyncCache;
+			return ShaderProgram {};
+		}
+		if (SkipShaderRequested(params.hash)) {
+			lookup.miss = WeaveProgram::Miss::Skip;
+			return ShaderProgram {};
+		}
+		ProgramKey key;
+		key.stage           = stage;
+		key.hash            = params.hash;
+		key.user_data_count = params.user_data_count;
+		key.code_size       = static_cast<uint32_t>(params.code.size());
+		BuildStageStaticKey(input_info, key.static_state);
+		const auto user_data = std::span(params.user_data).first(params.user_data_count);
+		WeaveWorkerRead reader {&worker.reads};
+		const auto walk = [&](const ShaderRecompiler::IR::ResourcePlan& plan, WeaveState& state) {
+			if (SrtVerifyProgram(plan, stage, params.hash)) {
+				return WeaveProgram::Walk::Verify;
+			}
+			ShaderRecompiler::IR::SrtRuntime runtime {
+			    .user_data                  = user_data,
+			    .shader_base                = params.Base(),
+			    .read_memory                = ReadShaderGuestMemoryWeave,
+			    .userdata                   = &reader,
+			    .read_specialization_memory = ReadShaderGuestMemoryWeave,
+			    .float_image_atomics        = Config::FloatImageAtomicsEnabled(),
+			};
+			runtime.peek_gpu_dword = PeekGpuDwordWeave;
+			state.resources.gpu_fills.clear();
+			state.resources.srt_verify.clear();
+			t_weave_gpu_peek  = false;
+			t_srt_verify      = nullptr;
+			t_srt_qualify     = false;
+			t_srt_defer_tick  = 0;
+			t_srt_shader_hash = params.hash;
+			const bool ok = ShaderRecompiler::IR::MaterializeResources(plan, runtime, state.resources,
+			                                                           state.specialization);
+			t_srt_shader_hash = 0;
+			if (t_weave_gpu_peek) {
+				return WeaveProgram::Walk::GpuRead;
+			}
+			return ok && t_srt_defer_tick == 0 ? WeaveProgram::Walk::Ok : WeaveProgram::Walk::Unreadable;
+		};
+		const auto fits = [&](const Permutation& candidate, const WeaveState& state) {
+			const auto& layout = candidate.program.bindings;
+			return layout.push_data_start_dword ==
+			           ShaderRecompiler::IR::PushData::StartFor(push_data_cursor, layout.ShaderDataDwords()) &&
+			       SpecializationFits(candidate.specialization, state.specialization, state.resources);
+		};
+		const auto found = WeaveProgram::Find<WeaveState>(programs, unsupported, key, worker,
+		                                                  RenderStats::MultiDrawReplayConfigured(), lookup,
+		                                                  walk, fits);
+		if (found.permutation == nullptr) {
+			return ShaderProgram {};
+		}
+		input_info.stage = {.program = &found.permutation->program, .resources = &found.state->resources};
+		found.permutation->program.bindings.AdvancePushData(push_data_cursor);
+		return found.permutation->handle;
 	}
 
 	void CountDiskLookup() {
@@ -4757,7 +4869,10 @@ struct PipelineCache::ProgramCache {
 				permutation->program.bindings.AdvancePushData(push_data_cursor);
 				if (stage != ShaderType::Compute && !entry->second.plan_reads_noted &&
 				    RenderStats::MultiDrawReplayConfigured()) {
-					entry->second.plan_reads_noted = true;
+					{
+						const WeaveProgram::MaybeHold weave_hold(weave_shared); // (2d)
+						entry->second.plan_reads_noted = true;
+					}
 					NotePlanUserDataReads(&entry->second.resources, entry->second.resource_plan);
 				}
 				return permutation->handle;
@@ -4852,7 +4967,7 @@ struct PipelineCache::ProgramCache {
 						std::fprintf(stderr, "[rt-callables] %016llx: no callable split: %s\n",
 						             static_cast<unsigned long long>(params.hash), rt_split_reason.c_str());
 					}
-					unsupported.insert(lookup_key);
+					NoteUnsupported(lookup_key);
 					return ShaderProgram {};
 				}
 				rt_split.generation = rt_split_generation;
@@ -4926,7 +5041,7 @@ struct PipelineCache::ProgramCache {
 						Profiler::Message(Profiler::MessageFailure,
 						                  "Shader gave up: %s 0x%016" PRIx64 ": in an earlier run (disk cache)",
 						                  stage_name, params.hash);
-						unsupported.insert(lookup_key);
+						NoteUnsupported(lookup_key);
 						// v438o: this source stays refused; the shader as a whole no longer is (it was,
 						// by a ShaderRefusalKey written here: one refused variant then kept every
 						// other variant of the shader from being translated).
@@ -4934,10 +5049,11 @@ struct PipelineCache::ProgramCache {
 					}
 					if (record.uses_clock && !shader_clock) {
 						ReportShaderClock(stage, stage_name, params.hash);
-						unsupported.insert(lookup_key);
+						NoteUnsupported(lookup_key);
 						return ShaderProgram {};
 					}
 					{
+						const WeaveProgram::MaybeHold weave_hold(weave_shared); // (2d) los workers leen el mapa
 						std::unique_lock programs_lock(programs_mutex);
 						entry = &*programs.try_emplace(lookup_key, std::move(record.plan)).first;
 					}
@@ -5027,7 +5143,7 @@ struct PipelineCache::ProgramCache {
 				             stage_name, params.hash);
 			}
 			Profiler::Add(Profiler::Counter::ShadersGaveUp);
-			unsupported.insert(lookup_key);
+			NoteUnsupported(lookup_key);
 			return ShaderProgram {};
 		}
 		// The whole compile as one zone on the timeline, its phases below it.
@@ -5090,7 +5206,7 @@ struct PipelineCache::ProgramCache {
 					StoreEntry(true, params.hash, source_key, cached_source, payload);
 				}
 			}
-			unsupported.insert(lookup_key);
+			NoteUnsupported(lookup_key);
 			return ShaderProgram {};
 		}
 		const bool uses_clock = UsesShaderClock(translated.program);
@@ -5112,11 +5228,12 @@ struct PipelineCache::ProgramCache {
 		}
 		if (!shader_clock && uses_clock) {
 			ReportShaderClock(stage, stage_name, params.hash);
-			unsupported.insert(lookup_key);
+			NoteUnsupported(lookup_key);
 			return ShaderProgram {};
 		}
 		if (entry == nullptr) {
 			{
+				const WeaveProgram::MaybeHold weave_hold(weave_shared); // (2d) los workers leen el mapa
 				std::unique_lock programs_lock(programs_mutex);
 				entry = &*programs.try_emplace(lookup_key, std::move(*plan)).first;
 			}
@@ -5196,6 +5313,7 @@ struct PipelineCache::ProgramCache {
 	             const ProgramCache* shared = nullptr)
 	    : device(device), shader_clock(shader_clock), bindless_images(bindless_images),
 	      disk_session(session), disk_verify(ShaderDiskCache::VerifyEnabled()) {
+		weave_shared = shared == nullptr;
 		lookup_key.static_state.reserve(MaxStaticKeyWords);
 		if (shared != nullptr) {
 			disk       = shared->disk;
@@ -6538,6 +6656,12 @@ struct PipelineCache::ProgramCache {
 	// erased, so pointers to them stay valid), shared by the draw-prep scanner's lookups.
 	std::shared_mutex                                              programs_mutex;
 	std::unordered_set<ProgramKey, ProgramKeyHash>                 unsupported;
+	// wolv-weave-b (2d): la cache principal (la que leen los workers del weave); la del hilo async-compute no.
+	bool weave_shared = false;
+	void NoteUnsupported(const ProgramKey& key) {
+		const WeaveProgram::MaybeHold weave_hold(weave_shared);
+		unsupported.insert(key);
+	}
 	std::unordered_set<uint64_t>                                   gave_up_fast;
 	std::unordered_map<uint64_t, uint32_t>                         gave_up_shaders;
 	std::unordered_set<uint64_t>                                   refusal_checked; // v438n: by shader key
@@ -8185,6 +8309,70 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 	if (DrawPrep::Enabled() && !tess_active && (!pixel_active || result.pixel)) {
 		DrawPrep::NoteGoodPair(DrawPrepVertexIdentity(vertex_regs),
 		                       pixel_active ? pixel_regs.ps_regs.data_addr : 0u);
+	}
+	return result;
+}
+
+// wolv-weave-b (2d): GetGraphicsPrograms para un worker del weave (dentro de un Weave::DrawScope): las mismas etapas,
+// cursores y reintento sin push data, con ProgramCache::GetNoCreate. Sin preparacion en paralelo (TakePrepared da lo
+// mismo que el recorrido), sin traduccion diferida (el worker no traduce) y sin DrawPrep::NoteGoodPair (heuristica del
+// escaner: la anota el hilo GPU al hacer sus draws). Si falta algo: {} y `lookup.miss` (la parcela se desconfia).
+PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsProgramsNoCreate(
+    const HW::VertexShaderInfo& vertex_regs, const HW::PixelShaderInfo& pixel_regs,
+    const HW::ShaderRegisters& sh, const HW::Context& context, const HW::UserConfig& user_config,
+    std::span<const Prospero::ColorComponentMapping, 8> target_export_mapping, bool pixel_active,
+    std::array<ShaderVertexInputInfo, 3>& vertex_info, ShaderPixelInputInfo& pixel_info,
+    WeaveProgram::Worker& worker, WeaveProgram::Lookup& lookup) {
+	std::array<ShaderParams, 3> vertex_params;
+	ShaderParams                pixel_params;
+	lookup.miss = WeaveProgram::Miss::None;
+	if (!DescribeGraphicsStages(vertex_regs, pixel_regs, sh, context, user_config,
+	                            target_export_mapping, pixel_active, vertex_info, pixel_info,
+	                            vertex_params, pixel_params)) {
+		return {}; // (el hilo GPU tambien da {}: el draw no tiene programas; miss None)
+	}
+	const bool tess_active = user_config.GetPrimType() == Prospero::PrimitiveType::kPatch;
+	const bool mesh_active = vertex_info[0].logical_stage == ShaderType::Mesh;
+	uint32_t   push_data_cursor =
+	    mesh_active ? ShaderRecompiler::IR::PushData::MeshDrawDwordCount : 0;
+	GraphicsPrograms result;
+	static const bool anchor_enabled = [] {
+		const char* value = std::getenv("KYTY_PUSH_ANCHOR");
+		return value == nullptr || value[0] != '0';
+	}();
+	const bool anchored = anchor_enabled && !tess_active;
+	if (pixel_active) {
+		uint32_t pixel_cursor = anchored ? ShaderRecompiler::IR::PushData::TopAnchor : push_data_cursor;
+		result.pixel = m_program_cache->GetNoCreate(pixel_params, pixel_info, pixel_cursor, worker, lookup);
+		if (lookup.miss != WeaveProgram::Miss::None) {
+			return {};
+		}
+		if (!anchored) {
+			push_data_cursor = pixel_cursor;
+		}
+	}
+	for (uint32_t i = 0; i < (tess_active ? 3u : 1u); i++) {
+		uint32_t cursor = push_data_cursor;
+		result.vertex[i] = m_program_cache->GetNoCreate(vertex_params[i], vertex_info[i], cursor, worker, lookup);
+		if (lookup.miss != WeaveProgram::Miss::None || !result.vertex[i]) {
+			return {};
+		}
+		if (anchored && result.pixel && pixel_info.stage.program != nullptr &&
+		    vertex_info[i].stage.program != nullptr) {
+			const auto& vs = vertex_info[i].stage.program->bindings;
+			const auto& ps = pixel_info.stage.program->bindings;
+			if (vs.UsesPushData() && ps.UsesPushData() &&
+			    vs.push_data_start_dword + vs.ShaderDataDwords() > ps.push_data_start_dword) {
+				cursor           = ShaderRecompiler::IR::PushData::NoPush;
+				result.vertex[i] = m_program_cache->GetNoCreate(vertex_params[i], vertex_info[i], cursor, worker, lookup);
+				if (lookup.miss != WeaveProgram::Miss::None || !result.vertex[i]) {
+					return {};
+				}
+			}
+		}
+		if (!anchored) {
+			push_data_cursor = cursor;
+		}
 	}
 	return result;
 }

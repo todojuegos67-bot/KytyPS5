@@ -1938,6 +1938,25 @@ bool TryReadGpuCleanBacking(uint64_t vaddr, void* data, uint64_t size) {
 	return !MaybeGpuDirtyForClean(vaddr, size) && TexOffloadCleanRead(vaddr, data, size);
 }
 
+// wolv-weave-b (2d): la lectura limpia de un worker del weave (no es el hilo GPU ni su delegado: no espera a nadie).
+// Lo mismo que pregunta el delegado (escrituras pendientes del DrawPipe, bytes escritos por la GPU, descargas en curso;
+// las tres con sus candados), sin anotar nada (sin BufSingle::NoteCpu) y sin tex-offload/buf-single (con cualquiera
+// de los dos encendido el worker no lee: 2i). Los bytes pueden quedar viejos mientras el juego o la GPU siguen: el
+// empalme (2h) los vuelve a leer en el hilo GPU por el camino exacto (WeaveProgramReadsStill) antes de aceptar.
+bool TryReadGpuCleanBackingWeave(uint64_t vaddr, void* data, uint64_t size) {
+	if (g_guest_address_space == nullptr || data == nullptr || OffloadAnyEnabled()) {
+		return false;
+	}
+	if (g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size)) {
+		auto& buffers = GetGpuResources().GetBufferCache();
+		if (Graphics::DrawPipe::PendingWriteOverlaps(vaddr, size) || buffers.HasGpuDirtyBytesShared(vaddr, size) ||
+		    buffers.HasPendingDownload(vaddr, size)) {
+			return false;
+		}
+	}
+	return g_guest_address_space->TryReadBacking(vaddr, data, size);
+}
+
 bool TryReadCleanFaultingBytes(uint64_t fault_vaddr, uint64_t vaddr, void* data, uint64_t size) {
 	return g_gpu_resources != nullptr &&
 	       g_gpu_resources->CanServeCleanRead(fault_vaddr, vaddr, size) &&

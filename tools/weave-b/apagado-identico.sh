@@ -112,6 +112,24 @@ check '\bIsRegionModifiedNoCreate\(' "$WEAVE|$BCX|^src/graphics/host_gpu/memoryT
   [ "$(grep -c -E '^\s+const Weave::Hold hold;$' src/graphics/host_gpu/renderer/cache/bufferCache.cpp)" = 2 ] && \
   grep -q 'const Weave::Hold weave_hold_; // wolv-weave-b (2c)' src/graphics/host_gpu/renderer/cache/bufferCache.cpp && \
   echo "ok  altas/bajas de buferes y ChangeRegister: las de la base dentro de Weave::Hold (no-op sin weave)" || { echo "alta/baja de buferes fuera de WeaveSlotInsert/Erase"; fail=1; }
+# Pieza (2d): GetNoCreate/GetGraphicsProgramsNoCreate/WeaveProgramReadsStill solo las llama el weave; las escrituras de
+# lo que el worker lee (try_emplace de programas, unsupported, permutations, plan_reads_noted) son las de la base dentro
+# de un WeaveProgram::MaybeHold (Weave::Hold solo en la cache principal; Hold sin Weave::Active() no hace nada).
+PRX='^src/graphics/host_gpu/renderer/pipeline/(pipelineCache\.(h|cpp)|weaveProgramLookup\.h):'
+check '\bGetGraphicsProgramsNoCreate\(' "$WEAVE|$PRX"
+check '\bWeaveProgramReadsStill\(' "$WEAVE|$PRX"
+check '\bGetNoCreate\(' "$WEAVE|$PRX"
+PC=src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+[ "$(grep -c 'unsupported.insert(' $PC)" = 1 ] && [ "$(grep -c 'NoteUnsupported(lookup_key);' $PC)" = 6 ] && \
+  [ "$(grep -B1 'std::unique_lock programs_lock(programs_mutex);' $PC | grep -c 'MaybeHold weave_hold(weave_shared)')" = 2 ] && \
+  [ "$(grep -B1 'source.permutations.push_back({' $PC | grep -c 'MaybeHold weave_hold(weave_shared)')" = 1 ] && \
+  [ "$(grep -B1 'plan_reads_noted = true;' $PC | grep -c 'MaybeHold weave_hold(weave_shared)')" = 2 ] && \
+  grep -q 'weave_shared = shared == nullptr;' $PC && \
+  echo "ok  programas: altas, no soportados, permutaciones y notas de la base dentro de MaybeHold (no-op sin weave)" || { echo "escritura de programas fuera de MaybeHold"; fail=1; }
+check '\bTryReadGpuCleanBackingWeave\(' "$WEAVE|$PRX|^src/kernel/memory\.(h|cpp):"
+grep -q -A2 'std::unique_lock weave_lock(m_dirty_ranges_mutex, std::defer_lock);' src/graphics/host_gpu/renderer/cache/bufferCache.cpp && \
+  grep -A1 'std::unique_lock weave_lock(m_dirty_ranges_mutex, std::defer_lock);' src/graphics/host_gpu/renderer/cache/bufferCache.cpp | grep -q 'if (Weave::Active()) \[\[unlikely\]\] {' && \
+  echo "ok  RefineWithWriteBitmap: candado de rangos solo con Weave::Active()" || { echo "candado de RefineWithWriteBitmap sin puerta"; fail=1; }
 # Protect con 4 argumentos (proteccion anterior): solo write-guard.h
 hits=$(git grep --untracked -n -E 'VirtualMemory::Protect\([^;]*,[^;]*,[^;]*,' -- 'src/*.cpp' 'src/*.h' 'src/*.inc' | grep -v -E "$WEAVE")
 [ -n "$hits" ] && { echo "ALCANZABLE SIN WEAVE: Protect(old)"; echo "$hits"; fail=1; } || echo "ok  Protect(..., old_mode): solo en el weave"
