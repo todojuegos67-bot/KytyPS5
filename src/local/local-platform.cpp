@@ -1358,6 +1358,15 @@ void AvoidCpuList(const char* avoid_cpus) {
 void MakeBackgroundThread(const char* avoid_cpus) {
 	(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 	AvoidCpuList(avoid_cpus);
+	// (picos2 / x3d) Traído de todojuegos67-bot/kytyps5 (GPL-2): with KYTY_GAME_CPUS (the port sets it only on a CPU with an
+	// asymmetric L3: the V-Cache CCD) the background workers (pipelines, shaders) keep off the game's CPUs, on the other
+	// CCD. KYTY_PICOS2_FUERA=0: as before. Unset (every other CPU): nothing.
+	const char* game = std::getenv("KYTY_GAME_CPUS");
+	const char* off  = std::getenv("KYTY_PICOS2_FUERA");
+	if (game != nullptr && *game != '\0' && (off == nullptr || off[0] != '0')) {
+		const uint64_t keep = CurrentThreadAffinity() & ~CpuListMask(game);
+		if (keep != 0) (void)SetThreadAffinityMask(GetCurrentThread(), static_cast<DWORD_PTR>(keep));
+	}
 }
 
 void MakeCriticalThread() {

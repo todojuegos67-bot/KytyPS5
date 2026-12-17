@@ -24,6 +24,7 @@
 #include "loader/runtimeLinker.h"
 #include "loader/systemContent.h"
 #include "loader/timer.h"
+#include "local/local-platform.h"
 
 #include <cstdlib>
 #include <filesystem>
@@ -197,6 +198,14 @@ void Run(const RunOptions& options) {
 	ClearDebugTextureFolder();
 
 	PrintSystemInfo();
+	// (ds-pc-port47 / x3d) Traído de todojuegos67-bot/kytyps5 (GPL-2): KYTY_GAME_CPUS (the port sets it only on a CPU with an
+	// asymmetric L3: the V-Cache CCD) as the process's default CPU sets, before the game's threads start: the game's
+	// threads run there; threads placed by their own mask (render, background workers) keep it. Unset: nothing.
+	if (const char* game_cpus = std::getenv("KYTY_GAME_CPUS"); game_cpus != nullptr && *game_cpus != '\0') {
+		const bool ok = LocalPlatform::SetProcessDefaultCpuList(game_cpus);
+		std::printf("[x3d] CPU sets: hilos del juego en KYTY_GAME_CPUS=%s%s\n", game_cpus, ok ? "" : " (fallo: todas las CPU)");
+		std::fflush(stdout);
+	}
 
 	int ok = atexit(KytyClose);
 	EXIT_NOT_IMPLEMENTED(ok != 0);
