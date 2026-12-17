@@ -51,6 +51,10 @@
 #include <xxhash.h>
 #include "speculation-state.h"
 #include "parpadeos.h"
+#include "iconos-botones.h" // Traido de todojuegos67-bot/kytyps5 (GPL-2): (iconos-teclado) cambio de iconos en caliente
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#include <windows.h>
+#endif
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 
 [[gnu::used]] volatile std::atomic<uint32_t> kyty_local_write_window_handoff_mode {1};
@@ -961,6 +965,21 @@ void TextureCache::ForgetMetaSlot(uint32_t slot) {
 	m_meta_by_slot.erase(found);
 }
 
+// Traido de todojuegos67-bot/kytyps5 (GPL-2). (iconos-teclado) A 128 KiB image at a 64 KiB boundary, with the port's
+// button icons in Automatico: its first bytes say whether it is one of them (local/iconos-botones.h: the hot swap
+// rewrites it there). Only a committed, readable page is read (never a fault from here).
+static void NoteButtonIcon(uint64_t address, uint64_t size) {
+	if (size != 0x20000u || (address & 0xffffu) != 0 || !ButtonIcons::g_active.load(std::memory_order_relaxed)) return;
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	MEMORY_BASIC_INFORMATION mbi {};
+	if (VirtualQuery(reinterpret_cast<const void*>(address), &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT ||
+	    (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY)) == 0 ||
+	    (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0)
+		return;
+	ButtonIcons::NoteImage(address, size);
+#endif
+}
+
 void TextureCache::RegisterImage(ImageId id) {
 	auto& image = m_slot_images[id];
 	if (image.registered || image.info.data.Empty()) {
@@ -986,6 +1005,7 @@ void TextureCache::RegisterImage(ImageId id) {
 		m_start_log.emplace_back(epoch, image.info.data.address);
 		m_start_epoch.store(epoch, std::memory_order_release);
 	}
+	NoteButtonIcon(image.info.data.address, image.info.data.size); // (iconos-teclado) Traido de todojuegos67-bot/kytyps5 (GPL-2)
 	image.registered = true;
 	++image.registrations;
 	(void)HoistWatch::NoteRegistration(image.info.data.address, image.info.data.size); // (the batch's hoist check: marks it touched)
