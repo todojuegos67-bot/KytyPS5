@@ -452,11 +452,6 @@ bool LoadSettings(const std::string& path, Settings* s) {
 	str("antilag_modo", s->antilag_mode);
 	str("antilag_dlssg", s->antilag_dlssg);
 	str("reflex", s->reflex);
-	// (todo-encendido 17/12) Un settings.ini de antes (sin efectos_v2=1) se pasa una vez a "todo lo nuevo encendido".
-	if (v.find("efectos_v2") == v.end()) {
-		s->reflex = "on";
-		s->ambient_occlusion = s->ssr = s->rt_ssgi = s->godrays = s->motes = "1";
-	}
 	if (s->reflex != "on" && s->reflex != "boost") s->reflex = "off";
 	boo("simular_ram_16gb", s->simulate_ram16);
 	s->simulate_ram16 = false; // (11-12) option removed: always off
@@ -712,8 +707,7 @@ std::string SettingsText(const Settings& s) {
 	  << "; Con la frame generation de NVIDIA: reflex (recomendado), normal o ultra (el nuestro, con Reflex apagado)\n"
 	  << "antilag_dlssg=" << s.antilag_dlssg << "\n"
 	  << "; NVIDIA sin DLSS-G ni DLSS: Reflex propio off, on o boost (con DLSS / DLSS-G manda el de NVIDIA)\n"
-	  << "reflex=" << s.reflex << "\n"
-	  << "efectos_v2=1\n\n" // (todo-encendido 17/12) ya pasado a "todo lo nuevo encendido": se respeta lo que elija el jugador
+	  << "reflex=" << s.reflex << "\n\n"
 	  << "[Gráficos]\n"
 	  << "; Modos Souls: ninguno; low (PC low profile: 900p con FSR, todo en bajo, 30 reales x2 AMD); ligero (gráficas de 8 GB: 30 reales x2 AMD, ligero + 40 reales x2 AMD, para monitores de más de 60 Hz, FSR Calidad, texturas y sombras medio);\n"
 	  << "; equilibrado (45 reales x2 AMD, texturas, distancia y sombras alto); ultra (RTX 5060-5070 Ti, RX 9070);\n"
@@ -2034,11 +2028,6 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// (11-13) Texture offload and GPU-only offload off on every PC: on 20 GiB or less they turned on by themselves,
 	// dropped textures' guest bytes from RAM while playing and gave black textures.
 	env.Default("KYTY_TEXTURE_OFFLOAD", "0");
-	// (todo-encendido 17/12, el usuario: "todo lo nuevo" encendido) vigia de RAM, mallas nativas y camara instantanea (esta
-	// solo con KYTY_KBM=1 y sin frame generation). KYTY_*=0 a mano los apaga.
-	env.Default("KYTY_MEM_NATIVA", "1");
-	env.Default("KYTY_MALLAS_NATIVAS", "1");
-	env.Default("KYTY_KBM_WARP", "1");
 	env.Default("KYTY_GPU_ONLY_OFFLOAD", "0");
 	// (11-13) PCs of 20 GB or less: the image upload ring (host-visible memory the driver charges to commit) 128 MiB
 	// instead of 256, set at creation; per-frame uploads are 6-30 MB. Nothing moved at runtime.
@@ -2558,9 +2547,8 @@ bool FixedFg(const Settings& s) {
 void RtAllOff(Settings* s) {
 	s->rt_reflections = s->rt_sun = s->rt_fog = s->rt_particles = s->rt_metal = s->rt_ao = false;
 	// (10-28) and the screen-space set / new passes (rt_experimental itself stays as chosen)
-	s->rt_ss_refl = s->rt_shadows = s->ao = s->torch = s->rt_lamps = "0";
-	// (todo-encendido 17/12, el usuario: "todo lo nuevo" encendido por defecto) SSR, SSGI, luz volumetrica y motas en 1
-	s->ssr = s->rt_ssgi = s->godrays = s->motes = "1";
+	s->ssr = "0"; // (fork-weave-efectos)
+	s->rt_ss_refl = s->rt_ssgi = s->rt_shadows = s->ao = s->torch = s->godrays = s->rt_lamps = s->motes = "0";
 	s->path_tracing = "0"; // (pt1)
 	s->refl_stable = s->shadow_rtx = s->ao_rtx = "0"; // (rtx1)
 	s->lens_flare = false;
@@ -2916,7 +2904,7 @@ void ApplyPreset(Settings* s, const std::string& preset) {
 	};
 	const auto post_on = [&]() { s->motion_blur = false, s->dof = s->vignette = s->bloom = s->eye_adapt = true; };
 	s->rt_light          = "0"; // (10-26) gone
-	s->ambient_occlusion = "1"; // (todo-encendido 17/12) GTAO normal en todos los modos
+	s->ambient_occlusion = "0";
 	s->game_settings = "gs_spot=1"; // (11-28) en todos los modos: ajustes del juego predeterminados, sombras de antorchas No
 	if (preset == "ligero" || preset == "ligero-plus") {
 		// Set-PresetLight; FSR Calidad recommended (10-25); sharpness 75 %.
@@ -3297,7 +3285,7 @@ std::vector<std::string> Optimize(const PcInfo& pc, Settings* s) {
 	// Ray tracing: what still fits, in this order: reflections, Luz volumetrica, Antorchas.
 	RtAllOff(s);
 	s->rt_lamps = "0";
-	s->godrays  = "1"; // (todo-encendido 17/12)
+	s->godrays  = "0";
 	// (10-28, the emulator launcher's rule) The Configurador's tiers leave every RT effect at No: the user turns them on by hand.
 	(void)rtk;
 	// (i18n) The lines in the menu language: each template translated whole (I18n::T), then filled in.
