@@ -191,7 +191,7 @@ struct Settings {
 	bool        antilag = false;     // (before 10-27) KYTY_ANTILAG: now antilag_mode
 	std::string antilag_mode = "auto"; // AMD frame generation: auto (amd2 on AMD, normal else), amd2, normal, ultra, no
 	std::string antilag_dlssg = "reflex"; // NVIDIA frame generation: reflex, normal, ultra (ours, Reflex off)
-	std::string reflex = "off"; // (Traído de kytyps5, GPL-2) NVIDIA without DLSS-G: off, on, boost (KYTY_REFLEX, ours)
+	std::string reflex = "on"; // (Traído de kytyps5, GPL-2) NVIDIA without DLSS-G: off, on, boost (KYTY_REFLEX, ours)
 	// [Graficos] (10-23, the launcher's "Calidad grafica" and "Modos Souls")
 	std::string souls_mode = "ninguno"; // ninguno, ligero (30 x2 AMD), equilibrado (45 x2 AMD), ultra, extremo, low (PC low profile)
 	bool        gpu8 = false;        // Optimizacion tarjetas 8 GB (the menu sets the light preset)
@@ -205,15 +205,15 @@ struct Settings {
 	std::string object_fade = "alto";
 	std::string aa_sharp = "normal"; // ultra, alto, normal (the game's), bajo, no
 	std::string rt_light = "0";      // (10-26: removed from the launcher) KYTY_SSGI, never passed now
-	std::string ambient_occlusion = "0"; // (10-26: GTAO removed) never passed now
+	std::string ambient_occlusion = "1"; // (10-26: GTAO removed) never passed now
 	// (10-27) Ray tracing (hardware): the launcher's six No / Si rows ($hwTbl). Every Souls mode turns them off.
 	// (10-27b, the s25 launcher) Only Reflejos, Sombras sol and Luces antorcha/lamparas (rt_particles) are offered and passed;
 	// rt_fog / rt_metal / rt_ao stay in settings.ini but are never passed.
 	bool        rt_reflections = false, rt_sun = false, rt_fog = false, rt_particles = false, rt_metal = false, rt_ao = false;
 	// (10-28) Antorchas (the launcher's hwlamp4): 0 No, 1 Bajo, 2 Medio, 3 Alto (KYTY_HWRT_LIGHTS level, with the RT particles).
 	std::string rt_lamps = "";       // empty: from rt_particles (an older settings.ini: Si = 2)
-	std::string motes = "0";         // (motes-1031) particulas_volumetricas: 0 No, 1 Sutil, 2 Media, 3 Densa (KYTY_MOTES)
-	std::string godrays = "0";       // Luz volumetrica: 0 No, 1 Bajo, 2 Medio, 3 Alto, 4 Ultra (rtx1) (KYTY_GODRAYS + the hidden RT sun pass)
+	std::string motes = "1";         // (motes-1031) particulas_volumetricas: 0 No, 1 Sutil, 2 Media, 3 Densa (KYTY_MOTES)
+	std::string godrays = "1";       // Luz volumetrica: 0 No, 1 Bajo, 2 Medio, 3 Alto, 4 Ultra (rtx1) (KYTY_GODRAYS + the hidden RT sun pass)
 	// (rtx1) Three options of 4 levels each (0 = exactly as before), ds-settings.cpp BuildLaunch "(rtx1)":
 	std::string refl_stable = "0";   // reflejos_estables: the floor's reflection without the moving "wave" (rtrefl1, the game's SSR off, Reflejos RT presence)
 	std::string shadow_rtx = "0";    // sombras_mejoradas: torch / candle shadows, contact shadows and sun cascades (no filter: Bordes sombras)
@@ -226,8 +226,8 @@ struct Settings {
 	std::string rt_ss_refl = "0";    // reflejos_rt: Reflejos RT 0-6 (KYTY_RT_REFLECTIONS; 4-5: more presence; 6 Hibrido)
 	std::string rt_refl_sharp = "0"; // (refl-sharp-1031) nitidez_reflejos_rt: 0 Normal, 1 Alta, 2 Maxima (KYTY_RT_REFLECTIONS_SHARP)
 	std::string rt_refl_waves = "0"; // (refl-sharp-1031) ondas_agua_reflejos: 0 Como ahora, 1 Suaves, 2 Espejo (KYTY_RT_REFLECTIONS_WATER_WAVES)
-	std::string rt_ssgi = "0";       // luz_rt_pantalla: Luz RT (SSGI) 0 No, 1 Media, 2 Alta, 3 Ultra, 4 Extremo (KYTY_SSGI)
-	std::string ssr = "0";           // (fork-weave-efectos) reflejos_pantalla: Reflejos en pantalla 0 No, 1 Bajo, 2 Medio, 3 Alto (KYTY_SSR)
+	std::string rt_ssgi = "1";       // luz_rt_pantalla: Luz RT (SSGI) 0 No, 1 Media, 2 Alta, 3 Ultra, 4 Extremo (KYTY_SSGI)
+	std::string ssr = "1";           // (fork-weave-efectos) reflejos_pantalla: Reflejos en pantalla 0 No, 1 Bajo, 2 Medio, 3 Alto (KYTY_SSR)
 	std::string rt_shadows = "0";    // sombras_rt: Sombras RT de pantalla 0-3 (KYTY_RT_SHADOWS, strength 0.35 / 0.5 / 0.7)
 	std::string ao = "0";            // oclusion_ao: Path tracing 0-3 (KYTY_AO + KYTY_AO_HW, ds-ptao-1029); default No
 	std::string smoke = "1";         // humo_particulas: Humo y particulas 0 No, 1 Suave (KYTY_SMOKE, ds-particles-1029; ds-pc-port10: no Antorchas level); default Suave
