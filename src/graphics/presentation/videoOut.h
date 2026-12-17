@@ -72,7 +72,6 @@ void NotePlayerActivity() noexcept;
 [[nodiscard]] bool OpeningCinematicSeen() noexcept; // (17/12) voidwalk o scn020000 vistos (intro)
 [[nodiscard]] bool CutsceneHeld() noexcept;
 [[nodiscard]] bool CutsceneFgOff() noexcept;
-[[nodiscard]] bool GameMenuFgOff() noexcept; // (17/12) menu del juego abierto (UIManager::HasOpenMenus): sin FG
 [[nodiscard]] bool PlayerInputSeen() noexcept; // the first world loaded
 [[nodiscard]] bool FlipWhenReady() noexcept;   // KYTY_FLIP_WHEN_READY=1 (the fork's KYTY_VRR flips)
 

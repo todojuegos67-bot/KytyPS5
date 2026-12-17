@@ -642,7 +642,6 @@ int SetDynamicFlipFps(int fps); // videoOut.cpp (its header brings the kernel's 
 bool MoviePlaying() noexcept;    // (fg-nuestra) videoOut.cpp
 bool CutsceneFgOff() noexcept;   // (fg-nuestra) videoOut.cpp
 bool PlayerInputSeen() noexcept; // (fg-nuestra) videoOut.cpp
-bool GameMenuFgOff() noexcept;   // (17/12) videoOut.cpp
 } // namespace Libs::VideoOut
 namespace Libs::Graphics::FrameGen {
 // (fg-nuestra 17/12, GPL-2: la FG de nuestro port, origin/kyty-base-multihilo src/local/fsr3-fg.cpp y frame-gen.cpp)
@@ -2316,8 +2315,7 @@ void BeforePresent(const FrameInputs* inputs, vk::Extent2D backbuffer, vk::Rect2
 	const sl::ViewportHandle viewport {0};
 	// (fg-nuestra, frame-gen.cpp de nuestro port) Videos y antes del primer boton: DLSS-G presenta el fotograma tal cual.
 	const bool usable = inputs != nullptr && inputs->valid &&
-	                    (!FgNuestra() || (!Libs::VideoOut::MoviePlaying() && Libs::VideoOut::PlayerInputSeen())) &&
-	                    !Libs::VideoOut::GameMenuFgOff(); // (17/12) DLSS-G igual: sin FG con un menu abierto
+	                    (!FgNuestra() || (!Libs::VideoOut::MoviePlaying() && Libs::VideoOut::PlayerInputSeen()));
 	g_run_with    = usable ? g_run_with + 1 : 0;
 	g_run_without = usable ? 0 : g_run_without + 1;
 	// (Traído de todojuegos67-bot/kytyps5, reescalado-vivo 3) off while the player turned it off in the game's menu
@@ -4366,8 +4364,7 @@ void RecordPrepare(GraphicContext& graphics, vk::CommandBuffer command, const Fr
 	// (fg-nuestra, fsr3-fg.cpp BeforePresent) sin FG en videos, cinematicas sin FG y antes del primer boton.
 	const bool usable = inputs != nullptr && inputs->valid &&
 	                    (!nuestra || (!Libs::VideoOut::MoviePlaying() && !Libs::VideoOut::CutsceneFgOff() &&
-	                                  Libs::VideoOut::PlayerInputSeen())) &&
-	                    !Libs::VideoOut::GameMenuFgOff(); // (17/12) sin FG con un menu del juego abierto (estelas)
+	                                  Libs::VideoOut::PlayerInputSeen()));
 	s.run_with        = usable ? s.run_with + 1 : 0;
 	s.run_without     = usable ? 0 : s.run_without + 1;
 	static const uint32_t on_after = [] {

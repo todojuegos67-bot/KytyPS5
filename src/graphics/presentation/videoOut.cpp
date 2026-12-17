@@ -783,34 +783,6 @@ bool CutsceneHeld() noexcept {
 }
 // (cutfg) KYTY_CUTSCENE_FG (default 1): frame generation also through in-engine cutscenes (their real frames held to 60
 // by SceneFreeFloor); 0: off there (frame-gen / FSR 3 ask CutsceneFgOff).
-// (17/12, el usuario: estelas en el menu de viajar con archipiedras con la FG de AMD) Con un menu del juego abierto
-// (UIManager::HasOpenMenus: singleton eboot+0x329b050, byte +0x848 == 1, el mismo que [kbm-menu]) la FG no genera: el menu
-// no va en el lienzo del HUD y la FG lo mezclaba entre fotogramas (texto doble). Leido como mucho cada 100 ms, solo
-// lectura de memoria del juego. KYTY_MENU_FG=1: como antes.
-bool GameMenuFgOff() noexcept {
-	static const bool on = [] {
-		const char* value = std::getenv("KYTY_MENU_FG");
-		return value == nullptr || std::strcmp(value, "1") != 0;
-	}();
-	if (!on) return false;
-	static std::atomic<int64_t> next {0};
-	static std::atomic<bool>    open {false};
-	const int64_t now = std::chrono::steady_clock::now().time_since_epoch().count();
-	if (now < next.load(std::memory_order_relaxed)) return open.load(std::memory_order_relaxed);
-	next.store(now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::milliseconds(100)).count(),
-	           std::memory_order_relaxed);
-	constexpr uint64_t ptr = 0x900000000ull + 0x329b050ull;
-	uint64_t           mgr = 0;
-	uint8_t            o   = 0;
-	const bool m = LibKernel::Memory::NativeGuardedRead(&mgr, reinterpret_cast<const void*>(ptr), 8) && mgr >= 0x10000 && (mgr & 7) == 0 &&
-	               LibKernel::Memory::NativeGuardedRead(&o, reinterpret_cast<const void*>(mgr + 0x848), 1) && o == 1;
-	if (m != open.exchange(m, std::memory_order_relaxed)) {
-		std::printf("[menu-fg] menu del juego %s: frame generation %s\n", m ? "abierto" : "cerrado", m ? "en pausa" : "de nuevo");
-		std::fflush(stdout);
-	}
-	return m;
-}
-
 bool CutsceneFgOff() noexcept {
 	static const bool on = [] {
 		const char* value = std::getenv("KYTY_CUTSCENE_FG");
