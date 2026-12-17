@@ -209,6 +209,9 @@ bool DlssLiveRenderSize(double ratio, uint32_t* width, uint32_t* height, uint32_
 [[nodiscard]] bool SceneNoted();
 // The guest flips taken so far (TakeScene).
 [[nodiscard]] uint64_t GuestFlips();
+// AMD frame generation (FSR's swapchain): the generated frames FFX presented so far on its own thread (its present count
+// beyond ours); 0 without it. ([fps] / [fps-juego] presentaciones count them.)
+[[nodiscard]] uint64_t GeneratedPresents();
 // Renderer thread (Kyty.Gpu), hud-anchor.h (MenuBars: the wide output with KYTY_PRESENT_ASPECT=fit): the guest frame drew
 // one of the game's menus (NoteMenu), and its interface went to the middle of the wide output at 16:9 (NoteCentred).
 // The guest flip takes them (Presenter::PrepareFrame): whether that frame's interface is in the middle, the part the

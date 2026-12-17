@@ -148,7 +148,7 @@ inline void StartMemoryThread() {
 }
 
 } // namespace Port::Metricas
-namespace Libs::Graphics::FrameGen { uint64_t GuestFlips(); uint64_t TakeGuestFlipMaxNs(); } // (frame-gen.cpp)
+namespace Libs::Graphics::FrameGen { uint64_t GuestFlips(); uint64_t TakeGuestFlipMaxNs(); uint64_t GeneratedPresents(); } // (frame-gen.cpp)
 namespace Port::Metricas {
 
 // Each presented frame (present thread): the [fps] line once a second.
@@ -172,6 +172,15 @@ inline void Presented() {
 	if (ms > 17.0) over17++;
 	if (ms > 25.0) over25++;
 	if (now - second >= std::chrono::seconds(1)) {
+		// (fork-weave-fgfix, 12-17) The presents count FFX's generated frames too (AMD frame generation presents them on
+		// its own thread, never through here): its swapchain's present count beyond ours (FrameGen::GeneratedPresents).
+		static uint64_t generated_before = Libs::Graphics::FrameGen::GeneratedPresents();
+		const uint64_t  generated_now    = Libs::Graphics::FrameGen::GeneratedPresents();
+		// (Its count against ours can step back a frame or two: only what it gains is added.)
+		if (generated_now > generated_before) {
+			frames += static_cast<uint32_t>(generated_now - generated_before);
+			generated_before = generated_now;
+		}
 		// (Traído de kytyps5) [fps-juego]: only the game's own flips (guest flips: swapchain.cpp takes each one, FrameGen::
 		// TakeScene), not repeated presents nor generated frames.
 		// (fork-weave-port, 12-17) [fps] counts the game's REAL frames too (the guest flips; the HUD / F8 reads its mean):

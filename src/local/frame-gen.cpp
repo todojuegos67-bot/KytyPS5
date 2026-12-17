@@ -587,6 +587,14 @@ FsrState g_fsr_state;
 constexpr uint32_t FsrTurnOnAfter = 10, FsrTurnOffAfter = 4;
 std::atomic<bool>  g_fsr_discontinuity {false};
 std::atomic<bool>  g_fsr_window_changing {false}; // (WindowChanging)
+// (fork-weave-fgfix, 12-17) The frames FFX generates and presents itself, on its own present thread: our present count
+// (one vkQueuePresentKHR of ours a real frame, Port::Metricas::Presented) never sees them. FsrGenerate counts FFX's
+// generation dispatches; FsrCountPresents (our present thread) reads its swapchain's own present count
+// (pOutGetLastPresentCountFFXAPI: every present to the real swapchain, generated and real).
+std::atomic<uint64_t> g_fsr_generated {0};      // FsrGenerate calls: generated frames FFX dispatched
+std::atomic<uint64_t> g_fsr_ffx_presents {0};   // presents FFX made to the real swapchain (all its swapchains)
+std::atomic<uint64_t> g_fsr_our_presents {0};   // our presents handed to FFX's swapchain
+std::atomic<uint64_t> g_fsr_count_last {0};     // its swapchain's count at our last present (0: a new swapchain)
 
 // (Traído de todojuegos67-bot/kytyps5, GPL-2: fsr3-fg.cpp's multi frame generation.) AMD x3 / x4 and dynamic: the patched
 // FidelityFX SDK 1.1.4 DLL (tools/local/fsr3-mfg, amd_fidelityfx_vk.dll next to the emulator) interpolates N - 1 frames
@@ -1353,6 +1361,7 @@ void ImageBarrier(vk::CommandBuffer command, vk::Image image, vk::ImageLayout fr
 #ifdef KYTY_FRAMEGEN_FSR
 // The swapchain calls this from its present (allowAsyncWorkloads off: on the game queue): the generated frame.
 ffxReturnCode_t FsrGenerate(ffxDispatchDescFrameGeneration* params, void* context) {
+	g_fsr_generated.fetch_add(1, std::memory_order_relaxed); // ([fg]: a generated frame dispatched)
 	if (std::exchange(g_fsr_state.reset, false)) params->reset = true;
 	if (g_fsr_state.hdr) {
 		params->backbufferTransferFunction = FFX_API_BACKBUFFER_TRANSFER_FUNCTION_PQ;
@@ -3362,6 +3371,7 @@ vk::Result CreateSwapchain(GraphicContext& graphics, const vk::SwapchainCreateIn
 	s.hdr       = info.imageColorSpace == vk::ColorSpaceKHR::eHdr10St2084EXT;
 	s.run_with  = 0;
 	s.run_without = 0;
+	g_fsr_count_last.store(0, std::memory_order_relaxed); // ([fg]: its present count starts again at 0)
 	*swapchain  = handle;
 	LOGF("frame generation: FSR swapchain %ux%u (%s)\n", s.display.width, s.display.height,
 	     FsrProvider(&s.swapchain_context).c_str());
@@ -3478,12 +3488,68 @@ static bool FsrSwapchainStale() {
 }
 #endif
 
+#ifdef KYTY_FRAMEGEN_FSR
+// (fork-weave-fgfix, 12-17) Our present thread, after each present handed to FFX's swapchain: FFX's own present count
+// taken in, and every 5 s the [fg] line: the generated frames FFX dispatched and those it really presented (its
+// presents minus ours). With x2 generating, ~1 generated presented a real frame; 0 means FFX showed none.
+static void FsrCountPresents() {
+	auto&    s     = g_fsr_state;
+	uint64_t count = 0;
+	if (s.functions.pOutGetLastPresentCountFFXAPI != nullptr && s.swapchain != nullptr)
+		count = s.functions.pOutGetLastPresentCountFFXAPI(static_cast<VkSwapchainKHR>(s.swapchain));
+	const uint64_t last = g_fsr_count_last.exchange(count, std::memory_order_relaxed);
+	g_fsr_ffx_presents.fetch_add(count >= last ? count - last : count, std::memory_order_relaxed);
+	g_fsr_our_presents.fetch_add(1, std::memory_order_relaxed);
+
+	using Clock = std::chrono::steady_clock;
+	static Clock::time_point start {};
+	static uint64_t          ours0 = 0, ffx0 = 0, gen0 = 0;
+	const auto               now   = Clock::now();
+	const uint64_t ours = g_fsr_our_presents.load(std::memory_order_relaxed);
+	const uint64_t ffx  = g_fsr_ffx_presents.load(std::memory_order_relaxed);
+	const uint64_t gen  = g_fsr_generated.load(std::memory_order_relaxed);
+	if (start == Clock::time_point {}) {
+		start = now, ours0 = ours, ffx0 = ffx, gen0 = gen;
+		return;
+	}
+	const double secs = std::chrono::duration<double>(now - start).count();
+	if (secs < 5.0) return;
+	const uint64_t d_ours = ours - ours0, d_ffx = ffx - ffx0, d_gen = gen - gen0;
+	const uint64_t shown_gen = d_ffx > d_ours ? d_ffx - d_ours : 0;
+	if (s.functions.pOutGetLastPresentCountFFXAPI == nullptr) {
+		std::printf("[fg] %.1f s: FSR %s; FFX genero %llu fotogramas (%.1f/s); presentados por FFX: sin contador en esta DLL\n",
+		            secs, s.mode_on ? "generando" : "sin generar", static_cast<unsigned long long>(d_gen), d_gen / secs);
+	} else {
+		std::printf("[fg] %.1f s: FSR %s; reales %llu (%.1f/s), generados por FFX %llu, generados presentados por FFX %llu "
+		            "(%.1f/s), en pantalla %llu (%.1f/s)%s\n",
+		            secs, s.mode_on ? "generando" : "sin generar", static_cast<unsigned long long>(d_ours), d_ours / secs,
+		            static_cast<unsigned long long>(d_gen), static_cast<unsigned long long>(shown_gen), shown_gen / secs,
+		            static_cast<unsigned long long>(d_ffx), d_ffx / secs,
+		            s.mode_on && shown_gen == 0 ? " | AVISO: FFX no presento ningun fotograma generado" : "");
+	}
+	std::fflush(stdout);
+	start = now, ours0 = ours, ffx0 = ffx, gen0 = gen;
+}
+#endif
+
+uint64_t GeneratedPresents() {
+#ifdef KYTY_FRAMEGEN_FSR
+	const uint64_t ours = g_fsr_our_presents.load(std::memory_order_relaxed);
+	const uint64_t ffx  = g_fsr_ffx_presents.load(std::memory_order_relaxed);
+	return ffx > ours ? ffx - ours : 0;
+#else
+	return 0;
+#endif
+}
+
 vk::Result QueuePresent(vk::Queue queue, const vk::PresentInfoKHR& present) {
 #ifdef KYTY_FRAMEGEN_FSR
 	if (FsrSwapchainStale()) return vk::Result::eErrorOutOfDateKHR;
 	FsrMfgOnPresent(g_fsr_state.mode_on); // (Traído de kytyps5: x3 / x4 / dynamic)
 	const VkPresentInfoKHR& info = present;
-	return static_cast<vk::Result>(g_fsr_state.functions.pOutQueuePresentKHR(static_cast<VkQueue>(queue), &info));
+	const auto result = static_cast<vk::Result>(g_fsr_state.functions.pOutQueuePresentKHR(static_cast<VkQueue>(queue), &info));
+	FsrCountPresents();
+	return result;
 #else
 	(void)queue, (void)present;
 	return vk::Result::eErrorInitializationFailed;
