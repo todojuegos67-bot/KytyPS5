@@ -55,6 +55,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <fmt/format.h>
 #include <memory>
@@ -1414,6 +1415,100 @@ void WindowContext::Run() {
 	}
 }
 
+// (Traído de todojuegos67-bot/kytyps5, GPL-2) KYTY_SCREEN_HEIGHT: the screen the player chose in the launcher (else
+// KYTY_OUTPUT_HEIGHT, the game's frame). The display mode of that height at the desktop's aspect (or 16:9), at the
+// desktop's refresh rate when the display has it at that size; false with none or the desktop already at that height.
+static int ScreenHeightWanted() {
+	for (const char* name: {"KYTY_SCREEN_HEIGHT", "KYTY_OUTPUT_HEIGHT"}) {
+		if (const char* v = std::getenv(name); v != nullptr && *v != '\0') {
+			const int h = std::atoi(v);
+			if (h >= 360 && h <= 4320) return h;
+		}
+	}
+	return 0;
+}
+static bool OutputDisplayMode(int display, SDL_DisplayMode& out) {
+	const auto      height = ScreenHeightWanted();
+	SDL_DisplayMode desktop {};
+	if (height == 0 || SDL_GetDesktopDisplayMode(display, &desktop) != 0 || desktop.h <= 0 || desktop.h == height) return false;
+	const double aspect = static_cast<double>(desktop.w) / desktop.h;
+	int          best   = -1;
+	for (int i = 0; i < SDL_GetNumDisplayModes(display); ++i) {
+		SDL_DisplayMode mode {};
+		if (SDL_GetDisplayMode(display, i, &mode) != 0 || mode.h != height) continue;
+		const double mode_aspect = static_cast<double>(mode.w) / mode.h;
+		const bool   same_shape  = std::fabs(mode_aspect / aspect - 1.0) < 0.02;
+		if (!same_shape && mode.w != height * 16 / 9) continue;
+		const int score = (same_shape ? 1 << 20 : 0) + (mode.refresh_rate == desktop.refresh_rate ? 1 << 19 : 0) +
+		                  std::min(mode.refresh_rate, 1 << 17) + (mode.format == desktop.format ? 1 << 18 : 0);
+		if (score > best) {
+			best = score;
+			out  = mode;
+		}
+	}
+	return best >= 0;
+}
+
+// (Traído de todojuegos67-bot/kytyps5, GPL-2) Full screen at the launcher's screen: a screen above the desktop's
+// (3840x2160 through NVIDIA DSR / AMD VSR on a 1440p desktop) is switched to (KYTY_OUTPUT_SWITCH_DISPLAY=0: never); below
+// it only with KYTY_OUTPUT_SWITCH_DISPLAY=1 (default: the desktop's resolution, the presenter scales). Else
+// KYTY_DISPLAY_MODE=WxH (F1 > Pantalla > Resolucion): full screen in that mode.
+static void FullscreenDisplayMode(WindowContext& context) {
+	if (!Config::FullscreenEnabled()) return;
+	const char* sw             = std::getenv("KYTY_OUTPUT_SWITCH_DISPLAY");
+	const bool  switch_display = sw != nullptr && sw[0] == '1';
+	const bool  never          = sw != nullptr && sw[0] == '0';
+	const int   display        = std::max(0, SDL_GetWindowDisplayIndex(context.window));
+	if (const int wanted_h = ScreenHeightWanted(); wanted_h != 0) {
+		SDL_DisplayMode mode {}, desktop {};
+		SDL_GetDesktopDisplayMode(display, &desktop);
+		const bool up = wanted_h > desktop.h && !never;
+		if ((switch_display || up) && OutputDisplayMode(display, mode)) {
+			SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0");
+			if (SDL_SetWindowDisplayMode(context.window, &mode) == 0 &&
+			    SDL_SetWindowFullscreen(context.window, static_cast<uint32_t>(SDL_WINDOW_FULLSCREEN)) == 0) {
+				context.graphic_ctx.screen_width  = static_cast<uint32_t>(mode.w);
+				context.graphic_ctx.screen_height = static_cast<uint32_t>(mode.h);
+				std::printf("Resolution: full screen at %dx%d, %d Hz (the display switched from the desktop's %dx%d for the "
+				            "screen chosen, %d)\n", mode.w, mode.h, mode.refresh_rate, desktop.w, desktop.h, wanted_h);
+			} else {
+				std::printf("Resolution: the display could not switch to %dx%d (%s): full screen at the desktop's %dx%d\n",
+				            mode.w, mode.h, SDL_GetError(), desktop.w, desktop.h);
+				SDL_SetWindowFullscreen(context.window, static_cast<uint32_t>(SDL_WINDOW_FULLSCREEN_DESKTOP));
+			}
+			std::fflush(stdout);
+			return;
+		}
+		std::printf("Resolution: screen %d: %s; full screen at the desktop's %dx%d (the presenter scales the game's frames)\n",
+		            wanted_h,
+		            desktop.h == wanted_h  ? "the desktop is at that height"
+		            : wanted_h < desktop.h ? "below the desktop (KYTY_OUTPUT_SWITCH_DISPLAY=1 switches)"
+		                                   : "the display offers no mode of that height (DSR/VSR off?)",
+		            desktop.w, desktop.h);
+		std::fflush(stdout);
+	}
+	if (const char* mode = std::getenv("KYTY_DISPLAY_MODE"); mode != nullptr) {
+		int w = 0, h = 0;
+		if (std::sscanf(mode, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) {
+			SDL_DisplayMode want {}, got {};
+			want.w = w;
+			want.h = h;
+			SDL_DisplayMode desktop {};
+			SDL_GetDesktopDisplayMode(display, &desktop);
+			if (desktop.w == w && desktop.h == h) return; // (the desktop's: nothing to switch)
+			if (SDL_GetClosestDisplayMode(display, &want, &got) != nullptr && SDL_SetWindowDisplayMode(context.window, &got) == 0 &&
+			    SDL_SetWindowFullscreen(context.window, static_cast<uint32_t>(SDL_WINDOW_FULLSCREEN)) == 0) {
+				context.graphic_ctx.screen_width  = static_cast<uint32_t>(got.w);
+				context.graphic_ctx.screen_height = static_cast<uint32_t>(got.h);
+				std::printf("Display: full screen at %dx%d %d Hz (asked %dx%d, KYTY_DISPLAY_MODE)\n", got.w, got.h, got.refresh_rate, w, h);
+			} else {
+				std::printf("Display: no %dx%d mode (%s): the desktop's\n", w, h, SDL_GetError());
+			}
+			std::fflush(stdout);
+		}
+	}
+}
+
 static void WindowCreate(WindowContext& context) {
 	EXIT_IF(context.window != nullptr);
 	EXIT_IF(context.graphic_ctx.screen_width == 0);
@@ -1535,6 +1630,7 @@ static void WindowCreate(WindowContext& context) {
 	if (context.window == nullptr) {
 		EXIT("%s\n", SDL_GetError());
 	}
+	FullscreenDisplayMode(context); // (KYTY_SCREEN_HEIGHT / KYTY_OUTPUT_SWITCH_DISPLAY / KYTY_DISPLAY_MODE)
 
 	// Resizable, so the title bar's maximize button is enabled: Windows greys it out for a
 	// fixed-size window. Only the presented image follows the window - the guest keeps rendering
