@@ -3,6 +3,7 @@
 // ids, CPU pinning), so the local headers stay free of <windows.h> and Linux-only APIs.
 
 #include <cstddef>
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -58,7 +59,10 @@ uint64_t CpuListMask(const char* list);
 uint64_t CurrentThreadAffinity();
 // Traído de todojuegos67-bot/kytyps5 (GPL-2): the PC port's simulated small PC (its RAM ballast): none in this fork.
 inline uint64_t RamBallastBytes() { return 0; }
-inline uint64_t SimulationBallast() { return 0; }
+// (vramfix) KYTY_SIMULATE_VRAM_MB: la VRAM que retiene la simulacion (vma.cpp). Antes 0 siempre: el overlay y la
+// linea [vram] (DXGI, todo el proceso) contaban el lastre como del juego (~13 GB con 8 GB simulados).
+inline std::atomic<uint64_t> g_simulation_ballast {0};
+inline uint64_t SimulationBallast() { return g_simulation_ballast.load(std::memory_order_relaxed); }
 bool     SetCurrentThreadAffinity(uint64_t mask);
 // The physical performance cores among the CPUs of `mask` the process may run on: SMT siblings count as one core, cores
 // of a lower efficiency class (E-cores) not at all (Windows: CPU set CoreIndex and EfficiencyClass; every core where all

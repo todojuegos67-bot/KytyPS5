@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <thread>
 
+#include "local/local-platform.h"
 #include "local/native-memory.h"
 
 #if defined(_WIN32)
@@ -126,8 +127,20 @@ inline void SampleMemory() {
 	if (const double pf = PageFilePercent(); pf >= 0.0)
 		std::printf("[ram-pagefile] archivo de paginacion en uso %.1f %% (si no sube con lecturas: son archivos proyectados, no falta de RAM); fallos de pagina del emulador desde el inicio %lu (blandos+duros)\n",
 		            pf, static_cast<unsigned long>(process.PageFaultCount));
-	if (uint64_t used = 0, budget = 0; VramMiB(&used, &budget))
-		std::printf("[vram] used %llu / budget %llu MiB\n", static_cast<unsigned long long>(used), static_cast<unsigned long long>(budget));
+	if (uint64_t used = 0, budget = 0; VramMiB(&used, &budget)) {
+		// (vramfix) DXGI cuenta todo el proceso, tambien el lastre de KYTY_SIMULATE_VRAM_MB (log 20261217-075424-956:
+		// 12996 usados = ~5200 reales + 7785 de lastre). Se descuenta aqui.
+		const uint64_t lastre = LocalPlatform::SimulationBallast() >> 20u;
+		const uint64_t real   = used - std::min(used, lastre);
+		std::printf("[vram] used %llu / budget %llu MiB\n", static_cast<unsigned long long>(real),
+		            static_cast<unsigned long long>(budget - std::min(budget, lastre)));
+		static unsigned n = 0;
+		if (n++ % 3 == 0) // cada 30 s
+			std::printf("[vram-desglose] proceso %llu MiB = real %llu + lastre de la simulacion %llu (no es del juego); "
+			            "reparto del real en la linea 'Video memory' (VMA = juego; plain y driver = FG/SR/swapchain/driver)\n",
+			            static_cast<unsigned long long>(used), static_cast<unsigned long long>(real),
+			            static_cast<unsigned long long>(lastre));
+	}
 	std::fflush(stdout);
 }
 #endif

@@ -136,6 +136,7 @@ bool GraphicContext::CreateAllocator() {
 			simulation_ballast_bytes += chunk;
 			left -= chunk;
 		}
+		LocalPlatform::g_simulation_ballast.store(simulation_ballast_bytes, std::memory_order_relaxed);
 		std::printf("Simulated video memory: %" PRIu64 " MiB of heap %u (%" PRIu64 " MiB) taken, priorities %s\n",
 		            simulation_ballast_bytes >> 20u, heap, size >> 20u, memory_priority_enabled ? "on" : "off");
 	}
@@ -213,6 +214,7 @@ void GraphicContext::DestroyAllocator() {
 	for (const auto memory: simulation_ballast) device.freeMemory(memory);
 	simulation_ballast.clear();
 	simulation_ballast_bytes = 0;
+	LocalPlatform::g_simulation_ballast.store(0, std::memory_order_relaxed);
 }
 
 void GraphicContext::LogMemoryBudget() const {
