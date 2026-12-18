@@ -161,6 +161,7 @@ struct WorkerOps {
 	uint32_t Draw(const uint32_t* p, uint64_t left, const char*& why) {
 		uint32_t taken = 0;
 		Libs::Graphics::WeaveNextDraw(); // (2f-b) su numero en las deudas
+		Libs::Graphics::WeaveTurn::NoteNextOp(); // (paso 3) y en las escrituras de bufer
 		{
 			const DrawScope scope(worker);
 			taken = RunHandler(cp, p, left, total, why);
@@ -168,6 +169,7 @@ struct WorkerOps {
 		// (Un sitio de estado saltado por el draw: Weave::KeepsOut. El primero cuenta; se limpia siempre.)
 		const char* distrust = TakeDistrust();
 		if (why == nullptr) why = distrust;
+		if (why != nullptr && result.buffer_uses != nullptr) result.buffer_uses->writes.DropOp(); // (paso 3)
 		return why != nullptr ? 0 : taken;
 	}
 	void Made(const uint32_t* p, uint32_t dwords) {
@@ -251,6 +253,7 @@ void Make(uint32_t worker, Parcel& parcel) {
 	// antes de cualquier busqueda: un registro posterior se ve).
 	if (result.buffer_uses == nullptr) result.buffer_uses = std::make_shared<Libs::Graphics::WeaveBufferUses>();
 	result.buffer_uses->list.clear();
+	result.buffer_uses->writes.Clear(); // (paso 3)
 	result.buffer_epoch = t.renderer->GetBufferCache().RegistrationEpoch();
 	result.image_epoch  = t.renderer->GetTextureCache().ResolutionEpoch();
 
@@ -288,6 +291,7 @@ void Make(uint32_t worker, Parcel& parcel) {
 		result.reads.reset();
 		(void)TakeDistrust();
 		result.buffer_uses->list.clear();
+		result.buffer_uses->writes.Clear(); // (paso 3)
 		result.buffer_epoch = t.renderer->GetBufferCache().RegistrationEpoch();
 		result.image_epoch  = t.renderer->GetTextureCache().ResolutionEpoch();
 		slab.heap->WeaveSlabReset();
@@ -351,7 +355,10 @@ void Release(Parcel& parcel) {
 		parcel.result->reads.reset();
 		parcel.result->made.clear();
 		if (parcel.result->debts != nullptr) parcel.result->debts->Clear();
-		if (parcel.result->buffer_uses != nullptr) parcel.result->buffer_uses->list.clear();
+		if (parcel.result->buffer_uses != nullptr) {
+			parcel.result->buffer_uses->list.clear();
+			parcel.result->buffer_uses->writes.Clear(); // (paso 3)
+		}
 		GiveSlab(*parcel.result); // (2f-b) con el tick del envio que la uso (0: no se empalmo)
 	}
 	parcel.commands.reset();

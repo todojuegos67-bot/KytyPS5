@@ -6190,6 +6190,25 @@ void BufferCache::WeavePayBufferDebt(BufferId id, uint64_t vaddr, uint64_t size)
 }
 // ---- fin (18-12c)
 
+// ---- wolv-weave-c (paso 3) solo weave
+// La cola de ObtainBufferWritten, en el hilo GPU al empalmar, en orden: la parte escrita como escrita, MarkGpuWritten y
+// NoteShaderBufferWrite (el enlace entero ya lo sincronizo su deuda de subida, si la habia).
+void BufferCache::WeavePayBufferWrite(BufferId id, uint64_t vaddr, uint64_t written_vaddr, uint64_t written_size) {
+	auto* buffer = m_slot_buffers.try_get(id);
+	EXIT_IF(Weave::OffGpuThread() || buffer == nullptr || buffer->is_deleted);
+	if (written_size == 0) return;
+	{
+		std::lock_guard write_lock(m_gpu_write_state_mutex);
+		(void)SynchronizeBuffer(*buffer, written_vaddr, written_size, true, false);
+		MarkGpuWritten(written_vaddr, written_size);
+	}
+	if (BufferWriteRefreshesImages()) {
+		m_texture_cache.NoteShaderBufferWrite(vaddr);
+		if (written_vaddr != vaddr) m_texture_cache.NoteShaderBufferWrite(written_vaddr);
+	}
+}
+// ---- fin (paso 3)
+
 // ---- wolv-weave-b (2h) solo weave
 void BufferCache::WeaveCommitUse(BufferId id) {
 	if (auto* buffer = m_slot_buffers.try_get(id); buffer != nullptr && !buffer->is_deleted) {
@@ -6203,7 +6222,26 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferWritten(uint64_t vaddr, ui
                                                               uint64_t written_vaddr,
                                                               uint64_t written_size, BufferId id) {
 	// wolv-weave-b (2f): a GPU write is the GPU thread's, in order (MarkGpuWritten): a weave worker's draw is cut.
-	if (Weave::OffGpuThread()) [[unlikely]] Weave::Refuse(WeaveBufferMissName(WeaveBufferMiss::Written));
+	// wolv-weave-c (paso 3): salvo en una op que lo permite (Weave::BufferWrites::Allow, dispatches limpios del paso 5):
+	// la misma busqueda sin crear que una lectura y la escritura apuntada como deuda en orden (WeavePayBufferWrite).
+	if (Weave::OffGpuThread()) [[unlikely]] {
+		if (!Weave::BufferWrites::Allowed() || !GuestRange {vaddr, size}.Valid() ||
+		    written_vaddr < vaddr || written_size > size || written_vaddr - vaddr > size - written_size)
+			Weave::Refuse(WeaveBufferMissName(WeaveBufferMiss::Written));
+		WeaveBufferMiss miss = WeaveBufferMiss::None;
+		BufferId        found_id {};
+		bool            debt  = false;
+		const auto      found = ObtainBufferNoCreate(vaddr, size, false, false, id, miss, &found_id, &debt);
+		if (miss != WeaveBufferMiss::None) Weave::Refuse(WeaveBufferMissName(miss));
+		if (debt) {
+			WeaveTurn::NoteDebt(false);
+		}
+		WeaveTurn::NoteBufferUse({.id = found_id, .vaddr = vaddr, .size = size, .offset = found.second,
+		                          .buffer = found.first, .lookup_only = false, .streamed = false, .debt = debt});
+		WeaveTurn::NoteBufferWrite(static_cast<uint64_t>(found_id.index) | (uint64_t {found_id.generation} << 32u), vaddr,
+		                           size, written_vaddr, written_size);
+		return found;
+	}
 	const ObtainPath path_("ObtainBufferWritten");
 	auto& command = m_scheduler.Current();
 	if (command.IsInvalid() || !GuestRange {vaddr, size}.Valid() ||

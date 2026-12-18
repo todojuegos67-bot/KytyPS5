@@ -22,6 +22,7 @@
 // Solo con KYTY_WEAVE=1 (apagado-identico.sh): sin el weave nadie llama a nada de esto.
 
 #include "common/slotVector.h"
+#include "weave-buffer-writes.h"
 
 #include <cstdint>
 #include <memory>
@@ -49,6 +50,8 @@ struct WeaveBufferUse {
 };
 struct WeaveBufferUses {
 	std::vector<WeaveBufferUse> list;
+	// wolv-weave-c (paso 3): las escrituras de bufer de la parcela y los accesos por op (deuda en orden).
+	Weave::BufferWrites::Ledger writes;
 };
 
 namespace WeaveTurn {
@@ -57,6 +60,11 @@ namespace WeaveTurn {
 // La lista del hilo mientras traduce una parcela (null: ninguna; una busqueda sin lista corta el draw).
 void BeginBufferUses(WeaveBufferUses* uses) noexcept;
 void NoteBufferUse(const WeaveBufferUse& use);
+// wolv-weave-c (paso 3): una escritura de bufer de la op actual (solo con Weave::BufferWrites::Allowed()), la op
+// siguiente y una barrera grabada por el worker en su sitio.
+void NoteBufferWrite(uint64_t id, uint64_t vaddr, uint64_t size, uint64_t written_vaddr, uint64_t written_size);
+void NoteNextOp() noexcept;
+void NoteWorkerBarrier() noexcept;
 // (18/12 c) Una deuda de subida apuntada (gpu: la region era GPU-modificada), para la linea [weave] subida.
 void NoteDebt(bool gpu) noexcept;
 // wolv-weave-b: un SET_CONTEXT/SH/UCONFIG_REG_INDIRECT (0x9F/0x63/0x64) en el procesador del worker, como el lector:

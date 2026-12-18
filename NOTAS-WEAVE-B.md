@@ -938,3 +938,32 @@ limpio 398/f 4,01 ms/f; espera SRT 6,60 ms/f). Decision: opcion B (los limpios ~
 5. Lector (weaveTurn.cpp, weave-walk.h): 0x15 DISPATCH_DIRECT como Walk::Kind Dispatch solo para no-RT, no indirecto y
    sin SRT de GPU (el GpuRead del recorrido ya corta); 0x16 indirecto sigue cortando. Empalme: comparar m_sh_ctx.GetCs()
    entero; NoteComputeLanes/NoteGoodPair como deuda. Linea [weave] dispatches aceptados/f y ms ahorrados; [weave] gpu en 0 extras.
+
+### wolv-weave-c (18/12 h): PASO 3 HECHO: escrituras de bufer como deuda en orden (sin llamadores que la activen aun)
+- `src/local/weave-buffer-writes.h` (nuevo, puro): `Weave::BufferWrites::Ledger` (accesos por op y barrera, escrituras en
+  orden, DropOp del recorte, Check, WriteOverlaps, Pay) y `Allow`/`Allowed()` (thread_local). Reglas de Check: ninguna
+  deuda de subida solapa una escritura (`escritura-solapa-subida`); dos ops con bytes solapados y una escribiendo llevan
+  una barrera del worker entre medias (`escritura-sin-barrera`); dos escrituras solapadas en ops distintas
+  (`bufer-escrito-dos-veces`). El empalme ademas rechaza lo escrito que solape lecturas de programa (ReadLog, o ReadLog
+  lleno), imagenes de la parcela o los comandos del tramo (`CheckBufferWrites`, paso 5d del empalme).
+- `WeaveBufferUses::writes`; NoteBufferUse apunta la lectura; `WeaveTurn::NoteBufferWrite/NoteNextOp/NoteWorkerBarrier`
+  (NextOp en cada Draw del worker junto a WeaveNextDraw; Barrier en cada cp.WeaveFlushBarrier de WorkerFlush; DropOp si el
+  draw se corta; Clear donde se vacia la lista).
+- `BufferCache::ObtainBufferWritten` en un worker: SOLO con `Weave::BufferWrites::Allowed()` hace la busqueda sin crear
+  (deuda de subida si modificado) y apunta la escritura; sin Allow corta como siempre. Nadie pone Allow todavia: lo hara
+  el paso 5 SOLO alrededor de dispatches limpios. Hoy el comportamiento con el weave no cambia.
+- `BufferCache::WeavePayBufferWrite` (cola de ObtainBufferWritten: sync escrita + MarkGpuWritten + NoteShaderBufferWrite),
+  pagada en orden tras las deudas de imagen y antes de SpliceChunks. Linea nueva `[weave] escrituras de bufer: pagadas N`.
+- sim-escrituras (`tools/weave-c/sim-escrituras/run.sh`, cabecera REAL, un solo hilo contra weave, recortes, 4 hilos):
+  SEED 0..3 x 1M: 0 DIFERENCIAS, 0 riesgos aceptados (~27,5 % aceptadas). Errores 1 (sin barrera exigida: riesgos 2381),
+  2 (sin mirar subidas: 267558 dif), 3 (sin DropOp: 14234 dif) cazados. TSan 0 avisos.
+- syn4 (weaveTurn, bufferCache, weave-draw): Linux 0; mingw solo pthread.h:236 (base). nm: todo definido.
+  apagado-identico.sh: APAGADO = IDENTICO (quitar la puerta OffGpuThread de ObtainBufferWritten da FALLO).
+
+### PENDIENTE (pasos 4-5), sin empezar en codigo
+4. Barreras entre dispatches (NoteBarrierReasonDispatch/DispatchRunPost/PrepareDispatchRun/RunScan) grabadas por el
+   worker en su sitio, llamando a WeaveTurn::NoteWorkerBarrier() en cada una (el Ledger del paso 3 depende de ello);
+   DispatchRendererLock sin cogerlo en el worker.
+5. Lector: 0x15 no-RT/no-indirecto/sin SRT de GPU como Walk::Kind Dispatch; en el worker, DispatchDirect con
+   `Weave::BufferWrites::Allow on(true)` + GetComputeNoCreate (paso 2) + NoteNextOp; empalme comparando m_sh_ctx.GetCs()
+   y NoteComputeLanes/NoteGoodPair en el hilo GPU; linea de dispatches aceptados/f y ms ahorrados.

@@ -614,6 +614,40 @@ void PayBufferDebts(BufferCache& cache, const std::vector<WeaveBufferUse>& debts
 	}
 }
 
+// ---- wolv-weave-c (paso 3) solo weave
+// Las escrituras de bufer de la parcela: pagables al principio (Ledger::Check contra las deudas de subida), y lo escrito
+// no lo leen los programas por memoria, ni es una imagen de la parcela, ni los comandos del tramo. Null si vale.
+uint64_t g_buffer_writes_paid = 0;
+const char* CheckBufferWrites(TextureCache& cache, const Weave::Parcel& parcel, const Weave::Result& result,
+                              const std::vector<WeaveBufferUse>& debts) {
+	if (result.buffer_uses == nullptr || result.buffer_uses->writes.Empty()) return nullptr;
+	const auto& writes = result.buffer_uses->writes;
+	static std::vector<uint64_t> uploads;
+	uploads.clear();
+	for (const auto& use: debts) {
+		uploads.push_back(use.vaddr);
+		uploads.push_back(use.size);
+	}
+	if (const char* why = writes.Check(uploads); why != nullptr) return why;
+	if (result.reads != nullptr) {
+		if (result.reads->Full()) return "escritura-solapa-lectura";
+		for (const auto& w: writes.Writes())
+			if (result.reads->Overlaps(w.written_vaddr, w.written_size)) return "escritura-solapa-lectura";
+	}
+	if (result.debts != nullptr) {
+		for (const auto& e: result.debts->ledger.Entries()) {
+			const auto* image = cache.TryGetImage(ImageId {e.index, e.generation});
+			if (image == nullptr) return "imagen-ya-no-esta";
+			if (writes.WriteOverlaps(image->info.data.address, image->info.data.size)) return "escritura-solapa-imagen";
+		}
+	}
+	if (writes.WriteOverlaps(reinterpret_cast<uint64_t>(parcel.first),
+	                         static_cast<uint64_t>(result.splice_end - parcel.first) * sizeof(uint32_t)))
+		return "escritura-solapa-comandos";
+	return nullptr;
+}
+// ---- fin (paso 3)
+
 // Las imagenes que buscaron sus draws (texturas y objetivos): ninguna registrada encima desde que empezo el worker
 // (StillResolved), y al dia (RefreshAtCommit). Null si todo coincide; `images`: cada una una vez.
 const char* CheckImages(TextureCache& cache, const Weave::Result& result, std::vector<ImageId>& images) {
@@ -796,6 +830,8 @@ void OpenBody(CommandProcessor& cp, Weave::Parcel& parcel, const uint32_t* packe
 	uint32_t found[4];
 	if (const char* why = CheckDebtWrites(textures, parcel, result, buffers, found); why != nullptr)
 		return Reject(parcel, why);
+	// 5d. wolv-weave-c (paso 3): las escrituras de bufer de la parcela (weave-buffer-writes.h).
+	if (const char* why = CheckBufferWrites(textures, parcel, result, debts); why != nullptr) return Reject(parcel, why);
 	// 6. (18/12 c) Las deudas de subida (buferes), en orden, antes de reproducir; luego las de imagen.
 	PayBufferDebts(renderer.GetBufferCache(), debts);
 	auto& scheduler = renderer.GetCommandScheduler();
@@ -803,6 +839,16 @@ void OpenBody(CommandProcessor& cp, Weave::Parcel& parcel, const uint32_t* packe
 		const char* why = nullptr;
 		if (!WeavePayImageDebts(textures, scheduler.Current(), *result.debts, why))
 			return Reject(parcel, "deuda-imagen", why);
+	}
+	// 6b. (paso 3) Las escrituras de bufer, en orden de op, antes de reproducir (lo que ObtainBufferWritten haria en
+	// cada una tras sincronizar el enlace: su deuda de subida, ya pagada; ninguna solapa una escritura).
+	if (result.buffer_uses != nullptr) {
+		result.buffer_uses->writes.Pay([&](const Weave::BufferWrites::Write& w) {
+			renderer.GetBufferCache().WeavePayBufferWrite(
+			    BufferId {static_cast<uint32_t>(w.id), static_cast<uint32_t>(w.id >> 32u)}, w.vaddr, w.written_vaddr,
+			    w.written_size);
+			g_buffer_writes_paid++;
+		});
 	}
 	// Empalme: lo grabado tras lo que ya hay en el bufer abierto (SpliceSerial se mueve), el tick que usa su losa, y el
 	// uso de buferes e imagenes que el worker debe.
@@ -965,6 +1011,9 @@ void Report() {
 		            static_cast<unsigned long long>(g_debts_noted.exchange(0, std::memory_order_relaxed)),
 		            static_cast<unsigned long long>(g_debts_noted_gpu.exchange(0, std::memory_order_relaxed)),
 		            static_cast<unsigned long long>(std::exchange(g_debts_paid, 0)));
+		// wolv-weave-c (paso 3): escrituras de bufer de los workers pagadas en orden al empalmar.
+		std::printf("[weave] escrituras de bufer: pagadas por el hilo GPU %llu\n",
+		            static_cast<unsigned long long>(std::exchange(g_buffer_writes_paid, 0)));
 		std::vector<std::pair<uint64_t, uint32_t>> cuts;
 		for (uint32_t op = 0; op < g_short_cut.size(); op++)
 			if (const uint64_t n = g_short_cut[op].exchange(0, std::memory_order_relaxed); n != 0) cuts.emplace_back(n, op);
@@ -1139,7 +1188,7 @@ const char* WorkerFlush(CommandProcessor& cp, const uint32_t* p) {
 	// (18/12 c) ACQUIRE_MEM (NOP R 0x14 o 0x58): CpOpAcquireMem graba EmitGlobalBarrier salvo con DispatchSync (entonces
 	// nada; aqui se sigue cortando).
 	if (debt == Weave::Walk::Debt::ReleaseMem) { // (EmitGuestBarrier -> EmitGlobalBarrier)
-		cp.WeaveFlushBarrier();
+		{ cp.WeaveFlushBarrier(); NoteWorkerBarrier(); }
 		return nullptr;
 	}
 	if (op == Weave::Walk::OpNop || op == Weave::Walk::OpAcquireMem) {
@@ -1148,7 +1197,7 @@ const char* WorkerFlush(CommandProcessor& cp, const uint32_t* p) {
 		// la parcela): el worker tampoco. Antes cortaba aqui: 182 de 185 aceptadas recortadas en el ACQUIRE, y por eso
 		// ninguna deuda en orden (RELEASE_MEM, ZPASS, WRITE_DATA, que van despues) llegaba a un tramo empalmado.
 		if (DispatchSyncEnabled()) return nullptr;
-		cp.WeaveFlushBarrier();
+		{ cp.WeaveFlushBarrier(); NoteWorkerBarrier(); }
 		return nullptr;
 	}
 	if (op != Weave::Walk::OpEventWrite || !Weave::Walk::BarrierEvent(p[1])) return "evento";
@@ -1156,12 +1205,12 @@ const char* WorkerFlush(CommandProcessor& cp, const uint32_t* p) {
 	// (18/12 c) Eventos de cache (0x16, 0x31, 0x2A, 0x2C, 0x2E): TriggerEvent -> EmitGuestBarrier: nada con
 	// KYTY_NO_GUEST_BARRIERS=1 (fijo: la ventana de SyncToggle ya corta arriba), si no EmitGlobalBarrier.
 	if (Weave::Walk::GuestCacheEvent(type)) {
-		if (!SyncToggle::NoGuestBarriers()) cp.WeaveFlushBarrier();
+		if (!SyncToggle::NoGuestBarriers()) { cp.WeaveFlushBarrier(); NoteWorkerBarrier(); }
 		return nullptr;
 	}
 	if (precise_env) return "evento-toggle";
 	// La de EmitGlobalBarrier sin el mutex del renderizador (un worker no lo coge: abrazo con Hold) y en su Recorder.
-	cp.WeaveFlushBarrier();
+	{ cp.WeaveFlushBarrier(); NoteWorkerBarrier(); }
 	return nullptr;
 }
 
@@ -1173,7 +1222,21 @@ void NoteDebt(bool gpu) noexcept {
 void NoteBufferUse(const WeaveBufferUse& use) {
 	if (t_buffer_uses == nullptr) Weave::Refuse("bufer-sin-lista");
 	t_buffer_uses->list.push_back(use);
+	t_buffer_uses->writes.NoteRead(use.vaddr, use.size); // (paso 3)
 }
+
+// ---- wolv-weave-c (paso 3) solo weave
+void NoteBufferWrite(uint64_t id, uint64_t vaddr, uint64_t size, uint64_t written_vaddr, uint64_t written_size) {
+	if (t_buffer_uses == nullptr) Weave::Refuse("bufer-sin-lista");
+	t_buffer_uses->writes.NoteWrite(id, vaddr, size, written_vaddr, written_size);
+}
+void NoteNextOp() noexcept {
+	if (t_buffer_uses != nullptr) t_buffer_uses->writes.NextOp();
+}
+void NoteWorkerBarrier() noexcept {
+	if (t_buffer_uses != nullptr) t_buffer_uses->writes.Barrier();
+}
+// ---- fin (paso 3)
 
 uint64_t Feed(std::span<const uint32_t> commands, std::shared_ptr<const std::vector<uint32_t>> owned, bool constant,
               bool reset) {

@@ -106,6 +106,8 @@ public:
 	// bufer de la cache y *modified = true; el hilo GPU la sincroniza al empalmar (WeavePayBufferDebt).
 	// Hilo GPU, al empalmar y en orden: lo que ObtainBuffer haria para la lectura (SynchronizeBuffer del bufer).
 	void WeavePayBufferDebt(BufferId id, uint64_t vaddr, uint64_t size);
+	// wolv-weave-c (paso 3): una escritura de bufer de un worker, pagada en orden al empalmar.
+	void WeavePayBufferWrite(BufferId id, uint64_t vaddr, uint64_t written_vaddr, uint64_t written_size);
 // ---- fin (18-12c)
 // ---- wolv-weave-b (17-12) solo weave
 	// La subida pequena de un worker al anillo de su losa (como el atajo del stream buffer), su comprobacion al empalmar
