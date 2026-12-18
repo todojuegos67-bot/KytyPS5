@@ -27,7 +27,6 @@
 #include "graphics/host_gpu/renderer/presentRt.h"
 #include "graphics/host_gpu/renderer/sync.h"
 #include "graphics/host_gpu/renderer/blackBox.h"
-#include "graphics/host_gpu/renderer/pickShader.h"
 #include "graphics/presentation/window/sceneProbe.h"
 #include "graphics/presentation/window/glitchCore.h"
 namespace GlitchCore = Kyty::GlitchCore;
@@ -1018,7 +1017,7 @@ private:
 			shot.stats.valid = false;
 			if (m_detect) GlitchCore::Measure(shot.rgba.data(), shot.stats);
             static const Kyty::SceneProbe::Templates probe(std::getenv("KYTY_AUTO_PICK_REFS"));
-            if (probe.ready && PickShader::Enabled() && BlackBox::On()) {
+            if (probe.ready && BlackBox::On()) {
                 if (m_series_left) {
                     --m_series_left;
                     WriteBmp("caja-negra/periodico-" + std::to_string(m_start.time_since_epoch().count()) + "-" + std::to_string(m_series_start) +
@@ -1036,10 +1035,11 @@ private:
                         auto& count = m_probe_counts[hit.scene];
                         const bool ui = hit.scene == 1 && count % 3 == 2;
                         const int x = ui ? 272 : hit.x, y = ui ? 60 : hit.y;
-                        std::fprintf(stderr, "[auto-pick] %s flip=%llu pixel=%d,%d error=%d\n",
+                        std::fprintf(stderr, "[auto-scene] %s flip=%llu referencia=%d,%d error=%d\n",
                             ui ? "X" : hit.scene == 1 ? "cara" : hit.scene == 2 ? "acantilado" : "periodico",
                             static_cast<unsigned long long>(shot.guest_flip), x, y, hit.error);
-                        PickShader::Request((x+0.5f)/320.0f, (y+0.5f)/180.0f);
+                        // No usar la sonda F9: su scissor de 1x1 altera el fotograma.
+                        // La miniatura y el anillo de la caja negra son pasivos.
                         ++count;
                         m_probe_next = m_count + 10;
                         if (hit.scene == 3) {
