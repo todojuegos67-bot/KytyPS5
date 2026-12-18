@@ -48,10 +48,30 @@ struct WeaveBufferUse {
 	// antes de reproducir (BufferCache::WeavePayBufferDebt), tras comprobar que el bufer y su desplazamiento son los mismos.
 	bool           debt        = false;
 };
+// wolv-weave-c (paso 5): un DISPATCH_DIRECT que un worker tradujo (RenderExecutor::WeaveDispatchDirect). Lo que el hilo
+// GPU hace en su sitio y el worker no (GpuTiming::NoteComputeLanes, DrawPrep::NoteGoodPair, caja negra, PickShader) lo
+// paga el hilo GPU al pasar por el paquete dentro del tramo empalmado (WeaveTurn::SplicedDispatch), en orden.
+struct WeaveDispatchNote {
+	uint32_t op              = 0; // su op en la parcela (Ledger::Op)
+	uint32_t lanes           = 1; // NoteComputeLanes
+	uint64_t hash            = 0; // shader_hash del programa
+	uint64_t cs_addr         = 0; // cs_regs.data_addr (NoteGoodPair)
+	uint64_t ns              = 0; // lo que tardo el worker en traducirlo (la linea [weave] dispatches)
+	uint64_t meta_generation = 0; // TextureCache::MetaGeneration() al mirar los borrados de metadatos
+	bool     hudless         = false; // WolverineHudless::Wanted() al traducir (debe seguir igual al empalmar)
+};
+
 struct WeaveBufferUses {
 	std::vector<WeaveBufferUse> list;
 	// wolv-weave-c (paso 3): las escrituras de bufer de la parcela y los accesos por op (deuda en orden).
 	Weave::BufferWrites::Ledger writes;
+	// wolv-weave-c (paso 5): los dispatches de la parcela, en orden.
+	std::vector<WeaveDispatchNote> dispatches;
+	void Clear() {
+		list.clear();
+		writes.Clear();
+		dispatches.clear();
+	}
 };
 
 namespace WeaveTurn {
@@ -65,6 +85,12 @@ void NoteBufferUse(const WeaveBufferUse& use);
 void NoteBufferWrite(uint64_t id, uint64_t vaddr, uint64_t size, uint64_t written_vaddr, uint64_t written_size);
 void NoteNextOp() noexcept;
 void NoteWorkerBarrier() noexcept;
+// wolv-weave-c (paso 5): el dispatch hecho por el worker (sin lista: Weave::Refuse). La op actual del Ledger.
+void NoteDispatch(WeaveDispatchNote note);
+[[nodiscard]] uint32_t CurrentOp() noexcept;
+// Si el lector mete los DISPATCH_DIRECT en las parcelas: KYTY_WEAVE_DISPATCH distinto de 0, sin KYTY_DISPATCH_RUNS
+// (sus barreras saltadas miran paquetes por delante desde el hilo GPU) y con las barreras de dispatch puestas.
+[[nodiscard]] bool DispatchesOn() noexcept;
 // (18/12 c) Una deuda de subida apuntada (gpu: la region era GPU-modificada), para la linea [weave] subida.
 void NoteDebt(bool gpu) noexcept;
 // wolv-weave-b: un SET_CONTEXT/SH/UCONFIG_REG_INDIRECT (0x9F/0x63/0x64) en el procesador del worker, como el lector:
@@ -94,6 +120,9 @@ void AtPacket(CommandProcessor& cp, const uint32_t* base, size_t depth, const ui
 // (18/12) CommandProcessor::TriggerEvent, vaciado parcial: true si el paquete es de una parcela empalmada (su barrera ya
 // va en lo grabado por el worker, en su sitio; el hilo GPU no la graba otra vez).
 [[nodiscard]] bool SplicedFlush() noexcept;
+// wolv-weave-c (paso 5): CommandProcessor::DispatchDirect en el hilo GPU: true si el paquete es de una parcela
+// empalmada; entonces ya ha pagado lo del hilo GPU de ese dispatch (y su llamador solo aplica la ola y SrtEarlyComplete).
+[[nodiscard]] bool SplicedDispatch();
 // Hilo GPU al parar: el lector y los workers parados, sus traductores liberados.
 void Shutdown();
 

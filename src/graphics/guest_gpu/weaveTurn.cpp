@@ -11,6 +11,12 @@
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/renderer/barrierSink.h"
+#include "graphics/host_gpu/renderer/blackBox.h"
+#include "graphics/host_gpu/renderer/dispatchRun.h"
+#include "graphics/host_gpu/renderer/drawPrep.h"
+#include "graphics/host_gpu/renderer/gpuTiming.h"
+#include "graphics/host_gpu/renderer/pickShader.h"
+#include "graphics/host_gpu/renderer/wolverineHudless.h"
 #include "graphics/host_gpu/renderer/barrierSkip.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
@@ -324,6 +330,8 @@ bool ReadSubmission(CommandProcessor& cp, const Weave::Feed& feed) {
 		int                                                 reg_fail = -1, cut_op = -1;
 
 		[[nodiscard]] static bool Stopping() noexcept { return Weave::Stopping(); }
+		// wolv-weave-c (paso 5): los DISPATCH_DIRECT entran en las parcelas (Walk::Kind::Dispatch).
+		[[nodiscard]] static bool Dispatches() noexcept { return DispatchesOn(); }
 		bool Register(const uint32_t* p, uint64_t left, uint32_t& taken) {
 			const bool ok = RunRegister(cp, p, left, static_cast<uint32_t>(copy->size()), taken);
 			if (!ok || taken == 0 || taken > left) reg_fail = static_cast<int>(Walk::Opcode(p[0]));
@@ -614,6 +622,27 @@ void PayBufferDebts(BufferCache& cache, const std::vector<WeaveBufferUse>& debts
 	}
 }
 
+// ---- wolv-weave-c (paso 5) solo weave
+// Los dispatches del tramo empalmado: lo que el hilo GPU paga al pasar por cada 0x15 (SplicedDispatch), en orden, y la
+// linea [weave] dispatches aceptados.
+std::vector<WeaveDispatchNote> g_splice_dispatches;
+size_t                         g_splice_dispatch_next = 0;
+uint64_t g_dispatch_accepted = 0, g_dispatch_ns = 0, g_dispatch_paid = 0, g_dispatch_parcels = 0;
+// Lo que el worker dio por hecho de cada dispatch y que el hilo GPU podia haber cambiado despues: los borrados de
+// metadatos (ConsumeComputeMetaClear mira TextureCache::IsMeta: MetaGeneration) y la imagen sin HUD de la generacion de
+// fotogramas (WolverineHudless::Wanted). Null si vale.
+const char* CheckDispatches(TextureCache& cache, const Weave::Result& result) {
+	if (result.buffer_uses == nullptr || result.buffer_uses->dispatches.empty()) return nullptr;
+	const uint64_t meta = cache.MetaGeneration();
+	const bool     hudless = WolverineHudless::Wanted();
+	for (const auto& d: result.buffer_uses->dispatches) {
+		if (d.meta_generation != meta) return "dispatch-metadatos-cambiados";
+		if (d.hudless != hudless) return "dispatch-sin-hud";
+	}
+	return nullptr;
+}
+// ---- fin (paso 5)
+
 // ---- wolv-weave-c (paso 3) solo weave
 // Las escrituras de bufer de la parcela: pagables al principio (Ledger::Check contra las deudas de subida), y lo escrito
 // no lo leen los programas por memoria, ni es una imagen de la parcela, ni los comandos del tramo. Null si vale.
@@ -832,6 +861,8 @@ void OpenBody(CommandProcessor& cp, Weave::Parcel& parcel, const uint32_t* packe
 		return Reject(parcel, why);
 	// 5d. wolv-weave-c (paso 3): las escrituras de bufer de la parcela (weave-buffer-writes.h).
 	if (const char* why = CheckBufferWrites(textures, parcel, result, debts); why != nullptr) return Reject(parcel, why);
+	// 5e. wolv-weave-c (paso 5): lo que los dispatches del worker dieron por hecho sigue igual.
+	if (const char* why = CheckDispatches(textures, result); why != nullptr) return Reject(parcel, why);
 	// 6. (18/12 c) Las deudas de subida (buferes), en orden, antes de reproducir; luego las de imagen.
 	PayBufferDebts(renderer.GetBufferCache(), debts);
 	auto& scheduler = renderer.GetCommandScheduler();
@@ -881,6 +912,15 @@ void OpenBody(CommandProcessor& cp, Weave::Parcel& parcel, const uint32_t* packe
 	            .seen     = 0,
 	            .active   = true};
 	g_in_splice = true;
+	// (paso 5) los dispatches del tramo, para pagarlos en su paquete.
+	g_splice_dispatches.clear();
+	g_splice_dispatch_next = 0;
+	if (result.buffer_uses != nullptr && !result.buffer_uses->dispatches.empty()) {
+		g_splice_dispatches = result.buffer_uses->dispatches;
+		g_dispatch_parcels++;
+		g_dispatch_accepted += g_splice_dispatches.size();
+		for (const auto& d: g_splice_dispatches) g_dispatch_ns += d.ns;
+	}
 	g_stats.accepted++;
 	g_stats.draws_accepted += result.made.size();
 	for (size_t i = 1; i < 4; i++) g_debt_spliced[i] += found[i];
@@ -1011,6 +1051,16 @@ void Report() {
 		            static_cast<unsigned long long>(g_debts_noted.exchange(0, std::memory_order_relaxed)),
 		            static_cast<unsigned long long>(g_debts_noted_gpu.exchange(0, std::memory_order_relaxed)),
 		            static_cast<unsigned long long>(std::exchange(g_debts_paid, 0)));
+		// wolv-weave-c (paso 5): dispatches de la cola grafica hechos por los workers y aceptados.
+		{
+			const double f = flips != 0 ? static_cast<double>(flips) : 1.0;
+			std::printf("[weave] dispatches aceptados: %.1f/f (%llu en %llu parcelas, pagados en su paquete %llu), ms ahorrados "
+			            "al hilo GPU %.3f ms/f (lo que tardaron los workers en traducirlos)%s\n",
+			            static_cast<double>(g_dispatch_accepted) / f, static_cast<unsigned long long>(g_dispatch_accepted),
+			            static_cast<unsigned long long>(g_dispatch_parcels), static_cast<unsigned long long>(g_dispatch_paid),
+			            static_cast<double>(g_dispatch_ns) / 1e6 / f, DispatchesOn() ? "" : " [apagado: KYTY_WEAVE_DISPATCH=0, KYTY_DISPATCH_RUNS=1 o sin barreras de dispatch]");
+			g_dispatch_accepted = g_dispatch_ns = g_dispatch_paid = g_dispatch_parcels = 0;
+		}
 		// wolv-weave-c (paso 3): escrituras de bufer de los workers pagadas en orden al empalmar.
 		std::printf("[weave] escrituras de bufer: pagadas por el hilo GPU %llu\n",
 		            static_cast<unsigned long long>(std::exchange(g_buffer_writes_paid, 0)));
@@ -1236,6 +1286,24 @@ void NoteNextOp() noexcept {
 void NoteWorkerBarrier() noexcept {
 	if (t_buffer_uses != nullptr) t_buffer_uses->writes.Barrier();
 }
+// ---- wolv-weave-c (paso 5) solo weave
+void NoteDispatch(WeaveDispatchNote note) {
+	if (t_buffer_uses == nullptr) Weave::Refuse("dispatch-sin-lista");
+	note.op = t_buffer_uses->writes.Op();
+	t_buffer_uses->dispatches.push_back(note);
+}
+uint32_t CurrentOp() noexcept {
+	return t_buffer_uses != nullptr ? t_buffer_uses->writes.Op() : 0u;
+}
+bool DispatchesOn() noexcept {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_WEAVE_DISPATCH");
+		const bool  asked = value == nullptr || value[0] != '0';
+		return asked && !DispatchRunsEnabled() && DispatchSyncEnabled() && !SyncToggle::SkipDispatchBarrier();
+	}();
+	return on;
+}
+// ---- fin (paso 5)
 // ---- fin (paso 3)
 
 uint64_t Feed(std::span<const uint32_t> commands, std::shared_ptr<const std::vector<uint32_t>> owned, bool constant,
@@ -1313,6 +1381,28 @@ bool SplicedDraw() noexcept {
 bool SplicedFlush() noexcept {
 	return !Weave::OffGpuThread() && g_in_splice;
 }
+
+// ---- wolv-weave-c (paso 5) solo weave
+// Lo que DispatchDirect/DispatchDirectRecord hacen en el hilo GPU y el worker no: NoteComputeLanes (GetComputeProgram),
+// NoteGoodPair (con DrawPrep), la caja negra y PickShader, en el mismo orden de paquetes.
+bool SplicedDispatch() {
+	if (Weave::OffGpuThread() || !g_in_splice) return false;
+	g_splice.seen++;
+	if (g_splice_dispatch_next >= g_splice_dispatches.size()) {
+		// (no pasa: el worker apunto un dispatch por cada 0x15 hecho; si faltara, el descuadre sale en la linea)
+		g_stats.miscounts++;
+		Count("descuadre-de-dispatches", nullptr);
+		return true;
+	}
+	const auto& d = g_splice_dispatches[g_splice_dispatch_next++];
+	GpuTiming::NoteComputeLanes(d.hash, d.lanes);
+	if (DrawPrep::Enabled()) DrawPrep::NoteGoodPair(d.cs_addr, UINT64_MAX);
+	if (BlackBox::On()) BlackBox::NoteDispatch(d.hash);
+	if (PickShader::Active()) PickShader::NoteDispatch(d.hash);
+	g_dispatch_paid++;
+	return true;
+}
+// ---- fin (paso 5)
 
 void Shutdown() {
 	if (!g_started) return;
@@ -1412,6 +1502,9 @@ bool CommandProcessor::WeaveFollowDraw(const uint32_t* packet, uint32_t dwords) 
 		if (!indexed) WriteIndirectStartInstance(args[3]);
 		return true;
 	}
+	// wolv-weave-c (paso 5): DISPATCH_DIRECT en una parcela (Walk::Kind::Dispatch): no toca nada del estado de draw (la
+	// ola del CS la aplica StateOnly).
+	if (op == Pm4::IT_DISPATCH_DIRECT && dwords == 5) return true;
 	return false;
 }
 

@@ -4544,6 +4544,26 @@ void SeqNote(char kind, uint64_t shader_addr, int queue, uint64_t frame, uint64_
 void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_group_y,
                                       uint32_t thread_group_z, uint32_t mode) {
 	const CpuCost::Scope cpu_cost('X');
+	// ---- wolv-weave-c (paso 5) solo weave
+	// Un worker del weave (Walk::Kind::Dispatch): solo lo que graba (RenderExecutor::WeaveDispatchDirect corta lo que no
+	// sea limpio). Nada del hilo GPU: ni censo, ni notas de cola, ni KYTY_SRT_DEFER, ni RunScan/PrepareDispatchRun (con
+	// el weave de dispatches, KYTY_DISPATCH_RUNS va apagado: WeaveTurn::DispatchesOn), ni SrtEarlyComplete.
+	// En el hilo GPU, dentro de un tramo empalmado: ya esta grabado; la ola (como siempre), lo que el hilo GPU debe del
+	// dispatch (SplicedDispatch) y SrtEarlyComplete, en su sitio.
+	if (Weave::Active()) [[unlikely]] {
+		if (Weave::OffGpuThread()) {
+			m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
+			m_renderer.GetRenderExecutor().DispatchDirect(m_submit_id, CurrentBuffer(), thread_group_x, thread_group_y,
+			                                              thread_group_z, mode);
+			return;
+		}
+		if (!IsAsyncComputeQueue() && WeaveTurn::SplicedDispatch()) {
+			m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
+			m_renderer.GetBufferCache().SrtEarlyComplete(); // KYTY_SRT_EARLY_READBACK
+			return;
+		}
+	}
+	// ---- fin (paso 5)
 	const Weave::DispatchCensus::Scope census_(Weave::Active(), false, IsAsyncComputeQueue()); // wolv-weave-c
 	Libs::Graphics::SyncToggle::GpuSlowSpin();
 	if (Common::FloorStats::Enabled()) {

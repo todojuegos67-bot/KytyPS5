@@ -148,7 +148,7 @@ python3 -I tools/weave-b/sim-deudas/llamadores.py . || fail=1
 # (18/12 e) pm4Handlers.cpp: solo un static_assert de compilacion (bits GCR) con Weave::Walk.
 check 'DrawBodies::|weave-draw\.h|weave-walk\.h|Weave::Walk::' "$WEAVE|^src/graphics/host_gpu/renderer/(cache/bufferCache|renderContext)\.h:[0-9]+:(#include \"local/weave-draw\.h\" // wolv-weave-b \(2f-b\)|\s+return Weave::DrawBodies::Slab(Heap|Ring)\(\);)|^src/graphics/guest_gpu/command_processor/pm4Handlers\.cpp:[0-9]+:(#include \"local/weave-walk\.h\" // wolv-weave-b \(18/12 e\)|// wolv-weave-b \(18/12 e\): los mismos bits|static_assert\(GcrGl|\s+GcrGl)"
 check '^[^/]*Weave::Refused\b' "$WEAVE"
-check '\bThreadWorker\(' "$WEAVE|^src/graphics/host_gpu/renderer/pipeline/(weaveProgramLookup\.h|pipelineCache\.cpp:[0-9]+:.*WeaveProgram::ThreadWorker\(\), lookup\);)"
+check '\bThreadWorker\(' "$WEAVE|^src/graphics/host_gpu/renderer/renderCompute\.cpp:|^src/graphics/host_gpu/renderer/pipeline/(weaveProgramLookup\.h|pipelineCache\.cpp:[0-9]+:.*WeaveProgram::ThreadWorker\(\), lookup\);)"
 grep -q 'EXIT_IF(t_thread == Thread::None);' src/local/weave.cpp && echo "ok  Weave::Refuse sale si lo llama un hilo que no es del weave" || { echo "FALTA guarda en Refuse"; fail=1; }
 grep -q 'return Active() && t_thread != Thread::None;' src/local/weave.h && grep -q 'if (!OffGpuThread()) \[\[likely\]\]' src/local/weave.h && \
   echo "ok  OffGpuThread/KeepsOut: false sin Weave::Active()" || { echo "FALTA puerta Active en OffGpuThread/KeepsOut"; fail=1; }
@@ -162,7 +162,7 @@ grep -E '\{[1-9]' src/local/weave-switches.cpp && { echo "interruptor encendido 
 # (2g-2j): el lector, el empalme y el log (weaveTurn.cpp, weave-cut.h) solo detras de Weave::Enabled()/Active() o en
 # las ramas de un worker; ReadSwitches no toca nada sin KYTY_WEAVE=1; NoteGameFlip cuenta solo con Enabled(); el resto
 # de ganchos nuevos (Enqueue, Process, ProcessPm4, DrawIndex/DrawIndexAuto, parada) los quita apagado.py arriba.
-check 'WeaveTurn::|weaveTurn\.h|weave-cut\.h|Weave::Cut::' "$WEAVE|^src/graphics/guest_gpu/graphicsRun\.cpp:[0-9]+:(#include|.*if \(Weave::(Enabled|Active)\(\)|\s+submission\.weave_seq = WeaveTurn::Feed|\s+WeaveTurn::(AtSubmission|AtPacket)\(|\s+if \(first_slice && submission\.weave_seq != 0\))|^src/graphics/host_gpu/renderer/cache/bufferCache\.cpp:[0-9]+:(#include|\s+(Libs::Graphics::)?WeaveTurn::(NoteBufferUse|NoteDebt|NoteBufferWrite))|^src/local/weave-draw\.cpp:|^src/graphics/guest_gpu/command_processor/pm4Handlers\.cpp:[0-9]+:(#include \"graphics/guest_gpu/weaveTurn\.h\" // wolv-weave-b \(18/12 c\)|\s+if \(Weave::Active\(\) && WeaveTurn::SplicedFlush\(\)\) \[\[unlikely\]\] \{|\s+const bool spliced = Weave::Active\(\) && WeaveTurn::SplicedFlush\(\);)"
+check 'WeaveTurn::|weaveTurn\.h|weave-cut\.h|Weave::Cut::' "$WEAVE|^src/graphics/host_gpu/renderer/(renderCompute\.cpp|render\.h):|^src/graphics/guest_gpu/graphicsRun\.cpp:[0-9]+:(\s*//|\s+if \(!IsAsyncComputeQueue\(\) && WeaveTurn::SplicedDispatch\(\)\) \{)|^src/graphics/guest_gpu/graphicsRun\.cpp:[0-9]+:(#include|.*if \(Weave::(Enabled|Active)\(\)|\s+submission\.weave_seq = WeaveTurn::Feed|\s+WeaveTurn::(AtSubmission|AtPacket)\(|\s+if \(first_slice && submission\.weave_seq != 0\))|^src/graphics/host_gpu/renderer/cache/bufferCache\.cpp:[0-9]+:(#include|\s+(Libs::Graphics::)?WeaveTurn::(NoteBufferUse|NoteDebt|NoteBufferWrite))|^src/local/weave-draw\.cpp:|^src/graphics/guest_gpu/command_processor/pm4Handlers\.cpp:[0-9]+:(#include \"graphics/guest_gpu/weaveTurn\.h\" // wolv-weave-b \(18/12 c\)|\s+if \(Weave::Active\(\) && WeaveTurn::SplicedFlush\(\)\) \[\[unlikely\]\] \{|\s+const bool spliced = Weave::Active\(\) && WeaveTurn::SplicedFlush\(\);)"
 check '\b(SpliceChunks|WeaveDrawDifference|WeaveFlushBarrier)\(' "$WEAVE|$SCHED|^src/graphics/guest_gpu/command_processor/(commandProcessor\.h|commandProcessorState\.inc):"
 check 'Weave::(ReadSwitches|NoteGameFlip|TakeGameFlips)\(' "$WEAVE|^src/main\.cpp:[0-9]+:\s+Weave::ReadSwitches\(\);|^src/graphics/presentation/videoOut\.cpp:[0-9]+:\s+if \(Weave::Enabled\(\)\) \[\[unlikely\]\] Weave::NoteGameFlip\(\); // wolv-weave-b \(2j\)"
 awk '/^void ReadSwitches\(\) \{/{f=1;n=0} f{n++; if(n==3){print; exit}}' src/local/weave.cpp | grep -q "if (on == nullptr || on\[0\] != '1') return;" && echo "ok  ReadSwitches: sin KYTY_WEAVE=1 vuelve sin leer ni escribir nada" || { echo "FALTA la salida de ReadSwitches sin KYTY_WEAVE"; fail=1; }
@@ -187,12 +187,23 @@ python3 -I tools/weave-b/sim-estaticas/apagado.py . 8b7b943a2 src/graphics/host_
 # llamadores fuera del weave); Mark/Clear de claves listas solo tras Weave::Enabled(); los 3 emplace de computo dentro de
 # WeaveCompute::Publish y el borrado de NoteRtDispatch dentro de un Hold (no-op sin el weave); apagado.py arriba.
 CCX='^src/graphics/host_gpu/renderer/pipeline/(pipelineCache\.(h|cpp)|weaveComputeLookup\.h):'
-check '\b(GetComputeProgramNoCreate|GetComputePipelineNoCreate|GetComputeNoCreate|FindPipelineNoCreate|NoteComputeReady)\(' "$WEAVE|$CCX"
-check 'weaveComputeLookup\.h' "$WEAVE|$CCX|^tools/"
+check '\b(GetComputeProgramNoCreate|GetComputePipelineNoCreate|GetComputeNoCreate|FindPipelineNoCreate|NoteComputeReady)\(' "$WEAVE|$CCX|^src/graphics/host_gpu/renderer/renderCompute\.cpp:"
+check 'weaveComputeLookup\.h' "$WEAVE|$CCX|^tools/|^src/graphics/host_gpu/renderer/renderCompute\.cpp:"
 [ "$(grep -c 'm_compute_pipelines.emplace' $PC)" = 0 ] && [ "$(grep -c 'WeaveCompute::Publish(m_compute_pipelines' $PC)" = 3 ] && \
   grep -q 'if (Weave::Enabled() && program && &cache == m_program_cache.get()' $PC && \
   [ "$(grep -c 'if (Weave::Enabled()) compute_ready.Clear(weave_shared);' $PC)" = 2 ] && \
   echo "ok  computo: altas con Publish (Hold), claves listas solo con el weave" || { echo "computo fuera de Publish/puertas"; fail=1; }
 # Unico cambio en un camino existente: hostException compara RIP con la etiqueta de GuardedCopy (sin llamadores fuera del weave)
+# wolv-weave-c (pasos 4-5): los dispatches en las parcelas. Lo nuevo de renderCompute.cpp (WeaveDispatchDirect y sus
+# #include) y de render.h esta entre las marcas "(pasos 4-5) solo weave" (apagado.py lo quita y compara con la base);
+# WeaveDispatchDirect solo se llama tras `if (Weave::OffGpuThread())`; la rama de CommandProcessor::DispatchDirect
+# entre las marcas "(paso 5) solo weave", dentro de `if (Weave::Active())`.
+python3 -I tools/weave-b/sim-estaticas/apagado.py . 41a9567fb src/graphics/host_gpu/renderer/renderCompute.cpp src/graphics/host_gpu/renderer/render.h src/graphics/guest_gpu/graphicsRun.cpp || fail=1
+outside=$(awk '/\/\/ ---- wolv-weave-c \(pasos 4-5\) solo weave/{b=1} /\/\/ ---- fin \(pasos 4-5\)/{b=0} !b && /WeaveTurn::|ThreadWorker\(|NoCreate\(|weaveComputeLookup\.h|weaveTurn\.h/ && !/^\s*\/\//{print FILENAME":"FNR": "$0}' src/graphics/host_gpu/renderer/renderCompute.cpp)
+[ -z "$outside" ] && echo "ok  renderCompute.cpp: lo del weave de dispatches solo en su bloque" || { echo "renderCompute.cpp fuera del bloque:"; echo "$outside"; fail=1; }
+[ "$(grep -c 'WeaveDispatchDirect(buffer, ' src/graphics/host_gpu/renderer/renderCompute.cpp)" = 1 ] && \
+  grep -B1 'WeaveDispatchDirect(buffer, ' src/graphics/host_gpu/renderer/renderCompute.cpp | grep -q 'if (Weave::OffGpuThread()) \[\[unlikely\]\]' && \
+  awk '/\/\/ ---- wolv-weave-c \(paso 5\) solo weave/{b=1;n++} b&&/if \(Weave::Active\(\)\) \[\[unlikely\]\] \{/{a++} /\/\/ ---- fin \(paso 5\)/{b=0} END{exit !(n==1&&a==1)}' src/graphics/guest_gpu/graphicsRun.cpp && \
+  echo "ok  dispatches del weave: WeaveDispatchDirect solo tras OffGpuThread, rama de DispatchDirect tras Weave::Active()" || { echo "dispatches del weave: puertas"; fail=1; }
 [ $fail = 0 ] && echo "APAGADO = IDENTICO: ningun camino nuevo alcanzable sin KYTY_WEAVE" || echo "FALLO"
 exit $fail

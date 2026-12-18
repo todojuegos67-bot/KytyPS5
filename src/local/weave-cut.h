@@ -105,6 +105,27 @@ template <class Ops>
 				}
 				if (++draws >= max_draws) close(pos + dwords);
 				break;
+			case Walk::Kind::Dispatch:
+				// wolv-weave-c (paso 5): un dispatch directo dentro de la parcela (como un draw), si los Ops lo dejan; el
+				// lector aplica lo que cambia del estado (la ola del CS, StateOnly). Si no, lo de antes (Cut).
+				if constexpr (requires { ops.Dispatches(); }) {
+					if (ops.Dispatches()) {
+						// (Draw antes: el estado de la parcela es el de ANTES de su primer paquete, el que compara el
+						// hilo GPU al abrir; luego la ola de este dispatch.)
+						if (!ops.Draw(pos)) {
+							close(pos);
+							return false;
+						}
+						++draws;
+						if (!ops.StateOnly(p, dwords)) {
+							close(pos + dwords);
+							return false;
+						}
+						if (draws >= max_draws) close(pos + dwords);
+						break;
+					}
+				}
+				[[fallthrough]];
 			case Walk::Kind::Cut:
 				close(pos);
 				if (ops.StateOnly(p, dwords)) break;

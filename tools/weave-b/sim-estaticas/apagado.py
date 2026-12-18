@@ -40,6 +40,10 @@ def strip_weave_blocks(s):
     s = re.sub(r'// ---- wolv-weave-b \((2f-b|2h|17-12|18-12c|18-12e|18-12f|18-12g)\) solo weave\n.*?// ---- fin \((2f-b|2h|17-12|18-12c|18-12e|18-12f|18-12g)\)\n', '', s, flags=re.S)
     # (wolv-weave-c, paso 3: escrituras de bufer como deuda) bloques solo del weave
     s = re.sub(r'// ---- wolv-weave-c \(paso 3\) solo weave\n.*?// ---- fin \(paso 3\)\n', '', s, flags=re.S)
+    # (wolv-weave-c, pasos 4-5: dispatches en las parcelas) bloques solo del weave: WeaveDispatchDirect (solo tras
+    # `if (Weave::OffGpuThread())`), sus #include, su declaracion y la rama de CommandProcessor::DispatchDirect (dentro de
+    # `if (Weave::Active())`: sin el weave no se entra).
+    s = re.sub(r'// ---- wolv-weave-c \((paso 5|pasos 4-5)\) solo weave\n.*?// ---- fin \((paso 5|pasos 4-5)\)\n', '', s, flags=re.S)
     # Solo weave en los dos lados: el puente de enlace de WeaveProgramReadsStill (f375f9dd5; solo lo llama el empalme)
     # y su nombre interno; y el candado de rangos que el arreglo de la pantalla negra quita (en la base estaba detras de
     # Weave::Active(): con el weave apagado, un unique_lock diferido sin coger = nada; la resta queda igual).

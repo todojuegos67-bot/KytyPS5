@@ -251,6 +251,13 @@ public:
 	                    uint32_t thread_group_y, uint32_t thread_group_z, uint32_t mode);
 	void DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer, uint64_t args_addr,
 	                      uint32_t mode);
+	// ---- wolv-weave-c (pasos 4-5) solo weave
+	// wolv-weave-c (pasos 4-5): DispatchDirect en un worker del weave (Weave::OffGpuThread()): solo un dispatch limpio
+	// (sin RT/BVH, sin SRT de GPU, programa y pipeline ya hechos, sin diagnosticos encendidos), con sus barreras en su
+	// sitio (WeaveTurn::NoteWorkerBarrier) y sin el mutex del renderizador; lo demas Weave::Refuse (recorte).
+	void WeaveDispatchDirect(CommandBuffer& buffer, uint32_t thread_group_x, uint32_t thread_group_y,
+	                         uint32_t thread_group_z, uint32_t mode);
+	// ---- fin (pasos 4-5)
 	// G4 stage 1 (docs/g4_split_plan_20261102.md), the async-compute thread only: a direct
 	// dispatch prepared without the renderer mutex (registers copied, program looked up in the
 	// thread's own program cache, resource snapshot copied) and queued on this thread; the queue

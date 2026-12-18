@@ -967,3 +967,51 @@ limpio 398/f 4,01 ms/f; espera SRT 6,60 ms/f). Decision: opcion B (los limpios ~
 5. Lector: 0x15 no-RT/no-indirecto/sin SRT de GPU como Walk::Kind Dispatch; en el worker, DispatchDirect con
    `Weave::BufferWrites::Allow on(true)` + GetComputeNoCreate (paso 2) + NoteNextOp; empalme comparando m_sh_ctx.GetCs()
    y NoteComputeLanes/NoteGoodPair en el hilo GPU; linea de dispatches aceptados/f y ms ahorrados.
+
+### wolv-weave-c (18/12 i): PASOS 4-5 HECHOS: los workers preparan los dispatches limpios de la cola grafica
+Rama `wolv-weave-c` desde 41a9567fb. Con KYTY_WEAVE=1 los DISPATCH_DIRECT (0x15) limpios entran en las parcelas y los
+traduce un worker; RT/BVH, indirectos (0x16) y SRT de GPU siguen cortando. Las colas de computo asincronas: no (despues).
+- Lector (weave-walk.h, weave-cut.h, weaveTurn.cpp): `Walk::Kind::Dispatch` (0x15 de 5 dwords sin predicado). Cut::Run lo
+  mete en la parcela como un draw si los Ops tienen `Dispatches()` (WeaveTurn::DispatchesOn: KYTY_WEAVE_DISPATCH distinto
+  de 0, sin KYTY_DISPATCH_RUNS y con las barreras de dispatch); Draw ANTES de StateOnly (el estado guardado es el de antes
+  del primer paquete; luego la ola). WeaveFollowDraw acepta el 0x15 (no toca estado de draw). Ops sin Dispatch/Dispatches
+  (simulaciones antiguas): como antes (Cut).
+- Worker (weave-draw.cpp WorkerOps::Dispatch): WeaveNextDraw + NoteNextOp, DrawScope y `BufferWrites::Allow(true)` SOLO
+  aqui, el manejador; si no apunto su nota (WeaveTurn::NoteDispatch) -> "dispatch-sin-grabar"; corte: DropOp y nota fuera.
+- CommandProcessor::DispatchDirect (graphicsRun.cpp, bloque "(paso 5) solo weave" dentro de `if (Weave::Active())`):
+  worker -> ola + RenderExecutor::DispatchDirect (nada del hilo GPU: censo, notas de cola, SRT_DEFER, RunScan,
+  SrtEarlyComplete); hilo GPU en un tramo empalmado (cola 0) -> ola, `WeaveTurn::SplicedDispatch()` (paga en su paquete
+  NoteComputeLanes, NoteGoodPair, caja negra, PickShader; cuenta seen) y SrtEarlyComplete.
+- PASO 4 + 5 en `RenderExecutor::WeaveDispatchDirect` (renderCompute.cpp, bloque "(pasos 4-5) solo weave"; DispatchDirect
+  lo llama tras `if (Weave::OffGpuThread())`): el mismo orden de grabacion que DispatchDirect+DispatchDirectRecord.
+  Barrera de antes (escrituras de shader) apuntada con NoteWorkerBarrier ANTES de buscar buferes (separa la op en el
+  Ledger) y grabada en su sitio; la de despues (ShaderAccessBarrier) grabada y apuntada tras el dispatch. Sin
+  DispatchRendererLock (como WeaveRendererMutex de los draws). Sin RunScan/DispatchRunPost (runs apagados: si no, corta).
+  Sin DispatchDelta (SpliceChunks mueve CommandSerial/ComputeStateSerial: el delta del hilo GPU no se apoya en lo
+  empalmado). Programa/pipeline: GetComputeProgramNoCreate/GetComputePipelineNoCreate (paso 2). Cortan: grupos 0, CS nulo,
+  modo desconocido o dimensiones de hilos, RT/trazado/BVH, DMA, LDS en bufer, pista dispersa (2ea3957af2daf690), TAA del
+  reescalador, borrados que el hilo GPU consumiria (uniform_fill Image; un bufer escrito que IsMeta), sin HUD (FG),
+  barrier-skip, diagnosticos (volcado, PassCost, RtSnap, ReuseProbe, perfilador GPU, KYTY_LOG_CS_IMAGES).
+- Empalme (OpenBody 5e): `CheckDispatches` rechaza si cambio MetaGeneration ("dispatch-metadatos-cambiados") o
+  WolverineHudless::Wanted() ("dispatch-sin-hud") desde el worker. Las escrituras: Ledger/CheckBufferWrites del paso 3.
+- Linea nueva: `[weave] dispatches aceptados: N/f (... en P parcelas, pagados en su paquete K), ms ahorrados al hilo GPU
+  X ms/f (lo que tardaron los workers en traducirlos)`. Los motivos de corte salen en las lineas de recorte de siempre.
+  El censo ([weave] dispatches cola grafica) ya no cuenta los dispatches hechos por workers.
+- Fallo encontrado por la simulacion antes de subir: el case Kind::Dispatch de Walk::Run no se habia escrito (el worker
+  se saltaba el dispatch sin grabarlo); arreglado y cazado por sim-dispatch (todo DIFERENCIAS).
+- sim-dispatch (`tools/weave-c/sim-dispatch/run.sh`, cabeceras REALES walk/cut/buffer-writes; 3 workers en hilos a la vez
+  que el hilo GPU; GPU que ejecuta AL REVES entre barreras): semillas 1-3 x 200k envios (~2,1 M parcelas, ~3,7 M
+  dispatches empalmados cada una): 0 DIFERENCIAS, 0 descuadres, 0 registros. Errores: 1 (barrera de antes apuntada sin
+  grabar) 16640 dif, 2 (RT sin cortar) 16257 dif, 3 (notas al empalmar) 14926 dif, 6 (sin barrera de despues) 3977 dif,
+  4 (lector sin ola) 88349 rechazos "registros", 7 (dispatch sin Made) 136792 descuadres: cazados. TSan: 0 avisos.
+  sim-camino (2g) sigue OK; sim-worker no enlaza ni en la base (weave.cpp pide LocalPlatform::ProcessCpusIdleTime).
+- syn4 (renderCompute, weaveTurn, graphicsRun, weave-draw): Linux 0; mingw solo pthread.h:236 (base). nm sobre .o
+  compilados: todo lo nuevo definido (ObtainBufferNoCreate en bufferCache.cpp, de antes).
+- apagado-identico.sh: APAGADO = IDENTICO (apagado.py quita los bloques "(paso 5)/(pasos 4-5) solo weave" y compara
+  renderCompute.cpp, render.h y graphicsRun.cpp con 41a9567fb; lo nuevo de renderCompute solo en su bloque; comprobado que
+  quitar la puerta OffGpuThread de RenderExecutor::DispatchDirect da FALLO).
+
+### PENDIENTE tras 4-5
+- Probar en el juego (KYTY_WEAVE=1): mirar `[weave] dispatches aceptados` y `[weave] gpu` (0 extras) y los motivos de corte.
+- Si muchos cortan por "bufer-escrito-dos-veces"/"escritura-sin-barrera" (conservador), afinar el Ledger.
+- Colas de computo asincronas; dispatches con dimensiones de hilos; 0x16 indirectos (siguen cortando).

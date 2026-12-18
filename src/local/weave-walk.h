@@ -159,7 +159,13 @@ inline constexpr uint32_t MarkerTag = 0x68750000u; // un NOP de longitud cero cu
 // recorta la parcela antes.
 // Flush (18/12): EVENT_WRITE de un vaciado parcial (2 dwords; 18/12 c: tambien los eventos de cache y ACQUIRE_MEM): el lector no cambia nada; el worker graba la misma
 // barrera en su sitio (WeaveTurn::WorkerFlush) y el hilo GPU, dentro del tramo empalmado, ya no la graba.
-enum class Kind : uint8_t { Cut, Skip, Marker, Register, Draw, Indirect, Flush };
+// Dispatch (wolv-weave-c, paso 5): DISPATCH_DIRECT (0x15, 5 dwords, sin predicado). El worker lo traduce solo si es un
+// dispatch limpio (RenderExecutor::WeaveDispatchDirect: sin RT/BVH, sin SRT de GPU, pipeline ya hecho; si no, recorte);
+// el lector lo aplica (tamano de ola) y lo cuenta como un draw de la parcela. Unos Ops sin Dispatch()/Dispatches()
+// lo tratan como Cut (lo de antes: las simulaciones de 2f-2j siguen igual).
+// 0x16 (DISPATCH_INDIRECT) sigue siendo Cut.
+inline constexpr uint32_t OpDispatchDirectPacket = 0x15;
+enum class Kind : uint8_t { Cut, Skip, Marker, Register, Draw, Indirect, Flush, Dispatch };
 struct Packet {
 	Kind     kind   = Kind::Cut;
 	uint32_t dwords = 0; // con la cabecera
@@ -215,6 +221,7 @@ struct Packet {
 		case OpDispatchDrawPreamble:
 		case OpDrawIndexOffset2:
 		case OpDrawIndexAuto: return {Kind::Draw, dwords, 0};
+		case OpDispatchDirectPacket: return dwords == 5 ? Packet {Kind::Dispatch, dwords, 0} : Packet {};
 		default: return {};
 	}
 }
@@ -241,10 +248,18 @@ template <class Ops>
 			case Kind::Indirect: taken = ops.Indirect(p, left, why); break;
 			case Kind::Draw: taken = ops.Draw(p, left, why); break;
 			case Kind::Flush: taken = ops.Flush(p, left, why); break;
+			case Kind::Dispatch:
+				// wolv-weave-c (paso 5): sin Dispatch() en los Ops (las simulaciones de antes), corta como antes.
+				if constexpr (requires { ops.Dispatch(p, left, why); }) {
+					taken = ops.Dispatch(p, left, why);
+					break;
+				} else {
+					return "paquete";
+				}
 		}
 		if (why != nullptr) return why;
 		if (taken == 0 || taken > left) return "paquete-largo"; // (el hilo GPU sale con EXIT_IF ahi)
-		if (packet.kind == Kind::Draw) ops.Made(p, taken);
+		if (packet.kind == Kind::Draw || packet.kind == Kind::Dispatch) ops.Made(p, taken);
 		p += taken;
 		ops.Progress(p);
 	}

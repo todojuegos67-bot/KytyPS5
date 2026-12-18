@@ -23,6 +23,7 @@
 #include "weave-cut.h"
 #include "weave-walk.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <memory>
@@ -172,6 +173,29 @@ struct WorkerOps {
 		if (why != nullptr && result.buffer_uses != nullptr) result.buffer_uses->writes.DropOp(); // (paso 3)
 		return why != nullptr ? 0 : taken;
 	}
+	// wolv-weave-c (paso 5): un DISPATCH_DIRECT limpio (Walk::Kind::Dispatch) por su manejador, como un draw: su numero en
+	// las deudas y en las escrituras de bufer, y SOLO aqui las escrituras de bufer apuntadas (BufferWrites::Allow). El
+	// manejador acaba en RenderExecutor::WeaveDispatchDirect, que corta (Weave::Refuse) todo lo que no sea limpio.
+	uint32_t Dispatch(const uint32_t* p, uint64_t left, const char*& why) {
+		uint32_t taken = 0;
+		Libs::Graphics::WeaveNextDraw();
+		Libs::Graphics::WeaveTurn::NoteNextOp();
+		const size_t notes = result.buffer_uses != nullptr ? result.buffer_uses->dispatches.size() : 0;
+		{
+			const DrawScope                     scope(worker);
+			const Weave::BufferWrites::Allow    allow(true);
+			taken = RunHandler(cp, p, left, total, why);
+		}
+		const char* distrust = TakeDistrust();
+		if (why == nullptr) why = distrust;
+		if (why == nullptr && (result.buffer_uses == nullptr || result.buffer_uses->dispatches.size() != notes + 1))
+			why = "dispatch-sin-grabar"; // (el manejador no llego a grabarlo: lo hace el hilo GPU)
+		if (why != nullptr && result.buffer_uses != nullptr) {
+			result.buffer_uses->writes.DropOp();
+			result.buffer_uses->dispatches.resize(std::min(notes, result.buffer_uses->dispatches.size()));
+		}
+		return why != nullptr ? 0 : taken;
+	}
 	void Made(const uint32_t* p, uint32_t dwords) {
 		Weave::Made made;
 		made.packet     = parcel.guest + (p - copy);
@@ -252,8 +276,7 @@ void Make(uint32_t worker, Parcel& parcel) {
 	// (2h) los buferes que tomen sus draws, y las epocas de registro desde las que el empalme los comprueba (leidas
 	// antes de cualquier busqueda: un registro posterior se ve).
 	if (result.buffer_uses == nullptr) result.buffer_uses = std::make_shared<Libs::Graphics::WeaveBufferUses>();
-	result.buffer_uses->list.clear();
-	result.buffer_uses->writes.Clear(); // (paso 3)
+	result.buffer_uses->Clear(); // (paso 3; paso 5: y los dispatches)
 	result.buffer_epoch = t.renderer->GetBufferCache().RegistrationEpoch();
 	result.image_epoch  = t.renderer->GetTextureCache().ResolutionEpoch();
 
@@ -290,8 +313,7 @@ void Make(uint32_t worker, Parcel& parcel) {
 		result.pass.reset();
 		result.reads.reset();
 		(void)TakeDistrust();
-		result.buffer_uses->list.clear();
-		result.buffer_uses->writes.Clear(); // (paso 3)
+		result.buffer_uses->Clear(); // (paso 3; paso 5: y los dispatches)
 		result.buffer_epoch = t.renderer->GetBufferCache().RegistrationEpoch();
 		result.image_epoch  = t.renderer->GetTextureCache().ResolutionEpoch();
 		slab.heap->WeaveSlabReset();
@@ -356,8 +378,7 @@ void Release(Parcel& parcel) {
 		parcel.result->made.clear();
 		if (parcel.result->debts != nullptr) parcel.result->debts->Clear();
 		if (parcel.result->buffer_uses != nullptr) {
-			parcel.result->buffer_uses->list.clear();
-			parcel.result->buffer_uses->writes.Clear(); // (paso 3)
+			parcel.result->buffer_uses->Clear(); // (paso 3; paso 5: y los dispatches)
 		}
 		GiveSlab(*parcel.result); // (2f-b) con el tick del envio que la uso (0: no se empalmo)
 	}

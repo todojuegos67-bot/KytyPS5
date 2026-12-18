@@ -1,6 +1,12 @@
 #include "common/proConfig.h"
 #include "common/assert.h"
 #include "local/weave-dispatch-census.h" // wolv-weave-c: censo de dispatches (solo con el weave)
+// ---- wolv-weave-c (pasos 4-5) solo weave
+#include "local/weave.h"                  // wolv-weave-c (paso 5): Weave::Refuse, OffGpuThread
+#include "graphics/guest_gpu/weaveTurn.h" // wolv-weave-c (paso 5): NoteDispatch, NoteWorkerBarrier
+#include "graphics/host_gpu/renderer/pipeline/weaveComputeLookup.h"
+#include "graphics/host_gpu/renderer/pipeline/weaveProgramLookup.h"
+// ---- fin (pasos 4-5)
 #include <fmt/format.h>
 #include "common/common.h"
 #include "common/emulatorConfig.h"
@@ -1674,10 +1680,147 @@ void RenderExecutor::CaptureDispatchDelta(const void* owner, const ShaderCompute
 	}
 }
 
+// ---- wolv-weave-c (pasos 4-5) solo weave
+// El DispatchDirect + DispatchDirectRecord del hilo GPU para un worker del weave, en el mismo orden de grabacion, solo
+// para un dispatch limpio. Lo que el hilo GPU haria y el worker no puede hacer igual corta (Weave::Refuse: el recorte deja
+// el dispatch y lo que sigue al hilo GPU, como sin weave):
+// - Paso 4 (barreras): la barrera de antes (escrituras de shader) y la de despues (ShaderAccessBarrier), grabadas en su
+//   sitio y apuntadas (WeaveTurn::NoteWorkerBarrier) para el Ledger de escrituras de bufer (paso 3). La de antes se apunta
+//   antes de buscar los buferes (cuenta para separar esta op de las anteriores), la de despues tras el dispatch. Sin
+//   KYTY_DISPATCH_RUNS (RunScan y DispatchRunPost miran paquetes por delante desde el hilo GPU: el lector no mete
+//   dispatches con ellos encendidos, y aqui se corta), sin KYTY_EMU_BARRIER_SKIP/KYTY_BARRIER_SKIP y con las barreras de
+//   dispatch (DispatchSyncEnabled, sin SkipDispatchBarrier). DispatchRendererLock: el worker no lo coge (como los draws,
+//   WeaveRendererMutex de renderDraw.cpp): lo que toca va con los candados de las caches o es suyo (executor, Recorder).
+// - Paso 5: programa y pipeline sin crear (GetComputeProgramNoCreate/GetComputePipelineNoCreate, paso 2), escrituras de
+//   bufer como deuda (BufferWrites::Allow lo pone WorkerOps::Dispatch), imagenes como deuda (2f-b), sin DispatchDelta
+//   (el empalme mueve CommandSerial/ComputeStateSerial: el delta del hilo GPU no se apoya en lo empalmado).
+// Cortan: grupos 0, CS nulo, bits de modo desconocidos o dimensiones de hilos, RT/trazado/BVH, DMA (BDA y su
+// recuperacion), LDS en bufer, la pista dispersa, el TAA cambiado por el reescalador, los borrados que el hilo GPU
+// consumiria (metadatos e imagen uniforme), la imagen sin HUD de la generacion de fotogramas, y los diagnosticos
+// encendidos (volcado, PassCost, RtSnap, ReuseProbe, perfilador de GPU, KYTY_LOG_CS_IMAGES).
+void RenderExecutor::WeaveDispatchDirect(CommandBuffer& buffer, uint32_t thread_group_x, uint32_t thread_group_y,
+                                         uint32_t thread_group_z, uint32_t mode) {
+	const auto start = std::chrono::steady_clock::now();
+	if (buffer.IsInvalid()) Weave::Refuse("dispatch-bufer");
+	if (DispatchRunsEnabled()) Weave::Refuse("dispatch-runs");
+	if (!DispatchSyncEnabled() || SyncToggle::SkipDispatchBarrier()) Weave::Refuse("dispatch-sin-barreras");
+	if (BarrierSkip::Enabled() || BarrierSkip::EmuEnabled()) Weave::Refuse("dispatch-barrier-skip");
+	if (Config::GraphicsDebugDumpEnabled() || PassCost::Enabled() || RtSnap::Enabled() || ReuseProbe::Enabled() ||
+	    Profiler::g_counters || std::getenv("KYTY_LOG_CS_IMAGES") != nullptr)
+		Weave::Refuse("dispatch-diagnostico");
+	if (Config::TaaUpscaleEnabled()) Weave::Refuse("dispatch-taa");
+	const bool hudless = WolverineHudless::Wanted();
+	if (hudless) Weave::Refuse("dispatch-sin-hud");
+	m_context.GetCommandScheduler().PopPendingOperations();
+	auto& ctx    = buffer.GetRegisters();
+	auto& sh_ctx = buffer.GetShaders();
+	if (thread_group_x == 0 || thread_group_y == 0 || thread_group_z == 0) Weave::Refuse("dispatch-vacio");
+	const auto& cs_regs = sh_ctx.GetCs();
+	if (cs_regs.cs_regs.data_addr == 0) Weave::Refuse("dispatch-cs-nulo");
+	constexpr uint32_t KnownModeBits = 0x41u | 0xa038u, UseThreadDimensions = 1u << 5u;
+	if ((mode & ~KnownModeBits) != 0 || (mode & UseThreadDimensions) != 0) Weave::Refuse("dispatch-modo");
+
+	ShaderComputeInputInfo input_info {};
+	input_info.dispatch_thread_dimensions = false;
+	input_info.workgroup_counts[0]        = thread_group_x;
+	input_info.workgroup_counts[1]        = thread_group_y;
+	input_info.workgroup_counts[2]        = thread_group_z;
+	WeaveProgram::Lookup lookup;
+	WeaveCompute::Lookup compute_lookup;
+	const ShaderProgram  compute_program = m_context.GetPipelineCache().GetComputeProgramNoCreate(
+        cs_regs, ctx.GetShaderRegisters(), input_info, WeaveProgram::ThreadWorker(), lookup, compute_lookup);
+	if (lookup.miss != WeaveProgram::Miss::None) Weave::Refuse(WeaveProgram::MissName(lookup.miss));
+	if (compute_lookup.miss != WeaveCompute::Miss::None) Weave::Refuse(WeaveCompute::MissName(compute_lookup.miss));
+	if (!compute_program || input_info.stage.program == nullptr || input_info.stage.resources == nullptr)
+		Weave::Refuse("computo-sin-programa");
+	const auto& program   = *input_info.stage.program;
+	const auto& resources = *input_info.stage.resources;
+	if (compute_program.rt_callables != nullptr || RtCost::UsesBvh(program.shader_hash)) Weave::Refuse("computo-rt");
+	if (program.info.uses_dma) Weave::Refuse("computo-dma");
+	if (program.shader_hash == 0x2ea3957af2daf690ull) Weave::Refuse("computo-pista-dispersa"); // (PrepareSparseWriteHint)
+	if (ShaderRecompiler::IR::FindBinding(program.bindings, ShaderRecompiler::IR::DescriptorBindingKind::SharedMemory) !=
+	    nullptr)
+		Weave::Refuse("computo-lds");
+	// Los borrados que DispatchDirectRecord consumiria en vez del dispatch (TryConsumeComputeMetaClear/ImageClear): el
+	// worker no los hace; si el dispatch podria serlo, corta. La generacion de metadatos va en la nota (el empalme la
+	// compara: un IsMeta nuevo despues no se ve aqui).
+	auto&          textures = m_context.GetTextureCache();
+	const uint64_t meta     = textures.MetaGeneration();
+	if (resources.specialization_reads.empty()) {
+		if (resources.uniform_fill.kind == ShaderRecompiler::IR::UniformFillKind::Image) Weave::Refuse("computo-borrado");
+		if (resources.buffers.size() != program.info.buffers.size()) Weave::Refuse("computo-buferes");
+		for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
+			const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
+			if (textures.IsMeta(descriptor.Base48())) Weave::Refuse("computo-metadatos");
+		}
+	}
+	buffer.EndRendering();
+	WeaveCompute::Lookup pipeline_lookup;
+	auto* pipeline_ptr = m_context.GetPipelineCache().GetComputePipelineNoCreate(compute_program, pipeline_lookup);
+	if (pipeline_lookup.miss != WeaveCompute::Miss::None) Weave::Refuse(WeaveCompute::MissName(pipeline_lookup.miss));
+	if (pipeline_ptr == nullptr || pipeline_ptr->ray_tracing || !pipeline_ptr->pipeline) Weave::Refuse("computo-rt");
+	auto& pipeline = *pipeline_ptr;
+
+	auto& bindings = m_compute_bindings;
+	PrepareBindings(input_info.stage, bindings);
+	if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
+		std::copy(std::begin(input_info.dispatch_threads_num), std::end(input_info.dispatch_threads_num),
+		          bindings.shader_data.begin() + program.bindings.dispatch_thread_dword);
+	}
+	// Paso 4: la barrera de antes del dispatch (la graba abajo, en su sitio) se apunta ya, antes de buscar buferes:
+	// separa esta op de las anteriores en el Ledger.
+	const bool has_storage_writes = HasShaderBufferWrites(input_info.stage) ||
+	                          std::any_of(program.info.images.begin(), program.info.images.end(), [](const auto& image) {
+		                          return image.written &&
+		                                 image.resource_class == ShaderRecompiler::IR::ImageResourceClass::Storage;
+	                          });
+	if (has_storage_writes) WeaveTurn::NoteWorkerBarrier();
+	FindBuffers(bindings);
+	if (!SingleRebind() || !SyncToggle::HotPath()) RebindImages(bindings);
+	if (!SingleRebind()) RebindBuffers(bindings);
+	RebindImages(bindings);
+	uint64_t join_epoch = m_context.GetBufferCache().UnregisterEpoch();
+	RebindBuffers(bindings);
+	{
+		PreparedBindings* join_stage = &bindings;
+		(void)RebindAfterJoin(std::span {&join_stage, 1u}, join_epoch, "dispatch");
+	}
+	const auto        vk_buffer        = buffer.Recorder();
+	PreparedBindings* descriptor_stage = &bindings;
+	m_delta_push                       = false;
+	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline, std::span {&descriptor_stage, 1u});
+	if (has_storage_writes) {
+		const BarrierReason::Tag reason_tag_(BarrierReason::OwnPre);
+		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	}
+	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+	vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
+	{
+		const BarrierReason::Tag reason_tag_(BarrierReason::OwnPost);
+		ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	}
+	WeaveTurn::NoteWorkerBarrier(); // (paso 4: la de despues, en su sitio)
+	ResetBindings();
+	WeaveDispatchNote note;
+	note.hash            = program.shader_hash;
+	note.cs_addr         = cs_regs.cs_regs.data_addr;
+	note.lanes           = program.wave_size == 64u && input_info.host_subgroup_size == 32u ? 2u : 1u;
+	note.meta_generation = meta;
+	note.hudless         = hudless;
+	note.ns              = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+	WeaveTurn::NoteDispatch(note);
+}
+// ---- fin (pasos 4-5)
+
 void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
                                     uint32_t thread_group_x, uint32_t thread_group_y,
                                     uint32_t thread_group_z, uint32_t mode) {
 	EXIT_IF(buffer.IsInvalid());
+	if (Weave::OffGpuThread()) [[unlikely]] { // wolv-weave-c (paso 5): un worker del weave
+		WeaveDispatchDirect(buffer, thread_group_x, thread_group_y, thread_group_z, mode);
+		return;
+	}
 	// KYTY_CPU_COST: the self time of these two phases is what was "(draw/dispatch own)" inside the
 	// renderer (lock, skip list, inputs; then notes, clears, sparse hint, shared memory).
 	const CpuCost::Phase executor_phase_("Dispatch::Executor");
