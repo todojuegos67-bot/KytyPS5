@@ -1721,6 +1721,12 @@ static const bool g_async_pipelines = [] {
 	const char* value = std::getenv("KYTY_ASYNC_PIPELINES");
 	return value == nullptr || value[0] != '0';
 }();
+// Keep prefetch and worker compilation, but consume each required graphics job in draw order.
+// A driver stall can still stall the draw. Do not bypass the historical slow-pipeline list.
+static const bool g_wait_for_graphics = [] {
+	const char* value = std::getenv("KYTY_WAIT_FOR_GRAPHICS");
+	return value != nullptr && value[0] == '1';
+}();
 // Pipelines whose stages are this small (SPIR-V words, all stages; KYTY_PIPELINE_SYNC_WORDS)
 // compile on the GPU thread: a few milliseconds, and their draws are never skipped. A skipped
 // draw is lost for good when the game draws it once into a cached layer: the title's UI drew its
@@ -1958,6 +1964,17 @@ public:
 	bool Wait(const PendingGraphicsPipeline& job, std::chrono::milliseconds budget) {
 		KYTY_PROFILER_BLOCK("PipelineCompiler::Wait");
 		std::unique_lock lock(m_mutex);
+		if (g_wait_for_graphics) {
+			// Run publishes done under this mutex. Release it during both the wait and logging.
+			const auto ready = [&] { return m_stopped || job.done.load(std::memory_order_acquire); };
+			while (!m_done.wait_for(lock, std::chrono::seconds(5), ready)) {
+				lock.unlock();
+				std::fprintf(stderr, "[graphics-wait] pending VS=%016" PRIx64 " PS=%016" PRIx64 "\n",
+				             job.vs_hash, job.ps_hash);
+				lock.lock();
+			}
+			return job.done.load(std::memory_order_acquire);
+		}
 		return m_done.wait_for(lock, budget,
 		                       [&job] { return job.done.load(std::memory_order_acquire); });
 	}
@@ -1973,6 +1990,7 @@ public:
 			m_queue.clear();
 		}
 		m_work.notify_all();
+		m_done.notify_all();
 		for (auto& thread: m_threads) {
 			thread.join();
 		}
@@ -2039,6 +2057,9 @@ private:
 // draws, which a game may draw once, translate at once, as their pipelines compile at once.
 // Compute always translates at once: a skipped dispatch can leave data unwritten.
 static const bool g_async_translation = [] {
+	// Translation workers return an empty program on first use. Resolve actual misses here
+	// while keeping disk prefetch, library warming and the pipeline workers independent.
+	if (g_wait_for_graphics) return false;
 	const char* value = std::getenv("KYTY_ASYNC_TRANSLATION");
 	return value == nullptr || value[0] != '0';
 }();
@@ -4155,6 +4176,15 @@ struct PipelineCache::ProgramCache {
 				key.push_back(0x5254434bu); // "KCTR": a callable split's key
 				key.push_back(rt_split_done ? 1u : 0u);
 				if (!rt_split_done) {
+					// A target may not be streamed in yet. The same program can resolve
+					// successfully on a later dispatch, so do not mark it unsupported.
+					static std::atomic<uint64_t> pending {0};
+					const auto count = pending.fetch_add(1, std::memory_order_relaxed) + 1;
+					if (count <= 16 || (count & (count - 1)) == 0) {
+						std::fprintf(stderr, "[rt-split-pending] %016llx attempt %llu: %s\n",
+						             static_cast<unsigned long long>(params.hash),
+						             static_cast<unsigned long long>(count), rt_split_reason.c_str());
+					}
 					return;
 				}
 				if (rt_split_code.skipped_targets != 0) {
@@ -4459,10 +4489,13 @@ struct PipelineCache::ProgramCache {
 			if (fast_hit == nullptr) {
 				KYTY_PROFILER_BLOCK("ProgramCache::ExpandFunctions");
 				const auto expand_start = std::chrono::steady_clock::now();
-				ExpandShaderFunctions(params, user_data, input_info.wave_size,
-				                      lookup_key.function_code);
 				if (rt_callables) {
+					DumpRtSplit(params, user_data, input_info.wave_size);
 					rt_key_from_split();
+					if (!rt_split_done) return ShaderProgram {};
+				} else {
+					ExpandShaderFunctions(params, user_data, input_info.wave_size,
+					                      lookup_key.function_code);
 				}
 				// v438zl: [expand-slow]. A dispatch with inputs not seen before expands its
 				// functions on the GPU thread before its program, or its refusal, is known. For
@@ -4810,10 +4843,13 @@ struct PipelineCache::ProgramCache {
 		if (fast_hit != nullptr) {
 			// No permutation fits: the compile below needs the expanded code.
 			if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
-				ExpandShaderFunctions(params, user_data, input_info.wave_size,
-				                      lookup_key.function_code);
 				if (rt_callables) {
+					DumpRtSplit(params, user_data, input_info.wave_size);
 					rt_key_from_split();
+					if (!rt_split_done) return ShaderProgram {};
+				} else {
+					ExpandShaderFunctions(params, user_data, input_info.wave_size,
+					                      lookup_key.function_code);
 				}
 			}
 		}
@@ -4871,26 +4907,18 @@ struct PipelineCache::ProgramCache {
 		DumpShaderOriginal(stage_name, options.shader_hash, params.code);
 		options.non_fatal = ShaderFailureNonFatal();
 		options.bindless_images = bindless_images;
-		auto compile_code = lookup_key.function_code.empty()
+		auto compile_code = rt_callables || lookup_key.function_code.empty()
 		                        ? params.code
 		                        : std::span<const uint32_t>(lookup_key.function_code);
 		// v440 M3: the callable split (main as ray generation, each call target as a callable)
-		// instead of the inlined code; the program key stays the expanded code's.
+		// uses its generation key and never consumes an inlined program.
 		ShaderRecompiler::IR::RtSplitInput         rt_split;
 		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 			if (rt_callables) {
 				if (lookup_key.function_code.empty() || lookup_key.function_code[0] != 0x5254434bu) {
 					rt_key_from_split(); // (a lookup that found its entry without expanding)
 				}
-				if (!rt_split_done) {
-					static std::atomic<uint32_t> logged {0};
-					if (logged.fetch_add(1) < 16) {
-						std::fprintf(stderr, "[rt-callables] %016llx: no callable split: %s\n",
-						             static_cast<unsigned long long>(params.hash), rt_split_reason.c_str());
-					}
-					unsupported.insert(lookup_key);
-					return ShaderProgram {};
-				}
+				if (!rt_split_done) return ShaderProgram {}; // pending live target table
 				rt_split.generation = rt_split_generation;
 				rt_split.safe_from  = rt_split_safe_from;
 				rt_split.call_pc    = rt_split_code.call_pc;
@@ -7269,8 +7297,12 @@ PipelineCache::PipelineCache(GraphicContext& graphics)
 			return std::clamp(std::thread::hardware_concurrency() / 3u, 2u, 8u);
 		}();
 		m_compiler         = std::make_unique<PipelineCompiler>(threads);
-		PipelineCacheLog("Vulkan pipelines: compiled on {} worker threads (wait {} ms)", threads,
-		                 g_pipeline_wait.count());
+		if (g_wait_for_graphics) {
+			PipelineCacheLog("Vulkan pipelines: {} worker threads, waiting for required graphics jobs", threads);
+		} else {
+			PipelineCacheLog("Vulkan pipelines: compiled on {} worker threads (wait {} ms)", threads,
+			                 g_pipeline_wait.count());
+		}
 	}
 	// The device layer has set the emitter's switches by now (vulkanWindow.cpp, before the render
 	// context is created), so the session key the replay builds is the one Get will build.
@@ -8508,6 +8540,15 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(
 
 bool PipelineCache::FinishPending(Pipeline& pipeline) {
 	auto& job = *pipeline.pending;
+	if (g_wait_for_graphics && !job.done.load(std::memory_order_acquire) && m_compiler != nullptr) {
+		// Stop clears queued jobs but may still be joining a running job. Never duplicate a
+		// potentially in-flight driver call, even on a cache hit during shutdown.
+		if (!m_compiler->Wait(job, std::chrono::milliseconds(0))) {
+			std::fprintf(stderr, "[graphics-wait] failed: compiler stopped VS=%016" PRIx64 " PS=%016" PRIx64 "\n",
+			             job.vs_hash, job.ps_hash);
+			return false;
+		}
+	}
 	if (!job.done.load(std::memory_order_acquire)) {
 		if (m_compiler != nullptr && !m_compiler->Stopped()) {
 			return false;
@@ -8935,7 +8976,7 @@ PipelineCache::Pipeline* PipelineCache::TryGetGraphicsPipeline(
 			const char* value = std::getenv("KYTY_PIPELINE_URGENT_FIRST");
 			return value == nullptr || value[0] != '0';
 		}();
-		m_compiler->Submit(job, urgent_first && !background);
+		m_compiler->Submit(job, urgent_first && (!background || g_wait_for_graphics));
 		{
 			const auto wait_begin = std::chrono::steady_clock::now();
 			const CpuCost::Phase wait_phase_("Pipeline::WaitWorker");

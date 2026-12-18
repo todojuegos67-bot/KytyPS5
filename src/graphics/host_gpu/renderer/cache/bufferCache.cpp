@@ -5290,6 +5290,14 @@ static void ReportBigSync() {
 	             static_cast<double>(gens) / s);
 }
 
+// The memo size is normally a power of two. Mix high address bits into the low bits so
+// aligned ranges of the same size do not all compete for a small subset of its slots.
+static uint64_t SyncMemoHashFinalizer(uint64_t value) {
+	value = (value ^ (value >> 30u)) * 0xbf58476d1ce4e5b9ull;
+	value = (value ^ (value >> 27u)) * 0x94d049bb133111ebull;
+	return value ^ (value >> 31u);
+}
+
 bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
                                     bool is_texel_buffer) {
 	KYTY_PROFILER_FUNCTION();
@@ -5381,9 +5389,14 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	static uint64_t                   memo_hits = 0, memo_calls = 0;
 	SyncMemo*                         slot      = nullptr;
 	if (skip_repeats && !is_texel_buffer) {
+		static const bool mix_memo_hash = [] {
+			const char* value = std::getenv("KYTY_SYNC_MEMO_HASH");
+			return value != nullptr && value[0] == '1';
+		}();
+		const uint64_t hash =
+		    (vaddr >> 4u) ^ (size * 0x9e3779b97f4a7c15ull) ^ (is_written ? 0x5bd1e995u : 0u);
 		const auto index = static_cast<size_t>(
-		    ((vaddr >> 4u) ^ (size * 0x9e3779b97f4a7c15ull) ^ (is_written ? 0x5bd1e995u : 0u)) %
-		    memo.size());
+		    (mix_memo_hash ? SyncMemoHashFinalizer(hash) : hash) % memo.size());
 		slot = &memo[index];
 		memo_calls++;
 		if (slot->buffer == &buffer && slot->vaddr == vaddr && slot->size == size &&
