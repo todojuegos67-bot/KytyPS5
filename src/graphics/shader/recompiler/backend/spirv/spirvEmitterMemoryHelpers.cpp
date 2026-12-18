@@ -946,6 +946,17 @@ uint32_t EmitAtomicOperation(ValueEmitContext& ctx, const IR::Inst& inst, uint32
 	const auto old    = ctx.state.builder.AllocateId();
 	const bool wide   = inst.GetType() == IR::Type::U64;
 	const auto type   = wide ? TypeScalarU64(ctx.state) : TypeU32(ctx.state);
+	// Wolverine's bottom-up BVH refit publishes a child's bounds before decrementing the
+	// parent counter. The last arriving lane then reads all children. A relaxed atomic and
+	// a fence after it cannot order the stores before publication of that counter.
+	const bool refit_counter = ctx.state.program.shader_hash == 0xbad108e74fb72e9full &&
+	                           scope == spv::ScopeDevice &&
+	                           (inst.GetOpcode() == IR::ValueOpcode::BufferAtomicISub32 ||
+	                            inst.GetOpcode() == IR::ValueOpcode::BufferAtomicOr32);
+	const auto semantics = refit_counter
+	                           ? uint32_t(spv::MemorySemanticsAcquireReleaseMask |
+	                                      spv::MemorySemanticsUniformMemoryMask)
+	                           : uint32_t(spv::MemorySemanticsMaskNone);
 	if (opcode == spv::OpAtomicCompareExchange) {
 		const auto desired    = ctx.Arg(inst, inst.NumArgs() - 3);
 		const auto comparator = ctx.Arg(inst, inst.NumArgs() - 2);
@@ -958,7 +969,7 @@ uint32_t EmitAtomicOperation(ValueEmitContext& ctx, const IR::Inst& inst, uint32
 		if (wide) value = Unary(ctx.state, spv::OpBitcast, type, value);
 		ctx.state.builder.AddFunction(opcode, type, old, pointer,
 		                              ConstantU32(ctx.state, scope),
-		                              ConstantU32(ctx.state, spv::MemorySemanticsMaskNone), value);
+		                              ConstantU32(ctx.state, semantics), value);
 	}
 	return wide ? Unary(ctx.state, spv::OpBitcast, TypeU64(ctx.state), old) : old;
 }

@@ -411,6 +411,30 @@ bool RtCallablesFor(uint64_t shader_hash) {
 	return hashes.contains(shader_hash);
 }
 
+// Diagnostic selectors accept complete 64-bit hexadecimal hashes only.
+static std::unordered_set<uint64_t> ParseExactShaderHashes(const char* list) {
+	std::unordered_set<uint64_t> values;
+	if (list == nullptr) return values;
+	std::string_view rest(list);
+	while (!rest.empty()) {
+		const auto end = rest.find_first_of(",; ");
+		const auto token = rest.substr(0, end);
+		rest = end == std::string_view::npos ? std::string_view() : rest.substr(end + 1);
+		if (token.size() == 16 &&
+		    token.find_first_not_of("0123456789abcdefABCDEF") == std::string_view::npos) {
+			values.insert(std::strtoull(std::string(token).c_str(), nullptr, 16));
+		}
+	}
+	return values;
+}
+
+// Raw callable captures of selected compute programs, including skipped programs.
+static bool RtSplitDumpRequested(uint64_t hash) {
+	static const auto hashes = ParseExactShaderHashes(
+	    std::getenv("KYTY_DUMP_GAVE_UP") != nullptr ? std::getenv("KYTY_RT_SPLIT_DUMP") : nullptr);
+	return hash != 0 && hashes.contains(hash);
+}
+
 // Shader translations longer than half a second are named ([slow-translate]): a title-screen stall
 // (10-26) had one translator thread busy for minutes while the GPU thread waited.
 // v438q: a translation that runs longer than KYTY_TRANSLATE_ABANDON_S (default 60; 0: never), or
@@ -1545,6 +1569,14 @@ bool SkipShaderRequested(uint64_t shader_hash) {
 		if (const char* value = std::getenv("KYTY_SKIP_SHADER_HASHES"); value != nullptr) {
 			parse(value);
 		}
+		// Selective override for controlled RT tests. The dynamic skip file still
+		// has priority, so a bad shader can be disabled again during the session.
+		const auto reenabled = ParseExactShaderHashes(std::getenv("KYTY_RT_REENABLE_HASHES"));
+		std::erase_if(result, [&](uint64_t hash) {
+			if (!reenabled.contains(hash)) return false;
+			std::fprintf(stderr, "[rt-reenable] 0x%016" PRIx64 " removed from startup skip list\n", hash);
+			return true;
+		});
 		for (const auto hash: result) {
 			LOGF("ProgramCache: skipping the draws and dispatches of shader 0x%016" PRIx64 "\n",
 			     hash);
@@ -4083,6 +4115,11 @@ struct PipelineCache::ProgramCache {
 		}
 
 		if (SkipShaderRequested(params.hash)) {
+			if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+				// This opt-in diagnostic receives a sample of the live CS registers.
+				DumpRtSplit(params, std::span(params.user_data).first(params.user_data_count),
+				            input_info.wave_size);
+			}
 			Profiler::Add(Profiler::Counter::SkippedSkipList);
 			LogSkip("skip-list", StageLabel(stage), params.hash, 0);
 			Profiler::CommandZone::Annotate("skipped %s %016" PRIx64 ": skip list", StageLabel(stage),
@@ -6371,6 +6408,108 @@ struct PipelineCache::ProgramCache {
 		return XXH3_64bits_withSeed(user_data.data(), user_data.size_bytes(), seed);
 	}
 
+	static void DumpRtSplit(const ShaderParams& params, std::span<const uint32_t> user_data,
+	                        uint32_t wave_size) {
+		// v440: KYTY_RT_SPLIT_DUMP=<hash,...> with KYTY_DUMP_GAVE_UP=<folder>: the callable split of
+		// those shaders (main with the call as s_nop, each target's code, the call's registers and
+		// the user data), once per shader, for the offline translator work.
+		if (RtSplitDumpRequested(params.hash)) {
+			static std::mutex                           split_mutex;
+			static std::unordered_map<uint64_t, size_t> split_done; // targets in the last dump
+			const char*                                 folder = std::getenv("KYTY_DUMP_GAVE_UP");
+			std::lock_guard                             split_lock(split_mutex);
+			// Resolving live target tables can read guest memory. A periodic sample is sufficient:
+			// this diagnostic must not turn every skipped dispatch into an expansion.
+			static std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> sampled;
+			const auto now = std::chrono::steady_clock::now();
+			if (const auto it = sampled.find(params.hash);
+			    it != sampled.end() && now - it->second < std::chrono::seconds(2)) return;
+			sampled[params.hash] = now;
+			ShaderRecompiler::Decoder::ShaderCallSplit  split;
+			std::string                                 split_reason;
+			bool                                        split_ok = false;
+			if (folder != nullptr) {
+				split_ok = ShaderRecompiler::Decoder::SplitShaderCalls(
+				    params.code, params.Base(), user_data,
+				    [](uint64_t address, std::span<uint32_t> words) {
+					    return ReadShaderGuestMemoryRaw(nullptr, address, words);
+				    },
+				    wave_size, split, split_reason);
+			}
+			const auto write = [&](const std::string& name, std::span<const uint32_t> words) {
+				if (FILE* file = std::fopen(fmt::format("{}/{}", folder, name).c_str(), "wb"); file != nullptr) {
+					const auto count = std::fwrite(words.data(), 4, words.size(), file);
+					const bool closed = std::fclose(file) == 0;
+					return count == words.size() && closed;
+				}
+				return false;
+			};
+			// Written again whenever the shader has more targets than in its last dump.
+			if (const auto [last, fresh] = split_done.try_emplace(params.hash, 0);
+			    folder != nullptr && (fresh || split.targets.size() > last->second) &&
+			    (last->second = split.targets.size(), true)) {
+				std::string meta = fmt::format("hash {:016x}\nok {}\nreason {}\nwave {}\nbase {:x}\ncall_pc {:x}\nsource s{}\nreturn s{}\nuser_data",
+				                               params.hash, split_ok ? 1 : 0, split_reason, wave_size, params.Base(),
+				                               split.call_pc, split.source_reg, split.return_reg);
+				for (const auto value: user_data) {
+					meta += fmt::format(" {:x}", value);
+				}
+				meta += fmt::format("\nskipped_targets {}\nskipped_reason {}\ntargets {}\n",
+				                    split.skipped_targets, split.skipped_reason, split.targets.size());
+				for (size_t index = 0; index < split.targets.size(); index++) {
+					meta += fmt::format("t{} {:x} {} words\n", index, split.targets[index].address,
+					                    split.targets[index].code.size());
+					write(fmt::format("rt_{:016x}_t{}.bin", params.hash, index), split.targets[index].code);
+				}
+				write(fmt::format("rt_{:016x}_main.bin", params.hash), split.main_code);
+				if (!split_ok && split.main_code.empty()) {
+					write(fmt::format("rt_{:016x}_original.bin", params.hash), params.code);
+				}
+				if (FILE* file = std::fopen(fmt::format("{}/rt_{:016x}_meta.txt", folder, params.hash).c_str(), "wb");
+				    file != nullptr) {
+					std::fwrite(meta.data(), 1, meta.size(), file);
+					std::fclose(file);
+				}
+				std::fprintf(stderr, "[rt-split] %016llx: %s, %zu targets%s%s\n",
+				             static_cast<unsigned long long>(params.hash), split_ok ? "ok" : "failed",
+				             split.targets.size(), split_reason.empty() ? "" : ": ", split_reason.c_str());
+			}
+			// A refit shader has several call sites, so the one-site callable split
+			// cannot represent it. Capture a successful original inline expansion
+			// for offline translation. No shader is compiled or dispatched here.
+			if (!split_ok && params.hash == 0xc4df2a00067e0666ull && folder != nullptr) {
+				static bool expanded_saved = false;
+				static unsigned expansion_attempts = 0;
+				if (!expanded_saved && expansion_attempts < 12) {
+					++expansion_attempts;
+					std::vector<uint32_t> expanded;
+					std::string reason;
+					const bool ok = ShaderRecompiler::Decoder::InlineShaderFunctions(
+					    params.code, params.Base(), user_data,
+					    [](uint64_t address, std::span<uint32_t> words) {
+						    return ReadShaderGuestMemoryRaw(nullptr, address, words);
+					    }, expanded, reason, wave_size);
+					if (ok && !expanded.empty()) {
+						const bool written = write(fmt::format("rt_{:016x}_expanded.bin", params.hash), expanded);
+						std::string meta = fmt::format("wave {}\nbase {:x}\nwords {}\nuser_data",
+						                               wave_size, params.Base(), expanded.size());
+						for (const auto word: user_data) meta += fmt::format(" {:x}", word);
+						meta += "\n";
+						const auto path = fmt::format("{}/rt_{:016x}_expanded_meta.txt", folder, params.hash);
+						if (FILE* file = std::fopen(path.c_str(), "wb"); file != nullptr) {
+							const auto count = std::fwrite(meta.data(), 1, meta.size(), file);
+							const bool closed = std::fclose(file) == 0;
+							expanded_saved = written && count == meta.size() && closed;
+						}
+					}
+					std::fprintf(stderr, "[rt-expanded] %016llx attempt %u: %s (%zu words) %s\n",
+					             static_cast<unsigned long long>(params.hash), expansion_attempts,
+					             ok ? "ok" : "failed", expanded.size(), reason.c_str());
+				}
+			}
+		}
+	}
+
 	// Shader function expansion decodes the shader and every callee, and a shader with table
 	// calls can be dispatched hundreds of times a frame; the expander keeps what it can reuse.
 	void ExpandShaderFunctions(const ShaderParams& params, std::span<const uint32_t> user_data,
@@ -6435,63 +6574,7 @@ struct PipelineCache::ProgramCache {
 			// Kept under the registers this resolution consulted.
 			remember.key = ExpansionInputsHash(params, user_data, wave_size, reuse_seed);
 		}
-		// v440: KYTY_RT_SPLIT_DUMP=<hash,...> with KYTY_DUMP_GAVE_UP=<folder>: the callable split of
-		// those shaders (main with the call as s_nop, each target's code, the call's registers and
-		// the user data), once per shader, for the offline translator work.
-		if (static const std::string split_dump = [] {
-			    const char* value = std::getenv("KYTY_RT_SPLIT_DUMP");
-			    return value != nullptr ? std::string(value) : std::string();
-		    }();
-		    !split_dump.empty() && params.hash != 0 &&
-		    split_dump.find(fmt::format("{:016x}", params.hash)) != std::string::npos) {
-			static std::mutex                           split_mutex;
-			static std::unordered_map<uint64_t, size_t> split_done; // targets in the last dump
-			const char*                                 folder = std::getenv("KYTY_DUMP_GAVE_UP");
-			std::lock_guard                             split_lock(split_mutex);
-			ShaderRecompiler::Decoder::ShaderCallSplit  split;
-			std::string                                 split_reason;
-			bool                                        split_ok = false;
-			if (folder != nullptr) {
-				split_ok = ShaderRecompiler::Decoder::SplitShaderCalls(
-				    params.code, params.Base(), user_data,
-				    [](uint64_t address, std::span<uint32_t> words) {
-					    return ReadShaderGuestMemoryRaw(nullptr, address, words);
-				    },
-				    wave_size, split, split_reason);
-			}
-			// Written again whenever the shader has more targets than in its last dump.
-			if (const auto [last, fresh] = split_done.try_emplace(params.hash, 0);
-			    folder != nullptr && (fresh || split.targets.size() > last->second) &&
-			    (last->second = split.targets.size(), true)) {
-				const auto write = [&](const std::string& name, std::span<const uint32_t> words) {
-					if (FILE* file = std::fopen(fmt::format("{}/{}", folder, name).c_str(), "wb"); file != nullptr) {
-						std::fwrite(words.data(), 4, words.size(), file);
-						std::fclose(file);
-					}
-				};
-				std::string meta = fmt::format("hash {:016x}\nok {}\nreason {}\nwave {}\nbase {:x}\ncall_pc {:x}\nsource s{}\nreturn s{}\nuser_data",
-				                               params.hash, split_ok ? 1 : 0, split_reason, wave_size, params.Base(),
-				                               split.call_pc, split.source_reg, split.return_reg);
-				for (const auto value: user_data) {
-					meta += fmt::format(" {:x}", value);
-				}
-				meta += fmt::format("\ntargets {}\n", split.targets.size());
-				for (size_t index = 0; index < split.targets.size(); index++) {
-					meta += fmt::format("t{} {:x} {} words\n", index, split.targets[index].address,
-					                    split.targets[index].code.size());
-					write(fmt::format("rt_{:016x}_t{}.bin", params.hash, index), split.targets[index].code);
-				}
-				write(fmt::format("rt_{:016x}_main.bin", params.hash), split.main_code);
-				if (FILE* file = std::fopen(fmt::format("{}/rt_{:016x}_meta.txt", folder, params.hash).c_str(), "wb");
-				    file != nullptr) {
-					std::fwrite(meta.data(), 1, meta.size(), file);
-					std::fclose(file);
-				}
-				std::fprintf(stderr, "[rt-split] %016llx: %s, %zu targets%s%s\n",
-				             static_cast<unsigned long long>(params.hash), split_ok ? "ok" : "failed",
-				             split.targets.size(), split_reason.empty() ? "" : ": ", split_reason.c_str());
-			}
-		}
+		DumpRtSplit(params, user_data, wave_size);
 		if (expanded_ok && expanded.empty() && reason.empty() && params.hash != 0 &&
 		    !function_expander.HasCalls(params.code)) {
 			no_call_shaders.insert(no_call_key);
@@ -8296,10 +8379,21 @@ static void AuditComputeRequest(uint64_t hash, unsigned result) {
                  labels[result], static_cast<unsigned long long>(count), pass);
 }
 
-bool PipelineCache::IsSkipListed(uint64_t shader_addr) {
+bool PipelineCache::IsSkipListed(uint64_t shader_addr, bool allow_rt_dump) {
 	const auto hash = ShaderDeclaredHash(shader_addr);
     const bool skip = SkipShaderRequested(hash);
     if (skip) AuditComputeRequest(hash, 3);
+	// Let only a periodic sample reach Get, where its code and call targets are
+	// captured before the same skip decision. Scanners keep the original policy.
+	if (skip && allow_rt_dump && RtSplitDumpRequested(hash)) {
+		static thread_local std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> sampled;
+		const auto now = std::chrono::steady_clock::now();
+		const auto [it, fresh] = sampled.try_emplace(hash, now);
+		if (fresh || now - it->second >= std::chrono::seconds(2)) {
+			it->second = now;
+			return false;
+		}
+	}
     return skip;
 }
 

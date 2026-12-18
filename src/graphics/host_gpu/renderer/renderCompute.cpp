@@ -1719,7 +1719,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	// The skip list's ray-tracing dispatches are most of this title's dispatches in the jungle
 	// (~2,600 skip-list lookups a frame); drop them before preparing their inputs and program.
 	// KYTY_EARLY_DISPATCH_SKIP=0 drops them in ProgramCache::Get as before.
-	if (EarlyDispatchSkip() && PipelineCache::IsSkipListed(sh_ctx.GetCs().cs_regs.data_addr)) {
+	if (EarlyDispatchSkip() && PipelineCache::IsSkipListed(sh_ctx.GetCs().cs_regs.data_addr, true)) {
 		Profiler::Add(Profiler::Counter::SkippedSkipList);
 		ResetBindings();
 		return;
@@ -2681,7 +2681,7 @@ void RenderExecutor::QueueDispatchDirect(uint64_t submit_id, const HW::ComputeSh
 		QueueRunPostOnly(0);
 		return;
 	}
-	if (EarlyDispatchSkip() && PipelineCache::IsSkipListed(cs_regs.cs_regs.data_addr)) {
+	if (EarlyDispatchSkip() && PipelineCache::IsSkipListed(cs_regs.cs_regs.data_addr, true)) {
 		Profiler::Add(Profiler::Counter::SkippedSkipList);
 		QueueRunPostOnly(cs_regs.cs_regs.data_addr);
 		return;
@@ -2772,7 +2772,7 @@ void RenderExecutor::QueueDispatchIndirect(uint64_t submit_id, const HW::Compute
 		QueueRunPostOnly(0);
 		return;
 	}
-	if (EarlyDispatchSkip() && PipelineCache::IsSkipListed(cs_regs.cs_regs.data_addr)) {
+	if (EarlyDispatchSkip() && PipelineCache::IsSkipListed(cs_regs.cs_regs.data_addr, true)) {
 		Profiler::Add(Profiler::Counter::SkippedSkipList);
 		QueueRunPostOnly(cs_regs.cs_regs.data_addr);
 		return;
@@ -2916,7 +2916,7 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	if (ReuseProbe::Enabled()) {
 		ReuseProbe::NoteDispatch(buffer.GetShaders(), 0, 0, 0, args_addr);
 	}
-	if (EarlyDispatchSkip() && PipelineCache::IsSkipListed(cs_regs.cs_regs.data_addr)) {
+	if (EarlyDispatchSkip() && PipelineCache::IsSkipListed(cs_regs.cs_regs.data_addr, true)) {
 		Profiler::Add(Profiler::Counter::SkippedSkipList);
 		ResetBindings();
 		return;
