@@ -65,6 +65,10 @@
 #include "shader-hints.h"
 #include "static-seeds.h"
 
+// (18/12) demonsSoulsWarp.cpp (en este programa) llama a CullNativoReiniciarMundo, que en el emulador esta en
+// port/ds-fork-stubs.cpp (no se compila aqui). El precompilador no tiene mundo: no hace nada.
+void CullNativoReiniciarMundo(const char* /*por*/) {}
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
