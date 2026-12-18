@@ -183,6 +183,16 @@ check 'WeaveAbsentReport\(' "$WEAVE|^src/graphics/host_gpu/renderer/cache/textur
 check 'DispatchCensus::Scope ' "^src/local/weave-dispatch-census\.h:|^src/graphics/guest_gpu/graphicsRun\.cpp:.*Scope census_\(Weave::Active\(\), "
 check 'DispatchCensus::(Report|NoteSrtWait)\(' "^src/local/weave-dispatch-census\.h:|^src/graphics/guest_gpu/weaveTurn\.cpp:|^src/graphics/guest_gpu/graphicsRun\.cpp:"
 python3 -I tools/weave-b/sim-estaticas/apagado.py . 8b7b943a2 src/graphics/host_gpu/renderer/renderCompute.cpp src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp src/graphics/guest_gpu/graphicsRun.cpp || fail=1
+# wolv-weave-c (18-12g, paso 2 de la opcion B): computo sin crear. Las busquedas nuevas solo en su fichero (aun sin
+# llamadores fuera del weave); Mark/Clear de claves listas solo tras Weave::Enabled(); los 3 emplace de computo dentro de
+# WeaveCompute::Publish y el borrado de NoteRtDispatch dentro de un Hold (no-op sin el weave); apagado.py arriba.
+CCX='^src/graphics/host_gpu/renderer/pipeline/(pipelineCache\.(h|cpp)|weaveComputeLookup\.h):'
+check '\b(GetComputeProgramNoCreate|GetComputePipelineNoCreate|GetComputeNoCreate|FindPipelineNoCreate|NoteComputeReady)\(' "$WEAVE|$CCX"
+check 'weaveComputeLookup\.h' "$WEAVE|$CCX|^tools/"
+[ "$(grep -c 'm_compute_pipelines.emplace' $PC)" = 0 ] && [ "$(grep -c 'WeaveCompute::Publish(m_compute_pipelines' $PC)" = 3 ] && \
+  grep -q 'if (Weave::Enabled() && program && &cache == m_program_cache.get()' $PC && \
+  [ "$(grep -c 'if (Weave::Enabled()) compute_ready.Clear(weave_shared);' $PC)" = 2 ] && \
+  echo "ok  computo: altas con Publish (Hold), claves listas solo con el weave" || { echo "computo fuera de Publish/puertas"; fail=1; }
 # Unico cambio en un camino existente: hostException compara RIP con la etiqueta de GuardedCopy (sin llamadores fuera del weave)
 [ $fail = 0 ] && echo "APAGADO = IDENTICO: ningun camino nuevo alcanzable sin KYTY_WEAVE" || echo "FALLO"
 exit $fail

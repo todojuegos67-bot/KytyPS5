@@ -900,3 +900,41 @@ DispatchDirectRecord 1982):
    Dispatch solo para los no-rt, y en el empalme comparar m_sh_ctx.GetCs() entero.
 6. Dispatch con SRT de GPU dentro de la parcela: deuda en su sitio (el hilo GPU espera y lo hace, el resto sigue).
 7. RT/BVH (MIMG 0xE5, pipeline de trazado): siguen cortando siempre (no se tocan).
+
+### wolv-weave-c (18/12 g): PASO 2 HECHO: programa y pipeline de computo sin crear
+Rama `wolv-weave-c` desde c7feed22a (censo: cola grafica 360,8 dispatches/f, limpio 307/f 2,48 ms/f; computo 1.549/f,
+limpio 398/f 4,01 ms/f; espera SRT 6,60 ms/f). Decision: opcion B (los limpios ~6,5 ms/f del hilo GPU sin SRT de GPU).
+- `pipeline/weaveComputeLookup.h` (nuevo): `WeaveCompute::Ready` (claves listas: Mark/Clear con Hold, Contains del
+  worker), `FindPipelineNoCreate` (pipeline hecho y terminado; trazado -> computo-rt; build_ready sin poner o sin
+  pipeline -> compilando; lee `pipeline` solo tras el acquire de build_ready), `Publish` (emplace con Hold).
+- La clave de un programa de computo lleva el codigo expandido de sus llamadas (ExpandShaderFunctions escribe las caches
+  del expansor y lee la memoria): el worker NO expande. Solo toma shaders SIN LLAMADAS (no_call_shaders) cuya clave
+  exacta (hash, direccion, tamano, ola, cuenta de datos de usuario, estado estatico = la shader_key de gave_up_shaders)
+  el hilo GPU ya encontro con programa (`NoteComputeReady` en GetComputeProgram, solo cache principal, sin trazado ni
+  variante, solo con Weave::Enabled()). Toda escritura de gave_up_shaders vacia las claves listas (Clear con Hold).
+- `ProgramCache::GetComputeNoCreate` (GetNoCreate admite ya computo, cursor 0), `PipelineCache::GetComputeProgramNoCreate`
+  (la misma entrada que GetComputeProgram: ola del host, PrepareProgram, variante, LDS; SIN GpuTiming::NoteComputeLanes
+  ni DrawPrep::NoteGoodPair: los hara el hilo GPU al empalmar, paso 5) y `GetComputePipelineNoCreate`. Cache del hilo
+  async-compute: cache-async (las colas de computo quedan para despues de la grafica).
+- Los 3 emplace de m_compute_pipelines por WeaveCompute::Publish y el borrado de NoteRtDispatch dentro de un Hold.
+- Sin llamadores aun (los pone el paso 5). sim-computo (`tools/weave-c/sim-computo/run.sh`, cabecera REAL + weave.cpp;
+  8 workers, hilo GPU publicando/retirando/marcando/vaciando, hilo constructor): 3 x 300k pasos, 0 DIFERENCIAS
+  (pipeline aceptado = el terminado de su clave, nunca trazado ni compilando; clave lista coherente con su epoca).
+  Errores: 7 (trazado aceptado) cazado por diferencias; 1 (sin build_ready), 2 (sin DrawScope), 3 (Publish sin Hold),
+  4 (borrado sin Hold), 5 (build_ready sin release), 6 (Clear sin Hold) cazados por TSan. TSan sin errores: 0 avisos.
+- syn4 (pipelineCache, renderCompute, weaveTurn, graphicsRun): Linux 0; mingw solo pthread.h:236 (base).
+  apagado-identico.sh: APAGADO = IDENTICO (apagado.py: bloques 18-12g, Publish = emplace, Hold del borrado, caso de
+  computo de GetNoCreate; probado que quitar la puerta Enabled() o cambiar un emplace da FALLO).
+
+### PENDIENTE (pasos 3-5, por hacer en wolv-weave-c; lo medido en el codigo para empezar)
+3. Escrituras de bufer de un dispatch como deuda en orden: hoy ObtainBufferWritten corta y PayBufferDebts/CheckWrites
+   (weave-debts.h) asumen "ningun draw de la parcela escribe buferes". Falta: anotar (bufer, rango) escrito por el
+   dispatch del worker; el hilo GPU al empalmar hace MarkGpuWritten/modificado en orden; rechazar el empalme si un draw
+   o dispatch posterior de la parcela lee ese rango sin la barrera que el worker graba en su sitio (como WeaveFlushBarrier).
+4. Barreras entre dispatches: NoteBarrierReasonDispatch/DispatchRunPost/PrepareDispatchRun; RunScan lee paquetes por
+   delante desde el hilo GPU: con el weave, sacarlo del lector (el lector ya recorre los paquetes) o hacerlo en el worker
+   sobre su copia. DispatchRendererLock: el worker no lo coge; lo que protege (cache de descriptores/pipelines/estado
+   del renderizador) por instantanea/epoca o deuda.
+5. Lector (weaveTurn.cpp, weave-walk.h): 0x15 DISPATCH_DIRECT como Walk::Kind Dispatch solo para no-RT, no indirecto y
+   sin SRT de GPU (el GpuRead del recorrido ya corta); 0x16 indirecto sigue cortando. Empalme: comparar m_sh_ctx.GetCs()
+   entero; NoteComputeLanes/NoteGoodPair como deuda. Linea [weave] dispatches aceptados/f y ms ahorrados; [weave] gpu en 0 extras.

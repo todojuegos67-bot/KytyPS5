@@ -37,7 +37,7 @@ G2 = True  # (2g: siempre; --2g se acepta por compatibilidad)
 argv = [a for a in sys.argv if a != '--2g']
 W, BASE, files = argv[1], argv[2], argv[3:]
 def strip_weave_blocks(s):
-    s = re.sub(r'// ---- wolv-weave-b \((2f-b|2h|17-12|18-12c|18-12e|18-12f)\) solo weave\n.*?// ---- fin \((2f-b|2h|17-12|18-12c|18-12e|18-12f)\)\n', '', s, flags=re.S)
+    s = re.sub(r'// ---- wolv-weave-b \((2f-b|2h|17-12|18-12c|18-12e|18-12f|18-12g)\) solo weave\n.*?// ---- fin \((2f-b|2h|17-12|18-12c|18-12e|18-12f|18-12g)\)\n', '', s, flags=re.S)
     # Solo weave en los dos lados: el puente de enlace de WeaveProgramReadsStill (f375f9dd5; solo lo llama el empalme)
     # y su nombre interno; y el candado de rangos que el arreglo de la pantalla negra quita (en la base estaba detras de
     # Weave::Active(): con el weave apagado, un unique_lock diferido sin coger = nada; la resta queda igual).
@@ -58,6 +58,18 @@ def strip_weave_blocks(s):
     s = re.sub(r'\tconst Weave::DispatchCensus::Scope census_\(Weave::Active\(\), (true|false), IsAsyncComputeQueue\(\)\);[^\n]*\n', '', s)
     s = re.sub(r'\t*Weave::DispatchCensus::NoteDeferred\(\);[^\n]*\n', '', s)
     s = re.sub(r'\tif \((Weave::DispatchCensus::Probing\(\)|Weave::DispatchCensus::t_state\.depth != 0)\) \[\[unlikely\]\] \{[^\n]*\n(\t\t[^\n]*\n)*?\t\}\n', '', s)
+    # (wolv-weave-c, 18-12g: computo sin crear) el emplace de pipelines de computo dentro de WeaveCompute::Publish (el
+    # emplace de la base dentro de un Weave::Hold, no-op sin el weave), el Hold del borrado de NoteRtDispatch y el caso
+    # de computo de GetNoCreate (solo la llama el weave: apagado-identico.sh comprueba sus llamadores).
+    s = s.replace('WeaveCompute::Publish(m_compute_pipelines, compute_program.id, std::move(cached));',
+                  'm_compute_pipelines.emplace(compute_program.id, std::move(cached));')
+    s = re.sub(r'\t*const Weave::Hold weave_hold_; // wolv-weave-c \(18-12g\)[^\n]*\n', '', s)
+    s = re.sub(r'\t*ShaderType stage = ShaderType::Pixel;\n(\t*)if constexpr \(std::is_same_v<InputInfo, ShaderVertexInputInfo>\) \{\n'
+               r'\t*stage = input_info\.logical_stage;\n\t*\} else if constexpr \(std::is_same_v<InputInfo, ShaderComputeInputInfo>\) \{\n'
+               r'(\t*//[^\n]*\n)?\t*stage = ShaderType::Compute;\n\t*\}\n',
+               '\\1static_assert(!std::is_same_v<InputInfo, ShaderComputeInputInfo>, "(2d): solo draws");\n'
+               '\\1ShaderType stage = ShaderType::Pixel;\n\\1if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {\n'
+               '\\1\\tstage = input_info.logical_stage;\n\\1}\n', s)
     return s
 def strip_comments(s):
     s = re.sub(r'/\*.*?\*/', '', s, flags=re.S)
@@ -155,7 +167,8 @@ def ungate(t):
     return out
 INCLUDES = [['#', 'include', '"local/weave.h"'], ['#', 'include', '"local/weave-draw.h"'],
             ['#', 'include', '"graphics/host_gpu/renderer/weaveImageDebts.h"'],
-            ['#', 'include', '"graphics/guest_gpu/weaveTurn.h"']]
+            ['#', 'include', '"graphics/guest_gpu/weaveTurn.h"'],
+            ['#', 'include', '"graphics/host_gpu/renderer/pipeline/weaveComputeLookup.h"']]
 fail = 0
 for f in files:
     old_text = subprocess.run(['git', '-C', W, 'show', f'{BASE}:{f}'], capture_output=True, text=True, check=True).stdout

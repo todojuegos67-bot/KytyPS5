@@ -277,6 +277,9 @@ struct PendingGraphicsPipeline;
 namespace WeavePipeline {
 struct Lookup;
 }
+namespace WeaveCompute {
+struct Lookup;
+}
 class PipelineCompiler;
 
 // The owning renderer serializes access, including saves while the GPU is running.
@@ -411,6 +414,11 @@ public:
 	ShaderProgram GetComputeProgram(const HW::ComputeShaderInfo& regs,
 	                                const HW::ShaderRegisters&   sh,
 	                                ShaderComputeInputInfo&      input_info);
+	// wolv-weave-c (paso 2): lo mismo para un worker del weave, sin crear ni expandir (weaveComputeLookup.h).
+	ShaderProgram GetComputeProgramNoCreate(const HW::ComputeShaderInfo& regs, const HW::ShaderRegisters& sh,
+	                                        ShaderComputeInputInfo& input_info, WeaveProgram::Worker& worker,
+	                                        WeaveProgram::Lookup& lookup, WeaveCompute::Lookup& compute_lookup);
+	Pipeline* GetComputePipelineNoCreate(const ShaderProgram& compute_program, WeaveCompute::Lookup& lookup);
 	// Whether the shader at this address is on the skip list (--skip-shaders): its dispatches can
 	// be dropped before anything is prepared for them.
 	[[nodiscard]] static bool IsSkipListed(uint64_t shader_addr);

@@ -3,6 +3,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/weaveProgramLookup.h"
 #include "graphics/host_gpu/renderer/pipeline/weavePipelineLookup.h"
+#include "graphics/host_gpu/renderer/pipeline/weaveComputeLookup.h"
 #include "local/weave-dispatch-census.h" // wolv-weave-c: censo de dispatches (solo con el weave)
 #include "graphics/host_gpu/renderer/pipeline/pipelineStats.h"
 #include "graphics/host_gpu/renderer/rtCost.h"
@@ -4116,10 +4117,12 @@ struct PipelineCache::ProgramCache {
 	template <typename InputInfo>
 	ShaderProgram GetNoCreate(const ShaderParams& params, InputInfo& input_info, uint32_t& push_data_cursor,
 	                          WeaveProgram::Worker& worker, WeaveProgram::Lookup& lookup) {
-		static_assert(!std::is_same_v<InputInfo, ShaderComputeInputInfo>, "(2d): solo draws");
 		ShaderType stage = ShaderType::Pixel;
 		if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
 			stage = input_info.logical_stage;
+		} else if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+			// wolv-weave-c (paso 2): computo solo por GetComputeNoCreate (clave sin codigo expandido: sin llamadas).
+			stage = ShaderType::Compute;
 		}
 		if (!weave_shared) {
 			lookup.miss = WeaveProgram::Miss::AsyncCache;
@@ -4181,6 +4184,61 @@ struct PipelineCache::ProgramCache {
 		found.permutation->program.bindings.AdvancePushData(push_data_cursor);
 		return found.permutation->handle;
 	}
+
+	// ---- wolv-weave-b (18-12g) solo weave
+	// wolv-weave-c (paso 2): la clave de `compute_ready` (WeaveCompute::Ready): shader (hash, direccion, tamano), ola,
+	// cuenta de datos de usuario y estado estatico; la misma `shader_key` de gave_up_shaders, con la ola y la cuenta.
+	static uint64_t ComputeReadyKey(const ShaderParams& params, const ShaderComputeInputInfo& input_info,
+	                                const std::vector<uint32_t>& static_state) {
+		const uint64_t shader_key = XXH3_64bits_withSeed(
+		    static_state.data(), static_state.size() * sizeof(uint32_t),
+		    params.hash ^ params.Base() ^ (static_cast<uint64_t>(params.code.size()) << 32u));
+		return XXH3_64bits_withSeed(&shader_key, sizeof(shader_key),
+		                            (uint64_t {input_info.wave_size} << 56u) ^ (uint64_t {params.user_data_count} << 40u) ^
+		                                0x7765617665637321ull);
+	}
+	static uint64_t NoCallKey(const ShaderParams& params, uint32_t wave_size) {
+		return params.hash ^ (static_cast<uint64_t>(params.code.size()) << 32u) ^ (static_cast<uint64_t>(wave_size) << 56u);
+	}
+	// Hilo GPU (GetComputeProgram, solo la cache principal): la busqueda `input_before` dio programa sin llamadas.
+	void NoteComputeReady(const ShaderParams& params, const ShaderComputeInputInfo& input_before) {
+		if (!weave_shared || !Weave::Enabled() || params.hash == 0 || input_before.translation_variant != 0u || RtCallablesFor(params.hash) ||
+		    !no_call_shaders.contains(NoCallKey(params, input_before.wave_size))) {
+			return;
+		}
+		BuildStageStaticKey(input_before, ready_scratch);
+		compute_ready.Mark(weave_shared, ComputeReadyKey(params, input_before, ready_scratch));
+	}
+	// Worker (dentro de un DrawScope): Get de computo sin crear ni expandir (WeaveCompute: solo shaders sin llamadas
+	// que el hilo GPU ya encontro con programa con esta clave). {} y el motivo en `compute_lookup` o en `lookup`.
+	ShaderProgram GetComputeNoCreate(const ShaderParams& params, ShaderComputeInputInfo& input_info,
+	                                 WeaveProgram::Worker& worker, WeaveProgram::Lookup& lookup,
+	                                 WeaveCompute::Lookup& compute_lookup) {
+		compute_lookup.miss = WeaveCompute::Miss::None;
+		lookup.miss         = WeaveProgram::Miss::None;
+		if (!weave_shared) {
+			lookup.miss = WeaveProgram::Miss::AsyncCache;
+			return ShaderProgram {};
+		}
+		if (RtCallablesFor(params.hash)) {
+			compute_lookup.miss = WeaveCompute::Miss::Rt;
+			return ShaderProgram {};
+		}
+		if (input_info.translation_variant != 0u) {
+			compute_lookup.miss = WeaveCompute::Miss::Variant;
+			return ShaderProgram {};
+		}
+		std::vector<uint32_t> static_state;
+		BuildStageStaticKey(input_info, static_state);
+		if (params.hash == 0 || !compute_ready.Contains(ComputeReadyKey(params, input_info, static_state))) {
+			compute_lookup.miss = WeaveCompute::Miss::NotReady;
+			return ShaderProgram {};
+		}
+		uint32_t push_data_cursor = 0;
+		return GetNoCreate(params, input_info, push_data_cursor, worker, lookup);
+	}
+
+	// ---- fin (18-12g)
 
 	void CountDiskLookup() {
 		if (++disk_lookups % 4096u == 0) {
@@ -4462,6 +4520,7 @@ struct PipelineCache::ProgramCache {
 			}();
 			if (fast && gave_up_after != 0 && gave_up_from_disk && disk != nullptr && params.hash != 0 &&
 			    refusal_checked.insert(shader_key).second && ShaderSkippedBefore(params.hash)) {
+				if (Weave::Enabled()) compute_ready.Clear(weave_shared); // wolv-weave-c: el worker vuelve a cortar
 				gave_up_shaders[shader_key] = gave_up_after;
 				std::fprintf(stderr, "[gave-up] cs %016" PRIx64 " at 0x%016" PRIx64
 				             ": skipped as a whole in an earlier session (disk cache), not expanded\n",
@@ -4575,6 +4634,7 @@ struct PipelineCache::ProgramCache {
 					const bool has_program = compute_with_program.contains(params.hash);
 					if (gave_up_fast.insert(gave_up_key).second && gave_up_limit != 0 &&
 					    !(KeepWorkingVariants() && has_program)) {
+						if (Weave::Enabled()) compute_ready.Clear(weave_shared); // wolv-weave-c: el worker vuelve a cortar
 						auto& refusals = gave_up_shaders[gave_up_shader_key];
 						if (++refusals == gave_up_limit) {
 							std::fprintf(stderr, "[gave-up] cs %016" PRIx64 " at 0x%016" PRIx64
@@ -6671,6 +6731,11 @@ struct PipelineCache::ProgramCache {
 	}
 	std::unordered_set<uint64_t>                                   gave_up_fast;
 	std::unordered_map<uint64_t, uint32_t>                         gave_up_shaders;
+	// ---- wolv-weave-b (18-12g) solo weave
+	// wolv-weave-c (paso 2): claves de computo sin llamadas con programa (las lee el worker; escritas con Hold).
+	WeaveCompute::Ready                                            compute_ready;
+	std::vector<uint32_t>                                          ready_scratch;
+	// ---- fin (18-12g)
 	std::unordered_set<uint64_t>                                   refusal_checked; // v438n: by shader key
 	std::unordered_map<uint64_t, bool>                             skipped_before;  // v438o: by shader hash
 	std::unordered_set<uint64_t>                                   compute_with_program; // v438o
@@ -8495,6 +8560,9 @@ ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs
 	                                         : *m_program_cache;
 	const ShaderComputeInputInfo input_before = input_info;
 	auto              program          = cache.Get(params, input_info, push_data_cursor);
+	if (Weave::Enabled() && program && &cache == m_program_cache.get() && program.rt_callables == nullptr) [[unlikely]] {
+		cache.NoteComputeReady(params, input_before); // wolv-weave-c (paso 2): solo con el weave (weave_shared)
+	}
 	// v440 M3: a callable split whose newest generation's pipeline is still being built runs the
 	// last generation whose pipeline is ready (its new call targets call nothing meanwhile).
 	if (program && program.rt_callables != nullptr) {
@@ -8536,6 +8604,34 @@ ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs
 	}
 	return program;
 }
+
+// ---- wolv-weave-b (18-12g) solo weave
+// wolv-weave-c (paso 2): GetComputeProgram para un worker del weave (dentro de un Weave::DrawScope), sin crear ni
+// expandir: la misma entrada (ola del host, PrepareProgram, variante, LDS) y ProgramCache::GetComputeNoCreate. Sin
+// GpuTiming::NoteComputeLanes ni DrawPrep::NoteGoodPair (contadores y heuristica del hilo GPU: los hace el hilo GPU al
+// empalmar). Solo la cache principal (cola grafica); la del hilo async-compute: cache-async. Si falta algo: {} y motivo.
+ShaderProgram PipelineCache::GetComputeProgramNoCreate(const HW::ComputeShaderInfo& regs, const HW::ShaderRegisters& sh,
+                                                       ShaderComputeInputInfo& input_info, WeaveProgram::Worker& worker,
+                                                       WeaveProgram::Lookup& lookup, WeaveCompute::Lookup& compute_lookup) {
+	input_info.host_subgroup_size  = m_graphics.SupportsComputeWave64() ? 64u : 32u;
+	const auto params              = PrepareProgram(regs, sh, input_info);
+	input_info.translation_variant = TranslationVariantStage(1u) ? TranslationVariantFor(params.hash) : 0u;
+	input_info.lds_storage = input_info.lds_size_dwords * 4u >
+	    m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
+	input_info.lds_storage = input_info.lds_storage || RtCallablesFor(params.hash);
+	return m_program_cache->GetComputeNoCreate(params, input_info, worker, lookup, compute_lookup);
+}
+
+// wolv-weave-c (paso 2): GetComputePipeline para un worker: solo busca el pipeline ya hecho y terminado (no trazado).
+PipelineCache::Pipeline* PipelineCache::GetComputePipelineNoCreate(const ShaderProgram& compute_program,
+                                                                   WeaveCompute::Lookup& lookup) {
+	if (!compute_program || compute_program.rt_callables != nullptr) {
+		lookup.miss = WeaveCompute::Miss::Rt;
+		return nullptr;
+	}
+	return WeaveCompute::FindPipelineNoCreate(m_compute_pipelines, compute_program.id, lookup);
+}
+// ---- fin (18-12g)
 
 bool PipelineCache::DrawPrepCompute(const HW::ComputeShaderInfo& regs, const HW::ShaderRegisters& sh,
                                     ShaderComputeInputInfo& input_info, DrawPrep::PacketResult& out,
@@ -9166,7 +9262,7 @@ PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
 		cached->rt_ready   = std::make_shared<std::atomic<bool>>(false);
 		cached->rt_dropped = std::make_shared<std::atomic<bool>>(false);
 		auto* target       = cached.get();
-		auto [iter, inserted] = m_compute_pipelines.emplace(compute_program.id, std::move(cached));
+		auto [iter, inserted] = WeaveCompute::Publish(m_compute_pipelines, compute_program.id, std::move(cached)); // wolv-weave-c: con Hold
 		EXIT_IF(!inserted);
 		queue_rt_build(target);
 		return *iter->second;
@@ -9189,7 +9285,7 @@ PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
 		auto           ready  = std::make_shared<std::atomic<bool>>(false);
 		cached->build_ready   = ready;
 		auto* target          = cached.get();
-		auto [iter, inserted] = m_compute_pipelines.emplace(compute_program.id, std::move(cached));
+		auto [iter, inserted] = WeaveCompute::Publish(m_compute_pipelines, compute_program.id, std::move(cached)); // wolv-weave-c: con Hold
 		EXIT_IF(!inserted);
 		const vk::PipelineCache shard = AuxCacheFor(AuxCache::Compute, ModuleShardHash(compute_program.module));
 		std::unique_lock lock(m_cs_mutex);
@@ -9285,7 +9381,7 @@ PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
 	EXIT_NOT_IMPLEMENTED(cached->pipeline == nullptr && cached->build_ready == nullptr);
 	EXIT_NOT_IMPLEMENTED(cached->pipeline_layout == nullptr);
 
-	auto [iter, inserted] = m_compute_pipelines.emplace(compute_program.id, std::move(cached));
+	auto [iter, inserted] = WeaveCompute::Publish(m_compute_pipelines, compute_program.id, std::move(cached)); // wolv-weave-c: con Hold
 	EXIT_IF(!inserted);
 
 	return *iter->second;
@@ -9343,7 +9439,10 @@ void PipelineCache::NoteRtDispatch(uint64_t shader_hash, uint32_t generation, ui
 		             static_cast<unsigned long long>(shader_hash), libraries);
 		// The layouts stay (descriptor sets made with them may be cached); the entry is erased, so
 		// the program would build a new pipeline if it ever ran again.
-		m_compute_pipelines.erase(found);
+		{
+			const Weave::Hold weave_hold_; // wolv-weave-c (18-12g): los workers leen m_compute_pipelines
+			m_compute_pipelines.erase(found);
+		}
 		return true;
 	});
 }
