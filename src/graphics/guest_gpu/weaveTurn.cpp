@@ -65,8 +65,28 @@ static_assert(Weave::Cut::OpDrawIndirect == Pm4::IT_DRAW_INDIRECT && Weave::Cut:
               Weave::Cut::OpDrawIndirectMulti == Pm4::IT_DRAW_INDIRECT_MULTI &&
               Weave::Cut::OpDrawIndexIndirectMulti == Pm4::IT_DRAW_INDEX_INDIRECT_MULTI);
 
+static_assert(Walk::RReleaseMem == Pm4::R_RELEASE_MEM && Walk::OpWriteData == Pm4::IT_WRITE_DATA &&
+              Walk::OpEventWrite == Pm4::IT_EVENT_WRITE && Walk::OpNop == Pm4::IT_NOP);
+
 // --- Worker ---
 thread_local WeaveBufferUses* t_buffer_uses = nullptr;
+
+// (18/12 e) Deuda en orden (RELEASE_MEM, ZPASS_DONE, WRITE_DATA): el lector cuenta las que quedan dentro de parcelas
+// publicadas y los motivos de las que siguen cortando; el hilo GPU, las de tramos empalmados y los rechazos por solape.
+constexpr const char* DebtNames[4] = {"-", "RELEASE_MEM", "ZPASS_DONE", "WRITE_DATA"};
+constexpr const char* DebtCutNames[] = {"release-cabecera", "release-destino", "release-interrupcion", "release-gds",
+                                        "release-data-sel", "release-predicado", "zpass-longitud", "zpass-invalido",
+                                        "zpass-predicado", "write-data-corto", "write-data-destino", "write-data-nulo",
+                                        "write-data-predicado"};
+constexpr size_t DebtCutCount = sizeof(DebtCutNames) / sizeof(DebtCutNames[0]);
+std::array<std::atomic<uint64_t>, 4>            g_debt_read {};
+std::array<std::atomic<uint64_t>, DebtCutCount + 1> g_debt_cut {};
+uint64_t g_debt_spliced[4] = {}, g_debt_overlap[4] = {}; // (hilo GPU)
+void NoteDebtCut(const char* why) {
+	size_t i = 0;
+	while (i < DebtCutCount && std::strcmp(DebtCutNames[i], why) != 0) i++;
+	g_debt_cut[i].fetch_add(1, std::memory_order_relaxed);
+}
 
 // --- El lector y el hilo GPU: estado compartido ---
 RenderContext*                    g_renderer = nullptr; // (puesto antes de arrancar los hilos)
@@ -316,6 +336,8 @@ bool ReadSubmission(CommandProcessor& cp, const Weave::Feed& feed) {
 		// CLEAR_STATE y el NOP de estado de contexto: lo que hacen CpOpClearState y CpOpContextState.
 		bool StateOnly(const uint32_t* p, uint32_t dwords) {
 			cut_op = static_cast<int>(Walk::Opcode(p[0])); // (si Run sale por LosesStep, fue este)
+			// (18/12 e) RELEASE_MEM / ZPASS_DONE / WRITE_DATA que no van como deuda: por que siguen cortando.
+			if (const char* why = Walk::DebtCut(p, dwords); why != nullptr) NoteDebtCut(why);
 			if ((p[0] & 1u) != 0) return false; // (con predicado: lo decide el hilo GPU)
 			const uint32_t op = Walk::Opcode(p[0]);
 			if (op == Weave::Cut::OpClearState) {
@@ -387,6 +409,16 @@ bool ReadSubmission(CommandProcessor& cp, const Weave::Feed& feed) {
 			parcel->draws = draws;
 			if (draws >= Weave::ShortestParcel) {
 				g_reader.parcel_draws.fetch_add(draws, std::memory_order_relaxed);
+				// (18/12 e) las deudas en orden que quedan dentro de la parcela.
+				for (uint32_t q = static_cast<uint32_t>(parcel->first - feed.commands); q < at;) {
+					if ((*copy)[q] >> 30u != 3u) break; // (no pasa: tipo 0 y relleno cierran la parcela)
+					const uint32_t len = Walk::Length((*copy)[q]);
+					if (len > at - q) break;
+					const auto debt = Walk::DebtOf(copy->data() + q, len);
+					if (debt != Walk::Debt::None && Walk::Classify(copy->data() + q, at - q).kind == Walk::Kind::Flush)
+						g_debt_read[static_cast<size_t>(debt)].fetch_add(1, std::memory_order_relaxed);
+					q += len;
+				}
 				Weave::PublishParcel(*parcel);
 			} else {
 				g_reader.short_runs.fetch_add(1, std::memory_order_relaxed);
@@ -616,6 +648,68 @@ const char* CheckWrites(TextureCache& cache, const Weave::Result& result, const 
 	return nullptr;
 }
 
+// (18/12 e) Las deudas en orden del tramo (RELEASE_MEM, ZPASS_DONE, WRITE_DATA): el hilo GPU las paga al recorrer cada
+// paquete, DESPUES de que el worker grabara los draws siguientes. Vale solo si lo que escriben no lo toca ningun draw del
+// tramo (antes o despues): ningun bufer, imagen, lectura de programa (SRT, listas indirectas), indice, uso retenido o del
+// anillo, ni los propios comandos. Si lo toca, la parcela la hace el hilo GPU (como sin weave). Null si no hay solape.
+const char* CheckDebtWrites(TextureCache& cache, const Weave::Parcel& parcel, const Weave::Result& result,
+                            const std::vector<WeaveBufferUse>& buffers, uint32_t (&found)[4]) {
+	found[0] = found[1] = found[2] = found[3] = 0;
+	const uint32_t* data  = parcel.commands->data();
+	const uint32_t  begin = static_cast<uint32_t>(parcel.first - parcel.guest);
+	const uint32_t  end   = static_cast<uint32_t>(result.splice_end - parcel.guest);
+	const auto overlap = [](uint64_t a, uint64_t as, uint64_t b, uint64_t bs) {
+		return as != 0 && bs != 0 && a < b + bs && b < a + as;
+	};
+	for (uint32_t q = begin; q < end;) {
+		const auto packet = Walk::Classify(data + q, end - q);
+		if (packet.dwords == 0) break; // (no pasa: el worker tomo todo el tramo)
+		uint64_t a = 0, as = 0;
+		const auto debt = packet.kind == Walk::Kind::Flush ? Walk::DebtWrite(data + q, packet.dwords, a, as) : Walk::Debt::None;
+		q += packet.dwords;
+		if (debt == Walk::Debt::None) continue;
+		found[static_cast<size_t>(debt)]++;
+		if (as == 0) continue;
+		const char* why = nullptr;
+		const auto  commands = reinterpret_cast<uint64_t>(parcel.first);
+		if (overlap(a, as, commands, static_cast<uint64_t>(result.splice_end - parcel.first) * sizeof(uint32_t)))
+			why = "deuda-solapa-comandos";
+		for (size_t i = 0; why == nullptr && i < buffers.size(); i++)
+			if (overlap(a, as, buffers[i].vaddr, buffers[i].size)) why = "deuda-solapa-bufer";
+		if (why == nullptr && result.reads != nullptr && (result.reads->Full() || result.reads->Overlaps(a, as)))
+			why = "deuda-solapa-lectura";
+		for (size_t i = 0; why == nullptr && i < result.made.size(); i++)
+			if (result.made[i].indexed && overlap(a, as, result.made[i].index_base, result.made[i].index_bytes))
+				why = "deuda-solapa-indices";
+		for (size_t i = 0; why == nullptr && i < result.held_uses.size(); i++)
+			if (overlap(a, as, result.held_uses[i].address, result.held_uses[i].size)) why = "deuda-solapa-bufer";
+		for (size_t i = 0; why == nullptr && i < result.held_buffers.size(); i++)
+			if (overlap(a, as, result.held_buffers[i].begin, result.held_buffers[i].end - result.held_buffers[i].begin))
+				why = "deuda-solapa-bufer";
+		for (size_t i = 0; why == nullptr && i < result.ring_uses.size(); i++)
+			if (overlap(a, as, result.ring_uses[i].address, result.ring_uses[i].size)) why = "deuda-solapa-bufer";
+		for (size_t i = 0; why == nullptr && i < result.touched.size(); i++)
+			if (overlap(a, as, result.touched[i].address, result.touched[i].size)) why = "deuda-solapa-bufer";
+		if (why == nullptr && result.debts != nullptr)
+			for (const auto& e: result.debts->ledger.Entries()) {
+				const auto* image = cache.TryGetImage(ImageId {e.index, e.generation});
+				if (image == nullptr) {
+					why = "imagen-ya-no-esta";
+					break;
+				}
+				if (overlap(a, as, image->info.data.address, image->info.data.size)) {
+					why = "deuda-solapa-imagen";
+					break;
+				}
+			}
+		if (why != nullptr) {
+			g_debt_overlap[static_cast<size_t>(debt)]++;
+			return why;
+		}
+	}
+	return nullptr;
+}
+
 // El hilo GPU en el primer draw de la parcela: espera al worker si va bien, comprueba y empalma, o la suelta.
 void OpenBody(CommandProcessor& cp, Weave::Parcel& parcel, const uint32_t* packet) { // (WeaveTurn::Open)
 	g_stats.opened++;
@@ -676,6 +770,10 @@ void OpenBody(CommandProcessor& cp, Weave::Parcel& parcel, const uint32_t* packe
 	// 5b. (17/12) Una imagen que la parcela escribe (storage) no puede solapar otra imagen ni un bufer de la parcela: el
 	// hilo GPU, draw a draw, refrescaria o sincronizaria lo solapado DESPUES de la escritura; pagada al principio, no.
 	if (const char* why = CheckWrites(textures, result, buffers); why != nullptr) return Reject(parcel, why);
+	// 5c. (18/12 e) Lo que escriben las deudas en orden del tramo no lo toca ningun draw del tramo.
+	uint32_t found[4];
+	if (const char* why = CheckDebtWrites(textures, parcel, result, buffers, found); why != nullptr)
+		return Reject(parcel, why);
 	// 6. (18/12 c) Las deudas de subida (buferes), en orden, antes de reproducir; luego las de imagen.
 	PayBufferDebts(renderer.GetBufferCache(), debts);
 	auto& scheduler = renderer.GetCommandScheduler();
@@ -702,6 +800,7 @@ void OpenBody(CommandProcessor& cp, Weave::Parcel& parcel, const uint32_t* packe
 	g_in_splice = true;
 	g_stats.accepted++;
 	g_stats.draws_accepted += result.made.size();
+	for (size_t i = 1; i < 4; i++) g_debt_spliced[i] += found[i];
 	if (result.cut_reason != nullptr) {
 		g_stats.cut++;
 		Count(result.cut_reason, nullptr, g_stats.cut_reasons);
@@ -861,6 +960,31 @@ void Report() {
 		            static_cast<unsigned long long>(g_short_draws.exchange(0, std::memory_order_relaxed)),
 		            list.empty() ? "-" : list.c_str(), nops.empty() ? "-" : nops.c_str());
 	}
+	{
+		// (18/12 e) Deuda en orden: dentro de parcelas (lector), pagadas en tramos empalmados y rechazos por solape (hilo
+		// GPU), y por que siguen cortando las demas.
+		std::string read, spliced, cuts;
+		for (size_t i = 1; i < 4; i++) {
+			char item[96];
+			std::snprintf(item, sizeof(item), "%s%s %llu", i == 1 ? "" : ", ", DebtNames[i],
+			              static_cast<unsigned long long>(g_debt_read[i].exchange(0, std::memory_order_relaxed)));
+			read += item;
+			std::snprintf(item, sizeof(item), "%s%s %llu (solape %llu)", i == 1 ? "" : ", ", DebtNames[i],
+			              static_cast<unsigned long long>(g_debt_spliced[i]), static_cast<unsigned long long>(g_debt_overlap[i]));
+			spliced += item;
+			g_debt_spliced[i] = g_debt_overlap[i] = 0;
+		}
+		for (size_t i = 0; i <= DebtCutCount; i++)
+			if (const uint64_t n = g_debt_cut[i].exchange(0, std::memory_order_relaxed); n != 0) {
+				char item[64];
+				std::snprintf(item, sizeof(item), "%s%s %llu", cuts.empty() ? "" : ", ", i < DebtCutCount ? DebtCutNames[i] : "otro",
+				              static_cast<unsigned long long>(n));
+				cuts += item;
+			}
+		std::printf("[weave] deuda en orden: como deuda dentro de parcelas %s; pagadas en tramos empalmados %s; siguen "
+		            "cortando: %s\n",
+		            read.c_str(), spliced.c_str(), cuts.empty() ? "-" : cuts.c_str());
+	}
 	// wolv-weave-b: las aceptadas recortadas (se empalma hasta el draw rechazado) y por que.
 	std::printf("[weave] recortadas %llu de %llu aceptadas (draws dejados al hilo GPU %llu); motivos del recorte: %s\n",
 	            static_cast<unsigned long long>(g_stats.cut), static_cast<unsigned long long>(g_stats.accepted),
@@ -924,6 +1048,17 @@ bool WorkerRegisterIndirect(CommandProcessor& cp, const uint32_t* p, uint32_t dw
 
 const char* WorkerFlush(CommandProcessor& cp, const uint32_t* p) {
 	if (!Weave::OffGpuThread()) return "evento";
+	// (18/12 e) Deuda en orden: ZPASS_DONE y WRITE_DATA no graban nada (todo es CPU, lo hace el hilo GPU al recorrer el
+	// paquete); RELEASE_MEM graba aqui su barrera (si la lleva) y el resto lo hace el hilo GPU en su sitio.
+	const auto debt = Weave::Walk::DebtOf(p, Weave::Walk::Length(p[0]));
+	if (debt == Weave::Walk::Debt::Zpass || debt == Weave::Walk::Debt::WriteData) return nullptr;
+	if (debt == Weave::Walk::Debt::ReleaseMem) {
+		// (KYTY_LABELS_AT_COMPLETION: la etiqueta va con el tick del envio abierto, que ya lleva los draws siguientes del
+		// tramo: se corta.)
+		if (SyncToggle::PeriodSeconds() != 0) return "evento-toggle";
+		if (GuestGpu::LabelsAtCompletion()) return "release-etiqueta-al-terminar";
+		if (!Weave::Walk::ReleaseMemBarrier(p) || SyncToggle::NoGuestBarriers()) return nullptr;
+	}
 	// Lo que en el hilo GPU cambiaria la barrera (EmitPartialFlushBarrier): KYTY_PRECISE_FLUSHES / ventanas de
 	// SyncToggle (la barrera por etapa), las capas skip/sink (el weave las apaga) y el DrawPipe (apagado con el weave).
 	static const bool precise_env = [] {
@@ -935,6 +1070,10 @@ const char* WorkerFlush(CommandProcessor& cp, const uint32_t* p) {
 	const uint32_t op = Weave::Walk::Opcode(p[0]);
 	// (18/12 c) ACQUIRE_MEM (NOP R 0x14 o 0x58): CpOpAcquireMem graba EmitGlobalBarrier salvo con DispatchSync (entonces
 	// nada; aqui se sigue cortando).
+	if (debt == Weave::Walk::Debt::ReleaseMem) { // (EmitGuestBarrier -> EmitGlobalBarrier)
+		cp.WeaveFlushBarrier();
+		return nullptr;
+	}
 	if (op == Weave::Walk::OpNop || op == Weave::Walk::OpAcquireMem) {
 		if (p[0] != Weave::Walk::AcquireNopHeader && p[0] != Weave::Walk::AcquireMemHeader) return "evento";
 		if (DispatchSyncEnabled()) return "acquire-dispatch-sync";

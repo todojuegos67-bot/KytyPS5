@@ -112,6 +112,14 @@ public:
 		m_words.insert(m_words.end(), words, words + count);
 	}
 
+	// (18/12 e) Alguna lectura toca [address, address + size).
+	[[nodiscard]] bool Overlaps(uint64_t address, uint64_t size) const noexcept {
+		for (const auto& r: m_reads)
+			if (size != 0 && r.count != 0 && address < r.address + uint64_t {r.count} * sizeof(uint32_t) && r.address < address + size)
+				return true;
+		return false;
+	}
+
 	// Empalme (hilo GPU): cada lectura otra vez con `read(address, out, bytes)` (false si no se puede leer); true solo
 	// si todas se leen y dan los mismos bytes. Un registro lleno nunca vale.
 	template <class Read>

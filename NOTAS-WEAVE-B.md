@@ -809,3 +809,26 @@ Dato (b66afca22): 40/455 aceptadas, 1219 draws/5 s; registros:m_sh_ctx 55 %, wor
   sin rechazo: 41 dif.) cazados; 1,2,5,12,16,19 siguen cazados. TSan 0. syn4 0 / mingw base. apagado = identico.
 - Picos: los 21 [long-frame] son de carga (t<21 s, buf-create) y el de t=65,8 es el ultimo del log (cierre); los logs
   sin weave tienen los mismos. 0x37 = WRITE_DATA: escribe memoria (y a veces registros de contexto): sigue cortando.
+
+## (18/12 e) RELEASE_MEM, ZPASS_DONE y WRITE_DATA como deuda en orden (ya no cortan)
+- CODIGO: CpOpReleaseMem, TriggerEvent 0x39 (Occlusion::Dump / sintetico) y CpOpWriteData no graban nada en el bufer de
+  comandos salvo la barrera de RELEASE_MEM (EmitGuestBarrier); lo demas es CPU (memcpy/WriteClean de la etiqueta o los
+  datos, volcado de oclusion, CompleteReleaseMemWrite) hecho al recorrer el paquete.
+- ARREGLO: Walk::Classify los da como Kind::Flush (el lector no cierra). El worker graba la barrera de RELEASE_MEM en su
+  sitio (WorkerFlush; ZPASS/WRITE_DATA no graban nada); el hilo GPU, dentro del tramo, no graba la barrera y hace todo lo
+  demas en el MISMO punto del recorrido que sin weave. Empalme: CheckDebtWrites rechaza la parcela si lo que escribe una
+  deuda lo toca algun draw del tramo (bufer, imagen, ReadLog de SRT/listas, indices, usos retenidos/anillo, comandos).
+- SIGUEN CORTANDO (con motivo en el log): RELEASE_MEM con interrupcion (sel 1/2/4: BufferFlush y senal a la cola),
+  data_sel 5 (GDS con SynchronizeGpu), destino/data_sel invalidos, predicado, KYTY_LABELS_AT_COMPLETION=1 (recorte del
+  worker); ZPASS con indice/direccion invalidos; WRITE_DATA con destino invalido o direccion nula.
+- DISPATCH_DIRECT (0x15) NO: el worker no traduce computo (pipeline de computo, PrepareBda/G6, sincronizacion de recursos
+  y barreras de computo del hilo GPU); dejarlo como deuda obliga a grabarlo DESPUES de los draws siguientes del tramo ya
+  reproducidos (orden de GPU distinto). Sigue cortando.
+- Nota: CompleteReleaseMemWrite (envio cada 32 escrituras) puede caer dentro del tramo: el envio lleva los draws ya
+  empalmados (igual que CompleteDraw en los tramos de antes); la etiqueta es memcpy inmediata, no cambia su momento.
+- Linea nueva: [weave] deuda en orden: como deuda dentro de parcelas / pagadas en tramos empalmados (solape) / siguen cortando.
+- Simulacion sim-camino (etiquetas que el juego espera, escrituras en paginas que leen los draws, interrupciones):
+  traduccion EN ORDEN de cada draw empalmado, registro de escrituras (posicion, draws antes, direccion, valor) y envios
+  por interrupcion frente al envio sin weave. ESPERA_GPU=1 3x100k, normal 100k, ESCRIBE_TABLAS=2 100k: 0 diferencias.
+  Errores 25 (barrera doble), 26 (worker sin barrera), 27 (sin solape: draws distintos), 28 (deudas al abrir: escrituras
+  distintas) cazados; 1,12,13,19,22,24 siguen cazados. TSan 0 avisos. syn4 Linux 0 / mingw solo base. apagado = identico.

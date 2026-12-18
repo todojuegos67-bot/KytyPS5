@@ -21,6 +21,7 @@
 #   if (cond) con una parte (&&) Weave::Active() o Weave::Enabled() (falsas sin el weave), submission.weave_seq != 0
 #       (solo lo pone Enqueue con Weave::Enabled()) o found_id != nullptr (solo lo pasa un worker) -> fuera entera
 #   el parametro nuevo ", BufferId* found_id [= nullptr]" de ObtainBufferNoCreate (solo lo llama el weave) -> fuera
+#   (18/12 e) bloques "(18-12e) solo weave" y `const bool spliced = Weave::Active() && ...` / `if (!spliced) X` -> X
 #   (18/12 c) y ", bool* modified [= nullptr]" (lo mismo); bloques "(18-12c) solo weave" ... "fin (18-12c)" -> fuera
 #   #include de weaveTurn.h
 #   Las puertas se quitan en los dos lados (la base de 2g, 61d1fe554, ya las tiene; 419e12b5d solo tiene las de (d)).
@@ -32,13 +33,16 @@ G2 = True  # (2g: siempre; --2g se acepta por compatibilidad)
 argv = [a for a in sys.argv if a != '--2g']
 W, BASE, files = argv[1], argv[2], argv[3:]
 def strip_weave_blocks(s):
-    s = re.sub(r'// ---- wolv-weave-b \((2f-b|2h|17-12|18-12c)\) solo weave\n.*?// ---- fin \((2f-b|2h|17-12|18-12c)\)\n', '', s, flags=re.S)
+    s = re.sub(r'// ---- wolv-weave-b \((2f-b|2h|17-12|18-12c|18-12e)\) solo weave\n.*?// ---- fin \((2f-b|2h|17-12|18-12c|18-12e)\)\n', '', s, flags=re.S)
     # Solo weave en los dos lados: el puente de enlace de WeaveProgramReadsStill (f375f9dd5; solo lo llama el empalme)
     # y su nombre interno; y el candado de rangos que el arreglo de la pantalla negra quita (en la base estaba detras de
     # Weave::Active(): con el weave apagado, un unique_lock diferido sin coger = nada; la resta queda igual).
     s = re.sub(r'namespace Libs::Graphics \{\nbool WeaveProgramReadsStill\(const WeaveProgram::ReadLog& reads\) \{\n'
                r'\treturn WeaveProgramReadsStillImpl\(reads\);\n\}\n\} // namespace Libs::Graphics\n', '', s)
     s = s.replace('WeaveProgramReadsStillImpl', 'WeaveProgramReadsStill')
+    # (18/12 e) CpOpReleaseMem: `const bool spliced = Weave::Active() && ...;` es false sin el weave: `if (!spliced) X` = X.
+    s = re.sub(r'\tconst bool spliced = Weave::Active\(\) && WeaveTurn::SplicedFlush\(\);\n', '', s)
+    s = s.replace('if (!spliced) cp.EmitGuestBarrier();', 'cp.EmitGuestBarrier();')
     # (18/12 b) El walk_mutex del hilo GPU con la espera medida: GpuWalkLock(m) sin Weave::Active() es
     # std::unique_lock(m) (lock() al construir, unlock() al salir), lo mismo que el std::lock_guard de la base.
     s = re.sub(r'const auto walk_lock = WeaveProgram::GpuWalkLock\(([^;]*?walk_mutex)\);', r'std::lock_guard walk_lock(\1);', s)

@@ -52,6 +52,16 @@
 // comprueba (registros). 21 el lector no sigue el draw indirecto (lo de antes: solo mas rechazos "registros", control);
 // 22 el empalme no compara RegInst (diferencias); 23 el lector toma las instancias pendientes ANTES de guardar el
 // estado de la parcela (solo rechazos, control); 24 el worker no rechaza un draw con instancias pendientes (diferencias).
+// (18/12 e) DEUDA EN ORDEN: RELEASE_MEM (NOP R 0x18), ZPASS_DONE (EVENT_WRITE 0x39) y WRITE_DATA (0x37) ya no cortan
+// (salvo interrupcion, data_sel 5, indice/destino invalido o predicado: siguen cortando). El worker graba la barrera de
+// RELEASE_MEM en su sitio; el hilo GPU, al recorrer cada paquete, escribe la etiqueta / los datos / el volcado en la
+// memoria del juego (deuda pagada en el MISMO punto del recorrido). Lo escrito puede caer en una pagina que leen los
+// draws (entonces el empalme tiene que rechazar: "solape") o en etiquetas que el juego espera (el productor espera la
+// etiqueta de su envio de hace 3). Se comprueba: cada draw empalmado contra la traduccion EN ORDEN (en su sitio del
+// recorrido, con la memoria tal y como esta tras las deudas anteriores), el registro de escrituras (posicion, draws
+// recorridos antes, direccion, valor) y los envios por interrupcion (draws grabados antes) frente al envio sin weave.
+// 25 el hilo GPU graba tambien la barrera de RELEASE_MEM dentro del tramo; 26 el worker no la graba; 27 el empalme no
+// comprueba el solape; 28 el hilo GPU paga las deudas al abrir (todas de golpe, fuera de su sitio).
 #include "local/weave-cut.h"
 #include "local/weave-parcel.h"
 #include "local/weave-walk.h"
@@ -137,6 +147,12 @@ static std::atomic<uint64_t> g_mem[Keys], g_uploaded[Keys];
 static std::atomic<uint64_t> g_debts_noted {0}, g_debts_paid {0}, g_content_checked {0}, g_content_diffs {0};
 static uint64_t                               g_cache_serial = 0;
 
+// --- (18/12 e) Etiquetas y direcciones del juego: paginas (las leen los draws) y etiquetas (las espera el juego) ---
+static constexpr uint32_t Labels = 16;
+static std::atomic<uint64_t> g_labels[Labels];
+static std::atomic<uint64_t> g_label_waits {0};
+static constexpr uint64_t PageAddr(uint32_t page) { return 0x10000ull + uint64_t {page} * 0x100u; }
+static constexpr uint64_t LabelAddr(uint32_t label) { return 0x100000ull + uint64_t {label} * 0x100u; }
 // --- PM4 ---
 static constexpr uint32_t H(uint32_t op, uint32_t count, uint32_t r = 0) {
 	return 0xC0000000u | (count << 16u) | (op << 8u) | (r << 2u);
@@ -320,7 +336,7 @@ struct SimResult {
 	const char*            cut     = nullptr; // cut_reason
 	bool                   spoiled = true;
 };
-static std::atomic<uint64_t> g_worker_ind {0}, g_cut_parcels {0};
+static std::atomic<uint64_t> g_worker_ind {0}, g_cut_parcels {0}, g_worker_debt_barriers {0};
 // Worker: la lista con lectura vigilada (seqlock), apuntada con sus palabras; false si cambia mientras.
 static bool WorkerIndirect(CP& cp, const uint32_t* p, std::vector<TableRead>& tables) {
 	const uint32_t count = p[4] & 0x3fffu;
@@ -382,6 +398,17 @@ static void Make(uint32_t worker, Weave::Parcel& parcel) {
 				return 0;
 			}
 			const uint64_t token = FlushToken(p, copy);
+			// (18/12 e) deuda en orden: ZPASS/WRITE_DATA no graban nada; RELEASE_MEM su barrera si la lleva.
+			{
+				const auto debt = Weave::Walk::DebtOf(p, Weave::Walk::Length(p[0]));
+#if BUGX == 26
+				if (debt == Weave::Walk::Debt::ReleaseMem) return Weave::Walk::Length(p[0]);
+#endif
+				if (debt == Weave::Walk::Debt::Zpass || debt == Weave::Walk::Debt::WriteData ||
+				    (debt == Weave::Walk::Debt::ReleaseMem && !Weave::Walk::ReleaseMemBarrier(p)))
+					return Weave::Walk::Length(p[0]) <= left ? Weave::Walk::Length(p[0]) : 0;
+				g_worker_debt_barriers += debt == Weave::Walk::Debt::ReleaseMem;
+			}
 #if BUGX == 18
 			if (((p[0] >> 8u) & 0xffu) == OpEvent && (p[1] & 0x3fu) == 0x2Cu) return Weave::Walk::Length(p[0]);
 #endif
@@ -718,6 +745,33 @@ static void Producer(uint64_t submissions, uint32_t seed) {
 					const uint32_t index = rnd(12) == 0 ? 3u : (rnd(2) ? 7u : 0u);
 					cmds->push_back((index << 8u) | types[rnd(5) == 0 ? rnd(5) : 3]);
 				}
+			} else if (k == 99 || (k >= 89 && k < 90)) { // (18/12 e) RELEASE_MEM / WRITE_DATA / ZPASS_DONE
+				const uint32_t what = rnd(10);
+				const uint64_t address = rnd(5) == 0 ? PageAddr(rnd(Pages)) : LabelAddr(1 + rnd(Labels - 1));
+				if (what < 4) {
+					const uint32_t data_sel = rnd(20) == 0 ? 5u : rnd(4);
+					const uint32_t sel      = rnd(10) == 0 ? 1u + rnd(2) : (rnd(2) ? 3u : 0u);
+					cmds->push_back(0xC0061060u);
+					cmds->push_back((rnd(2) ? 0x28u : 0x14u) | ((rnd(3) == 0 ? (1u << 9u) : 0u) << 12u));
+					cmds->push_back((data_sel << 29u) | (sel << 24u));
+					cmds->push_back(static_cast<uint32_t>(address));
+					cmds->push_back(static_cast<uint32_t>(address >> 32u));
+					cmds->push_back(rnd(1u << 16u));
+					cmds->push_back(0);
+					cmds->push_back(0);
+				} else if (what < 7) {
+					const uint32_t n = 1 + rnd(2);
+					cmds->push_back(H(0x37, 2 + n));
+					cmds->push_back((1u << 30u) | (1u << 9u) | (rnd(3) == 0 ? (1u << 16u) : 0u)); // (dst_sel 5)
+					cmds->push_back(static_cast<uint32_t>(address));
+					cmds->push_back(static_cast<uint32_t>(address >> 32u));
+					for (uint32_t v = 0; v < n; v++) cmds->push_back(rnd(1u << 16u));
+				} else {
+					cmds->push_back(H(OpEvent, 2));
+					cmds->push_back((rnd(10) == 0 ? 0u : 0x100u) | 0x39u);
+					cmds->push_back(static_cast<uint32_t>(address));
+					cmds->push_back(static_cast<uint32_t>(address >> 32u));
+				}
 			} else if (k < 94) { // registro indirecto (0x9F / 0x63): lista de pares en memoria del juego
 				auto           t     = std::make_unique<PairTable>();
 				const uint32_t count = 1 + rnd(8);
@@ -743,6 +797,19 @@ static void Producer(uint64_t submissions, uint32_t seed) {
 				cmds->push_back(rnd(64));
 				cmds->push_back(rnd(64));
 			}
+		}
+		// (18/12 e) La etiqueta del envio (RELEASE_MEM data_sel 1, sin interrupcion): el juego la espera 3 envios despues.
+		cmds->push_back(0xC0061060u);
+		cmds->push_back(0x14u);
+		cmds->push_back(1u << 29u);
+		cmds->push_back(static_cast<uint32_t>(LabelAddr(0)));
+		cmds->push_back(0);
+		cmds->push_back(static_cast<uint32_t>(seq + 1));
+		cmds->push_back(0);
+		cmds->push_back(0);
+		if (seq >= 3) {
+			while (g_labels[0].load(std::memory_order_acquire) < seq - 2) std::this_thread::yield();
+			g_label_waits++;
 		}
 		auto fed = std::make_shared<const std::vector<uint32_t>>(*cmds);
 		// A veces el juego reescribe un registro del envio despues de darlo (el lector tiene la copia vieja).
@@ -814,6 +881,55 @@ struct GpuStats {
 	         reject_worker = 0;
 };
 static GpuStats g_s;
+// (18/12 e) El registro de escrituras del hilo GPU en el envio en curso: (posicion, draws recorridos antes, direccion,
+// valor) y los envios por interrupcion (posicion, draws grabados antes). Sin weave: lo mismo calculado del envio.
+struct MemEvent {
+	uint32_t pos = 0, draws = 0;
+	uint64_t address = 0, value = 0;
+	bool operator==(const MemEvent&) const = default;
+};
+static std::vector<MemEvent> g_mem_events;
+static uint32_t              g_walked_draws = 0, g_recorded_draws = 0;
+static uint64_t              g_zpass_counter = 0;
+static std::atomic<uint64_t> g_mem_diffs {0}, g_inorder_checked {0}, g_inorder_diffs {0}, g_debt_rejects {0},
+    g_debts_spliced {0}, g_debt_writes {0}, g_interrupts {0};
+// Lo que escribe un RELEASE_MEM / ZPASS_DONE / WRITE_DATA (todos, deuda o no; size 0: nada). value: el del paquete.
+static bool PacketWrite(const uint32_t* p, uint64_t& address, uint64_t& value, bool& interrupt) {
+	const uint32_t op = (p[0] >> 8u) & 0xffu;
+	interrupt         = false;
+	if (op == OpNop && ((p[0] >> 2u) & 0x3fu) == 0x18u) {
+		const uint32_t data_sel = (p[2] >> 29u) & 7u, sel = (p[2] >> 24u) & 7u;
+		interrupt = sel == 1u || sel == 2u || sel == 4u;
+		address   = Weave::Walk::Address64(p[3], p[4]);
+		value     = data_sel == 5u ? 0x6d5u : Weave::Walk::Address64(p[5], p[6]);
+		return data_sel != 0u && address != 0;
+	}
+	if (op == OpEvent && (p[1] & 0x3fu) == 0x39u && Weave::Walk::Length(p[0]) == 4u) {
+		address = Weave::Walk::Address64(p[2], p[3]);
+		value   = ~0ull; // (el contador sintetico: lo pone el hilo GPU)
+		return address != 0 && ((p[1] >> 8u) & 7u) == 1u;
+	}
+	if (op == 0x37u) {
+		address = Weave::Walk::Address64(p[2], p[3]);
+		value   = p[Weave::Walk::Length(p[0]) - 1];
+		return Weave::Walk::Length(p[0]) > 4u && address != 0;
+	}
+	return false;
+}
+// La escritura en la memoria del juego (hilo GPU): una pagina que leen los draws o una etiqueta.
+static void ApplyWrite(uint64_t address, uint64_t value) {
+	if (address >= PageAddr(0) && address < PageAddr(Pages)) {
+		const uint32_t page = static_cast<uint32_t>((address - PageAddr(0)) / 0x100u);
+		const uint64_t old  = g_pages[page].load(std::memory_order_relaxed);
+		g_pages[page].store((((old >> 32u) + 1) << 32u) | (value & 0xffffu), std::memory_order_release);
+	} else if (address >= LabelAddr(0) && address < LabelAddr(Labels)) {
+		g_labels[(address - LabelAddr(0)) / 0x100u].store(value, std::memory_order_release);
+	}
+}
+static std::unique_lock<std::mutex> g_splice_game; // (la memoria del juego quieta durante el tramo empalmado)
+static std::vector<uint32_t>        g_splice_hashes;
+static std::vector<const uint32_t*> g_paid_at_open; // (BUGX 28)
+static uint64_t                     g_debt_rejects_counter = 0, g_zpass_expected = 0;
 static std::vector<uint32_t> g_out_pos; // (18/12) el flujo grabado del envio en curso (posiciones)
 static uint32_t rng_open() {
 	static std::mt19937 rng(31);
@@ -912,6 +1028,7 @@ int main(int argc, char** argv) {
 				case Weave::Cut::Spliced::At::Other: in_splice = false; break;
 				case Weave::Cut::Spliced::At::Left:
 					if (spliced.seen != spliced.expected) g_s.miscounts++;
+					if (g_splice_game.owns_lock()) g_splice_game.unlock();
 					spliced   = {};
 					in_splice = false;
 					break;
@@ -943,6 +1060,7 @@ int main(int argc, char** argv) {
 							state = parcel.state.load(std::memory_order_acquire);
 						const auto reject = [&](uint64_t& counter) {
 							counter++;
+							if (g_splice_game.owns_lock()) g_splice_game.unlock();
 							Weave::PassParcel(parcel);
 						};
 						if (state != Weave::Parcel::Done) return reject(g_s.reject_worker);
@@ -972,7 +1090,8 @@ int main(int argc, char** argv) {
 							return reject(g_s.reject_regs);
 						}
 #endif
-						std::lock_guard game(g_game); // la memoria quieta: revalidar y referencia a la vez
+						// la memoria quieta: revalidar y referencia a la vez (18/12 e: y todo el tramo, para la referencia en orden)
+						g_splice_game = std::unique_lock(g_game);
 						// ESCRIBE_TABLAS=2: el juego reescribe una lista indirecta de la parcela justo antes de abrirla (tras
 						// la lectura del worker): el empalme tiene que verlo.
 						if (g_write_tables_fast && rng_open() % 4 == 0) {
@@ -1007,6 +1126,27 @@ int main(int argc, char** argv) {
 							}
 						}
 #endif
+						// (18/12 e) Lo que escriben las deudas en orden del tramo no lo lee ningun draw del tramo (CheckDebtWrites).
+						{
+							uint64_t found = 0;
+							bool     overlap = false;
+							for (const uint32_t* q = packet; q < splice_end;) {
+								const auto pk = Weave::Walk::Classify(q, static_cast<uint64_t>(splice_end - q));
+								if (pk.dwords == 0) break;
+								uint64_t a = 0, as = 0;
+								if (pk.kind == Weave::Walk::Kind::Flush &&
+								    Weave::Walk::DebtWrite(q, pk.dwords, a, as) != Weave::Walk::Debt::None) {
+									found++;
+									for (const auto& read: r.reads)
+										if (as != 0 && a < PageAddr(read.page) + 8 && PageAddr(read.page) < a + as) overlap = true;
+								}
+								q += pk.dwords;
+							}
+#if BUGX != 27
+							if (overlap) return reject(g_debt_rejects_counter);
+#endif
+							g_debts_spliced += found;
+						}
 						// (18/12 c) Las deudas de subida, antes de reproducir (la generacion ya se comprobo arriba).
 #if BUGX != 19
 						// (CheckBuffers: la deuda del worker y la region que se modifico despues, las dos.)
@@ -1035,7 +1175,10 @@ int main(int argc, char** argv) {
 						while (q < end) {
 							const auto pk = Weave::Walk::Classify(q, static_cast<uint64_t>(end - q));
 							if (pk.kind == Weave::Walk::Kind::Flush) {
-								ref_stream.push_back(FlushToken(q, parcel.guest));
+								const auto debt = Weave::Walk::DebtOf(q, pk.dwords);
+								if (debt == Weave::Walk::Debt::None ||
+								    (debt == Weave::Walk::Debt::ReleaseMem && Weave::Walk::ReleaseMemBarrier(q)))
+									ref_stream.push_back(FlushToken(q, parcel.guest));
 								q += pk.dwords;
 								continue;
 							}
@@ -1067,6 +1210,24 @@ int main(int argc, char** argv) {
 						spliced.expected++;
 #endif
 						in_splice = true;
+						g_splice_hashes   = r.hashes;
+						g_recorded_draws += static_cast<uint32_t>(r.hashes.size()); // (lo grabado se empalma ya)
+#if BUGX == 28
+						// (el error: las deudas del tramo pagadas al abrir, todas de golpe)
+						for (const uint32_t* q = packet; q < splice_end;) {
+							const auto pk = Weave::Walk::Classify(q, static_cast<uint64_t>(splice_end - q));
+							if (pk.dwords == 0) break;
+							uint64_t a = 0, v = 0;
+							bool     irq = false;
+							if (pk.kind == Weave::Walk::Kind::Flush && PacketWrite(q, a, v, irq)) {
+								if (v == ~0ull) v = ++g_zpass_counter;
+								g_mem_events.push_back({static_cast<uint32_t>(q - parcel.guest), g_walked_draws, a, v});
+								ApplyWrite(a, v);
+								g_paid_at_open.push_back(q);
+							}
+							q += pk.dwords;
+						}
+#endif
 						g_s.accepted++;
 						Weave::PassParcel(parcel);
 					}
@@ -1082,18 +1243,53 @@ int main(int argc, char** argv) {
 			}
 			if (op == OpDrawAuto) {
 				g_s.draws++;
+				g_walked_draws++;
 				if ((header & 1u) == 0) {
 					if (gpu.regs[RegPend] != 0) g_pending_taken++;
 					TakePending(gpu); // (NumInstances; dentro del tramo el worker ya lo rechazo antes)
 				}
 				if (in_splice && (header & 1u) == 0) {
+					// (18/12 e) la traduccion EN ORDEN, en su sitio del recorrido (tras las deudas anteriores).
+					g_inorder_checked++;
+					if (spliced.seen >= g_splice_hashes.size() ||
+					    Translate(gpu, p, Mode::Peek, nullptr, nullptr) != g_splice_hashes[spliced.seen])
+						g_inorder_diffs++;
 					spliced.seen++;
 					g_s.spliced_draws++;
 				} else {
 					// (Hecho por el hilo GPU: la referencia es el mismo calculo.)
 					(void)Translate(gpu, p, Mode::Gpu, nullptr, nullptr);
+					g_recorded_draws++;
 					g_s.self_draws++;
 					g_out_pos.push_back(pos);
+				}
+			} else if (op == OpEvent && (p[1] & 0x3fu) == 0x39u) { // (18/12 e) ZPASS_DONE: volcado (CPU), sin barrera
+				uint64_t a = 0, v = 0;
+				bool     irq = false;
+				if (PacketWrite(p, a, v, irq) && std::find(g_paid_at_open.begin(), g_paid_at_open.end(), p) == g_paid_at_open.end()) {
+					v = ++g_zpass_counter;
+					g_mem_events.push_back({pos, g_walked_draws, a, v});
+					ApplyWrite(a, v);
+					g_debt_writes += in_splice;
+				}
+			} else if ((op == OpNop && ((header >> 2u) & 0x3fu) == 0x18u) || op == 0x37u) { // (18/12 e) RELEASE_MEM / WRITE_DATA
+				const bool barrier = op == OpNop && Weave::Walk::ReleaseMemBarrier(p);
+#if BUGX == 25
+				if (barrier) g_out_pos.push_back(pos);
+#else
+				if (barrier && !in_splice) g_out_pos.push_back(pos);
+#endif
+				uint64_t a = 0, v = 0;
+				bool     irq = false;
+				const bool writes = PacketWrite(p, a, v, irq);
+				if (irq) { // (interrupcion: BufferFlush, el envio con lo grabado hasta aqui)
+					g_interrupts++;
+					g_mem_events.push_back({pos, g_recorded_draws, 0, 1});
+				}
+				if (writes && std::find(g_paid_at_open.begin(), g_paid_at_open.end(), p) == g_paid_at_open.end()) {
+					g_mem_events.push_back({pos, g_walked_draws, a, v});
+					ApplyWrite(a, v);
+					g_debt_writes += in_splice;
 				}
 			} else if (op == OpEvent) { // (18/12) TriggerEvent: la barrera, salvo dentro del tramo empalmado
 				g_s.flushes++;
@@ -1137,11 +1333,15 @@ int main(int argc, char** argv) {
 				gpu.regs[p[1] % Regs] = p[2];
 			} else if ((op == OpDrawInd || op == OpDrawIndMulti) && (header & 1u) == 0) { // (18/12 d)
 				g_s.draws++;
+				g_walked_draws++;
+				g_recorded_draws++;
 				g_indraw_gpu++;
 				IndirectDrawState(gpu, p);
 				g_out_pos.push_back(pos);
 			} else if (op == OpDrawInd || op == OpDrawIndMulti) {
 				g_s.draws++;
+				g_walked_draws++;
+				g_recorded_draws++;
 				if (rng() % 2 == 0) IndirectDrawState(gpu, p); // (con predicado: a veces se ejecuta)
 				g_out_pos.push_back(pos);
 			} else if ((op == OpCxInd || op == OpShInd) && (header & 1u) == 0) {
@@ -1167,6 +1367,34 @@ int main(int argc, char** argv) {
 			pos += dwords;
 		}
 		if (spliced.active && spliced.seen != spliced.expected) g_s.miscounts++;
+		if (g_splice_game.owns_lock()) g_splice_game.unlock();
+		// (18/12 e) Las escrituras y los envios por interrupcion, frente al envio recorrido sin weave.
+		{
+			std::vector<MemEvent> expected;
+			uint32_t              draws = 0;
+			for (uint32_t at = 0; at < total;) {
+				const uint32_t hd = base[at];
+				if (hd == 0x80000000u) { at++; continue; }
+				const uint32_t len = ((hd >> 16u) & 0x3fffu) + 2u;
+				if ((hd >> 30u) == 3u) {
+					const uint32_t o = (hd >> 8u) & 0xffu;
+					uint64_t a = 0, v = 0;
+					bool     irq = false;
+					const bool writes = PacketWrite(base + at, a, v, irq);
+					if (irq) expected.push_back({at, draws, 0, 1});
+					if (writes) {
+						if (v == ~0ull) v = ++g_zpass_expected;
+						expected.push_back({at, draws, a, v});
+					}
+					if (o == OpDrawAuto || o == OpDrawInd || o == OpDrawIndMulti) draws++;
+				}
+				at += len;
+			}
+			if (expected != g_mem_events) g_mem_diffs++;
+			g_mem_events.clear();
+			g_paid_at_open.clear();
+			g_walked_draws = g_recorded_draws = 0;
+		}
 		// (18/12) El flujo grabado del envio: cada draw y cada evento una vez, en el orden del envio.
 		{
 			std::vector<uint32_t> expected;
@@ -1175,7 +1403,8 @@ int main(int argc, char** argv) {
 				if (hd == 0x80000000u) { at++; continue; }
 				const uint32_t len = ((hd >> 16u) & 0x3fffu) + 2u;
 				const uint32_t o = (hd >> 8u) & 0xffu;
-				if ((hd >> 30u) == 3u && (o == OpDrawAuto || o == OpDrawInd || o == OpDrawIndMulti || o == OpEvent || o == 0x58u || (o == OpNop && ((hd >> 2u) & 0x3fu) == 0x14u)))
+				if ((hd >> 30u) == 3u && (o == OpDrawAuto || o == OpDrawInd || o == OpDrawIndMulti || (o == OpEvent && (base[at + 1] & 0x3fu) != 0x39u) || o == 0x58u || (o == OpNop && ((hd >> 2u) & 0x3fu) == 0x14u) ||
+				                          (o == OpNop && ((hd >> 2u) & 0x3fu) == 0x18u && Weave::Walk::ReleaseMemBarrier(base + at))))
 					expected.push_back(at);
 				at += len;
 			}
@@ -1215,6 +1444,15 @@ int main(int argc, char** argv) {
 	            "%llu\n",
 	            (unsigned long long)g_indraw_gpu.load(), (unsigned long long)g_indraw_followed.load(),
 	            (unsigned long long)g_pending_taken.load());
+	std::printf("deuda en orden (18/12 e): deudas en tramos empalmados %llu (escrituras pagadas en su sitio %llu), barreras "
+	            "de RELEASE_MEM grabadas por los workers %llu, rechazos por solape %llu; draws empalmados comprobados en orden "
+	            "%llu, distintos %llu; envios con escrituras/interrupciones distintas %llu; interrupciones %llu; esperas del "
+	            "juego a su etiqueta %llu\n",
+	            (unsigned long long)g_debts_spliced.load(), (unsigned long long)g_debt_writes.load(),
+	            (unsigned long long)g_worker_debt_barriers.load(), (unsigned long long)g_debt_rejects_counter,
+	            (unsigned long long)g_inorder_checked.load(), (unsigned long long)g_inorder_diffs.load(),
+	            (unsigned long long)g_mem_diffs.load(), (unsigned long long)g_interrupts.load(),
+	            (unsigned long long)g_label_waits.load());
 	std::printf("DIFERENCIAS %llu, DESCUADRES %llu\n", (unsigned long long)g_s.diffs, (unsigned long long)g_s.miscounts);
 	std::printf("registros indirectos 0x9F/0x63: seguidos por el lector %llu, pierde el paso %llu; estado comprobado "
 	            "frente al hilo GPU %llu, distinto %llu\n",
@@ -1222,6 +1460,7 @@ int main(int argc, char** argv) {
 	            (unsigned long long)g_ind_checked.load(), (unsigned long long)g_ind_state_diff.load());
 	const bool ok = g_s.diffs == 0 && g_s.miscounts == 0 && g_s.accepted > 0 && g_ind_state_diff == 0 &&
 	                g_indraw_followed > 0 && g_pending_taken > 0 &&
+	                g_inorder_diffs == 0 && g_mem_diffs == 0 && g_debt_writes > 0 && g_debt_rejects_counter > 0 &&
 	                g_s.stream_diffs == 0 && g_s.flushes_spliced > 0 && g_content_diffs == 0 && g_debts_paid > 0 &&
 	                (g_write_tables || (g_ind_lost == 0 && g_ind_checked > 0));
 	std::printf("%s\n", ok ? "OK" : "FALLO");

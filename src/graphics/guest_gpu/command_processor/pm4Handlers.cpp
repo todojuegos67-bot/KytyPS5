@@ -1,5 +1,8 @@
 #include "common/assert.h"
 #include "local/weave.h" // wolv-weave-b (2f)
+// ---- wolv-weave-b (18-12e) solo weave
+#include "local/weave-walk.h" // wolv-weave-b (18/12 e)
+// ---- fin (18-12e)
 #include "common/fpsLog.h"
 #include "common/portHooks.h"
 #include "common/logging/log.h"
@@ -148,6 +151,13 @@ bool ReleaseMemGcrNeedsBarrier(uint32_t eop_event_type, uint32_t gcr_cntl) {
 	       (gcr_cntl & (GcrGl2MetadataInvalidate | GcrGl0VectorInvalidate | GcrGl1Invalidate |
 	                    GcrGl2Invalidate | GcrGl2Writeback)) != 0;
 }
+
+// ---- wolv-weave-b (18-12e) solo weave
+// wolv-weave-b (18/12 e): los mismos bits que Weave::Walk::ReleaseMemBarrier.
+static_assert(GcrGl2MetadataInvalidate == Weave::Walk::GcrGl2MetadataInvalidate && GcrGl0VectorInvalidate == Weave::Walk::GcrGl0VectorInvalidate &&
+              GcrGl1Invalidate == Weave::Walk::GcrGl1Invalidate && GcrGl2Invalidate == Weave::Walk::GcrGl2Invalidate &&
+              GcrGl2Writeback == Weave::Walk::GcrGl2Writeback);
+// ---- fin (18-12e)
 
 uint32_t ReleaseMemCacheActionFromGcr(uint32_t gcr_cntl) {
 	return ((gcr_cntl & GcrGl2Writeback) != 0 ? 0x38u : 0x00u);
@@ -2495,6 +2505,9 @@ KYTY_CP_OP_PARSER(CpOpReleaseMem) {
 	LogUnknownReleaseMemGcr(gcr_cntl);
 
 	const bool gl2_writeback = ((gcr_cntl & GcrGl2Writeback) != 0);
+	// wolv-weave-b (18/12 e): dentro de un tramo empalmado el worker ya grabo esta barrera en su sitio (deuda en orden: lo
+	// demas, la etiqueta y la cuenta, se hace aqui como siempre).
+	const bool spliced = Weave::Active() && WeaveTurn::SplicedFlush();
 
 	auto trigger_interrupt = [&]() {
 		switch (interrupt_selector) {
@@ -2514,7 +2527,7 @@ KYTY_CP_OP_PARSER(CpOpReleaseMem) {
 
 	if (data_sel == 0 || interrupt_selector == 4) {
 		if (eop_event_type != 0x28 || gcr_cntl != 0) {
-			cp.EmitGuestBarrier();
+			if (!spliced) cp.EmitGuestBarrier();
 		}
 
 		trigger_interrupt();
@@ -2524,7 +2537,7 @@ KYTY_CP_OP_PARSER(CpOpReleaseMem) {
 
 	if (release_dst == ReleaseMemDstMemory && dst_gpu_addr == nullptr) {
 		if (eop_event_type != 0x28 || gcr_cntl != 0) {
-			cp.EmitGuestBarrier();
+			if (!spliced) cp.EmitGuestBarrier();
 		}
 
 		trigger_interrupt();
@@ -2533,7 +2546,7 @@ KYTY_CP_OP_PARSER(CpOpReleaseMem) {
 	}
 
 	if (ReleaseMemGcrNeedsBarrier(eop_event_type, gcr_cntl)) {
-		cp.EmitGuestBarrier();
+		if (!spliced) cp.EmitGuestBarrier();
 	}
 
 	auto cache_action = ReleaseMemCacheActionFromGcr(gcr_cntl);

@@ -48,6 +48,102 @@ inline constexpr uint32_t AcquireNopHeader = 0xC0061050u, AcquireMemHeader = 0xC
 	const uint32_t type = word1 & 0x3fu, index = (word1 >> 8u) & 0x7u;
 	return PartialFlushEvent(type) || (GuestCacheEvent(type) && ValidCacheEventIndex(index));
 }
+// (18/12 e) Deuda en orden: RELEASE_MEM (NOP R 0x18, cabecera exacta 0xC0061060, 8 dwords), ZPASS_DONE (EVENT_WRITE 0x39
+// de 4 dwords) y WRITE_DATA (0x37). En el hilo GPU (CpOpReleaseMem, TriggerEvent 0x39, CpOpWriteData) no graban nada en
+// el bufer de comandos salvo la barrera de RELEASE_MEM (EmitGuestBarrier); el resto es CPU: la etiqueta o los datos en la
+// memoria del juego (memcpy o WriteClean), el volcado de oclusion, la cuenta de CompleteReleaseMemWrite. Dentro de un
+// tramo el worker graba la barrera en su sitio y el hilo GPU, al recorrer el paquete en su orden, hace todo lo demas
+// (la deuda se paga en el MISMO punto del recorrido que sin weave). Lo que no se puede (interrupcion: envia y avisa a la
+// cola; data_sel 5: lee GDS esperando a la GPU; algo que alli seria EXIT) sigue cortando con su motivo.
+inline constexpr uint32_t RReleaseMem = 0x18, ReleaseMemHeader = 0xC0061060u, OpWriteData = 0x37, ZpassEvent = 0x39;
+// Los bits GCR de ReleaseMemGcrNeedsBarrier (pm4Handlers.cpp lo comprueba con static_assert).
+inline constexpr uint32_t GcrGl2MetadataInvalidate = 1u << 1u, GcrGl0VectorInvalidate = 1u << 2u,
+                          GcrGl1Invalidate = 1u << 3u, GcrGl2Invalidate = 1u << 8u, GcrGl2Writeback = 1u << 9u;
+enum class Debt : uint8_t { None, ReleaseMem, Zpass, WriteData };
+[[nodiscard]] constexpr uint64_t Address64(uint32_t lo, uint32_t hi) noexcept {
+	return lo | (static_cast<uint64_t>(hi) << 32u);
+}
+// RELEASE_MEM (p con su cabecera; p[1] = buffer[0] del manejador): null si va como deuda, si no el motivo del corte.
+[[nodiscard]] constexpr const char* ReleaseMemCut(const uint32_t* p) noexcept {
+	if (p[0] != ReleaseMemHeader) return "release-cabecera";
+	const uint32_t release_dst = (p[2] >> 16u) & 0x3u, data_sel = (p[2] >> 29u) & 0x7u, sel = (p[2] >> 24u) & 0x7u;
+	if (release_dst > 1u) return "release-destino";
+	if (sel != 0u && sel != 3u) return "release-interrupcion"; // (TriggerEop + BufferFlush/cola: el envio y la senal)
+	if (data_sel == 5u) return "release-gds";                  // (ReadGds tras SynchronizeGpu: espera a la GPU)
+	if (data_sel > 3u) return "release-data-sel";              // (EXIT en el hilo GPU)
+	if (data_sel != 0u && release_dst == 1u && Address64(p[3], p[4]) == 0) return "release-destino"; // (EXIT_IF)
+	return nullptr;
+}
+// La barrera que el manejador graba (las tres ramas de CpOpReleaseMem; con KYTY_NO_GUEST_BARRIERS=1 ninguna).
+[[nodiscard]] constexpr bool ReleaseMemBarrier(const uint32_t* p) noexcept {
+	const uint32_t eop = p[1] & 0x3fu, gcr = (p[1] >> 12u) & 0xfffu;
+	const uint32_t release_dst = (p[2] >> 16u) & 0x3u, data_sel = (p[2] >> 29u) & 0x7u;
+	if (data_sel == 0u || (release_dst == 0u && Address64(p[3], p[4]) == 0)) return eop != 0x28u || gcr != 0u;
+	return eop != 0x28u || (gcr & (GcrGl2MetadataInvalidate | GcrGl0VectorInvalidate | GcrGl1Invalidate |
+	                               GcrGl2Invalidate | GcrGl2Writeback)) != 0u;
+}
+// ZPASS_DONE (EVENT_WRITE 0x39): solo con indice 1 y direccion no nula alineada a 8 (si no, EXIT en TriggerEvent).
+[[nodiscard]] constexpr const char* ZpassCut(const uint32_t* p, uint32_t dwords) noexcept {
+	if (dwords != 4u) return "zpass-longitud";
+	const uint64_t address = Address64(p[2], p[3]);
+	if (((p[1] >> 8u) & 0x7u) != 1u || address == 0 || (address & 0x7u) != 0) return "zpass-invalido";
+	return nullptr;
+}
+// WRITE_DATA: destino 0/2/4/5/6 (si no, EXIT) y direccion no nula con datos.
+[[nodiscard]] constexpr const char* WriteDataCut(const uint32_t* p, uint32_t dwords) noexcept {
+	if (dwords < 4u) return "write-data-corto";
+	const uint32_t control = p[1];
+	const uint32_t dst_sel = ((control >> 30u) & 0x1u) | ((control >> 7u) & 0x1eu);
+	if (dst_sel != 0u && dst_sel != 2u && dst_sel != 4u && dst_sel != 5u && dst_sel != 6u) return "write-data-destino";
+	if (dwords > 4u && Address64(p[2], p[3]) == 0) return "write-data-nulo";
+	return nullptr;
+}
+// Que deuda es un paquete (sin predicado; None: ninguna de las tres o no va como deuda).
+[[nodiscard]] constexpr Debt DebtOf(const uint32_t* p, uint32_t dwords) noexcept {
+	const uint32_t header = p[0], op = (header >> 8u) & 0xffu;
+	if ((header >> 30u) != 3u || (header & 1u) != 0) return Debt::None;
+	if (op == 0x10u && ((header >> 2u) & 0x3fu) == RReleaseMem) return ReleaseMemCut(p) == nullptr ? Debt::ReleaseMem : Debt::None;
+	if (op == 0x46u && dwords >= 2u && (p[1] & 0x3fu) == ZpassEvent) return ZpassCut(p, dwords) == nullptr ? Debt::Zpass : Debt::None;
+	if (op == OpWriteData) return WriteDataCut(p, dwords) == nullptr ? Debt::WriteData : Debt::None;
+	return Debt::None;
+}
+// El motivo por el que uno de los tres paquetes sigue cortando (null: no es de los tres, o va como deuda).
+[[nodiscard]] constexpr const char* DebtCut(const uint32_t* p, uint32_t dwords) noexcept {
+	const uint32_t header = p[0], op = (header >> 8u) & 0xffu;
+	const bool     release = op == 0x10u && ((header >> 2u) & 0x3fu) == RReleaseMem;
+	const bool     zpass   = op == 0x46u && dwords >= 2u && (p[1] & 0x3fu) == ZpassEvent;
+	if (!release && !zpass && op != OpWriteData) return nullptr;
+	if ((header & 1u) != 0) return release ? "release-predicado" : zpass ? "zpass-predicado" : "write-data-predicado";
+	if (release) return ReleaseMemCut(p);
+	if (zpass) return ZpassCut(p, dwords);
+	return WriteDataCut(p, dwords);
+}
+// Los bytes de la memoria del juego que escribe la deuda (size 0: ninguno). ZPASS: los 16 DB (16 bytes cada uno).
+[[nodiscard]] constexpr Debt DebtWrite(const uint32_t* p, uint32_t dwords, uint64_t& address, uint64_t& size) noexcept {
+	address = 0;
+	size    = 0;
+	const Debt debt = DebtOf(p, dwords);
+	switch (debt) {
+		case Debt::None: break;
+		case Debt::ReleaseMem: {
+			const uint32_t data_sel = (p[2] >> 29u) & 0x7u;
+			address                 = Address64(p[3], p[4]);
+			if (data_sel != 0u && address != 0) size = data_sel == 1u ? 4u : 8u;
+			break;
+		}
+		case Debt::Zpass:
+			address = Address64(p[2], p[3]);
+			size    = 16u * 16u;
+			break;
+		case Debt::WriteData: {
+			address              = Address64(p[2], p[3]);
+			const uint32_t count = dwords - 4u;
+			if (count != 0) size = ((p[1] >> 16u) & 0x1u) != 0 ? 4u : uint64_t {count} * 4u;
+			break;
+		}
+	}
+	return debt;
+}
 inline constexpr uint32_t MarkerTag = 0x68750000u; // un NOP de longitud cero cuyo primer dword es un marcador
 
 [[nodiscard]] constexpr uint32_t Opcode(uint32_t header) noexcept {
@@ -82,6 +178,7 @@ struct Packet {
 			const uint32_t r = (header >> 2u) & 0x3fu; // KYTY_PM4_R: un NOP con codigo propio es del hilo GPU
 			if (r == RPushMarker || r == RPopMarker) return {Kind::Skip, dwords, 0}; // (18/12: el hilo GPU lo sigue haciendo)
 			if (r == RAcquireMem) return header == AcquireNopHeader ? Packet {Kind::Flush, dwords, 0} : Packet {}; // (18/12 c)
+			if (r == RReleaseMem) return ReleaseMemCut(p) == nullptr ? Packet {Kind::Flush, dwords, 0} : Packet {}; // (18/12 e)
 			if (r != 0) return {};
 			if (dwords >= 2 && (p[1] & 0xffff0000u) == MarkerTag) {
 				const uint32_t id = p[1] & 0xfffu;
@@ -106,7 +203,10 @@ struct Packet {
 		case OpEventWrite:
 			// (18/12) Un vaciado parcial: 2 dwords (los demas eventos, y el 0x39 de 4, son del hilo GPU).
 			// (18/12 c) y los eventos de cache que son solo EmitGuestBarrier.
-			return dwords == 2 && BarrierEvent(p[1]) ? Packet {Kind::Flush, dwords, 0} : Packet {};
+			if (dwords == 2 && BarrierEvent(p[1])) return {Kind::Flush, dwords, 0};
+			// (18/12 e) ZPASS_DONE (0x39): deuda en orden.
+			return dwords >= 2 && (p[1] & 0x3fu) == ZpassEvent && ZpassCut(p, dwords) == nullptr ? Packet {Kind::Flush, dwords, 0} : Packet {};
+		case OpWriteData: return WriteDataCut(p, dwords) == nullptr ? Packet {Kind::Flush, dwords, 0} : Packet {}; // (18/12 e)
 		case OpAcquireMem: return header == AcquireMemHeader ? Packet {Kind::Flush, dwords, 0} : Packet {}; // (18/12 c)
 		case OpSetShRegIndirect:
 		case OpSetUconfigRegIndirect:
