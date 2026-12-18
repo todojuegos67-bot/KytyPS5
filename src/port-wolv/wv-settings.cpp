@@ -262,7 +262,7 @@ std::string ConsoleLanguageFromWindows() {
 const Choice kYesNo[] = {{"0", "No"}, {"1", "Sí"}};
 const int    kYesNoCount = 2;
 
-// KYTY_WOLV_RT_OFF_ALL: 3 (default) = Ray tracing = No for real: the four RT enables of the game (+0x3d0 RTAO, +0x421 RT
+// KYTY_WOLV_RT_OFF_ALL: 3 = the four RT enables of the game (+0x3d0 RTAO, +0x421 RT
 // reflections, +0x44e blended RT reflections, +0x464 RT lighting pass of ApplyLighting) at 0 -> no BVH/TLAS, no RT pass, no
 // RT heap; the game's own non-RT paths (SSR 0x3d18650, SSAO/XeGTAO, shadow maps, probes 0x30/0x38) render the image.
 // RayTracingSettings.DisableModelInstances* are NOT written (they were the only other change of the old black level 2).
@@ -270,7 +270,12 @@ const int    kYesNoCount = 2;
 // (with DisableModelInstances*: black 3D image in the user's logs), 0 = only the game's option 80.
 static int RtOffLevel() {
 	const char* e = std::getenv("KYTY_WOLV_RT_OFF_ALL");
-	return e == nullptr || *e == 0 ? 1 : e[0] == '0' ? 0 : e[0] == '1' ? 1 : e[0] == '2' ? 2 : e[0] == '4' ? 4 : 3;
+	// Invalid values must never disable local lights (levels 2 and 3).
+	return e && e[0] >= '0' && e[0] <= '4' && !e[1] ? e[0] - '0' : 1;
+}
+static bool SessionRt(const Settings& s) {
+	const char* test = std::getenv("KYTY_CODEX_NO_RT");
+	return s.raytracing && !(test && test[0] == '1' && !test[1]);
 }
 static bool RtOffAll() { return RtOffLevel() != 0; }
 
@@ -298,15 +303,15 @@ std::string GameSettingsSpec(const Settings& s) {
 		if (std::string(kImageRows[i].key) == "calidad_rt")
 			out += std::string(";RayTracingSettings.ImpostorBVHStreamDist=") + kRtQualityImpostor[lv];
 	}
-	// Ray tracing = No takes the game's whole RT out (KYTY_WOLV_RT_OFF_ALL, default 3; 0 = only option 80 as before):
+	// Default 1 is partial. Level 4 keeps the local light list. Level 0 only sets option 80.
 	// "RT.ApagarTodo" = the RT enables of the game's global view settings (kernel/gameSettingsGuard.cpp, Ghidra notes
 	// there: no BVH/TLAS, no RT reflections/shadows/AO/GI dispatch; SSR, SSAO and shadow maps of the game instead) and the
 	// RayTracingSettings switches that keep the models out of the BVH.
 	if (RtOffAll()) {
-		const bool  agg = RtOffLevel() == 2 && !s.raytracing;
+		const bool  agg = RtOffLevel() == 2 && !SessionRt(s);
 		// Level 3: every RT enable at 0 like level 2 (no BVH/TLAS, no RT pass) but the models stay in the BVH config
 		// (DisableModelInstances* untouched): isolates the black image of level 2.
-		const char* v   = s.raytracing ? "0" : agg ? "2" : RtOffLevel() == 4 ? "4" : RtOffLevel() == 3 ? "3" : "1";
+		const char* v   = SessionRt(s) ? "0" : agg ? "2" : RtOffLevel() == 4 ? "4" : RtOffLevel() == 3 ? "3" : "1";
 		out += std::string(out.empty() ? "" : ";") + "RT.ApagarTodo=" + v;
 		// Models out of the BVH only in the aggressive level (with level 1 the game's own value, 0).
 		if (RtOffLevel() == 2) {
@@ -333,7 +338,7 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 		p.notes.push_back(skip ? "Intro saltada (video de arranque del juego)" : "Intro del juego completa (saltar_intro=0)");
 	}
 	env("KYTY_WOLV_RT_OFF_ALL", std::to_string(RtOffLevel())); // with ray_tracing=0: the game's whole RT off (gameSettingsGuard.cpp)
-	if (!s.raytracing)
+	if (!SessionRt(s))
 		p.notes.push_back(RtOffLevel() == 4 ? "Ray tracing No (nivel 4 de prueba, KYTY_WOLV_RT_OFF_ALL=4): sin BVH ni pases RT por +0x3f3; luces locales del juego conservadas"
 		                 : RtOffLevel() == 3 ? "Ray tracing No (completo, KYTY_WOLV_RT_OFF_ALL=3): sin BVH ni pases RT; SSR, SSAO, mapas de sombras y sondas del juego"
 		                 : RtOffLevel() == 2 ? "Ray tracing apagado AGRESIVO (KYTY_WOLV_RT_OFF_ALL=2): sin BVH ni pases RT"
@@ -354,7 +359,7 @@ LaunchPlan BuildLaunch(const Settings& s, const PcInfo& pc, const std::string& e
 	// 3D audio) always off: a new game puts the profile defaults back (on), the guard puts it back to 0 every 200 ms.
 	{
 		const bool perf = s.graphics_mode == "ps5-rendimiento" || s.graphics_mode == "optimizado" || s.graphics_mode == "bajo";
-		env("KYTY_WOLV_PLAYER", std::string("51=0;61=") + (perf ? "2" : "1") + ";79=0;80=" + (s.raytracing ? "1" : "0") + ";81=0;85=0");
+		env("KYTY_WOLV_PLAYER", std::string("51=0;61=") + (perf ? "2" : "1") + ";79=0;80=" + (SessionRt(s) ? "1" : "0") + ";81=0;85=0");
 	}
 	arg("--game");
 	arg(s.game);

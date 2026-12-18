@@ -377,7 +377,7 @@ std::vector<Tab> BuildTabs(Settings& s, const PcInfo& pc, bool in_game, const La
 		mode.get     = [&s] { return ModeOf(s); };
 		mode.restart = in_game;
 		t.rows.push_back(mode);
-		Row rt = BoolRow(T("Ray tracing"), T("Ray tracing del juego. No: lo quita entero (reflejos, sombras, AO y BVH); usa SSR y sombras normales."), &s.raytracing);
+		Row rt = BoolRow(T("Ray tracing"), T("Al desactivarlo se usan por defecto reflejos y oclusión en espacio de pantalla. Requiere reiniciar el juego."), &s.raytracing);
 		rt.restart = in_game;
 		t.rows.push_back(rt);
 		for (int i = 0; i < kImageRowCount; i++) {
@@ -2636,7 +2636,10 @@ enum class Nav { None, Up, Down, Left, Right, TabPrev, TabNext, Accept, Close };
 void Saved() {
 	SaveSettings(g_rt.ini_path, g_settings);
 	ApplyKbm(g_settings);
-	::Kernel::GameSettingsGuard::SetTargets(GameSettingsSpec(g_settings)); // Imagen: into the game's memory now
+	// Option 80 only changes at startup. Keep the matching view flags until then.
+	auto live = g_settings;
+	live.raytracing = g_launched.raytracing;
+	::Kernel::GameSettingsGuard::SetTargets(GameSettingsSpec(live));
 	// Mandos: vibration and pad speaker at once (the rumble / haptics read the config on every buffer).
 	Config::SetControllerVibrationIntensity(static_cast<uint32_t>(std::clamp(std::atoi(g_settings.vibration.c_str()), 0, 100)));
 	Config::SetControllerSpeakerVolume(static_cast<uint32_t>(std::clamp(std::atoi(g_settings.pad_volume.c_str()), 0, 100)));
