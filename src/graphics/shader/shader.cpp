@@ -25,6 +25,8 @@
 #include <bit>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -57,6 +59,70 @@ static std::unordered_set<uint64_t>* g_shader_first_use = nullptr;
 static std::unique_ptr<std::unordered_map<uint64_t, ShaderMapEntry>> g_shader_map;
 static std::mutex                                                      g_shader_map_mutex;
 
+// Capture selected compute code at registration. Skipped dispatches never reach
+// ProgramCache::Get, and reading their code from the scanner can fault guest pages.
+// The bytes are already readable here (ShaderMapUserData just hashed them).
+static void DumpRegisteredCompute(uint64_t addr, uint64_t hash, size_t size) {
+	static const char* const list = std::getenv("KYTY_DUMP_SHADER_HASHES");
+	static const char* const folder = std::getenv("KYTY_DUMP_GAVE_UP");
+	if (list == nullptr || folder == nullptr || *folder == '\0') {
+		return;
+	}
+	static const std::unordered_set<uint64_t> selected = [] {
+		std::unordered_set<uint64_t> result;
+		std::string_view remaining(list);
+		while (!remaining.empty()) {
+			const auto comma = remaining.find(',');
+			const auto token = remaining.substr(0, comma);
+			if (token.size() == 16 &&
+			    token.find_first_not_of("0123456789abcdefABCDEF") == std::string_view::npos) {
+				result.insert(std::strtoull(std::string(token).c_str(), nullptr, 16));
+			}
+			if (comma == std::string_view::npos) {
+				break;
+			}
+			remaining.remove_prefix(comma + 1);
+		}
+		return result;
+	}();
+	// The existing wildcard remains a dispatch-time dump, preserving its scene scope.
+	if (!selected.contains(hash)) {
+		return;
+	}
+	static std::mutex dump_mutex;
+	static std::unordered_set<uint64_t> dumped;
+	static std::unordered_set<uint64_t> warned;
+	std::scoped_lock lock(dump_mutex);
+	if (dumped.contains(hash)) {
+		return;
+	}
+	char name[32];
+	std::snprintf(name, sizeof(name), "CS_%016" PRIx64 ".bin", hash);
+	const auto path = std::filesystem::path(folder) / name;
+	auto temporary = path;
+	temporary += ".tmp";
+	std::error_code ec;
+	std::filesystem::create_directories(path.parent_path(), ec);
+	if (!ec) {
+		std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+		out.write(reinterpret_cast<const char*>(addr), static_cast<std::streamsize>(size));
+		out.close();
+		if (out) {
+			std::filesystem::rename(temporary, path, ec);
+			if (!ec) {
+				dumped.insert(hash);
+				std::fprintf(stderr, "[shader-registered] CS %016" PRIx64 " bytes=%zu\n", hash, size);
+				return;
+			}
+		}
+		std::filesystem::remove(temporary, ec);
+	}
+	// Failed or partial dumps do not count as complete. Retry on later registration.
+	if (warned.insert(hash).second) {
+		std::fprintf(stderr, "[shader-registered] CS %016" PRIx64 " could not write dump\n", hash);
+	}
+}
+
 void ShaderInit() {
 	EXIT_IF(g_shader_map != nullptr);
 
@@ -71,6 +137,9 @@ void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data) {
 		     addr, data.code_size_bytes);
 	}
 	const auto hash = XXH3_64bits(reinterpret_cast<const void*>(addr), data.code_size_bytes);
+	if (data.type == Prospero::ShaderBinaryType::kCs) {
+		DumpRegisteredCompute(addr, hash, data.code_size_bytes);
+	}
 	// Draws read the input semantics from this copy, not from the header: the header can share a
 	// page with memory the GPU writes each frame, and reading it per draw faults and drains the
 	// pipeline. Copied before taking the lock, as the read itself can fault.

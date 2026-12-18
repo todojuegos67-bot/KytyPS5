@@ -191,7 +191,7 @@ constexpr RtField  kRtFields[] = {
     {0x421, 0, true, "ReflejosRT (+0x421; SSR 0x3d18650 en su lugar)"},
     {0x44e, 0, true, "EfectoRT +0x44e (niveles 2-3)", true, 0x0c},
     {0x464, 0, true, "EfectoRT +0x464 (niveles 2-3)", true, 0x0c},
-    {0x501, 0, true, "+0x501 (no es RT probado, solo lectura)", false},
+    {0x501, 0, false, "+0x501 (no es RT probado, solo lectura)", false},
     {0x3ef, 1, false, "SombrasRT apagadas (+0x3ef, solo lectura)", false},
 };
 constexpr size_t kRtCount = sizeof(kRtFields) / sizeof(kRtFields[0]);
