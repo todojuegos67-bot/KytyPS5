@@ -127,6 +127,21 @@ struct SubmitInfo {
 	}
 };
 
+// ---- wolv-weave-b (18-12f) solo weave
+// wolv-weave-b (18/12 f): lo que un worker deja del render pass para el empalme (weave-pass.h): la cabeza diferida, la
+// cola abierta (estado y escrituras pendientes), los EndRendering que grabo dentro, y su flujo Vulkan (para [weave] gpu).
+struct WeaveSplicePass {
+	bool                   head_deferred = false;
+	RenderState            head_state;
+	bool                   tail_open = false;
+	RenderState            tail_state;
+	vk::PipelineStageFlags tail_writes {};
+	bool                   tail_pops = false;
+	uint32_t               worker_ends = 0;
+	uint64_t               begins = 0, ends = 0, barriers = 0, guest_barriers = 0, draws = 0;
+};
+// ---- fin (18-12f)
+
 class CommandBuffer {
 public:
 	~CommandBuffer() = default;
@@ -192,6 +207,16 @@ private:
 	mutable bool        m_rendering   = false;
 	mutable vk::PipelineStageFlags m_pending_draw_writes {};
 	mutable bool                   m_pending_pops_writes = false;
+	// ---- wolv-weave-b (18-12f) solo weave
+	// wolv-weave-b (18/12 f): la grabacion de un worker del weave (Recorder::weave_pass). Su primer BeginRendering, si
+	// antes no grabo trabajo (WorkCalls), no se graba: queda "abierto" con ese estado y el empalme lo continua si el hilo
+	// GPU ya lo tiene abierto igual (Weave::Pass::AtSplice). m_weave_ends: los EndRendering que grabo con uno abierto.
+	mutable bool        m_weave_lazy  = false;
+	mutable bool        m_weave_head  = false;
+	mutable RenderState m_weave_head_state;
+	mutable uint64_t    m_weave_work0 = 0;
+	mutable uint32_t    m_weave_ends  = 0;
+	// ---- fin (18-12f)
 	HW::Context*        m_registers   = nullptr;
 	HW::UserConfig*     m_user_config = nullptr;
 	HW::Shader*         m_shaders     = nullptr;

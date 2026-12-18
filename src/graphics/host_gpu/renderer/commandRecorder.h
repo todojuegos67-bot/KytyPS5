@@ -16,6 +16,13 @@
 
 namespace Libs::Graphics {
 
+// wolv-weave-b (18/12 f): lo que graba cada hilo en su flujo Vulkan (render passes, barreras, draws), por hilo: el hilo
+// GPU lo suyo y cada worker lo de su parcela (el empalme suma lo de las aceptadas). Solo contadores; no cambia nada.
+struct VkFlowCount {
+	uint64_t begins = 0, ends = 0, barriers = 0, guest_barriers = 0, draws = 0;
+};
+inline thread_local VkFlowCount t_vk_flow;
+
 // image.cpp: false (and a [stale-view] report) when the view is not alive.
 bool CheckLiveImageView(vk::ImageView view, const char* where);
 
@@ -84,6 +91,7 @@ public:
 	void draw(uint32_t vertices, uint32_t instances, uint32_t first_vertex,
 	          uint32_t first_instance) const {
 		GpuTiming::Note(GpuTiming::GapDraw);
+		t_vk_flow.draws++; // wolv-weave-b (18/12 f): el flujo Vulkan por hilo ([weave] gpu)
 		const bool safe = NextDrawSafe();
 		RunLabeled([=](vk::CommandBuffer command) {
 			SetCommandDrawSafe(safe);
@@ -93,6 +101,7 @@ public:
 	void drawIndexed(uint32_t indices, uint32_t instances, uint32_t first_index, int32_t offset,
 	                 uint32_t first_instance) const {
 		GpuTiming::Note(GpuTiming::GapDraw);
+		t_vk_flow.draws++; // wolv-weave-b (18/12 f): el flujo Vulkan por hilo ([weave] gpu)
 		const bool safe = NextDrawSafe();
 		RunLabeled([=](vk::CommandBuffer command) {
 			SetCommandDrawSafe(safe);
@@ -102,6 +111,7 @@ public:
 	void drawIndirect(vk::Buffer buffer, vk::DeviceSize offset, uint32_t count,
 	                  uint32_t stride) const {
 		GpuTiming::Note(GpuTiming::GapDraw);
+		t_vk_flow.draws++; // wolv-weave-b (18/12 f): el flujo Vulkan por hilo ([weave] gpu)
 		const bool safe = NextDrawSafe();
 		RunLabeled([=](vk::CommandBuffer command) {
 			SetCommandDrawSafe(safe);
@@ -111,6 +121,7 @@ public:
 	void drawIndexedIndirect(vk::Buffer buffer, vk::DeviceSize offset, uint32_t count,
 	                         uint32_t stride) const {
 		GpuTiming::Note(GpuTiming::GapDraw);
+		t_vk_flow.draws++; // wolv-weave-b (18/12 f): el flujo Vulkan por hilo ([weave] gpu)
 		const bool safe = NextDrawSafe();
 		RunLabeled([=](vk::CommandBuffer command) {
 			SetCommandDrawSafe(safe);
@@ -119,6 +130,7 @@ public:
 	}
 	void drawMeshTasksEXT(uint32_t x, uint32_t y, uint32_t z) const {
 		GpuTiming::Note(GpuTiming::GapDraw);
+		t_vk_flow.draws++; // wolv-weave-b (18/12 f): el flujo Vulkan por hilo ([weave] gpu)
 		const bool safe = NextDrawSafe();
 		RunLabeled([=](vk::CommandBuffer command) {
 			SetCommandDrawSafe(safe);
@@ -128,6 +140,7 @@ public:
 	void drawMeshTasksIndirectEXT(vk::Buffer buffer, vk::DeviceSize offset, uint32_t count,
 	                              uint32_t stride) const {
 		GpuTiming::Note(GpuTiming::GapDraw);
+		t_vk_flow.draws++; // wolv-weave-b (18/12 f): el flujo Vulkan por hilo ([weave] gpu)
 		const bool safe = NextDrawSafe();
 		RunLabeled([=](vk::CommandBuffer command) {
 			SetCommandDrawSafe(safe);
@@ -262,6 +275,7 @@ public:
 	                     const vk::ImageMemoryBarrier* images,
 	                     std::source_location site = std::source_location::current()) const {
 		GpuTiming::Note(GpuTiming::GapBarrier);
+		t_vk_flow.barriers++; // wolv-weave-b (18/12 f): el flujo Vulkan por hilo ([weave] gpu)
 		BarrierReason::NoteSite(site, BarrierReason::SiteBarrier); // KYTY_BARRIER_REASON_STATS
 		if (!Threaded()) {
 			SetBarrierSite(&site);
@@ -286,6 +300,7 @@ public:
 	void pipelineBarrier2(const vk::DependencyInfo& dependency,
 	                      std::source_location site = std::source_location::current()) const {
 		GpuTiming::Note(GpuTiming::GapBarrier);
+		t_vk_flow.barriers++; // wolv-weave-b (18/12 f): el flujo Vulkan por hilo ([weave] gpu)
 		BarrierReason::NoteSite(site, BarrierReason::SiteBarrier); // KYTY_BARRIER_REASON_STATS
 		if (!Threaded()) {
 			SetBarrierSite(&site);
@@ -316,6 +331,7 @@ public:
 	                           std::source_location site = std::source_location::current(),
 	                           BarrierSkip::Mark flush_mark = {}) const {
 		GpuTiming::Note(GpuTiming::GapGuestBarrier);
+		t_vk_flow.guest_barriers++; // wolv-weave-b (18/12 f): el flujo Vulkan por hilo ([weave] gpu)
 		BarrierReason::NoteSite(site, BarrierReason::SiteGuestBarrier); // KYTY_BARRIER_REASON_STATS
 		EXIT_IF(dependency.pNext != nullptr || dependency.memoryBarrierCount != 1 ||
 		        dependency.bufferMemoryBarrierCount != 0 || dependency.imageMemoryBarrierCount != 0);
@@ -338,6 +354,7 @@ public:
 	// may hold like a guest CS_PARTIAL_FLUSH (barrierSink.cpp); `mark` from BarrierSkip::NoteEmuBarrier.
 	void emuDispatchBarrier(BarrierSkip::Mark mark, std::source_location site = std::source_location::current()) const {
 		GpuTiming::Note(GpuTiming::GapBarrier);
+		t_vk_flow.barriers++; // wolv-weave-b (18/12 f): el flujo Vulkan por hilo ([weave] gpu)
 		BarrierReason::NoteSite(site, BarrierReason::SiteBarrier); // KYTY_BARRIER_REASON_STATS
 		vk::MemoryBarrier2 barrier {};
 		barrier.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
@@ -522,6 +539,7 @@ public:
 	void beginRendering(const vk::RenderingInfo* info) const { beginRendering(*info); }
 	void beginRendering(const vk::RenderingInfo& info) const {
 		GpuTiming::Note(GpuTiming::GapRendering);
+		t_vk_flow.begins++; // wolv-weave-b (18/12 f): el flujo Vulkan por hilo ([weave] gpu)
 		if (!Threaded()) {
 			m_direct.beginRendering(info);
 			return;
@@ -551,6 +569,7 @@ public:
 	}
 	void endRendering(std::source_location site = std::source_location::current()) const {
 		GpuTiming::Note(GpuTiming::GapRendering);
+		t_vk_flow.ends++; // wolv-weave-b (18/12 f): el flujo Vulkan por hilo ([weave] gpu)
 		Run([site](vk::CommandBuffer command) {
 			SetBarrierSite(&site);
 			command.endRendering();

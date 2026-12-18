@@ -207,6 +207,7 @@ void Prepare(RenderContext& renderer, int interrupt_event_id) {
 		t->renderer  = &renderer;
 		t->executors = std::make_unique<WorkerExecutors>(renderer);
 		t->recorder  = scheduler.CreateRecorder();
+		t->recorder->weave_pass = true; // (18/12 f) el render pass a traves del empalme (weave-pass.h)
 		t->processor = std::make_unique<CommandProcessor>(renderer, interrupt_event_id);
 		for (auto& slab: t->slabs) {
 			slab.heap = std::make_unique<Libs::Graphics::DescriptorHeap>(
@@ -283,6 +284,7 @@ void Make(uint32_t worker, Parcel& parcel) {
 	const auto pass = [&](const uint32_t* stop, const uint32_t*& made_end) -> const char* {
 		result.made.clear();
 		result.chunks.reset();
+		result.pass.reset();
 		result.reads.reset();
 		(void)TakeDistrust();
 		result.buffer_uses->list.clear();
@@ -318,6 +320,7 @@ void Make(uint32_t worker, Parcel& parcel) {
 			if (why == nullptr) {
 				result.chunks =
 				    std::make_shared<LocalVulkanRecording::ChunkList>(std::move(t.recorder->recorded.back().chunks));
+				result.pass = std::move(t.recorder->recorded.back().pass);
 				result.reads = std::make_shared<Libs::Graphics::WeaveProgram::ReadLog>(std::move(programs.reads));
 			}
 			t.recorder->recorded.clear(); // (lo no tomado se descarta: sus chunks vuelven a su pool)

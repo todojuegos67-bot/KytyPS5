@@ -13,6 +13,8 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/renderStats.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "local/vulkan-recording.h"
+#include "local/weave-pass.h"
 
 #include <algorithm>
 #include <bit>
@@ -94,6 +96,18 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
 	}
 	EXIT_IF(state.width == 0 || state.height == 0 || state.num_layers == 0 ||
 	        state.num_color_attachments > RENDER_COLOR_ATTACHMENTS_MAX);
+	// wolv-weave-b (18/12 f): el primero de un worker sin trabajo antes: no se graba (lo decide el empalme).
+	if (m_weave_lazy) [[unlikely]] {
+		m_weave_lazy = false;
+		if (Weave::Pass::DeferFirst(m_rendering, LocalVulkanRecording::WorkCalls(), m_weave_work0,
+		                            static_cast<bool>(m_pending_draw_writes))) {
+			m_weave_head       = true;
+			m_weave_head_state = state;
+			m_rendering        = true;
+			m_render_state     = state;
+			return;
+		}
+	}
 	EndRendering();
 
 	std::array<vk::RenderingAttachmentInfo, RENDER_COLOR_ATTACHMENTS_MAX> colors {};
@@ -145,6 +159,7 @@ void CommandBuffer::EndRendering(std::source_location site) const {
 		return;
 	}
 	Recorder().endRendering(site);
+	m_weave_ends++; // wolv-weave-b (18/12 f): solo lo lee el empalme de un worker
 	if (RenderStats::Enabled()) {
 		RenderStats::NoteEnd(this, m_render_state, site);
 	}

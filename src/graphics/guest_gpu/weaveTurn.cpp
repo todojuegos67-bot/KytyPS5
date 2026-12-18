@@ -534,7 +534,19 @@ void Reject(Weave::Parcel& parcel, const char* what, const char* detail = nullpt
 	Weave::PassParcel(parcel);
 }
 
+// (18/12 f) El flujo Vulkan con weave por fotograma (la linea [weave] gpu): lo del hilo GPU (t_vk_flow de su hilo) mas
+// lo de los workers en las parcelas empalmadas; los cortes de render pass y barreras que el empalme mete de mas, y los
+// draws que el hilo GPU grabo dentro de un tramo empalmado (duplicados: deben ser 0).
+struct GpuFlow {
+	VkFlowCount seen_gpu {};                    // t_vk_flow del hilo GPU en el ultimo informe
+	VkFlowCount workers {};                     // de las parcelas empalmadas
+	uint64_t    extra_pass = 0, extra_barrier = 0, duplicated = 0, continued = 0, tails = 0, splices = 0;
+	uint64_t    draws_at_splice = 0;            // t_vk_flow.draws del hilo GPU al empalmar
+};
+GpuFlow g_flow;
+
 void CloseSplice() {
+	if (g_splice.active) g_flow.duplicated += t_vk_flow.draws - g_flow.draws_at_splice; // (18/12 f)
 	if (g_splice.active && g_splice.seen != g_splice.expected) {
 		g_stats.miscounts++;
 		Count("descuadre-de-draws", nullptr);
@@ -615,7 +627,16 @@ const char* CheckImages(TextureCache& cache, const Weave::Result& result, std::v
 	}
 	for (const auto id: images) {
 		const auto serial = TextureCache::WeaveSerial(id);
-		if (!cache.StillResolved(id, serial, result.image_epoch)) return "imagen-registrada";
+		// (18/12 f) Por rangos exactos (el registro de altas y bajas), no por paginas de 1 MiB: una imagen que el hilo GPU
+		// crea o quita en la misma pagina sin tocar los bytes de esta no cambia lo que FindImage encontraria (SameBacking
+		// pide el mismo rango). Con KYTY_ALIAS_REFRESH=1 (mira candidatas de la region) sigue por paginas.
+		static const bool alias_refresh = [] {
+			const char* value = std::getenv("KYTY_ALIAS_REFRESH");
+			return value != nullptr && value[0] == '1';
+		}();
+		if (!(alias_refresh ? cache.StillResolved(id, serial, result.image_epoch)
+		                    : cache.StillResolvedExact(id, serial, result.image_epoch)))
+			return "imagen-registrada";
 		if (!cache.RefreshAtCommit(id, serial)) return "imagen-modificada";
 	}
 	return nullptr;
@@ -784,7 +805,22 @@ void OpenBody(CommandProcessor& cp, Weave::Parcel& parcel, const uint32_t* packe
 	}
 	// Empalme: lo grabado tras lo que ya hay en el bufer abierto (SpliceSerial se mueve), el tick que usa su losa, y el
 	// uso de buferes e imagenes que el worker debe.
-	(void)scheduler.SpliceChunks(std::move(result.chunks));
+	// (18/12 f) El render pass del hilo GPU sigue en la parcela si es el mismo; la cola abierta del worker sigue despues.
+	bool extra_pass = false, extra_barrier = false;
+	(void)scheduler.SpliceChunks(std::move(result.chunks), result.pass.get(), &extra_pass, &extra_barrier);
+	g_flow.splices++;
+	g_flow.extra_pass += extra_pass ? 1u : 0u;
+	g_flow.extra_barrier += extra_barrier ? 1u : 0u;
+	if (const auto* pass = result.pass.get(); pass != nullptr) {
+		g_flow.workers.begins += pass->begins;
+		g_flow.workers.ends += pass->ends;
+		g_flow.workers.barriers += pass->barriers;
+		g_flow.workers.guest_barriers += pass->guest_barriers;
+		g_flow.workers.draws += pass->draws;
+		g_flow.continued += pass->head_deferred && !extra_pass ? 1u : 0u;
+		g_flow.tails += pass->tail_open ? 1u : 0u;
+	}
+	g_flow.draws_at_splice = t_vk_flow.draws;
 	result.used_tick = scheduler.CurrentTick();
 	auto& buffer_cache = renderer.GetBufferCache();
 	for (const auto& use: buffers)
@@ -985,6 +1021,35 @@ void Report() {
 		            "cortando: %s\n",
 		            read.c_str(), spliced.c_str(), cuts.empty() ? "-" : cuts.c_str());
 	}
+	{
+		// (18/12 f) El flujo Vulkan por fotograma: con weave (hilo GPU + workers empalmados) y lo que sobra frente a sin
+		// weave (cortes de render pass y barreras que mete el empalme; draws grabados dos veces).
+		const double f  = flips != 0 ? static_cast<double>(flips) : 1.0;
+		const auto&  now_gpu = t_vk_flow;
+		const auto   d = [&](uint64_t VkFlowCount::*m) { return static_cast<double>(now_gpu.*m - g_flow.seen_gpu.*m); };
+		const double passes   = d(&VkFlowCount::begins) + static_cast<double>(g_flow.workers.begins);
+		const double barriers = d(&VkFlowCount::barriers) + static_cast<double>(g_flow.workers.barriers);
+		const double guest    = d(&VkFlowCount::guest_barriers) + static_cast<double>(g_flow.workers.guest_barriers);
+		const double draws    = d(&VkFlowCount::draws) + static_cast<double>(g_flow.workers.draws);
+		std::printf("[weave] gpu: render passes extra %.2f, barreras extra %.2f, draws duplicados %.2f por fotograma "
+		            "(%llu en %llu empalmes; pase continuado %llu, cola abierta %llu); flujo con weave por fotograma: render "
+		            "passes %.1f (workers %.1f), barreras %.1f + del juego %.1f (workers %.1f + %.1f), draws %.1f (workers "
+		            "%.1f), executeCommands 0 (se reproduce en el mismo bufer)\n",
+		            static_cast<double>(g_flow.extra_pass) / f, static_cast<double>(g_flow.extra_barrier) / f,
+		            static_cast<double>(g_flow.duplicated) / f,
+		            static_cast<unsigned long long>(g_flow.extra_pass + g_flow.extra_barrier + g_flow.duplicated),
+		            static_cast<unsigned long long>(g_flow.splices), static_cast<unsigned long long>(g_flow.continued),
+		            static_cast<unsigned long long>(g_flow.tails), passes / f,
+		            static_cast<double>(g_flow.workers.begins) / f, barriers / f, guest / f,
+		            static_cast<double>(g_flow.workers.barriers) / f, static_cast<double>(g_flow.workers.guest_barriers) / f,
+		            draws / f, static_cast<double>(g_flow.workers.draws) / f);
+		const auto draws_at_splice = g_flow.draws_at_splice;
+		g_flow                 = {};
+		g_flow.seen_gpu        = now_gpu;
+		g_flow.draws_at_splice = draws_at_splice;
+	}
+	// (18/12 f) Con que imagenes sale "imagen-no-creada" (busquedas de los workers).
+	std::printf("[weave] imagen-no-creada por uso: %s\n", TextureCache::WeaveAbsentReport().c_str());
 	// wolv-weave-b: las aceptadas recortadas (se empalma hasta el draw rechazado) y por que.
 	std::printf("[weave] recortadas %llu de %llu aceptadas (draws dejados al hilo GPU %llu); motivos del recorte: %s\n",
 	            static_cast<unsigned long long>(g_stats.cut), static_cast<unsigned long long>(g_stats.accepted),
@@ -1076,7 +1141,10 @@ const char* WorkerFlush(CommandProcessor& cp, const uint32_t* p) {
 	}
 	if (op == Weave::Walk::OpNop || op == Weave::Walk::OpAcquireMem) {
 		if (p[0] != Weave::Walk::AcquireNopHeader && p[0] != Weave::Walk::AcquireMemHeader) return "evento";
-		if (DispatchSyncEnabled()) return "acquire-dispatch-sync";
+		// (18/12 f) Con DispatchSync, CpOpAcquireMem no graba nada (los dispatches llevan su barrera, y un DISPATCH corta
+		// la parcela): el worker tampoco. Antes cortaba aqui: 182 de 185 aceptadas recortadas en el ACQUIRE, y por eso
+		// ninguna deuda en orden (RELEASE_MEM, ZPASS, WRITE_DATA, que van despues) llegaba a un tramo empalmado.
+		if (DispatchSyncEnabled()) return nullptr;
 		cp.WeaveFlushBarrier();
 		return nullptr;
 	}

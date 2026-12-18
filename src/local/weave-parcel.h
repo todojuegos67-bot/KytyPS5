@@ -22,6 +22,7 @@ namespace Libs::Graphics {
 struct CommandProcessorState;
 }
 namespace Libs::Graphics {
+struct WeaveSplicePass; // (18/12 f) render.h
 struct WeaveDebtList;
 struct WeaveBufferUses;
 } // namespace Libs::Graphics
@@ -226,6 +227,7 @@ struct Result {
 	// Its calls as its worker's passive producer recorded them, against the placeholder (null: spoiled, or nothing
 	// recorded); replayed in order by the GPU thread at the splice (2h), or dropped (its destructor discards them).
 	std::shared_ptr<LocalVulkanRecording::ChunkList> chunks;
+	std::shared_ptr<Libs::Graphics::WeaveSplicePass>  pass; // (18/12 f) el render pass para el empalme (weave-pass.h)
 	// The guest bytes its programs' resource walks read (WeaveProgram::ReadLog): the splice checks them again
 	// (WeaveProgramReadsStill) before it takes the parcel.
 	std::shared_ptr<Libs::Graphics::WeaveProgram::ReadLog> reads;

@@ -31,7 +31,7 @@ hits=$(git diff --unified=0 origin/wolv-weave -- src/graphics/guest_gpu/hardware
 # weave; sin ningun hilo con Recorder, ThreadRecorder() es null (una carga relajada de un contador a 0) y cada camino del
 # CommandScheduler es el de la base; los modos de grabacion nacen a 0.
 SCHED='^src/graphics/host_gpu/renderer/commandScheduler\.(h|cpp):'
-check 'LocalVulkanRecording::' "$WEAVE|^src/local/(vulkan-recording|weave-recording|local-vulkan-recording)|$SCHED|^src/graphics/presentation/window/vulkanWindow\.cpp:[0-9]+:\s*(//|if \(Weave::Enabled\(\)\) LocalVulkanRecording::Install\(\);)"
+check 'LocalVulkanRecording::' "$WEAVE|^src/local/(vulkan-recording|weave-recording|local-vulkan-recording)|$SCHED|^src/graphics/host_gpu/renderer/context\.cpp:[0-9]+:\s+if \(Weave::Pass::DeferFirst\(m_rendering, LocalVulkanRecording::WorkCalls\(\)|^src/graphics/presentation/window/vulkanWindow\.cpp:[0-9]+:\s*(//|if \(Weave::Enabled\(\)\) LocalVulkanRecording::Install\(\);)"
 check '(CreateRecorder|DestroyRecorder|SetThreadRecorder|BeginRecording|EndRecording|SubmitRecorded|FlushRecorded|DiscardRecorded|DiscardFirst|SpliceApart)\(' "$WEAVE|$SCHED"
 check 'LocalVulkanRecording::Install\(' "$WEAVE|^src/graphics/presentation/window/vulkanWindow\.cpp:[0-9]+:\s*if \(Weave::Enabled\(\)\) LocalVulkanRecording::Install\(\);"
 check 't_thread_recorder = ' "$SCHED.*(t_thread_recorder = recorder;|Recorder\* t_thread_recorder = nullptr;)"
@@ -173,6 +173,11 @@ check '\bweave_seq\b' "$WEAVE|^src/graphics/guest_gpu/graphicsRun\.(h|cpp):"
 # (18/12) SplicedFlush (TriggerEvent y, 18/12 c, CpOpAcquireMem; 18/12 e, CpOpReleaseMem: tras Weave::Active()) y WorkerFlush (solo un worker).
 check '\b(SplicedFlush|WorkerFlush)\(' "$WEAVE|^src/graphics/guest_gpu/graphicsRun\.cpp:[0-9]+:\s+if \(Weave::Active\(\) && WeaveTurn::SplicedFlush\(\)\) break;|^src/graphics/guest_gpu/command_processor/pm4Handlers\.cpp:[0-9]+:\s+(if \(Weave::Active\(\) && WeaveTurn::SplicedFlush\(\)\) \[\[unlikely\]\] \{|const bool spliced = Weave::Active\(\) && WeaveTurn::SplicedFlush\(\);)"
 check 'WeaveCommitUse\(' "$WEAVE|^src/graphics/host_gpu/renderer/cache/bufferCache\.(h|cpp):"
+# (18/12 f) El render pass a traves del empalme: m_weave_lazy solo se pone con Recorder::weave_pass, que solo pone el weave
+# (sin el, BeginRendering no entra en la rama nueva); t_vk_flow solo cuenta (lo lee el informe del weave).
+check 'weave_pass = true' "^src/local/weave-draw\.cpp:"
+check 'm_weave_lazy *= ' "^src/graphics/host_gpu/renderer/(render\.h|context\.cpp|commandScheduler\.cpp):"
+check 'WeaveAbsentReport\(' "$WEAVE|^src/graphics/host_gpu/renderer/cache/textureCache\.(h|cpp):"
 # Unico cambio en un camino existente: hostException compara RIP con la etiqueta de GuardedCopy (sin llamadores fuera del weave)
 [ $fail = 0 ] && echo "APAGADO = IDENTICO: ningun camino nuevo alcanzable sin KYTY_WEAVE" || echo "FALLO"
 exit $fail

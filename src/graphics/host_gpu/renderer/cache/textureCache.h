@@ -76,6 +76,11 @@ public:
 		return names[static_cast<uint32_t>(miss)];
 	}
 	[[nodiscard]] ImageId FindImageNoCreate(const ImageDesc& desc, bool exact_format, WeaveImageMiss& miss);
+	// ---- wolv-weave-b (18-12f) solo weave
+	// (18/12 f) "imagen-no-creada" de los workers por uso (textura, storage, color, profundidad), tamano y formato (los 3
+	// mas vistos), desde el ultimo informe (la linea [weave] imagen-no-creada).
+	[[nodiscard]] static std::string WeaveAbsentReport();
+	// ---- fin (18-12f)
 // ---- wolv-weave-b (2f-b) solo weave
 	// wolv-weave-b (2f-b): un worker del weave, bajo m_lock, sin escribir nada. `kind` 0 textura (FindTexture), 1
 	// objetivo de color (FindRenderTarget), 2 de profundidad (FindDepthTarget): la vista que daria si la imagen esta

@@ -832,3 +832,28 @@ Dato (b66afca22): 40/455 aceptadas, 1219 draws/5 s; registros:m_sh_ctx 55 %, wor
   por interrupcion frente al envio sin weave. ESPERA_GPU=1 3x100k, normal 100k, ESCRIBE_TABLAS=2 100k: 0 diferencias.
   Errores 25 (barrera doble), 26 (worker sin barrera), 27 (sin solape: draws distintos), 28 (deudas al abrir: escrituras
   distintas) cazados; 1,12,13,19,22,24 siguen cazados. TSan 0 avisos. syn4 Linux 0 / mingw solo base. apagado = identico.
+
+## (18/12 f) La GPU sube (50 -> 70-85 %) y a veces caen los FPS: render passes partidos en cada empalme
+- CAUSA (codigo): SpliceChunks cerraba SIEMPRE el render pass abierto del hilo GPU antes de reproducir, y EndRecording del
+  worker cerraba siempre el suyo al terminar. Sin weave esos draws siguen en el mismo pase (BeginRendering vuelve sin hacer
+  nada si el estado es el mismo). Cada parcela empalmada = hasta 2 cortes de pase de mas (store + load de los adjuntos en la
+  GPU) y la barrera de escrituras pendientes de los draws (FlushDrawWriteBarrier) adelantada. sim-pase con el comportamiento
+  anterior (SIM_ERR=5): la mitad de los casos con flujo distinto al de sin weave. No hay vkCmdExecuteCommands (se reproduce
+  en el mismo bufer) ni draws repetidos (SplicedDraw) ni barreras dobles (SplicedFlush).
+- ARREGLO (src/local/weave-pass.h, context.cpp, commandScheduler.cpp, weave-draw.cpp): el primer BeginRendering del worker,
+  sin trabajo grabado antes, no se graba (cabeza diferida); al terminar no cierra un pase abierto: su estado y escrituras
+  pendientes pasan al hilo GPU (cola abierta). Al empalmar: mismo pase abierto -> se continua; otro -> End + Begin (lo que
+  haria BeginRendering); escrituras pendientes del hilo GPU y el worker cierra el pase dentro -> se corta (cuenta como
+  extra: su barrera seria otra). Tras reproducir, el pase del hilo GPU es el que dejo el worker.
+- ACQUIRE_MEM con DispatchSync: CpOpAcquireMem no graba nada; el worker cortaba ("acquire-dispatch-sync", 182 de 185
+  aceptadas recortadas). Ahora no graba nada y sigue. Esa era la causa de "pagadas en tramos empalmados 0": las deudas en
+  orden van despues del ACQUIRE y quedaban fuera del tramo (el contador estaba bien).
+- imagen-registrada: StillResolvedExact (rangos exactos del registro) en vez de paginas de 1 MiB (SameBacking pide el mismo
+  rango: una imagen en la misma pagina sin tocar sus bytes no cambia la busqueda). Con KYTY_ALIAS_REFRESH=1, paginas.
+- imagen-no-creada: no se puede grabar con sustituto (la vista y el descriptor van dentro de lo grabado, y crear la imagen
+  es del hilo GPU: subida/limpieza/disposicion inicial antes del draw). Linea nueva con uso, tamano y formato.
+- Lineas nuevas: [weave] gpu: render passes extra / barreras extra / draws duplicados por fotograma + flujo con weave;
+  [weave] imagen-no-creada por uso.
+- Simulacion sim-pase (weave-pass.h real): 3x200k + 3x100k: 0 diferencias sin extra, extras contados exactos, 0 draws con
+  otro pase; errores 1-5 cazados; TSan (g++) OK. sim-camino ESPERA_GPU=1 100k OK, TSan 0 avisos. syn4 Linux 0 / mingw
+  base. apagado = identico (bloques 18-12f).

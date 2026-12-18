@@ -2026,6 +2026,48 @@ ImageId TextureCache::MatchExistingImage(const ImageDesc& desc, bool exact_forma
 // (la parcela se desconfia y la hace el hilo GPU): imagen nula, solapada (ResolveOverlap), alias viejo, menos recursos,
 // formato exacto distinto, metadatos DCC/CMASK (MaterializeColorClear escribe), video-out comprimido, tex-offload.
 // No toca la imagen: su uso (tick y LRU) lo hace el hilo GPU al empalmar (TouchSpeculated). Toma m_lock solo para leer.
+// ---- wolv-weave-b (18-12f) solo weave
+// (18/12 f) Las "imagen-no-creada": uso, tamano y formato (contadores relajados, cualquier hilo).
+namespace {
+std::array<std::atomic<uint64_t>, 5>   g_absent_type {};
+std::array<std::atomic<uint64_t>, 3>   g_absent_size {};
+std::array<std::atomic<uint64_t>, 256> g_absent_format {};
+void WeaveNoteAbsent(const TextureCache::ImageDesc& desc) noexcept {
+	g_absent_type[std::min<size_t>(static_cast<size_t>(desc.type), 4)].fetch_add(1, std::memory_order_relaxed);
+	const uint64_t size = desc.info.data.size;
+	g_absent_size[size < (1u << 20u) ? 0 : size < (16u << 20u) ? 1 : 2].fetch_add(1, std::memory_order_relaxed);
+	g_absent_format[static_cast<size_t>(desc.info.pixel_format) & 0xffu].fetch_add(1, std::memory_order_relaxed);
+}
+} // namespace
+
+std::string TextureCache::WeaveAbsentReport() {
+	constexpr const char* types[] = {"textura", "storage", "color", "profundidad", "video-out"};
+	std::string out;
+	char        item[96];
+	for (size_t i = 0; i < 5; i++)
+		if (const uint64_t n = g_absent_type[i].exchange(0, std::memory_order_relaxed); n != 0) {
+			std::snprintf(item, sizeof(item), "%s%s %llu", out.empty() ? "" : ", ", types[i], static_cast<unsigned long long>(n));
+			out += item;
+		}
+	if (out.empty()) out = "-";
+	uint64_t sizes[3];
+	for (size_t i = 0; i < 3; i++) sizes[i] = g_absent_size[i].exchange(0, std::memory_order_relaxed);
+	std::snprintf(item, sizeof(item), "; tamano <1 MiB %llu, <16 MiB %llu, mas %llu; formatos:",
+	              static_cast<unsigned long long>(sizes[0]), static_cast<unsigned long long>(sizes[1]),
+	              static_cast<unsigned long long>(sizes[2]));
+	out += item;
+	std::array<std::pair<uint64_t, size_t>, 256> formats {};
+	for (size_t i = 0; i < 256; i++) formats[i] = {g_absent_format[i].exchange(0, std::memory_order_relaxed), i};
+	std::partial_sort(formats.begin(), formats.begin() + 3, formats.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+	for (size_t i = 0; i < 3 && formats[i].first != 0; i++) {
+		std::snprintf(item, sizeof(item), " %zu x%llu", formats[i].second, static_cast<unsigned long long>(formats[i].first));
+		out += item;
+	}
+	return out;
+}
+
+// ---- fin (18-12f)
+
 ImageId TextureCache::FindImageNoCreate(const ImageDesc& desc, bool exact_format, WeaveImageMiss& miss) {
 	miss = WeaveImageMiss::None;
 	if (desc.info.data.Empty()) {
@@ -2054,6 +2096,9 @@ ImageId TextureCache::FindImageNoCreate(const ImageDesc& desc, bool exact_format
 	const auto result     = MatchExistingImage(desc, exact_format, candidates);
 	if (!result) {
 		miss = WeaveImageMiss::Absent;
+		// ---- wolv-weave-b (18-12f) solo weave
+		WeaveNoteAbsent(desc); // (18/12 f)
+		// ---- fin (18-12f)
 		return {};
 	}
 	const auto& resolved = m_slot_images[result];

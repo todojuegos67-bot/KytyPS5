@@ -26,6 +26,10 @@
 
 namespace Libs::Graphics {
 
+// ---- wolv-weave-b (18-12f) solo weave
+struct WeaveSplicePass; // wolv-weave-b (18/12 f): render.h
+// ---- fin (18-12f)
+
 class CommandScheduler {
 public:
 	CommandScheduler(RenderContext& context, GraphicContext& graphics);
@@ -272,6 +276,9 @@ public:
 		struct Recorded {
 			bool                            empty = false; // nothing recorded (its segment holds no call)
 			LocalVulkanRecording::ChunkList chunks;
+			// ---- wolv-weave-b (18-12f) solo weave
+			std::shared_ptr<WeaveSplicePass> pass; // wolv-weave-b (18/12 f): solo con weave_pass
+			// ---- fin (18-12f)
 		};
 		std::unique_ptr<CommandBuffer> command;
 		std::vector<Recorded>          recorded; // in order
@@ -281,6 +288,11 @@ public:
 		// is never taken for the GPU thread's command buffer, nor the other way round.
 		uint64_t command_serial = 0;
 		uint64_t compute_serial = 0;
+		// ---- wolv-weave-b (18-12f) solo weave
+		// wolv-weave-b (18/12 f): un worker del weave: el render pass se continua a traves del empalme (weave-pass.h).
+		bool weave_pass = false;
+		uint64_t flow_begins = 0, flow_ends = 0, flow_barriers = 0, flow_guest = 0, flow_draws = 0;
+		// ---- fin (18-12f)
 	};
 	[[nodiscard]] std::unique_ptr<Recorder> CreateRecorder();
 	void                                    DestroyRecorder(std::unique_ptr<Recorder> recorder);
@@ -300,7 +312,8 @@ public:
 	// wolv-weave-b (2h) GPU thread: a weave parcel's calls (what its worker's EndRecording kept, moved out of the
 	// recorder: Weave::Result::chunks) after everything recorded into its open command buffer, as SubmitRecorded does
 	// for one segment (SpliceSerial moves). The tick they are fenced with.
-	uint64_t SpliceChunks(std::shared_ptr<LocalVulkanRecording::ChunkList> chunks);
+	uint64_t SpliceChunks(std::shared_ptr<LocalVulkanRecording::ChunkList> chunks, const WeaveSplicePass* pass = nullptr,
+	                      bool* extra_pass = nullptr, bool* extra_barrier = nullptr);
 	// ---- fin (2h)
 	// GPU thread: the open command buffer, with what SubmitRecorded put in it, submitted now.
 	void FlushRecorded();

@@ -6,6 +6,9 @@
 #include "graphics/host_gpu/renderer/syncToggle.h"
 #include "graphics/host_gpu/renderer/barrierMerge.h"
 #include "graphics/host_gpu/pageManager.h"
+#include "graphics/host_gpu/renderer/commandRecorder.h"
+#include "graphics/host_gpu/renderer/render.h"
+#include "local/weave-pass.h"
 
 #include "common/assert.h"
 #include "common/cpuAffinity.h"
@@ -1587,6 +1590,16 @@ void CommandScheduler::BeginRecording(Recorder& recorder, HW::Context& registers
 	command.m_buffer = vk::CommandBuffer {static_cast<VkCommandBuffer>(LocalVulkanRecording::PlaceholderCommandBuffer())};
 	recorder.command_serial++; // (a new buffer: nothing bound in it)
 	recorder.compute_serial++;
+	// wolv-weave-b (18/12 f): el render pass a traves del empalme (weave-pass.h) y el flujo Vulkan de la parcela.
+	command.m_weave_lazy  = recorder.weave_pass;
+	command.m_weave_head  = false;
+	command.m_weave_work0 = LocalVulkanRecording::WorkCalls();
+	command.m_weave_ends  = 0;
+	recorder.flow_begins   = t_vk_flow.begins;
+	recorder.flow_ends     = t_vk_flow.ends;
+	recorder.flow_barriers = t_vk_flow.barriers;
+	recorder.flow_guest    = t_vk_flow.guest_barriers;
+	recorder.flow_draws    = t_vk_flow.draws;
 }
 
 void CommandScheduler::EndRecording(Recorder& recorder) {
@@ -1594,7 +1607,36 @@ void CommandScheduler::EndRecording(Recorder& recorder) {
 	if (command.IsInvalid()) return;
 	Recorder::Recorded recorded;
 	if (LocalVulkanRecording::Passive()) {
-		command.EndRendering(); // (and a pending draw-write barrier)
+		if (recorder.weave_pass) {
+			// wolv-weave-b (18/12 f): un pase abierto no se cierra: su estado y sus escrituras pendientes pasan al hilo GPU
+			// al empalmar (cola abierta). Sin pase abierto, lo de siempre (la barrera de escrituras pendientes).
+			auto pass           = std::make_shared<WeaveSplicePass>();
+			pass->head_deferred = command.m_weave_head;
+			pass->head_state    = command.m_weave_head_state;
+			if (command.m_rendering) {
+				pass->tail_open             = true;
+				pass->tail_state            = command.m_render_state;
+				pass->tail_writes           = command.m_pending_draw_writes;
+				pass->tail_pops             = command.m_pending_pops_writes;
+				command.m_rendering           = false;
+				command.m_render_state        = {};
+				command.m_pending_draw_writes = {};
+				command.m_pending_pops_writes = false;
+			} else {
+				command.EndRendering(); // (no pass open: only a pending draw-write barrier)
+			}
+			pass->worker_ends    = command.m_weave_ends;
+			pass->begins         = t_vk_flow.begins - recorder.flow_begins;
+			pass->ends           = t_vk_flow.ends - recorder.flow_ends;
+			pass->barriers       = t_vk_flow.barriers - recorder.flow_barriers;
+			pass->guest_barriers = t_vk_flow.guest_barriers - recorder.flow_guest;
+			pass->draws          = t_vk_flow.draws - recorder.flow_draws;
+			recorded.pass        = std::move(pass);
+			command.m_weave_lazy = false;
+			command.m_weave_head = false;
+		} else {
+			command.EndRendering(); // (and a pending draw-write barrier)
+		}
 		recorded.chunks = LocalVulkanRecording::EndSegment();
 		recorded.empty  = recorded.chunks.empty() && !recorded.chunks.failed;
 	} else {
@@ -1648,18 +1690,40 @@ uint64_t CommandScheduler::SubmitRecorded(Recorder& recorder, size_t count) {
 	return m_master.CurrentTick();
 }
 
-uint64_t CommandScheduler::SpliceChunks(std::shared_ptr<LocalVulkanRecording::ChunkList> chunks) {
+uint64_t CommandScheduler::SpliceChunks(std::shared_ptr<LocalVulkanRecording::ChunkList> chunks,
+                                        const WeaveSplicePass* pass, bool* extra_pass, bool* extra_barrier) {
 	EXIT_IF(ThreadRecorder() != nullptr || chunks == nullptr || chunks->failed);
 	CheckActive();
 	if (chunks->empty()) return 0;
 	if (m_command.IsInvalid()) BeginNext();
-	m_command.EndRendering(); // (a pending draw-write barrier too: before the replayed commands)
+	// wolv-weave-b (18/12 f): el render pass del hilo GPU se continua en la parcela si es el mismo (weave-pass.h).
+	const auto decision =
+	    pass == nullptr ? Weave::Pass::Decision {}
+	                    : Weave::Pass::AtSplice(m_command.m_rendering,
+	                                            m_command.m_rendering && m_command.m_render_state == pass->head_state,
+	                                            static_cast<bool>(m_command.m_pending_draw_writes), pass->head_deferred,
+	                                            pass->worker_ends);
+	if (extra_pass != nullptr) *extra_pass = decision.extra_pass;
+	if (extra_barrier != nullptr) *extra_barrier = decision.extra_barrier;
+	if (decision.end_gpu) m_command.EndRendering(); // (a pending draw-write barrier too: before the replayed commands)
+	if (decision.begin_head) m_command.BeginRendering(pass->head_state);
 	if (m_threaded) {
 		RecordRaw([list = std::move(chunks)](vk::CommandBuffer command) {
 			EXIT_IF(!LocalVulkanRecording::ReplayList(*list, static_cast<VkCommandBuffer>(command)));
 		});
 	} else {
 		EXIT_IF(!LocalVulkanRecording::ReplayList(*chunks, static_cast<VkCommandBuffer>(m_command.m_buffer)));
+	}
+	// wolv-weave-b (18/12 f): la cola abierta del worker es ahora el pase abierto del hilo GPU (con sus escrituras
+	// pendientes, que cerrara el proximo EndRendering como sin weave).
+	// Sin cola abierta, el pase que el hilo GPU continuo o abrio para la cabeza ya lo cerro el worker en lo reproducido.
+	if (pass != nullptr) {
+		m_command.m_rendering    = pass->tail_open;
+		m_command.m_render_state = pass->tail_open ? pass->tail_state : RenderState {};
+		if (pass->tail_open) {
+			m_command.m_pending_draw_writes |= pass->tail_writes;
+			m_command.m_pending_pops_writes = m_command.m_pending_pops_writes || pass->tail_pops;
+		}
 	}
 	// (As a new buffer begins: nothing of this thread's bound state is assumed since.)
 	m_command_serial++;
