@@ -37,7 +37,7 @@ G2 = True  # (2g: siempre; --2g se acepta por compatibilidad)
 argv = [a for a in sys.argv if a != '--2g']
 W, BASE, files = argv[1], argv[2], argv[3:]
 def strip_weave_blocks(s):
-    s = re.sub(r'// ---- wolv-weave-b \((2f-b|2h|17-12|18-12c|18-12e|18-12f)\) solo weave\n.*?// ---- fin \((2f-b|2h|17-12|18-12c|18-12e|18-12f)\)\n', '', s, flags=re.S)
+    s = re.sub(r'// ---- wolv-weave-b \((2f-b|2h|17-12|18-12c|18-12e|18-12f|18-12g)\) solo weave\n.*?// ---- fin \((2f-b|2h|17-12|18-12c|18-12e|18-12f|18-12g)\)\n', '', s, flags=re.S)
     # Solo weave en los dos lados: el puente de enlace de WeaveProgramReadsStill (f375f9dd5; solo lo llama el empalme)
     # y su nombre interno; y el candado de rangos que el arreglo de la pantalla negra quita (en la base estaba detras de
     # Weave::Active(): con el weave apagado, un unique_lock diferido sin coger = nada; la resta queda igual).

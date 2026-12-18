@@ -572,6 +572,65 @@ void TextureCache::TouchSpeculated(ImageId id, uint64_t serial) {
 	}
 }
 
+// ---- wolv-weave-b (18-12g) solo weave
+// Por que sale "imagen-registrada" al empalmar (la linea [weave] imagen-registrada).
+namespace { // (18-12g)
+// 0 ya-no-registrada, 1 log-corto, 2 mismo-rango, 3 la-cubre, 4 dentro, 5 parcial
+std::array<uint64_t, 6> g_regwhy_kind {};
+std::array<uint64_t, 2> g_regwhy_still {}; // la alta/baja mas reciente: su rango sigue con imagen (0) o ya no (1)
+std::array<uint64_t, 3> g_regwhy_size {};  // tamano de la imagen del draw
+std::array<uint64_t, 3> g_regwhy_count {}; // altas/bajas que la solapan desde que empezo el worker: 1, 2-7, 8+
+} // namespace
+
+void TextureCache::WeaveNoteRegisteredWhy(ImageId id, uint64_t serial, uint64_t epoch) {
+	EXIT_IF(Weave::OffGpuThread());
+	if (m_weave_regs == nullptr) return;
+	std::scoped_lock lock {m_lock};
+	const auto* image = WeaveLiveImage(id, serial);
+	if (image == nullptr) {
+		g_regwhy_kind[0]++;
+		return;
+	}
+	const uint64_t a = image->info.data.address, e = image->info.data.End();
+	g_regwhy_size[image->info.data.size < (1u << 20u) ? 0 : image->info.data.size < (16u << 20u) ? 1 : 2]++;
+	WeaveEpochs::ImageRegistrations::Entry newest {};
+	uint32_t                               count = 0;
+	if (!m_weave_regs->OverlapsSince(a, e, epoch, newest, count)) {
+		g_regwhy_kind[1]++;
+		return;
+	}
+	g_regwhy_count[count == 1 ? 0 : count < 8 ? 1 : 2]++;
+	const size_t kind = (newest.begin == a && newest.end == e)   ? 2
+	                    : (newest.begin <= a && newest.end >= e) ? 3
+	                    : (newest.begin >= a && newest.end <= e) ? 4
+	                                                             : 5;
+	g_regwhy_kind[kind]++;
+	bool still = false;
+	for (const auto other: FindImagesInRegion(newest.begin, newest.end - newest.begin, false)) {
+		const auto* o = m_slot_images.try_get(other);
+		if (o != nullptr && o->info.data.address == newest.begin && o->info.data.End() == newest.end) still = true;
+	}
+	g_regwhy_still[still ? 0 : 1]++;
+}
+
+std::string TextureCache::WeaveRegisteredReport() {
+	char item[512];
+	const auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+	std::snprintf(item, sizeof(item),
+	              "ya no registrada %llu, log corto %llu; la alta/baja mas reciente: mismo rango %llu, la cubre %llu, "
+	              "dentro %llu, parcial %llu (su rango sigue con imagen %llu, ya no %llu); altas/bajas encima 1: %llu, "
+	              "2-7: %llu, 8+: %llu; tamano de la imagen <1 MiB %llu, <16 MiB %llu, mas %llu",
+	              u(g_regwhy_kind[0]), u(g_regwhy_kind[1]), u(g_regwhy_kind[2]), u(g_regwhy_kind[3]), u(g_regwhy_kind[4]),
+	              u(g_regwhy_kind[5]), u(g_regwhy_still[0]), u(g_regwhy_still[1]), u(g_regwhy_count[0]),
+	              u(g_regwhy_count[1]), u(g_regwhy_count[2]), u(g_regwhy_size[0]), u(g_regwhy_size[1]), u(g_regwhy_size[2]));
+	g_regwhy_kind = {};
+	g_regwhy_still = {};
+	g_regwhy_size = {};
+	g_regwhy_count = {};
+	return item;
+}
+// ---- fin (18-12g)
+
 void TextureCache::RegisterImage(ImageId id) {
 	auto& image = m_slot_images[id];
 	if (image.registered || image.info.data.Empty()) {
