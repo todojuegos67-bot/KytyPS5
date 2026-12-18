@@ -8278,8 +8278,29 @@ bool PipelineCache::SrtDeferPending() {
 	return t_srt_defer_tick != 0;
 }
 
+// Solo diagnóstico. La reproducción de recetas de arranque no pasa por este punto.
+// Por hilo, un registro por hash y resultado, con repeticiones en potencias de dos.
+static void AuditComputeRequest(uint64_t hash, unsigned result) {
+    static const char* const watch = std::getenv("KYTY_AUDIT_COMPUTE");
+    if (watch == nullptr || watch[0] != '1') return;
+    struct Counts { uint64_t n[4] {}; };
+    static thread_local std::unordered_map<uint64_t, Counts> hits;
+    auto& count = hits[hash].n[result];
+    ++count;
+    if (count != 1 && (result == 0 || (count & (count - 1)) != 0)) return;
+    char pass[80] {};
+    if (BlackBox::On()) BlackBox::CopyProbePass(pass, sizeof(pass));
+    constexpr const char* labels[] = {"programa", "sin-programa", "aplazado", "lista-omision"};
+    std::fprintf(stderr, "[audit-cs] flip=%llu hash=%016llx resultado=%s veces-hilo=%llu pase=%s\n",
+                 static_cast<unsigned long long>(Sync::GuestFlipCount()), static_cast<unsigned long long>(hash),
+                 labels[result], static_cast<unsigned long long>(count), pass);
+}
+
 bool PipelineCache::IsSkipListed(uint64_t shader_addr) {
-	return SkipShaderRequested(ShaderDeclaredHash(shader_addr));
+	const auto hash = ShaderDeclaredHash(shader_addr);
+    const bool skip = SkipShaderRequested(hash);
+    if (skip) AuditComputeRequest(hash, 3);
+    return skip;
 }
 
 ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs,
@@ -8299,6 +8320,11 @@ ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs
 	                                         : *m_program_cache;
 	const ShaderComputeInputInfo input_before = input_info;
 	auto              program          = cache.Get(params, input_info, push_data_cursor);
+    static const bool audit_cs = [] {
+        const auto* v = std::getenv("KYTY_AUDIT_COMPUTE");
+        return v && v[0] == '1';
+    }();
+    if (audit_cs) AuditComputeRequest(params.hash, program ? 0u : (SrtDeferPending() ? 2u : 1u));
 	// v440 M3: a callable split whose newest generation's pipeline is still being built runs the
 	// last generation whose pipeline is ready (its new call targets call nothing meanwhile).
 	if (program && program.rt_callables != nullptr) {
