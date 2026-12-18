@@ -24,10 +24,29 @@ inline constexpr uint32_t OpNop = 0x10, OpIndexBufferSize = 0x13, OpIndexBase = 
 // (18/12) Codigos propios de NOP (KYTY_PM4_R) que solo nombran el pase (CpOpPushMarker/CpOpPopMarker: registro, PassCost,
 // BlackBox y el nombre que mira la imagen sin HUD antes de cada dispatch; ninguno graba comandos ni cambia registros).
 inline constexpr uint32_t RPushMarker = 0x0B, RPopMarker = 0x0C;
+// (18/12 c) ACQUIRE_MEM: el NOP propio R 0x14 (cabecera exacta 0xC0061050, 8 dwords) y el paquete 0x58 (0xC0055800, 7
+// dwords). En el hilo GPU (CpOpAcquireMem) es EmitGlobalBarrier y nada mas (sin KYTY_DISPATCH_SYNC=0: nada).
+inline constexpr uint32_t RAcquireMem = 0x14, OpAcquireMem = 0x58;
+inline constexpr uint32_t AcquireNopHeader = 0xC0061050u, AcquireMemHeader = 0xC0055800u;
 // (18/12) Los eventos de EVENT_WRITE que son una barrera y nada mas (TriggerEvent -> EmitPartialFlushBarrier):
 // CS_PARTIAL_FLUSH, VS_PARTIAL_FLUSH y PS_PARTIAL_FLUSH.
 [[nodiscard]] constexpr bool PartialFlushEvent(uint32_t type) noexcept {
 	return type == 0x07u || type == 0x0Fu || type == 0x10u;
+}
+// (18/12 c) Los eventos de cache de EVENT_WRITE que en TriggerEvent son EmitGuestBarrier y nada mas (con indice 0 o 7;
+// otro indice: EXIT en el hilo GPU, aqui se corta): CB_DB_DATA_WB_INV (0x16), CB_DATA_WB_INV (0x31), DB_DATA_WB_INV
+// (0x2A), DB_META_WB_INV (0x2C) y CB_META_WB_INV (0x2E). (0x39 es ZPASS_DONE, el volcado de oclusion: escribe en memoria
+// del juego; sigue cortando.)
+[[nodiscard]] constexpr bool GuestCacheEvent(uint32_t type) noexcept {
+	return type == 0x16u || type == 0x31u || type == 0x2Au || type == 0x2Cu || type == 0x2Eu;
+}
+[[nodiscard]] constexpr bool ValidCacheEventIndex(uint32_t index) noexcept {
+	return index == 0u || index == 7u;
+}
+// (18/12 c) Un EVENT_WRITE de 2 dwords que el worker graba en su sitio (Kind::Flush).
+[[nodiscard]] constexpr bool BarrierEvent(uint32_t word1) noexcept {
+	const uint32_t type = word1 & 0x3fu, index = (word1 >> 8u) & 0x7u;
+	return PartialFlushEvent(type) || (GuestCacheEvent(type) && ValidCacheEventIndex(index));
 }
 inline constexpr uint32_t MarkerTag = 0x68750000u; // un NOP de longitud cero cuyo primer dword es un marcador
 
@@ -42,7 +61,7 @@ inline constexpr uint32_t MarkerTag = 0x68750000u; // un NOP de longitud cero cu
 // predicado: registros de una lista en memoria del juego. El lector y el worker los aplican con su copia de la lista
 // (el worker la apunta en su ReadLog: el empalme la vuelve a leer); si no pueden, el lector pierde el paso y el worker
 // recorta la parcela antes.
-// Flush (18/12): EVENT_WRITE de un vaciado parcial (2 dwords): el lector no cambia nada; el worker graba la misma
+// Flush (18/12): EVENT_WRITE de un vaciado parcial (2 dwords; 18/12 c: tambien los eventos de cache y ACQUIRE_MEM): el lector no cambia nada; el worker graba la misma
 // barrera en su sitio (WeaveTurn::WorkerFlush) y el hilo GPU, dentro del tramo empalmado, ya no la graba.
 enum class Kind : uint8_t { Cut, Skip, Marker, Register, Draw, Indirect, Flush };
 struct Packet {
@@ -62,6 +81,7 @@ struct Packet {
 		case OpNop: {
 			const uint32_t r = (header >> 2u) & 0x3fu; // KYTY_PM4_R: un NOP con codigo propio es del hilo GPU
 			if (r == RPushMarker || r == RPopMarker) return {Kind::Skip, dwords, 0}; // (18/12: el hilo GPU lo sigue haciendo)
+			if (r == RAcquireMem) return header == AcquireNopHeader ? Packet {Kind::Flush, dwords, 0} : Packet {}; // (18/12 c)
 			if (r != 0) return {};
 			if (dwords >= 2 && (p[1] & 0xffff0000u) == MarkerTag) {
 				const uint32_t id = p[1] & 0xfffu;
@@ -85,7 +105,9 @@ struct Packet {
 		}
 		case OpEventWrite:
 			// (18/12) Un vaciado parcial: 2 dwords (los demas eventos, y el 0x39 de 4, son del hilo GPU).
-			return dwords == 2 && PartialFlushEvent(p[1] & 0x3fu) ? Packet {Kind::Flush, dwords, 0} : Packet {};
+			// (18/12 c) y los eventos de cache que son solo EmitGuestBarrier.
+			return dwords == 2 && BarrierEvent(p[1]) ? Packet {Kind::Flush, dwords, 0} : Packet {};
+		case OpAcquireMem: return header == AcquireMemHeader ? Packet {Kind::Flush, dwords, 0} : Packet {}; // (18/12 c)
 		case OpSetShRegIndirect:
 		case OpSetUconfigRegIndirect:
 		case OpSetContextRegIndirect: return dwords == 5 ? Packet {Kind::Indirect, dwords, 0} : Packet {};

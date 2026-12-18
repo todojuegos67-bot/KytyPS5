@@ -711,6 +711,62 @@ solo con una simulacion con el empalme real que de 0 lecturas viejas.
   El fallo intermitente de ESCRIBE_TABLAS=2 no salio en 6 tandas. sim-worker no enlaza ya antes (ProcessCpusIdleTime).
   syn4 Linux 0; mingw solo pthread.h:236 (base). apagado-identico OK (apagado.py: GpuWalkLock == lock_guard).
 
+## (18/12 c) SUBIDA COMO DEUDA, IMAGEN ESCRITA EN VARIOS DRAWS, ACQUIRE_MEM Y EVENTOS DE CACHE
+Dato (exe 06f3f93a5, presentacion): 28-29 FPS, coste resuelto (hilo GPU 0,09 ms/f, workers 0,38 ms/f); 512 parcelas
+abiertas en 5 s, 39 aceptadas y las 39 recortadas en el draw 0-1 por "imagen-escrita-dos-draws"; desconfianza "subida"
+95 % (mas de 256 KiB 388, GPU-modificada 75); tramos cortos cerrados por NOP R0x14 4089, R0x18 6095, EVENT_WRITE 0x39
+8141 y 0x2C 1093, DISPATCH_DIRECT 1002, DRAW_INDIRECT 751.
+- QUE BUFERES SON (codigo): un draw del worker toma buferes de lectura por ObtainBuffer en dos sitios:
+  descriptors.cpp:388 (los V# de los shaders: buferes de almacenamiento/uniformes de solo lectura, no "formatted") y
+  renderDraw.cpp:1863 (los rangos de vertices fusionados de un draw, recortados con ClampRangeSize). Los de mas de
+  256 KiB CPU-modificados son estos rangos de vertices fusionados y los V# grandes que el juego reescribe por la CPU
+  cada fotograma ([sync-stats]: binds de 1-16 MiB ~6.800 y de 16-256 MiB ~40.000 por 200.000); en el hilo GPU van por
+  SynchronizeBuffer del bufer de la cache (el atajo del stream buffer es solo hasta 16 KiB). Los GPU-modificados son
+  buferes que escribio un dispatch de computo antes (ObtainBuffer escrito -> MarkGpuWritten) y que el draw lee como V#
+  o vertices; en el hilo GPU la lectura llama igual a SynchronizeBuffer (puede copiar desde imagenes o esperar: el hilo
+  GPU lo sigue haciendo el, en orden). El texel (formatted) y los escritos siguen cortando (no cambian).
+- ARREGLO 1, subida como deuda (bufferCache.cpp ObtainBuffer en un worker, weaveTurn.cpp CheckBuffers/PayBufferDebts):
+  region modificada -> si es lo que el hilo GPU copiaria al stream buffer (<= 16 KiB, solo CPU) sigue la copia a la
+  losa; si no, el worker NO copia: ObtainBufferNoCreate(..., &modified) da el bufer y desplazamiento de la cache y se
+  apunta {id, vaddr, size, debt}. Al empalmar, el hilo GPU (en orden, antes de reproducir y antes de las deudas de
+  imagen) comprueba bufer vivo (GetBufferIfLive), RegisteredSince y la misma busqueda (mismo bufer, desplazamiento e
+  id; si no: rechazo) y paga con WeavePayBufferDebt = SynchronizeBuffer(bufer, vaddr, size, lectura), lo mismo que
+  ObtainBuffer en el draw. Tambien paga una region que se modifico despues de la lectura del worker (antes era rechazo
+  "bufer-al-empalmar:subida"). Por que da lo mismo: ningun draw de la parcela escribe buferes (ObtainBufferWritten
+  corta) y una imagen escrita no puede solapar un bufer de la parcela (CheckWrites): sincronizar antes del primer draw
+  deja los mismos bytes que en su draw. Linea nueva: "[weave] subida como deuda: apuntadas N (GPU-modificadas M),
+  pagadas por el hilo GPU P".
+- ARREGLO 2, "imagen-escrita-dos-draws" (las 4 R32Uint: weave-debts.h NoteTransit/InPlaceReads, image.cpp Transit en un
+  worker, weaveImageDebts.cpp): una imagen escrita (general, lectura/escritura de shader) en varios draws se deja si
+  todas sus transiciones tienen la misma disposicion, acceso, rango, guest y VkImage. La primera (y las de su draw) se
+  paga al principio; las de los draws siguientes son "en su sitio": el worker graba la barrera de Image::GetBarriers en
+  un solo hilo (origen = destino = etapa y acceso de la parcela, general->general; una por subrecurso si el rango es
+  parcial, si no una entera; ninguna si KYTY_GUEST_STORAGE_REPEAT la quita), tras EndRendering de su grabacion, y el
+  pago no las repite. Al empalmar: InPlaceReads (ni textura muestreada, ni objetivo, ni bindless de esa imagen en la
+  parcela: "imagen-escrita-y-leida") y la misma VkImage ("imagen-otra-memoria").
+- ARREGLO 3, tramos (weave-walk.h Classify, weaveTurn.cpp WorkerFlush, pm4Handlers.cpp CpOpAcquireMem, graphicsRun.cpp
+  TriggerEvent): ACQUIRE_MEM (NOP R 0x14 cabecera 0xC0061050 y 0x58 cabecera 0xC0055800) -> el worker graba la misma
+  barrera global (WeaveFlushBarrier = EmitGlobalBarrier) salvo con DispatchSync (sigue cortando:
+  "acquire-dispatch-sync"); el hilo GPU, dentro del tramo empalmado, no la graba.
+  EVENT_WRITE 0x2C = DB_META_WB_INV (DbMetadataWritebackInvalidate): en TriggerEvent es EmitGuestBarrier (barrera global
+  salvo KYTY_NO_GUEST_BARRIERS) y nada mas -> como el vaciado parcial, igual que sus hermanos del mismo case (0x16,
+  0x31, 0x2A, 0x2E), con indice 0 o 7 (otro: EXIT en el hilo GPU, aqui corta). EVENT_WRITE 0x39 = ZPASS_DONE (volcado
+  del contador de oclusion, 4 dwords): escribe el resultado en memoria del juego (Occlusion::Dump o el resultado
+  sintetico) -> NO es solo barrera, sigue cortando. RELEASE_MEM (R 0x18) sigue cortando.
+- SIMULACION: sim-camino (ACQUIRE_MEM 0x14/0x58, eventos de cache con indice valido e invalido, 0x39 que corta, y
+  contenido de buferes en memoria/subido con deudas) y sim-deudas (escrituras de una imagen en varios draws con
+  barreras en su sitio, por subrecurso y por draw, y prueba directa de InPlaceReads y de rango distinto). Errores
+  metidos: sim-camino 17 (el hilo GPU graba tambien el ACQUIRE en el tramo), 18 (el worker no graba el 0x2C), 19 (el
+  hilo GPU no paga las deudas), 20 (paga solo las apuntadas, no la region modificada despues); sim-deudas 10 (el worker
+  no graba la barrera en su sitio), 11 (el pago la repite), 12 (la graba al final), 13 (cree que no hay barrera), 14
+  (sin InPlaceReads): todos dan FALLO. apagado.py: el parametro `bool* modified` y los bloques "(18-12c) solo weave".
+  Resultados: sim-camino 3x100k normal, 3x100k ESCRIBE_TABLAS=2, 3x100k ESPERA_GPU=1, 3x100k las dos: 0 diferencias,
+  0 descuadres, 0 flujos distintos, contenido de buferes distinto 0 (deudas pagadas en todas). sim-deudas 3x100k y
+  SIM_RUN=1 100k: 0 diferencias de draws, barreras, final, movidas, fuera de su sitio; ~17.000 barreras en su sitio por
+  tanda. TSan: sim-camino ESPERA_GPU=1 (OK), ESCRIBE_TABLAS=1 y =2 (0 avisos; dan FALLO solo por cobertura: con TSan
+  casi no se aceptan parcelas y no se paga ninguna deuda, 0 diferencias), sim-deudas 0 avisos. syn4 Linux 0; mingw solo
+  pthread.h:236 (base). apagado-identico.sh: APAGADO = IDENTICO.
+
 ## CMD (texto de WEAVE.cmd para I:\WOLVERINE\CMD; el log en I:\WOLVERINE\Wolverine PC\logs-partidas). En el lanzador:
 ## reescalador NINGUNO y frame generation APAGADA; medir en la presentacion del juego; en el log buscar [weave] y [fps-juego].
 ```

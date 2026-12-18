@@ -8,6 +8,7 @@
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/guest_gpu/weaveTurn.h" // wolv-weave-b (18/12 c)
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
@@ -1421,6 +1422,10 @@ KYTY_CP_OP_PARSER(CpOpAcquireMem) {
 	EXIT_NOT_IMPLEMENTED(cmd_id != 0xC0055800 && cmd_id != 0xc0061050);
 	// With KYTY_DISPATCH_SYNC=0 dispatches carry no barriers of their own, so the guest's
 	// acquire (wait for prior writes, invalidate caches) becomes one.
+	// wolv-weave-b (18/12 c): dentro de un tramo empalmado el worker ya grabo esta barrera en su sitio.
+	if (Weave::Active() && WeaveTurn::SplicedFlush()) [[unlikely]] {
+		return (cmd_id == 0xc0061050 ? 7 : 6);
+	}
 	if (!DispatchSyncEnabled()) {
 		cp.EmitGlobalBarrier();
 	}

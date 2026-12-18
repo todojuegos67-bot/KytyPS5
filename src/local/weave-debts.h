@@ -54,6 +54,8 @@ struct Entry {
 	uint32_t desc        = 0;     // Texture/Color/Depth: indice de la descripcion (ImageDesc) en la lista del llamador
 	uint64_t meta_address = 0;    // Depth con HTile
 	uint32_t meta_slice   = 0;
+	bool     in_place     = false; // (18/12 c) Transit: no se paga; el worker grabo su barrera en su sitio
+	uint64_t handle       = 0;     // (18/12 c) Transit: la VkImage que vio el worker (se comprueba al pagar)
 };
 
 [[nodiscard]] constexpr uint64_t Key(uint32_t index, uint32_t generation) noexcept {
@@ -73,25 +75,69 @@ public:
 
 	// Una transicion: null si se apunta; si no, el motivo para desconfiar la parcela. `writes`: el acceso tiene
 	// escrituras que Image::GetBarriers repite en cada uso (ShaderWrite, TransferWrite, MemoryWrite).
+	// (18/12 c) `repeat_guest`: la escritura repetida no pone barrera (KYTY_GUEST_STORAGE_REPEAT dentro de un
+	// GuestTransitScope: t_guest_transit). `handle`: la VkImage que vio el worker. `in_place` (salida): la transicion es
+	// de un draw posterior al primero de la imagen; no se paga al empalmar: su barrera (si `barrier`) la graba el worker
+	// en su sitio, como Image::GetBarriers en un solo hilo.
 	[[nodiscard]] const char* NoteTransit(uint32_t index, uint32_t generation, uint32_t layout, uint64_t access,
-	                                      const Range& range, bool writes, bool guest = false) {
+	                                      const Range& range, bool writes, bool guest = false, bool repeat_guest = false,
+	                                      uint64_t handle = 0, bool* in_place = nullptr, bool* barrier = nullptr) {
+		if (in_place != nullptr) *in_place = false;
+		if (barrier != nullptr) *barrier = false;
 		// wolv-weave-b (17/12): una escritura de shader (storage) se deja si es SOLO en la disposicion general con
-		// lectura/escritura de shader y todas las transiciones de esa imagen en la parcela son del MISMO draw. Pagada al
-		// principio, su barrera solo adelanta draws que no tocan la imagen (cualquier otro uso en otro draw da
-		// "imagen-dos-estados" o "imagen-escrita-dos-draws"), y las barreras repetidas del mismo draw siguen juntas.
+		// lectura/escritura de shader. (17/12) Todas sus transiciones en UN draw: pagadas al principio, su barrera solo
+		// adelanta draws que no tocan la imagen.
+		// (18/12 c) En VARIOS draws: la primera (y las de su mismo draw) se paga al principio; las de los draws
+		// siguientes son "en su sitio": tras la primera, el estado de la imagen es (general, este acceso, su guest) y
+		// cada escritura repetida pone en un solo hilo una barrera general->general con ese origen; el worker la graba
+		// en su sitio (`barrier`). Exige el mismo rango (los mismos subrecursos con estado conocido) y el mismo guest
+		// que la primera, y que nadie la lea por otra via (InPlaceReads, al empalmar).
 		if (writes && !(layout == LayoutGeneral && (access & ~(AccessShaderRead | AccessShaderWrite)) == 0))
 			return "imagen-escrita";
 		const auto key = Key(index, generation);
-		for (const auto& state: m_states) {
+		for (auto& state: m_states) {
 			if (state.key != key) continue;
 			if (state.layout != layout || state.access != access) return "imagen-dos-estados";
-			if (writes && state.draw != m_draw) return "imagen-escrita-dos-draws";
+			bool place = false;
+			if (writes && state.draw != m_draw) {
+				if (!SameRange(state.range, range) || state.guest != guest || state.repeat_guest != repeat_guest ||
+				    state.handle != handle)
+					return "imagen-escrita-dos-draws";
+				place          = true;
+				state.in_place = true;
+			}
+			if (place) {
+				if (in_place != nullptr) *in_place = true;
+				if (barrier != nullptr) *barrier = writes && !(repeat_guest && state.repeat_guest);
+			}
 			return Push(Entry {.kind = Kind::Transit, .index = index, .generation = generation, .draw = m_draw,
-			                   .layout = layout, .access = access, .range = range, .guest = guest});
+			                   .layout = layout, .access = access, .range = range, .guest = guest,
+			                   .in_place = place, .handle = handle});
 		}
-		m_states.push_back(State {key, layout, access, m_draw});
+		m_states.push_back(State {key, layout, access, m_draw, range, guest, repeat_guest, handle, false});
 		return Push(Entry {.kind = Kind::Transit, .index = index, .generation = generation, .draw = m_draw,
-		                   .layout = layout, .access = access, .range = range, .guest = guest});
+		                   .layout = layout, .access = access, .range = range, .guest = guest, .handle = handle});
+	}
+	[[nodiscard]] static bool SameRange(const Range& a, const Range& b) noexcept {
+		if (a.whole || b.whole) return a.whole == b.whole;
+		return a.base_level == b.base_level && a.level_count == b.level_count && a.base_layer == b.base_layer &&
+		       a.layer_count == b.layer_count;
+	}
+	// (18/12 c) Al empalmar: una imagen con transiciones en su sitio no puede usarse por otra via en la parcela (una
+	// textura muestreada, un objetivo, bindless): solo como almacenamiento. `storage(desc)`: la descripcion es de
+	// almacenamiento. Null si no; si no, el motivo.
+	template <typename IsStorage>
+	[[nodiscard]] const char* InPlaceReads(IsStorage&& storage) const {
+		for (const auto& state: m_states) {
+			if (!state.in_place) continue;
+			for (const auto& e: m_entries) {
+				if (Key(e.index, e.generation) != state.key) continue;
+				if (e.kind == Kind::Color || e.kind == Kind::Depth || e.kind == Kind::Bindless)
+					return "imagen-escrita-y-leida";
+				if (e.kind == Kind::Texture && !storage(e.desc)) return "imagen-escrita-y-leida";
+			}
+		}
+		return nullptr;
 	}
 	// (Vulkan: VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_2_SHADER_READ_BIT, VK_ACCESS_2_SHADER_WRITE_BIT.)
 	static constexpr uint32_t LayoutGeneral     = 1;
@@ -138,6 +184,10 @@ private:
 		uint32_t layout = 0;
 		uint64_t access = 0;
 		uint32_t draw   = 0; // el draw de su primera transicion
+		Range    range;      // (18/12 c) el de su primera transicion
+		bool     guest = false, repeat_guest = false;
+		uint64_t handle   = 0;
+		bool     in_place = false; // tiene transiciones en su sitio
 	};
 	std::vector<State>                                           m_states; // pocas imagenes por parcela: lineal
 	uint32_t                                                     m_draw = 0;

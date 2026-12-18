@@ -17,6 +17,13 @@
 // Exige: por draw, vistas y disposiciones grabadas == referencia y el estado de cada subrecurso usado al ejecutarse ==
 // referencia; por subrecurso, la misma secuencia de barreras; al final, imagenes, vistas, HTile, contadores de uso y
 // notas de bindless == referencia; 0 bytes de losa pisados.
+// (18/12 c) Escrituras de shader de la MISMA imagen en varios draws de la parcela (las 4 R32Uint del log): la primera se
+// paga al principio y las de los draws siguientes las graba el worker en su sitio (Image::Transit en un worker). Se exige
+// la misma secuencia de barreras por subrecurso y cada barrera en su sitio en el draw de la referencia; las pagadas al
+// principio no pueden adelantar un draw que use su subrecurso. SIM_RUN=n: una parcela de cada n escribe una imagen en
+// varios draws (4 por defecto). BUGX 10 el worker no graba la barrera en su sitio; 11 el pago paga tambien las de su
+// sitio (doble); 12 el worker graba las de su sitio al final de la parcela; 13 el worker cree que la escritura repetida
+// no pone barrera (guest); 14 el pago no comprueba InPlaceReads (la prueba directa de abajo lo caza).
 #include "local/weave.h"
 #include "local/weave-debts.h"
 
@@ -86,8 +93,9 @@ struct Mutation { int kind; int img; uint32_t a; };
 // --- Estado del worker (lo que en el codigo real es thread_local) ---
 struct WSlab { uint8_t data[SimSlabBytes]; uint32_t sets[SlabSets]; uint32_t used = 0, nsets = 0; };
 struct Up { uint64_t draw; uint32_t off, bytes; };
+struct Placed { BarrierEv ev; uint32_t draw; }; // (18/12 c) una barrera grabada por el worker en su sitio
 struct WorkerCtx { D::Ledger ledger; std::vector<std::pair<int, uint32_t>> descs; D::BindingOverlay<Binding> overlay;
-                   WSlab* slab = nullptr; std::vector<Up> ups; };
+                   WSlab* slab = nullptr; std::vector<Up> ups; std::vector<bool> storage; std::vector<Placed> placed; };
 static thread_local WorkerCtx* t_w = nullptr;
 
 static uint64_t KeyOf(Model& m, int i) { return D::Key(static_cast<uint32_t>(i), m.img[i].gen); }
@@ -99,9 +107,17 @@ static Binding& BindingOf(Model& m, int i) { // Image::Binding()
 static void Transit(Model& m, int i, uint32_t layout, uint64_t access, int level /* -1 toda */) {
 	if (OffGpuThread()) {
 		D::Range r; if (level >= 0) r = D::Range {static_cast<uint32_t>(level), 1, 0, 1, false};
-		const char* why = t_w->ledger.NoteTransit(i, m.img[i].gen, layout, access, r, BUGX == 6 ? false : (access & Writes) != 0);
+		bool in_place = false, barrier = false;
+		const char* why = t_w->ledger.NoteTransit(i, m.img[i].gen, layout, access, r, BUGX == 6 ? false : (access & Writes) != 0,
+		                                          false, BUGX == 13, 0x100u + m.img[i].gen, &in_place, &barrier);
 		if (BUGX == 1 && why != nullptr && std::strcmp(why, "imagen-dos-estados") == 0) why = nullptr;
-		if (why) Distrust(why);
+		if (why) { Distrust(why); return; }
+		// (18/12 c) image.cpp Transit en un worker: la barrera de GetBarriers en su sitio, con el estado de la primera.
+		if (in_place && barrier && BUGX != 10)
+			for (uint32_t l = 0; l < Levels; l++) {
+				if (level >= 0 && l != static_cast<uint32_t>(level)) continue;
+				t_w->placed.push_back({{static_cast<uint32_t>(i), l, layout, layout, access, access}, t_w->ledger.Draw() - 1});
+			}
 		return;
 	}
 	for (uint32_t l = 0; l < Levels; l++) {
@@ -138,11 +154,11 @@ static void NoteBindless(Model& m, int i) {
 	if (OffGpuThread()) { t_w->ledger.NoteAcquire(D::Kind::Bindless, i, m.img[i].gen, 0, 0); return; }
 	if (m.img[i].pinned) m.bindless_notes++;
 }
-static uint64_t FindTexture(Model& m, int i, uint32_t view) {
+static uint64_t FindTexture(Model& m, int i, uint32_t view, bool storage = false) {
 	if (OffGpuThread()) {
 		const char* miss = nullptr; const uint64_t h = Peek(m, i, view, 0, miss);
 		if (!h) Refuse(miss);
-		t_w->descs.emplace_back(i, view);
+		t_w->descs.emplace_back(i, view); t_w->storage.push_back(storage);
 		t_w->ledger.NoteAcquire(D::Kind::Texture, i, m.img[i].gen, h, static_cast<uint32_t>(t_w->descs.size() - 1));
 		return h;
 	}
@@ -156,7 +172,7 @@ static uint64_t FindTarget(Model& m, int i, uint32_t view, bool depth, uint64_t 
 	if (OffGpuThread()) {
 		const char* miss = nullptr; const uint64_t h = Peek(m, i, view, depth ? 2 : 1, miss);
 		if (!h) Refuse(miss);
-		t_w->descs.emplace_back(i, view);
+		t_w->descs.emplace_back(i, view); t_w->storage.push_back(false);
 		t_w->ledger.NoteAcquire(depth ? D::Kind::Depth : D::Kind::Color, i, m.img[i].gen, h,
 		                        static_cast<uint32_t>(t_w->descs.size() - 1), meta_address, 0);
 		return h;
@@ -193,7 +209,7 @@ static DrawRec TranslateDraw(Model& m, const DrawSpec& d) {
 	std::vector<int> bound;
 	uint64_t tview[3] = {};
 	for (int t = 0; t < d.ntex; t++) { // PrepareGraphicsBindings: FindTexture + BindImage
-		tview[t] = FindTexture(m, d.tex[t], d.tview[t]);
+		tview[t] = FindTexture(m, d.tex[t], d.tview[t], d.storage);
 		auto& b = BindingOf(m, d.tex[t]);
 		if (b.is_bound) b.force_general |= b.shader_write != d.storage;
 		b.is_bound = true; b.shader_write |= d.storage; bound.push_back(d.tex[t]);
@@ -266,8 +282,14 @@ static void ExecState(Model& m, const DrawSpec& d, DrawRec& rec) {
 	for (int t = 0; t < d.ntex; t++) add(d.tex[t], d.tview[t]);
 }
 // weaveImageDebts.cpp WeavePayImageDebts (hilo GPU)
-static bool Pay(Model& m, const D::Ledger& ledger, const std::vector<std::pair<int, uint32_t>>& descs, const char*& why) {
+static bool Pay(Model& m, const D::Ledger& ledger, const std::vector<std::pair<int, uint32_t>>& descs,
+                const std::vector<bool>& storage, const char*& why) {
+#if BUGX != 14
+	if (const char* reads = ledger.InPlaceReads([&](uint32_t desc) { return desc < storage.size() && storage[desc]; }); reads)
+		return why = reads, false;
+#endif
 	for (const auto& e: ledger.Entries()) {
+		if (e.kind == D::Kind::Transit && e.handle != 0 && e.handle != 0x100u + m.img[e.index].gen) return why = "imagen-otra-memoria", false;
 		auto& im = m.img[e.index];
 		if (im.gen != e.generation) return why = "imagen-ya-no-esta", false;
 		if (e.kind == D::Kind::Texture || e.kind == D::Kind::Color || e.kind == D::Kind::Depth) {
@@ -284,6 +306,13 @@ static bool Pay(Model& m, const D::Ledger& ledger, const std::vector<std::pair<i
 			case D::Kind::Color: (void)FindTarget(m, e.index, descs[e.desc].second, false, 0); break;
 			case D::Kind::Depth: (void)FindTarget(m, e.index, descs[e.desc].second, true, e.meta_address); break;
 			case D::Kind::Transit:
+				if (e.in_place && BUGX != 11) { // (18/12 c) ya grabada en su sitio por el worker
+					if (e.layout_read) {
+						const uint32_t lvl = e.range.whole ? 0 : e.range.base_level;
+						if (m.img[e.index].state[lvl].layout != e.layout) return why = "disposicion-distinta", false;
+					}
+					break;
+				}
 				Transit(m, e.index, e.layout, e.access, e.range.whole ? -1 : static_cast<int>(e.range.base_level));
 				if (e.layout_read) {
 					const uint32_t lvl = e.range.whole ? 0 : e.range.base_level;
@@ -310,6 +339,7 @@ static void Mutate(Model& m, const Mutation& mu) {
 
 // --- Generador (Wolverine: pasadas) ---
 // (17/12) SIM_STORAGE=n: un draw de cada n escribe sus texturas (storage); 400 por defecto.
+static const uint32_t g_run_odds = std::getenv("SIM_RUN") ? static_cast<uint32_t>(std::strtoul(std::getenv("SIM_RUN"), nullptr, 10)) : 4u;
 static const uint32_t g_storage_odds = std::getenv("SIM_STORAGE") ? static_cast<uint32_t>(std::strtoul(std::getenv("SIM_STORAGE"), nullptr, 10)) : 400u;
 struct Gen {
 	std::mt19937_64 r; int color[2] = {40, 41}; int depth = 48; uint32_t pass_left = 0;
@@ -332,6 +362,17 @@ struct Gen {
 			d.upload = U(4) == 0 ? 0 : 16 + U(128); d.sets = U(3);
 			out.push_back(d);
 		}
+		// (18/12 c) Una imagen escrita en varios draws (las R32Uint: el mismo nivel; a veces otro nivel u otro uso).
+		if (U(g_run_odds) == 0) {
+			const int img = static_cast<int>(U(40)); const uint32_t view = U(3);
+			const uint32_t first = U(DrawsPerParcel / 2);
+			for (uint32_t k = first; k < DrawsPerParcel; k++) {
+				if (k != first && U(3) != 0) continue;
+				auto& d = out[k]; d.ntex = 1 + (U(4) == 0); d.tex[0] = img; d.tview[0] = U(16) == 0 ? U(3) : view; d.storage = true;
+				if (d.ntex == 2) { d.tex[1] = static_cast<int>(U(40)); d.tview[1] = U(3); }
+			}
+			if (U(8) == 0) { auto& d = out[DrawsPerParcel - 1]; d.storage = false; d.ntex = 1; d.tex[0] = img; } // leida
+		}
 		const uint32_t n = U(20) == 0 ? 1 + U(3) : 0;
 		for (uint32_t k = 0; k < n; k++) { Mutation mu {static_cast<int>(U(5)), static_cast<int>(U(56)), U(3)}; if (mu.kind == 2 && U(8)) mu.kind = 0; mut.push_back(mu); }
 	}
@@ -345,7 +386,8 @@ static void Init(Model& m) {
 }
 
 // --- Parcelas del weave ---
-struct Result { bool done = false, spoiled = false; const char* reason = nullptr; D::Ledger ledger;
+struct Result { bool done = false, spoiled = false; const char* reason = nullptr; D::Ledger ledger; std::vector<bool> storage;
+                std::vector<Placed> placed;
                 std::vector<std::pair<int, uint32_t>> descs; std::vector<DrawRec> recs; std::vector<Up> ups; int slab = -1; uint32_t worker = 0;
                 uint64_t used_tick = 0; };
 struct Job { std::vector<DrawSpec> draws; Result res; std::atomic<int> state {0}; }; // 0 libre/cortada, 1 tomada, 2 hecha
@@ -362,7 +404,7 @@ int main(int argc, char** argv) {
 	std::vector<DrawSpec> spec; std::vector<Mutation> mut;
 	// Referencia: un hilo, en orden, con su propio modelo (el hilo GPU la avanza parcela a parcela, al lado).
 	std::vector<DrawRec> ref_recs, live_recs; std::vector<BarrierEv> ref_bars; std::vector<uint32_t> ref_bar_draw;
-	uint64_t moved = 0, with_writes = 0; // (17/12) barreras pagadas al principio que en un solo hilo iban tras un draw que usa el subrecurso
+	uint64_t moved = 0, with_writes = 0, with_placed = 0, placed_diffs = 0; // (17/12) barreras pagadas al principio que en un solo hilo iban tras un draw que usa el subrecurso
 	// Vivo: 8 workers + hilo GPU + "GPU".
 	if (!off) g_active.store(true);
 	constexpr uint32_t Window = 64;
@@ -384,7 +426,7 @@ int main(int argc, char** argv) {
 				const uint32_t s = wk.state.Take([](uint64_t tick) { return g_gpu_tick.load(std::memory_order_acquire) >= tick; });
 				if (s == D::Slabs<Slabs>::None) { res.spoiled = true; res.reason = "losa-ocupada"; job.state.store(2, std::memory_order_release); continue; }
 				res.slab = static_cast<int>(s); wk.slab[s].used = 0; wk.slab[s].nsets = 0;
-				ctx.ledger.Clear(); ctx.descs.clear(); ctx.overlay.Clear(); ctx.ups.clear(); ctx.slab = &wk.slab[s];
+				ctx.ledger.Clear(); ctx.descs.clear(); ctx.overlay.Clear(); ctx.ups.clear(); ctx.storage.clear(); ctx.placed.clear(); ctx.slab = &wk.slab[s];
 				for (auto& d: job.draws) {
 					ctx.ledger.NextDraw();
 					const char* why = nullptr;
@@ -395,7 +437,11 @@ int main(int argc, char** argv) {
 					const char* dis = TakeDistrust(); if (!why) why = dis;
 					if (why) { res.spoiled = true; res.reason = why; break; }
 				}
-				if (!res.spoiled) { res.ledger = ctx.ledger; res.descs = ctx.descs; res.ups = ctx.ups; } else res.recs.clear();
+				if (!res.spoiled) { res.ledger = ctx.ledger; res.descs = ctx.descs; res.ups = ctx.ups; res.storage = ctx.storage; res.placed = ctx.placed;
+#if BUGX == 12
+					for (auto& pl: res.placed) pl.draw = DrawsPerParcel - 1;
+#endif
+				} else res.recs.clear();
 				ctx.slab = nullptr;
 				job.state.store(2, std::memory_order_release);
 			}
@@ -448,7 +494,7 @@ int main(int argc, char** argv) {
 		auto& res = job.res;
 		if (!off && !res.spoiled) {
 			const char* why = nullptr;
-			if (Pay(live, res.ledger, res.descs, why)) {
+			if (Pay(live, res.ledger, res.descs, res.storage, why)) {
 				// Lo grabado, despues de las deudas: cada draw se ejecuta con el estado de ahora.
 				Pending pd {res.worker, res.slab, res.ups, {}};
 				for (size_t k = 0; k < res.recs.size(); k++) {
@@ -460,19 +506,30 @@ int main(int argc, char** argv) {
 				{ std::scoped_lock lk(gm); inflight.emplace_back(res.used_tick, std::move(pd)); }
 				accepted++; done = true;
 				for (const auto& e: res.ledger.Entries()) if (e.kind == D::Kind::Transit && (e.access & ShaderWrite)) { with_writes++; break; }
-				// Barreras: por subrecurso, la misma secuencia que la referencia en esta parcela.
-				std::map<uint32_t, std::vector<BarrierEv>> a, b;
-				for (size_t k = b0; k < live.barriers.size(); k++) a[live.barriers[k].img * Levels + live.barriers[k].sub].push_back(live.barriers[k]);
-				for (auto& e: ref_bars) b[e.img * Levels + e.sub].push_back(e);
-				if (a != b) bar_diffs++;
-				// Posicion: pagada al principio, una barrera del draw k adelanta los draws 0..k-1; ninguno puede usar su
-				// subrecurso (si no, en un solo hilo iba entre dos usos: una escritura sin su barrera).
-				for (size_t e = 0; e < ref_bars.size(); e++) {
-					const uint32_t sub = ref_bars[e].img * Levels + ref_bars[e].sub;
-					for (uint32_t j = 0; j < ref_bar_draw[e] && j < ref_recs.size(); j++)
-						for (const auto& [u, st]: ref_recs[j].exec) if (u == sub) { moved++; goto next_bar; }
-				next_bar:;
+				// Barreras: por subrecurso, la misma secuencia que la referencia en esta parcela: las pagadas (al principio)
+				// y luego las grabadas en su sitio por el worker (18/12 c), en orden de draw.
+				struct LiveBar { BarrierEv ev; int64_t draw; };
+				struct RefBar { BarrierEv ev; uint32_t draw; };
+				std::map<uint32_t, std::vector<LiveBar>> a; std::map<uint32_t, std::vector<RefBar>> b;
+				for (size_t k = b0; k < live.barriers.size(); k++) a[live.barriers[k].img * Levels + live.barriers[k].sub].push_back({live.barriers[k], -1});
+				for (const auto& pl: res.placed) { a[pl.ev.img * Levels + pl.ev.sub].push_back({pl.ev, pl.draw}); if (pl.draw > 0) with_placed++; }
+				for (auto& [sub, list]: a) std::stable_sort(list.begin(), list.end(), [](const LiveBar& x, const LiveBar& y) { return x.draw < y.draw; });
+				for (size_t e = 0; e < ref_bars.size(); e++) b[ref_bars[e].img * Levels + ref_bars[e].sub].push_back({ref_bars[e], ref_bar_draw[e]});
+				bool same = a.size() == b.size();
+				for (auto& [sub, list]: a) {
+					auto it = b.find(sub);
+					if (it == b.end() || it->second.size() != list.size()) { same = false; continue; }
+					for (size_t k = 0; k < list.size(); k++) {
+						const auto& rb = it->second[k];
+						if (!(list[k].ev == rb.ev)) { same = false; continue; }
+						if (list[k].draw >= 0) { if (static_cast<uint32_t>(list[k].draw) != rb.draw) placed_diffs++; continue; }
+						// Pagada al principio: adelanta los draws 0..draw-1; ninguno puede usar su subrecurso.
+						for (uint32_t j = 0; j < rb.draw && j < ref_recs.size(); j++)
+							for (const auto& [u, st]: ref_recs[j].exec) if (u == sub) { moved++; goto next_bar; }
+					next_bar:;
+					}
 				}
+				if (!same) bar_diffs++;
 			} else { reasons[why]++; distrusted++; }
 		} else if (!off) { reasons[res.reason ? res.reason : "?"]++; distrusted++; }
 		if (!done) { // el hilo GPU la traduce el, en orden
@@ -507,7 +564,36 @@ int main(int argc, char** argv) {
 	            (unsigned long long)(parcels * DrawsPerParcel), (unsigned long long)accepted,
 	            100.0 * static_cast<double>(accepted) / static_cast<double>(parcels), (unsigned long long)distrusted,
 	            (unsigned long long)diffs, (unsigned long long)bar_diffs, (unsigned long long)final_diffs, (unsigned long long)moved, (unsigned long long)stomped);
-	if (!off) std::printf("  aceptadas con escritura de shader: %llu\n", (unsigned long long)with_writes);
+	if (!off) std::printf("  aceptadas con escritura de shader: %llu; barreras grabadas en su sitio: %llu, fuera de su sitio %llu\n",
+	                      (unsigned long long)with_writes, (unsigned long long)with_placed, (unsigned long long)placed_diffs);
 	if (!off) { std::printf("  motivos:"); for (auto& [k, v]: reasons) std::printf(" %s=%llu", k.c_str(), (unsigned long long)v); std::printf("\n"); }
-	return diffs + bar_diffs + final_diffs + moved + stomped != 0 ? 1 : 0;
+	// (18/12 c) Prueba directa de InPlaceReads: una imagen escrita en dos draws y leida por otra via en la parcela.
+	uint64_t reads_missed = 0;
+	for (int kind = 0; kind < 4; kind++) {
+		D::Ledger l; l.NextDraw();
+		const D::Range rg {0, 1, 0, 1, false};
+		(void)l.NoteTransit(7, 1, D::Ledger::LayoutGeneral, D::Ledger::AccessShaderRead | D::Ledger::AccessShaderWrite, rg, true, false, false, 9);
+		l.NextDraw(); bool ip = false, bar = false;
+		(void)l.NoteTransit(7, 1, D::Ledger::LayoutGeneral, D::Ledger::AccessShaderRead | D::Ledger::AccessShaderWrite, rg, true, false, false, 9, &ip, &bar);
+		if (!ip || !bar) reads_missed++;
+		const D::Kind k = kind == 0 ? D::Kind::Texture : kind == 1 ? D::Kind::Color : kind == 2 ? D::Kind::Depth : D::Kind::Bindless;
+		l.NoteAcquire(k, 7, 1, 1, 0);
+		const char* why = nullptr;
+#if BUGX != 14
+		why = l.InPlaceReads([](uint32_t) { return false; });
+#endif
+		if (why == nullptr) reads_missed++;
+		// (otra imagen o una textura de almacenamiento: nada)
+		D::Ledger ok = l; (void)ok;
+	}
+	{
+		D::Ledger l; l.NextDraw();
+		const D::Range rg {0, 1, 0, 1, false};
+		(void)l.NoteTransit(7, 1, D::Ledger::LayoutGeneral, D::Ledger::AccessShaderRead | D::Ledger::AccessShaderWrite, rg, true);
+		l.NextDraw();
+		const D::Range other {1, 1, 0, 1, false};
+		if (l.NoteTransit(7, 1, D::Ledger::LayoutGeneral, D::Ledger::AccessShaderRead | D::Ledger::AccessShaderWrite, other, true) == nullptr) reads_missed++;
+	}
+	if (!off) std::printf("  prueba de InPlaceReads y rango distinto: fallos %llu\n", (unsigned long long)reads_missed);
+	return diffs + bar_diffs + final_diffs + moved + stomped + placed_diffs + reads_missed != 0 || (!off && with_placed == 0) ? 1 : 0;
 }

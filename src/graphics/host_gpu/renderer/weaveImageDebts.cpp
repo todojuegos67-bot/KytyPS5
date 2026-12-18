@@ -61,11 +61,11 @@ ImageBinding& WeaveBindingOf(const Image& image) {
 	return t_overlay.Get(KeyOf(image));
 }
 
-void WeaveNoteTransit(const Image& image, vk::ImageLayout layout, vk::AccessFlags2 access,
-                      const std::optional<ImageSubresourceRange>& range, bool guest_scope) {
+bool WeaveNoteTransit(const Image& image, vk::ImageLayout layout, vk::AccessFlags2 access,
+                      const std::optional<ImageSubresourceRange>& range, bool guest_scope, bool repeat_guest) {
 	if (t_debts == nullptr) {
 		Weave::Distrust("transicion-sin-deudas");
-		return;
+		return false;
 	}
 	constexpr auto writes =
 	    vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eMemoryWrite;
@@ -73,10 +73,16 @@ void WeaveNoteTransit(const Image& image, vk::ImageLayout layout, vk::AccessFlag
 	if (range) {
 		r = Debts::Range {range->base_level, range->level_count, range->base_layer, range->layer_count, false};
 	}
-	const char* reason = t_debts->ledger.NoteTransit(
-	    image.self_id.index, image.self_id.generation, static_cast<uint32_t>(layout),
-	    static_cast<uint64_t>(static_cast<VkFlags64>(access)), r, static_cast<bool>(access & writes), guest_scope);
-	if (reason != nullptr) Weave::Distrust(reason); // (la transicion no se apunta; la parcela no se aceptara)
+	bool        in_place = false, barrier = false;
+	const char* reason   = t_debts->ledger.NoteTransit(
+        image.self_id.index, image.self_id.generation, static_cast<uint32_t>(layout),
+        static_cast<uint64_t>(static_cast<VkFlags64>(access)), r, static_cast<bool>(access & writes), guest_scope,
+        repeat_guest, std::bit_cast<uint64_t>(static_cast<VkImage>(image.backing.image)), &in_place, &barrier);
+	if (reason != nullptr) {
+		Weave::Distrust(reason); // (la transicion no se apunta; la parcela no se aceptara)
+		return false;
+	}
+	return in_place && barrier;
 }
 
 void WeaveNoteBindless(const Image& image) {
@@ -143,10 +149,19 @@ bool WeavePayImageDebts(TextureCache& cache, CommandBuffer& buffer, const WeaveD
 	why                 = nullptr;
 	const auto& entries = list.ledger.Entries();
 	// 1. Lo que el worker dio por hecho, sin tocar nada: si algo cambio, nada se paga.
+	// (18/12 c) Una imagen con barreras en su sitio: solo como almacenamiento en la parcela, y la misma VkImage.
+	if (const char* reads = list.ledger.InPlaceReads([&](uint32_t desc) {
+		    return desc < list.descs.size() && list.descs[desc].type == TextureCache::BindingType::Storage;
+	    });
+	    reads != nullptr)
+		return why = reads, false;
 	for (const auto& e: entries) {
 		const ImageId id {e.index, e.generation};
 		const auto*   image = cache.TryGetImage(id);
 		if (image == nullptr) return why = "imagen-ya-no-esta", false;
+		if (e.kind == Debts::Kind::Transit && e.handle != 0 &&
+		    std::bit_cast<uint64_t>(static_cast<VkImage>(image->backing.image)) != e.handle)
+			return why = "imagen-otra-memoria", false;
 		if (e.kind == Debts::Kind::Texture || e.kind == Debts::Kind::Color || e.kind == Debts::Kind::Depth) {
 			if (e.desc >= list.descs.size()) return why = "deuda-rota", false;
 			if (!StillAcquirable(*image, e.kind)) return why = "objetivo-cambiado", false;
@@ -177,7 +192,13 @@ bool WeavePayImageDebts(TextureCache& cache, CommandBuffer& buffer, const WeaveD
 					return why = "vista-cambiada", false;
 				break;
 			case Debts::Kind::Transit: {
-				auto&                                image = cache.GetImage(id);
+				auto& image = cache.GetImage(id);
+				if (e.in_place) {
+					// (18/12 c) Su barrera ya esta en lo grabado, en su sitio; el estado que deja es el de la primera.
+					if (e.layout_read && image.backing.state.layout != static_cast<vk::ImageLayout>(e.layout))
+						return why = "disposicion-distinta", false;
+					break;
+				}
 				std::optional<Image::GuestTransitScope> scope;
 				if (e.guest) scope.emplace();
 				std::optional<ImageSubresourceRange> range;

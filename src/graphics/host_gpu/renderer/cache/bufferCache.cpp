@@ -6007,12 +6007,25 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	if (Weave::OffGpuThread()) [[unlikely]] {
 		WeaveBufferMiss miss = WeaveBufferMiss::None;
 		BufferId        found_id {};
-		const auto      found = ObtainBufferNoCreate(vaddr, size, is_written, is_texel_buffer, id, miss, &found_id);
-		if (miss == WeaveBufferMiss::Modified) return WeaveStreamCopy(vaddr, size, needs_device_address); // (weaveTurn.cpp)
+		auto            found = ObtainBufferNoCreate(vaddr, size, is_written, is_texel_buffer, id, miss, &found_id);
+		bool            debt  = false;
+		if (miss == WeaveBufferMiss::Modified) {
+			// (18/12 c) Lo que haria el hilo GPU: una lectura de como mucho una pagina de cache solo CPU-modificada va
+			// por el stream buffer (la copia a la losa, como antes); lo demas, SynchronizeBuffer del bufer de la cache:
+			// el worker no copia nada, apunta la deuda y sigue con el bufer y desplazamiento que ya existen.
+			bool       cpu = false, gpu = false;
+			const bool tracked = m_memory_tracker.RegionDirtyNoCreate(vaddr, size, cpu, gpu);
+			if (tracked && cpu && !gpu && size <= CACHING_PAGESIZE) return WeaveStreamCopy(vaddr, size, needs_device_address);
+			miss     = WeaveBufferMiss::None;
+			found_id = {};
+			found    = ObtainBufferNoCreate(vaddr, size, false, false, id, miss, &found_id, &debt);
+			if (miss != WeaveBufferMiss::None) return WeaveStreamCopy(vaddr, size, needs_device_address); // (como antes)
+			WeaveTurn::NoteDebt(gpu);
+		}
 		if (miss != WeaveBufferMiss::None) Weave::Refuse(WeaveBufferMissName(miss));
 		// (2h) the splice repeats this lookup (weaveTurn.cpp)
 		WeaveTurn::NoteBufferUse({.id = found_id, .vaddr = vaddr, .size = size, .offset = found.second,
-		                          .buffer = found.first, .lookup_only = false});
+		                          .buffer = found.first, .lookup_only = false, .streamed = false, .debt = debt});
 		return found;
 	}
 	const CpuCost::Phase cpu_phase_("ObtainBuffer");
@@ -6130,7 +6143,8 @@ void BufferCache::WeaveSlotErase(BufferId id) {
 // o espera es aqui un fallo con su motivo.
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNoCreate(uint64_t vaddr, uint64_t size, bool is_written,
                                                                bool is_texel_buffer, BufferId id,
-                                                               WeaveBufferMiss& miss, BufferId* found_id) {
+                                                               WeaveBufferMiss& miss, BufferId* found_id,
+                                                               bool* modified) {
 	const auto fail = [&](WeaveBufferMiss why) {
 		miss = why;
 		return std::pair<Buffer*, uint64_t> {nullptr, 0};
@@ -6144,6 +6158,13 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNoCreate(uint64_t vaddr, u
 	// CPU-modificado: ObtainBuffer copiaria al stream buffer o SynchronizeBuffer subiria; GPU-modificado: la sync puede
 	// copiar desde imagenes. Ninguno lo hace un worker. Una region sin seguimiento: nada se sabe.
 	bool tracked = false;
+// ---- wolv-weave-b (18-12c) solo weave
+	// (18/12 c) Como deuda: una region modificada da el bufer de la cache (*modified); el hilo GPU la sincroniza al empalmar.
+	if (modified != nullptr) {
+		*modified = m_memory_tracker.IsRegionModifiedNoCreate(vaddr, size, tracked);
+		if (*modified && !tracked) return fail(WeaveBufferMiss::Untracked);
+	} else
+// ---- fin (18-12c)
 	if (m_memory_tracker.IsRegionModifiedNoCreate(vaddr, size, tracked)) {
 		return fail(tracked ? WeaveBufferMiss::Modified : WeaveBufferMiss::Untracked);
 	}
@@ -6160,6 +6181,14 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNoCreate(uint64_t vaddr, u
 	return {&buffer, buffer.Offset(vaddr)};
 }
 
+
+// ---- wolv-weave-b (18-12c) solo weave
+void BufferCache::WeavePayBufferDebt(BufferId id, uint64_t vaddr, uint64_t size) {
+	auto* buffer = m_slot_buffers.try_get(id); // (vivo: CheckBuffers ya lo comprobo con GetBufferIfLive)
+	EXIT_IF(Weave::OffGpuThread() || buffer == nullptr || buffer->is_deleted);
+	(void)SynchronizeBuffer(*buffer, vaddr, size, false, false);
+}
+// ---- fin (18-12c)
 
 // ---- wolv-weave-b (2h) solo weave
 void BufferCache::WeaveCommitUse(BufferId id) {

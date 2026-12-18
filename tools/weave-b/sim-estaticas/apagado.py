@@ -21,6 +21,7 @@
 #   if (cond) con una parte (&&) Weave::Active() o Weave::Enabled() (falsas sin el weave), submission.weave_seq != 0
 #       (solo lo pone Enqueue con Weave::Enabled()) o found_id != nullptr (solo lo pasa un worker) -> fuera entera
 #   el parametro nuevo ", BufferId* found_id [= nullptr]" de ObtainBufferNoCreate (solo lo llama el weave) -> fuera
+#   (18/12 c) y ", bool* modified [= nullptr]" (lo mismo); bloques "(18-12c) solo weave" ... "fin (18-12c)" -> fuera
 #   #include de weaveTurn.h
 #   Las puertas se quitan en los dos lados (la base de 2g, 61d1fe554, ya las tiene; 419e12b5d solo tiene las de (d)).
 #   Siempre: public:/private: nuevos (no cambian el codigo).
@@ -31,7 +32,7 @@ G2 = True  # (2g: siempre; --2g se acepta por compatibilidad)
 argv = [a for a in sys.argv if a != '--2g']
 W, BASE, files = argv[1], argv[2], argv[3:]
 def strip_weave_blocks(s):
-    s = re.sub(r'// ---- wolv-weave-b \((2f-b|2h|17-12)\) solo weave\n.*?// ---- fin \((2f-b|2h|17-12)\)\n', '', s, flags=re.S)
+    s = re.sub(r'// ---- wolv-weave-b \((2f-b|2h|17-12|18-12c)\) solo weave\n.*?// ---- fin \((2f-b|2h|17-12|18-12c)\)\n', '', s, flags=re.S)
     # Solo weave en los dos lados: el puente de enlace de WeaveProgramReadsStill (f375f9dd5; solo lo llama el empalme)
     # y su nombre interno; y el candado de rangos que el arreglo de la pantalla negra quita (en la base estaba detras de
     # Weave::Active(): con el weave apagado, un unique_lock diferido sin coger = nada; la resta queda igual).
@@ -115,6 +116,11 @@ def ungate(t):
             i = j + 1; continue
         if t[i:i+3] == ['Binding', '(', ')'] and out and out[-1] in ('.', '>'): out.append('binding'); i += 3; continue
         if G2 and t[i:i+4] == [',', 'BufferId', '*', 'found_id']:
+            i += 4
+            if t[i:i+2] == ['=', 'nullptr']: i += 2
+            continue
+        # (18/12 c) el parametro nuevo ", bool* modified [= nullptr]" de ObtainBufferNoCreate (solo lo pasa el weave)
+        if G2 and t[i:i+4] == [',', 'bool', '*', 'modified']:
             i += 4
             if t[i:i+2] == ['=', 'nullptr']: i += 2
             continue

@@ -41,8 +41,10 @@ static_assert(Walk::OpNop == Pm4::IT_NOP && Walk::OpIndexBufferSize == Pm4::IT_I
               Walk::OpSetUconfigReg == Pm4::IT_SET_UCONFIG_REG &&
               Walk::OpSetUconfigRegIndex == Pm4::IT_SET_UCONFIG_REG_INDEX && Walk::OpSetBase == Pm4::IT_SET_BASE &&
               Walk::OpEventWrite == Pm4::IT_EVENT_WRITE && Walk::RPushMarker == Pm4::R_PUSH_MARKER &&
-              Walk::RPopMarker == Pm4::R_POP_MARKER && Weave::Cut::OpDispatchDirect == Pm4::IT_DISPATCH_DIRECT &&
+              Walk::RPopMarker == Pm4::R_POP_MARKER && Walk::RAcquireMem == Pm4::R_ACQUIRE_MEM &&
+              Walk::OpAcquireMem == Pm4::IT_ACQUIRE_MEM && Weave::Cut::OpDispatchDirect == Pm4::IT_DISPATCH_DIRECT &&
               Weave::Cut::OpDispatchIndirect == Pm4::IT_DISPATCH_INDIRECT);
+static_assert(Walk::Length(Walk::AcquireNopHeader) == 8u && Walk::Length(Walk::AcquireMemHeader) == 7u); // (CpOpAcquireMem: 7/6 + 1)
 static_assert(Walk::Length(0xc0073a00u) == 9u && Walk::Opcode(0xc0073a00u) == Pm4::IT_DISPATCH_DRAW_PREAMBLE);
 
 namespace {

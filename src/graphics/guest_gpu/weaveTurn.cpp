@@ -17,6 +17,7 @@
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/pipeline/weaveProgramLookup.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/syncToggle.h"
@@ -433,17 +434,18 @@ void CloseSplice() {
 // Los buferes de la parcela: vivos, y la misma busqueda sin crear da hoy el mismo bufer y desplazamiento sin nada que
 // subir. Null si todo coincide.
 const char* CheckBuffers(BufferCache& cache, const Weave::Result& result, const char*& detail,
-                         std::vector<WeaveBufferUse>& unique) {
+                         std::vector<WeaveBufferUse>& unique, std::vector<WeaveBufferUse>& debts) {
 	unique.clear();
+	debts.clear();
 	if (result.buffer_uses != nullptr) unique = result.buffer_uses->list;
 	std::sort(unique.begin(), unique.end(), [](const WeaveBufferUse& a, const WeaveBufferUse& b) {
-		return std::tie(a.vaddr, a.size, a.streamed, a.lookup_only, a.id) <
-		       std::tie(b.vaddr, b.size, b.streamed, b.lookup_only, b.id);
+		return std::tie(a.vaddr, a.size, a.streamed, a.lookup_only, a.id, a.debt) <
+		       std::tie(b.vaddr, b.size, b.streamed, b.lookup_only, b.id, b.debt);
 	});
 	unique.erase(std::unique(unique.begin(), unique.end(),
 	                         [](const WeaveBufferUse& a, const WeaveBufferUse& b) {
 		                         return a.vaddr == b.vaddr && a.size == b.size && a.streamed == b.streamed &&
-		                                a.lookup_only == b.lookup_only && a.id == b.id;
+		                                a.lookup_only == b.lookup_only && a.id == b.id && a.debt == b.debt;
 	                         }),
 	             unique.end());
 	for (const auto& use: unique) {
@@ -458,17 +460,33 @@ const char* CheckBuffers(BufferCache& cache, const Weave::Result& result, const 
 			if (registered && cache.RegisteredBuffer(use.vaddr, use.size) != use.id) return "bufer-registrado";
 			continue;
 		}
-		BufferCache::WeaveBufferMiss miss = BufferCache::WeaveBufferMiss::None;
+		// (18/12 c) Una region modificada no es fallo: el hilo GPU la sincroniza (ObtainBuffer lo haria en el draw); la
+		// deuda del worker y la que aparecio despues se pagan igual, si el bufer y su desplazamiento son los mismos.
+		BufferCache::WeaveBufferMiss miss     = BufferCache::WeaveBufferMiss::None;
 		BufferId                     id {};
-		const auto found = cache.ObtainBufferNoCreate(use.vaddr, use.size, false, false, use.id, miss, &id);
+		bool                         modified = false;
+		const auto found = cache.ObtainBufferNoCreate(use.vaddr, use.size, false, false, use.id, miss, &id, &modified);
 		if (miss != BufferCache::WeaveBufferMiss::None) {
 			detail = BufferCache::WeaveBufferMissName(miss);
 			return "bufer-al-empalmar";
 		}
 		if (found.first != use.buffer || found.second != use.offset || id != use.id)
 			return registered ? "bufer-registrado" : "bufer-cambiado";
+		if (use.debt || modified) debts.push_back(use);
 	}
 	return nullptr;
+}
+
+// (18/12 c) Las deudas de subida, en orden, antes de reproducir: lo que ObtainBuffer haria en cada draw (SynchronizeBuffer
+// del bufer de la cache). Ningun draw de la parcela escribe buferes (ObtainBufferWritten corta) ni una imagen escrita
+// solapa un bufer de la parcela (CheckWrites): sincronizar antes del primer draw deja los mismos bytes que en su draw.
+uint64_t g_debts_paid = 0;
+std::atomic<uint64_t> g_debts_noted {0}, g_debts_noted_gpu {0};
+void PayBufferDebts(BufferCache& cache, const std::vector<WeaveBufferUse>& debts) {
+	for (const auto& use: debts) {
+		cache.WeavePayBufferDebt(use.id, use.vaddr, use.size);
+		g_debts_paid++;
+	}
 }
 
 // Las imagenes que buscaron sus draws (texturas y objetivos): ninguna registrada encima desde que empezo el worker
@@ -549,10 +567,11 @@ void OpenBody(CommandProcessor& cp, Weave::Parcel& parcel, const uint32_t* packe
 	if (result.reads != nullptr && !WeaveProgramReadsStill(*result.reads)) return Reject(parcel, "programa-cambiado");
 	auto&                              renderer = *g_renderer;
 	static std::vector<WeaveBufferUse> buffers;
+	static std::vector<WeaveBufferUse> debts;
 	static std::vector<ImageId>        images;
 	// 4. Los buferes.
 	const char* detail = nullptr;
-	if (const char* why = CheckBuffers(renderer.GetBufferCache(), result, detail, buffers); why != nullptr)
+	if (const char* why = CheckBuffers(renderer.GetBufferCache(), result, detail, buffers, debts); why != nullptr)
 		return Reject(parcel, why, detail);
 	// 5. Las imagenes.
 	auto& textures = renderer.GetTextureCache();
@@ -560,7 +579,8 @@ void OpenBody(CommandProcessor& cp, Weave::Parcel& parcel, const uint32_t* packe
 	// 5b. (17/12) Una imagen que la parcela escribe (storage) no puede solapar otra imagen ni un bufer de la parcela: el
 	// hilo GPU, draw a draw, refrescaria o sincronizaria lo solapado DESPUES de la escritura; pagada al principio, no.
 	if (const char* why = CheckWrites(textures, result, buffers); why != nullptr) return Reject(parcel, why);
-	// 6. Las deudas de imagen, en orden, antes de reproducir.
+	// 6. (18/12 c) Las deudas de subida (buferes), en orden, antes de reproducir; luego las de imagen.
+	PayBufferDebts(renderer.GetBufferCache(), debts);
 	auto& scheduler = renderer.GetCommandScheduler();
 	if (result.debts != nullptr && !result.debts->ledger.Empty()) {
 		const char* why = nullptr;
@@ -686,6 +706,11 @@ void Report() {
 		            static_cast<unsigned long long>(fail[2]), static_cast<unsigned long long>(fail[3]));
 		std::printf("[weave] escritura: %s\n", g_renderer->GetTextureCache().WeaveTakeStorageStats().c_str());
 		std::printf("[weave] subida: %s\n", BufferCache::WeaveTakeUploadStats().c_str());
+		// (18/12 c) La subida como deuda: apuntadas por los workers (de ellas GPU-modificadas) y pagadas al empalmar.
+		std::printf("[weave] subida como deuda: apuntadas %llu (GPU-modificadas %llu), pagadas por el hilo GPU %llu\n",
+		            static_cast<unsigned long long>(g_debts_noted.exchange(0, std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(g_debts_noted_gpu.exchange(0, std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(std::exchange(g_debts_paid, 0)));
 		std::vector<std::pair<uint64_t, uint32_t>> cuts;
 		for (uint32_t op = 0; op < g_short_cut.size(); op++)
 			if (const uint64_t n = g_short_cut[op].exchange(0, std::memory_order_relaxed); n != 0) cuts.emplace_back(n, op);
@@ -787,12 +812,34 @@ const char* WorkerFlush(CommandProcessor& cp, const uint32_t* p) {
 		const char* value = std::getenv("KYTY_PRECISE_FLUSHES");
 		return value != nullptr && value[0] == '1';
 	}();
-	if (precise_env || SyncToggle::PeriodSeconds() != 0) return "evento-toggle";
+	if (SyncToggle::PeriodSeconds() != 0) return "evento-toggle";
 	if (BarrierSkip::Enabled() || BarrierSinkEnabled()) return "evento-capa";
-	if (!Weave::Walk::PartialFlushEvent(p[1] & 0x3fu)) return "evento";
+	const uint32_t op = Weave::Walk::Opcode(p[0]);
+	// (18/12 c) ACQUIRE_MEM (NOP R 0x14 o 0x58): CpOpAcquireMem graba EmitGlobalBarrier salvo con DispatchSync (entonces
+	// nada; aqui se sigue cortando).
+	if (op == Weave::Walk::OpNop || op == Weave::Walk::OpAcquireMem) {
+		if (p[0] != Weave::Walk::AcquireNopHeader && p[0] != Weave::Walk::AcquireMemHeader) return "evento";
+		if (DispatchSyncEnabled()) return "acquire-dispatch-sync";
+		cp.WeaveFlushBarrier();
+		return nullptr;
+	}
+	if (op != Weave::Walk::OpEventWrite || !Weave::Walk::BarrierEvent(p[1])) return "evento";
+	const uint32_t type = p[1] & 0x3fu;
+	// (18/12 c) Eventos de cache (0x16, 0x31, 0x2A, 0x2C, 0x2E): TriggerEvent -> EmitGuestBarrier: nada con
+	// KYTY_NO_GUEST_BARRIERS=1 (fijo: la ventana de SyncToggle ya corta arriba), si no EmitGlobalBarrier.
+	if (Weave::Walk::GuestCacheEvent(type)) {
+		if (!SyncToggle::NoGuestBarriers()) cp.WeaveFlushBarrier();
+		return nullptr;
+	}
+	if (precise_env) return "evento-toggle";
 	// La de EmitGlobalBarrier sin el mutex del renderizador (un worker no lo coge: abrazo con Hold) y en su Recorder.
 	cp.WeaveFlushBarrier();
 	return nullptr;
+}
+
+void NoteDebt(bool gpu) noexcept {
+	g_debts_noted.fetch_add(1, std::memory_order_relaxed);
+	if (gpu) g_debts_noted_gpu.fetch_add(1, std::memory_order_relaxed);
 }
 
 void NoteBufferUse(const WeaveBufferUse& use) {

@@ -326,7 +326,55 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
 	// wolv-weave-b (2f-b): un worker del weave no toca el estado de la imagen: la transicion es deuda del empalme (el hilo
 	// GPU la hace, en orden, antes de reproducir lo grabado; weave-debts.h dice por que da lo mismo).
 	if (Weave::OffGpuThread()) [[unlikely]] {
-		WeaveNoteTransit(*this, destination_layout, destination_access, range, t_bind_transit);
+		if (!WeaveNoteTransit(*this, destination_layout, destination_access, range, t_bind_transit, t_guest_transit))
+			return;
+		// (18/12 c) Una escritura de shader repetida en un draw posterior de la parcela: la barrera de GetBarriers en un
+		// solo hilo, en su sitio. El estado de la imagen en ese punto es el de su primera transicion de la parcela (la
+		// misma disposicion general, el mismo acceso y el mismo rango: weave-debts.h); el de la imagen compartida no se
+		// toca. Por subrecurso si el rango es parcial o la primera lo fue (subresource_states), si no una sola.
+		const auto transfer_access = vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite;
+		vk::PipelineStageFlags2 stage {};
+		if (static_cast<bool>(destination_access & transfer_access)) stage |= vk::PipelineStageFlagBits2::eTransfer;
+		if (!destination_access || static_cast<bool>(destination_access & ~vk::AccessFlags2 {transfer_access}))
+			stage |= vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader;
+		auto r = range;
+		if (r && info.IsVolume()) {
+			r->base_layer  = 0;
+			r->layer_count = 1;
+		}
+		const bool partial = r && (r->base_level != 0 || r->level_count != info.resources.levels ||
+		                           r->base_layer != 0 || r->layer_count != info.resources.layers);
+		Barriers   barriers;
+		const auto one     = [&](uint32_t level, uint32_t levels, uint32_t layer, uint32_t layers) {
+            vk::ImageMemoryBarrier2 barrier {};
+            barrier.srcStageMask                    = stage;
+            barrier.srcAccessMask                   = destination_access;
+            barrier.dstStageMask                    = stage;
+            barrier.dstAccessMask                   = destination_access;
+            barrier.oldLayout                       = destination_layout;
+            barrier.newLayout                       = destination_layout;
+            barrier.srcQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
+            barrier.dstQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
+            barrier.image                           = backing.image;
+            barrier.subresourceRange.aspectMask     = FullAspectMask(backing.format);
+            barrier.subresourceRange.baseMipLevel   = level;
+            barrier.subresourceRange.levelCount     = levels;
+            barrier.subresourceRange.baseArrayLayer = layer;
+            barrier.subresourceRange.layerCount     = layers;
+            barriers.push_back(barrier);
+		};
+		if (partial) {
+			for (uint32_t level = r->base_level; level < r->base_level + r->level_count; level++)
+				for (uint32_t layer = r->base_layer; layer < r->base_layer + r->layer_count; layer++)
+					one(level, 1, layer, 1);
+		} else {
+			one(0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS);
+		}
+		m_scheduler.EndRendering(site); // (el del worker: CommandScheduler::Current es de su hilo)
+		vk::DependencyInfo dependency {};
+		dependency.imageMemoryBarrierCount = static_cast<uint32_t>(barriers.size());
+		dependency.pImageMemoryBarriers    = barriers.data();
+		command_buffer.pipelineBarrier2(dependency, site);
 		return;
 	}
 	// Every use of the image goes through here (layouts), also when no barrier is needed: the

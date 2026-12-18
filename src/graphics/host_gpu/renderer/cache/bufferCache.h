@@ -99,7 +99,14 @@ public:
 	}
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferNoCreate(uint64_t vaddr, uint64_t size, bool is_written,
 	                                                               bool is_texel_buffer, BufferId id,
-	                                                               WeaveBufferMiss& miss, BufferId* found_id = nullptr);
+	                                                               WeaveBufferMiss& miss, BufferId* found_id = nullptr,
+	                                                               bool* modified = nullptr);
+// ---- wolv-weave-b (18-12c) solo weave
+	// (18/12 c) La subida como deuda: con `modified` no nulo, una region modificada (CPU o GPU) no es fallo: se da el
+	// bufer de la cache y *modified = true; el hilo GPU la sincroniza al empalmar (WeavePayBufferDebt).
+	// Hilo GPU, al empalmar y en orden: lo que ObtainBuffer haria para la lectura (SynchronizeBuffer del bufer).
+	void WeavePayBufferDebt(BufferId id, uint64_t vaddr, uint64_t size);
+// ---- fin (18-12c)
 // ---- wolv-weave-b (17-12) solo weave
 	// La subida pequena de un worker al anillo de su losa (como el atajo del stream buffer), su comprobacion al empalmar
 	// (hilo GPU) y la linea [weave] subida. Definidas en weaveTurn.cpp (solo las llama el weave).

@@ -5237,6 +5237,8 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 				EXIT("unknown event type: 0x%08" PRIx32 ", 0x%08" PRIx32 "\n", event_type,
 				     event_index);
 			}
+			// wolv-weave-b (18/12 c): dentro de un tramo empalmado el worker ya grabo esta barrera en su sitio.
+			if (Weave::Active() && WeaveTurn::SplicedFlush()) break;
 			EmitGuestBarrier();
 			break;
 		// DbDataWritebackInvalidate, DbMetadataWritebackInvalidate, CbMetadataWritebackInvalidate.
@@ -5247,6 +5249,8 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 				EXIT("unknown event type: 0x%08" PRIx32 ", 0x%08" PRIx32 "\n", event_type,
 				     event_index);
 			}
+			// wolv-weave-b (18/12 c): dentro de un tramo empalmado el worker ya grabo esta barrera en su sitio.
+			if (Weave::Active() && WeaveTurn::SplicedFlush()) break;
 			EmitGuestBarrier();
 			break;
 		case 0x0000000d:

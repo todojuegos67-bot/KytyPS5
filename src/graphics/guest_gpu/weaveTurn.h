@@ -43,6 +43,9 @@ struct WeaveBufferUse {
 	// wolv-weave-b (17/12): una lectura pequena CPU-modificada copiada al anillo de la losa, como el atajo del stream
 	// buffer de ObtainBuffer (sus bytes en el ReadLog de la parcela; sin bufer de la cache: id vacio).
 	bool           streamed    = false;
+	// (18/12 c) region modificada (CPU o GPU): el worker no copio nada; el hilo GPU la sincroniza al empalmar, en orden,
+	// antes de reproducir (BufferCache::WeavePayBufferDebt), tras comprobar que el bufer y su desplazamiento son los mismos.
+	bool           debt        = false;
 };
 struct WeaveBufferUses {
 	std::vector<WeaveBufferUse> list;
@@ -54,6 +57,8 @@ namespace WeaveTurn {
 // La lista del hilo mientras traduce una parcela (null: ninguna; una busqueda sin lista corta el draw).
 void BeginBufferUses(WeaveBufferUses* uses) noexcept;
 void NoteBufferUse(const WeaveBufferUse& use);
+// (18/12 c) Una deuda de subida apuntada (gpu: la region era GPU-modificada), para la linea [weave] subida.
+void NoteDebt(bool gpu) noexcept;
 // wolv-weave-b: un SET_CONTEXT/SH/UCONFIG_REG_INDIRECT (0x9F/0x63/0x64) en el procesador del worker, como el lector:
 // la lista leida limpia y apuntada en el ReadLog de la parcela (el empalme la comprueba). False: no se pudo (recorta).
 [[nodiscard]] bool WorkerRegisterIndirect(CommandProcessor& cp, const uint32_t* p, uint32_t dwords);

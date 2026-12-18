@@ -35,6 +35,14 @@
 // estado del hilo GPU, que los sigue haciendo) y SET_BASE (0x11: registro). Y el dispatch que cambia el tamano de ola
 // (m_sh_ctx): el lector lo sigue. Se comprueba el FLUJO GRABADO entero (draws y barreras en orden): cada barrera del
 // juego sale una sola vez y en su sitio.
+// (18/12 c) ACQUIRE_MEM (NOP R 0x14 de 8 dwords y 0x58 de 7) y los eventos de cache (0x16/0x31/0x2A/0x2C/0x2E con indice
+// 0 o 7: EmitGuestBarrier) tampoco cortan: el worker graba su barrera en su sitio y el hilo GPU, dentro del tramo, no.
+// 0x39 (volcado de oclusion, 4 dwords) y un indice invalido siguen cortando. Y la SUBIDA COMO DEUDA: cada clave de la
+// cache tiene su contenido en la GPU (subido) y en la memoria del juego (otro hilo lo cambia); un draw lee lo subido
+// tras sincronizar. El worker no sincroniza: apunta la deuda; el hilo GPU, al empalmar, comprueba la generacion y
+// sincroniza antes de reproducir. Se compara el contenido que ve cada draw empalmado con un solo hilo.
+// 17 el hilo GPU graba tambien el ACQUIRE_MEM dentro del tramo; 18 el worker no graba el evento de cache; 19 el hilo
+// GPU no paga las deudas de subida; 20 el empalme paga solo las deudas apuntadas (no la region modificada despues).
 // 12 el hilo GPU graba tambien la barrera dentro del tramo (doble); 13 el worker no graba la barrera; 14 el worker la
 // graba al final del tramo (fuera de su sitio); 15 el lector no sigue el tamano de ola del dispatch (solo rechazos
 // "registros", 0 diferencias); 16 SET_BASE no lo aplica el worker (el control de registros no lo ve: diferencias).
@@ -117,6 +125,10 @@ static void RefineWithWriteBitmap() {
 	g_dirty_ranges--;
 }
 static std::unordered_map<uint32_t, uint64_t> g_cache; // clave -> generacion
+// (18/12 c) El contenido de cada clave: en la memoria del juego (lo cambia el escritor, bajo g_game) y el subido a la
+// GPU (solo el hilo GPU lo cambia al sincronizar). Modificada: distintos.
+static std::atomic<uint64_t> g_mem[Keys], g_uploaded[Keys];
+static std::atomic<uint64_t> g_debts_noted {0}, g_debts_paid {0}, g_content_checked {0}, g_content_diffs {0};
 static uint64_t                               g_cache_serial = 0;
 
 // --- PM4 ---
@@ -131,6 +143,12 @@ static constexpr uint32_t RegWave = Regs - 1, RegBase = Regs - 2;
 static constexpr uint32_t WaveOf(uint32_t mode) { return ((mode >> 15u) & 1u) != 0 ? 32u : 64u; }
 // El flujo grabado: un draw (su hash) o una barrera (FlushTag | tipo | posicion del paquete en el envio).
 static constexpr uint64_t FlushTag = 1ull << 63u;
+// (18/12 c) La ficha de una barrera del flujo: su paquete (opcode y tipo) y su posicion.
+static uint64_t FlushToken(const uint32_t* q, const uint32_t* base) {
+	const uint32_t op = (q[0] >> 8u) & 0xffu;
+	const uint32_t what = op == OpEvent ? (q[1] & 0x3fu) : 0x100u | op;
+	return FlushTag | (uint64_t {what} << 32u) | static_cast<uint64_t>(q - base);
+}
 
 // Un paquete de registros: los mismos efectos en el hilo GPU, el lector y el worker (el "manejador").
 static uint32_t ApplyRegister(CP& cp, const uint32_t* p) {
@@ -223,6 +241,7 @@ struct Read {
 struct Use {
 	uint32_t key;
 	uint64_t gen;
+	bool     debt = false; // (18/12 c) region modificada: la sincroniza el hilo GPU al empalmar
 };
 struct DrawOut {
 	uint32_t hash;
@@ -256,7 +275,11 @@ static uint32_t Translate(const CP& cp, const uint32_t* p, Mode mode, std::vecto
 		}
 		gen = it->second;
 	}
-	if (uses) uses->push_back({key, gen});
+	// (18/12 c) ObtainBuffer: el hilo GPU sincroniza (lo subido = la memoria); el worker apunta la deuda.
+	const bool modified = g_mem[key].load(std::memory_order_acquire) != g_uploaded[key].load(std::memory_order_acquire);
+	if (mode == Mode::Gpu && modified) g_uploaded[key].store(g_mem[key].load(std::memory_order_acquire), std::memory_order_release);
+	if (uses) uses->push_back({key, gen, mode == Mode::Worker && modified});
+	if (mode == Mode::Worker && modified) g_debts_noted++;
 	return Mix(h, static_cast<uint32_t>(gen));
 }
 
@@ -337,7 +360,10 @@ static void Make(uint32_t worker, Weave::Parcel& parcel) {
 				why = "evento";
 				return 0;
 			}
-			const uint64_t token = FlushTag | (uint64_t {p[1] & 0x3fu} << 32u) | static_cast<uint64_t>(p - copy);
+			const uint64_t token = FlushToken(p, copy);
+#if BUGX == 18
+			if (((p[0] >> 8u) & 0xffu) == OpEvent && (p[1] & 0x3fu) == 0x2Cu) return Weave::Walk::Length(p[0]);
+#endif
 #if BUGX == 13
 			(void)token;
 #elif BUGX == 14
@@ -347,7 +373,7 @@ static void Make(uint32_t worker, Weave::Parcel& parcel) {
 			r.stream.push_back(token);
 			r.stream_pos.push_back(static_cast<uint32_t>(p - copy));
 #endif
-			return 2;
+			return Weave::Walk::Length(p[0]) <= left ? Weave::Walk::Length(p[0]) : 0;
 		}
 		uint32_t       Indirect(const uint32_t* p, uint64_t left, const char*& why) {
 			if (left < 5 || !WorkerIndirect(cp, p, r.tables)) {
@@ -627,6 +653,26 @@ static void Producer(uint64_t submissions, uint32_t seed) {
 					cmds->push_back(rnd(1u << 20u) << 3u);
 					cmds->push_back(0);
 				}
+			} else if (k == 97) { // (18/12 c) ACQUIRE_MEM: NOP R 0x14 (8 dwords) o 0x58 (7 dwords)
+				if (rnd(3) != 0) {
+					cmds->push_back(H(OpNop, 6, 0x14));
+					for (int w = 0; w < 7; w++) cmds->push_back(rnd(64));
+				} else {
+					cmds->push_back(0xC0055800u);
+					for (int w = 0; w < 6; w++) cmds->push_back(rnd(64));
+				}
+			} else if (k == 98) { // (18/12 c) eventos de cache (indice 0 o 7; a veces otro: corta) u oclusion (0x39)
+				const uint32_t types[5] = {0x16u, 0x31u, 0x2Au, 0x2Cu, 0x2Eu};
+				if (rnd(10) == 0) {
+					cmds->push_back(H(OpEvent, 2));
+					cmds->push_back(0x100u | 0x39u);
+					cmds->push_back(rnd(64) << 3u);
+					cmds->push_back(0);
+				} else {
+					cmds->push_back(H(OpEvent, 0));
+					const uint32_t index = rnd(12) == 0 ? 3u : (rnd(2) ? 7u : 0u);
+					cmds->push_back((index << 8u) | types[rnd(5) == 0 ? rnd(5) : 3]);
+				}
 			} else if (k < 94) { // registro indirecto (0x9F / 0x63): lista de pares en memoria del juego
 				auto           t     = std::make_unique<PairTable>();
 				const uint32_t count = 1 + rnd(8);
@@ -694,6 +740,7 @@ static void Writer(uint32_t seed) {
 			const uint32_t  page = rng() % Pages;
 			const uint64_t  old  = g_pages[page].load(std::memory_order_relaxed);
 			g_pages[page].store((((old >> 32u) + 1) << 32u) | (rng() & 0xffffu), std::memory_order_release);
+			if (rng() % 2 == 0) g_mem[rng() % Keys].fetch_add(1, std::memory_order_acq_rel); // (18/12 c) un bufer cambia
 		}
 		if (g_write_tables) {
 			std::lock_guard game(g_game); // (como las paginas: la referencia del hilo GPU ve la memoria quieta)
@@ -909,6 +956,25 @@ int main(int argc, char** argv) {
 							}
 						}
 #endif
+						// (18/12 c) Las deudas de subida, antes de reproducir (la generacion ya se comprobo arriba).
+#if BUGX != 19
+						// (CheckBuffers: la deuda del worker y la region que se modifico despues, las dos.)
+						for (const auto& use: r.uses)
+#if BUGX == 20
+							if (use.debt) {
+#else
+							if (use.debt || g_mem[use.key].load() != g_uploaded[use.key].load()) {
+#endif
+								g_uploaded[use.key].store(g_mem[use.key].load());
+								g_debts_paid++;
+							}
+#endif
+						// El contenido que ve cada draw empalmado (lo subido) frente a un solo hilo (la memoria, quieta:
+						// cada draw habria sincronizado su clave).
+						for (const auto& use: r.uses) {
+							g_content_checked++;
+							if (g_uploaded[use.key].load() != g_mem[use.key].load()) g_content_diffs++;
+						}
 						// Referencia: los draws del tramo desde el estado del hilo GPU, en un hilo.
 						CP              ref = gpu;
 						const uint32_t* q   = packet;
@@ -918,7 +984,7 @@ int main(int argc, char** argv) {
 						while (q < end) {
 							const auto pk = Weave::Walk::Classify(q, static_cast<uint64_t>(end - q));
 							if (pk.kind == Weave::Walk::Kind::Flush) {
-								ref_stream.push_back(FlushTag | (uint64_t {q[1] & 0x3fu} << 32u) | static_cast<uint64_t>(q - parcel.guest));
+								ref_stream.push_back(FlushToken(q, parcel.guest));
 								q += pk.dwords;
 								continue;
 							}
@@ -975,12 +1041,23 @@ int main(int argc, char** argv) {
 				}
 			} else if (op == OpEvent) { // (18/12) TriggerEvent: la barrera, salvo dentro del tramo empalmado
 				g_s.flushes++;
-				const bool partial = (p[1] & 0x3fu) == 0x07u || (p[1] & 0x3fu) == 0x0Fu || (p[1] & 0x3fu) == 0x10u;
+				const uint32_t type    = p[1] & 0x3fu, index = (p[1] >> 8u) & 7u;
+				const bool     partial = type == 0x07u || type == 0x0Fu || type == 0x10u;
+				const bool     cache   = (type == 0x16u || type == 0x31u || type == 0x2Au || type == 0x2Cu || type == 0x2Eu) &&
+				                   (index == 0u || index == 7u); // (18/12 c)
 #if BUGX == 12
 				g_out_pos.push_back(pos);
 				(void)partial;
+				(void)cache;
 #else
-				if (!(partial && in_splice)) g_out_pos.push_back(pos);
+				if (!((partial || cache) && in_splice)) g_out_pos.push_back(pos);
+#endif
+			} else if ((op == OpNop && ((header >> 2u) & 0x3fu) == 0x14u) || op == 0x58u) { // (18/12 c) CpOpAcquireMem
+				g_s.flushes++;
+#if BUGX == 17
+				g_out_pos.push_back(pos);
+#else
+				if (!in_splice) g_out_pos.push_back(pos);
 #endif
 			} else if (op == OpSetBase && (header & 1u) == 0) {
 				g_s.set_bases++;
@@ -1032,7 +1109,9 @@ int main(int argc, char** argv) {
 				const uint32_t hd = base[at];
 				if (hd == 0x80000000u) { at++; continue; }
 				const uint32_t len = ((hd >> 16u) & 0x3fffu) + 2u;
-				if ((hd >> 30u) == 3u && (((hd >> 8u) & 0xffu) == OpDrawAuto || ((hd >> 8u) & 0xffu) == OpEvent)) expected.push_back(at);
+				const uint32_t o = (hd >> 8u) & 0xffu;
+				if ((hd >> 30u) == 3u && (o == OpDrawAuto || o == OpEvent || o == 0x58u || (o == OpNop && ((hd >> 2u) & 0x3fu) == 0x14u)))
+					expected.push_back(at);
 				at += len;
 			}
 			if (g_out_pos != expected) g_s.stream_diffs++;
@@ -1064,13 +1143,16 @@ int main(int argc, char** argv) {
 	            "marcadores %llu; SET_BASE %llu; envios con el flujo grabado distinto %llu\n",
 	            (unsigned long long)g_s.flushes, (unsigned long long)g_s.flushes_spliced, (unsigned long long)g_s.markers,
 	            (unsigned long long)g_s.set_bases, (unsigned long long)g_s.stream_diffs);
+	std::printf("subida como deuda: apuntadas %llu, pagadas %llu; contenido de buferes comprobado %llu, distinto %llu\n",
+	            (unsigned long long)g_debts_noted.load(), (unsigned long long)g_debts_paid.load(),
+	            (unsigned long long)g_content_checked.load(), (unsigned long long)g_content_diffs.load());
 	std::printf("DIFERENCIAS %llu, DESCUADRES %llu\n", (unsigned long long)g_s.diffs, (unsigned long long)g_s.miscounts);
 	std::printf("registros indirectos 0x9F/0x63: seguidos por el lector %llu, pierde el paso %llu; estado comprobado "
 	            "frente al hilo GPU %llu, distinto %llu\n",
 	            (unsigned long long)g_ind_followed.load(), (unsigned long long)g_ind_lost.load(),
 	            (unsigned long long)g_ind_checked.load(), (unsigned long long)g_ind_state_diff.load());
 	const bool ok = g_s.diffs == 0 && g_s.miscounts == 0 && g_s.accepted > 0 && g_ind_state_diff == 0 &&
-	                g_s.stream_diffs == 0 && g_s.flushes_spliced > 0 &&
+	                g_s.stream_diffs == 0 && g_s.flushes_spliced > 0 && g_content_diffs == 0 && g_debts_paid > 0 &&
 	                (g_write_tables || (g_ind_lost == 0 && g_ind_checked > 0));
 	std::printf("%s\n", ok ? "OK" : "FALLO");
 	return ok ? 0 : 1;

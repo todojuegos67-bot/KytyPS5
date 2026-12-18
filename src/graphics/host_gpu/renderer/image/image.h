@@ -56,8 +56,11 @@ class Image;
 // wolv-weave-b (2f-b, weaveImageDebts.cpp): solo en un worker del weave (Weave::OffGpuThread()). Su enlace del draw
 // (no el de la imagen compartida), su transicion apuntada como deuda del empalme, y su nota de bindless como deuda.
 [[nodiscard]] ImageBinding& WeaveBindingOf(const Image& image);
-void WeaveNoteTransit(const Image& image, vk::ImageLayout layout, vk::AccessFlags2 access,
-                      const std::optional<ImageSubresourceRange>& range, bool guest_scope);
+// (18/12 c) True: una escritura repetida de un draw posterior ("en su sitio"): el llamador graba aqui la barrera que
+// pondria Image::GetBarriers en un solo hilo (repeat_guest: t_guest_transit).
+[[nodiscard]] bool WeaveNoteTransit(const Image& image, vk::ImageLayout layout, vk::AccessFlags2 access,
+                                    const std::optional<ImageSubresourceRange>& range, bool guest_scope,
+                                    bool repeat_guest);
 void WeaveNoteBindless(const Image& image);
 // ---- fin (2f-b)
 
