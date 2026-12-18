@@ -401,6 +401,8 @@ public:
 	// Whether the shader at this address is on the skip list (--skip-shaders): its dispatches can
 	// be dropped before anything is prepared for them.
 	[[nodiscard]] static bool IsSkipListed(uint64_t shader_addr, bool allow_rt_dump = false);
+	// Diagnostic: record a selected guest compute/RT launch after its Vulkan command.
+	static void AuditComputeRecorded(uint64_t shader_hash);
 	// KYTY_MULTI_DRAW_REPLAY (RenderExecutor::ReplayMultiDraw): the user-data words the resource
 	// plan behind a stage's snapshot reads (bit i: the snapshot's user_data[i]) and the plan's
 	// user-data base register. False when the plan is not known (the replay then never applies).

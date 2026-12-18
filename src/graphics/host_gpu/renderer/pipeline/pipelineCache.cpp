@@ -8397,18 +8397,35 @@ bool PipelineCache::SrtDeferPending() {
 // Por hilo, un registro por hash y resultado, con repeticiones en potencias de dos.
 static void AuditComputeRequest(uint64_t hash, unsigned result) {
     static const char* const watch = std::getenv("KYTY_AUDIT_COMPUTE");
-    if (watch == nullptr || watch[0] != '1') return;
-    struct Counts { uint64_t n[4] {}; };
+    // Recorded launches are independently enabled and filtered by AuditComputeRecorded.
+    if (result != 4 && (watch == nullptr || watch[0] != '1')) return;
+    struct Counts { uint64_t n[5] {}; };
     static thread_local std::unordered_map<uint64_t, Counts> hits;
     auto& count = hits[hash].n[result];
     ++count;
     if (count != 1 && (result == 0 || (count & (count - 1)) != 0)) return;
     char pass[80] {};
     if (BlackBox::On()) BlackBox::CopyProbePass(pass, sizeof(pass));
-    constexpr const char* labels[] = {"programa", "sin-programa", "aplazado", "lista-omision"};
+    constexpr const char* labels[] = {"programa", "sin-programa", "aplazado", "lista-omision", "grabado"};
     std::fprintf(stderr, "[audit-cs] flip=%llu hash=%016llx resultado=%s veces-hilo=%llu pase=%s\n",
                  static_cast<unsigned long long>(Sync::GuestFlipCount()), static_cast<unsigned long long>(hash),
                  labels[result], static_cast<unsigned long long>(count), pass);
+}
+
+void PipelineCache::AuditComputeRecorded(uint64_t shader_hash) {
+	static const auto hashes = [] {
+		const char* value = std::getenv("KYTY_AUDIT_RT_RECORD");
+		if (value != nullptr && std::string_view(value) == "1") {
+			// The RT-related shaders omitted by the Wolverine launcher and default arguments.
+			value = "bad108e74fb72e9f,4e7f2c6bb9b158a1,8bfd230b9cd875a2,c4df2a00067e0666,"
+			        "dc76e1223a9bf673,e6d76d24f59f8015,2feed4c0d841a3c4,fc0537b7278db60c,"
+			        "384f47083f0d5e08,29be8047c4e86afe";
+		}
+		return ParseExactShaderHashes(value);
+	}();
+	if (hashes.contains(shader_hash)) {
+		AuditComputeRequest(shader_hash, 4);
+	}
 }
 
 bool PipelineCache::IsSkipListed(uint64_t shader_addr, bool allow_rt_dump) {

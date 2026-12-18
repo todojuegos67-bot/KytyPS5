@@ -312,6 +312,7 @@ struct EmitterState {
 	// The binding index of each memory binding as a value (EmitMemoryOffsets), by binding index.
 	std::array<uint32_t, IR::ShaderInfo::MaxBuffers> rt_buffer_index_ids {};
 	std::unordered_map<const IR::Block*, uint32_t> labels;
+	uint32_t                   rt_trace_mark_function                = 0;
 };
 
 uint32_t TypeVoid(EmitterState& state);
@@ -658,6 +659,7 @@ enum class RtTraceMark : uint32_t { Start, End, Block };
 uint32_t EmitRtAddressUsable(EmitterState& state, uint32_t address);
 void     EmitRtAddressTrapped(EmitterState& state, uint32_t address, uint32_t site, uint32_t guest = 0);
 bool     RtTracePc(const EmitterState& state);
+void     DefineRtTraceMark(EmitterState& state);
 void     EmitRtTraceMark(EmitterState& state, RtTraceMark mark, uint32_t pc = 0);
 // The index of memory binding `index` in the buffer arrays, as a value.
 uint32_t BufferBindingIndex(EmitterState& state, uint32_t index);

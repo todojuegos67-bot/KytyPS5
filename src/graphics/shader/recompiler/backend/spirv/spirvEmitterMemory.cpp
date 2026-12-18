@@ -1790,8 +1790,15 @@ void DefineGetBdaPointer(EmitterState& state) {
 	const bool bounded  = rt || bound_all;
 	uint32_t   in_range = 0;
 	if (bounded) {
-		in_range = Binary(state, spv::OpULessThan, TypeBool(state), page64,
-		                  ConstantDeviceAddress(state, BufferCachePages::kNumPages));
+		// The page table packs the lower and extended memory regions together. Addresses
+		// in the gap between them are not guest memory; their unadjusted page number
+		// would otherwise alias the first entries of the extended region.
+		const auto lower = Binary(state, spv::OpULessThan, TypeBool(state), address,
+		                          ConstantDeviceAddress(state, BufferCachePages::kLowerAddressSize));
+		const auto valid_region = Binary(state, spv::OpLogicalOr, TypeBool(state), lower, extended);
+		in_range = Binary(state, spv::OpLogicalAnd, TypeBool(state), valid_region,
+		                  Binary(state, spv::OpULessThan, TypeBool(state), page64,
+		                         ConstantDeviceAddress(state, BufferCachePages::kNumPages)));
 		page     = Select(state, TypeU32(state), in_range, page, ConstantU32(state, 0));
 	}
 	const auto entry_pointer = state.builder.AllocateId();
@@ -1829,16 +1836,8 @@ void DefineGetBdaPointer(EmitterState& state) {
 
 	EmitLabel(state, fault_label);
 	if (bounded) {
-		// (no branch: outside the table the page is 0 and the bit none)
-		const auto u32  = TypeU32(state);
-		const auto word = Binary(state, spv::OpShiftRightLogical, u32, page, ConstantU32(state, 5));
-		const auto bit  = Select(state, u32, in_range,
-		                         Binary(state, spv::OpShiftLeftLogical, u32, ConstantU32(state, 1),
-		                                Binary(state, spv::OpBitwiseAnd, u32, page, ConstantU32(state, 31))),
-		                         ConstantU32(state, 0));
-		const auto value = state.builder.AllocateId();
-		state.builder.AddFunction(spv::OpAtomicOr, u32, value, FaultElementPointer(state, word),
-		                          ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0), bit);
+		// An invalid address has no guest page to make resident. Do not mark page zero.
+		EmitIfCondition(state, in_range, [&]() { RecordBdaFault(state, page); });
 	} else {
 		RecordBdaFault(state, page);
 	}

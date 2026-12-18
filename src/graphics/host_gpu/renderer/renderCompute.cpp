@@ -56,6 +56,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -74,6 +75,15 @@ std::string DeviceAddressState(uint64_t address); // streamBuffer.cpp
 static thread_local uint64_t t_rt_trap_peek = 0;
 
 namespace {
+// No lookup or counters are needed in the normal path when this diagnostic is off.
+inline void AuditRecordedRt(uint64_t shader_hash) {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_AUDIT_RT_RECORD");
+		return value != nullptr && *value != '\0' && std::string_view(value) != "0";
+	}();
+	if (enabled) PipelineCache::AuditComputeRecorded(shader_hash);
+}
+
 // KYTY_CS_WATCH=<guest address> (hex): every dispatch binding a buffer that contains the
 // address logs its hash, group counts and buffer sources, with the dwords at the address
 // before it runs ([cs-watch]). Finds the compute shader that writes a buffer a draw reads.
@@ -2434,9 +2444,11 @@ void RenderExecutor::DispatchDirectRecord(uint64_t submit_id, CommandBuffer& buf
 			if (m_rt_indirect_launch != nullptr) {
 				vk_buffer.traceRaysIndirectKHR(pipeline.rt_raygen_region, pipeline.rt_callable_region,
 				                               m_rt_indirect_launch->command);
+				AuditRecordedRt(program.shader_hash);
 			} else if (width != 0 && width <= 0x3fffffffu) {
 				vk_buffer.traceRaysKHR(pipeline.rt_raygen_region, pipeline.rt_callable_region,
 				                       static_cast<uint32_t>(width), 1, 1);
+				AuditRecordedRt(program.shader_hash);
 			}
 			if (pipeline.rt_counters != nullptr && pipeline.rt_counters[7] != pipeline.rt_cap_hits) {
 				// v443e: callables that hit their loop cap (IR::RtCallableLoopLimit) since the last look.
@@ -2542,6 +2554,7 @@ void RenderExecutor::DispatchDirectRecord(uint64_t submit_id, CommandBuffer& buf
 				    BarrierSkipAccess(m_context, program.info, bindings, pipeline.ray_tracing)));
 			}
 			vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
+			AuditRecordedRt(program.shader_hash);
 		}
 		RtCostMeter::Get().End(vk_buffer, rt_cost_slot, program.shader_hash);
 		PassCost::Meter::Get().End(vk_buffer, pass_slot_, pass_cost_.key);
@@ -3328,6 +3341,7 @@ void RenderExecutor::DispatchIndirectRecord(uint64_t submit_id, CommandBuffer& b
 		const auto gpu_zone = BeginGpuZone(m_context, buffer, program.shader_hash);
 		const int32_t pass_slot_ = pass_cost_.on ? PassCost::Meter::Get().Begin(m_context.GetGraphics().device, m_context.GetGraphics().physical_device_properties.limits.timestampPeriod, m_context.GetGraphics().host_query_reset_enabled, vk_buffer) : -1;
 		vk_buffer.dispatchIndirect(indirect_buffer, indirect_offset);
+		AuditRecordedRt(program.shader_hash);
 		PassCost::Meter::Get().End(vk_buffer, pass_slot_, pass_cost_.key);
 		RtSnap::BufferProbeAfterDispatch(m_context, program.shader_hash, bindings, cs_regs.cs_user_sgpr.value,
 		                                 cs_regs.cs_user_sgpr.count);

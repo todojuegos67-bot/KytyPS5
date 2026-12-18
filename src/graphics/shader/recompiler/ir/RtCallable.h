@@ -53,6 +53,7 @@ constexpr uint32_t RtTargetWords  = 4;
 // guest address table, 1 the launch extents, 3 the write bitmap (v443l: the addresses the host
 // writes into the shader data are behind the same trap, EmitRtAddressUsable; a binding table whose
 // own address is none finds no call target and records nothing).
+// KYTY_RT_TRACE_PC=1 also records raygen start/end, highest and last guest PCs at +104..116.
 constexpr uint32_t RtCounterWords = 32;
 constexpr uint32_t RtTrapPageBytes = 0x4000;
 // What names a callable in its own module: its guest code, not its address or its place.

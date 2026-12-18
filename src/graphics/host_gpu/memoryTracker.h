@@ -25,6 +25,11 @@
 
 namespace Libs::Graphics {
 
+inline const bool g_sync_single_region = [] {
+	const char* value = std::getenv("KYTY_SYNC_SINGLE_REGION");
+	return value != nullptr && value[0] == '1';
+}();
+
 // A/B switch for the clean-region skip (KYTY_TRACKER_SKIP_CLEAN=0 disables it).
 inline const bool g_tracker_skip_clean =
     std::getenv("KYTY_TRACKER_SKIP_CLEAN") == nullptr || std::getenv("KYTY_TRACKER_SKIP_CLEAN")[0] == '1';
@@ -305,9 +310,27 @@ public:
 			return;
 		}
 		g_upload_path = is_written ? 3 : 2;
-		Iterate<true>(vaddr, size, [](RegionManager*, uint64_t, uint64_t) {});
+		// Region pointers are published once and owned by m_region_storage until destruction.
+		// Keep the same manager across discovery, upload and write marking for a single span.
+		RegionManager* single = nullptr;
+		const auto offset_in_region = vaddr % TRACKER_REGION_SIZE;
+		if (g_sync_single_region && size != 0 && size <= TRACKER_REGION_SIZE - offset_in_region) {
+			ValidateRange(vaddr, size);
+			const auto index = vaddr / TRACKER_REGION_SIZE;
+			single = m_regions[index].load(std::memory_order_acquire);
+			if (single == nullptr) single = GetOrCreateRegion(index);
+		} else {
+			Iterate<true>(vaddr, size, [](RegionManager*, uint64_t, uint64_t) {});
+		}
+		const auto visit = [&](auto&& fn) {
+			if (single != nullptr) {
+				fn(single, offset_in_region, size);
+			} else {
+				Iterate<false>(vaddr, size, std::forward<decltype(fn)>(fn));
+			}
+		};
 		const auto* previous_upload_owner = std::exchange(s_upload_owner, this);
-		Iterate<false>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+		visit([&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 			const bool summary_clean = !manager->MaybeModified<DirtySource::Cpu>();
 			if (!is_written && g_tracker_skip_clean && summary_clean) {
 				return;
@@ -329,12 +352,10 @@ public:
 		});
 		upload_func();
 		if (is_written) {
-			Iterate<false>(vaddr, size,
-			               [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
-				               manager->template ChangeState<DirtySource::Gpu, true>(
-				                   manager->GetCpuAddr() + offset, bytes);
-				               manager->lock.unlock();
-			               });
+			visit([](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+				manager->template ChangeState<DirtySource::Gpu, true>(manager->GetCpuAddr() + offset, bytes);
+				manager->lock.unlock();
+			});
 		}
 		s_upload_owner = previous_upload_owner;
 	}

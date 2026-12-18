@@ -539,6 +539,11 @@ void DescribeDeviceAddress(uint64_t address, uint64_t precision, uint64_t now_ti
 				             e.rt_counters[20], module >= 0 ? "callable" : "the ray generation or a callable not in this pipeline,",
 				             module, e.rt_counters[24]);
 			}
+			if (e.rt_counters[26] != 0) {
+				std::fprintf(stderr,
+				             "[device-fault]     raygen invocations started %u, ended %u; last guest block pc 0x%x, highest pc 0x%x\n",
+				             e.rt_counters[26], e.rt_counters[27], e.rt_counters[29], e.rt_counters[28]);
+			}
 			if (e.rt_counters[14] != 0) {
 				// v443f (KYTY_RT_TRACE_PC=1): how far the callables got.
 				int64_t callable = -1;

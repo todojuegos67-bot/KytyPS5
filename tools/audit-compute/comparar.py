@@ -4,7 +4,7 @@ def audit(reference,game):
  events=re.findall(r'^\[audit-cs\] flip=(\d+) hash=(\w+) resultado=([\w-]+) veces-hilo=(\d+) pase=([^\r\n]*)',game,re.M)
  print('Fuentes rechazadas en precarga',len(hashes),'solicitudes registradas (muestreo)',len(events),'hashes distintos',len(set(e[1] for e in events)))
  print('Coinciden',sorted(hashes.intersection(e[1] for e in events)))
- for state in ['programa','sin-programa','aplazado','lista-omision']:
+ for state in ['programa','sin-programa','aplazado','lista-omision','grabado']:
   group=[e for e in events if e[2]==state]
   print(state,len(set(e[1] for e in group)), 'hashes')
   if state!='programa':print(group[:4])

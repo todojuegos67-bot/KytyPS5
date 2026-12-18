@@ -246,12 +246,24 @@ bool RtTracePc(const EmitterState& state) {
 		const char* value = std::getenv("KYTY_RT_TRACE_PC");
 		return value != nullptr && value[0] == '1';
 	}();
-	return enabled && state.program.rt_role == IR::RtRole::Callable && !state.program.dispatcher_fallback &&
+	return enabled && state.program.rt_role != IR::RtRole::None && !state.program.dispatcher_fallback &&
 	       state.program.bindings.dispatch_thread_dword != IR::PushData::NoStart;
 }
 
-void EmitRtTraceMark(EmitterState& state, RtTraceMark mark, uint32_t pc) {
-	const auto u32 = TypeU32(state), u64 = TypeScalarU64(state);
+// Keep the conditional instrumentation in a helper so the caller's structured
+// loop labels remain unchanged, including traces inserted at a loop header.
+void DefineRtTraceMark(EmitterState& state) {
+	if (!RtTracePc(state)) return;
+	const auto u32 = TypeU32(state), u64 = TypeScalarU64(state), void_type = TypeVoid(state);
+	const auto function_type = state.builder.Type(spv::OpTypeFunction, void_type, u32, u32);
+	state.rt_trace_mark_function = state.builder.AllocateId();
+	const auto mark = state.builder.AllocateId(), pc = state.builder.AllocateId();
+	state.builder.AddName(state.rt_trace_mark_function, "callable_trace_mark");
+	state.builder.AddFunction(spv::OpFunction, void_type, state.rt_trace_mark_function,
+	                          spv::FunctionControlMaskNone, function_type);
+	state.builder.AddFunction(spv::OpFunctionParameter, u32, mark);
+	state.builder.AddFunction(spv::OpFunctionParameter, u32, pc);
+	EmitLabel(state, state.builder.AllocateId());
 	const auto dword = state.program.bindings.dispatch_thread_dword;
 	const auto table = Binary(state, spv::OpBitwiseOr, u64,
 	                          Unary(state, spv::OpUConvert, u64, EmitShaderDataDwordLoad(state, dword + 3u)),
@@ -267,15 +279,40 @@ void EmitRtTraceMark(EmitterState& state, RtTraceMark mark, uint32_t pc) {
 		state.builder.AddFunction(op, u32, result, pointer, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0u),
 		                          value);
 	};
-	switch (mark) {
-		case RtTraceMark::Start: atomic(spv::OpAtomicIAdd, 56u, ConstantU32(state, 1u)); break;
-		case RtTraceMark::End: atomic(spv::OpAtomicIAdd, 60u, ConstantU32(state, 1u)); break;
-		case RtTraceMark::Block:
-			atomic(spv::OpAtomicUMax, 64u, ConstantU32(state, pc));
-			atomic(spv::OpAtomicExchange, 68u, ConstantU32(state, pc));
-			atomic(spv::OpAtomicExchange, 72u, ConstantU32(state, state.program.rt_code_hash));
-			break;
-	}
+	// The crash trace itself must not read or write an unusable device address.
+	// Keep the null check even when the optional low-page address trap is off.
+	const auto bound = Binary(state, spv::OpLogicalAnd, TypeBool(state),
+	                          Binary(state, spv::OpINotEqual, TypeBool(state), table,
+	                                 ConstantDeviceAddress(state, 0)),
+	                          EmitRtAddressUsable(state, table));
+	EmitIfCondition(state, bound, [&]() {
+		const auto is = [&](RtTraceMark kind) {
+			return Binary(state, spv::OpIEqual, TypeBool(state), mark,
+			              ConstantU32(state, static_cast<uint32_t>(kind)));
+		};
+		// Separate ray-generation counters (words 26..29) from callable words 14..18.
+		const bool raygen = state.program.rt_role == IR::RtRole::Raygen;
+		EmitIfCondition(state, is(RtTraceMark::Start), [&]() {
+			atomic(spv::OpAtomicIAdd, raygen ? 104u : 56u, ConstantU32(state, 1u));
+		});
+		EmitIfCondition(state, is(RtTraceMark::End), [&]() {
+			atomic(spv::OpAtomicIAdd, raygen ? 108u : 60u, ConstantU32(state, 1u));
+		});
+		EmitIfCondition(state, is(RtTraceMark::Block), [&]() {
+			atomic(spv::OpAtomicUMax, raygen ? 112u : 64u, pc);
+			atomic(spv::OpAtomicExchange, raygen ? 116u : 68u, pc);
+			if (!raygen) atomic(spv::OpAtomicExchange, 72u, ConstantU32(state, state.program.rt_code_hash));
+		});
+	});
+	state.builder.AddFunction(spv::OpReturn);
+	state.builder.AddFunction(spv::OpFunctionEnd);
+}
+
+void EmitRtTraceMark(EmitterState& state, RtTraceMark mark, uint32_t pc) {
+	EXIT_IF(state.rt_trace_mark_function == 0);
+	state.builder.AddFunction(spv::OpFunctionCall, TypeVoid(state), state.builder.AllocateId(),
+	                          state.rt_trace_mark_function,
+	                          ConstantU32(state, static_cast<uint32_t>(mark)), ConstantU32(state, pc));
 }
 
 uint32_t EmitRtWorkgroupInput(EmitterState& state, IR::StageInputKind kind, uint32_t component) {
