@@ -8605,6 +8605,13 @@ PipelineCache::Pipeline* PipelineCache::TryGetGraphicsPipeline(
 	const auto defer = [&] {
 		Profiler::Add(Profiler::Counter::SkippedPipelinePending);
 		ZeroCompileNote(ZeroCompileEvent::SkippedDraw, 0, 0.0);
+        if (BlackBox::On() && std::getenv("KYTY_AUTO_PICK_REFS") && m_deferred_draws < 128) {
+            char marker[80] {};
+            BlackBox::CopyProbePass(marker, sizeof(marker));
+            std::fprintf(stderr, "[auto-defer] vs=%016llx ps=%016llx pass=%s\n",
+                         static_cast<unsigned long long>(vertex_program.hash),
+                         static_cast<unsigned long long>(ps_active ? pixel_program.hash : 0), marker);
+        }
 		LogSkip("pipeline-pending", "vs/ps", (vs_id << 32u) ^ ps_id, 0);
 		Profiler::CommandZone::Annotate("skipped: pipeline compiling");
 		// Diagnostics: each pipeline whose draws are skipped, once (the first 128).
