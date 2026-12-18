@@ -2598,7 +2598,7 @@ namespace {
 // wolv-weave-b (17/12): las texturas de escritura que buscan los workers (bajo m_lock), para la linea [weave] escritura.
 struct WeaveStorageStats {
 	uint64_t                               peeks = 0, empty = 0, render_target = 0, depth = 0, known = 0;
-	uint64_t                               small = 0, medium = 0, large = 0; // <1 MiB, <16 MiB, el resto
+	uint64_t                               size_small = 0, size_medium = 0, size_large = 0; // <1 MiB, <16 MiB, el resto
 	std::unordered_set<uint64_t>           images;
 	std::unordered_map<uint32_t, uint64_t> formats;
 };
@@ -2613,7 +2613,7 @@ void TextureCache::WeaveNoteStorage(const Image& image, const ImageDesc& /*desc*
 	if (image.usage.depth_target || image.info.IsDepth()) s.depth++;
 	if (image.usage.storage) s.known++;
 	const uint64_t bytes = image.info.data.size;
-	(bytes < (uint64_t {1} << 20u) ? s.small : bytes < (uint64_t {16} << 20u) ? s.medium : s.large)++;
+	(bytes < (uint64_t {1} << 20u) ? s.size_small : bytes < (uint64_t {16} << 20u) ? s.size_medium : s.size_large)++;
 	if (s.images.size() < 4096) s.images.insert(Weave::Debts::Key(image.self_id.index, image.self_id.generation));
 	s.formats[static_cast<uint32_t>(image.info.pixel_format)]++;
 }
@@ -2630,8 +2630,8 @@ std::string TextureCache::WeaveTakeStorageStats() {
 		                       top[i].first);
 	auto out = fmt::format("busquedas {}, imagenes distintas {}, ya de escritura {}, nulas {}, objetivo de color {}, "
 	                       "profundidad {}; tamano <1 MiB {}, <16 MiB {}, mas {}; formatos: {}",
-	                       s.peeks, s.images.size(), s.known, s.empty, s.render_target, s.depth, s.small, s.medium,
-	                       s.large, formats.empty() ? "-" : formats);
+	                       s.peeks, s.images.size(), s.known, s.empty, s.render_target, s.depth, s.size_small, s.size_medium,
+	                       s.size_large, formats.empty() ? "-" : formats);
 	s = {};
 	return out;
 }
