@@ -170,7 +170,14 @@ void ReadBack(uint64_t flip, float fx, float fy, std::vector<Entry> entries,
 		             static_cast<unsigned long long>(d.rt0), d.colors, d.depth ? 1 : 0, e.px, e.py,
 		             d.blend ? "on" : "off", d.blend_src, d.blend_dst, d.bindless,
 		             d.gpu_args ? " gpu-args" : "");
-		picked.insert(d.vs);
+		if (d.pass[0]) {
+            std::fprintf(stderr, "[auto-mrt] #%u ps=%016llx mask=%08x shader=%08x modes=%08x alpha=%u/%u/%u "
+                "fmt-type-order=%06x,%06x,%06x,%06x,%06x,%06x,%06x,%06x pass=%s\n",
+                e.query, static_cast<unsigned long long>(d.ps), d.target_mask, d.shader_mask, d.export_modes,
+                d.alpha_src, d.alpha_dst, d.separate, d.formats[0], d.formats[1], d.formats[2], d.formats[3],
+                d.formats[4], d.formats[5], d.formats[6], d.formats[7], d.pass);
+        }
+        picked.insert(d.vs);
 		picked.insert(d.ps);
 	}
 	for (const auto& [hash, n]: dispatches) {

@@ -1,0 +1,7 @@
+# Captura por escena
+
+Diagnóstico opcional para capturar un píxel sin pulsar F9 durante el combate. No modifica la traducción. Requiere KYTY_PICK=1, KYTY_PICK_DUMP=1 y KYTY_CAJA_NEGRA=2. KYTY_AUTO_PICK_REFS apunta al archivo scene-signatures.dat generado por referencias.py a partir de las miniaturas BMP de la sesión local del 18 de diciembre. Las imágenes no se incluyen en el repositorio. Con las variables ausentes no se carga el archivo.
+
+Para probar fuera del juego, ejecutar referencias.py desde un directorio de trabajo, compilar test.cpp con clang-cl /std:c++20 /EHsc y la carpeta src como ruta de inclusión, y ejecutar el binario desde ese mismo directorio. Comparar las coincidencias que imprime con los BMP. En 554 imágenes locales se activó en 99 miniaturas del primer plano y 23 de la zona del precipicio. Nueve miniaturas se usaron como referencias. Hay cuadros repetidos.
+
+[auto-pick] indica la miniatura que disparó la solicitud. [pick] frame indica el cuadro realmente interrogado, posterior por la latencia de lectura. Comprobar la posición en ese cuadro antes de atribuir un fallo. [auto-mrt] incluye el pase, máscaras de canales y modos de salida por nibbles desde el destino 0, formato/tipo/orden por bytes de mayor a menor, y factores alfa de origen/destino y selector de alfa independiente del primer destino. Una coincidencia de escena no demuestra que aparezca el defecto. El diagnóstico puede perturbar el tiempo de fotograma y no sirve como medición de rendimiento.

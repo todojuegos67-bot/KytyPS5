@@ -368,6 +368,10 @@ void AtFlip(uint64_t guest_flip) {
 	s.frame.store(frame, std::memory_order_release);
 }
 
+void CopyProbePass(char* dst, uint32_t size) {
+    std::snprintf(dst, size, "%s", NameOf(CurrentPass()).c_str());
+}
+
 void RequestDump() {
 	if (!On()) return;
 	S().dump_requests.fetch_add(1, std::memory_order_acq_rel);

@@ -52,6 +52,7 @@ void AtFlip(uint64_t guest_flip);
 
 // F10 (hilo de ventana).
 void RequestDump();
+void CopyProbePass(char* dst, uint32_t size);
 
 // Para la sonda de imagen (swapchain.cpp): numero de peticiones F10 atendidas (cambia cuando
 // hay que guardar imagenes), carpeta y nombre base del ultimo volcado.

@@ -4059,6 +4059,24 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	}
 	if (pick_on) {
 		PickShader::DrawInfo info;
+        if (BlackBox::On() && std::getenv("KYTY_AUTO_PICK_REFS")) {
+            BlackBox::CopyProbePass(info.pass, sizeof(info.pass));
+            const auto& regs = buffer.GetRegisters();
+            info.target_mask = regs.GetRenderTargetMask();
+            info.shader_mask = regs.GetShaderRegisters().m_cbShaderMask;
+            for (uint32_t slot = 0; slot < 8; ++slot) {
+                const auto& rt = regs.GetRenderTarget(slot);
+                info.formats[slot] = (static_cast<uint32_t>(rt.info.format) << 16u) |
+                    (static_cast<uint32_t>(rt.info.channel_type) << 8u) |
+                    static_cast<uint32_t>(rt.info.channel_order);
+                if (state.ps_active)
+                    info.export_modes |= (static_cast<uint32_t>(state.ps_input_info.target_output_mode[slot]) & 15u) << (slot*4u);
+            }
+            const auto& blend = regs.GetBlendControl(0);
+            info.alpha_src = static_cast<uint32_t>(blend.alpha_srcblend);
+            info.alpha_dst = static_cast<uint32_t>(blend.alpha_destblend);
+            info.separate = blend.separate_alpha_blend ? 1u : 0u;
+        }
 		info.vs        = vertex_stages.back().stage.program->shader_hash;
 		info.ps        = state.ps_active ? state.ps_input_info.stage.program->shader_hash : 0;
 		info.kind      = draw.Name();

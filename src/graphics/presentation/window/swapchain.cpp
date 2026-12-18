@@ -27,6 +27,8 @@
 #include "graphics/host_gpu/renderer/presentRt.h"
 #include "graphics/host_gpu/renderer/sync.h"
 #include "graphics/host_gpu/renderer/blackBox.h"
+#include "graphics/host_gpu/renderer/pickShader.h"
+#include "graphics/presentation/window/sceneProbe.h"
 #include "graphics/presentation/window/glitchCore.h"
 namespace GlitchCore = Kyty::GlitchCore;
 
@@ -1015,6 +1017,28 @@ private:
 			shot.guest_flip  = q.guest_flip;
 			shot.stats.valid = false;
 			if (m_detect) GlitchCore::Measure(shot.rgba.data(), shot.stats);
+            static const Kyty::SceneProbe::Templates probe(std::getenv("KYTY_AUTO_PICK_REFS"));
+            if (probe.ready && PickShader::Enabled() && BlackBox::On()) {
+                if (m_probe_dump != 0 && m_count >= m_probe_dump) {
+                    BlackBox::RequestDump();
+                    m_probe_dump = 0;
+                }
+                if (m_count >= m_probe_next) {
+                    const auto hit = probe.locate(shot.rgba.data());
+                    if (hit.scene && m_probe_counts[hit.scene] < 6) {
+                        auto& count = m_probe_counts[hit.scene];
+                        const bool ui = hit.scene == 1 && count % 3 == 2;
+                        const int x = ui ? 272 : hit.x, y = ui ? 60 : hit.y;
+                        std::fprintf(stderr, "[auto-pick] %s flip=%llu pixel=%d,%d error=%d\n",
+                            ui ? "X" : hit.scene == 1 ? "cara" : "acantilado",
+                            static_cast<unsigned long long>(shot.guest_flip), x, y, hit.error);
+                        PickShader::Request((x+0.5f)/320.0f, (y+0.5f)/180.0f);
+                        ++count;
+                        m_probe_next = m_count + 10;
+                        m_probe_dump = m_count + 5;
+                    }
+                }
+            }
 			m_count++;
 			m_run++;
 			{
@@ -1102,6 +1126,8 @@ private:
 	uint64_t                              m_count = 0, m_judged = 0, m_found = 0, m_saved = 0, m_limited = 0;
 	uint64_t                              m_minute = 0, m_minute_saved = 0;
 	uint32_t                              m_dumps_seen = 0;
+	uint64_t m_probe_next = 0, m_probe_dump = 0;
+	std::array<unsigned,3> m_probe_counts {};
 	struct Queued {
 		std::vector<uint8_t> rgba;
 		uint64_t             presented  = 0;

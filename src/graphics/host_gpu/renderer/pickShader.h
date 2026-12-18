@@ -51,6 +51,10 @@ void AtFlip(uint64_t guest_flip);
 void NoteScissors(uint32_t count, const vk::Rect2D* scissors, vk::Extent2D extent);
 
 struct DrawInfo {
+    char pass[80] {};
+    uint32_t target_mask = 0, shader_mask = 0, export_modes = 0;
+    uint32_t formats[8] {};
+    uint32_t alpha_src = 0, alpha_dst = 0, separate = 0;
 	uint64_t    vs        = 0;
 	uint64_t    ps        = 0;
 	const char* kind      = "";
