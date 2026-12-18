@@ -38,6 +38,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -60,6 +61,9 @@ static_assert(Weave::Cut::OpClearState == Pm4::IT_CLEAR_STATE && Weave::Cut::RCo
               Weave::Cut::OpSetShRegIndirect == Pm4::IT_SET_SH_REG_INDIRECT &&
               Weave::Cut::OpSetUconfigRegIndirect == Pm4::IT_SET_UCONFIG_REG_INDIRECT &&
               Weave::Cut::OpSetContextRegIndirect == Pm4::IT_SET_CONTEXT_REG_INDIRECT);
+static_assert(Weave::Cut::OpDrawIndirect == Pm4::IT_DRAW_INDIRECT && Weave::Cut::OpDrawIndexIndirect == Pm4::IT_DRAW_INDEX_INDIRECT &&
+              Weave::Cut::OpDrawIndirectMulti == Pm4::IT_DRAW_INDIRECT_MULTI &&
+              Weave::Cut::OpDrawIndexIndirectMulti == Pm4::IT_DRAW_INDEX_INDIRECT_MULTI);
 
 // --- Worker ---
 thread_local WeaveBufferUses* t_buffer_uses = nullptr;
@@ -82,7 +86,7 @@ std::atomic<bool> g_out_of_step {true};
 // Contadores del lector (su hilo los suma, el hilo GPU los lee cada 5 s).
 struct ReaderCounters {
 	std::atomic<uint64_t> submissions {0}, draws {0}, parcel_draws {0}, short_runs {0}, syncs {0}, sync_missed {0},
-	    unreadable {0}, lost_step {0}, indirect_followed {0};
+	    unreadable {0}, lost_step {0}, indirect_followed {0}, indirect_draws {0};
 };
 ReaderCounters g_reader;
 // wolv-weave-b: por que el lector pierde el paso (el log lo dice en la linea [weave]): paquete que corta el paso
@@ -214,6 +218,20 @@ bool ApplyRegisterIndirect(CommandProcessor& cp, const uint32_t* p, uint32_t dwo
 	return ok && !g_cp_lenient_failed;
 }
 
+// (18/12 d) El lector lee `bytes` de memoria del juego en `vaddr` (los argumentos de un draw indirecto) dentro de una
+// lectura vigilada, como la lista de ApplyRegisterIndirect. False: no se puede ahora.
+bool ReaderReadGuest(uint64_t vaddr, void* out, uint64_t bytes) {
+	if (vaddr == 0 || bytes == 0) return false;
+	const auto& pages = g_renderer->GetPageManager();
+	uint64_t    stamp = 0;
+	if (!pages.BeginWatchedRead(vaddr, bytes, &stamp)) return false;
+	if (const uint8_t* backing = Libs::LibKernel::Memory::TryGetBackingPointer(vaddr, bytes); backing != nullptr)
+		std::memcpy(out, backing, bytes);
+	else if (!Libs::LibKernel::Memory::TryReadBacking(vaddr, out, bytes))
+		return false;
+	return pages.EndWatchedRead(vaddr, bytes, stamp);
+}
+
 // Los dwords del envio: la copia de KYTY_COPY_SUBMISSIONS tal cual, o los del juego copiados por la vista de respaldo
 // dentro de una lectura vigilada (null: no se pueden leer ahora).
 std::shared_ptr<const std::vector<uint32_t>> ReadCommands(const Weave::Feed& feed) {
@@ -320,6 +338,12 @@ bool ReadSubmission(CommandProcessor& cp, const Weave::Feed& feed) {
 				cp.GetShCtx().SetCsWaveSize(Pm4::ComputeWaveSize(p[0] == 0xc0021600u ? p[3] : p[2]));
 				return true;
 			}
+			// (18/12 d) Un draw indirecto: lo que deja en el estado (WeaveFollowDraw); si no, pierde el paso.
+			if (Weave::Cut::IndirectDraw(op)) {
+				if (!cp.WeaveFollowDraw(p, dwords)) return false;
+				g_reader.indirect_draws.fetch_add(1, std::memory_order_relaxed);
+				return true;
+			}
 			if (op == Weave::Cut::OpSetContextRegIndirect || op == Weave::Cut::OpSetShRegIndirect ||
 			    op == Weave::Cut::OpSetUconfigRegIndirect) {
 				if (ApplyRegisterIndirect(cp, p, dwords)) {
@@ -332,16 +356,29 @@ bool ReadSubmission(CommandProcessor& cp, const Weave::Feed& feed) {
 		}
 		bool Draw(uint32_t at) {
 			g_reader.draws.fetch_add(1, std::memory_order_relaxed);
-			if (parcel != nullptr) return true;
-			parcel = Weave::BeginParcel();
-			if (parcel == nullptr) return false; // (parado o en pausa)
-			auto state = std::make_shared<CommandProcessorState>();
-			cp.SaveStateTo(*state);
-			parcel->sequence = feed.sequence;
-			parcel->guest    = feed.commands;
-			parcel->first    = feed.commands + at;
-			parcel->commands = copy;
-			parcel->cp_state = std::move(state);
+			const bool fresh = parcel == nullptr;
+			if (fresh) {
+				parcel = Weave::BeginParcel();
+				if (parcel == nullptr) return false; // (parado o en pausa)
+				// (el estado de ANTES del primer draw: el que el hilo GPU compara al abrir)
+				auto state = std::make_shared<CommandProcessorState>();
+				cp.SaveStateTo(*state);
+				parcel->sequence = feed.sequence;
+				parcel->guest    = feed.commands;
+				parcel->first    = feed.commands + at;
+				parcel->commands = copy;
+				parcel->cp_state = std::move(state);
+			}
+			// (18/12 d) lo que el draw deja en el estado: las instancias pendientes de un DRAW_INDIRECT que el hilo GPU
+			// toma aqui (NumInstances). Si no se pueden leer, el lector pierde el paso.
+			if (!cp.WeaveFollowDraw(copy->data() + at, Walk::Length((*copy)[at]))) {
+				cut_op = static_cast<int>(Walk::Opcode((*copy)[at]));
+				if (fresh) { // (sin draws: Run no la cierra)
+					Weave::AbandonParcel(*parcel);
+					parcel = nullptr;
+				}
+				return false;
+			}
 			return true;
 		}
 		void Close(uint32_t at, uint32_t draws) {
@@ -415,6 +452,49 @@ void ReaderBody() {
 // ------------------------------------------------------------------------------------------------------------------
 // El empalme (2h), hilo GPU.
 // ------------------------------------------------------------------------------------------------------------------
+
+// (18/12 d) worker-sin-terminar: por cuartos de la parcela hechos, tiempo desde que el worker la tomo y draws.
+struct Unfinished {
+	uint64_t quarter[4] = {}, taken_us = 0, draws = 0, count = 0;
+};
+Unfinished g_unfinished;
+
+// (18/12 d) registros:m_sh_ctx: que campos del estado SH difieren (hilo GPU `gpu` frente al lector `reader`), con el
+// registro PM4 de cada SGPR de usuario (SPI_SHADER_USER_DATA_*_n / COMPUTE_USER_DATA_n). Solo el hilo GPU.
+std::map<std::string, uint64_t> g_sh_diff;
+void NoteShDifference(const HW::Shader& gpu, const HW::Shader& reader) {
+	const auto sgprs = [](const char* stage, uint32_t base, const HW::UserSgprInfo& a, const HW::UserSgprInfo& b) {
+		if (a == b) return;
+		char name[64];
+		if (a.count != b.count) {
+			std::snprintf(name, sizeof(name), "%s.count(%u/%u)", stage, a.count, b.count);
+			g_sh_diff[name]++;
+		}
+		for (int i = 0; i < HW::UserSgprInfo::SGPRS_MAX; i++) {
+			if (a.value[i] != b.value[i]) {
+				std::snprintf(name, sizeof(name), "%s[%d](0x%03X)", stage, i, base + static_cast<uint32_t>(i));
+				g_sh_diff[name]++;
+			} else if (a.type[i] != b.type[i]) {
+				std::snprintf(name, sizeof(name), "%s.tipo[%d]", stage, i);
+				g_sh_diff[name]++;
+			}
+		}
+	};
+	const auto& gv = gpu.GetVs();
+	const auto& rv = reader.GetVs();
+	if (!(gv.es_regs == rv.es_regs)) g_sh_diff["es_regs"]++;
+	if (!(gv.ls_regs == rv.ls_regs)) g_sh_diff["ls_regs"]++;
+	if (!(gv.hs_regs == rv.hs_regs)) g_sh_diff["hs_regs"]++;
+	if (!(gv.gs_regs == rv.gs_regs)) g_sh_diff["gs_regs"]++;
+	if (!(gpu.GetPs().ps_regs == reader.GetPs().ps_regs)) g_sh_diff["ps_regs"]++;
+	const auto& gc = gpu.GetCs().cs_regs;
+	const auto& rc = reader.GetCs().cs_regs;
+	if (!(gc == rc)) g_sh_diff[gc.wave_size != rc.wave_size ? "cs_regs.wave_size" : "cs_regs"]++;
+	sgprs("hs_sgpr", Pm4::SPI_SHADER_USER_DATA_HS_0, gv.hs_user_sgpr, rv.hs_user_sgpr);
+	sgprs("gs_sgpr", Pm4::SPI_SHADER_USER_DATA_GS_0, gv.gs_user_sgpr, rv.gs_user_sgpr);
+	sgprs("ps_sgpr", Pm4::SPI_SHADER_USER_DATA_PS_0, gpu.GetPs().ps_user_sgpr, reader.GetPs().ps_user_sgpr);
+	sgprs("cs_sgpr", Pm4::COMPUTE_USER_DATA_0, gpu.GetCs().cs_user_sgpr, reader.GetCs().cs_user_sgpr);
+}
 
 void Reject(Weave::Parcel& parcel, const char* what, const char* detail = nullptr) {
 	g_stats.distrusted++;
@@ -543,7 +623,23 @@ void OpenBody(CommandProcessor& cp, Weave::Parcel& parcel, const uint32_t* packe
 	if (state == Weave::Parcel::Cut) return Reject(parcel, "sin-worker");
 	// (18/12 b) El hilo GPU no espera nunca al worker (antes hasta 4 ms por parcela): si no la tiene terminada al llegar,
 	// la hace el mismo como sin el weave ("worker-sin-terminar"). Asi el weave no puede costar mas que sus comprobaciones.
-	if (state == Weave::Parcel::Taken) return Reject(parcel, "worker-sin-terminar");
+	if (state == Weave::Parcel::Taken) {
+		// (18/12 d) cuanto llevaba el worker (dwords de la parcela), desde cuando, y cuantos draws tiene.
+		const auto total = static_cast<uint64_t>(parcel.end - parcel.first);
+		const auto at    = parcel.progress.load(std::memory_order_relaxed);
+		const auto from  = static_cast<uint64_t>(parcel.first - parcel.guest);
+		const uint64_t done = at > from ? at - from : 0;
+		const uint32_t q    = total == 0 ? 0u : static_cast<uint32_t>(std::min<uint64_t>(3u, done * 4u / total));
+		g_unfinished.quarter[q]++;
+		const int64_t taken = parcel.taken_ns.load(std::memory_order_relaxed);
+		if (taken != 0)
+			g_unfinished.taken_us += static_cast<uint64_t>(
+			    std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::nanoseconds>(
+			                             std::chrono::steady_clock::now().time_since_epoch()).count() - taken) / 1000);
+		g_unfinished.draws += parcel.draws;
+		g_unfinished.count++;
+		return Reject(parcel, "worker-sin-terminar");
+	}
 	if (state != Weave::Parcel::Done) return Reject(parcel, "worker-tarde");
 	auto& result = *parcel.result;
 	if (result.spoiled || result.lost || result.chunks == nullptr || result.chunks->failed)
@@ -559,6 +655,7 @@ void OpenBody(CommandProcessor& cp, Weave::Parcel& parcel, const uint32_t* packe
 	if (std::memcmp(parcel.commands->data() + offset, packet, bytes) != 0) return Reject(parcel, "comandos-cambiados");
 	// 2. Los mismos registros y estado de draw (SameDrawState y los registros).
 	if (const char* member = cp.WeaveDrawDifference(*parcel.cp_state); member != nullptr) {
+		if (std::strcmp(member, "m_sh_ctx") == 0) NoteShDifference(cp.GetShCtx(), parcel.cp_state->m_sh_ctx);
 		g_out_of_step.store(true, std::memory_order_release);
 		Weave::WakeReader();
 		return Reject(parcel, "registros", member);
@@ -692,9 +789,30 @@ void Report() {
 		for (int op = 0; op < 256; op++) add("paquete", op, g_lost_cut[op].exchange(0, std::memory_order_relaxed));
 		for (int op = 0; op < 256; op++) add("registro", op, g_lost_reg[op].exchange(0, std::memory_order_relaxed));
 		add("largo-o-sin-hueco", -1, g_lost_long.exchange(0, std::memory_order_relaxed));
-		std::printf("[weave] lector pierde el paso en: %s (registros indirectos 0x9F/0x63/0x64 seguidos: %llu)\n",
+		std::printf("[weave] lector pierde el paso en: %s (registros indirectos 0x9F/0x63/0x64 seguidos: %llu; draws "
+		            "indirectos 0x24/0x25/0x2C/0x38 seguidos: %llu)\n",
 		            lost.empty() ? "-" : lost.c_str(),
-		            static_cast<unsigned long long>(g_reader.indirect_followed.exchange(0, std::memory_order_relaxed)));
+		            static_cast<unsigned long long>(g_reader.indirect_followed.exchange(0, std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(g_reader.indirect_draws.exchange(0, std::memory_order_relaxed)));
+		// (18/12 d) Que registros SH difieren al abrir (registros:m_sh_ctx), los 5 mas frecuentes, con el registro PM4.
+		std::vector<std::pair<uint64_t, std::string>> sh;
+		for (auto& [name, n]: g_sh_diff) sh.emplace_back(n, name);
+		g_sh_diff.clear();
+		std::sort(sh.rbegin(), sh.rend());
+		std::string sh_list;
+		for (size_t i = 0; i < sh.size() && i < 5; i++)
+			sh_list += (i == 0 ? "" : ", ") + sh[i].second + " " + std::to_string(sh[i].first);
+		std::printf("[weave] registros:m_sh_ctx que difieren (hilo GPU frente al lector): %s\n",
+		            sh_list.empty() ? "-" : sh_list.c_str());
+		const auto& u = g_unfinished;
+		std::printf("[weave] worker-sin-terminar %llu: hecho <25 %% %llu, 25-50 %% %llu, 50-75 %% %llu, >=75 %% %llu; "
+		            "tomada por el worker hace %.0f us de media; %.1f draws por parcela\n",
+		            static_cast<unsigned long long>(u.count), static_cast<unsigned long long>(u.quarter[0]),
+		            static_cast<unsigned long long>(u.quarter[1]), static_cast<unsigned long long>(u.quarter[2]),
+		            static_cast<unsigned long long>(u.quarter[3]),
+		            u.count != 0 ? static_cast<double>(u.taken_us) / static_cast<double>(u.count) : 0.0,
+		            u.count != 0 ? static_cast<double>(u.draws) / static_cast<double>(u.count) : 0.0);
+		g_unfinished = {};
 	}
 	{
 		// wolv-weave-b (17/12): donde falla la primera vuelta del worker, las texturas de escritura, las subidas y los
@@ -936,6 +1054,93 @@ void Shutdown() {
 } // namespace Libs::Graphics::WeaveTurn
 
 namespace Libs::Graphics {
+
+// wolv-weave-b (18/12 d): ver commandProcessor.h. El lector, en su procesador: lo mismo que CpOpDrawIndirect /
+// CpOpDrawIndirectMulti y DrawIndirect / DrawIndirectMulti (graphicsRun.cpp) dejan en el estado, sin dibujar. Lo que
+// alli seria EXIT aqui es false. Los argumentos se leen ahora (el lector va por delante): si el juego o la GPU los
+// cambian antes de que el hilo GPU llegue, el empalme ve registros distintos y rechaza (como con la lista de 0x63).
+bool CommandProcessor::WeaveFollowDraw(const uint32_t* packet, uint32_t dwords) {
+	const uint32_t  header = packet[0];
+	const uint32_t* buffer = packet + 1;
+	if ((header & 1u) != 0) return false; // (con predicado: no se sabe si el hilo GPU lo ejecuta)
+	static const bool gpu_indirect = [] {
+		const char* value = std::getenv("KYTY_GPU_INDIRECT_DRAWS");
+		return value == nullptr || value[0] != '0';
+	}();
+	const auto index_size_ok = [&] { return m_index_type_and_size <= 2u; };
+	// Un draw directo (NumInstances, DrawIndex y DrawIndexAuto): las instancias pendientes de un DRAW_INDIRECT.
+	const uint32_t op = (header >> 8u) & 0xffu;
+	if (op == Pm4::IT_DRAW_INDEX_2 || op == Pm4::IT_DISPATCH_DRAW_PREAMBLE || op == Pm4::IT_DRAW_INDEX_OFFSET_2 ||
+	    op == Pm4::IT_DRAW_INDEX_AUTO) {
+		if (m_num_instances_args == 0) return true;
+		bool takes = op == Pm4::IT_DRAW_INDEX_2 || op == Pm4::IT_DRAW_INDEX_OFFSET_2;
+		if (op == Pm4::IT_DISPATCH_DRAW_PREAMBLE) takes = header == 0xc0073a00u && dwords == 9 && buffer[6] == 0;
+		if (op == Pm4::IT_DRAW_INDEX_AUTO) takes = !gpu_indirect;
+		if (!takes) return true;
+		uint32_t instances = 0;
+		if (!WeaveTurn::ReaderReadGuest(m_num_instances_args + sizeof(uint32_t), &instances, sizeof(instances)))
+			return false;
+		m_num_instances      = instances;
+		m_num_instances_args = 0;
+		return true;
+	}
+	if (header == 0xc0032400u || header == 0xc0032500u) { // DRAW_INDIRECT / DRAW_INDEX_INDIRECT
+		if (dwords != 5) return false;
+		const bool indexed = header == 0xc0032500u;
+		if ((buffer[3] & ~0x20u) != 2u || m_draw_indirect_args_base_addr == 0) return false;
+		const uint64_t args_addr = m_draw_indirect_args_base_addr + buffer[0];
+		if (!indexed && gpu_indirect) {
+			m_start_instance_register = buffer[2] & 0xffffu;
+			m_num_instances_args      = args_addr;
+			return true;
+		}
+		if (indexed && !index_size_ok()) return false;
+		uint32_t args[5] = {};
+		if (!WeaveTurn::ReaderReadGuest(args_addr, args, indexed ? 20u : 16u)) return false;
+		m_start_instance_register = buffer[2] & 0xffffu;
+		m_num_instances           = args[1];
+		m_num_instances_args      = 0;
+		if (!indexed) WriteIndirectStartInstance(args[3]);
+		return true;
+	}
+	if (header == 0xc0082c00u || header == 0xc0083800u) { // DRAW_INDIRECT_MULTI / DRAW_INDEX_INDIRECT_MULTI
+		if (dwords != 10) return false;
+		const bool indexed = header == 0xc0083800u;
+		if ((buffer[3] & (1u << 27u)) != 0) return false; // (User-VGPR: EXIT alli)
+		const uint32_t draw_index_register = (buffer[3] & 0x80000000u) != 0 ? buffer[3] & 0xffffu : Pm4::SH_NOP;
+		const bool     count_indirect      = ((buffer[3] >> 30u) & 0x1u) != 0;
+		const uint32_t max_count           = buffer[4];
+		const uint64_t count_addr = count_indirect ? (buffer[5] | (static_cast<uint64_t>(buffer[6]) << 32u)) : 0;
+		const uint32_t stride     = buffer[7];
+		if ((buffer[8] & ~0x20u) != 2u || m_draw_indirect_args_base_addr == 0) return false;
+		uint32_t draw_count = max_count;
+		if (count_indirect) {
+			if (count_addr == 0 || !WeaveTurn::ReaderReadGuest(count_addr, &draw_count, sizeof(draw_count))) return false;
+			if (draw_count > max_count) draw_count = max_count;
+		}
+		m_start_instance_register = buffer[2] & 0xffffu;
+		if (draw_count == 0) return true;
+		if (stride < (indexed ? 20u : 16u)) return false;
+		if (indexed && !index_size_ok()) return false;
+		if (draw_index_register != Pm4::SH_NOP &&
+		    (draw_index_register >= Pm4::SH_NUM || g_hw_sh_indirect_func[draw_index_register] == nullptr))
+			return false;
+		// Cada draw escribe lo mismo en los mismos sitios: lo que queda es lo del ultimo.
+		const uint32_t i = draw_count - 1u;
+		uint32_t       args[5] = {};
+		const uint64_t args_addr = m_draw_indirect_args_base_addr + buffer[0] + static_cast<uint64_t>(i) * stride;
+		if (!WeaveTurn::ReaderReadGuest(args_addr, args, indexed ? 20u : 16u)) return false;
+		if (draw_index_register != Pm4::SH_NOP) {
+			SetUserDataMarker(HW::UserSgprType::Unknown);
+			g_hw_sh_indirect_func[draw_index_register](*this, draw_index_register, i);
+		}
+		m_num_instances      = args[1];
+		m_num_instances_args = 0;
+		if (!indexed) WriteIndirectStartInstance(args[3]);
+		return true;
+	}
+	return false;
+}
 
 // wolv-weave-b (18/12): ver commandProcessor.h. Un worker (su Recorder es el Current() de su hilo).
 void CommandProcessor::WeaveFlushBarrier() {

@@ -18,9 +18,19 @@ inline constexpr uint32_t OpClearState = 0x12, OpContextControl = 0x28, OpIndire
                           OpIndirectBuffer = 0x3F, OpSetShRegIndirect = Walk::OpSetShRegIndirect,
                           OpSetUconfigRegIndirect = Walk::OpSetUconfigRegIndirect,
                           OpSetContextRegIndirect = Walk::OpSetContextRegIndirect;
+// (18/12 d) Los draws indirectos: el hilo GPU deja en el estado el registro de START_INST, las instancias y los SGPR de
+// usuario del indice de draw y de la instancia inicial (leidos de los argumentos en memoria). El lector los sigue
+// (StateOnly); si no puede (predicado, memoria ilegible), pierde el paso. Antes el lector no los seguia y el siguiente
+// empalme veia "registros:m_sh_ctx".
+inline constexpr uint32_t OpDrawIndirect = 0x24, OpDrawIndexIndirect = 0x25, OpDrawIndirectMulti = 0x2C,
+                          OpDrawIndexIndirectMulti = 0x38;
+[[nodiscard]] constexpr bool IndirectDraw(uint32_t opcode) noexcept {
+	return opcode == OpDrawIndirect || opcode == OpDrawIndexIndirect || opcode == OpDrawIndirectMulti ||
+	       opcode == OpDrawIndexIndirectMulti;
+}
 [[nodiscard]] constexpr bool LosesStep(uint32_t opcode) noexcept {
 	return opcode == OpIndirectBuffer || opcode == OpIndirectBufferConst || opcode == OpContextControl || opcode == OpSetShRegIndirect || opcode == OpSetUconfigRegIndirect ||
-	       opcode == OpSetContextRegIndirect;
+	       opcode == OpSetContextRegIndirect || IndirectDraw(opcode);
 }
 
 // (18/12) Un dispatch (0x15 directo, 0x16 indirecto) cambia el tamano de ola del CS (m_sh_ctx, SetCsWaveSize): el

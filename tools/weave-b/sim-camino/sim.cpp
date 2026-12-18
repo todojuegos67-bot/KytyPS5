@@ -46,6 +46,12 @@
 // 12 el hilo GPU graba tambien la barrera dentro del tramo (doble); 13 el worker no graba la barrera; 14 el worker la
 // graba al final del tramo (fuera de su sitio); 15 el lector no sigue el tamano de ola del dispatch (solo rechazos
 // "registros", 0 diferencias); 16 SET_BASE no lo aplica el worker (el control de registros no lo ve: diferencias).
+// (18/12 d) DRAW_INDIRECT(_MULTI) (0x24/0x2C): el hilo GPU deja en el estado lo que lee de los argumentos en memoria
+// del juego (la instancia inicial en un SGPR: RegInst) o las instancias pendientes (RegPend) que el siguiente draw
+// directo toma (NumInstances). El lector lo sigue (WeaveFollowDraw) leyendo la misma memoria por delante; el empalme lo
+// comprueba (registros). 21 el lector no sigue el draw indirecto (lo de antes: solo mas rechazos "registros", control);
+// 22 el empalme no compara RegInst (diferencias); 23 el lector toma las instancias pendientes ANTES de guardar el
+// estado de la parcela (solo rechazos, control); 24 el worker no rechaza un draw con instancias pendientes (diferencias).
 #include "local/weave-cut.h"
 #include "local/weave-parcel.h"
 #include "local/weave-walk.h"
@@ -140,6 +146,21 @@ static constexpr uint32_t OpSetSh = 0x76, OpNop = 0x10, OpDrawAuto = 0x2D, OpCle
                           OpIb = 0x3F, OpSetBase = 0x11, OpEvent = 0x46;
 // (18/12) El tamano de ola del CS y la base indirecta: dos registros del modelo.
 static constexpr uint32_t RegWave = Regs - 1, RegBase = Regs - 2;
+// (18/12 d) Lo que deja un draw indirecto: la instancia inicial (SGPR) y las instancias pendientes (pagina + 1).
+static constexpr uint32_t RegInst = Regs - 3, RegPend = Regs - 4, OpDrawInd = 0x24, OpDrawIndMulti = 0x2C;
+static uint32_t ArgsOf(uint32_t page) { return static_cast<uint32_t>(g_pages[page % Pages].load(std::memory_order_acquire)) & 0xffffu; }
+// El hilo GPU (CpOpDrawIndirect/Multi) y el lector (WeaveFollowDraw): el mismo efecto en el estado.
+static void IndirectDrawState(CP& cp, const uint32_t* p) {
+	if (((p[0] >> 8u) & 0xffu) == OpDrawIndMulti) cp.regs[RegInst] = ArgsOf(p[1]) ^ p[2]; // (indice de draw y start)
+	else cp.regs[RegPend] = p[1] % Pages + 1;
+}
+// Un draw directo con instancias pendientes (NumInstances): las toma.
+static void TakePending(CP& cp) {
+	if (cp.regs[RegPend] == 0) return;
+	cp.regs[RegInst] = ArgsOf(cp.regs[RegPend] - 1);
+	cp.regs[RegPend] = 0;
+}
+static std::atomic<uint64_t> g_indraw_followed {0}, g_indraw_gpu {0}, g_pending_taken {0};
 static constexpr uint32_t WaveOf(uint32_t mode) { return ((mode >> 15u) & 1u) != 0 ? 32u : 64u; }
 // El flujo grabado: un draw (su hash) o una barrera (FlushTag | tipo | posicion del paquete en el envio).
 static constexpr uint64_t FlushTag = 1ull << 63u;
@@ -389,6 +410,11 @@ static void Make(uint32_t worker, Weave::Parcel& parcel) {
 			static const bool slow = std::getenv("LENTO") != nullptr;
 			if (slow && (p[1] % 997) == 0) std::this_thread::sleep_for(std::chrono::milliseconds(80));
 			try {
+#if BUGX != 24
+				if (cp.regs[RegPend] != 0) Weave::Refuse("instancias-indirectas"); // (NumInstances: KeepsOut)
+#else
+				TakePending(cp);
+#endif
 				r.hashes.push_back(Translate(cp, p, Mode::Worker, &r.reads, &r.uses));
 				r.stream.push_back(r.hashes.back());
 				r.stream_pos.push_back(static_cast<uint32_t>(p - copy));
@@ -526,6 +552,14 @@ static void ReaderBody() {
 #endif
 					return p[1] == 0xffffffffu || p[1] == 0xfffffffeu; // (otro: un registro que solo ve el hilo GPU)
 				}
+				if ((op == OpDrawInd || op == OpDrawIndMulti) && dwords == 3) { // (18/12 d)
+#if BUGX == 21
+					return false;
+#endif
+					IndirectDrawState(cp, p);
+					g_indraw_followed++;
+					return true;
+				}
 				if (op == OpCxInd || op == OpShInd) {
 #if BUGX == 8
 					g_ind_lost++;
@@ -546,11 +580,18 @@ static void ReaderBody() {
 				return false;
 			}
 			bool Draw(uint32_t at) {
-				if (parcel != nullptr) return true;
+#if BUGX == 23
+				TakePending(cp);
+#endif
+				if (parcel != nullptr) {
+					TakePending(cp);
+					return true;
+				}
 				parcel = Weave::BeginParcel();
 				if (parcel == nullptr) return false;
 				auto state = std::make_shared<Libs::Graphics::CommandProcessorState>();
 				state->cp  = cp;
+				TakePending(cp); // (18/12 d) despues de guardar: el hilo GPU compara el estado de ANTES del draw
 				parcel->sequence = feed.sequence;
 				parcel->guest    = feed.commands;
 				parcel->first    = feed.commands + at;
@@ -599,6 +640,10 @@ static void Producer(uint64_t submissions, uint32_t seed) {
 				cmds->push_back(H(OpDispatch, 1)); // (arranque solo con computo: ningun draw)
 				cmds->push_back(0xffffffffu);
 				cmds->push_back(rnd(64));
+			} else if (k < 70 && rnd(10) == 0) { // (18/12 d) draw indirecto (a veces con predicado: pierde el paso)
+				cmds->push_back(H(rnd(2) ? OpDrawInd : OpDrawIndMulti, 1) | (rnd(20) == 0 ? 1u : 0u));
+				cmds->push_back(rnd(Pages));
+				cmds->push_back(rnd(4));
 			} else if (k < 70) {
 				cmds->push_back(H(OpDrawAuto, 1));
 				cmds->push_back(rnd(1000));
@@ -915,7 +960,13 @@ int main(int argc, char** argv) {
 						if (std::memcmp(parcel.commands->data() + offset, packet, bytes) != 0) return reject(g_s.reject_cmds);
 #endif
 #if BUGX != 2
+#if BUGX == 22
+						CP seen = parcel.cp_state->cp;
+						seen.regs[RegInst] = gpu.regs[RegInst];
+						if (!(seen == gpu)) {
+#else
 						if (!(parcel.cp_state->cp == gpu)) {
+#endif
 							g_out_of_step.store(true);
 							Weave::WakeReader();
 							return reject(g_s.reject_regs);
@@ -995,6 +1046,7 @@ int main(int argc, char** argv) {
 							} else {
 								if (pk.kind == Weave::Walk::Kind::Marker) ApplyMarker(ref, pk.marker);
 								if (pk.kind == Weave::Walk::Kind::Draw) {
+									TakePending(ref);
 									const uint32_t h = Translate(ref, q, Mode::Peek, nullptr, nullptr);
 									ref_stream.push_back(h);
 									if (i >= r.hashes.size() || r.hashes[i] != h) g_s.diffs++;
@@ -1030,6 +1082,10 @@ int main(int argc, char** argv) {
 			}
 			if (op == OpDrawAuto) {
 				g_s.draws++;
+				if ((header & 1u) == 0) {
+					if (gpu.regs[RegPend] != 0) g_pending_taken++;
+					TakePending(gpu); // (NumInstances; dentro del tramo el worker ya lo rechazo antes)
+				}
 				if (in_splice && (header & 1u) == 0) {
 					spliced.seen++;
 					g_s.spliced_draws++;
@@ -1079,6 +1135,15 @@ int main(int argc, char** argv) {
 				if (rng() % 8 == 0) { const Weave::Hold hold; }
 			} else if (op == OpIb) {
 				gpu.regs[p[1] % Regs] = p[2];
+			} else if ((op == OpDrawInd || op == OpDrawIndMulti) && (header & 1u) == 0) { // (18/12 d)
+				g_s.draws++;
+				g_indraw_gpu++;
+				IndirectDrawState(gpu, p);
+				g_out_pos.push_back(pos);
+			} else if (op == OpDrawInd || op == OpDrawIndMulti) {
+				g_s.draws++;
+				if (rng() % 2 == 0) IndirectDrawState(gpu, p); // (con predicado: a veces se ejecuta)
+				g_out_pos.push_back(pos);
 			} else if ((op == OpCxInd || op == OpShInd) && (header & 1u) == 0) {
 				GpuIndirect(gpu, p);
 				if (!g_write_tables) {
@@ -1110,7 +1175,7 @@ int main(int argc, char** argv) {
 				if (hd == 0x80000000u) { at++; continue; }
 				const uint32_t len = ((hd >> 16u) & 0x3fffu) + 2u;
 				const uint32_t o = (hd >> 8u) & 0xffu;
-				if ((hd >> 30u) == 3u && (o == OpDrawAuto || o == OpEvent || o == 0x58u || (o == OpNop && ((hd >> 2u) & 0x3fu) == 0x14u)))
+				if ((hd >> 30u) == 3u && (o == OpDrawAuto || o == OpDrawInd || o == OpDrawIndMulti || o == OpEvent || o == 0x58u || (o == OpNop && ((hd >> 2u) & 0x3fu) == 0x14u)))
 					expected.push_back(at);
 				at += len;
 			}
@@ -1146,12 +1211,17 @@ int main(int argc, char** argv) {
 	std::printf("subida como deuda: apuntadas %llu, pagadas %llu; contenido de buferes comprobado %llu, distinto %llu\n",
 	            (unsigned long long)g_debts_noted.load(), (unsigned long long)g_debts_paid.load(),
 	            (unsigned long long)g_content_checked.load(), (unsigned long long)g_content_diffs.load());
+	std::printf("draws indirectos (18/12 d): del hilo GPU %llu, seguidos por el lector %llu; instancias pendientes tomadas "
+	            "%llu\n",
+	            (unsigned long long)g_indraw_gpu.load(), (unsigned long long)g_indraw_followed.load(),
+	            (unsigned long long)g_pending_taken.load());
 	std::printf("DIFERENCIAS %llu, DESCUADRES %llu\n", (unsigned long long)g_s.diffs, (unsigned long long)g_s.miscounts);
 	std::printf("registros indirectos 0x9F/0x63: seguidos por el lector %llu, pierde el paso %llu; estado comprobado "
 	            "frente al hilo GPU %llu, distinto %llu\n",
 	            (unsigned long long)g_ind_followed.load(), (unsigned long long)g_ind_lost.load(),
 	            (unsigned long long)g_ind_checked.load(), (unsigned long long)g_ind_state_diff.load());
 	const bool ok = g_s.diffs == 0 && g_s.miscounts == 0 && g_s.accepted > 0 && g_ind_state_diff == 0 &&
+	                g_indraw_followed > 0 && g_pending_taken > 0 &&
 	                g_s.stream_diffs == 0 && g_s.flushes_spliced > 0 && g_content_diffs == 0 && g_debts_paid > 0 &&
 	                (g_write_tables || (g_ind_lost == 0 && g_ind_checked > 0));
 	std::printf("%s\n", ok ? "OK" : "FALLO");

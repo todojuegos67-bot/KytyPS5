@@ -790,3 +790,22 @@ echo KYTY_WEAVE borrada: "%KYTY_WEAVE%"
 endlocal
 pause
 ```
+
+## (18/12 d) registros:m_sh_ctx = draws indirectos que el lector no seguia
+Dato (b66afca22): 40/455 aceptadas, 1219 draws/5 s; registros:m_sh_ctx 55 %, worker-sin-terminar 38 %.
+- CAUSA (codigo): DRAW_INDIRECT 0x24/0x25 y DRAW_INDIRECT_MULTI 0x2C / DRAW_INDEX_INDIRECT_MULTI 0x38 (el "0x2C" de los
+  tramos es este draw, no un EVENT_WRITE) cambian el estado en el hilo GPU: m_start_instance_register, m_num_instances(_args)
+  y SGPR de usuario (indice de draw y WriteIndirectStartInstance, con argumentos de memoria). El lector los cortaba sin
+  aplicarlos -> la siguiente parcela abria con m_sh_ctx distinto. Ademas DrawIndex/DrawIndexAuto toman las instancias
+  pendientes (NumInstances).
+- ARREGLO: CommandProcessor::WeaveFollowDraw (weaveTurn.cpp) en el lector: mismo efecto en el estado, leyendo los
+  argumentos con lectura vigilada; predicado o ilegible -> pierde el paso (LosesStep incluye los draws indirectos). En
+  Draw, despues de guardar el estado de la parcela. El empalme sigue comparando todo: un argumento cambiado = rechazo.
+- Lineas nuevas: "registros:m_sh_ctx que difieren" (top 5 con registro PM4), "worker-sin-terminar: hecho por cuartos,
+  us desde que se tomo, draws/parcela", draws indirectos seguidos.
+- Simulacion sim-camino (draws indirectos y pendientes modelados): 3x100k, ESCRIBE_TABLAS=2 3x100k, ESPERA_GPU=1 3x100k:
+  0 diferencias, 0 descuadres, 0 flujos distintos (una tanda normal FALLO solo por cobertura: 0 deudas pagadas).
+  Errores 21 (no seguir: 225 aceptadas frente a ~5100), 22 (no comparar: 298 dif.), 23 (orden: 3x rechazos), 24 (worker
+  sin rechazo: 41 dif.) cazados; 1,2,5,12,16,19 siguen cazados. TSan 0. syn4 0 / mingw base. apagado = identico.
+- Picos: los 21 [long-frame] son de carga (t<21 s, buf-create) y el de t=65,8 es el ultimo del log (cierre); los logs
+  sin weave tienen los mismos. 0x37 = WRITE_DATA: escribe memoria (y a veces registros de contexto): sigue cortando.

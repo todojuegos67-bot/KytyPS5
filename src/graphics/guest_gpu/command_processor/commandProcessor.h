@@ -98,6 +98,14 @@ public:
 	// EmitGlobalBarrier sin el mutex del renderizador ni las capas skip/sink, que el weave apaga). Solo la llama
 	// el WorkerFlush del weave (weaveTurn.cpp).
 	void WeaveFlushBarrier();
+	// wolv-weave-b (18/12 d): el lector del weave sigue un draw indirecto (DRAW_INDIRECT 0x24, DRAW_INDEX_INDIRECT 0x25,
+	// DRAW_INDIRECT_MULTI 0x2C, DRAW_INDEX_INDIRECT_MULTI 0x38) como lo deja el hilo GPU en el estado: el registro de
+	// START_INST, las instancias y los SGPR de usuario que escribe (indice de draw e instancia inicial, leidos de los
+	// argumentos en memoria). False: no puede (el lector pierde el paso). Lo comprueba el empalme (registros iguales).
+	// Y un draw directo: DRAW_INDEX_2, 0x3A sin instancias, DRAW_INDEX_OFFSET_2 y DRAW_INDEX_AUTO (sin
+	// KYTY_GPU_INDIRECT_DRAWS) toman las instancias que dejo un DRAW_INDIRECT (NumInstances: m_num_instances y
+	// m_num_instances_args cambian). Solo lo llama el lector (weaveTurn.cpp).
+	[[nodiscard]] bool WeaveFollowDraw(const uint32_t* packet, uint32_t dwords);
 	// ---- fin (2h)
 
 	void            BufferInit();
