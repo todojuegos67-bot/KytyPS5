@@ -857,3 +857,46 @@ Dato (b66afca22): 40/455 aceptadas, 1219 draws/5 s; registros:m_sh_ctx 55 %, wor
 - Simulacion sim-pase (weave-pass.h real): 3x200k + 3x100k: 0 diferencias sin extra, extras contados exactos, 0 draws con
   otro pase; errores 1-5 cazados; TSan (g++) OK. sim-camino ESPERA_GPU=1 100k OK, TSan 0 avisos. syn4 Linux 0 / mingw
   base. apagado = identico (bloques 18-12f).
+## wolv-weave-c (18/12 e): OPCION B (weave de dispatches). PARTE 1 HECHA: censo de dispatches
+Rama `wolv-weave-c` desde 8b7b943a2 (wolv-weave-b sigue aparte en /tmp/wt-weave-b). Pedido: lo primero, medir que fraccion
+de dispatches necesita SRT de GPU. No se ha tocado nada de lo que hace el hilo GPU: solo cuenta, y solo con el weave.
+- `src/local/weave-dispatch-census.h` (nuevo, sin dependencias del emulador): `Weave::DispatchCensus::Scope` alrededor de
+  CommandProcessor::DispatchDirect/DispatchIndirect (graphicsRun.cpp; `Scope(Weave::Active(), indirecto, cola de
+  computo)`; el indirecto que llama al directo cuenta una vez). Una clase por dispatch, por prioridad: `rt` (pipeline de
+  trazado o compute con BVH: RtCost::UsesBvh, tras la busqueda del pipeline en DispatchDirectRecord/DispatchIndirectRecord),
+  `srt-espera` (BeginDispatchDefer/EndDispatchDefer lo suspenden: lo que hoy lleva a WaitSrtDownload), `saltado` (no llego a
+  grabar), `srt-gpu` (sonda 1 de cada 8 dispatches: en ReadShaderGuestMemory(Raw)Impl, antes de la cache de paginas,
+  IsGpuBufferPending de cada lectura = bytes escritos por la GPU o bajando: un worker no los puede leer limpios),
+  `indirecto`, `limpio`. ms del hilo GPU por clase y la espera al SRT (el bloque de WaitSrtDownload, solo con el weave).
+- Linea nueva cada 5 s (con el informe [weave]):
+  `[weave] dispatches cola grafica: N/f: rt ..., srt-espera ..., srt-gpu ..., indirecto ..., limpio ..., saltado ... (cada
+  uno /f, % y ms/f) | necesita SRT de GPU X % (espera + leidos de la GPU, muestra M), sin SRT de GPU Y %` y
+  `[weave] dispatches colas de computo: ... | lecturas SRT (muestra) ..., de la GPU % | espera SRT ms/f (esperas, ms cada una)`.
+  Y = la fraccion que un worker podria preparar sin esperar (de lo que no es rt ni saltado).
+- Coste: sin el weave, nada (Scope con Active() falso no toca nada; apagado = identico). Con el weave: dos lecturas de
+  reloj por dispatch y, en 1 de cada 8, IsGpuBufferPending por lectura del SRT (busquedas de intervalos).
+- Limite de la sonda: un dispatch cuyo programa se reutiliza sin releer el SRT (delta de dispatch) no hace lecturas y
+  cuenta como limpio/indirecto; la clase srt-espera es exacta.
+- Simulacion `tools/weave-c/sim-censo/run.sh` (cabecera REAL; cola grafica y de computo a la vez, informe sacando
+  contadores a la vez, tramos con el weave apagado, indirecto->directo, draws leyendo SRT fuera del censo): 3 x 1,71 M
+  dispatches, 0 DIFERENCIAS con el modelo. Errores metidos 1 (lecturas fuera de la muestra), 2 (sin rt), 3 (sin
+  suspension), 4 (profundidad colgada): cazados. TSan: 0 avisos.
+- syn4 (graphicsRun, weaveTurn, pipelineCache, renderCompute): Linux 0 errores; mingw (windows.h) solo pthread.h:236
+  (base). nm: ningun simbolo DispatchCensus sin definir. apagado-identico.sh: APAGADO = IDENTICO (apagado.py entiende las
+  puertas del censo; comprobado que quitar Weave::Active() del Scope o la puerta de renderCompute da FALLO).
+
+### PENDIENTE de la opcion B (en orden; cada paso con su simulacion, como (2a)-(2j))
+Lo que hace falta para que un worker prepare un dispatch (medido en el codigo, renderCompute.cpp DispatchDirect 1676 y
+DispatchDirectRecord 1982):
+1. Con la linea de arriba: si "sin SRT de GPU" es pequeño, el weave de dispatches no puede dar FPS y se para aqui.
+2. Programa de computo sin crear (GetComputeProgram -> como GetGraphicsProgramsNoCreate de 2d) y pipeline de computo sin
+   crear (GetComputePipeline -> como 2a). La sonda del SRT ya marca donde cortar: lectura no limpia = "necesita SRT de GPU".
+3. Buferes ESCRITOS: hoy ObtainBufferWritten corta siempre y la deuda de subida (18/12 c) se apoya en "ningun draw de la
+   parcela escribe buferes". Un dispatch escribe casi siempre: hace falta la escritura como deuda en orden (MarkGpuWritten
+   al empalmar) y rehacer CheckWrites/PayBufferDebts para lecturas despues de una escritura de la misma parcela.
+4. Barreras entre dispatches (NoteBarrierReasonDispatch, DispatchRunPost, PrepareDispatchRun/RunScan que mira paquetes
+   por delante): el worker graba la barrera en su sitio, como WeaveFlushBarrier. Barrier-skip ya va apagado con el weave.
+5. Lector: hoy corta en 0x15/0x16 (DISPATCH_DIRECT/INDIRECT) y aplica la ola (SetCsWaveSize); pasarlos a Walk::Kind
+   Dispatch solo para los no-rt, y en el empalme comparar m_sh_ctx.GetCs() entero.
+6. Dispatch con SRT de GPU dentro de la parcela: deuda en su sitio (el hilo GPU espera y lo hace, el resto sigue).
+7. RT/BVH (MIMG 0xE5, pipeline de trazado): siguen cortando siempre (no se tocan).

@@ -1,5 +1,6 @@
 #include "common/proConfig.h"
 #include "common/assert.h"
+#include "local/weave-dispatch-census.h" // wolv-weave-c: censo de dispatches (solo con el weave)
 #include <fmt/format.h>
 #include "common/common.h"
 #include "common/emulatorConfig.h"
@@ -2106,6 +2107,10 @@ void RenderExecutor::DispatchDirectRecord(uint64_t submit_id, CommandBuffer& buf
 	                     ? *static_cast<ComputePipeline*>(delta->pipeline)
 	                     : m_context.GetPipelineCache().GetComputePipeline(input_info, compute_program);
 	pipeline_phase_.reset();
+	if (Weave::DispatchCensus::t_state.depth != 0) [[unlikely]] { // wolv-weave-c: censo (solo con el weave)
+		Weave::DispatchCensus::NoteRan();
+		if (pipeline.ray_tracing || RtCost::UsesBvh(program.shader_hash)) Weave::DispatchCensus::NoteRt();
+	}
 	if (RtCost::Enabled()) {
 		if (pipeline.rt_cost_kind < 0) {
 			pipeline.rt_cost_kind = static_cast<int8_t>(pipeline.ray_tracing || RtCost::UsesBvh(program.shader_hash) ? 1 : 0);
@@ -3129,6 +3134,10 @@ void RenderExecutor::DispatchIndirectRecord(uint64_t submit_id, CommandBuffer& b
 	                     ? *static_cast<ComputePipeline*>(delta->pipeline)
 	                     : m_context.GetPipelineCache().GetComputePipeline(input_info, compute_program);
 	pipeline_phase_.reset();
+	if (Weave::DispatchCensus::t_state.depth != 0) [[unlikely]] { // wolv-weave-c: censo (solo con el weave)
+		Weave::DispatchCensus::NoteRan();
+		if (pipeline.ray_tracing || RtCost::UsesBvh(input_info.stage.program->shader_hash)) Weave::DispatchCensus::NoteRt();
+	}
 	if (delta != nullptr && delta->pipeline != static_cast<void*>(&pipeline)) {
 		std::fprintf(stderr, "[dispatch-delta-verify] %016llx: the base's pipeline is not the lookup's (indirect)\n",
 		             static_cast<unsigned long long>(input_info.stage.program->shader_hash));

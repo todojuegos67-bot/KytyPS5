@@ -3,6 +3,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/weaveProgramLookup.h"
 #include "graphics/host_gpu/renderer/pipeline/weavePipelineLookup.h"
+#include "local/weave-dispatch-census.h" // wolv-weave-c: censo de dispatches (solo con el weave)
 #include "graphics/host_gpu/renderer/pipeline/pipelineStats.h"
 #include "graphics/host_gpu/renderer/rtCost.h"
 #include "graphics/host_gpu/renderer/paintDraws.h"
@@ -1320,6 +1321,9 @@ bool ReadShaderGuestMemoryRawImpl(void* userdata, uint64_t address, std::span<ui
 	if (values.empty()) {
 		return false;
 	}
+	if (Weave::DispatchCensus::Probing()) [[unlikely]] { // wolv-weave-c: la sonda (1 de cada 8 dispatches, con el weave)
+		Weave::DispatchCensus::NoteSrtRead(Libs::LibKernel::Memory::IsGpuBufferPending(address, values.size_bytes()));
+	}
 	if (auto* cache = static_cast<GuestPageReadCache*>(userdata);
 	    cache != nullptr && cache->Read(address, values)) {
 		return true;
@@ -1387,6 +1391,9 @@ bool SrtBytesGpuWritten(uint64_t address, uint64_t size) {
 bool ReadShaderGuestMemoryImpl(void* userdata, uint64_t address, std::span<uint32_t> values) {
 	if (values.empty()) {
 		return false;
+	}
+	if (Weave::DispatchCensus::Probing()) [[unlikely]] { // wolv-weave-c: la sonda (1 de cada 8 dispatches, con el weave)
+		Weave::DispatchCensus::NoteSrtRead(Libs::LibKernel::Memory::IsGpuBufferPending(address, values.size_bytes()));
 	}
 	if (auto* cache = static_cast<GuestPageReadCache*>(userdata);
 	    cache != nullptr && cache->Read(address, values)) {

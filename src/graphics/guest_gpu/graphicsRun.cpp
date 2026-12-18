@@ -1,5 +1,6 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/weaveTurn.h"
+#include "local/weave-dispatch-census.h" // wolv-weave-c: censo de dispatches (solo con el weave)
 #include "local/weave.h" // wolv-weave-b (2f): los draws de un worker del weave (OffGpuThread)
 #include "graphics/host_gpu/renderer/barrierSkip.h"
 #include "graphics/host_gpu/renderer/drawPipe.h"
@@ -2161,6 +2162,11 @@ void GuestGpu::ThreadRunRole(GuestGpu* gpu, uint32_t role) {
 					    std::chrono::duration_cast<std::chrono::nanoseconds>(
 					        std::chrono::steady_clock::now() - wait_begin)
 					        .count());
+					if (Weave::Active()) [[unlikely]] { // wolv-weave-c: la espera al SRT en el censo de dispatches
+						Weave::DispatchCensus::NoteSrtWait(static_cast<uint64_t>(
+						    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - wait_begin)
+						        .count()));
+					}
 					if (LatEnabled()) [[unlikely]] {
 						LatNoteStall(std::chrono::duration_cast<std::chrono::nanoseconds>(
 						                 std::chrono::steady_clock::now() - wait_begin)
@@ -2641,6 +2647,7 @@ bool CommandProcessor::BeginDispatchDefer() {
 	} else if (execution.m_deferred_tick != 0 && !GetScheduler().IsFree(execution.m_deferred_tick)) {
 		// Run again before its downloads landed (the constant engine made progress): still waiting.
 		g_srt_wait_tick = std::max(g_srt_wait_tick, execution.m_deferred_tick);
+		Weave::DispatchCensus::NoteDeferred(); // wolv-weave-c (sin el weave no hay Scope: no hace nada)
 		SuspendPm4();
 		return true;
 	}
@@ -2662,6 +2669,7 @@ void CommandProcessor::EndDispatchDefer() {
 	execution.m_defer_count++;
 	g_srt_wait_tick = std::max(g_srt_wait_tick, tick);
 	g_srt_defer_stats.deferred++;
+	Weave::DispatchCensus::NoteDeferred(); // wolv-weave-c (sin el weave no hay Scope: no hace nada)
 	SuspendPm4();
 }
 
@@ -4536,6 +4544,7 @@ void SeqNote(char kind, uint64_t shader_addr, int queue, uint64_t frame, uint64_
 void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_group_y,
                                       uint32_t thread_group_z, uint32_t mode) {
 	const CpuCost::Scope cpu_cost('X');
+	const Weave::DispatchCensus::Scope census_(Weave::Active(), false, IsAsyncComputeQueue()); // wolv-weave-c
 	Libs::Graphics::SyncToggle::GpuSlowSpin();
 	if (Common::FloorStats::Enabled()) {
 		Common::FloorStats::Add(Common::FloorStats::Get().dispatches, 1);
@@ -4622,6 +4631,7 @@ void CommandProcessor::ProcessPssr(const Pssr::Request& request) {
 
 void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 	const CpuCost::Scope cpu_cost('I');
+	const Weave::DispatchCensus::Scope census_(Weave::Active(), true, IsAsyncComputeQueue()); // wolv-weave-c
 	Libs::Graphics::SyncToggle::GpuSlowSpin();
 	if (Common::FloorStats::Enabled()) {
 		Common::FloorStats::Add(Common::FloorStats::Get().dispatches, 1);

@@ -178,6 +178,11 @@ check 'WeaveCommitUse\(' "$WEAVE|^src/graphics/host_gpu/renderer/cache/bufferCac
 check 'weave_pass = true' "^src/local/weave-draw\.cpp:"
 check 'm_weave_lazy *= ' "^src/graphics/host_gpu/renderer/(render\.h|context\.cpp|commandScheduler\.cpp):"
 check 'WeaveAbsentReport\(' "$WEAVE|^src/graphics/host_gpu/renderer/cache/textureCache\.(h|cpp):"
+# wolv-weave-c: el censo de dispatches. Scope solo con Weave::Active() (sin el weave la profundidad del hilo queda en
+# 0 y Probing/NoteDeferred/NoteRan/NoteRt no hacen nada); renderCompute.cpp comparado con la base sin las puertas.
+check 'DispatchCensus::Scope ' "^src/local/weave-dispatch-census\.h:|^src/graphics/guest_gpu/graphicsRun\.cpp:.*Scope census_\(Weave::Active\(\), "
+check 'DispatchCensus::(Report|NoteSrtWait)\(' "^src/local/weave-dispatch-census\.h:|^src/graphics/guest_gpu/weaveTurn\.cpp:|^src/graphics/guest_gpu/graphicsRun\.cpp:"
+python3 -I tools/weave-b/sim-estaticas/apagado.py . 8b7b943a2 src/graphics/host_gpu/renderer/renderCompute.cpp src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp src/graphics/guest_gpu/graphicsRun.cpp || fail=1
 # Unico cambio en un camino existente: hostException compara RIP con la etiqueta de GuardedCopy (sin llamadores fuera del weave)
 [ $fail = 0 ] && echo "APAGADO = IDENTICO: ningun camino nuevo alcanzable sin KYTY_WEAVE" || echo "FALLO"
 exit $fail

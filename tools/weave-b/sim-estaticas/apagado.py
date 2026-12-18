@@ -27,6 +27,10 @@
 #   Las puertas se quitan en los dos lados (la base de 2g, 61d1fe554, ya las tiene; 419e12b5d solo tiene las de (d)).
 #   Siempre: public:/private: nuevos (no cambian el codigo).
 #   (18/12 b) const auto walk_lock = WeaveProgram::GpuWalkLock(m) -> std::lock_guard walk_lock(m)
+#   (wolv-weave-c, censo de dispatches) fuera: el #include de weave-dispatch-census.h, la linea
+#       "const Weave::DispatchCensus::Scope census_(Weave::Active(), ...);" (con Active() falso no hace nada y la
+#       profundidad del hilo sigue en 0), Weave::DispatchCensus::NoteDeferred(); y los bloques
+#       if (Weave::DispatchCensus::Probing()) / if (Weave::DispatchCensus::t_state.depth != 0) (falsos con profundidad 0)
 # Uso: apagado.py <arbol> <base> fichero...
 import difflib, re, subprocess, sys
 G2 = True  # (2g: siempre; --2g se acepta por compatibilidad)
@@ -50,6 +54,10 @@ def strip_weave_blocks(s):
                r'if \(Weave::Active\(\)\) \[\[unlikely\]\] \{\s*weave_lock\.lock\(\);\s*\}\s*'
                r'(for \(const auto \[from, to\]: unwritten\) \{\s*m_gpu_modified_ranges\.Subtract\(from, to - from\);\s*\})\s*\}',
                r'\2', s)
+    s = re.sub(r'#include "local/weave-dispatch-census\.h"[^\n]*\n', '', s)
+    s = re.sub(r'\tconst Weave::DispatchCensus::Scope census_\(Weave::Active\(\), (true|false), IsAsyncComputeQueue\(\)\);[^\n]*\n', '', s)
+    s = re.sub(r'\t*Weave::DispatchCensus::NoteDeferred\(\);[^\n]*\n', '', s)
+    s = re.sub(r'\tif \((Weave::DispatchCensus::Probing\(\)|Weave::DispatchCensus::t_state\.depth != 0)\) \[\[unlikely\]\] \{[^\n]*\n(\t\t[^\n]*\n)*?\t\}\n', '', s)
     return s
 def strip_comments(s):
     s = re.sub(r'/\*.*?\*/', '', s, flags=re.S)

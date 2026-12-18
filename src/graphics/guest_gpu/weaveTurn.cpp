@@ -25,6 +25,7 @@
 #include "kernel/memory.h"
 #include "local/vulkan-recording.h"
 #include "local/weave-cut.h"
+#include "local/weave-dispatch-census.h"
 #include "local/weave-debts.h"
 #include "local/weave-draw.h"
 #include "local/weave-parcel.h"
@@ -1069,6 +1070,8 @@ void Report() {
 		g_gpu_open_ns = 0;
 		g_gpu_opens   = 0;
 	}
+	// wolv-weave-c: censo de los dispatches (que fraccion necesita SRT de GPU, rt, coste en ms del hilo GPU).
+	Weave::DispatchCensus::Report(static_cast<double>(flips));
 	std::printf("[fps-juego] %.1f (flips del juego en %.1f s)\n", static_cast<double>(flips) / elapsed, elapsed);
 	std::fflush(stdout);
 	g_stats.opened = g_stats.accepted = g_stats.distrusted = g_stats.late = 0;
