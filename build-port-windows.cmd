@@ -49,6 +49,8 @@ if not exist "%ROOT%_Build\deps\fsr-sdk\Kits\FidelityFX\api\include" (
 )
 
 call "%ROOT%build-windows.cmd" kyty_emulator || exit /b 1
+rem (18/12) El precompilador de shaders (lo lanza el lanzador: kyty_shader_precompile.exe junto al exe). Faltaba en la release.
+call "%ROOT%build-windows.cmd" kyty_shader_precompile || exit /b 1
 findstr /m /c:"KYTY_FRAMEGEN_STREAMLINE" "%KYTY_BUILD_DIR%\build.ninja" >nul && (echo Streamline: SI ^(DLSS y DLSS-G compilados^)) || (echo ERROR: el exe salio sin Streamline & exit /b 1)
 
 if not exist "%DEST%" mkdir "%DEST%" || exit /b 1
@@ -60,6 +62,7 @@ if exist "%DEST%\Demon's Souls.exe" (
 )
 copy /y "%KYTY_BUILD_DIR%\kyty_emulator.exe" "%DEST%\Demon's Souls.exe" >nul || exit /b 1
 > "%DEST%\version-commit.txt" echo %HASH%
+copy /y "%KYTY_BUILD_DIR%\kyty_shader_precompile.exe" "%DEST%\" >nul || (echo ERROR: falta kyty_shader_precompile.exe & exit /b 1)
 if exist "%ROOT%_Build\deps\xess\bin\libxess.dll" copy /y "%ROOT%_Build\deps\xess\bin\libxess.dll" "%DEST%\" >nul
 rem FG de AMD x3/x4/dinamica: la amd_fidelityfx_vk.dll parcheada (tools\local\fsr3-mfg, la de nuestro port).
 copy /y "%ROOT%tools\local\fsr3-mfg\prebuilt\amd_fidelityfx_vk.dll" "%DEST%\" >nul
