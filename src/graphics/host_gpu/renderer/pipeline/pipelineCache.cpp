@@ -6007,7 +6007,19 @@ struct PipelineCache::ProgramCache {
 			uint32_t                count = 1;
 			if (rekey_enabled) {
 				using PD = ShaderRecompiler::IR::PushData;
-				if (options.stage == ShaderType::Pixel && recorded != PD::TopAnchor) {
+				// Con teselación, PrepareGraphicsPrograms empieza el PS en 0. Si se
+                // vuelve a etiquetar esa entrada como TopAnchor se pierde su clave al
+                // deduplicar. Conservarla sin alterar la especialización ni el emisor.
+                static const bool preserve_pixel_cursor = [] {
+                    const char* value = std::getenv("KYTY_PRESERVE_PIXEL_CURSOR");
+                    return value != nullptr && value[0] == '1';
+                }();
+                if (preserve_pixel_cursor && options.stage == ShaderType::Pixel && recorded == 0 &&
+                    fingerprint != 0 && p.plan_fingerprint == fingerprint) {
+                    std::fprintf(stderr, "[pixel-cursor] PS=%016llx cursor=0 plan=%016llx\n",
+                                 static_cast<unsigned long long>(recipe.shader_hash),
+                                 static_cast<unsigned long long>(fingerprint));
+                } else if (options.stage == ShaderType::Pixel && recorded != PD::TopAnchor) {
 					cursors[0] = PD::TopAnchor;
 				} else if (options.stage == ShaderType::Vertex && recorded != 0 && recorded != PD::NoPush) {
 					cursors = {0u, PD::NoPush};
