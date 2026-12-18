@@ -162,13 +162,15 @@ grep -E '\{[1-9]' src/local/weave-switches.cpp && { echo "interruptor encendido 
 # las ramas de un worker; ReadSwitches no toca nada sin KYTY_WEAVE=1; NoteGameFlip cuenta solo con Enabled(); el resto
 # de ganchos nuevos (Enqueue, Process, ProcessPm4, DrawIndex/DrawIndexAuto, parada) los quita apagado.py arriba.
 check 'WeaveTurn::|weaveTurn\.h|weave-cut\.h|Weave::Cut::' "$WEAVE|^src/graphics/guest_gpu/graphicsRun\.cpp:[0-9]+:(#include|.*if \(Weave::(Enabled|Active)\(\)|\s+submission\.weave_seq = WeaveTurn::Feed|\s+WeaveTurn::(AtSubmission|AtPacket)\(|\s+if \(first_slice && submission\.weave_seq != 0\))|^src/graphics/host_gpu/renderer/cache/bufferCache\.cpp:[0-9]+:(#include|\s+(Libs::Graphics::)?WeaveTurn::NoteBufferUse)|^src/local/weave-draw\.cpp:"
-check '\b(SpliceChunks|WeaveDrawDifference)\(' "$WEAVE|$SCHED|^src/graphics/guest_gpu/command_processor/(commandProcessor\.h|commandProcessorState\.inc):"
+check '\b(SpliceChunks|WeaveDrawDifference|WeaveFlushBarrier)\(' "$WEAVE|$SCHED|^src/graphics/guest_gpu/command_processor/(commandProcessor\.h|commandProcessorState\.inc):"
 check 'Weave::(ReadSwitches|NoteGameFlip|TakeGameFlips)\(' "$WEAVE|^src/main\.cpp:[0-9]+:\s+Weave::ReadSwitches\(\);|^src/graphics/presentation/videoOut\.cpp:[0-9]+:\s+if \(Weave::Enabled\(\)\) \[\[unlikely\]\] Weave::NoteGameFlip\(\); // wolv-weave-b \(2j\)"
 awk '/^void ReadSwitches\(\) \{/{f=1;n=0} f{n++; if(n==3){print; exit}}' src/local/weave.cpp | grep -q "if (on == nullptr || on\[0\] != '1') return;" && echo "ok  ReadSwitches: sin KYTY_WEAVE=1 vuelve sin leer ni escribir nada" || { echo "FALTA la salida de ReadSwitches sin KYTY_WEAVE"; fail=1; }
 grep -A2 '^void NoteGameFlip() noexcept {' src/local/weave.cpp | grep -q 'if (Enabled()) \[\[unlikely\]\]' && echo "ok  NoteGameFlip: solo con Weave::Enabled()" || { echo "FALTA puerta en NoteGameFlip"; fail=1; }
 python3 -I tools/weave-b/sim-estaticas/apagado.py --2g . 61d1fe554 src/graphics/guest_gpu/graphicsRun.cpp src/graphics/host_gpu/renderer/cache/bufferCache.cpp src/graphics/host_gpu/renderer/cache/bufferCache.h src/graphics/host_gpu/renderer/cache/textureCache.h src/graphics/host_gpu/renderer/renderContext.h src/graphics/host_gpu/renderer/commandScheduler.h src/graphics/guest_gpu/graphicsRun.h src/graphics/guest_gpu/command_processor/commandProcessor.h src/graphics/presentation/videoOut.cpp || fail=1
 check '\bGetPageManager\(' "$WEAVE|^src/graphics/host_gpu/renderer/renderContext\.h:"
 check '\bweave_seq\b' "$WEAVE|^src/graphics/guest_gpu/graphicsRun\.(h|cpp):"
+# (18/12) SplicedFlush (TriggerEvent, tras Weave::Active()) y WorkerFlush (solo un worker).
+check '\b(SplicedFlush|WorkerFlush)\(' "$WEAVE|^src/graphics/guest_gpu/graphicsRun\.cpp:[0-9]+:\s+if \(Weave::Active\(\) && WeaveTurn::SplicedFlush\(\)\) break;"
 check 'WeaveCommitUse\(' "$WEAVE|^src/graphics/host_gpu/renderer/cache/bufferCache\.(h|cpp):"
 # Unico cambio en un camino existente: hostException compara RIP con la etiqueta de GuardedCopy (sin llamadores fuera del weave)
 [ $fail = 0 ] && echo "APAGADO = IDENTICO: ningun camino nuevo alcanzable sin KYTY_WEAVE" || echo "FALLO"

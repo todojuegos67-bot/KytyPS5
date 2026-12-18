@@ -94,6 +94,10 @@ public:
 	// que difiere de `other` (su nombre), o null si todos coinciden. Fuera: los contadores CE/DE, el aplazamiento de
 	// CompleteDraw y el contador de oclusion sintetico (los usan otros paquetes, que el worker no toma).
 	[[nodiscard]] const char* WeaveDrawDifference(const CommandProcessorState& other) const;
+	// wolv-weave-b (18/12): la barrera de un vaciado parcial grabada por un worker del weave en su Recorder (la de
+	// EmitGlobalBarrier sin el mutex del renderizador ni las capas skip/sink, que el weave apaga). Solo la llama
+	// el WorkerFlush del weave (weaveTurn.cpp).
+	void WeaveFlushBarrier();
 	// ---- fin (2h)
 
 	void            BufferInit();

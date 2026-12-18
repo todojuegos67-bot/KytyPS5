@@ -167,6 +167,11 @@ struct Ops {
 		why = "registro-indirecto";
 		return 0;
 	}
+	// (18/12: los vaciados parciales los cubre sim-camino.)
+	uint32_t Flush(const uint32_t*, uint64_t, const char*& why) {
+		why = "evento";
+		return 0;
+	}
 	uint32_t Draw(const uint32_t* q, uint64_t, const char*& why) { return Run1(q, why, true); }
 	void Made(const uint32_t*, uint32_t) {}
 	void Progress(const uint32_t*) {}

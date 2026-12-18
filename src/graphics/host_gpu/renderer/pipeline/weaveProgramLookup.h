@@ -14,6 +14,7 @@
 
 #include "local/weave.h"
 
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -64,7 +65,10 @@ struct Lookup {
 };
 
 // Reintentos de try_lock del walk_mutex de un programa antes de "programa-ocupado" (cada uno cede el hilo).
-inline constexpr uint32_t BusyTries = 64;
+// (18/12) Ademas de los BusyTries, se sigue probando (try_lock y ceder, nunca esperando en el mutex) hasta BusyMicros:
+// el log del 18/12 daba "programa-ocupado" en ~2 % de las parcelas con 64 cesiones.
+inline constexpr uint32_t BusyTries  = 64;
+inline constexpr uint32_t BusyMicros = 300;
 
 // Las lecturas de memoria del juego de una parcela, con sus bytes exactos (sin hash: sin colisiones).
 class ReadLog {
@@ -193,6 +197,13 @@ template <class State, class Map, class Set, class Key, class WalkFn, class Fits
 		for (uint32_t i = 0; i < BusyTries && !walk_lock.owns_lock(); i++) {
 			std::this_thread::yield();
 			(void)walk_lock.try_lock();
+		}
+		if (!walk_lock.owns_lock()) {
+			const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(BusyMicros);
+			while (!walk_lock.owns_lock() && std::chrono::steady_clock::now() < until) {
+				std::this_thread::yield();
+				(void)walk_lock.try_lock();
+			}
 		}
 		if (!walk_lock.owns_lock()) {
 			return miss(Miss::Busy);

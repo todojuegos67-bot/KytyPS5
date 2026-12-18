@@ -23,6 +23,15 @@ inline constexpr uint32_t OpClearState = 0x12, OpContextControl = 0x28, OpIndire
 	       opcode == OpSetContextRegIndirect;
 }
 
+// (18/12) Un dispatch (0x15 directo, 0x16 indirecto) cambia el tamano de ola del CS (m_sh_ctx, SetCsWaveSize): el
+// lector lo aplica (StateOnly); con predicado (o un SET_BASE con predicado) no sabe si el hilo GPU lo ejecuta: pierde
+// el paso.
+inline constexpr uint32_t OpDispatchDirect = 0x15, OpDispatchIndirect = 0x16;
+[[nodiscard]] constexpr bool LosesStepPredicated(uint32_t header) noexcept {
+	const uint32_t op = Walk::Opcode(header);
+	return (header & 1u) != 0 && (op == OpDispatchDirect || op == OpDispatchIndirect || op == Walk::OpSetBase);
+}
+
 // El lector sobre la copia de un envio, [0, total): Ops da Stopping(), Register(p, left, taken) (false: el manejador
 // no pudo; el estado del lector ya no vale), Marker(id), Draw(at) (un draw directo en el dword `at`: abre una parcela si
 // no hay una; false: no hay hueco, parar), Close(at, draws) (cierra la abierta antes del dword `at`, con sus draws), StateOnly(p, dwords) (un paquete
@@ -78,6 +87,7 @@ template <class Ops>
 				return false;
 			case Walk::Kind::Marker: ops.Marker(packet.marker); break;
 			case Walk::Kind::Skip: break;
+			case Walk::Kind::Flush: break; // (18/12) solo una barrera: los registros no cambian
 			case Walk::Kind::Draw:
 				if (!ops.Draw(pos)) {
 					close(pos);
@@ -88,7 +98,7 @@ template <class Ops>
 			case Walk::Kind::Cut:
 				close(pos);
 				if (ops.StateOnly(p, dwords)) break;
-				if (LosesStep(Walk::Opcode(header))) return false;
+				if (LosesStep(Walk::Opcode(header)) || LosesStepPredicated(header)) return false;
 				break;
 		}
 		pos += dwords;

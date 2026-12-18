@@ -9,8 +9,12 @@
 // empalme (atajo del stream buffer si CPU-sucio, sin GPU-sucio y pequeno; si no, sincronizar y leer el bufer).
 // Exige: cada lectura de cada parcela aceptada ve los mismos bytes que la referencia (0 diferencias).
 // BUGX=1: el empalme no mira GPU-sucio; BUGX=2: el empalme no relee los bytes (ReadLog).
+// (18/12) Las lecturas de mas de una pagina de cache (rangos impares) tambien se copian a la losa (WeaveStreamCopy hasta
+// SlabRingBytes); la referencia sigue siendo la del hilo GPU (para ellas, SynchronizeBuffer y leer el bufer).
+// VIEJO=1: el limite de antes (solo pequenas). BUGX=3: la copia grande apunta en el ReadLog solo su primera mitad.
 #include "graphics/host_gpu/renderer/pipeline/weaveProgramLookup.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -60,9 +64,10 @@ static const char* Worker(Job& job) {
 		bool cpu = false, gpu = false; Dirty(r, cpu, gpu);
 		Use u; u.r = r;
 		if (!cpu && !gpu) { job.uses.push_back(u); continue; }       // el bufer (sin subir)
-		if (gpu || Big(r)) return "subida";            // como antes
+		static const bool old = std::getenv("VIEJO") != nullptr;
+		if (gpu || (Big(r) && old)) return "subida";
 		u.streamed = true; u.copy.resize(SizeOf(r)); ReadGuest(r, u.copy.data());
-		job.log.Note(0x1000u * r, u.copy.data(), u.copy.size());
+		job.log.Note(0x1000u * r, u.copy.data(), BUGX == 3 && Big(r) ? u.copy.size() / 2 : u.copy.size());
 		if (job.log.Full()) return "subida";
 		job.uses.push_back(std::move(u));
 	}
@@ -103,7 +108,7 @@ int main(int argc, char** argv) {
 		std::mt19937_64 rng(7);
 		while (!stop.load()) {
 			uint32_t r = rng() % NR;
-			if (Big(r) && rng() % 8 != 0) r--; // (casi siempre constantes pequenas)
+			if (Big(r) && rng() % 2 != 0) r--; // (la mitad de las escrituras, a constantes pequenas)
 			{
 				std::scoped_lock gate(g_game_gate);
 				const uint32_t w = rng() % SizeOf(r);
@@ -120,7 +125,7 @@ int main(int argc, char** argv) {
 		for (uint32_t k = 0; k < ReadsPerParcel; k++) j.reads.push_back(static_cast<uint32_t>(rng() % NR));
 		j.state.store(0); published.store(p + 1, std::memory_order_release);
 	};
-	uint64_t pub = 0, accepted = 0, streamed = 0, diffs = 0, rejected = 0, refused = 0;
+	uint64_t pub = 0, accepted = 0, streamed = 0, diffs = 0, rejected = 0, refused = 0, big_streamed = 0;
 	for (; pub < Window / 2 && pub < parcels; pub++) publish(pub);
 	std::mt19937_64 ev(99);
 	for (uint64_t gp = 0; gp < parcels; gp++) {
@@ -145,8 +150,9 @@ int main(int argc, char** argv) {
 			const char* why = j.why;
 			if (why == nullptr && BUGX != 2 &&
 			    !j.log.Still([](uint64_t a, void* out, uint64_t bytes) {
-				    const uint32_t r = static_cast<uint32_t>(a / 0x1000u); if (bytes / 4 != SizeOf(r)) return false;
-				    ReadGuest(r, static_cast<uint32_t*>(out)); return true; }))
+				    const uint32_t r = static_cast<uint32_t>(a / 0x1000u); if (bytes / 4 > SizeOf(r)) return false;
+				    uint32_t all[BigWords]; ReadGuest(r, all); std::copy(all, all + bytes / 4, static_cast<uint32_t*>(out));
+				    return true; }))
 				why = "programa-cambiado";
 			for (const auto& u: j.uses) {
 				if (why != nullptr) break;
@@ -163,6 +169,7 @@ int main(int argc, char** argv) {
 					const auto seen = u.streamed ? u.copy : std::vector<uint32_t>(g_r[u.r].buffer, g_r[u.r].buffer + SizeOf(u.r));
 					if (ref != seen) diffs++;
 					streamed += u.streamed;
+					big_streamed += u.streamed && Big(u.r);
 				}
 			}
 		}
@@ -172,9 +179,10 @@ int main(int argc, char** argv) {
 	stop.store(true);
 	for (auto& t: threads) t.join();
 	game.join();
-	std::printf("sim-subida: %llu parcelas: aceptadas %llu (lecturas copiadas a la losa %llu), rechazadas al empalmar "
-	            "%llu, desconfiadas por el worker %llu; DIFERENCIAS %llu\n",
+	std::printf("sim-subida: %llu parcelas: aceptadas %llu (lecturas copiadas a la losa %llu, de ellas grandes %llu), "
+	            "rechazadas al empalmar %llu, desconfiadas por el worker %llu; DIFERENCIAS %llu\n",
 	            (unsigned long long)parcels, (unsigned long long)accepted, (unsigned long long)streamed,
+	            (unsigned long long)big_streamed,
 	            (unsigned long long)rejected, (unsigned long long)refused, (unsigned long long)diffs);
 	return diffs != 0;
 }

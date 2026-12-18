@@ -10,12 +10,16 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/pageManager.h"
+#include "graphics/host_gpu/renderer/barrierSink.h"
+#include "graphics/host_gpu/renderer/barrierSkip.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/weaveProgramLookup.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/syncToggle.h"
 #include "graphics/host_gpu/renderer/weaveImageDebts.h"
 #include "kernel/memory.h"
 #include "local/vulkan-recording.h"
@@ -31,6 +35,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -231,6 +236,7 @@ std::shared_ptr<const std::vector<uint32_t>> ReadCommands(const Weave::Feed& fee
 // (17/12) Los tramos cortos (menos de ShortestParcel draws): sus draws y por que paquete se cerraron.
 std::atomic<uint64_t>                  g_short_draws {0};
 std::array<std::atomic<uint64_t>, 258> g_short_cut {};
+std::array<std::atomic<uint64_t>, 64>  g_short_nop_r {}; // (18/12) los NOP que cierran, por su codigo propio
 
 // Ponerse en paso: el estado del hilo GPU al empezar el envio `sequence`. False: el hilo GPU ya lo habia empezado (o
 // el weave para): ese envio se salta.
@@ -301,6 +307,17 @@ bool ReadSubmission(CommandProcessor& cp, const Weave::Feed& feed) {
 				cp.ApplyContextStateOperation(static_cast<ContextStateOperation>(p[1]));
 				return true;
 			}
+			// (18/12) Un dispatch: lo unico que cambia del estado es el tamano de ola del CS (DispatchDirect /
+			// DispatchIndirect: m_sh_ctx.SetCsWaveSize, como DrawPrepScanner). Sin esto el lector seguia con el de
+			// antes y el empalme veia "registros:m_sh_ctx".
+			if (op == Weave::Cut::OpDispatchDirect && dwords == 5) {
+				cp.GetShCtx().SetCsWaveSize(Pm4::ComputeWaveSize(p[4]));
+				return true;
+			}
+			if (op == Weave::Cut::OpDispatchIndirect && (p[0] == 0xc0021600u || p[0] == 0xc0011600u)) {
+				cp.GetShCtx().SetCsWaveSize(Pm4::ComputeWaveSize(p[0] == 0xc0021600u ? p[3] : p[2]));
+				return true;
+			}
 			if (op == Weave::Cut::OpSetContextRegIndirect || op == Weave::Cut::OpSetShRegIndirect ||
 			    op == Weave::Cut::OpSetUconfigRegIndirect) {
 				if (ApplyRegisterIndirect(cp, p, dwords)) {
@@ -342,6 +359,8 @@ bool ReadSubmission(CommandProcessor& cp, const Weave::Feed& feed) {
 					what = (header >> 30u) == 3u ? Walk::Opcode(header) : 256u;
 				}
 				g_short_cut[what].fetch_add(1, std::memory_order_relaxed);
+				// (18/12) un NOP que cierra: su codigo propio (KYTY_PM4_R).
+				if (what == Walk::OpNop) g_short_nop_r[((*copy)[at] >> 2u) & 0x3fu].fetch_add(1, std::memory_order_relaxed);
 				Weave::AbandonParcel(*parcel);
 			}
 			parcel = nullptr;
@@ -683,9 +702,17 @@ void Report() {
 			else std::snprintf(item, sizeof(item), "%s0x%02X %llu", i ? ", " : "", cuts[i].second, static_cast<unsigned long long>(cuts[i].first));
 			list += item;
 		}
-		std::printf("[weave] tramos cortos: draws %llu; cerrados por: %s\n",
+		// (18/12) los NOP que cierran, por codigo propio (R): 0x14 ACQUIRE_MEM, 0x18 RELEASE_MEM, 0x17 flip, 0x09 ...
+		std::string nops;
+		for (uint32_t r = 0; r < g_short_nop_r.size(); r++)
+			if (const uint64_t n = g_short_nop_r[r].exchange(0, std::memory_order_relaxed); n != 0) {
+				char item[32];
+				std::snprintf(item, sizeof(item), "%sR0x%02X %llu", nops.empty() ? "" : ", ", r, static_cast<unsigned long long>(n));
+				nops += item;
+			}
+		std::printf("[weave] tramos cortos: draws %llu; cerrados por: %s; NOP por codigo: %s\n",
 		            static_cast<unsigned long long>(g_short_draws.exchange(0, std::memory_order_relaxed)),
-		            list.empty() ? "-" : list.c_str());
+		            list.empty() ? "-" : list.c_str(), nops.empty() ? "-" : nops.c_str());
 	}
 	// wolv-weave-b: las aceptadas recortadas (se empalma hasta el draw rechazado) y por que.
 	std::printf("[weave] recortadas %llu de %llu aceptadas (draws dejados al hilo GPU %llu); motivos del recorte: %s\n",
@@ -731,6 +758,22 @@ void BeginBufferUses(WeaveBufferUses* uses) noexcept {
 bool WorkerRegisterIndirect(CommandProcessor& cp, const uint32_t* p, uint32_t dwords) {
 	if (!Weave::OffGpuThread()) return false;
 	return ApplyRegisterIndirect(cp, p, dwords, /*worker=*/true);
+}
+
+const char* WorkerFlush(CommandProcessor& cp, const uint32_t* p) {
+	if (!Weave::OffGpuThread()) return "evento";
+	// Lo que en el hilo GPU cambiaria la barrera (EmitPartialFlushBarrier): KYTY_PRECISE_FLUSHES / ventanas de
+	// SyncToggle (la barrera por etapa), las capas skip/sink (el weave las apaga) y el DrawPipe (apagado con el weave).
+	static const bool precise_env = [] {
+		const char* value = std::getenv("KYTY_PRECISE_FLUSHES");
+		return value != nullptr && value[0] == '1';
+	}();
+	if (precise_env || SyncToggle::PeriodSeconds() != 0) return "evento-toggle";
+	if (BarrierSkip::Enabled() || BarrierSinkEnabled()) return "evento-capa";
+	if (!Weave::Walk::PartialFlushEvent(p[1] & 0x3fu)) return "evento";
+	// La de EmitGlobalBarrier sin el mutex del renderizador (un worker no lo coge: abrazo con Hold) y en su Recorder.
+	cp.WeaveFlushBarrier();
+	return nullptr;
 }
 
 void NoteBufferUse(const WeaveBufferUse& use) {
@@ -810,6 +853,10 @@ bool SplicedDraw() noexcept {
 	return true;
 }
 
+bool SplicedFlush() noexcept {
+	return !Weave::OffGpuThread() && g_in_splice;
+}
+
 void Shutdown() {
 	if (!g_started) return;
 	Weave::StopAll();
@@ -824,11 +871,26 @@ void Shutdown() {
 
 namespace Libs::Graphics {
 
+// wolv-weave-b (18/12): ver commandProcessor.h. Un worker (su Recorder es el Current() de su hilo).
+void CommandProcessor::WeaveFlushBarrier() {
+	vk::MemoryBarrier2 barrier {};
+	barrier.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+	barrier.srcAccessMask = vk::AccessFlagBits2::eMemoryWrite;
+	barrier.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+	barrier.dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+	vk::DependencyInfo dependency {};
+	dependency.memoryBarrierCount = 1;
+	dependency.pMemoryBarriers    = &barrier;
+	GetScheduler().EndRendering();
+	CurrentBuffer().Recorder().pipelineBarrier2(dependency);
+}
+
 // ---- wolv-weave-b (17/12): BufferCache, la subida pequena de un worker (bufferCache.h)
 namespace {
 // "subida" (ObtainBufferNoCreate: region modificada) en los workers, por que (la linea [weave] subida).
 struct WeaveUploadStats {
 	std::atomic<uint64_t> streamed {0}, gpu {0}, big {0}, odd {0}, untracked {0}, address {0}, unreadable {0}, full {0};
+	std::atomic<uint64_t> large {0}; // (18/12) copiadas de mas de 16 KiB
 	std::atomic<uint64_t> bytes {0};
 };
 WeaveUploadStats g_weave_upload;
@@ -847,7 +909,13 @@ std::pair<Buffer*, uint64_t> BufferCache::WeaveStreamCopy(uint64_t vaddr, uint64
 	bool cpu = false, gpu = false;
 	if (!m_memory_tracker.RegionDirtyNoCreate(vaddr, size, cpu, gpu)) return refuse(st.untracked);
 	if (gpu || !cpu) return refuse(st.gpu);
-	if (size > CACHING_PAGESIZE) return refuse(st.big);
+	// (18/12) Hasta el tamano de la losa (antes una pagina de cache, 16 KiB, como el atajo del hilo GPU). Por encima el
+	// hilo GPU sincroniza el bufer de la cache (SynchronizeBuffer: copia de los mismos bytes de la memoria del juego,
+	// region solo CPU-modificada); el worker no toca la cache: los copia a su losa, apuntados en el ReadLog (el empalme
+	// los relee enteros) y WeaveStreamStill al empalmar. El bufer de la cache sigue CPU-modificado: el hilo GPU lo
+	// sincroniza cuando lo use el. Lo que no quepa en lo que queda de la losa: "anillo-lleno" (recorte).
+	if (size > Weave::DrawBodies::SlabRingBytes) return refuse(st.big);
+	if (size > CACHING_PAGESIZE) st.large.fetch_add(1, std::memory_order_relaxed);
 	if (size == 0 || (size % sizeof(uint32_t)) != 0) return refuse(st.odd);
 	auto& ring = Weave::DrawBodies::SlabRing();
 	if (needs_device_address && !ring.HasDeviceAddress()) return refuse(st.address);
@@ -857,8 +925,10 @@ std::pair<Buffer*, uint64_t> BufferCache::WeaveStreamCopy(uint64_t vaddr, uint64
 	auto& reads = WeaveProgram::ThreadWorker().reads;
 	reads.Note(vaddr, words.data(), words.size());
 	if (reads.Full()) return refuse(st.full);
-	const auto alignment =
-	    std::max<uint64_t>(m_graphics.physical_device_properties.limits.minUniformBufferOffsetAlignment, 1);
+	// (18/12) La alineacion de uniforme y la de almacenamiento (una lectura grande puede ir como bufer de almacenamiento).
+	const auto& limits    = m_graphics.physical_device_properties.limits;
+	const auto  alignment = std::max<uint64_t>(
+        std::max<uint64_t>(limits.minUniformBufferOffsetAlignment, limits.minStorageBufferOffsetAlignment), 1);
 	const auto [mapped, offset] = ring.Map(size, alignment, false); // (lleno: "anillo-lleno")
 	std::memcpy(mapped, words.data(), size);
 	ring.Commit();
@@ -883,12 +953,14 @@ std::string BufferCache::WeaveTakeUploadStats() {
 	};
 	const auto streamed = take(st.streamed);
 	const auto bytes    = take(st.bytes);
-	char       out[320];
+	const auto large    = take(st.large);
+	char       out[384];
 	std::snprintf(out, sizeof(out),
-	              "copiadas a la losa %llu (%llu KiB); rechazadas: GPU-modificada %llu, mas de 16 KiB %llu, tamano impar "
-	              "%llu, sin seguimiento %llu, sin direccion %llu, no legible %llu, registro lleno %llu",
-	              streamed, bytes / 1024, take(st.gpu), take(st.big), take(st.odd), take(st.untracked), take(st.address),
-	              take(st.unreadable), take(st.full));
+	              "copiadas a la losa %llu (%llu KiB; de mas de 16 KiB %llu); rechazadas: GPU-modificada %llu, mas de %llu KiB "
+	              "%llu, tamano impar %llu, sin seguimiento %llu, sin direccion %llu, no legible %llu, registro lleno %llu",
+	              streamed, bytes / 1024, large, take(st.gpu),
+	              static_cast<unsigned long long>(Weave::DrawBodies::SlabRingBytes / 1024), take(st.big), take(st.odd),
+	              take(st.untracked), take(st.address), take(st.unreadable), take(st.full));
 	return out;
 }
 // ---- fin (17/12)

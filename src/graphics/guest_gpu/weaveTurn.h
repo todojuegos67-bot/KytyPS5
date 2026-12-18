@@ -57,6 +57,10 @@ void NoteBufferUse(const WeaveBufferUse& use);
 // wolv-weave-b: un SET_CONTEXT/SH/UCONFIG_REG_INDIRECT (0x9F/0x63/0x64) en el procesador del worker, como el lector:
 // la lista leida limpia y apuntada en el ReadLog de la parcela (el empalme la comprueba). False: no se pudo (recorta).
 [[nodiscard]] bool WorkerRegisterIndirect(CommandProcessor& cp, const uint32_t* p, uint32_t dwords);
+// wolv-weave-b (18/12): un EVENT_WRITE de vaciado parcial (Walk::Kind::Flush) en el worker: la misma barrera que
+// CommandProcessor::EmitPartialFlushBarrier graba en el hilo GPU con las capas que el weave apaga (EndRendering + barrera
+// completa), grabada en su sitio de la parcela. Null si se grabo; si no, el motivo (recorte).
+[[nodiscard]] const char* WorkerFlush(CommandProcessor& cp, const uint32_t* p);
 
 // --- GuestGpu::Enqueue (con el candado de la cola) ---
 // Un envio grafico de la cola 0: su numero (1, 2, ...) y, si el weave corre, se le da al lector. `reset`: hubo un
@@ -74,6 +78,9 @@ void AtPacket(CommandProcessor& cp, const uint32_t* base, size_t depth, const ui
 // Los draws (DrawIndex, DrawIndexAuto): true si el paquete es de una parcela empalmada (su llamador solo paga la cuenta
 // de oclusion y CompleteDraw).
 [[nodiscard]] bool SplicedDraw() noexcept;
+// (18/12) CommandProcessor::TriggerEvent, vaciado parcial: true si el paquete es de una parcela empalmada (su barrera ya
+// va en lo grabado por el worker, en su sitio; el hilo GPU no la graba otra vez).
+[[nodiscard]] bool SplicedFlush() noexcept;
 // Hilo GPU al parar: el lector y los workers parados, sus traductores liberados.
 void Shutdown();
 

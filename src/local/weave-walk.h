@@ -19,7 +19,16 @@ inline constexpr uint32_t OpNop = 0x10, OpIndexBufferSize = 0x13, OpIndexBase = 
                           OpIndexType = 0x2A, OpDrawIndexAuto = 0x2D, OpNumInstances = 0x2F,
                           OpDrawIndexOffset2 = 0x35, OpDispatchDrawPreamble = 0x3A, OpSetContextReg = 0x69,
                           OpSetShReg = 0x76, OpSetUconfigReg = 0x79, OpSetUconfigRegIndex = 0x7A,
-                          OpSetShRegIndirect = 0x63, OpSetUconfigRegIndirect = 0x64, OpSetContextRegIndirect = 0x9F;
+                          OpSetShRegIndirect = 0x63, OpSetUconfigRegIndirect = 0x64, OpSetContextRegIndirect = 0x9F,
+                          OpSetBase = 0x11, OpEventWrite = 0x46;
+// (18/12) Codigos propios de NOP (KYTY_PM4_R) que solo nombran el pase (CpOpPushMarker/CpOpPopMarker: registro, PassCost,
+// BlackBox y el nombre que mira la imagen sin HUD antes de cada dispatch; ninguno graba comandos ni cambia registros).
+inline constexpr uint32_t RPushMarker = 0x0B, RPopMarker = 0x0C;
+// (18/12) Los eventos de EVENT_WRITE que son una barrera y nada mas (TriggerEvent -> EmitPartialFlushBarrier):
+// CS_PARTIAL_FLUSH, VS_PARTIAL_FLUSH y PS_PARTIAL_FLUSH.
+[[nodiscard]] constexpr bool PartialFlushEvent(uint32_t type) noexcept {
+	return type == 0x07u || type == 0x0Fu || type == 0x10u;
+}
 inline constexpr uint32_t MarkerTag = 0x68750000u; // un NOP de longitud cero cuyo primer dword es un marcador
 
 [[nodiscard]] constexpr uint32_t Opcode(uint32_t header) noexcept {
@@ -33,7 +42,9 @@ inline constexpr uint32_t MarkerTag = 0x68750000u; // un NOP de longitud cero cu
 // predicado: registros de una lista en memoria del juego. El lector y el worker los aplican con su copia de la lista
 // (el worker la apunta en su ReadLog: el empalme la vuelve a leer); si no pueden, el lector pierde el paso y el worker
 // recorta la parcela antes.
-enum class Kind : uint8_t { Cut, Skip, Marker, Register, Draw, Indirect };
+// Flush (18/12): EVENT_WRITE de un vaciado parcial (2 dwords): el lector no cambia nada; el worker graba la misma
+// barrera en su sitio (WeaveTurn::WorkerFlush) y el hilo GPU, dentro del tramo empalmado, ya no la graba.
+enum class Kind : uint8_t { Cut, Skip, Marker, Register, Draw, Indirect, Flush };
 struct Packet {
 	Kind     kind   = Kind::Cut;
 	uint32_t dwords = 0; // con la cabecera
@@ -50,6 +61,7 @@ struct Packet {
 	switch (Opcode(header)) {
 		case OpNop: {
 			const uint32_t r = (header >> 2u) & 0x3fu; // KYTY_PM4_R: un NOP con codigo propio es del hilo GPU
+			if (r == RPushMarker || r == RPopMarker) return {Kind::Skip, dwords, 0}; // (18/12: el hilo GPU lo sigue haciendo)
 			if (r != 0) return {};
 			if (dwords >= 2 && (p[1] & 0xffff0000u) == MarkerTag) {
 				const uint32_t id = p[1] & 0xfffu;
@@ -66,6 +78,14 @@ struct Packet {
 		case OpIndexBase:
 		case OpIndexBufferSize:
 		case OpNumInstances: return {Kind::Register, dwords, 0};
+		case OpSetBase: {
+			// (18/12) SET_BASE: solo la base de los argumentos indirectos (CpOpSetBase); lo que alli seria EXIT se corta.
+			const uint32_t shader_type = (header >> 1u) & 0x3u;
+			return dwords == 4 && (p[1] & 0xfu) == 1u && shader_type <= 1u ? Packet {Kind::Register, dwords, 0} : Packet {};
+		}
+		case OpEventWrite:
+			// (18/12) Un vaciado parcial: 2 dwords (los demas eventos, y el 0x39 de 4, son del hilo GPU).
+			return dwords == 2 && PartialFlushEvent(p[1] & 0x3fu) ? Packet {Kind::Flush, dwords, 0} : Packet {};
 		case OpSetShRegIndirect:
 		case OpSetUconfigRegIndirect:
 		case OpSetContextRegIndirect: return dwords == 5 ? Packet {Kind::Indirect, dwords, 0} : Packet {};
@@ -79,7 +99,7 @@ struct Packet {
 
 inline constexpr const char* DroppedWhy = "soltada";
 
-// El recorrido de [begin, end): Ops da Dropped(), Marker(id), Register(p, left), Indirect(p, left) y Draw(p, left) (los
+// El recorrido de [begin, end): Ops da Dropped(), Marker(id), Register(p, left), Indirect(p, left), Flush(p, left) y Draw(p, left) (los
 // dwords que tomo el manejador, o 0 con `why` puesto: rechazado), Made(p, dwords) tras cada draw hecho y Progress(p).
 // Devuelve el motivo por el que se dejo la parcela, o null si se hizo entera.
 template <class Ops>
@@ -98,6 +118,7 @@ template <class Ops>
 			case Kind::Register: taken = ops.Register(p, left, why); break;
 			case Kind::Indirect: taken = ops.Indirect(p, left, why); break;
 			case Kind::Draw: taken = ops.Draw(p, left, why); break;
+			case Kind::Flush: taken = ops.Flush(p, left, why); break;
 		}
 		if (why != nullptr) return why;
 		if (taken == 0 || taken > left) return "paquete-largo"; // (el hilo GPU sale con EXIT_IF ahi)

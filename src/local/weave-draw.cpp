@@ -20,6 +20,7 @@
 #include "vulkan-recording.h"
 #include "weave-executors.h"
 #include "weave-parcel.h"
+#include "weave-cut.h"
 #include "weave-walk.h"
 
 #include <array>
@@ -38,7 +39,10 @@ static_assert(Walk::OpNop == Pm4::IT_NOP && Walk::OpIndexBufferSize == Pm4::IT_I
               Walk::OpDispatchDrawPreamble == Pm4::IT_DISPATCH_DRAW_PREAMBLE &&
               Walk::OpSetContextReg == Pm4::IT_SET_CONTEXT_REG && Walk::OpSetShReg == Pm4::IT_SET_SH_REG &&
               Walk::OpSetUconfigReg == Pm4::IT_SET_UCONFIG_REG &&
-              Walk::OpSetUconfigRegIndex == Pm4::IT_SET_UCONFIG_REG_INDEX);
+              Walk::OpSetUconfigRegIndex == Pm4::IT_SET_UCONFIG_REG_INDEX && Walk::OpSetBase == Pm4::IT_SET_BASE &&
+              Walk::OpEventWrite == Pm4::IT_EVENT_WRITE && Walk::RPushMarker == Pm4::R_PUSH_MARKER &&
+              Walk::RPopMarker == Pm4::R_POP_MARKER && Weave::Cut::OpDispatchDirect == Pm4::IT_DISPATCH_DIRECT &&
+              Weave::Cut::OpDispatchIndirect == Pm4::IT_DISPATCH_INDIRECT);
 static_assert(Walk::Length(0xc0073a00u) == 9u && Walk::Opcode(0xc0073a00u) == Pm4::IT_DISPATCH_DRAW_PREAMBLE);
 
 namespace {
@@ -140,6 +144,17 @@ struct WorkerOps {
 			return 0;
 		}
 		return dwords;
+	}
+	// (18/12) EVENT_WRITE de vaciado parcial: su barrera en el sitio (WeaveTurn::WorkerFlush); si no, recorte.
+	uint32_t Flush(const uint32_t* p, uint64_t left, const char*& why) {
+		const uint32_t dwords = Walk::Length(p[0]);
+		if (dwords > left) {
+			why = "evento";
+			return 0;
+		}
+		why = Libs::Graphics::WeaveTurn::WorkerFlush(cp, p);
+		if (why == nullptr) why = TakeDistrust();
+		return why != nullptr ? 0 : dwords;
 	}
 	uint32_t Draw(const uint32_t* p, uint64_t left, const char*& why) {
 		uint32_t taken = 0;

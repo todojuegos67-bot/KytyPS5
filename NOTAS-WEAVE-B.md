@@ -648,6 +648,43 @@ imagen-nula ~130, programa-ocupado ~15; tramos cortos ~25 000 (mas de la mitad d
 - syn4 Linux 0 errores, mingw solo pthread.h:236 (base). Simbolos (nm): todo definido. apagado-identico.sh OK (bloques
   "(17-12) solo weave" anadidos a apagado.py; la subida pequena vive en weaveTurn.cpp).
 
+## HECHO 18/12: subida grande, vaciados parciales, marcadores, SET_BASE y ola del CS (log c29db6c9f: 556 parcelas, 0 aceptadas)
+Log (presentacion): subida 90 % (mas de 16 KiB 445, GPU-modificada 79), registros:m_sh_ctx 40, programa-ocupado 9,
+registros:m_draw_indirect_args_base_addr 4; tramos cortos cerrados por 0x10 14 168, 0x46 8 822, 0x11 299, 0x50 147.
+- OPCODES (pm4.h): 0x10 NOP (con codigo propio R: marcadores 0x0B/0x0C, ACQUIRE/RELEASE_MEM 0x14/0x18, flip 0x17...),
+  0x46 EVENT_WRITE (log [mesh-args-scan]: 0x407 = CS_PARTIAL_FLUSH y 0x410 = PS_PARTIAL_FLUSH, indice 4; TriggerEvent ->
+  EmitPartialFlushBarrier: una barrera y nada mas), 0x11 SET_BASE (CpOpSetBase: base de argumentos indirectos), 0x50
+  DMA_DATA (copia/relleno de memoria: sigue cortando).
+- SUBIDA: WeaveStreamCopy copia a la losa hasta SlabRingBytes (256 KiB) en vez de 16 KiB (alineacion max(uniforme,
+  almacenamiento)). El hilo GPU, por encima de 16 KiB, sincroniza el bufer de la cache con los mismos bytes (region solo
+  CPU-modificada); el worker no toca la cache, los bytes van enteros al ReadLog (relectura en el empalme) y
+  WeaveStreamStill. Lo que no cabe: anillo-lleno -> recorte. Memoria: losas sin cambio (0 MiB); ReadLog con su tope de
+  siempre (4 MiB por worker). Linea [weave] subida: "de mas de 16 KiB N".
+- REGISTROS m_draw_indirect_args_base_addr: el lector cortaba en SET_BASE (0x11) sin aplicarlo y seguia en paso.
+  Ahora Walk::Classify lo da como Register (solo con 4 dwords, indice 1, tipo <=1: lo demas seria EXIT): lo aplican el
+  lector y el worker con CpOpSetBase y la parcela ya no se corta ahi.
+- REGISTROS m_sh_ctx: DispatchDirect/DispatchIndirect hacen m_sh_ctx.SetCsWaveSize (graphicsRun.cpp ~4547/4646); el
+  lector cortaba en el dispatch sin aplicarlo. Ahora StateOnly lo aplica (como DrawPrepScanner); dispatch o SET_BASE con
+  predicado: pierde el paso (Cut::LosesStepPredicated).
+- 0x46: Walk::Kind::Flush (EVENT_WRITE de 2 dwords, tipos 7/0xF/0x10). El lector no cambia nada; el worker graba la
+  misma barrera (CommandProcessor::WeaveFlushBarrier: EndRendering + barrera completa, sin el mutex del renderizador)
+  en su sitio; si hay KYTY_PRECISE_FLUSHES, ventanas de SyncToggle o capas skip/sink: recorte ("evento-toggle"/"evento-
+  capa"). Hilo GPU: TriggerEvent dentro del tramo empalmado (WeaveTurn::SplicedFlush) no graba la barrera (si el
+  DrainProtectionHelper). Otros eventos siguen cortando.
+- 0x10: NOP de marcadores (R 0x0B/0x0C) -> Skip (el hilo GPU los sigue haciendo: solo registro, PassCost, BlackBox y el
+  nombre que mira la imagen sin HUD antes de cada dispatch). Los demas NOP con codigo siguen cortando; linea nueva
+  "NOP por codigo" en [weave] tramos cortos para ver cuales quedan.
+- programa-ocupado: tras los 64 try_lock, sigue con try_lock + ceder hasta 300 us (nunca espera en el mutex).
+- SIMULACION sim-camino (weave-walk.h/weave-cut.h/weave.cpp REALES) con EVENT_WRITE, marcadores, SET_BASE y dispatch de
+  ola; comprueba el FLUJO GRABADO entero de cada envio (draws y barreras, cada uno una vez y en su orden): 200 000 envios,
+  1 017 752 eventos (20 750 grabados por workers), 0 DIFERENCIAS, 0 DESCUADRES, 0 flujos distintos. ESCRIBE_TABLAS=2 y
+  ESCENARIO=computo OK. Errores metidos: 12 (barrera doble) 1 532 flujos distintos; 13 (worker sin barrera) 647; 14
+  (barrera al final del tramo) 635; 16 (worker sin SET_BASE) 553 dif.; 15 (lector sin ola) solo mas rechazos
+  "registros" (control); 1-5, 9 cazados como antes. TSan 0 avisos. sim-subida con lecturas grandes: 200 000 parcelas,
+  0 diferencias; BUGX 1 (241), 2 (140), 3 (ReadLog con media copia: 3) cazados; TSan 0 avisos. sim-estado 0/0.
+- syn4 Linux 0 errores; mingw solo pthread.h:236 (base). apagado-identico.sh OK (SplicedFlush/WorkerFlush/WeaveFlushBarrier
+  anadidos). Macros de Windows revisadas en lo nuevo (sin min/max/small/near/far/interface como nombres).
+
 ## PENDIENTE EXACTO del camino 2
 (2d)-(2j) HECHO. Siguiente, segun el log de la partida: los motivos [weave] principales. Pedido para despues de 2h:
 relajar ObtainBufferNoCreate para una region modificada por la GPU que no cambia hasta el empalme (motivo "subida"),

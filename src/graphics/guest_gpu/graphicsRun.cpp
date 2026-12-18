@@ -5225,7 +5225,11 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 		// CsPartialFlush, GsPartialFlush, PsPartialFlush.
 		case 0x00000007:
 		case 0x0000000f:
-		case 0x00000010: EmitPartialFlushBarrier(event_type); break;
+		case 0x00000010:
+			// wolv-weave-b (18/12): dentro de un tramo empalmado el worker ya grabo esta barrera en su sitio.
+			if (Weave::Active() && WeaveTurn::SplicedFlush()) break;
+			EmitPartialFlushBarrier(event_type);
+			break;
 		// CbDbDataWritebackInvalidate, CbDataWritebackInvalidate.
 		case 0x00000016:
 		case 0x00000031:
