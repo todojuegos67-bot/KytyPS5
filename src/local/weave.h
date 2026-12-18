@@ -61,6 +61,8 @@ void ReadSwitches();
 // since the last take ([fps-juego]).
 void NoteGameFlip() noexcept;
 [[nodiscard]] uint64_t TakeGameFlips() noexcept;
+// (18/12 b) Nanosegundos de los workers haciendo parcelas desde el ultimo take ([weave] coste).
+[[nodiscard]] uint64_t TakeWorkerNs() noexcept;
 // What an unset KYTY_RENDER_CORE stands for (the start line names it): null, no core kept.
 [[nodiscard]] const char* RenderCoreFallback() noexcept;
 // The resolved worker count (0 when stood down).

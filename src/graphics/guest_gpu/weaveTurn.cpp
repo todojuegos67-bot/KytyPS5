@@ -237,6 +237,7 @@ std::shared_ptr<const std::vector<uint32_t>> ReadCommands(const Weave::Feed& fee
 std::atomic<uint64_t>                  g_short_draws {0};
 std::array<std::atomic<uint64_t>, 258> g_short_cut {};
 std::array<std::atomic<uint64_t>, 64>  g_short_nop_r {}; // (18/12) los NOP que cierran, por su codigo propio
+std::array<std::atomic<uint64_t>, 64>  g_short_event {}; // (18/12 b) los EVENT_WRITE que cierran, por tipo de evento
 
 // Ponerse en paso: el estado del hilo GPU al empezar el envio `sequence`. False: el hilo GPU ya lo habia empezado (o
 // el weave para): ese envio se salta.
@@ -361,6 +362,9 @@ bool ReadSubmission(CommandProcessor& cp, const Weave::Feed& feed) {
 				g_short_cut[what].fetch_add(1, std::memory_order_relaxed);
 				// (18/12) un NOP que cierra: su codigo propio (KYTY_PM4_R).
 				if (what == Walk::OpNop) g_short_nop_r[((*copy)[at] >> 2u) & 0x3fu].fetch_add(1, std::memory_order_relaxed);
+				// (18/12 b) un EVENT_WRITE que cierra: su tipo de evento (los de vaciado parcial ya no cierran).
+				if (what == Walk::OpEventWrite && at + 1 < copy->size())
+					g_short_event[(*copy)[at + 1] & 0x3fu].fetch_add(1, std::memory_order_relaxed);
 				Weave::AbandonParcel(*parcel);
 			}
 			parcel = nullptr;
@@ -515,32 +519,14 @@ const char* CheckWrites(TextureCache& cache, const Weave::Result& result, const 
 }
 
 // El hilo GPU en el primer draw de la parcela: espera al worker si va bien, comprueba y empalma, o la suelta.
-void Open(CommandProcessor& cp, Weave::Parcel& parcel, const uint32_t* packet) { // (WeaveTurn::Open)
+void OpenBody(CommandProcessor& cp, Weave::Parcel& parcel, const uint32_t* packet) { // (WeaveTurn::Open)
 	g_stats.opened++;
-	auto state = parcel.state.load(std::memory_order_acquire);
+	const auto state = parcel.state.load(std::memory_order_acquire);
 	if (state == Weave::Parcel::Cut) return Reject(parcel, "sin-worker");
-	if (state == Weave::Parcel::Taken) {
-		// Mientras el worker avanza (o hasta 4 ms): hacerla aqui costaria lo mismo que lo que le queda.
-		using Clock         = std::chrono::steady_clock;
-		auto     last_move  = Clock::now();
-		uint64_t progress   = parcel.progress.load(std::memory_order_relaxed);
-		const auto deadline = last_move + std::chrono::milliseconds(4);
-		for (uint32_t spin = 0; (state = parcel.state.load(std::memory_order_acquire)) == Weave::Parcel::Taken; ++spin) {
-			SpinPause();
-			if ((spin & 255u) != 0) continue;
-			const auto now = Clock::now();
-			if (const auto at = parcel.progress.load(std::memory_order_relaxed); at != progress) {
-				progress  = at;
-				last_move = now;
-			}
-			if (now > deadline || now - last_move > std::chrono::microseconds(500)) break;
-		}
-	}
-	if (state != Weave::Parcel::Done) {
-		// (Red de seguridad: el hilo GPU deja de esperar y hace los draws el mismo; cuenta en "esperas cortadas".)
-		if (state == Weave::Parcel::Taken) Weave::NoteCutWait();
-		return Reject(parcel, "worker-tarde");
-	}
+	// (18/12 b) El hilo GPU no espera nunca al worker (antes hasta 4 ms por parcela): si no la tiene terminada al llegar,
+	// la hace el mismo como sin el weave ("worker-sin-terminar"). Asi el weave no puede costar mas que sus comprobaciones.
+	if (state == Weave::Parcel::Taken) return Reject(parcel, "worker-sin-terminar");
+	if (state != Weave::Parcel::Done) return Reject(parcel, "worker-tarde");
 	auto& result = *parcel.result;
 	if (result.spoiled || result.lost || result.chunks == nullptr || result.chunks->failed)
 		return Reject(parcel, result.reason != nullptr ? result.reason : "grabacion");
@@ -605,6 +591,16 @@ void Open(CommandProcessor& cp, Weave::Parcel& parcel, const uint32_t* packet) {
 		if (parcel.draws > result.made.size()) g_stats.draws_left += parcel.draws - result.made.size();
 	}
 	Weave::PassParcel(parcel);
+}
+
+// (18/12 b) El coste del weave en el hilo GPU: abrir, comprobar, empalmar o rechazar (la linea [weave] coste).
+uint64_t g_gpu_open_ns = 0, g_gpu_opens = 0;
+void Open(CommandProcessor& cp, Weave::Parcel& parcel, const uint32_t* packet) {
+	const auto start = std::chrono::steady_clock::now();
+	OpenBody(cp, parcel, packet);
+	g_gpu_open_ns += static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+	g_gpu_opens++;
 }
 
 void Report() {
@@ -710,6 +706,14 @@ void Report() {
 				std::snprintf(item, sizeof(item), "%sR0x%02X %llu", nops.empty() ? "" : ", ", r, static_cast<unsigned long long>(n));
 				nops += item;
 			}
+		std::string events;
+		for (uint32_t t = 0; t < g_short_event.size(); t++)
+			if (const uint64_t n = g_short_event[t].exchange(0, std::memory_order_relaxed); n != 0) {
+				char item[32];
+				std::snprintf(item, sizeof(item), "%s0x%02X %llu", events.empty() ? "" : ", ", t, static_cast<unsigned long long>(n));
+				events += item;
+			}
+		std::printf("[weave] tramos cortos: EVENT_WRITE por tipo: %s\n", events.empty() ? "-" : events.c_str());
 		std::printf("[weave] tramos cortos: draws %llu; cerrados por: %s; NOP por codigo: %s\n",
 		            static_cast<unsigned long long>(g_short_draws.exchange(0, std::memory_order_relaxed)),
 		            list.empty() ? "-" : list.c_str(), nops.empty() ? "-" : nops.c_str());
@@ -718,6 +722,21 @@ void Report() {
 	std::printf("[weave] recortadas %llu de %llu aceptadas (draws dejados al hilo GPU %llu); motivos del recorte: %s\n",
 	            static_cast<unsigned long long>(g_stats.cut), static_cast<unsigned long long>(g_stats.accepted),
 	            static_cast<unsigned long long>(g_stats.draws_left), cut_top.c_str());
+	{
+		// (18/12 b) Lo que cuesta el weave por fotograma del juego: hilo GPU (abrir/comprobar/empalmar/rechazar las
+		// parcelas, y lo que espera en el walk_mutex de un programa que tiene un worker) y workers (suma de todos).
+		const double frames  = flips != 0 ? static_cast<double>(flips) : 1.0;
+		const uint64_t waits = WeaveProgram::g_gpu_walk_waits.exchange(0, std::memory_order_relaxed);
+		const uint64_t wait_ns = WeaveProgram::g_gpu_walk_wait_ns.exchange(0, std::memory_order_relaxed);
+		const uint64_t worker_ns = Weave::TakeWorkerNs();
+		std::printf("[weave] coste por fotograma: hilo GPU %.3f ms en %llu parcelas (abrir/comprobar/empalmar/rechazar) + "
+		            "%.3f ms esperando walk_mutex (%llu veces); workers %.3f ms (suma)\n",
+		            static_cast<double>(g_gpu_open_ns) / 1e6 / frames, static_cast<unsigned long long>(g_gpu_opens),
+		            static_cast<double>(wait_ns) / 1e6 / frames, static_cast<unsigned long long>(waits),
+		            static_cast<double>(worker_ns) / 1e6 / frames);
+		g_gpu_open_ns = 0;
+		g_gpu_opens   = 0;
+	}
 	std::printf("[fps-juego] %.1f (flips del juego en %.1f s)\n", static_cast<double>(flips) / elapsed, elapsed);
 	std::fflush(stdout);
 	g_stats.opened = g_stats.accepted = g_stats.distrusted = g_stats.late = 0;

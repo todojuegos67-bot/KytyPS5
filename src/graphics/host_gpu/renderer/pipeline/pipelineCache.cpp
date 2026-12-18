@@ -3901,7 +3901,7 @@ struct PipelineCache::ProgramCache {
 	                                ShaderType stage, const char* stage_name, uint64_t hash) {
 		bool ok = false;
 		{
-			std::lock_guard walk_lock(source.walk_mutex);
+			const auto walk_lock = WeaveProgram::GpuWalkLock(source.walk_mutex);
 			source.prepared_serial = 0;
 			ok = ShaderRecompiler::IR::MaterializeResources(source.resource_plan, runtime,
 			                                                source.resources, source.specialization);
@@ -4724,7 +4724,7 @@ struct PipelineCache::ProgramCache {
 					materialized = true;
 					if (repeat_stats) g_srt_repeat.scanned++;
 				} else {
-					std::lock_guard walk_lock(entry->second.walk_mutex);
+					const auto walk_lock = WeaveProgram::GpuWalkLock(entry->second.walk_mutex);
 					entry->second.prepared_serial = 0;
 					const auto walk_begin = std::chrono::steady_clock::now();
 					entry->second.resources.srt_verify.clear();
@@ -6774,7 +6774,7 @@ struct PipelineCache::ProgramCache {
 		};
 		runtime.page_userdata = &cache;
 		runtime.page_shift    = 12;
-		std::lock_guard walk_lock(entry.walk_mutex);
+		const auto walk_lock = WeaveProgram::GpuWalkLock(entry.walk_mutex);
 		return ShaderRecompiler::IR::MaterializeResources(entry.resource_plan, runtime,
 		                                                  entry.resources, entry.specialization);
 	}
@@ -6842,7 +6842,7 @@ struct PipelineCache::ProgramCache {
 		const auto specialization = entry.specialization;
 		bool       ok             = false;
 		{
-			std::lock_guard walk_lock(entry.walk_mutex);
+			const auto walk_lock = WeaveProgram::GpuWalkLock(entry.walk_mutex);
 			ok = ShaderRecompiler::IR::MaterializeResources(entry.resource_plan, runtime,
 			                                                entry.resources, entry.specialization);
 		}
@@ -7031,7 +7031,7 @@ struct PipelineCache::ProgramCache {
 		}
 		bool ok = false;
 		{
-			std::lock_guard walk_lock(entry->walk_mutex);
+			const auto walk_lock = WeaveProgram::GpuWalkLock(entry->walk_mutex);
 			result.resources.srt_verify.clear();
 			t_srt_verify = SrtVerifyProgram(entry->resource_plan, stage, params.hash)
 			                   ? &result.resources.srt_verify
@@ -7148,7 +7148,7 @@ struct PipelineCache::ProgramCache {
 				fresh_runtime.gpu_fills = &fresh.gpu_fills;
 			}
 			{
-				std::lock_guard walk_lock(entry.walk_mutex);
+				const auto walk_lock = WeaveProgram::GpuWalkLock(entry.walk_mutex);
 				ok = ShaderRecompiler::IR::MaterializeResources(entry.resource_plan, fresh_runtime,
 				                                                fresh, fresh_specialization);
 			}

@@ -690,6 +690,27 @@ registros:m_draw_indirect_args_base_addr 4; tramos cortos cerrados por 0x10 14 1
 relajar ObtainBufferNoCreate para una region modificada por la GPU que no cambia hasta el empalme (motivo "subida"),
 solo con una simulacion con el empalme real que de 0 lecturas viejas.
 
+
+## (18/12 b) COSTE del weave (f36594bc3: 21 FPS frente a 28 de c29db6c9f)
+- Causa por el codigo: el hilo GPU ESPERA al worker en WeaveTurn::Open (hasta 4 ms por parcela mientras avanza) y
+  el worker de f36594bc3 tarda mas: insiste 300 us en el walk_mutex de un programa (try_lock + ceder) y, al cogerlo,
+  el hilo GPU (lock_guard en pipelineCache.cpp, 6 sitios) se queda esperando a que el worker recorra el plan (con
+  lecturas de hasta 256 KiB). Las copias grandes NO son el coste: los rechazos (>256 KiB, GPU-modificada) salen antes
+  de leer nada, y lo copiado son 306 KiB en 5 s.
+- Arreglo: (1) el hilo GPU no espera nunca al worker: parcela no terminada al llegar -> "worker-sin-terminar" y la hace
+  el; (2) fuera la espera extra de 300 us (BusyMicros): vuelve a 64 try_lock; (3) linea nueva "[weave] coste por
+  fotograma": ms del hilo GPU en Open (abrir/comprobar/empalmar/rechazar), ms esperando walk_mutex (GpuWalkLock, solo
+  con Weave::Active()) y ms de los workers (suma); (4) "[weave] tramos cortos: EVENT_WRITE por tipo" (que eventos
+  quedan cortando tras los vaciados parciales).
+- Sin hacer (pendiente, una cosa cada vez): subida como deuda (2) y ACQUIRE_MEM/RELEASE_MEM (3). RELEASE_MEM (R 0x18,
+  CpOpReleaseMem) NO es solo barrera: escribe la etiqueta/valor en memoria, interrupciones y BufferFlush -> sigue
+  cortando. ACQUIRE_MEM (R 0x14, CpOpAcquireMem): no-op con DispatchSync, si no EmitGlobalBarrier -> se puede tratar
+  como el vaciado parcial. 0x15 DISPATCH_DIRECT (computo), 0x24 DRAW_INDIRECT (argumentos en memoria de la GPU).
+- Simulacion: sim-camino 3x200k normal, 3x200k ESCRIBE_TABLAS=2, 3x200k ESCRIBE_TABLAS=2 ESPERA_GPU=1 (la espera
+  antigua): 0 diferencias, 0 descuadres, 0 flujos distintos. TSan (3 variantes) 0 avisos. sim-subida 100k 0 dif.
+  El fallo intermitente de ESCRIBE_TABLAS=2 no salio en 6 tandas. sim-worker no enlaza ya antes (ProcessCpusIdleTime).
+  syn4 Linux 0; mingw solo pthread.h:236 (base). apagado-identico OK (apagado.py: GpuWalkLock == lock_guard).
+
 ## CMD (texto de WEAVE.cmd para I:\WOLVERINE\CMD; el log en I:\WOLVERINE\Wolverine PC\logs-partidas). En el lanzador:
 ## reescalador NINGUNO y frame generation APAGADA; medir en la presentacion del juego; en el log buscar [weave] y [fps-juego].
 ```

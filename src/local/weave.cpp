@@ -84,6 +84,9 @@ constexpr uint32_t CutWaitMs = 50;
 	    .count();
 }
 
+// (18/12 b) Los nanosegundos de los workers haciendo parcelas (TakeWorkerNs).
+std::atomic<uint64_t> g_worker_ns {0};
+
 // A short pause in a spin (x64: PAUSE; elsewhere a yield).
 void SpinPause() {
 #if defined(_M_X64) || defined(__x86_64__)
@@ -355,7 +358,9 @@ void WorkerMain(Runtime& r, uint32_t worker) {
 		// Made while the spin gate is shut too: the gate stops the spinning (WaitPublished blocks), and a parcel left
 		// would be the GPU thread's to make, on the frame's path. Counted, so a window shows the gate shut.
 		if (!SpinGate::Open(false)) LiveCounters::Add(LiveCounters::WeaveParcelsGateSkipped);
+		const int64_t made_from = NowNs(); // (18/12 b) [weave] coste: workers
 		r.bodies.make(worker, parcel);
+		g_worker_ns.fetch_add(static_cast<uint64_t>(NowNs() - made_from), std::memory_order_relaxed);
 		parcel.state.store(Parcel::Done, std::memory_order_seq_cst);
 		if (r.passed[index].load(std::memory_order_seq_cst)) {
 			expected = Parcel::Done;
@@ -489,6 +494,10 @@ void ReadSwitches() {
 void NoteGameFlip() noexcept {
 	if (Enabled()) [[unlikely]]
 		g_game_flips.fetch_add(1, std::memory_order_relaxed);
+}
+
+uint64_t TakeWorkerNs() noexcept {
+	return g_worker_ns.exchange(0, std::memory_order_relaxed);
 }
 
 uint64_t TakeGameFlips() noexcept {

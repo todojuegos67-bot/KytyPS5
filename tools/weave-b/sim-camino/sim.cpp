@@ -843,8 +843,11 @@ int main(int argc, char** argv) {
 						auto& parcel = Weave::ParcelAt(serial);
 						g_s.opened++;
 						auto state = parcel.state.load(std::memory_order_acquire);
+						// (18/12 b) Como WeaveTurn::Open: el hilo GPU no espera al worker (ESPERA_GPU=1: la espera de
+						// 4 ms de antes, para seguir probando el empalme con muchas aceptadas).
+						static const bool wait_gpu = std::getenv("ESPERA_GPU") != nullptr && std::getenv("ESPERA_GPU")[0] == '1';
 						const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4);
-						while (state == Weave::Parcel::Taken && std::chrono::steady_clock::now() < deadline)
+						while (wait_gpu && state == Weave::Parcel::Taken && std::chrono::steady_clock::now() < deadline)
 							state = parcel.state.load(std::memory_order_acquire);
 						const auto reject = [&](uint64_t& counter) {
 							counter++;

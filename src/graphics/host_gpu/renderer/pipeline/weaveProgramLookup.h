@@ -14,6 +14,7 @@
 
 #include "local/weave.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -65,10 +66,29 @@ struct Lookup {
 };
 
 // Reintentos de try_lock del walk_mutex de un programa antes de "programa-ocupado" (cada uno cede el hilo).
-// (18/12) Ademas de los BusyTries, se sigue probando (try_lock y ceder, nunca esperando en el mutex) hasta BusyMicros:
-// el log del 18/12 daba "programa-ocupado" en ~2 % de las parcelas con 64 cesiones.
-inline constexpr uint32_t BusyTries  = 64;
-inline constexpr uint32_t BusyMicros = 300;
+// (18/12 b) Sin la espera extra de 300 us de f36594bc3: un worker que insiste se queda el walk_mutex justo cuando el hilo
+// GPU lo pide para el mismo programa (lock_guard: el hilo GPU espera) y retrasa su parcela (el hilo GPU la espera en
+// el empalme). "programa-ocupado" es un recorte barato; la espera del hilo GPU no.
+inline constexpr uint32_t BusyTries = 64;
+
+// (18/12 b) El walk_mutex en los hilos que no son workers (hilo GPU, escaner): con el weave activo, la espera se mide
+// (la linea [weave] coste). Sin el weave: lock() como el lock_guard de antes.
+inline std::atomic<uint64_t> g_gpu_walk_waits {0}, g_gpu_walk_wait_ns {0};
+[[nodiscard]] inline std::unique_lock<std::mutex> GpuWalkLock(std::mutex& mutex) {
+	if (!Weave::Active()) [[likely]]
+		return std::unique_lock<std::mutex>(mutex);
+	std::unique_lock<std::mutex> lock(mutex, std::try_to_lock);
+	if (!lock.owns_lock()) {
+		const auto start = std::chrono::steady_clock::now();
+		lock.lock();
+		g_gpu_walk_waits.fetch_add(1, std::memory_order_relaxed);
+		g_gpu_walk_wait_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                                                       std::chrono::steady_clock::now() - start)
+		                                                       .count()),
+		                             std::memory_order_relaxed);
+	}
+	return lock;
+}
 
 // Las lecturas de memoria del juego de una parcela, con sus bytes exactos (sin hash: sin colisiones).
 class ReadLog {
@@ -197,13 +217,6 @@ template <class State, class Map, class Set, class Key, class WalkFn, class Fits
 		for (uint32_t i = 0; i < BusyTries && !walk_lock.owns_lock(); i++) {
 			std::this_thread::yield();
 			(void)walk_lock.try_lock();
-		}
-		if (!walk_lock.owns_lock()) {
-			const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(BusyMicros);
-			while (!walk_lock.owns_lock() && std::chrono::steady_clock::now() < until) {
-				std::this_thread::yield();
-				(void)walk_lock.try_lock();
-			}
 		}
 		if (!walk_lock.owns_lock()) {
 			return miss(Miss::Busy);

@@ -24,6 +24,7 @@
 #   #include de weaveTurn.h
 #   Las puertas se quitan en los dos lados (la base de 2g, 61d1fe554, ya las tiene; 419e12b5d solo tiene las de (d)).
 #   Siempre: public:/private: nuevos (no cambian el codigo).
+#   (18/12 b) const auto walk_lock = WeaveProgram::GpuWalkLock(m) -> std::lock_guard walk_lock(m)
 # Uso: apagado.py <arbol> <base> fichero...
 import difflib, re, subprocess, sys
 G2 = True  # (2g: siempre; --2g se acepta por compatibilidad)
@@ -37,6 +38,9 @@ def strip_weave_blocks(s):
     s = re.sub(r'namespace Libs::Graphics \{\nbool WeaveProgramReadsStill\(const WeaveProgram::ReadLog& reads\) \{\n'
                r'\treturn WeaveProgramReadsStillImpl\(reads\);\n\}\n\} // namespace Libs::Graphics\n', '', s)
     s = s.replace('WeaveProgramReadsStillImpl', 'WeaveProgramReadsStill')
+    # (18/12 b) El walk_mutex del hilo GPU con la espera medida: GpuWalkLock(m) sin Weave::Active() es
+    # std::unique_lock(m) (lock() al construir, unlock() al salir), lo mismo que el std::lock_guard de la base.
+    s = re.sub(r'const auto walk_lock = WeaveProgram::GpuWalkLock\(([^;]*?walk_mutex)\);', r'std::lock_guard walk_lock(\1);', s)
     s = re.sub(r'\{\s*(//[^\n]*\n\s*)*std::unique_lock weave_lock\(m_dirty_ranges_mutex, std::defer_lock\);\s*'
                r'if \(Weave::Active\(\)\) \[\[unlikely\]\] \{\s*weave_lock\.lock\(\);\s*\}\s*'
                r'(for \(const auto \[from, to\]: unwritten\) \{\s*m_gpu_modified_ranges\.Subtract\(from, to - from\);\s*\})\s*\}',
