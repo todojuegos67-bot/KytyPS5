@@ -10,6 +10,9 @@
 #include "loader/systemContent.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 
 namespace Libs {
 
@@ -57,8 +60,29 @@ static bool ensure_chunks_loaded() {
 	return g_chunks_num != 0 || Loader::SystemContentGetChunksNum(&g_chunks_num);
 }
 
+// Wolverine: tras derrotar a Omega Rojo el juego pregunta por trozos (chunks) que no estan en la tabla que lee el
+// emulador y se paraba con "Datos de juego necesarios: el contenido no esta completamente instalado". En PC el juego
+// esta entero en el disco, asi que cualquier trozo cuenta como instalado. KYTY_PLAYGO_ESTRICTO=1 vuelve a la regla
+// antigua (solo los trozos de la tabla). Cada trozo fuera de tabla se apunta una vez en el log.
 static bool is_valid_chunk(uint16_t chunk_id) {
-	return ensure_chunks_loaded() && chunk_id < g_chunks_num;
+	if (ensure_chunks_loaded() && chunk_id < g_chunks_num) {
+		return true;
+	}
+	static const bool strict = [] {
+		const char* v = std::getenv("KYTY_PLAYGO_ESTRICTO");
+		return v != nullptr && v[0] == '1';
+	}();
+	if (strict) {
+		return false;
+	}
+	static std::atomic<uint64_t> logged[1024] {};
+	auto&                        word = logged[(chunk_id >> 6u) & 1023u];
+	const uint64_t               bit  = uint64_t {1} << (chunk_id & 63u);
+	if ((word.fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
+		printf("[playgo] el juego pide el trozo %u (la tabla tiene %u): se da por instalado\n",
+		       static_cast<unsigned>(chunk_id), static_cast<unsigned>(g_chunks_num));
+	}
+	return true;
 }
 
 static bool is_valid_locus(int8_t locus) {
