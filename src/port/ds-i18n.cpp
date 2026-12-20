@@ -208,6 +208,13 @@ const Row kRows[] = {
 	{{"Alto (de serie)", "High (default)", "Alto (padr\xC3\xA3o)", "\xC3\x89lev\xC3\xA9 (par d\xC3\xA9" "faut)", "Alto (predefinito)", "Hoch (Standard)"}},
 	{{"Muy alto (cine)", "Very high (cinematic)", "Muito alto (cinema)", "Tr\xC3\xA8s \xC3\xA9lev\xC3\xA9 (cin\xC3\xA9ma)", "Molto alto (cinema)", "Sehr hoch (Kino)"}},
 	{{"Sin frame generation", "No frame generation", "Sem gera\xC3\xA7\xC3\xA3o de quadros", "Sans g\xC3\xA9n\xC3\xA9ration d'images", "Senza generazione di fotogrammi", "Ohne Bildgenerierung"}},
+	{{"60 FPS clásico", "Classic 60 FPS", "60 FPS clássico", "60 FPS classique", "60 FPS classico", "Klassische 60 FPS"}}, // (modo-60)
+	{{"60 FPS fijos con VSync (o G-Sync): 16,67 ms constantes, como en la PS5. Sin frame generation.",
+	  "Locked 60 FPS with VSync (or G-Sync): a steady 16.67 ms, as on PS5. No frame generation.",
+	  "60 FPS fixos com VSync (ou G-Sync): 16,67 ms constantes, como no PS5. Sem geração de quadros.",
+	  "60 FPS fixes avec VSync (ou G-Sync) : 16,67 ms constants, comme sur PS5. Sans génération d'images.",
+	  "60 FPS fissi con VSync (o G-Sync): 16,67 ms costanti, come su PS5. Senza generazione di fotogrammi.",
+	  "Feste 60 FPS mit VSync (oder G-Sync): konstant 16,67 ms, wie auf der PS5. Ohne Bildgenerierung."}}, // (modo-60)
 	{{"Personalizado (ningun modo)", "Custom (no mode)", "Personalizado (nenhum modo)", "Personnalis\xC3\xA9 (aucun mode)", "Personalizzato (nessuna modalit\xC3\xA0)", "Benutzerdefiniert (kein Modus)"}},
 	{{"Texturas: normales", "Textures: normal", "Texturas: normais", "Textures : normales", "Texture: normali", "Texturen: normal"}},
 	{{"Texturas: nitidas", "Textures: sharp", "Texturas: n\xC3\xADtidas", "Textures : nettes", "Texture: nitide", "Texturen: scharf"}},

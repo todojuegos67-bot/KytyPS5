@@ -2411,7 +2411,8 @@ int main(int argc, char* argv[]) {
 	// generations ran at once, the FSR 3 interpolation queue stalled and the GPU was lost).
 	for (const char* stale: {"KYTY_FSR3_FG", "KYTY_FSR3_FG_FRAMES", "KYTY_FSR3_HUD_LAYER", "KYTY_FSR3_MFG", "KYTY_FSR3_DYNAMIC",
 	                         "KYTY_FRAMEGEN", "KYTY_DLSSG_DYNAMIC", "KYTY_FLIP_DECOUPLE", "KYTY_FLIP_FPS",
-	                         "KYTY_VRR_CAP_FPS", "KYTY_FRAMEGEN_BASE"}) {
+	                         "KYTY_VRR_CAP_FPS", "KYTY_FRAMEGEN_BASE",
+	                         "KYTY_PAD_LATE_MS", "KYTY_DISPLAYED_WAIT"}) { // (modo-60) the fixed / 60 FPS clasico pacing, left from an earlier mode
 		bool set = false;
 		for (const auto& kv: plan.env) set = set || kv.first == stale;
 		if (!set && std::getenv(stale) != nullptr) {

@@ -71,9 +71,12 @@ inline constexpr Pair kDlssX4[] = {{"KYTY_VRR_CAP_FPS", "auto"}, {"KYTY_FRAMEGEN
 inline constexpr Pair kDlssX5[] = {{"KYTY_VRR_CAP_FPS", "auto"}, {"KYTY_FRAMEGEN", "4"}, {"KYTY_FLIP_DECOUPLE", "1"}, {"KYTY_FLIP_FPS", "40"}, {nullptr, nullptr}};
 inline constexpr Pair kDlssX6[] = {{"KYTY_VRR_CAP_FPS", "auto"}, {"KYTY_FRAMEGEN", "5"}, {"KYTY_FLIP_DECOUPLE", "1"}, {"KYTY_FLIP_FPS", "36"}, {nullptr, nullptr}};
 inline constexpr Pair kDlss120[] = {{"KYTY_VRR_CAP_FPS", "auto"}, {"KYTY_FRAMEGEN", "2"}, {"KYTY_FLIP_DECOUPLE", "1"}, {"KYTY_FLIP_FPS", "40"}, {nullptr, nullptr}};
+// (modo-60) 60 FPS clasico: sin frame generation; lo pone BuildLaunch (ds-settings.cpp: vblank 60, KYTY_MODO60...).
+inline constexpr Pair kClasico60[] = {{nullptr, nullptr}};
 inline constexpr Pair kDlssDinamico[] = {{"KYTY_FRAMEGEN", "5"}, {"KYTY_FLIP_DECOUPLE", "1"}, {"KYTY_DLSSG_DYNAMIC", "1"}, {nullptr, nullptr}};
 inline constexpr FgMode kFgModes[] = {
 	{"sin-fg", "Sin frame generation", "sin-fg.json", kSinFg, 0},
+	{"clasico-60", "60 FPS cl\xC3\xA1sico", "sin-fg.json", kClasico60, 0}, // (modo-60)
 	{"amd-x2", "AMD x2", "fsr3.json", kAmdX2, 3},
 	{"amd-x3", "AMD x3", "fsr3-x3.json", kAmdX3, 4},
 	{"amd-x4", "AMD x4", "fsr3-x4.json", kAmdX4, 4},

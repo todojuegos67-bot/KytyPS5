@@ -548,6 +548,29 @@ static int FrameGenFloor() {
 	return floor;
 }
 
+// (modo-60) KYTY_MODO60=1 (the launcher's "60 FPS clasico", frame_generation=clasico-60: 60 Hz vblanks, VSync, no frame
+// generation): the game's 3D frames in the world count as held to one vblank (16.67 ms) for the pad-late read and
+// KYTY_DISPLAYED_WAIT, as the fixed 30x2 / 40x2 / 45x2 modes are, and the [modo-60] line every 10 s. Unset: nothing changes.
+static bool Modo60() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_MODO60");
+		const bool  r = v != nullptr && v[0] == '1';
+		if (r) {
+			std::printf("[modo-60] 60 FPS clasico: vblanks de %u Hz atados al refresco del monitor (o G-Sync), un flip del juego "
+			            "por vblank como mucho, bufer en pantalla como en la consola (KYTY_DISPLAYED_WAIT=%s), mando por numero de "
+			            "fotograma (KYTY_PAD_LATE_MS=%s), sin frame generation\n",
+			            Config::GetVblankFrequency(), std::getenv("KYTY_DISPLAYED_WAIT") ? std::getenv("KYTY_DISPLAYED_WAIT") : "(no)",
+			            std::getenv("KYTY_PAD_LATE_MS") ? std::getenv("KYTY_PAD_LATE_MS") : "(no)");
+			std::fflush(stdout);
+		}
+		return r;
+	}();
+	return on;
+}
+// (modo-60) How the vblanks keep time, for the [modo-60] line: the display's refreshes per vblank (VSync lock), 0: the
+// timer's own clock. Written by the vblank thread when it changes.
+static std::atomic<uint32_t> g_vsync_per_tick {0};
+
 // (Traído de todojuegos67-bot/kytyps5, GPL-2: the flip grid of our port.) KYTY_FLIP_FPS=<fps> (the launcher's fixed
 // frame generation modes: 30, 40 or 45 real fps on its 360 / 840 / 900 Hz vblanks): the game's 3D frames flip at most
 // that often, on whole vblanks, so the real frames reach frame generation at an even rate and none is dropped.
@@ -1213,6 +1236,7 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 		std::fflush(stdout);
 		display_refused  = true;
 		display_per_tick = 0;
+		g_vsync_per_tick.store(0, std::memory_order_relaxed); // (modo-60)
 	};
 	while (!token.stop_requested()) {
 		const auto refresh = std::max(Config::GetVblankFrequency(), 1u);
@@ -1230,6 +1254,7 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 				}
 				std::fflush(stdout);
 				display_per_tick = per_tick;
+				g_vsync_per_tick.store(per_tick, std::memory_order_relaxed); // (modo-60)
 				display_seen     = 0;
 				display_ticks    = 0;
 			}
@@ -2000,6 +2025,62 @@ static void NoteModoFijo(bool fixed, double period_ms) {
 	m.generated_start = gen;
 }
 
+// (modo-60) [modo-60] every 10 s (KYTY_MODO60 only), on the vblank thread at each released flip: the ms between the game's
+// 3D frames in the world (mean, max, how many outside 16.67 +- 1 ms), real fps, how the vblanks keep time and the waits
+// (KYTY_DISPLAYED_WAIT's and the pad-late read's). Menus, movies, cutscenes and loads (or a gap over 500 ms) not counted.
+namespace {
+struct Modo60Stats {
+	std::chrono::steady_clock::time_point start {}, last {};
+	uint32_t                              flips = 0, gaps = 0, out = 0;
+	double                                sum_ms = 0.0, max_ms = 0.0;
+};
+Modo60Stats g_modo60; // vblank thread only
+} // namespace
+static void NoteModo60(bool world) {
+	auto&      m   = g_modo60;
+	const auto now = std::chrono::steady_clock::now();
+	if (m.start == std::chrono::steady_clock::time_point {}) m.start = now;
+	if (world) {
+		if (m.last != std::chrono::steady_clock::time_point {}) {
+			const double ms = std::chrono::duration<double, std::milli>(now - m.last).count();
+			if (ms < 500.0) {
+				m.gaps++;
+				m.sum_ms += ms;
+				m.max_ms = std::max(m.max_ms, ms);
+				if (std::abs(ms - 1000.0 / 60.0) > 1.0) m.out++;
+			}
+		}
+		m.flips++;
+		m.last = now;
+	} else {
+		m.last = {};
+	}
+	const double secs = std::chrono::duration<double>(now - m.start).count();
+	if (secs < 10.0) return;
+	const uint32_t waits  = g_modo_fijo_waits.exchange(0, std::memory_order_relaxed);
+	const double   wait   = static_cast<double>(g_modo_fijo_wait_us.exchange(0, std::memory_order_relaxed)) / 1000.0;
+	double         pad_ms = 0.0;
+	const uint32_t pad_n  = Graphics::AntiLag::TakePadLateSleeps(pad_ms);
+	const uint32_t tick   = g_vsync_per_tick.load(std::memory_order_relaxed);
+	char           sync[96];
+	if (VrrFlips()) std::snprintf(sync, sizeof(sync), "G-Sync/VRR (un flip cada 16,67 ms como mucho)");
+	else if (tick != 0) std::snprintf(sync, sizeof(sync), "VSync atado al monitor (%u refrescos por fotograma, %u Hz)", tick, tick * std::max(Config::GetVblankFrequency(), 1u));
+	else std::snprintf(sync, sizeof(sync), "reloj propio (monitor no multiplo de 60 Hz y sin G-Sync: no puede ir clavado)");
+	if (m.gaps == 0) {
+		std::printf("[modo-60] %.1f s: sin juego en el mundo (menus, videos, cinematicas o cargas: no se mide) | %s\n", secs, sync);
+	} else {
+		std::printf("[modo-60] %.1f s: %.1f fps, frametime media %.2f ms max %.2f ms, fuera de 16,67+-1 ms: %u de %u (%.1f %%) | %s | "
+		            "espera pantalla %u (media %.1f ms), mando %u (media %.1f ms)\n",
+		            secs, m.flips / secs, m.sum_ms / m.gaps, m.max_ms, m.out, m.gaps, 100.0 * m.out / m.gaps, sync, waits,
+		            waits ? wait / waits : 0.0, pad_n, pad_n ? pad_ms / pad_n : 0.0);
+	}
+	std::fflush(stdout);
+	const auto last = m.last;
+	m               = Modo60Stats {};
+	m.start         = now;
+	m.last          = last;
+}
+
 bool FlipQueue::Flip(uint32_t micros, bool between_vblanks) {
 	KYTY_PROFILER_BLOCK("FlipQueue::Flip");
 
@@ -2086,7 +2167,7 @@ bool FlipQueue::Flip(uint32_t micros, bool between_vblanks) {
 		// limit of a game-view frame (never a movie, menu, cinematic or the title) and the flips still queued.
 		const bool   capped = r.frame != nullptr && Graphics::Presenter::IsSceneFrame(*r.frame) &&
 		                    Graphics::Presenter::FlipRateApplies(*r.frame) && !MoviePlaying() && !CinematicPlaying() &&
-		                    !CutsceneHeld() && PlayerInputSeen() && std::max(floor, r.cfg->flip_rate) > 0;
+		                    !CutsceneHeld() && PlayerInputSeen() && (std::max(floor, r.cfg->flip_rate) > 0 || Modo60()); // (modo-60) one vblank: 16.67 ms
 		const double cap_ms = capped ? 1000.0 * static_cast<double>(std::max(floor, r.cfg->flip_rate) + 1) /
 		                                   std::max(Config::GetVblankFrequency(), 1u)
 		                             : 0.0;
@@ -2098,6 +2179,7 @@ bool FlipQueue::Flip(uint32_t micros, bool between_vblanks) {
 		if (FlipFpsFloor() > 0)
 			NoteModoFijo(capped && floor >= FlipFpsFloor(),
 			             1000.0 * static_cast<double>(FlipFpsFloor() + 1) / std::max(Config::GetVblankFrequency(), 1u));
+		if (Modo60()) NoteModo60(capped); // (modo-60) the game's 3D frames in the world
 	}
 
 	if (r.cfg->opened && !r.cfg->closing && r.cfg->generation == r.generation) {

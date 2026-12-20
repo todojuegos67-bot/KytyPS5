@@ -104,6 +104,15 @@ double PadLateMs() {
 	}();
 	return ms;
 }
+// (modo-60) The shortest flip limit the pad-late read is placed under: 20 ms (30 / 40 / 45 real fps), 15 ms with
+// KYTY_MODO60=1 (the launcher's 60 FPS clasico: its 16.67 ms limit). Without KYTY_MODO60 nothing changes.
+double PadLateMinCap() {
+	static const double min_cap = [] {
+		const char* v = std::getenv("KYTY_MODO60");
+		return v != nullptr && v[0] == '1' ? 15.0 : 20.0;
+	}();
+	return min_cap;
+}
 bool QueueLimitOn() {
 	static const bool on = [] {
 		const char* off = std::getenv("KYTY_LOWLAT_PACE_BEFORE_INPUT");
@@ -167,7 +176,7 @@ void PaceInput() {
 	if (first) g_pad_read_for = g_pad_reserved;
 	if (first) st.reads++;
 	if (!first) {
-	} else if (cap < 20.0 || cap > 45.0 || g_pace_release == steady_clock::time_point {} || now - g_pace_release > milliseconds(200) ||
+	} else if (cap < PadLateMinCap() || cap > 45.0 || g_pace_release == steady_clock::time_point {} || now - g_pace_release > milliseconds(200) ||
 	           ahead < 1 || ahead > 3) {
 		st.idle++;
 	} else {

@@ -346,7 +346,7 @@ std::vector<Row> BuildRows(const Settings& s) {
 		Row r {I18n::T("Frame generation"), I18n::T("AMD: todas las gráficas. DLSS: NVIDIA RTX 40/50. Se aplica al reiniciar el juego.")};
 		if (FixedFg(s)) r.opts.push_back({s.framegen, I18n::T("Fija (Modo Souls): AMD x2")});
 		else
-			for (const char* id: {"sin-fg", "amd-x2", "amd-x3", "amd-x4", "amd-dinamico", "dlss-x2", "dlss-x3", "dlss-x4", "dlss-dinamico"})
+			for (const char* id: {"sin-fg", "clasico-60", "amd-x2", "amd-x3", "amd-x4", "amd-dinamico", "dlss-x2", "dlss-x3", "dlss-x4", "dlss-dinamico"}) // (modo-60)
 				if (g_rt.pc.nvidia || std::strncmp(id, "dlss", 4) != 0) r.opts.push_back({id, I18n::T(FrameGenLabel(id))});
 		r.cur  = find(r.opts, s.framegen);
 		r.kind = 4;
@@ -613,6 +613,9 @@ const Choice kFgOnOff[] = {{"0", "Apagada"}, {"1", "Encendida"}};
 // (menu-simple, 11-30, el usuario) Sin FG lanzada no se puede encender al momento (la swapchain de DLSS-G / el contexto de
 // AMD se crean al arrancar): la fila se ve BLOQUEADA en "Apagada" (una sola opcion); se elige en el lanzador.
 const Choice kFgNueva[] = {{"sin-fg", "Apagada"}};
+// (modo-60) Lanzado con 60 FPS clasico (sin FG; vblank 60 desde el arranque): la fila lo muestra, fija (se cambia en el
+// lanzador o en el menu F1, al reiniciar).
+const Choice kFg60[] = {{"clasico-60", "60 FPS cl\xC3\xA1sico"}};
 std::string FgLaunched() { // (lo que BuildLaunch lanzo de verdad)
 	const Settings& l = g_rt.launched;
 	if (FixedFg(l) || l.equipo_modesto) return "amd-x2";
@@ -1059,7 +1062,7 @@ int NIndex(const NRow& r, const Settings& s) {
 		return 0;
 	}
 	if (r.live == 'g') { // (Frame generation: lo que corre ahora)
-		if (r.choices == kFgFija) return 0;
+		if (r.choices == kFgFija || r.choices == kFg60) return 0; // (modo-60)
 		if (r.choices == kFgNueva) {
 			for (int i = 0; i < r.count; i++)
 				if (s.framegen == r.choices[i].id) return i;
@@ -1155,6 +1158,7 @@ void InstallNative() {
 		const std::string fg = FgLaunched();
 		const int         dl = FixedDlssGenerated(fg);
 		if (FgFija()) r.choices = kFgFija, r.count = 1;
+		else if (fg == "clasico-60") r.choices = kFg60, r.count = 1; // (modo-60)
 		else if (fg == "sin-fg") r.choices = kFgNueva, r.count = 1;
 		else if (dl > 0) r.choices = kFgDlss, r.count = 1 + std::min(dl, 3);
 		else r.choices = kFgOnOff, r.count = 2;
@@ -1162,6 +1166,7 @@ void InstallNative() {
 		            g_rt.launched.framegen.c_str(), fg.c_str(), r.count,
 		            FgFija() ? " (fija por Equipo modesto / Modo Souls: no se puede quitar)"
 		            : fg == "sin-fg" ? " (bloqueada: sin FG al arrancar no se enciende al momento; se elige en el lanzador)"
+		            : fg == "clasico-60" ? " (60 FPS clasico: fija; se cambia en el lanzador o en F1, al reiniciar)"
 		                             : " (al momento: encender / apagar y multiplicador hasta el lanzado)");
 		std::fflush(stdout);
 	}
@@ -2043,6 +2048,8 @@ void NativeTick() {
 			const std::string id = r.choices[v].id;
 			if (r.choices == kFgFija) {
 				std::printf("[reescalado-vivo] FRAMEGEN: fija x2 (Equipo modesto / Modo Souls), sin cambios\n");
+			} else if (r.choices == kFg60) { // (modo-60)
+				std::printf("[reescalado-vivo] FRAMEGEN: 60 FPS clasico (se cambia en el lanzador o en F1, al reiniciar); sin cambios\n");
 			} else if (r.choices == kFgNueva) {
 				std::printf("[reescalado-vivo] FRAMEGEN: bloqueada (no se lanzo con FG: se elige en el lanzador); nada aplicado\n");
 			} else {

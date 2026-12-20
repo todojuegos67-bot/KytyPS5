@@ -685,7 +685,7 @@ std::string SettingsText(const Settings& s) {
 	  << "; Intensidad DLSS 5: baja, media, alta (cuanto se nota el efecto de NVIDIA)\n"
 	  << "dlss5_intensidad=" << s.dlss5_strength << "\n\n"
 	  << "[FrameGeneration]\n"
-	  << "; sin-fg, amd-x2, amd-x3, amd-x4, amd-120, amd-dinámico,\n"
+	  << "; sin-fg, clasico-60 (60 FPS clásico: 60 fijos con VSync, sin FG), amd-x2, amd-x3, amd-x4, amd-120, amd-dinámico,\n"
 	  << "; dlss-x2, dlss-x3, dlss-x4, dlss-x5, dlss-x6, dlss-120, dlss-dinámico (NVIDIA RTX)\n"
 	  << "frame_generation=" << s.framegen << "\n"
 	  << "\n"
@@ -1413,11 +1413,16 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	const auto* fg = FindFg(fg_id);
 	for (const auto& p: Tables::kBaseEnv) env.Set(p.key, p.value);
 	for (int i = 0; i < fg->env_count && fg->env[i].key != nullptr; i++) env.Set(fg->env[i].key, fg->env[i].value);
-	const bool with_fg  = std::strcmp(fg->id, "sin-fg") != 0;
+	// (modo-60) 60 FPS clasico (frame_generation=clasico-60): sin frame generation, el juego a 60 clavados sobre vblanks de
+	// 60 Hz atados al refresco del monitor (2:1 a 120 Hz, 4:1 a 240; con G-Sync cada fotograma al acabar, como mucho uno
+	// cada 16,67 ms), VSync, el mismo bufer en pantalla que en la consola (KYTY_DISPLAYED_WAIT) y el mando leido por
+	// numero de fotograma (KYTY_PAD_LATE_MS) como en los modos fijos 30x2 / 40x2 / 45x2. Un Modo Souls de FG fija manda.
+	const bool clasico60 = !fixed_fg && std::strcmp(fg->id, "clasico-60") == 0;
+	const bool with_fg  = std::strcmp(fg->id, "sin-fg") != 0 && !clasico60;
 	const bool amd_fg   = std::strncmp(fg->id, "amd", 3) == 0;
 	const bool dlss_fg  = std::strncmp(fg->id, "dlss", 4) == 0;
 	// (10-22) Unlocked always (the launcher has no box any more), but in the fixed Souls modes.
-	const bool unlocked = !fixed_fg;
+	const bool unlocked = !fixed_fg && !clasico60; // (modo-60) a 60, no desbloqueado
 	const bool low_ram  = LowRam(s, pc);
 
 	// Super resolution. (10-23) DLSS upscaling with AMD frame generation works: allowed, in the Souls modes too.
@@ -1495,6 +1500,18 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// of CPU plus margin): about 4 ms less input latency.
 	if (fixed_fg)
 		sets.emplace_back("KYTY_PAD_LATE_MS", s.souls_mode == "equilibrado" ? "29" : (s.souls_mode == "ligero-plus" || s.souls_mode == "sin-tirones") ? "33" : "43"); // (11-12) ligero 30x2 (43); (11-14) ligero + 40x2 (33) // (10-25) Anti-Lag+
+	// (modo-60) 25 ms: el periodo (16,67) + 8,3 de CPU del juego, el margen de 40x2 (33 = 25 + 8); anti-lag.cpp lo usa con
+	// un tope de 16,67 solo con KYTY_MODO60. KYTY_MODO60 vacio fuera de este modo (nada cambia).
+	else if (clasico60)
+		sets.emplace_back("KYTY_PAD_LATE_MS", "25");
+	sets.emplace_back("KYTY_MODO60", clasico60 ? "1" : "");
+	if (clasico60) {
+		plan.notes.emplace_back("60 FPS clasico: 60 fps fijos, vblank 60 Hz con VSync (o G-Sync), sin frame generation");
+		// (a 144 / 165 Hz sin G-Sync ningun ritmo de 60 cae en refrescos enteros: 2 y 3 refrescos alternos)
+		if (const int hz = pc.refresh_hz; !s.gsync && hz > 0 && std::abs(hz - 60 * std::max(1, (hz + 30) / 60)) > 1)
+			plan.notes.emplace_back("60 FPS clasico: el monitor va a " + std::to_string(hz) +
+			                        " Hz (no multiplo de 60) y G-Sync esta apagado: 60 no puede ir clavado en pantalla; activa G-Sync o pon el monitor a 60/120/240 Hz");
+	}
 	// (des-particles-fg) Souls ligero (30x2) and ligero + (30x3) only: the particle layer's motion vectors for AMD frame
 	// generation (particle-mv.cpp): fire, sparks, rain, mist and spells interpolated instead of shown at the real 30.
 	// (11-11) Off by default until verified in game (the first build lost the device): KYTY_FG_PARTICLE_MV=1 by hand.
@@ -1643,7 +1660,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	sets.emplace_back("KYTY_LOWLAT_PACE_BEFORE_INPUT", "0");
 	sets.emplace_back("KYTY_FLIP_QUEUE_LIMIT", "0");
 	sets.emplace_back("KYTY_PHASE_PACE", "0");
-	if (fixed_fg) sets.emplace_back("KYTY_DISPLAYED_WAIT", "1"); // (10-25) one frame queued as on the console: 30 / 45 only
+	if (fixed_fg || clasico60) sets.emplace_back("KYTY_DISPLAYED_WAIT", "1"); // (10-25) one frame queued as on the console: 30 / 45 only; (modo-60) and 60
 	// Luz volumetrica (Bajo / Medio / Alto): KYTY_GODRAYS, its sun from the screen-space RT shadow at strength 0 (draws no
 	// shadow). KYTY_RT_SUN=0 (vol25): without the cascade mode the volumetric gets the sun every frame (no fog popping).
 	// (The engine has no sun-fix yet: Luz volumetrica and Sombras sol stay exclusive, the menu turns the other off.)
@@ -2532,7 +2549,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	a       = {"--screen-width", std::to_string(s.width > 0 ? s.width : 2560), "--screen-height",
 	           std::to_string(s.height > 0 ? s.height : 1440), "--console-language", std::to_string(s.language),
 	           "--shader-validation", "false", "--shader-log-direction", "Silent", "--printf-direction", "Silent",
-	           "--vblank-frequency", std::to_string(vblank), "--present-mode", s.vsync ? "Fifo" : "Immediate"};
+	           "--vblank-frequency", std::to_string(vblank), "--present-mode", s.vsync || clasico60 ? "Fifo" : "Immediate"}; // (modo-60) siempre VSync
 	if (s.fullscreen) a.emplace_back("--fullscreen");
 	// (10-27c) The full screen's output resolution (F1 > Pantalla > Resolucion): the monitor in that mode.
 	if (int w = 0, h = 0; s.fullscreen && std::sscanf(s.resolution.c_str(), "%dx%d", &w, &h) == 2 && w > 0 && h > 0)

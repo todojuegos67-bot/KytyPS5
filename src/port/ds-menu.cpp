@@ -2778,6 +2778,9 @@ void Section(const char* title) {
 	ImGui::Spacing();
 }
 
+// (modo-60) The short help of "60 FPS clasico" (frame_generation=clasico-60; ds-settings.cpp BuildLaunch), launcher and F1.
+const char* const kModo60Ayuda = "60 FPS fijos con VSync (o G-Sync): 16,67 ms constantes, como en la PS5. Sin frame generation.";
+
 int FixedDlssGenerated(const std::string& fg) {
 	if (fg == "dlss-x2") return 1;
 	if (fg == "dlss-x3" || fg == "dlss-120") return 2;
@@ -3816,7 +3819,7 @@ void Draw(float width, float height) {
 				case 1: { // Frame generation
 					static std::vector<Choice> modes;
 					modes.clear();
-					for (const char* id: {"sin-fg", "amd-x2", "amd-x3", "amd-x4", "amd-dinamico", "dlss-x2", "dlss-x3", "dlss-x4", "dlss-dinamico"})
+					for (const char* id: {"sin-fg", "clasico-60", "amd-x2", "amd-x3", "amd-x4", "amd-dinamico", "dlss-x2", "dlss-x3", "dlss-x4", "dlss-dinamico"}) // (modo-60)
 						if (nvidia || std::strncmp(id, "dlss", 4) != 0) modes.push_back({id, FrameGenLabel(id)});
 					if (fixed)
 						ImGui::TextColored(kWarn, "%s", I18n::T(s.souls_mode == "equilibrado" ? "Modo Souls equilibrado: frame generation fija en AMD x2 (45 reales, 90 en pantalla)."
@@ -3831,7 +3834,9 @@ void Draw(float width, float height) {
 						ChoiceRow("Anti-Lag", true, kAntiLagDlssg, kAntiLagDlssgCount, s.antilag_dlssg,
 						          "Con la frame generation de NVIDIA (DLSS-G). Reflex: el de NVIDIA (recomendado). Anti-Lag / Ultra: el nuestro con Reflex apagado, para comparar cual va mejor.");
 					}
-					if (nvidia && fg.rfind("dlss", 0) != 0 && fg.rfind("amd", 0) != 0) // (kytyps5) Reflex propio, NVIDIA sin DLSS-G. (17/12) Con la FG de AMD no: ahi va su Anti-Lag
+					if (fg == "clasico-60") // (modo-60) its help instead of Reflex (its own pad timing)
+						ImGui::TextColored(kDim, "%s", I18n::T(kModo60Ayuda));
+					else if (nvidia && fg.rfind("dlss", 0) != 0 && fg.rfind("amd", 0) != 0) // (kytyps5) Reflex propio, NVIDIA sin DLSS-G. (17/12) Con la FG de AMD no: ahi va su Anti-Lag
 						ChoiceRow("Reflex", true, kReflexOwn, kReflexOwnCount, s.reflex,
 						          "NVIDIA sin DLSS-G: Reflex propio (menos retraso del mando). Con DLSS o DLSS-G manda el de NVIDIA. Reiniciar.");
 					if (fg.rfind("amd", 0) == 0) {
@@ -5260,7 +5265,7 @@ void LauncherFrameGen(Settings& s) {
 	BoxBegin("Frame generation");
 	static std::vector<Choice> modes;
 	modes.clear();
-	for (const char* id: {"sin-fg", "amd-x2", "amd-x3", "amd-x4", "amd-dinamico", "dlss-x2", "dlss-x3", "dlss-x4", "dlss-dinamico"})
+	for (const char* id: {"sin-fg", "clasico-60", "amd-x2", "amd-x3", "amd-x4", "amd-dinamico", "dlss-x2", "dlss-x3", "dlss-x4", "dlss-dinamico"}) // (modo-60)
 		if (nvidia || std::strncmp(id, "dlss", 4) != 0) modes.push_back({id, FrameGenLabel(id)});
 	// (ds-pc-port9) Modo Souls ligero / equilibrado / low profile: AMD x2 fixed and its Anti-Lag Ultra (shown, not changeable).
 	const bool  fixed  = FixedFg(s);
@@ -5284,7 +5289,14 @@ void LauncherFrameGen(Settings& s) {
 		            146, 260))
 			s.antilag_mode = al;
 	}
-	if (g_rt.pc.nvidia && s.framegen.rfind("dlss", 0) != 0 && s.framegen.rfind("amd", 0) != 0) // (kytyps5) Reflex propio. (17/12) No con la FG de AMD
+	if (!fixed && s.framegen == "clasico-60") { // (modo-60) its help instead of Reflex (its own pad timing)
+		const float y = RowY();
+		ImGui::SetCursorScreenPos({g_lbox.at.x + U(12), y + U(4)}); // (as LauncherGameSettings' text)
+		ImGui::PushTextWrapPos(g_lbox.at.x + g_lbox.w - U(12) - ImGui::GetWindowPos().x);
+		ImGui::TextColored(kGoldL, "%s", I18n::T(kModo60Ayuda));
+		ImGui::PopTextWrapPos();
+		RowEnd(y, (ImGui::GetCursorScreenPos().y - y) / g_unit + 4);
+	} else if (g_rt.pc.nvidia && s.framegen.rfind("dlss", 0) != 0 && s.framegen.rfind("amd", 0) != 0) // (kytyps5) Reflex propio. (17/12) No con la FG de AMD
 		LChoice("Reflex", kReflexOwn, kReflexOwnCount, s.reflex,
 		        "NVIDIA sin DLSS-G: Reflex propio (menos retraso del mando). Con DLSS o DLSS-G manda el de NVIDIA.", 146, 260);
 	ImGui::EndDisabled();
@@ -12660,7 +12672,7 @@ void InstallMenu(const Runtime& runtime) {
 	MenuNativo::InstallNative(); // (menu-nativo-ui) KYTY_MENU_NATIVO=1: the port's rows in the game's Options > Display
 	const bool        fixed = FixedFg(runtime.launched);
 	const std::string fg    = fixed ? std::string("amd-x2") : runtime.launched.framegen;
-	if (fg != "sin-fg" && !fg.empty()) {
+	if (fg != "sin-fg" && fg != "clasico-60" && !fg.empty()) { // (modo-60) no frame generation
 		PortLive::fg_label  = fixed ? I18n::T(runtime.launched.souls_mode == "equilibrado" ? "MODO SOULS EQUILIBRADO"
 		                               : runtime.launched.souls_mode == "low"       ? "MODO SOULS PC LOW PROFILE"
 		                               : runtime.launched.souls_mode == "ligero-plus" ? "MODO SOULS LIGERO +"
