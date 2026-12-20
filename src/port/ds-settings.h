@@ -395,6 +395,12 @@ std::vector<std::string> Optimize(const PcInfo& pc, Settings* settings);
 // (10-29) The output height (full screen mode / desktop, or the window), and the IBL / tessellation defaults for it
 // (4K: completa + alto, else mitad + medio). ResolveQualityAuto fills an empty ibl / tess with them.
 int  OutputHeight(const Settings& settings, const PcInfo& pc);
+// (cine-auto, 20/12, el usuario) Por que el juego arranca en su modo cinematico (sin tope de 30; la 3D sigue siendo la
+// del reescalador: display mode 5, demonsSoulsRenderSize.cpp InstallForcedMode / gameArgs.cpp RenderConfig_PS5_High):
+// Modo grafico Extremo o PS5 Calidad, Modo Souls extremo, o salida 4K (salvo los modos de rendimiento: PS5 Rendimiento,
+// Optimizado, PC bajos recursos, y los Modos Souls de FG fija). nullptr: modo rendimiento, como siempre.
+// KYTY_CINE_AUTO=0 en el entorno: siempre nullptr (siempre rendimiento, como antes del 20/12).
+const char* CineAutoReason(const Settings& settings, const PcInfo& pc);
 void SetQualityForOutput(Settings* settings, int out_h);
 void ResolveQualityAuto(Settings* settings, const PcInfo& pc);
 // Ray tracing rows (Reflejos, Antorchas, Luz volumetrica, and since 10-28 Oclusion ambiental (8), Luz de antorchas RT (16),

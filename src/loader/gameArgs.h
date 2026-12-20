@@ -17,6 +17,10 @@ bool KbmCameraSpeedRaised();
 
 // The host file a read-only open of `real` should open instead (empty: `real` itself).
 std::filesystem::path RedirectRead(const std::filesystem::path& real);
+// (cine-auto, 20/12) With the super resolution path, RenderConfig_PS5_High (the game's cinematic preset) is read with
+// r_Wants4K = WantsTrinity too: the cinematic mode at display mode 5 with the upscaler's 3D instead of display mode 4's
+// 3840x2160 native. KYTY_CINE_SR=0: its own WantsSuperHigh (as before).
+bool HighConfigToTrinity();
 // A stat of `real`: the size of the copy a read would get (nothing: its own).
 std::optional<uint64_t> RedirectedSize(const std::filesystem::path& real);
 

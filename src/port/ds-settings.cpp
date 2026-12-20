@@ -1504,9 +1504,11 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 				            Ds3d(res_out_h, ratio));
 		}
 		const int r3 = upscaler.empty() || ratio <= 0 ? fixed_3d : static_cast<int>(Ds3d(res_out_h, ratio));
-		plan.notes.emplace_back("modo grafico " + s.ps5_mode + ": 3D fija " + std::to_string(s.render3d) +
-		                        (fixed_limited ? " limitada a la salida " + std::to_string(fixed_3d) : std::string()) + " de " +
-		                        std::to_string(res_out_h) + (upscaler.empty() ? ", TAA del juego" : ", reescalador " + upscaler));
+		// (cine-auto, 20/12) Lo que sale de verdad: la base del modo es la SALIDA; la 3D es la del reescalador (antes decia
+		// "3D fija 2160 de 2160" con DLSS Calidad, cuando la 3D era 1440: log 20261220-224253-683).
+		plan.notes.emplace_back("modo grafico " + s.ps5_mode + ": salida " + std::to_string(res_out_h) +
+		                        (fixed_limited ? " (base del modo por encima de 4K: 2160)" : std::string()) + ", 3D " + std::to_string(r3) +
+		                        (upscaler.empty() ? " (TAA del juego)" : " (reescalador " + upscaler + ", " + res->id + ")"));
 		std::printf("[modo-ps5] lanzador: modo %s (%s), salida %d, calidad %s ratio %.4g -> 3D %d (pantalla %d, resolucion=%s%s)\n", s.ps5_mode.c_str(),
 		            fixed_3d >= 2160 ? "4K" : (std::to_string(fixed_3d) + "p").c_str(), res_out_h, res->id, ratio, r3, screen_h, s.fullscreen ? s.resolution.c_str() : "ventana", fixed_limited ? ", base por encima de 4K: 2160" : "");
 		const auto w16 = [](int h) { return static_cast<int>(std::lround(h * 16.0 / 9.0 / 2.0)) * 2; };
@@ -1961,13 +1963,26 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	if (!s.aspect.empty() && s.aspect != "16:9") env.Set("KYTY_RENDER_ASPECT", s.aspect);
 	// -ForceMode performance (10-25: 4K no longer forces the cinematic mode: it held the game at 30 real).
 	// (10-28, the emulator launcher) A 4K output starts the game in Cinematico, the other outputs in Rendimiento.
-	bool cine4k = false;
+	bool        cine4k      = false;
+	const char* cine_reason = nullptr; // (cine-auto)
 	if (demons) {
 		int out_h = s.fullscreen && pc.screen_h > 0 ? pc.screen_h : (s.height > 0 ? s.height : 1440);
 		if (int w = 0, h = 0; s.fullscreen && std::sscanf(s.resolution.c_str(), "%dx%d", &w, &h) == 2 && h > 0) out_h = h;
 		// (10-29, the owner) Always Rendimiento (Cinematico held the cutscenes at 30); the cinematic quality comes from
 		// Iluminacion IBL / Teselado (4K defaults: Completa + Alto), first in KYTY_GAME_CONVARS_EXTRA below.
-		env.Set("KYTY_DS_FORCE_MODE", "performance");
+		// (cine-auto, 20/12, el usuario: "cuando ponga modo cinematico o modo extremo deberia ponerse automaticamente en
+		// modo cinematico en el menu, al igual que si pongo 4K") El tope de 30 ya no existe: KYTY_DS_SIXTY_STEP (59.94 y
+		// flip rate 0 en todos los modos; log 20261220-224253-683: al pasar a Cinematico sceVideoOutSetFlipRate(0) y 47-49
+		// fps) y cine60. Con Extremo / PS5 Calidad / Souls extremo / salida 4K el juego arranca en su modo cinematico
+		// (marcado en su menu) y, con la ruta del reescalador, su RenderConfig_PS5_High pide display mode 5 como el de
+		// rendimiento (gameArgs.cpp): la calidad cinematica del juego con la 3D del reescalador (DLSS Calidad 4K = 1440 ->
+		// 2160), nunca el 4K nativo del display mode 4. KYTY_DS_FORCE_MODE_AUTO=1: el cargador vuelve a rendimiento si no
+		// puede garantizar eso (sin la ruta del reescalador con 3D por debajo de la salida, o sin el paso de 60).
+		// KYTY_CINE_AUTO=0: siempre rendimiento, como antes.
+		cine_reason = CineAutoReason(s, pc);
+		env.Set("KYTY_DS_FORCE_MODE", cine_reason != nullptr ? "cinematic" : "performance");
+		if (cine_reason != nullptr) env.Set("KYTY_DS_FORCE_MODE_AUTO", "1");
+		else env.Remove("KYTY_DS_FORCE_MODE_AUTO");
 		cine4k = out_h >= 2160;
 		// (12-10 b) Una linea con todo lo que sale de verdad: modo, 3D, salida del reescalador, modo del juego y pantalla.
 		const int r3d_log = fixed_3d > 0 ? (upscaler.empty() || ratio <= 0 ? fixed_3d : static_cast<int>(Ds3d(res_out_h, ratio)))
@@ -1975,9 +1990,15 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		if (SoulsOwnResolution(s.souls_mode))
 			std::printf("[modo-souls] arranque: modo Souls %s | salida (reescalador y pantalla pedida) %d; el swapchain real: linea [swapchain-real] | 3D %d (%s) | resolucion elegida %s\n",
 			            s.souls_mode.c_str(), res_out_h, r3d_log, upscaler.empty() ? "TAA del juego" : res->id, s.fullscreen ? s.resolution.c_str() : "ventana");
-		std::printf("[modo-arranque] modo %s | 3D %d | salida del reescalador %d (%s) | modo del juego: rendimiento (KYTY_DS_FORCE_MODE=performance, "
-		            "nunca display mode 4) | pantalla pedida %d (el swapchain real: linea [swapchain-real])\n",
-		            s.ps5_mode.c_str(), r3d_log, res_out_h, upscaler.empty() ? "TAA del juego" : upscaler.c_str(), screen_h);
+		const std::string modo_juego =
+		    cine_reason != nullptr
+		        ? std::string("cinematico sin tope 30 (KYTY_DS_FORCE_MODE=cinematic, motivo: ") + cine_reason +
+		              "; 3D " + std::to_string(r3d_log) + (upscaler.empty() ? " con el TAA del juego" : " del reescalador") +
+		              ", display mode 5, nunca el 4K nativo del display mode 4; KYTY_CINE_AUTO=0: rendimiento)"
+		        : std::string("rendimiento (KYTY_DS_FORCE_MODE=performance") +
+		              (std::getenv("KYTY_CINE_AUTO") != nullptr && std::getenv("KYTY_CINE_AUTO")[0] == '0' ? ", KYTY_CINE_AUTO=0" : "") + ")";
+		std::printf("[modo-arranque] modo %s | 3D %d | salida del reescalador %d (%s) | modo del juego: %s | pantalla pedida %d (el swapchain real: linea [swapchain-real])\n",
+		            s.ps5_mode.c_str(), r3d_log, res_out_h, upscaler.empty() ? "TAA del juego" : upscaler.c_str(), modo_juego.c_str(), screen_h);
 		std::fflush(stdout);
 	}
 	if (demons) { // (reescalado-vivo 5) la tabla unica de niveles (LevelConvarsMain), la misma que el menu del juego
@@ -3177,6 +3198,19 @@ int OutputHeight(const Settings& s, const PcInfo& pc) {
 	if (int w = 0, h = 0; s.fullscreen && std::sscanf(s.resolution.c_str(), "%dx%d", &w, &h) == 2 && h > 0) out_h = h;
 	if (const int cap = ModeMaxOutputHeight(s); cap > 0) out_h = std::min(out_h, cap); // (12-10 f)
 	return out_h;
+}
+
+const char* CineAutoReason(const Settings& s, const PcInfo& pc) {
+	if (const char* v = std::getenv("KYTY_CINE_AUTO"); v != nullptr && v[0] == '0') return nullptr;
+	const std::string mode = Ps5ModeOf(s);
+	if (mode == "extremo") return "Modo grafico Extremo";
+	if (mode == "calidad") return "Modo grafico PS5 Calidad (cinematografico)";
+	if (s.souls_mode == "extremo") return "Modo Souls extremo";
+	// Los modos pensados para rendimiento se quedan en el modo rendimiento del juego aunque la salida sea 4K.
+	if (mode == "rendimiento" || mode == "optimizado" || mode == "bajos-recursos" || FixedFg(s) || SoulsOwnResolution(s.souls_mode))
+		return nullptr;
+	if (OutputHeight(s, pc) >= 2160) return "salida 4K (2160p)";
+	return nullptr;
 }
 
 void SetQualityForOutput(Settings* s, int out_h) {

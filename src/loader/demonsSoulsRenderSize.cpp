@@ -1,6 +1,7 @@
 #include "loader/demonsSoulsRenderSize.h"
 #include "loader/demonsSoulsHdOutput.h"
 #include "loader/demonsSoulsSuperResolution.h"
+#include "loader/gameArgs.h" // (cine-auto) RenderConfig_PS5_High a display mode 5
 
 #include "graphics/host_gpu/hostMemory.h"
 #include "graphics/host_gpu/renderer/cache/samplerCache.h"
@@ -20,6 +21,7 @@
 #include <cstring>
 #include <optional>
 #include <span>
+#include <string>
 #include <chrono>
 #include <thread>
 #include <vector>
@@ -485,6 +487,17 @@ uint32_t RenderWidthNow() {
 	return DemonsSoulsSuperResolution::Active() ? TrinityWidth : RenderWidth;
 }
 
+// (cine-auto) The [modo-vivo] watcher's last reading (StartModeWatch).
+static std::atomic<int> g_display_mode {0};
+
+int DisplayModeNow() {
+	return g_display_mode.load(std::memory_order_relaxed);
+}
+
+uint32_t RenderHeightReal() {
+	return DisplayModeNow() == 4 ? ModeHeights[3] : RenderHeightNow();
+}
+
 // (pantalla-vivo, traído de todojuegos67-bot/kytyps5, GPL-2.) Video memory now (MiB; 0: unknown), for the log.
 static unsigned long long VramMiB() {
 	uint64_t usage = 0, budget = 0;
@@ -613,13 +626,133 @@ constexpr std::string_view SavedModeRead =
 // test; je; xor r12d, r12d; cmp eax, 1; setne r12b; store: mov [r14 + 0x64], r12d.
 constexpr std::string_view PresetMode =
     "41 bc 02 00 00 00 e8 ?? ?? ?? ?? 84 c0 75 11 8b 45 ac 85 c0 74 1a 45 31 e4 83 f8 01 41 0f 95 c4 45 89 66 64";
+// The per-mode render setter's step and flip rate tables (InstallSixtyStep).
+constexpr std::string_view SixtyStepSite = "48 8d 0d ?? ?? ?? ?? c5 fa 10 04 81 48 8d 0d ?? ?? ?? ?? 8b 34 81 c5 fa 11 47 28";
+
+// The step / flip rate tables InstallSixtyStep makes 59.94 / 0 (false: KYTY_DS_SIXTY_STEP=0, or not a known build).
+bool SixtyTables(const Program& program, uint64_t* rates_at, uint64_t* flips_at, const char** why) {
+	const char* setting = std::getenv("KYTY_DS_SIXTY_STEP");
+	if (setting != nullptr && std::strcmp(setting, "0") == 0) return *why = "KYTY_DS_SIXTY_STEP=0", false;
+	const auto site = GuestCode::FindUnique(program, GuestCode::Pattern(SixtyStepSite));
+	if (!site) return *why = "the render setter of a known build not found", false;
+	*rates_at = RipTarget(*site, 3, 7);
+	*flips_at = RipTarget(*site, 15, 19);
+	if (!Readable(*rates_at, 16) || !Readable(*flips_at, 16)) return *why = "the mode tables are not readable", false;
+	float   rates[4] {};
+	int32_t flips[4] {};
+	std::memcpy(rates, reinterpret_cast<const void*>(*rates_at), sizeof(rates));
+	std::memcpy(flips, reinterpret_cast<const void*>(*flips_at), sizeof(flips));
+	// (Already 59.94 / 0 everywhere: InstallSixtyStep ran. Else the game's own tables, as 01.007.000 has them.)
+	const bool done = rates[3] == rates[0] && flips[2] == 0 && flips[3] == 0;
+	if (rates[0] < 59.0f || rates[0] > 60.5f || flips[0] != 0 || (!done && flips[2] != 1)) {
+		static thread_local char text[96];
+		std::snprintf(text, sizeof(text), "unexpected mode tables (%.2f, flip %d/%d)", static_cast<double>(rates[0]), flips[0], flips[2]);
+		return *why = text, false;
+	}
+	return true;
+}
+
+// (cine-auto, 20/12) [Ghidra 01.007.000] The game's graphics presets: FUN_0003d610 loads six of them (0x2850 bytes each,
+// the array at obj+0x73e8; obj = q[eboot+0x2ee5228]): 1 RenderConfig_PS5_Perf, 2 RenderConfig_PS5_High, 3
+// RenderConfig_PS5_CharacterCreator, 4 RenderConfig_PS5_Trinity (PS5 Pro; otherwise Perf again), 5
+// RenderConfig_PS5_LowEnergy. FUN_000b43a0 maps the options' mode ([r15+0x64]: 0 performance, 1 cinematic, 2 PS5 Pro)
+// to preset 1 / 2 / 4 and FUN_00041db0 applies it (obj+0x73e0 = the preset in use). The display mode: FUN_009fe5b0 every
+// frame takes r_Wants4K (DAT_02f14870) if set, else r_Wants4K_Game (DAT_02f14878), else 3, and FUN_0090a600 rebuilds the
+// render targets when it differs from renderer+0x3c (renderer = q[eboot+0x2f0a988]). Log 20261220-224253-683: Cinematic
+// chosen in the game's menu went from display mode 5 (DLSS 2560x1440 -> 3840x2160) to 4 (3840x2160 native, no
+// upscaler): VRAM 12.0 -> 14.3 GB (over the 13 GB total) and 47 fps; RenderConfig_PS5_High now asks for mode 5 too
+// (gameArgs.cpp). This watcher logs every change: [modo-vivo].
+constexpr uint64_t GuestBase = 0x900000000ull, RendererPtr = 0x2f0a988ull, PresetsPtr = 0x2ee5228ull, PresetInUse = 0x73e0;
+
+const char* PresetName(int preset) {
+	switch (preset) {
+		case 1: return "rendimiento (RenderConfig_PS5_Perf)";
+		case 2: return "cinematico (RenderConfig_PS5_High)";
+		case 3: return "creador de personaje (RenderConfig_PS5_CharacterCreator)";
+		case 4: return "PS5 Pro (RenderConfig_PS5_Trinity)";
+		case 5: return "bajo consumo (RenderConfig_PS5_LowEnergy)";
+		default: return "desconocido";
+	}
+}
+
+bool ReadGuest(uint64_t address, void* out, size_t size) {
+	return Libs::LibKernel::Memory::NativeGuardedRead(out, reinterpret_cast<const void*>(address), size);
+}
+
+// The game's preset (1-5) and display mode (1-5) now; 0 where not readable yet.
+void ReadGameMode(int* preset, int* mode) {
+	*preset = *mode = 0;
+	uint64_t obj = 0, renderer = 0;
+	int32_t  v   = 0;
+	if (ReadGuest(GuestBase + PresetsPtr, &obj, 8) && obj >= 0x10000 && ReadGuest(obj + PresetInUse, &v, 4) && v >= 1 && v <= 5) *preset = v;
+	if (ReadGuest(GuestBase + RendererPtr, &renderer, 8) && renderer >= 0x10000 && ReadGuest(renderer + 0x3c, &v, 4) && v >= 1 && v <= 5)
+		*mode = v;
+}
+
+void VideoMemory(unsigned long long* used, unsigned long long* budget) {
+	uint64_t u = 0, b = 0;
+	if (!LocalPlatform::QueryVideoMemory(&u, &b)) u = b = 0;
+	*used = u >> 20u, *budget = b >> 20u;
+}
+
+std::string ModeText(int preset, int mode) {
+	char line[256];
+	const uint32_t w = mode == 4 ? ModeWidths[3] : RenderWidthNow(), h = mode == 4 ? ModeHeights[3] : RenderHeightNow();
+	std::snprintf(line, sizeof(line), "modo del juego %s, display mode %d, 3D %ux%u%s, salida %ux%u", PresetName(preset), mode, w, h,
+	              mode == 4 ? " NATIVA (sin reescalador)" : mode == 5 && DemonsSoulsSuperResolution::GameUpscalerOn() ? " (reescalador)" : "",
+	              GameOutputWidth(), GameOutputHeight());
+	return line;
+}
+
+void StartModeWatch() {
+	static std::atomic<bool> started {false};
+	if (started.exchange(true)) return;
+	if (const char* v = std::getenv("KYTY_MODO_VIVO"); v != nullptr && v[0] == '0') return;
+	std::thread([] {
+		int                preset = 0, mode = 0;
+		unsigned long long used = 0, budget = 0;
+		for (unsigned tick = 0;; tick++) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(250));
+			int p = 0, m = 0;
+			ReadGameMode(&p, &m);
+			if (p == 0 || m == 0) continue; // (not running yet, or renderer+0x3c stale while a live 3D change rebuilds)
+			g_display_mode.store(m, std::memory_order_relaxed);
+			if (p == preset && m == mode) {
+				if (tick % 4 == 0) VideoMemory(&used, &budget); // (the "before" of the next change, once a second)
+				continue;
+			}
+			if (preset == 0) {
+				VideoMemory(&used, &budget);
+				std::printf("[modo-vivo] inicio: %s | VRAM %llu / %llu MiB\n", ModeText(p, m).c_str(), used, budget);
+			} else {
+				std::printf("[modo-vivo] cambio en el menu del juego: %s -> %s, display mode %d -> %d | %s | VRAM antes %llu / %llu MiB%s\n",
+				            PresetName(preset), PresetName(p), mode, m, ModeText(p, m).c_str(), used, budget,
+				            m == 4 ? " | AVISO: display mode 4 = 3D 3840x2160 nativa sin reescalador (RenderConfig_PS5_High sin "
+				                     "redirigir: KYTY_CINE_SR=0 o sin la ruta del reescalador)"
+				                   : "");
+				const unsigned long long before = used;
+				std::thread([p, m, before] {
+					std::this_thread::sleep_for(std::chrono::seconds(5));
+					unsigned long long u = 0, b = 0;
+					VideoMemory(&u, &b);
+					std::printf("[modo-vivo] 5 s despues: %s | VRAM %llu / %llu MiB (antes %llu, %+lld MiB)\n", ModeText(p, m).c_str(), u, b,
+					            before, static_cast<long long>(u) - static_cast<long long>(before));
+					std::fflush(stdout);
+				}).detach();
+			}
+			std::fflush(stdout);
+			preset = p, mode = m;
+		}
+	}).detach();
+}
+
 } // namespace
 
 void InstallForcedMode(Program* program) {
+	if (program == nullptr || !Libs::Graphics::DemonsSouls::IsSupportedGame() || program->file_name.filename() != "eboot.bin") return;
+	StartModeWatch(); // (cine-auto) [modo-vivo]: the game's preset / display mode, also without KYTY_DS_FORCE_MODE
 	const char* setting = std::getenv("KYTY_DS_FORCE_MODE");
-	if (setting == nullptr || *setting == 0 || program == nullptr || !Libs::Graphics::DemonsSouls::IsSupportedGame() ||
-	    program->file_name.filename() != "eboot.bin")
-		return;
+	if (setting == nullptr || *setting == 0) return;
 	const std::string_view name(setting);
 	uint32_t               value = 0;
 	if (name == "cinematic") {
@@ -628,6 +761,24 @@ void InstallForcedMode(Program* program) {
 		std::printf("Demon's Souls mode: KYTY_DS_FORCE_MODE=%s is not cinematic or performance; the game's choice kept\n",
 		            setting);
 		return;
+	}
+	// (cine-auto, 20/12) The launcher's automatic cinematic (KYTY_DS_FORCE_MODE_AUTO=1, ds-settings.cpp CineAutoReason)
+	// only where it keeps its promises: no 30 cap (the 59.94 step, InstallSixtyStep after this) and the upscaler's 3D (the
+	// PS5 Pro path with RenderConfig_PS5_High at display mode 5). Else the performance mode, as before.
+	const bool high_sr = GameArgs::HighConfigToTrinity();
+	if (const char* a = std::getenv("KYTY_DS_FORCE_MODE_AUTO"); value == 1 && a != nullptr && a[0] == '1') {
+		uint64_t    rates_at = 0, flips_at = 0;
+		const char* why      = nullptr;
+		if (!SixtyTables(*program, &rates_at, &flips_at, &why)) {
+		} else if (!DemonsSoulsSuperResolution::Active()) {
+			why = "sin la ruta del reescalador (PS5 Pro): el cinematico seria 3840x2160 nativo (display mode 4)";
+		} else if (!high_sr) {
+			why = "KYTY_CINE_SR=0: el cinematico seria 3840x2160 nativo (display mode 4)";
+		}
+		if (why != nullptr) {
+			std::printf("[modo-arranque] cinematico automatico NO aplicado (%s): el juego arranca en su modo rendimiento\n", why);
+			value = 0;
+		}
 	}
 	const auto saved  = GuestCode::FindUnique(*program, GuestCode::Pattern(SavedModeRead));
 	const auto preset = GuestCode::FindUnique(*program, GuestCode::Pattern(PresetMode));
@@ -643,10 +794,17 @@ void InstallForcedMode(Program* program) {
 	uint8_t from_preset[8] {0x41, 0xbc, 0, 0, 0, 0, 0xeb, 0x18};
 	std::memcpy(from_preset + 2, &value, sizeof(value));
 	std::memcpy(reinterpret_cast<void*>(*preset), from_preset, sizeof(from_preset));
+	if (value == 1 && high_sr) {
+		std::printf("Demon's Souls mode: the game starts in its cinematic mode (KYTY_DS_FORCE_MODE; still changeable in its options): "
+		            "its RenderConfig_PS5_High at display mode 5, the 3D %ux%u %s (no 30 cap: KYTY_DS_SIXTY_STEP)\n",
+		            RenderWidthNow(), RenderHeightNow(),
+		            DemonsSoulsSuperResolution::GameUpscalerOn() ? "from the upscaler" : "with the game's TAA (no upscaler chosen)");
+		return;
+	}
 	const char* ratio = std::getenv("KYTY_UPSCALE_RATIO");
 	std::printf("Demon's Souls mode: the game starts in its %s mode (KYTY_DS_FORCE_MODE; still changeable in its options)%s\n",
 	            value == 1 ? "cinematic" : "performance",
-	            value == 1 && (ratio == nullptr || *ratio == 0) ? ", native 3840x2160" : "");
+	            value == 1 && (ratio == nullptr || *ratio == 0 || !high_sr) ? ", native 3840x2160" : "");
 }
 
 // KYTY_DS_SIXTY_STEP (default on, =0 the game's): the per-mode render setter (01.007.000 eboot 0x90090b3a0) reads a
@@ -655,31 +813,17 @@ void InstallForcedMode(Program* program) {
 // by mode. On the emulator's virtual vblank the flips stay at 60, so Cinematic's 1/30 step ran them twice too fast:
 // every mode gets the performance mode's 59.94 and flip rate 0 (Cinematic keeps its 4K picture).
 void InstallSixtyStep(Program* program) {
-	const char* setting = std::getenv("KYTY_DS_SIXTY_STEP");
-	if ((setting != nullptr && std::strcmp(setting, "0") == 0) || program == nullptr ||
-	    !Libs::Graphics::DemonsSouls::IsSupportedGame() || program->file_name.filename() != "eboot.bin")
-		return;
-	const auto site = GuestCode::FindUnique(
-	    *program, GuestCode::Pattern("48 8d 0d ?? ?? ?? ?? c5 fa 10 04 81 48 8d 0d ?? ?? ?? ?? 8b 34 81 c5 fa 11 47 28"));
-	if (!site) {
-		std::printf("Demon's Souls step: the render setter of a known build not found; the game's step kept\n");
+	if (program == nullptr || !Libs::Graphics::DemonsSouls::IsSupportedGame() || program->file_name.filename() != "eboot.bin") return;
+	uint64_t    rates_at = 0, flips_at = 0;
+	const char* why      = nullptr;
+	if (!SixtyTables(*program, &rates_at, &flips_at, &why)) {
+		if (std::strcmp(why, "KYTY_DS_SIXTY_STEP=0") != 0) std::printf("Demon's Souls step: %s; the game's step kept\n", why);
 		return;
 	}
-	const uint64_t rates_at = RipTarget(*site, 3, 7);
-	const uint64_t flips_at = RipTarget(*site, 15, 19);
-	float          rates[4] {};
-	int32_t        flips[4] {};
-	if (!Readable(rates_at, sizeof(rates)) || !Readable(flips_at, sizeof(flips))) {
-		std::printf("Demon's Souls step: the mode tables are not readable; the game's step kept\n");
-		return;
-	}
+	float   rates[4] {};
+	int32_t flips[4] {};
 	std::memcpy(rates, reinterpret_cast<const void*>(rates_at), sizeof(rates));
 	std::memcpy(flips, reinterpret_cast<const void*>(flips_at), sizeof(flips));
-	if (rates[0] < 59.0f || rates[0] > 60.5f || flips[0] != 0 || flips[2] != 1) {
-		std::printf("Demon's Souls step: unexpected mode tables (%.2f, flip %d/%d); the game's step kept\n",
-		            static_cast<double>(rates[0]), flips[0], flips[2]);
-		return;
-	}
 	for (int i = 1; i < 4; i++) {
 		rates[i] = rates[0];
 		flips[i] = 0;

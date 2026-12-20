@@ -3547,8 +3547,9 @@ void ResolutionRow(Settings& s) {
 		ImGui::TextColored(kDim, "%s: %s", I18n::T("Base del modo"), ResLabel(base).c_str());
 		ImGui::PopTextWrapPos();
 	}
-	// (10-29) The game always starts in its performance mode (no 30 cap); at 4K with the cinematic quality.
-	ImGui::TextColored(kDim, "%s", I18n::T(OutputHeight(s, g_rt.pc) >= 2160 ? "Cinemático sin tope 30" : "Modo rendimiento"));
+	// (cine-auto, 20/12) El modo con el que arranca el juego (CineAutoReason, el mismo que pone el lanzador): cinematico sin
+	// tope de 30 con Extremo / PS5 Calidad / Souls extremo / salida 4K, la 3D siempre la del reescalador.
+	ImGui::TextColored(kDim, "%s", I18n::T(CineAutoReason(s, g_rt.pc) != nullptr ? "Cinemático sin tope 30" : "Modo rendimiento"));
 }
 
 // (10-28) The Configurador: the detected hardware, "Optimizar según tu equipo" (Optimize, ds-settings.cpp) and "Continuar".
@@ -5021,9 +5022,9 @@ void LauncherImage(Settings& s) {
 		const float my = RowY();
 		ImGui::SetCursorScreenPos({g_lbox.at.x + U(148), my});
 		ImGui::PushFont(g_font_semi, U(14));
-		ImGui::TextColored(kGoldL, "%s", I18n::T(OutputHeight(s, g_rt.pc) >= 2160 ? "Cinemático sin tope 30" : "Modo rendimiento"));
+		ImGui::TextColored(kGoldL, "%s", I18n::T(CineAutoReason(s, g_rt.pc) != nullptr ? "Cinemático sin tope 30" : "Modo rendimiento"));
 		ImGui::PopFont();
-		Tip("4K: el modo rendimiento del juego (cinemáticas sin el tope de 30) con la calidad cinemática: iluminación completa y teselado denso. Otras resoluciónes: modo rendimiento.");
+		Tip("Extremo, PS5 Calidad, Modo Souls extremo o salida 4K: el juego arranca en su modo cinemático (así sale marcado en su menú), sin tope de 30 y con la 3D de tu reescalador (DLSS Calidad a 4K: 1440 -> 2160). PS5 Rendimiento, Optimizado, PC bajos recursos y el resto de resoluciones: modo rendimiento.");
 		RowEnd(my, 22);
 	}
 	{
@@ -9040,7 +9041,8 @@ void Sample(LogState& L,
 		static const std::regex re_xess(R"(XeSS: libxess\.dll ([0-9.]+) loaded)");
 		if (last(part, re_ratio, mm)) L.ratio = mm[1], L.out_h = std::atoi(mm[2].str().c_str()), L.in_h = std::atoi(mm[3].str().c_str());
 		else if (last(part, re_disp, mm)) L.out_h = std::atoi(mm[1].str().c_str());
-		if (part.find("starts in its cinematic mode (KYTY_DS_FORCE_MODE") != std::string::npos) {
+		// (cine-auto) Solo el cinematico nativo (sin la ruta del reescalador) es 4K nativo; con ella la 3D es la del reescalador.
+		if (part.find("starts in its cinematic mode (KYTY_DS_FORCE_MODE") != std::string::npos && part.find("native 3840x2160") != std::string::npos) {
 			L.force4k = true;
 			if (L.out_h == 0) L.out_h = 2160;
 		}
@@ -9194,11 +9196,11 @@ void Sample(LogState& L,
 			if (in_h == 0 && lk == kind && !L.ratio.empty()) in_h = static_cast<int>(std::lround(out_h / Num(L.ratio)));
 			std::string ratio = !L.ratio.empty() ? " (x" + L.ratio + ")" : in_h != 0 ? Fmt(" (x%.3g)", out_h / static_cast<double>(in_h)) : std::string();
 			// (overlay-vivo) la 3D y la salida en uso ahora (cambios en vivo del menu), no las del arranque
-			if (const uint32_t now_in = Loader::DemonsSoulsRenderSize::RenderHeightNow(); now_in != 0) { // (12-17) siempre la 3D instalada de verdad
+			if (const uint32_t now_in = Loader::DemonsSoulsRenderSize::RenderHeightReal(); now_in != 0) { // (12-17) siempre la 3D instalada de verdad
 				in_h  = static_cast<int>(now_in);
 				ratio = Fmt(" (x%.3g)", out_h / static_cast<double>(in_h));
 			}
-			if (L.sr_in != 0 && L.sr_out != 0) { // (12-17) las imagenes reales del reescalador en esta partida
+			if (L.sr_in != 0 && L.sr_out != 0 && Loader::DemonsSoulsRenderSize::DisplayModeNow() != 4) { // (12-17) las imagenes reales del reescalador en esta partida (cine-auto: no en el display mode 4, sin reescalador)
 				in_h  = L.sr_in;
 				ratio = Fmt(" (x%.3g)", out_h / static_cast<double>(in_h));
 			}
@@ -9213,7 +9215,7 @@ void Sample(LogState& L,
 			else if (kind == "FSR 4") model = I18n::T("FSR 4 (IA, modelo v07)");
 		} else if (game_taa) {
 			rk = I18n::T("TAA del juego");
-			const uint32_t now_in = Loader::DemonsSoulsRenderSize::RenderHeightNow();
+			const uint32_t now_in = Loader::DemonsSoulsRenderSize::RenderHeightReal();
 			res = now_in != 0 ? Fmt("%up %s %dp", now_in, arrow, out_h) : Fmt("%s %dp", arrow, out_h);
 		} else if (L.force4k) rk = I18n::T("Nativo"), res = "2160p (4K)";
 		else if (scale_label.find("juego") != std::string::npos) rk = I18n::T("Juego"), res = Fmt("%sp %s %dp", scale_label.substr(0, scale_label.find('p')).c_str(), arrow, out_h), model = I18n::T("reescalado del juego");

@@ -42,6 +42,10 @@ namespace DemonsSoulsRenderSize {
 void Install(Program* program);
 // Traído de todojuegos67-bot/kytyps5 (GPL-2). KYTY_DS_FORCE_MODE=cinematic|performance: the game's graphics mode at boot
 // (01.007.000 eboot+0x22cc1 the save's read, eboot+0x7c91f2 the preset's default); still changeable in its options.
+// (cine-auto, 20/12) KYTY_DS_FORCE_MODE_AUTO=1 (the launcher's automatic cinematic): kept only with the 59.94 step
+// (InstallSixtyStep) and the PS5 Pro path with RenderConfig_PS5_High at display mode 5 (GameArgs::HighConfigToTrinity),
+// else the performance mode. Also starts the [modo-vivo] watcher (KYTY_MODO_VIVO=0: off): the game's preset and display
+// mode at start and on every change in its menu, with the 3D and the VRAM before and 5 s after.
 void InstallForcedMode(Program* program);
 // KYTY_DS_SIXTY_STEP (default on, =0 the game's): every graphics mode at the performance mode's 59.94 fps step and flip
 // rate 0 (the render setter's tables, eboot 0x90090b3a0), so logo, menus, movies and cinematics run at their speed.
@@ -54,6 +58,11 @@ void InstallSixtyStep(Program* program);
 uint32_t               BootOutputHeight();
 uint32_t               RenderHeightNow();
 uint32_t               RenderWidthNow();
+// (cine-auto, 20/12) The game's display mode in use (renderer q[eboot+0x2f0a988] + 0x3c, FUN_0090a600), read by the
+// [modo-vivo] watcher every 250 ms; 0: not known yet. RenderHeightReal: RenderHeightNow, but 2160 while display mode 4
+// (the cinematic mode's native 3840x2160, which Install never resizes) is in use.
+int                    DisplayModeNow();
+uint32_t               RenderHeightReal();
 bool                   SetRenderHeightLive(uint32_t height, uint32_t width = 0);
 const char*            SetOutputSizeLive(uint32_t height);
 inline uint32_t        g_lod_render_height = 0, g_lod_display_height = 0;

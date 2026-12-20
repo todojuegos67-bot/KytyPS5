@@ -6,6 +6,7 @@
 #include "loader/demonsSoulsSuperResolution.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -139,7 +140,17 @@ const std::string& ExtraLines() {
 	return lines;
 }
 
-enum class Kind { None, Args, PerfConfig };
+enum class Kind { None, Args, PerfConfig, HighConfig };
+
+} // namespace
+
+bool HighConfigToTrinity() {
+	if (!DemonsSoulsSuperResolution::Active()) return false;
+	const char* v = std::getenv("KYTY_CINE_SR");
+	return !(v != nullptr && v[0] == '0');
+}
+
+namespace {
 
 // The engine opens them as "$/packagecmdlineargs.txt" and "$/misc/renderconfig_ps5_perf.txt" (lower case): the
 // names are compared without case.
@@ -148,6 +159,7 @@ Kind KindOf(const std::filesystem::path& real) {
 	for (auto& c: name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 	if (name == "packagecmdlineargs.txt" && !ExtraLines().empty()) return Kind::Args;
 	if (name == "renderconfig_ps5_perf.txt" && DemonsSoulsSuperResolution::Active()) return Kind::PerfConfig;
+	if (name == "renderconfig_ps5_high.txt" && HighConfigToTrinity()) return Kind::HighConfig;
 	return Kind::None;
 }
 
@@ -163,17 +175,29 @@ std::string Contents(const std::filesystem::path& real, Kind kind) {
 	if (!text.empty() && text.back() != '\n') text += '\n';
 	if (kind == Kind::Args) return text + ExtraLines();
 	// The performance mode's display mode: 5 (the PS5 Pro's: 2688x1512 and super resolution), the rest of it kept.
+	// (cine-auto, 20/12) The cinematic mode's (RenderConfig_PS5_High, preset 2) too: its own WantsSuperHigh was display
+	// mode 4, the 3D at the output's 3840x2160 with no upscaler (log 20261220-224253-683: DLSS Calidad 2560x1440 -> 4K
+	// became 4K native on choosing Cinematic in the game's menu, VRAM 12.0 -> 14.3 GB, 47 fps). At 5 it keeps the rest of
+	// its preset (IBL Full, tessellation 18 / 0.02 / 15 / 3) and renders the upscaler's 3D. [Ghidra] FUN_0003d610 reads
+	// every RenderConfig_PS5_*.txt once at boot into its preset; FUN_00041db0 applies one on a mode change.
 	std::string out;
 	bool        replaced = false;
 	for (size_t at = 0; at < text.size();) {
 		const auto end  = text.find('\n', at);
 		const auto line = text.substr(at, end - at + 1);
 		if (line.find("r_Wants4K") != std::string::npos) {
+			static std::atomic<bool> high_logged {false};
+			if (kind == Kind::HighConfig && !high_logged.exchange(true)) {
+				std::string shown = line;
+				while (!shown.empty() && (shown.back() == '\n' || shown.back() == '\r')) shown.pop_back();
+				std::printf("Game args: RenderConfig_PS5_High: \"%s\" -> \"+r_Wants4K = WantsTrinity\"\n", shown.c_str());
+			}
 			out += "+r_Wants4K = WantsTrinity\n";
 			replaced = true;
 		} else {
 			out += line;
 		}
+		if (end == std::string::npos) break;
 		at = end + 1;
 	}
 	return replaced ? out : out + "+r_Wants4K = WantsTrinity\n";
@@ -192,7 +216,9 @@ std::filesystem::path RedirectRead(const std::filesystem::path& real) {
 	// The copy goes next to the temporary files; one that cannot be written leaves the file as it is.
 	std::error_code error;
 	const auto      copy = std::filesystem::temp_directory_path(error) /
-	                  (kind == Kind::Args ? "kyty-PackageCmdLineArgs.txt" : "kyty-RenderConfig_PS5_Perf.txt");
+	                  (kind == Kind::Args         ? "kyty-PackageCmdLineArgs.txt"
+	                   : kind == Kind::HighConfig ? "kyty-RenderConfig_PS5_High.txt"
+	                                              : "kyty-RenderConfig_PS5_Perf.txt");
 	if (error) return {};
 	const auto    text = Contents(real, kind);
 	std::ofstream out(copy, std::ios::binary | std::ios::trunc);
@@ -202,7 +228,8 @@ std::filesystem::path RedirectRead(const std::filesystem::path& real) {
 	if (kind == Kind::Args) {
 		std::printf("Game args: %s read with\n%s", real.string().c_str(), ExtraLines().c_str());
 	} else {
-		std::printf("Game args: %s read with r_Wants4K = WantsTrinity\n", real.string().c_str());
+		std::printf("Game args: %s read with r_Wants4K = WantsTrinity%s\n", real.string().c_str(),
+		            kind == Kind::HighConfig ? " (cine-auto: the cinematic mode with the upscaler's 3D; KYTY_CINE_SR=0: its display mode 4)" : "");
 	}
 	std::fflush(stdout);
 	return copy;
