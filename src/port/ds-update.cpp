@@ -432,7 +432,17 @@ Result DoInstall(const fs::path& root, const fs::path& src, const std::string& o
 			fs::copy_file(src / rel, dst, fs::copy_options::overwrite_existing);
 		}
 		// settings.ini: the user's values, the new keys merged in.
-		if (fs::is_regular_file(src / "settings.ini")) {
+		// (ini-ruta) Not into a settings.ini the player made read-only (its own values, never written): its write failed and
+		// the whole update was undone ("no se pudo escribir settings.ini"). The new keys take their defaults.
+		bool ini_locked = false;
+#if defined(_WIN32)
+		if (had_ini) {
+			const DWORD a = GetFileAttributesW(ini.c_str());
+			ini_locked    = a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_READONLY) != 0;
+			if (ini_locked) std::printf("[ini] actualizacion: settings.ini es de solo lectura: no se toca (las claves nuevas, por defecto)\n");
+		}
+#endif
+		if (!ini_locked && fs::is_regular_file(src / "settings.ini")) {
 			const std::string shipped = ReadFile(src / "settings.ini");
 			const std::string merged  = had_ini ? MergeIni(user_ini, shipped) : shipped;
 			if (!had_ini || merged != user_ini) {

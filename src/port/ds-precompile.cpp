@@ -12,6 +12,7 @@
 #ifndef KYTY_SHADER_CACHE_ID
 #define KYTY_SHADER_CACHE_ID ""
 #endif
+#include "kytyGitVersion.h" // (precomp-version) KYTY_GIT_REVISION: this exe's build, which kyty_shader_precompile.exe must share
 
 #include <algorithm>
 #include <cctype>
@@ -467,6 +468,15 @@ long long PlannedPipelines(const fs::path& log) {
 //   4. shards of ~100 planned pipelines: the recorded tier, --merge --keep-shards ("listo para jugar"), the seeds' tier
 //   5. --merge --stamp --prune
 void Work() {
+	// (precomp-version) No kyty_shader_precompile.exe next to the exe, or another build's: said as it is (the release's
+	// zip came without it, and another version's failed at its first shard: "Falló un trozo ... (shard0of512-seeds)").
+	if (const std::string problem = ToolProblem(g_setup.root); !problem.empty()) {
+		std::scoped_lock lock(g_mutex);
+		g_view.failed  = true;
+		g_view.running = false;
+		g_view.text    = problem;
+		return;
+	}
 	if (g_setup.refresh) {
 		SetText("Preparando shaders: la carpeta del juego...");
 		g_setup.refresh(g_setup);
@@ -921,8 +931,142 @@ void Work() {
 
 } // namespace
 
+// (precomp-version) Whether kyty_shader_precompile.exe can prepare the shaders for this exe: it is next to it and of the
+// same build (its --build-id, "build <commit>", is this exe's KYTY_GIT_REVISION). Asked once per file (its size and
+// time): a second ask costs nothing. "" = it can (and with no build id in this exe, "unknown": not checked, as before).
+std::string ToolProblem(const fs::path& root) {
+#if defined(_WIN32)
+	static std::mutex  m;
+	static std::string asked, answer;
+	const fs::path     tool = root / L"kyty_shader_precompile.exe";
+	std::error_code    ec;
+	const std::string  tool_u8 = [&] {
+		const std::u8string u = tool.u8string();
+		return std::string(u.begin(), u.end());
+	}();
+	std::scoped_lock lock(m);
+	if (!fs::is_regular_file(tool, ec)) {
+		if (asked != "missing") {
+			asked = "missing";
+			std::printf("[precomp-version] %s: NO ESTA (falta junto al exe): no se preparan shaders; el juego se puede jugar igual\n",
+			            tool_u8.c_str());
+			std::fflush(stdout);
+		}
+		return std::string(I18n::T("Falta kyty_shader_precompile.exe junto a Demon's Souls.exe. Descarga otra vez el zip completo de la "
+		                           "release; no uses el de otra versión.")) +
+		       "\n" + I18n::T("El juego se puede jugar igualmente: compilará los shaders mientras juegas (con tirones al principio).");
+	}
+	const auto        time = fs::last_write_time(tool, ec);
+	const std::string key  = tool_u8 + "|" + std::to_string(fs::file_size(tool, ec)) + "|" + std::to_string(time.time_since_epoch().count());
+	if (key == asked) return answer;
+	asked  = key;
+	answer.clear();
+	const std::string mine = KYTY_GIT_REVISION;
+	if (mine.empty() || mine == "unknown") {
+		std::printf("[precomp-version] este exe no lleva identificador de compilacion: kyty_shader_precompile.exe no se comprueba\n");
+		std::fflush(stdout);
+		return answer;
+	}
+	// --build-id: no Vulkan device, no game; its answer through a pipe (no file: the port's folder may not be writable).
+	SECURITY_ATTRIBUTES sa {sizeof(sa), nullptr, TRUE};
+	HANDLE              read_end = nullptr, write_end = nullptr;
+	if (!CreatePipe(&read_end, &write_end, &sa, 1u << 16u)) {
+		std::printf("[precomp-version] sin tuberia (%lu): kyty_shader_precompile.exe no se comprueba\n", GetLastError());
+		std::fflush(stdout);
+		return answer;
+	}
+	SetHandleInformation(read_end, HANDLE_FLAG_INHERIT, 0);
+	STARTUPINFOW si {};
+	si.cb         = sizeof(si);
+	si.dwFlags    = STARTF_USESTDHANDLES;
+	si.hStdOutput = write_end;
+	si.hStdError  = write_end;
+	PROCESS_INFORMATION pi {};
+	std::wstring        command = Quote(tool) + L" --build-id";
+	const BOOL started = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, root.c_str(), &si, &pi);
+	const DWORD start_error = started ? 0 : GetLastError();
+	CloseHandle(write_end);
+	if (!started) {
+		CloseHandle(read_end);
+		std::printf("[precomp-version] %s no arranca (CreateProcess error %lu)\n", tool_u8.c_str(), start_error);
+		std::fflush(stdout);
+		answer = std::string(I18n::T("No se pudo arrancar kyty_shader_precompile.exe.")) + " (" + std::to_string(start_error) + ")\n" +
+		         I18n::T("El juego se puede jugar igualmente: compilará los shaders mientras juegas (con tirones al principio).");
+		return answer;
+	}
+	// (An antivirus' first scan can hold it a while; one that never answers is not blamed: the precompile goes on as before.)
+	// Its few lines fit the pipe's buffer: read once it has ended.
+	const bool ended = WaitForSingleObject(pi.hProcess, 30000) == WAIT_OBJECT_0;
+	DWORD      code  = 1;
+	if (!ended) TerminateProcess(pi.hProcess, 1);
+	else GetExitCodeProcess(pi.hProcess, &code);
+	CloseHandle(pi.hThread);
+	CloseHandle(pi.hProcess);
+	std::string said;
+	for (char buffer[4096];;) {
+		DWORD got = 0;
+		if (!ReadFile(read_end, buffer, sizeof(buffer), &got, nullptr) || got == 0) break;
+		said.append(buffer, got);
+	}
+	CloseHandle(read_end);
+	if (!ended) {
+		std::printf("[precomp-version] %s --build-id no respondio en 30 s: no se comprueba\n", tool_u8.c_str());
+		std::fflush(stdout);
+		return answer;
+	}
+	std::string theirs;
+	{
+		std::istringstream lines(said);
+		for (std::string line; std::getline(lines, line);) {
+			while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+			if (line.rfind("build ", 0) == 0) theirs = line.substr(6);
+		}
+	}
+	if (code == 0 && theirs.empty()) {
+		std::printf("[precomp-version] kyty_shader_precompile.exe --build-id no dijo su compilacion: no se comprueba\n");
+		std::fflush(stdout);
+		return answer;
+	}
+	if (code == 0 && theirs == mine) {
+		std::printf("[precomp-version] kyty_shader_precompile.exe: compilacion %s, la misma que este exe\n", mine.c_str());
+		std::fflush(stdout);
+		return answer;
+	}
+	if (code == 0 || code == 2) {
+		// 0 with another commit; 2: a program older than --build-id (its usage: "usage: kyty_shader_precompile ...").
+		std::printf("[precomp-version] kyty_shader_precompile.exe es de OTRA compilacion (%s; este exe %s): no se lanza\n",
+		            theirs.empty() ? "anterior, sin --build-id" : theirs.c_str(), mine.c_str());
+		std::fflush(stdout);
+		answer = std::string(I18n::T("kyty_shader_precompile.exe es de otra versión del port (no coincide con este Demon's Souls.exe). "
+		                             "Descarga otra vez el zip completo de la release y usa el que trae; no uses el de otra versión.")) +
+		         "\n" + I18n::T("El juego se puede jugar igualmente: compilará los shaders mientras juegas (con tirones al principio).");
+		return answer;
+	}
+	char hex[16];
+	std::snprintf(hex, sizeof(hex), "0x%08lX", static_cast<unsigned long>(code));
+	std::printf("[precomp-version] kyty_shader_precompile.exe --build-id termino con %s (falta una DLL junto al exe o no arranca)\n", hex);
+	std::fflush(stdout);
+	answer = std::string(I18n::T("kyty_shader_precompile.exe no arranca (código ")) + hex +
+	         I18n::T("). Descarga otra vez el zip completo de la release: puede faltar algún archivo junto al exe.") + "\n" +
+	         I18n::T("El juego se puede jugar igualmente: compilará los shaders mientras juegas (con tirones al principio).");
+	return answer;
+#else
+	(void)root;
+	return {};
+#endif
+}
+
 void Configure(const Setup& setup) {
 	g_setup = setup;
+	// (precomp-version) The launcher's shader panel says it from the start (it said "la cache de esta grafica ya esta
+	// preparada" with no precompile program at all).
+	if (const std::string problem = ToolProblem(setup.root); !problem.empty()) {
+		std::scoped_lock lock(g_mutex);
+		if (!g_view.running) {
+			g_view.failed = true;
+			g_view.text   = problem;
+		}
+	}
 }
 
 void SetGame(const std::string& game) { // (carpeta-valida) the launcher's chosen folder, even if settings.ini could not be saved
@@ -1023,6 +1167,7 @@ void MarkPrecompileAfterUpdate(const fs::path& root, const std::string& release_
 
 bool CacheCurrent() {
 #if defined(_WIN32)
+	if (!ToolProblem(g_setup.root).empty()) return false; // (precomp-version) never another build's --status
 	if (g_setup.refresh) g_setup.refresh(g_setup);
 	if (g_setup.id.empty()) return false;
 	const fs::path out = g_setup.root / L"logs" / L"precompile-status.txt";

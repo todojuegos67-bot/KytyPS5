@@ -654,6 +654,22 @@ bool CanWriteFile(const fs::path& file) {
 	return true;
 }
 
+// (ini-ruta) A read-only settings.ini (the file's "Solo lectura" box): the player's own values, never written. Said in
+// the launcher (its notice, in its language: set after this) with the file the launcher's changes go to ("" = none).
+std::string g_ini_locked_target;
+
+bool IsReadOnlyFile(const fs::path& file) {
+	const DWORD a = GetFileAttributesW(file.c_str());
+	return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) == 0 && (a & FILE_ATTRIBUTE_READONLY) != 0;
+}
+
+// A copy the launcher writes: never with the read-only box of the file it came from (CopyFile keeps the attributes, so a
+// read-only settings.ini copied to %APPDATA% could never be saved: "No se pudo guardar settings.ini" at every start).
+void ClearReadOnly(const fs::path& file) {
+	const DWORD a = GetFileAttributesW(file.c_str());
+	if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_READONLY) != 0) SetFileAttributesW(file.c_str(), a & ~static_cast<DWORD>(FILE_ATTRIBUTE_READONLY));
+}
+
 std::string SettingsIniPath(const fs::path& root) {
 	std::error_code ec;
 	const fs::path  local = root / L"settings.ini";
@@ -662,17 +678,52 @@ std::string SettingsIniPath(const fs::path& root) {
 	if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, KF_FLAG_CREATE, nullptr, &appdata)) && appdata != nullptr)
 		roaming = fs::path(appdata) / L"Demon's Souls PC" / L"settings.ini";
 	if (appdata != nullptr) CoTaskMemFree(appdata);
+	const auto u8 = [](const fs::path& p) { return Utf8(p.wstring()); };
+	// (ini-ruta) A settings.ini next to the exe that the player made read-only: READ (its keys win, SetSettingsLock), the
+	// launcher's changes to %APPDATA% (for the keys it does not hold). Before, that %APPDATA% copy alone was read once it
+	// existed, and every later edit of the read-only file was ignored.
+	if (!roaming.empty() && fs::is_regular_file(local, ec) && IsReadOnlyFile(local)) {
+		fs::path target = roaming;
+		fs::create_directories(target.parent_path(), ec);
+		if (IsReadOnlyFile(target)) target = target.parent_path() / L"settings-lanzador.ini"; // (that one made read-only too)
+		Port::SetSettingsLock(u8(target), u8(local));
+		SetEnvironmentVariableW(L"KYTY_SETTINGS_INI", target.c_str());
+		SetEnvironmentVariableW(L"KYTY_SETTINGS_INI_FIJO", local.c_str()); // (ds-telemetria's own read: the player's file wins)
+		std::printf("[ini] leido: %s (de solo lectura: manda lo que pone); cambios del lanzador en %s (solo lo que no fija)\n",
+		            u8(local).c_str(), u8(target).c_str());
+		g_ini_locked_target = u8(target);
+		return u8(target);
+	}
 	const bool local_ok = fs::exists(local, ec) ? CanWriteFile(local) && CanWriteIn(root) : CanWriteIn(root);
 	if (local_ok || roaming.empty()) {
 		// A settings.ini left in %APPDATA% by a run from a folder that could not be written: brought back here once.
-		if (!roaming.empty() && !fs::exists(local, ec) && fs::exists(roaming, ec)) fs::copy_file(roaming, local, ec);
-		return Utf8(local.wstring());
+		const bool back = !roaming.empty() && !fs::exists(local, ec) && fs::exists(roaming, ec);
+		if (back && fs::copy_file(roaming, local, ec)) ClearReadOnly(local);
+		std::printf("[ini] leido: %s (junto al exe%s)\n", u8(local).c_str(), back ? ", traido de %APPDATA%" : "");
+		return u8(local);
 	}
 	fs::create_directories(roaming.parent_path(), ec);
-	if (!fs::exists(roaming, ec) && fs::exists(local, ec)) fs::copy_file(local, roaming, ec); // (the shipped / old values)
-	std::printf("[port] settings.ini: %s cannot be written, using %s\n", Utf8(root.wstring()).c_str(), Utf8(roaming.wstring()).c_str());
+	if (IsReadOnlyFile(roaming)) {
+		// (ini-ruta) The %APPDATA% settings.ini made read-only by the player: read (its keys win), the launcher's changes
+		// beside it in settings-lanzador.ini (before: never saved, "No se pudo guardar settings.ini" at every start).
+		const fs::path target = roaming.parent_path() / L"settings-lanzador.ini";
+		Port::SetSettingsLock(u8(target), u8(roaming));
+		SetEnvironmentVariableW(L"KYTY_SETTINGS_INI", target.c_str());
+		SetEnvironmentVariableW(L"KYTY_SETTINGS_INI_FIJO", roaming.c_str());
+		std::printf("[ini] leido: %s (de solo lectura: manda lo que pone; la carpeta del exe no se puede escribir); cambios del lanzador en %s\n",
+		            u8(roaming).c_str(), u8(target).c_str());
+		g_ini_locked_target = u8(target);
+		return u8(target);
+	}
+	const char* why = "copia de %APPDATA%";
+	if (!fs::exists(roaming, ec) && fs::exists(local, ec)) { // (the shipped / old values)
+		if (fs::copy_file(local, roaming, ec)) ClearReadOnly(roaming);
+		why = "copiado de la carpeta del exe la primera vez";
+	}
+	std::printf("[port] settings.ini: %s cannot be written, using %s\n", u8(root).c_str(), u8(roaming).c_str());
+	std::printf("[ini] leido: %s (la carpeta del exe no se puede escribir; %s)\n", u8(roaming).c_str(), why);
 	SetEnvironmentVariableW(L"KYTY_SETTINGS_INI", roaming.c_str());
-	return Utf8(roaming.wstring());
+	return u8(roaming);
 }
 
 std::string PickFolderOnly() {
@@ -1290,6 +1341,8 @@ void PrepareShaders(const fs::path& root, const std::string& game, const GamePar
 	const fs::path states = root / L"tools" / L"local" / L"static-precompile" / L"pass-states.json";
 	std::error_code ec;
 	if (!fs::exists(tool, ec) || !fs::exists(states, ec)) return;
+	// (precomp-version) Another build's program (or one that does not start): none of its seeds, hints or inputs.
+	if (!Port::Precompile::ToolProblem(root).empty()) return;
 	const std::wstring wgame = L"\"" + Wide(game) + L"\"";
 	const std::wstring name  = !param.title_id.empty() && !param.version.empty()
 	                               ? Wide("seeds-" + param.title_id + "_" + param.version + ".seeds")
@@ -2200,6 +2253,7 @@ int main(int argc, char* argv[]) {
 		std::fflush(stdout);
 		phase_at = now;
 	};
+	std::string tool_notice; // (precomp-version) why the shaders cannot be prepared, for the launcher's notice
 	// (ds-pc-port47) Shader preparation on every CPU of the PC, without the game's V-Cache affinity.
 	const int all_cpus = std::max(1, static_cast<int>(SimCpus::Logical(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)))); // (sim-cpus2)
 	if (IsGame(settings.game)) PrepareShaders(root, settings.game, param, 0, all_cpus);
@@ -2240,7 +2294,12 @@ int main(int argc, char* argv[]) {
 		}
 		Port::Precompile::Configure(ps);
 		std::error_code pe;
-		if (!ps.id.empty() && fs::exists(ps.seeds, pe)) {
+		if (const std::string problem = Port::Precompile::ToolProblem(root); !problem.empty()) {
+			// (precomp-version) Said in the launcher (its notice and its shader panel), no precompile started: the game plays.
+			std::printf("[port] precompile: not started (kyty_shader_precompile.exe missing, of another build or not starting)\n");
+			std::fflush(stdout);
+			tool_notice = problem;
+		} else if (!ps.id.empty() && fs::exists(ps.seeds, pe)) {
 			SplashStatus("Comprobando la cache de shaders...");
 			const bool current = Port::Precompile::CacheCurrent();
 			phase_done("comprobar la cache");
@@ -2285,7 +2344,16 @@ int main(int argc, char* argv[]) {
 	{
 		// (jugar-motivo) Why the previous JUGAR came back with no game: this log and the launcher's panel.
 		const std::string why = PreviousGameReport(root / L"logs", prev_pid);
-		if (start_menu && !why.empty()) Port::SetLauncherNotice(why);
+		// (precomp-version, ini-ruta) The precompile program's problem and a read-only settings.ini's note with it.
+		std::string notice = why;
+		const std::string ini_notice =
+		    g_ini_locked_target.empty() ? std::string()
+		                                : std::string(Port::I18n::T("settings.ini es de solo lectura: el juego usa lo que pone ese archivo. Los "
+		                                                            "cambios del lanzador en esas opciones no se guardan; el resto se guarda en:")) +
+		                                      "\n" + g_ini_locked_target;
+		for (const std::string* more: {static_cast<const std::string*>(&tool_notice), &ini_notice})
+			if (!more->empty()) notice += (notice.empty() ? "" : "\n\n") + *more;
+		if (start_menu && !notice.empty()) Port::SetLauncherNotice(notice);
 	}
 	if (start_menu) {
 		const std::string game_before = settings.game;

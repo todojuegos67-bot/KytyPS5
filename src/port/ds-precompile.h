@@ -39,6 +39,10 @@ struct Setup {
 };
 
 void Configure(const Setup& setup);
+// (precomp-version) Why the shaders cannot be prepared, in the launcher's language ("" = they can): no
+// kyty_shader_precompile.exe next to the exe, or one of another build (its --build-id is not this exe's commit), or one
+// that does not start. The game plays either way (it compiles its shaders as they appear). Logged as [precomp-version].
+std::string ToolProblem(const std::filesystem::path& root);
 // (ds-pc-port13) The CPU use of the precompile: all = every logical CPU thread of the PC (processes of 4 threads, as many
 // as the CPUs allow, any CPU), else relaxed (the 10-27c bounds: at most 4 processes of 2 threads on the game's CPUs). The
 // "waiting for free memory" gate (8 GB of RAM and of commit left for each new process) applies either way.

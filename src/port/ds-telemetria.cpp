@@ -846,14 +846,20 @@ void DropPending(const fs::path& root) {
 bool IniSwitch(const fs::path& root) {
 	// (ini-ruta) the %APPDATA% settings.ini when the port's folder cannot be written (ds-main SettingsIniPath)
 	const wchar_t* moved = _wgetenv(L"KYTY_SETTINGS_INI");
-	std::ifstream  in(moved != nullptr && *moved != 0 ? fs::path(moved) : root / L"settings.ini", std::ios::binary);
-	std::string   line;
-	bool          on = true;
-	while (std::getline(in, line)) {
-		while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
-		if (line.rfind("telemetria_rendimiento=", 0) == 0) {
-			const std::string v = line.substr(23);
-			on = !(v == "0" || v == "no" || v == "false");
+	// (ini-ruta) A read-only settings.ini next to the exe (KYTY_SETTINGS_INI_FIJO) is read after it: its value wins.
+	const wchar_t* fixed = _wgetenv(L"KYTY_SETTINGS_INI_FIJO");
+	bool           on    = true;
+	for (const fs::path& file: {moved != nullptr && *moved != 0 ? fs::path(moved) : root / L"settings.ini",
+	                            fixed != nullptr && *fixed != 0 ? fs::path(fixed) : fs::path()}) {
+		if (file.empty()) continue;
+		std::ifstream in(file, std::ios::binary);
+		std::string   line;
+		while (std::getline(in, line)) {
+			while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+			if (line.rfind("telemetria_rendimiento=", 0) == 0) {
+				const std::string v = line.substr(23);
+				if (!v.empty()) on = !(v == "0" || v == "no" || v == "false"); // (empty: as before, on / the earlier file's)
+			}
 		}
 	}
 	return on;

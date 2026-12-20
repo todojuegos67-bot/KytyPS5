@@ -280,19 +280,42 @@ std::filesystem::path IniFsPath(const std::string& utf8) {
 	return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(utf8.data()), utf8.size()));
 }
 
-bool LoadSettings(const std::string& path, Settings* s) {
+// (ini-ruta) A settings.ini the player made read-only (SetSettingsLock): read over the one the launcher writes, its keys
+// with a value win. Both UTF-8 paths, empty: none.
+static std::string g_lock_target, g_lock_file;
+
+void SetSettingsLock(const std::string& target, const std::string& locked) {
+	g_lock_target = target;
+	g_lock_file   = locked;
+}
+
+// The key=value lines of an ini file into v (a later file's keys replace an earlier one's). false: no file. skip_empty: a
+// key with no value is left as v has it (the read-only file: the shipped settings.ini holds "carpeta_juego=", which
+// would have forgotten the game folder the launcher saved, and asked for it at every start).
+static bool ReadIniValues(const std::string& path, std::map<std::string, std::string>& v, bool skip_empty = false) {
 	std::ifstream in(IniFsPath(path), std::ios::binary);
 	if (!in) return false;
-	std::map<std::string, std::string> v;
-	std::string                        line;
+	std::string line;
 	while (std::getline(in, line)) {
 		line = Trim(line);
 		if (line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF) line = line.substr(3); // UTF-8 BOM
 		if (line.empty() || line[0] == ';' || line[0] == '#' || line[0] == '[') continue;
 		const auto eq = line.find('=');
 		if (eq == std::string::npos) continue;
-		v[Trim(line.substr(0, eq))] = Trim(line.substr(eq + 1));
+		std::string value = Trim(line.substr(eq + 1));
+		if (skip_empty && value.empty()) continue;
+		v[Trim(line.substr(0, eq))] = std::move(value);
 	}
+	return true;
+}
+
+bool LoadSettings(const std::string& path, Settings* s) {
+	std::map<std::string, std::string> v;
+	bool                               found = ReadIniValues(path, v);
+	// (ini-ruta) The read-only settings.ini next to the exe over the launcher's (%APPDATA%) one: what the player wrote in
+	// it is what the game uses, whatever the launcher saved.
+	if (!g_lock_file.empty() && path == g_lock_target && ReadIniValues(g_lock_file, v, /*skip_empty=*/true)) found = true;
+	if (!found) return false;
 	const auto str = [&](const char* k, std::string& out) {
 		if (auto it = v.find(k); it != v.end()) out = it->second;
 	};

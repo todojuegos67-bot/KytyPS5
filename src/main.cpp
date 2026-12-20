@@ -289,20 +289,32 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 			}
 
 			// (exfat) KYTY_GAME_IMAGE=<.exfat/.img/.zar>: the game from that image instead (tests; settings.ini untouched).
+			bool from_env = false;
 			if (const char* image = std::getenv("KYTY_GAME_IMAGE"); image != nullptr && *image != '\0') {
 				::printf("[exfat] KYTY_GAME_IMAGE=%s (en lugar de --game %s)\n", image, value.c_str());
-				value = image;
+				value    = image;
+				from_env = true;
 			}
 			value = Common::FixFilenameSlash(value);
-			if (Common::File::IsDirectoryExisting(value)) {
-				options.app0_dir = value;
+#if defined(KYTY_DS_PORT)
+			// (ruta-juego) The port passes the game folder in UTF-8 (ds-main: Utf8 of the wide path). Made a path from a
+			// std::string it went through the ANSI code page: a folder with an accent or any non-ASCII letter ("Demón",
+			// "C:\\Users\\José\\...") did not exist here, the emulator returned 1 ("--game must point to an existing
+			// directory") and the game never started, while the launcher had found it good (its checks read it in UTF-16).
+			const std::filesystem::path game_path = from_env ? std::filesystem::path(value) : Common::PathFromUtf8(value);
+#else
+			(void)from_env;
+			const std::filesystem::path game_path(value);
+#endif
+			if (Common::File::IsDirectoryExisting(game_path)) {
+				options.app0_dir = game_path;
 				options.elf      = "/app0/eboot.bin";
-			} else if (Common::IsSupportedArchive(value) && Common::File::IsFileExisting(value)) {
+			} else if (Common::IsSupportedArchive(game_path) && Common::File::IsFileExisting(game_path)) {
 				// A game folder packed into a ZArchive, or an exFAT image of it: mounted read-only, read without extracting it.
 				// (The reader kept until the mount takes it: the image's index is read once.)
 				static std::shared_ptr<Common::ArchiveReader> kept;
-				kept            = Common::OpenArchive(value);
-				const auto root = Common::MakeArchivePath(value);
+				kept            = Common::OpenArchive(game_path);
+				const auto root = Common::MakeArchivePath(game_path);
 				if (kept == nullptr || !Common::File::IsFileExisting(root / "eboot.bin")) {
 					::printf("Not a game archive (no eboot.bin at its root, or not a valid ZArchive / exFAT image: see the [exfat] line): %s\n",
 					         value.c_str());
@@ -311,8 +323,12 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				}
 				options.app0_dir = root;
 				options.elf      = "/app0/eboot.bin";
-			} else if (Common::File::IsFileExisting(value)) {
+			} else if (Common::File::IsFileExisting(game_path)) {
+#if defined(KYTY_DS_PORT)
+				options.app0_dir = game_path.parent_path(); // (ruta-juego: in its own encoding, as above)
+#else
 				options.app0_dir = Common::DirectoryWithoutFilename(value);
+#endif
 				if (options.app0_dir.empty()) {
 					options.app0_dir = ".";
 				}

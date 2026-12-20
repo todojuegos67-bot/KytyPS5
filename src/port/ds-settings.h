@@ -322,6 +322,9 @@ struct Settings {
 
 std::filesystem::path IniFsPath(const std::string& utf8); // (ini-ruta) a UTF-8 path as a wide filesystem path
 bool        LoadSettings(const std::string& path, Settings* settings); // false: no file (the defaults stay)
+// (ini-ruta) LoadSettings(target) also reads `locked` (a read-only settings.ini) after it: its keys with a value win.
+// Empty: none (ds-main SettingsIniPath sets it).
+void        SetSettingsLock(const std::string& target, const std::string& locked);
 bool        SaveSettings(const std::string& path, const Settings& settings);
 std::string SettingsText(const Settings& settings);                         // (lanzador-recuerda) what SaveSettings writes
 bool        SaveSettingsText(const std::string& path, const std::string& text); // (written whole, through a .tmp)

@@ -5,6 +5,7 @@
 //                          [--plan <file>] [--native-variants [--native-guesses]]
 //   kyty_shader_precompile --game <dir> --merge [--prune] [--keep-shards] [--stamp]
 //   kyty_shader_precompile --game <dir> --seeds <file> --status
+//   kyty_shader_precompile --build-id
 //   kyty_shader_precompile --game <dir> --make-seeds <file> [--states <pass-states.json>]
 //                          [--stages cs,gfx] [--limit <n>]
 //   kyty_shader_precompile --game <dir> --param <file>
@@ -64,6 +65,8 @@
 #include "loader/systemContent.h"
 #include "shader-hints.h"
 #include "static-seeds.h"
+
+#include "kytyGitVersion.h" // (precomp-version) KYTY_GIT_REVISION: the build both programs of a release share
 
 // (18/12) demonsSoulsWarp.cpp (en este programa) llama a CullNativoReiniciarMundo, que en el emulador esta en
 // port/ds-fork-stubs.cpp (no se compila aqui). El precompilador no tiene mundo: no hace nada.
@@ -156,6 +159,7 @@ static int Usage() {
 	                     "[--dry-run] [--plan <file>] [--native-variants [--native-guesses]]\n"
 	                     "       kyty_shader_precompile --game <dir> --merge [--prune] [--keep-shards] [--stamp]\n"
 	                     "       kyty_shader_precompile --game <dir> --seeds <file> --status\n"
+	                     "       kyty_shader_precompile --build-id\n"
 	                     "       kyty_shader_precompile --game <dir> --make-seeds <file> [--states <pass-states.json>] "
 	                     "[--stages cs,gfx] [--limit <n>]\n"
 	                     "       kyty_shader_precompile --game <dir> --param <file>\n"
@@ -190,6 +194,16 @@ int main(int argc, char* argv[]) {
 	std::filesystem::path              make_hints, apply_hints; // --make-hints, --apply-hints
 	std::vector<std::filesystem::path> recordings;              // --recorded (--make-hints)
 	options.threads = std::max(1u, std::thread::hardware_concurrency());
+	// (precomp-version) --build-id: "build <commit>" (KYTY_GIT_REVISION) and nothing else (no Vulkan, no game): the port's
+	// launcher runs it before any preparation and refuses a precompile program of another build (a release's zip with
+	// another version's kyty_shader_precompile.exe failed at its first shard, "shard0of512-seeds"). An older program
+	// without it answers with its usage (exit 2): another build too.
+	for (int i = 1; i < argc; i++)
+		if (std::string_view(argv[i]) == "--build-id") {
+			std::printf("build %s\n", KYTY_GIT_REVISION);
+			std::fflush(nullptr);
+			return 0;
+		}
 	for (int i = 1; i < argc; i++) {
 		const std::string_view arg   = argv[i];
 		const char*            value = i + 1 < argc ? argv[i + 1] : nullptr;
@@ -347,7 +361,7 @@ int main(int argc, char* argv[]) {
 		// (outdated: this GPU's and driver's, older than the seeds.)
 		const bool built = PipelineCache::StaticCacheCurrent(graphics, {});
 		// (next precompile all: the store lacks a translation feature that changes nearly every shader, issue #246.)
-		std::printf("inputs %s\nstatic cache %s\nnext precompile %s\n",
+		std::printf("build %s\ninputs %s\nstatic cache %s\nnext precompile %s\n", KYTY_GIT_REVISION,
 		            PipelineCache::StaticInputsCurrent(graphics, options.seeds) ? "current" : "stale",
 		            !built                                                     ? "stale"
 		            : PipelineCache::StaticCacheCurrent(graphics, options.seeds) ? "current"
