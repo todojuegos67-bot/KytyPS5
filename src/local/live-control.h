@@ -148,6 +148,7 @@ inline void Flip() {
 		static const uint64_t                            first_tsc  = __rdtsc();
 		static const auto                                first_time = std::chrono::steady_clock::now();
 		static uint64_t                                  last_cycles = 0;
+		static uint64_t                                  last_flip_tsc = 0; // (tirones: [tiron-pila])
 		const uint64_t                                   cycles      = LocalPlatform::CurrentThreadCycles();
 		const auto                                       now = std::chrono::steady_clock::now();
 		const double ms = std::chrono::duration<double, std::milli>(now - last).count();
@@ -177,7 +178,10 @@ inline void Flip() {
 			                                   std::chrono::system_clock::now().time_since_epoch())
 			                                   .count()));
 			std::fflush(stdout);
+			// (tirones, KYTY_PERFIL) A frame of 60 ms or more: the render thread's stacks in it ([tiron-pila]).
+			PerfilRender::NoteTiron(last_flip_tsc, __rdtsc(), ms);
 		}
+		last_flip_tsc = __rdtsc();
 		last        = now;
 		last_idle   = g_render_idle_ns;
 		last_upload_wait = LiveCensus::g_upload_wait_ns.load(std::memory_order_relaxed);

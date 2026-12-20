@@ -30,6 +30,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <intrin.h>
 #endif
 
 namespace Perfil {
@@ -71,6 +72,25 @@ inline Tables*     g_t = nullptr;
 inline SRWLOCK     g_lock = SRWLOCK_INIT; // (only between the sampler and the writer; never while the target is suspended)
 inline std::string g_path;
 inline uint64_t    g_period_us = 1000;
+
+// (tirones) The last samples with their TSC, for the SLOW Frames over TironMs: which stacks the render thread was in during
+// that frame ([tiron-pila]), asked by LiveControl::Flip (NoteTiron) and written by this sampler's thread, not the render
+// thread. A torn entry (read while written) can only misplace one sample.
+constexpr size_t RingSize = 8192; // (8 s at 1 ms)
+constexpr size_t RingWords = 6;
+struct RingSample {
+	std::atomic<uint64_t> tsc {0};
+	std::atomic<uint64_t> words[RingWords] {};
+};
+inline RingSample*           g_ring = nullptr;
+inline std::atomic<uint64_t> g_ring_next {0};
+struct TironRequest {
+	std::atomic<uint64_t> begin {0}, end {0};
+	std::atomic<uint32_t> tenths {0}; // (the frame, 0.1 ms)
+	std::atomic<bool>     pending {false};
+};
+inline TironRequest g_tiron;
+constexpr double    TironMs = 60.0;
 
 inline uint64_t Mix(uint64_t x) {
 	x ^= x >> 33u;
@@ -297,6 +317,66 @@ inline void WriteLocked(bool at_exit) {
 	std::fflush(stdout);
 }
 
+// (tirones) The sampler's thread: the samples of the frame asked for, their six first frames, the four most counted.
+inline void ReportTiron() {
+	const uint64_t begin = g_tiron.begin.load(std::memory_order_relaxed), end = g_tiron.end.load(std::memory_order_relaxed);
+	const double   ms    = g_tiron.tenths.load(std::memory_order_relaxed) / 10.0;
+	struct Seen {
+		uint64_t words[RingWords];
+		uint32_t count;
+	};
+	std::vector<Seen> seen;
+	uint32_t          total = 0;
+	const uint64_t    next  = g_ring_next.load(std::memory_order_acquire);
+	for (uint64_t n = next > RingSize ? next - RingSize : 0; n < next; ++n) {
+		const auto&    sample = g_ring[n % RingSize];
+		const uint64_t tsc    = sample.tsc.load(std::memory_order_relaxed);
+		if (tsc < begin || tsc > end) continue;
+		uint64_t words[RingWords];
+		for (size_t k = 0; k < RingWords; ++k) words[k] = sample.words[k].load(std::memory_order_relaxed);
+		++total;
+		auto it = std::find_if(seen.begin(), seen.end(),
+		                       [&](const Seen& s) { return std::memcmp(s.words, words, sizeof(words)) == 0; });
+		if (it == seen.end()) {
+			Seen s {};
+			std::memcpy(s.words, words, sizeof(words));
+			s.count = 1;
+			seen.push_back(s);
+		} else {
+			++it->count;
+		}
+	}
+	std::sort(seen.begin(), seen.end(), [](const Seen& a, const Seen& b) { return a.count > b.count; });
+	std::string line;
+	char        head[160];
+	std::snprintf(head, sizeof(head), "[tiron-pila] SLOW Frame %.1f ms: %u muestras del hilo de render (1 cada %llu us)", ms,
+	              total, static_cast<unsigned long long>(g_period_us));
+	line = head;
+	AcquireSRWLockExclusive(&g_write_lock); // (the module cache)
+	for (size_t i = 0; i < seen.size() && i < 4; ++i) {
+		char share[32];
+		std::snprintf(share, sizeof(share), " | %u x ", seen[i].count);
+		line += share;
+		for (size_t k = 0; k < RingWords && seen[i].words[k] != 0; ++k) {
+			if (k != 0) line += " < ";
+			line += Name(seen[i].words[k]);
+		}
+	}
+	ReleaseSRWLockExclusive(&g_write_lock);
+	std::printf("%s\n", line.c_str());
+	std::fflush(stdout);
+}
+
+// (tirones) LiveControl::Flip, a SLOW Frame of at least TironMs (TSC from the flip before to this one): the sampler's thread
+// reports its samples of that frame. One at a time (another while one is pending is not reported).
+inline void NoteTiron(uint64_t begin_tsc, uint64_t end_tsc, double ms) {
+	if (g_ring == nullptr || ms < TironMs || g_tiron.pending.load(std::memory_order_acquire)) return;
+	g_tiron.begin.store(begin_tsc, std::memory_order_relaxed);
+	g_tiron.end.store(end_tsc, std::memory_order_relaxed);
+	g_tiron.tenths.store(static_cast<uint32_t>(std::min(ms * 10.0, 4.0e9)), std::memory_order_relaxed);
+	g_tiron.pending.store(true, std::memory_order_release);
+}
+
 inline void Run(uint32_t tid, uint64_t stack_low, uint64_t stack_high) {
 	LocalPlatform::SetThreadName("Kyty.Perfil");
 	const uint64_t handle = LocalPlatform::OpenThreadForSampling(tid);
@@ -325,6 +405,18 @@ inline void Run(uint32_t tid, uint64_t stack_low, uint64_t stack_high) {
 		}
 		std::memset(words, 0, sizeof(words));
 		const bool ok = LocalPlatform::SampleThread(handle, stack_low, stack_high, words, Frames); // (suspended inside)
+		if (ok && words[0] != 0 && g_ring != nullptr) {
+			const uint64_t n      = g_ring_next.load(std::memory_order_relaxed);
+			auto&          sample = g_ring[n % RingSize];
+			sample.tsc.store(0, std::memory_order_relaxed);
+			for (size_t k = 0; k < RingWords; ++k) sample.words[k].store(words[k], std::memory_order_relaxed);
+			sample.tsc.store(__rdtsc(), std::memory_order_relaxed);
+			g_ring_next.store(n + 1, std::memory_order_release);
+		}
+		if (g_tiron.pending.load(std::memory_order_acquire)) {
+			ReportTiron();
+			g_tiron.pending.store(false, std::memory_order_release);
+		}
 		AcquireSRWLockExclusive(&g_lock);
 		if (ok && words[0] != 0) {
 			++g_t->samples;
@@ -366,6 +458,7 @@ inline void Start() {
 	}
 	g_t = new (std::nothrow) Tables {};
 	if (g_t == nullptr) return;
+	g_ring = new (std::nothrow) RingSample[RingSize]; // (tirones: null, no [tiron-pila] lines)
 	if (const char* log = std::getenv("KYTY_RUN_LOG"); log != nullptr && *log != '\0') {
 		const std::string run   = log;
 		const auto        slash = run.find_last_of("/\\");

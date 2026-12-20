@@ -86,6 +86,18 @@ extern volatile std::atomic_uint32_t kyty_local_pipeline_recordings;
 // native records (each traced and sorted). Without one, three boots each: 1% low walking 33.3 -> 37.7, p99 20.7 ->
 // 19.6 ms, the slowest frame 44 -> 40 ms; the slow frames' render-thread time 118 -> 86 ms, native stores 699 -> 214.
 [[gnu::used]] volatile std::atomic<uint32_t> kyty_local_table_store_budget {0};
+// (tirones) N > 0 microseconds: past the count above, more table store requests a frame while the frame's stores (the
+// granted draw's normal path and its TableStore, render thread) took less than N us; 0: the count alone, as before. The
+// port's count of 8 a frame left ~2,000 pair states of a new view (Boletaria, log 20-12 21:36, 21:42:39) queued for
+// ~250 frames (table_stores=8 in every SLOW Frame, table_store_variant 8,800 -> 5,000 deferred a frame): ~4.5 s of
+// 25-28 ms frames after ~40 of 40-86 ms. Bounded by time, a frame pays at most N us more than with the count alone.
+[[gnu::used]] volatile std::atomic<uint32_t> kyty_local_table_store_budget_us {0};
+// (tirones) N > 0: a pair whose table programs or pipeline have compiled for more than N frames since its store request
+// draws from its native records meanwhile (as a draw past the store budget does), not the normal path; 0: the normal path
+// until it is done, as before (bab4f727b: the records a variant replaced a frame or two later were wasted stores on a
+// fast CPU). With 12 threads the compiles take longer than the ~5 frames a record (~16 us once) takes to pay for itself
+// against the normal path (~3.5 us more a frame).
+[[gnu::used]] volatile std::atomic<uint32_t> kyty_local_table_defer_frames {0};
 // 1: a table set's image uses proven once are checked again only when their image or the registrations over their
 // pages changed (TableValidateSet); 2: all of them checked, those a proof held for that failed counted.
 [[gnu::used]] volatile std::atomic<uint32_t> kyty_local_table_set_proofs {1};

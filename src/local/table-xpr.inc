@@ -366,6 +366,9 @@ struct RenderExecutor::TableXpr {
 	Pair*    store       = nullptr;
 	uint64_t store_state = 0, store_frame = 0;
 	uint32_t store_requests = 0;
+	// (tirones, KYTY_TABLE_STORE_BUDGET_US) The frame's stores so far (ns: from each granted request to the end of its
+	// TableStore) and when the last granted one began (0: none timed).
+	int64_t store_ns = 0, store_begin = 0;
 	// The draw's T#/S# words (the set's key) and pixel stage LOD statistics words; its runs' addresses.
 	TableWords                           words;
 	std::vector<uint32_t>                lod_stats;
@@ -1046,25 +1049,40 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 		if constexpr (P::worker) return TableResult::Native; // (a store is the GPU thread's: its own draw asks for it)
 		if (Spec::Current() != nullptr) return Spec::Refuse("table store"), TableResult::Native;
 		if (pair.waiting) {
-			if (!pair.waiting->load(std::memory_order_acquire))
-				return LiveCounters::Add(LiveCounters::TableStoreDeferred), TableResult::Deferred; // (programs compiling)
+			if (!pair.waiting->load(std::memory_order_acquire)) {
+				LiveCounters::Add(LiveCounters::TableStoreDeferred);
+				// (tirones, KYTY_TABLE_DEFER_FRAMES) Compiling for longer than that: its native records meanwhile.
+				if (const auto defer = kyty_local_table_defer_frames.load(std::memory_order_relaxed);
+				    defer != 0 && frame > pair.store_frame + defer)
+					return TableResult::Native;
+				return TableResult::Deferred; // (programs compiling)
+			}
 			pair.waiting.reset();
 		}
 		if (table.store_frame != frame) {
 			table.store_frame    = frame;
 			table.store_requests = 0;
+			table.store_ns       = 0;
 		}
 		if (pair.store_frame == frame && pair.store_state == cache.state_key)
 			return LiveCounters::Add(LiveCounters::TableStoreDeferred), TableResult::Deferred;
-		// (Past the budget, the others draw from native records meanwhile.)
+		// (Past the budget, the others draw from native records meanwhile. tirones, KYTY_TABLE_STORE_BUDGET_US: past the
+		// count, more while the frame's stores took less than that.)
 		if (const auto budget = kyty_local_table_store_budget.load(std::memory_order_relaxed);
-		    budget != 0 && table.store_requests >= budget)
-			return LiveCounters::Add(LiveCounters::TableStoreDeferred), TableResult::Native;
+		    budget != 0 && table.store_requests >= budget) {
+			const auto budget_us = kyty_local_table_store_budget_us.load(std::memory_order_relaxed);
+			if (budget_us == 0 || table.store_ns >= static_cast<int64_t>(budget_us) * 1000)
+				return LiveCounters::Add(LiveCounters::TableStoreDeferred), TableResult::Native;
+		}
 		++table.store_requests;
 		pair.store_frame  = frame;
 		pair.store_state  = cache.state_key;
 		table.store       = &pair;
 		table.store_state = cache.state_key;
+		// (From here to the end of its TableStore: the draw's normal path and the store, KYTY_TABLE_STORE_BUDGET_US.)
+		if (kyty_local_table_store_budget_us.load(std::memory_order_relaxed) != 0)
+			table.store_begin = std::chrono::duration_cast<std::chrono::nanoseconds>(
+			                        std::chrono::steady_clock::now().time_since_epoch()).count();
 		return TableResult::Store;
 	};
 	// KYTY_TABLE_MEMO: what this pair and state key drew with last (the main executor's), its variant still that key's.
@@ -4913,6 +4931,18 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
                                 bool primitive_restart_enable, const RenderState& rendering, bool storable) {
 	auto&       table = *m_table_xpr;
 	auto* const pair  = std::exchange(table.store, nullptr);
+	// (tirones, KYTY_TABLE_STORE_BUDGET_US) The granted request's time, its draw's normal path included, to the frame's.
+	struct StoreTime {
+		TableXpr& table;
+		bool      granted;
+		~StoreTime() {
+			if (const auto begin = std::exchange(table.store_begin, 0); begin != 0 && granted)
+				table.store_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+				                      std::chrono::steady_clock::now().time_since_epoch())
+				                      .count() -
+				                  begin;
+		}
+	} const store_time {table, pair != nullptr};
 	if (!storable || pair == nullptr) return;
 	const auto& sh = buffer.GetShaders();
 	// (A request whose packet never reached a prepared draw must not store for another state.)

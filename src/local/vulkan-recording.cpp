@@ -459,6 +459,16 @@ private:
         executing = this;
         LocalPlatform::SetThreadName("Kyty.Record");
         KeepAffinity();
+        // (tirones) At the render thread's priority (KYTY_RECORD_PRIORITY=0: normal, as before): the render thread, above
+        // the game's threads (KYTY_RENDER_PRIORITY), waits for this one at every flip, and while a new area streamed in
+        // with the 12 CPUs full (the spin gate shut, 1.7-2.6 of 12 idle) it waited 45-187 ms for it (record_wait of the
+        // SLOW Frames of 107-367 ms, log 20-12 21:36, 21:39:42-21:40:19).
+#if defined(_WIN32)
+        {
+            const char* value = std::getenv("KYTY_RECORD_PRIORITY");
+            if (value == nullptr || value[0] != '0') LocalPlatform::MakeCriticalThread();
+        }
+#endif
         uint64_t current = 0;
         for (;;) {
             if ((current & 4095u) == 0) KeepAffinity();

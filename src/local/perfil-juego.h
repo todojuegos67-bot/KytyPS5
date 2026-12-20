@@ -92,6 +92,12 @@ namespace PerfilRender {
 	return on;
 }
 void StartSlow() noexcept; // (perfil-juego.cpp -> Perfil::Start, una vez)
+// (tirones) Un SLOW Frame de al menos 60 ms (TSC del flip anterior a este): el muestreador escribe [tiron-pila] con las
+// pilas del hilo de render en ese fotograma. Apagado: el mismo bool.
+void NoteTironSlow(uint64_t begin_tsc, uint64_t end_tsc, double ms) noexcept;
+inline void NoteTiron(uint64_t begin_tsc, uint64_t end_tsc, double ms) noexcept {
+	if (On() && ms >= 60.0) NoteTironSlow(begin_tsc, end_tsc, ms);
+}
 inline void Start() noexcept {
 	if (!On()) return;
 	static thread_local bool done = false;

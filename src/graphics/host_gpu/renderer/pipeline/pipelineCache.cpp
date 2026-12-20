@@ -1648,7 +1648,17 @@ struct PipelineCache::ProgramCache {
 		const auto path  = Common::PathToString(PrefetchCachePath(".prefetch.idx"));
 		const auto index = LocalPlatform::OpenDataFile(path.c_str());
 		const auto at    = LocalPlatform::ScratchFileSize(index);
-		const bool saved = index != 0 && at != 0 && LocalPlatform::FlushScratchFile(cache.file) &&
+		// (tirones) The data file is not flushed first unless KYTY_PREFETCH_CACHE_FLUSH=1 (as before): its handle is
+		// synchronous, so every read and write of it by other threads waited behind the flush of the ~1 GB the prefetch
+		// wrote. Log 20-12 21:36: the render thread's compute pipeline at the world's load 567.6 ms (compile=581.4 of a
+		// 616.8 ms frame) and seven pipeline workers 353-1000 ms, each ending as "added ... in 938 / 1149 ms" did. An
+		// entry whose bytes a crash of Windows lost is read back as damaged (the plan's and the SPIR-V's XXH3) and
+		// translated again; a crash of the process loses nothing the system has.
+		static const bool flush_data = [] {
+			const char* value = std::getenv("KYTY_PREFETCH_CACHE_FLUSH");
+			return value != nullptr && value[0] == '1';
+		}();
+		const bool saved = index != 0 && at != 0 && (!flush_data || LocalPlatform::FlushScratchFile(cache.file)) &&
 		                   LocalPlatform::WriteScratchFile(index, at, bytes.data(), bytes.size()) &&
 		                   LocalPlatform::FlushScratchFile(index);
 		LocalPlatform::CloseScratchFile(index);

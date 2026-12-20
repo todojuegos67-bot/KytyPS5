@@ -2034,6 +2034,11 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	env.Set("KYTY_STATUS_HUD_SECONDS", "6"); // (ds-pc-port37) as the emulator launcher's: shown 6 s, the work goes on behind
 	env.Default("KYTY_SHADER_WARMUP_SECONDS", "60");
 	env.Default("KYTY_TABLE_STORE_BUDGET", "8");
+	// (tirones) Past those 8, more table store requests while the frame's stores took < 1 ms; a pair compiling > 4 frames
+	// draws from its native records meanwhile (log 20-12 21:36: a new view of ~2,000 pair states took ~250 frames at
+	// 8 a frame, 25-28 ms each). =0: as before.
+	env.Default("KYTY_TABLE_STORE_BUDGET_US", "1000");
+	env.Default("KYTY_TABLE_DEFER_FRAMES", "4");
 	env.Default("KYTY_HITCH_LOG_MS", "40");
 	if (s.aspect_fit) env.Set("KYTY_PRESENT_ASPECT", "fit");
 	env.Default("KYTY_ASYNC_DRAW_PIPELINES", "1");
