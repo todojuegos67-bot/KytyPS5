@@ -383,6 +383,16 @@ bool ReadMappedMemorySpan(void* userdata, uint64_t address, uint32_t* values, ui
 	return on.load(std::memory_order_relaxed) != 0;
 }
 
+// (fluidez1) KYTY_SHADERS_CONTEO: the "Shaders:" line from the running counts also without the split (default 1; 0: the
+// walk over every program at each new permutation, as before).
+[[nodiscard]] static bool ShadersConteoOn() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_SHADERS_CONTEO");
+		return value == nullptr || *value == '\0' || value[0] != '0';
+	}();
+	return on;
+}
+
 // An indirect dispatch takes a failed evaluation back (GetComputeProgram): with no thread groups in its
 // arguments the GPU never reads its tables, which then hold anything.
 thread_local std::string* g_unevaluated = nullptr;
@@ -3152,6 +3162,7 @@ struct PipelineCache::ProgramCache {
 					return *taken;
 				translate_ms = front_ms;
 				render_translations++;
+				LiveCensus::NoteMade(LiveCensus::MadeTranslations); // (fluidez1)
 				if (SceneTags::Current() != SceneTags::None) ShadersContador::g_traducidos_partida.fetch_add(1, std::memory_order_relaxed); // (shcache)
 				render_translate_ms +=
 				    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - front_begin).count();
@@ -3185,6 +3196,7 @@ struct PipelineCache::ProgramCache {
 				}
 				CountPermutations(stage, 1);
 				render_translations++;
+				LiveCensus::NoteMade(LiveCensus::MadeTranslations); // (fluidez1)
 				if (SceneTags::Current() != SceneTags::None) ShadersContador::g_traducidos_partida.fetch_add(1, std::memory_order_relaxed); // (shcache)
 				render_translate_ms +=
 				    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - front_begin).count();
@@ -3214,7 +3226,12 @@ struct PipelineCache::ProgramCache {
 		// (KYTY_SPEC_PIPECACHE_SPLIT: the running counts, the same numbers, instead of a walk over every program under the
 		// lock at each new permutation; the walk made once when the count starts.)
 		std::array<size_t, static_cast<size_t>(ShaderType::Mesh) + 1> counts {};
-		if (PipecacheSplitOn()) {
+		// (fluidez1) KYTY_SHADERS_CONTEO (por defecto 1; 0: como antes): las cuentas que se llevan sin recorrer, tambien sin
+		// el split. Antes, sin el split (el modo normal), cada permutacion nueva recorria los ~20.000 programas de `programs`
+		// en el hilo de render solo para esta linea: en una tanda de 75 compute nuevos en un fotograma (log 20261217-191322,
+		// SLOW Frame 198.5 ms) eran 75 recorridos. Los mismos numeros (CountPermutations/UncountPermutations en cada push y
+		// cada salida de `programs`).
+		if (PipecacheSplitOn() || ShadersConteoOn()) {
 			if (!permutations_counted) {
 				for (const auto& [key, source]: programs) {
 					counts[static_cast<size_t>(key.stage)] += source.permutations.size();
@@ -6689,6 +6706,8 @@ PipelineCache::Pipeline* PipelineCache::CreateGraphicsPipelineImpl(
 	NotePlayCompile(from_store, create_begin);
 	CuentaPipelinePartida(from_store, true); // (shcache)
 	m_render_pipelines++;
+	LiveCensus::NoteMade(LiveCensus::MadePipelines); // (fluidez1)
+	if (!from_store) LiveCensus::NoteMade(LiveCensus::MadeDriverCompiles);
 	m_render_pipeline_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - create_begin).count();
 	MainPipelineDone();
 	LogPipelineTrace("CreatePipelineInternal done", vs_id, ps_id);
@@ -6937,6 +6956,8 @@ PipelineCache::CreateComputePipeline(const ShaderComputeInputInfo& input_info,
 	NotePlayCompile(from_store, create_begin);
 	CuentaPipelinePartida(from_store, true); // (shcache)
 	m_render_pipelines++;
+	LiveCensus::NoteMade(LiveCensus::MadePipelines); // (fluidez1)
+	if (!from_store) LiveCensus::NoteMade(LiveCensus::MadeDriverCompiles);
 	m_render_pipeline_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - create_begin).count();
 	MainPipelineDone();
 

@@ -3917,8 +3917,19 @@ bool IsAmdSigned(const std::wstring& /*path*/) {
 
 #endif
 
-uint64_t EmulatorMemory() {
-	static const uint64_t memory = [] {
+// (fluidez1) Lo que se mide antes de main: la RAM que el emulador tenia al arrancar, la de antes (`legacy`: con el
+// KYTY_SIMULATE_RAM_MB que el proceso heredo, como antes) y la real del PC (`real`: sin simulacion). El proceso del juego
+// hereda el entorno del lanzador, y la sesion pone o quita KYTY_SIMULATE_RAM_MB despues, en main (ds-settings): el valor
+// de antes de main no era el de la sesion. Log 20261217-191322 (64 GB, sin simulacion; [kyty-env] sin la variable): la
+// RAM salio 16384 MiB por un 16384 heredado, "Shader warmup: recording only" y "Pipeline warmup: skipped": todos los
+// pipelines del juego hechos en el hilo de render al usarse (compile= 30-175 ms en 21 de 284 ventanas de juego). Y al
+// reves, sesiones de 16 GB simulados (185219, 190359, 201013) contaron la RAM entera del PC.
+struct StartMemory {
+	uint64_t legacy = 0;
+	uint64_t real   = 0;
+};
+static const StartMemory& EmulatorMemoryAtStart() {
+	static const StartMemory memory = [] {
 		const uint64_t total     = PhysicalMemory();
 		const uint64_t available = AvailablePhysicalMemory();
 		const uint64_t own       = ProcessMemory().working_set;
@@ -3929,9 +3940,57 @@ uint64_t EmulatorMemory() {
 		            static_cast<unsigned long long>((total - usable) >> 20u),
 		            usable != 0 && usable <= (uint64_t {16} << 30u) ? "on (16 GiB or less)" : "off (more than 16 GiB)");
 		std::fflush(stdout);
-		return usable;
+		// (La real: el total del PC sin KYTY_SIMULATE_RAM_MB, lo mismo que PhysicalMemory sin la variable.)
+		uint64_t real_total = total;
+#if defined(_WIN32)
+		{
+			MEMORYSTATUSEX status {};
+			status.dwLength = sizeof(status);
+			real_total      = GlobalMemoryStatusEx(&status) != 0 ? status.ullTotalPhys : 0;
+		}
+#else
+		{
+			const long pages = sysconf(_SC_PHYS_PAGES);
+			const long size  = sysconf(_SC_PAGESIZE);
+			real_total       = pages > 0 && size > 0 ? static_cast<uint64_t>(pages) * static_cast<uint64_t>(size) : 0;
+		}
+#endif
+		const uint64_t real = real_total != 0 && available != 0 ? std::min(real_total, available + own) : real_total;
+		return StartMemory {usable, real};
 	}();
 	return memory;
+}
+
+uint64_t EmulatorMemory() {
+	const auto& start = EmulatorMemoryAtStart();
+	// (fluidez1) La primera llamada despues de main (la cache de pipelines, con el entorno de la sesion ya puesto) fija el
+	// valor: la RAM real del arranque, con el tope de KYTY_SIMULATE_RAM_MB si la sesion lo tiene. Igual que antes cuando el
+	// proceso ya arranco con la variable de la sesion (min(simulada, la del arranque)). KYTY_RAM_SIM_ARRANQUE=1: como antes
+	// (la de antes de main, con lo heredado).
+	static const uint64_t session = [&start] {
+		const char* old = std::getenv("KYTY_RAM_SIM_ARRANQUE");
+		if (old != nullptr && old[0] == '1') return start.legacy;
+		const char* simulate = std::getenv("KYTY_SIMULATE_RAM_MB");
+		uint64_t    value    = start.real;
+		if (simulate != nullptr && *simulate != '\0') {
+			const uint64_t simulated = std::strtoull(simulate, nullptr, 10) << 20u;
+			value = simulated == 0 ? 0 : start.real != 0 ? std::min(simulated, start.real) : simulated;
+		}
+		if (value != start.legacy) {
+			std::printf("[ram-emu] RAM del emulador para los ahorros (precalentado de shaders y pipelines): %llu MiB con el "
+			            "entorno de la sesion (KYTY_SIMULATE_RAM_MB=%s); antes de main se midieron %llu MiB con lo heredado "
+			            "(KYTY_RAM_SIM_ARRANQUE=1: esos)\n",
+			            static_cast<unsigned long long>(value >> 20u), simulate != nullptr && *simulate != '\0' ? simulate : "(sin)",
+			            static_cast<unsigned long long>(start.legacy >> 20u));
+			std::fflush(stdout);
+		}
+		return value;
+	}();
+	return session;
+}
+
+void PrimeEmulatorMemory() {
+	(void)EmulatorMemoryAtStart();
 }
 
 void StartHeapTrimmer() {

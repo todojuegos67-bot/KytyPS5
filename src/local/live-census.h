@@ -88,6 +88,14 @@ enum Wait : uint32_t { WaitGpu, WaitReadback, WaitDownload, WaitCompile, WaitRec
 inline int64_t g_waits_ns[Waits] {};
 // Any thread's waits for the upload worker's copies (the recording worker's submissions above all), steady-clock ns.
 inline std::atomic<int64_t> g_upload_wait_ns {0};
+// (fluidez1) What the render thread itself made (counted on it alone, read at its flip: LiveControl::Flip's SLOW Frame
+// line): programs translated where first needed, pipelines made where first needed (graphics and compute, synchronous)
+// and, of those, the ones the driver compiled (not from the static store's binaries).
+enum Made : uint32_t { MadeTranslations, MadePipelines, MadeDriverCompiles, Mades };
+inline uint64_t g_made[Mades] {};
+inline void NoteMade(Made made) {
+	if (g_render) ++g_made[made];
+}
 class WaitScope {
 public:
 	explicit WaitScope(Wait wait): m_wait(wait), m_on(g_render) {

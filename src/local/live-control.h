@@ -139,6 +139,7 @@ inline void Flip() {
 		static int64_t                                   last_idle = 0;
 		static int64_t                                   last_upload_wait = 0;
 		static std::array<int64_t, LiveCensus::Waits>    last_waits {};
+		static std::array<uint64_t, LiveCensus::Mades>   last_made {};
 		static std::array<uint64_t, counted.size()>      last_counts {};
 		// The render thread's run time (TSC ticks) and a TSC rate from the first flip on: busy wall time
 		// (the frame less idle) well over cpu is time the thread was ready but not running (preempted).
@@ -160,6 +161,11 @@ inline void Flip() {
 					std::printf(" %s=%.1f", waits[i], static_cast<double>(ns) / 1e6);
 			if (const auto ns = LiveCensus::g_upload_wait_ns.load(std::memory_order_relaxed) - last_upload_wait; ns != 0)
 				std::printf(" upload_wait=%.1f", static_cast<double>(ns) / 1e6);
+			// (fluidez1) What the render thread made in the frame: translations, pipelines and the driver's compiles of them.
+			static constexpr const char* made_names[] = {"rt_traducidos", "rt_pipelines", "rt_compilados_driver"};
+			for (size_t i = 0; i < LiveCensus::Mades; ++i)
+				if (const auto n = LiveCensus::g_made[i] - last_made[i]; n != 0)
+					std::printf(" %s=%llu", made_names[i], static_cast<unsigned long long>(n));
 			for (size_t i = 0; i < counted.size(); ++i) {
 				const auto delta = LiveCounters::Value(counted[i]) - last_counts[i];
 				if (delta != 0) std::printf(" %s=%llu", LiveCounters::Names[counted[i]], static_cast<unsigned long long>(delta));
@@ -175,6 +181,7 @@ inline void Flip() {
 		last_upload_wait = LiveCensus::g_upload_wait_ns.load(std::memory_order_relaxed);
 		last_cycles = cycles;
 		for (size_t i = 0; i < LiveCensus::Waits; ++i) last_waits[i] = LiveCensus::g_waits_ns[i];
+		for (size_t i = 0; i < LiveCensus::Mades; ++i) last_made[i] = LiveCensus::g_made[i];
 		for (size_t i = 0; i < counted.size(); ++i) last_counts[i] = LiveCounters::Value(counted[i]);
 	}
 }

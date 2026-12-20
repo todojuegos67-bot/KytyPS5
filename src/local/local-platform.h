@@ -255,7 +255,11 @@ uint64_t AvailablePhysicalMemory();
 // it started, i.e. what the system could give without paging then plus the emulator's own working set (taken at the
 // first call, made before main; logged once). The memory savings of PCs short of RAM go by it, not by the PC's RAM
 // (issue #228: a 24 GB PC whose other programs held 10 GB ran out of memory at a world load, its savings off). 0: unknown.
+// (fluidez1) The figures are taken before main (PrimeEmulatorMemory); the first call after main fixes the value with the
+// session's own KYTY_SIMULATE_RAM_MB (the game process inherits the launcher's environment and main sets the session's
+// after the measurement). KYTY_RAM_SIM_ARRANQUE=1: the figure taken before main, as before.
 uint64_t EmulatorMemory();
+void     PrimeEmulatorMemory();
 // The memory the process can still commit and the commit limit (RAM and page file: Task Manager's "Committed"; Linux:
 // CommitLimit less Committed_AS, and CommitLimit, which overcommit lets programs pass), in bytes. 0: unknown.
 struct CommitState {

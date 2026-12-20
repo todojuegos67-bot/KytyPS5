@@ -115,7 +115,7 @@ extern "C" {
 // the same tour with guards read a page before its guard was back ~0.9 times a frame, with them 0.001, every frame right.
 [[gnu::used]] volatile std::atomic_uint32_t kyty_local_read_guard {[] {
 	// (The emulator's RAM measured here, before main: what other programs hold, not yet what the emulator took.)
-	(void)LocalPlatform::EmulatorMemory();
+	LocalPlatform::PrimeEmulatorMemory(); // (fluidez1: the value is fixed at the first call after main)
 	if (const char* value = std::getenv("KYTY_READ_GUARD"); value != nullptr && *value != '\0') return value[0] == '0' ? 0u : 1u;
 	const auto ram = LocalPlatform::PhysicalMemory();
 	return ram != 0 && ram <= (uint64_t {20} << 30u) ? 1u : 0u;
