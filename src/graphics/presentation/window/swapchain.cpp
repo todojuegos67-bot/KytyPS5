@@ -62,6 +62,10 @@
 #define KYTY_ENABLE_DEBUG_PRINTF
 #define KYTY_DBG_INPUT
 
+namespace Libs::VideoOut {
+void NoteModo60Present(); // (modo-60) videoOut.cpp: |dt - 16.667| between presents (KYTY_MODO60 only)
+} // namespace Libs::VideoOut
+
 namespace Libs::Graphics {
 
 namespace {
@@ -2208,6 +2212,7 @@ Swapchain::Status Swapchain::Present() {
 	}
 	stage.reset();
 	FrameGen::NotePresent(m_handle, result); // ([fg-swapchain]: every 5 s, the handle presented to)
+	if (result == vk::Result::eSuccess || result == vk::Result::eSuboptimalKHR) ::Libs::VideoOut::NoteModo60Present(); // (modo-60)
 	switch (result) {
 		case vk::Result::eSuccess: break;
 		case vk::Result::eSuboptimalKHR:

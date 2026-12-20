@@ -866,6 +866,23 @@ static bool VrrFlips() {
 	return on;
 }
 
+// (modo-60) 60 FPS clasico on a display whose refreshes the vblanks cannot keep to (a variable refresh rate: G-Sync /
+// FreeSync on with KYTY_VRR unset; or a rate that is no multiple of 60): the VRR path by itself (each frame flips when
+// done, at most one every 16.667 ms on the performance counter, reached by a spin in the last ~1.5 ms), so the display
+// shows each at its time instead of the 60 Hz timer's flips landing on its refreshes unevenly. Set once by the vblank
+// thread (never with KYTY_MODO60 unset). VrrNow: VrrFlips or this.
+static std::atomic<bool> g_modo60_vrr {false};
+static bool              VrrNow() {
+    return VrrFlips() || g_modo60_vrr.load(std::memory_order_relaxed);
+}
+static void Modo60ToVrr(const char* why) {
+	if (VrrFlips() || g_modo60_vrr.exchange(true, std::memory_order_relaxed)) return;
+	std::printf("[modo-60] camino VRR: %s; cada fotograma se presenta al estar listo, como mucho uno cada 16,667 ms "
+	            "(contador de rendimiento), para que el monitor lo muestre a su tiempo\n",
+	            why);
+	std::fflush(stdout);
+}
+
 static uint64_t VblankPeriodTicks() {
 	static const uint64_t frequency = Common::Timer::QueryPerformanceFrequency();
 	return std::max<uint64_t>(frequency / std::max(Config::GetVblankFrequency(), 1u), 1);
@@ -909,7 +926,7 @@ static bool IsFlipDueLocked(const VideoOutConfig& cfg, uint64_t generation, int 
 	if (!cfg.opened || cfg.closing || cfg.generation != generation) {
 		return false;
 	}
-	if (VrrFlips()) {
+	if (VrrNow()) { // (modo-60: or its VRR path)
 		return Common::Timer::QueryPerformanceCounter() >= cfg.vrr_last + VrrInterval(cfg, floor);
 	}
 	if (floor > cfg.flip_rate) {
@@ -1237,7 +1254,9 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 		display_refused  = true;
 		display_per_tick = 0;
 		g_vsync_per_tick.store(0, std::memory_order_relaxed); // (modo-60)
+		if (Modo60()) Modo60ToVrr("refresco variable (G-Sync/FreeSync)");
 	};
+	uint32_t modo60_no_lock = 0; // (modo-60) checks in a row without a lock to the display
 	while (!token.stop_requested()) {
 		const auto refresh = std::max(Config::GetVblankFrequency(), 1u);
 		const auto period  = std::max(frequency / refresh, uint64_t {1});
@@ -1245,7 +1264,12 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 		if (display_check-- == 0) {
 			display_check = 120;
 			// (VrrFlips: the frames flip between the vblanks, on the timer's.)
-			const uint32_t per_tick = display_refused || VrrFlips() ? 0 : m_presenter.DisplayVblanksPerTick(refresh);
+			const uint32_t per_tick = display_refused || VrrNow() ? 0 : m_presenter.DisplayVblanksPerTick(refresh);
+			// (modo-60) No lock to the display three checks running (~4 s: not the window still opening), or refused: the VRR path.
+			if (Modo60() && !VrrNow()) {
+				modo60_no_lock = per_tick == 0 ? modo60_no_lock + 1 : 0;
+				if (display_refused || modo60_no_lock >= 3) Modo60ToVrr(display_refused ? "refresco variable (G-Sync/FreeSync)" : "monitor no multiplo de 60 Hz");
+			}
 			if (per_tick != display_per_tick) {
 				if (per_tick != 0) {
 					std::printf("VSync: the %u Hz vblanks keep to the display's (%u to one)\n", refresh, per_tick);
@@ -1293,7 +1317,7 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 			total_wait = 0;
 		}
 		bool flipped_between = false; // VrrFlips: a frame flipped before this vblank
-		if (!waited && total_wait > 0 && VrrFlips() && !m_presenter.IsGuestPaused()) {
+		if (!waited && total_wait > 0 && VrrNow() && !m_presenter.IsGuestPaused()) {
 			// Until the vblank, a frame done meanwhile flips once due: the thread sleeps until then, else looks for one
 			// every ~1 ms.
 			const uint64_t deadline = sleep_begin + static_cast<uint64_t>(total_wait);
@@ -1305,6 +1329,17 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 					continue;
 				}
 				const uint64_t until = std::min(deadline, due > now ? due : now + frequency / 1000);
+				if (Modo60() && due > now && until == due) {
+					// (modo-60) Exactly on the 16.667 ms grid: sleep to ~1 ms before, then spin to it.
+					const uint64_t margin = frequency * 3 / 2000;
+					if (due - now <= margin) {
+						while (Common::Timer::QueryPerformanceCounter() < due) std::this_thread::yield();
+					} else {
+						Common::Thread::SleepMicro(static_cast<uint32_t>(
+						    std::clamp<uint64_t>((due - now - frequency / 1000) * 1000000u / frequency, 1, 1000000)));
+					}
+					continue;
+				}
 				Common::Thread::SleepMicro(
 				    static_cast<uint32_t>(std::clamp<uint64_t>((until - now) * 1000000u / frequency, 1, 1000000)));
 			}
@@ -2028,6 +2063,27 @@ static void NoteModoFijo(bool fixed, double period_ms) {
 // (modo-60) [modo-60] every 10 s (KYTY_MODO60 only), on the vblank thread at each released flip: the ms between the game's
 // 3D frames in the world (mean, max, how many outside 16.67 +- 1 ms), real fps, how the vblanks keep time and the waits
 // (KYTY_DISPLAYED_WAIT's and the pad-late read's). Menus, movies, cutscenes and loads (or a gap over 500 ms) not counted.
+// (modo-60) The presents (swapchain.cpp Swapchain::Present, after each vkQueuePresentKHR): |dt - 16.667| between them,
+// sum and max in microseconds, for the [modo-60] line. Gaps over 100 ms (loads, a pause) not counted.
+static std::atomic<uint64_t> g_m60_present_last {0}, g_m60_dev_sum_us {0};
+static std::atomic<uint32_t> g_m60_dev_max_us {0}, g_m60_presents {0}, g_m60_dev_out {0};
+void NoteModo60Present() {
+	if (!Modo60()) return;
+	static const uint64_t freq = Common::Timer::QueryPerformanceFrequency();
+	const uint64_t        now  = Common::Timer::QueryPerformanceCounter();
+	const uint64_t        last = g_m60_present_last.exchange(now, std::memory_order_relaxed);
+	if (last == 0 || now <= last || freq == 0) return;
+	const double ms = static_cast<double>(now - last) * 1000.0 / static_cast<double>(freq);
+	if (ms > 100.0) return;
+	const auto dev_us = static_cast<uint32_t>(std::abs(ms - 1000.0 / 60.0) * 1000.0);
+	g_m60_dev_sum_us.fetch_add(dev_us, std::memory_order_relaxed);
+	g_m60_presents.fetch_add(1, std::memory_order_relaxed);
+	if (dev_us > 1000) g_m60_dev_out.fetch_add(1, std::memory_order_relaxed);
+	uint32_t prev = g_m60_dev_max_us.load(std::memory_order_relaxed);
+	while (dev_us > prev && !g_m60_dev_max_us.compare_exchange_weak(prev, dev_us, std::memory_order_relaxed)) {
+	}
+}
+
 namespace {
 struct Modo60Stats {
 	std::chrono::steady_clock::time_point start {}, last {};
@@ -2062,10 +2118,20 @@ static void NoteModo60(bool world) {
 	double         pad_ms = 0.0;
 	const uint32_t pad_n  = Graphics::AntiLag::TakePadLateSleeps(pad_ms);
 	const uint32_t tick   = g_vsync_per_tick.load(std::memory_order_relaxed);
-	char           sync[96];
-	if (VrrFlips()) std::snprintf(sync, sizeof(sync), "G-Sync/VRR (un flip cada 16,67 ms como mucho)");
-	else if (tick != 0) std::snprintf(sync, sizeof(sync), "VSync atado al monitor (%u refrescos por fotograma, %u Hz)", tick, tick * std::max(Config::GetVblankFrequency(), 1u));
-	else std::snprintf(sync, sizeof(sync), "reloj propio (monitor no multiplo de 60 Hz y sin G-Sync: no puede ir clavado)");
+	char           sync[192];
+	if (VrrFlips()) std::snprintf(sync, sizeof(sync), "camino VRR (G-Sync del lanzador): al estar listo, tope 16,667 ms");
+	else if (g_modo60_vrr.load(std::memory_order_relaxed)) std::snprintf(sync, sizeof(sync), "camino VRR (automatico): al estar listo, tope 16,667 ms");
+	else if (tick != 0) std::snprintf(sync, sizeof(sync), "camino VSync atado al monitor (%u refrescos por fotograma, %u Hz)", tick, tick * std::max(Config::GetVblankFrequency(), 1u));
+	else std::snprintf(sync, sizeof(sync), "camino reloj propio (aun sin bloqueo al monitor)");
+	{ // (modo-60) the presents' deviation from 16.667 ms since the last line
+		const uint32_t n   = g_m60_presents.exchange(0, std::memory_order_relaxed);
+		const uint64_t sum = g_m60_dev_sum_us.exchange(0, std::memory_order_relaxed);
+		const uint32_t mx  = g_m60_dev_max_us.exchange(0, std::memory_order_relaxed);
+		const uint32_t out = g_m60_dev_out.exchange(0, std::memory_order_relaxed);
+		const size_t   len = std::strlen(sync);
+		std::snprintf(sync + len, sizeof(sync) - len, " | presentaciones %u: |dt-16,67| media %.2f max %.2f ms, %u a mas de 1 ms", n,
+		              n ? static_cast<double>(sum) / n / 1000.0 : 0.0, mx / 1000.0, out);
+	}
 	if (m.gaps == 0) {
 		std::printf("[modo-60] %.1f s: sin juego en el mundo (menus, videos, cinematicas o cargas: no se mide) | %s\n", secs, sync);
 	} else {
@@ -2184,7 +2250,7 @@ bool FlipQueue::Flip(uint32_t micros, bool between_vblanks) {
 
 	if (r.cfg->opened && !r.cfg->closing && r.cfg->generation == r.generation) {
 		const uint64_t now = Common::Timer::QueryPerformanceCounter();
-		if (VrrFlips()) {
+		if (VrrNow()) { // (modo-60: or its VRR path)
 			// On time (within a quarter of a vblank period: the thread's wake-up): the next keeps to the schedule, at most
 			// the vblank rate on average; later (a frame done after it was due): from now.
 			const uint64_t due = r.cfg->vrr_last + VrrInterval(*r.cfg, floor);
