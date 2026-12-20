@@ -117,6 +117,12 @@ void AtSubmission(RenderContext& renderer, CommandProcessor& cp, uint64_t sequen
 // Cada paquete del procesador de la cola 0 (ProcessPm4), antes de su manejador: abre y empalma la parcela que empieza
 // aqui. `base`: el bufer que se recorre, `depth`: la pila de buferes (1: el del envio).
 void AtPacket(CommandProcessor& cp, const uint32_t* base, size_t depth, const uint32_t* packet);
+// wolv-weave-d: tras el manejador del paquete (cola 0, hilo GPU): cierra la muestra de tiempo de un draw/dispatch que
+// AtPacket abrio (la linea [weave] balance: cuanto le cuesta al hilo GPU un draw hecho entero frente a uno empalmado).
+void AfterPacket() noexcept;
+// wolv-weave-d: las esperas del hilo GPU (0 sin trabajo, 1 todas las colas bloqueadas, 2 descarga del SRT), para
+// "hilo GPU ocupado" en [weave] balance.
+void NoteGpuWait(uint32_t kind, uint64_t ns) noexcept;
 // Los draws (DrawIndex, DrawIndexAuto): true si el paquete es de una parcela empalmada (su llamador solo paga la cuenta
 // de oclusion y CompleteDraw).
 [[nodiscard]] bool SplicedDraw() noexcept;

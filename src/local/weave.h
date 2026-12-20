@@ -93,6 +93,8 @@ void CutShort(const char* why) noexcept;
 // Una espera del hilo GPU cortada sin parar el weave (el empalme que deja de esperar a un worker); las cuenta [weave].
 void NoteCutWait() noexcept;
 [[nodiscard]] uint64_t TakeCutWaits() noexcept;
+// wolv-weave-d: Holds abiertos, los que esperaron a un worker dentro de un draw y los ns esperados (vaciados al leer).
+void TakeHoldStats(uint64_t& holds, uint64_t& waits, uint64_t& wait_ns) noexcept;
 
 enum class Thread : uint8_t { None, Reader, Worker };
 // The calling thread's part in the weave (weave.cpp's threads set theirs). Read only after Enabled() or Active().

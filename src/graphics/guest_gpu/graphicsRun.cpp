@@ -2048,6 +2048,7 @@ void GuestGpu::ThreadRunRole(GuestGpu* gpu, uint32_t role) {
 					        std::chrono::steady_clock::now() - empty_begin)
 					        .count());
 					g_srt_defer_stats.empty_us += empty_ns;
+					if (Weave::Active()) [[unlikely]] WeaveTurn::NoteGpuWait(0, empty_ns); // wolv-weave-d: [weave] balance
 					if (Common::FloorStats::Enabled() && g_gpu_state != nullptr) {
 						Common::FloorStats::Add(Common::FloorStats::Get().thread_empty_ns, empty_ns);
 					}
@@ -2162,6 +2163,7 @@ void GuestGpu::ThreadRunRole(GuestGpu* gpu, uint32_t role) {
 					    std::chrono::duration_cast<std::chrono::nanoseconds>(
 					        std::chrono::steady_clock::now() - wait_begin)
 					        .count());
+					if (Weave::Active()) [[unlikely]] WeaveTurn::NoteGpuWait(2, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - wait_begin).count())); // wolv-weave-d
 					if (Weave::Active()) [[unlikely]] { // wolv-weave-c: la espera al SRT en el censo de dispatches
 						Weave::DispatchCensus::NoteSrtWait(static_cast<uint64_t>(
 						    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - wait_begin)
@@ -2192,6 +2194,7 @@ void GuestGpu::ThreadRunRole(GuestGpu* gpu, uint32_t role) {
 						        std::chrono::steady_clock::now() - blocked_begin)
 						        .count());
 						g_srt_defer_stats.blocked_us += blocked_ns;
+						if (Weave::Active()) [[unlikely]] WeaveTurn::NoteGpuWait(1, blocked_ns); // wolv-weave-d: [weave] balance
 						if (Common::FloorStats::Enabled() && g_gpu_state != nullptr) {
 							Common::FloorStats::Add(Common::FloorStats::Get().thread_blocked_ns, blocked_ns);
 						}
@@ -3002,6 +3005,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			packet_dw = handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
 		}
 		EXIT_IF(packet_dw > remaining_dw);
+		if (Weave::Active() && m_interrupt_event_id == 0) [[unlikely]] WeaveTurn::AfterPacket(); // wolv-weave-d: [weave] balance
 		if (draw_pipe) {
 			DrawPipe::SetDrawPacket(false);
 		}

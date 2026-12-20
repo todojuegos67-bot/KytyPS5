@@ -84,6 +84,8 @@ constexpr uint32_t CutWaitMs = 50;
 	    .count();
 }
 
+// wolv-weave-d: los Holds (TakeHoldStats).
+std::atomic<uint64_t> g_hold_count {0}, g_hold_waits {0}, g_hold_wait_ns {0};
 // (18/12 b) Los nanosegundos de los workers haciendo parcelas (TakeWorkerNs).
 std::atomic<uint64_t> g_worker_ns {0};
 
@@ -447,8 +449,25 @@ namespace {
 constexpr std::pair<const char*, const char*> ShortcutsOff[] = {
     {"KYTY_BARRIER_SKIP", "0"},      {"KYTY_EMU_BARRIER_SKIP", "0"}, {"KYTY_BARRIER_SINK", "0"},
     {"KYTY_BUF_SINGLE", "0"},        {"KYTY_TEX_OFFLOAD", "0"},      {"KYTY_SUBMIT_KICK", "0"},
-    {"KYTY_SRT_EARLY_READBACK", "0"}, {"KYTY_MULTI_DRAW_REPLAY", "0"}, {"KYTY_DRAW_PIPE", "0"},
-    {"KYTY_ASYNC_THREAD", "0"},
+    {"KYTY_DRAW_PIPE", "0"},         {"KYTY_ASYNC_THREAD", "0"},
+};
+// wolv-weave-d: los dos atajos ENCENDIDOS por defecto que (2i) apagaba con el weave, y que el weave si sigue: con ellos
+// apagados el weave costaba mas de lo que ahorraba (srt-early ~46 ms/s de esperas al SRT en el log sin weave, la
+// repeticion de multi-draw ~100 ms/s del hilo GPU segun su medida de noviembre; el weave ahorraba ~0,3 ms/f).
+//  - KYTY_SRT_EARLY_READBACK: todo lo suyo es del hilo GPU (marcas de escritura en MarkGpuWritten/NoteGpuWriteTick con
+//    armed_by = el hilo que marca, SrtEarlyComplete tras grabar, copias al final del cmdbuf en el envio, lectura en el
+//    refresco del SRT del hilo GPU). Un worker nunca marca (MarkGpuWritten: KeepsOut) ni lee por ahi (lee solo bytes
+//    limpios, TryReadGpuCleanBackingWeave, y corta con srt-escrito-gpu); las escrituras de una parcela las marca el hilo
+//    GPU al empalmar, ANTES de reproducir, y SrtEarlyComplete llega en los paquetes del tramo, DESPUES (como sin weave:
+//    marca, graba, completa). Ademas cada direccion se verifica (3 primeros usos y 1 de cada 32) y se desactiva sola si
+//    difiere ([srt-early] ... distintas).
+//  - KYTY_MULTI_DRAW_REPLAY: dentro de UN paquete DRAW_INDIRECT_MULTI (0x2C), que nunca entra en una parcela (lo hace el
+//    hilo GPU entero; el empalme solo abre en el primer draw de una parcela, entre paquetes); la base se olvida en cada
+//    paquete (BeginMultiDraw) y se compara con SpliceSerial/tick/commit/pase. El SRT de la base lo escribe el draw
+//    completo del hilo GPU justo antes (los workers no tocan entry.resources).
+// KYTY_WEAVE_KEEP=0: como antes (los dos apagados con el weave).
+constexpr std::pair<const char*, const char*> ShortcutsKept[] = {
+    {"KYTY_SRT_EARLY_READBACK", "0"}, {"KYTY_MULTI_DRAW_REPLAY", "0"},
 };
 
 void SetEnv(const char* name, const char* value) {
@@ -485,9 +504,24 @@ void ReadSwitches() {
 		off += off.empty() ? "" : " ";
 		off += name;
 	}
-	std::printf("Weave: KYTY_WEAVE=1, %u workers, %u draws a parcel at most; off with it (2i): %s; bindless and "
-	            "occlusion draws are left to the GPU thread\n",
-	            g_workers, kyty_local_weave_calls.load(std::memory_order_relaxed), off.c_str());
+	// wolv-weave-d: los atajos que el weave sigue se quedan como esten (por defecto encendidos), salvo KYTY_WEAVE_KEEP=0.
+	const char* keep_value = std::getenv("KYTY_WEAVE_KEEP");
+	const bool  keep       = keep_value == nullptr || keep_value[0] != '0';
+	std::string kept;
+	for (const auto& [name, value]: ShortcutsKept) {
+		if (!keep) {
+			SetEnv(name, value);
+			off += off.empty() ? "" : " ";
+			off += name;
+			continue;
+		}
+		kept += kept.empty() ? "" : " ";
+		kept += name;
+	}
+	std::printf("Weave: KYTY_WEAVE=1, %u workers, %u draws a parcel at most; off with it (2i): %s; kept with it "
+	            "(KYTY_WEAVE_KEEP=%d): %s; bindless and occlusion draws are left to the GPU thread\n",
+	            g_workers, kyty_local_weave_calls.load(std::memory_order_relaxed), off.c_str(), keep ? 1 : 0,
+	            kept.empty() ? "-" : kept.c_str());
 	std::fflush(stdout);
 }
 
@@ -639,12 +673,15 @@ void Hold::Open() noexcept {
 	m_open = true;
 	if (t_holds++ != 0) return;
 	g_requested.fetch_add(1, std::memory_order_seq_cst);
+	g_hold_count.fetch_add(1, std::memory_order_relaxed); // (wolv-weave-d: la linea [weave] balance)
+	int64_t hold_wait_from = 0;                           // (el reloj solo si hay que esperar a alguien)
 	// (Each worker either is inside a draw, which it ends without waiting for this thread, or sees the request
 	// before its next one and stays out: both sides store, then load the other's, seq_cst.)
 	for (uint32_t worker = 0; worker < MaxWorkers; ++worker) {
 		Stall stall("at a safepoint");
 		int64_t since = 0;
 		uint32_t looks = 0;
+		if (hold_wait_from == 0 && g_gates[worker].busy.load(std::memory_order_seq_cst) != 0) hold_wait_from = NowNs();
 		while (g_gates[worker].busy.load(std::memory_order_seq_cst) != 0) {
 			// wolv-weave-b: red de seguridad. Un Hold no puede soltar a un worker que esta dentro de un draw (lee lo que
 			// el hilo GPU va a cambiar), pero si la espera pasa de CutWaitMs el weave se para para el resto de la
@@ -663,7 +700,20 @@ void Hold::Open() noexcept {
 			});
 		}
 	}
+	if (hold_wait_from != 0) {
+		g_hold_waits.fetch_add(1, std::memory_order_relaxed);
+		g_hold_wait_ns.fetch_add(static_cast<uint64_t>(std::max<int64_t>(0, NowNs() - hold_wait_from)),
+		                         std::memory_order_relaxed);
+	}
 	LiveCounters::Add(LiveCounters::WeaveSafepoints);
+}
+
+// wolv-weave-d: Holds del hilo GPU (cambios estructurales de lo que leen los workers), cuantos esperaron a un worker
+// dentro de un draw y cuanto (la linea [weave] balance; vaciados al leerlos).
+void TakeHoldStats(uint64_t& holds, uint64_t& waits, uint64_t& wait_ns) noexcept {
+	holds   = g_hold_count.exchange(0, std::memory_order_relaxed);
+	waits   = g_hold_waits.exchange(0, std::memory_order_relaxed);
+	wait_ns = g_hold_wait_ns.exchange(0, std::memory_order_relaxed);
 }
 
 void Hold::Close() noexcept {

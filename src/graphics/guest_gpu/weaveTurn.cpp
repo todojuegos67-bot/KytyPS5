@@ -26,10 +26,12 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/pipeline/weaveProgramLookup.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/renderStats.h"
 #include "graphics/host_gpu/renderer/syncToggle.h"
 #include "graphics/host_gpu/renderer/weaveImageDebts.h"
 #include "kernel/memory.h"
 #include "local/vulkan-recording.h"
+#include "local/weave-balance.h"
 #include "local/weave-cut.h"
 #include "local/weave-dispatch-census.h"
 #include "local/weave-debts.h"
@@ -572,6 +574,8 @@ void Reject(Weave::Parcel& parcel, const char* what, const char* detail = nullpt
 	Weave::PassParcel(parcel);
 }
 
+void MarkAfterSplice() noexcept; // (wolv-weave-d, [weave] balance)
+
 // (18/12 f) El flujo Vulkan con weave por fotograma (la linea [weave] gpu): lo del hilo GPU (t_vk_flow de su hilo) mas
 // lo de los workers en las parcelas empalmadas; los cortes de render pass y barreras que el empalme mete de mas, y los
 // draws que el hilo GPU grabo dentro de un tramo empalmado (duplicados: deben ser 0).
@@ -585,6 +589,7 @@ GpuFlow g_flow;
 
 void CloseSplice() {
 	if (g_splice.active) g_flow.duplicated += t_vk_flow.draws - g_flow.draws_at_splice; // (18/12 f)
+	if (g_splice.active) MarkAfterSplice(); // (wolv-weave-d: el siguiente draw entero vuelve a ligar todo)
 	if (g_splice.active && g_splice.seen != g_splice.expected) {
 		g_stats.miscounts++;
 		Count("descuadre-de-draws", nullptr);
@@ -657,6 +662,7 @@ void PayBufferDebts(BufferCache& cache, const std::vector<WeaveBufferUse>& debts
 std::vector<WeaveDispatchNote> g_splice_dispatches;
 size_t                         g_splice_dispatch_next = 0;
 uint64_t g_dispatch_accepted = 0, g_dispatch_ns = 0, g_dispatch_paid = 0, g_dispatch_parcels = 0;
+uint64_t g_dispatch_accepted_window = 0; // (wolv-weave-d: los de la ventana de [weave] balance)
 // Lo que el worker dio por hecho de cada dispatch y que el hilo GPU podia haber cambiado despues: los borrados de
 // metadatos (ConsumeComputeMetaClear mira TextureCache::IsMeta: MetaGeneration) y la imagen sin HUD de la generacion de
 // fotogramas (WolverineHudless::Wanted). Null si vale.
@@ -950,6 +956,7 @@ void OpenBody(CommandProcessor& cp, Weave::Parcel& parcel, const uint32_t* packe
 		g_splice_dispatches = result.buffer_uses->dispatches;
 		g_dispatch_parcels++;
 		g_dispatch_accepted += g_splice_dispatches.size();
+		g_dispatch_accepted_window += g_splice_dispatches.size();
 		for (const auto& d: g_splice_dispatches) g_dispatch_ns += d.ns;
 	}
 	g_stats.accepted++;
@@ -965,6 +972,64 @@ void OpenBody(CommandProcessor& cp, Weave::Parcel& parcel, const uint32_t* packe
 
 // (18/12 b) El coste del weave en el hilo GPU: abrir, comprobar, empalmar o rechazar (la linea [weave] coste).
 uint64_t g_gpu_open_ns = 0, g_gpu_opens = 0;
+
+// wolv-weave-d: la linea [weave] balance. Lo que le cuesta al hilo GPU un draw de la cola 0 hecho entero, uno empalmado
+// (solo oclusion y CompleteDraw) y el primero entero tras un empalme (SpliceChunks sube CommandSerial: vuelve a ligar
+// pipeline y conjuntos); muestras de 1 de cada 4 (el primero tras un empalme, siempre), del manejador del paquete
+// (AtPacket abre, AfterPacket cierra; una muestra que no se cierra, un paquete suspendido, se tira). Y las esperas del
+// hilo GPU (sin trabajo, bloqueado, SRT) para "ocupado". Solo el hilo GPU.
+struct Balance {
+	uint64_t full_ns = 0, full_n = 0, full_seen = 0;          // draws enteros (muestra / todos)
+	uint64_t spliced_ns = 0, spliced_n = 0, spliced_seen = 0; // draws de un tramo empalmado
+	uint64_t after_ns = 0, after_n = 0;                       // el primer draw entero tras un empalme
+	uint64_t disp_ns = 0, disp_n = 0, disp_seen = 0;          // dispatches 0x15 enteros de la cola 0
+	uint64_t wait_ns[3] {};                                   // sin trabajo, bloqueado, descarga del SRT
+	uint64_t splices = 0;
+	uint32_t tick = 0;
+	uint32_t kind = 0; // la muestra abierta: 0 ninguna, 1 entero, 2 empalmado, 3 primero tras empalme, 4 dispatch
+	bool     after_splice = false;
+	std::chrono::steady_clock::time_point start {};
+};
+thread_local Balance t_balance;
+
+[[nodiscard]] constexpr bool BalanceDraw(uint32_t op) noexcept {
+	return op == Walk::OpDrawIndex2 || op == Walk::OpDispatchDrawPreamble || op == Walk::OpDrawIndexOffset2 ||
+	       op == Walk::OpDrawIndexAuto;
+}
+
+void MarkAfterSplice() noexcept {
+	t_balance.after_splice = true;
+	t_balance.splices++;
+}
+
+// La muestra del paquete `packet` (tras abrir o no su parcela: g_in_splice ya dice si es de un tramo empalmado).
+void BalanceAt(size_t depth, const uint32_t* base, const uint32_t* packet) noexcept {
+	auto& b = t_balance;
+	b.kind  = 0; // (una abierta sin cerrar: suspendida, se tira)
+	if (depth != 1 || base != g_cur_base) return;
+	const uint32_t header = packet[0];
+	if ((header >> 30u) != 3u) return;
+	const uint32_t op = Walk::Opcode(header);
+	if (BalanceDraw(op)) {
+		if (g_in_splice) {
+			b.spliced_seen++;
+			b.kind = (b.tick++ & 3u) == 0 ? 2u : 0u;
+		} else {
+			b.full_seen++;
+			if (b.after_splice) {
+				b.after_splice = false;
+				b.kind         = 3;
+			} else {
+				b.kind = (b.tick++ & 3u) == 0 ? 1u : 0u;
+			}
+		}
+	} else if (op == Weave::Cut::OpDispatchDirect && !g_in_splice) {
+		b.disp_seen++;
+		b.kind = (b.tick++ & 3u) == 0 ? 4u : 0u;
+	}
+	if (b.kind != 0) b.start = std::chrono::steady_clock::now();
+}
+
 void Open(CommandProcessor& cp, Weave::Parcel& parcel, const uint32_t* packet) {
 	const auto start = std::chrono::steady_clock::now();
 	OpenBody(cp, parcel, packet);
@@ -1226,6 +1291,43 @@ void Report() {
 		            static_cast<double>(g_gpu_open_ns) / 1e6 / frames, static_cast<unsigned long long>(g_gpu_opens),
 		            static_cast<double>(wait_ns) / 1e6 / frames, static_cast<unsigned long long>(waits),
 		            static_cast<double>(worker_ns) / 1e6 / frames);
+		// wolv-weave-d: el balance del hilo GPU (BalanceText: weave-balance.h, el mismo texto que la simulacion).
+		uint64_t holds = 0, hold_waits = 0, hold_ns = 0;
+		Weave::TakeHoldStats(holds, hold_waits, hold_ns);
+		auto& b = t_balance;
+		Weave::Balance::Input in;
+		in.elapsed_ns   = static_cast<uint64_t>(elapsed * 1e9);
+		in.frames       = flips;
+		in.wait_ns[0]   = b.wait_ns[0];
+		in.wait_ns[1]   = b.wait_ns[1];
+		in.wait_ns[2]   = b.wait_ns[2];
+		in.full_ns      = b.full_ns;
+		in.full_n       = b.full_n;
+		in.full_seen    = b.full_seen;
+		in.spliced_ns   = b.spliced_ns;
+		in.spliced_n    = b.spliced_n;
+		in.spliced_seen = b.spliced_seen;
+		in.after_ns     = b.after_ns;
+		in.after_n      = b.after_n;
+		in.splices      = b.splices;
+		in.accepted     = g_stats.draws_accepted;
+		in.disp_ns      = b.disp_ns;
+		in.disp_n       = b.disp_n;
+		in.disp_seen    = b.disp_seen;
+		in.disp_accepted = g_dispatch_accepted_window;
+		in.open_ns      = g_gpu_open_ns;
+		in.walk_ns      = wait_ns;
+		in.hold_ns      = hold_ns;
+		in.holds        = holds;
+		in.hold_waits   = hold_waits;
+		in.srt_early    = BufferCache::SrtEarlyEnabled();
+		in.multi_replay = RenderStats::MultiDrawReplayActive();
+		in.dispatches_on = DispatchesOn();
+		std::printf("%s\n", Weave::Balance::Text(in).c_str());
+		const bool after_splice = b.after_splice;
+		b = Balance {};
+		b.after_splice = after_splice;
+		g_dispatch_accepted_window = 0;
 		g_gpu_open_ns = 0;
 		g_gpu_opens   = 0;
 	}
@@ -1412,8 +1514,36 @@ void AtSubmission(RenderContext& renderer, CommandProcessor& cp, uint64_t sequen
 	Weave::WakeReader(); // (un lector que lo pidio tras leer `want` espera este paso)
 }
 
+namespace {
+void AtPacketBody(CommandProcessor& cp, const uint32_t* base, size_t depth, const uint32_t* packet);
+} // namespace
+
 void AtPacket(CommandProcessor& cp, const uint32_t* base, size_t depth, const uint32_t* packet) {
 	if (!g_started) return;
+	AtPacketBody(cp, base, depth, packet);
+	BalanceAt(depth, base, packet); // (wolv-weave-d)
+}
+
+void AfterPacket() noexcept {
+	auto& b = t_balance;
+	if (b.kind == 0) return;
+	const auto ns = static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - b.start).count());
+	switch (b.kind) {
+		case 1: b.full_ns += ns, b.full_n++; break;
+		case 2: b.spliced_ns += ns, b.spliced_n++; break;
+		case 3: b.after_ns += ns, b.after_n++; break;
+		default: b.disp_ns += ns, b.disp_n++; break;
+	}
+	b.kind = 0;
+}
+
+void NoteGpuWait(uint32_t kind, uint64_t ns) noexcept {
+	if (kind < 3) t_balance.wait_ns[kind] += ns;
+}
+
+namespace {
+void AtPacketBody(CommandProcessor& cp, const uint32_t* base, size_t depth, const uint32_t* packet) {
 	switch (g_splice.Where(base, depth, packet)) {
 		case Weave::Cut::Spliced::At::Inside: g_in_splice = true; return;
 		case Weave::Cut::Spliced::At::Other: g_in_splice = false; return; // (no cierra: otro bufer)
@@ -1438,6 +1568,7 @@ void AtPacket(CommandProcessor& cp, const uint32_t* base, size_t depth, const ui
 	} ops {cp, packet};
 	Weave::Cut::Match(g_next_serial, g_cur_seq, base, packet, ops);
 }
+} // namespace
 
 bool SplicedDraw() noexcept {
 	if (Weave::OffGpuThread() || !g_in_splice) return false;

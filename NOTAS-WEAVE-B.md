@@ -1033,3 +1033,42 @@ traduce un worker; RT/BVH, indirectos (0x16) y SRT de GPU siguen cortando. Las c
 - Probar en el juego (KYTY_WEAVE=1): mirar `[weave] dispatches aceptados` y `[weave] gpu` (0 extras) y los motivos de corte.
 - Si muchos cortan por "bufer-escrito-dos-veces"/"escritura-sin-barrera" (conservador), afinar el Ledger.
 - Colas de computo asincronas; dispatches con dimensiones de hilos; 0x16 indirectos (siguen cortando).
+
+## wolv-weave-d (20/12): POR QUE EL WEAVE NO DABA FPS, Y PARTE 1 (atajos seguidos + [weave] balance)
+Rama `wolv-weave-d` desde wolv-weave-c 9e322ba12 (+ la medida 86cc44ef6 de wolv-weave-b, commit 02243cfc9).
+- CAUSA (codigo + logs): `Weave::ReadSwitches` (2i) apagaba con KYTY_WEAVE=1 diez atajos; solo DOS estan encendidos por
+  defecto y los dos ahorran mucho mas de lo que el weave ahorraba:
+  - KYTY_SRT_EARLY_READBACK (encendido si no vale 0): la copia adelantada de los 4-64 B del SRT que escribe la GPU, en vez
+    de esperar a toda la cola. Log sin weave (wolverine.log 20/12): "[srt-early] ... ahorro estimado 46 ms/s". Con el
+    weave apagado: las 532 esperas de 1,7 ms ("espera SRT ~6,6 ms/f") son justo las de la descarga normal.
+  - KYTY_MULTI_DRAW_REPLAY=1 (defecto de Frank, main.cpp): ~100 ms/s del hilo GPU en la medida de noviembre.
+  - El weave ahorraba ~0,3 ms/f (39 draws aceptados/f x ~7 us). Neto: con el weave el hilo GPU iba IGUAL o PEOR.
+  - Ademas: con KYTY_DISPATCH_RUNS=1 (defecto de Frank, -1,2/-3 ms/f) `DispatchesOn()` es false: el weave de dispatches
+    (04823cd1d) NO actua en el juego por defecto (la linea [weave] dispatches aceptados ya lo dice: "[apagado: ...]").
+    No se toca: quitar los runs costaria mas que lo que el weave de dispatches puede dar hoy.
+- ARREGLO: srt-early y multi-draw se quedan encendidos con el weave (`ShortcutsKept`, weave.cpp); KYTY_WEAVE_KEEP=0 =
+  como antes. Por que es correcto (detalle en el comentario de ShortcutsKept):
+  - srt-early es todo del hilo GPU: las marcas (MarkGpuWritten/NoteGpuWriteTick, armed_by = el hilo que marca), el
+    SrtEarlyComplete tras grabar, la copia al enviar y la lectura del SRT. Un worker nunca marca (KeepsOut "marca-gpu") ni
+    lee por ahi (solo bytes limpios). Las escrituras de una parcela las marca el hilo GPU al empalmar ANTES de reproducir
+    y el SrtEarlyComplete llega en los paquetes del tramo DESPUES: el mismo orden marca -> graba -> completa. Y srt-early
+    se verifica solo (3 primeros usos y 1 de cada 32; si difiere desactiva la direccion: "[srt-early] ... distintas N").
+  - multi-draw: la base vive dentro de UN paquete 0x2C (BeginMultiDraw la olvida), que nunca entra en una parcela (el
+    empalme abre solo en el primer draw de una parcela, entre paquetes) y se compara con SpliceSerial/tick/commit/pase.
+- [weave] balance (nueva, cada 5 s; texto en src/local/weave-balance.h): hilo GPU ocupado con weave (ventana menos
+  esperas sin trabajo / bloqueado / SRT), sin weave estimado, ahorrado (draws aceptados x (us de un draw entero - us de
+  uno empalmado), muestras de 1 de cada 4 del manejador del paquete en la cola 0, AtPacket -> AfterPacket), coste
+  (abrir/comprobar/empalmar y pagar deudas, Holds que esperan a un worker, walk_mutex, el primer draw entero tras un
+  empalme que vuelve a ligar todo), NETO y que atajos van. Holds: contador nuevo en Hold::Open (solo con Active()).
+- Simulaciones: tools/weave-d/sim-atajos (modelo del protocolo srt-early de bufferCache.cpp y de la base de
+  ReplayMultiDraw con empalmes entre medias; verdad = orden de programa): 3 x 2 M pasos, ~580.000 aciertos de la copia
+  adelantada cada una, ~2,6 M escrituras de workers empalmadas, ~1,7 M draws repetidos: 0 DIFERENCIAS. Errores metidos:
+  1 (pagar sin marcar) 105.289 dif., 2 (marcar tras el tramo) 23.265, 3 (copiar armada) 1.057, 4 (base sin olvidar ni
+  SpliceSerial) 35.886, 5 (marca de un worker sin puerta) TSan 47 avisos; TSan normal 0. tools/weave-d/sim-balance
+  (weave-balance.h real, 3 M entradas al azar y extremos): 0 diferencias tras arreglar un desbordamiento de la suma de
+  esperas que la propia simulacion cazo; errores 1-3 cazados; TSan 0. sim-camino (weave.cpp real con el contador de
+  Holds) 20.000 envios 0/0 y TSan 0.
+- syn (copia de syn4 con W=/tmp/wt-weave-d y 3rdparty en /tmp/3p: /tmp/syn5.sh, no versionado): weaveTurn, graphicsRun,
+  weave.cpp Linux 0 / mingw solo pthread.h:236 (base). nm: TakeHoldStats, AfterPacket, NoteGpuWait definidos; nuevos
+  indefinidos de weaveTurn.o/graphicsRun.o solo esos y SrtEarlyEnabled/MultiDrawReplayActive (ya existian).
+  apagado-identico.sh ampliado: APAGADO = IDENTICO.

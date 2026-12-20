@@ -205,5 +205,14 @@ outside=$(awk '/\/\/ ---- wolv-weave-c \(pasos 4-5\) solo weave/{b=1} /\/\/ ----
   grep -B1 'WeaveDispatchDirect(buffer, ' src/graphics/host_gpu/renderer/renderCompute.cpp | grep -q 'if (Weave::OffGpuThread()) \[\[unlikely\]\]' && \
   awk '/\/\/ ---- wolv-weave-c \(paso 5\) solo weave/{b=1;n++} b&&/if \(Weave::Active\(\)\) \[\[unlikely\]\] \{/{a++} /\/\/ ---- fin \(paso 5\)/{b=0} END{exit !(n==1&&a==1)}' src/graphics/guest_gpu/graphicsRun.cpp && \
   echo "ok  dispatches del weave: WeaveDispatchDirect solo tras OffGpuThread, rama de DispatchDirect tras Weave::Active()" || { echo "dispatches del weave: puertas"; fail=1; }
+# wolv-weave-d: el balance (weave-balance.h, TakeHoldStats, AfterPacket/NoteGpuWait) solo en el weave o tras
+# Weave::Active() (una linea `if (Weave::Active()...) [[unlikely]] WeaveTurn::...;` que apagado.py quita); el contador de
+# Holds esta dentro de Hold::Open, que solo se llama con Weave::Active(); los atajos que se quedan (ShortcutsKept) solo
+# se tocan en ReadSwitches tras KYTY_WEAVE=1.
+check 'Weave::Balance::|weave-balance\.h' "$WEAVE"
+check '\bTakeHoldStats\(' "$WEAVE"
+check 'WeaveTurn::(AfterPacket|NoteGpuWait)\(' "$WEAVE|^src/graphics/guest_gpu/graphicsRun\.cpp:[0-9]+:\s+if \(Weave::Active\(\)( && m_interrupt_event_id == 0)?\) \[\[unlikely\]\] WeaveTurn::(AfterPacket|NoteGpuWait)\("
+grep -A2 'Hold() noexcept {' src/local/weave.h | tr -d '\n\t' | grep -q 'if (Active()) \[\[unlikely\]\]Open();' && echo "ok  Hold::Open (y su contador nuevo) solo con Weave::Active()" || { echo "FALTA puerta Active en Hold"; fail=1; }
+check 'ShortcutsKept' "^src/local/weave\.cpp:"
 [ $fail = 0 ] && echo "APAGADO = IDENTICO: ningun camino nuevo alcanzable sin KYTY_WEAVE" || echo "FALLO"
 exit $fail
