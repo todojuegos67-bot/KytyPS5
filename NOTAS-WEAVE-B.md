@@ -1072,3 +1072,29 @@ Rama `wolv-weave-d` desde wolv-weave-c 9e322ba12 (+ la medida 86cc44ef6 de wolv-
   weave.cpp Linux 0 / mingw solo pthread.h:236 (base). nm: TakeHoldStats, AfterPacket, NoteGpuWait definidos; nuevos
   indefinidos de weaveTurn.o/graphicsRun.o solo esos y SrtEarlyEnabled/MultiDrawReplayActive (ya existian).
   apagado-identico.sh ampliado: APAGADO = IDENTICO.
+
+## wolv-weave-d (20/12) PARTE 2: "imagen-registrada" con re-busqueda (en vez de tirar la parcela)
+- CAUSA (c7feed22a: 47 % de los rechazos al empalmar): CheckImages rechazaba en cuanto una imagen de la parcela tenia
+  CUALQUIER alta/baja encima desde que empezo el worker (StillResolvedExact), aunque FindImage siguiera dando la misma.
+- ARREGLO (src/local/weave-reresolve.h, Decide, el mismo texto en la simulacion): el worker apunta cada FindImage
+  (desc, exact, imagen; WeaveNoteImageLookup en la rama de worker de TextureCache::FindImage; si la busqueda iba a otro
+  rango que su imagen, off_range) y la imagen a la que llega sin FindImage (depth_id de un stencil en FindResolvedTexture:
+  WeaveNoteImageLink). Al empalmar, si alguna imagen tuvo altas encima: cada una debe salir de una busqueda apuntada y no
+  de un enlace, y el hilo GPU repite TODAS las busquedas sin crear (TextureCache::WeaveStillFinds = FindImageNoCreate,
+  como CheckBuffers con los buferes); si todas dan la misma imagen, la parcela sigue (luego RefreshAtCommit de todas, y
+  el pago de deudas compara las vistas, como antes). Sin altas encima solo se repiten las busquedas off_range.
+- Ademas cierra un agujero de la regla de antes: las imagenes de busquedas que no acaban en deuda (no estaban en el
+  conjunto comprobado) ahora tambien pasan StillResolvedExact, y las busquedas a otro rango (stencil) se repiten siempre.
+  En el modelo, la regla de antes aceptaba ~23.400 de 965.000 parcelas que ya no valian; la nueva, 0.
+- Linea: "[weave] imagen-registrada: ...; re-busqueda (wolv-weave-d): parcelas salvadas N, sin busqueda apuntada,
+  otra imagen, otro rango cambiado, busquedas repetidas".
+- Coste en el hilo GPU: solo cuando una imagen tuvo altas encima (una FindImageNoCreate por busqueda distinta, bajo
+  m_lock) y en las busquedas de stencil. Con KYTY_ALIAS_REFRESH=1, como antes (rechazo).
+- Simulacion tools/weave-d/sim-reresolve (Decide REAL; modelo de la cache: rangos, generaciones, formatos, stencil por
+  su profundidad; altas/bajas entre worker y empalme; 3 workers buscando con el candado): 3 x 1 M parcelas, aceptadas =
+  validas de verdad exactamente (749.153, 748.230, 748.601), ~199.000 salvadas por tanda, 0 DIFERENCIAS. Errores metidos:
+  1 (sin repetir las de otro rango) 112, 2 (sin cobertura) 598, 3 (solo el indice, sin generacion) 78, 5 (sin las
+  imagenes de busquedas que no son deuda) 4.621, 6 (sin enlaces) 681; 4 (workers sin candado) TSan avisa; TSan normal 0.
+- syn Linux 0 / mingw base (descriptors, weaveTurn, textureCache, weaveImageDebts); nm: WeaveStillFinds,
+  WeaveLookupOffRange, WeaveNoteImageLookup, WeaveNoteImageLink definidos; apagado-identico.sh ampliado (y comprobado que
+  caza la nota de enlace sin su puerta): APAGADO = IDENTICO.

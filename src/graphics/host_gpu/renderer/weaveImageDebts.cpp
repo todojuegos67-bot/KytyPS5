@@ -93,6 +93,14 @@ void WeaveNoteBindless(const Image& image) {
 	t_debts->ledger.NoteAcquire(Debts::Kind::Bindless, image.self_id.index, image.self_id.generation, 0, 0);
 }
 
+void WeaveNoteImageLookup(const TextureCache::ImageDesc& desc, bool exact_format, ImageId id, bool off_range) {
+	if (t_debts != nullptr) t_debts->lookups.push_back({desc, exact_format, off_range, id});
+}
+
+void WeaveNoteImageLink(ImageId id) {
+	if (t_debts != nullptr) t_debts->linked.push_back(id);
+}
+
 vk::ImageLayout WeaveBoundLayout(const Image& image) {
 	uint32_t layout = 0;
 	if (t_debts == nullptr || !t_debts->ledger.ReadLayout(image.self_id.index, image.self_id.generation, layout)) {

@@ -613,6 +613,29 @@ void TextureCache::WeaveNoteRegisteredWhy(ImageId id, uint64_t serial, uint64_t 
 	g_regwhy_still[still ? 0 : 1]++;
 }
 
+// ---- wolv-weave-d solo weave
+// La repeticion de las busquedas de un worker en el hilo GPU al empalmar (WeaveStillFinds): no cuenta en imagen-no-creada.
+thread_local bool t_weave_recheck = false;
+// Hilo GPU, al empalmar: la busqueda que hizo el worker da hoy la misma imagen, sin crear ni cambiar nada (la misma
+// FindImageNoCreate: lo que FindImage devolveria tal cual; ella toma m_lock).
+bool TextureCache::WeaveStillFinds(const ImageDesc& desc, bool exact_format, ImageId id) {
+	EXIT_IF(Weave::OffGpuThread());
+	t_weave_recheck   = true;
+	WeaveImageMiss miss = WeaveImageMiss::None;
+	const auto     now  = FindImageNoCreate(desc, exact_format, miss);
+	t_weave_recheck   = false;
+	return miss == WeaveImageMiss::None && now == id;
+}
+// Worker: la busqueda va a un rango distinto del de la imagen que dio (la lectura del stencil por su imagen de profundidad): una
+// alta encima de ESE rango no la ve StillResolvedExact de la imagen; el empalme la repite siempre.
+bool TextureCache::WeaveLookupOffRange(const ImageDesc& desc, ImageId id) {
+	std::scoped_lock lock {m_lock}; // (el worker, tras su FindImageNoCreate)
+	const auto*      image = m_slot_images.try_get(id);
+	return image == nullptr || image->info.data.address != desc.info.data.address ||
+	       image->info.data.size != desc.info.data.size;
+}
+// ---- fin (wolv-weave-d)
+
 std::string TextureCache::WeaveRegisteredReport() {
 	char item[512];
 	const auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
@@ -2156,7 +2179,7 @@ ImageId TextureCache::FindImageNoCreate(const ImageDesc& desc, bool exact_format
 	if (!result) {
 		miss = WeaveImageMiss::Absent;
 		// ---- wolv-weave-b (18-12f) solo weave
-		WeaveNoteAbsent(desc); // (18/12 f)
+		if (!t_weave_recheck) WeaveNoteAbsent(desc); // (18/12 f; wolv-weave-d: no la repeticion del hilo GPU)
 		// ---- fin (18-12f)
 		return {};
 	}
@@ -2204,6 +2227,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 		WeaveImageMiss miss = WeaveImageMiss::None;
 		const auto     id   = FindImageNoCreate(desc, exact_format, miss);
 		if (miss != WeaveImageMiss::None) Weave::Refuse(WeaveImageMissName(miss));
+		WeaveNoteImageLookup(desc, exact_format, id, WeaveLookupOffRange(desc, id)); // (wolv-weave-d: el empalme la repite)
 		return id;
 	}
 	const CpuCost::Phase cpu_phase_("FindImage");

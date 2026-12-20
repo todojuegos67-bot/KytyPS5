@@ -37,6 +37,7 @@
 #include "local/weave-debts.h"
 #include "local/weave-draw.h"
 #include "local/weave-parcel.h"
+#include "local/weave-reresolve.h"
 #include "local/weave-walk.h"
 #include "local/weave.h"
 
@@ -712,6 +713,8 @@ const char* CheckBufferWrites(TextureCache& cache, const Weave::Parcel& parcel, 
 }
 // ---- fin (paso 3)
 
+Weave::ReResolve::Stats g_reresolve; // (wolv-weave-d: la linea [weave] imagen-registrada)
+
 // Las imagenes que buscaron sus draws (texturas y objetivos): ninguna registrada encima desde que empezo el worker
 // (StillResolved), y al dia (RefreshAtCommit). Null si todo coincide; `images`: cada una una vez.
 const char* CheckImages(TextureCache& cache, const Weave::Result& result, std::vector<ImageId>& images) {
@@ -724,22 +727,52 @@ const char* CheckImages(TextureCache& cache, const Weave::Result& result, std::v
 		const ImageId id {entry.index, entry.generation};
 		if (std::find(images.begin(), images.end(), id) == images.end()) images.push_back(id);
 	}
+	// wolv-weave-d: las que tuvieron altas/bajas encima no tiran la parcela si cada FindImage del worker da hoy la misma
+	// imagen (weave-reresolve.h); primero todas las comprobaciones, luego RefreshAtCommit (que cambia cosas) de todas.
+	static std::vector<ImageId> failed;
+	failed.clear();
+	static const bool alias_refresh = [] {
+		const char* value = std::getenv("KYTY_ALIAS_REFRESH");
+		return value != nullptr && value[0] == '1';
+	}();
 	for (const auto id: images) {
 		const auto serial = TextureCache::WeaveSerial(id);
 		// (18/12 f) Por rangos exactos (el registro de altas y bajas), no por paginas de 1 MiB: una imagen que el hilo GPU
 		// crea o quita en la misma pagina sin tocar los bytes de esta no cambia lo que FindImage encontraria (SameBacking
 		// pide el mismo rango). Con KYTY_ALIAS_REFRESH=1 (mira candidatas de la region) sigue por paginas.
-		static const bool alias_refresh = [] {
-			const char* value = std::getenv("KYTY_ALIAS_REFRESH");
-			return value != nullptr && value[0] == '1';
-		}();
 		if (!(alias_refresh ? cache.StillResolved(id, serial, result.image_epoch)
 		                    : cache.StillResolvedExact(id, serial, result.image_epoch))) {
 			cache.WeaveNoteRegisteredWhy(id, serial, result.image_epoch); // (18/12 g, la linea [weave] imagen-registrada)
-			return "imagen-registrada";
+			if (alias_refresh) return "imagen-registrada"; // (con alias-refresh, como antes)
+			failed.push_back(id);
 		}
-		if (!cache.RefreshAtCommit(id, serial)) return "imagen-modificada";
 	}
+	// Y las imagenes de las busquedas del worker que no son deuda (una FindImage cuyo resultado no acabo en una textura u
+	// objetivo de la parcela): sin esto, una alta encima de ellas no se veia (no estaban en `images`).
+	if (!alias_refresh) {
+		for (const auto& l: result.debts->lookups) {
+			if (l.off_range || std::find(images.begin(), images.end(), l.id) != images.end() ||
+			    std::find(failed.begin(), failed.end(), l.id) != failed.end())
+				continue;
+			if (!cache.StillResolvedExact(l.id, TextureCache::WeaveSerial(l.id), result.image_epoch)) failed.push_back(l.id);
+		}
+	}
+	{
+		static std::vector<const WeaveDebtList::Lookup*> scratch;
+		const char* why = Weave::ReResolve::Decide(
+		    result.debts->lookups, failed, scratch,
+		    [&](const WeaveDebtList::Lookup& l) { return cache.WeaveStillFinds(l.desc, l.exact, l.id); },
+		    [](const WeaveDebtList::Lookup& l) { return l.off_range; },
+		    [](const ImageId& a, const ImageId& b) { return a == b; },
+		    [&](const ImageId& id) {
+			    const auto& linked = result.debts->linked;
+			    return std::find(linked.begin(), linked.end(), id) != linked.end();
+		    },
+		    g_reresolve);
+		if (why != nullptr) return why;
+	}
+	for (const auto id: images)
+		if (!cache.RefreshAtCommit(id, TextureCache::WeaveSerial(id))) return "imagen-modificada";
 	return nullptr;
 }
 
@@ -1163,7 +1196,15 @@ void Report() {
 			            static_cast<unsigned long long>(g_second_size[0].exchange(0, std::memory_order_relaxed)),
 			            static_cast<unsigned long long>(g_second_size[1].exchange(0, std::memory_order_relaxed)),
 			            static_cast<unsigned long long>(g_second_size[2].exchange(0, std::memory_order_relaxed)));
-			std::printf("[weave] imagen-registrada: %s\n", TextureCache::WeaveRegisteredReport().c_str());
+			std::printf("[weave] imagen-registrada: %s; re-busqueda (wolv-weave-d): parcelas salvadas %llu, sin busqueda "
+			            "apuntada %llu, otra imagen %llu, otro rango cambiado %llu, busquedas repetidas %llu\n",
+			            TextureCache::WeaveRegisteredReport().c_str(),
+			            static_cast<unsigned long long>(g_reresolve.parcels_rescued),
+			            static_cast<unsigned long long>(g_reresolve.not_covered),
+			            static_cast<unsigned long long>(g_reresolve.other_image),
+			            static_cast<unsigned long long>(g_reresolve.off_range_fail),
+			            static_cast<unsigned long long>(g_reresolve.lookups_redone));
+			g_reresolve = {};
 			std::printf("[weave] ZPASS en desconfiadas: subida %llu (en %llu parcelas), imagen-registrada %llu (en %llu), "
 			            "otras %llu (en %llu)\n",
 			            static_cast<unsigned long long>(g_zrej[0][1]), static_cast<unsigned long long>(g_zrej[0][0]),

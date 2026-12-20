@@ -1185,6 +1185,7 @@ TextureBinding RenderExecutor::FindResolvedTexture(const ShaderRecompiler::IR::I
 	const bool stencil_association = static_cast<bool>(image->depth_id);
 	if (stencil_association) {
 		id    = image->depth_id;
+		if (Weave::OffGpuThread()) [[unlikely]] WeaveNoteImageLink(id); // wolv-weave-d: no sale de una FindImage
 		image = &texture_cache.GetImage(id);
 	} else if (image->info.IsDepth()) {
 		if (storage) {

@@ -83,6 +83,10 @@ public:
 	// wolv-weave-b (18-12g) solo weave: por que "imagen-registrada" (hilo GPU, en el rechazo) y el informe cada 5 s.
 	void                             WeaveNoteRegisteredWhy(ImageId id, uint64_t serial, uint64_t epoch);
 	[[nodiscard]] static std::string WeaveRegisteredReport();
+	// wolv-weave-d solo weave: el empalme repite una FindImage del worker (misma imagen, sin crear) y mira si la busqueda
+	// iba a otro rango que el de su imagen (lo mira el worker al buscar; stencil por su profundidad: se repite siempre).
+	[[nodiscard]] bool WeaveStillFinds(const ImageDesc& desc, bool exact_format, ImageId id);
+	[[nodiscard]] bool WeaveLookupOffRange(const ImageDesc& desc, ImageId id);
 	// ---- fin (18-12f)
 // ---- wolv-weave-b (2f-b) solo weave
 	// wolv-weave-b (2f-b): un worker del weave, bajo m_lock, sin escribir nada. `kind` 0 textura (FindTexture), 1

@@ -38,6 +38,9 @@ argv = [a for a in sys.argv if a != '--2g']
 W, BASE, files = argv[1], argv[2], argv[3:]
 def strip_weave_blocks(s):
     s = re.sub(r'// ---- wolv-weave-b \((2f-b|2h|17-12|18-12c|18-12e|18-12f|18-12g)\) solo weave\n.*?// ---- fin \((2f-b|2h|17-12|18-12c|18-12e|18-12f|18-12g)\)\n', '', s, flags=re.S)
+    # (wolv-weave-d) bloques solo del weave
+    s = re.sub(r'// ---- wolv-weave-d solo weave\n.*?// ---- fin \(wolv-weave-d\)\n', '', s, flags=re.S)
+    s = s.replace('if (!t_weave_recheck) WeaveNoteAbsent(desc);', 'WeaveNoteAbsent(desc);')
     # (wolv-weave-c, paso 3: escrituras de bufer como deuda) bloques solo del weave
     s = re.sub(r'// ---- wolv-weave-c \(paso 3\) solo weave\n.*?// ---- fin \(paso 3\)\n', '', s, flags=re.S)
     # (wolv-weave-c, pasos 4-5: dispatches en las parcelas) bloques solo del weave: WeaveDispatchDirect (solo tras

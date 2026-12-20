@@ -24,9 +24,23 @@ class CommandBuffer;
 struct WeaveDebtList {
 	Weave::Debts::Ledger                 ledger;
 	std::vector<TextureCache::ImageDesc> descs; // las de Texture/Color/Depth (Entry::desc)
-	void                                 Clear() noexcept {
+	// wolv-weave-d: cada FindImage del worker (lo que busco y la imagen que le dio FindImageNoCreate). Al empalmar, si
+	// alguna imagen de la parcela tuvo altas/bajas encima (StillResolvedExact falso: "imagen-registrada"), el hilo GPU
+	// repite TODAS estas busquedas sin crear (la misma busqueda, como CheckBuffers con los buferes): si cada una da la
+	// misma imagen, FindImage daria hoy lo mismo en cada draw de la parcela y la parcela vale.
+	struct Lookup {
+		TextureCache::ImageDesc desc;
+		bool                    exact     = false;
+		bool                    off_range = false; // la busqueda iba a otro rango que el de su imagen (stencil)
+		ImageId                 id {};
+	};
+	std::vector<Lookup>  lookups;
+	std::vector<ImageId> linked; // imagenes que no salen de una busqueda: la de profundidad de una lectura de stencil
+	void                 Clear() noexcept {
 		ledger.Clear();
 		descs.clear();
+		lookups.clear();
+		linked.clear();
 	}
 };
 
@@ -43,6 +57,10 @@ void WeaveNextDraw() noexcept;
 [[nodiscard]] vk::ImageView WeaveFindTarget(TextureCache& cache, ImageId id, const TextureCache::ImageDesc& desc,
                                             bool depth, TextureCache::WeavePeek& peek, uint64_t meta_address = 0,
                                             uint32_t meta_slice = 0);
+// wolv-weave-d: un FindImage de un worker que encontro `id` (en la lista de la parcela; sin lista, nada).
+void WeaveNoteImageLookup(const TextureCache::ImageDesc& desc, bool exact_format, ImageId id, bool off_range);
+// wolv-weave-d: una imagen a la que el worker llego sin FindImage (depth_id de la imagen de un stencil).
+void WeaveNoteImageLink(ImageId id);
 // La disposicion en la que la ultima transicion apuntada deja la imagen (lo que el hilo GPU leeria de
 // backing.state.layout tras Transit); el pago comprueba que quedo asi.
 [[nodiscard]] vk::ImageLayout WeaveBoundLayout(const Image& image);

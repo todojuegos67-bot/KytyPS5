@@ -214,5 +214,15 @@ check '\bTakeHoldStats\(' "$WEAVE"
 check 'WeaveTurn::(AfterPacket|NoteGpuWait)\(' "$WEAVE|^src/graphics/guest_gpu/graphicsRun\.cpp:[0-9]+:\s+if \(Weave::Active\(\)( && m_interrupt_event_id == 0)?\) \[\[unlikely\]\] WeaveTurn::(AfterPacket|NoteGpuWait)\("
 grep -A2 'Hold() noexcept {' src/local/weave.h | tr -d '\n\t' | grep -q 'if (Active()) \[\[unlikely\]\]Open();' && echo "ok  Hold::Open (y su contador nuevo) solo con Weave::Active()" || { echo "FALTA puerta Active en Hold"; fail=1; }
 check 'ShortcutsKept' "^src/local/weave\.cpp:"
+# wolv-weave-d (re-busqueda de imagenes): solo el empalme (weaveTurn.cpp) y la rama de worker de FindImage las llaman;
+# lo nuevo de textureCache.cpp va entre las marcas "wolv-weave-d solo weave" (apagado.py lo quita).
+check '\b(WeaveStillFinds|WeaveLookupOffRange)\(' "$WEAVE|^src/graphics/host_gpu/renderer/cache/textureCache\.(h|cpp):"
+check '\bWeaveNoteImageLookup\(' "$WEAVE|^src/graphics/host_gpu/renderer/weaveImageDebts\.(h|cpp):|^src/graphics/host_gpu/renderer/cache/textureCache\.cpp:[0-9]+:\s+WeaveNoteImageLookup\(desc, exact_format, id, WeaveLookupOffRange\(desc, id\)\);"
+awk '/ImageId TextureCache::FindImage\(ImageDesc& desc, bool exact_format\) \{/{f=1} f&&/WeaveNoteImageLookup/{print; exit}' src/graphics/host_gpu/renderer/cache/textureCache.cpp | grep -q . && \
+  awk '/ImageId TextureCache::FindImage\(ImageDesc& desc, bool exact_format\) \{/{f=1;n=0} f{n++; if (n==3) {print; exit}}' src/graphics/host_gpu/renderer/cache/textureCache.cpp | grep -q 'if (Weave::OffGpuThread()) \[\[unlikely\]\] {' && \
+  echo "ok  FindImage: la busqueda apuntada solo en la rama de worker (tras OffGpuThread)" || { echo "FindImage: nota fuera de la rama de worker"; fail=1; }
+check 'weave-reresolve\.h|Weave::ReResolve::' "$WEAVE"
+check '\bWeaveNoteImageLink\(' "$WEAVE|^src/graphics/host_gpu/renderer/weaveImageDebts\.(h|cpp):|^src/graphics/host_gpu/renderer/pipeline/descriptors\.cpp:[0-9]+:\s+if \(Weave::OffGpuThread\(\)\) \[\[unlikely\]\] WeaveNoteImageLink\(id\);"
+python3 -I tools/weave-b/sim-estaticas/apagado.py . 9e322ba12 src/graphics/host_gpu/renderer/pipeline/descriptors.cpp src/graphics/host_gpu/renderer/cache/textureCache.cpp src/graphics/host_gpu/renderer/cache/textureCache.h src/graphics/guest_gpu/graphicsRun.cpp || fail=1
 [ $fail = 0 ] && echo "APAGADO = IDENTICO: ningun camino nuevo alcanzable sin KYTY_WEAVE" || echo "FALLO"
 exit $fail
