@@ -5,6 +5,7 @@
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/threads.h"
+#include "common/timer.h"
 #include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
 #include "gpu_blit_shaders/present_dither_spv.h"
 #include "gpu_blit_shaders/present_hdr_tonemap_spv.h"
@@ -62,9 +63,6 @@
 #define KYTY_ENABLE_DEBUG_PRINTF
 #define KYTY_DBG_INPUT
 
-namespace Libs::VideoOut {
-void NoteModo60Present(); // (modo-60) videoOut.cpp: |dt - 16.667| between presents (KYTY_MODO60 only)
-} // namespace Libs::VideoOut
 
 namespace Libs::Graphics {
 
@@ -800,8 +798,10 @@ struct Presenter::Impl {
 		uint32_t width  = 0;
 		uint32_t height = 0;
 		bool     opaque = false;
+		uint64_t pace_anchor = 0; // (suavidad) KYTY_PRESENT_PACE: the flip's grid point (VideoOut::PresentPaceTakeAnchor), 0 none
 		[[nodiscard]] bool Empty() const noexcept { return frame == nullptr && !blank; }
 	};
+	uint64_t                    pace_anchor = 0; // (suavidad) the presenter's thread: the frame being presented (Waiting)
 	std::mutex                  waiting_mutex;
 	std::condition_variable_any waiting_changed;
 	std::condition_variable     waiting_taken; // the thread took the waiting frame (Replace, FrameGen::PresentEveryFrame)
@@ -2159,6 +2159,15 @@ static void FpsCapWait(SDL_Window* window) {
 	next = now - next > step ? now + step : next + step;
 }
 
+// (suavidad) The counter just before each vkQueuePresentKHR for the [modo-60] line: with KYTY_MODO60=1 only.
+static bool NoteBeforeCall() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_MODO60");
+		return v != nullptr && v[0] == '1';
+	}();
+	return on;
+}
+
 Swapchain::Status Swapchain::Present() {
 	EXIT_IF(m_image_index >= m_render_complete.size());
 	const auto         ready = m_render_complete[m_image_index];
@@ -2181,9 +2190,11 @@ Swapchain::Status Swapchain::Present() {
 	vk::Result result;
 	// (PresentStage: the queue's lock, then the call.)
 	std::optional<PresentStage> stage(std::in_place, "the present queue's lock");
-	const auto                  call = [&] {
+	uint64_t                    before_call = 0; // (suavidad / modo-60: the counter just before the call)
+	const auto                  call        = [&] {
 		stage.reset();
 		stage.emplace("vkQueuePresentKHR");
+		if (NoteBeforeCall()) before_call = Common::Timer::QueryPerformanceCounter();
 	};
 	if (auto& graphics = m_window.graphic_ctx; FrameGen::OwnsSwapchain() && FrameGen::FgNuestra()) {
 		// (fg-nuestra, nuestro port: Fsr3::QueuePresent) Sin cerrojo y en la cola grafica: el swapchain de FFX encola y
@@ -2212,7 +2223,7 @@ Swapchain::Status Swapchain::Present() {
 	}
 	stage.reset();
 	FrameGen::NotePresent(m_handle, result); // ([fg-swapchain]: every 5 s, the handle presented to)
-	if (result == vk::Result::eSuccess || result == vk::Result::eSuboptimalKHR) ::Libs::VideoOut::NoteModo60Present(); // (modo-60)
+	if (result == vk::Result::eSuccess || result == vk::Result::eSuboptimalKHR) ::Libs::VideoOut::NoteModo60Present(before_call); // (modo-60)
 	switch (result) {
 		case vk::Result::eSuccess: break;
 		case vk::Result::eSuboptimalKHR:
@@ -2330,11 +2341,14 @@ static bool PresentDirect() {
 void Presenter::Submit(Frame& frame, bool reuse) {
 	ReportPresentStage();
 	m_impl->frames.ValidateForPresent(&frame, reuse);
+	// (suavidad) KYTY_PRESENT_PACE: the grid point of the flip the vblank thread just released (0: none, or off).
+	const uint64_t anchor = !reuse && VideoOut::PresentPaceWanted() ? VideoOut::PresentPaceTakeAnchor() : 0;
 	if (PresentDirect()) {
+		m_impl->pace_anchor = anchor;
 		Present(frame, reuse);
 		return;
 	}
-	m_impl->Replace({.frame = &frame, .reuse = reuse});
+	m_impl->Replace({.frame = &frame, .reuse = reuse, .pace_anchor = anchor});
 }
 
 void Presenter::SubmitBlank(uint32_t width, uint32_t height, bool opaque) {
@@ -2380,6 +2394,7 @@ void Presenter::PresentLoop(std::stop_token token) {
 			impl.presenting = true;
 		}
 		impl.waiting_taken.notify_all();
+		impl.pace_anchor = next.pace_anchor; // (suavidad)
 		if (next.blank) {
 			// A free frame, else none: each frame held is a guest picture on its way here.
 			auto* frame = impl.frames.Acquire(false);
@@ -2581,6 +2596,11 @@ void Presenter::Present(Frame& frame, bool reuse) {
 			FrameGen::BeforePresent(frame.fg.valid && !frame.reusing_last ? &frame.fg : nullptr,
 			                        swapchain.Extent(), swapchain.PresentRegion(), swapchain.Format(),
 			                        swapchain.ImageCount());
+		}
+		// (suavidad) KYTY_PRESENT_PACE on the VRR path: the frame's GPU copy is done; it goes to the display a fixed time after
+		// its flip's grid point (VideoOut::PresentPaceHold), not whenever the copy behind the game's queued work ended.
+		if (const uint64_t anchor = std::exchange(m_impl->pace_anchor, 0); anchor != 0 && !reuse && !generate) {
+			VideoOut::PresentPaceHold(anchor);
 		}
 		if (!reuse) AntiLag::Present(frame.anti_lag_frame);
 		swapchain.SetPresentId(reuse ? 0 : AntiLag::ReflexPresentId(frame.anti_lag_frame)); // (KYTY_REFLEX)

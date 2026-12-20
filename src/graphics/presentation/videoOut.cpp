@@ -21,6 +21,7 @@
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/renderDoc.h"
 #include "local/anti-lag.h"
+#include "local/local-platform.h"
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
 #include "libs/errno.h"
@@ -38,7 +39,11 @@
 #include <cstring>
 #include <list>
 #include <thread>
+#include <utility>
 #include <vector>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h> // (suavidad: _mm_pause)
+#endif
 
 namespace Libs::Graphics {
 struct GraphicContext;
@@ -883,6 +888,9 @@ static void Modo60ToVrr(const char* why) {
 	std::fflush(stdout);
 }
 
+static void NoteModo60Submit(); // (suavidad, below)
+static bool PresentPaceOn();     // (suavidad, below: KYTY_PRESENT_PACE)
+
 static uint64_t VblankPeriodTicks() {
 	static const uint64_t frequency = Common::Timer::QueryPerformanceFrequency();
 	return std::max<uint64_t>(frequency / std::max(Config::GetVblankFrequency(), 1u), 1);
@@ -1257,12 +1265,19 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 		if (Modo60()) Modo60ToVrr("refresco variable (G-Sync/FreeSync)");
 	};
 	uint32_t modo60_no_lock = 0; // (modo-60) checks in a row without a lock to the display
+	bool     pace_raised    = false; // (suavidad) this thread above the game's (KYTY_PRESENT_PACE on the VRR path)
 	while (!token.stop_requested()) {
 		const auto refresh = std::max(Config::GetVblankFrequency(), 1u);
 		const auto period  = std::max(frequency / refresh, uint64_t {1});
 
 		if (display_check-- == 0) {
 			display_check = 120;
+			// (suavidad) KYTY_PRESENT_PACE on the VRR path: this thread's releases are the grid the presents keep to; above
+			// the game's threads (the weave's workers fill a 12-thread CPU), as the display's vblank thread already is.
+			if (!pace_raised && PresentPaceOn() && VrrNow()) {
+				pace_raised = true;
+				LocalPlatform::MakeCriticalThread();
+			}
 			// (VrrFlips: the frames flip between the vblanks, on the timer's.)
 			const uint32_t per_tick = display_refused || VrrNow() ? 0 : m_presenter.DisplayVblanksPerTick(refresh);
 			// (modo-60) No lock to the display three checks running (~4 s: not the window still opening), or refused: the VRR path.
@@ -1436,6 +1451,7 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int64_t flip_arg, FlipRe
 	pending.push_back(r);
 	request_id = r.id;
 	Graphics::AntiLag::OnFlipReserved(); // (fork-weave-souls: KYTY_PAD_LATE_MS, one read paced per game frame)
+	NoteModo60Submit();                  // (suavidad: KYTY_MODO60 only)
 
 	cfg.flip_status.flipPendingNum = static_cast<int>(m_requests.size() + m_cpu_requests.size());
 	cfg.flip_status.submitProcessTimeCounter = r.submit_ptc;
@@ -2065,23 +2081,189 @@ static void NoteModoFijo(bool fixed, double period_ms) {
 // (KYTY_DISPLAYED_WAIT's and the pad-late read's). Menus, movies, cutscenes and loads (or a gap over 500 ms) not counted.
 // (modo-60) The presents (swapchain.cpp Swapchain::Present, after each vkQueuePresentKHR): |dt - 16.667| between them,
 // sum and max in microseconds, for the [modo-60] line. Gaps over 100 ms (loads, a pause) not counted.
-static std::atomic<uint64_t> g_m60_present_last {0}, g_m60_dev_sum_us {0};
-static std::atomic<uint32_t> g_m60_dev_max_us {0}, g_m60_presents {0}, g_m60_dev_out {0};
-void NoteModo60Present() {
-	if (!Modo60()) return;
-	static const uint64_t freq = Common::Timer::QueryPerformanceFrequency();
-	const uint64_t        now  = Common::Timer::QueryPerformanceCounter();
-	const uint64_t        last = g_m60_present_last.exchange(now, std::memory_order_relaxed);
-	if (last == 0 || now <= last || freq == 0) return;
-	const double ms = static_cast<double>(now - last) * 1000.0 / static_cast<double>(freq);
-	if (ms > 100.0) return;
-	const auto dev_us = static_cast<uint32_t>(std::abs(ms - 1000.0 / 60.0) * 1000.0);
-	g_m60_dev_sum_us.fetch_add(dev_us, std::memory_order_relaxed);
-	g_m60_presents.fetch_add(1, std::memory_order_relaxed);
-	if (dev_us > 1000) g_m60_dev_out.fetch_add(1, std::memory_order_relaxed);
-	uint32_t prev = g_m60_dev_max_us.load(std::memory_order_relaxed);
-	while (dev_us > prev && !g_m60_dev_max_us.compare_exchange_weak(prev, dev_us, std::memory_order_relaxed)) {
+// (suavidad) The deviations kept as well in 25 us bins (0-20 ms; the last bin: more), for the p99 of the line. A writer
+// adds with relaxed atomics; the vblank thread takes and empties them every 10 s (a sample landing in between goes to
+// the next line).
+namespace {
+constexpr uint32_t kDevBins = 800;
+struct DevStats {
+	std::atomic<uint64_t>                        last {0}, sum_us {0};
+	std::atomic<uint32_t>                        max_us {0}, n {0}, out {0};
+	std::array<std::atomic<uint32_t>, kDevBins + 1> bins {};
+	void Add(double dev_ms) {
+		const auto dev_us = static_cast<uint32_t>(std::min(dev_ms, 1e6) * 1000.0);
+		sum_us.fetch_add(dev_us, std::memory_order_relaxed);
+		n.fetch_add(1, std::memory_order_relaxed);
+		if (dev_us > 1000) out.fetch_add(1, std::memory_order_relaxed);
+		bins[std::min<uint32_t>(kDevBins, dev_us / 25)].fetch_add(1, std::memory_order_relaxed);
+		uint32_t prev = max_us.load(std::memory_order_relaxed);
+		while (dev_us > prev && !max_us.compare_exchange_weak(prev, dev_us, std::memory_order_relaxed)) {
+		}
 	}
+	// |interval - 16.667| from the counter `now` (gaps over 100 ms, or 50 ms with `short_gap`, not counted).
+	void AddInterval(uint64_t now, bool short_gap = false) {
+		static const uint64_t freq = Common::Timer::QueryPerformanceFrequency();
+		const uint64_t        prev = last.exchange(now, std::memory_order_relaxed);
+		if (prev == 0 || now <= prev || freq == 0) return;
+		const double ms = static_cast<double>(now - prev) * 1000.0 / static_cast<double>(freq);
+		if (ms > (short_gap ? 50.0 : 100.0)) return;
+		Add(std::abs(ms - 1000.0 / 60.0));
+	}
+	struct Taken {
+		uint32_t n = 0, out = 0;
+		double   mean = 0.0, max = 0.0, p99 = 0.0;
+	};
+	Taken Take() {
+		Taken t;
+		t.n             = n.exchange(0, std::memory_order_relaxed);
+		const auto sum  = sum_us.exchange(0, std::memory_order_relaxed);
+		t.max           = max_us.exchange(0, std::memory_order_relaxed) / 1000.0;
+		t.out           = out.exchange(0, std::memory_order_relaxed);
+		t.mean          = t.n ? static_cast<double>(sum) / t.n / 1000.0 : 0.0;
+		uint64_t total  = 0;
+		std::array<uint32_t, kDevBins + 1> h {};
+		for (uint32_t i = 0; i <= kDevBins; i++) total += (h[i] = bins[i].exchange(0, std::memory_order_relaxed));
+		const uint64_t want = (total * 99 + 99) / 100; // the bin holding the 99th percentile
+		uint64_t       seen = 0;
+		for (uint32_t i = 0; i <= kDevBins && total != 0; i++) {
+			seen += h[i];
+			if (seen >= want) {
+				t.p99 = std::min(t.max, (i + 1) * 0.025); // the bin's upper edge (never above the max)
+				break;
+			}
+		}
+		return t;
+	}
+};
+DevStats g_m60_after;  // after each vkQueuePresentKHR returned (the [modo-60] figure since da2247a01)
+DevStats g_m60_before; // just before the call: the moment the frame goes to the display (its GPU work done)
+DevStats g_m60_game;   // the game's flip submissions (FlipQueue::Reserve): its own frame loop, what its clock steps by
+} // namespace
+
+void NoteModo60Present(uint64_t before_qpc) noexcept {
+	if (!Modo60()) return;
+	g_m60_after.AddInterval(Common::Timer::QueryPerformanceCounter());
+	if (before_qpc != 0) g_m60_before.AddInterval(before_qpc);
+}
+
+// (suavidad) KYTY_PRESENT_PACE: see videoOut.h. Measured (log 20261220-213620-557, 60 FPS clasico, 4K 240 Hz G-Sync, the
+// VRR path): in 10 s windows with every flip released on the 16.667 ms grid (frametime max 16.67-16.76 ms) the presents
+// still differed from 16.667 ms by 0.32-0.56 ms on average, 2.5-6 ms at most, 13-76 of 601 by more than 1 ms: the
+// presenter's thread copies the frame into the swapchain image on the graphics queue after the flip, behind the game's
+// next frame already queued there, waits for that copy and only then presents (Presenter::Present). That wait is what
+// varied. Held to anchor + D (D: the 97th percentile of the recent waits + 0.15 ms, 0.3-4 ms, moving at most +0.25 / -0.02
+// ms a frame), each present leaves a fixed time after its grid point; one later than D goes at once (counted "tarde").
+static bool PresentPaceOn() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_PRESENT_PACE");
+		const bool  r = v != nullptr && v[0] != '\0' ? v[0] != '0' : Modo60();
+		if (r) {
+			std::printf("[suavidad] KYTY_PRESENT_PACE=1: con el camino VRR y sin frame generation, cada present sale a una distancia "
+			            "fija de su punto de la rejilla (D adaptativa 0,3-4 ms tras la copia en la GPU), hilos de vblank y del "
+			            "presentador por encima de los del juego; KYTY_PRESENT_PACE=0: como antes\n");
+			std::fflush(stdout);
+		}
+		return r;
+	}();
+	return on;
+}
+bool PresentPaceWanted() noexcept {
+	return PresentPaceOn();
+}
+static bool PresentPaceActive() {
+	return PresentPaceOn() && VrrNow() && !Graphics::Presenter::GeneratesFrames();
+}
+
+namespace {
+uint64_t g_pace_anchor = 0; // vblank thread only: FlipQueue::Flip sets it, Presenter::Submit takes it
+struct PresentPacer {   // the presenter's thread only (PresentPaceHold)
+	std::array<float, 240> ready {};   // ms from the anchor to the frame's GPU copy done, the last 240
+	std::array<float, 120> over {};    // ms the timer woke after it was asked to, the last 120
+	uint32_t               ready_n = 0, ready_i = 0, over_n = 0, over_i = 0, since = 0;
+	double                 d_ms = 2.0, target_ms = 2.0, margin_ms = 1.0;
+	bool                   raised = false;
+};
+PresentPacer          g_pacer;
+std::atomic<uint32_t> g_pace_holds {0}, g_pace_late {0}, g_pace_seen {0}, g_pace_d_us {0}, g_pace_margin_us {0};
+std::atomic<uint64_t> g_pace_hold_us {0}, g_pace_late_us {0};
+DevStats              g_pace_ready; // (Add: the wait itself, not a deviation)
+
+inline void CpuPause() {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+	_mm_pause();
+#endif
+}
+float Quantile(const float* values, uint32_t n, double q) {
+	std::array<float, 240> copy {};
+	n = std::min<uint32_t>(n, static_cast<uint32_t>(copy.size()));
+	std::copy(values, values + n, copy.begin());
+	const auto at = copy.begin() + static_cast<std::ptrdiff_t>(q * static_cast<double>(n - 1));
+	std::nth_element(copy.begin(), at, copy.begin() + n);
+	return *at;
+}
+} // namespace
+
+uint64_t PresentPaceTakeAnchor() noexcept {
+	return std::exchange(g_pace_anchor, 0);
+}
+
+void PresentPaceHold(uint64_t anchor) noexcept {
+	if (anchor == 0 || !PresentPaceActive()) return;
+	auto& p = g_pacer;
+	if (!p.raised) {
+		p.raised = true;
+		LocalPlatform::MakeCriticalThread();
+	}
+	static const uint64_t freq = Common::Timer::QueryPerformanceFrequency();
+	if (freq == 0) return;
+	const auto     to_ms = [](uint64_t ticks) { return static_cast<double>(ticks) * 1000.0 / static_cast<double>(freq); };
+	const auto     ticks = [](double ms) { return static_cast<uint64_t>(ms * static_cast<double>(freq) / 1000.0); };
+	const uint64_t now   = Common::Timer::QueryPerformanceCounter();
+	const double   ready = now > anchor ? to_ms(now - anchor) : 0.0;
+	if (ready > 100.0) return; // (a pause, a load: no grid to keep)
+	p.ready[p.ready_i] = static_cast<float>(ready);
+	p.ready_i          = (p.ready_i + 1) % static_cast<uint32_t>(p.ready.size());
+	p.ready_n          = std::min<uint32_t>(p.ready_n + 1, static_cast<uint32_t>(p.ready.size()));
+	g_pace_ready.Add(ready);
+	g_pace_seen.fetch_add(1, std::memory_order_relaxed);
+	if (++p.since >= 30 && p.ready_n >= 60) {
+		p.since     = 0;
+		p.target_ms = std::clamp(static_cast<double>(Quantile(p.ready.data(), p.ready_n, 0.97)) + 0.15, 0.3, 4.0);
+		if (p.over_n >= 20) p.margin_ms = std::clamp(static_cast<double>(Quantile(p.over.data(), p.over_n, 0.99)) + 0.1, 0.15, 1.5);
+	}
+	p.d_ms += std::clamp(p.target_ms - p.d_ms, -0.02, 0.25);
+	g_pace_d_us.store(static_cast<uint32_t>(p.d_ms * 1000.0), std::memory_order_relaxed);
+	g_pace_margin_us.store(static_cast<uint32_t>(p.margin_ms * 1000.0), std::memory_order_relaxed);
+	const uint64_t due = anchor + ticks(p.d_ms);
+	if (now >= due) {
+		g_pace_late.fetch_add(1, std::memory_order_relaxed);
+		g_pace_late_us.fetch_add(static_cast<uint64_t>(to_ms(now - due) * 1000.0), std::memory_order_relaxed);
+		return;
+	}
+	// The timer to `margin` before, then a spin on the counter (a pause, never a yield: a yield gave the CPU away to a ready
+	// thread of the game for its time slice).
+	const uint64_t margin = ticks(p.margin_ms);
+	if (due - now > margin) {
+		const uint64_t wake = due - margin;
+		Common::Thread::SleepMicro(static_cast<uint32_t>(std::clamp<double>(to_ms(wake - now) * 1000.0, 1.0, 10000.0)));
+		const uint64_t woke = Common::Timer::QueryPerformanceCounter();
+		p.over[p.over_i]    = static_cast<float>(woke > wake ? to_ms(woke - wake) : 0.0);
+		p.over_i            = (p.over_i + 1) % static_cast<uint32_t>(p.over.size());
+		p.over_n            = std::min<uint32_t>(p.over_n + 1, static_cast<uint32_t>(p.over.size()));
+	}
+	while (Common::Timer::QueryPerformanceCounter() < due) CpuPause();
+	g_pace_holds.fetch_add(1, std::memory_order_relaxed);
+	g_pace_hold_us.fetch_add(static_cast<uint64_t>(to_ms(due - now) * 1000.0), std::memory_order_relaxed);
+}
+
+// (suavidad) The game's flip submissions (FlipQueue::Reserve, under its lock): in the world only, gaps over 50 ms not counted.
+static void NoteModo60Submit() {
+	if (!Modo60()) return;
+	if (!PlayerInputSeen() || MoviePlaying() || CinematicPlaying()) {
+		g_m60_game.last.store(0, std::memory_order_relaxed);
+		return;
+	}
+	g_m60_game.AddInterval(Common::Timer::QueryPerformanceCounter(), true);
 }
 
 namespace {
@@ -2123,22 +2305,45 @@ static void NoteModo60(bool world) {
 	else if (g_modo60_vrr.load(std::memory_order_relaxed)) std::snprintf(sync, sizeof(sync), "camino VRR (automatico): al estar listo, tope 16,667 ms");
 	else if (tick != 0) std::snprintf(sync, sizeof(sync), "camino VSync atado al monitor (%u refrescos por fotograma, %u Hz)", tick, tick * std::max(Config::GetVblankFrequency(), 1u));
 	else std::snprintf(sync, sizeof(sync), "camino reloj propio (aun sin bloqueo al monitor)");
+	char sync2[640] = "";
 	{ // (modo-60) the presents' deviation from 16.667 ms since the last line
-		const uint32_t n   = g_m60_presents.exchange(0, std::memory_order_relaxed);
-		const uint64_t sum = g_m60_dev_sum_us.exchange(0, std::memory_order_relaxed);
-		const uint32_t mx  = g_m60_dev_max_us.exchange(0, std::memory_order_relaxed);
-		const uint32_t out = g_m60_dev_out.exchange(0, std::memory_order_relaxed);
-		const size_t   len = std::strlen(sync);
-		std::snprintf(sync + len, sizeof(sync) - len, " | presentaciones %u: |dt-16,67| media %.2f max %.2f ms, %u a mas de 1 ms", n,
-		              n ? static_cast<double>(sum) / n / 1000.0 : 0.0, mx / 1000.0, out);
+		const auto   a   = g_m60_after.Take();
+		const size_t len = std::strlen(sync);
+		std::snprintf(sync + len, sizeof(sync) - len, " | presentaciones %u: |dt-16,67| media %.2f max %.2f ms, %u a mas de 1 ms", a.n,
+		              a.mean, a.max, a.out);
+		// (suavidad) p99 of the same; just before the call (the moment the frame goes to the display); the hold; the game.
+		const auto b = g_m60_before.Take();
+		const auto g = g_m60_game.Take();
+		size_t     l = 0;
+		l += std::snprintf(sync2 + l, sizeof(sync2) - l, " | p99 %.2f ms; antes de la llamada: media %.2f p99 %.2f max %.2f ms, %u a mas de 1 ms",
+		                   a.p99, b.mean, b.p99, b.max, b.out);
+		if (PresentPaceOn()) {
+			const auto     r     = g_pace_ready.Take();
+			const uint32_t seen  = g_pace_seen.exchange(0, std::memory_order_relaxed);
+			const uint32_t holds = g_pace_holds.exchange(0, std::memory_order_relaxed);
+			const uint32_t late  = g_pace_late.exchange(0, std::memory_order_relaxed);
+			const double   hold  = static_cast<double>(g_pace_hold_us.exchange(0, std::memory_order_relaxed)) / 1000.0;
+			const double   lms   = static_cast<double>(g_pace_late_us.exchange(0, std::memory_order_relaxed)) / 1000.0;
+			if (l < sizeof(sync2))
+				l += std::snprintf(sync2 + l, sizeof(sync2) - l,
+				                   " | suavidad (KYTY_PRESENT_PACE): %s, D %.2f ms (margen %.2f), copia lista tras el flip media %.2f p99 "
+				                   "%.2f max %.2f ms, retenidos %u de %u (media %.2f ms), tarde %u (media %.2f ms)",
+				                   PresentPaceActive() ? "activa" : "en espera (sin camino VRR o con FG)",
+				                   g_pace_d_us.load(std::memory_order_relaxed) / 1000.0,
+				                   g_pace_margin_us.load(std::memory_order_relaxed) / 1000.0, r.mean, r.p99, r.max, holds, seen,
+				                   holds ? hold / holds : 0.0, late, late ? lms / late : 0.0);
+		}
+		if (l < sizeof(sync2))
+			std::snprintf(sync2 + l, sizeof(sync2) - l, " | juego (envios de flip) %u: |dt-16,67| media %.2f p99 %.2f max %.2f ms, %u a mas de 1 ms",
+			              g.n, g.mean, g.p99, g.max, g.out);
 	}
 	if (m.gaps == 0) {
-		std::printf("[modo-60] %.1f s: sin juego en el mundo (menus, videos, cinematicas o cargas: no se mide) | %s\n", secs, sync);
+		std::printf("[modo-60] %.1f s: sin juego en el mundo (menus, videos, cinematicas o cargas: no se mide) | %s%s\n", secs, sync, sync2);
 	} else {
 		std::printf("[modo-60] %.1f s: %.1f fps, frametime media %.2f ms max %.2f ms, fuera de 16,67+-1 ms: %u de %u (%.1f %%) | %s | "
-		            "espera pantalla %u (media %.1f ms), mando %u (media %.1f ms)\n",
+		            "espera pantalla %u (media %.1f ms), mando %u (media %.1f ms)%s\n",
 		            secs, m.flips / secs, m.sum_ms / m.gaps, m.max_ms, m.out, m.gaps, 100.0 * m.out / m.gaps, sync, waits,
-		            waits ? wait / waits : 0.0, pad_n, pad_n ? pad_ms / pad_n : 0.0);
+		            waits ? wait / waits : 0.0, pad_n, pad_n ? pad_ms / pad_n : 0.0, sync2);
 	}
 	std::fflush(stdout);
 	const auto last = m.last;
@@ -2214,6 +2419,16 @@ bool FlipQueue::Flip(uint32_t micros, bool between_vblanks) {
 	}
 	m_requests.front().state = RequestState::Presenting;
 	m_mutex.Unlock();
+	// (suavidad) KYTY_PRESENT_PACE on the VRR path: the grid point this flip keeps to (as vrr_last below takes it: the due
+	// time when on time, else now), for the presenter's hold (PresentPaceHold). Presenter::Submit takes it.
+	if (PresentPaceOn()) {
+		g_pace_anchor = 0;
+		if (VrrNow() && !Graphics::Presenter::GeneratesFrames() && r.cfg->opened && !r.cfg->closing && r.cfg->generation == r.generation) {
+			const uint64_t now = Common::Timer::QueryPerformanceCounter();
+			const uint64_t due = r.cfg->vrr_last + VrrInterval(*r.cfg, floor);
+			g_pace_anchor      = now >= due && now - due < VblankPeriodTicks() / 4 ? due : now;
+		}
+	}
 	// The port is not locked while the frame goes to the presenter's thread (Presenter::Submit; the present itself
 	// waits for no vblank of the guest's): the GPU thread reserves the next flip under it. The presented frame is its
 	// own copy; a port closed meanwhile takes no status or event.

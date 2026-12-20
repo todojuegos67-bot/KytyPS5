@@ -74,6 +74,17 @@ void NotePlayerActivity() noexcept;
 [[nodiscard]] bool CutsceneFgOff() noexcept;
 [[nodiscard]] bool PlayerInputSeen() noexcept; // the first world loaded
 [[nodiscard]] bool FlipWhenReady() noexcept;   // KYTY_FLIP_WHEN_READY=1 (the fork's KYTY_VRR flips)
+// (suavidad) KYTY_PRESENT_PACE (por defecto 1 con KYTY_MODO60=1; 0: apagado; 1 sin KYTY_MODO60: en cualquier camino VRR
+// sin frame generation): con el camino VRR cada present sale a una distancia fija (D, adaptativa) de la marca de su flip
+// en la rejilla, no cuando el hilo del presentador termina de copiar (eso variaba 0,3-6 ms por la cola de la GPU).
+// PresentPaceWanted: el interruptor (estatico, sin el camino). PresentPaceTakeAnchor: la marca del flip que el hilo de
+// vblanks acaba de soltar (0: ninguna; solo en ese hilo, antes de Presenter::Submit). PresentPaceHold: en el hilo del
+// presentador, tras su copia en la GPU y antes de vkQueuePresentKHR; espera hasta ancla + D. NoteModo60Present: tras
+// cada present, `before`: el contador de rendimiento justo antes de la llamada (0: no tomado).
+[[nodiscard]] bool     PresentPaceWanted() noexcept;
+[[nodiscard]] uint64_t PresentPaceTakeAnchor() noexcept;
+void                   PresentPaceHold(uint64_t anchor_qpc) noexcept;
+void                   NoteModo60Present(uint64_t before_qpc) noexcept;
 
 KYTY_SYSV_ABI int  VideoOutOpen(int user_id, int bus_type, int index, const void* param);
 KYTY_SYSV_ABI int  VideoOutClose(int handle);
