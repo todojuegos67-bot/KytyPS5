@@ -519,6 +519,67 @@ std::string LowerExt(const fs::path& p) {
 	return Utf8(ext);
 }
 
+// (primer-arranque) The drive of a path that is not there now: an external disk unplugged, a network drive not connected
+// (or mapped in another session: an elevated launcher does not see the user's mapped drives), a share not reachable.
+bool UnidadNoDisponible(const fs::path& p) {
+	const std::wstring w = p.wstring();
+	if (w.size() >= 2 && w[1] == L':') {
+		const std::wstring root = w.substr(0, 2) + L"\\";
+		const UINT         type = GetDriveTypeW(root.c_str());
+		return type == DRIVE_NO_ROOT_DIR || type == DRIVE_UNKNOWN;
+	}
+	if (w.rfind(L"\\\\", 0) == 0 && w.rfind(L"\\\\?\\", 0) != 0 && w.rfind(L"\\\\.\\", 0) != 0) {
+		std::error_code ec;
+		return !fs::exists(p.root_path(), ec); // (\\server\share\: the share)
+	}
+	return false;
+}
+
+// (primer-arranque) A file that is only in the cloud (OneDrive and the like: "Liberar espacio", Files On-Demand) and could
+// not be brought down: its bytes cannot be read offline.
+bool NubeSinDescargar(const fs::path& file) {
+	const DWORD a = GetFileAttributesW(file.c_str());
+	return a != INVALID_FILE_ATTRIBUTES && (a & (0x00400000u /*RECALL_ON_DATA_ACCESS*/ | 0x00040000u /*RECALL_ON_OPEN*/ |
+	                                              FILE_ATTRIBUTE_OFFLINE)) != 0;
+}
+
+// (primer-arranque) Windows' "Habilitar rutas de acceso largas" (LongPathsEnabled): with it (and the exe's manifest
+// longPathAware) the game's deepest files open below any folder; without it, a path of 260 characters or more does not.
+bool RutasLargasActivas() {
+	DWORD value = 0, size = sizeof(value);
+	return RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\FileSystem", L"LongPathsEnabled", RRF_RT_REG_DWORD,
+	                    nullptr, &value, &size) == ERROR_SUCCESS &&
+	       value != 0;
+}
+
+// (primer-arranque) A game path as the player typed, pasted or dragged it, or as an edited settings.ini holds it: spaces,
+// line breaks and quotes around it dropped ("\"D:\\Juegos\\Demon's Souls\" " from Explorer's "Copiar como ruta"), a
+// trailing separator dropped (but a drive's root, "E:\\", kept), "/" as "\\".
+std::string NormalizarRutaJuego(std::string path) {
+	const auto trim = [](std::string& t) {
+		while (!t.empty() && (t.back() == ' ' || t.back() == '\t' || t.back() == '\r' || t.back() == '\n')) t.pop_back();
+		size_t i = 0;
+		while (i < t.size() && (t[i] == ' ' || t[i] == '\t' || t[i] == '\r' || t[i] == '\n')) i++;
+		t.erase(0, i);
+	};
+	trim(path);
+	while (path.size() >= 2 && ((path.front() == '"' && path.back() == '"') || (path.front() == '\'' && path.back() == '\''))) {
+		path = path.substr(1, path.size() - 2);
+		trim(path);
+	}
+	if (path.size() >= 2 && path.front() == '"' && path.find('"', 1) == std::string::npos) path.erase(0, 1); // (one quote only)
+	if (!path.empty() && path.back() == '"' && path.find('"') == path.size() - 1) path.pop_back();
+	trim(path);
+	if (path.rfind("file:///", 0) == 0) path.erase(0, 8);
+	// (Windows: "/" as "\\"; the battery's Linux build the other way round, fs::path::preferred_separator.)
+	const char sep = static_cast<char>(fs::path::preferred_separator), other = sep == '\\' ? '/' : '\\';
+	for (auto& c: path)
+		if (c == other) c = sep;
+	while (path.size() > 3 && path.back() == sep) path.pop_back(); // ("E:\\", 3 characters, kept: a drive's root)
+	if (path.size() == 2 && path[1] == ':') path += sep; // ("E:" alone is the drive's current folder: its root)
+	return path;
+}
+
 std::string GameProblem(const std::string& path) {
 	// (ruta-juego) In the launcher's language (ds-i18n), the path on its own line.
 	const fs::path  p = fs::path(Wide(path));
@@ -528,6 +589,9 @@ std::string GameProblem(const std::string& path) {
 	if (!path.empty() && Port::IsGameImage(path)) return ImageProblem(path, p); // (exfat)
 	if (!path.empty() && fs::is_regular_file(p, ec) && ext == ".pkg")
 		return Tr("Los PKG no se pueden cargar: hace falta el juego volcado de tu consola (carpeta con eboot.bin).") + "\n" + path;
+	if (!path.empty() && !fs::is_directory(p, ec) && UnidadNoDisponible(p)) // (primer-arranque)
+		return Tr("La unidad de esa carpeta no está conectada (disco externo desconectado o unidad de red sin conectar). Conéctala o elige otra carpeta.") +
+		       "\n" + path;
 	if (path.empty() || !fs::is_directory(p, ec))
 		return Tr("La carpeta del juego no existe:") + "\n" + (path.empty() ? std::string(Tr("(sin elegir)")) : path) + "\n\n" +
 		       Tr("¿Has movido el juego o desconectado el disco?");
@@ -541,6 +605,9 @@ std::string GameProblem(const std::string& path) {
 		const bool elf  = in && m[0] == 0x7F && m[1] == 'E' && m[2] == 'L' && m[3] == 'F';
 		const bool self = in && m[0] == 0x4F && m[1] == 0x15 && m[2] == 0x3D && m[3] == 0x1D;
 		const bool self5 = in && m[0] == 0x54 && m[1] == 0x14 && m[2] == 0xF5 && m[3] == 0xEE; // PS5 SELF
+		if (!in && NubeSinDescargar(eboot)) // (primer-arranque) OneDrive's "only online" file, not brought down
+			return Tr("El juego está en OneDrive (o en otra nube) sin descargar. En su carpeta, clic derecho > \"Mantener siempre en este dispositivo\", o mueve el juego fuera de OneDrive.") +
+			       "\n" + path;
 		if (!elf && !self && !self5)
 			return Tr("eboot.bin no es válido (dañado, a medio copiar o cifrado): vuelve a copiar o volcar el juego.") + "\n" + path;
 	}
@@ -561,6 +628,11 @@ std::string GameWarning(const std::string& path) {
 	const fs::path  sys = fs::path(Wide(path)) / L"sce_sys";
 	std::error_code ec;
 	if (!fs::is_directory(sys, ec)) return {};
+	// (primer-arranque) The game's deepest file is 155 characters below its folder (files-PPSA01341_01.007.000.files): past
+	// Windows' 259 without long paths turned on, some of the game's files do not open (a crash far into the game).
+	if (constexpr size_t kDeepest = 156; Wide(path).size() + kDeepest > 259 && !RutasLargasActivas())
+		return Tr("La ruta de la carpeta del juego es demasiado larga para Windows: algunos archivos del juego no se podrán abrir. Mueve la carpeta del juego más cerca de la raíz del disco (por ejemplo D:\\DemonsSouls).") +
+		       "\n" + path;
 	if (fs::is_regular_file(sys / L"param.json", ec) || fs::is_regular_file(sys / L"param.sfo", ec)) return {};
 	return Tr("Volcado incompleto: falta sce_sys\\param.json (o param.sfo). Puedes continuar, pero el juego puede fallar.") + "\n" + path;
 }
@@ -576,18 +648,27 @@ std::string FindGameRoot(const std::string& path) {
 	if (Port::IsGameImage(path)) return {}; // (exfat) a bad image: never a folder near it instead
 	const fs::path  p = fs::path(Wide(path));
 	std::error_code ec;
+	// (primer-arranque) A file of the game dragged or picked (eboot.bin, sce_sys\param.json, any file in its folder): the
+	// folder it is in, and up from there. A .pkg / .zar / image stays itself (GameProblem says what it is).
+	if (const std::string ext = LowerExt(p); fs::is_regular_file(p, ec) && ext != ".pkg" && ext != ".zar" && !p.parent_path().empty() &&
+	                                         p.parent_path() != p)
+		return FindGameRoot(Utf8(p.parent_path().wstring()));
 	if (!fs::is_directory(p, ec)) return {}; // (ruta-juego) a .pkg / .exfat / missing path: nothing around it to offer
 	if (fs::is_regular_file(p / L"eboot.bin", ec)) return path; // an eboot here: this folder (GameProblem says what is wrong)
 	for (const fs::path& up: {p.parent_path(), p.parent_path().parent_path()})
 		if (!up.empty() && up != p && fs::is_regular_file(up / L"eboot.bin", ec)) return Utf8(up.wstring());
+	// (primer-arranque) 3 levels down (a whole drive chosen: "D:\\" > Juegos > PS5 > PPSA01341-app), at most 4000 folders
+	// looked at (a drive's root is never walked whole).
 	std::vector<fs::path> level {p};
-	for (int depth = 0; depth < 2; depth++) {
+	int                   seen = 0;
+	for (int depth = 0; depth < 3 && seen < 4000; depth++) {
 		std::vector<fs::path> next;
 		for (const auto& dir: level) {
 			int n = 0;
-			for (fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end && n < 200;
+			for (fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end && n < 200 && seen < 4000;
 			     it.increment(ec), n++) {
 				if (!it->is_directory(ec)) continue;
+				seen++;
 				if (fs::is_regular_file(it->path() / L"eboot.bin", ec) && fs::is_directory(it->path() / L"sce_sys", ec))
 					return Utf8(it->path().wstring());
 				next.push_back(it->path());
@@ -602,6 +683,10 @@ std::string FindGameRoot(const std::string& path) {
 // parent offered ("¿Usarla?"), each problem said in the launcher's language, the result in the log. true = good (maybe
 // changed: the caller saves settings.ini). A missing param.json / param.sfo is a warning only.
 bool CheckGamePath(std::string* game) {
+	if (const std::string clean = NormalizarRutaJuego(*game); clean != *game) { // (primer-arranque)
+		std::printf("[ruta-juego] \"%s\" -> \"%s\" (espacios, comillas o barra final quitados)\n", game->c_str(), clean.c_str());
+		*game = clean;
+	}
 	std::string bad = GameProblem(*game);
 	if (!bad.empty()) {
 		const std::string found = FindGameRoot(*game);
@@ -624,7 +709,7 @@ bool CheckGamePath(std::string* game) {
 		return false;
 	}
 	if (const std::string warn = GameWarning(*game); !warn.empty()) {
-		std::printf("[ruta-juego] %s: ok, volcado incompleto (sin param.json ni param.sfo)\n", game->c_str());
+		std::printf("[ruta-juego] %s: ok, con aviso: %s\n", game->c_str(), warn.substr(0, warn.find('\n')).c_str());
 		std::fflush(stdout);
 		static std::string warned; // (once per folder and run: the picker and JUGAR both check it)
 		if (warned != *game) Message(warn); // (said, then on: the player may go on)
@@ -1336,14 +1421,27 @@ int RunHidden(const fs::path& exe, const std::wstring& args, const fs::path& dir
 }
 
 
+// (precomp-causa) A path as one argument of a command line: in quotes, its trailing backslashes doubled. A game at a
+// drive's root ("E:\\") gave "E:\\" and \\" escaped the closing quote: kyty_shader_precompile.exe got a broken --game and
+// every argument after it (as ds-precompile Quote).
+std::wstring ComillasRuta(const std::wstring& w) {
+	size_t n = 0;
+	for (size_t i = w.size(); i > 0 && w[i - 1] == L'\\'; i--) n++;
+	return L"\"" + w + std::wstring(n, L'\\') + L"\"";
+}
+
 void PrepareShaders(const fs::path& root, const std::string& game, const GameParam& param, uint64_t affinity, int cpus) {
 	const fs::path tool   = root / L"kyty_shader_precompile.exe";
 	const fs::path states = root / L"tools" / L"local" / L"static-precompile" / L"pass-states.json";
 	std::error_code ec;
-	if (!fs::exists(tool, ec) || !fs::exists(states, ec)) return;
+	// (precomp-causa) pass-states.json is inside kyty_shader_precompile.exe too: a zip without the tools folder (12/2026's
+	// release) made no seed file here, and every shard of "Preparar shaders" failed ("shard0of512-seeds").
+	if (!fs::exists(tool, ec)) return;
+	const bool states_shipped = fs::is_regular_file(states, ec);
+	if (!states_shipped) std::printf("[port] shaders: no %s; the seed file is made with the copy inside kyty_shader_precompile.exe\n", "tools\\local\\static-precompile\\pass-states.json");
 	// (precomp-version) Another build's program (or one that does not start): none of its seeds, hints or inputs.
 	if (!Port::Precompile::ToolProblem(root).empty()) return;
-	const std::wstring wgame = L"\"" + Wide(game) + L"\"";
+	const std::wstring wgame = ComillasRuta(Wide(game)); // (precomp-causa)
 	const std::wstring name  = !param.title_id.empty() && !param.version.empty()
 	                               ? Wide("seeds-" + param.title_id + "_" + param.version + ".seeds")
 	                               : L"seeds.seeds";
@@ -1358,7 +1456,8 @@ void PrepareShaders(const fs::path& root, const std::string& game, const GamePar
 	if (!have || stale) {
 		SplashStatus("Preparando shaders 1/3: la lista de shaders del juego (solo la primera vez)...");
 		const fs::path made = stale ? fs::path(seeds.wstring() + L".new") : seeds;
-		if (RunHidden(tool, L"--game " + wgame + L" --make-seeds \"" + made.wstring() + L"\" --states \"" + states.wstring() + L"\"",
+		if (RunHidden(tool, L"--game " + wgame + L" --make-seeds \"" + made.wstring() + L"\"" +
+		                        (states_shipped ? L" --states \"" + states.wstring() + L"\"" : std::wstring()),
 		              root, log, affinity) == 0 &&
 		    fs::exists(made, ec)) {
 			// (10-27c) A new exe that lists the same shaders keeps the seed file as it was (its time too): the prefetch
@@ -2171,6 +2270,13 @@ int main(int argc, char* argv[]) {
 			return 0;
 		}
 		settings.game = picked;
+	}
+	if (!settings.game.empty() && !IsGame(settings.game)) { // (primer-arranque) a hand-edited settings.ini: quotes, spaces, "/"
+		const std::string clean = NormalizarRutaJuego(settings.game);
+		if (clean != settings.game && IsGame(clean)) {
+			std::printf("[ruta-juego] settings.ini: \"%s\" -> \"%s\"\n", settings.game.c_str(), clean.c_str());
+			settings.game = clean;
+		}
 	}
 	if (!settings.game.empty() && !IsGame(settings.game)) {
 		// (carpeta-valida) A folder saved one level off (the parent, sce_sys, the zip's folder): the real one.

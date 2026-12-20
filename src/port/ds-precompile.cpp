@@ -2,6 +2,7 @@
 // "Demon's Souls" PC port: precompile-windows.ps1 in the exe (ds-precompile.h).
 #include "port/ds-precompile.h"
 #include "port/ds-i18n.h"
+#include "port/ds-precompile-causa.h" // (precomp-causa) why a run failed, in plain words
 #include "port/ds-settings.h"
 #include "local/sim-cpus.h" // (sim-cpus2)
 #include "local/juego-fs.h" // (exfat) the game from an image (.exfat / .img / .zar)
@@ -90,6 +91,7 @@ struct Child {
 	HANDLE   process = nullptr;
 	fs::path nvidia_cache;
 	fs::path log;
+	DWORD    start_error = 0; // (precomp-causa) CreateProcess' error when it did not start
 };
 
 fs::path g_logs, g_nvidia;
@@ -209,6 +211,7 @@ Child Launch(const std::string& name, const std::wstring& args, bool claims) {
 	                               nullptr, g_setup.root.c_str(), &si, &pi);
 	SetEnvironmentVariableW(L"__GL_SHADER_DISK_CACHE_PATH", nullptr);
 	SetEnvironmentVariableW(L"KYTY_PRECOMPILE_CLAIMS", nullptr);
+	if (!ok) c.start_error = GetLastError();
 	if (out != INVALID_HANDLE_VALUE) CloseHandle(out);
 	if (!ok) return c;
 	// (10-27c) In a job that ends with the port: a closed or killed game leaves no precompile running on (the next
@@ -257,6 +260,38 @@ int RunOne(const std::string& name, const std::wstring& args, bool claims = fals
 		}
 	}
 	return Finish(c);
+}
+
+// (precomp-causa) Why the run `name` (its log in g_logs) failed with `code` (started: its process ran), said in the
+// launcher's log ([precomp-causa]) in plain words; Causa::Ninguna for exit 0.
+PrecompileCausa::Causa CausaDe(const std::string& name, int code, bool started, bool stopped = false) {
+	const std::string log = started ? ReadAll(g_logs / (name + ".out.log")) : std::string();
+	const auto        c   = PrecompileCausa::Clasificar(static_cast<uint32_t>(code), started, stopped, log);
+	if (c != PrecompileCausa::Causa::Ninguna && c != PrecompileCausa::Causa::Detenido) {
+		const char* text = PrecompileCausa::Texto(c);
+		std::printf("[precomp-causa] %s: %s (salida 0x%08X): %s\n", name.c_str(), PrecompileCausa::Nombre(c),
+		            static_cast<unsigned>(code), text != nullptr ? text : "");
+		std::fflush(stdout);
+	}
+	return c;
+}
+
+// What the launcher shows for a failed preparation: the cause and what to do, in its language, and that the game plays.
+std::string Explicar(PrecompileCausa::Causa c) {
+	const char* text = PrecompileCausa::Texto(c);
+	return std::string(I18n::T("No se pudieron preparar los shaders.")) + " " + (text != nullptr ? I18n::T(text) : "") + "\n" +
+	       I18n::T("El juego se puede jugar igualmente: compilará los shaders mientras juegas (con tirones al principio).");
+}
+
+// (precomp-causa) The port's folder can be written (the store, the shards and the logs go there): a test file.
+bool CarpetaEscribible(const fs::path& dir) {
+	std::error_code ec;
+	fs::create_directories(dir, ec);
+	const fs::path probe = dir / (L"escritura-" + std::to_wstring(GetCurrentProcessId()) + L".tmp");
+	HANDLE h = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+	if (h == INVALID_HANDLE_VALUE) return false;
+	CloseHandle(h);
+	return true;
 }
 
 // (ds-pc-port37) The static store is "outdated" when the release's hints file is newer than it (StaticCacheCurrent): every
@@ -533,6 +568,17 @@ void Work() {
 	RemoveStalePrecompileFolders(fs::path(temp));
 	g_nvidia         = root / L"_PipelineCache" / L"precompile-tmp" / fs::u8path(stamp);
 	fs::create_directories(g_logs, ec);
+	// (precomp-causa) A port's folder that cannot be written (Archivos de programa, OneDrive, Windows' controlled folder
+	// access): every shard failed to save. Said now, with what to do, before anything runs.
+	if (!CarpetaEscribible(root / L"_PipelineCache") || !CarpetaEscribible(g_logs)) {
+		std::printf("[precomp-causa] la carpeta del port no se puede escribir (%s): no se preparan shaders\n", fs::path(root).u8string().c_str());
+		std::fflush(stdout);
+		std::scoped_lock lock(g_mutex);
+		g_view.failed  = true;
+		g_view.running = false;
+		g_view.text    = Explicar(PrecompileCausa::Causa::SinEscritura);
+		return;
+	}
 	ForgetCachesWarmedUnderAnotherName();
 	SetEnvironmentVariableW(L"KYTY_WARM_DRIVER_CACHE_KEY", nullptr);
 	// The game's translation switches: a pipeline translated otherwise is another pipeline, never found by the game.
@@ -546,6 +592,27 @@ void Work() {
 	const auto run = [&](const std::string& name, const std::wstring& args, bool stoppable = true) {
 		return RunOne(name, args, false, stoppable) == 0;
 	};
+
+	// 0. (precomp-causa) The seed file (every shader the game ships), made here when the splash did not make it: the
+	// release's zip of 12/2026 came without tools\local\static-precompile, the splash's PrepareShaders then made none, and
+	// every shard failed with "Shader seeds: cannot read" ("Falló un trozo ... (shard0of512-seeds)" on players' PCs).
+	// kyty_shader_precompile.exe carries pass-states.json inside it now; the shipped file wins when there is one.
+	if (std::error_code se; !fs::is_regular_file(seeds, se) || fs::file_size(seeds, se) == 0) {
+		SetText(I18n::T("Preparando shaders: la lista de shaders del juego (solo la primera vez)..."));
+		const fs::path states = root / L"tools" / L"local" / L"static-precompile" / L"pass-states.json";
+		std::wstring   args   = L"--make-seeds " + Quote(seeds);
+		if (fs::is_regular_file(states, se)) args += L" --states " + Quote(states);
+		const int code = RunOne("make-seeds", args);
+		if (g_stop || code == -1) return fail("");
+		if (code != 0 || !fs::is_regular_file(seeds, se) || fs::file_size(seeds, se) == 0) {
+			fs::remove(seeds, se);
+			auto c = CausaDe("make-seeds", code, code != -2);
+			if (c == PrecompileCausa::Causa::Ninguna || c == PrecompileCausa::Causa::Desconocida) c = PrecompileCausa::Causa::EstadosPase;
+			return fail(Explicar(c));
+		}
+		std::printf("[port] precompile: seed file made (%s)\n", seeds.filename().u8string().c_str());
+		std::fflush(stdout);
+	}
 
 	// 1. Recorded play (precompile-windows.ps1: the release's hints and this PC's warmup recordings, together).
 	SetText("Preparando shaders: partidas grabadas...");
@@ -763,6 +830,8 @@ void Work() {
 	};
 	std::vector<Running> running;
 	std::map<std::string, int> retries;
+	int                    failed_shards = 0, ok_shards = 0; // (precomp-causa) this run's shards left out / ended well
+	PrecompileCausa::Causa last_cause    = PrecompileCausa::Causa::Ninguna;
 	const auto kill_all = [&] {
 		for (auto& r: running) {
 			TerminateProcess(r.c.process, 1);
@@ -816,7 +885,9 @@ void Work() {
 			                 true);
 			if (c.process == nullptr) {
 				kill_all();
-				return fail(I18n::T("No se pudo arrancar kyty_shader_precompile.exe."));
+				std::printf("[precomp-causa] %s: no arranca (CreateProcess error %lu)\n", name.c_str(), c.start_error);
+				std::fflush(stdout);
+				return fail(Explicar(PrecompileCausa::Causa::NoArranca));
 			}
 			running.push_back({item, c, name});
 		}
@@ -848,10 +919,20 @@ void Work() {
 				continue;
 			}
 			if (code != 0) {
+				// (precomp-causa) Why, from its exit code and log. A cause no shard gets past (no seed file, no Vulkan, a
+				// folder that cannot be written, a missing DLL...): the run stops now with it, in plain words.
+				const auto causa = CausaDe(r.name, code, true);
+				const int  tries = ++retries[r.name];
+				if (PrecompileCausa::ParaYa(causa, tries)) {
+					kill_all();
+					(void)run("merge-failed", L"--merge", false);
+					// (A seed file that cannot be read is made again by the next run.)
+					if (causa == PrecompileCausa::Causa::Semillas && r.item.file == seeds) fs::remove(seeds, ec);
+					return fail(Explicar(causa));
+				}
 				// (port15, kept) A shard that dies (the driver under many compiling processes at once, a process short of memory)
 				// is tried again with one process fewer each time, instead of failing the whole run; 4 failures of the same
-				// shard stop it.
-				const int tries = ++retries[r.name];
+				// shard: left out (precomp-causa), unless nothing works on this PC.
 				std::printf("[port] precompile: %s failed (exit %d, try %d); again with %d processes\n", r.name.c_str(), code, tries,
 				            std::max(1, jobs - 1));
 				std::fflush(stdout);
@@ -864,11 +945,25 @@ void Work() {
 					(r.item.first ? first : second).push_front(r.item);
 					continue;
 				}
-				kill_all();
-				(void)run("merge-failed", L"--merge", false);
-				return fail(std::string(I18n::T("Falló un trozo de la preparación de shaders (")) + r.name + I18n::T("). Lo hecho se guarda. Mira logs\\*-precompile."));
+				// (precomp-causa) Left out: what it makes the game compiles when it meets it; the other shards go on (a driver
+				// that crashes on a few shaders cost the whole preparation: "Falló un trozo ... (shard0of512-seeds)").
+				failed_shards++;
+				last_cause = causa;
+				if (PrecompileCausa::PararTrasTrozoFallido(causa, failed_shards, ok_shards)) {
+					std::printf("[precomp-causa] %d trozos fallidos y %d bien en esta pasada: se para\n", failed_shards, ok_shards);
+					std::fflush(stdout);
+					kill_all();
+					(void)run("merge-failed", L"--merge", false);
+					return fail(Explicar(causa));
+				}
+				std::printf("[precomp-causa] %s se deja fuera tras %d intentos (%s): el juego compila esos shaders al jugar; sigue el resto\n",
+				            r.name.c_str(), tries, PrecompileCausa::Nombre(causa));
+				std::fflush(stdout);
+				work_done += WeightOf(r.item); // (counted as gone through: the percent reaches 100)
+				continue;
 			}
 			done++;
+			ok_shards++;
 			work_done += WeightOf(r.item);
 			if (jobs_cut > 0 && ++ok_streak >= 8) {
 				jobs_cut--;
@@ -908,8 +1003,13 @@ void Work() {
 	// 5. The final merge: the store of this run's pipelines, stamped.
 	SetText("Preparando shaders: guardando la cache...");
 	// (Resumed: no --prune, which keeps only this run's pipelines: the earlier runs' shards were merged and are not made again.)
-	if (!run("merge", resumed ? L"--merge --stamp" : L"--merge --stamp --prune", false))
-		return fail(I18n::T("No se pudo guardar la caché de shaders (merge). Mira logs\\*-precompile."));
+	// (precomp-causa) Shards left out: no --prune either (the store keeps what an earlier run made of them).
+	if (!run("merge", resumed || failed_shards > 0 ? L"--merge --stamp" : L"--merge --stamp --prune", false)) {
+		const auto c = CausaDe("merge", 1, true);
+		return fail(c == PrecompileCausa::Causa::Desconocida || c == PrecompileCausa::Causa::Ninguna
+		                ? std::string(I18n::T("No se pudo guardar la caché de shaders (merge). Mira logs\\*-precompile."))
+		                : Explicar(c));
+	}
 	done_log.close();
 	fs::remove_all(resume_dir, ec);
 	fs::remove_all(g_nvidia, ec);
@@ -926,6 +1026,14 @@ void Work() {
 	g_view.done     = g_view.total;
 	g_view.progress = 1.0;
 	g_view.text     = "Shaders listos: todos los pipelines del juego estan en la cache de esta grafica.";
+	if (failed_shards > 0) {
+		// (precomp-causa) Ready but for the parts this GPU's driver could not compile: said, with the cause; the game plays.
+		const char* why = PrecompileCausa::Texto(last_cause);
+		g_view.text = std::string(I18n::T("Shaders listos salvo algunas partes que tu gráfica no pudo compilar: el juego las compilará mientras juegas.")) +
+		              (why != nullptr ? std::string("\n") + I18n::T(why) : std::string());
+		std::printf("[precomp-causa] terminado con %d trozos fuera (%s)\n", failed_shards, PrecompileCausa::Nombre(last_cause));
+		std::fflush(stdout);
+	}
 }
 #endif
 

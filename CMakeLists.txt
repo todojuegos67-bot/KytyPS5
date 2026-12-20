@@ -160,6 +160,12 @@ add_custom_target(KytyGitVersion
 	COMMENT "Generate kytyGitVersion.h"
 )
 
+# (precomp-causa) pass-states.json inside kyty_shader_precompile.exe (static-seeds.cpp EmbeddedStates): the release's zip of
+# 12/2026 came without tools/local/static-precompile, no seed file was made and every shard of "Preparar shaders" failed
+# ("shard0of512-seeds"). Its bytes as a C array, remade whenever the file changes (written only when they differ).
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/kyty-pass-states.cmake)
+kyty_pass_states_inc("${CMAKE_CURRENT_SOURCE_DIR}/tools/local/static-precompile/pass-states.json" "${PROJECT_BINARY_DIR}/kytyPassStates.inc")
+
 add_library(kyty_git_version INTERFACE)
 add_dependencies(kyty_git_version KytyGitVersion)
 
@@ -793,7 +799,7 @@ target_sources(kyty_shader_precompile PRIVATE "${KYTY_SOURCE_DIR}/local/shader-h
 	"${KYTY_SOURCE_DIR}/local/shader-hints.cpp")
 target_link_libraries(kyty_shader_precompile libzstd_static)
 if (WIN32)
-	target_link_libraries(kyty_shader_precompile opengl32 setupapi ws2_32)
+	target_link_libraries(kyty_shader_precompile opengl32 setupapi ws2_32 shell32) # (shell32: CommandLineToArgvW)
 endif()
 
 add_executable(lane_local_tests EXCLUDE_FROM_ALL

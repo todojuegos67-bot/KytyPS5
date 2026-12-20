@@ -71,6 +71,13 @@ if exist "%KYTY_BUILD_DIR%\libwinpthread-1.dll" copy /y "%KYTY_BUILD_DIR%\libwin
 for %%f in (fondo-souls.jpg fondo-launcher.jpg mando-ps5.png mando-ps5-foto.png mando-8bitdo.png mando-8bitdo-foto.png caballero.png caballero-espada.png raton.png LEEME-souls.txt LICENSE) do copy /y "%ROOT%%%f" "%DEST%\" >nul
 if not exist "%DEST%\settings.ini" copy /y "%ROOT%resources\settings.ini" "%DEST%\settings.ini" >nul
 xcopy /e /i /q /y "%ROOT%LICENSES" "%DEST%\LICENSES" >nul
+rem (precomp-causa) Lo que el precompilador y el juego leen de tools\local\static-precompile: pass-states.json (la lista
+rem de shaders; tambien va dentro de kyty_shader_precompile.exe), las pistas de partidas grabadas y la lista de archivos.
+rem El zip de la release de 12/2026 no los traia y "Preparar shaders" fallaba en el primer trozo (shard0of512-seeds).
+if not exist "%DEST%\tools\local\static-precompile" mkdir "%DEST%\tools\local\static-precompile"
+copy /y "%ROOT%tools\local\static-precompile\pass-states.json" "%DEST%\tools\local\static-precompile\" >nul || (echo ERROR: falta tools\local\static-precompile\pass-states.json & exit /b 1)
+copy /y "%ROOT%tools\local\static-precompile\hints-*.hints" "%DEST%\tools\local\static-precompile\" >nul
+copy /y "%ROOT%tools\local\static-precompile\files-*.files" "%DEST%\tools\local\static-precompile\" >nul
 rem Nuestro FSR 4 (modelo INT8 v07 de AMD, MIT): sus shaders y pesos junto al exe; sin ellos FSR 4 cae a FSR 3.1.
 xcopy /e /i /q /y "%ROOT%fsr4_shaders" "%DEST%\fsr4_shaders" >nul
 rem El runtime de VC++ junto al exe (nada que instalar).

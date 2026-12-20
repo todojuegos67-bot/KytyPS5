@@ -21,6 +21,10 @@ struct Options {
 // program's folder, two folders above it in a build tree, or below the working directory), or empty.
 std::filesystem::path FindStates();
 
+// (precomp-causa) pass-states.json as built into the program (kytyPassStates.inc, made by CMakeLists.txt from
+// tools/local/static-precompile/pass-states.json), for a release without the tools folder; empty without it.
+std::string EmbeddedStates();
+
 // Writes the seed file: 0, or 1 where precompile.py stops with an error (nothing is written then).
 int Make(const Options& options);
 

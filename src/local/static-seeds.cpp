@@ -989,12 +989,9 @@ struct States {
 
 // json.loads(pass-states.json)['groups'], whose recipes precompile.py packs as 32-bit unsigned words
 // (array('I'): booleans are 0 and 1, anything else stops it).
-States LoadStates(const fs::path& path) {
-	std::ifstream file(path, std::ios::binary);
-	if (!file) throw Fatal("cannot read " + Utf8(path));
-	const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+States LoadStatesText(const std::string& text, const std::string& name) {
 	const auto        root = nlohmann::json::parse(text, nullptr, false);
-	const auto        bad  = [&](const std::string& what) { return Fatal(Utf8(path) + ": " + what); };
+	const auto        bad  = [&](const std::string& what) { return Fatal(name + ": " + what); };
 	if (root.is_discarded() || !root.is_object()) throw bad("not a JSON object");
 	const auto groups = root.find("groups");
 	if (groups == root.end() || !groups->is_object()) throw bad("no \"groups\" object");
@@ -1026,6 +1023,13 @@ States LoadStates(const fs::path& path) {
 		states.groups.emplace(group.key(), std::move(palette));
 	}
 	return states;
+}
+
+States LoadStates(const fs::path& path) {
+	std::ifstream file(path, std::ios::binary);
+	if (!file) throw Fatal("cannot read " + Utf8(path));
+	const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+	return LoadStatesText(text, Utf8(path));
 }
 
 // precompile.py SeedFile: the records and the pipeline recipes, each kept once, in the order first added.
@@ -1297,6 +1301,17 @@ fs::path ProgramDirectory() {
 
 } // namespace
 
+std::string EmbeddedStates() {
+#if __has_include("kytyPassStates.inc")
+	static const unsigned char kBytes[] = {
+#include "kytyPassStates.inc"
+	};
+	return std::string(reinterpret_cast<const char*>(kBytes), sizeof(kBytes));
+#else
+	return {};
+#endif
+}
+
 std::filesystem::path FindStates() {
 	const auto            name = fs::path("tools") / "local" / "static-precompile" / "pass-states.json";
 	std::vector<fs::path> candidates;
@@ -1336,8 +1351,13 @@ int Make(const Options& options) {
 	try {
 		const auto begin       = std::chrono::steady_clock::now();
 		const auto states_file = options.states.empty() ? FindStates() : options.states;
-		if (states_file.empty()) throw Fatal("no tools/local/static-precompile/pass-states.json (--states <file>)");
-		const auto      states = LoadStates(states_file);
+		// (precomp-causa) No pass-states.json beside the program (a release's zip without the tools folder, 12/2026): the
+		// copy built into it (kytyPassStates.inc, CMakeLists.txt: the same file's bytes), so the seed file is made anyway.
+		if (states_file.empty() && EmbeddedStates().empty())
+			throw Fatal("no tools/local/static-precompile/pass-states.json (--states <file>)");
+		if (states_file.empty()) std::printf("pass-states.json: the copy inside this program\n");
+		const auto states = states_file.empty() ? LoadStatesText(EmbeddedStates(), "pass-states.json (inside the program)")
+		                                        : LoadStates(states_file);
 		const Inventory inventory(ExtendedLength(options.game));
 		if (inventory.bundles.empty()) {
 			std::fprintf(stderr, "no shader bundles (*.csdr) under %s\n", Utf8(options.game).c_str());

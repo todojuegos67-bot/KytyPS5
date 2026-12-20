@@ -57,6 +57,7 @@
 #include "common/emulatorConfig.h"
 #include "common/file.h"
 #include "common/logging/log.h"
+#include "common/stringUtils.h" // (precomp-causa) paths printed in UTF-8
 #include "common/subsystems.h"
 #include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -87,6 +88,7 @@ using Libs::Graphics::PipelineCache;
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <shellapi.h> // (precomp-causa) CommandLineToArgvW
 
 // A crash of this program said in its log (its standard output, written past the C runtime's buffer and locks): the
 // exception, the faulting instruction and the faulting thread's frames, each as module+offset. Issue #225: a precompile's
@@ -204,6 +206,20 @@ int main(int argc, char* argv[]) {
 			std::fflush(nullptr);
 			return 0;
 		}
+	// (precomp-causa) The paths as the launcher wrote them (UTF-16), not as the C runtime's argv gives them (the ANSI code
+	// page): a game folder or a port's folder with a letter outside that code page ("C:\\Users\\Дмитрий\\...", Japanese,
+	// Greek on a Spanish Windows) arrived as "?" and every run failed. Same split as argv; argv's where they differ.
+	std::vector<std::filesystem::path> wide_args;
+#if defined(_WIN32)
+	{
+		int      count = 0;
+		wchar_t** list = CommandLineToArgvW(GetCommandLineW(), &count);
+		if (list != nullptr && count == argc)
+			for (int k = 0; k < count; k++) wide_args.emplace_back(list[k]);
+		if (list != nullptr) LocalFree(list);
+	}
+#endif
+	const auto path_arg = [&](int k) { return k < static_cast<int>(wide_args.size()) ? wide_args[k] : std::filesystem::path(argv[k]); };
 	for (int i = 1; i < argc; i++) {
 		const std::string_view arg   = argv[i];
 		const char*            value = i + 1 < argc ? argv[i + 1] : nullptr;
@@ -237,33 +253,33 @@ int main(int argc, char* argv[]) {
 		} else if (value == nullptr) {
 			return Usage();
 		} else if (arg == "--game") {
-			game = argv[++i];
+			game = path_arg(++i);
 		} else if (arg == "--seeds") {
-			options.seeds = argv[++i];
+			options.seeds = path_arg(++i);
 		} else if (arg == "--out") {
-			options.out = argv[++i];
+			options.out = path_arg(++i);
 		} else if (arg == "--timings") {
-			options.timings = argv[++i];
+			options.timings = path_arg(++i);
 		} else if (arg == "--plan") {
-			options.plan = argv[++i];
+			options.plan = path_arg(++i);
 		} else if (arg == "--covered-by") {
-			options.covered_by = argv[++i];
+			options.covered_by = path_arg(++i);
 		} else if (arg == "--threads") {
 			options.threads = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
 		} else if (arg == "--shard") {
 			if (std::sscanf(argv[++i], "%u/%u", &options.shard, &options.shards) != 2) return Usage();
 		} else if (arg == "--make-seeds") {
-			make_seeds.out = argv[++i];
+			make_seeds.out = path_arg(++i);
 		} else if (arg == "--param") {
-			param_copy = argv[++i];
+			param_copy = path_arg(++i);
 		} else if (arg == "--make-hints") {
-			make_hints = argv[++i];
+			make_hints = path_arg(++i);
 		} else if (arg == "--apply-hints") {
-			apply_hints = argv[++i];
+			apply_hints = path_arg(++i);
 		} else if (arg == "--recorded") {
-			recordings.emplace_back(argv[++i]);
+			recordings.emplace_back(path_arg(++i));
 		} else if (arg == "--states") {
-			make_seeds.states = argv[++i];
+			make_seeds.states = path_arg(++i);
 			seed_option       = true;
 		} else if (arg == "--stages") {
 			make_seeds.stages = argv[++i];
@@ -289,13 +305,13 @@ int main(int argc, char* argv[]) {
 		Common::File in;
 		if (!Common::File::IsFileExisting(game / "eboot.bin") ||
 		    !in.Open(game / "sce_sys" / "param.json", Common::File::Mode::Read)) {
-			std::fprintf(stderr, "no game (eboot.bin and sce_sys/param.json) in %s\n", game.string().c_str());
+			std::fprintf(stderr, "no game (eboot.bin and sce_sys/param.json) in %s\n", Common::PathToString(game).c_str());
 			return 1;
 		}
 		const auto text = in.ReadWholeBuffer();
 		Common::File out;
 		if (!out.Create(param_copy)) {
-			std::fprintf(stderr, "cannot write %s\n", param_copy.string().c_str());
+			std::fprintf(stderr, "cannot write %s\n", Common::PathToString(param_copy).c_str());
 			return 1;
 		}
 		uint32_t written = 0;
@@ -311,7 +327,7 @@ int main(int argc, char* argv[]) {
 			return Usage();
 		const auto id = ShaderHints::GameId(game);
 		if (id.empty()) {
-			std::fprintf(stderr, "no title and version (sce_sys/param.json) in %s\n", game.string().c_str());
+			std::fprintf(stderr, "no title and version (sce_sys/param.json) in %s\n", Common::PathToString(game).c_str());
 			return 1;
 		}
 		const int code = make ? ShaderHints::Make(make_hints, options.seeds, recordings, id)
@@ -343,7 +359,7 @@ int main(int argc, char* argv[]) {
 	// The title the caches are named after.
 	const auto param_json = game / "sce_sys" / "param.json";
 	if (!Common::File::IsFileExisting(param_json)) {
-		std::fprintf(stderr, "no %s\n", param_json.string().c_str());
+		std::fprintf(stderr, "no %s\n", Common::PathToString(param_json).c_str());
 		return 1;
 	}
 	Loader::SystemContentLoadParamSfo(param_json);

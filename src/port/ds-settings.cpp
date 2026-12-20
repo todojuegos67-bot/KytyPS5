@@ -310,6 +310,32 @@ static bool ReadIniValues(const std::string& path, std::map<std::string, std::st
 	return true;
 }
 
+// (primer-arranque) A settings.ini edited by hand and saved in the ANSI code page (Notepad's "ANSI", older editors): a
+// game folder with an accent or a ñ ("D:\\Juegos\\Demón") was not UTF-8, never found, and asked for at every start. Read
+// as the code page then (std::filesystem's narrow strings are it on Windows), kept as it is where it is UTF-8 already.
+static bool Utf8Valido(const std::string& t) {
+	for (size_t i = 0; i < t.size();) {
+		const auto c = static_cast<unsigned char>(t[i]);
+		const int  n = c < 0x80 ? 0 : (c & 0xE0) == 0xC0 && c >= 0xC2 ? 1 : (c & 0xF0) == 0xE0 ? 2 : (c & 0xF8) == 0xF0 && c <= 0xF4 ? 3 : -1;
+		if (n < 0 || i + static_cast<size_t>(n) >= t.size() + (n == 0 ? 1 : 0)) return false;
+		for (int k = 1; k <= n; k++)
+			if ((static_cast<unsigned char>(t[i + k]) & 0xC0) != 0x80) return false;
+		i += static_cast<size_t>(n) + 1;
+	}
+	return true;
+}
+
+static std::string RutaEnUtf8(const std::string& t) {
+	if (Utf8Valido(t)) return t;
+	try {
+		const auto u8 = std::filesystem::path(t).u8string();
+		std::printf("[ini] carpeta_juego no estaba en UTF-8 (guardado como ANSI): leida con la pagina de codigos de Windows\n");
+		return std::string(u8.begin(), u8.end());
+	} catch (...) {
+		return t;
+	}
+}
+
 bool LoadSettings(const std::string& path, Settings* s) {
 	std::map<std::string, std::string> v;
 	bool                               found = ReadIniValues(path, v);
@@ -327,9 +353,11 @@ bool LoadSettings(const std::string& path, Settings* s) {
 		if (auto it = v.find(k); it != v.end() && !it->second.empty()) out = static_cast<std::remove_reference_t<decltype(out)>>(std::atof(it->second.c_str()));
 	};
 	str("carpeta_juego", s->game);
+	s->game = RutaEnUtf8(s->game); // (primer-arranque)
 	{ // (exfat) The game from an exFAT image: juego_imagen= (empty: the folder, as always).
 		std::string image;
 		str("juego_imagen", image);
+		image = RutaEnUtf8(image);
 		s->game_folder = s->game; // (kept while an image is used: an empty juego_imagen goes back to it)
 		if (IsGameImage(image)) s->game = image;
 		else if (!image.empty()) std::printf("[exfat] juego_imagen=%s ignorada: no es un .exfat ni un .img\n", image.c_str());

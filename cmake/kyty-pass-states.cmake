@@ -1,0 +1,15 @@
+# (precomp-causa) kytyPassStates.inc: a file's bytes as "0x7b,0x0a,..." lines, for a C array (static-seeds.cpp).
+# Written only when its content changes (no rebuild otherwise); CMake configures again when the file changes.
+function(kyty_pass_states_inc input output)
+	set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${input}")
+	file(READ "${input}" hex HEX)
+	string(LENGTH "${hex}" length)
+	if (length EQUAL 0)
+		message(FATAL_ERROR "kyty_pass_states_inc: ${input} is empty or missing")
+	endif()
+	string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," bytes "${hex}")
+	string(REGEX REPLACE "((0x[0-9a-f][0-9a-f],)(0x[0-9a-f][0-9a-f],)(0x[0-9a-f][0-9a-f],)(0x[0-9a-f][0-9a-f],)(0x[0-9a-f][0-9a-f],)(0x[0-9a-f][0-9a-f],)(0x[0-9a-f][0-9a-f],)(0x[0-9a-f][0-9a-f],))" "\\1\n" bytes "${bytes}")
+	file(WRITE "${output}.tmp" "${bytes}\n")
+	configure_file("${output}.tmp" "${output}" COPYONLY)
+	file(REMOVE "${output}.tmp")
+endfunction()
