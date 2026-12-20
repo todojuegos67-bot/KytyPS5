@@ -84,8 +84,9 @@ constexpr uint32_t CutWaitMs = 50;
 	    .count();
 }
 
-// wolv-weave-d: los Holds (TakeHoldStats).
+// wolv-weave-d: los Holds (TakeHoldStats) y los workers (TakeWorkerStats).
 std::atomic<uint64_t> g_hold_count {0}, g_hold_waits {0}, g_hold_wait_ns {0};
+std::atomic<uint64_t> g_take_wait_ns {0}, g_takes {0}, g_worker_draws {0}, g_scope_wait_ns {0}, g_scope_waits {0};
 // (18/12 b) Los nanosegundos de los workers haciendo parcelas (TakeWorkerNs).
 std::atomic<uint64_t> g_worker_ns {0};
 
@@ -361,8 +362,15 @@ void WorkerMain(Runtime& r, uint32_t worker) {
 		// would be the GPU thread's to make, on the frame's path. Counted, so a window shows the gate shut.
 		if (!SpinGate::Open(false)) LiveCounters::Add(LiveCounters::WeaveParcelsGateSkipped);
 		const int64_t made_from = NowNs(); // (18/12 b) [weave] coste: workers
+		// (wolv-weave-d: [weave] workers, cuanto tardo en tomarla desde que se publico)
+		if (const int64_t published = parcel.published_ns.load(std::memory_order_relaxed); published != 0) {
+			g_take_wait_ns.fetch_add(static_cast<uint64_t>(std::max<int64_t>(0, made_from - published)), std::memory_order_relaxed);
+			g_takes.fetch_add(1, std::memory_order_relaxed);
+		}
 		r.bodies.make(worker, parcel);
 		g_worker_ns.fetch_add(static_cast<uint64_t>(NowNs() - made_from), std::memory_order_relaxed);
+		if (parcel.result != nullptr) // (wolv-weave-d: draws que el worker dejo hechos, para us por draw)
+			g_worker_draws.fetch_add(parcel.result->made.size(), std::memory_order_relaxed);
 		parcel.state.store(Parcel::Done, std::memory_order_seq_cst);
 		if (r.passed[index].load(std::memory_order_seq_cst)) {
 			expected = Parcel::Done;
@@ -708,6 +716,17 @@ void Hold::Open() noexcept {
 	LiveCounters::Add(LiveCounters::WeaveSafepoints);
 }
 
+// wolv-weave-d: los workers: ns desde publicar hasta tomar y tomas, draws hechos, ns fuera de un draw esperando un Hold
+// y esperas (vaciados al leer).
+void TakeWorkerStats(uint64_t& take_wait_ns, uint64_t& takes, uint64_t& draws, uint64_t& scope_wait_ns,
+                     uint64_t& scope_waits) noexcept {
+	take_wait_ns  = g_take_wait_ns.exchange(0, std::memory_order_relaxed);
+	takes         = g_takes.exchange(0, std::memory_order_relaxed);
+	draws         = g_worker_draws.exchange(0, std::memory_order_relaxed);
+	scope_wait_ns = g_scope_wait_ns.exchange(0, std::memory_order_relaxed);
+	scope_waits   = g_scope_waits.exchange(0, std::memory_order_relaxed);
+}
+
 // wolv-weave-d: Holds del hilo GPU (cambios estructurales de lo que leen los workers), cuantos esperaron a un worker
 // dentro de un draw y cuanto (la linea [weave] balance; vaciados al leerlos).
 void TakeHoldStats(uint64_t& holds, uint64_t& waits, uint64_t& wait_ns) noexcept {
@@ -731,12 +750,15 @@ DrawScope::DrawScope(uint32_t worker) noexcept: m_worker(worker) {
 		// A hold is open: out of the draw until it ends (a structural write, short), so the holder never waits for a
 		// draw begun after it asked.
 		gate.busy.store(0, std::memory_order_seq_cst);
+		const int64_t held_from = NowNs(); // (wolv-weave-d: [weave] workers, esperando Holds)
 		for (uint32_t spin = 0; g_requested.load(std::memory_order_acquire) != 0; ++spin) {
 			if (spin < 4096)
 				SpinPause();
 			else
 				std::this_thread::yield();
 		}
+		g_scope_wait_ns.fetch_add(static_cast<uint64_t>(std::max<int64_t>(0, NowNs() - held_from)), std::memory_order_relaxed);
+		g_scope_waits.fetch_add(1, std::memory_order_relaxed);
 	}
 }
 
@@ -948,6 +970,7 @@ void PublishParcel(Parcel& parcel) noexcept {
 		return;
 	}
 	LiveCounters::Add(LiveCounters::WeaveParcels);
+	parcel.published_ns.store(NowNs(), std::memory_order_relaxed); // (wolv-weave-d: [weave] workers)
 	parcel.state.store(Parcel::Cut, std::memory_order_release);
 	r->published.store(parcel.serial + 1, std::memory_order_release);
 	r->signal.fetch_add(1, std::memory_order_seq_cst);

@@ -95,6 +95,9 @@ void NoteCutWait() noexcept;
 [[nodiscard]] uint64_t TakeCutWaits() noexcept;
 // wolv-weave-d: Holds abiertos, los que esperaron a un worker dentro de un draw y los ns esperados (vaciados al leer).
 void TakeHoldStats(uint64_t& holds, uint64_t& waits, uint64_t& wait_ns) noexcept;
+// wolv-weave-d: ns publicar->tomar y tomas, draws hechos por los workers, ns de workers esperando un Hold y esperas.
+void TakeWorkerStats(uint64_t& take_wait_ns, uint64_t& takes, uint64_t& draws, uint64_t& scope_wait_ns,
+                     uint64_t& scope_waits) noexcept;
 
 enum class Thread : uint8_t { None, Reader, Worker };
 // The calling thread's part in the weave (weave.cpp's threads set theirs). Read only after Enabled() or Active().

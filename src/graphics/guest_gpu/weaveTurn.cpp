@@ -1365,6 +1365,22 @@ void Report() {
 		in.multi_replay = RenderStats::MultiDrawReplayActive();
 		in.dispatches_on = DispatchesOn();
 		std::printf("%s\n", Weave::Balance::Text(in).c_str());
+		{
+			// wolv-weave-d: por que el worker llega tarde (worker-sin-terminar): cuanto tarda en tomar la parcela, cuanto
+			// le cuesta cada draw (frente a los us de un draw entero del hilo GPU de la linea de arriba) y cuanto espera
+			// fuera de un draw a que acabe un Hold del hilo GPU.
+			uint64_t take_ns = 0, takes = 0, wdraws = 0, scope_ns = 0, scope_waits = 0;
+			Weave::TakeWorkerStats(take_ns, takes, wdraws, scope_ns, scope_waits);
+			std::printf("[weave] workers: tomar la parcela tras publicarla %.1f us de media (%llu tomas); %.2f us por draw "
+			            "hecho (%llu draws hechos, %.1f/f; el hilo GPU %.2f us por draw entero); esperando Holds fuera de un "
+			            "draw %.3f ms/f (%llu veces)\n",
+			            takes != 0 ? static_cast<double>(take_ns) / 1000.0 / static_cast<double>(takes) : 0.0,
+			            static_cast<unsigned long long>(takes),
+			            wdraws != 0 ? static_cast<double>(worker_ns) / 1000.0 / static_cast<double>(wdraws) : 0.0,
+			            static_cast<unsigned long long>(wdraws), static_cast<double>(wdraws) / frames,
+			            b.full_n != 0 ? static_cast<double>(b.full_ns) / 1000.0 / static_cast<double>(b.full_n) : 0.0,
+			            static_cast<double>(scope_ns) / 1e6 / frames, static_cast<unsigned long long>(scope_waits));
+		}
 		const bool after_splice = b.after_splice;
 		b = Balance {};
 		b.after_splice = after_splice;

@@ -1098,3 +1098,16 @@ Rama `wolv-weave-d` desde wolv-weave-c 9e322ba12 (+ la medida 86cc44ef6 de wolv-
 - syn Linux 0 / mingw base (descriptors, weaveTurn, textureCache, weaveImageDebts); nm: WeaveStillFinds,
   WeaveLookupOffRange, WeaveNoteImageLookup, WeaveNoteImageLink definidos; apagado-identico.sh ampliado (y comprobado que
   caza la nota de enlace sin su puerta): APAGADO = IDENTICO.
+
+## wolv-weave-d (20/12) PARTE 3: linea [weave] workers (por que el worker llega tarde)
+- "worker-sin-terminar" era el 53-75 % de los rechazos en los logs del 18/12 (weave-20261218-0635/0708): el hilo GPU llega
+  175-416 us despues de que el worker tomara la parcela y la encuentra hecha <25 %. Con ~7 us por draw del hilo GPU, eso
+  dice que el worker va 3-4 veces mas lento por draw o esta parado. No se cambia nada sin saber cual: linea nueva
+  "[weave] workers: tomar la parcela tras publicarla X us (tomas); Y us por draw hecho (todo el tiempo del worker / draws
+  que dejo hechos) frente a los us de un draw entero del hilo GPU; esperando Holds fuera de un draw Z ms/f (veces)".
+  Con [weave] balance (Holds del hilo GPU) dice si el freno es el Hold (DrawScope parado mientras el hilo GPU cambia una
+  cache), el arranque o el draw del worker.
+- Cambios: Parcel::published_ns (PublishParcel), contadores en WorkerMain y DrawScope (solo hilos del weave),
+  Weave::TakeWorkerStats. sim-camino (weave.cpp real) 20.000 envios 0/0; TSan 0 avisos (FALLO solo de cobertura, como
+  antes: con TSan no se paga ninguna deuda). sim-buferes y sim-pipelines no compilan/enlazan ya en la base (texto de
+  ObtainBuffer cambiado; LocalPlatform::ProcessCpusIdleTime): sin tocar.

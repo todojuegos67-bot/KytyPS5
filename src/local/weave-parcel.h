@@ -276,6 +276,7 @@ struct Parcel {
 	std::atomic<uint64_t>   progress {0};    // the dwords its worker has reached
 	std::atomic<bool>       dropped {false}; // the GPU thread makes the rest; a worker stops at its next draw
 	std::atomic<int64_t>    taken_ns {0};    // when a worker took it (steady clock)
+	std::atomic<int64_t>    published_ns {0}; // wolv-weave-d: when the reader published it (the [weave] workers line)
 	std::shared_ptr<Result> result;
 };
 
