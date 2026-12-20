@@ -211,6 +211,18 @@ struct GraphicContext {
 	void                   DeleteImage(VulkanImage& image);
 	// Frees the images kept for reuse (KYTY_IMAGE_POOL): video memory ran out.
 	void                   TrimImagePool();
+	// (vram-total) KYTY_VRAM_TOTAL_MIB: el tope del juego en bytes para que la tarjeta entera (el juego y los demas programas)
+	// no pase del tope total: el total menos lo que usan los demas ahora (vram-total.h). 0: apagado (=0) o sin datos.
+	// others: lo que usan los demas (Windows y otros programas) en bytes, segun el mismo calculo.
+	[[nodiscard]] uint64_t GetTotalCapLimit(uint64_t* others = nullptr) const;
+	// (vram-total) El tope total en bytes (0: apagado).
+	[[nodiscard]] static uint64_t TotalCapBytes();
+	// (vram-total) Libera imagenes del pool de reutilizacion (KYTY_IMAGE_POOL) que llevan idle_ms o mas sin volver a
+	// usarse (memoria muerta: las de cada fotograma se reutilizan antes), las mas viejas primero, hasta `bytes` y como
+	// mucho max_images (sin tirones: poco por fotograma). Devuelve lo liberado.
+	uint64_t               TrimIdleImagePool(uint64_t bytes, uint64_t idle_ms, uint32_t max_images);
+	// (vram-total) Bytes que guarda ahora el pool de reutilizacion (para la linea [vram-total]).
+	[[nodiscard]] static uint64_t ImagePoolBytes();
 	void                   ReportMemoryFallback(const char* what, uint64_t bytes) const;
 	// Out of memory past every fallback (issue #228: VMA's answer is OUT_OF_DEVICE_MEMORY whatever refused it): the
 	// driver's own answer to the same size in video and in system memory, VMA's memory objects against the GPU's limit

@@ -295,6 +295,18 @@ bool OpenVideoMemoryAdapter(const uint8_t* luid);
 bool QueryVideoMemory(uint64_t* usage, uint64_t* budget);
 // The process's system memory the GPU uses (Task Manager's shared GPU memory).
 bool QuerySharedGpuMemory(uint64_t* usage);
+// (vram-total) La VRAM de la tarjeta entera, de todos los programas (contador de Windows "GPU Adapter Memory\Dedicated
+// Usage" de la LUID abierta con OpenVideoMemoryAdapter), y el uso y presupuesto del juego (DXGI) del mismo momento: un
+// hilo propio los lee cada 500 ms desde StartCardMemorySampler. card_used 0: sin contador (otros sistemas, o Windows sin
+// el); age_ms: hace cuanto (UINT64_MAX: aun nada).
+struct CardMemory {
+	uint64_t card_used = 0;
+	uint64_t ours      = 0;
+	uint64_t budget    = 0;
+	uint64_t age_ms    = UINT64_MAX;
+};
+void       StartCardMemorySampler();
+CardMemory LastCardMemory();
 
 // The file's Authenticode signature is valid (no network: revocation not checked) and its signer is NVIDIA
 // Corporation: NVIDIA's DLLs the emulator loads (Streamline for frame generation, DLSS). false elsewhere.

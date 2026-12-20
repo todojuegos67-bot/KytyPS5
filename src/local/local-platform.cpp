@@ -28,6 +28,8 @@
 #endif
 #include <windows.h>
 #include <dxgi1_6.h>
+#include <pdh.h> // (vram-total) solo tipos: las funciones se cargan de pdh.dll
+#include <pdhmsg.h>
 #include <psapi.h>
 #include <softpub.h>
 #include <tlhelp32.h>
@@ -2429,6 +2431,8 @@ CommitState SystemCommit() {
 }
 
 static IDXGIAdapter3* g_video_memory_adapter = nullptr;
+static LUID           g_card_luid {};          // (vram-total) la LUID del adaptador del juego
+static bool           g_card_luid_valid = false;
 
 bool OpenVideoMemoryAdapter(const uint8_t* luid) {
 	HMODULE dxgi = LoadLibraryA("dxgi.dll");
@@ -2441,6 +2445,10 @@ bool OpenVideoMemoryAdapter(const uint8_t* luid) {
 	std::memcpy(&id, luid, sizeof(id));
 	if (FAILED(factory->EnumAdapterByLuid(id, __uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&g_video_memory_adapter))))
 		g_video_memory_adapter = nullptr;
+	else {
+		g_card_luid       = id; // (vram-total)
+		g_card_luid_valid = true;
+	}
 	factory->Release();
 	return g_video_memory_adapter != nullptr;
 }
@@ -2462,6 +2470,96 @@ bool QuerySharedGpuMemory(uint64_t* usage) {
 		return false;
 	*usage = info.CurrentUsage;
 	return true;
+}
+
+// (vram-total) La VRAM de la tarjeta entera (todos los programas): el contador de Windows "GPU Adapter Memory(*)\Dedicated
+// Usage" (pdh.dll, el que suma el Administrador de tareas; WDDM 2, cualquier marca) de las instancias de nuestra LUID,
+// leido cada 500 ms en su propio hilo (PdhCollectQueryData no va en el hilo de la GPU), junto al uso y presupuesto del
+// juego (DXGI) del mismo momento, para que "los demas" = tarjeta - juego no mezcle instantes.
+namespace {
+std::atomic<uint64_t> g_card_used {0}, g_card_ours {0}, g_card_budget {0}, g_card_stamp_ms {0};
+std::atomic<bool>     g_card_sampler {false};
+
+uint64_t CardNowMs() {
+	return static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+void CardMemoryThread() {
+	SetThreadName("Kyty.VramTotal");
+	(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+	using Open    = PDH_STATUS(WINAPI*)(LPCWSTR, DWORD_PTR, PDH_HQUERY*);
+	using Add     = PDH_STATUS(WINAPI*)(PDH_HQUERY, LPCWSTR, DWORD_PTR, PDH_HCOUNTER*);
+	using Collect = PDH_STATUS(WINAPI*)(PDH_HQUERY);
+	using Item    = PDH_FMT_COUNTERVALUE_ITEM_W;
+	using Array   = PDH_STATUS(WINAPI*)(PDH_HCOUNTER, DWORD, LPDWORD, LPDWORD, PPDH_FMT_COUNTERVALUE_ITEM_W);
+	constexpr DWORD      FmtLarge = PDH_FMT_LARGE;
+	constexpr PDH_STATUS MoreData = PDH_MORE_DATA;
+	HMODULE module = LoadLibraryExW(L"pdh.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+	Open    open    = module != nullptr ? reinterpret_cast<Open>(reinterpret_cast<void*>(GetProcAddress(module, "PdhOpenQueryW"))) : nullptr;
+	Add     add     = module != nullptr ? reinterpret_cast<Add>(reinterpret_cast<void*>(GetProcAddress(module, "PdhAddEnglishCounterW"))) : nullptr;
+	Collect collect = module != nullptr ? reinterpret_cast<Collect>(reinterpret_cast<void*>(GetProcAddress(module, "PdhCollectQueryData"))) : nullptr;
+	Array   array   = module != nullptr ? reinterpret_cast<Array>(reinterpret_cast<void*>(GetProcAddress(module, "PdhGetFormattedCounterArrayW"))) : nullptr;
+	PDH_HQUERY   query   = nullptr;
+	PDH_HCOUNTER counter = nullptr;
+	bool         pdh     = open != nullptr && add != nullptr && collect != nullptr && array != nullptr && g_card_luid_valid &&
+	             open(nullptr, 0, &query) == ERROR_SUCCESS &&
+	             add(query, L"\\GPU Adapter Memory(*)\\Dedicated Usage", 0, &counter) == ERROR_SUCCESS;
+	wchar_t prefix[64] {};
+	std::swprintf(prefix, 64, L"luid_0x%08X_0x%08X", static_cast<unsigned>(g_card_luid.HighPart),
+	              static_cast<unsigned>(g_card_luid.LowPart));
+	const size_t         prefix_len = std::wcslen(prefix);
+	std::vector<uint8_t> buffer;
+	int                  logged = -1; // (lo dice al empezar y cada vez que el contador aparece o se va)
+	for (;; std::this_thread::sleep_for(std::chrono::milliseconds(500))) {
+		uint64_t card = 0;
+		if (pdh && collect(query) == ERROR_SUCCESS) {
+			DWORD bytes = 0, items = 0;
+			if (array(counter, FmtLarge, &bytes, &items, nullptr) == MoreData && bytes != 0) {
+				buffer.resize(bytes);
+				auto* item = reinterpret_cast<Item*>(buffer.data());
+				if (array(counter, FmtLarge, &bytes, &items, item) == ERROR_SUCCESS) {
+					for (DWORD i = 0; i < items; ++i) {
+						const DWORD st = item[i].FmtValue.CStatus;
+						if (item[i].szName == nullptr || _wcsnicmp(item[i].szName, prefix, prefix_len) != 0 ||
+						    (st != PDH_CSTATUS_VALID_DATA && st != PDH_CSTATUS_NEW_DATA) || item[i].FmtValue.largeValue <= 0)
+							continue;
+						card += static_cast<uint64_t>(item[i].FmtValue.largeValue);
+					}
+				}
+			}
+		}
+		uint64_t ours = 0, budget = 0;
+		if (!QueryVideoMemory(&ours, &budget)) ours = budget = 0;
+		if (logged != (card != 0 ? 1 : 0)) {
+			logged = card != 0 ? 1 : 0;
+			std::printf("[vram-total] contador de la tarjeta entera (GPU Adapter Memory, %ls): %s\n", prefix,
+			            card != 0 ? "leido" : "sin dato (se usa la memoria de la tarjeta menos el presupuesto de Windows)");
+			std::fflush(stdout);
+		}
+		g_card_used.store(card, std::memory_order_relaxed);
+		g_card_ours.store(ours, std::memory_order_relaxed);
+		g_card_budget.store(budget, std::memory_order_relaxed);
+		g_card_stamp_ms.store(CardNowMs(), std::memory_order_release);
+	}
+}
+} // namespace
+
+void StartCardMemorySampler() {
+	if (g_video_memory_adapter == nullptr || g_card_sampler.exchange(true)) return;
+	std::thread(CardMemoryThread).detach();
+}
+
+CardMemory LastCardMemory() {
+	CardMemory m;
+	const uint64_t stamp = g_card_stamp_ms.load(std::memory_order_acquire);
+	if (stamp == 0) return m;
+	m.card_used = g_card_used.load(std::memory_order_relaxed);
+	m.ours      = g_card_ours.load(std::memory_order_relaxed);
+	m.budget    = g_card_budget.load(std::memory_order_relaxed);
+	const uint64_t now = CardNowMs();
+	m.age_ms    = now > stamp ? now - stamp : 0;
+	return m;
 }
 
 static bool IsSignedBy(const std::wstring& path, const wchar_t* signer_name);
@@ -3916,6 +4014,12 @@ bool QueryVideoMemory(uint64_t* /*usage*/, uint64_t* /*budget*/) {
 
 bool QuerySharedGpuMemory(uint64_t* /*usage*/) {
 	return false;
+}
+
+void StartCardMemorySampler() {}
+
+CardMemory LastCardMemory() {
+	return {};
 }
 
 bool IsNvidiaSigned(const std::wstring& /*path*/) {

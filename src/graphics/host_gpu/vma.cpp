@@ -32,6 +32,7 @@
 #include "frame-gen.h"
 #include "live-counters.h"
 #include "local-platform.h"
+#include "vram-total.h"
 
 #include <cstdio>
 
@@ -51,6 +52,10 @@ static uint64_t g_image_pool_limit = 1024ull << 20;
 // del driver de esa tarjeta (~90 %: una RX 6650 XT de 8 GB da 7373 MiB) aunque el lastre haya cogido menos.
 static uint64_t g_simulated_vram = 0;
 static uint64_t SimulatedDriverBudget(uint64_t bytes) { return bytes - bytes / 10; }
+// (vram-total) Tope de la VRAM total de la tarjeta (KYTY_VRAM_TOTAL_MIB, en bytes; 0 = apagado) y la memoria de la
+// tarjeta (el mayor heap de video, o la simulada) para el calculo sin contador de Windows.
+static uint64_t g_total_cap_bytes = 0;
+static uint64_t g_card_bytes      = 0;
 static void WriteVmaReport(const char* path) {
 	if (g_report_allocator == nullptr) return;
 	if (g_report_context != nullptr) g_report_context->LogVideoMemory("live");
@@ -163,6 +168,24 @@ bool GraphicContext::CreateAllocator() {
 		if (physical_device_memory_properties.memoryHeaps[i].flags & vk::MemoryHeapFlagBits::eDeviceLocal)
 			video_memory = std::max<uint64_t>(video_memory, physical_device_memory_properties.memoryHeaps[i].size);
 	reduce_texture_levels = video_memory - std::min(video_memory, simulation_ballast_bytes) <= (uint64_t {12} << 30u);
+	// (vram-total) KYTY_VRAM_TOTAL_MIB: la tarjeta entera (el juego y los demas programas) no pasa de ahi; sin la variable,
+	// la tarjeta menos max(1 GiB, 1/8) (16 GB -> 14 GB, 8 GB -> 7 GB); =0 apagado (como antes). El lanzador pone el suyo
+	// (4K 13 GB, 1440p 12 GB, 1080p 9,5 GB; 8 GB 7 GB). El contador de la tarjeta entera, en su hilo (no con la simulacion de
+	// VRAM: ahi la tarjeta simulada es solo del juego).
+	{
+		g_card_bytes = g_simulated_vram != 0 ? g_simulated_vram : video_memory - std::min(video_memory, simulation_ballast_bytes);
+		const char*    text   = std::getenv("KYTY_VRAM_TOTAL_MIB");
+		const uint64_t cap_mb = text == nullptr || *text == '\0' ? VramTotal::DefaultTotalCapMb(g_card_bytes >> 20u)
+		                                                         : std::strtoull(text, nullptr, 10);
+		g_total_cap_bytes = cap_mb << 20u;
+		if (g_total_cap_bytes != 0 && g_simulated_vram == 0) LocalPlatform::StartCardMemorySampler();
+		std::printf("[vram-total] KYTY_VRAM_TOTAL_MIB=%" PRIu64 "%s: %s (tarjeta %" PRIu64 " MiB)\n", cap_mb,
+		            text == nullptr || *text == '\0' ? " (por defecto)" : "",
+		            g_total_cap_bytes != 0 ? "la tarjeta entera (juego + Windows + otros programas) no pasa de ahi: si los demas "
+		                                     "suben, el juego baja lo lejano y el pool de imagenes muertas, nunca lo cercano"
+		                                   : "apagado (como antes)",
+		            g_card_bytes >> 20u);
+	}
 	// (ramsim) KYTY_SIMULATE_RAM_MB (lanzador: RAM simulada 8/16): el lastre del PC simulado, aqui como en el port viejo
 	// (RamGuard::Start en vma.cpp), en segundo plano. Sin la variable: nada.
 	LocalPlatform::HoldRamBallast();
@@ -200,6 +223,10 @@ bool GraphicContext::CreateAllocator() {
 }
 
 static void DestroyImagePool(VmaAllocator allocator);
+static uint64_t PoolNowMs() {
+	return static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
 
 void GraphicContext::DestroyAllocator() {
 	if (allocator == nullptr) {
@@ -385,6 +412,7 @@ struct PooledImage {
 	VkImage                  image      = VK_NULL_HANDLE;
 	VmaAllocation            allocation = nullptr;
 	uint64_t                 bytes      = 0;
+	uint64_t                 pooled_ms  = 0; // (vram-total) cuando entro en el pool
 };
 std::mutex               g_image_pool_mutex;
 std::vector<PooledImage> g_image_pool;
@@ -423,6 +451,55 @@ static void DestroyImagePool(VmaAllocator allocator) {
 
 void GraphicContext::TrimImagePool() {
 	if (allocator != nullptr) DestroyImagePool(allocator);
+}
+
+uint64_t GraphicContext::TrimIdleImagePool(uint64_t bytes, uint64_t idle_ms, uint32_t max_images) {
+	if (allocator == nullptr || bytes == 0 || max_images == 0) return 0;
+	std::scoped_lock lock(g_image_pool_mutex);
+	const uint64_t   now   = PoolNowMs();
+	uint64_t         freed = 0;
+	size_t           end   = 0; // (el pool va del mas viejo al mas nuevo: se quitan los primeros)
+	while (end < g_image_pool.size() && end < max_images && freed < bytes && now >= g_image_pool[end].pooled_ms + idle_ms) {
+		vmaDestroyImage(allocator, g_image_pool[end].image, g_image_pool[end].allocation);
+		freed += g_image_pool[end].bytes;
+		end++;
+	}
+	g_image_pool.erase(g_image_pool.begin(), g_image_pool.begin() + static_cast<std::ptrdiff_t>(end));
+	g_image_pool_bytes -= std::min(g_image_pool_bytes, freed);
+	return freed;
+}
+
+uint64_t GraphicContext::ImagePoolBytes() {
+	std::scoped_lock lock(g_image_pool_mutex);
+	return g_image_pool_bytes;
+}
+
+uint64_t GraphicContext::TotalCapBytes() {
+	return g_total_cap_bytes;
+}
+
+uint64_t GraphicContext::GetTotalCapLimit(uint64_t* others_out) const {
+	if (others_out != nullptr) *others_out = 0;
+	if (g_total_cap_bytes == 0 || allocator == nullptr) return 0;
+	uint64_t others_mb = 0; // (simulacion: la tarjeta simulada es solo del juego)
+	if (g_simulated_vram == 0) {
+		const auto card = LocalPlatform::LastCardMemory();
+		if (card.age_ms <= 3000 && card.budget != 0) {
+			others_mb = VramTotal::Others(card.card_used >> 20u, card.ours >> 20u, g_card_bytes >> 20u, card.budget >> 20u);
+		} else if (CanReportMemoryUsage()) {
+			// (Sin el hilo o sin DXGI: el presupuesto de Vulkan del mayor heap de video.)
+			VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
+			vmaGetHeapBudgets(allocator, budgets);
+			const auto& heaps = physical_device_memory_properties.memoryHeaps;
+			uint32_t    video = UINT32_MAX;
+			for (uint32_t heap = 0; heap < physical_device_memory_properties.memoryHeapCount; heap++)
+				if ((heaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) && (video == UINT32_MAX || heaps[heap].size > heaps[video].size))
+					video = heap;
+			if (video != UINT32_MAX) others_mb = VramTotal::Others(0, 0, g_card_bytes >> 20u, budgets[video].budget >> 20u);
+		}
+	}
+	if (others_out != nullptr) *others_out = others_mb << 20u;
+	return VramTotal::ProcessLimit(g_total_cap_bytes >> 20u, others_mb) << 20u;
 }
 
 // Out of video memory: the first few times say so in the log, with the heaps' budgets.
@@ -665,7 +742,7 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 		VmaAllocationInfo allocation_info {};
 		vmaGetAllocationInfo(allocator, image.allocation, &allocation_info);
 		std::scoped_lock lock(g_image_pool_mutex);
-		g_image_pool.push_back({ImagePoolKey(image), image.image, image.allocation, allocation_info.size});
+		g_image_pool.push_back({ImagePoolKey(image), image.image, image.allocation, allocation_info.size, PoolNowMs()});
 		g_image_pool_bytes += allocation_info.size;
 		while (g_image_pool_bytes > g_image_pool_limit && !g_image_pool.empty()) {
 			auto& oldest = g_image_pool.front();

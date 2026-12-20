@@ -28,6 +28,7 @@
 #include "live-counters.h"
 #include "local-platform.h"
 #include "local/vram-prop.h" // (vram-prop: KYTY_VRAM_PROPORCIONAL)
+#include "local/vram-total.h" // (vram-total: KYTY_VRAM_TOTAL_MIB)
 #include "native-resource-state.h"
 #include "scene-tags.h"
 #include "weave.h"
@@ -481,7 +482,10 @@ uint64_t KytyGcLiveBudgetValue(const GraphicContext& graphics) {
 		return env != nullptr ? std::strtoull(env, nullptr, 10) << 20 : 0ull;
 	}();
 	const uint64_t budget     = graphics.GetTotalMemoryBudget();
-	const uint64_t now_budget = cap != 0 ? std::min(budget, cap) : budget;
+	uint64_t       now_budget = cap != 0 ? std::min(budget, cap) : budget;
+	// (vram-total) Y el tope del juego para que la tarjeta entera no pase de KYTY_VRAM_TOTAL_MIB (el total menos lo que
+	// usan los demas programas ahora). Como el resto, el menor de los ultimos 30 s: baja al momento, sube despacio.
+	if (const uint64_t total = graphics.GetTotalCapLimit(); total != 0) now_budget = std::min(now_budget, total);
 	static std::mutex                        mutex;
 	static std::array<uint64_t, 15>          samples {};
 	static size_t                            next = 0;
@@ -6715,6 +6719,18 @@ void TextureCache::RunGarbageCollector() {
 	                                 : std::min(stale_tick, tick - std::min(tick, MinIdleTicks));
 	// Less the room game buffers in use that got system memory need back (BufferCache::MoveSpilledBufferBack).
 	const uint64_t collect_above = m_trigger_gc_memory - std::min(m_trigger_gc_memory, m_buffer_cache.SpilledRoom());
+	// (vram-total) Pasado el tope del juego (con el total de la tarjeta encendido), primero la memoria muerta: imagenes del
+	// pool de reutilizacion que llevan 2 s o mas sin volver a usarse (las de cada fotograma vuelven antes). No se ve nada.
+	// Sin tirones: como mucho 64 MiB y 16 imagenes por fotograma (a 60 fps, ~3,8 GB/s: de sobra).
+	if (m_total_used_memory >= collect_above && m_graphics.GetTotalCapLimit() != 0) {
+		const uint64_t want  = std::min<uint64_t>(VramTotal::PoolTrimMb(m_total_used_memory >> 20u, collect_above >> 20u), 64) << 20u;
+		const uint64_t freed = m_graphics.TrimIdleImagePool(want, 2000, 16);
+		if (freed != 0) {
+			m_vram_total_pool_freed += freed;
+			m_total_used_memory -= std::min(m_total_used_memory, freed);
+		}
+	}
+	VramTotalLine(collect_above);
 	// (vram-prop) Proporcional: mas exceso sobre el tope, antes salen las lejanas y mas por fotograma; las cercanas
 	// (ultimos VramProp::NearTicks) nunca, tampoco con `failing`. Mundo-retiro y linea [vram-prop] en VramPropPass.
 	const bool     prop      = VramProp::Enabled();
@@ -6823,6 +6839,29 @@ void TextureCache::VramPropPass(uint64_t tick, uint64_t above) {
 		            static_cast<unsigned long long>(m_vram_prop.near_skipped));
 		std::fflush(stdout);
 	}
+}
+
+// (vram-total) Linea [vram-total] cada 10 s (con el total encendido): la tarjeta entera, los demas programas, el juego
+// y su tope, el presupuesto de Windows, la memoria del juego que esta en la del sistema (si sube, Windows esta sacando
+// memoria del juego de la tarjeta) y el pool de imagenes muertas. Hilo de la GPU, bajo m_lock.
+void TextureCache::VramTotalLine(uint64_t above) {
+	const auto now = std::chrono::steady_clock::now();
+	if (now - m_vram_total_logged < std::chrono::seconds(10)) return;
+	m_vram_total_logged = now;
+	uint64_t       others = 0;
+	const uint64_t limit  = m_graphics.GetTotalCapLimit(&others);
+	if (limit == 0) return;
+	const auto card   = LocalPlatform::LastCardMemory();
+	uint64_t   shared = 0;
+	(void)LocalPlatform::QuerySharedGpuMemory(&shared);
+	const auto mib = [](uint64_t bytes) { return static_cast<unsigned long long>(bytes >> 20u); };
+	std::printf("[vram-total] reparto: sistema (Windows y otros programas) %llu MiB + juego %llu MiB = %llu MiB de la tarjeta, tope total "
+	            "%llu MiB (%s) | tope del juego %llu MiB (recoge sobre %llu) | presupuesto de Windows %llu MiB | juego en memoria del "
+	            "sistema %llu MiB | pool de imagenes %llu MiB (liberadas por el tope %llu MiB)\n",
+	            mib(others), mib(m_total_used_memory), mib(others + m_total_used_memory), mib(GraphicContext::TotalCapBytes()),
+	            card.card_used != 0 ? "contador de Windows de la tarjeta entera" : "sin contador: tarjeta - presupuesto de Windows",
+	            mib(limit), mib(above), mib(card.budget), mib(shared), mib(GraphicContext::ImagePoolBytes()), mib(m_vram_total_pool_freed));
+	std::fflush(stdout);
 }
 
 void TextureCache::ProcessDownloadImages() {
