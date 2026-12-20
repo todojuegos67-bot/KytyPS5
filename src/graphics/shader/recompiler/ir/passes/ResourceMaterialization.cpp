@@ -393,11 +393,12 @@ private:
 	std::vector<uint32_t>        m_keys;
 };
 
-// KYTY_FMASK_INDIRECTO (default 1; 0: as before, every candidate an over-approximating enumeration reads is one).
+// KYTY_FMASK_INDIRECTO (default 0 since 21/12: its newly working dispatches compiled on the render thread in the
+// middle of play, a 2.4 s hitch; 1: the stale candidates left out).
 [[nodiscard]] bool StaleIndirectCandidatesOn() {
 	static const bool on = [] {
 		const char* value = std::getenv("KYTY_FMASK_INDIRECTO");
-		return value == nullptr || *value == '\0' || value[0] != '0';
+		return value != nullptr && value[0] == '1';
 	}();
 	return on;
 }
