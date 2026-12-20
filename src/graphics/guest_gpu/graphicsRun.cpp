@@ -16,6 +16,7 @@
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/guest_gpu/drawPrepScanner.h"
 #include "graphics/guest_gpu/submitKick.h"
+#include "graphics/guest_gpu/srtIdleWork.h"
 #include "graphics/host_gpu/renderer/drawPrep.h"
 #include "graphics/host_gpu/renderer/occlusionQueries.h"
 #include "graphics/host_gpu/renderer/queueShare.h"
@@ -1552,6 +1553,7 @@ struct SrtDeferStats {
 	std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
 };
 static thread_local SrtDeferStats g_srt_defer_stats;
+static thread_local SrtHueco::Stats g_srt_hueco_stats; // KYTY_SRT_HUECO
 // v445v (KYTY_SRT_IDLE_STATS=1, diagnostics only): the GPU thread's waits for an SRT download when
 // no other guest queue has work ("Thread::WaitSrtDownload": 59 ms/s median in g450x, hidden in
 // [floor]'s proc). Per 2 ms wait slice: how many command buffers the host GPU still had to finish
@@ -1674,6 +1676,18 @@ static void ReportSrtDeferStats() {
 		             static_cast<double>(st.idle_legacy) / s,
 		             st.deferred != 0 ? static_cast<double>(st.idle_waits) / static_cast<double>(st.deferred) : 0.0,
 		             static_cast<double>(st.idle_us) / 1e6 / s);
+	}
+	// [srt-hueco] (solo con KYTY_SRT_HUECO): lo que el hilo GPU hizo dentro de las esperas de SRT.
+	if (SrtHueco::Mode() != 0 && g_gpu_state != nullptr) {
+		auto&        h = g_srt_hueco_stats;
+		const double s = std::chrono::duration<double>(now - st.last).count();
+		std::fprintf(stderr,
+		             "[srt-hueco] modo %d: esperas %.1f/s, operaciones diferidas hechas dentro %.1f/s (%.2f ms/s fuera del "
+		             "camino critico), esperas a un tick de operacion %.1f/s | antes de WaitEmpty %.1f/s (%.2f ms/s)\n",
+		             SrtHueco::Mode(), static_cast<double>(h.waits) / s, static_cast<double>(h.pops) / s,
+		             static_cast<double>(h.pop_ns) / 1e6 / s, static_cast<double>(h.op_waits) / s,
+		             static_cast<double>(h.empty_pops) / s, static_cast<double>(h.empty_pop_ns) / 1e6 / s);
+		h = {};
 	}
 	if (log) {
 		const double s = std::chrono::duration<double>(now - st.last).count();
@@ -2012,6 +2026,24 @@ void GuestGpu::ThreadRunRole(GuestGpu* gpu, uint32_t role) {
 				        .count());
 			}
 			while (!has_work() && !gpu->m_stopping) {
+				// KYTY_SRT_HUECO=2 (srtIdleWork.h): deferred operations already free run before
+				// sleeping, not at the next draw or dispatch; then look for work again. Only right
+				// after processing (m_processing still set, no WaitForIdle let go since): a waiter
+				// released by an earlier pass of this loop may be using what the operations touch.
+				if (SrtHueco::Mode() == 2 && gpu->m_processing[role]) {
+					gpu->m_queue_mutex.Unlock();
+					const bool ran = SrtHueco::RunFreeOperations(
+					    gpu->m_renderer.GetCommandScheduler(),
+					    [gpu](auto&& work) {
+						    RendererScope work_scope(gpu->m_renderer);
+						    work();
+					    },
+					    g_srt_hueco_stats);
+					gpu->m_queue_mutex.Lock();
+					if (ran) {
+						continue;
+					}
+				}
 				gpu->m_processing[role] = false;
 				gpu->m_idle.Signal();
 				Timeline::Mark("gpu-idle");
@@ -2130,7 +2162,18 @@ void GuestGpu::ThreadRunRole(GuestGpu* gpu, uint32_t role) {
 						                                                         : "SrtWait:copia-adelantada(cmdbuf anterior)")
 						                                            : (open_kind ? "SrtWait:descarga-normal(ultimo cmdbuf)"
 						                                                         : "SrtWait:descarga-normal(cmdbuf anterior)"));
-						const bool idle_landed      = scheduler.WaitFor(pending_tick, 2'000'000);
+						// KYTY_SRT_HUECO (srtIdleWork.h): the wait runs the deferred operations the GPU
+						// finishes meanwhile instead of leaving them to the next draw or dispatch.
+						const bool idle_landed =
+						    SrtHueco::Mode() != 0
+						        ? SrtHueco::WaitDoingOperations(
+						              scheduler,
+						              [gpu](auto&& work) {
+							              RendererScope work_scope(gpu->m_renderer);
+							              work();
+						              },
+						              pending_tick, 2'000'000, g_srt_hueco_stats)
+						        : scheduler.WaitFor(pending_tick, 2'000'000);
 							(idle_landed ? g_srt_defer_stats.idle_landed : g_srt_defer_stats.idle_timeout)++;
 						if (SrtIdleStats()) {
 							SrtIdleNote(idle_behind, idle_flushed,

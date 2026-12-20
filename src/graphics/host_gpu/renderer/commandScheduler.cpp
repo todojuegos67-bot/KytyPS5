@@ -796,6 +796,11 @@ void CommandScheduler::Wait(uint64_t tick) {
 	}
 }
 
+uint64_t CommandScheduler::OldestPendingTick() {
+	std::lock_guard lock(m_operation_mutex);
+	return m_pending_operations.empty() ? 0 : m_pending_operations.front().tick;
+}
+
 void CommandScheduler::PopPendingOperations() {
 	const CpuCost::Phase cpu_phase_("PopPendingOperations");
 	// Read the GPU's progress (a driver call, ~1 us, once per draw and dispatch before) only when

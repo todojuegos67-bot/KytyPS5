@@ -80,6 +80,8 @@ public:
 	void                      Shutdown();
 	void                      Wait(uint64_t tick);
 	void                      PopPendingOperations();
+	// KYTY_SRT_HUECO (srtIdleWork.h): the tick of the oldest deferred operation, 0 if none.
+	[[nodiscard]] uint64_t    OldestPendingTick();
 	void                      DrainPriorityOperations();
 	void                      WaitPriorityOperations(uint64_t tick);
 	void                      DeferOperation(Common::UniqueFunction<void>&& operation);
