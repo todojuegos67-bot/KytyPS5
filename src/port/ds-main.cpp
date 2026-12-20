@@ -2500,7 +2500,11 @@ int main(int argc, char* argv[]) {
 		for (const char* name: kForkReads) {
 			const char* value = std::getenv(name);
 			if (value == nullptr) continue;
-			line += std::string(" ") + name + "=" + value;
+			// (20/12) Contraseñas y claves nunca en el log (la gente comparte sus logs).
+			const std::string n(name);
+			const bool secret = n.find("PASSWORD") != std::string::npos || n.find("PASS") != std::string::npos || n.find("TOKEN") != std::string::npos ||
+			                    n.find("SECRET") != std::string::npos || n.find("CLAVE") != std::string::npos;
+			line += std::string(" ") + name + "=" + (secret && *value != '\0' ? "***" : value);
 			++count;
 		}
 		std::printf("[kyty-env] %zu que lee el fork:%s\n", count, line.c_str());
