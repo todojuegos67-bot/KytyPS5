@@ -198,6 +198,7 @@ void CommandProcessor::WeaveRead() {
 	uint64_t   want_sequence = 0;
 	uint32_t   want_offset = 0, stopped_at = 0;
 	const auto lose = [&](uint64_t sequence, uint32_t offset) {
+		if (Weave::CensusOn()) Weave::g_census.reader_lost.fetch_add(1, std::memory_order_relaxed);
 		in_step       = false;
 		want_sequence = sequence;
 		want_offset   = offset;
@@ -313,14 +314,24 @@ bool CommandProcessor::WeaveReadFrom(uint64_t sequence, const uint32_t* guest,
 		parcel->dropped.store(false, std::memory_order_relaxed);
 		return true;
 	};
-	// (A parcel of fewer than Weave::ShortestParcel draws is left to the GPU thread, its slot the next one's.)
-	const auto close = [&] {
+	// (A parcel of fewer than Weave::ShortestParcel draws is left to the GPU thread, its slot the next one's. `cause`:
+	// what closed it, for KYTY_WEAVE_INFORME's counts only: the packet's opcode, Weave::CloseFull or Weave::CloseEnd.)
+	const bool census = Weave::CensusOn();
+	const auto close  = [&](uint32_t cause) {
 		if (parcel == nullptr) return;
-		auto& cut = *std::exchange(parcel, nullptr);
-		if (cut.draws < Weave::ShortestParcel)
+		auto&          cut   = *std::exchange(parcel, nullptr);
+		const uint32_t draws = cut.draws;
+		const bool     short_parcel = draws < Weave::ShortestParcel;
+		if (short_parcel)
 			Weave::AbandonParcel(cut);
 		else
 			Weave::PublishParcel(cut);
+		if (census) {
+			auto& c = Weave::g_census;
+			const auto at = std::min(cause, Weave::CloseCauses - 1);
+			(short_parcel ? c.short_parcels : c.published)[at].fetch_add(1, std::memory_order_relaxed);
+			(short_parcel ? c.short_draws : c.published_draws)[at].fetch_add(draws, std::memory_order_relaxed);
+		}
 	};
 	const auto run = [&](uint32_t at, uint32_t header, uint32_t length) {
 		return g_cp_op_func[(header >> 8u) & 0xffu](*this, header & ~1u, base + at + 1, total - at, total) + 1 ==
@@ -354,7 +365,7 @@ bool CommandProcessor::WeaveReadFrom(uint64_t sequence, const uint32_t* guest,
 			const bool indirect  = header == 0xc0032500u;
 			const bool continues = indirect && row != 0 && row < NativeDrawArgs::MaxDraws && at == row_next &&
 			                       packet[2] == row_words[0] && packet[3] == row_words[1] && packet[4] == row_words[2];
-			if (parcel != nullptr && !continues && parcel->calls >= max_calls) close();
+			if (parcel != nullptr && !continues && parcel->calls >= max_calls) close(Weave::CloseFull);
 			if (parcel == nullptr && !open(at)) {
 				stop = true;
 				break;
@@ -399,7 +410,7 @@ bool CommandProcessor::WeaveReadFrom(uint64_t sequence, const uint32_t* guest,
 			continue;
 		}
 		// An ender: the parcel ends before it, and only the GPU thread runs it.
-		close();
+		close(opcode);
 		switch (opcode) {
 			case Pm4::IT_REWIND:
 			case Pm4::IT_COND_EXEC:
@@ -455,7 +466,7 @@ bool CommandProcessor::WeaveReadFrom(uint64_t sequence, const uint32_t* guest,
 		if (stop) break;
 		at += length;
 	}
-	close();
+	close(Weave::CloseEnd);
 	stopped_at = at;
 	return !stop;
 }

@@ -84,6 +84,8 @@ std::atomic<int64_t>* g_turn_cuts  = nullptr;
 std::atomic<int64_t>* g_turn_lists = nullptr;
 std::atomic<int64_t>* g_contract   = nullptr;
 thread_local Thread t_thread = Thread::None;
+Census              g_census;
+bool                g_census_on = false; // (KYTY_WEAVE_INFORME, leido en Start antes de los hilos del weave)
 
 namespace {
 
@@ -408,7 +410,15 @@ void WorkerMain(Runtime& r, uint32_t worker) {
 		// Made while the spin gate is shut too: the gate stops the spinning (WaitPublished blocks), and a parcel left
 		// would be the GPU thread's to make, on the frame's path. Counted, so a window shows the gate shut.
 		if (!SpinGate::Open(false)) LiveCounters::Add(LiveCounters::WeaveParcelsGateSkipped);
+		// (KYTY_WEAVE_INFORME: su tiempo y si acabo o el hilo de GPU paso antes; solo cuenta.)
+		const int64_t made_from = g_census_on ? NowNs() : 0;
 		r.bodies.make(worker, parcel);
+		if (g_census_on) {
+			g_census.worker_ns.fetch_add(static_cast<uint64_t>(std::max<int64_t>(NowNs() - made_from, 0)),
+			                             std::memory_order_relaxed);
+			(parcel.dropped.load(std::memory_order_relaxed) ? g_census.worker_dropped : g_census.worker_done)
+			    .fetch_add(1, std::memory_order_relaxed);
+		}
 		parcel.state.store(Parcel::Done, std::memory_order_seq_cst);
 		if (r.passed[index].load(std::memory_order_seq_cst)) {
 			expected = Parcel::Done;
@@ -589,6 +599,11 @@ bool Start(const Bodies& bodies) {
 	g_turn_cuts  = &LiveSwitch::FindBase("weave_turn_cuts"); // (KYTY_WEAVE_TURN_CUTS: the same)
 	g_turn_lists = &LiveSwitch::FindBase("weave_turn_lists"); // (KYTY_WEAVE_TURN_LISTS: the same)
 	g_contract   = &LiveSwitch::FindBase("weave_contract");   // (KYTY_WEAVE_CONTRACT: the same)
+	// (KYTY_WEAVE_INFORME: 0 lo apaga; cualquier otro valor, o sin poner, lo deja encendido. Antes de los hilos.)
+	if (const char* informe = std::getenv("KYTY_WEAVE_INFORME"); informe != nullptr && *informe != '\0')
+		g_census_on = std::strtol(informe, nullptr, 10) != 0;
+	else
+		g_census_on = true;
 	auto* r    = new Runtime;
 	r->bodies  = bodies;
 	r->workers = g_workers;
@@ -704,14 +719,26 @@ void Hold::Open() noexcept {
 	// (Each worker either is inside a draw, which it ends without waiting for this thread, or sees the request
 	// before its next one and stays out: both sides store, then load the other's, seq_cst. Past the spins the wait
 	// sleeps on the worker's gate, SleepOnGate.)
+	// (KYTY_WEAVE_INFORME: el reloj solo se lee si algun worker estaba dentro de un draw, la espera de verdad.)
+	int64_t waited_from = 0;
 	for (uint32_t worker = 0; worker < MaxWorkers; ++worker) {
 		Stall stall("at a safepoint");
-		while (g_gates[worker].busy.load(std::memory_order_seq_cst) != 0)
+		while (g_gates[worker].busy.load(std::memory_order_seq_cst) != 0) {
+			if (g_census_on && waited_from == 0) waited_from = NowNs();
 			stall.Step([&] { SleepOnGate(worker); },
 			           [&](uint32_t waited_ms, const char* what) {
 				           std::printf("Weave: the GPU thread has waited %u ms %s (worker %u in a draw)\n", waited_ms,
 				                       what, worker + 1);
 			           });
+		}
+	}
+	if (waited_from != 0) {
+		const auto ns = static_cast<uint64_t>(std::max<int64_t>(NowNs() - waited_from, 0));
+		g_census.hold_wait_ns.fetch_add(ns, std::memory_order_relaxed);
+		g_census.hold_waits.fetch_add(1, std::memory_order_relaxed);
+		for (auto max = g_census.hold_max_ns.load(std::memory_order_relaxed);
+		     ns > max && !g_census.hold_max_ns.compare_exchange_weak(max, ns, std::memory_order_relaxed);) {
+		}
 	}
 	LiveCounters::Add(LiveCounters::WeaveSafepoints);
 }

@@ -103,6 +103,7 @@ reads them.
 | `KYTY_WEAVE` | 0 or 1, 1 (the Steam Deck build 0) | The weave on (1) where its start gates let it (section 6), or off |
 | `KYTY_WEAVE_WORKERS` | 0 (auto) or 1-8, 0 | The workers. Auto: the logical CPUs of the performance cores less 8, at most 8 (8 on 16 logical CPUs, 4 on 12). Auto under 2 stands the weave down; a number set here lifts that check. Where the core classes are not known every core counts |
 | `KYTY_WEAVE_CALLS` | 16-1024, 128 | The table calls in one parcel |
+| `KYTY_WEAVE_INFORME` | 0 or 1, 1 | The two `[weave]` lines every 5 s (section 8): counts only, nothing done differently; 0 counts nothing |
 | `KYTY_RENDER_CORE` | `<cpu>` (1-63), `auto`, `off` or 0 | The GPU thread's core kept for it alone (section 4). Unset: `auto` while the weave runs, else not kept (the Steam Deck build keeps its 2) |
 | `KYTY_RENDER_CPUS` | a CPU list | Upstream's, unchanged. When it is set, an unset `KYTY_RENDER_CORE` stays unset under the weave (the GPU thread was placed by hand) |
 | `KYTY_RECORDING_CPUS` | a CPU list | Upstream's, unchanged. With the core kept, it must leave that core out: a thread's own mask wins over the process's default CPU set |
@@ -261,6 +262,18 @@ Ids `Weave*` in `src/local/live-counters.h`; names as `measure` prints them:
 | `weave_holes_ring` | ... for its slab or a copy into it |
 | `weave_slab_refused` | parcels whose worker found no slab in its ring |
 | `weave_safepoints` | holds the GPU thread took while workers ran |
+
+**The `[weave]` lines** (`KYTY_WEAVE_INFORME`, on with the weave), every 5 s from the GPU thread at a queue-0
+submission, from the counts since the last ones:
+- `[weave] <s> s (<n> fotogramas): ...`: the table draws and the share the workers made (spliced); the GPU thread's draw
+  calls inside open parcels and outside any; the parcels published, opened and refused by reason, and passed unopened
+  (the GPU thread already past them, or from a reader it no longer trusts); strands spliced and cut, holes, slabs
+  refused; per frame, the GPU thread's time inside `WeaveAt` (TSC, timed at 1 call in 8), its spin waiting for a
+  worker at an open, and the safepoints (those that waited for a worker inside a draw, their time, the longest).
+- `[weave] lector <s> s: ...`: the draw packets the reader read: in published parcels (full at `KYTY_WEAVE_CALLS`, cut
+  by a packet, at the submission's end) and in parcels under 16 draws it leaves to the GPU thread; how often it lost
+  step; the packets that close parcels, as `NAME short draws/short parcels/published parcels`, the six that leave
+  most draws to the GPU thread; the holes by reason; the workers' parcels made, dropped half made, and their busy time.
 
 **The spin gate.** The reader and the workers spin for work only while the spin gate is open (`spin-gate.h`,
 `KYTY_SPIN_GATE`), and block otherwise. The gate stops only the spinning: a worker takes and makes its parcel while

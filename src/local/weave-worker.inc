@@ -863,6 +863,8 @@ void RenderExecutor::WeaveHole(Weave::Miss miss) {
 	++w.holes;
 	if (miss == Weave::Miss::Buffers) ++w.holes_buffers;
 	if (miss == Weave::Miss::Ring) ++w.holes_ring;
+	if (Weave::CensusOn()) // (KYTY_WEAVE_INFORME: por motivo)
+		Weave::g_census.holes[static_cast<size_t>(miss)].fetch_add(1, std::memory_order_relaxed);
 	w.hole    = true;
 	w.started = false;
 	WeaveBreak();

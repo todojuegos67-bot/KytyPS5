@@ -56,6 +56,34 @@ static std::atomic<int64_t>& WeaveDrawIndirectSwitch() {
 	    .count();
 }
 
+// KYTY_WEAVE_INFORME, lo que cuenta el hilo de GPU (solo el lo escribe y lo lee): las llamadas de draw que hizo el
+// mismo fuera de una parcela abierta (ninguna empezaba alli, o la rechazo), los draws empalmados (los de los workers,
+// como los cuenta TableDraws), y el tiempo dentro de WeaveAt medido en 1 de cada 8 llamadas (TSC; x8 al informar).
+struct WeaveGpuCensus {
+	uint64_t calls = 0, outside = 0, spliced_draws = 0, sampled_ticks = 0, sampled_calls = 0;
+	// (Parcelas que paso sin llegar a su primer draw: ya iba por detras de ellas, o eran de un lector sin confianza.)
+	uint64_t passed_behind = 0, passed_distrusted = 0;
+};
+WeaveGpuCensus g_weave_gpu_census;
+
+// El tiempo de una llamada de WeaveAt, en 1 de cada 8 con el informe encendido (dos lecturas del TSC).
+class WeaveCensusTimer {
+public:
+	WeaveCensusTimer() noexcept {
+		if (Weave::CensusOn() && (++g_weave_gpu_census.calls & 7u) == 0) m_from = __rdtsc();
+	}
+	~WeaveCensusTimer() {
+		if (m_from == 0) return;
+		g_weave_gpu_census.sampled_ticks += __rdtsc() - m_from;
+		++g_weave_gpu_census.sampled_calls;
+	}
+	WeaveCensusTimer(const WeaveCensusTimer&)            = delete;
+	WeaveCensusTimer& operator=(const WeaveCensusTimer&) = delete;
+
+private:
+	uint64_t m_from = 0;
+};
+
 // The reader's registers no longer trusted (a parcel's start registers not the GPU thread's, or a handler's draw in an
 // open parcel changed them): the parcels it cut before its next sync, from the same registers, are passed unused, and
 // it goes out of step.
@@ -82,6 +110,10 @@ void WeaveOutOfStep() {
 	for (const auto deadline = now + budget_ns;
 	     (state = parcel.state.load(std::memory_order_acquire)) == Weave::Parcel::Taken && WeaveNowNs() < deadline;)
 		_mm_pause();
+	// (KYTY_WEAVE_INFORME: lo que giro aqui.)
+	if (Weave::CensusOn())
+		Weave::g_census.open_wait_ns.fetch_add(static_cast<uint64_t>(std::max<int64_t>(WeaveNowNs() - now, 0)),
+		                                       std::memory_order_relaxed);
 	return state;
 }
 
@@ -365,6 +397,207 @@ uint32_t CommandProcessor::WeaveIndirectDraw(std::span<const uint32_t> packet) {
 	return 5;
 }
 
+namespace {
+
+// KYTY_WEAVE_INFORME: el nombre corto de un paquete que corta parcelas (o su opcode).
+[[nodiscard]] std::string WeaveCauseName(uint32_t cause) {
+	switch (cause) {
+		case Weave::CloseFull: return "llena";
+		case Weave::CloseEnd: return "fin-envio";
+		case Pm4::IT_NOP: return "NOP";
+		case Pm4::IT_DISPATCH_DIRECT: return "DISPATCH_DIRECT";
+		case Pm4::IT_DISPATCH_INDIRECT: return "DISPATCH_INDIRECT";
+		case Pm4::IT_DRAW_INDIRECT: return "DRAW_INDIRECT";
+		case Pm4::IT_DRAW_INDEX_AUTO: return "DRAW_INDEX_AUTO";
+		case Pm4::IT_WRITE_DATA: return "WRITE_DATA";
+		case Pm4::IT_WAIT_REG_MEM: return "WAIT_REG_MEM";
+		case Pm4::IT_INDIRECT_BUFFER: return "INDIRECT_BUFFER";
+		case Pm4::IT_COPY_DATA: return "COPY_DATA";
+		case Pm4::IT_PFP_SYNC_ME: return "PFP_SYNC_ME";
+		case Pm4::IT_EVENT_WRITE: return "EVENT_WRITE";
+		case Pm4::IT_EVENT_WRITE_EOP: return "EVENT_WRITE_EOP";
+		case Pm4::IT_EVENT_WRITE_EOS: return "EVENT_WRITE_EOS";
+		case Pm4::IT_RELEASE_MEM: return "RELEASE_MEM";
+		case Pm4::IT_DMA_DATA: return "DMA_DATA";
+		case Pm4::IT_ACQUIRE_MEM: return "ACQUIRE_MEM";
+		case Pm4::IT_SET_PREDICATION: return "SET_PREDICATION";
+		default: break;
+	}
+	char text[16];
+	std::snprintf(text, sizeof(text), "0x%02X", cause & 0xffu);
+	return text;
+}
+
+// KYTY_WEAVE_INFORME: el hilo de GPU, al empezar cada envio de la cola 0 mientras el weave corre: cada 5 s, dos lineas
+// [weave] con lo contado desde la anterior (solo lee contadores; no cambia nada de lo que se hace).
+void WeaveCensusReport() {
+	if (!Weave::CensusOn()) return;
+	using C = LiveCounters::Id;
+	static constexpr std::array ids {C::TableDraws,
+	                                 C::WeaveParcels,
+	                                 C::WeaveParcelsOpened,
+	                                 C::WeaveParcelsRefusedLate,
+	                                 C::WeaveParcelsRefusedRegisters,
+	                                 C::WeaveParcelsRefusedFreed,
+	                                 C::WeaveParcelsRefusedMapping,
+	                                 C::WeaveParcelsRefusedRing,
+	                                 C::WeaveParcelsRefusedShaders,
+	                                 C::WeaveParcelsRefusedImageStart,
+	                                 C::WeaveParcelsRefusedBda,
+	                                 C::WeaveParcelsRefusedCopies,
+	                                 C::WeaveParcelsRefusedCapture,
+	                                 C::WeaveStrandsSpliced,
+	                                 C::WeaveStrandsCut,
+	                                 C::WeaveDrawsSpliced,
+	                                 C::WeaveDrawsOwn,
+	                                 C::WeaveHoles,
+	                                 C::WeaveHolesBuffers,
+	                                 C::WeaveHolesRing,
+	                                 C::WeaveSlabRefused,
+	                                 C::WeaveSafepoints};
+	enum : size_t {
+		Draws, Parcels, Opened, Late, Registers, Freed, Mapping, Ring, Shaders, ImageStart, Bda, Copies, Capture,
+		StrandsSpliced, StrandsCut, PacketsSpliced, PacketsOwn, Holes, HolesBuffers, HolesRing, SlabRefused, Safepoints
+	};
+	static_assert(ids.size() == Safepoints + 1);
+	struct Mark {
+		std::chrono::steady_clock::time_point time {};
+		uint64_t                              tsc = 0, flips = 0;
+		std::array<uint64_t, ids.size()>      counts {};
+		WeaveGpuCensus                        gpu {};
+		uint64_t open_wait_ns = 0, hold_wait_ns = 0, hold_waits = 0, worker_done = 0, worker_dropped = 0, worker_ns = 0,
+		         reader_lost = 0;
+		std::array<uint64_t, Weave::CloseCauses> published {}, published_draws {}, short_parcels {}, short_draws {};
+		std::array<uint64_t, std::tuple_size_v<decltype(Weave::Census::holes)>> holes {};
+	};
+	static Mark last;
+	const auto  now = std::chrono::steady_clock::now();
+	if (last.time != std::chrono::steady_clock::time_point {} && now - last.time < std::chrono::seconds(5)) return;
+	auto& c = Weave::g_census;
+	Mark  mark;
+	mark.time  = now;
+	mark.tsc   = __rdtsc();
+	mark.flips = LiveControl::g_flips.load(std::memory_order_relaxed);
+	for (size_t i = 0; i < ids.size(); ++i)
+		mark.counts[i] = LiveCounters::Value(ids[i]);
+	mark.gpu            = g_weave_gpu_census;
+	mark.open_wait_ns   = c.open_wait_ns.load(std::memory_order_relaxed);
+	mark.hold_wait_ns   = c.hold_wait_ns.load(std::memory_order_relaxed);
+	mark.hold_waits     = c.hold_waits.load(std::memory_order_relaxed);
+	mark.worker_done    = c.worker_done.load(std::memory_order_relaxed);
+	mark.worker_dropped = c.worker_dropped.load(std::memory_order_relaxed);
+	mark.worker_ns      = c.worker_ns.load(std::memory_order_relaxed);
+	mark.reader_lost    = c.reader_lost.load(std::memory_order_relaxed);
+	for (uint32_t k = 0; k < Weave::CloseCauses; ++k) {
+		mark.published[k]       = c.published[k].load(std::memory_order_relaxed);
+		mark.published_draws[k] = c.published_draws[k].load(std::memory_order_relaxed);
+		mark.short_parcels[k]   = c.short_parcels[k].load(std::memory_order_relaxed);
+		mark.short_draws[k]     = c.short_draws[k].load(std::memory_order_relaxed);
+	}
+	for (size_t k = 0; k < mark.holes.size(); ++k)
+		mark.holes[k] = c.holes[k].load(std::memory_order_relaxed);
+	const uint64_t hold_max_ns = c.hold_max_ns.exchange(0, std::memory_order_relaxed);
+	if (last.time == std::chrono::steady_clock::time_point {}) {
+		last = mark; // (la primera vez solo toma la marca)
+		return;
+	}
+	const double seconds = std::chrono::duration<double>(now - last.time).count();
+	const auto   d       = [&](size_t i) { return static_cast<unsigned long long>(mark.counts[i] - last.counts[i]); };
+	const double frames  = static_cast<double>(std::max<uint64_t>(mark.flips - last.flips, 1));
+	const auto   pct     = [](double part, double whole) { return whole > 0.0 ? 100.0 * part / whole : 0.0; };
+	// (El TSC a ms con el reloj de este intervalo; el tiempo de WeaveAt se midio en 1 de cada 8 llamadas.)
+	const double tsc_per_ms   = static_cast<double>(mark.tsc - last.tsc) / std::max(seconds * 1000.0, 1e-9);
+	const auto   sampled      = mark.gpu.sampled_calls - last.gpu.sampled_calls;
+	const auto   calls        = mark.gpu.calls - last.gpu.calls;
+	const double weave_ms     = sampled == 0 || tsc_per_ms <= 0.0
+	                                ? 0.0
+	                                : static_cast<double>(mark.gpu.sampled_ticks - last.gpu.sampled_ticks) / tsc_per_ms *
+	                                      (static_cast<double>(calls) / static_cast<double>(sampled));
+	const auto   spliced      = mark.gpu.spliced_draws - last.gpu.spliced_draws;
+	const auto   parcels      = d(Parcels);
+	std::printf("[weave] %.1f s (%.0f fotogramas): draws de tabla %llu, empalmados de los workers %llu (%.1f %%) | "
+	            "llamadas del hilo GPU: en parcelas abiertas %llu, fuera de parcela %llu; paquetes empalmados %llu | "
+	            "parcelas: publicadas %llu, abiertas %llu (%.1f %%); rechazadas: tarde %llu, registros %llu, liberado %llu, "
+	            "mapeo %llu, anillo %llu, shaders %llu, imagen %llu, bda %llu, copias %llu, captura %llu; pasadas sin "
+	            "abrir: detras %llu, lector sin confianza %llu | strands empalmados %llu, cortados %llu; agujeros %llu "
+	            "(bufer %llu, anillo %llu); losa sin sitio %llu | por fotograma: weave en el hilo GPU %.2f ms, espera "
+	            "al abrir %.3f ms, safepoints %.1f (con espera %.1f, %.3f ms; la mas larga %.0f us)\n",
+	            seconds, frames, d(Draws), static_cast<unsigned long long>(spliced),
+	            pct(static_cast<double>(spliced), static_cast<double>(d(Draws))), d(PacketsOwn),
+	            static_cast<unsigned long long>(mark.gpu.outside - last.gpu.outside), d(PacketsSpliced), parcels,
+	            d(Opened), pct(static_cast<double>(d(Opened)), static_cast<double>(parcels)), d(Late), d(Registers),
+	            d(Freed), d(Mapping), d(Ring), d(Shaders), d(ImageStart), d(Bda), d(Copies), d(Capture),
+	            static_cast<unsigned long long>(mark.gpu.passed_behind - last.gpu.passed_behind),
+	            static_cast<unsigned long long>(mark.gpu.passed_distrusted - last.gpu.passed_distrusted),
+	            d(StrandsSpliced), d(StrandsCut), d(Holes), d(HolesBuffers), d(HolesRing), d(SlabRefused),
+	            weave_ms / frames, static_cast<double>(mark.open_wait_ns - last.open_wait_ns) / 1e6 / frames,
+	            static_cast<double>(d(Safepoints)) / frames,
+	            static_cast<double>(mark.hold_waits - last.hold_waits) / frames,
+	            static_cast<double>(mark.hold_wait_ns - last.hold_wait_ns) / 1e6 / frames,
+	            static_cast<double>(hold_max_ns) / 1e3);
+	// La segunda: el lector (que corta las parcelas) y los workers.
+	uint64_t full_draws = 0, end_draws = 0, ender_draws = 0, short_draws = 0, short_parcels = 0;
+	std::array<std::pair<uint64_t, uint32_t>, Weave::CloseCauses> by_cause {};
+	for (uint32_t k = 0; k < Weave::CloseCauses; ++k) {
+		const auto published = mark.published_draws[k] - last.published_draws[k];
+		const auto shorts    = mark.short_draws[k] - last.short_draws[k];
+		(k == Weave::CloseFull ? full_draws : k == Weave::CloseEnd ? end_draws : ender_draws) += published;
+		short_draws += shorts;
+		short_parcels += mark.short_parcels[k] - last.short_parcels[k];
+		// (Ordenados por los draws que deja al hilo de GPU en parcelas cortas, y despues por las parcelas que cierra.)
+		by_cause[k] = {shorts * 1000000ull + std::min<uint64_t>(mark.published[k] - last.published[k] +
+		                                                            mark.short_parcels[k] - last.short_parcels[k],
+		                                                        999999ull),
+		               k};
+	}
+	std::sort(by_cause.begin(), by_cause.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+	std::string causes;
+	for (size_t i = 0; i < 6 && by_cause[i].first != 0; ++i) {
+		const uint32_t k = by_cause[i].second;
+		char           item[96];
+		std::snprintf(item, sizeof(item), "%s%s %llu/%llu/%llu", causes.empty() ? "" : ", ", WeaveCauseName(k).c_str(),
+		              static_cast<unsigned long long>(mark.short_draws[k] - last.short_draws[k]),
+		              static_cast<unsigned long long>(mark.short_parcels[k] - last.short_parcels[k]),
+		              static_cast<unsigned long long>(mark.published[k] - last.published[k]));
+		causes += item;
+	}
+	// (Los agujeros por motivo, los que hubo.)
+	static constexpr const char* misses[] = {"paquete", "par", "shaders", "variante", "estado", "destinos",
+	                                         "tablas",  "set", "bufer",   "anillo",   "memoria", "otro"};
+	static_assert(std::size(misses) == std::tuple_size_v<decltype(Weave::Census::holes)>);
+	std::string holes;
+	for (size_t k = 0; k < mark.holes.size(); ++k)
+		if (const auto n = mark.holes[k] - last.holes[k]; n != 0) {
+			char item[48];
+			std::snprintf(item, sizeof(item), "%s%s %llu", holes.empty() ? "" : ", ", misses[k],
+			              static_cast<unsigned long long>(n));
+			holes += item;
+		}
+	const auto   workers     = std::max<uint32_t>(Weave::Workers(), 1u);
+	const double worker_ms   = static_cast<double>(mark.worker_ns - last.worker_ns) / 1e6;
+	const auto   all_read    = full_draws + end_draws + ender_draws + short_draws;
+	std::printf("[weave] lector %.1f s: draws leidos %llu: en parcelas publicadas %llu (llenas %llu, cortadas por un "
+	            "paquete %llu, al fin del envio %llu), en parcelas cortas (<%u draws) que hace el hilo GPU %llu (%.1f %%, "
+	            "%llu parcelas); perdio el paso %llu veces | quien corta (draws cortos/parcelas cortas/publicadas): %s | "
+	            "agujeros por motivo: %s | workers %u: hechas %llu, dejadas a medias %llu, ocupados %.0f ms (%.0f %% de "
+	            "%u x %.1f s)\n",
+	            seconds, static_cast<unsigned long long>(all_read),
+	            static_cast<unsigned long long>(full_draws + end_draws + ender_draws),
+	            static_cast<unsigned long long>(full_draws), static_cast<unsigned long long>(ender_draws),
+	            static_cast<unsigned long long>(end_draws), Weave::ShortestParcel,
+	            static_cast<unsigned long long>(short_draws),
+	            pct(static_cast<double>(short_draws), static_cast<double>(all_read)),
+	            static_cast<unsigned long long>(short_parcels),
+	            static_cast<unsigned long long>(mark.reader_lost - last.reader_lost), causes.empty() ? "-" : causes.c_str(),
+	            holes.empty() ? "-" : holes.c_str(), workers, static_cast<unsigned long long>(mark.worker_done - last.worker_done),
+	            static_cast<unsigned long long>(mark.worker_dropped - last.worker_dropped), worker_ms,
+	            pct(worker_ms, static_cast<double>(workers) * seconds * 1000.0), workers, seconds);
+	std::fflush(stdout);
+	last = mark;
+}
+
+} // namespace
+
 void CommandProcessor::WeaveSubmission(uint64_t sequence) {
 	// (Queue 0's other submissions, a flip preparation's: not the reader's, their draws made today's way.)
 	if (sequence == 0) {
@@ -393,6 +626,7 @@ void CommandProcessor::WeaveSubmission(uint64_t sequence) {
 		}
 		// (KYTY_WEAVE_TURN_CUTS bit 1: the draw packets reclaim only now and then; each submission reclaims.)
 		if ((Weave::TurnCuts() & 1u) != 0) g_weave->executor->WeaveReclaim();
+		WeaveCensusReport(); // (KYTY_WEAVE_INFORME: las lineas [weave], cada 5 s; un bool con 0)
 	}
 	g_weave_order.turns = this;
 }
@@ -422,6 +656,12 @@ bool CommandProcessor::WeaveAt(Pm4Execution& execution) {
 	}
 	// (No longer active, stopping: the packet is made today's way.)
 	if (!Weave::Active()) return false;
+	const WeaveCensusTimer timer; // (KYTY_WEAVE_INFORME: 1 de cada 8 llamadas medida; nada con 0)
+	// (KYTY_WEAVE_INFORME: una llamada de draw que hace el hilo de GPU fuera de una parcela abierta.)
+	const auto outside = [] {
+		if (Weave::CensusOn()) ++g_weave_gpu_census.outside;
+		return false;
+	};
 	const auto& cursor = execution.m_buffer_stack.back();
 	const auto* base   = cursor.Position();
 	const auto* packet = base + cursor.offset_dw;
@@ -436,7 +676,7 @@ bool CommandProcessor::WeaveAt(Pm4Execution& execution) {
 		}
 	}
 	const auto serial = WeaveFind(cursor);
-	if (serial < 0) return false;
+	if (serial < 0) return outside();
 	auto& parcel = Weave::ParcelAt(static_cast<uint64_t>(serial));
 	++order.cursor;
 	// (Not under a frame capture, a debug dump or the XPR capture, which see every draw on the normal path; not while
@@ -446,7 +686,7 @@ bool CommandProcessor::WeaveAt(Pm4Execution& execution) {
 	    ShouldSkipPredicatedPackets() || kyty_local_native_xpr_mode.load(std::memory_order_relaxed) == 0) {
 		LiveCounters::Add(LiveCounters::WeaveParcelsRefusedCapture);
 		Weave::PassParcel(parcel);
-		return false;
+		return outside();
 	}
 	auto state = parcel.state.load(std::memory_order_acquire);
 	if (state == Weave::Parcel::Taken) state = WeaveWait(parcel);
@@ -456,7 +696,7 @@ bool CommandProcessor::WeaveAt(Pm4Execution& execution) {
 		if (state == Weave::Parcel::Taken || state == Weave::Parcel::Cut)
 			LiveCounters::Add(LiveCounters::WeaveParcelsRefusedLate);
 		Weave::PassParcel(parcel);
-		return false;
+		return outside();
 	}
 	// (Its worker started from the reader's registers at its first draw: they must be the GPU thread's here. A
 	// difference sends the reader out of step, so the parcels after this one, cut from the same registers, are not each
@@ -465,7 +705,7 @@ bool CommandProcessor::WeaveAt(Pm4Execution& execution) {
 		LiveCounters::Add(LiveCounters::WeaveParcelsRefusedRegisters);
 		WeaveOutOfStep();
 		Weave::PassParcel(parcel);
-		return false;
+		return outside();
 	}
 	// (What the linear-copy records say of it: every copy it read through ran as recorded; the windows of the matched
 	// copies listed before it, which the write ring's test passes over.)
@@ -473,7 +713,7 @@ bool CommandProcessor::WeaveAt(Pm4Execution& execution) {
 	CheckBuffer();
 	if (!g_weave->executor->WeaveOpen(parcel, copies_matched, order.copies_passed)) {
 		Weave::PassParcel(parcel);
-		return false;
+		return outside();
 	}
 	order.open          = true;
 	order.open_serial   = static_cast<uint64_t>(serial);
@@ -505,6 +745,7 @@ int64_t CommandProcessor::WeaveFind(const Pm4Execution::BufferCursor& cursor) {
 		    parcel.sequence < g_weave_order.sequence ||
 		    (parcel.sequence == g_weave_order.sequence && (parcel.guest != base || parcel.first < packet));
 		if (!behind && !distrusted) break;
+		if (Weave::CensusOn()) ++(distrusted ? g_weave_gpu_census.passed_distrusted : g_weave_gpu_census.passed_behind);
 		Weave::PassParcel(parcel);
 	}
 	if (order.cursor < published) {
@@ -612,6 +853,7 @@ void CommandProcessor::WeaveSkip(Pm4Execution& execution, const Weave::Parcel& p
 	m_sh_ctx.SetStartInstanceUserSgpr(WeaveStartInstanceSgpr(last.opcode, packet));
 	DrawStateObserver::Invalidate();
 	LiveCounters::Add(LiveCounters::TableDraws, draws);
+	if (Weave::CensusOn()) g_weave_gpu_census.spliced_draws += draws; // (KYTY_WEAVE_INFORME)
 	m_draw_run_skip           = 0;
 	cursor.offset_dw          = static_cast<uint32_t>(until - cursor.Position());
 	execution.m_made_progress = true;
@@ -650,6 +892,7 @@ void CommandProcessor::WeavePassDraw(Pm4Execution& execution) {
 	m_draw_run_skip      = 0;
 	const uint32_t draws = header == 0xc0083800u ? packet[5] : 1u;
 	LiveCounters::Add(LiveCounters::TableDraws, draws);
+	if (Weave::CensusOn()) g_weave_gpu_census.spliced_draws += draws; // (KYTY_WEAVE_INFORME)
 	cursor.offset_dw += length;
 	execution.m_made_progress = true;
 	GetScheduler().CompleteDraws(draws);

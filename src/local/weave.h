@@ -20,6 +20,7 @@
 // is one relaxed load of a plain global.
 // The weave runs only while KYTY_SPECULATE is 0 (one parallel path at a time).
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <span>
@@ -312,5 +313,34 @@ struct CopyDone {
 	uint8_t  path = 0;
 };
 inline thread_local CopyDone t_copy_done;
+
+// --- El informe [weave] (KYTY_WEAVE_INFORME) ---
+
+// KYTY_WEAVE_INFORME (1 por defecto con el weave; 0 lo apaga): cuentas baratas para dos lineas [weave] cada 5 s, de
+// donde pierde el weave: que parte de los draws empalma, por que rechaza parcelas, que paquetes cortan las parcelas
+// (las cortas, de menos de ShortestParcel draws, las hace el hilo de GPU), cuanto espera el hilo de GPU (a un worker al
+// abrir y en los safepoints) y cuanto trabajan los workers. Solo cuenta, nunca cambia lo que se hace: con 0 cada sitio
+// lee un bool y no cuenta nada, y sin el weave nada de esto corre. Se lee una vez en Start.
+extern bool g_census_on;
+[[nodiscard]] inline bool CensusOn() noexcept {
+	return g_census_on;
+}
+// Por que el lector cerro una parcela: el paquete que la corto (su opcode, 0-255), CloseFull (llego a
+// KYTY_WEAVE_CALLS llamadas) o CloseEnd (fin del envio, o el lector paro o perdio el paso alli).
+inline constexpr uint32_t CloseFull = 256, CloseEnd = 257, CloseCauses = 258;
+struct Census {
+	// El lector (un solo escritor): parcelas publicadas y sus draws, por causa del cierre; draws de las cortas que deja al
+	// hilo de GPU, por causa; veces que perdio el paso.
+	std::array<std::atomic<uint64_t>, CloseCauses> published {}, published_draws {}, short_parcels {}, short_draws {};
+	std::atomic<uint64_t> reader_lost {0};
+	// El hilo de GPU: ns girando en la espera de un worker al abrir (WeaveWait, a lo sumo WaitBudgetUs cada vez) y ns
+	// durmiendo o girando en los safepoints con un worker dentro de un draw (Hold), cuantas y la mas larga.
+	std::atomic<uint64_t> open_wait_ns {0}, hold_wait_ns {0}, hold_waits {0}, hold_max_ns {0};
+	// Los workers: parcelas hechas hasta el final, dejadas a medias (el hilo de GPU paso antes), y ns trabajando.
+	std::atomic<uint64_t> worker_done {0}, worker_dropped {0}, worker_ns {0};
+	// Los agujeros (draws que un worker deja al hilo de GPU), por su motivo (Miss).
+	std::array<std::atomic<uint64_t>, static_cast<size_t>(Miss::Other) + 1> holes {};
+};
+extern Census g_census;
 
 } // namespace Weave
