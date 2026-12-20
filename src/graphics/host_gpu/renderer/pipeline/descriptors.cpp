@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "frame-gen.h"
+#include "parpadeos.h"
 #include "slow-log.h"
 
 #include "common/assert.h"
@@ -37,8 +38,10 @@
 #include <bit>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <fmt/format.h>
 #include <limits>
+#include <mutex>
 #include <span>
 #include <vector>
 
@@ -1252,6 +1255,58 @@ static vk::Sampler NativeSampler(RenderContext&                       context,
 	return context.GetSamplerCache().GetSampler(descriptor, material, lod_bias);
 }
 
+// (detector de KYTY_CUBE_SEAM_FIX) Un cubo leido con un sampler cuyo modo de borde en X/Y no es "ultimo texel" y sin
+// DISABLE_CUBE_WRAP: en la consola da igual (el cubo filtra entre caras), aqui el cubo es un array 2D y ese modo leeria
+// el borde contrario de la cara (repetir) o el color de borde: lineas finas en las costuras. Cuenta cada bind en la
+// linea [parpadeos] (cubo_sampler_repetir) y escribe una linea [cubo] por programa y sampler (las 32 primeras) con el
+// shader, el cubo y el modo, y si el arreglo de la traduccion esta puesto.
+[[gnu::noinline]] static void NoteCubeSamplers(const ShaderRecompiler::IR::CompiledShaderInfo& program,
+                                               const ShaderStageRuntime& runtime, const PreparedBindings& prepared) {
+	const auto& snapshot = runtime.resources;
+	for (const auto& pair: program.info.sampled_pairs) {
+		if (pair.image >= program.info.images.size() || pair.sampler >= snapshot.samplers.size() ||
+		    !program.info.images[pair.image].cube)
+			continue;
+		const auto r       = DecodeNativeDescriptor<ShaderSamplerResource>(snapshot.samplers[pair.sampler]);
+		const auto edge    = static_cast<uint8_t>(Prospero::SamplerClampMode::kClampLastTexel);
+		const bool risky   = !r.DisableCubeWrap() && (r.ClampX() != edge || r.ClampY() != edge);
+		if (!risky) continue;
+		Parpadeos::Nota(Parpadeos::CubeWrapBind);
+		static std::atomic<uint32_t> lines {0};
+		if (lines.load(std::memory_order_relaxed) >= 32) continue;
+		static std::mutex                                     mutex;
+		static std::vector<std::pair<uint64_t, uint32_t>> seen;
+		{
+			std::lock_guard lock(mutex);
+			const std::pair<uint64_t, uint32_t> key {program.shader_hash, pair.sampler};
+			if (std::find(seen.begin(), seen.end(), key) != seen.end()) continue;
+			seen.push_back(key);
+		}
+		if (lines.fetch_add(1, std::memory_order_relaxed) >= 32) continue;
+		uint32_t width = 0, height = 0, layers = 0, levels = 0;
+		if (pair.image < prepared.images.size()) {
+			const auto& binding = prepared.images[pair.image];
+			const auto& info    = binding.pending && binding.pending_desc ? binding.pending_desc->info : binding.desc.info;
+			width               = info.extent.width;
+			height              = info.extent.height;
+			layers              = info.resources.layers;
+			levels              = info.resources.levels;
+		}
+		static const bool fixed = [] {
+			const char* value = std::getenv("KYTY_CUBE_SEAM_FIX");
+			return value == nullptr || value[0] != '0';
+		}();
+		std::printf("[cubo] %s 0x%016llx: cubo %ux%u (%u caras, %u mips) con el sampler %u en clamp %u/%u (0 repetir, 6 borde; "
+		            "la consola lo ignora en un cubo): aqui es un array 2D y leeria el otro borde de la cara = linea en la "
+		            "costura; %s\n",
+		            program.stage == ShaderType::Compute ? "CS" : program.stage == ShaderType::Pixel ? "PS" : "VS",
+		            static_cast<unsigned long long>(program.shader_hash), width, height, layers, levels, pair.sampler,
+		            static_cast<unsigned>(r.ClampX()), static_cast<unsigned>(r.ClampY()),
+		            fixed ? "arreglado en el shader (KYTY_CUBE_SEAM_FIX)" : "SIN ARREGLO (KYTY_CUBE_SEAM_FIX=0)");
+		std::fflush(stdout);
+	}
+}
+
 static vk::DescriptorBufferInfo NativeUpload(RenderContext&            context,
                                              std::span<const uint32_t> data) {
 	EXIT_IF(data.empty());
@@ -1327,7 +1382,9 @@ void RenderExecutor::PrepareBindingsInto(const ShaderStageRuntime& runtime,
 	prepared.shader_data_buffer = vk::DescriptorBufferInfo {};
 	prepared.runtime = &runtime;
 	prepared.images.reserve(program.info.images.size());
+	bool has_cube = false; // (detector de KYTY_CUBE_SEAM_FIX: NoteCubeSamplers)
 	for (uint32_t i = 0; i < program.info.images.size(); i++) {
+		has_cube |= program.info.images[i].cube;
 		auto binding = ResolveTexture(program.info.images[i], snapshot.images[i]);
 		// (spec_worker_sets: a speculation's read-only set build marks nothing bound: the normal path's per-draw state.)
 		if (!TextureCache::ReadOnly()) BindImage(binding.image_id, binding.desc.type == TextureCache::BindingType::Storage);
@@ -1342,6 +1399,7 @@ void RenderExecutor::PrepareBindingsInto(const ShaderStageRuntime& runtime,
 		    lod_any && LodBiasForSampler(m_context.GetTextureCache(), program, prepared.images, i, snapshot.samplers[i]);
 		prepared.samplers.push_back(NativeSampler(m_context, program, i, snapshot.samplers[i], material, lod_bias));
 	}
+	if (has_cube) [[unlikely]] NoteCubeSamplers(program, runtime, prepared);
 	prepared.shader_data.reserve(program.bindings.ShaderDataDwords());
 	for (const auto reg: program.bindings.user_data_registers) {
 		prepared.shader_data.push_back(snapshot.user_data[reg - program.user_data_base]);

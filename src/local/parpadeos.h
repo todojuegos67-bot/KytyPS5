@@ -18,6 +18,8 @@ enum Id : uint32_t {
 	ShadowRefreshFix, // KYTY_SHADOW_REFRESH_FIX: capas sin cambios en memoria desde su ultima subida: se quedan las de la GPU
 	CubeShadowFix,    // KYTY_CUBE_SHADOW_FIX: gemela aparcada del pool de sombras reutilizada (sin imagen nueva)
 	AlphaToMaskFix,   // KYTY_ALPHA_TO_MASK_FIX: pixel shaders compilados con DB_ALPHA_TO_MASK emulado
+	CubeSeamFix,      // KYTY_CUBE_SEAM_FIX: lecturas de cubos traducidas con la coordenada sujeta dentro de la cara
+	CubeWrapBind,     // (detector) binds de un cubo con un sampler en repetir/borde: sin KYTY_CUBE_SEAM_FIX, lineas
 	Count
 };
 
@@ -43,11 +45,12 @@ inline void Linea(uint64_t tick) {
 	}
 	if (!changed) return;
 	std::printf("[parpadeos] actuaciones (total): shadow_fix=%llu pof_tras_alpha=%llu spot_fix6=%llu depth_array_guard=%llu "
-	            "shadow_refresh_fix=%llu cube_shadow_fix=%llu alpha_to_mask_fix=%llu\n",
+	            "shadow_refresh_fix=%llu cube_shadow_fix=%llu alpha_to_mask_fix=%llu cube_seam_fix=%llu cubo_sampler_repetir=%llu\n",
 	            static_cast<unsigned long long>(now[ShadowFix]), static_cast<unsigned long long>(now[PofTrasAlpha]),
 	            static_cast<unsigned long long>(now[SpotFix6]), static_cast<unsigned long long>(now[DepthArrayGuard]),
 	            static_cast<unsigned long long>(now[ShadowRefreshFix]), static_cast<unsigned long long>(now[CubeShadowFix]),
-	            static_cast<unsigned long long>(now[AlphaToMaskFix]));
+	            static_cast<unsigned long long>(now[AlphaToMaskFix]), static_cast<unsigned long long>(now[CubeSeamFix]),
+	            static_cast<unsigned long long>(now[CubeWrapBind]));
 	std::fflush(stdout);
 	for (uint32_t i = 0; i < Count; i++) last[i] = now[i];
 }

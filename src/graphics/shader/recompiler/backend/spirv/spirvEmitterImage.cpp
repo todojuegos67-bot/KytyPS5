@@ -2,8 +2,12 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h"
 #include "graphics/shader/recompiler/frontend/decode/ImageOps.h"
 
+#include "parpadeos.h"
+
 #include <algorithm>
+#include <atomic>
 #include <bit>
+#include <cstdio>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 namespace {
@@ -240,6 +244,91 @@ uint32_t CoordF32(ValueEmitContext& ctx, const IR::MemoryInfo& mem, const IR::In
 		    {OpCompositeConstruct, TypeF32Vector(ctx.state, 2), result, x, y});
 	}
 	return result;
+}
+
+// KYTY_CUBE_SEAM_FIX (encendido salvo 0): un cubo de la consola (T# de tipo kCube) se lee aqui como un array 2D de caras
+// (CubeAxis/CubeLayer: s,t de V_CUBESC/TC en [0,1] y la cara como capa). En la GPU de la PS5 un cubo no usa el modo de
+// borde del sampler (con DISABLE_CUBE_WRAP=0 filtra a traves de las caras); aqui el array 2D si lo usa, y los CS que leen el
+// cubo (iluminacion diferida y niebla, volcado de fork-weave.log) traen como sampler trilineal uno en repetir (clamp 0/0/0):
+// el filtro bilineal del medio texel junto al borde de una cara mezclaba el borde CONTRARIO de esa misma cara (con borde:
+// el color de borde). La linea [cubo] de descriptors.cpp (NoteCubeSamplers) dice en el log que sampler lee cada cubo. Demon's Souls:
+// los gobos de las luces puntuales (ETextureArrayCategory::LightGoboCube, el array de cubos 128x128x192 BC1 sRGB, 8 mips,
+// que el CS de la iluminacion diferida lee por luz; r_enableGobos en FUN_00a44dc0) -> una linea fina en las paredes a lo
+// largo de cada plano entre caras que pasa por la luz: la antorcha que lleva el jugador la mueve consigo. Arreglo: las
+// coordenadas de la cara se sujetan a [medio texel, 1 - medio texel] del nivel mas grueso que lee la muestra (ceil del
+// LOD), asi el filtro no sale nunca de la cara: el borde de la cara como el de la consola salvo el medio texel de la
+// costura (sin la mezcla entre caras), nunca el del otro lado. Solo cambian los shaders que leen cubos; apagado: el SPIR-V
+// de siempre (y la cache de traducciones lo lleva en su clave: PrefetchCacheKey).
+bool CubeSeamFixOn() {
+	static const bool on = Parpadeos::Encendido("KYTY_CUBE_SEAM_FIX");
+	return on;
+}
+
+// `coord` (vec3: s, t de la cara en [0,1], capa) sujeto dentro de la cara para una muestra cuyo nivel mas fino es
+// `level` (f32; 0 para el nivel 0): medio texel del nivel ceil(level) (el mas grueso de un filtrado entre mips), dentro de
+// [0, niveles-1]. Un descriptor nulo (tamano 0) cuenta como 1 texel (sin infinitos).
+uint32_t ClampCubeFace(EmitterState& state, uint32_t resource, uint32_t coord, uint32_t level) {
+	auto&      b     = state.builder;
+	const auto f32   = TypeF32(state);
+	const auto u32   = TypeU32(state);
+	b.RequireCapability(CapabilityImageQuery);
+	const auto image  = LoadSampledImageDescriptor(state, resource);
+	const auto levels = b.AllocateId();
+	b.AddFunction({OpImageQueryLevels, u32, levels, image});
+	// (El ultimo nivel; 0 con 0 niveles, un descriptor nulo: nunca un nivel fuera de la imagen en QuerySizeLod.)
+	const auto no_levels = b.AllocateId();
+	b.AddFunction({OpIEqual, TypeBool(state), no_levels, levels, ConstantU32(state, 0)});
+	const auto last_u = b.AllocateId();
+	b.AddFunction({OpSelect, u32, last_u, no_levels, ConstantU32(state, 0),
+	               Binary(state, OpISub, u32, levels, ConstantU32(state, 1))});
+	const auto last_f = b.AllocateId();
+	b.AddFunction({OpConvertUToF, f32, last_f, last_u});
+	const auto ceil = b.AllocateId();
+	b.AddFunction({OpExtInst, f32, ceil, GlslStd450(state), GlslCeil, level});
+	const auto hi_f = b.AllocateId();
+	b.AddFunction({OpExtInst, f32, hi_f, GlslStd450(state), GlslNClamp, ceil, ConstantF32Value(state, 0.0f), last_f});
+	const auto hi_u = b.AllocateId();
+	b.AddFunction({OpConvertFToU, u32, hi_u, hi_f});
+	const auto size = b.AllocateId();
+	b.AddFunction({OpImageQuerySizeLod, ImageViewSizeType(state, ImageDimension::Dim2DArray), size, image, hi_u});
+	uint32_t out[3] {};
+	for (uint32_t axis = 0; axis < 2u; ++axis) {
+		const auto extent_u = b.AllocateId();
+		b.AddFunction({OpCompositeExtract, u32, extent_u, size, axis});
+		const auto extent_f = b.AllocateId();
+		b.AddFunction({OpConvertUToF, f32, extent_f, extent_u});
+		const auto extent = b.AllocateId();
+		b.AddFunction({OpExtInst, f32, extent, GlslStd450(state), GlslFMax, extent_f, ConstantF32Value(state, 1.0f)});
+		const auto half_texel = Binary(state, OpFDiv, f32, ConstantF32Value(state, 0.5f), extent);
+		const auto upper      = Binary(state, OpFSub, f32, ConstantF32Value(state, 1.0f), half_texel);
+		const auto value      = b.AllocateId();
+		b.AddFunction({OpCompositeExtract, f32, value, coord, axis});
+		out[axis] = b.AllocateId();
+		b.AddFunction({OpExtInst, f32, out[axis], GlslStd450(state), GlslNClamp, value, half_texel, upper});
+	}
+	out[2] = b.AllocateId();
+	b.AddFunction({OpCompositeExtract, f32, out[2], coord, 2});
+	const auto result = b.AllocateId();
+	b.AddFunction({OpCompositeConstruct, TypeF32Vector(state, 3), result, out[0], out[1], out[2]});
+	return result;
+}
+
+// Una linea por programa que lee cubos (las 64 primeras): que shader es y que se le hizo (el detector de este caso).
+void NoteCubeSeamFix(const EmitterState& state, uint32_t resource, const char* kind) {
+	Parpadeos::Nota(Parpadeos::CubeSeamFix);
+	static std::atomic<uint32_t> lines {0};
+	static std::atomic<uint64_t> last_hash {0};
+	const uint64_t hash = state.program.shader_hash;
+	if (last_hash.exchange(hash, std::memory_order_relaxed) == hash) return;
+	if (lines.fetch_add(1, std::memory_order_relaxed) >= 64) return;
+	const char* stage = state.program.stage == ShaderType::Compute ? "CS"
+	                    : state.program.stage == ShaderType::Pixel ? "PS"
+	                                                               : "VS";
+	std::printf("[cubo] %s 0x%016llx: lee el cubo del recurso %u (%s) como array 2D de caras: coordenadas sujetas dentro de "
+	            "la cara (KYTY_CUBE_SEAM_FIX; sin el, el sampler en repetir/borde de la consola pinta lineas en las costuras "
+	            "entre caras)\n",
+	            stage, static_cast<unsigned long long>(hash), resource, kind);
+	std::fflush(stdout);
 }
 
 uint32_t CoordU32(ValueEmitContext& ctx, const IR::MemoryInfo& mem, const IR::Inst& address,
@@ -793,8 +882,38 @@ bool EmitValueImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 			ctx.Fail(inst, "uses depth comparison with a packed integer image");
 			return true;
 		}
-		const auto coord =
+		auto coord =
 		    CoordF32(ctx, mem, *address, layout.coord, dimension_info.coordinate_components);
+		// (KYTY_CUBE_SEAM_FIX) Un cubo directo (no una tabla indirecta de imagenes): el nivel mas fino que lee la muestra -
+		// su LOD explicito, 0 (nivel cero, gather sin LOD, derivadas, comparacion de profundidad -mapas de un nivel- o un
+		// shader que no es de pixeles, que aqui siempre lee con LOD explicito), o en un PS con LOD implicito el que da
+		// ImageQueryLod (mas su sesgo).
+		if (image.cube && dimension == ImageDimension::Dim2DArray && image.indirect_root != mem.resource &&
+		    CubeSeamFixOn()) {
+			uint32_t level = ZeroF32(state);
+			const bool lod_operand = HasFlag(mem, Decoder::ImageSampleFlagLod) && layout.lod != NoImageComponent;
+			const bool implicit    = op == IR::ValueOpcode::ImageSampleRaw && state.stage == ShaderType::Pixel && !dref &&
+			                      !HasFlag(mem, Decoder::ImageSampleFlagDerivative) &&
+			                      !HasFlag(mem, Decoder::ImageSampleFlagLod) &&
+			                      !HasFlag(mem, Decoder::ImageSampleFlagLevelZero);
+			if (lod_operand && !HasFlag(mem, Decoder::ImageSampleFlagDerivative)) {
+				level = AddressF32(ctx, mem, *address, layout.lod);
+			} else if (implicit) {
+				state.builder.RequireCapability(CapabilityImageQuery);
+				const auto sampled = MakeSampledImage(state, mem.resource, mem.sampler);
+				const auto face_st = state.builder.AllocateId();
+				state.builder.AddFunction({OpVectorShuffle, TypeF32Vector(state, 2), face_st, coord, coord, 0, 1});
+				const auto query = state.builder.AllocateId();
+				state.builder.AddFunction({OpImageQueryLod, TypeF32Vector(state, 2), query, sampled, face_st});
+				level = state.builder.AllocateId();
+				state.builder.AddFunction({OpCompositeExtract, TypeF32(state), level, query, 0});
+				if (layout.bias != NoImageComponent) {
+					level = Binary(state, OpFAdd, TypeF32(state), level, AddressF32(ctx, mem, *address, layout.bias));
+				}
+			}
+			coord = ClampCubeFace(state, mem.resource, coord, level);
+			NoteCubeSeamFix(state, mem.resource, op == IR::ValueOpcode::ImageGatherRaw ? "gather" : dref ? "comparacion" : "muestra");
+		}
 		if (op == IR::ValueOpcode::ImageGatherRaw) {
 			if (dimension == ImageDimension::Dim1D) {
 				if (dref || !HasFlag(mem, Decoder::ImageSampleFlagLevelZero) ||
