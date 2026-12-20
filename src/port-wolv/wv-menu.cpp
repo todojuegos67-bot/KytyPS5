@@ -18,6 +18,8 @@
 #include "imgui_internal.h" // SetKeyOwner: a row keeps left / right while it has the focus
 #include "imgui_impl_sdl3.h"
 #include "imgui_impl_sdlrenderer3.h"
+#include "imgui_impl_sdlgpu3.h"
+#include "port-wolv/wv-gpu-fx.h"
 #include "stb_image.h" // the implementation is window.cpp's
 
 #include <SDL3/SDL.h>
@@ -1288,13 +1290,21 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 	// (lanzador-f2) It opens full screen (borderless, the desktop's mode); F2 (or F11 / Alt+Intro) switches to the window
 	// above (80 % of the desktop, centered) and back.
 	SDL_Window* window = SDL_CreateWindow(Style::kWindowTitle, win_w, win_h, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_FULLSCREEN);
-	SDL_Renderer* renderer = window != nullptr ? SDL_CreateRenderer(window, nullptr) : nullptr;
-	if (renderer == nullptr) {
-		if (window != nullptr) SDL_DestroyWindow(window);
-		SDL_Quit();
-		return true;
-	}
-	SDL_SetRenderVSync(renderer, 1);
+	if (!window) { SDL_Quit(); return true; }
+	Fx::GpuScene storm;
+	int bg_w = 0, bg_h = 0, channels = 0;
+	auto* pixels = stbi_load((rt.exe_dir + Style::kBackgroundImage).c_str(), &bg_w, &bg_h, &channels, 4);
+	auto* gpu = pixels ? SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, false, "vulkan") : nullptr;
+	const bool claimed = gpu && SDL_ClaimWindowForGPUDevice(gpu, window);
+	auto release_gpu = [&]() {
+		if (!gpu) return;
+		SDL_WaitForGPUIdle(gpu);
+		storm.Destroy();
+		if (claimed) SDL_ReleaseWindowFromGPUDevice(gpu, window);
+		SDL_DestroyGPUDevice(gpu);
+		gpu = nullptr;
+	};
+	if (!claimed || !storm.Init(gpu, window, pixels, bg_w, bg_h)) release_gpu();
 	SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
 	SDL_SetWindowMinimumSize(window, 960, 540);
 
@@ -1308,30 +1318,39 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 	Style::Apply(ImGui::GetStyle());
 	Ui::g_fonts = Ui::LoadFonts(io);
 	if (Ui::g_fonts.text != nullptr) io.FontDefault = Ui::g_fonts.text;
-	ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
-	ImGui_ImplSDLRenderer3_Init(renderer);
-
-	// The background image the player puts next to the exe (fondo-wolverine.jpg, with its own title on the left).
+	SDL_Renderer* renderer = nullptr;
 	SDL_Texture* bg = nullptr;
-	int          bg_w = 0, bg_h = 0;
-	Fx::Scene    fx; // (lanzador-fx) smoke, embers, dust and the image's own life (wv-fx.h)
-	bool         fx_init = false;
-	{
-		const std::string path = rt.exe_dir + Style::kBackgroundImage;
-		int               comp = 0;
-		if (stbi_uc* px = stbi_load(path.c_str(), &bg_w, &bg_h, &comp, 4)) {
-			bg = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC, bg_w, bg_h);
-			if (bg != nullptr) {
-				SDL_UpdateTexture(bg, nullptr, px, bg_w * 4);
-				SDL_SetTextureScaleMode(bg, SDL_SCALEMODE_LINEAR);
-				fx.Init(renderer, px, bg_w, bg_h);
-				fx_init = true;
-			}
-			stbi_image_free(px);
+	Fx::Scene fx;
+	if (gpu) {
+		ImGui_ImplSDLGPU3_InitInfo info{};
+		info.Device = gpu;
+		info.ColorTargetFormat = SDL_GetGPUSwapchainTextureFormat(gpu, window);
+		if (!ImGui_ImplSDL3_InitForSDLGPU(window)) release_gpu();
+		else if (!ImGui_ImplSDLGPU3_Init(&info)) {
+			ImGui_ImplSDL3_Shutdown();
+			release_gpu();
 		}
 	}
-
-	if (!fx_init) fx.Init(renderer, nullptr, 0, 0);
+	if (!gpu) {
+		renderer = SDL_CreateRenderer(window, nullptr);
+		if (!renderer) {
+			stbi_image_free(pixels);
+			ImGui::DestroyContext(ctx);
+			SDL_DestroyWindow(window);
+			SDL_Quit();
+			return true;
+		}
+		SDL_SetRenderVSync(renderer, 1);
+		ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
+		ImGui_ImplSDLRenderer3_Init(renderer);
+		if (pixels) bg = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC, bg_w, bg_h);
+		if (bg) {
+			SDL_UpdateTexture(bg, nullptr, pixels, bg_w * 4);
+			SDL_SetTextureScaleMode(bg, SDL_SCALEMODE_LINEAR);
+		}
+		fx.Init(renderer, pixels, bg_w, bg_h);
+	}
+	stbi_image_free(pixels);
 	// (lanzador-fx) the panels go on the side away from the subject (found in the image; by default the subject is on
 	// the right and the panels on the left)
 	// (lanzador-lado) posicion_menu: right by default (fondo-wolverine.jpg: the character in the middle, the title top
@@ -1369,6 +1388,7 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 			Ask(T("No se pudo guardar"), std::string(T("No se pudo escribir settings.ini (¿carpeta de solo lectura?):")) + "\n" + rt.ini_path, T("Aceptar"), "", {});
 		}
 	};
+	bool play_when_ready = false;
 	auto choose_folder = [&] {
 		if (!rt.pick_folder) return;
 		const std::string f = rt.pick_folder();
@@ -1379,8 +1399,15 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 			return;
 		}
 		LogAjuste("Ajustes > Carpeta del juego: " + (s.game.empty() ? std::string("(ninguna)") : s.game) + " -> " + f);
+		if (s.game == f) return;
+		if (ShaderPrep::State().running) {
+			Ask(T("Precompilando shaders"), T("Detén la precompilación antes de cambiar de carpeta."), T("Aceptar"), "", {});
+			return;
+		}
+		play_when_ready = false;
 		s.game = f;
 		save();
+		ShaderPrep::Init(rt.exe_dir, s.game);
 	};
 	LauncherActions la;
 	la.pick_folder = [&] {
@@ -1416,7 +1443,10 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 			return;
 		}
 		save();
-		ShaderPrep::RequestStop(); // it saves what it made and quits during the loading bar (waited for at the end)
+		if (ShaderPrep::State().running) {
+			play_when_ready = true;
+			return;
+		}
 		std::string err;
 		if (!ApplyGameCommandLine(s, &err)) {
 			LogAjuste("commandline.txt: NO se pudo escribir: " + err);
@@ -1428,6 +1458,7 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 	};
 
 	while (running) {
+		const auto frame_start = SDL_GetTicksNS();
 		SDL_Event e;
 		while (SDL_PollEvent(&e)) {
 			ImGui_ImplSDL3_ProcessEvent(&e);
@@ -1457,7 +1488,8 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 		last             = now;
 
 		Ui::MergeCjk(io, &Ui::g_fonts); // the menu language may have just changed to ja / zh / ko
-		ImGui_ImplSDLRenderer3_NewFrame();
+		if (gpu) ImGui_ImplSDLGPU3_NewFrame();
+		else ImGui_ImplSDLRenderer3_NewFrame();
 		ImGui_ImplSDL3_NewFrame();
 		ImGui::NewFrame();
 
@@ -1500,7 +1532,7 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 		const float opt_pw  = std::min(std::max(size.x * 0.34f, U(600)), size.x * 0.42f);
 		const float main_cw = std::clamp(size.x * 0.22f, U(320), U(460)); // the main menu's column
 		const float opt_on  = Ui::Anim("##bgshift", screen == Screen::Options ? 1.0f : 0.0f, 3.2f);
-		if (bg != nullptr) {
+		if (gpu || bg != nullptr) {
 			// (lanzador-fondo) the image ALWAYS covers the whole screen ('cover': scale = max(W/iw, H/ih)), never a
 			// black border. The character with its claws spans ~8-56 % of the image width (fondo-wolverine.jpg); if
 			// the menu column / options panel would reach it, the image slides left (overscaled a little so it still
@@ -1532,8 +1564,18 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 			const float ox = cx + (ox0 - cx) * br, oy = cy + (oy0 - cy) * br;
 			const float w = bg_w * k0 * br, h = bg_h * k0 * br;
 			bgdl->AddRectFilled(ImVec2(0, 0), size, IM_COL32_BLACK); // never visible (the image covers it)
-			fx.DrawImage(bgdl, bg, ImVec2(ox, oy), ImVec2(ox + w, oy + h), Ui::g_time, Ui::g_unit, fx_level);
-			fx.DrawSmoke(bgdl, size, false, 1.0f);
+			if (gpu) {
+				const ImVec2 lo(ox, oy), hi(ox + w, oy + h);
+				storm.SetImageRect(lo, hi, size);
+				const float scale = std::min(1.0f, (fx_level == 1 ? 1280.f : 2560.f) / std::max(size.x, 1.f));
+				if (storm.Resize(int(size.x * scale), int(size.y * scale))) {
+					bgdl->AddImage((ImTextureID)(intptr_t)storm.Texture(), ImVec2(0,0), size);
+					if (fx_level) storm.DrawSurfaceDrops(bgdl, lo, hi, Ui::g_time, fx_level);
+				}
+			} else {
+				fx.DrawImage(bgdl, bg, ImVec2(ox, oy), ImVec2(ox + w, oy + h), Ui::g_time, Ui::g_unit, fx_level);
+				fx.DrawSmoke(bgdl, size, false, 1.0f);
+			}
 			// legibility: a soft gradient only under the column / panel (alpha 0 -> 0.55), the centre untouched
 			const float blk = margin_x(size) + main_cw + (opt_pw - main_cw) * e;
 			const float gw  = U(120);
@@ -1548,12 +1590,12 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 			fx.t = Ui::g_time; fx.unit = Ui::g_unit; fx.level = fx_level;
 			fx.DrawSmoke(bgdl, size, false, 1.0f);
 		}
-		if (fx_level == 0 && bg == nullptr) Style::Sparks(bgdl, ImVec2(0, 0), size, 1.0f, Ui::g_time, Ui::g_unit, 30, 55);
-		fx.DrawFront(bgdl, size, Ui::g_dt, screen == Screen::Loading ? 1.0f : 0.9f);
+		if (fx_level == 0 && !gpu && bg == nullptr) Style::Sparks(bgdl, ImVec2(0, 0), size, 1.0f, Ui::g_time, Ui::g_unit, 30, 55);
+		if (!gpu) fx.DrawFront(bgdl, size, Ui::g_dt, screen == Screen::Loading ? 1.0f : 0.9f);
 
 		// ---- title (only without the image: fondo-wolverine.jpg already has it)
 		const float margin = size.x * 0.035f;
-		if (bg == nullptr) {
+		if (!gpu && bg == nullptr) {
 			const float  fs = Px(78);
 			const float  ty = size.y * 0.10f;
 			const float  ta = EaseOut(Ui::g_time / 0.9f);
@@ -1584,7 +1626,16 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 			ImGui::Begin("##main", nullptr, panel);
 			float       hot_y = -1.0f;
 			const float st    = Ui::g_time - enter_t;
-			if (Ui::MenuButton(T("JUGAR"), ImVec2(col_x, col_y), ImVec2(col_w, btn_h * 1.15f), true, (st - 0.00f) / 0.45f, &hot_y)) try_play();
+			const auto prep = ShaderPrep::State();
+			if (play_when_ready && !prep.running && leave_t < 0.f) {
+				play_when_ready = false;
+				if (prep.ready) try_play();
+			}
+			const char* play_label = play_when_ready ? T("CANCELAR INICIO") : T("JUGAR");
+			if (Ui::MenuButton(play_label, ImVec2(col_x, col_y), ImVec2(col_w, btn_h * 1.15f), true, (st - 0.00f) / 0.45f, &hot_y)) {
+				if (play_when_ready) play_when_ready = false;
+				else if (leave_t < 0.f) try_play();
+			}
 			if (ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus();
 			if (Ui::MenuButton(T("OPCIONES"), ImVec2(col_x, col_y + btn_h * 1.15f + gap), ImVec2(col_w, btn_h), false, (st - 0.07f) / 0.45f, &hot_y))
 				go(Screen::Options);
@@ -1665,6 +1716,7 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 				const char* label = v.running ? T("Detener") : T("Precompilar");
 				if (SmallButton((std::string(label) + "##shaderprep").c_str(), ImVec2(b1.x - U(14) - U(150), by), ImVec2(U(150), U(28)), screen_a)) {
 					if (v.running) {
+						play_when_ready = false;
 						ShaderPrep::RequestStop();
 						LogAjuste("Precompilar shaders: detenido");
 					} else {
@@ -1890,16 +1942,44 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 		}
 
 		ImGui::Render();
-		SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
-		SDL_RenderClear(renderer);
-		ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
-		SDL_RenderPresent(renderer);
+		if (gpu) {
+			auto* cmd = SDL_AcquireGPUCommandBuffer(gpu);
+			SDL_GPUTexture* target = nullptr;
+			if (!cmd || !SDL_WaitAndAcquireGPUSwapchainTexture(cmd, window, &target, nullptr, nullptr)) {
+				if (cmd) SDL_CancelGPUCommandBuffer(cmd);
+				break;
+			}
+			if (target && storm.Texture()) {
+				storm.Render(cmd, Ui::g_time, fx_level);
+				auto* data = ImGui::GetDrawData();
+				ImGui_ImplSDLGPU3_PrepareDrawData(data, cmd);
+				SDL_GPUColorTargetInfo color{};
+				color.texture = target;
+				color.load_op = SDL_GPU_LOADOP_CLEAR;
+				color.store_op = SDL_GPU_STOREOP_STORE;
+				if (auto* pass = SDL_BeginGPURenderPass(cmd, &color, 1, nullptr)) {
+					ImGui_ImplSDLGPU3_RenderDrawData(data, cmd, pass);
+					SDL_EndGPURenderPass(pass);
+				}
+			}
+			if (!SDL_SubmitGPUCommandBuffer(cmd)) break;
+			const auto elapsed = SDL_GetTicksNS() - frame_start;
+			if (elapsed < 16666667) SDL_DelayPrecise(16666667 - elapsed);
+		} else {
+			SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+			SDL_RenderClear(renderer);
+			ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
+			SDL_RenderPresent(renderer);
+		}
 	}
 
 	// JUGAR or SALIR: the precompile saves what it made and quits (asked at JUGAR, here at the latest); the game must not
 	// open its caches while it still writes them. Killed after 60 s (what it saved before is kept).
 	ShaderPrep::Stop(60000);
-	ImGui_ImplSDLRenderer3_Shutdown();
+	if (gpu) {
+		SDL_WaitForGPUIdle(gpu);
+		ImGui_ImplSDLGPU3_Shutdown();
+	} else ImGui_ImplSDLRenderer3_Shutdown();
 	ImGui_ImplSDL3_Shutdown();
 	ImGui::DestroyContext(ctx);
 	Ui::g_anim.clear();
@@ -1908,7 +1988,8 @@ bool RunLauncher(const Runtime& rt, Settings* settings) {
 	g_modal     = {};
 	fx.Destroy();
 	if (bg != nullptr) SDL_DestroyTexture(bg);
-	SDL_DestroyRenderer(renderer);
+	if (renderer) SDL_DestroyRenderer(renderer);
+	release_gpu();
 	SDL_DestroyWindow(window);
 	SDL_Quit();
 	*settings = s;

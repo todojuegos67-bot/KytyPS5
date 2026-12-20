@@ -30,7 +30,17 @@ std::chrono::steady_clock::time_point g_next_read {};
 fs::path P(const std::string& utf8) { return fs::path(reinterpret_cast<const char8_t*>(utf8.c_str())); }
 fs::path StatusFile() { return g_dir / L"precompilar-estado.txt"; }
 fs::path StopFile() { return g_dir / L"precompilar-estado.txt.stop"; }
-fs::path StampFile() { return g_dir / L"precompilar-listo.txt"; } // the stamp of the last finished precompile
+fs::path StampFile() {
+	wchar_t local[32768] {};
+	const auto n = GetEnvironmentVariableW(L"LOCALAPPDATA", local, 32768);
+	if (!n || n >= 32768) return g_dir / L"precompilar-local.txt";
+	const auto dir = fs::path(local) / L"WolverinePC" / L"ShaderPrep";
+	std::error_code ec;
+	fs::create_directories(dir, ec);
+	uint64_t hash = 14695981039346656037ull;
+	for (unsigned char c: g_stamp) hash = (hash ^ c) * 1099511628211ull;
+	return dir / (std::to_string(hash) + ".txt");
+}
 
 // What the driver's cache depends on, plus what the shader list depends on: the GPU and its driver version (DXGI's
 // first adapter: the one the game uses on a normal PC), this exe (a new release), the game folder.
@@ -54,12 +64,13 @@ std::string Stamp(const std::string& game) {
 	std::error_code ec;
 	const auto      size = fs::file_size(module, ec);
 	const auto      time = fs::last_write_time(module, ec).time_since_epoch().count();
-	s << "|" << size << "|" << time << "|" << game;
+	s << "|" << std::to_string(fs::hash_value(fs::path(module).parent_path())) << "|" << size << "|" << time << "|" << game;
 	return s.str();
 }
 
 void Launch() {
 	std::error_code ec;
+	fs::remove(StampFile(), ec);
 	fs::remove(StopFile(), ec);
 	fs::remove(StatusFile(), ec);
 	wchar_t module[MAX_PATH * 4] = {};
@@ -124,7 +135,10 @@ void Init(const std::string& exe_dir, const std::string& game) {
 	g_stamp = Stamp(game);
 	std::ifstream in(StampFile());
 	std::string   stored((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-	if (stored == g_stamp) {
+	g_view = {};
+	std::error_code cache_error;
+	if (stored == g_stamp && fs::is_directory(g_dir / L"_PipelineCache", cache_error) &&
+	    !fs::is_empty(g_dir / L"_PipelineCache", cache_error) && !cache_error) {
 		g_view.ready = true;
 		return;
 	}

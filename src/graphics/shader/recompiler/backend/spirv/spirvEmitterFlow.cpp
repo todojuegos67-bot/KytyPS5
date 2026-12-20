@@ -1011,6 +1011,27 @@ void EmitSetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 				value = mapped;
 			}
 		}
+		// Opt-in experiment for the single UNORM overlay seen with ONE / ONE_MINUS_SRC_ALPHA.
+		// Preserve already premultiplied components and alpha. No changes to HDR particle passes.
+		if (mrt && exp.index == 0 && !uint_output && !sint_output &&
+		    state.program.shader_hash == 0xb108dc1685a75b92ull) {
+			static const bool guard = [] {
+				const char* env = std::getenv("KYTY_QTE_PREMULT_GUARD");
+				return env && env[0] == '1';
+			}();
+			if (guard) {
+				const auto alpha = state.builder.AllocateId();
+				const auto exceeds = state.builder.AllocateId();
+				const auto bounded = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpVectorShuffle, vector_type, alpha, value, value,
+				                          3u, 3u, 3u, 3u);
+				state.builder.AddFunction(spv::OpFOrdGreaterThan, TypeBoolVector(state, 4), exceeds,
+				                          value, alpha);
+				state.builder.AddFunction(spv::OpSelect, vector_type, bounded, exceeds, alpha, value);
+				value = bounded;
+				std::fprintf(stderr, "[qte] premult guard emitted for b108dc1685a75b92\n");
+			}
+		}
 		if (exp.kind == IR::ExportTargetKind::Position &&
 		    state.input_info.vertex->clip_space.enabled) {
 			value = ConvertPositionToClipSpace(state, value);

@@ -3225,6 +3225,18 @@ void RenderExecutor::ResolveBindlessRequests() {
 	static double curtain_ms_per_mb = 0.3;
 	// Sin informe de memoria la cortina sigue (y se quita por las rondas), pero las subidas van por el camino de siempre.
 	const bool    curtain_on = Common::LoadCurtain::Enabled() && Common::LoadCurtain::Holding();
+	if (!curtain_on && Common::LoadCurtain::Enabled() && Common::LoadCurtain::AllScreens()) {
+		uint64_t bytes = 0, fresh = 0;
+		for (const auto& w: wants) {
+			if (w.first == snapshot_frame && w.bytes != 0) {
+				bytes += w.bytes;
+				++fresh;
+			}
+		}
+		if (fresh >= 24 || (fresh >= 6 && bytes >= (64ull << 20u))) {
+			Common::LoadCurtain::Get().burst.store(fresh, std::memory_order_release);
+		}
+	}
 	const bool    curtain    = curtain_on && m_context.GetGraphics().CanReportMemoryUsage();
 	Common::LoadCurtain::Gate gate;
 	uint64_t curtain_left = 0, curtain_new = 0;

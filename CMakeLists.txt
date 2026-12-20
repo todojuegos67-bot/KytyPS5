@@ -1208,6 +1208,7 @@ if (KYTY_WOLV_PORT AND WIN32)
 	set(kyty_emulator_main
 		"${kyty_wolv_dir}/wv-main.cpp"
 		"${kyty_wolv_dir}/wv-menu.cpp"
+		"${kyty_wolv_dir}/wv-gpu-fx.cpp"
 		"${kyty_wolv_dir}/wv-settings.cpp"
 		"${kyty_wolv_dir}/wv-i18n.cpp"
 		"${kyty_wolv_dir}/wv-precompile.cpp"
@@ -1219,9 +1220,11 @@ if (KYTY_WOLV_PORT AND WIN32)
 		"${kyty_wolv_dir}/wv-style.h"
 		"${kyty_wolv_dir}/wv-port.rc"
 		"${KYTY_THIRD_PARTY_DIR}/imgui/backends/imgui_impl_sdl3.cpp"
+		"${KYTY_THIRD_PARTY_DIR}/imgui/backends/imgui_impl_sdlgpu3.cpp"
 		"${KYTY_THIRD_PARTY_DIR}/imgui/backends/imgui_impl_sdlrenderer3.cpp")
 	set_source_files_properties(
 		"${KYTY_THIRD_PARTY_DIR}/imgui/backends/imgui_impl_sdl3.cpp"
+		"${KYTY_THIRD_PARTY_DIR}/imgui/backends/imgui_impl_sdlgpu3.cpp"
 		"${KYTY_THIRD_PARTY_DIR}/imgui/backends/imgui_impl_sdlrenderer3.cpp"
 		PROPERTIES COMPILE_OPTIONS "/W0")
 	set_property(SOURCE "${kyty_wolv_dir}/wv-port.rc" APPEND PROPERTY INCLUDE_DIRECTORIES "${kyty_wolv_dir}")
@@ -1233,6 +1236,21 @@ endif()
 add_executable(kyty_emulator ${kyty_emulator_main} ${kyty_emulator_src})
 if (KYTY_WOLV_PORT AND WIN32)
 	set_target_properties(kyty_emulator PROPERTIES WIN32_EXECUTABLE ON OUTPUT_NAME "Wolverine")
+	set(wolv_shader_files)
+	foreach(stage IN ITEMS vert frag)
+		set(shader_src "${kyty_wolv_dir}/wv-volfog.${stage}")
+		set(shader_bin "${CMAKE_CURRENT_BINARY_DIR}/wv-shaders/WolverineVolFog.${stage}.spv")
+		add_custom_command(OUTPUT "${shader_bin}"
+			COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/wv-shaders"
+			COMMAND "${KYTY_GLSLANG_VALIDATOR}" -V "${shader_src}" -o "${shader_bin}"
+			DEPENDS "${shader_src}" VERBATIM)
+		list(APPEND wolv_shader_files "${shader_bin}")
+	endforeach()
+	add_custom_target(wolv_menu_shaders
+		COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:kyty_emulator>"
+		COMMAND ${CMAKE_COMMAND} -E copy_if_different ${wolv_shader_files} "$<TARGET_FILE_DIR:kyty_emulator>"
+		DEPENDS ${wolv_shader_files} VERBATIM)
+	add_dependencies(kyty_emulator wolv_menu_shaders)
 	target_compile_definitions(kyty_emulator PRIVATE KYTY_WOLV_PORT=1)
 	target_include_directories(kyty_emulator PRIVATE "${KYTY_THIRD_PARTY_DIR}/imgui" "${KYTY_THIRD_PARTY_DIR}/imgui/backends")
 	if (MSVC)

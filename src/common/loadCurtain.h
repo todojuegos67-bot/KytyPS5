@@ -46,7 +46,16 @@ inline uint64_t EnvU64(const char* name, uint64_t fallback) {
 	return parsed != 0 ? parsed : fallback;
 }
 
+inline bool AllScreens() {
+	static const bool enabled = [] {
+		const char* v = std::getenv("KYTY_LOAD_ALL_SCREENS");
+		return v && v[0] == '1';
+	}();
+	return enabled;
+}
+
 struct State {
+	std::atomic<uint64_t> burst {0};
 	std::atomic<bool>     holding {false};
 	std::atomic<uint32_t> calm {0};
 	std::atomic<uint64_t> last_new {1}; // claves nuevas de la ultima ronda     // fotogramas seguidos con ronda tranquila (hilo de la GPU)
@@ -167,6 +176,23 @@ inline bool OnFlip() {
 	last_amm   = amm;
 	last_time  = now;
 	bool holding = s.holding.load(std::memory_order_relaxed);
+	// A menu or area can start populating textures without a preceding loading scene.
+	// Only new requests can arm this hold. Do not retrigger on a stale backlog.
+	static bool from_queue = false;
+	static auto rearm = Clock::time_point {};
+	const auto burst = AllScreens() ? s.burst.exchange(0, std::memory_order_acq_rel) : 0ull;
+	if (!holding && burst && now >= rearm) {
+		from_queue = true;
+		holding = true;
+		held3d = 0;
+		hold_start = now;
+		s.calm.store(0, std::memory_order_release);
+		s.last_new.store(1, std::memory_order_release);
+		s.holds.fetch_add(1, std::memory_order_relaxed);
+		s.holding.store(true, std::memory_order_release);
+		std::fprintf(stderr, "[cortina] cola nueva: %llu claves, %llu dibujos\n",
+		             static_cast<unsigned long long>(burst), static_cast<unsigned long long>(d));
+	}
 	if (d < 400u) {
 		// Tramo sin 3D: ventana de los ultimos 3 s (por tiempo, no por fotogramas seguidos).
 		if (w_count == 256u) {
@@ -191,7 +217,16 @@ inline bool OnFlip() {
 		}
 		loaded = loaded || (w_tex >= (1024ull << 20u) && w_amm >= 16u);
 	} else {
-		if (!holding && loaded) {
+		// KYTY_LOAD_CURTAIN_EARLY=1: a veces la carga de texturas llega en el
+		// primer fotograma 3D, no en la pantalla de carga (031614: 184 MiB
+		// y 3791 dibujos tras 33 lotes AMM). Exigir el tramo previo sin 3D
+		// evita activar la cortina en una rafaga de streaming durante la partida.
+		static const bool early = [] {
+			const char* value = std::getenv("KYTY_LOAD_CURTAIN_EARLY");
+			return value != nullptr && value[0] == '1' && value[1] == 0;
+		}();
+		const bool first_3d_load = early && w_count != 0 && w_amm >= 16u && d >= 900u && t >= (128ull << 20u);
+		if (!holding && (loaded || first_3d_load)) {
 			holding    = true;
 			held3d     = 0;
 			hold_start = now;
@@ -199,7 +234,13 @@ inline bool OnFlip() {
 			s.last_new.store(1, std::memory_order_release);
 			s.holds.fetch_add(1, std::memory_order_relaxed);
 			s.holding.store(true, std::memory_order_release);
-			std::fprintf(stderr, "[cortina] puesta: carga sin 3D con 1 GB de texturas y 16 lotes AMM en 3 s\n");
+			if (loaded) {
+				std::fprintf(stderr, "[cortina] puesta: carga sin 3D con 1 GB de texturas y 16 lotes AMM en 3 s\n");
+			} else {
+				std::fprintf(stderr, "[cortina] puesta: primer 3D, %llu dibujos, %llu MiB de texturas tras %llu lotes AMM\n",
+				             static_cast<unsigned long long>(d), static_cast<unsigned long long>(t >> 20u),
+				             static_cast<unsigned long long>(w_amm));
+			}
 		}
 		loaded  = false;
 		w_count = 0;
@@ -209,13 +250,15 @@ inline bool OnFlip() {
 	if (!holding) {
 		return false;
 	}
-	held3d += d >= 400u ? 1u : 0u;
+	held3d += (from_queue || d >= 400u) ? 1u : 0u;
 	const auto held_ms = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now - hold_start).count());
 	// Pasados 16 fotogramas 3D la rafaga de la carga ya llego (llega en los 8 primeros): lo nuevo es
 	// streaming normal y no hace falta esperar a una ronda sin claves nuevas.
 	const auto calm    = s.calm.load(std::memory_order_acquire);
 	const bool ready   = calm >= 4u && held3d >= 9u && (s.last_new.load(std::memory_order_acquire) == 0u || held3d >= 16u);
 	if (ready || held_ms > limit_ms) {
+		from_queue = false;
+		rearm = now + std::chrono::milliseconds(750);
 		s.holding.store(false, std::memory_order_release);
 		s.fg_reset.store(2, std::memory_order_release); // los 2 primeros reales, sin interpolar contra la carga
 		s.last_ms.store(held_ms, std::memory_order_relaxed);

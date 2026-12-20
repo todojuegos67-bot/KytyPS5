@@ -2790,7 +2790,8 @@ bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRuntime& run
 	SrtTraceSession trace(program, clean, walker, observed);
 	g_materialize_phase = "flat";
 	if (!walker.RefreshFlatBuffer(snapshot.flattened_srt)) {
-		if (static const bool debug = std::getenv("KYTY_DEBUG_RESOURCES") != nullptr; debug) {
+		if (static const bool debug = std::getenv("KYTY_DEBUG_RESOURCES") != nullptr;
+		    debug && !(runtime.read_deferred != nullptr && runtime.read_deferred())) {
 			static std::atomic<uint32_t> printed {0};
 			if (printed.fetch_add(1) < 12) {
 				std::fprintf(stderr,

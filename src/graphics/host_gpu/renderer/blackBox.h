@@ -29,6 +29,8 @@ inline bool On() {
 // Marcadores del juego (CpOpPushMarker / CpOpPopMarker), por hilo de grabacion.
 void PushMarker(const char* name, uint32_t max_chars);
 void PopMarker();
+uint64_t PickPassId();
+void PickPassName(uint64_t id, char* dst, uint32_t size);
 
 // Un shader queda marcado (abandonado, respaldo, cs-fallo...): sus dibujos se apuntan despues.
 // why: el mismo texto que LogSkip ("gave-up", "skip-list", "first-use", "refresh",

@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/blackBox.h"
 #include "graphics/host_gpu/renderer/pickShader.h"
 
 #include "graphics/host_gpu/graphicContext.h"
@@ -31,6 +32,7 @@ struct Entry {
 	uint32_t px    = 0;
 	uint32_t py    = 0;
 	DrawInfo info;
+	uint64_t pass = 0;
 };
 
 struct State {
@@ -159,17 +161,19 @@ void ReadBack(uint64_t flip, float fx, float fy, std::vector<Entry> entries,
 		}
 		const auto& e = entries[i];
 		const auto& d = e.info;
+		char pass[160] {};
+		BlackBox::PickPassName(e.pass, pass, sizeof(pass));
 		std::fprintf(stderr,
 		             "[pick] #%u samples=%llu vs=%016llx ps=%016llx %s%s count=%u inst=%u "
 		             "rt0=%ux%u fmt=%s addr=%012llx colors=%u depth=%d px=(%u,%u) blend=%s src=%u "
-		             "dst=%u bindless=%u%s\n",
+		             "dst=%u bindless=%u%s pase=%s\n",
 		             e.query, static_cast<unsigned long long>(samples[i]),
 		             static_cast<unsigned long long>(d.vs), static_cast<unsigned long long>(d.ps),
 		             d.kind, d.mesh ? "(mesh)" : "", d.count, d.instances, d.rt0_w, d.rt0_h,
 		             vk::to_string(static_cast<vk::Format>(d.rt0_fmt)).c_str(),
 		             static_cast<unsigned long long>(d.rt0), d.colors, d.depth ? 1 : 0, e.px, e.py,
 		             d.blend ? "on" : "off", d.blend_src, d.blend_dst, d.bindless,
-		             d.gpu_args ? " gpu-args" : "");
+		             d.gpu_args ? " gpu-args" : "", pass);
 		picked.insert(d.vs);
 		picked.insert(d.ps);
 	}
@@ -350,7 +354,7 @@ void End(CommandBuffer& buffer, const DrawInfo& info) {
 	vk_buffer.setScissorWithCount(t_count, t_scissors);
 	t_count = 0;
 	std::lock_guard lock(s.mutex);
-	s.entries.push_back({query, t_px, t_py, info});
+	s.entries.push_back({query, t_px, t_py, info, BlackBox::PickPassId()});
 }
 
 void NoteDispatch(uint64_t cs_hash) {

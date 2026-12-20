@@ -3906,6 +3906,13 @@ struct PipelineCache::ProgramCache {
 			ok = ShaderRecompiler::IR::MaterializeResources(source.resource_plan, runtime,
 			                                                source.resources, source.specialization);
 		}
+		// Match the refresh path: EndDispatchDefer replays this packet when its bytes
+		// arrive. Do not execute it now or mark its shader as skipped in the black box.
+		if (runtime.read_deferred != nullptr && runtime.read_deferred()) {
+			Profiler::CommandZone::Annotate("deferred first use %s %016" PRIx64 ": SRT bytes downloading",
+			                                stage_name, hash);
+			return false;
+		}
 		if (ok) {
 			return true;
 		}
@@ -4648,6 +4655,11 @@ struct PipelineCache::ProgramCache {
 		runtime.page_userdata = &clean_read_cache;
 		runtime.page_shift    = 12;
 		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+			static const bool defer_first = [] {
+				const char* value = std::getenv("KYTY_SRT_DEFER_FIRST");
+				return value != nullptr && value[0] == '1' && value[1] == 0;
+			}();
+			if (defer_first) runtime.read_deferred = PipelineCache::SrtDeferPending;
 			runtime.workgroup_counts = input_info.workgroup_counts;
 			for (uint32_t axis = 0; axis < 3u; axis++) {
 				runtime.workgroup_size[axis] = input_info.threads_num[axis];

@@ -283,6 +283,19 @@ static void GameEventKeyboard(const EventKeyboard& key) {
 					} else if (pos != nullptr && std::sscanf(pos, "%f,%f", &fx, &fy) != 2) {
 						fx = fy = 0.5f;
 					}
+					// Normalized targets from the 16:9 capture. Keep mouse mode in other runs.
+					if (const auto* preset = std::getenv("KYTY_PICK_WOLV"); preset && preset[0] == '1') {
+						if (key.mod & SDL_KMOD_SHIFT) {
+							fx = .684f; fy = .471f; // cheek in the knockdown close-up
+						} else if (key.mod & SDL_KMOD_CTRL) {
+							fx = .345f; fy = .491f; // cliff spray
+						} else {
+							fx = .853f; fy = .340f; // inside the cyan corner, outside the X glyph
+						}
+						std::fprintf(stderr, "[pick-target] %.3f,%.3f\n", fx, fy);
+					}
+					// The query narrows the scissor. Keep the recent unmodified images too.
+					if (Libs::Graphics::BlackBox::On()) Libs::Graphics::BlackBox::RequestDump();
 					Libs::Graphics::PickShader::Request(fx, fy);
 				}
 				break;

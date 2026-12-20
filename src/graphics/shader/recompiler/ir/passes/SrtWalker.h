@@ -50,6 +50,8 @@ struct SrtRuntime {
 	// KYTY_BDA_SRT_CENSUS=1 (solo log): bytes mapeados de forma contigua desde address (como mucho
 	// size). Nulo con el flag apagado.
 	uint64_t (*range_mapped)(uint64_t address, uint64_t size) = nullptr;
+	// Optional: a failed read suspended this dispatch until its GPU download completes.
+	bool (*read_deferred)() = nullptr;
 };
 
 enum class RuntimeValueType { Any, Integer };

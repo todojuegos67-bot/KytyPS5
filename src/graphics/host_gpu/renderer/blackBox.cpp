@@ -286,6 +286,11 @@ void PushMarker(const char* name, uint32_t max_chars) {
 	t_marker_depth++;
 }
 
+uint64_t PickPassId() { return On() ? CurrentPass() : 0; }
+void PickPassName(uint64_t id, char* dst, uint32_t size) {
+	std::snprintf(dst, size, "%s", NameOf(id).c_str());
+}
+
 void PopMarker() {
 	if (!On()) return;
 	if (t_marker_depth > 0) t_marker_depth--;

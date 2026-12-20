@@ -8996,6 +8996,10 @@ void BufferCache::RunGarbageCollector() {
 	const uint64_t age        = std::min<uint64_t>(aggressive ? 2 : 4, clock);
 	const size_t   limit      = aggressive ? 64 : 32;
 
+	static const bool defer_owned = [] {
+		const char* v = std::getenv("KYTY_GC_DEFER_OWNED");
+		return v && v[0] == '1';
+	}();
 	std::vector<BufferId> dirty_buffers;
 	size_t                retire_count = 0;
 	static uint64_t       gc_runs = 0, gc_visited = 0, gc_retained = 0, gc_deleted = 0;
@@ -9030,7 +9034,7 @@ void BufferCache::RunGarbageCollector() {
 				std::shared_lock lock(m_dirty_ranges_mutex);
 				downloading = m_downloading_ranges.Intersects(buffer.CpuAddress(), buffer.Size());
 			}
-			if (downloading) {
+			if (downloading || (defer_owned && !IsCleanForConcurrentRead(buffer.CpuAddress(), buffer.Size()))) {
 				return false;
 			}
 			m_memory_tracker.UnmarkRegionAsGpuModified(buffer.CpuAddress(), buffer.Size());
@@ -9088,11 +9092,33 @@ void BufferCache::RunGarbageCollector() {
 	    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wait_start).count();
 	for (const auto id: dirty_buffers) {
 		auto& buffer = m_slot_buffers[id];
+		std::unique_lock owner_lock(m_gpu_write_state_mutex, std::defer_lock);
+		if (defer_owned) owner_lock.lock();
+		// Completing the queued copy does not cover later writes to this range.
+		// Leave the owner tracked in the LRU for a fresh readback next pass.
+		if (defer_owned && !IsCleanForConcurrentRead(buffer.CpuAddress(), buffer.Size())) {
+			if (gc_deleted) --gc_deleted;
+			--m_gc_stats.deleted;
+			++gc_retained;
+			static std::atomic<uint32_t> retained {0};
+			if (retained.fetch_add(1, std::memory_order_relaxed) < 8)
+				std::fprintf(stderr, "[gc-owned] postponed retirement of %llu bytes\n",
+				             static_cast<unsigned long long>(buffer.Size()));
+			continue;
+		}
 		m_memory_tracker.UnmarkRegionAsGpuModified(buffer.CpuAddress(), buffer.Size());
+		if (defer_owned && (m_memory_tracker.IsRegionGpuModified(buffer.CpuAddress(), buffer.Size()) ||
+		                     !IsCleanForConcurrentRead(buffer.CpuAddress(), buffer.Size()))) {
+			if (gc_deleted) --gc_deleted;
+			--m_gc_stats.deleted;
+			++gc_retained;
+			continue;
+		}
 		if (m_memory_tracker.IsRegionGpuModified(buffer.CpuAddress(), buffer.Size()) ||
 		    m_gpu_modified_ranges.Intersects(buffer.CpuAddress(), buffer.Size())) {
 			EXIT("BufferCache: garbage collection retained GPU ownership\n");
 		}
+		if (owner_lock.owns_lock()) owner_lock.unlock();
 		m_memory_tracker.UntrackMemory(buffer.CpuAddress(), buffer.Size());
 		const bool kept = BufSingleRetire(id); // [buf-single]: kept alive until its windows are back
 		Unregister(id);

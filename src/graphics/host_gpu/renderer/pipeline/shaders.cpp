@@ -3037,10 +3037,47 @@ static bool RewriteSpirvForDriver(uint64_t hash, std::vector<uint32_t> words, st
 		tools.SetMessageConsumer(consumer);
 		ok = tools.Validate(out);
 	}
-	std::fprintf(stderr, "[cs-fallo] shader %016llx: SPIR-V reescrito por spirv-opt %s (%zu -> %zu palabras, %u funciones en linea)%s%s\n",
+	std::fprintf(stderr, "[cs-rewrite] shader %016llx: SPIR-V reescrito por spirv-opt %s (%zu -> %zu palabras, %u funciones en linea)%s%s\n",
 	             static_cast<unsigned long long>(hash), ok ? "valido" : "NO valido", words.size(), out.size(), inlined,
 	             messages.empty() ? "" : ": ", messages.c_str());
 	return ok;
+}
+
+// Allow only the exact pair recovered in the 18 Dec capture. Regenerate
+// and validate the alternative locally, never load a module from the dump.
+static bool TryRecoveredCompute(vk::Device device, const vk::ComputePipelineCreateInfo& original,
+                                uint64_t hash, vk::Pipeline& pipeline) {
+	if (hash != 0xb9a6aa9f70477c6dull || !DriverRetrySpirvEnabled()) return false;
+	const char* enabled = std::getenv("KYTY_CS_RECOVER_FIRST");
+	if (!enabled || enabled[0] != '1') return false;
+	const auto fingerprint = [](const std::vector<uint32_t>& code) {
+		uint64_t h = 14695981039346656037ull;
+		for (uint32_t word: code) h = (h ^ word) * 1099511628211ull;
+		return h;
+	};
+	std::vector<uint32_t> words, opt;
+	if (!PipelineRecipe::FindModuleSpirv(original.stage.module, words) ||
+	    words.size() != 27733 || fingerprint(words) != 0x5ec72d074eefcc24ull ||
+	    !RewriteSpirvForDriver(hash, std::move(words), opt) ||
+	    opt.size() != 59315 || fingerprint(opt) != 0x9d98d7fd6b1d5053ull) return false;
+	vk::ShaderModuleCreateInfo module_info {};
+	module_info.codeSize = opt.size() * sizeof(uint32_t);
+	module_info.pCode = opt.data();
+	vk::ShaderModule module {};
+	if (device.createShaderModule(&module_info, nullptr, &module) != vk::Result::eSuccess) return false;
+	auto info = original;
+	info.stage.module = module;
+	vk::Pipeline candidate {};
+	const auto result = device.createComputePipelines(nullptr, 1, &info, nullptr, &candidate);
+	device.destroyShaderModule(module, nullptr);
+	if (result != vk::Result::eSuccess || !candidate) {
+		if (candidate) device.destroyPipeline(candidate, nullptr);
+		return false;
+	}
+	pipeline = candidate;
+	std::fprintf(stderr, "[cs-recovered] %016llx: validated rewrite compiled first\n",
+	             static_cast<unsigned long long>(hash));
+	return true;
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
@@ -3123,6 +3160,10 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	     static_cast<void*>(pipeline.pipeline_layout));
 	const auto create_begin = std::chrono::steady_clock::now();
 	const CompileWatch watch('C', input_info.stage.program->shader_hash, 0);
+	if (TryRecoveredCompute(graphics.device, info, input_info.stage.program->shader_hash, pipeline.pipeline)) {
+		g_last_cache_hit = -1;
+		return; // as in successful retry, do not store a recipe for the original
+	}
 	info.flags |= PipelineStats::CaptureFlags();
 	vk::PipelineCreationFeedback           feedback {};
 	vk::PipelineCreationFeedbackCreateInfo feedback_info {};
@@ -3233,7 +3274,6 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 			return value == nullptr || value[0] != '0';
 		}();
 		const auto hash = input_info.stage.program->shader_hash;
-		BlackBox::NoteShader("cs-fallo", hash); // KYTY_CAJA_NEGRA
 		std::fprintf(stderr, "[cs-fallo] shader %016llx: vkCreateComputePipelines %s (wave %u, bindless %d, bindings %zu)\n",
 		             static_cast<unsigned long long>(hash), vk::to_string(result).c_str(), wave_size,
 		             pipeline.uses_bindless ? 1 : 0, descriptor_bindings.size());
@@ -3292,6 +3332,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		}
 		if (result != vk::Result::eSuccess || pipeline.pipeline == nullptr) {
 			pipeline.pipeline = nullptr;
+			BlackBox::NoteShader("cs-fallo", hash); // only after every retry failed
 			ShaderRecompiler::IR::NoteComputePipelineFailed(hash);
 			std::fprintf(stderr, "[cs-fallo] shader %016llx: sin pipeline tras reintentos; sus dispatches se saltan\n",
 			             static_cast<unsigned long long>(hash));
