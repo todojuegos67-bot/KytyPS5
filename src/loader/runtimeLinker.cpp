@@ -31,6 +31,7 @@
 #include "loader/demonsSoulsSceneGuard.h"
 #include "loader/demonsSoulsSkipIntro.h"
 #include "graphics/host_gpu/renderer/demonsSouls.h"
+#include "local/lecturas-gpu.h" // (KYTY_LECTURAS_GPU)
 #include "local/golpes.h"        // Traído de kytyps5 (GPL-2): KYTY_GOLPES
 #include "local/menu-aplicar.h" // Traído de kytyps5 (GPL-2): boton APLICAR, KYTY_MENU_NATIVO=1
 #include "loader/demonsSoulsHdOutput.h"
@@ -885,7 +886,13 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 			LiveTrace::Event(LiveTrace::FaultCaller, *reinterpret_cast<const uint64_t*>(info->rsp),
 			                 info->exception_address);
 		}
+		// (KYTY_LECTURAS_GPU, local/lecturas-gpu.h: la espera de un hilo del juego que lee memoria escrita por la GPU, y su
+		// sitio. Apagada: nada, ni relojes.)
+		const bool     lectura_medida = access == GpuAccess::Read && LecturasGpu::On() &&
+		                                Libs::LibKernel::PthreadSelfOrNull() != nullptr;
+		const uint64_t lectura_desde  = lectura_medida ? (LecturasGpu::Empieza(), LecturasGpu::AhoraNs()) : 0;
 		if (Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr, info->exception_address, info->rsp)) {
+			if (lectura_medida) LecturasGpu::Acaba(info->exception_address, LecturasGpu::AhoraNs() - lectura_desde);
 			LiveTrace::Event(LiveTrace::FaultDone, access == GpuAccess::Write ? 1 : 0, info->access_violation_vaddr);
 			return true;
 		}

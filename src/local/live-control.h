@@ -30,6 +30,7 @@
 #include "kernel/memory.h"
 #include "live-census.h"
 #include "live-counters.h"
+#include "lecturas-gpu.h" // (KYTY_LECTURAS_GPU: linea [lecturas-gpu] cada 5 s)
 #include "live-trace.h"
 #include "libs/controller.h"
 #include "loader/demonsSoulsWarp.h"
@@ -121,6 +122,7 @@ inline void Flip() {
 	g_flip_registrations[flip % FlipTimes].store(LiveCounters::Value(LiveCounters::BufferRegistrations),
 	                                             std::memory_order_relaxed);
 	g_flips.store(flip + 1, std::memory_order_release);
+	LecturasGpu::Informe(flip + 1); // (KYTY_LECTURAS_GPU: una carga de un bool si apagada)
 	// (KYTY_FPS_HUD's frame-time graph: the frame and the render thread's busy part of it.)
 	PerfOverlay::NoteFlip(flip_ns, g_render_idle_ns);
 	if (SlowLog::HitchThreshold() > 0.0) {

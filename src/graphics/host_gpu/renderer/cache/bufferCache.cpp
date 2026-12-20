@@ -15,6 +15,7 @@
 #include "parallel-pages.h"
 #include "readback-queue.h"
 #include "result-snapshots.h"
+#include "lecturas-gpu.h" // (KYTY_LECTURAS_GPU)
 #include "local-platform.h"
 #include "fresh-memory.h"
 #include "texture-offload.h"
@@ -1389,6 +1390,9 @@ void BufferCache::MarkResultRead(uint64_t vaddr, uint64_t size) {
 void BufferCache::NoteResultWrite(uint64_t vaddr, uint64_t size, const Buffer& buffer) {
 	using RS    = ResultSnapshots;
 	auto& snaps = *m_result_snapshots;
+	// (KYTY_LECTURAS_GPU: una escritura grande en un bloque que el juego lee no se apunta; se cuenta.)
+	if (size > RS::MaxWrite && LecturasGpu::On() && Spec::Current() == nullptr && (snaps.Marked(vaddr) || snaps.Marked(vaddr + size - 1)))
+		LecturasGpu::EscrituraGrande(size);
 	if (size == 0 || size > RS::MaxWrite || Spec::Current() != nullptr) return;
 	if (!snaps.Marked(vaddr) && !snaps.Marked(vaddr + size - 1)) return;
 	const uint64_t lo    = std::max(vaddr & ~RS::PageMask, (buffer.CpuAddress() + RS::PageMask) & ~RS::PageMask);
@@ -3310,29 +3314,50 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		const auto                 serve_mode = is_write ? 0 : self_serve.load(std::memory_order_relaxed);
 		const bool                 serving    = serve_mode == 1;
 		const bool planned = serve_mode != 0 && SelfServe(vaddr, size, serving, plan);
-		if (planned && serving) return;
+		// (KYTY_LECTURAS_GPU, local/lecturas-gpu.h: como se sirvio y cuanto espero cada parte; solo mide.)
+		const bool medir = LecturasGpu::On();
+		if (planned && serving) {
+			if (medir) LecturasGpu::t_fase.como = LecturasGpu::AutoServida;
+			return;
+		}
 		std::shared_ptr<GuestReadback> request;
 		auto& gpu = m_scheduler.Context().GetGpu();
+		uint32_t       como  = LecturasGpu::NadaQueCopiar;
+		const uint64_t t0    = medir ? LecturasGpu::AhoraNs() : 0;
 		gpu.SendCommandSync([&] {
 			if (m_snap_on) [[unlikely]] MarkResultRead(vaddr, size);
-			if (TryGuestReadFromFeedback(vaddr, size, is_write)) return;
+			if (TryGuestReadFromFeedback(vaddr, size, is_write)) return void(como = LecturasGpu::CopiaAnticipada);
 			if (m_snap_on) [[unlikely]] {
-				if (TryServeResultSnapshot(vaddr, size, is_write, request)) return;
+				if (TryServeResultSnapshot(vaddr, size, is_write, request))
+					return void(como = request ? LecturasGpu::InstantaneaEspera : LecturasGpu::InstantaneaYa);
 			}
 			bool completed = false;
 			request = BeginGuestReadback(vaddr, size, &completed);
+			if (request) como = LecturasGpu::LecturaAsincrona;
 			if (!request && (is_write || !completed)) {
+				como = LecturasGpu::LecturaSincrona;
 				LiveCounters::Add(LiveCounters::SyncReadsGuest);
 				ReadMemoryOnGpu(vaddr, size, is_write);
 			}
 		});
+		const uint64_t t1 = medir ? LecturasGpu::AhoraNs() : 0;
+		uint64_t       t2 = t1, t3 = t1;
 		if (request) {
 			CopyGuestReadback(request);
+			if (medir) t2 = LecturasGpu::AhoraNs();
 			gpu.SendCommandSync([this, request, vaddr, size, is_write] {
 				// An overlapping access may already have retired this request.
 				if (m_guest_readbacks[request->slot] == request) FinishGuestReadback(request->slot, false, true);
 				if (is_write) FinishWriteReadback(vaddr, size);
 			});
+			if (medir) t3 = LecturasGpu::AhoraNs();
+		}
+		if (medir) {
+			auto& f     = LecturasGpu::t_fase;
+			f.como      = como;
+			f.orden1_ns += t1 - t0;
+			f.copia_ns  += t2 - t1;
+			f.orden2_ns += t3 - t2;
 		}
 		if (planned) SelfServeCompare(plan, serve_mode == 3);
 		return;
