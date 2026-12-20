@@ -40,6 +40,8 @@ struct IndirectImage {
 	uint32_t                     dropped_candidates = 0;
 	uint32_t                     dropped_shapes     = 0;
 	std::string                  dropped_summary;
+	uint32_t                     stale_fmask        = 0; // (StaleIndirectCandidate: FMASK surfaces nulled)
+	uint32_t                     stale_dimension    = 0; // (StaleIndirectCandidate: other dimensions nulled)
 };
 
 struct MaterializedSnapshot {
@@ -391,11 +393,50 @@ private:
 	std::vector<uint32_t>        m_keys;
 };
 
+// KYTY_FMASK_INDIRECTO (default 1; 0: as before, every candidate an over-approximating enumeration reads is one).
+[[nodiscard]] bool StaleIndirectCandidatesOn() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_FMASK_INDIRECTO");
+		return value == nullptr || *value == '\0' || value[0] != '0';
+	}();
+	return on;
+}
+
+// 1: an FMASK surface; 2: a descriptor of another dimension than the shader's image instruction takes (a 3D volume for a
+// 1D/2D one, a 1D/2D surface for a 3D one); 0: neither. An over-approximating enumeration (every record of a light
+// table, the stale ones past the live count included; every slot of a dense heap) reads T#s the shader never selects:
+// the slots of the shared bindless heap the game recycles. An indirect image is only ever sampled or read through a
+// T# the hardware gets from that heap: an FMASK surface is read by a direct image_load of its fragment mask and nothing
+// else (BuildResourceSpecialization refuses it in any other image: "FMASK requires a direct image load"), and the
+// instruction's dimension must be the T#'s (GFX10 MIMG DIM), so neither is a T# the game hands the instruction. Seen at
+// Boletaria and the Nexus: the particle-lighting compute shaders (6be32a28a3623a8b, d353c2f03e865aad, bee32d0af02628f1,
+// db63cac096be744a, 7440955d263ad922, fb3fb440faa0e8d3...) sample a GI volume (image_sample_lz, image_dim=3d) through
+// the T# at heap+0x20E0+key*32, the key at +0xC00 of one of 32 records of 0x90 bytes (from +0xBC0) whose bit is set in
+// the mask at +0x1F98. An FMASK surface is a 2D T# of a float class: kept only where that 2D class won the tally over
+// the 3D volumes (if any: those were dropped with it), it failed the specialization and the dispatch was skipped.
+static uint32_t StaleIndirectCandidate(const ImageResource& image, const DescriptorValue& descriptor) {
+	const auto format = static_cast<Prospero::BufferFormat>((descriptor.dwords[1] >> 20u) & 0x1ffu);
+	if (Prospero::IsFmaskTextureFormat(format)) return 1u;
+	if (image.dimension == Decoder::ImageDimension::Unknown) return 0u;
+	const bool volume = DescriptorDimension(descriptor, image.dimension) == Decoder::ImageDimension::Dim3D;
+	return volume != (image.dimension == Decoder::ImageDimension::Dim3D) ? 2u : 0u;
+}
+
 // `enumeration`: what made the candidates, a description made only for a summary of dropped classes.
 template <typename Describe>
 bool FinishIndirectImage(const ImageResource& image, std::vector<DescriptorValue>& probed,
                          bool over_approximates, const Describe& enumeration, IndirectImage& next,
                          std::string* reason) {
+	if (over_approximates && StaleIndirectCandidatesOn()) {
+		// (Before the tally: a stale slot neither votes for a class nor is kept; StaleIndirectCandidate.)
+		for (auto& candidate: probed) {
+			if (NullImageDescriptor(candidate)) continue;
+			const auto stale = StaleIndirectCandidate(image, candidate);
+			if (stale == 0u) continue;
+			candidate.dwords.fill(0);
+			(stale == 1u ? next.stale_fmask : next.stale_dimension)++;
+		}
+	}
 	std::vector<IndirectImageClass> classes;
 	std::vector<uint32_t>           tally;
 	std::vector<uint32_t>           shape(probed.size(), UINT32_MAX);
@@ -837,6 +878,17 @@ static bool MaterializeSnapshot(const ResourcePlan& program, const SrtRuntime& r
 			                                   runtime, table, &detail);
 			if (!materialized) {
 				return fail(detail.c_str());
+			}
+			if (table.stale_fmask + table.stale_dimension != 0u) {
+				// (StaleIndirectCandidate: a few of them logged, to see in the log that the dispatch now runs.)
+				static std::atomic<uint32_t> logged {0};
+				if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+					std::printf("[fmask] shader %016llx imagen %u: tabla indirecta sin %u FMASK y %u de otra dimension "
+					            "(ranuras viejas del heap que el shader no lee)\n",
+					            static_cast<unsigned long long>(program.shader_hash), image_index, table.stale_fmask,
+					            table.stale_dimension);
+					std::fflush(stdout);
+				}
 			}
 			if (report != nullptr) {
 				report->dropped_candidates += table.dropped_candidates;
