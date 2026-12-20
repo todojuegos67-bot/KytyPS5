@@ -322,6 +322,23 @@ inline thread_local CopyDone t_copy_done;
 // abrir y en los safepoints) y cuanto trabajan los workers. Solo cuenta, nunca cambia lo que se hace: con 0 cada sitio
 // lee un bool y no cuenta nada, y sin el weave nada de esto corre. Se lee una vez en Start.
 extern bool g_census_on;
+// KYTY_WEAVE_ADAPT (0 por defecto = parcelas siempre de KYTY_WEAVE_CALLS llamadas, como antes; 1 = activo; 16-1024 =
+// activo con ese tamano pequeno): con el hilo de GPU cerca del lector (menos de Workers() x KYTY_WEAVE_CALLS llamadas
+// publicadas por delante de el), el lector corta parcelas pequenas (KYTY_WEAVE_CALLS / 2, al menos ShortestParcel) para
+// que un worker las termine antes de que llegue el hilo de GPU y las otras manos ayuden a la vez. Solo cambia donde se
+// corta: cada parcela se comprueba al abrir igual que antes. Se lee una vez en Start. 0: ninguna.
+extern uint32_t g_adapt_calls;
+// KYTY_WEAVE_WAIT (1 por defecto con el weave = 50 us; 0 = WaitBudgetUs, como antes; 21-200 = ese tope): al abrir una
+// parcela que su worker aun hace, el hilo de GPU espera si por el ritmo del worker le falta menos que
+// min(tope, 0,3 us x sus draws) (lo que le costaria hacerla el mismo es ~0,58 us por draw), y nunca menos de
+// WaitBudgetUs. Se lee una vez en Start. 0: WaitBudgetUs.
+extern uint32_t g_wait_max_us;
+[[nodiscard]] inline uint32_t WaitMaxUs() noexcept {
+	return g_wait_max_us;
+}
+[[nodiscard]] inline uint32_t AdaptCalls() noexcept {
+	return g_adapt_calls;
+}
 [[nodiscard]] inline bool CensusOn() noexcept {
 	return g_census_on;
 }
@@ -338,6 +355,14 @@ struct Census {
 	std::atomic<uint64_t> open_wait_ns {0}, hold_wait_ns {0}, hold_waits {0}, hold_max_ns {0};
 	// Los workers: parcelas hechas hasta el final, dejadas a medias (el hilo de GPU paso antes), y ns trabajando.
 	std::atomic<uint64_t> worker_done {0}, worker_dropped {0}, worker_ns {0};
+	// El lector: ns leyendo envios; parcelas cortadas pequenas por KYTY_WEAVE_ADAPT.
+	std::atomic<uint64_t> reader_ns {0}, adapt_cuts {0};
+	// Las rechazadas por tarde: sin worker aun (Cut) o con el worker a medias (Taken), y de estas cuanto le faltaba por
+	// su ritmo: <50 us, 50-200 us, >=200 us (o sin ritmo aun).
+	std::atomic<uint64_t> late_cut {0}, late_taken {0};
+	// Las esperas al abrir que acabaron con la parcela hecha (ganadas) o sin ella (perdidas: la hace el hilo de GPU).
+	std::atomic<uint64_t> wait_won {0}, wait_lost {0};
+	std::array<std::atomic<uint64_t>, 3> late_left {};
 	// Los agujeros (draws que un worker deja al hilo de GPU), por su motivo (Miss).
 	std::array<std::atomic<uint64_t>, static_cast<size_t>(Miss::Other) + 1> holes {};
 };

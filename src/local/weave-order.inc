@@ -63,6 +63,9 @@ struct WeaveGpuCensus {
 	uint64_t calls = 0, outside = 0, spliced_draws = 0, sampled_ticks = 0, sampled_calls = 0;
 	// (Parcelas que paso sin llegar a su primer draw: ya iba por detras de ellas, o eran de un lector sin confianza.)
 	uint64_t passed_behind = 0, passed_distrusted = 0;
+	// (El coste de decidir cada parcela que encuentra, abierta o rechazada: TSC desde que la encuentra hasta su primer
+	// draw, sin la espera al worker.)
+	uint64_t open_ticks = 0, opens = 0;
 };
 WeaveGpuCensus g_weave_gpu_census;
 
@@ -84,6 +87,23 @@ private:
 	uint64_t m_from = 0;
 };
 
+// KYTY_WEAVE_INFORME: una parcela rechazada por tarde: sin worker aun (Cut) o con el a medias (Taken), y entonces lo que
+// le faltaba por su ritmo (el de WeaveWait).
+void WeaveCensusLate(const Weave::Parcel& parcel, uint32_t state) {
+	auto& c = Weave::g_census;
+	if (state != Weave::Parcel::Taken) {
+		c.late_cut.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	c.late_taken.fetch_add(1, std::memory_order_relaxed);
+	const auto words   = std::max<uint64_t>(static_cast<uint64_t>(parcel.end - parcel.first), 1u);
+	const auto done    = std::min(parcel.progress.load(std::memory_order_relaxed), words);
+	const auto elapsed = std::max<int64_t>(WeaveNowNs() - parcel.taken_ns.load(std::memory_order_relaxed), 0);
+	const double left_us =
+	    done == 0 ? 1e9 : static_cast<double>(elapsed) * static_cast<double>(words - done) / static_cast<double>(done) / 1e3;
+	c.late_left[left_us < 50.0 ? 0 : left_us < 200.0 ? 1 : 2].fetch_add(1, std::memory_order_relaxed);
+}
+
 // The reader's registers no longer trusted (a parcel's start registers not the GPU thread's, or a handler's draw in an
 // open parcel changed them): the parcels it cut before its next sync, from the same registers, are passed unused, and
 // it goes out of step.
@@ -98,8 +118,14 @@ void WeaveOutOfStep() {
 // A parcel a worker is still on (Taken): waited for only when its pace so far (the time since it took the parcel over
 // the dwords it has reached) says it is done within Weave::WaitBudgetUs, and at most that long. Its state then.
 [[nodiscard]] uint32_t WeaveWait(const Weave::Parcel& parcel) {
-	constexpr int64_t budget_ns = int64_t {Weave::WaitBudgetUs} * 1000;
-	const auto        now       = WeaveNowNs();
+	// (KYTY_WEAVE_WAIT: up to min(its cap, 0.3 us a draw of the parcel), never under WaitBudgetUs; the GPU thread's own
+	// make of it costs ~0.58 us a draw (logs of 17/12, 12 threads: 0.577 us a draw without the weave). 0: WaitBudgetUs.)
+	const uint32_t cap_us    = Weave::WaitMaxUs();
+	const int64_t  budget_ns = cap_us == 0 ? int64_t {Weave::WaitBudgetUs} * 1000
+	                                       : std::max<int64_t>(int64_t {Weave::WaitBudgetUs} * 1000,
+	                                                           std::min<int64_t>(int64_t {cap_us} * 1000,
+	                                                                             int64_t {parcel.draws} * 300));
+	const auto     now       = WeaveNowNs();
 	const auto        words     = std::max<uint64_t>(static_cast<uint64_t>(parcel.end - parcel.first), 1u);
 	const auto        done      = std::min(parcel.progress.load(std::memory_order_relaxed), words);
 	const auto        elapsed   = std::max<int64_t>(now - parcel.taken_ns.load(std::memory_order_relaxed), 0);
@@ -110,10 +136,13 @@ void WeaveOutOfStep() {
 	for (const auto deadline = now + budget_ns;
 	     (state = parcel.state.load(std::memory_order_acquire)) == Weave::Parcel::Taken && WeaveNowNs() < deadline;)
 		_mm_pause();
-	// (KYTY_WEAVE_INFORME: lo que giro aqui.)
-	if (Weave::CensusOn())
+	// (KYTY_WEAVE_INFORME: lo que giro aqui, y si la espera acabo con la parcela hecha.)
+	if (Weave::CensusOn()) {
 		Weave::g_census.open_wait_ns.fetch_add(static_cast<uint64_t>(std::max<int64_t>(WeaveNowNs() - now, 0)),
 		                                       std::memory_order_relaxed);
+		(state == Weave::Parcel::Done ? Weave::g_census.wait_won : Weave::g_census.wait_lost)
+		    .fetch_add(1, std::memory_order_relaxed);
+	}
 	return state;
 }
 
@@ -466,7 +495,8 @@ void WeaveCensusReport() {
 		std::array<uint64_t, ids.size()>      counts {};
 		WeaveGpuCensus                        gpu {};
 		uint64_t open_wait_ns = 0, hold_wait_ns = 0, hold_waits = 0, worker_done = 0, worker_dropped = 0, worker_ns = 0,
-		         reader_lost = 0;
+		         reader_lost = 0, reader_ns = 0, adapt_cuts = 0, late_cut = 0, late_taken = 0, wait_won = 0, wait_lost = 0;
+		std::array<uint64_t, 3> late_left {};
 		std::array<uint64_t, Weave::CloseCauses> published {}, published_draws {}, short_parcels {}, short_draws {};
 		std::array<uint64_t, std::tuple_size_v<decltype(Weave::Census::holes)>> holes {};
 	};
@@ -488,6 +518,14 @@ void WeaveCensusReport() {
 	mark.worker_dropped = c.worker_dropped.load(std::memory_order_relaxed);
 	mark.worker_ns      = c.worker_ns.load(std::memory_order_relaxed);
 	mark.reader_lost    = c.reader_lost.load(std::memory_order_relaxed);
+	mark.reader_ns      = c.reader_ns.load(std::memory_order_relaxed);
+	mark.adapt_cuts     = c.adapt_cuts.load(std::memory_order_relaxed);
+	mark.late_cut       = c.late_cut.load(std::memory_order_relaxed);
+	mark.late_taken     = c.late_taken.load(std::memory_order_relaxed);
+	mark.wait_won       = c.wait_won.load(std::memory_order_relaxed);
+	mark.wait_lost      = c.wait_lost.load(std::memory_order_relaxed);
+	for (size_t k = 0; k < mark.late_left.size(); ++k)
+		mark.late_left[k] = c.late_left[k].load(std::memory_order_relaxed);
 	for (uint32_t k = 0; k < Weave::CloseCauses; ++k) {
 		mark.published[k]       = c.published[k].load(std::memory_order_relaxed);
 		mark.published_draws[k] = c.published_draws[k].load(std::memory_order_relaxed);
@@ -592,6 +630,23 @@ void WeaveCensusReport() {
 	            holes.empty() ? "-" : holes.c_str(), workers, static_cast<unsigned long long>(mark.worker_done - last.worker_done),
 	            static_cast<unsigned long long>(mark.worker_dropped - last.worker_dropped), worker_ms,
 	            pct(worker_ms, static_cast<double>(workers) * seconds * 1000.0), workers, seconds);
+	// La tercera: por que llegan tarde las parcelas y lo que hace KYTY_WEAVE_ADAPT.
+	const auto dl = [&](uint64_t now_value, uint64_t last_value) { return static_cast<unsigned long long>(now_value - last_value); };
+	std::printf("[weave] ritmo %.1f s: lector ocupado %.0f ms (%.0f %%); tarde: sin worker %llu, a medias %llu (le faltaban "
+	            "<50 us %llu, 50-200 us %llu, >=200 us %llu); esperas al abrir (KYTY_WEAVE_WAIT=%u us): ganadas %llu, perdidas %llu; "
+	            "parcelas pequenas (KYTY_WEAVE_ADAPT=%u llamadas) %llu; decidir una parcela en el hilo GPU %.1f us (%.3f ms "
+	            "por fotograma)\n",
+	            seconds, static_cast<double>(mark.reader_ns - last.reader_ns) / 1e6,
+	            pct(static_cast<double>(mark.reader_ns - last.reader_ns) / 1e6, seconds * 1000.0),
+	            dl(mark.late_cut, last.late_cut), dl(mark.late_taken, last.late_taken),
+	            dl(mark.late_left[0], last.late_left[0]), dl(mark.late_left[1], last.late_left[1]),
+	            dl(mark.late_left[2], last.late_left[2]), Weave::WaitMaxUs(), dl(mark.wait_won, last.wait_won),
+	            dl(mark.wait_lost, last.wait_lost), Weave::AdaptCalls(), dl(mark.adapt_cuts, last.adapt_cuts),
+	            mark.gpu.opens == last.gpu.opens || tsc_per_ms <= 0.0
+	                ? 0.0
+	                : static_cast<double>(mark.gpu.open_ticks - last.gpu.open_ticks) / tsc_per_ms * 1000.0 /
+	                      static_cast<double>(mark.gpu.opens - last.gpu.opens),
+	            tsc_per_ms <= 0.0 ? 0.0 : static_cast<double>(mark.gpu.open_ticks - last.gpu.open_ticks) / tsc_per_ms / frames);
 	std::fflush(stdout);
 	last = mark;
 }
@@ -646,6 +701,7 @@ void CommandProcessor::WeavePause() {
 	WeaveClose(false);
 	Weave::Pause();
 	g_weave_order.cursor = Weave::Published();
+	g_weave->gpu_cursor.store(g_weave_order.cursor, std::memory_order_relaxed); // (KYTY_WEAVE_ADAPT)
 }
 
 bool CommandProcessor::WeaveAt(Pm4Execution& execution) {
@@ -679,6 +735,7 @@ bool CommandProcessor::WeaveAt(Pm4Execution& execution) {
 	if (serial < 0) return outside();
 	auto& parcel = Weave::ParcelAt(static_cast<uint64_t>(serial));
 	++order.cursor;
+	if (Weave::AdaptCalls() != 0) g_weave->gpu_cursor.store(order.cursor, std::memory_order_relaxed); // (KYTY_WEAVE_ADAPT)
 	// (Not under a frame capture, a debug dump or the XPR capture, which see every draw on the normal path; not while
 	// predicated packets are skipped one by one; not with the native path off. A capture can begin while the game
 	// runs.)
@@ -690,11 +747,21 @@ bool CommandProcessor::WeaveAt(Pm4Execution& execution) {
 	}
 	auto state = parcel.state.load(std::memory_order_acquire);
 	if (state == Weave::Parcel::Taken) state = WeaveWait(parcel);
+	// (KYTY_WEAVE_INFORME: lo que cuesta decidir esta parcela, de aqui a su primer draw o a su rechazo.)
+	struct OpenTime {
+		uint64_t from = 0;
+		~OpenTime() {
+			if (from == 0) return;
+			g_weave_gpu_census.open_ticks += __rdtsc() - from;
+			++g_weave_gpu_census.opens;
+		}
+	} const open_time {Weave::CensusOn() ? __rdtsc() : 0};
 	if (state != Weave::Parcel::Done) {
 		// (Not done, its worker on it or not yet at it: dropped, its worker stops at its next draw, and the GPU thread
 		// makes it today's way.)
 		if (state == Weave::Parcel::Taken || state == Weave::Parcel::Cut)
 			LiveCounters::Add(LiveCounters::WeaveParcelsRefusedLate);
+		if (Weave::CensusOn()) WeaveCensusLate(parcel, state); // (KYTY_WEAVE_INFORME: sin worker o a medias, y lo que le faltaba)
 		Weave::PassParcel(parcel);
 		return outside();
 	}
@@ -748,6 +815,8 @@ int64_t CommandProcessor::WeaveFind(const Pm4Execution::BufferCursor& cursor) {
 		if (Weave::CensusOn()) ++(distrusted ? g_weave_gpu_census.passed_distrusted : g_weave_gpu_census.passed_behind);
 		Weave::PassParcel(parcel);
 	}
+	// (KYTY_WEAVE_ADAPT: where the GPU thread is, for the reader's cuts; a plain store, read as a heuristic.)
+	if (Weave::AdaptCalls() != 0) g_weave->gpu_cursor.store(order.cursor, std::memory_order_relaxed);
 	if (order.cursor < published) {
 		const auto& parcel = Weave::ParcelAt(order.cursor);
 		if (parcel.serial == order.cursor && parcel.sequence == g_weave_order.sequence && parcel.guest == base &&

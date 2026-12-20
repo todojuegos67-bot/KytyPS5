@@ -86,6 +86,11 @@ std::atomic<int64_t>* g_contract   = nullptr;
 thread_local Thread t_thread = Thread::None;
 Census              g_census;
 bool                g_census_on = false; // (KYTY_WEAVE_INFORME, leido en Start antes de los hilos del weave)
+uint32_t            g_adapt_calls = 0;   // (KYTY_WEAVE_ADAPT, el tamano pequeno; leido en Start, 0 apagado)
+uint32_t            g_wait_max_us = 0;   // (KYTY_WEAVE_WAIT: la espera mas larga al abrir; 0 = WaitBudgetUs, como antes)
+namespace {
+bool g_wake_one = false; // (KYTY_WEAVE_WAKE_ONE, leido en Start antes de los hilos)
+} // namespace
 
 namespace {
 
@@ -238,6 +243,13 @@ struct Runtime {
 	alignas(64) std::atomic<uint64_t> published {0};
 	alignas(64) std::atomic<uint64_t> take {0};
 	std::atomic<uint32_t> signal {0}, sleepers {0};
+	// KYTY_WEAVE_WAKE_ONE: each worker's own wake, and the ticket it blocks for (none: UINT64_MAX), so a parcel published
+	// wakes only the worker that waits for it, not every sleeper.
+	struct alignas(64) WorkerWake {
+		std::atomic<uint64_t> ticket {UINT64_MAX};
+		std::atomic<uint32_t> wake {0};
+	};
+	std::array<WorkerWake, MaxWorkers> worker_wakes;
 	// Slots released (the reader blocks on it while the slot it needs is not Free; `release_waiter` says so).
 	std::atomic<uint32_t> releases {0}, release_waiter {0};
 
@@ -282,6 +294,10 @@ void WakeAll(Runtime& r) {
 	r.wakes.notify_all();
 	r.signal.fetch_add(1, std::memory_order_seq_cst);
 	r.signal.notify_all();
+	for (auto& worker: r.worker_wakes) { // (KYTY_WEAVE_WAKE_ONE's own wakes too)
+		worker.wake.fetch_add(1, std::memory_order_seq_cst);
+		worker.wake.notify_all();
+	}
 	r.releases.fetch_add(1, std::memory_order_seq_cst);
 	r.releases.notify_all();
 }
@@ -363,12 +379,25 @@ void LeaveRenderCpus() {
 }
 
 // A worker, holding serial `ticket`: until that parcel is published (false: the stop).
-[[nodiscard]] bool WaitPublished(Runtime& r, uint64_t ticket) {
+[[nodiscard]] bool WaitPublished(Runtime& r, uint64_t ticket, uint32_t worker) {
 	for (uint32_t spin = 0; r.published.load(std::memory_order_acquire) <= ticket;) {
 		if (r.stopping.load(std::memory_order_acquire)) return false;
 		if (spin < IdleSpins && SpinGate::Open(false)) {
 			++spin;
 			SpinPause();
+			continue;
+		}
+		if (g_wake_one) {
+			// KYTY_WEAVE_WAKE_ONE: blocked on its own wake, its ticket posted. Its wake read first, then the ticket stored,
+			// then `published` loaded (all seq_cst); PublishParcel stores `published`, then loads the ticket: one of the two
+			// sees the other's store, and a bump after the ticket's store is after the wake's read here.
+			auto&      own  = r.worker_wakes[worker];
+			const auto seen = own.wake.load(std::memory_order_seq_cst);
+			own.ticket.store(ticket, std::memory_order_seq_cst);
+			if (r.published.load(std::memory_order_seq_cst) <= ticket && !r.stopping.load(std::memory_order_seq_cst))
+				own.wake.wait(seen, std::memory_order_seq_cst);
+			own.ticket.store(UINT64_MAX, std::memory_order_seq_cst);
+			spin = 0;
 			continue;
 		}
 		r.sleepers.fetch_add(1, std::memory_order_seq_cst);
@@ -397,7 +426,7 @@ void WorkerMain(Runtime& r, uint32_t worker) {
 	LeaveRenderCpus();
 	for (;;) {
 		const uint64_t ticket = r.take.fetch_add(1, std::memory_order_relaxed);
-		if (!WaitPublished(r, ticket)) return;
+		if (!WaitPublished(r, ticket, worker)) return;
 		const auto index  = static_cast<uint32_t>(ticket % ParcelSlots);
 		auto&      parcel = r.parcels[index];
 		// (Passed and its slot made over to a later parcel while this worker was away: that one is its own worker's.)
@@ -604,6 +633,30 @@ bool Start(const Bodies& bodies) {
 		g_census_on = std::strtol(informe, nullptr, 10) != 0;
 	else
 		g_census_on = true;
+	// (KYTY_WEAVE_WAKE_ONE: 1 por defecto; 0 despierta a todos los workers en cada parcela, como antes.)
+	{
+		const char* one = std::getenv("KYTY_WEAVE_WAKE_ONE");
+		g_wake_one      = one == nullptr || *one == '\0' || std::strtol(one, nullptr, 10) != 0;
+	}
+	// (KYTY_WEAVE_WAIT: 1 por defecto = hasta 50 us; 0 = WaitBudgetUs (20), como antes; 21-200 = ese tope en us.)
+	{
+		long asked = 1;
+		if (const char* wait = std::getenv("KYTY_WEAVE_WAIT"); wait != nullptr && *wait != '\0')
+			asked = std::strtol(wait, nullptr, 10);
+		g_wait_max_us = asked == 1 ? 50u : asked > static_cast<long>(WaitBudgetUs) && asked <= 200 ? static_cast<uint32_t>(asked) : 0u;
+	}
+	// (KYTY_WEAVE_ADAPT: sin poner o 0 apagado, como antes; 1, KYTY_WEAVE_CALLS / 2; 16-1024, ese tamano. Por debajo del
+	// tamano de siempre, o no hace nada. Apagado por defecto: el modelo con los ritmos del log 20261220-192647 gana con
+	// un coste de abrir parcela de ~5 us y pierde desde ~10 us; la linea [weave] ritmo mide ese coste.)
+	{
+		const uint32_t calls = kyty_local_weave_calls.load(std::memory_order_relaxed);
+		long           asked = 0;
+		if (const char* adapt = std::getenv("KYTY_WEAVE_ADAPT"); adapt != nullptr && *adapt != '\0')
+			asked = std::strtol(adapt, nullptr, 10);
+		uint32_t small = asked == 1 ? calls / 2u : asked >= 16 && asked <= 1024 ? static_cast<uint32_t>(asked) : 0u;
+		if (small != 0) small = std::max(small, ShortestParcel);
+		g_adapt_calls = small != 0 && small < calls ? small : 0u;
+	}
 	auto* r    = new Runtime;
 	r->bodies  = bodies;
 	r->workers = g_workers;
@@ -632,6 +685,10 @@ bool Start(const Bodies& bodies) {
 	}
 	std::printf("Weave: on (KYTY_WEAVE=1): %u workers, %u calls a parcel, the GPU thread's core %s\n", r->workers,
 	            kyty_local_weave_calls.load(std::memory_order_relaxed), CoreText().c_str());
+	std::printf("Weave: KYTY_WEAVE_ADAPT=%u (parcelas de %u llamadas con el hilo de GPU cerca del lector; 0 apagado), "
+	            "KYTY_WEAVE_WAIT=%u us (0 = %u us, como antes), KYTY_WEAVE_WAKE_ONE=%d, KYTY_WEAVE_INFORME=%d\n",
+	            g_adapt_calls != 0 ? 1u : 0u, g_adapt_calls, g_wait_max_us, WaitBudgetUs, g_wake_one ? 1 : 0,
+	            g_census_on ? 1 : 0);
 	std::fflush(stdout);
 	return decide(true);
 }
@@ -992,6 +1049,16 @@ void PublishParcel(Parcel& parcel) noexcept {
 	}
 	LiveCounters::Add(LiveCounters::WeaveParcels);
 	parcel.state.store(Parcel::Cut, std::memory_order_release);
+	if (g_wake_one) {
+		// KYTY_WEAVE_WAKE_ONE: only a worker blocked for this serial (or an older one) is woken (WaitPublished's order).
+		r->published.store(parcel.serial + 1, std::memory_order_seq_cst);
+		for (uint32_t worker = 0; worker < r->workers; ++worker)
+			if (auto& own = r->worker_wakes[worker]; own.ticket.load(std::memory_order_seq_cst) <= parcel.serial) {
+				own.wake.fetch_add(1, std::memory_order_seq_cst);
+				own.wake.notify_one();
+			}
+		return;
+	}
 	r->published.store(parcel.serial + 1, std::memory_order_release);
 	r->signal.fetch_add(1, std::memory_order_seq_cst);
 	// (Every sleeper: each waits for its own serial.)

@@ -103,6 +103,9 @@ reads them.
 | `KYTY_WEAVE` | 0 or 1, 1 (the Steam Deck build 0) | The weave on (1) where its start gates let it (section 6), or off |
 | `KYTY_WEAVE_WORKERS` | 0 (auto) or 1-8, 0 | The workers. Auto: the logical CPUs of the performance cores less 8, at most 8 (8 on 16 logical CPUs, 4 on 12). Auto under 2 stands the weave down; a number set here lifts that check. Where the core classes are not known every core counts |
 | `KYTY_WEAVE_CALLS` | 16-1024, 128 | The table calls in one parcel |
+| `KYTY_WEAVE_ADAPT` | 0, 1 or 16-1024, 0 (to be decided by the `[weave] ritmo` line's cost to decide a parcel) | With the GPU thread near the reader (under workers x `KYTY_WEAVE_CALLS` calls of published parcels ahead of it), parcels of `KYTY_WEAVE_CALLS` / 2 calls (1) or of the number given, so a worker ends one before the GPU thread gets there; 0 cuts at `KYTY_WEAVE_CALLS` only. Only where the reader cuts changes |
+| `KYTY_WEAVE_WAIT` | 0, 1 or 21-200, 1 | The GPU thread's wait at an open for a worker still on the parcel, by the worker's pace: up to min(cap, 0.3 us a draw of the parcel), never under 20 us; 1 is a 50 us cap, 0 the 20 us of before |
+| `KYTY_WEAVE_WAKE_ONE` | 0 or 1, 1 | A parcel published wakes only the worker blocked for it (its own wake and ticket), not every sleeper; 0 wakes them all |
 | `KYTY_WEAVE_INFORME` | 0 or 1, 1 | The two `[weave]` lines every 5 s (section 8): counts only, nothing done differently; 0 counts nothing |
 | `KYTY_RENDER_CORE` | `<cpu>` (1-63), `auto`, `off` or 0 | The GPU thread's core kept for it alone (section 4). Unset: `auto` while the weave runs, else not kept (the Steam Deck build keeps its 2) |
 | `KYTY_RENDER_CPUS` | a CPU list | Upstream's, unchanged. When it is set, an unset `KYTY_RENDER_CORE` stays unset under the weave (the GPU thread was placed by hand) |
@@ -274,6 +277,9 @@ submission, from the counts since the last ones:
   by a packet, at the submission's end) and in parcels under 16 draws it leaves to the GPU thread; how often it lost
   step; the packets that close parcels, as `NAME short draws/short parcels/published parcels`, the six that leave
   most draws to the GPU thread; the holes by reason; the workers' parcels made, dropped half made, and their busy time.
+- `[weave] ritmo <s> s: ...`: the reader's busy time; the parcels refused late, with no worker yet or half made, and
+  how much the half-made ones had left by their pace (<50 us, 50-200 us, more); the waits at an open that ended with the
+  parcel done (won) or not (lost); the small parcels `KYTY_WEAVE_ADAPT` cut; the GPU thread's cost to decide a parcel.
 
 **The spin gate.** The reader and the workers spin for work only while the spin gate is open (`spin-gate.h`,
 `KYTY_SPIN_GATE`), and block otherwise. The gate stops only the spinning: a worker takes and makes its parcel while

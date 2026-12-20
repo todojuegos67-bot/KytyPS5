@@ -128,6 +128,12 @@ struct WeaveCp {
 	std::array<std::unique_ptr<CommandProcessor>, Weave::MaxWorkers> workers;
 	// The submission the GPU thread is in (the scout's numbering).
 	std::atomic<uint64_t> gpu_sequence {0};
+	// KYTY_WEAVE_ADAPT: the serial of the next parcel the GPU thread meets (its order's cursor, stored as it moves);
+	// the reader's, its calls published so far and, by slot, those published before each parcel (a heuristic only:
+	// where the reader cuts, never what any parcel holds).
+	std::atomic<uint64_t>                       gpu_cursor {0};
+	uint64_t                                    published_calls = 0;
+	std::array<uint64_t, Weave::ParcelSlots>    calls_at {};
 	// The reader's syncs taken (a parcel's generation: those before it was cut), and the GPU thread's requests that it
 	// go out of step.
 	std::atomic<uint64_t> generation {0}, force_out {0};
@@ -284,6 +290,19 @@ void CommandProcessor::WeaveRead() {
 	}
 }
 
+// KYTY_WEAVE_ADAPT, the reader: whether the GPU thread is near, fewer than `lead` calls of published parcels ahead of it
+// (none ahead: near). A heuristic: a stale read only moves where the reader cuts.
+[[nodiscard]] static bool WeaveReaderNear(uint64_t lead) {
+	const auto& weave     = *g_weave;
+	const auto  published = Weave::Published();
+	const auto  cursor    = weave.gpu_cursor.load(std::memory_order_relaxed);
+	if (cursor >= published) return true;
+	// (Over a ring of slots apart the GPU thread is behind by more than a ring: far. Not reached, as the reader waits for
+	// the slot.)
+	if (published - cursor >= Weave::ParcelSlots) return false;
+	return weave.published_calls - weave.calls_at[cursor % Weave::ParcelSlots] < lead;
+}
+
 // The reader's processor: `copy` (the bytes of `guest`'s commands) read from dword `from`, its parcels published. True:
 // read to its end, the registers there the stream's; false: stopped at dword `stopped_at`.
 bool CommandProcessor::WeaveReadFrom(uint64_t sequence, const uint32_t* guest,
@@ -292,6 +311,24 @@ bool CommandProcessor::WeaveReadFrom(uint64_t sequence, const uint32_t* guest,
 	const auto* const base      = copy->data();
 	const auto        total     = static_cast<uint32_t>(copy->size());
 	const uint32_t    max_calls = kyty_local_weave_calls.load(std::memory_order_relaxed);
+	// (KYTY_WEAVE_INFORME: the reader's time in here.)
+	struct ReadTime {
+		std::chrono::steady_clock::time_point from;
+		bool                                  on;
+		~ReadTime() {
+			if (on)
+				Weave::g_census.reader_ns.fetch_add(
+				    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+				                              std::chrono::steady_clock::now() - from)
+				                              .count()),
+				    std::memory_order_relaxed);
+		}
+	};
+	const ReadTime read_time {Weave::CensusOn() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {},
+	                          Weave::CensusOn()};
+	// (KYTY_WEAVE_ADAPT: the small parcel's calls, 0 off; and the lead, in calls, under which the GPU thread is near.)
+	const uint32_t adapt_calls = Weave::AdaptCalls() < max_calls ? Weave::AdaptCalls() : 0u;
+	const uint64_t adapt_lead  = uint64_t {max_calls} * std::max<uint32_t>(Weave::Workers(), 1u);
 	Weave::Parcel*    parcel    = nullptr;
 	// A row of DRAW_INDEX_INDIRECT the native entry takes as one call: its packets so far, the dword after its last,
 	// and the words its packets share.
@@ -322,10 +359,15 @@ bool CommandProcessor::WeaveReadFrom(uint64_t sequence, const uint32_t* guest,
 		auto&          cut   = *std::exchange(parcel, nullptr);
 		const uint32_t draws = cut.draws;
 		const bool     short_parcel = draws < Weave::ShortestParcel;
-		if (short_parcel)
+		if (short_parcel) {
 			Weave::AbandonParcel(cut);
-		else
+		} else {
+			// (KYTY_WEAVE_ADAPT: the calls published before it, by its slot, read before the publish lets it go.)
+			auto& weave                                          = *g_weave;
+			weave.calls_at[cut.serial % Weave::ParcelSlots]      = weave.published_calls;
+			weave.published_calls                               += cut.calls;
 			Weave::PublishParcel(cut);
+		}
 		if (census) {
 			auto& c = Weave::g_census;
 			const auto at = std::min(cause, Weave::CloseCauses - 1);
@@ -366,6 +408,13 @@ bool CommandProcessor::WeaveReadFrom(uint64_t sequence, const uint32_t* guest,
 			const bool continues = indirect && row != 0 && row < NativeDrawArgs::MaxDraws && at == row_next &&
 			                       packet[2] == row_words[0] && packet[3] == row_words[1] && packet[4] == row_words[2];
 			if (parcel != nullptr && !continues && parcel->calls >= max_calls) close(Weave::CloseFull);
+			// KYTY_WEAVE_ADAPT: with the GPU thread close behind (fewer than a full parcel a worker published ahead of
+			// it), a small parcel, so a worker ends it before the GPU thread gets there and the others work beside it.
+			if (parcel != nullptr && !continues && adapt_calls != 0 && parcel->calls >= adapt_calls &&
+			    WeaveReaderNear(adapt_lead)) {
+				if (census) Weave::g_census.adapt_cuts.fetch_add(1, std::memory_order_relaxed);
+				close(Weave::CloseFull);
+			}
 			if (parcel == nullptr && !open(at)) {
 				stop = true;
 				break;
