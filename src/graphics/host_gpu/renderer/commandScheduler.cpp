@@ -296,6 +296,12 @@ void CommandScheduler::DeferrableFlush() {
 	Flush();
 }
 
+void CommandScheduler::FlushForResults() {
+	if (Rec() != nullptr || m_command.IsInvalid()) return;
+	CheckActive();
+	Flush();
+}
+
 void CommandScheduler::FlushDeferred() {
 	if (m_flush_deferred) Flush();
 }

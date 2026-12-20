@@ -209,6 +209,9 @@ public:
 	[[nodiscard]] bool FlushResultSnapshots(CommandBuffer& command) {
 		return m_snap_pending && FlushResultSnapshotsNow(command) != 0;
 	}
+	// KYTY_SNAP_ENVIO: whether the buffer holding the copies just recorded is submitted now (GPU thread; at most
+	// KYTY_SNAP_ENVIO_MAX a frame, 32 by default; the count restarts at each flip, SnapshotFrameSlow).
+	[[nodiscard]] bool SnapSubmitWanted();
 	// GPU thread: retire a pending guest read before touching overlapping backing.
 	// With no range, drain before mapping changes, unknown BDA access, or shutdown.
 	// `gpu_write`: the range is about to be written by the GPU again; a read whose
@@ -628,6 +631,7 @@ private:
 	uint64_t                         m_snap_verify_count = 0;
 	int64_t                          m_snap_mode         = 0;
 	bool                             m_snap_on           = false; // marks, notes and invalidations
+	uint32_t                         m_snap_submits      = 0;     // KYTY_SNAP_ENVIO: submissions this frame
 	bool                             m_snap_pending      = false; // pages noted for the open buffer
 	bool                             m_snap_copied       = false; // copies recorded into the open buffer
 	[[gnu::noinline]] void           SnapshotFrameSlow();

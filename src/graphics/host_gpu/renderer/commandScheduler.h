@@ -43,6 +43,10 @@ public:
 	// The deferred flush, if one is pending (before the GPU thread waits for work).
 	void           FlushDeferred();
 	[[nodiscard]] bool FlushPending() const noexcept { return m_flush_deferred; }
+	// (KYTY_SNAP_ENVIO) The open buffer submitted now because it holds copies of GPU results the game will read
+	// (result snapshots): their tick is then this buffer's, not that of the draws recorded after them. The GPU thread's
+	// own buffer only (no recorder); nothing else changes: the same commands in the same order, one more submission.
+	void           FlushForResults();
 	CommandBuffer& BeginCommand();
 	uint64_t       Submit(SubmitInfo submit = {});
 	// Deferred callbacks can observe an externally owned drain, but cannot initiate shutdown:

@@ -1343,10 +1343,36 @@ bool BufferCache::TryGuestReadFromFeedback(uint64_t vaddr, uint64_t size, bool i
 	return true;
 }
 
+// KYTY_SNAP_ENVIO (local/lecturas-gpu.h: log 20261220-224253-683, puente del dragon: "instantanea-espera" 6,5 lecturas por
+// fotograma a ~6 ms cada una, 38-43 ms/fot de los hilos del juego en MasterSemaphore::Wait). La copia de la instantanea se
+// graba tras la barrera global del juego, pero el buffer sigue abierto (CompleteDraws/CompleteDispatch lo alargan hasta 8
+// lotes mientras la GPU esta ocupada, KYTY_FLUSH_DEFER difiere las etiquetas): su tick es el del buffer entero, con todos
+// los draws grabados despues. Enviado justo tras la copia, el tick es el de la copia. Mismos comandos, mismo orden, mismos
+// datos: solo un envio mas (en una barrera global, donde la GPU ya se vacia). 0: como antes.
+bool BufferCache::SnapSubmitWanted() {
+	static const uint32_t limite = [] {
+		const char* v   = std::getenv("KYTY_SNAP_ENVIO");
+		const char* max = std::getenv("KYTY_SNAP_ENVIO_MAX");
+		const bool  on  = v == nullptr || v[0] == '\0' || v[0] != '0';
+		uint32_t    n   = max != nullptr && max[0] != '\0' ? static_cast<uint32_t>(std::strtoul(max, nullptr, 10)) : 32u;
+		if (!on) n = 0;
+		std::printf("[snap-envio] KYTY_SNAP_ENVIO=%s: %s (hasta %u envios por fotograma)\n", v != nullptr ? v : "(sin poner, 1)",
+		            n != 0 ? "el buffer con copias de resultados que el juego lee se envia en cuanto se graban" : "apagado (como antes)",
+		            n);
+		std::fflush(stdout);
+		return n;
+	}();
+	if (limite == 0 || !GuestGpu::IsGpuThread() || m_snap_submits >= limite) return false;
+	++m_snap_submits;
+	LecturasGpu::EnvioAdelantado();
+	return true;
+}
+
 // KYTY_RESULT_SNAPSHOTS (src/local/result-snapshots.h): the GPU thread's, as copy feedback's. At each flip: the value for
 // the next frame. Back to 0, nothing stays indexed, pending or marked, and no hook runs; the ring and its pins stay.
 void BufferCache::SnapshotFrameSlow() {
 	if (!GuestGpu::IsGpuThread()) return; // (a pass on another thread: not the GPU thread's frame)
+	m_snap_submits = 0; // (KYTY_SNAP_ENVIO: the count is a frame's)
 	auto mode = m_snap_switch->load(std::memory_order_relaxed);
 	if (mode < 0 || mode > 2 || ::kyty_local_speculate_mode.load(std::memory_order_relaxed) == 4) mode = 0;
 	if (mode == 0) {

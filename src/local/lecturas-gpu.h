@@ -90,6 +90,7 @@ struct Totales {
 	std::atomic<uint64_t> orden1_ns {0}, copia_ns {0}, orden2_ns {0};
 	std::array<std::atomic<uint64_t>, Comos> como_n {}, como_ns {};
 	std::atomic<uint64_t> escrituras_grandes {0}, escritura_grande_max {0};
+	std::atomic<uint64_t> envios_adelantados {0}; // KYTY_SNAP_ENVIO
 };
 inline Totales g_t;
 
@@ -134,6 +135,12 @@ inline void Acaba(uint64_t rip, uint64_t ns) noexcept {
 inline void EscrituraGrande(uint64_t bytes) noexcept {
 	g_t.escrituras_grandes.fetch_add(1, std::memory_order_relaxed);
 	Max(g_t.escritura_grande_max, bytes);
+}
+
+// KYTY_SNAP_ENVIO: un buffer enviado en cuanto tuvo copias de resultados que el juego lee (se cuenta aunque la linea este
+// apagada: un incremento en el hilo GPU, pocas veces por fotograma).
+inline void EnvioAdelantado() noexcept {
+	g_t.envios_adelantados.fetch_add(1, std::memory_order_relaxed);
 }
 
 // Hilo de render, en cada flip (`flips`: los de la sesion): la linea cada 5 s.
@@ -246,6 +253,9 @@ inline void Informe(uint64_t flips) noexcept {
 		                    " | instantaneas: %llu escrituras de la GPU de mas de 64 KiB en bloques leidos (mayor %llu KiB), sin apuntar",
 		                    static_cast<unsigned long long>(g),
 		                    static_cast<unsigned long long>(g_t.escritura_grande_max.exchange(0, std::memory_order_relaxed) >> 10u));
+	if (const uint64_t e = g_t.envios_adelantados.exchange(0, std::memory_order_relaxed); at > 0 && static_cast<size_t>(at) < sizeof(linea))
+		at += std::snprintf(linea + at, sizeof(linea) - static_cast<size_t>(at), " | envios adelantados (KYTY_SNAP_ENVIO) %.1f/fot",
+		                    static_cast<double>(e) / fot);
 	std::printf("%s\n", linea);
 	std::fflush(stdout);
 }

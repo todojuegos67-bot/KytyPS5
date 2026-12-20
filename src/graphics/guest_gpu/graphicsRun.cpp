@@ -4371,6 +4371,14 @@ void CommandProcessor::EmitGlobalBarrier() {
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
 		CurrentBuffer().BarrierWork() = LocalVulkanRecording::RecordedWork();
 #endif
+		// KYTY_SNAP_ENVIO (1 por defecto; 0 como antes): el buffer con esas copias se envia ya, para que su tick (el que
+		// espera la lectura del juego, "instantanea-espera") no incluya los draws que se graben despues en el mismo buffer.
+		// (Sin el cerrojo del render, como CompleteDraws envia: nada mas se graba en esta funcion.)
+		if (Spec::Current() == nullptr && CommandScheduler::ThreadRecorder() == nullptr &&
+		    m_renderer.GetBufferCache().SnapSubmitWanted()) {
+			lock.reset();
+			GetScheduler().FlushForResults();
+		}
 	}
 }
 
