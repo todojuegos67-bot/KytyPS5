@@ -1378,6 +1378,13 @@ void MakeAboveGameThread() {
 	(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 }
 
+bool SetThreadPriorityOf(uint64_t handle, int level) {
+	const int priority = level <= PriorityBelowNormal ? THREAD_PRIORITY_BELOW_NORMAL
+	                     : level >= PriorityHighest   ? THREAD_PRIORITY_HIGHEST
+	                                                  : THREAD_PRIORITY_NORMAL;
+	return handle != 0 && SetThreadPriority(reinterpret_cast<HANDLE>(handle), priority) != 0;
+}
+
 NormalPriority::NormalPriority() {
 	m_saved   = GetThreadPriority(GetCurrentThread());
 	m_changed = m_saved != THREAD_PRIORITY_ERROR_RETURN && m_saved > THREAD_PRIORITY_NORMAL &&
@@ -3689,6 +3696,10 @@ void MakeCriticalThread() {
 }
 
 void MakeAboveGameThread() {}
+
+bool SetThreadPriorityOf(uint64_t /*handle*/, int /*level*/) {
+	return false;
+}
 
 // (Linux: back to a nice value below 0 is allowed again, RLIMIT_NICE having allowed it the first time.)
 NormalPriority::NormalPriority() {

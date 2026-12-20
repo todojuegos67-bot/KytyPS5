@@ -85,6 +85,8 @@ default); `-Set KYTY_WEAVE=0` turns it off. Check the log before trusting a numb
   thread's core: 2 on an 8-core CPU with SMT);
 - at the first draw: `Weave: on (KYTY_WEAVE=1): 8 workers, 128 calls a parcel, the GPU thread's core
   KYTY_RENDER_CORE=auto`, then lines for its own switches (section 3), each with its value;
+- right after it, `Weave: pocos hilos: <n> CPUs logicas de rendimiento, tabla ..., workers con prioridad baja|normal ...,
+  arbitro encendido|apagado ...` (the few-threads table, the workers' priority and the arbiter, section 4b);
 - no `Weave:` stand-down line (section 6).
 
 The counters (section 8) are read with the live command `measure <s>`. They are counted once a parcel or a strand,
@@ -101,7 +103,10 @@ reads them.
 | switch | values, default | what it does |
 |---|---|---|
 | `KYTY_WEAVE` | 0 or 1, 1 (the Steam Deck build 0) | The weave on (1) where its start gates let it (section 6), or off |
-| `KYTY_WEAVE_WORKERS` | 0 (auto) or 1-8, 0 | The workers. Auto: the logical CPUs of the performance cores less 8, at most 8 (8 on 16 logical CPUs, 4 on 12). Auto under 2 stands the weave down; a number set here lifts that check. Where the core classes are not known every core counts |
+| `KYTY_WEAVE_WORKERS` | 0 (auto) or 1-8, 0 | The workers. Auto: the logical CPUs of the performance cores less 8, at most 8 (8 on 16 logical CPUs, 4 on 12). With the few-threads table (`KYTY_WEAVE_POCOS`, Windows): 10-11 logical CPUs 3, 8-9 2, under 8 the weave stands down (on 6 the model gives +0.4 to -1.0 ms and the kept core leaves the game 4 CPUs of 6: not shown to gain); without it (Linux, or `KYTY_WEAVE_POCOS=0`) auto under 2 stands it down, as before. A number set here lifts that check. Where the core classes are not known every core counts |
+| `KYTY_WEAVE_POCOS` | 0 or 1, 1 on Windows (Linux: 0) | The few-threads table above (`src/local/weave-pocos-hilos.h`). Under 12 logical CPUs of the performance class it also sets the next two switches' defaults; 0 is the table and the defaults of before. 12 or more: nothing changes |
+| `KYTY_WEAVE_PRIORIDAD` | 0 or 1, 1 with the few-threads table under 12 logical CPUs, else 0 | The workers at `THREAD_PRIORITY_BELOW_NORMAL`: they give way to the game's threads. A safepoint or a pause that has to sleep for a worker inside a draw raises it to `HIGHEST` until it leaves (a count and a lock a worker, so two waits never undo each other) |
+| `KYTY_WEAVE_ARBITRO` | 0 or 1, 1 with the few-threads table under 12 logical CPUs, else 0 | The arbiter: section 4b |
 | `KYTY_WEAVE_CALLS` | 16-1024, 128 | The table calls in one parcel |
 | `KYTY_WEAVE_ADAPT` | 0, 1 or 16-1024, 0 (to be decided by the `[weave] ritmo` line's cost to decide a parcel) | With the GPU thread near the reader (under workers x `KYTY_WEAVE_CALLS` calls of published parcels ahead of it), parcels of `KYTY_WEAVE_CALLS` / 2 calls (1) or of the number given, so a worker ends one before the GPU thread gets there; 0 cuts at `KYTY_WEAVE_CALLS` only. Only where the reader cuts changes |
 | `KYTY_WEAVE_WAIT` | 0, 1 or 21-200, 1 | The GPU thread's wait at an open for a worker still on the parcel, by the worker's pace: up to min(cap, 0.3 us a draw of the parcel), never under 20 us; 1 is a 50 us cap, 0 the 20 us of before |
@@ -164,7 +169,28 @@ While the weave runs, the GPU thread gets one physical core to itself, as `KYTY_
 - **Linux**: upstream's body (the GPU thread on its CPU, `Kyty.CoreKeeper` moving other threads off the core every
   250 ms), with `auto` read from the sysfs topology and the performance class from `/sys/devices/cpu_core/cpus` where
   there is one. Each weave thread leaves the GPU thread's CPUs it was born on (`AvoidCpuList`).
-- **No worker or the reader is pinned.**
+- **No worker or the reader is pinned.** The GPU thread's core stays whole under the few-threads table too: in the model
+  (`tools/weave-sim-pocos-hilos.py`) a weave thread on its SMT sibling slows the GPU thread more than it saves it at any
+  SMT cost from 10 to 30 %, since a worker spends ~1.7 us a draw where the GPU thread's own draw is ~0.58 us.
+
+## 4b. Few threads: the arbiter (`KYTY_WEAVE_ARBITRO`)
+
+Under 12 logical CPUs the weave only gains where the game leaves CPU free, which depends on the CPU and the scene. The
+arbiter measures it in the session, on the GPU thread at each queue-0 submission (`weave-order.inc`,
+`WeaveArbiterWantsOn`; the logic in `weave-pocos-hilos.h`, tested by `tools/weave-pocos-hilos-test.cpp` and
+`tools/weave-pocos-hilos-mutantes.sh`):
+- 1,800 frames after the weave starts, and only while the scene has load (6,000 table draws a frame or more, no frame
+  over 50 ms in a 60-frame look), it runs pairs of 90-frame windows without and with the weave, in ABBA order, the
+  first 20 frames of each not counted. A window without the weave is the live mode-4 pause (`WeavePause`), and the one
+  with it its resume, between submissions.
+- Each window: the render thread's busy time a frame (the frame less its wait for the game's work,
+  `LiveControl::g_render_idle_ns`), the frame time, the table draws a frame and the longest frame. A pair counts when
+  both windows have the load, no frame over 50 ms and draws within 15 % of each other.
+- With 4 pairs: the weave stays on if the median render-thread gain is 3 % or more and the frame time is not worse by
+  more than 1 %; otherwise it stays paused for the session and the GPU thread's core goes back to every thread
+  (`ReleaseRenderCore`, as with `KYTY_WEAVE=0`). After 24 pairs that don't count it gives up and leaves the weave on.
+- Lines: `[weave] arbitro: par medido | sin weave: ... | con weave: ...` for each pair, then `[weave] arbitro: SE QUEDA
+  ENCENDIDO ...` or `[weave] arbitro: SE APAGA el resto de la sesion ...`.
 - `KYTY_RENDER_CORE=off` turns placement off under the weave. `KYTY_RENDER_CORE=auto` asks for it in any mode.
 
 **A changed meaning on Windows.** Before this change `KeepRenderCoreAlone` did nothing on Windows, so
@@ -199,7 +225,7 @@ Each prints one line and the run stays in mode 0.
 | when | line |
 |---|---|
 | `KYTY_SPECULATE=4` in effect after its start-up gates | `Weave: stands down: KYTY_SPECULATE=4 is on (one parallel path at a time). This run stays in mode 0.` |
-| auto workers under 2 (fewer than 10 logical CPUs on the performance cores) | `Weave: stands down: <n> logical CPUs on the performance cores, under the 10 it needs (KYTY_WEAVE_WORKERS lifts the check). This run stays in mode 0.` |
+| no auto workers (under 8 logical CPUs on the performance cores with the few-threads table, under 10 without it) | `Weave: stands down: <n> logical CPUs on the performance cores, under the 8 it needs (KYTY_WEAVE_WORKERS lifts the check). This run stays in mode 0.` (10 without the table) |
 | `KYTY_SCOUT=0` (the Steam Deck build's default) | `Weave: needs the scout (KYTY_SCOUT=0). This run stays in mode 0.` |
 | the recording or the table path off | `Weave: needs KYTY_VULKAN_RECORDING, KYTY_TABLE_XPR and KYTY_NATIVE_XPR. This run stays in mode 0.` |
 | a build without the Vulkan recording (non-x86-64 builds) | `Weave: needs the Vulkan recording (this build has none). This run stays in mode 0.` |

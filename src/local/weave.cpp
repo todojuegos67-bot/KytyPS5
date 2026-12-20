@@ -32,6 +32,7 @@
 #include "speculation-ram-gate.h"
 #include "spin-gate.h"
 #include "weave-parcel.h"
+#include "weave-pocos-hilos.h"
 #if defined(KYTY_LOCAL_VULKAN_RECORDING)
 #include "vulkan-recording.h"
 #endif
@@ -90,6 +91,38 @@ uint32_t            g_adapt_calls = 0;   // (KYTY_WEAVE_ADAPT, el tamano pequeno
 uint32_t            g_wait_max_us = 0;   // (KYTY_WEAVE_WAIT: la espera mas larga al abrir; 0 = WaitBudgetUs, como antes)
 namespace {
 bool g_wake_one = false; // (KYTY_WEAVE_WAKE_ONE, leido en Start antes de los hilos)
+// (weave-pocos-hilos) KYTY_WEAVE_POCOS: la tabla de workers de pocos hilos (Windows: 1 por defecto; 0 la de antes, y
+// entonces nada de lo de abajo cambia). Leido en ApplyStartGates.
+bool g_pocos_table = false;
+// Con pocos hilos (menos de 12 CPUs logicas de rendimiento y la tabla de pocos): los workers con prioridad baja
+// (KYTY_WEAVE_PRIORIDAD: sin poner, asi; 0 normal como antes; 1 baja tambien con 12 o mas) y el arbitro
+// (KYTY_WEAVE_ARBITRO: sin poner, asi; 0 apagado; 1 tambien con 12 o mas). Decididos en ApplyStartGates.
+bool g_low_priority = false;
+bool g_arbiter      = false;
+// Cada worker con prioridad baja: su handle (LocalPlatform::CurrentThreadHandle, guardado por el antes de su primer
+// draw) y las esperas que lo han subido (Hold::Open, Pause).
+std::array<std::atomic<uint64_t>, MaxWorkers> g_worker_handles {};
+PocosHilos::Boosts<MaxWorkers>                g_boosts;
+
+void SetWorkerPriority(uint32_t worker, bool up) {
+	if (const auto handle = g_worker_handles[worker].load(std::memory_order_acquire); handle != 0)
+		(void)LocalPlatform::SetThreadPriorityOf(handle,
+		                                         up ? LocalPlatform::PriorityHighest : LocalPlatform::PriorityBelowNormal);
+}
+// Una espera del hilo GPU (u otro que sostiene) a un worker con prioridad baja que esta dentro de un draw: sube mientras
+// dura, para que un hilo del juego no lo deje parado a mitad (la espera seria un turno entero del planificador).
+void BoostUp(uint32_t worker) {
+	if (g_low_priority) g_boosts.Up(worker, SetWorkerPriority);
+}
+void BoostDown(uint32_t worker) {
+	if (g_low_priority) g_boosts.Down(worker, SetWorkerPriority);
+}
+
+// Un interruptor de pocos hilos: sin poner o vacio `fallback`; si no, distinto de 0.
+[[nodiscard]] bool PocosSwitch(const char* name, bool fallback) {
+	const char* text = std::getenv(name);
+	return text == nullptr || *text == '\0' ? fallback : std::strtol(text, nullptr, 10) != 0;
+}
 } // namespace
 
 namespace {
@@ -424,6 +457,13 @@ void WorkerMain(Runtime& r, uint32_t worker) {
 	LocalPlatform::SetThreadName(name);
 	t_thread = Thread::Worker;
 	LeaveRenderCpus();
+	// (weave-pocos-hilos) Con pocos hilos, prioridad baja: cede la CPU a los hilos del juego. Antes de su primer draw, y
+	// su handle despues: una espera que lo sube (BoostUp) solo llega con el ya bajado.
+	if (g_low_priority) {
+		const auto handle = LocalPlatform::CurrentThreadHandle();
+		(void)LocalPlatform::SetThreadPriorityOf(handle, LocalPlatform::PriorityBelowNormal);
+		g_worker_handles[worker].store(handle, std::memory_order_release);
+	}
 	for (;;) {
 		const uint64_t ticket = r.take.fetch_add(1, std::memory_order_relaxed);
 		if (!WaitPublished(r, ticket, worker)) return;
@@ -508,9 +548,20 @@ uint32_t PerformanceCpus() {
 
 // The workers the performance cores spare after the GPU thread's core, the recording and upload workers, the reader and
 // the game's threads: their logical CPUs less 8, at most 8 (8 on a 16-thread CPU, 4 on a 6-core with SMT). Under 2 the
-// weave stands down.
+// weave stands down. (weave-pocos-hilos) With the few-threads table (Windows, KYTY_WEAVE_POCOS unset or 1): 10-11 -> 3,
+// 8-9 -> 2, under 8 -> 0 (weave-pocos-hilos.h; workers then at a low priority and the arbiter on).
+[[nodiscard]] bool PocosTable() {
+#if defined(_WIN32)
+	return PocosSwitch("KYTY_WEAVE_POCOS", true);
+#else
+	return false; // (Linux: the table of before; nothing of the few-threads work was measured there)
+#endif
+}
 uint32_t AutoWorkers(uint32_t cpus) {
-	return cpus > 8 ? std::min(MaxWorkers, cpus - 8) : 0;
+	return PocosHilos::AutoWorkers(cpus, PocosTable(), MaxWorkers);
+}
+[[nodiscard]] uint32_t AutoMinimum() {
+	return PocosTable() ? 1u : 2u;
 }
 
 } // namespace
@@ -538,7 +589,8 @@ bool Predicted() {
 		const bool  few     = (named == nullptr || *named == '\0') && cpus != 0 && cpus < 3u + threads + 2u;
 		if (!SpeculationRamGate::StandsDown() && !few) return false;
 	}
-	if (value("KYTY_WEAVE_WORKERS", now(kyty_local_weave_workers)) == 0 && AutoWorkers(PerformanceCpus()) < 2) return false;
+	if (value("KYTY_WEAVE_WORKERS", now(kyty_local_weave_workers)) == 0 && AutoWorkers(PerformanceCpus()) < AutoMinimum())
+		return false;
 	return value("KYTY_SCOUT", now(kyty_local_scout_mode)) != 0 &&
 	       value("KYTY_VULKAN_RECORDING", now(kyty_local_vulkan_recording_mode)) != 0 &&
 	       value("KYTY_TABLE_XPR", now(kyty_local_table_xpr_mode)) != 0 &&
@@ -561,18 +613,23 @@ void ApplyStartGates() {
 	g_cpus = PerformanceCpus();
 	// The workers: KYTY_WEAVE_WORKERS, or AutoWorkers; a count set lifts the check.
 	uint32_t workers = kyty_local_weave_workers.load(std::memory_order_relaxed);
+	g_pocos_table    = PocosTable();
 	if (workers == 0) {
 		workers = AutoWorkers(g_cpus);
-		if (workers < 2) {
+		if (workers < AutoMinimum()) {
 			kyty_local_weave_mode.store(0, std::memory_order_relaxed);
 			std::printf(
-			    "Weave: stands down: %u logical CPUs on the performance cores, under the 10 it needs "
+			    "Weave: stands down: %u logical CPUs on the performance cores, under the %u it needs "
 			    "(KYTY_WEAVE_WORKERS lifts the check). This run stays in mode 0.\n",
-			    g_cpus);
+			    g_cpus, g_pocos_table ? 8u : 10u);
 			std::fflush(stdout);
 			return;
 		}
 	}
+	// (weave-pocos-hilos) Con pocos hilos: workers con prioridad baja y el arbitro, salvo que se pida otra cosa.
+	const bool pocos = PocosHilos::Pocos(g_cpus, g_pocos_table);
+	g_low_priority   = PocosSwitch("KYTY_WEAVE_PRIORIDAD", pocos);
+	g_arbiter        = PocosSwitch("KYTY_WEAVE_ARBITRO", pocos);
 	// The workers' draws are the scout's write ring's to check, and the table path's to make.
 	if (kyty_local_scout_mode.load(std::memory_order_relaxed) == 0) {
 		StandDown("Weave: needs the scout (KYTY_SCOUT=0).");
@@ -597,6 +654,14 @@ const char* RenderCoreFallback() noexcept {
 
 uint32_t Workers() noexcept {
 	return Enabled() ? g_workers : 0;
+}
+
+bool ArbiterOn() noexcept {
+	return Enabled() && g_arbiter;
+}
+
+bool LowPriorityWorkers() noexcept {
+	return Enabled() && g_low_priority;
 }
 
 // While the weave runs on UploadCpuMinCpus or more logical CPUs of the performance class (weave.h), an unset
@@ -685,6 +750,11 @@ bool Start(const Bodies& bodies) {
 	}
 	std::printf("Weave: on (KYTY_WEAVE=1): %u workers, %u calls a parcel, the GPU thread's core %s\n", r->workers,
 	            kyty_local_weave_calls.load(std::memory_order_relaxed), CoreText().c_str());
+	std::printf("Weave: pocos hilos: %u CPUs logicas de rendimiento, tabla %s (KYTY_WEAVE_POCOS), workers con prioridad %s "
+	            "(KYTY_WEAVE_PRIORIDAD; en los safepoints y pausas suben mientras se les espera), arbitro %s "
+	            "(KYTY_WEAVE_ARBITRO: mide en la partida con y sin weave y lo apaga si no gana)\n",
+	            g_cpus, g_pocos_table ? "de pocos hilos (10-11: 3, 8-9: 2, <8: 0; 12 o mas como antes)" : "de antes",
+	            g_low_priority ? "baja" : "normal", g_arbiter ? "encendido" : "apagado");
 	std::printf("Weave: KYTY_WEAVE_ADAPT=%u (parcelas de %u llamadas con el hilo de GPU cerca del lector; 0 apagado), "
 	            "KYTY_WEAVE_WAIT=%u us (0 = %u us, como antes), KYTY_WEAVE_WAKE_ONE=%d, KYTY_WEAVE_INFORME=%d\n",
 	            g_adapt_calls != 0 ? 1u : 0u, g_adapt_calls, g_wait_max_us, WaitBudgetUs, g_wake_one ? 1 : 0,
@@ -710,7 +780,8 @@ bool Stopping() noexcept {
 void Pause() {
 	auto* r = Started();
 	if (r == nullptr || r->stopped || Paused(*r)) return;
-	if (!g_told_paused) {
+	// (Mode 4's pause says so once; the arbiter's windows, weave-pocos-hilos, have their own [weave] arbitro lines.)
+	if (!g_told_paused && kyty_local_speculate_mode.load(std::memory_order_relaxed) != 0) {
 		g_told_paused = true;
 		std::printf("Weave: paused while KYTY_SPECULATE=4.\n");
 		std::fflush(stdout);
@@ -720,6 +791,7 @@ void Pause() {
 	const uint32_t epoch = r->epoch.fetch_add(1, std::memory_order_seq_cst) + 1;
 	WakeAll(*r);
 	Stall stall("pausing");
+	bool  boosted = false; // (weave-pocos-hilos: los workers con prioridad baja, subidos mientras se espera)
 	for (;;) {
 		const bool parked = r->parked.load(std::memory_order_seq_cst) == epoch;
 		bool       busy   = false;
@@ -731,12 +803,23 @@ void Pause() {
 		}
 		if (parked && !busy) break;
 		// (Once a run, at a live change: a millisecond's sleep at a time, no wake.)
-		stall.Step([] { std::this_thread::sleep_for(std::chrono::milliseconds(1)); },
+		stall.Step(
+		    [&] {
+			    if (!boosted && g_low_priority) {
+				    boosted = true;
+				    for (uint32_t worker = 0; worker < r->workers; ++worker)
+					    BoostUp(worker);
+			    }
+			    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		    },
 		           [&](uint32_t waited_ms, const char* what) {
 			           std::printf("Weave: the GPU thread has waited %u ms %s (the reader %s)\n", waited_ms, what,
 			                       parked ? "stopped" : "still reading");
 		           });
 	}
+	if (boosted)
+		for (uint32_t worker = 0; worker < r->workers; ++worker)
+			BoostDown(worker);
 	// The submissions fed before the pause go unread: the reader finds a gap after Resume and asks for the GPU
 	// thread's registers (no submission is fed while paused, PushFeed).
 	r->feed_head.store(r->feed_tail.load(std::memory_order_acquire), std::memory_order_release);
@@ -780,14 +863,23 @@ void Hold::Open() noexcept {
 	int64_t waited_from = 0;
 	for (uint32_t worker = 0; worker < MaxWorkers; ++worker) {
 		Stall stall("at a safepoint");
+		bool  boosted = false; // (weave-pocos-hilos: un worker con prioridad baja, subido mientras se le espera dormido)
 		while (g_gates[worker].busy.load(std::memory_order_seq_cst) != 0) {
 			if (g_census_on && waited_from == 0) waited_from = NowNs();
-			stall.Step([&] { SleepOnGate(worker); },
-			           [&](uint32_t waited_ms, const char* what) {
-				           std::printf("Weave: the GPU thread has waited %u ms %s (worker %u in a draw)\n", waited_ms,
-				                       what, worker + 1);
-			           });
+			stall.Step(
+			    [&] {
+				    if (!boosted && g_low_priority) {
+					    boosted = true;
+					    BoostUp(worker);
+				    }
+				    SleepOnGate(worker);
+			    },
+			    [&](uint32_t waited_ms, const char* what) {
+				    std::printf("Weave: the GPU thread has waited %u ms %s (worker %u in a draw)\n", waited_ms, what,
+				                worker + 1);
+			    });
 		}
+		if (boosted) BoostDown(worker);
 	}
 	if (waited_from != 0) {
 		const auto ns = static_cast<uint64_t>(std::max<int64_t>(NowNs() - waited_from, 0));

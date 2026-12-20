@@ -84,6 +84,11 @@ void ApplyStartGates();
 [[nodiscard]] bool UploadCpuFallback() noexcept;
 // The resolved worker count (0 when stood down).
 [[nodiscard]] uint32_t Workers() noexcept;
+// (weave-pocos-hilos) Whether the arbiter runs (KYTY_WEAVE_ARBITRO; unset: with fewer than 12 logical CPUs of the
+// performance class and the few-threads table) and whether the workers run at a low priority (KYTY_WEAVE_PRIORIDAD,
+// the same default): weave-pocos-hilos.h.
+[[nodiscard]] bool ArbiterOn() noexcept;
+[[nodiscard]] bool LowPriorityWorkers() noexcept;
 // The switch on and not stood down (the start-up result: a stand-down sets the switch to 0).
 [[nodiscard]] inline bool Enabled() noexcept {
 	return kyty_local_weave_mode.load(std::memory_order_relaxed) != 0;

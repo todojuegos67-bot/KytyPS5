@@ -653,6 +653,77 @@ void WeaveCensusReport() {
 
 } // namespace
 
+namespace {
+
+// (weave-pocos-hilos) El arbitro (Weave::ArbiterOn, weave-pocos-hilos.h): en cada envio de la cola 0 le da al arbitro
+// los contadores del hilo de render (reloj, flips, su espera de trabajo del juego, draws de tabla) y dice si el weave va
+// encendido. Solo el hilo GPU lo toca. Cuenta en el registro cada par y la decision; apagado para siempre, el nucleo que
+// el weave guardaba para el hilo GPU vuelve a todos (como con KYTY_WEAVE=0, LocalPlatform::ReleaseRenderCore).
+Weave::PocosHilos::Arbiter g_weave_arbiter;
+
+[[nodiscard]] int64_t WeaveMaxFrameNs(uint64_t from, uint64_t to) {
+	int64_t longest = 0;
+	// (El anillo de flips guarda los ultimos LiveControl::FlipTimes: solo los de la ventana, que son menos.)
+	if (to > from + LiveControl::FlipTimes - 1) from = to - (LiveControl::FlipTimes - 1);
+	for (uint64_t flip = from + 1; flip < to; ++flip) {
+		const auto a = LiveControl::g_flip_times[(flip - 1) % LiveControl::FlipTimes].load(std::memory_order_relaxed);
+		const auto b = LiveControl::g_flip_times[flip % LiveControl::FlipTimes].load(std::memory_order_relaxed);
+		if (a != 0 && b > a) longest = std::max(longest, b - a);
+	}
+	return longest;
+}
+
+[[nodiscard]] bool WeaveArbiterWantsOn() {
+	if (!Weave::ArbiterOn()) return true;
+	using Weave::PocosHilos::Event;
+	auto&                           arbiter = g_weave_arbiter;
+	const Weave::PocosHilos::Sample sample {
+	    .now_ns  = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+	                   .count(),
+	    .flips   = LiveControl::g_flips.load(std::memory_order_relaxed),
+	    .idle_ns = LiveControl::g_render_idle_ns,
+	    .draws   = LiveCounters::Value(LiveCounters::TableDraws)};
+	const bool on = arbiter.Feed(sample, WeaveMaxFrameNs);
+	const auto line = [&](const char* what) {
+		const auto& off = arbiter.Off();
+		const auto& with = arbiter.On();
+		std::printf("[weave] arbitro: %s | sin weave: hilo de render %.2f ms por fotograma, fotograma %.2f ms (el mas largo "
+		            "%.1f), %.0f draws | con weave: %.2f ms, %.2f ms (%.1f), %.0f draws | pares buenos %u, no validos %u\n",
+		            what, off.busy_ms, off.frame_ms, off.max_frame_ms, off.draws, with.busy_ms, with.frame_ms,
+		            with.max_frame_ms, with.draws, arbiter.GoodPairs(), arbiter.BadPairs());
+	};
+	switch (arbiter.LastEvent()) {
+		case Event::PairDone: line("par medido"); break;
+		case Event::PairBad: line("par no valido (poca carga, una carga o tiron, o escena distinta): se repite"); break;
+		case Event::DecidedOn:
+			line("decide");
+			std::printf("[weave] arbitro: SE QUEDA ENCENDIDO: el hilo de render gana %.1f %% (mediana de %u pares; hace "
+			            "falta %.0f %%) y el fotograma cambia %+.1f %%\n",
+			            100.0 * arbiter.BusyGain(), arbiter.GoodPairs(), 100.0 * arbiter.Config().min_gain,
+			            -100.0 * arbiter.FrameGain());
+			break;
+		case Event::DecidedOff:
+			line("decide");
+			std::printf("[weave] arbitro: SE APAGA el resto de la sesion: el hilo de render gana %.1f %% (mediana de %u "
+			            "pares; hace falta %.0f %%) y el fotograma cambia %+.1f %%. El nucleo del hilo GPU vuelve a todos "
+			            "(como KYTY_WEAVE=0)\n",
+			            100.0 * arbiter.BusyGain(), arbiter.GoodPairs(), 100.0 * arbiter.Config().min_gain,
+			            -100.0 * arbiter.FrameGain());
+			LocalPlatform::ReleaseRenderCore();
+			break;
+		case Event::GaveUp:
+			std::printf("[weave] arbitro: sin decidir tras %u pares no validos (poca carga o escena cambiante): el weave "
+			            "sigue encendido\n",
+			            arbiter.BadPairs());
+			break;
+		case Event::None: break;
+	}
+	if (arbiter.LastEvent() != Event::None) std::fflush(stdout);
+	return on;
+}
+
+} // namespace
+
 void CommandProcessor::WeaveSubmission(uint64_t sequence) {
 	// (Queue 0's other submissions, a flip preparation's: not the reader's, their draws made today's way.)
 	if (sequence == 0) {
@@ -674,6 +745,13 @@ void CommandProcessor::WeaveSubmission(uint64_t sequence) {
 	}
 	if (g_weave_order.started) {
 		g_weave->gpu_sequence.store(sequence, std::memory_order_release);
+		// (weave-pocos-hilos) El arbitro: sus ventanas sin weave lo pausan aqui, entre envios, como el paso a modo 4; si
+		// lo apaga, se queda pausado.
+		if (!WeaveArbiterWantsOn()) {
+			if (Weave::Active()) WeavePause();
+			g_weave_order.turns = nullptr;
+			return;
+		}
 		if (!Weave::Active()) {
 			// (Back from mode 4: the registers the reader went on with are the stream's no longer.)
 			Weave::Resume();

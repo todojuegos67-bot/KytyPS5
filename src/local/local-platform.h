@@ -185,6 +185,10 @@ void MakeCriticalThread();
 // The calling thread above the game's threads but below the render thread (Windows: THREAD_PRIORITY_ABOVE_NORMAL; Linux:
 // unchanged, not measured there): the upload worker, which holds the guest address space's lock while it protects pages.
 void MakeAboveGameThread();
+// (weave-pocos-hilos) A thread's priority (its CurrentThreadHandle): Windows SetThreadPriority with these levels; false
+// where it fails or elsewhere (Linux: nothing is done).
+inline constexpr int PriorityBelowNormal = -1, PriorityNormal = 0, PriorityHighest = 2;
+bool SetThreadPriorityOf(uint64_t handle, int level);
 // While it lives, the calling thread at the normal priority if it was above it (MakeCriticalThread), then back: the render
 // thread doing the upload worker's jobs (AsyncUpload's Help) as the worker does them, not ahead of the game's threads.
 class NormalPriority {
