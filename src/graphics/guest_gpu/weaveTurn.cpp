@@ -89,6 +89,10 @@ constexpr size_t DebtCutCount = sizeof(DebtCutNames) / sizeof(DebtCutNames[0]);
 std::array<std::atomic<uint64_t>, 4>            g_debt_read {};
 std::array<std::atomic<uint64_t>, DebtCutCount + 1> g_debt_cut {};
 uint64_t g_debt_spliced[4] = {}, g_debt_overlap[4] = {}; // (hilo GPU)
+// (18/12 g) La segunda busqueda (como deuda) de los workers que falla (NoteSecondMiss).
+std::array<std::atomic<uint64_t>, 16> g_second_miss {};
+std::array<std::atomic<uint64_t>, 2>  g_second_gpu {};
+std::array<std::atomic<uint64_t>, 3>  g_second_size {};
 void NoteDebtCut(const char* why) {
 	size_t i = 0;
 	while (i < DebtCutCount && std::strcmp(DebtCutNames[i], why) != 0) i++;
@@ -537,8 +541,33 @@ void NoteShDifference(const HW::Shader& gpu, const HW::Shader& reader) {
 	sgprs("cs_sgpr", Pm4::COMPUTE_USER_DATA_0, gpu.GetCs().cs_user_sgpr, reader.GetCs().cs_user_sgpr);
 }
 
+// (18/12 g) ZPASS_DONE dentro de las parcelas desconfiadas, por motivo (subida, imagen-registrada, otras): parcelas con
+// alguno y cuantos (hilo GPU).
+uint64_t g_zrej[3][2] = {};
+void NoteRejectedZpass(const Weave::Parcel& parcel, const char* what) {
+	if (parcel.commands == nullptr || parcel.guest == nullptr || parcel.first == nullptr || parcel.end == nullptr ||
+	    parcel.end <= parcel.first)
+		return;
+	const uint32_t* data  = parcel.commands->data();
+	const auto      begin = static_cast<uint32_t>(parcel.first - parcel.guest);
+	const auto      end   = std::min<uint64_t>(static_cast<uint64_t>(parcel.end - parcel.guest), parcel.commands->size());
+	uint64_t        n     = 0;
+	for (uint32_t q = begin; q < end;) {
+		const auto packet = Walk::Classify(data + q, static_cast<uint32_t>(end - q));
+		if (packet.dwords == 0) break;
+		uint64_t a = 0, as = 0;
+		if (packet.kind == Walk::Kind::Flush && Walk::DebtWrite(data + q, packet.dwords, a, as) == Walk::Debt::Zpass) n++;
+		q += packet.dwords;
+	}
+	if (n == 0) return;
+	const size_t k = std::strcmp(what, "subida") == 0 ? 0 : std::strcmp(what, "imagen-registrada") == 0 ? 1 : 2;
+	g_zrej[k][0]++;
+	g_zrej[k][1] += n;
+}
+
 void Reject(Weave::Parcel& parcel, const char* what, const char* detail = nullptr) {
 	g_stats.distrusted++;
+	if (what != nullptr) NoteRejectedZpass(parcel, what); // (18/12 g)
 	Count(what, detail);
 	Weave::PassParcel(parcel);
 }
@@ -699,8 +728,10 @@ const char* CheckImages(TextureCache& cache, const Weave::Result& result, std::v
 			return value != nullptr && value[0] == '1';
 		}();
 		if (!(alias_refresh ? cache.StillResolved(id, serial, result.image_epoch)
-		                    : cache.StillResolvedExact(id, serial, result.image_epoch)))
+		                    : cache.StillResolvedExact(id, serial, result.image_epoch))) {
+			cache.WeaveNoteRegisteredWhy(id, serial, result.image_epoch); // (18/12 g, la linea [weave] imagen-registrada)
 			return "imagen-registrada";
+		}
 		if (!cache.RefreshAtCommit(id, serial)) return "imagen-modificada";
 	}
 	return nullptr;
@@ -1046,6 +1077,35 @@ void Report() {
 		            static_cast<unsigned long long>(fail[2]), static_cast<unsigned long long>(fail[3]));
 		std::printf("[weave] escritura: %s\n", g_renderer->GetTextureCache().WeaveTakeStorageStats().c_str());
 		std::printf("[weave] subida: %s\n", BufferCache::WeaveTakeUploadStats().c_str());
+		{
+			// (18/12 g) La region modificada cuya busqueda como deuda fallo (de ahi a la losa o a "subida"), por que.
+			std::string list;
+			for (uint32_t m = 0; m < 16; m++)
+				if (const uint64_t n = g_second_miss[m].exchange(0, std::memory_order_relaxed); n != 0) {
+					char item[64];
+					std::snprintf(item, sizeof(item), "%s%s %llu", list.empty() ? "" : ", ",
+					              m <= static_cast<uint32_t>(BufferCache::WeaveBufferMiss::Shared)
+					                  ? BufferCache::WeaveBufferMissName(static_cast<BufferCache::WeaveBufferMiss>(m))
+					                  : "?",
+					              static_cast<unsigned long long>(n));
+					list += item;
+				}
+			std::printf("[weave] subida: busqueda como deuda fallida: %s; GPU-modificada %llu, solo CPU %llu; tamano <=16 KiB "
+			            "%llu, <=256 KiB %llu, mas %llu\n",
+			            list.empty() ? "-" : list.c_str(),
+			            static_cast<unsigned long long>(g_second_gpu[1].exchange(0, std::memory_order_relaxed)),
+			            static_cast<unsigned long long>(g_second_gpu[0].exchange(0, std::memory_order_relaxed)),
+			            static_cast<unsigned long long>(g_second_size[0].exchange(0, std::memory_order_relaxed)),
+			            static_cast<unsigned long long>(g_second_size[1].exchange(0, std::memory_order_relaxed)),
+			            static_cast<unsigned long long>(g_second_size[2].exchange(0, std::memory_order_relaxed)));
+			std::printf("[weave] imagen-registrada: %s\n", TextureCache::WeaveRegisteredReport().c_str());
+			std::printf("[weave] ZPASS en desconfiadas: subida %llu (en %llu parcelas), imagen-registrada %llu (en %llu), "
+			            "otras %llu (en %llu)\n",
+			            static_cast<unsigned long long>(g_zrej[0][1]), static_cast<unsigned long long>(g_zrej[0][0]),
+			            static_cast<unsigned long long>(g_zrej[1][1]), static_cast<unsigned long long>(g_zrej[1][0]),
+			            static_cast<unsigned long long>(g_zrej[2][1]), static_cast<unsigned long long>(g_zrej[2][0]));
+			for (auto& z: g_zrej) z[0] = z[1] = 0;
+		}
 		// (18/12 c) La subida como deuda: apuntadas por los workers (de ellas GPU-modificadas) y pagadas al empalmar.
 		std::printf("[weave] subida como deuda: apuntadas %llu (GPU-modificadas %llu), pagadas por el hilo GPU %llu\n",
 		            static_cast<unsigned long long>(g_debts_noted.exchange(0, std::memory_order_relaxed)),
@@ -1267,6 +1327,13 @@ const char* WorkerFlush(CommandProcessor& cp, const uint32_t* p) {
 void NoteDebt(bool gpu) noexcept {
 	g_debts_noted.fetch_add(1, std::memory_order_relaxed);
 	if (gpu) g_debts_noted_gpu.fetch_add(1, std::memory_order_relaxed);
+}
+
+// (18/12 g) La segunda busqueda (como deuda) que tambien falla: por motivo, GPU-modificada o no, y tamano.
+void NoteSecondMiss(uint32_t miss, bool gpu, uint64_t size) noexcept {
+	g_second_miss[std::min<uint32_t>(miss, 15)].fetch_add(1, std::memory_order_relaxed);
+	g_second_gpu[gpu ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+	g_second_size[size <= (16u << 10u) ? 0 : size <= (256u << 10u) ? 1 : 2].fetch_add(1, std::memory_order_relaxed);
 }
 
 void NoteBufferUse(const WeaveBufferUse& use) {

@@ -6019,7 +6019,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			miss     = WeaveBufferMiss::None;
 			found_id = {};
 			found    = ObtainBufferNoCreate(vaddr, size, false, false, id, miss, &found_id, &debt);
-			if (miss != WeaveBufferMiss::None) return WeaveStreamCopy(vaddr, size, needs_device_address); // (como antes)
+			if (miss != WeaveBufferMiss::None) {
+				WeaveTurn::NoteSecondMiss(static_cast<uint32_t>(miss), gpu, size); // (18/12 g, la linea [weave] subida)
+				return WeaveStreamCopy(vaddr, size, needs_device_address); // (como antes)
+			}
 			WeaveTurn::NoteDebt(gpu);
 		}
 		if (miss != WeaveBufferMiss::None) Weave::Refuse(WeaveBufferMissName(miss));

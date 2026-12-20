@@ -857,6 +857,24 @@ Dato (b66afca22): 40/455 aceptadas, 1219 draws/5 s; registros:m_sh_ctx 55 %, wor
 - Simulacion sim-pase (weave-pass.h real): 3x200k + 3x100k: 0 diferencias sin extra, extras contados exactos, 0 draws con
   otro pase; errores 1-5 cazados; TSan (g++) OK. sim-camino ESPERA_GPU=1 100k OK, TSan 0 avisos. syn4 Linux 0 / mingw
   base. apagado = identico (bloques 18-12f).
+## (18/12 g) Aceptados 562/5 s tras 3e99f1d78: "subida" 50 % e "imagen-registrada" 47 %. SOLO MEDIDA (sin arreglo aun)
+- Codigo (comprobado dos veces): el recorte (Walk::RunCut) solo actua en el worker y solo si hay draws hechos antes del
+  fallo. "subida" sale en el worker; en el log (c7feed22a) "fallo en el draw" da 0: 221, 1-3: 77 -> el 74 % falla en el
+  PRIMER draw: no hay nada que conservar. "imagen-registrada" sale en el empalme (CheckImages, hilo GPU): ahi no hay
+  recorte (los chunks grabados no tienen puntos de corte por draw; RunCut regraba desde cero en el worker) -> la parcela
+  entera al hilo GPU. Con 3e99f1d78 el ACQUIRE_MEM (DispatchSync) ya no corta: las parcelas son mas largas (72,5 draws)
+  y meten los draws que leen lo que escriben los dispatches de antes: mas imagenes por parcela -> mas probabilidad de un
+  alta/baja encima; antes 182/185 aceptadas se recortaban en el ACQUIRE y empalmaban solo lo de antes.
+- "subida" (WeaveStreamCopy rechaza GPU-modificada 276): la region esta modificada y la segunda busqueda (como deuda)
+  tambien falla; motivo de esa segunda busqueda: sin medir (hipotesis: bufer-no-creado sobre memoria escrita como imagen).
+- Lineas nuevas (solo con el weave): `[weave] subida: busqueda como deuda fallida: <motivo> N; GPU-modificada/solo CPU;
+  tamano`, `[weave] imagen-registrada: ya no registrada / log corto / mismo rango / la cubre / dentro / parcial (su rango
+  sigue con imagen o ya no) / altas-bajas encima 1, 2-7, 8+ / tamano`, `[weave] ZPASS en desconfiadas: por motivo`.
+- ZPASS 11.186 dentro de parcelas y 0 pagados: las 45 aceptadas son pequenas (12 draws) y no llevan ZPASS; la linea nueva
+  dice en que desconfiadas caen.
+- Verificado: syn4 Linux 0 / mingw base; sim OverlapsSince 3 x 200k 0 diferencias con NoneSinceExact (TSan), error metido
+  cazado; apagado = identico (bloque 18-12g; apagado.py y la lista de bufferCache ampliados).
+
 ## wolv-weave-c (18/12 e): OPCION B (weave de dispatches). PARTE 1 HECHA: censo de dispatches
 Rama `wolv-weave-c` desde 8b7b943a2 (wolv-weave-b sigue aparte en /tmp/wt-weave-b). Pedido: lo primero, medir que fraccion
 de dispatches necesita SRT de GPU. No se ha tocado nada de lo que hace el hilo GPU: solo cuenta, y solo con el weave.

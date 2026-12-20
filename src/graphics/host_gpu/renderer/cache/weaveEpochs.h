@@ -153,6 +153,17 @@ public:
 			if (entry->begin < end && address < entry->end) return false;
 		return true;
 	}
+	// (18/12 g, solo para el informe) Por que NoneSinceExact dio false: las altas/bajas que solapan [address, end) desde
+	// `epoch` (`count`), la mas reciente en `newest`. False: el log no llega (o ninguna: no deberia pasar).
+	[[nodiscard]] bool OverlapsSince(uint64_t address, uint64_t end, uint64_t epoch, Entry& newest, uint32_t& count) const {
+		count = 0;
+		if (!LogReaches(epoch)) return false;
+		for (auto entry = m_log.rbegin(); entry != m_log.rend() && entry->epoch > epoch; ++entry)
+			if (entry->begin < end && address < entry->end) {
+				if (count++ == 0) newest = *entry;
+			}
+		return count != 0;
+	}
 	// Every registration after `epoch` was stamped into the images over its bytes, and the log reaches back.
 	[[nodiscard]] bool OverlapStampsCover(uint64_t epoch) const noexcept {
 		return m_overlap_from != UINT64_MAX && m_overlap_from <= epoch + 1 && LogReaches(epoch);

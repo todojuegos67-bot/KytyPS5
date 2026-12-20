@@ -93,6 +93,9 @@ void NoteDispatch(WeaveDispatchNote note);
 [[nodiscard]] bool DispatchesOn() noexcept;
 // (18/12 c) Una deuda de subida apuntada (gpu: la region era GPU-modificada), para la linea [weave] subida.
 void NoteDebt(bool gpu) noexcept;
+// (18/12 g) Worker: la region modificada cuya busqueda como deuda tambien fallo (va a la copia a la losa o a "subida"):
+// el motivo de esa segunda busqueda (BufferCache::WeaveBufferMiss), si la region esta GPU-modificada y su tamano.
+void NoteSecondMiss(uint32_t miss, bool gpu, uint64_t size) noexcept;
 // wolv-weave-b: un SET_CONTEXT/SH/UCONFIG_REG_INDIRECT (0x9F/0x63/0x64) en el procesador del worker, como el lector:
 // la lista leida limpia y apuntada en el ReadLog de la parcela (el empalme la comprueba). False: no se pudo (recorta).
 [[nodiscard]] bool WorkerRegisterIndirect(CommandProcessor& cp, const uint32_t* p, uint32_t dwords);

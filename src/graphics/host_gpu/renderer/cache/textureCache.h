@@ -80,6 +80,9 @@ public:
 	// (18/12 f) "imagen-no-creada" de los workers por uso (textura, storage, color, profundidad), tamano y formato (los 3
 	// mas vistos), desde el ultimo informe (la linea [weave] imagen-no-creada).
 	[[nodiscard]] static std::string WeaveAbsentReport();
+	// wolv-weave-b (18-12g) solo weave: por que "imagen-registrada" (hilo GPU, en el rechazo) y el informe cada 5 s.
+	void                             WeaveNoteRegisteredWhy(ImageId id, uint64_t serial, uint64_t epoch);
+	[[nodiscard]] static std::string WeaveRegisteredReport();
 	// ---- fin (18-12f)
 // ---- wolv-weave-b (2f-b) solo weave
 	// wolv-weave-b (2f-b): un worker del weave, bajo m_lock, sin escribir nada. `kind` 0 textura (FindTexture), 1
