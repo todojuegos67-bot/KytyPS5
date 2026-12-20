@@ -1111,3 +1111,16 @@ Rama `wolv-weave-d` desde wolv-weave-c 9e322ba12 (+ la medida 86cc44ef6 de wolv-
   Weave::TakeWorkerStats. sim-camino (weave.cpp real) 20.000 envios 0/0; TSan 0 avisos (FALLO solo de cobertura, como
   antes: con TSan no se paga ninguna deuda). sim-buferes y sim-pipelines no compilan/enlazan ya en la base (texto de
   ObtainBuffer cambiado; LocalPlatform::ProcessCpusIdleTime): sin tocar.
+
+## wolv-weave-d: PENDIENTE (en orden, segun lo que diga la prueba de 2e5e961cb)
+1. Leer [weave] balance (NETO), [weave] workers, [weave] imagen-registrada (parcelas salvadas), [weave] subida: busqueda
+   como deuda fallida (motivo: es el 50 % "subida" de c7feed22a, falla en el draw 0 del worker) y [srt-early] (ya sale
+   con el weave).
+2. Si [weave] workers dice que el worker va 3-4 veces mas lento por draw o espera Holds: atacar eso (Holds frecuentes =
+   altas en las caches del hilo GPU; arranque de parcela) antes que nada: es el 53-75 % de los rechazos.
+3. "subida": segun el motivo de la segunda busqueda fallida.
+4. Recorte en el empalme (empalmar [first, op k) cuando falla una comprobacion de la op k): necesita puntos de control
+   en la grabacion del worker (ChunkList truncable, estado del pase por op) y op en cada uso de bufer/lectura/deuda.
+   No empezado.
+5. Dispatches: con KYTY_DISPATCH_RUNS=1 (defecto de Frank) el weave de dispatches no actua; colas de computo
+   asincronas (398/f, 4 ms/f) sin empezar. "bufer-escrito-dos-veces" solo importa con dispatches en parcelas.
