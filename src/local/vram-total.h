@@ -53,6 +53,81 @@ inline uint64_t ProcessLimit(uint64_t total_cap, uint64_t others) {
 	return limit > floor ? limit : floor;
 }
 
+// (vram-fijo, 21/12) Reserva FIJA para el resto del PC (Windows y los demas programas), de la que sale el tope del juego
+// = total - reserva, que ya no se mueve con el ruido del contador. Log 20261221-125542-559 (RTX 5080, 4K, DLSS calidad):
+// el "sistema" de cada momento iba 3322 3392 3380 3327 4604 4369 4113 5544 3008 MiB, el tope del juego con el mayor de
+// 60 s entre 7767 y 9990 MiB, y el juego soltaba (expulsadas 1021 MiB en 10 s) y luego recargaba (848 MiB): el sube y
+// baja. En la ultima muestra el juego bajo 1280 MiB y el "sistema" subio 1431 con la tarjeta casi igual: el contador de
+// la tarjeta va por detras del uso del juego (DXGI), no son otros programas. Reglas (MiB y ms):
+//  - Primera muestra: la reserva es lo que usan los demas + 256, redondeado a 256 (al arrancar el juego usa poco).
+//  - Sube solo si los demas pasan de la reserva SIN PARAR durante 10 s: entonces al menor de ese rato + 256. Un salto
+//    del contador de unos segundos no la mueve.
+//  - Baja solo si los demas estan 768 o mas por debajo durante 5 min seguidos: al mayor de ese rato + 256.
+// Puro (sin Windows) para simularlo: tests/VramTotalTests.cpp.
+struct FixedReserve {
+	uint64_t reserve = 0; // 0 = aun sin dato
+	bool     up = false, down = false;
+	uint64_t up_since = 0, up_min = 0, down_since = 0, down_max = 0;
+	uint32_t changes = 0;
+};
+constexpr uint64_t ReserveRoundMb  = 256;
+constexpr uint64_t ReserveMarginMb = 256;
+constexpr uint64_t ReserveUpMs     = 10000;
+constexpr uint64_t ReserveDownMs   = 300000;
+constexpr uint64_t ReserveDownGap  = 768;
+inline uint64_t ReserveFor(uint64_t others) {
+	return (others + ReserveMarginMb + ReserveRoundMb - 1) / ReserveRoundMb * ReserveRoundMb;
+}
+// Una muestra de los demas (MiB) en now_ms. true si la reserva cambio.
+inline bool StepReserve(FixedReserve& s, uint64_t others, uint64_t now_ms) {
+	if (s.reserve == 0) {
+		s.reserve = ReserveFor(others);
+		return true;
+	}
+	if (others > s.reserve) {
+		if (!s.up) {
+			s.up       = true;
+			s.up_since = now_ms;
+			s.up_min   = others;
+		}
+		s.up_min = others < s.up_min ? others : s.up_min;
+		if (now_ms >= s.up_since + ReserveUpMs) {
+			s.reserve = ReserveFor(s.up_min);
+			s.up = s.down = false;
+			s.changes++;
+			return true;
+		}
+	} else {
+		s.up = false;
+	}
+	if (others + ReserveDownGap < s.reserve) {
+		if (!s.down) {
+			s.down       = true;
+			s.down_since = now_ms;
+			s.down_max   = others;
+		}
+		s.down_max = others > s.down_max ? others : s.down_max;
+		if (now_ms >= s.down_since + ReserveDownMs) {
+			s.down                 = false;
+			const uint64_t lowered = ReserveFor(s.down_max);
+			if (lowered < s.reserve) {
+				s.reserve = lowered;
+				s.changes++;
+				return true;
+			}
+		}
+	} else {
+		s.down = false;
+	}
+	return false;
+}
+
+// (vram-fijo) Con el juego a menos del 10 % de su tope no se rellena nada de lo soltado (el pool de streaming del juego
+// no sube): el hueco minimo para volver a subir, en MiB.
+inline uint64_t RefillRoomMb(uint64_t limit_mb, uint64_t min_room_mb) {
+	return limit_mb / 10 > min_room_mb ? limit_mb / 10 : min_room_mb;
+}
+
 // Cuanto liberar del pool de imagenes muertas (MiB): lo que el juego pasa de su tope, mas 64 MiB de margen; 0 si no pasa.
 inline uint64_t PoolTrimMb(uint64_t used, uint64_t limit) {
 	return limit != 0 && used + 64 > limit ? used + 64 - limit : 0;

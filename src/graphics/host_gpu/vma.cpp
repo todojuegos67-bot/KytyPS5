@@ -641,12 +641,18 @@ uint64_t GraphicContext::GetTotalCapLimit(uint64_t* others_out) const {
 	if (others_out != nullptr) *others_out = 0;
 	if (g_total_cap_bytes == 0 || allocator == nullptr) return 0;
 	uint64_t others_mb = 0; // (simulacion: la tarjeta simulada es solo del juego)
+	bool     sample    = false;
 	if (g_simulated_vram == 0) {
 		const auto card = LocalPlatform::LastCardMemory();
 		if (card.age_ms <= 3000 && card.budget != 0) {
-			others_mb = VramTotal::Others(card.card_used >> 20u, card.ours >> 20u, g_card_bytes >> 20u, card.budget >> 20u);
+			// (vram-fijo) El juego segun el mismo contador y la misma lectura que la tarjeta, si esta; si no, DXGI.
+			const uint64_t ours = card.card_used != 0 && card.ours_card != 0 ? card.ours_card : card.ours;
+			others_mb = VramTotal::Others(card.card_used >> 20u, ours >> 20u, g_card_bytes >> 20u, card.budget >> 20u);
+			sample    = true;
 		} else if (CanReportMemoryUsage()) {
-			// (Sin el hilo o sin DXGI: el presupuesto de Vulkan del mayor heap de video.)
+			// (Sin el hilo o sin DXGI: el presupuesto de Vulkan del mayor heap de video. Los primeros 5 s, si el hilo aun no
+			// leyo nada, esto no fija la reserva: se espera al contador de la tarjeta.)
+			static const uint64_t first_ms = PoolNowMs();
 			VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
 			vmaGetHeapBudgets(allocator, budgets);
 			const auto& heaps = physical_device_memory_properties.memoryHeaps;
@@ -654,29 +660,37 @@ uint64_t GraphicContext::GetTotalCapLimit(uint64_t* others_out) const {
 			for (uint32_t heap = 0; heap < physical_device_memory_properties.memoryHeapCount; heap++)
 				if ((heaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) && (video == UINT32_MAX || heaps[heap].size > heaps[video].size))
 					video = heap;
-			if (video != UINT32_MAX) others_mb = VramTotal::Others(0, 0, g_card_bytes >> 20u, budgets[video].budget >> 20u);
+			if (video != UINT32_MAX) {
+				others_mb = VramTotal::Others(0, 0, g_card_bytes >> 20u, budgets[video].budget >> 20u);
+				sample    = card.age_ms != UINT64_MAX || PoolNowMs() >= first_ms + 5000;
+			}
 		}
+	} else {
+		return g_total_cap_bytes; // (simulacion: todo el total es del juego, como antes)
 	}
-	// (vram-total) Con margen: el sistema del juego es el MAYOR de los ultimos 60 s (log 20261221-093239-088: el sistema
-	// iba y venia solo entre 2,1 y 4,3 GB; con el de cada momento el total pasaba de 13 GB en cuanto subia de golpe). 30
-	// casillas de 2 s; la del momento siempre cuenta.
+	// (vram-fijo, 21/12) El tope del juego es FIJO: total - una reserva del resto del PC que solo sube si los demas pasan
+	// de ella 10 s seguidos y solo baja tras 5 min muy por debajo (VramTotal::StepReserve). Antes contaba con el mayor de
+	// 60 s del contador de cada momento y se movia entre 7,7 y 10 GB (log 20261221-125542-559): el juego soltaba y luego
+	// recargaba, el sube y baja de la VRAM. Ahora el "sistema" de cada momento solo se ve en las lineas del log.
+	uint64_t reserve_mb = 0;
 	{
-		static std::mutex                   mutex;
-		static std::array<uint64_t, 30>     peak {};
-		static std::array<uint64_t, 30>     slot_of {};
-		const uint64_t                      slot = PoolNowMs() / 2000;
-		std::scoped_lock                    lock(mutex);
-		auto&                               cell = peak[slot % peak.size()];
-		if (slot_of[slot % peak.size()] != slot) {
-			slot_of[slot % peak.size()] = slot;
-			cell                        = 0;
+		static std::mutex                mutex;
+		static VramTotal::FixedReserve   state;
+		std::scoped_lock                 lock(mutex);
+		const uint64_t                   before = state.reserve;
+		if (sample && VramTotal::StepReserve(state, others_mb, PoolNowMs())) {
+			const uint64_t total = g_total_cap_bytes >> 20u;
+			std::printf("[vram-fijo] reserva del resto del PC %" PRIu64 " -> %" PRIu64 " MiB (%s; los demas ahora %" PRIu64
+			            " MiB): tope del juego %" PRIu64 " MiB fijo (total %" PRIu64 " MiB)\n",
+			            before, state.reserve,
+			            before == 0 ? "al arrancar" : state.reserve > before ? "los demas por encima 10 s seguidos" : "5 min muy por debajo",
+			            others_mb, VramTotal::ProcessLimit(total, state.reserve), total);
+			std::fflush(stdout);
 		}
-		cell = std::max(cell, others_mb);
-		for (size_t i = 0; i < peak.size(); i++)
-			if (slot_of[i] + peak.size() > slot) others_mb = std::max(others_mb, peak[i]);
+		reserve_mb = state.reserve != 0 ? state.reserve : VramTotal::ReserveFor(others_mb);
 	}
-	if (others_out != nullptr) *others_out = others_mb << 20u;
-	return VramTotal::ProcessLimit(g_total_cap_bytes >> 20u, others_mb) << 20u;
+	if (others_out != nullptr) *others_out = reserve_mb << 20u;
+	return VramTotal::ProcessLimit(g_total_cap_bytes >> 20u, reserve_mb) << 20u;
 }
 
 // Out of video memory: the first few times say so in the log, with the heaps' budgets.

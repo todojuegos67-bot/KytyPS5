@@ -140,6 +140,98 @@ static const Row kLog[] = {
 	{12060, 13702, 2.6}
 };
 
+// (vram-fijo) La reserva fija del resto del PC (VramTotal::StepReserve), con errores metidos a proposito.
+using StepFn = bool (*)(VramTotal::FixedReserve&, uint64_t, uint64_t);
+static bool StepAlMomento(VramTotal::FixedReserve& s, uint64_t o, uint64_t) { // (lo de antes: sigue al contador)
+	const uint64_t r = VramTotal::ReserveFor(o);
+	const bool c = r != s.reserve;
+	s.reserve = r;
+	return c;
+}
+static bool StepNuncaSube(VramTotal::FixedReserve& s, uint64_t o, uint64_t) {
+	if (s.reserve == 0) s.reserve = VramTotal::ReserveFor(o);
+	return false;
+}
+static bool StepBajaRapido(VramTotal::FixedReserve& s, uint64_t o, uint64_t t) {
+	const bool c = VramTotal::StepReserve(s, o, t);
+	if (o + VramTotal::ReserveDownGap < s.reserve) { s.reserve = VramTotal::ReserveFor(o); return true; }
+	return c;
+}
+// Fallos de una politica: (a) picos de menos de 10 s no mueven la reserva; (b) subida sostenida 12 s: la reserva cubre a
+// los demas; (c) bajada: nada antes de 5 min; despues baja. Muestras cada 500 ms, como el hilo del contador.
+static uint64_t FallosReserva(StepFn step, uint64_t n) {
+	std::mt19937_64 r(20261221);
+	uint64_t bad = 0;
+	for (uint64_t i = 0; i < n; i++) {
+		VramTotal::FixedReserve s;
+		const uint64_t base = 500 + r() % 5000;
+		uint64_t t = 0;
+		for (int k = 0; k < 20; k++, t += 500) step(s, base + r() % 200, t);
+		const uint64_t r0 = s.reserve;
+		bool ok = r0 >= base + 200 - 1 + 0; // (cubre lo de arranque: base..base+199 + margen)
+		// (a) un pico de hasta 9,5 s, luego normal
+		const uint64_t spike = 500 + r() % 3000, len = 1 + r() % 19;
+		for (uint64_t k = 0; k < len; k++, t += 500) step(s, base + spike, t);
+		for (int k = 0; k < 10; k++, t += 500) step(s, base + r() % 200, t);
+		ok = ok && s.reserve == r0;
+		// (b) subida sostenida 12 s
+		const uint64_t high = std::max(base + 600, r0 + 1) + r() % 3000; // (todas las muestras por encima de la reserva)
+		for (int k = 0; k < 24; k++, t += 500) step(s, high + r() % 100, t);
+		ok = ok && s.reserve >= high + 100 - 1;
+		const uint64_t r1 = s.reserve;
+		// (c) los demas bajan mucho: 4 min nada, a los 5,5 min ha bajado
+		const uint64_t low = base;
+		for (int k = 0; k < 480; k++, t += 500) step(s, low, t);
+		ok = ok && s.reserve == r1;
+		for (int k = 0; k < 180; k++, t += 500) step(s, low, t);
+		ok = ok && s.reserve < r1 && s.reserve >= low;
+		bad += !ok;
+	}
+	return bad;
+}
+static int PruebaReserva() {
+	int fails = 0;
+	const uint64_t n = 200000;
+	const uint64_t b0 = FallosReserva(VramTotal::StepReserve, n);
+	std::printf("[vram-fijo] reserva real: %llu fallos de %llu casos\n", (unsigned long long)b0, (unsigned long long)n);
+	fails += b0 != 0;
+	const struct { const char* name; StepFn f; } errs[] = {{"sigue al contador", StepAlMomento}, {"nunca sube", StepNuncaSube}, {"baja al momento", StepBajaRapido}};
+	for (const auto& e: errs) {
+		const uint64_t f = FallosReserva(e.f, 2000);
+		std::printf("[vram-fijo] error metido '%s': %s (%llu fallos)\n", e.name, f != 0 ? "cazado" : "NO CAZADO", (unsigned long long)f);
+		fails += f == 0;
+	}
+	// El "sistema" real del log 20261221-125542-559 (una linea cada 10 s; 20 muestras de 500 ms por linea): el tope del
+	// juego antes (el mayor de 60 s) y ahora (fijo).
+	const uint64_t sys[] = {3322, 3392, 3392, 3380, 3380, 3327, 3326, 3326, 4604, 4369, 4113, 5544, 3008};
+	const uint64_t T = 13312;
+	VramTotal::FixedReserve s;
+	uint64_t t = 0, cmin = UINT64_MAX, cmax = 0, changes = 0, last = 0, omin = UINT64_MAX, omax = 0;
+	uint64_t hist[13] {};
+	for (size_t i = 0; i < 13; i++) {
+		hist[i] = sys[i];
+		for (int k = 0; k < 20; k++, t += 500) {
+			VramTotal::StepReserve(s, sys[i], t);
+			const uint64_t cap = VramTotal::ProcessLimit(T, s.reserve);
+			if (last != 0 && cap != last) changes++;
+			last = cap;
+			cmin = std::min(cmin, cap);
+			cmax = std::max(cmax, cap);
+		}
+		uint64_t peak = 0;
+		for (size_t j = i >= 6 ? i - 5 : 0; j <= i; j++) peak = std::max(peak, hist[j]);
+		const uint64_t old = VramTotal::ProcessLimit(T, peak);
+		omin = std::min(omin, old);
+		omax = std::max(omax, old);
+	}
+	std::printf("[vram-fijo] log 20261221-125542-559: tope del juego antes %llu-%llu MiB; ahora %llu-%llu MiB, %llu cambio(s) en 130 s\n",
+	            (unsigned long long)omin, (unsigned long long)omax, (unsigned long long)cmin, (unsigned long long)cmax, (unsigned long long)changes);
+	fails += changes > 1;
+	// El hueco para rellenar: 10 % del tope, nunca menos de 768.
+	fails += VramTotal::RefillRoomMb(9728, 768) != 972 || VramTotal::RefillRoomMb(5000, 768) != 768;
+	return fails;
+}
+
 int main() {
 	using namespace VramTotal;
 	const Pol real {"real", DefaultTotalCapMb, LauncherTotalCapMb, Others, ProcessLimit};
@@ -221,6 +313,7 @@ int main() {
 	            (unsigned long long)max_free, (unsigned long long)min_sys, (unsigned long long)max_sys, (unsigned long long)min_game,
 	            (unsigned long long)max_game);
 	fails += bad_fixed != bad_rows || over_after != 0;
+	fails += PruebaReserva();
 	std::printf(fails == 0 ? "TODO BIEN\n" : "FALLOS: %d\n", fails);
 	return fails == 0 ? 0 : 1;
 }

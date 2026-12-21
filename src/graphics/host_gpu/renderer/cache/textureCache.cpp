@@ -7095,7 +7095,10 @@ void TextureCache::TexPoolAutoPass(uint64_t tick, uint64_t above) {
 	const int64_t over = (static_cast<int64_t>(m_total_used_memory) - static_cast<int64_t>(above)) / (int64_t {1} << 20);
 	// (Sube como mucho cada 10 s; baja cada 2 s.)
 	if (over < 0 && tick < m_texpool_up_tick + 600) return;
-	const int64_t next = TexPoolAuto::Next(value, m_texpool_used, over, m_texpool_floor, m_texpool_top);
+	// (vram-fijo) Con el juego a menos del 10 % de su tope (o de 768 MiB) no se rellena lo soltado: el pool no sube.
+	const int64_t room_up   = static_cast<int64_t>(VramTotal::RefillRoomMb(above >> 20u, TexPoolAuto::RoomMb));
+	const int64_t over_used = over < 0 && -over <= room_up ? 0 : over;
+	const int64_t next      = TexPoolAuto::Next(value, m_texpool_used, over_used, m_texpool_floor, m_texpool_top);
 	if (next == value) return;
 	// (Un int alineado que el streamer lee en cada pasada: escritura atomica en su direccion, la misma que acaba de leerse.)
 	std::atomic_ref<int32_t>(*reinterpret_cast<int32_t*>(value_ptr)).store(static_cast<int32_t>(next), std::memory_order_relaxed);
@@ -7123,9 +7126,22 @@ void TextureCache::VramTotalLine(uint64_t above) {
 	const auto mib = [](uint64_t bytes) { return static_cast<unsigned long long>(bytes >> 20u); };
 	GraphicContext::VideoMemoryBlockStats vma {};
 	m_graphics.VideoMemoryBlocks(&vma);
-	const uint64_t now_others = card.card_used > card.ours ? card.card_used - card.ours : others;
-	std::printf("[vram-total] sistema ahora %llu MiB, el mayor de 60 s %llu MiB (el tope del juego cuenta con este)\n", mib(now_others), mib(others));
-	std::printf("[vram-total] reparto: sistema (Windows y otros programas) %llu MiB + juego %llu MiB = %llu MiB de la tarjeta, tope total "
+	// (vram-fijo) Los demas de ahora con el juego de la misma lectura del contador (si esta; si no, DXGI).
+	const uint64_t ours_now   = card.card_used != 0 && card.ours_card != 0 ? card.ours_card : card.ours;
+	const uint64_t now_others = card.card_used > ours_now ? card.card_used - ours_now : others;
+	// (vram-fijo) Linea pedida: el tope del juego (fijo), el juego, el resto del PC segun Windows y el total de la tarjeta
+	// (el contador del Administrador de tareas). Sin contador: el juego segun Vulkan y la reserva.
+	{
+		const bool     counted = card.card_used != 0 && card.age_ms <= 3000;
+		const uint64_t game    = counted ? ours_now : m_total_used_memory;
+		const uint64_t rest    = counted ? now_others : others;
+		std::printf("[vram-fijo] tope del juego %llu MiB (fijo), juego %llu MiB, resto del PC segun Windows %llu MiB, total %llu MiB "
+		            "(reserva del resto %llu MiB, tope total %llu MiB%s)\n",
+		            mib(limit), mib(game), mib(rest), mib(counted ? card.card_used : game + rest), mib(others),
+		            mib(GraphicContext::TotalCapBytes()), counted ? "" : "; sin contador de la tarjeta");
+	}
+	std::printf("[vram-total] sistema ahora %llu MiB, reserva fija %llu MiB (el tope del juego cuenta con esta)\n", mib(now_others), mib(others));
+	std::printf("[vram-total] reparto: reserva del sistema (Windows y otros programas) %llu MiB + juego %llu MiB = %llu MiB de la tarjeta, tope total "
 	            "%llu MiB (%s) | tope del juego %llu MiB (recoge sobre %llu) | presupuesto de Windows %llu MiB | juego en memoria del "
 	            "sistema %llu MiB | pool de imagenes %llu MiB (liberadas por el tope %llu MiB)\n",
 	            mib(others), mib(m_total_used_memory), mib(others + m_total_used_memory), mib(GraphicContext::TotalCapBytes()),

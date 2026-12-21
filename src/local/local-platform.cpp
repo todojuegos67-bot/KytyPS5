@@ -2480,7 +2480,7 @@ bool QuerySharedGpuMemory(uint64_t* usage) {
 // leido cada 500 ms en su propio hilo (PdhCollectQueryData no va en el hilo de la GPU), junto al uso y presupuesto del
 // juego (DXGI) del mismo momento, para que "los demas" = tarjeta - juego no mezcle instantes.
 namespace {
-std::atomic<uint64_t> g_card_used {0}, g_card_ours {0}, g_card_budget {0}, g_card_stamp_ms {0};
+std::atomic<uint64_t> g_card_used {0}, g_card_ours {0}, g_card_budget {0}, g_card_stamp_ms {0}, g_card_ours_card {0};
 std::atomic<bool>     g_card_sampler {false};
 
 uint64_t CardNowMs() {
@@ -2508,10 +2508,19 @@ void CardMemoryThread() {
 	bool         pdh     = open != nullptr && add != nullptr && collect != nullptr && array != nullptr && g_card_luid_valid &&
 	             open(nullptr, 0, &query) == ERROR_SUCCESS &&
 	             add(query, L"\\GPU Adapter Memory(*)\\Dedicated Usage", 0, &counter) == ERROR_SUCCESS;
+	// (vram-fijo) Y el juego en la misma consulta (el contador por proceso del Administrador de tareas): los demas =
+	// tarjeta - juego de la MISMA lectura. Con DXGI (otra fuente, otro instante) el "sistema" saltaba 1,3-2,2 GB cuando el
+	// juego soltaba memoria (log 20261221-125542-559). Sin el: como antes.
+	PDH_HCOUNTER process = nullptr;
+	if (pdh && add(query, L"\\GPU Process Memory(*)\\Dedicated Usage", 0, &process) != ERROR_SUCCESS) process = nullptr;
 	wchar_t prefix[64] {};
 	std::swprintf(prefix, 64, L"luid_0x%08X_0x%08X", static_cast<unsigned>(g_card_luid.HighPart),
 	              static_cast<unsigned>(g_card_luid.LowPart));
 	const size_t         prefix_len = std::wcslen(prefix);
+	wchar_t own[96] {};
+	std::swprintf(own, 96, L"pid_%lu_%ls", static_cast<unsigned long>(GetCurrentProcessId()), prefix);
+	const size_t         own_len = std::wcslen(own);
+	std::vector<uint8_t> own_buffer;
 	std::vector<uint8_t> buffer;
 	int                  logged = -1; // (lo dice al empezar y cada vez que el contador aparece o se va)
 	for (;; std::this_thread::sleep_for(std::chrono::milliseconds(500))) {
@@ -2532,6 +2541,24 @@ void CardMemoryThread() {
 				}
 			}
 		}
+		uint64_t ours_card = 0;
+		if (card != 0 && process != nullptr) {
+			DWORD bytes = 0, items = 0;
+			if (array(process, FmtLarge, &bytes, &items, nullptr) == MoreData && bytes != 0) {
+				own_buffer.resize(bytes);
+				auto* item = reinterpret_cast<Item*>(own_buffer.data());
+				if (array(process, FmtLarge, &bytes, &items, item) == ERROR_SUCCESS) {
+					for (DWORD i = 0; i < items; ++i) {
+						const DWORD st = item[i].FmtValue.CStatus;
+						if (item[i].szName == nullptr || _wcsnicmp(item[i].szName, own, own_len) != 0 ||
+						    (st != PDH_CSTATUS_VALID_DATA && st != PDH_CSTATUS_NEW_DATA) || item[i].FmtValue.largeValue <= 0)
+							continue;
+						ours_card += static_cast<uint64_t>(item[i].FmtValue.largeValue);
+					}
+				}
+			}
+			if (ours_card > card) ours_card = 0; // (no cuadra: no se usa)
+		}
 		uint64_t ours = 0, budget = 0;
 		if (!QueryVideoMemory(&ours, &budget)) ours = budget = 0;
 		if (logged != (card != 0 ? 1 : 0)) {
@@ -2543,6 +2570,7 @@ void CardMemoryThread() {
 		g_card_used.store(card, std::memory_order_relaxed);
 		g_card_ours.store(ours, std::memory_order_relaxed);
 		g_card_budget.store(budget, std::memory_order_relaxed);
+		g_card_ours_card.store(ours_card, std::memory_order_relaxed);
 		g_card_stamp_ms.store(CardNowMs(), std::memory_order_release);
 	}
 }
@@ -2560,6 +2588,7 @@ CardMemory LastCardMemory() {
 	m.card_used = g_card_used.load(std::memory_order_relaxed);
 	m.ours      = g_card_ours.load(std::memory_order_relaxed);
 	m.budget    = g_card_budget.load(std::memory_order_relaxed);
+	m.ours_card = g_card_ours_card.load(std::memory_order_relaxed);
 	const uint64_t now = CardNowMs();
 	m.age_ms    = now > stamp ? now - stamp : 0;
 	return m;

@@ -308,6 +308,9 @@ struct CardMemory {
 	uint64_t ours      = 0;
 	uint64_t budget    = 0;
 	uint64_t age_ms    = UINT64_MAX;
+	// (vram-fijo) El juego segun el mismo contador y la misma lectura que card_used ("GPU Process Memory(pid_<el
+	// nuestro>_luid_...)\Dedicated Usage"): los demas = card_used - ours_card sin mezclar instantes ni fuentes. 0: sin dato.
+	uint64_t ours_card = 0;
 };
 void       StartCardMemorySampler();
 CardMemory LastCardMemory();
