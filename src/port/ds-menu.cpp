@@ -252,6 +252,14 @@ void Bump() {
 	g_revision.fetch_add(1, std::memory_order_relaxed);
 }
 
+// (lanzador-fx) The launcher's eased values (hover, focus, the fold, the scroll) cover an exact share of the way for
+// the time the frame lasted (1 - e^(-rate dt)): the same motion at 60, 144 or 240 Hz and after a late frame. Only in
+// the launcher and only with its new ambience (KYTY_LANZADOR_FX=0 and the game's F2 menu: the step of always).
+bool  g_fx_anim = false;
+float EaseStep(float dt, float rate) {
+	return g_fx_anim ? 1.0f - std::exp(-dt * rate) : std::min(1.0f, dt * rate);
+}
+
 namespace MetricsPanel { // (ds-pc-port41, below)
 void Toggle();
 bool Shown();
@@ -292,7 +300,8 @@ float Hot(ImGuiID id, bool on) {
 	float&      v  = g_hot[id];
 	const float dt = std::clamp(ImGui::GetIO().DeltaTime, 0.0f, 0.1f);
 	const float to = on ? 1.0f : 0.0f;
-	v += (to - v) * std::min(1.0f, dt * 14.0f);
+	// (lanzador-fx) in the launcher: quick to light up, a little slower to go out
+	v += (to - v) * (g_fx_anim ? EaseStep(dt, on ? 18.0f : 10.0f) : std::min(1.0f, dt * 14.0f));
 	if (std::fabs(to - v) < 0.002f) v = to;
 	else Bump();
 	return v;
@@ -321,7 +330,7 @@ void SmoothScroll() {
 	target                  = std::clamp(target, 0.0f, max_y);
 	g_scroll_target[id]     = target;
 	const float dt          = std::clamp(io.DeltaTime, 0.0f, 0.1f);
-	float       y           = now_y + (target - now_y) * std::min(1.0f, dt * 16.0f);
+	float       y           = now_y + (target - now_y) * EaseStep(dt, 16.0f);
 	if (std::fabs(target - y) < 0.5f) y = target;
 	else Bump();
 	if (y != now_y) ImGui::SetScrollY(y);
@@ -1586,7 +1595,7 @@ bool Screen(Settings& s, ImVec2 o, ImVec2 size, float unit, bool page, bool* clo
 		const std::string phys = placed[i].sp->phys;
 		float&            pv   = g_press[phys];
 		const float       dt   = std::clamp(ImGui::GetIO().DeltaTime, 0.0f, 0.1f);
-		pv += ((Held(pad, phys) ? 1.0f : 0.0f) - pv) * std::min(1.0f, dt * (Held(pad, phys) ? 30.0f : 6.0f));
+		pv += ((Held(pad, phys) ? 1.0f : 0.0f) - pv) * EaseStep(dt, Held(pad, phys) ? 30.0f : 6.0f);
 		press[i]  = pv;
 		flash[i]  = (g_flash_a == "*" || phys == g_flash_a || phys == g_flash_b) ? fl : 0.0f;
 		appear[i] = Ease(static_cast<float>((now - g_shown_at - 0.08 - 0.025 * placed[i].index) / 0.30));
@@ -2546,7 +2555,7 @@ void Target(ImVec2 a, ImVec2 b) {
 // Eases and draws (call with the entries' channel below the current one).
 void Draw(ImDrawList* dl, float unit, float alpha) {
 	const float dt = std::clamp(ImGui::GetIO().DeltaTime, 0.0f, 0.1f);
-	const float k  = std::min(1.0f, dt * 16.0f);
+	const float k  = EaseStep(dt, 16.0f);
 	if (g_have && !g_shown) g_a = g_ta, g_b = g_tb, g_shown = true;
 	if (g_have) {
 		g_a.x += (g_ta.x - g_a.x) * k, g_a.y += (g_ta.y - g_a.y) * k;
@@ -2714,7 +2723,7 @@ bool CardButton(const char* label, Icons::Kind icon, ImVec2 size, float unit, in
 	// warm god-ray over it and a pulsing soul aura around it.
 	static float s_focus = 0.0f, s_focus_target = 0.0f;
 	if (on) s_focus_target = static_cast<float>(index);
-	if (index == 0) s_focus += (s_focus_target - s_focus) * 0.15f;
+	if (index == 0) s_focus += (s_focus_target - s_focus) * (g_fx_anim ? EaseStep(std::clamp(ImGui::GetIO().DeltaTime, 0.0f, 0.1f), 9.75f) : 0.15f);
 	if (std::fabs(s_focus_target - s_focus) > 0.01f) Bump();
 	const float  par  = std::round((index - s_focus) * -6.0f * unit);
 	const ImVec2 ra = ImGui::GetItemRectMin(), rb = ImGui::GetItemRectMax();
@@ -4543,6 +4552,7 @@ void Draw(ImDrawList* dl, float W, float H, float unit) {
 }
 } // namespace Ambience
 #include "port/ds-fog.inc"
+#include "port/ds-fog-fx.inc" // (lanzador-fx) the new ambience: low-size fog, animated fires, bloom (KYTY_LANZADOR_FX=0: the one above)
 
 // (tip-dentro) Places the next tooltip above [a, b], centred on it, clamped inside the display (margin U(8)); below
 // the item only when there is no room above. Width as the tooltip wraps it: text up to U(440) plus the window padding.
@@ -6513,7 +6523,7 @@ void Draw(float width, float height, float column_x) {
 		float&      e          = g_expand[r.t.id];
 		{
 			const float to = g_sel == r.t.id ? 1.0f : 0.0f;
-			e += (to - e) * std::min(1.0f, dt * 11.0f);
+			e += (to - e) * EaseStep(dt, 11.0f);
 			if (std::fabs(to - e) < 0.002f) e = to;
 		}
 		const float  ee = e * e * (3.0f - 2.0f * e); // (smoothstep)
@@ -7362,7 +7372,9 @@ void DrawLauncher(float width, float height) {
 			iy = ih >= height ? 0.0f : (height - ih) * 0.5f;
 		}
 #if defined(_WIN32)
-		FogGpu::Draw(bg, width, height, ix, iy, iw, ih, 1.0f);
+		// (lanzador-fx) The new ambience; the one of always when it is switched off or cannot be made on this card.
+		if (!FogFx::Draw(bg, width, height, ix, iy, iw, ih, 1.0f, g_background != nullptr ? g_background->Pixels : nullptr, g_bg_w, g_bg_h))
+			FogGpu::Draw(bg, width, height, ix, iy, iw, ih, 1.0f);
 #endif
 	}
 	if (ImFont* f = g_font_semi != nullptr ? g_font_semi : ImGui::GetFont(); f != nullptr) {
@@ -7579,7 +7591,7 @@ void DrawLauncher(float width, float height) {
 		const float to = s.launcher_more ? 1.0f : 0.0f;
 		if (g_more_k < 0.0f) g_more_k = to; // (the first frame: as saved, no animation)
 		const float dt = std::clamp(ImGui::GetIO().DeltaTime, 0.0f, 0.1f);
-		g_more_k += (to - g_more_k) * std::min(1.0f, dt * 11.0f);
+		g_more_k += (to - g_more_k) * EaseStep(dt, 11.0f);
 		if (std::fabs(to - g_more_k) < 0.003f) g_more_k = to;
 		else Bump();
 	}
@@ -12850,7 +12862,14 @@ bool RunStartMenu(const Runtime& runtime, Settings* settings) {
 	if (!g_config_mode) {
 		EnsureBackground();
 		FogGpu::g_renderer = renderer; // (11-10) the GPU fog draws through this renderer's D3D11 device
+		FogFx::Start();                // (lanzador-fx) its shaders compile on their own thread meanwhile
 	}
+	// (lanzador-fx) With the new ambience: the frame's time snapped to whole refreshes (even motion: no micro-stutter
+	// from the timer's jitter), the ambience's own clock (stopped while the launcher is not in front), a slow heartbeat
+	// while minimized or behind another window, and a short fade to black on leaving.
+	const bool fx      = !g_config_mode && FogFx::Enabled();
+	double     fx_time = 0.0;
+	g_fx_anim          = fx;
 	SDL_ShowCursor(SDL_ENABLE);
 	CloseSplash();
 	// (launcher1) Even frame pacing: VSync presents at the screen's rate; the launcher draws every n-th refresh, n the
@@ -12894,6 +12913,7 @@ bool RunStartMenu(const Runtime& runtime, Settings* settings) {
 					}
 				}
 				Ambience::g_fog_linear = Ambience::g_dot_linear = false;
+				if (fx) FogFx::FreeDevice(); // (lanzador-fx) its textures and shaders belong to the device: made again
 			}
 			// (ds-pc-port52) F2 in the launcher (not the Configurador, not while a key binding waits): full screen borderless
 			// <-> a normal window with a title bar (moved, minimized and resized as any). The game's F2 menu is OnEvent's.
@@ -12938,6 +12958,18 @@ bool RunStartMenu(const Runtime& runtime, Settings* settings) {
 		}
 		ImGui_ImplSDLRenderer2_NewFrame();
 		ImGui_ImplSDL2_NewFrame();
+		const Uint32 win_flags = SDL_GetWindowFlags(window);
+		const bool   win_min   = (win_flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN)) != 0;
+		const bool   win_front = !win_min && (win_flags & SDL_WINDOW_INPUT_FOCUS) != 0;
+		if (fx) {
+			const double period = 1.0 / refresh_hz;
+			const double raw    = io.DeltaTime;
+			double       dt     = raw;
+			if (const double n = std::round(raw / period); n >= 1.0 && n <= 8.0 && std::fabs(raw - n * period) < period * 0.35) dt = n * period;
+			io.DeltaTime = static_cast<float>(dt);
+			if (win_front) fx_time += std::min(dt, 0.1);
+			FogFx::Frame(fx_time, win_min, win_front ? raw : 0.0, static_cast<double>(every_n) / refresh_hz);
+		}
 		ImGui::NewFrame();
 		if (g_config_mode) Draw(io.DisplaySize.x, io.DisplaySize.y);
 		else DrawLauncher(io.DisplaySize.x, io.DisplaySize.y);
@@ -12968,6 +13000,9 @@ bool RunStartMenu(const Runtime& runtime, Settings* settings) {
 				due.QuadPart = -static_cast<LONGLONG>(rest * 1e7); // (relative, 100 ns units)
 				if (SetWaitableTimer(pace_wait, &due, 0, nullptr, nullptr, FALSE) != 0) WaitForSingleObject(pace_wait, 100);
 			}
+			// (lanzador-fx) Not in front: nothing moves, so the launcher only ticks (10 times a second behind another
+			// window, 4 minimized; any event - the mouse over it, a key, the focus back - wakes it at once).
+			if (fx && !win_front && g_start_result == 0) SDL_WaitEventTimeout(nullptr, win_min ? 250 : 100);
 			pace_last = SDL_GetPerformanceCounter();
 		}
 		// (des-fix-1110) The launcher's black-frame flicker, diagnosed: the illustration's texture not uploaded after the draw
@@ -12981,10 +13016,31 @@ bool RunStartMenu(const Runtime& runtime, Settings* settings) {
 			}
 		}
 	}
+	// (lanzador-fx) Leaving (JUGAR, Salir): the last frame drawn again under a black veil for 0.16 s (ease-in), the fires
+	// and the fog still moving. Only its draw data is replayed: no input is read and no launcher code runs.
+	if (fx && (SDL_GetWindowFlags(window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN)) == 0 && ImGui::GetDrawData() != nullptr) {
+		const Uint64 out_t0 = SDL_GetPerformanceCounter();
+		for (int i = 0; i < 120; i++) {
+			const double el = static_cast<double>(SDL_GetPerformanceCounter() - out_t0) / pace_freq;
+			const float  k  = static_cast<float>(std::clamp(el / 0.16, 0.0, 1.0));
+			FogFx::Frame(fx_time + el, false, 0.0, 0.0);
+			SDL_RenderSetScale(renderer, io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y);
+			SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+			SDL_RenderClear(renderer);
+			ImGui_ImplSDLRenderer2_RenderDrawData(ImGui::GetDrawData(), renderer);
+			SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+			SDL_SetRenderDrawColor(renderer, 0, 0, 0, static_cast<Uint8>(255.0f * k * k));
+			SDL_RenderFillRect(renderer, nullptr);
+			SDL_RenderPresent(renderer);
+			if (k >= 1.0f) break;
+		}
+	}
+	g_fx_anim = false;
 	if (pace_wait != nullptr) CloseHandle(pace_wait);
 	if (g_start_result > 0) *settings = g_edit;
 	// (ds-pc-port8) As Launcher-souls.ps1 (each change written at once): Salir / Esc keep the changes too.
 	if (g_start_result < 0 && !g_config_mode) Save();
+	FogFx::Shutdown(); // (lanzador-fx) its textures, targets and shaders freed before the game starts
 	FogGpu::Shutdown();
 	FogGpu::g_renderer = nullptr;
 	ImGui_ImplSDLRenderer2_Shutdown(); // (destroys the background's SDL texture too)
