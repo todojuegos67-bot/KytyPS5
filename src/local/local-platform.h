@@ -70,6 +70,10 @@ uint64_t RamBallastCeded();
 bool     IsRamBallast(uint64_t allocation_base); // un bloque de 256 MiB del lastre
 uint64_t SimRamVisible();                      // la RAM visible del PC simulado (bytes; 0 sin simulacion)
 uint64_t SimRamUsed();                         // la RAM en uso de ese PC (RamMargen::UsoSimulado; bytes; 0 sin simulacion)
+// (metricas, 12-21) La RAM fisica del juego y el emulador: el working set sin el lastre y sin las paginas que se ven por las
+// dos vistas (Windows las cuenta dos veces). Lo doble lo mide [ram-desglose] cada 30 s (NoteRamContadaDoble; 0 hasta entonces).
+void     NoteRamContadaDoble(uint64_t bytes);
+uint64_t GameRamUsed();
 uint64_t SimRamCap();                          // el maximo duro del working set del juego (bytes; 0 sin simulacion)
 // Toda llamada al working set del emulador pasa por aqui (tamanos del juego, sin el lastre; flags QUOTA_LIMITS_*): sin la
 // simulacion es SetProcessWorkingSetSizeEx tal cual; con ella el maximo duro se queda (tope + lastre), el lastre se suma al

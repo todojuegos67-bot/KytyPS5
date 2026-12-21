@@ -500,6 +500,7 @@ inline void Pasada() {
 	const uint64_t video      = video_todo - std::min(video_todo, lastre_v);
 	const double   ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
+	LocalPlatform::NoteRamContadaDoble(juego.dos_vistas); // (metricas, 12-21)
 	std::printf("[ram-desglose] proceso: en RAM %.0f MiB = privado %.0f + compartido %.0f (seccion del juego, exe/dll, archivos)%s | "
 	            "comprometido privado %.0f MiB = regiones privadas %.0f (juego %.0f + emulador/driver %.0f%s) + memoria de video "
 	            "cargada al proceso ~%.0f (no es RAM) | seccion del juego comprometida %.0f MiB\n",

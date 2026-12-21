@@ -9014,8 +9014,8 @@ void Sample(LogState& L,
 			const double used  = sim_gb > 0 ? std::min(static_cast<double>(in_use) / gb, sim_gb) : static_cast<double>(ms.ullTotalPhys - ms.ullAvailPhys) / gb;
 			const double total = sim_gb > 0 ? sim_gb : static_cast<double>(ms.ullTotalPhys) / gb;
 			rows.push_back({"RAM", Fmt("%.1f / %.0f GB", used, total), UseColor(used, total)});
-			// (12-21) Lo del juego solo (working set sin el lastre), aparte de Windows y los demas programas.
-			if (const uint64_t own = LocalPlatform::ProcessMemory().working_set; own != 0)
+			// (12-21) Lo del juego solo (sin el lastre ni lo contado dos veces), aparte de Windows y los demas programas.
+			if (const uint64_t own = LocalPlatform::GameRamUsed(); own != 0)
 				rows.push_back({"RAM juego", Fmt("%.1f GB", static_cast<double>(own) / gb), kOrange});
 			const double climit = static_cast<double>(ms.ullTotalPageFile) / gb,
 			             cused  = std::max(0.0, climit - static_cast<double>(ms.ullAvailPageFile) / gb -
