@@ -4244,6 +4244,38 @@ void BufferCache::FlushPrologueCopies(vk::CommandBuffer command) {
 // An async upload of `size` backing-view bytes from `source` into staging `target` (guest `vaddr`): the fresh memory
 // in it (src/local/fresh-memory.h, bytes nobody wrote) filled with zeros here instead of read by the worker, whose read
 // made those pages resident.
+// (bloques) KYTY_FRESH_ZERO_ASYNC_KB: desde cuantos KiB seguidos de memoria nunca escrita (FreshMemory) los ceros de una
+// subida los pone el hilo de subidas y no el de render (por defecto 1024; 0: nunca, como antes). Log 20261221-014852-678:
+// en los fotogramas con [tiron-pila] que suben mucho, el memset de PushUploadCopy son 15 de 73 muestras del hilo de render
+// (entrada al mundo, 109,1 ms, 556 MB; 749 MiB de ceros en esa carga) y 7 de 40 (60,6 ms, 124 MB + 418 MB). El trabajo es
+// una llamada de tipo Read (su trozo de staging y sus paginas, como ReadMappedOrZeroCall): cada envio espera a los
+// trabajos puestos antes, igual que a las copias. Con las CPUs ocupadas (puerta de giro cerrada: KYTY_UPLOAD_HELP hace
+// entonces los trabajos en el hilo de render, y una llamada no la puede hacer) se queda aqui, como antes.
+static uint64_t FreshZeroAsyncMin() {
+	static const uint64_t minimum = [] {
+		const char*    value = std::getenv("KYTY_FRESH_ZERO_ASYNC_KB");
+		const uint64_t kib   = value != nullptr && *value != '\0' ? std::strtoull(value, nullptr, 10) : 1024;
+		return kib == 0 || kib > (uint64_t {1} << 30u) ? UINT64_MAX : kib << 10u;
+	}();
+	return SpinGate::g_open.load(std::memory_order_relaxed) ? minimum : UINT64_MAX;
+}
+static void FreshZeroCall(void* /*context*/, uint64_t destination, uint64_t size) {
+	std::memset(reinterpret_cast<void*>(destination), 0, size);
+}
+// (Hilo de render.) Una linea [ceros-fondo] al empezar y cada 256 MiB mas.
+static void NoteFreshZeroAsync(uint64_t bytes) {
+	static uint64_t total = 0, jobs = 0, told = 0;
+	const bool first = total == 0;
+	total += bytes;
+	++jobs;
+	if (!first && total - told < (uint64_t {256} << 20u)) return;
+	told = total;
+	std::printf("[ceros-fondo] %llu MiB de ceros de subidas (memoria nunca escrita) puestos por el hilo de subidas en %llu "
+	            "trabajos, no por el de render (KYTY_FRESH_ZERO_ASYNC_KB, 0 = como antes)\n",
+	            static_cast<unsigned long long>(total >> 20u), static_cast<unsigned long long>(jobs));
+	std::fflush(stdout);
+}
+
 static void PushUploadCopy(uint8_t* target, const uint8_t* source, uint64_t size, uint64_t vaddr) {
 	thread_local std::vector<std::tuple<uint64_t, uint64_t, bool>> runs;
 	runs.clear();
@@ -4254,12 +4286,29 @@ static void PushUploadCopy(uint8_t* target, const uint8_t* source, uint64_t size
 		                                   any_fresh = any_fresh || fresh;
 	                                   }) &&
 	    any_fresh) {
+		// (bloques) Los ceros de los tramos grandes, tambien en el hilo de subidas (FreshZeroAsyncMin): los copiaba aqui el
+		// hilo de render. Sus trabajos van detras de las copias de esta subida (destinos disjuntos: el orden entre ellos no
+		// cuenta), para no partir la tanda de copias que el trabajador reparte.
+		const uint64_t async_min = FreshZeroAsyncMin();
+		bool           deferred  = false;
 		for (const auto& [offset, bytes, fresh]: runs) {
 			if (fresh) {
-				std::memset(target + offset, 0, bytes);
 				FreshMemory::Get()->zero_upload_bytes.fetch_add(bytes, std::memory_order_relaxed);
+				if (bytes >= async_min) {
+					deferred = true;
+					continue;
+				}
+				std::memset(target + offset, 0, bytes);
 			} else {
 				AsyncUpload::Get().Push(target + offset, source + offset, bytes, vaddr + offset);
+			}
+		}
+		if (deferred) {
+			for (const auto& [offset, bytes, fresh]: runs) {
+				if (!fresh || bytes < async_min) continue;
+				AsyncUpload::Get().PushCall(FreshZeroCall, nullptr, reinterpret_cast<uint64_t>(target + offset), bytes,
+				                            vaddr + offset, bytes, AsyncUpload::Worker::JobKind::Read);
+				NoteFreshZeroAsync(bytes);
 			}
 		}
 		return;
