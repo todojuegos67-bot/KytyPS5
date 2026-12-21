@@ -63,6 +63,10 @@ uint64_t CurrentThreadAffinity();
 // disponible menos 1 GiB; Windows lo libera al cerrar. Sin la variable: nada. Linux: nada.
 void     HoldRamBallast();
 uint64_t RamBallastBytes();                    // el lastre bloqueado ahora (bytes; 0 sin simulacion)
+// (ram-margen, 12-21) Lo que el lastre ha cedido y aun no ha recuperado (bytes; 0 si nunca cedio): con KYTY_RAM_SEGURA el
+// lastre suelta bloques cuando al PC le queda menos de 1 GiB disponible, y mientras tanto el juego tiene mas RAM que el PC
+// simulado (la linea [ram] lo dice).
+uint64_t RamBallastCeded();
 bool     IsRamBallast(uint64_t allocation_base); // un bloque de 256 MiB del lastre
 uint64_t SimRamVisible();                      // la RAM visible del PC simulado (bytes; 0 sin simulacion)
 uint64_t SimRamCap();                          // el maximo duro del working set del juego (bytes; 0 sin simulacion)

@@ -77,6 +77,7 @@
 // a null store: "comprometida 0.0 GB (toda, sin mem-nativa)" with mem-nativa active. One Store() for the whole exe now.
 #include "local/native-memory.h"
 #include "local/local-platform.h" // (ramsim) SetWorkingSetLimits, RamBallastBytes
+#include "local/ram-margen.h"    // (ram-margen) margen de RAM para Windows: guardas, suelo residente, minimo duro
 
 extern "C" {
 extern volatile std::atomic_uint32_t kyty_local_speculate_mode; // KYTY_SPECULATE (graphics/guest_gpu/speculation.cpp)
@@ -2175,19 +2176,94 @@ static bool ReplaceFixedRangeWithReserved(uint64_t start, uint64_t size);
 // of the RAM). A fork's measure against the MEMORY_MANAGEMENT blue screen (0x1A/0x41202, issues #5 and #50), whose stack
 // is a protection change of a guest page Windows had taken out of the working set under memory pressure; unverified,
 // and the RAM it keeps the rest of the PC does without.
+// (ram-margen, 12-21) El vigia del minimo duro (KYTY_RAM_SEGURA parte 2, por defecto encendido): un hilo mira cada 250 ms la RAM
+// disponible del PC. 2 s seguidos por debajo de 512 MiB: el minimo pasa a blando (Windows puede recortar al emulador en
+// vez de quedarse el sistema entero sin memoria: con el minimo duro nada del emulador se podia tocar y a Windows solo le
+// quedaba paginar a todos los demas, log 20261221-021153-372: "disponible 0.0 GB" y reinicio del PC); 30 s seguidos por
+// encima de 2 GiB: vuelve a duro. Solo cambia el indicador duro/blando del minimo, con los tamanos que haya puestos; las
+// paginas bloqueadas (lecturas calientes) siguen bloqueadas. Decisiones: local/ram-margen.h (PasoMinimo).
+static void WatchResidentFloor(uint64_t floor) {
+	std::thread([floor] {
+		LocalPlatform::SetThreadName("Kyty.MargenRam");
+		const RamMargen::MinimoCfg cfg {};
+		RamMargen::MinimoEstado    state {};
+		for (;;) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(250));
+			MEMORYSTATUSEX status {sizeof(status)};
+			if (!GlobalMemoryStatusEx(&status)) continue;
+			const auto action = RamMargen::PasoMinimo(cfg, state, status.ullAvailPhys);
+			if (action == RamMargen::Accion::Nada) continue;
+			SIZE_T minimum = 0, maximum = 0;
+			DWORD  flags   = 0;
+			if (GetProcessWorkingSetSizeEx(GetCurrentProcess(), &minimum, &maximum, &flags) == 0) continue;
+			// (ramsim) El maximo leido lleva el lastre: SetWorkingSetLimits lo quiere sin el (como AllowHotReadLocks). El
+			// minimo no se lee: es el suelo de KeepResident mas el margen de AllowHotReadLocks (40 MiB), siempre el mismo (el
+			// leido lleva ademas lo que la simulacion le suma, y volver a pasarlo lo haria crecer en cada cambio).
+			const SIZE_T ballast = static_cast<SIZE_T>(LocalPlatform::RamBallastBytes());
+			maximum -= std::min(maximum, ballast);
+			minimum = static_cast<SIZE_T>(floor + (uint64_t {40} << 20u));
+			maximum = std::max(maximum, minimum + (SIZE_T {16} << 20u));
+			const bool  soften = action == RamMargen::Accion::Ablandar;
+			const DWORD wanted = (flags & ~static_cast<DWORD>(QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE)) |
+			                     (soften ? QUOTA_LIMITS_HARDWS_MIN_DISABLE : QUOTA_LIMITS_HARDWS_MIN_ENABLE);
+			const bool  set    = LocalPlatform::SetWorkingSetLimits(minimum, maximum, wanted);
+			if (state.cambios <= 16)
+				std::printf("[ram-margen] %llu MiB disponibles en el PC: el minimo en RAM del emulador (%llu MiB, KYTY_RESIDENT_MB) "
+				            "pasa a %s%s (KYTY_RAM_SEGURA=5: siempre duro, como antes)\n",
+				            static_cast<unsigned long long>(status.ullAvailPhys >> 20u),
+				            static_cast<unsigned long long>(minimum >> 20u),
+				            soften ? "blando: Windows puede recortar al emulador en vez de quedarse sin memoria"
+				                   : "duro otra vez: vuelve a haber RAM",
+				            set ? "" : " (Windows lo rechazo)");
+			std::fflush(stdout);
+		}
+	}).detach();
+}
+
 static void KeepResident() {
 	const char* value = std::getenv("KYTY_RESIDENT_MB");
 	uint64_t    floor = value != nullptr ? std::strtoull(value, nullptr, 10) << 20u : 0;
 	if (floor == 0) return;
 	MEMORYSTATUSEX status {sizeof(status)};
 	if (!GlobalMemoryStatusEx(&status)) return;
-	floor          = std::min<uint64_t>(floor, status.ullTotalPhys / 5 * 2);
+	// (ram-margen, 12-21) A lo sumo 2/5 de la RAM de la SESION (la simulada con KYTY_SIMULATE_RAM_MB): un PC de 16 GB real
+	// se queda en 6522 MiB, y el simulado en un PC de 64 GB se quedaba con los 8192 enteros (2/5 de 64 GB no recorta).
+	const uint64_t session_ram = RamMargen::Encendido(RamMargen::Minimo) ? LocalPlatform::PhysicalMemory() : 0;
+	floor = RamMargen::SueloResidente(floor, session_ram != 0 ? std::min<uint64_t>(session_ram, status.ullTotalPhys) : status.ullTotalPhys);
 	// (ramsim) Por SetWorkingSetLimits: con la RAM simulada, en terminos del juego (sin el lastre) y con su tope.
 	const bool set = LocalPlatform::SetWorkingSetLimits(floor, status.ullTotalPhys,
 	                                                    QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
 	std::printf("Memory: %llu MiB of the emulator kept in RAM at least (KYTY_RESIDENT_MB)%s\n",
 	            static_cast<unsigned long long>(floor >> 20u), set ? "" : ": refused by Windows");
 	if (!set) std::printf("Memory: SetProcessWorkingSetSizeEx failed (error %lu)\n", GetLastError());
+	if (set && RamMargen::Encendido(RamMargen::Minimo)) WatchResidentFloor(floor);
+}
+
+// (ram-margen, 12-21) Las guardas de lectura con la RAM de la SESION. kyty_local_read_guard se decide antes de main con
+// el entorno heredado: la sesion pone KYTY_SIMULATE_RAM_MB despues (ds-settings), asi que un PC de 64 GB con 16 GB
+// simulados arrancaba SIN guardas ("Memory: guest pages kept from reads by no access", log 20261221-021153-372) cuando un
+// PC de 16 GB real las lleva. Sin guardas, una pagina sin acceso de una vista de seccion que Windows saca de RAM es la
+// pantalla azul 0x1A/0x41202 documentada arriba (7,4 min con ~0,4 GB libres), y esa sesion jugo 6,5 min con 0,0-0,8 GB
+// disponibles y el PC se reinicio. Aqui, ya con el entorno de la sesion y antes de crear el espacio del juego (ninguna
+// proteccion hecha aun): si KYTY_READ_GUARD no esta puesta, guardas con 20 GiB o menos de RAM de la sesion. Un PC real sin
+// simulacion sale igual que antes (misma cifra). KYTY_RAM_SEGURA=0 (o sin su parte 1): lo decidido antes de main.
+static void SessionReadGuard() {
+	if (!RamMargen::Encendido(RamMargen::Guardas)) return;
+	if (const char* value = std::getenv("KYTY_READ_GUARD"); value != nullptr && *value != '\0') return;
+	const uint32_t now = kyty_local_read_guard.load(std::memory_order_relaxed);
+	// (La de la sesion, nunca mas que la real de este PC; una cifra ilegible o 0 no cambia nada.)
+	uint64_t       ram = LocalPlatform::PhysicalMemory();
+	MEMORYSTATUSEX status {sizeof(status)};
+	if (GlobalMemoryStatusEx(&status) && status.ullTotalPhys != 0) ram = std::min<uint64_t>(ram, status.ullTotalPhys);
+	if (ram == 0) return;
+	const uint32_t wanted = RamMargen::GuardasPorRam(ram) ? 1u : 0u;
+	if (wanted == now) return;
+	kyty_local_read_guard.store(wanted, std::memory_order_relaxed);
+	std::printf("[ram-margen] guardas de lectura %s: la sesion tiene %llu MiB de RAM (antes de main se decidio %s con el entorno "
+	            "heredado; KYTY_READ_GUARD=0|1 lo fija)\n",
+	            wanted != 0 ? "ENCENDIDAS" : "apagadas", static_cast<unsigned long long>(ram >> 20u),
+	            now != 0 ? "encendidas" : "apagadas");
+	std::fflush(stdout);
 }
 
 // The pages read back lately are locked in RAM (KYTY_HOT_READS, GuestAddressSpace::NoteRead): Windows locks no more than
@@ -2209,6 +2285,7 @@ static void AllowHotReadLocks() {
 void Initialize() {
 	g_flexible_memory_size_frozen = true;
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	SessionReadGuard();
 	KeepResident();
 	AllowHotReadLocks();
 #endif

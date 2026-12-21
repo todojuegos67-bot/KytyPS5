@@ -1,0 +1,188 @@
+// (ram-margen, 12-21) Margen de RAM para Windows: las decisiones, sin llamadas al sistema (se simulan en
+// tests/ram_margen_test.cpp con miles de PCs al azar y errores metidos a proposito).
+//
+// Por que: log 20261221-021153-372 (PC de 64 GB con 16 GB simulados). El lastre de la simulacion (47,5 GB con VirtualLock)
+// mas el minimo duro del working set del emulador (KYTY_RESIDENT_MB=8192, QUOTA_LIMITS_HARDWS_MIN_ENABLE) dejaban 55,6 GB
+// que Windows no podia tocar: a Windows y a todos los demas programas (13,6 GB antes de abrir el juego) les quedaban
+// 8,1 GB, "disponible 0.0-0.8 GB" toda la partida, y al viajar al Nexo el PC se reinicio. El lastre solo miraba la RAM
+// libre al llenarse; despues no devolvia nada.
+//
+// Dos reglas:
+//  1. Lastre (solo con KYTY_SIMULATE_RAM_MB): si la RAM disponible del PC baja de `bajo`, suelta bloques hasta dejar
+//     `alto` (lo "cedido" se dice en el log: es lo que le faltaria a ese PC real con estos programas abiertos). Vuelve a
+//     crecer cuando sobra, nunca antes de `pausa` muestras desde la ultima cesion, y sin dejar menos de `reserva`.
+//  2. Minimo duro (cualquier PC con KYTY_RESIDENT_MB): si la RAM disponible sigue bajo `min_bajo` durante `min_n`
+//     muestras seguidas, el minimo pasa a blando (Windows puede recortar al emulador como a cualquier programa, en vez de
+//     quedarse sin memoria el sistema entero); vuelve a duro tras `min_m` muestras seguidas por encima de `min_alto`.
+// KYTY_RAM_SEGURA=0: nada de esto (como antes); 1, 2 y 4 se suman para dejar solo una parte (ver Encendido).
+#ifndef EMULATOR_SRC_LOCAL_RAM_MARGEN_H_
+#define EMULATOR_SRC_LOCAL_RAM_MARGEN_H_
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdlib>
+
+namespace RamMargen {
+
+constexpr uint64_t MiB = uint64_t {1} << 20u;
+
+// KYTY_RAM_SEGURA: por defecto todo encendido (7); 0: nada, como antes. Es una suma, para poder apagar una sola parte:
+// 1 guardas de lectura segun la RAM de la sesion, 2 minimo en RAM (suelo segun la RAM de la sesion y vigia que lo
+// ablanda), 4 el lastre de la simulacion cede. Cualquier otro texto: todo.
+enum Parte : unsigned { Guardas = 1, Minimo = 2, Lastre = 4 };
+inline bool Encendido(Parte parte) {
+	static const unsigned partes = [] {
+		const char* v = std::getenv("KYTY_RAM_SEGURA");
+		if (v == nullptr || *v == '\0') return 7u;
+		char*               fin = nullptr;
+		const unsigned long n   = std::strtoul(v, &fin, 10);
+		return fin != v && *fin == '\0' && n <= 7 ? static_cast<unsigned>(n) : 7u;
+	}();
+	return (partes & parte) != 0;
+}
+
+struct LastreCfg {
+	uint64_t bloque  = 256 * MiB;  // tamano de un bloque del lastre
+	uint64_t bajo    = 1024 * MiB; // por debajo de esto disponible: cede
+	uint64_t alto    = 1536 * MiB; // cede hasta dejar al menos esto
+	uint64_t reserva = 2048 * MiB; // crece solo si despues de crecer queda al menos esto
+	uint32_t pausa   = 240;        // muestras sin crecer tras una cesion (240 x 250 ms = 60 s)
+	uint32_t paso    = 8;          // bloques como mucho por paso de crecimiento
+};
+
+// Bloques que el lastre suelta ahora: 0 si hay margen; si no, los que hacen falta para llegar a `alto` (redondeo hacia
+// arriba), sin pasar de los que tiene.
+inline uint32_t BloquesACeder(const LastreCfg& c, uint64_t disponible, uint64_t bloques_tengo) {
+	if (disponible >= c.bajo || bloques_tengo == 0) return 0;
+	const uint64_t falta = c.alto - disponible;
+	const uint64_t n     = (falta + c.bloque - 1) / c.bloque;
+	return static_cast<uint32_t>(std::min<uint64_t>(n, bloques_tengo));
+}
+
+// Bloques que el lastre puede crecer ahora hacia su objetivo: solo los que dejan `reserva` disponible despues, a lo
+// sumo `paso`, y ninguno mientras dura la pausa de la ultima cesion.
+inline uint32_t BloquesACrecer(const LastreCfg& c, uint64_t disponible, uint64_t bloques_tengo, uint64_t bloques_objetivo,
+                               uint32_t muestras_desde_cesion) {
+	if (bloques_tengo >= bloques_objetivo) return 0;
+	if (muestras_desde_cesion < c.pausa) return 0;
+	if (disponible < c.reserva + c.bloque) return 0;
+	const uint64_t caben = (disponible - c.reserva) / c.bloque;
+	return static_cast<uint32_t>(std::min<uint64_t>({caben, bloques_objetivo - bloques_tengo, c.paso}));
+}
+
+// Lo que los demas programas de ESTE PC ocupan de mas respecto a un PC de juego corriente (`otros_tipicos`: Windows y lo
+// que suele haber abierto, KYTY_SIMULATE_OTROS_MB, 4096 MiB por defecto; 0: no se mira, como antes). El lastre baja eso,
+// para que al juego le quede lo mismo que en el PC simulado: RAM visible - otros_tipicos. Sin esto la simulacion dependia
+// de lo que hubiera abierto en el PC de pruebas: log 20261221-021153-372, 16,4 GB en uso antes de abrir el juego (mas que
+// todo el PC simulado de 15,9 GB), "disponible 1.2 GB" con el emulador en 1,9 GB, y el resto de la partida paginando a los
+// demas programas. `propio`: el working set del emulador en ese momento (no es de los demas).
+inline uint64_t ExcesoDeOtros(uint64_t total, uint64_t disponible, uint64_t propio, uint64_t otros_tipicos) {
+	if (otros_tipicos == 0) return 0;
+	const uint64_t en_uso = total - std::min(total, disponible);
+	const uint64_t otros  = en_uso - std::min(en_uso, propio);
+	return otros > otros_tipicos ? otros - otros_tipicos : 0;
+}
+inline uint64_t OtrosTipicos() {
+	static const uint64_t bytes = [] {
+		const char* v = std::getenv("KYTY_SIMULATE_OTROS_MB");
+		return (v != nullptr && *v != '\0' ? std::strtoull(v, nullptr, 10) : uint64_t {4096}) * MiB;
+	}();
+	return bytes;
+}
+
+// Los bloques del lastre por su direccion base (las metricas descuentan del proceso las regiones que son lastre). Un solo
+// hilo escribe (el del lastre); cualquiera lee. Un bloque soltado deja su hueco a 0 (ninguna direccion lo iguala) y el
+// siguiente apuntado lo vuelve a usar: con cesiones y crecidas la tabla no se agota. Sin ninguna cesion se comporta como
+// la tabla de siempre (se llena por orden).
+class TablaBloques {
+public:
+	static constexpr uint32_t Capacidad = 1024; // (a lo sumo 256 GiB en bloques de 256 MiB)
+	bool Apunta(uint64_t base) {
+		const uint32_t n = m_n.load(std::memory_order_relaxed);
+		for (uint32_t k = 0; k < n; k++)
+			if (m_b[k].load(std::memory_order_relaxed) == 0) {
+				m_b[k].store(base, std::memory_order_release);
+				return true;
+			}
+		if (n >= Capacidad) return false;
+		m_b[n].store(base, std::memory_order_relaxed);
+		m_n.store(n + 1, std::memory_order_release);
+		return true;
+	}
+	void Quita(uint64_t base) {
+		const uint32_t n = m_n.load(std::memory_order_relaxed);
+		for (uint32_t k = 0; k < n; k++)
+			if (m_b[k].load(std::memory_order_relaxed) == base) {
+				m_b[k].store(0, std::memory_order_release);
+				return;
+			}
+	}
+	[[nodiscard]] bool Es(uint64_t base) const {
+		if (base == 0) return false;
+		const uint32_t n = m_n.load(std::memory_order_acquire);
+		for (uint32_t k = 0; k < n; k++)
+			if (m_b[k].load(std::memory_order_acquire) == base) return true;
+		return false;
+	}
+
+private:
+	std::atomic<uint64_t> m_b[Capacidad] {};
+	std::atomic<uint32_t> m_n {0};
+};
+
+struct MinimoCfg {
+	uint64_t bajo = 512 * MiB;  // disponible por debajo: cuenta para ablandar
+	uint64_t alto = 2048 * MiB; // disponible por encima: cuenta para endurecer
+	uint32_t n    = 8;          // muestras seguidas bajo `bajo` para ablandar (8 x 250 ms = 2 s)
+	uint32_t m    = 120;        // muestras seguidas sobre `alto` para volver a duro (30 s)
+};
+
+enum class Accion : uint8_t { Nada, Ablandar, Endurecer };
+
+// El estado del minimo duro del working set: `duro` es lo que hay puesto ahora.
+struct MinimoEstado {
+	bool     duro    = true;
+	uint32_t bajas   = 0; // muestras seguidas bajo `bajo` (con el minimo duro)
+	uint32_t altas   = 0; // muestras seguidas sobre `alto` (con el minimo blando)
+	uint32_t cambios = 0;
+};
+
+inline Accion PasoMinimo(const MinimoCfg& c, MinimoEstado& e, uint64_t disponible) {
+	if (e.duro) {
+		e.altas = 0;
+		e.bajas = disponible < c.bajo ? e.bajas + 1 : 0;
+		if (e.bajas >= c.n) {
+			e.duro  = false;
+			e.bajas = 0;
+			e.cambios++;
+			return Accion::Ablandar;
+		}
+		return Accion::Nada;
+	}
+	e.bajas = 0;
+	e.altas = disponible >= c.alto ? e.altas + 1 : 0;
+	if (e.altas >= c.m) {
+		e.duro  = true;
+		e.altas = 0;
+		e.cambios++;
+		return Accion::Endurecer;
+	}
+	return Accion::Nada;
+}
+
+// El minimo en RAM que KYTY_RESIDENT_MB puede pedir en un PC de `ram` bytes: a lo sumo 2/5 de su RAM (como siempre), y con
+// KYTY_RAM_SEGURA la RAM es la de la sesion (la simulada si la hay), no la del PC anfitrion: un PC de 16 GB real daba
+// 6522 MiB y el simulado 8192 (2/5 de los 64 GB del anfitrion no recortaban nada).
+inline uint64_t SueloResidente(uint64_t pedido, uint64_t ram) {
+	return std::min<uint64_t>(pedido, ram / 5 * 2);
+}
+
+// Guardas de lectura (KYTY_READ_GUARD sin poner): encendidas con 20 GiB o menos de RAM de la sesion.
+inline bool GuardasPorRam(uint64_t ram) {
+	return ram != 0 && ram <= (uint64_t {20} << 30u);
+}
+
+} // namespace RamMargen
+
+#endif // EMULATOR_SRC_LOCAL_RAM_MARGEN_H_

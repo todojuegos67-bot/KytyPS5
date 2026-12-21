@@ -136,6 +136,12 @@ inline void SampleMemory() {
 	            static_cast<double>(NativeMemory::CommittedBytes()) / Gb,
 	            NativeMemory::Store().load(std::memory_order_relaxed) != nullptr ? " (mem-nativa)" : " (toda, sin mem-nativa)",
 	            static_cast<unsigned long long>(reads), reads > 0 ? " (archivos proyectados; la paginacion real es la linea [ram-pagefile])" : "");
+	// (ram-margen, 12-21) Con la RAM simulada: si el lastre cedio RAM para no dejar a Windows sin memoria, el juego tiene
+	// ahora mas RAM que el PC simulado. Se dice aqui, junto a las cifras, para que una partida "sin paginar" no engane.
+	if (const uint64_t cedido = LocalPlatform::RamBallastCeded(); cedido != 0)
+		std::printf("[ram] OJO simulacion: el lastre ha cedido %.1f GB para dejar margen a Windows; en el PC simulado esos %.1f GB "
+		            "faltarian (con los programas que hay abiertos ahora) y el juego estaria paginando\n",
+		            static_cast<double>(cedido) / Gb, static_cast<double>(cedido) / Gb);
 	// (12-17) Pagefile en uso: si no sube mientras hay lecturas, son archivos proyectados (no falta de RAM).
 	if (const double pf = PageFilePercent(); pf >= 0.0)
 		std::printf("[ram-pagefile] archivo de paginacion en uso %.1f %% (si no sube con lecturas: son archivos proyectados, no falta de RAM); fallos de pagina del emulador desde el inicio %lu (blandos+duros)\n",
