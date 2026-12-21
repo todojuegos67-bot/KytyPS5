@@ -46,6 +46,9 @@ namespace {
 constexpr uint64_t PageSize = 0x4000, CaveOffset = 0x8000000 + 4 * PageSize;
 
 enum class Mode { Off, Count, Walk, GiveBack };
+// (ram-libres, 12-21) El modo suave de GiveBack (Windows, mas de 16 GiB; GetMode lo pone una vez, antes de que arranque
+// el hilo que lo lee): solo bloques que ninguna cache vigila, sin invalidar nada.
+bool g_gentle = false;
 
 // KYTY_ENGINE_FREE=giveback|walk|count|0 (default: giveback with 16 GiB or less for the emulator on Windows and Linux
 // (LocalPlatform::EmulatorMemory), where the RAM the engine's free blocks hold presses on the rest; off with more).
@@ -60,6 +63,20 @@ Mode GetMode() {
 		}
 #if defined(_WIN32) || defined(__linux__)
 		if (const auto ram = LocalPlatform::EmulatorMemory(); ram != 0 && ram <= (uint64_t {16} << 30u)) return Mode::GiveBack;
+#endif
+#if defined(_WIN32)
+		// (ram-libres, 12-21) En Windows, tambien con mas de 16 GiB, pero en modo SUAVE (g_gentle): los bloques que el motor
+		// tiene libres (y mapeados) son RAM del proceso que no guarda nada (0,6 GiB en Boletaria, 2,1-2,8 GiB en los otros
+		// mundos; en una PS5 es memoria libre). Suave = solo los bloques libres ~30 s seguidos que ninguna cache de la GPU
+		// vigila (ni una pagina: GuestRangeWatched), soltados por la vista del juego (el camino rapido, ~0,07 ms cada
+		// 256 KiB); nunca se invalida una cache (TryPrepareHostOverwrite) ni se usa el descarte lento de la vista de
+		// respaldo: esas dos cosas son las que en los PCs de 16 GB cuestan resubidas en el hilo de render (y alli compensa
+		// porque la alternativa es paginar; aqui no). Un bloque vigilado se vuelve a mirar en la pasada siguiente.
+		// KYTY_ENGINE_FREE_TODOS=0: solo con 16 GiB o menos, como antes; KYTY_ENGINE_FREE=0: nunca; =giveback: el completo.
+		if (const char* all = std::getenv("KYTY_ENGINE_FREE_TODOS"); all == nullptr || all[0] != '0') {
+			g_gentle = true;
+			return Mode::GiveBack;
+		}
 #endif
 		return Mode::Off;
 	}();
@@ -301,6 +318,8 @@ bool DiscardLocked(uint64_t address, uint64_t size, uint64_t* given) {
 		}
 		return false;
 	}
+	// (ram-libres) Modo suave: una vista del juego que rechaza el descarte (alguien empezo a vigilarla) se deja como esta.
+	if (g_gentle) return false;
 	// A guest view not all writable (the page manager watches it, read-only or no access) refuses the discard: the
 	// backing view's, and the guest view's pages trimmed after the lock (TrimGuest).
 	for (const auto& [pointer, length]: pieces)
@@ -381,10 +400,17 @@ void WalkerThread() {
 	struct Seen {
 		uint64_t first = 0;
 		bool     given = false;
+		uint64_t again = 0; // (ram-libres, modo suave) vigilado en la pasada `again - GentleRecheck`: no se mira hasta `again`
 	};
+	// (ram-libres) Un bloque libre que las caches vigilan se vuelve a mirar cada 15 pasadas (30 s), no en cada una: mirar
+	// es recorrer sus paginas con el cerrojo de cada region de 4 MiB del gestor de paginas (PageManager::WatchedSpan), que
+	// es el del hilo de render.
+	constexpr uint64_t GentleRecheck = 15;
 	std::map<std::pair<uint64_t, uint64_t>, Seen> seen, now_seen;
 	std::vector<FreeRun>                          runs;
 	uint64_t                                      walk = 0, given_total = 0, given_report = 0, hold_ns = 0, hold_max_ns = 0;
+	// (modo suave) bytes de bloques libres vigilados: los mirados en la ultima pasada y los aplazados hasta su `again`.
+	[[maybe_unused]] uint64_t                     gentle_skipped = 0, gentle_waiting = 0;
 	int64_t                                       report_at = NowNs() + 30'000'000'000;
 	for (;;) {
 		std::this_thread::sleep_for(std::chrono::nanoseconds(PassNs));
@@ -416,7 +442,8 @@ void WalkerThread() {
 		}
 		// Free on the walk before too: candidates (biggest first), up to PassBudget a walk.
 		now_seen.clear();
-		std::vector<std::pair<FreeRun, bool*>> candidates;
+		gentle_waiting = 0;
+		std::vector<std::pair<FreeRun, Seen*>> candidates;
 		for (const auto& run: runs) {
 			const auto key   = std::make_pair(run.address, run.size);
 			const auto found = seen.find(key);
@@ -425,11 +452,13 @@ void WalkerThread() {
 		}
 		for (const auto& run: runs) {
 			auto& entry = now_seen[std::make_pair(run.address, run.size)];
-			if (give_back && entry.first + FreeWalks <= walk && !entry.given) candidates.emplace_back(run, &entry.given);
+			if (give_back && entry.first + FreeWalks <= walk && !entry.given && entry.again <= walk) candidates.emplace_back(run, &entry);
+			if (give_back && !entry.given && entry.again > walk) gentle_waiting += run.size; // (modo suave: vigilado, aplazado)
 		}
 		std::sort(candidates.begin(), candidates.end(),
 		          [](const auto& a, const auto& b) { return a.first.size > b.first.size; });
 		uint64_t budget = PassBudget;
+		gentle_skipped  = 0;
 #if defined(_WIN32) || defined(__linux__)
 		uint64_t      pass_hold_ns = 0, chunks = 0;
 		bool          slow = false, ended = false;
@@ -440,7 +469,7 @@ void WalkerThread() {
 			slowest_ns       = std::max(slowest_ns, probe);
 			slow             = probe >= SlowProbeNs;
 		}
-		for (auto& [run, given_flag]: candidates) {
+		for (auto& [run, entry]: candidates) {
 			if (walk < resume_walk || slow || ended || budget == 0 || pass_hold_ns >= LockBudgetNs ||
 			    g_stop.load(std::memory_order_relaxed))
 				break;
@@ -453,11 +482,21 @@ void WalkerThread() {
 			// in 30 s under the lock budget while 1.3-2.8 GiB stayed free). Without the allocator's lock: this waits for the
 			// caches' locks. (A block the engine takes again meanwhile only has its caches invalidated, as a write would.)
 			// Linux skips watched pages instead (DiscardLocked).
-			const int64_t prepared = NowNs();
-			(void)Libs::LibKernel::Memory::TryPrepareHostOverwrite(run.address, run.size);
-			const auto prepare_took = static_cast<uint64_t>(NowNs() - prepared);
-			prepare_ns += prepare_took;
-			prepare_max_ns = std::max(prepare_max_ns, prepare_took);
+			// (ram-libres) Modo suave: un bloque con alguna pagina vigilada por las caches de la GPU se salta entero, sin
+			// gastar presupuesto (se mira otra vez en la pasada siguiente), y ninguno se hace "del anfitrion".
+			if (g_gentle) {
+				if (Libs::LibKernel::Memory::GuestRangeWatched(run.address, run.size)) {
+					gentle_skipped += run.size;
+					entry->again = walk + GentleRecheck;
+					continue;
+				}
+			} else {
+				const int64_t prepared = NowNs();
+				(void)Libs::LibKernel::Memory::TryPrepareHostOverwrite(run.address, run.size);
+				const auto prepare_took = static_cast<uint64_t>(NowNs() - prepared);
+				prepare_ns += prepare_took;
+				prepare_max_ns = std::max(prepare_max_ns, prepare_took);
+			}
 #endif
 			bool whole = true;
 			for (uint64_t at = 0; at < run.size; at += Chunk) {
@@ -501,6 +540,12 @@ void WalkerThread() {
 				if (trim) TrimGuest(run.address + at, bytes);
 				given_total += given;
 				given_report += given;
+				// (ram-libres) Modo suave: un trozo que no se pudo soltar (vigilado desde la comprobacion) deja el bloque para
+				// la pasada siguiente.
+				if (g_gentle && given == 0) {
+					whole = false;
+					break;
+				}
 				budget -= std::min(budget, bytes);
 				if (took >= SlowChunkNs) {
 					whole = at + bytes >= run.size;
@@ -509,7 +554,7 @@ void WalkerThread() {
 				}
 				std::this_thread::yield();
 			}
-			if (whole) *given_flag = true;
+			if (whole) entry->given = true;
 		}
 		// (KYTY_SLOW_LOG_MS: each pass that gave pages back, at its wall-clock time, to place it among the SLOW Frame lines.)
 		if (SlowLog::Threshold() > 0.0 && chunks != 0) {
@@ -552,6 +597,12 @@ void WalkerThread() {
 			            static_cast<double>(hold_max_ns) / 1e6, static_cast<double>(prepare_ns) / 1e6,
 			            static_cast<double>(prepare_max_ns) / 1e6, static_cast<unsigned long long>(paused),
 			            static_cast<double>(slowest_ns) / 1e6);
+			if (g_gentle)
+				std::printf("[ram-libres] modo suave (mas de 16 GiB): %.0f MiB de bloques libres del motor devueltos a Windows desde "
+				            "el inicio; %.0f MiB libres pero vigilados por las caches de la GPU en la ultima pasada (no se tocan); "
+				            "KYTY_ENGINE_FREE_TODOS=0 lo apaga\n",
+				            static_cast<double>(given_total) / 1048576.0,
+				            static_cast<double>(gentle_skipped + gentle_waiting) / 1048576.0);
 			std::fflush(stdout);
 			given_report = hold_ns = hold_max_ns = paused = slowest_ns = prepare_ns = prepare_max_ns = 0;
 			report_at                                                  = now + 30'000'000'000;
