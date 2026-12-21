@@ -33,6 +33,7 @@
 #include "shader-warmup-cache.h"
 #include "scene-tags.h"
 #include "scene-ruta.h" // (tirones-16gb, KYTY_RUTA: el precalentado por ruta de los PCs que no precalientan)
+#include "ram-emulador.h" // (ram-emulador: la linea [ram-emulador] y el tope de las especulativas de la ruta)
 #include "shaders-contador.h" // (fork-weave-port, shcache: linea [shaders])
 
 // (shcache) Un pipeline compilado por el driver (no del almacen estatico) despues del primer mapa: cuenta para [shaders].
@@ -1969,7 +1970,11 @@ struct PipelineCache::ProgramCache {
 		std::lock_guard lock(disk.open_mutex);
 		// (KYTY_RUTA: el precalentado por ruta lee de la cache de disco, solo lectura, las traducciones de lo que va a
 		// hacer (TranslateRuta); el indice se queda, tal como se leyo.)
-		if (keep_disk_index) return;
+		if (keep_disk_index) {
+			// (ram-emulador: lo que el indice ocupa mientras la ruta lo deja en memoria; ~48 bytes por entrada de by_key.)
+			RamEmulador::Pon(RamEmulador::IndiceDisco, disk.index.capacity() + disk.by_key.size() * 48u);
+			return;
+		}
 		std::vector<uint8_t>().swap(disk.index);
 		std::unordered_multimap<size_t, std::pair<size_t, uint32_t>>().swap(disk.by_key);
 		disk.first_entry = disk.entries_end = 0;
@@ -2186,6 +2191,12 @@ struct PipelineCache::ProgramCache {
 			                                 : static_cast<size_t>(std::ranges::count_if(p.groups, [](const auto& group) {
 				                                   return group->recorded != UINT32_MAX;
 			                                   }));
+			{
+				// (ram-emulador: los registros de entrada del prefetch, en memoria hasta que acaba de traducir.)
+				uint64_t bytes = p.inputs.records.capacity() * sizeof(std::vector<uint32_t>);
+				for (const auto& words: p.inputs.records) bytes += words.capacity() * sizeof(uint32_t);
+				RamEmulador::Pon(RamEmulador::EntradasPrefetch, bytes);
+			}
 			PipelineCacheLog("Shader prefetch: {} programs ({} inputs, {} of them recorded play's; {} recorded first) to "
 			                 "translate on {} threads ({} after the recorded ones), loaded in {} ms",
 			                 p.groups.size(), p.inputs.records.size(), added, ranked, threads, p.gentle_threads,
@@ -2250,6 +2261,7 @@ struct PipelineCache::ProgramCache {
 				SpinGate::Quiet(SpinGate::QuietPrefetch, false);
 				if (!p.spill_owned) SaveDiskCache(disk, true);
 				std::vector<std::vector<uint32_t>>().swap(p.inputs.records); // no longer read
+				RamEmulador::Pon(RamEmulador::EntradasPrefetch, 0); // (ram-emulador)
 				const auto mib = [&](PrefetchMemoryPart part) { return p.memory[part].load(std::memory_order_relaxed) >> 20u; };
 				PipelineCacheLog("Shader prefetch memory (MiB): plan values {} memory infos {} other {} info {}, modules info {} "
 				                 "table plans {} read plans {} bindings {} specializations {}, groups {}",
@@ -4672,6 +4684,13 @@ vk::Pipeline BindPipelineHandle(const PipelineCache::Pipeline& pipeline) {
 			SceneTags::NoteUse(pipeline.recipe);
 			// (KYTY_RUTA: la primera vez que se liga en esta visita a la escena; apagado, una carga relajada.)
 			if (SceneRuta::Activa()) SceneRuta::NoteUse(SceneTags::Current(), pipeline.recipe);
+			// (ram-emulador, KYTY_RUTA_TOPE) El primer ligado de una que hizo la ruta: deja de ser especulativa. Aqui, una vez
+			// por pipeline y escena (no en cada draw); el intercambio hace exacta la cuenta si dos hilos la ligan a la vez.
+			if (__atomic_load_n(&pipeline.ruta_sin_ligar, __ATOMIC_RELAXED) != 0 &&
+			    __atomic_exchange_n(&pipeline.ruta_sin_ligar, uint8_t {0}, __ATOMIC_RELAXED) != 0) {
+				RamEmulador::R().vivas.fetch_sub(1, std::memory_order_relaxed);
+				RamEmulador::R().ligadas.fetch_add(1, std::memory_order_relaxed);
+			}
 		}
 	}
 	if (pipeline.pipeline != nullptr || pipeline.remake == nullptr) return pipeline.pipeline;
@@ -4686,6 +4705,10 @@ vk::Pipeline BindPipelineHandle(const PipelineCache::Pipeline& pipeline) {
 	    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
 	g_pipeline_evictions.remade.fetch_add(1, std::memory_order_relaxed);
 	g_pipeline_evictions.remake_us.fetch_add(us, std::memory_order_relaxed);
+	// (ram-emulador, KYTY_RUTA_TOPE) Una que se llevo el tope de la ruta y un draw ha ligado despues: cuenta para apagarlo.
+	if (__atomic_load_n(&pipeline.ruta_fuera, __ATOMIC_RELAXED) != 0 &&
+	    __atomic_exchange_n(&pipeline.ruta_fuera, uint8_t {0}, __ATOMIC_RELAXED) != 0)
+		RamEmulador::R().rehechas.fetch_add(1, std::memory_order_relaxed);
 	if (us > g_pipeline_evictions.remake_max_us.load(std::memory_order_relaxed))
 		g_pipeline_evictions.remake_max_us.store(us, std::memory_order_relaxed);
 	return pipeline.pipeline;
@@ -4741,6 +4764,28 @@ void PipelineCache::EvictIdlePipelines() {
 	if (!settings.on || !m_evict_due || kyty_local_speculations_live.load(std::memory_order_relaxed) != 0) return;
 	m_evict_due = false;
 	const bool scene_left = SweepsWorldsLeft() && !m_scene_swept && now - m_scene_since >= SceneSettle;
+	// (ram-emulador, KYTY_RUTA_TOPE; 0 = como antes) Las pipelines que hizo el precalentado por ruta y ningun draw ha
+	// ligado: con mas vivas que el tope + RutaMargen, las mas antiguas (por fotograma de creacion) salen por este mismo
+	// camino. Log 20261221-193814-207: la ruta hizo 5959 y el juego ligo 2066 (699 del hilo de render): >= 4592 sin ligar,
+	// ~0,22-0,30 MiB de RAM del driver cada una (sus pools 1913 -> 2995 MiB mientras se hacian ~3630). Solo las que NUNCA
+	// se ligaron y llevan RutaEdad o mas hechas (el minimo de upstream para una sin uso son 5 s): ningun comando puede
+	// tenerlas. Si un draw liga despues una expulsada, se rehace del almacen (lo que haria un PC de 16 GB sin ruta), y
+	// si vuelve una de cada cuatro o mas el tope se apaga para el resto de la sesion.
+	constexpr auto RutaEdad  = std::chrono::seconds(20);
+	auto&          ruta      = RamEmulador::R();
+	const uint32_t ruta_tope = m_ruta ? RamEmulador::RutaTope() : 0u;
+	if (ruta_tope != 0 && ruta.apagado.load(std::memory_order_relaxed) == 0 &&
+	    RamEmulador::RutaVuelven(ruta.fuera.load(std::memory_order_relaxed), ruta.rehechas.load(std::memory_order_relaxed))) {
+		ruta.apagado.store(1, std::memory_order_relaxed);
+		std::printf("[ruta] tope de especulativas: %llu de las %llu expulsadas volvieron a ligarse: apagado para el resto de la "
+		            "sesion (KYTY_RUTA_TOPE)\n",
+		            static_cast<unsigned long long>(ruta.rehechas.load(std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(ruta.fuera.load(std::memory_order_relaxed)));
+		std::fflush(stdout);
+	}
+	const bool ruta_toca = flip >= m_ruta_tope_espera &&
+	                       RamEmulador::RutaToca(ruta.vivas.load(std::memory_order_relaxed), ruta_tope,
+	                                             ruta.apagado.load(std::memory_order_relaxed) != 0);
 	uint64_t video = 0, budget = 0;
 	const bool known = m_graphics.QueryLocalVideoMemory(&video, &budget);
 	m_evict_pressure = known && (settings.always || video + EvictMargin >= budget);
@@ -4752,9 +4797,12 @@ void PipelineCache::EvictIdlePipelines() {
 	// worlds left still go (SweepsWorldsLeft).
 	constexpr uint64_t MinIdleSample = 512;
 	if (m_evict_pressure && !settings.always && !m_idle_evict_off) {
+		// (ram-emulador: las que se lleva el tope de la ruta, y sus rehechas, no cuentan aqui: tienen su propia cuenta.)
 		const auto idle_evicted = g_pipeline_evictions.evicted.load(std::memory_order_relaxed) -
-		                          g_pipeline_evictions.scene.load(std::memory_order_relaxed);
-		const auto remade = g_pipeline_evictions.remade.load(std::memory_order_relaxed);
+		                          g_pipeline_evictions.scene.load(std::memory_order_relaxed) -
+		                          ruta.fuera.load(std::memory_order_relaxed);
+		const auto remade = g_pipeline_evictions.remade.load(std::memory_order_relaxed) -
+		                    ruta.rehechas.load(std::memory_order_relaxed);
 		if (idle_evicted >= MinIdleSample && remade * 4 >= idle_evicted) {
 			m_idle_evict_off = true;
 			std::printf("Pipelines out of video memory while idle: %llu of the %llu evicted made again (%.0f ms): none "
@@ -4765,7 +4813,7 @@ void PipelineCache::EvictIdlePipelines() {
 		}
 	}
 	if (m_idle_evict_off) m_evict_pressure = false;
-	if (!m_evict_pressure && !scene_left) return;
+	if (!m_evict_pressure && !scene_left && !ruta_toca) return;
 	// The newest flip that began by the horizon among those the ring holds; none when even the oldest began after it.
 	uint32_t below = 0; // bound in an earlier flip: idle since then
 	if (m_evict_pressure) {
@@ -4783,18 +4831,42 @@ void PipelineCache::EvictIdlePipelines() {
 	std::unordered_set<uint64_t> scene_recipes;
 	if (scene_left) scene_recipes = SceneTags::Recipes(SceneTags::Current());
 	size_t     evicted = 0, left = 0;
+	// (ram-emulador, KYTY_RUTA_TOPE) El corte de esta pasada (CorteRuta: las mas antiguas hasta volver al tope), el
+	// fotograma anterior a RutaEdad, y las que salen por el.
+	RamEmulador::Corte ruta_corte;
+	uint32_t           ruta_below = 0;
+	size_t             ruta_ahora = 0;
 	const auto evict   = [&](Pipeline& pipeline) {
 		if (evicted == MaxEvictions || pipeline.pipeline == nullptr || pipeline.remake == nullptr || pipeline.unoptimized ||
 		    pipeline.optimized != nullptr)
 			return;
 		const bool idle  = pipeline.last_flip < below;
 		const bool other = scene_left && pipeline.last_flip < m_prev_scene_flip && !scene_recipes.contains(pipeline.recipe);
-		if (!idle && !other) return;
+		// (ram-emulador, KYTY_RUTA_TOPE) Por el tope sale solo la que sigue sin ligar: el intercambio de su marca es lo
+		// que lo decide (si un hilo acaba de ligarla por primera vez, la marca ya es 0 y se queda). Una sin ligar que
+		// sale por otro motivo deja tambien de contar como viva.
+		bool tope = false, sin_ligar = false;
+		if (!idle && !other) {
+			if (__atomic_load_n(&pipeline.ruta_sin_ligar, __ATOMIC_RELAXED) == 0 || pipeline.last_flip >= ruta_below ||
+			    !RamEmulador::SaleRuta(ruta_corte, pipeline.last_flip))
+				return;
+			if (__atomic_exchange_n(&pipeline.ruta_sin_ligar, uint8_t {0}, __ATOMIC_RELAXED) == 0) return;
+			tope = sin_ligar = true;
+			__atomic_store_n(&pipeline.ruta_fuera, uint8_t {1}, __ATOMIC_RELAXED); // (antes de destruirla: por si se rehace)
+		} else {
+			sin_ligar = __atomic_load_n(&pipeline.ruta_sin_ligar, __ATOMIC_RELAXED) != 0 &&
+			            __atomic_exchange_n(&pipeline.ruta_sin_ligar, uint8_t {0}, __ATOMIC_RELAXED) != 0;
+		}
 		DeviceFault::ForgetPipeline(static_cast<VkPipeline>(pipeline.pipeline));
 		m_graphics.device.destroyPipeline(pipeline.pipeline, nullptr);
 		pipeline.pipeline = nullptr;
 		evicted++;
-		left += idle ? 0 : 1;
+		left += idle || tope ? 0 : 1;
+		if (sin_ligar) {
+			ruta.vivas.fetch_sub(1, std::memory_order_relaxed);
+			if (tope) ruta_ahora++;
+			else ruta.fuera_otros.fetch_add(1, std::memory_order_relaxed);
+		}
 	};
 	// (No translation begins while the flag is up: Translate counts itself, then waits for it; this sets it, then
 	// sees the count. One counted since the check above puts the check off to the next flip.)
@@ -4805,13 +4877,44 @@ void PipelineCache::EvictIdlePipelines() {
 		m_evict_due = true;
 		return;
 	}
-	for (auto& [key, pipeline]: m_graphics_pipelines) evict(*pipeline);
-	for (auto& [id, pipeline]: m_compute_pipelines) evict(*pipeline);
+	if (ruta_toca) {
+		// (ram-emulador, KYTY_RUTA_TOPE) Aqui, con la bandera puesta y sin grabaciones ni especulaciones: las sin ligar
+		// vivas se cuentan de nuevo (el contador solo dice cuando mirar) y de las que pueden salir se toma su fotograma.
+		const auto horizon = (now - RutaEdad).time_since_epoch().count();
+		uint32_t   first   = flip - std::min<uint32_t>(flip - 1, static_cast<uint32_t>(m_flip_times.size() - 1)), last = flip;
+		if (m_flip_times[first % m_flip_times.size()] <= horizon) {
+			while (first < last) {
+				const uint32_t middle = first + (last - first + 1) / 2;
+				if (m_flip_times[middle % m_flip_times.size()] <= horizon) first = middle;
+				else last = middle - 1;
+			}
+			ruta_below = last;
+		}
+		static std::vector<uint32_t> flips; // (solo el hilo de la GPU, bajo m_mutex)
+		flips.clear();
+		size_t     vivas = 0;
+		const auto mira  = [&](const Pipeline& pipeline) {
+			if (__atomic_load_n(&pipeline.ruta_sin_ligar, __ATOMIC_RELAXED) == 0 || pipeline.pipeline == nullptr) return;
+			vivas++;
+			if (pipeline.remake != nullptr && !pipeline.unoptimized && pipeline.optimized == nullptr && pipeline.last_flip < ruta_below)
+				flips.push_back(pipeline.last_flip);
+		};
+		for (const auto& [key, pipeline]: m_graphics_pipelines) mira(*pipeline);
+		for (const auto& [id, pipeline]: m_compute_pipelines) mira(*pipeline);
+		ruta_corte = RamEmulador::CorteRuta(flips, vivas, ruta_tope, MaxEvictions);
+		// (Nada que sacar ahora - todas con menos de RutaEdad -: no se vuelve a mirar hasta dentro de 120 fotogramas.)
+		if (ruta_corte.Cupo() == 0) m_ruta_tope_espera = flip + 120;
+	}
+	if (m_evict_pressure || scene_left || ruta_corte.Cupo() != 0) {
+		for (auto& [key, pipeline]: m_graphics_pipelines) evict(*pipeline);
+		for (auto& [id, pipeline]: m_compute_pipelines) evict(*pipeline);
+	}
 	// (Release, for PipelineEvictionCount; on x86-64 the same locked add as relaxed, with MS STL and libstdc++. Counted
 	// before the flag goes down: a weave worker that finds the flag down and the count unmoved read no handle destroyed
 	// here.)
 	const auto total = g_pipeline_evictions.evicted.fetch_add(evicted, std::memory_order_release) + evicted;
 	kyty_local_pipelines_evicting.store(0, std::memory_order_seq_cst);
+	if (ruta_ahora != 0) ruta.fuera.fetch_add(ruta_ahora, std::memory_order_relaxed);
 	if (scene_left && evicted < MaxEvictions) m_scene_swept = true;
 	g_pipeline_evictions.scene.fetch_add(left, std::memory_order_relaxed);
 	if (scene_left && m_scene_swept) {
@@ -4823,7 +4926,7 @@ void PipelineCache::EvictIdlePipelines() {
 		            static_cast<double>(g_pipeline_evictions.remake_us.load(std::memory_order_relaxed)) / 1000.0);
 		std::fflush(stdout);
 	}
-	if (evicted == left) return;
+	if (evicted == left + ruta_ahora) return; // (ram-emulador: las del tope de la ruta salen en la linea [ram-emulador])
 	// (A line at most every 30 s: the totals so far.)
 	static auto logged = std::chrono::steady_clock::time_point {};
 	if (now - logged < std::chrono::seconds(30)) return;
@@ -5170,6 +5273,15 @@ PipelineCache::PipelineCache(GraphicContext& graphics)
 			                 "al entrar en cada mundo se hacen en segundo plano las pipelines que se ligaron al llegar o donde se "
 			                 "dejo, y jugando las vecinas de las que se van viendo (KYTY_RUTA=1; 0 lo apaga)",
 			                 ram >> 20u);
+			// (ram-emulador, KYTY_RUTA_TOPE) Una linea al arrancar con el estado del tope, para que el log diga si lo tuvo.
+			if (const auto tope = RamEmulador::RutaTope(); tope != 0)
+				PipelineCacheLog("[ruta] tope de especulativas ENCENDIDO: como mucho {} + {} pipelines hechas por la ruta y sin ligar "
+				                 "(~{}-{} MiB de RAM del driver); con mas, la ruta no pide lotes nuevos y las mas antiguas (20 s o "
+				                 "mas sin ligarse) salen y se rehacen si un draw las liga (KYTY_RUTA_TOPE={}; 0 = sin tope, como antes)",
+				                 tope, RamEmulador::RutaMargen, (tope + RamEmulador::RutaMargen) * 22u / 100u,
+				                 (tope + RamEmulador::RutaMargen) * 30u / 100u, tope);
+			else
+				PipelineCacheLog("[ruta] tope de especulativas apagado (KYTY_RUTA_TOPE=0): la ruta hace todas las vecinas, como antes");
 			m_warmup_thread = std::thread([this, compute_video] { RutaLoop(compute_video); });
 		}
 	}
@@ -5397,6 +5509,13 @@ bool PipelineCache::RutaCargar(const std::unordered_set<uint64_t>& escena) {
 		if (needed[i] == 0) std::vector<uint32_t>().swap(g.records[i]);
 	g.loaded = true;
 	g.used   = std::chrono::steady_clock::now();
+	{
+		// (ram-emulador: lo que la grabacion releida ocupa mientras esta cargada.)
+		uint64_t bytes = g.keys.capacity() * sizeof(uint64_t) + (g.records.capacity() + g.recipes.capacity()) * sizeof(std::vector<uint32_t>);
+		for (const auto& words: g.records) bytes += words.capacity() * sizeof(uint32_t);
+		for (const auto& words: g.recipes) bytes += words.capacity() * sizeof(uint32_t);
+		RamEmulador::Pon(RamEmulador::GrabacionRuta, bytes);
+	}
 	return true;
 }
 
@@ -5549,12 +5668,22 @@ void PipelineCache::RutaLoop(uint64_t compute_video) {
 			asked = now;
 			if (const auto available = LocalPlatform::AvailablePhysicalMemory(); available != 0 && available < min_libre) {
 				sin_ram++;
+			} else if (auto& tope = RamEmulador::R();
+			           RamEmulador::RutaToca(tope.vivas.load(std::memory_order_relaxed), RamEmulador::RutaTope(),
+			                                 tope.apagado.load(std::memory_order_relaxed) != 0)) {
+				// (ram-emulador, KYTY_RUTA_TOPE; 0 = como antes) Ya hay mas hechas y sin ligar que el tope + su margen: no se
+				// piden mas especulativas hasta que los draws liguen de las hechas o el hilo de la GPU se lleve las mas
+				// antiguas (EvictIdlePipelines). Sus centros quedan pendientes, como sin RAM libre.
+				tope.aplazados.fetch_add(1, std::memory_order_relaxed);
 			} else {
 				if (!m_ruta_grabacion.loaded && !RutaCargar(SceneTags::Recipes(SceneTags::Current()))) continue;
 				WarmRuta(SceneRuta::Pedir(512), compute_video, "ruta");
 			}
 		}
-		if (m_ruta_grabacion.loaded && now - m_ruta_grabacion.used >= std::chrono::seconds(IdleSeconds)) m_ruta_grabacion = {};
+		if (m_ruta_grabacion.loaded && now - m_ruta_grabacion.used >= std::chrono::seconds(IdleSeconds)) {
+			m_ruta_grabacion = {};
+			RamEmulador::Pon(RamEmulador::GrabacionRuta, 0); // (ram-emulador)
+		}
 		if (now - line >= std::chrono::seconds(LineSeconds)) {
 			line = now;
 			const auto cuenta = SceneRuta::Contar();
@@ -5885,10 +6014,20 @@ void PipelineCache::WarmPipelines(uint64_t compute_video, bool background, const
 				for (auto& [n, pipeline]: batch) {
 					const auto& job   = jobs[n];
 					pipeline->recipe  = job.recipe_key;
+					// (ram-emulador, KYTY_RUTA_TOPE) Las de la ruta nacen sin ligar: el primer ligado lo quita (BindPipelineHandle).
+					// Solo las que guardan como rehacerse (las del almacen estatico: las unicas que el tope puede llevarse);
+					// contar las demas pararia la ruta sin poder soltar nada.
+					const bool con_tope = ruta && pipeline->remake != nullptr;
+					if (con_tope) pipeline->ruta_sin_ligar = 1;
 					const bool  added = job.compute != nullptr
 					                        ? m_compute_pipelines.try_emplace(job.compute->handle.id, std::move(pipeline)).second
 					                        : m_graphics_pipelines.try_emplace(job.key, std::move(pipeline)).second;
 					added ? ++compiled : ++present;
+					if (ruta && added) {
+						RamEmulador::R().hechas.fetch_add(1, std::memory_order_relaxed);
+						if (con_tope) RamEmulador::R().vivas.fetch_add(1, std::memory_order_relaxed);
+						else RamEmulador::R().sin_rehacer.fetch_add(1, std::memory_order_relaxed);
+					}
 				}
 			}
 			for (auto& [n, pipeline]: batch)
@@ -6275,6 +6414,8 @@ void PipelineCache::InitializeDriverCache() {
 	m_table_cache_path = m_driver_cache_path;
 	m_table_cache_path.replace_extension(".table.bin");
 	m_table_cache = LoadDriverCache(m_table_cache_path, ram_limit(uint64_t {2} << 30u), m_table_cache_saved_size);
+	// (ram-emulador: lo que el driver copio entero a su memoria al cargarlas, las dos caches.)
+	RamEmulador::Pon(RamEmulador::CacheDriver, m_driver_cache_saved_size + m_table_cache_saved_size);
 	if (m_table_cache == nullptr) return;
 	m_table_cache_saver = std::jthread([this, store_sized = store](std::stop_token stop) {
 		LocalPlatform::SetThreadName("Kyty.TableCache");

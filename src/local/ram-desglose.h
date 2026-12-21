@@ -137,6 +137,7 @@ struct Juego {
 #include "local/local-platform.h"
 #include "local/native-memory.h"
 #include "local/ram-duenos.h" // (ram-duenos)
+#include "local/ram-emulador.h" // (ram-emulador: la linea [ram-emulador])
 
 #include <chrono>
 #include <cstdio>
@@ -421,6 +422,62 @@ inline void Pasada() {
 		vuelca_priv();
 	}
 
+	// (ram-emulador) 4b) Los anillos visibles por la GPU que se apuntaron (StreamBuffer): cuanto de cada uno esta en RAM
+	// (una muestra cada 64 KiB) y en que asignacion vive, y las asignaciones privadas del emulador/driver por clase.
+	struct AnilloMedido {
+		char     nombre[24] {};
+		uint64_t bytes = 0, en_ram = 0, vueltas = 0, antes = 0, mayor = 0, alloc = 0;
+		bool     privado = false;
+	};
+	static std::vector<AnilloMedido>                     anillos;
+	static std::array<uint64_t, RamEmulador::MaxAnillos> vueltas_antes {};
+	anillos.clear();
+	std::array<uint64_t, RamEmulador::Clases> cl_ram {}, cl_com {};
+	std::array<uint32_t, RamEmulador::Clases> cl_n {};
+	const bool                                 emu_on = RamEmulador::Encendido();
+	if (emu_on) {
+		auto&          tabla = RamEmulador::TablaAnillos();
+		const uint32_t n     = std::min<uint32_t>(tabla.n.load(std::memory_order_relaxed), RamEmulador::MaxAnillos);
+		Lote           la;
+		for (uint32_t i = 0; i < n; i++) {
+			auto&          a     = tabla.a[i];
+			const uint64_t bytes = a.bytes.load(std::memory_order_acquire);
+			const uint64_t dir   = a.base.load(std::memory_order_relaxed);
+			if (bytes == 0 || dir == 0) continue;
+			MEMORY_BASIC_INFORMATION mi {};
+			if (VirtualQuery(reinterpret_cast<void*>(dir), &mi, sizeof(mi)) != sizeof(mi) || mi.State != MEM_COMMIT) continue;
+			AnilloMedido m;
+			std::memcpy(m.nombre, a.nombre, sizeof(m.nombre));
+			m.nombre[sizeof(m.nombre) - 1] = '\0';
+			m.bytes        = bytes;
+			m.alloc        = reinterpret_cast<uint64_t>(mi.AllocationBase);
+			m.privado      = mi.Type == MEM_PRIVATE;
+			m.vueltas      = a.vueltas.load(std::memory_order_relaxed);
+			m.antes        = vueltas_antes[i];
+			vueltas_antes[i] = m.vueltas;
+			m.mayor        = a.mayor.load(std::memory_order_relaxed);
+			for (uint64_t at = 0; at < bytes;) {
+				size_t pedidas = 0;
+				for (; at < bytes && !la.Lleno(); at += Paso, pedidas++) (void)la.Pide(dir + at);
+				la.Consulta();
+				// (Cada muestra vale hasta la siguiente; la ultima, lo que quede.)
+				const uint64_t primera = at - pedidas * Paso;
+				for (size_t k = 0; k < pedidas; k++)
+					if (la.EnRam(k)) m.en_ram += std::min(Paso, bytes - (primera + k * Paso));
+				la.Limpia();
+			}
+			anillos.push_back(m);
+		}
+		for (const auto& a: asigs) {
+			const bool es_anillo = std::any_of(anillos.begin(), anillos.end(),
+			                                   [&](const AnilloMedido& m) { return m.privado && m.alloc == a.base; });
+			const auto c         = static_cast<size_t>(RamEmulador::ClaseDe(a.bytes, es_anillo));
+			cl_ram[c] += std::min(a.en_ram, a.bytes);
+			cl_com[c] += a.bytes;
+			cl_n[c]++;
+		}
+	}
+
 	// 5) Los contadores del proceso.
 	Contadores2 c {};
 	c.cb = sizeof(c);
@@ -536,6 +593,60 @@ inline void Pasada() {
 		            "= asignaciones de 64 MiB o mas %.0f + de 1 a 64 MiB %.0f + menores %.0f | con mas RAM (en RAM de comprometido): %s | %llu muestras\n",
 		            Mib(ram_grandes + ram_medianas + ram_pequenas), Mib(ram_grandes), Mib(ram_medianas), Mib(ram_pequenas),
 		            tops.empty() ? "(ninguna de 16 MiB o mas)" : tops.c_str(), static_cast<unsigned long long>(muestras_priv));
+	}
+	// (ram-emulador) El privado del emulador y del driver por dueno; los anillos uno a uno; las pipelines de la ruta; lo
+	// que el emulador sabe que tiene cargado.
+	if (emu_on) {
+		uint64_t ram = 0, com = 0;
+		for (size_t k = 0; k < RamEmulador::Clases; k++) {
+			ram += cl_ram[k];
+			com += cl_com[k];
+		}
+		std::string clases_emu;
+		for (size_t k = 0; k < RamEmulador::Clases; k++) {
+			char b[160];
+			std::snprintf(b, sizeof(b), "%s%s %.0f/%.0f en %u", k == 0 ? "" : " + ", RamEmulador::NombreClase(static_cast<int>(k)),
+			              Mib(cl_ram[k]), Mib(cl_com[k]), cl_n[k]);
+			clases_emu += b;
+		}
+		std::string lista;
+		uint64_t    an_ram = 0, an_bytes = 0;
+		for (const auto& m: anillos) {
+			an_ram += m.en_ram;
+			an_bytes += m.bytes;
+			char b[160];
+			std::snprintf(b, sizeof(b), "%s%s%s: %.0f en RAM, %llu vueltas (+%llu), mayor reserva %.1f", lista.empty() ? "" : "; ",
+			              m.nombre, m.privado ? "" : " (proyectado)", Mib(m.en_ram), static_cast<unsigned long long>(m.vueltas),
+			              static_cast<unsigned long long>(m.vueltas - std::min(m.vueltas, m.antes)), Mib(m.mayor));
+			lista += b;
+		}
+		auto&          r      = RamEmulador::R();
+		const int64_t  vivas  = std::max<int64_t>(r.vivas.load(std::memory_order_relaxed), 0);
+		const uint32_t tope   = RamEmulador::RutaTope();
+		std::string    conocidos;
+		for (int d = 0; d < RamEmulador::Duenos; d++) {
+			char b[96];
+			std::snprintf(b, sizeof(b), "%s%s %.0f", d == 0 ? "" : ", ", RamEmulador::NombreDueno(d),
+			              Mib(RamEmulador::Bytes()[static_cast<size_t>(d)].load(std::memory_order_relaxed)));
+			conocidos += b;
+		}
+		std::printf("[ram-emulador] privado del emulador y del driver (en RAM/comprometido MiB, fuera del juego y del lastre): "
+		            "%.0f/%.0f = %s (el comprometido de 1 a 64 MiB lleva la memoria de video del proceso, que no es RAM) | "
+		            "anillos %zu, %.0f de %.0f MiB en RAM: %s | pipelines de la ruta: hechas %llu (%llu sin como rehacerse: fuera del tope), ligadas despues %llu, sin ligar "
+		            "vivas %lld (~%.0f-%.0f MiB del driver a 0,22-0,30 cada una), fuera por el tope %llu (rehechas %llu), por otros "
+		            "barridos %llu, lotes aplazados por el tope %llu; tope %u%s (KYTY_RUTA_TOPE, 0 = sin tope) | lo que el emulador "
+		            "tiene cargado (MiB): %s | KYTY_RAM_EMULADOR=0 quita la linea\n",
+		            Mib(ram), Mib(com), clases_emu.c_str(), anillos.size(), Mib(an_ram), Mib(an_bytes),
+		            lista.empty() ? "(ninguno apuntado aun)" : lista.c_str(),
+		            static_cast<unsigned long long>(r.hechas.load(std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(r.sin_rehacer.load(std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(r.ligadas.load(std::memory_order_relaxed)), static_cast<long long>(vivas),
+		            static_cast<double>(vivas) * 0.22, static_cast<double>(vivas) * 0.30,
+		            static_cast<unsigned long long>(r.fuera.load(std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(r.rehechas.load(std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(r.fuera_otros.load(std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(r.aplazados.load(std::memory_order_relaxed)), tope,
+		            r.apagado.load(std::memory_order_relaxed) != 0 ? ", APAGADO esta sesion (volvian demasiadas)" : "", conocidos.c_str());
 	}
 	std::fflush(stdout);
 }

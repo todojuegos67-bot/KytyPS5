@@ -128,6 +128,8 @@ class StreamBuffer final: public Buffer {
 public:
 	StreamBuffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
 	             uint64_t size, vk::BufferUsageFlags flags = AllFlags);
+	// (ram-emulador) El anillo se borra de la tabla de la linea [ram-emulador].
+	~StreamBuffer();
 
 	[[nodiscard]] std::pair<uint8_t*, uint64_t> Map(uint64_t size, uint64_t alignment = 0,
 	                                                bool allow_wait = true);
@@ -174,6 +176,9 @@ private:
 	void                   NoteRefusal(uint64_t size);
 
 	UseStats              m_use;
+	// (ram-emulador) Su sitio en la tabla de anillos (-1: sin mapear o tabla llena) y su mayor reserva hasta ahora.
+	int                   m_ram_id    = -1;
+	uint64_t              m_ram_mayor = 0;
 	uint64_t              m_offset      = 0;
 	uint64_t              m_mapped_size = 0;
 	std::vector<Watch>    m_current_watches;

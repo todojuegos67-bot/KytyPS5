@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "device-fault.h"
+#include "ram-emulador.h" // (ram-emulador: los anillos visibles por la GPU, sus vueltas y su RAM)
 
 #include <atomic>
 #include <chrono>
@@ -514,7 +515,20 @@ void Buffer::Fill(uint64_t offset, uint64_t size, uint32_t value) {
 StreamBuffer::StreamBuffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
                            uint64_t size, vk::BufferUsageFlags flags)
     : Buffer(graphics, scheduler, usage, 0, flags, size),
-      m_current_watches(WATCHES_INITIAL_RESERVE), m_previous_watches(WATCHES_INITIAL_RESERVE) {}
+      m_current_watches(WATCHES_INITIAL_RESERVE), m_previous_watches(WATCHES_INITIAL_RESERVE) {
+	// (ram-emulador) Solo los mapeados (los visibles por la CPU: su memoria puede estar en la RAM): nombre por uso y tamano.
+	if (!Mapped().empty()) {
+		char nombre[24];
+		std::snprintf(nombre, sizeof(nombre), "%s %llu MiB",
+		              usage == MemoryUsage::Upload ? "subida" : usage == MemoryUsage::Download ? "descarga" : usage == MemoryUsage::Stream ? "flujo" : "local",
+		              static_cast<unsigned long long>(Size() >> 20u));
+		m_ram_id = RamEmulador::RegistraAnillo(nombre, Mapped().data(), Size());
+	}
+}
+
+StreamBuffer::~StreamBuffer() {
+	RamEmulador::QuitaAnillo(m_ram_id);
+}
 
 bool StreamBuffer::NormalizeReservation(bool coherent, uint64_t atom, uint64_t& size,
                                         uint64_t& alignment) {
@@ -572,6 +586,11 @@ std::pair<uint8_t*, uint64_t> StreamBuffer::Map(uint64_t size, uint64_t alignmen
 		m_invalidation_mark    = invalidation_mark;
 		m_current_watch_cursor = 0;
 		std::swap(m_previous_watches, m_current_watches);
+		RamEmulador::VueltaAnillo(m_ram_id); // (ram-emulador: una suma relajada por vuelta)
+	}
+	if (mapped_size > m_ram_mayor) [[unlikely]] {
+		m_ram_mayor = mapped_size;
+		RamEmulador::ReservaAnillo(m_ram_id, mapped_size);
 	}
 	m_wait_cursor = wait_cursor;
 	m_wait_bound  = wait_bound;

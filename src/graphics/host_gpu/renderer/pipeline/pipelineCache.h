@@ -215,6 +215,10 @@ public:
 		// last bound in (local/scene-tags.h: noted once per scene).
 		uint64_t         recipe      = 0;
 		mutable uint64_t scene_noted = 0;
+		// (ram-emulador, KYTY_RUTA_TOPE) La hizo el precalentado por ruta y ningun draw la ha ligado (1 hasta su primer
+		// ligado o hasta que un barrido se la lleva); y se la llevo el tope de la ruta (por si un draw la rehace: se cuenta).
+		mutable uint8_t ruta_sin_ligar = 0;
+		mutable uint8_t ruta_fuera     = 0;
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
 		// Immutable encoding plan; queued packets keep their own shared ownership.
 		mutable std::shared_ptr<const LocalDescriptorPlan> local_descriptor_plan;
@@ -643,6 +647,9 @@ private:
 	RutaGrabacion m_ruta_grabacion; // (solo m_warmup_thread)
 	RutaLote      m_ruta_ultimo;    // (solo m_warmup_thread: lo que hizo el ultimo WarmPipelines `ruta`)
 	uint64_t      m_ruta_hechas = 0; // (solo m_warmup_thread)
+	// (ram-emulador, KYTY_RUTA_TOPE; hilo de la GPU) Una pasada del tope sin nada que expulsar (todas jovenes o sin como
+	// rehacerse): no se repite hasta este fotograma.
+	uint32_t      m_ruta_tope_espera = 0;
 	void          RutaLoop(uint64_t compute_video);
 	bool          RutaCargar(const std::unordered_set<uint64_t>& escena);
 	void          WarmRuta(const std::vector<uint64_t>& keys, uint64_t compute_video, const char* motivo);
