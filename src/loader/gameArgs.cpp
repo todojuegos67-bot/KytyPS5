@@ -20,6 +20,13 @@
 namespace Loader::GameArgs {
 namespace {
 
+// (21/12) KYTY_CINE_TARGET60 (default 1): the cinematic preset's TargetFramesPerSecond read as 60.
+bool CineSixtyTarget() {
+	const char* v = std::getenv("KYTY_CINE_TARGET60");
+	return v == nullptr || v[0] != '0';
+}
+
+
 // One "+name=value" line per console variable: Demon's Souls' defaults, then those of KYTY_GAME_CONVARS (';' or ','
 // between entries), whose names replace the defaults'. The default: no XPR index-buffer culling, a GPU pass that culls
 // every object's triangles (~2800 compute dispatches a frame at Boletaria 1-1) before drawing them; the PC GPU draws
@@ -194,6 +201,13 @@ std::string Contents(const std::filesystem::path& real, Kind kind) {
 			}
 			out += "+r_Wants4K = WantsTrinity\n";
 			replaced = true;
+		} else if (kind == Kind::HighConfig && line.find("TargetFramesPerSecond") != std::string::npos && CineSixtyTarget()) {
+			// (21/12) The cinematic preset's TargetFramesPerSecond = 30: the only line still different from the performance
+			// preset the game used before (IBL / tessellation already come from the launcher's convars, display mode 5 both).
+			// The game runs at 60 (KYTY_DS_SIXTY_STEP), so its 30 target is wrong for anything timed by it; the owner saw the
+			// image "como borroso, como un filtro" once the cinematic mode was the default. KYTY_CINE_TARGET60=0 keeps the 30.
+			std::printf("Game args: RenderConfig_PS5_High: TargetFramesPerSecond 30 -> 60 (KYTY_CINE_TARGET60)\n");
+			out += "+TargetFramesPerSecond = 60\n";
 		} else {
 			out += line;
 		}
