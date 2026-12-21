@@ -6,6 +6,11 @@
 # (nubes) The sky's mask is made by the launcher's own code (ds-fog-fx-cielo.inc, built here with g++ through
 # cielo.cpp) and put in the art's alpha, as the launcher does. --sin-nubes: KYTY_LANZADOR_NUBES=0. --cielo: writes
 # <out>.cielo.png (the mask over the art) and checks, pixel by pixel, that no sample the shader moves can leave the sky.
+# (lanzador-fx2) The fires: the painted flames are taken out of the copy of the art and the fires' atlas is made by the
+# launcher's own code (ds-fog-fx-fuego.inc, built here with g++ through fuego.cpp). --sin-fuego: the art as it is, no
+# fires. --secuencia=t0,dt,n,dir: n frames from t0, dt apart, written as dir/f0000.png...; --recorte=x,y,w,h[,s]: only
+# that part of the window (scaled s times); --fps=N: the frames' times also step the fog and the bloom as the launcher
+# would at N Hz (the "every" of the level).
 import math, os, re, subprocess, sys, tempfile
 import moderngl, numpy as np
 from PIL import Image
@@ -28,11 +33,12 @@ PRE = """#version 450
 #define fmod mod
 #define saturate(x) clamp(x, 0.0, 1.0)
 #define FX_BRANCH
-uniform vec4 res, scr, img, torch[4], par, srcp, cld;
-uniform sampler2D tNoise, tArt, tLow, tBloom;
+uniform vec4 res, scr, img, torch[4], par, srcp, cld, fireA[4], fireB[4], fireC[4], fxp, spk;
+uniform sampler2D tNoise, tArt, tLow, tBloom, tFire;
 #define TEXN(uv) textureLod(tNoise, vec2((uv).x, 1.0 - (uv).y), 0.0)
 #define TEXA(uv, lod) textureLod(tArt, uv, lod)
 #define TEXR(t, uv) textureLod(t, vec2((uv).x, 1.0 - (uv).y), 0.0)
+#define TEXF(uv) textureLod(tFire, uv, 0.0)
 """
 VS_FULL = "#version 450\nvoid main(){ vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(p * 2.0 - 1.0, 0, 1); }"
 def fs(fn):
@@ -86,10 +92,28 @@ if "--sin-nubes" not in FLAGS:
         Image.fromarray(rgb.astype(np.uint8)).save(out + ".cielo.png")
         Image.fromarray(mask).save(out + ".mascara.png")
         if bad.sum() != 0: sys.exit(1)
+FIRE = None
+if "--sin-fuego" not in FLAGS:
+    here = os.path.dirname(os.path.abspath(__file__))
+    with tempfile.TemporaryDirectory() as td:
+        exe = os.path.join(td, "fuego")
+        subprocess.check_call(["g++", "-O2", "-std=c++20", "-I", os.path.dirname(os.path.abspath(inc)), os.path.join(here, "fuego.cpp"), "-o", exe])
+        open(os.path.join(td, "a.rgba"), "wb").write(art_img.tobytes())
+        r = subprocess.check_output([exe, os.path.join(td, "a.rgba"), str(AW), str(AH), os.path.join(td, "b.rgba"), os.path.join(td, "f.rgba")]).split()
+        art_img = Image.frombytes("RGBA", (AW, AH), open(os.path.join(td, "b.rgba"), "rb").read())
+        FIRE = open(os.path.join(td, "f.rgba"), "rb").read()
+        BOXES = [tuple(float(v) for v in r[2 + 4 * i: 6 + 4 * i]) for i in range(4)]
+    print("fires: %s px of painted flame taken out, %s ms" % (r[0].decode(), r[1].decode()))
+    if "--debug" in FLAGS: art_img.save(out + ".sin-llamas.png")
 art = ctx.texture((AW, AH), 4, art_img.tobytes())
 art.build_mipmaps()
 art.filter = (moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR)
 art.repeat_x = art.repeat_y = False
+
+if FIRE is not None:
+    fire_t = ctx.texture((512, 128), 4, FIRE)
+    fire_t.filter = (moderngl.LINEAR, moderngl.LINEAR)
+    fire_t.repeat_x = fire_t.repeat_y = False
 
 def target(w, h, dtype="f1"):
     t = ctx.texture((w, h), 4, dtype=dtype)
@@ -97,9 +121,12 @@ def target(w, h, dtype="f1"):
     t.repeat_x = t.repeat_y = False
     return t, ctx.framebuffer([t])
 
-# The same numbers as FogFx::Levels in ds-fog-fx.inc.
-LEVELS = {1: (270, 4, 2, 180, 60), 2: (360, 5, 3, 270, 100), 3: (540, 6, 4, 360, 140)}
-fog_cap, slices, bloom_n, bloom_cap, embers = LEVELS[LEVEL]
+# The same numbers as FogFx::Levels in ds-fog-fx.inc: fog lines, slices, bloom levels, bloom lines, embers, every,
+# sparks per fire, flames, the fog's extras. And kFogDensity, FogFxFire::kFires.
+LEVELS = {1: (270, 4, 2, 180, 60, 2, 5, 1, 0), 2: (360, 5, 3, 270, 100, 1, 10, 2, 0), 3: (540, 7, 4, 360, 140, 1, 16, 2, 1)}
+fog_cap, slices, bloom_n, bloom_cap, embers, every, sparks, flames, extra = LEVELS[LEVEL]
+FOG_DENSITY = 1.0
+FIRES = [(0.0147, 0.5221, 0.060, 0.042), (0.0780, 0.6055, 0.040, 0.024), (0.4396, 0.6771, 0.034, 0.023), (0.9692, 0.7057, 0.030, 0.023)]
 fh = min(max(H // 2, 1), fog_cap); fw = max(1, round(W * fh / H))
 bh = min(max(H // 4, 1), bloom_cap); bw = max(1, round(W * bh / H))
 
@@ -113,9 +140,21 @@ final_t, final_f = target(W, H)
 
 iw, ih = W, AH * (W / AW)
 iy = 0.0 if ih >= H else (H - ih) * 0.5
-TORCH = [(0.011, 0.497, 0.046), (0.076, 0.592, 0.026), (0.437, 0.662, 0.024), (0.965, 0.690, 0.024)]
-def flick(i, t):
-    return 0.88 + 0.10 * math.sin(t * 7.3 + i * 1.7) + 0.07 * math.sin(t * 13.1 + i * 4.1) + 0.11 * math.sin(t * 2.1 + i * 2.3) * math.sin(t * 0.83 + i)
+# FogFx::Noise1, FireTall, FireLightNow, Gust, FireLean.
+def noise1(x):
+    def h(n):
+        v = math.sin(n * 127.1 + 311.7) * 43758.5453
+        return (v - math.floor(v)) * 2.0 - 1.0
+    i = math.floor(x); f = x - i
+    u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0)
+    return h(i) + (h(i + 1.0) - h(i)) * u
+def fire_tall(i, t): return 1.0 + 0.16 * noise1(t * 1.7 + 11.0 * i) + 0.09 * noise1(t * 4.3 + 7.1 * i + 3.0) + 0.05 * noise1(t * 9.7 + 2.3 * i + 5.0)
+def fire_light(i, t): return 1.0 + 0.55 * (fire_tall(i, t) - 1.0) + 0.06 * noise1(t * 7.9 + 4.4 * i + 9.0)
+def gust_at(t):
+    g = 0.5 * noise1(t * 0.13 + 2.0) + 0.3 * noise1(t * 0.37 + 5.0)
+    u = min(max((g - 0.05) / 0.55, 0.0), 1.0)
+    return u * u * (3.0 - 2.0 * u)
+def fire_lean(i, t, gust): return 0.03 + 0.15 * gust * (0.85 + 0.1 * i) + 0.03 * noise1(t * 0.9 + 3.3 * i)
 
 def run(name, fbo, w, h, tex=(), blend=False, lod=0.0, srcp=(0, 0, 1, 1), count=3, intensity=1.0):
     p = progs[name]
@@ -125,12 +164,19 @@ def run(name, fbo, w, h, tex=(), blend=False, lod=0.0, srcp=(0, 0, 1, 1), count=
         ctx.enable(moderngl.BLEND); ctx.blend_func = (moderngl.ONE, moderngl.ONE_MINUS_SRC_ALPHA)
     else:
         ctx.disable(moderngl.BLEND)
+    fires = FIRE is not None
+    gust = gust_at(T)
     vals = {"res": (w, h, 1.0 / w, 1.0 / h), "scr": (W, H, T, INTENSITY * intensity), "img": (0, iy, iw, ih),
-            "par": (slices, lod, (T * 60.0 * 0.61803) % 1.0, 0.75 / bloom_n), "srcp": srcp,
-            "cld": (1.0 if SKY and INTENSITY > 0 else 0.0, 2.0 if LEVEL >= 2 else 1.0, 0.0, 0.0)}
+            "par": (slices, lod, (FRAME * 0.61803398875) % 1.0, 0.75 / bloom_n), "srcp": srcp,
+            "cld": (1.0 if SKY and INTENSITY > 0 else 0.0, 2.0 if LEVEL >= 2 else 1.0, 0.0, 0.0),
+            "fxp": (float(flames) if fires else 0.0, FOG_DENSITY, 1.0 if flames >= 2 else 0.0, 1.0 if fires and flames >= 2 else 0.0),
+            "spk": (float(embers), float(sparks) if fires else 0.0, float(extra), gust)}
     for k, v in vals.items():
         if k in p: p[k].value = v
-    if "torch" in p: p["torch"].value = [(x, y, r, flick(i, T)) for i, (x, y, r) in enumerate(TORCH)]
+    if "torch" in p: p["torch"].value = [(x, y - 0.45 * fh_, 0.75 * fh_, fire_light(i, T)) for i, (x, y, fh_, fw_) in enumerate(FIRES)]
+    if "fireA" in p: p["fireA"].value = [(x, y, fh_ * 1.35 if fires else 0.0, fw_ * 1.05) for (x, y, fh_, fw_) in FIRES]
+    if "fireB" in p: p["fireB"].value = [(0.173 + 0.291 * i, fire_tall(i, T), fire_lean(i, T, gust), fire_light(i, T)) for i in range(4)]
+    if "fireC" in p: p["fireC"].value = BOXES if fires else [(0, 0, 0, 0)] * 4
     for unit, (uname, t) in enumerate(tex):
         if uname in p:
             t.use(unit); p[uname].value = unit
@@ -139,27 +185,58 @@ def run(name, fbo, w, h, tex=(), blend=False, lod=0.0, srcp=(0, 0, 1, 1), count=
 def lod_for(w):
     return max(0.0, math.log2(AW / max(1.0, iw * w / W)))
 
-run("noise", noise_f, 256, 256)
-run("fog", fog_f, fw, fh, [("tNoise", noise_t)])
-w0, h0, t0, f0 = bl[0]
-run("bright", f0, w0, h0, [("tNoise", noise_t), ("tArt", art), ("tLow", fog_t)], lod=lod_for(w0))
-run("ember", f0, w0, h0, blend=True, srcp=(0, 0, max(1.0, 0.5 * H / h0), 0.35), count=6 * embers)
-for i in range(1, bloom_n):
-    w, h, t, f = bl[i]
-    run("down", f, w, h, [("tLow", bl[i - 1][2])], srcp=(1.0 / bl[i - 1][0], 1.0 / bl[i - 1][1], 0, 0))
-for i in range(bloom_n - 2, -1, -1):
-    w, h, t, f = bl[i]
-    run("up", f, w, h, [("tLow", bl[i + 1][2])], blend=True, srcp=(1.0 / bl[i + 1][0], 1.0 / bl[i + 1][1], 0, 0))
-# The window: the art as SDL draws it, then the picture and the embers over it.
-final_f.use(); ctx.viewport = (0, 0, W, H); ctx.disable(moderngl.BLEND)
+FT = [("tFire", fire_t)] if FIRE is not None else []
+orig = ctx.texture((AW, AH), 4, Image.open(art_path).convert("RGBA").tobytes()) # (what SDL draws: the picture as it is)
+orig.build_mipmaps()
+orig.filter = (moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR)
+orig.repeat_x = orig.repeat_y = False
 bp = ctx.program(vertex_shader=VS_FULL, fragment_shader=BLIT_FS % (AH / AW))
-art.use(0); bp["t"].value = 0; bp["r"].value = (0, iy, iw, H)
-ctx.vertex_array(bp, []).render(moderngl.TRIANGLES, vertices=3)
-if LEVEL > 0 and "--solo-arte" not in FLAGS:
-    run("comp", final_f, W, H, [("tNoise", noise_t), ("tArt", art), ("tLow", fog_t), ("tBloom", bl[0][2])], blend=True, lod=lod_for(W), srcp=(1.0 / fw, 1.0 / fh, 0, 0))
-    run("ember", final_f, W, H, blend=True, srcp=(0, 0, 1.0, 1.0), count=6 * embers)
-data = np.frombuffer(final_f.read(components=3), dtype=np.uint8).reshape(H, W, 3)[::-1]
-Image.fromarray(data).save(out)
+bvao = ctx.vertex_array(bp, [])
+FRAME = 0
+run("noise", noise_f, 256, 256)
+
+def frame(low=True):
+    """One frame of the launcher at time T (low: the fog and the bloom are drawn again this frame)."""
+    if low:
+        run("fog", fog_f, fw, fh, [("tNoise", noise_t)] + FT)
+        w0, h0, t0, f0 = bl[0]
+        run("bright", f0, w0, h0, [("tNoise", noise_t), ("tArt", art), ("tLow", fog_t)] + FT, lod=lod_for(w0))
+        run("ember", f0, w0, h0, blend=True, srcp=(0, 0, max(1.0, 0.5 * H / h0), 0.35), count=6 * (embers + 4 * sparks))
+        for i in range(1, bloom_n):
+            w, h, t, f = bl[i]
+            run("down", f, w, h, [("tLow", bl[i - 1][2])], srcp=(1.0 / bl[i - 1][0], 1.0 / bl[i - 1][1], 0, 0))
+        for i in range(bloom_n - 2, -1, -1):
+            w, h, t, f = bl[i]
+            run("up", f, w, h, [("tLow", bl[i + 1][2])], blend=True, srcp=(1.0 / bl[i + 1][0], 1.0 / bl[i + 1][1], 0, 0))
+    # The window: the art as SDL draws it, then the picture and the embers over it.
+    final_f.use(); ctx.viewport = (0, 0, W, H); ctx.disable(moderngl.BLEND)
+    orig.use(0); bp["t"].value = 0; bp["r"].value = (0, iy, iw, H)
+    bvao.render(moderngl.TRIANGLES, vertices=3)
+    if LEVEL > 0 and "--solo-arte" not in FLAGS:
+        run("comp", final_f, W, H, [("tNoise", noise_t), ("tArt", art), ("tLow", fog_t), ("tBloom", bl[0][2])] + FT, blend=True, lod=lod_for(W), srcp=(1.0 / fw, 1.0 / fh, 0, 0))
+        run("ember", final_f, W, H, blend=True, srcp=(0, 0, 1.0, 1.0), count=6 * (embers + 4 * sparks))
+    return np.frombuffer(final_f.read(components=3), dtype=np.uint8).reshape(H, W, 3)[::-1]
+
+def crop(img):
+    rc = [a for a in FLAGS if a.startswith("--recorte=")]
+    if not rc: return Image.fromarray(img)
+    v = [float(x) for x in rc[0].split("=", 1)[1].split(",")]
+    x, y, w, h = (int(a) for a in v[:4])
+    im = Image.fromarray(img[y:y + h, x:x + w])
+    return im.resize((int(w * v[4]), int(h * v[4])), Image.LANCZOS) if len(v) > 4 else im
+
+seq = [a for a in FLAGS if a.startswith("--secuencia=")]
+if seq:
+    t0s, dts, ns, odir = seq[0].split("=", 1)[1].split(",")
+    os.makedirs(odir, exist_ok=True)
+    for k in range(int(ns)):
+        T = float(t0s) + k * float(dts)
+        FRAME = k // every
+        crop(frame(k % every == 0)).save(os.path.join(odir, "f%04d.png" % k))
+    print("ok", odir, ns, "frames", "fog %dx%d" % (fw, fh), "bloom %dx%d x%d" % (bw, bh, bloom_n))
+    sys.exit(0)
+FRAME = int(round(T * 60.0))
+crop(frame()).save(out)
 if "--debug" in FLAGS:
     for nm, (t, w, h) in {"noise": (noise_f, 256, 256), "fog": (fog_f, fw, fh)}.items():
         d = np.frombuffer(t.read(components=4), dtype=np.uint8).reshape(h, w, 4)[::-1]
