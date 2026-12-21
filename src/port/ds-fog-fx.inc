@@ -19,9 +19,15 @@
 //    covers are shaded;
 //  - bloom: the bright parts of the art (fire first), the flames and the embers, down a chain of 2 to 4 halvings and
 //    back up, added over the picture;
-//  - the same flicker drives the flames, the fog's warm light and the bloom.
+//  - the same flicker drives the flames, the fog's warm light and the bloom;
+//  - (nubes) the sky of the key art drifts with the wind, the way the fog goes: the picture's own clouds are resampled
+//    along a slow flow (two phases half a cycle apart, cross-faded, so the flow never visibly starts again), with
+//    faint wisps passing over them and patches of light that come and go (the medium and high levels). Only inside the
+//    sky, which is found in the picture itself, once (ds-fog-fx-cielo.inc): the mask is the alpha of this file's copy
+//    of the art, so it costs no texture and no fetch. KYTY_LANZADOR_NUBES=0: the sky stays still, the rest as it is.
 // Everything is freed in Shutdown (before the game starts): about 11 MB of VRAM while the launcher is open, none after.
 #if defined(_WIN32)
+#include "port/ds-fog-fx-cielo.inc"
 
 namespace FogFx {
 
@@ -34,6 +40,7 @@ cbuffer P : register(b0) {
 	float4 torch[4]; // each fire: xy in the art (0..1), z radius (art heights), w its flicker now
 	float4 par;      // x fog slices, y the art's mip level for this pass, z the frame's dither offset, w bloom gain
 	float4 srcp;     // xy the source's texel (blur passes), z ember radius scale, w ember gain
+	float4 cld;      // the sky: x how much of the drifting clouds is shown (0: none, the art's alpha is not a mask), y 1 the flow only, 2 wisps and light too
 };
 Texture2D tNoise : register(t0);
 Texture2D tArt   : register(t1);
@@ -212,6 +219,37 @@ float4 compPS(float2 fragpx) {
 	float2 fo = srcp.xy * 0.5;
 	float4 fg = (TEXR(tLow, uv + fo) + TEXR(tLow, uv - fo) + TEXR(tLow, uv + float2(fo.x, -fo.y)) + TEXR(tLow, uv + float2(-fo.x, fo.y))) * 0.25;
 	float2 fm = fireMask(iuv, ia);
+	// The sky (the art's alpha says where and how much, ds-fog-fx-cielo.inc): the picture's own clouds, read a little
+	// upwind along a flow that changes slowly from place to place. Two phases half a cycle apart, each shown while it
+	// is far from its jump back. Every offset is at most 0.0208 art heights x the mask: inside the sky by construction.
+	float3 sky = float3(0.0, 0.0, 0.0);
+	float ca = 0.0;
+	FX_BRANCH if (cld.x > 0.0) {
+		float m = TEXA(iuv, par.y).a * artInside(iuv);
+		FX_BRANCH if (m > 0.004) {
+			float2 sp = float2(iuv.x * ia, iuv.y); // (art heights)
+			float4 nz = TEXN(sp * 0.23 + float2(t * 0.0030, t * 0.0007));
+			float2 flow = float2(1.0, 0.36 * (nz.b - 0.5)) * (0.62 + 0.70 * nz.r); // (to the left, as the fog; |flow| < 1.36)
+			float ph = t * 0.125 + nz.a * 0.45;
+			float p1 = frac(ph), p2 = frac(ph + 0.5);
+			float2 o1 = flow * (0.0305 * m * (p1 - 0.5)), o2 = flow * (0.0305 * m * (p2 - 0.5));
+			o1.x /= ia;
+			o2.x /= ia;
+			float3 c = lerp(TEXA(iuv + o1, par.y).rgb, TEXA(iuv + o2, par.y).rgb, abs(1.0 - 2.0 * p1));
+			FX_BRANCH if (cld.y > 1.5) {
+				// Wisps of a nearer, faster layer: towards a blue-grey that follows the clouds' own brightness
+				// (lighter over the dark ones, darker over the bright ones).
+				float2 wq = sp * float2(0.50, 0.92) + float2(t * 0.0050, t * 0.0007);
+				float w1 = TEXN(wq).r;
+				float w2 = TEXN(wq * 2.3 + float2(t * 0.0060, 0.37) + (w1 - 0.5) * 0.06).b;
+				float wisp = smoothstep(0.46, 0.92, w1 * 0.62 + w2 * 0.46);
+				c = lerp(c, float3(0.60, 0.64, 0.72) * (0.50 + 0.62 * lum(c)), wisp * 0.26 * m);
+				c *= 1.0 + 0.14 * (nz.g - 0.5) * m; // (the light through the clouds comes and goes)
+			}
+			ca = saturate(m * 6.0) * cld.x;
+			sky = c * ca;
+		}
+	}
 	// The art's own flames, resampled through a rising noise: they lick upwards and sway. Only around a fire (the
 	// rest of the window skips these fetches).
 	float3 fire = float3(0.0, 0.0, 0.0);
@@ -228,8 +266,8 @@ float4 compPS(float2 fragpx) {
 		fire = c1 * lerp(1.0, 0.66 + 0.40 * fm.y, saturate(fm.x * 1.4)) * am + flameAt(iuv, ia, t) * 0.26 * k * artInside(iuv);
 	}
 	float3 bloom = TEXR(tBloom, uv).rgb * par.w;
-	float3 rgb = fg.rgb + (1.0 - fg.a) * fire + bloom;
-	float a = 1.0 - (1.0 - fg.a) * (1.0 - am);
+	float3 rgb = fg.rgb + (1.0 - fg.a) * (fire + sky * (1.0 - am)) + bloom;
+	float a = 1.0 - (1.0 - fg.a) * (1.0 - am) * (1.0 - ca);
 	float dth = (h12(fragpx + frac(t) * 61.0) + h12(fragpx * 1.37 + 17.0) - 1.0) / 255.0;
 	return float4(rgb + dth, saturate(a + dth));
 }
@@ -338,6 +376,7 @@ struct alignas(16) Params {
 	float torch[4][4];
 	float par[4];
 	float srcp[4];
+	float cld[4];
 };
 enum { kVsFull, kVsEmber, kPsNoise, kPsFog, kPsBright, kPsDown, kPsUp, kPsComp, kPsEmber, kShaders };
 const char* const kEntryName[kShaders] = {"vs_full", "vs_ember", "ps_noise", "ps_fog", "ps_bright", "ps_down", "ps_up", "ps_comp", "ps_ember"};
@@ -367,6 +406,8 @@ int                      g_made_level = -1, g_made_w = 0, g_made_h = 0;
 const unsigned char*     g_art_px = nullptr; // the launcher's illustration (RGBA, kept by ImGui)
 int                      g_art_w = 0, g_art_h = 0;
 const unsigned char*     g_art_made = nullptr;
+int                      g_clouds   = -1;    // (nubes) -1 not read; 0 KYTY_LANZADOR_NUBES=0 (the sky stays still); 1 on
+bool                     g_sky      = false; // the art's texture carries the sky's mask in its alpha
 float                    g_img[4] {};
 float                    g_intensity = 1.0f;
 double                   g_time      = -1.0; // seconds, set by the launcher's loop (even steps); < 0: the clock
@@ -404,6 +445,16 @@ bool Enabled() {
 		std::printf("[port] launcher fx: %s\n", g_mode == 0 ? "KYTY_LANZADOR_FX=0, the old ambience" : g_forced != 0 ? "level forced" : "automatic level");
 	}
 	return g_mode == 1;
+}
+
+// (nubes) KYTY_LANZADOR_NUBES=0: the sky of the illustration stays still (no mask is made; everything else as it is).
+bool Clouds() {
+	if (g_clouds < 0) {
+		const char* v = std::getenv("KYTY_LANZADOR_NUBES");
+		g_clouds      = v != nullptr && v[0] == '0' && v[1] == 0 ? 0 : 1;
+		if (g_clouds == 0) std::printf("[port] launcher fx: KYTY_LANZADOR_NUBES=0, the sky stays still\n");
+	}
+	return g_clouds == 1;
 }
 
 // The shaders, compiled on a worker thread as soon as the launcher's window exists.
@@ -452,6 +503,7 @@ void FreeDevice() {
 	Free(g_noise);
 	Free(g_art);
 	g_art_made = nullptr;
+	g_sky      = false;
 	for (auto*& p: g_vs) Release(p);
 	for (auto*& p: g_ps) Release(p);
 	Release(g_cb);
@@ -673,6 +725,7 @@ void Callback(const ImDrawList* /*list*/, const ImDrawCmd* /*cmd*/) {
 		FreeTargets();
 		Free(g_art);
 		g_art_made = nullptr;
+		g_sky      = false;
 		return;
 	}
 	SDL_RenderFlush(FogGpu::g_renderer);
@@ -711,8 +764,29 @@ void Callback(const ImDrawList* /*list*/, const ImDrawCmd* /*cmd*/) {
 	if (g_art_px != g_art_made || (g_art_px != nullptr && (g_art.w != g_art_w || g_art.h != g_art_h))) {
 		Free(g_art);
 		g_art_made = g_art_px;
-		if (g_art_px != nullptr && g_art_w > 0 && g_art_h > 0 && g_art_w <= 16384 && g_art_h <= 16384)
-			MakeTex(&g_art, g_art_w, g_art_h, DXGI_FORMAT_R8G8B8A8_UNORM, true, g_art_px);
+		g_sky      = false;
+		if (g_art_px != nullptr && g_art_w > 0 && g_art_h > 0 && g_art_w <= 16384 && g_art_h <= 16384) {
+			// (nubes) The sky's mask, found in the picture once, goes in the alpha of this copy (only while it is
+			// uploaded: nothing is kept in RAM).
+			const unsigned char*       px = g_art_px;
+			std::vector<unsigned char> with_mask;
+			if (Clouds()) {
+				const auto       t0 = std::chrono::steady_clock::now();
+				FogFxSky::Result sk;
+				const bool       found = FogFxSky::Mask(g_art_px, g_art_w, g_art_h, &sk);
+				if (found) {
+					const size_t n = static_cast<size_t>(g_art_w) * static_cast<size_t>(g_art_h);
+					with_mask.assign(g_art_px, g_art_px + n * 4);
+					for (size_t i = 0; i < n; i++) with_mask[i * 4 + 3] = sk.mask[i];
+					px = with_mask.data();
+				}
+				std::printf("[port] launcher fx: sky %s: %.1f %% of the art %dx%d (worked at %dx%d), %.1f ms\n", found ? "found, its clouds drift" : "not found, it stays still",
+				            sk.cover * 100.0, g_art_w, g_art_h, sk.ww, sk.wh, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+				std::fflush(stdout);
+				g_sky = found;
+			}
+			if (!MakeTex(&g_art, g_art_w, g_art_h, DXGI_FORMAT_R8G8B8A8_UNORM, true, px)) g_sky = false;
+		}
 	}
 	const bool   have_art = g_art.srv != nullptr;
 	const Level& lv       = kLevels[g_level];
@@ -881,6 +955,8 @@ void Callback(const ImDrawList* /*list*/, const ImDrawCmd* /*cmd*/) {
 	pm.par[3]  = 0.75f / static_cast<float>(lv.bloom_n) * fade;
 	pm.srcp[0] = 1.0f / static_cast<float>(g_fog.w);
 	pm.srcp[1] = 1.0f / static_cast<float>(g_fog.h);
+	pm.cld[0]  = g_sky && have_art && g_intensity > 0.0f ? fade : 0.0f; // (nubes) the sky's clouds
+	pm.cld[1]  = g_level >= 2 ? 2.0f : 1.0f;                            // (the low level: the flow only)
 	pass(rtv, dsv, W, H, kVsFull, kPsComp, true, g_fog.srv, g_bloom[0].srv, 3);
 	pm.srcp[2] = 1.0f;
 	pm.srcp[3] = 1.0f;
