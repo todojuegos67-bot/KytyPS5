@@ -23,6 +23,7 @@ T = float(sys.argv[6]) if len(sys.argv) > 6 else 12.0
 LEVEL = int(sys.argv[7]) if len(sys.argv) > 7 else 3
 INTENSITY = float(sys.argv[8]) if len(sys.argv) > 8 else 1.0
 body = re.search(r"//>>>FXBODY(.*?)//<<<FXBODY", open(inc, encoding="utf-8").read(), re.S).group(1)
+body = body.replace(')HLSL"\nR"HLSL(', "") # (the literal is in pieces)
 
 PRE = """#version 450
 #define float2 vec2
@@ -126,7 +127,12 @@ def target(w, h, dtype="f1"):
 LEVELS = {1: (270, 4, 2, 180, 60, 2, 5, 1, 0), 2: (360, 5, 3, 270, 100, 1, 10, 2, 0), 3: (540, 7, 4, 360, 140, 1, 16, 2, 1)}
 fog_cap, slices, bloom_n, bloom_cap, embers, every, sparks, flames, extra = LEVELS[LEVEL]
 FOG_DENSITY = 1.0
-FIRES = [(0.0147, 0.5221, 0.060, 0.042), (0.0780, 0.6055, 0.040, 0.024), (0.4396, 0.6771, 0.034, 0.023), (0.9692, 0.7057, 0.030, 0.023)]
+SRC = open(inc, encoding="utf-8").read()
+FLAME = [float(re.search(n + r" = ([0-9.]+)f", SRC).group(1)) for n in ("kFlameTall",)]
+if "--medir" in FLAGS: FOG_DENSITY, embers, sparks = 0.0, 0, 0 # (only the flames: to measure them against the painting)
+_n = r"(-?[0-9.]+)f"
+FIRES = [tuple(float(v) for v in m) for m in re.findall(r"\{" + ", ".join([_n] * 6) + r"\}", open(os.path.join(os.path.dirname(os.path.abspath(inc)), "ds-fog-fx-fuego.inc"), encoding="utf-8").read())]
+assert len(FIRES) == 4
 fh = min(max(H // 2, 1), fog_cap); fw = max(1, round(W * fh / H))
 bh = min(max(H // 4, 1), bloom_cap); bw = max(1, round(W * bh / H))
 
@@ -173,9 +179,9 @@ def run(name, fbo, w, h, tex=(), blend=False, lod=0.0, srcp=(0, 0, 1, 1), count=
             "spk": (float(embers), float(sparks) if fires else 0.0, float(extra), gust)}
     for k, v in vals.items():
         if k in p: p[k].value = v
-    if "torch" in p: p["torch"].value = [(x, y - 0.45 * fh_, 0.75 * fh_, fire_light(i, T)) for i, (x, y, fh_, fw_) in enumerate(FIRES)]
-    if "fireA" in p: p["fireA"].value = [(x, y, fh_ * 1.35 if fires else 0.0, fw_ * 1.05) for (x, y, fh_, fw_) in FIRES]
-    if "fireB" in p: p["fireB"].value = [(0.173 + 0.291 * i, fire_tall(i, T), fire_lean(i, T, gust), fire_light(i, T)) for i in range(4)]
+    if "torch" in p: p["torch"].value = [(x, y - 0.45 * fh_, 0.75 * fh_, fire_light(i, T)) for i, (x, y, fh_, fw_, sl_, wi_) in enumerate(FIRES)]
+    if "fireA" in p: p["fireA"].value = [(x, y, fh_ * FLAME[0] if fires else 0.0, fw_ * wi_) for (x, y, fh_, fw_, sl_, wi_) in FIRES]
+    if "fireB" in p: p["fireB"].value = [(0.173 + 0.291 * i, fire_tall(i, T), fire_lean(i, T, gust), FIRES[i][4]) for i in range(4)]
     if "fireC" in p: p["fireC"].value = BOXES if fires else [(0, 0, 0, 0)] * 4
     for unit, (uname, t) in enumerate(tex):
         if uname in p:

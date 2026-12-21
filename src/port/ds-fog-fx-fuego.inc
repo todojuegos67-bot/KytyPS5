@@ -11,7 +11,7 @@
 //  - what stands in front of the fire (the railing, its posts, the top of the wall: dark, at or below the flames'
 //    base) is kept in a mask: the new flames are drawn behind it, never over it;
 //  - both masks go in a small atlas (one 128 x 128 tile per fire, its box in the art), the only texture this adds.
-// About 1 ms, when the illustration becomes a texture. Nothing outside the four boxes is changed.
+// About 10 ms, when the illustration becomes a texture. Nothing outside the four boxes is changed.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -24,9 +24,11 @@ namespace FogFxFire {
 // the middle of the castle, 3 on the right). The shader's flames are a little taller than the painted ones.
 struct Fire {
 	float x, y, h, w;
+	float slope; // of what they stand on (down to the right: positive)
+	float wide;  // the new flames' width against the painted one's
 };
-constexpr Fire kFires[4] = {{0.0147f, 0.5221f, 0.060f, 0.042f}, {0.0780f, 0.6055f, 0.040f, 0.024f}, {0.4396f, 0.6771f, 0.034f, 0.023f}, {0.9692f, 0.7057f, 0.030f, 0.023f}};
-constexpr int  kTile     = 128; // the atlas: 4 tiles of kTile x kTile (RGBA8: R in front of the fire, G the painted flame taken out)
+constexpr Fire kFires[4] = {{0.0147f, 0.5221f, 0.060f, 0.042f, 0.35f, 1.20f}, {0.0780f, 0.6075f, 0.040f, 0.024f, 0.32f, 0.98f}, {0.4396f, 0.6778f, 0.034f, 0.023f, 0.10f, 1.34f}, {0.9692f, 0.7060f, 0.030f, 0.023f, -0.10f, 1.55f}};
+constexpr int  kTile     = 128; // the atlas: 4 tiles of kTile x kTile (RGBA8: R in front of the fire, G where the painting was changed, B how much painted flame there was)
 
 struct Box {
 	float x0 = 0, y0 = 0, w = 0, h = 0; // in the art, 0..1
@@ -42,10 +44,10 @@ struct Result {
 inline void BoxPx(const Fire& f, int w, int h, int* x0, int* y0, int* x1, int* y1) {
 	const float bx = f.x * static_cast<float>(w), by = f.y * static_cast<float>(h);
 	const float H = f.h * static_cast<float>(h), Wd = f.w * static_cast<float>(h);
-	const float half = std::max(1.5f * Wd, 0.95f * H);
+	const float half = std::max(1.8f * Wd, 1.15f * H);
 	*x0 = std::clamp(static_cast<int>(std::floor(bx - half)), 0, w - 1);
 	*x1 = std::clamp(static_cast<int>(std::ceil(bx + half)), *x0 + 1, w);
-	*y0 = std::clamp(static_cast<int>(std::floor(by - 2.3f * H)), 0, h - 1);
+	*y0 = std::clamp(static_cast<int>(std::floor(by - 3.0f * H)), 0, h - 1);
 	*y1 = std::clamp(static_cast<int>(std::ceil(by + 0.55f * H)), *y0 + 1, h);
 }
 
@@ -134,7 +136,7 @@ inline bool Prepare(unsigned char* rgba, int w, int h, Result* out) {
 			for (int x = 0; x < bw; x++) {
 				const size_t k    = static_cast<size_t>(y) * bw + x;
 				const float  py   = static_cast<float>(y0 + y) + 0.5f;
-				const float  up   = (by - py) / H; // flame heights above the base
+				const float  up   = (by + f.slope * (static_cast<float>(x0 + x) + 0.5f - bx) - py) / H; // flame heights above the base
 				const float  rel  = lum[k] / std::max(lmax[k], 0.05f);
 				const float  sil  = (1.0f - Smooth(0.42f, 0.68f, rel)) * Smooth(0.45f, 0.80f, lmax[k]);
 				const float  dark = (1.0f - Smooth(0.20f, 0.34f, lum[k])) * (1.0f - Smooth(0.30f, 0.60f, flame[k]));
@@ -189,11 +191,14 @@ inline bool Prepare(unsigned char* rgba, int w, int h, Result* out) {
             const unsigned char* p = rgba + (static_cast<size_t>(std::clamp(y, 0, h - 1)) * w + std::clamp(x, 0, w - 1)) * 4;
             return 0.299f * p[0] + 0.587f * p[1] + 0.114f * p[2];
 		};
+		std::vector<float> paint(n, 0.0f); // how much flame the painting has here (the shader's flames start from it)
 		for (int y = 0; y < bh; y++)
 			for (int x = 0; x < bw; x++) {
 				const size_t k = static_cast<size_t>(y) * bw + x;
 				const float  a = m[k] * (1.0f - front[k]);
 				if (a <= 0.002f) continue;
+				const float lf = 0.299f * fr[k] + 0.587f * fg[k] + 0.114f * fb[k];
+				paint[k]       = a * std::clamp((lum[k] - lf) / std::max(0.95f - lf, 0.1f), 0.0f, 1.0f);
 				const int sx = x0 + x, sy = y0 + y - dy;
 				float     mean = 0.0f;
 				for (int j = -3; j <= 3; j++)
@@ -224,7 +229,7 @@ inline bool Prepare(unsigned char* rgba, int w, int h, Result* out) {
 				unsigned char* q = &out->atlas[(static_cast<size_t>(ty) * (4 * kTile) + static_cast<size_t>(i * kTile + tx)) * 4];
 				q[0]             = static_cast<unsigned char>(std::lround(std::clamp(bil(front), 0.0f, 1.0f) * 255.0f));
 				q[1]             = static_cast<unsigned char>(std::lround(std::clamp(bil(m), 0.0f, 1.0f) * 255.0f));
-				q[2]             = static_cast<unsigned char>(std::lround(std::clamp(bil(flame), 0.0f, 1.0f) * 255.0f));
+				q[2]             = static_cast<unsigned char>(std::lround(std::clamp(bil(paint), 0.0f, 1.0f) * 255.0f));
 				q[3]             = 255;
 			}
 	}
