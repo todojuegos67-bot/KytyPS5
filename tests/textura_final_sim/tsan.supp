@@ -1,0 +1,6 @@
+# (textura-final) Las carreras de bytes de la memoria simulada son las del hardware (la memcpy del juego contra la suma o
+# el descarte del trabajador sobre un rango que deja de ser final): las cazan la generacion y la segunda suma, no un mutex.
+race:XXH3_*
+race:XXH_*
+race:(anonymous namespace)::Escribir
+race:(anonymous namespace)::Subir

@@ -25,6 +25,7 @@
 #include "speculation-state.h"
 #include "fresh-memory.h"
 #include "texture-offload.h"
+#include "textura-final.h" // (textura-final)
 #include "weave.h"
 
 extern "C" {
@@ -185,6 +186,7 @@ bool GpuResourceManager::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 		return false;
 	}
 	TextureOffload::OnHostAccess(vaddr, size, false, false);
+	TexturaFinal::Terminar(vaddr, size, TexturaFinal::Causa::Host); // (textura-final: el emulador va a escribir ahi)
 	FreshOverwrite(vaddr, size); // (a host write follows: its pages are writable, its granules written)
 	m_buffer_cache.InvalidateMemory(vaddr, size);
 	m_texture_cache.InvalidateMemory(vaddr, size);
@@ -194,6 +196,7 @@ bool GpuResourceManager::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 bool GpuResourceManager::InvalidateImages(uint64_t vaddr, uint64_t size) {
 	if (!IsMapped(vaddr, size)) return false;
 	TextureOffload::OnHostAccess(vaddr, size, false, true); // (its caller writes all of it: CompareMove)
+	TexturaFinal::Terminar(vaddr, size, TexturaFinal::Causa::Host);
 	m_texture_cache.InvalidateMemory(vaddr, size);
 	return true;
 }
@@ -203,6 +206,7 @@ bool GpuResourceManager::InvalidateMemoryForWrite(uint64_t vaddr, uint64_t size)
 		return false;
 	}
 	TextureOffload::OnHostAccess(vaddr, size, false, true); // (it writes all of it)
+	TexturaFinal::Terminar(vaddr, size, TexturaFinal::Causa::Host);
 	FreshOverwrite(vaddr, size);
 	m_buffer_cache.InvalidateMemoryForWrite(vaddr, size);
 	m_texture_cache.InvalidateMemory(vaddr, size);
@@ -275,6 +279,7 @@ void GpuResourceManager::UnmapMemoryBatch(const std::vector<std::pair<uint64_t, 
 		EXIT("unsupported memory unmap from an asynchronous GPU completion (batch of %zu)\n", ranges.size());
 	}
 	for (const auto& [vaddr, size]: ranges) TextureOffload::OnHostAccess(vaddr, size, true, false);
+	for (const auto& [vaddr, size]: ranges) TexturaFinal::Terminar(vaddr, size, TexturaFinal::Causa::Desmapeado);
 	const auto unmap = [this, &ranges, releasing] {
 		for (const auto& [vaddr, size]: ranges) UnmapOnGpuThread(vaddr, size, releasing);
 	};
@@ -289,6 +294,7 @@ void GpuResourceManager::UnmapMemory(uint64_t vaddr, uint64_t size, bool releasi
 		     vaddr, size);
 	}
 	TextureOffload::OnHostAccess(vaddr, size, true, false);
+	TexturaFinal::Terminar(vaddr, size, TexturaFinal::Causa::Desmapeado); // (textura-final: antes de que se desmapee)
 	const auto unmap = [this, vaddr, size, releasing] { UnmapOnGpuThread(vaddr, size, releasing); };
 	if (m_gpu == nullptr) {
 		unmap();
@@ -948,6 +954,39 @@ void GpuResourceManager::RunCollectors() {
 	// region proof. Buffers are collected only after a frame without such shaders.
 	m_buffer_cache.RunGarbageCollector(!std::exchange(m_bda_used, false));
 	LibKernel::Memory::CoolHotReads();
+	TexturaFinalTick();
+}
+
+// (textura-final, local/textura-final.h) Hilo de la GPU. Lo que cuesta aqui: hasta 128 consultas de un rango a las caches
+// por fotograma (cada parte se mira una vez si vale; si aun esta sucia, en cada fotograma hasta 20 s) y, cada 4, un toque
+// del LRU por imagen con rangos finales.
+void GpuResourceManager::TexturaFinalTick() {
+	if (!TexturaFinal::Activo()) return;
+	thread_local std::vector<TexturaFinal::Candidato> candidatos;
+	TexturaFinal::SacarPendientes(candidatos, 128);
+	for (const auto& candidato: candidatos) {
+		const uint64_t size       = candidato.end - candidato.begin;
+		const char*    motivo     = nullptr;
+		bool           reintentar = false;
+		if (m_buffer_cache.IsRegionRegistered(candidato.begin, size)) {
+			motivo = "bufer"; // (un bufer encima: la GPU podria leer esas paginas por el; se queda en la RAM)
+		} else if (!LibKernel::Memory::IsUniqueGuestBackingRangeAcrossMappings(candidato.begin, size)) {
+			motivo = "alias-memoria"; // (la misma memoria directa en otra direccion)
+		} else if (m_texture_cache.TexturaFinalMarcar(candidato, m_scheduler.CurrentTick(), &motivo, &reintentar)) {
+			continue;
+		}
+		if (reintentar && TexturaFinal::AhoraNs() - candidato.ns < 20'000'000'000) continue;
+		TexturaFinal::Soltar(candidato);
+		TexturaFinal::Rechazar(motivo != nullptr ? motivo : "?");
+	}
+	TexturaFinal::GpuListos([](void* scheduler, uint64_t tick) { return static_cast<CommandScheduler*>(scheduler)->IsFree(tick); },
+	                        &m_scheduler);
+	if (++m_textura_final_flip % 4 == 0) {
+		thread_local std::vector<std::pair<uint64_t, uint64_t>> imagenes;
+		TexturaFinal::Imagenes(imagenes);
+		m_texture_cache.TexturaFinalTocar(imagenes);
+	}
+	TexturaFinal::Linea();
 }
 
 } // namespace Libs::Graphics

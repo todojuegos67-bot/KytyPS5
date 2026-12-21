@@ -130,6 +130,9 @@ private:
 	void MapOnGpuThread(uint64_t vaddr, uint64_t size);
 	void UnmapOnGpuThread(uint64_t vaddr, uint64_t size, bool releasing);
 	void                      RunCollectors();
+	// (textura-final, local/textura-final.h) Una vez por fotograma, tras los recolectores: las partes de textura copiadas
+	// por el streamer pasan a finales si la imagen y la memoria lo permiten; la linea [textura-final].
+	void                      TexturaFinalTick();
 	[[nodiscard]] bool        TryInvalidateCpuWriteWindow(uint64_t fault);
 	// One window of the fault's mapped range: [window_begin, window_begin + window_size) within it.
 	[[nodiscard]] bool        TryInvalidateCpuWriteWindow(uint64_t fault, uint64_t window_begin, uint64_t window_size);
@@ -153,6 +156,7 @@ private:
 	std::map<uint64_t, FreshPart>                       m_fresh_parts;    // by guest address
 	std::unordered_map<uint64_t, std::vector<uint64_t>> m_fresh_granules; // the addresses of the parts of a granule
 	uint64_t                                            m_fresh_report_flip = 0;
+	uint64_t                                            m_textura_final_flip = 0; // (textura-final)
 	PageManager               m_page_manager;
 	CommandScheduler&         m_scheduler;
 	BufferCache               m_buffer_cache;

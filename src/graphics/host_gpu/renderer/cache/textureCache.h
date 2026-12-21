@@ -27,6 +27,10 @@
 #include <mutex>
 #include <vector>
 
+namespace TexturaFinal { // (textura-final, local/textura-final.h)
+struct Candidato;
+} // namespace TexturaFinal
+
 namespace Libs::Graphics {
 
 struct GraphicContext;
@@ -432,6 +436,12 @@ public:
 	[[nodiscard]] uint64_t CurrentFrame() const noexcept { return m_frame.load(std::memory_order_relaxed); }
 	// The collector's runs (one a flip): the LRU's clock. The GPU thread's.
 	[[nodiscard]] uint64_t GcTick() const noexcept { return m_gc_tick; }
+	// (textura-final, local/textura-final.h; el hilo de la GPU) El candidato pasa a final si UNA sola imagen lo tiene encima,
+	// de muestreo, limpia y vigilada ahi, sin copia en el anillo; si no, `motivo` (`reintentar`: aun sucia, se mira luego).
+	bool TexturaFinalMarcar(const TexturaFinal::Candidato& candidato, uint64_t tick, const char** motivo, bool* reintentar);
+	// Las imagenes con rangos finales (id empaquetado, serial) cuentan como usadas ahora: el recolector no las retira (la
+	// RAM ya no tiene sus bytes).
+	void TexturaFinalTocar(const std::vector<std::pair<uint64_t, uint64_t>>& imagenes);
 
 private:
 	enum class TransferDirection { Upload, Download };

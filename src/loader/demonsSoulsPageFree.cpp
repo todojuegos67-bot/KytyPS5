@@ -10,6 +10,7 @@
 #include "local/local-platform.h"
 #include "local/live-switch.h"
 #include "local/slow-log.h"
+#include "local/textura-final.h" // (textura-final)
 
 #include <algorithm>
 #include <array>
@@ -182,6 +183,9 @@ void KYTY_SYSV_ABI OnFree(uint64_t block) {
 	const uint64_t size    = Load(block + SizeAt);
 	const uint64_t mapped  = Load(block + MappedAt);
 	const uint64_t address = Load(block + AddressAt);
+	// (textura-final) Lo final del bloque deja de serlo antes de que el asignador pueda darlo a otro (sincrono: al volver, el
+	// trabajador de textura-final ya no descarta nada de ahi).
+	if (size != 0) TexturaFinal::Terminar(address, size, TexturaFinal::Causa::Liberado);
 	// (A block partly mapped: the engine unmaps it, and the unmap lets the buffers there go.)
 	if (g_drop_buffers && size != 0 && mapped == size) Libs::LibKernel::Memory::NoteGameFree(address, size);
 	if (GetMode() != Mode::Count) return;
@@ -674,7 +678,8 @@ bool FreeBlocksIn(uint64_t begin, uint64_t end, std::vector<std::pair<uint64_t, 
 
 void Install(Program* program) {
 #if defined(__x86_64__) || defined(_M_X64)
-	if ((GetMode() == Mode::Off && !g_drop_buffers) || site != 0 || program == nullptr || !Libs::Graphics::DemonsSouls::IsSupportedGame() ||
+	if ((GetMode() == Mode::Off && !g_drop_buffers && !TexturaFinal::Activo()) || site != 0 || program == nullptr ||
+	    !Libs::Graphics::DemonsSouls::IsSupportedGame() ||
 	    program->file_name.filename() != "eboot.bin" || program->mapped_size > CaveOffset ||
 	    program->base_vaddr > UINT64_MAX - CaveOffset - PageSize)
 		return;
@@ -698,7 +703,7 @@ void Install(Program* program) {
 		            static_cast<unsigned long long>(g_lock - program->base_vaddr),
 		            GetMode() == Mode::GiveBack ? "free for ~30 s given back" : "walked");
 	}
-	if (GetMode() != Mode::Count && !g_drop_buffers) return;
+	if (GetMode() != Mode::Count && !g_drop_buffers && !TexturaFinal::Activo()) return;
 	const auto requested = program->base_vaddr + CaveOffset;
 	const auto allocated = Libs::LibKernel::Memory::AllocateRuntimeMemory(
 	    requested, PageSize, Common::VirtualMemory::Mode::ExecuteReadWrite, "demons_souls_page_free", true);
@@ -733,9 +738,10 @@ void Install(Program* program) {
 		return;
 	}
 	cave = allocated;
-	std::printf("Engine frees: the page allocator's free at eboot+0x%llx hooked:%s%s\n",
+	std::printf("Engine frees: the page allocator's free at eboot+0x%llx hooked:%s%s%s\n",
 	            static_cast<unsigned long long>(site - program->base_vaddr), GetMode() == Mode::Count ? " counted (KYTY_ENGINE_FREE)" : "",
-	            g_drop_buffers ? " the buffers over a freed block let go (KYTY_ENGINE_FREE_BUFFERS)" : "");
+	            g_drop_buffers ? " the buffers over a freed block let go (KYTY_ENGINE_FREE_BUFFERS)" : "",
+	            TexturaFinal::Activo() ? " los rangos finales del bloque terminan (KYTY_TEXTURA_FINAL)" : "");
 #else
 	(void)program;
 #endif

@@ -22,6 +22,7 @@
 #include "libs/libs.h"
 #include "native-resource-state.h"
 #include "texture-offload.h"
+#include "textura-final.h" // (textura-final)
 #include "write-guard.h"
 #include "speculation-state.h"
 #include "weave.h"
@@ -1478,6 +1479,7 @@ bool TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size) {
 	// of read back: their backing view has no access, and a write-back in a fault handler - a guest
 	// readback's - cannot fault.)
 	TextureOffload::OnHostAccess(vaddr, size, false, true);
+	TexturaFinal::Terminar(vaddr, size, TexturaFinal::Causa::Host); // (textura-final)
 	return g_guest_address_space != nullptr &&
 	       g_guest_address_space->TryWriteBacking(vaddr, data, size);
 }
@@ -1491,6 +1493,7 @@ bool TryWriteBackingNoWait(uint64_t vaddr, uint64_t size, const uint8_t* data, c
 
 bool TryWriteCpuBacking(uint64_t vaddr, const void* data, uint64_t size) {
 	TextureOffload::OnHostAccess(vaddr, size, false, true); // (TryWriteBacking)
+	TexturaFinal::Terminar(vaddr, size, TexturaFinal::Causa::Host); // (textura-final)
 	return g_guest_address_space != nullptr &&
 	       g_guest_address_space->TryWriteCpuBacking(vaddr, data, size);
 }
@@ -1498,6 +1501,7 @@ bool TryWriteCpuBacking(uint64_t vaddr, const void* data, uint64_t size) {
 [[gnu::noinline]] bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
 	// Diagnostic (live timecensus, source BackingRead): which code reads the backing, how much.
 	if (size >= 0x10000) KYTY_TIME_CENSUS(BackingRead, size);
+	TexturaFinal::Lectura(vaddr, size, "TryReadBacking"); // (textura-final: diagnostico)
 	return g_guest_address_space != nullptr &&
 	       g_guest_address_space->TryReadBacking(vaddr, data, size);
 }
@@ -1532,6 +1536,7 @@ bool TryGetBackingPieces(uint64_t vaddr, uint64_t size, std::vector<std::pair<co
 }
 
 bool TryReadBackingToHost(uint64_t vaddr, void* data, uint64_t size) {
+	TexturaFinal::Lectura(vaddr, size, "TryReadBackingToHost"); // (textura-final: diagnostico)
 	return g_guest_address_space != nullptr &&
 	       g_guest_address_space->TryReadBackingToHost(vaddr, data, size);
 }

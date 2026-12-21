@@ -56,6 +56,7 @@
 #include <xxhash.h>
 #include "speculation-state.h"
 #include "parpadeos.h"
+#include "local/textura-final.h" // (textura-final)
 #include "iconos-botones.h" // Traido de todojuegos67-bot/kytyps5 (GPL-2): (iconos-teclado) cambio de iconos en caliente
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #include <windows.h>
@@ -996,6 +997,8 @@ void TextureCache::RegisterImage(ImageId id) {
 	if (image.registered || image.info.data.Empty()) {
 		EXIT("TextureCache: invalid image registration\n");
 	}
+	// (textura-final) Otra imagen encima de rangos finales: subira desde la RAM (si ya se descartaron, es una perdida).
+	TexturaFinal::ImagenNueva(image.info.data.address, image.info.data.size, image.serial);
 	++t_images_moves;
 	StampRegistrationPages(image, m_resolution_epoch.fetch_add(1, std::memory_order_release) + 1);
 	MoveRegistrationSerials(image); // (KYTY_TABLE_SERIALS)
@@ -1316,6 +1319,9 @@ void TextureCache::TrackImageTail(ImageId id) {
 
 void TextureCache::UntrackImage(ImageId id, const char* why) {
 	auto& image = m_slot_images[id];
+	// (textura-final) Sin vigilancia entera, solo una subida entera la deja completa otra vez (y al irse, nada la tiene):
+	// sus rangos finales dejan de serlo; descartados ya, es una perdida (se cuenta y el modo se para).
+	TexturaFinal::ImagenSeVa(image.info.data.address, image.info.data.size, image.serial, why);
 	if (SlowLog::Threshold() > 0.0 && image.IsTracked() && image.info.data.size >= PartialDirtyMinSize) {
 		std::printf("[tsc %llu] UNTRACK %s addr=0x%llx size=0x%llx holes=%zu partial=%d\n",
 		            static_cast<unsigned long long>(__rdtsc()), why,
@@ -1473,6 +1479,19 @@ bool TextureCache::TryInvalidatePartial(Image& image, uint64_t address, uint64_t
 	const auto granule_end   = base + std::min(info.data.size, ((last - 1) / granule + 1) * granule);
 	const auto page_begin = granule_begin & ~(TRACKER_PAGE_SIZE - 1);
 	const auto page_end   = (granule_end + TRACKER_PAGE_SIZE - 1) & ~(TRACKER_PAGE_SIZE - 1);
+	// (textura-final) Los rangos finales que toca el redondeo (granulos de 1 MiB) no cambiaron: ni sucios ni sin vigilar
+	// (sus bytes de RAM ya no estan; la imagen tiene los buenos). Los que toca la escritura misma dejan de ser finales.
+	thread_local std::vector<std::pair<uint64_t, uint64_t>> resto;
+	if (TexturaFinal::RestarExcepto(page_begin, page_end, address, address + size, TexturaFinal::Causa::Escrito, resto)) {
+		bool released = false;
+		for (const auto& [from, to]: resto) {
+			const auto dirty_begin = std::max(from, base), dirty_end = std::min(to, info.data.End());
+			if (dirty_begin < dirty_end) image.InvalidateCpuWritePartial(dirty_begin, dirty_end);
+			released = UntrackImagePages(image, from, to) || released;
+		}
+		if (released) LiveCounters::Add(LiveCounters::PartialDirtyFaults);
+		return true;
+	}
 	// The released pages are dirty wherever they hold image bytes.
 	image.InvalidateCpuWritePartial(std::max(page_begin, base), std::min(page_end, info.data.End()));
 	// Counted where it released pages only: a write fault into a granule already released (the fault being another
@@ -2651,9 +2670,11 @@ void TextureCache::InitializeImage(ImageId id, bool window) {
 	}
 	const bool upload = image.IsBufferModified() || image.IsCpuDirty();
 	if (upload) {
+		// (textura-final) Con rangos finales, nada que lea la imagen entera de la RAM: ni refill ni subida entera.
+		const bool finales = TexturaFinal::Tiene(image.info.data.address, image.info.data.size);
 		// A refill first: no GPU work at all, where a partial upload records some (and would end the refills: its
 		// copies come after the whole upload's, which a refill would then overwrite with older bytes).
-		bool uploaded = RefillUpload(image);
+		bool uploaded = !finales && RefillUpload(image);
 		if (!uploaded && image.IsPartiallyCpuDirty() && !image.IsBufferModified()) {
 			g_partial_fail = "";
 			uploaded = UploadImagePartial(image);
@@ -2716,10 +2737,12 @@ void TextureCache::InitializeImage(ImageId id, bool window) {
 			if (image.IsBufferModified()) {
 				for (const auto& [begin, end]: image.BufferModifiedRanges()) Image::AddRange(ranges, begin, end);
 			}
-			uploaded = image.info.data.size >= ChunkedUploadMin() ? UploadImageChunked(image, &ranges)
-			                                                      : UploadImageSubresources(image, ranges);
+			uploaded = image.info.data.size >= ChunkedUploadMin() || finales ? UploadImageChunked(image, &ranges)
+			                                                                 : UploadImageSubresources(image, ranges);
 			if (uploaded) image.staged_ring = nullptr;
 		}
+		// (textura-final) Lo que queda es la subida entera desde la RAM: los rangos finales subirian ceros.
+		if (!uploaded && finales) TexturaFinal::ImagenSeVa(image.info.data.address, image.info.data.size, image.serial, "subida-entera");
 		bool chunked = false;
 		if (!uploaded) {
 			const UploadWindow open {*this, image, window}; // (mode 4)
@@ -3227,7 +3250,7 @@ bool TextureCache::UploadImagePartial(Image& image, uint64_t window_begin, uint6
 	}
 	// (A window's refresh leaves the rest dirty: no whole upload instead.)
 	if (window_begin == 0 && window_end == UINT64_MAX && picked > info.data.size / PartialUploadMaxShare &&
-	    !DepthArrayGuarded(image)) {
+	    !DepthArrayGuarded(image) && !TexturaFinal::Tiene(info.data.address, info.data.size)) {
 		return PartialFail("share");
 	}
 	if (picks.empty()) {
@@ -6506,6 +6529,7 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 		            static_cast<unsigned long long>(slow_largest_address), slow_partial);
 	}, SlowLog::HitchThreshold());
 	std::scoped_lock lock {m_lock};
+	TexturaFinal::Terminar(address, size, TexturaFinal::Causa::Desmapeado); // (textura-final: antes de las imagenes)
 	// (KYTY_CUBE_SHADOW_FIX: a shadow pool's parked twin goes with its memory, not CubeTwinKeep flips later.)
 	std::erase_if(m_parked, [&](const auto& item) {
 		if (item.second.keep <= 1 || item.first < address || item.first >= address + size) return false;
@@ -6784,6 +6808,9 @@ void TextureCache::RunGarbageCollector() {
 			return false;
 		}
 		if (prop && !VramProp::MayTake(tick, m_lru_cache.TickOf(owner->lru_id), use_below)) return false;
+		// (textura-final) Con rangos finales, la RAM ya no tiene sus bytes: no se rehace desde ella (la lista de lejanas es de
+		// hasta 5 s antes; el LRU ya la ve usada).
+		if (TexturaFinal::Tiene(owner->info.data.address, owner->info.data.size)) return false;
 		// (vram-vaiven) Una que ya volvio tras expulsarla no sale hasta llevar el doble de su hueco sin usarse (salvo critico).
 		return !vaiven || m_vaiven.Allows(VramVaiven::Key(owner->info.data.address, owner->info.data.size),
 		                                  m_lru_cache.TickOf(owner->lru_id), tick, m_vaiven_critical);
@@ -6951,7 +6978,8 @@ void TextureCache::CompactTexturePool(uint64_t tick) {
 		return;
 	}
 	const auto movable = [&](const Image& image) {
-		return image.registered && !image.depth_id && !image.IsGpuModified() && !image.refreshing;
+		return image.registered && !image.depth_id && !image.IsGpuModified() && !image.refreshing &&
+		       !TexturaFinal::Tiene(image.info.data.address, image.info.data.size); // (textura-final)
 	};
 	if (m_compact_list.empty() && tick >= m_compact_scan_tick + 60) {
 		m_compact_scan_tick = tick;
@@ -7138,6 +7166,79 @@ void TextureCache::ProcessDownloadImages() {
 		}
 	}
 	m_download_images.clear();
+}
+
+// (textura-final, local/textura-final.h) Bajo m_lock, como toda marca de sucio (InvalidateCpuAliases, MapMemory,
+// UnmapMemory): o la escritura llego antes y la imagen esta sucia ahi (no se marca), o llega despues y TryInvalidatePartial
+// ve el rango final (y lo termina si lo escribe).
+bool TextureCache::TexturaFinalMarcar(const TexturaFinal::Candidato& candidato, uint64_t tick, const char** motivo,
+                                      bool* reintentar) {
+	*reintentar = false;
+	std::scoped_lock lock {m_lock};
+	const uint64_t   begin = candidato.begin, end = candidato.end;
+	const auto       ids   = FindImagesInRegion(begin, end - begin, false);
+	if (ids.size() != 1) {
+		// (Sin imagen aun: la vista que la crea llega luego.)
+		*reintentar = ids.size() == 0;
+		*motivo     = ids.size() == 0 ? "sin-imagen" : "varias-imagenes";
+		return false;
+	}
+	const auto id    = *ids.begin();
+	auto*      image = m_slot_images.try_get(id);
+	if (image == nullptr || !image->registered) {
+		*motivo = "sin-imagen";
+		return false;
+	}
+	const auto& info = image->info;
+	if (!GuestTexture(*image) || image->guest_alias || image->usage.storage || image->binding.is_target) {
+		*motivo = "no-muestreo";
+		return false;
+	}
+	if (info.resources.layers != 1 || info.resources.levels < 2 || info.IsVolume() || info.data.address % 256 != 0) {
+		*motivo = "forma";
+		return false;
+	}
+	if (begin < info.data.address || end > info.data.End()) {
+		*motivo = "fuera";
+		return false;
+	}
+	if (!TakesPartialDirty(*image) || image->IsBufferModified() || m_download_images.contains(id) || image->refreshing) {
+		*motivo = "sin-parcial";
+		return false;
+	}
+	if (image->IsMaybeCpuDirty() || (image->IsDefinitelyCpuDirty() && (!image->IsPartiallyCpuDirty() ||
+	                                                                    IntersectsRanges(image->CpuDirtyRanges(), begin, end)))) {
+		// (La parte aun no subida: su vista la subira; se vuelve a mirar.)
+		*reintentar = true;
+		*motivo     = "sucia";
+		return false;
+	}
+	if (IntersectsRanges(image->untracked_holes, begin, end) || begin < image->track_addr || end > image->track_addr_end) {
+		*motivo = "sin-vigilar";
+		return false;
+	}
+	if (image->staged_ring != nullptr) {
+		*reintentar = true;
+		*motivo     = "anillo";
+		return false;
+	}
+	const uint64_t imagen = (uint64_t {id.generation} << 32u) | id.index;
+	if (!TexturaFinal::Marcar(candidato, image->serial, imagen, tick)) {
+		*motivo = "terminado";
+		return false;
+	}
+	return true;
+}
+
+void TextureCache::TexturaFinalTocar(const std::vector<std::pair<uint64_t, uint64_t>>& imagenes) {
+	if (imagenes.empty()) return;
+	std::scoped_lock lock {m_lock};
+	for (const auto& [imagen, serial]: imagenes) {
+		const ImageId id {static_cast<uint32_t>(imagen), static_cast<uint32_t>(imagen >> 32u)};
+		auto*         image = m_slot_images.try_get(id);
+		if (image == nullptr || !image->registered || image->serial != serial) continue;
+		m_lru_cache.Touch(image->lru_id, m_gc_tick);
+	}
 }
 
 } // namespace Libs::Graphics

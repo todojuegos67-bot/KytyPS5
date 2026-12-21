@@ -26,6 +26,7 @@
 #include <cstring>
 
 #include "live-switch.h"
+#include "textura-final.h" // (textura-final)
 
 #ifndef XBYAK_NO_EXCEPTION
 #define XBYAK_NO_EXCEPTION
@@ -58,6 +59,11 @@ constexpr uint32_t Formats    = 512; // the T#'s format field: 9 bits
 // (TextureCache::UploadLevelAhead).
 constexpr const char* ApplyStore = "4c 8b 25 ?? ?? ?? ?? 41 89 9e b8 00 00 00 80 7d c0 01"; // the store at + 7, 7 bytes
 constexpr uint64_t    ApplyCave  = 0x8000000 + 16 * PageSize;
+// (textura-final) The same function lowering the texture (SetCurrentStreamingChunk with a smaller part, 0x90148f..): the
+// parts past the new one decommitted (FUN_008f9f70 mode 2 at 0x9014f4), the resident byte count lowered (sub [r14 +
+// 0x27c], r15d) and the part stored (mov [r14 + 0xb8], ebx at 0x901500; nothing jumps into it: the jumps go to 0x901507).
+constexpr const char* LowerStore = "45 29 be 7c 02 00 00 41 89 9e b8 00 00 00 80 7d b3 01"; // the store at + 7, 7 bytes
+constexpr uint64_t    LowerCave  = 0x8000000 + 20 * PageSize;
 
 void KYTY_SYSV_ABI UploadAtCopy(uint64_t destination, uint64_t size) {
 	static auto& on = LiveSwitch::Find("upload_at_copy", -1);
@@ -65,6 +71,17 @@ void KYTY_SYSV_ABI UploadAtCopy(uint64_t destination, uint64_t size) {
 	if (on.load(std::memory_order_relaxed) == 0 || ::kyty_local_speculate_mode.load(std::memory_order_relaxed) != 4) return;
 	size &= 0xffffffffu;
 	if (size != 0) Libs::LibKernel::Memory::PostLevelUploadAhead(destination, size);
+}
+
+// (textura-final) The apply's copy into [destination, destination + size) of part `chunk` of `texture` (r14, ebx), and
+// upload_at_copy's post when that is on (installed with the hook).
+bool g_upload_at_copy_installed = false;
+void KYTY_SYSV_ABI OnApplyCopy(uint64_t destination, uint64_t size, uint64_t texture, uint64_t chunk) {
+	if (g_upload_at_copy_installed) UploadAtCopy(destination, size);
+	TexturaFinal::NotaApply(destination, size & 0xffffffffu, texture, static_cast<int32_t>(chunk & 0xffffffffu));
+}
+void KYTY_SYSV_ABI OnLowered(uint64_t texture, uint64_t chunk) {
+	TexturaFinal::NotaBajada(texture, static_cast<int32_t>(chunk & 0xffffffffu));
 }
 
 // fn(a0, a1) with every register, the flags and the guest's red zone kept.
@@ -91,6 +108,31 @@ void EmitHostCall(Xbyak::CodeGenerator& c, const void* fn, const Xbyak::Reg64& a
 	c.lea(rsp, ptr[rsp + 128]);
 }
 
+// (textura-final) fn(rax, r15, r14, rbx) the same way (none of them is an argument register: the moves do not clash).
+void EmitHostCall4(Xbyak::CodeGenerator& c, const void* fn) {
+	using namespace Xbyak::util;
+	c.lea(rsp, ptr[rsp - 128]);
+	c.pushfq();
+	for (const auto& reg: {rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11}) c.push(reg);
+	c.mov(r11, rsp);
+	c.and_(rsp, -16);
+	c.sub(rsp, 528);
+	c.mov(ptr[rsp + 512], r11);
+	constexpr uint8_t save_fp[] {0x48, 0x0f, 0xae, 0x04, 0x24}; // FXSAVE64 [rsp]
+	c.db(save_fp, sizeof(save_fp));
+	c.mov(rdi, rax);
+	c.mov(rsi, r15);
+	c.mov(rdx, r14);
+	c.mov(rcx, rbx);
+	c.mov(rax, reinterpret_cast<uint64_t>(fn));
+	c.call(rax);
+	c.fxrstor64(ptr[rsp]);
+	c.mov(rsp, ptr[rsp + 512]);
+	for (const auto& reg: {r11, r10, r9, r8, rdi, rsi, rdx, rcx, rax}) c.pop(reg);
+	c.popfq();
+	c.lea(rsp, ptr[rsp + 128]);
+}
+
 void InstallUploadAtCopy(Program* program) {
 	// The performance switches are read on the GPU thread as it starts, which nothing orders before this: KYTY_SPECULATE
 	// is read here. A run started in mode 0 has no hook.
@@ -98,7 +140,10 @@ void InstallUploadAtCopy(Program* program) {
 	const int64_t value     = upload.load(std::memory_order_relaxed);
 	const char*   speculate = std::getenv("KYTY_SPECULATE");
 	const bool    on        = value < 0 ? speculate != nullptr && std::atoi(speculate) == 4 : value != 0;
-	if (!on) return;
+	// (textura-final: KYTY_TEXTURA_FINAL puts the hook in too; without it the stub is the one it always was)
+	const bool final_on = TexturaFinal::Activo();
+	if (!on && !final_on) return;
+	g_upload_at_copy_installed = on;
 	const auto apply = GuestCode::FindUnique(*program, GuestCode::Pattern(ApplyStore));
 	if (!apply || program->base_vaddr > UINT64_MAX - ApplyCave - PageSize) {
 		std::printf("Demon's Souls texture streamer: its apply store was not found; upload_at_copy not installed\n");
@@ -115,7 +160,8 @@ void InstallUploadAtCopy(Program* program) {
 	using namespace Xbyak::util;
 	Xbyak::ClearError();
 	Xbyak::CodeGenerator c(PageSize, reinterpret_cast<void*>(allocated));
-	EmitHostCall(c, reinterpret_cast<const void*>(&UploadAtCopy), rax, r15);
+	if (final_on) EmitHostCall4(c, reinterpret_cast<const void*>(&OnApplyCopy));
+	else EmitHostCall(c, reinterpret_cast<const void*>(&UploadAtCopy), rax, r15);
 	c.mov(dword[r14 + 0xb8], ebx); // (the replaced store)
 	c.jmp(reinterpret_cast<const void*>(site + 7));
 	c.ready();
@@ -133,8 +179,50 @@ void InstallUploadAtCopy(Program* program) {
 	std::memcpy(reinterpret_cast<void*>(site), code, sizeof(code));
 	Common::VirtualMemory::FlushInstructionCache(site, sizeof(code));
 	std::printf("Demon's Souls texture streamer: upload_at_copy %lld (KYTY_UPLOAD_AT_COPY; -1: on in mode 4) at its apply "
+	            "(eboot+0x%llx)%s\n",
+	            static_cast<long long>(value), static_cast<unsigned long long>(site - program->base_vaddr),
+	            final_on ? (on ? "; y textura-final (KYTY_TEXTURA_FINAL)" : " apagado; solo textura-final (KYTY_TEXTURA_FINAL)") : "");
+}
+
+// (textura-final) The lowering's store hooked: the parts past the new one stop being final (TexturaFinal::NotaBajada).
+void InstallLowerHook(Program* program) {
+	if (!TexturaFinal::Activo()) return;
+	const auto lower = GuestCode::FindUnique(*program, GuestCode::Pattern(LowerStore));
+	if (!lower || program->base_vaddr > UINT64_MAX - LowerCave - PageSize) {
+		std::printf("[textura-final] la bajada del streamer no esta (otra version del juego): solo liberar, desmapear y escribir "
+		            "terminan los rangos\n");
+		return;
+	}
+	const auto requested = program->base_vaddr + LowerCave;
+	const auto allocated = Libs::LibKernel::Memory::AllocateRuntimeMemory(
+	    requested, PageSize, Common::VirtualMemory::Mode::ExecuteReadWrite, "demons_souls_textura_final_bajada", true);
+	if (allocated != requested) {
+		if (allocated) Libs::LibKernel::Memory::FreeGuestMemory(allocated, PageSize);
+		return;
+	}
+	const uint64_t site = *lower + 7;
+	using namespace Xbyak::util;
+	Xbyak::ClearError();
+	Xbyak::CodeGenerator c(PageSize, reinterpret_cast<void*>(allocated));
+	EmitHostCall(c, reinterpret_cast<const void*>(&OnLowered), r14, rbx);
+	c.mov(dword[r14 + 0xb8], ebx); // (the replaced store)
+	c.jmp(reinterpret_cast<const void*>(site + 7));
+	c.ready();
+	if (Xbyak::GetError() || !Common::VirtualMemory::FlushInstructionCache(allocated, c.getSize()) ||
+	    !Libs::LibKernel::Memory::ProtectGuestMemory(allocated, PageSize, Common::VirtualMemory::Mode::ExecuteRead, nullptr)) {
+		Libs::LibKernel::Memory::FreeGuestMemory(allocated, PageSize);
+		return;
+	}
+	uint8_t code[7];
+	std::memset(code, 0xcc, sizeof(code));
+	code[0]         = 0xe9;
+	const auto jump = static_cast<int32_t>(allocated - (site + 5));
+	std::memcpy(code + 1, &jump, sizeof(jump));
+	std::memcpy(reinterpret_cast<void*>(site), code, sizeof(code));
+	Common::VirtualMemory::FlushInstructionCache(site, sizeof(code));
+	std::printf("[textura-final] KYTY_TEXTURA_FINAL=%d: apply (copia de cada parte) y bajada del streamer enganchados "
 	            "(eboot+0x%llx)\n",
-	            static_cast<long long>(value), static_cast<unsigned long long>(site - program->base_vaddr));
+	            static_cast<int>(TexturaFinal::GetModo()), static_cast<unsigned long long>(site - program->base_vaddr));
 }
 } // namespace
 
@@ -152,6 +240,7 @@ void Install(Program* program) {
 	// simulated, an hour of world changes each): streamed whole 163 slow frames, the worst 149 ms, 33.2 fps; left out 31,
 	// 60 ms, 35.6. KYTY_TEXTURE_REDUCE_GAME=0: streamed whole on any PC; =1: left out on any PC.
 	InstallUploadAtCopy(program); // (its own page, independent of the level stub below)
+	InstallLowerHook(program);    // (textura-final; its own page)
 	const char*    game   = std::getenv("KYTY_TEXTURE_REDUCE_GAME");
 	const uint32_t levels = Libs::Graphics::GameTextureReduceLevels();
 	if (levels == 0) return;

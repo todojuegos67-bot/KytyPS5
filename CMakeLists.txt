@@ -648,6 +648,9 @@ list(APPEND kyty_emulator_src
 	"${KYTY_SOURCE_DIR}/local/screenshot.cpp"
 	"${KYTY_SOURCE_DIR}/local/anti-lag.h"
 	"${KYTY_SOURCE_DIR}/local/anti-lag.cpp"
+	"${KYTY_SOURCE_DIR}/local/textura-final-registro.h" # (textura-final) una sola copia de las texturas del streaming
+	"${KYTY_SOURCE_DIR}/local/textura-final.h"
+	"${KYTY_SOURCE_DIR}/local/textura-final.cpp"
 	"${KYTY_SOURCE_DIR}/local/fsr-native.h"
 	"${KYTY_SOURCE_DIR}/local/fsr-native.cpp"
 	"${KYTY_SOURCE_DIR}/local/xess-sr.cpp" # Traído de todojuegos67-bot/kytyps5 (GPL-2): XeSS
