@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/cache/tickClock.h"
+#include "local/defrag-gate.h" // (vram-huecos)
 #include "speculation-state.h"
 #include "hot-constants.h"
 
@@ -409,6 +410,9 @@ public:
 	// The video memory the game buffers in use that got system memory need back, with headroom (0: none): the texture
 	// collector makes this room too (TextureCache::RunGarbageCollector). Updated every 60 flips.
 	[[nodiscard]] uint64_t SpilledRoom() const noexcept { return m_spilled_room; }
+	// (vram-huecos) Para la linea [vram-ahorro]: compactaciones del pool de los buferes del juego, las sin fruto y lo que
+	// devolvieron al driver desde el inicio. Hilo de la GPU.
+	[[nodiscard]] const DefragGate::State& DefragStats() const noexcept { return m_defrag_gate; }
 
 private:
 	friend struct BufferCacheTestAccess;
@@ -431,6 +435,7 @@ private:
 	std::vector<VmaAllocation>     m_defrag_free_later; // (moved allocations of new buffers destroyed meanwhile)
 	uint64_t                       m_defrag_next_check = 0;
 	uint64_t                       m_defrag_free_after = 0; // the pool's free bytes after the last compaction
+	DefragGate::State              m_defrag_gate {};        // (vram-huecos, local/defrag-gate.h)
 	uint32_t                       m_defrag_passes     = 0;
 	uint32_t                       m_defrag_ignored    = 0; // (moves of allocations no buffer holds: Defragment)
 	double                         m_defrag_ms = 0, m_defrag_max_ms = 0; // the GPU thread's time in its passes

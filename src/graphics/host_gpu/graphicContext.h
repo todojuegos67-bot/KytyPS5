@@ -253,6 +253,9 @@ struct GraphicContext {
 	// The game buffers' own VMA pool (BufferCache), whose blocks BufferCache::Defragment compacts. KYTY_BUFFER_DEFRAG:
 	// on with a small video memory, 0 off, 1 on any GPU. Null: off, game buffers in VMA's default pools.
 	VmaPool                       game_buffer_pool = nullptr;
+	// (vram-huecos, local/defrag-gate.h) Bloques fijos del pool de los buferes del juego (0: los de VMA, 256 MiB en una
+	// tarjeta de 16 GB); los buferes de mas de la mitad van fuera, con su propia memoria (sin huecos). KYTY_VRAM_HUECOS=0: 0.
+	uint64_t                      game_buffer_pool_block = 0;
 	// An image only sampled and copied (CreateImage places these apart on such a GPU).
 	[[nodiscard]] static bool     IsTextureUsage(vk::ImageUsageFlags usage) {
 		return !(usage & (vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eDepthStencilAttachment |

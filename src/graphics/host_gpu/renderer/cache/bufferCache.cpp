@@ -5389,6 +5389,8 @@ bool BufferCache::MoveSpilledBufferBack() {
 void BufferCache::Defragment(uint64_t tick) {
 	constexpr uint64_t MinFree = uint64_t {256} << 20u, PassBytes = uint64_t {32} << 20u;
 	const auto         pool    = m_graphics.game_buffer_pool;
+	// (vram-huecos, local/defrag-gate.h) Con bloques fijos (KYTY_VRAM_HUECOS, vma.cpp): la puerta por bloque y FAST de 32.
+	const uint64_t     block   = m_graphics.game_buffer_pool_block;
 	auto*              allocator = m_graphics.allocator;
 	if (pool == nullptr || (m_defrag == nullptr && tick < m_defrag_next_check)) return;
 	if (m_defrag_ending.valid()) {
@@ -5439,12 +5441,15 @@ void BufferCache::Defragment(uint64_t tick) {
 		vmaGetPoolStatistics(allocator, pool, &statistics);
 		const uint64_t free = statistics.blockBytes - statistics.allocationBytes;
 		// (More than after the last compaction: the rest it could not move.)
-		if (free < MinFree + m_defrag_free_after) return;
+		if (block == 0 ? free < MinFree + m_defrag_free_after : !DefragGate::ShouldStart(m_defrag_gate, free, block)) return;
 		VmaDefragmentationInfo info {};
-		info.flags                 = VMA_DEFRAGMENTATION_FLAG_ALGORITHM_BALANCED_BIT;
+		// (vram-huecos) FAST solo mueve de los ultimos bloques a los primeros (lo que vacia bloques); BALANCED busca ademas
+		// dentro de cada bloque: "a flip's pass took 4.24 ms (34 moves; VMA's pass begin 3.99 ms)" en el log
+		// 20261221-125542-559, el tiron de 4 ms en el hilo de render.
+		info.flags                 = block != 0 ? VMA_DEFRAGMENTATION_FLAG_ALGORITHM_FAST_BIT : VMA_DEFRAGMENTATION_FLAG_ALGORITHM_BALANCED_BIT;
 		info.pool                  = pool;
-		info.maxBytesPerPass       = PassBytes;
-		info.maxAllocationsPerPass = 64;
+		info.maxBytesPerPass       = block != 0 ? DefragGate::PassBytes : PassBytes;
+		info.maxAllocationsPerPass = block != 0 ? DefragGate::PassAllocations : 64;
 		if (vmaBeginDefragmentation(allocator, &info, &m_defrag) != VK_SUCCESS) {
 			m_defrag = nullptr;
 			return;
@@ -5517,6 +5522,7 @@ void BufferCache::EndDefragmentation() {
 	VmaStatistics statistics {};
 	vmaGetPoolStatistics(m_graphics.allocator, m_graphics.game_buffer_pool, &statistics);
 	m_defrag_free_after = statistics.blockBytes - statistics.allocationBytes;
+	DefragGate::Finished(m_defrag_gate, m_defrag_free_after, stats.deviceMemoryBlocksFreed, stats.bytesFreed); // (vram-huecos)
 	std::printf("Game buffers compacted: %u moved (%llu MiB, %u ignored), %u blocks freed (%llu MiB); %llu MiB of %llu MiB "
 	            "free; %u passes, %.1f ms (at most %.2f in a flip)\n",
 	            stats.allocationsMoved, static_cast<unsigned long long>(stats.bytesMoved >> 20u), m_defrag_ignored,

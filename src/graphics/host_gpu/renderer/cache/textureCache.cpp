@@ -7165,6 +7165,19 @@ void TextureCache::VramTotalLine(uint64_t above) {
 	            mib(pool_block), pool_blocks, mib(pool_live), mib(pool_block - std::min(pool_block, pool_live)),
 	            static_cast<unsigned long long>(m_compact_blocks_planned), static_cast<unsigned long long>(m_compact_images),
 	            mib(m_compact_bytes), m_compact_pauses);
+	// (vram-huecos) Lo que devuelve cada arreglo de la VRAM, cada 10 s: los huecos del pool de los buferes del juego (bloques de
+	// 64 MiB y compactacion FAST, local/defrag-gate.h) y lo devuelto al driver por sus compactaciones desde el inicio.
+	{
+		const auto& gate = m_buffer_cache.DefragStats();
+		std::printf("[vram-ahorro] buferes del juego (KYTY_VRAM_HUECOS%s): bloques de %llu MiB, huecos ahora %llu MiB en %llu MiB | "
+		            "compactaciones %u (sin fruto %u), devuelto al driver %llu MiB desde el inicio | texturas comprimidas: huecos "
+		            "ahora %llu MiB, rehechas %llu MiB\n",
+		            m_graphics.game_buffer_pool_block != 0 ? "" : "=0, como antes",
+		            mib(m_graphics.game_buffer_pool_block != 0 ? m_graphics.game_buffer_pool_block : uint64_t {256} << 20u),
+		            mib(vma.buffer_block_bytes - std::min(vma.buffer_block_bytes, vma.buffer_allocation_bytes)), mib(vma.buffer_block_bytes),
+		            gate.runs, gate.fruitless_n, mib(gate.freed_bytes), mib(pool_block - std::min(pool_block, pool_live)),
+		            mib(m_compact_bytes));
+	}
 	// (vram-vaiven) El vaiven de estos 10 s: lo expulsado y lo que el juego volvio a pedir.
 	std::printf("[vram-vaiven] 10 s: expulsadas %llu (%llu MiB), recargadas %llu (%llu MiB: expulsadas que el juego volvio a pedir) | con "
 	            "plazo %llu texturas (no salen hasta llevar el doble de su hueco sin uso), saltadas por su plazo %llu veces | total: "

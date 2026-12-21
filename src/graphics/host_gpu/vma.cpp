@@ -220,12 +220,27 @@ bool GraphicContext::CreateAllocator() {
 		allocation.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
 		uint32_t type    = 0;
 		VmaPoolCreateInfo pool {};
+		// (vram-huecos) Bloques de 64 MiB fijos (los de VMA en una tarjeta de 16 GB son de 256): VMA solo devuelve bloques
+		// enteros. Log 20261221-125542-559 (4K, 16 GB): los huecos del pool, 374-462 MiB durante minutos tras compactar ("275
+		// MiB of 1667 MiB free" y luego "buferes del juego 1858 MiB en bloques, ocupado 1396-1484"). Con VMA real (lavapipe,
+		// 30 min de altas y bajas del juego por semilla, tests/DefragGateTests.cpp): huecos medios 252-420 MiB con bloques de
+		// 256 y 91-97 MiB con 64. Es lo que ya usan las tarjetas de menos de 13 GiB (preferredLargeHeapBlockSize 64, arriba);
+		// lo de mas de 32 MiB, con su propia memoria fuera del pool (Buffer: VMA hacia eso con lo de mas de 128). =0: como antes.
+		const char* huecos = std::getenv("KYTY_VRAM_HUECOS");
+		if (!(huecos != nullptr && std::strcmp(huecos, "0") == 0)) pool.blockSize = uint64_t {64} << 20u;
 		if (vmaFindMemoryTypeIndexForBufferInfo(allocator, &buffer, &allocation, &type) == VK_SUCCESS) {
 			pool.memoryTypeIndex = type;
 			if (vmaCreatePool(allocator, &pool, &game_buffer_pool) != VK_SUCCESS) game_buffer_pool = nullptr;
 		}
+		game_buffer_pool_block = game_buffer_pool != nullptr ? pool.blockSize : 0;
 		std::printf("Game buffers: %s\n", game_buffer_pool != nullptr ? "own pool, compacted (KYTY_BUFFER_DEFRAG=0 turns it off)"
 		                                                               : "pool failed, default pools");
+		if (game_buffer_pool != nullptr)
+			std::printf("[vram-huecos] buferes del juego: %s\n",
+			            game_buffer_pool_block != 0
+			                ? "bloques de 64 MiB (los de mas de 32 MiB con su memoria propia), compactacion FAST de 32 por fotograma "
+			                  "cuando los huecos pasan de un bloque (KYTY_VRAM_HUECOS=0: como antes)"
+			                : "como antes (KYTY_VRAM_HUECOS=0)");
 	}
 	// (vram-total) El pool de las texturas comprimidas (arriba). Log 20261221-014852-678 (4K, 16 GB): VMA 10,8 GB en 140
 	// bloques con 2,2-4,3 GB de huecos, todas las texturas cercanas y nada lejano que soltar; los huecos solo vuelven al
@@ -294,7 +309,8 @@ void GraphicContext::DestroyAllocator() {
 		VmaStatistics statistics {};
 		vmaGetPoolStatistics(allocator, game_buffer_pool, &statistics);
 		if (statistics.allocationCount == 0) vmaDestroyPool(allocator, game_buffer_pool);
-		game_buffer_pool = nullptr;
+		game_buffer_pool       = nullptr;
+		game_buffer_pool_block = 0; // (vram-huecos)
 	}
 	vmaDestroyAllocator(allocator);
 	allocator = nullptr;

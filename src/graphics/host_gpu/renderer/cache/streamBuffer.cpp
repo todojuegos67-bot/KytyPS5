@@ -262,8 +262,14 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	}
 
 	// A game buffer goes in the game buffers' pool (graphicContext.h), with no room there where VMA puts it.
-	if (usage == MemoryUsage::DeviceLocal && with_bda && cpu_address != 0 && !forced_spill)
-		allocation_info.pool = graphics.game_buffer_pool;
+	// (vram-huecos) Con bloques fijos (GraphicContext::game_buffer_pool_block), uno de mas de medio bloque va con su propia
+	// memoria fuera del pool (de su tamaño exacto, sin huecos; VMA hacia eso en el pool con lo de mas de medio bloque).
+	if (usage == MemoryUsage::DeviceLocal && with_bda && cpu_address != 0 && !forced_spill) {
+		if (graphics.game_buffer_pool != nullptr && graphics.game_buffer_pool_block != 0 && size > graphics.game_buffer_pool_block / 2)
+			allocation_info.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+		else
+			allocation_info.pool = graphics.game_buffer_pool;
+	}
 
 	// KYTY_TEST_BUFFER_FAIL_MB=<n> (a test): the first game buffer of at least n MiB fails its first 5 tries, as when
 	// memory runs short, so that the retry (GraphicContext::RetryAllocation) can be watched.
