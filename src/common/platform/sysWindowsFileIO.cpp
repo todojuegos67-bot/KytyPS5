@@ -10,6 +10,7 @@
 #include <windows.h> // IWYU pragma: keep
 
 #include "common/platform/sysFileIO.h"
+#include "local/native-memory.h" // (KYTY_COMMIT_PEREZOSO: NativeMemory::CommitForSystem)
 #include "common/platform/sysTimer.h"
 #include "common/stringUtils.h"
 
@@ -85,6 +86,7 @@ static DWORD GetCacheAccessType(sys_file_cache_type_t t) {
 void SysFileRead(void* data, uint32_t size, sys_file_t& f, uint32_t* bytes_read) {
 	if (f.type == SYS_FILE_FILE) {
 		DWORD w = 0;
+		NativeMemory::CommitForSystem(data, size); // (KYTY_COMMIT_PEREZOSO: a kernel-mode write into a reserved guest page fails)
 		if (ReadFile(f.handle, data, size, &w, nullptr) == 0) {
 			// Shown: a failed read used to pass as a short one.
 			static std::atomic<uint32_t> logged {0};
@@ -130,6 +132,7 @@ void SysFileRead(void* data, uint32_t size, sys_file_t& f, uint32_t* bytes_read)
 void SysFileWrite(const void* data, uint32_t size, sys_file_t& f, uint32_t* bytes_written) {
 	if (f.type == SYS_FILE_FILE) {
 		DWORD w = 0;
+		NativeMemory::CommitForSystem(data, size); // (KYTY_COMMIT_PEREZOSO: likewise its read)
 		if (WriteFile(f.handle, data, size, &w, nullptr) == 0) g_last_error = GetLastError();
 		if (bytes_written != nullptr) {
 			*bytes_written = w;

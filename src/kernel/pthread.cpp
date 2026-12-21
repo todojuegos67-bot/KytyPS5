@@ -1,4 +1,5 @@
 #include "kernel/pthread.h"
+#include "local/native-memory.h" // (KYTY_COMMIT_PEREZOSO: NativeMemory::CommitForSystem)
 #include "time-census.h"
 #include "local/perfil-juego.h" // (KYTY_PERFIL_JUEGO)
 
@@ -946,6 +947,10 @@ static int CreateGuestStack(PthreadAttr attr) {
 	}
 
 	if (attr->stack_addr != nullptr) {
+		// A stack of the game's own memory (KYTY_COMMIT_PEREZOSO, as the old fork's KYTY_GUEST_LAZY_COMMIT): committed now.
+		// A fault on a never-touched stack page could not be handled - the system writes the exception's frame on that
+		// stack - and would end the process.
+		NativeMemory::CommitForSystem(attr->stack_addr, attr->stack_size);
 		attr->guard_size     = 0;
 		attr->stack_user     = true;
 		attr->stack_map_addr = 0;

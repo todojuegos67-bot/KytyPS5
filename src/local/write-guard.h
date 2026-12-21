@@ -27,6 +27,7 @@
 #include "hoist-watch.h"
 #include "live-switch.h"
 #include "mode-toggle.h"
+#include "native-memory.h"
 
 #include <algorithm>
 #include <atomic>
@@ -286,6 +287,10 @@ template <typename InRange>
 	// (The switch made here, before any page is guarded: OnFault reads it only once one is, never first in an exception
 	// handler, where its making's lock and getenv do not belong.)
 	(void)WaitLockFree();
+	// (KYTY_COMMIT_PEREZOSO: a page shown reserved is committed first, with its kept protection: the system cannot protect
+	// it reserved, and its saved protection is then the one asked for.)
+	if (auto* lazy = NativeMemory::Lazy(); lazy != nullptr && !lazy->CommitGuest(page, Page, NativeMemory::LazyCommit::WhyEmulator))
+		return false;
 	FilterAdd(page); // (before the page has no access)
 	if (!Common::VirtualMemory::Protect(page, Page, Common::VirtualMemory::Mode::NoAccess, &entry.saved)) {
 		FilterRemove(page);

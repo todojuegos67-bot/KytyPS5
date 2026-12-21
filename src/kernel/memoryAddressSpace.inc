@@ -277,16 +277,78 @@ public:
 			m_native.Init(m_backing_base, m_size, [](void* address, uint64_t size) {
 				return VirtualAlloc(address, static_cast<SIZE_T>(size), MEM_COMMIT, PAGE_READWRITE) != nullptr;
 			});
+			// (KYTY_COMMIT_PEREZOSO, local/native-memory.h LazyCommit: GPU memory never committed left reserved in the
+			// game's view, committed at its first access; before the store is published, so the fault net sees it whole.)
+			if (NativeMemory::LazyRequested()) {
+				NativeMemory::LazyCommit::Os os;
+				os.commit_view = [](uint64_t address, uint64_t size, uint32_t protection) {
+					auto* at = reinterpret_cast<void*>(address);
+					if (VirtualAlloc(at, static_cast<SIZE_T>(size), MEM_COMMIT, protection) != nullptr) return true;
+					// (A protection the view takes only once committed, such as a guard: committed with no access, then
+					// given it. The granule is being committed meanwhile: an access waits in the fault net.)
+					DWORD old = 0;
+					return VirtualAlloc(at, static_cast<SIZE_T>(size), MEM_COMMIT, PAGE_NOACCESS) != nullptr &&
+					       VirtualProtect(at, static_cast<SIZE_T>(size), protection, &old) != 0;
+				};
+				os.protect_view = [](uint64_t address, uint64_t size, uint32_t protection) {
+					DWORD old = 0;
+					return VirtualProtect(reinterpret_cast<void*>(address), static_cast<SIZE_T>(size), protection, &old) != 0;
+				};
+				os.pause = [](uint32_t spins) {
+					if (spins < 64) YieldProcessor();
+					else SwitchToThread();
+				};
+				m_lazy.Init(&m_native, os);
+				m_native.SetLazy(&m_lazy);
+			}
 			NativeMemory::Store().store(&m_native, std::memory_order_release);
-			// The fault net: an access to the alias in a granule not committed yet (a path that did not map first).
+			// The fault net: an access to the alias in a granule not committed yet (a path that did not map first); with
+			// KYTY_COMMIT_PEREZOSO, also the game's access to a granule its view shows reserved (no lock taken here).
 			(void)AddVectoredExceptionHandler(1, [](PEXCEPTION_POINTERS info) -> LONG {
 				if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
 				    info->ExceptionRecord->NumberParameters < 2)
 					return EXCEPTION_CONTINUE_SEARCH;
 				auto* store = NativeMemory::Store().load(std::memory_order_acquire);
-				return store != nullptr && store->OnFault(info->ExceptionRecord->ExceptionInformation[1])
-				           ? EXCEPTION_CONTINUE_EXECUTION
-				           : EXCEPTION_CONTINUE_SEARCH;
+				if (store == nullptr) return EXCEPTION_CONTINUE_SEARCH;
+				const auto address = static_cast<uint64_t>(info->ExceptionRecord->ExceptionInformation[1]);
+				if (store->OnFault(address)) return EXCEPTION_CONTINUE_EXECUTION;
+				auto* lazy = store->Lazy();
+				if (lazy == nullptr) return EXCEPTION_CONTINUE_SEARCH;
+				const auto base = reinterpret_cast<uint64_t>(store->Base());
+				// (The emulator's view, a granule another thread committed between this fault and its handling - one it
+				// was committing for the game, through the game's view: committed now, the access runs again.)
+				int r = address >= base && address - base < store->Size()
+				            ? (store->IsSet((address - base) / NativeMemory::Committer::Granule) ? 2 : 0)
+				            : lazy->OnGuestFault(address);
+				// (Out of commit: a few tries while the RAM guard and the rest of the process give some back.)
+				for (int tries = 0; r == -1 && tries < 20; tries++) {
+					Sleep(10);
+					r = lazy->OnGuestFault(address);
+				}
+				if (r == 1) return EXCEPTION_CONTINUE_EXECUTION;
+				if (r == 2) {
+					// A granule committed lately shows the page: a fault taken while it was reserved runs again when the
+					// page's protection now lets the access through (a few times at most: else it is someone else's, a
+					// protection of the trackers or the texture offload).
+					thread_local uint64_t last = 0;
+					thread_local uint32_t times = 0;
+					times = address == last ? times + 1 : 0;
+					last  = address;
+					MEMORY_BASIC_INFORMATION mbi {};
+					const auto kind = info->ExceptionRecord->ExceptionInformation[0];
+					const DWORD read  = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
+					                    PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+					const DWORD write = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+					const DWORD exec  = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+					if (times < 4 &&
+					    VirtualQuery(reinterpret_cast<const void*>(address), &mbi, sizeof(mbi)) == sizeof(mbi) &&
+					    mbi.State == MEM_COMMIT && (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0 &&
+					    (mbi.Protect & (kind == 1 ? write : kind == 8 ? exec : read)) != 0) {
+						lazy->NoteRetry();
+						return EXCEPTION_CONTINUE_EXECUTION;
+					}
+				}
+				return EXCEPTION_CONTINUE_SEARCH;
 			});
 		}
 		std::printf("[mem-nativa] %s\n",
@@ -294,6 +356,13 @@ public:
 		            : native ? "activa: seccion comprometida por bloques de 64 KiB al proyectar (no 12,5-13,5 GiB al arrancar); "
 		                       "vista unica del emulador conservada para el weave (KYTY_NATIVE_MEMORY=0 la apaga)"
 		                     : "apagada (KYTY_NATIVE_MEMORY=0): seccion comprometida entera al arrancar, como el fork");
+		std::fflush(stdout);
+		if (m_native.Lazy() != nullptr)
+			std::printf("[compromiso] commit perezoso activo (KYTY_COMMIT_PEREZOSO=1): la memoria de GPU que la CPU no ha "
+			            "tocado se queda reservada (sin compromiso ni RAM) hasta su primer acceso; linea [compromiso] cada 30 s\n");
+		else if (native)
+			std::printf("[compromiso] commit perezoso apagado (KYTY_COMMIT_PEREZOSO=1 lo enciende): todo lo proyectado se "
+			            "compromete al proyectarlo, como antes\n");
 		std::fflush(stdout);
 #elif KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 #if defined(__APPLE__)
@@ -478,6 +547,20 @@ public:
 		HoldTimer       hold {LiveCounters::BackingHoldZeroUs};
 		BackingWriteFence fence(*this);
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		if (auto* lazy = m_native.Lazy()) {
+			// (KYTY_COMMIT_PEREZOSO) A granule never committed and shown nowhere reads zeros already: not committed to
+			// write them.
+			constexpr uint64_t G = NativeMemory::Committer::Granule;
+			for (uint64_t at = backing_offset, end = backing_offset + size; at < end;) {
+				const uint64_t g = at / G, next = std::min(end, (g + 1) * G);
+				if (!lazy->IdleZero(g)) {
+					if (!m_native.Ensure(at, next - at)) return false;
+					std::memset(m_backing_base + at, 0, next - at);
+				}
+				at = next;
+			}
+			return true;
+		}
 		if (!m_native.Ensure(backing_offset, size)) return false;
 #endif
 		std::memset(m_backing_base + backing_offset, 0, size);
@@ -1787,8 +1870,62 @@ private:
 
 	static bool ApplyProtection(void* ptr, uint64_t size, VirtualMemory::Mode mode) {
 		LiveTrace::SlowOsCallScope slow(LiveTrace::OsProtect, reinterpret_cast<uint64_t>(ptr), size);
-		DWORD old_protect = 0;
-		return VirtualProtect(ptr, size, GetProtect(mode), &old_protect) != 0;
+		const auto real = [mode](uint64_t at, uint64_t bytes) {
+			DWORD old_protect = 0;
+			return VirtualProtect(reinterpret_cast<void*>(at), bytes, GetProtect(mode), &old_protect) != 0;
+		};
+		// (KYTY_COMMIT_PEREZOSO: pages of a granule the view shows reserved keep it for their commit.)
+		if (auto* lazy = NativeMemory::Lazy())
+			return lazy->Protect(reinterpret_cast<uint64_t>(ptr), size, GetProtect(mode), real);
+		return real(reinterpret_cast<uint64_t>(ptr), size);
+	}
+
+	// KYTY_COMMIT_PEREZOSO (local/native-memory.h LazyCommit): before a view of [backing_offset, + size) is made at vaddr,
+	// the granules it shows whole that were never committed left reserved, when the map is of GPU memory (LazyHint,
+	// memory.cpp) or shows a granule a GPU map left reserved before (a view mapped again). True: none of the range
+	// committed here (the caller commits nothing; Forget on failure). False: the caller commits it all, as before.
+	// Granules another view shows reserved are committed first (through that view, with its protection): one granule
+	// reserved in two views is not tracked. The view's own alignment must match the granules' (64 KiB both).
+	bool DeferView(uint64_t vaddr, uint64_t size, uint64_t backing_offset, DWORD map_protect) {
+		auto* lazy = m_native.Lazy();
+		constexpr uint64_t G = NativeMemory::Committer::Granule;
+		if (lazy == nullptr || size == 0 || TextureOffload::AnyEnabled() || (vaddr % G) != 0 || (backing_offset % G) != 0 ||
+		    (size % G) != 0)
+			return false;
+		const uint64_t first = backing_offset / G, last = (backing_offset + size) / G;
+		const bool     hint  = NativeMemory::t_lazy_hint > 0;
+		if (!hint) {
+			bool ever = false;
+			for (uint64_t g = first; g < last && !ever; g++) ever = lazy->Ever(g);
+			if (!ever) return false; // (not GPU memory: committed as before)
+		}
+		for (uint64_t g = first; g < last; g++) {
+			if (lazy->State(g) == NativeMemory::LazyCommit::Armed && !lazy->Commit(g, NativeMemory::LazyCommit::WhyReuse))
+				return false; // (out of commit: the caller's Ensure fails as before)
+		}
+		// Deferred granules left reserved; the others committed in runs (one call a run, as Ensure).
+		bool       any   = false;
+		uint64_t   run   = first;
+		const auto flush = [&](uint64_t until) {
+			const bool ok = run >= until || m_native.Ensure(run * G, (until - run) * G);
+			run           = until;
+			return ok;
+		};
+		for (uint64_t g = first; g < last; g++) {
+			if ((hint || lazy->Ever(g)) && lazy->Defer(g, vaddr + (g - first) * G, map_protect)) {
+				if (!flush(g)) {
+					lazy->Forget(vaddr, (g + 1 - first) * G);
+					return false;
+				}
+				run = g + 1;
+				any = true;
+			}
+		}
+		if (!flush(last)) {
+			if (any) lazy->Forget(vaddr, size);
+			return false;
+		}
+		return true;
 	}
 
 	static bool SplitPlaceholder(uint64_t vaddr, uint64_t size) {
@@ -1824,7 +1961,8 @@ private:
 		const DWORD map_protect =
 		    mode == VirtualMemory::Mode::NoAccess ? PAGE_READWRITE : GetProtect(mode);
 		void* ptr = nullptr;
-		if (!m_native.Ensure(backing_offset, size)) { // (KYTY_NATIVE_MEMORY: out of commit)
+		const bool deferred = DeferView(vaddr, size, backing_offset, map_protect); // (KYTY_COMMIT_PEREZOSO)
+		if (!deferred && !m_native.Ensure(backing_offset, size)) { // (KYTY_NATIVE_MEMORY: out of commit)
 			SetFailure(failure_reason, FailureReason::PlaceholderMapFailed);
 			return nullptr;
 		}
@@ -1840,6 +1978,7 @@ private:
 			if (ptr != nullptr) {
 				UnmapViewOfFile2(GetCurrentProcess(), ptr, MEM_PRESERVE_PLACEHOLDER);
 			}
+			if (deferred) m_lazy.Forget(vaddr, size);
 			SetFailure(failure_reason, FailureReason::PlaceholderMapFailed);
 			return nullptr;
 		}
@@ -1849,6 +1988,7 @@ private:
 		// view mapped again while protections change and pages are paged), and changed nothing.)
 		if (mode == VirtualMemory::Mode::NoAccess && !ApplyProtection(ptr, size, mode)) {
 			UnmapViewOfFile2(GetCurrentProcess(), ptr, MEM_PRESERVE_PLACEHOLDER);
+			if (deferred) m_lazy.Forget(vaddr, size);
 			SetFailure(failure_reason, FailureReason::ProtectFailed);
 			return nullptr;
 		}
@@ -1860,7 +2000,10 @@ private:
 
 	static bool UnmapViewPreservePlaceholder(void* vaddr, uint64_t size) {
 		LiveTrace::SlowOsCallScope slow(LiveTrace::OsUnmapView, reinterpret_cast<uint64_t>(vaddr), size);
-		return UnmapViewOfFile2(GetCurrentProcess(), vaddr, MEM_PRESERVE_PLACEHOLDER) != 0;
+		if (UnmapViewOfFile2(GetCurrentProcess(), vaddr, MEM_PRESERVE_PLACEHOLDER) == 0) return false;
+		// (KYTY_COMMIT_PEREZOSO: the granules the view showed reserved are shown nowhere now.)
+		if (auto* lazy = NativeMemory::Lazy()) lazy->Forget(reinterpret_cast<uint64_t>(vaddr), size);
+		return true;
 	}
 
 	HANDLE m_handle = nullptr;
@@ -1910,6 +2053,7 @@ private:
 	uint64_t                     m_size         = 0;
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	NativeMemory::Committer      m_native; // (KYTY_NATIVE_MEMORY; inactive: Ensure does nothing)
+	NativeMemory::LazyCommit     m_lazy;   // (KYTY_COMMIT_PEREZOSO; used only when m_native.Lazy() is it)
 #endif
 	std::shared_mutex            m_mutex;
 	std::mutex                   m_data_mutex;
@@ -3000,9 +3144,30 @@ private:
 		return true;
 	}
 
+	// KYTY_COMMIT_PEREZOSO (local/native-memory.h LazyCommit): a granule a view shows reserved cannot be protected (the
+	// system refuses memory not committed); its pages' protection is kept and given at its commit. A reserved page
+	// faults on any access, so nothing gets through meanwhile. The rest as ProtectViewNow.
+	bool ProtectView(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode, MappingType type, bool trackers) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		if (type == MappingType::Backing) {
+			if (auto* lazy = NativeMemory::Lazy()) {
+				// (What ProtectViewNow gives a page not read back lately: such a page was committed by its read.)
+				const DWORD protection = mode == VirtualMemory::Mode::NoAccess &&
+				                                 kyty_local_read_guard.load(std::memory_order_relaxed) != 0
+				                             ? PAGE_GUARD | PAGE_READONLY
+				                             : GetProtect(mode);
+				return lazy->Protect(vaddr, size, protection, [&](uint64_t at, uint64_t bytes) {
+					return ProtectViewNow(at, bytes, mode, type, trackers);
+				});
+			}
+		}
+#endif
+		return ProtectViewNow(vaddr, size, mode, type, trackers);
+	}
+
 	// A guest mapping's protection; on Windows with KYTY_READ_GUARD, a view's no access as a read guard
 	// (kyty_local_read_guard: private memory is no section's), but for the pages read back lately (NoteRead).
-	bool ProtectView(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode, MappingType type, bool trackers) {
+	bool ProtectViewNow(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode, MappingType type, bool trackers) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		if (mode == VirtualMemory::Mode::NoAccess && type == MappingType::Backing &&
 		    kyty_local_read_guard.load(std::memory_order_relaxed) != 0) {

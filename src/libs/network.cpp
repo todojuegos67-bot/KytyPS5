@@ -35,6 +35,7 @@
 #include "libs/errno.h"
 #include "libs/libs.h"
 #include "libs/network.h"
+#include "local/native-memory.h" // (KYTY_COMMIT_PEREZOSO: NativeMemory::CommitForSystem)
 
 #include <algorithm>
 #include <array>
@@ -1968,7 +1969,7 @@ int KYTY_SYSV_ABI Getsockopt(int s, int level, int optname, void* optval, uint32
 		optname = SO_ERROR;
 	}
 	SocketLength len = static_cast<SocketLength>(*optlen);
-	(void)0; /* Prefault: no en el fork */ // (the system may write it: KYTY_GUEST_LAZY_COMMIT)
+	NativeMemory::CommitForSystem(optval, len > 0 ? static_cast<uint64_t>(len) : 0); // (the system may write it: KYTY_COMMIT_PEREZOSO)
 	if (::getsockopt(socket, ConvertSocketOptionLevel(level), optname, static_cast<char*>(optval),
 	                 &len) != 0) {
 		return SetHostSocketError();
@@ -2015,7 +2016,7 @@ int KYTY_SYSV_ABI Setsockopt(int s, int level, int optname, const void* optval, 
 	optname = TCP_NODELAY;
 #endif
 
-	(void)0; /* Prefault: no en el fork */ // (the system may read it: KYTY_GUEST_LAZY_COMMIT)
+	NativeMemory::CommitForSystem(optval, optlen); // (the system may read it: KYTY_COMMIT_PEREZOSO)
 	if (::setsockopt(socket, ConvertSocketOptionLevel(level), optname,
 	                 static_cast<const char*>(optval), static_cast<SocketLength>(optlen)) != 0) {
 		return SetHostSocketError();
@@ -2055,7 +2056,7 @@ int64_t KYTY_SYSV_ABI Sendto(int s, const void* buf, uint64_t len, int flags, co
 	const auto host_len = static_cast<SocketIoLength>(
 	    std::min<uint64_t>(len, std::numeric_limits<SocketIoLength>::max()));
 	int64_t result = 0;
-	(void)0; /* Prefault: no en el fork */ // (the system reads the guest buffer: KYTY_GUEST_LAZY_COMMIT)
+	NativeMemory::CommitForSystem(buf, host_len); // (the system reads the guest buffer: KYTY_COMMIT_PEREZOSO)
 	if (addr == nullptr) {
 		result = ::send(socket, static_cast<const char*>(buf), host_len, host_flags);
 	} else {
@@ -2117,7 +2118,7 @@ int64_t KYTY_SYSV_ABI Recvfrom(int s, void* buf, uint64_t len, int flags, void* 
 	int64_t result = 0;
 	// (The system writes the guest buffer itself: a page a tracker write-protects would fail the call, not fault.)
 	LibKernel::Memory::InvalidateMemory(reinterpret_cast<uint64_t>(buf), host_len);
-	(void)0; /* Prefault: no en el fork */ // (likewise a reserved page: KYTY_GUEST_LAZY_COMMIT)
+	NativeMemory::CommitForSystem(buf, host_len); // (likewise a reserved page: KYTY_COMMIT_PEREZOSO)
 	if (addr == nullptr) {
 		result = ::recv(socket, static_cast<char*>(buf), host_len, host_flags);
 	} else {

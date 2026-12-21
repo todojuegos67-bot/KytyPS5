@@ -4269,6 +4269,9 @@ int KYTY_SYSV_ABI KernelMapDirectMemory(void** addr, size_t len, int prot, int f
 	PRINT_NAME();
 
 	MemoryOperationLock memory_operation_lock;
+	// (KYTY_COMMIT_PEREZOSO, local/native-memory.h: GPU memory's never committed granules may stay reserved until their
+	// first access. Ghidra: Demon's Souls maps all of its GPU memory with CPU and GPU read/write, 0xf3, FUN_0090d9a0.)
+	const NativeMemory::LazyHint lazy_hint((prot & (PROT_GPU_READ | PROT_GPU_WRITE)) != 0);
 
 	if (addr == nullptr) {
 		return KERNEL_ERROR_EFAULT;

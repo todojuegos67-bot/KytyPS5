@@ -1,4 +1,5 @@
 #include "kernel/fileSystem.h"
+#include "local/native-memory.h" // (KYTY_COMMIT_PEREZOSO: NativeMemory::CommitForSystem)
 
 #include "common/archive.h"
 #include "common/assert.h"
@@ -827,6 +828,8 @@ int64_t KYTY_SYSV_ABI KernelWrite(int d, const void* buf, size_t nbytes) {
 
 	if (d == 1 || d == 2) {
 		auto*      out      = (d == 1 ? stdout : stderr);
+		// (The C runtime may hand the guest buffer to WriteFile itself: KYTY_COMMIT_PEREZOSO.)
+		NativeMemory::CommitForSystem(buf, nbytes);
 		const auto written  = std::fwrite(buf, 1, nbytes, out);
 		const auto flush_ok = std::fflush(out) == 0;
 

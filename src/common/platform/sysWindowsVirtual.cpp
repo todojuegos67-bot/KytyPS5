@@ -11,6 +11,7 @@
 
 #include "common/assert.h"
 #include "common/platform/sysVirtual.h"
+#include "local/native-memory.h" // (KYTY_COMMIT_PEREZOSO: NativeMemory::CommitForSystem)
 #include "common/virtualMemory.h"
 #include "local/mem-guard.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2): commits retried after a release pass on out of memory
 
@@ -348,6 +349,10 @@ bool SysVirtualFreeRange(uint64_t address, uint64_t size) {
 
 bool SysVirtualProtect(uint64_t address, uint64_t size, VirtualMemory::Mode mode,
                        VirtualMemory::Mode* old_mode) {
+	// (KYTY_COMMIT_PEREZOSO: the system refuses to protect a reserved page; a guest page a view shows reserved that a
+	// caller protects here directly - not through ProtectView, which keeps its protection for its commit - is committed
+	// first, with its kept protection: the write guard, a private write, the texture offload.)
+	NativeMemory::CommitForSystem(reinterpret_cast<const void*>(address), size);
 	DWORD old_protect = 0;
 	if (VirtualProtect(reinterpret_cast<LPVOID>(static_cast<uintptr_t>(address)), size,
 	                   GetProtectionFlag(mode), &old_protect) == 0) {

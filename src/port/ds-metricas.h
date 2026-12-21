@@ -136,6 +136,20 @@ inline void SampleMemory() {
 	            static_cast<double>(NativeMemory::CommittedBytes()) / Gb,
 	            NativeMemory::Store().load(std::memory_order_relaxed) != nullptr ? " (mem-nativa)" : " (toda, sin mem-nativa)",
 	            static_cast<unsigned long long>(reads), reads > 0 ? " (archivos proyectados; la paginacion real es la linea [ram-pagefile])" : "");
+	// (compromiso, 12-21) KYTY_COMMIT_PEREZOSO: lo que la memoria de GPU nunca tocada no compromete (local/native-memory.h).
+	static unsigned compromiso_n = 0;
+	if (auto* lazy = NativeMemory::Lazy(); lazy != nullptr && compromiso_n++ % 3 == 0) { // (cada 30 s)
+		using L = NativeMemory::LazyCommit;
+		std::printf("[compromiso] comprometido %.2f GB, reservado sin comprometer %.2f GB (dejado reservado al proyectar, "
+		            "total %.2f GB); comprometido despues: por acceso del juego %.2f GB, por el emulador %.2f GB, al reutilizar "
+		            "%.2f GB; protecciones guardadas %llu, por la vista del emulador %llu, sin compromiso %llu, reintentos %llu\n",
+		            static_cast<double>(NativeMemory::CommittedBytes()) / Gb, static_cast<double>(lazy->ArmedBytes()) / Gb,
+		            static_cast<double>(lazy->DeferredBytes()) / Gb, static_cast<double>(lazy->CommittedBy(L::WhyGuest)) / Gb,
+		            static_cast<double>(lazy->CommittedBy(L::WhyEmulator)) / Gb,
+		            static_cast<double>(lazy->CommittedBy(L::WhyReuse)) / Gb, static_cast<unsigned long long>(lazy->Recorded()),
+		            static_cast<unsigned long long>(lazy->Fallbacks()), static_cast<unsigned long long>(lazy->Failures()),
+		            static_cast<unsigned long long>(lazy->Retries()));
+	}
 	// (ram-margen, 12-21) Con la RAM simulada: si el lastre cedio RAM para no dejar a Windows sin memoria, el juego tiene
 	// ahora mas RAM que el PC simulado. Se dice aqui, junto a las cifras, para que una partida "sin paginar" no engane.
 	if (const uint64_t cedido = LocalPlatform::RamBallastCeded(); cedido != 0)

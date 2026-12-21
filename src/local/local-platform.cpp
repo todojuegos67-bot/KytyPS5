@@ -1,4 +1,5 @@
 #include "local-platform.h"
+#include "local/native-memory.h" // (KYTY_COMMIT_PEREZOSO: NativeMemory::CommitForSystem)
 #include "ram-margen.h" // (ram-margen) margen de RAM para Windows: decisiones del lastre
 
 #include <algorithm>
@@ -1187,6 +1188,7 @@ uint32_t ReadOpenFileAt(uint64_t file, uint64_t offset, void* buffer, uint32_t s
 	at.Offset     = static_cast<DWORD>(offset);
 	at.OffsetHigh = static_cast<DWORD>(offset >> 32u);
 	DWORD got     = 0;
+	NativeMemory::CommitForSystem(buffer, size); // (KYTY_COMMIT_PEREZOSO: the kernel's write would fail on a reserved page)
 	if (ReadFile(reinterpret_cast<HANDLE>(file), buffer, size, &got, &at) == 0) return 0;
 	return got;
 }

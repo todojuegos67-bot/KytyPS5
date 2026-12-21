@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/hostMemory.h"
+#include "local/native-memory.h" // (KYTY_COMMIT_PEREZOSO: NativeMemory::CommitForSystem)
 
 #include <cinttypes>
 #include <cstdio>
@@ -56,6 +57,16 @@ bool HostMemoryQueryRange(uint64_t addr, uint64_t requested_size, HostMemoryAcce
 		auto       finish = begin + region.RegionSize;
 		if (finish < begin) {
 			finish = UINT64_MAX;
+		}
+		// KYTY_COMMIT_PEREZOSO: never-touched pages of a guest view are readable (zeros, with the protection they would have
+		// had committed at map): committed now, and looked at again (as the old fork's KYTY_GUEST_LAZY_COMMIT).
+		if (finish > current && region.State == MEM_RESERVE && region.Type == MEM_MAPPED && NativeMemory::Lazy() != nullptr) {
+			NativeMemory::CommitForSystem(reinterpret_cast<const void*>(static_cast<uintptr_t>(current)),
+			                              (finish < end ? finish : end) - current);
+			if (::VirtualQuery(reinterpret_cast<const void*>(static_cast<uintptr_t>(current)), &region, sizeof(region)) != 0 &&
+			    region.State == MEM_COMMIT)
+				continue;
+			break;
 		}
 		if (finish <= current || (region.State & MEM_COMMIT) == 0 ||
 		    !IsAccessible(region.Protect, access)) {
