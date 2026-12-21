@@ -1387,12 +1387,24 @@ void BufferCache::SnapshotFrameSlow() {
 		// Each slot a non-coherent atom of its own, as copy feedback's.
 		const auto atom = m_graphics.physical_device_properties.limits.nonCoherentAtomSize;
 		EXIT_IF(atom == 0 || ResultSnapshots::PageSize % atom != 0);
+		m_result_snapshots = std::make_unique<ResultSnapshots>();
+		// KYTY_SNAP_GRANDES (1 por defecto; 0 como antes): las escrituras de la GPU de mas de 64 KiB apuntan sus paginas que
+		// el juego leyo hace poco (NoteResultWrite), con un anillo del doble (16 MiB de memoria de descarga).
+		{
+			const char* v                   = std::getenv("KYTY_SNAP_GRANDES");
+			m_result_snapshots->grandes     = v == nullptr || v[0] == '\0' || v[0] != '0';
+			m_result_snapshots->slot_count  = m_result_snapshots->grandes ? ResultSnapshots::SlotMax : ResultSnapshots::SlotCount;
+			std::printf("[snap-grandes] KYTY_SNAP_GRANDES=%s: %s\n", v != nullptr ? v : "(sin poner, 1)",
+			            m_result_snapshots->grandes
+			                ? "las escrituras de la GPU de mas de 64 KiB apuntan las paginas que el juego lee (instantanea en vez de "
+			                  "lectura asincrona)"
+			                : "apagado (como antes)");
+		}
 		m_snap_ring = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
 		                                       vk::BufferUsageFlagBits::eTransferDst,
-		                                       uint64_t {ResultSnapshots::SlotCount} * ResultSnapshots::PageSize);
+		                                       uint64_t {m_result_snapshots->slot_count} * ResultSnapshots::PageSize);
 		SetVulkanObjectNameF(m_graphics.device, m_snap_ring->Handle(), "Kyty.ResultSnapshots");
-		m_result_snapshots = std::make_unique<ResultSnapshots>();
-		std::printf("Result snapshots: %u page slots of %llu KiB made (result_snapshots=%lld)\n", ResultSnapshots::SlotCount,
+		std::printf("Result snapshots: %u page slots of %llu KiB made (result_snapshots=%lld)\n", m_result_snapshots->slot_count,
 		            static_cast<unsigned long long>(ResultSnapshots::PageSize >> 10u), static_cast<long long>(mode));
 		std::fflush(stdout);
 	}
@@ -1407,6 +1419,11 @@ void BufferCache::MarkResultRead(uint64_t vaddr, uint64_t size) {
 	snaps.MarkRead(vaddr);
 	if (size > 1 && ((vaddr + size - 1) >> ResultSnapshots::BlockBits) != (vaddr >> ResultSnapshots::BlockBits))
 		snaps.MarkRead(vaddr + size - 1);
+	if (snaps.grandes) { // (KYTY_SNAP_GRANDES: the pages too)
+		snaps.MarkReadPage(vaddr);
+		if (size > 1 && ((vaddr + size - 1) >> ResultSnapshots::PageBits) != (vaddr >> ResultSnapshots::PageBits))
+			snaps.MarkReadPage(vaddr + size - 1);
+	}
 	ResultSnapshots::Count(ResultSnapshots::Marks);
 }
 
@@ -1419,6 +1436,33 @@ void BufferCache::NoteResultWrite(uint64_t vaddr, uint64_t size, const Buffer& b
 	// (KYTY_LECTURAS_GPU: una escritura grande en un bloque que el juego lee no se apunta; se cuenta.)
 	if (size > RS::MaxWrite && LecturasGpu::On() && Spec::Current() == nullptr && (snaps.Marked(vaddr) || snaps.Marked(vaddr + size - 1)))
 		LecturasGpu::EscrituraGrande(size);
+	// KYTY_SNAP_GRANDES (log 20261221-004450-059, puente del dragon: 'asincrona' ~8,7 lecturas/fot a ~4 ms, 31,6 ms/fot de los
+	// hilos del juego, eboot+0xad8c20; 50-60 escrituras/fot de la GPU de hasta 1,8 MiB sobre los bloques que lee, que no se
+	// apuntaban): de una escritura grande se apuntan solo sus paginas que el juego leyo en los ultimos 8 fotogramas (marca
+	// por pagina), recorriendo solo sus bloques de 64 KiB marcados; como mucho 256 paginas por escritura. Sin datos viejos:
+	// la escritura ya quito (InvalidateCopyFeedback, antes de esto) toda instantanea de su rango; lo apuntado se copia tras
+	// la siguiente barrera y una pagina sin copia no se sirve (TryServeResultSnapshot), va por la lectura de siempre.
+	if (size > RS::MaxWrite && snaps.grandes && size != 0 && Spec::Current() == nullptr) {
+		const uint64_t lo = std::max(vaddr & ~RS::PageMask, (buffer.CpuAddress() + RS::PageMask) & ~RS::PageMask);
+		const uint64_t hi = std::min((vaddr + size + RS::PageMask) & ~RS::PageMask,
+		                             (buffer.CpuAddress() + buffer.Size()) & ~RS::PageMask);
+		constexpr uint64_t Block = uint64_t {1} << RS::BlockBits;
+		uint64_t           noted = 0, seen = 0;
+		for (uint64_t block = lo & ~(Block - 1); block < hi && seen < 256; block += Block) {
+			if (!snaps.Marked(block)) continue;
+			for (uint64_t page = std::max(block, lo); page < std::min(block + Block, hi) && seen < 256; page += RS::PageSize) {
+				if (!snaps.PageMarked(page)) continue;
+				++seen;
+				noted += snaps.Note(page, buffer.Handle(), buffer.Offset(page)) ? 1u : 0u;
+			}
+		}
+		if (noted != 0) {
+			m_snap_pending = true;
+			RS::Count(RS::Notes, noted);
+			LecturasGpu::GrandeApuntada(noted);
+		}
+		return;
+	}
 	if (size == 0 || size > RS::MaxWrite || Spec::Current() != nullptr) return;
 	if (!snaps.Marked(vaddr) && !snaps.Marked(vaddr + size - 1)) return;
 	const uint64_t lo    = std::max(vaddr & ~RS::PageMask, (buffer.CpuAddress() + RS::PageMask) & ~RS::PageMask);

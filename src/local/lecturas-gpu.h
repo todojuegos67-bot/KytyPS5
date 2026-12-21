@@ -91,6 +91,7 @@ struct Totales {
 	std::array<std::atomic<uint64_t>, Comos> como_n {}, como_ns {};
 	std::atomic<uint64_t> escrituras_grandes {0}, escritura_grande_max {0};
 	std::atomic<uint64_t> envios_adelantados {0}; // KYTY_SNAP_ENVIO
+	std::atomic<uint64_t> grandes_paginas {0};    // KYTY_SNAP_GRANDES
 };
 inline Totales g_t;
 
@@ -141,6 +142,11 @@ inline void EscrituraGrande(uint64_t bytes) noexcept {
 // apagada: un incremento en el hilo GPU, pocas veces por fotograma).
 inline void EnvioAdelantado() noexcept {
 	g_t.envios_adelantados.fetch_add(1, std::memory_order_relaxed);
+}
+
+// KYTY_SNAP_GRANDES: paginas apuntadas de escrituras grandes (en el hilo GPU, pocas veces por fotograma).
+inline void GrandeApuntada(uint64_t pages) noexcept {
+	g_t.grandes_paginas.fetch_add(pages, std::memory_order_relaxed);
 }
 
 // Hilo de render, en cada flip (`flips`: los de la sesion): la linea cada 5 s.
@@ -243,7 +249,7 @@ inline void Informe(uint64_t flips) noexcept {
 	for (const auto id: kt) {
 		const uint64_t v = LiveCounters::Value(id), d = v - base[id];
 		base[id]         = v;
-		if (d != 0 && at > 0 && static_cast<size_t>(at) < sizeof(linea))
+		if (d != 0 && d < (uint64_t {1} << 40u) && at > 0 && static_cast<size_t>(at) < sizeof(linea)) // (un salto absurdo del contador: fuera)
 			at += std::snprintf(linea + at, sizeof(linea) - static_cast<size_t>(at), " %s %.2f", LiveCounters::Names[id],
 			                    tsc_hz > 0 ? static_cast<double>(d) * 1024.0 * 1000.0 / tsc_hz / fot : 0.0);
 	}

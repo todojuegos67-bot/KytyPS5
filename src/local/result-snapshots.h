@@ -32,7 +32,8 @@ struct ResultSnapshots {
 	static constexpr uint64_t BlockBits = 16;        // a mark's block, 64 KiB
 	static constexpr uint64_t MaxWrite  = 64 * 1024; // the largest write noted
 	static constexpr uint64_t Recent    = 8;         // frames before the current one a mark counts
-	static constexpr uint32_t SlotCount = 2048;      // page slots: 8 MiB
+	static constexpr uint32_t SlotCount = 2048;      // page slots: 8 MiB (KYTY_SNAP_GRANDES: SlotMax, 16 MiB)
+	static constexpr uint32_t SlotMax   = 4096;      // (the arrays' size; slot_count says how many are used)
 	static constexpr uint32_t MaxRun    = 64;        // pages one copy region takes at most
 	static constexpr uint32_t MaxPending = 1024;     // pages noted for one buffer at most (more are not noted)
 	static constexpr uint32_t None      = UINT32_MAX;
@@ -139,9 +140,14 @@ struct ResultSnapshots {
 
 	uint64_t                    frame = 1000; // (an empty mark's frame 0 is never recent)
 	std::array<Mark, 4096>      marks {};
-	std::array<Slot, SlotCount> slots {};
+	std::array<Slot, SlotMax>   slots {};
+	uint32_t                    slot_count = SlotCount; // slots in use (the ring's pages): SlotMax with KYTY_SNAP_GRANDES
 	uint32_t                    head = 0;     // the next slot taken
-	PageMap<4096>               index;        // page -> slot
+	PageMap<2 * SlotMax>        index;        // page -> slot (at most half full)
+	// KYTY_SNAP_GRANDES (local/lecturas-gpu.h, log 20261221-004450-059): the pages (not 64 KiB blocks) the game's read
+	// faults met lately, hashed; a GPU write over 64 KiB notes those of its pages alone (NoteResultWrite).
+	bool                        grandes = false;
+	std::array<Mark, 16384>     page_marks {};
 	std::vector<Pending>        pending;      // the open buffer's noted pages, in note order
 	PageMap<2048>               pending_index; // page -> its entry in pending
 	uint32_t                    pending_live = 0;
@@ -173,6 +179,18 @@ struct ResultSnapshots {
 	void MarkRead(uint64_t address) {
 		const auto block       = address >> BlockBits;
 		marks[MarkHome(block)] = {block, frame};
+	}
+	void MarkReadPage(uint64_t address) {
+		const auto page                 = address >> PageBits;
+		page_marks[PageHome(page)] = {page, frame};
+	}
+	[[nodiscard]] bool PageMarked(uint64_t address) const {
+		const auto  page = address >> PageBits;
+		const auto& mark = page_marks[PageHome(page)];
+		return mark.block == page && frame - mark.frame <= Recent;
+	}
+	[[nodiscard]] static uint32_t PageHome(uint64_t page) {
+		return static_cast<uint32_t>(page * 0x9e3779b97f4a7c15ull >> 50u);
 	}
 	[[nodiscard]] bool Marked(uint64_t address) const {
 		const auto  block = address >> BlockBits;
@@ -248,11 +266,11 @@ struct ResultSnapshots {
 	// `pages` slots in a row at the head, each copied at or before `completed` and unpinned: the first of them (the head
 	// moves past them), or None (nothing moves). Wraps to slot 0 when the tail is too short.
 	uint32_t Reserve(uint32_t pages, uint64_t completed) {
-		if (pages == 0 || pages > SlotCount) return None;
-		const uint32_t at = head + pages <= SlotCount ? head : 0;
+		if (pages == 0 || pages > slot_count) return None;
+		const uint32_t at = head + pages <= slot_count ? head : 0;
 		for (uint32_t i = at; i < at + pages; ++i)
 			if (slots[i].tick > completed || slots[i].pins != 0) return None;
-		head = (at + pages) % SlotCount;
+		head = (at + pages) % slot_count;
 		return at;
 	}
 	// The run's pages into the slots from `at`: their old pages unindexed, the run's indexed (an older slot of one of its
@@ -321,6 +339,7 @@ struct ResultSnapshots {
 		for (auto& slot: slots) slot.page = 0;
 		index.Clear();
 		marks.fill({});
+		page_marks.fill({});
 		blocks.fill(0);
 		supers.fill(0);
 		counted = 0;
