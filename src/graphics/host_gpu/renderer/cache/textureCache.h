@@ -396,6 +396,7 @@ public:
 	void VramPropPass(uint64_t tick, uint64_t above);
 	void VramTotalLine(uint64_t above); // (vram-total) linea [vram-total] (KYTY_VRAM_TOTAL_MIB; local/vram-total.h)
 	void ScanFarBlocks(uint64_t tick, uint64_t use_below); // (vram-total) lejanas por bloque de VMA
+	void CompactTexturePool(uint64_t tick); // (vram-total) vacia bloques medio vacios del pool de texturas comprimidas
 	// KYTY_TEXTURE_OFFLOAD(_PROBE) (texture-offload.h): the guest bytes of clean sampled textures probed for touches, or
 	// dropped from RAM after a download checked to give them back exactly (RunGarbageCollector).
 	void OffloadScan(uint64_t tick);
@@ -772,6 +773,11 @@ private:
 	uint32_t             m_vram_block_far_blocks = 0;
 	uint64_t             m_vram_tex_near_bytes   = 0, m_vram_tex_far_bytes = 0;
 	double               m_vram_block_scan_ms    = 0;
+	std::vector<ImageId> m_compact_list;                 // (vram-total) CompactTexturePool: texturas a rehacer
+	uint64_t             m_compact_scan_tick      = 0;
+	uint64_t             m_compact_blocks_planned = 0, m_compact_images = 0, m_compact_bytes = 0;
+	uint64_t             m_compact_images_at_scan = 0;
+	uint32_t             m_compact_blocks_at_scan = 0, m_compact_fruitless = 0, m_compact_pauses = 0;
 	std::atomic<uint64_t> m_frame {0};
 	struct PendingDownload {
 		uint64_t address = 0, size = 0, tick = 0;

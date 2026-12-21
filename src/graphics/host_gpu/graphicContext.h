@@ -230,6 +230,10 @@ struct GraphicContext {
 		uint32_t blocks = 0, allocations = 0;
 	};
 	void VideoMemoryBlocks(VideoMemoryBlockStats* out) const;
+	// (vram-total) Si la asignacion es del pool de texturas comprimidas: su bloque, su tamano y el del bloque.
+	bool TexturePoolBlockOf(VmaAllocation allocation, VkDeviceMemory* memory, uint64_t* size, uint64_t* block) const;
+	// (vram-total) Bloques y bytes ocupados del pool de texturas comprimidas (0 sin el pool).
+	void TexturePoolStats(uint64_t* block_bytes, uint64_t* allocation_bytes, uint32_t* blocks) const;
 	void                   ReportMemoryFallback(const char* what, uint64_t bytes) const;
 	// Out of memory past every fallback (issue #228: VMA's answer is OUT_OF_DEVICE_MEMORY whatever refused it): the
 	// driver's own answer to the same size in video and in system memory, VMA's memory objects against the GPU's limit

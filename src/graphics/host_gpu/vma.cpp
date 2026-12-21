@@ -20,6 +20,7 @@
 
 #define VMA_IMPLEMENTATION
 #include <vk_mem_alloc.h>
+#include <vulkan/vulkan_format_traits.hpp> // (vram-total: vk::blockExtent)
 
 #if defined(__clang__)
 #pragma clang diagnostic pop
@@ -57,6 +58,13 @@ static uint64_t SimulatedDriverBudget(uint64_t bytes) { return bytes - bytes / 1
 // tarjeta (el mayor heap de video, o la simulada) para el calculo sin contador de Windows.
 static uint64_t g_total_cap_bytes = 0;
 static uint64_t g_card_bytes      = 0;
+// (vram-total) Pool propio de las texturas comprimidas del juego (BCn: solo se muestrean y se copian, sus bytes estan en la
+// memoria del juego), bloques de 64 MiB fijos, cada asignacion marcada con g_texture_pool_tag: la cache de texturas sabe
+// cuanto vive en cada bloque y lo compacta (TextureCache::CompactTexturePool). KYTY_TEXTURE_POOL=0 lo apaga.
+static VmaPool        g_texture_pool       = nullptr;
+static constexpr auto TexturePoolBlock     = uint64_t {64} << 20u;
+static char           g_texture_pool_tag_c = 0;
+static void* const    g_texture_pool_tag   = &g_texture_pool_tag_c;
 static void WriteVmaReport(const char* path) {
 	if (g_report_allocator == nullptr) return;
 	if (g_report_context != nullptr) g_report_context->LogVideoMemory("live");
@@ -219,6 +227,33 @@ bool GraphicContext::CreateAllocator() {
 		std::printf("Game buffers: %s\n", game_buffer_pool != nullptr ? "own pool, compacted (KYTY_BUFFER_DEFRAG=0 turns it off)"
 		                                                               : "pool failed, default pools");
 	}
+	// (vram-total) El pool de las texturas comprimidas (arriba). Log 20261221-014852-678 (4K, 16 GB): VMA 10,8 GB en 140
+	// bloques con 2,2-4,3 GB de huecos, todas las texturas cercanas y nada lejano que soltar; los huecos solo vuelven al
+	// driver si un bloque se vacia entero. Con los bloques de este pool la cache de texturas sabe lo que vive en cada uno.
+	if (const char* text = std::getenv("KYTY_TEXTURE_POOL"); g_total_cap_bytes != 0 && !(text != nullptr && std::strcmp(text, "0") == 0)) {
+		VkImageCreateInfo image {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+		image.imageType     = VK_IMAGE_TYPE_2D;
+		image.format        = VK_FORMAT_BC7_UNORM_BLOCK;
+		image.extent        = {256, 256, 1};
+		image.mipLevels     = 1;
+		image.arrayLayers   = 1;
+		image.samples       = VK_SAMPLE_COUNT_1_BIT;
+		image.tiling        = VK_IMAGE_TILING_OPTIMAL;
+		image.usage         = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+		image.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		VmaAllocationCreateInfo allocation {};
+		allocation.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+		uint32_t          type   = 0;
+		VmaPoolCreateInfo pool {};
+		if (vmaFindMemoryTypeIndexForImageInfo(allocator, &image, &allocation, &type) == VK_SUCCESS) {
+			pool.memoryTypeIndex = type;
+			pool.blockSize       = TexturePoolBlock;
+			if (vmaCreatePool(allocator, &pool, &g_texture_pool) != VK_SUCCESS) g_texture_pool = nullptr;
+		}
+		std::printf("[vram-total] texturas comprimidas: %s\n",
+		            g_texture_pool != nullptr ? "pool propio de bloques de 64 MiB, compactado sobre el tope (KYTY_TEXTURE_POOL=0 lo apaga)"
+		                                      : "pool no creado, pools de siempre");
+	}
 	LogVideoMemory("start");
 	g_report_allocator          = allocator;
 	g_report_context            = this;
@@ -248,6 +283,12 @@ void GraphicContext::DestroyAllocator() {
 	FlushBufferReclaimer();
 	FlushImageDestroys(); // (vram-total)
 	DestroyImagePool(allocator);
+	if (g_texture_pool != nullptr) { // (vram-total; como el de buferes: solo vacio)
+		VmaStatistics statistics {};
+		vmaGetPoolStatistics(allocator, g_texture_pool, &statistics);
+		if (statistics.allocationCount == 0) vmaDestroyPool(allocator, g_texture_pool);
+		g_texture_pool = nullptr;
+	}
 	if (game_buffer_pool != nullptr) {
 		// (Only empty: a buffer still alive frees its memory into it later.)
 		VmaStatistics statistics {};
@@ -565,6 +606,28 @@ void GraphicContext::VideoMemoryBlocks(VideoMemoryBlockStats* out) const {
 	}
 }
 
+bool GraphicContext::TexturePoolBlockOf(VmaAllocation allocation, VkDeviceMemory* memory, uint64_t* size, uint64_t* block) const {
+	if (g_texture_pool == nullptr || allocation == nullptr) return false;
+	VmaAllocationInfo2 info {};
+	vmaGetAllocationInfo2(allocator, allocation, &info);
+	if (info.allocationInfo.pUserData != g_texture_pool_tag || info.dedicatedMemory) return false;
+	*memory = info.allocationInfo.deviceMemory;
+	*size   = info.allocationInfo.size;
+	*block  = info.blockSize;
+	return true;
+}
+
+void GraphicContext::TexturePoolStats(uint64_t* block_bytes, uint64_t* allocation_bytes, uint32_t* blocks) const {
+	*block_bytes = *allocation_bytes = 0;
+	*blocks                          = 0;
+	if (g_texture_pool == nullptr) return;
+	VmaStatistics statistics {};
+	vmaGetPoolStatistics(allocator, g_texture_pool, &statistics);
+	*block_bytes      = statistics.blockBytes;
+	*allocation_bytes = statistics.allocationBytes;
+	*blocks           = statistics.blockCount;
+}
+
 uint64_t GraphicContext::ImagePoolBytes() {
 	std::scoped_lock lock(g_image_pool_mutex);
 	return g_image_pool_bytes;
@@ -777,6 +840,10 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 		if (prefer_device) alloc_info.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 		else alloc_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
 	}
+	// (vram-total) Una textura comprimida del juego, en su pool (si no cabe en un bloque o el tipo no vale, donde siempre).
+	const bool in_texture_pool = g_texture_pool != nullptr && guest_texture && IsTextureUsage(image_info.usage) && !host_preferred &&
+	                             image_info.pNext == nullptr && vk::blockExtent(image_info.format)[0] > 1;
+	if (in_texture_pool) alloc_info.pool = g_texture_pool;
 	vk::Result result = vk::Result::eSuccess;
 	const auto create = [&] {
 		vk::Image::CType native_image = VK_NULL_HANDLE;
@@ -786,9 +853,17 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 		image.image = native_image;
 		return result == vk::Result::eSuccess;
 	};
+	// (vram-total) Fuera del pool de texturas, donde siempre, antes de tratarlo como memoria agotada.
+	if (in_texture_pool && !create()) {
+		alloc_info.pool = nullptr;
+		image.image      = nullptr;
+		image.allocation = nullptr;
+	} else if (in_texture_pool) {
+		vmaSetAllocationUserData(allocator, image.allocation, g_texture_pool_tag);
+	}
 	// Out of video memory: without the freed images kept for reuse, then in system memory (slower
 	// to sample, but the game goes on).
-	if (!create()) {
+	if (image.allocation == nullptr && !create()) {
 		TrimImagePool();
 		if (!create()) {
 			alloc_info.requiredFlags  = 0;
@@ -834,6 +909,18 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(allocator == nullptr || image.image == nullptr || image.allocation == nullptr);
 
+	// (vram-total) Una textura del pool de texturas no se guarda para reutilizar: su hueco tiene que quedar libre para
+	// compactar; se destruye en el hilo aparte (sin tirones si vacia un bloque).
+	if (g_texture_pool != nullptr) {
+		VmaAllocationInfo allocation_info {};
+		vmaGetAllocationInfo(allocator, image.allocation, &allocation_info);
+		if (allocation_info.pUserData == g_texture_pool_tag) {
+			QueueImageDestroy(allocator, {{}, image.image, image.allocation, allocation_info.size, 0});
+			image.image      = nullptr;
+			image.allocation = nullptr;
+			return;
+		}
+	}
 	if (kyty_local_image_pool_mode.load(std::memory_order_relaxed) != 0) {
 		VmaAllocationInfo allocation_info {};
 		vmaGetAllocationInfo(allocator, image.allocation, &allocation_info);

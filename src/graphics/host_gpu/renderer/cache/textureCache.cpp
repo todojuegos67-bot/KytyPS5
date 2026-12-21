@@ -6731,6 +6731,8 @@ void TextureCache::RunGarbageCollector() {
 			m_total_used_memory -= std::min(m_total_used_memory, freed);
 		}
 	}
+	// (vram-total) Y los huecos del pool de texturas comprimidas: sus bloques medio vacios se vacian del todo (CompactTexturePool).
+	if (m_total_used_memory >= collect_above && m_graphics.GetTotalCapLimit() != 0) CompactTexturePool(tick);
 	VramTotalLine(collect_above);
 	// (vram-prop) Proporcional: mas exceso sobre el tope, antes salen las lejanas y mas por fotograma; las cercanas
 	// (ultimos VramProp::NearTicks) nunca, tampoco con `failing`. Mundo-retiro y linea [vram-prop] en VramPropPass.
@@ -6907,6 +6909,91 @@ void TextureCache::ScanFarBlocks(uint64_t tick, uint64_t use_below) {
 	m_vram_block_scan_ms  = std::max(m_vram_block_scan_ms, ms);
 }
 
+// (vram-total) Compactacion del pool de texturas comprimidas (vma.cpp g_texture_pool). Log 20261221-014852-678 (4K, 16 GB):
+// VMA 10,8 GB en 140 bloques, 2,2-4,3 GB de ellos huecos, las texturas todas cercanas y nada lejano que soltar: el driver
+// cuenta bloques enteros y un bloque solo vuelve cuando se vacia. Con el juego por encima de su tope y 128 MiB o mas de
+// huecos en el pool, cada 1 s se buscan los bloques de 64 MiB donde vive la mitad o menos y todo es de la cache y limpio
+// (registrada, no escrita por la GPU, sin estencil asociado, sin subida a medias); sus texturas salen por DeleteImage como
+// las del colector (espera a lo que la GPU y el weave tengan en vuelo) y se vuelven a crear de los bytes del juego en su
+// siguiente uso, en los bloques llenos (VMA prueba antes los mas llenos): la misma calidad (no se baja nada, no es un
+// recorte), el bloque se vacia y VMA lo devuelve. Como mucho 8 MiB y 32 texturas por fotograma (lo que se vuelve a subir),
+// y 256 MiB por busqueda. Hilo de la GPU, bajo m_lock.
+void TextureCache::CompactTexturePool(uint64_t tick) {
+	uint64_t pool_block = 0, pool_live = 0;
+	uint32_t pool_blocks = 0;
+	m_graphics.TexturePoolStats(&pool_block, &pool_live, &pool_blocks);
+	if (pool_block < pool_live + (uint64_t {128} << 20u)) {
+		m_compact_list.clear();
+		return;
+	}
+	const auto movable = [&](const Image& image) {
+		return image.registered && !image.depth_id && !image.IsGpuModified() && !image.refreshing;
+	};
+	if (m_compact_list.empty() && tick >= m_compact_scan_tick + 60) {
+		m_compact_scan_tick = tick;
+		// (Sin fruto: si tras tres busquedas con texturas rehechas el pool no tiene menos bloques, lo rehecho volvio a los
+		// mismos bloques: 30 s de pausa, para no subir texturas de mas.)
+		if (m_compact_images != m_compact_images_at_scan && pool_blocks >= m_compact_blocks_at_scan) m_compact_fruitless++;
+		else m_compact_fruitless = 0;
+		m_compact_images_at_scan = m_compact_images;
+		m_compact_blocks_at_scan = pool_blocks;
+		if (m_compact_fruitless >= 3) {
+			m_compact_fruitless = 0;
+			m_compact_pauses++;
+			m_compact_scan_tick = tick + 1800;
+			return;
+		}
+		struct Block {
+			uint64_t             live = 0, size = 0;
+			bool                 pinned = false;
+			std::vector<ImageId> ids;
+		};
+		std::unordered_map<VkDeviceMemory, Block> blocks;
+		m_slot_images.ForEach([&](ImageId id, const Image& image) {
+			VkDeviceMemory memory = VK_NULL_HANDLE;
+			uint64_t       size = 0, block_size = 0;
+			if (!m_graphics.TexturePoolBlockOf(image.backing.allocation, &memory, &size, &block_size)) return;
+			auto& block = blocks[memory];
+			block.live += size;
+			block.size = block_size;
+			if (movable(image)) block.ids.push_back(id);
+			else block.pinned = true;
+		});
+		std::vector<Block*> order;
+		for (auto& [memory, block]: blocks)
+			if (!block.pinned && block.size != 0 && block.live * 2 <= block.size) order.push_back(&block);
+		std::sort(order.begin(), order.end(), [](const Block* a, const Block* b) { return a->live < b->live; });
+		uint64_t planned = 0;
+		size_t   count   = 0;
+		for (const auto* block: order) {
+			if (planned + block->live > (uint64_t {256} << 20u)) break;
+			planned += block->live;
+			count++;
+		}
+		// (La lista se gasta por el final: los bloques con menos vivo, al final.)
+		for (size_t i = count; i-- > 0;) m_compact_list.insert(m_compact_list.end(), order[i]->ids.begin(), order[i]->ids.end());
+		m_compact_blocks_planned += count;
+	}
+	uint64_t moved  = 0;
+	uint32_t images = 0;
+	while (!m_compact_list.empty() && moved < (uint64_t {8} << 20u) && images < 32) {
+		const auto id = m_compact_list.back();
+		m_compact_list.pop_back();
+		const auto*    owner  = m_slot_images.try_get(id);
+		VkDeviceMemory memory = VK_NULL_HANDLE;
+		uint64_t       size = 0, block_size = 0;
+		if (owner == nullptr || !movable(*owner) ||
+		    !m_graphics.TexturePoolBlockOf(owner->backing.allocation, &memory, &size, &block_size))
+			continue;
+		DeleteImage(id);
+		LiveCounters::Add(LiveCounters::GcImageDeletes);
+		moved += size;
+		images++;
+	}
+	m_compact_bytes += moved;
+	m_compact_images += images;
+}
+
 // (vram-total) Linea [vram-total] cada 10 s (con el total encendido): la tarjeta entera, los demas programas, el juego
 // y su tope, el presupuesto de Windows, la memoria del juego que esta en la del sistema (si sube, Windows esta sacando
 // memoria del juego de la tarjeta) y el pool de imagenes muertas. Hilo de la GPU, bajo m_lock.
@@ -6939,6 +7026,14 @@ void TextureCache::VramTotalLine(uint64_t above) {
 	            mib(m_total_used_memory - std::min(m_total_used_memory, vma.block_bytes)), mib(m_vram_tex_near_bytes), mib(m_vram_tex_far_bytes),
 	            m_vram_block_far_blocks, mib(m_vram_block_far_bytes), m_vram_block_scan_ms);
 	m_vram_block_scan_ms = 0;
+	uint64_t pool_block = 0, pool_live = 0;
+	uint32_t pool_blocks = 0;
+	m_graphics.TexturePoolStats(&pool_block, &pool_live, &pool_blocks);
+	std::printf("[vram-total] texturas comprimidas (pool propio): %llu MiB en %u bloques de 64 MiB, ocupado %llu MiB (huecos %llu MiB) | "
+	            "compactacion: %llu bloques medio vacios elegidos, %llu texturas rehechas (%llu MiB, misma calidad), pausas sin fruto %u\n",
+	            mib(pool_block), pool_blocks, mib(pool_live), mib(pool_block - std::min(pool_block, pool_live)),
+	            static_cast<unsigned long long>(m_compact_blocks_planned), static_cast<unsigned long long>(m_compact_images),
+	            mib(m_compact_bytes), m_compact_pauses);
 	std::fflush(stdout);
 }
 
