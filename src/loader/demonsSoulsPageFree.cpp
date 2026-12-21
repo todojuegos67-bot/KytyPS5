@@ -270,6 +270,10 @@ struct FreeRun {
 
 struct WalkTotals {
 	std::array<uint64_t, Pools> blocks {}, pages {}, counted_blocks {}, counted_pages {};
+	// (ram-motor, 12-21) Lo que el motor tiene EN USO en cada pool (0 flexible, 1 directa), de sus propias cuentas (Ghidra,
+	// las que resta su free en FUN_0090f550 y pinta su "Memory Overview" en FUN_0090f930): bloques (+0x20), bytes mapeados
+	// de los bloques en uso (+0x80) y su tamano (+0x90).
+	std::array<uint64_t, Pools> used_blocks {}, used_mapped {}, used_size {};
 };
 
 // (The allocator's lock held) its pools' free blocks whose pages are all mapped, to `runs`; false when a pointer or a link
@@ -281,6 +285,9 @@ bool WalkFreeLocked(std::vector<FreeRun>& runs, WalkTotals& totals, bool checked
 		const uint64_t record = stats + pool * PoolStride, head = record + FreeHeadAt;
 		totals.counted_blocks[pool] = Load32(record + FreeCountAt);
 		totals.counted_pages[pool]  = Load32(record + FreePagesAt);
+		totals.used_blocks[pool]    = Load32(record + UsedCountAt);
+		totals.used_mapped[pool]    = Load(record + UsedMappedAt);
+		totals.used_size[pool]      = Load(record + UsedSizeAt);
 		uint64_t node               = Load(record + FreeFirstAt);
 		for (uint64_t steps = 0; node != head; steps++) {
 			if (steps > 1'000'000 || !GuestPointer(node, checked)) return false;
@@ -597,6 +604,15 @@ void WalkerThread() {
 			            static_cast<double>(hold_max_ns) / 1e6, static_cast<double>(prepare_ns) / 1e6,
 			            static_cast<double>(prepare_max_ns) / 1e6, static_cast<unsigned long long>(paused),
 			            static_cast<double>(slowest_ns) / 1e6);
+			// (ram-motor, 12-21) Lo que el juego usa de verdad segun su asignador (leido en la misma pasada, con su cerrojo):
+			// frente a la "memoria del juego comprometida" de la linea [ram], lo que sobra son bloques libres aun mapeados
+			// (la cifra de arriba) y paginas que el motor mapeo alguna vez y ya solto.
+			std::printf("[ram-motor] el asignador del motor tiene en uso: memoria directa %.0f MiB en %llu bloques (mapeados %.0f), "
+			            "flexible %.0f MiB en %llu bloques (mapeados %.0f); libres pero mapeados %.0f MiB\n",
+			            static_cast<double>(totals.used_size[1]) / 1048576.0, static_cast<unsigned long long>(totals.used_blocks[1]),
+			            static_cast<double>(totals.used_mapped[1]) / 1048576.0, static_cast<double>(totals.used_size[0]) / 1048576.0,
+			            static_cast<unsigned long long>(totals.used_blocks[0]), static_cast<double>(totals.used_mapped[0]) / 1048576.0,
+			            static_cast<double>((totals.pages[0] + totals.pages[1]) << 16u) / 1048576.0);
 			if (g_gentle)
 				std::printf("[ram-libres] modo suave (mas de 16 GiB): %.0f MiB de bloques libres del motor devueltos a Windows desde "
 				            "el inicio; %.0f MiB libres pero vigilados por las caches de la GPU en la ultima pasada (no se tocan); "

@@ -52,5 +52,9 @@ inline constexpr uint32_t SizeAt = 0x50, MappedAt = 0x58, AddressAt = 0x60, Node
 // the free blocks at +0x48, the free blocks' mapped 64 KiB pages at +0x70.
 inline constexpr uint64_t Pools = 2, PoolStride = 0xa0, FreeHeadAt = 0x28, FreeFirstAt = 0x38, FreeCountAt = 0x48,
                           FreePagesAt = 0x70;
+// (ram-motor, 12-21) The same record's counts of the blocks in use (Ghidra: the free at FUN_0090f550 takes a block out of
+// them, `*(int*)(pool + 0x20) -= 1; *(long*)(pool + 0x80) -= mapped; *(long*)(pool + 0x90) -= size`, and the engine's
+// "Memory Overview", FUN_0090f930, prints them as "Flexible Memory" (pool 0) and "Direct Memory" (pool 1)).
+inline constexpr uint64_t UsedCountAt = 0x20, UsedMappedAt = 0x80, UsedSizeAt = 0x90;
 } // namespace DemonsSoulsPageFree
 } // namespace Loader
