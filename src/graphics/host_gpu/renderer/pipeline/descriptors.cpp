@@ -577,9 +577,16 @@ static bool TextureFromLevel(const ImageInfo& full, uint32_t first, ImageInfo& o
 // image goes unused (a new image over its memory ends the resolution cache's hold on it). On with FSR frame generation
 // too (KYTY_FRAMEGEN_BACKEND=fsr): its allocations take about the video memory these levels give back, and none of
 // them is a level the game samples.
+// (des-glitch-1111, como en el fork antiguo d883fbc7e) On with any video memory (KYTY_TEXTURE_PREFIX=0 turns it off).
+// The levels before the T#'s base are the ones the game has not streamed in: made whole, the non-resident largest
+// levels took video memory for nothing (at 4K on a 16 GB card the emulator's compressed textures grew 2.3 -> 5.4 GB
+// while the game's own streaming stayed at 2.9 GB) and were uploaded from whatever lay past the streamed levels (the
+// Nexus floor's runes and the candles' wax came out as noisy smears). Held from the T#'s base, a texture is whole again
+// (and at full detail) as soon as the game samples it from level 0.
 static bool TexturePrefixEnabled(bool small_video_memory) {
+	(void)small_video_memory;
 	static const char* const value = std::getenv("KYTY_TEXTURE_PREFIX");
-	return value != nullptr && value[0] != '\0' ? value[0] != '0' : small_video_memory || FrameGen::UsesFsr();
+	return value == nullptr || value[0] == '\0' || value[0] != '0';
 }
 
 // KYTY_TEXTURE_REDUCE=0|1|2 (default: 1 on a card of 12 GiB of video memory or less, else 0:
