@@ -3,6 +3,7 @@
 
 #include "common/abi.h"
 #include "local/vram-prop.h" // (vram-prop)
+#include "local/vram-vaiven.h" // (vram-vaiven)
 #include <chrono>
 #include "common/common.h"
 #include "common/lruCache.h"
@@ -773,6 +774,9 @@ private:
 	uint32_t             m_vram_block_far_blocks = 0;
 	uint64_t             m_vram_tex_near_bytes   = 0, m_vram_tex_far_bytes = 0;
 	double               m_vram_block_scan_ms    = 0;
+	VramVaiven::State    m_vaiven;                       // (vram-vaiven) expulsadas, recargadas y plazos
+	bool                 m_vaiven_critical = false;
+	double               m_vaiven_walk_ms  = 0;
 	std::vector<ImageId> m_compact_list;                 // (vram-total) CompactTexturePool: texturas a rehacer
 	uint64_t             m_compact_scan_tick      = 0;
 	uint64_t             m_compact_blocks_planned = 0, m_compact_images = 0, m_compact_bytes = 0;

@@ -29,6 +29,7 @@
 #include "local-platform.h"
 #include "local/vram-prop.h" // (vram-prop: KYTY_VRAM_PROPORCIONAL)
 #include "local/vram-total.h" // (vram-total: KYTY_VRAM_TOTAL_MIB)
+#include "local/vram-vaiven.h" // (vram-vaiven)
 #include "native-resource-state.h"
 #include "scene-tags.h"
 #include "weave.h"
@@ -650,6 +651,9 @@ ImageId TextureCache::InsertImage(const ImageInfo& info, bool may_fail) {
 	ImageSerials::Move(id.index);
 	if (!info.data.Empty()) {
 		RegisterImage(id);
+		// (vram-vaiven) Una textura que el colector habia expulsado y el juego vuelve a pedir: aprende su plazo.
+		if (GraphicContext::TotalCapBytes() != 0)
+			(void)m_vaiven.NoteCreated(VramVaiven::Key(info.data.address, info.data.size), m_slot_images[id].AccountedSize(), m_gc_tick);
 	}
 	return id;
 }
@@ -6761,6 +6765,11 @@ void TextureCache::RunGarbageCollector() {
 	// which takes no image larger than its buffer): a switch of the graphics mode leaves the old mode's targets bound by
 	// nothing, and kept they left no room for the new mode's (issue #53: a 16 GB RX 7800 XT switching to the cinematic
 	// mode, its images unable to go to system memory).
+	// (vram-vaiven) Con el tope total encendido. Critico (como antes, sin plazos): al proceso le quedan menos de 256 MiB
+	// de su presupuesto de video, o la GPU no pudo crear una imagen hace poco.
+	const bool vaiven = prop && GraphicContext::TotalCapBytes() != 0;
+	m_vaiven_critical = vaiven && (failing || m_graphics.GetVideoMemoryRoom() < (uint64_t {256} << 20u));
+	const auto walk_start = std::chrono::steady_clock::now();
 	const uint64_t       download_max = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download).Size() / 2;
 	std::vector<ImageId> candidates;
 	candidates.reserve(max_del);
@@ -6771,7 +6780,10 @@ void TextureCache::RunGarbageCollector() {
 		     !(failing && owner->info.data.size <= download_max))) {
 			return false;
 		}
-		return !prop || VramProp::MayTake(tick, m_lru_cache.TickOf(owner->lru_id), use_below);
+		if (prop && !VramProp::MayTake(tick, m_lru_cache.TickOf(owner->lru_id), use_below)) return false;
+		// (vram-vaiven) Una que ya volvio tras expulsarla no sale hasta llevar el doble de su hueco sin usarse (salvo critico).
+		return !vaiven || m_vaiven.Allows(VramVaiven::Key(owner->info.data.address, owner->info.data.size),
+		                                  m_lru_cache.TickOf(owner->lru_id), tick, m_vaiven_critical);
 	};
 	// (vram-total) Con el tope total encendido, primero las lejanas de bloques de VMA donde todo es lejano: al salir todas,
 	// el bloque se vacia y vuelve al driver; sueltas por el LRU solo dejaban huecos que el driver sigue contando (log
@@ -6814,10 +6826,14 @@ void TextureCache::RunGarbageCollector() {
 			            static_cast<unsigned long long>(m_total_used_memory));
 			std::fflush(stdout);
 		}
+		if (vaiven)
+			m_vaiven.NoteExpelled(VramVaiven::Key(owner->info.data.address, owner->info.data.size), owner->AccountedSize(),
+			                      m_lru_cache.TickOf(owner->lru_id));
 		DeleteImage(id);
 		LiveCounters::Add(LiveCounters::GcImageDeletes);
 		if (prop) m_vram_prop.taken_far++;
 	}
+	m_vaiven_walk_ms = std::max(m_vaiven_walk_ms, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - walk_start).count());
 }
 
 // (vram-prop) Mundo-retiro y linea [vram-prop] cada 10 s. Hilo de la GPU, bajo m_lock (RunGarbageCollector). Tras un
@@ -6842,6 +6858,9 @@ void TextureCache::VramPropPass(uint64_t tick, uint64_t above) {
 			return old.size() == VramProp::WorldPerFlip;
 		});
 		for (const auto id: old) {
+			if (const auto* owner = m_slot_images.try_get(id); owner != nullptr && GraphicContext::TotalCapBytes() != 0)
+				m_vaiven.NoteExpelled(VramVaiven::Key(owner->info.data.address, owner->info.data.size), owner->AccountedSize(),
+				                      m_lru_cache.TickOf(owner->lru_id)); // (vram-vaiven: si vuelve, aprende)
 			DeleteImage(id);
 			LiveCounters::Add(LiveCounters::GcImageDeletes);
 			m_vram_prop.taken_world++;
@@ -6882,7 +6901,9 @@ void TextureCache::ScanFarBlocks(uint64_t tick, uint64_t use_below) {
 		auto&      block = blocks[info.deviceMemory];
 		const bool lejana = image.registered && !image.depth_id &&
 		                    !(image.IsGpuModified() && image.info.IsTiled() && SafeToDownload(image)) &&
-		                    VramProp::MayTake(tick, m_lru_cache.TickOf(image.lru_id), use_below);
+		                    VramProp::MayTake(tick, m_lru_cache.TickOf(image.lru_id), use_below) &&
+		                    (m_vaiven_critical || !m_vaiven.Holds(VramVaiven::Key(image.info.data.address, image.info.data.size),
+		                                                          m_lru_cache.TickOf(image.lru_id), tick)); // (vram-vaiven)
 		if (lejana) {
 			block.far_bytes += info.size;
 			block.ids.push_back(id);
@@ -7034,6 +7055,18 @@ void TextureCache::VramTotalLine(uint64_t above) {
 	            mib(pool_block), pool_blocks, mib(pool_live), mib(pool_block - std::min(pool_block, pool_live)),
 	            static_cast<unsigned long long>(m_compact_blocks_planned), static_cast<unsigned long long>(m_compact_images),
 	            mib(m_compact_bytes), m_compact_pauses);
+	// (vram-vaiven) El vaiven de estos 10 s: lo expulsado y lo que el juego volvio a pedir.
+	std::printf("[vram-vaiven] 10 s: expulsadas %llu (%llu MiB), recargadas %llu (%llu MiB: expulsadas que el juego volvio a pedir) | con "
+	            "plazo %llu texturas (no salen hasta llevar el doble de su hueco sin uso), saltadas por su plazo %llu veces | total: "
+	            "expulsadas %llu (%llu MiB), recargadas %llu (%llu MiB) | recorrido del colector mas lento %.2f ms%s\n",
+	            static_cast<unsigned long long>(m_vaiven.w_expelled), mib(m_vaiven.w_expelled_bytes),
+	            static_cast<unsigned long long>(m_vaiven.w_reloaded), mib(m_vaiven.w_reloaded_bytes),
+	            static_cast<unsigned long long>(m_vaiven.Guarded()), static_cast<unsigned long long>(m_vaiven.w_skipped),
+	            static_cast<unsigned long long>(m_vaiven.t_expelled), mib(m_vaiven.t_expelled_bytes),
+	            static_cast<unsigned long long>(m_vaiven.t_reloaded), mib(m_vaiven.t_reloaded_bytes), m_vaiven_walk_ms,
+	            m_vaiven_critical ? " | CRITICO: sin plazos (queda poco presupuesto de video)" : "");
+	m_vaiven.EndWindow(m_gc_tick);
+	m_vaiven_walk_ms = 0;
 	std::fflush(stdout);
 }
 
