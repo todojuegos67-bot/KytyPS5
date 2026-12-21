@@ -170,7 +170,8 @@ bool IsDepthFormat(vk::Format f) {
 Image* BindingImage(TextureCache& cache, const TextureBinding& b) {
 	if (!b.image_id || b.pending) return nullptr;
 	Image* im = cache.TryGetImage(b.image_id);
-	return im != nullptr && im->backing.image != nullptr ? im : nullptr;
+	// (vram-recorte: a trimmed texture's Vulkan levels are not the guest's: not captured)
+	return im != nullptr && im->backing.image != nullptr && im->recorte == 0 ? im : nullptr;
 }
 vk::Extent2D BindingExtent(const Image& im, const TextureBinding& b) {
 	const uint32_t level = b.desc.view_info.base_level;

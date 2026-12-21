@@ -30,6 +30,8 @@
 #include "local/vram-prop.h" // (vram-prop: KYTY_VRAM_PROPORCIONAL)
 #include "local/vram-total.h" // (vram-total: KYTY_VRAM_TOTAL_MIB)
 #include "local/vram-vaiven.h" // (vram-vaiven)
+#include "local/vram-recorte.h" // (vram-recorte)
+#include "local/textura-final.h" // (vram-recorte: no trimming over final ranges)
 #include "local/texpool-auto.h" // (texpool-auto)
 #include "kernel/memory.h"
 #include "native-resource-state.h"
@@ -612,8 +614,8 @@ static uint32_t TestReclaimRounds() {
 	return rounds;
 }
 
-ImageId TextureCache::InsertImage(const ImageInfo& info, bool may_fail) {
-	auto id = m_slot_images.insert(m_graphics, m_scheduler, info, may_fail);
+ImageId TextureCache::InsertImage(const ImageInfo& info, bool may_fail, uint32_t trim) {
+	auto id = m_slot_images.insert(m_graphics, m_scheduler, info, may_fail, trim);
 	// An image that must exist (a render target, a depth image, a copy's) the GPU could not make: room is made at once
 	// (the second time all there is, the images the GPU wrote too) and it is made again; then again for a while, as a
 	// buffer is (GraphicContext::RetryAllocation); failing still ends the emulator, as it did at once before.
@@ -627,13 +629,13 @@ ImageId TextureCache::InsertImage(const ImageInfo& info, bool may_fail) {
 		for (uint32_t round = 0;; ++round) {
 			RetireImage(id); // (never registered)
 			(void)ReclaimImageMemory(info.data.size, round != 0);
-			id = m_slot_images.insert(m_graphics, m_scheduler, info, false);
+			id = m_slot_images.insert(m_graphics, m_scheduler, info, false, trim);
 			if (!m_slot_images[id].CreateFailed() && !(test && round + 1 < TestReclaimRounds())) break;
 			if (round == 0) continue;
 			const bool made = m_graphics.RetryAllocation("an image", info.data.size, [&] {
 				RetireImage(id); // (never registered)
 				EraseRetired();  // (the reclaimed images a speculation's packet held, once it passed: their room)
-				id = m_slot_images.insert(m_graphics, m_scheduler, info, false);
+				id = m_slot_images.insert(m_graphics, m_scheduler, info, false, trim);
 				return !m_slot_images[id].CreateFailed();
 			});
 			if (made) break;
@@ -648,6 +650,13 @@ ImageId TextureCache::InsertImage(const ImageInfo& info, bool may_fail) {
 		m_failed_images.push_back({info.data.address, info.data.size, m_gc_tick});
 		m_failed_tick = m_gc_tick + 1;
 		return {};
+	}
+	// (vram-recorte) Made without its levels below `recorte`.
+	if (auto& made = m_slot_images[id]; made.recorte != 0) {
+		made.recorte_ms = RecorteNowMs();
+		m_recorte.stats.created++;
+		m_recorte.stats.w_created++;
+		m_recorte.stats.created_bytes += made.recorte_bytes;
 	}
 	// (A slot reused goes on counting: what held the one before sees its sum move.)
 	m_slot_images[id].serial_slot = id.index;
@@ -2031,7 +2040,7 @@ ImageId TextureCache::TakeParkedImage(const ImageInfo& info) {
 	if (parked == m_parked.end()) return {};
 	auto*       image = m_slot_images.try_get(parked->second.id);
 	const auto& held  = image != nullptr ? image->info : info;
-	if (image == nullptr || image->registered || !(held.data == info.data) || !(held.stencil == info.stencil) ||
+	if (image == nullptr || image->registered || image->recorte != 0 || !(held.data == info.data) || !(held.stencil == info.stencil) ||
 	    held.pixel_format != info.pixel_format || held.guest_format != info.guest_format || held.type != info.type ||
 	    held.extent != info.extent || held.resources != info.resources || held.pitch != info.pitch ||
 	    held.bytes_per_block != info.bytes_per_block || held.samples != info.samples || held.tile_mode != info.tile_mode ||
@@ -2052,6 +2061,18 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		return {merged_id};
 	}
 	auto&      cached       = *owner;
+	// (vram-recorte) A trimmed image is never a copy source, an expanded or parked image, nor another request's container:
+	// it goes (its guest memory holds all of it: only sampled, never GPU-written). For a write's request (a target, storage)
+	// its address is never trimmed again; another sampled view's lets it be (each one finds its own exact image after).
+	if (cached.recorte != 0) [[unlikely]] {
+		if (CommandScheduler::ThreadRecorder() != nullptr) throw CommandScheduler::RecorderRefusal {"vram-recorte"};
+		m_recorte.stats.conflicts++;
+		m_recorte.stats.w_conflicts++;
+		if (binding != BindingType::Texture) m_recorte.NoConflict(cached.info.data.address);
+		if (cached.binding.is_bound || cached.binding.is_target) cached.binding.needs_rebind = true; // (as ExpandImage)
+		FreeImage(cached_id, "vram-recorte-solape");
+		return {merged_id};
+	}
 	const auto current_frame = m_frame.load(std::memory_order_relaxed);
 	const bool safe_to_delete =
 	    current_frame - std::min(current_frame, cached.frame_accessed_last) > NumFramesBeforeRemoval;
@@ -3773,6 +3794,7 @@ void TextureCache::UploadLevelAhead(uint64_t vaddr, uint64_t size) {
 		if (found == nullptr) continue;
 		auto&       image = *found;
 		const auto& info  = image.info;
+		if (image.recorte != 0) continue; // (vram-recorte: its levels below stay dirty; a view of them makes it again)
 		if (!LevelRefreshCandidate(image) || !image.IsPartiallyCpuDirty() || image.IsMaybeCpuDirty() ||
 		    image.track_addr != info.data.address || image.track_addr_end != info.data.End())
 			continue;
@@ -4001,6 +4023,7 @@ ImageId TextureCache::ResolveOverlapReadOnly(ImageDesc& desc, bool exact_format,
 		view_layer        = -1;
 		const auto* owner = m_slot_images.try_get(candidate);
 		if (owner == nullptr) continue; // ({merged})
+		if (owner->recorte != 0) return {}; // (vram-recorte: the in-order ResolveOverlap frees it)
 		const auto& cached         = *owner;
 		const auto& requested      = merged ? m_slot_images[merged].info : desc.info;
 		const bool  safe_to_delete = frame - std::min(frame, cached.frame_accessed_last) > NumFramesBeforeRemoval;
@@ -4178,6 +4201,9 @@ ImageId TextureCache::FindImageReadOnly(ImageDesc& desc, bool exact_format) {
 	if (exact_format && image.info.pixel_format != desc.info.pixel_format)
 		return ReadOnlyFail("worker set: image format"), ImageId {};
 	if (!image.info.resources.Contains(desc.info.resources)) return ReadOnlyFail("worker set: image resources"), ImageId {};
+	// (vram-recorte: a view below a trimmed image's first level: the in-order FindImage makes it again)
+	if (VramRecorte::MustRebuild(image.recorte, true, desc.view_info.base_level))
+		return ReadOnlyFail("worker set: vram-recorte"), ImageId {};
 	TouchImage(image); // (a speculation's: noted for its commit)
 	return result;
 }
@@ -4428,6 +4454,10 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, bool may_fai
 	ImageId result {};
 	{
 		std::scoped_lock lock {m_lock};
+		// (vram-recorte: a trimmed image found for a use it cannot serve goes, and the lookup runs again once.)
+		std::chrono::steady_clock::time_point recorte_up_start {}; // (a rebuild for a lower level: timed to its first refresh)
+		for (uint32_t recorte_pass = 0;; ++recorte_pass) {
+		result = {};
 		m_alias_insert = false;
 		ImageIds candidates;
 		if (kyty_local_preparation_lookup_mode.load(std::memory_order_relaxed) != 0) {
@@ -4502,9 +4532,15 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, bool may_fai
 		}
 		if (!result) {
 			// (No image: the caller binds a null one. Memory it could not have is not asked for at every draw.)
-			if (may_fail && RecentlyFailed(desc.info)) return {};
-			result = InsertImage(desc.info, may_fail);
+			// (vram-recorte: made again for a lower level, the texture had an image: one must exist, room made as for a
+			// target's, never a null texture where there was one.)
+			const bool can_fail = may_fail && recorte_up_start == std::chrono::steady_clock::time_point {};
+			if (can_fail && RecentlyFailed(desc.info)) return {};
+			result = InsertImage(desc.info, can_fail, VramRecorte::Enabled() ? RecorteAlCrear(desc) : 0);
 			if (!result) return {};
+			if (VramRecorte::Enabled() && desc.type == BindingType::Texture) // (vram-recorte: una bajada que no prendio)
+				m_recorte.NoteMade(desc.info.data.address, desc.info.data.size, desc.view_info.base_level,
+				                   m_slot_images[result].recorte, RecorteNowMs());
 			auto& inserted       = m_slot_images[result];
 			inserted.guest_alias = m_alias_insert;
 			m_alias_insert       = false;
@@ -4513,10 +4549,47 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, bool may_fai
 				inserted.MarkBufferModified();
 			}
 		}
+		// (vram-recorte) A trimmed image serves sampled views from its first level on: a view below it (the game lowered the
+		// T#'s BASE_LEVEL once its streamer copied that level in) or another use (a target, storage) takes it away, and the
+		// lookup runs again: a new image from the guest's bytes (trimmed at the view's level, or whole). Never a level it
+		// does not hold, never black: its upload is recorded before the draw that samples it.
+		if (auto& found = m_slot_images[result]; found.recorte != 0) [[unlikely]] {
+			const bool     texture = desc.type == BindingType::Texture;
+			const uint32_t base    = view_mip >= 0 ? static_cast<uint32_t>(view_mip) : desc.view_info.base_level;
+			if (VramRecorte::MustRebuild(found.recorte, texture, base) && recorte_pass >= 3) [[unlikely]] {
+				// (Never: each pass frees the one it found and makes an image this request fits. Kept, as an error.)
+				VramRecorte::Error("busqueda que no encuentra imagen entera tras 3 vueltas", found.info.data.address,
+				                   found.recorte, base);
+			} else if (VramRecorte::MustRebuild(found.recorte, texture, base)) {
+				if (CommandScheduler::ThreadRecorder() != nullptr) // (a speculation's recorder frees nothing: the GPU thread)
+					throw CommandScheduler::RecorderRefusal {"vram-recorte"};
+				const auto start   = std::chrono::steady_clock::now();
+				const auto address = found.info.data.address, size = found.info.data.size;
+				if (texture) {
+					m_recorte.stats.up++;
+					m_recorte.stats.w_up++;
+					m_recorte.NoteUp(address, size, base, RecorteNowMs());
+				} else {
+					m_recorte.stats.conflicts++;
+					m_recorte.stats.w_conflicts++;
+					m_recorte.NoConflict(address);
+				}
+				if (found.binding.is_bound || found.binding.is_target) found.binding.needs_rebind = true; // (as ExpandImage)
+				FreeImage(result, "vram-recorte");
+				if (texture) recorte_up_start = start; // (the new image's first refresh ends the timing: FindTexture)
+				continue;
+			}
+		}
 		if (m_guest_aliases != 0 && desc.type != BindingType::Texture) {
 			FreeGuestAliases(result);
 		}
 		auto& image = m_slot_images[result];
+		if (recorte_up_start != std::chrono::steady_clock::time_point {}) [[unlikely]] {
+			// (vram-recorte: made again for a lower level; FindTexture adds its first refresh to this)
+			image.recorte_rehecha = true;
+			image.recorte_up_ms =
+			    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - recorte_up_start).count();
+		}
 		if (desc.info.tile_mode == Prospero::TileMode::kDepth &&
 		    (desc.type == BindingType::Texture || desc.type == BindingType::Storage) &&
 		    (image.info.data.size != desc.info.data.size ||
@@ -4554,6 +4627,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, bool may_fai
 		}
 		image.frame_accessed_last = m_frame.load(std::memory_order_relaxed);
 		TouchImage(image);
+		break;
+		}
 	}
 	return result;
 }
@@ -4585,6 +4660,11 @@ bool TextureCache::IsSampledImageCurrent(ImageId id, const ImageDesc& desc, bool
 	    image->info.HasStencil() || !SameBacking(image->info, desc.info, true) ||
 	    !(image->info.resources == desc.info.resources)) {
 		return false;
+	}
+	// (vram-recorte: a view below a trimmed image's first level, or storage on one, is FindImage's: it makes it again)
+	if (VramRecorte::Enabled()) {
+		if (VramRecorte::MustRebuild(image->recorte, desc.type == BindingType::Texture, desc.view_info.base_level)) return false;
+		if (desc.type == BindingType::Texture) image->NoteViewBase(desc.view_info.base_level);
 	}
 	if (Spec::Current() == nullptr) image->frame_accessed_last = m_frame.load(std::memory_order_relaxed);
 	TouchImage(*image);
@@ -4687,6 +4767,11 @@ bool TextureCache::TryReuseSampledImage(ImageId id, const ImageDesc& desc, uint6
 	    !(image->info.resources == desc.info.resources)) {
 		return false;
 	}
+	// (vram-recorte: a view below a trimmed image's first level is FindImage's: it makes it again)
+	if (VramRecorte::Enabled()) {
+		if (VramRecorte::MustRebuild(image->recorte, true, desc.view_info.base_level)) return false;
+		image->NoteViewBase(desc.view_info.base_level);
+	}
 	// The caller recorded this owner after an ordinary lookup, without an intervening
 	// registration change. A new compatible alias also changes the epoch, so it cannot
 	// silently take precedence over the cached owner. Subresource/format remaps fall back.
@@ -4738,6 +4823,7 @@ ImageId TextureCache::FindImageAt(uint64_t address, uint32_t width, uint32_t hei
 		const auto* image = m_slot_images.try_get(id);
 		if (image == nullptr || image->info.data.address != address) continue;
 		if (count != nullptr) ++*count;
+		if (image->recorte != 0) continue; // (vram-recorte: a sampled texture, never frame generation's canvas)
 		if (image->backing.image == nullptr || image->backing.extent.width != width ||
 		    image->backing.extent.height != height ||
 		    (format != vk::Format::eUndefined && image->backing.format != format)) {
@@ -4833,12 +4919,27 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 	if (desc.type == BindingType::Storage) {
 		image.MarkGpuModified();
 	}
+	// (vram-recorte) Its views' lowest level in this window; a trimmed image found by a lookup always fits the view (it is
+	// made again first): a use below its first level or not sampled is an error, counted.
+	if (VramRecorte::Enabled()) {
+		if (desc.type == BindingType::Texture) image.NoteViewBase(desc.view_info.base_level);
+		if (VramRecorte::MustRebuild(image.recorte, desc.type == BindingType::Texture, desc.view_info.base_level))
+			VramRecorte::Error("FindTexture fuera del recorte", image.info.data.address, image.recorte, desc.view_info.base_level);
+	}
+	const auto recorte_start = image.recorte_rehecha ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 	if (!image.info.data.Empty()) {
 		PrepareDccClear(id, desc);
 		if (desc.type != BindingType::Texture || !RefreshTextureLevels(id, desc.view_info)) {
 			RefreshImage(id, true);
 		}
 		if (htile.slices != 0) ApplyHtileSampleClear(id, htile);
+	}
+	if (image.recorte_rehecha) [[unlikely]] { // (vram-recorte: made again for a lower level: the lookup's part and this)
+		image.recorte_rehecha = false;
+		const double ms = image.recorte_up_ms +
+		                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - recorte_start).count();
+		m_recorte.stats.max_up_ms   = std::max(m_recorte.stats.max_up_ms, ms);
+		m_recorte.stats.w_max_up_ms = std::max(m_recorte.stats.w_max_up_ms, ms);
 	}
 	switch (desc.type) {
 		case BindingType::Texture: break;
@@ -5064,6 +5165,8 @@ void TextureCache::CommitGpuWrite(Image& image, bool keep_partial) {
 	if (image.depth_id || image.backing.image == nullptr) {
 		EXIT("TextureCache: stencil association cannot own image contents\n");
 	}
+	if (image.recorte != 0) [[unlikely]] // (vram-recorte: never; FindImage takes a trimmed image away from any write)
+		VramRecorte::Error("escritura de la GPU en una imagen recortada", image.info.data.address, image.recorte, 0);
 	image.ClearBufferModified();
 	if (image.IsCpuDirty() && !(keep_partial && image.IsPartiallyCpuDirty())) {
 		FinishRefresh(image);
@@ -5110,6 +5213,15 @@ bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address
 		aspect   = candidate;
 	}
 	if (!selected) {
+		return false;
+	}
+	// (vram-recorte) A trimmed image is not cleared on the GPU: it goes (its bytes are the guest's), the fill writes memory.
+	if (m_slot_images[selected].recorte != 0) [[unlikely]] {
+		if (CommandScheduler::ThreadRecorder() != nullptr) throw CommandScheduler::RecorderRefusal {"vram-recorte"};
+		m_recorte.stats.conflicts++;
+		m_recorte.stats.w_conflicts++;
+		m_recorte.NoConflict(m_slot_images[selected].info.data.address);
+		FreeImage(selected, "vram-recorte-relleno");
 		return false;
 	}
 	auto&          image = m_slot_images[selected];
@@ -5545,6 +5657,7 @@ void TextureCache::OffloadScan(uint64_t tick) {
 		    !image.usage.texture || image.usage.storage || image.usage.render_target || image.usage.depth_target ||
 		    image.usage.video_out || !image.IsTracked() || !image.untracked_holes.empty())
 			return;
+		if (image.recorte != 0) return; // (vram-recorte: no download gives its guest bytes back: never offloaded)
 		const auto [begin, end] = pages_of(image);
 		if (end <= begin || end - begin < MinSize) return;
 		const auto first   = m_offload_clean.find(image.serial);
@@ -6770,6 +6883,7 @@ void TextureCache::RunGarbageCollector() {
 	TexPoolAutoPass(tick, collect_above); // (texpool-auto)
 	VramTotalLine(collect_above);
 	if (VramCache::Enabled()) VramCacheLine(tick); // (vram-cache: cada 10 s, solo mira)
+	if (VramRecorte::Enabled()) VramRecortePass(); // (vram-recorte: bajar recortes, repartido; linea cada 10 s)
 	// (vram-prop) Proporcional: mas exceso sobre el tope, antes salen las lejanas y mas por fotograma; las cercanas
 	// (ultimos VramProp::NearTicks) nunca, tampoco con `failing`. Mundo-retiro y linea [vram-prop] en VramPropPass.
 	const bool     prop      = VramProp::Enabled();
@@ -6959,6 +7073,15 @@ void TextureCache::VramCacheLine(uint64_t tick) {
 			f.min_base = std::min(f.min_base, view.info.base_level);
 			f.max_base = f.max_base == UINT32_MAX ? view.info.base_level : std::max(f.max_base, view.info.base_level);
 		}
+		// (vram-recorte: a trimmed image holds levels [recorte, levels): what is left over is above them)
+		if (const uint32_t t = image.recorte; t != 0 && t < f.levels) {
+			f.guest_size -= std::min(f.guest_size, image.recorte_bytes);
+			f.levels -= t;
+			for (uint32_t l = 0; l < f.levels; ++l) f.level_bytes[l] = info.mip_layout[l + t].size;
+			for (uint32_t l = f.levels; l < f.level_bytes.size(); ++l) f.level_bytes[l] = 0;
+			if (f.min_base != UINT32_MAX) f.min_base = f.min_base > t ? f.min_base - t : 0;
+			if (f.max_base != UINT32_MAX) f.max_base = f.max_base > t ? f.max_base - t : 0;
+		}
 		VramCache::Add(totals, f, tick);
 	});
 	char line[1024];
@@ -6966,6 +7089,116 @@ void TextureCache::VramCacheLine(uint64_t tick) {
 		std::printf("%s | recorrido %.2f ms\n", line,
 		            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
 	std::fflush(stdout);
+}
+
+// (vram-recorte, local/vram-recorte.h) El reloj de las reglas (ms desde el arranque; nunca 0).
+uint64_t TextureCache::RecorteNowMs() {
+	static const auto start = std::chrono::steady_clock::now();
+	return 1 + static_cast<uint64_t>(
+	               std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
+}
+
+// (vram-recorte) El nivel desde el que se crea la imagen de una vista de muestreo (0: entera). Solo una textura 2D de una
+// capa y varios niveles, de una muestra, sin profundidad, metadatos ni estencil, de la que la memoria del juego tiene todo
+// (sin bufer de la GPU encima, sin textura-final, sin offload), no un alias ni una direccion que otro uso pidio entera.
+uint32_t TextureCache::RecorteAlCrear(const ImageDesc& desc) {
+	const auto& info = desc.info;
+	if (desc.type != BindingType::Texture || m_alias_insert || desc.view_info.base_level == 0 || info.data.Empty() ||
+	    (info.type != Prospero::ImageType::kColor2D && info.type != Prospero::ImageType::kColor2DArray) ||
+	    info.resources.layers != 1 || info.resources.levels < 2 || info.resources.levels > info.mip_layout.size() ||
+	    info.resources.levels > VramRecorte::MaxLevels || info.IsVolume() || info.samples != 1 || info.IsDepth() ||
+	    info.HasMetadata() || info.HasStencil() || info.tile_mode == Prospero::TileMode::kDepth ||
+	    info.pixel_format == vk::Format::eUndefined ||
+	    (desc.view_info.type != vk::ImageViewType::e2D && desc.view_info.type != vk::ImageViewType::e2DArray))
+		return 0;
+	if (m_recorte.Refused(info.data.address) || TexturaFinal::Tiene(info.data.address, info.data.size) ||
+	    (TextureOffload::AnyEnabled() && TextureOffload::Overlaps(info.data.address, info.data.size)) ||
+	    m_buffer_cache.HasGpuDirtyBytes(info.data.address, info.data.size))
+		return 0;
+	std::array<uint64_t, VramRecorte::MaxLevels> offsets {}, sizes {};
+	for (uint32_t level = 0; level < info.resources.levels; ++level) {
+		offsets[level] = info.mip_layout[level].offset;
+		sizes[level]   = info.mip_layout[level].size;
+	}
+	const auto now = RecorteNowMs();
+	return VramRecorte::TrimForCreate(info.resources.levels, desc.view_info.base_level,
+	                                  m_recorte.Find(info.data.address, info.data.size), now, offsets.data(), sizes.data(),
+	                                  info.data.size);
+}
+
+// (vram-recorte) Cada 10 s: las imagenes de muestreo cuyas vistas no bajaron de un nivel m por encima de su recorte en las
+// dos ventanas de 10 s se apuntan para soltarse (se rehacen con recorte m en su proxima vista); se sueltan repartidas, como
+// mucho DownBytesPerFrame de niveles que volver a subir por fotograma. Y la linea [vram-recorte]. Bajo m_lock.
+void TextureCache::VramRecortePass() {
+	const uint64_t now   = RecorteNowMs();
+	const auto     start = std::chrono::steady_clock::now();
+	// Las apuntadas, poco a poco (cada una con su serial: si ya no es la misma imagen, nada).
+	uint64_t budget = 0;
+	while (m_recorte.pending_at < m_recorte.pending_n &&
+	       budget + m_recorte.pending_bytes[m_recorte.pending_at] <= VramRecorte::DownBytesPerFrame) {
+		const uint64_t again  = m_recorte.pending_bytes[m_recorte.pending_at];
+		const uint64_t packed = m_recorte.pending[m_recorte.pending_at++];
+		const ImageId  id {static_cast<uint32_t>(packed), static_cast<uint32_t>(packed >> 32u)};
+		auto*          image = m_slot_images.try_get(id);
+		if (image == nullptr || !image->registered || !GuestTexture(*image) || image->guest_alias || image->IsBufferModified() ||
+		    image->IsStencilModified() || image->binding.is_bound || image->binding.is_target || image->binding.needs_rebind ||
+		    TexturaFinal::Tiene(image->info.data.address, image->info.data.size) ||
+		    (TextureOffload::AnyEnabled() && TextureOffload::Overlaps(image->info.data.address, image->info.data.size)))
+			continue;
+		budget += again;
+		m_recorte.stats.down++;
+		m_recorte.stats.w_down++;
+		FreeImage(id, "vram-recorte-baja");
+	}
+	if (m_recorte.window_ms == 0) m_recorte.window_ms = now;
+	if (now - m_recorte.window_ms < VramRecorte::WindowMs) return;
+	m_recorte.window_ms = now;
+	// La ventana: las que bajan (de lo que quedara apuntado de la anterior, nada: se vuelve a mirar) y el cambio de ventana.
+	m_recorte.pending_n = m_recorte.pending_at = 0;
+	uint64_t live = 0, saved = 0, live_bytes = 0;
+	m_slot_images.ForEach([&](ImageId id, Image& image) {
+		const uint8_t cur  = image.recorte_min_cur.exchange(VramRecorte::NoView, std::memory_order_relaxed);
+		const uint8_t prev = image.recorte_min_prev.exchange(cur, std::memory_order_relaxed);
+		if (image.backing.image == nullptr || !image.registered) return;
+		if (image.recorte != 0) {
+			live++;
+			saved += image.recorte_bytes;
+			live_bytes += image.AccountedSize();
+		}
+		const auto& info = image.info;
+		if (m_recorte.pending_n >= m_recorte.pending.size() || !GuestTexture(image) || image.guest_alias ||
+		    image.IsBufferModified() || image.IsGpuModified() || info.resources.layers != 1 || info.resources.levels < 2 ||
+		    info.resources.levels > VramRecorte::MaxLevels || info.resources.levels > info.mip_layout.size() ||
+		    info.IsVolume() || (info.type != Prospero::ImageType::kColor2D && info.type != Prospero::ImageType::kColor2DArray) ||
+		    info.tile_mode == Prospero::TileMode::kDepth || m_recorte.Refused(info.data.address))
+			return;
+		std::array<uint64_t, VramRecorte::MaxLevels> offsets {}, sizes {};
+		for (uint32_t level = 0; level < info.resources.levels; ++level) {
+			offsets[level] = info.mip_layout[level].offset;
+			sizes[level]   = info.mip_layout[level].size;
+		}
+		// (Edad: la de su creacion recortada; una entera creada antes de encender esto cuenta desde su primer uso visto.)
+		if (image.recorte_ms == 0) image.recorte_ms = now;
+		const uint32_t to = VramRecorte::DownTo(image.recorte, cur, prev, now - image.recorte_ms, now,
+		                                        m_recorte.Find(info.data.address, info.data.size), info.resources.levels,
+		                                        offsets.data(), sizes.data(), info.data.size);
+		if (to == 0) return;
+		// (Su suelo: la vista que la rehaga empieza en `to` o mas arriba.)
+		m_recorte.NoteDown(info.data.address, info.data.size, to, now);
+		m_recorte.pending_bytes[m_recorte.pending_n] = static_cast<uint32_t>(
+		    info.data.size - VramRecorte::DroppedBytes(offsets.data(), sizes.data(), info.resources.levels, to, info.data.size));
+		m_recorte.pending[m_recorte.pending_n++] = (uint64_t {id.generation} << 32u) | id.index;
+	});
+	m_recorte.Prune(now);
+	char line[768];
+	m_recorte.stats.errors = VramRecorte::g_errors.load(std::memory_order_relaxed);
+	if (VramRecorte::Format(line, sizeof(line), m_recorte.stats, live, saved, live_bytes, m_recorte.pending_n) > 0) {
+		std::printf("%s | recorrido %.2f ms\n", line,
+		            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+		std::fflush(stdout);
+	}
+	m_recorte.stats.w_up = m_recorte.stats.w_down = m_recorte.stats.w_created = m_recorte.stats.w_conflicts = 0;
+	m_recorte.stats.w_max_up_ms = 0;
 }
 
 // (vram-total) Las imagenes lejanas (las mismas reglas que el colector: registradas, sin estencil asociado, no solo de la
@@ -7291,6 +7524,10 @@ bool TextureCache::TexturaFinalMarcar(const TexturaFinal::Candidato& candidato, 
 	const auto& info = image->info;
 	if (!GuestTexture(*image) || image->guest_alias || image->usage.storage || image->binding.is_target) {
 		*motivo = "no-muestreo";
+		return false;
+	}
+	if (image->recorte != 0) { // (vram-recorte: made again from the guest's bytes when the game lowers its level)
+		*motivo = "recortada";
 		return false;
 	}
 	if (info.resources.layers != 1 || info.resources.levels < 2 || info.IsVolume() || info.data.address % 256 != 0) {

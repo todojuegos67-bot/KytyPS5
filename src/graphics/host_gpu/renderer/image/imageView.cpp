@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/image/image.h"
+#include "local/vram-recorte.h"
 
 namespace Libs::Graphics {
 
@@ -322,16 +323,30 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info, bool find_only) {
 		normalized.aspect = vk::ImageAspectFlagBits::eStencil;
 	}
 	normalized.usage = is_storage ? vk::ImageUsageFlagBits::eStorage : vk::ImageUsageFlags {};
+	// (vram-recorte) A trimmed image's views name guest levels (its cache key, as before) and start at the Vulkan level
+	// `base_level - recorte`. A view below its first level never comes (the texture cache makes it again first): an
+	// existing one is not found, and one made starts at its first level (counted as an error, never an exit).
+	uint32_t vk_base = normalized.base_level;
+	if (recorte != 0) [[unlikely]] {
+		if (normalized.base_level < recorte) {
+			if (find_only) return nullptr;
+			VramRecorte::Error("vista por debajo del recorte", info.data.address, recorte, normalized.base_level);
+			const uint32_t end     = normalized.base_level + normalized.level_count;
+			normalized.base_level  = recorte;
+			normalized.level_count = end > recorte ? end - recorte : 1;
+		}
+		vk_base = normalized.base_level - recorte;
+	}
 	const bool format_compatible = normalized.format != vk::Format::eUndefined &&
 	                               ImageViewOps::FormatsCompatible(image.format, normalized.format);
 	const bool slice_view =
 	    image.image_type == vk::ImageType::e3D && (normalized.type == vk::ImageViewType::e2D ||
 	                                               normalized.type == vk::ImageViewType::e2DArray);
 	const bool levels_valid = normalized.level_count != 0 &&
-	                          normalized.base_level < image.mip_levels &&
-	                          normalized.level_count <= image.mip_levels - normalized.base_level;
+	                          vk_base < image.mip_levels &&
+	                          normalized.level_count <= image.mip_levels - vk_base;
 	const auto view_layers  = slice_view && levels_valid
-	                              ? std::max(image.extent.depth >> normalized.base_level, 1u)
+	                              ? std::max(image.extent.depth >> vk_base, 1u)
 	                              : image.layers;
 	const bool ranges_valid = levels_valid && normalized.layer_count != 0 &&
 	                          normalized.base_layer < view_layers &&
@@ -370,7 +385,7 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info, bool find_only) {
 	create.format                          = normalized.format;
 	create.components                      = normalized.mapping;
 	create.subresourceRange.aspectMask     = normalized.aspect;
-	create.subresourceRange.baseMipLevel   = normalized.base_level;
+	create.subresourceRange.baseMipLevel   = vk_base;
 	create.subresourceRange.levelCount     = normalized.level_count;
 	create.subresourceRange.baseArrayLayer = normalized.base_layer;
 	create.subresourceRange.layerCount     = normalized.layer_count;

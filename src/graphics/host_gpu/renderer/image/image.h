@@ -120,7 +120,9 @@ public:
 	// without one (CreateFailed) instead of ending the emulator: a sampled texture's lookup binds a null image instead.
 	// One that must exist is tried past those limits, and left without one only when its memory could not be had
 	// (TextureCache::InsertImage makes room and tries again).
-	Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& info, bool may_fail = false);
+	// `trim` (vram-recorte, local/vram-recorte.h): the Vulkan image holds levels [trim, levels) only (0: all of them).
+	Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& info, bool may_fail = false,
+	      uint32_t trim = 0);
 	~Image();
 	KYTY_CLASS_NO_COPY(Image);
 
@@ -405,7 +407,8 @@ public:
 	}
 	[[nodiscard]] bool IsTracked() const noexcept { return track_addr != 0 && track_addr_end != 0; }
 	[[nodiscard]] uint64_t AccountedSize() const noexcept {
-		return backing.image == nullptr ? 0 : (info.data.size + 1023) & ~uint64_t {1023};
+		// (vram-recorte: without the levels it does not hold; fixed for the image's life, as its registration counts it)
+		return backing.image == nullptr ? 0 : (info.data.size - recorte_bytes + 1023) & ~uint64_t {1023};
 	}
 	[[nodiscard]] uint64_t HashGuestEdges() const;
 
@@ -513,6 +516,20 @@ public:
 	// latest resolution epoch of a registration or unregistration over its bytes (its own too), kept while KYTY_SPECULATE
 	// is 4 (TextureCache::StampRegistrationPages).
 	mutable std::atomic<uint64_t> overlap_epoch {0};
+	// (vram-recorte, local/vram-recorte.h; last: no field above moves) The guest level the Vulkan image's level 0 is (0: the
+	// whole chain) and the guest bytes of the levels below it (not in video memory), fixed at its making. The lowest
+	// BASE_LEVEL its views asked for in this window of 10 s and the one before (0xff: none), its making (ms), and whether
+	// it was made again for a lower level (its first refresh is timed).
+	uint32_t                      recorte       = 0;
+	uint64_t                      recorte_bytes = 0;
+	std::atomic<uint8_t>          recorte_min_cur {0xff}, recorte_min_prev {0xff};
+	uint64_t                      recorte_ms     = 0;
+	bool                          recorte_rehecha = false;
+	double                        recorte_up_ms   = 0; // (its lookup's part: the old one freed, this one made)
+	void NoteViewBase(uint32_t base) noexcept {
+		const auto b = static_cast<uint8_t>(base < 0xfe ? base : 0xfe);
+		if (b < recorte_min_cur.load(std::memory_order_relaxed)) recorte_min_cur.store(b, std::memory_order_relaxed);
+	}
 };
 
 namespace ImageOps {

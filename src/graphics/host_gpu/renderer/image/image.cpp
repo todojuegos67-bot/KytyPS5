@@ -9,6 +9,7 @@
 #include "kernel/memory.h"
 #include "live-counters.h"
 #include "live-trace.h"
+#include "local/vram-recorte.h"
 #include "speculation-state.h"
 
 #include <vulkan/vulkan_format_traits.hpp>
@@ -286,8 +287,9 @@ const Image::Barriers& Image::GetBarriers(vk::ImageLayout                      d
 		if (static_cast<bool>(destination_access & (Access::eTransferWrite | Access::eHostWrite | Access::eMemoryWrite)))
 			entry->writes |= Spec::ImageUse::WriteOther;
 	}
+	// (vram-recorte: a trimmed image's whole is its levels [recorte, levels); with recorte 0, as before.)
 	const bool partial =
-	    range && (range->base_level != 0 || range->level_count != info.resources.levels ||
+	    range && (range->base_level != recorte || range->level_count != info.resources.levels - recorte ||
 	              range->base_layer != 0 || range->layer_count != info.resources.layers);
 
 	// Reused per thread (each caller records the barriers before the next transition): a vector
@@ -396,6 +398,12 @@ const Image::Barriers& Image::GetBarriers(vk::ImageLayout                      d
 				const bool repeated_write =
 				    static_cast<bool>(subresource_state.access_mask & write_access) &&
 				    !(guest && subresource_state.guest && !read_after_write);
+				// (vram-recorte: a level the Vulkan image does not hold has no barrier; its state follows, unused.)
+				uint32_t vk_level = level;
+				if (recorte != 0 && !VramRecorte::VkLevel(level, recorte, backing.mip_levels, vk_level)) [[unlikely]] {
+					subresource_state = {destination_stage, destination_access, destination_layout, guest};
+					continue;
+				}
 				if (subresource_state.layout != destination_layout ||
 				    subresource_state.access_mask != destination_access || repeated_write) {
 					vk::ImageMemoryBarrier2 barrier {};
@@ -409,7 +417,7 @@ const Image::Barriers& Image::GetBarriers(vk::ImageLayout                      d
 					barrier.dstQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
 					barrier.image                           = backing.image;
 					barrier.subresourceRange.aspectMask     = FullAspectMask(backing.format);
-					barrier.subresourceRange.baseMipLevel   = level;
+					barrier.subresourceRange.baseMipLevel   = vk_level;
 					barrier.subresourceRange.levelCount     = 1;
 					barrier.subresourceRange.baseArrayLayer = layer;
 					barrier.subresourceRange.layerCount     = 1;
@@ -467,6 +475,8 @@ void Image::RestoreState(const VulkanImageState& state, const std::vector<Vulkan
 	const auto add = [&](const VulkanImageState& from, const VulkanImageState& to, uint32_t level, uint32_t levels,
 	                     uint32_t layer, uint32_t layers) {
 		if (from.layout == to.layout && from.access_mask == to.access_mask && from.pl_stage == to.pl_stage) return;
+		// (vram-recorte: one subresource's level as the Vulkan image's, none for a level it does not hold)
+		if (recorte != 0 && levels == 1 && !VramRecorte::VkLevel(level, recorte, backing.mip_levels, level)) return;
 		vk::ImageMemoryBarrier2 barrier {};
 		barrier.srcStageMask        = from.pl_stage;
 		barrier.srcAccessMask       = from.access_mask;
@@ -658,6 +668,14 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
 void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer, uint64_t offset,
                    uint64_t size) {
 	EXIT_IF(copies.empty() || buffer == nullptr || size == 0);
+	// (vram-recorte) The copies of levels the Vulkan image holds, at its levels; none: nothing to upload.
+	thread_local std::vector<vk::BufferImageCopy> trimmed;
+	if (recorte != 0) [[unlikely]] {
+		trimmed.resize(copies.size());
+		trimmed.resize(VramRecorte::MapCopies(copies.data(), copies.size(), recorte, backing.mip_levels, trimmed.data()));
+		if (trimmed.empty()) return;
+		copies = trimmed;
+	}
 	m_scheduler.EndRendering();
 	vk::BufferMemoryBarrier2 buffer_barrier {};
 	buffer_barrier.srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands;
@@ -697,6 +715,16 @@ void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffe
 void Image::Download(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer,
                      uint64_t offset, uint64_t size) {
 	EXIT_IF(copies.empty() || buffer == nullptr || size == 0);
+	// (vram-recorte) A trimmed image is never downloaded (the texture cache keeps it out: its guest memory holds it); were
+	// one, the levels it holds at its levels, the others left as the buffer has them.
+	thread_local std::vector<vk::BufferImageCopy> trimmed;
+	if (recorte != 0) [[unlikely]] {
+		VramRecorte::Error("descarga de una imagen recortada", info.data.address, recorte, 0);
+		trimmed.resize(copies.size());
+		trimmed.resize(VramRecorte::MapCopies(copies.data(), copies.size(), recorte, backing.mip_levels, trimmed.data()));
+		if (trimmed.empty()) return;
+		copies = trimmed;
+	}
 	m_scheduler.EndRendering();
 	vk::BufferMemoryBarrier2 buffer_barrier {};
 	buffer_barrier.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands;
@@ -755,6 +783,9 @@ std::pair<uint32_t, uint32_t> Image::SanitizeCopyLayers(const Image& source,
 }
 
 void Image::CopyImage(Image& source) {
+	if ((recorte | source.recorte) != 0) [[unlikely]] // (vram-recorte: never; the texture cache keeps trimmed images out)
+		VramRecorte::Error("copia de imagen", recorte != 0 ? info.data.address : source.info.data.address,
+		                   recorte != 0 ? recorte : source.recorte, 0);
 	EXIT_IF(source.backing.samples != backing.samples);
 	m_scheduler.EndRendering();
 	const uint32_t levels     = std::min(source.backing.mip_levels, backing.mip_levels);
@@ -808,6 +839,9 @@ void Image::CopyImage(Image& source) {
 
 void Image::Resolve(Image& source, const ImageSubresourceRange& source_range,
                     const ImageSubresourceRange& destination_range) {
+	if ((recorte | source.recorte) != 0) [[unlikely]] // (vram-recorte: never; the texture cache keeps trimmed images out)
+		VramRecorte::Error("resolve", recorte != 0 ? info.data.address : source.info.data.address,
+		                   recorte != 0 ? recorte : source.recorte, 0);
 	EXIT_IF(backing.samples != 1 || source.backing.image_type != vk::ImageType::e2D ||
 	        backing.image_type != vk::ImageType::e2D || source_range.level_count != 1 ||
 	        destination_range.level_count != 1 ||
@@ -873,6 +907,9 @@ uint32_t Image::CopyRows(uint64_t row_size, uint32_t rows, uint64_t capacity) no
 }
 
 void Image::CopyImageWithBuffer(Image& source, Buffer& buffer) {
+	if ((recorte | source.recorte) != 0) [[unlikely]] // (vram-recorte: never; the texture cache keeps trimmed images out)
+		VramRecorte::Error("copia de imagen por bufer", recorte != 0 ? info.data.address : source.info.data.address,
+		                   recorte != 0 ? recorte : source.recorte, 0);
 	EXIT_IF(buffer.Handle() == nullptr || source.backing.samples != 1 || backing.samples != 1);
 	m_scheduler.EndRendering();
 	const uint32_t levels = std::min(source.backing.mip_levels, backing.mip_levels);
@@ -964,6 +1001,9 @@ void Image::CopyImageWithBuffer(Image& source, Buffer& buffer) {
 }
 
 void Image::CopyMip(Image& source, uint32_t mip, uint32_t layer) {
+	if ((recorte | source.recorte) != 0) [[unlikely]] // (vram-recorte: never; the texture cache keeps trimmed images out)
+		VramRecorte::Error("copia de un mip", recorte != 0 ? info.data.address : source.info.data.address,
+		                   recorte != 0 ? recorte : source.recorte, 0);
 	EXIT_IF(source.backing.samples != backing.samples || mip >= backing.mip_levels ||
 	        layer >= backing.layers);
 	m_scheduler.EndRendering();
@@ -1089,7 +1129,8 @@ Prospero::BufferFormat RenderTargetTransferFormat(uint32_t bytes_per_element) {
 
 } // namespace ImageOps
 
-Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& image_info, bool may_fail)
+Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& image_info, bool may_fail,
+             uint32_t trim)
     : serial(g_image_serial_next.fetch_add(1, std::memory_order_relaxed)), info(image_info),
       m_graphics(graphics), m_scheduler(scheduler) {
 	KYTY_PROFILER_FUNCTION();
@@ -1099,12 +1140,28 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 	if (info.pixel_format == vk::Format::eUndefined) {
 		return;
 	}
+	// (vram-recorte) Only levels [trim, levels): a one-layer, single-sample 2D texture (the cache decides which).
+	if (trim != 0 && trim < info.resources.levels && info.resources.levels <= info.mip_layout.size() &&
+	    info.resources.levels <= VramRecorte::MaxLevels && !info.IsVolume() && info.resources.layers == 1 &&
+	    info.samples == 1 && !info.IsDepth() && !info.HasMetadata() && !info.HasStencil()) {
+		std::array<uint64_t, VramRecorte::MaxLevels> offsets {}, sizes {};
+		for (uint32_t level = 0; level < info.resources.levels; ++level) {
+			offsets[level] = info.mip_layout[level].offset;
+			sizes[level]   = info.mip_layout[level].size;
+		}
+		recorte_bytes = VramRecorte::DroppedBytes(offsets.data(), sizes.data(), info.resources.levels, trim, info.data.size);
+		recorte       = recorte_bytes != 0 ? trim : 0;
+	}
 
 	vk::ImageCreateInfo create {};
 	create.flags         = ImageCreateFlags(graphics, info);
 	create.imageType     = HostImageType(info.type);
 	create.extent        = info.extent;
 	create.mipLevels     = info.resources.levels;
+	if (recorte != 0) {
+		create.extent    = vk::Extent3D {std::max(info.extent.width >> recorte, 1u), std::max(info.extent.height >> recorte, 1u), 1u};
+		create.mipLevels = info.resources.levels - recorte;
+	}
 	create.arrayLayers   = info.IsVolume() ? 1u : info.resources.layers;
 	create.format        = info.pixel_format;
 	create.tiling        = vk::ImageTiling::eOptimal;

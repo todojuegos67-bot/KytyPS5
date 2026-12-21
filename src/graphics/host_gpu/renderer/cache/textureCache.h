@@ -5,6 +5,7 @@
 #include "local/vram-prop.h" // (vram-prop)
 #include "local/vram-vaiven.h" // (vram-vaiven)
 #include "local/vram-cache.h" // (vram-cache)
+#include "local/vram-recorte.h" // (vram-recorte)
 #include <chrono>
 #include "common/common.h"
 #include "common/lruCache.h"
@@ -484,7 +485,15 @@ private:
 	// Resolution epoch of the last (un)registration per image page.
 	using ImageEpochTable = MultiLevelPageTable<uint64_t, 20, 40, 10>;
 
-	[[nodiscard]] ImageId     InsertImage(const ImageInfo& info, bool may_fail = false);
+	// (`trim`: vram-recorte, the Vulkan image without the levels below it: local/vram-recorte.h)
+	[[nodiscard]] ImageId     InsertImage(const ImageInfo& info, bool may_fail = false, uint32_t trim = 0);
+	// (vram-recorte, caller holds m_lock) The level a sampled view's new image starts at (0: the whole chain).
+	[[nodiscard]] uint32_t    RecorteAlCrear(const ImageDesc& desc);
+	// (vram-recorte) Every 10 s: the images whose views stayed above their first level go, to be made again without those
+	// levels (spread over the frames), and the [vram-recorte] line. Caller holds m_lock.
+	void                      VramRecortePass();
+	[[nodiscard]] static uint64_t RecorteNowMs();
+	VramRecorte::State        m_recorte;
 	// Room for an image that must exist, which the GPU could not make (InsertImage): the images freed. Caller holds m_lock.
 	size_t                    ReclaimImageMemory(uint64_t bytes, bool all);
 	// Images the GPU could not make (InsertImage's `may_fail`): their memory is not asked for again for FailedRetryTicks
