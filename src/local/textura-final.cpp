@@ -58,10 +58,20 @@ std::atomic<bool>     g_parado {false};
 Modo GetModo() {
 	static const Modo modo = [] {
 		const char* valor = std::getenv("KYTY_TEXTURA_FINAL");
-		if (valor == nullptr || *valor == '\0') return Modo::Apagado;
-		if (valor[0] == '1') return Modo::Descartar;
-		if (valor[0] == '2') return Modo::Comprobar;
-		return Modo::Apagado;
+		Modo        m     = Modo::Apagado;
+		if (valor != nullptr && valor[0] == '1') m = Modo::Descartar;
+		if (valor != nullptr && valor[0] == '2') m = Modo::Comprobar;
+#if !defined(KYTY_TEXTURA_FINAL_SIM)
+		// (21/12) Una linea al leer el interruptor, encendido o no: el log dice si la prueba lo tuvo puesto (antes solo
+		// salia la linea de cada 30 s, y solo encendido: sin ella no se distinguia "apagado" de "sin datos").
+		std::printf("[textura-final] %s (KYTY_TEXTURA_FINAL=%s)\n",
+		            m == Modo::Descartar   ? "ENCENDIDO modo 1: la RAM de las partes del streaming ya subidas vuelve a Windows; linea cada 30 s"
+		            : m == Modo::Comprobar ? "modo 2 (comprobar): se cuenta lo que se devolveria, sin descartar; linea cada 30 s"
+		                                   : "apagado (KYTY_TEXTURA_FINAL=1 lo enciende)",
+		            valor != nullptr ? valor : "sin poner");
+		std::fflush(stdout);
+#endif
+		return m;
 	}();
 	return modo;
 }
