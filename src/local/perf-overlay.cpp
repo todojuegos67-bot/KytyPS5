@@ -369,6 +369,8 @@ void Run(std::array<uint8_t, 16> uuid, std::string gpu_name) {
 		if (GlobalMemoryStatusEx(&status) != 0) {
 			machine.ram_total = status.ullTotalPhys;
 			machine.ram_used  = status.ullTotalPhys - status.ullAvailPhys;
+			if (const uint64_t sim = LocalPlatform::SimRamVisible(); sim != 0) // (12-21) RAM simulada: la de ese PC
+				machine.ram_total = sim, machine.ram_used = LocalPlatform::SimRamUsed();
 		}
 		machine.process_memory = LocalPlatform::ProcessMemory().working_set;
 		last_ns  = ns;

@@ -2681,6 +2681,13 @@ uint64_t SimRamCap() {
 	return hard != 0 ? std::max<uint64_t>(base, hard + (uint64_t {256} << 20u)) : base;
 }
 uint64_t SimRamVisible() { return g_sim_total.load(std::memory_order_relaxed); }
+uint64_t SimRamUsed() {
+	MEMORYSTATUSEX status {};
+	status.dwLength = sizeof(status);
+	if (SimRamVisible() == 0 || GlobalMemoryStatusEx(&status) == 0) return 0;
+	return RamMargen::UsoSimulado(status.ullTotalPhys, status.ullAvailPhys, RamBallastBytes(), ProcessMemory().working_set,
+	                              RamMargen::Encendido(RamMargen::Lastre) ? RamMargen::OtrosTipicos() : 0);
+}
 
 static BOOL SimApplyLocked(uint64_t game_min, uint64_t game_max, DWORD min_flag) {
 	const uint64_t ballast = g_ram_ballast_bytes.load(std::memory_order_relaxed);
@@ -3215,6 +3222,7 @@ uint64_t RamBallastCeded() { return 0; }
 bool     IsRamBallast(uint64_t) { return false; }
 uint64_t SimRamCap() { return 0; }
 uint64_t SimRamVisible() { return 0; }
+uint64_t SimRamUsed() { return 0; }
 bool     SetWorkingSetLimits(uint64_t, uint64_t, uint32_t) { return false; }
 void     HoldRamBallast() {}
 void     StartCpuVieja() {}

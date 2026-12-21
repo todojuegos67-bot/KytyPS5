@@ -372,6 +372,23 @@ int main() {
 		Espera("otros: 1 M de PCs al azar, al juego le queda visible - tipicos", mal == 0);
 		Espera("error a proposito cazado: no descontar lo propio", mal_sin_propio != 0);
 	}
+	// 3c) El uso del PC simulado: propio + min(otros, tipicos), haya lo que haya abierto y sea cual sea el lastre.
+	{
+		std::mt19937_64 rng(11);
+		uint64_t        mal = 0, mal_antes = 0;
+		for (uint32_t i = 0; i < 2000000; i++) {
+			const uint64_t total = (32768 + rng() % 65536) * MiB, otros = (rng() % 24000) * MiB, propio = (rng() % 15000) * MiB;
+			const uint64_t lastre = (rng() % 60000) * MiB, tipicos = (2048 + rng() % 4096) * MiB;
+			if (otros + propio + lastre >= total) continue;
+			const uint64_t libre = total - otros - propio - lastre;
+			if (UsoSimulado(total, libre, lastre, propio, tipicos) != propio + std::min(otros, tipicos)) mal++;
+			if (UsoSimulado(total, libre, lastre, propio, 0) != propio + std::min(otros, tipicos)) mal_antes++; // (como antes)
+		}
+		Espera("uso simulado: 2 M de PCs al azar, propio + min(otros, tipicos)", mal == 0);
+		Espera("error a proposito cazado: la cuenta de antes", mal_antes != 0);
+		const uint64_t log = UsoSimulado(65186 * MiB, 7680 * MiB, 33024 * MiB, 13312 * MiB, 4096 * MiB);
+		Espera("uso simulado: el log 212316 da 17408 MiB (13 GB del juego + 4)", log == 17408 * MiB);
+	}
 	// 4) El desglose: 200000 juegos al azar.
 	{
 		const auto f = SimulaDesglose([](uint64_t i, uint64_t t, auto&& fn) { RamDesglose::Muestras(i, t, fn); }, 3, 200000);

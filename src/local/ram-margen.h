@@ -83,6 +83,13 @@ inline uint64_t ExcesoDeOtros(uint64_t total, uint64_t disponible, uint64_t prop
 	const uint64_t otros  = en_uso - std::min(en_uso, propio);
 	return otros > otros_tipicos ? otros - otros_tipicos : 0;
 }
+// (metricas, 12-21) La RAM en uso del PC simulado: la de este PC sin el lastre, y los demas programas contados como mucho
+// por lo que ocuparian alli (otros_tipicos): el exceso se le quito al lastre, no es RAM de ese PC. Contarlo dejaba el panel
+// clavado en 16.0 / 16 GB (log 20261221-212316-986: 65186 - 33024 - 7,5 GB libres = 24 GB "en uso").
+inline uint64_t UsoSimulado(uint64_t total, uint64_t disponible, uint64_t lastre, uint64_t propio, uint64_t otros_tipicos) {
+	const uint64_t en_uso = total - std::min(total, disponible + lastre);
+	return en_uso - std::min(en_uso, ExcesoDeOtros(total, disponible + lastre, propio, otros_tipicos));
+}
 inline uint64_t OtrosTipicos() {
 	static const uint64_t bytes = [] {
 		const char* v = std::getenv("KYTY_SIMULATE_OTROS_MB");

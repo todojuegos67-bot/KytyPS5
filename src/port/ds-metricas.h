@@ -136,6 +136,12 @@ inline void SampleMemory() {
 	            static_cast<double>(NativeMemory::CommittedBytes()) / Gb,
 	            NativeMemory::Store().load(std::memory_order_relaxed) != nullptr ? " (mem-nativa)" : " (toda, sin mem-nativa)",
 	            static_cast<unsigned long long>(reads), reads > 0 ? " (archivos proyectados; la paginacion real es la linea [ram-pagefile])" : "");
+	// (12-21) Lo que de verdad le quedaria al PC simulado: "disponible" es de este PC y cambia con sus otros programas.
+	if (const uint64_t sim = LocalPlatform::SimRamVisible(); sim != 0) {
+		const double en_uso = static_cast<double>(LocalPlatform::SimRamUsed()) / Gb, visible = static_cast<double>(sim) / Gb;
+		std::printf("[ram-sim] en el PC simulado: en uso %.1f GB de %.1f GB (%s %.1f GB)\n", en_uso, visible,
+		            en_uso <= visible ? "libres" : "FALTAN", en_uso <= visible ? visible - en_uso : en_uso - visible);
+	}
 	// (compromiso, 12-21) KYTY_COMMIT_PEREZOSO: lo que la memoria de GPU nunca tocada no compromete (local/native-memory.h).
 	static unsigned compromiso_n = 0;
 	if (auto* lazy = NativeMemory::Lazy(); lazy != nullptr && compromiso_n++ % 3 == 0) { // (cada 30 s)

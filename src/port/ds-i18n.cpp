@@ -1421,6 +1421,7 @@ const Row kRows[] = {
 	{{"CPU", "CPU", "CPU", "CPU", "CPU", "CPU"}},
 	{{"VRAM", "VRAM", "VRAM", "VRAM", "VRAM", "VRAM"}},
 	{{"RAM", "RAM", "RAM", "RAM", "RAM", "RAM"}},
+	{{"RAM juego", "Game RAM", "RAM do jogo", "RAM du jeu", "RAM gioco", "Spiel-RAM"}},
 	{{"Commit", "Commit", "Commit", "Commit", "Commit", "Commit"}},
 	{{"FG", "FG", "FG", "FG", "FG", "FG"}},
 	{{"GPU reloj", "GPU clock", "Clock da GPU", "Fréquence GPU", "Clock GPU", "GPU-Takt"}},

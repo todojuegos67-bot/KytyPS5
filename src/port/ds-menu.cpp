@@ -9005,12 +9005,18 @@ void Sample(LogState& L,
 			// (sim-ram6) RAM simulada (sim_ram 8/16): that PC's total, and in use this PC's real use less the ballast
 			// (Windows, every program and the game: the ballast keeps the rest of this PC's RAM out). Before: the game + 3 GB.
 			const double sim_gb  = g_rt.launched.sim_ram == "8" ? 8.0 : g_rt.launched.sim_ram == "16" ? 16.0 : g_rt.launched.simulate_ram16 ? 16.0 : 0.0;
-			const uint64_t in_use = ms.ullTotalPhys - std::min<uint64_t>(ms.ullTotalPhys, ms.ullAvailPhys + LocalPlatform::RamBallastBytes());
+			// (12-21) Sin lo que los demas programas de este PC ocupan de mas que en el simulado (SimRamUsed): el lastre baja por
+			// ese exceso y contarlo dejaba la fila clavada en 16.0 / 16 GB.
+			const uint64_t sim_use = LocalPlatform::SimRamUsed();
+			const uint64_t in_use = sim_use != 0 ? sim_use : ms.ullTotalPhys - std::min<uint64_t>(ms.ullTotalPhys, ms.ullAvailPhys + LocalPlatform::RamBallastBytes());
 			// (ramsim) Con el lastre real (local-platform.cpp HoldRamBallast) esto es la RAM de verdad usada por Windows,
 			// los programas y el juego frente a la simulada, como en el port viejo (fuera el "emulador + 3 GB" de 6f1a81544).
 			const double used  = sim_gb > 0 ? std::min(static_cast<double>(in_use) / gb, sim_gb) : static_cast<double>(ms.ullTotalPhys - ms.ullAvailPhys) / gb;
 			const double total = sim_gb > 0 ? sim_gb : static_cast<double>(ms.ullTotalPhys) / gb;
 			rows.push_back({"RAM", Fmt("%.1f / %.0f GB", used, total), UseColor(used, total)});
+			// (12-21) Lo del juego solo (working set sin el lastre), aparte de Windows y los demas programas.
+			if (const uint64_t own = LocalPlatform::ProcessMemory().working_set; own != 0)
+				rows.push_back({"RAM juego", Fmt("%.1f GB", static_cast<double>(own) / gb), kOrange});
 			const double climit = static_cast<double>(ms.ullTotalPageFile) / gb,
 			             cused  = std::max(0.0, climit - static_cast<double>(ms.ullAvailPageFile) / gb -
 			                                       static_cast<double>(LocalPlatform::RamBallastBytes()) / gb); // (sim-ram3)
