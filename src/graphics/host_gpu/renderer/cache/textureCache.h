@@ -4,6 +4,7 @@
 #include "common/abi.h"
 #include "local/vram-prop.h" // (vram-prop)
 #include "local/vram-vaiven.h" // (vram-vaiven)
+#include "local/vram-cache.h" // (vram-cache)
 #include <chrono>
 #include "common/common.h"
 #include "common/lruCache.h"
@@ -400,6 +401,7 @@ public:
 	// (vram-prop) Mundo-retiro y linea [vram-prop] (KYTY_VRAM_PROPORCIONAL; local/vram-prop.h).
 	void VramPropPass(uint64_t tick, uint64_t above);
 	void VramTotalLine(uint64_t above); // (vram-total) linea [vram-total] (KYTY_VRAM_TOTAL_MIB; local/vram-total.h)
+	void VramCacheLine(uint64_t tick);  // (vram-cache) linea [vram-cache] cada 10 s (local/vram-cache.h)
 	void ScanFarBlocks(uint64_t tick, uint64_t use_below); // (vram-total) lejanas por bloque de VMA
 	void CompactTexturePool(uint64_t tick); // (vram-total) vacia bloques medio vacios del pool de texturas comprimidas
 	void TexPoolAutoPass(uint64_t tick, uint64_t above); // (texpool-auto) el pool de streaming del juego en marcha
@@ -786,6 +788,8 @@ private:
 	uint64_t             m_vram_tex_near_bytes   = 0, m_vram_tex_far_bytes = 0;
 	double               m_vram_block_scan_ms    = 0;
 	VramVaiven::State    m_vaiven;                       // (vram-vaiven) expulsadas, recargadas y plazos
+	std::chrono::steady_clock::time_point m_vcache_logged {};  // (vram-cache) linea cada 10 s
+	std::array<uint64_t, VramCache::FreedCount> m_vcache_freed {};   // (vram-cache) soltado por mecanismo (VramCache::Freed)
 	int                  m_texpool_state = 0; // (texpool-auto) 0 sin mirar, 1 activo, 2 apagado
 	uint64_t             m_texpool_tick = 0, m_texpool_up_tick = 0;
 	int64_t              m_texpool_floor = 0, m_texpool_top = 0, m_texpool_value = 0, m_texpool_used = 0, m_texpool_room = 0;

@@ -6574,6 +6574,7 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 		}
 		++slow_deleted;
 		slow_bytes += owner->info.data.size;
+		m_vcache_freed[VramCache::FreedUnmap] += owner->AccountedSize(); // (vram-cache)
 		if (owner->info.data.size > slow_largest) {
 			slow_largest         = owner->info.data.size;
 			slow_largest_address = owner->info.data.address;
@@ -6642,6 +6643,7 @@ void TextureCache::RetireStaleImages(uint64_t tick) {
 	});
 	for (const auto id: kept) TouchImage(m_slot_images[id]);
 	for (const auto id: stale) {
+		m_vcache_freed[VramCache::FreedStale] += m_slot_images[id].AccountedSize(); // (vram-cache)
 		DeleteImage(id);
 		LiveCounters::Add(LiveCounters::GcImageDeletes);
 	}
@@ -6759,6 +6761,7 @@ void TextureCache::RunGarbageCollector() {
 		const uint64_t freed = m_graphics.TrimIdleImagePool(want, 2000, 16);
 		if (freed != 0) {
 			m_vram_total_pool_freed += freed;
+			m_vcache_freed[VramCache::FreedPool] += freed; // (vram-cache)
 			m_total_used_memory -= std::min(m_total_used_memory, freed);
 		}
 	}
@@ -6766,6 +6769,7 @@ void TextureCache::RunGarbageCollector() {
 	if (m_total_used_memory >= collect_above && m_graphics.GetTotalCapLimit() != 0) CompactTexturePool(tick);
 	TexPoolAutoPass(tick, collect_above); // (texpool-auto)
 	VramTotalLine(collect_above);
+	if (VramCache::Enabled()) VramCacheLine(tick); // (vram-cache: cada 10 s, solo mira)
 	// (vram-prop) Proporcional: mas exceso sobre el tope, antes salen las lejanas y mas por fotograma; las cercanas
 	// (ultimos VramProp::NearTicks) nunca, tampoco con `failing`. Mundo-retiro y linea [vram-prop] en VramPropPass.
 	const bool     prop      = VramProp::Enabled();
@@ -6860,6 +6864,7 @@ void TextureCache::RunGarbageCollector() {
 		if (vaiven)
 			m_vaiven.NoteExpelled(VramVaiven::Key(owner->info.data.address, owner->info.data.size), owner->AccountedSize(),
 			                      m_lru_cache.TickOf(owner->lru_id));
+		m_vcache_freed[VramCache::FreedFar] += owner->AccountedSize(); // (vram-cache)
 		DeleteImage(id);
 		LiveCounters::Add(LiveCounters::GcImageDeletes);
 		if (prop) m_vram_prop.taken_far++;
@@ -6892,6 +6897,8 @@ void TextureCache::VramPropPass(uint64_t tick, uint64_t above) {
 			if (const auto* owner = m_slot_images.try_get(id); owner != nullptr && GraphicContext::TotalCapBytes() != 0)
 				m_vaiven.NoteExpelled(VramVaiven::Key(owner->info.data.address, owner->info.data.size), owner->AccountedSize(),
 				                      m_lru_cache.TickOf(owner->lru_id)); // (vram-vaiven: si vuelve, aprende)
+			if (const auto* owner = m_slot_images.try_get(id); owner != nullptr)
+				m_vcache_freed[VramCache::FreedWorld] += owner->AccountedSize(); // (vram-cache)
 			DeleteImage(id);
 			LiveCounters::Add(LiveCounters::GcImageDeletes);
 			m_vram_prop.taken_world++;
@@ -6909,6 +6916,56 @@ void TextureCache::VramPropPass(uint64_t tick, uint64_t above) {
 		            static_cast<unsigned long long>(m_vram_prop.near_skipped));
 		std::fflush(stdout);
 	}
+}
+
+// (vram-cache) Linea [vram-cache] cada 10 s (local/vram-cache.h): toda la cache de texturas por clase (comprimidas, sin
+// comprimir, arrays del juego, render targets, profundidad, storage, escritas por la GPU), por edad, lo retenido por el
+// plazo del vaiven, y los mips que el juego no tiene (niveles por debajo del BASE_LEVEL de las vistas de cada textura que
+// solo se muestrea: lo que la VRAM no baja cuando el streamer del juego suelta mips). Solo lee. Hilo de la GPU, bajo m_lock.
+void TextureCache::VramCacheLine(uint64_t tick) {
+	const auto now = std::chrono::steady_clock::now();
+	if (now - m_vcache_logged < std::chrono::seconds(10)) return;
+	m_vcache_logged  = now;
+	const auto start = now;
+	VramCache::Totals totals;
+	m_slot_images.ForEach([&](ImageId /*id*/, const Image& image) {
+		if (image.backing.image == nullptr) return;
+		VramCache::ImageFacts f;
+		if (image.backing.allocation != nullptr) {
+			VmaAllocationInfo info {};
+			vmaGetAllocationInfo(m_graphics.allocator, image.backing.allocation, &info);
+			f.bytes = info.size;
+		} else {
+			f.bytes = image.AccountedSize();
+		}
+		const auto& info = image.info;
+		f.guest_size     = info.data.size;
+		f.registered     = image.registered;
+		f.texture        = image.usage.texture;
+		f.render_target  = image.usage.render_target || image.usage.video_out;
+		f.depth          = image.usage.depth_target || info.IsDepth();
+		f.storage        = image.usage.storage;
+		f.gpu_modified   = image.IsGpuModified();
+		f.block          = info.IsBlock();
+		f.array_pool     = info.resources.levels == 1 && info.resources.layers > 1 && info.data.size >= ChunkedUploadMax &&
+		               GuestTexture(image);
+		f.alias          = image.guest_alias;
+		f.last_use       = m_lru_cache.TickOf(image.lru_id);
+		f.vaiven_held    = m_vaiven.Holds(VramVaiven::Key(info.data.address, info.data.size), f.last_use, tick);
+		f.levels         = std::min<uint32_t>(info.resources.levels, static_cast<uint32_t>(info.mip_layout.size()));
+		for (uint32_t l = 0; l < f.levels; ++l) f.level_bytes[l] = info.mip_layout[l].size;
+		for (const auto& view: image.views) {
+			if (view.view == nullptr) continue;
+			f.min_base = std::min(f.min_base, view.info.base_level);
+			f.max_base = f.max_base == UINT32_MAX ? view.info.base_level : std::max(f.max_base, view.info.base_level);
+		}
+		VramCache::Add(totals, f, tick);
+	});
+	char line[1024];
+	if (VramCache::Format(line, sizeof(line), totals, m_vcache_freed) > 0)
+		std::printf("%s | recorrido %.2f ms\n", line,
+		            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+	std::fflush(stdout);
 }
 
 // (vram-total) Las imagenes lejanas (las mismas reglas que el colector: registradas, sin estencil asociado, no solo de la
