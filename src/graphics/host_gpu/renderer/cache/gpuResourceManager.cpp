@@ -977,7 +977,7 @@ void GpuResourceManager::TexturaFinalTick() {
 		}
 		if (reintentar && TexturaFinal::AhoraNs() - candidato.ns < 20'000'000'000) continue;
 		TexturaFinal::Soltar(candidato);
-		TexturaFinal::Rechazar(motivo != nullptr ? motivo : "?");
+		TexturaFinal::Rechazar(motivo != nullptr ? motivo : "?", size);
 	}
 	TexturaFinal::GpuListos([](void* scheduler, uint64_t tick) { return static_cast<CommandScheduler*>(scheduler)->IsFree(tick); },
 	                        &m_scheduler);

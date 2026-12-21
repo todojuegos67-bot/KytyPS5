@@ -41,6 +41,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <utility>
 #include <vector>
 
@@ -105,8 +106,24 @@ struct Candidato {
 };
 // Las partes copiadas hace mas de lo que pide la espera (paginas enteras ya), hasta `max`.
 void SacarPendientes(std::vector<Candidato>& fuera, size_t max);
-// Un candidato descartado y por que (contadores de la linea).
-void Rechazar(const char* motivo);
+// Un candidato descartado y por que (contadores de la linea: veces y bytes por motivo).
+void Rechazar(const char* motivo, uint64_t bytes = 0);
+// (12-21, ram-16gb) KYTY_TEXTURE_PREFIX (descriptors.cpp TexturePrefixEnabled: encendido salvo =0, con cualquier tarjeta
+// desde 60cdfcaa4; antes, con menos de 12 GiB de video). Con el, la imagen de una textura del streaming es la de sus
+// niveles DESDE el nivel base del T# (TextureFromLevel): cada parte que el juego sube hace una imagen NUEVA mayor sobre
+// la misma memoria (ResolveOverlap "same-address-extent" no reutiliza la anterior), que se sube ENTERA desde la RAM, y
+// cada bajada desmapea el final de la imagen (las de menos de 2 MiB se borran y se rehacen desde la RAM). O sea: con el
+// prefijo la RAM de una parte ya subida SI se vuelve a leer (por el emulador, no por el juego), y descartarla dejaria
+// ceros en la imagen siguiente (mips negros hasta que el juego vuelva a cargar la textura). Mientras no exista la
+// sucesion entre imagenes (copia de GPU a GPU de los niveles comunes) o una imagen unica por textura (tex-nativa del fork
+// antiguo), con el prefijo NO se marca ningun rango: se cuenta lo que seria apto ("apta-con-prefijo") y nada mas.
+inline bool PrefijoEncendido() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_TEXTURE_PREFIX");
+		return v == nullptr || v[0] == '\0' || v[0] != '0';
+	}();
+	return on;
+}
 // (Bajo el m_lock de la cache de texturas, con la imagen comprobada) el candidato pasa a final.
 bool Marcar(const Candidato& candidato, uint64_t serial, uint64_t imagen, uint64_t tick);
 // El candidato no vale (se quita de los pendientes).

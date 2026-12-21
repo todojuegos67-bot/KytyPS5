@@ -92,6 +92,7 @@ extern volatile std::atomic_uint32_t kyty_local_frame_pipeline_mode;
 #include <utility>
 #include <vector>
 #include "speculation-state.h"
+#include "ram-duenos.h" // (ram-duenos)
 
 namespace Libs::Graphics {
 
@@ -5545,6 +5546,21 @@ void BufferCache::RunGarbageCollector(bool collect) {
 	// (EndSubmission, before the flush).
 	if (tick % 60 == 0) (void)MoveSpilledBufferBack();
 	Defragment(tick);
+	// (ram-duenos) Cada 10 s, la foto de los rangos del juego que tienen bufer (dos copias: RAM y VRAM) para la linea
+	// [ram-desglose] "por dueno": direcciones y tamanos de la tabla, sin leer memoria del juego.
+	if (RamDuenos::Encendido()) {
+		static std::chrono::steady_clock::time_point ultima {};
+		if (const auto ahora = std::chrono::steady_clock::now(); ahora - ultima >= std::chrono::seconds(10)) {
+			ultima = ahora;
+			static std::vector<RamDuenos::Rango> duenos;
+			duenos.clear();
+			m_slot_buffers.ForEach([&](BufferId /*id*/, const Buffer& buffer) {
+				if (buffer.is_deleted.load(std::memory_order_relaxed) || buffer.CpuAddress() == 0 || buffer.Size() == 0) return;
+				duenos.push_back({buffer.CpuAddress(), buffer.CpuAddress() + buffer.Size(), RamDuenos::Bufer});
+			});
+			RamDuenos::PublicarBuferes(duenos);
+		}
+	}
 	if (!collect) {
 		return;
 	}

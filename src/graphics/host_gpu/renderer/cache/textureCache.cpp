@@ -58,6 +58,7 @@
 #include "speculation-state.h"
 #include "parpadeos.h"
 #include "local/textura-final.h" // (textura-final)
+#include "local/ram-duenos.h" // (ram-duenos)
 #include "iconos-botones.h" // Traido de todojuegos67-bot/kytyps5 (GPL-2): (iconos-teclado) cambio de iconos en caliente
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #include <windows.h>
@@ -6928,8 +6929,25 @@ void TextureCache::VramCacheLine(uint64_t tick) {
 	m_vcache_logged  = now;
 	const auto start = now;
 	VramCache::Totals totals;
+	// (ram-duenos) La foto de los rangos del juego que tienen imagen (dos copias: RAM y VRAM), por clase, para la linea
+	// [ram-desglose] "por dueno". Solo direcciones y tamanos; el mismo recorrido.
+	const bool                           duenos_on = RamDuenos::Encendido();
+	static std::vector<RamDuenos::Rango> duenos;
+	duenos.clear();
 	m_slot_images.ForEach([&](ImageId /*id*/, const Image& image) {
 		if (image.backing.image == nullptr) return;
+		if (duenos_on && image.registered && !image.info.data.Empty()) {
+			const auto& i          = image.info;
+			const bool  array_pool = i.resources.levels == 1 && i.resources.layers > 1 && i.data.size >= ChunkedUploadMax &&
+			                         GuestTexture(image);
+			const uint8_t d = image.usage.depth_target || i.IsDepth()              ? RamDuenos::Profundidad
+			                  : image.usage.render_target || image.usage.video_out ? RamDuenos::RenderTarget
+			                  : image.usage.storage || image.IsGpuModified()       ? RamDuenos::Storage
+			                  : array_pool                                         ? RamDuenos::ArrayJuego
+			                  : i.IsBlock()                                        ? RamDuenos::TexComprimida
+			                                                                       : RamDuenos::TexSinComprimir;
+			duenos.push_back({i.data.address, i.data.End(), d});
+		}
 		VramCache::ImageFacts f;
 		if (image.backing.allocation != nullptr) {
 			VmaAllocationInfo info {};
@@ -6961,6 +6979,7 @@ void TextureCache::VramCacheLine(uint64_t tick) {
 		}
 		VramCache::Add(totals, f, tick);
 	});
+	if (duenos_on) RamDuenos::PublicarImagenes(duenos);
 	char line[1024];
 	if (VramCache::Format(line, sizeof(line), totals, m_vcache_freed) > 0)
 		std::printf("%s | recorrido %.2f ms\n", line,
@@ -7250,7 +7269,8 @@ void TextureCache::VramTotalLine(uint64_t above) {
 	if (m_texpool_state == 1)
 		std::printf("[texpool] pool del juego %lld MiB (automatico; de partida %lld, minimo %lld) | el streaming del juego usa %lld MiB, "
 		            "libre %lld MiB | texturas comprimidas en video %llu MiB | cambios %u%s%s\n",
-		            static_cast<long long>(m_texpool_value), static_cast<long long>(m_texpool_top), static_cast<long long>(m_texpool_floor),
+		            static_cast<long long>(m_texpool_value), static_cast<long long>(m_texpool_top),
+		            static_cast<long long>(std::min(m_texpool_floor, m_texpool_top)), // (el que aplica TexPoolAuto::Next)
 		            static_cast<long long>(m_texpool_used), static_cast<long long>(m_texpool_room), mib(pool_live), m_texpool_changes,
 		            m_texpool_fail != nullptr ? " | SIN TOCAR: " : "", m_texpool_fail != nullptr ? m_texpool_fail : "");
 	std::fflush(stdout);
@@ -7280,6 +7300,19 @@ bool TextureCache::TexturaFinalMarcar(const TexturaFinal::Candidato& candidato, 
 		// (Sin imagen aun: la vista que la crea llega luego.)
 		*reintentar = ids.size() == 0;
 		*motivo     = ids.size() == 0 ? "sin-imagen" : "varias-imagenes";
+		if (ids.size() > 1) {
+			// (12-21) Todas desde la misma direccion: las imagenes de prefijo de UNA textura (KYTY_TEXTURE_PREFIX: la de
+			// los niveles k.. y la nueva de k-1.., que no sustituye a la anterior hasta que el recolector la retira).
+			bool     misma = true;
+			uint64_t base  = 0;
+			for (const auto otra: ids) {
+				const auto* i = m_slot_images.try_get(otra);
+				if (i == nullptr) continue;
+				if (base == 0) base = i->info.data.address;
+				misma = misma && i->info.data.address == base;
+			}
+			if (misma) *motivo = "varias-prefijo";
+		}
 		return false;
 	}
 	const auto id    = *ids.begin();
@@ -7302,7 +7335,18 @@ bool TextureCache::TexturaFinalMarcar(const TexturaFinal::Candidato& candidato, 
 		return false;
 	}
 	if (!TakesPartialDirty(*image) || image->IsBufferModified() || m_download_images.contains(id) || image->refreshing) {
-		*motivo = "sin-parcial";
+		// (12-21) "sin-parcial" partido en sus causas (log 20261221-193814-207: 1005 en 30 s sin saber cual). La primera
+		// que se cumple, de la mas pasajera a la mas fija.
+		*motivo = image->refreshing                                                 ? "sp-refrescando"
+		          : m_download_images.contains(id)                                  ? "sp-descarga"
+		          : image->IsBufferModified()                                       ? "sp-escrita-por-bufer"
+		          : image->IsMaybeCpuDirty()                                        ? "sp-quiza-sucia"
+		          : image->IsDefinitelyCpuDirty() && !image->IsPartiallyCpuDirty() ? "sp-sucia-entera"
+		          : !image->IsTracked() || image->track_addr != info.data.address || image->track_addr_end != info.data.End()
+		                ? "sp-no-vigilada-entera"
+		          : info.data.size < PartialDirtyCandidateSize ? "sp-imagen-menor-2MiB"
+		          : !PartialDirtyCandidate(*image)             ? "sp-no-candidata"
+		                                                       : "sin-parcial";
 		return false;
 	}
 	if (image->IsMaybeCpuDirty() || (image->IsDefinitelyCpuDirty() && (!image->IsPartiallyCpuDirty() ||
@@ -7319,6 +7363,11 @@ bool TextureCache::TexturaFinalMarcar(const TexturaFinal::Candidato& candidato, 
 	if (image->staged_ring != nullptr) {
 		*reintentar = true;
 		*motivo     = "anillo";
+		return false;
+	}
+	// (12-21) Con el prefijo, esta imagen no es la ultima de su textura (textura-final.h PrefijoEncendido): apta, sin marcar.
+	if (TexturaFinal::PrefijoEncendido() && TexturaFinal::GetModo() == TexturaFinal::Modo::Descartar) {
+		*motivo = "apta-con-prefijo";
 		return false;
 	}
 	const uint64_t imagen = (uint64_t {id.generation} << 32u) | id.index;

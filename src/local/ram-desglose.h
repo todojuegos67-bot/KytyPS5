@@ -136,6 +136,7 @@ struct Juego {
 #include "kernel/memory.h"
 #include "local/local-platform.h"
 #include "local/native-memory.h"
+#include "local/ram-duenos.h" // (ram-duenos)
 
 #include <chrono>
 #include <cstdio>
@@ -215,7 +216,15 @@ inline void Pasada() {
 		uint32_t peso;
 		int8_t   clase;
 		bool     gpu, con_vista;
+		uint64_t dir;
 	};
+	// (ram-duenos) De quien es cada muestra en RAM segun las caches del emulador (lo que ademas esta en la VRAM), y lo
+	// demas partido por zona: la de video del motor sin recurso del emulador ahora, y el resto (montones de CPU del juego).
+	static std::vector<RamDuenos::Celda> celdas;
+	uint64_t                             fotos_img = 0, fotos_buf = 0;
+	const bool                           hay_duenos = RamDuenos::Celdas(celdas, &fotos_img, &fotos_buf);
+	std::array<uint64_t, RamDuenos::Duenos> dueno_ram {}, dueno_map {};
+	uint64_t zona_ram = 0, zona_map = 0, resto_ram = 0, resto_map = 0;
 	static std::vector<Pend> pend;
 	pend.clear();
 	Lote lote;
@@ -226,6 +235,12 @@ inline void Pasada() {
 			const bool j = lote.EnRam(i++);
 			const bool e = p.con_vista ? lote.EnRam(i++) : false;
 			juego.Suma(p.clase, p.gpu, p.nombre, p.peso, j, e);
+			if (!hay_duenos || (p.clase != Directa && p.clase != Flexible && p.clase != Pool)) continue;
+			const int d = RamDuenos::DuenoDe(celdas, p.dir);
+			uint64_t& mapeado = d >= 0 ? dueno_map[static_cast<size_t>(d)] : RamDuenos::EnZonaVideo(p.dir) ? zona_map : resto_map;
+			uint64_t& en_ram  = d >= 0 ? dueno_ram[static_cast<size_t>(d)] : RamDuenos::EnZonaVideo(p.dir) ? zona_ram : resto_ram;
+			mapeado += p.peso;
+			if (j || e) en_ram += p.peso;
 		}
 		pend.clear();
 		lote.Limpia();
@@ -257,7 +272,7 @@ inline void Pasada() {
 				const uint64_t g = (reinterpret_cast<uint64_t>(vista) - base) / Paso;
 				if (g / 64 < mapeado_bits.size()) mapeado_bits[g / 64] |= uint64_t {1} << (g % 64);
 			}
-			pend.push_back({nombre, static_cast<uint32_t>(peso), static_cast<int8_t>(clase), gpu, vista != nullptr});
+			pend.push_back({nombre, static_cast<uint32_t>(peso), static_cast<int8_t>(clase), gpu, vista != nullptr, dir});
 			if (lote.Lleno()) vuelca();
 		});
 	}
@@ -295,6 +310,25 @@ inline void Pasada() {
 	};
 	uint64_t privado_reg = 0, privado_juego = 0, privado_emu = 0, lastre = 0, imagenes = 0, proy_otros = 0;
 	uint64_t emu_grandes = 0, emu_medianas = 0, emu_pequenas = 0, regiones_emu = 0, regiones = 0, pilas = 0;
+	// (ram-duenos) Lo privado del emulador/driver que esta EN RAM de verdad (el working set privado, ~5 GB en el log
+	// 20261221-193814-207, no decia donde): una muestra cada 256 KiB de cada region privada comprometida fuera del juego,
+	// sumada por asignacion (AllocationBase) y repartida por tamano de la asignacion; las 6 con mas RAM, con su tamano.
+	struct Asig {
+		uint64_t base = 0, bytes = 0, en_ram = 0;
+	};
+	static std::vector<Asig> asigs;
+	asigs.clear();
+	static std::vector<std::pair<uint32_t, uint32_t>> pend_asig; // la asignacion y el peso de cada pagina pedida
+	pend_asig.clear();
+	Lote       lote_priv;
+	uint64_t   muestras_priv = 0;
+	const auto vuelca_priv   = [&] {
+        lote_priv.Consulta();
+        for (size_t i = 0; i < pend_asig.size(); i++)
+            if (lote_priv.EnRam(i)) asigs[pend_asig[i].first].en_ram += pend_asig[i].second;
+        pend_asig.clear();
+        lote_priv.Limpia();
+	};
 	std::array<Grande, 8> top {};
 	const auto            apunta = [&](uint64_t alloc, uint64_t bytes, bool proyectado) {
         for (auto& t: top)
@@ -354,6 +388,20 @@ inline void Pasada() {
 						}
 						alloc_emu = true;
 						alloc_bytes += info.RegionSize;
+						if (asigs.empty() || asigs.back().base != ab) asigs.push_back({ab, 0, 0});
+						asigs.back().bytes += info.RegionSize;
+						// (Las paginas de guarda y las sin acceso no estan en RAM: no se preguntan.)
+						if ((info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0) {
+							const auto indice = static_cast<uint32_t>(asigs.size() - 1);
+							// (Una muestra cada 256 KiB: ~45.000 consultas por 11 GB, menos que las del juego.)
+							constexpr uint64_t PasoPriv = uint64_t {256} << 10u;
+							for (uint64_t dir = inicio; dir < fin; dir += PasoPriv) {
+								(void)lote_priv.Pide(dir);
+								pend_asig.emplace_back(indice, static_cast<uint32_t>(std::min(PasoPriv, fin - dir)));
+								muestras_priv++;
+								if (lote_priv.Lleno()) vuelca_priv();
+							}
+						}
 					}
 				} else if (info.Type == MEM_IMAGE) {
 					imagenes += info.RegionSize;
@@ -370,6 +418,7 @@ inline void Pasada() {
 			if ((++n & 1023u) == 0) std::this_thread::yield();
 		}
 		cierra();
+		vuelca_priv();
 	}
 
 	// 5) Los contadores del proceso.
@@ -443,6 +492,51 @@ inline void Pasada() {
 	            Mib(emu_pequenas), Mib(imagenes), Mib(proy_otros), mayores.empty() ? "(ninguna de 32 MiB o mas)" : mayores.c_str(),
 	            static_cast<unsigned long long>(regiones), static_cast<unsigned long long>(pilas), ms,
 	            static_cast<unsigned long long>(juego.muestras), static_cast<unsigned long long>(lote.Consultas()));
+
+	// (ram-duenos) Por dueno. Dos copias (RAM y VRAM) = lo que una cache del emulador tiene subido ahora.
+	if (hay_duenos) {
+		std::string por;
+		uint64_t    doble_ram = 0, doble_map = 0;
+		for (int d = 0; d < RamDuenos::Duenos; d++) {
+			doble_ram += dueno_ram[static_cast<size_t>(d)];
+			doble_map += dueno_map[static_cast<size_t>(d)];
+			char b[96];
+			std::snprintf(b, sizeof(b), "%s%s %.0f/%.0f", d == 0 ? "" : ", ", RamDuenos::Nombre(d),
+			              Mib(dueno_ram[static_cast<size_t>(d)]), Mib(dueno_map[static_cast<size_t>(d)]));
+			por += b;
+		}
+		std::printf("[ram-desglose] juego por dueno (en RAM/mapeado, MiB; memoria directa, flexible y pool): con recurso en "
+		            "la grafica ahora (dos copias: RAM y VRAM) %.0f/%.0f [%s] | zona de video del motor (0x10_0000_0000..) sin "
+		            "recurso del emulador ahora (texturas del streaming que nadie dibuja, partes aun sin imagen) %.0f/%.0f | "
+		            "resto (montones de CPU del juego, datos de carga) %.0f/%.0f | fotos de las caches: imagenes %llu, buferes "
+		            "%llu%s\n",
+		            Mib(doble_ram), Mib(doble_map), por.c_str(), Mib(zona_ram), Mib(zona_map), Mib(resto_ram), Mib(resto_map),
+		            static_cast<unsigned long long>(fotos_img), static_cast<unsigned long long>(fotos_buf),
+		            fotos_buf == 0 ? " (buferes aun sin foto: cuentan en zona/resto)" : "");
+	} else {
+		std::printf("[ram-desglose] juego por dueno: aun sin foto de la cache de texturas (sale con la linea [vram-cache]; "
+		            "KYTY_VRAM_CACHE=0 la quita)\n");
+	}
+	{
+		uint64_t ram_grandes = 0, ram_medianas = 0, ram_pequenas = 0;
+		for (const auto& a: asigs)
+			(a.bytes >= (uint64_t {64} << 20u) ? ram_grandes : a.bytes >= (uint64_t {1} << 20u) ? ram_medianas : ram_pequenas) +=
+			    std::min(a.en_ram, a.bytes);
+		std::sort(asigs.begin(), asigs.end(), [](const Asig& a, const Asig& b) { return a.en_ram > b.en_ram; });
+		std::string tops;
+		for (size_t k = 0; k < asigs.size() && k < 6; k++) {
+			if (asigs[k].en_ram < (uint64_t {16} << 20u)) break;
+			char b[96];
+			std::snprintf(b, sizeof(b), "%s0x%llx %.0f de %.0f", tops.empty() ? "" : ", ",
+			              static_cast<unsigned long long>(asigs[k].base), Mib(std::min(asigs[k].en_ram, asigs[k].bytes)),
+			              Mib(asigs[k].bytes));
+			tops += b;
+		}
+		std::printf("[ram-desglose] emulador y driver EN RAM (privado, una muestra cada 256 KiB; sin el lastre de RAM): %.0f MiB "
+		            "= asignaciones de 64 MiB o mas %.0f + de 1 a 64 MiB %.0f + menores %.0f | con mas RAM (en RAM de comprometido): %s | %llu muestras\n",
+		            Mib(ram_grandes + ram_medianas + ram_pequenas), Mib(ram_grandes), Mib(ram_medianas), Mib(ram_pequenas),
+		            tops.empty() ? "(ninguna de 16 MiB o mas)" : tops.c_str(), static_cast<unsigned long long>(muestras_priv));
+	}
 	std::fflush(stdout);
 }
 

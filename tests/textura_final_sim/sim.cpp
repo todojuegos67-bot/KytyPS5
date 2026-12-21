@@ -14,6 +14,7 @@
 //   (en una linea)
 //   (TSan: -fsanitize=thread -O1; supresion de las carreras de bytes de la memoria simulada: tsan.supp)
 // Uso: KYTY_TEXTURA_FINAL=1 /tmp/tfsim <semilla> <eventos> [FALLO]
+//      SIM_PREFIJO=1 KYTY_TEXTURA_FINAL=1 /tmp/tfsim <semilla> <eventos> [prefijo-sin-guarda]   (imagenes de prefijo)
 #include "local/textura-final.h"
 
 #include "kernel/memory.h"
@@ -42,6 +43,12 @@ std::atomic<int>          g_vigila[Paginas];     // vigilantes del gestor de pag
 std::atomic<int64_t>      g_reloj {1'000'000'000};
 std::atomic<uint64_t>     g_descartado_bytes {0};
 std::string               g_fallo;               // error metido a proposito
+// (12-21) SIM_PREFIJO=1: la cache como con KYTY_TEXTURE_PREFIX (descriptors.cpp HoldFromBaseLevel): la imagen de una
+// textura cubre solo sus partes residentes (los niveles desde el base del T#); cada parte que sube o baja hace una
+// imagen NUEVA sobre la misma direccion (ResolveOverlap "same-address-extent"), registrada con la anterior aun viva, y
+// se sube entera desde la RAM. TexturaFinalMarcar no marca nada entonces (textura-final.h PrefijoEncendido); con
+// FALLO=prefijo-sin-guarda se marca como antes y la prueba tiene que ver las texturas negras y las perdidas.
+bool                      g_prefijo = false;
 std::mutex                m_lock;                // el de la cache de texturas
 std::mutex                m_juego;               // el estado de las texturas del juego
 
@@ -107,7 +114,7 @@ struct Img {
 };
 std::map<uint64_t, Img> g_imgs; // por begin (una imagen por textura; los alias, por FALLO)
 uint64_t                g_serial = 0;
-uint64_t                g_negras = 0, g_subidas_enteras = 0, g_comprobados = 0, g_marcados = 0;
+uint64_t                g_negras = 0, g_subidas_enteras = 0, g_comprobados = 0, g_marcados = 0, g_aptas_prefijo = 0;
 
 void Vigilar(Img& im, uint64_t p, bool si) {
 	const auto i = (p - im.begin) / Pag;
@@ -286,7 +293,16 @@ void Fotograma() {
 		if (g_rng() % 300 == 0) t.visible = !t.visible;
 		if (!t.visible) continue;
 		auto it = g_imgs.find(t.addr);
-		const uint64_t img_fin = (t.addr + t.size + Pag - 1) & ~(Pag - 1);
+		const uint64_t img_fin = g_prefijo ? (t.addr + FinParte(t, t.actual) + Pag - 1) & ~(Pag - 1) : (t.addr + t.size + Pag - 1) & ~(Pag - 1);
+		if (g_prefijo && !t.nueva && it != g_imgs.end() && it->second.end != img_fin) {
+			// (prefijo) Otra forma desde la misma direccion: la nueva se registra con la anterior viva (RegisterImage ->
+			// ImagenNueva) y la anterior se va despues (el recolector, o FreeImage "same-address-extent").
+			Img vieja = std::move(it->second);
+			g_imgs.erase(it);
+			for (uint64_t p = vieja.begin; p < vieja.end; p += Pag) Vigilar(vieja, p, false);
+			it = g_imgs.find(Crear(t.addr, img_fin).begin);
+			TexturaFinal::ImagenSeVa(vieja.begin, vieja.end - vieja.begin, vieja.serial, "same-address-extent");
+		}
 		if (t.nueva || it == g_imgs.end() || it->second.end != img_fin) {
 			// Otra forma: la imagen vieja se va (FreeImage "find-resources") y se crea otra.
 			if (it != g_imgs.end()) Borrar(t.addr, "find-resources");
@@ -348,6 +364,9 @@ void Fotograma() {
 			if (!limpia) {
 				motivo     = "sucia";
 				reintentar = true;
+			} else if (g_prefijo && TexturaFinal::PrefijoEncendido() && !Fallo("prefijo-sin-guarda")) {
+				motivo = "apta-con-prefijo"; // (TextureCache::TexturaFinalMarcar: con el prefijo no se marca)
+				g_aptas_prefijo++;
 			} else if (TexturaFinal::Marcar(c, duena->serial, duena->serial, g_frame)) {
 				g_marcados++;
 				continue;
@@ -357,7 +376,7 @@ void Fotograma() {
 		}
 		if (reintentar && TexturaFinal::AhoraNs() - c.ns < 20'000'000'000) continue;
 		TexturaFinal::Soltar(c);
-		TexturaFinal::Rechazar(motivo);
+		TexturaFinal::Rechazar(motivo, c.end - c.begin);
 	}
 	TexturaFinal::GpuListos([](void*, uint64_t tick) { return tick + 2 <= g_frame; }, nullptr);
 	if (g_frame % 4 == 0 && !Fallo("recolector")) {
@@ -388,6 +407,7 @@ int main(int argc, char** argv) {
 	const uint64_t semilla = argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 1;
 	const uint64_t eventos = argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 20000;
 	g_fallo                = argc > 3 ? argv[3] : "";
+	g_prefijo              = std::getenv("SIM_PREFIJO") != nullptr && std::getenv("SIM_PREFIJO")[0] == '1';
 	g_rng.seed(semilla);
 	g_mem = static_cast<uint8_t*>(std::calloc(Tam, 1));
 	// Texturas en sitios fijos de 1-4 MiB.
@@ -429,6 +449,7 @@ int main(int argc, char** argv) {
 	}
 	g_reloj += 31'000'000'000;
 	Fotograma(); // (la linea [textura-final])
+	if (g_prefijo) std::printf("PREFIJO: aptas sin marcar %llu\n", static_cast<unsigned long long>(g_aptas_prefijo));
 	std::printf("RESULTADO semilla %llu fallo '%s': eventos %llu fotogramas %llu comprobados %llu negras %llu perdidas %llu "
 	            "marcados %llu descartado %.1f MiB subidas-enteras %llu\n",
 	            static_cast<unsigned long long>(semilla), g_fallo.c_str(), static_cast<unsigned long long>(eventos),

@@ -13,6 +13,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <xxhash.h>
 
 #if defined(KYTY_TEXTURA_FINAL_SIM)
@@ -65,7 +66,9 @@ Modo GetModo() {
 		// (21/12) Una linea al leer el interruptor, encendido o no: el log dice si la prueba lo tuvo puesto (antes solo
 		// salia la linea de cada 30 s, y solo encendido: sin ella no se distinguia "apagado" de "sin datos").
 		std::printf("[textura-final] %s (KYTY_TEXTURA_FINAL=%s)\n",
-		            m == Modo::Descartar   ? "ENCENDIDO modo 1: la RAM de las partes del streaming ya subidas vuelve a Windows; linea cada 30 s"
+		            m == Modo::Descartar && PrefijoEncendido()
+		                ? "ENCENDIDO modo 1, pero SIN EFECTO con KYTY_TEXTURE_PREFIX encendido (no marca ni descarta: seguro); linea cada 30 s"
+		            : m == Modo::Descartar ? "ENCENDIDO modo 1: la RAM de las partes del streaming ya subidas vuelve a Windows; linea cada 30 s"
 		            : m == Modo::Comprobar ? "modo 2 (comprobar): se cuenta lo que se devolveria, sin descartar; linea cada 30 s"
 		                                   : "apagado (KYTY_TEXTURA_FINAL=1 lo enciende)",
 		            valor != nullptr ? valor : "sin poner");
@@ -104,7 +107,7 @@ struct Pendiente {
 
 struct Motivo {
 	const char* nombre = nullptr;
-	uint64_t    veces  = 0;
+	uint64_t    veces  = 0, bytes = 0;
 };
 
 struct Estado {
@@ -551,15 +554,16 @@ void SacarPendientes(std::vector<Candidato>& fuera, size_t max) {
 	}
 }
 
-void Rechazar(const char* motivo) {
+void Rechazar(const char* motivo, uint64_t bytes) {
 	auto&           e = E();
 	std::lock_guard lock(e.mutex);
 	for (auto& m: e.motivos)
 		if (m.nombre == motivo || std::strcmp(m.nombre, motivo) == 0) {
 			m.veces++;
+			m.bytes += bytes;
 			return;
 		}
-	if (e.motivos.size() < 32) e.motivos.push_back({motivo, 1});
+	if (e.motivos.size() < 32) e.motivos.push_back({motivo, 1, bytes});
 }
 
 bool Marcar(const Candidato& candidato, uint64_t serial, uint64_t imagen, uint64_t tick) {
@@ -652,8 +656,10 @@ void Linea() {
 		pendientes = e.pendientes.size();
 		for (auto& m: e.motivos) {
 			if (m.veces == 0) continue;
-			motivos += std::string(" ") + m.nombre + "=" + std::to_string(m.veces);
+			motivos += std::string(" ") + m.nombre + "=" + std::to_string(m.veces) + " (" +
+			           std::to_string((m.bytes + (uint64_t {1} << 19u)) >> 20u) + " MiB)";
 			m.veces = 0;
+			m.bytes = 0;
 		}
 	}
 	const auto mib = [](uint64_t bytes) { return static_cast<double>(bytes) / (1024.0 * 1024.0); };
@@ -661,6 +667,13 @@ void Linea() {
 		return static_cast<unsigned long long>(e.causas[static_cast<size_t>(causa)].load(std::memory_order_relaxed));
 	};
 	const bool comprobar = GetModo() == Modo::Comprobar;
+	if (PrefijoEncendido() && !comprobar) {
+		static bool dicho = false;
+		if (!std::exchange(dicho, true))
+			std::printf("[textura-final] con KYTY_TEXTURE_PREFIX encendido no se marca ni se descarta nada: cada parte nueva "
+			            "hace una imagen nueva que se sube entera desde la RAM (lo descartado saldria negro); 'apta-con-prefijo' "
+			            "es lo que se devolveria con la sucesion de imagenes hecha\n");
+	}
 	std::printf("[textura-final] modo %d%s: RAM devuelta ahora %.0f MiB (en total %.0f MiB; vista del juego %.0f, reset %.0f, "
 	            "respaldo %.0f, rechazados %.0f MiB)%s; rangos finales %zu (%.0f MiB marcados, %.0f MiB comprobados), "
 	            "pendientes %zu; partes copiadas %llu (%.0f MiB), marcadas %llu (%.0f MiB); no aptas en 30 s:%s; terminados: "
