@@ -395,6 +395,7 @@ public:
 	// (vram-prop) Mundo-retiro y linea [vram-prop] (KYTY_VRAM_PROPORCIONAL; local/vram-prop.h).
 	void VramPropPass(uint64_t tick, uint64_t above);
 	void VramTotalLine(uint64_t above); // (vram-total) linea [vram-total] (KYTY_VRAM_TOTAL_MIB; local/vram-total.h)
+	void ScanFarBlocks(uint64_t tick, uint64_t use_below); // (vram-total) lejanas por bloque de VMA
 	// KYTY_TEXTURE_OFFLOAD(_PROBE) (texture-offload.h): the guest bytes of clean sampled textures probed for touches, or
 	// dropped from RAM after a download checked to give them back exactly (RunGarbageCollector).
 	void OffloadScan(uint64_t tick);
@@ -765,6 +766,12 @@ private:
 	std::chrono::steady_clock::time_point m_vram_prop_logged {};
 	std::chrono::steady_clock::time_point m_vram_total_logged {};        // (vram-total) linea cada 10 s
 	uint64_t                              m_vram_total_pool_freed = 0;   // (vram-total) del pool, por el tope
+	std::vector<ImageId> m_vram_block_far;            // (vram-total) lejanas de bloques sin nada mas (ScanFarBlocks)
+	uint64_t             m_vram_block_scan_tick  = 0;
+	uint64_t             m_vram_block_far_bytes  = 0;
+	uint32_t             m_vram_block_far_blocks = 0;
+	uint64_t             m_vram_tex_near_bytes   = 0, m_vram_tex_far_bytes = 0;
+	double               m_vram_block_scan_ms    = 0;
 	std::atomic<uint64_t> m_frame {0};
 	struct PendingDownload {
 		uint64_t address = 0, size = 0, tick = 0;

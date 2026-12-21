@@ -34,6 +34,7 @@
 #include "weave.h"
 
 #include <algorithm>
+#include <unordered_map>
 #include <array>
 #include <bit>
 #include <chrono>
@@ -6761,17 +6762,34 @@ void TextureCache::RunGarbageCollector() {
 	const uint64_t       download_max = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download).Size() / 2;
 	std::vector<ImageId> candidates;
 	candidates.reserve(max_del);
-	m_lru_cache.ForEachItemBelow(use_below, [&](ImageId id) {
+	const auto takeable = [&](ImageId id) {
 		const auto* owner = m_slot_images.try_get(id);
 		if (owner == nullptr || !owner->registered || owner->depth_id ||
 		    (owner->IsGpuModified() && owner->info.IsTiled() && SafeToDownload(*owner) &&
 		     !(failing && owner->info.data.size <= download_max))) {
 			return false;
 		}
-		if (prop && !VramProp::MayTake(tick, m_lru_cache.TickOf(owner->lru_id), use_below)) return false;
-		candidates.push_back(id);
-		return candidates.size() == max_del;
-	});
+		return !prop || VramProp::MayTake(tick, m_lru_cache.TickOf(owner->lru_id), use_below);
+	};
+	// (vram-total) Con el tope total encendido, primero las lejanas de bloques de VMA donde todo es lejano: al salir todas,
+	// el bloque se vacia y vuelve al driver; sueltas por el LRU solo dejaban huecos que el driver sigue contando (log
+	// 20261221-004450-059: 1488 lejanas fuera y el juego quieto en 11,2-11,4 GB). Las mismas reglas que el LRU (nunca
+	// cercanas). La lista se rehace cada 5 s mientras se pasa del tope (o al vaciarse, cada 1 s).
+	if (m_graphics.GetTotalCapLimit() != 0) {
+		if (tick >= m_vram_block_scan_tick + 300 || (m_vram_block_far.empty() && tick >= m_vram_block_scan_tick + 60))
+			ScanFarBlocks(tick, use_below);
+		while (!m_vram_block_far.empty() && candidates.size() < max_del) {
+			const auto id = m_vram_block_far.back();
+			m_vram_block_far.pop_back();
+			if (takeable(id)) candidates.push_back(id);
+		}
+	}
+	if (candidates.size() < max_del)
+		m_lru_cache.ForEachItemBelow(use_below, [&](ImageId id) {
+			if (!takeable(id) || std::find(candidates.begin(), candidates.end(), id) != candidates.end()) return false;
+			candidates.push_back(id);
+			return candidates.size() == max_del;
+		});
 	for (const auto id: candidates) {
 		auto owner = m_slot_images.try_get(id);
 		if (m_total_used_memory < collect_above) {
@@ -6841,6 +6859,54 @@ void TextureCache::VramPropPass(uint64_t tick, uint64_t above) {
 	}
 }
 
+// (vram-total) Las imagenes lejanas (las mismas reglas que el colector: registradas, sin estencil asociado, no solo de la
+// GPU, sin uso desde use_below y nunca de los ultimos VramProp::NearTicks) agrupadas por bloque de VMA (VkDeviceMemory):
+// las de los bloques donde no hay nada mas de la cache de texturas (nada cercano, nada retirado ni aparcado) van a
+// m_vram_block_far, los bloques con mas bytes lejanos al final (se sacan primero). Hilo de la GPU, bajo m_lock.
+void TextureCache::ScanFarBlocks(uint64_t tick, uint64_t use_below) {
+	const auto start       = std::chrono::steady_clock::now();
+	m_vram_block_scan_tick = tick;
+	struct Block {
+		uint64_t             far_bytes = 0;
+		bool                 blocked   = false;
+		std::vector<ImageId> ids;
+	};
+	std::unordered_map<VkDeviceMemory, Block> blocks;
+	uint64_t near_bytes = 0, far_bytes = 0;
+	m_slot_images.ForEach([&](ImageId id, const Image& image) {
+		if (image.backing.allocation == nullptr) return;
+		VmaAllocationInfo info {};
+		vmaGetAllocationInfo(m_graphics.allocator, image.backing.allocation, &info);
+		auto&      block = blocks[info.deviceMemory];
+		const bool lejana = image.registered && !image.depth_id &&
+		                    !(image.IsGpuModified() && image.info.IsTiled() && SafeToDownload(image)) &&
+		                    VramProp::MayTake(tick, m_lru_cache.TickOf(image.lru_id), use_below);
+		if (lejana) {
+			block.far_bytes += info.size;
+			block.ids.push_back(id);
+			far_bytes += info.size;
+		} else {
+			block.blocked = true;
+			near_bytes += info.size;
+		}
+	});
+	std::vector<std::pair<uint64_t, std::vector<ImageId>*>> order;
+	for (auto& [memory, block]: blocks)
+		if (!block.blocked && block.far_bytes != 0) order.emplace_back(block.far_bytes, &block.ids);
+	std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+	m_vram_block_far.clear();
+	m_vram_block_far_blocks = static_cast<uint32_t>(order.size());
+	m_vram_block_far_bytes  = 0;
+	for (const auto& [bytes, ids]: order) {
+		m_vram_block_far.insert(m_vram_block_far.end(), ids->begin(), ids->end());
+		m_vram_block_far_bytes += bytes;
+	}
+	m_vram_tex_near_bytes = near_bytes;
+	m_vram_tex_far_bytes  = far_bytes;
+	const double ms       = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+	m_vram_block_scan_ms  = std::max(m_vram_block_scan_ms, ms);
+}
+
 // (vram-total) Linea [vram-total] cada 10 s (con el total encendido): la tarjeta entera, los demas programas, el juego
 // y su tope, el presupuesto de Windows, la memoria del juego que esta en la del sistema (si sube, Windows esta sacando
 // memoria del juego de la tarjeta) y el pool de imagenes muertas. Hilo de la GPU, bajo m_lock.
@@ -6855,12 +6921,24 @@ void TextureCache::VramTotalLine(uint64_t above) {
 	uint64_t   shared = 0;
 	(void)LocalPlatform::QuerySharedGpuMemory(&shared);
 	const auto mib = [](uint64_t bytes) { return static_cast<unsigned long long>(bytes >> 20u); };
+	GraphicContext::VideoMemoryBlockStats vma {};
+	m_graphics.VideoMemoryBlocks(&vma);
 	std::printf("[vram-total] reparto: sistema (Windows y otros programas) %llu MiB + juego %llu MiB = %llu MiB de la tarjeta, tope total "
 	            "%llu MiB (%s) | tope del juego %llu MiB (recoge sobre %llu) | presupuesto de Windows %llu MiB | juego en memoria del "
 	            "sistema %llu MiB | pool de imagenes %llu MiB (liberadas por el tope %llu MiB)\n",
 	            mib(others), mib(m_total_used_memory), mib(others + m_total_used_memory), mib(GraphicContext::TotalCapBytes()),
 	            card.card_used != 0 ? "contador de Windows de la tarjeta entera" : "sin contador: tarjeta - presupuesto de Windows",
 	            mib(limit), mib(above), mib(card.budget), mib(shared), mib(GraphicContext::ImagePoolBytes()), mib(m_vram_total_pool_freed));
+	// (Donde esta el juego: bloques de VMA y huecos dentro, buferes del juego, texturas cercanas y lejanas de la ultima
+	// pasada por bloques, y lo que no es de VMA: driver, reescalador, swapchain.)
+	std::printf("[vram-total] dentro del juego: VMA %llu MiB en %u bloques, ocupado %llu MiB (huecos %llu MiB, %u asignaciones); buferes del "
+	            "juego %llu MiB en bloques, ocupado %llu MiB; fuera de VMA (driver, reescalador, swapchain) %llu MiB | texturas de la cache: "
+	            "cercanas %llu MiB, lejanas %llu MiB; bloques solo con lejanas %u (%llu MiB), pasada mas lenta %.2f ms\n",
+	            mib(vma.block_bytes), vma.blocks, mib(vma.allocation_bytes), mib(vma.block_bytes - std::min(vma.block_bytes, vma.allocation_bytes)),
+	            vma.allocations, mib(vma.buffer_block_bytes), mib(vma.buffer_allocation_bytes),
+	            mib(m_total_used_memory - std::min(m_total_used_memory, vma.block_bytes)), mib(m_vram_tex_near_bytes), mib(m_vram_tex_far_bytes),
+	            m_vram_block_far_blocks, mib(m_vram_block_far_bytes), m_vram_block_scan_ms);
+	m_vram_block_scan_ms = 0;
 	std::fflush(stdout);
 }
 

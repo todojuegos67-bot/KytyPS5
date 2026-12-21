@@ -223,6 +223,13 @@ struct GraphicContext {
 	uint64_t               TrimIdleImagePool(uint64_t bytes, uint64_t idle_ms, uint32_t max_images);
 	// (vram-total) Bytes que guarda ahora el pool de reutilizacion (para la linea [vram-total]).
 	[[nodiscard]] static uint64_t ImagePoolBytes();
+	// (vram-total) Los bloques de VMA en video (lo que el driver cuenta) y lo ocupado dentro (lo demas son huecos), y los
+	// del pool de buferes del juego (compactado): para la linea [vram-total].
+	struct VideoMemoryBlockStats {
+		uint64_t block_bytes = 0, allocation_bytes = 0, buffer_block_bytes = 0, buffer_allocation_bytes = 0;
+		uint32_t blocks = 0, allocations = 0;
+	};
+	void VideoMemoryBlocks(VideoMemoryBlockStats* out) const;
 	void                   ReportMemoryFallback(const char* what, uint64_t bytes) const;
 	// Out of memory past every fallback (issue #228: VMA's answer is OUT_OF_DEVICE_MEMORY whatever refused it): the
 	// driver's own answer to the same size in video and in system memory, VMA's memory objects against the GPU's limit

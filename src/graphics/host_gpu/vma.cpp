@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -198,8 +199,12 @@ bool GraphicContext::CreateAllocator() {
 	}
 	// The game buffers' pool (graphicContext.h): VMA's device-local type for them, VMA's block sizes (dedicated memory
 	// for big ones, as in the default pools).
+	// (vram-total) Y con el tope total encendido: log 20261221-004450-059 (4K, 16 GB), el colector solto 1488 texturas lejanas
+	// y 4347 MiB del pool y el juego siguio en 11,2-11,4 GB: lo liberado queda en huecos dentro de los bloques de VMA, que
+	// el driver sigue contando. La compactacion de los buferes del juego (la de 8 GB: "764 de 1616 MiB libres" tras dos
+	// viajes) vacia bloques y los devuelve.
 	if (const char* defrag = std::getenv("KYTY_BUFFER_DEFRAG");
-	    defrag == nullptr ? small_video_memory : std::strcmp(defrag, "0") != 0) {
+	    defrag == nullptr ? (small_video_memory || g_total_cap_bytes != 0) : std::strcmp(defrag, "0") != 0) {
 		VkBufferCreateInfo buffer {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
 		buffer.size  = uint64_t {64} << 10u;
 		buffer.usage = static_cast<VkBufferUsageFlags>(AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress);
@@ -223,6 +228,11 @@ bool GraphicContext::CreateAllocator() {
 }
 
 static void DestroyImagePool(VmaAllocator allocator);
+namespace {
+struct PooledImage;
+void FlushImageDestroys();                                          // (vram-total, abajo)
+void QueueImageDestroy(VmaAllocator allocator, const PooledImage& item); // (vram-total, abajo)
+} // namespace
 static uint64_t PoolNowMs() {
 	return static_cast<uint64_t>(
 	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -236,6 +246,7 @@ void GraphicContext::DestroyAllocator() {
 	g_report_allocator         = nullptr;
 	g_report_context           = nullptr;
 	FlushBufferReclaimer();
+	FlushImageDestroys(); // (vram-total)
 	DestroyImagePool(allocator);
 	if (game_buffer_pool != nullptr) {
 		// (Only empty: a buffer still alive frees its memory into it later.)
@@ -450,23 +461,108 @@ static void DestroyImagePool(VmaAllocator allocator) {
 }
 
 void GraphicContext::TrimImagePool() {
+	FlushImageDestroys(); // (vram-total: lo que el hilo aparte aun no habia devuelto, antes de reintentar)
 	if (allocator != nullptr) DestroyImagePool(allocator);
 }
 
+// (vram-total) Las imagenes muertas que suelta el tope se destruyen en un hilo aparte: si la ultima de un bloque de VMA
+// sale, VMA devuelve el bloque al driver (vkFreeMemory, hasta ~18 ms en Windows segun la compactacion de buferes): fuera
+// del hilo de la GPU, sin tirones. Son imagenes que ya nadie usa (el pool solo guarda las que la GPU acabo). VMA es
+// seguro entre hilos; FlushImageDestroys espera a que acabe (DestroyAllocator).
+namespace {
+// (En el monton y sin destruir nunca: al salir el hilo sigue esperando, y destruir una condicion con alguien esperando
+// cuelga la salida en Linux.)
+struct DestroyState {
+	std::mutex               mutex;
+	std::condition_variable  wake, done;
+	std::vector<PooledImage> queue;
+	size_t                   busy   = 0;
+	bool                     thread = false;
+};
+DestroyState& Destroys() {
+	static auto* state = new DestroyState;
+	return *state;
+}
+
+void DestroyWorker(VmaAllocator allocator) {
+	LocalPlatform::SetThreadName("Kyty.VramFree");
+	auto& d = Destroys();
+	for (;;) {
+		std::vector<PooledImage> work;
+		{
+			std::unique_lock lock(d.mutex);
+			d.wake.wait(lock, [&] { return !d.queue.empty(); });
+			work.swap(d.queue);
+			d.busy = work.size();
+		}
+		for (const auto& item: work) vmaDestroyImage(allocator, item.image, item.allocation);
+		{
+			std::scoped_lock lock(d.mutex);
+			d.busy = 0;
+		}
+		d.done.notify_all();
+	}
+}
+
+void QueueImageDestroy(VmaAllocator allocator, const PooledImage& item) {
+	auto& d = Destroys();
+	{
+		std::scoped_lock lock(d.mutex);
+		if (!d.thread) {
+			d.thread = true;
+			std::thread(DestroyWorker, allocator).detach();
+		}
+		d.queue.push_back(item);
+	}
+	d.wake.notify_one();
+}
+
+void FlushImageDestroys() {
+	auto&            d = Destroys();
+	std::unique_lock lock(d.mutex);
+	d.done.wait(lock, [&] { return d.queue.empty() && d.busy == 0; });
+}
+} // namespace
+
 uint64_t GraphicContext::TrimIdleImagePool(uint64_t bytes, uint64_t idle_ms, uint32_t max_images) {
 	if (allocator == nullptr || bytes == 0 || max_images == 0) return 0;
-	std::scoped_lock lock(g_image_pool_mutex);
-	const uint64_t   now   = PoolNowMs();
-	uint64_t         freed = 0;
-	size_t           end   = 0; // (el pool va del mas viejo al mas nuevo: se quitan los primeros)
-	while (end < g_image_pool.size() && end < max_images && freed < bytes && now >= g_image_pool[end].pooled_ms + idle_ms) {
-		vmaDestroyImage(allocator, g_image_pool[end].image, g_image_pool[end].allocation);
-		freed += g_image_pool[end].bytes;
-		end++;
+	std::vector<PooledImage> taken;
+	{
+		std::scoped_lock lock(g_image_pool_mutex);
+		const uint64_t   now = PoolNowMs();
+		uint64_t         sum = 0;
+		size_t           end = 0; // (el pool va del mas viejo al mas nuevo: se quitan los primeros)
+		while (end < g_image_pool.size() && end < max_images && sum < bytes && now >= g_image_pool[end].pooled_ms + idle_ms)
+			sum += g_image_pool[end++].bytes;
+		taken.assign(g_image_pool.begin(), g_image_pool.begin() + static_cast<std::ptrdiff_t>(end));
+		g_image_pool.erase(g_image_pool.begin(), g_image_pool.begin() + static_cast<std::ptrdiff_t>(end));
+		g_image_pool_bytes -= std::min(g_image_pool_bytes, sum);
 	}
-	g_image_pool.erase(g_image_pool.begin(), g_image_pool.begin() + static_cast<std::ptrdiff_t>(end));
-	g_image_pool_bytes -= std::min(g_image_pool_bytes, freed);
+	if (taken.empty()) return 0;
+	uint64_t freed = 0;
+	for (const auto& item: taken) freed += item.bytes;
+	for (const auto& item: taken) QueueImageDestroy(allocator, item);
 	return freed;
+}
+
+void GraphicContext::VideoMemoryBlocks(VideoMemoryBlockStats* out) const {
+	*out = {};
+	if (allocator == nullptr) return;
+	VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
+	vmaGetHeapBudgets(allocator, budgets);
+	for (uint32_t heap = 0; heap < physical_device_memory_properties.memoryHeapCount; heap++) {
+		if (!(physical_device_memory_properties.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal)) continue;
+		out->block_bytes += budgets[heap].statistics.blockBytes;
+		out->allocation_bytes += budgets[heap].statistics.allocationBytes;
+		out->blocks += budgets[heap].statistics.blockCount;
+		out->allocations += budgets[heap].statistics.allocationCount;
+	}
+	if (game_buffer_pool != nullptr) {
+		VmaStatistics statistics {};
+		vmaGetPoolStatistics(allocator, game_buffer_pool, &statistics);
+		out->buffer_block_bytes      = statistics.blockBytes;
+		out->buffer_allocation_bytes = statistics.allocationBytes;
+	}
 }
 
 uint64_t GraphicContext::ImagePoolBytes() {
@@ -746,7 +842,9 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 		g_image_pool_bytes += allocation_info.size;
 		while (g_image_pool_bytes > g_image_pool_limit && !g_image_pool.empty()) {
 			auto& oldest = g_image_pool.front();
-			vmaDestroyImage(allocator, oldest.image, oldest.allocation);
+			// (vram-total) Con el tope total, al hilo aparte (sin tirones si vacia un bloque); sin el, como antes.
+			if (g_total_cap_bytes != 0) QueueImageDestroy(allocator, oldest);
+			else vmaDestroyImage(allocator, oldest.image, oldest.allocation);
 			g_image_pool_bytes -= oldest.bytes;
 			g_image_pool.erase(g_image_pool.begin());
 		}
