@@ -81,6 +81,28 @@ static inline void CuentaPipelinePartida(bool from_store, bool render) {
 #include <vector>
 #include <xxhash.h>
 
+#include "sim-cpus.h" // (bloques: KYTY_SIM_CPUS en los repartos de fondo)
+
+// (bloques) Las CPUs que cuentan los repartos de fondo (traduccion adelantada de shaders, warmup al lado del juego,
+// hilos de compilacion): las simuladas con KYTY_SIM_CPUS (sim-cpus.h), como ya hacian la precompilacion y el warmup
+// delante del juego (sim-cpus2). Antes contaban hardware_concurrency: con KYTY_SIM_CPUS=12 en un 9950X3D (32 CPUs)
+// eran 16 hilos de traduccion + 16 de warmup al lado del juego metidos en las 12 CPUs del proceso, que en un PC de 12
+// hilos de verdad son 2 y 2. Log 20261221-014852-678 (4K, 12 hilos simulados): los tirones al entrar en Boletaria
+// (bloque 20070) de 72,6/48,1/126,9/198,2 ms (render idle 59,6/38,3/113,2 ms: el juego tarde; [lecturas-gpu] 48
+// ms/fot en vez de 2-13; la de 198 ms, el hilo de render 119 de sus 133 muestras en el safepoint del weave esperando
+// a un worker) caen entre "translate on 16 threads" y "all 10325 programs translated"; con la traduccion acabada
+// antes de entrar al mundo (log 20261221-004450-059) esos tirones no salen. Sin KYTY_SIM_CPUS nada cambia
+// (SimCpus::Logical da las reales). KYTY_SIM_CPUS_FONDO=0: como antes (todas las CPUs del PC aunque se simulen
+// menos).
+static uint32_t BackgroundCpus() {
+	const uint32_t real = std::max(1u, std::thread::hardware_concurrency());
+	static const bool sim_on = [] {
+		const char* value = std::getenv("KYTY_SIM_CPUS_FONDO");
+		return value == nullptr || *value == '\0' || *value != '0';
+	}();
+	return sim_on ? std::max(1u, SimCpus::Logical(real)) : real;
+}
+
 extern "C" {
 // 1: find graphics pipelines through a block-hashed index of the full key.
 volatile std::atomic<uint32_t> kyty_local_pipeline_index_mode {1};
@@ -2158,7 +2180,7 @@ struct PipelineCache::ProgramCache {
 	// 120+ s instead of 20 s to load 1-1 (start-up to the game 264-300 s; with 4: 107 s), and with a 16-thread warmup
 	// showed the intro after 74-100 s instead of 24 s (2 threads); half the CPUs at most (a 32-CPU desktop keeps 16).
 	static uint32_t SpareThreads() {
-		const uint32_t cpus = std::max(1u, std::thread::hardware_concurrency());
+		const uint32_t cpus = BackgroundCpus(); // (bloques: las simuladas con KYTY_SIM_CPUS)
 		return std::clamp(cpus > 12u ? cpus - 12u : 2u, 2u, std::max(2u, cpus / 2u));
 	}
 
@@ -4314,7 +4336,7 @@ PipelineCache::CompileWorkers& PipelineCache::Workers() {
 	if (m_compile_workers == nullptr) {
 		// The native XPR variants a new area brings (hundreds, ~100 ms each in no cache, unoptimized or not): two
 		// threads queued them for seconds (their draws on the normal path meanwhile). Background threads.
-		m_compile_workers = std::make_unique<CompileWorkers>(std::max(2u, std::thread::hardware_concurrency() / 4u), true);
+		m_compile_workers = std::make_unique<CompileWorkers>(std::max(2u, BackgroundCpus() / 4u), true);
 	}
 	return *m_compile_workers;
 }
@@ -4322,7 +4344,7 @@ PipelineCache::CompileWorkers& PipelineCache::Workers() {
 PipelineCache::CompileWorkers& PipelineCache::TableWorkers() {
 	if (m_table_workers == nullptr) {
 		// As many as the shader prefetch's (background threads: they take no time the game's threads want).
-		m_table_workers = std::make_unique<CompileWorkers>(std::max(2u, std::thread::hardware_concurrency() / 2u), true);
+		m_table_workers = std::make_unique<CompileWorkers>(std::max(2u, BackgroundCpus() / 2u), true);
 	}
 	return *m_table_workers;
 }
@@ -4330,7 +4352,7 @@ PipelineCache::CompileWorkers& PipelineCache::TableWorkers() {
 PipelineCache::CompileWorkers& PipelineCache::AheadWorkers() {
 	if (m_ahead_workers == nullptr) {
 		// (A quarter of the table workers': background threads, behind nothing a draw waits for.)
-		m_ahead_workers = std::make_unique<CompileWorkers>(std::max(1u, std::thread::hardware_concurrency() / 8u), true);
+		m_ahead_workers = std::make_unique<CompileWorkers>(std::max(1u, BackgroundCpus() / 8u), true);
 	}
 	return *m_ahead_workers;
 }
@@ -4344,7 +4366,7 @@ PipelineCache::CompileWorkers& PipelineCache::FondoWorkers() {
 
 PipelineCache::CompileWorkers& PipelineCache::OptimizeWorkers() {
 	if (m_optimize_workers == nullptr) {
-		m_optimize_workers = std::make_unique<CompileWorkers>(std::max(2u, std::thread::hardware_concurrency() / 4u), true);
+		m_optimize_workers = std::make_unique<CompileWorkers>(std::max(2u, BackgroundCpus() / 4u), true);
 	}
 	return *m_optimize_workers;
 }
