@@ -57,6 +57,10 @@ struct MaterializeReport {
 	uint32_t    dropped_candidates = 0;
 	uint32_t    dropped_shapes     = 0;
 	std::string dropped_summary;
+	// KYTY_FMASK_INDIRECTO: an indirect table lost a candidate the rule before kept (FinishIndirectImage): a specialization
+	// the rule before never made (it failed, or took a dimension the shader does not sample), compiled off the render
+	// thread (KYTY_FMASK_FONDO, pipelineCache.cpp) while its dispatches are skipped as before.
+	bool        fmask_changed      = false;
 };
 
 // Rendering-thread owned, tied to one immutable ResourcePlan. Only shader
@@ -78,6 +82,14 @@ struct ResourceSpecializationGuard {
 	bool compact_images = false;
 	uint64_t publication = 0;
 };
+
+// KYTY_FMASK_FONDO (default 1; 0 off): a compute specialization only KYTY_FMASK_INDIRECTO makes (MaterializeReport::
+// fmask_changed) is translated and its pipeline compiled on one low-priority worker, its dispatches skipped meanwhile as
+// they were before (pipelineCache.cpp). KYTY_FMASK_INDIRECTO left unset follows it.
+[[nodiscard]] bool FmaskFondoOn();
+// Set around a materialization: the rule before KYTY_FMASK_INDIRECTO (every candidate kept), and no stderr line for a
+// specialization that fails (pipelineCache.cpp's FondoLegacy: what the dispatch ran before, while the new one compiles).
+inline thread_local bool t_fmask_legacy = false;
 
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization,

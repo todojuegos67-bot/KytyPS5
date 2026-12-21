@@ -376,6 +376,17 @@ public:
 	// (native bindings, for table mode programs).
 	[[nodiscard]] Pipeline* TryCreateComputePipeline(const ShaderComputeInputInfo& input_info,
 	                                                 const ShaderProgram&          compute_program);
+	// KYTY_FMASK_FONDO (default 1): the normal path's pipeline of a compute program whose specialization the rule before
+	// KYTY_FMASK_INDIRECTO never made (t_fmask_changed), compiled on a compile worker with the main driver cache; null
+	// while it compiles (the dispatch is skipped, as the rule before skipped it). Its recipe goes to the warmup file.
+	[[nodiscard]] Pipeline* TryCreateComputePipelineFondo(const ShaderComputeInputInfo& input_info,
+	                                                      const ShaderProgram&          compute_program);
+	// This thread's last GetComputeProgram materialized a specialization the rule before never made (MaterializeReport::
+	// fmask_changed) and KYTY_FMASK_FONDO is on: its pipeline is made by TryCreateComputePipelineFondo.
+	static inline thread_local bool t_fmask_changed = false;
+	// The same for this thread's last table-mode GetComputeProgram: its TryCreateComputePipeline (made right after it) goes
+	// to the background thread.
+	static inline thread_local bool t_fmask_changed_table = false;
 	// The optimized builds finished since replace their unoptimized pipelines (at each flip: the draws of native
 	// XPR records hold their pipelines and look nothing up). GPU thread.
 	// Each flip (from the CPU or the GPU's commands): optimized builds in place, shader plans unused for a while out of
@@ -540,6 +551,7 @@ private:
 	void DropTableAheadUnmet();
 	struct PendingComputePipeline;
 	std::unordered_map<uint64_t, std::shared_ptr<PendingComputePipeline>> m_pending_compute_pipelines;
+	std::unordered_map<uint64_t, std::shared_ptr<PendingComputePipeline>> m_fondo_compute_pipelines; // (KYTY_FMASK_FONDO)
 	std::unique_ptr<CompileWorkers> m_compile_workers;
 	std::shared_ptr<const std::atomic<bool>> m_pipeline_waiting; // (PipelineWaiting)
 	// Table mode programs and pipelines (src/local/table-xpr.inc): a new area brings hundreds, which ahead of the
@@ -552,6 +564,7 @@ private:
 	// The optimized builds of pipelines in use unoptimized (BuildOptimized): background threads of their own, so a
 	// pipeline a draw waits for is never queued behind them (0.1-4 s each).
 	std::unique_ptr<CompileWorkers> m_optimize_workers;
+	std::unique_ptr<CompileWorkers> m_fondo_workers; // (KYTY_FMASK_FONDO: one thread, below normal priority)
 	// Unoptimized pipelines whose optimized build is pending, and those it replaced (recorded commands
 	// may still use them).
 	std::vector<Pipeline*>    m_optimizing;
@@ -627,6 +640,7 @@ private:
 	CompileWorkers& TableWorkers();
 	CompileWorkers& AheadWorkers(); // (mode 4: the table programs and pipelines made ahead of their draws)
 	CompileWorkers& OptimizeWorkers();
+	CompileWorkers& FondoWorkers();
 	void            BuildOptimized(Pipeline& pipeline, std::function<void(Pipeline&)> build);
 	void            PromoteOptimized();
 	// At each flip: with the video memory in use near the GPU's budget, the pipelines no binding used for a while leave

@@ -399,9 +399,20 @@ thread_local std::string* g_unevaluated = nullptr;
 // A failed evaluation without a caller to take it back (draws, direct dispatches): the caller skips the work
 // (TakeMaterializationFailure) instead of the game ending over one draw whose tables hold a stale pointer.
 thread_local bool g_materialization_failed = false;
+// The last materialization's MaterializeReport::fmask_changed (ReportMaterialization; GetComputeProgram clears it first).
+thread_local bool g_fmask_changed = false;
+
+// KYTY_FMASK_FONDO (ShaderRecompiler::IR::FmaskFondoOn; default 1). A compute specialization the rule before
+// KYTY_FMASK_INDIRECTO never made (an indirect table that lost a candidate the rule before kept: the GI volume tables of
+// 6be32a28a3623a8b, db63cac096be744a and the rest, whose dispatches that rule skipped) is translated and its pipeline
+// compiled on FondoWorkers (one thread, below normal priority); its dispatches are skipped meanwhile, as that rule skipped
+// them. Log 20261221-004450-059: on the render thread, 0.4 to 7.6 s a pipeline and 25-72 ms a translation's front,
+// frames of 2.4 and 16.3 s.
+using ShaderRecompiler::IR::FmaskFondoOn;
 
 bool ReportMaterialization(const char* label, ShaderType stage, uint64_t hash,
                            const ShaderRecompiler::IR::MaterializeReport& report, bool ok) {
+	g_fmask_changed = ok && report.fmask_changed;
 	if (!ok) {
 		auto message = fmt::format("shader resource materialization failed: stage={} hash=0x{:016x} reason={}\n",
 		                           static_cast<uint32_t>(stage), hash, report.reason);
@@ -797,6 +808,14 @@ struct PipelineCache::ProgramCache {
 		std::vector<PrefetchedModule> prefetched;
 		// Table mode permutations being translated.
 		std::vector<std::shared_ptr<TableJob>> table_jobs;
+		// KYTY_FMASK_FONDO: normal permutations of new specializations (MaterializeReport::fmask_changed) being translated.
+		struct FondoJob {
+			std::shared_ptr<TableJob>                    job;   // (the table job's worker body; options.table_mode false)
+			ShaderRecompiler::IR::ResourceSpecialization exact; // the materialized one (the job's may be its portable form)
+			uint32_t                                     push_data_cursor = 0;
+			std::chrono::steady_clock::time_point        posted;
+		};
+		std::vector<std::shared_ptr<FondoJob>> fondo_jobs;
 		// The plan out of memory (SweepPlans): its bytes, whether only they hold it, its linear SRT plan meanwhile (made
 		// from the plan alone: rebuilding it took ~1 ms), the sweep of its last use.
 		SpilledPlan                                                 plan_spilled;
@@ -1140,6 +1159,7 @@ struct PipelineCache::ProgramCache {
 	// Runs a job on the pipeline cache's compile workers (set by PipelineCache); `background`: a plan preload or housekeeping
 	// (mode 4: the table workers' background lane).
 	std::function<void(std::function<void()>, bool)> push_job;
+	std::function<void(std::function<void()>)>       push_fondo; // (KYTY_FMASK_FONDO: PipelineCache::FondoWorkers)
 	// The last table mode Get found its permutation still translating (empty, not refused), and that translation's
 	// completion. Mode 0: the members, as the base (only the GPU thread looks programs up). Under a speculation, per
 	// thread (spec_worker_sets: a speculation's set build looks programs up beside the GPU thread; each reads the
@@ -1206,6 +1226,84 @@ struct PipelineCache::ProgramCache {
 	}
 	void UncountPermutations(ShaderType stage, size_t removed) {
 		if (permutations_counted) permutation_counts[static_cast<size_t>(stage)] -= removed;
+	}
+	// KYTY_FMASK_FONDO: a lookup refused while its permutation (or pipeline) is made on a worker; the dispatch is skipped
+	// (renderCompute), as when the rule before failed its materialization.
+	static ShaderProgram FondoPending() {
+		static const std::string text =
+		    "[fmask-fondo] specialization compiling on a worker (KYTY_FMASK_FONDO): skipped meanwhile, as before\n";
+		if (g_unevaluated != nullptr) *g_unevaluated = text;
+		else g_materialization_failed = true;
+		return {};
+	}
+	// KYTY_FMASK_FONDO: the normal permutation of `specialization` (at `push_data_cursor`) of a compute program, translated by
+	// a table worker (RunTableJob, as the sync path's TranslateProgram and CompilePermutation, its portable form as there):
+	// false while it is not done (posted at the first call), or when it was refused (its dispatches stay skipped, as
+	// before); true once its permutation is the source's last one.
+	bool FondoCompute(SourceEntry& source, const ShaderParams& params, const ShaderRecompiler::CompileOptions& options,
+	                  const ShaderComputeInputInfo& input_info,
+	                  const ShaderRecompiler::IR::ResourceSpecialization& specialization, uint32_t push_data_cursor) {
+		auto found = std::ranges::find_if(source.fondo_jobs, [&](const auto& fondo) {
+			return fondo->push_data_cursor == push_data_cursor && fondo->exact == specialization;
+		});
+		if (found == source.fondo_jobs.end()) {
+			if (params.code_unread) return false;
+			auto fondo              = std::make_shared<SourceEntry::FondoJob>();
+			fondo->exact            = specialization;
+			fondo->push_data_cursor = push_data_cursor;
+			fondo->posted           = std::chrono::steady_clock::now();
+			auto job                = std::make_shared<TableJob>();
+			job->specialization     = specialization;
+			if (auto portable = specialization; ShaderRecompiler::IR::PortableFormats(source.resource_plan.info, portable))
+				job->specialization = std::move(portable);
+			job->push_data_cursor = push_data_cursor;
+			job->code.assign(params.code.begin(), params.code.end());
+			job->back_code.assign(params.back_code.begin(), params.back_code.end());
+			job->user_data                  = params.user_data;
+			job->options                    = options;
+			job->options.table_mode         = false;
+			job->options.user_data          = job->user_data;
+			job->options.back_code          = job->back_code;
+			job->options.input_info         = {};
+			job->compute                    = input_info;
+			job->options.input_info.compute = &job->compute;
+			fondo->job                      = job;
+			source.fondo_jobs.push_back(fondo);
+			if (push_fondo) push_fondo([job, device = device] { RunTableJob(*job, device); });
+			else push_job([job, device = device] { RunTableJob(*job, device); }, false);
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1, std::memory_order_relaxed) < 32)
+				std::printf("[fmask-fondo] CS %016llx: especializacion nueva traduciendose en segundo plano (sus dispatches se "
+				            "saltan mientras, como antes)\n",
+				            static_cast<unsigned long long>(params.hash));
+			return false;
+		}
+		auto& fondo = **found;
+		if (!fondo.job->done.load(std::memory_order_acquire)) return false;
+		if (!fondo.job->result) {
+			if (!fondo.job->taken) {
+				fondo.job->taken = true; // (logged once; kept: its dispatches stay skipped)
+				std::printf("[fmask-fondo] CS %016llx: traduccion rechazada, sus dispatches se siguen saltando: %s",
+				            static_cast<unsigned long long>(params.hash), fondo.job->refused.c_str());
+			}
+			return false;
+		}
+		const ShaderParams job_params {.code = fondo.job->code, .user_data = fondo.job->user_data, .hash = params.hash,
+		                               .back_code = fondo.job->back_code};
+		auto permutation = FinishPermutation(job_params, fondo.job->options, *fondo.job->result, std::move(fondo.job->info),
+		                                     ShaderRecompiler::IR::ResourceSpecialization {fondo.job->specialization},
+		                                     fondo.job->module);
+		permutation.specialization = fondo.exact;
+		fondo.job->taken           = true;
+		source.permutations.push_back(std::move(permutation));
+		CountPermutations(ShaderType::Compute, 1);
+		static std::atomic<uint32_t> logged {0};
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 32)
+			std::printf("[fmask-fondo] CS %016llx: traducida en segundo plano (%.0f ms desde el primer dispatch)\n",
+			            static_cast<unsigned long long>(params.hash),
+			            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - fondo.posted).count());
+		source.fondo_jobs.erase(found);
+		return true;
 	}
 	// KYTY_SPEC_PAIR_PUSH_FIT (switch on only): this thread's last table lookup (Get) returned the refusal made at its own
 	// cursor because the shader data did not fit the push constants. Cleared by GetGraphicsPrograms before the vertex
@@ -3052,7 +3150,12 @@ struct PipelineCache::ProgramCache {
 					job->options.input_info.compute = &job->compute;
 				}
 				jobs.push_back(job);
-				push_job([job, device = device] { RunTableJob(*job, device); }, false);
+				// (KYTY_FMASK_FONDO: the table form of a specialization only KYTY_FMASK_INDIRECTO makes, on the one
+				// background thread too.)
+				if (stage == ShaderType::Compute && g_fmask_changed && FmaskFondoOn() && push_fondo)
+					push_fondo([job, device = device] { RunTableJob(*job, device); });
+				else
+					push_job([job, device = device] { RunTableJob(*job, device); }, false);
 				Pending() = true;
 				Waiting() = std::shared_ptr<const std::atomic<bool>>(job, &job->done);
 				return {};
@@ -3147,10 +3250,47 @@ struct PipelineCache::ProgramCache {
 		bool       translated_here = false;
 		double     translate_ms    = 0.0;
 		const auto adopt = [&] { return AdoptPrefetchedModule(entry->second, options, specialization, push_data_cursor); };
-		const bool need_translation = entry == programs.end() ||
-		                              (adopt() == nullptr && (!TakePrefetchedModules(entry->second, params) || adopt() == nullptr));
+		bool need_translation = entry == programs.end() ||
+		                        (adopt() == nullptr && (!TakePrefetchedModules(entry->second, params) || adopt() == nullptr));
 		if (need_translation && adopt_only) return {};
 		if (adopt_only) ++PipelineCache::t_adopt_adopted;
+		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+			// KYTY_FMASK_FONDO: a specialization the rule before never made, translated on a worker (FondoCompute); adopted
+			// here once done (the source's last permutation, recorded below as a translated one).
+			if (need_translation && !table_mode && entry != programs.end() && g_fmask_changed && FmaskFondoOn()) {
+				if (!FondoCompute(entry->second, params, options, input_info, specialization, push_data_cursor)) {
+					// Meanwhile what the dispatch ran before: the rule before's specialization, when its permutation is
+					// here (its pipeline as this one's, TryCreateComputePipelineFondo: none compiled on this thread); a
+					// failure (FMASK) or one not here: skipped, as the rule before skipped it or compiled it here.
+					ShaderRecompiler::IR::ResourceSpecialization legacy;
+					ShaderRecompiler::IR::MaterializeReport      legacy_report;
+					ShaderRecompiler::IR::t_fmask_legacy = true;
+					const bool legacy_ok = ShaderRecompiler::IR::MaterializeResources(
+					    entry->second.resource_plan, runtime, resources, legacy, &legacy_report);
+					ShaderRecompiler::IR::t_fmask_legacy = false;
+					if (legacy_ok) {
+						const auto found = std::ranges::find_if(entry->second.permutations, [&](const Permutation& candidate) {
+							const auto& layout = candidate.program.bindings;
+							return !candidate.table_mode && !candidate.table_reduced && candidate.handle &&
+							       candidate.specialization == legacy &&
+							       layout.push_data_start_dword ==
+							           ShaderRecompiler::IR::PushData::StartFor(push_data_cursor, layout.ShaderDataDwords());
+						});
+						if (found != entry->second.permutations.end()) {
+							static std::atomic<uint32_t> logged {0};
+							if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+								std::printf("[fmask-fondo] CS %016llx: mientras, la especializacion de antes (como hasta ahora)\n",
+								            static_cast<unsigned long long>(params.hash));
+							publish_stage(found->program);
+							found->program.bindings.AdvancePushData(push_data_cursor);
+							return found->handle;
+						}
+					}
+					return FondoPending();
+				}
+				need_translation = false;
+			}
+		}
 		if (need_translation) {
 			translated_here = true;
 			// With the slow-call log: the translation's specialization-independent part (front) and
@@ -3190,6 +3330,16 @@ struct PipelineCache::ProgramCache {
 					entry = programs.try_emplace(lookup_key, std::move(resource_plan)).first;
 					entry->second.plan_use      = plan_clock;
 					entry->second.source_digest = SourceDigest(params.code, params.back_code);
+					if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+						// KYTY_FMASK_FONDO: the program's plan (this translation's) kept; the specialization's permutation made
+						// on a worker (FondoCompute), as for a known program.
+						if (!table_mode && g_fmask_changed && FmaskFondoOn()) {
+							(void)FondoCompute(entry->second, params, options, input_info, specialization, push_data_cursor);
+							render_translations++;
+							render_translate_ms += translate_ms;
+							return FondoPending();
+						}
+					}
 				}
 				// A specialization met for the first time whose formatted buffers can decode their formats at
 				// run time gets the portable module (IR::PortableFormats) under its own specialization: the
@@ -4185,6 +4335,13 @@ PipelineCache::CompileWorkers& PipelineCache::AheadWorkers() {
 	return *m_ahead_workers;
 }
 
+// KYTY_FMASK_FONDO's translations and pipelines (FondoCompute, TryCreateComputePipelineFondo): one background thread
+// (below normal priority, off KYTY_RENDER_CPUS), so they take no more than one core from the game.
+PipelineCache::CompileWorkers& PipelineCache::FondoWorkers() {
+	if (m_fondo_workers == nullptr) m_fondo_workers = std::make_unique<CompileWorkers>(1u, true);
+	return *m_fondo_workers;
+}
+
 PipelineCache::CompileWorkers& PipelineCache::OptimizeWorkers() {
 	if (m_optimize_workers == nullptr) {
 		m_optimize_workers = std::make_unique<CompileWorkers>(std::max(2u, std::thread::hardware_concurrency() / 4u), true);
@@ -4606,12 +4763,18 @@ void PipelineCache::FinishCompileWorkers() {
 	m_optimize_workers.reset();
 	m_table_workers.reset();
 	m_compile_workers.reset();
+	m_fondo_workers.reset(); // (a background pool: what is still queued is dropped, the running job finished)
 	for (auto& [key, pending]: m_pending_graphics_pipelines) {
 		if (pending->done.load(std::memory_order_acquire) && pending->pipeline->pipeline != nullptr) {
 			m_graphics_pipelines.emplace(key, std::move(pending->pipeline));
 		}
 	}
 	m_pending_graphics_pipelines.clear();
+	for (auto& [id, pending]: m_fondo_compute_pipelines) { // (KYTY_FMASK_FONDO: destroyed with the rest)
+		if (pending->done.load(std::memory_order_acquire) && pending->pipeline->pipeline != nullptr)
+			m_compute_pipelines.emplace(id, std::move(pending->pipeline));
+	}
+	m_fondo_compute_pipelines.clear();
 }
 
 // The compiler inputs the static precompile compiled, as a warmup file: what the shader prefetch
@@ -4660,6 +4823,7 @@ PipelineCache::PipelineCache(GraphicContext& graphics)
 		TableWorkers().Push(std::move(job), low ? CompileWorkers::Lane::Background : CompileWorkers::Lane::Asked);
 	};
 	m_program_cache->push_ahead = [this](std::function<void()> job) { AheadWorkers().Push(std::move(job)); };
+	m_program_cache->push_fondo = [this](std::function<void()> job) { FondoWorkers().Push(std::move(job)); };
 	// (Mode 4, under m_mutex, from ProgramCache::PipelinesAhead) A recorded pair's table pipelines, one per recipe, put where
 	// the draw's TryCreateGraphicsPipeline puts its own compile (m_pending_graphics_pipelines, by the key it builds: the
 	// recipe's rendering, vertex input and static parameters, the pair's table programs, native bindings) and built on the
@@ -6149,8 +6313,11 @@ ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs
 	m_program_cache->ClearTable();
 	uint32_t          push_data_cursor = 0;
 	g_unevaluated     = unevaluated;
+	g_fmask_changed   = false;
 	const auto program = m_program_cache->Get(params, input_info, push_data_cursor, table_mode, table_portable);
 	g_unevaluated     = nullptr;
+	t_fmask_changed   = program && !table_mode && g_fmask_changed && FmaskFondoOn();
+	t_fmask_changed_table = table_mode && g_fmask_changed && FmaskFondoOn();
 	return program;
 }
 
@@ -7023,7 +7190,9 @@ PipelineCache::Pipeline* PipelineCache::TryCreateComputePipeline(const ShaderCom
 	job->module     = compute_program.module;
 	m_pending_compute_pipelines.emplace(compute_program.id, job);
 	m_table_pipeline_jobs.fetch_add(1, std::memory_order_relaxed);
-	TableWorkers().Push([this, job] { // (table dispatches' pipelines)
+	// (KYTY_FMASK_FONDO: the table pipeline of a specialization only KYTY_FMASK_INDIRECTO makes - this thread's last table
+	// GetComputeProgram's, which its callers make just before - on the one background thread.)
+	(t_fmask_changed_table ? FondoWorkers() : TableWorkers()).Push([this, job] { // (table dispatches' pipelines)
 		SlowLog::Scope slow([&](double ms) {
 			std::printf("SLOW AsyncComputePipeline %.1f ms table CS=0x%016llx\n", ms,
 			            static_cast<unsigned long long>(job->input_info.stage.program->shader_hash));
@@ -7043,6 +7212,60 @@ PipelineCache::Pipeline* PipelineCache::TryCreateComputePipeline(const ShaderCom
 	});
 	LiveCounters::Add(LiveCounters::AsyncPipelines);
 	m_pipeline_waiting = std::shared_ptr<const std::atomic<bool>>(job, &job->done);
+	return nullptr;
+}
+PipelineCache::Pipeline* PipelineCache::TryCreateComputePipelineFondo(const ShaderComputeInputInfo& input_info,
+                                                                      const ShaderProgram&          compute_program) {
+	EXIT_IF(!compute_program);
+	Common::LockGuard lock(m_mutex);
+	PromoteOptimized();
+	if (auto iter = m_compute_pipelines.find(compute_program.id); iter != m_compute_pipelines.end())
+		return iter->second.get();
+	if (auto pending = m_fondo_compute_pipelines.find(compute_program.id); pending != m_fondo_compute_pipelines.end()) {
+		if (!pending->second->done.load(std::memory_order_acquire)) return nullptr;
+		auto finished = std::move(pending->second->pipeline);
+		m_fondo_compute_pipelines.erase(pending);
+		EXIT_NOT_IMPLEMENTED(finished->pipeline == nullptr || finished->pipeline_layout == nullptr);
+		auto [iter, inserted] = m_compute_pipelines.emplace(compute_program.id, std::move(finished));
+		EXIT_IF(!inserted);
+		// (As CreateComputePipeline: the recipe, so the next start builds it before the game.)
+		LocalShaderWarmup::PipelineRecord recipe;
+		recipe.compute = m_program_cache->RecordedIndex(compute_program);
+		if (recipe.compute != LocalShaderWarmup::NoShader) {
+			m_program_cache->warmup.AddPipeline(recipe);
+			iter->second->recipe = LocalShaderWarmup::RecipeKey(recipe);
+		}
+		static std::atomic<uint32_t> logged {0};
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 32)
+			std::printf("[fmask-fondo] CS %016llx: pipeline lista, sus dispatches vuelven a ejecutarse\n",
+			            static_cast<unsigned long long>(input_info.stage.program != nullptr
+			                                                ? input_info.stage.program->shader_hash
+			                                                : 0));
+		return iter->second.get();
+	}
+	auto job        = std::make_shared<PendingComputePipeline>();
+	job->input_info = input_info;
+	job->module     = compute_program.module;
+	m_fondo_compute_pipelines.emplace(compute_program.id, job);
+	FondoWorkers().Push([this, job] {
+		SlowLog::Scope slow([&](double ms) {
+			std::printf("SLOW AsyncComputePipeline %.1f ms fondo CS=0x%016llx\n", ms,
+			            static_cast<unsigned long long>(job->input_info.stage.program->shader_hash));
+		}, SlowLog::HitchThreshold());
+		CreatePipelineInternal(m_graphics, *job->pipeline, job->input_info, job->module, m_driver_cache,
+		                       PipelineBuild::Full);
+		const bool from_store = LastPipelineFromStore();
+		CuentaPipelinePartida(from_store, false); // (shcache)
+		if (KeepsRemake(m_graphics, *job->pipeline, from_store)) {
+			job->pipeline->remake = std::make_shared<const std::function<void(Pipeline&)>>(
+			    [this, input_info = job->input_info, module = job->module](Pipeline& target) {
+				    CreatePipelineInternal(m_graphics, target, input_info, module, m_driver_cache, PipelineBuild::Full);
+			    });
+		}
+		MainPipelineDone();
+		job->done.store(true, std::memory_order_release);
+	});
+	LiveCounters::Add(LiveCounters::AsyncPipelines);
 	return nullptr;
 }
 #ifdef KYTY_STATIC_PRECOMPILE

@@ -26,6 +26,15 @@ volatile std::atomic<uint32_t> kyty_local_specialization_guard_mode {1};
 }
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
+
+bool FmaskFondoOn() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_FMASK_FONDO");
+		return value == nullptr || *value == '\0' || value[0] != '0';
+	}();
+	return on;
+}
+
 namespace {
 
 constexpr uint64_t AddressMask            = 0x0000ffffffffffffull;
@@ -42,6 +51,9 @@ struct IndirectImage {
 	std::string                  dropped_summary;
 	uint32_t                     stale_fmask        = 0; // (StaleIndirectCandidate: FMASK surfaces nulled)
 	uint32_t                     stale_dimension    = 0; // (StaleIndirectCandidate: other dimensions nulled)
+	// One of them was a candidate the rule before kept (in the class that won its tally: an FMASK there failed the
+	// specialization): the specialization is not the one the rule before made (MaterializeReport::fmask_changed).
+	bool                         stale_changed      = false;
 };
 
 struct MaterializedSnapshot {
@@ -63,8 +75,9 @@ bool SpecializationFail(MaterializeReport* report, std::string_view message) {
 	if (report != nullptr) {
 		report->reason = fmt::format("specialization failed: {}", message);
 	}
-	std::fprintf(stderr, "shader resource specialization failed: %.*s\n",
-	             static_cast<int>(message.size()), message.data());
+	if (!t_fmask_legacy) // (FondoLegacy's: the rule before, whose failures are the skips it made)
+		std::fprintf(stderr, "shader resource specialization failed: %.*s\n",
+		             static_cast<int>(message.size()), message.data());
 	return false;
 }
 
@@ -393,12 +406,13 @@ private:
 	std::vector<uint32_t>        m_keys;
 };
 
-// KYTY_FMASK_INDIRECTO (default 0 since 21/12: its newly working dispatches compiled on the render thread in the
-// middle of play, a 2.4 s hitch; 1: the stale candidates left out).
+// KYTY_FMASK_INDIRECTO: 1 on, 0 off; unset: on with KYTY_FMASK_FONDO (FmaskFondoOn), off without it (21/12: with the
+// new specializations compiled on the render thread its newly working dispatches made hitches of 2.4 and 16.3 s).
 [[nodiscard]] bool StaleIndirectCandidatesOn() {
 	static const bool on = [] {
 		const char* value = std::getenv("KYTY_FMASK_INDIRECTO");
-		return value != nullptr && value[0] == '1';
+		if (value != nullptr && (value[0] == '0' || value[0] == '1')) return value[0] == '1';
+		return FmaskFondoOn();
 	}();
 	return on;
 }
@@ -428,14 +442,44 @@ template <typename Describe>
 bool FinishIndirectImage(const ImageResource& image, std::vector<DescriptorValue>& probed,
                          bool over_approximates, const Describe& enumeration, IndirectImage& next,
                          std::string* reason) {
-	if (over_approximates && StaleIndirectCandidatesOn()) {
-		// (Before the tally: a stale slot neither votes for a class nor is kept; StaleIndirectCandidate.)
-		for (auto& candidate: probed) {
-			if (NullImageDescriptor(candidate)) continue;
-			const auto stale = StaleIndirectCandidate(image, candidate);
-			if (stale == 0u) continue;
-			candidate.dwords.fill(0);
-			(stale == 1u ? next.stale_fmask : next.stale_dimension)++;
+	if (over_approximates && StaleIndirectCandidatesOn() && !t_fmask_legacy) {
+		// (Before the tally: a stale slot neither votes for a class nor is kept; StaleIndirectCandidate.) Whether the rule
+		// before kept one of them: its tally (the one below, over every candidate), its winner the first class of the
+		// highest count. None kept: the winner keeps all of its candidates and the others lose some, so it wins again and
+		// the candidates kept are the same ones.
+		thread_local std::vector<uint8_t>            stale;
+		thread_local std::vector<uint32_t>           before_shape, before_tally;
+		thread_local std::vector<IndirectImageClass> before_classes;
+		stale.assign(probed.size(), 0u);
+		bool any = false;
+		for (size_t index = 0; index < probed.size(); index++) {
+			if (NullImageDescriptor(probed[index])) continue;
+			stale[index] = static_cast<uint8_t>(StaleIndirectCandidate(image, probed[index]));
+			any |= stale[index] != 0u;
+		}
+		if (any) {
+			before_classes.clear();
+			before_tally.clear();
+			before_shape.assign(probed.size(), UINT32_MAX);
+			for (size_t index = 0; index < probed.size(); index++) {
+				if (NullImageDescriptor(probed[index])) continue;
+				const auto value = DescriptorClass(image, probed[index]);
+				const auto found = std::ranges::find(before_classes, value);
+				before_shape[index] = static_cast<uint32_t>(found - before_classes.begin());
+				if (found == before_classes.end()) {
+					before_classes.push_back(value);
+					before_tally.push_back(1u);
+				} else {
+					before_tally[before_shape[index]]++;
+				}
+			}
+			const auto winner = static_cast<uint32_t>(std::ranges::max_element(before_tally) - before_tally.begin());
+			for (size_t index = 0; index < probed.size(); index++) {
+				if (stale[index] == 0u) continue;
+				next.stale_changed |= before_classes.size() <= 1u || before_shape[index] == winner;
+				probed[index].dwords.fill(0);
+				(stale[index] == 1u ? next.stale_fmask : next.stale_dimension)++;
+			}
 		}
 	}
 	std::vector<IndirectImageClass> classes;
@@ -892,6 +936,7 @@ static bool MaterializeSnapshot(const ResourcePlan& program, const SrtRuntime& r
 				}
 			}
 			if (report != nullptr) {
+				report->fmask_changed |= table.stale_changed;
 				report->dropped_candidates += table.dropped_candidates;
 				report->dropped_shapes += table.dropped_shapes;
 				if (!table.dropped_summary.empty()) {

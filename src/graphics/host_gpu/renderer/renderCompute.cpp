@@ -885,6 +885,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	const auto  shader_generation = ShaderMapGeneration(); // (before the program reads the code)
 	const auto  compute_program   = m_context.GetPipelineCache().GetComputeProgram(
 	    cs_regs, sh_regs, input_info, &unevaluated);
+	const bool  fmask_fondo       = PipelineCache::t_fmask_changed; // (KYTY_FMASK_FONDO: GetComputeProgram's)
 	if (!compute_program && !unevaluated.empty()) {
 		// An indirect dispatch whose resource tables do not evaluate (pointers into memory the guest has not
 		// mapped, while it loads; a stale descriptor no specialization can take, such as an FMASK surface in a
@@ -1097,10 +1098,25 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	}
 
 	phase.emplace(LiveCensus::DispatchPhase, census_shader, 2);
+	// KYTY_FMASK_FONDO: a specialization the rule before KYTY_FMASK_INDIRECTO never made has its pipeline compiled on the
+	// background worker; until it is ready the dispatch is skipped, as that rule skipped it (its tables did not specialize).
+	PipelineCache::Pipeline* fondo_pipeline = nullptr;
+	if (fmask_fondo) {
+		fondo_pipeline = m_context.GetPipelineCache().TryCreateComputePipelineFondo(input_info, compute_program);
+		if (fondo_pipeline == nullptr) {
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1, std::memory_order_relaxed) < 16)
+				std::printf("[fmask-fondo] CS %016llx: dispatch saltado mientras su pipeline se compila en segundo plano\n",
+				            static_cast<unsigned long long>(program.shader_hash));
+			ResetBindings();
+			return;
+		}
+	}
 	TableDispatchSeen(sh_ctx.GetCs(), nullptr, use_thread_dimensions);
 	buffer.EndRendering();
-	auto& pipeline =
-	    m_context.GetPipelineCache().CreateComputePipeline(input_info, compute_program);
+	auto& pipeline = fondo_pipeline != nullptr
+	                     ? *fondo_pipeline
+	                     : m_context.GetPipelineCache().CreateComputePipeline(input_info, compute_program);
 	phase.emplace(LiveCensus::DispatchPhase, census_shader, 3);
 	NativePreparationScratch<PreparedBindings> binding_storage(
 	    kyty_local_binding_scratch_mode.load(std::memory_order_relaxed) != 0);
