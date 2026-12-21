@@ -1,31 +1,54 @@
-// (lanzador-fx, nubes) The launcher's sky mask, off-line: builds src/port/ds-fog-fx-cielo.inc (the code the launcher
-// runs) and writes the mask of a raw RGBA picture. Used by prueba.py.
-//   g++ -O2 -std=c++20 -I ../../src/port cielo.cpp -o cielo && ./cielo <in.rgba> <w> <h> <mask.out> <sky.out> [repeat]
-#include "ds-fog-fx-cielo.inc"
+// (lanzador-fx3) The launcher's sky, off-line: builds src/port/ds-fog-fx-cielo.inc (the code the launcher runs) and does
+// with a raw RGBA picture what the launcher does once: its copy without the sky, and the clouds' tile. Used by prueba.py.
+//   g++ -O2 -std=c++20 -I ../../src cielo.cpp -o cielo && ./cielo datos <matte.png> <tile.jpg>   (writes the data out)
+//   ./cielo <in.rgba> <w> <h> <matte.raw> <tile.raw> <copy.rgba> <tile.rgba>
+//   ./cielo rayos <seconds> <step>   (the lightning's times, to check them)
+#include "port/ds-fog-fx-cielo.inc"
 
 #include <chrono>
 #include <cstdio>
-#include <cstdlib>
+#include <cstring>
+
+namespace {
+std::vector<unsigned char> Read(const char* p, size_t n) {
+	std::vector<unsigned char> v(n);
+	FILE*                      f = std::fopen(p, "rb");
+	if (f == nullptr || std::fread(v.data(), 1, n, f) != n) std::exit(3);
+	std::fclose(f);
+	return v;
+}
+void Write(const char* p, const void* d, size_t n) {
+	FILE* f = std::fopen(p, "wb");
+	if (f == nullptr || std::fwrite(d, 1, n, f) != n) std::exit(3);
+	std::fclose(f);
+}
+} // namespace
 
 int main(int argc, char** argv) {
-	if (argc < 6) return 2;
-	const int w = std::atoi(argv[2]), h = std::atoi(argv[3]), rep = argc > 6 ? std::atoi(argv[6]) : 1;
-	std::vector<unsigned char> px(static_cast<size_t>(w) * h * 4);
-	FILE* f = std::fopen(argv[1], "rb");
-	if (f == nullptr || std::fread(px.data(), 1, px.size(), f) != px.size()) return 3;
-	std::fclose(f);
-	FogFxSky::Result r;
-	bool             ok = false;
-	const auto       t0 = std::chrono::steady_clock::now();
-	for (int i = 0; i < rep; i++) ok = FogFxSky::Mask(px.data(), w, h, &r);
-	const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / rep;
-	if (!ok) r.mask.assign(static_cast<size_t>(w) * h, 0);
-	f = std::fopen(argv[4], "wb");
-	std::fwrite(r.mask.data(), 1, r.mask.size(), f);
-	std::fclose(f);
-	f = std::fopen(argv[5], "wb");
-	std::fwrite(r.sky.data(), 1, r.sky.size(), f);
-	std::fclose(f);
-	std::printf("%d %d %d %.4f %.2f\n", ok ? 1 : 0, r.ww, r.wh, r.cover, ms);
+	namespace D = FogFxSkyData;
+	if (argc == 4 && std::strcmp(argv[1], "datos") == 0) {
+		Write(argv[2], D::kMatte, D::kMatteBytes);
+		Write(argv[3], D::kTile, D::kTileBytes);
+		return 0;
+	}
+	if (argc == 4 && std::strcmp(argv[1], "rayos") == 0) {
+		float x = 0, y = 0;
+		for (double t = 0, e = std::atof(argv[2]), s = std::atof(argv[3]); t < e; t += s) std::printf("%.3f %.4f %.3f %.3f\n", t, FogFxSky::Lightning(t, &x, &y), x, y);
+		return 0;
+	}
+	if (argc < 8) return 2;
+	const int          w = std::atoi(argv[2]), h = std::atoi(argv[3]);
+	const auto         px = Read(argv[1], static_cast<size_t>(w) * h * 4);
+	const auto         matte = Read(argv[4], static_cast<size_t>(D::kArtW) * D::kArtH), tile = Read(argv[5], static_cast<size_t>(D::kTileW) * D::kTileH);
+	auto               copy = px;
+	FogFxSky::Result   r;
+	const auto         t0 = std::chrono::steady_clock::now();
+	const bool         ok = FogFxSky::Prepare(px.data(), copy.data(), w, h, matte.data(), tile.data(), &r);
+	const double       ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+	if (ok) {
+		Write(argv[6], copy.data(), copy.size());
+		Write(argv[7], r.tile.data(), r.tile.size());
+	}
+	std::printf("%d %.4f %.2f %d %d %d\n", ok ? 1 : 0, r.cover, ms, r.off, D::kTileW, D::kTileH);
 	return 0;
 }

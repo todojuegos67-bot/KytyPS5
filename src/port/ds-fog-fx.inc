@@ -20,11 +20,14 @@
 //  - bloom: the bright parts of the art (fire first), the flames and the embers, down a chain of 2 to 4 halvings and
 //    back up, added over the picture;
 //  - the same flicker drives the flames, the fog's warm light and the bloom;
-//  - (nubes) the sky of the key art drifts with the wind, the way the fog goes: the picture's own clouds are resampled
-//    along a slow flow (two phases half a cycle apart, cross-faded, so the flow never visibly starts again), with
-//    faint wisps passing over them and patches of light that come and go (the medium and high levels). Only inside the
-//    sky, which is found in the picture itself, once (ds-fog-fx-cielo.inc): the mask is the alpha of this file's copy
-//    of the art, so it costs no texture and no fetch. KYTY_LANZADOR_NUBES=0: the sky stays still, the rest as it is.
+//  - (lanzador-fx3) the sky is a layer BEHIND the scene: this file's copy of the art keeps only what stands in front of
+//    it (ds-fog-fx-cielo.inc: a matte made off-line, the painted sky subtracted at the soft edges) and its alpha says
+//    how much sky each pixel shows; a pass of its own (at most the art's 768 lines) draws the clouds: a tile quilted from
+//    the painted ones, carried by the wind the way the fog goes, in perspective (quicker overhead than low), in up to
+//    three layers at different speeds, their shapes pushed about by a slowly changing noise in the clouds' own frame
+//    (they billow, tear, close up again: nothing is cross-faded, nothing starts again), their edges lit towards the gap
+//    in the storm at the upper right, faint shafts of light when a bright gap passes there, and a dim lightning inside
+//    them every 15 to 40 s (FogFxSky::kLightning 0: never). KYTY_LANZADOR_NUBES=0: the painted sky, still.
 // (lanzador-fx2) The fires are no longer the painting resampled (it only wobbled): the painted flames are taken out of
 // this file's copy of the art once (ds-fog-fx-fuego.inc, with a small atlas of what stands in front of each fire) and
 // real flames are drawn in their place, in the picture pass: a bed as wide as the painted fire, 4 to 7 tongues
@@ -32,7 +35,7 @@
 // them, smoke rising into the fog (fog pass), sparks thrown out of them along a swirling wind (ember pass), their
 // flickering light on the walls, and their light through the fog and in the bloom. The fog is about twice as thick
 // (kFogDensity): rolling banks, a deeper bed in the courtyard, higher banks over the lower third, self-shadowed tops.
-// Everything is freed in Shutdown (before the game starts): about 11 MB of VRAM while the launcher is open, none after.
+// Everything is freed in Shutdown (before the game starts): about 20 MB of VRAM while the launcher is open, none after.
 #if defined(_WIN32)
 #include "port/ds-fog-fx-cielo.inc"
 #include "port/ds-fog-fx-fuego.inc"
@@ -48,24 +51,28 @@ cbuffer P : register(b0) {
 	float4 torch[4]; // each fire's light: xy in the art (0..1, the middle of its flames), z radius (art heights; 0: none), w its light now (1: the mean)
 	float4 par;      // x fog slices, y the art's mip level for this pass, z the frame's dither offset, w bloom gain
 	float4 srcp;     // xy the source's texel (blur passes), z ember radius scale, w ember gain
-	float4 cld;      // the sky: x how much of the drifting clouds is shown (0: none, the art's alpha is not a mask), y 1 the flow only, 2 wisps and light too
+	float4 cld;      // the sky: x how much of the moving clouds is shown (0: none), y its layers (0: the art's alpha is not a matte), z the lightning's glow now, w its place: x in art heights
 	float4 fireA[4]; // (lanzador-fx2) each flame: xy the middle of its base in the art (0..1), z its height, w its width (art heights); z 0: none
 	float4 fireB[4]; // x its seed, y how tall it burns now (1: the mean), z how far the wind bends it now, w the slope of what it stands on
 	float4 fireC[4]; // its box in the art (its tile of tFire): x0, y0, w, h (0..1)
 	float4 fxp;      // x the flames (0 none, 1 simple, 2 full), y the fog's density, z heat haze (0..1), w smoke (0..1)
 	float4 spk;      // x ambient embers, y sparks per fire, z the fog's extras (0 / 1), w the wind's gust now (0..1)
+	float4 sky2;     // x the lightning's place: y in art heights, y the sky's light on the fog (1: the mean)
 };
 Texture2D tNoise : register(t0);
 Texture2D tArt   : register(t1);
 Texture2D tLow   : register(t2);
 Texture2D tBloom : register(t3);
 Texture2D tFire  : register(t4);
+Texture2D tCloud : register(t5);
+Texture2D tSky   : register(t6);
 SamplerState sWrap  : register(s0);
 SamplerState sClamp : register(s1);
 #define TEXN(uv) tNoise.SampleLevel(sWrap, uv, 0)
 #define TEXA(uv, lod) tArt.SampleLevel(sClamp, uv, lod)
 #define TEXR(t, uv) t.SampleLevel(sClamp, uv, 0)
 #define TEXF(uv) tFire.SampleLevel(sClamp, uv, 0)
+#define TEXC(uv, lod) tCloud.SampleLevel(sWrap, uv, lod)
 #define FX_BRANCH [branch]
 )HLSL";
 
@@ -315,7 +322,7 @@ float4 fogPS(float2 fragpx) {
 			tl += exp(-dot(dd, dd) * spread) * torch[i].w * step(0.0001, torch[i].z);
 		}
 		tl *= lerp(0.85, 0.38, saturate(sep * 2.0));
-		float3 cool = float3(0.56, 0.61, 0.69) * (0.74 + 0.36 * d) * (0.85 + 0.25 * (1.0 - uv.y)) * lerp(0.84, 1.06, zk) * shade;
+		float3 cool = float3(0.56, 0.61, 0.69) * (0.74 + 0.36 * d) * (0.85 + 0.25 * (1.0 - uv.y)) * lerp(0.84, 1.06, zk) * shade * sky2.y;
 		float3 warm = float3(1.0, 0.52, 0.22);
 		float3 col = lerp(cool, warm * 0.92, saturate(tl * 0.95)) + warm * tl * 0.24;
 		acc += tr * ak * col;
@@ -341,7 +348,9 @@ float4 brightPS(float2 fragpx) {
 	float2 uv = fragpx * res.zw;
 	float2 iuv = artUv(uv);
 	float ia = artAspect();
-	float3 c = TEXA(iuv, par.y).rgb * artInside(iuv); // (the copy: the painted flames are gone, the wall's glow is not)
+	float4 c4 = TEXA(iuv, par.y);
+	float3 c = c4.rgb * artInside(iuv); // (the copy: the painted flames are gone, the wall's glow is not)
+	FX_BRANCH if (cld.y > 0.5) c += TEXR(tSky, uv).rgb * c4.a * artInside(iuv);
 	float2 fl = fireLight(iuv, ia);
 	float warm = saturate((c.r - c.b) * 2.2);
 	float th = lerp(0.90, 0.42, warm);
@@ -374,6 +383,92 @@ float4 upPS(float2 fragpx) {
 
 )HLSL"
 R"HLSL(
+// ---- (lanzador-fx3) the sky, behind the scene (its own pass; tSky). Units: art heights; the wind blows to the left, as the fog.
+// Two noises of a point in a slowly changing field (z in slices), one fetch.
+float2 n3b(float3 p) {
+	float zi = floor(p.z), zf = frac(p.z);
+	zf = zf * zf * (3.0 - 2.0 * zf);
+	float4 n = TEXN(p.xy + float2(37.0, 17.0) / 256.0 * zi);
+	return lerp(n.rb, n.ga, zf) - 0.5;
+}
+// The colour of the painted sky for its light (0 the darkest belly .. 1 the brightest gap).
+float3 skyTint(float l) {
+	float3 c = lerp(float3(0.125, 0.150, 0.180), float3(0.385, 0.442, 0.498), smoothstep(0.0, 0.45, l));
+	c = lerp(c, float3(0.655, 0.695, 0.735), smoothstep(0.35, 0.72, l));
+	return lerp(c, float3(0.955, 0.945, 0.930), smoothstep(0.66, 1.0, l));
+}
+float4 skyPS(float2 fragpx) {
+	float2 uv = fragpx * res.zw;
+	float2 iuv = artUv(uv);
+	float4 o = float4(0.0, 0.0, 0.0, 1.0);
+	// (only where the scene lets the sky through, and a few px around for the filtering)
+	FX_BRANCH if (artInside(iuv) > 0.5 && TEXA(iuv, par.y + 3.0).a > 0.002) {
+		float t = scr.z;
+		float2 sp = float2(iuv.x * artAspect(), iuv.y);
+		// The clouds are a ceiling seen from below: the lower in the picture, the further, smaller and slower.
+		float d = lerp(1.0, 0.72, saturate(sp.y / 0.56));
+		float2 q = float2((sp.x - 1.15) / d, sp.y * (1.0 + 0.55 * sp.y));
+		// The light behind the storm: the gap at the upper right, a lesser one behind the giant, the glow low by the tower.
+		float2 g1 = sp - float2(1.60, 0.13), g2 = sp - float2(1.10, 0.09), g3 = sp - float2(1.02, 0.40);
+		float glow = exp(-dot(g1, g1) * 9.0) + 0.62 * exp(-dot(g2, g2) * 16.0) + 0.55 * exp(-dot(g3, g3) * 30.0);
+		float2 tol = normalize(float2(1.60, -0.28) - sp); // towards the light
+		// The far deck: the painted clouds, drifting; pushed about by a noise that changes in their own frame.
+		float2 qf = q + float2(t * 0.0150, 0.0);
+		float2 wf = n3b(float3(qf * 0.30, t * 0.060)) * 0.045 + n3b(float3(qf * 1.10 + 0.31, t * 0.13)) * 0.012;
+		float2 uf = (qf + wf) * float2(0.50, 1.50) * 1.12;
+		float2 cf = TEXC(uf, par.y).rg;
+		// (the same clouds, small, as the detail of the big ones: billows on the billows)
+		FX_BRANCH if (cld.y > 1.5) {
+			float2 df = TEXC(uf * 2.5 + float2(0.37, 0.61) + wf * 0.8, par.y + 1.0).rg;
+			cf.x += (df.x - df.y) * 0.27;
+		}
+		float ev = n3b(float3(qf * 0.62 + 0.57, t * 0.075)).x; // (where the deck thins and thickens now)
+		float x = saturate((cf.x - 0.40) * 1.85);
+		float l = 0.27 + 0.52 * x + 0.55 * ev * (0.35 + x) + glow * (0.08 + 0.40 * x * x);
+		// Nearer clouds under it: darker, bigger, twice as quick, tearing and closing up.
+		FX_BRANCH if (cld.y > 1.5) {
+			float2 qn = q * 0.92 + float2(t * 0.0235 + 0.70, 0.23);
+			float2 wn = n3b(float3(qn * 0.34 + 0.13, t * 0.080)) * 0.060;
+			FX_BRANCH if (cld.y > 2.5) wn += n3b(float3(qn * 1.50, t * 0.17)) * 0.013;
+			float2 un = (qn + wn) * float2(0.50, 1.50) * 0.94;
+			float2 cn = TEXC(un, par.y).rg;
+			float2 dn = TEXC(un * 2.5 + float2(0.11, 0.23) + wn * 0.8, par.y + 1.0).rg;
+			float bare = cn.x;
+			cn.x += (dn.x - dn.y) * 0.30;
+			float thick = saturate((0.80 - cn.x) * 2.2);
+			float hole = n3b(float3(qn * 0.55 + 0.77, t * 0.10)).x;
+			float a = smoothstep(0.34, 0.66, thick + hole * 1.25 - 0.12);
+			// (its light: how much thinner it gets towards the gap)
+			float cl = TEXC(un + tol * float2(0.50, 1.50) * 0.016, par.y + 1.0).x;
+			float rim = saturate((cl - bare) * 5.0 + 0.22);
+			float ln = 0.11 + 0.55 * saturate((cn.x - 0.40) * 1.9) + 0.16 * saturate((cn.y - 0.45) * 2.0) + rim * (0.12 + 0.40 * saturate(glow)) + glow * 0.10;
+			l = lerp(l * (1.0 - 0.20 * a), ln, a * 0.86);
+			// A bright seam where the near cloud ends against an open deck.
+			l += a * (1.0 - a) * 0.55 * saturate(glow + 0.15) * x;
+		}
+		FX_BRANCH if (cld.y > 2.5) {
+			// Shafts from the gap, when a bright part of the deck is over it.
+			float2 gq = float2((1.60 - 1.15) / 0.93 + t * 0.0150, 0.13 * 1.07);
+			float open = smoothstep(0.60, 0.80, TEXC(gq * float2(0.50, 1.50) * 1.12, 5.0).x);
+			float ray = TEXN(tol * 0.50 + float2(t * 0.0035, t * 0.0021)).r * TEXN(tol * 1.20 + float2(0.4 - t * 0.0052, 0.1)).b;
+			float away = length(sp - float2(1.60, -0.28));
+			l += smoothstep(0.24, 0.52, ray) * open * smoothstep(0.30, 0.46, away) * exp(-away * away * 2.4) * 0.30;
+		}
+		l = 0.52 + (l - 0.52) * 1.16;
+		l = min(l, 1.0 - 0.32 * exp(-max(l - 0.68, 0.0) / 0.32)); // (the brightest gaps keep their shapes)
+		float3 c = skyTint(saturate(l));
+		c = lerp(c, float3(0.50, 0.56, 0.62), 0.48 * smoothstep(0.24, 0.52, sp.y)); // (haze, low)
+		// The lightning: inside the clouds, more through the thin ones, never on its own.
+		FX_BRANCH if (cld.z > 0.0) {
+			float2 lq = (sp - float2(cld.w, sky2.x)) * float2(1.0, 1.35);
+			c += float3(0.60, 0.72, 0.95) * cld.z * exp(-dot(lq, lq) * 14.0) * (0.10 + 0.55 * cf.y * x + 0.12 * cf.y) * 1.1 * (1.0 - 0.95 * c);
+		}
+		o.rgb = c + (ign(fragpx) - 0.5) / 255.0;
+	}
+	return saturate(o);
+}
+)HLSL"
+R"HLSL(
 // ---- the picture (full size): the fires, the sky, the fog and the bloom, pre-multiplied over the art SDL drew.
 float4 compPS(float2 fragpx) {
 	float2 uv = fragpx * res.zw;
@@ -384,36 +479,14 @@ float4 compPS(float2 fragpx) {
 	// (four taps half a fog texel apart: the bilinear upsample plus a 2 x 2 box, which hides the depth dither)
 	float2 fo = srcp.xy * 0.5;
 	float4 fg = (TEXR(tLow, uv + fo) + TEXR(tLow, uv - fo) + TEXR(tLow, uv + float2(fo.x, -fo.y)) + TEXR(tLow, uv + float2(-fo.x, fo.y))) * 0.25;
-	// The sky (the art's alpha says where and how much, ds-fog-fx-cielo.inc): the picture's own clouds, read a little
-	// upwind along a flow that changes slowly from place to place. Two phases half a cycle apart, each shown while it
-	// is far from its jump back. Every offset is at most 0.0208 art heights x the mask: inside the sky by construction.
+	// (lanzador-fx3) The sky, behind the scene: what stands in front of it (the copy of the art, without its own sky) plus
+	// the moving one through what is left. A pixel with no sky in it is not touched.
 	float3 sky = float3(0.0, 0.0, 0.0);
 	float ca = 0.0;
 	FX_BRANCH if (cld.x > 0.0) {
-		float m = TEXA(iuv, par.y).a * artInside(iuv);
-		FX_BRANCH if (m > 0.004) {
-			float2 sp = float2(iuv.x * ia, iuv.y); // (art heights)
-			float4 nz = TEXN(sp * 0.23 + float2(t * 0.0030, t * 0.0007));
-			float2 flow = float2(1.0, 0.36 * (nz.b - 0.5)) * (0.62 + 0.70 * nz.r); // (to the left, as the fog; |flow| < 1.36)
-			float ph = t * 0.125 + nz.a * 0.45;
-			float p1 = frac(ph), p2 = frac(ph + 0.5);
-			float2 o1 = flow * (0.0305 * m * (p1 - 0.5)), o2 = flow * (0.0305 * m * (p2 - 0.5));
-			o1.x /= ia;
-			o2.x /= ia;
-			float3 c = lerp(TEXA(iuv + o1, par.y).rgb, TEXA(iuv + o2, par.y).rgb, abs(1.0 - 2.0 * p1));
-			FX_BRANCH if (cld.y > 1.5) {
-				// Wisps of a nearer, faster layer: towards a blue-grey that follows the clouds' own brightness
-				// (lighter over the dark ones, darker over the bright ones).
-				float2 wq = sp * float2(0.50, 0.92) + float2(t * 0.0050, t * 0.0007);
-				float w1 = TEXN(wq).r;
-				float w2 = TEXN(wq * 2.3 + float2(t * 0.0060, 0.37) + (w1 - 0.5) * 0.06).b;
-				float wisp = smoothstep(0.46, 0.92, w1 * 0.62 + w2 * 0.46);
-				c = lerp(c, float3(0.60, 0.64, 0.72) * (0.50 + 0.62 * lum(c)), wisp * 0.26 * m);
-				c *= 1.0 + 0.14 * (nz.g - 0.5) * m; // (the light through the clouds comes and goes)
-			}
-			ca = saturate(m * 6.0) * cld.x;
-			sky = c * ca;
-		}
+		float4 fr = TEXA(iuv, par.y);
+		ca = saturate(fr.a * 24.0) * cld.x * artInside(iuv);
+		FX_BRANCH if (ca > 0.0) sky = (fr.rgb + TEXR(tSky, uv).rgb * fr.a) * ca;
 	}
 	// (lanzador-fx2) The fires: their light, the painting without its flames and the new flames (under the fog).
 	float3 emit;
@@ -543,6 +616,7 @@ float4 ps_fog(float4 pos : SV_Position) : SV_Target { return fogPS(pos.xy); }
 float4 ps_bright(float4 pos : SV_Position) : SV_Target { return brightPS(pos.xy); }
 float4 ps_down(float4 pos : SV_Position) : SV_Target { return downPS(pos.xy); }
 float4 ps_up(float4 pos : SV_Position) : SV_Target { return upPS(pos.xy); }
+float4 ps_sky(float4 pos : SV_Position) : SV_Target { return skyPS(pos.xy); }
 float4 ps_comp(float4 pos : SV_Position) : SV_Target { return compPS(pos.xy); }
 struct EmberV { float4 pos : SV_Position; float4 col : COLOR0; float2 luv : TEXCOORD0; };
 EmberV vs_ember(uint id : SV_VertexID) {
@@ -564,8 +638,13 @@ struct Level {
 	int sparks;      // (lanzador-fx2) sparks per fire
 	int flames;      // 1 simple (one layer of turbulence), 2 full (two layers, heat haze, smoke)
 	int extra;       // the fog's higher banks and self-shadow
+	int sky_lines;   // (lanzador-fx3) the sky pass' height, at most (the art's own is 768)
+	int sky_layers;  // 1 one drifting deck, 2 the near scud over it, 3 the shafts and the fine tearing too
 };
-constexpr Level kLevels[4] = {{0, 0, 0, 0, 0, 1, 0, 0, 0}, {270, 4, 2, 180, 60, 2, 5, 1, 0}, {360, 5, 3, 270, 100, 1, 10, 2, 0}, {540, 7, 4, 360, 140, 1, 16, 2, 1}};
+constexpr Level kLevels[4] = {{0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0},
+                              {270, 4, 2, 180, 60, 2, 5, 1, 0, 540, 1},
+                              {360, 5, 3, 270, 100, 1, 10, 2, 0, 640, 2},
+                              {540, 7, 4, 360, 140, 1, 16, 2, 1, 768, 3}};
 // (lanzador-fx2) How thick the fog is: 1 the look this was tuned for (about twice the first lanzador-fx's), 0.5 half.
 constexpr float kFogDensity = 1.0f;
 // (lanzador-fx2) The new flames' height against the painted ones' (the tongues go over it; the width: Fire::wide).
@@ -592,9 +671,10 @@ struct alignas(16) Params {
 	float fireC[4][4];
 	float fxp[4];
 	float spk[4];
+	float sky2[4];
 };
-enum { kVsFull, kVsEmber, kPsNoise, kPsFog, kPsBright, kPsDown, kPsUp, kPsComp, kPsEmber, kShaders };
-const char* const kEntryName[kShaders] = {"vs_full", "vs_ember", "ps_noise", "ps_fog", "ps_bright", "ps_down", "ps_up", "ps_comp", "ps_ember"};
+enum { kVsFull, kVsEmber, kPsNoise, kPsFog, kPsBright, kPsDown, kPsUp, kPsComp, kPsEmber, kPsSky, kShaders };
+const char* const kEntryName[kShaders] = {"vs_full", "vs_ember", "ps_noise", "ps_fog", "ps_bright", "ps_down", "ps_up", "ps_comp", "ps_ember", "ps_sky"};
 
 int                      g_mode    = -1;    // -1 not read; 0 off (KYTY_LANZADOR_FX=0); 1 on
 int                      g_forced  = 0;     // 1..3: the level asked for (no automatic change)
@@ -624,7 +704,8 @@ const unsigned char*     g_art_px = nullptr; // the launcher's illustration (RGB
 int                      g_art_w = 0, g_art_h = 0;
 const unsigned char*     g_art_made = nullptr;
 int                      g_clouds   = -1;    // (nubes) -1 not read; 0 KYTY_LANZADOR_NUBES=0 (the sky stays still); 1 on
-bool                     g_sky      = false; // the art's texture carries the sky's mask in its alpha
+bool                     g_sky      = false; // the art's copy is only what stands in front of the sky (its alpha: the sky)
+Tex                      g_cloud, g_skyrt;    // (lanzador-fx3) the clouds' tile, the sky pass
 float                    g_img[4] {};
 float                    g_intensity = 1.0f;
 double                   g_time      = -1.0; // seconds, set by the launcher's loop (even steps); < 0: the clock
@@ -664,7 +745,7 @@ bool Enabled() {
 	return g_mode == 1;
 }
 
-// (nubes) KYTY_LANZADOR_NUBES=0: the sky of the illustration stays still (no mask is made; everything else as it is).
+// (nubes) KYTY_LANZADOR_NUBES=0: the painted sky, still (nothing of the sky layer is made; everything else as it is).
 bool Clouds() {
 	if (g_clouds < 0) {
 		const char* v = std::getenv("KYTY_LANZADOR_NUBES");
@@ -710,6 +791,7 @@ void Start() {
 
 void FreeTargets() {
 	Free(g_fog);
+	Free(g_skyrt);
 	for (Tex& t: g_bloom) Free(t);
 	g_made_level = -1;
 	g_made_w = g_made_h = 0;
@@ -720,6 +802,7 @@ void FreeDevice() {
 	Free(g_noise);
 	Free(g_art);
 	Free(g_fire);
+	Free(g_cloud);
 	g_art_made = nullptr;
 	g_sky      = false;
 	for (auto*& p: g_vs) Release(p);
@@ -882,6 +965,10 @@ bool MakeTargets(int w, int h) {
 	const int    fh = std::clamp(std::min(h / 2, lv.fog_lines), 1, 2160), fw = std::max(1, static_cast<int>(std::lround(static_cast<double>(w) * fh / h)));
 	const int    bh = std::clamp(std::min(h / 4, lv.bloom_lines), 1, 2160), bw = std::max(1, static_cast<int>(std::lround(static_cast<double>(w) * bh / h)));
 	bool         ok = MakeTex(&g_fog, fw, fh, DXGI_FORMAT_R8G8B8A8_UNORM, false, nullptr);
+	if (ok && Clouds()) {
+		const int sh = std::clamp(std::min(h, lv.sky_lines), 1, 2160);
+		ok           = MakeTex(&g_skyrt, std::max(1, static_cast<int>(std::lround(static_cast<double>(w) * sh / h))), sh, DXGI_FORMAT_R8G8B8A8_UNORM, false, nullptr);
+	}
 	for (int i = 0; i < lv.bloom_n && ok; i++) ok = MakeTex(&g_bloom[i], std::max(1, bw >> i), std::max(1, bh >> i), g_bloom_fmt, false, nullptr);
 	if (!ok) {
 		FreeTargets();
@@ -966,6 +1053,7 @@ void Callback(const ImDrawList* /*list*/, const ImDrawCmd* /*cmd*/) {
 		FreeTargets();
 		Free(g_art);
 		Free(g_fire);
+		Free(g_cloud);
 		g_art_made = nullptr;
 		g_sky      = false;
 		return;
@@ -1005,22 +1093,33 @@ void Callback(const ImDrawList* /*list*/, const ImDrawCmd* /*cmd*/) {
 	// The illustration, as a texture of ours (the fires are resampled from it; the bloom reads it small, through its mips).
 	if (g_art_px != g_art_made || (g_art_px != nullptr && (g_art.w != g_art_w || g_art.h != g_art_h))) {
 		Free(g_art);
+		Free(g_cloud);
 		g_art_made = g_art_px;
 		g_sky      = false;
 		if (g_art_px != nullptr && g_art_w > 0 && g_art_h > 0 && g_art_w <= 16384 && g_art_h <= 16384) {
-			// (nubes) The sky's mask, found in the picture once, goes in the alpha of this copy (only while it is
-			// uploaded: nothing is kept in RAM).
+			// (lanzador-fx3) The sky is taken out of this copy, once; its alpha says where the sky shows (nothing is kept
+			// in RAM).
 			// (lanzador-fx2) and the painted flames are taken out of it (ds-fog-fx-fuego.inc): the copy is always made.
 			const size_t               n = static_cast<size_t>(g_art_w) * static_cast<size_t>(g_art_h);
 			std::vector<unsigned char> copy(g_art_px, g_art_px + n * 4);
 			if (Clouds()) {
 				const auto       t0 = std::chrono::steady_clock::now();
 				FogFxSky::Result sk;
-				const bool       found = FogFxSky::Mask(g_art_px, g_art_w, g_art_h, &sk);
-				if (found)
-					for (size_t i = 0; i < n; i++) copy[i * 4 + 3] = sk.mask[i];
-				std::printf("[port] launcher fx: sky %s: %.1f %% of the art %dx%d (worked at %dx%d), %.1f ms\n", found ? "found, its clouds drift" : "not found, it stays still",
-				            sk.cover * 100.0, g_art_w, g_art_h, sk.ww, sk.wh, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+				int              mw = 0, mh = 0, tw = 0, th = 0, ch = 0;
+				stbi_uc*         matte = stbi_load_from_memory(reinterpret_cast<const stbi_uc*>(FogFxSkyData::kMatte), FogFxSkyData::kMatteBytes, &mw, &mh, &ch, 1);
+				stbi_uc*         tile  = stbi_load_from_memory(reinterpret_cast<const stbi_uc*>(FogFxSkyData::kTile), FogFxSkyData::kTileBytes, &tw, &th, &ch, 1);
+				const bool       data  = matte != nullptr && tile != nullptr && mw == FogFxSkyData::kArtW && mh == FogFxSkyData::kArtH && tw == FogFxSkyData::kTileW &&
+				                  th == FogFxSkyData::kTileH;
+				bool found = data && FogFxSky::Prepare(g_art_px, copy.data(), g_art_w, g_art_h, matte, tile, &sk);
+				if (found && !MakeTex(&g_cloud, tw, th, DXGI_FORMAT_R8G8B8A8_UNORM, true, sk.tile.data())) {
+					found = false;
+					std::memcpy(copy.data(), g_art_px, n * 4);
+				}
+				stbi_image_free(matte);
+				stbi_image_free(tile);
+				std::printf("[port] launcher fx: sky %s: %.1f %% of the art %dx%d (difference with its signature %d), %.1f ms\n",
+				            found ? "behind the scene, its clouds move" : "not this picture's, it stays still", sk.cover * 100.0, g_art_w, g_art_h, sk.off,
+				            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 				std::fflush(stdout);
 				g_sky = found;
 			}
@@ -1102,7 +1201,7 @@ void Callback(const ImDrawList* /*list*/, const ImDrawCmd* /*cmd*/) {
 	ID3D11Buffer*             old_vcb  = nullptr;
 	ID3D11Buffer*             old_pcb  = nullptr;
 	ID3D11InputLayout*        old_il   = nullptr;
-	ID3D11ShaderResourceView* old_srv[5] {};
+	ID3D11ShaderResourceView* old_srv[7] {};
 	ID3D11SamplerState*       old_smp[2] {};
 	D3D11_PRIMITIVE_TOPOLOGY  old_topo {};
 	ctx->RSGetViewports(&nvp, vp);
@@ -1117,7 +1216,7 @@ void Callback(const ImDrawList* /*list*/, const ImDrawCmd* /*cmd*/) {
 	ctx->PSGetConstantBuffers(0, 1, &old_pcb);
 	ctx->IAGetInputLayout(&old_il);
 	ctx->IAGetPrimitiveTopology(&old_topo);
-	ctx->PSGetShaderResources(0, 5, old_srv);
+	ctx->PSGetShaderResources(0, 7, old_srv);
 	ctx->PSGetSamplers(0, 2, old_smp);
 
 	// The constants every pass shares.
@@ -1157,12 +1256,19 @@ void Callback(const ImDrawList* /*list*/, const ImDrawCmd* /*cmd*/) {
 	pm.spk[1] = fires ? static_cast<float>(lv.sparks) : 0.0f;
 	pm.spk[2] = static_cast<float>(lv.extra);
 	pm.spk[3] = static_cast<float>(gust);
+	// (lanzador-fx3) The sky.
+	const bool sky   = g_sky && have_art && g_cloud.srv != nullptr && g_skyrt.rtv != nullptr && g_intensity > 0.0f;
+	pm.cld[0]        = sky ? fade : 0.0f;
+	pm.cld[1]        = sky ? static_cast<float>(lv.sky_layers) : 0.0f;
+	const double lit = sky ? FogFxSky::Lightning(t, &pm.cld[3], &pm.sky2[0]) : 0.0;
+	pm.cld[2]        = static_cast<float>(lit);
+	pm.sky2[1]       = sky ? static_cast<float>(1.0 + 0.05 * Noise1(t * 0.11 + 9.0) + 0.10 * lit) : 1.0f;
 	const int ember_vertices = (lv.embers + 4 * (fires ? lv.sparks : 0)) * 6;
 	const float art_px_w = std::max(1.0f, g_img[2]);
 	const auto  art_lod  = [&](int target_w) {
         return have_art ? std::max(0.0f, std::log2(static_cast<float>(g_art.w) / std::max(1.0f, art_px_w * static_cast<float>(target_w) / static_cast<float>(W)))) : 0.0f;
 	};
-	ID3D11ShaderResourceView* const none[5] {};
+	ID3D11ShaderResourceView* const none[7] {};
 	const FLOAT                     zero[4] {};
 	ctx->RSSetState(g_rs);
 	ctx->OMSetDepthStencilState(g_dss, 0);
@@ -1173,7 +1279,7 @@ void Callback(const ImDrawList* /*list*/, const ImDrawCmd* /*cmd*/) {
 	ctx->PSSetConstantBuffers(0, 1, &g_cb);
 	ID3D11SamplerState* const smp[2] = {g_wrap, g_clamp};
 	ctx->PSSetSamplers(0, 2, smp);
-	// One pass: target, its size, shaders, blending, the four textures (noise, art, low, bloom), vertices.
+	// One pass: target, its size, shaders, blending, the textures, vertices.
 	const auto pass = [&](ID3D11RenderTargetView* to, ID3D11DepthStencilView* depth, int w, int h, int vs, int ps, bool blend, ID3D11ShaderResourceView* low,
 	                      ID3D11ShaderResourceView* bloom, int vertices) {
 		pm.res[0] = static_cast<float>(w);
@@ -1185,7 +1291,7 @@ void Callback(const ImDrawList* /*list*/, const ImDrawCmd* /*cmd*/) {
 			std::memcpy(m.pData, &pm, sizeof(pm));
 			ctx->Unmap(g_cb, 0);
 		}
-		ctx->PSSetShaderResources(0, 5, none); // (a target of this pass may still be bound as a texture)
+		ctx->PSSetShaderResources(0, 7, none); // (a target of this pass may still be bound as a texture)
 		ctx->OMSetRenderTargets(1, &to, depth);
 		D3D11_VIEWPORT v {};
 		v.Width    = static_cast<float>(w);
@@ -1193,8 +1299,8 @@ void Callback(const ImDrawList* /*list*/, const ImDrawCmd* /*cmd*/) {
 		v.MaxDepth = 1.0f;
 		ctx->RSSetViewports(1, &v);
 		ctx->OMSetBlendState(blend ? g_blend : nullptr, zero, 0xffffffffu);
-		ID3D11ShaderResourceView* const srv[5] = {to == g_noise.rtv ? nullptr : g_noise.srv, g_art.srv, low, bloom, g_fire.srv};
-		ctx->PSSetShaderResources(0, 5, srv);
+		ID3D11ShaderResourceView* const srv[7] = {to == g_noise.rtv ? nullptr : g_noise.srv, g_art.srv, low, bloom, g_fire.srv, g_cloud.srv, to == g_skyrt.rtv ? nullptr : g_skyrt.srv};
+		ctx->PSSetShaderResources(0, 7, srv);
 		ctx->VSSetShader(g_vs[vs], nullptr, 0);
 		ctx->PSSetShader(g_ps[ps], nullptr, 0);
 		ctx->Draw(static_cast<UINT>(vertices), 0);
@@ -1202,6 +1308,10 @@ void Callback(const ImDrawList* /*list*/, const ImDrawCmd* /*cmd*/) {
 	if (g_frame == 0) pass(g_noise.rtv, nullptr, 256, 256, kVsFull, kPsNoise, false, nullptr, nullptr, 3); // (once per set of targets: 0.07 Mpx)
 	// (the time stands still while the launcher is not in front: the fog and the bloom made last are shown again)
 	const bool still = g_frame != 0 && t == g_t_drawn;
+	if (!still && sky) { // (every frame, at every level: the drift must be even)
+		pm.par[1] = art_lod(g_skyrt.w);
+		pass(g_skyrt.rtv, nullptr, g_skyrt.w, g_skyrt.h, kVsFull, kPsSky, false, nullptr, nullptr, 3);
+	}
 	if (!still && g_frame % static_cast<unsigned>(lv.every) == 0) {
 		g_t_drawn = t;
 		// The fog.
@@ -1232,8 +1342,6 @@ void Callback(const ImDrawList* /*list*/, const ImDrawCmd* /*cmd*/) {
 	pm.par[3]  = 0.75f / static_cast<float>(lv.bloom_n) * fade;
 	pm.srcp[0] = 1.0f / static_cast<float>(g_fog.w);
 	pm.srcp[1] = 1.0f / static_cast<float>(g_fog.h);
-	pm.cld[0]  = g_sky && have_art && g_intensity > 0.0f ? fade : 0.0f; // (nubes) the sky's clouds
-	pm.cld[1]  = g_level >= 2 ? 2.0f : 1.0f;                            // (the low level: the flow only)
 	pass(rtv, dsv, W, H, kVsFull, kPsComp, true, g_fog.srv, g_bloom[0].srv, 3);
 	pm.srcp[2] = 1.0f;
 	pm.srcp[3] = 1.0f;
@@ -1245,7 +1353,7 @@ void Callback(const ImDrawList* /*list*/, const ImDrawCmd* /*cmd*/) {
 	}
 
 	// Restore.
-	ctx->PSSetShaderResources(0, 5, old_srv);
+	ctx->PSSetShaderResources(0, 7, old_srv);
 	ctx->PSSetSamplers(0, 2, old_smp);
 	ctx->RSSetViewports(nvp, vp);
 	ctx->RSSetScissorRects(nsc, sc);

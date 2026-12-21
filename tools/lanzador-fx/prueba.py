@@ -3,9 +3,10 @@
 # src/port/ds-fog-fx.inc on OpenGL (any driver; llvmpipe is enough) through the same passes as the launcher and writes
 # a PNG. The body is the common subset of HLSL and GLSL; only the declarations and the entry points differ.
 #   python3 prueba.py <ds-fog-fx.inc> <fondo-launcher.jpg> <out.png> [W H time level intensity]
-# (nubes) The sky's mask is made by the launcher's own code (ds-fog-fx-cielo.inc, built here with g++ through
-# cielo.cpp) and put in the art's alpha, as the launcher does. --sin-nubes: KYTY_LANZADOR_NUBES=0. --cielo: writes
-# <out>.cielo.png (the mask over the art) and checks, pixel by pixel, that no sample the shader moves can leave the sky.
+# (lanzador-fx3) The sky is taken out of the art's copy, and its clouds' tile made, by the launcher's own code
+# (ds-fog-fx-cielo.inc, built here with g++ through cielo.cpp). --sin-nubes: KYTY_LANZADOR_NUBES=0. --cielo: also writes
+# <out>.frente.png (what stands in front, over flat green and flat white: halos would show). --cielo-fijo=v: a flat sky
+# of that grey instead of the clouds. --medir-cielo=t0,dt,n: the sky's optical flow, and what changes outside of it.
 # (lanzador-fx2) The fires: the painted flames are taken out of the copy of the art and the fires' atlas is made by the
 # launcher's own code (ds-fog-fx-fuego.inc, built here with g++ through fuego.cpp). --sin-fuego: the art as it is, no
 # fires. --secuencia=t0,dt,n,dir: n frames from t0, dt apart, written as dir/f0000.png...; --recorte=x,y,w,h[,s]: only
@@ -34,12 +35,13 @@ PRE = """#version 450
 #define fmod mod
 #define saturate(x) clamp(x, 0.0, 1.0)
 #define FX_BRANCH
-uniform vec4 res, scr, img, torch[4], par, srcp, cld, fireA[4], fireB[4], fireC[4], fxp, spk;
-uniform sampler2D tNoise, tArt, tLow, tBloom, tFire;
+uniform vec4 res, scr, img, torch[4], par, srcp, cld, fireA[4], fireB[4], fireC[4], fxp, spk, sky2;
+uniform sampler2D tNoise, tArt, tLow, tBloom, tFire, tCloud, tSky;
 #define TEXN(uv) textureLod(tNoise, vec2((uv).x, 1.0 - (uv).y), 0.0)
 #define TEXA(uv, lod) textureLod(tArt, uv, lod)
 #define TEXR(t, uv) textureLod(t, vec2((uv).x, 1.0 - (uv).y), 0.0)
 #define TEXF(uv) textureLod(tFire, uv, 0.0)
+#define TEXC(uv, lod) textureLod(tCloud, uv, lod)
 """
 VS_FULL = "#version 450\nvoid main(){ vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(p * 2.0 - 1.0, 0, 1); }"
 def fs(fn):
@@ -49,56 +51,46 @@ FS_EMBER = PRE + body + "\nin vec4 vcol; in vec2 vluv; out vec4 o; void main(){ 
 BLIT_FS = "#version 450\nuniform sampler2D t; uniform vec4 r; out vec4 o; void main(){ vec2 px = vec2(gl_FragCoord.x, r.w - gl_FragCoord.y); vec2 uv = (px - r.xy) / vec2(r.z, r.z * %f); o = (uv.y < 0.0 || uv.y > 1.0) ? vec4(14, 16, 22, 255) / 255.0 : texture(t, uv); }"
 
 ctx = moderngl.create_standalone_context(backend="egl")
-progs = {n: ctx.program(vertex_shader=VS_FULL, fragment_shader=fs(n + "PS")) for n in ("noise", "fog", "bright", "down", "up", "comp")}
+progs = {n: ctx.program(vertex_shader=VS_FULL, fragment_shader=fs(n + "PS")) for n in ("noise", "fog", "bright", "down", "up", "sky", "comp")}
 progs["ember"] = ctx.program(vertex_shader=VS_EMBER, fragment_shader=FS_EMBER)
 vao = {n: ctx.vertex_array(p, []) for n, p in progs.items()}
 
 art_img = Image.open(art_path).convert("RGBA")
 AW, AH = art_img.size
 SKY = False
+here = os.path.dirname(os.path.abspath(__file__))
+NOSKY = art_img
+def build(name, td):
+    exe = os.path.join(td, name)
+    src = os.path.dirname(os.path.abspath(inc))
+    subprocess.check_call(["g++", "-O2", "-std=c++20", "-I", src, "-I", os.path.dirname(src), os.path.join(here, name + ".cpp"), "-o", exe])
+    return exe
+MATTE = None
 if "--sin-nubes" not in FLAGS:
-    here = os.path.dirname(os.path.abspath(__file__))
     with tempfile.TemporaryDirectory() as td:
-        exe = os.path.join(td, "cielo")
-        subprocess.check_call(["g++", "-O2", "-std=c++20", "-I", os.path.dirname(os.path.abspath(inc)), os.path.join(here, "cielo.cpp"), "-o", exe])
-        open(os.path.join(td, "a.rgba"), "wb").write(art_img.tobytes())
-        r = subprocess.check_output([exe, os.path.join(td, "a.rgba"), str(AW), str(AH), os.path.join(td, "m"), os.path.join(td, "s")]).split()
+        exe = build("cielo", td)
+        P = lambda n: os.path.join(td, n)
+        subprocess.check_call([exe, "datos", P("m.png"), P("t.jpg")])
+        MATTE = np.array(Image.open(P("m.png")).convert("L"))
+        MATTE.tofile(P("m.raw")); np.array(Image.open(P("t.jpg")).convert("L")).tofile(P("t.raw"))
+        open(P("a.rgba"), "wb").write(art_img.tobytes())
+        r = subprocess.check_output([exe, P("a.rgba"), str(AW), str(AH), P("m.raw"), P("t.raw"), P("c.rgba"), P("u.rgba")]).split()
         SKY = r[0] == b"1"
-        mask = np.fromfile(os.path.join(td, "m"), np.uint8).reshape(AH, AW)
-        sky_w, sky_h = int(r[1]), int(r[2])
-        sky_cls = np.fromfile(os.path.join(td, "s"), np.uint8).reshape(sky_h, sky_w)
-    print("sky", "found" if SKY else "not found", "cover %.1f %%" % (float(r[3]) * 100), "%.1f ms" % float(r[4]))
-    if SKY:
-        px = np.array(art_img)
-        px[:, :, 3] = mask
-        art_img = Image.fromarray(px, "RGBA")
+        print("sky", "found" if SKY else "not found", "cover %.1f %%" % (float(r[1]) * 100), "%.1f ms" % float(r[2]), "signature off by", int(r[3]))
+        if SKY:
+            art_img = Image.frombytes("RGBA", (AW, AH), open(P("c.rgba"), "rb").read())
+            cloud = ctx.texture((int(r[4]), int(r[5])), 4, open(P("u.rgba"), "rb").read())
+            cloud.build_mipmaps()
+            cloud.filter = (moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR)
+            LT = subprocess.check_output([exe, "rayos", "700", "0.01"]).decode().split("\n")
+            LT = np.array([[float(v) for v in l.split()] for l in LT if l], np.float64)
     if SKY and "--cielo" in FLAGS:
-        # The shader moves a sample by at most its amplitude x 0.5 x 1.36 (|flow|) art heights x mask (compPS). Every px of the mask:
-        # is the whole disc of that radius (plus 2 px for the filtering) sky? (exact distances, scipy)
-        from scipy import ndimage as ndi
-        f = AW // sky_w
-        cls = np.kron(sky_cls, np.ones((f, f), np.uint8))
-        cls = np.pad(cls, ((0, AH - cls.shape[0]), (0, AW - cls.shape[1])))
-        dist = ndi.distance_transform_edt(np.pad(cls, 1))[1:-1, 1:-1]
-        amp = float(re.search(r"flow \* \(([0-9.]+) \* m \* \(p1 - 0\.5\)\)", body).group(1)) # (the shader's own number)
-        reach = amp * 0.5 * 1.36 * AH * (mask / 255.0)
-        slack = dist - reach - 2.0
-        bad = (mask > 0) & (slack < 0)
-        print("cielo: reach at most %.1f px; px of the mask %d; least slack %.2f px; px whose samples could leave the sky: %d" % (reach.max(), (mask > 0).sum(), slack[mask > 0].min(), bad.sum()))
-        rgb = np.array(art_img.convert("RGB")).astype(np.float32)
-        mk = mask[:, :, None] / 255.0
-        rgb = rgb * (1 - 0.55 * mk) + np.array([255, 40, 160], np.float32) * 0.55 * mk
-        rim = (mask > 0) & ~ndi.binary_erosion(mask > 0)
-        rgb[rim] = (0, 255, 0)
-        Image.fromarray(rgb.astype(np.uint8)).save(out + ".cielo.png")
-        Image.fromarray(mask).save(out + ".mascara.png")
-        if bad.sum() != 0: sys.exit(1)
+        c = np.array(art_img).astype(np.float32); m = c[:, :, 3:] / 255.0
+        Image.fromarray(np.hstack([np.clip(c[:, :, :3] + m * np.array(k, np.float32), 0, 255) for k in ((0, 200, 40), (255, 255, 255))]).astype(np.uint8)).save(out + ".frente.png")
 FIRE = None
 if "--sin-fuego" not in FLAGS:
-    here = os.path.dirname(os.path.abspath(__file__))
     with tempfile.TemporaryDirectory() as td:
-        exe = os.path.join(td, "fuego")
-        subprocess.check_call(["g++", "-O2", "-std=c++20", "-I", os.path.dirname(os.path.abspath(inc)), os.path.join(here, "fuego.cpp"), "-o", exe])
+        exe = build("fuego", td)
         open(os.path.join(td, "a.rgba"), "wb").write(art_img.tobytes())
         r = subprocess.check_output([exe, os.path.join(td, "a.rgba"), str(AW), str(AH), os.path.join(td, "b.rgba"), os.path.join(td, "f.rgba")]).split()
         art_img = Image.frombytes("RGBA", (AW, AH), open(os.path.join(td, "b.rgba"), "rb").read())
@@ -123,9 +115,9 @@ def target(w, h, dtype="f1"):
     return t, ctx.framebuffer([t])
 
 # The same numbers as FogFx::Levels in ds-fog-fx.inc: fog lines, slices, bloom levels, bloom lines, embers, every,
-# sparks per fire, flames, the fog's extras. And kFogDensity, FogFxFire::kFires.
-LEVELS = {1: (270, 4, 2, 180, 60, 2, 5, 1, 0), 2: (360, 5, 3, 270, 100, 1, 10, 2, 0), 3: (540, 7, 4, 360, 140, 1, 16, 2, 1)}
-fog_cap, slices, bloom_n, bloom_cap, embers, every, sparks, flames, extra = LEVELS[LEVEL]
+# sparks per fire, flames, the fog's extras, the sky's lines and layers. And kFogDensity, FogFxFire::kFires.
+LEVELS = {1: (270, 4, 2, 180, 60, 2, 5, 1, 0, 540, 1), 2: (360, 5, 3, 270, 100, 1, 10, 2, 0, 640, 2), 3: (540, 7, 4, 360, 140, 1, 16, 2, 1, 768, 3)}
+fog_cap, slices, bloom_n, bloom_cap, embers, every, sparks, flames, extra, sky_cap, sky_layers = LEVELS[LEVEL]
 FOG_DENSITY = 1.0
 SRC = open(inc, encoding="utf-8").read()
 FLAME = [float(re.search(n + r" = ([0-9.]+)f", SRC).group(1)) for n in ("kFlameTall",)]
@@ -139,6 +131,8 @@ bh = min(max(H // 4, 1), bloom_cap); bw = max(1, round(W * bh / H))
 noise_t, noise_f = target(256, 256)
 noise_t.repeat_x = noise_t.repeat_y = True
 fog_t, fog_f = target(fw, fh)
+skh = min(H, sky_cap); skw = max(1, round(W * skh / H))
+sky_t, sky_f = target(skw, skh)
 bl = []
 for i in range(bloom_n):
     bl.append((max(1, bw >> i), max(1, bh >> i)) + target(max(1, bw >> i), max(1, bh >> i), "f2"))
@@ -172,9 +166,11 @@ def run(name, fbo, w, h, tex=(), blend=False, lod=0.0, srcp=(0, 0, 1, 1), count=
         ctx.disable(moderngl.BLEND)
     fires = FIRE is not None
     gust = gust_at(T)
+    lit = LT[min(int(round(T * 100)), len(LT) - 1)] if SKY else (0, 0, 0, 0)
     vals = {"res": (w, h, 1.0 / w, 1.0 / h), "scr": (W, H, T, INTENSITY * intensity), "img": (0, iy, iw, ih),
-            "par": (slices, lod, (FRAME * 0.61803398875) % 1.0, 0.75 / bloom_n), "srcp": srcp,
-            "cld": (1.0 if SKY and INTENSITY > 0 else 0.0, 2.0 if LEVEL >= 2 else 1.0, 0.0, 0.0),
+            "par": (slices, lod, (FRAME * 0.61803398875) % 1.0, (0.0 if NOBLOOM else 0.75 / bloom_n)), "srcp": srcp,
+            "cld": (1.0, float(sky_layers), lit[1], lit[2]) if SKY and INTENSITY > 0 else (0.0, 0.0, 0.0, 0.0),
+            "sky2": (lit[3], 1.0 + 0.05 * noise1(T * 0.11 + 9.0) + 0.10 * lit[1] if SKY else 1.0, 0.0, 0.0),
             "fxp": (float(flames) if fires else 0.0, FOG_DENSITY, 1.0 if flames >= 2 else 0.0, 1.0 if fires and flames >= 2 else 0.0),
             "spk": (float(embers), float(sparks) if fires else 0.0, float(extra), gust)}
     for k, v in vals.items():
@@ -191,7 +187,8 @@ def run(name, fbo, w, h, tex=(), blend=False, lod=0.0, srcp=(0, 0, 1, 1), count=
 def lod_for(w):
     return max(0.0, math.log2(AW / max(1.0, iw * w / W)))
 
-FT = [("tFire", fire_t)] if FIRE is not None else []
+FT = ([("tFire", fire_t)] if FIRE is not None else []) + ([("tSky", sky_t)] if SKY else [])
+FLAT = [float(a.split("=")[1]) for a in FLAGS if a.startswith("--cielo-fijo=")]
 orig = ctx.texture((AW, AH), 4, Image.open(art_path).convert("RGBA").tobytes()) # (what SDL draws: the picture as it is)
 orig.build_mipmaps()
 orig.filter = (moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR)
@@ -199,10 +196,14 @@ orig.repeat_x = orig.repeat_y = False
 bp = ctx.program(vertex_shader=VS_FULL, fragment_shader=BLIT_FS % (AH / AW))
 bvao = ctx.vertex_array(bp, [])
 FRAME = 0
+NOBLOOM = False
 run("noise", noise_f, 256, 256)
 
 def frame(low=True):
     """One frame of the launcher at time T (low: the fog and the bloom are drawn again this frame)."""
+    if SKY:
+        run("sky", sky_f, skw, skh, [("tNoise", noise_t), ("tArt", art), ("tCloud", cloud)], lod=lod_for(skw))
+        if FLAT: sky_f.clear(FLAT[0], FLAT[0], FLAT[0], 1.0)
     if low:
         run("fog", fog_f, fw, fh, [("tNoise", noise_t)] + FT)
         w0, h0, t0, f0 = bl[0]
@@ -231,6 +232,27 @@ def crop(img):
     im = Image.fromarray(img[y:y + h, x:x + w])
     return im.resize((int(w * v[4]), int(h * v[4])), Image.LANCZOS) if len(v) > 4 else im
 
+ms = [a for a in FLAGS if a.startswith("--medir-cielo=")]
+if ms:
+    # The sky's motion as it is seen (the final picture, no fog, bloom, sparks or fires): Farneback flow between frames dt apart.
+    import cv2
+    t0s, dts, ns = (float(v) for v in ms[0].split("=", 1)[1].split(","))
+    FOG_DENSITY, embers, sparks, NOBLOOM = 0.0, 0, 0, True
+    M = np.array(Image.open(ms[0] and os.environ["MATTE"]).convert("L").resize((W, H), Image.BILINEAR)) if MATTE is None else np.array(Image.fromarray(MATTE).resize((W, H), Image.BILINEAR))
+    inside = cv2.erode((M > 250).astype(np.uint8), np.ones((9, 9))) > 0
+    meds, p95, mov, outd, chg = [], [], [], 0, []
+    for k in range(int(ns)):
+        T = t0s + k * 3.1; A = frame(); T += dts; B = frame(); T += 2.0 - dts; C = frame()
+        ga, gb = (cv2.cvtColor(v, cv2.COLOR_RGB2GRAY) for v in (A, B))
+        eq = cv2.createCLAHE(4.0, (16, 16))
+        f = cv2.calcOpticalFlowFarneback(eq.apply(ga), eq.apply(gb), None, 0.5, 5, 41, 5, 7, 1.5, 0)
+        v = np.hypot(f[..., 0], f[..., 1])[inside] / dts
+        meds.append(np.median(v)); p95.append(np.percentile(v, 99)); mov.append((v > 2.0).mean())
+        d = np.abs(A.astype(int) - C.astype(int)).max(2)
+        chg.append(d[inside].mean())
+        if "--sin-fuego" in FLAGS: outd = max(outd, int(d[cv2.dilate(M, np.ones((7, 7))) == 0].max()))
+    print("cielo %dx%d: speed median %.2f px/s, p99 %.1f px/s; moving faster than 2 px/s: %.1f %% of the sky; mean change over 2 s %.1f /255; outside the sky and 3 px of its edge, worst change %d /255" % (W, H, np.mean(meds), np.max(p95), 100 * np.mean(mov), np.mean(chg), outd))
+    sys.exit(0)
 seq = [a for a in FLAGS if a.startswith("--secuencia=")]
 if seq:
     t0s, dts, ns, odir = seq[0].split("=", 1)[1].split(",")
