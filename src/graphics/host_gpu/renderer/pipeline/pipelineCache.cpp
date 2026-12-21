@@ -32,6 +32,7 @@
 #include "native-resource-state.h"
 #include "shader-warmup-cache.h"
 #include "scene-tags.h"
+#include "scene-ruta.h" // (tirones-16gb, KYTY_RUTA: el precalentado por ruta de los PCs que no precalientan)
 #include "shaders-contador.h" // (fork-weave-port, shcache: linea [shaders])
 
 // (shcache) Un pipeline compilado por el driver (no del almacen estatico) despues del primer mapa: cuenta para [shaders].
@@ -40,6 +41,34 @@ static inline void CuentaPipelinePartida(bool from_store, bool render) {
 	ShadersContador::g_pipelines_partida.fetch_add(1, std::memory_order_relaxed);
 	if (render) ShadersContador::g_pipelines_render.fetch_add(1, std::memory_order_relaxed);
 }
+// (tirones-16gb) La linea [pipelines-render]: cada pipeline que el hilo de render tuvo que hacer el mismo en partida
+// (CreateGraphicsPipeline/CreateComputePipeline, el camino normal), repartidas por que no estaban hechas: sin receta (su
+// shader no se graba: nunca se precalientan), receta nueva (la primera vez que se ve: queda grabada y etiquetada en la
+// escena para la proxima) o receta que la escena ya tenia (se pudo precalentar y no se hizo: sin RAM, sin precalentado o
+// la ruta no la pidio a tiempo). Solo cuenta y escribe una linea como mucho cada 10 s si algo cambio.
+namespace PipelinesRender {
+inline std::atomic<uint64_t> g_total {0}, g_sin_receta {0}, g_nueva {0}, g_de_escena {0}, g_us {0};
+inline void Cuenta(uint64_t recipe, bool tenia, std::chrono::steady_clock::time_point begin) {
+	if (SceneTags::Current() == SceneTags::None) return;
+	const auto now = std::chrono::steady_clock::now();
+	g_total.fetch_add(1, std::memory_order_relaxed);
+	g_us.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now - begin).count()),
+	               std::memory_order_relaxed);
+	(recipe == 0 ? g_sin_receta : tenia ? g_de_escena : g_nueva).fetch_add(1, std::memory_order_relaxed);
+	static std::chrono::steady_clock::time_point logged {}; // (solo el hilo de render, bajo el mutex de la cache)
+	if (now - logged < std::chrono::seconds(10)) return;
+	logged = now;
+	std::printf("[pipelines-render] hechas por el hilo de render en partida: %llu (%.0f ms); %llu con receta que la escena ya "
+	            "tenia (precalentables), %llu de receta nueva (primera vez que se ven: grabadas para la proxima), %llu sin "
+	            "receta (shader que no se graba)\n",
+	            static_cast<unsigned long long>(g_total.load(std::memory_order_relaxed)),
+	            static_cast<double>(g_us.load(std::memory_order_relaxed)) / 1000.0,
+	            static_cast<unsigned long long>(g_de_escena.load(std::memory_order_relaxed)),
+	            static_cast<unsigned long long>(g_nueva.load(std::memory_order_relaxed)),
+	            static_cast<unsigned long long>(g_sin_receta.load(std::memory_order_relaxed)));
+	std::fflush(stdout);
+}
+} // namespace PipelinesRender
 #include "live-census.h"
 #include "live-counters.h"
 #include "device-fault.h"
@@ -1663,6 +1692,7 @@ struct PipelineCache::ProgramCache {
 		std::atomic<size_t>                                            damaged {0};
 	};
 	DiskCache disk;
+	bool      keep_disk_index = false; // (KYTY_RUTA; puesto antes de que nada abra la cache)
 
 	// An entry: its head (as CachedProgram), then its `modules` modules (EncodeModule).
 	static void EncodeHead(std::vector<uint8_t>& entry, const ProgramKey& key, uint64_t source, uint64_t code_words,
@@ -1937,6 +1967,9 @@ struct PipelineCache::ProgramCache {
 	// The index out of memory, once the prefetch took its own (or none starts).
 	void ReleaseDiskIndex() {
 		std::lock_guard lock(disk.open_mutex);
+		// (KYTY_RUTA: el precalentado por ruta lee de la cache de disco, solo lectura, las traducciones de lo que va a
+		// hacer (TranslateRuta); el indice se queda, tal como se leyo.)
+		if (keep_disk_index) return;
 		std::vector<uint8_t>().swap(disk.index);
 		std::unordered_multimap<size_t, std::pair<size_t, uint32_t>>().swap(disk.by_key);
 		disk.first_entry = disk.entries_end = 0;
@@ -3467,7 +3500,10 @@ struct PipelineCache::ProgramCache {
 	}
 
 	// A record translated (`cache`, the shader cache: taken from it where it lists the translation, else kept in it).
-	static std::unique_ptr<WarmJob> PrepareWarmJob(vk::Device device, std::span<const uint32_t> saved, DiskCache* cache) {
+	// (`keep` false, KYTY_RUTA: la cache solo se lee; lo traducido aqui no se escribe en ella - con el prefetch en marcha
+	// sus bytes van detras de los de el, que parten de cache.end.)
+	static std::unique_ptr<WarmJob> PrepareWarmJob(vk::Device device, std::span<const uint32_t> saved, DiskCache* cache,
+	                                               bool keep = true) {
 		auto                      job = std::make_unique<WarmJob>();
 		LocalShaderWarmup::Reader reader {saved};
 		if (!LocalShaderWarmup::Visit(reader, job->record) || !LocalShaderWarmup::ValidKey(job->record)) return nullptr;
@@ -3490,7 +3526,7 @@ struct PipelineCache::ProgramCache {
 		job->result        = ShaderRecompiler::CompileProgram(std::move(translated), options, job->record.specialization,
 		                                                      job->record.push_cursor);
 		job->info          = TakeOnWorker(job->result);
-		if (cache != nullptr) job->module = KeepWarmTranslation(*cache, options, listed.plan, *job);
+		if (cache != nullptr && keep) job->module = KeepWarmTranslation(*cache, options, listed.plan, *job);
 		if (PlanEvictionEnabled() && job->spilled.bytes == 0) (void)SpillPlanBytes(job->plan, job->spilled);
 		if (job->module == nullptr) job->module = CreateModule(device, options, job->result.spirv);
 		return job;
@@ -4169,6 +4205,111 @@ struct PipelineCache::ProgramCache {
 			decltype(cache->warm_plans)().swap(cache->warm_plans);
 		}
 	}
+	// (tirones-16gb, KYTY_RUTA) Los registros `indices` de warm_records que aun no tienen permutacion (warm_permutations
+	// nulo: FindRecorded no la encontro), traducidos en `threads` hilos de fondo y registrados por este hilo bajo `mutex`,
+	// uno a uno, como TranslateWarmup junto al juego (el mismo cuerpo: el programa nuevo con su plan, o la permutacion que
+	// le falta a uno que el juego ya hizo, solo del mismo codigo). La cache de disco se lee (TakeDiskTranslation: el
+	// SPIR-V ya traducido en sesiones anteriores, ~1 ms) y no se escribe (`keep` false). Devuelve {hechas, de la cache}.
+	std::pair<size_t, size_t> TranslateRuta(Common::Mutex& mutex, std::span<const uint32_t> indices, uint32_t threads,
+	                                        const std::atomic<bool>& stop) {
+		DiskCache* cache = nullptr;
+		{
+			std::lock_guard lock(disk.open_mutex);
+			if (disk.opened && disk.file != 0 && !disk.by_key.empty()) cache = &disk;
+		}
+		std::vector<uint32_t> todo;
+		for (const auto index: indices)
+			if (index < warm_records.size() && index < warm_permutations.size() && warm_permutations[index] == nullptr)
+				todo.push_back(index);
+		if (todo.empty()) return {0, 0};
+		std::mutex                                                 made_mutex;
+		std::condition_variable                                    made_ready;
+		std::vector<std::pair<uint32_t, std::unique_ptr<WarmJob>>> made;
+		uint32_t                                                   workers_done = 0;
+		std::atomic<size_t>                                        next {0};
+		threads = std::clamp<uint32_t>(threads, 1, static_cast<uint32_t>(todo.size()));
+		size_t compiled = 0, from_cache = 0;
+		{
+			std::vector<std::jthread> pool;
+			for (uint32_t t = 0; t < threads; ++t)
+				pool.emplace_back([&] {
+					LocalPlatform::SetThreadName("Kyty.Warmup");
+					LocalPlatform::MakeBackgroundThread(std::getenv("KYTY_RENDER_CPUS"));
+					for (size_t n; !stop.load(std::memory_order_relaxed) && (n = next.fetch_add(1, std::memory_order_relaxed)) < todo.size();) {
+						auto job = PrepareWarmJob(device, warm_records[todo[n]], cache, false);
+						if (!job) continue;
+						{
+							std::lock_guard lock(made_mutex);
+							made.emplace_back(todo[n], std::move(job));
+						}
+						made_ready.notify_one();
+					}
+					{
+						std::lock_guard lock(made_mutex);
+						workers_done++;
+					}
+					made_ready.notify_one();
+				});
+			for (bool finished = false; !finished;) {
+				std::vector<std::pair<uint32_t, std::unique_ptr<WarmJob>>> batch;
+				{
+					std::unique_lock lock(made_mutex);
+					made_ready.wait(lock, [&] { return !made.empty() || workers_done == threads; });
+					batch.swap(made);
+					finished = workers_done == threads;
+				}
+				for (auto& [index, job]: batch) {
+					auto&          record = job->record;
+					const uint64_t digest = SourceDigest(record.code, record.back_code);
+					std::vector<uint32_t> user_data = std::move(job->user_data);
+					auto                  options   = LocalShaderWarmup::Options(record, user_data);
+					ProgramKey            key {record.stage, record.hash, record.user_data_count,
+					                           static_cast<uint32_t>(record.code.size()), record.static_key};
+					Common::LockGuard lock(mutex);
+					auto entry = programs.find(key);
+					if (entry != programs.end() && entry->second.source_digest != digest) {
+						DropWarmJob(device, *job);
+						continue;
+					}
+					if (entry != programs.end()) {
+						const auto found = std::ranges::find_if(entry->second.permutations, [&](const auto& p) {
+							return !p.table_mode && p.specialization == record.specialization &&
+							       p.program.bindings.push_data_start_dword ==
+							           ShaderRecompiler::IR::PushData::StartFor(record.push_cursor, p.program.bindings.ShaderDataDwords());
+						});
+						if (found != entry->second.permutations.end()) {
+							// (El juego la hizo mientras tanto: la suya, como en TranslateWarmup.)
+							warm_permutations[index] = &*found;
+							if (!unrecorded.empty() && unrecorded.erase(found->handle.id) != 0) recorded_programs[found->handle.id] = index;
+							DropWarmJob(device, *job);
+							continue;
+						}
+					} else {
+						entry = programs.try_emplace(std::move(key), std::move(job->plan)).first;
+						entry->second.plan_spilled   = job->spilled;
+						entry->second.plan_use       = plan_clock;
+						entry->second.warm_code      = record.code;
+						entry->second.warm_back_code = record.back_code;
+						entry->second.source_digest  = digest;
+					}
+					ShaderParams params {record.code, std::move(user_data), record.hash, record.back_code};
+					entry->second.permutations.push_back(FinishPermutation(params, options, job->result, std::move(job->info),
+					                                                       std::move(record.specialization), job->module));
+					CountPermutations(entry->first.stage, 1);
+					job->module       = nullptr;
+					auto& permutation = entry->second.permutations.back();
+					recorded_programs[permutation.handle.id] = index;
+					warm_permutations[index]                 = &permutation;
+					from_cache += job->cached ? 1 : 0;
+					++compiled;
+				}
+			}
+		}
+		// (Parado a medias: lo que quedo hecho sin registrar suelta su modulo.)
+		for (auto& [index, job]: made)
+			if (job) DropWarmJob(device, *job);
+		return {compiled, from_cache};
+	}
 	LocalShaderWarmup::Cache warmup;
 	// The warmup's view of the recording (LoadWarmup), each record's permutation (TranslateWarmup) and the keys of the
 	// programs it made (the shader prefetch leaves their static inputs out); all freed once it is done.
@@ -4529,6 +4670,8 @@ vk::Pipeline BindPipelineHandle(const PipelineCache::Pipeline& pipeline) {
 		if (const auto generation = SceneTags::Generation() + 1; pipeline.scene_noted != generation) {
 			pipeline.scene_noted = generation;
 			SceneTags::NoteUse(pipeline.recipe);
+			// (KYTY_RUTA: la primera vez que se liga en esta visita a la escena; apagado, una carga relajada.)
+			if (SceneRuta::Activa()) SceneRuta::NoteUse(SceneTags::Current(), pipeline.recipe);
 		}
 	}
 	if (pipeline.pipeline != nullptr || pipeline.remake == nullptr) return pipeline.pipeline;
@@ -4752,6 +4895,11 @@ void PipelineCache::ReportSession() {
 	                 m_program_cache->render_translations, m_program_cache->render_translate_ms, m_render_pipelines,
 	                 m_render_pipeline_ms);
 	ShadersContador::Linea("fin de sesion"); // (shcache)
+	if (const auto total = PipelinesRender::g_total.load(); total != 0) // (tirones-16gb)
+		PipelineCacheLog("[pipelines-render] fin de sesion: {} hechas por el hilo de render en partida ({:.0f} ms); {} con receta "
+		                 "que la escena ya tenia, {} de receta nueva, {} sin receta",
+		                 total, static_cast<double>(PipelinesRender::g_us.load()) / 1000.0, PipelinesRender::g_de_escena.load(),
+		                 PipelinesRender::g_nueva.load(), PipelinesRender::g_sin_receta.load());
 	ReportStaticStore();
 	if (m_played != nullptr) m_played->Report();
 	if (const auto kept = g_pipeline_evictions.kept.load(); kept != 0) {
@@ -4988,12 +5136,41 @@ PipelineCache::PipelineCache(GraphicContext& graphics)
 		                      (only == nullptr || std::string_view(only) != "1") &&
 		                      (background == nullptr || std::string_view(background) != "0");
 		prefetch_by_warmup = true;
+		// (tirones-16gb, KYTY_RUTA=1; sin poner o 0: apagado, como antes - se enciende por defecto cuando una partida lo
+		// demuestre: basta cambiar RutaPorDefecto) Un PC que no precalienta (low_ram: ni shaders ni pipelines al
+		// arrancar) hace en m_warmup_thread, libre alli, el precalentado por ruta (RutaLoop). El indice de la cache de
+		// disco de shaders se queda en memoria para el (ReleaseDiskIndex), puesto antes de que el prefetch la abra.
+		constexpr bool RutaPorDefecto = false;
+		const char*    ruta_env       = std::getenv("KYTY_RUTA");
+		const bool  ruta     = low_ram && !warm_pipelines && !settings.background && std::string_view(warmup) == "1" &&
+		                       m_scene_warmup && (only == nullptr || std::string_view(only) != "1") &&
+		                       (ruta_env != nullptr && *ruta_env != '\0' ? std::string_view(ruta_env) != "0" : RutaPorDefecto);
+		if (ruta) m_program_cache->keep_disk_index = true;
 		if (settings.background) {
 			m_program_cache->warmup.StartWriter();
 			m_program_cache->warming = true;
 			m_warmup_thread          = std::thread([this, settings] { RunWarmup(settings); });
 		} else {
 			RunWarmup(settings);
+		}
+		if (ruta) {
+			const auto numero = [](const char* name, uint32_t fallback, uint32_t most) {
+				const char* value = std::getenv(name);
+				if (value == nullptr || *value == '\0') return fallback;
+				char*      rest   = nullptr;
+				const auto parsed = std::strtoul(value, &rest, 10);
+				return rest == value || *rest != '\0' || parsed > most ? fallback : static_cast<uint32_t>(parsed);
+			};
+			auto rutas = path;
+			rutas += ".ruta";
+			if (!SceneRuta::Load(rutas, title + device)) PipelineCacheLog("[ruta] {} no vale: se empieza de cero", Common::PathToString(rutas));
+			SceneRuta::Activar(numero("KYTY_RUTA_ADELANTE", 256, 4096), numero("KYTY_RUTA_ATRAS", 96, 4096));
+			m_ruta = true;
+			PipelineCacheLog("[ruta] precalentado por ruta encendido (RAM {} MiB, menos de 20 GiB: sin precalentado al arrancar): "
+			                 "al entrar en cada mundo se hacen en segundo plano las pipelines que se ligaron al llegar o donde se "
+			                 "dejo, y jugando las vecinas de las que se van viendo (KYTY_RUTA=1; 0 lo apaga)",
+			                 ram >> 20u);
+			m_warmup_thread = std::thread([this, compute_video] { RutaLoop(compute_video); });
 		}
 	}
 	if (!prefetch_by_warmup) StartShaderPrefetch({});
@@ -5194,6 +5371,207 @@ void PipelineCache::WarmScene(uint32_t scene, uint64_t compute_video, bool in_me
 	}
 }
 
+// (tirones-16gb, KYTY_RUTA) La grabacion leida para la escena en curso: las recetas con su clave y, de los registros,
+// solo los que usan las recetas de `escena` (los demas vacios: no se van a traducir). Falso: no se pudo leer (el
+// escritor la esta cambiando: se vuelve a intentar).
+bool PipelineCache::RutaCargar(const std::unordered_set<uint64_t>& escena) {
+	auto& g = m_ruta_grabacion;
+	g       = {};
+	if (!LocalShaderWarmup::Cache::ReadInputs(m_warmup_path, g.records, g.recipes)) {
+		g = {};
+		return false;
+	}
+	g.keys.reserve(g.recipes.size());
+	std::vector<uint8_t> needed(g.records.size(), 0);
+	for (const auto& words: g.recipes) {
+		const auto key = LocalShaderWarmup::RecipeKey(words);
+		g.keys.push_back(key);
+		if (!escena.contains(key)) continue;
+		LocalShaderWarmup::PipelineRecord recipe;
+		LocalShaderWarmup::Reader         reader {words};
+		if (!LocalShaderWarmup::VisitPipeline(reader, recipe)) continue;
+		for (const auto index: {recipe.vertex, recipe.pixel, recipe.compute})
+			if (index < needed.size()) needed[index] = 1;
+	}
+	for (size_t i = 0; i < g.records.size(); ++i)
+		if (needed[i] == 0) std::vector<uint32_t>().swap(g.records[i]);
+	g.loaded = true;
+	g.used   = std::chrono::steady_clock::now();
+	return true;
+}
+
+// (tirones-16gb, KYTY_RUTA) Un lote: las pipelines de las recetas `keys`, como WarmScene hace las de una escena con la
+// grabacion releida (las permutaciones que el juego ya tiene, FindRecorded, `warming` puesto mientras se usan), mas lo
+// que alli no hace falta porque el arranque ya tradujo todo: las permutaciones que faltan (TranslateRuta).
+void PipelineCache::WarmRuta(const std::vector<uint64_t>& keys, uint64_t compute_video, const char* motivo) {
+	auto& programs = *m_program_cache;
+	auto& g        = m_ruta_grabacion;
+	if (keys.empty() || !g.loaded || m_warmup_stop.load(std::memory_order_relaxed)) return;
+	const auto begin = std::chrono::steady_clock::now();
+	g.used           = begin;
+	const std::unordered_set<uint64_t> only(keys.begin(), keys.end());
+	std::vector<std::vector<uint32_t>> recipes;
+	std::vector<uint8_t>               needed(g.records.size(), 0);
+	for (size_t i = 0; i < g.recipes.size(); ++i) {
+		if (!only.contains(g.keys[i])) continue;
+		LocalShaderWarmup::PipelineRecord recipe;
+		LocalShaderWarmup::Reader         reader {g.recipes[i]};
+		if (!LocalShaderWarmup::VisitPipeline(reader, recipe)) continue;
+		// (Una receta de un registro que RutaCargar solto - no era de la escena al cargar - se deja: se hara donde se use.)
+		bool whole = true;
+		for (const auto index: {recipe.vertex, recipe.pixel, recipe.compute})
+			if (index != LocalShaderWarmup::NoShader && (index >= g.records.size() || g.records[index].empty())) whole = false;
+		if (!whole) continue;
+		for (const auto index: {recipe.vertex, recipe.pixel, recipe.compute})
+			if (index < needed.size()) needed[index] = 1;
+		recipes.push_back(g.recipes[i]);
+	}
+	if (recipes.empty()) return;
+	const size_t                                                 asked = recipes.size();
+	std::vector<std::pair<uint32_t, LocalShaderWarmup::Record>> decoded;
+	std::vector<uint32_t>                                        indices;
+	for (uint32_t i = 0; i < g.records.size(); ++i) {
+		if (needed[i] == 0) continue;
+		LocalShaderWarmup::Record record;
+		LocalShaderWarmup::Reader reader {g.records[i]};
+		if (!LocalShaderWarmup::Visit(reader, record)) continue;
+		decoded.emplace_back(i, std::move(record));
+		indices.push_back(i);
+	}
+	size_t found = 0;
+	{
+		Common::LockGuard lock(m_mutex);
+		programs.warming = true;
+		programs.warm_permutations.assign(g.records.size(), nullptr);
+		for (const auto& [index, record]: decoded) {
+			programs.warm_permutations[index] = programs.FindRecorded(record);
+			found += programs.warm_permutations[index] != nullptr ? 1 : 0;
+		}
+		programs.warm_records.assign(g.records.begin(), g.records.end());
+		programs.warm_recipes = std::move(recipes);
+	}
+	decltype(decoded)().swap(decoded);
+	const auto [translated, cached] =
+	    programs.TranslateRuta(m_mutex, indices, ProgramCache::WarmupThreads(true), m_warmup_stop);
+	m_ruta_ultimo = {};
+	if (!m_warmup_stop.load(std::memory_order_relaxed)) WarmPipelines(compute_video, true, &only, true);
+	{
+		Common::LockGuard lock(m_mutex);
+		programs.warming = false;
+		programs.ReleaseRetired();
+		programs.warm_permutations = {};
+		programs.warm_records      = {};
+		programs.warm_recipes      = {};
+	}
+	const auto& lote = m_ruta_ultimo;
+	m_ruta_hechas += lote.hechas;
+	// (Una linea por lote de entrada; de los lotes de ruta, los 8 primeros y luego la suma en la linea periodica.)
+	static uint32_t lineas = 0; // (solo m_warmup_thread)
+	const bool      ruta   = std::string_view(motivo) == "ruta";
+	if (!ruta || lineas++ < 8)
+		PipelineCacheLog("[ruta] {}: {} recetas pedidas, {} pipelines hechas en segundo plano ({} ya las tenia el juego, {} "
+		                 "saltadas, {} de computo fuera del tope de video) en {} ms con {} hilos; shaders: {} ya en memoria, {} "
+		                 "traducidos ahora ({} leidos de la cache de disco)",
+		                 motivo, asked, lote.hechas, lote.del_juego + (asked > lote.trabajos ? asked - lote.trabajos : 0),
+		                 lote.saltadas, lote.compute_fuera,
+		                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count(),
+		                 lote.hilos, found, translated, cached);
+}
+
+// (tirones-16gb, KYTY_RUTA) El hilo del precalentado por ruta, hasta m_warmup_stop. Cada escena en que entra el juego:
+// la grabacion releida, su orden (las recetas de la grabacion, en su orden, que la escena tiene etiquetadas) y lo seguro
+// a hacer ya (SceneRuta::Entrar). Jugando, cada medio segundo: las vecinas de lo recien ligado (SceneRuta::Pedir), solo
+// con al menos KYTY_RUTA_MIN_LIBRE_MB (512) de memoria fisica disponible: es especulativo (puede que no se liguen), y a un
+// PC sin RAM libre no se le pide mas; sus centros quedan pendientes. Las etiquetas de escena y la ruta se guardan cada 15
+// s (antes, en estos PCs, solo al salir: una sesion que acababa mal las perdia).
+void PipelineCache::RutaLoop(uint64_t compute_video) {
+	LocalPlatform::SetThreadName("Kyty.Warmup");
+	auto& programs = *m_program_cache;
+	// (La cache de disco la abre el cargador del prefetch: hasta que este listo o no vaya a haberlo, 60 s como mucho.)
+	for (int i = 0; i < 600 && !m_warmup_stop.load(std::memory_order_relaxed); ++i) {
+		const auto* prefetch = programs.prefetch_live.load(std::memory_order_acquire);
+		if (programs.prefetch_end.load(std::memory_order_acquire) != 0 ||
+		    (prefetch != nullptr && prefetch->ready.load(std::memory_order_acquire)))
+			break;
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	}
+	const auto megas = [](const char* name, uint64_t fallback) {
+		const char* value = std::getenv(name);
+		if (value == nullptr || *value == '\0') return fallback;
+		char*      rest   = nullptr;
+		const auto parsed = std::strtoull(value, &rest, 10);
+		return rest == value || *rest != '\0' || parsed > (uint64_t {1} << 20u) ? fallback : parsed;
+	};
+	constexpr int64_t SaveSeconds = 15, LineSeconds = 30, IdleSeconds = 60;
+	const uint64_t    min_libre   = megas("KYTY_RUTA_MIN_LIBRE_MB", 512) << 20u;
+	const size_t      tope        = static_cast<size_t>(std::clamp<uint64_t>(megas("KYTY_RUTA_ENTRADA", 2048), 0, 16384));
+	uint64_t          seen        = SceneTags::Generation();
+	bool              primera     = true;
+	uint32_t          retries     = 0;
+	uint64_t          sin_ram     = 0, reported = UINT64_MAX;
+	auto              saved       = std::chrono::steady_clock::now();
+	auto              asked       = saved, line = saved;
+	// (Una escena en la que el juego ya estaba al empezar este hilo: tambien se entra en ella.)
+	if (SceneTags::Current() != SceneTags::None) seen = seen - 1;
+	while (!m_warmup_stop.load(std::memory_order_relaxed)) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		const auto now = std::chrono::steady_clock::now();
+		if (now - saved >= std::chrono::seconds(SaveSeconds)) {
+			(void)SceneTags::Save();
+			(void)SceneRuta::Save();
+			saved = now;
+		}
+		if (const auto generation = SceneTags::Generation(); generation != seen) {
+			const auto scene = SceneTags::Current();
+			const auto tags  = SceneTags::Recipes(scene);
+			if (!RutaCargar(tags)) {
+				// (Hasta 5 s de reintentos; luego la escena se queda sin su lote de entrada.)
+				if (++retries < 50) continue;
+				PipelineCacheLog("[ruta] {}: la grabacion no se pudo leer", SceneTags::Name(scene));
+			}
+			retries = 0;
+			seen    = generation;
+			std::vector<uint64_t>        orden;
+			std::unordered_set<uint64_t> listed;
+			for (const auto key: m_ruta_grabacion.keys)
+				if (tags.contains(key) && listed.insert(key).second) orden.push_back(key);
+			const size_t known  = orden.size();
+			const auto   seguro = SceneRuta::Entrar(scene, std::move(orden), primera, tope);
+			PipelineCacheLog("[ruta] {}: {} de sus {} recetas etiquetadas estan en la grabacion; {} a hacer ya ({})",
+			                 SceneTags::Name(scene), known, tags.size(), seguro.size(),
+			                 primera ? "primera escena de la sesion: donde se dejo" : "llegada viajando");
+			primera = false;
+			WarmRuta(seguro, compute_video, "entrada");
+			asked = std::chrono::steady_clock::now();
+			continue;
+		}
+		if (now - asked >= std::chrono::milliseconds(500) && SceneRuta::CentrosPendientes() != 0) {
+			asked = now;
+			if (const auto available = LocalPlatform::AvailablePhysicalMemory(); available != 0 && available < min_libre) {
+				sin_ram++;
+			} else {
+				if (!m_ruta_grabacion.loaded && !RutaCargar(SceneTags::Recipes(SceneTags::Current()))) continue;
+				WarmRuta(SceneRuta::Pedir(512), compute_video, "ruta");
+			}
+		}
+		if (m_ruta_grabacion.loaded && now - m_ruta_grabacion.used >= std::chrono::seconds(IdleSeconds)) m_ruta_grabacion = {};
+		if (now - line >= std::chrono::seconds(LineSeconds)) {
+			line = now;
+			const auto cuenta = SceneRuta::Contar();
+			if (const auto mark = cuenta.ligadas + cuenta.pedidas + m_ruta_hechas + sin_ram; mark != reported) {
+				reported = mark;
+				PipelineCacheLog("[ruta] sesion: {} recetas ligadas por primera vez ({} conocidas de la escena, {} centros), {} "
+				                 "pedidas, {} pipelines hechas en segundo plano, {} lotes aplazados por menos de {} MiB libres; "
+				                 "el hilo de render hizo {} ({} que la escena ya tenia, {} nuevas, {} sin receta)",
+				                 cuenta.ligadas, cuenta.conocidas, cuenta.centros, cuenta.pedidas, m_ruta_hechas, sin_ram,
+				                 min_libre >> 20u, PipelinesRender::g_total.load(), PipelinesRender::g_de_escena.load(),
+				                 PipelinesRender::g_nueva.load(), PipelinesRender::g_sin_receta.load());
+			}
+		}
+	}
+	(void)SceneRuta::Save();
+}
+
 // (esperas-render, KYTY_WARM_ARRANQUE=0: apagado) Las recetas del arranque que estan en la grabacion, hechas por
 // WarmScene(Boot) solo si la mayoria estan en ella (si no, WarmScene haria TODO lo grabado: el arranque seria mas lento).
 void PipelineCache::WarmBoot(uint64_t compute_video) {
@@ -5347,7 +5725,10 @@ void PipelineCache::HoldForShaderPrefetch(const std::function<void(const Prefetc
 		                 waited, progress.done, progress.total);
 }
 
-void PipelineCache::WarmPipelines(uint64_t compute_video, bool background, const std::unordered_set<uint64_t>* only) {
+// (`ruta`, KYTY_RUTA: un lote del precalentado por ruta, jugando. Sin el cartel de progreso del HUD ni sus lineas (el que
+// llama escribe la suya, m_ruta_ultimo), y lo que sale del almacen estatico guarda como rehacerse (KeepsRemake), como lo
+// que hace el juego: asi el barrido de los mundos que se dejan (EvictIdlePipelines, 16 GB) tambien se lo lleva.)
+void PipelineCache::WarmPipelines(uint64_t compute_video, bool background, const std::unordered_set<uint64_t>* only, bool ruta) {
 	auto& programs = *m_program_cache;
 	const auto begin = std::chrono::steady_clock::now();
 	const auto get = [&](uint32_t index) -> ProgramCache::Permutation* {
@@ -5402,7 +5783,7 @@ void PipelineCache::WarmPipelines(uint64_t compute_video, bool background, const
 			return job.compute != nullptr ? m_compute_pipelines.contains(job.compute->handle.id) : m_graphics_pipelines.contains(job.key);
 		});
 	}
-	if (background) {
+	if (background && !ruta) {
 		programs.warm_total.store(jobs.size(), std::memory_order_relaxed);
 		programs.warm_done.store(0, std::memory_order_relaxed);
 		programs.warm_phase.store(2, std::memory_order_release);
@@ -5430,6 +5811,12 @@ void PipelineCache::WarmPipelines(uint64_t compute_video, bool background, const
 				if (!decode(job.recipe.compute, input)) { ++skipped; continue; }
 				input.compute.stage.program = &job.compute->program;
 				CreatePipelineInternal(m_graphics, *pipeline, input.compute, job.compute->handle.module, m_driver_cache);
+				if (ruta && pipeline->pipeline != nullptr && KeepsRemake(m_graphics, *pipeline, LastPipelineFromStore())) {
+					pipeline->remake = std::make_shared<const std::function<void(Pipeline&)>>(
+					    [this, input_info = input.compute, module = job.compute->handle.module](Pipeline& target) {
+						    CreatePipelineInternal(m_graphics, target, input_info, module, m_driver_cache, PipelineBuild::Full);
+					    });
+				}
 				if (compute_video != UINT64_MAX && (computes.fetch_add(1, std::memory_order_relaxed) + 1) % 32 == 0) {
 					m_graphics.RefreshMemoryBudget();
 					const auto video = m_graphics.GetDeviceMemoryUsage();
@@ -5443,6 +5830,19 @@ void PipelineCache::WarmPipelines(uint64_t compute_video, bool background, const
 				CreatePipelineInternal(m_graphics, *pipeline, job.recipe.rendering, job.recipe.vertex_input,
 					vs.vertex, job.vertex->handle, job.pixel ? &ps.pixel : nullptr,
 					job.pixel ? job.pixel->handle : ShaderProgram {}, job.recipe.state, m_driver_cache);
+				if (ruta && pipeline->pipeline != nullptr && KeepsRemake(m_graphics, *pipeline, LastPipelineFromStore())) {
+					GraphicsMakeInputs inputs;
+					inputs.rendering       = job.recipe.rendering;
+					inputs.vertex_input    = job.recipe.vertex_input;
+					inputs.static_params   = job.recipe.state;
+					inputs.SetVertexInput(vs.vertex);
+					inputs.ps_active       = job.pixel != nullptr;
+					inputs.vertex_program  = job.vertex->handle;
+					inputs.pixel_program   = job.pixel ? job.pixel->handle : ShaderProgram {};
+					inputs.native_bindings = false;
+					if (job.pixel) inputs.ps_input_info = ps.pixel;
+					pipeline->remake = GraphicsRemake(std::move(inputs));
+				}
 			}
 			if (pipeline->pipeline == nullptr || pipeline->pipeline_layout == nullptr) { ++skipped; continue; }
 			MainPipelineDone();
@@ -5493,11 +5893,16 @@ void PipelineCache::WarmPipelines(uint64_t compute_video, bool background, const
 			}
 			for (auto& [n, pipeline]: batch)
 				if (pipeline != nullptr) m_graphics.device.destroyPipeline(pipeline->pipeline, nullptr); // (the game's came first)
+			if (ruta) continue;
 			if (const auto done = compiled + present; done / 1000 != (done - batch.size()) / 1000)
 				PipelineCacheLog("Pipeline warmup: compiling {}/{}", done, jobs.size());
 			if (background) programs.warm_done.store(compiled + present, std::memory_order_relaxed);
 			else StartupProgress::Report("Preparing pipelines", compiled + present, jobs.size()); // (the main thread's)
 		}
+	}
+	if (ruta) {
+		m_ruta_ultimo = {compiled, present, skipped.load(), left.load(), jobs.size(), threads};
+		return;
 	}
 	PipelineCacheLog("Pipeline warmup: compiled {} of {} recipes ({} the game made first), skipped {}, elapsed {} ms ({} "
 	                 "threads{})",
@@ -6054,6 +6459,7 @@ bool PipelineCache::SaveDriverCache(vk::PipelineCache cache, const std::filesyst
 bool PipelineCache::Save() {
 	Common::LockGuard lock(m_mutex);
 	if (m_scene_warmup && !SceneTags::Save()) PipelineCacheLog("Scene warmup: saving the scene tags failed");
+	if (m_ruta && !SceneRuta::Save()) PipelineCacheLog("[ruta] no se pudo guardar el archivo de la ruta"); // (KYTY_RUTA)
 	const bool inputs_saved = m_program_cache->warmup.Save();
 	if (!inputs_saved) PipelineCacheLog("Shader warmup: cache save failed");
 	else if (m_program_cache->warmup.Enabled()) PipelineCacheLog("Shader warmup: saved {} inputs and {} pipelines",
@@ -6961,6 +7367,7 @@ PipelineCache::Pipeline* PipelineCache::CreateGraphicsPipelineImpl(
 		m_program_cache->warmup.AddPipeline(recipe);
 		iter->second->recipe = LocalShaderWarmup::RecipeKey(recipe);
 	}
+	PipelinesRender::Cuenta(iter->second->recipe, SceneTags::Tiene(iter->second->recipe), create_begin); // (tirones-16gb)
 
 	return iter->second.get();
 }
@@ -7178,6 +7585,7 @@ PipelineCache::CreateComputePipeline(const ShaderComputeInputInfo& input_info,
 		m_program_cache->warmup.AddPipeline(recipe);
 		iter->second->recipe = LocalShaderWarmup::RecipeKey(recipe);
 	}
+	PipelinesRender::Cuenta(iter->second->recipe, SceneTags::Tiene(iter->second->recipe), create_begin); // (tirones-16gb)
 
 	return *iter->second;
 }

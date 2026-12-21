@@ -622,6 +622,30 @@ private:
 	void                         WarmScene(uint32_t scene, uint64_t compute_video, bool in_memory);
 	void                         SceneLoop(uint64_t compute_video);
 	void                         WarmBoot(uint64_t compute_video); // (esperas-render, KYTY_WARM_ARRANQUE)
+	// (tirones-16gb, KYTY_RUTA=1; sin poner o 0, apagado: como antes) El precalentado por ruta de los PCs que no
+	// precalientan (menos de 20 GiB de RAM para el emulador: "recording only" / "Pipeline warmup: skipped"), en
+	// m_warmup_thread: al entrar el juego en una escena, las pipelines grabadas que se ligaron al llegar o donde se dejo
+	// la ultima vez; jugando, las vecinas en la grabacion de las que se van ligando, mientras haya RAM libre
+	// (local/scene-ruta.h decide cuales). WarmRuta: un lote, las recetas `keys` (sus shaders, traducidos o leidos de la
+	// cache de disco: ProgramCache::TranslateRuta, y sus pipelines: WarmPipelines `ruta`). Todo en hilos de fondo; lo que
+	// no llega a tiempo lo hace el draw donde lo hacia.
+	struct RutaGrabacion {
+		std::vector<std::vector<uint32_t>>    records, recipes; // la grabacion leida (los registros que la escena no usa, vacios)
+		std::vector<uint64_t>                 keys;             // la clave de cada receta
+		bool                                  loaded = false;
+		std::chrono::steady_clock::time_point used {};
+	};
+	struct RutaLote {
+		size_t   hechas = 0, del_juego = 0, saltadas = 0, compute_fuera = 0, trabajos = 0;
+		uint32_t hilos = 0;
+	};
+	bool          m_ruta = false;
+	RutaGrabacion m_ruta_grabacion; // (solo m_warmup_thread)
+	RutaLote      m_ruta_ultimo;    // (solo m_warmup_thread: lo que hizo el ultimo WarmPipelines `ruta`)
+	uint64_t      m_ruta_hechas = 0; // (solo m_warmup_thread)
+	void          RutaLoop(uint64_t compute_video);
+	bool          RutaCargar(const std::unordered_set<uint64_t>& escena);
+	void          WarmRuta(const std::vector<uint64_t>& keys, uint64_t compute_video, const char* motivo);
 	// Pipelines made where first needed (CreateGraphicsPipeline, CreateComputePipeline), and the time it took.
 	uint64_t m_render_pipelines   = 0;
 	double   m_render_pipeline_ms = 0.0;
@@ -673,7 +697,8 @@ private:
 	void InitializeStaticCache(bool create);
 	// The recorded pipelines; compute ones, newest first, while they took less than `compute_video` bytes of video memory.
 	// `only`: of these recipes alone (LocalShaderWarmup::RecipeKey), none the cache has.
-	void WarmPipelines(uint64_t compute_video, bool background, const std::unordered_set<uint64_t>* only = nullptr);
+	void WarmPipelines(uint64_t compute_video, bool background, const std::unordered_set<uint64_t>* only = nullptr,
+	                   bool ruta = false);
 #ifdef KYTY_STATIC_PRECOMPILE
 	bool SaveStaticCache(vk::PipelineCache cache, const std::filesystem::path& path);
 	static bool MergeBinaryShards(GraphicContext& graphics, bool prune, bool keep_shards);

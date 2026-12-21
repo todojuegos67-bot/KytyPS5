@@ -87,6 +87,16 @@ inline void NoteUse(uint64_t recipe) {
 	if (s.tags[scene].insert(recipe).second) s.dirty = true;
 }
 
+// (tirones-16gb, la linea [pipelines-render]) Whether `recipe` is among the current scene's (bound there before).
+inline bool Tiene(uint64_t recipe) {
+	auto&      s     = Get();
+	const auto scene = s.current.load(std::memory_order_acquire);
+	if (scene == None || recipe == 0) return false;
+	std::lock_guard lock(s.mutex);
+	const auto      it = s.tags.find(scene);
+	return it != s.tags.end() && it->second.contains(recipe);
+}
+
 // Whether `scene` was played long enough in an earlier session for its recipes to stand for it.
 inline bool Knows(uint32_t scene) {
 	auto&           s = Get();
