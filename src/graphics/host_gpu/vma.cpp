@@ -657,6 +657,24 @@ uint64_t GraphicContext::GetTotalCapLimit(uint64_t* others_out) const {
 			if (video != UINT32_MAX) others_mb = VramTotal::Others(0, 0, g_card_bytes >> 20u, budgets[video].budget >> 20u);
 		}
 	}
+	// (vram-total) Con margen: el sistema del juego es el MAYOR de los ultimos 60 s (log 20261221-093239-088: el sistema
+	// iba y venia solo entre 2,1 y 4,3 GB; con el de cada momento el total pasaba de 13 GB en cuanto subia de golpe). 30
+	// casillas de 2 s; la del momento siempre cuenta.
+	{
+		static std::mutex                   mutex;
+		static std::array<uint64_t, 30>     peak {};
+		static std::array<uint64_t, 30>     slot_of {};
+		const uint64_t                      slot = PoolNowMs() / 2000;
+		std::scoped_lock                    lock(mutex);
+		auto&                               cell = peak[slot % peak.size()];
+		if (slot_of[slot % peak.size()] != slot) {
+			slot_of[slot % peak.size()] = slot;
+			cell                        = 0;
+		}
+		cell = std::max(cell, others_mb);
+		for (size_t i = 0; i < peak.size(); i++)
+			if (slot_of[i] + peak.size() > slot) others_mb = std::max(others_mb, peak[i]);
+	}
 	if (others_out != nullptr) *others_out = others_mb << 20u;
 	return VramTotal::ProcessLimit(g_total_cap_bytes >> 20u, others_mb) << 20u;
 }

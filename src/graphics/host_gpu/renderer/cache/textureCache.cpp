@@ -37,6 +37,7 @@
 #include "weave.h"
 
 #include <algorithm>
+#include <atomic>
 #include <unordered_map>
 #include <array>
 #include <bit>
@@ -7067,18 +7068,27 @@ void TextureCache::TexPoolAutoPass(uint64_t tick, uint64_t above) {
 	if (m_texpool_state != 1 || tick < m_texpool_tick + 120) return;
 	m_texpool_tick = tick;
 	// (El convar donde dice Ghidra: puntero a su valor y valor por defecto 8192. Si no, nada; se mira en cada paso.)
+	// Lectura con copia protegida de la direccion del juego, como demonsSoulsRenderSize.cpp (NativeGuardedRead): el eboot
+	// no es memoria del "backing" del emulador. La primera version leia con TryReadBacking, que en el .data del eboot
+	// devuelve false: log 20261221-093239-088, las 51 lineas [texpool] en 0 MiB y 0 cambios.
+	const auto read = [](uint64_t address, void* out, uint64_t size) {
+		return Mem::NativeGuardedRead(out, reinterpret_cast<const void*>(address), size);
+	};
 	uint64_t value_ptr = 0, manager = 0;
 	int32_t  value = 0, factory = 0;
-	if (!Mem::TryReadBacking(TexPoolAuto::EbootBase + TexPoolAuto::PointerOffset, &value_ptr, 8) ||
-	    value_ptr != TexPoolAuto::EbootBase + TexPoolAuto::ValueOffset ||
-	    !Mem::TryReadBacking(TexPoolAuto::EbootBase + TexPoolAuto::DefaultOffset, &factory, 4) || factory != TexPoolAuto::FactoryMb ||
-	    !Mem::TryReadBacking(value_ptr, &value, 4) || value <= 0 ||
-	    !Mem::TryReadBacking(TexPoolAuto::EbootBase + TexPoolAuto::ManagerGlobal, &manager, 8) || manager == 0)
-		return;
+	const char* fail = nullptr;
+	if (!read(TexPoolAuto::EbootBase + TexPoolAuto::PointerOffset, &value_ptr, 8)) fail = "no se lee el puntero del convar";
+	else if (value_ptr != TexPoolAuto::EbootBase + TexPoolAuto::ValueOffset) fail = "el puntero del convar no apunta a su valor";
+	else if (!read(TexPoolAuto::EbootBase + TexPoolAuto::DefaultOffset, &factory, 4) || factory != TexPoolAuto::FactoryMb)
+		fail = "el valor por defecto no es 8192";
+	else if (!read(value_ptr, &value, 4) || value <= 0) fail = "no se lee el valor";
+	else if (!read(TexPoolAuto::EbootBase + TexPoolAuto::ManagerGlobal, &manager, 8) || manager < 0x10000 || (manager & 7) != 0)
+		fail = "el gestor de streaming aun no existe";
 	int64_t used = 0, room = 0;
-	if (!Mem::TryReadBacking(manager + TexPoolAuto::UsedOffset, &used, 8) ||
-	    !Mem::TryReadBacking(manager + TexPoolAuto::RoomOffset, &room, 8) || used < 0)
-		return;
+	if (fail == nullptr && (!read(manager + TexPoolAuto::UsedOffset, &used, 8) || !read(manager + TexPoolAuto::RoomOffset, &room, 8) || used < 0))
+		fail = "no se lee el gestor";
+	m_texpool_fail = fail;
+	if (fail != nullptr) return;
 	m_texpool_value = value;
 	m_texpool_used  = used >> 20;
 	m_texpool_room  = room / (int64_t {1} << 20);
@@ -7087,8 +7097,8 @@ void TextureCache::TexPoolAutoPass(uint64_t tick, uint64_t above) {
 	if (over < 0 && tick < m_texpool_up_tick + 600) return;
 	const int64_t next = TexPoolAuto::Next(value, m_texpool_used, over, m_texpool_floor, m_texpool_top);
 	if (next == value) return;
-	const auto written = static_cast<int32_t>(next);
-	if (!Mem::TryWriteCpuBacking(value_ptr, &written, 4)) return;
+	// (Un int alineado que el streamer lee en cada pasada: escritura atomica en su direccion, la misma que acaba de leerse.)
+	std::atomic_ref<int32_t>(*reinterpret_cast<int32_t*>(value_ptr)).store(static_cast<int32_t>(next), std::memory_order_relaxed);
 	if (next > value) m_texpool_up_tick = tick;
 	m_texpool_changes++;
 	m_texpool_value = next;
@@ -7113,6 +7123,8 @@ void TextureCache::VramTotalLine(uint64_t above) {
 	const auto mib = [](uint64_t bytes) { return static_cast<unsigned long long>(bytes >> 20u); };
 	GraphicContext::VideoMemoryBlockStats vma {};
 	m_graphics.VideoMemoryBlocks(&vma);
+	const uint64_t now_others = card.card_used > card.ours ? card.card_used - card.ours : others;
+	std::printf("[vram-total] sistema ahora %llu MiB, el mayor de 60 s %llu MiB (el tope del juego cuenta con este)\n", mib(now_others), mib(others));
 	std::printf("[vram-total] reparto: sistema (Windows y otros programas) %llu MiB + juego %llu MiB = %llu MiB de la tarjeta, tope total "
 	            "%llu MiB (%s) | tope del juego %llu MiB (recoge sobre %llu) | presupuesto de Windows %llu MiB | juego en memoria del "
 	            "sistema %llu MiB | pool de imagenes %llu MiB (liberadas por el tope %llu MiB)\n",
@@ -7151,9 +7163,10 @@ void TextureCache::VramTotalLine(uint64_t above) {
 	m_vaiven_walk_ms = 0;
 	if (m_texpool_state == 1)
 		std::printf("[texpool] pool del juego %lld MiB (automatico; de partida %lld, minimo %lld) | el streaming del juego usa %lld MiB, "
-		            "libre %lld MiB | texturas comprimidas en video %llu MiB | cambios %u\n",
+		            "libre %lld MiB | texturas comprimidas en video %llu MiB | cambios %u%s%s\n",
 		            static_cast<long long>(m_texpool_value), static_cast<long long>(m_texpool_top), static_cast<long long>(m_texpool_floor),
-		            static_cast<long long>(m_texpool_used), static_cast<long long>(m_texpool_room), mib(pool_live), m_texpool_changes);
+		            static_cast<long long>(m_texpool_used), static_cast<long long>(m_texpool_room), mib(pool_live), m_texpool_changes,
+		            m_texpool_fail != nullptr ? " | SIN TOCAR: " : "", m_texpool_fail != nullptr ? m_texpool_fail : "");
 	std::fflush(stdout);
 }
 

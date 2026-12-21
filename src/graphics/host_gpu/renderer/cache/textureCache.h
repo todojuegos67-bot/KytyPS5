@@ -790,6 +790,7 @@ private:
 	uint64_t             m_texpool_tick = 0, m_texpool_up_tick = 0;
 	int64_t              m_texpool_floor = 0, m_texpool_top = 0, m_texpool_value = 0, m_texpool_used = 0, m_texpool_room = 0;
 	uint32_t             m_texpool_changes = 0;
+	const char*          m_texpool_fail    = nullptr; // (por que no toca el pool, para la linea)
 	bool                 m_vaiven_critical = false;
 	double               m_vaiven_walk_ms  = 0;
 	std::vector<ImageId> m_compact_list;                 // (vram-total) CompactTexturePool: texturas a rehacer
