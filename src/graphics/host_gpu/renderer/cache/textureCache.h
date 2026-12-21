@@ -398,6 +398,7 @@ public:
 	void VramTotalLine(uint64_t above); // (vram-total) linea [vram-total] (KYTY_VRAM_TOTAL_MIB; local/vram-total.h)
 	void ScanFarBlocks(uint64_t tick, uint64_t use_below); // (vram-total) lejanas por bloque de VMA
 	void CompactTexturePool(uint64_t tick); // (vram-total) vacia bloques medio vacios del pool de texturas comprimidas
+	void TexPoolAutoPass(uint64_t tick, uint64_t above); // (texpool-auto) el pool de streaming del juego en marcha
 	// KYTY_TEXTURE_OFFLOAD(_PROBE) (texture-offload.h): the guest bytes of clean sampled textures probed for touches, or
 	// dropped from RAM after a download checked to give them back exactly (RunGarbageCollector).
 	void OffloadScan(uint64_t tick);
@@ -775,6 +776,10 @@ private:
 	uint64_t             m_vram_tex_near_bytes   = 0, m_vram_tex_far_bytes = 0;
 	double               m_vram_block_scan_ms    = 0;
 	VramVaiven::State    m_vaiven;                       // (vram-vaiven) expulsadas, recargadas y plazos
+	int                  m_texpool_state = 0; // (texpool-auto) 0 sin mirar, 1 activo, 2 apagado
+	uint64_t             m_texpool_tick = 0, m_texpool_up_tick = 0;
+	int64_t              m_texpool_floor = 0, m_texpool_top = 0, m_texpool_value = 0, m_texpool_used = 0, m_texpool_room = 0;
+	uint32_t             m_texpool_changes = 0;
 	bool                 m_vaiven_critical = false;
 	double               m_vaiven_walk_ms  = 0;
 	std::vector<ImageId> m_compact_list;                 // (vram-total) CompactTexturePool: texturas a rehacer

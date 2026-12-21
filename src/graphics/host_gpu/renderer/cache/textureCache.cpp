@@ -30,6 +30,8 @@
 #include "local/vram-prop.h" // (vram-prop: KYTY_VRAM_PROPORCIONAL)
 #include "local/vram-total.h" // (vram-total: KYTY_VRAM_TOTAL_MIB)
 #include "local/vram-vaiven.h" // (vram-vaiven)
+#include "local/texpool-auto.h" // (texpool-auto)
+#include "kernel/memory.h"
 #include "native-resource-state.h"
 #include "scene-tags.h"
 #include "weave.h"
@@ -6737,6 +6739,7 @@ void TextureCache::RunGarbageCollector() {
 	}
 	// (vram-total) Y los huecos del pool de texturas comprimidas: sus bloques medio vacios se vacian del todo (CompactTexturePool).
 	if (m_total_used_memory >= collect_above && m_graphics.GetTotalCapLimit() != 0) CompactTexturePool(tick);
+	TexPoolAutoPass(tick, collect_above); // (texpool-auto)
 	VramTotalLine(collect_above);
 	// (vram-prop) Proporcional: mas exceso sobre el tope, antes salen las lejanas y mas por fotograma; las cercanas
 	// (ultimos VramProp::NearTicks) nunca, tampoco con `failing`. Mundo-retiro y linea [vram-prop] en VramPropPass.
@@ -7015,6 +7018,57 @@ void TextureCache::CompactTexturePool(uint64_t tick) {
 	m_compact_images += images;
 }
 
+// (texpool-auto) El pool de streaming de texturas del propio juego en marcha (local/texpool-auto.h): cada 2 s baja si el
+// juego se pasa de su tope (cada 10 s sube si sobra), escribiendo el valor del convar que el streamer lee en cada pasada.
+// Solo con KYTY_DS_TEXPOOL_AUTO=1 (el lanzador, en Demon's Souls) y si el convar esta donde dice Ghidra (su valor por
+// defecto 8192 y el puntero de su valor): en otro juego no escribe nada. Hilo de la GPU, bajo m_lock.
+void TextureCache::TexPoolAutoPass(uint64_t tick, uint64_t above) {
+	namespace Mem = Libs::LibKernel::Memory;
+	if (m_texpool_state == 0) {
+		const char* on = std::getenv("KYTY_DS_TEXPOOL_AUTO");
+		if (on == nullptr || std::strcmp(on, "1") != 0 || m_graphics.GetTotalCapLimit() == 0) {
+			m_texpool_state = 2;
+			return;
+		}
+		m_texpool_state = 1;
+		const char* height = std::getenv("KYTY_OUTPUT_HEIGHT");
+		const char* start  = std::getenv("KYTY_DS_TEXTURE_POOL_MB");
+		m_texpool_floor    = TexPoolAuto::FloorMb(height != nullptr ? std::strtoull(height, nullptr, 10) : 1080);
+		m_texpool_top      = start != nullptr && std::strtoll(start, nullptr, 10) > 0 ? std::strtoll(start, nullptr, 10) : TexPoolAuto::FactoryMb;
+	}
+	if (m_texpool_state != 1 || tick < m_texpool_tick + 120) return;
+	m_texpool_tick = tick;
+	// (El convar donde dice Ghidra: puntero a su valor y valor por defecto 8192. Si no, nada; se mira en cada paso.)
+	uint64_t value_ptr = 0, manager = 0;
+	int32_t  value = 0, factory = 0;
+	if (!Mem::TryReadBacking(TexPoolAuto::EbootBase + TexPoolAuto::PointerOffset, &value_ptr, 8) ||
+	    value_ptr != TexPoolAuto::EbootBase + TexPoolAuto::ValueOffset ||
+	    !Mem::TryReadBacking(TexPoolAuto::EbootBase + TexPoolAuto::DefaultOffset, &factory, 4) || factory != TexPoolAuto::FactoryMb ||
+	    !Mem::TryReadBacking(value_ptr, &value, 4) || value <= 0 ||
+	    !Mem::TryReadBacking(TexPoolAuto::EbootBase + TexPoolAuto::ManagerGlobal, &manager, 8) || manager == 0)
+		return;
+	int64_t used = 0, room = 0;
+	if (!Mem::TryReadBacking(manager + TexPoolAuto::UsedOffset, &used, 8) ||
+	    !Mem::TryReadBacking(manager + TexPoolAuto::RoomOffset, &room, 8) || used < 0)
+		return;
+	m_texpool_value = value;
+	m_texpool_used  = used >> 20;
+	m_texpool_room  = room / (int64_t {1} << 20);
+	const int64_t over = (static_cast<int64_t>(m_total_used_memory) - static_cast<int64_t>(above)) / (int64_t {1} << 20);
+	// (Sube como mucho cada 10 s; baja cada 2 s.)
+	if (over < 0 && tick < m_texpool_up_tick + 600) return;
+	const int64_t next = TexPoolAuto::Next(value, m_texpool_used, over, m_texpool_floor, m_texpool_top);
+	if (next == value) return;
+	const auto written = static_cast<int32_t>(next);
+	if (!Mem::TryWriteCpuBacking(value_ptr, &written, 4)) return;
+	if (next > value) m_texpool_up_tick = tick;
+	m_texpool_changes++;
+	m_texpool_value = next;
+	std::printf("[texpool] pool del juego %d -> %lld MiB (el streaming del juego usa %lld MiB; el juego %+lld MiB sobre su tope)\n", value,
+	            static_cast<long long>(next), static_cast<long long>(m_texpool_used), static_cast<long long>(over));
+	std::fflush(stdout);
+}
+
 // (vram-total) Linea [vram-total] cada 10 s (con el total encendido): la tarjeta entera, los demas programas, el juego
 // y su tope, el presupuesto de Windows, la memoria del juego que esta en la del sistema (si sube, Windows esta sacando
 // memoria del juego de la tarjeta) y el pool de imagenes muertas. Hilo de la GPU, bajo m_lock.
@@ -7067,6 +7121,11 @@ void TextureCache::VramTotalLine(uint64_t above) {
 	            m_vaiven_critical ? " | CRITICO: sin plazos (queda poco presupuesto de video)" : "");
 	m_vaiven.EndWindow(m_gc_tick);
 	m_vaiven_walk_ms = 0;
+	if (m_texpool_state == 1)
+		std::printf("[texpool] pool del juego %lld MiB (automatico; de partida %lld, minimo %lld) | el streaming del juego usa %lld MiB, "
+		            "libre %lld MiB | texturas comprimidas en video %llu MiB | cambios %u\n",
+		            static_cast<long long>(m_texpool_value), static_cast<long long>(m_texpool_top), static_cast<long long>(m_texpool_floor),
+		            static_cast<long long>(m_texpool_used), static_cast<long long>(m_texpool_room), mib(pool_live), m_texpool_changes);
 	std::fflush(stdout);
 }
 

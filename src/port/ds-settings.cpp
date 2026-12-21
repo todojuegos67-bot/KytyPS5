@@ -2606,6 +2606,12 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		std::printf("[vram-total] tope de la tarjeta entera: %llu MiB (tarjeta %llu GB, salida %dp)\n",
 		            static_cast<unsigned long long>(total), static_cast<unsigned long long>(vram8_gb), static_cast<int>(res_out_h));
 	}
+	// (texpool-auto, 21/12) Con el tope total, el pool de streaming de texturas del propio juego se ajusta en marcha para que
+	// el juego quepa en su tope (textureCache.cpp TexPoolAutoPass, local/texpool-auto.h): baja lo que sobra por la pasada 1
+	// del streamer (mips por encima de lo que se pide) y nunca por debajo de 4K 3072, 1440p 2560, 1080p 2048 MiB. El de
+	// partida (y techo) es el de siempre: 2048 en tarjetas de 8 GB, el del juego (8192) en las demas. extra= manda; =0 apagado.
+	if (demons && s.extra.find("KYTY_DS_TEXPOOL_AUTO=") == std::string::npos)
+		env.Set("KYTY_DS_TEXPOOL_AUTO", env.Get("KYTY_VRAM_TOTAL_MIB") == "0" ? "" : "1");
 	// (10-23) Controls: keyboard and mouse, the pad's remap. (10-25) A little less sensitivity in 30x2 / 45x2.
 	env.Set("KYTY_PAD_MAP", s.pad_map);
 	env.Set("KYTY_PAD_DEADZONE", s.pad_deadzone.empty() || s.pad_deadzone == "auto" ? "" : s.pad_deadzone);
