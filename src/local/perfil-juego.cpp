@@ -690,6 +690,7 @@ void PerfilRender::StartSlow() noexcept {
 }
 void PerfilRender::NoteTironSlow(uint64_t begin_tsc, uint64_t end_tsc, double ms) noexcept {
 #if defined(_WIN32)
+	Perfil::g_tiron_stacks.store(TironPilas(), std::memory_order_relaxed); // (bloques)
 	Perfil::NoteTiron(begin_tsc, end_tsc, ms);
 #else
 	(void)begin_tsc, (void)end_tsc, (void)ms;

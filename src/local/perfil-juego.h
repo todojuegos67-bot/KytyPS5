@@ -95,8 +95,28 @@ void StartSlow() noexcept; // (perfil-juego.cpp -> Perfil::Start, una vez)
 // (tirones) Un SLOW Frame de al menos 60 ms (TSC del flip anterior a este): el muestreador escribe [tiron-pila] con las
 // pilas del hilo de render en ese fotograma. Apagado: el mismo bool.
 void NoteTironSlow(uint64_t begin_tsc, uint64_t end_tsc, double ms) noexcept;
+// (bloques) KYTY_TIRON_MS: desde cuantos ms (20-1000; por defecto 40; 60 = como antes). Los tirones de streaming que
+// quedan son de 51-60 ms (log 20261221-014852-678: 51,1 / 52,4 / 59,2 ms sin [tiron-pila]; solo el de 60,6 la tuvo).
+[[nodiscard]] inline double TironMs() noexcept {
+	static const double ms = [] {
+		const char*  v     = std::getenv("KYTY_TIRON_MS");
+		const double asked = v != nullptr && v[0] != '\0' ? std::atof(v) : 40.0;
+		return asked >= 20.0 && asked <= 1000.0 ? asked : 40.0;
+	}();
+	return ms;
+}
+// (bloques) KYTY_TIRON_PILAS: cuantas pilas distintas escribe [tiron-pila] (1-32; por defecto 12; 4 = como antes; con mas
+// de 4, tambien las funciones mas repetidas en cualquier nivel de la pila). Con 4, las 9 de 40 muestras del de 60,6 ms.
+[[nodiscard]] inline uint32_t TironPilas() noexcept {
+	static const uint32_t n = [] {
+		const char* v     = std::getenv("KYTY_TIRON_PILAS");
+		const long  asked = v != nullptr && v[0] != '\0' ? std::strtol(v, nullptr, 10) : 12;
+		return asked >= 1 && asked <= 32 ? static_cast<uint32_t>(asked) : 12u;
+	}();
+	return n;
+}
 inline void NoteTiron(uint64_t begin_tsc, uint64_t end_tsc, double ms) noexcept {
-	if (On() && ms >= 60.0) NoteTironSlow(begin_tsc, end_tsc, ms);
+	if (On() && ms >= TironMs()) NoteTironSlow(begin_tsc, end_tsc, ms);
 }
 inline void Start() noexcept {
 	if (!On()) return;

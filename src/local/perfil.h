@@ -90,7 +90,8 @@ struct TironRequest {
 	std::atomic<bool>     pending {false};
 };
 inline TironRequest g_tiron;
-constexpr double    TironMs = 60.0;
+inline std::atomic<size_t> g_tiron_stacks {4}; // (bloques: KYTY_TIRON_PILAS, puesto por PerfilRender::NoteTironSlow)
+// (bloques) El umbral (60 ms antes) lo pone ahora PerfilRender::TironMs, KYTY_TIRON_MS (perfil-juego.h).
 
 inline uint64_t Mix(uint64_t x) {
 	x ^= x >> 33u;
@@ -353,13 +354,41 @@ inline void ReportTiron() {
 	              total, static_cast<unsigned long long>(g_period_us));
 	line = head;
 	AcquireSRWLockExclusive(&g_write_lock); // (the module cache)
-	for (size_t i = 0; i < seen.size() && i < 4; ++i) {
+	const size_t stacks = g_tiron_stacks.load(std::memory_order_relaxed);
+	for (size_t i = 0; i < seen.size() && i < stacks; ++i) {
 		char share[32];
 		std::snprintf(share, sizeof(share), " | %u x ", seen[i].count);
 		line += share;
 		for (size_t k = 0; k < RingWords && seen[i].words[k] != 0; ++k) {
 			if (k != 0) line += " < ";
 			line += Name(seen[i].words[k]);
+		}
+	}
+	// (bloques) Con mas de 4 pilas: las direcciones mas repetidas en cualquier nivel (una vez por muestra), que juntan
+	// las pilas que solo cambian en la hoja (un memcpy desde tres sitios, una espera con dos llamadores).
+	if (stacks > 4 && total != 0) {
+		struct Hot {
+			uint64_t address;
+			uint32_t count;
+		};
+		std::vector<Hot> hot;
+		for (const auto& s: seen) {
+			for (size_t k = 0; k < RingWords && s.words[k] != 0; ++k) {
+				bool repeated = false; // (recursion: once a sample)
+				for (size_t j = 0; j < k; ++j) repeated = repeated || s.words[j] == s.words[k];
+				if (repeated) continue;
+				auto it = std::find_if(hot.begin(), hot.end(), [&](const Hot& h) { return h.address == s.words[k]; });
+				if (it == hot.end()) hot.push_back({s.words[k], s.count});
+				else it->count += s.count;
+			}
+		}
+		std::sort(hot.begin(), hot.end(), [](const Hot& a, const Hot& b) { return a.count > b.count; });
+		line += " || en la pila (de " + std::to_string(total) + "):";
+		for (size_t i = 0; i < hot.size() && i < 10; ++i) {
+			char part[32];
+			std::snprintf(part, sizeof(part), " %u x ", hot[i].count);
+			line += part;
+			line += Name(hot[i].address);
 		}
 	}
 	ReleaseSRWLockExclusive(&g_write_lock);
@@ -370,7 +399,8 @@ inline void ReportTiron() {
 // (tirones) LiveControl::Flip, a SLOW Frame of at least TironMs (TSC from the flip before to this one): the sampler's thread
 // reports its samples of that frame. One at a time (another while one is pending is not reported).
 inline void NoteTiron(uint64_t begin_tsc, uint64_t end_tsc, double ms) {
-	if (g_ring == nullptr || ms < TironMs || g_tiron.pending.load(std::memory_order_acquire)) return;
+	(void)ms; // (el umbral: PerfilRender::NoteTiron, KYTY_TIRON_MS)
+	if (g_ring == nullptr || g_tiron.pending.load(std::memory_order_acquire)) return;
 	g_tiron.begin.store(begin_tsc, std::memory_order_relaxed);
 	g_tiron.end.store(end_tsc, std::memory_order_relaxed);
 	g_tiron.tenths.store(static_cast<uint32_t>(std::min(ms * 10.0, 4.0e9)), std::memory_order_relaxed);
