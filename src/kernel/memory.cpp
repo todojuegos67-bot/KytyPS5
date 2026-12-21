@@ -397,6 +397,28 @@ public:
 		char             name[KERNEL_MAXIMUM_NAME_LENGTH];
 	};
 
+	// (ram-desglose, 12-21) Diagnostics: up to `max` ranges whose start is `from` or more, in address order, appended to
+	// `out`; returns the address to go on from (0: no more). The mutex is held for those `max` ranges only (the caller
+	// asks a few hundred at a time: a map or unmap of the game's waits microseconds, not the whole tree's walk).
+	uint64_t Slice(uint64_t from, size_t max, std::vector<GuestRangeInfo>* out) {
+		Common::LockGuard lock(m_mutex);
+		auto              it = m_ranges.lower_bound(from);
+		for (size_t n = 0; it != m_ranges.end() && n < max; ++it, ++n) {
+			const Range&   range = it->second;
+			GuestRangeInfo info {};
+			info.start       = range.start;
+			info.size        = range.size;
+			info.offset      = range.offset;
+			info.protection  = range.protection;
+			info.memory_type = range.memory_type;
+			info.type        = static_cast<int>(range.type);
+			info.committed   = IsCommittedRangeType(range.type);
+			std::memcpy(info.name, range.name, sizeof(info.name));
+			out->push_back(info);
+		}
+		return it != m_ranges.end() ? it->first : 0;
+	}
+
 	// Diagnostics (live `ranges`): every range, one tab-separated row each.
 	void Dump(FILE* file) {
 		Common::LockGuard lock(m_mutex);
@@ -1423,6 +1445,11 @@ bool WriteGuestRanges(const char* path) {
 	g_virtual_ranges->Dump(file);
 	std::fclose(file);
 	return true;
+}
+
+uint64_t SliceGuestRanges(uint64_t from, size_t max, std::vector<GuestRangeInfo>* out) {
+	if (g_virtual_ranges == nullptr || out == nullptr || max == 0) return 0;
+	return g_virtual_ranges->Slice(from, max, out);
 }
 
 bool BackingView(uint64_t* base, uint64_t* size) {

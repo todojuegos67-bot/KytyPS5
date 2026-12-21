@@ -169,6 +169,17 @@ bool                   BackingView(uint64_t* base, uint64_t* size);
 // Diagnostics (live `ranges`): the guest's virtual ranges (start, size, direct memory offset, protection, memory type,
 // kind, the name the game gave them) to `path`.
 bool                   WriteGuestRanges(const char* path);
+// (ram-desglose, 12-21) Diagnostics: the guest's virtual ranges a slice at a time (local/ram-desglose.h). `type`: 0
+// reserved, 1 pool reserved, 2 direct, 3 flexible, 4 pooled, 5 stack, 6 code, 7 runtime; `committed`: not a reservation.
+// Up to `max` ranges from address `from` on appended to `out`; returns where to go on from (0: no more). Their lock is
+// held for that slice only.
+struct GuestRangeInfo {
+	uint64_t start = 0, size = 0, offset = 0;
+	int      protection = 0, memory_type = 0, type = 0;
+	bool     committed = false;
+	char     name[KERNEL_MAXIMUM_NAME_LENGTH] {};
+};
+uint64_t               SliceGuestRanges(uint64_t from, size_t max, std::vector<GuestRangeInfo>* out);
 // The guest's protection over [vaddr, vaddr + size): whether some of it lets the GPU access it, whether some lets the
 // CPU write it. False when the range is not all mapped.
 bool                   GuestRangeAccess(uint64_t vaddr, uint64_t size, bool* gpu, bool* cpu_write);

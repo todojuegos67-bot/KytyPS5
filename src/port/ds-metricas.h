@@ -17,6 +17,7 @@
 
 #include "local/local-platform.h"
 #include "local/native-memory.h"
+#include "local/ram-desglose.h" // (ram-desglose, 12-21) linea [ram-desglose] cada 30 s en el hilo de las lineas [ram]
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -164,8 +165,13 @@ inline void StartMemoryThread() {
 	if (!On() || started.exchange(true)) return;
 	std::thread([] {
 		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-		for (;;) {
+		// (ram-desglose, 12-21) El reparto de la RAM por categorias cada KYTY_RAM_DESGLOSE_S segundos (30), la primera vez a
+		// los 30 s; KYTY_RAM_DESGLOSE=0: nada (ni una llamada mas que antes).
+		const bool     desglose = RamDesglose::Encendido();
+		const uint32_t cada     = desglose ? std::max<uint32_t>(1, RamDesglose::Segundos() / 10) : 0;
+		for (uint32_t n = 1;; n++) {
 			SampleMemory();
+			if (desglose && n % cada == 0) RamDesglose::Pasada();
 			std::this_thread::sleep_for(std::chrono::seconds(10));
 		}
 	}).detach();

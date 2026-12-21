@@ -1,0 +1,452 @@
+// (ram-desglose, 12-21) Linea [ram-desglose] cada 30 s: en que se va la RAM del proceso, por categorias.
+//
+// Por que: la linea [ram] da tres cifras (en RAM, comprometido, memoria del juego comprometida) que no dicen que es que.
+// "Comprometido" lleva dentro TODA la memoria de video (Windows la carga al proceso: logs 20261221-014852-678, flips
+// 1650->1710: privado +2714 MiB a la vez que la VRAM +2737 MiB), y "memoria del juego comprometida" cuenta paginas que
+// el juego mapeo y nunca toco (render targets: solo los escribe la GPU). Sin el reparto no se puede decidir que quitar.
+//
+// Que mide (Windows; solo lee, no cambia nada):
+//  - juego: los rangos virtuales del juego (kernel/memory: SliceGuestRanges, por trozos de 512 rangos para no retener su
+//    cerrojo) por tipo (directa, flexible, pilas, codigo...) y por nombre, cuanto esta mapeado ahora y cuanto esta en RAM
+//    de verdad (QueryWorkingSetEx de una pagina cada 64 KiB, la del juego y la misma en la vista del emulador), cuanto de
+//    ello tiene acceso de GPU (texturas, mallas, render targets: lo que ademas esta en la grafica), y cuanto de la
+//    seccion sigue comprometido y en RAM sin que ninguna vista del juego lo mapee (lo que el juego solto).
+//  - proceso: en RAM privado / compartido (PROCESS_MEMORY_COUNTERS_EX2), regiones privadas comprometidas fuera del juego
+//    (montones del emulador y del driver, anillos...) con las mayores, imagenes (exe/dll), otros archivos proyectados, y la
+//    memoria de video cargada al comprometido = comprometido privado - regiones privadas.
+// Coste: un hilo de prioridad baja (el de las lineas [ram]); VirtualQuery de las regiones y QueryWorkingSetEx en lotes de
+// 256 paginas con un yield entre lotes; la ultima cifra de la linea es lo que tardo. KYTY_RAM_DESGLOSE=0 lo apaga;
+// KYTY_RAM_DESGLOSE_S=<n> cada n segundos (30 por defecto, minimo 10).
+#ifndef EMULATOR_SRC_LOCAL_RAM_DESGLOSE_H_
+#define EMULATOR_SRC_LOCAL_RAM_DESGLOSE_H_
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace RamDesglose {
+
+constexpr uint64_t Paso = uint64_t {64} << 10u; // una muestra cada 64 KiB (la pagina del asignador del motor)
+
+inline bool Encendido() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_RAM_DESGLOSE");
+		return v == nullptr || v[0] != '0';
+	}();
+	return on;
+}
+inline uint32_t Segundos() {
+	static const uint32_t s = [] {
+		const char* v = std::getenv("KYTY_RAM_DESGLOSE_S");
+		const unsigned long n = v != nullptr && *v != '\0' ? std::strtoul(v, nullptr, 10) : 30;
+		return static_cast<uint32_t>(std::clamp<unsigned long>(n, 10, 3600));
+	}();
+	return s;
+}
+
+// Las muestras de un rango [inicio, inicio + tam): una cada `Paso` desde su inicio; cada una representa los bytes hasta
+// la siguiente (o hasta el final del rango), de modo que los pesos suman exactamente el tamano.
+template <class F>
+inline void Muestras(uint64_t inicio, uint64_t tam, F&& f) {
+	for (uint64_t at = 0; at < tam; at += Paso) f(inicio + at, std::min(Paso, tam - at));
+}
+
+// Clases de rango del juego (VirtualRangeType de kernel/memory.cpp: 2 directa, 3 flexible, 4 pool, 5 pila, 6 codigo, 7
+// runtime; las reservas, 0 y 1, no cuentan).
+enum Clase : uint8_t { Directa = 0, Flexible, Pool, Pila, Codigo, Runtime, Clases };
+inline int ClaseDe(int tipo) {
+	switch (tipo) {
+		case 2: return Directa;
+		case 3: return Flexible;
+		case 4: return Pool;
+		case 5: return Pila;
+		case 6: return Codigo;
+		case 7: return Runtime;
+		default: return -1;
+	}
+}
+inline const char* NombreClase(int c) {
+	static const char* n[Clases] = {"directa", "flexible", "pool", "pilas", "codigo", "runtime"};
+	return c >= 0 && c < Clases ? n[c] : "?";
+}
+
+// Los bits de proteccion de la GPU de un mapeo (PROT_GPU_READ 0x10, PROT_GPU_WRITE 0x20).
+inline bool AccesoGpu(int proteccion) {
+	return (proteccion & 0x30) != 0;
+}
+
+struct PorNombre {
+	char     nombre[32] {};
+	uint64_t mapeado = 0, en_ram = 0;
+};
+
+struct Juego {
+	std::array<uint64_t, Clases> mapeado {}, en_ram {};
+	uint64_t                     gpu_mapeado = 0, gpu_en_ram = 0;
+	uint64_t                     solo_emulador = 0; // en RAM solo por la vista del emulador (el juego no la tiene tocada)
+	uint64_t                     dos_vistas    = 0; // en RAM por las dos vistas: cuenta doble en el working set
+	uint64_t                     rangos = 0, muestras = 0;
+	std::vector<PorNombre>       nombres;
+
+	// Una muestra de `peso` bytes de un rango: `juego` / `emulador` dicen si su pagina esta en el working set por la vista
+	// del juego / por la del emulador.
+	void Suma(int clase, bool gpu, uint32_t nombre, uint64_t peso, bool juego, bool emulador) {
+		const bool en = juego || emulador;
+		mapeado[static_cast<size_t>(clase)] += peso;
+		if (gpu) gpu_mapeado += peso;
+		if (nombre < nombres.size()) nombres[nombre].mapeado += peso;
+		muestras++;
+		if (!en) return;
+		en_ram[static_cast<size_t>(clase)] += peso;
+		if (gpu) gpu_en_ram += peso;
+		if (nombre < nombres.size()) nombres[nombre].en_ram += peso;
+		if (emulador && !juego) solo_emulador += peso;
+		if (emulador && juego) dos_vistas += peso;
+	}
+	uint32_t Nombre(const char* nombre) {
+		char key[32] {};
+		std::strncpy(key, nombre != nullptr && nombre[0] != '\0' ? nombre : "(sin nombre)", sizeof(key) - 1);
+		for (uint32_t i = 0; i < nombres.size(); i++)
+			if (std::strncmp(nombres[i].nombre, key, sizeof(key)) == 0) return i;
+		if (nombres.size() >= 4096) return UINT32_MAX; // (el juego pone pocos nombres; tope por si acaso)
+		PorNombre n {};
+		std::memcpy(n.nombre, key, sizeof(key));
+		nombres.push_back(n);
+		return static_cast<uint32_t>(nombres.size() - 1);
+	}
+	[[nodiscard]] uint64_t Mapeado() const {
+		uint64_t t = 0;
+		for (auto v: mapeado) t += v;
+		return t;
+	}
+	[[nodiscard]] uint64_t EnRam() const {
+		uint64_t t = 0;
+		for (auto v: en_ram) t += v;
+		return t;
+	}
+};
+
+} // namespace RamDesglose
+
+#if defined(_WIN32)
+#include "kernel/memory.h"
+#include "local/local-platform.h"
+#include "local/native-memory.h"
+
+#include <chrono>
+#include <cstdio>
+#include <thread>
+
+#include <windows.h>
+#include <psapi.h>
+
+namespace RamDesglose {
+
+// PROCESS_MEMORY_COUNTERS_EX2 (Windows 10 22H2 / 11): los SDK viejos no lo traen.
+struct Contadores2 {
+	DWORD   cb;
+	DWORD   PageFaultCount;
+	SIZE_T  PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage, QuotaPeakNonPagedPoolUsage,
+	    QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage, PrivateUsage, PrivateWorkingSetSize;
+	ULONG64 SharedCommitUsage;
+};
+
+// Lotes de QueryWorkingSetEx: 256 paginas por llamada (decenas de microsegundos) y un yield entre lotes.
+class Lote {
+public:
+	// `dir`: una direccion cualquiera de la pagina; devuelve su indice en el lote.
+	size_t Pide(uint64_t dir) {
+		PSAPI_WORKING_SET_EX_INFORMATION e {};
+		e.VirtualAddress = reinterpret_cast<PVOID>(dir);
+		m_e.push_back(e);
+		return m_e.size() - 1;
+	}
+	[[nodiscard]] bool Lleno() const { return m_e.size() >= 256; }
+	[[nodiscard]] bool Vacio() const { return m_e.empty(); }
+	void               Consulta() {
+		if (m_e.empty()) return;
+		if (K32QueryWorkingSetEx(GetCurrentProcess(), m_e.data(), static_cast<DWORD>(m_e.size() * sizeof(m_e[0]))) == 0)
+			for (auto& e: m_e) e.VirtualAttributes.Flags = 0;
+		m_consultas++;
+	}
+	[[nodiscard]] bool EnRam(size_t i) const { return m_e[i].VirtualAttributes.Valid != 0; }
+	void               Limpia() {
+		m_e.clear();
+		std::this_thread::yield();
+	}
+	[[nodiscard]] uint64_t Consultas() const { return m_consultas; }
+
+private:
+	std::vector<PSAPI_WORKING_SET_EX_INFORMATION> m_e;
+	uint64_t                                      m_consultas = 0;
+};
+
+inline double Mib(uint64_t b) {
+	return static_cast<double>(b) / (1024.0 * 1024.0);
+}
+
+// Una pasada entera. El hilo de las lineas [ram] (prioridad baja).
+inline void Pasada() {
+	using Libs::LibKernel::Memory::GuestRangeInfo;
+	const auto t0 = std::chrono::steady_clock::now();
+
+	// 1) Los rangos del juego, por trozos (su cerrojo solo durante 512 rangos cada vez).
+	static std::vector<GuestRangeInfo> rangos;
+	rangos.clear();
+	for (uint64_t desde = 1;;) {
+		desde = Libs::LibKernel::Memory::SliceGuestRanges(desde, 512, &rangos);
+		if (desde == 0) break;
+		std::this_thread::yield();
+	}
+
+	uint64_t base = 0, tam_vista = 0;
+	const bool hay_vista = Libs::LibKernel::Memory::BackingView(&base, &tam_vista);
+	static std::vector<uint64_t> mapeado_bits; // un bit por granulo de 64 KiB de la seccion: alguna vista del juego lo mapea
+	mapeado_bits.assign(hay_vista ? static_cast<size_t>((tam_vista / Paso + 63) / 64) : 0, 0);
+
+	// 2) Muestreo de cada rango comprometido: la pagina del juego y la misma en la vista del emulador.
+	Juego juego;
+	struct Pend {
+		uint32_t nombre;
+		uint32_t peso;
+		int8_t   clase;
+		bool     gpu, con_vista;
+	};
+	static std::vector<Pend> pend;
+	pend.clear();
+	Lote lote;
+	const auto vuelca = [&] {
+		lote.Consulta();
+		size_t i = 0;
+		for (const auto& p: pend) {
+			const bool j = lote.EnRam(i++);
+			const bool e = p.con_vista ? lote.EnRam(i++) : false;
+			juego.Suma(p.clase, p.gpu, p.nombre, p.peso, j, e);
+		}
+		pend.clear();
+		lote.Limpia();
+	};
+	for (const auto& r: rangos) {
+		const int clase = ClaseDe(r.type);
+		if (!r.committed || clase < 0 || r.size == 0) continue;
+		juego.rangos++;
+		const uint32_t nombre = juego.Nombre(r.name);
+		const bool     gpu    = AccesoGpu(r.protection);
+		// La misma pagina en la vista del emulador. Memoria directa: la seccion en el desplazamiento del rango (un rango
+		// directo es un solo mapeo, nunca se funde con otro, y su `offset` es el de la memoria directa, que es el de la
+		// seccion: kernel/memory.cpp MapBacking(vaddr, len, direct_offset)); sin cerrojos ni llamadas. Flexible y pool:
+		// una pregunta por rango (son pocos rangos) y, si abarca varios mapeos, solo la vista del juego.
+		const uint8_t* entero = nullptr;
+		if (hay_vista && clase == Directa && r.offset < tam_vista && r.size <= tam_vista - r.offset) {
+			entero = reinterpret_cast<const uint8_t*>(base + r.offset);
+		} else if (hay_vista && (clase == Flexible || clase == Pool)) {
+			entero = Libs::LibKernel::Memory::TryGetBackingPointer(r.start, r.size);
+			if (entero != nullptr && (reinterpret_cast<uint64_t>(entero) < base ||
+			                          reinterpret_cast<uint64_t>(entero) - base > tam_vista - std::min(tam_vista, r.size)))
+				entero = nullptr;
+		}
+		Muestras(r.start, r.size, [&](uint64_t dir, uint64_t peso) {
+			const uint8_t* vista = entero != nullptr ? entero + (dir - r.start) : nullptr;
+			(void)lote.Pide(dir);
+			if (vista != nullptr) {
+				(void)lote.Pide(reinterpret_cast<uint64_t>(vista));
+				const uint64_t g = (reinterpret_cast<uint64_t>(vista) - base) / Paso;
+				if (g / 64 < mapeado_bits.size()) mapeado_bits[g / 64] |= uint64_t {1} << (g % 64);
+			}
+			pend.push_back({nombre, static_cast<uint32_t>(peso), static_cast<int8_t>(clase), gpu, vista != nullptr});
+			if (lote.Lleno()) vuelca();
+		});
+	}
+	vuelca();
+
+	// 3) Lo que la seccion tiene comprometido y ninguna vista del juego mapea ahora (lo que el juego solto): cuanto y
+	// cuanto sigue en RAM por la vista del emulador.
+	uint64_t suelto = 0, suelto_ram = 0;
+	if (hay_vista) {
+		auto*                      store = NativeMemory::Store().load(std::memory_order_acquire);
+		const uint64_t             granulos = tam_vista / Paso;
+		size_t                     en_lote  = 0;
+		const auto                 cuenta   = [&] {
+            lote.Consulta();
+            for (size_t i = 0; i < en_lote; i++)
+                if (lote.EnRam(i)) suelto_ram += Paso;
+            en_lote = 0;
+            lote.Limpia();
+		};
+		for (uint64_t g = 0; g < granulos; g++) {
+			if ((mapeado_bits[g / 64] >> (g % 64)) & 1u) continue;
+			if (store != nullptr && !store->IsSet(g)) continue; // (nunca comprometido)
+			suelto += Paso;
+			(void)lote.Pide(base + g * Paso);
+			en_lote++;
+			if (lote.Lleno()) cuenta();
+		}
+		cuenta();
+	}
+
+	// 4) Las regiones del proceso (VirtualQuery): privadas fuera del juego, imagenes, otros proyectados.
+	struct Grande {
+		uint64_t base = 0, bytes = 0;
+		bool     proyectado = false;
+	};
+	uint64_t privado_reg = 0, privado_juego = 0, privado_emu = 0, lastre = 0, imagenes = 0, proy_otros = 0;
+	uint64_t emu_grandes = 0, emu_medianas = 0, emu_pequenas = 0, regiones_emu = 0, regiones = 0, pilas = 0;
+	std::array<Grande, 8> top {};
+	const auto            apunta = [&](uint64_t alloc, uint64_t bytes, bool proyectado) {
+        for (auto& t: top)
+            if (t.base == alloc && t.proyectado == proyectado) {
+                t.bytes += bytes;
+                return;
+            }
+        auto* menor = &top[0];
+        for (auto& t: top)
+            if (t.bytes < menor->bytes) menor = &t;
+        if (bytes > menor->bytes) *menor = {alloc, bytes, proyectado};
+	};
+	const auto del_juego = [&](uint64_t dir) {
+		auto it = std::upper_bound(rangos.begin(), rangos.end(), dir,
+		                           [](uint64_t d, const GuestRangeInfo& r) { return d < r.start; });
+		if (it == rangos.begin()) return false;
+		--it;
+		return dir - it->start < it->size;
+	};
+	{
+		// (Una asignacion = las regiones seguidas con la misma AllocationBase: se suma su comprometido.)
+		uint64_t alloc = 0, alloc_bytes = 0;
+		bool     alloc_emu = false;
+		const auto cierra = [&] {
+			if (alloc_bytes == 0 || !alloc_emu) return;
+			regiones_emu++;
+			if (alloc_bytes >= (uint64_t {64} << 20u)) {
+				emu_grandes += alloc_bytes;
+			} else if (alloc_bytes >= (uint64_t {1} << 20u)) {
+				emu_medianas += alloc_bytes;
+			} else {
+				emu_pequenas += alloc_bytes;
+			}
+			apunta(alloc, alloc_bytes, false);
+		};
+		MEMORY_BASIC_INFORMATION info {};
+		uint32_t                 n = 0;
+		for (uint64_t at = 0x10000; VirtualQuery(reinterpret_cast<void*>(at), &info, sizeof(info)) == sizeof(info);) {
+			const uint64_t inicio = reinterpret_cast<uint64_t>(info.BaseAddress);
+			const uint64_t fin    = inicio + info.RegionSize;
+			regiones++;
+			if (info.State == MEM_COMMIT) {
+				const uint64_t ab = reinterpret_cast<uint64_t>(info.AllocationBase);
+				if (info.Type == MEM_PRIVATE) {
+					privado_reg += info.RegionSize;
+					if ((info.Protect & PAGE_GUARD) != 0) pilas++;
+					if (LocalPlatform::IsRamBallast(ab)) {
+						lastre += info.RegionSize;
+					} else if (del_juego(inicio)) {
+						privado_juego += info.RegionSize;
+					} else {
+						privado_emu += info.RegionSize;
+						if (ab != alloc) {
+							cierra();
+							alloc       = ab;
+							alloc_bytes = 0;
+						}
+						alloc_emu = true;
+						alloc_bytes += info.RegionSize;
+					}
+				} else if (info.Type == MEM_IMAGE) {
+					imagenes += info.RegionSize;
+				} else if (info.Type == MEM_MAPPED) {
+					const bool vista_emu = hay_vista && inicio >= base && inicio < base + tam_vista;
+					if (!vista_emu && !del_juego(inicio)) {
+						proy_otros += info.RegionSize;
+						apunta(ab, info.RegionSize, true);
+					}
+				}
+			}
+			if (fin <= at) break;
+			at = fin;
+			if ((++n & 1023u) == 0) std::this_thread::yield();
+		}
+		cierra();
+	}
+
+	// 5) Los contadores del proceso.
+	Contadores2 c {};
+	c.cb = sizeof(c);
+	bool c2 = GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&c), sizeof(c)) != 0;
+	if (!c2) {
+		PROCESS_MEMORY_COUNTERS_EX c1 {};
+		c1.cb = sizeof(c1);
+		if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&c1), sizeof(c1)) == 0) return;
+		c.WorkingSetSize = c1.WorkingSetSize;
+		c.PrivateUsage   = c1.PrivateUsage;
+	}
+	const uint64_t lastre_ram = LocalPlatform::RamBallastBytes();
+	const uint64_t ws         = c.WorkingSetSize - std::min<uint64_t>(c.WorkingSetSize, lastre_ram);
+	const uint64_t ws_priv    = c2 ? c.PrivateWorkingSetSize - std::min<uint64_t>(c.PrivateWorkingSetSize, lastre_ram) : 0;
+	const uint64_t comprom    = c.PrivateUsage;
+	// (La memoria de video del proceso se carga a su comprometido y no sale en ninguna region: es la diferencia. El lastre
+	// de la grafica simulada, KYTY_SIMULATE_VRAM_MB, va ahi tambien: fuera.)
+	const uint64_t video_todo = comprom - std::min<uint64_t>(comprom, privado_reg);
+	const uint64_t lastre_v   = LocalPlatform::SimulationBallast();
+	const uint64_t video      = video_todo - std::min(video_todo, lastre_v);
+	const double   ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+	std::printf("[ram-desglose] proceso: en RAM %.0f MiB = privado %.0f + compartido %.0f (seccion del juego, exe/dll, archivos)%s | "
+	            "comprometido privado %.0f MiB = regiones privadas %.0f (juego %.0f + emulador/driver %.0f%s) + memoria de video "
+	            "cargada al proceso ~%.0f (no es RAM) | seccion del juego comprometida %.0f MiB\n",
+	            Mib(ws), Mib(ws_priv), Mib(ws - std::min(ws, ws_priv)), c2 ? "" : " (sin PEX2: privado desconocido)",
+	            Mib(comprom - std::min<uint64_t>(comprom, lastre + lastre_v)), Mib(privado_reg - std::min(privado_reg, lastre)),
+	            Mib(privado_juego), Mib(privado_emu), lastre != 0 ? "; lastre de la simulacion aparte" : "", Mib(video),
+	            Mib(NativeMemory::CommittedBytes()));
+
+	std::string clases;
+	for (int k = 0; k < Clases; k++) {
+		if (juego.mapeado[static_cast<size_t>(k)] == 0) continue;
+		char b[96];
+		std::snprintf(b, sizeof(b), "%s%s %.0f/%.0f", clases.empty() ? "" : ", ", NombreClase(k),
+		              Mib(juego.en_ram[static_cast<size_t>(k)]), Mib(juego.mapeado[static_cast<size_t>(k)]));
+		clases += b;
+	}
+	std::sort(juego.nombres.begin(), juego.nombres.end(), [](const PorNombre& a, const PorNombre& b) { return a.mapeado > b.mapeado; });
+	std::string nombres;
+	for (size_t k = 0; k < juego.nombres.size() && k < 8; k++) {
+		char b[128];
+		std::snprintf(b, sizeof(b), "%s%.31s %.0f/%.0f", k == 0 ? "" : ", ", juego.nombres[k].nombre, Mib(juego.nombres[k].en_ram),
+		              Mib(juego.nombres[k].mapeado));
+		nombres += b;
+	}
+	std::printf("[ram-desglose] juego (en RAM/mapeado, MiB; una muestra cada 64 KiB): total %.0f/%.0f en %llu rangos [%s] | con "
+	            "acceso de GPU (texturas, mallas, render targets: lo que ademas vive en la grafica) %.0f/%.0f | en RAM solo por la "
+	            "vista del emulador %.0f, por las dos vistas %.0f (cuentan doble en 'en RAM' del proceso, no en la RAM fisica) | "
+	            "soltado por el juego y aun comprometido en la seccion %.0f, de ello en RAM %.0f | por nombre: %s\n",
+	            Mib(juego.EnRam()), Mib(juego.Mapeado()), static_cast<unsigned long long>(juego.rangos), clases.c_str(),
+	            Mib(juego.gpu_en_ram), Mib(juego.gpu_mapeado), Mib(juego.solo_emulador), Mib(juego.dos_vistas), Mib(suelto),
+	            Mib(suelto_ram), nombres.c_str());
+
+	std::sort(top.begin(), top.end(), [](const Grande& a, const Grande& b) { return a.bytes > b.bytes; });
+	std::string mayores;
+	for (const auto& t: top) {
+		if (t.bytes < (uint64_t {32} << 20u)) continue;
+		char b[96];
+		std::snprintf(b, sizeof(b), "%s0x%llx %s %.0f", mayores.empty() ? "" : ", ", static_cast<unsigned long long>(t.base),
+		              t.proyectado ? "proyectado" : "privado", Mib(t.bytes));
+		mayores += b;
+	}
+	std::printf("[ram-desglose] emulador y driver (fuera del juego): privado comprometido %.0f MiB en %llu asignaciones (de 64 MiB "
+	            "o mas %.0f, de 1 a 64 MiB %.0f, menores %.0f) | exe y dll %.0f MiB | otros archivos/secciones proyectados %.0f "
+	            "MiB | mayores: %s | %llu regiones, %llu paginas de guarda (pilas) | medido en %.0f ms (%llu muestras, %llu "
+	            "consultas; KYTY_RAM_DESGLOSE=0 lo apaga)\n",
+	            Mib(privado_emu), static_cast<unsigned long long>(regiones_emu), Mib(emu_grandes), Mib(emu_medianas),
+	            Mib(emu_pequenas), Mib(imagenes), Mib(proy_otros), mayores.empty() ? "(ninguna de 32 MiB o mas)" : mayores.c_str(),
+	            static_cast<unsigned long long>(regiones), static_cast<unsigned long long>(pilas), ms,
+	            static_cast<unsigned long long>(juego.muestras), static_cast<unsigned long long>(lote.Consultas()));
+	std::fflush(stdout);
+}
+
+} // namespace RamDesglose
+#endif // _WIN32
+
+#endif // EMULATOR_SRC_LOCAL_RAM_DESGLOSE_H_
