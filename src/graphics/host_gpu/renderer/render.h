@@ -375,6 +375,7 @@ private:
 	};
 	std::shared_ptr<NativeXprCache> m_native_xpr;
 	bool                            m_native_xpr_store = false; // next prepared draw stores
+	bool m_table_store_waits = false; // (tirones) TableTry: the table store budget turned this draw away (native-xpr.inc)
 	struct NativeXprVerifyRequest {
 		const NativeXprRecord*    record = nullptr;
 		const NativeXprDrawState* state  = nullptr;

@@ -98,6 +98,15 @@ extern volatile std::atomic_uint32_t kyty_local_pipeline_recordings;
 // fast CPU). With 12 threads the compiles take longer than the ~5 frames a record (~16 us once) takes to pay for itself
 // against the normal path (~3.5 us more a frame).
 [[gnu::used]] volatile std::atomic<uint32_t> kyty_local_table_defer_frames {0};
+// (tirones) N > 0: a draw the table store budget turned away (TableTry: its pair and state have no variant yet, the
+// frame's table stores spent) requests no native record store while its pair has been turned away for fewer than N
+// frames; the normal path draws it meanwhile (an existing record still draws it). 0: it requests one, as before. Its
+// table variant, a few frames later, replaces that record: wasted stores (~17 us each over the normal path, 256 a frame)
+// in the frames that also turn the table stores away. Log 21-12 00:44 (4K, 12 threads, Boletaria): bursts of 6-10
+// frames of 30-52 ms on a new view, every one xpr_stores=256 with xpr_miss_budget 1,100-3,985 and table_store_deferred
+// 2,200-7,200, the table stores held to 28-132 a frame by KYTY_TABLE_STORE_BUDGET_US=1000. The port spends that time
+// on table stores instead (each ~8-17 us, its variant draws ~5-12 draws of the frame the table way from the next one).
+[[gnu::used]] volatile std::atomic<uint32_t> kyty_local_xpr_table_wait_frames {0};
 // 1: a table set's image uses proven once are checked again only when their image or the registrations over their
 // pages changed (TableValidateSet); 2: all of them checked, those a proof held for that failed counted.
 [[gnu::used]] volatile std::atomic<uint32_t> kyty_local_table_set_proofs {1};
@@ -3881,9 +3890,16 @@ bool RenderExecutor::NativeXprTry(CommandBuffer& buffer, bool clean, std::span<c
                                   uint64_t index_base, uint64_t index_bytes, vk::IndexType index_type,
                                   const NativeXprDirectDraw* direct) {
 	auto& cache = NativeXprState();
+	m_table_store_waits = false; // (this draw's TableTry sets it: KYTY_XPR_TABLE_WAIT_FRAMES)
 	// Store requests within the frame's budget (kyty_local_native_xpr_store_budget); the others ask again
 	// in a later frame.
 	const auto request_store = [&] {
+		// (tirones, KYTY_XPR_TABLE_WAIT_FRAMES) The table store budget turned the draw away a few frames at most: its
+		// table variant comes soon, which would replace the record. The normal path draws it, storing nothing.
+		if (m_table_store_waits) {
+			LiveCounters::Add(LiveCounters::XprMissTableWait);
+			return;
+		}
 		if (const auto budget = kyty_local_native_xpr_store_budget.load(std::memory_order_relaxed); budget != 0) {
 			if (cache.store_frame != m_context.FrameNumber()) {
 				cache.store_frame    = m_context.FrameNumber();

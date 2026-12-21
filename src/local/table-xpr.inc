@@ -279,6 +279,9 @@ struct RenderExecutor::TablePair {
 	std::vector<TableVariant>                                   variants;
 	uint32_t                                                    variant_hint = 0; // the one TableTry found last
 	uint64_t                                                    store_frame = 0, store_state = 0; // the last request
+	// (tirones, KYTY_XPR_TABLE_WAIT_FRAMES) The table store budget turned the pair's draws away from frame wait_first to
+	// wait_last without a gap of more than two frames (0: never).
+	uint64_t                                                    wait_first = 0, wait_last = 0;
 	std::unordered_map<uint64_t, std::unique_ptr<TableImageSet>, HashedKey> sets; // by T#/S# words
 	TableImageSet*                                              last_set = nullptr; // (role 0's; roles 1..: roles)
 	// The set before the last, by role (TableSet asks it before the map: a pass's draws of one pair alternate between
@@ -1071,8 +1074,16 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 		if (const auto budget = kyty_local_table_store_budget.load(std::memory_order_relaxed);
 		    budget != 0 && table.store_requests >= budget) {
 			const auto budget_us = kyty_local_table_store_budget_us.load(std::memory_order_relaxed);
-			if (budget_us == 0 || table.store_ns >= static_cast<int64_t>(budget_us) * 1000)
+			if (budget_us == 0 || table.store_ns >= static_cast<int64_t>(budget_us) * 1000) {
+				// (tirones, KYTY_XPR_TABLE_WAIT_FRAMES) Turned away for fewer than that many frames: no native record
+				// store for the draw (NativeXprTry), its variant comes in a later frame's budget.
+				if (const auto wait = kyty_local_xpr_table_wait_frames.load(std::memory_order_relaxed); wait != 0) {
+					if (pair.wait_last == 0 || frame > pair.wait_last + 2) pair.wait_first = frame;
+					pair.wait_last      = frame;
+					m_table_store_waits = frame - pair.wait_first < wait;
+				}
 				return LiveCounters::Add(LiveCounters::TableStoreDeferred), TableResult::Native;
+			}
 		}
 		++table.store_requests;
 		pair.store_frame  = frame;

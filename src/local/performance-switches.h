@@ -60,6 +60,7 @@ extern volatile std::atomic_uint32_t kyty_local_table_indirect_mode;
 extern volatile std::atomic_uint32_t kyty_local_table_store_budget;
 extern volatile std::atomic_uint32_t kyty_local_table_store_budget_us;
 extern volatile std::atomic_uint32_t kyty_local_table_defer_frames;
+extern volatile std::atomic_uint32_t kyty_local_xpr_table_wait_frames;
 extern volatile std::atomic_uint32_t kyty_local_table_set_proofs;
 extern volatile std::atomic_uint32_t kyty_local_table_mru;
 extern volatile std::atomic_uint32_t kyty_local_table_target_read;
@@ -189,6 +190,8 @@ inline void InitializePerformanceSwitches() {
 	    Switch {"KYTY_TABLE_STORE_BUDGET_US", &kyty_local_table_store_budget_us, 0, 100000},
 	    // (tirones) A pair compiling for more than N frames draws from its native records meanwhile (0: the normal path).
 	    Switch {"KYTY_TABLE_DEFER_FRAMES", &kyty_local_table_defer_frames, 0, 100000},
+	    // (tirones) A draw past the table store budget stores no native record for N frames of its pair's wait (0: it does).
+	    Switch {"KYTY_XPR_TABLE_WAIT_FRAMES", &kyty_local_xpr_table_wait_frames, 0, 100000},
 	    // Table set image uses checked again only when they changed (default on; 0 checks all, 2 verifies).
 	    Switch {"KYTY_TABLE_SET_PROOFS", &kyty_local_table_set_proofs, 0, 2},
 	    // Table lookups that ask the last answer first (bits: pair cache size, variant, image set).

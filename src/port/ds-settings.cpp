@@ -2087,8 +2087,14 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// (tirones) Past those 8, more table store requests while the frame's stores took < 1 ms; a pair compiling > 4 frames
 	// draws from its native records meanwhile (log 20-12 21:36: a new view of ~2,000 pair states took ~250 frames at
 	// 8 a frame, 25-28 ms each). =0: as before.
-	env.Default("KYTY_TABLE_STORE_BUDGET_US", "1000");
+	// (tirones, log 21-12 00:44) 4 ms, not 1: with 1 ms a new view of ~800 pair states took 6-10 frames of 30-52 ms
+	// (table_stores 28-132 a frame, ~8-17 us each, each variant ~5-12 draws the table way from the next frame) while those
+	// turned away stored 256 native records a frame (~4.4 ms) the variants replaced; a draw turned away stores none for
+	// 8 frames of its pair's wait (KYTY_XPR_TABLE_WAIT_FRAMES). Simulated with the log's numbers: frames over 20 ms in
+	// such a burst 9 -> 3, the first frame no higher (50.2 -> 48.9 ms). =1000 and =0: as before.
+	env.Default("KYTY_TABLE_STORE_BUDGET_US", "4000");
 	env.Default("KYTY_TABLE_DEFER_FRAMES", "4");
+	env.Default("KYTY_XPR_TABLE_WAIT_FRAMES", "8");
 	env.Default("KYTY_HITCH_LOG_MS", "40");
 	if (s.aspect_fit) env.Set("KYTY_PRESENT_ASPECT", "fit");
 	env.Default("KYTY_ASYNC_DRAW_PIPELINES", "1");
