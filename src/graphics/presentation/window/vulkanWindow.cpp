@@ -2127,18 +2127,13 @@ void WindowContext::CreateVulkan() {
 	graphic_ctx.device = VulkanCreateDevice(graphic_ctx.physical_device, r, queue_family,
 	                                        device_extensions, graphic_ctx, surface);
 	if (graphic_ctx.device == nullptr) {
+		FrameGen::RelanzarSinPreparar(); // (rev-22: no vuelve si el juego se abre otra vez sin la FG)
 		// (Issue #32: an RTX 5080 whose driver refused the device Streamline asked for; the game runs without it.)
 		if (FrameGen::Requested()) {
 			EXIT("Could not create the Vulkan device with DLSS frame generation (NVIDIA Streamline)%s%s: start without "
 			     "frame generation (launcher: Frame generation -> Off). KYTY_FRAMEGEN_VERBOSE=1 logs why the driver "
 			     "refused it.%s\n",
 			     frame_gen_problem.empty() ? "" : ": ", frame_gen_problem.c_str(), FrameGen::RefusedDeviceAdvice().c_str());
-		}
-		if (FrameGen::PreparadaSinLanzar()) { // (menu-22: el proximo arranque no la prepara)
-			FrameGen::NotaDispositivoRechazado();
-			EXIT("El driver no creo el dispositivo de Vulkan con DLSS frame generation preparada para el menu%s%s. Vuelve a "
-			     "abrir el juego: arrancara sin prepararla (fg-en-vivo-dlssg-no.txt)\n",
-			     frame_gen_problem.empty() ? "" : ": ", frame_gen_problem.c_str());
 		}
 		EXIT("Could not create device");
 	}

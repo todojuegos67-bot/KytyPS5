@@ -93,8 +93,10 @@ void Initialize();
 // Streamline apagados (DlssgPreparada). VivaDisponible: si ese motor se puede encender ahora y, si no, por que.
 [[nodiscard]] bool         DlssgPreparada();
 [[nodiscard]] bool         FsrPreparada();
-[[nodiscard]] bool         PreparadaSinLanzar();       // DLSS-G preparada y no lanzada
-void                       NotaDispositivoRechazado(); // el dispositivo no se creo con ella: el proximo arranque, sin
+// (rev-22) El dispositivo de Vulkan no se creo: si se pidio algo para la FG (preparada o lanzada con DLSS-G), el juego se vuelve
+// a abrir solo sin ello y este proceso acaba; si no se pidio nada (o no se pudo), vuelve. ArranqueListo: el primer swapchain esta.
+void                       RelanzarSinPreparar();
+void                       ArranqueListo();
 [[nodiscard]] bool         VivaDisponible(FgVivo::Motor motor, std::string* por_que);
 [[nodiscard]] int          DlssgMaximo();  // fotogramas generados que da la tarjeta (0: aun no se sabe)
 [[nodiscard]] FgVivo::Modo ModoFg();       // el que corre

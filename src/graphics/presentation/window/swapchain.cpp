@@ -518,6 +518,7 @@ struct Presenter::Impl {
 	      present_scheduler(renderer, owner.graphic_ctx), frames(owner, present_scheduler) {
 		EXIT_IF(owner.render_context == nullptr);
 		(void)swapchain.Create();
+		FrameGen::ArranqueListo(); // (rev-22)
 		frames.Initialize(swapchain.ImageCount(), swapchain.Format());
 	}
 
