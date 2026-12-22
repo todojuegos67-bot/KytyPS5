@@ -495,9 +495,20 @@ void Install(Program* program) {
 // 2160). A smaller output uses CTexture::CreateLowerResolutionAlias (FUN_008ff080) over them, what the game's constructor
 // does for its 1080p modes (+0x08 / +0x10): the same memory, another size. One pair for each size used, kept: 0x288 bytes
 // each.
+//
+// (parpadeo-23) Log 20261222-200949-871: "tamano NO aplicado: el juego no admitio una escritura", 2 of 2 sessions, so no size was
+// ever applied. The first write failed, always: TryWriteCpuBacking only writes ranges of the backing store's map, and the
+// eboot is private memory (AllocateProgramMemory -> GuestAddressSpace::Commit, MappingType::Private), never in it. The game's own
+// data is written here as the game writes it: a store of its own thread, at its address (GPU-watched pages fault and are let
+// go as with any store of the game's). What already holds its value is not written: the start's size only needs the pair of
+// display buffers. And the alias gets what CTexture::Create gives a texture and CreateLowerResolutionAlias does not, its T#
+// (FUN_01d1ca60 from its render target) and its memory's addresses: it is then, byte for byte, the texture the game made when
+// its display buffers were made at the output's size (tools/local/tamano-real: the game's own code run on Linux).
 namespace {
 using CreateAlias = uint64_t(__attribute__((sysv_abi)) *)(uint64_t texture, uint32_t aa, uint32_t width, uint32_t height, uint64_t depth);
-constexpr uint64_t VivoBase = 0x900000000ull, AliasRva = 0x8ff080, DisplayModeRva = 0x90a600;
+// sce::Agc::Core::translate(T#, render target, component, compression): the T# of a render target's data.
+using TextureOfTarget = int(__attribute__((sysv_abi)) *)(uint64_t texture, uint64_t target, uint32_t component, uint32_t compression);
+constexpr uint64_t VivoBase = 0x900000000ull, AliasRva = 0x8ff080, DisplayModeRva = 0x90a600, TextureOfTargetRva = 0x1d1ca60;
 
 struct {
 	bool on = false;
@@ -513,37 +524,78 @@ void AskLiveSize() {
 
 bool CodeWrite64(uint64_t at, uint64_t value);
 
+// Bytes of the game's data stored at their address, as a store of the game's (never through the backing view: the eboot's data is
+// not in it). Read first (false: not readable), nothing stored when they are already there.
+bool GuestStore(uint64_t at, const void* data, uint64_t size) {
+	uint8_t now[16] {};
+	if (size > sizeof(now) || !Libs::LibKernel::Memory::NativeGuardedRead(now, reinterpret_cast<const void*>(at), size)) return false;
+	if (std::memcmp(now, data, size) == 0) return true;
+	if (size == 8 && (at & 7u) == 0) { // (a pair another thread of the game may read: whole)
+		uint64_t value = 0;
+		std::memcpy(&value, data, sizeof(value));
+		std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(at)).store(value, std::memory_order_seq_cst);
+	} else {
+		std::memcpy(reinterpret_cast<void*>(at), data, size);
+		std::atomic_thread_fence(std::memory_order_seq_cst);
+	}
+	return Libs::LibKernel::Memory::NativeGuardedRead(now, reinterpret_cast<const void*>(at), size) && std::memcmp(now, data, size) == 0;
+}
+
 #if defined(_WIN32) && (defined(__clang__) || defined(__GNUC__))
 // What a size is in the game (TamanoVivo::Maquina gives the order, and the way back when a write is refused).
 struct SizeOps {
-	uint64_t renderer;
+	uint64_t    renderer;
+	const char* failed = nullptr; // the step that did not enter
 
-	bool Buferes(uint64_t (&two)[2]) const {
-		return Libs::LibKernel::Memory::NativeGuardedRead(two, reinterpret_cast<const void*>(renderer + 0x18), sizeof(two)) &&
-		       two[0] >= 0x10000 && two[1] >= 0x10000;
+	bool Buferes(uint64_t (&two)[2]) {
+		if (Libs::LibKernel::Memory::NativeGuardedRead(two, reinterpret_cast<const void*>(renderer + 0x18), sizeof(two)) &&
+		    two[0] >= 0x10000 && two[1] >= 0x10000)
+			return true;
+		failed = "los buferes de pantalla (renderer+0x18 / +0x20) aun no estan";
+		return false;
 	}
-	bool Alias(uint32_t width, uint32_t height, uint64_t (&two)[2]) const {
-		if (g_game_buffers[0] == 0) return false;
-		for (int i = 0; i < 2; ++i) two[i] = reinterpret_cast<CreateAlias>(VivoBase + AliasRva)(g_game_buffers[i], 0, width, height, 1);
-		return two[0] >= 0x10000 && two[1] >= 0x10000;
+	bool Alias(uint32_t width, uint32_t height, uint64_t (&two)[2]) {
+		if (g_game_buffers[0] == 0) return failed = "los buferes de pantalla aun no estan", false;
+		for (int i = 0; i < 2; ++i) {
+			const uint64_t alias = reinterpret_cast<CreateAlias>(VivoBase + AliasRva)(g_game_buffers[i], 0, width, height, 1);
+			if (alias < 0x10000) return failed = "CreateLowerResolutionAlias (FUN_008ff080) no dio textura", false;
+			std::memcpy(reinterpret_cast<void*>(alias + 0x98), reinterpret_cast<const void*>(g_game_buffers[i] + 0x98), 0x20);
+			if (reinterpret_cast<TextureOfTarget>(VivoBase + TextureOfTargetRva)(alias + 0xbc, alias + 0xdc, 0, 0) != 0)
+				return failed = "el T# del alias (FUN_01d1ca60)", false;
+			two[i] = alias;
+		}
+		return true;
 	}
-	bool Escribir(const TamanoVivo::Tamano& size, const uint64_t (&textures)[2]) const {
-		namespace Mem = Libs::LibKernel::Memory;
+	bool Data(const char* what, uint64_t at, const void* data, uint64_t size) {
+		if (GuestStore(at, data, size)) return true;
+		failed = what;
+		return false;
+	}
+	bool Code(const char* what, uint64_t at, uint64_t value) {
+		uint64_t now = 0;
+		std::memcpy(&now, reinterpret_cast<const void*>(at), sizeof(now));
+		if (now == value || CodeWrite64(at, value)) return true;
+		failed = what;
+		return false;
+	}
+	bool Escribir(const TamanoVivo::Tamano& size, const uint64_t (&textures)[2]) {
 		const uint32_t output[2] {TamanoVivo::AnchoDe(size.salida), size.salida}, render[2] {size.ancho, size.alto};
 		const float    screen[2] {static_cast<float>(output[0]), static_cast<float>(output[1])};
 		uint64_t       pair = 0, floats = 0;
 		std::memcpy(&pair, output, sizeof(pair));
 		std::memcpy(&floats, screen, sizeof(floats));
 		const int32_t stale = 0; // (a mode no table has: this same call rebuilds)
-		return Mem::TryWriteCpuBacking(g_live.constant, render, sizeof(render)) &&
-		       Mem::TryWriteCpuBacking(g_live.widths + g_live.mode * sizeof(uint32_t), &render[0], 4) &&
-		       Mem::TryWriteCpuBacking(g_live.heights + g_live.mode * sizeof(uint32_t), &render[1], 4) &&
-		       Mem::TryWriteCpuBacking(g_out_data.pair, output, sizeof(output)) &&
-		       Mem::TryWriteCpuBacking(g_out_data.width, &output[0], 4) && Mem::TryWriteCpuBacking(g_out_data.height, &output[1], 4) &&
-		       CodeWrite64(g_out_sites.setter + 2, pair) && CodeWrite64(g_out_sites.builder + 2, pair) &&
-		       CodeWrite64(g_out_sites.query + 2, pair) && CodeWrite64(DemonsSoulsHdOutput::ScreenSizeSite(), floats) &&
-		       Mem::TryWriteCpuBacking(renderer + 0x18, textures, sizeof(textures)) &&
-		       Mem::TryWriteCpuBacking(renderer + 0x3c, &stale, sizeof(stale));
+		return Data("la 3D del modo", g_live.constant, render, sizeof(render)) &&
+		       Data("la tabla de anchos de la 3D", g_live.widths + g_live.mode * sizeof(uint32_t), &render[0], 4) &&
+		       Data("la tabla de altos de la 3D", g_live.heights + g_live.mode * sizeof(uint32_t), &render[1], 4) &&
+		       Data("la salida del modo", g_out_data.pair, output, sizeof(output)) &&
+		       Data("la tabla de anchos de la salida", g_out_data.width, &output[0], 4) &&
+		       Data("la tabla de altos de la salida", g_out_data.height, &output[1], 4) &&
+		       Code("el codigo de FUN_0090a600", g_out_sites.setter + 2, pair) &&
+		       Code("el codigo del constructor", g_out_sites.builder + 2, pair) && Code("el codigo de FUN_0090ab90", g_out_sites.query + 2, pair) &&
+		       Code("el tamano de la interfaz", DemonsSoulsHdOutput::ScreenSizeSite(), floats) &&
+		       Data("los buferes de pantalla (renderer+0x18)", renderer + 0x18, textures, sizeof(textures)) &&
+		       Data("el modo en uso (renderer+0x3c)", renderer + 0x3c, &stale, sizeof(stale));
 	}
 };
 
@@ -556,13 +608,22 @@ __attribute__((sysv_abi, noinline)) void OnDisplayMode(uint64_t renderer, uint64
 	TamanoVivo::Tamano before;
 	const auto         step  = g_tamano.Fotograma(ops, &before);
 	const auto         now   = g_tamano.Aplicado();
+	if (step == TamanoVivo::Paso::Reintento) {
+		static const char* said = nullptr; // (each step once)
+		if (ops.failed != said) {
+			said = ops.failed;
+			std::printf("[ajuste] tamano del arranque: aun no: %s; se repite en el fotograma siguiente\n", said != nullptr ? said : "?");
+			std::fflush(stdout);
+		}
+		return;
+	}
 	if (step == TamanoVivo::Paso::Rechazado || step == TamanoVivo::Paso::RechazadoSinVuelta) {
 		if (now.salida != 0 && !g_tamano.Pendiente()) {
 			g_now_output = Size {TamanoVivo::AnchoDe(now.salida), now.salida};
 			g_now_render = Size {now.ancho, now.alto};
 		}
-		std::printf("[ajuste] tamano NO aplicado: el juego no admitio una escritura%s; sigue a %u, 3D %ux%u\n",
-		            step == TamanoVivo::Paso::Rechazado ? "" : " (ni la de vuelta)", now.salida, now.ancho, now.alto);
+		std::printf("[ajuste] tamano NO aplicado: no entro %s%s; sigue a %u, 3D %ux%u\n", ops.failed != nullptr ? ops.failed : "?",
+		            step == TamanoVivo::Paso::Rechazado ? "" : " (ni lo de antes al volver)", now.salida, now.ancho, now.alto);
 		std::fflush(stdout);
 		return;
 	}
@@ -574,7 +635,13 @@ __attribute__((sysv_abi, noinline)) void OnDisplayMode(uint64_t renderer, uint64
 	g_output_live.store(static_cast<uint64_t>(TamanoVivo::AnchoDe(now.salida)) << 32u | now.salida, std::memory_order_relaxed);
 	g_lod_render_height = now.alto, g_lod_display_height = now.salida;
 	SetLodBias(now.alto, now.salida);
-	if (before.salida == 0 || before == now) return; // (the start's own)
+	if (before.salida == 0) { // (the start's own)
+		std::printf("[ajuste] tamano del arranque aplicado: salida %ux%u, 3D %ux%u, buferes de pantalla de %ux%u\n", TamanoVivo::AnchoDe(now.salida),
+		            now.salida, now.ancho, now.alto, TamanoVivo::AnchoDe(now.salida), now.salida);
+		std::fflush(stdout);
+		return;
+	}
+	if (before == now) return;
 	// (KillFlip y RegisterFlip mandan un flip en blanco cada uno: el presentador deja lo ultimo en pantalla.)
 	g_hide_blank_until.store((start + std::chrono::milliseconds(1500)).time_since_epoch().count(), std::memory_order_relaxed);
 	// (Y la cache suelta despues las imagenes de los tamanos que ya no existen.)
@@ -597,6 +664,7 @@ void InstallLiveSize(Program* program) {
 	static const uint8_t prologue[13] {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x48, 0x83, 0xec, 0x38};
 	// FUN_008ff080's own first bytes: the same build.
 	static const uint8_t alias[16] {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81, 0xec};
+	static const uint8_t translate[16] {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81, 0xec};
 	const auto within_line = [](uint64_t at) { return (at & 63u) <= 56u; };
 	if (screen == 0) why = "sin el tamano de la interfaz (otra version)";
 	else if (g_out_sites.setter == 0 || g_out_data.pair == 0 || g_live.constant == 0) why = "sin los sitios del tamano de salida";
@@ -604,6 +672,7 @@ void InstallLiveSize(Program* program) {
 	else if (program->base_vaddr != VivoBase) why = "el eboot no esta en 0x900000000";
 	else if (!within_line(screen)) why = "el tamano de la interfaz cruza una linea de cache";
 	else if (std::memcmp(reinterpret_cast<const void*>(VivoBase + AliasRva), alias, sizeof(alias)) != 0) why = "FUN_008ff080 no es la de 01.007.000";
+	else if (std::memcmp(reinterpret_cast<const void*>(VivoBase + TextureOfTargetRva), translate, sizeof(translate)) != 0) why = "FUN_01d1ca60 no es la de 01.007.000";
 	else if (!RandoMsb::InstallStubBytes(DisplayModeRva, reinterpret_cast<uint64_t>(&OnDisplayMode), "[ajuste] resolucion en vivo (FUN_0090a600)",
 	                                     prologue, sizeof(prologue)))
 		why = "no se pudo poner el gancho de FUN_0090a600";
@@ -747,14 +816,14 @@ bool SetRenderHeightLive(uint32_t height, uint32_t width) {
 	}
 	namespace Mem = Libs::LibKernel::Memory;
 	const uint32_t pair[2] {size.width, size.height};
-	bool ok = Mem::TryWriteCpuBacking(g_live.constant, pair, sizeof(pair)) &&
-	          Mem::TryWriteCpuBacking(g_live.widths + g_live.mode * sizeof(uint32_t), &size.width, 4) &&
-	          Mem::TryWriteCpuBacking(g_live.heights + g_live.mode * sizeof(uint32_t), &size.height, 4);
+	bool ok = GuestStore(g_live.constant, pair, sizeof(pair)) && // (parpadeo-23: the eboot's data is not in the backing store)
+	          GuestStore(g_live.widths + g_live.mode * sizeof(uint32_t), &size.width, 4) &&
+	          GuestStore(g_live.heights + g_live.mode * sizeof(uint32_t), &size.height, 4);
 	uint64_t renderer = 0;
 	if (ok && Mem::NativeGuardedRead(&renderer, reinterpret_cast<const void*>(0x900000000ull + 0x2f0a988ull), 8) &&
 	    renderer >= 0x10000) {
 		const int32_t stale = 0; // (a mode no table has: the next frame rebuilds at the mode in use)
-		ok = Mem::TryWriteCpuBacking(renderer + 0x3c, &stale, sizeof(stale));
+		ok = GuestStore(renderer + 0x3c, &stale, sizeof(stale));
 	} else {
 		ok = false;
 	}
@@ -836,7 +905,7 @@ const char* SetOutputSizeLive(uint32_t height) {
 	bool     stale    = false;
 	if (Mem::NativeGuardedRead(&renderer, reinterpret_cast<const void*>(0x900000000ull + 0x2f0a988ull), 8) && renderer >= 0x10000) {
 		const int32_t zero = 0;
-		stale              = Mem::TryWriteCpuBacking(renderer + 0x3c, &zero, sizeof(zero));
+		stale              = GuestStore(renderer + 0x3c, &zero, sizeof(zero));
 	}
 	std::printf("[pantalla-vivo] salida %ux%u -> %ux%u, 3D %ux%u (la ajusta el menu despues); %s; VRAM antes %llu MiB\n", ow, oh, width,
 	            height, RenderWidthNow(), r3d,

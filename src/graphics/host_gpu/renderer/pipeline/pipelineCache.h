@@ -383,6 +383,8 @@ public:
 	// KYTY_FMASK_FONDO (default 1): the normal path's pipeline of a compute program whose specialization the rule before
 	// KYTY_FMASK_INDIRECTO never made (t_fmask_changed), compiled on a compile worker with the main driver cache; null
 	// while it compiles (the dispatch is skipped, as the rule before skipped it). Its recipe goes to the warmup file.
+	// (parpadeo-23) One the driver cache holds is made here at once, as every other pipeline: no dispatch skipped
+	// (KYTY_FMASK_CACHE=0: always on the worker, as before).
 	[[nodiscard]] Pipeline* TryCreateComputePipelineFondo(const ShaderComputeInputInfo& input_info,
 	                                                      const ShaderProgram&          compute_program);
 	// This thread's last GetComputeProgram materialized a specialization the rule before never made (MaterializeReport::
@@ -716,8 +718,9 @@ private:
 void LogPipelineTrace(const char* phase, uint64_t vertex_program_id, uint64_t pixel_program_id);
 // A pipeline the static cache lacks is compiled (Full); or taken from the driver cache, else compiled
 // unoptimized (Fast: Pipeline::unoptimized); Optimize compiles the optimized build of a Fast one (its
-// layouts given, `pipeline` null).
-enum class PipelineBuild { Full, Fast, Optimize };
+// layouts given, `pipeline` null). Cached: from the stores or the driver cache, never compiled (its handle null: none of
+// them has it; compute only).
+enum class PipelineBuild { Full, Fast, Optimize, Cached };
 // The pipelines a precompile left out so far: the driver refused them (shaders.cpp).
 size_t PipelinesRefused();
 // The pipelines the driver refused in play and what took their place, a log line at the end (none if none).

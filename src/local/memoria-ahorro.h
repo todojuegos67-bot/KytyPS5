@@ -26,8 +26,11 @@
 //     sobran ~10 ms; los de 16 no estan medidos en Windows ([vram-duenos] "textura mas lenta de crear" lo dira). De 7,5 a
 //     12 GiB de presupuesto: como antes, sin medir.
 //  4. Caches de pipelines del driver (377 MiB, que el driver copia enteras a la RAM del proceso) con el almacen estatico al
-//     lado: de 9802 pipelines de la sesion solo 179 no estaban en el. KYTY_CACHE_DRIVER_MB=<n> (64, PCs de menos de 20 GiB
-//     con almacen): pasada de n MiB una cache empieza de cero UNA vez (lo que upstream hace a 256); si vuelve a pasar es que
+//     lado: de 9802 pipelines de la sesion solo 179 no estaban en el. APAGADO (22/12, parpadeo-23): esas 179 son las que el
+//     juego necesita y nadie mas tiene. En la primera sesion con el tope (20261222-200850) las dos (206 y 189 MB) empezaron
+//     de cero y en la siguiente (20261222-200949) 47 pipelines de la luz de las particulas se compilaron otra vez, 43,7 s en
+//     un hilo (de una en una, hasta 5 s cada una; con la cache, 0 en 20261222-001148), y mientras sus dispatches NO se hacen
+//     (KYTY_FMASK_FONDO). KYTY_CACHE_DRIVER_MB=<n> (0; 64 lo enciende, PCs de menos de 20 GiB con almacen): pasada de n MiB una cache empieza de cero UNA vez (lo que upstream hace a 256); si vuelve a pasar es que
 //     este PC las necesita: el limite se dobla cada vez (nombre.tope) hasta los 256 de antes. 0: como antes.
 //  5. Imagen gemela de las sombras de cubo (102 MiB): KYTY_CUBO_GEMELA=<fotogramas> (1800, como antes). La linea dice el
 //     mayor hueco con el que se reutilizo, para saber cuanto hace falta.
@@ -74,7 +77,7 @@ inline uint64_t BloqueVideo(const char* texto, uint64_t antes, uint64_t presupue
 	return n == 0 ? antes : std::min(n, antes);
 }
 inline uint64_t CacheDriver() {
-	static const uint64_t n = Numero(std::getenv("KYTY_CACHE_DRIVER_MB"), 64, 16, 256) * MiB;
+	static const uint64_t n = Numero(std::getenv("KYTY_CACHE_DRIVER_MB"), 0, 16, 256) * MiB;
 	return n;
 }
 inline uint64_t CuboGemela() {

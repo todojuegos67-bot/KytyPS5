@@ -7,6 +7,10 @@
 //
 // Lo pedido se escribe entero o no se escribe: si una escritura falla a medias se vuelve a escribir lo de antes, entero. Un
 // pedido no se pierde aunque el juego tarde (carga, video): queda pedido. Los intermedios de una rafaga no se hacen.
+//
+// (parpadeo-23) El primero, el del arranque, no tiene nada a lo que volver: si no entra se repite en los fotogramas siguientes
+// (ReintentosInicio como mucho; los alias ya hechos se guardan, no se hacen otra vez). Log 20261222-200949-871: fallo una vez,
+// se dio por hecho y el juego compuso toda la partida en buferes de 3840x2160.
 
 #include <atomic>
 #include <cstdint>
@@ -29,7 +33,9 @@ constexpr uint32_t AnchoDe(uint32_t alto) { return (alto * 16u + 9u) / 18u * 2u;
 constexpr uint64_t Gracia = 8;
 constexpr bool     SigueEnUso(uint64_t ultimo_uso, uint64_t cambio) { return ultimo_uso > cambio + Gracia; }
 
-enum class Paso : uint8_t { Nada, Hecho, Rechazado, RechazadoSinVuelta };
+constexpr uint32_t ReintentosInicio = 120; // fotogramas
+
+enum class Paso : uint8_t { Nada, Hecho, Rechazado, RechazadoSinVuelta, Reintento };
 
 // Ops:
 //   bool Buferes(uint64_t (&dos)[2]);                          los dos del juego, de SalidaMax
@@ -73,6 +79,10 @@ public:
 			Acabar(seq, quiere);
 			return Paso::Hecho;
 		}
+		if (hay.salida == 0 && m_reintentos < ReintentosInicio) {
+			++m_reintentos;
+			return Paso::Reintento; // (sigue pendiente)
+		}
 		const bool vuelta = hay.salida == 0 || Poner(ops, hay);
 		m_fallos.fetch_add(1, std::memory_order_release);
 		Acabar(seq, hay);
@@ -109,6 +119,7 @@ private:
 	std::atomic<uint32_t> m_fallos {0};
 	Tamano                m_pedido, m_aplicado; // bajo m_mutex
 	uint64_t              m_buferes[2] {};      // solo el hilo del juego
+	uint32_t              m_reintentos = 0;     // (el del arranque)
 	std::vector<AliasDe>  m_alias;
 };
 

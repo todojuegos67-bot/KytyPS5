@@ -51,6 +51,8 @@ mutante "da por hecho lo que fallo" fg-vivo.h 's/m_activo = modo;/m_activo = ped
 mutante "no espera a la ventana" fg-vivo.h 's/if \(!ops\.VentanaLista\(\)\) return Resultado::Aplazado;//'
 mutante "resolucion a medias si falla" tamano-vivo.h 's/hay\.salida == 0 \|\| Poner\(ops, hay\)/true/'
 mutante "un alias nuevo por cambio" tamano-vivo.h 's/\t\tm_alias\.push_back\(a\);\n\t\treturn ops\.Escribir\(tamano, m_alias\.back\(\)\.dos\);/\t\treturn ops.Escribir(tamano, a.dos);/'
+mutante "el arranque que falla se da por hecho" tamano-vivo.h 's/hay\.salida == 0 && m_reintentos < ReintentosInicio/false/'
+mutante "el arranque se repite para siempre" tamano-vivo.h 's/\+\+m_reintentos;//'
 mutante "pierde el fallo" tamano-vivo.h 's/m_fallos\.fetch_add\(1, std::memory_order_release\);//'
 mutante "la GPU por detras cuenta como en uso" tamano-vivo.h 's/ultimo_uso > cambio \+ Gracia/ultimo_uso > cambio/'
 mutante "en uso solo si es muy reciente" tamano-vivo.h 's/Gracia = 8/Gracia = 80/'

@@ -37,6 +37,7 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include "local/parpadeo-causa.h"
 #include <cstdio>
 #include <cstdlib>
 #include <fmt/format.h>
@@ -1125,6 +1126,7 @@ TextureBinding RenderExecutor::ResolveTextureUncached(
 		return pending;
 	}
 	if (!id) {
+		if (!TextureCache::ReadOnly()) ParpadeoCausa::Nota(ParpadeoCausa::ImagenSinMemoria, address);
 		return bind_null(fmt::format("no image could be made for the texture: {}x{} layers={} levels={} format={} "
 		                             "addr=0x{:016x} size=0x{:x}",
 		                             width, height, desc.info.resources.layers, desc.info.resources.levels,
@@ -1567,6 +1569,7 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 				}
 				if (null) {
 					report();
+					ParpadeoCausa::Nota(ParpadeoCausa::ImagenSinAcuerdo, program.shader_hash);
 					static std::atomic<uint32_t> reports {0};
 					if (reports.fetch_add(1, std::memory_order_relaxed) < 16)
 						std::printf("RebindImages: shader 0x%016" PRIx64 " image %u does not settle, bound as null\n",

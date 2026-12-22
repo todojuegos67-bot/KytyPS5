@@ -48,12 +48,15 @@ struct State {
 		t_expelled_bytes += bytes;
 	}
 
+	uint64_t last_gap = 0; // (de la ultima que volvio: fotogramas entre su ultimo uso y ahora)
+
 	// Se crea una textura: true si es una expulsada que vuelve (aprende su plazo: el doble del hueco).
 	bool NoteCreated(uint64_t key, uint64_t bytes, uint64_t tick) {
 		const auto it = expelled.find(key);
 		if (it == expelled.end()) return false;
 		const uint64_t gap = tick > it->second ? tick - it->second : 0;
 		expelled.erase(it);
+		last_gap = gap;
 		if (gap >= TrackTicks) return false;
 		auto& guard    = guarded[key];
 		guard.min_idle = std::max(guard.min_idle, std::min(gap * 2, MaxIdleTicks));
