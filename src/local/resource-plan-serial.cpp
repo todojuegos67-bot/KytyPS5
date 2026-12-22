@@ -445,6 +445,11 @@ bool SameModule(const IR::CompiledShaderInfo& a, const IR::CompiledShaderInfo& b
 
 } // namespace
 
+bool Same(const IR::CompiledShaderInfo& a, const IR::ResourceSpecialization& a_specialization, const IR::CompiledShaderInfo& b,
+          const IR::ResourceSpecialization& b_specialization) {
+	return SameModule(a, b) && a_specialization == b_specialization;
+}
+
 bool SaveModule(const IR::CompiledShaderInfo& info, const IR::ResourceSpecialization& specialization, std::vector<uint8_t>& out) {
 	std::vector<uint8_t> bytes;
 	Writer               w(bytes);

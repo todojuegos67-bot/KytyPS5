@@ -54,6 +54,7 @@ struct CompileResult {
 // way: robustBufferAccess2 with byte-exact ranges (robustStorageBufferAccessSizeAlignment 1) reads
 // zero out of bounds and drops the stores. Set with the device, before any program compiles.
 void SetDeviceStorageBufferBounds(bool enabled);
+[[nodiscard]] bool DeviceStorageBufferBoundsSet(); // (ram-23: the prefetch cache's key)
 
 [[nodiscard]] TranslateResult TranslateProgram(std::span<const uint32_t> code,
                                                const CompileOptions& options);

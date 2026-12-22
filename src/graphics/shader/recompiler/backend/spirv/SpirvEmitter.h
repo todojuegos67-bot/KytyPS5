@@ -17,6 +17,7 @@ std::vector<uint32_t> EmitProgram(const IR::Program& program,
 // Whether the GPU has subgroup quad operations in pixel shaders (default: yes), set with the device before anything is
 // translated: DPP quad_perm moves in pixel shaders read by them, or by shuffles without them.
 void SetPixelQuadOperations(bool supported);
+[[nodiscard]] bool PixelQuadOperations(); // (ram-23: the prefetch cache's key)
 
 // The emitter's per-thread scratch (its last programs' definitions, the builder's pooled sections) back to the heap.
 void ReleaseThreadScratch();

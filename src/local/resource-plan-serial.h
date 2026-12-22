@@ -28,5 +28,10 @@ bool SaveModule(const Libs::Graphics::ShaderRecompiler::IR::CompiledShaderInfo& 
                 const Libs::Graphics::ShaderRecompiler::IR::ResourceSpecialization& specialization, std::vector<uint8_t>& out);
 bool LoadModule(std::span<const uint8_t> bytes, size_t& at, Libs::Graphics::ShaderRecompiler::IR::CompiledShaderInfo& info,
                 Libs::Graphics::ShaderRecompiler::IR::ResourceSpecialization& specialization);
+// (ram-23) Whether two translated modules' infos and specializations are the same, field by field.
+bool Same(const Libs::Graphics::ShaderRecompiler::IR::CompiledShaderInfo&     a,
+          const Libs::Graphics::ShaderRecompiler::IR::ResourceSpecialization& a_specialization,
+          const Libs::Graphics::ShaderRecompiler::IR::CompiledShaderInfo&     b,
+          const Libs::Graphics::ShaderRecompiler::IR::ResourceSpecialization& b_specialization);
 
 } // namespace ResourcePlanSerial

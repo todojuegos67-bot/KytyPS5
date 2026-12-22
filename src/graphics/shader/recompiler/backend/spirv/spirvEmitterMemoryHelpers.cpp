@@ -601,4 +601,8 @@ void SetDeviceStorageBufferBounds(bool enabled) {
 	Spirv::Emitter::g_device_storage_buffer_bounds.store(enabled, std::memory_order_relaxed);
 }
 
+bool DeviceStorageBufferBoundsSet() {
+	return Spirv::Emitter::g_device_storage_buffer_bounds.load(std::memory_order_relaxed);
+}
+
 } // namespace Libs::Graphics::ShaderRecompiler

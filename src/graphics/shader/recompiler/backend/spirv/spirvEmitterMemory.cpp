@@ -1,6 +1,6 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h"
 
-#include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 
 #include <algorithm>
@@ -300,7 +300,7 @@ uint32_t LoadBda(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryIn
 		       walk.handle_low == key.handle_low && walk.handle_high == key.handle_high &&
 		       walk.active == key.active;
 	};
-	constexpr auto page_size = static_cast<int64_t>(BufferCache::CACHING_PAGESIZE);
+	constexpr auto page_size = static_cast<int64_t>(BDA_TABLE_PAGE_SIZE);
 	auto           found     = std::find_if(walks.rbegin(), walks.rend(), same);
 	if (found == walks.rend() || key.immediate - found->immediate <= -page_size ||
 	    key.immediate - found->immediate >= page_size) {
@@ -1522,7 +1522,7 @@ void DefineGetBdaPointer(EmitterState& state) {
 
 	const auto page64 = Binary(
 	    state, OpShiftRightLogical, type, address,
-	    ConstantDeviceAddress(state, BufferCache::CACHING_PAGEBITS));
+	    ConstantDeviceAddress(state, BDA_TABLE_PAGE_BITS));
 	const auto page = Unary(state, OpUConvert, TypeU32(state), page64);
 	const auto entry_pointer = state.builder.AllocateId();
 	state.builder.AddFunction({OpAccessChain, TypeDeviceAddressStoragePointer(state), entry_pointer,
@@ -1545,7 +1545,7 @@ void DefineGetBdaPointer(EmitterState& state) {
 	EmitLabel(state, available_label);
 	const auto offset = Binary(
 	    state, OpBitwiseAnd, type, address,
-	    ConstantDeviceAddress(state, BufferCache::CACHING_PAGESIZE - 1));
+	    ConstantDeviceAddress(state, BDA_TABLE_PAGE_SIZE - 1));
 	const auto available = Binary(state, OpIAdd, type, base, offset);
 	state.builder.AddFunction({OpBranch, merge_label});
 

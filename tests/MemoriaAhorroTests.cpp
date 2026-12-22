@@ -39,8 +39,8 @@ int main(int argc, char** argv) {
   // Numeros de entorno.
   Mira(Numero(nullptr, 8, 1, 64) == 8 && Numero("", 8, 1, 64) == 8 && Numero("0", 8, 1, 64) == 0 && Numero("16", 8, 1, 64) == 16 &&
        Numero("999", 8, 1, 64) == 64 && Numero("-3", 8, 1, 64) == 8 && Numero("8x", 5, 1, 64) == 5 && Numero("2", 8, 4, 64) == 4, "Numero");
-  Mira(FlujoBytes() == 0 && CopiaBytes() == 0 && TexturaBloque() == 0 && BloqueVideo(nullptr, 64 * MiB, 6451 * MiB) == 16 * MiB && BloqueVideo(nullptr, 64 * MiB, 10000 * MiB) == 64 * MiB && BloqueVideo(nullptr, 64 * MiB, 15000 * MiB) == 64 * MiB && BloqueVideo("0", 64 * MiB, 15000 * MiB) == 64 * MiB &&
-       BloqueVideo("0", 64 * MiB, 6451 * MiB) == 64 * MiB && BloqueVideo("128", 64 * MiB, 6451 * MiB) == 64 * MiB && CacheDriver() == 64 * MiB && CuboGemela() == 1800 && DestileOcioMs() == 0, "por defecto");
+  Mira(FlujoBytes() == 0 && CopiaBytes() == 0 && TexturaBloque() == 0 && BloqueVideo(nullptr, 64 * MiB, 6451 * MiB) == 64 * MiB && BloqueVideo(nullptr, 64 * MiB, 10000 * MiB) == 64 * MiB && BloqueVideo(nullptr, 64 * MiB, 15000 * MiB) == 64 * MiB && BloqueVideo("0", 64 * MiB, 15000 * MiB) == 64 * MiB &&
+       BloqueVideo("0", 64 * MiB, 6451 * MiB) == 64 * MiB && BloqueVideo("16", 64 * MiB, 6451 * MiB) == 16 * MiB && BloqueVideo("128", 64 * MiB, 6451 * MiB) == 64 * MiB && CacheDriver() == 0 && CuboGemela() == 1800 && DestileOcioMs() == 0, "por defecto");
   // (4) Sesiones: la cache crece hasta lo que el PC necesita; cuantas veces empieza de cero.
   for (int c = 0; c < 200000; ++c) {
     const uint64_t antes = 256 * MiB, base = 64 * MiB, ram = (r() % 40 + 4) << 30; const bool alm = r() % 4 != 0;

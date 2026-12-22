@@ -985,4 +985,8 @@ void SetPixelQuadOperations(bool supported) {
 	Emitter::g_pixel_quad_operations.store(supported, std::memory_order_relaxed);
 }
 
+bool PixelQuadOperations() {
+	return Emitter::g_pixel_quad_operations.load(std::memory_order_relaxed);
+}
+
 } // namespace Libs::Graphics::ShaderRecompiler::Spirv
