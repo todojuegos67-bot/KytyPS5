@@ -7,6 +7,7 @@
 #include "graphics/guest_gpu/pm4.h"
 #include "live-counters.h"
 #include "local-platform.h"
+#include "ajuste-vivo.h" // (menu-22: los KYTY_* que el menu cambia en vivo)
 #include "dyn-multiplier.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2): el multiplicador dinamico de la FG de AMD
 #include "port-live.h" // Traído de todojuegos67-bot/kytyps5 (GPL-2): el multiplicador de la FG en vivo
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
@@ -125,8 +126,17 @@ struct Sources {
 	bool     valid = false;
 };
 
-int      g_generate    = 0;     // frames to generate per rendered frame (0 = off)
-bool     g_ready       = false; // Streamline loaded and the feature available
+// (menu-22: atomicos, el menu los cambia con el juego en marcha: AjusteEntrar / AjusteParar, hilo de presentacion.)
+std::atomic<int>  g_generate {0};    // frames to generate per rendered frame (0 = off)
+std::atomic<bool> g_ready {false};   // Streamline loaded and the feature available
+// (menu-22) Lo minimo del arranque para poder encender la FG despues sin haberla lanzado (KYTY_MENU_VIVO): los plugins de
+// DLSS-G de Streamline cargados pero apagados (slSetFeatureLoaded), y la DLL de AMD cargada con sus colas creadas. Sin
+// swapchain, contextos ni imagenes: nada de VRAM ni de CPU hasta encenderla.
+std::atomic<bool> g_ffx_dueno {false}; // el swapchain del presentador es (o va a ser) el de FFX
+bool              g_dlssg_prep = false, g_fsr_prep = false;
+bool              g_dlssg_pide = false; // Streamline cargado con DLSS-G solo por si acaso (no lanzada)
+std::atomic<int>  g_dlssg_max {0};      // fotogramas generados que da la tarjeta (0: aun no preguntado)
+std::string       g_dlssg_por_que, g_fsr_por_que; // por que no se pueden encender en vivo (para el menu)
 bool     g_fsr_native  = false; // Linux KYTY_FRAMEGEN_BACKEND=fsr: FSR 3 built in (fsr-native.h), shown by the presenter
 bool     g_upscale     = false; // KYTY_UPSCALER=dlss: DLSS super resolution asked for (Streamline loaded for it)
 bool     g_upscale_ready = false; // ... and available on the device
@@ -367,6 +377,8 @@ struct Api {
 	PFun_slEvaluateFeature*      evaluate_feature    = nullptr;
 	PFun_slDLSSSetOptions*       dlss_set_options    = nullptr;
 	PFun_slDLSSGetOptimalSettings* dlss_get_optimal_settings = nullptr;
+	PFun_slSetFeatureLoaded*     set_feature_loaded  = nullptr; // (menu-22: DLSS-G encendida y apagada en vivo)
+	PFun_slFreeResources*        free_resources      = nullptr;
 };
 Api              g_api;
 sl::FrameToken*  g_token = nullptr; // present thread: the frame being presented
@@ -571,7 +583,7 @@ void TagHudless(sl::FrameToken& token, const FrameInputs& inputs, const sl::Exte
 #endif
 
 // KYTY_FRAMEGEN_BACKEND=fsr (UsesFsr): FSR 3.1 in place of Streamline.
-bool g_fsr = false; // asked for and its runtime loaded
+std::atomic<bool> g_fsr {false}; // asked for and its runtime loaded
 #ifdef KYTY_FRAMEGEN_FSR
 struct FsrState {
 	ffxFunctions api {};
@@ -683,17 +695,17 @@ bool Trasplante() {
 }
 
 int TrasplantePaceMode() { // 0 adaptive, 1 grid, 2 reflex, 3 reflexfree (nuestro port: DlssgPaceMode)
-	static const int mode = [] {
-		const char* v = std::getenv("KYTY_DLSSG_PACE");
+	static AjusteVivo::Cache<int> mode;
+	return AjusteVivo::Leer(mode, [] {
+		const char* v = AjusteVivo::Env("KYTY_DLSSG_PACE");
 		if (v != nullptr && std::strcmp(v, "adaptive") == 0) return 0;
 		if (v != nullptr && std::strcmp(v, "grid") == 0) return 1;
 		if (v != nullptr && std::strcmp(v, "reflex") == 0) return 2;
 		if (v != nullptr && std::strcmp(v, "reflexfree") == 0) return 3;
-		const char* base = std::getenv("KYTY_FRAMEGEN_BASE");
+		const char* base = AjusteVivo::Env("KYTY_FRAMEGEN_BASE");
 		if (base != nullptr && std::strcmp(base, "0") == 0) return 3;
 		return 1;
-	}();
-	return mode;
+	});
 }
 
 namespace {
@@ -703,19 +715,21 @@ struct TrasplanteRitmo {
 	int    generated = 0;
 	bool   amd       = false;
 };
-const TrasplanteRitmo& TrasplanteRitmoCalc() {
-	static const TrasplanteRitmo r = [] {
+// (menu-22) Los numeros en una cache por generacion: el menu cambia la FG y sus topes en vivo.
+double TrasplanteIntervalo() {
+	static AjusteVivo::Cache<double> cache;
+	return AjusteVivo::Leer(cache, []() -> double {
 		TrasplanteRitmo out;
 		out.amd = g_fsr;
-		if (!Trasplante() || g_generate <= 0) return out;
+		if (!Trasplante() || g_generate <= 0) return 0.0;
 		if (out.amd) {
-			const char* frames = std::getenv("KYTY_FSR3_FG_FRAMES");
+			const char* frames = AjusteVivo::Env("KYTY_FSR3_FG_FRAMES");
 			const int   value  = frames != nullptr ? std::atoi(frames) : 1;
 			out.generated      = value >= 3 ? 3 : (value >= 2 ? 2 : 1);
 		} else {
 			out.generated = g_generate;
 		}
-		const char* text = std::getenv("KYTY_VRR_CAP_FPS");
+		const char* text = AjusteVivo::Env("KYTY_VRR_CAP_FPS");
 		if (text != nullptr && *text != '\0') {
 			if (std::strcmp(text, "auto") != 0) {
 				out.cap = std::strtod(text, nullptr);
@@ -734,7 +748,7 @@ const TrasplanteRitmo& TrasplanteRitmoCalc() {
 		if (!out.amd) {
 			// DLSS-G: reflex / reflexfree -> el limite de Reflex (no el flip). Con KYTY_FLIP_FPS ya sujetando a ese ritmo,
 			// sin segundo limitador (nuestro port: "two limiters beat").
-			const char* ff       = std::getenv("KYTY_FLIP_FPS");
+			const char* ff       = AjusteVivo::Env("KYTY_FLIP_FPS");
 			const int   flip_fps = ff != nullptr ? std::atoi(ff) : 0;
 			if (TrasplantePaceMode() >= 2) out.interval = 0.0;
 			if (out.cap > 0.0 && flip_fps > 0 && flip_fps * (out.generated + 1.0) <= out.cap + 0.5 &&
@@ -749,20 +763,19 @@ const TrasplanteRitmo& TrasplanteRitmoCalc() {
 		            out.interval > 0.0 ? 1.0 / out.interval : 0.0, out.interval * 1000.0,
 		            out.amd ? (out.interval > 0.0 ? "flip del juego + antes de la presentacion de FFX" : "sin sujetar (sin tope)")
 		                    : modes[TrasplantePaceMode()],
-		            std::getenv("KYTY_FLIP_FPS") ? std::getenv("KYTY_FLIP_FPS") : "(no)",
-		            std::getenv("KYTY_FRAMEGEN_BASE") ? std::getenv("KYTY_FRAMEGEN_BASE") : "(60)",
-		            std::getenv("KYTY_PHASE_PACE") ? std::getenv("KYTY_PHASE_PACE") : "(no)",
-		            std::getenv("KYTY_DISPLAYED_WAIT") ? std::getenv("KYTY_DISPLAYED_WAIT") : "(no)");
+		            AjusteVivo::Env("KYTY_FLIP_FPS") ? AjusteVivo::Env("KYTY_FLIP_FPS") : "(no)",
+		            AjusteVivo::Env("KYTY_FRAMEGEN_BASE") ? AjusteVivo::Env("KYTY_FRAMEGEN_BASE") : "(60)",
+		            AjusteVivo::Env("KYTY_PHASE_PACE") ? AjusteVivo::Env("KYTY_PHASE_PACE") : "(no)",
+		            AjusteVivo::Env("KYTY_DISPLAYED_WAIT") ? AjusteVivo::Env("KYTY_DISPLAYED_WAIT") : "(no)");
 		std::fflush(stdout);
-		return out;
-	}();
-	return r;
+		return out.interval;
+	});
 }
 } // namespace
 
 double TrasplanteRealInterval() {
 	if (!g_ready || g_generate <= 0 || !Trasplante()) return 0.0;
-	return TrasplanteRitmoCalc().interval;
+	return TrasplanteIntervalo();
 }
 } // namespace Libs::Graphics::FrameGen
 namespace Libs::Graphics::FrameGen {
@@ -778,7 +791,7 @@ struct FsrMfg {
 } g_fsr_mfg;
 
 int FsrEnvInt(const char* name) {
-	const char* value = std::getenv(name);
+	const char* value = AjusteVivo::Env(name);
 	return value != nullptr && *value != '\0' ? std::atoi(value) : 0;
 }
 
@@ -804,38 +817,51 @@ double FsrRefreshTarget() {
 	return 0.0;
 }
 
-// Before the DLL is loaded: wanted, and its environment set.
-bool FsrMfgInit() {
-	static const bool wanted = [] {
-		const int  frames  = FsrEnvInt("KYTY_FSR3_FG_FRAMES");
-		const int  mfg     = FsrEnvInt("KYTY_FSR3_MFG");
-		const bool dynamic = FsrEnvInt("KYTY_FSR3_DYNAMIC") == 1;
-		if (frames < 2 && mfg < 3 && !dynamic) return false;
-		auto& m   = g_fsr_mfg;
-		m.on      = true;
-		m.dynamic = dynamic;
-		m.max     = std::clamp(dynamic ? (mfg > 0 ? mfg : 4) : (mfg > 0 ? mfg : frames + 1), 2, 4);
-		m.current = dynamic ? 2 : m.max;
-		char text[8];
-		std::snprintf(text, sizeof(text), "%d", m.max - 1);
+// Before the DLL is loaded, and before each swapchain of FFX (menu-22: AjusteEntrar): wanted, and its environment set (the
+// DLL reads KYTY_FSR3_FG_FRAMES when it makes its swapchain, KYTY_FSR3_FG_ACTIVE at every present, both with
+// GetEnvironmentVariableA).
+bool FsrMfgConfigurar() {
+	const int  frames  = FsrEnvInt("KYTY_FSR3_FG_FRAMES");
+	const int  mfg     = FsrEnvInt("KYTY_FSR3_MFG");
+	const bool dynamic = FsrEnvInt("KYTY_FSR3_DYNAMIC") == 1;
+	auto&      m       = g_fsr_mfg;
+	if (m.flip_fps != 0) (void)Libs::VideoOut::SetDynamicFlipFps(0);
+	m = FsrMfg {};
+	if (frames < 2 && mfg < 3 && !dynamic) {
 #ifdef _WIN32
-		SetEnvironmentVariableA("KYTY_FSR3_FG_FRAMES", text);
-		_putenv_s("KYTY_FSR3_FG_FRAMES", text);
-#else
-		setenv("KYTY_FSR3_FG_FRAMES", text, 1);
-#endif
-		if (dynamic) {
-			const int target = FsrEnvInt("KYTY_FSR3_TARGET_FPS");
-			m.target         = target > 0 ? target : FsrRefreshTarget();
-			if (m.target <= 0.0) m.target = 60.0 * m.max;
+		if (AjusteVivo::Generacion() != 1) { // (x2 despues de otro modo: como recien arrancado)
+			SetEnvironmentVariableA("KYTY_FSR3_FG_FRAMES", nullptr);
+			SetEnvironmentVariableA("KYTY_FSR3_FG_ACTIVE", nullptr);
 		}
-		FsrMfgSetActive(m.current);
-		std::printf("[fsr3-mfg] %s, hasta x%d (DLL de FidelityFX parcheada, amd_fidelityfx_vk.dll)%s\n",
-		            dynamic ? "multiplicador dinamico" : "multiplicador fijo", m.max, dynamic ? "" : "");
-		if (dynamic) std::printf("[fsr3-mfg] objetivo %.0f fps en pantalla\n", m.target);
-		std::fflush(stdout);
-		return true;
-	}();
+#endif
+		return false;
+	}
+	m.on      = true;
+	m.dynamic = dynamic;
+	m.max     = std::clamp(dynamic ? (mfg > 0 ? mfg : 4) : (mfg > 0 ? mfg : frames + 1), 2, 4);
+	m.current = dynamic ? 2 : m.max;
+	char text[8];
+	std::snprintf(text, sizeof(text), "%d", m.max - 1);
+#ifdef _WIN32
+	SetEnvironmentVariableA("KYTY_FSR3_FG_FRAMES", text);
+	if (AjusteVivo::Generacion() == 1) _putenv_s("KYTY_FSR3_FG_FRAMES", text); // (con el juego en marcha, no: otros hilos leen getenv)
+#else
+	if (AjusteVivo::Generacion() == 1) setenv("KYTY_FSR3_FG_FRAMES", text, 1);
+#endif
+	if (dynamic) {
+		const int target = FsrEnvInt("KYTY_FSR3_TARGET_FPS");
+		m.target         = target > 0 ? target : FsrRefreshTarget();
+		if (m.target <= 0.0) m.target = 60.0 * m.max;
+	}
+	FsrMfgSetActive(m.current);
+	std::printf("[fsr3-mfg] %s, hasta x%d (DLL de FidelityFX parcheada, amd_fidelityfx_vk.dll)%s\n",
+	            dynamic ? "multiplicador dinamico" : "multiplicador fijo", m.max, dynamic ? "" : "");
+	if (dynamic) std::printf("[fsr3-mfg] objetivo %.0f fps en pantalla\n", m.target);
+	std::fflush(stdout);
+	return true;
+}
+bool FsrMfgInit() {
+	static const bool wanted = FsrMfgConfigurar();
 	return wanted;
 }
 
@@ -893,9 +919,16 @@ void FsrMessage(uint32_t type, const wchar_t* message) {
 // takes the effects from amd_fidelityfx_upscaler_vk.dll and amd_fidelityfx_framegeneration_vk.dll beside it (FSR 4 on
 // the Radeon cards AMD lists for it, FSR 3.1 on the others), else FidelityFX SDK 1.1.4's amd_fidelityfx_vk.dll (FSR
 // 3.1). False: none.
-bool FsrLoadRuntime() {
-	static const bool loaded = [] {
-		auto&   s = g_fsr_state;
+// (menu-22) Dos usos con su propia tabla: el reescalado de AMD (FsrLoadRuntime: la DLL de siempre, segun como se lanzo) y la
+// frame generation (FsrLoadFgRuntime: la parcheada si esta), para poder encender la FG de AMD despues sin tocar el
+// reescalador que ya corre.
+struct FsrRuntime {
+	ffxFunctions api {};
+	bool         sdk2 = false; // FSR SDK 2's loader, not FidelityFX SDK 1.1.4's DLL
+};
+FsrRuntime g_fsr_up;
+
+bool FsrCargar(FsrRuntime& s, bool parcheada) {
 		wchar_t exe[MAX_PATH] {};
 		GetModuleFileNameW(nullptr, exe, MAX_PATH);
 		const auto      folder = std::filesystem::path(exe).parent_path();
@@ -906,7 +939,7 @@ bool FsrLoadRuntime() {
 		// (Traído de kytyps5) x3 / x4 / dynamic: only the patched FidelityFX SDK 1.1.4 DLL makes more than one frame. It
 		// is ours (tools/local/fsr3-mfg), not signed by AMD: loaded only when those modes are asked for.
 		// (Our launcher's AMD modes, KYTY_FSR3_FG=1, x2 too: the release ships that DLL in place of AMD's.)
-		if (FsrMfgInit() || FsrEnvInt("KYTY_FSR3_FG") == 1) {
+		if (parcheada) {
 			for (const wchar_t* name: {L"amd_fidelityfx_vk.dll", L"fsr3\\amd_fidelityfx_vk.dll"}) {
 				if (module == nullptr && present(name)) module = LoadLibraryW((folder / name).c_str());
 			}
@@ -956,6 +989,23 @@ bool FsrLoadRuntime() {
 		                                              : "amd_fidelityfx_vk.dll (FidelityFX SDK 1.1.4)");
 		std::fflush(stdout);
 		return true;
+}
+
+bool FsrLoadRuntime() {
+	static const bool loaded = [] {
+		const char* fg = std::getenv("KYTY_FSR3_FG");
+		return FsrCargar(g_fsr_up, FsrMfgInit() || (fg != nullptr && std::atoi(fg) == 1));
+	}();
+	return loaded;
+}
+
+bool FsrLoadFgRuntime() {
+	static const bool loaded = [] {
+		FsrRuntime runtime;
+		if (!FsrCargar(runtime, FsrMfgInit() || AjusteVivo::Vivo() || FsrEnvInt("KYTY_FSR3_FG") == 1)) return false;
+		g_fsr_state.api  = runtime.api;
+		g_fsr_state.sdk2 = runtime.sdk2;
+		return true;
 	}();
 	return loaded;
 }
@@ -965,8 +1015,9 @@ bool FsrLoadRuntime() {
 struct FsrBackend {
 	ffxCreateBackendVKDesc            current {};
 	ffxCreateBackendVKDesc_DEPRECATED old {};
+	bool                              sdk2 = false;
 
-	explicit FsrBackend(GraphicContext& graphics) {
+	explicit FsrBackend(GraphicContext& graphics, bool with_sdk2): sdk2(with_sdk2) {
 		current.header.type                    = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
 		current.deviceContext.vkDevice         = static_cast<VkDevice>(graphics.device);
 		current.deviceContext.vkPhysicalDevice = static_cast<VkPhysicalDevice>(graphics.physical_device);
@@ -976,14 +1027,14 @@ struct FsrBackend {
 		old.vkPhysicalDevice                   = current.deviceContext.vkPhysicalDevice;
 		old.vkDeviceProcAddr                   = current.deviceContext.vkDeviceProcAddr;
 	}
-	ffxApiHeader* Header() { return g_fsr_state.sdk2 ? &current.header : &old.header; }
+	ffxApiHeader* Header() { return sdk2 ? &current.header : &old.header; }
 };
 
 // The provider AMD's runtime chose for a context (its version: "4.1.2" is FSR 4, "3.1.x" FSR 3.1); "?" when unsaid.
-std::string FsrProvider(ffxContext* context) {
+std::string FsrProvider(const ffxFunctions& api, ffxContext* context) {
 	ffxQueryGetProviderVersion version {};
 	version.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
-	if (g_fsr_state.api.Query(context, &version.header) != FFX_API_RETURN_OK || version.versionName == nullptr) {
+	if (api.Query(context, &version.header) != FFX_API_RETURN_OK || version.versionName == nullptr) {
 		return "?";
 	}
 	return version.versionName;
@@ -993,12 +1044,12 @@ std::string FsrProvider(ffxContext* context) {
 // its own allocations, which the emulator sees only as the driver's share (issue #276: on an 8 GB RX 6650 XT, FSR SDK
 // 2's frame generation took about 1.1 GB more of it than SDK 1.1.4's).
 template <typename Query>
-std::string FsrMemory(ffxContext* context, uint64_t type, FfxApiEffectMemoryUsage* Query::* output) {
+std::string FsrMemory(const ffxFunctions& api, ffxContext* context, uint64_t type, FfxApiEffectMemoryUsage* Query::* output) {
 	FfxApiEffectMemoryUsage usage {};
 	Query                   query {};
 	query.header.type = type;
 	query.*output     = &usage;
-	if (*context == nullptr || g_fsr_state.api.Query(context, &query.header) != FFX_API_RETURN_OK || usage.totalUsageInBytes == 0) {
+	if (*context == nullptr || api.Query(context, &query.header) != FFX_API_RETURN_OK || usage.totalUsageInBytes == 0) {
 		return "";
 	}
 	return ", " + std::to_string((usage.totalUsageInBytes + (1u << 19u)) >> 20u) + " MiB of video memory";
@@ -1091,7 +1142,7 @@ bool FsrEnsureFrameGeneration(vk::Extent2D render) {
 	auto& s = g_fsr_state;
 	if (s.fg_context != nullptr && render.width <= s.max_render.width && render.height <= s.max_render.height) return true;
 	FsrDestroyFrameGeneration();
-	FsrBackend backend(*s.graphics);
+	FsrBackend backend(*s.graphics, s.sdk2);
 	// (FSR SDK 2 wants the API version the emulator was built against.)
 	ffxCreateContextDescFrameGenerationVersion version {};
 	version.header.type  = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION;
@@ -1116,11 +1167,11 @@ bool FsrEnsureFrameGeneration(vk::Extent2D render) {
 	}
 	LOGF("frame generation: FSR context %ux%u, render up to %ux%u\n", s.display.width, s.display.height,
 	     s.max_render.width, s.max_render.height);
-	const auto provider = FsrProvider(&s.fg_context);
+	const auto provider = FsrProvider(s.api, &s.fg_context);
 	s.fsr4.store(provider.rfind("4.", 0) == 0, std::memory_order_relaxed);
-	const auto memory    = FsrMemory(&s.fg_context, FFX_API_QUERY_DESC_TYPE_FRAMEGENERATION_GPU_MEMORY_USAGE,
+	const auto memory    = FsrMemory(s.api, &s.fg_context, FFX_API_QUERY_DESC_TYPE_FRAMEGENERATION_GPU_MEMORY_USAGE,
 	                                 &ffxQueryDescFrameGenerationGetGPUMemoryUsage::gpuMemoryUsageFrameGeneration);
-	const auto swapchain = FsrMemory(&s.swapchain_context, FFX_API_QUERY_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_GPU_MEMORY_USAGE_VK,
+	const auto swapchain = FsrMemory(s.api, &s.swapchain_context, FFX_API_QUERY_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_GPU_MEMORY_USAGE_VK,
 	                                 &ffxQueryFrameGenerationSwapChainGetGPUMemoryUsageVK::gpuMemoryUsageFrameGenerationSwapchain);
 	std::printf("Frame generation: FSR ready (%ux%u, render up to %ux%u; frame generation %s%s%s)\n", s.display.width,
 	            s.display.height, s.max_render.width, s.max_render.height, provider.c_str(), memory.c_str(),
@@ -1163,7 +1214,7 @@ struct FsrRuntimeUpscaler {
 		if (context == nullptr) return;
 		DeviceQueuesGuard queues(graphics);
 		(void)graphics.queue.waitIdle();
-		(void)g_fsr_state.api.DestroyContext(&context, nullptr);
+		(void)g_fsr_up.api.DestroyContext(&context, nullptr);
 		context = nullptr;
 	}
 
@@ -1178,7 +1229,7 @@ struct FsrRuntimeUpscaler {
 	bool Create(GraphicContext& graphics, vk::Extent2D render_size, vk::Extent2D display_size) {
 		render  = render_size;
 		display = display_size;
-		FsrBackend backend(graphics);
+		FsrBackend backend(graphics, g_fsr_up.sdk2);
 		// (FSR SDK 2 wants the API version the emulator was built against.)
 		ffxCreateContextDescUpscaleVersion version {};
 		version.header.type  = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION;
@@ -1195,15 +1246,15 @@ struct FsrRuntimeUpscaler {
 		create.fpMessage      = FsrMessage;
 		{
 			DeviceQueuesGuard queues(graphics);
-			if (const auto code = g_fsr_state.api.CreateContext(&context, &create.header, nullptr); code != FFX_API_RETURN_OK) {
+			if (const auto code = g_fsr_up.api.CreateContext(&context, &create.header, nullptr); code != FFX_API_RETURN_OK) {
 				context = nullptr;
 				return Fail("upscaling context", code);
 			}
 		}
 		reset = true;
-		std::printf("Super resolution: AMD FSR %s %ux%u -> %ux%u (AMD's runtime%s)\n", FsrProvider(&context).c_str(),
+		std::printf("Super resolution: AMD FSR %s %ux%u -> %ux%u (AMD's runtime%s)\n", FsrProvider(g_fsr_up.api, &context).c_str(),
 		            render.width, render.height, display.width, display.height,
-		            FsrMemory(&context, FFX_API_QUERY_DESC_TYPE_UPSCALE_GPU_MEMORY_USAGE,
+		            FsrMemory(g_fsr_up.api, &context, FFX_API_QUERY_DESC_TYPE_UPSCALE_GPU_MEMORY_USAGE,
 		                      &ffxQueryDescUpscaleGetGPUMemoryUsage::gpuMemoryUsageUpscaler)
 		                .c_str());
 		std::fflush(stdout);
@@ -1265,7 +1316,7 @@ struct FsrRuntimeUpscaler {
 			            dispatch.reset ? 1 : 0);
 			std::fflush(stdout);
 		}
-		if (const auto code = g_fsr_state.api.Dispatch(&context, &dispatch.header); code != FFX_API_RETURN_OK) {
+		if (const auto code = g_fsr_up.api.Dispatch(&context, &dispatch.header); code != FFX_API_RETURN_OK) {
 			return Fail("upscaling", code);
 		}
 		reset = false;
@@ -1802,6 +1853,14 @@ bool Requested() {
 	return g_generate > 0;
 }
 
+bool DlssgPreparada() {
+	return g_dlssg_pide || (g_generate > 0 && !g_fsr);
+}
+
+bool FsrPreparada() {
+	return g_fsr_prep || g_fsr;
+}
+
 std::string SupportProblem(vk::PhysicalDevice physical_device) {
 #ifdef KYTY_FRAMEGEN_STREAMLINE
 	if (g_upscale) {
@@ -1816,7 +1875,7 @@ std::string SupportProblem(vk::PhysicalDevice physical_device) {
 		std::fflush(stdout);
 	}
 #endif
-	if (g_generate == 0 || g_fsr) {
+	if (!DlssgPreparada()) {
 		return {};
 	}
 #ifdef KYTY_FRAMEGEN_STREAMLINE
@@ -1846,6 +1905,7 @@ std::string SupportProblem(vk::PhysicalDevice physical_device) {
 	} else {
 		LOGF("frame generation: %s\n", problem.c_str());
 		std::printf("Frame generation: %s\n", problem.c_str());
+		g_dlssg_por_que = problem; // (menu-22: lo dice el menu)
 	}
 	// (Where the driver's reservations go, for a refused device's log: RefusedDeviceAdvice.)
 	PROCESS_MITIGATION_ASLR_POLICY aslr {};
@@ -1919,6 +1979,28 @@ void BypassCommandHooks(vk::Device device) {
 
 #include "dlssg-preset.inc" // Traído de todojuegos67-bot/kytyps5 (GPL-2)
 
+// (menu-22) KYTY_FG_PREPARAR=0: sin la preparacion del arranque (la FG no lanzada no se puede encender en vivo; lo demas del
+// menu si). Tampoco si el arranque anterior con ella no pudo crear el dispositivo de Vulkan (NotaDispositivoRechazado).
+static bool PrepararPermitido() {
+#if defined(_WIN32) && (defined(KYTY_FRAMEGEN_STREAMLINE) || defined(KYTY_FRAMEGEN_FSR))
+	static const bool permitido = [] {
+		if (!AjusteVivo::Vivo()) return false;
+		const char* v = std::getenv("KYTY_FG_PREPARAR");
+		return v == nullptr || v[0] != '0';
+	}();
+	return permitido;
+#else
+	return false;
+#endif
+}
+#if defined(_WIN32) && defined(KYTY_FRAMEGEN_STREAMLINE)
+static std::filesystem::path MarcaRechazado() {
+	wchar_t exe[MAX_PATH] {};
+	GetModuleFileNameW(nullptr, exe, MAX_PATH);
+	return std::filesystem::path(exe).parent_path() / "fg-en-vivo-dlssg-no.txt";
+}
+#endif
+
 static void InitializeImpl() {
 	const char* value = std::getenv("KYTY_FRAMEGEN");
 	g_generate        = value != nullptr ? std::clamp(std::atoi(value), 0, 5) : 0;
@@ -1938,6 +2020,15 @@ static void InitializeImpl() {
 		std::printf("Frame generation: AMD FSR 3 (2x, built in)\n");
 		std::fflush(stdout);
 	}
+#ifdef KYTY_FRAMEGEN_FSR
+	// (menu-22) La DLL de AMD cargada aunque la FG no se haya lanzado, para encenderla despues: solo la DLL y sus colas.
+	const char* const fg_backend = std::getenv("KYTY_FRAMEGEN_BACKEND");
+	const bool        lanza_fsr  = fg_backend != nullptr && std::string_view(fg_backend) == "fsr" && g_generate > 0;
+	if (PrepararPermitido() && !g_fsr_native && !lanza_fsr) {
+		g_fsr_prep = FsrLoadFgRuntime();
+		if (!g_fsr_prep) g_fsr_por_que = "falta amd_fidelityfx_vk.dll junto al programa";
+	}
+#endif
 	if (g_generate == 0 && !g_upscale) {
 		return;
 	}
@@ -1949,7 +2040,7 @@ static void InitializeImpl() {
 		[] {
 #ifdef KYTY_FRAMEGEN_FSR
 			// AMD's runtime next to the emulator (FsrLoadRuntime); FSR makes one frame per frame.
-			if (!FsrLoadRuntime()) {
+			if (!FsrLoadFgRuntime()) {
 				std::printf("Frame generation: no AMD runtime next to the emulator (amd_fidelityfx_loader_vk.dll with its "
 				            "effect DLLs, or amd_fidelityfx_vk.dll), FSR off\n");
 				std::fflush(stdout);
@@ -1958,6 +2049,7 @@ static void InitializeImpl() {
 			}
 			g_generate = 1;
 			g_fsr      = true;
+			g_fsr_prep = AjusteVivo::Vivo();
 			std::printf("Frame generation: AMD FSR (2x)\n");
 			std::fflush(stdout);
 #else
@@ -1982,7 +2074,8 @@ static void InitializeImpl() {
 		~Off() {
 			if (!done) {
 				if (!g_fsr_native && !g_fsr) g_generate = 0;
-				g_upscale = false;
+				g_upscale    = false;
+				g_dlssg_pide = false;
 			}
 		}
 	} off;
@@ -2053,12 +2146,27 @@ static void InitializeImpl() {
 		LOGF("frame generation: sl.interposer.dll lacks an entry point\n");
 		return;
 	}
+	(void)load(g_api.set_feature_loaded, "slSetFeatureLoaded"); // (menu-22; sin ellas la FG no cambia en vivo)
+	(void)load(g_api.free_resources, "slFreeResources");
 	static const std::wstring plugin_dir = dir.wstring();
 	static const std::wstring log_dir    = (dir.parent_path() / "logs").wstring();
 	static const wchar_t*     plugin_paths[] {plugin_dir.c_str()};
 	// KYTY_FRAMEGEN_FEATURES=dlssg,reflex,pcl: the plugins to load (a diagnostic subset).
 	static std::vector<sl::Feature> features;
 	if (g_generate > 0 && !g_fsr) features = {sl::kFeatureDLSS_G, sl::kFeatureReflex, sl::kFeaturePCL};
+	// (menu-22) Lanzado sin DLSS-G en una NVIDIA (Streamline ya se carga por DLSS): sus plugins cargados tambien, apagados
+	// en cuanto hay dispositivo (OnDevice), para que el menu la encienda. (slSetFeatureLoaded solo puede encender lo que
+	// slInit cargo.) Si un arranque asi no pudo crear el dispositivo, el siguiente no lo intenta (MarcaRechazado).
+	else if (PrepararPermitido() && g_upscale) {
+		std::error_code error;
+		if (std::filesystem::exists(MarcaRechazado(), error)) {
+			g_dlssg_por_que = "el driver rechazo arrancar con DLSS-G preparada (fg-en-vivo-dlssg-no.txt); hay que reiniciar para activarla";
+			std::printf("[ajuste] DLSS-G en vivo no preparada: %s\n", g_dlssg_por_que.c_str());
+		} else {
+			features     = {sl::kFeatureDLSS_G, sl::kFeatureReflex, sl::kFeaturePCL};
+			g_dlssg_pide = true;
+		}
+	}
 	if (const char* list = std::getenv("KYTY_FRAMEGEN_FEATURES"); list != nullptr && g_generate > 0 && !g_fsr) {
 		const std::string text = list;
 		features.clear();
@@ -2093,7 +2201,7 @@ static void InitializeImpl() {
 	SetEnvironmentVariableW(L"SDL_VULKAN_LIBRARY", interposer.c_str());
 	_putenv_s("SDL_VULKAN_LIBRARY", interposer.string().c_str());
 	LOGF("frame generation: Streamline loaded from %s, %d generated frame(s), DLSS super resolution %s\n",
-	     dir.string().c_str(), g_generate, g_upscale ? "asked for" : "off");
+	     dir.string().c_str(), g_generate.load(), g_upscale ? "asked for" : "off");
 	g_streamline_state = "cargado (" + dir.string() + ")";
 	off.done = true;
 #elif defined(KYTY_FRAMEGEN_NGX)
@@ -2186,6 +2294,76 @@ void AddDeviceExtensions(vk::Instance instance, vk::PhysicalDevice physical_devi
 #endif
 }
 
+#ifdef KYTY_FRAMEGEN_STREAMLINE
+// (menu-22: lo que hacia OnDevice, tambien al encender DLSS-G desde el menu.)
+static bool DlssgFunciones() {
+	if (!FeatureFunction(sl::kFeatureDLSS_G, "slDLSSGSetOptions", g_api.dlssg_set_options) ||
+	    !FeatureFunction(sl::kFeatureDLSS_G, "slDLSSGGetState", g_api.dlssg_get_state) ||
+	    !FeatureFunction(sl::kFeatureReflex, "slReflexSetOptions", g_api.reflex_set_options) ||
+	    !FeatureFunction(sl::kFeaturePCL, "slPCLSetMarker", g_api.pcl_set_marker)) {
+		return false;
+	}
+	// (Required with DLSS-G, whatever the Reflex mode: Streamline's DLSS-G and Reflex guides.)
+	(void)FeatureFunction(sl::kFeatureReflex, "slReflexSleep", g_api.reflex_sleep);
+	return true;
+}
+
+// Los plugins de DLSS-G con sus ganchos (swapchain, presentacion) o sin ellos. Sin swapchain de por medio: el siguiente se
+// crea ya con ellos o sin ellos (guia de DLSS-G, "How to turn on/off DLSS-G").
+static bool DlssgCargar(bool carga) {
+	if (g_api.set_feature_loaded == nullptr) return carga;
+	bool ok = true;
+	for (const sl::Feature feature: {sl::kFeatureReflex, sl::kFeaturePCL, sl::kFeatureDLSS_G}) {
+		if (const auto result = g_api.set_feature_loaded(feature, carga); result != sl::Result::eOk) {
+			std::printf("[ajuste] slSetFeatureLoaded(%u, %d) fallo (%d)\n", static_cast<unsigned>(feature), carga ? 1 : 0,
+			            static_cast<int>(result));
+			ok = false;
+		}
+	}
+	std::fflush(stdout);
+	return ok;
+}
+
+// Las opciones de Reflex de la FG de NVIDIA segun los ajustes de ahora (KYTY_DLSSG_REFLEX, KYTY_VRR_CAP_FPS).
+static void DlssgReflex() {
+	sl::ReflexOptions reflex {};
+	reflex.mode = sl::ReflexMode::eLowLatency;
+	// (Traído de todojuegos67-bot/kytyps5, GPL-2.) KYTY_DLSSG_REFLEX=off|low|boost: el modo de Reflex de la FG.
+	if (const char* mode = AjusteVivo::Env("KYTY_DLSSG_REFLEX"); mode != nullptr) {
+		if (std::string(mode) == "off") reflex.mode = sl::ReflexMode::eOff;
+		if (std::string(mode) == "boost") reflex.mode = sl::ReflexMode::eLowLatencyWithBoost;
+	}
+	// KYTY_VRR_CAP_FPS=<fps mostrados>|auto (refresco * 14/15): G-SYNC, los fotogramas mostrados (reales x (1 + generados))
+	// bajo el refresco del monitor, con el limitador de Reflex en los reales. Sin la variable: sin limite (como hasta ahora).
+	if (const char* text = AjusteVivo::Env("KYTY_VRR_CAP_FPS"); text != nullptr && *text != '\0' && g_generate > 0) {
+		uint32_t cap = 0;
+		if (std::string(text) != "auto") {
+			cap = static_cast<uint32_t>(std::strtoul(text, nullptr, 10));
+		} else {
+			DEVMODEA dm {};
+			dm.dmSize = sizeof(dm);
+			if (EnumDisplaySettingsA(nullptr, ENUM_CURRENT_SETTINGS, &dm) != 0 && dm.dmDisplayFrequency > 30)
+				cap = static_cast<uint32_t>(std::floor(dm.dmDisplayFrequency * 14.0 / 15.0 + 0.01));
+		}
+		if (cap >= 30) {
+			reflex.frameLimitUs = static_cast<uint32_t>(1e6 * static_cast<double>(g_generate + 1) / cap);
+			std::printf("Frame generation: mostrados bajo %u fps (limite de Reflex %u us)\n", cap, reflex.frameLimitUs);
+		}
+	}
+	// (fg-trasplante) Nuestro port, KYTY_DLSSG_PACE=grid/adaptive: un solo limitador, el flip del juego
+	// (TrasplanteRealInterval en videoOut.cpp); Reflex sin limite de fotogramas (dos limitadores "beat").
+	if (Trasplante() && TrasplantePaceMode() < 2 && TrasplanteIntervalo() > 0.0 && reflex.frameLimitUs != 0) {
+		std::printf("[fg-trasplante] DLSS-G: limite de Reflex %u us quitado; los reales los sujeta el flip del juego\n",
+		            reflex.frameLimitUs);
+		reflex.frameLimitUs = 0;
+	}
+	std::printf("Frame generation: Reflex %s\n", reflex.mode == sl::ReflexMode::eOff ? "off" : reflex.mode == sl::ReflexMode::eLowLatencyWithBoost ? "boost" : "low");
+	if (const auto result = g_api.reflex_set_options(reflex); result != sl::Result::eOk) {
+		LOGF("frame generation: slReflexSetOptions failed (%d)\n", static_cast<int>(result));
+	}
+}
+#endif
+
 void OnDevice(vk::Instance instance, vk::PhysicalDevice physical_device, vk::Device device) {
 	(void)instance;
 	(void)device;
@@ -2222,14 +2400,14 @@ void OnDevice(vk::Instance instance, vk::PhysicalDevice physical_device, vk::Dev
 					g_generate = 0;
 				} else {
 					if (g_generate > most) {
-						std::printf("Frame generation: %d generated frame(s) asked for, the GPU makes up to %d\n", g_generate, most);
+						std::printf("Frame generation: %d generated frame(s) asked for, the GPU makes up to %d\n", g_generate.load(), most);
 						g_generate = most;
 					}
 					g_ready = true;
 					InitializeHudless();
-					LOGF("frame generation: DLSS-G ready through NGX, %d generated frame(s) per frame\n", g_generate);
+					LOGF("frame generation: DLSS-G ready through NGX, %d generated frame(s) per frame\n", g_generate.load());
 					std::printf("Frame generation: DLSS-G ready (NVIDIA NGX, %d generated frame(s) per frame, %dx)\n",
-					            g_generate, g_generate + 1);
+					            g_generate.load(), g_generate + 1);
 				}
 			}
 		} else {
@@ -2242,7 +2420,8 @@ void OnDevice(vk::Instance instance, vk::PhysicalDevice physical_device, vk::Dev
 	if (g_fsr_native) g_ready = true;
 	if (g_generate > 0 && !g_ready) g_generate = 0; // (no NGX: Requested() and the rest see it off)
 #endif
-	if (g_generate == 0 || g_fsr || g_fsr_native) {
+	const bool lanzada = g_generate > 0 && !g_fsr && !g_fsr_native;
+	if (!lanzada && !g_dlssg_pide) {
 		return;
 	}
 #ifdef KYTY_FRAMEGEN_STREAMLINE
@@ -2253,55 +2432,28 @@ void OnDevice(vk::Instance instance, vk::PhysicalDevice physical_device, vk::Dev
 	    g_api.is_feature_loaded(sl::kFeatureDLSS_G, loaded) != sl::Result::eOk || !loaded) {
 		LOGF("frame generation: DLSS-G is not supported on this device\n");
 		std::printf("Frame generation: DLSS-G is not supported on this device\n");
+		if (g_dlssg_por_que.empty()) g_dlssg_por_que = "esta tarjeta no tiene DLSS frame generation (RTX 40 o posterior)";
 		return;
 	}
-	if (!FeatureFunction(sl::kFeatureDLSS_G, "slDLSSGSetOptions", g_api.dlssg_set_options) ||
-	    !FeatureFunction(sl::kFeatureDLSS_G, "slDLSSGGetState", g_api.dlssg_get_state) ||
-	    !FeatureFunction(sl::kFeatureReflex, "slReflexSetOptions", g_api.reflex_set_options) ||
-	    !FeatureFunction(sl::kFeaturePCL, "slPCLSetMarker", g_api.pcl_set_marker)) {
+	if (!DlssgFunciones()) {
+		if (g_dlssg_por_que.empty()) g_dlssg_por_que = "a Streamline le faltan funciones de DLSS-G";
 		return;
 	}
-	// (Required with DLSS-G, whatever the Reflex mode: Streamline's DLSS-G and Reflex guides.)
-	(void)FeatureFunction(sl::kFeatureReflex, "slReflexSleep", g_api.reflex_sleep);
-	sl::ReflexOptions reflex {};
-	reflex.mode = sl::ReflexMode::eLowLatency;
-	// (Traído de todojuegos67-bot/kytyps5, GPL-2.) KYTY_DLSSG_REFLEX=off|low|boost: el modo de Reflex de la FG.
-	if (const char* mode = std::getenv("KYTY_DLSSG_REFLEX"); mode != nullptr) {
-		if (std::string(mode) == "off") reflex.mode = sl::ReflexMode::eOff;
-		if (std::string(mode) == "boost") reflex.mode = sl::ReflexMode::eLowLatencyWithBoost;
-	}
-	// KYTY_VRR_CAP_FPS=<fps mostrados>|auto (refresco * 14/15): G-SYNC, los fotogramas mostrados (reales x (1 + generados))
-	// bajo el refresco del monitor, con el limitador de Reflex en los reales. Sin la variable: sin limite (como hasta ahora).
-	if (const char* text = std::getenv("KYTY_VRR_CAP_FPS"); text != nullptr && *text != '\0' && g_generate > 0) {
-		uint32_t cap = 0;
-		if (std::string(text) != "auto") {
-			cap = static_cast<uint32_t>(std::strtoul(text, nullptr, 10));
-		} else {
-			DEVMODEA dm {};
-			dm.dmSize = sizeof(dm);
-			if (EnumDisplaySettingsA(nullptr, ENUM_CURRENT_SETTINGS, &dm) != 0 && dm.dmDisplayFrequency > 30)
-				cap = static_cast<uint32_t>(std::floor(dm.dmDisplayFrequency * 14.0 / 15.0 + 0.01));
+	g_dlssg_prep = AjusteVivo::Vivo() && g_api.set_feature_loaded != nullptr;
+	if (!lanzada) {
+		// (menu-22) Preparada, no encendida: sin ganchos en el swapchain ni en las presentaciones hasta que el menu la pida.
+		if (g_dlssg_prep) {
+			(void)DlssgCargar(false);
+			std::printf("[ajuste] DLSS-G lista para encenderse desde el menu (apagada: sin swapchain propio ni memoria)\n");
+			std::fflush(stdout);
 		}
-		if (cap >= 30) {
-			reflex.frameLimitUs = static_cast<uint32_t>(1e6 * static_cast<double>(g_generate + 1) / cap);
-			std::printf("Frame generation: mostrados bajo %u fps (limite de Reflex %u us)\n", cap, reflex.frameLimitUs);
-		}
+		return;
 	}
-	// (fg-trasplante) Nuestro port, KYTY_DLSSG_PACE=grid/adaptive: un solo limitador, el flip del juego
-	// (TrasplanteRealInterval en videoOut.cpp); Reflex sin limite de fotogramas (dos limitadores "beat").
-	if (Trasplante() && TrasplantePaceMode() < 2 && TrasplanteRitmoCalc().interval > 0.0 && reflex.frameLimitUs != 0) {
-		std::printf("[fg-trasplante] DLSS-G: limite de Reflex %u us quitado; los reales los sujeta el flip del juego\n",
-		            reflex.frameLimitUs);
-		reflex.frameLimitUs = 0;
-	}
-	std::printf("Frame generation: Reflex %s\n", reflex.mode == sl::ReflexMode::eOff ? "off" : reflex.mode == sl::ReflexMode::eLowLatencyWithBoost ? "boost" : "low");
-	if (const auto result = g_api.reflex_set_options(reflex); result != sl::Result::eOk) {
-		LOGF("frame generation: slReflexSetOptions failed (%d)\n", static_cast<int>(result));
-	}
+	DlssgReflex();
 	g_ready = true;
 	InitializeHudless();
 	LOGF("frame generation: DLSS-G ready\n");
-	std::printf("Frame generation: DLSS-G ready (%d generated frame(s) per frame)\n", g_generate);
+	std::printf("Frame generation: DLSS-G ready (%d generated frame(s) per frame)\n", g_generate.load());
 	std::fflush(stdout);
 #endif
 }
@@ -2327,7 +2479,7 @@ void BeforePresent(const FrameInputs* inputs, vk::Extent2D backbuffer, vk::Rect2
 	if (g_kick == 1) g_kick = mode_on ? 2 : 0;
 	else if (g_kick == 2) g_kick = 0, g_options_set = false;
 	const int  live_gen = PortLive::fg_generate.load(std::memory_order_relaxed);
-	const int  gen_now  = live_gen > 0 ? std::min(live_gen, g_generate) : g_generate;
+	const int  gen_now  = live_gen > 0 ? std::min(live_gen, g_generate.load(std::memory_order_relaxed)) : g_generate.load(std::memory_order_relaxed);
 	static int options_gen = 0;
 	// DLSS-G options: on while frames carry inputs; sizes are hints for its allocations.
 	if (kick_off || !g_options_set || g_options_format != format || mode_on != g_mode_on || gen_now != options_gen ||
@@ -2611,11 +2763,12 @@ void AfterPresent() {
 			t0 = t1, p0 = presents;
 		}
 	}
+	if (state.numFramesToGenerateMax != 0) g_dlssg_max.store(static_cast<int>(state.numFramesToGenerateMax), std::memory_order_relaxed);
 	// More generated frames asked for than the GPU makes (the launcher's 3x and up): as many as it makes.
 	if (state.numFramesToGenerateMax != 0 && static_cast<uint32_t>(g_generate) > state.numFramesToGenerateMax) {
-		LOGF("frame generation: %d generated frames asked for, the GPU makes up to %u\n", g_generate,
+		LOGF("frame generation: %d generated frames asked for, the GPU makes up to %u\n", g_generate.load(),
 		     state.numFramesToGenerateMax);
-		std::printf("Frame generation: %d generated frame(s) asked for, the GPU makes up to %u\n", g_generate,
+		std::printf("Frame generation: %d generated frame(s) asked for, the GPU makes up to %u\n", g_generate.load(),
 		            state.numFramesToGenerateMax);
 		g_generate    = static_cast<int>(state.numFramesToGenerateMax);
 		g_options_set = false;
@@ -3149,7 +3302,7 @@ bool UpscaleWithAmdRuntime(GraphicContext& graphics, vk::CommandBuffer command, 
 		const char* value = std::getenv("KYTY_FSR_RUNTIME");
 		return value == nullptr || value[0] != '0';
 	}();
-	return allowed && FsrLoadRuntime() && g_fsr_state.sdk2 && TheRuntimeUpscaler().Record(graphics, command, inputs);
+	return allowed && FsrLoadRuntime() && g_fsr_up.sdk2 && TheRuntimeUpscaler().Record(graphics, command, inputs);
 #else
 	(void)graphics, (void)command, (void)inputs;
 	return false;
@@ -3259,6 +3412,31 @@ bool DlssLiveRenderSize(double ratio, uint32_t* width, uint32_t* height, uint32_
 	return true;
 #else
 	(void)ratio, (void)width, (void)height, (void)output_width, (void)output_height;
+	return false;
+#endif
+}
+
+// (menu-22) Lo que guardan los reescaladores que ya no se usan (FsrNative::ReleaseIdleUpscalers: 120 fotogramas despues).
+bool ReleaseAmdRuntimeUpscaler(GraphicContext& graphics) {
+#ifdef KYTY_FRAMEGEN_FSR
+	auto&           u = TheRuntimeUpscaler();
+	std::lock_guard lock(u.mutex);
+	if (u.context == nullptr) return false;
+	u.Destroy(graphics);
+	return true;
+#else
+	(void)graphics;
+	return false;
+#endif
+}
+
+bool ReleaseDlssUpscaler() {
+#ifdef KYTY_FRAMEGEN_STREAMLINE
+	if (!g_upscale_ready || g_api.free_resources == nullptr) return false;
+	const bool ok = g_api.free_resources(sl::kFeatureDLSS, sl::ViewportHandle {1}) == sl::Result::eOk;
+	g_dlss_preset_gen.fetch_add(1, std::memory_order_release); // (al volver a DLSS, sus opciones otra vez)
+	return ok;
+#else
 	return false;
 #endif
 }
@@ -3613,7 +3791,7 @@ uint64_t VideoMemoryReserve() {
 	// images) and FSR's built in taken alike (issue #215: a 16 GB RTX 5080 with DLSS-G at 3440x1440 left the game a
 	// budget it counted as roomy, kept the texture pools and ran out); KYTY_FSR_VRAM_RESERVE_MB overrides it. The super
 	// resolution's (DLSS's model and history, or FSR 3's built in): 512 MiB more.
-	static const uint64_t generation = [] {
+	static const uint64_t generation = [] { // (menu-22: g_generate y g_fsr, los de ahora)
 		const char* value = std::getenv("KYTY_FSR_VRAM_RESERVE_MB");
 		return (value != nullptr ? std::strtoull(value, nullptr, 10) : 1536ull) << 20u;
 	}();
@@ -3756,25 +3934,30 @@ void RecordHudless(GraphicContext& graphics, vk::CommandBuffer command, const Fr
 
 void OnFsrQueues(GraphicContext& graphics) {
 #ifdef KYTY_FRAMEGEN_FSR
-	if (!g_fsr) return;
+	if (!FsrPreparada()) return;
 	if (graphics.fsr_present_queue == nullptr || graphics.fsr_compute_queue == nullptr ||
 	    graphics.fsr_acquire_queue == nullptr) {
 		LOGF("frame generation: no queues for FSR's swapchain\n");
 		std::printf("Frame generation: the GPU lacks the queues FSR's swapchain needs, FSR off\n");
 		std::fflush(stdout);
-		g_fsr      = false;
-		g_generate = 0;
+		if (g_fsr) g_generate = 0;
+		g_fsr         = false;
+		g_fsr_prep    = false;
+		g_fsr_por_que = "la tarjeta no tiene las colas que necesita la frame generation de AMD";
 		return;
 	}
 	g_fsr_state.graphics = &graphics;
-	g_ready              = true;
+	if (g_fsr) {
+		g_ffx_dueno = true;
+		g_ready     = true;
+	}
 #else
 	(void)graphics;
 #endif
 }
 
 bool OwnsSwapchain() {
-	return g_fsr && g_ready;
+	return g_ffx_dueno.load(std::memory_order_relaxed);
 }
 
 #ifdef KYTY_FRAMEGEN_FSR
@@ -3875,10 +4058,10 @@ vk::Result CreateSwapchain(GraphicContext& graphics, const vk::SwapchainCreateIn
 	}
 	*swapchain  = handle;
 	LOGF("frame generation: FSR swapchain %ux%u (%s)\n", s.display.width, s.display.height,
-	     FsrProvider(&s.swapchain_context).c_str());
+	     FsrProvider(s.api, &s.swapchain_context).c_str());
 	// (FSR SDK 2's swapchain does not say its version.)
-	if (static bool reported = false; !std::exchange(reported, true) && FsrProvider(&s.swapchain_context) != "?") {
-		std::printf("Frame generation: FSR swapchain %s\n", FsrProvider(&s.swapchain_context).c_str());
+	if (static bool reported = false; !std::exchange(reported, true) && FsrProvider(s.api, &s.swapchain_context) != "?") {
+		std::printf("Frame generation: FSR swapchain %s\n", FsrProvider(s.api, &s.swapchain_context).c_str());
 		std::fflush(stdout);
 	}
 	return vk::Result::eSuccess;
@@ -4330,6 +4513,215 @@ void WindowChanging(bool changing) {
 #else
 	(void)changing;
 #endif
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// (menu-22) La FG en vivo: las operaciones de FgVivo::Cambiador (fg-vivo.h) sobre estos motores. Hilo de presentacion.
+// ---------------------------------------------------------------------------------------------------------------------
+void NotaDispositivoRechazado() {
+#if defined(_WIN32) && defined(KYTY_FRAMEGEN_STREAMLINE)
+	if (!g_dlssg_pide) return;
+	if (std::FILE* file = _wfopen(MarcaRechazado().c_str(), L"w"); file != nullptr) {
+		std::fprintf(file, "El driver no creo el dispositivo de Vulkan con DLSS-G preparada para encenderla desde el menu.\n"
+		                   "Mientras este archivo exista, DLSS frame generation solo se activa desde el lanzador. Borralo para probar otra vez.\n");
+		std::fclose(file);
+	}
+#endif
+}
+
+bool PreparadaSinLanzar() {
+	return g_dlssg_pide && g_generate == 0;
+}
+
+bool VivaDisponible(FgVivo::Motor motor, std::string* por_que) {
+	if (motor == FgVivo::Motor::Ninguno) return true;
+	const bool ok = motor == FgVivo::Motor::Ffx ? g_fsr_prep : g_dlssg_prep;
+	if (!ok && por_que != nullptr) {
+		*por_que = motor == FgVivo::Motor::Ffx ? g_fsr_por_que : g_dlssg_por_que;
+		if (por_que->empty())
+			*por_que = !AjusteVivo::Vivo() ? "KYTY_MENU_VIVO=0"
+			           : motor == FgVivo::Motor::Dlssg ? "Streamline / DLSS no se cargo al arrancar" : "no se preparo al arrancar";
+	}
+	return ok;
+}
+
+int DlssgMaximo() {
+	return g_dlssg_max.load(std::memory_order_relaxed);
+}
+
+FgVivo::Modo ModoFg() {
+	FgVivo::Modo modo;
+	if (g_generate <= 0 && !g_fsr) return modo;
+	modo.motor     = g_fsr ? FgVivo::Motor::Ffx : FgVivo::Motor::Dlssg;
+	modo.generados = g_generate;
+#ifdef KYTY_FRAMEGEN_FSR
+	if (g_fsr) {
+		modo.generados = g_fsr_mfg.on ? g_fsr_mfg.max - 1 : 1;
+		modo.dinamico  = g_fsr_mfg.dynamic;
+	}
+#endif
+	return modo;
+}
+
+FgVivo::Modo ModoFgPedido() {
+	FgVivo::Modo modo;
+	const auto   numero = [](const char* clave) {
+		const char* v = AjusteVivo::Env(clave);
+		return v != nullptr && *v != '\0' ? std::atoi(v) : 0;
+	};
+	const int generados = std::clamp(numero("KYTY_FRAMEGEN"), 0, 5);
+	if (generados == 0) return modo;
+	const char* backend = AjusteVivo::Env("KYTY_FRAMEGEN_BACKEND");
+	if (backend != nullptr && std::string_view(backend) == "fsr") {
+		modo.motor         = FgVivo::Motor::Ffx;
+		modo.dinamico      = numero("KYTY_FSR3_DYNAMIC") == 1;
+		const int mfg      = numero("KYTY_FSR3_MFG");
+		const int frames   = numero("KYTY_FSR3_FG_FRAMES");
+		modo.generados     = modo.dinamico ? std::clamp(mfg > 0 ? mfg : 4, 2, 4) - 1
+		                     : mfg >= 3    ? std::clamp(mfg, 2, 4) - 1
+		                                   : std::clamp(frames, 1, 3);
+	} else {
+		modo.motor     = FgVivo::Motor::Dlssg;
+		const int most = DlssgMaximo();
+		modo.generados = most > 0 ? std::min(generados, most) : generados;
+	}
+	return modo;
+}
+
+void AjusteParar(GraphicContext& graphics) {
+	// Desde aqui el hilo de render no recoge entradas ni el de flips cuenta con la FG (Enabled).
+	g_ready = false;
+	g_inputs_missing.store(0, std::memory_order_relaxed);
+	PortLive::fg_generate.store(0, std::memory_order_relaxed);
+#ifdef KYTY_FRAMEGEN_STREAMLINE
+	if (g_generate > 0 && !g_fsr && g_api.dlssg_set_options != nullptr) {
+		// eOff sin eRetainResourcesWhenOff: DLSS-G suelta su memoria; antes, la GPU acaba lo suyo.
+		DeviceQueuesGuard queues(graphics);
+		(void)graphics.queue.waitIdle();
+		if (graphics.present_queue != nullptr) (void)graphics.present_queue.waitIdle();
+		sl::DLSSGOptions options {};
+		options.mode                = sl::DLSSGMode::eOff;
+		options.numFramesToGenerate = static_cast<uint32_t>(std::max(g_generate.load(), 1));
+		if (const auto result = g_api.dlssg_set_options(sl::ViewportHandle {0}, options); result != sl::Result::eOk)
+			std::printf("[ajuste] slDLSSGSetOptions (apagar) fallo (%d)\n", static_cast<int>(result));
+		if (g_api.free_resources != nullptr) {
+			if (const auto result = g_api.free_resources(sl::kFeatureDLSS_G, sl::ViewportHandle {0}); result != sl::Result::eOk)
+				std::printf("[ajuste] slFreeResources(DLSS-G) %d\n", static_cast<int>(result));
+		}
+		if (g_api.reflex_set_options != nullptr) { // (sin limite ni espera de Reflex para el que venga)
+			sl::ReflexOptions reflex {};
+			reflex.mode = sl::ReflexMode::eOff;
+			(void)g_api.reflex_set_options(reflex);
+		}
+	}
+	g_mode_on     = false;
+	g_options_set = false;
+	g_run_with = g_run_without = 0;
+	g_kick = 0, g_single_reads = 0;
+	g_token = nullptr;
+	g_presented_frames.store(1, std::memory_order_relaxed);
+#else
+	(void)graphics;
+#endif
+}
+
+void AjusteSoltar(FgVivo::Motor motor) {
+	g_ready = false;
+#ifdef KYTY_FRAMEGEN_STREAMLINE
+	if (motor == FgVivo::Motor::Dlssg) (void)DlssgCargar(false);
+#endif
+#ifdef KYTY_FRAMEGEN_FSR
+	if (motor == FgVivo::Motor::Ffx) {
+		// (Su swapchain, el contexto de la FG y las imagenes sin HUD ya se fueron en DestroySwapchain.)
+		auto& m = g_fsr_mfg;
+		if (m.flip_fps != 0) (void)Libs::VideoOut::SetDynamicFlipFps(0);
+		m = FsrMfg {};
+		g_fg_poll_on.store(false, std::memory_order_relaxed);
+		SetEnvironmentVariableA("KYTY_FSR3_FG_FRAMES", nullptr);
+		SetEnvironmentVariableA("KYTY_FSR3_FG_ACTIVE", nullptr);
+		SetEnvironmentVariableA("KYTY_FSR3_PACING_FLOOR_US", nullptr);
+	}
+#endif
+	(void)motor;
+	g_generate  = 0;
+	g_fsr       = false;
+	g_ffx_dueno = false;
+}
+
+bool AjustePreparar(const FgVivo::Modo& modo) {
+	if (modo.motor == FgVivo::Motor::Ninguno) return true;
+	if (!VivaDisponible(modo.motor, nullptr)) return false;
+#ifdef KYTY_FRAMEGEN_FSR
+	if (modo.motor == FgVivo::Motor::Ffx) {
+		(void)FsrMfgConfigurar();
+		// (Al volver a lo anterior tras un fallo el entorno es el del modo que fallo: mandan los datos del modo.)
+		auto& m   = g_fsr_mfg;
+		m.on      = modo.dinamico || modo.generados > 1;
+		m.dynamic = modo.dinamico;
+		m.max     = std::clamp(modo.generados + 1, 2, 4);
+		m.current = modo.dinamico ? 2 : m.max;
+		if (m.dynamic && m.target <= 0.0) m.target = std::max(FsrRefreshTarget(), 60.0);
+		SetEnvironmentVariableA("KYTY_FSR3_FG_FRAMES", m.on ? std::to_string(m.max - 1).c_str() : nullptr);
+		if (m.on) FsrMfgSetActive(m.current);
+		else SetEnvironmentVariableA("KYTY_FSR3_FG_ACTIVE", nullptr);
+		auto& s      = g_fsr_state;
+		s.mode_on    = false;
+		s.reset      = true;
+		s.run_with   = 0;
+		s.run_without = 0;
+		s.last_frame = {};
+		g_generate   = 1;
+		g_fsr        = true;
+		g_ffx_dueno  = true;
+		return true;
+	}
+#endif
+#ifdef KYTY_FRAMEGEN_STREAMLINE
+	if (modo.motor == FgVivo::Motor::Dlssg) {
+		if (!DlssgCargar(true) || !DlssgFunciones()) {
+			(void)DlssgCargar(false);
+			return false;
+		}
+		g_generate = modo.generados;
+		DlssgReflex();
+		InitializeHudless();
+		return true;
+	}
+#endif
+	return false;
+}
+
+void AjusteLista() {
+	if (g_generate > 0) g_ready = true;
+}
+
+bool AjusteMultiplicador(const FgVivo::Modo& modo) {
+#ifdef KYTY_FRAMEGEN_STREAMLINE
+	if (g_fsr || g_generate <= 0) return false;
+	g_generate    = modo.generados;
+	g_options_set = false;
+	g_run_with    = std::max(g_run_with, 1u); // (sin historia nueva: solo cambia cuantos genera)
+	PortLive::fg_generate.store(0, std::memory_order_relaxed);
+	DlssgReflex();
+	return true;
+#else
+	(void)modo;
+	return false;
+#endif
+}
+
+void SoltarEntradas(GraphicContext& graphics, FrameInputs& inputs) {
+	if (inputs.depth.image == nullptr && inputs.motion.image == nullptr && inputs.ui.image == nullptr) return;
+	for (auto* view: {&inputs.depth_view, &inputs.motion_view, &inputs.ui_view}) {
+		if (*view != nullptr) graphics.device.destroyImageView(*view, nullptr);
+		*view = nullptr;
+	}
+	for (auto* image: {&inputs.depth, &inputs.motion, &inputs.ui}) {
+		if (image->image != nullptr) graphics.DeleteImage(*image);
+	}
+	inputs.ui_valid = false;
+	inputs.valid    = false;
+	inputs.cut      = false;
 }
 
 bool SkipsFrame(const FrameInputs* inputs) {

@@ -1750,6 +1750,27 @@ bool WindowRequestSize(uint32_t width, uint32_t height) {
 	return true;
 }
 
+// (menu-22) Pantalla completa (siempre a la resolucion del escritorio de Windows, que nunca se cambia desde aqui) o ventana.
+// Si se arranco en un modo DSR / VSR del monitor, vuelve al del escritorio.
+bool WindowRequestFullscreen(bool on) {
+	if (g_window == nullptr || g_window->window == nullptr) return false;
+	const auto now    = static_cast<uint32_t>(SDL_GetWindowFlags(g_window->window)) & static_cast<uint32_t>(SDL_WINDOW_FULLSCREEN_DESKTOP);
+	const auto wanted = on ? static_cast<uint32_t>(SDL_WINDOW_FULLSCREEN_DESKTOP) : 0u;
+	if (now == wanted) return true;
+	g_window->PostToMainThread([wanted] {
+		if (g_window == nullptr || g_window->window == nullptr) return;
+		FrameGen::WindowChanging(true);
+		if (SDL_SetWindowFullscreen(g_window->window, wanted) != 0) {
+			std::printf("[ajuste] pantalla completa: %s\n", SDL_GetError());
+			std::fflush(stdout);
+		} else if (g_window->presenter != nullptr) {
+			g_window->presenter->RequestSwapchainRecreate();
+		}
+		FrameGen::WindowChanging(false);
+	});
+	return true;
+}
+
 void WindowShutdown() {
 	if (g_window != nullptr) {
 		Controller::EmergencyShutdown();

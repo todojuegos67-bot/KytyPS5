@@ -20,6 +20,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/renderDoc.h"
+#include "local/ajuste-vivo.h" // (menu-22: los KYTY_* que el menu cambia en vivo)
 #include "local/anti-lag.h"
 #include "local/local-platform.h"
 #include "kernel/memory.h"
@@ -534,9 +535,10 @@ static int FlipRateFloor() {
 // (Presenter::IsSceneFrame: movies, menus, loading screens), the console's 60 Hz. The game's Bink movies advance a
 // frame per flip (the intro played in 54 s instead of 113 at 120 Hz, ahead of its music); menus gain nothing.
 static int SceneFreeFloor() {
-	static const int floor =
-	    std::max(0, static_cast<int>(std::lround(static_cast<double>(Config::GetVblankFrequency()) / 60.0)) - 1);
-	return floor;
+	static AjusteVivo::Cache<int> floor;
+	return AjusteVivo::Leer(floor, []() -> int {
+		return std::max(0, static_cast<int>(std::lround(static_cast<double>(Config::GetVblankFrequency()) / 60.0)) - 1);
+	});
 }
 
 // Frame generation above 60 Hz: the game's frames too keep 60 (KYTY_FRAMEGEN_BASE=<Hz>: another rate, 0: none). DLSS-G
@@ -544,33 +546,33 @@ static int SceneFreeFloor() {
 // 120 fps flipped after one vblank or two by turns (8.3 or 16.7 ms, 3-25 ms with late vblanks; at 60 Hz 16.7 +- 0.3 ms),
 // and its frames stuttered (issue #29).
 static int FrameGenFloor() {
-	static const int floor = [] {
-		const char* value = std::getenv("KYTY_FRAMEGEN_BASE");
+	static AjusteVivo::Cache<int> floor;
+	return AjusteVivo::Leer(floor, []() -> int {
+		const char* value = AjusteVivo::Env("KYTY_FRAMEGEN_BASE");
 		const int   base  = value != nullptr ? std::max(0, std::atoi(value)) : 60;
 		if (base == 0) return 0;
 		return std::max(0, static_cast<int>(std::lround(static_cast<double>(Config::GetVblankFrequency()) / base)) - 1);
-	}();
-	return floor;
+	});
 }
 
 // (modo-60) KYTY_MODO60=1 (the launcher's "60 FPS clasico", frame_generation=clasico-60: 60 Hz vblanks, VSync, no frame
 // generation): the game's 3D frames in the world count as held to one vblank (16.67 ms) for the pad-late read and
 // KYTY_DISPLAYED_WAIT, as the fixed 30x2 / 40x2 / 45x2 modes are, and the [modo-60] line every 10 s. Unset: nothing changes.
 static bool Modo60() {
-	static const bool on = [] {
-		const char* v = std::getenv("KYTY_MODO60");
+	static AjusteVivo::Cache<bool> on;
+	return AjusteVivo::Leer(on, []() -> bool {
+		const char* v = AjusteVivo::Env("KYTY_MODO60");
 		const bool  r = v != nullptr && v[0] == '1';
 		if (r) {
 			std::printf("[modo-60] 60 FPS clasico: vblanks de %u Hz atados al refresco del monitor (o G-Sync), un flip del juego "
 			            "por vblank como mucho, bufer en pantalla como en la consola (KYTY_DISPLAYED_WAIT=%s), mando por numero de "
 			            "fotograma (KYTY_PAD_LATE_MS=%s), sin frame generation\n",
-			            Config::GetVblankFrequency(), std::getenv("KYTY_DISPLAYED_WAIT") ? std::getenv("KYTY_DISPLAYED_WAIT") : "(no)",
-			            std::getenv("KYTY_PAD_LATE_MS") ? std::getenv("KYTY_PAD_LATE_MS") : "(no)");
+			            Config::GetVblankFrequency(), AjusteVivo::Env("KYTY_DISPLAYED_WAIT") ? AjusteVivo::Env("KYTY_DISPLAYED_WAIT") : "(no)",
+			            AjusteVivo::Env("KYTY_PAD_LATE_MS") ? AjusteVivo::Env("KYTY_PAD_LATE_MS") : "(no)");
 			std::fflush(stdout);
 		}
 		return r;
-	}();
-	return on;
+	});
 }
 // (modo-60) How the vblanks keep time, for the [modo-60] line: the display's refreshes per vblank (VSync lock), 0: the
 // timer's own clock. Written by the vblank thread when it changes.
@@ -580,8 +582,9 @@ static std::atomic<uint32_t> g_vsync_per_tick {0};
 // frame generation modes: 30, 40 or 45 real fps on its 360 / 840 / 900 Hz vblanks): the game's 3D frames flip at most
 // that often, on whole vblanks, so the real frames reach frame generation at an even rate and none is dropped.
 static int FlipFpsFloor() {
-	static const int floor = [] {
-		const char* value = std::getenv("KYTY_FLIP_FPS");
+	static AjusteVivo::Cache<int> floor;
+	return AjusteVivo::Leer(floor, []() -> int {
+		const char* value = AjusteVivo::Env("KYTY_FLIP_FPS");
 		const int   fps   = value != nullptr ? std::atoi(value) : 0;
 		if (fps <= 0) return 0;
 		const double hz      = static_cast<double>(std::max(Config::GetVblankFrequency(), 1u));
@@ -590,8 +593,7 @@ static int FlipFpsFloor() {
 		            hz / periods);
 		std::fflush(stdout);
 		return periods - 1;
-	}();
-	return floor;
+	});
 }
 
 // (Traído de kytyps5) The dynamic frame generation's real-frame floor (vblank periods minus one; 0: none).
@@ -838,16 +840,16 @@ static bool MovieCapHeld() noexcept {
 // KYTY_FLIP_WHEN_READY=1 (the launcher's G-SYNC without frame generation): a guest flip is presented as soon as its GPU
 // work is done, not at the next virtual vblank. In this fork that is its own KYTY_VRR (VrrFlips): the same switch.
 bool FlipWhenReady() noexcept {
-	static const bool on = [] {
-		const char* value = std::getenv("KYTY_FLIP_WHEN_READY");
+	static AjusteVivo::Cache<bool> on;
+	return AjusteVivo::Leer(on, []() -> bool {
+		const char* value = AjusteVivo::Env("KYTY_FLIP_WHEN_READY");
 		const bool  r     = value != nullptr && value[0] == '1';
 		if (r) {
 			std::printf("Flips: presented when ready (KYTY_FLIP_WHEN_READY=1, as KYTY_VRR=1), not on vblank ticks\n");
 			std::fflush(stdout);
 		}
 		return r;
-	}();
-	return on;
+	});
 }
 
 // KYTY_VRR=1 (a display with a variable refresh rate: G-SYNC, FreeSync; issue #221): a frame flips when it is done (the
@@ -858,8 +860,9 @@ bool FlipWhenReady() noexcept {
 // fps: a flip interval differed from the one before by 8.3 ms on the vblanks, by 0.9 ms with these; the same fps, and
 // at the cap the same 16.67 ms.) A display of a fixed rate shows each frame at its next refresh, as before.
 static bool VrrFlips() {
-	static const bool on = [] {
-		const char* value = std::getenv("KYTY_VRR");
+	static AjusteVivo::Cache<bool> on;
+	return AjusteVivo::Leer(on, []() -> bool {
+		const char* value = AjusteVivo::Env("KYTY_VRR");
 		const bool  set   = (value != nullptr && std::atoi(value) != 0) || FlipWhenReady(); // (KYTY_FLIP_WHEN_READY: lo mismo)
 		if (set) {
 			std::printf("VRR flips: on (KYTY_VRR=1): each frame flips when it is done, at most %u a second\n",
@@ -867,8 +870,7 @@ static bool VrrFlips() {
 			std::fflush(stdout);
 		}
 		return set;
-	}();
-	return on;
+	});
 }
 
 // (modo-60) 60 FPS clasico on a display whose refreshes the vblanks cannot keep to (a variable refresh rate: G-Sync /
@@ -1266,7 +1268,26 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 	};
 	uint32_t modo60_no_lock = 0; // (modo-60) checks in a row without a lock to the display
 	bool     pace_raised    = false; // (suavidad) this thread above the game's (KYTY_PRESENT_PACE on the VRR path)
+	uint64_t ajuste_visto   = 0;     // (menu-22)
 	while (!token.stop_requested()) {
+		if (AjusteVivo::Cambio(ajuste_visto)) {
+			// (menu-22) El menu cambio los fps, el VSync o la frame generation: el ritmo se mira de nuevo como al arrancar. Lo
+			// que el modo anterior dejo puesto (atado al monitor, el camino VRR de 60 FPS clasico, la prioridad) se quita.
+			display_refused  = false;
+			display_per_tick = 0;
+			display_check    = 0;
+			display_seen     = 0;
+			display_ticks    = 0;
+			modo60_no_lock   = 0;
+			total_wait       = 0;
+			g_vsync_per_tick.store(0, std::memory_order_relaxed);
+			g_modo60_vrr.store(false, std::memory_order_relaxed);
+			LocalPlatform::StopDisplayVblanks();
+			if (std::exchange(pace_raised, false)) LocalPlatform::MakeNormalThread();
+			std::printf("[ajuste] vblanks: %u Hz, flips del juego: %s\n", Config::GetVblankFrequency(),
+			            Modo60() ? "60 FPS clasico" : FlipFpsFloor() > 0 ? "fijos" : "sin tope propio");
+			std::fflush(stdout);
+		}
 		const auto refresh = std::max(Config::GetVblankFrequency(), 1u);
 		const auto period  = std::max(frequency / refresh, uint64_t {1});
 
@@ -1515,11 +1536,11 @@ void FlipQueue::Cancel(VideoOutConfig& cfg) {
 // present at 60 Hz); held to one, input shows a frame sooner, but a frame late for its vblank is no longer covered by
 // a queued one. (At most 50 ms: a paused or closing port does not hold the GPU thread.)
 static bool LowLatency() {
-	static const bool on = [] {
-		const char* value = std::getenv("KYTY_LOW_LATENCY");
+	static AjusteVivo::Cache<bool> on;
+	return AjusteVivo::Leer(on, []() -> bool {
+		const char* value = AjusteVivo::Env("KYTY_LOW_LATENCY");
 		return value != nullptr && std::atoi(value) != 0;
-	}();
-	return on;
+	});
 }
 
 void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
@@ -1693,8 +1714,9 @@ void FlipQueue::WaitForSubmitSlot() {
 // (KYTY_PAD_LATE_MS) se colocaba contra otro hueco y la cadencia de los reales salía 25 / 44 ms. Nunca espera un flip que
 // no está en cola (sin bloqueo mutuo), como mucho 200 ms. Fuera de esos modos no hace nada (la variable no está).
 static int DisplayedWaitMode() {
-	static const int mode = [] {
-		const char* v = std::getenv("KYTY_DISPLAYED_WAIT");
+	static AjusteVivo::Cache<int> mode;
+	return AjusteVivo::Leer(mode, []() -> int {
+		const char* v = AjusteVivo::Env("KYTY_DISPLAYED_WAIT");
 		const int   m = v != nullptr ? std::clamp(std::atoi(v), 0, 2) : 0;
 		if (m != 0) {
 			std::printf("[modo-fijo] KYTY_DISPLAYED_WAIT=%d: el bufer del juego queda libre cuando otro flip lo sustituye en "
@@ -1703,8 +1725,7 @@ static int DisplayedWaitMode() {
 			std::fflush(stdout);
 		}
 		return m;
-	}();
-	return mode;
+	});
 }
 
 namespace {
@@ -1851,11 +1872,11 @@ uint64_t FlipQueue::ReadyDue() {
 }
 
 static bool FlipTimesWanted() {
-	static const bool on = [] {
-		const char* value = std::getenv("KYTY_FLIP_TIMES");
+	static AjusteVivo::Cache<bool> on;
+	return AjusteVivo::Leer(on, []() -> bool {
+		const char* value = AjusteVivo::Env("KYTY_FLIP_TIMES");
 		return VrrFlips() || (value != nullptr && std::atoi(value) != 0);
-	}();
-	return on;
+	});
 }
 
 void FlipQueue::NoteFlip(uint64_t now, uint64_t done, bool between_vblanks) {
@@ -2154,8 +2175,9 @@ void NoteModo60Present(uint64_t before_qpc) noexcept {
 // varied. Held to anchor + D (D: the 97th percentile of the recent waits + 0.15 ms, 0.3-4 ms, moving at most +0.25 / -0.02
 // ms a frame), each present leaves a fixed time after its grid point; one later than D goes at once (counted "tarde").
 static bool PresentPaceOn() {
-	static const bool on = [] {
-		const char* v = std::getenv("KYTY_PRESENT_PACE");
+	static AjusteVivo::Cache<bool> on;
+	return AjusteVivo::Leer(on, []() -> bool {
+		const char* v = AjusteVivo::Env("KYTY_PRESENT_PACE");
 		const bool  r = v != nullptr && v[0] != '\0' ? v[0] != '0' : Modo60();
 		if (r) {
 			std::printf("[suavidad] KYTY_PRESENT_PACE=1: con el camino VRR y sin frame generation, cada present sale a una distancia "
@@ -2164,8 +2186,7 @@ static bool PresentPaceOn() {
 			std::fflush(stdout);
 		}
 		return r;
-	}();
-	return on;
+	});
 }
 bool PresentPaceWanted() noexcept {
 	return PresentPaceOn();
@@ -2207,9 +2228,20 @@ uint64_t PresentPaceTakeAnchor() noexcept {
 	return std::exchange(g_pace_anchor, 0);
 }
 
+// (menu-22) El hilo del presentador, tras un cambio de ajustes: sin KYTY_PRESENT_PACE, a su prioridad de siempre.
+void PresentPaceSoltar() noexcept {
+	if (!PresentPaceOn() && std::exchange(g_pacer.raised, false)) LocalPlatform::MakeNormalThread();
+}
+
 void PresentPaceHold(uint64_t anchor) noexcept {
 	if (anchor == 0 || !PresentPaceActive()) return;
 	auto& p = g_pacer;
+	static uint64_t ajuste_visto = 0; // (menu-22: las esperas medidas con los ajustes de antes no valen)
+	if (AjusteVivo::Cambio(ajuste_visto)) {
+		const bool raised = p.raised;
+		p                 = {};
+		p.raised          = raised;
+	}
 	if (!p.raised) {
 		p.raised = true;
 		LocalPlatform::MakeCriticalThread();

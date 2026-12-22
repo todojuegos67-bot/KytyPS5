@@ -6,6 +6,7 @@
 #include "loader/guestCode.h"
 #include "loader/runtimeLinker.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -20,6 +21,7 @@ bool                    g_active    = false;
 bool                    g_upscaled  = false; // with the PS5 Pro path (DemonsSoulsSuperResolution::HdOutput)
 bool                    g_layout_4k = false; // InterfaceAtOutput
 uint32_t                g_wide      = 0;     // WideOutputWidth
+uint64_t                g_screen_imm = 0;    // (menu-22) the interface's screen size as an imm64 (two floats): ScreenSizeSite
 std::array<uint64_t, 3> g_modes {};          // the three choices' immediates: video out, renderer, interface
 
 // A nop of `length` bytes (1-5) in place of a cmovne or a load.
@@ -31,11 +33,24 @@ void Nop(uint64_t address, uint32_t length) {
 
 } // namespace
 
+// (menu-22) The output's height the game runs at now (DemonsSoulsRenderSize::LiveSize), 0: the one it started with.
+static uint32_t LiveOutputHeight() {
+	return g_screen_imm != 0 ? static_cast<uint32_t>(DemonsSoulsRenderSize::g_output_live.load(std::memory_order_relaxed)) : 0u;
+}
+
+uint64_t ScreenSizeSite() {
+	return g_screen_imm;
+}
+
 uint32_t CustomOutputHeight() {
 	static const uint32_t height = [] {
 		const char* value = std::getenv("KYTY_OUTPUT_HEIGHT");
 		if (value == nullptr || *value == 0) return 0u;
 		const auto parsed = static_cast<uint32_t>(std::strtoul(value, nullptr, 10));
+		// (menu-22) The size changed from the menu while playing: the same path at every height, 2160 too (its places are the
+		// ones a change writes: DemonsSoulsRenderSize::LiveSize), and never under the interface's 1080.
+		if (DemonsSoulsRenderSize::LiveSizeWanted() && parsed != 0)
+			return std::clamp(parsed, HdHeight, DemonsSoulsRenderSize::OutputHeight);
 		if (parsed == DemonsSoulsRenderSize::OutputHeight) return 0u;
 		if (parsed < HdHeight || parsed > DemonsSoulsRenderSize::OutputHeight) {
 			std::printf("Demon's Souls output: KYTY_OUTPUT_HEIGHT=%s is not 1080-2160; not used\n", value);
@@ -47,19 +62,22 @@ uint32_t CustomOutputHeight() {
 }
 
 uint32_t UpscaledHeight() {
+	if (const uint32_t live = LiveOutputHeight(); live != 0) return live;
 	return CustomOutputHeight() != 0 ? CustomOutputHeight() : HdHeight;
 }
 
 uint32_t UpscaledWidth() {
+	if (const uint32_t live = LiveOutputHeight(); live != 0)
+		return static_cast<uint32_t>(DemonsSoulsRenderSize::g_output_live.load(std::memory_order_relaxed) >> 32u);
 	return CustomOutputHeight() != 0 ? DemonsSoulsRenderSize::RenderSizeFor(CustomOutputHeight()).width : HdWidth;
 }
 
 bool InterfaceScaled() {
-	return g_active && g_upscaled && CustomOutputHeight() > HdHeight && !g_layout_4k;
+	return g_active && g_upscaled && CustomOutputHeight() > HdHeight && !g_layout_4k && g_screen_imm == 0;
 }
 
 bool InterfaceAtOutput() {
-	return g_active && g_upscaled && g_layout_4k;
+	return g_active && g_upscaled && (g_layout_4k || g_screen_imm != 0);
 }
 
 uint32_t WideOutputWidth() {
@@ -137,7 +155,8 @@ void Install(Program* program) {
 	// output's size, below. With a wider KYTY_RENDER_ASPECT the wide output at that height (WideOutputWidth), the display
 	// buffers as wide: the game copies its output into them for the frames without the 3D (issue #198).
 	const char* layout = std::getenv("KYTY_OUTPUT_LAYOUT");
-	const auto  screen = upscaled && CustomOutputHeight() > HdHeight && (layout == nullptr || std::strcmp(layout, "hd") != 0)
+	const bool  live   = upscaled && DemonsSoulsRenderSize::LiveSizeWanted(); // (menu-22: at 1080 too, for a later change)
+	const auto  screen = upscaled && (live || CustomOutputHeight() > HdHeight) && (layout == nullptr || std::strcmp(layout, "hd") != 0)
 	                         ? GuestCode::FindUnique(*program, GuestCode::Pattern(ScreenSize))
 	                         : std::nullopt;
 	if (screen) {
@@ -150,6 +169,9 @@ void Install(Program* program) {
 		std::printf("Demon's Souls HD output: the interface's screen size not found; its HD layout scaled instead\n");
 	}
 	const uint32_t buffer_width = g_wide != 0 ? g_wide : width;
+	// (menu-22) With the size changeable the display buffers keep the game's 3840x2160, the largest: a smaller output uses a
+	// part of them (DemonsSoulsRenderSize::LiveSize, as the game does for its own 1080p modes).
+	if (!(live && screen))
 	for (const auto site: buffers) {
 		std::memcpy(reinterpret_cast<void*>(site + 1), &buffer_width, sizeof(buffer_width));
 		std::memcpy(reinterpret_cast<void*>(site + 6), &height, sizeof(height));
@@ -216,7 +238,9 @@ void Install(Program* program) {
 		                      static_cast<uint8_t>(ScreenSizeBytes - 19)};
 		std::memcpy(code + 2, size, sizeof(size));
 		std::memcpy(reinterpret_cast<void*>(*screen), code, sizeof(code));
-		g_layout_4k = true;
+		// (Started at 1080 the interface keeps its HD layout, as before; a change only gives it another size.)
+		g_layout_4k = CustomOutputHeight() > HdHeight;
+		if (live) g_screen_imm = *screen + 2;
 	}
 	g_active   = true;
 	g_upscaled = upscaled;

@@ -80,6 +80,10 @@ inline constexpr FgMode kFgModes[] = {
 	{"amd-x2", "AMD x2", "fsr3.json", kAmdX2, 3},
 	{"amd-x3", "AMD x3", "fsr3-x3.json", kAmdX3, 4},
 	{"amd-x4", "AMD x4", "fsr3-x4.json", kAmdX4, 4},
+	// (menu-22) El ritmo fijo de los Modos Souls (30 / 40 / 45 reales, x2) sin el resto del modo: BuildLaunch (FgFijaRitmo).
+	{"amd-30x2", "AMD 30x2 (60 en pantalla)", "fsr3.json", kAmdX2, 3},
+	{"amd-40x2", "AMD 40x2 (80 en pantalla)", "fsr3.json", kAmdX2, 3},
+	{"amd-45x2", "AMD 45x2 (90 en pantalla)", "fsr3.json", kAmdX2, 3},
 	{"amd-120", "120 FPS AMD Smooth Souls", "fsr3-x3-120.json", kAmd120, 5},
 	{"amd-dinamico", "AMD MFG dinamico (x2-x4)", "fsr3-mfg-dynamic.json", kAmdDinamico, 4},
 	{"dlss-x2", "DLSS x2", "dlss-x2.json", kDlssX2, 3},

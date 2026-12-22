@@ -1,5 +1,6 @@
 #include "local/anti-lag.h"
 
+#include "local/ajuste-vivo.h" // (menu-22: los KYTY_* que el menu cambia en vivo)
 #include "local/frame-gen.h"
 
 #include <algorithm>
@@ -28,6 +29,22 @@ std::atomic<uint64_t>  g_flips {0};                 // guest flips (Flip)
 std::atomic<uint64_t>  g_marked_flips {~uint64_t {0}}; // the flips counted at the last input mark
 std::atomic<uint64_t>  g_input_frame {0};           // the frame of the last input mark
 std::atomic<uint64_t>  g_presented {0};             // the newest frame whose present was marked
+
+// (menu-22) AMD Anti-Lag se pide al dispositivo al arrancar; que marque o no lo dicen los ajustes de ahora: nunca con frame
+// generation (issue #252), que el menu enciende y apaga con el juego en marcha.
+bool AmdQuerido() {
+	static AjusteVivo::Cache<bool> querido;
+	return AjusteVivo::Leer(querido, []() -> bool {
+		const char* low_latency = AjusteVivo::Env("KYTY_LOW_LATENCY");
+		const char* anti_lag    = AjusteVivo::Env("KYTY_ANTI_LAG");
+		const char* framegen    = AjusteVivo::Env("KYTY_FRAMEGEN");
+		return low_latency != nullptr && std::atoi(low_latency) != 0 && anti_lag != nullptr && std::atoi(anti_lag) != 0 &&
+		       (framegen == nullptr || std::atoi(framegen) == 0);
+	});
+}
+bool AmdActivo() {
+	return g_update != nullptr && AmdQuerido();
+}
 
 void Update(VkAntiLagStageAMD stage, uint64_t frame) {
 	// KYTY_ANTI_LAG_STAGES=input|present|none (a diagnostic): only those marks reach the driver.
@@ -64,15 +81,16 @@ bool MarkAtPad() {
 // (at most 50 ms) until no more than KYTY_LOWLAT_QUEUE (2 normal, 1 ultra) of its frames are flipped and not yet
 // presented, so the input of a frame is read as late as the queue allows. Off while AMD Anti-Lag 2 runs.
 int OwnQueue() {
-	static const int queue = [] {
-		const char* value = std::getenv("KYTY_LOWLAT_QUEUE");
+	static AjusteVivo::Cache<int> queue;
+	return AjusteVivo::Leer(queue, []() -> int {
+		const char* value = AjusteVivo::Env("KYTY_LOWLAT_QUEUE");
 		return value != nullptr && std::atoi(value) == 1 ? 1 : 2;
-	}();
-	return queue;
+	});
 }
 bool OwnOn() {
-	static const bool on = [] {
-		const char* value = std::getenv("KYTY_LOWLAT");
+	static AjusteVivo::Cache<bool> on;
+	return AjusteVivo::Leer(on, []() -> bool {
+		const char* value = AjusteVivo::Env("KYTY_LOWLAT");
 		const bool  set   = value != nullptr && std::atoi(value) != 0;
 		if (set) {
 			std::printf("[anti-lag] el nuestro: %s (como mucho %d fotogramas en cola; espera en la lectura del mando)\n",
@@ -80,8 +98,7 @@ bool OwnOn() {
 			std::fflush(stdout);
 		}
 		return set;
-	}();
-	return on;
+	});
 }
 std::atomic<uint64_t>   g_own_flipped {0};   // own frame index of the last flip
 std::atomic<uint64_t>   g_own_presented {0}; // newest own frame presented
@@ -91,8 +108,9 @@ std::atomic<uint64_t>   g_own_waits {0}, g_own_waited_us {0};
 
 // ---- (Traído de todojuegos67-bot/kytyps5, GPL-2) pad late / flip queue limit / latency ----
 double PadLateMs() {
-	static const double ms = [] {
-		const char*  v = std::getenv("KYTY_PAD_LATE_MS");
+	static AjusteVivo::Cache<double> ms;
+	return AjusteVivo::Leer(ms, []() -> double {
+		const char*  v = AjusteVivo::Env("KYTY_PAD_LATE_MS");
 		const double r = v != nullptr ? std::atof(v) : 0.0;
 		const double c = r > 0.0 ? std::clamp(r, 10.0, 80.0) : 0.0;
 		if (c > 0.0) {
@@ -101,29 +119,28 @@ double PadLateMs() {
 			std::fflush(stdout);
 		}
 		return c;
-	}();
-	return ms;
+	});
 }
 // (modo-60) The shortest flip limit the pad-late read is placed under: 20 ms (30 / 40 / 45 real fps), 15 ms with
 // KYTY_MODO60=1 (the launcher's 60 FPS clasico: its 16.67 ms limit). Without KYTY_MODO60 nothing changes.
 double PadLateMinCap() {
-	static const double min_cap = [] {
-		const char* v = std::getenv("KYTY_MODO60");
+	static AjusteVivo::Cache<double> min_cap;
+	return AjusteVivo::Leer(min_cap, []() -> double {
+		const char* v = AjusteVivo::Env("KYTY_MODO60");
 		return v != nullptr && v[0] == '1' ? 15.0 : 20.0;
-	}();
-	return min_cap;
+	});
 }
 bool QueueLimitOn() {
-	static const bool on = [] {
-		const char* off = std::getenv("KYTY_LOWLAT_PACE_BEFORE_INPUT");
-		const char* q   = std::getenv("KYTY_FLIP_QUEUE_LIMIT");
+	static AjusteVivo::Cache<bool> on;
+	return AjusteVivo::Leer(on, []() -> bool {
+		const char* off = AjusteVivo::Env("KYTY_LOWLAT_PACE_BEFORE_INPUT");
+		const char* q   = AjusteVivo::Env("KYTY_FLIP_QUEUE_LIMIT");
 		const bool  r   = !(off != nullptr && off[0] == '0') && q != nullptr && q[0] == '1';
 		std::printf("Flip queue limit: %s (the controller read waits until no older flip is queued under a flip limit; "
 		            "KYTY_FLIP_QUEUE_LIMIT=1 on, KYTY_LOWLAT_PACE_BEFORE_INPUT=0 off)\n", r ? "on" : "off");
 		std::fflush(stdout);
 		return r;
-	}();
-	return on;
+	});
 }
 std::mutex                            g_pace_mutex;
 std::condition_variable               g_pace_cv;
@@ -207,14 +224,14 @@ void PaceInput() {
 
 // ---- (Traído de todojuegos67-bot/kytyps5, GPL-2) NVIDIA Reflex propio (KYTY_REFLEX) ----
 int ReflexLevel() { // 0 off, 1 on, 2 boost
-	static const int level = [] {
-		const char* v = std::getenv("KYTY_REFLEX");
+	static AjusteVivo::Cache<int> level;
+	return AjusteVivo::Leer(level, []() -> int {
+		const char* v = AjusteVivo::Env("KYTY_REFLEX");
 		if (v == nullptr) return 0;
 		if (std::strcmp(v, "boost") == 0 || std::strcmp(v, "2") == 0) return 2;
 		if (std::strcmp(v, "on") == 0 || std::strcmp(v, "1") == 0) return 1;
 		return 0;
-	}();
-	return level;
+	});
 }
 void ReflexLog(const char* text) {
 	std::printf("[reflex] %s\n", text);
@@ -330,7 +347,7 @@ bool Requested() {
 		if (wanted && framegen != nullptr && std::atoi(framegen) != 0) {
 			std::printf("Low latency: AMD Anti-Lag off with frame generation (FSR 3 paces the frames itself; issue #252)\n");
 			std::fflush(stdout);
-			return false;
+			return AjusteVivo::Vivo(); // (menu-22: la extension si, por si el menu apaga la FG; AmdActivo dice si marca)
 		}
 		return wanted;
 	}();
@@ -434,7 +451,7 @@ void Input() {
 		g_lat_input_ns.compare_exchange_strong(zero, NowNs(), std::memory_order_relaxed);
 	}
 	if (ReflexActive()) return; // (one pacer: Reflex in place of ours)
-	if (g_update == nullptr && OwnOn()) {
+	if (!AmdActivo() && OwnOn()) {
 		const uint64_t limit = static_cast<uint64_t>(OwnQueue());
 		const auto     ahead = [limit] {
 			return g_own_flipped.load(std::memory_order_acquire) > g_own_presented.load(std::memory_order_acquire) + limit;
@@ -457,7 +474,7 @@ void Input() {
 		}
 		return;
 	}
-	if (g_update == nullptr || !MarkAtPad()) return;
+	if (!AmdActivo() || !MarkAtPad()) return;
 	// (The first read after a flip: Demon's Souls reads the pad once a tick, other games may read it more often.)
 	const auto flips = g_flips.load(std::memory_order_acquire);
 	auto       marked = g_marked_flips.load(std::memory_order_relaxed);
@@ -466,7 +483,7 @@ void Input() {
 }
 
 static uint64_t FlipMarked() {
-	if (g_update == nullptr) return OwnOn() ? g_own_flipped.fetch_add(1, std::memory_order_acq_rel) + 1 : 0;
+	if (!AmdActivo()) return OwnOn() ? g_own_flipped.fetch_add(1, std::memory_order_acq_rel) + 1 : 0;
 	if (!MarkAtPad()) {
 		// The flip's frame is presented next; the input of the frame after it starts here.
 		const auto frame = g_input_frame.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -477,7 +494,33 @@ static uint64_t FlipMarked() {
 	return g_input_frame.load(std::memory_order_acquire);
 }
 
+// (menu-22) Cada modo (AMD, Reflex, el nuestro) numera los fotogramas con su contador. Al cambiar de modo en vivo todos
+// saltan juntos por encima del mayor: un fotograma en camino con el numero de otro modo no adelanta al nuevo (sin esto el
+// nuestro dejaba de esperar hasta alcanzarlo) y su presentacion se ignora por vieja.
+static void AlCambiarAjustes() {
+	static uint64_t vista = 0; // (Kyty.Gpu: Flip)
+	if (!AjusteVivo::Cambio(vista)) return;
+	static bool amd = true;
+	if (g_update != nullptr && amd && !AmdActivo()) {
+		VkAntiLagDataAMD data {};
+		data.sType = VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD;
+		data.mode  = VK_ANTI_LAG_MODE_OFF_AMD;
+		g_update(static_cast<VkDevice>(g_device), &data);
+	}
+	amd = AmdActivo();
+	uint64_t mayor = 0;
+	for (const auto* contador: {&g_own_flipped, &g_own_presented, &g_input_frame, &g_presented, &g_rx_flips, &g_lat_flips})
+		mayor = std::max(mayor, contador->load(std::memory_order_acquire));
+	for (auto* contador: {&g_own_presented, &g_own_flipped, &g_presented, &g_input_frame, &g_rx_flips, &g_lat_flips})
+		contador->store(mayor + 1, std::memory_order_release);
+	{
+		std::lock_guard lock(g_own_mutex);
+	}
+	g_own_cv.notify_all();
+}
+
 uint64_t Flip() {
+	AlCambiarAjustes();
 	uint64_t f = ReflexActive() ? ReflexFlip() : FlipMarked();
 	if (LatencyOn()) { // (KYTY_LATENCY: the frame this flip shows numbered; its first controller read kept by that number)
 		if (f == 0) f = g_lat_flips.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -526,21 +569,24 @@ VkResult QueueSubmit(VkQueue queue, const VkSubmitInfo& info, PFN_vkQueueSubmit 
 }
 
 bool LatencyOn() {
-	static const bool on = [] {
-		const char* v = std::getenv("KYTY_LATENCY");
+	static AjusteVivo::Cache<bool> on;
+	return AjusteVivo::Leer(on, []() -> bool {
+		const char* v = AjusteVivo::Env("KYTY_LATENCY");
 		const bool  r = v != nullptr && v[0] == '1';
 		if (r) {
 			std::printf("[lat] on: input (first controller read of a frame) -> present of that frame, once a second\n");
 			std::fflush(stdout);
 		}
 		return r;
-	}();
-	return on;
+	});
 }
 
 void OnFlipReserved() {
 	if (PadLateMs() <= 0.0) return;
 	std::lock_guard lock(g_pace_mutex);
+	// (menu-22) Tras un cambio de ajustes la cuenta empieza de nuevo: la de antes pudo quedarse a medias al apagarse.
+	static uint64_t vista = 0;
+	if (AjusteVivo::Cambio(vista)) g_pad_reserved = g_pad_released, g_pad_read_for = 0;
 	g_pad_reserved++;
 }
 
@@ -588,7 +634,7 @@ static void LatencyPresent(uint64_t frame) {
 		std::nth_element(g_lat_ms.begin(), g_lat_ms.begin() + static_cast<std::ptrdiff_t>(k), g_lat_ms.end());
 		std::printf("[lat] %zu frames: input -> present mean %.1f ms, p95 %.1f, max %.1f (%s)\n", g_lat_ms.size(),
 		            sum / static_cast<double>(g_lat_ms.size()), g_lat_ms[k], max,
-		            ReflexActive() ? "reflex" : g_update != nullptr ? "antilag2" : OwnOn() ? "lowlat" : "off");
+		            ReflexActive() ? "reflex" : AmdActivo() ? "antilag2" : OwnOn() ? "lowlat" : "off");
 		std::fflush(stdout);
 	}
 	g_lat_ms.clear();
@@ -602,7 +648,7 @@ void Present(uint64_t frame) {
 		return;
 	}
 	// (Each frame's present once, in order: a frame shown again or older than one presented is not marked.)
-	if (g_update == nullptr && frame != 0 && OwnOn()) {
+	if (!AmdActivo() && frame != 0 && OwnOn()) {
 		uint64_t presented = g_own_presented.load(std::memory_order_relaxed);
 		while (frame > presented && !g_own_presented.compare_exchange_weak(presented, frame, std::memory_order_acq_rel)) {
 		}
@@ -612,7 +658,7 @@ void Present(uint64_t frame) {
 		g_own_cv.notify_all();
 		return;
 	}
-	if (g_update == nullptr || frame == 0) return;
+	if (!AmdActivo() || frame == 0) return;
 	auto presented = g_presented.load(std::memory_order_relaxed);
 	if (frame <= presented || !g_presented.compare_exchange_strong(presented, frame, std::memory_order_acq_rel)) return;
 	Update(VK_ANTI_LAG_STAGE_PRESENT_AMD, frame);
@@ -661,7 +707,9 @@ void ReflexAddDeviceExtensions(vk::PhysicalDevice physical_device, const std::ve
 }
 
 bool ReflexActive() {
-	return g_rx_active.load(std::memory_order_relaxed);
+	// (menu-22) Con DLSS o DLSS-G encendidos en vivo manda el Reflex de Streamline; con Reflex en No, ninguno.
+	return g_rx_active.load(std::memory_order_relaxed) &&
+	       (!AjusteVivo::Vivo() || (ReflexLevel() != 0 && !StreamlineOwnsReflex()));
 }
 
 void* ReflexChainSwapchain(void* next, bool fsr) {
@@ -675,6 +723,13 @@ void* ReflexChainSwapchain(void* next, bool fsr) {
 }
 
 void ReflexOnSwapchain(VkSwapchainKHR swapchain, bool fsr) {
+	if (swapchain == VK_NULL_HANDLE && g_rx_active.load(std::memory_order_relaxed)) { // (el swapchain se va: fuera, activo o no)
+		std::lock_guard lock(g_rx_mutex);
+		g_rx_swapchain = VK_NULL_HANDLE;
+		g_rx_fsr_real  = false;
+		g_rx_last_id   = 0;
+		return;
+	}
 	if (!ReflexActive()) return;
 	std::lock_guard lock(g_rx_mutex);
 	g_rx_swapchain = VK_NULL_HANDLE;

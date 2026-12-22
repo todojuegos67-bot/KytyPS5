@@ -1,9 +1,11 @@
 #include "common/emulatorConfig.h"
 
 #include "common/assert.h"
+#include "local/ajuste-vivo.h"
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 
 namespace Config {
@@ -44,7 +46,18 @@ int32_t GetUserId() {
 	return g_config->user_id;
 }
 
+// (menu-22) El menu cambia el modo de presentacion y los vblanks con el juego en marcha (KYTY_VIVO_PRESENTAR,
+// KYTY_VIVO_VBLANK: solo los pone el, AjusteVivo::Publicar; sin ellos, los de la linea de ordenes).
 PresentMode GetPresentMode() {
+	static AjusteVivo::Cache<int> modo;
+	const int vivo = AjusteVivo::Leer(modo, [] {
+		const char* v = AjusteVivo::Generacion() == 1 ? nullptr : AjusteVivo::Env("KYTY_VIVO_PRESENTAR");
+		if (v == nullptr) return -1;
+		return static_cast<int>(std::strcmp(v, "Immediate") == 0 ? PresentMode::Immediate
+		                        : std::strcmp(v, "Mailbox") == 0 ? PresentMode::Mailbox
+		                                                         : PresentMode::Fifo);
+	});
+	if (vivo >= 0) return static_cast<PresentMode>(vivo);
 	return g_config->present_mode;
 }
 
@@ -77,7 +90,12 @@ float GetHdrSourceNits() {
 }
 
 uint32_t GetVblankFrequency() {
-	return std::clamp(g_config->vblank_frequency, 30u, 360u);
+	static AjusteVivo::Cache<uint32_t> hz;
+	const uint32_t vivo = AjusteVivo::Leer(hz, []() -> uint32_t {
+		const char* v = AjusteVivo::Generacion() == 1 ? nullptr : AjusteVivo::Env("KYTY_VIVO_VBLANK");
+		return v != nullptr ? static_cast<uint32_t>(std::max(std::atoi(v), 0)) : 0u;
+	});
+	return std::clamp(vivo != 0 ? vivo : g_config->vblank_frequency, 30u, 360u);
 }
 
 uint32_t GetConsoleLanguage() {

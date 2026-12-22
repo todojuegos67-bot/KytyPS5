@@ -18,6 +18,8 @@ void WindowOutputSize(uint32_t* width, uint32_t* height);
 void WindowHoldForShaderPrefetch();
 // (pantalla-vivo) A window (not full screen): its client size, on the window's thread. False when full screen.
 bool WindowRequestSize(uint32_t width, uint32_t height);
+// (menu-22) Any thread: full screen at the desktop's resolution (never another display mode), or a window.
+bool WindowRequestFullscreen(bool on);
 // (teclas-f2) F2 in the game: full screen <-> a framed window (2/3 of the desktop, centred); window thread.
 void WindowToggleFullscreen();
 

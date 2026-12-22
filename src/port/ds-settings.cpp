@@ -738,6 +738,7 @@ std::string SettingsText(const Settings& s) {
 	  << "dlss5_intensidad=" << s.dlss5_strength << "\n\n"
 	  << "[FrameGeneration]\n"
 	  << "; sin-fg, clasico-60 (60 FPS clásico: 60 fijos con VSync, sin FG), amd-x2, amd-x3, amd-x4, amd-120, amd-dinámico,\n"
+	     "; amd-30x2, amd-40x2, amd-45x2 (30 / 40 / 45 reales fijos, el doble en pantalla),\n"
 	  << "; dlss-x2, dlss-x3, dlss-x4, dlss-x5, dlss-x6, dlss-120, dlss-dinámico (NVIDIA RTX)\n"
 	  << "frame_generation=" << s.framegen << "\n"
 	  << "\n"
@@ -1470,11 +1471,13 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// cada 16,67 ms), VSync, el mismo bufer en pantalla que en la consola (KYTY_DISPLAYED_WAIT) y el mando leido por
 	// numero de fotograma (KYTY_PAD_LATE_MS) como en los modos fijos 30x2 / 40x2 / 45x2. Un Modo Souls de FG fija manda.
 	const bool clasico60 = !fixed_fg && std::strcmp(fg->id, "clasico-60") == 0;
+	// (menu-22) Los fotogramas reales fijos: los del Modo Souls, o el mismo ritmo elegido en Frame generation (0: sin fijar).
+	const int  ritmo_fijo = FgFijaRitmo(s);
 	const bool with_fg  = std::strcmp(fg->id, "sin-fg") != 0 && !clasico60;
 	const bool amd_fg   = std::strncmp(fg->id, "amd", 3) == 0;
 	const bool dlss_fg  = std::strncmp(fg->id, "dlss", 4) == 0;
 	// (10-22) Unlocked always (the launcher has no box any more), but in the fixed Souls modes.
-	const bool unlocked = !fixed_fg && !clasico60; // (modo-60) a 60, no desbloqueado
+	const bool unlocked = ritmo_fijo == 0 && !clasico60; // (modo-60) a 60, no desbloqueado
 	const bool low_ram  = LowRam(s, pc);
 
 	// Super resolution. (10-23) DLSS upscaling with AMD frame generation works: allowed, in the Souls modes too.
@@ -1552,8 +1555,8 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	if (s.simulate_ram16) sets.emplace_back("KYTY_SIMULATE_RAM_MB", "16384");
 	// (11-11) Souls ligero +: the pad read 4 ms later than ligero's (39 ms before its 30 fps flip slot, the game's ~7 ms
 	// of CPU plus margin): about 4 ms less input latency.
-	if (fixed_fg)
-		sets.emplace_back("KYTY_PAD_LATE_MS", s.souls_mode == "equilibrado" ? "29" : (s.souls_mode == "ligero-plus" || s.souls_mode == "sin-tirones") ? "33" : "43"); // (11-12) ligero 30x2 (43); (11-14) ligero + 40x2 (33) // (10-25) Anti-Lag+
+	if (ritmo_fijo != 0)
+		sets.emplace_back("KYTY_PAD_LATE_MS", ritmo_fijo == 45 ? "29" : ritmo_fijo == 40 ? "33" : "43"); // (11-12) ligero 30x2 (43); (11-14) ligero + 40x2 (33) // (10-25) Anti-Lag+
 	// (modo-60) 25 ms: el periodo (16,67) + 8,3 de CPU del juego, el margen de 40x2 (33 = 25 + 8); anti-lag.cpp lo usa con
 	// un tope de 16,67 solo con KYTY_MODO60. KYTY_MODO60 vacio fuera de este modo (nada cambia).
 	else if (clasico60)
@@ -1593,8 +1596,8 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	// Anti-Lag (10-24): with the AMD frame generation, AMD's Anti-Lag 2 on an AMD card (default) or ours (2 frames queued, Ultra 1);
 	// the fixed Souls modes always ours in Ultra. With NVIDIA's frame generation, Reflex (default) or ours with Reflex off.
 	std::string al = s.antilag_mode.empty() || s.antilag_mode == "auto" ? (pc.amd ? "amd2" : "normal") : s.antilag_mode;
-	if (fixed_fg) al = "ultra";
-	const bool amd_al = pc.amd && amd_fg && al == "amd2" && !fixed_fg;
+	if (ritmo_fijo != 0) al = "ultra";
+	const bool amd_al = pc.amd && amd_fg && al == "amd2" && ritmo_fijo == 0;
 	const bool own_al = (al == "normal" || al == "ultra") && amd_fg;
 	const bool dg_own = dlss_fg && (s.antilag_dlssg == "normal" || s.antilag_dlssg == "ultra");
 	if (dg_own) {
@@ -1689,7 +1692,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 		sets.emplace_back("KYTY_DLSS_SHARPNESS", sharp);
 		sets.emplace_back("KYTY_FSR_SHARPNESS", sharp);
 	}
-	if (fixed_fg) sets.emplace_back("KYTY_FLIP_FPS", s.souls_mode == "equilibrado" ? "45" : (s.souls_mode == "ligero-plus" || s.souls_mode == "sin-tirones") ? "40" : "30"); // (11-12) ligero 30x2; (11-14) ligero + 40x2
+	if (ritmo_fijo != 0) sets.emplace_back("KYTY_FLIP_FPS", std::to_string(ritmo_fijo)); // (11-12) ligero 30x2; (11-14) ligero + 40x2
 	if (unlocked && with_fg) sets.emplace_back("KYTY_FRAMEGEN_BASE", "0");
 	if (s.af16) sets.emplace_back("KYTY_FORCE_AF", "16");
 	if (s.texture_sharpness == "2") {
@@ -1715,7 +1718,7 @@ LaunchPlan BuildLaunch(const Settings& s_in, const std::string& title_id, const 
 	sets.emplace_back("KYTY_LOWLAT_PACE_BEFORE_INPUT", "0");
 	sets.emplace_back("KYTY_FLIP_QUEUE_LIMIT", "0");
 	sets.emplace_back("KYTY_PHASE_PACE", "0");
-	if (fixed_fg || clasico60) sets.emplace_back("KYTY_DISPLAYED_WAIT", "1"); // (10-25) one frame queued as on the console: 30 / 45 only; (modo-60) and 60
+	if (ritmo_fijo != 0 || clasico60) sets.emplace_back("KYTY_DISPLAYED_WAIT", "1"); // (10-25) one frame queued as on the console: 30 / 45 only; (modo-60) and 60
 	// Luz volumetrica (Bajo / Medio / Alto): KYTY_GODRAYS, its sun from the screen-space RT shadow at strength 0 (draws no
 	// shadow). KYTY_RT_SUN=0 (vol25): without the cascade mode the volumetric gets the sun every frame (no fog popping).
 	// (The engine has no sun-fix yet: Luz volumetrica and Sombras sol stay exclusive, the menu turns the other off.)
@@ -2685,6 +2688,11 @@ bool NeedsRestart(const Settings& l, const Settings& n) {
 	       l.torch != n.torch || l.lens_flare != n.lens_flare || l.rt_hw_exp != n.rt_hw_exp || l.dlss5 != n.dlss5 ||
 	       l.dlss5_unsigned != n.dlss5_unsigned || l.dlss5_strength != n.dlss5_strength ||
 	       (l.sharpness == "auto") != (n.sharpness == "auto");
+}
+
+int FgFijaRitmo(const Settings& s) {
+	if (FixedFg(s)) return s.souls_mode == "equilibrado" ? 45 : s.souls_mode == "ligero-plus" || s.souls_mode == "sin-tirones" ? 40 : 30;
+	return s.framegen == "amd-45x2" ? 45 : s.framegen == "amd-40x2" ? 40 : s.framegen == "amd-30x2" ? 30 : 0;
 }
 
 bool FixedFg(const Settings& s) {

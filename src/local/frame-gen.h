@@ -10,6 +10,7 @@
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/image/image.h"
+#include "fg-vivo.h"
 
 #include <algorithm>
 #include <array>
@@ -87,6 +88,24 @@ void Initialize();
 // After Initialize: Streamline is loaded (device creation then adds what it relies on but does
 // not add itself, VK_KHR_present_id for its VK_NV_low_latency2).
 [[nodiscard]] bool Requested();
+// (menu-22) La FG se enciende, cambia y apaga desde el menu con el juego en marcha (KYTY_MENU_VIVO; swapchain.cpp la lleva con
+// FgVivo::Cambiador). Al arrancar solo se prepara: la DLL de AMD y sus colas (FsrPreparada), los plugins de DLSS-G de
+// Streamline apagados (DlssgPreparada). VivaDisponible: si ese motor se puede encender ahora y, si no, por que.
+[[nodiscard]] bool         DlssgPreparada();
+[[nodiscard]] bool         FsrPreparada();
+[[nodiscard]] bool         PreparadaSinLanzar();       // DLSS-G preparada y no lanzada
+void                       NotaDispositivoRechazado(); // el dispositivo no se creo con ella: el proximo arranque, sin
+[[nodiscard]] bool         VivaDisponible(FgVivo::Motor motor, std::string* por_que);
+[[nodiscard]] int          DlssgMaximo();  // fotogramas generados que da la tarjeta (0: aun no se sabe)
+[[nodiscard]] FgVivo::Modo ModoFg();       // el que corre
+[[nodiscard]] FgVivo::Modo ModoFgPedido(); // el de los ajustes de ahora (AjusteVivo::Env)
+void                       AjusteParar(GraphicContext& graphics);
+void                       AjusteSoltar(FgVivo::Motor motor);
+[[nodiscard]] bool         AjustePreparar(const FgVivo::Modo& modo);
+void                       AjusteLista(); // el swapchain nuevo ya esta: se generan fotogramas
+[[nodiscard]] bool         AjusteMultiplicador(const FgVivo::Modo& modo);
+// Kyty.Gpu, un fotograma libre del presentador sin FG: sus copias de profundidad, movimiento e interfaz fuera.
+void                       SoltarEntradas(GraphicContext& graphics, FrameInputs& inputs);
 // Before the device is created: why Streamline says DLSS-G cannot run with this GPU, driver and Windows (e.g.
 // hardware-accelerated GPU scheduling turned off), logged; empty when it can, or when frame generation is off. A refused
 // device's error repeats it.
@@ -298,6 +317,9 @@ void NoteRealUpscaler(const char* name, vk::Extent2D in, vk::Extent2D out);
 // the Radeon cards AMD lists for it (RX 7000 and 9000; from FSR 4.1.2 RX 6000 too), FSR 3.1 on the others. False without
 // that runtime, or once it failed (FSR 3 built in then). KYTY_FSR_RUNTIME=0: never.
 [[nodiscard]] bool UpscaleWithAmdRuntime(GraphicContext& graphics, vk::CommandBuffer command, const UpscaleInputs& inputs);
+// (menu-22) Free what AMD's runtime / DLSS hold for an upscaler not in use any more (the GPU done with it). true: freed.
+bool ReleaseAmdRuntimeUpscaler(GraphicContext& graphics);
+bool ReleaseDlssUpscaler();
 // Streamline offers DLSS super resolution on this device.
 [[nodiscard]] bool UpscalerReady();
 // Streamline's DLSS super resolution without frame generation (Windows): every frame the game rendered goes to the

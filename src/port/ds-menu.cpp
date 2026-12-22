@@ -36,10 +36,15 @@
 #include "local/port-live.h"
 #include "local/menu-nativo-ui.h" // (menu-nativo-ui) KYTY_MENU_NATIVO=1
 #include "local/rtx1-convars.h" // (menu-nativo) the render-config object of the game (Plausible, ConfigPointer)
+#include "local/ajuste-vivo.h" // (menu-22) los ajustes en vivo
+#include "local/fg-vivo.h"
+#include "local/tamano-vivo.h"
+#include "local/local-platform.h"
 #include "local/lod-3d-real.h" // (lod-3d) Distancia por la altura 3D real (CvApply le pasa el nivel)
 #include "local/cpu-auto.h" // (cpu-auto) Optimizacion de CPU automatica
 #include "local/rando-msb.h" // (rando-visita) ds-invocar.inc: el randomizer del anfitrion al entrar en su mundo
 namespace Libs::Graphics::FrameGen { bool DlssLiveRenderSize(double ratio, uint32_t* width, uint32_t* height, uint32_t output_width, uint32_t output_height); int UpscalerKind(); void SetUpscalerLive(int kind); void SetDlssPresetLive(const char* preset); void SetFrameGenUserOff(bool off); bool FrameGenUserOff(); } // (reescalado-vivo) frame-gen.cpp
+namespace Libs::Graphics::FrameGen { bool VivaDisponible(FgVivo::Motor motor, std::string* por_que); int DlssgMaximo(); } // (menu-22)
 #include "kernel/memory.h" // (trucos) the cheats' guest reads / writes
 #include "loader/demonsSoulsRenderSize.h" // (menu-nativo-ui) Resolución 3D en vivo
 #include "loader/demonsSoulsSuperResolution.h" // (reescalado-vivo) Reescalador en vivo
@@ -2814,6 +2819,28 @@ void ApplyLive(const Settings& s) {
 	PadMap::SetLive(s.pad_map);                      // (remap-f2) e.g. Restablecer + Aplicar
 }
 
+// (menu-22) Otra resolucion con un Modo grafico de 3D fija puesto (Extremo, Calidad, Ultra, Rendimiento): manda la elegida, y el
+// modo pasa a Personalizado con el resto de sus ajustes como estaban.
+void SalirDeModo3D(Settings* s) {
+	if (s->render3d <= 0) return;
+	std::printf("[ajuste] resolucion elegida con el modo %s (3D %d): pasa a Personalizado\n", s->ps5_mode.c_str(), s->render3d);
+	s->render3d = 0;
+	s->ps5_mode = "personalizado";
+}
+
+// (menu-22) Otra frame generation con un Modo Souls de FG fija puesto: deja de ser ese modo; lo demas se queda como estaba.
+void SalirDeFgFija(Settings* s, const std::string& framegen) {
+	s->souls_mode = "ninguno";
+	s->framegen   = framegen;
+}
+
+namespace Ajuste { // (menu-22) ds-ajuste-vivo.inc: lo que se aplica en vivo, por el menu del juego y por F1
+bool        EnVivo();
+std::string Aplicar(const char* donde, std::vector<std::string>* notas = nullptr);
+void        Tick();
+void        SinReinicio(const Settings& lanzado, Settings* n);
+} // namespace Ajuste
+
 // (10-28) What needs a restart: as NeedsRestart, but the ray tracing turned off live does not.
 bool NeedsRestartLive(const Settings& launched, const Settings& now) {
 	Settings n   = now;
@@ -2829,6 +2856,7 @@ bool NeedsRestartLive(const Settings& launched, const Settings& now) {
 	// (11-10) The mouse's sensitivity and anti-dead-zone apply live with keyboard and mouse on.
 	if (launched.kbm && n.kbm) n.kbm_sens = launched.kbm_sens, n.kbm_antidz = launched.kbm_antidz;
 	n.pad_map = launched.pad_map; // (remap-f2) the pad map applies live (HostPadMapSetLive)
+	Ajuste::SinReinicio(launched, &n); // (menu-22) resolucion, reescalado, frame generation, VSync...
 	return NeedsRestart(launched, n);
 }
 
@@ -3548,7 +3576,8 @@ void ResolutionRow(Settings& s) {
 			s.height = h;
 		}
 		// (10-29) A 4K output: Iluminacion IBL Completa + Teselado Alto; any other: Mitad + Medio (changeable after).
-		SetQualityForOutput(&s, OutputHeight(s, g_rt.pc));
+		if (!Ajuste::EnVivo()) SetQualityForOutput(&s, OutputHeight(s, g_rt.pc));
+		else SalirDeModo3D(&s); // (menu-22: en el juego solo la resolucion; la calidad, la que haya)
 	}
 	// (modo-grafico pantalla, 12-10) Con un Modo grafico puesto: su resolucion base (la salida sigue siendo la elegida arriba).
 	if (const std::string base = Ps5BaseResolution(Ps5ModeOf(s)); !base.empty()) {
@@ -3829,15 +3858,20 @@ void Draw(float width, float height) {
 				case 1: { // Frame generation
 					static std::vector<Choice> modes;
 					modes.clear();
-					for (const char* id: {"sin-fg", "clasico-60", "amd-x2", "amd-x3", "amd-x4", "amd-dinamico", "dlss-x2", "dlss-x3", "dlss-x4", "dlss-dinamico"}) // (modo-60)
+					for (const char* id: {"sin-fg", "clasico-60", "amd-x2", "amd-x3", "amd-x4", "amd-dinamico", "amd-30x2", "amd-40x2", "amd-45x2", "dlss-x2", "dlss-x3", "dlss-x4", "dlss-dinamico"}) // (modo-60)
 						if (nvidia || std::strncmp(id, "dlss", 4) != 0) modes.push_back({id, FrameGenLabel(id)});
 					if (fixed)
 						ImGui::TextColored(kWarn, "%s", I18n::T(s.souls_mode == "equilibrado" ? "Modo Souls equilibrado: frame generation fija en AMD x2 (45 reales, 90 en pantalla)."
 						                                                              : s.souls_mode == "low" ? "Modo Souls low profile: frame generation fija en AMD x2 (30 reales, 60 en pantalla)." : s.souls_mode == "ligero-plus" ? "Modo Souls ligero +: frame generation fija en AMD x2 (40 reales, 80 en pantalla)." : "Modo Souls ligero: frame generation fija en AMD x2 (30 reales, 60 en pantalla)."));
-					ImGui::BeginDisabled(fixed);
-					std::string locked = "amd-x2";
-					ChoiceRow("Frame generation", true, modes.data(), static_cast<int>(modes.size()), fixed ? locked : s.framegen,
+					// (menu-22) En el juego un Modo Souls de FG fija tambien se puede cambiar: al elegir otra cosa se sale de su ritmo.
+					const bool  vivo = Ajuste::EnVivo();
+					const int   fijo_a = FgFijaRitmo(s);
+					ImGui::BeginDisabled(fixed && !vivo);
+					std::string locked = vivo ? "amd-" + std::to_string(fijo_a) + "x2" : std::string("amd-x2");
+					const std::string fg_was = locked;
+					ChoiceRow("Frame generation", !vivo, modes.data(), static_cast<int>(modes.size()), fixed ? locked : s.framegen,
 					          "AMD: todas las gráficas (también con reescalado DLSS). DLSS: NVIDIA RTX 40/50");
+					if (fixed && locked != fg_was) SalirDeFgFija(&s, locked);
 					ImGui::EndDisabled();
 					const std::string fg = fixed ? locked : s.framegen;
 					if (fg.rfind("dlss", 0) == 0) {
@@ -3860,7 +3894,7 @@ void Draw(float width, float height) {
 						ImGui::EndDisabled();
 					}
 					const int max_gen = FixedFg(g_rt.launched) ? 0 : FixedDlssGenerated(g_rt.launched.framegen);
-					if (max_gen > 1 && s.framegen == g_rt.launched.framegen) {
+					if (!vivo && max_gen > 1 && s.framegen == g_rt.launched.framegen) { // (menu-22: en vivo, la fila de arriba)
 						if (g_fg_live == 0) g_fg_live = max_gen;
 						ImGui::AlignTextToFramePadding();
 						ImGui::TextUnformatted(I18n::T("Multiplicador (en vivo)"));
@@ -4258,6 +4292,7 @@ void Draw(float width, float height) {
 	if (ImGui::Button(I18n::T("Aplicar"), {bw, bh})) {
 		Save();
 		ApplyLive(s);
+		(void)Ajuste::Aplicar("F1"); // (menu-22)
 	}
 	ImGui::SameLine();
 	if (ImGui::Button(I18n::T("Restablecer"), {bw, bh})) {
@@ -4275,6 +4310,7 @@ void Draw(float width, float height) {
 	if (ImGui::Button(I18n::T("Volver"), {bw, bh})) {
 		Save();
 		ApplyLive(s);
+		(void)Ajuste::Aplicar("F1"); // (menu-22)
 		SetOpen(false);
 	}
 	ImGui::SameLine();
@@ -5276,7 +5312,7 @@ void LauncherFrameGen(Settings& s) {
 	BoxBegin("Frame generation");
 	static std::vector<Choice> modes;
 	modes.clear();
-	for (const char* id: {"sin-fg", "clasico-60", "amd-x2", "amd-x3", "amd-x4", "amd-dinamico", "dlss-x2", "dlss-x3", "dlss-x4", "dlss-dinamico"}) // (modo-60)
+	for (const char* id: {"sin-fg", "clasico-60", "amd-x2", "amd-x3", "amd-x4", "amd-dinamico", "amd-30x2", "amd-40x2", "amd-45x2", "dlss-x2", "dlss-x3", "dlss-x4", "dlss-dinamico"}) // (modo-60)
 		if (nvidia || std::strncmp(id, "dlss", 4) != 0) modes.push_back({id, FrameGenLabel(id)});
 	// (ds-pc-port9) Modo Souls ligero / equilibrado / low profile: AMD x2 fixed and its Anti-Lag Ultra (shown, not changeable).
 	const bool  fixed  = FixedFg(s);
@@ -9186,12 +9222,12 @@ void Sample(LogState& L,
 		{ // (overlay-vivo) la salida del juego en uso. (fork-weave-port, 12-17) siempre, no solo con el menu en vivo: la
 		  // instalada de verdad (demonsSoulsRenderSize.cpp) manda sobre la del log o la del lanzador
 			const uint32_t g = Loader::DemonsSoulsRenderSize::GameOutputHeight();
-			const uint32_t d = g != 0 ? g : Loader::DemonsSoulsRenderSize::g_lod_display_height;
+			const uint32_t d = g != 0 ? g : Loader::DemonsSoulsRenderSize::g_lod_display_height.load();
 			if (d != 0) out_h = static_cast<int>(d);
 			if (L.sr_out != 0) out_h = L.sr_out; // (12-17) la imagen de salida real del reescalador manda
 			// (17/12, el usuario) Las metricas dicen la resolucion elegida (720p -> 1080p), no la del escritorio a la que se
 			// compone el HUD (KYTY_OUTPUT_HEIGHT del escritorio con hud_native, ds-settings.cpp).
-			if (const char* sh = std::getenv("KYTY_SCREEN_HEIGHT"); sh != nullptr && *sh != 0) {
+			if (const char* sh = AjusteVivo::Env("KYTY_SCREEN_HEIGHT"); sh != nullptr && *sh != 0) {
 				const int chosen = std::atoi(sh);
 				if (chosen > 0 && chosen < out_h) out_h = chosen;
 			}
@@ -12570,7 +12606,10 @@ void DrawInGameMenu(float width, float height, bool closing = false) {
 	ImGui::PopFont();
 }
 
+#include "port/ds-ajuste-vivo.inc" // (menu-22)
 #include "port/ds-menu-nativo.inc" // (menu-nativo) KYTY_MENU_NATIVO=1
+void Ajuste::Aviso(const char* titulo, const std::vector<std::string>& lineas) { MenuNativo::Notice(titulo, lineas); }
+void Ajuste::FilasNativas() { MenuNativo::FilasEnUso(); }
 
 void DrawInGame(float width, float height) {
 	if (g_open.load()) g_popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId); // (ds-pc-port42: the game's own frames, last frame's state)
@@ -12644,6 +12683,7 @@ void Presented() {
 	}
 	Resume::Presented(); // (ds-pc-port8) JUGAR after F2: the automatic Continue
 	MenuNativo::Tick();  // (menu-nativo) the game's menu state (KYTY_MENU_NATIVO=1; nothing when off)
+	Ajuste::Tick();      // (menu-22) el cambio en curso: acaba, o vuelve atras con un aviso
 	Cheats::Tick();      // (trucos) each presented frame (DrawInGame runs only with the overlay up); work every 0.5 s
 	ChatUi::Start();     // (chat1) once: the chat's worker (messages and friends' notices in the game)
 	Invocar::Start();    // (invocar1) once, only with KYTY_INVOCAR=1: the F3 list's worker

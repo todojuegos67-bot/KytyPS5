@@ -1379,6 +1379,10 @@ void MakeCriticalThread() {
 	(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 }
 
+void MakeNormalThread() {
+	(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+}
+
 void MakeAboveGameThread() {
 	(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 }
@@ -1556,6 +1560,12 @@ void CountDisplayVblanks(KmtOpenFn open, KmtWaitFn wait, KmtCloseFn close) {
 		}
 	};
 	for (;;) {
+		if (g_display_vblanks.window.load() == nullptr) { // (menu-22: StopDisplayVblanks)
+			release();
+			waits = 0;
+			Sleep(100);
+			continue;
+		}
 		// The window's display: at the start, after a failed wait and every 120 vblanks (the window may have moved).
 		if (adapter == 0 || ++waits >= 120) {
 			waits = 0;
@@ -1756,6 +1766,10 @@ bool StartDisplayVblanks(void* window) {
 	if (open == nullptr || wait == nullptr || close == nullptr) return false;
 	if (!g_display_vblanks.started.exchange(true)) std::thread(CountDisplayVblanks, open, wait, close).detach();
 	return true;
+}
+
+void StopDisplayVblanks() {
+	g_display_vblanks.window.store(nullptr);
 }
 
 bool WaitDisplayVblank(uint64_t& seen, uint32_t timeout_us) {
@@ -3963,6 +3977,12 @@ void MakeCriticalThread() {
 #endif
 }
 
+void MakeNormalThread() {
+#if defined(__linux__)
+	(void)setpriority(PRIO_PROCESS, static_cast<id_t>(ThreadId()), 0);
+#endif
+}
+
 void MakeAboveGameThread() {}
 
 bool SetThreadPriorityOf(uint64_t /*handle*/, int /*level*/) {
@@ -3990,6 +4010,8 @@ bool DisplayHdrLuminance(void* /*window*/, float* /*max_nits*/, float* /*max_ful
 }
 
 void ReturnFocus(void* /*window*/) {}
+
+void StopDisplayVblanks() {}
 
 bool StartDisplayVblanks(void* /*window*/) {
 	return false;

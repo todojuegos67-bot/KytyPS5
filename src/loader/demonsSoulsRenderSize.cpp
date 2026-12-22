@@ -13,6 +13,11 @@
 #include "kernel/memory.h" // (Traído de todojuegos67-bot/kytyps5, GPL-2: SetRenderHeightLive)
 #include "common/virtualMemory.h" // (pantalla-vivo: SetOutputSizeLive)
 #include "local/local-platform.h" // (pantalla-vivo: VRAM en el log)
+#include "local/ajuste-vivo.h"    // (menu-22)
+#include "local/tamano-vivo.h"
+#if defined(_WIN32) && (defined(__clang__) || defined(__GNUC__))
+#include "local/rando-msb.h" // (menu-22: InstallStubBytes, el gancho de FUN_0090a600)
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -79,8 +84,8 @@ std::optional<uint64_t> FindUniqueData(const Program& program, std::span<const u
 }
 
 // Traído de todojuegos67-bot/kytyps5 (GPL-2): the sizes Install made (0 x 0: the game's own), for the PC port's menu.
-Size     g_now_render {};
-Size     g_now_output {};
+std::atomic<Size> g_now_render {Size {}}; // (menu-22: atomic; the present thread asks, the game's render thread takes it)
+std::atomic<Size> g_now_output {Size {}};
 // (Traído de todojuegos67-bot/kytyps5, GPL-2.) What SetRenderHeightLive writes (KYTY_PANTALLA_VIVO=1): the render pair
 // the mode's case loads, and the mode's entries of the width / height tables. Found by Install; 0: not available.
 struct LiveSites {
@@ -98,6 +103,13 @@ struct OutputSites {
 	bool     rewritten = false;                  // InstallWideOutput made them register moves
 };
 OutputSites g_out_sites {};
+// (menu-22, LiveSize) What InstallWideOutput wrote for display mode 5: its output pair, the mode's entries of the output
+// tables and the upscaler context's two immediates.
+struct OutputData {
+	uint64_t pair = 0, width = 0, height = 0, context = 0;
+};
+OutputData g_out_data {};
+void       InstallLiveSize(Program* program);
 uint32_t    g_boot_output_height = 0; // the game's output height at start (the live maximum)
 double   g_wide_aspect = 0.0; // the aspect KYTY_RENDER_ASPECT installed (0: 16:9)
 uint32_t g_wide_output = 0;   // the output's width InstallWideOutput set (0: the game's 3840)
@@ -169,6 +181,7 @@ bool InstallWideOutput(const Program& program, int mode, uint32_t width, uint32_
 	g_out_sites = {setter[0] + 4, builder[0] + 7, query[0] + 3, true}; // (pantalla-vivo)
 	std::memcpy(reinterpret_cast<void*>(*widths + mode * sizeof(uint32_t)), &width, sizeof(width));
 	std::memcpy(reinterpret_cast<void*>(*heights + mode * sizeof(uint32_t)), &height, sizeof(height));
+	g_out_data = {outputs[0], *widths + mode * sizeof(uint32_t), *heights + mode * sizeof(uint32_t), contexts[0]}; // (menu-22)
 	return true;
 }
 
@@ -342,8 +355,8 @@ void Install(Program* program) {
 	// (issue #129: 720 with the 4K output, 360 with the 1080p one).
 	if (trinity && requested >= LeastRenderHeight) {
 		const uint32_t output = hd_pro ? pro_height : OutputHeight;
-		const uint32_t third = output / 3, half = output / 2;
-		const uint32_t fitted = requested < third ? third : requested > third && requested < half ? half : requested;
+		const uint32_t third  = output / 3;
+		const uint32_t fitted = FitSuperResolution(requested, output);
 		if (fitted != requested) {
 			std::printf("Demon's Souls render size: KYTY_RENDER_HEIGHT=%u: the super resolution takes a third of the %u "
 			            "output (%u) or half of it and more; %u instead\n",
@@ -353,7 +366,7 @@ void Install(Program* program) {
 	}
 	// (The HD output's display mode 2, its own 1920x1080 3D, leaves the menus' 3D black - the equipment menu's character,
 	// the character creator, issue #138 - where mode 1 draws it at 900 and 1000 alike: mode 1 makes 1080 too.)
-	if (!hd && requested == game_height && aspect == 0.0) return;
+	if (!hd && requested == game_height && aspect == 0.0 && !(hd_pro && LiveSizeWanted())) return;
 	auto size = RenderSizeFor(requested, aspect != 0.0 ? aspect : GameAspect);
 	if (const auto most = MaxRenderHeight(aspect != 0.0 ? aspect : GameAspect); size.height > most) {
 		const auto lower = RenderSizeFor(most, aspect != 0.0 ? aspect : GameAspect);
@@ -448,13 +461,14 @@ void Install(Program* program) {
 	if (!hd) // (Traído de todojuegos67-bot/kytyps5, GPL-2: the 3D in vivo, SetRenderHeightLive)
 		g_live = {*constant, *widths, *heights, mode,
 		          trinity ? std::min(size.height, SuperResolutionLeastHeight) : LeastRenderHeight};
-	g_now_render = size, g_now_output = {g_wide_output != 0 ? g_wide_output : out_width, out_height}; // Traído de todojuegos67-bot/kytyps5 (GPL-2)
+	g_now_render = size, g_now_output = Size {g_wide_output != 0 ? g_wide_output : out_width, out_height}; // Traído de todojuegos67-bot/kytyps5 (GPL-2)
 	g_boot_output_height = out_height;
 	// (texturas nitidas, traído del fork viejo) The 3D and the output the texture LOD bias reads (SamplerCache::
 	// TextureLodBias: auto log2(render / output)), as the old fork's Install set them with an upscaler; kept by the live
 	// changes below. Nothing else reads them for the size.
 	if (trinity && !hd) g_lod_render_height = size.height, g_lod_display_height = out_height;
 	if (!hd && trinity) PrepareOutputLive(*program, hd_pro, out_width, out_height); // (pantalla-vivo)
+	if (hd_pro && LiveSizeWanted()) InstallLiveSize(program); // (menu-22)
 	// (The HD output: display mode 1's own 1600x900.)
 	std::printf("Demon's Souls render size: %s mode renders %ux%u instead of %ux%u (output %ux%u)%s\n",
 	            hd ? "HD" : "performance", size.width, size.height, hd ? ModeWidths[mode] : game_width,
@@ -465,25 +479,229 @@ void Install(Program* program) {
 
 // Traído de todojuegos67-bot/kytyps5 (GPL-2): the PC port's menu reads the sizes; it does not change them while playing in this fork (the launcher's
 // settings apply at the next start): the Set*Live calls refuse and say so.
+// ---------------------------------------------------------------------------------------------------------------------
+// (menu-22) The output and the 3D changed from the menu while playing, up and down, any number of times (LiveSize).
+//
+// [Ghidra, eboot 01.007.000] FUN_0090a600(renderer, display mode), called once a frame by FUN_009fe5b0 (its only caller),
+// rebuilds everything of a size when renderer+0x3c is not the mode asked for: it waits for the pending flips (FUN_0090a730
+// KillFlip), resizes the render targets in place (FUN_0090c430, the same pool), registers the flip buffers again
+// (FUN_0090a8b0) and bumps the generation (renderer+0xa8) that every view compares (+0xcc) to resize itself. The hook is at
+// its entry, on the game's own render thread, where nothing of a frame is half made: a size asked for is written whole -
+// the mode's render and output pairs and tables, the code's fixed pair (three imm64), the interface's screen size - and
+// renderer+0x3c made stale, so that the same call rebuilds at it.
+//
+// What the game makes once is of the largest size from the start: the upscaler's context (SuperResolution::InitContext:
+// 3840x2160, the packets carry the size in use, g_output_live) and the two display buffers (renderer+0x18 / +0x20, 3840 x
+// 2160). A smaller output uses CTexture::CreateLowerResolutionAlias (FUN_008ff080) over them, what the game's constructor
+// does for its 1080p modes (+0x08 / +0x10): the same memory, another size. One pair for each size used, kept: 0x288 bytes
+// each.
+namespace {
+using CreateAlias = uint64_t(__attribute__((sysv_abi)) *)(uint64_t texture, uint32_t aa, uint32_t width, uint32_t height, uint64_t depth);
+constexpr uint64_t VivoBase = 0x900000000ull, AliasRva = 0x8ff080, DisplayModeRva = 0x90a600;
+
+struct {
+	bool on = false;
+} g_vivo;
+TamanoVivo::Maquina  g_tamano; // (local/tamano-vivo.h)
+uint64_t             g_game_buffers[2] {}; // the display buffers the game made, 3840x2160 (its render thread)
+std::atomic<int64_t> g_vivo_asked_at {0};
+
+void AskLiveSize() {
+	g_vivo_asked_at.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+	(void)g_tamano.Pedir({g_now_output.load().height, g_now_render.load().width, g_now_render.load().height});
+}
+
+bool CodeWrite64(uint64_t at, uint64_t value);
+
+#if defined(_WIN32) && (defined(__clang__) || defined(__GNUC__))
+// What a size is in the game (TamanoVivo::Maquina gives the order, and the way back when a write is refused).
+struct SizeOps {
+	uint64_t renderer;
+
+	bool Buferes(uint64_t (&two)[2]) const {
+		return Libs::LibKernel::Memory::NativeGuardedRead(two, reinterpret_cast<const void*>(renderer + 0x18), sizeof(two)) &&
+		       two[0] >= 0x10000 && two[1] >= 0x10000;
+	}
+	bool Alias(uint32_t width, uint32_t height, uint64_t (&two)[2]) const {
+		if (g_game_buffers[0] == 0) return false;
+		for (int i = 0; i < 2; ++i) two[i] = reinterpret_cast<CreateAlias>(VivoBase + AliasRva)(g_game_buffers[i], 0, width, height, 1);
+		return two[0] >= 0x10000 && two[1] >= 0x10000;
+	}
+	bool Escribir(const TamanoVivo::Tamano& size, const uint64_t (&textures)[2]) const {
+		namespace Mem = Libs::LibKernel::Memory;
+		const uint32_t output[2] {TamanoVivo::AnchoDe(size.salida), size.salida}, render[2] {size.ancho, size.alto};
+		const float    screen[2] {static_cast<float>(output[0]), static_cast<float>(output[1])};
+		uint64_t       pair = 0, floats = 0;
+		std::memcpy(&pair, output, sizeof(pair));
+		std::memcpy(&floats, screen, sizeof(floats));
+		const int32_t stale = 0; // (a mode no table has: this same call rebuilds)
+		return Mem::TryWriteCpuBacking(g_live.constant, render, sizeof(render)) &&
+		       Mem::TryWriteCpuBacking(g_live.widths + g_live.mode * sizeof(uint32_t), &render[0], 4) &&
+		       Mem::TryWriteCpuBacking(g_live.heights + g_live.mode * sizeof(uint32_t), &render[1], 4) &&
+		       Mem::TryWriteCpuBacking(g_out_data.pair, output, sizeof(output)) &&
+		       Mem::TryWriteCpuBacking(g_out_data.width, &output[0], 4) && Mem::TryWriteCpuBacking(g_out_data.height, &output[1], 4) &&
+		       CodeWrite64(g_out_sites.setter + 2, pair) && CodeWrite64(g_out_sites.builder + 2, pair) &&
+		       CodeWrite64(g_out_sites.query + 2, pair) && CodeWrite64(DemonsSoulsHdOutput::ScreenSizeSite(), floats) &&
+		       Mem::TryWriteCpuBacking(renderer + 0x18, textures, sizeof(textures)) &&
+		       Mem::TryWriteCpuBacking(renderer + 0x3c, &stale, sizeof(stale));
+	}
+};
+
+// The game's render thread, at the entry of FUN_0090a600 (a stub that keeps its registers: RandoMsb::InstallStubBytes).
+__attribute__((sysv_abi, noinline)) void OnDisplayMode(uint64_t renderer, uint64_t /*mode*/, uint64_t, uint64_t, uint64_t) {
+	if (!g_tamano.Pendiente()) return;
+	SizeOps ops {renderer};
+	if (g_game_buffers[0] == 0 && !ops.Buferes(g_game_buffers)) g_game_buffers[0] = g_game_buffers[1] = 0;
+	const auto         start = std::chrono::steady_clock::now();
+	TamanoVivo::Tamano before;
+	const auto         step  = g_tamano.Fotograma(ops, &before);
+	const auto         now   = g_tamano.Aplicado();
+	if (step == TamanoVivo::Paso::Rechazado || step == TamanoVivo::Paso::RechazadoSinVuelta) {
+		if (now.salida != 0 && !g_tamano.Pendiente()) {
+			g_now_output = Size {TamanoVivo::AnchoDe(now.salida), now.salida};
+			g_now_render = Size {now.ancho, now.alto};
+		}
+		std::printf("[ajuste] tamano NO aplicado: el juego no admitio una escritura%s; sigue a %u, 3D %ux%u\n",
+		            step == TamanoVivo::Paso::Rechazado ? "" : " (ni la de vuelta)", now.salida, now.ancho, now.alto);
+		std::fflush(stdout);
+		return;
+	}
+	if (step != TamanoVivo::Paso::Hecho) return;
+	if (!g_tamano.Pendiente()) {
+		g_now_output = Size {TamanoVivo::AnchoDe(now.salida), now.salida};
+		g_now_render = Size {now.ancho, now.alto};
+	}
+	g_output_live.store(static_cast<uint64_t>(TamanoVivo::AnchoDe(now.salida)) << 32u | now.salida, std::memory_order_relaxed);
+	g_lod_render_height = now.alto, g_lod_display_height = now.salida;
+	SetLodBias(now.alto, now.salida);
+	if (before.salida == 0 || before == now) return; // (the start's own)
+	// (KillFlip y RegisterFlip mandan un flip en blanco cada uno: el presentador deja lo ultimo en pantalla.)
+	g_hide_blank_until.store((start + std::chrono::milliseconds(1500)).time_since_epoch().count(), std::memory_order_relaxed);
+	// (Y la cache suelta despues las imagenes de los tamanos que ya no existen.)
+	g_old_sizes.store(static_cast<uint64_t>(before.salida) << 32u | before.alto, std::memory_order_relaxed);
+	g_old_sizes_seq.fetch_add(1, std::memory_order_release);
+	const auto asked = std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(g_vivo_asked_at.load(std::memory_order_relaxed)));
+	std::printf("[ajuste] tamano: salida %u -> %u, 3D %ux%u -> %ux%u; el juego lo rehace en este fotograma (%.1f ms despues de pedirlo; "
+	            "%.2f ms aqui; %zu tamanos de bufer)\n",
+	            before.salida, now.salida, before.ancho, before.alto, now.ancho, now.alto, std::chrono::duration<double, std::milli>(start - asked).count(),
+	            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), g_tamano.Alias() + 1);
+	std::fflush(stdout);
+}
+#endif
+
+// After PrepareOutputLive (its sites found and written as movs) and InstallWideOutput. No guest thread runs yet.
+void InstallLiveSize(Program* program) {
+	const char* why = nullptr;
+#if defined(_WIN32) && (defined(__clang__) || defined(__GNUC__))
+	const uint64_t screen = DemonsSoulsHdOutput::ScreenSizeSite();
+	static const uint8_t prologue[13] {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x48, 0x83, 0xec, 0x38};
+	// FUN_008ff080's own first bytes: the same build.
+	static const uint8_t alias[16] {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81, 0xec};
+	const auto within_line = [](uint64_t at) { return (at & 63u) <= 56u; };
+	if (screen == 0) why = "sin el tamano de la interfaz (otra version)";
+	else if (g_out_sites.setter == 0 || g_out_data.pair == 0 || g_live.constant == 0) why = "sin los sitios del tamano de salida";
+	else if (g_wide_output != 0 || g_wide_aspect != 0.0) why = "aspecto mas ancho que 16:9";
+	else if (program->base_vaddr != VivoBase) why = "el eboot no esta en 0x900000000";
+	else if (!within_line(screen)) why = "el tamano de la interfaz cruza una linea de cache";
+	else if (std::memcmp(reinterpret_cast<const void*>(VivoBase + AliasRva), alias, sizeof(alias)) != 0) why = "FUN_008ff080 no es la de 01.007.000";
+	else if (!RandoMsb::InstallStubBytes(DisplayModeRva, reinterpret_cast<uint64_t>(&OnDisplayMode), "[ajuste] resolucion en vivo (FUN_0090a600)",
+	                                     prologue, sizeof(prologue)))
+		why = "no se pudo poner el gancho de FUN_0090a600";
+	if (why == nullptr) {
+		const uint32_t most[2] {OutputWidth, OutputHeight};
+		std::memcpy(reinterpret_cast<void*>(g_out_data.context + 1), &most[0], sizeof(uint32_t));
+		std::memcpy(reinterpret_cast<void*>(g_out_data.context + 6), &most[1], sizeof(uint32_t));
+		(void)DemonsSoulsSuperResolution::SetLeastHeight(program, LeastRenderHeight);
+		g_live.least = LeastRenderHeight;
+		g_vivo.on    = true;
+		g_output_live.store(static_cast<uint64_t>(g_now_output.load().width) << 32u | g_now_output.load().height, std::memory_order_relaxed);
+		AskLiveSize(); // (the start's own size: the first frame gives a smaller output its part of the display buffers)
+		std::printf("[ajuste] resolucion en vivo lista: salida de 1080 a 2160 y 3D desde %u, subir y bajar (gancho en FUN_0090a600; contexto del "
+		            "reescalador y buferes de pantalla de 3840x2160)\n",
+		            LeastRenderHeight);
+		std::fflush(stdout);
+		return;
+	}
+#else
+	why = "solo en Windows";
+#endif
+	// (The display buffers were left at 3840x2160 for it: as before, the output's size.)
+	const auto buffers = GuestCode::Find(*program, GuestCode::Pattern(DemonsSoulsHdOutput::DisplayBuffer), 3);
+	for (const auto site: buffers) {
+		const Size size = g_now_output.load();
+		std::memcpy(reinterpret_cast<void*>(site + 1), &size.width, sizeof(uint32_t));
+		std::memcpy(reinterpret_cast<void*>(site + 6), &size.height, sizeof(uint32_t));
+	}
+	std::printf("[ajuste] resolucion en vivo como antes (hasta la del arranque): %s\n", why);
+	std::fflush(stdout);
+}
+} // namespace
+
+bool LiveSizeWanted() {
+#if defined(_WIN32)
+	static const bool wanted = [] {
+		const auto is = [](const char* name, const char* value) {
+			const char* v = std::getenv(name);
+			return v != nullptr && std::strcmp(v, value) == 0;
+		};
+		const char* aspect = std::getenv("KYTY_RENDER_ASPECT");
+		return AjusteVivo::Vivo() && is("KYTY_PANTALLA_VIVO", "1") && !is("KYTY_OUTPUT_LAYOUT", "hd") && (aspect == nullptr || *aspect == 0);
+	}();
+	return wanted;
+#else
+	return false;
+#endif
+}
+
+bool LiveSize() {
+	return g_vivo.on;
+}
+
+const char* SetSizeLive(uint32_t output, uint32_t render_height, uint32_t render_width) {
+	if (!g_vivo.on) return "la resolucion no se puede cambiar en vivo en esta partida";
+	if (output == 0 || render_height == 0) return "altura desconocida";
+	const uint32_t h    = std::clamp(output, DemonsSoulsHdOutput::HdHeight, OutputHeight);
+	Size           size = RenderSizeFor(std::clamp(render_height, LeastRenderHeight, h));
+	if (render_width != 0 && size.height == render_height && FitsRenderTargets(Size {render_width, render_height})) size.width = render_width;
+	g_now_output = Size {TamanoVivo::AnchoDe(h), h};
+	g_now_render = size;
+	if (!g_tamano.Pendiente() && g_tamano.Aplicado() == TamanoVivo::Tamano {h, size.width, size.height}) return nullptr; // (ya es el del juego)
+	AskLiveSize(); // (the output and the 3D at once: the game rebuilds one time)
+	return nullptr;
+}
+
+bool LiveSizePending() {
+	return g_vivo.on && g_tamano.Pendiente();
+}
+
+bool LiveSizeAsAsked() {
+	return g_tamano.Cumplido();
+}
+
+uint32_t LiveOutputApplied() {
+	return static_cast<uint32_t>(g_output_live.load(std::memory_order_relaxed));
+}
+
 uint32_t GameOutputWidth() {
-	return g_now_output.width != 0 ? g_now_output.width : (g_wide_output != 0 ? g_wide_output : OutputWidth);
+	return g_now_output.load().width != 0 ? g_now_output.load().width : (g_wide_output != 0 ? g_wide_output : OutputWidth);
 }
 
 uint32_t GameOutputHeight() {
-	return g_now_output.height != 0 ? g_now_output.height : OutputHeight;
+	return g_now_output.load().height != 0 ? g_now_output.load().height : OutputHeight;
 }
 
 uint32_t BootOutputHeight() {
+	if (g_vivo.on) return OutputHeight; // (menu-22: the display buffers and the upscaler's context are 3840x2160)
 	return g_boot_output_height != 0 ? g_boot_output_height : GameOutputHeight(); // (pantalla-vivo: the live maximum)
 }
 
 uint32_t RenderHeightNow() {
-	if (g_now_render.height != 0) return g_now_render.height;
+	if (g_now_render.load().height != 0) return g_now_render.load().height;
 	return DemonsSoulsSuperResolution::Active() ? TrinityHeight : RenderHeight;
 }
 
 uint32_t RenderWidthNow() {
-	if (g_now_render.width != 0) return g_now_render.width;
+	if (g_now_render.load().width != 0) return g_now_render.load().width;
 	return DemonsSoulsSuperResolution::Active() ? TrinityWidth : RenderWidth;
 }
 
@@ -521,6 +739,12 @@ bool SetRenderHeightLive(uint32_t height, uint32_t width) {
 	if (!FitsRenderTargets(size)) return false;
 	const Size before = {RenderWidthNow(), RenderHeightNow()};
 	if (before.width == size.width && before.height == size.height) return true;
+	if (g_vivo.on) { // (menu-22: the game's own thread takes it, whole, at its next frame)
+		if (size.height > GameOutputHeight()) return false;
+		g_now_render = size;
+		AskLiveSize();
+		return true;
+	}
 	namespace Mem = Libs::LibKernel::Memory;
 	const uint32_t pair[2] {size.width, size.height};
 	bool ok = Mem::TryWriteCpuBacking(g_live.constant, pair, sizeof(pair)) &&
@@ -549,7 +773,8 @@ bool SetRenderHeightLive(uint32_t height, uint32_t width) {
 }
 
 // One 8-byte store of an imm64 of the game's code (PrepareOutputLive checked it is within a cache line).
-static bool CodeWrite64(uint64_t at, uint64_t value) {
+namespace {
+bool CodeWrite64(uint64_t at, uint64_t value) {
 	namespace VM = Common::VirtualMemory;
 	VM::Mode old = VM::Mode::ExecuteRead;
 	if (!VM::Protect(at, 8, VM::Mode::ExecuteReadWrite, &old)) return false;
@@ -558,6 +783,7 @@ static bool CodeWrite64(uint64_t at, uint64_t value) {
 	(void)VM::FlushInstructionCache(at, 8);
 	return true;
 }
+} // namespace
 
 // (pantalla-vivo, traído de todojuegos67-bot/kytyps5, GPL-2.) KYTY_PANTALLA_VIVO=1: the game's frame after its upscaler
 // at `height` (16:9) while playing, up to the boot's output. Written: the record builders' fixed pair (PrepareOutputLive's
@@ -573,6 +799,18 @@ static bool CodeWrite64(uint64_t at, uint64_t value) {
 const char* SetOutputSizeLive(uint32_t height) {
 	if (const char* on = std::getenv("KYTY_PANTALLA_VIVO"); on == nullptr || std::strcmp(on, "1") != 0) return "apagado (KYTY_PANTALLA_VIVO)";
 	if (g_out_sites.setter == 0 || g_live.constant == 0) return "sin los sitios del tamano de salida (otra version, aspecto ancho o sin la ruta del reescalador)";
+	if (g_vivo.on) { // (menu-22) any height, up and down
+		const uint32_t h = std::clamp(height, DemonsSoulsHdOutput::HdHeight, OutputHeight);
+		if (height == 0) return "altura desconocida";
+		if (h == GameOutputHeight()) return nullptr;
+		const uint32_t ow = GameOutputWidth(), oh = GameOutputHeight();
+		g_now_output = Size {static_cast<uint32_t>(std::lround(h * 16.0 / 9.0 / 2.0)) * 2u, h};
+		if (g_now_render.load().height > h) g_now_render = RenderSizeFor(h); // (la 3D nunca por encima de su salida; el menu la pone despues)
+		AskLiveSize();
+		std::printf("[pantalla-vivo] salida %ux%u -> %ux%u pedida\n", ow, oh, g_now_output.load().width, g_now_output.load().height);
+		std::fflush(stdout);
+		return nullptr;
+	}
 	const uint32_t boot = BootOutputHeight();
 	if (height == 0 || height > boot) return "mayor que la salida del arranque (lo que el juego hizo una vez es de ese tamano)";
 	if (height < LeastRenderHeight) return "menor de 360";
@@ -589,7 +827,7 @@ const char* SetOutputSizeLive(uint32_t height) {
 	if (!CodeWrite64(g_out_sites.setter + 2, pair) || !CodeWrite64(g_out_sites.builder + 2, pair) ||
 	    !CodeWrite64(g_out_sites.query + 2, pair))
 		return "no se pudo escribir el codigo del juego (VirtualProtect)";
-	g_now_output = {width, height};
+	g_now_output = Size {width, height};
 	if (g_lod_display_height != 0) g_lod_display_height = height; // (texturas nitidas, as the old fork)
 	g_output_live.store(static_cast<uint64_t>(width) << 32u | height, std::memory_order_relaxed);
 	if (DemonsSoulsSuperResolution::Active()) SetLodBias(r3d, height);
