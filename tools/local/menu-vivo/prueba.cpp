@@ -314,6 +314,41 @@ void ProbarTamano(uint64_t cambios) {
 	            static_cast<unsigned long long>(rechazados));
 }
 
+// (parpadeo-23) El tamano del arranque: no hay nada a lo que volver, se repite hasta que entra; con un juego que nunca lo admite,
+// acaba en ReintentosInicio fotogramas y lo dice. Log 20261222-200949-871: fallo una vez y se dio por hecho.
+void ProbarArranque(uint64_t casos) {
+	uint64_t reintentos = 0, nunca = 0;
+	for (uint64_t i = 0; i < casos; ++i) {
+		TamanoVivo::Maquina maquina;
+		Juego               juego;
+		TamanoVivo::Tamano  antes;
+		auto                quiere = TamanoAlAzar();
+		const bool          jamas  = Suerte(0.02);
+		juego.fallo                = jamas ? 4.0 : Suerte(0.5) ? 0.0 : 0.6;
+		(void)maquina.Pedir(quiere);
+		for (uint32_t f = 0;; ++f) {
+			if (Suerte(0.05)) (void)maquina.Pedir(quiere = TamanoAlAzar()); // (el menu, antes de que entre)
+			const auto paso = maquina.Fotograma(juego, &antes);
+			if (paso == TamanoVivo::Paso::Hecho) {
+				EXIGE(!jamas && !maquina.Pendiente() && maquina.Aplicado() == quiere && antes.salida == 0, "arranque aplicado");
+				juego.Entero(quiere);
+				break;
+			}
+			if (paso == TamanoVivo::Paso::Rechazado) {
+				EXIGE(f == TamanoVivo::ReintentosInicio && maquina.Aplicado().salida == 0 && maquina.Fallos() == 1, "se rinde antes de tiempo o sin decirlo");
+				EXIGE(!maquina.Pendiente(), "se rinde y sigue pendiente");
+				++nunca;
+				break;
+			}
+			EXIGE(paso == TamanoVivo::Paso::Reintento && maquina.Pendiente() && maquina.Aplicado().salida == 0, "el arranque fallo y no se repite");
+			++reintentos;
+		}
+		EXIGE(juego.alias <= 5, "%u alias en el arranque", juego.alias);
+	}
+	std::printf("Arranque: %llu casos, %llu fotogramas repetidos, %llu que el juego nunca admitio\n", static_cast<unsigned long long>(casos),
+	            static_cast<unsigned long long>(reintentos), static_cast<unsigned long long>(nunca));
+}
+
 // ---------------------------------------------------------------- 3. Entre hilos (con TSan en run.sh)
 void ProbarHilos(uint64_t vueltas) {
 	setenv("KYTY_PRUEBA_A", "1", 1);
@@ -424,6 +459,7 @@ int main(int argc, char** argv) {
 	g_azar.seed(argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 22);
 	ProbarFg(cambios);
 	ProbarTamano(cambios);
+	ProbarArranque(cambios / 5);
 	ProbarRetiro(cambios);
 	ProbarHilos(cambios / 100 + 1000);
 	std::printf("TODO BIEN\n");
