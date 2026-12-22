@@ -1565,7 +1565,7 @@ const Row kRows[] = {
 	{{"Intro / Cruz (A): entrar", "Enter / Cross (A): go in", "Enter / X (A): entrar", "Entrée / Croix (A) : entrer", "Invio / Croce (A): entra", "Enter / Kreuz (A): betreten"}},
 	{{"no cuenta para el porcentaje", "not counted in the percentage", "não conta para a porcentagem", "non compté dans le pourcentage", "non conta per la percentuale", "zählt nicht für den Prozentsatz"}},
 	{{"Trofeo «Boss Rush» (oro): conseguido", "\"Boss Rush\" trophy (gold): earned", "Troféu \"Boss Rush\" (ouro): obtido", "Trophée « Boss Rush » (or) : obtenu", "Trofeo «Boss Rush» (oro): ottenuto", "Trophäe „Boss Rush“ (Gold): erhalten"}},
-	{{"Trofeo «Boss Rush» (oro): completa todos los jefes con viaje", "\"Boss Rush\" trophy (gold): complete every boss with a travel", "Troféu \"Boss Rush\" (ouro): conclua todos os chefes com viagem", "Trophée « Boss Rush » (or) : terminez tous les boss avec voyage", "Trofeo «Boss Rush» (oro): completa tutti i boss con viaggio", "Trophäe „Boss Rush“ (Gold): schließe alle Bosse mit Reise ab"}},
+	{{"Trofeo «Boss Rush» (oro): completa todos los jefes", "\"Boss Rush\" trophy (gold): complete every boss", "Troféu \"Boss Rush\" (ouro): conclua todos os chefes", "Trophée « Boss Rush » (or) : terminez tous les boss", "Trofeo «Boss Rush» (oro): completa tutti i boss", "Trophäe „Boss Rush“ (Gold): schließe alle Bosse ab"}},
 	{{"Palacio de Boletaria", "Boletarian Palace", "Palácio de Boletaria", "Palais de Boletaria", "Palazzo di Boletaria", "Boletarischer Palast"}},
 	{{"Mina de Piedra", "Stonefang Tunnel", "Túnel Presa de Pedra", "Tunnel de Croc-de-pierre", "Galleria di Zannapietra", "Steinzahntunnel"}},
 	{{"Torre de Latria", "Tower of Latria", "Torre de Latria", "Tour de Latria", "Torre di Latria", "Turm von Latria"}},
