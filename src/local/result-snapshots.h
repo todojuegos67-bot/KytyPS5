@@ -175,10 +175,40 @@ struct ResultSnapshots {
 		return key;
 	}
 
+	// KYTY_NOTAS_SUPER (render-22): the frame of the last mark in each 4 MiB superblock (hashed; one sharing another's entry
+	// only costs lookups: the frame never goes back, so the entry holds the latest of both). A write over many blocks
+	// passes a superblock with no mark in the last frames whole (EachMarkedPage), where it asked each of its 64 blocks:
+	// that loop was ~0.08 ms a frame of the render thread (profile 20261222-001148-755, NoteResultWrite).
+	std::array<uint64_t, 2048> super_marks {};
+
 	void NewFrame() { ++frame; }
 	void MarkRead(uint64_t address) {
 		const auto block       = address >> BlockBits;
 		marks[MarkHome(block)] = {block, frame};
+		super_marks[SuperHome(address >> SuperBits)] = frame;
+	}
+	// No block of `address`'s superblock was marked in the last frames (false: one may have been).
+	[[nodiscard]] bool SuperUnmarked(uint64_t address) const {
+		return frame - super_marks[SuperHome(address >> SuperBits)] > Recent;
+	}
+	// The pages of [lo, hi) (page aligned) marked lately in a block marked lately, in order, the first `most` of them:
+	// `note` called with each. `by_super`: the superblocks with no mark passed whole (the same pages).
+	template <typename Note>
+	void EachMarkedPage(uint64_t lo, uint64_t hi, uint64_t most, bool by_super, Note&& note) const {
+		constexpr uint64_t Block = uint64_t {1} << BlockBits, Super = uint64_t {1} << SuperBits;
+		uint64_t           seen  = 0;
+		for (uint64_t block = lo & ~(Block - 1); block < hi && seen < most; block += Block) {
+			if (by_super && SuperUnmarked(block)) {
+				block = (block | (Super - 1)) + 1 - Block; // (its last block: the loop goes on at the next superblock)
+				continue;
+			}
+			if (!Marked(block)) continue;
+			for (uint64_t page = std::max(block, lo); page < std::min(block + Block, hi) && seen < most; page += PageSize) {
+				if (!PageMarked(page)) continue;
+				++seen;
+				note(page);
+			}
+		}
 	}
 	void MarkReadPage(uint64_t address) {
 		const auto page                 = address >> PageBits;
@@ -340,6 +370,7 @@ struct ResultSnapshots {
 		index.Clear();
 		marks.fill({});
 		page_marks.fill({});
+		super_marks.fill(0);
 		blocks.fill(0);
 		supers.fill(0);
 		counted = 0;

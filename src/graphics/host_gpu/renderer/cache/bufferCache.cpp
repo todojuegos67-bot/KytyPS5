@@ -1447,16 +1447,34 @@ void BufferCache::NoteResultWrite(uint64_t vaddr, uint64_t size, const Buffer& b
 		const uint64_t lo = std::max(vaddr & ~RS::PageMask, (buffer.CpuAddress() + RS::PageMask) & ~RS::PageMask);
 		const uint64_t hi = std::min((vaddr + size + RS::PageMask) & ~RS::PageMask,
 		                             (buffer.CpuAddress() + buffer.Size()) & ~RS::PageMask);
-		constexpr uint64_t Block = uint64_t {1} << RS::BlockBits;
-		uint64_t           noted = 0, seen = 0;
-		for (uint64_t block = lo & ~(Block - 1); block < hi && seen < 256; block += Block) {
-			if (!snaps.Marked(block)) continue;
-			for (uint64_t page = std::max(block, lo); page < std::min(block + Block, hi) && seen < 256; page += RS::PageSize) {
-				if (!snaps.PageMarked(page)) continue;
-				++seen;
-				noted += snaps.Note(page, buffer.Handle(), buffer.Offset(page)) ? 1u : 0u;
-			}
+		// KYTY_NOTAS_SUPER (1 por defecto): los tramos de 4 MiB sin ninguna lectura del juego en los ultimos 8 fotogramas se
+		// pasan de una vez; las paginas apuntadas son las mismas. 0: bloque a bloque, como antes. 2: las dos maneras y
+		// comparar (una diferencia se dice en el log y vale la de antes).
+		static const uint32_t por_super = [] {
+			const char*    v = std::getenv("KYTY_NOTAS_SUPER");
+			const uint32_t m = v == nullptr || v[0] == '\0' ? 1u : v[0] == '2' ? 2u : v[0] == '1' ? 1u : 0u;
+			std::printf("[notas-super] KYTY_NOTAS_SUPER=%s: %s\n", v != nullptr ? v : "(sin poner, 1)",
+			            m == 0   ? "apagado (bloque a bloque, como antes)"
+			            : m == 2 ? "comprobando: las dos maneras y comparar"
+			                     : "encendido: tramos de 4 MiB sin lecturas pasados de una vez");
+			return m;
+		}();
+		if (por_super == 2) [[unlikely]] {
+			thread_local std::vector<uint64_t> antes, ahora;
+			antes.clear(), ahora.clear();
+			snaps.EachMarkedPage(lo, hi, 256, false, [&](uint64_t page) { antes.push_back(page); });
+			snaps.EachMarkedPage(lo, hi, 256, true, [&](uint64_t page) { ahora.push_back(page); });
+			static uint64_t comparadas = 0, distintas = 0;
+			if (antes != ahora && ++distintas <= 16)
+				std::printf("[notas-super] DISTINTO: escritura 0x%llx+0x%llx: %zu paginas antes, %zu ahora\n",
+				            static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(size), antes.size(), ahora.size());
+			if ((++comparadas & 0xfffffu) == 0)
+				std::printf("[notas-super] %llu escrituras comparadas, %llu distintas (deben ser 0)\n",
+				            static_cast<unsigned long long>(comparadas), static_cast<unsigned long long>(distintas));
 		}
+		uint64_t noted = 0;
+		snaps.EachMarkedPage(lo, hi, 256, por_super == 1,
+		                     [&](uint64_t page) { noted += snaps.Note(page, buffer.Handle(), buffer.Offset(page)) ? 1u : 0u; });
 		if (noted != 0) {
 			m_snap_pending = true;
 			RS::Count(RS::Notes, noted);

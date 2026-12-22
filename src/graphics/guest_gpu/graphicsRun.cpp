@@ -26,8 +26,10 @@
 #include "kernel/pthread.h"
 #include "libs/agc.h"
 #include "libs/errno.h"
+#include "loader/systemContent.h"
 
 #include "async-upload.h"
+#include "etiqueta-gpu.h"
 #include "live-trace.h"
 #include "live-trace-gpu.h"
 #include "live-census.h"
@@ -1031,7 +1033,60 @@ bool CommitGuardedCopyWrite(void* dst, const void* src, uint32_t size) {
 // #196: lit ground and water flickered white; the frame boundary's wait, 5c6f80fa, came after the labels). A
 // speculative translation's writes are made when it is committed (speculation-state.h), in order with its other
 // writes (Speculation::After drains the same way).
-static void WriteGuestMemory(void* dst, const void* src, uint32_t size) {
+//
+// `solo_gpu` (KYTY_ETIQUETA_GPU, local/etiqueta-gpu.h: WriteData): a label only the GPU's queues wait for, never the
+// game's CPU: it releases nothing to the game, so only the pending copies that read its bytes are made first.
+static uint32_t EtiquetaGpuModo() {
+	static const uint32_t modo = [] {
+		const char*    valor = std::getenv("KYTY_ETIQUETA_GPU");
+		const uint32_t pide  = EtiquetaGpu::ModoDe(valor);
+		std::string    titulo, version;
+		const bool     comprobada = Loader::SystemContentParamSfoGetString("TITLE_ID", &titulo) &&
+		                        Loader::SystemContentParamSfoGetString("APP_VER", &version) &&
+		                        EtiquetaGpu::VersionComprobada(titulo, version);
+		const uint32_t m = comprobada ? pide : static_cast<uint32_t>(EtiquetaGpu::Apagado);
+		std::printf("[etiqueta-gpu] KYTY_ETIQUETA_GPU=%s (%s %s): %s\n", valor != nullptr ? valor : "sin poner",
+		            titulo.c_str(), version.c_str(),
+		            m == EtiquetaGpu::Encendido ? "ENCENDIDO: las etiquetas de computo que solo lee la GPU no esperan a las copias de subida"
+		            : m == EtiquetaGpu::Medir   ? "MEDIDA: espera como antes y cronometra lo que se ahorraria"
+		            : !comprobada               ? "apagado: version del juego sin comprobar"
+		                                        : "apagado: como antes");
+		return m;
+	}();
+	return modo;
+}
+
+// The drain before the write (WriteGuestMemory), as the label is.
+static void EsperaCopias(const void* dst, uint32_t size, bool solo_gpu) {
+	const auto modo = EtiquetaGpuModo();
+	if (modo == EtiquetaGpu::Apagado) return AsyncUpload::Drain(/*serve=*/true);
+	auto&      cuenta    = EtiquetaGpu::g_cuenta;
+	const bool pendiente = AsyncUpload::g_used.load(std::memory_order_relaxed) &&
+	                       AsyncUpload::Get().Done() < AsyncUpload::Get().Pushed();
+	++(solo_gpu ? cuenta.etiquetas : cuenta.otras);
+	if (!pendiente) return; // (nothing to wait for, whichever wait)
+	const auto desde = std::chrono::steady_clock::now();
+	const auto ns    = [&] { return static_cast<uint64_t>((std::chrono::steady_clock::now() - desde).count()); };
+	if (!solo_gpu) {
+		AsyncUpload::Drain(/*serve=*/true);
+		++cuenta.otras_esperan, cuenta.ns_otras += ns();
+		return;
+	}
+	++cuenta.con_pendientes;
+	if (modo == EtiquetaGpu::Medir) {
+		AsyncUpload::Drain(/*serve=*/true);
+		cuenta.ns_medidos += ns();
+		return;
+	}
+	// (A pending copy of these bytes takes their old value, as with the whole queue drained.)
+	const auto address = reinterpret_cast<uint64_t>(dst);
+	if (const auto hasta = AsyncUpload::Get().PendingOn(address, size); hasta != 0) {
+		AsyncUpload::Wait(hasta);
+		++cuenta.por_solape, cuenta.ns_solape += ns();
+	}
+}
+
+static void WriteGuestMemory(void* dst, const void* src, uint32_t size, bool solo_gpu = false) {
 	// (A state pass's: its record keeps it.)
 	if (auto* record = Spec::Record()) {
 		for (uint32_t offset = 0; offset < size; offset += 4) {
@@ -1051,7 +1106,7 @@ static void WriteGuestMemory(void* dst, const void* src, uint32_t size) {
 			// (The scout sees a guarded write as an unguarded one: its bytes from `src`, guest memory may not show them yet.)
 			if (Scout::Running()) Scout::NoteWrite(dst, size, src);
 		} else {
-			AsyncUpload::Drain(/*serve=*/true);
+			EsperaCopias(dst, size, solo_gpu);
 			// (Only what changes, Spec::HostWriteParts: compared where reading it faults nothing back from the GPU.)
 			Spec::HostWriteParts parts;
 			if (!Libs::LibKernel::Memory::ReadFaults(reinterpret_cast<uint64_t>(dst), size))
@@ -1213,7 +1268,10 @@ void CommandProcessor::WriteData(uint32_t* dst, const uint32_t* src, uint32_t dw
 	if (write_one_address) {
 		WriteGuestMemory(dst, src + dw_num - 1, sizeof(uint32_t));
 	} else {
-		WriteGuestMemory(dst, src, dw_num * sizeof(uint32_t));
+		// (KYTY_ETIQUETA_GPU: the compute queues' labels no CPU code of the game reads.)
+		const bool solo_gpu = EtiquetaGpu::SoloLaLeeLaGpu(IsAsyncComputeQueue(), dst_sel, write_one_address,
+		                                                  reinterpret_cast<uint64_t>(dst), dw_num, src);
+		WriteGuestMemory(dst, src, dw_num * sizeof(uint32_t), solo_gpu);
 	}
 }
 
@@ -1821,6 +1879,7 @@ bool GuestGpu::Process(Submission& submission) {
 		// for a frame on a fast PC with the game's async compute (issue #196). Without deferred submits each submission
 		// drained them; the boundary waits here only for the copies recorded since the last one.
 		AsyncUpload::Drain(/*serve=*/true);
+		EtiquetaGpu::Informe(EtiquetaGpuModo(), LiveControl::g_flips.load(std::memory_order_relaxed));
 		Common::LockGuard lock(m_queue_mutex);
 		EXIT_IF(submission.frame_epoch != m_consumed_frame);
 		++m_done_num;

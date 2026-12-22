@@ -1583,7 +1583,18 @@ bool IsUniqueGuestBackingRange(uint64_t vaddr, uint64_t size) {
 }
 
 bool IsUniqueGuestBackingRangeAcrossMappings(uint64_t vaddr, uint64_t size) {
-	return g_guest_address_space != nullptr && g_guest_address_space->IsUniqueBackingRangeAcrossMappings(vaddr, size);
+	if (g_guest_address_space == nullptr) return false;
+	// KYTY_COPIA_UNICA (render-22, 1 por defecto; 0 como antes): primero la pregunta de un solo mapeo, que recuerda por hilo
+	// si el mapeo entero es unico (IsUniqueRange) y no recorre el arbol de cobertura en cada copia lineal (~700 por
+	// fotograma, tres preguntas cada una; perfil 20261222-001148-755: 0,07 ms por fotograma, mas de la mitad en ese arbol). Un si
+	// suyo es un si de esta: un rango dentro de un solo mapeo es el primer y unico trozo de su recorrido, con la misma prueba.
+	// Un no (varios mapeos, o un byte con dos) lo decide el recorrido de siempre.
+	static const bool corta = [] {
+		const char* value = std::getenv("KYTY_COPIA_UNICA");
+		return value == nullptr || value[0] != '0';
+	}();
+	if (corta && g_guest_address_space->IsUniqueBackingRange(vaddr, size)) return true;
+	return g_guest_address_space->IsUniqueBackingRangeAcrossMappings(vaddr, size);
 }
 
 void PostLevelUploadAhead(uint64_t vaddr, uint64_t size) {
