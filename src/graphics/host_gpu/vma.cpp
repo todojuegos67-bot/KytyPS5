@@ -732,7 +732,8 @@ void GraphicContext::SizesChanged() {
 	// (Apagado o encendido al arrancar se queda asi: de ello dependen los pools hechos entonces.)
 	const uint64_t tope = g_total_cap_bytes.load(std::memory_order_relaxed);
 	if (tope != 0 && cap != 0) g_total_cap_bytes.store(cap, std::memory_order_relaxed);
-	TrimImagePool();
+	// (rev-22) Las guardadas, en el hilo que destruye: aqui (presentacion) y con su cerrojo paraban al de la GPU decenas de ms.
+	(void)TrimIdleImagePool(UINT64_MAX, 0, UINT32_MAX);
 	std::printf("[ajuste] memoria de video: tope total %" PRIu64 " -> %" PRIu64 " MiB, %" PRIu64 " MiB para FG y reescalado, tarjeta %s%s\n",
 	            tope >> 20u, g_total_cap_bytes.load(std::memory_order_relaxed) >> 20u, reserved >> 20u, small ? "justa" : "holgada",
 	            small != era ? " (cambia)" : "");
