@@ -193,6 +193,8 @@ void CoreCounts(uint32_t& performance_cores, uint32_t& performance_logical, uint
 // The calling thread above the normal priority of the game's threads (Windows: THREAD_PRIORITY_HIGHEST; Linux:
 // nice -10 where the nice limit allows, unless KYTY_LINUX_FAST_LOCKS=0): the render thread, which every frame waits for, is not time-sliced against them on its CPUs.
 void MakeCriticalThread();
+// (menu-22) The calling thread back at the normal priority (what raised it was switched off while playing).
+void MakeNormalThread();
 // The calling thread above the game's threads but below the render thread (Windows: THREAD_PRIORITY_ABOVE_NORMAL; Linux:
 // unchanged, not measured there): the upload worker, which holds the guest address space's lock while it protects pages.
 void MakeAboveGameThread();
@@ -229,6 +231,8 @@ void ReturnFocus(void* window);
 // D3DKMTWaitForVerticalBlankEvent on the window's display, again when the window moves to another one); a window
 // passed again replaces the first. false where there are none.
 bool StartDisplayVblanks(void* window);
+// (menu-22) Nobody keeps to the display any more: its thread sleeps (StartDisplayVblanks wakes it).
+void StopDisplayVblanks();
 // Waits up to `timeout_us` for a display vblank after the `seen`th one; `seen` then counts it. Several that came while
 // the caller was away are taken one call each (four at most). false on a timeout or without StartDisplayVblanks.
 bool WaitDisplayVblank(uint64_t& seen, uint32_t timeout_us);

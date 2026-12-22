@@ -398,6 +398,13 @@ public:
 	// RefreshTextureLevels does at its first view of them, so that view finds them current.
 	void UploadLevelAhead(uint64_t vaddr, uint64_t size);
 	void ProcessDownloadImages();
+	// (menu-22) The images of the output and 3D sizes the menu left while playing, freed once the game does not use them.
+	void RetireOldSizes(uint64_t tick);
+	struct {
+		std::array<uint64_t, 4> sizes {}; // output height << 32 | render height, the last changes'
+		uint32_t                count = 0, seq = 0, passes = 0;
+		uint64_t                tick = 0, frame = 0;
+	} m_old_sizes;
 	void RunGarbageCollector();
 	// (vram-prop) Mundo-retiro y linea [vram-prop] (KYTY_VRAM_PROPORCIONAL; local/vram-prop.h).
 	void VramPropPass(uint64_t tick, uint64_t above);

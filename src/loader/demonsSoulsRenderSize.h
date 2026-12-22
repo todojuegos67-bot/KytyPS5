@@ -65,11 +65,28 @@ int                    DisplayModeNow();
 uint32_t               RenderHeightReal();
 bool                   SetRenderHeightLive(uint32_t height, uint32_t width = 0);
 const char*            SetOutputSizeLive(uint32_t height);
-inline uint32_t        g_lod_render_height = 0, g_lod_display_height = 0;
+inline std::atomic<uint32_t> g_lod_render_height {0}, g_lod_display_height {0};
 inline std::atomic<uint32_t> g_swapchain_width {0}, g_swapchain_height {0}; // the swapchain's size (swapchain.cpp)
 // (pantalla-vivo, traído de todojuegos67-bot/kytyps5, GPL-2) SetOutputSizeLive's output, width << 32 | height, for the
 // PSML packets and mip bias (libs/libPsml.cpp); 0: each context's own size.
 inline std::atomic<uint64_t> g_output_live {0};
+// (menu-22, KYTY_MENU_VIVO) The output and the 3D changed while playing, up and down. LiveSizeWanted: asked for at start (the
+// PS5 Pro path's places are then always the ones a change writes); LiveSize: in place - SetOutputSizeLive and
+// SetRenderHeightLive only ask, the game's render thread takes the last one asked at its next frame (never lost in a load or
+// a movie: it stays asked). LiveSizePending: not taken yet. LiveSizeAsAsked: the last one asked is the one in place (false: refused, the one before stayed).
+[[nodiscard]] bool     LiveSizeWanted();
+[[nodiscard]] bool     LiveSize();
+[[nodiscard]] bool     LiveSizePending();
+// Both asked at once (render_width 0: 16:9). null: asked, or already so; else why not.
+const char*            SetSizeLive(uint32_t output, uint32_t render_height, uint32_t render_width = 0);
+[[nodiscard]] uint32_t LiveOutputApplied();
+[[nodiscard]] bool     LiveSizeAsAsked();
+// The game sends a blank flip or two while it rebuilds: until then (steady_clock) the presenter leaves the last frame shown.
+inline std::atomic<int64_t>  g_hide_blank_until {0};
+// The sizes just left, output height << 32 | render height, and their count: the texture cache frees their images.
+inline std::atomic<uint64_t> g_old_sizes {0};
+inline std::atomic<uint32_t> g_old_sizes_seq {0}, g_old_images_freed {0};
+inline std::atomic<uint64_t> g_old_bytes_freed {0};
 // The aspect the 3D is rendered at when KYTY_RENDER_ASPECT took effect (Install), else 0 (the game's 16:9).
 [[nodiscard]] double WideAspect();
 // The game's output's width when the wide output took effect (Install), else 0 (the game's 3840).
@@ -135,6 +152,12 @@ struct Size {
 	uint32_t width  = 0;
 	uint32_t height = 0;
 };
+// The super resolution takes a third of the output's height (DLSS's ultra performance) or half of it and more: a height
+// between the two goes up to the half, one below the third up to it. (Install, and the menu's live changes.)
+inline uint32_t FitSuperResolution(uint32_t height, uint32_t output) {
+	const uint32_t third = output / 3, half = output / 2;
+	return height < third ? third : height > third && height < half ? half : height;
+}
 inline Size RenderSizeFor(uint32_t height, double aspect = GameAspect) {
 	if (height < LeastRenderHeight || height > OutputHeight) return {};
 	const auto width = static_cast<uint32_t>(std::lround(height * aspect / 8.0)) * 8u;

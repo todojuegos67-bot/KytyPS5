@@ -6,6 +6,7 @@
 #include "common/threads.h"
 #include "graphics/host_gpu/vulkanCommon.h" // IWYU pragma: export
 
+#include <atomic>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -253,7 +254,10 @@ struct GraphicContext {
 	// KYTY_SIMULATE_VRAM_MB: the video memory taken at start-up (left out of the budget and usage above).
 	// A budget under 12 GiB (CreateAllocator): less than the game's working set (Boletaria ~11 GB). Textures yield video
 	// memory to render targets and buffers (CreateImage); the pipeline warmup leaves its pipelines to first use.
-	bool                          small_video_memory = false;
+	std::atomic<bool>             small_video_memory {false};
+	// (menu-22) La resolucion o la frame generation cambiaron con el juego en marcha: lo de arriba y el tope total
+	// (KYTY_VRAM_TOTAL_MIB) como los pondria un arranque con los ajustes de ahora, y fuera las imagenes guardadas para reutilizar.
+	void                          SizesChanged();
 	// The default of the reduced texture levels (KYTY_TEXTURE_REDUCE, vma.cpp): a card of 12 GiB of video memory or
 	// less, by its size, not its budget, which other programs and frame generation move (issue #215: a 16 GB RTX 5080 at
 	// 12.06-12.21 GiB of budget, DLSS-G and DLSS on, ran with full textures at 11.7 GiB in use and no frame drops).

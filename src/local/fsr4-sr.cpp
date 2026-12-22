@@ -1,5 +1,6 @@
 // Traído de todojuegos67-bot/kytyps5 (kyty-base-multihilo, GPL-2): nuestro FSR 4 (modelo INT8 v07 de AMD, MIT), adaptado al
 // fork: sin local-pass-cache (cache de pipelines del contexto), sin rt-reflections ni vram-emu ni la sonda de nitidez.
+#include "local/ajuste-vivo.h" // (menu-22)
 #include "fsr4-sr.h"
 // AMD FSR 4 (source-v07 INT8 / DOT4 model) on the PS5 Pro path: see fsr4-sr.h. The runtime is ours (KytyPS5, GPL-2.0);
 // the model's SPIR-V and weights are AMD's (MIT, fsr4_shaders/LICENSE-FSR4-v07.txt). The dispatch sizes, the constant
@@ -55,8 +56,9 @@ bool EnvOn(const char* name, bool fallback) {
 }
 
 int RequestedPreset() {
-	static const int preset = [] {
-		const char* value = std::getenv("KYTY_FSR4_PRESET");
+	static AjusteVivo::Cache<int> preset; // (menu-22: la calidad cambia en vivo; Upscale rehace el modelo si es otro)
+	return AjusteVivo::Leer(preset, []() -> int {
+		const char* value = AjusteVivo::Env("KYTY_FSR4_PRESET");
 		const std::string v = value != nullptr ? value : "";
 		if (v.empty()) return 1;
 		if (v == "auto") return PresetAuto;
@@ -67,8 +69,7 @@ int RequestedPreset() {
 		std::printf("FSR 4: KYTY_FSR4_PRESET=%s unknown (native, quality, balanced, performance, ultraperf, drs, auto): quality\n",
 		            v.c_str());
 		return 1;
-	}();
-	return preset;
+	});
 }
 
 // AMD's own choice by the ratio (ffx_provider_fsr4 Dispatch).
@@ -792,9 +793,10 @@ void Probe(vk::CommandBuffer command, const UpscaleDesc& desc, vk::Extent2D targ
 float Sharpness() {
 	// KYTY_FSR4_SHARPNESS=<0..1>, else the launcher's KYTY_UPSCALE_SHARPNESS in full as FSR 3.1 takes it (10-28: half
 	// of it, on top of the blur of a linear 1080 -> 2160 -> 1080, looked like no sharpening at all), else 0.3.
-	static const float amount = [] {
+	static AjusteVivo::Cache<float> amount; // (menu-22)
+	return AjusteVivo::Leer(amount, []() -> float {
 		const auto read = [](const char* name, float& out) {
-			const char* value = std::getenv(name);
+			const char* value = AjusteVivo::Env(name);
 			if (value == nullptr || *value == '\0') return false;
 			out = std::clamp(static_cast<float>(std::atof(value)), 0.0f, 1.0f);
 			return true;
@@ -803,8 +805,7 @@ float Sharpness() {
 		if (read("KYTY_FSR4_SHARPNESS", v)) return v;
 		if (read("KYTY_UPSCALE_SHARPNESS", v)) return v;
 		return 0.3f;
-	}();
-	return amount;
+	});
 }
 
 bool SrPathWanted() {
@@ -966,11 +967,12 @@ bool Upscale(GraphicContext& graphics, const UpscaleDesc& desc) {
 	// the model made 3840x2160 from 720 (a 3x ratio, the 2160 variant) only for the presenter to shrink it back to
 	// 1080: wasteful and soft. KYTY_FSR4_OUT_DISPLAY=0: the game's output size as before.
 	const vk::Extent2D target = [&] {
-		static const uint32_t display = [] {
-			const char* value = std::getenv("KYTY_DISPLAY_HEIGHT");
+		static AjusteVivo::Cache<uint32_t> display_now; // (menu-22: la resolucion elegida cambia en vivo)
+		const uint32_t display = AjusteVivo::Leer(display_now, []() -> uint32_t {
+			const char* value = AjusteVivo::Env("KYTY_DISPLAY_HEIGHT");
 			if (value != nullptr && *value != '\0') return static_cast<uint32_t>(std::max(0, std::atoi(value)));
 			return 0u; // (fork: the launcher sets KYTY_DISPLAY_HEIGHT)
-		}();
+		});
 		static const bool on = EnvOn("KYTY_FSR4_OUT_DISPLAY", true);
 		if (!on || display < 360 || display >= desc.upscale.height || display < desc.render.height) return desc.upscale;
 		const auto width = (static_cast<uint32_t>(std::lround(static_cast<double>(display) * desc.upscale.width / desc.upscale.height)) + 1u) & ~1u;

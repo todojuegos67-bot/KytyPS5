@@ -455,6 +455,8 @@ void        Res3DChosen(Settings* settings, const std::string& old_res, const ch
 void RtAllOff(Settings* settings);
 // Souls ligero / equilibrado / PC low profile: frame generation fixed at AMD x2, the game at 30 / 45 / 30.
 bool FixedFg(const Settings& settings);
+// (menu-22) Los fps reales fijos con FG x2: 30 / 40 / 45 (un Modo Souls de FG fija, o frame_generation=amd-30x2...); 0: sin fijar.
+int FgFijaRitmo(const Settings& settings);
 
 // (trucos-online) Cheats and online are mutually exclusive. MarkCheatsUsed: a cheat action succeeded in this process
 // (souls set, Nivel personaje applied, something from Armas y objetos; a switch on counts only while it is on); logged once. CheatsUsed: that happened, so

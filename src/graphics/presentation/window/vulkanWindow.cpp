@@ -1034,7 +1034,8 @@ static vk::Device VulkanCreateDevice(vk::PhysicalDevice physical_device, const V
 		// allows a compute present queue the engine does not use, and the engine's own queue as the game queue:
 		// VkFrameInterpolationInfoFFX). KYTY_FSR_COMPUTE_PRESENT=1: that layout on any GPU, with one graphics queue (a
 		// test).
-		if (Libs::Graphics::FrameGen::UsesFsr()) {
+		// (menu-22) Tambien si solo esta preparada para encenderse desde el menu (FsrPreparada): colas sin nada dentro.
+		if (Libs::Graphics::FrameGen::FsrPreparada()) {
 			static const bool compute_present_forced = [] {
 				const char* value = std::getenv("KYTY_FSR_COMPUTE_PRESENT");
 				return value != nullptr && value[0] == '1';
@@ -2052,13 +2053,13 @@ void WindowContext::CreateVulkan() {
 		}
 		// KYTY_FRAMEGEN: Streamline enables VK_NV_low_latency2 (Reflex) without the present-id
 		// extension it requires; current drivers then refuse the device.
-		if (FrameGen::Requested() && HasExtension(available_extensions, VK_KHR_PRESENT_ID_EXTENSION_NAME)) {
+		if ((FrameGen::Requested() || FrameGen::DlssgPreparada()) && HasExtension(available_extensions, VK_KHR_PRESENT_ID_EXTENSION_NAME)) {
 			device_extensions.push_back(VK_KHR_PRESENT_ID_EXTENSION_NAME);
 		}
 		// KYTY_FRAMEGEN_BACKEND=fsr: FidelityFX's Vulkan backend calls the functions of the extensions the GPU offers, not
 		// of those the device enabled (its GPU breadcrumbs: vkGetBufferMemoryRequirements2KHR, vkCmdWriteBufferMarker2AMD;
 		// without them a call through a null pointer as its frame generation context was made).
-		if (FrameGen::UsesFsr()) {
+		if (FrameGen::FsrPreparada()) {
 			for (const auto* extension: {VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME, VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME,
 			                             VK_AMD_BUFFER_MARKER_EXTENSION_NAME, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME}) {
 				if (HasExtension(available_extensions, extension) && !HasExtension(device_extensions, extension)) {
@@ -2132,6 +2133,12 @@ void WindowContext::CreateVulkan() {
 			     "frame generation (launcher: Frame generation -> Off). KYTY_FRAMEGEN_VERBOSE=1 logs why the driver "
 			     "refused it.%s\n",
 			     frame_gen_problem.empty() ? "" : ": ", frame_gen_problem.c_str(), FrameGen::RefusedDeviceAdvice().c_str());
+		}
+		if (FrameGen::PreparadaSinLanzar()) { // (menu-22: el proximo arranque no la prepara)
+			FrameGen::NotaDispositivoRechazado();
+			EXIT("El driver no creo el dispositivo de Vulkan con DLSS frame generation preparada para el menu%s%s. Vuelve a "
+			     "abrir el juego: arrancara sin prepararla (fg-en-vivo-dlssg-no.txt)\n",
+			     frame_gen_problem.empty() ? "" : ": ", frame_gen_problem.c_str());
 		}
 		EXIT("Could not create device");
 	}

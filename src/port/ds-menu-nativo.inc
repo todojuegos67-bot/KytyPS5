@@ -299,6 +299,7 @@ struct Row {
 	bool             live = false;
 };
 
+std::string FgDe(const Settings& s); // (menu-22) abajo
 std::vector<Row> BuildRows(const Settings& s) {
 	std::vector<Row> rows;
 	const auto       find = [](const std::vector<Opt>& o, const std::string& id) {
@@ -344,15 +345,15 @@ std::vector<Row> BuildRows(const Settings& s) {
 	}
 	{
 		Row r {I18n::T("Frame generation"), I18n::T("AMD: todas las gráficas. DLSS: NVIDIA RTX 40/50. Se aplica al reiniciar el juego.")};
-		if (FixedFg(s)) r.opts.push_back({s.framegen, I18n::T("Fija (Modo Souls): AMD x2")});
+		if (FixedFg(s) && !Ajuste::EnVivo()) r.opts.push_back({s.framegen, I18n::T("Fija (Modo Souls): AMD x2")});
 		else
-			for (const char* id: {"sin-fg", "clasico-60", "amd-x2", "amd-x3", "amd-x4", "amd-dinamico", "dlss-x2", "dlss-x3", "dlss-x4", "dlss-dinamico"}) // (modo-60)
+			for (const char* id: {"sin-fg", "clasico-60", "amd-x2", "amd-x3", "amd-x4", "amd-dinamico", "amd-30x2", "amd-40x2", "amd-45x2", "dlss-x2", "dlss-x3", "dlss-x4", "dlss-dinamico"}) // (modo-60)
 				if (g_rt.pc.nvidia || std::strncmp(id, "dlss", 4) != 0) r.opts.push_back({id, I18n::T(FrameGenLabel(id))});
-		r.cur  = find(r.opts, s.framegen);
+		r.cur  = find(r.opts, Ajuste::EnVivo() ? FgDe(s) : s.framegen); // (menu-22: un Modo Souls de FG fija, su ritmo)
 		r.kind = 4;
 		rows.push_back(std::move(r));
 	}
-	if (const int max_gen = FixedFg(g_rt.launched) ? 0 : FixedDlssGenerated(g_rt.launched.framegen); max_gen > 1 && s.framegen == g_rt.launched.framegen) {
+	if (const int max_gen = FixedFg(g_rt.launched) || Ajuste::EnVivo() ? 0 : FixedDlssGenerated(g_rt.launched.framegen); max_gen > 1 && s.framegen == g_rt.launched.framegen) {
 		Row r {I18n::T("Multiplicador FG"), I18n::T("Frames generados por cada frame real. Al momento.")};
 		for (int g = 1; g <= max_gen; g++) r.opts.push_back({std::to_string(g), "x" + std::to_string(g + 1)});
 		if (g_fg_live == 0) g_fg_live = max_gen;
@@ -395,6 +396,7 @@ void Change(const Row& r, int dir) {
 	Settings& s   = g_edit;
 	switch (r.kind) {
 		case 0:
+			if (Ajuste::EnVivo()) SalirDeModo3D(&s); // (menu-22)
 			if (s.fullscreen) s.resolution = id;
 			else if (int w = 0, h = 0; std::sscanf(id.c_str(), "%dx%d", &w, &h) == 2) s.width = w, s.height = h;
 			break;
@@ -412,7 +414,11 @@ void Change(const Row& r, int dir) {
 			break;
 		case 3: s.sharpness = id; break;
 		case 4:
-			if (FixedFg(s)) return;
+			if (FixedFg(s)) {
+				if (!Ajuste::EnVivo()) return;
+				SalirDeFgFija(&s, id); // (menu-22)
+				break;
+			}
 			s.framegen = id;
 			break;
 		case 5:
@@ -431,6 +437,7 @@ void Change(const Row& r, int dir) {
 		}
 	}
 	ApplyLive(s);
+	(void)Ajuste::Aplicar("panel del menu del juego"); // (menu-22)
 	SaveChanged(true);
 	Settings n2      = s;
 	n2.game_settings = g_rt.launched.game_settings; // (the game's switches above are live)
@@ -555,14 +562,19 @@ std::string              g_screen_pending; // (the resolution saved for the next
 const Choice kSrQuality[] = {{"1.0", "Nativa (AA)"}, {"1.3", "Ultra calidad"}, {"1.5", "Calidad"}, {"1.72", "Equilibrado"},
                              {"2.0", "Rendimiento"}, {"3.0", "Ultra rendimiento"}};
 uint32_t SrDisplayHeight();
+bool VivoTamano() { return Ajuste::EnVivo() && Loader::DemonsSoulsRenderSize::LiveSize(); } // (menu-22)
 // (modo-grafico final, 09/12) With a graphics mode: 3D = the mode's height / the chosen quality's ratio (DLAA / native:
 // the mode's), the upscaler always from it to the output (the chosen screen, 4K by DSR). DLSS: the nearest height
 // NGX takes at that output (LauncherRenderHeight). No mode: `fallback`.
 uint32_t ModeRender3D(const std::string& up, double ratio, uint32_t fallback);
 uint32_t SrDisplayHeight() {
+	// (menu-22) La altura de la que salen las calidades: la resolucion elegida, como en BuildLaunch (el juego puede componer
+	// el HUD a la del escritorio, mas alta).
+	if (VivoTamano()) return static_cast<uint32_t>(g_edit.render3d > 0 && Ps5Fixed3D(g_edit.ps5_mode) > 0 && !SoulsOwnResolution(g_edit.souls_mode)
+	                                                   ? std::min(2160, g_edit.render3d) : OutputHeight(g_edit, g_rt.pc));
 	// (pantalla-vivo) the game's frame after its upscaler when the launcher set it (and as the menu changed it live)
 	if (const uint32_t g = Loader::DemonsSoulsRenderSize::GameOutputHeight(); g != 0) return g;
-	const uint32_t d = Loader::DemonsSoulsRenderSize::g_lod_display_height;
+	const uint32_t d = Loader::DemonsSoulsRenderSize::g_lod_display_height.load();
 	return d != 0 ? d : 2160u;
 }
 // (reescalado-vivo) Reescalador: live. Every upscaler is made ready at start (KYTY_UPSCALERS_LIVE, ds-settings.cpp; DLSS's
@@ -615,6 +627,12 @@ const Choice kFgOnOff[] = {{"0", "Apagada"}, {"1", "Encendida"}};
 const Choice kFgNueva[] = {{"sin-fg", "Apagada"}};
 // (modo-60) Lanzado con 60 FPS clasico (sin FG; vblank 60 desde el arranque): la fila lo muestra, fija (se cambia en el
 // lanzador o en el menu F1, al reiniciar).
+// (menu-22) Todas, al momento, se lanzara como se lanzara (Ajuste::Aplicar). Las de DLSS solo en NVIDIA.
+const Choice kFgVivo[] = {{"sin-fg", "Apagada (FPS desbloqueados)"}, {"clasico-60", "60 FPS cl\xC3\xA1sico"}, {"amd-x2", "AMD x2"}, {"amd-x3", "AMD x3"},
+                          {"amd-x4", "AMD x4"}, {"amd-dinamico", "AMD din\xC3\xA1mica (x2-x4)"}, {"amd-30x2", "AMD 30x2"}, {"amd-40x2", "AMD 40x2"},
+                          {"amd-45x2", "AMD 45x2"}, {"dlss-x2", "DLSS x2"}, {"dlss-x3", "DLSS x3"}, {"dlss-x4", "DLSS x4"}, {"dlss-dinamico", "DLSS din\xC3\xA1mica (x2-x4)"}};
+constexpr int kFgVivoAmd = 9; // (sin las de DLSS)
+std::string FgDe(const Settings& s) { return FixedFg(s) ? "amd-" + std::to_string(FgFijaRitmo(s)) + "x2" : s.framegen.empty() ? std::string("sin-fg") : s.framegen; }
 const Choice kFg60[] = {{"clasico-60", "60 FPS cl\xC3\xA1sico"}};
 std::string FgLaunched() { // (lo que BuildLaunch lanzo de verdad)
 	const Settings& l = g_rt.launched;
@@ -1062,6 +1080,12 @@ int NIndex(const NRow& r, const Settings& s) {
 		return 0;
 	}
 	if (r.live == 'g') { // (Frame generation: lo que corre ahora)
+		if (r.choices == kFgVivo) { // (menu-22)
+			const std::string fg = FgDe(s);
+			for (int i = 0; i < r.count; i++)
+				if (fg == r.choices[i].id) return i;
+			return 0;
+		}
 		if (r.choices == kFgFija || r.choices == kFg60) return 0; // (modo-60)
 		if (r.choices == kFgNueva) {
 			for (int i = 0; i < r.count; i++)
@@ -1073,6 +1097,12 @@ int NIndex(const NRow& r, const Settings& s) {
 		return 1;
 	}
 	if (r.live == 's') { // (pantalla 1) Resolución de pantalla: settings.ini's
+		if (VivoTamano()) { // (menu-22: la elegida, o la base del Modo grafico)
+			const std::string base = Ps5BaseResolution(Ps5ModeOf(s)), v = s.render3d > 0 && !base.empty() ? base : ScreenValue(s);
+			for (int i = 0; i < r.count; i++)
+				if (v == r.choices[i].id) return i;
+			return 0;
+		}
 		// (12-10 c, el usuario: "solo pone en las metricas que si pero no es verdad") La fila muestra la salida REAL del juego
 		// (la de uso ahora), nunca la base de un modo elegido sin aplicar.
 		if (const uint32_t gh = Loader::DemonsSoulsRenderSize::GameOutputHeight(); gh != 0 && &s == &g_edit) {
@@ -1084,6 +1114,15 @@ int NIndex(const NRow& r, const Settings& s) {
 		for (int i = 0; i < r.count; i++)
 			if (v == r.choices[i].id) return i;
 		return 0;
+	}
+	if (r.str == nullptr && VivoTamano()) { // (menu-22) Calidad: la guardada, por su ratio
+		double ratio = 1.0;
+		for (int i = 0; i < kResModeCount; i++)
+			if (s.res == kResModes[i].id && kResModes[i].upscaler[0] != '\0') ratio = kResModes[i].value;
+		int best = 0;
+		for (int i = 0; i < r.count; i++)
+			if (std::fabs(std::atof(r.choices[i].id) - ratio) < std::fabs(std::atof(r.choices[best].id) - ratio)) best = i;
+		return best;
 	}
 	if (r.str == nullptr) { // (Calidad del reescalado: the preset whose launcher height is the one in effect, the nearest)
 		const int now  = static_cast<int>(Loader::DemonsSoulsRenderSize::RenderHeightNow());
@@ -1114,9 +1153,16 @@ void InstallNative() {
 		// juego hizo UNA vez al arrancar es de ese tamano: [Ghidra] FUN_00bd0eb0 / FUN_00dedb80 piden FUN_0090ab90 en sus
 		// constructores y nadie los rehace). Sin el: BLOQUEADA en la que esta en uso (se cambia en el lanzador).
 		const std::string in_use = ScreenValue(g_rt.launched);
+		// (menu-22) En vivo, arriba y abajo: la lista entera, y 1080 / 1440 / 4K aunque el monitor no las ofrezca (por encima del
+		// escritorio el presentador la reduce: mas nitido, sin cambiar la resolucion de Windows).
+		if (AjusteVivo::Vivo() && Loader::DemonsSoulsRenderSize::LiveSizeWanted())
+			for (const char* z: {"1920x1080", "2560x1440", "3840x2160"})
+				if (std::find(g_screen_ids.begin(), g_screen_ids.end(), z) == g_screen_ids.end())
+					g_screen_ids.emplace_back(z), g_screen_labels.push_back(ResLabel(z));
 		if (PantallaVivo()) {
 			std::vector<std::string> ids, labels;
-			const uint32_t           boot = Loader::DemonsSoulsRenderSize::BootOutputHeight();
+			const uint32_t           boot = AjusteVivo::Vivo() && Loader::DemonsSoulsRenderSize::LiveSizeWanted()
+			                                    ? 2160u : Loader::DemonsSoulsRenderSize::BootOutputHeight();
 			for (size_t i = 0; i < g_screen_ids.size(); i++) {
 				const uint32_t h = ScreenHeightOf(g_screen_ids[i]);
 				if (g_screen_ids[i] == in_use || (h >= 360 && h <= boot)) ids.push_back(g_screen_ids[i]), labels.push_back(g_screen_labels[i]);
@@ -1126,6 +1172,9 @@ void InstallNative() {
 			for (size_t i = 0; i < g_screen_ids.size(); i++) g_screen_choices.push_back({g_screen_ids[i].c_str(), g_screen_labels[i].c_str()});
 			for (auto& r: g_nrows)
 				if (r.live == 's') r.choices = g_screen_choices.empty() ? nullptr : g_screen_choices.data(), r.count = static_cast<int>(g_screen_choices.size());
+			if (AjusteVivo::Vivo() && Loader::DemonsSoulsRenderSize::LiveSizeWanted()) // (menu-22)
+				for (auto& r: g_nrows)
+					if (r.live == 's') r.tip = "Elige la resolución al momento, hacia arriba o hacia abajo. No cambia la resolución de Windows.";
 			std::printf("[pantalla-vivo] Resolucion de pantalla: EN VIVO (KYTY_PANTALLA_VIVO=1), %zu opciones de 360 a %u (el maximo: la pantalla con pantalla-vivo 3, si no la del arranque), en uso %s\n",
 			            g_screen_choices.size(), boot, in_use.c_str());
 		} else {
@@ -1157,6 +1206,14 @@ void InstallNative() {
 		if (r.live != 'g') continue;
 		const std::string fg = FgLaunched();
 		const int         dl = FixedDlssGenerated(fg);
+		if (AjusteVivo::Vivo()) { // (menu-22) todas, al momento
+			r.choices = kFgVivo;
+			r.count   = g_rt.pc.nvidia ? static_cast<int>(std::size(kFgVivo)) : kFgVivoAmd;
+			r.tip     = "Enciende, cambia o apaga la generación de fotogramas al momento. Apagada: FPS desbloqueados. 60 FPS clásico y 30x2 / 40x2 / 45x2: ritmo fijo.";
+			std::printf("[ajuste] FG al arrancar: %s; %d opciones en el menu, al momento\n", fg.c_str(), r.count);
+			std::fflush(stdout);
+			continue;
+		}
 		if (FgFija()) r.choices = kFgFija, r.count = 1;
 		else if (fg == "clasico-60") r.choices = kFg60, r.count = 1; // (modo-60)
 		else if (fg == "sin-fg") r.choices = kFgNueva, r.count = 1;
@@ -1634,7 +1691,7 @@ NRow* RowOf(char live) {
 // (menu-aplicar 3) Is choice v of row r what is in use now? Calidad: by the 3D height it gives against the one in effect
 // (the nearest choice is not enough: 1080 chosen with 1108 in use is a change); the rest: NIndex.
 bool InUse(const NRow& r, int v) {
-	if (r.live == 'q') {
+	if (r.live == 'q' && !VivoTamano()) {
 		const int h = ChoiceHeight(r, v, g_edit);
 		return h > 0 && static_cast<uint32_t>(h) == Loader::DemonsSoulsRenderSize::RenderHeightNow();
 	}
@@ -1666,6 +1723,53 @@ std::string OutputText() {
 	const uint32_t w = Loader::DemonsSoulsRenderSize::GameOutputWidth() != 0 ? Loader::DemonsSoulsRenderSize::GameOutputWidth()
 	                                                                         : static_cast<uint32_t>(std::lround(h * 16.0 / 9.0));
 	return SizeText(w, h);
+}
+
+// (menu-22) Las filas del reescalado y la FG, a lo que hay aplicado (tras aplicar, o si algo no se pudo y volvio atras).
+void FilasEnUso() {
+	if (!Native()) return;
+	for (auto& r: g_nrows) {
+		if (std::strchr("sugqpv", r.live) == nullptr || r.live == 0 || r.choices == nullptr) continue;
+		const int v = NIndex(r, g_edit);
+		if (WriteRowInS(r.id, v)) r.last = v;
+		r.pending = -1;
+	}
+}
+
+// (menu-22) Una fila de las que aplica Ajuste::Aplicar: solo se cambia el ajuste; el plan entero se aplica despues, de una vez.
+bool VivoFila(const NRow& r, int v) {
+	const std::string id = r.choices != nullptr ? r.choices[v].id : "";
+	if (r.live == 'g' && r.choices == kFgVivo) {
+		if (FixedFg(g_edit)) SalirDeFgFija(&g_edit, id);
+		else g_edit.framegen = id;
+		return true;
+	}
+	if (!VivoTamano()) return false;
+	if (r.live == 's') {
+		SalirDeModo3D(&g_edit);
+		if (g_edit.fullscreen) g_edit.resolution = id;
+		else if (int w = 0, h = 0; std::sscanf(id.c_str(), "%dx%d", &w, &h) == 2) g_edit.width = w, g_edit.height = h;
+		return true;
+	}
+	if (r.live == 'u' || r.live == 'q') {
+		const std::string was   = g_edit.res;
+		const std::string want  = r.live == 'u' ? id : ResFamily(g_edit.res);
+		double            ratio = r.live == 'q' ? std::atof(id.c_str()) : 1.5;
+		if (r.live == 'u')
+			for (int i = 0; i < kResModeCount; i++)
+				if (g_edit.res == kResModes[i].id && kResModes[i].upscaler[0] != '\0') ratio = kResModes[i].value;
+		if (want == "nativo") {
+			if (r.live == 'u') g_edit.res = "nativo";
+		} else {
+			double best = 1e9;
+			for (int i = 0; i < kResModeCount; i++)
+				if (want == kResModes[i].upscaler && std::strstr(kResModes[i].id, "dinamico") == nullptr && std::strcmp(kResModes[i].id, "fsr-900") != 0)
+					if (const double d = std::fabs(kResModes[i].value - ratio); d < best) best = d, g_edit.res = kResModes[i].id;
+		}
+		if (r.live == 'u') Res3DChosen(&g_edit, was, "menu del juego");
+		return true;
+	}
+	return false;
 }
 
 // Present thread, every 250 ms: the values in the game's settings object S; a change is applied and saved.
@@ -1848,6 +1952,15 @@ void NativeTick() {
 			std::fflush(stdout);
 			continue;
 		}
+		if (Ajuste::EnVivo() && r.choices != nullptr && VivoFila(r, v)) { // (menu-22) se aplica abajo, todo junto
+			notes.push_back(I18n::T(r.es) + std::string(": ") + (r.live == 's' ? r.choices[v].label : I18n::T(r.choices[v].label)));
+			changed_any = true;
+			if (r.live != 'g') res_changed = true;
+			if (r.live == 'u') up_name = I18n::T(r.choices[v].label);
+			std::printf("[menu-nativo] %s -> %s (en vivo)\n", r.id, r.choices[v].id);
+			std::fflush(stdout);
+			continue;
+		}
 		if (r.live == 's' && !PantallaVivo()) { // (menu-simple, 11-30) Resolución de pantalla: bloqueada (se cambia en el lanzador)
 			std::printf("[menu-nativo] PANTALLA: bloqueada (se cambia en el lanzador; KYTY_PANTALLA_VIVO=1 en vivo); nada aplicado\n");
 			std::fflush(stdout);
@@ -1969,7 +2082,7 @@ void NativeTick() {
 					const bool ok   = WriteRowInS(o.id, want);
 					if (ok) o.last = want;
 				}
-				{ // (modo-grafico 4k, 09/12) la 3D fija del modo, en vivo, sin recortarla a la pantalla: el frame del juego tras su
+				if (!VivoTamano()) { // (modo-grafico 4k, 09/12) la 3D fija del modo, en vivo, sin recortarla a la pantalla: el frame del juego tras su
 					// reescalador sube a 3840x2160 (como el lanzador) si el arranque lo permite (SetOutputSizeLive llega hasta
 					// la altura del arranque); si no, en el proximo inicio (el lanzador ya lo pone a 2160 con modo).
 					namespace RS = Loader::DemonsSoulsRenderSize;
@@ -2011,7 +2124,8 @@ void NativeTick() {
 						            static_cast<int>(std::lround(sh * 16.0 / 9.0 / 2.0)) * 2, sh);
 					}
 				}
-				{ // (12-10 c) lo REAL tras el cambio, leido del renderizador (no del modo); la fila Pantalla a la salida real
+				if (VivoTamano()) res_changed = true; // (menu-22: la salida y la 3D del modo las pone Ajuste::Aplicar)
+				else { // (12-10 c) lo REAL tras el cambio, leido del renderizador (no del modo); la fila Pantalla a la salida real
 					namespace RS = Loader::DemonsSoulsRenderSize;
 					const uint32_t ow = RS::GameOutputWidth(), oh = SrDisplayHeight();
 					if (g_edit.render3d > 0 && ow != 0 && RS::GameOutputHeight() != 0) {
@@ -2132,8 +2246,15 @@ void NativeTick() {
 		            r.live_bool >= 0 || r.live != 0 ? "al momento" : "guardado; al reiniciar");
 		std::fflush(stdout);
 	}
+	if (apply_now && Ajuste::EnVivo()) { // (menu-22) resolucion, reescalador, FG, ritmo: el plan entero, de una vez
+		if (changed_any) {
+			Ps5TrackEdits(&g_edit, "menu del juego");
+			(void)Ajuste::Aplicar("menu del juego", &notes);
+		}
+		FilasEnUso();
+	}
 	if (apply_now) { // (menu-aplicar 3) the rows of the 3D show what is in use; the notice says what was done
-		if (res_changed) SyncQualityRow();
+		if (res_changed && !VivoTamano()) SyncQualityRow();
 		if (NRow* m = RowOf('v'); m != nullptr && m->pending < 0) { // (modo-ps5 2) Modo PS5 = Ps5ModeOf: Personalizado si algo difiere
 			const int want = NIndex(*m, g_edit);
 			if (WriteRowInS(m->id, want)) m->last = want;

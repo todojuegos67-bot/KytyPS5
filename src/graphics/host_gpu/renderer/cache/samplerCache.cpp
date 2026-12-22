@@ -5,6 +5,7 @@
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "loader/demonsSoulsRenderSize.h" // (texturas nitidas: g_lod_render_height / g_lod_display_height)
+#include "local/ajuste-vivo.h"
 #include "port-live.h" // Traido de todojuegos67-bot/kytyps5 (GPL-2): (menu-nativo-ui) filtrado anisotropico en vivo
 
 #include <algorithm>
@@ -54,8 +55,10 @@ float SamplerCache::TextureLodBias() {
 		            render, display, auto_bias, extra);
 		std::fflush(stdout);
 	}
-	if (mode == 1) return auto_bias;
-	return extra;
+	const float bias = mode == 1 ? auto_bias : extra;
+	// (menu-22) Redondeado a 1/256 (la precision de la tarjeta): el mismo ratio a otra salida (2160/1270, 1440/847) da los
+	// mismos samplers, no otros nuevos por cada resolucion probada.
+	return AjusteVivo::Vivo() ? std::round(bias * 256.0f) / 256.0f : bias;
 }
 
 static float TextureLodBiasEnv() {

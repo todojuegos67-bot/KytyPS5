@@ -84,6 +84,7 @@ void NotePlayerActivity() noexcept;
 [[nodiscard]] bool     PresentPaceWanted() noexcept;
 [[nodiscard]] uint64_t PresentPaceTakeAnchor() noexcept;
 void                   PresentPaceHold(uint64_t anchor_qpc) noexcept;
+void PresentPaceSoltar() noexcept; // (menu-22)
 void                   NoteModo60Present(uint64_t before_qpc) noexcept;
 
 KYTY_SYSV_ABI int  VideoOutOpen(int user_id, int bus_type, int index, const void* param);

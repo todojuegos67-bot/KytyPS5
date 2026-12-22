@@ -186,7 +186,7 @@ bool On() {
 		}
 		return asked;
 	}();
-	return on;
+	return on && !FrameGen::Requested(); // (menu-22: la FG encendida desde el menu la apaga, y al reves)
 }
 
 VulkanImage* Record(GraphicContext& graphics, vk::CommandBuffer command, VulkanImage& final_image, vk::ImageView final_view,

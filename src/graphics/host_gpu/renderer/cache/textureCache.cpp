@@ -29,6 +29,8 @@
 #include "local-platform.h"
 #include "local/vram-prop.h" // (vram-prop: KYTY_VRAM_PROPORCIONAL)
 #include "local/vram-total.h" // (vram-total: KYTY_VRAM_TOTAL_MIB)
+#include "local/ajuste-vivo.h" // (menu-22)
+#include "loader/demonsSoulsRenderSize.h" // (menu-22: RetireOldSizes)
 #include "local/vram-vaiven.h" // (vram-vaiven)
 #include "local/texpool-auto.h" // (texpool-auto)
 #include "kernel/memory.h"
@@ -485,10 +487,12 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
 }
 
 uint64_t KytyGcLiveBudgetValue(const GraphicContext& graphics) {
-	static const uint64_t cap = [] {
-		const char* env = std::getenv("KYTY_GC_BUDGET_CAP_MB");
+	// (menu-22: el tope es el de la resolucion de ahora, que el menu cambia en vivo)
+	static AjusteVivo::Cache<uint64_t> cache;
+	const uint64_t cap = AjusteVivo::Leer(cache, []() -> uint64_t {
+		const char* env = AjusteVivo::Env("KYTY_GC_BUDGET_CAP_MB");
 		return env != nullptr ? std::strtoull(env, nullptr, 10) << 20 : 0ull;
-	}();
+	});
 	const uint64_t budget     = graphics.GetTotalMemoryBudget();
 	uint64_t       now_budget = cap != 0 ? std::min(budget, cap) : budget;
 	// (vram-total) Y el tope del juego para que la tarjeta entera no pase de KYTY_VRAM_TOTAL_MIB (el total menos lo que
@@ -500,7 +504,8 @@ uint64_t KytyGcLiveBudgetValue(const GraphicContext& graphics) {
 	static std::chrono::steady_clock::time_point last {};
 	std::scoped_lock                        lock {mutex};
 	const auto                              now = std::chrono::steady_clock::now();
-	if (samples[0] == 0) {
+	static uint64_t                         ajuste_visto = 0; // (menu-22: un tope nuevo vale ya, no a los 30 s)
+	if (samples[0] == 0 || AjusteVivo::Cambio(ajuste_visto)) {
 		samples.fill(now_budget);
 		last = now;
 	} else if (now - last >= std::chrono::seconds(2)) {
@@ -6656,6 +6661,59 @@ void TextureCache::RetireStaleImages(uint64_t tick) {
 	}
 }
 
+// (menu-22) La resolucion cambio con el juego en marcha: el juego rehizo todos sus render targets en su mismo pool
+// (FUN_0090c430) y las imagenes de los tamanos que dejo ya no son de nadie. Las que otra pisa las suelta la cache al pisarlas;
+// las demas quedaban hasta el tope de VRAM. A los 90 y a los 300 flips del cambio se sueltan las que son destinos de la GPU,
+// miden lo de antes (la 3D o la salida, o su mitad, cuarto u octavo) y no se han usado desde el cambio.
+void TextureCache::RetireOldSizes(uint64_t tick) {
+	namespace RS         = Loader::DemonsSoulsRenderSize;
+	const uint32_t seq   = RS::g_old_sizes_seq.load(std::memory_order_acquire);
+	auto&          state = m_old_sizes;
+	if (seq != state.seq) {
+		state.seq = seq;
+		if (state.count == state.sizes.size()) std::rotate(state.sizes.begin(), state.sizes.begin() + 1, state.sizes.end()), --state.count;
+		state.sizes[state.count++] = RS::g_old_sizes.load(std::memory_order_relaxed);
+		state.tick                 = tick;
+		state.frame                = m_frame.load(std::memory_order_relaxed);
+		state.passes               = 0;
+	}
+	if (state.count == 0 || tick < state.tick + (state.passes == 0 ? 90u : 300u)) return;
+	const uint32_t now_output = RS::LiveOutputApplied(), now_render = RS::RenderHeightNow();
+	const auto     old_height = [&](uint32_t height) {
+		for (uint32_t i = 0; i < state.count; ++i)
+			for (const uint32_t old: {static_cast<uint32_t>(state.sizes[i] >> 32u), static_cast<uint32_t>(state.sizes[i])})
+				for (uint32_t half = old, level = 0; level < 4 && half >= 90; half = (half + 1) / 2, ++level)
+					if (height == half) return true;
+		return false;
+	};
+	const auto in_use = [&](uint32_t height) { // (un tamano que tambien es de los de ahora: solo por edad)
+		for (const uint32_t now: {now_output, now_render})
+			for (uint32_t half = now, level = 0; level < 4 && half >= 90; half = (half + 1) / 2, ++level)
+				if (height == half) return true;
+		return false;
+	};
+	std::vector<ImageId> gone;
+	uint64_t             bytes = 0;
+	m_slot_images.ForEach([&](ImageId id, const Image& image) {
+		if (!image.registered || image.depth_id || image.frame_accessed_last > state.frame) return;
+		if (!image.usage.render_target && !image.usage.depth_target && !image.usage.storage && !image.usage.video_out) return;
+		const auto& extent = image.info.extent;
+		if (extent.width < extent.height || extent.depth != 1 || !old_height(extent.height) || in_use(extent.height)) return;
+		if (std::abs(static_cast<int>(extent.width) - static_cast<int>(std::lround(extent.height * 16.0 / 9.0))) > 8) return;
+		gone.push_back(id);
+		bytes += image.AccountedSize();
+	});
+	for (const auto id: gone) {
+		if (m_slot_images.try_get(id) != nullptr && m_slot_images[id].registered) FreeImage(id, "tamano anterior");
+	}
+	std::printf("[ajuste] cache de texturas: %zu imagenes de los tamanos anteriores soltadas (%llu MiB), %u flips despues del cambio\n",
+	            gone.size(), static_cast<unsigned long long>(bytes >> 20u), static_cast<uint32_t>(tick - state.tick));
+	std::fflush(stdout);
+	RS::g_old_images_freed.fetch_add(static_cast<uint32_t>(gone.size()), std::memory_order_relaxed);
+	RS::g_old_bytes_freed.fetch_add(bytes, std::memory_order_relaxed);
+	if (++state.passes >= 2) state.count = 0;
+}
+
 [[gnu::noinline]] void TextureCache::LogPcMemory(uint64_t tick) {
 	if (tick % 60 != 30) return;
 	const auto     use       = LocalPlatform::ProcessMemory();
@@ -6698,6 +6756,7 @@ void TextureCache::RunGarbageCollector() {
 	});
 	RetireStaleImages(tick);
 	if (tick % 60 == 0) m_tiler.TrimIdleScratch(); // (mem-22)
+	RetireOldSizes(tick); // (menu-22)
 	// (KYTY_BLOCK_CLASS_OVERLAP_REPLACE: past its first 32 lines, the replacements since the last, every 60 flips.)
 	if (m_block_class_replaced != m_block_class_logged && tick >= m_block_class_tick + 60) {
 		std::printf("Texture cache: %llu images of the other block class replaced since the last line (%llu in all)\n",
@@ -7223,10 +7282,14 @@ void TextureCache::TexPoolAutoPass(uint64_t tick, uint64_t above) {
 			return;
 		}
 		m_texpool_state = 1;
-		const char* height = std::getenv("KYTY_OUTPUT_HEIGHT");
+		const char* height = AjusteVivo::Env("KYTY_OUTPUT_HEIGHT");
 		const char* start  = std::getenv("KYTY_DS_TEXTURE_POOL_MB");
 		m_texpool_floor    = TexPoolAuto::FloorMb(height != nullptr ? std::strtoull(height, nullptr, 10) : 1080);
 		m_texpool_top      = start != nullptr && std::strtoll(start, nullptr, 10) > 0 ? std::strtoll(start, nullptr, 10) : TexPoolAuto::FactoryMb;
+	}
+	if (static uint64_t ajuste_visto = 0; m_texpool_state == 1 && AjusteVivo::Cambio(ajuste_visto)) { // (menu-22: el suelo, el de la salida de ahora)
+		const char* height = AjusteVivo::Env("KYTY_OUTPUT_HEIGHT");
+		m_texpool_floor    = TexPoolAuto::FloorMb(height != nullptr ? std::strtoull(height, nullptr, 10) : 1080);
 	}
 	if (m_texpool_state != 1 || tick < m_texpool_tick + 120) return;
 	m_texpool_tick = tick;

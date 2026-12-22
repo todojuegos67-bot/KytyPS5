@@ -1,6 +1,8 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <array>
+#include "local/ajuste-vivo.h" // (menu-22)
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -57,7 +59,7 @@ static uint64_t g_simulated_vram = 0;
 static uint64_t SimulatedDriverBudget(uint64_t bytes) { return bytes - bytes / 10; }
 // (vram-total) Tope de la VRAM total de la tarjeta (KYTY_VRAM_TOTAL_MIB, en bytes; 0 = apagado) y la memoria de la
 // tarjeta (el mayor heap de video, o la simulada) para el calculo sin contador de Windows.
-static uint64_t g_total_cap_bytes = 0;
+static std::atomic<uint64_t> g_total_cap_bytes {0}; // (menu-22: la resolucion y la FG cambian en vivo: SizesChanged)
 static uint64_t g_card_bytes      = 0;
 // (vram-total) Pool propio de las texturas comprimidas del juego (BCn: solo se muestrean y se copian, sus bytes estan en la
 // memoria del juego), bloques de 64 MiB fijos, cada asignacion marcada con g_texture_pool_tag: la cache de texturas sabe
@@ -720,6 +722,23 @@ uint64_t GraphicContext::ImagePoolBytes() {
 	return g_image_pool_bytes;
 }
 
+void GraphicContext::SizesChanged() {
+	const uint64_t reserved = Libs::Graphics::FrameGen::VideoMemoryReserve();
+	const bool     small    = GetTotalMemoryBudget() < (uint64_t {12} << 30u) + reserved;
+	const bool     era      = small_video_memory.exchange(small);
+	const char*    text     = AjusteVivo::Env("KYTY_VRAM_TOTAL_MIB");
+	const uint64_t cap      = (text == nullptr || *text == '\0' ? VramTotal::DefaultTotalCapMb(g_card_bytes >> 20u)
+	                                                             : std::strtoull(text, nullptr, 10)) << 20u;
+	// (Apagado o encendido al arrancar se queda asi: de ello dependen los pools hechos entonces.)
+	const uint64_t tope = g_total_cap_bytes.load(std::memory_order_relaxed);
+	if (tope != 0 && cap != 0) g_total_cap_bytes.store(cap, std::memory_order_relaxed);
+	TrimImagePool();
+	std::printf("[ajuste] memoria de video: tope total %" PRIu64 " -> %" PRIu64 " MiB, %" PRIu64 " MiB para FG y reescalado, tarjeta %s%s\n",
+	            tope >> 20u, g_total_cap_bytes.load(std::memory_order_relaxed) >> 20u, reserved >> 20u, small ? "justa" : "holgada",
+	            small != era ? " (cambia)" : "");
+	std::fflush(stdout);
+}
+
 uint64_t GraphicContext::TotalCapBytes() {
 	return g_total_cap_bytes;
 }
@@ -766,7 +785,7 @@ uint64_t GraphicContext::GetTotalCapLimit(uint64_t* others_out) const {
 		std::scoped_lock                 lock(mutex);
 		const uint64_t                   before = state.reserve;
 		if (sample && VramTotal::StepReserve(state, others_mb, PoolNowMs())) {
-			const uint64_t total = g_total_cap_bytes >> 20u;
+			const uint64_t total = g_total_cap_bytes.load(std::memory_order_relaxed) >> 20u;
 			std::printf("[vram-fijo] reserva del resto del PC %" PRIu64 " -> %" PRIu64 " MiB (%s; los demas ahora %" PRIu64
 			            " MiB): tope del juego %" PRIu64 " MiB fijo (total %" PRIu64 " MiB)\n",
 			            before, state.reserve,
@@ -777,7 +796,7 @@ uint64_t GraphicContext::GetTotalCapLimit(uint64_t* others_out) const {
 		reserve_mb = state.reserve != 0 ? state.reserve : VramTotal::ReserveFor(others_mb);
 	}
 	if (others_out != nullptr) *others_out = reserve_mb << 20u;
-	return VramTotal::ProcessLimit(g_total_cap_bytes >> 20u, reserve_mb) << 20u;
+	return VramTotal::ProcessLimit(g_total_cap_bytes.load(std::memory_order_relaxed) >> 20u, reserve_mb) << 20u;
 }
 
 // Out of video memory: the first few times say so in the log, with the heaps' budgets.

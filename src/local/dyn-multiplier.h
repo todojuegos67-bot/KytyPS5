@@ -27,6 +27,8 @@
 //   on the cap target / m for 3 windows without that, a probe one level down (reverted when real * (m - 1) shows
 //   < q * target, then not again for 30 s doubling to 4 min). Up only when the shown rate is under (q - 0.05) *
 //   target for 3 windows in a row (hysteresis: x3 at 54-60 real stays x3 on 224; x2 kept from 78 real).
+#include "ajuste-vivo.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -53,13 +55,13 @@ struct DynMultiplier {
 	int    qdown_n = 0, qup_n = 0;         // quality rule: windows in a row a lower level fits / shown under (q - 0.05) T
 
 	static double Quality() {
-		static const double q = [] {
-			const char* v = std::getenv("KYTY_DYN_QUALITY");
+		static AjusteVivo::Cache<double> q; // (menu-22)
+		return AjusteVivo::Leer(q, []() -> double {
+			const char* v = AjusteVivo::Env("KYTY_DYN_QUALITY");
 			const double r = v != nullptr && *v != '\0' ? std::atof(v) : 0.7;
 			std::printf("[dyn] quality rule: %s (KYTY_DYN_QUALITY=%.2f of the target)\n", r > 0.0 ? "on" : "off", r);
 			return std::clamp(r, 0.0, 1.0);
-		}();
-		return q;
+		});
 	}
 
 	// 10-23: lower minimums (x2 20, x3 26, x4 30, x5+ 36): with a heavy load (4K cinematic, ~37-48 real) x3 fell

@@ -18,10 +18,13 @@
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window/windowInternal.h"
 #include "loader/demonsSoulsRenderSize.h"
+#include "loader/demonsSoulsSuperResolution.h"
 #include "loader/demonsSoulsWarp.h"
 #ifdef KYTY_LOCAL_VULKAN_RECORDING
 #include "vulkan-recording.h"
 #endif
+#include "ajuste-vivo.h" // (menu-22)
+#include "fg-vivo.h"
 #include "frame-gen.h"
 #include "screenshot.h"
 #include "anti-lag.h"
@@ -133,13 +136,7 @@ public:
 	    : m_window(window), m_scheduler(scheduler) {}
 	~FramePool() {
 		m_scheduler.Wait(m_scheduler.CurrentTick() - 1);
-		for (auto& frame: m_frames) {
-			if (frame->view != nullptr) m_window.graphic_ctx.device.destroyImageView(frame->view, nullptr);
-			if (frame->image.image != nullptr) {
-				m_window.graphic_ctx.DeleteImage(frame->image);
-			}
-			FrameGen::DestroyInputs(m_window.graphic_ctx, frame->fg);
-		}
+		for (auto& frame: m_frames) DestroyFrame(*frame);
 		FrameGen::DestroyHudless(m_window.graphic_ctx);
 	}
 	KYTY_CLASS_NO_COPY(FramePool);
@@ -159,6 +156,25 @@ public:
 			m_free.push_back(frame.get());
 			m_frames.push_back(std::move(frame));
 		}
+		m_count = count;
+	}
+
+	// (menu-22, hilo de presentacion) El swapchain nuevo tiene otro numero de imagenes: los fotogramas del presentador como
+	// si se hubiera arrancado asi. Los que faltan se crean ya; los que sobran se destruyen de uno en uno cuando ya se
+	// mostraron (Release), nunca uno en uso.
+	void SetCount(uint32_t count) {
+		Common::LockGuard lock(m_mutex);
+		count = std::max(count, 1u);
+		while (m_frames.size() < count) {
+			m_frames.push_back(std::make_unique<Presenter::Frame>());
+			m_free.push_back(m_frames.back().get());
+			m_available.Signal();
+		}
+		m_count = count;
+	}
+	[[nodiscard]] size_t Size() {
+		Common::LockGuard lock(m_mutex);
+		return m_frames.size();
 	}
 
 	void SetFormat(vk::Format format) {
@@ -245,15 +261,38 @@ public:
 		}
 		frame->busy         = false;
 		frame->reusing_last = false;
+		std::unique_ptr<Presenter::Frame> sobra; // (menu-22: SetCount)
+		if (make_last && m_frames.size() > m_count && m_last_frame != nullptr && m_last_frame != frame) {
+			// (El mostrado antes de este: su presentacion acabo; libre, porque sigue siendo el ultimo.)
+			auto* viejo = m_last_frame;
+			if (const auto it = std::find(m_free.begin(), m_free.end(), viejo); it != m_free.end() && !viejo->busy) {
+				m_free.erase(it);
+				const auto due = std::find_if(m_frames.begin(), m_frames.end(), [&](const auto& f) { return f.get() == viejo; });
+				sobra          = std::move(*due);
+				m_frames.erase(due);
+			}
+		}
 		if (make_last) {
 			m_last_frame = frame;
 		}
 		m_free.push_back(frame);
 		m_available.Signal();
+		if (sobra != nullptr) {
+			WaitForFrame(*sobra);
+			DestroyFrame(*sobra);
+		}
 	}
 
 private:
 	void WaitForFrame(Presenter::Frame& frame) { m_scheduler.Wait(frame.present_tick); }
+	void DestroyFrame(Presenter::Frame& frame) {
+		if (frame.view != nullptr) m_window.graphic_ctx.device.destroyImageView(frame.view, nullptr);
+		frame.view = nullptr;
+		if (frame.image.image != nullptr) {
+			m_window.graphic_ctx.DeleteImage(frame.image);
+		}
+		FrameGen::DestroyInputs(m_window.graphic_ctx, frame.fg);
+	}
 
 	WindowContext&                                 m_window;
 	CommandScheduler&                              m_scheduler;
@@ -262,6 +301,7 @@ private:
 	std::vector<std::unique_ptr<Presenter::Frame>> m_frames;
 	std::deque<Presenter::Frame*>                  m_free;
 	Presenter::Frame*                              m_last_frame = nullptr;
+	size_t                                         m_count      = 0; // (menu-22: los que debe haber)
 	vk::Format                                     m_format     = vk::Format::eUndefined;
 };
 
@@ -385,7 +425,10 @@ public:
 	~Swapchain();
 	KYTY_CLASS_NO_COPY(Swapchain);
 
-	void                 Create();
+	// `tolerante` (menu-22: un cambio desde el menu): lo que no se puede crear se devuelve (false, y lo que diga el driver en
+	// *error) en vez de salir; lo creado a medias lo quita Destroy.
+	bool                 Create(bool tolerante = false, vk::Result* error = nullptr);
+	void                 Destroy();
 	void                 Recreate(bool surface_lost = false);
 	[[nodiscard]] Status AcquireNextImage();
 	[[nodiscard]] bool   PrepareSystemOverlay(SystemOverlayHud* hud = nullptr);
@@ -425,7 +468,6 @@ public:
 	[[nodiscard]] bool IsFifo() const noexcept { return m_fifo.load(std::memory_order_relaxed); }
 
 private:
-	void                 Destroy();
 	vk::SurfaceFormatKHR SelectFormat();
 	// `source` (a 10-bit frame) drawn into the 8-bit `dst_image` at m_present_region with an ordered dither, where the blit
 	// rounded each pixel (issue #234: the loading screens' fog banded); on the HDR10 swapchain a PQ frame drawn with its
@@ -475,11 +517,167 @@ struct Presenter::Impl {
 	    : renderer(*owner.render_context), window(owner), swapchain(owner),
 	      present_scheduler(renderer, owner.graphic_ctx), frames(owner, present_scheduler) {
 		EXIT_IF(owner.render_context == nullptr);
-		swapchain.Create();
+		(void)swapchain.Create();
 		frames.Initialize(swapchain.ImageCount(), swapchain.Format());
 	}
 
+	// (menu-22) La ventana tiene superficie: minimizada mide 0 x 0 y no se le puede hacer un swapchain.
+	bool VentanaLista() {
+		if (SDL_GetWindowFlags(window.window) & SDL_WINDOW_MINIMIZED) return false;
+		vk::SurfaceCapabilitiesKHR caps {};
+		if (window.graphic_ctx.physical_device.getSurfaceCapabilitiesKHR(window.surface, &caps) != vk::Result::eSuccess)
+			return true; // (superficie perdida: la recuperacion de siempre)
+		return caps.currentExtent.width != 0 && caps.currentExtent.height != 0;
+	}
+
+	// (menu-22) FG, VSync y cola cambiados desde el menu: las operaciones de FgVivo::Cambiador sobre este swapchain.
+	struct OpsVivo {
+		Impl&       p;
+		std::string soltado, motivo;
+
+		bool VentanaLista() { return p.VentanaLista(); }
+		void Parar(const FgVivo::Modo&) {
+			// (Bajo el cerrojo del render: su hilo no esta a mitad de recoger entradas para la FG que se va.)
+			RenderLockGuard lock(p.renderer.GetMutex());
+			FrameGen::AjusteParar(p.window.graphic_ctx);
+		}
+		void DestruirSwapchain() {
+			soltado += (soltado.empty() ? "" : ", ") + std::to_string(p.swapchain.ImageCount()) + " imagenes de swapchain";
+			if (FrameGen::OwnsSwapchain()) soltado += ", swapchain y contextos de FFX";
+			p.swapchain.Destroy();
+		}
+		void Soltar(FgVivo::Motor motor) {
+			if (motor == FgVivo::Motor::Dlssg) soltado += ", DLSS-G (recursos y ganchos de Streamline)";
+			RenderLockGuard lock(p.renderer.GetMutex());
+			FrameGen::AjusteSoltar(motor);
+		}
+		bool Preparar(const FgVivo::Modo& modo) {
+			std::string por_que;
+			if (!FrameGen::VivaDisponible(modo.motor, &por_que)) {
+				if (motivo.empty()) motivo = por_que;
+				return false;
+			}
+			p.present_mode = modo.presentar;
+			RenderLockGuard lock(p.renderer.GetMutex());
+			if (FrameGen::AjustePreparar(modo)) return true;
+			if (motivo.empty()) motivo = "no se pudo cargar la frame generation (ver el log)";
+			return false;
+		}
+		FgVivo::Creado CrearSwapchain(const FgVivo::Modo&) {
+#if !defined(__APPLE__)
+			vk::SurfaceCapabilitiesKHR caps {};
+			if (p.window.graphic_ctx.physical_device.getSurfaceCapabilitiesKHR(p.window.surface, &caps) == vk::Result::eErrorSurfaceLostKHR)
+				p.window.RecreateSurface(); // (se perdio con el swapchain ya fuera: como Swapchain::Recreate)
+#endif
+			p.window.RefreshSurfaceCapabilities();
+			const auto extent = p.window.surface_capabilities.capabilities.currentExtent;
+			if (extent.width == 0 || extent.height == 0) return FgVivo::Creado::SinVentana;
+			vk::Result error = vk::Result::eSuccess;
+			if (!p.swapchain.Create(true, &error)) {
+				if (motivo.empty()) motivo = "no se pudo crear el swapchain (" + vk::to_string(error) + ")";
+				return FgVivo::Creado::No;
+			}
+			{
+				RenderLockGuard lock(p.renderer.GetMutex());
+				FrameGen::AjusteLista();
+			}
+			p.frames.SetFormat(p.swapchain.Format());
+			p.frames.SetCount(p.swapchain.ImageCount());
+			return FgVivo::Creado::Si;
+		}
+		bool Ajustar(const FgVivo::Modo& modo) {
+			RenderLockGuard lock(p.renderer.GetMutex());
+			return FrameGen::AjusteMultiplicador(modo);
+		}
+	};
+
+	static FgVivo::Modo ConPresentacion(FgVivo::Modo modo) {
+		modo.presentar  = Config::GetPresentMode() == Config::PresentMode::Immediate ? 2
+		                  : Config::GetPresentMode() == Config::PresentMode::Mailbox ? 1
+		                                                                             : 0;
+		modo.cola_corta = VideoOut::FlipWhenReady();
+		return modo;
+	}
+	static std::string Nombre(const FgVivo::Modo& modo) {
+		std::string fg = modo.motor == FgVivo::Motor::Ninguno ? "sin FG"
+		                 : (modo.motor == FgVivo::Motor::Ffx ? std::string("AMD ") : std::string("DLSS ")) +
+		                       (modo.dinamico ? "dinamico hasta x" : "x") + std::to_string(modo.generados + 1);
+		return fg + (modo.presentar == 0 ? ", VSync" : modo.presentar == 1 ? ", mailbox" : ", sin VSync") +
+		       (modo.cola_corta ? ", G-Sync" : "");
+	}
+
+	// Una vez por fotograma, antes de tomar imagen. false: no hay swapchain (ventana minimizada a mitad de un cambio): el
+	// fotograma no se muestra.
+	bool AplicarAjuste() {
+		const uint64_t pedido = AjusteVivo::Pedido();
+		if (pedido == ajuste_visto && !cambiador.SinSwapchain()) return true;
+		// (Los intermedios de una rafaga no se hacen: se mira siempre lo ultimo publicado.)
+		const FgVivo::Modo quiere = ConPresentacion(FrameGen::ModoFgPedido());
+		const FgVivo::Modo antes  = cambiador.Activo();
+		OpsVivo            ops {*this, {}, {}};
+		const auto         empieza = std::chrono::steady_clock::now();
+		if (pedido != ajuste_visto) {
+			cambio_desde = empieza;
+#if defined(KYTY_LOCAL_VULKAN_RECORDING) && defined(_WIN32)
+			LocalVulkanRecording::WaitDeferredSubmits(); // (nada a medio enviar mientras se espera a la GPU)
+#endif
+		}
+		const auto resultado = cambiador.Paso(ops, quiere);
+		if (resultado == FgVivo::Resultado::Fatal) {
+			// (Ni el mas simple: un modo de pantalla que cambia, el escritorio seguro... Se reintenta 10 s antes de rendirse.)
+			ajuste_visto = pedido;
+			if (++sin_swapchain_veces == 1) std::printf("[ajuste] AVISO: ningun swapchain se pudo crear (%s); se reintenta\n", ops.motivo.c_str()), std::fflush(stdout);
+			if (sin_swapchain_veces > 200)
+				EXIT("no se pudo volver a crear ningun swapchain tras el cambio de ajustes (%s)\n", ops.motivo.c_str());
+			std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			return false;
+		}
+		if (resultado == FgVivo::Resultado::Aplazado) return true; // (minimizada: en cuanto vuelva)
+		if (resultado == FgVivo::Resultado::SinVentana) {
+			ajuste_visto = pedido;
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			return false;
+		}
+		ajuste_visto        = pedido;
+		sin_swapchain_veces = 0;
+		VideoOut::PresentPaceSoltar();
+#if defined(_WIN32)
+		min_present_interval = std::chrono::nanoseconds {-1};
+#endif
+		AjusteVivo::Final fin;
+		fin.pedido = pedido;
+		fin.hecho  = resultado == FgVivo::Resultado::Hecho || resultado == FgVivo::Resultado::Igual;
+		fin.sin_fg = cambiador.Activo().motor == FgVivo::Motor::Ninguno;
+		fin.ms     = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cambio_desde).count();
+		fin.de     = Nombre(antes);
+		fin.a      = Nombre(cambiador.Activo());
+		fin.soltado = ops.soltado;
+		fin.motivo  = ops.motivo.empty() && !fin.hecho ? "no se pudo" : ops.motivo;
+		window.graphic_ctx.SizesChanged(); // (la FG o la resolucion: reservas y topes de VRAM)
+		if (resultado != FgVivo::Resultado::Igual) {
+			std::printf("[ajuste] presentacion %s -> %s%s%s: %.1f ms; %u imagenes de %ux%u, %zu fotogramas del presentador; "
+			            "soltado: %s\n",
+			            fin.de.c_str(), fin.a.c_str(), fin.hecho ? "" : " | AVISO: no lo pedido: ", fin.hecho ? "" : fin.motivo.c_str(),
+			            fin.ms, swapchain.ImageCount(), swapchain.Extent().width, swapchain.Extent().height, frames.Size(),
+			            fin.soltado.empty() ? "nada" : fin.soltado.c_str());
+			std::fflush(stdout);
+		}
+		AjusteVivo::Contestar(std::move(fin));
+		return true;
+	}
+	int                                   present_mode = 0;
+	uint64_t                              ajuste_visto = 0;
+	uint32_t                              sin_swapchain_veces = 0;
+	std::chrono::steady_clock::time_point cambio_desde {};
+	FgVivo::Cambiador<OpsVivo>            cambiador {ConPresentacion(FrameGen::ModoFg())};
+	bool                                  rehacer = false; // (menu-22) recuperacion pendiente de que la ventana vuelva
+
 	void RecoverSwapchain(Swapchain::Status status) {
+		if (AjusteVivo::Vivo() && status != Swapchain::Status::SurfaceLost && !VentanaLista()) {
+			rehacer = true; // (minimizada: el de ahora se queda; Present lo rehace al volver)
+			return;
+		}
+		rehacer = false;
 		LOGF("Recovering Vulkan swapchain%s\n",
 		     status == Swapchain::Status::SurfaceLost ? " and surface" : "");
 		// (DLSS-G off while the swapchain is made again; the next frame with its inputs turns it on.)
@@ -1334,7 +1532,15 @@ void Swapchain::UpdateExclusive() {
 	if (m_exclusive_failures >= 10) m_exclusive_app = false;
 }
 
-void Swapchain::Create() {
+bool Swapchain::Create(bool tolerante, vk::Result* error) {
+	const auto falla = [&](vk::Result result, const char* what) {
+		if (!tolerante) RequireVulkanSuccess(result, what);
+		if (result == vk::Result::eSuccess) return false;
+		std::printf("[ajuste] %s: %s\n", what, vk::to_string(result).c_str());
+		std::fflush(stdout);
+		if (error != nullptr) *error = result;
+		return true;
+	};
 	auto& graphics = m_window.graphic_ctx;
 	EXIT_IF(graphics.device == nullptr);
 	EXIT_IF(m_window.surface == nullptr);
@@ -1463,7 +1669,7 @@ void Swapchain::Create() {
 	create_info.pNext = AntiLag::ReflexChainSwapchain(const_cast<void*>(create_info.pNext), FrameGen::OwnsSwapchain());
 	// KYTY_FRAMEGEN_BACKEND=fsr: FSR's frame generation swapchain, made and used through its own functions.
 	if (FrameGen::OwnsSwapchain()) {
-		RequireVulkanSuccess(FrameGen::CreateSwapchain(graphics, create_info, &m_handle), "FSR frame generation swapchain");
+		if (falla(FrameGen::CreateSwapchain(graphics, create_info, &m_handle), "FSR frame generation swapchain")) return false;
 	} else {
 #if defined(_WIN32)
 		if (app_controlled) {
@@ -1480,8 +1686,12 @@ void Swapchain::Create() {
 		}
 		if (m_handle == nullptr)
 #endif
-		RequireVulkanSuccess(graphics.device.createSwapchainKHR(&create_info, nullptr, &m_handle),
-		                     "vkCreateSwapchainKHR");
+		{
+			if (falla(graphics.device.createSwapchainKHR(&create_info, nullptr, &m_handle), "vkCreateSwapchainKHR")) {
+				m_handle = nullptr;
+				return false;
+			}
+		}
 	}
 	EXIT_IF(m_handle == nullptr);
 	FrameGen::SwapchainLog(graphics.device, "creado", m_handle, &create_info); // ([fg-swapchain]: fork-weave-fgfix3)
@@ -1512,8 +1722,7 @@ void Swapchain::Create() {
 		view.subresourceRange.baseMipLevel   = 0;
 		view.subresourceRange.layerCount     = 1;
 		view.subresourceRange.levelCount     = 1;
-		RequireVulkanSuccess(graphics.device.createImageView(&view, nullptr, &m_image_views[i]),
-		                     "vkCreateImageView");
+		if (falla(graphics.device.createImageView(&view, nullptr, &m_image_views[i]), "vkCreateImageView")) return false;
 		EXIT_IF(m_image_views[i] == nullptr);
 	}
 
@@ -1522,15 +1731,15 @@ void Swapchain::Create() {
 	m_image_acquired.resize(m_images.size());
 	m_render_complete.resize(m_images.size());
 	for (size_t i = 0; i < m_images.size(); i++) {
-		RequireVulkanSuccess(
-		    graphics.device.createSemaphore(&semaphore_info, nullptr, &m_image_acquired[i]),
-		    "create swapchain image-acquired semaphore");
-		RequireVulkanSuccess(
-		    graphics.device.createSemaphore(&semaphore_info, nullptr, &m_render_complete[i]),
-		    "create swapchain render-complete semaphore");
+		if (falla(graphics.device.createSemaphore(&semaphore_info, nullptr, &m_image_acquired[i]),
+		          "create swapchain image-acquired semaphore") ||
+		    falla(graphics.device.createSemaphore(&semaphore_info, nullptr, &m_render_complete[i]),
+		          "create swapchain render-complete semaphore"))
+			return false;
 	}
 	m_image_index = static_cast<uint32_t>(-1);
 	m_frame_index = 0;
+	return true;
 }
 
 Swapchain::~Swapchain() {
@@ -1621,7 +1830,7 @@ void Swapchain::Recreate(bool surface_lost) {
 #endif
 	}
 	m_window.RefreshSurfaceCapabilities();
-	Create();
+	(void)Create();
 }
 
 Swapchain::Status Swapchain::AcquireNextImage() {
@@ -2113,8 +2322,8 @@ uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
 // G-SYNC range) with KYTY_FLIP_WHEN_READY: each present waits until 1/cap after the last one, by time (a timer and a
 // spin), not by vblanks. The port's menu may change it while playing (PortLive::fps_cap).
 static double FpsCapInterval(SDL_Window* window) {
-	static const double interval = [window] {
-		const char* value = std::getenv("KYTY_FPS_CAP");
+	const auto calcular = [window]() -> double {
+		const char* value = AjusteVivo::Env("KYTY_FPS_CAP");
 		if (value == nullptr || *value == 0 || !VideoOut::FlipWhenReady()) return 0.0;
 		double cap     = 0.0;
 		int    refresh = 0;
@@ -2139,7 +2348,13 @@ static double FpsCapInterval(SDL_Window* window) {
 		}
 		std::fflush(stdout);
 		return cap > 0.0 ? 1.0 / cap : 0.0;
-	}();
+	};
+	static uint64_t gen      = 0; // (hilo de presentacion)
+	static double   interval = 0.0;
+	if (const uint64_t ahora = AjusteVivo::Generacion(); ahora != gen) {
+		interval = calcular();
+		gen      = ahora;
+	}
 	if (const float live = PortLive::fps_cap.load(std::memory_order_relaxed); live > 0.0f && interval > 0.0) return 1.0 / live;
 	return interval;
 }
@@ -2161,11 +2376,11 @@ static void FpsCapWait(SDL_Window* window) {
 
 // (suavidad) The counter just before each vkQueuePresentKHR for the [modo-60] line: with KYTY_MODO60=1 only.
 static bool NoteBeforeCall() {
-	static const bool on = [] {
-		const char* v = std::getenv("KYTY_MODO60");
+	static AjusteVivo::Cache<bool> on;
+	return AjusteVivo::Leer(on, []() -> bool {
+		const char* v = AjusteVivo::Env("KYTY_MODO60");
 		return v != nullptr && v[0] == '1';
-	}();
-	return on;
+	});
 }
 
 Swapchain::Status Swapchain::Present() {
@@ -2260,6 +2475,9 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(buffer.IsInvalid());
 	auto*             frame = m_impl->frames.Acquire();
+	// (menu-22) El juego sin reescalador (su TAA): nadie mas llama a esto, y lo del reescalador que habia sobra.
+	if (AjusteVivo::Vivo() && Loader::DemonsSoulsSuperResolution::Active() && !Loader::DemonsSoulsSuperResolution::GameUpscalerOn())
+		FsrNative::ReleaseIdleUpscalers(m_impl->window.graphic_ctx);
 	frame->hdr              = hdr;
 	frame->blank            = false;
 	frame->anti_lag_frame   = AntiLag::Flip();
@@ -2292,6 +2510,8 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 		if (FrameGen::HudlessOn()) {
 			FrameGen::PrepareHudless(frame->fg, image);
 		}
+	} else if (!FrameGen::Enabled() && !KbmWarp::On()) {
+		FrameGen::SoltarEntradas(m_impl->window.graphic_ctx, frame->fg); // (menu-22: la FG apagada en vivo: sus copias fuera)
 	} else if (KbmWarp::On() && FrameGen::HudlessOn()) {
 		frame->fg.hudless.has_image = false;
 		if (!frame->menu) FrameGen::PrepareHudless(frame->fg, image); // (KYTY_KBM_WARP alone: its HUD-less image)
@@ -2409,10 +2629,11 @@ void Presenter::PresentLoop(std::stop_token token) {
 
 uint32_t Presenter::DisplayVblanksPerTick(uint32_t vblank_hz) {
 #if defined(_WIN32)
-	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_VSYNC_LOCK");
+	static AjusteVivo::Cache<bool> cache;
+	const bool enabled = AjusteVivo::Leer(cache, []() -> bool {
+		const char* value = AjusteVivo::Env("KYTY_VSYNC_LOCK");
 		return value == nullptr || std::atoi(value) != 0;
-	}();
+	});
 	if (!enabled || vblank_hz == 0 || !m_impl->swapchain.IsFifo() || m_impl->window.window == nullptr) return 0;
 	SDL_SysWMinfo info {};
 	SDL_VERSION(&info.version);
@@ -2469,6 +2690,19 @@ bool Presenter::GeneratesFrames() noexcept {
 void Presenter::Present(Frame& frame, bool reuse) {
 	KYTY_PROFILER_FUNCTION();
 	m_impl->frames.ValidateForPresent(&frame, reuse);
+	// (menu-22) Lo que el menu pidio (FG, VSync), entre dos presentaciones.
+	if (!m_impl->AplicarAjuste()) {
+		m_impl->frames.Release(&frame, true);
+		return;
+	}
+	// (menu-22) El juego rehace sus imagenes a otro tamano (DemonsSoulsRenderSize::LiveSize): sus flips en blanco no se
+	// muestran, queda el ultimo fotograma (sin parpadeo negro).
+	if (frame.blank && !reuse && AjusteVivo::Vivo() &&
+	    std::chrono::steady_clock::now().time_since_epoch().count() <
+	        Loader::DemonsSoulsRenderSize::g_hide_blank_until.load(std::memory_order_relaxed)) {
+		m_impl->frames.Release(&frame);
+		return;
+	}
 #if defined(__linux__)
 	// Linux frame generation: a new frame, and those NGX makes before it (PresentGenerated). A cleared frame, or an HDR
 	// one for DLSS-G (FSR 3 built in takes PQ frames too), goes the normal way, and generation starts again after it; a
@@ -2515,6 +2749,7 @@ void Presenter::Present(Frame& frame, bool reuse) {
 	if (!frame.blank && swapchain.SetHdr(frame.hdr)) {
 		m_impl->RecoverSwapchain(Swapchain::Status::Recreate);
 	}
+	if (m_impl->rehacer) m_impl->RecoverSwapchain(Swapchain::Status::Recreate); // (menu-22)
 	if (m_impl->recreate_requested.exchange(false, std::memory_order_acq_rel)) {
 		std::printf("Presenter: the swapchain made again (the window went in or out of full screen)\n");
 		std::fflush(stdout);

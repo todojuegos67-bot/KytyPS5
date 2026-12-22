@@ -1,3 +1,4 @@
+#include "local/ajuste-vivo.h" // (menu-22)
 #include "local/fsr-native.h"
 
 #include "graphics/host_gpu/graphicContext.h"
@@ -206,7 +207,7 @@ struct Upscaler {
 	uint32_t               flags = 0;
 	std::chrono::steady_clock::time_point last;
 
-	// (`idle`, mem-22: nadie lo usa hace IdleCalls fotogramas; la GPU acabo hace mucho y no se espera a la cola.)
+	// `idle`: the GPU ended the last frame that used it long ago (ReleaseIdleUpscalers): nothing to wait for.
 	void Destroy(GraphicContext& graphics, bool idle = false) {
 		if (!created) return;
 		if (!idle) WaitIdle(graphics);
@@ -512,8 +513,16 @@ namespace {
 uint64_t g_idle_calls = 0;
 uint64_t g_fsr4_last  = 0; // (0: no usado desde el arranque o ya liberado)
 uint64_t g_xess_last  = 0;
-uint64_t g_fsr3_last  = 0; // (mem-22) el FSR 3.1 integrado: era el unico que se quedaba para siempre al cambiar de reescalador
+// (menu-22) Tambien FSR 3.1 integrado, el runtime de AMD y DLSS, y con el juego sin reescalador (PrepareFrame llama aqui).
+// El cerrojo: el reescalado puede ir en el hilo que graba y la liberacion en el de la GPU.
+uint64_t   g_fsr3_last = 0, g_amd_last = 0, g_dlss_last = 0;
+std::mutex g_idle_mutex;
 } // namespace
+
+void NoteDlssUpscale() {
+	std::lock_guard lock(g_idle_mutex);
+	g_dlss_last = g_idle_calls + 1;
+}
 
 void ReleaseIdleUpscalers(GraphicContext& graphics) {
 	static const bool on = [] {
@@ -522,7 +531,32 @@ void ReleaseIdleUpscalers(GraphicContext& graphics) {
 	}();
 	if (!on) return;
 	constexpr uint64_t IdleCalls = 120;
+	std::unique_lock lock(g_idle_mutex, std::try_to_lock);
+	if (!lock.owns_lock()) return; // (se esta reescalando ahora mismo)
 	++g_idle_calls;
+	const auto soltado = [](const char* que) {
+		std::printf("[vram-reescalador] %s sin usar %llu fotogramas: liberado\n", que, static_cast<unsigned long long>(IdleCalls));
+		std::fflush(stdout);
+	};
+	if (AjusteVivo::Vivo()) {
+		if (g_fsr3_last != 0 && g_idle_calls > g_fsr3_last + IdleCalls) {
+			g_fsr3_last = 0;
+			auto&           u = TheUpscaler();
+			std::lock_guard one(u.mutex);
+			if (u.created) u.Destroy(graphics, true), soltado("FSR 3.1 integrado (contexto)");
+			return;
+		}
+		if (g_amd_last != 0 && g_idle_calls > g_amd_last + IdleCalls) {
+			g_amd_last = 0;
+			if (FrameGen::ReleaseAmdRuntimeUpscaler(graphics)) soltado("FSR del runtime de AMD (contexto)");
+			return;
+		}
+		if (g_dlss_last != 0 && g_idle_calls > g_dlss_last + IdleCalls) {
+			g_dlss_last = 0;
+			if (FrameGen::ReleaseDlssUpscaler()) soltado("DLSS (recursos de NGX)");
+			return;
+		}
+	}
 	if (g_fsr4_last != 0 && g_idle_calls > g_fsr4_last + IdleCalls) {
 		g_fsr4_last          = 0;
 		const uint64_t bytes = Fsr4::ReleaseResources(graphics);
@@ -557,6 +591,7 @@ bool Upscale(GraphicContext& graphics, vk::CommandBuffer command, const FrameGen
 	// AMD's runtime where there is one (Windows, FSR SDK 2: FSR 4 on the Radeon cards AMD lists for it; Linux: AMD's DLLs
 	// through ffx-vk-linux with KYTY_FSR4=1, fsr4-linux.h), else built in.
 	if (!UpscalerRequested()) return false;
+	std::lock_guard idle_lock(g_idle_mutex); // (menu-22)
 	// (Traído de todojuegos67-bot/kytyps5) The upscaler chosen (KYTY_UPSCALER or the game's menu live): XeSS (Intel's
 	// libxess.dll, any GPU), FSR 4 (AMD's runtime: FSR 4 on the Radeons AMD lists, its FSR 3.1 elsewhere), FSR 3.1 (built
 	// in). A switch starts the new one's history again. Any that cannot run: FSR 3.1 built in.
@@ -573,7 +608,7 @@ bool Upscale(GraphicContext& graphics, vk::CommandBuffer command, const FrameGen
 	const auto out = use->output.extent;
 	// (fork) FSR 3.1 integrado: the last resort of every kind, logged as what really ran.
 	const auto builtin = [&](const char* why) {
-		g_fsr3_last = g_idle_calls + 1; // (mem-22: en uso)
+		g_fsr3_last   = g_idle_calls + 1;
 		const bool ok = TheUpscaler().Record(graphics, command, *use);
 		if (ok) FrameGen::NoteRealUpscaler(why, in, out);
 		return ok;
@@ -630,6 +665,7 @@ bool Upscale(GraphicContext& graphics, vk::CommandBuffer command, const FrameGen
 		}
 	}
 	if (FrameGen::UpscaleWithAmdRuntime(graphics, command, *use)) {
+		g_amd_last = g_idle_calls + 1;
 		FrameGen::NoteRealUpscaler("FSR (runtime de AMD, SDK 2)", in, out);
 		return true;
 	}
@@ -646,6 +682,7 @@ bool Interpolate(GraphicContext& graphics, vk::CommandBuffer command, const Inte
 }
 #else
 void ReleaseIdleUpscalers(GraphicContext& /*graphics*/) {}
+void NoteDlssUpscale() {}
 
 bool Upscale(GraphicContext& /*graphics*/, vk::CommandBuffer /*command*/, const FrameGen::UpscaleInputs& /*inputs*/) {
 	return false;
