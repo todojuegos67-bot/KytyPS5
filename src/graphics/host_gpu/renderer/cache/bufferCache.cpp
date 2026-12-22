@@ -58,6 +58,7 @@ volatile std::atomic<uint32_t> kyty_local_async_lod_stats_mode {1};
 // KYTY_UPLOAD_LANES (local/async-upload.h): 1 = one upload lane (default), 2 = two, 3 = two with the order checks.
 [[gnu::used]] volatile std::atomic<uint32_t> kyty_local_upload_lanes {1};
 extern volatile std::atomic_uint32_t kyty_local_frame_pipeline_mode;
+extern volatile std::atomic<uint32_t> kyty_local_buffer_reclaim_mode; // KYTY_BUFFER_RECLAIM (streamBuffer.cpp)
 }
 
 #include "common/assert.h"
@@ -93,6 +94,7 @@ extern volatile std::atomic_uint32_t kyty_local_frame_pipeline_mode;
 #include <vector>
 #include "speculation-state.h"
 #include "ram-duenos.h" // (ram-duenos)
+#include "local/memoria-ahorro.h" // (mem-22)
 
 namespace Libs::Graphics {
 
@@ -2373,20 +2375,22 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
       m_memory_tracker(page_manager),
       m_staging_buffer(graphics, scheduler, MemoryUsage::Upload, StagingRingSize(graphics),
                        AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress),
-      m_stream_buffer(graphics, scheduler, MemoryUsage::Stream, 64 * MiB),
       m_host_shader_upload(graphics, scheduler, MemoryUsage::Upload, 64 * MiB),
       m_table_upload(graphics, scheduler, MemoryUsage::Upload, 32 * MiB,
                      AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress),
       m_staging_device(graphics, scheduler, MemoryUsage::Stream, 64 * MiB,
                        AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress),
       m_download_buffer(graphics, scheduler, MemoryUsage::Download, 32 * MiB),
-      m_device_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 128 * MiB),
       m_texture_cache(texture_cache), m_resources(resources) {
 	{
 		m_bda_tables.push_back(std::make_unique<Buffer>(graphics, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags,
 		                                                InitialBdaTableBytes()));
 		m_bda_table.store(m_bda_tables.back().get(), std::memory_order_release);
 	}
+	// (mem-22) Al arrancar, como antes (pedir memoria de video jugando puede tardar); el de flujo de 64 MiB, solo si hace falta.
+	if (MemoriaAhorro::FlujoBytes() == 0) (void)StreamRing();
+	else (void)SmallStreamRing();
+	(void)CopyRing();
 	m_scheduler.SetPrologueHook([this](vk::CommandBuffer command) { FlushPrologueCopies(command); });
 	m_scheduler.SetEpilogueHook([this](CommandBuffer& command) {
 		FlushFeedbackBatch(command);
@@ -4550,7 +4554,58 @@ static bool TexelSync() {
 StreamBuffer& BufferCache::GetShaderUploadBuffer() noexcept {
 	if (const auto* spec = Spec::Current(); spec != nullptr && spec->shader_upload != nullptr) return *spec->shader_upload;
 	return kyty_local_stream_upload_mode.load(std::memory_order_relaxed) != 0 ? m_host_shader_upload
-	                                                                        : m_stream_buffer;
+	                                                                        : StreamRing();
+}
+
+// (mem-22, memoria-ahorro.h) Un anillo, hecho la primera vez que se pide.
+StreamBuffer& BufferCache::LazyRing(std::atomic<StreamBuffer*>& live, std::unique_ptr<StreamBuffer>& owner, MemoryUsage usage,
+                                    uint64_t size, const char* name) {
+	if (auto* ring = live.load(std::memory_order_acquire); ring != nullptr) [[likely]] return *ring;
+	std::lock_guard lock(m_lazy_mutex);
+	if (!owner) {
+		owner = std::make_unique<StreamBuffer>(m_graphics, m_scheduler, usage, size);
+		live.store(owner.get(), std::memory_order_release);
+		std::printf("[mem-22] %s: %llu MiB en %s\n", name, static_cast<unsigned long long>(size >> 20u),
+		            owner->IsInVideoMemory() ? "video" : "RAM");
+		std::fflush(stdout);
+	}
+	return *owner;
+}
+
+StreamBuffer& BufferCache::SmallStreamRing() {
+	return LazyRing(m_stream_small_live, m_stream_small, MemoryUsage::Stream, MemoriaAhorro::FlujoBytes(),
+	                "anillo de flujo pequeno (indices del emulador)");
+}
+
+StreamBuffer& BufferCache::StreamRing() {
+	return LazyRing(m_stream_live, m_stream_buffer, MemoryUsage::Stream, 64 * MiB, "anillo de flujo de siempre");
+}
+
+StreamBuffer& BufferCache::CopyRing() {
+	const uint64_t size = MemoriaAhorro::CopiaBytes();
+	return LazyRing(m_device_live, m_device_buffer, MemoryUsage::DeviceLocal, size != 0 ? size : 128 * MiB, "bufer de copias entre formatos");
+}
+
+std::pair<StreamBuffer*, uint64_t> BufferCache::CopyHostIndices(const void* data, uint64_t size, uint64_t alignment) {
+	if (MemoriaAhorro::FlujoPequeno(size, MemoriaAhorro::FlujoBytes())) {
+		auto& ring = SmallStreamRing();
+		// (Lleno de trabajo que la GPU aun no hizo: no se espera, al de siempre.)
+		if (const auto offset = ring.TryCopy(data, size, alignment)) return {&ring, *offset};
+	}
+	auto& ring = StreamRing();
+	return {&ring, ring.Copy(data, size, alignment)};
+}
+
+BufferCache::FixedVideo BufferCache::FixedVideoBytes() const {
+	FixedVideo out;
+	const auto add = [&](const StreamBuffer* ring) {
+		if (ring != nullptr && ring->IsInVideoMemory()) out.rings += ring->Size();
+	};
+	for (const auto* ring: {&m_staging_buffer, &m_host_shader_upload, &m_table_upload, &m_staging_device, &m_download_buffer}) add(ring);
+	for (const auto* live: {&m_stream_live, &m_stream_small_live, &m_device_live}) add(live->load(std::memory_order_acquire));
+	for (const auto& table: m_bda_tables) out.bda += table->Size();
+	out.game = m_total_used_memory;
+	return out;
 }
 
 StreamBuffer& BufferCache::GetTableUploadBuffer() noexcept {
@@ -5411,12 +5466,26 @@ void BufferCache::Defragment(uint64_t tick) {
 	// (vram-huecos, local/defrag-gate.h) Con bloques fijos (KYTY_VRAM_HUECOS, vma.cpp): la puerta por bloque y FAST de 32.
 	const uint64_t     block   = m_graphics.game_buffer_pool_block;
 	auto*              allocator = m_graphics.allocator;
-	if (pool == nullptr || (m_defrag == nullptr && tick < m_defrag_next_check)) return;
+	if (pool == nullptr) return;
+	// (mem-22) Por pasos (local/defrag-gate.h). (Sin el hilo que suelta los buferes, uno borrado con la pasada a medias se
+	// llevaria una asignacion que VMA aun tiene en ella: entonces, de una vez.)
+	const bool pasos = DefragGate::PorPasos() && kyty_local_buffer_reclaim_mode.load(std::memory_order_relaxed) != 0;
+	if (pasos) {
+		DefragGate::Fotograma(m_defrag_ritmo,
+		                      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(),
+		                      LiveCounters::Value(LiveCounters::BufferRegistrations), m_defrag_propios);
+		m_defrag_propios = 0;
+	}
+	if (m_defrag == nullptr && tick < m_defrag_next_check) return;
 	if (m_defrag_ending.valid()) {
 		if (m_defrag_ending.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
 		const auto result = m_defrag_ending.get();
 		// (Moved allocations of new buffers destroyed while the pass ended: EraseRetired.)
-		for (auto* allocation: m_defrag_free_later) vmaFreeMemory(allocator, allocation);
+		// (mem-22: en el hilo que suelta los buferes; una que vacia un bloque es un vkFreeMemory.)
+		for (auto* allocation: m_defrag_free_later) {
+			if (pasos) ReclaimRawBuffer(allocator, nullptr, allocation);
+			else vmaFreeMemory(allocator, allocation);
+		}
 		m_defrag_free_later.clear();
 		m_defrag_moves.clear();
 		ReleaseBufferFrees();
@@ -5428,6 +5497,7 @@ void BufferCache::Defragment(uint64_t tick) {
 		BufferCache*                          cache;
 		std::chrono::steady_clock::time_point start;
 		bool                                  on    = false;
+		double                                aviso = 4.0;
 		uint32_t                              moves = 0, ignored = 0;
 		double                                begin_ms = 0;
 		~Timed() {
@@ -5435,13 +5505,15 @@ void BufferCache::Defragment(uint64_t tick) {
 			const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 			cache->m_defrag_ms += ms;
 			cache->m_defrag_max_ms = std::max(cache->m_defrag_max_ms, ms);
-			if (ms >= 4.0)
+			if (ms >= aviso)
 				std::printf("Game buffers compacting: a flip's pass took %.2f ms (%u moves, %u ignored; VMA's pass begin %.2f "
 				            "ms)\n",
 				            ms, moves, ignored, begin_ms);
 		}
 	} timed {this, start};
-	if (m_defrag_pass_open) {
+	if (pasos) timed.aviso = 1.0;
+	const bool a_medias = m_defrag_pass_open && m_defrag_cursor < m_defrag_pass.moveCount;
+	if (m_defrag_pass_open && !a_medias) {
 		for (const auto& move: m_defrag_moves)
 			if (move.source && m_slot_buffers.is_allocated(move.source)) return; // (one the GPU may still read)
 		// (A new buffer destroyed since: its memory and the moved allocation go with the pass. EraseRetired.)
@@ -5454,7 +5526,7 @@ void BufferCache::Defragment(uint64_t tick) {
         });
 		return;
 	}
-	if (m_defrag == nullptr) {
+	if (m_defrag == nullptr && !a_medias) {
 		m_defrag_next_check = tick + 120;
 		VmaStatistics statistics {};
 		vmaGetPoolStatistics(allocator, pool, &statistics);
@@ -5476,22 +5548,50 @@ void BufferCache::Defragment(uint64_t tick) {
 	}
 	// (On the command buffer being recorded, outside a speculation: MoveSpilledBufferBack.)
 	if (!m_scheduler.Active() || m_scheduler.Current().IsInvalid() || Spec::Current() != nullptr) return;
-	// (The allocations of buffers erased before it stay till its end: their free on the reclaimer's thread waits.)
-	if (!HoldBufferFrees()) return;
-	timed.on         = true;
-	const auto begun = vmaBeginDefragmentationPass(allocator, m_defrag, &m_defrag_pass);
-	timed.begin_ms   = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-	if (begun != VK_INCOMPLETE) {
-		ReleaseBufferFrees();
-		EndDefragmentation();
-		return;
+	uint32_t tope = UINT32_MAX;
+	if (pasos) {
+		const bool justo = m_defrag_ritmo.sequia + 1 >= DefragGate::EsperaUrgente &&
+		                   m_graphics.GetVideoMemoryRoom() < DefragGate::SitioJusto;
+		tope = DefragGate::Movimientos(m_defrag_ritmo, a_medias, justo);
+		if (tope == 0) {
+			if (!a_medias || !DefragGate::Abandona(m_defrag_ritmo)) return;
+			// (Demasiado tiempo sin un fotograma bueno: la pasada termina con lo hecho, y lo que retiene se suelta.)
+			for (; m_defrag_cursor < m_defrag_pass.moveCount; ++m_defrag_cursor) {
+				m_defrag_pass.pMoves[m_defrag_cursor].operation = VMA_DEFRAGMENTATION_MOVE_OPERATION_IGNORE;
+				m_defrag_ignored++;
+			}
+			return;
+		}
 	}
-	m_defrag_passes++;
-	m_defrag_moves.assign(m_defrag_pass.moveCount, {});
-	for (uint32_t i = 0; i < m_defrag_pass.moveCount; ++i) {
+	timed.on = true;
+	if (!a_medias) {
+		// (The allocations of buffers erased before it stay till its end: their free on the reclaimer's thread waits.)
+		if (!HoldBufferFrees()) {
+			timed.on = false;
+			return;
+		}
+		const auto begun = vmaBeginDefragmentationPass(allocator, m_defrag, &m_defrag_pass);
+		timed.begin_ms   = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+		if (begun != VK_INCOMPLETE) {
+			ReleaseBufferFrees();
+			EndDefragmentation();
+			return;
+		}
+		m_defrag_passes++;
+		m_defrag_moves.assign(m_defrag_pass.moveCount, {});
+		m_defrag_cursor    = 0;
+		m_defrag_pass_open = true;
+	}
+	uint64_t   movidos = 0;
+	const auto gastado = [&start] {
+		return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+	};
+	for (uint32_t& i = m_defrag_cursor; i < m_defrag_pass.moveCount; ++i) {
 		auto&             move = m_defrag_pass.pMoves[i];
 		VmaAllocationInfo info {};
 		vmaGetAllocationInfo(allocator, move.srcAllocation, &info);
+		const int64_t     antes = pasos ? gastado() : 0;
+		if (pasos && DefragGate::PasoLleno(timed.moves, movidos, info.size, antes, tope)) break;
 		const auto key = reinterpret_cast<uint64_t>(info.pUserData);
 		const auto id  = BufferId {static_cast<uint32_t>(key >> 32u), static_cast<uint32_t>(key)};
 		auto*      old = key != 0 ? m_slot_buffers.try_get(id) : nullptr;
@@ -5511,6 +5611,13 @@ void BufferCache::Defragment(uint64_t tick) {
 		}
 		const auto begin    = old->CpuAddress();
 		const auto size     = old->Size();
+		// (mem-22) Con una lectura del juego pendiente en el, moverlo esperaria a que termine: se queda donde esta.
+		if (pasos && GuestReadbackOver(begin, size)) {
+			move.operation = VMA_DEFRAGMENTATION_MOVE_OPERATION_IGNORE;
+			timed.ignored++;
+			m_defrag_ignored++;
+			continue;
+		}
 		const auto moved_id = m_slot_buffers.insert(m_graphics, m_scheduler, begin,
 		                                            AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, size,
 		                                            move.dstTmpAllocation);
@@ -5529,8 +5636,12 @@ void BufferCache::Defragment(uint64_t tick) {
 		Register(moved_id);
 		m_defrag_moves[i] = {id, moved_id};
 		timed.moves++;
+		if (pasos) {
+			movidos += info.size;
+			m_defrag_propios += 2;
+			m_defrag_move_max_ms = std::max(m_defrag_move_max_ms, static_cast<double>(gastado() - antes) / 1e6);
+		}
 	}
-	m_defrag_pass_open = true;
 }
 
 void BufferCache::EndDefragmentation() {
@@ -5543,12 +5654,15 @@ void BufferCache::EndDefragmentation() {
 	m_defrag_free_after = statistics.blockBytes - statistics.allocationBytes;
 	DefragGate::Finished(m_defrag_gate, m_defrag_free_after, stats.deviceMemoryBlocksFreed, stats.bytesFreed); // (vram-huecos)
 	std::printf("Game buffers compacted: %u moved (%llu MiB, %u ignored), %u blocks freed (%llu MiB); %llu MiB of %llu MiB "
-	            "free; %u passes, %.1f ms (at most %.2f in a flip)\n",
+	            "free; %u passes, %.1f ms (at most %.2f in a flip, %.2f a move; %llu flips put off)\n",
 	            stats.allocationsMoved, static_cast<unsigned long long>(stats.bytesMoved >> 20u), m_defrag_ignored,
 	            stats.deviceMemoryBlocksFreed, static_cast<unsigned long long>(stats.bytesFreed >> 20u),
 	            static_cast<unsigned long long>(m_defrag_free_after >> 20u),
-	            static_cast<unsigned long long>(statistics.blockBytes >> 20u), m_defrag_passes, m_defrag_ms, m_defrag_max_ms);
+	            static_cast<unsigned long long>(statistics.blockBytes >> 20u), m_defrag_passes, m_defrag_ms, m_defrag_max_ms,
+	            m_defrag_move_max_ms, static_cast<unsigned long long>(m_defrag_ritmo.aplazados));
 	m_defrag_passes = m_defrag_ignored = 0;
+	m_defrag_move_max_ms = 0;
+	m_defrag_ritmo.aplazados = 0;
 	m_defrag_ms = m_defrag_max_ms = 0;
 }
 

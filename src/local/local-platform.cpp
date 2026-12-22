@@ -2662,6 +2662,16 @@ static void RegisterRamBallastBlock(uint64_t base) { (void)g_ram_ballast_table.A
 // (ram-margen) Un bloque que el lastre suelta (SimYield, solo el hilo del lastre).
 static void UnregisterRamBallastBlock(uint64_t base) { g_ram_ballast_table.Quita(base); }
 bool IsRamBallast(uint64_t allocation_base) { return g_ram_ballast_table.Es(allocation_base); }
+// (mem-22) El bloque del lastre que esta a medias (el ultimo: LastreTrozos lo llena y lo vacia) y lo que tiene.
+static std::atomic<uint64_t> g_ram_ballast_parcial {0}, g_ram_ballast_parcial_bytes {0};
+uint64_t RamBallastBlockSize() { return uint64_t {256} << 20u; }
+uint64_t RamBallastBlockBytes(uint64_t base) {
+	return g_ram_ballast_parcial.load(std::memory_order_acquire) == base ? g_ram_ballast_parcial_bytes.load(std::memory_order_relaxed)
+	                                                                    : RamBallastBlockSize();
+}
+// (mem-22) El lastre con el que se calculan los limites del working set: mientras crece despacio, el de llegada (VirtualLock
+// necesita el minimo subido antes); RamBallastBytes, el que hay de verdad.
+static std::atomic<uint64_t> g_ram_ballast_limite {0};
 // (ram-margen) Lo que al lastre le falta ahora de su objetivo por haber cedido RAM a Windows (bytes; 0 si nunca cedio o ya
 // volvio a llenarse): mientras no sea 0 la simulacion deja al juego mas RAM de la que tendria ese PC.
 static std::atomic<uint64_t> g_ram_ballast_ceded {0};
@@ -2696,7 +2706,7 @@ uint64_t SimRamUsed() {
 }
 
 static BOOL SimApplyLocked(uint64_t game_min, uint64_t game_max, DWORD min_flag) {
-	const uint64_t ballast = g_ram_ballast_bytes.load(std::memory_order_relaxed);
+	const uint64_t ballast = std::max(g_ram_ballast_bytes.load(std::memory_order_relaxed), g_ram_ballast_limite.load(std::memory_order_relaxed)); // (mem-22)
 	if (game_max < (uint64_t {64} << 20u)) game_max = uint64_t {64} << 20u;
 	if (game_min + (uint64_t {16} << 20u) > game_max) game_min = game_max - (uint64_t {16} << 20u);
 	if (game_min < (uint64_t {1} << 20u)) game_min = uint64_t {1} << 20u;
@@ -2769,7 +2779,6 @@ namespace {
 constexpr uint64_t    kSimChunk      = 256ull << 20u;
 constexpr uint64_t    kSimSpare      = 1ull << 30u; // nunca bloqueado: lo disponible ahora menos esto, como mucho
 constexpr uint64_t    kCalVisibleMiB = 16306;       // la RAM visible de un PC de 16 GB real (de 16384)
-std::vector<void*>    g_sim_chunks;                 // (solo el hilo del lastre)
 uint64_t              g_sim_visible = 0;            // RAM visible del PC simulado (MiB)
 uint64_t              g_sim_target  = 0;            // el lastre pedido (bytes): RAM de este PC - la simulada
 std::atomic<uint32_t> g_sim_lock_failures {0};
@@ -2789,6 +2798,44 @@ uint64_t SimRoom() {
 // veces): solo el hilo del lastre escribe.
 std::atomic<uint64_t> g_sim_ceded_max {0};
 std::atomic<uint32_t> g_sim_yields {0};
+
+// (mem-22) Lo que RamMargen::LastreTrozos hace en Windows, y los bloques del lastre (solo su hilo).
+struct SimSistema {
+	static void* P(uint64_t dir) { return reinterpret_cast<void*>(dir); }
+	uint64_t     Disponible() { return SimAvailable(); }
+	uint64_t     Reserva() { return reinterpret_cast<uint64_t>(VirtualAlloc(nullptr, kSimChunk, MEM_RESERVE | MEM_TOP_DOWN, PAGE_READWRITE)); }
+	void         Libera(uint64_t base) {
+		UnregisterRamBallastBlock(base);
+		g_ram_ballast_parcial.store(0, std::memory_order_release);
+		VirtualFree(P(base), 0, MEM_RELEASE);
+	}
+	bool Pon(uint64_t dir, uint64_t bytes) {
+		if (VirtualAlloc(P(dir), bytes, MEM_COMMIT, PAGE_READWRITE) != nullptr && VirtualLock(P(dir), bytes) != 0) return true;
+		VirtualFree(P(dir), bytes, MEM_DECOMMIT);
+		g_sim_lock_failures.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	void Quita(uint64_t dir, uint64_t bytes) {
+		VirtualUnlock(P(dir), bytes);
+		VirtualFree(P(dir), bytes, MEM_DECOMMIT);
+	}
+	uint64_t Us() {
+		return static_cast<uint64_t>(
+		    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+	}
+	void Siesta() { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+	void Cambia(uint64_t base, uint64_t tiene, int64_t dif) {
+		g_ram_ballast_parcial_bytes.store(tiene, std::memory_order_relaxed);
+		g_ram_ballast_parcial.store(tiene == kSimChunk ? 0 : base, std::memory_order_release);
+		if (tiene == 0 && dif == 0) RegisterRamBallastBlock(base); // (recien reservado)
+		g_ram_ballast_bytes.fetch_add(static_cast<uint64_t>(dif), std::memory_order_relaxed);
+	}
+};
+RamMargen::LastreTrozos<SimSistema>& Trozos() {
+	static SimSistema                          sistema;
+	static RamMargen::LastreTrozos<SimSistema> trozos(sistema, kSimChunk);
+	return trozos;
+}
 
 // Hasta n bloques mas (n <= 8): primero se sube el minimo del working set (VirtualLock lo necesita), luego se comprometen y
 // bloquean en paralelo. Devuelve los bloqueados.
@@ -2822,7 +2869,7 @@ uint32_t SimGrow(uint32_t n) {
 			continue;
 		}
 		RegisterRamBallastBlock(reinterpret_cast<uint64_t>(blocks[i]));
-		g_sim_chunks.push_back(blocks[i]);
+		Trozos().Entero(reinterpret_cast<uint64_t>(blocks[i]));
 		ok++;
 	}
 	g_ram_ballast_bytes.store(before + ok * kSimChunk, std::memory_order_relaxed);
@@ -2830,13 +2877,28 @@ uint32_t SimGrow(uint32_t n) {
 	return ok;
 }
 
+// (mem-22) `n` bloques mas, jugando, a trozos (RamMargen::LastreTrozos). Los limites del working set se cambian una vez antes y
+// otra al acabar (si no llego a todo).
+void SimCreceDespacio(uint32_t n, bool vigila) {
+	const uint64_t antes = g_ram_ballast_bytes.load(std::memory_order_relaxed);
+	const uint64_t mas   = std::min(n * kSimChunk, g_sim_target - std::min(g_sim_target, antes));
+	g_ram_ballast_limite.store(antes + mas, std::memory_order_relaxed);
+	const bool puesto = SimRamReapply();
+	uint64_t   hecho  = 0;
+	if (puesto) hecho = Trozos().Crece(mas, vigila);
+	if (!puesto) g_sim_lock_failures.fetch_add(1, std::memory_order_relaxed);
+	g_ram_ballast_limite.store(0, std::memory_order_relaxed);
+	if (hecho != mas) SimRamReapply(); // (el minimo vuelve a lo bloqueado)
+}
+
 // El lastre hacia su objetivo, hasta donde deja la RAM disponible de este PC (nunca menos de 1 GiB disponible).
 // (ram-margen) Con KYTY_RAM_SEGURA: solo los bloques que dejan la reserva de RamMargen::LastreCfg (2 GiB) disponible, y
 // ninguno durante la pausa de la ultima cesion (`since_yield` muestras de 250 ms desde ella).
-void SimFill(uint32_t since_yield) {
+// (mem-22) `despacio`: jugando, a trozos (SimCreceDespacio); el primer llenado, al arrancar, en bloques y en paralelo.
+void SimFill(uint32_t since_yield, bool despacio) {
 	for (;;) {
 		const uint64_t have = g_ram_ballast_bytes.load(std::memory_order_relaxed);
-		if (have + kSimChunk > g_sim_target) return;
+		if (have >= g_sim_target) return; // (mem-22: puede haber un bloque a medias)
 		uint32_t n = 0;
 		if (RamMargen::Encendido(RamMargen::Lastre)) {
 			n = RamMargen::BloquesACrecer(RamMargen::LastreCfg {}, SimAvailable(), have / kSimChunk, g_sim_target / kSimChunk,
@@ -2845,25 +2907,20 @@ void SimFill(uint32_t since_yield) {
 			const uint64_t want = std::min(g_sim_target - have, SimRoom());
 			n                   = static_cast<uint32_t>(std::min<uint64_t>(8, want / kSimChunk));
 		}
+		if (despacio) {
+			if (n != 0) SimCreceDespacio(n, RamMargen::Encendido(RamMargen::Lastre));
+			return; // (lo que falte, en la vuelta siguiente: la RAM se vuelve a mirar)
+		}
 		if (n == 0 || SimGrow(n) == 0) return;
 	}
 }
 
-// (ram-margen) El lastre suelta sus `n` ultimos bloques (VirtualFree: desbloquea y devuelve la RAM a Windows al momento)
+// (ram-margen) El lastre suelta hasta `n` bloques (LastreTrozos: a trozos, y para en cuanto Windows tiene el margen)
 // y el minimo del working set baja con el. Los bloques soltados dejan de contar como lastre (RamBallastBytes): las
 // cifras del emulador siguen sin el.
 void SimYield(uint32_t n) {
-	uint32_t freed = 0;
-	while (freed < n && !g_sim_chunks.empty()) {
-		void* block = g_sim_chunks.back();
-		g_sim_chunks.pop_back();
-		UnregisterRamBallastBlock(reinterpret_cast<uint64_t>(block));
-		VirtualFree(block, 0, MEM_RELEASE);
-		freed++;
-	}
+	const uint64_t freed = Trozos().Suelta(n * kSimChunk); // (mem-22: a trozos)
 	if (freed == 0) return;
-	const uint64_t have = g_ram_ballast_bytes.load(std::memory_order_relaxed);
-	g_ram_ballast_bytes.store(have - std::min<uint64_t>(have, freed * kSimChunk), std::memory_order_relaxed);
 	SimRamReapply();
 	const uint64_t now   = g_ram_ballast_bytes.load(std::memory_order_relaxed);
 	const uint64_t ceded = g_sim_target - std::min(g_sim_target, now);
@@ -2875,7 +2932,7 @@ void SimYield(uint32_t n) {
 		            "de %.1f GB previstos; disponible ahora %llu MiB). En un PC real de %.1f GB con estos mismos programas "
 		            "abiertos faltarian %.1f GB: el juego estaria paginando (KYTY_RAM_SEGURA=3: el lastre no cede, como antes)\n",
 		            static_cast<unsigned long long>(RamMargen::LastreCfg {}.bajo >> 20u),
-		            static_cast<unsigned long long>((freed * kSimChunk) >> 20u), static_cast<double>(now) / (1ull << 30u),
+		            static_cast<unsigned long long>(freed >> 20u), static_cast<double>(now) / (1ull << 30u),
 		            static_cast<double>(g_sim_target) / (1ull << 30u), static_cast<unsigned long long>(SimAvailable() >> 20u),
 		            static_cast<double>(g_sim_visible) / 1024.0, static_cast<double>(ceded) / (1ull << 30u));
 		std::fflush(stdout);
@@ -2893,7 +2950,7 @@ void SimRamReport(double ms) {
 	            static_cast<double>(have) / (1ull << 30u), static_cast<double>(game) / (1ull << 30u),
 	            static_cast<double>(g_sim_visible) / 1024.0, static_cast<double>(g_sim_target) / (1ull << 30u), ms,
 	            g_sim_lock_failures.load(std::memory_order_relaxed), static_cast<double>(status.ullTotalPhys) / (1ull << 30u),
-	            have + kSimChunk <= g_sim_target ? "; REDUCIDO: no habia tanta RAM libre (se completa cuando se libere)" : "");
+	            have < g_sim_target ? "; REDUCIDO: no habia tanta RAM libre (se completa cuando se libere)" : "");
 	std::fflush(stdout);
 }
 
@@ -2904,13 +2961,13 @@ void SimRamThread() {
 	const auto t0 = std::chrono::steady_clock::now();
 	if (!RamMargen::Encendido(RamMargen::Lastre)) {
 		// (KYTY_RAM_SEGURA sin la parte 4) Como antes: se llena, crece cuando se libera RAM y nunca devuelve nada.
-		SimFill(UINT32_MAX);
+		SimFill(UINT32_MAX, false);
 		SimRamReport(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 		bool told = false;
-		while (g_ram_ballast_bytes.load(std::memory_order_relaxed) + kSimChunk <= g_sim_target) {
+		while (g_ram_ballast_bytes.load(std::memory_order_relaxed) < g_sim_target) {
 			std::this_thread::sleep_for(std::chrono::seconds(5));
-			SimFill(UINT32_MAX);
-			if (!told && g_ram_ballast_bytes.load(std::memory_order_relaxed) + kSimChunk > g_sim_target) {
+			SimFill(UINT32_MAX, true);
+			if (!told && g_ram_ballast_bytes.load(std::memory_order_relaxed) >= g_sim_target) {
 				told = true;
 				SimRamReport(0.0);
 			}
@@ -2923,9 +2980,9 @@ void SimRamThread() {
 	// sin memoria, que es lo que paso en el log 20261221-021153-372 (0.0-0.8 GB disponibles y reinicio del PC).
 	const RamMargen::LastreCfg cfg {};
 	uint32_t                   since_yield = UINT32_MAX; // (muestras de 250 ms desde la ultima cesion)
-	SimFill(since_yield);
+	SimFill(since_yield, false);
 	SimRamReport(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-	bool     complete = g_ram_ballast_bytes.load(std::memory_order_relaxed) + kSimChunk > g_sim_target;
+	bool     complete = g_ram_ballast_bytes.load(std::memory_order_relaxed) >= g_sim_target;
 	uint32_t tick     = 0;
 	for (;;) {
 		std::this_thread::sleep_for(std::chrono::milliseconds(250));
@@ -2933,7 +2990,7 @@ void SimRamThread() {
 		if (since_yield != UINT32_MAX) since_yield++;
 		const uint64_t available = SimAvailable();
 		if (available != 0) {
-			if (const uint32_t n = RamMargen::BloquesACeder(cfg, available, g_sim_chunks.size()); n != 0) {
+			if (const uint32_t n = RamMargen::BloquesACeder(cfg, available, Trozos().Bloques()); n != 0) {
 				SimYield(n);
 				since_yield = 0;
 				complete    = false;
@@ -2941,12 +2998,12 @@ void SimRamThread() {
 			}
 		}
 		if (tick % 20 == 0 && !complete) {
-			SimFill(since_yield);
+			SimFill(since_yield, true);
 			if (g_sim_yields.load(std::memory_order_relaxed) != 0) {
 				const uint64_t have = g_ram_ballast_bytes.load(std::memory_order_relaxed);
 				g_ram_ballast_ceded.store(g_sim_target - std::min(g_sim_target, have), std::memory_order_relaxed);
 			}
-			if (g_ram_ballast_bytes.load(std::memory_order_relaxed) + kSimChunk > g_sim_target) {
+			if (g_ram_ballast_bytes.load(std::memory_order_relaxed) >= g_sim_target) {
 				complete = true;
 				SimRamReport(0.0);
 			}
@@ -2955,11 +3012,13 @@ void SimRamThread() {
 		if (tick % 240 == 0 && g_sim_yields.load(std::memory_order_relaxed) != 0) {
 			const uint64_t now = g_ram_ballast_bytes.load(std::memory_order_relaxed);
 			std::printf("[ram-sim] lastre %.1f GB de %.1f GB previstos; cedido ahora %.1f GB (maximo de la sesion %.1f GB, %u "
-			            "cesiones); disponible %llu MiB\n",
+			            "cesiones); disponible %llu MiB; trozo mas lento %llu us\n",
 			            static_cast<double>(now) / (1ull << 30u), static_cast<double>(g_sim_target) / (1ull << 30u),
 			            static_cast<double>(g_sim_target - std::min(g_sim_target, now)) / (1ull << 30u),
 			            static_cast<double>(g_sim_ceded_max.load(std::memory_order_relaxed)) / (1ull << 30u),
-			            g_sim_yields.load(std::memory_order_relaxed), static_cast<unsigned long long>(available >> 20u));
+			            g_sim_yields.load(std::memory_order_relaxed), static_cast<unsigned long long>(available >> 20u),
+			            static_cast<unsigned long long>(Trozos().Lento()));
+			Trozos().OlvidaLento();
 			std::fflush(stdout);
 		}
 	}
@@ -3226,6 +3285,8 @@ void StartCpuVieja() {
 uint64_t RamBallastBytes() { return 0; }
 uint64_t RamBallastCeded() { return 0; }
 bool     IsRamBallast(uint64_t) { return false; }
+uint64_t RamBallastBlockSize() { return 0; }
+uint64_t RamBallastBlockBytes(uint64_t) { return 0; }
 uint64_t SimRamCap() { return 0; }
 uint64_t SimRamVisible() { return 0; }
 uint64_t SimRamUsed() { return 0; }

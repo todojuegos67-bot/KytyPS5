@@ -8,7 +8,7 @@
 //
 // Coste: el hilo de la GPU publica la foto cada 10 s (las imagenes, en el recorrido que ya hace la linea [vram-cache];
 // los buferes, un recorrido de su tabla en su recolector): un vector de rangos, sin leer memoria del juego. El hilo de
-// las lineas [ram] (prioridad baja) la copia y clasifica sus muestras. KYTY_RAM_DESGLOSE=0: no se publica nada.
+// [ram-desglose] la copia y clasifica sus muestras. Solo con KYTY_RAM_DESGLOSE=1.
 #ifndef EMULATOR_SRC_LOCAL_RAM_DUENOS_H_
 #define EMULATOR_SRC_LOCAL_RAM_DUENOS_H_
 
@@ -57,7 +57,7 @@ constexpr uint64_t Granulo = uint64_t {64} << 10u; // el paso de las muestras de
 inline bool Encendido() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_RAM_DESGLOSE");
-		return v == nullptr || v[0] != '0';
+		return v != nullptr && v[0] == '1'; // (mem-22: como RamDesglose::Encendido, apagado sin poner)
 	}();
 	return on;
 }

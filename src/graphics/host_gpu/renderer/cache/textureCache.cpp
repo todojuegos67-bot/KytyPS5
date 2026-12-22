@@ -59,6 +59,7 @@
 #include "parpadeos.h"
 #include "local/textura-final.h" // (textura-final)
 #include "local/ram-duenos.h" // (ram-duenos)
+#include "local/memoria-ahorro.h" // (mem-22)
 #include "iconos-botones.h" // Traido de todojuegos67-bot/kytyps5 (GPL-2): (iconos-teclado) cambio de iconos en caliente
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #include <windows.h>
@@ -1878,7 +1879,8 @@ static bool CubeShadowFixOn() {
 	}();
 	return on;
 }
-static constexpr uint64_t CubeTwinKeep = 1800;
+// (mem-22) KYTY_CUBO_GEMELA=<fotogramas>: 1800 si no se pone; [vram-duenos] dice el mayor hueco con que volvio a usarse.
+static const uint64_t CubeTwinKeep = MemoriaAhorro::CuboGemela();
 
 ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingType binding,
                                           ImageId cached_id) {
@@ -2039,6 +2041,10 @@ ImageId TextureCache::TakeParkedImage(const ImageInfo& info) {
 	    held.bgra16 != info.bgra16 || held.mip_layout != info.mip_layout || info.data.Empty())
 		return {};
 	const auto id = parked->second.id;
+	if (parked->second.keep > 1) { // (mem-22)
+		MemoriaAhorro::Maximo(MemoriaAhorro::C().gemela_hueco, m_gc_tick - std::min(m_gc_tick, parked->second.tick));
+		MemoriaAhorro::C().gemela_vueltas.fetch_add(1, std::memory_order_relaxed);
+	}
 	m_parked.erase(parked);
 	image->PrepareReuse(info);
 	RegisterImage(id);
@@ -6691,6 +6697,7 @@ void TextureCache::RunGarbageCollector() {
 		return true;
 	});
 	RetireStaleImages(tick);
+	if (tick % 60 == 0) m_tiler.TrimIdleScratch(); // (mem-22)
 	// (KYTY_BLOCK_CLASS_OVERLAP_REPLACE: past its first 32 lines, the replacements since the last, every 60 flips.)
 	if (m_block_class_replaced != m_block_class_logged && tick >= m_block_class_tick + 60) {
 		std::printf("Texture cache: %llu images of the other block class replaced since the last line (%llu in all)\n",
@@ -6724,7 +6731,13 @@ void TextureCache::RunGarbageCollector() {
 	// A log line on where the GPU's memory goes when its use moved (checked every 60 flips): on a GPU short of video
 	// memory by 256 MiB of video memory, on others by 1 GiB of video or GPU system memory (issue #14: an RX 9070 XT held
 	// 16 GB of the game's GPU memory in system memory with video memory to spare, and nothing in its log said when).
-	if (uint64_t video = 0, budget = 0, shared = 0; tick % 60 == 0 && m_graphics.QueryLocalVideoMemory(&video, &budget) &&
+	// (mem-22: en una tarjeta corta de video, a DXGI, una llamada al nucleo, solo se le pregunta si el uso que ya da VMA cambio.)
+	const auto vma_moved = [&] {
+		constexpr uint64_t paso = uint64_t {128} << 20u;
+		return m_total_used_memory > m_logged_video_memory + paso || m_total_used_memory + paso < m_logged_video_memory;
+	};
+	if (uint64_t video = 0, budget = 0, shared = 0;
+	    tick % 60 == 0 && (!m_graphics.small_video_memory || !m_graphics.CanReportMemoryUsage() || vma_moved()) && m_graphics.QueryLocalVideoMemory(&video, &budget) &&
 	                                                LocalPlatform::QuerySharedGpuMemory(&shared)) {
 		const bool     short_of_video = m_graphics.small_video_memory;
 		const uint64_t step           = short_of_video ? uint64_t {256} << 20u : uint64_t {1} << 30u;
@@ -6914,8 +6927,7 @@ void TextureCache::VramPropPass(uint64_t tick, uint64_t above) {
 		            static_cast<unsigned long long>(m_total_used_memory >> 20u), static_cast<unsigned long long>(above >> 20u),
 		            static_cast<unsigned long long>(m_vram_prop.taken_far),
 		            static_cast<unsigned long long>(m_vram_prop.taken_world),
-		            static_cast<unsigned long long>(m_vram_prop.near_skipped));
-		std::fflush(stdout);
+		            static_cast<unsigned long long>(m_vram_prop.near_skipped)); // (mem-22: sin fflush, como [vram-total])
 	}
 }
 
@@ -6924,17 +6936,27 @@ void TextureCache::VramPropPass(uint64_t tick, uint64_t above) {
 // plazo del vaiven, y los mips que el juego no tiene (niveles por debajo del BASE_LEVEL de las vistas de cada textura que
 // solo se muestrea: lo que la VRAM no baja cuando el streamer del juego suelta mips). Solo lee. Hilo de la GPU, bajo m_lock.
 void TextureCache::VramCacheLine(uint64_t tick) {
-	const auto now = std::chrono::steady_clock::now();
-	if (now - m_vcache_logged < std::chrono::seconds(10)) return;
-	m_vcache_logged  = now;
-	const auto start = now;
-	VramCache::Totals totals;
+	// (mem-22) Repartido: cada 10 s empieza un recorrido y cada fotograma mira 64 huecos (antes, los ~1300 de una vez: 0,18-0,35
+	// ms del hilo de la GPU, "recorrido" en los logs). Una imagen que nace o muere mientras puede faltar o sobrar: es una linea.
+	constexpr uint32_t PorFotograma = 64;
+	const auto         start        = std::chrono::steady_clock::now();
+	if (!m_vcache_walking) {
+		if (start - m_vcache_logged < std::chrono::seconds(10)) return;
+		m_vcache_logged  = start;
+		m_vcache_walking = true;
+		m_vcache_next    = 0;
+		m_vcache_ms = m_vcache_max_ms = 0;
+		m_vcache_totals               = {};
+		m_vcache_plain_now            = 0;
+		m_vcache_big.clear();
+		m_vcache_duenos.clear();
+	}
+	auto& totals = m_vcache_totals;
 	// (ram-duenos) La foto de los rangos del juego que tienen imagen (dos copias: RAM y VRAM), por clase, para la linea
 	// [ram-desglose] "por dueno". Solo direcciones y tamanos; el mismo recorrido.
 	const bool                           duenos_on = RamDuenos::Encendido();
-	static std::vector<RamDuenos::Rango> duenos;
-	duenos.clear();
-	m_slot_images.ForEach([&](ImageId /*id*/, const Image& image) {
+	auto&                                duenos = m_vcache_duenos;
+	m_vcache_next = m_slot_images.ForRange(m_vcache_next, PorFotograma, [&](ImageId /*id*/, const Image& image) {
 		if (image.backing.image == nullptr) return;
 		if (duenos_on && image.registered && !image.info.data.Empty()) {
 			const auto& i          = image.info;
@@ -6953,6 +6975,11 @@ void TextureCache::VramCacheLine(uint64_t tick) {
 			VmaAllocationInfo info {};
 			vmaGetAllocationInfo(m_graphics.allocator, image.backing.allocation, &info);
 			f.bytes = info.size;
+			// (mem-22) Las que viven en el tipo "simple" (sin marca de video): lo vivo frente a sus bloques.
+			const auto& memory = m_graphics.GetPhysicalDeviceMemoryProperties();
+			if (info.memoryType < memory.memoryTypeCount &&
+			    !(memory.memoryTypes[info.memoryType].propertyFlags & vk::MemoryPropertyFlagBits::eDeviceLocal))
+				m_vcache_plain_now += info.size;
 		} else {
 			f.bytes = image.AccountedSize();
 		}
@@ -6978,13 +7005,73 @@ void TextureCache::VramCacheLine(uint64_t tick) {
 			f.max_base = f.max_base == UINT32_MAX ? view.info.base_level : std::max(f.max_base, view.info.base_level);
 		}
 		VramCache::Add(totals, f, tick);
+		if (const auto kind = VramCache::Classify(f); f.bytes >= (uint64_t {8} << 20u) && kind != VramCache::KindBc && kind != VramCache::KindColor)
+			m_vcache_big.push_back({f.bytes, info.data.address, f.last_use, info.extent.width, info.extent.height, info.resources.layers,
+			                        info.resources.levels, image.backing.samples, image.backing.format, image.registered});
 	});
+	const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+	m_vcache_ms += ms;
+	m_vcache_max_ms = std::max(m_vcache_max_ms, ms);
+	if (m_vcache_next != 0) return; // (sigue en el fotograma siguiente)
+	m_vcache_walking = false;
 	if (duenos_on) RamDuenos::PublicarImagenes(duenos);
 	char line[1024];
+	m_vcache_total = totals.total; // (mem-22: la linea [vram-duenos])
+	m_vcache_plain = m_vcache_plain_now;
+	VramDuenosLine();
 	if (VramCache::Format(line, sizeof(line), totals, m_vcache_freed) > 0)
-		std::printf("%s | recorrido %.2f ms\n", line,
-		            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
-	std::fflush(stdout);
+		std::printf("%s | recorrido %.2f ms repartidos (el fotograma que mas, %.3f); lineas de la VRAM en el hilo de la GPU: %.3f ms\n", line,
+		            m_vcache_ms, m_vcache_max_ms, m_vram_lines_ms);
+	m_vram_lines_ms = 0;
+}
+
+// (mem-22) De quien es la memoria de VMA, cada 10 s (la misma pasada de [vram-cache]): lo que no es de nadie conocido sale en
+// "otros" (reescalador, imagenes de la FG, presentacion). Y cada 60 s las imagenes de 8 MiB o mas que no son solo texturas
+// (targets, profundidad, storage, arrays), con su tamano y su edad: si hay dos juegos de resoluciones vivos, se ve aqui.
+void TextureCache::VramDuenosLine() {
+	auto& grandes = m_vcache_big;
+	const auto mib = [](uint64_t bytes) { return static_cast<unsigned long long>(bytes >> 20u); };
+	GraphicContext::VideoMemoryBlockStats vma {};
+	m_graphics.VideoMemoryBlocks(&vma);
+	GraphicContext::PlainTextureStats plain {};
+	m_graphics.PlainTexturePoolStats(&plain);
+	const auto     fixed    = m_buffer_cache.FixedVideoBytes();
+	const uint64_t own      = fixed.game - std::min(fixed.game, vma.buffer_allocation_bytes);
+	const uint64_t images   = m_vcache_total - std::min(m_vcache_total, m_vcache_plain);
+	const uint64_t pool     = GraphicContext::ImagePoolBytes();
+	auto&          c        = MemoriaAhorro::C();
+	const uint64_t scratch  = c.destile_guardado.load(std::memory_order_relaxed);
+	const uint64_t known    = fixed.game + fixed.rings + fixed.bda + images + scratch;
+	std::printf("[vram-duenos] video de VMA ocupado %llu MiB (en bloques %llu) = buferes del juego %llu (en su pool %llu, con memoria propia "
+	            "%llu) + anillos y copias del emulador %llu + tablas BDA %llu + imagenes de la cache %llu + destile guardado %llu (sin uso 30 s "
+	            "%llu, soltado %llu) + otros (reescalador, FG, presentacion, pool de imagenes %llu) %llu | texturas del tipo simple: vivas "
+	            "%llu MiB; su pool %llu MiB en %u bloques, ocupado %llu; todo lo de VMA fuera de video (ese pool, lo de memoria propia y "
+	            "lo visible por la CPU) %llu MiB en bloques, ocupado %llu | textura mas lenta de crear %.2f ms | gemela de sombras: "
+	            "reutilizada %llu veces, mayor hueco %llu fotogramas\n",
+	            mib(vma.allocation_bytes), mib(vma.block_bytes), mib(fixed.game), mib(vma.buffer_allocation_bytes), mib(own), mib(fixed.rings),
+	            mib(fixed.bda), mib(images), mib(scratch), mib(c.destile_ocioso.load(std::memory_order_relaxed)),
+	            mib(c.destile_soltado.load(std::memory_order_relaxed)), mib(pool),
+	            mib(vma.allocation_bytes - std::min(vma.allocation_bytes, known)), mib(m_vcache_plain), mib(plain.pool_blocks), plain.pool_count,
+	            mib(plain.pool_used), mib(plain.other_blocks), mib(plain.other_used), plain.slowest_ms,
+	            static_cast<unsigned long long>(c.gemela_vueltas.load(std::memory_order_relaxed)),
+	            static_cast<unsigned long long>(c.gemela_hueco.load(std::memory_order_relaxed)));
+	const auto now = std::chrono::steady_clock::now();
+	if (now - m_vduenos_logged < std::chrono::seconds(60) || grandes.empty()) return;
+	m_vduenos_logged = now;
+	std::sort(grandes.begin(), grandes.end(), [](const auto& a, const auto& b) { return a.bytes > b.bytes; });
+	std::string list;
+	for (size_t i = 0; i < grandes.size() && i < 24; ++i) {
+		const auto& image = grandes[i];
+		char        text[176];
+		std::snprintf(text, sizeof(text), "%s%ux%ux%u%s%s %s%s %llu MiB 0x%llx hace %llu", i == 0 ? "" : "; ", image.width,
+		              image.height, image.layers, image.levels > 1 ? " con mips" : "", image.samples > 1 ? " MSAA" : "",
+		              vk::to_string(image.format).c_str(), image.registered ? "" : " (aparcada)", mib(image.bytes),
+		              static_cast<unsigned long long>(image.address),
+		              static_cast<unsigned long long>(m_gc_tick - std::min<uint64_t>(m_gc_tick, image.last_use)));
+		list += text;
+	}
+	std::printf("[vram-duenos] imagenes de 8 MiB o mas que no son solo texturas: %zu (las 24 mayores; 'hace': fotogramas sin uso): %s\n",
+	            grandes.size(), list.c_str());
 }
 
 // (vram-total) Las imagenes lejanas (las mismas reglas que el colector: registradas, sin estencil asociado, no solo de la
@@ -7193,6 +7280,12 @@ void TextureCache::VramTotalLine(uint64_t above) {
 	const auto now = std::chrono::steady_clock::now();
 	if (now - m_vram_total_logged < std::chrono::seconds(10)) return;
 	m_vram_total_logged = now;
+	// (mem-22) Lo que cuestan estas lineas aqui, para la linea [vram-cache].
+	struct Cuesta {
+		double&                               ms;
+		std::chrono::steady_clock::time_point desde;
+		~Cuesta() { ms = std::max(ms, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - desde).count()); }
+	} cuesta {m_vram_lines_ms, now};
 	uint64_t       others = 0;
 	const uint64_t limit  = m_graphics.GetTotalCapLimit(&others);
 	if (limit == 0) return;
@@ -7236,7 +7329,7 @@ void TextureCache::VramTotalLine(uint64_t above) {
 	uint64_t pool_block = 0, pool_live = 0;
 	uint32_t pool_blocks = 0;
 	m_graphics.TexturePoolStats(&pool_block, &pool_live, &pool_blocks);
-	std::printf("[vram-total] texturas comprimidas (pool propio): %llu MiB en %u bloques de 64 MiB, ocupado %llu MiB (huecos %llu MiB) | "
+	std::printf("[vram-total] texturas comprimidas (pool propio): %llu MiB en %u bloques, ocupado %llu MiB (huecos %llu MiB) | "
 	            "compactacion: %llu bloques medio vacios elegidos, %llu texturas rehechas (%llu MiB, misma calidad), pausas sin fruto %u\n",
 	            mib(pool_block), pool_blocks, mib(pool_live), mib(pool_block - std::min(pool_block, pool_live)),
 	            static_cast<unsigned long long>(m_compact_blocks_planned), static_cast<unsigned long long>(m_compact_images),
@@ -7273,7 +7366,7 @@ void TextureCache::VramTotalLine(uint64_t above) {
 		            static_cast<long long>(std::min(m_texpool_floor, m_texpool_top)), // (el que aplica TexPoolAuto::Next)
 		            static_cast<long long>(m_texpool_used), static_cast<long long>(m_texpool_room), mib(pool_live), m_texpool_changes,
 		            m_texpool_fail != nullptr ? " | SIN TOCAR: " : "", m_texpool_fail != nullptr ? m_texpool_fail : "");
-	std::fflush(stdout);
+	// (mem-22: sin fflush, que es una escritura en el disco: la linea [fps], de otro hilo, vacia la salida cada segundo.)
 }
 
 void TextureCache::ProcessDownloadImages() {

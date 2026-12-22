@@ -473,7 +473,7 @@ inline void Run(uint64_t id, const std::string& line) {
 		LiveTrace::g_marks_on.store(cmd == "tracem");
 		const auto tsc0   = __rdtsc();
 		const auto clock0 = std::chrono::steady_clock::now();
-		LiveTrace::g_on.store(true);
+		LiveTrace::g_on.store(LiveTrace::Reserva()); // (mem-22)
 		std::this_thread::sleep_for(std::chrono::duration<double>(std::strtod(arg1, nullptr)));
 		LiveTrace::g_on.store(false);
 		LiveTrace::g_writes_on.store(false);

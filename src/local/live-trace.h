@@ -63,7 +63,13 @@ struct Record {
 constexpr size_t           Capacity = 1u << 22;
 inline std::atomic_bool     g_on {false};
 inline std::atomic<uint64_t> g_count {0};
-inline Record               g_records[Capacity];
+// (mem-22) Hechos al empezar la primera traza (Reserva): 128 MiB que el exe tenia comprometidos en cada partida.
+inline std::atomic<Record*> g_records {nullptr};
+inline bool                 Reserva() {
+	if (g_records.load(std::memory_order_acquire) == nullptr)
+		g_records.store(static_cast<Record*>(std::calloc(Capacity, sizeof(Record))), std::memory_order_release);
+	return g_records.load(std::memory_order_acquire) != nullptr;
+}
 
 // GPU buffer writes and readback ranges as events (live `tracew`): producers are matched offline.
 inline std::atomic_bool g_writes_on {false};
@@ -89,8 +95,10 @@ inline thread_local uint64_t g_mark_tag = 0;
 inline void (*g_read_marks)(uint32_t count) = nullptr;
 
 inline void Append(uint32_t type, uint64_t a, uint64_t b) {
+	auto* const records = g_records.load(std::memory_order_acquire);
+	if (records == nullptr) return;
 	const auto index = g_count.fetch_add(1, std::memory_order_relaxed);
-	if (index < Capacity) g_records[index] = {__rdtsc(), 0, type, a, b};
+	if (index < Capacity) records[index] = {__rdtsc(), 0, type, a, b};
 }
 
 inline uint32_t ThreadId() {
@@ -100,9 +108,11 @@ inline uint32_t ThreadId() {
 
 inline void Event(uint32_t type, uint64_t a = 0, uint64_t b = 0) {
 	if (!g_on.load(std::memory_order_relaxed)) return;
+	auto* const records = g_records.load(std::memory_order_acquire);
+	if (records == nullptr) return;
 	const auto index = g_count.fetch_add(1, std::memory_order_relaxed);
 	if (index >= Capacity) return;
-	g_records[index] = {__rdtsc(), ThreadId(), type, a, b};
+	records[index] = {__rdtsc(), ThreadId(), type, a, b};
 }
 
 // Records the call when it took at least ~0.25 ms (and tracing is on).
@@ -119,9 +129,10 @@ struct SlowOsCallScope {
 
 // Called by the live thread.
 inline void Dump(const char* path) {
-	const auto count = std::min<uint64_t>(g_count.load(), Capacity);
+	auto* const records = g_records.load(std::memory_order_acquire);
+	const auto  count   = records != nullptr ? std::min<uint64_t>(g_count.load(), Capacity) : uint64_t {0};
 	if (auto* out = std::fopen(path, "wb")) {
-		std::fwrite(g_records, sizeof(Record), count, out);
+		if (count != 0) std::fwrite(records, sizeof(Record), count, out);
 		std::fclose(out);
 	}
 }

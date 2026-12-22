@@ -1386,9 +1386,9 @@ static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffe
 	}
 	prepared.type = source.type;
 	if (source.host_data != nullptr) {
-		auto& stream = buffer.GetContext().GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
-		prepared.offset = stream.Copy(source.host_data, source.size, 16);
-		prepared.buffer = stream.Handle();
+		const auto [stream, offset] = buffer.GetContext().GetBufferCache().CopyHostIndices(source.host_data, source.size, 16);
+		prepared.offset = offset;
+		prepared.buffer = stream->Handle();
 	} else {
 		auto [buffer_ptr, offset] =
 		    buffer.GetContext().GetBufferCache().ObtainBuffer(source.address, source.size, false);

@@ -234,6 +234,14 @@ struct GraphicContext {
 	bool TexturePoolBlockOf(VmaAllocation allocation, VkDeviceMemory* memory, uint64_t* size, uint64_t* block) const;
 	// (vram-total) Bloques y bytes ocupados del pool de texturas comprimidas (0 sin el pool).
 	void TexturePoolStats(uint64_t* block_bytes, uint64_t* allocation_bytes, uint32_t* blocks) const;
+	// (mem-22, KYTY_TEXTURA_BLOQUE_MB) El pool de las texturas comprimidas pasada la mitad del presupuesto (tipo "simple"),
+	// y todo lo de VMA que no es memoria de video (ese tipo y lo visible por la CPU): bloques y ocupado.
+	struct PlainTextureStats {
+		uint64_t pool_blocks = 0, pool_used = 0, other_blocks = 0, other_used = 0;
+		uint32_t pool_count = 0;
+		double   slowest_ms = 0.0; // la creacion mas lenta de una textura de estos pools (con un bloque nuevo o sin el)
+	};
+	void PlainTexturePoolStats(PlainTextureStats* out) const;
 	void                   ReportMemoryFallback(const char* what, uint64_t bytes) const;
 	// Out of memory past every fallback (issue #228: VMA's answer is OUT_OF_DEVICE_MEMORY whatever refused it): the
 	// driver's own answer to the same size in video and in system memory, VMA's memory objects against the GPU's limit

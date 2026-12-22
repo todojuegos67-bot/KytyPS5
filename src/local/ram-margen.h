@@ -22,6 +22,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <vector>
 
 namespace RamMargen {
 
@@ -70,6 +71,111 @@ inline uint32_t BloquesACrecer(const LastreCfg& c, uint64_t disponible, uint64_t
 	const uint64_t caben = (disponible - c.reserva) / c.bloque;
 	return static_cast<uint32_t>(std::min<uint64_t>({caben, bloques_objetivo - bloques_tengo, c.paso}));
 }
+
+// (mem-22) El lastre se mueve a trozos. Un VirtualFree o un VirtualLock de 256 MiB (65536 paginas) tiene cogida la memoria del
+// proceso todo lo que dura, y los hilos del juego que piden un cambio de proteccion esperan: tirones de 155-602 ms (log
+// 20261222-001148-755, t = 168.8, 212.5 y 284.4). Ahora cada llamada es de 1 MiB como mucho (la mitad, hasta 128 KiB, si paso
+// de 200 us) con una siesta de 1 ms detras; solo sin siesta si a Windows le quedan menos de 512 MiB (lo primero es que el PC
+// no se quede sin memoria). El lastre inicial, al arrancar, como siempre.
+struct TrozoCfg {
+	uint64_t mayor = 1 * MiB, menor = MiB / 8, urgente = 512 * MiB;
+	uint64_t lento_us = 200, rapido_us = 80;
+};
+inline uint64_t TrozoSiguiente(const TrozoCfg& c, uint64_t trozo, uint64_t us) {
+	if (us > c.lento_us) return std::max(c.menor, trozo / 2);
+	if (us < c.rapido_us) return std::min(c.mayor, trozo * 2);
+	return trozo;
+}
+// Se deja de ceder en cuanto hay `alto` disponible (la cuenta de bloques es de antes de empezar), y de crecer en cuanto
+// quedaria menos de `alto` (el juego pidio mientras tanto).
+inline bool SigueCediendo(const LastreCfg& c, uint64_t disponible) {
+	return disponible < c.alto;
+}
+inline bool SigueCreciendo(const LastreCfg& c, uint64_t disponible) {
+	return disponible >= c.alto + 64 * MiB;
+}
+// El movimiento, sin Windows (tests/RamVistasTests.cpp lo mueve con un PC de mentira). El lastre son bloques de `bloque`
+// bytes reservados; todos enteros menos el ultimo, que puede estar a medias: se llena y se vacia por su final. `Sistema`:
+//   uint64_t Disponible(); uint64_t Reserva(); void Libera(uint64_t base); // (la reserva de un bloque, ya sin paginas)
+//   bool Pon(uint64_t dir, uint64_t bytes); void Quita(uint64_t dir, uint64_t bytes); // comprometer y bloquear / al reves
+//   uint64_t Us(); void Siesta(); void Cambia(uint64_t base, uint64_t tiene, int64_t dif); // la cuenta nueva
+template <class Sistema>
+class LastreTrozos {
+public:
+	LastreTrozos(Sistema& s, uint64_t bloque): m_s(s), m_bloque(bloque) {}
+	void                   Entero(uint64_t base) { m_bloques.push_back({base, m_bloque}); } // (el llenado del arranque)
+	[[nodiscard]] size_t   Bloques() const { return m_bloques.size(); }
+	[[nodiscard]] uint64_t Lento() const { return m_lento; }
+	void                   OlvidaLento() { m_lento = 0; }
+	// Suelta hasta `bytes`; para antes en cuanto hay `alto` disponible. Devuelve lo soltado.
+	uint64_t Suelta(uint64_t bytes) {
+		uint64_t trozo = m_c.menor, hecho = 0, disponible = 0;
+		for (uint32_t paso = 0; hecho < bytes && !m_bloques.empty(); paso++) {
+			if (paso % 8 == 0) {
+				disponible = m_s.Disponible();
+				if (hecho != 0 && !SigueCediendo(m_l, disponible)) break;
+			}
+			auto&          b     = m_bloques.back();
+			const uint64_t quita = std::min({trozo, b.tiene, bytes - hecho});
+			const uint64_t t0    = m_s.Us();
+			m_s.Quita(b.base + b.tiene - quita, quita);
+			Tardo(&trozo, m_s.Us() - t0);
+			b.tiene -= quita;
+			hecho += quita;
+			m_s.Cambia(b.base, b.tiene, -static_cast<int64_t>(quita));
+			if (b.tiene == 0) {
+				m_s.Libera(b.base);
+				m_bloques.pop_back();
+			}
+			if (disponible >= m_c.urgente) m_s.Siesta();
+		}
+		return hecho;
+	}
+	// Crece hasta `bytes`; con `vigila`, para en cuanto quedaria poca RAM. Devuelve lo crecido.
+	uint64_t Crece(uint64_t bytes, bool vigila) {
+		uint64_t trozo = m_c.menor, hecho = 0;
+		for (uint32_t paso = 0; hecho < bytes; paso++) {
+			if (vigila && paso % 8 == 0 && !SigueCreciendo(m_l, m_s.Disponible())) break;
+			if (m_bloques.empty() || m_bloques.back().tiene == m_bloque) {
+				const uint64_t base = m_s.Reserva();
+				if (base == 0) break;
+				m_bloques.push_back({base, 0});
+				m_s.Cambia(base, 0, 0);
+			}
+			auto&          b   = m_bloques.back();
+			const uint64_t pon = std::min({trozo, m_bloque - b.tiene, bytes - hecho});
+			const uint64_t t0  = m_s.Us();
+			const bool     ok  = m_s.Pon(b.base + b.tiene, pon);
+			Tardo(&trozo, m_s.Us() - t0);
+			if (!ok) {
+				if (b.tiene == 0) {
+					m_s.Libera(b.base);
+					m_bloques.pop_back();
+				}
+				break;
+			}
+			b.tiene += pon;
+			hecho += pon;
+			m_s.Cambia(b.base, b.tiene, static_cast<int64_t>(pon));
+			m_s.Siesta();
+		}
+		return hecho;
+	}
+
+private:
+	struct Bloque {
+		uint64_t base = 0, tiene = 0;
+	};
+	void Tardo(uint64_t* trozo, uint64_t us) {
+		m_lento = std::max(m_lento, us);
+		*trozo  = TrozoSiguiente(m_c, *trozo, us);
+	}
+	Sistema&            m_s;
+	uint64_t            m_bloque = 0, m_lento = 0;
+	std::vector<Bloque> m_bloques;
+	TrozoCfg            m_c {};
+	LastreCfg           m_l {};
+};
 
 // Lo que los demas programas de ESTE PC ocupan de mas respecto a un PC de juego corriente (`otros_tipicos`: Windows y lo
 // que suele haber abierto, KYTY_SIMULATE_OTROS_MB, 4096 MiB por defecto; 0: no se mira, como antes). El lastre baja eso,

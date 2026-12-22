@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "device-fault.h"
+#include "local/defrag-gate.h" // (mem-22: KYTY_COMPACTA_PASO)
 #include "ram-emulador.h" // (ram-emulador: los anillos visibles por la GPU, sus vueltas y su RAM)
 
 #include <atomic>
@@ -316,6 +317,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	VkMemoryPropertyFlags properties = 0;
 	vmaGetAllocationMemoryProperties(graphics.allocator, m_allocation, &properties);
 	m_coherent = (properties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+	m_in_video_memory = (properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0; // (mem-22)
 	if (usage == MemoryUsage::DeviceLocal && (properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0) {
 		m_in_system_memory = true;
 		graphics.ReportMemoryFallback(forced_spill ? "a GPU buffer is in system memory (KYTY_TEST_BUFFER_SPILL_MB)"
@@ -346,8 +348,15 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t c
 	const auto native_device = static_cast<VkDevice>(graphics.device);
 	const auto raw           = static_cast<VkBufferCreateInfo>(buffer_info);
 	VkBuffer   native_buffer = VK_NULL_HANDLE;
-	EXIT_NOT_IMPLEMENTED(VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateBuffer(native_device, &raw, nullptr, &native_buffer) != VK_SUCCESS);
-	EXIT_NOT_IMPLEMENTED(vmaBindBufferMemory(graphics.allocator, allocation, native_buffer) != VK_SUCCESS);
+	if (DefragGate::PorPasos()) {
+		// (mem-22) Por VMA, como el constructor de arriba: el vkCreateBuffer del despachador es el envuelto, que espera a que el
+		// hilo de grabacion acabe todo lo pendiente (11,8 ms en una pasada de 32, local/defrag-gate.h). Nada encolado puede
+		// nombrar un bufer que aun no existe.
+		EXIT_NOT_IMPLEMENTED(vmaCreateAliasingBuffer(graphics.allocator, allocation, &raw, &native_buffer) != VK_SUCCESS);
+	} else {
+		EXIT_NOT_IMPLEMENTED(VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateBuffer(native_device, &raw, nullptr, &native_buffer) != VK_SUCCESS);
+		EXIT_NOT_IMPLEMENTED(vmaBindBufferMemory(graphics.allocator, allocation, native_buffer) != VK_SUCCESS);
+	}
 	m_buffer     = native_buffer;
 	m_allocation = allocation;
 	if (flags & vk::BufferUsageFlagBits::eShaderDeviceAddress) {
@@ -368,6 +377,11 @@ Buffer::~Buffer() {
 			vmaDestroyBuffer(m_graphics->allocator, m_buffer, m_allocation);
 		}
 	}
+}
+
+// (mem-22) Un bufer que no es un Buffer (los del destile) y que la GPU ya acabo, al mismo hilo.
+void ReclaimRawBuffer(VmaAllocator allocator, VkBuffer buffer, VmaAllocation allocation) {
+	Reclaimer().Push(allocator, buffer, allocation);
 }
 
 void FlushBufferReclaimer() {
@@ -522,7 +536,7 @@ StreamBuffer::StreamBuffer(GraphicContext& graphics, CommandScheduler& scheduler
 		std::snprintf(nombre, sizeof(nombre), "%s %llu MiB",
 		              usage == MemoryUsage::Upload ? "subida" : usage == MemoryUsage::Download ? "descarga" : usage == MemoryUsage::Stream ? "flujo" : "local",
 		              static_cast<unsigned long long>(Size() >> 20u));
-		m_ram_id = RamEmulador::RegistraAnillo(nombre, Mapped().data(), Size());
+		m_ram_id = RamEmulador::RegistraAnillo(nombre, Mapped().data(), Size(), IsInVideoMemory());
 	}
 }
 
