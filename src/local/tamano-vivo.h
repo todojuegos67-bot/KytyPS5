@@ -24,6 +24,11 @@ struct Tamano {
 constexpr uint32_t SalidaMax = 2160;
 constexpr uint32_t AnchoDe(uint32_t alto) { return (alto * 16u + 9u) / 18u * 2u; } // 16:9, par
 
+// (rev-22) El juego toma el tamano en su hilo; el de la GPU acaba despues uno o dos fotogramas del anterior, que tocan otra vez
+// las imagenes viejas. Un uso hasta `Gracia` flips tras el cambio es de esos; uno mas tarde, de verdad: la imagen se queda.
+constexpr uint64_t Gracia = 8;
+constexpr bool     SigueEnUso(uint64_t ultimo_uso, uint64_t cambio) { return ultimo_uso > cambio + Gracia; }
+
 enum class Paso : uint8_t { Nada, Hecho, Rechazado, RechazadoSinVuelta };
 
 // Ops:

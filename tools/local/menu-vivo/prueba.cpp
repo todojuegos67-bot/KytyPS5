@@ -393,6 +393,30 @@ void ProbarHilos(uint64_t vueltas) {
 	EXIGE(std::string(AjusteVivo::Env("KYTY_PRUEBA_A")) == std::to_string(vueltas + 2), "el ultimo valor");
 	std::printf("Hilos: %llu publicaciones, %llu lecturas a la vez\n", static_cast<unsigned long long>(vueltas), static_cast<unsigned long long>(lecturas.load()));
 }
+
+// ---------------------------------------------------------------- 4. Imagenes de los tamanos anteriores (rev-22: TextureCache::RetireOldSizes)
+// La GPU va de 0 a 3 fotogramas por detras del juego cuando este cambia. Cada imagen: vieja (se usa hasta ahi y nunca mas) o en
+// uso (cada pocos flips), y su uso lo apunta la busqueda (los dos relojes) o una tabla ya resuelta (solo la LRU).
+void ProbarRetiro(uint64_t casos) {
+	uint64_t sueltas = 0, quedan = 0;
+	for (uint64_t i = 0; i < casos; ++i) {
+		const uint64_t cambio = 1000 + g_azar() % 1000, retraso = g_azar() % 4, base = g_azar() % 500; // (los relojes no empiezan a la vez)
+		const bool     vieja = g_azar() % 2 == 0, tabla = g_azar() % 2 == 0;
+		const uint64_t cada = 1 + g_azar() % 60;
+		uint64_t       lru = 0, busqueda = 0;
+		for (uint64_t t = cambio - 200; t < cambio + 90; ++t) {
+			const bool usa = vieja ? t <= cambio + retraso : t % cada == 0;
+			if (!usa) continue;
+			lru = t;
+			if (!tabla || t == cambio - 200) busqueda = t + base;
+		}
+		const bool en_uso = TamanoVivo::SigueEnUso(busqueda, cambio + base) || TamanoVivo::SigueEnUso(lru, cambio);
+		EXIGE(vieja || en_uso, "se suelta una imagen que el juego sigue usando (cada %llu flips, por tabla %d)", static_cast<unsigned long long>(cada), tabla);
+		EXIGE(!vieja || !en_uso, "una imagen del tamano anterior se queda (la GPU iba %llu fotogramas por detras)", static_cast<unsigned long long>(retraso));
+		++(vieja ? sueltas : quedan);
+	}
+	std::printf("Retiro: %llu viejas soltadas, %llu en uso que se quedan\n", static_cast<unsigned long long>(sueltas), static_cast<unsigned long long>(quedan));
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -400,6 +424,7 @@ int main(int argc, char** argv) {
 	g_azar.seed(argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 22);
 	ProbarFg(cambios);
 	ProbarTamano(cambios);
+	ProbarRetiro(cambios);
 	ProbarHilos(cambios / 100 + 1000);
 	std::printf("TODO BIEN\n");
 	return 0;

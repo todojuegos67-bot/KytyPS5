@@ -31,6 +31,7 @@
 #include "local/vram-total.h" // (vram-total: KYTY_VRAM_TOTAL_MIB)
 #include "local/ajuste-vivo.h" // (menu-22)
 #include "loader/demonsSoulsRenderSize.h" // (menu-22: RetireOldSizes)
+#include "local/tamano-vivo.h"
 #include "local/vram-vaiven.h" // (vram-vaiven)
 #include "local/texpool-auto.h" // (texpool-auto)
 #include "kernel/memory.h"
@@ -6695,7 +6696,11 @@ void TextureCache::RetireOldSizes(uint64_t tick) {
 	std::vector<ImageId> gone;
 	uint64_t             bytes = 0;
 	m_slot_images.ForEach([&](ImageId id, const Image& image) {
-		if (!image.registered || image.depth_id || image.frame_accessed_last > state.frame) return;
+		// (rev-22) En uso: por los dos relojes. frame_accessed_last solo lo ponen las busquedas (FindImage); un destino o una
+		// textura que las tablas ya tienen resuelta (FindRenderTarget, FindTexture, los trabajadores) solo toca la LRU.
+		if (!image.registered || image.depth_id || TamanoVivo::SigueEnUso(image.frame_accessed_last, state.frame) ||
+		    TamanoVivo::SigueEnUso(m_lru_cache.TickOf(image.lru_id), state.tick))
+			return;
 		if (!image.usage.render_target && !image.usage.depth_target && !image.usage.storage && !image.usage.video_out) return;
 		const auto& extent = image.info.extent;
 		if (extent.width < extent.height || extent.depth != 1 || !old_height(extent.height) || in_use(extent.height)) return;
