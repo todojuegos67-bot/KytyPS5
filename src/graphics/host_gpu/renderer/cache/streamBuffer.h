@@ -60,6 +60,8 @@ public:
 	// A device-local buffer that got system memory (video memory over budget when it was made): the GPU reads it over
 	// the bus.
 	[[nodiscard]] bool               IsInSystemMemory() const noexcept { return m_in_system_memory; }
+	// (mem-22) Su memoria es de video (los anillos "flujo": video visible por la CPU).
+	[[nodiscard]] bool               IsInVideoMemory() const noexcept { return m_in_video_memory; }
 	[[nodiscard]] bool               HasDeviceAddress() const noexcept { return m_device_address != 0; }
 	[[nodiscard]] MemoryUsage        Usage() const noexcept { return m_usage; }
 	[[nodiscard]] uint64_t           CpuAddress() const noexcept { return m_cpu_address; }
@@ -121,6 +123,7 @@ private:
 	uint64_t                      m_size;
 	bool                          m_coherent = false;
 	bool                          m_in_system_memory = false;
+	bool                          m_in_video_memory  = false;
 	std::span<uint8_t>            m_mapped;
 };
 

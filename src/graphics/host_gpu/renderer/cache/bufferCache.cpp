@@ -93,6 +93,7 @@ extern volatile std::atomic_uint32_t kyty_local_frame_pipeline_mode;
 #include <vector>
 #include "speculation-state.h"
 #include "ram-duenos.h" // (ram-duenos)
+#include "local/memoria-ahorro.h" // (mem-22)
 
 namespace Libs::Graphics {
 
@@ -2355,20 +2356,22 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
       m_memory_tracker(page_manager),
       m_staging_buffer(graphics, scheduler, MemoryUsage::Upload, StagingRingSize(graphics),
                        AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress),
-      m_stream_buffer(graphics, scheduler, MemoryUsage::Stream, 64 * MiB),
       m_host_shader_upload(graphics, scheduler, MemoryUsage::Upload, 64 * MiB),
       m_table_upload(graphics, scheduler, MemoryUsage::Upload, 32 * MiB,
                      AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress),
       m_staging_device(graphics, scheduler, MemoryUsage::Stream, 64 * MiB,
                        AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress),
       m_download_buffer(graphics, scheduler, MemoryUsage::Download, 32 * MiB),
-      m_device_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 128 * MiB),
       m_texture_cache(texture_cache), m_resources(resources) {
 	{
 		m_bda_tables.push_back(std::make_unique<Buffer>(graphics, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags,
 		                                                InitialBdaTableBytes()));
 		m_bda_table.store(m_bda_tables.back().get(), std::memory_order_release);
 	}
+	// (mem-22) Al arrancar, como antes (pedir memoria de video jugando puede tardar); el de flujo de 64 MiB, solo si hace falta.
+	if (MemoriaAhorro::FlujoBytes() == 0) (void)StreamRing();
+	else (void)SmallStreamRing();
+	(void)CopyRing();
 	m_scheduler.SetPrologueHook([this](vk::CommandBuffer command) { FlushPrologueCopies(command); });
 	m_scheduler.SetEpilogueHook([this](CommandBuffer& command) {
 		FlushFeedbackBatch(command);
@@ -4532,7 +4535,58 @@ static bool TexelSync() {
 StreamBuffer& BufferCache::GetShaderUploadBuffer() noexcept {
 	if (const auto* spec = Spec::Current(); spec != nullptr && spec->shader_upload != nullptr) return *spec->shader_upload;
 	return kyty_local_stream_upload_mode.load(std::memory_order_relaxed) != 0 ? m_host_shader_upload
-	                                                                        : m_stream_buffer;
+	                                                                        : StreamRing();
+}
+
+// (mem-22, memoria-ahorro.h) Un anillo, hecho la primera vez que se pide.
+StreamBuffer& BufferCache::LazyRing(std::atomic<StreamBuffer*>& live, std::unique_ptr<StreamBuffer>& owner, MemoryUsage usage,
+                                    uint64_t size, const char* name) {
+	if (auto* ring = live.load(std::memory_order_acquire); ring != nullptr) [[likely]] return *ring;
+	std::lock_guard lock(m_lazy_mutex);
+	if (!owner) {
+		owner = std::make_unique<StreamBuffer>(m_graphics, m_scheduler, usage, size);
+		live.store(owner.get(), std::memory_order_release);
+		std::printf("[mem-22] %s: %llu MiB en %s\n", name, static_cast<unsigned long long>(size >> 20u),
+		            owner->IsInVideoMemory() ? "video" : "RAM");
+		std::fflush(stdout);
+	}
+	return *owner;
+}
+
+StreamBuffer& BufferCache::SmallStreamRing() {
+	return LazyRing(m_stream_small_live, m_stream_small, MemoryUsage::Stream, MemoriaAhorro::FlujoBytes(),
+	                "anillo de flujo pequeno (indices del emulador)");
+}
+
+StreamBuffer& BufferCache::StreamRing() {
+	return LazyRing(m_stream_live, m_stream_buffer, MemoryUsage::Stream, 64 * MiB, "anillo de flujo de siempre");
+}
+
+StreamBuffer& BufferCache::CopyRing() {
+	const uint64_t size = MemoriaAhorro::CopiaBytes();
+	return LazyRing(m_device_live, m_device_buffer, MemoryUsage::DeviceLocal, size != 0 ? size : 128 * MiB, "bufer de copias entre formatos");
+}
+
+std::pair<StreamBuffer*, uint64_t> BufferCache::CopyHostIndices(const void* data, uint64_t size, uint64_t alignment) {
+	if (MemoriaAhorro::FlujoPequeno(size, MemoriaAhorro::FlujoBytes())) {
+		auto& ring = SmallStreamRing();
+		// (Lleno de trabajo que la GPU aun no hizo: no se espera, al de siempre.)
+		if (const auto offset = ring.TryCopy(data, size, alignment)) return {&ring, *offset};
+	}
+	auto& ring = StreamRing();
+	return {&ring, ring.Copy(data, size, alignment)};
+}
+
+BufferCache::FixedVideo BufferCache::FixedVideoBytes() const {
+	FixedVideo out;
+	const auto add = [&](const StreamBuffer* ring) {
+		if (ring != nullptr && ring->IsInVideoMemory()) out.rings += ring->Size();
+	};
+	for (const auto* ring: {&m_staging_buffer, &m_host_shader_upload, &m_table_upload, &m_staging_device, &m_download_buffer}) add(ring);
+	for (const auto* live: {&m_stream_live, &m_stream_small_live, &m_device_live}) add(live->load(std::memory_order_acquire));
+	for (const auto& table: m_bda_tables) out.bda += table->Size();
+	out.game = m_total_used_memory;
+	return out;
 }
 
 StreamBuffer& BufferCache::GetTableUploadBuffer() noexcept {

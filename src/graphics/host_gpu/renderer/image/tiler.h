@@ -38,6 +38,9 @@ struct GpuTileInfo {
 	uint32_t        surface_z           = 0;
 };
 
+// (mem-22, streamBuffer.cpp) Destruye en el hilo de los buferes uno que la GPU ya acabo.
+void ReclaimRawBuffer(VmaAllocator allocator, VkBuffer buffer, VmaAllocation allocation);
+
 class TileManager final {
 public:
 	enum class D16Direction { Promote, Demote };
@@ -60,6 +63,9 @@ public:
 
 	TileManager(GraphicContext& graphics, CommandScheduler& scheduler);
 	~TileManager();
+	// (mem-22, KYTY_DESTILE_OCIO_S) Cada segundo mas o menos (hilo de la GPU): cuenta los buferes guardados y suelta en el hilo
+	// de los buferes los que nadie usa hace ese tiempo (0: solo cuenta), dejando 64 MiB.
+	void TrimIdleScratch();
 	KYTY_CLASS_NO_COPY(TileManager);
 
 	// The returned device-local buffer remains alive through the current scheduler tick. (`host_source`: `tiled` is in
@@ -155,6 +161,7 @@ private:
 		vk::Buffer    buffer     = nullptr;
 		VmaAllocation allocation = nullptr;
 		uint64_t      capacity   = 0;
+		uint64_t      used_ms    = 0; // (mem-22) cuando volvio al pool
 	};
 	std::mutex                 m_scratch_mutex;
 	std::vector<PooledScratch> m_scratch_pool;

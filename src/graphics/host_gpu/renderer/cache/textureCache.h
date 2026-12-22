@@ -789,6 +789,10 @@ private:
 	double               m_vram_block_scan_ms    = 0;
 	VramVaiven::State    m_vaiven;                       // (vram-vaiven) expulsadas, recargadas y plazos
 	std::chrono::steady_clock::time_point m_vcache_logged {};  // (vram-cache) linea cada 10 s
+	// (mem-22) La linea [vram-duenos]: lo que tiene la cache, lo que de ello vive en el tipo simple, y la lista cada 60 s.
+	void     VramDuenosLine(std::vector<std::pair<uint64_t, const Image*>> grandes);
+	uint64_t m_vcache_total = 0, m_vcache_plain = 0;
+	std::chrono::steady_clock::time_point m_vduenos_logged {};
 	std::array<uint64_t, VramCache::FreedCount> m_vcache_freed {};   // (vram-cache) soltado por mecanismo (VramCache::Freed)
 	int                  m_texpool_state = 0; // (texpool-auto) 0 sin mirar, 1 activo, 2 apagado
 	uint64_t             m_texpool_tick = 0, m_texpool_up_tick = 0;

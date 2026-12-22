@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/image/tiler.h"
+#include "local/memoria-ahorro.h" // (mem-22)
 #include "local/mem-guard.h" // Traido de todojuegos67-bot/kytyps5 (GPL-2): reintentos sin memoria
 
 #include "common/assert.h"
@@ -103,6 +104,39 @@ static uint64_t ScratchCapacity(uint64_t size) {
 	return std::max<uint64_t>(uint64_t {1} << 16u, std::bit_ceil(size));
 }
 
+static uint64_t ScratchNowMs() {
+	return static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+void TileManager::TrimIdleScratch() {
+	const uint64_t ocio = MemoriaAhorro::DestileOcioMs();
+	const uint64_t now  = ScratchNowMs();
+	uint64_t       idle = 0;
+	std::vector<PooledScratch> freed;
+	{
+		std::scoped_lock lock(m_scratch_mutex);
+		for (size_t i = 0; i < m_scratch_pool.size();) {
+			const auto& item = m_scratch_pool[i];
+			if (now >= item.used_ms + 30000) idle += item.capacity;
+			if (freed.size() < 8 && MemoriaAhorro::DestileSobra(m_scratch_pool_bytes, item.capacity, now, item.used_ms, ocio)) {
+				m_scratch_pool_bytes -= item.capacity;
+				freed.push_back(item);
+				m_scratch_pool[i] = m_scratch_pool.back();
+				m_scratch_pool.pop_back();
+				continue;
+			}
+			++i;
+		}
+		MemoriaAhorro::C().destile_guardado.store(m_scratch_pool_bytes, std::memory_order_relaxed);
+	}
+	MemoriaAhorro::C().destile_ocioso.store(idle, std::memory_order_relaxed);
+	for (const auto& item: freed) {
+		MemoriaAhorro::C().destile_soltado.fetch_add(item.capacity, std::memory_order_relaxed);
+		ReclaimRawBuffer(m_graphics.allocator, item.buffer, item.allocation);
+	}
+}
+
 TileManager::Scratch TileManager::AllocateScratch(uint64_t size) {
 	EXIT_IF(size == 0);
 	const auto capacity = ScratchCapacity(size);
@@ -162,7 +196,7 @@ void TileManager::DeferDestroy(Scratch scratch) {
 		{
 			std::scoped_lock lock(m_scratch_mutex);
 			if (m_scratch_pool_bytes + capacity <= m_scratch_pool_budget) {
-				m_scratch_pool.push_back({scratch.buffer, scratch.allocation, capacity});
+				m_scratch_pool.push_back({scratch.buffer, scratch.allocation, capacity, ScratchNowMs()});
 				m_scratch_pool_bytes += capacity;
 				return;
 			}

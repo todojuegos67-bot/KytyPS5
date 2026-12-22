@@ -60,6 +60,7 @@ constexpr size_t MaxAnillos = 64;
 struct Anillo {
 	std::atomic<uint64_t> base {0}, bytes {0}; // bytes 0: sin publicar o retirado
 	std::atomic<uint64_t> vueltas {0}, mayor {0};
+	bool                  video = false; // (mem-22) memoria de video visible por la CPU: no es RAM
 	char                  nombre[24] {};
 };
 struct Anillos {
@@ -71,7 +72,7 @@ inline Anillos& TablaAnillos() {
 	return *t;
 }
 // Devuelve su indice, o -1 (tabla llena, o nada mapeado). `bytes` se publica lo ultimo.
-inline int RegistraAnillo(const char* nombre, const void* base, uint64_t bytes) {
+inline int RegistraAnillo(const char* nombre, const void* base, uint64_t bytes, bool video = false) {
 	if (base == nullptr || bytes == 0) return -1;
 	auto&          t  = TablaAnillos();
 	const uint32_t id = t.n.fetch_add(1, std::memory_order_relaxed);
@@ -81,6 +82,7 @@ inline int RegistraAnillo(const char* nombre, const void* base, uint64_t bytes) 
 	}
 	auto& a = t.a[id];
 	std::strncpy(a.nombre, nombre != nullptr ? nombre : "?", sizeof(a.nombre) - 1);
+	a.video = video;
 	a.base.store(reinterpret_cast<uint64_t>(base), std::memory_order_relaxed);
 	a.bytes.store(bytes, std::memory_order_release);
 	return static_cast<int>(id);
@@ -197,15 +199,30 @@ inline void Pon(Dueno d, uint64_t bytes) {
 // Reparto de las asignaciones privadas del emulador/driver (lo calcula [ram-desglose] con VirtualQuery y
 // QueryWorkingSetEx). Clases por lo que se sabe de cada una: los anillos apuntados arriba; los bloques privados de 256
 // MiB o mas que no son anillos (los pools de ~1 GiB del driver); el resto por tamano.
-enum Clase : uint8_t { ClAnillos = 0, ClPools, ClGrandes, ClMedianas, ClPequenas, Clases };
+// (mem-22) ClAnillosVideo: los anillos en video visible por la CPU (Windows da sus paginas por presentes; no son RAM).
+enum Clase : uint8_t { ClAnillos = 0, ClPools, ClGrandes, ClMedianas, ClPequenas, ClAnillosVideo, Clases };
 inline const char* NombreClase(int c) {
 	static const char* n[Clases] = {"anillos visibles por la GPU", "pools del driver (bloques de 256 MiB o mas)",
-	                                "otros de 64 a 256 MiB", "de 1 a 64 MiB (monton C++, driver, VMA en RAM)", "menores de 1 MiB"};
+	                                "otros de 64 a 256 MiB", "de 1 a 64 MiB (monton C++, driver, VMA en RAM)", "menores de 1 MiB",
+	                                "anillos en video visible por la CPU (no es RAM)"};
 	return c >= 0 && c < Clases ? n[c] : "?";
 }
 constexpr uint64_t PoolMin = uint64_t {256} << 20u;
-inline Clase ClaseDe(uint64_t comprometido, bool es_anillo) {
-	if (es_anillo) return ClAnillos;
+// (mem-22) De que tipo es una asignacion privada de 1 MiB o mas, por su primera region y su cabecera: segmento del monton de
+// Windows (el C++ del emulador y el del driver; firma en base + 0x10: 0xFFEEFFEE, o 0xDDEEDDEE el monton por segmentos),
+// combinada en escritura (visible por la GPU), ejecutable (codigo generado), y el resto (bloques sueltos y pools del driver).
+enum Tipo : uint8_t { TiMonton = 0, TiGpu, TiCodigo, TiResto, Tipos };
+inline const char* NombreTipo(int t) {
+	static const char* n[Tipos] = {"monton de Windows", "visibles por la GPU (WC)", "codigo generado", "resto (bloques sueltos, driver)"};
+	return t >= 0 && t < Tipos ? n[t] : "?";
+}
+inline Tipo TipoDe(uint32_t proteccion, uint32_t firma) {
+	if ((proteccion & 0x400u) != 0) return TiGpu;    // PAGE_WRITECOMBINE
+	if ((proteccion & 0xF0u) != 0) return TiCodigo;  // PAGE_EXECUTE*
+	return firma == 0xFFEEFFEEu || firma == 0xDDEEDDEEu ? TiMonton : TiResto;
+}
+inline Clase ClaseDe(uint64_t comprometido, bool es_anillo, bool video = false) {
+	if (es_anillo) return video ? ClAnillosVideo : ClAnillos;
 	if (comprometido >= PoolMin) return ClPools;
 	if (comprometido >= (uint64_t {64} << 20u)) return ClGrandes;
 	if (comprometido >= (uint64_t {1} << 20u)) return ClMedianas;

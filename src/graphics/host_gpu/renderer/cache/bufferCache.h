@@ -118,12 +118,20 @@ public:
 	[[nodiscard]] StreamBuffer&                GetUtilityBuffer(MemoryUsage usage) noexcept {
 		switch (usage) {
 			case MemoryUsage::Upload: return m_staging_buffer;
-			case MemoryUsage::Stream: return m_stream_buffer;
+			case MemoryUsage::Stream: return StreamRing();
 			case MemoryUsage::Download: return m_download_buffer;
-			case MemoryUsage::DeviceLocal: return m_device_buffer;
+			case MemoryUsage::DeviceLocal: return CopyRing();
 		}
 		EXIT("BufferCache: invalid utility-buffer usage\n");
 	}
+	// (mem-22, KYTY_FLUJO_MB) Datos de la CPU para un draw (los indices que fabrica el emulador) en un anillo: cual y donde.
+	[[nodiscard]] std::pair<StreamBuffer*, uint64_t> CopyHostIndices(const void* data, uint64_t size, uint64_t alignment);
+	// (mem-22) Bytes de video de los buferes fijos de esta cache (anillos en video, copias, tablas BDA) y de todos los
+	// buferes del juego: para la linea [vram-duenos] (hilo de la GPU).
+	struct FixedVideo {
+		uint64_t rings = 0, bda = 0, game = 0;
+	};
+	[[nodiscard]] FixedVideo FixedVideoBytes() const;
 	// CPU-written snapshots consumed as shader storage buffers. Each selected
 	// ring keeps its own GPU retirement watches across runtime mode changes.
 	[[nodiscard]] StreamBuffer& GetShaderUploadBuffer() noexcept;
@@ -733,14 +741,22 @@ private:
 	std::vector<PageManager::DeferredRange> m_image_protects;
 	PageManager*                            m_image_protect_manager = nullptr;
 	void QueueImageProtects(std::span<const StagingPiece> copied, bool whole_image);
-	StreamBuffer                                      m_stream_buffer;
+	// (mem-22) El de flujo de siempre (64 MiB: solo si hace falta, o al arrancar con KYTY_FLUJO_MB=0), el pequeno de
+	// CopyHostIndices y el de las copias entre formatos.
+	StreamBuffer& StreamRing();
+	StreamBuffer& SmallStreamRing();
+	StreamBuffer& CopyRing();
+	StreamBuffer& LazyRing(std::atomic<StreamBuffer*>& live, std::unique_ptr<StreamBuffer>& owner, MemoryUsage usage, uint64_t size,
+	                       const char* name);
+	std::mutex                                        m_lazy_mutex;
+	std::unique_ptr<StreamBuffer>                     m_stream_buffer, m_stream_small, m_device_buffer;
+	std::atomic<StreamBuffer*>                        m_stream_live {nullptr}, m_stream_small_live {nullptr}, m_device_live {nullptr};
 	StreamBuffer                                      m_host_shader_upload;
 	StreamBuffer                                      m_table_upload;
 	// Buffer uploads stage here while it has room (UploadCopies): device-local host-visible memory, whose copies read
 	// video memory instead of system memory across the bus.
 	StreamBuffer                                      m_staging_device;
 	StreamBuffer                                      m_download_buffer;
-	StreamBuffer                                      m_device_buffer;
 	TextureCache&                                     m_texture_cache;
 	GpuResourceManager*                               m_resources = nullptr;
 

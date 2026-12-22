@@ -33,6 +33,7 @@
 #include "shader-warmup-cache.h"
 #include "scene-tags.h"
 #include "scene-ruta.h" // (tirones-16gb, KYTY_RUTA: el precalentado por ruta de los PCs que no precalientan)
+#include "local/memoria-ahorro.h" // (mem-22: KYTY_CACHE_DRIVER_MB)
 #include "ram-emulador.h" // (ram-emulador: la linea [ram-emulador] y el tope de las especulativas de la ruta)
 #include "shaders-contador.h" // (fork-weave-port, shcache: linea [shaders])
 
@@ -6394,7 +6395,38 @@ void PipelineCache::InitializeDriverCache() {
 		if (ram != 0) limit = std::min(limit, ram >= (uint64_t {20} << 30u) ? ram / 16u : uint64_t {512} << 20u);
 		return store ? std::min(limit, StoreLimit) : limit;
 	};
-	m_driver_cache = LoadDriverCache(m_driver_cache_path, ram_limit(uint64_t {2} << 30u), m_driver_cache_saved_size);
+	// (mem-22, KYTY_CACHE_DRIVER_MB; memoria-ahorro.h) En un PC de menos de 20 GiB con el almacen estatico, una cache pasada de
+	// 64 MiB empieza de cero, una vez: el limite se dobla cada vez que pasa (nombre.tope), hasta el de antes. En el log
+	// 20261222-001148-755 las dos sumaban 377 MiB en la RAM del driver y solo 179 de 9802 pipelines no salieron del almacen.
+	const auto cache_limit = [&](const std::filesystem::path& file) {
+		const uint64_t before = ram_limit(uint64_t {2} << 30u);
+		const uint64_t base   = MemoriaAhorro::CacheDriver();
+		if (MemoriaAhorro::LimiteCache(before, ram, store, base, 0) == before) return before;
+		auto note = file;
+		note += ".tope";
+		uint32_t times = 0;
+		if (FILE* in = std::fopen(Common::PathToString(note).c_str(), "rb"); in != nullptr) {
+			if (std::fscanf(in, "%u", &times) != 1 || times > 8) times = 0;
+			std::fclose(in);
+		}
+		const uint64_t  limit = MemoriaAhorro::LimiteCache(before, ram, store, base, times);
+		std::error_code error;
+		const uint64_t  size = std::filesystem::file_size(file, error);
+		if (!error && size > limit) {
+			bool noted = false;
+			if (FILE* out = std::fopen(Common::PathToString(note).c_str(), "wb"); out != nullptr) {
+				noted = std::fprintf(out, "%u\n", times + 1) > 0;
+				noted = std::fclose(out) == 0 && noted;
+			}
+			PipelineCacheLog("[mem-22] cache de pipelines del driver {}: {} MiB, mas de {}: empieza de cero (vez {}; lo que no este en el "
+			                 "almacen se compila una vez; KYTY_CACHE_DRIVER_MB=0: como antes)",
+			                 Common::PathToString(file), size >> 20u, limit >> 20u, times + 1);
+			// (Sin poder apuntarlo empezaria de cero en cada sesion: el limite de antes.)
+			if (!noted) return before;
+		}
+		return limit;
+	};
+	m_driver_cache = LoadDriverCache(m_driver_cache_path, cache_limit(m_driver_cache_path), m_driver_cache_saved_size);
 	if (m_driver_cache == nullptr) return;
 #ifndef KYTY_STATIC_PRECOMPILE
 	// Pipelines compiled in play as their binaries beside it, for the sessions after (PlayedPipelines): AMD's Windows
@@ -6413,7 +6445,7 @@ void PipelineCache::InitializeDriverCache() {
 	// they do not push the main cache past its limit.
 	m_table_cache_path = m_driver_cache_path;
 	m_table_cache_path.replace_extension(".table.bin");
-	m_table_cache = LoadDriverCache(m_table_cache_path, ram_limit(uint64_t {2} << 30u), m_table_cache_saved_size);
+	m_table_cache = LoadDriverCache(m_table_cache_path, cache_limit(m_table_cache_path), m_table_cache_saved_size);
 	// (ram-emulador: lo que el driver copio entero a su memoria al cargarlas, las dos caches.)
 	RamEmulador::Pon(RamEmulador::CacheDriver, m_driver_cache_saved_size + m_table_cache_saved_size);
 	if (m_table_cache == nullptr) return;

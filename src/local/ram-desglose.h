@@ -316,6 +316,7 @@ inline void Pasada() {
 	// sumada por asignacion (AllocationBase) y repartida por tamano de la asignacion; las 6 con mas RAM, con su tamano.
 	struct Asig {
 		uint64_t base = 0, bytes = 0, en_ram = 0;
+		uint32_t prot = 0; // (mem-22) la de su primera region si empieza en `base`; 0: no se puede leer su cabecera
 	};
 	static std::vector<Asig> asigs;
 	asigs.clear();
@@ -389,7 +390,7 @@ inline void Pasada() {
 						}
 						alloc_emu = true;
 						alloc_bytes += info.RegionSize;
-						if (asigs.empty() || asigs.back().base != ab) asigs.push_back({ab, 0, 0});
+						if (asigs.empty() || asigs.back().base != ab) asigs.push_back({ab, 0, 0, inicio == ab ? static_cast<uint32_t>(info.Protect) : 0u});
 						asigs.back().bytes += info.RegionSize;
 						// (Las paginas de guarda y las sin acceso no estan en RAM: no se preguntan.)
 						if ((info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0) {
@@ -427,13 +428,14 @@ inline void Pasada() {
 	struct AnilloMedido {
 		char     nombre[24] {};
 		uint64_t bytes = 0, en_ram = 0, vueltas = 0, antes = 0, mayor = 0, alloc = 0;
-		bool     privado = false;
+		bool     privado = false, video = false;
 	};
 	static std::vector<AnilloMedido>                     anillos;
 	static std::array<uint64_t, RamEmulador::MaxAnillos> vueltas_antes {};
 	anillos.clear();
 	std::array<uint64_t, RamEmulador::Clases> cl_ram {}, cl_com {};
 	std::array<uint32_t, RamEmulador::Clases> cl_n {};
+	std::array<uint64_t, RamEmulador::Tipos>   ti_ram {}; // (mem-22) las de 1 a 64 MiB por tipo
 	const bool                                 emu_on = RamEmulador::Encendido();
 	if (emu_on) {
 		auto&          tabla = RamEmulador::TablaAnillos();
@@ -452,6 +454,7 @@ inline void Pasada() {
 			m.bytes        = bytes;
 			m.alloc        = reinterpret_cast<uint64_t>(mi.AllocationBase);
 			m.privado      = mi.Type == MEM_PRIVATE;
+			m.video        = a.video;
 			m.vueltas      = a.vueltas.load(std::memory_order_relaxed);
 			m.antes        = vueltas_antes[i];
 			vueltas_antes[i] = m.vueltas;
@@ -469,9 +472,20 @@ inline void Pasada() {
 			anillos.push_back(m);
 		}
 		for (const auto& a: asigs) {
-			const bool es_anillo = std::any_of(anillos.begin(), anillos.end(),
-			                                   [&](const AnilloMedido& m) { return m.privado && m.alloc == a.base; });
-			const auto c         = static_cast<size_t>(RamEmulador::ClaseDe(a.bytes, es_anillo));
+			const auto anillo    = std::find_if(anillos.begin(), anillos.end(),
+			                                    [&](const AnilloMedido& m) { return m.privado && m.alloc == a.base; });
+			const bool es_anillo = anillo != anillos.end();
+			const auto c         = static_cast<size_t>(RamEmulador::ClaseDe(a.bytes, es_anillo, es_anillo && anillo->video));
+			// (mem-22) La cabecera, con ReadProcessMemory: si otro hilo la suelta mientras, falla y ya esta.
+			if (c == RamEmulador::ClMedianas) {
+				uint32_t firma = 0;
+				SIZE_T   leido = 0;
+				if (a.prot != 0 && (a.prot & (PAGE_GUARD | PAGE_NOACCESS)) == 0 &&
+				    (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(a.base + 0x10), &firma, sizeof(firma), &leido) == 0 ||
+				     leido != sizeof(firma)))
+					firma = 0;
+				ti_ram[static_cast<size_t>(RamEmulador::TipoDe(a.prot, firma))] += std::min(a.en_ram, a.bytes);
+			}
 			cl_ram[c] += std::min(a.en_ram, a.bytes);
 			cl_com[c] += a.bytes;
 			cl_n[c]++;
@@ -613,13 +627,19 @@ inline void Pasada() {
 		std::string lista;
 		uint64_t    an_ram = 0, an_bytes = 0;
 		for (const auto& m: anillos) {
-			an_ram += m.en_ram;
+			if (!m.video) an_ram += m.en_ram;
 			an_bytes += m.bytes;
 			char b[160];
 			std::snprintf(b, sizeof(b), "%s%s%s: %.0f en RAM, %llu vueltas (+%llu), mayor reserva %.1f", lista.empty() ? "" : "; ",
-			              m.nombre, m.privado ? "" : " (proyectado)", Mib(m.en_ram), static_cast<unsigned long long>(m.vueltas),
+			              m.nombre, m.video ? " (EN VIDEO)" : m.privado ? "" : " (proyectado)", Mib(m.en_ram), static_cast<unsigned long long>(m.vueltas),
 			              static_cast<unsigned long long>(m.vueltas - std::min(m.vueltas, m.antes)), Mib(m.mayor));
 			lista += b;
+		}
+		std::string tipos;
+		for (int t = 0; t < RamEmulador::Tipos; t++) {
+			char b[96];
+			std::snprintf(b, sizeof(b), "%s%s %.0f", t == 0 ? "" : ", ", RamEmulador::NombreTipo(t), Mib(ti_ram[static_cast<size_t>(t)]));
+			tipos += b;
 		}
 		auto&          r      = RamEmulador::R();
 		const int64_t  vivas  = std::max<int64_t>(r.vivas.load(std::memory_order_relaxed), 0);
@@ -636,7 +656,7 @@ inline void Pasada() {
 		            "anillos %zu, %.0f de %.0f MiB en RAM: %s | pipelines de la ruta: hechas %llu (%llu sin como rehacerse: fuera del tope), ligadas despues %llu, sin ligar "
 		            "vivas %lld (~%.0f-%.0f MiB del driver a 0,22-0,30 cada una), fuera por el tope %llu (rehechas %llu), por otros "
 		            "barridos %llu, lotes aplazados por el tope %llu; tope %u%s (KYTY_RUTA_TOPE, 0 = sin tope) | lo que el emulador "
-		            "tiene cargado (MiB): %s | KYTY_RAM_EMULADOR=0 quita la linea\n",
+		            "tiene cargado (MiB): %s | las de 1 a 64 MiB en RAM por tipo: %s | KYTY_RAM_EMULADOR=0 quita la linea\n",
 		            Mib(ram), Mib(com), clases_emu.c_str(), anillos.size(), Mib(an_ram), Mib(an_bytes),
 		            lista.empty() ? "(ninguno apuntado aun)" : lista.c_str(),
 		            static_cast<unsigned long long>(r.hechas.load(std::memory_order_relaxed)),
@@ -647,7 +667,7 @@ inline void Pasada() {
 		            static_cast<unsigned long long>(r.rehechas.load(std::memory_order_relaxed)),
 		            static_cast<unsigned long long>(r.fuera_otros.load(std::memory_order_relaxed)),
 		            static_cast<unsigned long long>(r.aplazados.load(std::memory_order_relaxed)), tope,
-		            r.apagado.load(std::memory_order_relaxed) != 0 ? ", APAGADO esta sesion (volvian demasiadas)" : "", conocidos.c_str());
+		            r.apagado.load(std::memory_order_relaxed) != 0 ? ", APAGADO esta sesion (volvian demasiadas)" : "", conocidos.c_str(), tipos.c_str());
 	}
 	std::fflush(stdout);
 }

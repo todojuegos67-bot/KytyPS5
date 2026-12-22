@@ -206,9 +206,10 @@ struct Upscaler {
 	uint32_t               flags = 0;
 	std::chrono::steady_clock::time_point last;
 
-	void Destroy(GraphicContext& graphics) {
+	// (`idle`, mem-22: nadie lo usa hace IdleCalls fotogramas; la GPU acabo hace mucho y no se espera a la cola.)
+	void Destroy(GraphicContext& graphics, bool idle = false) {
 		if (!created) return;
-		WaitIdle(graphics);
+		if (!idle) WaitIdle(graphics);
 		auto& b = backend.backend;
 		b.fpDestroyResource(&b, previous_depth, shared_context);
 		b.fpDestroyResource(&b, dilated_depth, shared_context);
@@ -511,6 +512,7 @@ namespace {
 uint64_t g_idle_calls = 0;
 uint64_t g_fsr4_last  = 0; // (0: no usado desde el arranque o ya liberado)
 uint64_t g_xess_last  = 0;
+uint64_t g_fsr3_last  = 0; // (mem-22) el FSR 3.1 integrado: era el unico que se quedaba para siempre al cambiar de reescalador
 } // namespace
 
 void ReleaseIdleUpscalers(GraphicContext& graphics) {
@@ -526,6 +528,18 @@ void ReleaseIdleUpscalers(GraphicContext& graphics) {
 		const uint64_t bytes = Fsr4::ReleaseResources(graphics);
 		std::printf("[vram-reescalador] FSR 4 sin usar %llu fotogramas: liberado %llu MiB (KYTY_SR_RELEASE_IDLE=0 lo apaga)\n",
 		            static_cast<unsigned long long>(IdleCalls), static_cast<unsigned long long>(bytes >> 20u));
+		std::fflush(stdout);
+		return; // (uno por fotograma)
+	}
+	if (g_fsr3_last != 0 && g_idle_calls > g_fsr3_last + IdleCalls) {
+		auto& upscaler = TheUpscaler();
+		{
+			std::lock_guard lock(upscaler.mutex);
+			upscaler.Destroy(graphics, true);
+		}
+		g_fsr3_last = 0;
+		std::printf("[vram-reescalador] FSR 3.1 integrado sin usar %llu fotogramas: contexto liberado (KYTY_SR_RELEASE_IDLE=0 lo apaga)\n",
+		            static_cast<unsigned long long>(IdleCalls));
 		std::fflush(stdout);
 		return; // (uno por fotograma)
 	}
@@ -559,6 +573,7 @@ bool Upscale(GraphicContext& graphics, vk::CommandBuffer command, const FrameGen
 	const auto out = use->output.extent;
 	// (fork) FSR 3.1 integrado: the last resort of every kind, logged as what really ran.
 	const auto builtin = [&](const char* why) {
+		g_fsr3_last = g_idle_calls + 1; // (mem-22: en uso)
 		const bool ok = TheUpscaler().Record(graphics, command, *use);
 		if (ok) FrameGen::NoteRealUpscaler(why, in, out);
 		return ok;

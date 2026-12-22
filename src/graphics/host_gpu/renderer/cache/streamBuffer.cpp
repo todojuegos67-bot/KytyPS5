@@ -316,6 +316,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	VkMemoryPropertyFlags properties = 0;
 	vmaGetAllocationMemoryProperties(graphics.allocator, m_allocation, &properties);
 	m_coherent = (properties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+	m_in_video_memory = (properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0; // (mem-22)
 	if (usage == MemoryUsage::DeviceLocal && (properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0) {
 		m_in_system_memory = true;
 		graphics.ReportMemoryFallback(forced_spill ? "a GPU buffer is in system memory (KYTY_TEST_BUFFER_SPILL_MB)"
@@ -368,6 +369,11 @@ Buffer::~Buffer() {
 			vmaDestroyBuffer(m_graphics->allocator, m_buffer, m_allocation);
 		}
 	}
+}
+
+// (mem-22) Un bufer que no es un Buffer (los del destile) y que la GPU ya acabo, al mismo hilo.
+void ReclaimRawBuffer(VmaAllocator allocator, VkBuffer buffer, VmaAllocation allocation) {
+	Reclaimer().Push(allocator, buffer, allocation);
 }
 
 void FlushBufferReclaimer() {
@@ -522,7 +528,7 @@ StreamBuffer::StreamBuffer(GraphicContext& graphics, CommandScheduler& scheduler
 		std::snprintf(nombre, sizeof(nombre), "%s %llu MiB",
 		              usage == MemoryUsage::Upload ? "subida" : usage == MemoryUsage::Download ? "descarga" : usage == MemoryUsage::Stream ? "flujo" : "local",
 		              static_cast<unsigned long long>(Size() >> 20u));
-		m_ram_id = RamEmulador::RegistraAnillo(nombre, Mapped().data(), Size());
+		m_ram_id = RamEmulador::RegistraAnillo(nombre, Mapped().data(), Size(), IsInVideoMemory());
 	}
 }
 
