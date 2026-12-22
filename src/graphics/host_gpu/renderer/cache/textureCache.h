@@ -5,6 +5,7 @@
 #include "local/vram-prop.h" // (vram-prop)
 #include "local/vram-vaiven.h" // (vram-vaiven)
 #include "local/vram-cache.h" // (vram-cache)
+#include "local/ram-duenos.h" // (ram-duenos)
 #include <chrono>
 #include "common/common.h"
 #include "common/lruCache.h"
@@ -790,8 +791,22 @@ private:
 	VramVaiven::State    m_vaiven;                       // (vram-vaiven) expulsadas, recargadas y plazos
 	std::chrono::steady_clock::time_point m_vcache_logged {};  // (vram-cache) linea cada 10 s
 	// (mem-22) La linea [vram-duenos]: lo que tiene la cache, lo que de ello vive en el tipo simple, y la lista cada 60 s.
-	void     VramDuenosLine(std::vector<std::pair<uint64_t, const Image*>> grandes);
+	void     VramDuenosLine();
 	uint64_t m_vcache_total = 0, m_vcache_plain = 0;
+	// (mem-22) El recorrido de la linea [vram-cache], repartido entre fotogramas (VramCacheLine).
+	struct BigImage {
+		uint64_t   bytes = 0, address = 0, last_use = 0;
+		uint32_t   width = 0, height = 0, layers = 0, levels = 0, samples = 0;
+		vk::Format format     = vk::Format::eUndefined;
+		bool       registered = false;
+	};
+	bool                          m_vcache_walking = false;
+	uint32_t                      m_vcache_next    = 0;
+	uint64_t                      m_vcache_plain_now = 0;
+	double                        m_vcache_ms = 0, m_vcache_max_ms = 0, m_vram_lines_ms = 0;
+	VramCache::Totals             m_vcache_totals {};
+	std::vector<BigImage>         m_vcache_big;
+	std::vector<RamDuenos::Rango> m_vcache_duenos;
 	std::chrono::steady_clock::time_point m_vduenos_logged {};
 	std::array<uint64_t, VramCache::FreedCount> m_vcache_freed {};   // (vram-cache) soltado por mecanismo (VramCache::Freed)
 	int                  m_texpool_state = 0; // (texpool-auto) 0 sin mirar, 1 activo, 2 apagado

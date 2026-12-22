@@ -14,8 +14,12 @@
 //  - proceso: en RAM privado / compartido (PROCESS_MEMORY_COUNTERS_EX2), regiones privadas comprometidas fuera del juego
 //    (montones del emulador y del driver, anillos...) con las mayores, imagenes (exe/dll), otros archivos proyectados, y la
 //    memoria de video cargada al comprometido = comprometido privado - regiones privadas.
-// Coste: un hilo de prioridad baja (el de las lineas [ram]); VirtualQuery de las regiones y QueryWorkingSetEx en lotes de
-// 256 paginas con un yield entre lotes; la ultima cifra de la linea es lo que tardo. KYTY_RAM_DESGLOSE=0 lo apaga;
+// (mem-22) APAGADO por defecto: KYTY_RAM_DESGLOSE=1 lo enciende (con el, [ram-emulador]). Cada pasada, seguida, coincidia con un
+// tiron (logs 20261221-192649-536 y 20261222-001148-755): sus llamadas tienen cogidos los cerrojos de la memoria del proceso
+// que VirtualProtect necesita (el porque, en local/ram-vistas.h, que mide sin pasada lo unico que hacia falta siempre).
+// Coste encendido: un hilo propio; lotes de 32 paginas o regiones como mucho (la mitad si uno pasa de 100 us) y 1 ms de
+// siesta entre lotes; sin mirar el lastre de la simulacion, la vista del emulador ni la memoria proyectada del juego con
+// VirtualQuery (recorre la region entera). Una pasada dura ~10-20 s; la linea dice la llamada mas lenta.
 // KYTY_RAM_DESGLOSE_S=<n> cada n segundos (30 por defecto, minimo 10).
 #ifndef EMULATOR_SRC_LOCAL_RAM_DESGLOSE_H_
 #define EMULATOR_SRC_LOCAL_RAM_DESGLOSE_H_
@@ -35,7 +39,7 @@ constexpr uint64_t Paso = uint64_t {64} << 10u; // una muestra cada 64 KiB (la p
 inline bool Encendido() {
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_RAM_DESGLOSE");
-		return v == nullptr || v[0] != '0';
+		return v != nullptr && v[0] == '1'; // (mem-22: apagado sin poner)
 	}();
 	return on;
 }
@@ -138,6 +142,7 @@ struct Juego {
 #include "local/native-memory.h"
 #include "local/ram-duenos.h" // (ram-duenos)
 #include "local/ram-emulador.h" // (ram-emulador: la linea [ram-emulador])
+#include "local/ram-vistas.h" // (mem-22: LoteSiguiente, AhoraUs)
 
 #include <chrono>
 #include <cstdio>
@@ -157,7 +162,19 @@ struct Contadores2 {
 	ULONG64 SharedCommitUsage;
 };
 
-// Lotes de QueryWorkingSetEx: 256 paginas por llamada (decenas de microsegundos) y un yield entre lotes.
+// (mem-22) La llamada mas lenta de cada clase en la pasada (us), espera incluida.
+struct Lentas {
+	uint64_t ws = 0, vq = 0;
+};
+inline Lentas& MasLentas() {
+	static Lentas l;
+	return l;
+}
+inline void Siesta() {
+	std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
+// Lotes de QueryWorkingSetEx: 32 paginas por llamada como mucho (mem-22: antes 256 y un yield) y una siesta entre lotes.
 class Lote {
 public:
 	// `dir`: una direccion cualquiera de la pagina; devuelve su indice en el lote.
@@ -167,22 +184,36 @@ public:
 		m_e.push_back(e);
 		return m_e.size() - 1;
 	}
-	[[nodiscard]] bool Lleno() const { return m_e.size() >= 256; }
+	[[nodiscard]] bool Lleno() const { return m_e.size() >= Tope(); }
 	[[nodiscard]] bool Vacio() const { return m_e.empty(); }
 	void               Consulta() {
 		if (m_e.empty()) return;
-		if (K32QueryWorkingSetEx(GetCurrentProcess(), m_e.data(), static_cast<DWORD>(m_e.size() * sizeof(m_e[0]))) == 0)
-			for (auto& e: m_e) e.VirtualAttributes.Flags = 0;
+		// (Un lote algo mayor que el tope - una muestra son dos paginas -, en trozos: ninguna llamada pasa del tope.)
+		for (size_t i = 0; i < m_e.size();) {
+			const size_t   n     = std::min(Tope(), m_e.size() - i);
+			const uint64_t antes = RamVistas::AhoraUs();
+			if (K32QueryWorkingSetEx(GetCurrentProcess(), m_e.data() + i, static_cast<DWORD>(n * sizeof(m_e[0]))) == 0)
+				for (size_t k = 0; k < n; k++) m_e[i + k].VirtualAttributes.Flags = 0;
+			const uint64_t us = RamVistas::AhoraUs() - antes;
+			MasLentas().ws    = std::max(MasLentas().ws, us);
+			Tope()            = RamVistas::LoteSiguiente(Tope(), us, 32);
+			i += n;
+			if (i < m_e.size()) Siesta();
+		}
 		m_consultas++;
 	}
 	[[nodiscard]] bool EnRam(size_t i) const { return m_e[i].VirtualAttributes.Valid != 0; }
 	void               Limpia() {
+		if (!m_e.empty()) Siesta();
 		m_e.clear();
-		std::this_thread::yield();
 	}
 	[[nodiscard]] uint64_t Consultas() const { return m_consultas; }
 
 private:
+	static size_t& Tope() {
+		static size_t n = 32; // (solo el hilo de la pasada)
+		return n;
+	}
 	std::vector<PSAPI_WORKING_SET_EX_INFORMATION> m_e;
 	uint64_t                                      m_consultas = 0;
 };
@@ -191,18 +222,20 @@ inline double Mib(uint64_t b) {
 	return static_cast<double>(b) / (1024.0 * 1024.0);
 }
 
-// Una pasada entera. El hilo de las lineas [ram] (prioridad baja).
+// Una pasada entera, repartida (mem-22). El hilo propio de Arranca.
 inline void Pasada() {
 	using Libs::LibKernel::Memory::GuestRangeInfo;
 	const auto t0 = std::chrono::steady_clock::now();
+	MasLentas()   = {};
 
 	// 1) Los rangos del juego, por trozos (su cerrojo solo durante 512 rangos cada vez).
 	static std::vector<GuestRangeInfo> rangos;
 	rangos.clear();
 	for (uint64_t desde = 1;;) {
-		desde = Libs::LibKernel::Memory::SliceGuestRanges(desde, 512, &rangos);
+		desde = Libs::LibKernel::Memory::SliceGuestRanges(desde, 64, &rangos);
 		if (desde == 0) break;
-		std::this_thread::yield();
+		rangos.reserve(std::max(rangos.capacity(), rangos.size() + 64)); // (sin pedir memoria con su cerrojo)
+		Siesta();
 	}
 
 	uint64_t base = 0, tam_vista = 0;
@@ -367,8 +400,28 @@ inline void Pasada() {
 			apunta(alloc, alloc_bytes, false);
 		};
 		MEMORY_BASIC_INFORMATION info {};
-		uint32_t                 n = 0;
-		for (uint64_t at = 0x10000; VirtualQuery(reinterpret_cast<void*>(at), &info, sizeof(info)) == sizeof(info);) {
+		uint32_t                 n = 0, tope = 32;
+		// (mem-22) De `at` se salta lo que ya se sabe que es: la vista del emulador, un bloque del lastre y la memoria directa del
+		// juego (nada de ello es privado del emulador). VirtualQuery recorreria todas sus paginas con los cerrojos cogidos.
+		const auto salta = [&](uint64_t dir) -> uint64_t {
+			if (hay_vista && dir >= base && dir < base + tam_vista) return base + tam_vista;
+			if (LocalPlatform::IsRamBallast(dir)) {
+				lastre += LocalPlatform::RamBallastBlockBytes(dir);
+				privado_reg += LocalPlatform::RamBallastBlockBytes(dir);
+				return dir + LocalPlatform::RamBallastBlockSize();
+			}
+			auto it = std::upper_bound(rangos.begin(), rangos.end(), dir, [](uint64_t d, const GuestRangeInfo& r) { return d < r.start; });
+			if (it == rangos.begin()) return dir;
+			--it;
+			return ClaseDe(it->type) == Directa && dir - it->start < it->size ? it->start + it->size : dir;
+		};
+		for (uint64_t at = 0x10000;;) {
+			for (uint64_t sigue = salta(at); sigue != at; sigue = salta(at)) at = sigue;
+			const uint64_t antes_vq = RamVistas::AhoraUs();
+			const bool     hay      = VirtualQuery(reinterpret_cast<void*>(at), &info, sizeof(info)) == sizeof(info);
+			const uint64_t us_vq    = RamVistas::AhoraUs() - antes_vq;
+			MasLentas().vq          = std::max(MasLentas().vq, us_vq);
+			if (!hay) break;
 			const uint64_t inicio = reinterpret_cast<uint64_t>(info.BaseAddress);
 			const uint64_t fin    = inicio + info.RegionSize;
 			regiones++;
@@ -417,7 +470,11 @@ inline void Pasada() {
 			}
 			if (fin <= at) break;
 			at = fin;
-			if ((++n & 1023u) == 0) std::this_thread::yield();
+			// (Una siesta cada 32 regiones, o ya si una tardo.)
+			if (++n >= tope || us_vq > RamVistas::LoteLentoUs) {
+				n = 0;
+				Siesta();
+			}
 		}
 		cierra();
 		vuelca_priv();
@@ -514,7 +571,6 @@ inline void Pasada() {
 	const uint64_t video      = video_todo - std::min(video_todo, lastre_v);
 	const double   ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
-	LocalPlatform::NoteRamContadaDoble(juego.dos_vistas); // (metricas, 12-21)
 	std::printf("[ram-desglose] proceso: en RAM %.0f MiB = privado %.0f + compartido %.0f (seccion del juego, exe/dll, archivos)%s | "
 	            "comprometido privado %.0f MiB = regiones privadas %.0f (juego %.0f + emulador/driver %.0f%s) + memoria de video "
 	            "cargada al proceso ~%.0f (no es RAM) | seccion del juego comprometida %.0f MiB\n",
@@ -558,12 +614,13 @@ inline void Pasada() {
 	}
 	std::printf("[ram-desglose] emulador y driver (fuera del juego): privado comprometido %.0f MiB en %llu asignaciones (de 64 MiB "
 	            "o mas %.0f, de 1 a 64 MiB %.0f, menores %.0f) | exe y dll %.0f MiB | otros archivos/secciones proyectados %.0f "
-	            "MiB | mayores: %s | %llu regiones, %llu paginas de guarda (pilas) | medido en %.0f ms (%llu muestras, %llu "
-	            "consultas; KYTY_RAM_DESGLOSE=0 lo apaga)\n",
+	            "MiB | mayores: %s | %llu regiones, %llu paginas de guarda (pilas) | medido en %.0f ms repartidos (%llu muestras, %llu "
+	            "consultas; llamada mas lenta: QueryWorkingSetEx %llu us, VirtualQuery %llu us)\n",
 	            Mib(privado_emu), static_cast<unsigned long long>(regiones_emu), Mib(emu_grandes), Mib(emu_medianas),
 	            Mib(emu_pequenas), Mib(imagenes), Mib(proy_otros), mayores.empty() ? "(ninguna de 32 MiB o mas)" : mayores.c_str(),
 	            static_cast<unsigned long long>(regiones), static_cast<unsigned long long>(pilas), ms,
-	            static_cast<unsigned long long>(juego.muestras), static_cast<unsigned long long>(lote.Consultas()));
+	            static_cast<unsigned long long>(juego.muestras), static_cast<unsigned long long>(lote.Consultas()),
+	            static_cast<unsigned long long>(MasLentas().ws), static_cast<unsigned long long>(MasLentas().vq));
 
 	// (ram-duenos) Por dueno. Dos copias (RAM y VRAM) = lo que una cache del emulador tiene subido ahora.
 	if (hay_duenos) {
@@ -670,6 +727,18 @@ inline void Pasada() {
 		            r.apagado.load(std::memory_order_relaxed) != 0 ? ", APAGADO esta sesion (volvian demasiadas)" : "", conocidos.c_str(), tipos.c_str());
 	}
 	std::fflush(stdout);
+}
+
+// (mem-22) Con KYTY_RAM_DESGLOSE=1: su hilo, la primera pasada a los `Segundos()` y esa pausa entre pasadas.
+inline void Arranca() {
+	if (!Encendido()) return;
+	std::thread([] {
+		LocalPlatform::SetThreadName("Kyty.RamDesglose");
+		for (;;) {
+			std::this_thread::sleep_for(std::chrono::seconds(Segundos()));
+			Pasada();
+		}
+	}).detach();
 }
 
 } // namespace RamDesglose

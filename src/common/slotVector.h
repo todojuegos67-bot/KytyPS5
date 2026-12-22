@@ -128,6 +128,18 @@ public:
 		}
 	}
 
+	// (mem-22) ForEach de `count` huecos desde `first`: un recorrido repartido en varias veces. Devuelve el siguiente (0: acabo).
+	template <typename F>
+	uint32_t ForRange(uint32_t first, uint32_t count, F&& fn) const {
+		const uint32_t capacity = m_capacity.load(std::memory_order_acquire);
+		const uint32_t end      = first < capacity && count < capacity - first ? first + count : capacity;
+		for (uint32_t index = first; index < end; ++index) {
+			const auto& slot = At(index);
+			if (slot.value) fn(SlotId {index, slot.generation.load(std::memory_order_relaxed)}, *slot.value);
+		}
+		return end < capacity ? end : 0;
+	}
+
 private:
 	// (The liveness check reads generation and alive, then the caller reads the object: in front of it they share its
 	// first cache line. After it, an object of hundreds of bytes put them on a line of their own: a second cold miss for
